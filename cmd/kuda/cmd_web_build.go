@@ -53,6 +53,7 @@ func cmdWebBuild(args []string) error {
 	specularMRT := fs.Bool("specular-mrt", false, "emit additive SpecularMRT fragment variant")
 	minify := fs.Bool("minify", true, "minify emitted ES2022 JS assets")
 	iife := fs.Bool("iife", false, "wrap host bridge JS in a classic-script IIFE")
+	verifyBuild := fs.Bool("verify", false, "formally verify .kdm @island components before emitting any artifacts")
 
 	inFile, rest, err := parseInterspersed(fs, args)
 	if err != nil {
@@ -74,7 +75,7 @@ func cmdWebBuild(args []string) error {
 	stem := defaultStem(inFile)
 
 	if filepath.Ext(inFile) == ".kdm" {
-		return buildKDMWeb(inFile, src, *outDir, *title, t0)
+		return buildKDMWeb(inFile, src, *outDir, *title, *verifyBuild, t0)
 	}
 
 	// 1. Build typed XSS-safe SSR page combining /nav, @island (ABIVersion=5), and /gpu Canvas3D.
@@ -235,7 +236,7 @@ func cmdWebBuild(args []string) error {
 	return nil
 }
 
-func buildKDMWeb(inFile string, src []byte, outDir, title string, t0 time.Time) error {
+func buildKDMWeb(inFile string, src []byte, outDir, title string, verifyBuild bool, t0 time.Time) error {
 	prog, diags, err := kdm.Compile(inFile, src)
 	if err != nil {
 		if len(diags) > 0 {
@@ -246,6 +247,40 @@ func buildKDMWeb(inFile string, src []byte, outDir, title string, t0 time.Time) 
 	bundle, err := kdm.CompileBundle(prog)
 	if err != nil {
 		return err
+	}
+
+	var verifyRep *kdm.VerifyReport
+	if verifyBuild {
+		wasmMap := make(map[string]*kdm.IslandArtifact, len(bundle.Islands))
+		for _, isl := range bundle.Islands {
+			wasmMap[isl.Name] = isl
+		}
+		verifyRep = kdm.VerifyProgram(prog, src, kdm.VerifyOptions{
+			MaxStates:       50000,
+			WasmArtifacts:   wasmMap,
+			ValidateLeanCST: true,
+		})
+		if !verifyRep.Verified {
+			var b strings.Builder
+			fmt.Fprintf(&b, "formal verification failed for %s (refusing to emit bundle):\n", inFile)
+			if len(verifyRep.Diagnostics) > 0 {
+				b.WriteString(kdm.RenderDiagnostics(verifyRep.Diagnostics))
+				b.WriteByte('\n')
+			}
+			for _, cp := range verifyRep.Components {
+				for _, ce := range cp.Counterexamples {
+					fmt.Fprintf(&b, "  component %s [%s] %s: %s", cp.Component, ce.Kind, ce.Property, ce.Message)
+					if len(ce.Steps) > 0 {
+						fmt.Fprintf(&b, " steps=%v state=%v", ce.Steps, ce.State)
+					}
+					if len(ce.LassoCycle) > 0 {
+						fmt.Fprintf(&b, " stem=%v cycle=%v", ce.LassoStem, ce.LassoCycle)
+					}
+					b.WriteByte('\n')
+				}
+			}
+			return fmt.Errorf("%s", strings.TrimRight(b.String(), "\n"))
+		}
 	}
 
 	entry := ""
@@ -289,6 +324,36 @@ func buildKDMWeb(inFile string, src []byte, outDir, title string, t0 time.Time) 
 		}
 	}
 
+	var proofFiles []string
+	if verifyRep != nil {
+		for _, cp := range verifyRep.Components {
+			pRaw, err := kdm.MarshalProofReceipt(cp.Receipt)
+			if err != nil {
+				return err
+			}
+			pName := cp.Component + ".kdmproof.json"
+			if err := os.WriteFile(filepath.Join(outDir, pName), pRaw, 0o644); err != nil {
+				return err
+			}
+			proofFiles = append(proofFiles, pName)
+			if cp.TLA != "" {
+				if err := os.WriteFile(filepath.Join(outDir, cp.Component+".tla"), []byte(cp.TLA), 0o644); err != nil {
+					return err
+				}
+			}
+			if cp.TLACFG != "" {
+				if err := os.WriteFile(filepath.Join(outDir, cp.Component+".cfg"), []byte(cp.TLACFG), 0o644); err != nil {
+					return err
+				}
+			}
+			if cp.Lean != "" {
+				if err := os.WriteFile(filepath.Join(outDir, cp.Component+".lean"), []byte(cp.Lean), 0o644); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
 	var htmlBuf strings.Builder
 	pageRes, err := kdm.RenderPage(&htmlBuf, prog, entry, kdm.Props{
 		"title": kdm.StrVal(title),
@@ -310,6 +375,8 @@ func buildKDMWeb(inFile string, src []byte, outDir, title string, t0 time.Time) 
 		Schema               string            `json:"schema"`
 		Package              string            `json:"package"`
 		Entry                string            `json:"entry"`
+		Verified             bool              `json:"verified,omitempty"`
+		ProofFiles           []string          `json:"proof_files,omitempty"`
 		HTMLBytes            int               `json:"html_bytes"`
 		ScopedCSSBytes       int               `json:"scoped_css_bytes"`
 		TotalClientWasmBytes int               `json:"total_client_wasm_bytes"`
@@ -323,6 +390,8 @@ func buildKDMWeb(inFile string, src []byte, outDir, title string, t0 time.Time) 
 		Schema:               "kuda.kdm_web_build.v1",
 		Package:              prog.Package,
 		Entry:                entry,
+		Verified:             verifyRep != nil && verifyRep.Verified,
+		ProofFiles:           proofFiles,
 		HTMLBytes:            pageRes.HTMLBytes,
 		ScopedCSSBytes:       len(bundle.ScopedCSS),
 		TotalClientWasmBytes: bundle.TotalClientWasmBytes,
@@ -341,8 +410,12 @@ func buildKDMWeb(inFile string, src []byte, outDir, title string, t0 time.Time) 
 		return err
 	}
 
-	fmt.Printf("web-build %s -> %s (pkg=%s entry=%s html=%d B css=%d B client_wasm=%d B client_js=%d B islands=%d compile=%.2f ms)\n",
+	verMsg := ""
+	if verifyRep != nil {
+		verMsg = fmt.Sprintf(" verified=%v proofs=%d", verifyRep.Verified, len(proofFiles))
+	}
+	fmt.Printf("web-build %s -> %s (pkg=%s entry=%s html=%d B css=%d B client_wasm=%d B client_js=%d B islands=%d%s compile=%.2f ms)\n",
 		inFile, outDir, prog.Package, entry, pageRes.HTMLBytes, len(bundle.ScopedCSS),
-		bundle.TotalClientWasmBytes, bundle.TotalClientJSBytes, len(bundle.Islands), rec.CompileMS)
+		bundle.TotalClientWasmBytes, bundle.TotalClientJSBytes, len(bundle.Islands), verMsg, rec.CompileMS)
 	return nil
 }

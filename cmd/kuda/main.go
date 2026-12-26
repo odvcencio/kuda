@@ -110,8 +110,8 @@ Commands:
                           Compile Kuda source or project (with .kuda/cache/), emit .kdreceipt.json, and optional SLSA v1.0 + CycloneDX SBOM
   verify-receipt <artifact|gopkg-dir> <file.slsa.json> [--sbom file.cdx.json] [--allow-import ...] [--json]
                           Verify SLSA v1.0 provenance, optional CycloneDX 1.5 SBOM, and ELF/WASM/JS/GoPkg hardening
-  web-build [-o dir] <file.kd|file.kdm>
-                          Emit zero-node_modules std/web + std/gfx3d or .kdm Kuda Markup bundle (CSP, SRI, WASM, shaders)
+  web-build [-o dir] [--verify] <file.kd|file.kdm>
+                          Emit std/web + std/gfx3d or .kdm Kuda Markup bundle (--verify gates on formal proofs)
   scene-render [--backend=auto|vulkan|metal|browser|mock] [--width 256] [--height 256] [-o frame.ppm|dir]
                           Render standalone scene3d on native GPU (Vulkan/Metal) or emit browser /gpu bundle
   run <file.kd|dir|kuda.toml>
@@ -123,6 +123,8 @@ Commands:
                           Merkle reverse-DAG test selection & hermetic execution
   verify [--emit-tla dir] [--emit-lean dir] <file.kd>
                           Deterministic PBT, static contracts, rfork attenuation, & TLA+/Lean 4 export
+  verify [--tla-out dir] [--lean-out dir] [--proof-out path] [--max-states N] [--json] <file.kdm>
+                          Formally verify .kdm @island components (DAG, BFS safety, Tarjan liveness, TLA+/Lean 4, .kdmproof.json)
   arb <compile|verify|eval> <file.arb> [--out-dir dir] [--json]
                           Compile, formally verify (TLA+/Lean 4), or evaluate Arbiter DSL policies
   bootstrap [--json] [--keep-dir dir] [--skip-parser-parity]

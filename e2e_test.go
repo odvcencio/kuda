@@ -3,6 +3,8 @@ package kuda_test
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1525,5 +1527,115 @@ pub fn bad_mount() -> i32 uses /etc/cfg:ro {
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "attenuation_ok=false") {
 		t.Fatalf("expected rfork escalation verify to fail with attenuation_ok=false, err=%v out:\n%s", err, string(out))
+	}
+}
+
+func TestE2E_Phase8VerifiableKDMCheckout(t *testing.T) {
+	// 1. check & fmt --check on examples/verified_checkout.kdm
+	chkOut, _, _ := runLC(t, "check", "examples/verified_checkout.kdm")
+	if !strings.Contains(chkOut, "diags=0") || !strings.Contains(chkOut, "components=1") {
+		t.Fatalf("unexpected kuda check examples/verified_checkout.kdm:\n%s", chkOut)
+	}
+	_, _, _ = runLC(t, "fmt", "--check", "examples/verified_checkout.kdm")
+
+	// 2. kuda verify examples/verified_checkout.kdm --json
+	verJSON, _, _ := runLC(t, "verify", "examples/verified_checkout.kdm", "--json")
+	var vrep struct {
+		Verified   bool `json:"verified"`
+		Components []struct {
+			Component      string `json:"component"`
+			Verified       bool   `json:"verified"`
+			StatesExplored int    `json:"states_explored"`
+			LeanCSTValid   bool   `json:"lean_cst_valid"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal([]byte(verJSON), &vrep); err != nil {
+		t.Fatalf("unmarshal verify JSON: %v\n%s", err, verJSON)
+	}
+	if !vrep.Verified || len(vrep.Components) != 1 || !vrep.Components[0].Verified ||
+		vrep.Components[0].StatesExplored != 21 || !vrep.Components[0].LeanCSTValid {
+		t.Fatalf("unexpected verified_checkout report: %+v", vrep)
+	}
+
+	// 3. kuda web-build examples/verified_checkout.kdm --verify emits WASM + proof + TLA+ + Lean 4
+	tmp := t.TempDir()
+	outDir := filepath.Join(tmp, "wb")
+	wbOut, _, _ := runLC(t, "web-build", "examples/verified_checkout.kdm", "--verify", "-o", outDir)
+	for _, want := range []string{"verified=true", "client_js=0 B", "proofs=1"} {
+		if !strings.Contains(wbOut, want) {
+			t.Fatalf("web-build --verify missing %q:\n%s", want, wbOut)
+		}
+	}
+	for _, fn := range []string{"Checkout.wasm", "Checkout.kdmproof.json", "Checkout.tla", "Checkout.cfg", "Checkout.lean", "index.html", "scoped.css"} {
+		if _, err := os.Stat(filepath.Join(outDir, fn)); err != nil {
+			t.Fatalf("missing artifact %s: %v", fn, err)
+		}
+	}
+	wasmBytes, err := os.ReadFile(filepath.Join(outDir, "Checkout.wasm"))
+	if err != nil || len(wasmBytes) == 0 || len(wasmBytes) >= 2048 {
+		t.Fatalf("unexpected Checkout.wasm size=%d err=%v", len(wasmBytes), err)
+	}
+	sum384 := sha512.Sum384(wasmBytes)
+	wantSRI := "sha384-" + base64.StdEncoding.EncodeToString(sum384[:])
+	proofRaw, err := os.ReadFile(filepath.Join(outDir, "Checkout.kdmproof.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proof struct {
+		Verified     bool   `json:"verified"`
+		LeanCSTValid bool   `json:"lean_cst_valid"`
+		WasmSRI      string `json:"wasm_sri"`
+	}
+	if err := json.Unmarshal(proofRaw, &proof); err != nil {
+		t.Fatal(err)
+	}
+	if !proof.Verified || !proof.LeanCSTValid || proof.WasmSRI != wantSRI {
+		t.Fatalf("proof receipt mismatch: got=%+v wantSRI=%s", proof, wantSRI)
+	}
+
+	// 4. Negative build-gate: dropping `items > 0` guard in submit() MUST refuse to emit any .wasm/.html
+	origSrc, err := os.ReadFile("examples/verified_checkout.kdm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	badSrc := strings.Replace(string(origSrc), "if (!locked && step == 0 && items > 0)", "if (!locked && step == 0)", 1)
+	if badSrc == string(origSrc) {
+		t.Fatal("failed to mutate submit() guard in verified_checkout.kdm")
+	}
+	badPath := filepath.Join(tmp, "bad_checkout.kdm")
+	if err := os.WriteFile(badPath, []byte(badSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badOutDir := filepath.Join(tmp, "bad_wb")
+	bin := buildLCBinary(t)
+	cmd := exec.Command(bin, "web-build", badPath, "--verify", "-o", badOutDir)
+	cmd.Env = append(append([]string{}, os.Environ()...), "GOWORK=off")
+	badOut, badErr := cmd.CombinedOutput()
+	if badErr == nil {
+		t.Fatalf("expected web-build --verify on buggy Checkout to fail, got stdout:\n%s", string(badOut))
+	}
+	for _, want := range []string{"KD6008", "remove_item", "submit", "on_ok"} {
+		if !strings.Contains(string(badOut), want) {
+			t.Fatalf("expected buggy web-build --verify output to mention %q, got:\n%s", want, string(badOut))
+		}
+	}
+	if entries, rerr := os.ReadDir(badOutDir); rerr == nil {
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".wasm") || strings.HasSuffix(e.Name(), ".html") {
+				t.Fatalf("refused build must not emit %s", e.Name())
+			}
+		}
+	}
+
+	// 5. Diagnostic catalog covers KD6007 & KD6008 (48 total)
+	for _, code := range []string{"KD6007", "KD6008"} {
+		dOut, _, _ := runLC(t, "explain-error", code)
+		if !strings.Contains(dOut, code) {
+			t.Fatalf("explain-error %s missing code:\n%s", code, dOut)
+		}
+	}
+	allOut, _, _ := runLC(t, "explain-error", "--all")
+	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 48 {
+		t.Fatalf("expected 48 documented KDxxxx codes, got %d", got)
 	}
 }

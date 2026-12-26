@@ -5,12 +5,22 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/kdm"
 	"github.com/odvcencio/kuda/verify"
 )
 
 func cmdVerify(args []string) (int, error) {
+	// Route .kdm files cleanly to the formal component verifier.
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") && filepath.Ext(a) == ".kdm" {
+			return cmdVerifyKDM(args)
+		}
+	}
+
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	seed := fs.Uint64("seed", 1, "deterministic PRNG seed")
 	trials := fs.Int("trials", 64, "property trials per verify block")
@@ -92,6 +102,139 @@ func cmdVerify(args []string) (int, error) {
 	contractsOK := contractRep == nil || (contractRep.Summary.Counterexamples == 0 && contractRep.Summary.AttenuationOK)
 	hasChecks := len(rep.Reports) > 0 || (contractRep != nil && (contractRep.Summary.TotalObligations > 0 || contractRep.Attenuation != nil))
 	if rep.Failed > 0 || !contractsOK || !hasChecks {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func cmdVerifyKDM(args []string) (int, error) {
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	tlaOut := fs.String("tla-out", "", "export TLC-ready .tla + .cfg files into dir")
+	leanOut := fs.String("lean-out", "", "export Lean 4 .lean proof modules into dir")
+	proofOut := fs.String("proof-out", "", "export .kdmproof.json certificate(s) to file or dir")
+	maxStates := fs.Int("max-states", 50000, "maximum BFS states to explore per @island component")
+	asJSON := fs.Bool("json", false, "print verification report as JSON")
+	inFile, _, err := parseInterspersed(fs, args)
+	if err != nil {
+		return 2, err
+	}
+	src, err := os.ReadFile(inFile)
+	if err != nil {
+		return 1, fmt.Errorf("read %s: %w", inFile, err)
+	}
+	prog, diags, err := kdm.Compile(inFile, src)
+	if err != nil {
+		if len(diags) > 0 {
+			return 1, fmt.Errorf("compile %s:\n%s", inFile, kdm.RenderDiagnostics(diags))
+		}
+		return 1, err
+	}
+	bundle, err := kdm.CompileBundle(prog)
+	if err != nil {
+		return 1, err
+	}
+	wasmMap := make(map[string]*kdm.IslandArtifact, len(bundle.Islands))
+	for _, isl := range bundle.Islands {
+		wasmMap[isl.Name] = isl
+	}
+
+	rep := kdm.VerifyProgram(prog, src, kdm.VerifyOptions{
+		MaxStates:       *maxStates,
+		WasmArtifacts:   wasmMap,
+		ValidateLeanCST: true,
+	})
+
+	if *tlaOut != "" {
+		if err := os.MkdirAll(*tlaOut, 0o755); err != nil {
+			return 1, err
+		}
+		for _, cp := range rep.Components {
+			if cp.TLA != "" {
+				if err := os.WriteFile(filepath.Join(*tlaOut, cp.Component+".tla"), []byte(cp.TLA), 0o644); err != nil {
+					return 1, err
+				}
+			}
+			if cp.TLACFG != "" {
+				if err := os.WriteFile(filepath.Join(*tlaOut, cp.Component+".cfg"), []byte(cp.TLACFG), 0o644); err != nil {
+					return 1, err
+				}
+			}
+		}
+	}
+	if *leanOut != "" {
+		if err := os.MkdirAll(*leanOut, 0o755); err != nil {
+			return 1, err
+		}
+		for _, cp := range rep.Components {
+			if cp.Lean != "" {
+				if err := os.WriteFile(filepath.Join(*leanOut, cp.Component+".lean"), []byte(cp.Lean), 0o644); err != nil {
+					return 1, err
+				}
+			}
+		}
+	}
+	if *proofOut != "" {
+		isSingleFile := strings.HasSuffix(strings.ToLower(*proofOut), ".json") && len(rep.Components) == 1
+		if isSingleFile {
+			if err := os.MkdirAll(filepath.Dir(*proofOut), 0o755); err != nil {
+				return 1, err
+			}
+			raw, err := kdm.MarshalProofReceipt(rep.Components[0].Receipt)
+			if err != nil {
+				return 1, err
+			}
+			if err := os.WriteFile(*proofOut, raw, 0o644); err != nil {
+				return 1, err
+			}
+		} else {
+			if err := os.MkdirAll(*proofOut, 0o755); err != nil {
+				return 1, err
+			}
+			for _, cp := range rep.Components {
+				raw, err := kdm.MarshalProofReceipt(cp.Receipt)
+				if err != nil {
+					return 1, err
+				}
+				if err := os.WriteFile(filepath.Join(*proofOut, cp.Component+".kdmproof.json"), raw, 0o644); err != nil {
+					return 1, err
+				}
+			}
+		}
+	}
+
+	if *asJSON {
+		raw, err := json.MarshalIndent(rep, "", "  ")
+		if err != nil {
+			return 1, err
+		}
+		fmt.Println(string(raw))
+	} else {
+		fmt.Printf("verify %s: verified=%v components=%d\n", inFile, rep.Verified, len(rep.Components))
+		for _, cp := range rep.Components {
+			fmt.Printf("  component %s: verified=%v states=%d edges=%d exhausted=%v dag_valid=%v dag_depth=%d invariants=%d ensures=%d liveness=%d dead_handlers=%d lean_cst_valid=%v\n",
+				cp.Component, cp.Verified, cp.StatesExplored, cp.TransitionsExplored, cp.Exhausted,
+				cp.DAG.Valid, cp.DAG.MaxDepth, len(cp.InvariantsProven), len(cp.EnsuresProven),
+				len(cp.LivenessProven), len(cp.DeadHandlers), cp.LeanCSTValid)
+			if cp.TLASHA256 != "" || cp.LeanSHA256 != "" {
+				fmt.Printf("    digests: tla_sha256=%s lean_sha256=%s wasm_sri=%s\n",
+					shortHash(cp.TLASHA256), shortHash(cp.LeanSHA256), cp.Receipt.WasmSRI)
+			}
+			for _, d := range cp.Diagnostics {
+				fmt.Fprintf(os.Stderr, "    %s %s: %s\n", d.Code, d.Severity, d.Message)
+			}
+			for _, ce := range cp.Counterexamples {
+				fmt.Printf("    counterexample(%s) %s: %s\n", ce.Kind, ce.Property, ce.Message)
+				if len(ce.Steps) > 0 {
+					fmt.Printf("      steps: %v state=%v\n", ce.Steps, ce.State)
+				}
+				if len(ce.LassoCycle) > 0 {
+					fmt.Printf("      lasso: stem=%v cycle=%v\n", ce.LassoStem, ce.LassoCycle)
+				}
+			}
+		}
+	}
+
+	if !rep.Verified {
 		return 1, nil
 	}
 	return 0, nil
