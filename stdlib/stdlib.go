@@ -19,6 +19,7 @@ var canonicalModules = []string{
 	"plan9",
 	"scene3d",
 	"sci",
+	"turboquant",
 	"web",
 	"wire",
 }

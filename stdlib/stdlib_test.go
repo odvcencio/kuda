@@ -10,7 +10,7 @@ import (
 
 func TestAllStdlibModulesParseAndCompileClean(t *testing.T) {
 	mods := Modules()
-	want := []string{"core", "decimal", "plan9", "scene3d", "sci", "web", "wire"}
+	want := []string{"core", "decimal", "plan9", "scene3d", "sci", "turboquant", "web", "wire"}
 	if len(mods) != len(want) {
 		t.Fatalf("Modules() = %v, want %v", mods, want)
 	}
