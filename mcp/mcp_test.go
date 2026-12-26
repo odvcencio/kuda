@@ -91,7 +91,7 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 		t.Fatalf("protocolVersion mismatch: %+v", initRes)
 	}
 
-	// Verify all 12 tools expose valid JSON Schema objects.
+	// Verify all 15 tools expose valid JSON Schema objects.
 	var toolsResp RPCResponse
 	if err := json.Unmarshal([]byte(lines[2]), &toolsResp); err != nil {
 		t.Fatal(err)
@@ -142,7 +142,7 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 		t.Fatalf("kuda://spec failed: %+v", specRes)
 	}
 
-	// Verify prompts/get for all 3 prompts.
+	// Verify prompts/get for all 4 prompts.
 	for i, tc := range []struct {
 		Name      string            `json:"name"`
 		Arguments map[string]string `json:"arguments"`
@@ -335,6 +335,15 @@ test "pair math" {
 	}))
 	if fbDoc["category"] != "memory-safety" {
 		t.Fatalf("unexpected fallback diag doc: %+v", fbDoc)
+	}
+	for i, code := range []string{"KD6000", "KD6001", "KD6002", "KD6003", "KD6004", "KD6005", "KD6006", "KD6007", "KD6008"} {
+		_, d := decodeToolJSON(t, callRPC(t, plain, 180+i, "tools/call", map[string]any{
+			"name":      "kuda_explain_error",
+			"arguments": map[string]any{"code": code},
+		}))
+		if d["category"] != "kdm" || d["code"] != code {
+			t.Fatalf("unexpected fallback doc for %s: %+v", code, d)
+		}
 	}
 	_, fbDoctor := decodeToolJSON(t, callRPC(t, plain, 15, "tools/call", map[string]any{
 		"name":      "kuda_doctor",

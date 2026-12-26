@@ -75,7 +75,7 @@ func (s *Server) registerTools() {
 		s.toolFmt,
 	)
 	s.addTool("kuda_kdm_check",
-		"Parse and check a Kuda Markup (.kdm) file or inline source for KD6000-KD6006 XSS, A11y, CSS, and Plan 9 capability diagnostics.",
+		"Parse and check a Kuda Markup (.kdm) file or inline source for KD6000-KD6008 XSS, A11y, CSS, capability, DAG, and formal verification diagnostics.",
 		`{"type":"object","properties":{"path":{"type":"string","description":"Path to a .kdm file"},"source":{"type":"string","description":"Inline .kdm source code"},"filename":{"type":"string","description":"Virtual filename for inline source (default page.kdm)"}}}`,
 		s.toolKDMCheck,
 	)
@@ -1150,6 +1150,26 @@ func fallbackDiagDoc(code string) (map[string]string, bool) {
 		return map[string]string{"code": code, "category": "capabilities", "summary": "Plan 9 namespace capability violation: callee requires a capability not subsumed by caller uses.", "remediation": "Declare a subsuming `uses /path:mode` row on the enclosing pub fn or narrow the callee."}, true
 	case strings.HasPrefix(code, "KD5"):
 		return map[string]string{"code": code, "category": "packages", "summary": "Package manifest, import resolution, or dependency cycle error.", "remediation": "Check kuda.toml dependencies and break circular imports."}, true
+	case code == "KD6000":
+		return map[string]string{"code": code, "category": "kdm", "summary": "Kuda Markup (.kdm) syntax or duplicate declaration error.", "remediation": "Check component tags, braces, attributes, and unique component/signal names."}, true
+	case code == "KD6001":
+		return map[string]string{"code": code, "category": "kdm", "summary": "Raw HTML inline event handler attribute (on*) is forbidden in .kdm.", "remediation": "Replace onclick=\"...\" with a typed event binding such as @click={handler}."}, true
+	case code == "KD6002":
+		return map[string]string{"code": code, "category": "kdm", "summary": "Dangerous raw HTML tag (<script>, <object>, <embed>, <applet>, <base>, <iframe srcdoc>, or <meta refresh>) is forbidden in .kdm.", "remediation": "Remove raw executable tags and model interactive behavior in an @island component."}, true
+	case code == "KD6003":
+		return map[string]string{"code": code, "category": "kdm", "summary": "Unsafe URL scheme (e.g. javascript:, vbscript:, data:text/html) rejected in .kdm attribute.", "remediation": "Use relative paths or http:, https:, mailto:, or tel: URLs."}, true
+	case code == "KD6004":
+		return map[string]string{"code": code, "category": "kdm", "summary": "Compile-time accessibility (A11y) or interactive @for key error/warning in .kdm.", "remediation": "Add alt on <img>, text/aria-label on <button>, and key={...} on @for inside @island components."}, true
+	case code == "KD6005":
+		return map[string]string{"code": code, "category": "kdm", "summary": "Unsafe CSS inside .kdm <style> block (javascript:, expression(, @import, behavior:, or unbalanced braces).", "remediation": "Keep scoped <style> blocks pure and free of external @import or legacy executable CSS constructs."}, true
+	case code == "KD6006":
+		return map[string]string{"code": code, "category": "kdm", "summary": "Missing Plan 9 capability declaration or invalid @island handler structure in .kdm.", "remediation": "Declare subsuming uses /dom/<id>:rw (or /nav:ctl) rows on the @island component."}, true
+	case code == "KD6007":
+		return map[string]string{"code": code, "category": "kdm", "summary": "Cyclic reactive derived dependency DAG detected in .kdm @island component.", "remediation": "Break the cycle between derived signals so dependencies form a finite DAG."}, true
+	case code == "KD6008":
+		return map[string]string{"code": code, "category": "kdm", "summary": "Component formal verification failure (@invariant, @ensures(old(...)), @eventually/@fair liveness, or invalid placement).", "remediation": "Inspect the counterexample event trace or lasso cycle from kuda_kdm_verify and strengthen guards or transitions."}, true
+	case strings.HasPrefix(code, "KD6"):
+		return map[string]string{"code": code, "category": "kdm", "summary": "Kuda Markup (.kdm) compile-time security, A11y, CSS, capability, or verification diagnostic.", "remediation": "Run kuda_kdm_check or kuda_kdm_verify for exact spans and counterexamples."}, true
 	default:
 		return nil, false
 	}

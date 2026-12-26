@@ -156,6 +156,9 @@ func TestVerifiedCheckoutProofTLA_LeanAndNodeWasmParity(t *testing.T) {
 	if !cp.LeanCSTValid {
 		t.Fatalf("Lean 4 CST validation failed: %s\nLean source:\n%s", cp.LeanCSTError, cp.Lean)
 	}
+	if !strings.Contains(cp.Lean, "≠") {
+		t.Fatalf("expected Lean 4 propositional inequality ≠ in emitted Lean source:\n%s", cp.Lean)
+	}
 
 	// Verify deterministic .kdmproof.json receipt sealing.
 	receiptBytes1, err := kdm.MarshalProofReceipt(cp.Receipt)
@@ -263,9 +266,9 @@ console.log(JSON.stringify({ wasm_bytes: wasmBytes.byteLength, opens: openCount,
 	if err := json.Unmarshal(out, &stats); err != nil {
 		t.Fatalf("parse Node output: %v\n%s", err, string(out))
 	}
-	t.Logf("Checkout VERIFIED: states=%d edges=%d dag_depth=%d wasm=%d B lean_cst=%v tla_sha=%s node=%s",
+	t.Logf("Checkout VERIFIED: states=%d edges=%d dag_depth=%d wasm=%d B lean_cst=%v lean_sha=%s tla_sha=%s node=%s",
 		cp.StatesExplored, cp.TransitionsExplored, cp.DAG.MaxDepth, art.WasmBytes,
-		cp.LeanCSTValid, cp.TLASHA256[:12], strings.TrimSpace(string(out)))
+		cp.LeanCSTValid, cp.LeanSHA256, cp.TLASHA256[:12], strings.TrimSpace(string(out)))
 }
 
 func TestVerifyCatchesEmptyCartCheckoutSafetyBug(t *testing.T) {

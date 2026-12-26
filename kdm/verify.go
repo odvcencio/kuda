@@ -459,7 +459,8 @@ func VerifyComponent(pkg string, comp *ComponentDecl, srcSHA256 string, opts ...
 
 	proof.Verified = len(proof.Counterexamples) == 0 && proof.DAG.Valid && proof.Exhausted &&
 		len(proof.InvariantsProven) == len(model.invariants) &&
-		len(proof.LivenessProven) == len(liveSpecs)
+		len(proof.LivenessProven) == len(liveSpecs) &&
+		proof.LeanCSTValid
 
 	// Proof 5: Seal deterministic .kdmproof.json receipt.
 	proof.Receipt = buildProofReceipt(srcSHA256, proof, opt)
@@ -1190,7 +1191,7 @@ func formatLeanExpr(e Expr, sigTypes map[string]string) string {
 		case "==":
 			op = "="
 		case "!=":
-			op = "!="
+			op = "≠"
 		}
 		l := formatLeanExpr(x.Left, sigTypes)
 		r := formatLeanExpr(x.Right, sigTypes)
