@@ -110,24 +110,25 @@ Commands:
                           Compile Kuda source or project (with .kuda/cache/), emit .kdreceipt.json, and optional SLSA v1.0 + CycloneDX SBOM
   verify-receipt <artifact|gopkg-dir> <file.slsa.json> [--sbom file.cdx.json] [--allow-import ...] [--json]
                           Verify SLSA v1.0 provenance, optional CycloneDX 1.5 SBOM, and ELF/WASM/JS/GoPkg hardening
-  web-build [-o dir] <file.kd>
-                          Emit zero-node_modules std/web + std/gfx3d bundle (HTML, JS, WASM, WGSL/GLSL/MSL)
+  web-build [-o dir] <file.kd|file.kdm>
+                          Emit zero-node_modules std/web + std/gfx3d or .kdm Kuda Markup bundle (CSP, SRI, WASM, shaders)
   scene-render [--backend=auto|vulkan|metal|browser|mock] [--width 256] [--height 256] [-o frame.ppm|dir]
                           Render standalone scene3d on native GPU (Vulkan/Metal) or emit browser /gpu bundle
   run <file.kd|dir|kuda.toml>
                           Compile via C23 + ftlc -O3 and execute natively
   cell-run <file.kd>      Compile & execute inside a hardened Tier-1 cells sandbox
-  check <dir|file|kuda.toml>
-                          Incremental overlay Merkle check or multi-file project verification
+  check <dir|file.kd|file.kdm|kuda.toml>
+                          Incremental overlay Merkle check, .kdm safety/A11y check, or multi-file project verification
   test <dir|file|kuda.toml>
                           Merkle reverse-DAG test selection & hermetic execution
   verify [--emit-tla dir] [--emit-lean dir] <file.kd>
-                          Deterministic PBT, static proofs, & TLA+/Lean 4 export
+                          Deterministic PBT, static contracts, rfork attenuation, & TLA+/Lean 4 export
   arb <compile|verify|eval> <file.arb> [--out-dir dir] [--json]
                           Compile, formally verify (TLA+/Lean 4), or evaluate Arbiter DSL policies
   bootstrap [--json] [--keep-dir dir] [--skip-parser-parity]
                           Run Stage-1->2->3 self-hosting cryptographic fixed-point bootstrap
-  fmt [-w] <file.kd>      Canonical zero-config source formatter
+  fmt [-w] [--check] <file.kd|file.kdm>
+                          Canonical zero-config source formatter for .kd and .kdm
   explain [--line N] <file.kd>
                           Expand @derive, @wire layouts, uses rows, & sandbox policy
   explain-error [--all] [--json] <KDxxxx>

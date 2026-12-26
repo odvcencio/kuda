@@ -7,9 +7,9 @@ Thank you for contributing to Kuda (`δ&`). Every change should preserve Kuda's 
 ### Prerequisites
 
 - **Go** `1.26.11` or newer
-- **Dependencies**:
-  - `github.com/odvcencio/gotreesitter` resolves directly from GitHub (`v1.0.0-rc.4`)
-  - Sibling checkout `../cells` (`github.com/odvcencio/cells`, branch `feat/ftlc-dataplane`) while tagged releases are pending
+- **Dependencies** (zero `replace` directives in `go.mod`):
+  - `github.com/odvcencio/gotreesitter v1.0.0-rc.4` (direct from GitHub)
+  - `github.com/odvcencio/cells v0.5.0` (direct from GitHub)
   - Optional: `../arbiter` (for full 7-file `dsl/arbiter` corpus tests; override with `ARBITER_DIR`)
 - **Optional toolchain binaries** (auto-discovered via env vars, `PATH`, and standard user install paths):
   - `ftlc` (`$FTLC`, `PATH`, `~/.local/bin/ftlc`, or `~/.ftlc/bin/ftlc`) — required for `c23`, `gopkg` AVX2 `.s`, `cellrun`, `selfhost`, and `legacy` C23 oracle checks

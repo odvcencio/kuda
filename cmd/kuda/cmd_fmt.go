@@ -1,30 +1,47 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/kdm"
 )
 
 func cmdFmt(args []string) error {
 	fs := flag.NewFlagSet("fmt", flag.ContinueOnError)
 	write := fs.Bool("w", false, "write formatted output back to source files")
-	if err := fs.Parse(args); err != nil {
+	checkOnly := fs.Bool("check", false, "exit non-zero if any file is not canonically formatted")
+	pos, _, err := parseInterspersedMulti(fs, args)
+	if err != nil {
 		return err
 	}
-	if fs.NArg() < 1 {
-		return fmt.Errorf("missing input <file.kd>")
+	if len(pos) < 1 {
+		return fmt.Errorf("missing input <file.kd|file.kdm>")
 	}
-	for _, f := range fs.Args() {
+	var unformatted []string
+	for _, f := range pos {
 		src, err := os.ReadFile(f)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", f, err)
 		}
-		formatted, err := frontend.Format(src)
+		var formatted []byte
+		if filepath.Ext(f) == ".kdm" {
+			formatted, err = kdm.FormatKDM(src)
+		} else {
+			formatted, err = frontend.Format(src)
+		}
 		if err != nil {
 			return fmt.Errorf("format %s: %w", f, err)
+		}
+		if *checkOnly {
+			if !bytes.Equal(src, formatted) {
+				unformatted = append(unformatted, f)
+			}
+			continue
 		}
 		if *write {
 			if err := os.WriteFile(f, formatted, 0o644); err != nil {
@@ -33,6 +50,9 @@ func cmdFmt(args []string) error {
 		} else {
 			os.Stdout.Write(formatted)
 		}
+	}
+	if len(unformatted) > 0 {
+		return fmt.Errorf("files not canonically formatted: %v", unformatted)
 	}
 	return nil
 }

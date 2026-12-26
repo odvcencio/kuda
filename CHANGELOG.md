@@ -5,6 +5,30 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-26
+
+Phase 7 release adding `.kdm` Kuda Markup, deep built-in language primitives, real Plan 9 lexical namespace isolation, OWASP-hardened browser web/JS stacks, static Design-by-Contract verification, upgraded Stage-3 self-hosting, and a **100% standalone zero-`replace` `go.mod`**.
+
+### Added
+
+- **`.kdm` Kuda Markup (`kdm/`, `examples/app.kdm`, `docs/KUDA_MARKUP.md`)**
+  - Exact-span lexer, parser, canonical `FormatKDM`, compile-time OWASP/A11y/capability checker (`KD6000`–`KD6006`), zero-VDOM static-chunk fusion (`4.839 ns/op`, `0 allocs/op`), and streaming SSR (`0 B` client JS/WASM on static pages).
+  - `@island` components with `signal`/`derived`/handlers compile to freestanding sub-2 KiB `wasm32` (`866–906 B`) emitting 24-byte `GSXM` DOM patches with Nonce CSP Level 3 and `sha384-` SRI hashes.
+  - Integrated across `kuda check`, `kuda fmt [--check]`, `kuda web-build`, `lsp/` (`6/6` tests), `editors/{vscode,neovim,zed}`, and `mcp/` (`14` tools, `4` prompts).
+- **Deep Language Primitives (`frontend/`, `emit/c23`, `emit/wasm32`, `emit/gopkg`, `examples/primitives_showcase.kd`)**
+  - Built-in `@grad` reverse-mode autodiff synthesis (`<fn>_grad`, `KD2602`, `5,965 B` `wasm32` / `allocates: null`), `@requires`/`@ensures` contracts (`KD2601`), `cap` typed schema openers, compile-time `const`/unit folding, dimensional unit arithmetic + `money_mul_bps`, `?T` optionals (`is_some`/`is_none`/`unwrap_or`), enum `match` payload destructuring, `vec4f`/`vec4i` SIMD operators, `str::*`, and `arena::*`.
+  - Real zero-alloc stack-snapshotted Plan 9 lexical namespace runtime (`#ifdef KD_NEED_PLAN9_NS`: `rfork`, `mount`, `bind` union order, `p9::*`, `memfs`) in `emit/c23` while keeping `examples/hello_cell.kd` at `1,280 B`.
+  - Full `0xFD` `simd128` + freestanding primitives + opt-in `rfork`/`mount`/`bind` host calls in `emit/wasm32`; full primitive parity + `@grad` in Plan 9 `.s` in `emit/gopkg`.
+- **Static Contracts & Plan 9 Attenuation (`verify/contracts.go`, `kuda verify`)**
+  - Interval + difference-logic contract prover (`PROVEN_STATIC` / `COUNTEREXAMPLE` / `RUNTIME_GUARD_REQUIRED`), `VerifyNamespaceAttenuation` across `rfork`/`mount`/`bind`/`uses`, and Lean 4 contract theorem export.
+- **OWASP-Hardened Presentation & Browser Bridge (`std/web/`, `emit/js/`)**
+  - Branded safe types, Nonce CSP Level 3, Trusted Types, COOP/COEP, `sha384-` SRI, scoped `@layer` CSS + WCAG AA contrast audits, declarative motion (`prefers-reduced-motion`), `AuditA11y` (7 rules), streaming SSR, typed `FormSchema`, runtime DOM sink guards, prototype-pollution immunity, enforced JS Plan 9 capability attenuation, and GoSX same-origin prefetch + view-transition `nav_loader.min.js` (`2,034 B` raw / `1,093 B` gz).
+- **Upgraded Self-Hosted Compiler (`selfhost/compiler.kd`)**
+  - `4,214` LOC (`139,253 B`) natively supporting `defer` LIFO unwinding, `arena` lexical scopes, physical units/`const` folding, and `@requires` runtime traps; Stage-2 == Stage-3 fixed point (`253,095 B` C / `116,224 B` ELF, `75/75` zero-alloc functions).
+- **Standalone Public Dependencies (`go.mod`, `go.sum`)**
+  - Dropped all `replace` directives; pins `github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0` directly from GitHub (`go install github.com/odvcencio/kuda/cmd/kuda@latest`).
+  - `46/46` (`100%`) `KDxxxx` diagnostic catalog coverage (incl. `KD2601..KD2602` & `KD6000..KD6006`).
+
 ## [0.1.0] - 2026-12-26
 
 Initial public release of the Kuda (`δ&`) toolchain, runtime libraries, formal verification stack, self-hosted compiler, and developer/agent tooling.

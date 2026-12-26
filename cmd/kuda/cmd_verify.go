@@ -51,8 +51,20 @@ func cmdVerify(args []string) (int, error) {
 		return 1, err
 	}
 
+	contractRep, cerr := verify.CheckModuleContracts(mod, src)
+	if cerr != nil {
+		return 1, cerr
+	}
+
 	if *asJSON {
-		raw, err := json.MarshalIndent(rep, "", "  ")
+		payload := struct {
+			*verify.ModuleReport
+			Contracts *verify.ContractReport `json:"contracts,omitempty"`
+		}{
+			ModuleReport: rep,
+			Contracts:    contractRep,
+		}
+		raw, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
 			return 1, err
 		}
@@ -64,6 +76,12 @@ func cmdVerify(args []string) (int, error) {
 				len(rep.Ledger.ProvenStatic), len(rep.Ledger.UnprovenObligations),
 				rep.Ledger.ModelCheckedStates, len(rep.Ledger.LassoViolations))
 		}
+		if contractRep != nil {
+			fmt.Printf("  contracts: total=%d proven_static=%d counterexamples=%d runtime_guards=%d guards_elided=%d attenuation_ok=%v\n",
+				contractRep.Summary.TotalObligations, contractRep.Summary.ProvenStatic,
+				contractRep.Summary.Counterexamples, contractRep.Summary.RuntimeGuards,
+				contractRep.Summary.GuardsElided, contractRep.Summary.AttenuationOK)
+		}
 		if len(rep.TLAFiles) > 0 {
 			fmt.Printf("  tla+:   %v\n", rep.TLAFiles)
 		}
@@ -71,7 +89,9 @@ func cmdVerify(args []string) (int, error) {
 			fmt.Printf("  lean4:  %s\n", rep.LeanFile)
 		}
 	}
-	if !rep.OK() {
+	contractsOK := contractRep == nil || (contractRep.Summary.Counterexamples == 0 && contractRep.Summary.AttenuationOK)
+	hasChecks := len(rep.Reports) > 0 || (contractRep != nil && (contractRep.Summary.TotalObligations > 0 || contractRep.Attenuation != nil))
+	if rep.Failed > 0 || !contractsOK || !hasChecks {
 		return 1, nil
 	}
 	return 0, nil

@@ -12,13 +12,13 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 | `kuda cell-run examples/hello_cell.kd --cap9p --diff-opt` | **`1,472 B` static ELF** | `10.6–83.1 ms` compile / **`26.4–43.3 ms`** Tier-1 exec | Tier-1 `linux-ns` (`cells-zygote`), Landlock ABI 7, `overlayfs`, `--network none`, 52-insn Seccomp (`416 B`), `cap9p` 9P2000.L (`zero_alloc=true`), `allocates: null` |
 | `kuda build --target=gopkg --emit-parity-test examples/gopkg_kernel.kd` | **`939 B` AVX2 `.text`** (`4` `NOSPLIT` Plan 9 `.s` kernels) | **`28.3–36.2 ms`** | `CGO_ENABLED=0` `go vet` + 1,000-trial `.s == purego` parity + 16K `f32` dot product + `-race` + `wasip1/wasm` & `darwin/arm64` |
 | `kuda build --target=wasm32 examples/gosx_island.kd` | **`1,089 B` raw / `733 B` gz** | **`5.09 ms`** | Freestanding `wasm32+simd128` (incl. `@derive` helpers), live Node `GSXM` `ABIVersion=5`, `0` leaked `Fid`s |
-| `kuda build --target=js --nav-loader` | **`1,417 B` raw / `796 B` gz** | **`0.91 ms`** | Standalone managed navigation loader (`0 B` growth after Alef concurrency) |
+| `kuda build --target=js --nav-loader` | **`2,034 B` raw / `1,093 B` gz** | **`0.91 ms`** | Hardened same-origin `prefetch` + view-transition loader (>6x smaller than GoSX `13.1 KiB`) |
 | `kuda web-build examples/web_3d_app.kd` | **`16,061 B` raw / `6,779 B` gz** (web+wasm) + `6,259 B` shaders | **`7.81 ms`** | XSS-safe SSR HTML, `1,245 B` `app.wasm`, `naga`-valid WGSL + GLSL 300 es + MSL, `zero_drift_ok: true`, live Node DOM + `/gpu` |
 | `kuda scene-render --backend=vulkan --width=256 --height=256` | `196,623 B` P6 PPM | `16.88 ms` device | Standalone `scene3d` (`0` `std/web` deps), live Vulkan 1.3 (`llvmpipe`), `37,253/65,536` lit pixels (`56.8%`), `sha256=2a4fbea9...c80f3` |
 | `kuda check examples/workspace_demo` | 2 pkgs, 15 fns | `5.37 ms` cold -> **`4.91 ms` warm** (`cache_hit=true`) | Multi-file `kuda.toml`, `std::core`, generics, `@derive(Eq, Wire, Json)`, `.kuda/cache/` |
 | `kuda verify --include-tests --emit-tla --emit-lean examples/verify_wal.kd` | `.tla` + `.cfg` + `.lean` | **`7.26–21.78 ms`** | `3/3` hermetic `memfs::faulty` + `simclock::virtual` checks + TLC & Lean 4 export |
 | `kuda emit-c23-parser` | **`313,088 B` static ELF** (`18,703 B` engine `.text`) | `124.5–185.7 ms` compile / **`34.8–39.2 ms`** parity | **`100/100` exact CST S-expr parity** (`828,785 B`, `sha256=1c70a0ac...56c1`), `0/16` allocs/syscalls |
-| `kuda bootstrap` (`selfhost/compiler.kd`, `3,640` LOC) | `stage2 == stage3`: **`218,201 B` C / `101,312 B` ELF** | `2.12–2.68 ms` self-emit / `0.348 s` 3-stage | **`FixedPointC=true`**, **`FixedPointBin=true`**, `65/65` zero-alloc, novel `1,408 B` ELF OK, `3/3` negative diags |
+| `kuda bootstrap` (`selfhost/compiler.kd`, `4,214` LOC) | `stage2 == stage3`: **`253,095 B` C / `116,224 B` ELF** | `2.16–2.36 ms` self-emit / `0.375 s` 3-stage | **`FixedPointC=true`**, **`FixedPointBin=true`**, `75/75` zero-alloc, `defer`/`arena`/units/`@requires`, novel `2,560 B` ELF OK |
 | `kuda port cobol --verify --cases=1000` / `fortran` | `.kd` + `.c` + `.port-receipt.json` | `125–245 ms` | **`1000/1000` oracle PASS** (`max_abs_err=0.000e+00`, `zero_alloc=true`, Lean 4 CST-valid receipts) |
 
 ---
@@ -27,9 +27,9 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 
 ### 2.1 Self-Hosting Cryptographic Fixed Point (`selfhost/RESULTS.md`)
 
-- `stage1.c`: `424,513 B` (`aba7d652ebbb013c261ae917a963dbdbd6c36c1e57dff6b381ae685aa91d9917`), `stage1` ELF: `103,744 B` (`326fe58b31bdfc812acfb5bed28f70937f85a74b1557948c5a337b35abac27d2`)
-- `stage2.c == stage3.c`: **`218,201 B`** (`4d831b23eb5c922b2e413a183421cec5b952204c47ed15ce48feb6c1f85477ef`)
-- `stage2 == stage3` ELF: **`101,312 B`** (`06540c271260de0041b214b6d20160b479fbde244cd10042311468e3c5ddff78`), `65/65` functions `allocates: null`
+- `stage1.c`: `485,766 B` (`1ad62564f91544d731485cfd7b846ebfec3062c7ceae32167aa65b42d3294d13`), `stage1` ELF: `118,208 B` (`fb2111ada0461a7948a808dc67cf2a94780063366d3f642f6bc20876edc2ca11`)
+- `stage2.c == stage3.c`: **`253,095 B`** (`0543934da7b9f5e7e0dff8a172e201a5ffe8d779a41540b1b8ebbceda0a8830f`)
+- `stage2 == stage3` ELF: **`116,224 B`** (`af0699e178b9b5d49197d7240f38eef68c7fa6c2e3e07f6d600f4a86440c5cc8`), `75/75` functions `allocates: null`
 
 ### 2.2 Arbiter-over-Kuda DSL (`dsl/arbiter/RESULTS.md`, `payments_guard.arb`)
 
@@ -88,12 +88,26 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 | Supply-Chain Attestation | `kuda build --attest` / `verify-receipt` | SLSA v1.0 (`*.slsa.json`) + CycloneDX 1.5 (`*.cdx.json`) + `AuditELF`/`AuditWASM`/`AuditJS`/`AuditGoPkg`; 1-byte tamper rejected |
 | LSP 3.17 + Editors | `lsp/`, `editors/{vscode,neovim,zed}` | All 12 core LSP 3.17 capabilities + `acid/inspect`, `highlights.scm` semantic tokens, UTF-16 & cross-file rename; `5/5` `-race` PASS |
 | MCP Server | `mcp/`, `kuda mcp` | MCP `2025-03-26` zero-dep stdio (newline + `Content-Length`), `12` tools, `9` resources, `3` prompts |
-| Diagnostic Catalog | `frontend/diag_catalog.go`, `kuda explain-error` | **`37/37` (`100%`)** emitted `KDxxxx` codes documented; `37/37` `GoodExample` snippets `0` CST errors |
+| Diagnostic Catalog | `frontend/diag_catalog.go`, `kuda explain-error` | **`46/46` (`100%`)** emitted `KDxxxx` codes documented (incl. `KD2601..KD2602` & `KD6000..KD6006`); all `GoodExample` snippets `0` CST errors |
 | Crash-Resistance Fuzzing | `frontend/`, `pkg/`, `dsl/arbiter/` (`3s` each) | **`473,555` total execs, `0` panics/crashes** (`2,659` frontend, `309,377` manifest, `161,519` Arbiter) |
 
 ---
 
-## 4. Reproduction
+## 4. Phase 7 Deep Primitives, `.kdm` Kuda Markup & Hardened Web
+
+| Area | Package / Command | Verified Result |
+| :--- | :--- | :--- |
+| `.kdm` Kuda Markup SSR | `kdm/` (`BenchmarkSSRStaticFragment`) | **`4.839 ns/op` \| `0 B/op` \| `0 allocs/op`**; static page `client_js=0 B`, `client_wasm=0 B`, `script-src 'none'` |
+| `.kdm` `@island` WASM32 | `kdm/`, `kuda web-build examples/app.kdm` | `Counter.wasm`: **`866 B` (`examples/app.kdm`) / `906 B` (test)**, `0 B` client JS, `sha384-` SRI, 1,008 live Node `GSXM` events |
+| Plan 9 `rfork` / `bind` C23 | `emit/c23/` (`ftlc -O3 --facts`) | `rfork` iso `11,840 B` / `bind` union `11,200 B` / SIMD+str+arena `22,464 B` (`zero_alloc=true`); `hello_cell.kd` stays **`1,280 B`** |
+| `wasm32+simd128` Primitives | `emit/wasm32/` | `2,079 B` (`0` host imports, `0xFD` `simd128` + `str::*`/`?T`/`arena::*`/`money_mul_bps`); `rfork` host `305 B` |
+| Static Contracts + `rfork` | `verify/contracts.go`, `kuda verify` | `PROVEN_STATIC` / `COUNTEREXAMPLE` / `RUNTIME_GUARD_REQUIRED`, `VerifyNamespaceAttenuation`, Lean 4 CST-valid export |
+| OWASP `std/web` + `emit/js` | `std/web/`, `emit/js/` | `66` URL + `8` attr + `11` CSS vectors blocked, `blockedSinks >= 22`, `deniedCaps >= 5`, `Object.prototype` immune, `AuditA11y` 7/7, WCAG AA |
+| Standalone `go.mod` | `go.mod` / `go.sum` | **0 `replace` directives** (`gotreesitter v1.0.0-rc.4` + `cells v0.5.0`) |
+
+---
+
+## 5. Reproduction
 
 ```bash
 make build

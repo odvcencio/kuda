@@ -14,6 +14,7 @@ import (
 	"github.com/odvcencio/kuda/check"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/ir"
+	"github.com/odvcencio/kuda/kdm"
 	"github.com/odvcencio/kuda/lsp"
 	"github.com/odvcencio/kuda/pkg"
 	"github.com/odvcencio/kuda/verify"
@@ -32,6 +33,25 @@ func cmdCheck(args []string) (int, error) {
 	}
 
 	t0 := time.Now()
+	if filepath.Ext(target) == ".kdm" {
+		src, rerr := os.ReadFile(target)
+		if rerr != nil {
+			return 1, fmt.Errorf("read %s: %w", target, rerr)
+		}
+		file, pdiags := kdm.Parse(target, src)
+		cdiags := kdm.Check(file)
+		all := append(pdiags, cdiags...)
+		if len(all) > 0 {
+			fmt.Fprintln(os.Stderr, kdm.RenderDiagnostics(all))
+		}
+		fmt.Printf("check %s: pkg=%s components=%d diags=%d (%.2f ms)\n",
+			target, file.Package, len(file.Components), len(all),
+			float64(time.Since(t0).Microseconds())/1000.0)
+		if kdm.HasErrors(all) {
+			return 1, nil
+		}
+		return 0, nil
+	}
 	if isKudaProject(target) {
 		defTarget := defaultProjectTarget(target)
 		mod, proj, cerr := compileProjectTarget(target, defTarget, *noCache)
@@ -85,6 +105,25 @@ func cmdTest(args []string) (int, error) {
 	}
 
 	t0 := time.Now()
+	if filepath.Ext(target) == ".kdm" {
+		src, rerr := os.ReadFile(target)
+		if rerr != nil {
+			return 1, fmt.Errorf("read %s: %w", target, rerr)
+		}
+		file, pdiags := kdm.Parse(target, src)
+		cdiags := kdm.Check(file)
+		all := append(pdiags, cdiags...)
+		if len(all) > 0 {
+			fmt.Fprintln(os.Stderr, kdm.RenderDiagnostics(all))
+		}
+		fmt.Printf("check %s: pkg=%s components=%d diags=%d (%.2f ms)\n",
+			target, file.Package, len(file.Components), len(all),
+			float64(time.Since(t0).Microseconds())/1000.0)
+		if kdm.HasErrors(all) {
+			return 1, nil
+		}
+		return 0, nil
+	}
 	if isKudaProject(target) {
 		mod, proj, cerr := compileProjectTarget(target, ir.TargetC23, *noCache)
 		if cerr != nil {

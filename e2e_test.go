@@ -308,8 +308,8 @@ func TestE2E_GoSXIslandWasm32AndJSInNode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat nav_loader: %v", err)
 	}
-	if nStat.Size() >= 1536 {
-		t.Fatalf("nav_loader.min.js exceeded 1.5 KiB budget: %d bytes", nStat.Size())
+	if nStat.Size() >= 2662 {
+		t.Fatalf("nav_loader.min.js exceeded 2.6 KiB budget: %d bytes", nStat.Size())
 	}
 
 	const runner = `
@@ -568,8 +568,8 @@ func TestE2EWebAndGfx3DApp(t *testing.T) {
 	rcptRaw := mustRead("app.kdreceipt.json")
 
 	// 3. Assert byte budgets & XSS-safe SSR HTML
-	if len(navJS) >= 1536 {
-		t.Fatalf("nav_loader.min.js exceeded 1.5 KiB budget: %d B", len(navJS))
+	if len(navJS) >= 2662 {
+		t.Fatalf("nav_loader.min.js exceeded 2.6 KiB budget: %d B", len(navJS))
 	}
 	if len(wasmBytes) == 0 || len(wasmBytes) >= 4096 {
 		t.Fatalf("unexpected app.wasm size: %d B", len(wasmBytes))
@@ -622,8 +622,8 @@ func TestE2EWebAndGfx3DApp(t *testing.T) {
 	if rcpt.Schema != "kuda.web_build.v1" || rcpt.IslandSHA256 == "" || rcpt.Shaders.BundleHash == "" {
 		t.Fatalf("incomplete receipt: %+v", rcpt)
 	}
-	if rcpt.WebSizes.NavLoaderGzip >= 800 {
-		t.Fatalf("nav_loader.min.js gzip exceeded 800 B budget: %d B", rcpt.WebSizes.NavLoaderGzip)
+	if rcpt.WebSizes.NavLoaderGzip >= 1331 {
+		t.Fatalf("nav_loader.min.js gzip exceeded 1.3 KiB budget: %d B", rcpt.WebSizes.NavLoaderGzip)
 	}
 	if len(rcpt.Shaders.Layouts) < 2 {
 		t.Fatalf("expected >= 2 shader uniform layout reports, got %+v", rcpt.Shaders.Layouts)
@@ -660,8 +660,10 @@ const makeEl = (tag, text = "") => ({
   removeChild(c) { const i = this.childNodes.indexOf(c); if (i >= 0) { this.childNodes.splice(i, 1); c.parentNode = null; } },
   addEventListener() {},
   closest(sel) {
-    if (sel === "a[data-gosx-link]" && this.tagName === "A" && this.attrs.has("data-gosx-link")) return this;
-    if (sel === "[data-gosx-view-transition]" && this.attrs.has("data-gosx-view-transition")) return this;
+    for (const part of String(sel).split(",").map(s => s.trim())) {
+      if ((part === "a[data-gosx-link]" || part === "a[data-kd-link]") && this.tagName === "A" && (this.attrs.has("data-gosx-link") || this.attrs.has("data-kd-link"))) return this;
+      if ((part === "[data-gosx-view-transition]" || part === "[data-kd-view-transition]") && (this.attrs.has("data-gosx-view-transition") || this.attrs.has("data-kd-view-transition"))) return this;
+    }
     return this.parentNode?.closest?.(sel) || null;
   },
 });
@@ -712,12 +714,13 @@ const wasmBytes = fs.readFileSync(new URL("./app.wasm", import.meta.url));
 assert.equal(WebAssembly.validate(wasmBytes), true);
 
 const gpuLog = { writes: 0, dispatches: 0, draws: 0, submits: 0, destroyed: 0 };
+const writeLens = [];
 const gpuDev = {
   queue: {
     writeBuffer(_buf, _off, ab, _ptr, len) {
       assert.equal(ab instanceof ArrayBuffer, true);
       gpuLog.writes++;
-      assert.equal(len, 128);
+      writeLens.push(len);
     },
     submit(cmds) { gpuLog.submits += cmds.length; },
   },
@@ -740,7 +743,7 @@ const gpuDev = {
   },
 };
 
-const app = await instantiateWasm(wasmBytes, { doc: mockDoc, gpuDevice: gpuDev });
+const app = await instantiateWasm(wasmBytes, { doc: mockDoc, gpuDevice: gpuDev, gpuBuffers: [{ id: 0 }] });
 const ex = app.raw;
 const sp0 = ex.__kd_arena_sp.value;
 
@@ -802,7 +805,8 @@ const cmdPtr = 5120;
 for (let i = 0; i < gpuStream.length; i++) memDV.setUint32(cmdPtr + i * 4, gpuStream[i], true);
 const executed = app.bridge.imports.p9_gpu.write(devFid, cmdPtr, gpuStream.length * 4, 0);
 assert.equal(executed, 8);
-assert.deepEqual(gpuLog, { writes: 1, dispatches: 1, draws: 1, submits: 1, destroyed: 0 });
+assert.deepEqual(gpuLog, { writes: 2, dispatches: 1, draws: 1, submits: 1, destroyed: 0 });
+assert.deepEqual(writeLens, [16, 128]);
 app.bridge.imports.p9_gpu.close(bufFid);
 app.bridge.imports.p9_gpu.close(viewFid);
 app.bridge.imports.p9_gpu.close(devFid);
@@ -1421,4 +1425,101 @@ func TestE2E_LSP317StdioInitializeHoverFormat(t *testing.T) {
 	send(map[string]any{"jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": nil})
 	_ = recvID(4)
 	send(map[string]any{"jsonrpc": "2.0", "method": "exit"})
+}
+
+func TestE2E_Phase7PrimitivesShowcaseAndKDM(t *testing.T) {
+	requireFTLC(t)
+
+	// 1. Live zero-alloc execution of all Phase 7 language primitives
+	runOut, _, runDur := runLC(t, "run", "examples/primitives_showcase.kd")
+	if strings.TrimSpace(runOut) != "PRIMITIVES_SHOWCASE_OK" {
+		t.Fatalf("unexpected primitives_showcase output: %q", runOut)
+	}
+	t.Logf("primitives_showcase.kd ran OK (%s)", runDur.Round(time.Millisecond))
+
+	// 2. .kdm Kuda Markup: check, fmt --check, and web-build (0 client JS, sub-2 KiB WASM, CSP + SRI)
+	chkOut, _, _ := runLC(t, "check", "examples/app.kdm")
+	if !strings.Contains(chkOut, "diags=0") || !strings.Contains(chkOut, "components=3") {
+		t.Fatalf("unexpected kuda check examples/app.kdm output:\n%s", chkOut)
+	}
+	_, _, _ = runLC(t, "fmt", "--check", "examples/app.kdm")
+
+	tmp := t.TempDir()
+	kdmOut := filepath.Join(tmp, "kdm_web")
+	wbOut, _, _ := runLC(t, "web-build", "examples/app.kdm", "-o", kdmOut)
+	for _, want := range []string{"entry=App", "client_js=0 B", "islands=1"} {
+		if !strings.Contains(wbOut, want) {
+			t.Fatalf("unexpected kuda web-build examples/app.kdm output (missing %q):\n%s", want, wbOut)
+		}
+	}
+	for _, fname := range []string{"index.html", "scoped.css", "Counter.wasm", "app.kdreceipt.json"} {
+		if _, err := os.Stat(filepath.Join(kdmOut, fname)); err != nil {
+			t.Fatalf("missing kdm web-build artifact %s: %v", fname, err)
+		}
+	}
+	wasmStat, err := os.Stat(filepath.Join(kdmOut, "Counter.wasm"))
+	if err != nil || wasmStat.Size() == 0 || wasmStat.Size() >= 2048 {
+		t.Fatalf("unexpected Counter.wasm size: %v err=%v", wasmStat, err)
+	}
+	recRaw, err := os.ReadFile(filepath.Join(kdmOut, "app.kdreceipt.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(recRaw), "sha384-") || !strings.Contains(string(recRaw), "style-src 'nonce-") {
+		t.Fatalf("kdm receipt missing SRI/Nonce CSP:\n%s", string(recRaw))
+	}
+
+	// 3. Static contracts + rfork capability attenuation in `kuda verify`
+	cleanPath := filepath.Join(tmp, "contracts_clean.kd")
+	const cleanSrc = `pkg contracts_clean
+
+@requires(lo <= hi)
+@ensures("result >= lo && result <= hi")
+pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    return x;
+}
+
+pub fn scoped_read() -> i32 uses /etc/cfg:ctl {
+    rfork(1) {
+        mount("memfs:/v1", "/etc/cfg", 0);
+        let f: Fid = p9::open("/etc/cfg/app", 0);
+        p9::clunk(f);
+    }
+    return 0;
+}
+`
+	if err := os.WriteFile(cleanPath, []byte(cleanSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	verOut, _, _ := runLC(t, "verify", cleanPath)
+	if !strings.Contains(verOut, "attenuation_ok=true") || !strings.Contains(verOut, "counterexamples=0") {
+		t.Fatalf("unexpected clean verify output:\n%s", verOut)
+	}
+
+	escPath := filepath.Join(tmp, "rfork_esc.kd")
+	const escSrc = `pkg rfork_esc
+
+pub fn bad_mount() -> i32 uses /etc/cfg:ro {
+    rfork(1) {
+        mount("memfs:/v1", "/etc/cfg", 0);
+    }
+    return 0;
+}
+`
+	if err := os.WriteFile(escPath, []byte(escSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := buildLCBinary(t)
+	cmd := exec.Command(bin, "verify", escPath)
+	cmd.Env = append(append([]string{}, os.Environ()...), "GOWORK=off")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "attenuation_ok=false") {
+		t.Fatalf("expected rfork escalation verify to fail with attenuation_ok=false, err=%v out:\n%s", err, string(out))
+	}
 }

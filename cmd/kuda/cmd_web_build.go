@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	emitjs "github.com/odvcencio/kuda/emit/js"
 	"github.com/odvcencio/kuda/ir"
+	"github.com/odvcencio/kuda/kdm"
 	"github.com/odvcencio/kuda/std/gfx3d"
 	"github.com/odvcencio/kuda/std/web"
 )
@@ -70,6 +72,10 @@ func cmdWebBuild(args []string) error {
 
 	t0 := time.Now()
 	stem := defaultStem(inFile)
+
+	if filepath.Ext(inFile) == ".kdm" {
+		return buildKDMWeb(inFile, src, *outDir, *title, t0)
+	}
 
 	// 1. Build typed XSS-safe SSR page combining /nav, @island (ABIVersion=5), and /gpu Canvas3D.
 	islandNode, err := web.IslandMount("scene-island", stem, map[string]any{
@@ -226,5 +232,117 @@ func cmdWebBuild(args []string) error {
 	}
 	fmt.Printf("  %-24s %6d B raw  %6d B gzip (web+wasm)\n", "TOTAL(web+wasm)", bundle.Sizes.TotalRawBytes, bundle.Sizes.TotalGzipBytes)
 	fmt.Printf("  %-24s %6d B raw  %6d B gzip (shaders: wgsl+glsl+msl)\n", "TOTAL(shaders)", shaderRaw, shaderGz)
+	return nil
+}
+
+func buildKDMWeb(inFile string, src []byte, outDir, title string, t0 time.Time) error {
+	prog, diags, err := kdm.Compile(inFile, src)
+	if err != nil {
+		if len(diags) > 0 {
+			return fmt.Errorf("compile %s:\n%s", inFile, kdm.RenderDiagnostics(diags))
+		}
+		return err
+	}
+	bundle, err := kdm.CompileBundle(prog)
+	if err != nil {
+		return err
+	}
+
+	entry := ""
+	if cp := prog.Components["App"]; cp != nil && cp.Pub {
+		entry = "App"
+	}
+	if entry == "" {
+		for _, name := range prog.Order {
+			if cp := prog.Components[name]; cp != nil && cp.Pub {
+				entry = name
+				break
+			}
+		}
+	}
+	if entry == "" && len(prog.Order) > 0 {
+		entry = prog.Order[0]
+	}
+	if entry == "" {
+		return fmt.Errorf("no components found in %s", inFile)
+	}
+
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return err
+	}
+	sriHashes := make(map[string]string, len(bundle.Islands))
+	var firstWasmURL, firstWasmSRI string
+	for _, isl := range bundle.Islands {
+		fn := isl.Name + ".wasm"
+		if err := os.WriteFile(filepath.Join(outDir, fn), isl.Wasm, 0o644); err != nil {
+			return err
+		}
+		sriHashes[fn] = isl.SRI
+		if firstWasmURL == "" {
+			firstWasmURL = "./" + fn
+			firstWasmSRI = isl.SRI
+		}
+	}
+	if bundle.ScopedCSS != "" {
+		if err := os.WriteFile(filepath.Join(outDir, "scoped.css"), []byte(bundle.ScopedCSS), 0o644); err != nil {
+			return err
+		}
+	}
+
+	var htmlBuf strings.Builder
+	pageRes, err := kdm.RenderPage(&htmlBuf, prog, entry, kdm.Props{
+		"title": kdm.StrVal(title),
+	}, kdm.PageOptions{
+		Title:           title,
+		WasmURL:         firstWasmURL,
+		WasmSRI:         firstWasmSRI,
+		ClientWasmBytes: bundle.TotalClientWasmBytes,
+		ClientJSBytes:   bundle.TotalClientJSBytes,
+	})
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "index.html"), []byte(htmlBuf.String()), 0o644); err != nil {
+		return err
+	}
+
+	rec := struct {
+		Schema               string            `json:"schema"`
+		Package              string            `json:"package"`
+		Entry                string            `json:"entry"`
+		HTMLBytes            int               `json:"html_bytes"`
+		ScopedCSSBytes       int               `json:"scoped_css_bytes"`
+		TotalClientWasmBytes int               `json:"total_client_wasm_bytes"`
+		TotalClientJSBytes   int               `json:"total_client_js_bytes"`
+		HasIslands           bool              `json:"has_islands"`
+		CSPHeader            string            `json:"csp_header"`
+		StyleNonce           string            `json:"style_nonce"`
+		SRIHashes            map[string]string `json:"sri_hashes,omitempty"`
+		CompileMS            float64           `json:"compile_ms"`
+	}{
+		Schema:               "kuda.kdm_web_build.v1",
+		Package:              prog.Package,
+		Entry:                entry,
+		HTMLBytes:            pageRes.HTMLBytes,
+		ScopedCSSBytes:       len(bundle.ScopedCSS),
+		TotalClientWasmBytes: bundle.TotalClientWasmBytes,
+		TotalClientJSBytes:   bundle.TotalClientJSBytes,
+		HasIslands:           pageRes.HasIslands,
+		CSPHeader:            pageRes.CSPHeader,
+		StyleNonce:           pageRes.StyleNonce,
+		SRIHashes:            sriHashes,
+		CompileMS:            float64(time.Since(t0).Microseconds()) / 1000.0,
+	}
+	recRaw, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "app.kdreceipt.json"), recRaw, 0o644); err != nil {
+		return err
+	}
+
+	fmt.Printf("web-build %s -> %s (pkg=%s entry=%s html=%d B css=%d B client_wasm=%d B client_js=%d B islands=%d compile=%.2f ms)\n",
+		inFile, outDir, prog.Package, entry, pageRes.HTMLBytes, len(bundle.ScopedCSS),
+		bundle.TotalClientWasmBytes, bundle.TotalClientJSBytes, len(bundle.Islands), rec.CompileMS)
 	return nil
 }

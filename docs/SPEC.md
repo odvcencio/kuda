@@ -2,7 +2,7 @@
 
 > **Identity**: **Kuda** (`δ&` — *Delta Andromedae* in the M31 constellation), built with the `kuda` CLI over `.kd` source files — honoring Bell Labs / Lucent Technologies' Plan 9, Phil Winterbottom's **Alef** & **`acid`**, Inferno's **Limbo**, and Ken Thompson's **`8c`/`8a`** (see [`WHY_KUDA.md`](WHY_KUDA.md)).
 
-This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `21,119 B` GTSV3 blob, `893` states, `264` symbols, `GLR=0`, `0` external scanner tokens), static type and Plan 9 capability system (`frontend/`, `ir/types.go`, `ir/mir.go`), build receipts (`ir/receipt.go`), scientific & legacy libraries (`std/sci/`, `std/decimal/`, `legacy/`), and four compilation targets (`c23`, `gopkg`, `wasm32`, `js`).
+This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `21,119 B` GTSV3 blob, `893` states, `264` symbols, `GLR=0`, `0` external scanner tokens), static type and Plan 9 capability system (`frontend/`, `ir/types.go`, `ir/mir.go`), build receipts (`ir/receipt.go`), scientific & legacy libraries (`std/sci/`, `std/decimal/`, `legacy/`), `.kdm` markup ([`KUDA_MARKUP.md`](KUDA_MARKUP.md)), and four compilation targets (`c23`, `gopkg`, `wasm32`, `js`). External module dependencies resolve directly from published releases (`github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0`).
 
 ---
 
@@ -152,6 +152,25 @@ Lexical fork-join `par { ... }`, bounded `chan<T>` (`send`, `recv`, `try_send`, 
 - **`emit/js`**: Tree-shaken `__KudaChan` + `__kudaAlt` + transitive `async`/`await` (zero bytes added to `nav_loader.min.js` `1,417 B` / `796 B` gz or `gosx_island.kd`).
 - **`emit/gopkg`**: Native Go `make(chan T, cap)`, `sync.WaitGroup` `par` (importing `sync` only when used), and `select` `alt`, keeping pure numeric leaves on `NOSPLIT` Plan 9 `.s` AVX2.
 
+### 5.3 Deep Core Primitives (`frontend/`, `emit/c23/`, `emit/wasm32/`, `verify/`)
+
+All six core language ergonomics lower cleanly onto existing `ir/` nodes with zero new grammar conflicts:
+
+- **First-Class Built-In `@grad` Autodiff (`frontend/grad_lower.go`)**: Functions annotated `@grad` automatically synthesize a pure, zero-alloc `<fn>_grad` companion directly inside `frontend.Lower` (appending `d_<param>: []mut T` gradient outputs for float scalar/slice params, `AssertFacts: [allocates == none]`, pure zero-libm `__kuda_ad_{exp,log,sin,cos,tanh,sigmoid,relu}_f{64,32}` + `ir.MathUnary` helpers; impure targets fail with `KD2602`). Supports `+ - * /`, unary `-`, `if`/`else`, constant-bound `for` (unrolled up to 256), and dynamic additive reductions.
+- **Design-by-Contract `@requires` / `@ensures` (`frontend/contracts.go`, `verify/contracts.go`)**: Accepts unquoted (`@requires(d != 0)`) or quoted compound expressions (`@requires("lo <= hi && x >= 0")`, `@ensures("result >= lo && result <= hi")`). Typechecks strictly (`KD2601`), lowers entry/exit assertions, and feeds `verify.CheckModuleContracts` + `verify.EmitContractLean` classifying obligations as `PROVEN_STATIC` (guard-elision eligible + Lean 4 theorem), `COUNTEREXAMPLE` (concrete minimal witness), or `RUNTIME_GUARD_REQUIRED`.
+- **Typed `cap` Schema Synthesis (`frontend/cap_synth.go`)**: `cap Name at "/path" { file|dir "entry": mode T }` synthesizes `Name_MOUNT`, `Name_<entry>_PATH`, and capability-annotated openers `Name_open_<entry>() -> Fid uses /path/<entry>:<mode>` checked by the Plan 9 `uses` lattice (`KD4201`) and linear `Fid` rules (`KD3003`).
+- **Compile-Time Constant Folding (`frontend/consteval.go`)**: Multi-pass fixed-point evaluation of arithmetic, bitwise, shift, comparison, logical, `@sizeof(T)`, `@offsetof(S, f)`, casts, `const` refs, and dimensional unit math (`5s + 250ms`, `64KiB * 4`, `$10.00 / $2.50`) in `const` defs, `arena` capacities, enum discriminants, and struct defaults.
+- **Physical Units, `?T` Optionals, Enum Payload `match`, SIMD & `str`/`arena` Intrinsics**:
+  - Units: `Duration *|/ int`, `Duration / Duration -> i64`, `Bytes *|/ int`, `Bytes / Bytes -> u64`, `Money *|/ int`, `Money / Money -> i64`, `money_mul_bps(m, bps)` (overflow-safe 128-bit half-away-from-zero); unit mismatches fail with `KD2101`.
+  - Optionals: `opt.is_some()`, `opt.is_none()`, `opt.unwrap_or(fallback)` across tagged and niche representations (`emit/c23` and `emit/wasm32`).
+  - Enum payload `match` destructuring (`Shape::Circle(r) => ...`) in `let`, `return`, and tail expressions.
+  - Vectors: `vec4f`/`vec4i`/`vec16u8` constructors, infix `+ - * /`, `mat4f * vec4f`, `.x/.y/.z/.w` lanes, plus `clamp`, `hsum`, `lane0..3`, `fma`, `dot`, `cross`, `load`, `store`, `mat4_mul`.
+  - Intrinsics: `str::{len,eq,starts_with,contains,index_of,parse_i64}` (`-> ?i64`), `arena::alloc_bytes(a, n)` (`-> []mut u8`, preserves `ArenaDepth` -> `KD3002`), and `arena::remaining(a)`.
+- **Real Plan 9 Lexical Namespace Runtimes & Attenuation Prover**:
+  - `emit/c23` (`#ifdef KD_NEED_PLAN9_NS`, opt-in so `hello_cell.kd` stays **`1,280 B` / `zero_alloc=true`**): stack-snapshotted `kd_ns_t` (16 mounts) + static `kd_memfs_file_t` slab (32 files x 1,024 B), `rfork` unwind across normal exit / early `return` / `defer` / `fail`, `MREPL`/`MBEFORE`/`MAFTER` `bind` union resolution, and full `p9::{open,read,write,stat,clunk,walk,ctl}` mode enforcement (`11,840 B` `rfork` isolation ELF, `11,200 B` `bind` union ELF, `22,464 B` SIMD/str/arena/money ELF — all `zero_alloc=true`).
+  - `emit/wasm32`: opt-in balanced `p9.{rfork_enter,rfork_exit,mount,bind}` host imports (`305 B` test module, `0 B` delta on pure modules) and zero-import freestanding `simd128` (`0xFD`) + `str::*` + `arena::*` + `money_mul_bps` (`2,079 B` live Node PASS).
+  - `verify.VerifyNamespaceAttenuation`: proves monotonic capability attenuation across `rfork`/`mount`/`bind` and callees, rejecting path/mode escalations with concrete witnesses.
+
 ---
 
 ## 6. Scientific Computing, Autodiff, Legacy Porting & Self-Hosting (`std/sci`, `std/decimal`, `legacy`, `dsl/arbiter`, `selfhost`)
@@ -161,7 +180,7 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 - **`std/sci/` (Zero-GC Strided Tensors, BLAS/Quantized Kernels, `@grad` MIR Autodiff & `/gpu` ML)**:
   - `ViewND`: Unified N-dimensional strided views supporting both **Row-Major (C/ML, 0-based)** and **Column-Major (Fortran/LAPACK, 1-based)** layouts with `O(1)` zero-copy `Transpose`, `Slice`, and `Broadcast`.
   - Native `ftlc -O3` AVX2 FMA + `CGO_ENABLED=0` Plan 9 `.s` kernels: cache-blocked `SGEMM`/`DGEMM`, `Q8_0` block-32 quantized LLM matrix-vector multiply, iterative Radix-2 `FFT`, Cholesky `LL^T` positive-definite solver, and splittable deterministic `Philox4x32-10` / `PCG64` RNGs.
-  - **Dual-Mode Autodiff & `@grad` MIR Transform (`std/sci/grad_mir.go`)**: Library `Dual<f64>` + Arena Reverse `Tape`, plus compile-time `DifferentiateFunc` / `ExpandGradAttrs` emitting zero-alloc `<fn>_grad` `ir.Func`s (`allocates: null` in `ftlc --facts`, `6,916 B` freestanding `wasm32`, `max_fd_err = 7.754e-09`, `max_native_vs_wasm_err = 2.842e-14`).
+  - **Dual-Mode Autodiff & `@grad` MIR Transform (`std/sci/grad_mir.go`, `frontend/grad_lower.go`)**: Library `Dual<f64>` + Arena Reverse `Tape`, plus built-in `@grad` synthesis emitting zero-alloc `<fn>_grad` `ir.Func`s out of the box (`allocates: null` in `ftlc --facts`, **`5,965 B`** freestanding `wasm32`, `0` imports, `12` exports, `max_fd_err = 7.754e-09`, `max_native_vs_wasm_err = 2.842e-14`).
   - **Unified `/gpu` ML Compute (`std/sci/gpu_ml.go`)**: `Q8_0` MatVec & tiled `SGEMM` over `std/gfx3d`'s `FrameGraph` + `MockGPU` (WGSL `naga`, SPIR-V `spirv-val`, MSL, and Elio WebGL2 Gather).
 - **`std/decimal/` & `legacy/` (`kuda port cobol` / `kuda port fortran`)**:
   - `Dec128`: Exact scaled 128-bit decimal arithmetic with `RoundTrunc`, `RoundHalfUp`, and `RoundHalfEven`, explicit `OnSizeError` overflow checks, and IBM BCD `COMP-3` packed-decimal & zoned `DISPLAY`/EBCDIC `@wire` codecs.
@@ -205,9 +224,9 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 | `kuda bootstrap [--json] [--keep-dir <dir>]` | Runs Stage 0->1->2->3 self-hosting cryptographic fixed-point check + novel `.kd` compile (see [`SELF_HOSTING.md`](SELF_HOSTING.md)) |
 | `kuda port cobol\|fortran <src>` | Generates idiomatic `.kd`, `.port-receipt.json` hazard map + Lean 4 conservation proofs, and differential oracle |
 | `kuda fmt <file.kd>` / `kuda explain <file.kd>` | Zero-knob canonical formatter; transparent `@derive`, `@wire` byte-offset, and sandbox-policy expansion |
-| `kuda explain-error <KDxxxx>` (`--all`, `--json`) | Prints machine-readable `KDxxxx` diagnostic docs, CST-valid good/bad examples, and remediation (`37/37` emitted codes; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
-| `kuda lsp` / `kuda acid <file.kd:line>` | Blob-driven LSP 3.17 server (`editors/{vscode,neovim,zed}`) + `< 50 µs` Plan 9 `/acid` structural & capability query |
-| `kuda mcp [--workspace <dir>]` | Zero-dep MCP `2025-03-26` JSON-RPC 2.0 stdio server (newline & `Content-Length`, 12 tools, 9 resources, 3 prompts; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda explain-error <KDxxxx>` (`--all`, `--json`) | Prints machine-readable `KDxxxx` diagnostic docs, valid good/bad examples, and remediation (**`46/46`** emitted codes incl. `KD6000`–`KD6006`; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda lsp` / `kuda acid <file.kd:line>` | Blob-driven LSP 3.17 server (`.kd` + `.kdm`, `editors/{vscode,neovim,zed}`) + `< 50 µs` Plan 9 `/acid` structural & capability query |
+| `kuda mcp [--workspace <dir>]` | Zero-dep MCP `2025-03-26` JSON-RPC 2.0 stdio server (newline & `Content-Length`, **14 tools**, **9 resources**, **4 prompts**; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda emit-c23-parser [-o dir]` | Emits standalone zero-alloc C23 batch CST parser from `kuda.bin` tables + runs parity check |
 
 ---

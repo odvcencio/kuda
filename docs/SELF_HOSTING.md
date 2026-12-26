@@ -1,12 +1,12 @@
 # Self-Hosting & Cryptographic Fixed Point (`selfhost/`)
 
-Kuda (`δ&`) ships a real, non-trivial **self-hosted Kuda compiler written in Kuda** (`selfhost/compiler.kd`: **`3,640` LOC**, `119,499 B`, `0` CST errors under `grammar/kuda.bin`) that compiles itself through **Stage 0 -> Stage 1 -> Stage 2 -> Stage 3** to a **bit-for-bit cryptographic fixed point** across both generated C23 source and static x86-64 ELF binaries.
+Kuda (`δ&`) ships a real, non-trivial **self-hosted Kuda compiler written in Kuda** (`selfhost/compiler.kd`: **`4,214` LOC**, `139,253 B`, `0` CST ERROR/MISSING nodes under `grammar/kuda.bin`) that compiles itself through **Stage 0 -> Stage 1 -> Stage 2 -> Stage 3** to a **bit-for-bit cryptographic fixed point** across both generated C23 source and static x86-64 ELF binaries.
 
 ---
 
 ## 1. Compiler Architecture (`selfhost/compiler.kd`)
 
-`compiler.kd` is a genuine Plan 9-style stdin/stdout filter (`read`/`write` externs, static `.bss` arenas, zero `malloc`) implementing the full four-phase pipeline over the self-hosting subset of Kuda (`pkg`, `const`, `struct`, `@wire`, `enum`, `match`, `fn`, `uses`, `let`/`var`, `if`/`else`, `while`/`for`, `return`, `break`/`continue`, arrays/slices/pointers, calls, structs/fields, arithmetic/bitwise/comparison/logical ops, string/char/int literals, `extern`, `println("{}")`, and `assert`):
+`compiler.kd` is a genuine Plan 9-style stdin/stdout filter (`read`/`write` externs, static `.bss` arenas, zero `malloc`) implementing the full four-phase pipeline over the self-hosting subset of Kuda (`pkg`, `const` with compile-time expression folding, physical unit literals `ns`/`us`/`ms`/`s`/`m`/`h`, `B`/`KB`/`MB`/`GB`/`KiB`/`MiB`/`GiB`, `$` money, `struct`, `@wire`, `enum`, `match`, `fn`, `uses`, `@requires(...)` runtime contract guards, `let`/`var`, `defer` LIFO unwinding, lexical `arena name(cap) { ... }` bump allocators, `if`/`else`, `while`/`for`, `return`, `break`/`continue`, arrays/slices/pointers, calls, structs/fields, arithmetic/bitwise/comparison/logical ops, string/char/int literals, `extern`, `println("{}")`, and `assert`):
 
 1. **Lexer** — Tokenizes arbitrary `.kd` source from stdin into a static token arena with line/column spans.
 2. **Recursive-Descent Parser** — Builds an indexed AST arena (`Idx`-style integer indices, zero pointers/GC).
@@ -17,13 +17,13 @@ Kuda (`δ&`) ships a real, non-trivial **self-hosted Kuda compiler written in Ku
 
 ## 2. Verified Stage 0 -> Stage 3 Fixed-Point Receipts (`ftlc 0.4.23`)
 
-Measured via `selfhost.RunBootstrap` / `bash ./selfhost/run_bootstrap.sh` (`0.348 s` total 3-stage bootstrap, `ftlc -std=gnu23 -O3 -Wall -Wextra -Werror --cache=off --facts=...`, **0 warnings**):
+Measured via `selfhost.RunBootstrap` / `bash ./selfhost/run_bootstrap.sh` (`0.375 s` total 3-stage bootstrap, `ftlc -std=gnu23 -O3 -Wall -Wextra -Werror --cache=off --facts=...`, **0 warnings**):
 
 | Stage | Driver | Emitted C23 Bytes | C23 Source SHA-256 | Static ELF Bytes | ELF Binary SHA-256 | Emit / Compile Time | `ftlc --facts` Zero-Alloc |
 |---|---|---:|---|---:|---|---|---|
-| **Stage 1** | Stage 0 (Go `frontend` + `emit/c23`) | `424,513 B` | `aba7d652ebbb013c261ae917a963dbdbd6c36c1e57dff6b381ae685aa91d9917` | `103,744 B` | `326fe58b31bdfc812acfb5bed28f70937f85a74b1557948c5a337b35abac27d2` | `24.783 ms` / `58.564 ms` | **`65 / 65` `allocates: null`** |
-| **Stage 2** | `stage1` (self-hosted Kuda) | **`218,201 B`** | **`4d831b23eb5c922b2e413a183421cec5b952204c47ed15ce48feb6c1f85477ef`** | **`101,312 B`** | **`06540c271260de0041b214b6d20160b479fbde244cd10042311468e3c5ddff78`** | `2.447 ms` / `68.296 ms` | **`65 / 65` `allocates: null`** |
-| **Stage 3** | `stage2` (self-hosted Kuda) | **`218,201 B`** | **`4d831b23eb5c922b2e413a183421cec5b952204c47ed15ce48feb6c1f85477ef`** | **`101,312 B`** | **`06540c271260de0041b214b6d20160b479fbde244cd10042311468e3c5ddff78`** | **`2.166 ms` / `39.914 ms`** | **`65 / 65` `allocates: null`** |
+| **Stage 1** | Stage 0 (Go `frontend` + `emit/c23`) | `485,766 B` | `1ad62564f91544d731485cfd7b846ebfec3062c7ceae32167aa65b42d3294d13` | `118,208 B` | `fb2111ada0461a7948a808dc67cf2a94780063366d3f642f6bc20876edc2ca11` | `24.645 ms` / `69.449 ms` | **`75 / 75` `allocates: null`** |
+| **Stage 2** | `stage1` (self-hosted Kuda) | **`253,095 B`** | **`0543934da7b9f5e7e0dff8a172e201a5ffe8d779a41540b1b8ebbceda0a8830f`** | **`116,224 B`** | **`af0699e178b9b5d49197d7240f38eef68c7fa6c2e3e07f6d600f4a86440c5cc8`** | `2.360 ms` / `52.273 ms` | **`75 / 75` `allocates: null`** |
+| **Stage 3** | `stage2` (self-hosted Kuda) | **`253,095 B`** | **`0543934da7b9f5e7e0dff8a172e201a5ffe8d779a41540b1b8ebbceda0a8830f`** | **`116,224 B`** | **`af0699e178b9b5d49197d7240f38eef68c7fa6c2e3e07f6d600f4a86440c5cc8`** | **`2.165 ms` / `68.605 ms`** | **`75 / 75` `allocates: null`** |
 
 - **`FixedPointC = true`**: `sha256(stage2.c) == sha256(stage3.c)` (reproduced identically across non-race, `-race`, and `run_bootstrap.sh` runs).
 - **`FixedPointBin = true`**: `sha256(stage2) == sha256(stage3)`.
@@ -32,9 +32,10 @@ Measured via `selfhost.RunBootstrap` / `bash ./selfhost/run_bootstrap.sh` (`0.34
 
 ## 3. Non-Quine Proof, Negative Diagnostics & C23 Batch Parser Parity
 
-- **Novel External Program Compilation (`stage3`)**: Compiles an unseen multi-function `.kd` program (`@wire(size=8, align=4)` struct with default field, `enum OpKind : i32`, `match`, `[4]i64`, `fib_iter`, `for`, `println("{}")`, `assert`) -> **`1,408 B` static ELF** -> executes cleanly with exact stdout `fib10=55 fib15=610 sum10=55 pkt=742` (exit `0`).
+- **Novel External Program Compilation (`stage3`)**: Compiles an unseen multi-function `.kd` program (`@wire(size=8, align=4)` struct with default field, `enum OpKind : i32`, `match`, `fib_iter`, LIFO `defer`, lexical `arena` with folded `BASE_ARENA=64KiB*2`, physical unit literals, `@requires(n > 0)` + `@requires("d != 0")`, `println("{}")`, and 15 `assert`s) -> **`2,560 B` static ELF** -> executes cleanly with exact stdout `fib10=55 fib15=610 sum10=55 pkt=742 defer=93421 scale=50 arena=130976 dur=5250000000 tick=500100 money=1475 bytes=1049088` (exit `0`).
+- **Live `@requires` Contract Trap (`ContractTrapOK=true`)**: Calling `positive_double(0)` exits non-zero with stderr `kuda-selfhost: contract @requires failed at line 3: n > 0`.
 - **Negative Diagnostics (`3 / 3` PASS)**: Rejects `syntax`, `undefined_ident`, and `wire_size_mismatch` inputs with non-zero exit codes and line-numbered diagnostics on stderr.
-- **Stage-2 Exported C23 Batch Parser Parity (`emit/c23parser`)**: `100 / 100` exact byte-for-byte S-expression parity against `gotreesitter` `internal/ccore` (`828,785 B` S-exprs, `121 / 121` named decl FieldMaps, SHA-256 `1c70a0acd36efc065c3fc0a9983f1a522416d8a6b883e969287ee30e9b2656c1`, `23.351 ms`, `0 / 16` engine allocs/syscalls).
+- **Stage-2 Exported C23 Batch Parser Parity (`emit/c23parser`)**: `100 / 100` exact byte-for-byte S-expression parity against `gotreesitter` `internal/ccore` (`828,785 B` S-exprs, `121 / 121` named decl FieldMaps, SHA-256 `1c70a0acd36efc065c3fc0a9983f1a522416d8a6b883e969287ee30e9b2656c1`, `25.222 ms`, `0 / 16` engine allocs/syscalls).
 
 ---
 
