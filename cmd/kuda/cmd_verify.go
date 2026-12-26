@@ -66,13 +66,29 @@ func cmdVerify(args []string) (int, error) {
 		return 1, cerr
 	}
 
+	concRep := verify.VerifyConcurrency(mod)
+	budgetRep := verify.VerifyResourceBudgets(mod)
+	hasDeclaredBudget := false
+	if budgetRep != nil {
+		for _, fn := range budgetRep.Functions {
+			if fn.Budget.ArenaBytes > 0 || fn.Budget.Threads > 0 || fn.Budget.DiskWriteBytes > 0 {
+				hasDeclaredBudget = true
+				break
+			}
+		}
+	}
+
 	if *asJSON {
 		payload := struct {
 			*verify.ModuleReport
-			Contracts *verify.ContractReport `json:"contracts,omitempty"`
+			Contracts   *verify.ContractReport    `json:"contracts,omitempty"`
+			Concurrency *verify.ConcurrencyReport `json:"concurrency,omitempty"`
+			Budgets     *verify.BudgetReport      `json:"budgets,omitempty"`
 		}{
 			ModuleReport: rep,
 			Contracts:    contractRep,
+			Concurrency:  concRep,
+			Budgets:      budgetRep,
 		}
 		raw, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
@@ -92,6 +108,12 @@ func cmdVerify(args []string) (int, error) {
 				contractRep.Summary.Counterexamples, contractRep.Summary.RuntimeGuards,
 				contractRep.Summary.GuardsElided, contractRep.Summary.AttenuationOK)
 		}
+		if concRep != nil && (len(concRep.Functions) > 0 || !concRep.DeadlockFree) {
+			fmt.Print(concRep.Format())
+		}
+		if budgetRep != nil && (!budgetRep.OK || hasDeclaredBudget || budgetRep.PeakArenaBytes > 0 || budgetRep.MaxThreads > 1) {
+			fmt.Print(budgetRep.Format())
+		}
 		if len(rep.TLAFiles) > 0 {
 			fmt.Printf("  tla+:   %v\n", rep.TLAFiles)
 		}
@@ -100,8 +122,14 @@ func cmdVerify(args []string) (int, error) {
 		}
 	}
 	contractsOK := contractRep == nil || (contractRep.Summary.Counterexamples == 0 && contractRep.Summary.AttenuationOK)
-	hasChecks := len(rep.Reports) > 0 || (contractRep != nil && (contractRep.Summary.TotalObligations > 0 || contractRep.Attenuation != nil))
-	if rep.Failed > 0 || !contractsOK || !hasChecks {
+	concOK := concRep == nil || concRep.DeadlockFree
+	budgetOK := budgetRep == nil || budgetRep.OK
+	hasChecks := len(rep.Reports) > 0 ||
+		(contractRep != nil && (contractRep.Summary.TotalObligations > 0 || contractRep.Attenuation != nil)) ||
+		(concRep != nil && len(concRep.Functions) > 0) ||
+		hasDeclaredBudget ||
+		(budgetRep != nil && len(budgetRep.Violations) > 0)
+	if rep.Failed > 0 || !contractsOK || !concOK || !budgetOK || !hasChecks {
 		return 1, nil
 	}
 	return 0, nil

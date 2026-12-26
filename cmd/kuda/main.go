@@ -107,17 +107,17 @@ Commands:
                           Scaffold a new kuda.toml multi-file project
   init [--template=cli|cell|web|sci|scene3d]
                           Initialize a kuda.toml project in the current directory
-  doctor [--json]         Probe live toolchain health (go, ftlc, cells, Vulkan, naga, node, hypha, stdlib)
+  doctor [--json]         Probe live toolchain health (go, ftlc, zig, clang, gcc, cells, Vulkan, naga, node, hypha, stdlib)
   doc [--format=md|json] <file|dir>
                           Render structured API docs from .kd source files
-  build [--target=c23|gopkg|wasm32|js] [--attest] [-o out] <file.kd|dir|kuda.toml>
-                          Compile Kuda source or project (with .kuda/cache/), emit .kdreceipt.json, and optional SLSA v1.0 + CycloneDX SBOM
+  build [--target=c23|gopkg|wasm32|js] [--platform=os/arch,...|all] [--cc=auto|ftlc|zig|clang|gcc|portable] [--attest] [-o out] <file.kd|dir|kuda.toml>
+                          Compile Kuda source or project (incl. 6-platform native C23 & 9-target portable Go), emit SHA256SUMS + .kdreceipt.json + optional SLSA v1.0/CycloneDX SBOM
   verify-receipt <artifact|gopkg-dir> <file.slsa.json> [--sbom file.cdx.json] [--allow-import ...] [--json]
-                          Verify SLSA v1.0 provenance, optional CycloneDX 1.5 SBOM, and ELF/WASM/JS/GoPkg hardening
+                          Verify SLSA v1.0 provenance, optional CycloneDX 1.5 SBOM, and ELF64/Mach-O 64/PE32+/WASM/JS/GoPkg hardening
   web-build [-o dir] [--verify] <file.kd|file.kdm>
                           Emit std/web + std/gfx3d or .kdm Kuda Markup bundle (--verify gates on formal proofs)
   dev [--addr 127.0.0.1:8080] [--no-verify] [--entry Name] <file.kdm|dir>
-                          Live .kdm dev server with SSE hot-reload, Nonce CSP L3, & KD6008 diagnostic overlay
+                          Live .kdm dev server with multi-route router, CSRF @action, SSE hot-reload, Nonce CSP L3, & KD6008 overlay
   serve [--addr 127.0.0.1:8080] [--no-verify] [--entry Name] <file.kdm|dir>
                           Fail-closed production .kdm HTTP server (Nonce CSP L3, SRI, proof.json, webmcp.json)
   scene-render [--backend=auto|vulkan|metal|browser|mock] [--width 256] [--height 256] [-o frame.ppm|dir]
@@ -130,7 +130,7 @@ Commands:
   test <dir|file|kuda.toml>
                           Merkle reverse-DAG test selection & hermetic execution
   verify [--emit-tla dir] [--emit-lean dir] <file.kd>
-                          Deterministic PBT, static contracts, rfork attenuation, & TLA+/Lean 4 export
+                          Deterministic PBT, static contracts, rfork attenuation, deadlock-freedom, resource budgets, & TLA+/Lean 4 export
   verify [--tla-out dir] [--lean-out dir] [--proof-out path] [--max-states N] [--json] <file.kdm>
                           Formally verify .kdm @island components (DAG, BFS safety, Tarjan liveness, TLA+/Lean 4, .kdmproof.json)
   arb <compile|verify|eval> <file.arb> [--out-dir dir] [--json]

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1631,16 +1632,16 @@ func TestE2E_Phase8VerifiableKDMCheckout(t *testing.T) {
 		}
 	}
 
-	// 5. Diagnostic catalog covers KD6007 & KD6008 (48 total)
-	for _, code := range []string{"KD6007", "KD6008"} {
+	// 5. Diagnostic catalog covers KD3006, KD3007, KD6007 & KD6008 (50 total)
+	for _, code := range []string{"KD3006", "KD3007", "KD6007", "KD6008"} {
 		dOut, _, _ := runLC(t, "explain-error", code)
 		if !strings.Contains(dOut, code) {
 			t.Fatalf("explain-error %s missing code:\n%s", code, dOut)
 		}
 	}
 	allOut, _, _ := runLC(t, "explain-error", "--all")
-	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 48 {
-		t.Fatalf("expected 48 documented KDxxxx codes, got %d", got)
+	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 50 {
+		t.Fatalf("expected 50 documented KDxxxx codes, got %d", got)
 	}
 }
 
@@ -1749,6 +1750,216 @@ func TestE2E_Phase9DogfoodKdgrepAndDevServer(t *testing.T) {
 	mRaw, err := io.ReadAll(mResp.Body)
 	_ = mResp.Body.Close()
 	if err != nil || mResp.StatusCode != http.StatusOK || !json.Valid(mRaw) {
+		t.Fatalf("unexpected /webmcp.json: status=%d body=%s", mResp.StatusCode, string(mRaw))
+	}
+}
+
+func TestE2E_Phase10To12MultiPlatformConcurrencyAndFullStackKDM(t *testing.T) {
+	requireFTLC(t)
+	tmp := t.TempDir()
+
+	// 1. Multi-platform native C23 matrix with SLSA v1.0 + CycloneDX 1.5 SBOM + multi-platform verify-receipt
+	base := filepath.Join(tmp, "kdgrep")
+	mpOut, _, _ := runLC(t, "build", "--no-cache", "examples/kdgrep",
+		"--platform=linux/amd64,linux/arm64,darwin/arm64,windows/amd64",
+		"--attest", "-o", base)
+	for _, want := range []string{
+		"platform=linux/amd64",
+		"platform=linux/arm64",
+		"platform=darwin/arm64",
+		"platform=windows/amd64",
+		"SHA256SUMS",
+	} {
+		if !strings.Contains(mpOut, want) {
+			t.Fatalf("multi-platform build output missing %q:\n%s", want, mpOut)
+		}
+	}
+	sumsBytes, err := os.ReadFile(filepath.Join(tmp, "SHA256SUMS"))
+	if err != nil {
+		t.Fatalf("read SHA256SUMS: %v", err)
+	}
+	if lines := strings.Split(strings.TrimSpace(string(sumsBytes)), "\n"); len(lines) != 4 {
+		t.Fatalf("expected 4 SHA256SUMS entries, got %d:\n%s", len(lines), string(sumsBytes))
+	}
+	for _, art := range []struct {
+		name     string
+		wantKind string
+	}{
+		{"kdgrep-darwin-arm64", "macho64"},
+		{"kdgrep-windows-amd64.exe", "pe32+"},
+	} {
+		artPath := filepath.Join(tmp, art.name)
+		vrOut, _, _ := runLC(t, "verify-receipt", artPath, artPath+".slsa.json", "--sbom", artPath+".cdx.json", "--json")
+		if !strings.Contains(vrOut, `"ok": true`) || !strings.Contains(vrOut, `"kind": "`+art.wantKind+`"`) {
+			t.Fatalf("verify-receipt failed for %s:\n%s", art.name, vrOut)
+		}
+	}
+
+	// 2. Zero-C portable-go cross-compilation across macOS, Plan 9, and WASI/WASM
+	pBase := filepath.Join(tmp, "p")
+	pOut, _, _ := runLC(t, "build", "--no-cache", "examples/kdgrep",
+		"--cc=portable",
+		"--platform=darwin/arm64,plan9/amd64,wasip1/wasm",
+		"-o", pBase)
+	for _, want := range []string{"platform=darwin/arm64", "platform=plan9/amd64", "platform=wasip1/wasm", "cc=portable-go"} {
+		if !strings.Contains(pOut, want) {
+			t.Fatalf("portable build output missing %q:\n%s", want, pOut)
+		}
+	}
+	for _, f := range []string{"p-darwin-arm64", "p-plan9-amd64", "p-wasip1-wasm.wasm"} {
+		if st, err := os.Stat(filepath.Join(tmp, f)); err != nil || st.Size() == 0 {
+			t.Fatalf("missing/empty portable output %s: err=%v", f, err)
+		}
+	}
+
+	// 3. Phase 11 concurrency & host resource budget showcase (`examples/concurrent_pipeline.kd`)
+	chkOut, _, _ := runLC(t, "check", "examples/concurrent_pipeline.kd")
+	if !strings.Contains(chkOut, "diags=0") {
+		t.Fatalf("concurrent_pipeline check failed:\n%s", chkOut)
+	}
+	verOut, _, _ := runLC(t, "verify", "examples/concurrent_pipeline.kd")
+	if !strings.Contains(verOut, "deadlock_free=true") || !strings.Contains(verOut, "ok=true") {
+		t.Fatalf("concurrent_pipeline verify failed:\n%s", verOut)
+	}
+	runOut, _, _ := runLC(t, "run", "examples/concurrent_pipeline.kd")
+	if !strings.Contains(runOut, "PIPELINE_OK counter=1000") || !strings.Contains(runOut, "cancelled=true") {
+		t.Fatalf("concurrent_pipeline run failed:\n%s", runOut)
+	}
+
+	// 4. Phase 12 full-stack multi-route `.kdm` app (`examples/fullstack_kdm/`) via live `devserver`
+	srv, err := devserver.New(devserver.Options{
+		EntryPath: "examples/fullstack_kdm",
+		DevMode:   false,
+		Verify:    true,
+	})
+	if err != nil {
+		t.Fatalf("devserver.New(fullstack_kdm): %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Static `/` must emit 0 <script> tags, strict script-src 'none', _kd_sid cookie, and hidden _kd_csrf input.
+	homeResp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeBody, _ := io.ReadAll(homeResp.Body)
+	_ = homeResp.Body.Close()
+	if homeResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /: status=%d", homeResp.StatusCode)
+	}
+	if strings.Contains(strings.ToLower(string(homeBody)), "<script") {
+		t.Fatalf("expected 0 <script> tags on static /, got:\n%s", string(homeBody))
+	}
+	if !strings.Contains(homeResp.Header.Get("Content-Security-Policy"), "script-src 'none'") {
+		t.Fatalf("expected script-src 'none' on static /, got %q", homeResp.Header.Get("Content-Security-Policy"))
+	}
+	var sidCookie *http.Cookie
+	for _, c := range homeResp.Cookies() {
+		if c.Name == "_kd_sid" {
+			sidCookie = c
+		}
+	}
+	if sidCookie == nil {
+		t.Fatalf("expected _kd_sid cookie on GET /")
+	}
+	csrfMarker := `name="_kd_csrf" value="`
+	idx := strings.Index(string(homeBody), csrfMarker)
+	if idx < 0 {
+		t.Fatalf("expected hidden _kd_csrf input on GET /:\n%s", string(homeBody))
+	}
+	rest := string(homeBody)[idx+len(csrfMarker):]
+	csrfToken, _, ok := strings.Cut(rest, `"`)
+	if !ok || csrfToken == "" {
+		t.Fatalf("failed to parse _kd_csrf token on GET /")
+	}
+
+	// POST without CSRF -> 403 Forbidden.
+	badPost, err := http.PostForm(ts.URL+"/_kuda/action/subscribe", url.Values{"email": {"dev@example.org"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badPost.Body.Close()
+	if badPost.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on missing CSRF POST, got %d", badPost.StatusCode)
+	}
+
+	// POST with valid _kd_sid + _kd_csrf -> 200 or 303.
+	formData := url.Values{"email": {"dev@example.org"}, "_kd_csrf": {csrfToken}}
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/_kuda/action/subscribe", strings.NewReader(formData.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(sidCookie)
+	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	okPost, err := noRedir.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = okPost.Body.Close()
+	if okPost.StatusCode != http.StatusOK && okPost.StatusCode != http.StatusSeeOther {
+		t.Fatalf("expected 200/303 on valid CSRF POST, got %d", okPost.StatusCode)
+	}
+
+	// Verified `@island` `/checkout` + browser ESM assets + SRI.
+	coResp, err := http.Get(ts.URL + "/checkout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	coBody, _ := io.ReadAll(coResp.Body)
+	_ = coResp.Body.Close()
+	if coResp.StatusCode != http.StatusOK || !strings.Contains(string(coBody), "/assets/boot.js") || !strings.Contains(coResp.Header.Get("Content-Security-Policy"), "'strict-dynamic'") {
+		t.Fatalf("unexpected /checkout: status=%d csp=%q", coResp.StatusCode, coResp.Header.Get("Content-Security-Policy"))
+	}
+	for _, asset := range []string{"/assets/boot.js", "/assets/hydrate.js", "/assets/bridge.js", "/assets/Checkout.wasm"} {
+		aResp, err := http.Get(ts.URL + asset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		aBytes, _ := io.ReadAll(aResp.Body)
+		_ = aResp.Body.Close()
+		if aResp.StatusCode != http.StatusOK || len(aBytes) == 0 || !strings.HasPrefix(aResp.Header.Get("X-Kuda-SRI"), "sha384-") {
+			t.Fatalf("unexpected asset %s: status=%d len=%d sri=%q", asset, aResp.StatusCode, len(aBytes), aResp.Header.Get("X-Kuda-SRI"))
+		}
+		if asset == "/assets/Checkout.wasm" && len(aBytes) != 1297 {
+			t.Fatalf("expected 1297 B Checkout.wasm, got %d", len(aBytes))
+		}
+	}
+
+	// Dynamic route `/products/delta-1` & custom `404.kdm`.
+	prodResp, err := http.Get(ts.URL + "/products/delta-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prodBody, _ := io.ReadAll(prodResp.Body)
+	_ = prodResp.Body.Close()
+	if prodResp.StatusCode != http.StatusOK || !strings.Contains(string(prodBody), "delta-1") {
+		t.Fatalf("unexpected /products/delta-1: status=%d body=%s", prodResp.StatusCode, string(prodBody))
+	}
+	nfResp, err := http.Get(ts.URL + "/missing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = nfResp.Body.Close()
+	if nfResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on /missing, got %d", nfResp.StatusCode)
+	}
+
+	// `/_kuda/proof.json` and `/webmcp.json`.
+	pResp, err := http.Get(ts.URL + "/_kuda/proof.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pRaw, _ := io.ReadAll(pResp.Body)
+	_ = pResp.Body.Close()
+	if pResp.StatusCode != http.StatusOK || !strings.Contains(string(pRaw), `"verified": true`) || !strings.Contains(string(pRaw), `"states_explored": 21`) {
+		t.Fatalf("unexpected /_kuda/proof.json: status=%d body=%s", pResp.StatusCode, string(pRaw))
+	}
+	mResp, err := http.Get(ts.URL + "/webmcp.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mRaw, _ := io.ReadAll(mResp.Body)
+	_ = mResp.Body.Close()
+	if mResp.StatusCode != http.StatusOK || !json.Valid(mRaw) || !strings.Contains(string(mRaw), "subscribe") {
 		t.Fatalf("unexpected /webmcp.json: status=%d body=%s", mResp.StatusCode, string(mRaw))
 	}
 }

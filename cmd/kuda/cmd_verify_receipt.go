@@ -57,11 +57,24 @@ func buildFactsSummary(receipt *ir.Receipt, forceZeroAlloc bool) attest.FactsSum
 	return fs
 }
 
+type attestMeta struct {
+	Platform      string
+	Toolchain     string
+	TargetRuntime string
+}
+
 func emitAttestationFiles(artifactPath string, artifactBytes []byte, target string, mod *ir.Module, receipt *ir.Receipt, forceZeroAlloc bool, inFile string, src []byte, proj *pkg.Project) (slsaPath, sbomPath string, err error) {
+	return emitAttestationFilesWithMeta(artifactPath, artifactBytes, target, mod, receipt, forceZeroAlloc, inFile, src, proj, attestMeta{})
+}
+
+func emitAttestationFilesWithMeta(artifactPath string, artifactBytes []byte, target string, mod *ir.Module, receipt *ir.Receipt, forceZeroAlloc bool, inFile string, src []byte, proj *pkg.Project, meta attestMeta) (slsaPath, sbomPath string, err error) {
 	ev := attest.BuildEvidence{
 		ArtifactName:    filepath.Base(artifactPath),
 		ArtifactBytes:   artifactBytes,
 		Target:          target,
+		TargetRuntime:   meta.TargetRuntime,
+		Platform:        meta.Platform,
+		Toolchain:       meta.Toolchain,
 		CompilerName:    "kuda",
 		CompilerVersion: pkg.CompilerVersion,
 		BuilderID:       attest.DefaultBuilderID,
@@ -75,7 +88,7 @@ func emitAttestationFiles(artifactPath string, artifactBytes []byte, target stri
 			ev.WireContracts = len(receipt.WireLayouts)
 		}
 	}
-	if target == "c23" || target == "gopkg" {
+	if (target == "c23" || target == "gopkg") && (meta.Toolchain == "" || meta.Toolchain == "ftlc") {
 		if ftlcPath, ferr := c23.FindFTLC(); ferr == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			ev.FTLCVersion = runOneLine(ctx, ftlcPath, "--version")
@@ -199,7 +212,7 @@ type verifyReceiptReport struct {
 func cmdVerifyReceipt(args []string) (int, error) {
 	fs := flag.NewFlagSet("verify-receipt", flag.ContinueOnError)
 	sbomPath := fs.String("sbom", "", "optional CycloneDX 1.5 SBOM (*.cdx.json) to validate")
-	targetFlag := fs.String("target", "", "override artifact kind: elf, wasm32, js, or gopkg")
+	targetFlag := fs.String("target", "", "override artifact kind: auto, elf, macho, pe, wasm32, js, or gopkg")
 	allowImports := fs.String("allow-import", "", "comma-separated allowed WASM import names")
 	asJSON := fs.Bool("json", false, "output verification report as JSON")
 	pos, _, err := parseInterspersedMulti(fs, args)
@@ -246,7 +259,7 @@ func cmdVerifyReceipt(args []string) (int, error) {
 			case ".js", ".mjs":
 				target = "js"
 			default:
-				target = "elf"
+				target = "auto"
 			}
 		}
 	}
@@ -286,8 +299,11 @@ func cmdVerifyReceipt(args []string) (int, error) {
 	var audit *attest.ArtifactAudit
 	var aerr error
 	switch target {
-	case "elf", "c23":
-		audit, aerr = attest.AuditELF(artBytes)
+	case "auto", "elf", "c23", "macho", "macho64", "pe", "pe32+":
+		audit, aerr = attest.AuditBinaryAuto(artBytes)
+		if aerr == nil && audit != nil && target == "auto" {
+			rep.Target = audit.Kind
+		}
 	case "wasm", "wasm32":
 		var allowed []string
 		for _, s := range strings.Split(*allowImports, ",") {
@@ -305,7 +321,7 @@ func cmdVerifyReceipt(args []string) (int, error) {
 			audit, aerr = attest.AuditGoPkg(goPkgFiles)
 		}
 	default:
-		aerr = fmt.Errorf("unsupported --target=%q (expected elf, wasm32, js, or gopkg)", target)
+		aerr = fmt.Errorf("unsupported --target=%q (expected auto, elf, macho, pe, wasm32, js, or gopkg)", target)
 	}
 	if aerr != nil {
 		rep.AuditError = aerr.Error()

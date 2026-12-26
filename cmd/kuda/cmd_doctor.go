@@ -90,13 +90,31 @@ func collectDoctorReport(ctx context.Context) doctorReport {
 		checks = append(checks, doctorCheck{Name: "go", OK: true, Path: goPath, Version: ver})
 	}
 
-	// 2. ftlc C23 compiler
-	ftlcPath, err := c23.FindFTLC()
-	if err != nil {
-		checks = append(checks, doctorCheck{Name: "ftlc", OK: false, Detail: err.Error()})
+	// 2. Native C23 cross-compilers (ftlc, zig cc, clang, gcc)
+	tc := c23.DetectToolchains()
+	if tc.FTLC == "" {
+		checks = append(checks, doctorCheck{Name: "ftlc", OK: false, Detail: c23.ErrFTLCNotFound.Error()})
 	} else {
-		ver := runOneLine(ctx, ftlcPath, "--version")
-		checks = append(checks, doctorCheck{Name: "ftlc", OK: true, Path: ftlcPath, Version: ver})
+		ver := runOneLine(ctx, tc.FTLC, "--version")
+		checks = append(checks, doctorCheck{Name: "ftlc", OK: true, Path: tc.FTLC, Version: ver, Detail: "targets=linux/amd64"})
+	}
+	if tc.Zig == "" {
+		checks = append(checks, doctorCheck{Name: "zig", OK: false, Detail: "not found in ZIG or PATH (optional: 6-platform native cross-compile)"})
+	} else {
+		ver := runOneLine(ctx, tc.Zig, "version")
+		checks = append(checks, doctorCheck{Name: "zig", OK: true, Path: tc.Zig, Version: "zig " + ver, Detail: "targets=linux/amd64,linux/arm64,darwin/arm64,darwin/amd64,windows/amd64,windows/arm64"})
+	}
+	if tc.Clang == "" {
+		checks = append(checks, doctorCheck{Name: "clang", OK: false, Detail: "not found in PATH"})
+	} else {
+		ver := runOneLine(ctx, tc.Clang, "--version")
+		checks = append(checks, doctorCheck{Name: "clang", OK: true, Path: tc.Clang, Version: ver})
+	}
+	if tc.GCC == "" {
+		checks = append(checks, doctorCheck{Name: "gcc", OK: false, Detail: "not found in PATH"})
+	} else {
+		ver := runOneLine(ctx, tc.GCC, "--version")
+		checks = append(checks, doctorCheck{Name: "gcc", OK: true, Path: tc.GCC, Version: ver})
 	}
 
 	// 3. cells sandbox runtime (Tier-1, Landlock, overlayfs, Seccomp, dataplane)

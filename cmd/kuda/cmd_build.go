@@ -2,16 +2,21 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/odvcencio/kuda/attest"
 	"github.com/odvcencio/kuda/emit/c23"
 	"github.com/odvcencio/kuda/emit/gopkg"
 	emitjs "github.com/odvcencio/kuda/emit/js"
+	"github.com/odvcencio/kuda/emit/portable"
 	"github.com/odvcencio/kuda/emit/wasm32"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/ir"
@@ -83,6 +88,8 @@ func cmdBuild(args []string) error {
 	navLoader := fs.Bool("nav-loader", false, "emit standalone < 1.5 KB managed navigation loader for --target=js")
 	iifeJS := fs.Bool("iife", false, "wrap JS output in a classic-script IIFE")
 	emitAttest := fs.Bool("attest", false, "emit SLSA v1.0 provenance (.slsa.json) and CycloneDX 1.5 SBOM (.cdx.json)")
+	platformStr := fs.String("platform", "", "native cross-compile target(s): os/arch[,os/arch...] or all")
+	ccStr := fs.String("cc", "", "native compiler backend: auto, ftlc, zig, clang, gcc, or portable")
 	pos, _, err := parseInterspersedMulti(fs, args)
 	if err != nil {
 		return err
@@ -91,6 +98,10 @@ func cmdBuild(args []string) error {
 	target, ok := ir.ParseTarget(*targetStr)
 	if !ok {
 		return fmt.Errorf("unknown --target=%q (expected c23, gopkg, wasm32, or js)", *targetStr)
+	}
+	useMultiPlatform := strings.TrimSpace(*platformStr) != "" || strings.TrimSpace(*ccStr) != ""
+	if useMultiPlatform && target != ir.TargetC23 {
+		return fmt.Errorf("--platform/--cc only apply to native c23 builds (got --target=%s)", target)
 	}
 
 	// Allow standalone `kuda build --target=js --nav-loader -o nav_loader.min.js` without an input file.
@@ -112,6 +123,9 @@ func cmdBuild(args []string) error {
 		stem := proj.Manifest.Package.Name
 		switch target {
 		case ir.TargetC23:
+			if useMultiPlatform {
+				return buildMultiPlatformModule(mod, inFile, nil, proj, *outPath, stem, *platformStr, *ccStr, *optLevel, *emitAttest, t0)
+			}
 			return buildC23Module(mod, inFile, nil, proj, *outPath, *receiptPath, stem, *optLevel, *march, *diffOpt, proj.CacheHit, *emitAttest, t0)
 		case ir.TargetGoPkg:
 			return buildGoPkgModule(mod, inFile, nil, proj, *outPath, *receiptPath, stem, *pkgName, *modPath, *march, *emitParity, *pureGoOnly, *emitAttest, t0)
@@ -131,6 +145,16 @@ func cmdBuild(args []string) error {
 
 	switch target {
 	case ir.TargetC23:
+		if useMultiPlatform {
+			mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetC23)
+			if err != nil {
+				if len(diags) > 0 {
+					return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
+				}
+				return err
+			}
+			return buildMultiPlatformModule(mod, inFile, src, nil, *outPath, defaultStem(inFile), *platformStr, *ccStr, *optLevel, *emitAttest, t0)
+		}
 		return buildC23(inFile, src, *outPath, *receiptPath, *optLevel, *march, *diffOpt, *emitAttest, t0)
 	case ir.TargetGoPkg:
 		return buildGoPkg(inFile, src, *outPath, *receiptPath, *pkgName, *modPath, *march, *emitParity, *pureGoOnly, *emitAttest, t0)
@@ -421,5 +445,247 @@ func buildWasm32Module(mod *ir.Module, inFile string, src []byte, proj *pkg.Proj
 	fmt.Printf("built %s (target=wasm32 raw=%d B gzip=%d B compile=%.2f ms receipt=%s%s)\n",
 		outPath, len(art.Bytes), len(gz),
 		float64(time.Since(t0).Microseconds())/1000.0, receiptPath, attestMsg)
+	return nil
+}
+
+func expandPlatforms(platformStr string) ([]string, error) {
+	raw := strings.TrimSpace(platformStr)
+	if raw == "" {
+		return []string{c23.HostPlatform().String()}, nil
+	}
+	if strings.EqualFold(raw, "all") {
+		mat := c23.DefaultReleaseMatrix()
+		out := make([]string, len(mat))
+		for i, p := range mat {
+			out[i] = p.String()
+		}
+		return out, nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.TrimSpace(part)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("empty --platform specification")
+	}
+	return out, nil
+}
+
+func formatPlatformOutputPath(outPath, stem, osName, archName, suffix string, multi bool) string {
+	if !multi {
+		if outPath != "" {
+			return outPath
+		}
+		return stem + suffix
+	}
+	base := outPath
+	if base == "" {
+		return fmt.Sprintf("%s-%s-%s%s", stem, osName, archName, suffix)
+	}
+	if strings.HasSuffix(base, string(os.PathSeparator)) || strings.HasSuffix(base, "/") {
+		return filepath.Join(base, fmt.Sprintf("%s-%s-%s%s", stem, osName, archName, suffix))
+	}
+	if st, err := os.Stat(base); err == nil && st.IsDir() {
+		return filepath.Join(base, fmt.Sprintf("%s-%s-%s%s", stem, osName, archName, suffix))
+	}
+	return fmt.Sprintf("%s-%s-%s%s", base, osName, archName, suffix)
+}
+
+func toolchainLabel(kind c23.CompilerKind) string {
+	if kind == c23.CompilerZig {
+		return "zig-cc"
+	}
+	return string(kind)
+}
+
+func buildMultiPlatformModule(mod *ir.Module, inFile string, src []byte, proj *pkg.Project, outPath, stem, platformStr, ccStr, optLevel string, emitAttest bool, t0 time.Time) error {
+	cc := strings.ToLower(strings.TrimSpace(ccStr))
+	if cc == "" {
+		cc = "auto"
+	}
+	switch cc {
+	case "auto", "ftlc", "zig", "clang", "gcc", "portable":
+	default:
+		return fmt.Errorf("unknown --cc=%q (expected auto, ftlc, zig, clang, gcc, or portable)", ccStr)
+	}
+
+	platList, err := expandPlatforms(platformStr)
+	if err != nil {
+		return err
+	}
+	multi := len(platList) > 1
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	type sumEntry struct {
+		name string
+		sha  string
+	}
+	var sums []sumEntry
+	var sumsDir string
+
+	for _, pStr := range platList {
+		var (
+			binPath     string
+			canonPlat   string
+			tcName      string
+			targetLabel = "c23"
+			runtimeDesc string
+			sizeBytes   int64
+			shaHex      string
+			zeroAlloc   bool
+			builtOS     string
+			receipt     *ir.Receipt
+			buildDur    time.Duration
+		)
+
+		usePortable := cc == "portable"
+		var c23Plat c23.Platform
+		var c23Err error
+		if !usePortable {
+			c23Plat, c23Err = c23.ParsePlatform(pStr)
+			if c23Err != nil {
+				if cc != "auto" {
+					return c23Err
+				}
+				usePortable = true
+			}
+		}
+
+		if !usePortable {
+			binPath = formatPlatformOutputPath(outPath, stem, c23Plat.OS, c23Plat.Arch, c23Plat.ExeSuffix(), multi)
+			res, berr := c23.BuildNative(ctx, mod, c23.NativeBuildOptions{
+				Platform:   c23Plat,
+				Compiler:   c23.CompilerKind(cc),
+				OptLevel:   optLevel,
+				OutputPath: binPath,
+				EmitFacts:  true,
+				Static:     true,
+			})
+			if berr != nil {
+				if cc != "auto" {
+					return berr
+				}
+				usePortable = true
+			} else {
+				canonPlat = res.Platform.String()
+				tcName = toolchainLabel(res.Compiler)
+				sizeBytes = res.SizeBytes
+				shaHex = res.SHA256
+				zeroAlloc = res.ZeroAlloc
+				builtOS = res.Platform.OS
+				buildDur = res.Duration
+				receipt = ir.BuildReceipt(mod, "c23")
+				if len(res.FactsJSON) > 0 {
+					if facts, _, _, perr := c23.ParseFTLCFactsDetailed(res.FactsJSON); perr == nil {
+						receipt.MergeFtlcFacts(facts)
+					}
+				}
+			}
+		}
+
+		if usePortable {
+			pt, perr := portable.ParseTarget(pStr)
+			if perr != nil {
+				return perr
+			}
+			binPath = formatPlatformOutputPath(outPath, stem, pt.OS, pt.Arch, pt.ExeSuffix(), multi)
+			res, perr := portable.BuildExecutable(ctx, mod, portable.BuildOptions{
+				Target:       pt,
+				OutputPath:   binPath,
+				Strip:        true,
+				Reproducible: true,
+			})
+			if perr != nil {
+				return perr
+			}
+			canonPlat = res.Target.String()
+			tcName = "portable-go"
+			targetLabel = "c23"
+			runtimeDesc = "portable-go (CGO_ENABLED=0)"
+			sizeBytes = res.SizeBytes
+			shaHex = res.SHA256
+			builtOS = res.Target.OS
+			buildDur = res.Duration
+		}
+
+		binBytes, rerr := os.ReadFile(binPath)
+		if rerr != nil {
+			return fmt.Errorf("read built binary %s: %w", binPath, rerr)
+		}
+		if shaHex == "" {
+			sum := sha256.Sum256(binBytes)
+			shaHex = hex.EncodeToString(sum[:])
+		}
+
+		auditKind := "plan9"
+		if builtOS == "plan9" {
+			if fmtName := portable.DetectBinaryFormat(binBytes); fmtName != "plan9" {
+				return fmt.Errorf("audit %s (%s): expected plan9 binary format, got %s", binPath, canonPlat, fmtName)
+			}
+		} else if tcName == "portable-go" && builtOS == "wasip1" {
+			audit, aerr := attest.AuditWASM(binBytes, nil)
+			if aerr != nil {
+				return fmt.Errorf("audit %s (%s): %w", binPath, canonPlat, aerr)
+			}
+			for _, f := range audit.Findings {
+				if f.Check == "wasm-import-allowlist" && strings.HasPrefix(f.Location, "import:wasi_snapshot_preview1.") {
+					continue
+				}
+				if f.Check == "wasm-memory-bounded" && strings.Contains(f.Message, "no explicit maximum bound") {
+					continue
+				}
+				return fmt.Errorf("audit %s (%s) failed: [%s] %s: %s", binPath, canonPlat, f.Check, f.Location, f.Message)
+			}
+			auditKind = audit.Kind
+		} else {
+			audit, aerr := attest.AuditBinaryAuto(binBytes)
+			if aerr != nil {
+				return fmt.Errorf("audit %s (%s): %w", binPath, canonPlat, aerr)
+			}
+			if !audit.OK {
+				return fmt.Errorf("audit %s (%s) failed with %d finding(s)", binPath, canonPlat, len(audit.Findings))
+			}
+			auditKind = audit.Kind
+		}
+
+		attestMsg := ""
+		if emitAttest {
+			slsaPath, sbomPath, aerr := emitAttestationFilesWithMeta(binPath, binBytes, targetLabel, mod, receipt, zeroAlloc, inFile, src, proj, attestMeta{
+				Platform:      canonPlat,
+				Toolchain:     tcName,
+				TargetRuntime: runtimeDesc,
+			})
+			if aerr != nil {
+				return aerr
+			}
+			attestMsg = fmt.Sprintf(" slsa=%s sbom=%s", slsaPath, sbomPath)
+		}
+
+		sums = append(sums, sumEntry{name: filepath.Base(binPath), sha: shaHex})
+		if sumsDir == "" {
+			sumsDir = filepath.Dir(binPath)
+		}
+		fmt.Printf("built %s (platform=%s cc=%s audit=%s size=%d B sha256=%s zero_alloc=%v compile=%.2f ms%s)\n",
+			binPath, canonPlat, tcName, auditKind, sizeBytes, shaHex[:min(12, len(shaHex))], zeroAlloc,
+			float64(buildDur.Microseconds())/1000.0, attestMsg)
+	}
+
+	if multi && sumsDir != "" {
+		sort.Slice(sums, func(i, j int) bool { return sums[i].name < sums[j].name })
+		var sb strings.Builder
+		for _, s := range sums {
+			fmt.Fprintf(&sb, "%s  %s\n", s.sha, s.name)
+		}
+		sumsPath := filepath.Join(sumsDir, "SHA256SUMS")
+		if err := os.WriteFile(sumsPath, []byte(sb.String()), 0o644); err != nil {
+			return fmt.Errorf("write SHA256SUMS: %w", err)
+		}
+		fmt.Printf("wrote %s (%d artifacts, total=%.2f ms)\n", sumsPath, len(sums), float64(time.Since(t0).Microseconds())/1000.0)
+	}
 	return nil
 }

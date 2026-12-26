@@ -98,6 +98,38 @@ func cmdCheck(args []string) (int, error) {
 		return 0, nil
 	}
 
+	if info, serr := os.Stat(target); serr == nil && info.IsDir() && !isKudaProject(target) {
+		if kdmFiles, kdCount := findProjectKDMFiles(target); kdCount == 0 && len(kdmFiles) > 0 {
+			totalDiags := 0
+			totalComps := 0
+			hasErr := false
+			for _, kf := range kdmFiles {
+				src, rerr := os.ReadFile(kf)
+				if rerr != nil {
+					return 1, fmt.Errorf("read %s: %w", kf, rerr)
+				}
+				file, pdiags := kdm.Parse(kf, src)
+				cdiags := kdm.Check(file)
+				all := append(pdiags, cdiags...)
+				totalDiags += len(all)
+				totalComps += len(file.Components)
+				if len(all) > 0 {
+					fmt.Fprintln(os.Stderr, kdm.RenderDiagnostics(all))
+				}
+				if kdm.HasErrors(all) {
+					hasErr = true
+				}
+			}
+			fmt.Printf("check %s: files=%d components=%d diags=%d (%.2f ms)\n",
+				target, len(kdmFiles), totalComps, totalDiags,
+				float64(time.Since(t0).Microseconds())/1000.0)
+			if hasErr {
+				return 1, nil
+			}
+			return 0, nil
+		}
+	}
+
 	idx, res, err := check.CheckPath(target)
 	if err != nil {
 		return 1, err
