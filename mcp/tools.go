@@ -26,6 +26,7 @@ import (
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/kdm"
 	"github.com/odvcencio/kuda/legacy"
+	"github.com/odvcencio/kuda/lint"
 	"github.com/odvcencio/kuda/pkg"
 	"github.com/odvcencio/kuda/verify"
 )
@@ -104,6 +105,11 @@ func (s *Server) registerTools() {
 		"Parse, statically verify (shapes, quantization alignment, MoE top_k, VRAM/KV budgets), validate Lean 4 proofs, and optionally 6-target compile an Eos (.eos) pipeline.",
 		`{"type":"object","properties":{"path":{"type":"string","description":"Path to an .eos file"},"source":{"type":"string","description":"Inline Eos (.eos) pipeline source"},"filename":{"type":"string","description":"Virtual filename for inline source (default pipeline.eos)"},"vram_budget_bytes":{"type":"integer","minimum":1,"description":"Optional VRAM budget override in bytes"},"compile_all":{"type":"boolean","description":"Also run eos.CompileAll and return 6-target byte sizes and MLL receipt"},"include_lean":{"type":"boolean","description":"Include generated Lean 4 theorem source text"}}}`,
 		s.toolEOSVerify,
+	)
+	s.addTool("kuda_lint",
+		"Run Kuda AST/IR lint checks and architectural Watch-Out guards (KD7001-KD7004, KD7010-KD7014) on .kd source, .kdm source, a file/directory path, or the repository root.",
+		`{"type":"object","required":["mode"],"properties":{"mode":{"type":"string","enum":["kd","kdm","path","arch"],"description":"Lint mode: kd source, kdm source, file/directory path, or repo Watch-Out audit (arch)"},"filename":{"type":"string","description":"Virtual filename for kd/kdm mode (default input.kd or input.kdm)"},"source":{"type":"string","description":"Inline .kd or .kdm source for kd/kdm mode"},"path":{"type":"string","description":"File or directory path for path mode, or repo root for arch mode"},"strict":{"type":"boolean","description":"Fail passed when warnings are present"},"check_arch":{"type":"boolean","description":"Enable repository-level Watch-Out checks in path mode (default true)"}}}`,
+		s.toolLint,
 	)
 	s.addTool("kuda_port_legacy",
 		"Port COBOL or Fortran source to Kuda (.kd) + zero-alloc C23 with optional differential oracle verification and Lean 4 .port-receipt.json.",
@@ -1169,6 +1175,95 @@ func (s *Server) toolEOSVerify(raw json.RawMessage) ToolCallResult {
 		resp["mll_receipt"] = bundle.MLLReceipt
 	}
 	return jsonTextResult(resp, false)
+}
+
+func (s *Server) toolLint(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Mode      string `json:"mode"`
+		Filename  string `json:"filename"`
+		Source    string `json:"source"`
+		Path      string `json:"path"`
+		Strict    bool   `json:"strict"`
+		CheckArch *bool  `json:"check_arch"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return errorToolResult("invalid arguments: " + err.Error())
+		}
+	}
+	mode := strings.ToLower(strings.TrimSpace(in.Mode))
+	checkArch := true
+	if in.CheckArch != nil {
+		checkArch = *in.CheckArch
+	}
+	opts := lint.Options{
+		Strict:              in.Strict,
+		CheckArchInvariants: checkArch,
+	}
+
+	var (
+		rep *lint.Report
+		err error
+	)
+	switch mode {
+	case "kd":
+		fn := in.Filename
+		if fn == "" {
+			fn = "input.kd"
+		}
+		filename, src, rerr := s.readInput(in.Path, in.Source, fn)
+		if rerr != nil {
+			return errorToolResult(rerr.Error())
+		}
+		rep, err = lint.LintKDSource(filename, src, opts)
+	case "kdm":
+		fn := in.Filename
+		if fn == "" {
+			fn = "input.kdm"
+		}
+		filename, src, rerr := s.readInput(in.Path, in.Source, fn)
+		if rerr != nil {
+			return errorToolResult(rerr.Error())
+		}
+		rep, err = lint.LintKDMSource(filename, src, opts)
+	case "path":
+		if strings.TrimSpace(in.Path) == "" {
+			return errorToolResult("path must be provided for mode \"path\"")
+		}
+		rep, err = lint.LintPath(s.resolvePath(in.Path), opts)
+	case "arch":
+		root := in.Path
+		if strings.TrimSpace(root) == "" {
+			if s.opts.WorkspaceDir != "" {
+				root = s.opts.WorkspaceDir
+			} else {
+				root = "."
+			}
+		} else {
+			root = s.resolvePath(root)
+		}
+		rep, err = lint.AuditRepoArchitecture(root)
+		if err == nil && rep != nil && in.Strict && rep.Warnings > 0 {
+			rep.Passed = false
+		}
+	default:
+		return errorToolResult(fmt.Sprintf("unsupported lint mode %q (expected kd, kdm, path, or arch)", in.Mode))
+	}
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	findings := rep.Findings
+	if findings == nil {
+		findings = []lint.Finding{}
+	}
+	return jsonTextResult(map[string]any{
+		"mode":          mode,
+		"files_checked": rep.FilesChecked,
+		"errors":        rep.Errors,
+		"warnings":      rep.Warnings,
+		"passed":        rep.Passed,
+		"findings":      findings,
+	}, false)
 }
 
 func (s *Server) toolPortLegacy(raw json.RawMessage) ToolCallResult {

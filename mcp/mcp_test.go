@@ -91,7 +91,7 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 		t.Fatalf("protocolVersion mismatch: %+v", initRes)
 	}
 
-	// Verify all 16 tools expose valid JSON Schema objects.
+	// Verify all 17 tools expose valid JSON Schema objects (incl. kuda_lint).
 	var toolsResp RPCResponse
 	if err := json.Unmarshal([]byte(lines[2]), &toolsResp); err != nil {
 		t.Fatal(err)
@@ -103,14 +103,21 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 	if err := json.Unmarshal(toolsBytes, &toolList); err != nil {
 		t.Fatal(err)
 	}
-	if len(toolList.Tools) != 16 {
-		t.Fatalf("expected 16 registered tools, got %d", len(toolList.Tools))
+	if len(toolList.Tools) != 17 {
+		t.Fatalf("expected 17 registered tools, got %d", len(toolList.Tools))
 	}
+	hasLint := false
 	for _, td := range toolList.Tools {
+		if td.Name == "kuda_lint" {
+			hasLint = true
+		}
 		var schema map[string]any
 		if err := json.Unmarshal(td.InputSchema, &schema); err != nil || schema["type"] != "object" {
 			t.Fatalf("tool %q has invalid JSON Schema: %s", td.Name, string(td.InputSchema))
 		}
+	}
+	if !hasLint {
+		t.Fatalf("expected kuda_lint in registered tools list")
 	}
 
 	// Verify all 8 embedded kuda://stdlib/* resources are listed (incl. turboquant).
@@ -611,6 +618,89 @@ pipeline score(query: f16[128]) -> f32[64] {
 	}))
 	if !tr.IsError || eosBad["verified"] != false {
 		t.Fatalf("expected parse error result on malformed .eos, got %+v (err=%v)", eosBad, tr.IsError)
+	}
+
+	// 15. kuda_lint: Watch-Outs KD7001/KD7003/KD7004 negative + clean, .kdm, path, and repo arch audit.
+	const badLintKD = `pkg bad_watchouts
+pub cap Wide at "/a/b/c/d" {
+    file "c1": ctl u32,
+    file "c2": ctl u32,
+}
+pub fn gpu_loop() -> i32 uses /gpu/buf:rw {
+    let fd: Fid = plan9::open("/gpu/buf/0", 2);
+    for i in 0..4 {
+        plan9::write(fd, "px");
+    }
+    plan9::clunk(fd);
+    return 0;
+}
+@grad
+pub fn pure_memfs(x: f64) -> f64 {
+    let fd: Fid = memfs::open("/tmp/x", 0);
+    p9::clunk(fd);
+    return x;
+}
+`
+	tr, lintBad := decodeToolJSON(t, callRPC(t, srv, 230, "tools/call", map[string]any{
+		"name":      "kuda_lint",
+		"arguments": map[string]any{"mode": "kd", "source": badLintKD, "filename": "bad.kd"},
+	}))
+	if tr.IsError || lintBad["passed"] != false || lintBad["mode"] != "kd" {
+		t.Fatalf("expected failing kuda_lint kd result, got %+v (err=%v)", lintBad, tr.IsError)
+	}
+	badFindings := fmt.Sprint(lintBad["findings"])
+	for _, want := range []string{"KD7001", "KD7003", "KD7004"} {
+		if !strings.Contains(badFindings, want) {
+			t.Fatalf("expected %s in kuda_lint findings, got: %s", want, badFindings)
+		}
+	}
+
+	const cleanLintKD = `pkg clean_watchouts
+pub cap GpuSmall at "/gpu" {
+    file "ctl": ctl u32,
+    dir "buf": rw []u8,
+}
+pub fn batch() -> i32 uses /gpu/buf:rw {
+    let fd: Fid = plan9::open("/gpu/buf/0", 2);
+    plan9::write(fd, "frame");
+    plan9::clunk(fd);
+    return 0;
+}
+@grad
+pub fn sq(x: f64) -> f64 {
+    return x * x;
+}
+`
+	tr, lintClean := decodeToolJSON(t, callRPC(t, srv, 231, "tools/call", map[string]any{
+		"name":      "kuda_lint",
+		"arguments": map[string]any{"mode": "kd", "source": cleanLintKD, "strict": true},
+	}))
+	if tr.IsError || lintClean["passed"] != true || lintClean["errors"].(float64) != 0 || lintClean["warnings"].(float64) != 0 {
+		t.Fatalf("expected clean kuda_lint kd result, got %+v (err=%v)", lintClean, tr.IsError)
+	}
+
+	tr, lintKDM := decodeToolJSON(t, callRPC(t, srv, 232, "tools/call", map[string]any{
+		"name":      "kuda_lint",
+		"arguments": map[string]any{"mode": "kdm", "source": verifiedCheckout, "filename": "checkout.kdm", "strict": true},
+	}))
+	if tr.IsError || lintKDM["passed"] != true || lintKDM["mode"] != "kdm" {
+		t.Fatalf("expected clean kuda_lint kdm result, got %+v (err=%v)", lintKDM, tr.IsError)
+	}
+
+	tr, lintPath := decodeToolJSON(t, callRPC(t, srv, 233, "tools/call", map[string]any{
+		"name":      "kuda_lint",
+		"arguments": map[string]any{"mode": "path", "path": "examples/verified_checkout.kdm", "strict": true},
+	}))
+	if tr.IsError || lintPath["passed"] != true || lintPath["files_checked"].(float64) != 1 {
+		t.Fatalf("expected clean kuda_lint path result, got %+v (err=%v)", lintPath, tr.IsError)
+	}
+
+	tr, lintArch := decodeToolJSON(t, callRPC(t, plain, 234, "tools/call", map[string]any{
+		"name":      "kuda_lint",
+		"arguments": map[string]any{"mode": "arch", "path": ".."},
+	}))
+	if tr.IsError || lintArch["passed"] != true || lintArch["errors"].(float64) != 0 || lintArch["warnings"].(float64) != 0 || lintArch["files_checked"].(float64) < 20 {
+		t.Fatalf("expected clean kuda_lint arch audit on repo root, got %+v (err=%v)", lintArch, tr.IsError)
 	}
 
 	// 11. Concurrent -race stress test.
