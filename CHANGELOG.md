@@ -7,10 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0] - 2026-12-26
 
-Phases 9–12 release completing Day-1 dogfood readiness, **two-tier multi-platform native builds**, **compile-time race-free concurrency & host resource budgets**, and **zero-`node_modules` full-stack multi-route `.kdm` web apps** with progressive CSRF server actions and a real-browser `< 900 B` gz island hydrator.
+Phases 9–13 release completing Day-1 dogfood readiness, **two-tier multi-platform native builds**, **compile-time race-free concurrency & host resource budgets**, **zero-`node_modules` full-stack multi-route `.kdm` web apps**, **Eos-over-Kuda (`dsl/eos`)**, **TurboQuant (`std/turboquant` + `stdlib/turboquant.kd`)**, and **first-class `@fsm` state machines**.
 
 ### Added
 
+- **Eos-over-Kuda Inference DSL (`dsl/eos/`, `cmd/kuda/cmd_eos.go`, `examples/score.eos`, `mcp/`)**
+  - Zero-dep parser & `ir.Module` lowerer covering **`19/19` (`100%`)** of the real Eos corpus, symbolic shape/quantization/MoE proofs, static VRAM & KV-cache budget checks, FrameGraph transient aliasing, and Lean 4 theorems CST-validated via leaf `gotreesitter/grammars/lean`.
+  - Unified 6-target compile (`kuda eos compile`): CUDA PTX (`sm_80`–`sm_120`), Metal 4 MSL, Vulkan 1.3 SPIR-V (`spirv-val`), WebGPU WGSL (`naga`) + Elio Gather, native C23 (`ftlc -O3 --facts`, `zero_alloc=true`), `CGO_ENABLED=0` GoPkg Plan 9 `.s` AVX2 (`613 ns` Q8, `575 ns` Q4), freestanding WASM32, `@grad` LoRA (`1.74e-11` vs FD), and sealed `.mll.receipt.json` + SLSA provenance.
+  - Added `kuda eos <verify|compile>` CLI and `kuda_eos_verify` MCP tool (**`16` tools** total).
+- **TurboQuant (`arXiv 2504.19874`) (`std/turboquant/`, `stdlib/turboquant.kd`)**
+  - Optimal `1..8`-bit Gaussian Lloyd-Max codebooks, seeded FWHT orthogonal rotation, unbiased 1-bit QJL `IPQuantizer`, `2.5-bit` `SplitIPQuantizer` (`1.88x` lower RMSE), `KVCachePage` (`7.31x` compression, `cos=0.995935`), `94.60 ns/op | 0 allocs/op` ADC scorer, plus `naga`/SPIR-V/MSL GPU shaders.
+  - Embedded pure-Kuda `std::turboquant` (**`8` stdlib modules** total, `kuda://stdlib/turboquant`), verified `4,544 B` zero-alloc ELF via `ftlc --facts`.
+- **First-Class `@fsm` State Machine Primitives (`frontend/fsm.go`, `verify/fsm.go`, `check/`, `examples/fsm_tx.kd`)**
+  - Declarative `@fsm(initial, terminal, allow_self)` + `@transition(...)` on enums with compile-time `KD2701` (unknown/malformed), `KD2702` (unreachable), and `KD2703` (dead-end sink) checks (**`53/53` (`100%`)** diagnostic catalog) and 5 zero-alloc synthesized helpers.
+  - Formal `verify.VerifyFSMs` (BFS reachability, dead-end & Tarjan-SCC trap-liveness checks, TLC-ready TLA+, CST-valid Lean 4, Mermaid `stateDiagram-v2`), wired into `kuda verify [--mermaid-out]`; `kuda run` now automatically compiles single-file `.kd` inputs importing `std::*`.
 - **Two-Tier Multi-Platform Builds & Multi-Arch Auditing (`emit/c23/cross.go`, `emit/portable/`, `attest/`, `cmd/kuda/`)**
   - Portable C23 cross-compiler supporting `ftlc`, `zig cc`, `clang`, and `gcc` across `linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, and `windows/arm64` (`4`-compiler parity on `examples/kdgrep` with identical stdout; `hello_cell.kd` stays `1,280 B` `zero_alloc=true`).
   - Zero-C `CGO_ENABLED=0` `emit/portable` builder covering **`9/9` targets** (incl. `freebsd/amd64`, `plan9/amd64`, `wasip1/wasm`, byte-for-byte reproducible).

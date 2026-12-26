@@ -193,6 +193,27 @@ Verified in `emit/c23/os_io_test.go` (`17/17` `-race` PASS): **`11,712 B` static
 
 For Phase 10–11 multi-platform builds (`ftlc`, `zig cc`, `clang`, `gcc`, plus 9-target zero-C `emit/portable/`), `par` data-race freedom (`KD3007`), `@budget` (`KD3006` + fail-closed `err=28` disk caps), lock-free `atomic::*`, `cancel::*`, `alt` `timeout(dur)`, zero-copy `fs::mmap_ro`, `os::cpu_count()`, `mem::rss_bytes()`, and deadlock/budget verification (`verify/concurrency.go`), see [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md) and `examples/concurrent_pipeline.kd`.
 
+### 5.5 First-Class State Machine Primitives (`@fsm`, `@transition`, `verify/fsm.go`)
+
+Kuda `enum` declarations support declarative finite-state machines with zero grammar changes (`grammar/kuda.bin` parses `@fsm(...)` and `@transition(...)` natively):
+
+```kuda
+@fsm(initial = Idle, terminal = "Committed | Aborted")
+@transition("Idle -> Preparing", "Preparing -> Committed | Aborted", "Aborted -> Idle")
+pub enum TxState : u8 {
+    Idle = 0,
+    Preparing = 1,
+    Committed = 2,
+    Aborted = 3,
+}
+```
+
+- **Static Soundness Diagnostics (`frontend/fsm.go`, `KD2701`–`KD2703`)**: `KD2701` (unknown variant, malformed edge, missing/duplicate `initial`), `KD2702` (unreachable state via BFS from `initial`), and `KD2703` (non-terminal dead-end sink). Supports optional `allow_self = true` and multi-source edges (`"A | B -> C | D"`).
+- **Zero-Alloc Synthesized Helpers (`frontend/`, `check/`)**: `<E>_initial() -> <E>`, `<E>_state_count() -> u32`, `<E>_is_terminal(s: <E>) -> bool`, `<E>_can_transition(from, to) -> bool`, and `<E>_transition(from, to) -> !<E>` (`Fail(1)` / `EPERM` on illegal edge). Live C23 `TxState` + `ConnState` test: **`896 B` static ELF**, **`allocates: null`**.
+- **Canonical Metadata & Formal Verification (`verify/fsm.go`)**: Encodes `fsm(initial=...;terminal=...;edges=...)` on `ir.EnumDef.Derives`. `VerifyFSM`/`VerifyFSMs` checks BFS reachability, dead-end freedom, non-absorbing terminals, Tarjan-SCC livelock trap detection (`TrapSCCs`), and `ExploreModel` + `CheckLiveness` (`FairnessStrong`), exporting TLC-ready `.tla`/`.cfg` (`EmitFSMTLA`), CST-validated Lean 4 `.lean` (`EmitFSMLean`, `0` errors), and Mermaid `stateDiagram-v2` (`EmitFSMMermaid`).
+
+For Eos-over-Kuda (`dsl/eos/`, `19/19` real `.eos` corpus, 6 unified targets) and TurboQuant (`std/turboquant` + `stdlib/turboquant.kd`), see [`EOS_AND_TURBOQUANT.md`](EOS_AND_TURBOQUANT.md) and `examples/{fsm_tx.kd,score.eos}`.
+
 ---
 
 ## 6. Scientific Computing, Autodiff, Legacy Porting & Self-Hosting (`std/sci`, `std/decimal`, `legacy`, `dsl/arbiter`, `selfhost`)
@@ -242,14 +263,15 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 | `kuda web-build <file.kd\|file.kdm> [--verify] [-o distDir]` | Emits zero-`node_modules`, zero-TinyGo hybrid web+3D bundle (`.kd`) or zero-VDOM `.kdm` bundle (`0 B` client JS on static pages, `< 2 KiB` `@island` `.wasm`, Nonce CSP, `sha384-` SRI; `--verify` seals `.kdmproof.json`; see [`WEB_AND_GFX3D.md`](WEB_AND_GFX3D.md), [`KUDA_MARKUP.md`](KUDA_MARKUP.md)) |
 | `kuda dev\|serve <file.kdm\|dir> [--addr host:port] [--no-verify]` | Live `.kdm` HTTP/SSE server (`devserver/`) with per-request Nonce CSP L3, `/_kuda/proof.json`, `/webmcp.json`, hot reload (`dev`), and fail-closed `409 Conflict` / `KD6008` overlay (see [`KUDA_MARKUP.md`](KUDA_MARKUP.md)) |
 | `kuda scene-render [--backend=auto\|vulkan\|browser\|mock] [-o frame.ppm]` | Renders standalone `scene3d` (`0` `std/web` dependency) directly on native GPU (Vulkan 1.3 SPIR-V / Metal MSL, `CGO_ENABLED=0`, zero WebView) or emits its browser WebGPU/WebGL2 bundle |
-| `kuda verify [--emit-tla <dir>] [--emit-lean <dir>] <file.kd\|file.kdm>` | Runs Tier 1 static contracts + `rfork` attenuation + `VerifyConcurrency` deadlock + `VerifyResourceBudgets` + Tier 2 `memfs`/`simclock` model checker (`.kd`), or `.kdm` reactive DAG (`KD6007`) + BFS safety + Tarjan-SCC `FairnessWeak` liveness (`KD6008`) + TLA+/Lean 4 export + `.kdmproof.json` (see [`VERIFICATION.md`](VERIFICATION.md), [`KUDA_MARKUP.md`](KUDA_MARKUP.md), [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md)) |
+| `kuda verify [--emit-tla <dir>] [--emit-lean <dir>] <file.kd\|file.kdm>` | Runs Tier 1 static contracts + `rfork` attenuation + `VerifyConcurrency` deadlock + `VerifyResourceBudgets` + `VerifyFSMs` + Tier 2 `memfs`/`simclock` model checker (`.kd`), or `.kdm` reactive DAG (`KD6007`) + BFS safety + Tarjan-SCC `FairnessWeak` liveness (`KD6008`) + TLA+/Lean 4 export + `.kdmproof.json` (see [`VERIFICATION.md`](VERIFICATION.md), [`KUDA_MARKUP.md`](KUDA_MARKUP.md), [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md)) |
+| `kuda eos <verify\|compile> <file.eos> [--vram-budget N] [--out-dir dir] [--json]` | Verifies shapes/quant/MoE/VRAM + Lean 4 theorems, or compiles `.eos` across PTX `sm_120`, Metal 4 MSL, Vulkan 1.3 SPIR-V, WGSL, Elio Gather, native ELF/GoPkg, WASM32, and `.mll.receipt.json` (see [`EOS_AND_TURBOQUANT.md`](EOS_AND_TURBOQUANT.md)) |
 | `kuda arb <compile\|verify\|eval> <file.arb>` | Compiles `.arb` policies to native/gopkg/wasm32 or proves TLA+ quiescence & Lean 4 contradiction-freedom (see [`ARBITER_DSL.md`](ARBITER_DSL.md)) |
 | `kuda bootstrap [--json] [--keep-dir <dir>]` | Runs Stage 0->1->2->3 self-hosting cryptographic fixed-point check + novel `.kd` compile (see [`SELF_HOSTING.md`](SELF_HOSTING.md)) |
 | `kuda port cobol\|fortran <src>` | Generates idiomatic `.kd`, `.port-receipt.json` hazard map + Lean 4 conservation proofs, and differential oracle |
 | `kuda fmt <file.kd\|file.kdm>` / `kuda explain <file.kd>` | Zero-knob canonical formatter; transparent `@derive`, `@wire` byte-offset, and sandbox-policy expansion |
-| `kuda explain-error <KDxxxx>` (`--all`, `--json`) | Prints machine-readable `KDxxxx` diagnostic docs, valid good/bad examples, and remediation (**`50/50`** emitted codes incl. `KD3006`, `KD3007`, and `KD6000`–`KD6008`; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda explain-error <KDxxxx>` (`--all`, `--json`) | Prints machine-readable `KDxxxx` diagnostic docs, valid good/bad examples, and remediation (**`53/53`** emitted codes incl. `KD2701`–`KD2703`, `KD3006`–`KD3007`, and `KD6000`–`KD6008`; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda lsp` / `kuda acid <file.kd:line>` | Blob-driven LSP 3.17 server (`.kd` + `.kdm` live `KD6007`/`KD6008` proof squiggles & hover, `editors/{vscode,neovim,zed}`) + `< 50 µs` Plan 9 `/acid` structural & capability query |
-| `kuda mcp [--workspace <dir>]` | Zero-dep MCP `2025-03-26` JSON-RPC 2.0 stdio server (newline & `Content-Length`, **15 tools** incl. `kuda_kdm_verify`, **9 resources**, **4 prompts**; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda mcp [--workspace <dir>]` | Zero-dep MCP `2025-03-26` JSON-RPC 2.0 stdio server (newline & `Content-Length`, **16 tools** incl. `kuda_kdm_verify` & `kuda_eos_verify`, **10 resources**, **4 prompts**; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda emit-c23-parser [-o dir]` | Emits standalone zero-alloc C23 batch CST parser from `kuda.bin` tables + runs parity check |
 
 ---

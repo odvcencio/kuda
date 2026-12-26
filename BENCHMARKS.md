@@ -88,7 +88,7 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 | Supply-Chain Attestation | `kuda build --attest` / `verify-receipt` | SLSA v1.0 (`*.slsa.json`) + CycloneDX 1.5 (`*.cdx.json`) + `AuditELF`/`AuditWASM`/`AuditJS`/`AuditGoPkg`; 1-byte tamper rejected |
 | LSP 3.17 + Editors | `lsp/`, `editors/{vscode,neovim,zed}` | All 12 core LSP 3.17 capabilities + `acid/inspect`, `highlights.scm` semantic tokens, UTF-16 & cross-file rename; `5/5` `-race` PASS |
 | MCP Server | `mcp/`, `kuda mcp` | MCP `2025-03-26` zero-dep stdio (newline + `Content-Length`), `12` tools, `9` resources, `3` prompts |
-| Diagnostic Catalog | `frontend/diag_catalog.go`, `kuda explain-error` | **`50/50` (`100%`)** emitted `KDxxxx` codes documented (incl. `KD2601..KD2602`, `KD3006..KD3007` & `KD6000..KD6008`); all `GoodExample` snippets verified |
+| Diagnostic Catalog | `frontend/diag_catalog.go`, `kuda explain-error` | **`53/53` (`100%`)** emitted `KDxxxx` codes documented (incl. `KD2601..KD2602`, `KD2701..KD2703`, `KD3006..KD3007` & `KD6000..KD6008`); all `GoodExample` snippets verified |
 | Crash-Resistance Fuzzing | `frontend/`, `pkg/`, `dsl/arbiter/` (`3s` each) | **`473,555` total execs, `0` panics/crashes** (`2,659` frontend, `309,377` manifest, `161,519` Arbiter) |
 
 ---
@@ -145,7 +145,18 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 
 ---
 
-## 8. Reproduction
+## 8. Phase 13 Eos-over-Kuda (`dsl/eos`), TurboQuant (`std/turboquant`) & `@fsm` State Machines
+
+| Area | Artifact / Command | Verified Result |
+| :--- | :--- | :--- |
+| Eos-over-Kuda Corpus & 6-Target Compile | `dsl/eos/`, `kuda eos compile examples/score.eos` | **`19/19` (`100%`)** real Eos corpus parsed & lowered; `score.eos`: `ptx=2,211 B` (`sm_90`), `msl=1,233 B`, `glsl=1,496 B` (`spirv-val`), `wgsl=1,597 B` (`naga`), **`c23_elf=3,840 B` (`zero_alloc=true`)**, **`wasm=1,428 B` (`818 B` gz)**, `11` Lean 4 theorems (`41.95 ms`); flagship: `4,416 B` ELF, `8` AVX2 kernels (`613 ns` Q8, `575 ns` Q4, `150.8 ns` RMSNorm, `100.7 ns` SiLU, `0` allocs), `@grad` LoRA `1.74e-11` vs FD |
+| TurboQuant (`arXiv 2504.19874`) | `std/turboquant/`, `stdlib/turboquant.kd` | `1..8`-bit Lloyd-Max + FWHT + 1-bit QJL; `2.5-bit` `SplitIPQuantizer` **`1.88x` lower RMSE** (`81.26` vs `152.86`); `KVCachePage` **`7.31x` compression** (`cos=0.995935`); `MSEScorePrepared128_4Bit` **`94.60 ns/op | 0 allocs/op`**; WGSL `naga` + SPIR-V `3,076 B` `spirv-val`; `std::turboquant` **`4,544 B` ELF `zero_alloc=true`** |
+| First-Class `@fsm` State Machines | `frontend/fsm.go`, `verify/fsm.go`, `examples/fsm_tx.kd` | `KD2701`–`KD2703` (`53/53` catalog); `896 B` static ELF `zero_alloc=true` (`TxState` test); `fsm_tx.kd`: `TxState` `verified=true`, `0` dead ends / trap SCCs, TLA+/Lean 4 CST-valid/Mermaid `stateDiagram-v2`, **`FSM_TQ_OK states=4 term=true fwht0=10 packed=2B sdot=64`** |
+| MCP Integration | `mcp/` (`kuda_eos_verify`) | **`16` tools** (incl. `kuda_eos_verify`), **`8` `kuda://stdlib/*` resources** (incl. `turboquant`), `KD2701`–`KD2703` fallback docs |
+
+---
+
+## 9. Reproduction
 
 ```bash
 make build

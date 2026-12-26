@@ -69,7 +69,7 @@ kuda mcp [--workspace <dir>]
 
 Optional `DoctorFunc`, `DiagLookupFunc`, and `AllDiagsFunc` hooks let `cmd/kuda` inject live `kuda doctor` probes and the full `frontend.LookupDiag` / `frontend.AllDiagDocs` catalog with zero package coupling.
 
-### 2.2 15 Tools
+### 2.2 16 Tools
 
 | Tool | Purpose |
 |---|---|
@@ -83,16 +83,17 @@ Optional `DoctorFunc`, `DiagLookupFunc`, and `AllDiagsFunc` hooks let `cmd/kuda`
 | `kuda_kdm_check` | Parse and check `.kdm` file or inline `source` via `kdm.Parse` + `kdm.Check`, returning `KD6000`–`KD6008` diagnostics and component summaries |
 | `kuda_kdm_build` | Compile `.kdm` via `kdm.Compile` + `kdm.CompileBundle` + `kdm.RenderPage`, returning HTML/CSS bytes, `client_wasm_bytes` (`0` for static), CSP, nonce, SRI `sha384-` hashes, and optional `out_dir` writes |
 | `kuda_kdm_verify` | Formally verify `.kdm` `@island` components via `kdm.VerifyProgram` (DAG acyclicity `KD6007`, BFS safety, `@ensures(old(...))`, Tarjan-SCC `FairnessWeak` liveness `KD6008`, TLA+ `.tla`/`.cfg`, CST-validated Lean 4 `.lean`, and optional `.wasm`-bound `.kdmproof.json`) |
+| `kuda_eos_verify` | Parse, shape/quant/MoE/VRAM-verify, and optionally 6-target-compile `.eos` pipelines (`dsl/eos/`), returning VRAM breakdown, Lean 4 theorem count/CST validity, and target byte sizes |
 | `kuda_arb_verify` | Verify Arbiter `.arb` policies (TLA+ quiescence + Lean 4 contradiction-freedom) |
 | `kuda_arb_compile` | Compile `.arb` policies to native C23, GoPkg, or freestanding WASM32 |
 | `kuda_port_legacy` | Port COBOL or Fortran source via `legacy/` returning `.kd`, optional differential oracle summary, and Lean 4 `.port-receipt.json` |
 | `kuda_explain_error` | Look up structured remediation and valid/invalid examples for a `KDxxxx` diagnostic |
 | `kuda_doctor` | Probe local toolchain availability (`ftlc`, `go`, `cells`, GPU tools, `node`, embedded `stdlib`) |
 
-### 2.3 9 Resources & 4 Prompts
+### 2.3 10 Resources & 4 Prompts
 
 - **Resources (`resources/list`, `resources/read`)**:
-  - `kuda://stdlib/core`, `kuda://stdlib/decimal`, `kuda://stdlib/plan9`, `kuda://stdlib/scene3d`, `kuda://stdlib/sci`, `kuda://stdlib/web`, `kuda://stdlib/wire` (served live from embedded `stdlib.Source`)
+  - `kuda://stdlib/{core,decimal,plan9,scene3d,sci,turboquant,web,wire}` (**8** embedded stdlib modules served live from `stdlib.Source`)
   - `kuda://diagnostics` (machine-readable `KDxxxx` JSON catalog)
   - `kuda://spec` (`docs/SPEC.md` when inside the workspace, or embedded summary)
 - **Prompts (`prompts/list`, `prompts/get`)**:
@@ -103,7 +104,7 @@ Optional `DoctorFunc`, `DiagLookupFunc`, and `AllDiagsFunc` hooks let `cmd/kuda`
 
 Verification (`mcp/mcp_test.go`): exercises both newline and `Content-Length` framings, all **15** tool schemas (incl. `kuda_kdm_check`, `kuda_kdm_build`, `kuda_kdm_verify`, and `.kdm` `kuda_fmt`), resources, all **4** prompts (incl. `build-kdm-page`), `-32601`/`-32700` errors, and 8-way concurrency under `-race`.
 
-`kuda_explain_error` also includes built-in fallback descriptions for `KD6000`–`KD6008` when `mcp.Server` runs without an injected `DiagLookupFunc`.
+`kuda_explain_error` also includes built-in fallback descriptions for `KD2701`–`KD2703` (`@fsm`) and `KD6000`–`KD6008` (`.kdm`) when `mcp.Server` runs without an injected `DiagLookupFunc`.
 
 For the live `.kdm` HTTP/SSE dev and production server (`kuda dev` / `kuda serve`, `devserver/` — per-request Nonce CSP L3, `/_kuda/proof.json`, `/webmcp.json`, hot reload, and fail-closed `409 Conflict`), see [`KUDA_MARKUP.md`](KUDA_MARKUP.md).
 
@@ -183,8 +184,8 @@ Exported API in `package frontend`:
 
 `frontend/diag_catalog_test.go` enforces two permanent invariants:
 
-1. **100% emitted-code coverage**: Dynamically scans `frontend/`, `pkg/`, `check/`, `emit/`, and `kdm/` non-test `.go` files for `"KD[0-9]{4}"` literals and asserts every code is documented (**`50 / 50`** covered — `100%`: `KD1000..KD1003`, `KD2001..KD2006`, `KD2010`, `KD2015`, `KD2020`, `KD2030`, `KD2040`, `KD2101`, `KD2201..KD2203`, `KD2301..KD2302`, `KD2501..KD2504`, `KD2601..KD2602`, `KD3001..KD3007`, `KD4200..KD4202`, `KD5001..KD5003`, `KD6000..KD6008`, `KD9000`).
-2. **Valid remediations**: Every `.kd` `GoodExample` parses cleanly with `0` CST errors and `0` missing tokens under `grammar/kuda.bin`, and every `KD6xxx` `.kdm` `GoodExample` passes `kdm.Parse` + `kdm.Check` (+ `kdm.VerifyProgram` `Verified=true` on `KD6007`/`KD6008`) with `0` errors and `0` warnings (**`50 / 50`** PASS).
+1. **100% emitted-code coverage**: Dynamically scans `frontend/`, `pkg/`, `check/`, `emit/`, and `kdm/` non-test `.go` files for `"KD[0-9]{4}"` literals and asserts every code is documented (**`53 / 53`** covered — `100%`: `KD1000..KD1003`, `KD2001..KD2006`, `KD2010`, `KD2015`, `KD2020`, `KD2030`, `KD2040`, `KD2101`, `KD2201..KD2203`, `KD2301..KD2302`, `KD2501..KD2504`, `KD2601..KD2602`, `KD2701..KD2703`, `KD3001..KD3007`, `KD4200..KD4202`, `KD5001..KD5003`, `KD6000..KD6008`, `KD9000`).
+2. **Valid remediations**: Every `.kd` `GoodExample` parses cleanly with `0` CST errors and `0` missing tokens under `grammar/kuda.bin`, and every `KD6xxx` `.kdm` `GoodExample` passes `kdm.Parse` + `kdm.Check` (+ `kdm.VerifyProgram` `Verified=true` on `KD6007`/`KD6008`) with `0` errors and `0` warnings (**`53 / 53`** PASS).
 
 Also note: `BuildEvidence.{Platform, Toolchain}` records target platform/compiler properties in SLSA v1.0 and CycloneDX 1.5 outputs (`kuda doctor` probes `ftlc`, `zig`, `clang`, `gcc`), and `examples/fullstack_kdm/` + `examples/concurrent_pipeline.kd` showcase full-stack `.kdm` and concurrency/budget verification end-to-end. See [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md).
 

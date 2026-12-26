@@ -42,7 +42,7 @@ enabled = ["c23", "gopkg", "wasm32", "js"]
 
 ## 2. Embedded `.kd` Standard Library (`stdlib/`)
 
-`stdlib/stdlib.go` embeds 7 canonical `.kd` modules (`//go:embed *.kd`), exposed via `stdlib.Modules()`, `stdlib.Source(name)`, and `stdlib.FS()`. All **7 / 7** modules parse with `0` CST errors under `grammar/kuda.bin` and compile with `0` diagnostics:
+`stdlib/stdlib.go` embeds **8** canonical `.kd` modules (`//go:embed *.kd`), exposed via `stdlib.Modules()`, `stdlib.Source(name)`, and `stdlib.FS()`. All **8 / 8** modules parse with `0` CST errors under `grammar/kuda.bin` and compile with `0` diagnostics (`check/engine.go` loads `stdlib.Modules()` dynamically):
 
 | Import Path | Source Size | Contents |
 |---|---:|---|
@@ -51,6 +51,7 @@ enabled = ["c23", "gopkg", "wasm32", "js"]
 | `import std::plan9` | `1,495 B` | `3` Plan 9 capability schemas + `15` `Fid` / namespace helpers |
 | `import std::scene3d` | `1,450 B` | `1` `/gpu` capability schema + `11` retained 3D helpers |
 | `import std::sci` | `2,763 B` | `24` tensor, BLAS, FFT, PRNG, autodiff, and vector helpers (incl. `lerp_f64`, `smoothstep_f64`, `dot_f64`, `sum_f64`, `mean_f64`, `l2_sq_f64`) |
+| `import std::turboquant` | `4,976 B` | `11` optimal quantization funcs (`fwht_inplace_f32`, `l2_norm_sq_f32`, `pack`/`unpack_{2,3,4}bit`, `qjl_sign_dot_u64`, `adc_score_lut_4bit`; `4,544 B` ELF `zero_alloc=true`, see [`EOS_AND_TURBOQUANT.md`](EOS_AND_TURBOQUANT.md)) |
 | `import std::web` | `1,392 B` | `1` `/dom`/`/nav` capability schema + `9` SSR/signal/island helpers |
 | `import std::wire` | `2,813 B` | `17` endian-exact `@wire` / `GSXM` / `CELLBIN` codec helpers (incl. IEEE `crc32_ieee`, `uvarint_{len,encode,decode}`) |
 
