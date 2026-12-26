@@ -477,3 +477,128 @@ pub fn run_tx() -> !i32 {
 		t.Fatal("expected TxState.HasFSM == true")
 	}
 }
+
+func TestPhase14AConstArrayReceiverMethodsAndAltTimeout(t *testing.T) {
+	lang, err := grammar.Language()
+	if err != nil {
+		t.Fatalf("grammar.Language: %v", err)
+	}
+	src := []byte(`pkg phase14_demo
+
+const N: usize = 4;
+
+pub struct Point {
+    x: i64,
+    y: i64,
+}
+
+pub struct Counter {
+    val: i64,
+}
+
+pub struct Buf {
+    items: [N]i64,
+}
+
+pub fn (self: Point) manhattan() -> i64 {
+    return self.x + self.y;
+}
+
+pub fn (self: &mut Counter) inc(delta: i64) -> void {
+    self.val = self.val + delta;
+}
+
+pub fn (self: &Counter) get() -> i64 {
+    return self.val;
+}
+
+pub fn (self: &Buf) sum_items() -> i64 {
+    let mut s: i64 = 0;
+    for i in 0..N {
+        s = s + self.items[i];
+    }
+    return s;
+}
+
+pub fn test_timeout() -> i64 {
+    let ch: chan<i64> = chan<i64>(2);
+    let mut out: i64 = 0;
+    alt {
+        v := <-ch => {
+            out = v;
+        }
+        timeout(15ms) => {
+            out = 77;
+        }
+    }
+    return out;
+}
+
+pub fn run_all() -> i32 {
+    let b: Buf = Buf.{ items: [1, 2, 3, 4] };
+    let arr_sum: i64 = b.sum_items();
+    let xs: [N]i64 = [1, 2, 3, 4];
+    let x0: i64 = xs[0];
+
+    let p: Point = Point.{ x: 3, y: 7 };
+    let d1: i64 = p.manhattan();
+
+    let mut c: Counter = Counter.{ val: 10 };
+    c.inc(5);
+    let cv: i64 = c.get();
+
+    let tv: i64 = test_timeout();
+    if arr_sum == 10 && x0 == 1 && d1 == 10 && cv == 15 && tv == 77 {
+        return 0;
+    }
+    return 1;
+}
+`)
+	root := overlay.New()
+	defer root.Close()
+	if err := root.Put("maturity.kd", overlay.Document{Language: lang, Source: src}); err != nil {
+		t.Fatalf("root.Put: %v", err)
+	}
+	idx, res, err := check.BuildWorkspaceIndex(lang, root)
+	if err != nil {
+		t.Fatalf("BuildWorkspaceIndex: %v", err)
+	}
+	if len(res.Diagnostics) != 0 {
+		var msgs []string
+		for _, d := range res.Diagnostics {
+			msgs = append(msgs, d.Rendered)
+		}
+		t.Fatalf("expected 0 diagnostics on Phase 14A program, got %d:\n%s", len(res.Diagnostics), strings.Join(msgs, "\n"))
+	}
+	m := idx.Symbols["phase14_demo::Buf.sum_items"]
+	if m == nil || m.Receiver == nil || m.Receiver.Type != "&Buf" {
+		t.Fatalf("expected Buf.sum_items with receiver &Buf, got %+v", m)
+	}
+	if !strings.Contains(m.FormatSignature(), "fn (self: &Buf) sum_items() -> i64") {
+		t.Fatalf("unexpected method signature: %q", m.FormatSignature())
+	}
+
+	// Verify bad timeout(42) emits KD2004 Duration mismatch.
+	bad := bytes.Replace(src, []byte("timeout(15ms)"), []byte("timeout(42)"), 1)
+	fk, err := root.Fork()
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	defer fk.Close()
+	if err := fk.Put("maturity.kd", overlay.Document{Language: lang, Source: bad}); err != nil {
+		t.Fatalf("fk.Put: %v", err)
+	}
+	badRes, err := idx.CheckFork(fk)
+	if err != nil {
+		t.Fatalf("CheckFork: %v", err)
+	}
+	hasTimeoutErr := false
+	for _, d := range badRes.Diagnostics {
+		if d.Diag.Code == "KD2004" && strings.Contains(d.Diag.Message, "Duration") {
+			hasTimeoutErr = true
+		}
+	}
+	if !hasTimeoutErr {
+		t.Fatalf("expected KD2004 Duration error on timeout(42), got %+v", badRes.Diagnostics)
+	}
+}

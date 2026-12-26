@@ -261,6 +261,13 @@ func (s *Server) completion(uri string, pos Position) (CompletionList, error) {
 				add(CompletionItem{Label: f.Name, Kind: 5, Detail: f.Type})
 			}
 		}
+		if recvClean != "" {
+			for _, d := range s.allDeclsLocked(false) {
+				if d.Receiver != nil && d.ReceiverBaseType() == recvClean {
+					add(CompletionItem{Label: d.Name, Kind: 2, Detail: d.FormatSignature()})
+				}
+			}
+		}
 		if recvClean == "Arena" {
 			add(CompletionItem{Label: "alloc", Kind: 2, Detail: "(n: usize) -> []mut u8"})
 			add(CompletionItem{Label: "alloc_zeroed", Kind: 2, Detail: "(n: usize) -> []mut u8"})

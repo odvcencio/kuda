@@ -105,13 +105,14 @@ type UsesDecl struct {
 }
 
 type TypeRef struct {
-	Pos      ir.Pos
-	Kind     string // "prim", "named", "slice", "array", "ptr", "ref", "opt", "err", "chan", "generic"
-	Name     string
-	Mutable  bool
-	ArrayLen uint32
-	Elem     *TypeRef
-	Args     []*TypeRef // for generic types like Idx<Node>
+	Pos           ir.Pos
+	Kind          string // "prim", "named", "slice", "array", "ptr", "ref", "opt", "err", "chan", "generic"
+	Name          string
+	Mutable       bool
+	ArrayLen      uint32
+	ArrayLenConst string // non-empty for `[CONST]T` array lengths
+	Elem          *TypeRef
+	Args          []*TypeRef // for generic types like Idx<Node>
 }
 
 func (t *TypeRef) String() string {
@@ -125,6 +126,9 @@ func (t *TypeRef) String() string {
 		}
 		return "[]" + t.Elem.String()
 	case "array":
+		if t.ArrayLenConst != "" {
+			return fmt.Sprintf("[%s]%s", t.ArrayLenConst, t.Elem.String())
+		}
 		return fmt.Sprintf("[%d]%s", t.ArrayLen, t.Elem.String())
 	case "ptr":
 		if t.Mutable {
@@ -285,6 +289,7 @@ type FnDecl struct {
 	EndPos     ir.Pos
 	Attrs      []Attr
 	Pub        bool
+	Receiver   *ParamDecl // non-nil for inherent receiver methods `fn (self: &T) name(...)`
 	Name       string
 	TypeParams []string
 	Params     []ParamDecl
@@ -432,14 +437,16 @@ type SendStmt struct {
 func (s *SendStmt) StmtPos() ir.Pos { return s.Pos }
 
 type AltArm struct {
-	Pos       ir.Pos
-	IsRecv    bool
-	IsSend    bool
-	IsDefault bool
-	Binding   string
-	Channel   Expr
-	Value     Expr
-	Body      *Block
+	Pos        ir.Pos
+	IsRecv     bool
+	IsSend     bool
+	IsTimeout  bool
+	IsDefault  bool
+	Binding    string
+	Channel    Expr
+	Value      Expr
+	TimeoutDur Expr
+	Body       *Block
 }
 
 type AltStmt struct {

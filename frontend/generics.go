@@ -743,9 +743,10 @@ func cloneStmtSubst(st Stmt, subst map[string]*TypeRef) Stmt {
 		arms := make([]AltArm, len(s.Arms))
 		for i, a := range s.Arms {
 			arms[i] = AltArm{
-				Pos: a.Pos, IsRecv: a.IsRecv, IsSend: a.IsSend, IsDefault: a.IsDefault,
+				Pos: a.Pos, IsRecv: a.IsRecv, IsSend: a.IsSend, IsTimeout: a.IsTimeout, IsDefault: a.IsDefault,
 				Binding: a.Binding, Channel: cloneExprSubst(a.Channel, subst),
-				Value: cloneExprSubst(a.Value, subst), Body: cloneBlockSubst(a.Body, subst),
+				Value: cloneExprSubst(a.Value, subst), TimeoutDur: cloneExprSubst(a.TimeoutDur, subst),
+				Body: cloneBlockSubst(a.Body, subst),
 			}
 		}
 		return &AltStmt{Pos: s.Pos, Arms: arms}

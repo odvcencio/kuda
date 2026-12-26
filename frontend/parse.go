@@ -547,6 +547,14 @@ func (p *parser) parseFnDecl(outer, n *gts.Node, attrs []Attr, pub bool) *FnDecl
 		RetType:    p.parseTypeRef(p.w.Field(n, "return_type")),
 		Uses:       p.parseUses(p.w.Field(n, "uses")),
 	}
+	if rn := p.w.Field(n, "receiver"); rn != nil {
+		d.Receiver = &ParamDecl{
+			Pos:     p.pos(rn),
+			Mutable: p.w.Field(rn, "mutable") != nil,
+			Name:    p.w.Text(p.w.Field(rn, "name")),
+			TypeRef: p.parseTypeRef(p.w.Field(rn, "type")),
+		}
+	}
 	if body := p.w.Field(n, "body"); body != nil {
 		d.Body = p.parseBlock(body)
 	}
@@ -590,15 +598,21 @@ func (p *parser) parseTypeRef(n *gts.Node) *TypeRef {
 		}
 	case "array_type":
 		var length uint32
+		var lenConst string
 		if ln := p.w.Field(n, "length"); ln != nil {
-			v, _ := parseIntLiteral(p.w.Text(ln))
-			length = uint32(v)
+			if p.w.Type(ln) == "identifier" {
+				lenConst = p.w.Text(ln)
+			} else {
+				v, _ := parseIntLiteral(p.w.Text(ln))
+				length = uint32(v)
+			}
 		}
 		return &TypeRef{
-			Pos:      p.pos(n),
-			Kind:     "array",
-			ArrayLen: length,
-			Elem:     p.parseTypeRef(p.w.Field(n, "elem")),
+			Pos:           p.pos(n),
+			Kind:          "array",
+			ArrayLen:      length,
+			ArrayLenConst: lenConst,
+			Elem:          p.parseTypeRef(p.w.Field(n, "elem")),
 		}
 	case "pointer_type":
 		return &TypeRef{
@@ -792,6 +806,9 @@ func (p *parser) parseStmt(n *gts.Node) Stmt {
 					arm.IsRecv = true
 					arm.Binding = p.w.Text(bnd)
 					arm.Channel = p.parseExpr(p.w.Field(c, "channel"))
+				} else if td := p.w.Field(c, "timeout_dur"); td != nil {
+					arm.IsTimeout = true
+					arm.TimeoutDur = p.parseExpr(td)
 				} else if val := p.w.Field(c, "value"); val != nil {
 					arm.IsSend = true
 					arm.Channel = p.parseExpr(p.w.Field(c, "channel"))

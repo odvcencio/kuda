@@ -1788,6 +1788,13 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		if loc.Type.Kind == ir.TypeArray {
 			// Copy array value cleanly.
 			if al, ok := s.Val.(*ir.ArrayLit); ok {
+				if loc.Type.Elem != nil && loc.Type.Elem.Kind == ir.TypeArray {
+					e.tmpSeq++
+					av := fmt.Sprintf("_kd_av_%d", e.tmpSeq)
+					fmt.Fprintf(b, "%s{ const %s = %s; memcpy(%s, %s, sizeof(%s)); }\n",
+						ind, e.cDecl(loc.Type, av), valStr, locName, av, locName)
+					return nil
+				}
 				for idx, el := range al.Elems {
 					elStr, eerr := e.emitExpr(el)
 					if eerr != nil {
@@ -1826,10 +1833,6 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		if err != nil {
 			return err
 		}
-		valStr, err := e.emitExpr(s.Val)
-		if err != nil {
-			return err
-		}
 		op := "."
 		baseTy := s.Base.Type()
 		if baseTy.Kind == ir.TypePtr || baseTy.Kind == ir.TypeRef {
@@ -1838,15 +1841,75 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 				baseTy = *baseTy.Elem
 			}
 		}
-		// Handle big-endian wire field write conversion and array->slice coercion.
+		var fieldTy ir.Type
+		hasFieldTy := false
 		if baseTy.Kind == ir.TypeStruct {
 			if sd, ok := e.structsByNam[baseTy.Name]; ok {
 				if fl, fok := sd.ByName[s.Field]; fok {
-					valStr = e.coerceToType(fl.Type, s.Val.Type(), valStr)
-					if fl.Type.IsBigEndian() {
-						valStr = e.wrapBigEndian(valStr, fl.Type)
-					}
+					fieldTy = fl.Type
+					hasFieldTy = true
 				}
+			}
+		}
+		if hasFieldTy && fieldTy.Kind == ir.TypeArray {
+			fldName := sanitizeCIdent(s.Field)
+			target := fmt.Sprintf("(%s)%s%s", baseStr, op, fldName)
+			switch v := s.Val.(type) {
+			case *ir.ArrayLit:
+				if fieldTy.Elem != nil && fieldTy.Elem.Kind == ir.TypeArray {
+					alStr, aerr := e.emitExpr(v)
+					if aerr != nil {
+						return aerr
+					}
+					e.tmpSeq++
+					av := fmt.Sprintf("_kd_av_%d", e.tmpSeq)
+					fmt.Fprintf(b, "%s{ const %s = %s; memcpy(%s, %s, sizeof(%s)); }\n",
+						ind, e.cDecl(fieldTy, av), alStr, target, av, target)
+					return nil
+				}
+				e.tmpSeq++
+				bfp := fmt.Sprintf("_kd_bfp_%d", e.tmpSeq)
+				basePtrTy := e.cType(baseTy) + " *"
+				baseAddr := fmt.Sprintf("&(%s)", baseStr)
+				if op == "->" {
+					baseAddr = baseStr
+				}
+				fmt.Fprintf(b, "%s{ %s %s = (%s);\n", ind, basePtrTy, bfp, baseAddr)
+				for idx, el := range v.Elems {
+					elStr, eerr := e.emitExpr(el)
+					if eerr != nil {
+						return eerr
+					}
+					fmt.Fprintf(b, "%s  %s->%s[%d] = %s;\n", ind, bfp, fldName, idx, elStr)
+				}
+				fmt.Fprintf(b, "%s}\n", ind)
+				return nil
+			case *ir.ConstBytes:
+				fmt.Fprintf(b, "%s{ const uint8_t _kd_cb[] = %s; memcpy(%s, _kd_cb, sizeof(%s) < sizeof(_kd_cb) ? sizeof(%s) : sizeof(_kd_cb)); }\n",
+					ind, formatByteInitList(v.Val), target, target, target)
+				return nil
+			case *ir.ConstStr:
+				fmt.Fprintf(b, "%s{ const uint8_t _kd_cb[] = %s; memcpy(%s, _kd_cb, sizeof(%s) < sizeof(_kd_cb) ? sizeof(%s) : sizeof(_kd_cb)); }\n",
+					ind, formatByteInitList([]byte(v.Val)), target, target, target)
+				return nil
+			default:
+				valStr, verr := e.emitExpr(s.Val)
+				if verr != nil {
+					return verr
+				}
+				fmt.Fprintf(b, "%smemcpy(%s, %s, sizeof(%s));\n", ind, target, valStr, target)
+				return nil
+			}
+		}
+		valStr, err := e.emitExpr(s.Val)
+		if err != nil {
+			return err
+		}
+		// Handle big-endian wire field write conversion and array->slice coercion.
+		if hasFieldTy {
+			valStr = e.coerceToType(fieldTy, s.Val.Type(), valStr)
+			if fieldTy.IsBigEndian() {
+				valStr = e.wrapBigEndian(valStr, fieldTy)
 			}
 		}
 		fmt.Fprintf(b, "%s(%s)%s%s = %s;\n", ind, baseStr, op, sanitizeCIdent(s.Field), valStr)
@@ -2432,15 +2495,41 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		for _, f := range x.Fields {
 			provided[f.Name] = f.Val
 		}
+		type arrayCopy struct {
+			field string
+			src   string
+		}
 		var parts []string
+		var copies []arrayCopy
 		if sd != nil {
 			for _, fl := range sd.Fields {
 				if vExpr, ok := provided[fl.Name]; ok {
+					fldName := sanitizeCIdent(fl.Name)
+					if fl.Type.Kind == ir.TypeArray && !isArrayInitLiteral(vExpr) {
+						if fl.Type.ArrayLen == 0 {
+							parts = append(parts, fmt.Sprintf(".%s = {0}", fldName))
+							continue
+						}
+						srcStr, err := e.emitExpr(vExpr)
+						if err != nil {
+							return "", err
+						}
+						if isPureArrayLValue(vExpr) && fl.Type.ArrayLen > 0 && fl.Type.ArrayLen <= 16 && (fl.Type.Elem == nil || fl.Type.Elem.Kind != ir.TypeArray) {
+							elems := make([]string, fl.Type.ArrayLen)
+							for i := uint32(0); i < fl.Type.ArrayLen; i++ {
+								elems[i] = fmt.Sprintf("(%s)[%d]", srcStr, i)
+							}
+							parts = append(parts, fmt.Sprintf(".%s = { %s }", fldName, strings.Join(elems, ", ")))
+						} else {
+							copies = append(copies, arrayCopy{field: fldName, src: srcStr})
+						}
+						continue
+					}
 					valStr, err := e.emitFieldInitValue(fl, vExpr)
 					if err != nil {
 						return "", err
 					}
-					parts = append(parts, fmt.Sprintf(".%s = %s", sanitizeCIdent(fl.Name), valStr))
+					parts = append(parts, fmt.Sprintf(".%s = %s", fldName, valStr))
 				} else if fl.HasDefault {
 					if len(fl.DefaultBytes) > 0 && fl.Type.Kind == ir.TypeArray {
 						parts = append(parts, fmt.Sprintf(".%s = %s", sanitizeCIdent(fl.Name), formatByteInitList(fl.DefaultBytes)))
@@ -2461,6 +2550,21 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 				}
 				parts = append(parts, fmt.Sprintf(".%s = %s", sanitizeCIdent(f.Name), valStr))
 			}
+		}
+		if len(copies) > 0 {
+			e.tmpSeq++
+			tmp := fmt.Sprintf("_kd_st_%d", e.tmpSeq)
+			initExpr := "{0}"
+			if len(parts) > 0 {
+				initExpr = "{ " + strings.Join(parts, ", ") + " }"
+			}
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "({ %s %s = %s;", e.structCName(x.StructName), tmp, initExpr)
+			for _, cp := range copies {
+				fmt.Fprintf(&sb, " memcpy(%s.%s, (%s), sizeof(%s.%s));", tmp, cp.field, cp.src, tmp, cp.field)
+			}
+			fmt.Fprintf(&sb, " %s; })", tmp)
+			return sb.String(), nil
 		}
 		if len(parts) == 0 {
 			return fmt.Sprintf("((%s){0})", e.structCName(x.StructName)), nil
@@ -2711,6 +2815,37 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 
 	default:
 		return "", fmt.Errorf("emit/c23: unsupported expression %T", ex)
+	}
+}
+
+func isArrayInitLiteral(ex ir.Expr) bool {
+	switch ex.(type) {
+	case *ir.ConstBytes, *ir.ConstStr, *ir.ArrayLit:
+		return true
+	default:
+		return false
+	}
+}
+
+func isPureArrayLValue(ex ir.Expr) bool {
+	switch x := ex.(type) {
+	case *ir.LocalGet, *ir.GlobalGet:
+		return true
+	case *ir.FieldGet:
+		return isPureArrayLValue(x.Base)
+	case *ir.IndexGet:
+		return isPureArrayLValue(x.Base) && isPureSimpleExpr(x.Index)
+	default:
+		return false
+	}
+}
+
+func isPureSimpleExpr(ex ir.Expr) bool {
+	switch ex.(type) {
+	case *ir.ConstInt, *ir.ConstBool, *ir.LocalGet, *ir.GlobalGet:
+		return true
+	default:
+		return false
 	}
 }
 

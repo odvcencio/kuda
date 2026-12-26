@@ -559,3 +559,191 @@ func TestVSCodeEditorJSONFilesValid(t *testing.T) {
 		}
 	}
 }
+
+func TestPhase14ALSPConstArrayMethodsAndAltTimeout(t *testing.T) {
+	lang, err := grammar.Language()
+	if err != nil {
+		t.Fatalf("grammar.Language: %v", err)
+	}
+	src := `pkg p14
+
+const N: usize = 4;
+
+pub struct Buf {
+    items: [N]i64,
+}
+
+/// Sums all items in Buf.
+pub fn (self: &Buf) sum_items() -> i64 {
+    let mut s: i64 = 0;
+    for i in 0..N {
+        s = s + self.items[i];
+    }
+    return s;
+}
+
+pub fn (self: &mut Buf) set_first(v: i64) -> void {
+    self.items[0] = v;
+}
+
+pub fn run() -> i64 {
+    let ch: chan<i64> = chan<i64>(2);
+    let mut b: Buf = Buf.{ items: [1, 2, 3, 4] };
+    b.set_first(9);
+    let total = b.sum_items();
+    let mut out: i64 = total;
+    alt {
+        v := <-ch => {
+            out = v;
+        }
+        timeout(15ms) => {
+            out = total;
+        }
+    }
+    return out;
+}
+`
+	root := overlay.New()
+	defer root.Close()
+	if err := root.Put("p14.kd", overlay.Document{Language: lang, Source: []byte(src)}); err != nil {
+		t.Fatalf("root.Put: %v", err)
+	}
+	idx, coldRes, err := check.BuildWorkspaceIndex(lang, root)
+	if err != nil {
+		t.Fatalf("BuildWorkspaceIndex: %v", err)
+	}
+	if len(coldRes.Diagnostics) != 0 {
+		t.Fatalf("expected 0 cold diagnostics, got %+v", coldRes.Diagnostics)
+	}
+	srv, err := lsp.NewServer(idx, nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	uri := "file:///workspace/p14.kd"
+	findPos := func(needle string, offset int) lsp.Position {
+		idxB := strings.Index(src, needle)
+		if idxB < 0 {
+			t.Fatalf("needle %q not found", needle)
+		}
+		target := idxB + offset
+		line := strings.Count(src[:target], "\n")
+		ls := strings.LastIndexByte(src[:target], '\n') + 1
+		return lsp.Position{Line: line, Character: target - ls}
+	}
+
+	client := newFramedClient(t, srv)
+	resps, notifs := client.sendAll([]map[string]any{
+		{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}},
+		{"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": map[string]any{
+			"textDocument": map[string]any{"uri": uri, "version": 1, "text": src},
+		}},
+		{"jsonrpc": "2.0", "id": 2, "method": "textDocument/documentSymbol", "params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+		}},
+		// Hover on b.sum_items() call, const N inside [N]i64, and `self` inside sum_items.
+		{"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     findPos("b.sum_items()", 4),
+		}},
+		{"jsonrpc": "2.0", "id": 4, "method": "textDocument/hover", "params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     findPos("items: [N]i64", len("items: [")),
+		}},
+		// Go-to-definition on b.sum_items() call jumps to method decl.
+		{"jsonrpc": "2.0", "id": 5, "method": "textDocument/definition", "params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     findPos("b.sum_items()", 4),
+		}},
+		// InlayHint infers `total: i64` from b.sum_items().
+		{"jsonrpc": "2.0", "id": 6, "method": "textDocument/inlayHint", "params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+		}},
+		// Completion after `b.` includes `items`, `sum_items`, and `set_first`.
+		{"jsonrpc": "2.0", "method": "textDocument/didChange", "params": map[string]any{
+			"textDocument": map[string]any{"uri": uri, "version": 2},
+			"contentChanges": []map[string]any{{
+				"range": map[string]any{"start": map[string]any{"line": 25, "character": 0}, "end": map[string]any{"line": 25, "character": 0}},
+				"text":  "    let _m = b.\n",
+			}},
+		}},
+		{"jsonrpc": "2.0", "id": 7, "method": "textDocument/completion", "params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     lsp.Position{Line: 25, Character: 15},
+		}},
+	})
+
+	// 1. Zero published diagnostics on initial didOpen.
+	for _, n := range notifs {
+		raw, _ := json.Marshal(n["params"])
+		var p struct {
+			Version     int              `json:"version"`
+			Diagnostics []lsp.Diagnostic `json:"diagnostics"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		if p.Version == 1 && len(p.Diagnostics) != 0 {
+			t.Fatalf("expected 0 diagnostics on p14.kd, got %+v", p.Diagnostics)
+		}
+	}
+
+	// 2. DocumentSymbol includes Buf, N, sum_items (with receiver detail), and set_first.
+	var syms []lsp.DocumentSymbol
+	_ = json.Unmarshal(resps[2], &syms)
+	foundSumSym := false
+	for _, sy := range syms {
+		if sy.Name == "sum_items" && sy.Detail == "(self: &Buf)" && sy.Kind == 6 {
+			foundSumSym = true
+		}
+	}
+	if !foundSumSym {
+		t.Fatalf("expected documentSymbol sum_items with detail '(self: &Buf)' and kind 6, got %+v", syms)
+	}
+
+	// 3. Hover on b.sum_items() shows receiver + signature + doc comment; hover on N shows const N: usize.
+	var hvMethod, hvConst lsp.Hover
+	_ = json.Unmarshal(resps[3], &hvMethod)
+	_ = json.Unmarshal(resps[4], &hvConst)
+	for _, want := range []string{"pub fn (self: &Buf) sum_items() -> i64", "Sums all items in Buf."} {
+		if !strings.Contains(hvMethod.Contents.Value, want) {
+			t.Fatalf("method hover missing %q:\n%s", want, hvMethod.Contents.Value)
+		}
+	}
+	if !strings.Contains(hvConst.Contents.Value, "const N: usize") {
+		t.Fatalf("const N hover missing 'const N: usize':\n%s", hvConst.Contents.Value)
+	}
+
+	// 4. Go-to-definition on b.sum_items() jumps to method declaration line.
+	var defLoc lsp.Location
+	_ = json.Unmarshal(resps[5], &defLoc)
+	wantLine := findPos("pub fn (self: &Buf) sum_items()", 0).Line
+	if defLoc.URI != uri || defLoc.Range.Start.Line != wantLine {
+		t.Fatalf("expected method definition at line %d, got %+v", wantLine, defLoc)
+	}
+
+	// 5. InlayHint infers `total: i64`.
+	var hints []lsp.InlayHint
+	_ = json.Unmarshal(resps[6], &hints)
+	foundTotal := false
+	for _, h := range hints {
+		if h.Label == ": i64" {
+			foundTotal = true
+		}
+	}
+	if !foundTotal {
+		t.Fatalf("expected inferred ': i64' inlayHint from b.sum_items(), got %+v", hints)
+	}
+
+	// 6. Member completion after `b.` includes field + both inherent methods.
+	var comp lsp.CompletionList
+	_ = json.Unmarshal(resps[7], &comp)
+	var labels []string
+	for _, it := range comp.Items {
+		labels = append(labels, it.Label)
+	}
+	for _, want := range []string{"items", "sum_items", "set_first"} {
+		if !slices.Contains(labels, want) {
+			t.Fatalf("b. completion missing %q (got: %v)", want, labels)
+		}
+	}
+}

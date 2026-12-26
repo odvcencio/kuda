@@ -59,7 +59,13 @@ func Lower(cf *CheckedFile) (*ir.Module, error) {
 		if fn.Body == nil || len(fn.TypeParams) > 0 {
 			continue
 		}
-		sig := cf.FnSigs[fn.Name]
+		sigName := fn.Name
+		if cf.FnMethodNames != nil {
+			if m, ok := cf.FnMethodNames[fn]; ok && m != "" {
+				sigName = m
+			}
+		}
+		sig := cf.FnSigs[sigName]
 		irFn := l.lowerFunc(sig, fn.Body)
 		mod.Funcs = append(mod.Funcs, irFn)
 	}
@@ -68,7 +74,13 @@ func Lower(cf *CheckedFile) (*ir.Module, error) {
 		if fn.Body == nil {
 			continue
 		}
-		sig := cf.FnSigs[fn.Name]
+		sigName := fn.Name
+		if cf.FnMethodNames != nil {
+			if m, ok := cf.FnMethodNames[fn]; ok && m != "" {
+				sigName = m
+			}
+		}
+		sig := cf.FnSigs[sigName]
 		irFn := l.lowerFunc(sig, fn.Body)
 		mod.Funcs = append(mod.Funcs, irFn)
 	}
@@ -439,7 +451,14 @@ func (l *lowerer) lowerStmt(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 				IsDefault: arm.IsDefault,
 				BindID:    -1,
 			}
-			if arm.Channel != nil {
+			if arm.IsTimeout {
+				ia.Channel = &ir.Call{
+					FuncName: "timeout",
+					IsExtern: false,
+					Args:     []ir.Expr{l.lowerExpr(fc, arm.TimeoutDur)},
+					Ty:       ir.TyDuration,
+				}
+			} else if arm.Channel != nil {
 				ia.Channel = l.lowerExpr(fc, arm.Channel)
 			}
 			if arm.IsRecv && arm.Binding != "" && arm.Binding != "_" {
@@ -904,6 +923,18 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 			case "unwrap_or":
 				return &ir.Call{FuncName: "opt::unwrap_or", Args: append([]ir.Expr{obj}, args...), Ty: ty}
 			}
+		}
+		if mc, ok := l.cf.MethodCalls[ex]; ok {
+			selfArg := obj
+			switch mc.SelfMode {
+			case "addr":
+				selfArg = &ir.Unary{Op: "&", Operand: obj, Ty: mc.SelfTy}
+			case "addr_mut":
+				selfArg = &ir.Unary{Op: "&mut", Operand: obj, Ty: mc.SelfTy}
+			case "deref":
+				selfArg = &ir.Unary{Op: "*", Operand: obj, Ty: mc.SelfTy}
+			}
+			return &ir.Call{FuncName: mc.Target, Args: append([]ir.Expr{selfArg}, args...), Ty: ty}
 		}
 		if obj.Type().Kind == ir.TypeAny {
 			return &ir.HostCallMethod{Obj: obj, Method: fe.Field, Args: args, Ty: ty}

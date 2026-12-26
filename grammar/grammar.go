@@ -292,6 +292,11 @@ func Grammar() *gg.Grammar {
 
 	g.Define("fn_decl", gg.Seq(
 		gg.Str("fn"),
+		gg.Optional(gg.Seq(
+			gg.Str("("),
+			gg.Field("receiver", gg.Sym("param")),
+			gg.Str(")"),
+		)),
 		gg.Field("name", gg.Sym("identifier")),
 		gg.Optional(gg.Field("type_params", gg.Sym("type_params"))),
 		gg.Field("params", gg.Sym("param_list")),
@@ -393,7 +398,7 @@ func Grammar() *gg.Grammar {
 
 	g.Define("array_type", gg.Seq(
 		gg.Str("["),
-		gg.Field("length", gg.Sym("int_literal")),
+		gg.Field("length", gg.Choice(gg.Sym("int_literal"), gg.Sym("identifier"))),
 		gg.Str("]"),
 		gg.Field("elem", gg.Sym("_type")),
 	))
@@ -600,6 +605,12 @@ func Grammar() *gg.Grammar {
 				gg.Field("channel", gg.Sym("_non_block_expr")),
 				gg.Str("<-"),
 				gg.Field("value", gg.Sym("_non_block_expr")),
+			),
+			gg.Seq(
+				gg.Str("timeout"),
+				gg.Str("("),
+				gg.Field("timeout_dur", gg.Sym("_expr")),
+				gg.Str(")"),
 			),
 			gg.Sym("wildcard_pattern"),
 		),

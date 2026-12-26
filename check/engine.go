@@ -278,7 +278,7 @@ func BuildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer) (*WorkspaceIn
 		for _, d := range fi.Decls {
 			idx.Symbols[d.ID] = d
 			if d.Kind != KindTest && d.Kind != KindVerify {
-				exp[d.Name] = d.ID
+				exp[d.ExportName()] = d.ID
 			} else {
 				idx.TotalTests++
 			}
@@ -509,13 +509,13 @@ func (idx *WorkspaceIndex) CheckFork(fork *overlay.Layer) (*CheckResult, error) 
 				if overlayExports[newFI.Package] == nil {
 					overlayExports[newFI.Package] = make(map[string]string)
 				}
-				overlayExports[newFI.Package][d.Name] = d.ID
+				overlayExports[newFI.Package][d.ExportName()] = d.ID
 				short := shortPkgName(newFI.Package)
 				if short != newFI.Package {
 					if overlayExports[short] == nil {
 						overlayExports[short] = make(map[string]string)
 					}
-					overlayExports[short][d.Name] = d.ID
+					overlayExports[short][d.ExportName()] = d.ID
 				}
 			}
 		}
@@ -1459,6 +1459,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 	enforceUses := d.Pub || d.HasExplicitUses
 	haveUses := d.EffUses
 	scope := make(map[string]string, len(d.Params)+12)
+	if d.Receiver != nil {
+		scope[d.Receiver.Name] = d.Receiver.Type
+	}
 	for _, p := range d.Params {
 		scope[p.Name] = p.Type
 	}
@@ -1699,6 +1702,42 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			// 1. Method call (`recv.method(args...)`) or indirect call:
 			if e.Op == "." {
 				recvTy := unwrapRefPtr(eval(e.Left, ""))
+				recvBase, _ := splitGenericType(recvTy)
+				if recvBase != "" {
+					sc, nm := "", recvBase
+					if idx := strings.LastIndex(recvBase, "::"); idx >= 0 {
+						sc, nm = recvBase[:idx], recvBase[idx+2:]
+					}
+					if md, ok := resolveScope(fi, sc, nm+"."+e.Name); ok && md.Kind == KindFn && md.Receiver != nil {
+						if len(e.Args) != len(md.Params) {
+							emit("KD2006", e.Line, e.Col,
+								fmt.Sprintf("call to %s.%s expects %d args, got %d", nm, e.Name, len(md.Params), len(e.Args)),
+								"signature: "+md.FormatSignature())
+						}
+						for i, arg := range e.Args {
+							want := ""
+							if i < len(md.Params) {
+								want = md.Params[i].Type
+							}
+							if got := eval(arg, want); want != "" && got != "" && !compat(want, got, arg) {
+								emit("KD2004", arg.Line, arg.Col, fmt.Sprintf("arg %d of %s.%s expects %s, got %s", i+1, nm, e.Name, want, got), "")
+							}
+						}
+						if enforceUses {
+							for _, req := range md.EffUses {
+								if !ir.UsesSubsumes(haveUses, req) {
+									emit("KD4201", e.Line, e.Col,
+										fmt.Sprintf("Plan 9 capability %q required by %s.%s is not authorized in %s (uses %v)", req.String(), nm, e.Name, d.Name, d.UsesStrings()),
+										fmt.Sprintf("add `uses %s` to %s", req.String(), d.Name))
+								}
+							}
+						}
+						if md.ExplicitRet != "" {
+							return md.ExplicitRet
+						}
+						return md.InferredRet
+					}
+				}
 				for _, arg := range e.Args {
 					_ = eval(arg, "")
 				}
@@ -2084,7 +2123,35 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				} else {
 					delete(scope, s.Name)
 				}
-			case StmtAlt, StmtPar:
+			case StmtAlt:
+				switch s.Op {
+				case "timeout":
+					if got := eval(s.Expr, ""); got != "" && got != "Duration" {
+						emit("KD2004", s.Line, s.Col, "alt timeout requires Duration, got "+got, "")
+					}
+					checkStmts(s.Body)
+				case "recv":
+					chTy := eval(s.Expr, "")
+					elemTy := "any"
+					if strings.HasPrefix(chTy, "chan<") && strings.HasSuffix(chTy, ">") {
+						elemTy = strings.TrimSpace(chTy[len("chan<") : len(chTy)-1])
+					}
+					prev, had := scope[s.Name]
+					scope[s.Name] = elemTy
+					checkStmts(s.Body)
+					if had {
+						scope[s.Name] = prev
+					} else {
+						delete(scope, s.Name)
+					}
+				case "send":
+					_ = eval(s.Expr, "")
+					_ = eval(s.Target, "")
+					checkStmts(s.Body)
+				default:
+					checkStmts(s.Body)
+				}
+			case StmtPar:
 				checkStmts(s.Body)
 			case StmtExpr:
 				if s.Target != nil {

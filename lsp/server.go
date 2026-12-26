@@ -60,6 +60,7 @@ type Diagnostic struct {
 
 type DocumentSymbol struct {
 	Name           string           `json:"name"`
+	Detail         string           `json:"detail,omitempty"`
 	Kind           int              `json:"kind"`
 	Range          Range            `json:"range"`
 	SelectionRange Range            `json:"selectionRange"`
@@ -922,7 +923,23 @@ func (s *Server) documentSymbols(uri string) ([]DocumentSymbol, error) {
 		return kdmDocumentSymbols(doc), nil
 	}
 	rawSyms, _ := s.outliner.OutlineTree(doc.tree)
-	return convertOutlineSymbols(doc.tree, rawSyms), nil
+	syms := convertOutlineSymbols(doc.tree, rawSyms)
+	// Attach receiver metadata to inherent method symbols and include any methods missing from tags.scm.
+	if fi := s.fileIndexLocked(doc.path); fi != nil {
+		methodByLine := make(map[int]*check.DeclHIR)
+		for _, d := range fi.Decls {
+			if d.Receiver != nil {
+				methodByLine[d.NameLine] = d
+			}
+		}
+		for i := range syms {
+			if md := methodByLine[syms[i].SelectionRange.Start.Line+1]; md != nil && md.Name == syms[i].Name {
+				syms[i].Detail = "(" + md.Receiver.Name + ": " + md.Receiver.Type + ")"
+				syms[i].Kind = 6 // Method
+			}
+		}
+	}
+	return syms, nil
 }
 
 func convertOutlineSymbols(tree *gts.Tree, syms []gts.OutlineSymbol) []DocumentSymbol {
@@ -1020,6 +1037,9 @@ func (s *Server) definition(uri string, pos Position) (*Location, error) {
 					}
 				}
 				stName := s.inferExprTypeLocked(doc.path, curEnclosingDecl(node, w), tg, w)
+				if md := s.resolveFileMethodLocked(doc.path, stName, ident); md != nil {
+					return s.fileByteSpanToLocationLocked(md.File, md.NameByte, md.NameEndB, md.NameLine), nil
+				}
 				if sd := s.resolveFileTypeLocked(doc.path, stName); sd != nil && sd.Kind == check.KindStruct {
 					for _, f := range sd.Fields {
 						if f.Name == ident {
@@ -1080,6 +1100,17 @@ func findLocalInFn(fnNode *gts.Node, ident string, limitByte uint32, w *walk.Wal
 	gts.Walk(fnNode, func(n *gts.Node, _ int) gts.WalkAction {
 		if n.StartByte() <= limitByte {
 			switch w.Type(n) {
+			case "fn_decl":
+				if rc := w.Field(n, "receiver"); rc != nil {
+					if nm := w.Field(rc, "name"); nm != nil && w.Text(nm) == ident {
+						found = nm
+						if tp := w.Field(rc, "type"); tp != nil {
+							typ = cleanTypeText(w.Text(tp))
+						} else {
+							typ = ""
+						}
+					}
+				}
 			case "param", "let_stmt", "var_stmt", "arena_stmt":
 				if nm := w.Field(n, "name"); nm != nil && w.Text(nm) == ident {
 					found = nm
@@ -1117,6 +1148,17 @@ func findLocalBindingNode(fnNode *gts.Node, ident string, limitByte uint32, w *w
 	gts.Walk(fnNode, func(n *gts.Node, _ int) gts.WalkAction {
 		if n.StartByte() <= limitByte {
 			switch w.Type(n) {
+			case "fn_decl":
+				if rc := w.Field(n, "receiver"); rc != nil {
+					if nm := w.Field(rc, "name"); nm != nil && w.Text(nm) == ident {
+						nameNode, initNode = nm, nil
+						if tp := w.Field(rc, "type"); tp != nil {
+							declTyp = cleanTypeText(w.Text(tp))
+						} else {
+							declTyp = ""
+						}
+					}
+				}
 			case "param":
 				if nm := w.Field(n, "name"); nm != nil && w.Text(nm) == ident {
 					nameNode, initNode = nm, nil
@@ -1225,7 +1267,7 @@ func (s *Server) fileIndexLocked(path string) *check.FileIndex {
 func (s *Server) lookupPkgExportLocked(pkg, name string) *check.DeclHIR {
 	if s.liveRes != nil {
 		for _, d := range s.liveRes.OverlaySyms {
-			if d.Package == pkg && d.Name == name && d.Kind != check.KindTest && d.Kind != check.KindVerify {
+			if d.Package == pkg && d.ExportName() == name && d.Kind != check.KindTest && d.Kind != check.KindVerify {
 				return d
 			}
 		}
@@ -1283,6 +1325,32 @@ func (s *Server) resolveScopeExportLocked(path, scope, name string) *check.DeclH
 		}
 		if !strings.HasPrefix(scope, "std::") {
 			if d := s.lookupPkgExportLocked("std::"+scope, name); d != nil {
+				return d
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) resolveFileMethodLocked(path, recvType, methodName string) *check.DeclHIR {
+	base := stripTypeModifiers(recvType)
+	if lt := strings.IndexByte(base, '<'); lt > 0 {
+		base = strings.TrimSpace(base[:lt])
+	}
+	if base == "" || methodName == "" {
+		return nil
+	}
+	scope, name := "", base
+	if idx := strings.LastIndex(base, "::"); idx >= 0 {
+		scope, name = base[:idx], base[idx+2:]
+	}
+	key := name + "." + methodName
+	if d := s.resolveScopeExportLocked(path, scope, key); d != nil && d.Receiver != nil {
+		return d
+	}
+	if fi := s.fileIndexLocked(path); fi != nil && scope == "" {
+		for _, im := range fi.Imports {
+			if d := s.lookupPkgExportLocked(im.Pkg, key); d != nil && d.Receiver != nil {
 				return d
 			}
 		}

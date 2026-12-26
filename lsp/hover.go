@@ -273,10 +273,13 @@ func (s *Server) hover(uri string, pos Position) (*Hover, error) {
 		}
 	}
 
-	// Struct field hover (`hdr.magic`).
+	// Struct field or inherent method hover (`hdr.magic`, `b.sum_items()`).
 	if parent := node.Parent(); parent != nil && w.Type(parent) == "field_expr" && w.Field(parent, "field") == node {
 		tg := w.Field(parent, "target")
 		recvTy := s.inferExprTypeLocked(doc.path, curEnclosingDecl(node, w), tg, w)
+		if md := s.resolveFileMethodLocked(doc.path, recvTy, ident); md != nil {
+			return makeHover(s.formatDeclHoverLocked(md)), nil
+		}
 		if sd := s.resolveFileTypeLocked(doc.path, recvTy); sd != nil && sd.Kind == check.KindStruct {
 			for _, f := range sd.Fields {
 				if f.Name == ident {
@@ -664,6 +667,12 @@ func (s *Server) inferExprTypeLocked(docPath string, fnNode *gts.Node, e *gts.No
 		case "field_expr":
 			recvTy := stripTypeModifiers(s.inferExprTypeLocked(docPath, fnNode, w.Field(callee, "target"), w))
 			mn := w.Text(w.Field(callee, "field"))
+			if md := s.resolveFileMethodLocked(docPath, recvTy, mn); md != nil {
+				if md.ExplicitRet != "" {
+					return md.ExplicitRet
+				}
+				return md.InferredRet
+			}
 			if recvTy == "Arena" && (mn == "alloc" || mn == "alloc_zeroed" || mn == "buf") {
 				return "[]mut u8"
 			}

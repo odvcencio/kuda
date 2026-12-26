@@ -254,7 +254,11 @@ func (f *formatter) formatDecl(d Decl) {
 		if len(x.TypeParams) > 0 {
 			tp = "<" + strings.Join(x.TypeParams, ", ") + ">"
 		}
-		fmt.Fprintf(&f.b, "fn %s%s(%s)", x.Name, tp, formatParams(x.Params))
+		if x.Receiver != nil {
+			fmt.Fprintf(&f.b, "fn (%s) %s%s(%s)", formatParams([]ParamDecl{*x.Receiver}), x.Name, tp, formatParams(x.Params))
+		} else {
+			fmt.Fprintf(&f.b, "fn %s%s(%s)", x.Name, tp, formatParams(x.Params))
+		}
 		if x.RetType != nil {
 			fmt.Fprintf(&f.b, " -> %s", x.RetType.String())
 		}
@@ -415,6 +419,8 @@ func (f *formatter) formatStmt(st Stmt) {
 				fmt.Fprintf(&f.b, "%s := <-%s => ", arm.Binding, formatExpr(arm.Channel))
 			} else if arm.IsSend {
 				fmt.Fprintf(&f.b, "%s <- %s => ", formatExpr(arm.Channel), formatExpr(arm.Value))
+			} else if arm.IsTimeout {
+				fmt.Fprintf(&f.b, "timeout(%s) => ", formatExpr(arm.TimeoutDur))
 			} else {
 				f.b.WriteString("_ => ")
 			}

@@ -143,6 +143,7 @@ type DeclHIR struct {
 	StartLine, EndLine                int
 	NameLine, NameCol                 int
 	Fields, Variants, Params          []MemberDef
+	Receiver                          *MemberDef
 	ExplicitRet, InferredRet          string
 	HasExplicitUses                   bool
 	DeclaredUses, DirectUses, EffUses []ir.UsesRow
@@ -166,6 +167,25 @@ func (d *DeclHIR) UsesStrings() []string {
 		out[i] = u.String()
 	}
 	return out
+}
+
+func (d *DeclHIR) ReceiverBaseType() string {
+	if d == nil || d.Receiver == nil {
+		return ""
+	}
+	t := strings.TrimSpace(d.Receiver.Type)
+	for _, pfx := range []string{"&mut ", "&", "*mut ", "*"} {
+		t = strings.TrimSpace(strings.TrimPrefix(t, pfx))
+	}
+	base, _ := splitGenericType(t)
+	return base
+}
+
+func (d *DeclHIR) ExportName() string {
+	if base := d.ReceiverBaseType(); base != "" {
+		return base + "." + d.Name
+	}
+	return d.Name
 }
 
 func (d *DeclHIR) FormatSignature() string {
@@ -220,7 +240,11 @@ func (d *DeclHIR) FormatSignature() string {
 		if d.Kind == KindExtern {
 			kw = "extern fn "
 		}
-		s := vis + kw + d.Name + tp + "(" + strings.Join(ps, ", ") + ") -> " + ret
+		recv := ""
+		if d.Receiver != nil {
+			recv = "(" + d.Receiver.Name + ": " + d.Receiver.Type + ") "
+		}
+		s := vis + kw + recv + d.Name + tp + "(" + strings.Join(ps, ", ") + ") -> " + ret
 		if us := d.UsesStrings(); len(us) > 0 {
 			s += " uses " + strings.Join(us, ", ")
 		}
@@ -245,6 +269,9 @@ func (d *DeclHIR) RecomputeSigDigest() {
 	}
 	if d.HasWireSize {
 		_, _ = io.WriteString(h, "wire:"+strconv.FormatUint(uint64(d.WireSize), 10)+"\x00")
+	}
+	if d.Receiver != nil {
+		_, _ = io.WriteString(h, "recv:"+d.Receiver.Type+"\x00")
 	}
 	switch d.Kind {
 	case KindStruct, KindCap:
@@ -397,6 +424,15 @@ func LowerFile(file string, lang *gts.Language, src []byte, root *gts.Node, base
 		}
 		name := strings.TrimSpace(w.Text(nn))
 		key := string(kind) + ":" + name
+		if rn := w.Field(declNode, "receiver"); rn != nil {
+			if rt := w.Field(rn, "type"); rt != nil {
+				recvTmp := &DeclHIR{Receiver: &MemberDef{Type: cleanTypeText(w.Text(rt))}}
+				key = string(kind) + ":" + recvTmp.ExportName()
+				if kind == KindFn {
+					key = string(kind) + ":" + recvTmp.ReceiverBaseType() + "." + name
+				}
+			}
+		}
 		if canReuse && !touchesAnyRange(item.StartByte(), item.EndByte(), changedRanges) {
 			if old, exists := base.DeclByKey[key]; exists {
 				cp := *old
@@ -509,6 +545,14 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 	id := pkg + "::" + name
 	if kind == KindTest || kind == KindVerify {
 		id = file + "::" + string(kind) + ":" + name
+	}
+	if rn := w.Field(declNode, "receiver"); rn != nil {
+		if rt := w.Field(rn, "type"); rt != nil {
+			recvTmp := &DeclHIR{Receiver: &MemberDef{Type: cleanTypeText(w.Text(rt))}}
+			if base := recvTmp.ReceiverBaseType(); base != "" {
+				id = pkg + "::" + base + "." + name
+			}
+		}
 	}
 	sLine, _ := w.Pos(item)
 	nLine, nCol := w.Pos(nn)
@@ -635,6 +679,15 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 			d.ConstExpr = lowerExpr(val, w, types, calls, &directUses)
 		}
 	default:
+		if rn := w.Field(declNode, "receiver"); rn != nil {
+			rname, rtype := w.Field(rn, "name"), w.Field(rn, "type")
+			if rname != nil && rtype != nil {
+				ts := cleanTypeText(w.Text(rtype))
+				recordCustomTypes(ts, types)
+				rl, rcol := w.Pos(rname)
+				d.Receiver = &MemberDef{Name: w.Text(rname), Type: ts, Byte: rname.StartByte(), Line: rl, Col: rcol}
+			}
+		}
 		if pl := w.Field(declNode, "params"); pl != nil {
 			for i := 0; i < pl.NamedChildCount(); i++ {
 				pc := pl.NamedChild(i)
@@ -671,7 +724,11 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 		d.EffUses = mergeUses(d.DeclaredUses, d.DirectUses)
 	}
 	if kind == KindFn && d.ExplicitRet == "" {
-		d.InferredRet = shallowInferReturn(d.Params, d.Body, d.TailExpr, nil)
+		params := d.Params
+		if d.Receiver != nil {
+			params = append([]MemberDef{*d.Receiver}, d.Params...)
+		}
+		d.InferredRet = shallowInferReturn(params, d.Body, d.TailExpr, nil)
 	}
 	for _, tp := range d.TypeParams {
 		delete(types, tp)
@@ -814,10 +871,29 @@ func lowerStmt(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 	case "alt_stmt":
 		s.Kind = StmtAlt
 		for i := 0; i < n.NamedChildCount(); i++ {
-			if arm := n.NamedChild(i); w.Type(arm) == "alt_arm" {
-				ab, _ := lowerBlock(w.Field(arm, "body"), w, types, calls, uses)
-				s.Body = append(s.Body, ab...)
+			arm := n.NamedChild(i)
+			if w.Type(arm) != "alt_arm" {
+				continue
 			}
+			al, acol := w.Pos(arm)
+			ab, _ := lowerBlock(w.Field(arm, "body"), w, types, calls, uses)
+			aStmt := &StmtHIR{Kind: StmtAlt, StartB: arm.StartByte(), Line: al, Col: acol, Body: ab}
+			switch {
+			case w.Field(arm, "timeout_dur") != nil:
+				aStmt.Op = "timeout"
+				aStmt.Expr = lowerExpr(w.Field(arm, "timeout_dur"), w, types, calls, uses)
+			case w.Field(arm, "binding") != nil:
+				aStmt.Op = "recv"
+				aStmt.Name = w.Text(w.Field(arm, "binding"))
+				aStmt.Expr = lowerExpr(w.Field(arm, "channel"), w, types, calls, uses)
+			case w.Field(arm, "channel") != nil:
+				aStmt.Op = "send"
+				aStmt.Expr = lowerExpr(w.Field(arm, "channel"), w, types, calls, uses)
+				aStmt.Target = lowerExpr(w.Field(arm, "value"), w, types, calls, uses)
+			default:
+				aStmt.Op = "default"
+			}
+			s.Body = append(s.Body, aStmt)
 		}
 	case "par_expr":
 		s.Kind = StmtPar

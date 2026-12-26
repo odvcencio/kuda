@@ -55,6 +55,23 @@ type CheckedFile struct {
 	Contracts        map[string]*FnContracts
 	Budgets          map[string]*FnBudget
 	FSMs             map[string]*FSMSpec
+	Methods          map[string]*MethodInfo
+	FnMethodNames    map[*FnDecl]string
+	MethodCalls      map[*CallExpr]MethodCallInfo
+}
+
+// MethodInfo describes a resolved inherent receiver method (`fn (self: &T) m(...)`).
+type MethodInfo struct {
+	FnName string
+	SelfTy ir.Type
+	Sig    *FnSig
+}
+
+// MethodCallInfo records the mangled callee and auto-borrow/deref mode for a method call.
+type MethodCallInfo struct {
+	Target   string
+	SelfMode string // "as_is", "addr", "addr_mut", "deref"
+	SelfTy   ir.Type
 }
 
 // FnSig stores resolved signature metadata, target mask, assert facts, and
@@ -114,6 +131,9 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 			Contracts:        make(map[string]*FnContracts),
 			Budgets:          make(map[string]*FnBudget),
 			FSMs:             make(map[string]*FSMSpec),
+			Methods:          make(map[string]*MethodInfo),
+			FnMethodNames:    make(map[*FnDecl]string),
+			MethodCalls:      make(map[*CallExpr]MethodCallInfo),
 		},
 		genericStructs: make(map[string]*StructDecl),
 		genericEnums:   make(map[string]*EnumDecl),
@@ -246,7 +266,10 @@ func (c *checker) registerDeclarations() {
 		c.cf.StructOrder = append(c.cf.StructOrder, def)
 	}
 
-	// 2. Type aliases.
+	// 2. Pre-evaluate constant declarations so `[CONST]T` resolves in aliases, structs, enums, and fn signatures.
+	c.preEvalConsts()
+
+	// 2b. Type aliases.
 	for _, ad := range f.Aliases {
 		if len(ad.TypeParams) > 0 {
 			c.genericAliases[ad.Name] = ad
@@ -431,25 +454,50 @@ func (c *checker) registerDeclarations() {
 			c.genericFuncs[fn.Name] = fn
 			continue
 		}
-		targets, exportName, facts, attrNames := c.parseFnAttrs(fn.Attrs, fn.Name)
-		params := make([]ir.Local, len(fn.Params))
-		for i, p := range fn.Params {
-			params[i] = ir.Local{
-				ID:      i,
+		sigName := fn.Name
+		var recvTy ir.Type
+		var baseName string
+		if fn.Receiver != nil {
+			recvTy = c.resolveType(fn.Receiver.TypeRef)
+			base := recvTy
+			if (base.Kind == ir.TypeRef || base.Kind == ir.TypePtr) && base.Elem != nil {
+				base = *base.Elem
+			}
+			baseName = base.Name
+			if baseName != "" {
+				sigName = sanitizeIdent(baseName) + "__" + fn.Name
+			}
+			c.cf.FnMethodNames[fn] = sigName
+		}
+		targets, exportName, facts, attrNames := c.parseFnAttrs(fn.Attrs, sigName)
+		var params []ir.Local
+		if fn.Receiver != nil {
+			params = append(params, ir.Local{
+				ID:      0,
+				Name:    fn.Receiver.Name,
+				RawName: fn.Receiver.Name,
+				Type:    recvTy,
+				IsParam: true,
+				Mutable: fn.Receiver.Mutable,
+			})
+		}
+		for _, p := range fn.Params {
+			params = append(params, ir.Local{
+				ID:      len(params),
 				Name:    p.Name,
 				RawName: p.Name,
 				Type:    c.resolveType(p.TypeRef),
 				IsParam: true,
 				Mutable: p.Mutable,
-			}
+			})
 		}
 		ret := ir.TyVoid
 		if fn.RetType != nil {
 			ret = c.resolveType(fn.RetType)
 		}
 		uses := c.resolveUses(fn.Uses)
-		c.cf.FnSigs[fn.Name] = &FnSig{
-			Name:        fn.Name,
+		sig := &FnSig{
+			Name:        sigName,
 			ExportName:  exportName,
 			Pub:         fn.Pub,
 			Targets:     targets,
@@ -460,6 +508,14 @@ func (c *checker) registerDeclarations() {
 			Attrs:       attrNames,
 			Pos:         fn.Pos,
 			EndPos:      fn.EndPos,
+		}
+		c.cf.FnSigs[sigName] = sig
+		if fn.Receiver != nil && baseName != "" {
+			c.cf.Methods[baseName+"."+fn.Name] = &MethodInfo{
+				FnName: sigName,
+				SelfTy: recvTy,
+				Sig:    sig,
+			}
 		}
 	}
 
@@ -674,7 +730,17 @@ func (c *checker) resolveTypeInner(tr *TypeRef) ir.Type {
 	case "slice":
 		return ir.SliceOf(c.resolveType(tr.Elem), tr.Mutable)
 	case "array":
-		return ir.ArrayOf(c.resolveType(tr.Elem), tr.ArrayLen)
+		length := tr.ArrayLen
+		if tr.ArrayLenConst != "" {
+			cv, ok := c.evalConstExpr(&IdentExpr{Pos: tr.Pos, Name: tr.ArrayLenConst}, 0)
+			if !ok || cv.kind != constInt || cv.ty.IsUnit() || cv.i64 <= 0 || cv.i64 > 0xFFFFFFFF {
+				c.errf(tr.Pos, "KD2015", "define a positive integer const (e.g. `const N: usize = 64;`)",
+					"array length %q must be a positive compile-time integer constant", tr.ArrayLenConst)
+				return ir.TyInvalid
+			}
+			length = uint32(cv.i64)
+		}
+		return ir.ArrayOf(c.resolveType(tr.Elem), length)
 	case "ptr":
 		return ir.PtrOf(c.resolveType(tr.Elem), tr.Mutable)
 	case "ref":
@@ -949,7 +1015,7 @@ func (c *checker) checkFunctions() {
 		if len(fn.TypeParams) > 0 {
 			continue
 		}
-		sig := c.cf.FnSigs[fn.Name]
+		sig := c.cf.FnSigs[c.fnSigName(fn)]
 		c.checkFnContracts(fn, sig)
 		c.checkFnBudget(fn, sig)
 		if fn.Body == nil {
@@ -1260,7 +1326,11 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 
 	case *AltStmt:
 		for _, arm := range s.Arms {
-			if arm.Channel != nil {
+			if arm.IsTimeout {
+				dt := c.checkExpr(arm.TimeoutDur, ctx, ir.TyDuration)
+				c.checkAssignable(arm.TimeoutDur.ExprPos(), ir.TyDuration, dt, "alt timeout")
+				c.checkBlock(ctx, arm.Body, ir.TyVoid)
+			} else if arm.Channel != nil {
 				chTy := c.checkExpr(arm.Channel, ctx, ir.TyInvalid)
 				sc := newScope(ctx.scope, ctx.curArena, ctx.arenaNameMap[ctx.curArena])
 				if arm.IsRecv && arm.Binding != "" && arm.Binding != "_" {
@@ -1834,6 +1904,80 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 				return *recvTy.Elem, maxInt(recvDepth, fbDepth)
 			}
 		}
+		// Inherent receiver methods (`fn (self: &T) m(...)`, `&mut T`, or `T`) with auto-borrow/deref.
+		baseTy := recvTy
+		if (baseTy.Kind == ir.TypeRef || baseTy.Kind == ir.TypePtr) && baseTy.Elem != nil {
+			baseTy = *baseTy.Elem
+		}
+		if (baseTy.Kind == ir.TypeStruct || baseTy.Kind == ir.TypeEnum) && baseTy.Name != "" {
+			if mi, ok := c.cf.Methods[baseTy.Name+"."+fe.Field]; ok {
+				if ctx != nil {
+					ctx.callees[mi.FnName] = true
+				}
+				wantArgs := len(mi.Sig.Params) - 1
+				if len(ex.Args) != wantArgs {
+					c.errf(ex.Pos, "KD2040", "", "method %s.%s expects %d argument(s), got %d", baseTy.Name, fe.Field, wantArgs, len(ex.Args))
+				}
+				selfMode := "as_is"
+				switch {
+				case mi.SelfTy.Kind == ir.TypeRef && mi.SelfTy.Mutable:
+					if recvTy.Kind == ir.TypeRef || recvTy.Kind == ir.TypePtr {
+						if !recvTy.Mutable {
+							c.errf(ex.Pos, "KD2015", "borrow the receiver mutably as &mut",
+								"cannot call &mut method %s.%s on immutable reference %s", baseTy.Name, fe.Field, recvTy)
+						}
+						selfMode = "as_is"
+					} else {
+						if root := rootIdent(fe.Target); root != "" && ctx != nil {
+							if b := ctx.scope.lookup(root); b != nil && !b.mutable {
+								c.errf(ex.Pos, "KD2015", "declare the receiver binding with `let mut` or `var`",
+									"cannot call &mut method %s.%s on immutable binding %q", baseTy.Name, fe.Field, root)
+							}
+						}
+						selfMode = "addr_mut"
+					}
+				case mi.SelfTy.Kind == ir.TypeRef && !mi.SelfTy.Mutable:
+					if recvTy.Kind == ir.TypeRef || recvTy.Kind == ir.TypePtr {
+						selfMode = "as_is"
+					} else {
+						selfMode = "addr"
+					}
+				default:
+					if recvTy.Kind == ir.TypeRef || recvTy.Kind == ir.TypePtr {
+						selfMode = "deref"
+					} else {
+						selfMode = "as_is"
+					}
+				}
+				c.cf.MethodCalls[ex] = MethodCallInfo{
+					Target:   mi.FnName,
+					SelfMode: selfMode,
+					SelfTy:   mi.SelfTy,
+				}
+				maxDepth := recvDepth
+				for i, a := range ex.Args {
+					var pty ir.Type
+					if i+1 < len(mi.Sig.Params) {
+						pty = mi.Sig.Params[i+1].Type
+					}
+					at, ad := c.checkExprWithDepth(a, ctx, pty)
+					if ad > maxDepth {
+						maxDepth = ad
+					}
+					if i+1 < len(mi.Sig.Params) {
+						c.checkAssignable(a.ExprPos(), pty, at, fmt.Sprintf("argument %d of %s.%s", i+1, baseTy.Name, fe.Field))
+					}
+					if pty.Kind == ir.TypeFid {
+						c.consumeIfLinearMove(ctx, a)
+					}
+				}
+				retDepth := 0
+				if mi.Sig.Ret.IsView() {
+					retDepth = maxDepth
+				}
+				return mi.Sig.Ret, retDepth
+			}
+		}
 		for _, a := range ex.Args {
 			c.checkExpr(a, ctx, ir.TyInvalid)
 		}
@@ -2289,7 +2433,7 @@ func (c *checker) checkCapabilities() {
 		if len(fn.TypeParams) > 0 {
 			continue
 		}
-		sig := c.cf.FnSigs[fn.Name]
+		sig := c.cf.FnSigs[c.fnSigName(fn)]
 		if sig == nil || !sig.Pub {
 			continue
 		}
@@ -2318,10 +2462,62 @@ func (c *checker) checkCapabilities() {
 		if len(fn.TypeParams) > 0 || !hasGradAttr(fn.Attrs) {
 			continue
 		}
-		sig := c.cf.FnSigs[fn.Name]
+		sig := c.cf.FnSigs[c.fnSigName(fn)]
 		if sig != nil && len(sig.Uses) > 0 && !sig.Pub {
 			c.errf(fn.Pos, "KD2602", "remove Plan 9 capability calls from @grad functions",
 				"@grad function %s must be pure (inferred uses %v)", fn.Name, sig.Uses)
+		}
+	}
+}
+
+func (c *checker) fnSigName(fn *FnDecl) string {
+	if c.cf.FnMethodNames != nil {
+		if m, ok := c.cf.FnMethodNames[fn]; ok && m != "" {
+			return m
+		}
+	}
+	return fn.Name
+}
+
+func (c *checker) preEvalConsts() {
+	consts := c.cf.File.Consts
+	evaluated := make([]bool, len(consts))
+	for pass := 0; pass < len(consts); pass++ {
+		progressed := false
+		for i, cd := range consts {
+			if evaluated[i] {
+				continue
+			}
+			ty := c.resolveConstTypeRef(cd.TypeRef)
+			if cv, ok := c.evalConstExpr(cd.Value, 0); ok {
+				def := &ir.ConstDef{
+					Name: cd.Name,
+					Pub:  cd.Pub,
+					Type: ty,
+					Pos:  cd.Pos,
+				}
+				switch cv.kind {
+				case constInt:
+					def.ValI64 = cv.i64
+					def.ValU64 = uint64(cv.i64)
+				case constFloat:
+					def.ValF64 = cv.f64
+				case constBool:
+					if cv.b {
+						def.ValI64 = 1
+						def.ValU64 = 1
+					}
+				case constStr:
+					def.ValStr = cv.s
+					def.ValBytes = []byte(cv.s)
+				}
+				c.cf.Consts[cd.Name] = def
+				evaluated[i] = true
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
 		}
 	}
 }

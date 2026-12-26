@@ -17,7 +17,7 @@ import (
 
 func TestDiagCatalogCoversEveryEmittedCode(t *testing.T) {
 	reCode := regexp.MustCompile(`\bKD[0-9]{4}\b`)
-	roots := []string{"../frontend", "../pkg", "../check", "../emit", "../kdm"}
+	roots := []string{"../frontend", "../pkg", "../check", "../emit", "../kdm", "../lint"}
 	found := make(map[string][]string)
 
 	for _, root := range roots {
@@ -83,7 +83,7 @@ func TestDiagCatalogCoversEveryEmittedCode(t *testing.T) {
 	if !strings.Contains(md, "## KD4201") || !strings.Contains(md, "```kuda") || !strings.Contains(md, "**Remediation:**") {
 		t.Fatalf("unexpected FormatDiagMarkdown output:\n%s", md)
 	}
-	t.Logf("Verified 100%% coverage: %d documented KDxxxx codes covering %d emitted codes across frontend/pkg/check/emit", len(docs), len(found))
+	t.Logf("Verified 100%% coverage: %d documented KDxxxx codes covering %d emitted codes across frontend/pkg/check/emit/kdm/lint", len(docs), len(found))
 }
 
 func TestDiagCatalogGoodExamplesParseCleanly(t *testing.T) {
@@ -101,7 +101,7 @@ func TestDiagCatalogGoodExamplesParseCleanly(t *testing.T) {
 		if strings.TrimSpace(doc.Title) == "" || strings.TrimSpace(doc.Summary) == "" || strings.TrimSpace(doc.Remediation) == "" {
 			t.Fatalf("%s has incomplete metadata: %+v", doc.Code, doc)
 		}
-		if strings.HasPrefix(doc.Code, "KD6") {
+		if strings.HasPrefix(doc.Code, "KD6") || doc.Code == "KD7002" || doc.Code == "KD7013" {
 			file, parseDiags := kdm.Parse(doc.Code+".kdm", []byte(doc.GoodExample))
 			if kdm.HasErrors(parseDiags) || file == nil {
 				t.Fatalf("%s GoodExample failed kdm.Parse:\n%s\ndiags:\n%s",
