@@ -29,6 +29,9 @@ func TestSelfHostBootstrapFixedPoint(t *testing.T) {
 	if !report.NovelProgramOK {
 		t.Fatalf("expected novel program compilation/execution to pass")
 	}
+	if !report.ContractTrapOK {
+		t.Fatalf("expected @requires contract trap verification to pass")
+	}
 	if !report.NegativeDiagnosticsOK {
 		t.Fatalf("expected negative diagnostic checks to pass")
 	}

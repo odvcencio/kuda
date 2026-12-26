@@ -146,31 +146,29 @@ func TestGradMIRCompileTimeAutodiffC23AndWasm32(t *testing.T) {
 		t.Skip("node not found")
 	}
 
-	// 1. Parse & compile real Kuda .kd source via frontend.Compile
+	// 1. Parse & compile real Kuda .kd source via frontend.Compile:
+	//    frontend.Lower now synthesizes <fn>_grad companions automatically.
 	mod, diags, err := frontend.Compile("grad_demo.kd", []byte(testGradKudaSource))
 	if err != nil || len(diags) > 0 {
 		t.Fatalf("frontend.Compile failed: err=%v diags=%v", err, diags)
 	}
 
-	// 2. Expand @grad attributes -> fused pure reverse-mode <fn>_grad ir.Funcs
-	expanded, err := ExpandGradAttrs(mod)
-	if err != nil {
-		t.Fatalf("ExpandGradAttrs failed: %v", err)
-	}
+	// 2. Verify all 5 <fn>_grad functions are present out of the box and ExpandGradAttrs is idempotent.
 	want := []string{"rosenbrock_grad", "logreg_loss_grad", "mlp2_scalar_grad", "piecewise_loss_grad", "unroll_tanh4_grad"}
-	if len(expanded) != len(want) {
-		t.Fatalf("expanded=%v, want %v", expanded, want)
-	}
-	for i, w := range want {
-		if expanded[i] != w {
-			t.Fatalf("expanded[%d]=%q, want %q", i, expanded[i], w)
-		}
+	for _, w := range want {
 		gfn := mod.FuncByName(w)
 		if gfn == nil || !gfn.IsPure() {
-			t.Fatalf("expected pure synthesized function %q", w)
+			t.Fatalf("expected frontend.Compile to auto-synthesize pure %q", w)
 		}
 	}
-	t.Logf("Expanded %d @grad MIR functions: %v", len(expanded), expanded)
+	expanded, err := ExpandGradAttrs(mod)
+	if err != nil {
+		t.Fatalf("ExpandGradAttrs (idempotent) failed: %v", err)
+	}
+	if len(expanded) != 0 {
+		t.Fatalf("expected ExpandGradAttrs to skip frontend-synthesized companions, got %v", expanded)
+	}
+	t.Logf("Verified %d frontend-synthesized @grad functions (ExpandGradAttrs idempotent: 0 newly added): %v", len(want), want)
 
 	// Remove impure function before freestanding C23/WASM emission.
 	cleanFuncs := mod.Funcs[:0]
@@ -536,4 +534,61 @@ const { instance } = await WebAssembly.instantiate(bytes, {});
 
 	t.Logf("ALL 5 @grad MIR functions verified: ftlc --facts allocates=null (%d _grad fns), wasm32=%d B (0 imports, %d exports), max_fd_err=%.3e (<1e-7), max_native_vs_wasm_err=%.3e (<1e-11)",
 		gradFound, len(wasmArt.Bytes), exports, maxFDErr, maxWasmErr)
+}
+
+func TestGradMIRStandaloneExpandAndDifferentiate(t *testing.T) {
+	// Strip @grad annotations before frontend.Compile so frontend.Lower leaves
+	// the primal functions completely unexpanded, then exercise the standalone
+	// std/sci MIR API (DifferentiateFunc + ExpandGradAttrs).
+	plainSrc := strings.ReplaceAll(testGradKudaSource, "@grad\n", "")
+	mod, diags, err := frontend.Compile("grad_standalone.kd", []byte(plainSrc))
+	if err != nil || len(diags) > 0 {
+		t.Fatalf("frontend.Compile(plain) failed: err=%v diags=%v", err, diags)
+	}
+	want := []string{"rosenbrock_grad", "logreg_loss_grad", "mlp2_scalar_grad", "piecewise_loss_grad", "unroll_tanh4_grad"}
+	primals := []string{"rosenbrock", "logreg_loss", "mlp2_scalar", "piecewise_loss", "unroll_tanh4"}
+	for _, w := range want {
+		if mod.FuncByName(w) != nil {
+			t.Fatalf("expected plain compile to not synthesize %q", w)
+		}
+	}
+
+	// 1. Exercise DifferentiateFunc directly on a single unexpanded primal.
+	rGrad, err := DifferentiateFunc(mod, "rosenbrock")
+	if err != nil {
+		t.Fatalf("DifferentiateFunc(rosenbrock) failed: %v", err)
+	}
+	if rGrad == nil || rGrad.Name != "rosenbrock_grad" || !rGrad.IsPure() {
+		t.Fatalf("unexpected DifferentiateFunc result: %+v", rGrad)
+	}
+
+	// 2. Re-compile cleanly, attach "@grad" attrs on the 5 primals, and run ExpandGradAttrs.
+	mod2, diags, err := frontend.Compile("grad_standalone.kd", []byte(plainSrc))
+	if err != nil || len(diags) > 0 {
+		t.Fatalf("frontend.Compile(plain2) failed: err=%v diags=%v", err, diags)
+	}
+	for _, pn := range primals {
+		fn := mod2.FuncByName(pn)
+		if fn == nil {
+			t.Fatalf("missing primal %q", pn)
+		}
+		fn.Attrs = append(fn.Attrs, "grad")
+	}
+	expanded, err := ExpandGradAttrs(mod2)
+	if err != nil {
+		t.Fatalf("ExpandGradAttrs on unexpanded module failed: %v", err)
+	}
+	if len(expanded) != len(want) {
+		t.Fatalf("expanded=%v, want %v", expanded, want)
+	}
+	for i, w := range want {
+		if expanded[i] != w {
+			t.Fatalf("expanded[%d]=%q, want %q", i, expanded[i], w)
+		}
+		gfn := mod2.FuncByName(w)
+		if gfn == nil || !gfn.IsPure() {
+			t.Fatalf("expected pure synthesized function %q", w)
+		}
+	}
+	t.Logf("Standalone MIR API verified: DifferentiateFunc + ExpandGradAttrs produced %v", expanded)
 }

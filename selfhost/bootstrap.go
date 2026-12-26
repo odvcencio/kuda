@@ -103,6 +103,8 @@ type BootstrapReport struct {
 	NovelProgramOK       bool   `json:"novel_program_ok"`
 	NovelProgramOutput   string `json:"novel_program_output"`
 	NovelProgramBinBytes int    `json:"novel_program_bin_bytes"`
+	ContractTrapOK       bool   `json:"contract_trap_ok"`
+	ContractTrapStderr   string `json:"contract_trap_stderr,omitempty"`
 
 	NegativeDiagnosticsOK bool     `json:"negative_diagnostics_ok"`
 	NegativeDiagnostics   []string `json:"negative_diagnostics,omitempty"`
@@ -111,6 +113,14 @@ type BootstrapReport struct {
 }
 
 const defaultNovelProgram = `module novel_selfhost_test;
+
+const BASE_ARENA: usize = 64KiB * 2;
+const TIMEOUT_NS: Duration = 5s + 250ms;
+const TICK_NS: Duration = 500us + 100ns;
+const ORDER_CENTS: Money = $12.50 + $2.25;
+const RAW_BUF: Bytes = 1MiB + 512B;
+
+var trace_val: i64 = 0;
 
 @wire(size = 8, align = 4)
 pub struct PairPacket {
@@ -121,6 +131,30 @@ pub struct PairPacket {
 pub enum OpKind : i32 {
     Fib = 1,
     Sum = 2,
+}
+
+pub fn push_trace(d: i64) -> void {
+    trace_val = trace_val * 10 + d;
+}
+
+@requires(n > 0)
+@requires("d != 0")
+pub fn checked_scale(n: i32, d: i32) -> i64 {
+    return ((n as i64) * 10) / (d as i64);
+}
+
+pub fn test_defer(flag: i32) -> i64 {
+    defer push_trace(1);
+    defer push_trace(2);
+    {
+        defer push_trace(3);
+        push_trace(9);
+    }
+    if flag > 0 {
+        defer push_trace(4);
+        return 77;
+    }
+    return 0;
 }
 
 pub fn fib_iter(n: i32) -> i64 {
@@ -154,16 +188,53 @@ pub fn main() -> i32 {
     nums[2] = eval_op(OpKind::Sum, 11);
     let pkt = PairPacket.{ value: 42u32 };
     nums[3] = (pkt.id as i64) * 100 + (pkt.value as i64);
-    println("fib10={} fib15={} sum10={} pkt={}", nums[0], nums[1], nums[2], nums[3]);
+
+    let dval = test_defer(1);
+    let sval = checked_scale(10, 2);
+    let mut arena_ok: i64 = 0;
+    arena scratch(BASE_ARENA) {
+        let b1 = scratch.alloc_zeroed(64);
+        let b2 = scratch.alloc_bytes(32);
+        let rem1 = scratch.remaining();
+        scratch.reset();
+        let rem2 = scratch.remaining();
+        assert(b1.len == 64);
+        assert(b2.len == 32);
+        assert(rem1 == BASE_ARENA - 96);
+        assert(rem2 == BASE_ARENA);
+        arena_ok = rem1 as i64;
+    }
+
     assert(nums[0] == 55);
     assert(nums[1] == 610);
     assert(nums[2] == 55);
     assert(nums[3] == 742);
+    assert(dval == 77);
+    assert(trace_val == 93421);
+    assert(sval == 50);
+    assert((TIMEOUT_NS as i64) == 5250000000);
+    assert((TICK_NS as i64) == 500100);
+    assert((ORDER_CENTS as i64) == 1475);
+    assert((RAW_BUF as i64) == 1049088);
+
+    println("fib10={} fib15={} sum10={} pkt={} defer={} scale={} arena={} dur={} tick={} money={} bytes={}", nums[0], nums[1], nums[2], nums[3], trace_val, sval, arena_ok, TIMEOUT_NS, TICK_NS, ORDER_CENTS, RAW_BUF);
     return 0;
 }
 `
 
-const defaultNovelExpectedStdout = "fib10=55 fib15=610 sum10=55 pkt=742\n"
+const defaultNovelExpectedStdout = "fib10=55 fib15=610 sum10=55 pkt=742 defer=93421 scale=50 arena=130976 dur=5250000000 tick=500100 money=1475 bytes=1049088\n"
+
+const defaultContractTrapProgram = `module contract_trap_test;
+
+@requires(n > 0)
+pub fn positive_double(n: i32) -> i32 {
+    return n * 2;
+}
+
+pub fn main() -> i32 {
+    return positive_double(0);
+}
+`
 
 // RunBootstrap executes the full Stage-0 (Go kuda) -> Stage-1 -> Stage-2 -> Stage-3
 // cryptographic fixed-point self-hosting bootstrap, verifies a novel unseen `.kd`
@@ -379,13 +450,40 @@ func RunBootstrap(ctx context.Context, opts BootstrapOptions) (*BootstrapReport,
 	novelCmd.Stdout = &novelOut
 	novelCmd.Stderr = &novelErr
 	if err := novelCmd.Run(); err != nil {
-		return report, fmt.Errorf("selfhost: novel binary failed: %w (stderr=%s)", err, novelErr.String())
+		return report, fmt.Errorf("selfhost: novel binary failed: %w (stdout=%q stderr=%q)\n--- novel.c ---\n%s", err, novelOut.String(), novelErr.String(), numberLines(novelCBytes))
 	}
 	report.NovelProgramOutput = novelOut.String()
 	if novelWant != "" && report.NovelProgramOutput != novelWant {
 		return report, fmt.Errorf("selfhost: novel stdout mismatch: got %q, want %q", report.NovelProgramOutput, novelWant)
 	}
 	report.NovelProgramOK = true
+
+	// 4b. Live @requires contract trap verification via stage3.
+	trapCBytes, _, err := runCompilerFilter(ctx, stage3BinPath, []byte(defaultContractTrapProgram))
+	if err != nil {
+		return report, fmt.Errorf("selfhost: stage3 failed on contract trap program: %w", err)
+	}
+	trapCPath := filepath.Join(workDir, "contract_trap.c")
+	trapBinPath := filepath.Join(workDir, "contract_trap")
+	if _, err := c23.BuildCSource(ctx, string(trapCBytes), c23.BuildOptions{
+		FTLCPath:         ftlcPath,
+		CSourcePath:      trapCPath,
+		OutputPath:       trapBinPath,
+		OptLevel:         "-O3",
+		NoCache:          true,
+		WarningsAsErrors: &werror,
+	}); err != nil {
+		return report, fmt.Errorf("selfhost: ftlc failed on contract_trap.c: %w\n--- contract_trap.c ---\n%s", err, numberLines(trapCBytes))
+	}
+	trapCmd := exec.CommandContext(ctx, trapBinPath)
+	var trapErr bytes.Buffer
+	trapCmd.Stderr = &trapErr
+	trapRunErr := trapCmd.Run()
+	report.ContractTrapStderr = strings.TrimSpace(trapErr.String())
+	if trapRunErr == nil || !strings.Contains(report.ContractTrapStderr, "contract @requires failed at line 3:") {
+		return report, fmt.Errorf("selfhost: expected @requires trap at line 3, got err=%v stderr=%q", trapRunErr, report.ContractTrapStderr)
+	}
+	report.ContractTrapOK = true
 
 	// 5. Negative diagnostic checks against stage3.
 	if !opts.SkipNegativeChecks {
