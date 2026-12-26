@@ -297,8 +297,8 @@ func TestNoConcurrencyBloatOnExistingBundles(t *testing.T) {
 	if strings.Contains(string(nav), "__KudaChan") || strings.Contains(string(nav), "__kudaAlt") {
 		t.Fatalf("nav_loader must not include Alef concurrency runtime")
 	}
-	if len(nav) > 1417 || len(navGz) > 796 {
-		t.Fatalf("nav_loader regressed: raw=%d B (was 1417 B), gzip=%d B (was 796 B)", len(nav), len(navGz))
+	if len(nav) >= 2662 || len(navGz) >= 1331 {
+		t.Fatalf("nav_loader exceeded hardened 2.6 KiB / 1.3 KiB budget: raw=%d B, gzip=%d B", len(nav), len(navGz))
 	}
 
 	islPath := filepath.Join("..", "..", "examples", "gosx_island.kd")

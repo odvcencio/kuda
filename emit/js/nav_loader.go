@@ -36,7 +36,7 @@ func NavLoaderModule() *ir.Module {
 	}
 
 	// Globals (mangled by frequency in minified IIFE mode)
-	// 0: PFX, 1: win, 2: doc, 3: loc, 4: cs, 5: loading, 6: hit, 7: seen
+	// 0: PFX, 1: win, 2: doc, 3: loc, 4: cs, 5: loading, 6: hit, 7: seen (bounded Map)
 	m.Globals = []*ir.Global{
 		{ID: 0, Name: "PFX", Type: ir.TyStr, Targets: ir.TargetJS, InitStr: "data-gosx-"},
 		{ID: 1, Name: "win", Type: ir.TyAny, Targets: ir.TargetJS, InitStr: "window"},
@@ -45,7 +45,7 @@ func NavLoaderModule() *ir.Module {
 		{ID: 4, Name: "cs", Type: ir.TyAny, Targets: ir.TargetJS},
 		{ID: 5, Name: "loading", Type: ir.TyAny, Targets: ir.TargetJS},
 		{ID: 6, Name: "hit", Type: ir.TyAny, Targets: ir.TargetJS},
-		{ID: 7, Name: "seen", Type: ir.TyAny, Targets: ir.TargetJS, InitStr: "{}"},
+		{ID: 7, Name: "seen", Type: ir.TyAny, Targets: ir.TargetJS, InitStr: "new Map"},
 	}
 	gGet := func(id int) ir.Expr { return &ir.GlobalGet{GlobalID: id, Ty: ir.TyAny} }
 	lGet := func(id int) ir.Expr { return &ir.LocalGet{LocalID: id, Ty: ir.TyAny} }
@@ -63,7 +63,7 @@ func NavLoaderModule() *ir.Module {
 		},
 	}
 
-	// fn gattr(el, sfx) -> el?.getAttribute?.(PFX + sfx)
+	// fn gattr(el, sfx) -> attr(el, PFX + sfx)
 	fnGattr := &ir.Func{
 		Name:    "gattr",
 		Targets: ir.TargetJS,
@@ -73,33 +73,50 @@ func NavLoaderModule() *ir.Module {
 		},
 		Ret: ir.TyAny,
 		Body: []ir.Stmt{
-			&ir.Return{Val: jsRaw("$0?.getAttribute?.($1+$2)", lGet(0), gGet(0), lGet(1))},
+			&ir.Return{Val: jsRaw(`$0??$1`,
+				&ir.Call{FuncName: "attr", Args: []ir.Expr{lGet(0), jsRaw(`"data-kd-"+$0`, lGet(1))}, Ty: ir.TyAny},
+				&ir.Call{FuncName: "attr", Args: []ir.Expr{lGet(0), jsRaw(`$0+$1`, gGet(0), lGet(1))}, Ty: ir.TyAny},
+			)},
 		},
 	}
 
-	// fn sel(sfx) -> "[" + PFX + sfx + "]"
+	// fn attr(el, name) -> el?.getAttribute?.(name)
+	fnAttr := &ir.Func{
+		Name:    "attr",
+		Targets: ir.TargetJS,
+		Params: []ir.Local{
+			{ID: 0, Name: "el", Type: ir.TyAny, IsParam: true},
+			{ID: 1, Name: "name", Type: ir.TyStr, IsParam: true},
+		},
+		Ret: ir.TyAny,
+		Body: []ir.Stmt{
+			&ir.Return{Val: jsRaw(`$0?.getAttribute?.($1)`, lGet(0), lGet(1))},
+		},
+	}
+
+	// fn sel(sfx) -> "[data-kd-" + sfx + "],[data-gosx-" + sfx + "]"
 	fnSel := &ir.Func{
 		Name:    "sel",
 		Targets: ir.TargetJS,
 		Params:  []ir.Local{{ID: 0, Name: "sfx", Type: ir.TyStr, IsParam: true}},
 		Ret:     ir.TyStr,
 		Body: []ir.Stmt{
-			&ir.Return{Val: jsRaw(`"["+$0+$1+"]"`, gGet(0), lGet(0))},
+			&ir.Return{Val: jsRaw(`"[data-kd-"+$0+"],["+$1+$0+"]"`, lGet(0), gGet(0))},
 		},
 	}
 
-	// fn same(href) -> same-origin http/https URL or falsy
+	// fn same(href) -> strict same-origin http/https URL (rejects javascript:, data:, protocol-relative //, \\, /\, non-strings, and cross-origin)
 	fnSame := &ir.Func{
 		Name:    "same",
 		Targets: ir.TargetJS,
 		Params:  []ir.Local{{ID: 0, Name: "href", Type: ir.TyAny, IsParam: true}},
 		Ret:     ir.TyAny,
 		Body: []ir.Stmt{
-			&ir.Eval{Expr: jsRaw(`try{let _=$0&&new URL($0,$1.href);return _&&_.origin===$1.origin&&_.protocol[0]==="h"&&_}catch{}`, lGet(0), gGet(3))},
+			&ir.Eval{Expr: jsRaw(`try{let _r=typeof $0=="string"&&$0.trim(),_= _r&&new URL(_r,$1.href);return _&&_r[0]+_r[1]!="//"&&_.origin==$1.origin&&_.protocol[0]=="h"&&_}catch{}`, lGet(0), gGet(3))},
 		},
 	}
 
-	// fn link(n) -> matched <a data-gosx-link> anchor (caching parsed URL into global `hit`)
+	// fn link(n) -> matched <a data-kd-link|data-gosx-link> anchor (caching parsed URL into global `hit`)
 	fnLink := &ir.Func{
 		Name:    "link",
 		Targets: ir.TargetJS,
@@ -112,22 +129,58 @@ func NavLoaderModule() *ir.Module {
 		Body: []ir.Stmt{
 			&ir.LocalSet{
 				LocalID: 1,
-				Val:     jsRaw(`$0?.closest?.("a"+$1)`, lGet(0), &ir.Call{FuncName: "sel", Args: []ir.Expr{&ir.ConstStr{Val: "link"}}, Ty: ir.TyStr}),
+				Val:     jsRaw(`$0?.closest?.("a[data-kd-link],a["+$1+"link]")`, lGet(0), gGet(0)),
 			},
 			&ir.LocalSet{
 				LocalID: 2,
-				Val:     jsRaw(`$0&&$0.getAttribute("href")`, lGet(1)),
+				Val:     jsRaw(`$0&&$1`, lGet(1), &ir.Call{FuncName: "attr", Args: []ir.Expr{lGet(1), &ir.ConstStr{Val: "href"}}, Ty: ir.TyAny}),
 			},
 			&ir.Return{
 				Val: jsRaw(
-					`$0&&$0[0]!=="#"&&!$1.target&&$1.getAttribute("download")==null&&$2==null&&($3=$4)&&$1`,
+					`$0&&$0[0]!="#"&&!$1.target&&$2==null&&$3==null&&($4=$5)&&$1`,
 					lGet(2),
 					lGet(1),
+					&ir.Call{FuncName: "attr", Args: []ir.Expr{lGet(1), &ir.ConstStr{Val: "download"}}, Ty: ir.TyAny},
 					&ir.Call{FuncName: "gattr", Args: []ir.Expr{lGet(1), &ir.ConstStr{Val: "native"}}, Ty: ir.TyAny},
 					gGet(6),
 					&ir.Call{FuncName: "same", Args: []ir.Expr{lGet(2)}, Ty: ir.TyAny},
 				),
 			},
+		},
+	}
+
+	// fn cache(url, anchor) -> bounded Map (max 64 entries, zero prototype pollution) prefetch dispatch
+	fnCache := &ir.Func{
+		Name:    "cache",
+		Targets: ir.TargetJS,
+		Uses:    usesNav,
+		Params: []ir.Local{
+			{ID: 0, Name: "url", Type: ir.TyStr, IsParam: true},
+			{ID: 1, Name: "a", Type: ir.TyAny, IsParam: true},
+		},
+		Ret: ir.TyVoid,
+		Body: []ir.Stmt{
+			&ir.If{
+				Cond: jsRaw(`$0.has($1)`, gGet(7), lGet(0)),
+				Then: []ir.Stmt{&ir.Return{}},
+			},
+			&ir.Eval{Expr: jsRaw(`$0.size>=64&&$0.delete($0.keys().next().value);$0.set($1,1);$2(0,_=>_.prefetch?.($1,$3,1))`, gGet(7), lGet(0), fnRef("run"), lGet(1))},
+		},
+	}
+
+	// fn obs() -> IntersectionObserver for prefetch="viewport" links
+	fnObs := &ir.Func{
+		Name:    "obs",
+		Targets: ir.TargetJS,
+		Uses:    usesNav,
+		Ret:     ir.TyVoid,
+		Body: []ir.Stmt{
+			&ir.If{
+				Cond: jsRaw(`typeof IntersectionObserver!="function"||!$0.querySelectorAll`, gGet(2)),
+				Then: []ir.Stmt{&ir.Return{}},
+			},
+			&ir.Eval{Expr: jsRaw(`let _o=new IntersectionObserver(_e=>{for(let _x of _e){let _t=_x.target,_a=_x.isIntersecting&&$0(_t);_a&&(_o.unobserve(_t),$1($2.href,_a))}});for(let _n of $3.querySelectorAll('a[data-kd-prefetch="viewport"],a['+$4+'prefetch="viewport"]'))_o.observe(_n)`,
+				fnRef("link"), fnRef("cache"), gGet(6), gGet(2), gGet(0))},
 		},
 	}
 
@@ -149,7 +202,7 @@ func NavLoaderModule() *ir.Module {
 		},
 	}
 
-	// fn run(el, task, fail) -> boots runtime and wraps commit in document.startViewTransition when data-gosx-view-transition is active
+	// fn run(el, task, fail) -> boots runtime and wraps commit in document.startViewTransition unless prefers-reduced-motion matches
 	fnRun := &ir.Func{
 		Name:    "run",
 		Targets: ir.TargetJS,
@@ -163,11 +216,12 @@ func NavLoaderModule() *ir.Module {
 		Body: []ir.Stmt{
 			&ir.Return{
 				Val: jsRaw(
-					`$0.then(_=>$1?.closest?.($2)&&$3.startViewTransition?$3.startViewTransition(()=>$4(_)):$4(_),$5||(()=>{}))`,
+					`$0.then(_=>$1?.closest?.($2)&&$3.startViewTransition&&!$4.matchMedia?.("(prefers-reduced-motion:reduce)")?.matches?$3.startViewTransition(()=>$5(_)):$5(_),$6||(_=>0))`,
 					&ir.Call{FuncName: "boot", Ty: ir.TyAny},
 					lGet(0),
 					&ir.Call{FuncName: "sel", Args: []ir.Expr{&ir.ConstStr{Val: "view-transition"}}, Ty: ir.TyStr},
 					gGet(2),
+					gGet(1),
 					lGet(1),
 					lGet(2),
 				),
@@ -196,7 +250,7 @@ func NavLoaderModule() *ir.Module {
 				),
 			},
 			&ir.If{
-				Cond: jsRaw(`$0&&(!$1.hash||$1.pathname!==$2.pathname)`, lGet(1), gGet(6), gGet(3)),
+				Cond: jsRaw(`$0&&(!$1.hash||$1.pathname!=$2.pathname)`, lGet(1), gGet(6), gGet(3)),
 				Then: []ir.Stmt{
 					&ir.LocalSet{LocalID: 2, Val: &ir.HostGetProp{Obj: gGet(6), Prop: "href", Ty: ir.TyStr}},
 					&ir.Eval{Expr: &ir.HostCallMethod{Obj: lGet(0), Method: "preventDefault"}},
@@ -232,16 +286,12 @@ func NavLoaderModule() *ir.Module {
 			},
 			&ir.If{
 				Cond: jsRaw(
-					`$0&&$1!=="off"&&!$2[$3.href]`,
+					`$0&&$1!="off"&&$1!="viewport"&&$1!="none"`,
 					lGet(1),
 					&ir.Call{FuncName: "gattr", Args: []ir.Expr{lGet(1), &ir.ConstStr{Val: "prefetch"}}, Ty: ir.TyAny},
-					gGet(7),
-					gGet(6),
 				),
 				Then: []ir.Stmt{
-					&ir.LocalSet{LocalID: 2, Val: &ir.HostGetProp{Obj: gGet(6), Prop: "href", Ty: ir.TyStr}},
-					&ir.Eval{Expr: jsRaw(`$0[$1]=1`, gGet(7), lGet(2))},
-					&ir.Eval{Expr: jsRaw(`$0(0,_=>_.prefetch?.($1,$2,1))`, fnRef("run"), lGet(2), lGet(1))},
+					&ir.Eval{Expr: &ir.Call{FuncName: "cache", Args: []ir.Expr{&ir.HostGetProp{Obj: gGet(6), Prop: "href", Ty: ir.TyStr}, lGet(1)}, Ty: ir.TyVoid}},
 				},
 			},
 		},
@@ -257,7 +307,6 @@ func NavLoaderModule() *ir.Module {
 			{ID: 1, Name: "f", Type: ir.TyAny},
 			{ID: 2, Name: "act", Type: ir.TyAny},
 			{ID: 3, Name: "u", Type: ir.TyAny},
-			{ID: 4, Name: "fd", Type: ir.TyAny},
 		},
 		Ret: ir.TyVoid,
 		Body: []ir.Stmt{
@@ -277,15 +326,11 @@ func NavLoaderModule() *ir.Module {
 				Cond: lGet(3),
 				Then: []ir.Stmt{
 					&ir.Eval{Expr: &ir.HostCallMethod{Obj: lGet(0), Method: "preventDefault"}},
-					&ir.LocalSet{
-						LocalID: 4,
-						Val:     &ir.JSIntrinsic{Name: "js_new_form_data", Args: []ir.Expr{lGet(1), &ir.HostGetProp{Obj: lGet(0), Prop: "submitter", Ty: ir.TyAny}}, Ty: ir.TyAny},
-					},
 					&ir.Eval{Expr: &ir.Call{
 						FuncName: "run",
 						Args: []ir.Expr{
 							lGet(1),
-							jsRaw(`_=>_.submit($0.href,$1,$2,3)`, lGet(3), lGet(4), lGet(1)),
+							jsRaw(`_=>_.submit($0.href,$1,$2,3)`, lGet(3), &ir.JSIntrinsic{Name: "js_new_form_data", Args: []ir.Expr{lGet(1), &ir.HostGetProp{Obj: lGet(0), Prop: "submitter", Ty: ir.TyAny}}, Ty: ir.TyAny}, lGet(1)),
 							jsRaw(`()=>$0.submit?.()`, lGet(1)),
 						},
 						Ty: ir.TyAny,
@@ -328,27 +373,32 @@ func NavLoaderModule() *ir.Module {
 			&ir.Eval{Expr: &ir.Call{FuncName: "on", Args: []ir.Expr{&ir.ConstStr{Val: "mouseover"}, fnRef("onIntent")}, Ty: ir.TyAny}},
 			&ir.Eval{Expr: &ir.Call{FuncName: "on", Args: []ir.Expr{&ir.ConstStr{Val: "focusin"}, fnRef("onIntent")}, Ty: ir.TyAny}},
 			&ir.Eval{Expr: jsRaw(
-				`$0.onpopstate=_2=>$1(0,_=>_.navigate($2.href,_2,2))`,
+				`$0.onpopstate=_e=>$1(0,_=>_.navigate($2.href,_e,2))`,
 				gGet(1),
 				fnRef("run"),
 				gGet(3),
 			)},
+			&ir.Eval{Expr: &ir.Call{FuncName: "obs", Ty: ir.TyVoid}},
 			&ir.Eval{Expr: jsRaw(
-				`$0.__gosx_nav={boot:$1,prefetched:$2,go:$3}`,
+				`$0.__gosx_nav={boot:$1,prefetched:$2,go:$3,observe:$4}`,
 				gGet(1),
 				fnRef("boot"),
 				gGet(7),
 				fnRef("run"),
+				fnRef("obs"),
 			)},
 		},
 	}
 
 	m.Funcs = []*ir.Func{
 		fnDead,
+		fnAttr,
 		fnGattr,
 		fnSel,
 		fnSame,
 		fnLink,
+		fnCache,
+		fnObs,
 		fnBoot,
 		fnRun,
 		fnOnClick,

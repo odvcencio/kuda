@@ -527,7 +527,7 @@ pub fn format_nav_route(base: str, slug: str) -> str {
 	}
 	t.Logf("WebBundle: %s", bundle.Sizes.FormatSummary())
 
-	if bundle.Sizes.NavLoaderBytes >= 1536 || bundle.Sizes.NavLoaderGzip >= 800 {
+	if bundle.Sizes.NavLoaderBytes >= 2662 || bundle.Sizes.NavLoaderGzip >= 1331 {
 		t.Fatalf("nav_loader exceeded budget: raw=%d B gzip=%d B", bundle.Sizes.NavLoaderBytes, bundle.Sizes.NavLoaderGzip)
 	}
 	if !strings.Contains(string(bundle.IndexHTML), `data-kd-hash="`+bundle.IslandSHA256+`"`) {
@@ -599,8 +599,15 @@ const makeEl = (tag, text = "") => {
     addEventListener(k, fn) { if (!this.listeners.has(k)) this.listeners.set(k, []); this.listeners.get(k).push(fn); },
     removeEventListener(k, fn) { const a = this.listeners.get(k); if (a) this.listeners.set(k, a.filter(f => f !== fn)); },
     closest(sel) {
-      if (sel === "a[data-gosx-link]" && this.tagName === "A" && this.attrs.has("data-gosx-link")) return this;
-      if (sel === "[data-gosx-view-transition]" && this.attrs.has("data-gosx-view-transition")) return this;
+      const parts = sel.split(",").map(s => s.trim());
+      for (const p of parts) {
+        if ((p === "a[data-gosx-link]" && this.tagName === "A" && this.attrs.has("data-gosx-link")) ||
+            (p === "a[data-kd-link]" && this.tagName === "A" && this.attrs.has("data-kd-link")) ||
+            (p === "[data-gosx-view-transition]" && this.attrs.has("data-gosx-view-transition")) ||
+            (p === "[data-kd-view-transition]" && this.attrs.has("data-kd-view-transition"))) {
+          return this;
+        }
+      }
       return this.parentNode?.closest?.(sel) || null;
     },
   };

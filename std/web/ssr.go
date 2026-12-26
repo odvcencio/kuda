@@ -62,10 +62,15 @@ type PageSpec struct {
 	Slots          map[string]Node
 	NavLoaderURL   string // Emitted ONLY when Body.HasManagedNav() or explicit.
 	InlineNavJS    string // Optional inline < 1.5 KiB nav_loader.min.js.
+	NavLoaderSRI   string // Optional W3C SRI `sha384-...` integrity hash for NavLoaderURL.
 	HostBridgeURL  string // Emitted ONLY when Body.HasIslands() || Body.HasCanvas3D().
+	HostBridgeSRI  string // Optional W3C SRI `sha384-...` integrity hash for HostBridgeURL.
 	WasmURL        string
 	WasmAssetHash  string
-	ForceNoScripts bool // Guarantees zero <script> tags even when interactive nodes exist.
+	WasmSRI        string      // Optional W3C SRI `sha384-...` integrity hash for WasmURL.
+	Nonce          ScriptNonce // Optional CSP Level 3 nonce attached to inline <script>/<style>.
+	CSP            *CSPPolicy  // Optional CSP policy metadata (callers apply header via SecurityHeaders.Apply).
+	ForceNoScripts bool        // Guarantees zero <script> tags even when interactive nodes exist.
 }
 
 var voidElements = map[string]bool{
@@ -75,7 +80,7 @@ var voidElements = map[string]bool{
 }
 
 var urlAttrs = map[string]bool{
-	"href": true, "src": true, "action": true, "formaction": true,
+	"href": true, "xlink:href": true, "src": true, "action": true, "formaction": true,
 	"data-gosx-action": true, "data-kd-wasm": true, "poster": true,
 	"cite": true, "background": true,
 }
@@ -175,7 +180,11 @@ func RenderPage(w io.Writer, page PageSpec) error {
 		if err != nil {
 			return err
 		}
-		if _, err := fmt.Fprintf(w, "<style>%s</style>", css); err != nil {
+		nonceAttr := ""
+		if page.Nonce.val != "" {
+			nonceAttr = fmt.Sprintf(` nonce="%s"`, html.EscapeString(page.Nonce.val))
+		}
+		if _, err := fmt.Fprintf(w, "<style%s>%s</style>", nonceAttr, escapeInlineStyle(css)); err != nil {
 			return err
 		}
 	}
@@ -195,7 +204,11 @@ func RenderPage(w io.Writer, page PageSpec) error {
 		needBridge := body.HasIslands() || body.HasCanvas3D()
 		if needNav {
 			if page.InlineNavJS != "" {
-				if _, err := io.WriteString(w, "<script>"); err != nil {
+				nonceAttr := ""
+				if page.Nonce.val != "" {
+					nonceAttr = fmt.Sprintf(` nonce="%s"`, html.EscapeString(page.Nonce.val))
+				}
+				if _, err := fmt.Fprintf(w, "<script%s>", nonceAttr); err != nil {
 					return err
 				}
 				if _, err := io.WriteString(w, escapeInlineScript(page.InlineNavJS)); err != nil {
@@ -215,7 +228,15 @@ func RenderPage(w io.Writer, page PageSpec) error {
 						rtAttr = fmt.Sprintf(" data-gosx-runtime-url=\"%s\"", html.EscapeString(sb))
 					}
 				}
-				if _, err := fmt.Fprintf(w, "<script defer src=\"%s\"%s></script>", html.EscapeString(safe), rtAttr); err != nil {
+				sriAttr := ""
+				if page.NavLoaderSRI != "" {
+					sriAttr = fmt.Sprintf(` integrity="%s" crossorigin="anonymous"`, html.EscapeString(page.NavLoaderSRI))
+				}
+				nonceAttr := ""
+				if page.Nonce.val != "" {
+					nonceAttr = fmt.Sprintf(` nonce="%s"`, html.EscapeString(page.Nonce.val))
+				}
+				if _, err := fmt.Fprintf(w, "<script defer src=\"%s\"%s%s%s></script>", html.EscapeString(safe), rtAttr, sriAttr, nonceAttr); err != nil {
 					return err
 				}
 			}
@@ -229,13 +250,25 @@ func RenderPage(w io.Writer, page PageSpec) error {
 			if page.WasmAssetHash != "" {
 				hashAttr = fmt.Sprintf(" data-kd-wasm-hash=\"%s\"", html.EscapeString(page.WasmAssetHash))
 			}
+			wasmSRIAttr := ""
+			if page.WasmSRI != "" {
+				wasmSRIAttr = fmt.Sprintf(" data-kd-wasm-sri=\"%s\"", html.EscapeString(page.WasmSRI))
+			}
 			wasmAttr := ""
 			if page.WasmURL != "" {
 				if sw, ok2 := SafeURL(page.WasmURL); ok2 {
 					wasmAttr = fmt.Sprintf(" data-kd-wasm=\"%s\"", html.EscapeString(sw))
 				}
 			}
-			if _, err := fmt.Fprintf(w, "<script type=\"module\" src=\"%s\"%s%s></script>", html.EscapeString(safe), wasmAttr, hashAttr); err != nil {
+			sriAttr := ""
+			if page.HostBridgeSRI != "" {
+				sriAttr = fmt.Sprintf(` integrity="%s" crossorigin="anonymous"`, html.EscapeString(page.HostBridgeSRI))
+			}
+			nonceAttr := ""
+			if page.Nonce.val != "" {
+				nonceAttr = fmt.Sprintf(` nonce="%s"`, html.EscapeString(page.Nonce.val))
+			}
+			if _, err := fmt.Fprintf(w, "<script type=\"module\" src=\"%s\"%s%s%s%s%s></script>", html.EscapeString(safe), wasmAttr, hashAttr, wasmSRIAttr, sriAttr, nonceAttr); err != nil {
 				return err
 			}
 		}
@@ -312,6 +345,9 @@ func renderAttr(w io.Writer, attr Attr) error {
 	if strings.HasPrefix(name, "on") {
 		return fmt.Errorf("web: inline event handler attribute %q is disallowed; use declarative islands/actions", attr.Name)
 	}
+	if name == "srcdoc" {
+		return fmt.Errorf("web: srcdoc attribute is disallowed in typed SSR")
+	}
 	if attr.Bool {
 		if !attr.True {
 			return nil
@@ -332,7 +368,7 @@ func renderAttr(w io.Writer, attr Attr) error {
 }
 
 func isSafeTagName(s string) bool {
-	if s == "" || !((s[0] >= 'a' && s[0] <= 'z')) {
+	if s == "" || !(s[0] >= 'a' && s[0] <= 'z') {
 		return false
 	}
 	for i := 1; i < len(s); i++ {
@@ -381,12 +417,8 @@ func isSafeCSSValue(s string) bool {
 		return false
 	}
 	low := strings.ToLower(trimmed)
-	if strings.Contains(low, "javascript:") || strings.Contains(low, "expression(") || strings.Contains(low, "</style") {
+	if strings.Contains(low, "javascript:") || strings.Contains(low, "vbscript:") || strings.Contains(low, "expression(") || strings.Contains(low, "@import") || strings.Contains(low, "behavior:") || strings.Contains(low, "-moz-binding") || strings.Contains(low, "</style") || strings.Contains(low, "data:text/html") {
 		return false
 	}
 	return true
-}
-
-func escapeInlineScript(js string) string {
-	return strings.ReplaceAll(js, "</script", `<\/script`)
 }

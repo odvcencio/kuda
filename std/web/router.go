@@ -24,6 +24,7 @@ type Request struct {
 	Body    []byte
 	Params  map[string]string
 	Session string
+	Nonce   ScriptNonce
 }
 
 // NewMockRequest constructs an in-memory HTTP request for zero-socket testing.
@@ -122,7 +123,7 @@ func (s *SSEStream) Send(ev SSEEvent) error {
 			return err
 		}
 	}
-	for _, line := range strings.Split(ev.Data, "\n") {
+	for _, line := range strings.Split(strings.ReplaceAll(ev.Data, "\r", ""), "\n") {
 		if _, err := fmt.Fprintf(&s.resp.Body, "data: %s\n", line); err != nil {
 			return err
 		}
@@ -150,11 +151,13 @@ type routeEntry struct {
 // WebMCP manifests with deterministic route precedence and optional Plan 9
 // capability mounts (MockDOM, MockNav).
 type Router struct {
-	routes []routeEntry
-	caps   []ir.UsesRow
-	DOM    *MockDOM
-	Nav    *MockNav
-	CSRF   *CSRFManager
+	routes              []routeEntry
+	caps                []ir.UsesRow
+	DOM                 *MockDOM
+	Nav                 *MockNav
+	CSRF                *CSRFManager
+	autoSecurityHeaders bool
+	securityCustomizer  func(*SecurityHeaders)
 }
 
 // NewRouter constructs a Router wired with hermetic MockDOM and MockNav mounts.
@@ -235,6 +238,17 @@ func (r *Router) Dispatch(req *Request) *Response {
 	}
 	if req.Query == nil {
 		req.Query = make(url.Values)
+	}
+	if r.autoSecurityHeaders {
+		nonce, err := NewCSPNonce()
+		if err == nil {
+			req.Nonce = nonce
+			sec := DefaultSecurityHeaders(nonce)
+			if r.securityCustomizer != nil {
+				r.securityCustomizer(&sec)
+			}
+			sec.Apply(resp.Headers)
+		}
 	}
 	pathSegs := splitPattern(req.Path)
 	method := strings.ToUpper(req.Method)

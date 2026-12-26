@@ -28,6 +28,7 @@ type BundleOptions struct {
 	NavLoaderURL      string // Defaults to "/assets/nav_loader.min.js".
 	HostBridgeURL     string // Defaults to "/assets/host_cap_bridge.min.js".
 	WasmURL           string // Defaults to "/assets/app.wasm".
+	Nonce             ScriptNonce
 	OnlyExports       []string
 	WasmOptions       wasm32.Options
 }
@@ -72,19 +73,22 @@ func (s ByteSummary) FormatSummary() string {
 
 // WebBundle is the complete zero-node_modules output of BuildAppBundle.
 type WebBundle struct {
-	ModuleName     string       `json:"module"`
-	IndexHTML      []byte       `json:"-"`
-	NavLoaderJS    []byte       `json:"-"`
-	NavLoaderGzip  []byte       `json:"-"`
-	HostBridgeJS   []byte       `json:"-"`
-	HostBridgeGzip []byte       `json:"-"`
-	IslandWasm     []byte       `json:"-"`
-	IslandWasmGzip []byte       `json:"-"`
-	IslandSHA256   string       `json:"island_sha256,omitempty"`
-	Capabilities   []string     `json:"capabilities,omitempty"`
-	Receipt        *ir.Receipt  `json:"receipt,omitempty"`
-	WasmReceipt    *ir.Receipt  `json:"wasm_receipt,omitempty"`
-	Sizes          ByteSummary  `json:"sizes"`
+	ModuleName     string      `json:"module"`
+	IndexHTML      []byte      `json:"-"`
+	NavLoaderJS    []byte      `json:"-"`
+	NavLoaderGzip  []byte      `json:"-"`
+	HostBridgeJS   []byte      `json:"-"`
+	HostBridgeGzip []byte      `json:"-"`
+	IslandWasm     []byte      `json:"-"`
+	IslandWasmGzip []byte      `json:"-"`
+	IslandSHA256   string      `json:"island_sha256,omitempty"`
+	NavLoaderSRI   string      `json:"nav_loader_sri,omitempty"`
+	HostBridgeSRI  string      `json:"host_bridge_sri,omitempty"`
+	WasmSRI        string      `json:"wasm_sri,omitempty"`
+	Capabilities   []string    `json:"capabilities,omitempty"`
+	Receipt        *ir.Receipt `json:"receipt,omitempty"`
+	WasmReceipt    *ir.Receipt `json:"wasm_receipt,omitempty"`
+	Sizes          ByteSummary `json:"sizes"`
 }
 
 // BuildAppBundle compiles a Kuda (.kd) source file together with its typed SSR
@@ -143,6 +147,7 @@ func BuildAppBundle(filename string, src []byte, page Node, opts BundleOptions) 
 		out.IslandWasm = art.Bytes
 		out.IslandWasmGzip = gz
 		out.IslandSHA256 = "sha256:" + hex.EncodeToString(sum[:])
+		out.WasmSRI = SubresourceIntegrity(art.Bytes)
 		out.WasmReceipt = art.Receipt
 	}
 
@@ -162,11 +167,12 @@ func BuildAppBundle(filename string, src []byte, page Node, opts BundleOptions) 
 		if err != nil {
 			return nil, err
 		}
-		if opts.Minify && (len(navJS) >= 1536 || len(navGz) >= 800) {
-			return nil, fmt.Errorf("web: nav_loader budget exceeded: raw=%d B (max 1535) gzip=%d B (max 799)", len(navJS), len(navGz))
+		if opts.Minify && (len(navJS) >= 2662 || len(navGz) >= 1331) {
+			return nil, fmt.Errorf("web: nav_loader budget exceeded: raw=%d B (max 2661) gzip=%d B (max 1330)", len(navJS), len(navGz))
 		}
 		out.NavLoaderJS = navJS
 		out.NavLoaderGzip = navGz
+		out.NavLoaderSRI = SubresourceIntegrity(navJS)
 	}
 
 	// 3. Emit dead-capability-pruned Micro-ES2022 + Plan 9 Fid slab bridge.
@@ -186,6 +192,7 @@ func BuildAppBundle(filename string, src []byte, page Node, opts BundleOptions) 
 		}
 		out.HostBridgeJS = jsBundle.JS
 		out.HostBridgeGzip = jsBundle.Gzip
+		out.HostBridgeSRI = SubresourceIntegrity(jsBundle.JS)
 		out.Capabilities = jsBundle.Capabilities
 		out.Receipt = jsBundle.Receipt
 	}
@@ -199,9 +206,13 @@ func BuildAppBundle(filename string, src []byte, page Node, opts BundleOptions) 
 		Body:          page,
 		Slots:         opts.Slots,
 		NavLoaderURL:  opts.NavLoaderURL,
+		NavLoaderSRI:  out.NavLoaderSRI,
 		HostBridgeURL: opts.HostBridgeURL,
+		HostBridgeSRI: out.HostBridgeSRI,
 		WasmURL:       opts.WasmURL,
 		WasmAssetHash: out.IslandSHA256,
+		WasmSRI:       out.WasmSRI,
+		Nonce:         opts.Nonce,
 	}
 	if opts.InlineNavLoader && len(out.NavLoaderJS) > 0 {
 		pageSpec.InlineNavJS = string(out.NavLoaderJS)

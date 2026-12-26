@@ -155,8 +155,108 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 	w(`  const td = new TextDecoder("utf-8", { ignoreBOM: true });`)
 	w("  const fids = [null];")
 	w("  const kinds = [0];")
+	w("  const fidModes = [0];")
 	w("  const free = [];")
-	w("  let active = 0;")
+	w("  let active = 0, blockedSinks = 0, deniedCaps = 0;")
+	w("  const hasOwn = Object.prototype.hasOwnProperty;")
+	w(`  const MODE_ORD = new Map([["none",0],["stat",1],["ro",2],["wo",3],["rw",4],["ctl",5]]);`)
+	w("  const normMode = (m) => {")
+	w(`    if (typeof m === "string") return MODE_ORD.has(m.toLowerCase()) ? MODE_ORD.get(m.toLowerCase()) : 4;`)
+	w("    if (m === 0) return 2; if (m === 1) return 3; if (m === 2) return 4; if (m === 3) return 5;")
+	w("    return 4;")
+	w("  };")
+	w("  const modeSubsumes = (have, need) => need === 0 || have === need || have === 5 || (have === 4 && need <= 4) || ((have === 2 || have === 3) && need === 1);")
+	w("  const normPath = (p) => {")
+	w(`    if (typeof p !== "string" || p.length === 0 || p.includes("\\0") || p[0] !== "/") return "";`)
+	w(`    const parts = p.split("/").filter((s) => s.length > 0 && s !== ".");`)
+	w(`    for (const s of parts) if (s === "..") return "";`)
+	w(`    return "/" + parts.join("/");`)
+	w("  };")
+	w("  const pfxSubsumes = (parent, child) => parent === \"/\" || parent === child || child.startsWith(parent + \"/\");")
+	// Default allowedCaps strictly mirrors the module's declared Plan 9 uses / CapDecl rows.
+	var defaultCaps []string
+	if rawMod != nil {
+		seenCap := make(map[string]bool)
+		addDef := func(p string, m ir.CapMode) {
+			k := p + ":" + m.String()
+			if seenCap[k] {
+				return
+			}
+			seenCap[k] = true
+			defaultCaps = append(defaultCaps, fmt.Sprintf("[%s,%d]", strconv.Quote(p), int(m)))
+		}
+		for _, fn := range rawMod.Funcs {
+			for _, u := range fn.Uses {
+				if ir.CapPrefixSubsumes("/nav", u.Path) || ir.CapPrefixSubsumes("/dom", u.Path) || ir.CapPrefixSubsumes("/gpu", u.Path) {
+					addDef(u.Path, u.Mode)
+				}
+			}
+		}
+		for _, ex := range rawMod.Externs {
+			for _, u := range ex.Uses {
+				if ir.CapPrefixSubsumes("/nav", u.Path) || ir.CapPrefixSubsumes("/dom", u.Path) || ir.CapPrefixSubsumes("/gpu", u.Path) {
+					addDef(u.Path, u.Mode)
+				}
+			}
+		}
+		if len(defaultCaps) == 0 {
+			for _, c := range rawMod.Caps {
+				m := ir.CapRW
+				if ir.CapPrefixSubsumes("/nav", c.MountPath) {
+					m = ir.CapCtl
+				}
+				addDef(c.MountPath, m)
+			}
+		}
+	}
+	if len(defaultCaps) == 0 {
+		if hasDOM {
+			defaultCaps = append(defaultCaps, `["/dom",4]`)
+		}
+		if hasGPU {
+			defaultCaps = append(defaultCaps, `["/gpu",4]`)
+		}
+		if hasNav {
+			defaultCaps = append(defaultCaps, `["/nav",5]`)
+		}
+	}
+	fmt.Fprintf(&b, "  const DEFAULT_CAPS = [%s];\n", strings.Join(defaultCaps, ","))
+	w("  const capList = [];")
+	w("  const capSrc = hasOwn.call(cfg, \"allowedCaps\") && Array.isArray(cfg.allowedCaps) ? cfg.allowedCaps : DEFAULT_CAPS;")
+	w("  for (const entry of capSrc) {")
+	w("    const rawP = Array.isArray(entry) ? entry[0] : entry?.path;")
+	w("    const rawM = Array.isArray(entry) ? entry[1] : entry?.mode;")
+	w("    const np = normPath(rawP);")
+	w("    if (!np) continue;")
+	w("    const om = typeof rawM === \"number\" && Array.isArray(entry) ? rawM : normMode(rawM);")
+	w("    capList.push(Object.freeze({ path: np, mode: om }));")
+	w("  }")
+	w("  const checkCap = (rawPath, needMode) => {")
+	w("    const np = normPath(rawPath);")
+	w("    if (!np) { deniedCaps++; return false; }")
+	w("    let bestLen = -1, bestMode = 0;")
+	w("    for (const c of capList) {")
+	w("      if (pfxSubsumes(c.path, np) && (c.path.length > bestLen || (c.path.length === bestLen && c.mode > bestMode))) {")
+	w("        bestLen = c.path.length; bestMode = c.mode;")
+	w("      }")
+	w("    }")
+	w("    if (bestLen < 0 || !modeSubsumes(bestMode, needMode)) { deniedCaps++; return false; }")
+	w("    return true;")
+	w("  };")
+	w("  const safeURL = (raw) => {")
+	w(`    if (typeof raw !== "string") return false;`)
+	w(`    let probe = "";`)
+	w("    for (let i = 0; i < raw.length; i++) { const c = raw.charCodeAt(i); if (c > 32 && c !== 127) probe += raw[i]; }")
+	w("    if (!probe) return true;")
+	w(`    if (probe.startsWith("//") || probe.startsWith("\\\\")) return false;`)
+	w(`    if (probe[0] === "/" || probe.startsWith("./") || probe.startsWith("../") || probe[0] === "#" || probe[0] === "?") return true;`)
+	w(`    const col = probe.indexOf(":");`)
+	w("    if (col < 0) return true;")
+	w(`    const sl = probe.search(/[/?#]/);`)
+	w("    if (sl >= 0 && sl < col) return true;")
+	w(`    const sch = probe.slice(0, col).toLowerCase();`)
+	w(`    return sch === "http" || sch === "https" || sch === "mailto" || sch === "tel";`)
+	w("  };")
 	w("  let mem = cfg.memory || null, wasmExp = null, rawBuf = null, u8 = null, u32 = null, dv = null;")
 	fmt.Fprintf(&b, "  let sp = %d;\n", scratchBase)
 
@@ -173,40 +273,104 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 	w(`  const decStr = (ptr, len) => len === 0 ? "" : td.decode(new Uint8Array(rawBuf, ptr, len));`)
 
 	// 1-indexed Plan 9 Fid slab allocator & recycler (exact O(1) active tracking even with sparse SlotFids)
-	w("  const allocFid = (obj, kind) => {")
-	w("    if (free.length > 0) { const id = free.pop(); fids[id] = obj; kinds[id] = kind; active++; return id; }")
-	w("    fids.push(obj); kinds.push(kind); active++; return fids.length - 1;")
+	w("  const allocFid = (obj, kind, mode = 4) => {")
+	w("    if (free.length > 0) { const id = free.pop(); fids[id] = obj; kinds[id] = kind; fidModes[id] = mode; active++; return id; }")
+	w("    fids.push(obj); kinds.push(kind); fidModes.push(mode); active++; return fids.length - 1;")
 	w("  };")
-	w("  const putFid = (slot, obj, kind) => {")
-	w("    if (slot === 0) return allocFid(obj, kind);")
-	w("    while (fids.length < slot) { free.push(fids.length); fids.push(null); kinds.push(0); }")
-	w("    if (fids.length === slot) { fids.push(obj); kinds.push(kind); active++; return slot; }")
+	w("  const putFid = (slot, obj, kind, mode = 4) => {")
+	w("    if (slot === 0) return allocFid(obj, kind, mode);")
+	w("    while (fids.length < slot) { free.push(fids.length); fids.push(null); kinds.push(0); fidModes.push(0); }")
+	w("    if (fids.length === slot) { fids.push(obj); kinds.push(kind); fidModes.push(mode); active++; return slot; }")
 	w("    if (fids[slot] === null) { const fi = free.indexOf(slot); if (fi >= 0) free.splice(fi, 1); active++; }")
 	if hasDOM {
 		w("    else { dropListeners(slot); }")
 	}
-	w("    fids[slot] = obj; kinds[slot] = kind; return slot;")
+	w("    fids[slot] = obj; kinds[slot] = kind; fidModes[slot] = mode; return slot;")
 	w("  };")
 
 	if hasDOM {
 		w(`  const SVG_NS = "http://www.w3.org/2000/svg";`)
 		w(`  const BOOL_SET = new Set(["disabled","checked","selected","hidden","readonly","required","open","multiple","muted","autoplay","controls","inert"]);`)
-		w(`  const EVT_NAMES = ["","click","input","change","submit","keydown","pointerdown","pointermove","pointerup"];`)
+		w(`  const URL_ATTRS = new Set(["href","src","action","formaction","poster","xlink:href","data-gosx-action","cite","background"]);`)
+		w(`  const BLOCKED_TAGS = new Set(["script","iframe","object","embed","base","meta","link","applet","frame","frameset"]);`)
+		w(`  const BLOCKED_ATTRS = new Set(["srcdoc","xmlns","form"]);`)
+		w(`  const TAG_RE = /^[a-z][a-z0-9-]*$/;`)
+		w(`  const ATTR_RE = /^[a-z_:][a-z0-9_.:-]*$/;`)
+		w("  const safeTag = (t) => {")
+		w(`    const s = String(t || "").trim().toLowerCase();`)
+		w("    if (!s || !TAG_RE.test(s) || BLOCKED_TAGS.has(s)) { blockedSinks++; return null; }")
+		w("    return s;")
+		w("  };")
+		w("  const safeAttr = (k) => {")
+		w(`    const s = String(k || "").trim().toLowerCase();`)
+		w(`    if (!s || !ATTR_RE.test(s) || s.startsWith("on") || BLOCKED_ATTRS.has(s)) { blockedSinks++; return null; }`)
+		w("    return s;")
+		w("  };")
+		w(`  const EVT_NAMES = Object.freeze(["","click","input","change","submit","keydown","pointerdown","pointermove","pointerup"]);`)
 		w("  const listeners = [];")
-		w("  let savedFocus = null;")
+		w("  let savedFocus = null, savedMorph = null;")
+		w("  const persistKey = (el) => el?.getAttribute?.(\"data-kd-persist\") || el?.getAttribute?.(\"data-gosx-persist\") || \"\";")
+		w("  const captureMorph = (root) => {")
+		w("    const ae = doc && doc.activeElement ? doc.activeElement : null;")
+		w("    const win = cfg.win || globalThis;")
+		w("    const persisted = new Map();")
+		w("    if (root && root.querySelectorAll) {")
+		w("      for (const el of root.querySelectorAll(\"[data-kd-persist],[data-gosx-persist]\")) {")
+		w("        const pk = persistKey(el);")
+		w("        if (pk) persisted.set(pk, el);")
+		w("      }")
+		w("    }")
+		w("    return {")
+		w("      focusEl: ae,")
+		w("      focusId: ae?.id || \"\",")
+		w("      selStart: typeof ae?.selectionStart === \"number\" ? ae.selectionStart : null,")
+		w("      selEnd: typeof ae?.selectionEnd === \"number\" ? ae.selectionEnd : null,")
+		w("      selDir: ae?.selectionDirection || undefined,")
+		w("      scrollX: typeof win?.scrollX === \"number\" ? win.scrollX : 0,")
+		w("      scrollY: typeof win?.scrollY === \"number\" ? win.scrollY : 0,")
+		w("      persisted,")
+		w("    };")
+		w("  };")
+		w("  const restoreMorph = (st, root) => {")
+		w("    if (!st) return;")
+		w("    if (st.persisted && st.persisted.size > 0 && root && root.querySelectorAll) {")
+		w("      for (const slot of root.querySelectorAll(\"[data-kd-persist],[data-gosx-persist]\")) {")
+		w("        const pk = persistKey(slot), prev = pk ? st.persisted.get(pk) : null;")
+		w("        if (prev && prev !== slot && slot.parentNode?.replaceChild) slot.parentNode.replaceChild(prev, slot);")
+		w("      }")
+		w("    }")
+		w("    const tgt = (st.focusEl && st.focusEl.isConnected !== false) ? st.focusEl : (st.focusId && doc?.getElementById ? doc.getElementById(st.focusId) : null);")
+		w("    if (tgt && typeof tgt.focus === \"function\") {")
+		w("      try { tgt.focus({ preventScroll: true }); } catch { tgt.focus(); }")
+		w("      if (st.selStart !== null && st.selEnd !== null) {")
+		w("        try { tgt.setSelectionRange?.(st.selStart, st.selEnd, st.selDir); } catch {}")
+		w("      }")
+		w("    }")
+		w("    const win = cfg.win || globalThis;")
+		w("    if (typeof win?.scrollTo === \"function\") {")
+		w("      try { win.scrollTo({ top: st.scrollY, left: st.scrollX, behavior: \"instant\" }); } catch { win.scrollTo(st.scrollX, st.scrollY); }")
+		w("    }")
+		w("  };")
 		w("  const dropListeners = (fd) => {")
 		w("    const ls = listeners[fd];")
 		w("    if (ls) { for (const r of ls) r[0].removeEventListener(r[1], r[2], r[3]); listeners[fd] = null; }")
 		w("  };")
 		w("  const setDomAttr = (el, k, v) => {")
-		w(`    if (k === "value") { el.value = v; }`)
-		w(`    else if (BOOL_SET.has(k)) { el.setAttribute(k, ""); el[k === "readonly" ? "readOnly" : k] = true; }`)
-		w("    else { el.setAttribute(k, v); }")
+		w("    const name = safeAttr(k);")
+		w("    if (!name) return false;")
+		w(`    if (URL_ATTRS.has(name) && !safeURL(String(v))) { blockedSinks++; return false; }`)
+		w(`    if (name === "style" && /javascript:|expression\s*\(|@import|behavior\s*:/i.test(String(v))) { blockedSinks++; return false; }`)
+		w(`    if (name === "value") { el.value = v; return true; }`)
+		w(`    if (BOOL_SET.has(name)) { el.setAttribute(name, ""); el[name === "readonly" ? "readOnly" : name] = true; return true; }`)
+		w("    el.setAttribute(name, v); return true;")
 		w("  };")
 		w("  const remDomAttr = (el, k) => {")
-		w("    el.removeAttribute(k);")
-		w(`    if (k === "value") { el.value = ""; }`)
-		w(`    else if (BOOL_SET.has(k)) { el[k === "readonly" ? "readOnly" : k] = false; }`)
+		w("    const name = safeAttr(k);")
+		w("    if (!name) return false;")
+		w("    el.removeAttribute(name);")
+		w(`    if (name === "value") { el.value = ""; }`)
+		w(`    else if (BOOL_SET.has(name)) { el[name === "readonly" ? "readOnly" : name] = false; }`)
+		w("    return true;")
 		w("  };")
 
 		// Support GoSX 24-byte GSXM (0x4d585347, v1, ABIVersion=5) mailboxes directly in linear memory or Uint8Array!
@@ -237,7 +401,7 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 		w("      if (kind === 0 || kind === 9) target.textContent = text;")
 		w("      else if (kind === 1 || kind === 10) setDomAttr(target, attr, text);")
 		w("      else if (kind === 2 || kind === 11) remDomAttr(target, attr);")
-		w("      else if (kind === 3) { const el = tag === \"svg\" || target.namespaceURI === SVG_NS ? doc.createElementNS(SVG_NS, tag) : doc.createElement(tag); if (text) el.textContent = text; target.appendChild(el); }")
+		w("      else if (kind === 3) { const st = safeTag(tag); if (!st) continue; const el = st === \"svg\" || target.namespaceURI === SVG_NS ? doc.createElementNS(SVG_NS, st) : doc.createElement(st); if (text) el.textContent = text; target.appendChild(el); }")
 		w("      else if (kind === 4) target.appendChild(doc.createTextNode(text));")
 		w("      else if (kind === 5 && target.parentNode) target.parentNode.removeChild(target);")
 		w("      else if (kind === 8) target.value = text;")
@@ -251,7 +415,7 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 	if hasDOM {
 		w("    dropListeners(fd);")
 	}
-	w("    fids[fd] = null; kinds[fd] = 0; free.push(fd); active--; return 0;")
+	w("    fids[fd] = null; kinds[fd] = 0; fidModes[fd] = 0; free.push(fd); active--; return 0;")
 	w("  };")
 
 	if hasDOM {
@@ -259,16 +423,20 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 		w("    sync();")
 		w("    const spec = decStr(pathPtr, pathLen), base = parentFd > 0 ? fids[parentFd] : doc;")
 		w("    if (!base) return 0;")
+		w("    const capPath = spec[0] === \"/\" ? spec : \"/dom/\" + (spec[0] === \"#\" ? spec.slice(1) : spec);")
+		w("    const reqMode = flags === 0 ? 2 : 4;")
+		w("    if (!checkCap(capPath, reqMode)) return -13;")
 		w("    let el = null;")
 		w("    if (flags === 0) el = spec[0] === \"#\" && doc.getElementById ? doc.getElementById(spec.slice(1)) : base.querySelector?.(spec);")
-		w("    else if (flags === 2) el = doc.createElementNS(SVG_NS, spec);")
+		w("    else if (flags === 2) { const st = safeTag(spec); el = st ? doc.createElementNS(SVG_NS, st) : null; }")
 		w("    else if (flags === 3) el = doc.createTextNode(spec);")
-		w("    else el = doc.createElement(spec);")
-		w("    return el ? allocFid(el, 1) : 0;")
+		w("    else { const st = safeTag(spec); el = st ? doc.createElement(st) : null; }")
+		w("    return el ? allocFid(el, 1, reqMode) : 0;")
 		w("  };")
 
 		w("  const domWrite = (rootFd, streamPtr, streamLen) => {")
 		w("    sync();")
+		w("    if (rootFd > 0 && !modeSubsumes(fidModes[rootFd] || 0, 3)) { deniedCaps++; return -13; }")
 		w("    if (streamLen >= 24 && dv.getUint32(streamPtr, true) === 0x4d585347) return applyGsxmBytes(dv, u8, streamPtr, streamLen);")
 		w("    let wIdx = streamPtr >>> 2, wEnd = (streamPtr + streamLen) >>> 2, count = 0;")
 		w("    while (wIdx < wEnd) {")
@@ -277,9 +445,9 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 		w("        case 1: { const n = fids[u32[wIdx + 1]]; if (n) n.textContent = decStr(u32[wIdx + 2], w0 >>> 16); wIdx += 3; break; }")
 		w("        case 2: { const el = fids[u32[wIdx + 1]]; if (el) setDomAttr(el, decStr(u32[wIdx + 2], (w0 >>> 8) & 255), decStr(u32[wIdx + 3], w0 >>> 16)); wIdx += 4; break; }")
 		w("        case 3: { const el = fids[u32[wIdx + 1]]; if (el) remDomAttr(el, decStr(u32[wIdx + 2], (w0 >>> 8) & 255)); wIdx += 3; break; }")
-		w("        case 4: { const nk = (w0 >>> 8) & 255, lbl = decStr(u32[wIdx + 4], w0 >>> 16), par = fids[u32[wIdx + 1]], slot = u32[wIdx + 2], bef = u32[wIdx + 3]; const ch = nk === 3 ? doc.createTextNode(lbl) : (nk === 2 ? doc.createElementNS(SVG_NS, lbl) : doc.createElement(lbl)); putFid(slot, ch, 1); if (par) { if (bef > 0 && fids[bef]) par.insertBefore(ch, fids[bef]); else par.appendChild(ch); } wIdx += 5; break; }")
+		w("        case 4: { const nk = (w0 >>> 8) & 255, lbl = decStr(u32[wIdx + 4], w0 >>> 16), par = fids[u32[wIdx + 1]], slot = u32[wIdx + 2], bef = u32[wIdx + 3]; let ch = null; if (nk === 3) ch = doc.createTextNode(lbl); else { const st = safeTag(lbl); if (st) ch = nk === 2 ? doc.createElementNS(SVG_NS, st) : doc.createElement(st); } if (ch) { putFid(slot, ch, 1, 4); if (par) { if (bef > 0 && fids[bef]) par.insertBefore(ch, fids[bef]); else par.appendChild(ch); } } wIdx += 5; break; }")
 		w("        case 5: { const tid = u32[wIdx + 1], n = fids[tid]; if (n && n.parentNode) n.parentNode.removeChild(n); releaseFid(tid); wIdx += 2; break; }")
-		w("        case 6: { const evC = (w0 >>> 8) & 255, fl = w0 >>> 16, tid = u32[wIdx + 1], hid = u32[wIdx + 2], el = fids[tid], evN = EVT_NAMES[evC]; if (el && evN) { const cap = (fl & 2) !== 0, fn = (e) => { if ((fl & 1) !== 0 && e.preventDefault) e.preventDefault(); wasmExp?.on_dom_event?.(tid, evC, hid, e.clientX || 0, e.clientY || 0); }; el.addEventListener(evN, fn, cap); (listeners[tid] || (listeners[tid] = [])).push([el, evN, fn, cap]); } wIdx += 3; break; }")
+		w("        case 6: { const evC = (w0 >>> 8) & 255, fl = w0 >>> 16, tid = u32[wIdx + 1], hid = u32[wIdx + 2], el = fids[tid], evN = evC > 0 && evC < EVT_NAMES.length ? EVT_NAMES[evC] : \"\"; if (el && evN) { const cap = (fl & 2) !== 0, fn = (e) => { if ((fl & 1) !== 0 && e.preventDefault) e.preventDefault(); wasmExp?.on_dom_event?.(tid, evC, hid, e.clientX || 0, e.clientY || 0); }; el.addEventListener(evN, fn, cap); (listeners[tid] || (listeners[tid] = [])).push([el, evN, fn, cap]); } wIdx += 3; break; }")
 		w("        default: return -1;")
 		w("      }")
 		w("      count++;")
@@ -288,8 +456,9 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 		w("  };")
 
 		w("  const domCtl = (fd, cmd) => {")
-		w("    if (cmd === 1) { savedFocus = doc && doc.activeElement; return 0; }")
-		w("    if (cmd === 2) { savedFocus?.focus?.(); return 0; }")
+		w("    const root = fd > 0 ? fids[fd] : doc;")
+		w("    if (cmd === 1) { savedFocus = doc && doc.activeElement; savedMorph = captureMorph(root); return 0; }")
+		w("    if (cmd === 2) { if (savedMorph) { restoreMorph(savedMorph, root); savedMorph = null; } else savedFocus?.focus?.(); return 0; }")
 		w("    if (cmd === 4) { const n = fids[fd]; return n && n.childNodes ? n.childNodes.length : -1; }")
 		w("    return 0;")
 		w("  };")
@@ -344,12 +513,14 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 
 	if hasNav {
 		w("  const navHost = cfg.nav || globalThis.__gosx_nav || null;")
-		w("  const navOpen = (pPtr, pLen, fl) => { sync(); return allocFid({ path: decStr(pPtr, pLen), flags: fl }, 5); };")
+		w("  const navOpen = (pPtr, pLen, fl) => { sync(); const p = decStr(pPtr, pLen); const req = normMode(fl); if (!checkCap(p, req)) return -13; return allocFid({ path: p, flags: fl }, 5, req); };")
 		w("  const navCtl = (_fd, cmd, aPtr, aLen) => {")
 		w("    sync();")
 		w("    const url = decStr(aPtr, aLen), h = navHost || globalThis.__gosx_nav;")
+		w("    if (!checkCap(\"/nav\", cmd === 1 ? 2 : 5)) return -13;")
+		w("    if (!safeURL(url)) { blockedSinks++; return -13; }")
 		w("    if (!h) return -1;")
-		w("    if (cmd === 1) { if (h.prefetched) h.prefetched[url] = 1; return 0; }")
+		w("    if (cmd === 1) { if (h.prefetched) { if (h.prefetched instanceof Set) h.prefetched.add(url); else if (h.prefetched instanceof Map) h.prefetched.set(url, 1); else if (!hasOwn.call(Object.prototype, url)) h.prefetched[url] = 1; } return 0; }")
 		w("    if (cmd === 2 || cmd === 4) { h.go?.(null, (rt) => rt.navigate?.(url, null, cmd)); return 0; }")
 		w("    return -1;")
 		w("  };")
@@ -359,22 +530,27 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 	w("  const p9Open = (pathPtr, pathLen, mode = 0) => {")
 	w("    sync();")
 	w("    const p = decStr(pathPtr, pathLen);")
+	w("    const req = normMode(mode);")
+	w("    if (!checkCap(p, req)) return -13;")
 	if hasGPU {
-		w(`    if (p.startsWith("/gpu/buf/")) return allocFid(gpuBufs[+p.slice(9)], 3);`)
-		w(`    if (p === "/gpu" || p === "/gpu/cmd") return allocFid(gpuDev, 2);`)
+		w(`    if (p.startsWith("/gpu/buf/")) { const bi = +p.slice(9); return hasOwn.call(gpuBufs, bi) ? allocFid(gpuBufs[bi], 3, req) : -2; }`)
+		w(`    if (p === "/gpu" || p === "/gpu/cmd") return allocFid(gpuDev, 2, req);`)
 	}
 	if hasDOM {
-		w(`    if (p.startsWith("/dom/island/")) return allocFid({ islandPath: p }, 6);`)
-		w(`    if (p.startsWith("/dom/#")) return domOpen(0, pathPtr + 5, pathLen - 5, 0);`)
+		w(`    if (p.startsWith("/dom/island/")) return allocFid({ islandPath: p }, 6, req);`)
+		w(`    if (p.startsWith("/dom/#")) { const spec = p.slice(5); const el = doc?.getElementById?.(spec.slice(1)); return el ? allocFid(el, 1, req) : 0; }`)
+		w(`    if (p.startsWith("/dom/")) return allocFid({ domPath: p }, 6, req);`)
 	}
 	if hasNav {
-		w(`    if (p.startsWith("/nav") || p === "/dom/nav") return allocFid({ navPath: p, mode }, 5);`)
+		w(`    if (p.startsWith("/nav") || p === "/dom/nav") return allocFid({ navPath: p, mode: req }, 5, req);`)
 	}
 	w("    return -2;")
 	w("  };")
 
 	w("  const p9Write = (fid, ptr, len, off = 0) => {")
 	w("    sync();")
+	w("    if (fid <= 0 || fid >= fids.length || fids[fid] === null) return -9;")
+	w("    if (!modeSubsumes(fidModes[fid] || 0, 3)) { deniedCaps++; return -13; }")
 	w("    const k = kinds[fid];")
 	if hasGPU {
 		w("    if (k === 2 || k === 3) return gpuWrite(fid, ptr, len, off);")
@@ -396,15 +572,15 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 	w("  };")
 
 	w("  const imports = {")
-	w("    p9: { open: p9Open, write: p9Write, clunk: releaseFid, close: releaseFid },")
+	w("    p9: Object.freeze({ open: p9Open, write: p9Write, clunk: releaseFid, close: releaseFid }),")
 	if hasNav {
-		w("    p9_nav: { open: navOpen, ctl: navCtl, close: releaseFid },")
+		w("    p9_nav: Object.freeze({ open: navOpen, ctl: navCtl, close: releaseFid }),")
 	}
 	if hasDOM {
-		w("    p9_dom: { open: domOpen, write: domWrite, ctl: domCtl, close: releaseFid },")
+		w("    p9_dom: Object.freeze({ open: domOpen, write: domWrite, ctl: domCtl, close: releaseFid }),")
 	}
 	if hasGPU {
-		w("    p9_gpu: { open: gpuOpen, write: gpuWrite, ctl: gpuCtl, close: gpuClose },")
+		w("    p9_gpu: Object.freeze({ open: gpuOpen, write: gpuWrite, ctl: gpuCtl, close: gpuClose }),")
 	}
 
 	// Emit any custom ExternDecl modules from wasmMod (e.g. "env")
@@ -455,20 +631,21 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 	w("    return inst;")
 	w("  };")
 
-	w("  return {")
-	w("    imports,")
+	w("  return Object.freeze({")
+	w("    imports: Object.freeze(imports),")
 	w("    bindInstance,")
 	w("    viewSlice,")
 	w("    pushSlice,")
 	if hasDOM {
-		w("    mountNode: (node) => allocFid(node, 1),")
+		w("    mountNode: (node) => allocFid(node, 1, 4),")
 		w("    applyMailbox: (bytes) => { const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes); return applyGsxmBytes(new DataView(arr.buffer, arr.byteOffset, arr.byteLength), arr, 0, arr.byteLength); },")
+		w("    preserveMorph: (root, fn) => { const st = captureMorph(root); const r = fn(); restoreMorph(st, root); return r; },")
 	}
 	if hasGPU {
-		w("    mountGPU: (dev, bufs) => { gpuDev = dev; if (bufs) gpuBufs = bufs; return allocFid(dev, 2); },")
+		w("    mountGPU: (dev, bufs) => { gpuDev = dev; if (bufs) gpuBufs = bufs; return allocFid(dev, 2, 4); },")
 	}
-	w("    get: (fd) => fids[fd] || null,")
-	w("    stats: () => ({ slabSize: fids.length, freeCount: free.length, activeHandles: active }),")
+	w("    get: (fd) => (fd > 0 && fd < fids.length ? fids[fd] : null),")
+	w("    stats: () => Object.freeze({ slabSize: fids.length, freeCount: free.length, activeHandles: active, blockedSinks, deniedCaps }),")
 	w("    async instantiate(wasmBytes) {")
 	w("      const res = await WebAssembly.instantiate(wasmBytes, imports);")
 	w("      const inst = res.instance || res;")
@@ -505,8 +682,9 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 	}
 	w("      return api;")
 	w("    },")
-	w("  };")
+	w("  });")
 	w("}")
+	w("%sconst createHostBridge = createCapBridge;", expPrefix)
 
 	w("%sasync function instantiateWasm(wasmBytes, cfg = {}) {", expPrefix)
 	w("  const bridge = createCapBridge(cfg);")

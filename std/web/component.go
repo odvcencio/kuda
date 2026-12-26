@@ -117,11 +117,21 @@ func Slot(name string, fallback ...Node) Node {
 	}
 }
 
+// PersistSlot declares a persistent layout/streaming slot preserving its DOM
+// subtree across managed navigations and targeted by out-of-order Suspense SSR.
+func PersistSlot(name string, fallback ...Node) Node {
+	return El("div", []Attr{
+		A("data-kd-slot-target", name),
+		A("data-kd-persist", name),
+	}, fallback...)
+}
+
 // LinkOptions configures a managed navigation <a data-gosx-link> anchor.
 type LinkOptions struct {
-	Prefetch       string // "hover" (default), "focus", or "off"
+	Prefetch       string // "hover" (default), "viewport", "focus", "none", or "off"
 	ViewTransition bool
-	Native         bool // Opt out of managed SPA interception.
+	PersistKey     string // Optional `data-kd-persist` layout key.
+	Native         bool   // Opt out of managed SPA interception.
 	Class          string
 	ID             string
 	Attrs          []Attr
@@ -138,14 +148,23 @@ func Link(href string, opts LinkOptions, children ...Node) Node {
 	}
 	managed := !opts.Native
 	if managed {
-		attrs = append(attrs, A("data-gosx-link", ""))
-		if opts.Prefetch != "" {
-			attrs = append(attrs, A("data-gosx-prefetch", opts.Prefetch))
-		} else {
-			attrs = append(attrs, A("data-gosx-prefetch", "hover"))
+		prefetch := opts.Prefetch
+		if prefetch == "" {
+			prefetch = "hover"
 		}
+		attrs = append(attrs,
+			A("data-gosx-link", ""),
+			A("data-gosx-prefetch", prefetch),
+			A("data-kd-prefetch", prefetch),
+		)
 		if opts.ViewTransition {
-			attrs = append(attrs, A("data-gosx-view-transition", ""))
+			attrs = append(attrs,
+				A("data-gosx-view-transition", ""),
+				A("data-kd-view-transition", ""),
+			)
+		}
+		if opts.PersistKey != "" {
+			attrs = append(attrs, A("data-kd-persist", opts.PersistKey))
 		}
 	} else {
 		attrs = append(attrs, A("data-gosx-native", ""))
@@ -277,6 +296,91 @@ func Canvas3D(id string, opts Canvas3DOptions) Node {
 		Children: kids,
 		Canvas3D: spec,
 	}
+}
+
+// CanvasBoardProps configures a GoSX-compatible 2D/3D board or scene3d/Selena
+// shader viewport mount (`<canvas>`).
+type CanvasBoardProps struct {
+	ID         string
+	Width      int
+	Height     int
+	Backend    string // "webgpu" (default), "webgl2", or "canvas2d"
+	ShaderName string // Optional Selena / scene3d shader pipeline name.
+	SceneProps any    // Optional JSON-serializable initial board/scene state.
+	Class      string
+	Fallback   string
+	TabIndex   *int
+}
+
+// CanvasBoard constructs a typed `<canvas>` slot aligned with GoSX's CanvasBoard
+// contract and Kuda's `scene3d` / Selena shader pipeline.
+func CanvasBoard(props CanvasBoardProps) (Node, error) {
+	id := props.ID
+	if id == "" {
+		id = "kd-canvasboard"
+	}
+	w, h := props.Width, props.Height
+	if w <= 0 && h <= 0 {
+		w, h = 1280, 720
+	} else {
+		if w <= 0 {
+			w = 640
+		}
+		if h <= 0 {
+			h = 360
+		}
+	}
+	backend := props.Backend
+	if backend == "" {
+		backend = "webgpu"
+	}
+	surfaceKind := "canvas2d"
+	if backend == "webgpu" || backend == "webgl2" {
+		surfaceKind = "scene3d"
+	}
+	attrs := []Attr{
+		ID(id),
+		A("width", fmt.Sprintf("%d", w)),
+		A("height", fmt.Sprintf("%d", h)),
+		A("data-kd-canvas-board", "1"),
+		A("data-kd-surface-kind", surfaceKind),
+		A("data-kd-canvas3d", ""),
+		A("data-kd-backend", backend),
+	}
+	if props.ShaderName != "" {
+		attrs = append(attrs, A("data-kd-shader", props.ShaderName))
+	}
+	if props.SceneProps != nil {
+		raw, err := json.Marshal(props.SceneProps)
+		if err != nil {
+			return Node{}, fmt.Errorf("web: marshal CanvasBoard %q props: %w", id, err)
+		}
+		attrs = append(attrs, A("data-kd-scene-props", string(raw)))
+	}
+	if props.Class != "" {
+		attrs = append(attrs, Class(props.Class))
+	}
+	if props.TabIndex != nil {
+		attrs = append(attrs, A("tabindex", fmt.Sprintf("%d", *props.TabIndex)))
+	}
+	var kids []Node
+	if props.Fallback != "" {
+		kids = append(kids, Text(props.Fallback))
+	}
+	return Node{
+		Kind:     NodeCanvas3D,
+		Tag:      "canvas",
+		Attrs:    attrs,
+		Children: kids,
+		Canvas3D: &Canvas3DSpec{
+			ID:         id,
+			Width:      w,
+			Height:     h,
+			ShaderName: props.ShaderName,
+			Backend:    backend,
+			Fallback:   props.Fallback,
+		},
+	}, nil
 }
 
 // IslandOptions configures an interactive @island mount.
