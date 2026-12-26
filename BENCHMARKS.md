@@ -88,7 +88,7 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 | Supply-Chain Attestation | `kuda build --attest` / `verify-receipt` | SLSA v1.0 (`*.slsa.json`) + CycloneDX 1.5 (`*.cdx.json`) + `AuditELF`/`AuditWASM`/`AuditJS`/`AuditGoPkg`; 1-byte tamper rejected |
 | LSP 3.17 + Editors | `lsp/`, `editors/{vscode,neovim,zed}` | All 12 core LSP 3.17 capabilities + `acid/inspect`, `highlights.scm` semantic tokens, UTF-16 & cross-file rename; `5/5` `-race` PASS |
 | MCP Server | `mcp/`, `kuda mcp` | MCP `2025-03-26` zero-dep stdio (newline + `Content-Length`), `12` tools, `9` resources, `3` prompts |
-| Diagnostic Catalog | `frontend/diag_catalog.go`, `kuda explain-error` | **`48/48` (`100%`)** emitted `KDxxxx` codes documented (incl. `KD2601..KD2602` & `KD6000..KD6008`); all `GoodExample` snippets verified |
+| Diagnostic Catalog | `frontend/diag_catalog.go`, `kuda explain-error` | **`50/50` (`100%`)** emitted `KDxxxx` codes documented (incl. `KD2601..KD2602`, `KD3006..KD3007` & `KD6000..KD6008`); all `GoodExample` snippets verified |
 | Crash-Resistance Fuzzing | `frontend/`, `pkg/`, `dsl/arbiter/` (`3s` each) | **`473,555` total execs, `0` panics/crashes** (`2,659` frontend, `309,377` manifest, `161,519` Arbiter) |
 
 ---
@@ -132,7 +132,20 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 
 ---
 
-## 7. Reproduction
+## 7. Phases 10–12 Multi-Platform Builds, Concurrency Budgets & Full-Stack `.kdm`
+
+| Area | Artifact / Command | Verified Result |
+| :--- | :--- | :--- |
+| Native C23 4-Compiler Parity (`linux/amd64`) | `emit/c23/cross.go` (`examples/kdgrep`) | `ftlc` **`6,400 B`** (`14 ms`, `zero_alloc=true`), `zig cc` musl `866,896 B`, `clang 18` `17,416 B`, `gcc 13` `17,384 B` — **100% identical stdout & exit 0** |
+| Native 6-Platform Matrix + `AuditBinaryAuto` | `kuda build --platform=... --attest` | `15/15` `AuditBinaryAuto` `OK == true` (`dt_needed_count=0` Linux, `nx_compat=true & dynamic_base=true` Windows PE32+): `kdgrep` `linux/amd64` `6,400 B`, `linux/arm64` `897,000 B`, `darwin/arm64` `50,992 B`, `windows/amd64` `173,056 B` (`SHA256SUMS` + SLSA/SBOM in `1,049 ms`) |
+| Zero-C `portable-go` (9 Targets) | `emit/portable/` (`--cc=portable`) | `9/9` targets (`linux`/`darwin`/`windows` × `amd64`/`arm64`, `freebsd/amd64`, `plan9/amd64`, `wasip1/wasm`, `~86–192 ms`), byte-for-byte reproducible (`a334ec84...`) |
+| Phase 11 Concurrency & Budgets (`emit/c23`, `verify/`) | `examples/concurrent_pipeline.kd` | **`32,768 B` static ELF**, **`allocates: null`**, `deadlock_free=true`, `budgets ok=true peak_arena=16384B max_threads=4`, **`PIPELINE_OK counter=1000 cpus=20 mapped=31B written=31B rss=90112B cancelled=true`**; `alt` `timeout(15ms)` **`15.09 ms`**; disk cap `err=28` (`ENOSPC`) |
+| Phase 11 Cross-Backend Parity | `emit/portable/`, `emit/gopkg/` | `portable` `6/6` cross-compile + live exec; `gopkg` `atomic`/`cancel`/`timeout` `-race` + `AuditGoPkg` `OK=true, warnings=0` |
+| Multi-Route `.kdm` + CSRF `@action` + Hydrator | `examples/fullstack_kdm/`, `emit/js/kdm_hydrate.go` | `5` routes/components (`diags=0`), static `/` **`0` `<script>`** + `script-src 'none'`, CSRF `403` vs `200`/`303`, `/checkout` **`1,297 B`** `Checkout.wasm` (`states=21, lean_cst_valid=true`), `kdm_hydrate.min.js` **`1,391 B` raw / `897 B` gz** (`AuditJS` `0` findings, live Node clicks `innerHTMLCalls=0`) |
+
+---
+
+## 8. Reproduction
 
 ```bash
 make build

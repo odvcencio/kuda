@@ -7,10 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0] - 2026-12-26
 
-Phase 9 release completing Day-1 dogfood readiness: live `.kdm` dev/production server, real capability-gated OS/FS/IO/clock/rand runtime, expanded pure-Kuda `stdlib`, fixed-array-to-slice coercion, verified `web` project template, and the real `kdgrep` CLI written in pure Kuda.
+Phases 9–12 release completing Day-1 dogfood readiness, **two-tier multi-platform native builds**, **compile-time race-free concurrency & host resource budgets**, and **zero-`node_modules` full-stack multi-route `.kdm` web apps** with progressive CSRF server actions and a real-browser `< 900 B` gz island hydrator.
 
 ### Added
 
+- **Two-Tier Multi-Platform Builds & Multi-Arch Auditing (`emit/c23/cross.go`, `emit/portable/`, `attest/`, `cmd/kuda/`)**
+  - Portable C23 cross-compiler supporting `ftlc`, `zig cc`, `clang`, and `gcc` across `linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, and `windows/arm64` (`4`-compiler parity on `examples/kdgrep` with identical stdout; `hello_cell.kd` stays `1,280 B` `zero_alloc=true`).
+  - Zero-C `CGO_ENABLED=0` `emit/portable` builder covering **`9/9` targets** (incl. `freebsd/amd64`, `plan9/amd64`, `wasip1/wasm`, byte-for-byte reproducible).
+  - `attest.AuditMachO` (`debug/macho`), `attest.AuditPE` (`debug/pe` verifying DEP `NX_COMPAT` + ASLR `DYNAMIC_BASE`), `attest.AuditBinaryAuto`, and `BuildEvidence.{Platform,Toolchain}` in SLSA v1.0 & CycloneDX 1.5.
+  - CLI `kuda build --platform=... --cc=auto|ftlc|zig|clang|gcc|portable --attest` emitting `SHA256SUMS` + `.slsa.json`/`.cdx.json`; `kuda verify-receipt` auto-detects ELF64/Mach-O 64/PE32+/WASM32; `kuda doctor` probes `zig`, `clang`, and `gcc`.
+- **Concurrency, Atomics & Host Resource Budgets (`frontend/`, `check/`, `verify/concurrency.go`, `emit/{c23,portable,gopkg}/`, `examples/concurrent_pipeline.kd`)**
+  - Compile-time `par` data-race freedom (`KD3007`) and `@budget(arena, threads, disk_write)` enforcement (`KD3006`), expanding `frontend/diag_catalog.go` to **`50/50` (`100%`)**.
+  - Lock-free `atomic::{load,store,add,sub,cas,xchg}_i64` & `fence`, `cancel::{token,trigger,is_cancelled}`, `os::cpu_count()`, `alt` `timeout(dur)` (`15.09 ms` monotonic deadline), zero-copy `fs::mmap_ro`/`munmap`, `mem::rss_bytes()`, and fail-closed `disk::set_write_budget` / `bytes_written` returning `err=28` (`ENOSPC`) before touching disk.
+  - `verify.VerifyConcurrency` (exhaustive BFS deadlock-freedom + minimal interleaving witness + bounded channel occupancy) and `verify.VerifyResourceBudgets` (cycle-safe call-graph peak arena, max threads, disk-write cap, `mmap`/`fd` leak checks incl. `defer`), wired into `kuda verify`.
+  - `examples/concurrent_pipeline.kd` (`32,768 B` static ELF, `allocates: null`, `deadlock_free=true`, `budgets ok=true`).
+- **Zero-`node_modules` Full-Stack Multi-Route `.kdm` (`kdm/routes.go`, `emit/js/kdm_hydrate.go`, `devserver/routes.go`, `examples/fullstack_kdm/`)**
+  - File-based router (`layout.kdm` + `<Slot />` + `data-kd-persist`, `index.kdm`, `products/[id].kdm`, `404.kdm`), progressive `pub @action fn` + `<Form>` with CSRF hidden `_kd_csrf` + `_kd_sid` `HttpOnly; SameSite=Lax` cookie (`403` on missing/bad CSRF), and declarative `data-kd-island` / `data-kd-wasm` / `data-kd-on-*` attrs.
+  - Real-browser `emit/js.EmitKDMHydrator` (`kdm_hydrate.min.js`: **`1,391 B` raw / `897 B` gz**, zero `innerHTML`/`eval`, `AuditJS` `0` findings) wired into `devserver` via strict `'strict-dynamic'` `/assets/boot.js` ESM (static routes keep `0` `<script>` tags & `script-src 'none'`).
+  - `examples/fullstack_kdm/` complete gallery app with verified `Checkout` island (`1,297 B` `Checkout.wasm`, `states=21, lean_cst_valid=true`); `kuda check` now checks `.kdm`-only directories directly.
 - **Live `.kdm` Dev & Production HTTP/SSE Server (`devserver/`, `kuda dev`, `kuda serve`)**
   - Per-request 128-bit Nonce CSP Level 3, `nosniff`, `Referrer-Policy`, `COOP`, `COEP`, `Permissions-Policy`, `ETag` (`304`), `X-Kuda-SRI: sha384-...`, `/_kuda/proof.json`, `/webmcp.json`, and dev-only SSE `/_kuda/events` hot-reload with pure-Go polling watcher and zero goroutine leaks.
   - Fail-closed production verification (`DevMode=false`); dev-mode zero-XSS escaped diagnostic overlay (`HTTP 500`, `KD6008` trace) and `409 Conflict` refusing to serve unverified `.wasm`.

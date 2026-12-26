@@ -191,6 +191,8 @@ To build standalone real-world CLI tools (such as `examples/kdgrep/`) with **zer
 
 Verified in `emit/c23/os_io_test.go` (`17/17` `-race` PASS): **`11,712 B` static ELF**, `allocates: null`, `-O0 == -O3` (`61 B` stdout). `frontend/sema.go` also allows direct `Result` forwarding (`return fs::write_file(p, data);` inside `!usize`).
 
+For Phase 10–11 multi-platform builds (`ftlc`, `zig cc`, `clang`, `gcc`, plus 9-target zero-C `emit/portable/`), `par` data-race freedom (`KD3007`), `@budget` (`KD3006` + fail-closed `err=28` disk caps), lock-free `atomic::*`, `cancel::*`, `alt` `timeout(dur)`, zero-copy `fs::mmap_ro`, `os::cpu_count()`, `mem::rss_bytes()`, and deadlock/budget verification (`verify/concurrency.go`), see [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md) and `examples/concurrent_pipeline.kd`.
+
 ---
 
 ## 6. Scientific Computing, Autodiff, Legacy Porting & Self-Hosting (`std/sci`, `std/decimal`, `legacy`, `dsl/arbiter`, `selfhost`)
@@ -230,22 +232,22 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 | Command | Action |
 |---|---|
 | `kuda new <name> [--template=cli\|cell\|web\|sci\|scene3d]` / `kuda init` | Scaffolds `kuda.toml`, `src/main.kd`, and `.gitignore` (see [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md)) |
-| `kuda doctor [--json]` | Probes `go`, `ftlc`, `cells` (Landlock/Seccomp), Vulkan, `glslangValidator`, `spirv-val`, `naga`, `node`, `hypha`, and embedded `stdlib` |
+| `kuda doctor [--json]` | Probes `go`, `ftlc`, `zig`, `clang`, `gcc`, `cells` (Landlock/Seccomp), Vulkan, `glslangValidator`, `spirv-val`, `naga`, `node`, `hypha`, embedded `stdlib`, and available native cross-targets |
 | `kuda doc <file-or-dir> [--format=md\|json]` | Emits structured API documentation (doc comments, `pub fn`, `uses`, `@wire`, `@derive`, `cap`, `verify`) |
-| `kuda build [--target=c23\|gopkg\|wasm32\|js] [--attest] [-o out] <path>` | Compiles a `.kd` file or `kuda.toml` package, verifies `@assert_fact`, writes artifact + `.kdreceipt.json`; `--attest` adds deterministic SLSA v1.0 `.slsa.json` + CycloneDX 1.5 `.cdx.json` (see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
-| `kuda verify-receipt <artifact> <file.slsa.json> [--sbom <file.cdx.json>] [--json]` | Offline SHA-256 SLSA v1.0 provenance verification, optional CycloneDX 1.5 SBOM check, and target hardening audit (`ELF64`/`WASM`/`JS`) |
+| `kuda build [--target=c23\|gopkg\|wasm32\|js] [--platform=os/arch\|all] [--cc=auto\|ftlc\|zig\|clang\|gcc\|portable] [--attest] [-o out] <path>` | Compiles a `.kd` file or `kuda.toml` package (6 C23 platforms or 9 zero-C portable targets, emitting `SHA256SUMS`), verifies `@assert_fact`, writes artifact + `.kdreceipt.json`; `--attest` adds deterministic SLSA v1.0 `.slsa.json` + CycloneDX 1.5 `.cdx.json` (see [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md), [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda verify-receipt <artifact> <file.slsa.json> [--sbom <file.cdx.json>] [--json]` | Offline SHA-256 SLSA v1.0 provenance verification, optional CycloneDX 1.5 SBOM check, and auto-detected hardening audit (`AuditBinaryAuto`: `ELF64`, `Mach-O 64`, `PE32+`, `WASM32`, or `JS`) |
 | `kuda run <path>` | Compiles native static ELF via `ftlc -O3` and executes immediately |
 | `kuda cell-run <file.kd>` | Compiles static ELF and executes inside hardened Tier-1 `cells` namespace/Landlock/Seccomp sandbox |
 | `kuda check <dir>` / `kuda test <dir>` | Sub-millisecond `gotreesitter/overlay` Merkle incremental check & reverse-DAG affected-test runner |
 | `kuda web-build <file.kd\|file.kdm> [--verify] [-o distDir]` | Emits zero-`node_modules`, zero-TinyGo hybrid web+3D bundle (`.kd`) or zero-VDOM `.kdm` bundle (`0 B` client JS on static pages, `< 2 KiB` `@island` `.wasm`, Nonce CSP, `sha384-` SRI; `--verify` seals `.kdmproof.json`; see [`WEB_AND_GFX3D.md`](WEB_AND_GFX3D.md), [`KUDA_MARKUP.md`](KUDA_MARKUP.md)) |
 | `kuda dev\|serve <file.kdm\|dir> [--addr host:port] [--no-verify]` | Live `.kdm` HTTP/SSE server (`devserver/`) with per-request Nonce CSP L3, `/_kuda/proof.json`, `/webmcp.json`, hot reload (`dev`), and fail-closed `409 Conflict` / `KD6008` overlay (see [`KUDA_MARKUP.md`](KUDA_MARKUP.md)) |
 | `kuda scene-render [--backend=auto\|vulkan\|browser\|mock] [-o frame.ppm]` | Renders standalone `scene3d` (`0` `std/web` dependency) directly on native GPU (Vulkan 1.3 SPIR-V / Metal MSL, `CGO_ENABLED=0`, zero WebView) or emits its browser WebGPU/WebGL2 bundle |
-| `kuda verify [--emit-tla <dir>] [--emit-lean <dir>] <file.kd\|file.kdm>` | Runs Tier 1 static contracts + `rfork` attenuation + Tier 2 `memfs`/`simclock` model checker (`.kd`), or `.kdm` reactive DAG (`KD6007`) + BFS safety + Tarjan-SCC `FairnessWeak` liveness (`KD6008`) + TLA+/Lean 4 export + `.kdmproof.json` (see [`VERIFICATION.md`](VERIFICATION.md), [`KUDA_MARKUP.md`](KUDA_MARKUP.md)) |
+| `kuda verify [--emit-tla <dir>] [--emit-lean <dir>] <file.kd\|file.kdm>` | Runs Tier 1 static contracts + `rfork` attenuation + `VerifyConcurrency` deadlock + `VerifyResourceBudgets` + Tier 2 `memfs`/`simclock` model checker (`.kd`), or `.kdm` reactive DAG (`KD6007`) + BFS safety + Tarjan-SCC `FairnessWeak` liveness (`KD6008`) + TLA+/Lean 4 export + `.kdmproof.json` (see [`VERIFICATION.md`](VERIFICATION.md), [`KUDA_MARKUP.md`](KUDA_MARKUP.md), [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md)) |
 | `kuda arb <compile\|verify\|eval> <file.arb>` | Compiles `.arb` policies to native/gopkg/wasm32 or proves TLA+ quiescence & Lean 4 contradiction-freedom (see [`ARBITER_DSL.md`](ARBITER_DSL.md)) |
 | `kuda bootstrap [--json] [--keep-dir <dir>]` | Runs Stage 0->1->2->3 self-hosting cryptographic fixed-point check + novel `.kd` compile (see [`SELF_HOSTING.md`](SELF_HOSTING.md)) |
 | `kuda port cobol\|fortran <src>` | Generates idiomatic `.kd`, `.port-receipt.json` hazard map + Lean 4 conservation proofs, and differential oracle |
 | `kuda fmt <file.kd\|file.kdm>` / `kuda explain <file.kd>` | Zero-knob canonical formatter; transparent `@derive`, `@wire` byte-offset, and sandbox-policy expansion |
-| `kuda explain-error <KDxxxx>` (`--all`, `--json`) | Prints machine-readable `KDxxxx` diagnostic docs, valid good/bad examples, and remediation (**`48/48`** emitted codes incl. `KD6000`–`KD6008`; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda explain-error <KDxxxx>` (`--all`, `--json`) | Prints machine-readable `KDxxxx` diagnostic docs, valid good/bad examples, and remediation (**`50/50`** emitted codes incl. `KD3006`, `KD3007`, and `KD6000`–`KD6008`; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda lsp` / `kuda acid <file.kd:line>` | Blob-driven LSP 3.17 server (`.kd` + `.kdm` live `KD6007`/`KD6008` proof squiggles & hover, `editors/{vscode,neovim,zed}`) + `< 50 µs` Plan 9 `/acid` structural & capability query |
 | `kuda mcp [--workspace <dir>]` | Zero-dep MCP `2025-03-26` JSON-RPC 2.0 stdio server (newline & `Content-Length`, **15 tools** incl. `kuda_kdm_verify`, **9 resources**, **4 prompts**; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda emit-c23-parser [-o dir]` | Emits standalone zero-alloc C23 batch CST parser from `kuda.bin` tables + runs parity check |

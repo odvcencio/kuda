@@ -141,6 +141,9 @@ kuda verify-receipt <artifact> <file.slsa.json> [--sbom <file.cdx.json>] [--json
 | Function | Enforced Invariants |
 |---|---|
 | `AuditELF(elfBytes)` | Parses real `debug/elf` headers: `ELFCLASS64`, valid machine (`EM_X86_64`/`EM_AARCH64`), zero `DT_NEEDED` dynamic libraries on static builds, zero unexpected `PT_INTERP`, non-executable `PT_GNU_STACK` (W^X clean) |
+| `AuditMachO(bin)` | Parses `debug/macho`: `Magic64`, `CpuArm64`/`CpuAmd64`, `TypeExec`; flags non-system dylibs outside `/usr/lib/` and `/System/Library/` |
+| `AuditPE(bin)` | Parses `debug/pe`: PE32+ `OptionalHeader64`, `AMD64`/`ARM64`, and enforces `NX_COMPAT` (`0x0100`) + `DYNAMIC_BASE` (`0x0040`) |
+| `AuditBinaryAuto(bin)` | Sniffs magic (`\x7fELF`, Mach-O 64, `MZ`, `\x00asm`) and dispatches automatically (`kuda verify-receipt` default; `8/8` `-race` PASS in `attest/`, `15/15` cross-platform binaries PASS in `emit/c23`) |
 | `AuditWASM(wasmBytes, allowedImports)` | Full binary section walker: `\x00asm\x01\x00\x00\x00` magic, exact section bounds (no truncation or trailing bytes), imports strictly within `allowedImports` (empty for freestanding), bounded linear memory |
 | `AuditJS(jsSrc)` | Verifies zero `eval(`, zero `new Function`, zero `innerHTML =`, zero `document.write`, zero `window.` or `globalThis.` mutations (CSP-safe strict ESM) |
 | `AuditGoPkg(files)` | Parses generated `.go` files via `go/parser`, forbids `import "C"` (`CGO_ENABLED=0`), checks `NOSPLIT` and `VZEROUPPER` (`c5 f8 77` before `c3`) on `.s` kernels, and audits exported GoDoc comments (`gopkg-godoc` warning when incomplete) |
@@ -180,8 +183,10 @@ Exported API in `package frontend`:
 
 `frontend/diag_catalog_test.go` enforces two permanent invariants:
 
-1. **100% emitted-code coverage**: Dynamically scans `frontend/`, `pkg/`, `check/`, `emit/`, and `kdm/` non-test `.go` files for `"KD[0-9]{4}"` literals and asserts every code is documented (**`48 / 48`** covered — `100%`: `KD1000..KD1003`, `KD2001..KD2006`, `KD2010`, `KD2015`, `KD2020`, `KD2030`, `KD2040`, `KD2101`, `KD2201..KD2203`, `KD2301..KD2302`, `KD2501..KD2504`, `KD2601..KD2602`, `KD3001..KD3005`, `KD4200..KD4202`, `KD5001..KD5003`, `KD6000..KD6008`, `KD9000`).
-2. **Valid remediations**: Every `.kd` `GoodExample` parses cleanly with `0` CST errors and `0` missing tokens under `grammar/kuda.bin`, and every `KD6xxx` `.kdm` `GoodExample` passes `kdm.Parse` + `kdm.Check` (+ `kdm.VerifyProgram` `Verified=true` on `KD6007`/`KD6008`) with `0` errors and `0` warnings (**`48 / 48`** PASS).
+1. **100% emitted-code coverage**: Dynamically scans `frontend/`, `pkg/`, `check/`, `emit/`, and `kdm/` non-test `.go` files for `"KD[0-9]{4}"` literals and asserts every code is documented (**`50 / 50`** covered — `100%`: `KD1000..KD1003`, `KD2001..KD2006`, `KD2010`, `KD2015`, `KD2020`, `KD2030`, `KD2040`, `KD2101`, `KD2201..KD2203`, `KD2301..KD2302`, `KD2501..KD2504`, `KD2601..KD2602`, `KD3001..KD3007`, `KD4200..KD4202`, `KD5001..KD5003`, `KD6000..KD6008`, `KD9000`).
+2. **Valid remediations**: Every `.kd` `GoodExample` parses cleanly with `0` CST errors and `0` missing tokens under `grammar/kuda.bin`, and every `KD6xxx` `.kdm` `GoodExample` passes `kdm.Parse` + `kdm.Check` (+ `kdm.VerifyProgram` `Verified=true` on `KD6007`/`KD6008`) with `0` errors and `0` warnings (**`50 / 50`** PASS).
+
+Also note: `BuildEvidence.{Platform, Toolchain}` records target platform/compiler properties in SLSA v1.0 and CycloneDX 1.5 outputs (`kuda doctor` probes `ftlc`, `zig`, `clang`, `gcc`), and `examples/fullstack_kdm/` + `examples/concurrent_pipeline.kd` showcase full-stack `.kdm` and concurrency/budget verification end-to-end. See [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md).
 
 ---
 

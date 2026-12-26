@@ -251,7 +251,45 @@ package shop;
 
 ---
 
-## 5. Live Server (`kuda dev` / `kuda serve`, `devserver/`)
+## 5. Multi-Route Sites, `@action` Forms & Real-Browser Hydration (`kdm/routes.go`, `emit/js/kdm_hydrate.go`)
+
+### 5.1 Zero-Config File-Based Routing (`kdm/routes.go`)
+
+`kdm.LoadRoutesDir(dir)` turns a directory of `.kdm` files into a full-stack site (see `examples/fullstack_kdm/`) with zero bundler config and zero `node_modules`:
+
+| File | Route | Behavior |
+|---|---|---|
+| `layout.kdm` | Wraps child routes | Projects route content via `<Slot />`, preserving `data-kd-persist` islands |
+| `index.kdm` | `/` | Pure static routes emit **`0 B` client JS/WASM** and `script-src 'none'` |
+| `about.kdm` | `/about` | Static page with instant hover/viewport prefetch |
+| `products/[id].kdm` | `/products/:id` | Injects URL param into `Props["id"]` (auto-escaped against XSS) |
+| `404.kdm` | Unmatched paths | Custom `HTTP 404` page |
+
+Exported API: `LoadRoutesDir(dir)`, `(*RouteTree).Match(urlPath)`, `(*RouteTree).VerifyAll(opts...)` (runs formal verification across every route island), and `(*RouteTree).RenderRoute(w, urlPath, opts)`.
+
+### 5.2 Progressive `@action` & `<Form>` with Built-In CSRF
+
+Top-level `pub @action fn create_order(item: str) uses /fs/orders:wo { ... }` declarations pass `KD6006` Plan 9 capability checks (including `fs::*` mode checking) and `FormatKDM`. `<Form action={create_order} method="post">` renders standard zero-JS-required HTML:
+
+```html
+<form method="post" action="/_kuda/action/create_order" data-kd-action="create_order">
+  <input type="hidden" name="_kd_csrf" value="...">
+</form>
+```
+
+### 5.3 Real-Browser `.kdm` Island Hydrator (`emit/js/kdm_hydrate.go`)
+
+`@island` root elements emit `data-kd-island="<Name>" data-kd-wasm="/assets/<Name>.wasm"` alongside declarative `data-kd-on-{click,input,submit}="<handler>"` attributes (zero inline `onclick=`). `emit/js.EmitKDMHydrator()` emits a CSP Level 3 ES module (`kdm_hydrate.min.js`: **`1,391 B` raw / `897 B` gzip**, **`attest.AuditJS` `0` findings**, zero `innerHTML`, zero `eval`, `WeakSet` idempotency, prototype-pollution immune) that:
+
+1. Same-origin validates `data-kd-wasm` and scopes `createBridge` strictly to `/dom/<name>:rw`.
+2. Instantiates freestanding `.wasm` via `WebAssembly.instantiateStreaming` (`arrayBuffer` fallback) and invokes `exports.init(...)`.
+3. Attaches real `addEventListener` bindings calling `exports[handler]()` directly (`preventDefault` on `submit`); each call writes a 24-byte `GSXM` frame updating live DOM `textContent` directly (live Node `Checkout.wasm` click chain `add_item -> submit -> on_ok`: `items=2`, `total=3000`, `step=0->1->2`, `locked=true->false`, `innerHTMLCalls=0`, `activeHandles=0`).
+
+Verified in `kdm/routes_test.go` (`routes=4 actions=1 assets=1 checkout_states=21 checkout_wasm=1277 B`, `KD6006` missing-cap rejected) and `emit/js/kdm_hydrate_test.go` (`10/10` `-race` PASS `1.777s`).
+
+---
+
+## 6. Live Server (`kuda dev` / `kuda serve`, `devserver/`)
 
 `devserver/` (`New`, `Handler`, `ListenAndServe`, `Addr`, `Snapshot`, `Rebuild`, zero external dependencies) serves `.kdm` entries or `kuda.toml` web projects directly with pure-Go polling hot reload (zero OS watcher dependencies, zero goroutine leaks under `-race`):
 
@@ -272,7 +310,7 @@ In dev mode, saving a `.kdm` file with a broken `@invariant` or `KD6001`–`KD60
 
 ---
 
-## 6. CLI, Go API & Ecosystem Integration
+## 7. CLI, Go API & Ecosystem Integration
 
 ```sh
 kuda verify <file.kdm>              # Run DAG + BFS safety + Tarjan-SCC liveness + TLA+/Lean 4 proof check

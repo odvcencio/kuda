@@ -4,7 +4,8 @@ Kuda is a Plan 9-flavoured, zero-GC systems, web, 3D, scientific, and formal-ver
 
 | Target | Package | Output |
 | --- | --- | --- |
-| `c23` | `emit/c23` | Warning-free GNU23 C compiled by `ftlc -O3 --facts` into tiny static ELFs (`1,280 B` `hello_cell.kd`), with opt-in zero-alloc Alef concurrency (`par`, `chan<T>`, `alt` over `<pthread.h>` + `<stdatomic.h>`) and Tier-1 `cells` sandboxing (`cellrun/`). |
+| `c23` | `emit/c23` | Portable GNU23 C across **`ftlc`, `zig cc`, `clang`, `gcc`** (`6` native targets: `linux`/`darwin`/`windows` × `amd64`/`arm64`), tiny static ELFs (`1,280 B` `hello_cell.kd`), opt-in zero-alloc Alef concurrency + lock-free atomics/cancel/deadline `alt`/`mmap_ro`/disk budget, and Tier-1 `cells` sandboxing (`cellrun/`). |
+| `portable` | `emit/portable` | Zero-C `CGO_ENABLED=0` cross-platform builder (**`9/9` targets**: Linux, macOS, Windows, `freebsd/amd64`, `plan9/amd64`, `wasip1/wasm`, `~100 ms` each, byte-for-byte reproducible). |
 | `gopkg` | `emit/gopkg` | `CGO_ENABLED=0` dual-mode Go package: `NOSPLIT` Plan 9 `.s` wrapping `ftlc -O3` AVX2 code for pure leaves + pure-Go MIR twin (including native goroutine/`sync.WaitGroup`/`select` Alef concurrency) for `-race` and universal cross-builds. |
 | `wasm32` | `emit/wasm32` | Freestanding `wasm32` + `simd128` module with no WASI, TinyGo, or libc (`1,089 B` island, `1,212 B`–`2,261 B` Arbiter policies). |
 | `js` | `emit/js` | Micro-ES2022 Plan 9 `Fid` capability bridge (`/nav`, `/dom`, `/gpu`) with runtime sink guards, prototype-pollution immunity & enforced Plan 9 capability attenuation; same-origin prefetch + view-transition `nav_loader.min.js` (`2,034 B` raw / `1,093 B` gz); tree-shaken async Alef concurrency. |
@@ -12,15 +13,17 @@ Kuda is a Plan 9-flavoured, zero-GC systems, web, 3D, scientific, and formal-ver
 ## Core Pillars
 
 - **Language Primitives, OS/IO & Packages (`frontend/`, `emit/c23`, `pkg/`, `stdlib/`)**: Built-in `@grad` reverse-mode autodiff, `@requires`/`@ensures` design-by-contract, `cap` typed schema openers, compile-time `const`/unit folding, dimensional units + `money_mul_bps`, `?T` optionals, enum `match` payload destructuring, `vec4f`/`vec4i` SIMD operators, `str::*`/`arena::*`, capability-gated `os::argc`/`argv`/`env`/`exit`, `fs::exists`/`read_file`/`write_file`, `io::read_stdin`, `clock::mono_ns`/`wall_ns`, `rand::u64`, zero-copy `str::slice`/`split_line`/`from_bytes`, multi-arg `{}` `println`, fixed-array -> slice coercion, parametric generics, `@derive(Eq, Wire, Debug, Json)`, `kuda.toml` + `.kuda/cache/`, and 7 expanded pure-Kuda stdlib modules (`core` 20 fns, `decimal` 19, `plan9`, `scene3d`, `sci` 24, `web`, `wire` 17 incl. IEEE `crc32_ieee` & `uvarint`).
-- **Kuda Markup (`.kdm`, `kdm/`)**: Sleek, zero-VDOM, compile-time-safe successor to JSX/TSX with `<Slot />`, `<Link prefetch transition>`, `<CanvasBoard />`, `@if`/`@for key`/`@match`, typed `@click`/`@input`/`@submit`, hash-scoped `@layer` `<style>`, compile-time OWASP/A11y checks (`KD6000`–`KD6006`), `0 B` client JS/WASM on static pages (`4.839 ns/op`), and `866–1,277 B` freestanding WASM32 `@island` components — **mathematically verifiable** via `@invariant`, `@eventually`, `@fair`, and `@requires`/`@ensures(old(...))` (reactive DAG `KD6007`, exhaustive BFS safety `KD6008`, Tarjan-SCC liveness, TLC-ready TLA+, CST-validated Lean 4, and `.kdmproof.json` bound to `sha384-` WASM SRI).
+- **Kuda Markup (`.kdm`, `kdm/`, `devserver/`)**: Sleek, zero-VDOM, compile-time-safe successor to JSX/TSX with file-based multi-route sites (`layout.kdm`, `index.kdm`, `products/[id].kdm`, `404.kdm`), progressive CSRF `@action` + `<Form>`, `<Slot />`, `<Link prefetch transition>`, `<CanvasBoard />`, `@if`/`@for key`/`@match`, typed `@click`/`@input`/`@submit`, hash-scoped `@layer` `<style>`, compile-time OWASP/A11y checks (`KD6000`–`KD6008`), `0 B` client JS/WASM on static pages (`4.839 ns/op`), and `866–1,297 B` freestanding WASM32 `@island` components hydrated by `kdm_hydrate.min.js` (`1,391 B` raw / `897 B` gz, zero `innerHTML`, `AuditJS` `0` findings) — **mathematically verifiable** via `@invariant`, `@eventually`, `@fair`, and `@requires`/`@ensures(old(...))` (reactive DAG `KD6007`, exhaustive BFS safety `KD6008`, Tarjan-SCC liveness, TLC-ready TLA+, CST-validated Lean 4, and `.kdmproof.json` bound to `sha384-` WASM SRI).
+- **Concurrency, Atomics & Host Resource Budgets (`frontend/`, `verify/`, `emit/{c23,portable,gopkg}`)**: Compile-time `par` data-race freedom (`KD3007`), `@budget(arena, threads, disk_write)` (`KD3006` + fail-closed `err=28` `ENOSPC` disk-write cap), hardware lock-free `atomic::*`, `cancel::token()`, `alt` `timeout(dur)` (`15.09 ms`), zero-copy `fs::mmap_ro`/`munmap`, `os::cpu_count()`, `mem::rss_bytes()`, and static deadlock-freedom + call-graph peak arena/thread/leak verification (`verify/concurrency.go`).
+- **Multi-Platform Builds & Multi-Arch Auditing (`emit/c23/cross.go`, `emit/portable/`, `attest/`)**: Two-tier builds — native C23 (`--platform=all`, 6 targets via `ftlc`/`zig cc`/`clang`/`gcc`) and zero-C `portable-go` (`--cc=portable`, 9 targets incl. `freebsd/amd64`, `plan9/amd64`, `wasip1/wasm`) — emitting `SHA256SUMS` + SLSA v1.0 / CycloneDX 1.5 verified by `AuditBinaryAuto` (ELF64, Mach-O 64, PE32+ DEP/ASLR, WASM32).
 - **Self-Hosting (`selfhost/`)**: `4,214`-LOC Kuda compiler written in Kuda (`selfhost/compiler.kd`) natively compiling `defer`, `arena`, units/`const` folding, and `@requires` guards while achieving a cryptographic Stage-2 == Stage-3 fixed point (`stage2.c == stage3.c` `253,095 B`, `stage2 == stage3` `116,224 B` static ELF, `75/75` zero-alloc functions).
 - **Standalone 3D Engine (`scene3d/`)**: Retained 3D scene engine with **zero `std/web` dependency** — renders directly on **native GPU** (`CGO_ENABLED=0` Vulkan 1.3 SPIR-V on Linux with zero browser/WebView, Apple Metal MSL on macOS) **and in the browser** (WebGPU WGSL / WebGL2 GLSL 300 es + Elio gather over freestanding `wasm32+simd128` Plan 9 `/gpu` streams).
 - **Web, GPU HAL & Scientific/ML (`std/web`, `std/gfx3d`, `std/sci`)**: Zero-`node_modules` XSS-safe SSR + Signals + `@island` + `/webmcp.json`; Selena/Elio `std140`/`std430`/Metal shaders, 6-rule WebGL2 Gather, and `FrameGraph` buffer aliasing; zero-GC `ViewND` tensors, AVX2 `SGEMM`/`DGEMM`/`Q8_0`/FFT/Cholesky/`Philox4x32`, compile-time **`@grad` MIR reverse-mode autodiff** (`0` allocs, `< 1e-7` vs FD across `ftlc` and `wasm32`), and unified `/gpu` ML compute.
 - **Arbiter-over-Kuda DSL (`dsl/arbiter/`)**: Compiles real `.arb` governance policies directly to Kuda `ir.Module` (`3.37 ns/op` `gopkg` AVX2, `7.68 ns/eval` native `2,688 B`, `1.2–2.3 KiB` `wasm32`, `256/256` bit-identical parity) with TLA+ quiescence & Lean 4 contradiction-freedom proofs — zero bespoke bytecode VM.
-- **Enterprise Tooling, LSP 3.17, MCP & Supply-Chain Security (`lsp/`, `editors/`, `mcp/`, `attest/`, `frontend/diag_catalog.go`)**: Full LSP 3.17 server with `.kd` + `.kdm` live formal verification squiggles/proof hover (hover, completion, cross-file references/rename, formatting, code actions, semantic tokens, inlay hints, signature help, workspace symbols, `acid/inspect`) + ready-to-install VS Code/Neovim/Zed configs; zero-dependency MCP `2025-03-26` stdio server (`15` tools incl. `kuda_kdm_verify`, `9` resources, `4` prompts); SLSA v1.0 provenance + CycloneDX 1.5 SBOM + byte-for-byte reproducible builds across all 4 backends + ELF/WASM/JS/GoPkg hardening auditors; `48/48` `KDxxxx` diagnostic catalog + `473k+` zero-crash native Go fuzz execs.
+- **Enterprise Tooling, LSP 3.17, MCP & Supply-Chain Security (`lsp/`, `editors/`, `mcp/`, `attest/`, `frontend/diag_catalog.go`)**: Full LSP 3.17 server with `.kd` + `.kdm` live formal verification squiggles/proof hover (hover, completion, cross-file references/rename, formatting, code actions, semantic tokens, inlay hints, signature help, workspace symbols, `acid/inspect`) + ready-to-install VS Code/Neovim/Zed configs; zero-dependency MCP `2025-03-26` stdio server (`15` tools incl. `kuda_kdm_verify`, `9` resources, `4` prompts); SLSA v1.0 provenance + CycloneDX 1.5 SBOM + byte-for-byte reproducible builds across all 4 backends + ELF64/Mach-O 64/PE32+/WASM/JS/GoPkg hardening auditors; `50/50` `KDxxxx` diagnostic catalog + `473k+` zero-crash native Go fuzz execs.
 - **Enterprise Legacy Porting & Formal Verification (`std/decimal`, `legacy/`, `verify/`)**: Exact `Dec128`/IBM `COMP-3`/EBCDIC records, COBOL (`EVALUATE`, `PERFORM THRU/VARYING`, `OCCURS`, `ROUNDED ON SIZE ERROR`) & Fortran 90/95 (`MODULE`, assumed-shape slices, strided `DO`, `WHERE`) porting with `1,000+` differential oracle verification and Lean 4 monetary/bounds theorems sealed into `.port-receipt.json`; static interval/diff-logic discharger + TLA+ BFS/Tarjan-SCC + Lean 4 `.lean` export.
 
-## Quickstart (CLI + Verified Live Web)
+## Quickstart (Multi-Platform CLI + Concurrency + Full-Stack Live Web)
 
 ```bash
 go install github.com/odvcencio/kuda/cmd/kuda@latest
@@ -29,8 +32,16 @@ go install github.com/odvcencio/kuda/cmd/kuda@latest
 kuda build --no-cache examples/kdgrep -o kdgrep
 ./kdgrep "Checkout" examples/verified_checkout.kdm
 
-# Run the live mathematically verified .kdm dev server (SSE hot-reload, Nonce CSP L3, proof.json, webmcp.json)
-kuda dev examples/verified_checkout.kdm
+# Cross-compile to 6 native platforms (ftlc + zig cc) with SHA256SUMS, SLSA v1.0 & CycloneDX SBOM
+kuda build examples/kdgrep --platform=all --attest -o dist/kdgrep
+# Or zero-C portable builds to 9 targets (incl. freebsd/amd64, plan9/amd64, wasip1/wasm)
+kuda build examples/kdgrep --cc=portable --platform=darwin/arm64,plan9/amd64,wasip1/wasm -o dist/p
+
+# Check, formally verify (deadlock-freedom + budgets), and run lock-free concurrent Kuda
+kuda verify examples/concurrent_pipeline.kd && kuda run examples/concurrent_pipeline.kd
+
+# Launch the zero-node_modules multi-route full-stack .kdm dev server (CSRF @action, SSE, Nonce CSP L3)
+kuda dev examples/fullstack_kdm
 ```
 
 ## CLI Subcommands
@@ -75,9 +86,9 @@ Flags are accepted before or after positional paths. Guest program arguments fol
 
 - `grammar/`: GLR=0 `grammargen` grammar, embedded `kuda.bin` (`21,119 B`), and queries.
 - `ir/`, `frontend/`, `pkg/`, `stdlib/`: frozen Typed MIR, parser/checker/generics/`@derive`/lowering, `kuda.toml` + `.kuda/cache/`, and 7 embedded `.kd` stdlib modules.
-- `emit/{c23,gopkg,wasm32,js,c23parser}`, `cellrun/`, `selfhost/`: 4 backends, Stage-2 C23 batch parser, Tier-1 `cells` runner, and Stage-3 self-hosted compiler.
+- `emit/{c23,gopkg,wasm32,js,portable,c23parser}`, `cellrun/`, `selfhost/`: 4 primary backends + zero-C 9-target portable builder, Stage-2 C23 batch parser, Tier-1 `cells` runner, and Stage-3 self-hosted compiler.
 - `scene3d/`, `kdm/`, `devserver/`, `std/{web,gfx3d,decimal,sci}/`, `dsl/arbiter/`, `legacy/`, `verify/`, `check/`, `lsp/`, `mcp/`, `attest/`, `editors/`, `bench/scene3d/`, `cmd/kuda/`.
-- `docs/`: [SPEC](docs/SPEC.md), [KUDA_MARKUP](docs/KUDA_MARKUP.md), [TOOLING_AND_ENTERPRISE](docs/TOOLING_AND_ENTERPRISE.md), [WHY_KUDA](docs/WHY_KUDA.md), [WEB_AND_GFX3D](docs/WEB_AND_GFX3D.md), [GO_INTEROP](docs/GO_INTEROP.md), [GOSX_MIGRATION](docs/GOSX_MIGRATION.md), [CELLS_RUNTIME](docs/CELLS_RUNTIME.md), [VERIFICATION](docs/VERIFICATION.md), [SELF_HOSTING](docs/SELF_HOSTING.md), [ARBITER_DSL](docs/ARBITER_DSL.md), [PACKAGES_AND_STDLIB](docs/PACKAGES_AND_STDLIB.md).
+- `docs/`: [SPEC](docs/SPEC.md), [MULTIPLATFORM_AND_CONCURRENCY](docs/MULTIPLATFORM_AND_CONCURRENCY.md), [KUDA_MARKUP](docs/KUDA_MARKUP.md), [TOOLING_AND_ENTERPRISE](docs/TOOLING_AND_ENTERPRISE.md), [WHY_KUDA](docs/WHY_KUDA.md), [WEB_AND_GFX3D](docs/WEB_AND_GFX3D.md), [GO_INTEROP](docs/GO_INTEROP.md), [GOSX_MIGRATION](docs/GOSX_MIGRATION.md), [CELLS_RUNTIME](docs/CELLS_RUNTIME.md), [VERIFICATION](docs/VERIFICATION.md), [SELF_HOSTING](docs/SELF_HOSTING.md), [ARBITER_DSL](docs/ARBITER_DSL.md), [PACKAGES_AND_STDLIB](docs/PACKAGES_AND_STDLIB.md).
 - Governance: [LICENSE](LICENSE), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md).
 
 ## Standalone Install
