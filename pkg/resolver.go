@@ -24,19 +24,24 @@ type Options struct {
 	// EnforceCapabilities fails compilation if any function's `uses` row exceeds
 	// the capabilities listed under `[capabilities]` in `kuda.toml`.
 	EnforceCapabilities bool
+	// Locked requires and verifies `kuda.lock` before compiling or serving from cache.
+	Locked bool
 }
 
 // LoadedPackage represents a single resolved package (root, local dep, or stdlib module).
 type LoadedPackage struct {
-	Name    string
-	Dir     string
-	IsStd   bool
-	Files   []string
-	Sources map[string][]byte
-	ASTs    []*frontend.File
-	Imports []string
-	Hash    string
-	Diags   []diag.Diagnostic
+	Name           string
+	Version        string
+	RootDir        string
+	Dir            string
+	ManifestSHA256 string
+	IsStd          bool
+	Files          []string
+	Sources        map[string][]byte
+	ASTs           []*frontend.File
+	Imports        []string
+	Hash           string
+	Diags          []diag.Diagnostic
 }
 
 // Project represents a loaded multi-file Kuda project with topological package order.
@@ -207,6 +212,17 @@ func compileEntry(dirOrManifest string, opts ...Options) (*ir.Module, *Project, 
 		return nil, nil, err
 	}
 
+	if opt.Locked {
+		lockPath := filepath.Join(proj.RootDir, DefaultLockFile)
+		lock, err := ReadLockfile(lockPath)
+		if err != nil {
+			return nil, proj, fmt.Errorf("KD5010: locked build failed: %w", err)
+		}
+		if err := VerifyLockfile(proj, lock); err != nil {
+			return nil, proj, err
+		}
+	}
+
 	cacheDir := opt.CacheDir
 	if cacheDir == "" {
 		cacheDir = filepath.Join(proj.RootDir, ".kuda", "cache")
@@ -275,13 +291,16 @@ func loadStdPackage(name string) (*LoadedPackage, error) {
 		return nil, fmt.Errorf("parse stdlib module %s: %w", name, err)
 	}
 	return &LoadedPackage{
-		Name:    name,
-		Dir:     "std://" + short,
-		IsStd:   true,
-		Files:   []string{fname},
-		Sources: map[string][]byte{fname: src},
-		ASTs:    []*frontend.File{astFile},
-		Hash:    HashBytes(src),
+		Name:           name,
+		Version:        CompilerVersion,
+		RootDir:        "std://" + short,
+		Dir:            "std://" + short,
+		ManifestSHA256: HashBytes(src),
+		IsStd:          true,
+		Files:          []string{fname},
+		Sources:        map[string][]byte{fname: src},
+		ASTs:           []*frontend.File{astFile},
+		Hash:           HashBytes(src),
 	}, nil
 }
 
@@ -318,11 +337,28 @@ func loadDiskPackage(name, dir string, m *Manifest) (*LoadedPackage, error) {
 		return nil, fmt.Errorf("package %q in %s contains no .kd source files", name, srcDir)
 	}
 
+	ver := "0.1.0"
+	manifestHash := ""
+	if m != nil {
+		if m.Package.Version != "" {
+			ver = m.Package.Version
+		}
+		manifestPath := filepath.Join(dir, DefaultManifestFile)
+		if raw, err := os.ReadFile(manifestPath); err == nil {
+			manifestHash = HashBytes(raw)
+		} else {
+			manifestHash = m.Hash()
+		}
+	}
+
 	lp := &LoadedPackage{
-		Name:    name,
-		Dir:     srcDir,
-		Files:   files,
-		Sources: make(map[string][]byte, len(files)),
+		Name:           name,
+		Version:        ver,
+		RootDir:        dir,
+		Dir:            srcDir,
+		ManifestSHA256: manifestHash,
+		Files:          files,
+		Sources:        make(map[string][]byte, len(files)),
 	}
 	var combined strings.Builder
 	for _, fname := range files {

@@ -33,9 +33,15 @@ type Dependency struct {
 	Version string `json:"version,omitempty"`
 }
 
+// WorkspaceMeta describes the optional `[workspace]` table of `kuda.toml`.
+type WorkspaceMeta struct {
+	Members []string `json:"members,omitempty"`
+}
+
 // Manifest represents a parsed `kuda.toml` project manifest.
 type Manifest struct {
 	Package      PackageMeta           `json:"package"`
+	Workspace    WorkspaceMeta         `json:"workspace,omitempty"`
 	Dependencies map[string]Dependency `json:"dependencies,omitempty"`
 	Capabilities []string              `json:"capabilities,omitempty"`
 	Targets      []string              `json:"targets,omitempty"`
@@ -168,10 +174,19 @@ func ParseManifest(data []byte) (*Manifest, error) {
 				}
 				m.Targets = arr
 			}
+		case "workspace":
+			switch key {
+			case "members":
+				arr, err := parseTOMLStringArray(val)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: [workspace].%s: %w", i+1, key, err)
+				}
+				m.Workspace.Members = arr
+			}
 		}
 	}
 
-	if m.Package.Name == "" {
+	if m.Package.Name == "" && len(m.Workspace.Members) == 0 {
 		return nil, fmt.Errorf("[package].name is required")
 	}
 	return m, nil
@@ -180,16 +195,33 @@ func ParseManifest(data []byte) (*Manifest, error) {
 // Format serializes m deterministically as canonical `kuda.toml`.
 func (m *Manifest) Format() []byte {
 	var b strings.Builder
-	b.WriteString("[package]\n")
-	fmt.Fprintf(&b, "name = %q\n", m.Package.Name)
-	if m.Package.Version != "" {
-		fmt.Fprintf(&b, "version = %q\n", m.Package.Version)
+	if m.Package.Name != "" {
+		b.WriteString("[package]\n")
+		fmt.Fprintf(&b, "name = %q\n", m.Package.Name)
+		if m.Package.Version != "" {
+			fmt.Fprintf(&b, "version = %q\n", m.Package.Version)
+		}
+		if m.Package.Edition != "" {
+			fmt.Fprintf(&b, "edition = %q\n", m.Package.Edition)
+		}
+		if m.Package.SrcDir != "" {
+			fmt.Fprintf(&b, "src_dir = %q\n", m.Package.SrcDir)
+		}
 	}
-	if m.Package.Edition != "" {
-		fmt.Fprintf(&b, "edition = %q\n", m.Package.Edition)
-	}
-	if m.Package.SrcDir != "" {
-		fmt.Fprintf(&b, "src_dir = %q\n", m.Package.SrcDir)
+
+	if len(m.Workspace.Members) > 0 {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString("[workspace]\n")
+		b.WriteString("members = [")
+		for i, mem := range m.Workspace.Members {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(&b, "%q", mem)
+		}
+		b.WriteString("]\n")
 	}
 
 	if len(m.Dependencies) > 0 {
