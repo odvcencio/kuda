@@ -1430,10 +1430,14 @@ func TestE2E_LSP317StdioInitializeHoverFormat(t *testing.T) {
 func TestE2E_Phase7PrimitivesShowcaseAndKDM(t *testing.T) {
 	requireFTLC(t)
 
-	// 1. Live zero-alloc execution of all Phase 7 language primitives
+	// 1. Live zero-alloc execution of all Phase 7 language primitives + contract/attenuation verify
 	runOut, _, runDur := runLC(t, "run", "examples/primitives_showcase.kd")
 	if strings.TrimSpace(runOut) != "PRIMITIVES_SHOWCASE_OK" {
 		t.Fatalf("unexpected primitives_showcase output: %q", runOut)
+	}
+	showVerOut, _, _ := runLC(t, "verify", "examples/primitives_showcase.kd")
+	if !strings.Contains(showVerOut, "counterexamples=0") || !strings.Contains(showVerOut, "attenuation_ok=true") {
+		t.Fatalf("unexpected verify examples/primitives_showcase.kd output:\n%s", showVerOut)
 	}
 	t.Logf("primitives_showcase.kd ran OK (%s)", runDur.Round(time.Millisecond))
 

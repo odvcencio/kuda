@@ -280,11 +280,23 @@ func buildGradFunc(mod *ir.Module, primal *ir.Func, gradName string) (*ir.Func, 
 			})
 		}
 		if outID, ok := g.scalarGradOut[p.ID]; ok {
-			body = append(body, &ir.IndexSet{
-				Pos:   primal.Pos,
-				Base:  gradLocal(outID, ir.SliceOf(p.Type, true)),
-				Index: gradIntI64(0),
-				Val:   gradFloat(p.Type, 0),
+			outSl := ir.SliceOf(p.Type, true)
+			body = append(body, &ir.If{
+				Pos: primal.Pos,
+				Cond: &ir.Binary{
+					Op:    ">",
+					Left:  &ir.Cast{Src: &ir.SliceLen{Slice: gradLocal(outID, outSl)}, DstTy: ir.TyI64},
+					Right: gradIntI64(0),
+					Ty:    ir.TyBool,
+				},
+				Then: []ir.Stmt{
+					&ir.IndexSet{
+						Pos:   primal.Pos,
+						Base:  gradLocal(outID, outSl),
+						Index: gradIntI64(0),
+						Val:   gradFloat(p.Type, 0),
+					},
+				},
 			})
 		}
 	}
@@ -354,11 +366,23 @@ func buildGradFunc(mod *ir.Module, primal *ir.Func, gradName string) (*ir.Func, 
 			continue
 		}
 		pn := g.nodes[g.paramNodes[p.ID]]
-		body = append(body, &ir.IndexSet{
-			Pos:   primal.Pos,
-			Base:  gradLocal(outID, ir.SliceOf(p.Type, true)),
-			Index: gradIntI64(0),
-			Val:   gradLocal(pn.adjID, p.Type),
+		outSl := ir.SliceOf(p.Type, true)
+		body = append(body, &ir.If{
+			Pos: primal.Pos,
+			Cond: &ir.Binary{
+				Op:    ">",
+				Left:  &ir.Cast{Src: &ir.SliceLen{Slice: gradLocal(outID, outSl)}, DstTy: ir.TyI64},
+				Right: gradIntI64(0),
+				Ty:    ir.TyBool,
+			},
+			Then: []ir.Stmt{
+				&ir.IndexSet{
+					Pos:   primal.Pos,
+					Base:  gradLocal(outID, outSl),
+					Index: gradIntI64(0),
+					Val:   gradLocal(pn.adjID, p.Type),
+				},
+			},
 		})
 	}
 
