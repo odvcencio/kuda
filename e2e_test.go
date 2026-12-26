@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +20,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/odvcencio/kuda/devserver"
 )
 
 var (
@@ -1637,5 +1641,114 @@ func TestE2E_Phase8VerifiableKDMCheckout(t *testing.T) {
 	allOut, _, _ := runLC(t, "explain-error", "--all")
 	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 48 {
 		t.Fatalf("expected 48 documented KDxxxx codes, got %d", got)
+	}
+}
+
+func TestE2E_Phase9DogfoodKdgrepAndDevServer(t *testing.T) {
+	requireFTLC(t)
+	tmp := t.TempDir()
+
+	// 1. Build & run real zero-alloc grep CLI written in pure Kuda (`examples/kdgrep`)
+	kdgrepBin := filepath.Join(tmp, "kdgrep")
+	bOut, _, _ := runLC(t, "build", "--no-cache", "examples/kdgrep", "-o", kdgrepBin)
+	if !strings.Contains(bOut, "allocates:null") {
+		t.Fatalf("expected kdgrep to compile zero-alloc:\n%s", bOut)
+	}
+	samplePath := filepath.Join(tmp, "sample.txt")
+	if err := os.WriteFile(samplePath, []byte("alpha line\nbeta needle here\ngamma line\ndelta needle two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	grepOut, err := exec.Command(kdgrepBin, "needle", samplePath).Output()
+	if err != nil {
+		t.Fatalf("kdgrep run failed: %v\n%s", err, string(grepOut))
+	}
+	wantLines := []string{
+		samplePath + ":2: beta needle here",
+		samplePath + ":4: delta needle two",
+		"matches=2",
+	}
+	for _, want := range wantLines {
+		if !strings.Contains(string(grepOut), want) {
+			t.Fatalf("kdgrep output missing %q:\n%s", want, string(grepOut))
+		}
+	}
+	if out, err := exec.Command(kdgrepBin, "needle", filepath.Join(tmp, "missing.txt")).CombinedOutput(); err == nil || !strings.Contains(string(out), "missing file:") {
+		t.Fatalf("expected kdgrep missing file error, err=%v out=%s", err, string(out))
+	}
+
+	// 2. Upgraded `kuda new --template=web` scaffolds a formally verified `.kdm` app
+	webProj := filepath.Join(tmp, "webapp")
+	runLC(t, "new", webProj, "--template=web")
+	chkOut, _, _ := runLC(t, "check", webProj)
+	if !strings.Contains(chkOut, "diags=0") {
+		t.Fatalf("web template check failed:\n%s", chkOut)
+	}
+	kdmEntry := filepath.Join(webProj, "src", "app.kdm")
+	verOut, _, _ := runLC(t, "verify", kdmEntry)
+	if !strings.Contains(verOut, "verified=true") || !strings.Contains(verOut, "lean_cst_valid=true") {
+		t.Fatalf("web template verify failed:\n%s", verOut)
+	}
+	webDist := filepath.Join(tmp, "webapp_dist")
+	wbOut, _, _ := runLC(t, "web-build", kdmEntry, "--verify", "-o", webDist)
+	if !strings.Contains(wbOut, "verified=true") || !strings.Contains(wbOut, "client_js=0 B") {
+		t.Fatalf("web template web-build --verify failed:\n%s", wbOut)
+	}
+
+	// 3. Live `devserver` over `examples/verified_checkout.kdm`
+	srv, err := devserver.New(devserver.Options{
+		EntryPath: "examples/verified_checkout.kdm",
+		DevMode:   false,
+		Verify:    true,
+	})
+	if err != nil {
+		t.Fatalf("devserver.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp1, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	csp1 := resp1.Header.Get("Content-Security-Policy")
+	_ = resp1.Body.Close()
+	resp2, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	csp2 := resp2.Header.Get("Content-Security-Policy")
+	_ = resp2.Body.Close()
+	if resp1.StatusCode != http.StatusOK || csp1 == "" || csp1 == csp2 {
+		t.Fatalf("expected unique Nonce CSP L3 200 OK responses, status=%d csp1=%q csp2=%q", resp1.StatusCode, csp1, csp2)
+	}
+
+	wResp, err := http.Get(ts.URL + "/assets/Checkout.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wBytes, err := io.ReadAll(wResp.Body)
+	_ = wResp.Body.Close()
+	if err != nil || wResp.StatusCode != http.StatusOK || len(wBytes) != 1277 || !strings.HasPrefix(wResp.Header.Get("X-Kuda-SRI"), "sha384-") {
+		t.Fatalf("unexpected Checkout.wasm response: status=%d len=%d sri=%q", wResp.StatusCode, len(wBytes), wResp.Header.Get("X-Kuda-SRI"))
+	}
+
+	pResp, err := http.Get(ts.URL + "/_kuda/proof.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pRaw, err := io.ReadAll(pResp.Body)
+	_ = pResp.Body.Close()
+	if err != nil || pResp.StatusCode != http.StatusOK || !strings.Contains(string(pRaw), `"verified": true`) || !strings.Contains(string(pRaw), `"states_explored": 21`) {
+		t.Fatalf("unexpected /_kuda/proof.json: status=%d body=%s", pResp.StatusCode, string(pRaw))
+	}
+
+	mResp, err := http.Get(ts.URL + "/webmcp.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mRaw, err := io.ReadAll(mResp.Body)
+	_ = mResp.Body.Close()
+	if err != nil || mResp.StatusCode != http.StatusOK || !json.Valid(mRaw) {
+		t.Fatalf("unexpected /webmcp.json: status=%d body=%s", mResp.StatusCode, string(mRaw))
 	}
 }

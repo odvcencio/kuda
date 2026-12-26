@@ -53,6 +53,39 @@ func cmdCheck(args []string) (int, error) {
 		return 0, nil
 	}
 	if isKudaProject(target) {
+		projDir := target
+		if info, serr := os.Stat(target); serr == nil && !info.IsDir() {
+			projDir = filepath.Dir(target)
+		}
+		if kdmFiles, kdCount := findProjectKDMFiles(projDir); kdCount == 0 && len(kdmFiles) > 0 {
+			totalDiags := 0
+			totalComps := 0
+			hasErr := false
+			for _, kf := range kdmFiles {
+				src, rerr := os.ReadFile(kf)
+				if rerr != nil {
+					return 1, fmt.Errorf("read %s: %w", kf, rerr)
+				}
+				file, pdiags := kdm.Parse(kf, src)
+				cdiags := kdm.Check(file)
+				all := append(pdiags, cdiags...)
+				totalDiags += len(all)
+				totalComps += len(file.Components)
+				if len(all) > 0 {
+					fmt.Fprintln(os.Stderr, kdm.RenderDiagnostics(all))
+				}
+				if kdm.HasErrors(all) {
+					hasErr = true
+				}
+			}
+			fmt.Printf("check %s: files=%d components=%d diags=%d (%.2f ms)\n",
+				target, len(kdmFiles), totalComps, totalDiags,
+				float64(time.Since(t0).Microseconds())/1000.0)
+			if hasErr {
+				return 1, nil
+			}
+			return 0, nil
+		}
 		defTarget := defaultProjectTarget(target)
 		mod, proj, cerr := compileProjectTarget(target, defTarget, *noCache)
 		if cerr != nil {
@@ -292,6 +325,36 @@ func collectLCFiles(target string) ([]string, error) {
 	})
 	sort.Strings(out)
 	return out, err
+}
+
+func findProjectKDMFiles(root string) ([]string, int) {
+	var kdmFiles []string
+	kdCount := 0
+	srcDir := filepath.Join(root, "src")
+	if info, err := os.Stat(srcDir); err == nil && info.IsDir() {
+		root = srcDir
+	}
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == ".git" || name == ".kuda" || name == "dist" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		switch filepath.Ext(p) {
+		case ".kdm":
+			kdmFiles = append(kdmFiles, p)
+		case ".kd":
+			kdCount++
+		}
+		return nil
+	})
+	sort.Strings(kdmFiles)
+	return kdmFiles, kdCount
 }
 
 func cmdLSP(args []string) error {

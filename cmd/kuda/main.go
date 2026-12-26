@@ -40,6 +40,10 @@ func run(args []string) int {
 		err = cmdBuild(rest)
 	case "web-build":
 		err = cmdWebBuild(rest)
+	case "dev":
+		err = cmdDev(rest)
+	case "serve":
+		err = cmdServe(rest)
 	case "scene-render":
 		err = cmdSceneRender(rest)
 	case "run":
@@ -112,6 +116,10 @@ Commands:
                           Verify SLSA v1.0 provenance, optional CycloneDX 1.5 SBOM, and ELF/WASM/JS/GoPkg hardening
   web-build [-o dir] [--verify] <file.kd|file.kdm>
                           Emit std/web + std/gfx3d or .kdm Kuda Markup bundle (--verify gates on formal proofs)
+  dev [--addr 127.0.0.1:8080] [--no-verify] [--entry Name] <file.kdm|dir>
+                          Live .kdm dev server with SSE hot-reload, Nonce CSP L3, & KD6008 diagnostic overlay
+  serve [--addr 127.0.0.1:8080] [--no-verify] [--entry Name] <file.kdm|dir>
+                          Fail-closed production .kdm HTTP server (Nonce CSP L3, SRI, proof.json, webmcp.json)
   scene-render [--backend=auto|vulkan|metal|browser|mock] [--width 256] [--height 256] [-o frame.ppm|dir]
                           Render standalone scene3d on native GPU (Vulkan/Metal) or emit browser /gpu bundle
   run <file.kd|dir|kuda.toml>

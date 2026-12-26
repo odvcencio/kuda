@@ -150,49 +150,50 @@ pub fn main() -> i32 uses /fs/workspace:ro, /clock:ro {
 `, pkgName, pkgName)
 
 	case "web":
-		manifest.Capabilities = []string{"/dom/island:rw", "/nav:ctl"}
+		manifest.Capabilities = []string{"/dom/counter:rw"}
 		manifest.Targets = []string{"wasm32", "js"}
-		mainSrc = fmt.Sprintf(`// %s — zero-node_modules std/web dual-target WASM32 + micro-ES2022 project
-pkg %s
+		mainSrc = fmt.Sprintf(`package %s;
 
-var count: i32 = 0;
+@island pub component Counter() uses /dom/counter:rw {
+  signal count: i64 = 0;
+  signal locked: bool = false;
+  derived doubled: i64 = count * 2;
 
-@wire(size = 24, align = 4)
-@derive(Eq, Wire)
-pub struct GsxmHeader {
-    pub magic: u32le = 0x4d585347,
-    pub version: u16le = 1,
-    pub opcode: u16le,
-    pub request_id: u32le,
-    pub payload_size: u32le,
-    pub status: i32le,
-    pub flags: u32le,
-}
+  @invariant(count >= 0 && count <= 10)
+  @eventually(count >= 0)
+  @fair(increment)
 
-@target(wasm32)
-@assert_fact(allocates == none)
-pub fn step(req_id: u32, delta: i32) -> !i32 uses /dom/island:rw, /nav:ctl {
-    count = count + delta;
-    let fd: Fid = plan9::open("/dom/island/app/patches", 2)?;
-    arena frame(1KiB) {
-        let hdr = GsxmHeader.{
-            opcode: 3,
-            request_id: req_id,
-            payload_size: 0,
-            status: count,
-            flags: 5,
-        };
-        plan9::write(fd, hdr.as_bytes());
+  @requires(count < 10 && !locked)
+  @ensures(count == old(count) + 1)
+  fn increment() {
+    count = count + 1;
+  }
+
+  @requires(count > 0 && !locked)
+  @ensures(count == old(count) - 1)
+  fn decrement() {
+    count = count - 1;
+  }
+
+  fn reset() {
+    if (!locked) {
+      count = 0;
     }
-    defer plan9::clunk(fd);
-    return count;
-}
+  }
 
-@target(js)
-pub fn route(slug: str) -> str {
-    return "/" + slug;
+  <style>
+    .card { display: inline-flex; gap: 0.75rem; align-items: center; padding: 1rem; border-radius: 8px; }
+    .val { font-weight: 700; }
+  </style>
+  <main class="card">
+    <output class="val">{count}</output>
+    <span>{doubled}</span>
+    <button type="button" @click={increment}>+</button>
+    <button type="button" @click={decrement}>-</button>
+    <button type="button" @click={reset}>Reset</button>
+  </main>
 }
-`, pkgName, pkgName)
+`, pkgName)
 
 	case "sci":
 		manifest.Targets = []string{"c23", "gopkg"}
@@ -269,7 +270,11 @@ pub fn main() -> i32 {
 
 	manifestPath := filepath.Join(dir, pkg.DefaultManifestFile)
 	srcDir := filepath.Join(dir, "src")
-	mainPath := filepath.Join(srcDir, "main.kd")
+	mainName := "main.kd"
+	if tmpl == "web" {
+		mainName = "app.kdm"
+	}
+	mainPath := filepath.Join(srcDir, mainName)
 	gitignorePath := filepath.Join(dir, ".gitignore")
 
 	if !force {
