@@ -1,0 +1,1295 @@
+package ir
+
+import (
+	"math"
+	"strings"
+)
+
+// OptOptions configures the pure in-memory Typed MIR optimizer.
+type OptOptions struct {
+	MaxPasses int             // Maximum fixed-point iterations (defaults to 8 when <= 0).
+	EnableDCE bool            // Enables call-graph dead-function elimination for unreachable private helpers.
+	KeepFuncs map[string]bool // Additional root function names preserved when EnableDCE is true.
+}
+
+// OptStats summarizes deterministic optimizations performed by OptimizeModule.
+type OptStats struct {
+	Passes           int `json:"passes"`
+	FoldedExprs      int `json:"folded_exprs"`
+	PrunedBranches   int `json:"pruned_branches"`
+	EliminatedStmts  int `json:"eliminated_stmts"`
+	EliminatedFuncs  int `json:"eliminated_funcs"`
+	PropagatedCopies int `json:"propagated_copies"`
+}
+
+func (s OptStats) totalChanges() int {
+	return s.FoldedExprs + s.PrunedBranches + s.EliminatedStmts + s.EliminatedFuncs + s.PropagatedCopies
+}
+
+// OptimizeModule runs pure deterministic fixed-point optimizations over mod in place.
+// It performs no I/O, preserves side effects, wrapping integer semantics, Plan 9 `Uses`
+// capability rows, `@requires`/`@ensures` guards, `AssertFacts`, `Defer`, `ArenaBlock`,
+// `RforkBlock`, `ParBlock`, and `AltBlock` boundaries.
+func OptimizeModule(mod *Module, opts ...OptOptions) OptStats {
+	var stats OptStats
+	if mod == nil {
+		return stats
+	}
+	var opt OptOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	maxPasses := opt.MaxPasses
+	if maxPasses <= 0 {
+		maxPasses = 8
+	}
+
+	for pass := 0; pass < maxPasses; pass++ {
+		before := stats.totalChanges()
+		stats.Passes++
+
+		for _, fn := range mod.Funcs {
+			if fn == nil || len(fn.Body) == 0 {
+				continue
+			}
+			fopt := newFuncOpt(fn, &stats)
+			fn.Body = fopt.optBlock(fn.Body, make(propEnv))
+		}
+
+		if opt.EnableDCE {
+			removed := eliminateDeadFuncs(mod, opt.KeepFuncs)
+			stats.EliminatedFuncs += removed
+		}
+
+		if stats.totalChanges() == before {
+			break
+		}
+	}
+	return stats
+}
+
+type propEnv map[int]Expr
+
+func (e propEnv) clone() propEnv {
+	out := make(propEnv, len(e))
+	for k, v := range e {
+		out[k] = v
+	}
+	return out
+}
+
+func (e propEnv) invalidateLocal(id int) {
+	delete(e, id)
+	for k, v := range e {
+		if lg, ok := v.(*LocalGet); ok && lg.LocalID == id {
+			delete(e, k)
+		}
+	}
+}
+
+type funcOpt struct {
+	fn        *Func
+	stats     *OptStats
+	addrTaken map[int]bool
+	nonProp   map[int]bool // params, loop vars, alt bindings, arena vars, par-mutated vars
+	defCounts map[int]int
+}
+
+func newFuncOpt(fn *Func, stats *OptStats) *funcOpt {
+	fo := &funcOpt{
+		fn:        fn,
+		stats:     stats,
+		addrTaken: make(map[int]bool),
+		nonProp:   make(map[int]bool),
+		defCounts: make(map[int]int),
+	}
+	for _, p := range fn.Params {
+		fo.nonProp[p.ID] = true
+	}
+	fo.scanStmts(fn.Body, false)
+	return fo
+}
+
+func (fo *funcOpt) scanStmts(stmts []Stmt, inConcurrentOrDefer bool) {
+	for _, st := range stmts {
+		switch s := st.(type) {
+		case *LocalSet:
+			fo.defCounts[s.LocalID]++
+			if inConcurrentOrDefer {
+				fo.nonProp[s.LocalID] = true
+			}
+			fo.scanExpr(s.Val)
+		case *GlobalSet:
+			fo.scanExpr(s.Val)
+		case *FieldSet:
+			fo.scanExpr(s.Base)
+			fo.scanExpr(s.Val)
+		case *IndexSet:
+			fo.scanExpr(s.Base)
+			fo.scanExpr(s.Index)
+			fo.scanExpr(s.Val)
+		case *MemStore:
+			fo.scanExpr(s.Addr)
+			fo.scanExpr(s.Val)
+		case *MemCopy:
+			fo.scanExpr(s.Dst)
+			fo.scanExpr(s.Src)
+			fo.scanExpr(s.Len)
+		case *MemZero:
+			fo.scanExpr(s.Dst)
+			fo.scanExpr(s.Len)
+		case *HostSetProp:
+			fo.addrTaken[s.ObjLocalID] = true
+			fo.nonProp[s.ObjLocalID] = true
+			fo.scanExpr(s.Val)
+		case *HostSetIndex:
+			fo.addrTaken[s.ObjLocalID] = true
+			fo.nonProp[s.ObjLocalID] = true
+			fo.scanExpr(s.Index)
+			fo.scanExpr(s.Val)
+		case *If:
+			fo.scanExpr(s.Cond)
+			fo.scanStmts(s.Then, inConcurrentOrDefer)
+			fo.scanStmts(s.Else, inConcurrentOrDefer)
+		case *While:
+			fo.scanExpr(s.Cond)
+			fo.scanStmts(s.Body, inConcurrentOrDefer)
+		case *ForRange:
+			fo.nonProp[s.ItemID] = true
+			fo.scanExpr(s.Start)
+			fo.scanExpr(s.End)
+			fo.scanStmts(s.Body, inConcurrentOrDefer)
+		case *Switch:
+			fo.scanExpr(s.Scrutinee)
+			for _, c := range s.Cases {
+				fo.scanStmts(c.Body, inConcurrentOrDefer)
+			}
+			fo.scanStmts(s.Default, inConcurrentOrDefer)
+		case *Return:
+			fo.scanExpr(s.Val)
+		case *Fail:
+			fo.scanExpr(s.Val)
+		case *Defer:
+			fo.scanStmts(s.Body, true)
+		case *ArenaBlock:
+			if s.LocalID >= 0 {
+				fo.nonProp[s.LocalID] = true
+			}
+			fo.scanExpr(s.Capacity)
+			fo.scanStmts(s.Body, inConcurrentOrDefer)
+		case *RforkBlock:
+			fo.scanExpr(s.Flags)
+			fo.scanStmts(s.Body, inConcurrentOrDefer)
+		case *MountStmt:
+			fo.scanExpr(s.Source)
+			fo.scanExpr(s.Target)
+			fo.scanExpr(s.Flags)
+		case *BindStmt:
+			fo.scanExpr(s.Source)
+			fo.scanExpr(s.Target)
+			fo.scanExpr(s.Flags)
+		case *ParBlock:
+			for _, br := range s.Branches {
+				fo.scanStmts(br, true)
+			}
+		case *AltBlock:
+			for _, arm := range s.Arms {
+				if arm.BindID >= 0 {
+					fo.nonProp[arm.BindID] = true
+				}
+				fo.scanExpr(arm.Channel)
+				fo.scanExpr(arm.SendVal)
+				fo.scanStmts(arm.Body, true)
+			}
+		case *SendStmt:
+			fo.scanExpr(s.Channel)
+			fo.scanExpr(s.Val)
+		case *Eval:
+			fo.scanExpr(s.Expr)
+		}
+	}
+}
+
+func (fo *funcOpt) scanExpr(e Expr) {
+	if e == nil {
+		return
+	}
+	switch ex := e.(type) {
+	case *Unary:
+		if ex.Op == "&" || ex.Op == "&mut" {
+			if lg, ok := ex.Operand.(*LocalGet); ok {
+				fo.addrTaken[lg.LocalID] = true
+				fo.nonProp[lg.LocalID] = true
+			}
+		}
+		fo.scanExpr(ex.Operand)
+	case *Binary:
+		fo.scanExpr(ex.Left)
+		fo.scanExpr(ex.Right)
+	case *Cast:
+		fo.scanExpr(ex.Src)
+	case *FieldGet:
+		fo.scanExpr(ex.Base)
+	case *IndexGet:
+		fo.scanExpr(ex.Base)
+		fo.scanExpr(ex.Index)
+	case *StructLit:
+		for _, f := range ex.Fields {
+			fo.scanExpr(f.Val)
+		}
+	case *ArrayLit:
+		for _, el := range ex.Elems {
+			fo.scanExpr(el)
+		}
+	case *MakeEnum:
+		for _, p := range ex.Payload {
+			fo.scanExpr(p)
+		}
+	case *TagOf:
+		fo.scanExpr(ex.Val)
+	case *MemLoad:
+		fo.scanExpr(ex.Addr)
+	case *MemEq:
+		fo.scanExpr(ex.A)
+		fo.scanExpr(ex.B)
+		fo.scanExpr(ex.Len)
+	case *SliceMake:
+		fo.scanExpr(ex.Ptr)
+		fo.scanExpr(ex.Len)
+	case *SlicePtr:
+		fo.scanExpr(ex.Slice)
+	case *SliceLen:
+		fo.scanExpr(ex.Slice)
+	case *SliceSub:
+		fo.scanExpr(ex.Slice)
+		fo.scanExpr(ex.Start)
+		fo.scanExpr(ex.End)
+	case *SimdOp:
+		for _, a := range ex.Args {
+			fo.scanExpr(a)
+		}
+	case *MathUnary:
+		fo.scanExpr(ex.Arg)
+	case *MathBinary:
+		fo.scanExpr(ex.A)
+		fo.scanExpr(ex.B)
+	case *Call:
+		for _, a := range ex.Args {
+			fo.scanExpr(a)
+		}
+	case *ChanMake:
+		fo.scanExpr(ex.Cap)
+	case *RecvExpr:
+		fo.scanExpr(ex.Channel)
+	case *TryExpr:
+		fo.scanExpr(ex.Operand)
+	case *HostGetProp:
+		fo.scanExpr(ex.Obj)
+	case *HostGetIndex:
+		fo.scanExpr(ex.Obj)
+		fo.scanExpr(ex.Index)
+	case *HostCallMethod:
+		fo.scanExpr(ex.Obj)
+		for _, a := range ex.Args {
+			fo.scanExpr(a)
+		}
+	case *HostCallValue:
+		fo.scanExpr(ex.Callee)
+		for _, a := range ex.Args {
+			fo.scanExpr(a)
+		}
+	case *JSIntrinsic:
+		for _, a := range ex.Args {
+			fo.scanExpr(a)
+		}
+	}
+}
+
+func (fo *funcOpt) canPropagate(id int, val Expr) bool {
+	if fo.addrTaken[id] || fo.nonProp[id] || fo.defCounts[id] != 1 {
+		return false
+	}
+	loc := fo.fn.LocalByID(id)
+	if !loc.Type.Equal(val.Type()) {
+		return false
+	}
+	switch v := val.(type) {
+	case *ConstInt, *ConstFloat, *ConstBool, *ConstStr:
+		return true
+	case *LocalGet:
+		return !fo.addrTaken[v.LocalID] && !fo.nonProp[v.LocalID] && v.LocalID != id
+	default:
+		return false
+	}
+}
+
+func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
+	out := make([]Stmt, 0, len(stmts))
+	for i, st := range stmts {
+		switch s := st.(type) {
+		case *LocalSet:
+			s.Val = fo.optExpr(s.Val, env)
+			env.invalidateLocal(s.LocalID)
+			if fo.canPropagate(s.LocalID, s.Val) {
+				env[s.LocalID] = cloneConstOrLocal(s.Val)
+			}
+			out = append(out, s)
+
+		case *GlobalSet:
+			s.Val = fo.optExpr(s.Val, env)
+			out = append(out, s)
+
+		case *FieldSet:
+			s.Base = fo.optExpr(s.Base, env)
+			s.Val = fo.optExpr(s.Val, env)
+			out = append(out, s)
+
+		case *IndexSet:
+			s.Base = fo.optExpr(s.Base, env)
+			s.Index = fo.optExpr(s.Index, env)
+			s.Val = fo.optExpr(s.Val, env)
+			out = append(out, s)
+
+		case *MemStore:
+			s.Addr = fo.optExpr(s.Addr, env)
+			s.Val = fo.optExpr(s.Val, env)
+			out = append(out, s)
+
+		case *MemCopy:
+			s.Dst = fo.optExpr(s.Dst, env)
+			s.Src = fo.optExpr(s.Src, env)
+			s.Len = fo.optExpr(s.Len, env)
+			out = append(out, s)
+
+		case *MemZero:
+			s.Dst = fo.optExpr(s.Dst, env)
+			s.Len = fo.optExpr(s.Len, env)
+			out = append(out, s)
+
+		case *HostSetProp:
+			s.Val = fo.optExpr(s.Val, env)
+			out = append(out, s)
+
+		case *HostSetIndex:
+			s.Index = fo.optExpr(s.Index, env)
+			s.Val = fo.optExpr(s.Val, env)
+			out = append(out, s)
+
+		case *If:
+			s.Cond = fo.optExpr(s.Cond, env)
+			if cb, ok := s.Cond.(*ConstBool); ok {
+				fo.stats.PrunedBranches++
+				var chosen []Stmt
+				if cb.Val {
+					fo.stats.EliminatedStmts += len(s.Else)
+					chosen = fo.optBlock(s.Then, env)
+				} else {
+					fo.stats.EliminatedStmts += len(s.Then)
+					chosen = fo.optBlock(s.Else, env)
+				}
+				out = append(out, chosen...)
+				if blockAlwaysTerminates(chosen) {
+					if rem := len(stmts) - i - 1; rem > 0 {
+						fo.stats.EliminatedStmts += rem
+					}
+					return out
+				}
+				continue
+			}
+			s.Then = fo.optBlock(s.Then, env.clone())
+			s.Else = fo.optBlock(s.Else, env.clone())
+			out = append(out, s)
+			// Conservatively clear env after non-trivial branching.
+			env = make(propEnv)
+
+		case *While:
+			s.Cond = fo.optExpr(s.Cond, env)
+			if cb, ok := s.Cond.(*ConstBool); ok && !cb.Val {
+				fo.stats.PrunedBranches++
+				fo.stats.EliminatedStmts += 1 + len(s.Body)
+				continue
+			}
+			// Do not propagate outer linear-block copies through loop mutations.
+			s.Body = fo.optBlock(s.Body, make(propEnv))
+			out = append(out, s)
+			env = make(propEnv)
+
+		case *ForRange:
+			s.Start = fo.optExpr(s.Start, env)
+			s.End = fo.optExpr(s.End, env)
+			if emptyForRange(s) {
+				fo.stats.PrunedBranches++
+				fo.stats.EliminatedStmts += 1 + len(s.Body)
+				continue
+			}
+			s.Body = fo.optBlock(s.Body, make(propEnv))
+			out = append(out, s)
+			env = make(propEnv)
+
+		case *Switch:
+			s.Scrutinee = fo.optExpr(s.Scrutinee, env)
+			if ci, ok := s.Scrutinee.(*ConstInt); ok {
+				sv := intConstSignedVal(ci)
+				var chosen []Stmt
+				matched := false
+				for _, c := range s.Cases {
+					armMatch := false
+					for _, tv := range c.TagValues {
+						if tv == sv {
+							armMatch = true
+							break
+						}
+					}
+					if !matched && armMatch {
+						chosen = c.Body
+						matched = true
+					} else {
+						fo.stats.EliminatedStmts += len(c.Body)
+					}
+				}
+				if !matched {
+					chosen = s.Default
+				} else {
+					fo.stats.EliminatedStmts += len(s.Default)
+				}
+				fo.stats.PrunedBranches++
+				chosenOpt := fo.optBlock(chosen, env)
+				out = append(out, chosenOpt...)
+				if blockAlwaysTerminates(chosenOpt) {
+					if rem := len(stmts) - i - 1; rem > 0 {
+						fo.stats.EliminatedStmts += rem
+					}
+					return out
+				}
+				continue
+			}
+			for ci := range s.Cases {
+				s.Cases[ci].Body = fo.optBlock(s.Cases[ci].Body, env.clone())
+			}
+			s.Default = fo.optBlock(s.Default, env.clone())
+			out = append(out, s)
+			env = make(propEnv)
+
+		case *Return:
+			s.Val = fo.optExpr(s.Val, env)
+			out = append(out, s)
+			if rem := len(stmts) - i - 1; rem > 0 {
+				fo.stats.EliminatedStmts += rem
+			}
+			return out
+
+		case *Fail:
+			s.Val = fo.optExpr(s.Val, env)
+			out = append(out, s)
+			if rem := len(stmts) - i - 1; rem > 0 {
+				fo.stats.EliminatedStmts += rem
+			}
+			return out
+
+		case *Break, *Continue:
+			out = append(out, s)
+			if rem := len(stmts) - i - 1; rem > 0 {
+				fo.stats.EliminatedStmts += rem
+			}
+			return out
+
+		case *Defer:
+			s.Body = fo.optBlock(s.Body, make(propEnv))
+			out = append(out, s)
+
+		case *ArenaBlock:
+			s.Capacity = fo.optExpr(s.Capacity, env)
+			s.Body = fo.optBlock(s.Body, env.clone())
+			out = append(out, s)
+			env = make(propEnv)
+
+		case *RforkBlock:
+			s.Flags = fo.optExpr(s.Flags, env)
+			s.Body = fo.optBlock(s.Body, env.clone())
+			out = append(out, s)
+			env = make(propEnv)
+
+		case *MountStmt:
+			s.Source = fo.optExpr(s.Source, env)
+			s.Target = fo.optExpr(s.Target, env)
+			s.Flags = fo.optExpr(s.Flags, env)
+			out = append(out, s)
+
+		case *BindStmt:
+			s.Source = fo.optExpr(s.Source, env)
+			s.Target = fo.optExpr(s.Target, env)
+			s.Flags = fo.optExpr(s.Flags, env)
+			out = append(out, s)
+
+		case *ParBlock:
+			for bi := range s.Branches {
+				s.Branches[bi] = fo.optBlock(s.Branches[bi], make(propEnv))
+			}
+			out = append(out, s)
+			env = make(propEnv)
+
+		case *AltBlock:
+			for ai := range s.Arms {
+				s.Arms[ai].Channel = fo.optExpr(s.Arms[ai].Channel, env)
+				s.Arms[ai].SendVal = fo.optExpr(s.Arms[ai].SendVal, env)
+				s.Arms[ai].Body = fo.optBlock(s.Arms[ai].Body, make(propEnv))
+			}
+			out = append(out, s)
+			env = make(propEnv)
+
+		case *SendStmt:
+			s.Channel = fo.optExpr(s.Channel, env)
+			s.Val = fo.optExpr(s.Val, env)
+			out = append(out, s)
+
+		case *Eval:
+			s.Expr = fo.optExpr(s.Expr, env)
+			if isTriviallyDeadEval(s.Expr) {
+				fo.stats.EliminatedStmts++
+				continue
+			}
+			out = append(out, s)
+
+		default:
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+func (fo *funcOpt) optExpr(e Expr, env propEnv) Expr {
+	if e == nil {
+		return nil
+	}
+	switch ex := e.(type) {
+	case *LocalGet:
+		if repl, ok := env[ex.LocalID]; ok && repl.Type().Equal(ex.Ty) {
+			fo.stats.PropagatedCopies++
+			return cloneConstOrLocal(repl)
+		}
+		return ex
+
+	case *Unary:
+		ex.Operand = fo.optExpr(ex.Operand, env)
+		// Double boolean negation: !!b -> b.
+		if ex.Op == "!" && ex.Ty.Kind == TypeBool {
+			if inner, ok := ex.Operand.(*Unary); ok && inner.Op == "!" && inner.Operand.Type().Kind == TypeBool {
+				fo.stats.FoldedExprs++
+				return inner.Operand
+			}
+			if cb, ok := ex.Operand.(*ConstBool); ok {
+				fo.stats.FoldedExprs++
+				return &ConstBool{Val: !cb.Val}
+			}
+		}
+		if ex.Op == "-" {
+			if ci, ok := ex.Operand.(*ConstInt); ok {
+				if bits, wOK := constFoldWidth(ex.Ty); wOK {
+					fo.stats.FoldedExprs++
+					return &ConstInt{Ty: ex.Ty, Val: maskBits(0-ci.Val, bits)}
+				}
+			}
+			if cf, ok := ex.Operand.(*ConstFloat); ok && !math.IsNaN(cf.Val) && !math.IsInf(cf.Val, 0) {
+				fo.stats.FoldedExprs++
+				return &ConstFloat{Ty: ex.Ty, Val: -cf.Val}
+			}
+		}
+		if ex.Op == "~" {
+			if ci, ok := ex.Operand.(*ConstInt); ok {
+				if bits, wOK := constFoldWidth(ex.Ty); wOK {
+					fo.stats.FoldedExprs++
+					return &ConstInt{Ty: ex.Ty, Val: maskBits(^ci.Val, bits)}
+				}
+			}
+		}
+		return ex
+
+	case *Binary:
+		ex.Left = fo.optExpr(ex.Left, env)
+		ex.Right = fo.optExpr(ex.Right, env)
+
+		// Boolean short-circuit simplification (always valid regardless of RHS side effects).
+		if ex.Op == "&&" && ex.Ty.Kind == TypeBool {
+			if lb, ok := ex.Left.(*ConstBool); ok {
+				fo.stats.FoldedExprs++
+				if !lb.Val {
+					return &ConstBool{Val: false}
+				}
+				return ex.Right
+			}
+			if rb, ok := ex.Right.(*ConstBool); ok && rb.Val {
+				fo.stats.FoldedExprs++
+				return ex.Left
+			}
+		}
+		if ex.Op == "||" && ex.Ty.Kind == TypeBool {
+			if lb, ok := ex.Left.(*ConstBool); ok {
+				fo.stats.FoldedExprs++
+				if lb.Val {
+					return &ConstBool{Val: true}
+				}
+				return ex.Right
+			}
+			if rb, ok := ex.Right.(*ConstBool); ok && !rb.Val {
+				fo.stats.FoldedExprs++
+				return ex.Left
+			}
+		}
+
+		// Constant folding.
+		if folded, ok := foldBinaryConst(ex); ok {
+			fo.stats.FoldedExprs++
+			return folded
+		}
+
+		// Algebraic identities on integer expressions.
+		if simp, ok := simplifyBinaryIdentity(ex); ok {
+			fo.stats.FoldedExprs++
+			return simp
+		}
+		return ex
+
+	case *Cast:
+		ex.Src = fo.optExpr(ex.Src, env)
+		if folded, ok := foldCastConst(ex); ok {
+			fo.stats.FoldedExprs++
+			return folded
+		}
+		return ex
+
+	case *FieldGet:
+		ex.Base = fo.optExpr(ex.Base, env)
+		return ex
+	case *IndexGet:
+		ex.Base = fo.optExpr(ex.Base, env)
+		ex.Index = fo.optExpr(ex.Index, env)
+		return ex
+	case *StructLit:
+		for i := range ex.Fields {
+			ex.Fields[i].Val = fo.optExpr(ex.Fields[i].Val, env)
+		}
+		return ex
+	case *ArrayLit:
+		for i := range ex.Elems {
+			ex.Elems[i] = fo.optExpr(ex.Elems[i], env)
+		}
+		return ex
+	case *MakeEnum:
+		for i := range ex.Payload {
+			ex.Payload[i] = fo.optExpr(ex.Payload[i], env)
+		}
+		return ex
+	case *TagOf:
+		ex.Val = fo.optExpr(ex.Val, env)
+		return ex
+	case *MemLoad:
+		ex.Addr = fo.optExpr(ex.Addr, env)
+		return ex
+	case *MemEq:
+		ex.A = fo.optExpr(ex.A, env)
+		ex.B = fo.optExpr(ex.B, env)
+		ex.Len = fo.optExpr(ex.Len, env)
+		return ex
+	case *SliceMake:
+		ex.Ptr = fo.optExpr(ex.Ptr, env)
+		ex.Len = fo.optExpr(ex.Len, env)
+		return ex
+	case *SlicePtr:
+		ex.Slice = fo.optExpr(ex.Slice, env)
+		return ex
+	case *SliceLen:
+		ex.Slice = fo.optExpr(ex.Slice, env)
+		return ex
+	case *SliceSub:
+		ex.Slice = fo.optExpr(ex.Slice, env)
+		ex.Start = fo.optExpr(ex.Start, env)
+		ex.End = fo.optExpr(ex.End, env)
+		return ex
+	case *SimdOp:
+		for i := range ex.Args {
+			ex.Args[i] = fo.optExpr(ex.Args[i], env)
+		}
+		return ex
+	case *MathUnary:
+		ex.Arg = fo.optExpr(ex.Arg, env)
+		return ex
+	case *MathBinary:
+		ex.A = fo.optExpr(ex.A, env)
+		ex.B = fo.optExpr(ex.B, env)
+		return ex
+	case *Call:
+		for i := range ex.Args {
+			ex.Args[i] = fo.optExpr(ex.Args[i], env)
+		}
+		return ex
+	case *ChanMake:
+		ex.Cap = fo.optExpr(ex.Cap, env)
+		return ex
+	case *RecvExpr:
+		ex.Channel = fo.optExpr(ex.Channel, env)
+		return ex
+	case *TryExpr:
+		ex.Operand = fo.optExpr(ex.Operand, env)
+		return ex
+	case *HostGetProp:
+		ex.Obj = fo.optExpr(ex.Obj, env)
+		return ex
+	case *HostGetIndex:
+		ex.Obj = fo.optExpr(ex.Obj, env)
+		ex.Index = fo.optExpr(ex.Index, env)
+		return ex
+	case *HostCallMethod:
+		ex.Obj = fo.optExpr(ex.Obj, env)
+		for i := range ex.Args {
+			ex.Args[i] = fo.optExpr(ex.Args[i], env)
+		}
+		return ex
+	case *HostCallValue:
+		ex.Callee = fo.optExpr(ex.Callee, env)
+		for i := range ex.Args {
+			ex.Args[i] = fo.optExpr(ex.Args[i], env)
+		}
+		return ex
+	case *JSIntrinsic:
+		for i := range ex.Args {
+			ex.Args[i] = fo.optExpr(ex.Args[i], env)
+		}
+		return ex
+	default:
+		return e
+	}
+}
+
+func foldBinaryConst(ex *Binary) (Expr, bool) {
+	// Boolean comparisons.
+	if lb, okL := ex.Left.(*ConstBool); okL {
+		if rb, okR := ex.Right.(*ConstBool); okR {
+			switch ex.Op {
+			case "==":
+				return &ConstBool{Val: lb.Val == rb.Val}, true
+			case "!=":
+				return &ConstBool{Val: lb.Val != rb.Val}, true
+			}
+		}
+	}
+
+	// Finite float folding.
+	if lf, okL := ex.Left.(*ConstFloat); okL {
+		if rf, okR := ex.Right.(*ConstFloat); okR {
+			if math.IsNaN(lf.Val) || math.IsInf(lf.Val, 0) || math.IsNaN(rf.Val) || math.IsInf(rf.Val, 0) {
+				return nil, false
+			}
+			switch ex.Op {
+			case "+", "-", "*", "/":
+				var res float64
+				switch ex.Op {
+				case "+":
+					res = lf.Val + rf.Val
+				case "-":
+					res = lf.Val - rf.Val
+				case "*":
+					res = lf.Val * rf.Val
+				case "/":
+					if rf.Val == 0 {
+						return nil, false
+					}
+					res = lf.Val / rf.Val
+				}
+				if ex.Ty.Kind == TypeF32 {
+					res = float64(float32(res))
+				}
+				if math.IsNaN(res) || math.IsInf(res, 0) {
+					return nil, false
+				}
+				return &ConstFloat{Ty: ex.Ty, Val: res}, true
+			case "==", "!=", "<", "<=", ">", ">=":
+				switch ex.Op {
+				case "==":
+					return &ConstBool{Val: lf.Val == rf.Val}, true
+				case "!=":
+					return &ConstBool{Val: lf.Val != rf.Val}, true
+				case "<":
+					return &ConstBool{Val: lf.Val < rf.Val}, true
+				case "<=":
+					return &ConstBool{Val: lf.Val <= rf.Val}, true
+				case ">":
+					return &ConstBool{Val: lf.Val > rf.Val}, true
+				case ">=":
+					return &ConstBool{Val: lf.Val >= rf.Val}, true
+				}
+			}
+		}
+	}
+
+	li, okL := ex.Left.(*ConstInt)
+	ri, okR := ex.Right.(*ConstInt)
+	if !okL || !okR {
+		return nil, false
+	}
+
+	// Comparisons.
+	if ex.Ty.Kind == TypeBool {
+		if li.Ty.EffectiveKind() != ri.Ty.EffectiveKind() {
+			return nil, false
+		}
+		cmpTy := li.Ty
+		bits, wOK := constFoldWidth(cmpTy)
+		if !wOK {
+			return nil, false
+		}
+		if cmpTy.IsSigned() {
+			ls, rs := signExt(li.Val, bits), signExt(ri.Val, bits)
+			switch ex.Op {
+			case "==":
+				return &ConstBool{Val: ls == rs}, true
+			case "!=":
+				return &ConstBool{Val: ls != rs}, true
+			case "<":
+				return &ConstBool{Val: ls < rs}, true
+			case "<=":
+				return &ConstBool{Val: ls <= rs}, true
+			case ">":
+				return &ConstBool{Val: ls > rs}, true
+			case ">=":
+				return &ConstBool{Val: ls >= rs}, true
+			}
+		} else {
+			lu, ru := maskBits(li.Val, bits), maskBits(ri.Val, bits)
+			switch ex.Op {
+			case "==":
+				return &ConstBool{Val: lu == ru}, true
+			case "!=":
+				return &ConstBool{Val: lu != ru}, true
+			case "<":
+				return &ConstBool{Val: lu < ru}, true
+			case "<=":
+				return &ConstBool{Val: lu <= ru}, true
+			case ">":
+				return &ConstBool{Val: lu > ru}, true
+			case ">=":
+				return &ConstBool{Val: lu >= ru}, true
+			}
+		}
+		return nil, false
+	}
+
+	bits, wOK := constFoldWidth(ex.Ty)
+	if !wOK {
+		return nil, false
+	}
+	lu := maskBits(li.Val, bits)
+	ru := maskBits(ri.Val, bits)
+
+	switch ex.Op {
+	case "+":
+		return &ConstInt{Ty: ex.Ty, Val: maskBits(lu+ru, bits)}, true
+	case "-":
+		return &ConstInt{Ty: ex.Ty, Val: maskBits(lu-ru, bits)}, true
+	case "*":
+		return &ConstInt{Ty: ex.Ty, Val: maskBits(lu*ru, bits)}, true
+	case "&":
+		return &ConstInt{Ty: ex.Ty, Val: maskBits(lu&ru, bits)}, true
+	case "|":
+		return &ConstInt{Ty: ex.Ty, Val: maskBits(lu|ru, bits)}, true
+	case "^":
+		return &ConstInt{Ty: ex.Ty, Val: maskBits(lu^ru, bits)}, true
+	case "<<":
+		if ru >= uint64(bits) {
+			return nil, false
+		}
+		return &ConstInt{Ty: ex.Ty, Val: maskBits(lu<<ru, bits)}, true
+	case ">>":
+		if ru >= uint64(bits) {
+			return nil, false
+		}
+		if ex.Ty.IsSigned() {
+			return &ConstInt{Ty: ex.Ty, Val: maskBits(uint64(signExt(lu, bits)>>ru), bits)}, true
+		}
+		return &ConstInt{Ty: ex.Ty, Val: maskBits(lu>>ru, bits)}, true
+	case "/":
+		if ru == 0 {
+			return nil, false
+		}
+		if ex.Ty.IsSigned() {
+			ls, rs := signExt(lu, bits), signExt(ru, bits)
+			minVal := int64(-1) << (bits - 1)
+			if ls == minVal && rs == -1 {
+				return nil, false
+			}
+			return &ConstInt{Ty: ex.Ty, Val: maskBits(uint64(ls/rs), bits)}, true
+		}
+		return &ConstInt{Ty: ex.Ty, Val: maskBits(lu/ru, bits)}, true
+	case "%":
+		if ru == 0 {
+			return nil, false
+		}
+		if ex.Ty.IsSigned() {
+			ls, rs := signExt(lu, bits), signExt(ru, bits)
+			minVal := int64(-1) << (bits - 1)
+			if ls == minVal && rs == -1 {
+				return nil, false
+			}
+			return &ConstInt{Ty: ex.Ty, Val: maskBits(uint64(ls%rs), bits)}, true
+		}
+		return &ConstInt{Ty: ex.Ty, Val: maskBits(lu%ru, bits)}, true
+	}
+	return nil, false
+}
+
+func simplifyBinaryIdentity(ex *Binary) (Expr, bool) {
+	if !ex.Ty.IsInteger() {
+		return nil, false
+	}
+	lConst, lOK := ex.Left.(*ConstInt)
+	rConst, rOK := ex.Right.(*ConstInt)
+
+	sameType := func(e Expr) bool { return e.Type().Equal(ex.Ty) }
+
+	switch ex.Op {
+	case "+":
+		if rOK && rConst.Val == 0 && sameType(ex.Left) {
+			return ex.Left, true
+		}
+		if lOK && lConst.Val == 0 && sameType(ex.Right) {
+			return ex.Right, true
+		}
+	case "-":
+		if rOK && rConst.Val == 0 && sameType(ex.Left) {
+			return ex.Left, true
+		}
+	case "*":
+		if rOK && rConst.Val == 1 && sameType(ex.Left) {
+			return ex.Left, true
+		}
+		if lOK && lConst.Val == 1 && sameType(ex.Right) {
+			return ex.Right, true
+		}
+		if rOK && rConst.Val == 0 && isPureExpr(ex.Left) {
+			return &ConstInt{Ty: ex.Ty, Val: 0}, true
+		}
+		if lOK && lConst.Val == 0 && isPureExpr(ex.Right) {
+			return &ConstInt{Ty: ex.Ty, Val: 0}, true
+		}
+		// Strength reduction x * 2^k -> x << k strictly on fixed-width unsigned integers.
+		if ex.Ty.IsUnsigned() {
+			if bits, wOK := constFoldWidth(ex.Ty); wOK {
+				if rOK && sameType(ex.Left) {
+					rv := maskBits(rConst.Val, bits)
+					if rv > 1 && rv&(rv-1) == 0 {
+						if k := pow2Shift(rv); k > 0 && k < bits {
+							return &Binary{Op: "<<", Left: ex.Left, Right: &ConstInt{Ty: ex.Ty, Val: uint64(k)}, Ty: ex.Ty}, true
+						}
+					}
+				}
+				if lOK && sameType(ex.Right) {
+					lv := maskBits(lConst.Val, bits)
+					if lv > 1 && lv&(lv-1) == 0 {
+						if k := pow2Shift(lv); k > 0 && k < bits {
+							return &Binary{Op: "<<", Left: ex.Right, Right: &ConstInt{Ty: ex.Ty, Val: uint64(k)}, Ty: ex.Ty}, true
+						}
+					}
+				}
+			}
+		}
+	case "/":
+		if rOK && rConst.Val == 1 && sameType(ex.Left) {
+			return ex.Left, true
+		}
+	case "|", "^":
+		if rOK && rConst.Val == 0 && sameType(ex.Left) {
+			return ex.Left, true
+		}
+		if lOK && lConst.Val == 0 && sameType(ex.Right) {
+			return ex.Right, true
+		}
+	case "&":
+		if rOK && rConst.Val == 0 && isPureExpr(ex.Left) {
+			return &ConstInt{Ty: ex.Ty, Val: 0}, true
+		}
+		if lOK && lConst.Val == 0 && isPureExpr(ex.Right) {
+			return &ConstInt{Ty: ex.Ty, Val: 0}, true
+		}
+	case "<<", ">>":
+		if rOK && rConst.Val == 0 && sameType(ex.Left) {
+			return ex.Left, true
+		}
+	}
+	return nil, false
+}
+
+func foldCastConst(ex *Cast) (Expr, bool) {
+	switch src := ex.Src.(type) {
+	case *ConstInt:
+		if ex.DstTy.Kind == TypeBool {
+			return &ConstBool{Val: src.Val != 0}, true
+		}
+		if bits, ok := constFoldWidth(ex.DstTy); ok {
+			srcBits, sOK := constFoldWidth(src.Ty)
+			if !sOK {
+				return nil, false
+			}
+			v := maskBits(src.Val, srcBits)
+			if src.Ty.IsSigned() {
+				v = uint64(signExt(v, srcBits))
+			}
+			return &ConstInt{Ty: ex.DstTy, Val: maskBits(v, bits)}, true
+		}
+		if ex.DstTy.IsFloat() {
+			srcBits, sOK := constFoldWidth(src.Ty)
+			if !sOK {
+				return nil, false
+			}
+			var f float64
+			if src.Ty.IsSigned() {
+				f = float64(signExt(src.Val, srcBits))
+			} else {
+				f = float64(maskBits(src.Val, srcBits))
+			}
+			if ex.DstTy.Kind == TypeF32 {
+				f = float64(float32(f))
+			}
+			if !math.IsNaN(f) && !math.IsInf(f, 0) {
+				return &ConstFloat{Ty: ex.DstTy, Val: f}, true
+			}
+		}
+	case *ConstBool:
+		if ex.DstTy.IsInteger() {
+			var v uint64
+			if src.Val {
+				v = 1
+			}
+			return &ConstInt{Ty: ex.DstTy, Val: v}, true
+		}
+	case *ConstFloat:
+		if ex.DstTy.IsFloat() && !math.IsNaN(src.Val) && !math.IsInf(src.Val, 0) {
+			f := src.Val
+			if ex.DstTy.Kind == TypeF32 {
+				f = float64(float32(f))
+			}
+			return &ConstFloat{Ty: ex.DstTy, Val: f}, true
+		}
+	}
+	return nil, false
+}
+
+func constFoldWidth(t Type) (uint, bool) {
+	switch t.EffectiveKind() {
+	case TypeU8, TypeI8:
+		return 8, true
+	case TypeU16, TypeI16:
+		return 16, true
+	case TypeU32, TypeI32:
+		return 32, true
+	case TypeU64, TypeI64:
+		return 64, true
+	default:
+		// Exclude platform-dependent usize/isize from width-sensitive wrapping folds.
+		return 0, false
+	}
+}
+
+func maskBits(v uint64, bits uint) uint64 {
+	if bits >= 64 {
+		return v
+	}
+	return v & ((uint64(1) << bits) - 1)
+}
+
+func signExt(v uint64, bits uint) int64 {
+	if bits >= 64 {
+		return int64(v)
+	}
+	shift := 64 - bits
+	return int64(v<<shift) >> shift
+}
+
+func pow2Shift(v uint64) uint {
+	var k uint
+	for v > 1 {
+		v >>= 1
+		k++
+	}
+	return k
+}
+
+func intConstSignedVal(ci *ConstInt) int64 {
+	if bits, ok := constFoldWidth(ci.Ty); ok && ci.Ty.IsSigned() {
+		return signExt(ci.Val, bits)
+	}
+	return int64(ci.Val)
+}
+
+func emptyForRange(s *ForRange) bool {
+	ls, okL := s.Start.(*ConstInt)
+	rs, okR := s.End.(*ConstInt)
+	if !okL || !okR {
+		return false
+	}
+	if ls.Ty.IsSigned() != rs.Ty.IsSigned() {
+		return false
+	}
+	lBits, ok := constFoldWidth(ls.Ty)
+	if !ok {
+		return false
+	}
+	rBits, ok := constFoldWidth(rs.Ty)
+	if !ok {
+		return false
+	}
+	if ls.Ty.IsSigned() {
+		a, b := intConstSignedVal(ls), intConstSignedVal(rs)
+		if s.Inclusive {
+			return a > b
+		}
+		return a >= b
+	}
+	lu, ru := maskBits(ls.Val, lBits), maskBits(rs.Val, rBits)
+	if s.Inclusive {
+		return lu > ru
+	}
+	return lu >= ru
+}
+
+func blockAlwaysTerminates(stmts []Stmt) bool {
+	if len(stmts) == 0 {
+		return false
+	}
+	switch stmts[len(stmts)-1].(type) {
+	case *Return, *Fail, *Break, *Continue:
+		return true
+	default:
+		return false
+	}
+}
+
+func isPureExpr(e Expr) bool {
+	if e == nil {
+		return true
+	}
+	switch ex := e.(type) {
+	case *ConstInt, *ConstFloat, *ConstBool, *ConstStr, *ConstBytes, *ConstNull, *LocalGet, *GlobalGet:
+		return true
+	case *Unary:
+		if ex.Op == "*" {
+			return false
+		}
+		return isPureExpr(ex.Operand)
+	case *Binary:
+		if ex.Op == "/" || ex.Op == "%" || ex.Op == "<<" || ex.Op == ">>" {
+			return false // May trap on div-by-zero or invoke UB on shift >= width.
+		}
+		return isPureExpr(ex.Left) && isPureExpr(ex.Right)
+	case *Cast:
+		return isPureExpr(ex.Src)
+	default:
+		return false
+	}
+}
+
+func isTriviallyDeadEval(e Expr) bool {
+	switch e.(type) {
+	case *ConstInt, *ConstFloat, *ConstBool, *ConstStr, *ConstNull, *LocalGet:
+		return true
+	default:
+		return false
+	}
+}
+
+func cloneConstOrLocal(e Expr) Expr {
+	switch v := e.(type) {
+	case *ConstInt:
+		c := *v
+		return &c
+	case *ConstFloat:
+		c := *v
+		return &c
+	case *ConstBool:
+		c := *v
+		return &c
+	case *ConstStr:
+		c := *v
+		return &c
+	case *LocalGet:
+		c := *v
+		return &c
+	default:
+		return e
+	}
+}
+
+func eliminateDeadFuncs(mod *Module, keep map[string]bool) int {
+	if len(mod.Funcs) == 0 {
+		return 0
+	}
+	byName := make(map[string]*Func, len(mod.Funcs))
+	for _, fn := range mod.Funcs {
+		if fn != nil {
+			byName[fn.Name] = fn
+		}
+	}
+
+	live := make(map[string]bool)
+	var queue []string
+	mark := func(name string) {
+		if name == "" || live[name] {
+			return
+		}
+		if _, ok := byName[name]; ok {
+			live[name] = true
+			queue = append(queue, name)
+		}
+	}
+
+	for _, fn := range mod.Funcs {
+		if fn == nil {
+			continue
+		}
+		isRoot := fn.Pub || fn.ExportName != "" || fn.Name == "main" ||
+			fn.IsTest || fn.IsVerify ||
+			strings.HasPrefix(fn.Name, "test_") ||
+			strings.HasPrefix(fn.Name, "__test_") ||
+			strings.HasPrefix(fn.Name, "__verify_") ||
+			(keep != nil && (keep[fn.Name] || (fn.ExportName != "" && keep[fn.ExportName])))
+		if !isRoot {
+			for _, attr := range fn.Attrs {
+				if attr == "island" || attr == "export" || strings.HasPrefix(attr, "export(") || strings.HasPrefix(attr, "grad_of:") {
+					isRoot = true
+					break
+				}
+			}
+		}
+		if isRoot {
+			mark(fn.Name)
+		}
+	}
+	for _, v := range mod.Verifies {
+		if v != nil {
+			mark(v.FuncName)
+		}
+	}
+
+	for len(queue) > 0 {
+		cur := byName[queue[0]]
+		queue = queue[1:]
+		for _, callee := range cur.DirectCallees() {
+			mark(callee)
+		}
+	}
+
+	kept := make([]*Func, 0, len(mod.Funcs))
+	removed := 0
+	for _, fn := range mod.Funcs {
+		if fn == nil {
+			continue
+		}
+		if live[fn.Name] {
+			kept = append(kept, fn)
+		} else {
+			removed++
+		}
+	}
+	if removed > 0 {
+		mod.Funcs = kept
+	}
+	return removed
+}
