@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -40,14 +41,44 @@ func cmdRun(args []string) (int, error) {
 		if err != nil {
 			return 1, fmt.Errorf("read %s: %w", inFile, err)
 		}
-		compiled, rawDiags, cerr := frontend.CompileForTarget(inFile, src, ir.TargetC23)
-		if cerr != nil {
-			if len(rawDiags) > 0 {
-				return 1, fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, rawDiags))
+		if strings.Contains(string(src), "import std::") {
+			tmpDir, terr := os.MkdirTemp("", "kuda-single-std-*")
+			if terr != nil {
+				return 1, terr
 			}
-			return 1, cerr
+			defer os.RemoveAll(tmpDir)
+			srcDir := filepath.Join(tmpDir, "src")
+			if merr := os.MkdirAll(srcDir, 0o755); merr != nil {
+				return 1, merr
+			}
+			pkgName := defaultStem(inFile)
+			manifest := fmt.Sprintf("[package]\nname = %q\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"c23\"]\n", pkgName)
+			mPath := filepath.Join(tmpDir, pkg.DefaultManifestFile)
+			if werr := os.WriteFile(mPath, []byte(manifest), 0o600); werr != nil {
+				return 1, werr
+			}
+			if werr := os.WriteFile(filepath.Join(srcDir, "main.kd"), src, 0o600); werr != nil {
+				return 1, werr
+			}
+			mod, _, err = pkg.CompileProject(mPath, pkg.Options{
+				Target:              ir.TargetC23,
+				PtrSize:             8,
+				DisableCache:        true,
+				EnforceCapabilities: true,
+			})
+			if err != nil {
+				return 1, err
+			}
+		} else {
+			compiled, rawDiags, cerr := frontend.CompileForTarget(inFile, src, ir.TargetC23)
+			if cerr != nil {
+				if len(rawDiags) > 0 {
+					return 1, fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, rawDiags))
+				}
+				return 1, cerr
+			}
+			mod = compiled
 		}
-		mod = compiled
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

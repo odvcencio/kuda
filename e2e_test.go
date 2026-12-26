@@ -1632,16 +1632,16 @@ func TestE2E_Phase8VerifiableKDMCheckout(t *testing.T) {
 		}
 	}
 
-	// 5. Diagnostic catalog covers KD3006, KD3007, KD6007 & KD6008 (50 total)
-	for _, code := range []string{"KD3006", "KD3007", "KD6007", "KD6008"} {
+	// 5. Diagnostic catalog covers KD2701-KD2703, KD3006-KD3007 & KD6007-KD6008 (53 total)
+	for _, code := range []string{"KD2701", "KD2702", "KD2703", "KD3006", "KD3007", "KD6007", "KD6008"} {
 		dOut, _, _ := runLC(t, "explain-error", code)
 		if !strings.Contains(dOut, code) {
 			t.Fatalf("explain-error %s missing code:\n%s", code, dOut)
 		}
 	}
 	allOut, _, _ := runLC(t, "explain-error", "--all")
-	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 50 {
-		t.Fatalf("expected 50 documented KDxxxx codes, got %d", got)
+	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 53 {
+		t.Fatalf("expected 53 documented KDxxxx codes, got %d", got)
 	}
 }
 
@@ -1961,5 +1961,70 @@ func TestE2E_Phase10To12MultiPlatformConcurrencyAndFullStackKDM(t *testing.T) {
 	_ = mResp.Body.Close()
 	if mResp.StatusCode != http.StatusOK || !json.Valid(mRaw) || !strings.Contains(string(mRaw), "subscribe") {
 		t.Fatalf("unexpected /webmcp.json: status=%d body=%s", mResp.StatusCode, string(mRaw))
+	}
+}
+
+func TestE2E_Phase13EosTurboQuantAndFSM(t *testing.T) {
+	requireFTLC(t)
+	tmp := t.TempDir()
+
+	// 1. `@fsm` + `std::turboquant` showcase (`examples/fsm_tx.kd`)
+	chkOut, _, _ := runLC(t, "check", "examples/fsm_tx.kd")
+	if !strings.Contains(chkOut, "diags=0") {
+		t.Fatalf("fsm_tx check failed:\n%s", chkOut)
+	}
+	mmdDir := filepath.Join(tmp, "mmd")
+	verOut, _, _ := runLC(t, "verify", "examples/fsm_tx.kd", "--mermaid-out", mmdDir)
+	if !strings.Contains(verOut, "all_verified=true") || !strings.Contains(verOut, "trap_sccs=[]") {
+		t.Fatalf("fsm_tx verify failed:\n%s", verOut)
+	}
+	mmdRaw, err := os.ReadFile(filepath.Join(mmdDir, "TxState.mmd"))
+	if err != nil || !strings.Contains(string(mmdRaw), "stateDiagram-v2") {
+		t.Fatalf("expected TxState.mmd stateDiagram-v2: err=%v body=%s", err, string(mmdRaw))
+	}
+	runOut, _, _ := runLC(t, "run", "examples/fsm_tx.kd")
+	if !strings.Contains(runOut, "FSM_TQ_OK states=4 term=true") {
+		t.Fatalf("fsm_tx run failed:\n%s", runOut)
+	}
+
+	// 2. `kuda eos verify` & `kuda eos compile` on `examples/score.eos`
+	leanPath := filepath.Join(tmp, "score.lean")
+	eosVerOut, _, _ := runLC(t, "eos", "verify", "examples/score.eos", "--lean-out", leanPath)
+	if !strings.Contains(eosVerOut, "ok=true") || !strings.Contains(eosVerOut, "within_budget=true") {
+		t.Fatalf("eos verify failed:\n%s", eosVerOut)
+	}
+	if st, err := os.Stat(leanPath); err != nil || st.Size() == 0 {
+		t.Fatalf("expected non-empty %s: err=%v", leanPath, err)
+	}
+
+	eosOut := filepath.Join(tmp, "score_out")
+	eosCmpOut, _, _ := runLC(t, "eos", "compile", "examples/score.eos", "--out-dir", eosOut)
+	if !strings.Contains(eosCmpOut, "c23_zero_alloc=true") {
+		t.Fatalf("eos compile failed:\n%s", eosCmpOut)
+	}
+	for _, ext := range []string{".ptx", ".metal", ".comp.glsl", ".wgsl", ".wasm", ".mll.receipt.json"} {
+		matches, _ := filepath.Glob(filepath.Join(eosOut, "*"+ext))
+		if len(matches) == 0 {
+			t.Fatalf("expected emitted *%s artifact in %s", ext, eosOut)
+		}
+		if st, err := os.Stat(matches[0]); err != nil || st.Size() == 0 {
+			t.Fatalf("empty artifact %s: err=%v", matches[0], err)
+		}
+	}
+
+	// 3. Diagnostic catalog covers KD2701..KD2703 (`53/53`)
+	for _, code := range []string{"KD2701", "KD2702", "KD2703"} {
+		dOut, _, _ := runLC(t, "explain-error", code)
+		if !strings.Contains(dOut, code) {
+			t.Fatalf("explain-error %s missing code:\n%s", code, dOut)
+		}
+	}
+	allJSON, _, _ := runLC(t, "explain-error", "--all", "--json")
+	var entries []map[string]any
+	if err := json.Unmarshal([]byte(allJSON), &entries); err != nil {
+		t.Fatalf("unmarshal explain-error --all --json: %v", err)
+	}
+	if len(entries) != 53 {
+		t.Fatalf("expected 53 KDxxxx JSON entries, got %d", len(entries))
 	}
 }

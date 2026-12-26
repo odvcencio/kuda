@@ -34,6 +34,8 @@ func run(args []string) int {
 		err = cmdDoc(rest)
 	case "arb":
 		exitCode, err = cmdArb(rest)
+	case "eos":
+		exitCode, err = cmdEOS(rest)
 	case "bootstrap":
 		exitCode, err = cmdBootstrap(rest)
 	case "build":
@@ -129,12 +131,14 @@ Commands:
                           Incremental overlay Merkle check, .kdm safety/A11y check, or multi-file project verification
   test <dir|file|kuda.toml>
                           Merkle reverse-DAG test selection & hermetic execution
-  verify [--emit-tla dir] [--emit-lean dir] <file.kd>
-                          Deterministic PBT, static contracts, rfork attenuation, deadlock-freedom, resource budgets, & TLA+/Lean 4 export
+  verify [--emit-tla dir] [--emit-lean dir] [--mermaid-out dir] <file.kd>
+                          Deterministic PBT, static contracts, rfork attenuation, deadlock-freedom, resource budgets, @fsm verification, & TLA+/Lean 4/Mermaid export
   verify [--tla-out dir] [--lean-out dir] [--proof-out path] [--max-states N] [--json] <file.kdm>
                           Formally verify .kdm @island components (DAG, BFS safety, Tarjan liveness, TLA+/Lean 4, .kdmproof.json)
   arb <compile|verify|eval> <file.arb> [--out-dir dir] [--json]
                           Compile, formally verify (TLA+/Lean 4), or evaluate Arbiter DSL policies
+  eos <verify|compile> <file.eos> [--vram-budget bytes] [--lean-out file] [--out-dir dir] [--json]
+                          Verify (shapes, VRAM, Lean 4) or 6-target compile Eos inference pipelines (PTX/MSL/SPIR-V/WGSL/C23/GoPkg/WASM32)
   bootstrap [--json] [--keep-dir dir] [--skip-parser-parity]
                           Run Stage-1->2->3 self-hosting cryptographic fixed-point bootstrap
   fmt [-w] [--check] <file.kd|file.kdm>

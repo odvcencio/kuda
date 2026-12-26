@@ -30,6 +30,7 @@ func cmdVerify(args []string) (int, error) {
 	includeTests := fs.Bool("include-tests", false, "also execute test \"...\" blocks")
 	emitTLA := fs.String("emit-tla", "", "export TLC-ready .tla + .cfg model files into dir")
 	emitLean := fs.String("emit-lean", "", "export Lean 4 .lean proof-obligation module into dir")
+	mermaidOut := fs.String("mermaid-out", "", "export @fsm Mermaid stateDiagram-v2 (.mmd) files into dir")
 	asJSON := fs.Bool("json", false, "print verification report as JSON")
 	inFile, _, err := parseInterspersed(fs, args)
 	if err != nil {
@@ -68,6 +69,44 @@ func cmdVerify(args []string) (int, error) {
 
 	concRep := verify.VerifyConcurrency(mod)
 	budgetRep := verify.VerifyResourceBudgets(mod)
+	fsmRep := verify.VerifyFSMs(mod)
+	if fsmRep != nil && len(fsmRep.FSMs) > 0 {
+		specs, serr := verify.ParseFSMSpecs(mod)
+		if serr == nil {
+			for _, sp := range specs {
+				if *emitTLA != "" {
+					if err := os.MkdirAll(*emitTLA, 0o755); err != nil {
+						return 1, err
+					}
+					if tb, terr := verify.EmitFSMTLA(sp); terr == nil {
+						if tb.TLA != "" {
+							_ = os.WriteFile(filepath.Join(*emitTLA, sp.Name+".tla"), []byte(tb.TLA), 0o644)
+						}
+						if tb.CFG != "" {
+							_ = os.WriteFile(filepath.Join(*emitTLA, sp.Name+".cfg"), []byte(tb.CFG), 0o644)
+						}
+					}
+				}
+				if *emitLean != "" {
+					if err := os.MkdirAll(*emitLean, 0o755); err != nil {
+						return 1, err
+					}
+					if leanSrc, lerr := verify.EmitFSMLean(sp); lerr == nil && leanSrc != "" {
+						_ = os.WriteFile(filepath.Join(*emitLean, sp.Name+".lean"), []byte(leanSrc), 0o644)
+					}
+				}
+				if *mermaidOut != "" {
+					if err := os.MkdirAll(*mermaidOut, 0o755); err != nil {
+						return 1, err
+					}
+					mmd := verify.EmitFSMMermaid(sp)
+					if err := os.WriteFile(filepath.Join(*mermaidOut, sp.Name+".mmd"), []byte(mmd), 0o644); err != nil {
+						return 1, err
+					}
+				}
+			}
+		}
+	}
 	hasDeclaredBudget := false
 	if budgetRep != nil {
 		for _, fn := range budgetRep.Functions {
@@ -84,11 +123,13 @@ func cmdVerify(args []string) (int, error) {
 			Contracts   *verify.ContractReport    `json:"contracts,omitempty"`
 			Concurrency *verify.ConcurrencyReport `json:"concurrency,omitempty"`
 			Budgets     *verify.BudgetReport      `json:"budgets,omitempty"`
+			FSMs        *verify.FSMReport         `json:"fsms,omitempty"`
 		}{
 			ModuleReport: rep,
 			Contracts:    contractRep,
 			Concurrency:  concRep,
 			Budgets:      budgetRep,
+			FSMs:         fsmRep,
 		}
 		raw, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
@@ -114,6 +155,9 @@ func cmdVerify(args []string) (int, error) {
 		if budgetRep != nil && (!budgetRep.OK || hasDeclaredBudget || budgetRep.PeakArenaBytes > 0 || budgetRep.MaxThreads > 1) {
 			fmt.Print(budgetRep.Format())
 		}
+		if fsmRep != nil && (len(fsmRep.FSMs) > 0 || len(fsmRep.Errors) > 0) {
+			fmt.Print(fsmRep.Format())
+		}
 		if len(rep.TLAFiles) > 0 {
 			fmt.Printf("  tla+:   %v\n", rep.TLAFiles)
 		}
@@ -124,12 +168,14 @@ func cmdVerify(args []string) (int, error) {
 	contractsOK := contractRep == nil || (contractRep.Summary.Counterexamples == 0 && contractRep.Summary.AttenuationOK)
 	concOK := concRep == nil || concRep.DeadlockFree
 	budgetOK := budgetRep == nil || budgetRep.OK
+	fsmOK := fsmRep == nil || fsmRep.AllVerified
 	hasChecks := len(rep.Reports) > 0 ||
 		(contractRep != nil && (contractRep.Summary.TotalObligations > 0 || contractRep.Attenuation != nil)) ||
 		(concRep != nil && len(concRep.Functions) > 0) ||
+		(fsmRep != nil && len(fsmRep.FSMs) > 0) ||
 		hasDeclaredBudget ||
 		(budgetRep != nil && len(budgetRep.Violations) > 0)
-	if rep.Failed > 0 || !contractsOK || !concOK || !budgetOK || !hasChecks {
+	if rep.Failed > 0 || !contractsOK || !concOK || !budgetOK || !fsmOK || !hasChecks {
 		return 1, nil
 	}
 	return 0, nil
