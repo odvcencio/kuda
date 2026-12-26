@@ -220,3 +220,167 @@ pub component UnsafeCard() {
 		t.Fatalf("host path leaked in %s", tmPath)
 	}
 }
+
+func TestKDMLSPFormalVerificationLiveDiagnosticsAndHover(t *testing.T) {
+	const verifiedCheckout = `package shop;
+
+@island pub component Checkout() uses /dom/checkout:rw {
+  signal step: i64 = 0;
+  signal items: i64 = 1;
+  signal locked: bool = false;
+  derived total_cents: i64 = items * 1500;
+
+  @invariant(step >= 0 && step <= 3)
+  @invariant(items >= 0 && items <= 5)
+  @invariant(step != 1 || locked)
+  @invariant(step != 2 || items > 0)
+  @eventually(step == 0 || step == 2 || step == 3)
+  @fair(on_ok)
+  @fair(on_err)
+
+  @requires(step == 0 && items < 5)
+  @ensures(items == old(items) + 1)
+  fn add_item() {
+    items = items + 1;
+  }
+
+  @requires(step == 0 && items > 0)
+  @ensures(items == old(items) - 1)
+  fn remove_item() {
+    items = items - 1;
+  }
+
+  fn submit() {
+    if (!locked && step == 0 && items > 0) {
+      locked = true;
+      step = 1;
+    }
+  }
+
+  fn on_ok() {
+    if (step == 1) {
+      locked = false;
+      step = 2;
+    }
+  }
+
+  fn on_err() {
+    if (step == 1) {
+      locked = false;
+      step = 3;
+    }
+  }
+
+  fn retry() {
+    if (step == 3) {
+      locked = false;
+      step = 0;
+    }
+  }
+
+  fn reset() {
+    if (step == 2) {
+      locked = false;
+      items = 1;
+      step = 0;
+    }
+  }
+
+  <div>
+    <span>{step}</span>
+    <button type="button" @click={submit}>Pay</button>
+  </div>
+}
+`
+	buggyCheckout := strings.Replace(verifiedCheckout, "if (!locked && step == 0 && items > 0)", "if (!locked && step == 0)", 1)
+
+	srv, err := lsp.NewServer(nil, nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	client := newFramedClient(t, srv)
+	buggyURI := "file:///workspace/buggy_checkout.kdm"
+	goodURI := "file:///workspace/checkout.kdm"
+
+	resps, notifs := client.sendAll([]map[string]any{
+		{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}},
+		{"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": map[string]any{
+			"textDocument": map[string]any{"uri": buggyURI, "version": 1, "text": buggyCheckout},
+		}},
+		{"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": map[string]any{
+			"textDocument": map[string]any{"uri": goodURI, "version": 1, "text": verifiedCheckout},
+		}},
+		{"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": map[string]any{
+			"textDocument": map[string]any{"uri": goodURI},
+			"position":     lsp.Position{Line: 2, Character: 25}, // Checkout
+		}},
+		{"jsonrpc": "2.0", "method": "textDocument/didChange", "params": map[string]any{
+			"textDocument": map[string]any{"uri": goodURI, "version": 2},
+			"contentChanges": []map[string]any{{
+				"range": map[string]any{"start": map[string]any{"line": 6, "character": 0}, "end": map[string]any{"line": 6, "character": 0}},
+				"text":  "  @\n",
+			}},
+		}},
+		{"jsonrpc": "2.0", "id": 3, "method": "textDocument/completion", "params": map[string]any{
+			"textDocument": map[string]any{"uri": goodURI},
+			"position":     lsp.Position{Line: 6, Character: 3},
+		}},
+	})
+
+	// 1. Buggy empty-cart Checkout publishes live KD6008 with counterexample trace & codeDescription URL.
+	foundBuggyKD6008 := false
+	goodInitialDiags := -1
+	for _, n := range notifs {
+		raw, _ := json.Marshal(n["params"])
+		var p struct {
+			URI         string           `json:"uri"`
+			Version     int              `json:"version"`
+			Diagnostics []lsp.Diagnostic `json:"diagnostics"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		if p.URI == buggyURI {
+			for _, d := range p.Diagnostics {
+				if d.Code == "KD6008" &&
+					strings.Contains(d.Message, "remove_item") &&
+					strings.Contains(d.Message, "submit") &&
+					d.CodeDescription != nil &&
+					d.CodeDescription.Href == "https://github.com/odvcencio/kuda/blob/main/docs/SPEC.md#KD6008" {
+					foundBuggyKD6008 = true
+				}
+			}
+		}
+		if p.URI == goodURI && p.Version == 1 {
+			goodInitialDiags = len(p.Diagnostics)
+		}
+	}
+	if !foundBuggyKD6008 {
+		t.Fatalf("expected live KD6008 diagnostic with remove_item->submit counterexample trace, got notifs=%+v", notifs)
+	}
+	if goodInitialDiags != 0 {
+		t.Fatalf("expected 0 diagnostics on verified checkout.kdm, got %d", goodInitialDiags)
+	}
+
+	// 2. Hover on verified Checkout returns formal proof summary.
+	var hv lsp.Hover
+	_ = json.Unmarshal(resps[2], &hv)
+	for _, want := range []string{"Verified (`true`)", "states=21, edges=35", "4` invariants proven", "1` liveness proven", "DAG depth=1", "0 dead handlers"} {
+		if !strings.Contains(hv.Contents.Value, want) {
+			t.Fatalf("Checkout hover missing %q:\n%s", want, hv.Contents.Value)
+		}
+	}
+
+	// 3. Spec annotations appear in `@` completion.
+	var comp lsp.CompletionList
+	_ = json.Unmarshal(resps[3], &comp)
+	var labels []string
+	for _, it := range comp.Items {
+		labels = append(labels, it.Label)
+	}
+	for _, want := range []string{"@invariant", "@eventually", "@fair", "@requires", "@ensures"} {
+		if !slices.Contains(labels, want) {
+			t.Fatalf(".kdm spec completion missing %q (got: %v)", want, labels)
+		}
+	}
+}

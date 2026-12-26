@@ -14,12 +14,57 @@ func isKDMURI(uri string) bool {
 	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(uri)), ".kdm")
 }
 
+func hasKDMSpecsOrDerived(file *kdm.File) bool {
+	if file == nil {
+		return false
+	}
+	for _, comp := range file.Components {
+		if !comp.Island {
+			continue
+		}
+		for _, d := range comp.Decls {
+			switch x := d.(type) {
+			case *kdm.InvariantDecl, *kdm.EventuallyDecl, *kdm.FairDecl, *kdm.DerivedDecl:
+				return true
+			case *kdm.FnDecl:
+				if len(x.Specs) > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (s *Server) refreshKDMDocLocked(doc *openDoc) {
 	file, diags := kdm.Parse(doc.path, doc.src)
 	if file != nil {
 		diags = append(diags, kdm.Check(file)...)
 	}
 	doc.kdmFile = file
+	doc.kdmProofs = nil
+	if file != nil && !kdm.HasErrors(diags) && hasKDMSpecsOrDerived(file) {
+		vrep := kdm.VerifyFile(file, doc.src, kdm.VerifyOptions{MaxStates: 10000})
+		if vrep != nil {
+			if len(vrep.Components) > 0 {
+				doc.kdmProofs = make(map[string]*kdm.ComponentProof, len(vrep.Components))
+				for _, cp := range vrep.Components {
+					doc.kdmProofs[cp.Component] = cp
+				}
+			}
+			seen := make(map[string]bool, len(diags))
+			for _, d := range diags {
+				seen[d.Code+"\x00"+d.Message] = true
+			}
+			for _, d := range vrep.Diagnostics {
+				key := d.Code + "\x00" + d.Message
+				if !seen[key] {
+					seen[key] = true
+					diags = append(diags, d)
+				}
+			}
+		}
+	}
 	doc.kdmDiags = diags
 
 	lspDiags := make([]Diagnostic, 0, len(diags))
@@ -140,16 +185,22 @@ func kdmCodeAction(doc *openDoc) []CodeAction {
 }
 
 var kdmDirectiveDocs = map[string]string{
-	"if":      "`@if (cond) { ... }` — Zero-VDOM conditional markup branch (supports `@else if` and `@else`).",
-	"else":    "`@else { ... }` — Fallback branch for `@if`.",
-	"for":     "`@for (item in items) key={item.id} { ... }` — Keyed loop (key required in `@island` per `KD6004`).",
-	"match":   "`@match (expr) { Variant(x) => { ... }, _ => { ... } }` — Exhaustive markup pattern match.",
-	"click":   "`@click={handler}` — Typed click event binding lowered to Plan 9 `/dom` dispatch (replaces forbidden raw `onclick`).",
-	"input":   "`@input={handler}` — Typed input event binding lowered to Plan 9 `/dom` dispatch.",
-	"submit":  "`@submit={handler}` — Typed form submit event binding (supports `.prevent`).",
-	"island":  "`@island component Name(...) uses /dom/...:rw { ... }` — Compiles to a sub-2 KiB freestanding WASM32 + binary GSXM patch bundle.",
-	"signal":  "`signal name: Type = init;` — Reactive state inside an `@island` component.",
-	"derived": "`derived name: Type = expr;` — Reactive derived binding inside an `@island` component.",
+	"if":         "`@if (cond) { ... }` — Zero-VDOM conditional markup branch (supports `@else if` and `@else`).",
+	"else":       "`@else { ... }` — Fallback branch for `@if`.",
+	"for":        "`@for (item in items) key={item.id} { ... }` — Keyed loop (key required in `@island` per `KD6004`).",
+	"match":      "`@match (expr) { Variant(x) => { ... }, _ => { ... } }` — Exhaustive markup pattern match.",
+	"click":      "`@click={handler}` — Typed click event binding lowered to Plan 9 `/dom` dispatch (replaces forbidden raw `onclick`).",
+	"input":      "`@input={handler}` — Typed input event binding lowered to Plan 9 `/dom` dispatch.",
+	"submit":     "`@submit={handler}` — Typed form submit event binding (supports `.prevent`).",
+	"island":     "`@island component Name(...) uses /dom/...:rw { ... }` — Compiles to a sub-2 KiB freestanding WASM32 + binary GSXM patch bundle.",
+	"invariant":  "`@invariant(expr)` — Formal safety property proven across every reachable `@island` state (`KD6008` on counterexample).",
+	"eventually": "`@eventually(expr)` — Formal temporal liveness property (`<> P`) checked via Tarjan SCC with `FairnessWeak`.",
+	"fair":       "`@fair(handler)` — Assumes weak fairness (`WF_vars`) on handler progress for `@eventually` liveness proofs.",
+	"requires":   "`@requires(expr)` — Handler precondition contract verified before transitions execute.",
+	"ensures":    "`@ensures(expr)` — Handler postcondition contract supporting `old(signal)` pre-state references.",
+	"old":        "`old(signal)` — Pre-transition value of a reactive signal inside `@ensures(...)`.",
+	"signal":     "`signal name: Type = init;` — Reactive state inside an `@island` component.",
+	"derived":    "`derived name: Type = expr;` — Reactive derived binding inside an `@island` component.",
 }
 
 var kdmTagDocs = map[string]string{
@@ -263,6 +314,21 @@ func formatKDMComponentHover(doc *openDoc, comp *kdm.ComponentDecl) string {
 			}
 		}
 		fmt.Fprintf(&b, "\n\n**@island**: `%d` signal(s), `%d` derived, `%d` fn handler(s)", nSig, nDer, nFn)
+		if cp := doc.kdmProofs[comp.Name]; cp != nil {
+			if cp.Verified {
+				exhaustLabel := "bounded"
+				if cp.Exhausted {
+					exhaustLabel = "exhausted"
+				}
+				fmt.Fprintf(&b, "\n\n**Formal Proof**: Verified (`true`)\n- `states=%d, edges=%d` (%s)\n- `%d` invariants proven · `%d` ensures proven · `%d` liveness proven\n- `DAG depth=%d` · `%d dead handlers`",
+					cp.StatesExplored, cp.TransitionsExplored, exhaustLabel,
+					len(cp.InvariantsProven), len(cp.EnsuresProven), len(cp.LivenessProven),
+					cp.DAG.MaxDepth, len(cp.DeadHandlers))
+			} else {
+				fmt.Fprintf(&b, "\n\n**Formal Proof**: Failed (`false`) — `%d` counterexample(s), `states=%d, edges=%d`",
+					len(cp.Counterexamples), cp.StatesExplored, cp.TransitionsExplored)
+			}
+		}
 	} else {
 		b.WriteString("\n\n*Static component (`0 B` client JS/WASM)*")
 	}
@@ -372,7 +438,7 @@ func kdmCompletion(doc *openDoc, pos Position) CompletionList {
 		items = append(items, it)
 	}
 
-	// 1. `@` directives & event handlers.
+	// 1. `@` directives, event handlers, and formal spec annotations.
 	if atIdx := strings.LastIndexByte(prefix, '@'); atIdx >= 0 && !strings.ContainsAny(prefix[atIdx+1:], " \t(),;\"'{}<>") {
 		directives := []struct{ label, insert, doc string }{
 			{"if", "if (cond) {\n  \n}", kdmDirectiveDocs["if"]},
@@ -383,6 +449,11 @@ func kdmCompletion(doc *openDoc, pos Position) CompletionList {
 			{"input", "input={handler}", kdmDirectiveDocs["input"]},
 			{"submit", "submit={handler}", kdmDirectiveDocs["submit"]},
 			{"island", "island component Name() uses /dom/name:rw {\n  \n}", kdmDirectiveDocs["island"]},
+			{"invariant", "invariant(cond)", kdmDirectiveDocs["invariant"]},
+			{"eventually", "eventually(cond)", kdmDirectiveDocs["eventually"]},
+			{"fair", "fair(handler)", kdmDirectiveDocs["fair"]},
+			{"requires", "requires(cond)", kdmDirectiveDocs["requires"]},
+			{"ensures", "ensures(cond == old(cond) + 1)", kdmDirectiveDocs["ensures"]},
 		}
 		for _, d := range directives {
 			add(CompletionItem{Label: "@" + d.label, Kind: 14, Detail: ".kdm directive", Documentation: d.doc, InsertText: d.insert})
@@ -413,9 +484,10 @@ func kdmCompletion(doc *openDoc, pos Position) CompletionList {
 	}
 
 	// 4. General .kdm completions.
-	for _, d := range []string{"@if", "@for", "@match", "@click", "@input", "@submit", "@island"} {
+	for _, d := range []string{"@if", "@for", "@match", "@click", "@input", "@submit", "@island", "@invariant", "@eventually", "@fair", "@requires", "@ensures"} {
 		add(CompletionItem{Label: d, Kind: 14, Detail: ".kdm directive", Documentation: kdmDirectiveDocs[strings.TrimPrefix(d, "@")]})
 	}
+	add(CompletionItem{Label: "old(", Kind: 3, Detail: "pre-transition signal value", Documentation: kdmDirectiveDocs["old"], InsertText: "old(signal)"})
 	for _, tag := range []struct{ label, insert string }{
 		{"<Slot />", "<Slot />"},
 		{"<Link", `<Link href="/" prefetch="hover" transition>`},

@@ -138,7 +138,8 @@ func getPrompt(name string, args map[string]string) (string, []PromptMessage, er
 								"2. Co-locate hash-scoped CSS inside `<style>` (no raw `@import`, `javascript:`, or `expression(`; pass KD6005).\n"+
 								"3. Use typed `@click={handler}` / `@input={handler}` / `@submit={handler}` bindings — NEVER raw `onclick=\"...\"` (KD6001) or `<script>` tags (KD6002).\n"+
 								"4. For interactive state (when interactive=\"true\"), declare `@island component Name(...) uses /dom/<id>:rw { signal ...; derived ...; fn ... }` with explicit `key={...}` on `@for` loops (KD6004).\n"+
-								"5. Format with `kuda_fmt` (filename=\"page.kdm\"), verify 0 diagnostics with `kuda_kdm_check`, and compile via `kuda_kdm_build` checking `client_wasm_bytes` (0 for static, <2 KiB for islands) and Nonce CSP + SRI sha384.",
+								"5. Add formal component specs inside `@island` (`@invariant(...)`, `@eventually(...)`, `@fair(handler)`, `@requires(...)`, `@ensures(... old(...))`) to guarantee DAG acyclicity (KD6007), safety, and stuck-spinner freedom (KD6008).\n"+
+								"6. Format with `kuda_fmt` (filename=\"page.kdm\"), check with `kuda_kdm_check`, prove with `kuda_kdm_verify` (bind_wasm=true), and compile via `kuda_kdm_build` checking `client_wasm_bytes` (0 for static, <2 KiB for islands) and Nonce CSP + SRI sha384.",
 							purpose, interactive,
 						),
 					},

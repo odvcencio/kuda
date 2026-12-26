@@ -122,6 +122,7 @@ type openDoc struct {
 	src        []byte
 	kdmFile    *kdm.File
 	kdmDiags   []kdm.Diagnostic
+	kdmProofs  map[string]*kdm.ComponentProof
 }
 
 type stdlibCatalog struct {

@@ -112,6 +112,18 @@ func TestDiagCatalogGoodExamplesParseCleanly(t *testing.T) {
 				t.Fatalf("%s GoodExample failed kdm.Check (expected 0 diagnostics):\n%s\ndiags:\n%s",
 					doc.Code, doc.GoodExample, kdm.RenderDiagnostics(checkDiags))
 			}
+			if doc.Code == "KD6007" || doc.Code == "KD6008" {
+				prog, compDiags, cerr := kdm.Compile(doc.Code+".kdm", []byte(doc.GoodExample))
+				if cerr != nil || len(compDiags) > 0 {
+					t.Fatalf("%s GoodExample failed kdm.Compile: %v\ndiags:\n%s",
+						doc.Code, cerr, kdm.RenderDiagnostics(compDiags))
+				}
+				rep := kdm.VerifyProgram(prog, []byte(doc.GoodExample))
+				if !rep.Verified || len(rep.Diagnostics) > 0 {
+					t.Fatalf("%s GoodExample failed kdm.VerifyProgram: verified=%v diags=%s",
+						doc.Code, rep.Verified, kdm.RenderDiagnostics(rep.Diagnostics))
+				}
+			}
 			continue
 		}
 		tree, perr := parser.Parse([]byte(doc.GoodExample))

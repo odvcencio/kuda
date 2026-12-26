@@ -103,8 +103,8 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 	if err := json.Unmarshal(toolsBytes, &toolList); err != nil {
 		t.Fatal(err)
 	}
-	if len(toolList.Tools) != 14 {
-		t.Fatalf("expected 14 registered tools, got %d", len(toolList.Tools))
+	if len(toolList.Tools) != 15 {
+		t.Fatalf("expected 15 registered tools, got %d", len(toolList.Tools))
 	}
 	for _, td := range toolList.Tools {
 		var schema map[string]any
@@ -425,6 +425,79 @@ pub component Bad() {
 	}))
 	if kdmFmt["ok"] != true || !strings.Contains(fmt.Sprint(kdmFmt["formatted"]), "pub component C()") {
 		t.Fatalf("unexpected kuda_fmt .kdm result: %+v", kdmFmt)
+	}
+
+	// 13. kuda_kdm_verify on clean verified Checkout (21 states, Lean CST valid, sha384- bound) and buggy empty-cart Checkout (KD6008 trace).
+	const verifiedCheckout = `package shop;
+@island pub component Checkout() uses /dom/checkout:rw {
+  signal step: i64 = 0;
+  signal items: i64 = 1;
+  signal locked: bool = false;
+  derived total_cents: i64 = items * 1500;
+  derived can_submit: bool = step == 0 && items > 0 && !locked;
+
+  @invariant(step >= 0 && step <= 3)
+  @invariant(items >= 0 && items <= 5)
+  @invariant(step != 1 || locked)
+  @invariant(step != 2 || items > 0)
+  @eventually(step == 0 || step == 2 || step == 3)
+  @fair(on_ok)
+  @fair(on_err)
+
+  @requires(step == 0 && items < 5)
+  @ensures(items == old(items) + 1)
+  fn add_item() { items = items + 1; }
+  @requires(step == 0 && items > 0)
+  @ensures(items == old(items) - 1)
+  fn remove_item() { items = items - 1; }
+  fn submit() { if (!locked && step == 0 && items > 0) { locked = true; step = 1; } }
+  fn on_ok() { if (step == 1) { locked = false; step = 2; } }
+  fn on_err() { if (step == 1) { locked = false; step = 3; } }
+  fn retry() { if (step == 3) { locked = false; step = 0; } }
+  fn reset() { if (step == 2) { locked = false; items = 1; step = 0; } }
+
+  <div class="checkout">
+    <output>{step}</output>
+    <span>{items}</span>
+    <span>{total_cents}</span>
+    <span>{locked}</span>
+    <button type="button" @click={add_item}>Add</button>
+    <button type="button" @click={remove_item}>Remove</button>
+    <button type="button" @click={submit}>Pay</button>
+    <button type="button" @click={reset}>Reset</button>
+  </div>
+}
+`
+	buggyCheckout := strings.ReplaceAll(verifiedCheckout, "if (!locked && step == 0 && items > 0)", "if (!locked && step == 0)")
+
+	tr, kvOK := decodeToolJSON(t, callRPC(t, srv, 210, "tools/call", map[string]any{
+		"name":      "kuda_kdm_verify",
+		"arguments": map[string]any{"source": verifiedCheckout, "filename": "checkout.kdm", "bind_wasm": true, "include_artifacts": true},
+	}))
+	if tr.IsError || kvOK["verified"] != true {
+		t.Fatalf("expected verified=true from kuda_kdm_verify, got %+v (err=%v)", kvOK, tr.IsError)
+	}
+	compsOK := kvOK["components"].([]any)
+	c0 := compsOK[0].(map[string]any)
+	if c0["states_explored"].(float64) != 21 || c0["lean_cst_valid"] != true || !strings.HasPrefix(fmt.Sprint(c0["wasm_sri"]), "sha384-") {
+		t.Fatalf("unexpected verified Checkout proof: %+v", c0)
+	}
+	if !strings.Contains(fmt.Sprint(c0["tla_source"]), "MODULE") || !strings.Contains(fmt.Sprint(c0["lean_source"]), "theorem") {
+		t.Fatalf("expected TLA+ and Lean 4 artifacts when include_artifacts=true")
+	}
+
+	tr, kvBad := decodeToolJSON(t, callRPC(t, srv, 211, "tools/call", map[string]any{
+		"name":      "kuda_kdm_verify",
+		"arguments": map[string]any{"source": buggyCheckout, "filename": "buggy.kdm"},
+	}))
+	if tr.IsError || kvBad["verified"] != false {
+		t.Fatalf("expected verified=false on buggy Checkout, got %+v", kvBad)
+	}
+	badJSON := fmt.Sprint(kvBad["components"])
+	for _, want := range []string{"remove_item", "submit", "on_ok"} {
+		if !strings.Contains(badJSON, want) {
+			t.Fatalf("expected counterexample trace to contain %q, got: %s", want, badJSON)
+		}
 	}
 
 	// 11. Concurrent -race stress test.

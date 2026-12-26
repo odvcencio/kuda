@@ -84,6 +84,11 @@ func (s *Server) registerTools() {
 		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"component":{"type":"string","description":"Root component to render via RenderPage (defaults to first pub/declared component)"},"title":{"type":"string"},"out_dir":{"type":"string","description":"Optional directory to write index.html, scoped.css, and island .wasm artifacts"}}}`,
 		s.toolKDMBuild,
 	)
+	s.addTool("kuda_kdm_verify",
+		"Formally verify @island components in a Kuda Markup (.kdm) file or inline source (reactive DAG acyclicity KD6007, exhaustive BFS safety invariants, @requires/@ensures(old(...)), Tarjan-SCC FairnessWeak liveness KD6008, TLA+ .tla/.cfg, Lean 4 CST validation, and optional .wasm-bound .kdmproof.json receipt).",
+		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"max_states":{"type":"integer","minimum":1},"include_artifacts":{"type":"boolean","description":"Include full TLA+, TLC .cfg, Lean 4 source, and canonical .kdmproof.json text"},"bind_wasm":{"type":"boolean","description":"Compile freestanding .wasm and bind WasmSHA256 + WasmSRI into each proof receipt"}}}`,
+		s.toolKDMVerify,
+	)
 	s.addTool("kuda_arb_verify",
 		"Verify an Arbiter (.arb) policy for TLA+ expert-session quiescence/safety and Lean 4 contradiction-freedom.",
 		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"emit_tla_dir":{"type":"string"},"emit_lean_dir":{"type":"string"}}}`,
@@ -828,6 +833,103 @@ func (s *Server) toolKDMBuild(raw json.RawMessage) ToolCallResult {
 		"islands":           islandSummaries,
 		"artifact_paths":    written,
 		"diag_count":        len(diags),
+	}, false)
+}
+
+func (s *Server) toolKDMVerify(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Path             string `json:"path"`
+		Source           string `json:"source"`
+		Filename         string `json:"filename"`
+		MaxStates        int    `json:"max_states"`
+		IncludeArtifacts bool   `json:"include_artifacts"`
+		BindWasm         bool   `json:"bind_wasm"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return errorToolResult("invalid arguments: " + err.Error())
+		}
+	}
+	if in.Filename == "" {
+		in.Filename = "page.kdm"
+	}
+	filename, src, err := s.readInput(in.Path, in.Source, in.Filename)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+
+	vOpts := kdm.VerifyOptions{
+		MaxStates:       in.MaxStates,
+		ValidateLeanCST: true,
+	}
+
+	var rep *kdm.VerifyReport
+	wasmByComp := make(map[string]*kdm.IslandArtifact)
+	prog, compDiags, compErr := kdm.Compile(filename, src)
+	if compErr == nil && prog != nil {
+		if in.BindWasm {
+			bundle, bErr := kdm.CompileBundle(prog)
+			if bErr == nil && bundle != nil {
+				for _, isl := range bundle.Islands {
+					wasmByComp[isl.Name] = isl
+				}
+				vOpts.WasmArtifacts = wasmByComp
+			}
+		}
+		rep = kdm.VerifyProgram(prog, src, vOpts)
+	} else {
+		file, parseDiags := kdm.Parse(filename, src)
+		if file == nil {
+			return jsonTextResult(map[string]any{
+				"verified":    false,
+				"error":       fmt.Sprintf("%v", compErr),
+				"diagnostics": append(parseDiags, compDiags...),
+			}, true)
+		}
+		rep = kdm.VerifyFile(file, src, vOpts)
+	}
+
+	comps := make([]map[string]any, 0, len(rep.Components))
+	for _, cp := range rep.Components {
+		item := map[string]any{
+			"name":                 cp.Component,
+			"verified":             cp.Verified,
+			"dag_valid":            cp.DAG.Valid,
+			"max_depth":            cp.DAG.MaxDepth,
+			"states_explored":      cp.StatesExplored,
+			"transitions_explored": cp.TransitionsExplored,
+			"exhausted":            cp.Exhausted,
+			"invariants_proven":    cp.InvariantsProven,
+			"ensures_proven":       cp.EnsuresProven,
+			"liveness_proven":      cp.LivenessProven,
+			"dead_handlers":        cp.DeadHandlers,
+			"counterexamples":      cp.Counterexamples,
+			"diagnostics":          cp.Diagnostics,
+			"tla_sha256":           cp.TLASHA256,
+			"lean_sha256":          cp.LeanSHA256,
+			"lean_cst_valid":       cp.LeanCSTValid,
+			"proof_receipt":        cp.Receipt,
+		}
+		if isl, ok := wasmByComp[cp.Component]; ok {
+			item["wasm_bytes"] = isl.WasmBytes
+			item["wasm_sri"] = isl.SRI
+		}
+		if in.IncludeArtifacts {
+			item["tla_source"] = cp.TLA
+			item["tla_cfg"] = cp.TLACFG
+			item["lean_source"] = cp.Lean
+			if rBytes, rErr := kdm.MarshalProofReceipt(cp.Receipt); rErr == nil {
+				item["proof_receipt_json"] = string(rBytes)
+			}
+		}
+		comps = append(comps, item)
+	}
+
+	return jsonTextResult(map[string]any{
+		"verified":      rep.Verified,
+		"source_sha256": rep.SourceSHA256,
+		"components":    comps,
+		"diagnostics":   rep.Diagnostics,
 	}, false)
 }
 
