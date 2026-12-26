@@ -1,0 +1,331 @@
+package frontend
+
+import (
+	"sort"
+
+	"github.com/odvcencio/kuda/ir"
+)
+
+type parAccess struct {
+	plainRead   bool
+	plainWrite  bool
+	atomicTouch bool
+}
+
+// checkParDataRaces statically verifies that no two branches of a `par` block
+// race on a captured non-channel outer variable (or module global). Independent
+// disjoint locals, read-read sharing, synchronized `chan<T>` ops, and all-atomic
+// `atomic::*` accesses pass; write-write, read-write, and mixed atomic/plain
+// conflicts emit KD3007.
+func (c *checker) checkParDataRaces(pe *ParExpr, ctx *fnCheckCtx) {
+	if pe == nil || pe.Body == nil || ctx == nil || len(pe.Body.Stmts) < 2 {
+		return
+	}
+
+	outer := make(map[string]ir.Type)
+	for cur := ctx.scope; cur != nil; cur = cur.parent {
+		for name, b := range cur.vars {
+			if _, exists := outer[name]; !exists {
+				outer[name] = b.ty
+			}
+		}
+	}
+	for name, g := range c.cf.Globals {
+		if _, exists := outer[name]; !exists {
+			outer[name] = g.Type
+		}
+	}
+
+	branches := pe.Body.Stmts
+	accesses := make([]map[string]*parAccess, len(branches))
+	for i, br := range branches {
+		acc := make(map[string]*parAccess)
+		shadow := make(map[string]bool)
+		collectParStmtAccess(br, outer, shadow, acc)
+		accesses[i] = acc
+	}
+
+	// Deterministic pairwise conflict detection.
+	reported := make(map[string]bool)
+	for i := 0; i < len(accesses); i++ {
+		for j := i + 1; j < len(accesses); j++ {
+			var names []string
+			for name := range accesses[i] {
+				if _, ok := accesses[j][name]; ok {
+					names = append(names, name)
+				}
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				a, b := accesses[i][name], accesses[j][name]
+				conflict := ""
+				switch {
+				case a.plainWrite && b.plainWrite:
+					conflict = "write-write"
+				case (a.plainWrite && b.plainRead) || (a.plainRead && b.plainWrite):
+					conflict = "read-write"
+				case (a.atomicTouch && (b.plainRead || b.plainWrite)) || (b.atomicTouch && (a.plainRead || a.plainWrite)):
+					conflict = "mixed atomic/non-atomic"
+				}
+				if conflict == "" {
+					continue
+				}
+				if reported[name] {
+					continue
+				}
+				reported[name] = true
+				c.errf(branches[j].StmtPos(), "KD3007",
+					"use disjoint branch-local variables, communicate over chan<T>, or synchronize with atomic::*",
+					"data race in par block: %s conflict on shared variable %q between branch %d and branch %d",
+					conflict, name, i+1, j+1)
+			}
+		}
+	}
+}
+
+func markParAccess(name string, outer map[string]ir.Type, shadow map[string]bool, acc map[string]*parAccess, kind string) {
+	if name == "" || shadow[name] {
+		return
+	}
+	ty, isOuter := outer[name]
+	if !isOuter || ty.Kind == ir.TypeChan {
+		return
+	}
+	a, ok := acc[name]
+	if !ok {
+		a = &parAccess{}
+		acc[name] = a
+	}
+	switch kind {
+	case "write":
+		a.plainWrite = true
+	case "read":
+		a.plainRead = true
+	case "atomic":
+		a.atomicTouch = true
+	}
+}
+
+func collectParBlockAccess(b *Block, outer map[string]ir.Type, shadow map[string]bool, acc map[string]*parAccess) {
+	if b == nil {
+		return
+	}
+	inner := make(map[string]bool, len(shadow)+4)
+	for k, v := range shadow {
+		inner[k] = v
+	}
+	for _, st := range b.Stmts {
+		collectParStmtAccess(st, outer, inner, acc)
+	}
+	if b.Tail != nil {
+		collectParExprAccess(b.Tail, outer, inner, acc)
+	}
+}
+
+func collectParStmtAccess(st Stmt, outer map[string]ir.Type, shadow map[string]bool, acc map[string]*parAccess) {
+	if st == nil {
+		return
+	}
+	switch s := st.(type) {
+	case *Block:
+		collectParBlockAccess(s, outer, shadow, acc)
+	case *LetStmt:
+		collectParExprAccess(s.Value, outer, shadow, acc)
+		shadow[s.Name] = true
+	case *AssignStmt:
+		if root := rootIdent(s.Target); root != "" {
+			markParAccess(root, outer, shadow, acc, "write")
+			if s.Op != "=" {
+				markParAccess(root, outer, shadow, acc, "read")
+			}
+		}
+		collectParTargetSubExprs(s.Target, outer, shadow, acc)
+		collectParExprAccess(s.Value, outer, shadow, acc)
+	case *ReturnStmt:
+		collectParExprAccess(s.Value, outer, shadow, acc)
+	case *FailStmt:
+		collectParExprAccess(s.Value, outer, shadow, acc)
+	case *DeferStmt:
+		collectParBlockAccess(s.Body, outer, shadow, acc)
+		collectParExprAccess(s.Expr, outer, shadow, acc)
+	case *ArenaStmt:
+		collectParExprAccess(s.Capacity, outer, shadow, acc)
+		inner := copyBoolMap(shadow)
+		inner[s.Name] = true
+		collectParBlockAccess(s.Body, outer, inner, acc)
+	case *RforkStmt:
+		collectParExprAccess(s.Flags, outer, shadow, acc)
+		collectParBlockAccess(s.Body, outer, shadow, acc)
+	case *MountStmt:
+		collectParExprAccess(s.Source, outer, shadow, acc)
+		collectParExprAccess(s.Target, outer, shadow, acc)
+		collectParExprAccess(s.Flags, outer, shadow, acc)
+	case *WhileStmt:
+		collectParExprAccess(s.Cond, outer, shadow, acc)
+		collectParBlockAccess(s.Body, outer, shadow, acc)
+	case *ForStmt:
+		collectParExprAccess(s.Start, outer, shadow, acc)
+		collectParExprAccess(s.End, outer, shadow, acc)
+		collectParExprAccess(s.Iter, outer, shadow, acc)
+		inner := copyBoolMap(shadow)
+		inner[s.Item] = true
+		collectParBlockAccess(s.Body, outer, inner, acc)
+	case *IfExpr:
+		collectParExprAccess(s.Cond, outer, shadow, acc)
+		collectParBlockAccess(s.Then, outer, shadow, acc)
+		if s.Else != nil {
+			collectParStmtAccess(s.Else, outer, shadow, acc)
+		}
+	case *MatchExpr:
+		collectParExprAccess(s.Scrutinee, outer, shadow, acc)
+		for _, arm := range s.Arms {
+			inner := copyBoolMap(shadow)
+			for _, b := range arm.Pattern.Bindings {
+				if b != "_" {
+					inner[b] = true
+				}
+			}
+			if arm.Pattern.Ident != "" && arm.Pattern.Ident != "_" {
+				inner[arm.Pattern.Ident] = true
+			}
+			collectParExprAccess(arm.Guard, outer, inner, acc)
+			collectParBlockAccess(arm.Block, outer, inner, acc)
+			collectParExprAccess(arm.Expr, outer, inner, acc)
+		}
+	case *ParExpr:
+		collectParBlockAccess(s.Body, outer, shadow, acc)
+	case *AltStmt:
+		for _, arm := range s.Arms {
+			inner := copyBoolMap(shadow)
+			if arm.IsRecv && arm.Binding != "" && arm.Binding != "_" {
+				inner[arm.Binding] = true
+			}
+			collectParExprAccess(arm.Value, outer, inner, acc)
+			collectParBlockAccess(arm.Body, outer, inner, acc)
+		}
+	case *SendStmt:
+		// Channel itself is synchronized; inspect only sent payload.
+		collectParExprAccess(s.Value, outer, shadow, acc)
+	case *ExprStmt:
+		collectParExprAccess(s.Expr, outer, shadow, acc)
+	}
+}
+
+func collectParTargetSubExprs(tgt Expr, outer map[string]ir.Type, shadow map[string]bool, acc map[string]*parAccess) {
+	switch x := tgt.(type) {
+	case *IndexExpr:
+		collectParTargetSubExprs(x.Target, outer, shadow, acc)
+		collectParExprAccess(x.Index, outer, shadow, acc)
+	case *FieldExpr:
+		collectParTargetSubExprs(x.Target, outer, shadow, acc)
+	case *UnaryExpr:
+		collectParTargetSubExprs(x.Operand, outer, shadow, acc)
+	}
+}
+
+func collectParExprAccess(e Expr, outer map[string]ir.Type, shadow map[string]bool, acc map[string]*parAccess) {
+	if e == nil {
+		return
+	}
+	switch x := e.(type) {
+	case *IdentExpr:
+		markParAccess(x.Name, outer, shadow, acc, "read")
+	case *ParenExpr:
+		collectParExprAccess(x.Inner, outer, shadow, acc)
+	case *UnaryExpr:
+		if x.Op == "&mut" {
+			if root := rootIdent(x.Operand); root != "" {
+				markParAccess(root, outer, shadow, acc, "write")
+			}
+			collectParTargetSubExprs(x.Operand, outer, shadow, acc)
+			return
+		}
+		collectParExprAccess(x.Operand, outer, shadow, acc)
+	case *BinaryExpr:
+		collectParExprAccess(x.Left, outer, shadow, acc)
+		collectParExprAccess(x.Right, outer, shadow, acc)
+	case *CastExpr:
+		collectParExprAccess(x.Value, outer, shadow, acc)
+	case *FieldExpr:
+		collectParExprAccess(x.Target, outer, shadow, acc)
+	case *IndexExpr:
+		collectParExprAccess(x.Target, outer, shadow, acc)
+		collectParExprAccess(x.Index, outer, shadow, acc)
+	case *SliceExpr:
+		collectParExprAccess(x.Target, outer, shadow, acc)
+		collectParExprAccess(x.Start, outer, shadow, acc)
+		collectParExprAccess(x.End, outer, shadow, acc)
+	case *TryExpr:
+		collectParExprAccess(x.Operand, outer, shadow, acc)
+	case *RecvExpr:
+		// Receiving from chan<T> is synchronized.
+	case *ChanExpr:
+		collectParExprAccess(x.Capacity, outer, shadow, acc)
+	case *StructLitExpr:
+		for _, f := range x.Fields {
+			collectParExprAccess(f.Value, outer, shadow, acc)
+		}
+	case *ArrayLitExpr:
+		for _, el := range x.Elems {
+			collectParExprAccess(el, outer, shadow, acc)
+		}
+	case *IfExpr:
+		collectParExprAccess(x.Cond, outer, shadow, acc)
+		collectParBlockAccess(x.Then, outer, shadow, acc)
+		if x.Else != nil {
+			collectParStmtAccess(x.Else, outer, shadow, acc)
+		}
+	case *MatchExpr:
+		collectParExprAccess(x.Scrutinee, outer, shadow, acc)
+		for _, arm := range x.Arms {
+			inner := copyBoolMap(shadow)
+			for _, b := range arm.Pattern.Bindings {
+				if b != "_" {
+					inner[b] = true
+				}
+			}
+			collectParExprAccess(arm.Guard, outer, inner, acc)
+			collectParBlockAccess(arm.Block, outer, inner, acc)
+			collectParExprAccess(arm.Expr, outer, inner, acc)
+		}
+	case *ParExpr:
+		collectParBlockAccess(x.Body, outer, shadow, acc)
+	case *IntrinsicExpr:
+		collectParExprAccess(x.Arg, outer, shadow, acc)
+	case *CallExpr:
+		if sc, ok := x.Callee.(*ScopedIdentExpr); ok && (sc.Scope == "atomic" || sc.Scope == "sys::atomic") {
+			if len(x.Args) > 0 {
+				if ue, ok := x.Args[0].(*UnaryExpr); ok && (ue.Op == "&" || ue.Op == "&mut") {
+					if root := rootIdent(ue.Operand); root != "" {
+						markParAccess(root, outer, shadow, acc, "atomic")
+					}
+					collectParTargetSubExprs(ue.Operand, outer, shadow, acc)
+				} else {
+					collectParExprAccess(x.Args[0], outer, shadow, acc)
+				}
+				for i := 1; i < len(x.Args); i++ {
+					collectParExprAccess(x.Args[i], outer, shadow, acc)
+				}
+			}
+			return
+		}
+		collectParExprAccess(x.Callee, outer, shadow, acc)
+		for _, a := range x.Args {
+			if id, ok := a.(*IdentExpr); ok {
+				if ty, isOuter := outer[id.Name]; isOuter && ty.Kind == ir.TypeSlice && ty.Mutable {
+					markParAccess(id.Name, outer, shadow, acc, "write")
+					continue
+				}
+			}
+			collectParExprAccess(a, outer, shadow, acc)
+		}
+	}
+}
+
+func copyBoolMap(m map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(m)+4)
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}

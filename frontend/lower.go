@@ -932,9 +932,13 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		case "str::eq", "str::starts_with", "str::contains", "str::index_of", "str::len", "str::parse_i64",
 			"str::slice", "str::split_line", "str::from_bytes", "str::as_bytes",
 			"arena::alloc_bytes", "arena::remaining", "money::mul_bps",
-			"os::argc", "os::argv", "os::env", "os::exit",
-			"fs::read_file", "fs::write_file", "fs::exists",
-			"io::read_stdin", "clock::mono_ns", "clock::wall_ns", "rand::u64":
+			"os::argc", "os::argv", "os::env", "os::exit", "os::cpu_count", "sys::cpu_count", "par::cpu_count",
+			"fs::read_file", "fs::write_file", "fs::exists", "fs::mmap_ro", "fs::munmap",
+			"io::read_stdin", "clock::mono_ns", "clock::wall_ns", "rand::u64",
+			"atomic::load_i64", "atomic::store_i64", "atomic::add_i64", "atomic::sub_i64",
+			"atomic::cas_i64", "atomic::xchg_i64", "atomic::fence",
+			"cancel::token", "cancel::trigger", "cancel::is_cancelled",
+			"mem::rss_bytes", "disk::set_write_budget", "disk::bytes_written":
 			return &ir.Call{FuncName: sc.FullName(), IsExtern: false, Args: args, Ty: ty}
 		}
 		return &ir.Call{FuncName: sc.FullName(), IsExtern: true, Args: args, Ty: ty}
@@ -966,6 +970,8 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 			}
 		case "money_mul_bps":
 			return &ir.Call{FuncName: "money_mul_bps", IsExtern: false, Args: args, Ty: ir.TyMoney}
+		case "timeout":
+			return &ir.Call{FuncName: "timeout", IsExtern: false, Args: args, Ty: ir.TyDuration}
 		}
 		_, isExt := l.cf.Externs[id.Name]
 		return &ir.Call{FuncName: id.Name, IsExtern: isExt, Args: args, Ty: ty}

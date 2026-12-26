@@ -1692,6 +1692,8 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					return "vec4i"
 				case "vec16u8":
 					return "vec16u8"
+				case "timeout":
+					return "Duration"
 				default:
 					return "void"
 				}
@@ -2165,7 +2167,7 @@ func builtinScopedReturn(scope, name, expected string) string {
 		return "str"
 	case "str::as_bytes":
 		return "[]u8"
-	case "os::argc":
+	case "os::argc", "os::cpu_count":
 		return "usize"
 	case "os::argv":
 		return "str"
@@ -2179,6 +2181,10 @@ func builtinScopedReturn(scope, name, expected string) string {
 		return "!usize"
 	case "fs::exists":
 		return "bool"
+	case "fs::mmap_ro":
+		return "![]u8"
+	case "fs::munmap":
+		return "void"
 	case "io::read_stdin":
 		return "[]u8"
 	case "rand::u64":
@@ -2187,6 +2193,22 @@ func builtinScopedReturn(scope, name, expected string) string {
 		return "Duration"
 	case "clock::wall_ns":
 		return "i64"
+	case "atomic::load_i64", "atomic::add_i64", "atomic::sub_i64", "atomic::xchg_i64":
+		return "i64"
+	case "atomic::cas_i64":
+		return "bool"
+	case "atomic::store_i64", "atomic::fence":
+		return "void"
+	case "cancel::token":
+		return "u64"
+	case "cancel::trigger":
+		return "void"
+	case "cancel::is_cancelled":
+		return "bool"
+	case "mem::rss_bytes", "disk::bytes_written":
+		return "Bytes"
+	case "disk::set_write_budget":
+		return "void"
 	case "arena::remaining":
 		return "usize"
 	case "arena::alloc_bytes":

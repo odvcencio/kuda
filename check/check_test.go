@@ -373,3 +373,57 @@ pub fn main() -> !i32 {
 		t.Fatalf("expected 0 diagnostics on Phase 9A CLI program, got %d:\n%s", len(res.Diagnostics), res.Diagnostics[0].Rendered)
 	}
 }
+
+func TestPhase11AConcurrencyAndBudgetPrelude(t *testing.T) {
+	lang, err := grammar.Language()
+	if err != nil {
+		t.Fatalf("grammar.Language: %v", err)
+	}
+	src := []byte(`pkg phase11_demo
+
+@budget(arena = 64KiB, threads = 4, disk_write = 1MiB)
+pub fn run_worker(path: str) -> !i32 uses /fs:ro {
+    disk::set_write_budget(1MiB);
+    let mut counter: i64 = 0;
+    let tok: u64 = cancel::token();
+    let cpus: usize = os::cpu_count();
+    let rss: Bytes = mem::rss_bytes();
+    let deadline: Duration = timeout(10ms);
+
+    let prev: i64 = atomic::add_i64(&mut counter, 1);
+    let _sub: i64 = atomic::sub_i64(&mut counter, 0);
+    let _swapped: i64 = atomic::xchg_i64(&mut counter, prev + 1);
+    let _ok: bool = atomic::cas_i64(&mut counter, prev + 1, 2);
+    atomic::store_i64(&mut counter, 3);
+    let cur: i64 = atomic::load_i64(&counter);
+    atomic::fence();
+
+    let view: []u8 = fs::mmap_ro(path)?;
+    let vlen: usize = view.len;
+    fs::munmap(view);
+
+    let written: Bytes = disk::bytes_written();
+    if cur == 3 && cpus > 0 && rss > 0B && written <= 1MiB && deadline == 10ms && vlen >= 0 && !cancel::is_cancelled(tok) {
+        cancel::trigger(tok);
+        return 0;
+    }
+    return 1;
+}
+`)
+	root := overlay.New()
+	defer root.Close()
+	if err := root.Put("phase11.kd", overlay.Document{Language: lang, Source: src}); err != nil {
+		t.Fatalf("root.Put: %v", err)
+	}
+	_, res, err := check.BuildWorkspaceIndex(lang, root)
+	if err != nil {
+		t.Fatalf("BuildWorkspaceIndex: %v", err)
+	}
+	if len(res.Diagnostics) != 0 {
+		var msgs []string
+		for _, d := range res.Diagnostics {
+			msgs = append(msgs, d.Rendered)
+		}
+		t.Fatalf("expected 0 diagnostics on Phase 11A program, got %d:\n%s", len(res.Diagnostics), strings.Join(msgs, "\n"))
+	}
+}

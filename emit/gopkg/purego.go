@@ -438,14 +438,28 @@ func renderPureGoMIRFile(ctx *emitContext) string {
 	useParseI64 := moduleUsesStrParseI64(ctx)
 	useMoney := moduleUsesMoneyOps(ctx)
 	useArena := moduleUsesArenaOps(ctx)
+	useRuntime := moduleUsesRuntimePkg(ctx)
+	useAtomic := moduleUsesAtomicPkg(ctx)
+	useCancel := moduleUsesCancelOps(ctx)
+	useDisk := moduleUsesDiskOps(ctx)
+	useTime := moduleUsesTimePkg(ctx)
 	if useMoney {
 		imports = append(imports, `"math/bits"`)
+	}
+	if useRuntime {
+		imports = append(imports, `"runtime"`)
 	}
 	if useStr {
 		imports = append(imports, `"strings"`)
 	}
 	if moduleUsesPar(ctx) {
 		imports = append(imports, `"sync"`)
+	}
+	if useAtomic {
+		imports = append(imports, `"sync/atomic"`)
+	}
+	if useTime {
+		imports = append(imports, `"time"`)
 	}
 	b.WriteString("import (\n")
 	for _, imp := range imports {
@@ -461,6 +475,15 @@ func renderPureGoMIRFile(ctx *emitContext) string {
 	}
 	if useArena {
 		b.WriteString(pureGoArenaAllocHelper)
+	}
+	if moduleUsesAtomicFence(ctx) {
+		b.WriteString("var kdAtomicFenceWord int64\n\n")
+	}
+	if useCancel {
+		b.WriteString(pureGoCancelHelper)
+	}
+	if useDisk {
+		b.WriteString(pureGoDiskBudgetHelper)
 	}
 
 	// Built-in 4x8-lane IEEE-754 tree-reduced float32 dot product matching `__kd_dot32_tree_f32` bit-for-bit:
@@ -749,6 +772,11 @@ func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
 			}
 			b.WriteString("\tselect {\n")
 			for _, arm := range s.Arms {
+				if durExpr, isTO := timeoutArmDuration(arm); isTO {
+					fmt.Fprintf(b, "\tcase <-time.After(time.Duration(%s)):\n", renderGoExpr(durExpr, sc))
+					renderGoStmts(b, arm.Body, sc)
+					continue
+				}
 				switch {
 				case arm.IsDefault:
 					b.WriteString("\tdefault:\n")
@@ -778,9 +806,33 @@ func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
 			}
 			b.WriteString("\t}\n")
 		case *ir.Eval:
-			if call, ok := s.Expr.(*ir.Call); ok && normalizeGoIntrinsic(call.FuncName) == "assert" && len(call.Args) == 1 {
-				fmt.Fprintf(b, "\tif !(%s) {\n\t\tpanic(\"kuda: assertion failed\")\n\t}\n", renderGoCond(call.Args[0], sc))
-				continue
+			if call, ok := s.Expr.(*ir.Call); ok {
+				n := normalizeGoIntrinsic(call.FuncName)
+				switch n {
+				case "assert":
+					if len(call.Args) == 1 {
+						fmt.Fprintf(b, "\tif !(%s) {\n\t\tpanic(\"kuda: assertion failed\")\n\t}\n", renderGoCond(call.Args[0], sc))
+						continue
+					}
+				case "atomic::store_i64":
+					if len(call.Args) == 2 {
+						fmt.Fprintf(b, "\tatomic.StoreInt64(%s, int64(%s))\n", renderGoAtomicPtr(call.Args[0], sc), renderGoExpr(call.Args[1], sc))
+						continue
+					}
+				case "atomic::fence":
+					b.WriteString("\tatomic.AddInt64(&kdAtomicFenceWord, 0)\n")
+					continue
+				case "cancel::trigger":
+					if len(call.Args) == 1 {
+						fmt.Fprintf(b, "\tkdCancelTrigger(uint64(%s))\n", renderGoExpr(call.Args[0], sc))
+						continue
+					}
+				case "disk::set_write_budget":
+					if len(call.Args) == 1 {
+						fmt.Fprintf(b, "\tkdDiskWriteLimit.Store(uint64(%s))\n", renderGoExpr(call.Args[0], sc))
+						continue
+					}
+				}
 			}
 			fmt.Fprintf(b, "\t_ = %s\n", renderGoExpr(s.Expr, sc))
 		}
@@ -1161,6 +1213,56 @@ func renderGoCall(ex *ir.Call, sc *goFuncScope) string {
 	case "assert":
 		if len(ex.Args) == 1 {
 			return fmt.Sprintf("func() int { if !(%s) { panic(\"kuda: assertion failed\") }; return 0 }()", renderGoCond(ex.Args[0], sc))
+		}
+	case "atomic::load_i64":
+		if len(ex.Args) == 1 {
+			return fmt.Sprintf("atomic.LoadInt64(%s)", renderGoAtomicPtr(ex.Args[0], sc))
+		}
+	case "atomic::store_i64":
+		if len(ex.Args) == 2 {
+			return fmt.Sprintf("func() int { atomic.StoreInt64(%s, int64(%s)); return 0 }()", renderGoAtomicPtr(ex.Args[0], sc), renderGoExpr(ex.Args[1], sc))
+		}
+	case "atomic::add_i64":
+		if len(ex.Args) == 2 {
+			return fmt.Sprintf("func() int64 { _p, _d := %s, int64(%s); return atomic.AddInt64(_p, _d) - _d }()", renderGoAtomicPtr(ex.Args[0], sc), renderGoExpr(ex.Args[1], sc))
+		}
+	case "atomic::sub_i64":
+		if len(ex.Args) == 2 {
+			return fmt.Sprintf("func() int64 { _p, _d := %s, int64(%s); return atomic.AddInt64(_p, -_d) + _d }()", renderGoAtomicPtr(ex.Args[0], sc), renderGoExpr(ex.Args[1], sc))
+		}
+	case "atomic::cas_i64":
+		if len(ex.Args) == 3 {
+			return fmt.Sprintf("atomic.CompareAndSwapInt64(%s, int64(%s), int64(%s))", renderGoAtomicPtr(ex.Args[0], sc), renderGoExpr(ex.Args[1], sc), renderGoExpr(ex.Args[2], sc))
+		}
+	case "atomic::xchg_i64":
+		if len(ex.Args) == 2 {
+			return fmt.Sprintf("atomic.SwapInt64(%s, int64(%s))", renderGoAtomicPtr(ex.Args[0], sc), renderGoExpr(ex.Args[1], sc))
+		}
+	case "atomic::fence":
+		return "atomic.AddInt64(&kdAtomicFenceWord, 0)"
+	case "cancel::token":
+		return "kdCancelToken()"
+	case "cancel::trigger":
+		if len(ex.Args) == 1 {
+			return fmt.Sprintf("func() int { kdCancelTrigger(uint64(%s)); return 0 }()", renderGoExpr(ex.Args[0], sc))
+		}
+	case "cancel::is_cancelled":
+		if len(ex.Args) == 1 {
+			return fmt.Sprintf("kdCancelIsCancelled(uint64(%s))", renderGoExpr(ex.Args[0], sc))
+		}
+	case "os::cpu_count", "sys::cpu_count", "par::cpu_count":
+		return "uintptr(runtime.NumCPU())"
+	case "mem::rss_bytes":
+		return "func() uint64 { var _ms runtime.MemStats; runtime.ReadMemStats(&_ms); return _ms.Sys }()"
+	case "disk::set_write_budget":
+		if len(ex.Args) == 1 {
+			return fmt.Sprintf("func() int { kdDiskWriteLimit.Store(uint64(%s)); return 0 }()", renderGoExpr(ex.Args[0], sc))
+		}
+	case "disk::bytes_written":
+		return "kdDiskBytesWritten.Load()"
+	case "timeout":
+		if len(ex.Args) == 1 {
+			return fmt.Sprintf("int64(%s)", renderGoExpr(ex.Args[0], sc))
 		}
 	case "opt::is_some":
 		if len(ex.Args) == 1 {

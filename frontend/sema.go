@@ -53,6 +53,7 @@ type CheckedFile struct {
 	MatchEnumTypes   map[*MatchExpr]string
 	ResolvedTypeRefs map[*TypeRef]ir.Type
 	Contracts        map[string]*FnContracts
+	Budgets          map[string]*FnBudget
 }
 
 // FnSig stores resolved signature metadata, target mask, assert facts, and
@@ -110,6 +111,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 			MatchEnumTypes:   make(map[*MatchExpr]string),
 			ResolvedTypeRefs: make(map[*TypeRef]ir.Type),
 			Contracts:        make(map[string]*FnContracts),
+			Budgets:          make(map[string]*FnBudget),
 		},
 		genericStructs: make(map[string]*StructDecl),
 		genericEnums:   make(map[string]*EnumDecl),
@@ -946,6 +948,7 @@ func (c *checker) checkFunctions() {
 		}
 		sig := c.cf.FnSigs[fn.Name]
 		c.checkFnContracts(fn, sig)
+		c.checkFnBudget(fn, sig)
 		if fn.Body == nil {
 			continue
 		}
@@ -1290,6 +1293,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 
 	case *ParExpr:
 		c.checkBlock(ctx, s.Body, ir.TyVoid)
+		c.checkParDataRaces(s, ctx)
 
 	case *Block:
 		c.checkBlock(ctx, s, ir.TyVoid)
@@ -1770,6 +1774,7 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 
 	case *ParExpr:
 		ty = c.checkBlock(ctx, ex.Body, expected)
+		c.checkParDataRaces(ex, ctx)
 
 	case *IntrinsicExpr:
 		switch ex.Kind {
@@ -2081,7 +2086,7 @@ func (c *checker) recordBuiltinCapabilityCall(sc *ScopedIdentExpr, args []Expr, 
 		}
 	case "fs", "sys::fs":
 		switch sc.Name {
-		case "read_file":
+		case "read_file", "mmap_ro":
 			req = &ir.UsesRow{Path: "/fs", Mode: ir.CapRO, Pos: pos}
 		case "write_file":
 			req = &ir.UsesRow{Path: "/fs", Mode: ir.CapWO, Pos: pos}
@@ -2604,6 +2609,164 @@ func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx 
 		return ir.TySliceU8, sDepth, true
 	case "fmt::println", "fmt::print", "fmt::eprintln", "fmt::eprint":
 		return c.checkPrintCall(ex, ctx, full), 0, true
+	case "atomic::load_i64":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (ptr: &i64), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			pt := c.checkExpr(ex.Args[0], ctx, ir.RefOf(ir.TyI64, false))
+			c.checkAtomicPtrArg(ex.Args[0].ExprPos(), pt, false, full)
+		}
+		for i := 1; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TyI64, 0, true
+	case "atomic::store_i64":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (ptr: &mut i64, val: i64), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			pt := c.checkExpr(ex.Args[0], ctx, ir.RefOf(ir.TyI64, true))
+			c.checkAtomicPtrArg(ex.Args[0].ExprPos(), pt, true, full)
+		}
+		if len(ex.Args) >= 2 {
+			vt := c.checkExpr(ex.Args[1], ctx, ir.TyI64)
+			c.checkAssignable(ex.Args[1].ExprPos(), ir.TyI64, vt, "argument 2 of "+full)
+		}
+		for i := 2; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TyVoid, 0, true
+	case "atomic::add_i64", "atomic::sub_i64", "atomic::xchg_i64":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (ptr: &mut i64, val: i64), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			pt := c.checkExpr(ex.Args[0], ctx, ir.RefOf(ir.TyI64, true))
+			c.checkAtomicPtrArg(ex.Args[0].ExprPos(), pt, true, full)
+		}
+		if len(ex.Args) >= 2 {
+			vt := c.checkExpr(ex.Args[1], ctx, ir.TyI64)
+			c.checkAssignable(ex.Args[1].ExprPos(), ir.TyI64, vt, "argument 2 of "+full)
+		}
+		for i := 2; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TyI64, 0, true
+	case "atomic::cas_i64":
+		if len(ex.Args) != 3 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 3 arguments (ptr: &mut i64, expected: i64, desired: i64), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			pt := c.checkExpr(ex.Args[0], ctx, ir.RefOf(ir.TyI64, true))
+			c.checkAtomicPtrArg(ex.Args[0].ExprPos(), pt, true, full)
+		}
+		for i := 1; i < len(ex.Args) && i < 3; i++ {
+			vt := c.checkExpr(ex.Args[i], ctx, ir.TyI64)
+			c.checkAssignable(ex.Args[i].ExprPos(), ir.TyI64, vt, fmt.Sprintf("argument %d of %s", i+1, full))
+		}
+		for i := 3; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TyBool, 0, true
+	case "atomic::fence":
+		if len(ex.Args) != 0 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 0 arguments, got %d", full, len(ex.Args))
+		}
+		for _, a := range ex.Args {
+			c.checkExpr(a, ctx, ir.TyInvalid)
+		}
+		return ir.TyVoid, 0, true
+	case "cancel::token":
+		if len(ex.Args) != 0 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 0 arguments, got %d", full, len(ex.Args))
+		}
+		for _, a := range ex.Args {
+			c.checkExpr(a, ctx, ir.TyInvalid)
+		}
+		return ir.TyU64, 0, true
+	case "cancel::trigger":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (tok: u64), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			tt := c.checkExpr(ex.Args[0], ctx, ir.TyU64)
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyU64, tt, "argument 1 of "+full)
+		}
+		for i := 1; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TyVoid, 0, true
+	case "cancel::is_cancelled":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (tok: u64), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			tt := c.checkExpr(ex.Args[0], ctx, ir.TyU64)
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyU64, tt, "argument 1 of "+full)
+		}
+		for i := 1; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TyBool, 0, true
+	case "os::cpu_count", "sys::cpu_count", "par::cpu_count":
+		if len(ex.Args) != 0 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 0 arguments, got %d", full, len(ex.Args))
+		}
+		for _, a := range ex.Args {
+			c.checkExpr(a, ctx, ir.TyInvalid)
+		}
+		return ir.TyUsize, 0, true
+	case "fs::mmap_ro":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (path: str), got %d", full, len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			at := c.checkExpr(a, ctx, ir.TyStr)
+			if i == 0 {
+				c.checkAssignable(a.ExprPos(), ir.TyStr, at, "argument 1 of "+full)
+			}
+		}
+		return ir.ResultOf(ir.TySliceU8, nil), 0, true
+	case "fs::munmap":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (view: []u8), got %d", full, len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			at := c.checkExpr(a, ctx, ir.TySliceU8)
+			if i == 0 {
+				c.checkAssignable(a.ExprPos(), ir.TySliceU8, at, "argument 1 of "+full)
+			}
+		}
+		return ir.TyVoid, 0, true
+	case "mem::rss_bytes":
+		if len(ex.Args) != 0 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 0 arguments, got %d", full, len(ex.Args))
+		}
+		for _, a := range ex.Args {
+			c.checkExpr(a, ctx, ir.TyInvalid)
+		}
+		return ir.TyBytes, 0, true
+	case "disk::set_write_budget":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (limit: Bytes), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			lt := c.checkExpr(ex.Args[0], ctx, ir.TyBytes)
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyBytes, lt, "argument 1 of "+full)
+		}
+		for i := 1; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TyVoid, 0, true
+	case "disk::bytes_written":
+		if len(ex.Args) != 0 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 0 arguments, got %d", full, len(ex.Args))
+		}
+		for _, a := range ex.Args {
+			c.checkExpr(a, ctx, ir.TyInvalid)
+		}
+		return ir.TyBytes, 0, true
 	}
 
 	if sc.Scope == "simd" || sc.Scope == "std::simd" {
@@ -2685,6 +2848,18 @@ func (c *checker) checkDirectBuiltinCall(id *IdentExpr, ex *CallExpr, ctx *fnChe
 		return c.checkPrintCall(ex, ctx, id.Name), 0, true
 	case "money_mul_bps":
 		return c.checkMoneyMulBps(ex, ctx, id.Name), 0, true
+	case "timeout":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "timeout expects 1 argument (dur: Duration), got %d", len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			dt := c.checkExpr(ex.Args[0], ctx, ir.TyDuration)
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyDuration, dt, "argument 1 of timeout")
+		}
+		for i := 1; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TyDuration, 0, true
 	case "vec4f":
 		if len(ex.Args) != 1 && len(ex.Args) != 4 {
 			c.errf(ex.Pos, "KD2040", "", "vec4f expects 1 or 4 arguments, got %d", len(ex.Args))
@@ -2778,6 +2953,21 @@ func (c *checker) checkPrintCall(ex *CallExpr, ctx *fnCheckCtx, name string) ir.
 		}
 	}
 	return ir.TyVoid
+}
+
+func (c *checker) checkAtomicPtrArg(pos ir.Pos, got ir.Type, needMut bool, name string) {
+	if got.Kind == ir.TypeInvalid || got.Kind == ir.TypeAny {
+		return
+	}
+	want := ir.RefOf(ir.TyI64, needMut)
+	if (got.Kind == ir.TypePtr || got.Kind == ir.TypeRef) && got.Elem != nil && got.Elem.Kind == ir.TypeI64 {
+		if needMut && !got.Mutable {
+			c.errf(pos, "KD2015", "pass a mutable reference &mut x",
+				"argument 1 of %s requires mutable reference %s, got %s", name, want, got)
+		}
+		return
+	}
+	c.checkAssignable(pos, want, got, "argument 1 of "+name)
 }
 
 func isPrintableType(t ir.Type) bool {

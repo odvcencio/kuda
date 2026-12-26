@@ -113,9 +113,11 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 	if feat.needStrOps {
 		e.registerType(ir.OptionalOf(ir.TyI64))
 	}
+	if feat.needOSIO || feat.needMmap {
+		e.registerType(ir.ResultOf(ir.TySliceU8, nil))
+	}
 	if feat.needOSIO {
 		e.registerType(ir.OptionalOf(ir.TyStr))
-		e.registerType(ir.ResultOf(ir.TySliceU8, nil))
 		e.registerType(ir.ResultOf(ir.TyUsize, nil))
 	}
 
@@ -215,8 +217,9 @@ type emitter struct {
 }
 
 type deferEntry struct {
-	stmts     []ir.Stmt
-	restoreNS string
+	stmts             []ir.Stmt
+	restoreNS         string
+	restoreDiskBudget string
 }
 
 func sanitizeCIdent(s string) string {
@@ -840,6 +843,14 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 				x.FuncName == "fs::exists", x.FuncName == "fs::read_file", x.FuncName == "fs::write_file",
 				x.FuncName == "io::read_stdin", x.FuncName == "clock::wall_ns", x.FuncName == "rand::u64":
 				feat.needOSIO = true
+			case strings.HasPrefix(x.FuncName, "atomic::"),
+				strings.HasPrefix(x.FuncName, "cancel::"),
+				x.FuncName == "os::cpu_count", x.FuncName == "par::cpu_count", x.FuncName == "sys::cpu_count", x.FuncName == "cpu::count":
+				feat.needAtomics = true
+			case x.FuncName == "fs::mmap_ro", x.FuncName == "fs::munmap":
+				feat.needMmap = true
+			case x.FuncName == "mem::rss_bytes", x.FuncName == "disk::set_write_budget", x.FuncName == "disk::bytes_written":
+				feat.needBudget = true
 			case x.FuncName == "arena::alloc_bytes", x.FuncName == "arena::remaining",
 				x.FuncName == "Arena.alloc_bytes", x.FuncName == "Arena.remaining",
 				x.FuncName == "&mut Arena.alloc_bytes", x.FuncName == "&mut Arena.remaining":
@@ -937,9 +948,49 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 	}
 
 	for _, fn := range e.mod.Funcs {
+		if _, ok := parseDiskWriteBudget(fn.Attrs); ok {
+			feat.needBudget = true
+		}
 		scanStmts(fn.Body)
 	}
 	return feat
+}
+
+func parseDiskWriteBudget(attrs []string) (uint64, bool) {
+	for _, raw := range attrs {
+		s := strings.TrimSpace(raw)
+		if !strings.HasPrefix(s, "budget(") || !strings.HasSuffix(s, ")") {
+			continue
+		}
+		inner := s[len("budget(") : len(s)-1]
+		for _, part := range strings.Split(inner, ",") {
+			k, v, ok := strings.Cut(part, "=")
+			if !ok || strings.TrimSpace(k) != "disk_write" {
+				continue
+			}
+			valStr := strings.ReplaceAll(strings.TrimSpace(v), "_", "")
+			mult := uint64(1)
+			for _, suf := range []struct {
+				s string
+				m uint64
+			}{
+				{"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10},
+				{"GB", 1_000_000_000}, {"MB", 1_000_000}, {"KB", 1_000},
+				{"B", 1},
+			} {
+				if strings.HasSuffix(valStr, suf.s) {
+					valStr = strings.TrimSpace(strings.TrimSuffix(valStr, suf.s))
+					mult = suf.m
+					break
+				}
+			}
+			n, err := strconv.ParseUint(valStr, 10, 64)
+			if err == nil && n > 0 {
+				return n * mult, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func collectCapTable(mod *ir.Module) []ir.UsesRow {
@@ -987,7 +1038,7 @@ func (e *emitter) emitLineDirective(b *strings.Builder, pos ir.Pos) {
 }
 
 func (e *emitter) emitRodata(b *strings.Builder) {
-	fmt.Fprintf(b, "static const uint8_t kd_rodata[%d] = {\n   ", len(e.mod.Data))
+	fmt.Fprintf(b, "[[maybe_unused]] static const uint8_t kd_rodata[%d] = {\n   ", len(e.mod.Data))
 	for i, v := range e.mod.Data {
 		if i > 0 && i%16 == 0 {
 			b.WriteString("\n   ")
@@ -1462,6 +1513,19 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 	e.chanOrderFn = chOrder
 	e.chanSlots = chByID
 
+	var budgetSaveVar string
+	var budgetLimit uint64
+	hasDiskBudget := false
+	if e.feat.needBudget {
+		if lim, ok := parseDiskWriteBudget(fn.Attrs); ok {
+			e.tmpSeq++
+			budgetSaveVar = fmt.Sprintf("_kd_prev_db_%d", e.tmpSeq)
+			budgetLimit = lim
+			hasDiskBudget = true
+			e.deferStk = append(e.deferStk, deferEntry{restoreDiskBudget: budgetSaveVar})
+		}
+	}
+
 	var bodyBuf strings.Builder
 	if err := e.emitStmts(&bodyBuf, fn.Body, 1); err != nil {
 		e.curFunc = nil
@@ -1507,6 +1571,10 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 	}
 	for _, decl := range e.altRRDecls {
 		fmt.Fprintf(b, "    %s\n", decl)
+	}
+	if hasDiskBudget {
+		fmt.Fprintf(b, "    const uint64_t %s = kd_disk_get_write_budget();\n", budgetSaveVar)
+		fmt.Fprintf(b, "    kd_disk_set_write_budget(%dULL);\n", budgetLimit)
 	}
 
 	b.WriteString(bodyBuf.String())
@@ -1639,6 +1707,8 @@ func (e *emitter) emitStmts(b *strings.Builder, stmts []ir.Stmt, depth int) erro
 			ent := e.deferStk[i]
 			if ent.restoreNS != "" {
 				fmt.Fprintf(b, "%s_kd_ns_cur = %s;\n", indentStr(depth), ent.restoreNS)
+			} else if ent.restoreDiskBudget != "" {
+				fmt.Fprintf(b, "%skd_disk_set_write_budget(%s);\n", indentStr(depth), ent.restoreDiskBudget)
 			} else if err := e.emitStmts(b, ent.stmts, depth); err != nil {
 				return err
 			}
@@ -1654,6 +1724,10 @@ func (e *emitter) emitAllDefers(b *strings.Builder, depth int) error {
 		ent := saved[i]
 		if ent.restoreNS != "" {
 			fmt.Fprintf(b, "%s_kd_ns_cur = %s;\n", indentStr(depth), ent.restoreNS)
+			continue
+		}
+		if ent.restoreDiskBudget != "" {
+			fmt.Fprintf(b, "%skd_disk_set_write_budget(%s);\n", indentStr(depth), ent.restoreDiskBudget)
 			continue
 		}
 		e.deferStk = nil
@@ -3087,7 +3161,7 @@ func (e *emitter) emitCall(x *ir.Call) (string, error) {
 			return "kd_install_synthesized_sandbox(kd_cap_table, kd_cap_table_len)", nil
 		}
 		return "kd_install_synthesized_sandbox(NULL, 0)", nil
-	case "str.as_bytes":
+	case "str.as_bytes", "str::as_bytes":
 		if len(args) == 1 {
 			return fmt.Sprintf("kd_str_as_bytes(%s)", args[0]), nil
 		}
@@ -3210,6 +3284,88 @@ func (e *emitter) emitCall(x *ir.Call) (string, error) {
 	case "rand::u64":
 		if e.feat.needOSIO && len(args) == 0 {
 			return "kd_rand_u64()", nil
+		}
+	case "atomic::load_i64":
+		if e.feat.needAtomics && len(args) == 1 {
+			return fmt.Sprintf("kd_atomic_load_i64((const int64_t *)(%s))", args[0]), nil
+		}
+	case "atomic::store_i64":
+		if e.feat.needAtomics && len(args) == 2 {
+			return fmt.Sprintf("kd_atomic_store_i64((int64_t *)(%s), (int64_t)(%s))", args[0], args[1]), nil
+		}
+	case "atomic::add_i64":
+		if e.feat.needAtomics && len(args) == 2 {
+			return fmt.Sprintf("kd_atomic_add_i64((int64_t *)(%s), (int64_t)(%s))", args[0], args[1]), nil
+		}
+	case "atomic::sub_i64":
+		if e.feat.needAtomics && len(args) == 2 {
+			return fmt.Sprintf("kd_atomic_sub_i64((int64_t *)(%s), (int64_t)(%s))", args[0], args[1]), nil
+		}
+	case "atomic::cas_i64":
+		if e.feat.needAtomics && len(args) == 3 {
+			return fmt.Sprintf("kd_atomic_cas_i64((int64_t *)(%s), (int64_t)(%s), (int64_t)(%s))", args[0], args[1], args[2]), nil
+		}
+	case "atomic::xchg_i64":
+		if e.feat.needAtomics && len(args) == 2 {
+			return fmt.Sprintf("kd_atomic_xchg_i64((int64_t *)(%s), (int64_t)(%s))", args[0], args[1]), nil
+		}
+	case "atomic::fence":
+		if e.feat.needAtomics && len(args) == 0 {
+			return "kd_atomic_fence()", nil
+		}
+	case "cancel::token":
+		if e.feat.needAtomics && len(args) == 0 {
+			return "kd_cancel_token()", nil
+		}
+	case "cancel::trigger":
+		if e.feat.needAtomics && len(args) == 1 {
+			return fmt.Sprintf("kd_cancel_trigger((uint64_t)(%s))", args[0]), nil
+		}
+	case "cancel::is_cancelled":
+		if e.feat.needAtomics && len(args) == 1 {
+			return fmt.Sprintf("kd_cancel_is_cancelled((uint64_t)(%s))", args[0]), nil
+		}
+	case "os::cpu_count", "par::cpu_count", "sys::cpu_count", "cpu::count":
+		if e.feat.needAtomics && len(args) == 0 {
+			return "kd_cpu_count()", nil
+		}
+	case "timeout", "time::timeout", "alt::timeout":
+		if len(args) == 1 {
+			return fmt.Sprintf("((kd_duration_t)(%s))", args[0]), nil
+		}
+	case "fs::mmap_ro":
+		if e.feat.needMmap && len(args) == 1 {
+			call := fmt.Sprintf("kd_fs_mmap_ro(%s)", args[0])
+			if x.Ty.Kind == ir.TypeResult && e.typeKey(x.Ty) != "res_slice_u8_i32" && x.Ty.Elem != nil {
+				errCT := "int32_t"
+				if x.Ty.ErrType != nil {
+					errCT = e.cType(*x.Ty.ErrType)
+				}
+				elemPtr := "const uint8_t *"
+				if x.Ty.Elem.Mutable {
+					elemPtr = "uint8_t *"
+				}
+				return fmt.Sprintf("({ kd_res_slice_u8_i32 _kd_mm = %s; (%s){ .err = (%s)_kd_mm.err, .val = { .ptr = (%s)(uintptr_t)_kd_mm.val.ptr, .len = _kd_mm.val.len } }; })",
+					call, e.cType(x.Ty), errCT, elemPtr), nil
+			}
+			return call, nil
+		}
+	case "fs::munmap":
+		if e.feat.needMmap && len(args) == 1 {
+			return fmt.Sprintf("({ %s _kd_mv = (%s); kd_fs_munmap((kd_slice_u8){ .ptr = (const uint8_t *)_kd_mv.ptr, .len = _kd_mv.len }); })",
+				e.cType(x.Args[0].Type()), args[0]), nil
+		}
+	case "mem::rss_bytes":
+		if e.feat.needBudget && len(args) == 0 {
+			return "kd_mem_rss_bytes()", nil
+		}
+	case "disk::set_write_budget":
+		if e.feat.needBudget && len(args) == 1 {
+			return fmt.Sprintf("kd_disk_set_write_budget((uint64_t)(%s))", args[0]), nil
+		}
+	case "disk::bytes_written":
+		if e.feat.needBudget && len(args) == 0 {
+			return "kd_disk_bytes_written()", nil
 		}
 	case "money_mul_bps", "money::mul_bps", "Money.mul_bps":
 		if len(args) == 2 {
@@ -3696,7 +3852,8 @@ func isVoidBuiltinCall(ex ir.Expr) bool {
 		"fmt::print", "fmt::println", "fmt::eprint", "fmt::eprintln",
 		"io::println", "io::eprintln", "io::write_stdout",
 		"p9::clunk", "plan9::clunk", "clunk", "memfs::reset",
-		"os::exit", "assert", "panic", "trap",
+		"os::exit", "atomic::store_i64", "atomic::fence", "cancel::trigger",
+		"fs::munmap", "disk::set_write_budget", "assert", "panic", "trap",
 		"arena::reset", "Arena.reset", "&mut Arena.reset",
 		"chan::close":
 		return true

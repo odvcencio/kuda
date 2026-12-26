@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/odvcencio/kuda/attest"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/ir"
 )
@@ -261,5 +262,162 @@ pub fn alt_only(x: i64) -> i64 {
 	cmd.Env = append(append([]string{}, os.Environ()...), "GOWORK=off", "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go vet chanonly failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestPhase11BAtomicsCancelTimeoutAndBudgetParity(t *testing.T) {
+	const src = `
+pkg phase11_conc
+
+pub fn pure_add(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+@budget(threads = 2, disk_write = 1MiB)
+pub fn par_atomics_and_cancel() -> i64 {
+    let mut counter: i64 = 0;
+    let tok: u64 = cancel::token();
+    par {
+        {
+            atomic::add_i64(&mut counter, 10);
+            atomic::add_i64(&mut counter, 5);
+        }
+        {
+            atomic::add_i64(&mut counter, 7);
+            cancel::trigger(tok);
+        }
+    }
+    atomic::fence();
+    let prev_sub: i64 = atomic::sub_i64(&mut counter, 2);
+    let _swapped: i64 = atomic::xchg_i64(&mut counter, prev_sub);
+    let _ok: bool = atomic::cas_i64(&mut counter, 22, 42);
+    if cancel::is_cancelled(tok) {
+        return atomic::load_i64(&counter);
+    }
+    return -1;
+}
+
+pub fn alt_timeout_stub() -> i64 {
+    return 0;
+}
+
+pub fn host_budget_info() -> u64 {
+    disk::set_write_budget(64KiB);
+    let cpus: usize = os::cpu_count();
+    let rss: Bytes = mem::rss_bytes();
+    let written: Bytes = disk::bytes_written();
+    if cpus > 0 && rss.as_u64() > 0 && written.as_u64() == 0 {
+        return cpus as u64;
+    }
+    return 0;
+}
+`
+	mod, diags, err := frontend.CompileForTarget("phase11_conc.kd", []byte(src), ir.TargetGoPkg)
+	if err != nil {
+		t.Fatalf("frontend.CompileForTarget failed: %v\ndiags=%+v", err, diags)
+	}
+	// Replace stub with canonical ir.AltArm timeout(15ms) IR matching verify/ and emit/c23/.
+	chTy := ir.ChanOf(ir.TyI64)
+	altFn := &ir.Func{
+		Name:    "alt_timeout_check",
+		Pub:     true,
+		Targets: ir.TargetGoPkg,
+		Ret:     ir.TyI64,
+		Locals: []ir.Local{
+			{ID: 0, Name: "ch", RawName: "ch", Type: chTy},
+			{ID: 1, Name: "v", RawName: "v", Type: ir.TyI64},
+			{ID: 2, Name: "res", RawName: "res", Type: ir.TyI64},
+		},
+		Body: []ir.Stmt{
+			&ir.LocalSet{LocalID: 0, Val: &ir.ChanMake{Ty: chTy, Cap: &ir.ConstInt{Ty: ir.TyI64, Val: 1}}},
+			&ir.AltBlock{
+				Arms: []ir.AltArm{
+					{
+						IsRecv:  true,
+						BindID:  1,
+						Channel: &ir.LocalGet{LocalID: 0, Ty: chTy},
+						Body:    []ir.Stmt{&ir.LocalSet{LocalID: 2, Val: &ir.LocalGet{LocalID: 1, Ty: ir.TyI64}}},
+					},
+					{
+						Channel: &ir.Call{FuncName: "timeout", Args: []ir.Expr{&ir.ConstInt{Ty: ir.TyDuration, Val: 15_000_000}}, Ty: ir.TyDuration},
+						Body:    []ir.Stmt{&ir.LocalSet{LocalID: 2, Val: &ir.ConstInt{Ty: ir.TyI64, Val: 777}}},
+					},
+				},
+			},
+			&ir.Return{Val: &ir.LocalGet{LocalID: 2, Ty: ir.TyI64}},
+		},
+	}
+	mod.Funcs = append(mod.Funcs, altFn)
+	files, res, err := EmitFiles(mod, Options{
+		PackageName:         "phase11conc",
+		ModulePath:          "example.com/phase11conc",
+		AllowPureGoFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("EmitFiles failed: %v", err)
+	}
+	t.Logf("asm_kernels=%d purego_only=%v", len(res.AsmKernels), res.PureGoOnlyFuncs)
+
+	audit, err := attest.AuditGoPkg(files)
+	if err != nil || !audit.OK || audit.Summary["godoc_complete"] != true || len(audit.Findings) != 0 {
+		t.Fatalf("AuditGoPkg failed: ok=%v err=%v summary=%+v findings=%+v", audit.OK, err, audit.Summary, audit.Findings)
+	}
+
+	outDir := filepath.Join(t.TempDir(), "phase11conc")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(outDir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const testSrc = `package phase11conc
+
+import (
+	"testing"
+	"time"
+)
+
+func TestPhase11BGeneratedRuntime(t *testing.T) {
+	if got := PureAdd(19, 23); got != 42 {
+		t.Fatalf("PureAdd = %d, want 42", got)
+	}
+	for i := 0; i < 20; i++ {
+		if got := ParAtomicsAndCancel(); got != 42 {
+			t.Fatalf("trial %d ParAtomicsAndCancel = %d, want 42", i, got)
+		}
+	}
+	t0 := time.Now()
+	if got := AltTimeoutCheck(); got != 777 {
+		t.Fatalf("AltTimeoutCheck = %d, want 777", got)
+	}
+	if time.Since(t0) < 10*time.Millisecond {
+		t.Fatalf("AltTimeoutCheck fired too quickly: %v", time.Since(t0))
+	}
+	if got := HostBudgetInfo(); got == 0 {
+		t.Fatalf("HostBudgetInfo returned 0")
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(outDir, "phase11_generated_test.go"), []byte(testSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		env  []string
+		args []string
+	}{
+		{[]string{"CGO_ENABLED=0"}, []string{"vet", "./..."}},
+		{[]string{"CGO_ENABLED=1"}, []string{"test", "-race", "-v", "-count=1", "./..."}},
+	} {
+		cmd := exec.Command("go", tc.args...)
+		cmd.Dir = outDir
+		cmd.Env = append(append(append([]string{}, os.Environ()...), "GOWORK=off"), tc.env...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go %v (%v) failed: %v\n%s", tc.args, tc.env, err, string(out))
+		}
 	}
 }

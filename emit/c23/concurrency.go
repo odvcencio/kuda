@@ -21,10 +21,32 @@ const (
 func emitConcurrencyRuntime(b *strings.Builder) {
 	b.WriteString("#define KUDA_NEED_CONCURRENCY 1\n")
 	b.WriteString("#ifdef KUDA_NEED_CONCURRENCY\n")
-	b.WriteString("#include <pthread.h>\n")
 	b.WriteString("#include <stdatomic.h>\n")
+	b.WriteString("#if defined(_WIN32)\n")
+	b.WriteString("#ifndef WIN32_LEAN_AND_MEAN\n#define WIN32_LEAN_AND_MEAN\n#endif\n")
+	b.WriteString("#include <windows.h>\n")
+	b.WriteString("typedef SRWLOCK pthread_mutex_t;\n")
+	b.WriteString("typedef CONDITION_VARIABLE pthread_cond_t;\n")
+	b.WriteString("typedef struct { HANDLE handle; void *(*fn)(void *); void *arg; } pthread_t;\n")
+	b.WriteString("#define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT\n")
+	b.WriteString("#define PTHREAD_COND_INITIALIZER CONDITION_VARIABLE_INIT\n")
+	b.WriteString("[[maybe_unused]] static inline int pthread_mutex_init(pthread_mutex_t *m, const void *a) { (void)a; InitializeSRWLock(m); return 0; }\n")
+	b.WriteString("[[maybe_unused]] static inline int pthread_mutex_destroy(pthread_mutex_t *m) { (void)m; return 0; }\n")
+	b.WriteString("[[maybe_unused]] static inline int pthread_mutex_lock(pthread_mutex_t *m) { AcquireSRWLockExclusive(m); return 0; }\n")
+	b.WriteString("[[maybe_unused]] static inline int pthread_mutex_unlock(pthread_mutex_t *m) { ReleaseSRWLockExclusive(m); return 0; }\n")
+	b.WriteString("[[maybe_unused]] static inline int pthread_cond_init(pthread_cond_t *c, const void *a) { (void)a; InitializeConditionVariable(c); return 0; }\n")
+	b.WriteString("[[maybe_unused]] static inline int pthread_cond_destroy(pthread_cond_t *c) { (void)c; return 0; }\n")
+	b.WriteString("[[maybe_unused]] static inline int pthread_cond_signal(pthread_cond_t *c) { WakeConditionVariable(c); return 0; }\n")
+	b.WriteString("[[maybe_unused]] static inline int pthread_cond_broadcast(pthread_cond_t *c) { WakeAllConditionVariable(c); return 0; }\n")
+	b.WriteString("[[maybe_unused]] static inline int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) { return SleepConditionVariableSRW(c, m, INFINITE, 0) ? 0 : -1; }\n")
+	b.WriteString("[[maybe_unused]] static inline DWORD WINAPI kuda_win_thread_entry(LPVOID p) { pthread_t *t = (pthread_t *)p; (void)t->fn(t->arg); return 0; }\n")
+	b.WriteString("[[maybe_unused]] static inline int pthread_create(pthread_t *t, const void *a, void *(*fn)(void *), void *arg) { (void)a; t->fn = fn; t->arg = arg; t->handle = CreateThread(NULL, 0, kuda_win_thread_entry, t, 0, NULL); return t->handle ? 0 : -1; }\n")
+	b.WriteString("[[maybe_unused]] static inline int pthread_join(pthread_t t, void **ret) { (void)ret; if (t.handle) { (void)WaitForSingleObject(t.handle, INFINITE); (void)CloseHandle(t.handle); } return 0; }\n")
+	b.WriteString("#else\n")
+	b.WriteString("#include <pthread.h>\n")
 	b.WriteString("#include <sched.h>\n")
-	b.WriteString("#include <time.h>\n\n")
+	b.WriteString("#include <time.h>\n")
+	b.WriteString("#endif\n\n")
 
 	b.WriteString("enum {\n")
 	fmt.Fprintf(b, "    KUDA_CHAN_DEFAULT_CAP = %du,\n", kudaChanDefaultCap)
@@ -57,17 +79,28 @@ func emitConcurrencyRuntime(b *strings.Builder) {
 	b.WriteString("    atomic_fetch_sub_explicit(&kuda_alt_waiters, 1u, memory_order_seq_cst);\n")
 	b.WriteString("}\n\n")
 
-	b.WriteString("[[maybe_unused]] static inline void kuda_alt_wait(uint64_t seen_gen) {\n")
+	b.WriteString("[[maybe_unused]] static inline void kuda_alt_wait_ns(uint64_t seen_gen, int64_t wait_ns) {\n")
+	b.WriteString("    if (wait_ns <= 0) { atomic_fetch_sub_explicit(&kuda_alt_waiters, 1u, memory_order_seq_cst); return; }\n")
+	b.WriteString("    if (wait_ns > 5000000LL) wait_ns = 5000000LL;\n")
 	b.WriteString("    pthread_mutex_lock(&kuda_alt_mu);\n")
 	b.WriteString("    if (atomic_load_explicit(&kuda_alt_gen, memory_order_acquire) == seen_gen) {\n")
+	b.WriteString("#if defined(_WIN32)\n")
+	b.WriteString("        DWORD ms = (DWORD)((wait_ns + 999999LL) / 1000000LL);\n")
+	b.WriteString("        if (ms == 0u) ms = 1u;\n")
+	b.WriteString("        (void)SleepConditionVariableSRW(&kuda_alt_cv, &kuda_alt_mu, ms, 0);\n")
+	b.WriteString("#else\n")
 	b.WriteString("        struct timespec ts;\n")
 	b.WriteString("        clock_gettime(CLOCK_REALTIME, &ts);\n")
-	b.WriteString("        ts.tv_nsec += 5000000L;\n")
+	b.WriteString("        ts.tv_nsec += (long)wait_ns;\n")
 	b.WriteString("        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }\n")
 	b.WriteString("        (void)pthread_cond_timedwait(&kuda_alt_cv, &kuda_alt_mu, &ts);\n")
+	b.WriteString("#endif\n")
 	b.WriteString("    }\n")
 	b.WriteString("    pthread_mutex_unlock(&kuda_alt_mu);\n")
 	b.WriteString("    atomic_fetch_sub_explicit(&kuda_alt_waiters, 1u, memory_order_seq_cst);\n")
+	b.WriteString("}\n\n")
+	b.WriteString("[[maybe_unused]] static inline void kuda_alt_wait(uint64_t seen_gen) {\n")
+	b.WriteString("    kuda_alt_wait_ns(seen_gen, 5000000LL);\n")
 	b.WriteString("}\n\n")
 
 	// Zero-heap bounded ring-buffer channel synchronization core.
@@ -1122,6 +1155,22 @@ func (e *emitter) emitParBlock(b *strings.Builder, s *ir.ParBlock, depth int) er
 	return nil
 }
 
+func timeoutArmDurExpr(arm ir.AltArm) (ir.Expr, bool) {
+	if c, ok := arm.Channel.(*ir.Call); ok &&
+		(c.FuncName == "timeout" || c.FuncName == "time::timeout" || c.FuncName == "alt::timeout") &&
+		len(c.Args) == 1 {
+		return c.Args[0], true
+	}
+	if arm.Channel == nil && !arm.IsDefault {
+		if c, ok := arm.SendVal.(*ir.Call); ok &&
+			(c.FuncName == "timeout" || c.FuncName == "time::timeout" || c.FuncName == "alt::timeout") &&
+			len(c.Args) == 1 {
+			return c.Args[0], true
+		}
+	}
+	return nil, false
+}
+
 // emitAltBlock lowers Alef `alt { ... }` into deterministic round-robin polling
 // backed by the seq_cst `kuda_alt_wait` coordinator (zero lost wakeups, zero busy-spin).
 func (e *emitter) emitAltBlock(b *strings.Builder, s *ir.AltBlock, depth int) error {
@@ -1134,9 +1183,14 @@ func (e *emitter) emitAltBlock(b *strings.Builder, s *ir.AltBlock, depth int) er
 
 	var chanArms []ir.AltArm
 	var defaultArm *ir.AltArm
+	var timeoutArm *ir.AltArm
+	var timeoutDur ir.Expr
 	for i := range s.Arms {
 		if s.Arms[i].IsDefault {
 			defaultArm = &s.Arms[i]
+		} else if dur, ok := timeoutArmDurExpr(s.Arms[i]); ok {
+			timeoutArm = &s.Arms[i]
+			timeoutDur = dur
 		} else {
 			chanArms = append(chanArms, s.Arms[i])
 		}
@@ -1145,6 +1199,25 @@ func (e *emitter) emitAltBlock(b *strings.Builder, s *ir.AltBlock, depth int) er
 		if defaultArm != nil {
 			return e.emitStmts(b, defaultArm.Body, depth)
 		}
+		if timeoutArm != nil {
+			durStr, err := e.emitExpr(timeoutDur)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(b, "%s{\n", ind)
+			fmt.Fprintf(b, "%s    const int64_t _kd_adead_%d = kd_clock_mono_ns() + (int64_t)(%s);\n", ind, altID, durStr)
+			fmt.Fprintf(b, "%s    for (;;) {\n", ind)
+			fmt.Fprintf(b, "%s        int64_t _kd_arem_%d = _kd_adead_%d - kd_clock_mono_ns();\n", ind, altID, altID)
+			fmt.Fprintf(b, "%s        if (_kd_arem_%d <= 0) break;\n", ind, altID)
+			fmt.Fprintf(b, "%s        const uint64_t _kd_agen_%d = kuda_alt_begin();\n", ind, altID)
+			fmt.Fprintf(b, "%s        kuda_alt_wait_ns(_kd_agen_%d, _kd_arem_%d);\n", ind, altID, altID)
+			fmt.Fprintf(b, "%s    }\n", ind)
+			if err := e.emitStmts(b, timeoutArm.Body, depth+1); err != nil {
+				return err
+			}
+			fmt.Fprintf(b, "%s}\n", ind)
+			return nil
+		}
 		return nil
 	}
 
@@ -1152,8 +1225,15 @@ func (e *emitter) emitAltBlock(b *strings.Builder, s *ir.AltBlock, depth int) er
 	e.altRRDecls = append(e.altRRDecls, fmt.Sprintf("[[maybe_unused]] uint32_t %s = 0u;", rrVar))
 	doneLbl := fmt.Sprintf("_kd_alt_done_%d", altID)
 
-	fmt.Fprintf(b, "%s{ /* alt structured channel select (%d arms, default=%v) */\n",
-		ind, len(chanArms), defaultArm != nil)
+	fmt.Fprintf(b, "%s{ /* alt structured channel select (%d arms, default=%v, timeout=%v) */\n",
+		ind, len(chanArms), defaultArm != nil, timeoutArm != nil)
+	if timeoutArm != nil {
+		durStr, err := e.emitExpr(timeoutDur)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(b, "%s    const int64_t _kd_adead_%d = kd_clock_mono_ns() + (int64_t)(%s);\n", ind, altID, durStr)
+	}
 
 	// Evaluate channel and send-value expressions exactly once before polling.
 	chVars := make([]string, len(chanArms))
@@ -1243,7 +1323,21 @@ func (e *emitter) emitAltBlock(b *strings.Builder, s *ir.AltBlock, depth int) er
 	fmt.Fprintf(b, "%s}\n", loopInd)
 
 	if defaultArm == nil {
-		fmt.Fprintf(b, "%skuda_alt_wait(_kd_agen_%d);\n", loopInd, altID)
+		if timeoutArm != nil {
+			fmt.Fprintf(b, "%sconst int64_t _kd_arem_%d = _kd_adead_%d - kd_clock_mono_ns();\n", loopInd, altID, altID)
+			fmt.Fprintf(b, "%sif (_kd_arem_%d <= 0) {\n", loopInd, altID)
+			fmt.Fprintf(b, "%s    kuda_alt_end();\n", loopInd)
+			if err := e.emitStmts(b, timeoutArm.Body, depth+3); err != nil {
+				return err
+			}
+			if !stmtsEndWithReturn(timeoutArm.Body) {
+				fmt.Fprintf(b, "%s    goto %s;\n", loopInd, doneLbl)
+			}
+			fmt.Fprintf(b, "%s}\n", loopInd)
+			fmt.Fprintf(b, "%skuda_alt_wait_ns(_kd_agen_%d, _kd_arem_%d);\n", loopInd, altID, altID)
+		} else {
+			fmt.Fprintf(b, "%skuda_alt_wait(_kd_agen_%d);\n", loopInd, altID)
+		}
 		fmt.Fprintf(b, "%s    }\n", ind)
 	} else {
 		if err := e.emitStmts(b, defaultArm.Body, depth+1); err != nil {

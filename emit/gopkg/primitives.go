@@ -304,9 +304,116 @@ func moduleUsesArenaOps(ctx *emitContext) bool {
 	return moduleUsesAnyCall(ctx, func(n string) bool { return n == "arena::alloc_bytes" || n == "arena::remaining" })
 }
 
+func moduleUsesAtomicPkg(ctx *emitContext) bool {
+	return moduleUsesAnyCall(ctx, func(n string) bool {
+		return strings.HasPrefix(n, "atomic::") || strings.HasPrefix(n, "cancel::") || strings.HasPrefix(n, "disk::")
+	})
+}
+
+func moduleUsesAtomicFence(ctx *emitContext) bool {
+	return moduleUsesAnyCall(ctx, func(n string) bool { return n == "atomic::fence" })
+}
+
+func moduleUsesCancelOps(ctx *emitContext) bool {
+	return moduleUsesAnyCall(ctx, func(n string) bool { return strings.HasPrefix(n, "cancel::") })
+}
+
+func moduleUsesDiskOps(ctx *emitContext) bool {
+	return moduleUsesAnyCall(ctx, func(n string) bool { return strings.HasPrefix(n, "disk::") })
+}
+
+func moduleUsesRuntimePkg(ctx *emitContext) bool {
+	return moduleUsesAnyCall(ctx, func(n string) bool {
+		return n == "os::cpu_count" || n == "sys::cpu_count" || n == "par::cpu_count" || n == "mem::rss_bytes"
+	})
+}
+
+func moduleUsesTimePkg(ctx *emitContext) bool {
+	var scan func([]ir.Stmt) bool
+	scan = func(ss []ir.Stmt) bool {
+		for _, st := range ss {
+			switch s := st.(type) {
+			case *ir.AltBlock:
+				for _, arm := range s.Arms {
+					if _, ok := timeoutArmDuration(arm); ok {
+						return true
+					}
+					if scan(arm.Body) {
+						return true
+					}
+				}
+			case *ir.ParBlock:
+				for _, br := range s.Branches {
+					if scan(br) {
+						return true
+					}
+				}
+			case *ir.If:
+				if scan(s.Then) || scan(s.Else) {
+					return true
+				}
+			case *ir.While:
+				if scan(s.Body) {
+					return true
+				}
+			case *ir.ForRange:
+				if scan(s.Body) {
+					return true
+				}
+			case *ir.Switch:
+				for _, c := range s.Cases {
+					if scan(c.Body) {
+						return true
+					}
+				}
+				if scan(s.Default) {
+					return true
+				}
+			case *ir.ArenaBlock:
+				if scan(s.Body) {
+					return true
+				}
+			case *ir.Defer:
+				if scan(s.Body) {
+					return true
+				}
+			case *ir.RforkBlock:
+				if scan(s.Body) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, fn := range ctx.mod.Funcs {
+		if scan(fn.Body) {
+			return true
+		}
+	}
+	return false
+}
+
+func timeoutArmDuration(arm ir.AltArm) (ir.Expr, bool) {
+	c, ok := arm.Channel.(*ir.Call)
+	if !ok || normalizeGoIntrinsic(c.FuncName) != "timeout" || len(c.Args) != 1 {
+		return nil, false
+	}
+	return c.Args[0], true
+}
+
+func renderGoAtomicPtr(arg ir.Expr, sc *goFuncScope) string {
+	if u, ok := arg.(*ir.Unary); ok && (u.Op == "&mut" || u.Op == "&") {
+		return renderGoExpr(arg, sc)
+	}
+	if arg.Type().Kind == ir.TypePtr || arg.Type().Kind == ir.TypeRef {
+		return renderGoExpr(arg, sc)
+	}
+	return fmt.Sprintf("(&%s)", renderGoExpr(arg, sc))
+}
+
 func normalizeGoIntrinsic(name string) string {
 	n := normalizeIntrinsicName(name)
-	for _, pfx := range []string{"std::str::", "std::opt::", "std::arena::", "std::money::"} {
+	for _, pfx := range []string{"std::str::", "std::opt::", "std::arena::", "std::money::", "std::atomic::", "std::cancel::", "std::os::", "std::mem::", "std::disk::"} {
 		if strings.HasPrefix(n, pfx) {
 			return strings.TrimPrefix(n, "std::")
 		}
@@ -521,5 +628,40 @@ const pureGoArenaAllocHelper = `func kdPureArenaAlloc(buf []byte, pos *uintptr, 
 	*pos = end
 	return buf[off:end:end]
 }
+
+`
+
+const pureGoCancelHelper = `var (
+	kdCancelSeq   atomic.Uint64
+	kdCancelSlots [4096]atomic.Bool
+)
+
+func kdCancelToken() uint64 {
+	tok := kdCancelSeq.Add(1)
+	slot := (tok - 1) & 4095
+	kdCancelSlots[slot].Store(false)
+	return tok
+}
+
+func kdCancelTrigger(tok uint64) {
+	if tok == 0 {
+		return
+	}
+	kdCancelSlots[(tok-1)&4095].Store(true)
+}
+
+func kdCancelIsCancelled(tok uint64) bool {
+	if tok == 0 {
+		return false
+	}
+	return kdCancelSlots[(tok-1)&4095].Load()
+}
+
+`
+
+const pureGoDiskBudgetHelper = `var (
+	kdDiskWriteLimit   atomic.Uint64
+	kdDiskBytesWritten atomic.Uint64
+)
 
 `
