@@ -1632,16 +1632,16 @@ func TestE2E_Phase8VerifiableKDMCheckout(t *testing.T) {
 		}
 	}
 
-	// 5. Diagnostic catalog covers KD2701-KD2703, KD3006-KD3007 & KD6007-KD6008 (53 total)
-	for _, code := range []string{"KD2701", "KD2702", "KD2703", "KD3006", "KD3007", "KD6007", "KD6008"} {
+	// 5. Diagnostic catalog covers KD2701-KD2703, KD3006-KD3007, KD5010-KD5011, KD6007-KD6008 & KD7001-KD7014 (64 total)
+	for _, code := range []string{"KD2701", "KD2702", "KD2703", "KD3006", "KD3007", "KD5010", "KD5011", "KD6007", "KD6008", "KD7001", "KD7002", "KD7003", "KD7004"} {
 		dOut, _, _ := runLC(t, "explain-error", code)
 		if !strings.Contains(dOut, code) {
 			t.Fatalf("explain-error %s missing code:\n%s", code, dOut)
 		}
 	}
 	allOut, _, _ := runLC(t, "explain-error", "--all")
-	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 53 {
-		t.Fatalf("expected 53 documented KDxxxx codes, got %d", got)
+	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 64 {
+		t.Fatalf("expected 64 documented KDxxxx codes, got %d", got)
 	}
 }
 
@@ -2012,7 +2012,7 @@ func TestE2E_Phase13EosTurboQuantAndFSM(t *testing.T) {
 		}
 	}
 
-	// 3. Diagnostic catalog covers KD2701..KD2703 (`53/53`)
+	// 3. Diagnostic catalog covers KD2701..KD2703 & KD7001..KD7014 (`64/64`)
 	for _, code := range []string{"KD2701", "KD2702", "KD2703"} {
 		dOut, _, _ := runLC(t, "explain-error", code)
 		if !strings.Contains(dOut, code) {
@@ -2024,7 +2024,7 @@ func TestE2E_Phase13EosTurboQuantAndFSM(t *testing.T) {
 	if err := json.Unmarshal([]byte(allJSON), &entries); err != nil {
 		t.Fatalf("unmarshal explain-error --all --json: %v", err)
 	}
-	if len(entries) != 53 {
-		t.Fatalf("expected 53 KDxxxx JSON entries, got %d", len(entries))
+	if len(entries) != 64 {
+		t.Fatalf("expected 64 KDxxxx JSON entries, got %d", len(entries))
 	}
 }

@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +25,8 @@ import (
 func cmdCheck(args []string) (int, error) {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	noCache := fs.Bool("no-cache", false, "disable .kuda/cache/ incremental build cache for kuda.toml projects")
+	locked := fs.Bool("locked", false, "fail closed unless kuda.lock matches all sources, manifests, and stdlib (KD5010)")
+	mirOpt := fs.Bool("opt", false, "run pure deterministic Typed MIR optimizer (ir.OptimizeModule) on compiled project modules")
 	pos, _, err := parseInterspersedMulti(fs, args)
 	if err != nil {
 		return 2, err
@@ -50,6 +54,36 @@ func cmdCheck(args []string) (int, error) {
 		if kdm.HasErrors(all) {
 			return 1, nil
 		}
+		return 0, nil
+	}
+	if isWorkspaceProject(target) {
+		wsRes, cerr := pkg.CompileWorkspace(target, pkg.Options{
+			Target:              ir.TargetC23,
+			PtrSize:             8,
+			DisableCache:        *noCache,
+			EnforceCapabilities: true,
+			Locked:              *locked,
+		})
+		if cerr != nil {
+			return 1, cerr
+		}
+		optNote := ""
+		if *mirOpt {
+			var st ir.OptStats
+			for _, name := range wsRes.Order {
+				ms := ir.OptimizeModule(wsRes.Modules[name])
+				st.Passes += ms.Passes
+				st.FoldedExprs += ms.FoldedExprs
+				st.PrunedBranches += ms.PrunedBranches
+				st.EliminatedStmts += ms.EliminatedStmts
+				st.EliminatedFuncs += ms.EliminatedFuncs
+				st.PropagatedCopies += ms.PropagatedCopies
+			}
+			optNote = fmt.Sprintf(" mir_opt=folded:%d,pruned:%d,stmts:%d,funcs:%d", st.FoldedExprs, st.PrunedBranches, st.EliminatedStmts, st.EliminatedFuncs)
+		}
+		fmt.Printf("check workspace %s: members=%d order=%v diags=0%s (%.2f ms)\n",
+			target, len(wsRes.Order), wsRes.Order, optNote,
+			float64(time.Since(t0).Microseconds())/1000.0)
 		return 0, nil
 	}
 	if isKudaProject(target) {
@@ -87,13 +121,19 @@ func cmdCheck(args []string) (int, error) {
 			return 0, nil
 		}
 		defTarget := defaultProjectTarget(target)
-		mod, proj, cerr := compileProjectTarget(target, defTarget, *noCache)
+		mod, proj, cerr := compileProjectTargetLocked(target, defTarget, *noCache, *locked)
 		if cerr != nil {
 			return 1, cerr
 		}
-		fmt.Printf("check %s: pkg=%s target=%s pkgs=%d funcs=%d diags=0 merkle=%s cache_hit=%v (%.2f ms)\n",
+		optNote := ""
+		if *mirOpt {
+			st := ir.OptimizeModule(mod)
+			optNote = fmt.Sprintf(" mir_opt=passes:%d,folded:%d,pruned:%d,stmts:%d,funcs:%d,copies:%d",
+				st.Passes, st.FoldedExprs, st.PrunedBranches, st.EliminatedStmts, st.EliminatedFuncs, st.PropagatedCopies)
+		}
+		fmt.Printf("check %s: pkg=%s target=%s pkgs=%d funcs=%d diags=0 merkle=%s cache_hit=%v%s (%.2f ms)\n",
 			target, proj.Manifest.Package.Name, defTarget, len(proj.Order), len(mod.Funcs),
-			shortHash(mod.BodyDigest), proj.CacheHit,
+			shortHash(mod.BodyDigest), proj.CacheHit, optNote,
 			float64(time.Since(t0).Microseconds())/1000.0)
 		return 0, nil
 	}
@@ -154,15 +194,117 @@ func cmdCheck(args []string) (int, error) {
 	return 0, nil
 }
 
+type junitTestSuites struct {
+	XMLName xml.Name         `xml:"testsuites"`
+	Suites  []junitTestSuite `xml:"testsuite"`
+}
+
+type junitTestSuite struct {
+	Name     string          `xml:"name,attr"`
+	Tests    int             `xml:"tests,attr"`
+	Failures int             `xml:"failures,attr"`
+	Time     string          `xml:"time,attr"`
+	Cases    []junitTestCase `xml:"testcase"`
+}
+
+type junitTestCase struct {
+	Name      string        `xml:"name,attr"`
+	ClassName string        `xml:"classname,attr"`
+	Time      string        `xml:"time,attr"`
+	Failure   *junitFailure `xml:"failure,omitempty"`
+}
+
+type junitFailure struct {
+	Message string `xml:"message,attr"`
+	Body    string `xml:",chardata"`
+}
+
+type testJSONReport struct {
+	Target   string               `json:"target"`
+	Passed   int                  `json:"passed"`
+	Failed   int                  `json:"failed"`
+	Filter   string               `json:"filter,omitempty"`
+	Duration float64              `json:"duration_ms"`
+	Reports  []verify.ProofReport `json:"reports"`
+}
+
+func filterModuleByRegex(mod *ir.Module, re *regexp.Regexp) *ir.Module {
+	if re == nil || mod == nil {
+		return mod
+	}
+	clone := *mod
+	keptFuncs := make(map[string]bool)
+	var vers []*ir.VerifySpec
+	for _, vs := range mod.Verifies {
+		if re.MatchString(vs.Name) || re.MatchString(vs.FuncName) {
+			vers = append(vers, vs)
+			keptFuncs[vs.FuncName] = true
+		}
+	}
+	clone.Verifies = vers
+	var funcs []*ir.Func
+	for _, fn := range mod.Funcs {
+		if (fn.IsVerify || fn.IsTest) && !keptFuncs[fn.Name] && !re.MatchString(fn.Name) {
+			continue
+		}
+		funcs = append(funcs, fn)
+	}
+	clone.Funcs = funcs
+	return &clone
+}
+
+func writeJUnitFile(path, suiteName string, reports []verify.ProofReport, elapsed time.Duration) error {
+	suite := junitTestSuite{
+		Name:  suiteName,
+		Tests: len(reports),
+		Time:  fmt.Sprintf("%.6f", elapsed.Seconds()),
+	}
+	for _, r := range reports {
+		tc := junitTestCase{
+			Name:      r.Name,
+			ClassName: suiteName,
+			Time:      fmt.Sprintf("%.6f", r.Duration.Seconds()),
+		}
+		if !r.Verdict.OK() {
+			msg := string(r.Verdict)
+			body := r.Format()
+			if r.Witness != nil && r.Witness.Message != "" {
+				msg = r.Witness.Message
+			}
+			tc.Failure = &junitFailure{Message: msg, Body: body}
+			suite.Failures++
+		}
+		suite.Cases = append(suite.Cases, tc)
+	}
+	raw, err := xml.MarshalIndent(junitTestSuites{Suites: []junitTestSuite{suite}}, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, append([]byte(xml.Header), append(raw, '\n')...), 0o644)
+}
+
 func cmdTest(args []string) (int, error) {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	seed := fs.Uint64("seed", 1, "deterministic seed for test/verify blocks")
 	trials := fs.Int("trials", 32, "property trials per verify block")
-	filter := fs.String("filter", "", "substring filter for test/verify names")
+	filter := fs.String("filter", "", "regex filter for test/verify names")
 	noCache := fs.Bool("no-cache", false, "disable .kuda/cache/ incremental build cache for kuda.toml projects")
+	locked := fs.Bool("locked", false, "fail closed unless kuda.lock matches all sources, manifests, and stdlib (KD5010)")
+	junitOut := fs.String("junit", "", "write JUnit XML test report to file")
+	asJSON := fs.Bool("json", false, "print structured JSON test report")
 	pos, _, err := parseInterspersedMulti(fs, args)
 	if err != nil {
 		return 2, err
+	}
+	var filterRe *regexp.Regexp
+	if *filter != "" {
+		filterRe, err = regexp.Compile(*filter)
+		if err != nil {
+			return 2, fmt.Errorf("invalid --filter regex %q: %w", *filter, err)
+		}
 	}
 	target := "."
 	if len(pos) > 0 {
@@ -170,6 +312,65 @@ func cmdTest(args []string) (int, error) {
 	}
 
 	t0 := time.Now()
+	allReports := make([]verify.ProofReport, 0)
+	finish := func(suiteName string, passed, failed int, human string) (int, error) {
+		dur := time.Since(t0)
+		if *junitOut != "" {
+			if jerr := writeJUnitFile(*junitOut, suiteName, allReports, dur); jerr != nil {
+				return 1, fmt.Errorf("write junit %s: %w", *junitOut, jerr)
+			}
+		}
+		if *asJSON {
+			raw, merr := json.MarshalIndent(testJSONReport{
+				Target:   target,
+				Passed:   passed,
+				Failed:   failed,
+				Filter:   *filter,
+				Duration: float64(dur.Microseconds()) / 1000.0,
+				Reports:  allReports,
+			}, "", "  ")
+			if merr != nil {
+				return 1, merr
+			}
+			fmt.Println(string(raw))
+		} else if human != "" {
+			fmt.Print(human)
+		}
+		if failed > 0 {
+			return 1, nil
+		}
+		return 0, nil
+	}
+
+	runModTests := func(mod *ir.Module) (int, int, error) {
+		filtered := filterModuleByRegex(mod, filterRe)
+		if len(filtered.Verifies) == 0 {
+			hasFn := false
+			for _, fn := range filtered.Funcs {
+				if fn.IsVerify || fn.IsTest {
+					hasFn = true
+					break
+				}
+			}
+			if !hasFn {
+				return 0, 0, nil
+			}
+		}
+		rep, verr := verify.VerifyModule(filtered, verify.Options{
+			Seed:         *seed,
+			Trials:       *trials,
+			IncludeTests: true,
+		})
+		if verr != nil {
+			return 0, 0, verr
+		}
+		if !*asJSON && len(rep.Reports) > 0 {
+			fmt.Print(rep.Format())
+		}
+		allReports = append(allReports, rep.Reports...)
+		return rep.Passed, rep.Failed, nil
+	}
+
 	if filepath.Ext(target) == ".kdm" {
 		src, rerr := os.ReadFile(target)
 		if rerr != nil {
@@ -181,43 +382,53 @@ func cmdTest(args []string) (int, error) {
 		if len(all) > 0 {
 			fmt.Fprintln(os.Stderr, kdm.RenderDiagnostics(all))
 		}
-		fmt.Printf("check %s: pkg=%s components=%d diags=%d (%.2f ms)\n",
+		human := fmt.Sprintf("check %s: pkg=%s components=%d diags=%d (%.2f ms)\n",
 			target, file.Package, len(file.Components), len(all),
 			float64(time.Since(t0).Microseconds())/1000.0)
+		failed := 0
 		if kdm.HasErrors(all) {
-			return 1, nil
+			failed = 1
 		}
-		return 0, nil
+		return finish(target, 0, failed, human)
 	}
-	if isKudaProject(target) {
-		mod, proj, cerr := compileProjectTarget(target, ir.TargetC23, *noCache)
+	if isWorkspaceProject(target) {
+		wsRes, cerr := pkg.CompileWorkspace(target, pkg.Options{
+			Target:              ir.TargetC23,
+			PtrSize:             8,
+			DisableCache:        *noCache,
+			EnforceCapabilities: true,
+			Locked:              *locked,
+		})
 		if cerr != nil {
 			return 1, cerr
 		}
 		passed, failed := 0, 0
-		if len(mod.Verifies) > 0 {
-			rep, verr := verify.VerifyModule(mod, verify.Options{
-				Seed:         *seed,
-				Trials:       *trials,
-				Filter:       *filter,
-				IncludeTests: true,
-			})
+		for _, name := range wsRes.Order {
+			p, f, verr := runModTests(wsRes.Modules[name])
 			if verr != nil {
 				return 1, verr
 			}
-			if len(rep.Reports) > 0 {
-				fmt.Print(rep.Format())
-			}
-			passed, failed = rep.Passed, rep.Failed
+			passed += p
+			failed += f
 		}
-		fmt.Printf("test %s: pkg=%s pkgs=%d executed_passed=%d executed_failed=%d merkle=%s cache_hit=%v (%.2f ms)\n",
+		human := fmt.Sprintf("test workspace %s: members=%d executed_passed=%d executed_failed=%d (%.2f ms)\n",
+			target, len(wsRes.Order), passed, failed, float64(time.Since(t0).Microseconds())/1000.0)
+		return finish(target, passed, failed, human)
+	}
+	if isKudaProject(target) {
+		mod, proj, cerr := compileProjectTargetLocked(target, ir.TargetC23, *noCache, *locked)
+		if cerr != nil {
+			return 1, cerr
+		}
+		passed, failed, verr := runModTests(mod)
+		if verr != nil {
+			return 1, verr
+		}
+		human := fmt.Sprintf("test %s: pkg=%s pkgs=%d executed_passed=%d executed_failed=%d merkle=%s cache_hit=%v (%.2f ms)\n",
 			target, proj.Manifest.Package.Name, len(proj.Order), passed, failed,
 			shortHash(mod.BodyDigest), proj.CacheHit,
 			float64(time.Since(t0).Microseconds())/1000.0)
-		if failed > 0 {
-			return 1, nil
-		}
-		return 0, nil
+		return finish(proj.Manifest.Package.Name, passed, failed, human)
 	}
 
 	idx, res, err := check.CheckPath(target)
@@ -245,27 +456,16 @@ func cmdTest(args []string) (int, error) {
 	totalPassed := 0
 	totalFailed := 0
 	for _, projDir := range subProjects {
-		mod, _, cerr := compileProjectTarget(projDir, defaultProjectTarget(projDir), true)
+		mod, _, cerr := compileProjectTargetLocked(projDir, defaultProjectTarget(projDir), true, *locked)
 		if cerr != nil {
 			return 1, fmt.Errorf("compile project %s: %w", projDir, cerr)
 		}
-		if len(mod.Verifies) == 0 {
-			continue
-		}
-		rep, verr := verify.VerifyModule(mod, verify.Options{
-			Seed:         *seed,
-			Trials:       *trials,
-			Filter:       *filter,
-			IncludeTests: true,
-		})
+		p, f, verr := runModTests(mod)
 		if verr != nil {
 			return 1, fmt.Errorf("verify project %s: %w", projDir, verr)
 		}
-		if len(rep.Reports) > 0 {
-			fmt.Print(rep.Format())
-		}
-		totalPassed += rep.Passed
-		totalFailed += rep.Failed
+		totalPassed += p
+		totalFailed += f
 	}
 	for _, f := range lcFiles {
 		src, rerr := os.ReadFile(f)
@@ -279,33 +479,19 @@ func cmdTest(args []string) (int, error) {
 			}
 			return 1, fmt.Errorf("compile %s: %w", f, cerr)
 		}
-		if len(mod.Verifies) == 0 {
-			continue
-		}
-		rep, verr := verify.VerifyModule(mod, verify.Options{
-			Seed:         *seed,
-			Trials:       *trials,
-			Filter:       *filter,
-			IncludeTests: true,
-		})
+		p, fa, verr := runModTests(mod)
 		if verr != nil {
 			return 1, fmt.Errorf("verify %s: %w", f, verr)
 		}
-		if len(rep.Reports) > 0 {
-			fmt.Print(rep.Format())
-		}
-		totalPassed += rep.Passed
-		totalFailed += rep.Failed
+		totalPassed += p
+		totalFailed += fa
 	}
 
-	fmt.Printf("test %s: files=%d decls=%d indexed_tests=%d executed_passed=%d executed_failed=%d merkle=%s (%.2f ms)\n",
+	human := fmt.Sprintf("test %s: files=%d decls=%d indexed_tests=%d executed_passed=%d executed_failed=%d merkle=%s (%.2f ms)\n",
 		target, len(idx.Files), res.Stats.TotalDecls, res.Stats.TotalTests,
 		totalPassed, totalFailed, res.Stats.MerkleRoot[:min(16, len(res.Stats.MerkleRoot))],
 		float64(time.Since(t0).Microseconds())/1000.0)
-	if totalFailed > 0 {
-		return 1, nil
-	}
-	return 0, nil
+	return finish(target, totalPassed, totalFailed, human)
 }
 
 func collectTestTargets(target string) (files []string, projects []string, err error) {

@@ -2,7 +2,7 @@
 
 > **Identity**: **Kuda** (`δ&` — *Delta Andromedae* in the M31 constellation), built with the `kuda` CLI over `.kd` source files — honoring Bell Labs / Lucent Technologies' Plan 9, Phil Winterbottom's **Alef** & **`acid`**, Inferno's **Limbo**, and Ken Thompson's **`8c`/`8a`** (see [`WHY_KUDA.md`](WHY_KUDA.md)).
 
-This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `21,119 B` GTSV3 blob, `893` states, `264` symbols, `GLR=0`, `0` external scanner tokens), static type and Plan 9 capability system (`frontend/`, `ir/types.go`, `ir/mir.go`), build receipts (`ir/receipt.go`), scientific & legacy libraries (`std/sci/`, `std/decimal/`, `legacy/`), `.kdm` markup ([`KUDA_MARKUP.md`](KUDA_MARKUP.md)), and four compilation targets (`c23`, `gopkg`, `wasm32`, `js`). External module dependencies resolve directly from published releases (`github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0`).
+This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `21,119 B` GTSV3 blob, `893` states, `264` symbols, `GLR=0`, `0` external scanner tokens), static type and Plan 9 capability system (`frontend/`, `ir/types.go`, `ir/mir.go`), build receipts (`ir/receipt.go`), scientific & legacy libraries (`std/sci/`, `std/decimal/`, `legacy/`), `.kdm` markup ([`KUDA_MARKUP.md`](KUDA_MARKUP.md)), permanent boundary invariants ([`ARCHITECTURE_INVARIANTS.md`](ARCHITECTURE_INVARIANTS.md), `KD7001`–`KD7004`), and four compilation targets (`c23`, `gopkg`, `wasm32`, `js`). External module dependencies resolve directly from published releases (`github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0`).
 
 ---
 
@@ -269,9 +269,9 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 | `kuda bootstrap [--json] [--keep-dir <dir>]` | Runs Stage 0->1->2->3 self-hosting cryptographic fixed-point check + novel `.kd` compile (see [`SELF_HOSTING.md`](SELF_HOSTING.md)) |
 | `kuda port cobol\|fortran <src>` | Generates idiomatic `.kd`, `.port-receipt.json` hazard map + Lean 4 conservation proofs, and differential oracle |
 | `kuda fmt <file.kd\|file.kdm>` / `kuda explain <file.kd>` | Zero-knob canonical formatter; transparent `@derive`, `@wire` byte-offset, and sandbox-policy expansion |
-| `kuda explain-error <KDxxxx>` (`--all`, `--json`) | Prints machine-readable `KDxxxx` diagnostic docs, valid good/bad examples, and remediation (**`53/53`** emitted codes incl. `KD2701`–`KD2703`, `KD3006`–`KD3007`, and `KD6000`–`KD6008`; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda explain-error <KDxxxx>` (`--all`, `--json`) | Prints machine-readable `KDxxxx` diagnostic docs, valid good/bad examples, and remediation (**`64/64`** emitted codes incl. `KD2701`–`KD2703`, `KD3006`–`KD3007`, `KD5010`–`KD5011`, `KD6000`–`KD6008`, `KD7001`–`KD7004`, and `KD7010`–`KD7014`; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda lsp` / `kuda acid <file.kd:line>` | Blob-driven LSP 3.17 server (`.kd` + `.kdm` live `KD6007`/`KD6008` proof squiggles & hover, `editors/{vscode,neovim,zed}`) + `< 50 µs` Plan 9 `/acid` structural & capability query |
-| `kuda mcp [--workspace <dir>]` | Zero-dep MCP `2025-03-26` JSON-RPC 2.0 stdio server (newline & `Content-Length`, **16 tools** incl. `kuda_kdm_verify` & `kuda_eos_verify`, **10 resources**, **4 prompts**; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda mcp [--workspace <dir>]` | Zero-dep MCP `2025-03-26` JSON-RPC 2.0 stdio server (newline & `Content-Length`, **17 tools** incl. `kuda_lint`, `kuda_kdm_verify` & `kuda_eos_verify`, **10 resources**, **4 prompts**; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda emit-c23-parser [-o dir]` | Emits standalone zero-alloc C23 batch CST parser from `kuda.bin` tables + runs parity check |
 
 ---

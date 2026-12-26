@@ -6,7 +6,7 @@ import (
 	"os"
 )
 
-const kudaVersion = "0.4.0"
+const kudaVersion = "0.5.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -54,6 +54,10 @@ func run(args []string) int {
 		exitCode, err = cmdCellRun(rest)
 	case "check":
 		exitCode, err = cmdCheck(rest)
+	case "lint":
+		exitCode, err = cmdLint(rest)
+	case "lock":
+		err = cmdLock(rest)
 	case "test":
 		exitCode, err = cmdTest(rest)
 	case "verify":
@@ -112,8 +116,8 @@ Commands:
   doctor [--json]         Probe live toolchain health (go, ftlc, zig, clang, gcc, cells, Vulkan, naga, node, hypha, stdlib)
   doc [--format=md|json] <file|dir>
                           Render structured API docs from .kd source files
-  build [--target=c23|gopkg|wasm32|js] [--platform=os/arch,...|all] [--cc=auto|ftlc|zig|clang|gcc|portable] [--attest] [-o out] <file.kd|dir|kuda.toml>
-                          Compile Kuda source or project (incl. 6-platform native C23 & 9-target portable Go), emit SHA256SUMS + .kdreceipt.json + optional SLSA v1.0/CycloneDX SBOM
+  build [--target=c23|gopkg|wasm32|js] [--platform=os/arch,...|all] [--cc=auto|ftlc|zig|clang|gcc|portable] [--mir-opt] [--opt-dce] [--locked] [--attest] [-o out] <file.kd|dir|kuda.toml>
+                          Compile Kuda source, project, or [workspace] (incl. 6-platform native C23 & 9-target portable Go), emit SHA256SUMS + .kdreceipt.json + optional SLSA v1.0/CycloneDX SBOM
   verify-receipt <artifact|gopkg-dir> <file.slsa.json> [--sbom file.cdx.json] [--allow-import ...] [--json]
                           Verify SLSA v1.0 provenance, optional CycloneDX 1.5 SBOM, and ELF64/Mach-O 64/PE32+/WASM/JS/GoPkg hardening
   web-build [-o dir] [--verify] <file.kd|file.kdm>
@@ -127,10 +131,13 @@ Commands:
   run <file.kd|dir|kuda.toml>
                           Compile via C23 + ftlc -O3 and execute natively
   cell-run <file.kd>      Compile & execute inside a hardened Tier-1 cells sandbox
-  check <dir|file.kd|file.kdm|kuda.toml>
-                          Incremental overlay Merkle check, .kdm safety/A11y check, or multi-file project verification
-  test <dir|file|kuda.toml>
-                          Merkle reverse-DAG test selection & hermetic execution
+  check [--locked] [--opt] <dir|file.kd|file.kdm|kuda.toml>
+                          Incremental overlay Merkle check, .kdm safety/A11y check, multi-file project, or [workspace] verification
+  lint [--strict] [--arch] [--json] [path...]
+                          Run code-quality lints (KD7010-KD7014) and mechanical Watch-Out architectural guards (KD7001-KD7004)
+  lock [dir|kuda.toml]    Generate deterministic cryptographic kuda.lock across project, deps, and stdlib
+  test [--filter regex] [--junit file.xml] [--json] [--locked] <dir|file|kuda.toml>
+                          Merkle reverse-DAG test selection, hermetic execution, JUnit XML & JSON reports
   verify [--emit-tla dir] [--emit-lean dir] [--mermaid-out dir] <file.kd>
                           Deterministic PBT, static contracts, rfork attenuation, deadlock-freedom, resource budgets, @fsm verification, & TLA+/Lean 4/Mermaid export
   verify [--tla-out dir] [--lean-out dir] [--proof-out path] [--max-states N] [--json] <file.kdm>

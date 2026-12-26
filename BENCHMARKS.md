@@ -88,7 +88,7 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 | Supply-Chain Attestation | `kuda build --attest` / `verify-receipt` | SLSA v1.0 (`*.slsa.json`) + CycloneDX 1.5 (`*.cdx.json`) + `AuditELF`/`AuditWASM`/`AuditJS`/`AuditGoPkg`; 1-byte tamper rejected |
 | LSP 3.17 + Editors | `lsp/`, `editors/{vscode,neovim,zed}` | All 12 core LSP 3.17 capabilities + `acid/inspect`, `highlights.scm` semantic tokens, UTF-16 & cross-file rename; `5/5` `-race` PASS |
 | MCP Server | `mcp/`, `kuda mcp` | MCP `2025-03-26` zero-dep stdio (newline + `Content-Length`), `12` tools, `9` resources, `3` prompts |
-| Diagnostic Catalog | `frontend/diag_catalog.go`, `kuda explain-error` | **`53/53` (`100%`)** emitted `KDxxxx` codes documented (incl. `KD2601..KD2602`, `KD2701..KD2703`, `KD3006..KD3007` & `KD6000..KD6008`); all `GoodExample` snippets verified |
+| Diagnostic Catalog | `frontend/diag_catalog.go`, `kuda explain-error` | **`64/64` (`100%`)** emitted `KDxxxx` codes documented across `frontend`/`pkg`/`check`/`emit`/`kdm`/`lint` (incl. `KD2701..KD2703`, `KD3006..KD3007`, `KD5010..KD5011`, `KD7001..KD7004`, `KD7010..KD7014`); all `GoodExample` snippets verified |
 | Crash-Resistance Fuzzing | `frontend/`, `pkg/`, `dsl/arbiter/` (`3s` each) | **`473,555` total execs, `0` panics/crashes** (`2,659` frontend, `309,377` manifest, `161,519` Arbiter) |
 
 ---
@@ -156,7 +156,20 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 
 ---
 
-## 9. Reproduction
+## 9. Phase 14 (`v0.5.0`) Language Maturity, MIR Optimizer, `lint`, `kuda.lock`, `[workspace]` & Self-Host `@fsm`
+
+| Area | Artifact / Command | Verified Result |
+| :--- | :--- | :--- |
+| Strictly `GLR=0` Grammar | `grammar/kuda.bin` | **`21,707 B`**, `states=931`, `symbols=265`, **`glr_conflicts=0`**; `emit/c23parser` **`100/100` CST parity** (`58.37 MB/s`, `21,885 files/s`) |
+| `[CONST]T`, Receiver Methods & `alt timeout` | `examples/phase14_maturity.kd`, `emit/c23/` | `diags=0` (`2.70 ms`), **`PHASE14_OK total=100 timeout=7`**; `frontend` test `6,016 B` ELF `zero_alloc=true`; `Buf.{ items: xs }` fixed across all 4 C compilers (`ftlc` `3,072 B` `zero_alloc=true`, `zig`, `clang`, `gcc`) |
+| Pure Typed MIR Optimizer (`--mir-opt --opt-dce`) | `ir/opt.go`, `kuda build` | Differential C23 + live Node WASM32 parity: **`314 B -> 174 B` (`-44.6%`)** in `ir/opt_test.go`; CLI smoke **`127 B -> 90 B` (`-29.1%`)** |
+| Watch-Out Guards & Linter | `lint/`, `kuda lint --arch`, `mcp/` | `KD7001`–`KD7004` + `KD7010`–`KD7014`; `AuditRepoArchitecture` `errors=0 warnings=0`; **`64/64`** `KDxxxx` catalog; **`17`** MCP tools (`kuda_lint`) |
+| `kuda.lock` & `[workspace]` | `pkg/{lockfile,workspace}.go`, `kuda lock` | Byte-for-byte deterministic `kuda.lock`, fail-closed `KD5010` tamper detection, `KD5011`/`KD5001` workspace checks, shared `.kuda/cache/` |
+| Self-Host Stage-3 (`selfhost/compiler.kd`) | `4,974` LOC (`170,650 B`) | `stage2.c == stage3.c`: **`308,458 B`** (`336bebff...`), `stage2 == stage3` ELF: **`140,096 B`** (`2175751d...`), **`82/82` zero-alloc**; compiles `@fsm`+grep CLI to **`5,952 B` zero-alloc static ELF** |
+
+---
+
+## 10. Reproduction
 
 ```bash
 make build

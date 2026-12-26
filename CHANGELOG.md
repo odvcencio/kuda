@@ -5,6 +5,26 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-26
+
+Phase 14 release delivering strictly `GLR=0` language maturity (`[CONST]T`, inherent receiver methods, native `alt timeout(dur)`), a pure deterministic Typed MIR optimizer (`ir/opt.go`), mechanical Watch-Out architectural guardrails (`lint/`, `kuda lint`, `AGENTS.md`), cryptographic `kuda.lock` + `[workspace]` builds, JUnit/JSON regex `kuda test`, upgraded `4,974`-LOC Stage-3 self-hosting compiling `@fsm` + OS/FS CLIs, and **`64/64` (100%)** diagnostic catalog coverage.
+
+### Added
+
+- **Language Maturity — Strictly `GLR=0` (`grammar/`, `frontend/`, `check/`, `lsp/`, `emit/c23/`, `examples/phase14_maturity.kd`)**
+  - `[CONST]T` compile-time constant array lengths, inherent receiver methods (`fn (self: &T)`, `&mut T`, `T`) with auto-borrow/auto-deref & mutability checks, and native `alt { timeout(dur) => { ... } }` deadline arms (`grammar/kuda.bin`: `21,707 B`, `931` states, `glr_conflicts=0`; `emit/c23parser` `100/100` CST parity).
+  - Full `check/` and `lsp/` integration (hover, go-to-definition, document symbols, inlay hints, member completion, strict `Duration` checking on `timeout(...)`).
+  - Fixed `emit/c23` fixed-array `StructLit`/`FieldSet`/`LocalSet` initialization (`Buf.{ items: xs }`, large & nested arrays) across all 4 compilers (`ftlc`, `zig cc`, `clang`, `gcc`) with `examples/hello_cell.kd` unchanged at `1,280 B` `zero_alloc=true`.
+- **Pure Deterministic Typed MIR Optimizer (`ir/opt.go`, `kuda build --mir-opt --opt-dce`, `kuda check --opt`)**
+  - Fixed-point constant folding, algebraic identities, dead branch/loop pruning, unreachable statement elimination, single-def linear-block copy propagation, and optional call-graph DCE (`WASM32` `-44.6%` in differential Node parity tests; zero `memfs`/I/O).
+- **Architectural Watch-Out Guards & Linter (`lint/`, `cmd/kuda/cmd_lint.go`, `mcp/`, `AGENTS.md`, `docs/ARCHITECTURE_INVARIANTS.md`)**
+  - Mechanical enforcement of all 4 Watch-Outs: `KD7001` (coarse `/gpu`), `KD7002` (batched `.kdm` `GSXM` diffs), `KD7003` (zero `memfs` in pure algorithms), `KD7004` (minimal 7-verb `cap` schemas), plus quality lints `KD7010`–`KD7014`.
+  - Added `kuda lint [--strict] [--arch] [--json]`, **`kuda_lint`** MCP tool (**`17` tools** total), and **`64/64` (100%)** `KDxxxx` catalog coverage across `frontend`/`pkg`/`check`/`emit`/`kdm`/`lint`.
+- **Lockfiles, Workspaces & CI Test Reporting (`pkg/{lockfile,workspace}.go`, `cmd/kuda/{cmd_lock,cmd_build,cmd_check}.go`)**
+  - Deterministic `kuda.lock` (`kuda lock`, `--locked`, fail-closed `KD5010`), `[workspace]` multi-member topological builds with shared `.kuda/cache/` (`KD5011`/`KD5001`), and `kuda test --filter <regex> --junit <file> --json`.
+- **Upgraded Stage-3 Self-Hosted Compiler (`selfhost/compiler.kd`, `4,974` LOC)**
+  - Natively compiles `@fsm`/`@transition` enums, `!T` / `?`, and zero-alloc OS/FS/string CLI primitives; Stage-2 == Stage-3 fixed point (`308,458 B` C / `140,096 B` ELF, `82/82` zero-alloc), compiling a real `@fsm` + grep CLI to a `5,952 B` zero-alloc static ELF.
+
 ## [0.4.0] - 2026-12-26
 
 Phases 9–13 release completing Day-1 dogfood readiness, **two-tier multi-platform native builds**, **compile-time race-free concurrency & host resource budgets**, **zero-`node_modules` full-stack multi-route `.kdm` web apps**, **Eos-over-Kuda (`dsl/eos`)**, **TurboQuant (`std/turboquant` + `stdlib/turboquant.kd`)**, and **first-class `@fsm` state machines**.

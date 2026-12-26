@@ -49,7 +49,26 @@ func defaultProjectTarget(path string) ir.Target {
 	return ir.TargetC23
 }
 
+func isWorkspaceProject(path string) bool {
+	mPath := path
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	if info.IsDir() {
+		mPath = filepath.Join(path, pkg.DefaultManifestFile)
+	} else if filepath.Base(path) != pkg.DefaultManifestFile {
+		return false
+	}
+	m, err := pkg.LoadManifest(mPath)
+	return err == nil && len(m.Workspace.Members) > 0
+}
+
 func compileProjectTarget(path string, target ir.Target, disableCache bool) (*ir.Module, *pkg.Project, error) {
+	return compileProjectTargetLocked(path, target, disableCache, false)
+}
+
+func compileProjectTargetLocked(path string, target ir.Target, disableCache, locked bool) (*ir.Module, *pkg.Project, error) {
 	var ptrSize uint32 = 8
 	if target == ir.TargetWasm32 {
 		ptrSize = 4
@@ -59,6 +78,7 @@ func compileProjectTarget(path string, target ir.Target, disableCache bool) (*ir
 		PtrSize:             ptrSize,
 		DisableCache:        disableCache,
 		EnforceCapabilities: true,
+		Locked:              locked,
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -79,6 +99,9 @@ func cmdBuild(args []string) error {
 	march := fs.String("march", "", "target microarchitecture (e.g. native, haswell)")
 	diffOpt := fs.Bool("diff-opt", false, "run ftlc --diff-opt (-O0 vs -O3) differential check for c23")
 	noCache := fs.Bool("no-cache", false, "disable .kuda/cache/ incremental build cache")
+	locked := fs.Bool("locked", false, "fail closed unless kuda.lock matches all sources, manifests, and stdlib (KD5010)")
+	mirOpt := fs.Bool("mir-opt", false, "run pure deterministic Typed MIR optimizer (ir.OptimizeModule) before emission")
+	optDCE := fs.Bool("opt-dce", false, "enable call-graph dead-function elimination with --mir-opt")
 	pkgName := fs.String("pkg", "", "Go package name override for --target=gopkg")
 	modPath := fs.String("module", "", "optional go.mod module path for --target=gopkg")
 	emitParity := fs.Bool("emit-parity-test", false, "emit 1,000-trial parity & -race tests for --target=gopkg")
@@ -115,10 +138,80 @@ func cmdBuild(args []string) error {
 	inFile := pos[0]
 
 	t0 := time.Now()
-	if isKudaProject(inFile) {
-		mod, proj, err := compileProjectTarget(inFile, target, *noCache)
+	applyMIROpt := func(mod *ir.Module) string {
+		if !*mirOpt {
+			return ""
+		}
+		st := ir.OptimizeModule(mod, ir.OptOptions{EnableDCE: *optDCE})
+		return fmt.Sprintf(" mir_opt=passes:%d,folded:%d,pruned:%d,stmts:%d,funcs:%d,copies:%d",
+			st.Passes, st.FoldedExprs, st.PrunedBranches, st.EliminatedStmts, st.EliminatedFuncs, st.PropagatedCopies)
+	}
+
+	if isWorkspaceProject(inFile) {
+		var ptrSize uint32 = 8
+		if target == ir.TargetWasm32 {
+			ptrSize = 4
+		}
+		wsRes, err := pkg.CompileWorkspace(inFile, pkg.Options{
+			Target:              target,
+			PtrSize:             ptrSize,
+			DisableCache:        *noCache,
+			EnforceCapabilities: true,
+			Locked:              *locked,
+		})
 		if err != nil {
 			return err
+		}
+		var optSummary strings.Builder
+		var hits []string
+		for _, name := range wsRes.Order {
+			mod := wsRes.Modules[name]
+			if *mirOpt {
+				optSummary.WriteString(" " + name + ":" + strings.TrimSpace(applyMIROpt(mod)))
+			}
+			if wsRes.CacheHits[name] {
+				hits = append(hits, name)
+			}
+			if *outPath != "" {
+				memberOut := filepath.Join(*outPath, name)
+				memberProj := wsRes.Workspace.MemberByName[name]
+				switch target {
+				case ir.TargetC23:
+					if useMultiPlatform {
+						if err := buildMultiPlatformModule(mod, inFile, nil, memberProj, memberOut, name, *platformStr, *ccStr, *optLevel, *emitAttest, t0); err != nil {
+							return err
+						}
+					} else if err := buildC23Module(mod, inFile, nil, memberProj, memberOut, "", name, *optLevel, *march, *diffOpt, wsRes.CacheHits[name], *emitAttest, t0); err != nil {
+						return err
+					}
+				case ir.TargetGoPkg:
+					if err := buildGoPkgModule(mod, inFile, nil, memberProj, memberOut, "", name, *pkgName, *modPath, *march, *emitParity, *pureGoOnly, *emitAttest, t0); err != nil {
+						return err
+					}
+				case ir.TargetJS:
+					if err := buildJSModule(mod, inFile, nil, memberProj, memberOut+".mjs", "", name, *minifyJS, *wasmBridge, *navLoader, *iifeJS, *emitAttest, t0); err != nil {
+						return err
+					}
+				case ir.TargetWasm32:
+					if err := buildWasm32Module(mod, inFile, nil, memberProj, memberOut+".wasm", "", name, *emitAttest, t0); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		fmt.Printf("built workspace %s (members=%d order=%v target=%s cache_hits=%v%s compile=%.2f ms)\n",
+			inFile, len(wsRes.Order), wsRes.Order, target, hits, optSummary.String(),
+			float64(time.Since(t0).Microseconds())/1000.0)
+		return nil
+	}
+
+	if isKudaProject(inFile) {
+		mod, proj, err := compileProjectTargetLocked(inFile, target, *noCache, *locked)
+		if err != nil {
+			return err
+		}
+		if note := applyMIROpt(mod); note != "" {
+			fmt.Println(strings.TrimSpace(note))
 		}
 		stem := proj.Manifest.Package.Name
 		switch target {
@@ -153,14 +246,69 @@ func cmdBuild(args []string) error {
 				}
 				return err
 			}
+			if note := applyMIROpt(mod); note != "" {
+				fmt.Println(strings.TrimSpace(note))
+			}
 			return buildMultiPlatformModule(mod, inFile, src, nil, *outPath, defaultStem(inFile), *platformStr, *ccStr, *optLevel, *emitAttest, t0)
+		}
+		if *mirOpt {
+			mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetC23)
+			if err != nil {
+				if len(diags) > 0 {
+					return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
+				}
+				return err
+			}
+			if note := applyMIROpt(mod); note != "" {
+				fmt.Println(strings.TrimSpace(note))
+			}
+			return buildC23Module(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *optLevel, *march, *diffOpt, false, *emitAttest, t0)
 		}
 		return buildC23(inFile, src, *outPath, *receiptPath, *optLevel, *march, *diffOpt, *emitAttest, t0)
 	case ir.TargetGoPkg:
+		if *mirOpt {
+			mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetGoPkg)
+			if err != nil {
+				if len(diags) > 0 {
+					return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
+				}
+				return err
+			}
+			if note := applyMIROpt(mod); note != "" {
+				fmt.Println(strings.TrimSpace(note))
+			}
+			return buildGoPkgModule(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *pkgName, *modPath, *march, *emitParity, *pureGoOnly, *emitAttest, t0)
+		}
 		return buildGoPkg(inFile, src, *outPath, *receiptPath, *pkgName, *modPath, *march, *emitParity, *pureGoOnly, *emitAttest, t0)
 	case ir.TargetJS:
+		if *mirOpt {
+			mod, diags, err := frontend.Compile(inFile, src)
+			if err != nil {
+				if len(diags) > 0 {
+					return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
+				}
+				return err
+			}
+			if note := applyMIROpt(mod); note != "" {
+				fmt.Println(strings.TrimSpace(note))
+			}
+			return buildJSModule(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *minifyJS, *wasmBridge, *navLoader, *iifeJS, *emitAttest, t0)
+		}
 		return buildJS(inFile, src, *outPath, *receiptPath, *minifyJS, *wasmBridge, *navLoader, *iifeJS, *emitAttest, t0)
 	case ir.TargetWasm32:
+		if *mirOpt {
+			mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetWasm32)
+			if err != nil {
+				if len(diags) > 0 {
+					return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
+				}
+				return err
+			}
+			if note := applyMIROpt(mod); note != "" {
+				fmt.Println(strings.TrimSpace(note))
+			}
+			return buildWasm32Module(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *emitAttest, t0)
+		}
 		return buildWasm32(inFile, src, *outPath, *receiptPath, *emitAttest, t0)
 	default:
 		return fmt.Errorf("unsupported target %s", target)
