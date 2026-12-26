@@ -119,7 +119,20 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 
 ---
 
-## 6. Reproduction
+## 6. Phase 9 Day-1 Dogfood Readiness (`v0.4.0`)
+
+| Area | Artifact / Command | Verified Result |
+| :--- | :--- | :--- |
+| Real Kuda CLI (`examples/kdgrep`) | `kuda build --no-cache examples/kdgrep` | **`6,400 B` static ELF**, **`allocates: null`**, `128.99 ms`, live `path:line: content` + `matches=N` + clean missing-file error |
+| OS / FS / IO / Clock / Rand C23 | `emit/c23/os_io_test.go` (`#ifdef KD_NEED_OS_IO`) | `11,712 B` static ELF, **`zero_alloc=true`**, `-O0 == -O3`; `hello_cell.kd` stays **`1,280 B`** |
+| Expanded Pure-Kuda `stdlib/` | `stdlib/{core,decimal,sci,wire}.kd` | `core` `20`, `wire` `17` (`crc32_ieee=0xcbf43926`, `uvarint`), `decimal` `19`, `sci` `24` fns; `4,736 B` live ELF **`zero_alloc=true`** |
+| Live `.kdm` Server (`devserver/`) | `kuda dev` / `kuda serve` | Per-request Nonce CSP L3, COOP/COEP, `Checkout.wasm` **`1,277 B`** + `sha384-` SRI + `ETag 304`, `/_kuda/proof.json`, `/webmcp.json`, SSE hot-reload, fail-closed `409 Conflict` & `KD6008` overlay |
+| Verified `web` Template | `kuda new webapp --template=web` | `src/app.kdm` (`diags=0`, `states=11`, `edges=30`, `lean_cst_valid=true`, **`880 B` `Counter.wasm`**, `0 B` client JS, `7.23 ms`) |
+| `kdm` Lean 4 `≠` & Fail-Closed | `kdm/verify.go` | Emits propositional `≠` (`c6734ccc...`, `0` CST errors); `proof.Verified` strictly gated on `LeanCSTValid` |
+
+---
+
+## 7. Reproduction
 
 ```bash
 make build

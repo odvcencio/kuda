@@ -46,13 +46,17 @@ enabled = ["c23", "gopkg", "wasm32", "js"]
 
 | Import Path | Source Size | Contents |
 |---|---:|---|
-| `import std::core` | `1,350 B` | `9` core utility functions |
-| `import std::decimal` | `1,063 B` | `15` exact `Dec128` / `COMP-3` financial helpers |
+| `import std::core` | `4,025 B` | `20` core funcs (`sat_add_i64`, `sat_sub_i64`, `fnv1a_64`, `bsearch_i64`, `sort_i64`, `popcount_u64`, `next_pow2_u64`, ASCII helpers) |
+| `import std::decimal` | `1,767 B` | `19` exact `Dec128` / `COMP-3` financial helpers (incl. overflow-safe `fee_bps_i64`, `discount_bps_i64`, `clamp_scaled`, `split_even`) |
 | `import std::plan9` | `1,495 B` | `3` Plan 9 capability schemas + `15` `Fid` / namespace helpers |
 | `import std::scene3d` | `1,450 B` | `1` `/gpu` capability schema + `11` retained 3D helpers |
-| `import std::sci` | `1,687 B` | `18` tensor, BLAS, FFT, PRNG & autodiff helpers |
+| `import std::sci` | `2,763 B` | `24` tensor, BLAS, FFT, PRNG, autodiff, and vector helpers (incl. `lerp_f64`, `smoothstep_f64`, `dot_f64`, `sum_f64`, `mean_f64`, `l2_sq_f64`) |
 | `import std::web` | `1,392 B` | `1` `/dom`/`/nav` capability schema + `9` SSR/signal/island helpers |
-| `import std::wire` | `1,473 B` | `13` endian-exact `@wire` / `GSXM` / `CELLBIN` codec helpers |
+| `import std::wire` | `2,813 B` | `17` endian-exact `@wire` / `GSXM` / `CELLBIN` codec helpers (incl. IEEE `crc32_ieee`, `uvarint_{len,encode,decode}`) |
+
+Live compiled verification (`stdlib/stdlib_exec_test.go`, `pkg.CompileProject` -> `emit/c23` -> `ftlc -std=gnu23 -O3 -Wall -Wextra -Werror --facts`): `crc32_ieee("123456789") = 0xcbf43926` (exact Go `hash/crc32.ChecksumIEEE`), `fnv1a_64("123456789") = 0x06d5573923c6cdfc` (exact Go `fnv.New64a()`), `sort_i64` + `bsearch_i64`, `uvarint` round-trip (`0`..`u64::MAX`), `fee_bps_i64` (`1e16` zero overflow), `dot_f64`/`mean_f64`/`smoothstep_f64` — **`zero_alloc=true` (`allocates: null`), `elf=4,736 B`**.
+
+See `examples/kdgrep/` (`kuda.toml` + `src/main.kd`) for a complete dogfood CLI tool built over `std::core`, `os::argc`/`argv`, `fs::exists`/`read_file` inside a lexical `arena`, `str::from_bytes`/`split_line`/`contains`, and multi-arg `println("{}:{}: {}", ...)`.
 
 ---
 

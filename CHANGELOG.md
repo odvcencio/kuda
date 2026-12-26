@@ -5,6 +5,25 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-26
+
+Phase 9 release completing Day-1 dogfood readiness: live `.kdm` dev/production server, real capability-gated OS/FS/IO/clock/rand runtime, expanded pure-Kuda `stdlib`, fixed-array-to-slice coercion, verified `web` project template, and the real `kdgrep` CLI written in pure Kuda.
+
+### Added
+
+- **Live `.kdm` Dev & Production HTTP/SSE Server (`devserver/`, `kuda dev`, `kuda serve`)**
+  - Per-request 128-bit Nonce CSP Level 3, `nosniff`, `Referrer-Policy`, `COOP`, `COEP`, `Permissions-Policy`, `ETag` (`304`), `X-Kuda-SRI: sha384-...`, `/_kuda/proof.json`, `/webmcp.json`, and dev-only SSE `/_kuda/events` hot-reload with pure-Go polling watcher and zero goroutine leaks.
+  - Fail-closed production verification (`DevMode=false`); dev-mode zero-XSS escaped diagnostic overlay (`HTTP 500`, `KD6008` trace) and `409 Conflict` refusing to serve unverified `.wasm`.
+- **Capability-Gated OS / FS / IO / Clock / CSPRNG & String Slicing (`frontend/`, `check/`, `emit/c23/`)**
+  - `os::argc`, `os::argv`, `os::env` (`/env:ro`), `os::exit`, `fs::exists` (`/fs:stat`), `fs::read_file` (`/fs:ro`, arena depth tracked), `fs::write_file` (`/fs:wo`), `io::read_stdin`, `clock::mono_ns`/`wall_ns` (`/clock:ro`), `rand::u64` (`/rand:ro`), zero-copy `str::slice`/`split_line`/`from_bytes`/`as_bytes`, and multi-arg `{}` `println`/`print`/`eprintln`/`eprint` — strictly opt-in behind `#ifdef KD_NEED_OS_IO` so `examples/hello_cell.kd` stays `1,280 B`.
+  - Direct fixed-array `[N]T` -> `[]T`/`[]mut T` coercion & `SliceSub` on `[N]T` in `emit/c23`.
+- **Expanded Pure-Kuda Standard Library (`stdlib/`)**
+  - Added 25 pure-Kuda zero-alloc functions across `core` (`20` fns: `sat_add_i64`/`sub`, `fnv1a_64`, `bsearch_i64`, `sort_i64`, `popcount_u64`, `next_pow2_u64`, ASCII helpers), `wire` (`17` fns: IEEE `crc32_ieee=0xcbf43926`, `uvarint_len`/`encode`/`decode`), `decimal` (`19` fns: `fee_bps_i64`, `discount_bps_i64`, `clamp_scaled`, `split_even`), and `sci` (`24` fns: `lerp_f64`, `smoothstep_f64`, `dot_f64`, `sum_f64`, `mean_f64`, `l2_sq_f64`).
+- **Dogfood CLI, Verified Web Template & Polish (`examples/kdgrep/`, `cmd/kuda/cmd_new.go`, `kdm/`, `mcp/`)**
+  - `examples/kdgrep/`: real zero-alloc grep CLI compiled to a `6,400 B` static ELF (`allocates: null`).
+  - `kuda new --template=web`: scaffolds a formally verified `.kdm` web app (`src/app.kdm`, `880 B` `Counter.wasm`, `0 B` client JS, `states=11`, `lean_cst_valid=true`).
+  - `kdm/verify.go`: emits Lean 4 propositional `≠` (`c6734ccc...`) and gates `proof.Verified` on `LeanCSTValid`; `mcp/` adds `KD6000`–`KD6008` fallback docs and updates `kuda_kdm_check` description.
+
 ## [0.3.0] - 2026-12-26
 
 Phase 8 release introducing **mathematically verifiable `.kdm` frontend components** with exhaustive state-space proofs, temporal liveness checking, TLA+ / Lean 4 proof artifact synthesis, and cryptographic `.kdmproof.json` certificates gating web builds.

@@ -80,7 +80,7 @@ Optional `DoctorFunc`, `DiagLookupFunc`, and `AllDiagsFunc` hooks let `cmd/kuda`
 | `kuda_acid_inspect` | Sub-millisecond `/acid` symbol, type, capability, and caller/callee inspection via `overlay` + `check.BuildWorkspaceIndex` |
 | `kuda_verify` | Run `verify/` property-based testing, `memfs::faulty`/`simclock`, TLA+ liveness, and Lean 4 export |
 | `kuda_fmt` | Canonical formatting via `frontend.Format` (`.kd`) or `kdm.FormatKDM` (`.kdm`) (`check_only` or formatted text) |
-| `kuda_kdm_check` | Parse and check `.kdm` file or inline `source` via `kdm.Parse` + `kdm.Check`, returning `KD6000`–`KD6006` diagnostics and component summaries |
+| `kuda_kdm_check` | Parse and check `.kdm` file or inline `source` via `kdm.Parse` + `kdm.Check`, returning `KD6000`–`KD6008` diagnostics and component summaries |
 | `kuda_kdm_build` | Compile `.kdm` via `kdm.Compile` + `kdm.CompileBundle` + `kdm.RenderPage`, returning HTML/CSS bytes, `client_wasm_bytes` (`0` for static), CSP, nonce, SRI `sha384-` hashes, and optional `out_dir` writes |
 | `kuda_kdm_verify` | Formally verify `.kdm` `@island` components via `kdm.VerifyProgram` (DAG acyclicity `KD6007`, BFS safety, `@ensures(old(...))`, Tarjan-SCC `FairnessWeak` liveness `KD6008`, TLA+ `.tla`/`.cfg`, CST-validated Lean 4 `.lean`, and optional `.wasm`-bound `.kdmproof.json`) |
 | `kuda_arb_verify` | Verify Arbiter `.arb` policies (TLA+ quiescence + Lean 4 contradiction-freedom) |
@@ -102,6 +102,10 @@ Optional `DoctorFunc`, `DiagLookupFunc`, and `AllDiagsFunc` hooks let `cmd/kuda`
   - `build-kdm-page` (zero-VDOM, zero-XSS, formally verifiable `.kdm` authoring guide covering `<Slot />`, `<Link prefetch="hover" transition>`, scoped `<style>`, typed `@click`, `@island`, `@invariant`/`@eventually`/`@fair`/`@requires`/`@ensures(old(...))`, `KD6001`–`KD6008`, and `kuda_kdm_verify`)
 
 Verification (`mcp/mcp_test.go`): exercises both newline and `Content-Length` framings, all **15** tool schemas (incl. `kuda_kdm_check`, `kuda_kdm_build`, `kuda_kdm_verify`, and `.kdm` `kuda_fmt`), resources, all **4** prompts (incl. `build-kdm-page`), `-32601`/`-32700` errors, and 8-way concurrency under `-race`.
+
+`kuda_explain_error` also includes built-in fallback descriptions for `KD6000`–`KD6008` when `mcp.Server` runs without an injected `DiagLookupFunc`.
+
+For the live `.kdm` HTTP/SSE dev and production server (`kuda dev` / `kuda serve`, `devserver/` — per-request Nonce CSP L3, `/_kuda/proof.json`, `/webmcp.json`, hot reload, and fail-closed `409 Conflict`), see [`KUDA_MARKUP.md`](KUDA_MARKUP.md).
 
 ---
 

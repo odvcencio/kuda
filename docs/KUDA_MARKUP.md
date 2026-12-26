@@ -5,7 +5,7 @@
 - **`0 B` client JS / `0 B` client WASM / `0` `<script>` tags** on pure static pages (`default-src 'none'; script-src 'none'`).
 - **Static-Chunk Fusion** (zero VDOM tree allocation, zero static-node hydration) delivering **`4.839 ns/op` (`0 B/op`, `0 allocs/op`)** static fragment SSR.
 - **Freestanding `< 2 KiB` `wasm32` `@island` bundles** (`Counter`: **`906 B` raw**, SRI `sha384-...`) emitting exact 24-byte `GSXM` binary DOM patches through Plan 9 `p9.{open,write,clunk}` handles and O(1) lexical arenas.
-- **Zero `node_modules`**, zero runtime CSS-in-JS, and compile-time `KD6000`–`KD6006` security, A11y, CSS, and capability gates.
+- **Zero `node_modules`**, zero runtime CSS-in-JS, and compile-time `KD6000`–`KD6008` security, A11y, CSS, capability, DAG, and formal verification gates.
 
 `kdm/` depends solely on the Go standard library, `ir/`, and `emit/wasm32/`.
 
@@ -101,7 +101,7 @@ pub component HomePage(title: str, user: str, admin: bool, items: any, status: a
 
 ---
 
-## 2. Compile-Time Safety, Security & A11y Gates (`KD6000`–`KD6006`)
+## 2. Compile-Time Safety, Security, A11y & Verification Gates (`KD6000`–`KD6008`)
 
 `kdm.Check(file)` enforces structural browser safety before any HTML or WASM is emitted:
 
@@ -234,14 +234,14 @@ package shop;
 3. **Temporal Liveness & Stuck-Spinner Freedom (`KD6008`)**: Runs `verify.CheckLiveness` (Tarjan SCC with `FairnessWeak` on `@fair` handlers) proving every `@eventually(expr)` holds on all fair infinite executions — or returning the exact lasso cycle (`stem` + `cycle`).
 4. **TLA+ & Lean 4 Proof Synthesis**:
    - `EmitComponentTLA`: emits TLC-ready `<Component>.tla` and `<Component>.cfg` via `verify.EmitModelTLA` (`Init`, `Next`, `WF_vars`, `Invariant`, `Liveness`).
-   - `EmitComponentLean`: emits standalone Lean 4 `<Component>.lean` (`structure <Component>State`, `def inv`, `def init`, `theorem init_satisfies_inv`, transition `def`s, and `theorem <fn>_preserves_inv`), CST-validated live via standalone leaf `github.com/odvcencio/gotreesitter/grammars/lean` (`LeanCSTValid=true`, `0` CST errors / `MISSING` / `unknown_token`; note: CST-validated without invoking a host `lean` kernel binary).
+   - `EmitComponentLean`: emits standalone Lean 4 `<Component>.lean` (`structure <Component>State`, `def inv`, `def init`, `theorem init_satisfies_inv`, transition `def`s, `theorem <fn>_preserves_inv`, using propositional **`≠`** `\u2260` for `Prop` inequalities), CST-validated live via standalone leaf `github.com/odvcencio/gotreesitter/grammars/lean` (`LeanCSTValid=true`, `0` CST errors / `MISSING` / `unknown_token`; `proof.Verified` fails closed if `LeanCSTValid` is false; note: CST-validated without invoking a host `lean` kernel binary).
 5. **Cryptographic `.kdmproof.json` Certificate (`kdmproof/v1`)**: `MarshalProofReceipt` emits deterministic JSON binding `.kdm` source SHA-256, `StatesExplored`, `TransitionsExplored`, `DAGValid`, `InvariantsProven`, `LivenessProven`, `DeadHandlers`, `TLASHA256`, `LeanSHA256`, `LeanCSTValid`, optional `WasmSHA256` & `WasmSRI` (`sha384-...`), and `Verified`.
 
 ### 4.2 Verified `Checkout` Results & Caught Bugs
 
 | Case | Result |
 |---|---|
-| **Verified `Checkout`** (`Cart(0) -> Paying(1) -> Done(2) \| Failed(3)`, `items in [0..5]`, `locked: bool`) | `Verified=true`, `DAGValid=true` (`max_depth=1`), `Exhausted=true`, **`states=21`, `edges=35`**, `4/4` `@invariant`s, `2/2` `@ensures(old(...))`, `1/1` `@eventually` (`@fair(on_ok)`, `@fair(on_err)`), `0` dead handlers, `tla_sha=6ded298f8a10...`, `LeanCSTValid=true` |
+| **Verified `Checkout`** (`Cart(0) -> Paying(1) -> Done(2) \| Failed(3)`, `items in [0..5]`, `locked: bool`) | `Verified=true`, `DAGValid=true` (`max_depth=1`), `Exhausted=true`, **`states=21`, `edges=35`**, `4/4` `@invariant`s, `2/2` `@ensures(old(...))`, `1/1` `@eventually` (`@fair(on_ok)`, `@fair(on_err)`), `0` dead handlers, `tla_sha=6ded298f8a10...`, `LeanSHA256=c6734cccacc6d76c...`, `LeanCSTValid=true` (emits `≠`) |
 | **Freestanding `Checkout.wasm` (live Node parity)** | **`1,277 B` raw** (`< 2 KiB`), `opens=8, clunks=8, arena_ok=true`, matches formal model across `add_item`/`submit`/double-submit block/`on_err`/`retry`/resubmit/`on_ok`/`reset` (`Counter.wasm` stays **`906 B`**, static pages stay **`0 B`**) |
 | **Bug: Empty-cart checkout** (missing `items > 0` guard) | `KD6008`: `trace=[init remove_item submit on_ok]`, `state=map[items:0 locked:0 step:2]`, violates `invariant(step != 2 \|\| items > 0)` |
 | **Bug: Stuck-spinner livelock** | `KD6008`: Tarjan SCC lasso `stem=[init submit poll poll]`, `cycle=[poll]` |
@@ -251,7 +251,28 @@ package shop;
 
 ---
 
-## 5. CLI, Go API & Ecosystem Integration
+## 5. Live Server (`kuda dev` / `kuda serve`, `devserver/`)
+
+`devserver/` (`New`, `Handler`, `ListenAndServe`, `Addr`, `Snapshot`, `Rebuild`, zero external dependencies) serves `.kdm` entries or `kuda.toml` web projects directly with pure-Go polling hot reload (zero OS watcher dependencies, zero goroutine leaks under `-race`):
+
+```sh
+kuda dev examples/verified_checkout.kdm --addr 127.0.0.1:8080    # Live SSE hot reload + fail-closed dev overlay
+kuda serve examples/verified_checkout.kdm --addr 127.0.0.1:8080  # Production server (fails closed on broken proofs)
+```
+
+| Endpoint | Behavior |
+|---|---|
+| `GET /` | SSR HTML with **per-request 128-bit cryptographic Nonce CSP Level 3**, `nosniff`, `Referrer-Policy`, `COOP: same-origin`, `COEP: require-corp`, `Permissions-Policy`, `<script integrity="sha384-..." nonce="...">`, and `X-Kuda-Verify` |
+| `GET /assets/<Island>.wasm`, `scoped.css`, `bridge.js`, `nav.js` | `ETag` (`304 Not Modified`), `X-Kuda-SRI: sha384-...`, `CORP: same-origin`; returns **`409 Conflict`** on failed verification (never serves unverified `.wasm`) |
+| `GET /_kuda/proof.json` | Live `[]kdm.ProofReceipt` array (`verified`, `states_explored`, hashes, `wasm_sri`) |
+| `GET /_kuda/events` (`DevMode=true` only; `404` in prod) | SSE stream pushing `event: reload` and `event: diag` on file changes |
+| `GET /webmcp.json` | Auto-generated `webmcp/1.0` manifest of verified routes, islands, `uses`, actions, and `sha384-` SRI digests |
+
+In dev mode, saving a `.kdm` file with a broken `@invariant` or `KD6001`–`KD6008` diagnostic serves an auto-escaped zero-XSS diagnostic overlay (`HTTP 500`, `X-Kuda-Verify: failed`) displaying the exact counterexample trace and broadcasts `event: diag`. Verified in `devserver/server_test.go`: **`3/3` `-race` PASS (`1.244s`)**.
+
+---
+
+## 6. CLI, Go API & Ecosystem Integration
 
 ```sh
 kuda verify <file.kdm>              # Run DAG + BFS safety + Tarjan-SCC liveness + TLA+/Lean 4 proof check

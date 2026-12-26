@@ -11,7 +11,7 @@ Kuda is a Plan 9-flavoured, zero-GC systems, web, 3D, scientific, and formal-ver
 
 ## Core Pillars
 
-- **Language Primitives & Packages (`frontend/`, `pkg/`, `stdlib/`)**: Built-in `@grad` reverse-mode autodiff, `@requires`/`@ensures` design-by-contract, `cap` typed schema openers, compile-time `const`/unit folding, dimensional units + `money_mul_bps`, `?T` optionals, enum `match` payload destructuring, `vec4f`/`vec4i` SIMD operators, `str::*`/`arena::*`, parametric generics, `@derive(Eq, Wire, Debug, Json)`, `kuda.toml` + `.kuda/cache/`, and 7 embedded `.kd` stdlib modules.
+- **Language Primitives, OS/IO & Packages (`frontend/`, `emit/c23`, `pkg/`, `stdlib/`)**: Built-in `@grad` reverse-mode autodiff, `@requires`/`@ensures` design-by-contract, `cap` typed schema openers, compile-time `const`/unit folding, dimensional units + `money_mul_bps`, `?T` optionals, enum `match` payload destructuring, `vec4f`/`vec4i` SIMD operators, `str::*`/`arena::*`, capability-gated `os::argc`/`argv`/`env`/`exit`, `fs::exists`/`read_file`/`write_file`, `io::read_stdin`, `clock::mono_ns`/`wall_ns`, `rand::u64`, zero-copy `str::slice`/`split_line`/`from_bytes`, multi-arg `{}` `println`, fixed-array -> slice coercion, parametric generics, `@derive(Eq, Wire, Debug, Json)`, `kuda.toml` + `.kuda/cache/`, and 7 expanded pure-Kuda stdlib modules (`core` 20 fns, `decimal` 19, `plan9`, `scene3d`, `sci` 24, `web`, `wire` 17 incl. IEEE `crc32_ieee` & `uvarint`).
 - **Kuda Markup (`.kdm`, `kdm/`)**: Sleek, zero-VDOM, compile-time-safe successor to JSX/TSX with `<Slot />`, `<Link prefetch transition>`, `<CanvasBoard />`, `@if`/`@for key`/`@match`, typed `@click`/`@input`/`@submit`, hash-scoped `@layer` `<style>`, compile-time OWASP/A11y checks (`KD6000`–`KD6006`), `0 B` client JS/WASM on static pages (`4.839 ns/op`), and `866–1,277 B` freestanding WASM32 `@island` components — **mathematically verifiable** via `@invariant`, `@eventually`, `@fair`, and `@requires`/`@ensures(old(...))` (reactive DAG `KD6007`, exhaustive BFS safety `KD6008`, Tarjan-SCC liveness, TLC-ready TLA+, CST-validated Lean 4, and `.kdmproof.json` bound to `sha384-` WASM SRI).
 - **Self-Hosting (`selfhost/`)**: `4,214`-LOC Kuda compiler written in Kuda (`selfhost/compiler.kd`) natively compiling `defer`, `arena`, units/`const` folding, and `@requires` guards while achieving a cryptographic Stage-2 == Stage-3 fixed point (`stage2.c == stage3.c` `253,095 B`, `stage2 == stage3` `116,224 B` static ELF, `75/75` zero-alloc functions).
 - **Standalone 3D Engine (`scene3d/`)**: Retained 3D scene engine with **zero `std/web` dependency** — renders directly on **native GPU** (`CGO_ENABLED=0` Vulkan 1.3 SPIR-V on Linux with zero browser/WebView, Apple Metal MSL on macOS) **and in the browser** (WebGPU WGSL / WebGL2 GLSL 300 es + Elio gather over freestanding `wasm32+simd128` Plan 9 `/gpu` streams).
@@ -20,14 +20,27 @@ Kuda is a Plan 9-flavoured, zero-GC systems, web, 3D, scientific, and formal-ver
 - **Enterprise Tooling, LSP 3.17, MCP & Supply-Chain Security (`lsp/`, `editors/`, `mcp/`, `attest/`, `frontend/diag_catalog.go`)**: Full LSP 3.17 server with `.kd` + `.kdm` live formal verification squiggles/proof hover (hover, completion, cross-file references/rename, formatting, code actions, semantic tokens, inlay hints, signature help, workspace symbols, `acid/inspect`) + ready-to-install VS Code/Neovim/Zed configs; zero-dependency MCP `2025-03-26` stdio server (`15` tools incl. `kuda_kdm_verify`, `9` resources, `4` prompts); SLSA v1.0 provenance + CycloneDX 1.5 SBOM + byte-for-byte reproducible builds across all 4 backends + ELF/WASM/JS/GoPkg hardening auditors; `48/48` `KDxxxx` diagnostic catalog + `473k+` zero-crash native Go fuzz execs.
 - **Enterprise Legacy Porting & Formal Verification (`std/decimal`, `legacy/`, `verify/`)**: Exact `Dec128`/IBM `COMP-3`/EBCDIC records, COBOL (`EVALUATE`, `PERFORM THRU/VARYING`, `OCCURS`, `ROUNDED ON SIZE ERROR`) & Fortran 90/95 (`MODULE`, assumed-shape slices, strided `DO`, `WHERE`) porting with `1,000+` differential oracle verification and Lean 4 monetary/bounds theorems sealed into `.port-receipt.json`; static interval/diff-logic discharger + TLA+ BFS/Tarjan-SCC + Lean 4 `.lean` export.
 
+## Quickstart (CLI + Verified Live Web)
+
+```bash
+go install github.com/odvcencio/kuda/cmd/kuda@latest
+
+# Build & run a real zero-alloc grep CLI written in pure Kuda (6.4 KB static ELF)
+kuda build --no-cache examples/kdgrep -o kdgrep
+./kdgrep "Checkout" examples/verified_checkout.kdm
+
+# Run the live mathematically verified .kdm dev server (SSE hot-reload, Nonce CSP L3, proof.json, webmcp.json)
+kuda dev examples/verified_checkout.kdm
+```
+
 ## CLI Subcommands
 
 ```bash
 make build                                                   # builds dist/kuda (CGO_ENABLED=0)
 ./dist/kuda doctor                                           # probe go, ftlc, cells, Vulkan, naga, node, hypha, stdlib
-./dist/kuda new my_app --template=cli                        # scaffold cli|cell|web|sci|scene3d kuda.toml project
+./dist/kuda new my_app --template=web                        # scaffold verified .kdm web app (or cli|cell|sci|scene3d)
 ./dist/kuda init --template=cli                              # initialize kuda.toml in current directory
-./dist/kuda check examples/workspace_demo                    # check multi-file project (uses .kuda/cache/)
+./dist/kuda check examples/kdgrep                            # check multi-file project (uses .kuda/cache/)
 ./dist/kuda run examples/workspace_demo                      # compile & execute multi-file project natively
 ./dist/kuda doc examples/workspace_demo/src/math.kd          # render Markdown or --format=json API docs
 ./dist/kuda cell-run examples/hello_cell.kd --cap9p --diff-opt
@@ -38,6 +51,8 @@ make build                                                   # builds dist/kuda 
 ./dist/kuda web-build examples/app.kdm -o dist/kdm_web       # 0 B client JS + 866 B Counter.wasm + CSP/SRI
 ./dist/kuda verify examples/verified_checkout.kdm            # DAG + BFS + Tarjan liveness + TLA+/Lean 4 + .kdmproof.json
 ./dist/kuda web-build examples/verified_checkout.kdm --verify -o dist/checkout_web
+./dist/kuda dev examples/verified_checkout.kdm               # live SSE hot-reload dev server + KD6008 overlay
+./dist/kuda serve examples/verified_checkout.kdm             # fail-closed production HTTP server
 ./dist/kuda web-build examples/web_3d_app.kd -o dist/web3d   # HTML + nav_loader + bridge + wasm + WGSL/GLSL/MSL
 ./dist/kuda build --target=gopkg -o dist/gopkg_kernel examples/gopkg_kernel.kd
 ./dist/kuda verify --emit-tla dist/tla --emit-lean dist/lean examples/verify_wal.kd
@@ -61,7 +76,7 @@ Flags are accepted before or after positional paths. Guest program arguments fol
 - `grammar/`: GLR=0 `grammargen` grammar, embedded `kuda.bin` (`21,119 B`), and queries.
 - `ir/`, `frontend/`, `pkg/`, `stdlib/`: frozen Typed MIR, parser/checker/generics/`@derive`/lowering, `kuda.toml` + `.kuda/cache/`, and 7 embedded `.kd` stdlib modules.
 - `emit/{c23,gopkg,wasm32,js,c23parser}`, `cellrun/`, `selfhost/`: 4 backends, Stage-2 C23 batch parser, Tier-1 `cells` runner, and Stage-3 self-hosted compiler.
-- `scene3d/`, `kdm/`, `std/{web,gfx3d,decimal,sci}/`, `dsl/arbiter/`, `legacy/`, `verify/`, `check/`, `lsp/`, `mcp/`, `attest/`, `editors/`, `bench/scene3d/`, `cmd/kuda/`.
+- `scene3d/`, `kdm/`, `devserver/`, `std/{web,gfx3d,decimal,sci}/`, `dsl/arbiter/`, `legacy/`, `verify/`, `check/`, `lsp/`, `mcp/`, `attest/`, `editors/`, `bench/scene3d/`, `cmd/kuda/`.
 - `docs/`: [SPEC](docs/SPEC.md), [KUDA_MARKUP](docs/KUDA_MARKUP.md), [TOOLING_AND_ENTERPRISE](docs/TOOLING_AND_ENTERPRISE.md), [WHY_KUDA](docs/WHY_KUDA.md), [WEB_AND_GFX3D](docs/WEB_AND_GFX3D.md), [GO_INTEROP](docs/GO_INTEROP.md), [GOSX_MIGRATION](docs/GOSX_MIGRATION.md), [CELLS_RUNTIME](docs/CELLS_RUNTIME.md), [VERIFICATION](docs/VERIFICATION.md), [SELF_HOSTING](docs/SELF_HOSTING.md), [ARBITER_DSL](docs/ARBITER_DSL.md), [PACKAGES_AND_STDLIB](docs/PACKAGES_AND_STDLIB.md).
 - Governance: [LICENSE](LICENSE), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md).
 

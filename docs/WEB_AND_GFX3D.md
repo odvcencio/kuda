@@ -123,7 +123,7 @@ Mirroring `elio/graph/` and `cells`'s sealed format discipline:
 ---
 
 ## 4. See Also
-- [`KUDA_MARKUP.md`](KUDA_MARKUP.md) — `.kdm` Kuda Markup (zero-VDOM JSX successor, `4.839 ns/op` SSR, `906 B` `@island` WASM32, `KD6000`–`KD6006`).
+- [`KUDA_MARKUP.md`](KUDA_MARKUP.md) — `.kdm` Kuda Markup (zero-VDOM JSX successor, `4.839 ns/op` SSR, `906 B` `Counter` / `1,277 B` verified `Checkout` WASM32, `KD6000`–`KD6008`, `kuda dev`/`kuda serve`).
 - [`SPEC.md`](SPEC.md) — Core `.kd` language grammar, types, Plan 9 capabilities, and CLI.
 - [`GOSX_MIGRATION.md`](GOSX_MIGRATION.md) — Quantitative before-vs-after GoSX migration scorecard.
 - [`WHY_KUDA.md`](WHY_KUDA.md) — M31 Grand Unification (including **Arbiter `.arb` as a DSL over Kuda**) and Bell Labs lineage.

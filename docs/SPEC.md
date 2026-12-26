@@ -171,6 +171,26 @@ All six core language ergonomics lower cleanly onto existing `ir/` nodes with ze
   - `emit/wasm32`: opt-in balanced `p9.{rfork_enter,rfork_exit,mount,bind}` host imports (`305 B` test module, `0 B` delta on pure modules) and zero-import freestanding `simd128` (`0xFD`) + `str::*` + `arena::*` + `money_mul_bps` (`2,079 B` live Node PASS).
   - `verify.VerifyNamespaceAttenuation`: proves monotonic capability attenuation across `rfork`/`mount`/`bind` and callees, rejecting path/mode escalations with concrete witnesses.
 
+### 5.4 Capability-Gated OS, Filesystem, CLI, Clock, CSPRNG & String-Slice Primitives (`frontend/`, `emit/c23/`, `check/`)
+
+To build standalone real-world CLI tools (such as `examples/kdgrep/`) with **zero heap allocations (`allocates: null`)** and **zero ambient authority**, Kuda exposes opt-in POSIX/Linux builtins gated strictly behind `#ifdef KD_NEED_OS_IO` (so `examples/hello_cell.kd` stays **`1,280 B` / `zero_alloc=true`**):
+
+| Builtin | Signature | Required `uses` Row | Notes |
+|---|---|---|---|
+| `os::argc` / `os::argv` / `os::exit` | `() -> usize`, `(usize) -> str`, `(i32) -> void` | Pure | Bounds-safe `""` on OOB `argv` |
+| `os::env` | `(name: str) -> ?str` | `/env:ro` (`KD4201`) | 256 B stack buffer + `getenv`, `0` malloc |
+| `fs::exists` | `(path: str) -> bool` | `/fs:stat` (`KD4201`) | 4,096 B stack buffer + `access(F_OK)` |
+| `fs::read_file` | `(a: arena, path: str) -> ![]u8` | `/fs:ro` (`KD4201`) | Propagates `ArenaDepth` (`KD3002` on escape); `open`/`fstat`/`kd_arena_alloc`/`read` |
+| `fs::write_file` | `(path: str, data: []u8) -> !usize` | `/fs:wo` (`KD4201`) | Rejected under `/fs:ro`; full write loop + `close` |
+| `io::read_stdin` | `(a: arena) -> []u8` | Pure | Reads fd 0 into remaining bump arena capacity (`KD3002` on escape) |
+| `clock::mono_ns` / `clock::wall_ns` | `() -> Duration`, `() -> i64` | `/clock:ro` (`KD4201`) | `CLOCK_MONOTONIC` / `CLOCK_REALTIME` |
+| `rand::u64` | `() -> u64` | `/rand:ro` (`KD4201`) | Linux x86-64 `SYS_getrandom` with `/dev/urandom` fallback |
+| `str::slice` / `str::split_line` | `(s, start, end) -> str`, `(s, off) -> str` | Pure | Clamped zero-copy views (`\r\n`/`\n`/EOF) |
+| `str::from_bytes` / `str::as_bytes` | `([]u8) -> str`, `(str) -> []u8` | Pure | Zero-copy conversion preserving `ArenaDepth` |
+| `println` / `print` / `eprintln` / `eprint` | `("{}:{}: {}", args...)` | Pure | Multi-arg compile-time `{}` formatting (`{{`/`}}` escapes, `0` malloc) |
+
+Verified in `emit/c23/os_io_test.go` (`17/17` `-race` PASS): **`11,712 B` static ELF**, `allocates: null`, `-O0 == -O3` (`61 B` stdout). `frontend/sema.go` also allows direct `Result` forwarding (`return fs::write_file(p, data);` inside `!usize`).
+
 ---
 
 ## 6. Scientific Computing, Autodiff, Legacy Porting & Self-Hosting (`std/sci`, `std/decimal`, `legacy`, `dsl/arbiter`, `selfhost`)
@@ -218,6 +238,7 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 | `kuda cell-run <file.kd>` | Compiles static ELF and executes inside hardened Tier-1 `cells` namespace/Landlock/Seccomp sandbox |
 | `kuda check <dir>` / `kuda test <dir>` | Sub-millisecond `gotreesitter/overlay` Merkle incremental check & reverse-DAG affected-test runner |
 | `kuda web-build <file.kd\|file.kdm> [--verify] [-o distDir]` | Emits zero-`node_modules`, zero-TinyGo hybrid web+3D bundle (`.kd`) or zero-VDOM `.kdm` bundle (`0 B` client JS on static pages, `< 2 KiB` `@island` `.wasm`, Nonce CSP, `sha384-` SRI; `--verify` seals `.kdmproof.json`; see [`WEB_AND_GFX3D.md`](WEB_AND_GFX3D.md), [`KUDA_MARKUP.md`](KUDA_MARKUP.md)) |
+| `kuda dev\|serve <file.kdm\|dir> [--addr host:port] [--no-verify]` | Live `.kdm` HTTP/SSE server (`devserver/`) with per-request Nonce CSP L3, `/_kuda/proof.json`, `/webmcp.json`, hot reload (`dev`), and fail-closed `409 Conflict` / `KD6008` overlay (see [`KUDA_MARKUP.md`](KUDA_MARKUP.md)) |
 | `kuda scene-render [--backend=auto\|vulkan\|browser\|mock] [-o frame.ppm]` | Renders standalone `scene3d` (`0` `std/web` dependency) directly on native GPU (Vulkan 1.3 SPIR-V / Metal MSL, `CGO_ENABLED=0`, zero WebView) or emits its browser WebGPU/WebGL2 bundle |
 | `kuda verify [--emit-tla <dir>] [--emit-lean <dir>] <file.kd\|file.kdm>` | Runs Tier 1 static contracts + `rfork` attenuation + Tier 2 `memfs`/`simclock` model checker (`.kd`), or `.kdm` reactive DAG (`KD6007`) + BFS safety + Tarjan-SCC `FairnessWeak` liveness (`KD6008`) + TLA+/Lean 4 export + `.kdmproof.json` (see [`VERIFICATION.md`](VERIFICATION.md), [`KUDA_MARKUP.md`](KUDA_MARKUP.md)) |
 | `kuda arb <compile\|verify\|eval> <file.arb>` | Compiles `.arb` policies to native/gopkg/wasm32 or proves TLA+ quiescence & Lean 4 contradiction-freedom (see [`ARBITER_DSL.md`](ARBITER_DSL.md)) |
