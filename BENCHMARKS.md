@@ -88,7 +88,7 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 | Supply-Chain Attestation | `kuda build --attest` / `verify-receipt` | SLSA v1.0 (`*.slsa.json`) + CycloneDX 1.5 (`*.cdx.json`) + `AuditELF`/`AuditWASM`/`AuditJS`/`AuditGoPkg`; 1-byte tamper rejected |
 | LSP 3.17 + Editors | `lsp/`, `editors/{vscode,neovim,zed}` | All 12 core LSP 3.17 capabilities + `acid/inspect`, `highlights.scm` semantic tokens, UTF-16 & cross-file rename; `5/5` `-race` PASS |
 | MCP Server | `mcp/`, `kuda mcp` | MCP `2025-03-26` zero-dep stdio (newline + `Content-Length`), `12` tools, `9` resources, `3` prompts |
-| Diagnostic Catalog | `frontend/diag_catalog.go`, `kuda explain-error` | **`46/46` (`100%`)** emitted `KDxxxx` codes documented (incl. `KD2601..KD2602` & `KD6000..KD6006`); all `GoodExample` snippets `0` CST errors |
+| Diagnostic Catalog | `frontend/diag_catalog.go`, `kuda explain-error` | **`48/48` (`100%`)** emitted `KDxxxx` codes documented (incl. `KD2601..KD2602` & `KD6000..KD6008`); all `GoodExample` snippets verified |
 | Crash-Resistance Fuzzing | `frontend/`, `pkg/`, `dsl/arbiter/` (`3s` each) | **`473,555` total execs, `0` panics/crashes** (`2,659` frontend, `309,377` manifest, `161,519` Arbiter) |
 
 ---
@@ -107,7 +107,19 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 
 ---
 
-## 5. Reproduction
+## 5. Phase 8 Mathematically Verifiable Frontend Components (`kdm/verify.go`)
+
+| Proof / Artifact | Target | Verified Result |
+| :--- | :--- | :--- |
+| Verified `Checkout` (`examples/verified_checkout.kdm`) | `kuda verify` + `kuda web-build --verify` | `verified=true`, `states=21`, `edges=35`, `exhausted=true`, `DAGValid=true` (`depth=1`), `4/4` `@invariant`, `2/2` `@ensures(old(...))`, `1/1` `@eventually` (`@fair(on_ok)`/`@fair(on_err)`), `0` dead handlers, **`6.33 ms`** total |
+| `Checkout.wasm` + `.kdmproof.json` | Freestanding `wasm32` + SRI | **`1,277 B` raw**, `0 B` client JS, `sha384-` SRI bound into `Checkout.kdmproof.json`, live Node parity (`opens=8, clunks=8, arena_ok=true`) |
+| TLA+ & Lean 4 Proof Artifacts | `Checkout.{tla,cfg,lean}` | TLC-ready `.tla`/`.cfg` (`6ded298f...`); Lean 4 `.lean` (`d3eca57a...`, `LeanCSTValid=true`, `0` CST errors via `gotreesitter/grammars/lean`) |
+| Negative Build Gate (`--verify`) | Mutated `Checkout` (no `items > 0`) | **Refuses to emit `.wasm`/`.html`**, exits non-zero with `KD6008` trace `[init remove_item submit on_ok]` |
+| Tooling Integration | `lsp/`, `mcp/`, `frontend/diag_catalog.go` | `lsp` `7/7` (live `KD6008` squiggles + proof hover), `mcp` `15` tools (`kuda_kdm_verify`), `diag_catalog` **`48/48`** (`100%`) |
+
+---
+
+## 6. Reproduction
 
 ```bash
 make build

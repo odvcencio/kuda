@@ -5,6 +5,21 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-26
+
+Phase 8 release introducing **mathematically verifiable `.kdm` frontend components** with exhaustive state-space proofs, temporal liveness checking, TLA+ / Lean 4 proof artifact synthesis, and cryptographic `.kdmproof.json` certificates gating web builds.
+
+### Added
+
+- **Verifiable `.kdm` Formal Proof Engine (`kdm/verify.go`, `examples/verified_checkout.kdm`)**
+  - Spec annotations inside `component` / `@island component`: `@invariant(...)`, `@eventually(...)`, `@fair(handler)`, and `@requires(...)`/`@ensures(... old(sig) ...)`, plus `if`/`else` handlers and typed `bool` WASM globals.
+  - Five automated proofs: reactive DAG acyclicity (`KD6007`), exhaustive BFS safety & `old(...)` postconditions + dead-handler detection (`KD6008`), Tarjan-SCC `FairnessWeak` temporal liveness (stuck-spinner freedom), TLC-ready TLA+ (`.tla`/`.cfg`), and Lean 4 (`.lean`, CST-validated via `gotreesitter/grammars/lean`), sealed into deterministic `kdmproof/v1` `.kdmproof.json` bound to `sha384-` WASM SRI.
+  - Verified `Checkout` (`21` states, `35` edges, `4/4` invariants, `2/2` ensures, `1/1` liveness, `0` dead handlers, `1,277 B` `Checkout.wasm`, `0 B` client JS, `6.33 ms` build+verify); catches empty-cart checkout, stuck-spinner livelocks, dead ends, cyclic `derived` DAGs, and `old(...)` postcondition bugs.
+- **CLI, LSP, Editors, MCP & Diagnostic Catalog**
+  - `kuda verify <file.kdm>` (`--tla-out`, `--lean-out`, `--proof-out`, `--max-states`, `--json`) and `kuda web-build <file.kdm> --verify` (refuses to emit `.wasm`/`.html` if any component fails verification!).
+  - Live `KD6007`/`KD6008` squiggles, counterexample traces, proof hover, and spec completions in `lsp/` (`7/7` tests) + VS Code `.kdm` syntax grammar scopes.
+  - `kuda_kdm_verify` MCP tool (`15` tools, `4` prompts) and `KD6007`/`KD6008` in `frontend/diag_catalog.go` (**`48/48` = `100%`** coverage).
+
 ## [0.2.0] - 2026-12-26
 
 Phase 7 release adding `.kdm` Kuda Markup, deep built-in language primitives, real Plan 9 lexical namespace isolation, OWASP-hardened browser web/JS stacks, static Design-by-Contract verification, upgraded Stage-3 self-hosting, and a **100% standalone zero-`replace` `go.mod`**.

@@ -44,7 +44,7 @@ Zero `node_modules` and zero compiled binaries are vendored under `editors/`:
 - **Neovim (`editors/neovim/kuda.lua`)**: `vim.filetype.add` for `.kd` and `kuda.toml`, native Neovim 0.11 `vim.lsp.config("kuda", ...)` / `vim.lsp.enable("kuda")` with Neovim 0.10 `nvim-lspconfig` fallback, plus the `:KudaAcid` user command calling `acid/inspect`.
 - **Zed (`editors/zed/`)**: `extension.toml` and `languages/kuda/config.toml` wiring `kuda lsp` for `Kuda` files.
 
-Verification (`lsp/enterprise_lsp_test.go`, `lsp/kdm_lsp_test.go`): `GOWORK=off CGO_ENABLED=0 go vet ./lsp` PASS; `GOWORK=off go test -race -v -count=1 ./lsp` **`6/6` PASS** (`1.272s`), covering every advertised LSP 3.17 capability over `Content-Length` stdio framing (UTF-16 emoji/non-ASCII positions, cross-file references + rename, quick-fix application, semantic tokens, inlay hints, signature help, formatting, `workspace/symbol`), plus `.kdm` diagnostics (`KD6000`–`KD6006`), `kdm.FormatKDM`, `documentSymbol`, `hover`, `@`/`<` completions, and VS Code/Neovim/Zed `.kdm` configs (`kdm.tmLanguage.json` validated).
+Verification (`lsp/enterprise_lsp_test.go`, `lsp/kdm_lsp_test.go`): covers every advertised LSP 3.17 capability over `Content-Length` stdio framing (UTF-16 emoji/non-ASCII positions, cross-file references + rename, quick-fix application, semantic tokens, inlay hints, signature help, formatting, `workspace/symbol`), plus `.kdm` diagnostics (`KD6000`–`KD6008` incl. live formal verification counterexample/lasso squiggles & proof summary hover via `kdm.VerifyFile`), `kdm.FormatKDM`, `documentSymbol`, `@`/`<` completions (incl. `@invariant`, `@eventually`, `@fair`, `@requires`, `@ensures`, `old(...)`), and VS Code/Neovim/Zed `.kdm` configs (`kdm.tmLanguage.json` validated).
 
 ---
 
@@ -69,7 +69,7 @@ kuda mcp [--workspace <dir>]
 
 Optional `DoctorFunc`, `DiagLookupFunc`, and `AllDiagsFunc` hooks let `cmd/kuda` inject live `kuda doctor` probes and the full `frontend.LookupDiag` / `frontend.AllDiagDocs` catalog with zero package coupling.
 
-### 2.2 14 Tools
+### 2.2 15 Tools
 
 | Tool | Purpose |
 |---|---|
@@ -82,6 +82,7 @@ Optional `DoctorFunc`, `DiagLookupFunc`, and `AllDiagsFunc` hooks let `cmd/kuda`
 | `kuda_fmt` | Canonical formatting via `frontend.Format` (`.kd`) or `kdm.FormatKDM` (`.kdm`) (`check_only` or formatted text) |
 | `kuda_kdm_check` | Parse and check `.kdm` file or inline `source` via `kdm.Parse` + `kdm.Check`, returning `KD6000`–`KD6006` diagnostics and component summaries |
 | `kuda_kdm_build` | Compile `.kdm` via `kdm.Compile` + `kdm.CompileBundle` + `kdm.RenderPage`, returning HTML/CSS bytes, `client_wasm_bytes` (`0` for static), CSP, nonce, SRI `sha384-` hashes, and optional `out_dir` writes |
+| `kuda_kdm_verify` | Formally verify `.kdm` `@island` components via `kdm.VerifyProgram` (DAG acyclicity `KD6007`, BFS safety, `@ensures(old(...))`, Tarjan-SCC `FairnessWeak` liveness `KD6008`, TLA+ `.tla`/`.cfg`, CST-validated Lean 4 `.lean`, and optional `.wasm`-bound `.kdmproof.json`) |
 | `kuda_arb_verify` | Verify Arbiter `.arb` policies (TLA+ quiescence + Lean 4 contradiction-freedom) |
 | `kuda_arb_compile` | Compile `.arb` policies to native C23, GoPkg, or freestanding WASM32 |
 | `kuda_port_legacy` | Port COBOL or Fortran source via `legacy/` returning `.kd`, optional differential oracle summary, and Lean 4 `.port-receipt.json` |
@@ -98,9 +99,9 @@ Optional `DoctorFunc`, `DiagLookupFunc`, and `AllDiagsFunc` hooks let `cmd/kuda`
   - `port-cobol-to-kuda` (`path`, optional `rounding`)
   - `write-verified-cell` (`purpose`, optional `capabilities`)
   - `audit-capabilities` (`target`)
-  - `build-kdm-page` (zero-VDOM, zero-XSS `.kdm` authoring guide covering `<Slot />`, `<Link prefetch="hover" transition>`, scoped `<style>`, typed `@click`, `@island`, and `KD6001`–`KD6005`)
+  - `build-kdm-page` (zero-VDOM, zero-XSS, formally verifiable `.kdm` authoring guide covering `<Slot />`, `<Link prefetch="hover" transition>`, scoped `<style>`, typed `@click`, `@island`, `@invariant`/`@eventually`/`@fair`/`@requires`/`@ensures(old(...))`, `KD6001`–`KD6008`, and `kuda_kdm_verify`)
 
-Verification (`mcp/mcp_test.go`): `GOWORK=off CGO_ENABLED=0 go vet ./mcp` PASS; `GOWORK=off go test -race -v -count=1 ./mcp` **2/2 PASS** (`1.289s`), exercising both framings, all **14** tool schemas (incl. `kuda_kdm_check`, `kuda_kdm_build`, and `.kdm` `kuda_fmt`), resources, all **4** prompts (incl. `build-kdm-page`), `-32601`/`-32700` errors, and 8-way concurrency under `-race`.
+Verification (`mcp/mcp_test.go`): exercises both newline and `Content-Length` framings, all **15** tool schemas (incl. `kuda_kdm_check`, `kuda_kdm_build`, `kuda_kdm_verify`, and `.kdm` `kuda_fmt`), resources, all **4** prompts (incl. `build-kdm-page`), `-32601`/`-32700` errors, and 8-way concurrency under `-race`.
 
 ---
 
@@ -175,8 +176,8 @@ Exported API in `package frontend`:
 
 `frontend/diag_catalog_test.go` enforces two permanent invariants:
 
-1. **100% emitted-code coverage**: Dynamically scans `frontend/`, `pkg/`, `check/`, `emit/`, and `kdm/` non-test `.go` files for `"KD[0-9]{4}"` literals and asserts every code is documented (**`46 / 46`** covered — `100%`: `KD1000..KD1003`, `KD2001..KD2006`, `KD2010`, `KD2015`, `KD2020`, `KD2030`, `KD2040`, `KD2101`, `KD2201..KD2203`, `KD2301..KD2302`, `KD2501..KD2504`, `KD2601..KD2602`, `KD3001..KD3005`, `KD4200..KD4202`, `KD5001..KD5003`, `KD6000..KD6006`, `KD9000`).
-2. **Valid remediations**: Every `.kd` `GoodExample` parses cleanly with `0` CST errors and `0` missing tokens under `grammar/kuda.bin`, and every `KD6xxx` `.kdm` `GoodExample` passes `kdm.Parse` + `kdm.Check` with `0` errors and `0` warnings (**`46 / 46`** PASS).
+1. **100% emitted-code coverage**: Dynamically scans `frontend/`, `pkg/`, `check/`, `emit/`, and `kdm/` non-test `.go` files for `"KD[0-9]{4}"` literals and asserts every code is documented (**`48 / 48`** covered — `100%`: `KD1000..KD1003`, `KD2001..KD2006`, `KD2010`, `KD2015`, `KD2020`, `KD2030`, `KD2040`, `KD2101`, `KD2201..KD2203`, `KD2301..KD2302`, `KD2501..KD2504`, `KD2601..KD2602`, `KD3001..KD3005`, `KD4200..KD4202`, `KD5001..KD5003`, `KD6000..KD6008`, `KD9000`).
+2. **Valid remediations**: Every `.kd` `GoodExample` parses cleanly with `0` CST errors and `0` missing tokens under `grammar/kuda.bin`, and every `KD6xxx` `.kdm` `GoodExample` passes `kdm.Parse` + `kdm.Check` (+ `kdm.VerifyProgram` `Verified=true` on `KD6007`/`KD6008`) with `0` errors and `0` warnings (**`48 / 48`** PASS).
 
 ---
 

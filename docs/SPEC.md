@@ -217,16 +217,16 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 | `kuda run <path>` | Compiles native static ELF via `ftlc -O3` and executes immediately |
 | `kuda cell-run <file.kd>` | Compiles static ELF and executes inside hardened Tier-1 `cells` namespace/Landlock/Seccomp sandbox |
 | `kuda check <dir>` / `kuda test <dir>` | Sub-millisecond `gotreesitter/overlay` Merkle incremental check & reverse-DAG affected-test runner |
-| `kuda web-build <file.kd> [-o distDir]` | Emits zero-`node_modules`, zero-TinyGo hybrid web+3D bundle (`index.html`, `< 1.5 KiB` `nav_loader.min.js`, `host_cap_bridge.min.js`, freestanding `app.wasm`, `scene.{wgsl,glsl,msl}`, `.kdreceipt.json`; see [`WEB_AND_GFX3D.md`](WEB_AND_GFX3D.md)) |
+| `kuda web-build <file.kd\|file.kdm> [--verify] [-o distDir]` | Emits zero-`node_modules`, zero-TinyGo hybrid web+3D bundle (`.kd`) or zero-VDOM `.kdm` bundle (`0 B` client JS on static pages, `< 2 KiB` `@island` `.wasm`, Nonce CSP, `sha384-` SRI; `--verify` seals `.kdmproof.json`; see [`WEB_AND_GFX3D.md`](WEB_AND_GFX3D.md), [`KUDA_MARKUP.md`](KUDA_MARKUP.md)) |
 | `kuda scene-render [--backend=auto\|vulkan\|browser\|mock] [-o frame.ppm]` | Renders standalone `scene3d` (`0` `std/web` dependency) directly on native GPU (Vulkan 1.3 SPIR-V / Metal MSL, `CGO_ENABLED=0`, zero WebView) or emits its browser WebGPU/WebGL2 bundle |
-| `kuda verify [--emit-tla <dir>] [--emit-lean <dir>] <file.kd>` | Runs Tier 1 static contract discharger + Tier 2 hermetic `memfs`/`simclock` BFS/Tarjan-SCC model checker, and exports TLC `.tla`/`.cfg` + `grammars/lean`-validated Lean 4 `.lean` theorems (see [`VERIFICATION.md`](VERIFICATION.md)) |
+| `kuda verify [--emit-tla <dir>] [--emit-lean <dir>] <file.kd\|file.kdm>` | Runs Tier 1 static contracts + `rfork` attenuation + Tier 2 `memfs`/`simclock` model checker (`.kd`), or `.kdm` reactive DAG (`KD6007`) + BFS safety + Tarjan-SCC `FairnessWeak` liveness (`KD6008`) + TLA+/Lean 4 export + `.kdmproof.json` (see [`VERIFICATION.md`](VERIFICATION.md), [`KUDA_MARKUP.md`](KUDA_MARKUP.md)) |
 | `kuda arb <compile\|verify\|eval> <file.arb>` | Compiles `.arb` policies to native/gopkg/wasm32 or proves TLA+ quiescence & Lean 4 contradiction-freedom (see [`ARBITER_DSL.md`](ARBITER_DSL.md)) |
 | `kuda bootstrap [--json] [--keep-dir <dir>]` | Runs Stage 0->1->2->3 self-hosting cryptographic fixed-point check + novel `.kd` compile (see [`SELF_HOSTING.md`](SELF_HOSTING.md)) |
 | `kuda port cobol\|fortran <src>` | Generates idiomatic `.kd`, `.port-receipt.json` hazard map + Lean 4 conservation proofs, and differential oracle |
-| `kuda fmt <file.kd>` / `kuda explain <file.kd>` | Zero-knob canonical formatter; transparent `@derive`, `@wire` byte-offset, and sandbox-policy expansion |
-| `kuda explain-error <KDxxxx>` (`--all`, `--json`) | Prints machine-readable `KDxxxx` diagnostic docs, valid good/bad examples, and remediation (**`46/46`** emitted codes incl. `KD6000`–`KD6006`; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
-| `kuda lsp` / `kuda acid <file.kd:line>` | Blob-driven LSP 3.17 server (`.kd` + `.kdm`, `editors/{vscode,neovim,zed}`) + `< 50 µs` Plan 9 `/acid` structural & capability query |
-| `kuda mcp [--workspace <dir>]` | Zero-dep MCP `2025-03-26` JSON-RPC 2.0 stdio server (newline & `Content-Length`, **14 tools**, **9 resources**, **4 prompts**; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda fmt <file.kd\|file.kdm>` / `kuda explain <file.kd>` | Zero-knob canonical formatter; transparent `@derive`, `@wire` byte-offset, and sandbox-policy expansion |
+| `kuda explain-error <KDxxxx>` (`--all`, `--json`) | Prints machine-readable `KDxxxx` diagnostic docs, valid good/bad examples, and remediation (**`48/48`** emitted codes incl. `KD6000`–`KD6008`; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda lsp` / `kuda acid <file.kd:line>` | Blob-driven LSP 3.17 server (`.kd` + `.kdm` live `KD6007`/`KD6008` proof squiggles & hover, `editors/{vscode,neovim,zed}`) + `< 50 µs` Plan 9 `/acid` structural & capability query |
+| `kuda mcp [--workspace <dir>]` | Zero-dep MCP `2025-03-26` JSON-RPC 2.0 stdio server (newline & `Content-Length`, **15 tools** incl. `kuda_kdm_verify`, **9 resources**, **4 prompts**; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda emit-c23-parser [-o dir]` | Emits standalone zero-alloc C23 batch CST parser from `kuda.bin` tables + runs parity check |
 
 ---
