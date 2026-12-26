@@ -1,0 +1,600 @@
+package frontend
+
+import (
+	"fmt"
+	"strings"
+)
+
+// Format parses Kuda source and emits canonical, zero-configuration formatted
+// Kuda source (`kuda fmt`). Formatting is strictly deterministic and idempotent:
+// Format(Format(src)) == Format(src).
+func Format(src []byte) ([]byte, error) {
+	file, _, err := Parse("<fmt>", src)
+	if err != nil {
+		return nil, err
+	}
+	f := &formatter{file: file}
+	f.formatFile()
+	return []byte(f.b.String()), nil
+}
+
+type formatter struct {
+	file       *File
+	b          strings.Builder
+	indent     int
+	commentIdx int
+}
+
+func (f *formatter) writeIndent() {
+	for i := 0; i < f.indent; i++ {
+		f.b.WriteString("    ")
+	}
+}
+
+func (f *formatter) emitCommentsBefore(line int) {
+	for f.commentIdx < len(f.file.Comments) {
+		cm := f.file.Comments[f.commentIdx]
+		if line > 0 && cm.Pos.Line >= line {
+			break
+		}
+		f.writeIndent()
+		f.b.WriteString(strings.TrimRight(cm.Text, " \t"))
+		f.b.WriteByte('\n')
+		f.commentIdx++
+	}
+}
+
+func (f *formatter) formatFile() {
+	if f.file.Package != "" && f.file.PkgPos.Line > 0 {
+		f.emitCommentsBefore(f.file.PkgPos.Line)
+		fmt.Fprintf(&f.b, "pkg %s\n", f.file.Package)
+		if len(f.file.Decls) > 0 {
+			f.b.WriteByte('\n')
+		}
+	}
+
+	prevWasImport := false
+	for i, d := range f.file.Decls {
+		_, isImp := d.(*ImportDecl)
+		if i > 0 {
+			if !(prevWasImport && isImp) {
+				f.b.WriteByte('\n')
+			}
+		}
+		f.emitCommentsBefore(d.DeclPos().Line)
+		f.formatDecl(d)
+		prevWasImport = isImp
+	}
+
+	// Flush any trailing file comments.
+	if f.commentIdx < len(f.file.Comments) {
+		if f.b.Len() > 0 {
+			f.b.WriteByte('\n')
+		}
+		f.emitCommentsBefore(0)
+	}
+}
+
+func (f *formatter) formatAttrs(attrs []Attr) {
+	for _, a := range attrs {
+		f.writeIndent()
+		f.b.WriteByte('@')
+		f.b.WriteString(a.Name)
+		if len(a.Args) > 0 {
+			f.b.WriteByte('(')
+			for i, arg := range a.Args {
+				if i > 0 {
+					f.b.WriteString(", ")
+				}
+				if arg.Key != "" {
+					fmt.Fprintf(&f.b, "%s %s %s", arg.Key, arg.Op, formatAttrVal(arg))
+				} else {
+					f.b.WriteString(formatAttrVal(arg))
+				}
+			}
+			f.b.WriteByte(')')
+		}
+		f.b.WriteByte('\n')
+	}
+}
+
+func formatAttrVal(arg AttrArg) string {
+	if arg.IsStr {
+		return fmt.Sprintf("%q", arg.Value)
+	}
+	return arg.Value
+}
+
+func (f *formatter) formatDecl(d Decl) {
+	switch x := d.(type) {
+	case *ImportDecl:
+		if x.IsStr {
+			fmt.Fprintf(&f.b, "import %q", x.Path)
+		} else if len(x.Items) > 0 {
+			fmt.Fprintf(&f.b, "import %s::{%s}", x.Path, strings.Join(x.Items, ", "))
+		} else {
+			fmt.Fprintf(&f.b, "import %s", x.Path)
+		}
+		if x.Alias != "" {
+			fmt.Fprintf(&f.b, " as %s", x.Alias)
+		}
+		f.b.WriteByte('\n')
+
+	case *ConstDecl:
+		f.formatAttrs(x.Attrs)
+		if x.Pub {
+			f.b.WriteString("pub ")
+		}
+		fmt.Fprintf(&f.b, "const %s: %s = %s;\n", x.Name, x.TypeRef.String(), formatExpr(x.Value))
+
+	case *GlobalDecl:
+		f.formatAttrs(x.Attrs)
+		if x.Pub {
+			f.b.WriteString("pub ")
+		}
+		fmt.Fprintf(&f.b, "var %s: %s = %s;\n", x.Name, x.TypeRef.String(), formatExpr(x.Value))
+
+	case *TypeAliasDecl:
+		f.formatAttrs(x.Attrs)
+		if x.Pub {
+			f.b.WriteString("pub ")
+		}
+		tp := ""
+		if len(x.TypeParams) > 0 {
+			tp = "<" + strings.Join(x.TypeParams, ", ") + ">"
+		}
+		fmt.Fprintf(&f.b, "type %s%s = %s;\n", x.Name, tp, x.TypeRef.String())
+
+	case *CapDecl:
+		f.formatAttrs(x.Attrs)
+		if x.Pub {
+			f.b.WriteString("pub ")
+		}
+		fmt.Fprintf(&f.b, "cap %s", x.Name)
+		if x.MountPath != "" {
+			fmt.Fprintf(&f.b, " at %q", x.MountPath)
+		}
+		f.b.WriteString(" {\n")
+		f.indent++
+		for _, e := range x.Entries {
+			f.writeIndent()
+			fmt.Fprintf(&f.b, "%s %q: %s %s,\n", e.Kind, e.Name, e.Mode, e.TypeRef.String())
+		}
+		f.indent--
+		f.b.WriteString("}\n")
+
+	case *StructDecl:
+		f.formatAttrs(x.Attrs)
+		if x.Pub {
+			f.b.WriteString("pub ")
+		}
+		tp := ""
+		if len(x.TypeParams) > 0 {
+			tp = "<" + strings.Join(x.TypeParams, ", ") + ">"
+		}
+		fmt.Fprintf(&f.b, "struct %s%s {\n", x.Name, tp)
+		f.indent++
+		for _, fld := range x.Fields {
+			f.formatAttrs(fld.Attrs)
+			f.writeIndent()
+			if fld.Pub {
+				f.b.WriteString("pub ")
+			}
+			fmt.Fprintf(&f.b, "%s: %s", fld.Name, fld.TypeRef.String())
+			if fld.Default != nil {
+				fmt.Fprintf(&f.b, " = %s", formatExpr(fld.Default))
+			}
+			f.b.WriteString(",\n")
+		}
+		f.indent--
+		f.b.WriteString("}\n")
+
+	case *EnumDecl:
+		f.formatAttrs(x.Attrs)
+		if x.Pub {
+			f.b.WriteString("pub ")
+		}
+		tp := ""
+		if len(x.TypeParams) > 0 {
+			tp = "<" + strings.Join(x.TypeParams, ", ") + ">"
+		}
+		fmt.Fprintf(&f.b, "enum %s%s", x.Name, tp)
+		if x.Repr != "" {
+			fmt.Fprintf(&f.b, " : %s", x.Repr)
+		}
+		f.b.WriteString(" {\n")
+		f.indent++
+		for _, v := range x.Variants {
+			f.formatAttrs(v.Attrs)
+			f.writeIndent()
+			f.b.WriteString(v.Name)
+			if len(v.TupleTypes) > 0 {
+				parts := make([]string, len(v.TupleTypes))
+				for i, t := range v.TupleTypes {
+					parts[i] = t.String()
+				}
+				fmt.Fprintf(&f.b, "(%s)", strings.Join(parts, ", "))
+			} else if len(v.RecordFields) > 0 {
+				f.b.WriteString(" { ")
+				for i, rf := range v.RecordFields {
+					if i > 0 {
+						f.b.WriteString(", ")
+					}
+					fmt.Fprintf(&f.b, "%s: %s", rf.Name, rf.TypeRef.String())
+				}
+				f.b.WriteString(" }")
+			} else if v.Discriminant != nil {
+				fmt.Fprintf(&f.b, " = %s", formatExpr(v.Discriminant))
+			}
+			f.b.WriteString(",\n")
+		}
+		f.indent--
+		f.b.WriteString("}\n")
+
+	case *ExternDecl:
+		f.formatAttrs(x.Attrs)
+		if x.Pub {
+			f.b.WriteString("pub ")
+		}
+		fmt.Fprintf(&f.b, "extern %q fn %s(%s)", x.ABI, x.Name, formatParams(x.Params))
+		if x.RetType != nil {
+			fmt.Fprintf(&f.b, " -> %s", x.RetType.String())
+		}
+		if len(x.Uses) > 0 {
+			fmt.Fprintf(&f.b, " uses %s", formatUses(x.Uses))
+		}
+		f.b.WriteString(";\n")
+
+	case *FnDecl:
+		f.formatAttrs(x.Attrs)
+		if x.Pub {
+			f.b.WriteString("pub ")
+		}
+		tp := ""
+		if len(x.TypeParams) > 0 {
+			tp = "<" + strings.Join(x.TypeParams, ", ") + ">"
+		}
+		fmt.Fprintf(&f.b, "fn %s%s(%s)", x.Name, tp, formatParams(x.Params))
+		if x.RetType != nil {
+			fmt.Fprintf(&f.b, " -> %s", x.RetType.String())
+		}
+		if len(x.Uses) > 0 {
+			fmt.Fprintf(&f.b, " uses %s", formatUses(x.Uses))
+		}
+		if x.Body == nil {
+			f.b.WriteString(";\n")
+		} else {
+			f.b.WriteByte(' ')
+			f.formatBlock(x.Body)
+			f.b.WriteByte('\n')
+		}
+
+	case *VerifyDecl:
+		f.formatAttrs(x.Attrs)
+		kw := "verify"
+		if x.IsTest {
+			kw = "test"
+		}
+		fmt.Fprintf(&f.b, "%s %q", kw, x.Name)
+		if len(x.Params) > 0 {
+			fmt.Fprintf(&f.b, "(%s)", formatParams(x.Params))
+		}
+		if len(x.Uses) > 0 {
+			fmt.Fprintf(&f.b, " uses %s", formatUses(x.Uses))
+		}
+		f.b.WriteByte(' ')
+		f.formatBlock(x.Body)
+		f.b.WriteByte('\n')
+	}
+}
+
+func formatParams(params []ParamDecl) string {
+	parts := make([]string, len(params))
+	for i, p := range params {
+		if p.Mutable {
+			parts[i] = fmt.Sprintf("mut %s: %s", p.Name, p.TypeRef.String())
+		} else {
+			parts[i] = fmt.Sprintf("%s: %s", p.Name, p.TypeRef.String())
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatUses(uses []UsesDecl) string {
+	parts := make([]string, len(uses))
+	for i, u := range uses {
+		if u.Mode != "" {
+			parts[i] = u.Path + ":" + u.Mode
+		} else {
+			parts[i] = u.Path
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (f *formatter) formatBlock(b *Block) {
+	if b == nil || (len(b.Stmts) == 0 && b.Tail == nil) {
+		f.b.WriteString("{}")
+		return
+	}
+	f.b.WriteString("{\n")
+	f.indent++
+	for _, st := range b.Stmts {
+		f.formatStmt(st)
+	}
+	if b.Tail != nil {
+		f.writeIndent()
+		f.b.WriteString(formatExpr(b.Tail))
+		f.b.WriteByte('\n')
+	}
+	f.indent--
+	f.writeIndent()
+	f.b.WriteByte('}')
+}
+
+func (f *formatter) formatStmt(st Stmt) {
+	f.writeIndent()
+	switch s := st.(type) {
+	case *LetStmt:
+		if s.IsVar {
+			f.b.WriteString("var ")
+		} else if s.Mutable {
+			f.b.WriteString("let mut ")
+		} else {
+			f.b.WriteString("let ")
+		}
+		f.b.WriteString(s.Name)
+		if s.TypeRef != nil {
+			fmt.Fprintf(&f.b, ": %s", s.TypeRef.String())
+		}
+		fmt.Fprintf(&f.b, " = %s;\n", formatExpr(s.Value))
+	case *AssignStmt:
+		fmt.Fprintf(&f.b, "%s %s %s;\n", formatExpr(s.Target), s.Op, formatExpr(s.Value))
+	case *ReturnStmt:
+		if s.Value != nil {
+			fmt.Fprintf(&f.b, "return %s;\n", formatExpr(s.Value))
+		} else {
+			f.b.WriteString("return;\n")
+		}
+	case *FailStmt:
+		fmt.Fprintf(&f.b, "fail %s;\n", formatExpr(s.Value))
+	case *DeferStmt:
+		if s.Body != nil {
+			f.b.WriteString("defer ")
+			f.formatBlock(s.Body)
+			f.b.WriteByte('\n')
+		} else {
+			fmt.Fprintf(&f.b, "defer %s;\n", formatExpr(s.Expr))
+		}
+	case *ArenaStmt:
+		fmt.Fprintf(&f.b, "arena %s(%s) ", s.Name, formatExpr(s.Capacity))
+		f.formatBlock(s.Body)
+		f.b.WriteByte('\n')
+	case *RforkStmt:
+		fmt.Fprintf(&f.b, "rfork(%s) ", formatExpr(s.Flags))
+		f.formatBlock(s.Body)
+		f.b.WriteByte('\n')
+	case *MountStmt:
+		kw := "mount"
+		if s.IsBind {
+			kw = "bind"
+		}
+		if s.Flags != nil {
+			fmt.Fprintf(&f.b, "%s(%s, %s, %s);\n", kw, formatExpr(s.Source), formatExpr(s.Target), formatExpr(s.Flags))
+		} else {
+			fmt.Fprintf(&f.b, "%s(%s, %s);\n", kw, formatExpr(s.Source), formatExpr(s.Target))
+		}
+	case *WhileStmt:
+		fmt.Fprintf(&f.b, "while %s ", formatExpr(s.Cond))
+		f.formatBlock(s.Body)
+		f.b.WriteByte('\n')
+	case *ForStmt:
+		if s.IsRange {
+			op := ".."
+			if s.Inclusive {
+				op = "..="
+			}
+			fmt.Fprintf(&f.b, "for %s in %s%s%s ", s.Item, formatExpr(s.Start), op, formatExpr(s.End))
+		} else {
+			fmt.Fprintf(&f.b, "for %s in %s ", s.Item, formatExpr(s.Iter))
+		}
+		f.formatBlock(s.Body)
+		f.b.WriteByte('\n')
+	case *BreakStmt:
+		f.b.WriteString("break;\n")
+	case *ContinueStmt:
+		f.b.WriteString("continue;\n")
+	case *SendStmt:
+		fmt.Fprintf(&f.b, "%s <- %s;\n", formatExpr(s.Channel), formatExpr(s.Value))
+	case *AltStmt:
+		f.b.WriteString("alt {\n")
+		f.indent++
+		for _, arm := range s.Arms {
+			f.writeIndent()
+			if arm.IsRecv {
+				fmt.Fprintf(&f.b, "%s := <-%s => ", arm.Binding, formatExpr(arm.Channel))
+			} else if arm.IsSend {
+				fmt.Fprintf(&f.b, "%s <- %s => ", formatExpr(arm.Channel), formatExpr(arm.Value))
+			} else {
+				f.b.WriteString("_ => ")
+			}
+			f.formatBlock(arm.Body)
+			f.b.WriteByte('\n')
+		}
+		f.indent--
+		f.writeIndent()
+		f.b.WriteString("}\n")
+	case *IfExpr:
+		f.formatIf(s)
+		f.b.WriteByte('\n')
+	case *MatchExpr:
+		f.formatMatch(s)
+		f.b.WriteByte('\n')
+	case *ParExpr:
+		f.b.WriteString("par ")
+		f.formatBlock(s.Body)
+		f.b.WriteByte('\n')
+	case *Block:
+		f.formatBlock(s)
+		f.b.WriteByte('\n')
+	case *ExprStmt:
+		fmt.Fprintf(&f.b, "%s;\n", formatExpr(s.Expr))
+	}
+}
+
+func (f *formatter) formatIf(ie *IfExpr) {
+	fmt.Fprintf(&f.b, "if %s ", formatExpr(ie.Cond))
+	f.formatBlock(ie.Then)
+	if ie.Else != nil {
+		f.b.WriteString(" else ")
+		switch el := ie.Else.(type) {
+		case *Block:
+			f.formatBlock(el)
+		case *IfExpr:
+			f.formatIf(el)
+		}
+	}
+}
+
+func (f *formatter) formatMatch(me *MatchExpr) {
+	fmt.Fprintf(&f.b, "match %s {\n", formatExpr(me.Scrutinee))
+	f.indent++
+	for _, arm := range me.Arms {
+		f.writeIndent()
+		f.b.WriteString(formatPattern(arm.Pattern))
+		if arm.Guard != nil {
+			fmt.Fprintf(&f.b, " if %s", formatExpr(arm.Guard))
+		}
+		f.b.WriteString(" => ")
+		if arm.Block != nil {
+			f.formatBlock(arm.Block)
+			f.b.WriteString(",\n")
+		} else {
+			fmt.Fprintf(&f.b, "%s,\n", formatExpr(arm.Expr))
+		}
+	}
+	f.indent--
+	f.writeIndent()
+	f.b.WriteByte('}')
+}
+
+func formatPattern(p MatchPattern) string {
+	switch p.Kind {
+	case "wildcard":
+		return "_"
+	case "ident":
+		return p.Ident
+	case "lit":
+		return formatExpr(p.Lit)
+	case "or":
+		parts := make([]string, len(p.Alts))
+		for i, a := range p.Alts {
+			parts[i] = formatPattern(a)
+		}
+		return strings.Join(parts, " | ")
+	case "variant":
+		s := p.EnumName + "::" + p.Variant
+		if len(p.Bindings) > 0 {
+			s += "(" + strings.Join(p.Bindings, ", ") + ")"
+		}
+		return s
+	default:
+		return "_"
+	}
+}
+
+func formatExpr(e Expr) string {
+	if e == nil {
+		return ""
+	}
+	switch x := e.(type) {
+	case *IdentExpr:
+		return x.Name
+	case *ScopedIdentExpr:
+		return x.Scope + "::" + x.Name
+	case *IntLitExpr:
+		return x.Raw
+	case *FloatLitExpr:
+		return x.Raw
+	case *UnitLitExpr:
+		return x.Raw
+	case *StringLitExpr:
+		return x.Raw
+	case *BoolLitExpr:
+		if x.Val {
+			return "true"
+		}
+		return "false"
+	case *NullLitExpr:
+		return x.Raw
+	case *ParenExpr:
+		return "(" + formatExpr(x.Inner) + ")"
+	case *UnaryExpr:
+		if x.Op == "&mut" {
+			return "&mut " + formatExpr(x.Operand)
+		}
+		return x.Op + formatExpr(x.Operand)
+	case *BinaryExpr:
+		return fmt.Sprintf("%s %s %s", formatExpr(x.Left), x.Op, formatExpr(x.Right))
+	case *CastExpr:
+		return fmt.Sprintf("%s as %s", formatExpr(x.Value), x.TypeRef.String())
+	case *CallExpr:
+		args := make([]string, len(x.Args))
+		for i, a := range x.Args {
+			args[i] = formatExpr(a)
+		}
+		return fmt.Sprintf("%s(%s)", formatExpr(x.Callee), strings.Join(args, ", "))
+	case *FieldExpr:
+		return formatExpr(x.Target) + "." + x.Field
+	case *IndexExpr:
+		return fmt.Sprintf("%s[%s]", formatExpr(x.Target), formatExpr(x.Index))
+	case *SliceExpr:
+		return fmt.Sprintf("%s[%s..%s]", formatExpr(x.Target), formatExpr(x.Start), formatExpr(x.End))
+	case *TryExpr:
+		return formatExpr(x.Operand) + "?"
+	case *RecvExpr:
+		return "<-" + formatExpr(x.Channel)
+	case *ChanExpr:
+		if x.Capacity != nil {
+			return fmt.Sprintf("chan<%s>(%s)", x.ElemType.String(), formatExpr(x.Capacity))
+		}
+		return fmt.Sprintf("chan<%s>()", x.ElemType.String())
+	case *StructLitExpr:
+		parts := make([]string, len(x.Fields))
+		for i, fi := range x.Fields {
+			parts[i] = fmt.Sprintf("%s: %s", fi.Name, formatExpr(fi.Value))
+		}
+		return fmt.Sprintf("%s.{ %s }", x.TypeName, strings.Join(parts, ", "))
+	case *ArrayLitExpr:
+		parts := make([]string, len(x.Elems))
+		for i, el := range x.Elems {
+			parts[i] = formatExpr(el)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	case *IntrinsicExpr:
+		switch x.Kind {
+		case "sizeof":
+			return fmt.Sprintf("@sizeof(%s)", x.TypeRef.String())
+		case "offsetof":
+			return fmt.Sprintf("@offsetof(%s, %s)", x.TypeName, x.Field)
+		case "at":
+			return fmt.Sprintf("@at(%s, %s)", x.TypeName, formatExpr(x.Arg))
+		case "bytes":
+			return fmt.Sprintf("@bytes(%q)", x.StrVal)
+		}
+	case *MatchExpr:
+		var tmp formatter
+		tmp.formatMatch(x)
+		return tmp.b.String()
+	case *IfExpr:
+		var tmp formatter
+		tmp.formatIf(x)
+		return tmp.b.String()
+	case *ParExpr:
+		var tmp formatter
+		tmp.b.WriteString("par ")
+		tmp.formatBlock(x.Body)
+		return tmp.b.String()
+	}
+	return ""
+}

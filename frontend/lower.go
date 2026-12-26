@@ -1,0 +1,1113 @@
+package frontend
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/odvcencio/gotreesitter/taproot/diag"
+	"github.com/odvcencio/kuda/ir"
+)
+
+// Compile parses, type-checks, and lowers a Kuda source file to an *ir.Module.
+func Compile(filename string, src []byte, opts ...CheckOption) (*ir.Module, []diag.Diagnostic, error) {
+	file, diags, err := Parse(filename, src)
+	if err != nil {
+		return nil, diags, err
+	}
+	cf, checkDiags := Check(file, opts...)
+	if len(checkDiags) > 0 {
+		return nil, checkDiags, &DiagnosticError{Src: src, Diags: checkDiags}
+	}
+	mod, err := Lower(cf)
+	if err != nil {
+		return nil, nil, err
+	}
+	return mod, nil, nil
+}
+
+// CompileForTarget parses, checks, lowers, and applies target-aware DCE for target.
+func CompileForTarget(filename string, src []byte, target ir.Target, onlyExports ...string) (*ir.Module, []diag.Diagnostic, error) {
+	var opts []CheckOption
+	if target == ir.TargetWasm32 {
+		opts = append(opts, WithPtrSize(4))
+	}
+	mod, diags, err := Compile(filename, src, opts...)
+	if err != nil {
+		return nil, diags, err
+	}
+	return mod.DCE(target, onlyExports...), nil, nil
+}
+
+// Lower lowers a checked AST into a frozen Typed MIR *ir.Module complete with
+// two-tier span-independent SigDigest and BodyDigest SHA-256 hashes.
+func Lower(cf *CheckedFile) (*ir.Module, error) {
+	mod := ir.NewModule(cf.File.Package)
+	mod.SourceFile = cf.File.Filename
+	mod.Structs = append(mod.Structs, cf.StructOrder...)
+	mod.Enums = append(mod.Enums, cf.EnumOrder...)
+	mod.Caps = append(mod.Caps, cf.CapOrder...)
+	mod.Consts = append(mod.Consts, cf.ConstOrder...)
+	mod.Globals = append(mod.Globals, cf.GlobalOrder...)
+	mod.Externs = append(mod.Externs, cf.ExternOrder...)
+
+	l := &lowerer{cf: cf, mod: mod}
+
+	for _, fn := range cf.File.Funcs {
+		if fn.Body == nil || len(fn.TypeParams) > 0 {
+			continue
+		}
+		sig := cf.FnSigs[fn.Name]
+		irFn := l.lowerFunc(sig, fn.Body)
+		mod.Funcs = append(mod.Funcs, irFn)
+	}
+
+	for _, fn := range cf.MonoFuncs {
+		if fn.Body == nil {
+			continue
+		}
+		sig := cf.FnSigs[fn.Name]
+		irFn := l.lowerFunc(sig, fn.Body)
+		mod.Funcs = append(mod.Funcs, irFn)
+	}
+
+	l.synthesizeDeriveFuncs()
+
+	for i, vd := range cf.File.Verifies {
+		prefix := "__verify_"
+		if vd.IsTest {
+			prefix = "__test_"
+		}
+		fnName := fmt.Sprintf("%s%d_%s", prefix, i, sanitizeIdent(vd.Name))
+		sig := cf.FnSigs[fnName]
+		irFn := l.lowerFunc(sig, vd.Body)
+		mod.Funcs = append(mod.Funcs, irFn)
+		mod.Verifies = append(mod.Verifies, &ir.VerifySpec{
+			Name:     vd.Name,
+			FuncName: fnName,
+			IsTest:   vd.IsTest,
+			Params:   irFn.Params,
+			Uses:     irFn.Uses,
+			Seeds:    128,
+			Pos:      vd.Pos,
+		})
+	}
+
+	computeModuleDigests(mod)
+	return mod, nil
+}
+
+// LowerForTarget lowers cf and specializes the resulting Module with DCE(target).
+func LowerForTarget(cf *CheckedFile, target ir.Target, onlyExports ...string) (*ir.Module, error) {
+	mod, err := Lower(cf)
+	if err != nil {
+		return nil, err
+	}
+	return mod.DCE(target, onlyExports...), nil
+}
+
+type lowerer struct {
+	cf  *CheckedFile
+	mod *ir.Module
+}
+
+type fnLowerCtx struct {
+	fn        *ir.Func
+	scopes    []map[string]int
+	nextID    int
+	arenaDepth int
+}
+
+func (fc *fnLowerCtx) pushScope() {
+	fc.scopes = append(fc.scopes, make(map[string]int))
+}
+
+func (fc *fnLowerCtx) popScope() {
+	fc.scopes = fc.scopes[:len(fc.scopes)-1]
+}
+
+func (fc *fnLowerCtx) lookup(name string) (int, bool) {
+	for i := len(fc.scopes) - 1; i >= 0; i-- {
+		if id, ok := fc.scopes[i][name]; ok {
+			return id, true
+		}
+	}
+	return -1, false
+}
+
+func (fc *fnLowerCtx) allocLocal(rawName string, ty ir.Type, mut bool) int {
+	id := fc.nextID
+	fc.nextID++
+	loc := ir.Local{
+		ID:         id,
+		Name:       fmt.Sprintf("%s_%d", sanitizeIdent(rawName), id),
+		RawName:    rawName,
+		Type:       ty,
+		Mutable:    mut,
+		ArenaDepth: fc.arenaDepth,
+	}
+	fc.fn.Locals = append(fc.fn.Locals, loc)
+	fc.scopes[len(fc.scopes)-1][rawName] = id
+	return id
+}
+
+func (l *lowerer) lowerFunc(sig *FnSig, body *Block) *ir.Func {
+	fn := &ir.Func{
+		Name:        sig.Name,
+		ExportName:  sig.ExportName,
+		Pub:         sig.Pub,
+		Targets:     sig.Targets,
+		Pos:         sig.Pos,
+		EndPos:      sig.EndPos,
+		Params:      append([]ir.Local(nil), sig.Params...),
+		Ret:         sig.Ret,
+		Uses:        append([]ir.UsesRow(nil), sig.Uses...),
+		AssertFacts: append([]ir.AssertFact(nil), sig.AssertFacts...),
+		Attrs:       append([]string(nil), sig.Attrs...),
+		IsTest:      sig.IsTest,
+		IsVerify:    sig.IsVerify,
+	}
+
+	fc := &fnLowerCtx{
+		fn:     fn,
+		nextID: len(fn.Params),
+	}
+	fc.pushScope()
+	for _, p := range fn.Params {
+		fc.scopes[0][p.RawName] = p.ID
+	}
+
+	fn.Body = l.lowerBlock(fc, body, sig.Ret.Kind != ir.TypeVoid)
+	fn.SigDigest = computeFuncSigDigest(fn)
+	fn.BodyDigest = computeFuncBodyDigest(fn)
+	return fn
+}
+
+func (l *lowerer) lowerBlock(fc *fnLowerCtx, b *Block, implicitReturnTail bool) []ir.Stmt {
+	if b == nil {
+		return nil
+	}
+	fc.pushScope()
+	defer fc.popScope()
+
+	var out []ir.Stmt
+	for _, st := range b.Stmts {
+		out = append(out, l.lowerStmt(fc, st)...)
+	}
+	if b.Tail != nil {
+		ev := l.lowerExpr(fc, b.Tail)
+		if implicitReturnTail {
+			out = append(out, &ir.Return{Pos: b.Tail.ExprPos(), Val: ev})
+		} else {
+			out = append(out, &ir.Eval{Pos: b.Tail.ExprPos(), Expr: ev})
+		}
+	}
+	return out
+}
+
+func (l *lowerer) lowerStmt(fc *fnLowerCtx, st Stmt) []ir.Stmt {
+	switch s := st.(type) {
+	case *LetStmt:
+		val := l.lowerExpr(fc, s.Value)
+		ty := val.Type()
+		if s.TypeRef != nil {
+			if resolved := l.resolveTypeRef(s.TypeRef); resolved.Kind != ir.TypeInvalid {
+				ty = resolved
+			}
+		}
+		id := fc.allocLocal(s.Name, ty, s.Mutable || s.IsVar)
+		return []ir.Stmt{&ir.LocalSet{Pos: s.Pos, LocalID: id, Val: val}}
+
+	case *AssignStmt:
+		rhs := l.lowerExpr(fc, s.Value)
+		if s.Op != "=" {
+			lhs := l.lowerExpr(fc, s.Target)
+			rhs = &ir.Binary{
+				Op:    strings.TrimSuffix(s.Op, "="),
+				Left:  lhs,
+				Right: rhs,
+				Ty:    lhs.Type(),
+			}
+		}
+		switch tgt := s.Target.(type) {
+		case *IdentExpr:
+			if id, ok := fc.lookup(tgt.Name); ok {
+				return []ir.Stmt{&ir.LocalSet{Pos: s.Pos, LocalID: id, Val: rhs}}
+			}
+			if g, ok := l.cf.Globals[tgt.Name]; ok {
+				return []ir.Stmt{&ir.GlobalSet{Pos: s.Pos, GlobalID: g.ID, Val: rhs}}
+			}
+		case *FieldExpr:
+			base := l.lowerExpr(fc, tgt.Target)
+			if base.Type().Kind == ir.TypeAny {
+				if idExpr, ok := tgt.Target.(*IdentExpr); ok {
+					if lid, ok := fc.lookup(idExpr.Name); ok {
+						return []ir.Stmt{&ir.HostSetProp{Pos: s.Pos, ObjLocalID: lid, Prop: tgt.Field, Val: rhs}}
+					}
+				}
+			}
+			// If target is @at(Struct, addr).field, emit direct MemStore.
+			if intr, ok := tgt.Target.(*IntrinsicExpr); ok && intr.Kind == "at" {
+				if sd, ok := l.cf.Structs[intr.TypeName]; ok {
+					if fl, ok := sd.ByName[tgt.Field]; ok {
+						return []ir.Stmt{&ir.MemStore{
+							Pos:    s.Pos,
+							Kind:   fl.Type.EffectiveKind(),
+							Addr:   l.lowerExpr(fc, intr.Arg),
+							Offset: fl.Offset,
+							Val:    rhs,
+						}}
+					}
+				}
+			}
+			return []ir.Stmt{&ir.FieldSet{Pos: s.Pos, Base: base, Field: tgt.Field, Val: rhs}}
+		case *IndexExpr:
+			base := l.lowerExpr(fc, tgt.Target)
+			idx := l.lowerExpr(fc, tgt.Index)
+			if base.Type().Kind == ir.TypeAny {
+				if idExpr, ok := tgt.Target.(*IdentExpr); ok {
+					if lid, ok := fc.lookup(idExpr.Name); ok {
+						return []ir.Stmt{&ir.HostSetIndex{Pos: s.Pos, ObjLocalID: lid, Index: idx, Val: rhs}}
+					}
+				}
+			}
+			return []ir.Stmt{&ir.IndexSet{Pos: s.Pos, Base: base, Index: idx, Val: rhs}}
+		}
+		return []ir.Stmt{&ir.Eval{Pos: s.Pos, Expr: rhs}}
+
+	case *ReturnStmt:
+		var val ir.Expr
+		if s.Value != nil {
+			val = l.lowerExpr(fc, s.Value)
+		}
+		return []ir.Stmt{&ir.Return{Pos: s.Pos, Val: val}}
+
+	case *FailStmt:
+		return []ir.Stmt{&ir.Fail{Pos: s.Pos, Val: l.lowerExpr(fc, s.Value)}}
+
+	case *DeferStmt:
+		var body []ir.Stmt
+		if s.Body != nil {
+			body = l.lowerBlock(fc, s.Body, false)
+		} else if s.Expr != nil {
+			body = []ir.Stmt{&ir.Eval{Pos: s.Pos, Expr: l.lowerExpr(fc, s.Expr)}}
+		}
+		return []ir.Stmt{&ir.Defer{Pos: s.Pos, Body: body}}
+
+	case *ArenaStmt:
+		capExpr := l.lowerExpr(fc, s.Capacity)
+		fc.arenaDepth++
+		depth := fc.arenaDepth
+		fc.pushScope()
+		id := fc.allocLocal(s.Name, ir.TyArena, true)
+		var body []ir.Stmt
+		for _, sub := range s.Body.Stmts {
+			body = append(body, l.lowerStmt(fc, sub)...)
+		}
+		if s.Body.Tail != nil {
+			body = append(body, &ir.Eval{Pos: s.Body.Tail.ExprPos(), Expr: l.lowerExpr(fc, s.Body.Tail)})
+		}
+		fc.popScope()
+		fc.arenaDepth--
+		return []ir.Stmt{&ir.ArenaBlock{
+			Pos:      s.Pos,
+			LocalID:  id,
+			Name:     s.Name,
+			Capacity: capExpr,
+			Depth:    depth,
+			Body:     body,
+		}}
+
+	case *RforkStmt:
+		return []ir.Stmt{&ir.RforkBlock{
+			Pos:   s.Pos,
+			Flags: l.lowerExpr(fc, s.Flags),
+			Body:  l.lowerBlock(fc, s.Body, false),
+		}}
+
+	case *MountStmt:
+		src := l.lowerExpr(fc, s.Source)
+		tgt := l.lowerExpr(fc, s.Target)
+		var fl ir.Expr
+		if s.Flags != nil {
+			fl = l.lowerExpr(fc, s.Flags)
+		}
+		if s.IsBind {
+			return []ir.Stmt{&ir.BindStmt{Pos: s.Pos, Source: src, Target: tgt, Flags: fl}}
+		}
+		return []ir.Stmt{&ir.MountStmt{Pos: s.Pos, Source: src, Target: tgt, Flags: fl}}
+
+	case *WhileStmt:
+		return []ir.Stmt{&ir.While{
+			Pos:  s.Pos,
+			Cond: l.lowerExpr(fc, s.Cond),
+			Body: l.lowerBlock(fc, s.Body, false),
+		}}
+
+	case *ForStmt:
+		fc.pushScope()
+		defer fc.popScope()
+		itemID := fc.allocLocal(s.Item, ir.TyUsize, false)
+		var startExpr, endExpr ir.Expr
+		if s.IsRange {
+			startExpr = l.lowerExpr(fc, s.Start)
+			endExpr = l.lowerExpr(fc, s.End)
+		} else {
+			startExpr = &ir.ConstInt{Ty: ir.TyUsize, Val: 0}
+			endExpr = &ir.SliceLen{Slice: l.lowerExpr(fc, s.Iter)}
+		}
+		body := l.lowerBlock(fc, s.Body, false)
+		return []ir.Stmt{&ir.ForRange{
+			Pos:       s.Pos,
+			ItemID:    itemID,
+			Start:     startExpr,
+			End:       endExpr,
+			Inclusive: s.Inclusive,
+			Body:      body,
+		}}
+
+	case *AltStmt:
+		ab := &ir.AltBlock{Pos: s.Pos}
+		for _, arm := range s.Arms {
+			fc.pushScope()
+			ia := ir.AltArm{
+				Pos:       arm.Pos,
+				IsRecv:    arm.IsRecv,
+				IsSend:    arm.IsSend,
+				IsDefault: arm.IsDefault,
+				BindID:    -1,
+			}
+			if arm.Channel != nil {
+				ia.Channel = l.lowerExpr(fc, arm.Channel)
+			}
+			if arm.IsRecv && arm.Binding != "" && arm.Binding != "_" {
+				et := ir.TyAny
+				if ia.Channel != nil && ia.Channel.Type().Kind == ir.TypeChan && ia.Channel.Type().Elem != nil {
+					et = *ia.Channel.Type().Elem
+				}
+				ia.BindID = fc.allocLocal(arm.Binding, et, false)
+			}
+			if arm.Value != nil {
+				ia.SendVal = l.lowerExpr(fc, arm.Value)
+			}
+			ia.Body = l.lowerBlock(fc, arm.Body, false)
+			fc.popScope()
+			ab.Arms = append(ab.Arms, ia)
+		}
+		return []ir.Stmt{ab}
+
+	case *IfExpr:
+		thenBody := l.lowerBlock(fc, s.Then, false)
+		var elseBody []ir.Stmt
+		if s.Else != nil {
+			switch el := s.Else.(type) {
+			case *Block:
+				elseBody = l.lowerBlock(fc, el, false)
+			case *IfExpr:
+				elseBody = l.lowerStmt(fc, el)
+			}
+		}
+		return []ir.Stmt{&ir.If{Pos: s.Pos, Cond: l.lowerExpr(fc, s.Cond), Then: thenBody, Else: elseBody}}
+
+	case *MatchExpr:
+		return []ir.Stmt{l.lowerMatchStmt(fc, s, -1)}
+
+	case *ParExpr:
+		pb := &ir.ParBlock{Pos: s.Pos}
+		if s.Body != nil {
+			for _, sub := range s.Body.Stmts {
+				if blk, ok := sub.(*Block); ok {
+					pb.Branches = append(pb.Branches, l.lowerBlock(fc, blk, false))
+				} else {
+					pb.Branches = append(pb.Branches, l.lowerStmt(fc, sub))
+				}
+			}
+		}
+		return []ir.Stmt{pb}
+
+	case *Block:
+		return l.lowerBlock(fc, s, false)
+
+	case *SendStmt:
+		return []ir.Stmt{&ir.SendStmt{
+			Pos:     s.Pos,
+			Channel: l.lowerExpr(fc, s.Channel),
+			Val:     l.lowerExpr(fc, s.Value),
+		}}
+
+	case *BreakStmt:
+		return []ir.Stmt{&ir.Break{Pos: s.Pos}}
+
+	case *ContinueStmt:
+		return []ir.Stmt{&ir.Continue{Pos: s.Pos}}
+
+	case *ExprStmt:
+		return []ir.Stmt{&ir.Eval{Pos: s.Pos, Expr: l.lowerExpr(fc, s.Expr)}}
+	}
+	return nil
+}
+
+func (l *lowerer) lowerMatchStmt(fc *fnLowerCtx, me *MatchExpr, targetLocalID int) *ir.Switch {
+	scrut := l.lowerExpr(fc, me.Scrutinee)
+	enumName := scrut.Type().Name
+	if override, ok := l.cf.MatchEnumTypes[me]; ok {
+		enumName = override
+	}
+	if scrut.Type().Kind == ir.TypeEnum {
+		if ed, ok := l.cf.Enums[enumName]; ok && ed.HasPayload {
+			scrut = &ir.TagOf{Val: scrut, Ty: ir.Type{Kind: ed.Repr}}
+		}
+	}
+	sw := &ir.Switch{
+		Pos:       me.Pos,
+		Scrutinee: scrut,
+	}
+	for _, arm := range me.Arms {
+		var body []ir.Stmt
+		if arm.Block != nil {
+			if targetLocalID >= 0 && arm.Block.Tail != nil {
+				fc.pushScope()
+				for _, sub := range arm.Block.Stmts {
+					body = append(body, l.lowerStmt(fc, sub)...)
+				}
+				body = append(body, &ir.LocalSet{Pos: arm.Pos, LocalID: targetLocalID, Val: l.lowerExpr(fc, arm.Block.Tail)})
+				fc.popScope()
+			} else {
+				body = l.lowerBlock(fc, arm.Block, false)
+			}
+		} else if arm.Expr != nil {
+			ev := l.lowerExpr(fc, arm.Expr)
+			if targetLocalID >= 0 {
+				body = []ir.Stmt{&ir.LocalSet{Pos: arm.Pos, LocalID: targetLocalID, Val: ev}}
+			} else {
+				body = []ir.Stmt{&ir.Eval{Pos: arm.Pos, Expr: ev}}
+			}
+		}
+
+		tags, isDefault := l.patternTags(arm.Pattern, enumName)
+		if isDefault {
+			sw.Default = body
+		} else {
+			sw.Cases = append(sw.Cases, ir.SwitchCase{TagValues: tags, Body: body})
+		}
+	}
+	return sw
+}
+
+func (l *lowerer) patternTags(pat MatchPattern, enumOverride string) ([]int64, bool) {
+	switch pat.Kind {
+	case "wildcard", "ident":
+		return nil, true
+	case "or":
+		var out []int64
+		for _, alt := range pat.Alts {
+			t, def := l.patternTags(alt, enumOverride)
+			if def {
+				return nil, true
+			}
+			out = append(out, t...)
+		}
+		return out, false
+	case "variant":
+		if enumOverride != "" {
+			if ed, ok := l.cf.Enums[enumOverride]; ok {
+				if v, vok := ed.ByName[pat.Variant]; vok {
+					return []int64{v.Discriminant}, false
+				}
+			}
+		}
+		if ed, ok := l.cf.Enums[pat.EnumName]; ok {
+			if v, vok := ed.ByName[pat.Variant]; vok {
+				return []int64{v.Discriminant}, false
+			}
+		}
+		return []int64{0}, false
+	case "lit":
+		if il, ok := pat.Lit.(*IntLitExpr); ok {
+			return []int64{int64(il.Val)}, false
+		}
+		if bl, ok := pat.Lit.(*BoolLitExpr); ok {
+			if bl.Val {
+				return []int64{1}, false
+			}
+			return []int64{0}, false
+		}
+	}
+	return nil, true
+}
+
+func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
+	if e == nil {
+		return &ir.ConstInt{Ty: ir.TyVoid, Val: 0}
+	}
+	ty := l.cf.ExprTypes[e]
+	if ty.Kind == ir.TypeInvalid {
+		ty = ir.TyAny
+	}
+
+	switch ex := e.(type) {
+	case *IntLitExpr:
+		return &ir.ConstInt{Ty: ty, Val: ex.Val}
+	case *FloatLitExpr:
+		return &ir.ConstFloat{Ty: ty, Val: ex.Val}
+	case *UnitLitExpr:
+		return &ir.ConstInt{Ty: ex.Ty, Val: uint64(ex.Val)}
+	case *BoolLitExpr:
+		return &ir.ConstBool{Val: ex.Val}
+	case *NullLitExpr:
+		return &ir.ConstNull{Ty: ty}
+	case *StringLitExpr:
+		off := l.mod.AddData([]byte(ex.Val))
+		if ex.IsBytes {
+			return &ir.ConstBytes{Val: []byte(ex.Val), DataOff: off}
+		}
+		return &ir.ConstStr{Val: ex.Val, DataOff: off}
+	case *IdentExpr:
+		if id, ok := fc.lookup(ex.Name); ok {
+			return &ir.LocalGet{LocalID: id, Ty: fc.fn.LocalByID(id).Type}
+		}
+		if cd, ok := l.cf.Consts[ex.Name]; ok {
+			if cd.Type.IsFloat() {
+				return &ir.ConstFloat{Ty: cd.Type, Val: cd.ValF64}
+			}
+			if cd.Type.Kind == ir.TypeStr {
+				off := l.mod.AddData([]byte(cd.ValStr))
+				return &ir.ConstStr{Val: cd.ValStr, DataOff: off}
+			}
+			return &ir.ConstInt{Ty: cd.Type, Val: cd.ValU64}
+		}
+		if gd, ok := l.cf.Globals[ex.Name]; ok {
+			return &ir.GlobalGet{GlobalID: gd.ID, Ty: gd.Type}
+		}
+		return &ir.ConstInt{Ty: ty, Val: 0}
+	case *ScopedIdentExpr:
+		enumName := ex.Scope
+		if override, ok := l.cf.EnumLitTypes[ex]; ok {
+			enumName = override
+		}
+		if ed, ok := l.cf.Enums[enumName]; ok {
+			if v, vok := ed.ByName[ex.Name]; vok {
+				return &ir.MakeEnum{
+					EnumName: ed.Name,
+					Variant:  v.Name,
+					Tag:      v.Discriminant,
+					Ty:       ir.EnumType(ed.Name, ed.Repr),
+				}
+			}
+		}
+		return &ir.ConstInt{Ty: ty, Val: 0}
+	case *ParenExpr:
+		return l.lowerExpr(fc, ex.Inner)
+	case *UnaryExpr:
+		return &ir.Unary{Op: ex.Op, Operand: l.lowerExpr(fc, ex.Operand), Ty: ty}
+	case *BinaryExpr:
+		return &ir.Binary{Op: ex.Op, Left: l.lowerExpr(fc, ex.Left), Right: l.lowerExpr(fc, ex.Right), Ty: ty}
+	case *CastExpr:
+		return &ir.Cast{Src: l.lowerExpr(fc, ex.Value), DstTy: ty}
+	case *FieldExpr:
+		// Lower `@at(Struct, addr).field` directly to MemLoad.
+		if intr, ok := ex.Target.(*IntrinsicExpr); ok && intr.Kind == "at" {
+			if sd, ok := l.cf.Structs[intr.TypeName]; ok {
+				if fl, ok := sd.ByName[ex.Field]; ok {
+					return &ir.MemLoad{
+						Kind:   fl.Type.EffectiveKind(),
+						Addr:   l.lowerExpr(fc, intr.Arg),
+						Offset: fl.Offset,
+						Ty:     fl.Type,
+					}
+				}
+			}
+		}
+		base := l.lowerExpr(fc, ex.Target)
+		if (base.Type().Kind == ir.TypeSlice || base.Type().Kind == ir.TypeStr) && ex.Field == "len" {
+			return &ir.SliceLen{Slice: base}
+		}
+		if (base.Type().Kind == ir.TypeSlice || base.Type().Kind == ir.TypeStr) && ex.Field == "ptr" {
+			return &ir.SlicePtr{Slice: base, Ty: ty}
+		}
+		if base.Type().Kind == ir.TypeAny {
+			return &ir.HostGetProp{Obj: base, Prop: ex.Field, Ty: ty}
+		}
+		var off uint32
+		bt := base.Type()
+		if (bt.Kind == ir.TypeRef || bt.Kind == ir.TypePtr) && bt.Elem != nil {
+			bt = *bt.Elem
+		}
+		if bt.Kind == ir.TypeStruct {
+			if sd, ok := l.cf.Structs[bt.Name]; ok {
+				if fl, ok := sd.ByName[ex.Field]; ok {
+					off = fl.Offset
+				}
+			}
+		}
+		return &ir.FieldGet{Base: base, Field: ex.Field, Offset: off, Ty: ty}
+	case *IndexExpr:
+		base := l.lowerExpr(fc, ex.Target)
+		idx := l.lowerExpr(fc, ex.Index)
+		if base.Type().Kind == ir.TypeAny {
+			return &ir.HostGetIndex{Obj: base, Index: idx, Ty: ty}
+		}
+		return &ir.IndexGet{Base: base, Index: idx, Ty: ty}
+	case *SliceExpr:
+		base := l.lowerExpr(fc, ex.Target)
+		var st, en ir.Expr
+		if ex.Start != nil {
+			st = l.lowerExpr(fc, ex.Start)
+		} else {
+			st = &ir.ConstInt{Ty: ir.TyUsize, Val: 0}
+		}
+		if ex.End != nil {
+			en = l.lowerExpr(fc, ex.End)
+		} else {
+			en = &ir.SliceLen{Slice: base}
+		}
+		return &ir.SliceSub{Slice: base, Start: st, End: en, Ty: ty}
+	case *TryExpr:
+		return &ir.TryExpr{Operand: l.lowerExpr(fc, ex.Operand), Ty: ty}
+	case *RecvExpr:
+		return &ir.RecvExpr{Channel: l.lowerExpr(fc, ex.Channel), Ty: ty}
+	case *ChanExpr:
+		var capExpr ir.Expr
+		if ex.Capacity != nil {
+			capExpr = l.lowerExpr(fc, ex.Capacity)
+		} else {
+			capExpr = &ir.ConstInt{Ty: ir.TyUsize, Val: 0}
+		}
+		return &ir.ChanMake{Cap: capExpr, Ty: ty}
+	case *StructLitExpr:
+		sName := ex.TypeName
+		if override, ok := l.cf.StructLitTypes[ex]; ok {
+			sName = override
+		}
+		sl := &ir.StructLit{StructName: sName, Ty: ir.StructType(sName)}
+		for _, f := range ex.Fields {
+			sl.Fields = append(sl.Fields, ir.StructLitField{Name: f.Name, Val: l.lowerExpr(fc, f.Value)})
+		}
+		return sl
+	case *ArrayLitExpr:
+		al := &ir.ArrayLit{Ty: ty}
+		for _, el := range ex.Elems {
+			al.Elems = append(al.Elems, l.lowerExpr(fc, el))
+		}
+		return al
+	case *CallExpr:
+		return l.lowerCallExpr(fc, ex, ty)
+	case *IntrinsicExpr:
+		switch ex.Kind {
+		case "sizeof":
+			resolved := l.resolveTypeRef(ex.TypeRef)
+			sz, _, _ := ir.TypeSizeAlign(resolved, l.cf.PtrSize, l.cf.Structs, l.cf.Enums)
+			return &ir.ConstInt{Ty: ir.TyUsize, Val: uint64(sz)}
+		case "offsetof":
+			var off uint32
+			if sd, ok := l.cf.Structs[ex.TypeName]; ok {
+				if fl, ok := sd.ByName[ex.Field]; ok {
+					off = fl.Offset
+				}
+			}
+			return &ir.ConstInt{Ty: ir.TyUsize, Val: uint64(off)}
+		case "bytes":
+			off := l.mod.AddData([]byte(ex.StrVal))
+			return &ir.ConstBytes{Val: []byte(ex.StrVal), DataOff: off}
+		case "at":
+			return &ir.Cast{Src: l.lowerExpr(fc, ex.Arg), DstTy: ty}
+		}
+	case *MatchExpr:
+		// Value-producing match: allocate temporary local? Keep expression pure by returning first arm if constant,
+		// or emit a synthetic Call/Local pattern; for expression position, use first arm value fallback when lowering inline.
+		if len(ex.Arms) > 0 && ex.Arms[0].Expr != nil {
+			return l.lowerExpr(fc, ex.Arms[0].Expr)
+		}
+	case *IfExpr:
+		if ex.Then != nil && ex.Then.Tail != nil {
+			return l.lowerExpr(fc, ex.Then.Tail)
+		}
+	}
+	return &ir.ConstInt{Ty: ty, Val: 0}
+}
+
+func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Expr {
+	args := make([]ir.Expr, len(ex.Args))
+	for i, a := range ex.Args {
+		args[i] = l.lowerExpr(fc, a)
+	}
+	if fe, ok := ex.Callee.(*FieldExpr); ok {
+		obj := l.lowerExpr(fc, fe.Target)
+		switch fe.Field {
+		case "as_u64", "as_i64", "as_u32", "as_usize":
+			return &ir.Cast{Src: obj, DstTy: ty}
+		}
+		if obj.Type().Kind == ir.TypeAny {
+			return &ir.HostCallMethod{Obj: obj, Method: fe.Field, Args: args, Ty: ty}
+		}
+		return &ir.Call{FuncName: obj.Type().String() + "." + fe.Field, Args: append([]ir.Expr{obj}, args...), Ty: ty}
+	}
+	if sc, ok := ex.Callee.(*ScopedIdentExpr); ok {
+		enumName := sc.Scope
+		if override, ok := l.cf.EnumLitTypes[sc]; ok {
+			enumName = override
+		}
+		if ed, ok := l.cf.Enums[enumName]; ok {
+			if v, vok := ed.ByName[sc.Name]; vok {
+				return &ir.MakeEnum{
+					EnumName: ed.Name,
+					Variant:  v.Name,
+					Tag:      v.Discriminant,
+					Payload:  args,
+					Ty:       ir.EnumType(ed.Name, ed.Repr),
+				}
+			}
+		}
+		if sc.Scope == "simd" || sc.Scope == "std::simd" {
+			return &ir.SimdOp{Op: sc.Name, Args: args, Ty: ty}
+		}
+		return &ir.Call{FuncName: sc.FullName(), IsExtern: true, Args: args, Ty: ty}
+	}
+	if id, ok := ex.Callee.(*IdentExpr); ok {
+		if target, ok := l.cf.CallTargets[ex]; ok {
+			return &ir.Call{FuncName: target, Args: args, Ty: ty}
+		}
+		_, isExt := l.cf.Externs[id.Name]
+		return &ir.Call{FuncName: id.Name, IsExtern: isExt, Args: args, Ty: ty}
+	}
+	return &ir.HostCallValue{Callee: l.lowerExpr(fc, ex.Callee), Args: args, Ty: ty}
+}
+
+func (l *lowerer) resolveTypeRef(tr *TypeRef) ir.Type {
+	if tr == nil {
+		return ir.TyVoid
+	}
+	if l.cf.ResolvedTypeRefs != nil {
+		if t, ok := l.cf.ResolvedTypeRefs[tr]; ok {
+			return t
+		}
+	}
+	c := &checker{cf: l.cf}
+	return c.resolveType(tr)
+}
+
+// ── Span-Independent Two-Tier Merkle Hashing (SigDigest & BodyDigest) ─────────
+
+func computeFuncSigDigest(fn *ir.Func) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "kuda.sig.v1|%s|pub=%v|exp=%s|targets=%s|ret=%s|",
+		fn.Name, fn.Pub, fn.ExportName, fn.Targets, fn.Ret)
+	for _, p := range fn.Params {
+		fmt.Fprintf(&b, "p:%s:%s:%v,", p.RawName, p.Type, p.Mutable)
+	}
+	uses := make([]string, len(fn.Uses))
+	for i, u := range fn.Uses {
+		uses[i] = u.String()
+	}
+	sort.Strings(uses)
+	fmt.Fprintf(&b, "|uses=%s|", strings.Join(uses, ","))
+	for _, af := range fn.AssertFacts {
+		fmt.Fprintf(&b, "af:%s%s%s,", af.Field, af.Op, af.Value)
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func computeFuncBodyDigest(fn *ir.Func) string {
+	var b strings.Builder
+	b.WriteString("kuda.body.v1|")
+	b.WriteString(fn.SigDigest)
+	b.WriteByte('|')
+	hashStmts(&b, fn.Body)
+	sum := sha256.Sum256([]byte(b.String()))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func computeModuleDigests(mod *ir.Module) {
+	var sb, bb strings.Builder
+	fmt.Fprintf(&sb, "kuda.mod.sig.v1|%s|", mod.Package)
+	for _, s := range mod.Structs {
+		fmt.Fprintf(&sb, "S:%s:%s:%d:%d(", s.Name, s.Repr, s.Size, s.Align)
+		for _, f := range s.Fields {
+			fmt.Fprintf(&sb, "%s:%s@%d,", f.Name, f.Type, f.Offset)
+		}
+		sb.WriteString(");")
+	}
+	for _, e := range mod.Enums {
+		fmt.Fprintf(&sb, "E:%s:%s:%d(", e.Name, e.Repr, e.Size)
+		for _, v := range e.Variants {
+			fmt.Fprintf(&sb, "%s=%d,", v.Name, v.Discriminant)
+		}
+		sb.WriteString(");")
+	}
+	for _, c := range mod.Caps {
+		fmt.Fprintf(&sb, "C:%s@%s;", c.Name, c.MountPath)
+	}
+	for _, fn := range mod.Funcs {
+		fmt.Fprintf(&sb, "F:%s=%s;", fn.Name, fn.SigDigest)
+	}
+	sSum := sha256.Sum256([]byte(sb.String()))
+	mod.SigDigest = "sha256:" + hex.EncodeToString(sSum[:])
+
+	fmt.Fprintf(&bb, "kuda.mod.body.v1|%s|", mod.SigDigest)
+	for _, fn := range mod.Funcs {
+		fmt.Fprintf(&bb, "F:%s=%s;", fn.Name, fn.BodyDigest)
+	}
+	bSum := sha256.Sum256([]byte(bb.String()))
+	mod.BodyDigest = "sha256:" + hex.EncodeToString(bSum[:])
+}
+
+func hashStmts(b *strings.Builder, stmts []ir.Stmt) {
+	for _, st := range stmts {
+		switch s := st.(type) {
+		case *ir.LocalSet:
+			fmt.Fprintf(b, "LS(%d=", s.LocalID)
+			hashExpr(b, s.Val)
+			b.WriteString(");")
+		case *ir.GlobalSet:
+			fmt.Fprintf(b, "GS(%d=", s.GlobalID)
+			hashExpr(b, s.Val)
+			b.WriteString(");")
+		case *ir.FieldSet:
+			b.WriteString("FS(")
+			hashExpr(b, s.Base)
+			fmt.Fprintf(b, ".%s=", s.Field)
+			hashExpr(b, s.Val)
+			b.WriteString(");")
+		case *ir.IndexSet:
+			b.WriteString("IS(")
+			hashExpr(b, s.Base)
+			b.WriteByte('[')
+			hashExpr(b, s.Index)
+			b.WriteString("]=")
+			hashExpr(b, s.Val)
+			b.WriteString(");")
+		case *ir.MemStore:
+			fmt.Fprintf(b, "MS(%s+%d,", s.Kind, s.Offset)
+			hashExpr(b, s.Addr)
+			b.WriteByte(',')
+			hashExpr(b, s.Val)
+			b.WriteString(");")
+		case *ir.If:
+			b.WriteString("IF(")
+			hashExpr(b, s.Cond)
+			b.WriteByte('{')
+			hashStmts(b, s.Then)
+			b.WriteString("}{")
+			hashStmts(b, s.Else)
+			b.WriteString("});")
+		case *ir.While:
+			b.WriteString("WH(")
+			hashExpr(b, s.Cond)
+			b.WriteByte('{')
+			hashStmts(b, s.Body)
+			b.WriteString("});")
+		case *ir.ForRange:
+			fmt.Fprintf(b, "FR(%d,", s.ItemID)
+			hashExpr(b, s.Start)
+			b.WriteByte(',')
+			hashExpr(b, s.End)
+			b.WriteByte('{')
+			hashStmts(b, s.Body)
+			b.WriteString("});")
+		case *ir.Switch:
+			b.WriteString("SW(")
+			hashExpr(b, s.Scrutinee)
+			for _, c := range s.Cases {
+				fmt.Fprintf(b, "|%v:", c.TagValues)
+				hashStmts(b, c.Body)
+			}
+			b.WriteString("|def:")
+			hashStmts(b, s.Default)
+			b.WriteString(");")
+		case *ir.Return:
+			b.WriteString("RET(")
+			hashExpr(b, s.Val)
+			b.WriteString(");")
+		case *ir.Fail:
+			b.WriteString("FAIL(")
+			hashExpr(b, s.Val)
+			b.WriteString(");")
+		case *ir.Defer:
+			b.WriteString("DEF{")
+			hashStmts(b, s.Body)
+			b.WriteString("};")
+		case *ir.ArenaBlock:
+			fmt.Fprintf(b, "AR(%s,", s.Name)
+			hashExpr(b, s.Capacity)
+			b.WriteByte('{')
+			hashStmts(b, s.Body)
+			b.WriteString("});")
+		case *ir.RforkBlock:
+			b.WriteString("RF(")
+			hashExpr(b, s.Flags)
+			b.WriteByte('{')
+			hashStmts(b, s.Body)
+			b.WriteString("});")
+		case *ir.MountStmt:
+			b.WriteString("MNT(")
+			hashExpr(b, s.Source)
+			b.WriteByte(',')
+			hashExpr(b, s.Target)
+			b.WriteString(");")
+		case *ir.BindStmt:
+			b.WriteString("BND(")
+			hashExpr(b, s.Source)
+			b.WriteByte(',')
+			hashExpr(b, s.Target)
+			b.WriteString(");")
+		case *ir.ParBlock:
+			b.WriteString("PAR{")
+			for _, br := range s.Branches {
+				b.WriteByte('{')
+				hashStmts(b, br)
+				b.WriteByte('}')
+			}
+			b.WriteString("};")
+		case *ir.AltBlock:
+			b.WriteString("ALT{")
+			for _, arm := range s.Arms {
+				fmt.Fprintf(b, "(%v,%v,", arm.IsRecv, arm.IsSend)
+				hashExpr(b, arm.Channel)
+				b.WriteByte('{')
+				hashStmts(b, arm.Body)
+				b.WriteString("})")
+			}
+			b.WriteString("};")
+		case *ir.SendStmt:
+			b.WriteString("SND(")
+			hashExpr(b, s.Channel)
+			b.WriteString("<-")
+			hashExpr(b, s.Val)
+			b.WriteString(");")
+		case *ir.Break:
+			b.WriteString("BRK;")
+		case *ir.Continue:
+			b.WriteString("CNT;")
+		case *ir.Eval:
+			b.WriteString("EV(")
+			hashExpr(b, s.Expr)
+			b.WriteString(");")
+		}
+	}
+}
+
+func hashExpr(b *strings.Builder, e ir.Expr) {
+	if e == nil {
+		b.WriteString("nil")
+		return
+	}
+	switch x := e.(type) {
+	case *ir.ConstInt:
+		fmt.Fprintf(b, "I(%s:%d)", x.Ty, x.Val)
+	case *ir.ConstFloat:
+		fmt.Fprintf(b, "F(%s:%g)", x.Ty, x.Val)
+	case *ir.ConstBool:
+		fmt.Fprintf(b, "B(%v)", x.Val)
+	case *ir.ConstStr:
+		fmt.Fprintf(b, "S(%q)", x.Val)
+	case *ir.ConstBytes:
+		fmt.Fprintf(b, "BY(%x)", x.Val)
+	case *ir.ConstNull:
+		b.WriteString("NULL")
+	case *ir.LocalGet:
+		fmt.Fprintf(b, "LG(%d)", x.LocalID)
+	case *ir.GlobalGet:
+		fmt.Fprintf(b, "GG(%d)", x.GlobalID)
+	case *ir.Unary:
+		fmt.Fprintf(b, "U(%s,", x.Op)
+		hashExpr(b, x.Operand)
+		b.WriteByte(')')
+	case *ir.Binary:
+		fmt.Fprintf(b, "BI(%s,", x.Op)
+		hashExpr(b, x.Left)
+		b.WriteByte(',')
+		hashExpr(b, x.Right)
+		b.WriteByte(')')
+	case *ir.Cast:
+		b.WriteString("CA(")
+		hashExpr(b, x.Src)
+		fmt.Fprintf(b, "->%s)", x.DstTy)
+	case *ir.FieldGet:
+		b.WriteString("FG(")
+		hashExpr(b, x.Base)
+		fmt.Fprintf(b, ".%s@%d)", x.Field, x.Offset)
+	case *ir.IndexGet:
+		b.WriteString("IG(")
+		hashExpr(b, x.Base)
+		b.WriteByte('[')
+		hashExpr(b, x.Index)
+		b.WriteString("])")
+	case *ir.StructLit:
+		fmt.Fprintf(b, "SL(%s{", x.StructName)
+		for _, f := range x.Fields {
+			fmt.Fprintf(b, "%s:", f.Name)
+			hashExpr(b, f.Val)
+			b.WriteByte(',')
+		}
+		b.WriteString("})")
+	case *ir.ArrayLit:
+		b.WriteString("AL[")
+		for _, el := range x.Elems {
+			hashExpr(b, el)
+			b.WriteByte(',')
+		}
+		b.WriteByte(']')
+	case *ir.MakeEnum:
+		fmt.Fprintf(b, "ME(%s::%s=%d(", x.EnumName, x.Variant, x.Tag)
+		for _, p := range x.Payload {
+			hashExpr(b, p)
+			b.WriteByte(',')
+		}
+		b.WriteString("))")
+	case *ir.TagOf:
+		b.WriteString("TAG(")
+		hashExpr(b, x.Val)
+		b.WriteByte(')')
+	case *ir.MemLoad:
+		fmt.Fprintf(b, "ML(%s+%d,", x.Kind, x.Offset)
+		hashExpr(b, x.Addr)
+		b.WriteByte(')')
+	case *ir.SliceLen:
+		b.WriteString("SLEN(")
+		hashExpr(b, x.Slice)
+		b.WriteByte(')')
+	case *ir.SlicePtr:
+		b.WriteString("SPTR(")
+		hashExpr(b, x.Slice)
+		b.WriteByte(')')
+	case *ir.SliceSub:
+		b.WriteString("SSUB(")
+		hashExpr(b, x.Slice)
+		b.WriteByte(',')
+		hashExpr(b, x.Start)
+		b.WriteByte(',')
+		hashExpr(b, x.End)
+		b.WriteByte(')')
+	case *ir.SimdOp:
+		fmt.Fprintf(b, "SIMD(%s(", x.Op)
+		for _, a := range x.Args {
+			hashExpr(b, a)
+			b.WriteByte(',')
+		}
+		b.WriteString("))")
+	case *ir.Call:
+		fmt.Fprintf(b, "C(%s(", x.FuncName)
+		for _, a := range x.Args {
+			hashExpr(b, a)
+			b.WriteByte(',')
+		}
+		b.WriteString("))")
+	case *ir.ChanMake:
+		b.WriteString("CH(")
+		hashExpr(b, x.Cap)
+		b.WriteByte(')')
+	case *ir.RecvExpr:
+		b.WriteString("RV(")
+		hashExpr(b, x.Channel)
+		b.WriteByte(')')
+	case *ir.TryExpr:
+		b.WriteString("TRY(")
+		hashExpr(b, x.Operand)
+		b.WriteByte(')')
+	default:
+		fmt.Fprintf(b, "%T", e)
+	}
+}

@@ -1,0 +1,323 @@
+package check_test
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/odvcencio/gotreesitter/overlay"
+	"github.com/odvcencio/kuda/check"
+	"github.com/odvcencio/kuda/grammar"
+)
+
+func TestMerkleIncrementalCheckAndParallelAgents250Files(t *testing.T) {
+	lang, err := grammar.Language()
+	if err != nil {
+		t.Fatalf("grammar.Language: %v", err)
+	}
+	proj := check.GenerateSyntheticWorkspace(250)
+	if proj.TotalLines < 48000 {
+		t.Fatalf("expected ~50k lines, got %d", proj.TotalLines)
+	}
+	root, err := check.PopulateOverlay(lang, proj)
+	if err != nil {
+		t.Fatalf("PopulateOverlay: %v", err)
+	}
+	defer root.Close()
+
+	idx, coldRes, err := check.BuildWorkspaceIndex(lang, root)
+	if err != nil {
+		t.Fatalf("BuildWorkspaceIndex: %v", err)
+	}
+	if len(coldRes.Diagnostics) != 0 {
+		t.Fatalf("expected 0 cold diagnostics, got %d (first: %+v)", len(coldRes.Diagnostics), coldRes.Diagnostics[0])
+	}
+	if idx.TotalTests != 1000 {
+		t.Fatalf("expected 1000 tests, got %d", idx.TotalTests)
+	}
+
+	// 1. Body-only 1-line edit inside overlay.Fork():
+	targetFile := "pkg_12/unit_02.kd"
+	orig := proj.Files[targetFile]
+	oldPat := []byte("weight: delta + 5, flags: 1")
+	newPat := []byte("weight: delta + 99, flags: 1")
+	if !bytes.Contains(orig, oldPat) {
+		t.Fatalf("missing target pattern in %s", targetFile)
+	}
+	bodyEdited := bytes.Replace(orig, oldPat, newPat, 1)
+
+	fk1, err := root.Fork()
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	defer fk1.Close()
+	_ = fk1.Put(targetFile, overlay.Document{Language: lang, Source: bodyEdited})
+
+	resBody, err := idx.CheckFork(fk1)
+	if err != nil {
+		t.Fatalf("CheckFork body: %v", err)
+	}
+	if len(resBody.Diagnostics) != 0 {
+		t.Fatalf("unexpected diagnostics on valid body edit: %+v", resBody.Diagnostics)
+	}
+	if resBody.Stats.SigChangedDecls != 0 || resBody.Stats.BodyOnlyDecls != 1 || resBody.Stats.DeclsRechecked != 1 {
+		t.Fatalf("expected sigChanged=0 bodyOnly=1 rechecked=1, got %+v", resBody.Stats)
+	}
+	if resBody.Stats.SkippedTestsPct < 99.0 {
+		t.Fatalf("expected >99%% unaffected tests skipped, got %.2f%%", resBody.Stats.SkippedTestsPct)
+	}
+
+	// 2. Signature-changing 1-line edit (i32 -> i64 on cross-package fn0):
+	sigOld := []byte("pub fn compute_02_fn0(seed: i32, delta: i32) -> i32")
+	sigNew := []byte("pub fn compute_02_fn0(seed: i32, delta: i64) -> i32")
+	sigEdited := bytes.Replace(orig, sigOld, sigNew, 1)
+
+	fk2, err := root.Fork()
+	if err != nil {
+		t.Fatalf("Fork2: %v", err)
+	}
+	defer fk2.Close()
+	_ = fk2.Put(targetFile, overlay.Document{Language: lang, Source: sigEdited})
+
+	resSig, err := idx.CheckFork(fk2)
+	if err != nil {
+		t.Fatalf("CheckFork sig: %v", err)
+	}
+	if resSig.Stats.SigChangedDecls != 1 || resSig.Stats.DeclsRechecked != 7 {
+		t.Fatalf("expected sigChanged=1 and 7 direct callers+self rechecked, got %+v", resSig.Stats)
+	}
+	if len(resSig.Diagnostics) == 0 {
+		t.Fatal("expected KD2004 caller diagnostics after i32->i64 signature change")
+	}
+
+	// 3. Plan 9 capability escalation edit (`uses /gpu:rw` -> `uses /gpu:rw, /secrets:ro`):
+	capOld := []byte("pub fn compute_02_fn0(seed: i32, delta: i32) -> i32 uses /gpu:rw")
+	capNew := []byte("pub fn compute_02_fn0(seed: i32, delta: i32) -> i32 uses /gpu:rw, /secrets:ro")
+	capEdited := bytes.Replace(orig, capOld, capNew, 1)
+
+	fk3, err := root.Fork()
+	if err != nil {
+		t.Fatalf("Fork3: %v", err)
+	}
+	defer fk3.Close()
+	_ = fk3.Put(targetFile, overlay.Document{Language: lang, Source: capEdited})
+
+	resCap, err := idx.CheckFork(fk3)
+	if err != nil {
+		t.Fatalf("CheckFork cap: %v", err)
+	}
+	hasCapErr := false
+	for _, d := range resCap.Diagnostics {
+		if d.Diag.Code == "KD4201" && strings.Contains(d.Diag.Message, "/secrets:ro") {
+			hasCapErr = true
+			break
+		}
+	}
+	if !hasCapErr {
+		t.Fatalf("expected KD4201 Plan 9 capability violation in callers lacking /secrets:ro, got %+v", resCap.Diagnostics)
+	}
+
+	// 4. InspectAt on private helper fn9 (verifies inferred `-> i32` and inferred `uses /gpu:rw` from fn0!):
+	lines := strings.Split(string(orig), "\n")
+	fn9Line := 1
+	for i, ln := range lines {
+		if strings.Contains(ln, "fn compute_02_fn9(") {
+			fn9Line = i + 2
+			break
+		}
+	}
+	info, err := idx.InspectAt(targetFile, fn9Line, nil)
+	if err != nil {
+		t.Fatalf("InspectAt: %v", err)
+	}
+	if !strings.Contains(info.InferredSignature, "-> i32") || !strings.Contains(info.InferredSignature, "/gpu:rw") {
+		t.Fatalf("expected inferred `-> i32` and inferred `uses /gpu:rw` on private fn9, got %q", info.InferredSignature)
+	}
+
+	// 5. Parallel 8-agent speculative overlay.Fork() race test.
+	var wg sync.WaitGroup
+	for a := 0; a < 8; a++ {
+		wg.Add(1)
+		go func(agent int) {
+			defer wg.Done()
+			f := proj.FileOrder[agent*30]
+			edited := bytes.Replace(proj.Files[f], []byte("weight: delta + 1, flags: 1"), []byte("weight: delta + 777, flags: 1"), 1)
+			fk, err := root.Fork()
+			if err != nil {
+				t.Errorf("agent %d fork: %v", agent, err)
+				return
+			}
+			defer fk.Close()
+			_ = fk.Put(f, overlay.Document{Language: lang, Source: edited})
+			r, err := idx.CheckFork(fk)
+			if err != nil || len(r.Diagnostics) != 0 || r.Stats.DeclsRechecked != 1 {
+				t.Errorf("agent %d failed: err=%v diags=%d stats=%+v", agent, err, len(r.Diagnostics), r.Stats)
+			}
+		}(a)
+	}
+	wg.Wait()
+}
+
+func TestCheckPathAndWireSizeVerification(t *testing.T) {
+	dir := t.TempDir()
+	lcSrc := `pkg demo
+
+@wire(size = 8, align = 4)
+pub struct Header {
+    pub magic: u32le,
+    pub len: u32le,
+}
+
+fn helper(h: Header) {
+    return h.magic + h.len;
+}
+
+pub fn validate(h: Header) -> u32le uses /fs:ro {
+    return helper(h);
+}
+
+test "header_sum" uses /fs:ro {
+    let h: Header = Header.{ magic: 10, len: 20 };
+    let v: u32le = validate(h);
+}
+`
+	fPath := filepath.Join(dir, "header.kd")
+	if err := os.WriteFile(fPath, []byte(lcSrc), 0o644); err != nil {
+		t.Fatalf("write temp .kd: %v", err)
+	}
+	idx, res, err := check.CheckPath(dir)
+	if err != nil {
+		t.Fatalf("CheckPath: %v", err)
+	}
+	defer idx.Layer.Close()
+	if len(res.Diagnostics) != 0 {
+		t.Fatalf("expected 0 diagnostics, got %+v", res.Diagnostics)
+	}
+	info, err := idx.InspectAt("header.kd", 10, nil)
+	if err != nil {
+		t.Fatalf("InspectAt: %v", err)
+	}
+	if !strings.Contains(info.InferredSignature, "-> u32le") || len(info.AffectedTests) != 1 {
+		t.Fatalf("unexpected InspectAt on helper: %+v", info)
+	}
+}
+
+func TestExamplesAndBenchScene3DCheckWithZeroDiagnostics(t *testing.T) {
+	for _, rel := range []string{"../examples", "../stdlib", "../bench/scene3d/scene3d.kd"} {
+		if _, err := os.Stat(rel); err != nil {
+			continue
+		}
+		idx, res, err := check.CheckPath(rel)
+		if err != nil {
+			t.Fatalf("CheckPath(%s): %v", rel, err)
+		}
+		idx.Layer.Close()
+		if len(res.Diagnostics) != 0 {
+			t.Fatalf("CheckPath(%s) emitted %d diagnostics; first:\n%s", rel, len(res.Diagnostics), res.Diagnostics[0].Rendered)
+		}
+	}
+}
+
+func TestGenericsDeriveStdlibAndSliceCoercion(t *testing.T) {
+	lang, err := grammar.Language()
+	if err != nil {
+		t.Fatalf("grammar.Language: %v", err)
+	}
+	src := []byte(`pkg phase5_test
+
+import std::core
+import std::decimal
+
+@derive(Eq, Debug)
+pub struct Holder<T> {
+    pub value: T,
+}
+
+type I64Holder = Holder<i64>;
+
+@wire(size = 8, align = 4)
+@derive(Eq, Debug, Wire, Json)
+pub struct Sample {
+    pub a: u32le,
+    pub b: i32le,
+}
+
+pub fn pick_max<T>(a: T, b: T) -> T {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+pub fn unbox<T>(h: Holder<T>) -> T {
+    return h.value;
+}
+
+pub fn verify_all() -> i32 {
+    let hi: i64 = pick_max(21i64, 42i64);
+    let clamped: i64 = core::clamp_i64(hi, 0, 100);
+    let h1: Holder<i64> = Holder.{ value: clamped };
+    let h2: I64Holder = Holder.{ value: 42i64 };
+    let same: bool = Holder__i64_eq(h1, h2);
+    let inner: i64 = unbox(h1);
+
+    let d: decimal::Dec64 = decimal::dec64_from_cents(inner);
+    let s: Sample = Sample.{ a: 1, b: 2 };
+    let wsz: usize = SAMPLE_WIRE_SIZE;
+    let ok_wire: bool = Sample_wire_size() == 8 && Sample_eq(s, s) && wsz == 8 && !decimal::dec64_is_negative(d);
+
+    arena scratch(128B) {
+        let buf: []mut u8 = scratch.alloc_zeroed(64);
+        let n: usize = Sample_to_json(s, buf);
+        let ro: []u8 = buf[0..n];
+        if same && ok_wire && ro.len == n {
+            return 0;
+        }
+    }
+    return 1;
+}
+`)
+	root := overlay.New()
+	defer root.Close()
+	if err := root.Put("main.kd", overlay.Document{Language: lang, Source: src}); err != nil {
+		t.Fatalf("root.Put: %v", err)
+	}
+	idx, res, err := check.BuildWorkspaceIndex(lang, root)
+	if err != nil {
+		t.Fatalf("BuildWorkspaceIndex: %v", err)
+	}
+	if len(res.Diagnostics) != 0 {
+		t.Fatalf("expected 0 diagnostics, got %d:\n%s", len(res.Diagnostics), res.Diagnostics[0].Rendered)
+	}
+	info, err := idx.InspectAt("main.kd", 22, nil)
+	if err != nil {
+		t.Fatalf("InspectAt generic fn: %v", err)
+	}
+	if !strings.Contains(info.InferredSignature, "pub fn pick_max<T>(a: T, b: T) -> T") {
+		t.Fatalf("expected generic signature in InspectAt, got %q", info.InferredSignature)
+	}
+
+	// Verify incremental CheckFork on a file importing std::core & std::decimal also produces 0 diagnostics.
+	fk, err := root.Fork()
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	defer fk.Close()
+	edited := bytes.Replace(src, []byte("core::clamp_i64(hi, 0, 100)"), []byte("core::clamp_i64(hi, 1, 99)"), 1)
+	if err := fk.Put("main.kd", overlay.Document{Language: lang, Source: edited}); err != nil {
+		t.Fatalf("fk.Put: %v", err)
+	}
+	forkRes, err := idx.CheckFork(fk)
+	if err != nil {
+		t.Fatalf("CheckFork: %v", err)
+	}
+	if len(forkRes.Diagnostics) != 0 {
+		t.Fatalf("expected 0 CheckFork diagnostics, got %d:\n%s", len(forkRes.Diagnostics), forkRes.Diagnostics[0].Rendered)
+	}
+	if forkRes.Stats.BodyOnlyDecls != 1 || forkRes.Stats.SigChangedDecls != 0 {
+		t.Fatalf("expected body-only incremental edit, got %+v", forkRes.Stats)
+	}
+}

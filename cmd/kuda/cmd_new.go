@@ -1,0 +1,299 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/odvcencio/kuda/pkg"
+)
+
+func cmdNew(args []string) error {
+	fs := flag.NewFlagSet("new", flag.ContinueOnError)
+	tmpl := fs.String("template", "cli", "project template: cli, cell, web, sci, scene3d")
+	force := fs.Bool("force", false, "overwrite existing scaffold files")
+	pos, _, err := parseInterspersedMulti(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		return fmt.Errorf("usage: kuda new <name> [--template=cli|cell|web|sci|scene3d]")
+	}
+	name := pos[0]
+	dir := name
+	pkgName := filepath.Base(filepath.Clean(name))
+	return scaffoldProject(dir, pkgName, *tmpl, *force)
+}
+
+func cmdInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	tmpl := fs.String("template", "cli", "project template: cli, cell, web, sci, scene3d")
+	name := fs.String("name", "", "package name (defaults to directory name)")
+	force := fs.Bool("force", false, "overwrite existing scaffold files")
+	pos, _, err := parseInterspersedMulti(fs, args)
+	if err != nil {
+		return err
+	}
+	dir := "."
+	if len(pos) > 0 {
+		dir = pos[0]
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	pkgName := strings.TrimSpace(*name)
+	if pkgName == "" {
+		pkgName = filepath.Base(absDir)
+	}
+	return scaffoldProject(dir, pkgName, *tmpl, *force)
+}
+
+func sanitizeTemplatePkg(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_':
+			b.WriteByte(c)
+		case c == '-' || c == ' ':
+			b.WriteByte('_')
+		}
+	}
+	out := b.String()
+	if out == "" {
+		return "app"
+	}
+	if out[0] >= '0' && out[0] <= '9' {
+		out = "p_" + out
+	}
+	return out
+}
+
+func scaffoldProject(dir, rawName, tmpl string, force bool) error {
+	pkgName := sanitizeTemplatePkg(rawName)
+	tmpl = strings.ToLower(strings.TrimSpace(tmpl))
+
+	manifest := &pkg.Manifest{
+		Package: pkg.PackageMeta{
+			Name:    pkgName,
+			Version: "0.1.0",
+			Edition: "2026",
+		},
+		Dependencies: map[string]pkg.Dependency{},
+	}
+
+	var mainSrc string
+	switch tmpl {
+	case "cli":
+		manifest.Targets = []string{"c23"}
+		mainSrc = fmt.Sprintf(`// %s — Kuda CLI project
+pkg %s
+
+import std::core
+
+pub fn compute_answer(x: i64) -> i64 {
+    return core::clamp_i64(x, 0, 100);
+}
+
+pub fn main() -> i32 {
+    let ans: i64 = compute_answer(42);
+    println(ans);
+    if ans == 42 {
+        return 0;
+    }
+    return 1;
+}
+`, pkgName, pkgName)
+
+	case "cell":
+		manifest.Capabilities = []string{"/fs/workspace:ro", "/clock:ro"}
+		manifest.Targets = []string{"c23"}
+		mainSrc = fmt.Sprintf(`// %s — zero-alloc Tier-1 cells sandbox project
+pkg %s
+
+@wire(size = 24, align = 4)
+@derive(Eq, Wire)
+pub struct PacketHeader {
+    pub magic: u32le = 0x4b554441,
+    pub version: u16le = 1,
+    pub opcode: u16le,
+    pub seq: u32le,
+    pub payload_size: u32le,
+    pub status: i32le,
+    pub flags: u32le,
+}
+
+@assert_fact(allocates == none)
+pub fn main() -> i32 uses /fs/workspace:ro, /clock:ro {
+    let hdr: PacketHeader = PacketHeader.{
+        opcode: 1,
+        seq: 1,
+        payload_size: 0,
+        status: 0,
+        flags: 0,
+    };
+    let budget: Bytes = 64KiB;
+    arena scratch(4KiB) {
+        let buf = scratch.alloc_zeroed(32);
+        assert(buf.len == 32);
+    }
+    println("CELL_OK");
+    if hdr.magic == 0x4b554441 && budget.as_u64() == 65536 && @sizeof(PacketHeader) == 24 {
+        return 0;
+    }
+    return 1;
+}
+`, pkgName, pkgName)
+
+	case "web":
+		manifest.Capabilities = []string{"/dom/island:rw", "/nav:ctl"}
+		manifest.Targets = []string{"wasm32", "js"}
+		mainSrc = fmt.Sprintf(`// %s — zero-node_modules std/web dual-target WASM32 + micro-ES2022 project
+pkg %s
+
+var count: i32 = 0;
+
+@wire(size = 24, align = 4)
+@derive(Eq, Wire)
+pub struct GsxmHeader {
+    pub magic: u32le = 0x4d585347,
+    pub version: u16le = 1,
+    pub opcode: u16le,
+    pub request_id: u32le,
+    pub payload_size: u32le,
+    pub status: i32le,
+    pub flags: u32le,
+}
+
+@target(wasm32)
+@assert_fact(allocates == none)
+pub fn step(req_id: u32, delta: i32) -> !i32 uses /dom/island:rw, /nav:ctl {
+    count = count + delta;
+    let fd: Fid = plan9::open("/dom/island/app/patches", 2)?;
+    arena frame(1KiB) {
+        let hdr = GsxmHeader.{
+            opcode: 3,
+            request_id: req_id,
+            payload_size: 0,
+            status: count,
+            flags: 5,
+        };
+        plan9::write(fd, hdr.as_bytes());
+    }
+    defer plan9::clunk(fd);
+    return count;
+}
+
+@target(js)
+pub fn route(slug: str) -> str {
+    return "/" + slug;
+}
+`, pkgName, pkgName)
+
+	case "sci":
+		manifest.Targets = []string{"c23", "gopkg"}
+		mainSrc = fmt.Sprintf(`// %s — zero-GC scientific computing project
+pkg %s
+
+@assert_fact(allocates == none)
+pub fn dot_f64(a: []f64, b: []f64) -> f64 {
+    let mut n = a.len;
+    if b.len < n {
+        n = b.len;
+    }
+    let mut acc: f64 = 0.0f64;
+    for i in 0..n {
+        acc = acc + a[i] * b[i];
+    }
+    return acc;
+}
+
+pub fn main() -> i32 {
+    let a: [4]f64 = [1.0f64, 2.0f64, 3.0f64, 4.0f64];
+    let b: [4]f64 = [2.0f64, 0.5f64, 1.0f64, 3.0f64];
+    let mut acc: f64 = 0.0f64;
+    for i in 0..4 {
+        acc = acc + a[i] * b[i];
+    }
+    println(acc);
+    if acc > 17.9f64 && acc < 18.1f64 {
+        return 0;
+    }
+    return 1;
+}
+`, pkgName, pkgName)
+
+	case "scene3d":
+		manifest.Capabilities = []string{"/gpu:rw"}
+		manifest.Targets = []string{"c23", "wasm32"}
+		mainSrc = fmt.Sprintf(`// %s — standalone 3D GPU/SIMD scene project
+pkg %s
+
+@wire(size = 32, align = 16)
+@derive(Eq, Wire)
+pub struct BVHNode {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub min_z: f32,
+    pub left_or_first: u32le,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub max_z: f32,
+    pub right_or_count: u32le,
+}
+
+@target(c23, wasm32)
+@assert_fact(allocates == none)
+pub fn frustum_extent(scale: f32, bias: f32) -> u32 {
+    let v: vec4f = simd::fma(simd::splat(scale), simd::splat(2.0f32), simd::splat(bias));
+    return v.x as u32;
+}
+
+pub fn main() -> i32 {
+    let e: u32 = frustum_extent(3.0f32, 1.0f32);
+    println(e);
+    if e == 7 && @sizeof(BVHNode) == 32 {
+        return 0;
+    }
+    return 1;
+}
+`, pkgName, pkgName)
+
+	default:
+		return fmt.Errorf("unknown --template=%q (expected cli, cell, web, sci, or scene3d)", tmpl)
+	}
+
+	manifestPath := filepath.Join(dir, pkg.DefaultManifestFile)
+	srcDir := filepath.Join(dir, "src")
+	mainPath := filepath.Join(srcDir, "main.kd")
+	gitignorePath := filepath.Join(dir, ".gitignore")
+
+	if !force {
+		for _, p := range []string{manifestPath, mainPath} {
+			if _, err := os.Stat(p); err == nil {
+				return fmt.Errorf("%s already exists (pass --force to overwrite)", p)
+			}
+		}
+	}
+
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(manifestPath, manifest.Format(), 0o644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(mainPath, []byte(mainSrc), 0o644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(gitignorePath, []byte(".kuda/\ndist/\n"), 0o644); err != nil {
+		return err
+	}
+
+	fmt.Printf("created Kuda project %q (template=%s) at %s\n", pkgName, tmpl, dir)
+	fmt.Printf("  %s\n  %s\n  %s\n", manifestPath, mainPath, gitignorePath)
+	return nil
+}

@@ -1,0 +1,127 @@
+# Web-Native `std/web` & Unified GPU/SIMD `std/gfx3d` Architecture
+
+Kuda (`δ&` — *Delta Andromedae*) replaces the separate GoSX web framework, TinyGo WASM shim, 341.7k-LOC TypeScript browser runtime, **Selena** raster shader compiler, **Elio** compute shader compiler, and **Eos** ML inference kernels with **one unified language and standard library**:
+
+- **`std/web`** absorbs GoSX directly into Kuda's standard library: server-first zero-JS HTML/DOM SSR, fine-grained reactive `Signal[T]` / `@island` modules compiling to freestanding `wasm32` + `< 1.5 KiB` Plan 9 `/nav` & `/dom` `Fid` bridges, progressive CSRF-checked Server Actions, and agent-native `/webmcp.json`.
+- **`std/gfx3d`** *(low-level HAL)* unifies **Selena** (raster materials), **Elio** (per-frame compute & WebGL2 gather lowering), and **Eos**-style ML/scientific tensors (`std/sci`) into **one Kuda IR over Plan 9 `/gpu`**: zero-GC `simd128`/AVX2 math & 3-stage frame kernels, author-once WGSL / GLSL ES 3.00 & 450 / MSL shaders, Elio's 6-rule WebGL2 Gather lowering, Selena's reserved-keyword & `std140`/`std430`/Metal layout gates, multi-pass `FrameGraph` resource aliasing, and deterministic `MockGPU` verification.
+- **`scene3d`** *(standalone package, `github.com/odvcencio/kuda/scene3d`, **zero `std/web` dependency**)* builds a retained 3D scene engine directly on `std/gfx3d` for **both Native GPU and Browser** from one `scene3d.Scene`:
+  - **Native GPU (`CGO_ENABLED=0`, zero WebView / zero JS engine)**: live **Vulkan 1.3** backend (`libvulkan.so.1`, GLSL 450 -> SPIR-V via `glslangValidator -V` + `spirv-val`, `VkGraphicsPipeline`, `std140` `UniformSlab` + `MaterialPBR`, offscreen `RenderToRGBA` / PPM readback, and `SurfaceHandle` contract for `Wayland`/`X11`/`Win32`/`CAMetalLayer`) + **Apple Metal** backend (`MSL` + UMA `storageModeShared`, `GOOS=darwin GOARCH=arm64`).
+  - **Browser**: exact same `scene3d.Scene` lowered through freestanding `wasm32+simd128` + Plan 9 `/gpu` binary command streams (`WGSL` WebGPU, `GLSL 300 es` + Elio Gather WebGL2).
+
+---
+
+## 1. The M31 Grand Unification & Crisp 3-Package Separation
+
+| Package / Legacy Stack | Role & Dependency Boundary | Wire / Target Lowerings |
+|---|---|---|
+| **`std/web`** *(absorbs GoSX SSR, `client/runtime/host/`, `client/vm/`, TinyGo)* | Web-native SSR, XSS escaping, `Signal`/`@island`, Server Actions, `/webmcp.json` *(optionally hosts a `scene3d` canvas)* | Zero-JS HTML SSR + `emit/wasm32` + `emit/js` (`< 1.5 KiB` `/nav` & `/dom` `Fid` slab) |
+| **`scene3d`** *(standalone, **0 `std/web` imports**)* | Retained 3D scene graph (`Scene`, `Camera`, `Light`, `Material`, `Mesh`, `Renderer`, `RenderToRGBA`, `SurfaceHandle`) | **Native Vulkan 1.3 (SPIR-V) & Metal (MSL), `CGO_ENABLED=0`, zero WebView** + Browser WebGPU / WebGL2 (`wasm32+simd128`) |
+| **`std/gfx3d`** *(absorbs Selena + Elio + `scene3d` kernels)* | Low-level GPU/SIMD HAL: `@wire` `std140`/`std430`, WGSL/GLSL/MSL, 6-rule Gather, `FrameGraph`, `/gpu` stream, `MockGPU` | `wasm32+simd128` + `ftlc -O3` AVX2 + `--target=gopkg` Plan 9 `.s` (`0.00e+00` parity) |
+| **`std/sci`** *(absorbs Eos ML + Fortran math)* | `ViewND` (0/1-based Row/Col-Major), `SGEMM`/`DGEMM`, `Q8_0`, FFT, Cholesky, `Dual`/Arena Autodiff | `ftlc -O3` AVX2 FMA + `CGO_ENABLED=0` Plan 9 `.s` + `wasm32+simd128` |
+
+---
+
+## 2. `std/web` — GoSX Absorbed Into Kuda's Standard Library
+
+### 2.1 Zero-JS Server-First Components & Streaming SSR
+- Typed constructors (`El`, `Text`, `Frag`, `Slot`, `Link` with `Prefetch="hover"` & `ViewTransition`, `Form` with progressive action URLs, `Canvas3D`, and `IslandMount` with typed props + SHA-256 asset digests).
+- Streaming `RenderHTML` applies context-aware XSS escaping across text nodes, attribute values, and URL schemes (rejecting `javascript:` and `data:text/html`), paired with typed CSS custom-property token sheets (`--kd-*`).
+- Pure static pages emit **zero bytes of JavaScript**.
+
+### 2.2 Reactive `Signal[T]`, `@island` Bundles & Plan 9 `/nav` + `/dom` Bridge
+- Fine-grained `Signal[T]`, `Computed[T]`, and `Effect` graphs batch updates deterministically into GoSX-compatible **24-byte little-endian `GSXM` (`0x4d585347`, `MailboxVersion = 1`, `ABIVersion = 5`)** binary DOM patch frames (`SET_TEXT`, `SET_ATTR`, `REMOVE_ATTR`, `INSERT_NODE`, `REMOVE_NODE`, `ADD_LISTENER`).
+- `BuildAppBundle` compiles a `.kd` island through `frontend.Compile` + `emit/wasm32` + `emit/js` into a zero-`node_modules`, zero-TinyGo `WebBundle`:
+  - **`nav_loader.min.js`**: **`1,417 B` raw / `796 B` `.gz`** (`< 1.5 KiB` raw, `< 800 B` gzipped — intercepting `<a data-gosx-link>`, hover prefetch, `<form data-gosx-action>`, `data-gosx-view-transition`, and `popstate`).
+  - **`host_cap_bridge.min.js`**: Dead-capability-pruned ES2022 `u32` `Fid` handle slab (`open`, `read`, `write`, `ctl`, `clunk`) over one `TextDecoder` and zero-copy linear-memory `DataView` / `ArrayBuffer` slices.
+  - **`app.wasm`**: Freestanding `wasm32` (`+ simd128`), importing only referenced `p9.*` verbs (`0` WASI, `0` libc, `0` `wasm_exec.js`).
+
+### 2.3 Plan 9 `/http`, `/dom`, `/nav` Router, Server Actions & WebMCP
+- Typed `GET`/`POST` routing with path parameters, Server-Sent Events (SSE), CSRF-verified progressive Server Actions, and an auto-generated **`/webmcp.json` manifest + JSON-RPC dispatcher** for autonomous browser agents.
+- Hermetic in-memory `MockHTTP` and `MockDOM` Plan 9 mounts allow full SSR, action, WebMCP, and island tests with zero sockets or headless browsers.
+
+```kuda
+pkg demo::web3d;
+
+@wire(size=24, align=4)
+@derive(Eq, Wire)
+pub struct GsxmHeader {
+    pub magic:        u32le = 0x4d58_5347,
+    pub version:      u16le = 1,
+    pub opcode:       u16le,
+    pub request_id:   u32le,
+    pub payload_size: u32le,
+    pub status:       i32le,
+    pub flags:        u32le,
+}
+
+@wire(size=128, align=16)
+@derive(Eq, Wire)
+pub struct UniformSlab {
+    pub model_view_proj: mat4f,
+    pub base_color:      vec4f,
+    pub pbr_params:      vec4f,
+    pub camera_pos:      vec4f,
+    pub time_flags:      vec4f,
+}
+
+@target(wasm32, js)
+@assert_fact(allocates == none)
+pub fn step_frame(counter: u32, yaw: f32, dt: Duration) -> u32 uses /dom:wo, /gpu:wo {
+    let _hdr = GsxmHeader.{ opcode: 3, request_id: counter, payload_size: 0 };
+    if @sizeof(UniformSlab) != 128 {
+        return 0;
+    }
+    return counter + 1;
+}
+```
+
+---
+
+## 3. `std/gfx3d` — Unifying Selena (Raster) + Elio (Compute) + Eos (ML) Over `/gpu`
+
+### 3.1 Zero-GC SIMD Scene Graph & 3-Stage Frame Engine
+- **`std140`/`std430`-Exact `@wire` Types**: `Vec3f`, `Vec4f` (`16 B`), `Quat` (`16 B`), `Mat4f` (`64 B`), `Camera` (WebGPU `[0, 1]` depth + Gribb-Hartmann 6-plane frustum), `BVHNode` (`32 B`), `MaterialPBR` (`64 B`), `UniformSlab` (`128 B`), and `DrawCmd` (`16 B`) — locked by compile-time `unsafe.Sizeof` / `unsafe.Offsetof` proofs in Go and `_Static_assert` in C23.
+- **3-Stage Zero-Alloc Frame Pipeline**:
+  1. **BVH Refit & Frustum Culling** (`16,384` dynamic instances / `32,767` `BVHNode`s -> compacted visible draw list + `512 x u32` visibility bitset).
+  2. **Skeletal Hierarchy & `Mat4` Skinning** (`256` rigs x `64` bones = `16,384` joints + `3x4` cofactor inverse-transpose normal matrices).
+  3. **64-Bit Radix Draw-Plan Sort & Uniform Arena Pack** (opaque front-to-back, alpha/additive back-to-front, `128 B` aligned slabs).
+- **Single-Source Bit-Exact Targets (`max_abs_err = 0.00e+00`)**:
+  - Browser: freestanding **`wasm32+simd128`** (`0.69–1.16 ms` `p50`, `5,635 B` `.gz`, `0` V8 GCs vs `10.67–13.88 ms` & `302–316` V8 GCs in GoSX TS/JS).
+  - Native desktop: **`ftlc -O3 -march=native`** (`0.75–1.17 ms` `p50`, `0 / 11` heap allocations, `9` AVX2 auto-vectorized loops).
+  - Go server/desktop: **`--target=gopkg`** `CGO_ENABLED=0` `NOSPLIT` Plan 9 `.s` AVX2 (`1.32–1.35 ms`, `0 allocs/op`) + `-race` pure-Go twin.
+
+### 3.2 Selena's Hard-Won Lessons: Zero-Drift Packing, Reserved-Keyword & Stage-Link Gates
+Absorbing `selena` (`validate/`, `result/`, `materiallib/`) eliminates the classic multi-dialect shader failures **before** any backend code is emitted:
+1. **Pre-Emission Reserved-Keyword Collision Gate**: Every identifier across uniforms, structs, locals, and entrypoints is checked against the union of **WGSL, GLSL (ES 3.00 / 450), and MSL** reserved keyword tables before emission — rejecting illegal names cleanly at compile time instead of failing silently on one mobile driver.
+2. **`std140` / `std430` / Metal Layout Parity**: Validates `vec3` 16-byte alignment & tail padding and `mat3` column strides across WGSL, GLSL, and Metal (`metal_layout_test.go` rules) against Kuda's `@wire` CPU structs (`UniformSlab`, `MaterialPBR`) so CPU uniform packing and GPU shader reads can never drift by a single byte.
+3. **Stage-Link Gate & Tree-Shaken Shader Modules**: Verifies vertex-output-to-fragment-input attribute locations and interpolations across stages (`stage_link_test.go` rules). Opt-in helper modules (`lighting` for cascaded shadows/lights/fog; `cinema` for tone mapping, dithering, bloom, grading, and studio environments) and optional **`SpecularMRT`** linear color+specular outputs emit **zero shader bytes** and leave binding descriptors untouched when unused.
+4. **Decoupled Leaf Runtime Artifacts (`selena/result` Discipline)**: Compiled shader artifact structs carry no compiler, parser, or `grammargen` imports — matching M31's strict leaf-isolation law.
+
+### 3.3 Elio's 6-Rule Gather Profile (`CheckGather` + WebGL2 Fullscreen Fragment Lowering)
+WebGL2 and GLES 2.0 lack compute shaders. Adopting **Elio's 6-rule Gather Profile (`elio/sema/gather.go`)**, `std/gfx3d` statically classifies every compute kernel:
+
+| # | Gather Rule | Why Required for Fullscreen WebGL2 Fragment Lowering |
+|---:|---|---|
+| 1 | No `shared` memory, barriers, or atomics | Fragment invocations execute independently without workgroup synchronization |
+| 2 | Only builtin is `global_invocation_id` | Maps 1-to-1 to flattened pixel coordinates `(y * out_w + x)` |
+| 3 | Writes strictly `buf[i] = val` where `i` is `gid.x` (no field/swizzle scatter) | Fragment outputs write strictly to the invocation's own output texel |
+| 4 | `<= 4` `read_write` output buffers, never read back in the same pass | Matches WebGL2 MRT color attachment limits & avoids texture feedback loops |
+| 5 | Buffer elements are `f32`, `vec2<f32>`, or `vec4<f32>` (no structs) | Packs directly into `RGBA32F` / `RGBA16F` 2D float textures |
+| 6 | Uniform blocks hold only scalars (`f32`, `i32`, `u32`) and vectors of them | Fits portable WebGL2 `std140` uniform blocks without driver quirk drift |
+
+- **Qualifying Gather Kernels**: Lower automatically to a GLSL ES 3.00 fullscreen fragment shader reading input textures via `texelFetch(src_tex, ivec2(i % src_w, i / src_w), 0)` alongside a typed host texture `Layout`.
+- **Non-Qualifying Kernels** (atomics, prefix sums, stream compaction, shared-memory reductions): Instead of falling back to a slow scalar JS/CPU interpreter (Elio's legacy WebGL/GLES 2.0 fallback), Kuda **routes them directly to Kuda's own `wasm32+simd128` (browser) or `ftlc -O3` AVX2 (native) kernel** compiled from the same IR!
+
+### 3.4 Multi-Pass `FrameGraph`, Buffer Aliasing & Sealed Artifacts Over `/gpu`
+Mirroring `elio/graph/` and `cells`'s sealed format discipline:
+- **`FrameGraph` DAGs**: Express chained multi-pass pipelines (`skinning -> bvh_refit -> frustum_cull -> indirect_draw -> raster_pbr -> cinema_post`) as typed compute and render passes over named resources with explicit `When` predicates (`always` / `changed:<params>`), frame-swap double buffers, and **liveness-based transient buffer lifetime aliasing** (reusing backing memory across non-overlapping passes).
+- **Sealed Build-Time Shader Artifacts**: Every compiled shader bundle and `FrameGraph` carries a deterministic SHA-256 content digest tying WGSL/GLSL/MSL source, `std140`/Metal layouts, and gather fallback flags into `.kdreceipt.json`.
+- **Plan 9 `/gpu` Binary Command Stream & `MockGPU`**: Emits 4-byte word-aligned binary commands (`CREATE_BUFFER`, zero-copy `WRITE_BUFFER`, `BEGIN_RENDER_PASS`, `SET_PIPELINE`, `SET_BIND_GROUP`, `DRAW_INDEXED`, `DISPATCH_COMPUTE`, `SUBMIT`) consumed directly by `emit/js`'s `/gpu` `Fid` handle slab in the browser or recorded deterministically by `MockGPU` for headless differential CPU-vs-GPU CI conformance.
+
+---
+
+## 4. See Also
+- [`SPEC.md`](SPEC.md) — Core `.kd` language grammar, types, Plan 9 capabilities, and CLI.
+- [`GOSX_MIGRATION.md`](GOSX_MIGRATION.md) — Quantitative before-vs-after GoSX migration scorecard.
+- [`WHY_KUDA.md`](WHY_KUDA.md) — M31 Grand Unification (including **Arbiter `.arb` as a DSL over Kuda**) and Bell Labs lineage.
+- [`VERIFICATION.md`](VERIFICATION.md) — 3-tier Lean 4 + TLA+ verification-by-design ladder.

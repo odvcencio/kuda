@@ -1,0 +1,372 @@
+package mcp
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func callRPC(t *testing.T, srv *Server, id int, method string, params any) RPCResponse {
+	t.Helper()
+	var pb json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			t.Fatalf("marshal params: %v", err)
+		}
+		pb = b
+	}
+	raw, err := json.Marshal(RPCRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(fmt.Sprintf("%d", id)),
+		Method:  method,
+		Params:  pb,
+	})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	respBytes, has := srv.HandleMessage(raw)
+	if !has {
+		t.Fatalf("expected response for %s", method)
+	}
+	var resp RPCResponse
+	if err := json.Unmarshal(respBytes, &resp); err != nil {
+		t.Fatalf("unmarshal response for %s: %v\nraw=%s", method, err, string(respBytes))
+	}
+	return resp
+}
+
+func decodeToolJSON(t *testing.T, resp RPCResponse) (ToolCallResult, map[string]any) {
+	t.Helper()
+	if resp.Error != nil {
+		t.Fatalf("unexpected RPC error: %+v", resp.Error)
+	}
+	b, _ := json.Marshal(resp.Result)
+	var tr ToolCallResult
+	if err := json.Unmarshal(b, &tr); err != nil {
+		t.Fatalf("unmarshal ToolCallResult: %v", err)
+	}
+	if len(tr.Content) == 0 {
+		t.Fatalf("empty tool content: %+v", tr)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(tr.Content[0].Text), &obj); err != nil {
+		t.Fatalf("tool content is not JSON: %v\ntext=%s", err, tr.Content[0].Text)
+	}
+	return tr, obj
+}
+
+func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
+	srv := NewServer(Options{
+		WorkspaceDir: filepath.Join(".."),
+	})
+
+	// 1. Newline-delimited stdio session.
+	var inBuf bytes.Buffer
+	inBuf.WriteString(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"test"}}}` + "\n")
+	inBuf.WriteString(`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n")
+	inBuf.WriteString(`{"jsonrpc":"2.0","id":2,"method":"ping"}` + "\n")
+	inBuf.WriteString(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}` + "\n")
+	inBuf.WriteString(`{"jsonrpc":"2.0","id":4,"method":"resources/list"}` + "\n")
+	inBuf.WriteString(`{"jsonrpc":"2.0","id":5,"method":"prompts/list"}` + "\n")
+	var outBuf bytes.Buffer
+	if err := srv.ServeStdio(&inBuf, &outBuf); err != nil {
+		t.Fatalf("ServeStdio newline: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(outBuf.String()), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 newline responses (notification silent), got %d:\n%s", len(lines), outBuf.String())
+	}
+	var initResp RPCResponse
+	if err := json.Unmarshal([]byte(lines[0]), &initResp); err != nil {
+		t.Fatal(err)
+	}
+	initRes, _ := initResp.Result.(map[string]any)
+	if initRes["protocolVersion"] != ProtocolVersion {
+		t.Fatalf("protocolVersion mismatch: %+v", initRes)
+	}
+
+	// Verify all 12 tools expose valid JSON Schema objects.
+	var toolsResp RPCResponse
+	if err := json.Unmarshal([]byte(lines[2]), &toolsResp); err != nil {
+		t.Fatal(err)
+	}
+	toolsBytes, _ := json.Marshal(toolsResp.Result)
+	var toolList struct {
+		Tools []ToolDef `json:"tools"`
+	}
+	if err := json.Unmarshal(toolsBytes, &toolList); err != nil {
+		t.Fatal(err)
+	}
+	if len(toolList.Tools) != 12 {
+		t.Fatalf("expected 12 registered tools, got %d", len(toolList.Tools))
+	}
+	for _, td := range toolList.Tools {
+		var schema map[string]any
+		if err := json.Unmarshal(td.InputSchema, &schema); err != nil || schema["type"] != "object" {
+			t.Fatalf("tool %q has invalid JSON Schema: %s", td.Name, string(td.InputSchema))
+		}
+	}
+
+	// 2. Content-Length framing session.
+	msg1 := `{"jsonrpc":"2.0","id":10,"method":"ping"}`
+	msg2 := `{"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"kuda://stdlib/core"}}`
+	var clIn, clOut bytes.Buffer
+	fmt.Fprintf(&clIn, "Content-Length: %d\r\n\r\n%s", len(msg1), msg1)
+	fmt.Fprintf(&clIn, "Content-Length: %d\r\n\r\n%s", len(msg2), msg2)
+	if err := srv.ServeStdio(&clIn, &clOut); err != nil {
+		t.Fatalf("ServeStdio Content-Length: %v", err)
+	}
+	br := bufio.NewReader(&clOut)
+	body1, fr1, err := readFrame(br)
+	if err != nil || fr1 != FramingContentLength || !strings.Contains(string(body1), `"id":10`) {
+		t.Fatalf("Content-Length response 1 mismatch: fr=%d err=%v body=%s", fr1, err, string(body1))
+	}
+	body2, fr2, err := readFrame(br)
+	if err != nil || fr2 != FramingContentLength || !strings.Contains(string(body2), "kuda://stdlib/core") {
+		t.Fatalf("Content-Length response 2 mismatch: fr=%d err=%v body=%s", fr2, err, string(body2))
+	}
+
+	// Verify kuda://diagnostics and kuda://spec resources.
+	diagRes := callRPC(t, srv, 20, "resources/read", map[string]string{"uri": "kuda://diagnostics"})
+	if diagRes.Error != nil || !strings.Contains(string(mustMarshal(diagRes.Result)), "KD3") {
+		t.Fatalf("kuda://diagnostics failed: %+v", diagRes)
+	}
+	specRes := callRPC(t, srv, 21, "resources/read", map[string]string{"uri": "kuda://spec"})
+	if specRes.Error != nil || !strings.Contains(string(mustMarshal(specRes.Result)), "Kuda") {
+		t.Fatalf("kuda://spec failed: %+v", specRes)
+	}
+
+	// Verify prompts/get for all 3 prompts.
+	for i, tc := range []struct {
+		Name      string            `json:"name"`
+		Arguments map[string]string `json:"arguments"`
+	}{
+		{"port-cobol-to-kuda", map[string]string{"path": "ledger.cob", "rounding": "half_even"}},
+		{"write-verified-cell", map[string]string{"purpose": "hash packets"}},
+		{"audit-capabilities", map[string]string{"target": "examples/hello_cell.kd"}},
+	} {
+		pr := callRPC(t, srv, 30+i, "prompts/get", tc)
+		if pr.Error != nil || !strings.Contains(string(mustMarshal(pr.Result)), "messages") {
+			t.Fatalf("prompts/get %s failed: %+v", tc.Name, pr)
+		}
+	}
+}
+
+func TestMCPAllLiveToolCalls(t *testing.T) {
+	tmp := t.TempDir()
+	srv := NewServer(Options{
+		WorkspaceDir: filepath.Join(".."),
+		DoctorFunc: func() (any, error) {
+			return map[string]any{"ok": true, "injected": true}, nil
+		},
+		DiagLookupFunc: func(code string) (any, bool) {
+			if code == "KD4201" {
+				return map[string]any{"code": "KD4201", "injected": true, "title": "Capability Escalation"}, true
+			}
+			return nil, false
+		},
+	})
+
+	const sampleKD = `pkg mcp_demo
+
+@wire(size = 8, align = 4)
+pub struct Pair {
+    pub a: u32le,
+    pub b: u32le,
+}
+
+@target(wasm32)
+pub fn add_pair(x: u32, y: u32) -> u32 {
+    return x + y;
+}
+
+test "pair math" {
+    let s = add_pair(2, 3);
+    assert(s == 5);
+}
+`
+	// 1. kuda_check (clean & error)
+	_, chk := decodeToolJSON(t, callRPC(t, srv, 1, "tools/call", map[string]any{
+		"name":      "kuda_check",
+		"arguments": map[string]any{"source": sampleKD, "filename": "demo.kd"},
+	}))
+	if chk["clean"] != true {
+		t.Fatalf("expected clean kuda_check, got %+v", chk)
+	}
+	_, badChk := decodeToolJSON(t, callRPC(t, srv, 2, "tools/call", map[string]any{
+		"name":      "kuda_check",
+		"arguments": map[string]any{"source": "pkg bad\npub fn f() -> u32 { let x = ; }\n"},
+	}))
+	if badChk["clean"] != false {
+		t.Fatalf("expected failing kuda_check on syntax error, got %+v", badChk)
+	}
+
+	// 2. kuda_fmt
+	_, fmtRes := decodeToolJSON(t, callRPC(t, srv, 3, "tools/call", map[string]any{
+		"name":      "kuda_fmt",
+		"arguments": map[string]any{"source": "pkg  fmt_test\npub   fn  hi()->u32{return 1;}\n"},
+	}))
+	if fmtRes["ok"] != true || fmtRes["changed"] != true {
+		t.Fatalf("unexpected kuda_fmt result: %+v", fmtRes)
+	}
+
+	// 3. kuda_explain
+	_, expRes := decodeToolJSON(t, callRPC(t, srv, 4, "tools/call", map[string]any{
+		"name":      "kuda_explain",
+		"arguments": map[string]any{"source": sampleKD, "filename": "demo.kd", "line": 4},
+	}))
+	if !strings.Contains(fmt.Sprint(expRes["explain"]), "Pair") {
+		t.Fatalf("unexpected kuda_explain result: %+v", expRes)
+	}
+
+	// 4. kuda_acid_inspect
+	_, acidRes := decodeToolJSON(t, callRPC(t, srv, 5, "tools/call", map[string]any{
+		"name":      "kuda_acid_inspect",
+		"arguments": map[string]any{"source": sampleKD, "filename": "demo.kd", "line": 10},
+	}))
+	if acidRes["symbol"] != "mcp_demo::add_pair" {
+		t.Fatalf("unexpected kuda_acid_inspect result: %+v", acidRes)
+	}
+
+	// 5. kuda_build (wasm32 + js)
+	tr, bld := decodeToolJSON(t, callRPC(t, srv, 6, "tools/call", map[string]any{
+		"name":      "kuda_build",
+		"arguments": map[string]any{"source": sampleKD, "target": "wasm32", "out_dir": filepath.Join(tmp, "wasm")},
+	}))
+	if tr.IsError || bld["target"] != "wasm32" || bld["bytes"].(float64) == 0 {
+		t.Fatalf("unexpected kuda_build wasm32 result: %+v (err=%v)", bld, tr.IsError)
+	}
+
+	// 6. kuda_test & kuda_verify (including Lean 4 export)
+	tr, tst := decodeToolJSON(t, callRPC(t, srv, 7, "tools/call", map[string]any{
+		"name":      "kuda_test",
+		"arguments": map[string]any{"source": sampleKD, "filename": "demo.kd"},
+	}))
+	if tr.IsError || tst["ok"] != true {
+		t.Fatalf("unexpected kuda_test result: %+v", tst)
+	}
+	leanDir := filepath.Join(tmp, "lean")
+	tr, ver := decodeToolJSON(t, callRPC(t, srv, 8, "tools/call", map[string]any{
+		"name":      "kuda_verify",
+		"arguments": map[string]any{"source": sampleKD, "include_tests": true, "emit_lean_dir": leanDir},
+	}))
+	if tr.IsError || ver["ok"] != true || ver["lean_file"] == "" {
+		t.Fatalf("unexpected kuda_verify result: %+v", ver)
+	}
+
+	// 7. kuda_arb_verify & kuda_arb_compile
+	const arbPolicy = `policy demo_gate {
+    feature tx from "payments" {
+        amount: decimal<currency>
+        risk: number
+    }
+    rule deny_high priority 100 {
+        when { tx.amount > $1000.00 and tx.risk >= 80 }
+        then deny { reason: "high_risk" }
+    }
+    rule allow_ok priority 10 {
+        when { tx.amount <= $1000.00 }
+        then allow { reason: "ok" }
+    }
+}
+`
+	tr, arbV := decodeToolJSON(t, callRPC(t, srv, 9, "tools/call", map[string]any{
+		"name":      "kuda_arb_verify",
+		"arguments": map[string]any{"source": arbPolicy, "filename": "demo_gate.arb"},
+	}))
+	if tr.IsError || arbV["ok"] != true {
+		t.Fatalf("unexpected kuda_arb_verify result: %+v", arbV)
+	}
+	tr, arbC := decodeToolJSON(t, callRPC(t, srv, 10, "tools/call", map[string]any{
+		"name":      "kuda_arb_compile",
+		"arguments": map[string]any{"source": arbPolicy, "skip_c23_binary": true, "pure_go_only": true},
+	}))
+	if tr.IsError || arbC["ok"] != true || arbC["wasm_raw_bytes"].(float64) == 0 {
+		t.Fatalf("unexpected kuda_arb_compile result: %+v", arbC)
+	}
+
+	// 8. kuda_port_legacy (COBOL)
+	const cobolSrc = `       IDENTIFICATION DIVISION.
+       PROGRAM-ID. LEDGER01.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-BAL PIC S9(7)V99 COMP-3 VALUE 100.00.
+       01 WS-AMT PIC S9(7)V99 COMP-3 VALUE 25.00.
+       PROCEDURE DIVISION.
+           ADD WS-AMT TO WS-BAL.
+           STOP RUN.
+`
+	tr, portRes := decodeToolJSON(t, callRPC(t, srv, 11, "tools/call", map[string]any{
+		"name":      "kuda_port_legacy",
+		"arguments": map[string]any{"language": "cobol", "source": cobolSrc, "filename": "ledger01.cob"},
+	}))
+	if tr.IsError || !strings.Contains(fmt.Sprint(portRes["kuda_source"]), "Dec128") {
+		t.Fatalf("unexpected kuda_port_legacy result: %+v (err=%v)", portRes, tr.IsError)
+	}
+
+	// 9. Injected kuda_explain_error & kuda_doctor
+	_, errDoc := decodeToolJSON(t, callRPC(t, srv, 12, "tools/call", map[string]any{
+		"name":      "kuda_explain_error",
+		"arguments": map[string]any{"code": "kd4201"},
+	}))
+	if errDoc["injected"] != true {
+		t.Fatalf("expected injected diag lookup, got %+v", errDoc)
+	}
+	_, docRes := decodeToolJSON(t, callRPC(t, srv, 13, "tools/call", map[string]any{
+		"name":      "kuda_doctor",
+		"arguments": map[string]any{},
+	}))
+	if docRes["injected"] != true {
+		t.Fatalf("expected injected doctor result, got %+v", docRes)
+	}
+
+	// 10. Fallback kuda_explain_error & kuda_doctor + error codes.
+	plain := NewServer(Options{})
+	_, fbDoc := decodeToolJSON(t, callRPC(t, plain, 14, "tools/call", map[string]any{
+		"name":      "kuda_explain_error",
+		"arguments": map[string]any{"code": "KD3003"},
+	}))
+	if fbDoc["category"] != "memory-safety" {
+		t.Fatalf("unexpected fallback diag doc: %+v", fbDoc)
+	}
+	_, fbDoctor := decodeToolJSON(t, callRPC(t, plain, 15, "tools/call", map[string]any{
+		"name":      "kuda_doctor",
+		"arguments": map[string]any{},
+	}))
+	if fbDoctor["protocol"] != ProtocolVersion {
+		t.Fatalf("unexpected fallback doctor: %+v", fbDoctor)
+	}
+	if r := callRPC(t, plain, 16, "tools/call", map[string]any{"name": "no_such_tool"}); r.Error == nil || r.Error.Code != CodeMethodNotFound {
+		t.Fatalf("expected -32601 for unknown tool, got %+v", r)
+	}
+	if r := callRPC(t, plain, 17, "no/method", nil); r.Error == nil || r.Error.Code != CodeMethodNotFound {
+		t.Fatalf("expected -32601 for unknown method, got %+v", r)
+	}
+	malformed, has := plain.HandleMessage([]byte("{bad json"))
+	if !has || !strings.Contains(string(malformed), "-32700") {
+		t.Fatalf("expected -32700 parse error, got %s", string(malformed))
+	}
+
+	// 11. Concurrent -race stress test.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			r := callRPC(t, plain, 100+id, "tools/call", map[string]any{
+				"name":      "kuda_fmt",
+				"arguments": map[string]any{"source": "pkg p\npub fn f()->u32{return 1;}\n"},
+			})
+			if r.Error != nil {
+				t.Errorf("concurrent kuda_fmt error: %+v", r.Error)
+			}
+		}(i)
+	}
+	wg.Wait()
+}

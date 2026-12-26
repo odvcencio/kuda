@@ -1,0 +1,105 @@
+# Kuda (`δ&`) End-to-End Benchmarks & Verification Scorecard
+
+All measurements below were collected on this Linux x86-64 host (`Intel Core Ultra 9 285`, AVX2 + FMA, `go1.26.11`, `ftlc 0.4.23 (x64-linux)`, `node v26.12.1`, `naga 29.0.3`, `CGO_ENABLED=0` where applicable) from the repository root.
+
+---
+
+## 1. Live End-to-End CLI Measurements (`e2e_test.go`)
+
+| Command / Example | Measured Artifact Size | Measured Latency | Key Verified Properties |
+| :--- | :--- | :--- | :--- |
+| `kuda build --target=c23 --diff-opt examples/hello_cell.kd` | **`1,280 B` static ELF** | `80–161 ms` | `allocates: null`, `-O0 == -O3` (`diff_opt=true`), zero concurrency runtime bloat |
+| `kuda cell-run examples/hello_cell.kd --cap9p --diff-opt` | **`1,472 B` static ELF** | `10.6–83.1 ms` compile / **`26.4–43.3 ms`** Tier-1 exec | Tier-1 `linux-ns` (`cells-zygote`), Landlock ABI 7, `overlayfs`, `--network none`, 52-insn Seccomp (`416 B`), `cap9p` 9P2000.L (`zero_alloc=true`), `allocates: null` |
+| `kuda build --target=gopkg --emit-parity-test examples/gopkg_kernel.kd` | **`939 B` AVX2 `.text`** (`4` `NOSPLIT` Plan 9 `.s` kernels) | **`28.3–36.2 ms`** | `CGO_ENABLED=0` `go vet` + 1,000-trial `.s == purego` parity + 16K `f32` dot product + `-race` + `wasip1/wasm` & `darwin/arm64` |
+| `kuda build --target=wasm32 examples/gosx_island.kd` | **`1,089 B` raw / `733 B` gz** | **`5.09 ms`** | Freestanding `wasm32+simd128` (incl. `@derive` helpers), live Node `GSXM` `ABIVersion=5`, `0` leaked `Fid`s |
+| `kuda build --target=js --nav-loader` | **`1,417 B` raw / `796 B` gz** | **`0.91 ms`** | Standalone managed navigation loader (`0 B` growth after Alef concurrency) |
+| `kuda web-build examples/web_3d_app.kd` | **`16,061 B` raw / `6,779 B` gz** (web+wasm) + `6,259 B` shaders | **`7.81 ms`** | XSS-safe SSR HTML, `1,245 B` `app.wasm`, `naga`-valid WGSL + GLSL 300 es + MSL, `zero_drift_ok: true`, live Node DOM + `/gpu` |
+| `kuda scene-render --backend=vulkan --width=256 --height=256` | `196,623 B` P6 PPM | `16.88 ms` device | Standalone `scene3d` (`0` `std/web` deps), live Vulkan 1.3 (`llvmpipe`), `37,253/65,536` lit pixels (`56.8%`), `sha256=2a4fbea9...c80f3` |
+| `kuda check examples/workspace_demo` | 2 pkgs, 15 fns | `5.37 ms` cold -> **`4.91 ms` warm** (`cache_hit=true`) | Multi-file `kuda.toml`, `std::core`, generics, `@derive(Eq, Wire, Json)`, `.kuda/cache/` |
+| `kuda verify --include-tests --emit-tla --emit-lean examples/verify_wal.kd` | `.tla` + `.cfg` + `.lean` | **`7.26–21.78 ms`** | `3/3` hermetic `memfs::faulty` + `simclock::virtual` checks + TLC & Lean 4 export |
+| `kuda emit-c23-parser` | **`313,088 B` static ELF** (`18,703 B` engine `.text`) | `124.5–185.7 ms` compile / **`34.8–39.2 ms`** parity | **`100/100` exact CST S-expr parity** (`828,785 B`, `sha256=1c70a0ac...56c1`), `0/16` allocs/syscalls |
+| `kuda bootstrap` (`selfhost/compiler.kd`, `3,640` LOC) | `stage2 == stage3`: **`218,201 B` C / `101,312 B` ELF** | `2.12–2.68 ms` self-emit / `0.348 s` 3-stage | **`FixedPointC=true`**, **`FixedPointBin=true`**, `65/65` zero-alloc, novel `1,408 B` ELF OK, `3/3` negative diags |
+| `kuda port cobol --verify --cases=1000` / `fortran` | `.kd` + `.c` + `.port-receipt.json` | `125–245 ms` | **`1000/1000` oracle PASS** (`max_abs_err=0.000e+00`, `zero_alloc=true`, Lean 4 CST-valid receipts) |
+
+---
+
+## 2. Phase 5A Verified Subsystems
+
+### 2.1 Self-Hosting Cryptographic Fixed Point (`selfhost/RESULTS.md`)
+
+- `stage1.c`: `424,513 B` (`aba7d652ebbb013c261ae917a963dbdbd6c36c1e57dff6b381ae685aa91d9917`), `stage1` ELF: `103,744 B` (`326fe58b31bdfc812acfb5bed28f70937f85a74b1557948c5a337b35abac27d2`)
+- `stage2.c == stage3.c`: **`218,201 B`** (`4d831b23eb5c922b2e413a183421cec5b952204c47ed15ce48feb6c1f85477ef`)
+- `stage2 == stage3` ELF: **`101,312 B`** (`06540c271260de0041b214b6d20160b479fbde244cd10042311468e3c5ddff78`), `65/65` functions `allocates: null`
+
+### 2.2 Arbiter-over-Kuda DSL (`dsl/arbiter/RESULTS.md`, `payments_guard.arb`)
+
+| Backend | Size | Latency | Parity (`256` vectors) |
+| :--- | :--- | :--- | :---: |
+| Native C23 (`ftlc -O3 --facts`) | **`2,688 B` static ELF** | **`7.68 ns/eval`** (eval+hash+expert) | `256/256` bit-identical (`allocates: null`) |
+| `CGO_ENABLED=0` GoPkg (`Plan 9 .s` AVX2) | `1,830 B` `.text` (5 kernels) | **`3.368 ns/op`** (`0 B/op`, `0 allocs/op`) | `256/256` bit-identical |
+| `CGO_ENABLED=0` GoPkg (`-race` pure Go) | pure Go | **`3.445 ns/op`** (`0 B/op`, `0 allocs/op`) | `256/256` bit-identical |
+| Freestanding `wasm32` | **`2,261 B` raw / `838 B` gz** (`fraud.arb`: `1,212 B` / `487 B`) | `0.27 ms` / 256-vec Node batch | `256/256` bit-identical |
+
+- TLA+ quiescence proved (`5` states, `4` edges, `WF_vars`) + Lean 4 contradiction-freedom (`4` theorems, `0` CST errors via `gotreesitter/grammars/lean`); cyclic `Ping`/`Pong` and overlapping `AllowMid`/`DenyHigh` contradictions both caught.
+
+### 2.3 Alef Structured Concurrency (`par`, `chan<T>`, `alt`) Across 3 Backends
+
+- **`emit/c23`** (`<pthread.h>` + `<stdatomic.h>`, zero-alloc `42/42` `ftlc --facts`): `alef_pipe.kd` (`28,864 B`, `1.707 ms`), `alef_fanin.kd` (`29,568 B`, `528 µs`), `alef_alt.kd` (`33,728 B`, `554 µs`); `hello_cell.kd` stays `1,280 B` (concurrency excluded).
+- **`emit/gopkg`** (`sync.WaitGroup` + `chan` + `select`, `sync` imported only when `ParBlock` used): 50 trials `-race` + `NumGoroutine()` leak check PASS; pure leaves remain on `NOSPLIT` Plan 9 `.s` AVX2.
+- **`emit/js`** (tree-shaken `__KudaChan` + `__kudaAlt`, async/await): `3,350 B` raw / `1,187 B` gz minified in Node v26.12.1; `nav_loader.min.js` stays `1,417 B` / `796 B` gz; `putFid` sparse-slot `activeHandles` bug fixed.
+
+### 2.4 Generics, `@derive`, Multi-File Packages & Stdlib
+
+- `frontend/`: generics monomorphization (`Box__i64`, `Either__i64__bool`, `pick_max__f64`) -> `960 B` static ELF (`9.82 ms`); real `@derive(Eq, Wire, Debug, Json)` -> `3,968 B` zero-alloc ELF (`14.66 ms`).
+- `pkg/` + `stdlib/`: 7/7 embedded `.kd` modules (`core`, `decimal`, `plan9`, `scene3d`, `sci`, `web`, `wire`) `0` CST/check errors; `.kuda/cache/` `45.05 ms -> 8.89 ms` (`5.07x` speedup).
+
+### 2.5 Enterprise COBOL & Fortran Migration (`legacy/`)
+
+- COBOL: `BANKLEDGER` (`EVALUATE`, `PERFORM THRU/VARYING`, `OCCURS 4`, `ROUNDED ON SIZE ERROR`, `REDEFINES`) `1,200/1,200` + `11` Lean 4 theorems (`LeanCSTValid=true`); `TIERFEE` `1,200/1,200`.
+- Fortran 90/95: `MODULE KudaMath::SCALE_SLICE` (assumed-shape, 1-based slices, strided `DO`, `WHERE`) `1,200/1,200` (`max_abs_err=0.000e+00`, `3` AVX2 loops) + `5` Lean 4 theorems; `SELF_MASK_FLIP` `1,050/1,050`.
+
+### 2.6 Compile-Time `@grad` MIR Autodiff & `/gpu` ML Compute (`std/sci/RESULTS.md`)
+
+- **5/5 `@grad` `.kd` functions** (`rosenbrock_grad`, `logreg_loss_grad`, `mlp2_scalar_grad`, `piecewise_loss_grad`, `unroll_tanh4_grad`): `ftlc --facts` **`allocates: null`**, `wasm32` **`6,916 B` raw / `0` imports**, **`max_fd_err = 7.754e-09`**, **`max_native_vs_wasm_err = 2.842e-14`**.
+- **`/gpu` ML Compute (`Q8_0` MatVec & tiled `SGEMM`)**: WGSL (`naga`), GLSL 450 -> SPIR-V (`glslangValidator -V` + `spirv-val`), MSL UMA parity, WebGL2 Elio Gather (`q8_0_matvec` `765 B` `RGBA32F`), `FrameGraph` transient aliasing (`17,408 B -> 16,896 B`), `MockGPU` `0` leaks, `Q8_0` diff `1.144e-05` & `SGEMM` diff `5.722e-06` vs AVX2 Plan 9 `.s`.
+
+### 2.7 Scientific & 3D Kernels (`GOMAXPROCS=1`, `0 B/op`, `0 allocs/op`)
+
+| Kernel | Pure-Go | Plan 9 `.s` AVX2+FMA | Native `ftlc -O3` |
+| :--- | ---: | ---: | ---: |
+| `SGEMM 256×256` (`f32`) | `7.63 GFLOP/s` | **`86.04 GFLOP/s`** | **`91.73 GFLOP/s`** |
+| `DGEMM 128×128` (`f64`) | `6.95 GFLOP/s` | **`41.34 GFLOP/s`** | **`42.94 GFLOP/s`** |
+| `Q8_0` MatVec `4096×1024` | `3.26 GB/s` | **`21.39 GB/s`** | **`27.72 GB/s`** |
+| `FFT-4096` (`complex128`) | `51.7 µs` | **`30.9 µs`** | **`27.5 µs`** |
+| `Cholesky 128×128` (`DPOTRF`+`DPOTRS`) | `135.3 µs` | **`97.9 µs`** | **`72.3 µs`** |
+| `Philox4x32-10` (64 KiB) | `0.41 GB/s` | **`3.73 GB/s`** | **`4.91 GB/s`** |
+| 2-Layer MLP Fwd+Bwd (`32→64→8`, `B=16`) | `38.6 µs` | **`24.3 µs`** | **`18.7 µs`** |
+| `scene3d` 16K BVH + 16K Skin + 11.3K Draw Sort | `2.04–2.26 ms` (GoSX TS: `10.7–13.9 ms`) | **`1.22–1.35 ms`** | **`0.75–1.17 ms`** (`wasm32`: **`0.69–1.16 ms`**) |
+
+---
+
+## 3. Phase 6 Enterprise Tooling, Reproducibility & Fuzzing Scorecard
+
+| Area | Package / Command | Verified Result |
+| :--- | :--- | :--- |
+| Reproducible `c23` ELF | `attest` (`hello_cell` / `workspace_demo`) | Byte-for-byte identical SHA-256 across distinct dirs (`1,280 B` `bfd95b19...7d18` / `2,176 B` `01b85f7a...3cf`) |
+| Reproducible `gopkg` | `attest` + `emit/gopkg` (`gopkg_kernel`) | `8/8` files identical incl. `gopkgkernel.kdreceipt.json` (`6,160 B`, `sha256=5b563518...30b`), `18/18` GoDoc (`warnings=0`), `8` `NOSPLIT` kernels, `vzeroupper_ok=true` |
+| Reproducible `wasm32` & `js` | `attest` (`gosx_island`) | `wasm32` `1,089 B` (`a8187af5...b8b`), `js(esm)` `231 B` (`e97f0352...d35`), `js(bridge)` `10,876 B` (`beb2abc3...579`) |
+| Supply-Chain Attestation | `kuda build --attest` / `verify-receipt` | SLSA v1.0 (`*.slsa.json`) + CycloneDX 1.5 (`*.cdx.json`) + `AuditELF`/`AuditWASM`/`AuditJS`/`AuditGoPkg`; 1-byte tamper rejected |
+| LSP 3.17 + Editors | `lsp/`, `editors/{vscode,neovim,zed}` | All 12 core LSP 3.17 capabilities + `acid/inspect`, `highlights.scm` semantic tokens, UTF-16 & cross-file rename; `5/5` `-race` PASS |
+| MCP Server | `mcp/`, `kuda mcp` | MCP `2025-03-26` zero-dep stdio (newline + `Content-Length`), `12` tools, `9` resources, `3` prompts |
+| Diagnostic Catalog | `frontend/diag_catalog.go`, `kuda explain-error` | **`37/37` (`100%`)** emitted `KDxxxx` codes documented; `37/37` `GoodExample` snippets `0` CST errors |
+| Crash-Resistance Fuzzing | `frontend/`, `pkg/`, `dsl/arbiter/` (`3s` each) | **`473,555` total execs, `0` panics/crashes** (`2,659` frontend, `309,377` manifest, `161,519` Arbiter) |
+
+---
+
+## 4. Reproduction
+
+```bash
+make build
+./dist/kuda doctor
+./dist/kuda cell-run examples/hello_cell.kd --cap9p --diff-opt
+./dist/kuda bootstrap
+GOWORK=off go vet ./...
+GOWORK=off go test -race -count=1 ./...
+```

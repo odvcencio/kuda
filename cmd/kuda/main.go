@@ -1,0 +1,144 @@
+// Command kuda is the unified Kuda (δ& — Delta Andromedae) systems compiler toolchain CLI.
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+const kudaVersion = "0.5.0"
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	if len(args) == 0 {
+		printUsage(os.Stderr)
+		return 2
+	}
+	cmd := args[0]
+	rest := args[1:]
+
+	var err error
+	var exitCode int
+
+	switch cmd {
+	case "new":
+		err = cmdNew(rest)
+	case "init":
+		err = cmdInit(rest)
+	case "doctor":
+		err = cmdDoctor(rest)
+	case "doc":
+		err = cmdDoc(rest)
+	case "arb":
+		exitCode, err = cmdArb(rest)
+	case "bootstrap":
+		exitCode, err = cmdBootstrap(rest)
+	case "build":
+		err = cmdBuild(rest)
+	case "web-build":
+		err = cmdWebBuild(rest)
+	case "scene-render":
+		err = cmdSceneRender(rest)
+	case "run":
+		exitCode, err = cmdRun(rest)
+	case "cell-run":
+		exitCode, err = cmdCellRun(rest)
+	case "check":
+		exitCode, err = cmdCheck(rest)
+	case "test":
+		exitCode, err = cmdTest(rest)
+	case "verify":
+		exitCode, err = cmdVerify(rest)
+	case "fmt":
+		err = cmdFmt(rest)
+	case "explain":
+		err = cmdExplain(rest)
+	case "explain-error":
+		err = cmdExplainError(rest)
+	case "verify-receipt":
+		exitCode, err = cmdVerifyReceipt(rest)
+	case "lsp":
+		err = cmdLSP(rest)
+	case "mcp":
+		err = cmdMCP(rest)
+	case "acid":
+		err = cmdAcid(rest)
+	case "emit-c23-parser":
+		err = cmdEmitC23Parser(rest)
+	case "port":
+		exitCode, err = cmdPort(rest)
+	case "version", "--version", "-v":
+		fmt.Printf("kuda %s (Kuda δ& — Delta Andromedae)\n", kudaVersion)
+		return 0
+	case "help", "-h", "--help":
+		printUsage(os.Stdout)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "kuda: unknown command %q\n\n", cmd)
+		printUsage(os.Stderr)
+		return 2
+	}
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "kuda %s: %v\n", cmd, err)
+		if exitCode == 0 {
+			return 1
+		}
+		return exitCode
+	}
+	return exitCode
+}
+
+func printUsage(w *os.File) {
+	fmt.Fprint(w, `kuda — Kuda (δ& — Delta Andromedae): Plan 9-native zero-GC systems toolchain
+
+Usage:
+  kuda <command> [flags] [args]
+
+Commands:
+  new <name> [--template=cli|cell|web|sci|scene3d]
+                          Scaffold a new kuda.toml multi-file project
+  init [--template=cli|cell|web|sci|scene3d]
+                          Initialize a kuda.toml project in the current directory
+  doctor [--json]         Probe live toolchain health (go, ftlc, cells, Vulkan, naga, node, hypha, stdlib)
+  doc [--format=md|json] <file|dir>
+                          Render structured API docs from .kd source files
+  build [--target=c23|gopkg|wasm32|js] [--attest] [-o out] <file.kd|dir|kuda.toml>
+                          Compile Kuda source or project (with .kuda/cache/), emit .kdreceipt.json, and optional SLSA v1.0 + CycloneDX SBOM
+  verify-receipt <artifact|gopkg-dir> <file.slsa.json> [--sbom file.cdx.json] [--allow-import ...] [--json]
+                          Verify SLSA v1.0 provenance, optional CycloneDX 1.5 SBOM, and ELF/WASM/JS/GoPkg hardening
+  web-build [-o dir] <file.kd>
+                          Emit zero-node_modules std/web + std/gfx3d bundle (HTML, JS, WASM, WGSL/GLSL/MSL)
+  scene-render [--backend=auto|vulkan|metal|browser|mock] [--width 256] [--height 256] [-o frame.ppm|dir]
+                          Render standalone scene3d on native GPU (Vulkan/Metal) or emit browser /gpu bundle
+  run <file.kd|dir|kuda.toml>
+                          Compile via C23 + ftlc -O3 and execute natively
+  cell-run <file.kd>      Compile & execute inside a hardened Tier-1 cells sandbox
+  check <dir|file|kuda.toml>
+                          Incremental overlay Merkle check or multi-file project verification
+  test <dir|file|kuda.toml>
+                          Merkle reverse-DAG test selection & hermetic execution
+  verify [--emit-tla dir] [--emit-lean dir] <file.kd>
+                          Deterministic PBT, static proofs, & TLA+/Lean 4 export
+  arb <compile|verify|eval> <file.arb> [--out-dir dir] [--json]
+                          Compile, formally verify (TLA+/Lean 4), or evaluate Arbiter DSL policies
+  bootstrap [--json] [--keep-dir dir] [--skip-parser-parity]
+                          Run Stage-1->2->3 self-hosting cryptographic fixed-point bootstrap
+  fmt [-w] <file.kd>      Canonical zero-config source formatter
+  explain [--line N] <file.kd>
+                          Expand @derive, @wire layouts, uses rows, & sandbox policy
+  explain-error [--all] [--json] <KDxxxx>
+                          Show diagnostic catalog docs, bad/good examples, & remediation
+  lsp [--root dir]        Start LSP 3.17 UTF-16 JSON-RPC Language Server
+  mcp [--workspace dir]   Start zero-dependency MCP 2025-03-26 stdio server
+  acid <file.kd:line>     Inspect inferred signature, uses, Merkle digest, & callers
+  emit-c23-parser [-o dir]
+                          Generate Stage-2 self-host C23 parser & verify CST parity
+  port <cobol|fortran> [-o dir] [--verify] <file>
+                          Agent-verifiable COBOL/Fortran porting & differential oracle
+  version                 Print toolchain version
+`)
+}

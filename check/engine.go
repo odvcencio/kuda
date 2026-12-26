@@ -1,0 +1,2074 @@
+package check
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+
+	gts "github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/gotreesitter/overlay"
+	"github.com/odvcencio/gotreesitter/taproot/diag"
+	"github.com/odvcencio/gotreesitter/taproot/walk"
+	"github.com/odvcencio/kuda/grammar"
+	"github.com/odvcencio/kuda/ir"
+	"github.com/odvcencio/kuda/stdlib"
+)
+
+type stdlibCatalog struct {
+	files   map[string]*FileIndex
+	symbols map[string]*DeclHIR
+	exports map[string]map[string]string
+}
+
+var (
+	stdlibOnce sync.Once
+	stdlibCat  *stdlibCatalog
+)
+
+func getStdlibCatalog(lang *gts.Language) *stdlibCatalog {
+	stdlibOnce.Do(func() {
+		cat := &stdlibCatalog{
+			files:   make(map[string]*FileIndex, 8),
+			symbols: make(map[string]*DeclHIR, 96),
+			exports: make(map[string]map[string]string, 8),
+		}
+		if lang == nil {
+			var err error
+			lang, err = grammar.Language()
+			if err != nil {
+				stdlibCat = cat
+				return
+			}
+		}
+		parser := gts.NewParser(lang)
+		for _, m := range stdlib.Modules() {
+			src, ok := stdlib.Source(m)
+			if !ok {
+				continue
+			}
+			tree, err := parser.Parse(src)
+			if err != nil || tree == nil {
+				continue
+			}
+			fi := LowerFile("stdlib/"+m+".kd", lang, src, tree.RootNode(), nil, nil)
+			tree.Release()
+			cat.files[fi.Package] = fi
+			exp := cat.exports[fi.Package]
+			if exp == nil {
+				exp = make(map[string]string, len(fi.Decls))
+				cat.exports[fi.Package] = exp
+			}
+			for _, d := range fi.Decls {
+				cat.symbols[d.ID] = d
+				if d.Kind != KindTest && d.Kind != KindVerify {
+					exp[d.Name] = d.ID
+				}
+			}
+		}
+		stdlibCat = cat
+	})
+	return stdlibCat
+}
+
+type FileDiag struct {
+	File, DeclID string
+	Diag         diag.Diagnostic
+	Rendered     string
+}
+
+type CheckStats struct {
+	ChangedFiles, ChangedRangesCount, DeclsReLowered int
+	SigChangedDecls, BodyOnlyDecls, DeclsRechecked   int
+	TotalDecls, TotalTests, SkippedTests             int
+	AffectedTests                                    []string
+	SkippedTestsPct                                  float64
+	MerkleRoot                                       string
+}
+
+type CheckResult struct {
+	Diagnostics []FileDiag
+	Stats       CheckStats
+	ModFiles    map[string]*FileIndex
+	OverlaySyms map[string]*DeclHIR
+}
+
+type InspectInfo struct {
+	File              string   `json:"file"`
+	Line              int      `json:"line"`
+	Package           string   `json:"package"`
+	Symbol            string   `json:"symbol"`
+	Kind              string   `json:"kind"`
+	Pub               bool     `json:"pub"`
+	InferredSignature string   `json:"inferredSignature"`
+	SigDigest         string   `json:"sigDigest"`
+	BodyDigest        string   `json:"bodyDigest"`
+	DeclaredUses      []string `json:"declaredUses"`
+	DirectUses        []string `json:"directUses"`
+	ActiveUses        []string `json:"activeUses"`
+	Callees           []string `json:"callees"`
+	Callers           []string `json:"callers"`
+	AffectedTests     []string `json:"affectedTests"`
+	TotalTests        int      `json:"totalTests"`
+	SkippedTestsPct   float64  `json:"skippedTestsPct"`
+	AcidSummary       string   `json:"acidSummary"`
+}
+
+// WorkspaceIndex is an immutable snapshot of a parsed and checked Kuda (.kd)
+// workspace backed by gotreesitter/overlay. Multiple goroutines (e.g. 8 speculative
+// coding agents) can call CheckFork concurrently on sibling overlay.Fork() views.
+type WorkspaceIndex struct {
+	Lang                          *gts.Language
+	Layer                         *overlay.Layer
+	Files                         map[string]*FileIndex
+	Symbols                       map[string]*DeclHIR
+	PkgExports                    map[string]map[string]string
+	ShortPkg                      map[string]string // trailing segment (e.g. "wire") -> full pkg ("std::wire")
+	Callees, RevCallers, RevTypes map[string][]string
+	DiagsByFile                   map[string][]FileDiag
+	TotalTests                    int
+	MerkleRoot                    [32]byte
+}
+
+// LoadPath loads a single .kd file or an entire directory tree of .kd files into an overlay.Layer.
+func LoadPath(targetPath string) (*overlay.Layer, *gts.Language, error) {
+	lang, err := grammar.Language()
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := os.Stat(targetPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	root := overlay.New()
+	if !info.IsDir() {
+		raw, err := os.ReadFile(targetPath)
+		if err != nil {
+			root.Close()
+			return nil, nil, err
+		}
+		name := filepath.ToSlash(filepath.Clean(targetPath))
+		if err := root.Put(name, overlay.Document{Language: lang, Source: raw}); err != nil {
+			root.Close()
+			return nil, nil, err
+		}
+		return root, lang, nil
+	}
+	err = filepath.WalkDir(targetPath, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil || d.IsDir() || !strings.HasSuffix(p, ".kd") {
+			return werr
+		}
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return rerr
+		}
+		rel, rerr := filepath.Rel(targetPath, p)
+		if rerr != nil {
+			rel = p
+		}
+		return root.Put(filepath.ToSlash(rel), overlay.Document{Language: lang, Source: raw})
+	})
+	if err != nil {
+		root.Close()
+		return nil, nil, err
+	}
+	return root, lang, nil
+}
+
+// CheckPath loads targetPath (.kd file or workspace directory) into an overlay.Layer
+// and builds the complete two-level Merkle WorkspaceIndex. Caller owns idx.Layer.Close().
+func CheckPath(targetPath string) (*WorkspaceIndex, *CheckResult, error) {
+	layer, lang, err := LoadPath(targetPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	idx, res, err := BuildWorkspaceIndex(lang, layer)
+	if err != nil {
+		layer.Close()
+		return nil, nil, err
+	}
+	return idx, res, nil
+}
+
+func BuildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer) (*WorkspaceIndex, *CheckResult, error) {
+	if lang == nil {
+		var err error
+		lang, err = grammar.Language()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	names := layer.Names()
+	idx := &WorkspaceIndex{
+		Lang: lang, Layer: layer,
+		Files:       make(map[string]*FileIndex, len(names)),
+		Symbols:     make(map[string]*DeclHIR, len(names)*16),
+		PkgExports:  make(map[string]map[string]string, 32),
+		ShortPkg:    make(map[string]string, 32),
+		Callees:     make(map[string][]string, len(names)*14),
+		RevCallers:  make(map[string][]string, len(names)*10),
+		RevTypes:    make(map[string][]string, len(names)*4),
+		DiagsByFile: make(map[string][]FileDiag, len(names)),
+	}
+
+	type parsedUnit struct {
+		fi    *FileIndex
+		sdiag []FileDiag
+		err   error
+	}
+	units := make([]parsedUnit, len(names))
+	workers := max(1, runtime.GOMAXPROCS(0))
+	var wg sync.WaitGroup
+	var next int
+	var mu sync.Mutex
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				i := next
+				next++
+				mu.Unlock()
+				if i >= len(names) {
+					return
+				}
+				p := names[i]
+				tree, err := layer.Tree(p)
+				if err != nil {
+					units[i].err = fmt.Errorf("parse %s: %w", p, err)
+					return
+				}
+				src, _ := layer.Source(p)
+				fi := LowerFile(p, lang, src, tree.RootNode(), nil, nil)
+				var sd []FileDiag
+				if fi.HasSyntax {
+					sd = syntaxDiagnostics(p, lang, src, tree.RootNode())
+				}
+				units[i] = parsedUnit{fi: fi, sdiag: sd}
+			}
+		}()
+	}
+	wg.Wait()
+
+	for i, p := range names {
+		if units[i].err != nil {
+			return nil, nil, units[i].err
+		}
+		fi := units[i].fi
+		idx.Files[p] = fi
+		if len(units[i].sdiag) > 0 {
+			idx.DiagsByFile[p] = units[i].sdiag
+		}
+		exp := idx.PkgExports[fi.Package]
+		if exp == nil {
+			exp = make(map[string]string, 32)
+			idx.PkgExports[fi.Package] = exp
+			short := shortPkgName(fi.Package)
+			if _, exists := idx.ShortPkg[short]; !exists {
+				idx.ShortPkg[short] = fi.Package
+			}
+		}
+		for _, d := range fi.Decls {
+			idx.Symbols[d.ID] = d
+			if d.Kind != KindTest && d.Kind != KindVerify {
+				exp[d.Name] = d.ID
+			} else {
+				idx.TotalTests++
+			}
+		}
+	}
+
+	idx.rebuildEdgesAndInferUses()
+
+	fileDiags := make([][]FileDiag, len(names))
+	next = 0
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				i := next
+				next++
+				mu.Unlock()
+				if i >= len(names) {
+					return
+				}
+				p := names[i]
+				fi := idx.Files[p]
+				src, _ := layer.Source(p)
+				out := append([]FileDiag(nil), idx.DiagsByFile[p]...)
+				for _, d := range fi.Decls {
+					out = append(out, checkDecl(d, fi, src, idx.resolveScopeExport)...)
+				}
+				fileDiags[i] = out
+			}
+		}()
+	}
+	wg.Wait()
+
+	var allDiags []FileDiag
+	for i, p := range names {
+		idx.DiagsByFile[p] = fileDiags[i]
+		allDiags = append(allDiags, fileDiags[i]...)
+	}
+	idx.MerkleRoot = computeWorkspaceMerkle(idx.Files)
+
+	return idx, &CheckResult{
+		Diagnostics: allDiags,
+		Stats: CheckStats{
+			ChangedFiles: len(names), DeclsReLowered: len(idx.Symbols),
+			DeclsRechecked: len(idx.Symbols), TotalDecls: len(idx.Symbols),
+			TotalTests: idx.TotalTests, MerkleRoot: hex.EncodeToString(idx.MerkleRoot[:8]),
+		},
+	}, nil
+}
+
+func shortPkgName(pkg string) string {
+	if idx := strings.LastIndex(pkg, "::"); idx >= 0 {
+		return pkg[idx+2:]
+	}
+	return pkg
+}
+
+func (idx *WorkspaceIndex) lookupExport(pkg, name string) (*DeclHIR, bool) {
+	if m, ok := idx.PkgExports[pkg]; ok {
+		if id, ok := m[name]; ok {
+			d, exists := idx.Symbols[id]
+			return d, exists
+		}
+	}
+	if full, ok := idx.ShortPkg[pkg]; ok {
+		if m, ok := idx.PkgExports[full]; ok {
+			if id, ok := m[name]; ok {
+				d, exists := idx.Symbols[id]
+				return d, exists
+			}
+		}
+	}
+	if strings.HasPrefix(pkg, "std::") {
+		cat := getStdlibCatalog(idx.Lang)
+		if m, ok := cat.exports[pkg]; ok {
+			if id, ok := m[name]; ok {
+				d, exists := cat.symbols[id]
+				return d, exists
+			}
+		}
+	}
+	return nil, false
+}
+
+func (idx *WorkspaceIndex) resolveScopeExport(fi *FileIndex, scope, name string) (*DeclHIR, bool) {
+	return resolveScopeWith(fi, scope, name, idx.lookupExport)
+}
+
+func resolveScopeWith(fi *FileIndex, scope, name string, getExport func(pkg, name string) (*DeclHIR, bool)) (*DeclHIR, bool) {
+	if scope == "" || scope == fi.Package {
+		return getExport(fi.Package, name)
+	}
+	for _, im := range fi.Imports {
+		if im.Alias == scope || im.Pkg == scope {
+			return getExport(im.Pkg, name)
+		}
+	}
+	return nil, false
+}
+
+func (idx *WorkspaceIndex) rebuildEdgesAndInferUses() {
+	revC := make(map[string]map[string]struct{}, len(idx.Symbols))
+	revT := make(map[string]map[string]struct{}, len(idx.Symbols)/4)
+	for _, fi := range idx.Files {
+		for _, d := range fi.Decls {
+			var callees []string
+			for _, cr := range d.RawCalls {
+				if target, ok := idx.resolveScopeExport(fi, cr.Scope, cr.Name); ok && (target.Kind == KindFn || target.Kind == KindExtern) {
+					callees = append(callees, target.ID)
+					addEdge(revC, target.ID, d.ID)
+				}
+			}
+			sort.Strings(callees)
+			idx.Callees[d.ID] = callees
+			for _, tn := range d.RawTypes {
+				if target, ok := resolveTypeDecl(fi, tn, idx.resolveScopeExport); ok {
+					addEdge(revT, target.ID, d.ID)
+				}
+			}
+		}
+	}
+	for k, m := range revC {
+		idx.RevCallers[k] = sortedKeys(m)
+	}
+	for k, m := range revT {
+		idx.RevTypes[k] = sortedKeys(m)
+	}
+	// Fixpoint capability inference for module-private unannotated `fn` helpers.
+	for iter, changed := 0, true; changed && iter < 8; iter++ {
+		changed = false
+		for _, d := range idx.Symbols {
+			if d.Kind != KindFn || d.Pub || d.HasExplicitUses {
+				continue
+			}
+			eff := d.DirectUses
+			for _, cid := range idx.Callees[d.ID] {
+				if callee, ok := idx.Symbols[cid]; ok {
+					eff = mergeUses(eff, callee.EffUses)
+				}
+			}
+			if !usesEqual(eff, d.EffUses) {
+				d.EffUses = eff
+				d.RecomputeSigDigest()
+				changed = true
+			}
+		}
+	}
+}
+
+func usesEqual(a, b []ir.UsesRow) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Path != b[i].Path || a[i].Mode != b[i].Mode {
+			return false
+		}
+	}
+	return true
+}
+
+func addEdge(g map[string]map[string]struct{}, from, to string) {
+	if g[from] == nil {
+		g[from] = make(map[string]struct{})
+	}
+	g[from][to] = struct{}{}
+}
+
+// CheckFork performs an incremental two-level Merkle check and exact affected-test
+// selection on a forked overlay.Layer without mutating the base WorkspaceIndex.
+func (idx *WorkspaceIndex) CheckFork(fork *overlay.Layer) (*CheckResult, error) {
+	changedFiles, err := fork.ChangedSince(idx.Layer)
+	if err != nil {
+		return nil, err
+	}
+	if len(changedFiles) == 0 {
+		return &CheckResult{
+			Diagnostics: idx.allDiagnostics(),
+			Stats: CheckStats{
+				TotalDecls: len(idx.Symbols), TotalTests: idx.TotalTests,
+				SkippedTests: idx.TotalTests, SkippedTestsPct: 100.0,
+				MerkleRoot: hex.EncodeToString(idx.MerkleRoot[:8]),
+			},
+		}, nil
+	}
+
+	modFiles := make(map[string]*FileIndex, len(changedFiles))
+	overlaySyms := make(map[string]*DeclHIR, len(changedFiles)*16)
+	deletedSyms := make(map[string]*DeclHIR)
+	overlayExports := make(map[string]map[string]string)
+	syntaxDiags := make(map[string][]FileDiag, len(changedFiles))
+	rangesCount, reLowered := 0, 0
+
+	for _, path := range changedFiles {
+		oldFI := idx.Files[path]
+		src, exists := fork.Source(path)
+		if !exists {
+			if oldFI != nil {
+				for _, d := range oldFI.Decls {
+					deletedSyms[d.ID] = d
+				}
+			}
+			continue
+		}
+		tree, err := fork.Tree(path)
+		if err != nil {
+			return nil, err
+		}
+		ranges, err := fork.ChangedRanges(path)
+		if err != nil {
+			return nil, err
+		}
+		rangesCount += len(ranges)
+
+		newFI := LowerFile(path, idx.Lang, src, tree.RootNode(), oldFI, ranges)
+		modFiles[path] = newFI
+		if newFI.HasSyntax {
+			syntaxDiags[path] = syntaxDiagnostics(path, idx.Lang, src, tree.RootNode())
+		}
+		for _, d := range newFI.Decls {
+			if oldFI == nil || touchesAnyRange(d.StartByte, d.EndByte, ranges) || newFI.HasSyntax || oldFI.HasSyntax {
+				reLowered++
+			}
+			overlaySyms[d.ID] = d
+			if d.Kind != KindTest && d.Kind != KindVerify {
+				if overlayExports[newFI.Package] == nil {
+					overlayExports[newFI.Package] = make(map[string]string)
+				}
+				overlayExports[newFI.Package][d.Name] = d.ID
+				short := shortPkgName(newFI.Package)
+				if short != newFI.Package {
+					if overlayExports[short] == nil {
+						overlayExports[short] = make(map[string]string)
+					}
+					overlayExports[short][d.Name] = d.ID
+				}
+			}
+		}
+		if oldFI != nil {
+			for _, oldD := range oldFI.Decls {
+				if _, ok := overlaySyms[oldD.ID]; !ok {
+					deletedSyms[oldD.ID] = oldD
+				}
+			}
+		}
+	}
+
+	getSym := func(id string) (*DeclHIR, bool) {
+		if _, del := deletedSyms[id]; del {
+			return nil, false
+		}
+		if d, ok := overlaySyms[id]; ok {
+			return d, true
+		}
+		if d, ok := idx.Symbols[id]; ok {
+			return d, true
+		}
+		d, ok := getStdlibCatalog(idx.Lang).symbols[id]
+		return d, ok
+	}
+	getExport := func(pkg, name string) (*DeclHIR, bool) {
+		if m, ok := overlayExports[pkg]; ok {
+			if id, ok := m[name]; ok {
+				return getSym(id)
+			}
+		}
+		if d, ok := idx.lookupExport(pkg, name); ok {
+			if _, del := deletedSyms[d.ID]; del {
+				return nil, false
+			}
+			if od, over := overlaySyms[d.ID]; over {
+				return od, true
+			}
+			return d, true
+		}
+		return nil, false
+	}
+	resolveScope := func(fi *FileIndex, scope, name string) (*DeclHIR, bool) {
+		return resolveScopeWith(fi, scope, name, getExport)
+	}
+	getFile := func(path string) *FileIndex {
+		if fi, ok := modFiles[path]; ok {
+			return fi
+		}
+		return idx.Files[path]
+	}
+
+	for _, d := range overlaySyms {
+		if d.Kind == KindFn && !d.Pub && !d.HasExplicitUses {
+			if eff := computeInferredUses(d, getFile(d.File), resolveScope); !usesEqual(eff, d.EffUses) {
+				d.EffUses = eff
+				d.RecomputeSigDigest()
+			}
+		}
+	}
+
+	recheckSet := make(map[string]struct{}, 16)
+	dirtyForTests := make(map[string]struct{}, 16)
+	sigChanged, bodyOnly := 0, 0
+	for id, delD := range deletedSyms {
+		sigChanged++
+		dirtyForTests[id] = struct{}{}
+		for _, c := range idx.RevCallers[delD.ID] {
+			recheckSet[c] = struct{}{}
+		}
+		for _, u := range idx.RevTypes[delD.ID] {
+			recheckSet[u] = struct{}{}
+		}
+	}
+
+	var sigQueue []string
+	for id, newD := range overlaySyms {
+		oldD, existed := idx.Symbols[id]
+		if !existed || newD.SigDigest != oldD.SigDigest {
+			sigChanged++
+			recheckSet[id], dirtyForTests[id] = struct{}{}, struct{}{}
+			sigQueue = append(sigQueue, id)
+		} else if newD.BodyDigest != oldD.BodyDigest {
+			bodyOnly++
+			recheckSet[id], dirtyForTests[id] = struct{}{}, struct{}{}
+		}
+	}
+
+	seenSig := make(map[string]bool, len(sigQueue))
+	for len(sigQueue) > 0 {
+		cur := sigQueue[0]
+		sigQueue = sigQueue[1:]
+		if seenSig[cur] {
+			continue
+		}
+		seenSig[cur] = true
+		for _, callerID := range idx.RevCallers[cur] {
+			if _, del := deletedSyms[callerID]; del {
+				continue
+			}
+			recheckSet[callerID] = struct{}{}
+			if cd, ok := getSym(callerID); ok && cd.Kind == KindFn && !cd.Pub && !cd.HasExplicitUses {
+				if eff := computeInferredUses(cd, getFile(cd.File), resolveScope); !usesEqual(eff, cd.EffUses) {
+					cp := *cd
+					cp.EffUses = eff
+					cp.RecomputeSigDigest()
+					overlaySyms[callerID] = &cp
+					sigQueue = append(sigQueue, callerID)
+				}
+			}
+		}
+		for _, userID := range idx.RevTypes[cur] {
+			if _, del := deletedSyms[userID]; !del {
+				recheckSet[userID] = struct{}{}
+			}
+		}
+	}
+
+	recheckedByFile := make(map[string]map[string][]FileDiag)
+	touched := make(map[string]bool, len(changedFiles)+len(recheckSet))
+	for _, f := range changedFiles {
+		touched[f] = true
+	}
+	for id := range recheckSet {
+		if d, ok := getSym(id); ok {
+			src, _ := fork.Source(d.File)
+			touched[d.File] = true
+			if recheckedByFile[d.File] == nil {
+				recheckedByFile[d.File] = make(map[string][]FileDiag)
+			}
+			recheckedByFile[d.File][id] = checkDecl(d, getFile(d.File), src, resolveScope)
+		}
+	}
+
+	affectedTests := idx.selectAffectedTests(dirtyForTests, overlaySyms, deletedSyms, modFiles, resolveScope)
+
+	var mergedDiags []FileDiag
+	for path, oldList := range idx.DiagsByFile {
+		if !touched[path] {
+			mergedDiags = append(mergedDiags, oldList...)
+			continue
+		}
+		if _, exists := fork.Source(path); !exists {
+			continue
+		}
+		if sdiags, ok := syntaxDiags[path]; ok {
+			mergedDiags = append(mergedDiags, sdiags...)
+		} else {
+			for _, fd := range oldList {
+				if fd.DeclID == "" {
+					mergedDiags = append(mergedDiags, fd)
+				}
+			}
+		}
+		oldByDecl := make(map[string][]FileDiag)
+		for _, fd := range oldList {
+			if fd.DeclID != "" {
+				oldByDecl[fd.DeclID] = append(oldByDecl[fd.DeclID], fd)
+			}
+		}
+		for _, d := range getFile(path).Decls {
+			if _, was := recheckSet[d.ID]; was {
+				mergedDiags = append(mergedDiags, recheckedByFile[path][d.ID]...)
+			} else {
+				mergedDiags = append(mergedDiags, oldByDecl[d.ID]...)
+			}
+		}
+	}
+	for path, sdiags := range syntaxDiags {
+		if _, existed := idx.DiagsByFile[path]; !existed {
+			mergedDiags = append(mergedDiags, sdiags...)
+			for _, d := range modFiles[path].Decls {
+				mergedDiags = append(mergedDiags, recheckedByFile[path][d.ID]...)
+			}
+		}
+	}
+
+	totalTests, existing := idx.TotalTests, 0
+	for id, d := range overlaySyms {
+		if _, ok := idx.Symbols[id]; ok {
+			existing++
+		} else if d.Kind == KindTest || d.Kind == KindVerify {
+			totalTests++
+		}
+	}
+	for _, d := range deletedSyms {
+		if d.Kind == KindTest || d.Kind == KindVerify {
+			totalTests--
+		}
+	}
+	skipped := max(0, totalTests-len(affectedTests))
+	skipPct := 100.0
+	if totalTests > 0 {
+		skipPct = float64(skipped) * 100.0 / float64(totalTests)
+	}
+	return &CheckResult{
+		Diagnostics: mergedDiags, ModFiles: modFiles, OverlaySyms: overlaySyms,
+		Stats: CheckStats{
+			ChangedFiles: len(changedFiles), ChangedRangesCount: rangesCount,
+			DeclsReLowered: reLowered, SigChangedDecls: sigChanged, BodyOnlyDecls: bodyOnly,
+			DeclsRechecked: len(recheckSet),
+			TotalDecls:     len(idx.Symbols) + len(overlaySyms) - existing - len(deletedSyms),
+			AffectedTests:  affectedTests, TotalTests: totalTests,
+			SkippedTests: skipped, SkippedTestsPct: skipPct,
+			MerkleRoot: hex.EncodeToString(idx.MerkleRoot[:8]),
+		},
+	}, nil
+}
+
+func computeInferredUses(d *DeclHIR, fi *FileIndex, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) []ir.UsesRow {
+	eff := d.DirectUses
+	for _, cr := range d.RawCalls {
+		if callee, ok := resolveScope(fi, cr.Scope, cr.Name); ok {
+			eff = mergeUses(eff, callee.EffUses)
+		}
+	}
+	return eff
+}
+
+func (idx *WorkspaceIndex) selectAffectedTests(dirty map[string]struct{}, overlaySyms, deletedSyms map[string]*DeclHIR, modFiles map[string]*FileIndex, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) []string {
+	extraRev := make(map[string][]string)
+	for _, fi := range modFiles {
+		for _, d := range fi.Decls {
+			for _, cr := range d.RawCalls {
+				if target, ok := resolveScope(fi, cr.Scope, cr.Name); ok {
+					extraRev[target.ID] = append(extraRev[target.ID], d.ID)
+				}
+			}
+		}
+	}
+	visited := make(map[string]bool, 16)
+	queue := make([]string, 0, len(dirty))
+	for id := range dirty {
+		queue = append(queue, id)
+	}
+	var tests []string
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		if _, del := deletedSyms[cur]; !del {
+			d, ok := overlaySyms[cur]
+			if !ok {
+				d, ok = idx.Symbols[cur]
+			}
+			if ok && (d.Kind == KindTest || d.Kind == KindVerify) {
+				tests = append(tests, d.ID)
+			}
+		}
+		for _, nexts := range [][]string{idx.RevCallers[cur], idx.RevTypes[cur], extraRev[cur]} {
+			for _, nxt := range nexts {
+				if !visited[nxt] {
+					queue = append(queue, nxt)
+				}
+			}
+		}
+	}
+	sort.Strings(tests)
+	return tests
+}
+
+func (idx *WorkspaceIndex) AffectedTestsLive(symID string, live *CheckResult) []string {
+	if live == nil {
+		return idx.selectAffectedTests(map[string]struct{}{symID: {}}, nil, nil, nil, idx.resolveScopeExport)
+	}
+	getExp := func(pkg, name string) (*DeclHIR, bool) {
+		for _, d := range live.OverlaySyms {
+			if (d.Package == pkg || shortPkgName(d.Package) == pkg) && d.Name == name && d.Kind != KindTest && d.Kind != KindVerify {
+				return d, true
+			}
+		}
+		return idx.lookupExport(pkg, name)
+	}
+	resScope := func(fi *FileIndex, scope, name string) (*DeclHIR, bool) {
+		return resolveScopeWith(fi, scope, name, getExp)
+	}
+	return idx.selectAffectedTests(map[string]struct{}{symID: {}}, live.OverlaySyms, nil, live.ModFiles, resScope)
+}
+
+// InspectAt implements Plan 9 `acid` introspection on a live or base WorkspaceIndex
+// for both `kuda acid file.kd:line` CLI calls and `acid/inspect` LSP JSON-RPC requests.
+func (idx *WorkspaceIndex) InspectAt(file string, line int, live *CheckResult) (*InspectInfo, error) {
+	var fi *FileIndex
+	if live != nil {
+		fi = live.ModFiles[file]
+	}
+	if fi == nil {
+		fi = idx.Files[file]
+	}
+	if fi == nil {
+		// Allow matching by suffix (e.g. relative vs full path).
+		for k, candidate := range idx.Files {
+			if strings.HasSuffix(k, "/"+file) || strings.HasSuffix(file, "/"+k) || filepath.Base(k) == file {
+				file, fi = k, candidate
+				break
+			}
+		}
+	}
+	if fi == nil || len(fi.Decls) == 0 {
+		return nil, fmt.Errorf("file not indexed: %s", file)
+	}
+	enclosing := fi.Decls[0]
+	for _, d := range fi.Decls {
+		if line >= d.StartLine && line <= d.EndLine {
+			enclosing = d
+			break
+		}
+	}
+	lookupSym := func(id string) *DeclHIR {
+		if live != nil {
+			if d, ok := live.OverlaySyms[id]; ok {
+				return d
+			}
+		}
+		return idx.Symbols[id]
+	}
+	getExp := func(pkg, name string) (*DeclHIR, bool) {
+		if live != nil {
+			for _, d := range live.OverlaySyms {
+				if (d.Package == pkg || shortPkgName(d.Package) == pkg) && d.Name == name && d.Kind != KindTest && d.Kind != KindVerify {
+					return d, true
+				}
+			}
+		}
+		return idx.lookupExport(pkg, name)
+	}
+
+	var callees, callers []string
+	for _, cr := range enclosing.RawCalls {
+		if target, ok := resolveScopeWith(fi, cr.Scope, cr.Name, getExp); ok {
+			callees = append(callees, target.ID)
+		}
+	}
+	for _, cid := range idx.RevCallers[enclosing.ID] {
+		if cd := lookupSym(cid); cd != nil {
+			callers = append(callers, fmt.Sprintf("%s (%s:%d)", cd.ID, cd.File, cd.StartLine))
+		}
+	}
+	affected := idx.AffectedTestsLive(enclosing.ID, live)
+	skipPct := 100.0
+	if idx.TotalTests > 0 {
+		skipPct = float64(idx.TotalTests-len(affected)) * 100.0 / float64(idx.TotalTests)
+	}
+	fmtRows := func(rs []ir.UsesRow) []string {
+		if len(rs) == 0 {
+			return nil
+		}
+		out := make([]string, len(rs))
+		for i, r := range rs {
+			out[i] = r.String()
+		}
+		return out
+	}
+	declU, dirU, actU := fmtRows(enclosing.DeclaredUses), fmtRows(enclosing.DirectUses), fmtRows(enclosing.EffUses)
+	sig := enclosing.FormatSignature()
+	summary := fmt.Sprintf("acid %s:%d :: %s [%s/%s]\n  uses:     %v (declared=%v direct=%v)\n  graph:    %d callers, %d callees\n  tests:    %d/%d affected (%.2f%% skipped)",
+		file, line, sig, enclosing.SigHex(), enclosing.BodyHex(),
+		actU, declU, dirU, len(callers), len(callees), len(affected), idx.TotalTests, skipPct)
+
+	return &InspectInfo{
+		File: file, Line: line, Package: fi.Package, Symbol: enclosing.ID,
+		Kind: string(enclosing.Kind), Pub: enclosing.Pub, InferredSignature: sig,
+		SigDigest: enclosing.SigHex(), BodyDigest: enclosing.BodyHex(),
+		DeclaredUses: declU, DirectUses: dirU, ActiveUses: actU,
+		Callees: callees, Callers: callers, AffectedTests: affected,
+		TotalTests: idx.TotalTests, SkippedTestsPct: skipPct, AcidSummary: summary,
+	}, nil
+}
+
+func (idx *WorkspaceIndex) allDiagnostics() []FileDiag {
+	var out []FileDiag
+	for _, list := range idx.DiagsByFile {
+		out = append(out, list...)
+	}
+	return out
+}
+
+func computeWorkspaceMerkle(files map[string]*FileIndex) [32]byte {
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	rootH := sha256.New()
+	for _, p := range paths {
+		fi := files[p]
+		fh := sha256.New()
+		fh.Write([]byte(fi.Package + "\x00"))
+		for _, d := range fi.Decls {
+			fh.Write(d.SigDigest[:])
+			fh.Write(d.BodyDigest[:])
+		}
+		rootH.Write([]byte(p + "\x00"))
+		rootH.Write(fh.Sum(nil))
+	}
+	var out [32]byte
+	copy(out[:], rootH.Sum(nil))
+	return out
+}
+
+func resolveTypeDecl(fi *FileIndex, t string, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) (*DeclHIR, bool) {
+	base, _ := splitGenericType(unwrapTypeModifiers(t))
+	if base == "" {
+		return nil, false
+	}
+	scope, name := "", base
+	if idx := strings.LastIndex(base, "::"); idx >= 0 {
+		scope, name = base[:idx], base[idx+2:]
+	}
+	if d, ok := resolveScope(fi, scope, name); ok && (d.Kind == KindStruct || d.Kind == KindEnum || d.Kind == KindAlias) {
+		return d, true
+	}
+	return nil, false
+}
+
+func isValidTypeRef(t string, typeParams []string, fi *FileIndex, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) bool {
+	cur := unwrapTypeModifiers(t)
+	if cur == "" || isBuiltinType(cur) || slices.Contains(typeParams, cur) {
+		return true
+	}
+	base, args := splitGenericType(cur)
+	for _, a := range args {
+		if !isValidTypeRef(a, typeParams, fi, resolveScope) {
+			return false
+		}
+	}
+	if base == "chan" || base == "Idx" || isBuiltinType(base) || slices.Contains(typeParams, base) {
+		return true
+	}
+	_, ok := resolveTypeDecl(fi, base, resolveScope)
+	return ok
+}
+
+func expandTypeAlias(fi *FileIndex, t string, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) string {
+	cur := strings.TrimSpace(t)
+	for depth := 0; depth < 6 && cur != ""; depth++ {
+		pfx, inner := splitLeadingTypeModifiers(cur)
+		base, args := splitGenericType(inner)
+		if isBuiltinType(base) || base == "chan" || base == "Idx" {
+			break
+		}
+		scope, name := "", base
+		if idx := strings.LastIndex(base, "::"); idx >= 0 {
+			scope, name = base[:idx], base[idx+2:]
+		}
+		ad, ok := resolveScope(fi, scope, name)
+		if !ok || ad.Kind != KindAlias || ad.ExplicitRet == "" {
+			break
+		}
+		target := ad.ExplicitRet
+		if len(ad.TypeParams) > 0 && len(args) == len(ad.TypeParams) {
+			tpSet := make(map[string]bool, len(ad.TypeParams))
+			bindings := make(map[string]string, len(ad.TypeParams))
+			for i, tp := range ad.TypeParams {
+				tpSet[tp] = true
+				bindings[tp] = args[i]
+			}
+			target = substGenericType(target, tpSet, bindings)
+		}
+		next := pfx + target
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
+func splitLeadingTypeModifiers(t string) (prefix, rest string) {
+	rest = strings.TrimSpace(t)
+	for {
+		matched := false
+		for _, pfx := range []string{"!", "?", "&mut ", "&", "*mut ", "*", "[]mut ", "[]"} {
+			if strings.HasPrefix(rest, pfx) {
+				prefix += pfx
+				rest = strings.TrimSpace(strings.TrimPrefix(rest, pfx))
+				matched = true
+				break
+			}
+		}
+		if !matched && strings.HasPrefix(rest, "[") && !strings.HasPrefix(rest, "[]") {
+			if idx := strings.IndexByte(rest, ']'); idx >= 0 {
+				prefix += rest[:idx+1]
+				rest = strings.TrimSpace(rest[idx+1:])
+				matched = true
+			}
+		}
+		if !matched {
+			return prefix, rest
+		}
+	}
+}
+
+func makeTypeParamSet(tps []string) map[string]bool {
+	if len(tps) == 0 {
+		return nil
+	}
+	m := make(map[string]bool, len(tps))
+	for _, tp := range tps {
+		m[tp] = true
+	}
+	return m
+}
+
+func containsUnboundTypeParam(t string, tpSet map[string]bool) bool {
+	if len(tpSet) == 0 {
+		return false
+	}
+	_, rest := splitLeadingTypeModifiers(t)
+	base, args := splitGenericType(rest)
+	if tpSet[base] {
+		return true
+	}
+	for _, a := range args {
+		if containsUnboundTypeParam(a, tpSet) {
+			return true
+		}
+	}
+	return false
+}
+
+func substGenericType(pattern string, tpSet map[string]bool, bindings map[string]string) string {
+	if len(tpSet) == 0 || len(bindings) == 0 {
+		return pattern
+	}
+	pfx, rest := splitLeadingTypeModifiers(pattern)
+	base, args := splitGenericType(rest)
+	if len(args) == 0 {
+		if tpSet[base] {
+			if bound, ok := bindings[base]; ok && bound != "" {
+				return pfx + bound
+			}
+		}
+		return pattern
+	}
+	subArgs := make([]string, len(args))
+	for i, a := range args {
+		subArgs[i] = substGenericType(a, tpSet, bindings)
+	}
+	return pfx + base + "<" + strings.Join(subArgs, ", ") + ">"
+}
+
+func unifyGenericType(pattern, actual string, tpSet map[string]bool, bindings map[string]string, fi *FileIndex, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) {
+	if len(tpSet) == 0 || actual == "" || actual == "any" {
+		return
+	}
+	pattern = strings.TrimSpace(pattern)
+	actual = expandTypeAlias(fi, strings.TrimSpace(actual), resolveScope)
+	if tpSet[pattern] {
+		if _, exists := bindings[pattern]; !exists {
+			bindings[pattern] = actual
+		}
+		return
+	}
+	// Peel one outer modifier layer when compatible (including []mut T -> []P, [N]T -> []P, &mut T -> &P, *mut T -> *P).
+	for _, mod := range []struct{ p, aAlt string }{
+		{"!", "!"}, {"?", "?"},
+		{"&mut ", "&mut "}, {"&", "&mut "}, {"&", "&"},
+		{"*mut ", "*mut "}, {"*", "*mut "}, {"*", "*"},
+		{"[]mut ", "[]mut "}, {"[]", "[]mut "}, {"[]", "[]"},
+	} {
+		if strings.HasPrefix(pattern, mod.p) && strings.HasPrefix(actual, mod.aAlt) {
+			unifyGenericType(strings.TrimPrefix(pattern, mod.p), strings.TrimPrefix(actual, mod.aAlt), tpSet, bindings, fi, resolveScope)
+			return
+		}
+	}
+	if strings.HasPrefix(pattern, "[]") && !strings.HasPrefix(pattern, "[]mut ") && strings.HasPrefix(actual, "[") && !strings.HasPrefix(actual, "[]") {
+		if idx := strings.IndexByte(actual, ']'); idx >= 0 {
+			unifyGenericType(strings.TrimPrefix(pattern, "[]"), actual[idx+1:], tpSet, bindings, fi, resolveScope)
+			return
+		}
+	}
+	if strings.HasPrefix(pattern, "[") && !strings.HasPrefix(pattern, "[]") && strings.HasPrefix(actual, "[") && !strings.HasPrefix(actual, "[]") {
+		pi, ai := strings.IndexByte(pattern, ']'), strings.IndexByte(actual, ']')
+		if pi >= 0 && ai >= 0 && pattern[:pi+1] == actual[:ai+1] {
+			unifyGenericType(pattern[pi+1:], actual[ai+1:], tpSet, bindings, fi, resolveScope)
+			return
+		}
+	}
+	pBase, pArgs := splitGenericType(pattern)
+	aBase, aArgs := splitGenericType(actual)
+	if len(pArgs) > 0 && len(pArgs) == len(aArgs) && shortPkgName(pBase) == shortPkgName(aBase) {
+		for i := range pArgs {
+			unifyGenericType(pArgs[i], aArgs[i], tpSet, bindings, fi, resolveScope)
+		}
+	}
+}
+
+type derivedSig struct {
+	params        []string
+	optionalParam bool
+	ret           string
+}
+
+var deriveSuffixRules = []struct {
+	suffix string
+	derive string
+	kind   string
+}{
+	{"_debug_fields", "Debug", "usize0"},
+	{"_json_schema", "Json", "str0"},
+	{"_wire_align", "Wire", "u32_0"},
+	{"_wire_size", "Wire", "u32_0"},
+	{"_to_json", "Json", "to_json"},
+	{"_debug", "Debug", "debug"},
+	{"_eq", "Eq", "eq"},
+}
+
+func resolveDerivedCall(fi *FileIndex, scope, name string, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) (derivedSig, bool) {
+	for _, rule := range deriveSuffixRules {
+		if !strings.HasSuffix(name, rule.suffix) || len(name) <= len(rule.suffix) {
+			continue
+		}
+		prefix := strings.TrimSuffix(name, rule.suffix)
+		var td *DeclHIR
+		var selfType string
+		if d, ok := resolveScope(fi, scope, prefix); ok && (d.Kind == KindStruct || d.Kind == KindEnum) && slices.Contains(d.Derives, rule.derive) {
+			td = d
+			selfType = qualName(scope, d.Name)
+		} else if idx := strings.Index(prefix, "__"); idx > 0 {
+			baseName, mangled := prefix[:idx], prefix[idx+2:]
+			if d, ok := resolveScope(fi, scope, baseName); ok && (d.Kind == KindStruct || d.Kind == KindEnum) && len(d.TypeParams) > 0 && slices.Contains(d.Derives, rule.derive) {
+				td = d
+				selfType = qualName(scope, d.Name)
+				parts := strings.Split(mangled, "__")
+				if len(parts) == len(d.TypeParams) {
+					allSimple := true
+					for _, p := range parts {
+						if !isBuiltinType(p) {
+							if _, ok2 := resolveTypeDecl(fi, p, resolveScope); !ok2 {
+								allSimple = false
+								break
+							}
+						}
+					}
+					if allSimple {
+						selfType = selfType + "<" + strings.Join(parts, ", ") + ">"
+					}
+				}
+			}
+		}
+		if td == nil {
+			continue
+		}
+		switch rule.kind {
+		case "usize0":
+			return derivedSig{ret: "usize"}, true
+		case "str0":
+			return derivedSig{ret: "str"}, true
+		case "u32_0":
+			return derivedSig{ret: "u32"}, true
+		case "to_json":
+			return derivedSig{params: []string{selfType, "[]mut u8"}, ret: "usize"}, true
+		case "debug":
+			return derivedSig{params: []string{selfType}, optionalParam: true, ret: "str"}, true
+		case "eq":
+			return derivedSig{params: []string{selfType, selfType}, ret: "bool"}, true
+		}
+	}
+	return derivedSig{}, false
+}
+
+func isDerivedWireSizeConst(fi *FileIndex, scope, name string, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) bool {
+	if !strings.HasSuffix(name, "_WIRE_SIZE") || len(name) <= len("_WIRE_SIZE") {
+		return false
+	}
+	upperTarget := strings.TrimSuffix(name, "_WIRE_SIZE")
+	if scope == "" || scope == fi.Package {
+		for _, d := range fi.Decls {
+			if d.Kind == KindStruct && slices.Contains(d.Derives, "Wire") {
+				up := strings.ToUpper(d.Name)
+				if up == upperTarget || (len(d.TypeParams) > 0 && strings.HasPrefix(upperTarget, up+"__")) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func syntaxDiagnostics(file string, lang *gts.Language, src []byte, root *gts.Node) []FileDiag {
+	w := walk.NewWalker(lang, src)
+	err := w.SyntaxError(root)
+	line, col := 1, 1
+	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
+		if n.IsError() || n.IsMissing() || w.Type(n) == "ERROR" {
+			line, col = w.Pos(n)
+			return gts.WalkStop
+		}
+		return gts.WalkContinue
+	})
+	msg := "syntax error"
+	if err != nil {
+		msg = err.Error()
+	}
+	d := diag.Diagnostic{Code: "KD1001", Severity: diag.SeverityError, Line: line, Col: col, Message: msg, Hint: "check missing delimiter or semicolon"}
+	return []FileDiag{{File: file, Diag: d, Rendered: diag.Render(src, d)}}
+}
+
+func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) []FileDiag {
+	var out []FileDiag
+	emit := func(code string, line, col int, msg, hint string) {
+		dg := diag.Diagnostic{Code: code, Severity: diag.SeverityError, Line: line, Col: col, Message: msg, Hint: hint}
+		out = append(out, FileDiag{File: d.File, DeclID: d.ID, Diag: dg, Rendered: diag.Render(src, dg)})
+	}
+
+	switch d.Kind {
+	case KindStruct:
+		var wireBytes uint32
+		allPrim := true
+		for _, f := range d.Fields {
+			if sz, ok := fixedWirePrimitiveSize(f.Type); ok {
+				wireBytes += sz
+			} else {
+				allPrim = false
+				if !isValidTypeRef(f.Type, d.TypeParams, fi, resolveScope) {
+					emit("KD2001", f.Line, f.Col, fmt.Sprintf("unknown field type %q in struct %s", f.Type, d.Name), "import or declare the type")
+				}
+			}
+		}
+		if d.HasWireSize && allPrim && wireBytes != d.WireSize {
+			emit("KD2101", d.NameLine, d.NameCol,
+				fmt.Sprintf("@wire(size=%d) mismatch on struct %s: fields sum to %d bytes", d.WireSize, d.Name, wireBytes),
+				fmt.Sprintf("update @wire(size=%d) or field widths", wireBytes))
+		}
+		return out
+	case KindEnum, KindCap:
+		members := d.Variants
+		if d.Kind == KindCap {
+			members = d.Fields
+		}
+		for _, m := range members {
+			if m.Type == "" {
+				continue
+			}
+			for _, part := range splitGenericArgs(m.Type) {
+				if !isValidTypeRef(part, d.TypeParams, fi, resolveScope) {
+					emit("KD2001", m.Line, m.Col, fmt.Sprintf("unknown type %q in %s %s", part, d.Kind, d.Name), "")
+				}
+			}
+		}
+		return out
+	case KindConst, KindGlobal, KindAlias, KindExtern:
+		return out
+	}
+
+	var compat func(want, got string, expr *ExprHIR) bool
+	compat = func(want, got string, expr *ExprHIR) bool {
+		w0 := expandTypeAlias(fi, unwrapResultOpt(want), resolveScope)
+		g0 := expandTypeAlias(fi, unwrapResultOpt(got), resolveScope)
+		if w0 == g0 || w0 == "any" || g0 == "any" {
+			return true
+		}
+		if isNumericType(w0) && expr != nil && (expr.Kind == ExprInt || expr.Kind == ExprFloat) {
+			return true
+		}
+		if wt, ok1 := ir.LookupPrimitive(w0); ok1 {
+			if gt, ok2 := ir.LookupPrimitive(g0); ok2 && wt.EffectiveKind() == gt.EffectiveKind() && (wt.IsWireEndian() || gt.IsWireEndian()) {
+				return true
+			}
+		}
+		// Mutable slice -> immutable slice ([]mut T -> []U), and fixed array -> immutable slice ([N]T -> []U).
+		if strings.HasPrefix(w0, "[]") && !strings.HasPrefix(w0, "[]mut ") {
+			wElem := strings.TrimSpace(strings.TrimPrefix(w0, "[]"))
+			if strings.HasPrefix(g0, "[]mut ") {
+				return compat(wElem, strings.TrimPrefix(g0, "[]mut "), nil)
+			}
+			if strings.HasPrefix(g0, "[]") {
+				return compat(wElem, strings.TrimPrefix(g0, "[]"), nil)
+			}
+			if strings.HasPrefix(g0, "[") {
+				if idx := strings.IndexByte(g0, ']'); idx >= 0 {
+					return compat(wElem, g0[idx+1:], nil)
+				}
+			}
+		}
+		if strings.HasPrefix(w0, "[]mut ") && strings.HasPrefix(g0, "[]mut ") {
+			return compat(strings.TrimPrefix(w0, "[]mut "), strings.TrimPrefix(g0, "[]mut "), nil)
+		}
+		// Mutable reference/pointer -> immutable reference/pointer (&mut T -> &U, *mut T -> *U).
+		if strings.HasPrefix(w0, "&") && !strings.HasPrefix(w0, "&mut ") {
+			if strings.HasPrefix(g0, "&mut ") {
+				return compat(strings.TrimPrefix(w0, "&"), strings.TrimPrefix(g0, "&mut "), nil)
+			}
+			if strings.HasPrefix(g0, "&") {
+				return compat(strings.TrimPrefix(w0, "&"), strings.TrimPrefix(g0, "&"), nil)
+			}
+		}
+		if strings.HasPrefix(w0, "*") && !strings.HasPrefix(w0, "*mut ") {
+			if strings.HasPrefix(g0, "*mut ") {
+				return compat(strings.TrimPrefix(w0, "*"), strings.TrimPrefix(g0, "*mut "), nil)
+			}
+			if strings.HasPrefix(g0, "*") {
+				return compat(strings.TrimPrefix(w0, "*"), strings.TrimPrefix(g0, "*"), nil)
+			}
+		}
+		// Generic and cross-package user-defined structs/enums.
+		wBase, wArgs := splitGenericType(w0)
+		gBase, gArgs := splitGenericType(g0)
+		sameBase := wBase == gBase
+		if !sameBase && shortPkgName(wBase) == shortPkgName(gBase) {
+			wd, wok := resolveTypeDecl(fi, wBase, resolveScope)
+			gd, gok := resolveTypeDecl(fi, gBase, resolveScope)
+			if wok && gok && wd.ID == gd.ID {
+				sameBase = true
+			} else if (wok || gok) && (strings.Contains(wBase, "::") != strings.Contains(gBase, "::")) {
+				sameBase = true
+			}
+		}
+		if sameBase && (len(wArgs) > 0 || len(gArgs) > 0 || wBase != gBase) {
+			if len(wArgs) == 0 || len(gArgs) == 0 {
+				return true
+			}
+			if len(wArgs) != len(gArgs) {
+				return false
+			}
+			for i := range wArgs {
+				if !compat(wArgs[i], gArgs[i], nil) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+
+	enforceUses := d.Pub || d.HasExplicitUses
+	haveUses := d.EffUses
+	scope := make(map[string]string, len(d.Params)+12)
+	for _, p := range d.Params {
+		scope[p.Name] = p.Type
+	}
+	// Module-level consts/globals in scope.
+	for _, md := range fi.Decls {
+		if (md.Kind == KindConst || md.Kind == KindGlobal) && md.ExplicitRet != "" {
+			scope[md.Name] = md.ExplicitRet
+		}
+	}
+
+	var checkStmts func([]*StmtHIR)
+	var eval func(e *ExprHIR, expected string) string
+
+	eval = func(e *ExprHIR, expected string) string {
+		if e == nil {
+			return "void"
+		}
+		switch e.Kind {
+		case ExprInt:
+			if expected != "" && isNumericType(unwrapResultOpt(expected)) {
+				return unwrapResultOpt(expected)
+			}
+			return intLiteralType(e.Text)
+		case ExprFloat:
+			if expected == "f32" || expected == "f64" {
+				return expected
+			}
+			if strings.HasSuffix(e.Text, "f32") {
+				return "f32"
+			}
+			return "f64"
+		case ExprUnit:
+			return unitLiteralType(e.Text)
+		case ExprBool:
+			return "bool"
+		case ExprStr:
+			return "str"
+		case ExprBytes:
+			return "[]u8"
+		case ExprNull:
+			return expected
+		case ExprIdent:
+			if t, ok := scope[e.Name]; ok {
+				return t
+			}
+			if cd, ok := resolveScope(fi, "", e.Name); ok && (cd.Kind == KindConst || cd.Kind == KindGlobal) {
+				return cd.ExplicitRet
+			}
+			if isDerivedWireSizeConst(fi, "", e.Name, resolveScope) {
+				return "usize"
+			}
+			emit("KD2002", e.Line, e.Col, fmt.Sprintf("undefined identifier %q", e.Name), "declare variable with let")
+			return ""
+		case ExprScopedIdent:
+			if ed, ok := resolveTypeDecl(fi, e.Scope, resolveScope); ok && ed.Kind == KindEnum {
+				for _, v := range ed.Variants {
+					if v.Name == e.Name {
+						if expExp := expandTypeAlias(fi, unwrapResultOpt(expected), resolveScope); expExp != "" {
+							if eb, _ := splitGenericType(expExp); shortPkgName(eb) == ed.Name {
+								return expected
+							}
+						}
+						return ed.Name
+					}
+				}
+				emit("KD2003", e.Line, e.Col, fmt.Sprintf("enum %s has no variant %q", ed.Name, e.Name), "")
+				return ed.Name
+			}
+			if cd, ok := resolveScope(fi, e.Scope, e.Name); ok {
+				return cd.ExplicitRet
+			}
+			if isDerivedWireSizeConst(fi, e.Scope, e.Name, resolveScope) {
+				return "usize"
+			}
+			return e.Scope
+		case ExprStructLit:
+			sd, ok := resolveTypeDecl(fi, e.Name, resolveScope)
+			if !ok || sd.Kind != KindStruct {
+				emit("KD2001", e.Line, e.Col, fmt.Sprintf("unknown struct %q", e.Name), "")
+				return ""
+			}
+			tpSet := makeTypeParamSet(sd.TypeParams)
+			tpBindings := make(map[string]string, len(sd.TypeParams))
+			retPrefix := e.Name
+			if expExp := expandTypeAlias(fi, unwrapResultOpt(expected), resolveScope); len(sd.TypeParams) > 0 && expExp != "" {
+				if eBase, eArgs := splitGenericType(expExp); len(eArgs) == len(sd.TypeParams) && shortPkgName(eBase) == sd.Name {
+					retPrefix = eBase
+					for i, tp := range sd.TypeParams {
+						tpBindings[tp] = eArgs[i]
+					}
+				}
+			}
+			fmap := make(map[string]string, len(sd.Fields))
+			for _, f := range sd.Fields {
+				fmap[f.Name] = f.Type
+			}
+			for _, f := range e.Fields {
+				rawFT, exists := fmap[f.Name]
+				if !exists {
+					emit("KD2003", f.Line, f.Col, fmt.Sprintf("struct %s has no field %q", sd.Name, f.Name), "")
+					continue
+				}
+				ft := substGenericType(rawFT, tpSet, tpBindings)
+				evalHint := ft
+				if containsUnboundTypeParam(ft, tpSet) {
+					evalHint = ""
+				}
+				got := eval(f.Value, evalHint)
+				if evalHint == "" && got != "" {
+					unifyGenericType(rawFT, got, tpSet, tpBindings, fi, resolveScope)
+					ft = substGenericType(rawFT, tpSet, tpBindings)
+				}
+				if got != "" && !containsUnboundTypeParam(ft, tpSet) && !compat(ft, got, f.Value) {
+					emit("KD2004", f.Line, f.Col, fmt.Sprintf("field %s.%s expects %s, got %s", sd.Name, f.Name, ft, got), "")
+				}
+			}
+			if len(sd.TypeParams) > 0 {
+				resolvedArgs := make([]string, 0, len(sd.TypeParams))
+				for _, tp := range sd.TypeParams {
+					if b, ok := tpBindings[tp]; ok && b != "" {
+						resolvedArgs = append(resolvedArgs, b)
+					}
+				}
+				if len(resolvedArgs) == len(sd.TypeParams) {
+					base, _ := splitGenericType(retPrefix)
+					return base + "<" + strings.Join(resolvedArgs, ", ") + ">"
+				}
+			}
+			return sd.Name
+		case ExprField:
+			ot := expandTypeAlias(fi, unwrapRefPtr(eval(e.Left, "")), resolveScope)
+			if ot == "" {
+				return ""
+			}
+			if ot == "any" {
+				return "any"
+			}
+			if (strings.HasPrefix(ot, "[]") || strings.HasPrefix(ot, "[") || ot == "str") && e.Name == "len" {
+				return "usize"
+			}
+			if ot == "mat4f" && e.Name == "col" {
+				return "[4]vec4f"
+			}
+			if ot == "vec4f" || ot == "vec4i" {
+				if len(e.Name) == 1 && strings.ContainsAny(e.Name, "xyzwrgba") {
+					if ot == "vec4i" {
+						return "i32"
+					}
+					return "f32"
+				}
+				if len(e.Name) == 4 {
+					allSwiz := true
+					for i := 0; i < 4; i++ {
+						if !strings.ContainsRune("xyzwrgba", rune(e.Name[i])) {
+							allSwiz = false
+							break
+						}
+					}
+					if allSwiz {
+						return ot
+					}
+				}
+			}
+			if sd, ok := resolveTypeDecl(fi, ot, resolveScope); ok && sd.Kind == KindStruct {
+				var tpSet map[string]bool
+				var tpBindings map[string]string
+				if len(sd.TypeParams) > 0 {
+					if _, tArgs := splitGenericType(ot); len(tArgs) == len(sd.TypeParams) {
+						tpSet = makeTypeParamSet(sd.TypeParams)
+						tpBindings = make(map[string]string, len(sd.TypeParams))
+						for i, tp := range sd.TypeParams {
+							tpBindings[tp] = tArgs[i]
+						}
+					}
+				}
+				for _, f := range sd.Fields {
+					if f.Name == e.Name {
+						if tpSet != nil {
+							return substGenericType(f.Type, tpSet, tpBindings)
+						}
+						return f.Type
+					}
+				}
+				emit("KD2003", e.Line, e.Col, fmt.Sprintf("struct %s has no field %q", sd.Name, e.Name), "")
+			}
+			return ""
+		case ExprIndex:
+			ot := unwrapRefPtr(eval(e.Left, ""))
+			_ = eval(e.Right, "usize")
+			if strings.HasPrefix(ot, "[]mut ") {
+				return strings.TrimPrefix(ot, "[]mut ")
+			}
+			if strings.HasPrefix(ot, "[]") {
+				return strings.TrimPrefix(ot, "[]")
+			}
+			if strings.HasPrefix(ot, "[") {
+				if idx := strings.IndexByte(ot, ']'); idx >= 0 {
+					return ot[idx+1:]
+				}
+			}
+			return ""
+		case ExprSlice:
+			ot := eval(e.Left, "")
+			if e.Right != nil {
+				_ = eval(e.Right, "usize")
+			}
+			if e.Extra != nil {
+				_ = eval(e.Extra, "usize")
+			}
+			return ot
+		case ExprCast:
+			_ = eval(e.Left, "")
+			return e.CastType
+		case ExprTry:
+			return unwrapResultOpt(eval(e.Left, ""))
+		case ExprCall:
+			// 1. Method call (`recv.method(args...)`) or indirect call:
+			if e.Op == "." {
+				recvTy := unwrapRefPtr(eval(e.Left, ""))
+				for _, arg := range e.Args {
+					_ = eval(arg, "")
+				}
+				return builtinMethodReturn(recvTy, e.Name, expected)
+			}
+			if e.Op == "indirect" {
+				_ = eval(e.Left, "")
+				for _, arg := range e.Args {
+					_ = eval(arg, "")
+				}
+				return "any"
+			}
+			// 2. Builtin prelude functions (`println`, `assert`, `len`, `some`, `clunk`, ...)
+			if e.Scope == "" && isBuiltinFunc(e.Name) {
+				var firstTy string
+				for i, arg := range e.Args {
+					t := eval(arg, "")
+					if i == 0 {
+						firstTy = t
+					}
+				}
+				switch e.Name {
+				case "len":
+					return "usize"
+				case "some":
+					if firstTy != "" {
+						return "?" + firstTy
+					}
+					return "any"
+				case "min", "max":
+					return firstTy
+				default:
+					return "void"
+				}
+			}
+			// 3. Enum::Variant(payload) constructor call:
+			if e.Scope != "" {
+				if ed, ok := resolveTypeDecl(fi, e.Scope, resolveScope); ok && ed.Kind == KindEnum {
+					for _, arg := range e.Args {
+						_ = eval(arg, "")
+					}
+					if expExp := expandTypeAlias(fi, unwrapResultOpt(expected), resolveScope); expExp != "" {
+						if eb, _ := splitGenericType(expExp); shortPkgName(eb) == ed.Name {
+							return expected
+						}
+					}
+					return ed.Name
+				}
+			}
+			// 4. Declared workspace or embedded stdlib function:
+			if callee, ok := resolveScope(fi, e.Scope, e.Name); ok && (callee.Kind == KindFn || callee.Kind == KindExtern) {
+				if len(e.Args) != len(callee.Params) {
+					emit("KD2006", e.Line, e.Col,
+						fmt.Sprintf("call to %s expects %d args, got %d", callee.Name, len(callee.Params), len(e.Args)),
+						"signature: "+callee.FormatSignature())
+				}
+				calleeRet := callee.ExplicitRet
+				if calleeRet == "" {
+					calleeRet = callee.InferredRet
+				}
+				tpSet := makeTypeParamSet(callee.TypeParams)
+				var tpBindings map[string]string
+				if len(tpSet) > 0 {
+					tpBindings = make(map[string]string, len(tpSet))
+					if expected != "" && expected != "void" && calleeRet != "" {
+						unifyGenericType(calleeRet, expected, tpSet, tpBindings, fi, resolveScope)
+					}
+				}
+				for i, arg := range e.Args {
+					rawWant := ""
+					if i < len(callee.Params) {
+						rawWant = callee.Params[i].Type
+					}
+					want := substGenericType(rawWant, tpSet, tpBindings)
+					evalHint := want
+					if containsUnboundTypeParam(want, tpSet) {
+						evalHint = ""
+					}
+					got := eval(arg, evalHint)
+					if evalHint == "" && got != "" {
+						unifyGenericType(rawWant, got, tpSet, tpBindings, fi, resolveScope)
+						want = substGenericType(rawWant, tpSet, tpBindings)
+					}
+					if want != "" && got != "" && !containsUnboundTypeParam(want, tpSet) && !compat(want, got, arg) {
+						emit("KD2004", arg.Line, arg.Col, fmt.Sprintf("arg %d of %s expects %s, got %s", i+1, callee.Name, want, got), "")
+					}
+				}
+				if enforceUses {
+					for _, req := range callee.EffUses {
+						if !ir.UsesSubsumes(haveUses, req) {
+							emit("KD4201", e.Line, e.Col,
+								fmt.Sprintf("Plan 9 capability %q required by %s is not authorized in %s (uses %v)", req.String(), callee.Name, d.Name, d.UsesStrings()),
+								fmt.Sprintf("add `uses %s` to %s", req.String(), d.Name))
+						}
+					}
+				}
+				if len(tpSet) > 0 && calleeRet != "" {
+					return substGenericType(calleeRet, tpSet, tpBindings)
+				}
+				return calleeRet
+			}
+			// 5. Synthesized @derive(Eq, Wire, Debug, Json) helper functions (including monomorphized Base__Arg_eq):
+			if dsig, ok := resolveDerivedCall(fi, e.Scope, e.Name, resolveScope); ok {
+				if dsig.optionalParam {
+					if len(e.Args) > 1 {
+						emit("KD2006", e.Line, e.Col, fmt.Sprintf("call to %s expects 0 or 1 args, got %d", e.Name, len(e.Args)), "")
+					}
+					for i, arg := range e.Args {
+						want := ""
+						if i == 0 && len(dsig.params) > 0 {
+							want = dsig.params[0]
+						}
+						if got := eval(arg, want); want != "" && got != "" && !compat(want, got, arg) {
+							emit("KD2004", arg.Line, arg.Col, fmt.Sprintf("arg %d of %s expects %s, got %s", i+1, e.Name, want, got), "")
+						}
+					}
+				} else {
+					if len(e.Args) != len(dsig.params) {
+						emit("KD2006", e.Line, e.Col, fmt.Sprintf("call to %s expects %d args, got %d", e.Name, len(dsig.params), len(e.Args)), "")
+					}
+					for i, arg := range e.Args {
+						want := ""
+						if i < len(dsig.params) {
+							want = dsig.params[i]
+						}
+						if got := eval(arg, want); want != "" && got != "" && !compat(want, got, arg) {
+							emit("KD2004", arg.Line, arg.Col, fmt.Sprintf("arg %d of %s expects %s, got %s", i+1, e.Name, want, got), "")
+						}
+					}
+				}
+				return dsig.ret
+			}
+			// 6. Builtin standard/system intrinsic scopes (`wire::u32le`, `simd::fma`, `plan9::open`, `memfs::*`, `verify::*`, ...):
+			if e.Scope != "" && isBuiltinScope(e.Scope) {
+				for _, arg := range e.Args {
+					_ = eval(arg, "")
+				}
+				return builtinScopedReturn(e.Scope, e.Name, expected)
+			}
+			if e.Scope != "" && !isImported(fi, e.Scope) && e.Scope != fi.Package {
+				emit("KD2005", e.Line, e.Col, fmt.Sprintf("package %q is not imported in %s", e.Scope, d.File), "add import "+e.Scope)
+				return ""
+			}
+			emit("KD2002", e.Line, e.Col, fmt.Sprintf("undefined function %s", qualName(e.Scope, e.Name)), "")
+			return ""
+		case ExprUnary:
+			t := eval(e.Left, expected)
+			if e.Op == "!" && t != "" && t != "bool" {
+				emit("KD2004", e.Line, e.Col, "operator ! requires bool, got "+t, "")
+				return "bool"
+			}
+			return t
+		case ExprBinary:
+			lt := eval(e.Left, expected)
+			rt := eval(e.Right, lt)
+			switch e.Op {
+			case "&&", "||":
+				if (lt != "" && lt != "bool") || (rt != "" && rt != "bool") {
+					emit("KD2004", e.Line, e.Col, fmt.Sprintf("logical %s requires bool operands, got %s and %s", e.Op, lt, rt), "")
+				}
+				return "bool"
+			case "==", "!=":
+				if lt != "" && rt != "" && !compat(lt, rt, e.Right) {
+					emit("KD2004", e.Line, e.Col, fmt.Sprintf("cannot compare %s %s %s", lt, e.Op, rt), "")
+				}
+				return "bool"
+			case "<", "<=", ">", ">=":
+				if lt != "" && rt != "" && !compat(lt, rt, e.Right) {
+					emit("KD2004", e.Line, e.Col, fmt.Sprintf("ordered comparison %s requires matching types, got %s and %s", e.Op, lt, rt), "")
+				}
+				return "bool"
+			default:
+				if lt != "" && rt != "" && !compat(lt, rt, e.Right) {
+					emit("KD2004", e.Line, e.Col, fmt.Sprintf("operator %s mismatch: %s vs %s", e.Op, lt, rt), "")
+				}
+				return lt
+			}
+		case ExprIf:
+			if got := eval(e.Left, "bool"); got != "" && got != "bool" {
+				emit("KD2004", e.Line, e.Col, "if condition requires bool, got "+got, "")
+			}
+			checkStmts(e.Then)
+			t1 := ""
+			if e.Right != nil {
+				t1 = eval(e.Right, expected)
+			}
+			checkStmts(e.Else)
+			if e.Extra != nil {
+				_ = eval(e.Extra, expected)
+			}
+			return t1
+		case ExprMatch:
+			st := expandTypeAlias(fi, eval(e.Left, ""), resolveScope)
+			ed, _ := resolveTypeDecl(fi, st, resolveScope)
+			var enumTPSet map[string]bool
+			var enumTPBind map[string]string
+			if ed != nil && len(ed.TypeParams) > 0 {
+				if _, tArgs := splitGenericType(st); len(tArgs) == len(ed.TypeParams) {
+					enumTPSet = makeTypeParamSet(ed.TypeParams)
+					enumTPBind = make(map[string]string, len(ed.TypeParams))
+					for i, tp := range ed.TypeParams {
+						enumTPBind[tp] = tArgs[i]
+					}
+				}
+			}
+			var resTy string
+			for _, arm := range e.Arms {
+				prev, had := scope[arm.Bind]
+				if arm.Bind != "" && ed != nil && ed.Kind == KindEnum {
+					for _, v := range ed.Variants {
+						if v.Name == arm.Variant && v.Type != "" {
+							firstPayload := splitGenericArgs(v.Type)[0]
+							if enumTPSet != nil {
+								firstPayload = substGenericType(firstPayload, enumTPSet, enumTPBind)
+							}
+							scope[arm.Bind] = firstPayload
+						}
+					}
+				}
+				if arm.Guard != nil {
+					_ = eval(arm.Guard, "bool")
+				}
+				checkStmts(arm.Body)
+				if arm.Value != nil {
+					if t := eval(arm.Value, expected); resTy == "" {
+						resTy = t
+					}
+				}
+				if arm.Bind != "" {
+					if had {
+						scope[arm.Bind] = prev
+					} else {
+						delete(scope, arm.Bind)
+					}
+				}
+			}
+			return resTy
+		}
+		return ""
+	}
+
+	checkStmts = func(stmts []*StmtHIR) {
+		for _, s := range stmts {
+			switch s.Kind {
+			case StmtLet:
+				got := eval(s.Expr, s.Type)
+				if s.Type != "" {
+					if got != "" && !compat(s.Type, got, s.Expr) {
+						emit("KD2004", s.Line, s.Col, fmt.Sprintf("let %s: %s initialized with %s", s.Name, s.Type, got), "")
+					}
+					scope[s.Name] = s.Type
+				} else if got != "" {
+					scope[s.Name] = got
+				} else {
+					scope[s.Name] = "any"
+				}
+			case StmtAssign:
+				want := eval(s.Target, "")
+				got := eval(s.Expr, want)
+				if want != "" && got != "" && !compat(want, got, s.Expr) {
+					emit("KD2004", s.Line, s.Col, fmt.Sprintf("cannot assign %s to %s", got, want), "")
+				}
+			case StmtReturn:
+				want := unwrapResultOpt(d.ExplicitRet)
+				got := "void"
+				if s.Expr != nil {
+					got = eval(s.Expr, want)
+				}
+				if d.ExplicitRet != "" && d.ExplicitRet != "void" && got != "" && !compat(want, got, s.Expr) {
+					emit("KD2004", s.Line, s.Col, fmt.Sprintf("fn %s returns %s, got %s", d.Name, d.ExplicitRet, got), "")
+				}
+			case StmtFail:
+				_ = eval(s.Expr, "")
+			case StmtDefer:
+				checkStmts(s.Body)
+				if s.Expr != nil {
+					_ = eval(s.Expr, "")
+				}
+			case StmtArena:
+				_ = eval(s.Expr, "Bytes")
+				prev, had := scope[s.Name]
+				scope[s.Name] = "Arena"
+				checkStmts(s.Body)
+				if had {
+					scope[s.Name] = prev
+				} else {
+					delete(scope, s.Name)
+				}
+			case StmtRfork:
+				_ = eval(s.Expr, "")
+				checkStmts(s.Body)
+			case StmtMount, StmtBind:
+				_ = eval(s.Expr, "")
+				_ = eval(s.Target, "")
+				if enforceUses && s.Target != nil && s.Target.Kind == ExprStr {
+					p := strings.Trim(s.Target.Text, `"`)
+					need := ir.UsesRow{Path: p, Mode: ir.CapRW}
+					if strings.HasPrefix(p, "/") && !ir.UsesSubsumes(haveUses, need) {
+						emit("KD4201", s.Line, s.Col,
+							fmt.Sprintf("mount/bind target %q exceeds declared capability uses of %s", p, d.Name),
+							fmt.Sprintf("add `uses %s:rw` to %s", p, d.Name))
+					}
+				}
+			case StmtWhile:
+				if got := eval(s.Expr, "bool"); got != "" && got != "bool" {
+					emit("KD2004", s.Line, s.Col, "while condition requires bool, got "+got, "")
+				}
+				checkStmts(s.Body)
+			case StmtFor:
+				itTy := eval(s.Expr, "i32")
+				if s.Target != nil {
+					_ = eval(s.Target, itTy)
+				}
+				prev, had := scope[s.Name]
+				if itTy == "" {
+					itTy = "i32"
+				}
+				scope[s.Name] = itTy
+				checkStmts(s.Body)
+				if had {
+					scope[s.Name] = prev
+				} else {
+					delete(scope, s.Name)
+				}
+			case StmtAlt, StmtPar:
+				checkStmts(s.Body)
+			case StmtExpr:
+				if s.Target != nil {
+					_ = eval(s.Target, "")
+				}
+				if s.Expr != nil {
+					_ = eval(s.Expr, "")
+				}
+			}
+		}
+	}
+	checkStmts(d.Body)
+	if d.TailExpr != nil {
+		want := unwrapResultOpt(d.ExplicitRet)
+		got := eval(d.TailExpr, want)
+		if d.ExplicitRet != "" && d.ExplicitRet != "void" && got != "" && !compat(want, got, d.TailExpr) {
+			emit("KD2004", d.TailExpr.Line, d.TailExpr.Col, fmt.Sprintf("fn %s tail returns %s, got %s", d.Name, d.ExplicitRet, got), "")
+		}
+	}
+	return out
+}
+
+func isImported(fi *FileIndex, scope string) bool {
+	for _, im := range fi.Imports {
+		if im.Alias == scope || im.Pkg == scope {
+			return true
+		}
+	}
+	return false
+}
+
+func qualName(scope, name string) string {
+	if scope == "" {
+		return name
+	}
+	return scope + "::" + name
+}
+
+func fixedWirePrimitiveSize(t string) (uint32, bool) {
+	t = strings.TrimSpace(t)
+	if strings.HasPrefix(t, "[") && !strings.HasPrefix(t, "[]") {
+		if idx := strings.IndexByte(t, ']'); idx > 1 {
+			var n uint64
+			for _, ch := range t[1:idx] {
+				if ch == '_' {
+					continue
+				}
+				if ch < '0' || ch > '9' {
+					return 0, false
+				}
+				n = n*10 + uint64(ch-'0')
+			}
+			elemSz, ok := fixedWirePrimitiveSize(t[idx+1:])
+			if !ok {
+				return 0, false
+			}
+			return uint32(n) * elemSz, true
+		}
+	}
+	if ty, ok := ir.LookupPrimitive(t); ok {
+		sz, _, ok2 := ir.TypeSizeAlign(ty, 8, nil, nil)
+		return sz, ok2
+	}
+	return 0, false
+}
+
+func builtinMethodReturn(recvTy, method, expected string) string {
+	if recvTy == "Arena" {
+		switch method {
+		case "alloc", "alloc_zeroed", "buf":
+			if expected != "" && expected != "void" {
+				return expected
+			}
+			return "[]mut u8"
+		}
+	}
+	switch method {
+	case "as_u64":
+		return "u64"
+	case "as_i64":
+		return "i64"
+	case "as_u32":
+		return "u32"
+	case "as_i32":
+		return "i32"
+	case "as_usize":
+		return "usize"
+	case "as_f32":
+		return "f32"
+	case "as_f64":
+		return "f64"
+	case "as_bytes":
+		return "[]u8"
+	case "now":
+		return "Duration"
+	}
+	if expected != "" && expected != "void" {
+		return expected
+	}
+	return "any"
+}
+
+func builtinScopedReturn(scope, name, expected string) string {
+	switch scope + "::" + name {
+	case "wire::u16le", "wire::u16be":
+		return "u16"
+	case "wire::u32le", "wire::u32be":
+		return "u32"
+	case "wire::u64le", "wire::u64be":
+		return "u64"
+	case "wire::i16le", "wire::i16be":
+		return "i16"
+	case "wire::i32le", "wire::i32be":
+		return "i32"
+	case "wire::i64le", "wire::i64be":
+		return "i64"
+	case "simd::dot_f32":
+		return "f32"
+	case "simd::fma", "simd::splat":
+		return "vec4f"
+	case "plan9::open", "sys::plan9::open":
+		return "!Fid"
+	case "plan9::read_file", "sys::plan9::read_file":
+		return "![]u8"
+	case "plan9::write_all", "sys::plan9::write_all", "plan9::read", "plan9::write":
+		return "!usize"
+	case "plan9::ctl", "plan9::clunk", "sys::plan9::ctl", "sys::plan9::clunk":
+		return "void"
+	case "clock::mono", "clock::mono_ns", "sys::clock::mono", "sys::clock::mono_ns":
+		return "!Duration"
+	}
+	if expected != "" && expected != "void" {
+		return expected
+	}
+	return "any"
+}
+
+func unwrapTypeModifiers(t string) string {
+	t = strings.TrimSpace(t)
+	for {
+		changed := false
+		for _, pfx := range []string{"!", "?", "&mut ", "&", "*mut ", "*", "[]mut ", "[]"} {
+			if strings.HasPrefix(t, pfx) {
+				t = strings.TrimSpace(strings.TrimPrefix(t, pfx))
+				changed = true
+			}
+		}
+		if strings.HasPrefix(t, "[") && !strings.HasPrefix(t, "[]") {
+			if idx := strings.IndexByte(t, ']'); idx >= 0 {
+				t = strings.TrimSpace(t[idx+1:])
+				changed = true
+			}
+		}
+		if idx := strings.IndexByte(t, '<'); idx > 0 && strings.HasSuffix(t, ">") {
+			base := strings.TrimSpace(t[:idx])
+			if base == "chan" || base == "Idx" {
+				t = strings.TrimSpace(t[idx+1 : len(t)-1])
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return t
+}
+
+func unwrapResultOpt(t string) string {
+	t = strings.TrimSpace(t)
+	t = strings.TrimPrefix(t, "!")
+	t = strings.TrimPrefix(t, "?")
+	return strings.TrimSpace(t)
+}
+
+func unwrapRefPtr(t string) string {
+	for _, pfx := range []string{"&mut ", "&", "*mut ", "*"} {
+		t = strings.TrimPrefix(t, pfx)
+	}
+	return strings.TrimSpace(t)
+}

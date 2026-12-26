@@ -1,0 +1,2232 @@
+package frontend
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/odvcencio/gotreesitter/taproot/diag"
+	"github.com/odvcencio/kuda/ir"
+)
+
+// CheckOption configures semantic checking.
+type CheckOption func(*checkConfig)
+
+type checkConfig struct {
+	ptrSize uint32
+}
+
+// WithPtrSize sets the pointer width (4 for wasm32, 8 for 64-bit native).
+func WithPtrSize(bytes uint32) CheckOption {
+	return func(c *checkConfig) {
+		if bytes == 4 || bytes == 8 {
+			c.ptrSize = bytes
+		}
+	}
+}
+
+// CheckedFile holds the type-checked, layout-verified, and capability-inferred
+// semantic tables produced by Check(file).
+type CheckedFile struct {
+	File             *File
+	PtrSize          uint32
+	Aliases          map[string]ir.Type
+	Structs          map[string]*ir.StructDef
+	Enums            map[string]*ir.EnumDef
+	Caps             map[string]*ir.CapDecl
+	Consts           map[string]*ir.ConstDef
+	Globals          map[string]*ir.Global
+	Externs          map[string]*ir.ExternDecl
+	FnSigs           map[string]*FnSig
+	ExprTypes        map[Expr]ir.Type
+	StructOrder      []*ir.StructDef
+	EnumOrder        []*ir.EnumDef
+	CapOrder         []*ir.CapDecl
+	ConstOrder       []*ir.ConstDef
+	GlobalOrder      []*ir.Global
+	ExternOrder      []*ir.ExternDecl
+	MonoFuncs        []*FnDecl
+	CallTargets      map[*CallExpr]string
+	StructLitTypes   map[*StructLitExpr]string
+	EnumLitTypes     map[*ScopedIdentExpr]string
+	MatchEnumTypes   map[*MatchExpr]string
+	ResolvedTypeRefs map[*TypeRef]ir.Type
+}
+
+// FnSig stores resolved signature metadata, target mask, assert facts, and
+// declared/inferred Plan 9 capability rows for a function or verify block.
+type FnSig struct {
+	Name        string
+	ExportName  string
+	Pub         bool
+	Targets     ir.Target
+	Params      []ir.Local
+	Ret         ir.Type
+	Uses        []ir.UsesRow
+	AssertFacts []ir.AssertFact
+	Attrs       []string
+	IsExtern    bool
+	IsTest      bool
+	IsVerify    bool
+	Pos         ir.Pos
+	EndPos      ir.Pos
+	DirectCaps  []ir.UsesRow
+	Callees     []string
+}
+
+// Check runs full static semantic analysis on file:
+//   - Type resolution & checking (including physical units Duration/Bytes/Money)
+//   - @wire(size=N) / @repr(c) exact field offset & alignment verification
+//   - Exhaustive enum match checking
+//   - Plan 9 `uses /path:mode` capability checking + private `fn` inference
+//   - 3-rule zero-GC memory safety: second-class views, lexical `arena` escape,
+//     linear `Fid` consumption/use-after-move, and call-site `&mut` exclusivity
+func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
+	cfg := checkConfig{ptrSize: 8}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	c := &checker{
+		cf: &CheckedFile{
+			File:             file,
+			PtrSize:          cfg.ptrSize,
+			Aliases:          make(map[string]ir.Type),
+			Structs:          make(map[string]*ir.StructDef),
+			Enums:            make(map[string]*ir.EnumDef),
+			Caps:             make(map[string]*ir.CapDecl),
+			Consts:           make(map[string]*ir.ConstDef),
+			Globals:          make(map[string]*ir.Global),
+			Externs:          make(map[string]*ir.ExternDecl),
+			FnSigs:           make(map[string]*FnSig),
+			ExprTypes:        make(map[Expr]ir.Type),
+			CallTargets:      make(map[*CallExpr]string),
+			StructLitTypes:   make(map[*StructLitExpr]string),
+			EnumLitTypes:     make(map[*ScopedIdentExpr]string),
+			MatchEnumTypes:   make(map[*MatchExpr]string),
+			ResolvedTypeRefs: make(map[*TypeRef]ir.Type),
+		},
+		genericStructs: make(map[string]*StructDecl),
+		genericEnums:   make(map[string]*EnumDecl),
+		genericAliases: make(map[string]*TypeAliasDecl),
+		genericFuncs:   make(map[string]*FnDecl),
+		structMeta:     make(map[string]genericInstInfo),
+		enumMeta:       make(map[string]genericInstInfo),
+		instantiating:  make(map[string]bool),
+	}
+
+	c.registerDeclarations()
+	c.computeLayouts()
+	c.registerDeriveSigs()
+	c.checkConstsAndGlobals()
+	c.checkFunctions()
+	c.checkCapabilities()
+
+	return c.cf, c.diags
+}
+
+type monoWorkItem struct {
+	decl *FnDecl
+	sig  *FnSig
+}
+
+type checker struct {
+	cf             *CheckedFile
+	diags          []diag.Diagnostic
+	genericStructs map[string]*StructDecl
+	genericEnums   map[string]*EnumDecl
+	genericAliases map[string]*TypeAliasDecl
+	genericFuncs   map[string]*FnDecl
+	structMeta     map[string]genericInstInfo
+	enumMeta       map[string]genericInstInfo
+	instantiating  map[string]bool
+	typeParamEnv   map[string]ir.Type
+	monoQueue      []monoWorkItem
+}
+
+func (c *checker) registerDeriveSigs() {
+	for _, sd := range c.cf.StructOrder {
+		c.registerStructDeriveSigs(sd)
+	}
+	for _, ed := range c.cf.EnumOrder {
+		c.registerEnumDeriveSigs(ed)
+	}
+}
+
+func (c *checker) errf(pos ir.Pos, code, hint, format string, args ...any) {
+	c.diags = append(c.diags, diag.Diagnostic{
+		Code:     code,
+		Severity: diag.SeverityError,
+		Line:     pos.Line,
+		Col:      pos.Col,
+		Message:  fmt.Sprintf(format, args...),
+		Hint:     hint,
+	})
+}
+
+func (c *checker) registerDeclarations() {
+	f := c.cf.File
+
+	// 1. Pre-declare enums and structs so recursive/mutual references resolve cleanly.
+	for _, ed := range f.Enums {
+		if len(ed.TypeParams) > 0 {
+			if _, dup := c.genericEnums[ed.Name]; dup {
+				c.errf(ed.Pos, "KD2001", "", "duplicate generic enum %q", ed.Name)
+				continue
+			}
+			c.genericEnums[ed.Name] = ed
+			continue
+		}
+		if _, dup := c.cf.Enums[ed.Name]; dup {
+			c.errf(ed.Pos, "KD2001", "", "duplicate enum %q", ed.Name)
+			continue
+		}
+		repr := ir.TypeU8
+		if ed.Repr != "" {
+			if t, ok := ir.LookupPrimitive(ed.Repr); ok && t.IsInteger() {
+				repr = t.Kind
+			} else {
+				c.errf(ed.Pos, "KD2002", "use an integer repr like u8, u16, u32, or i32", "invalid enum repr %q", ed.Repr)
+			}
+		}
+		for _, a := range ed.Attrs {
+			if a.Name == "repr" && len(a.Args) > 0 {
+				if t, ok := ir.LookupPrimitive(a.Args[0].Value); ok && t.IsInteger() {
+					repr = t.Kind
+				}
+			}
+		}
+		def := &ir.EnumDef{
+			Name:    ed.Name,
+			Pub:     ed.Pub,
+			Pos:     ed.Pos,
+			Repr:    repr,
+			Derives: extractDerives(ed.Attrs),
+		}
+		c.cf.Enums[ed.Name] = def
+		c.cf.EnumOrder = append(c.cf.EnumOrder, def)
+	}
+
+	for _, sd := range f.Structs {
+		if len(sd.TypeParams) > 0 {
+			if _, dup := c.genericStructs[sd.Name]; dup {
+				c.errf(sd.Pos, "KD2001", "", "duplicate generic struct %q", sd.Name)
+				continue
+			}
+			c.genericStructs[sd.Name] = sd
+			continue
+		}
+		if _, dup := c.cf.Structs[sd.Name]; dup {
+			c.errf(sd.Pos, "KD2001", "", "duplicate struct %q", sd.Name)
+			continue
+		}
+		repr, wireSize, wireAlign := c.parseStructRepr(sd)
+		def := &ir.StructDef{
+			Name:      sd.Name,
+			Pub:       sd.Pub,
+			Pos:       sd.Pos,
+			Repr:      repr,
+			WireSize:  wireSize,
+			WireAlign: wireAlign,
+			Derives:   extractDerives(sd.Attrs),
+		}
+		c.cf.Structs[sd.Name] = def
+		c.cf.StructOrder = append(c.cf.StructOrder, def)
+	}
+
+	// 2. Type aliases.
+	for _, ad := range f.Aliases {
+		if len(ad.TypeParams) > 0 {
+			c.genericAliases[ad.Name] = ad
+			continue
+		}
+		ty := c.resolveType(ad.TypeRef)
+		c.cf.Aliases[ad.Name] = ty
+	}
+
+	// 3. Plan 9 capability schemas.
+	for _, cd := range f.Caps {
+		decl := &ir.CapDecl{
+			Name:      cd.Name,
+			Pub:       cd.Pub,
+			MountPath: cd.MountPath,
+			Pos:       cd.Pos,
+		}
+		for _, ent := range cd.Entries {
+			mode, ok := ir.ParseCapMode(ent.Mode)
+			if !ok {
+				c.errf(ent.Pos, "KD4200", "valid modes: ro, wo, rw, ctl, stat, none", "invalid capability mode %q", ent.Mode)
+				mode = ir.CapRO
+			}
+			decl.Entries = append(decl.Entries, ir.CapEntry{
+				Kind: ent.Kind,
+				Name: ent.Name,
+				Mode: mode,
+				Type: c.resolveType(ent.TypeRef),
+			})
+		}
+		c.cf.Caps[cd.Name] = decl
+		c.cf.CapOrder = append(c.cf.CapOrder, decl)
+	}
+
+	// 4. Populate enum variants & struct fields.
+	for _, ed := range f.Enums {
+		if len(ed.TypeParams) > 0 {
+			continue
+		}
+		def := c.cf.Enums[ed.Name]
+		if def == nil {
+			continue
+		}
+		var nextDisc int64
+		for _, vd := range ed.Variants {
+			disc := nextDisc
+			if vd.Discriminant != nil {
+				if v, ok := c.evalConstInt(vd.Discriminant); ok {
+					disc = v
+				} else {
+					c.errf(vd.Pos, "KD2003", "", "enum %s::%s discriminant must be a constant integer", ed.Name, vd.Name)
+				}
+			}
+			nextDisc = disc + 1
+			v := ir.EnumVariant{
+				Name:         vd.Name,
+				Discriminant: disc,
+			}
+			for _, tt := range vd.TupleTypes {
+				pt := c.resolveType(tt)
+				if pt.Kind == ir.TypeRef {
+					c.errf(tt.Pos, "KD3001", "store owned values, Arena indices Idx<T>, or copy scalars instead",
+						"second-class reference %s cannot be stored inside enum %s::%s", pt, ed.Name, vd.Name)
+				}
+				v.PayloadTypes = append(v.PayloadTypes, pt)
+			}
+			for _, rf := range vd.RecordFields {
+				ft := c.resolveType(rf.TypeRef)
+				if ft.Kind == ir.TypeRef {
+					c.errf(rf.Pos, "KD3001", "store owned values or Idx<T> instead of borrowed references in enums",
+						"second-class reference %s cannot be stored in field %s of %s::%s", ft, rf.Name, ed.Name, vd.Name)
+				}
+				v.PayloadFields = append(v.PayloadFields, ir.FieldLayout{
+					Name: rf.Name,
+					Pub:  rf.Pub,
+					Type: ft,
+				})
+			}
+			def.Variants = append(def.Variants, v)
+		}
+	}
+
+	for _, sd := range f.Structs {
+		if len(sd.TypeParams) > 0 {
+			continue
+		}
+		def := c.cf.Structs[sd.Name]
+		if def == nil {
+			continue
+		}
+		seen := make(map[string]bool, len(sd.Fields))
+		for _, fd := range sd.Fields {
+			if seen[fd.Name] {
+				c.errf(fd.Pos, "KD2004", "", "duplicate field %q in struct %s", fd.Name, sd.Name)
+				continue
+			}
+			seen[fd.Name] = true
+			ft := c.resolveType(fd.TypeRef)
+			// Rule 2 (3-rule zero-GC memory model): forbid storing raw borrowed refs (&T / &mut T) in structs.
+			if ft.Kind == ir.TypeRef {
+				c.errf(fd.Pos, "KD3001", "use owned values, 4-byte Idx<T> slab indices, or pass &T as a function parameter instead",
+					"second-class borrowed reference %s cannot be stored in struct field %s.%s", ft, sd.Name, fd.Name)
+			}
+			fl := ir.FieldLayout{
+				Name: fd.Name,
+				Pub:  fd.Pub,
+				Type: ft,
+			}
+			if fd.Default != nil {
+				fl.HasDefault = true
+				if v, ok := c.evalConstInt(fd.Default); ok {
+					fl.DefaultU64 = uint64(v)
+				} else if sl, ok := fd.Default.(*StringLitExpr); ok {
+					fl.DefaultBytes = []byte(sl.Val)
+				}
+			}
+			def.Fields = append(def.Fields, fl)
+		}
+	}
+
+	// 5. Register extern functions, functions, and verify/test blocks.
+	for _, ex := range f.Externs {
+		targets, exportName, facts, attrNames := c.parseFnAttrs(ex.Attrs, ex.Name)
+		_ = exportName
+		_ = facts
+		params := make([]ir.Local, len(ex.Params))
+		for i, p := range ex.Params {
+			params[i] = ir.Local{
+				ID:      i,
+				Name:    p.Name,
+				RawName: p.Name,
+				Type:    c.resolveType(p.TypeRef),
+				IsParam: true,
+				Mutable: p.Mutable,
+			}
+		}
+		ret := ir.TyVoid
+		if ex.RetType != nil {
+			ret = c.resolveType(ex.RetType)
+		}
+		uses := c.resolveUses(ex.Uses)
+		importMod, importName := ex.ABI, ex.Name
+		for _, a := range ex.Attrs {
+			if a.Name == "extern" {
+				if len(a.Args) >= 1 {
+					importMod = a.Args[0].Value
+				}
+				if len(a.Args) >= 2 {
+					importName = a.Args[1].Value
+				}
+			}
+		}
+		decl := &ir.ExternDecl{
+			Name:       ex.Name,
+			ABI:        ex.ABI,
+			ImportMod:  importMod,
+			ImportName: importName,
+			Targets:    targets,
+			Params:     params,
+			Ret:        ret,
+			Uses:       uses,
+			Pos:        ex.Pos,
+		}
+		c.cf.Externs[ex.Name] = decl
+		c.cf.ExternOrder = append(c.cf.ExternOrder, decl)
+		c.cf.FnSigs[ex.Name] = &FnSig{
+			Name:     ex.Name,
+			Pub:      ex.Pub,
+			Targets:  targets,
+			Params:   params,
+			Ret:      ret,
+			Uses:     uses,
+			Attrs:    attrNames,
+			IsExtern: true,
+			Pos:      ex.Pos,
+			EndPos:   ex.EndPos,
+		}
+	}
+
+	for _, fn := range f.Funcs {
+		if len(fn.TypeParams) > 0 {
+			c.genericFuncs[fn.Name] = fn
+			continue
+		}
+		targets, exportName, facts, attrNames := c.parseFnAttrs(fn.Attrs, fn.Name)
+		params := make([]ir.Local, len(fn.Params))
+		for i, p := range fn.Params {
+			params[i] = ir.Local{
+				ID:      i,
+				Name:    p.Name,
+				RawName: p.Name,
+				Type:    c.resolveType(p.TypeRef),
+				IsParam: true,
+				Mutable: p.Mutable,
+			}
+		}
+		ret := ir.TyVoid
+		if fn.RetType != nil {
+			ret = c.resolveType(fn.RetType)
+		}
+		uses := c.resolveUses(fn.Uses)
+		c.cf.FnSigs[fn.Name] = &FnSig{
+			Name:        fn.Name,
+			ExportName:  exportName,
+			Pub:         fn.Pub,
+			Targets:     targets,
+			Params:      params,
+			Ret:         ret,
+			Uses:        uses,
+			AssertFacts: facts,
+			Attrs:       attrNames,
+			Pos:         fn.Pos,
+			EndPos:      fn.EndPos,
+		}
+	}
+
+	for i, vd := range f.Verifies {
+		prefix := "__verify_"
+		if vd.IsTest {
+			prefix = "__test_"
+		}
+		fnName := fmt.Sprintf("%s%d_%s", prefix, i, sanitizeIdent(vd.Name))
+		params := make([]ir.Local, len(vd.Params))
+		for j, p := range vd.Params {
+			params[j] = ir.Local{
+				ID:      j,
+				Name:    p.Name,
+				RawName: p.Name,
+				Type:    c.resolveType(p.TypeRef),
+				IsParam: true,
+				Mutable: p.Mutable,
+			}
+		}
+		uses := c.resolveUses(vd.Uses)
+		c.cf.FnSigs[fnName] = &FnSig{
+			Name:     fnName,
+			Pub:      false,
+			Targets:  ir.TargetAll,
+			Params:   params,
+			Ret:      ir.TyVoid,
+			Uses:     uses,
+			IsTest:   vd.IsTest,
+			IsVerify: !vd.IsTest,
+			Pos:      vd.Pos,
+			EndPos:   vd.EndPos,
+		}
+	}
+}
+
+func (c *checker) parseStructRepr(sd *StructDecl) (repr ir.ReprKind, wireSize, wireAlign uint32) {
+	for _, a := range sd.Attrs {
+		switch a.Name {
+		case "wire":
+			repr = ir.ReprWire
+			for _, arg := range a.Args {
+				switch arg.Key {
+				case "size":
+					if v, err := strconv.ParseUint(strings.ReplaceAll(arg.Value, "_", ""), 0, 32); err == nil {
+						wireSize = uint32(v)
+					} else {
+						c.errf(arg.Pos, "KD2202", "", "invalid @wire size %q", arg.Value)
+					}
+				case "align":
+					if v, err := strconv.ParseUint(strings.ReplaceAll(arg.Value, "_", ""), 0, 32); err == nil {
+						wireAlign = uint32(v)
+					} else {
+						c.errf(arg.Pos, "KD2202", "", "invalid @wire align %q", arg.Value)
+					}
+				default:
+					if arg.IsInt && wireSize == 0 {
+						if v, err := strconv.ParseUint(strings.ReplaceAll(arg.Value, "_", ""), 0, 32); err == nil {
+							wireSize = uint32(v)
+						}
+					}
+				}
+			}
+		case "repr":
+			if len(a.Args) > 0 {
+				switch strings.ToLower(a.Args[0].Value) {
+				case "c":
+					if repr != ir.ReprWire {
+						repr = ir.ReprC
+					}
+				case "packed":
+					if repr != ir.ReprWire {
+						repr = ir.ReprPacked
+					}
+				}
+			}
+		}
+	}
+	return repr, wireSize, wireAlign
+}
+
+func (c *checker) parseFnAttrs(attrs []Attr, fnName string) (ir.Target, string, []ir.AssertFact, []string) {
+	var targets ir.Target
+	var exportName string
+	var facts []ir.AssertFact
+	var names []string
+
+	for _, a := range attrs {
+		names = append(names, a.Name)
+		switch a.Name {
+		case "target":
+			for _, arg := range a.Args {
+				if t, ok := ir.ParseTarget(arg.Value); ok {
+					targets |= t
+				} else {
+					c.errf(arg.Pos, "KD2010", "valid targets: c23, gopkg, wasm32, js, all", "unknown @target %q", arg.Value)
+				}
+			}
+		case "export":
+			if len(a.Args) > 0 && a.Args[0].Value != "" {
+				exportName = a.Args[0].Value
+			} else {
+				exportName = fnName
+			}
+		case "assert_fact":
+			for _, arg := range a.Args {
+				if arg.Key != "" {
+					op := arg.Op
+					if op == "=" {
+						op = "=="
+					}
+					facts = append(facts, ir.AssertFact{
+						Field: arg.Key,
+						Op:    op,
+						Value: arg.Value,
+					})
+				}
+			}
+		}
+	}
+	if targets == 0 {
+		targets = ir.TargetAll
+	}
+	return targets, exportName, facts, names
+}
+
+func (c *checker) resolveUses(decls []UsesDecl) []ir.UsesRow {
+	var out []ir.UsesRow
+	for _, u := range decls {
+		mode, ok := ir.ParseCapMode(u.Mode)
+		if !ok {
+			c.errf(u.Pos, "KD4200", "valid capability modes: ro, wo, rw, ctl, stat, none", "invalid capability mode %q on %s", u.Mode, u.Path)
+			mode = ir.CapRO
+		}
+		out = append(out, ir.UsesRow{
+			Path: u.Path,
+			Mode: mode,
+			Pos:  u.Pos,
+		})
+	}
+	return out
+}
+
+func (c *checker) resolveType(tr *TypeRef) ir.Type {
+	if tr == nil {
+		return ir.TyVoid
+	}
+	res := c.resolveTypeInner(tr)
+	if len(c.typeParamEnv) == 0 && c.cf.ResolvedTypeRefs != nil {
+		c.cf.ResolvedTypeRefs[tr] = res
+	}
+	return res
+}
+
+func (c *checker) resolveTypeInner(tr *TypeRef) ir.Type {
+	switch tr.Kind {
+	case "prim":
+		if t, ok := ir.LookupPrimitive(tr.Name); ok {
+			return t
+		}
+		c.errf(tr.Pos, "KD2005", "", "unknown primitive type %q", tr.Name)
+		return ir.TyInvalid
+	case "named":
+		if c.typeParamEnv != nil {
+			if bound, ok := c.typeParamEnv[tr.Name]; ok {
+				return bound
+			}
+		}
+		if t, ok := ir.LookupPrimitive(tr.Name); ok {
+			return t
+		}
+		if alias, ok := c.cf.Aliases[tr.Name]; ok {
+			return alias
+		}
+		if _, ok := c.cf.Structs[tr.Name]; ok {
+			return ir.StructType(tr.Name)
+		}
+		if ed, ok := c.cf.Enums[tr.Name]; ok {
+			return ir.EnumType(tr.Name, ed.Repr)
+		}
+		// Allow qualified names like std::Errno to fall back gracefully to named struct/i32.
+		if strings.Contains(tr.Name, "::") {
+			parts := strings.Split(tr.Name, "::")
+			last := parts[len(parts)-1]
+			if _, ok := c.cf.Structs[last]; ok {
+				return ir.StructType(last)
+			}
+			if ed, ok := c.cf.Enums[last]; ok {
+				return ir.EnumType(last, ed.Repr)
+			}
+			return ir.StructType(tr.Name)
+		}
+		if tr.Name == "Errno" {
+			return ir.TyI32
+		}
+		c.errf(tr.Pos, "KD2005", "", "unknown type %q", tr.Name)
+		return ir.TyInvalid
+	case "slice":
+		return ir.SliceOf(c.resolveType(tr.Elem), tr.Mutable)
+	case "array":
+		return ir.ArrayOf(c.resolveType(tr.Elem), tr.ArrayLen)
+	case "ptr":
+		return ir.PtrOf(c.resolveType(tr.Elem), tr.Mutable)
+	case "ref":
+		return ir.RefOf(c.resolveType(tr.Elem), tr.Mutable)
+	case "opt":
+		return ir.OptionalOf(c.resolveType(tr.Elem))
+	case "err":
+		return ir.ResultOf(c.resolveType(tr.Elem), nil)
+	case "chan":
+		return ir.ChanOf(c.resolveType(tr.Elem))
+	case "generic":
+		if tr.Name == "Idx" && len(tr.Args) == 1 {
+			return ir.IdxOf(c.resolveType(tr.Args[0]))
+		}
+		if tr.Name == "chan" && len(tr.Args) == 1 {
+			return ir.ChanOf(c.resolveType(tr.Args[0]))
+		}
+		if _, isGS := c.genericStructs[tr.Name]; isGS {
+			args := make([]ir.Type, len(tr.Args))
+			for i, a := range tr.Args {
+				args[i] = c.resolveType(a)
+			}
+			return c.instantiateGenericStruct(tr.Name, args, tr.Pos)
+		}
+		if _, isGE := c.genericEnums[tr.Name]; isGE {
+			args := make([]ir.Type, len(tr.Args))
+			for i, a := range tr.Args {
+				args[i] = c.resolveType(a)
+			}
+			return c.instantiateGenericEnum(tr.Name, args, tr.Pos)
+		}
+		if _, isGA := c.genericAliases[tr.Name]; isGA {
+			args := make([]ir.Type, len(tr.Args))
+			for i, a := range tr.Args {
+				args[i] = c.resolveType(a)
+			}
+			return c.instantiateGenericAlias(tr.Name, args, tr.Pos)
+		}
+		if len(tr.Args) >= 1 {
+			// Generic named type (e.g. Slab<T>, Buf<T>, Own<T>): resolve element and treat as named struct.
+			_ = c.resolveType(tr.Args[0])
+		}
+		return ir.StructType(tr.String())
+	default:
+		return ir.TyInvalid
+	}
+}
+
+func (c *checker) computeLayouts() {
+	// Multi-pass fixed point so nested structs/enums resolve regardless of declaration order.
+	for pass := 0; pass < 4; pass++ {
+		progressed := false
+		for _, ed := range c.cf.EnumOrder {
+			if ed.Align > 0 {
+				continue
+			}
+			if err := ed.ComputeLayout(c.cf.PtrSize, c.cf.Structs, c.cf.Enums); err == nil {
+				progressed = true
+			}
+		}
+		for _, sd := range c.cf.StructOrder {
+			if sd.Align > 0 {
+				continue
+			}
+			if err := sd.ComputeLayout(c.cf.PtrSize, c.cf.Structs, c.cf.Enums); err == nil {
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+
+	// Report any layout or @wire(size=N) verification errors.
+	for _, ed := range c.cf.EnumOrder {
+		if err := ed.ComputeLayout(c.cf.PtrSize, c.cf.Structs, c.cf.Enums); err != nil {
+			c.errf(ed.Pos, "KD2203", "", "%v", err)
+		}
+	}
+	for _, sd := range c.cf.StructOrder {
+		if err := sd.ComputeLayout(c.cf.PtrSize, c.cf.Structs, c.cf.Enums); err != nil {
+			hint := ""
+			if sd.Repr == ir.ReprWire {
+				hint = fmt.Sprintf("adjust @wire(size = %d) or add explicit reserved padding bytes", sd.Size)
+			}
+			c.errf(sd.Pos, "KD2201", hint, "%v", err)
+		}
+	}
+}
+
+func (c *checker) checkConstsAndGlobals() {
+	for _, cd := range c.cf.File.Consts {
+		ty := c.resolveType(cd.TypeRef)
+		valTy := c.checkExpr(cd.Value, nil, ty)
+		c.checkAssignable(cd.Pos, ty, valTy, "const "+cd.Name)
+		def := &ir.ConstDef{
+			Name: cd.Name,
+			Pub:  cd.Pub,
+			Type: ty,
+			Pos:  cd.Pos,
+		}
+		if iv, ok := c.evalConstInt(cd.Value); ok {
+			def.ValI64 = iv
+			def.ValU64 = uint64(iv)
+		} else if fl, ok := cd.Value.(*FloatLitExpr); ok {
+			def.ValF64 = fl.Val
+		} else if sl, ok := cd.Value.(*StringLitExpr); ok {
+			def.ValStr = sl.Val
+			def.ValBytes = []byte(sl.Val)
+		}
+		c.cf.Consts[cd.Name] = def
+		c.cf.ConstOrder = append(c.cf.ConstOrder, def)
+	}
+
+	for id, gd := range c.cf.File.Globals {
+		ty := c.resolveType(gd.TypeRef)
+		valTy := c.checkExpr(gd.Value, nil, ty)
+		c.checkAssignable(gd.Pos, ty, valTy, "var "+gd.Name)
+		targets, _, _, _ := c.parseFnAttrs(gd.Attrs, gd.Name)
+		g := &ir.Global{
+			ID:      id,
+			Name:    gd.Name,
+			Pub:     gd.Pub,
+			Type:    ty,
+			Targets: targets,
+			Pos:     gd.Pos,
+		}
+		if iv, ok := c.evalConstInt(gd.Value); ok {
+			g.InitU64 = uint64(iv)
+		} else if fl, ok := gd.Value.(*FloatLitExpr); ok {
+			g.InitF64 = fl.Val
+		} else if sl, ok := gd.Value.(*StringLitExpr); ok {
+			g.InitStr = sl.Val
+			g.InitBytes = []byte(sl.Val)
+		} else if _, ok := gd.Value.(*NullLitExpr); ok {
+			g.InitNull = true
+		}
+		c.cf.Globals[gd.Name] = g
+		c.cf.GlobalOrder = append(c.cf.GlobalOrder, g)
+	}
+}
+
+// ── Function Body, Ownership, Arena Escape, and Linear Fid Checker ────────────
+
+type varBinding struct {
+	name       string
+	ty         ir.Type
+	mutable    bool
+	pos        ir.Pos
+	arenaDepth int  // region depth where this variable's value originates (0 = fn root)
+	declDepth  int  // lexical arena depth where this variable was declared
+	isArena    bool // true for `arena name(...)` handle
+	moved      bool
+	deferred   bool
+	consumed   bool
+}
+
+type scope struct {
+	parent      *scope
+	vars        map[string]*varBinding
+	order       []*varBinding
+	arenaDepth  int
+	arenaName   string
+	mountedCaps []ir.UsesRow // lexically mounted paths inside rfork block
+}
+
+func newScope(parent *scope, arenaDepth int, arenaName string) *scope {
+	return &scope{
+		parent:     parent,
+		vars:       make(map[string]*varBinding),
+		arenaDepth: arenaDepth,
+		arenaName:  arenaName,
+	}
+}
+
+func (s *scope) lookup(name string) *varBinding {
+	for cur := s; cur != nil; cur = cur.parent {
+		if b, ok := cur.vars[name]; ok {
+			return b
+		}
+	}
+	return nil
+}
+
+func (s *scope) hasMountedCap(need ir.UsesRow) bool {
+	for cur := s; cur != nil; cur = cur.parent {
+		if ir.UsesSubsumes(cur.mountedCaps, need) {
+			return true
+		}
+	}
+	return false
+}
+
+type fnCheckCtx struct {
+	sig          *FnSig
+	scope        *scope
+	curArena     int
+	nextArena    int
+	arenaNameMap map[int]string
+	callees      map[string]bool
+	directCaps   []ir.UsesRow
+}
+
+func (c *checker) checkFunctions() {
+	for _, fn := range c.cf.File.Funcs {
+		if fn.Body == nil || len(fn.TypeParams) > 0 {
+			continue
+		}
+		sig := c.cf.FnSigs[fn.Name]
+		c.checkFnBody(sig, fn.Body)
+	}
+	for i, vd := range c.cf.File.Verifies {
+		prefix := "__verify_"
+		if vd.IsTest {
+			prefix = "__test_"
+		}
+		fnName := fmt.Sprintf("%s%d_%s", prefix, i, sanitizeIdent(vd.Name))
+		sig := c.cf.FnSigs[fnName]
+		c.checkFnBody(sig, vd.Body)
+	}
+	// Drain monomorphized generic function worklist (handles transitive generic calls).
+	for len(c.monoQueue) > 0 {
+		item := c.monoQueue[0]
+		c.monoQueue = c.monoQueue[1:]
+		if item.decl.Body != nil {
+			c.checkFnBody(item.sig, item.decl.Body)
+		}
+	}
+}
+
+func (c *checker) checkFnBody(sig *FnSig, body *Block) {
+	root := newScope(nil, 0, "")
+	ctx := &fnCheckCtx{
+		sig:          sig,
+		scope:        root,
+		curArena:     0,
+		nextArena:    0,
+		arenaNameMap: map[int]string{0: "function"},
+		callees:      make(map[string]bool),
+	}
+	for _, p := range sig.Params {
+		b := &varBinding{
+			name:       p.Name,
+			ty:         p.Type,
+			mutable:    p.Mutable || p.Type.Mutable,
+			pos:        sig.Pos,
+			arenaDepth: 0,
+			declDepth:  0,
+			isArena:    p.Type.Kind == ir.TypeArena || (p.Type.Kind == ir.TypeRef && p.Type.Elem != nil && p.Type.Elem.Kind == ir.TypeArena),
+		}
+		root.vars[p.Name] = b
+		root.order = append(root.order, b)
+	}
+
+	c.checkBlock(ctx, body, sig.Ret)
+	c.checkLinearScopeExit(root)
+
+	for callee := range ctx.callees {
+		sig.Callees = append(sig.Callees, callee)
+	}
+	sort.Strings(sig.Callees)
+	sig.DirectCaps = ctx.directCaps
+}
+
+func (c *checker) checkLinearScopeExit(sc *scope) {
+	for _, b := range sc.order {
+		if b.ty.Kind == ir.TypeFid && !b.consumed && !b.deferred && !b.moved {
+			c.errf(b.pos, "KD3003", "call plan9::clunk("+b.name+") or add `defer plan9::clunk("+b.name+");` before scope exit",
+				"unconsumed linear Fid handle %q leaks at end of scope", b.name)
+		}
+	}
+}
+
+func (c *checker) checkBlock(ctx *fnCheckCtx, b *Block, expected ir.Type) ir.Type {
+	if b == nil {
+		return ir.TyVoid
+	}
+	child := newScope(ctx.scope, ctx.curArena, ctx.arenaNameMap[ctx.curArena])
+	prev := ctx.scope
+	ctx.scope = child
+	defer func() {
+		c.checkLinearScopeExit(child)
+		ctx.scope = prev
+	}()
+
+	for _, st := range b.Stmts {
+		c.checkStmt(ctx, st)
+	}
+	if b.Tail != nil {
+		ty, depth := c.checkExprWithDepth(b.Tail, ctx, expected)
+		if depth > ctx.curArena {
+			c.errf(b.Tail.ExprPos(), "KD3002", "copy out plain values or allocate into an outer arena passed as &mut Arena",
+				"arena escape: tail expression references arena %q (depth %d) escaping outer depth %d",
+				ctx.arenaNameMap[depth], depth, ctx.curArena)
+		}
+		return ty
+	}
+	return ir.TyVoid
+}
+
+func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
+	switch s := st.(type) {
+	case *LetStmt:
+		var declared ir.Type
+		if s.TypeRef != nil {
+			declared = c.resolveType(s.TypeRef)
+		}
+		valTy, valDepth := c.checkExprWithDepth(s.Value, ctx, declared)
+		ty := valTy
+		if s.TypeRef != nil {
+			c.checkAssignable(s.Pos, declared, valTy, "let "+s.Name)
+			ty = declared
+		}
+		// Consume linear Fid if transferred by value into new binding.
+		c.consumeIfLinearMove(ctx, s.Value)
+		b := &varBinding{
+			name:       s.Name,
+			ty:         ty,
+			mutable:    s.Mutable || s.IsVar,
+			pos:        s.Pos,
+			arenaDepth: valDepth,
+			declDepth:  ctx.curArena,
+		}
+		ctx.scope.vars[s.Name] = b
+		ctx.scope.order = append(ctx.scope.order, b)
+
+	case *AssignStmt:
+		// Check target binding & arena escape (Rule 2).
+		tgtTy, tgtDepth := c.checkExprWithDepth(s.Target, ctx, ir.TyInvalid)
+		valTy, valDepth := c.checkExprWithDepth(s.Value, ctx, tgtTy)
+		if s.Op == "=" {
+			c.checkAssignable(s.Pos, tgtTy, valTy, "assignment")
+		} else {
+			c.checkBinaryOp(s.Pos, strings.TrimSuffix(s.Op, "="), tgtTy, valTy)
+		}
+		if id, ok := s.Target.(*IdentExpr); ok {
+			if b := ctx.scope.lookup(id.Name); b != nil {
+				if valDepth > b.declDepth {
+					c.errf(s.Pos, "KD3002", "cannot store a view from inner arena "+ctx.arenaNameMap[valDepth]+" into outer binding "+b.name,
+						"arena escape: value from arena %q (depth %d) assigned to outer variable %q (depth %d)",
+						ctx.arenaNameMap[valDepth], valDepth, b.name, b.declDepth)
+				}
+				if b.ty.Kind == ir.TypeFid && !b.consumed && !b.deferred && !b.moved {
+					c.errf(s.Pos, "KD3003", "clunk "+b.name+" before reassigning",
+						"overwriting unconsumed linear Fid %q", b.name)
+				}
+				b.arenaDepth = valDepth
+				b.moved = false
+				b.consumed = false
+			}
+		} else if valDepth > tgtDepth && tgtDepth >= 0 && valDepth > 0 {
+			// Storing into outer slice/struct target
+			if root := rootIdent(s.Target); root != "" {
+				if b := ctx.scope.lookup(root); b != nil && valDepth > b.declDepth {
+					c.errf(s.Pos, "KD3002", "arena values cannot be written into outer buffers",
+						"arena escape: value from arena %q (depth %d) written into outer %q (depth %d)",
+						ctx.arenaNameMap[valDepth], valDepth, root, b.declDepth)
+				}
+			}
+		}
+		c.consumeIfLinearMove(ctx, s.Value)
+
+	case *ReturnStmt:
+		if s.Value != nil {
+			expected := ctx.sig.Ret
+			if expected.Kind == ir.TypeResult && expected.Elem != nil {
+				expected = *expected.Elem
+			}
+			valTy, valDepth := c.checkExprWithDepth(s.Value, ctx, expected)
+			c.checkAssignable(s.Pos, expected, valTy, "return value")
+			// Rule 2: returning a value tied to an internal `arena` block is forbidden.
+			if valDepth > 0 {
+				c.errf(s.Pos, "KD3002", "allocate return views into an arena passed by caller (`&mut Arena`) or return an owned/Copy value",
+					"arena escape: cannot return value derived from local arena %q (depth %d)",
+					ctx.arenaNameMap[valDepth], valDepth)
+			}
+			c.consumeIfLinearMove(ctx, s.Value)
+		}
+
+	case *FailStmt:
+		if s.Value != nil {
+			c.checkExpr(s.Value, ctx, ir.TyI32)
+		}
+
+	case *DeferStmt:
+		if s.Body != nil {
+			c.checkBlock(ctx, s.Body, ir.TyVoid)
+		}
+		if s.Expr != nil {
+			c.checkExpr(s.Expr, ctx, ir.TyVoid)
+			// Mark linear handles passed to `defer clunk(fd)` as safely deferred.
+			if ce, ok := s.Expr.(*CallExpr); ok {
+				for _, arg := range ce.Args {
+					if id, ok := arg.(*IdentExpr); ok {
+						if b := ctx.scope.lookup(id.Name); b != nil && b.ty.Kind == ir.TypeFid {
+							b.deferred = true
+						}
+					}
+				}
+			}
+		}
+
+	case *ArenaStmt:
+		capTy := c.checkExpr(s.Capacity, ctx, ir.TyBytes)
+		if capTy.Kind != ir.TypeInvalid && capTy.Kind != ir.TypeBytes && !capTy.IsInteger() {
+			c.errf(s.Pos, "KD2101", "use a Bytes literal like `64KiB` or an integer byte count",
+				"arena capacity must be Bytes or integer, got %s", capTy)
+		}
+		ctx.nextArena++
+		newDepth := ctx.nextArena
+		prevDepth := ctx.curArena
+		ctx.curArena = newDepth
+		ctx.arenaNameMap[newDepth] = s.Name
+
+		sc := newScope(ctx.scope, newDepth, s.Name)
+		arenaBind := &varBinding{
+			name:       s.Name,
+			ty:         ir.TyArena,
+			mutable:    true,
+			pos:        s.Pos,
+			arenaDepth: newDepth,
+			declDepth:  newDepth,
+			isArena:    true,
+		}
+		sc.vars[s.Name] = arenaBind
+		sc.order = append(sc.order, arenaBind)
+
+		prevScope := ctx.scope
+		ctx.scope = sc
+		for _, sub := range s.Body.Stmts {
+			c.checkStmt(ctx, sub)
+		}
+		if s.Body.Tail != nil {
+			c.checkExprWithDepth(s.Body.Tail, ctx, ir.TyInvalid)
+		}
+		c.checkLinearScopeExit(sc)
+		ctx.scope = prevScope
+		ctx.curArena = prevDepth
+
+	case *RforkStmt:
+		c.checkExpr(s.Flags, ctx, ir.TyU32)
+		sc := newScope(ctx.scope, ctx.curArena, ctx.arenaNameMap[ctx.curArena])
+		prev := ctx.scope
+		ctx.scope = sc
+		for _, sub := range s.Body.Stmts {
+			c.checkStmt(ctx, sub)
+		}
+		if s.Body.Tail != nil {
+			c.checkExpr(s.Body.Tail, ctx, ir.TyInvalid)
+		}
+		c.checkLinearScopeExit(sc)
+		ctx.scope = prev
+
+	case *MountStmt:
+		c.checkExpr(s.Source, ctx, ir.TyInvalid)
+		c.checkExpr(s.Target, ctx, ir.TyStr)
+		if s.Flags != nil {
+			c.checkExpr(s.Flags, ctx, ir.TyU32)
+		}
+		if sl, ok := s.Target.(*StringLitExpr); ok && strings.HasPrefix(sl.Val, "/") {
+			ctx.scope.mountedCaps = append(ctx.scope.mountedCaps, ir.UsesRow{
+				Path: sl.Val,
+				Mode: ir.CapRW,
+				Pos:  s.Pos,
+			})
+		}
+
+	case *WhileStmt:
+		condTy := c.checkExpr(s.Cond, ctx, ir.TyBool)
+		if condTy.Kind != ir.TypeInvalid && condTy.Kind != ir.TypeBool && !condTy.IsInteger() {
+			c.errf(s.Cond.ExprPos(), "KD2020", "", "while condition must be bool, got %s", condTy)
+		}
+		c.checkBlock(ctx, s.Body, ir.TyVoid)
+
+	case *ForStmt:
+		sc := newScope(ctx.scope, ctx.curArena, ctx.arenaNameMap[ctx.curArena])
+		var itemTy ir.Type = ir.TyUsize
+		if s.IsRange {
+			stTy := c.checkExpr(s.Start, ctx, ir.TyUsize)
+			enTy := c.checkExpr(s.End, ctx, stTy)
+			if stTy.IsInteger() {
+				itemTy = stTy
+			} else if enTy.IsInteger() {
+				itemTy = enTy
+			}
+		} else {
+			iterTy := c.checkExpr(s.Iter, ctx, ir.TyInvalid)
+			if (iterTy.Kind == ir.TypeSlice || iterTy.Kind == ir.TypeArray) && iterTy.Elem != nil {
+				itemTy = *iterTy.Elem
+			}
+		}
+		b := &varBinding{
+			name:       s.Item,
+			ty:         itemTy,
+			pos:        s.Pos,
+			arenaDepth: ctx.curArena,
+			declDepth:  ctx.curArena,
+		}
+		sc.vars[s.Item] = b
+		sc.order = append(sc.order, b)
+		prev := ctx.scope
+		ctx.scope = sc
+		for _, sub := range s.Body.Stmts {
+			c.checkStmt(ctx, sub)
+		}
+		c.checkLinearScopeExit(sc)
+		ctx.scope = prev
+
+	case *AltStmt:
+		for _, arm := range s.Arms {
+			if arm.Channel != nil {
+				chTy := c.checkExpr(arm.Channel, ctx, ir.TyInvalid)
+				sc := newScope(ctx.scope, ctx.curArena, ctx.arenaNameMap[ctx.curArena])
+				if arm.IsRecv && arm.Binding != "" && arm.Binding != "_" {
+					et := ir.TyAny
+					if chTy.Kind == ir.TypeChan && chTy.Elem != nil {
+						et = *chTy.Elem
+					}
+					b := &varBinding{name: arm.Binding, ty: et, pos: arm.Pos, arenaDepth: ctx.curArena, declDepth: ctx.curArena}
+					sc.vars[arm.Binding] = b
+					sc.order = append(sc.order, b)
+				}
+				if arm.IsSend && arm.Value != nil {
+					c.checkExpr(arm.Value, ctx, ir.TyInvalid)
+					c.consumeIfLinearMove(ctx, arm.Value)
+				}
+				prev := ctx.scope
+				ctx.scope = sc
+				for _, sub := range arm.Body.Stmts {
+					c.checkStmt(ctx, sub)
+				}
+				c.checkLinearScopeExit(sc)
+				ctx.scope = prev
+			} else {
+				c.checkBlock(ctx, arm.Body, ir.TyVoid)
+			}
+		}
+
+	case *IfExpr:
+		c.checkIfExpr(ctx, s, ir.TyVoid)
+
+	case *MatchExpr:
+		c.checkMatchExpr(ctx, s, ir.TyVoid)
+
+	case *ParExpr:
+		c.checkBlock(ctx, s.Body, ir.TyVoid)
+
+	case *Block:
+		c.checkBlock(ctx, s, ir.TyVoid)
+
+	case *SendStmt:
+		c.checkExpr(s.Channel, ctx, ir.TyInvalid)
+		c.checkExpr(s.Value, ctx, ir.TyInvalid)
+		c.consumeIfLinearMove(ctx, s.Value)
+
+	case *ExprStmt:
+		c.checkExpr(s.Expr, ctx, ir.TyInvalid)
+
+	case *BreakStmt, *ContinueStmt:
+		// Valid inside loops.
+	}
+}
+
+func (c *checker) checkIfExpr(ctx *fnCheckCtx, ie *IfExpr, expected ir.Type) ir.Type {
+	condTy := c.checkExpr(ie.Cond, ctx, ir.TyBool)
+	if condTy.Kind != ir.TypeInvalid && condTy.Kind != ir.TypeBool && !condTy.IsInteger() {
+		c.errf(ie.Cond.ExprPos(), "KD2020", "", "if condition must be bool, got %s", condTy)
+	}
+	thenTy := c.checkBlock(ctx, ie.Then, expected)
+	if ie.Else != nil {
+		switch el := ie.Else.(type) {
+		case *Block:
+			c.checkBlock(ctx, el, expected)
+		case *IfExpr:
+			c.checkIfExpr(ctx, el, expected)
+		}
+	}
+	c.cf.ExprTypes[ie] = thenTy
+	return thenTy
+}
+
+func (c *checker) checkMatchExpr(ctx *fnCheckCtx, me *MatchExpr, expected ir.Type) ir.Type {
+	scrutTy := c.checkExpr(me.Scrutinee, ctx, ir.TyInvalid)
+
+	// Exhaustive enum match checking!
+	var enumDef *ir.EnumDef
+	var enumBase string
+	if scrutTy.Kind == ir.TypeEnum {
+		enumDef = c.cf.Enums[scrutTy.Name]
+		if enumDef != nil {
+			c.cf.MatchEnumTypes[me] = enumDef.Name
+			if info, ok := c.enumMeta[enumDef.Name]; ok {
+				enumBase = info.base
+			}
+		}
+	}
+
+	covered := make(map[string]bool)
+	hasCatchAll := false
+	var armTy ir.Type = ir.TyVoid
+
+	var collectPat func(pat MatchPattern, guarded bool, sc *scope)
+	collectPat = func(pat MatchPattern, guarded bool, sc *scope) {
+		switch pat.Kind {
+		case "wildcard":
+			if !guarded {
+				hasCatchAll = true
+			}
+		case "ident":
+			if !guarded {
+				hasCatchAll = true
+			}
+			if pat.Ident != "" && pat.Ident != "_" && sc != nil {
+				b := &varBinding{name: pat.Ident, ty: scrutTy, pos: pat.Pos, arenaDepth: ctx.curArena, declDepth: ctx.curArena}
+				sc.vars[pat.Ident] = b
+				sc.order = append(sc.order, b)
+			}
+		case "or":
+			for _, alt := range pat.Alts {
+				collectPat(alt, guarded, sc)
+			}
+		case "variant":
+			if enumDef != nil {
+				if pat.EnumName != "" && pat.EnumName != enumDef.Name && pat.EnumName != enumBase {
+					c.errf(pat.Pos, "KD2302", "", "match arm pattern %s::%s does not match scrutinee enum %s", pat.EnumName, pat.Variant, enumDef.Name)
+				} else if v, ok := enumDef.ByName[pat.Variant]; !ok {
+					c.errf(pat.Pos, "KD2302", "", "unknown variant %q on enum %s", pat.Variant, enumDef.Name)
+				} else {
+					if !guarded {
+						covered[pat.Variant] = true
+					}
+					if sc != nil {
+						for idx, bname := range pat.Bindings {
+							var bt ir.Type = ir.TyAny
+							if idx < len(v.PayloadTypes) {
+								bt = v.PayloadTypes[idx]
+							} else {
+								for _, pf := range v.PayloadFields {
+									if pf.Name == bname {
+										bt = pf.Type
+										break
+									}
+								}
+							}
+							b := &varBinding{name: bname, ty: bt, pos: pat.Pos, arenaDepth: ctx.curArena, declDepth: ctx.curArena}
+							sc.vars[bname] = b
+							sc.order = append(sc.order, b)
+						}
+					}
+				}
+			}
+		case "lit":
+			if pat.Lit != nil {
+				c.checkExpr(pat.Lit, ctx, scrutTy)
+			}
+		}
+	}
+
+	for _, arm := range me.Arms {
+		sc := newScope(ctx.scope, ctx.curArena, ctx.arenaNameMap[ctx.curArena])
+		collectPat(arm.Pattern, arm.Guard != nil, sc)
+		prev := ctx.scope
+		ctx.scope = sc
+		if arm.Guard != nil {
+			c.checkExpr(arm.Guard, ctx, ir.TyBool)
+		}
+		var t ir.Type
+		if arm.Block != nil {
+			t = c.checkBlock(ctx, arm.Block, expected)
+		} else if arm.Expr != nil {
+			t = c.checkExpr(arm.Expr, ctx, expected)
+		}
+		if armTy.Kind == ir.TypeVoid && t.Kind != ir.TypeVoid && t.Kind != ir.TypeInvalid {
+			armTy = t
+		}
+		c.checkLinearScopeExit(sc)
+		ctx.scope = prev
+	}
+
+	if enumDef != nil && !hasCatchAll {
+		var missing []string
+		for _, v := range enumDef.Variants {
+			if !covered[v.Name] {
+				missing = append(missing, enumDef.Name+"::"+v.Name)
+			}
+		}
+		if len(missing) > 0 {
+			c.errf(me.Pos, "KD2301", "add arms for the missing variants or a `_ => ...` fallback arm",
+				"non-exhaustive match on enum %s: missing %s", enumDef.Name, strings.Join(missing, ", "))
+		}
+	}
+
+	c.cf.ExprTypes[me] = armTy
+	return armTy
+}
+
+func (c *checker) checkExpr(e Expr, ctx *fnCheckCtx, expected ir.Type) ir.Type {
+	ty, _ := c.checkExprWithDepth(e, ctx, expected)
+	return ty
+}
+
+// checkExprWithDepth returns the static type and the maximum arena depth (0 = function root)
+// from which any borrowed view/allocation in e originates.
+func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) (ir.Type, int) {
+	if e == nil {
+		return ir.TyVoid, 0
+	}
+	var ty ir.Type
+	var depth int
+
+	switch ex := e.(type) {
+	case *IntLitExpr:
+		if ex.Suffix != "" {
+			if t, ok := ir.LookupPrimitive(ex.Suffix); ok {
+				ty = t
+				break
+			}
+		}
+		if expected.IsInteger() && !expected.IsUnit() && expected.Kind != ir.TypeEnum {
+			ty = expected
+		} else if expected.IsFloat() {
+			ty = expected
+		} else {
+			ty = ir.TyI64
+		}
+
+	case *FloatLitExpr:
+		if ex.Suffix == "f32" {
+			ty = ir.TyF32
+		} else if ex.Suffix == "f64" {
+			ty = ir.TyF64
+		} else if expected.IsFloat() {
+			ty = expected
+		} else {
+			ty = ir.TyF64
+		}
+
+	case *UnitLitExpr:
+		ty = ex.Ty
+
+	case *StringLitExpr:
+		if ex.IsBytes {
+			ty = ir.TySliceU8
+		} else {
+			ty = ir.TyStr
+		}
+
+	case *BoolLitExpr:
+		ty = ir.TyBool
+
+	case *NullLitExpr:
+		if expected.Kind == ir.TypeOptional || expected.Kind == ir.TypePtr || expected.Kind == ir.TypeAny {
+			ty = expected
+		} else {
+			ty = ir.TyAny
+		}
+
+	case *IdentExpr:
+		if ctx != nil {
+			if b := ctx.scope.lookup(ex.Name); b != nil {
+				if b.moved {
+					c.errf(ex.Pos, "KD3004", "linear handles like Fid can only be moved once",
+						"use of moved linear binding %q", ex.Name)
+				}
+				ty = b.ty
+				depth = b.arenaDepth
+				break
+			}
+		}
+		if cd, ok := c.cf.Consts[ex.Name]; ok {
+			ty = cd.Type
+		} else if gd, ok := c.cf.Globals[ex.Name]; ok {
+			ty = gd.Type
+		} else if sig, ok := c.cf.FnSigs[ex.Name]; ok {
+			ty = sig.Ret
+		} else {
+			ty = ir.TyAny
+		}
+
+	case *ScopedIdentExpr:
+		if ed, ok := c.cf.Enums[ex.Scope]; ok {
+			if _, vok := ed.ByName[ex.Name]; !vok {
+				c.errf(ex.Pos, "KD2302", "", "unknown variant %s::%s", ex.Scope, ex.Name)
+			}
+			ty = ir.EnumType(ed.Name, ed.Repr)
+		} else if expected.Kind == ir.TypeEnum {
+			if info, ok := c.enumMeta[expected.Name]; ok && info.base == ex.Scope {
+				if ed, ok := c.cf.Enums[expected.Name]; ok {
+					if _, vok := ed.ByName[ex.Name]; !vok {
+						c.errf(ex.Pos, "KD2302", "", "unknown variant %s::%s", expected.Name, ex.Name)
+					}
+					c.cf.EnumLitTypes[ex] = expected.Name
+					ty = expected
+					break
+				}
+			}
+			ty = ir.TyAny
+		} else {
+			ty = ir.TyAny
+		}
+
+	case *ParenExpr:
+		ty, depth = c.checkExprWithDepth(ex.Inner, ctx, expected)
+
+	case *UnaryExpr:
+		opTy, opDepth := c.checkExprWithDepth(ex.Operand, ctx, expected)
+		depth = opDepth
+		switch ex.Op {
+		case "!":
+			ty = ir.TyBool
+		case "-", "~":
+			ty = opTy
+		case "&":
+			ty = ir.RefOf(opTy, false)
+			if id, ok := ex.Operand.(*IdentExpr); ok && ctx != nil {
+				if b := ctx.scope.lookup(id.Name); b != nil && b.declDepth > depth {
+					depth = b.declDepth
+				}
+			}
+		case "&mut":
+			ty = ir.RefOf(opTy, true)
+			if id, ok := ex.Operand.(*IdentExpr); ok && ctx != nil {
+				if b := ctx.scope.lookup(id.Name); b != nil && b.declDepth > depth {
+					depth = b.declDepth
+				}
+			}
+		case "*":
+			if (opTy.Kind == ir.TypePtr || opTy.Kind == ir.TypeRef) && opTy.Elem != nil {
+				ty = *opTy.Elem
+			} else {
+				ty = ir.TyAny
+			}
+		default:
+			ty = opTy
+		}
+
+	case *BinaryExpr:
+		lTy, lD := c.checkExprWithDepth(ex.Left, ctx, expected)
+		rExp := lTy
+		if rExp.Kind == ir.TypeInvalid || rExp.Kind == ir.TypeAny {
+			rExp = expected
+		}
+		rTy, rD := c.checkExprWithDepth(ex.Right, ctx, rExp)
+		depth = maxInt(lD, rD)
+		ty = c.checkBinaryOp(ex.Pos, ex.Op, lTy, rTy)
+
+	case *CastExpr:
+		_, depth = c.checkExprWithDepth(ex.Value, ctx, ir.TyInvalid)
+		ty = c.resolveType(ex.TypeRef)
+
+	case *FieldExpr:
+		baseTy, baseDepth := c.checkExprWithDepth(ex.Target, ctx, ir.TyInvalid)
+		depth = baseDepth
+		if (baseTy.Kind == ir.TypeRef || baseTy.Kind == ir.TypePtr) && baseTy.Elem != nil {
+			baseTy = *baseTy.Elem
+		}
+		switch {
+		case baseTy.Kind == ir.TypeStruct:
+			if sd, ok := c.cf.Structs[baseTy.Name]; ok {
+				if f, fok := sd.ByName[ex.Field]; fok {
+					ty = f.Type
+				} else {
+					c.errf(ex.Pos, "KD2030", "", "struct %s has no field %q", sd.Name, ex.Field)
+					ty = ir.TyInvalid
+				}
+			} else {
+				ty = ir.TyAny
+			}
+		case baseTy.Kind == ir.TypeSlice || baseTy.Kind == ir.TypeArray || baseTy.Kind == ir.TypeStr:
+			switch ex.Field {
+			case "len":
+				ty = ir.TyUsize
+			case "ptr":
+				ty = ir.PtrOf(ir.TyU8, baseTy.Mutable)
+			default:
+				ty = ir.TyAny
+			}
+		case baseTy.Kind == ir.TypeVec4f:
+			// Support swizzles like .x, .y, .z, .w, .xxxx
+			if len(ex.Field) == 1 && strings.ContainsAny(ex.Field, "xyzwrgba") {
+				ty = ir.TyF32
+			} else if len(ex.Field) == 4 {
+				ty = ir.TyVec4f
+			} else {
+				ty = ir.TyAny
+			}
+		case baseTy.Kind == ir.TypeMat4f && ex.Field == "col":
+			ty = ir.ArrayOf(ir.TyVec4f, 4)
+		default:
+			ty = ir.TyAny
+		}
+
+	case *IndexExpr:
+		baseTy, baseDepth := c.checkExprWithDepth(ex.Target, ctx, ir.TyInvalid)
+		c.checkExpr(ex.Index, ctx, ir.TyUsize)
+		depth = baseDepth
+		if (baseTy.Kind == ir.TypeSlice || baseTy.Kind == ir.TypeArray || baseTy.Kind == ir.TypePtr) && baseTy.Elem != nil {
+			ty = *baseTy.Elem
+		} else if baseTy.Kind == ir.TypeStr {
+			ty = ir.TyU8
+		} else {
+			ty = ir.TyAny
+		}
+
+	case *SliceExpr:
+		baseTy, baseDepth := c.checkExprWithDepth(ex.Target, ctx, ir.TyInvalid)
+		if ex.Start != nil {
+			c.checkExpr(ex.Start, ctx, ir.TyUsize)
+		}
+		if ex.End != nil {
+			c.checkExpr(ex.End, ctx, ir.TyUsize)
+		}
+		depth = baseDepth
+		switch baseTy.Kind {
+		case ir.TypeSlice:
+			ty = baseTy
+		case ir.TypeArray:
+			if baseTy.Elem != nil {
+				ty = ir.SliceOf(*baseTy.Elem, false)
+			} else {
+				ty = ir.TySliceU8
+			}
+		case ir.TypeStr:
+			ty = ir.TyStr
+		default:
+			ty = ir.TySliceU8
+		}
+
+	case *TryExpr:
+		opTy, opDepth := c.checkExprWithDepth(ex.Operand, ctx, expected)
+		depth = opDepth
+		if opTy.Kind == ir.TypeResult && opTy.Elem != nil {
+			ty = *opTy.Elem
+		} else if opTy.Kind == ir.TypeOptional && opTy.Elem != nil {
+			ty = *opTy.Elem
+		} else {
+			ty = opTy
+		}
+
+	case *RecvExpr:
+		chTy := c.checkExpr(ex.Channel, ctx, ir.TyInvalid)
+		if chTy.Kind == ir.TypeChan && chTy.Elem != nil {
+			ty = *chTy.Elem
+		} else {
+			ty = ir.TyAny
+		}
+
+	case *ChanExpr:
+		if ex.Capacity != nil {
+			c.checkExpr(ex.Capacity, ctx, ir.TyUsize)
+		}
+		ty = ir.ChanOf(c.resolveType(ex.ElemType))
+
+	case *StructLitExpr:
+		if resolvedName, handled := c.tryResolveGenericStructLit(ex, ctx, expected); handled {
+			if resolvedName != "" {
+				c.cf.StructLitTypes[ex] = resolvedName
+				if sd, ok := c.cf.Structs[resolvedName]; ok {
+					for _, fi := range ex.Fields {
+						if fl, fok := sd.ByName[fi.Name]; fok {
+							vt := c.checkExpr(fi.Value, ctx, fl.Type)
+							c.checkAssignable(fi.Pos, fl.Type, vt, sd.Name+"."+fi.Name)
+						} else {
+							c.errf(fi.Pos, "KD2030", "", "struct %s has no field %q", sd.Name, fi.Name)
+						}
+					}
+					ty = ir.StructType(sd.Name)
+				}
+			} else {
+				ty = ir.TyInvalid
+			}
+		} else if sd, ok := c.cf.Structs[ex.TypeName]; ok {
+			for _, fi := range ex.Fields {
+				if fl, fok := sd.ByName[fi.Name]; fok {
+					vt := c.checkExpr(fi.Value, ctx, fl.Type)
+					c.checkAssignable(fi.Pos, fl.Type, vt, sd.Name+"."+fi.Name)
+				} else {
+					c.errf(fi.Pos, "KD2030", "", "struct %s has no field %q", sd.Name, fi.Name)
+				}
+			}
+			ty = ir.StructType(sd.Name)
+		} else {
+			for _, fi := range ex.Fields {
+				c.checkExpr(fi.Value, ctx, ir.TyInvalid)
+			}
+			ty = ir.StructType(ex.TypeName)
+		}
+
+	case *ArrayLitExpr:
+		var elemExp ir.Type
+		if expected.Kind == ir.TypeArray && expected.Elem != nil {
+			elemExp = *expected.Elem
+		} else if expected.Kind == ir.TypeSlice && expected.Elem != nil {
+			elemExp = *expected.Elem
+		}
+		var elemTy ir.Type = elemExp
+		for _, el := range ex.Elems {
+			et := c.checkExpr(el, ctx, elemExp)
+			if elemTy.Kind == ir.TypeInvalid {
+				elemTy = et
+			}
+		}
+		if elemTy.Kind == ir.TypeInvalid {
+			elemTy = ir.TyU8
+		}
+		ty = ir.ArrayOf(elemTy, uint32(len(ex.Elems)))
+
+	case *CallExpr:
+		ty, depth = c.checkCallExpr(ex, ctx, expected)
+
+	case *IfExpr:
+		ty = c.checkIfExpr(ctx, ex, expected)
+
+	case *MatchExpr:
+		ty = c.checkMatchExpr(ctx, ex, expected)
+
+	case *ParExpr:
+		ty = c.checkBlock(ctx, ex.Body, expected)
+
+	case *IntrinsicExpr:
+		switch ex.Kind {
+		case "sizeof":
+			_ = c.resolveType(ex.TypeRef)
+			ty = ir.TyUsize
+		case "offsetof":
+			if sd, ok := c.cf.Structs[ex.TypeName]; ok {
+				if _, fok := sd.ByName[ex.Field]; !fok {
+					c.errf(ex.Pos, "KD2030", "", "@offsetof: struct %s has no field %q", sd.Name, ex.Field)
+				}
+			}
+			ty = ir.TyUsize
+		case "at":
+			c.checkExpr(ex.Arg, ctx, ir.TyU32)
+			ty = ir.PtrOf(ir.StructType(ex.TypeName), true)
+		case "bytes":
+			ty = ir.TySliceU8
+		}
+	}
+
+	c.cf.ExprTypes[e] = ty
+	return ty, depth
+}
+
+func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) (ir.Type, int) {
+	// Rule 3: Call-site &mut / []mut exclusivity check.
+	c.checkCallAliasExclusivity(ex, ctx)
+
+	// Method call syntax: target.method(args...)
+	if fe, ok := ex.Callee.(*FieldExpr); ok {
+		recvTy, recvDepth := c.checkExprWithDepth(fe.Target, ctx, ir.TyInvalid)
+		for _, a := range ex.Args {
+			c.checkExpr(a, ctx, ir.TyInvalid)
+		}
+		// Arena allocation method (e.g. `frame.alloc(...)`, `frame.buf(...)`):
+		// result inherits the arena's exact region depth!
+		if recvTy.Kind == ir.TypeArena || (recvTy.Kind == ir.TypeRef && recvTy.Elem != nil && recvTy.Elem.Kind == ir.TypeArena) {
+			arenaD := recvDepth
+			if id, ok := fe.Target.(*IdentExpr); ok && ctx != nil {
+				if b := ctx.scope.lookup(id.Name); b != nil {
+					arenaD = b.arenaDepth
+				}
+			}
+			if expected.Kind != ir.TypeInvalid && expected.Kind != ir.TypeVoid {
+				return expected, arenaD
+			}
+			return ir.TySliceMutU8, arenaD
+		}
+		// Physical unit / numeric explicit conversion helpers.
+		switch fe.Field {
+		case "as_u64":
+			return ir.TyU64, 0
+		case "as_i64":
+			return ir.TyI64, 0
+		case "as_u32":
+			return ir.TyU32, 0
+		case "as_usize":
+			return ir.TyUsize, 0
+		case "as_bytes":
+			return ir.TySliceU8, recvDepth
+		}
+		return ir.TyAny, recvDepth
+	}
+
+	// Scoped calls (e.g., plan9::open, plan9::clunk, clock::mono, simd::fma, Enum::Variant(...))
+	if sc, ok := ex.Callee.(*ScopedIdentExpr); ok {
+		// Tuple enum constructor (concrete or instantiated generic enum matching expected)?
+		var ed *ir.EnumDef
+		if found, ok := c.cf.Enums[sc.Scope]; ok {
+			ed = found
+		} else if expected.Kind == ir.TypeEnum {
+			if info, ok := c.enumMeta[expected.Name]; ok && info.base == sc.Scope {
+				ed = c.cf.Enums[expected.Name]
+				if ed != nil {
+					c.cf.EnumLitTypes[sc] = expected.Name
+				}
+			}
+		}
+		if ed != nil {
+			if v, vok := ed.ByName[sc.Name]; vok {
+				for i, a := range ex.Args {
+					var pt ir.Type
+					if i < len(v.PayloadTypes) {
+						pt = v.PayloadTypes[i]
+					}
+					c.checkExpr(a, ctx, pt)
+				}
+				return ir.EnumType(ed.Name, ed.Repr), 0
+			}
+		}
+
+		// Record implicit Plan 9 capability requirements for std/sys capability calls.
+		c.recordBuiltinCapabilityCall(sc, ex.Args, ex.Pos, ctx)
+
+		for _, a := range ex.Args {
+			c.checkExpr(a, ctx, ir.TyInvalid)
+			if sc.Name == "clunk" {
+				c.consumeIfLinearMove(ctx, a)
+			}
+		}
+
+		switch sc.FullName() {
+		case "plan9::open":
+			return ir.ResultOf(ir.TyFid, nil), 0
+		case "clock::mono", "clock::mono_ns":
+			return ir.ResultOf(ir.TyDuration, nil), 0
+		case "simd::fma", "simd::splat":
+			return ir.TyVec4f, 0
+		default:
+			if expected.Kind != ir.TypeInvalid && expected.Kind != ir.TypeVoid {
+				return expected, 0
+			}
+			return ir.TyAny, 0
+		}
+	}
+
+	// Direct function call
+	if id, ok := ex.Callee.(*IdentExpr); ok {
+		if retTy, retDepth, handled := c.tryResolveGenericCall(ex, id, ctx, expected); handled {
+			return retTy, retDepth
+		}
+		if ctx != nil {
+			ctx.callees[id.Name] = true
+		}
+		if sig, ok := c.cf.FnSigs[id.Name]; ok {
+			if len(ex.Args) != len(sig.Params) {
+				c.errf(ex.Pos, "KD2040", "", "function %s expects %d argument(s), got %d", id.Name, len(sig.Params), len(ex.Args))
+			}
+			maxDepth := 0
+			for i, arg := range ex.Args {
+				var pty ir.Type
+				if i < len(sig.Params) {
+					pty = sig.Params[i].Type
+				}
+				at, ad := c.checkExprWithDepth(arg, ctx, pty)
+				if ad > maxDepth {
+					maxDepth = ad
+				}
+				if i < len(sig.Params) {
+					c.checkAssignable(arg.ExprPos(), pty, at, fmt.Sprintf("argument %d of %s", i+1, id.Name))
+				}
+				if pty.Kind == ir.TypeFid {
+					c.consumeIfLinearMove(ctx, arg)
+				}
+			}
+			retDepth := 0
+			if sig.Ret.IsView() {
+				retDepth = maxDepth
+			}
+			return sig.Ret, retDepth
+		}
+		// Builtin helpers like `clunk(fd)`, `assert(cond)`, `some(x)`, `print(...)`
+		maxDepth := 0
+		for _, a := range ex.Args {
+			_, ad := c.checkExprWithDepth(a, ctx, ir.TyInvalid)
+			if ad > maxDepth {
+				maxDepth = ad
+			}
+			if id.Name == "clunk" {
+				c.consumeIfLinearMove(ctx, a)
+			}
+		}
+		if id.Name == "some" && len(ex.Args) == 1 {
+			return ir.OptionalOf(c.cf.ExprTypes[ex.Args[0]]), maxDepth
+		}
+		return ir.TyAny, 0
+	}
+
+	// Indirect / expression callee
+	c.checkExpr(ex.Callee, ctx, ir.TyInvalid)
+	for _, a := range ex.Args {
+		c.checkExpr(a, ctx, ir.TyInvalid)
+	}
+	return ir.TyAny, 0
+}
+
+func (c *checker) checkCallAliasExclusivity(ex *CallExpr, ctx *fnCheckCtx) {
+	if ctx == nil || len(ex.Args) < 2 {
+		return
+	}
+	type argAccess struct {
+		root    string
+		path    string
+		mutable bool
+		pos     ir.Pos
+	}
+	var accesses []argAccess
+	for _, arg := range ex.Args {
+		switch a := arg.(type) {
+		case *UnaryExpr:
+			if a.Op == "&mut" || a.Op == "&" {
+				if root, path := accessRootPath(a.Operand); root != "" {
+					accesses = append(accesses, argAccess{root: root, path: path, mutable: a.Op == "&mut", pos: a.Pos})
+				}
+			}
+		case *IdentExpr:
+			if b := ctx.scope.lookup(a.Name); b != nil && b.ty.Kind == ir.TypeSlice {
+				accesses = append(accesses, argAccess{root: a.Name, path: a.Name, mutable: b.ty.Mutable, pos: a.Pos})
+			}
+		}
+	}
+	for i := 0; i < len(accesses); i++ {
+		for j := i + 1; j < len(accesses); j++ {
+			a, b := accesses[i], accesses[j]
+			if !a.mutable && !b.mutable {
+				continue
+			}
+			if pathsOverlap(a.path, b.path) {
+				c.errf(b.pos, "KD3005", "split mutable borrows onto disjoint fields or use slice.split_mut(mid)",
+					"aliasing conflict: mutable borrow of %q overlaps with argument %q", b.path, a.path)
+			}
+		}
+	}
+}
+
+func accessRootPath(e Expr) (root, path string) {
+	switch x := e.(type) {
+	case *IdentExpr:
+		return x.Name, x.Name
+	case *FieldExpr:
+		r, p := accessRootPath(x.Target)
+		if r == "" {
+			return "", ""
+		}
+		return r, p + "." + x.Field
+	default:
+		return "", ""
+	}
+}
+
+func rootIdent(e Expr) string {
+	switch x := e.(type) {
+	case *IdentExpr:
+		return x.Name
+	case *FieldExpr:
+		return rootIdent(x.Target)
+	case *IndexExpr:
+		return rootIdent(x.Target)
+	default:
+		return ""
+	}
+}
+
+func pathsOverlap(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+".") || strings.HasPrefix(b, a+".")
+}
+
+func (c *checker) consumeIfLinearMove(ctx *fnCheckCtx, e Expr) {
+	if ctx == nil || e == nil {
+		return
+	}
+	if id, ok := e.(*IdentExpr); ok {
+		if b := ctx.scope.lookup(id.Name); b != nil && b.ty.Kind == ir.TypeFid {
+			b.consumed = true
+			b.moved = true
+		}
+	}
+}
+
+func (c *checker) recordBuiltinCapabilityCall(sc *ScopedIdentExpr, args []Expr, pos ir.Pos, ctx *fnCheckCtx) {
+	if ctx == nil {
+		return
+	}
+	var req *ir.UsesRow
+	switch sc.Scope {
+	case "clock", "sys::clock":
+		req = &ir.UsesRow{Path: "/clock", Mode: ir.CapRO, Pos: pos}
+	case "plan9", "sys::plan9":
+		if sc.Name == "open" && len(args) >= 1 {
+			if sl, ok := args[0].(*StringLitExpr); ok && strings.HasPrefix(sl.Val, "/") {
+				mode := ir.CapRO
+				if len(args) >= 2 {
+					if s2, ok := args[1].(*ScopedIdentExpr); ok {
+						switch strings.ToLower(s2.Name) {
+						case "write", "append", "create", "rdwr", "rw":
+							mode = ir.CapRW
+						case "wo", "writeonly":
+							mode = ir.CapWO
+						}
+					}
+				}
+				req = &ir.UsesRow{Path: sl.Val, Mode: mode, Pos: pos}
+			}
+		}
+	case "gpu", "sys::gpu":
+		req = &ir.UsesRow{Path: "/gpu", Mode: ir.CapRW, Pos: pos}
+	case "dom", "sys::dom":
+		req = &ir.UsesRow{Path: "/dom", Mode: ir.CapRW, Pos: pos}
+	case "net", "sys::net":
+		req = &ir.UsesRow{Path: "/net", Mode: ir.CapRW, Pos: pos}
+	}
+	if req != nil && !ctx.scope.hasMountedCap(*req) {
+		ctx.directCaps = append(ctx.directCaps, *req)
+	}
+}
+
+func (c *checker) checkBinaryOp(pos ir.Pos, op string, l, r ir.Type) ir.Type {
+	if l.Kind == ir.TypeInvalid || r.Kind == ir.TypeInvalid || l.Kind == ir.TypeAny || r.Kind == ir.TypeAny {
+		if isCompareOp(op) || op == "&&" || op == "||" {
+			return ir.TyBool
+		}
+		if l.Kind != ir.TypeAny && l.Kind != ir.TypeInvalid {
+			return l
+		}
+		return r
+	}
+
+	// Physical unit arithmetic enforcement (Duration / Bytes / Money)!
+	if l.IsUnit() || r.IsUnit() {
+		if l.Kind != r.Kind {
+			c.errf(pos, "KD2101", "convert explicitly with .as_u64()/.as_i64() or use matching physical units (e.g. Duration + Duration)",
+				"cannot combine physical unit %s with %s using %q", l, r, op)
+			return ir.TyInvalid
+		}
+		if isCompareOp(op) {
+			return ir.TyBool
+		}
+		if op == "+" || op == "-" {
+			return l
+		}
+		c.errf(pos, "KD2101", "only +, -, and comparisons are directly valid on physical units",
+			"operator %q not valid on physical unit %s", op, l)
+		return ir.TyInvalid
+	}
+
+	if op == "&&" || op == "||" {
+		return ir.TyBool
+	}
+	if isCompareOp(op) {
+		return ir.TyBool
+	}
+	if l.IsSIMD() {
+		return l
+	}
+	if r.IsSIMD() {
+		return r
+	}
+	if l.IsFloat() || r.IsFloat() {
+		if l.Kind == ir.TypeF32 && r.Kind == ir.TypeF32 {
+			return ir.TyF32
+		}
+		return ir.TyF64
+	}
+	return l
+}
+
+func (c *checker) checkAssignable(pos ir.Pos, want, got ir.Type, context string) {
+	if want.Kind == ir.TypeInvalid || got.Kind == ir.TypeInvalid || want.Kind == ir.TypeAny || got.Kind == ir.TypeAny {
+		return
+	}
+	if want.Equal(got) {
+		return
+	}
+	// Physical unit strictness: never implicitly convert raw ints/floats to/from Duration, Bytes, Money!
+	if want.IsUnit() || got.IsUnit() {
+		c.errf(pos, "KD2101", "use a physical unit literal (e.g. 10ms, 64KiB, $2.50) or explicit .as_u64()/.as_i64()",
+			"unit mismatch in %s: expected %s, got %s", context, want, got)
+		return
+	}
+	// Allow integer literal / compatible integer & wire-endian interop (e.g., u32 -> u32le).
+	if want.IsInteger() && got.IsInteger() {
+		return
+	}
+	if want.IsFloat() && got.IsFloat() {
+		return
+	}
+	// Allow returning T inside !T or assigning T into ?T.
+	if want.Kind == ir.TypeOptional && want.Elem != nil && want.Elem.Equal(got) {
+		return
+	}
+	if want.Kind == ir.TypeResult && want.Elem != nil && want.Elem.Equal(got) {
+		return
+	}
+	// Allow immutable slice view of mutable slice ([]mut T -> []T) or array ([N]T -> []T).
+	if want.Kind == ir.TypeSlice && !want.Mutable && got.Kind == ir.TypeSlice && want.Elem != nil && got.Elem != nil && want.Elem.Equal(*got.Elem) {
+		return
+	}
+	if want.Kind == ir.TypeSlice && got.Kind == ir.TypeArray && want.Elem != nil && got.Elem != nil && want.Elem.Equal(*got.Elem) {
+		return
+	}
+	if want.Kind == ir.TypeRef && !want.Mutable && got.Kind == ir.TypeRef && want.Elem != nil && got.Elem != nil && want.Elem.Equal(*got.Elem) {
+		return
+	}
+	c.errf(pos, "KD2015", "", "type mismatch in %s: expected %s, got %s", context, want, got)
+}
+
+// checkCapabilities computes fixed-point inferred Plan 9 `uses` rows for private
+// functions and enforces strict capability subsumption on `pub fn` boundaries.
+func (c *checker) checkCapabilities() {
+	// 1. Seed private functions with their direct builtin capability calls.
+	for _, sig := range c.cf.FnSigs {
+		if sig.IsExtern || sig.Pub {
+			continue
+		}
+		for _, dc := range sig.DirectCaps {
+			if !ir.UsesSubsumes(sig.Uses, dc) {
+				dc.Inferred = true
+				sig.Uses = append(sig.Uses, dc)
+			}
+		}
+	}
+
+	// 2. Fixed-point inference across private functions.
+	changed := true
+	for changed {
+		changed = false
+		for _, sig := range c.cf.FnSigs {
+			if sig.IsExtern || sig.Pub {
+				continue
+			}
+			for _, cname := range sig.Callees {
+				callee, ok := c.cf.FnSigs[cname]
+				if !ok {
+					continue
+				}
+				for _, need := range callee.Uses {
+					if !ir.UsesSubsumes(sig.Uses, need) {
+						inf := need
+						inf.Inferred = true
+						sig.Uses = append(sig.Uses, inf)
+						changed = true
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Enforce explicit capability boundary on every `pub fn`.
+	for _, fn := range c.cf.File.Funcs {
+		if len(fn.TypeParams) > 0 {
+			continue
+		}
+		sig := c.cf.FnSigs[fn.Name]
+		if sig == nil || !sig.Pub {
+			continue
+		}
+		for _, dc := range sig.DirectCaps {
+			if !ir.UsesSubsumes(sig.Uses, dc) {
+				c.errf(dc.Pos, "KD4201", fmt.Sprintf("add `uses %s` to `pub fn %s`", dc.String(), sig.Name),
+					"capability violation in `pub fn %s`: requires %s which is not declared in `uses`", sig.Name, dc.String())
+			}
+		}
+		for _, cname := range sig.Callees {
+			callee, ok := c.cf.FnSigs[cname]
+			if !ok {
+				continue
+			}
+			for _, need := range callee.Uses {
+				if !ir.UsesSubsumes(sig.Uses, need) {
+					c.errf(sig.Pos, "KD4201", fmt.Sprintf("add `uses %s` to `pub fn %s` or remove call to `%s`", need.String(), sig.Name, cname),
+						"capability violation in `pub fn %s`: calls `%s` which requires %s", sig.Name, cname, need.String())
+				}
+			}
+		}
+	}
+}
+
+func (c *checker) evalConstInt(e Expr) (int64, bool) {
+	if e == nil {
+		return 0, false
+	}
+	switch x := e.(type) {
+	case *IntLitExpr:
+		return int64(x.Val), true
+	case *UnitLitExpr:
+		return x.Val, true
+	case *ParenExpr:
+		return c.evalConstInt(x.Inner)
+	case *UnaryExpr:
+		v, ok := c.evalConstInt(x.Operand)
+		if !ok {
+			return 0, false
+		}
+		if x.Op == "-" {
+			return -v, true
+		}
+		if x.Op == "~" {
+			return ^v, true
+		}
+	case *BinaryExpr:
+		l, lok := c.evalConstInt(x.Left)
+		r, rok := c.evalConstInt(x.Right)
+		if !lok || !rok {
+			return 0, false
+		}
+		switch x.Op {
+		case "+":
+			return l + r, true
+		case "-":
+			return l - r, true
+		case "*":
+			return l * r, true
+		case "/":
+			if r != 0 {
+				return l / r, true
+			}
+		case "<<":
+			return l << uint(r), true
+		case ">>":
+			return l >> uint(r), true
+		case "|":
+			return l | r, true
+		case "&":
+			return l & r, true
+		case "^":
+			return l ^ r, true
+		}
+	case *IdentExpr:
+		if cd, ok := c.cf.Consts[x.Name]; ok {
+			return cd.ValI64, true
+		}
+	}
+	return 0, false
+}
+
+func extractDerives(attrs []Attr) []string {
+	var out []string
+	for _, a := range attrs {
+		if a.Name == "derive" {
+			for _, arg := range a.Args {
+				if arg.Value != "" {
+					out = append(out, arg.Value)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func isCompareOp(op string) bool {
+	switch op {
+	case "==", "!=", "<", "<=", ">", ">=":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeIdent(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "unnamed"
+	}
+	return b.String()
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}

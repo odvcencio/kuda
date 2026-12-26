@@ -1,0 +1,439 @@
+package frontend
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// DiagDoc is a machine-readable specification record for one Kuda diagnostic code (`KDxxxx`).
+type DiagDoc struct {
+	Code        string `json:"code"`
+	Category    string `json:"category"`
+	Severity    string `json:"severity"` // "error" | "warning"
+	Title       string `json:"title"`
+	Summary     string `json:"summary"`
+	BadExample  string `json:"bad_example"`
+	GoodExample string `json:"good_example"`
+	Remediation string `json:"remediation"`
+}
+
+// LookupDiag looks up a diagnostic code case-insensitively (trimming whitespace).
+func LookupDiag(code string) (DiagDoc, bool) {
+	norm := strings.ToUpper(strings.TrimSpace(code))
+	doc, ok := diagCatalogByCode[norm]
+	return doc, ok
+}
+
+// AllDiagDocs returns every documented Kuda diagnostic sorted deterministically by Code.
+func AllDiagDocs() []DiagDoc {
+	out := make([]DiagDoc, len(diagCatalog))
+	copy(out, diagCatalog)
+	return out
+}
+
+// FormatDiagMarkdown renders a concise Markdown documentation card for d (used by LSP hover,
+// MCP `kuda_explain_error`, and CLI help output).
+func FormatDiagMarkdown(d DiagDoc) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "## %s — %s\n\n", d.Code, d.Title)
+	fmt.Fprintf(&sb, "- **Category:** %s\n", d.Category)
+	fmt.Fprintf(&sb, "- **Severity:** %s\n\n", d.Severity)
+	fmt.Fprintf(&sb, "%s\n\n", d.Summary)
+	if strings.TrimSpace(d.BadExample) != "" {
+		sb.WriteString("### Bad\n\n```kuda\n")
+		sb.WriteString(strings.TrimRight(d.BadExample, "\n"))
+		sb.WriteString("\n```\n\n")
+	}
+	if strings.TrimSpace(d.GoodExample) != "" {
+		sb.WriteString("### Good\n\n```kuda\n")
+		sb.WriteString(strings.TrimRight(d.GoodExample, "\n"))
+		sb.WriteString("\n```\n\n")
+	}
+	fmt.Fprintf(&sb, "**Remediation:** %s\n", d.Remediation)
+	return sb.String()
+}
+
+var diagCatalogByCode = func() map[string]DiagDoc {
+	sort.Slice(diagCatalog, func(i, j int) bool {
+		return diagCatalog[i].Code < diagCatalog[j].Code
+	})
+	m := make(map[string]DiagDoc, len(diagCatalog))
+	for _, d := range diagCatalog {
+		m[d.Code] = d
+	}
+	return m
+}()
+
+var diagCatalog = []DiagDoc{
+	{
+		Code:        "KD1000",
+		Category:    "syntax",
+		Severity:    "error",
+		Title:       "Grammar initialization failure",
+		Summary:     "The embedded Kuda parser grammar (`grammar/kuda.bin`) could not be loaded or instantiated by the frontend parser.",
+		BadExample:  "pkg broken\n// triggered only when parser grammar blob is corrupt",
+		GoodExample: "pkg app\npub fn main() -> i32 { return 0; }\n",
+		Remediation: "Rebuild the toolchain from a clean checkout and verify `grammar/kuda.bin` passes `go test ./grammar`.",
+	},
+	{
+		Code:        "KD1001",
+		Category:    "syntax",
+		Severity:    "error",
+		Title:       "Syntax error",
+		Summary:     "The concrete syntax tree contains an `ERROR` node indicating unexpected tokens, malformed expressions, or invalid declaration syntax.",
+		BadExample:  "pkg app\npub fn main( -> i32 { return 0; }\n",
+		GoodExample: "pkg app\npub fn main() -> i32 { return 0; }\n",
+		Remediation: "Fix the unexpected token at the reported line and column; run `kuda fmt` after correcting delimiters.",
+	},
+	{
+		Code:        "KD1002",
+		Category:    "syntax",
+		Severity:    "error",
+		Title:       "Missing token",
+		Summary:     "The parser recovered by inserting a missing delimiter, semicolon, parenthesis, brace, or required keyword.",
+		BadExample:  "pkg app\npub fn main() -> i32 {\n    let x: i32 = 1\n    return x;\n}\n",
+		GoodExample: "pkg app\npub fn main() -> i32 {\n    let x: i32 = 1;\n    return x;\n}\n",
+		Remediation: "Insert the missing token named in the diagnostic message (for example `;`, `)`, `}`, or `:`).",
+	},
+	{
+		Code:        "KD1003",
+		Category:    "syntax",
+		Severity:    "error",
+		Title:       "Invalid physical unit literal",
+		Summary:     "A duration, byte-size, or currency unit literal could not be parsed or overflowed its 64-bit scaled representation.",
+		BadExample:  "pkg app\nconst TIMEOUT: Duration = 10lightyears;\n",
+		GoodExample: "pkg app\nconst TIMEOUT: Duration = 10ms;\nconst SLAB: Bytes = 64KiB;\nconst FEE: Money = $2.50;\n",
+		Remediation: "Use a supported unit suffix (`ns`, `us`, `ms`, `s`, `m`, `h`, `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`) or dollar amount (`$2.50`).",
+	},
+	{
+		Code:        "KD2001",
+		Category:    "type",
+		Severity:    "error",
+		Title:       "Duplicate declaration or unknown type",
+		Summary:     "In `frontend`, a struct or enum name was declared more than once in the same module. In the incremental `check` engine, a referenced struct or field type could not be resolved.",
+		BadExample:  "pkg app\nstruct Header { magic: u32 }\nstruct Header { version: u32 }\n",
+		GoodExample: "pkg app\nstruct Header { magic: u32, version: u32 }\n",
+		Remediation: "Rename duplicate type declarations or declare/import the missing struct or enum type before referencing it.",
+	},
+	{
+		Code:        "KD2002",
+		Category:    "type",
+		Severity:    "error",
+		Title:       "Invalid enum repr or undefined symbol",
+		Summary:     "In `frontend`, an enum declared a non-integer `@repr` discriminant type. In the incremental `check` engine, an identifier or function name is undefined in the current scope.",
+		BadExample:  "pkg app\n@repr(str)\nenum Mode { Fast, Safe }\n",
+		GoodExample: "pkg app\n@repr(u8)\nenum Mode { Fast, Safe }\n",
+		Remediation: "Use an integer enum repr (`u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`), or declare/import the missing variable or function.",
+	},
+	{
+		Code:        "KD2003",
+		Category:    "type",
+		Severity:    "error",
+		Title:       "Invalid enum discriminant or missing member",
+		Summary:     "In `frontend`, an enum variant discriminant is not a constant integer expression. In the incremental `check` engine, the referenced struct field or enum variant does not exist.",
+		BadExample:  "pkg app\nenum Status { Ok = \"yes\" }\n",
+		GoodExample: "pkg app\nenum Status { Ok = 0, Err = 1 }\n",
+		Remediation: "Specify a constant integer discriminant on enum variants, and verify field or variant names match the type declaration.",
+	},
+	{
+		Code:        "KD2004",
+		Category:    "type",
+		Severity:    "error",
+		Title:       "Duplicate struct field or type mismatch",
+		Summary:     "In `frontend`, a struct declares the same field name twice. In the incremental `check` engine, an initializer, argument, operator operand, condition, or return expression has an incompatible type.",
+		BadExample:  "pkg app\nstruct Point { x: i32, x: i32 }\n",
+		GoodExample: "pkg app\nstruct Point { x: i32, y: i32 }\n",
+		Remediation: "Keep struct field names unique and ensure expressions match their declared parameter, field, condition, or return types.",
+	},
+	{
+		Code:        "KD2005",
+		Category:    "type",
+		Severity:    "error",
+		Title:       "Unknown type or unimported package",
+		Summary:     "In `frontend`, a referenced primitive or user-defined type name does not exist in scope. In the incremental `check` engine, a scoped call references a package that has not been imported.",
+		BadExample:  "pkg app\npub fn f(x: NoSuchType) -> i32 { return 0; }\n",
+		GoodExample: "pkg app\npub fn f(x: i32) -> i32 { return x; }\n",
+		Remediation: "Fix the type spelling, declare the type in the module, or add the missing `import` declaration.",
+	},
+	{
+		Code:        "KD2006",
+		Category:    "type",
+		Severity:    "error",
+		Title:       "Wrong argument count",
+		Summary:     "A function or builtin call in the incremental checker received fewer or more arguments than its signature accepts.",
+		BadExample:  "pkg app\nfn add(a: i32, b: i32) -> i32 { return a + b; }\npub fn main() -> i32 { return add(1); }\n",
+		GoodExample: "pkg app\nfn add(a: i32, b: i32) -> i32 { return a + b; }\npub fn main() -> i32 { return add(1, 2); }\n",
+		Remediation: "Pass the exact number of arguments required by the callee signature.",
+	},
+	{
+		Code:        "KD2010",
+		Category:    "attribute",
+		Severity:    "error",
+		Title:       "Unknown @target backend",
+		Summary:     "An `@target(...)` attribute specified a target name outside Kuda's supported backend set.",
+		BadExample:  "pkg app\n@target(sparc)\npub fn run() -> i32 { return 0; }\n",
+		GoodExample: "pkg app\n@target(c23)\npub fn run() -> i32 { return 0; }\n",
+		Remediation: "Use one or more supported `@target` names: `c23`, `gopkg`, `wasm32`, `js`, or `all`.",
+	},
+	{
+		Code:        "KD2015",
+		Category:    "type",
+		Severity:    "error",
+		Title:       "Type mismatch",
+		Summary:     "An expression's inferred or declared type does not match the expected type in an assignment, call argument, return value, field initializer, or match arm.",
+		BadExample:  "pkg app\npub fn main() -> i32 {\n    let x: i32 = true;\n    return x;\n}\n",
+		GoodExample: "pkg app\npub fn main() -> i32 {\n    let x: i32 = 1;\n    return x;\n}\n",
+		Remediation: "Change the expression type, fix the annotation, or perform an explicit cast (`as T`) when a conversion is intended.",
+	},
+	{
+		Code:        "KD2020",
+		Category:    "type",
+		Severity:    "error",
+		Title:       "Non-boolean condition",
+		Summary:     "An `if` or `while` condition expression evaluated to a non-`bool` type. Kuda does not perform implicit integer-to-boolean truthiness conversion.",
+		BadExample:  "pkg app\npub fn main() -> i32 {\n    let n: i32 = 1;\n    if n { return 1; }\n    return 0;\n}\n",
+		GoodExample: "pkg app\npub fn main() -> i32 {\n    let n: i32 = 1;\n    if n != 0 { return 1; }\n    return 0;\n}\n",
+		Remediation: "Write an explicit boolean comparison such as `n != 0` or `flag == true`.",
+	},
+	{
+		Code:        "KD2030",
+		Category:    "type",
+		Severity:    "error",
+		Title:       "Unknown struct field",
+		Summary:     "A field access, struct literal initializer, or `@offsetof` intrinsic named a field that does not exist on the target struct.",
+		BadExample:  "pkg app\nstruct Pair { a: i32, b: i32 }\npub fn get(p: Pair) -> i32 { return p.c; }\n",
+		GoodExample: "pkg app\nstruct Pair { a: i32, b: i32 }\npub fn get(p: Pair) -> i32 { return p.a; }\n",
+		Remediation: "Correct the field name to match the struct definition, or add the field to the struct.",
+	},
+	{
+		Code:        "KD2040",
+		Category:    "type",
+		Severity:    "error",
+		Title:       "Function call arity mismatch",
+		Summary:     "A call to a regular or generic function supplied a different number of arguments than the function declares.",
+		BadExample:  "pkg app\nfn inc(x: i32) -> i32 { return x + 1; }\npub fn main() -> i32 { return inc(1, 2); }\n",
+		GoodExample: "pkg app\nfn inc(x: i32) -> i32 { return x + 1; }\npub fn main() -> i32 { return inc(1); }\n",
+		Remediation: "Match the number of call arguments to the function's parameter list.",
+	},
+	{
+		Code:        "KD2101",
+		Category:    "units",
+		Severity:    "error",
+		Title:       "Incompatible physical unit operation",
+		Summary:     "Physical units (`Duration`, `Bytes`, `Money`) cannot be mixed implicitly with each other or with raw integers, and arena capacities require `Bytes` or integer sizes. Only `+`, `-`, and comparisons are valid directly on matching units.",
+		BadExample:  "pkg app\npub fn bad(d: Duration, b: Bytes) -> Duration { return d + b; }\n",
+		GoodExample: "pkg app\npub fn ok(a: Duration, b: Duration) -> Duration { return a + b; }\n",
+		Remediation: "Keep unit operands homogeneous, use unit literals (`10ms`, `64KiB`, `$2.50`), or unwrap explicitly via `.as_u64()` / `.as_i64()`.",
+	},
+	{
+		Code:        "KD2201",
+		Category:    "layout",
+		Severity:    "error",
+		Title:       "Struct layout or @wire size mismatch",
+		Summary:     "A struct's byte layout could not be computed or its packed `@wire(size = N)` field sizes do not sum exactly to `N` bytes (implicit padding is forbidden on `@wire`).",
+		BadExample:  "pkg app\n@wire(size = 16, align = 4)\nstruct BadHdr { magic: u32le, version: u32le }\n",
+		GoodExample: "pkg app\n@wire(size = 8, align = 4)\nstruct GoodHdr { magic: u32le, version: u32le }\n",
+		Remediation: "Adjust `@wire(size = N)` to match the exact field byte sum or insert explicit padding fields (e.g. `_pad: [N]u8`).",
+	},
+	{
+		Code:        "KD2202",
+		Category:    "layout",
+		Severity:    "error",
+		Title:       "Invalid @wire attribute parameter",
+		Summary:     "An `@wire(size = ..., align = ...)` attribute argument is not a valid non-negative integer literal.",
+		BadExample:  "pkg app\n@wire(size = big, align = 4)\nstruct Hdr { magic: u32le }\n",
+		GoodExample: "pkg app\n@wire(size = 4, align = 4)\nstruct Hdr { magic: u32le }\n",
+		Remediation: "Pass positive decimal integer literals to `@wire(size = N, align = A)`.",
+	},
+	{
+		Code:        "KD2203",
+		Category:    "layout",
+		Severity:    "error",
+		Title:       "Enum layout computation error",
+		Summary:     "The compiler could not compute the unboxed tag/payload size and alignment of an enum (often due to an invalid repr or unresolved payload type).",
+		BadExample:  "pkg app\n@repr(u8)\nenum Bad { Wrap(MissingType) }\n",
+		GoodExample: "pkg app\n@repr(u8)\nenum Good { Empty, Value(u32) }\n",
+		Remediation: "Ensure every enum payload type is defined, sized, and non-recursive (use `Idx<T>` or `*T` to break cycles).",
+	},
+	{
+		Code:        "KD2301",
+		Category:    "match",
+		Severity:    "error",
+		Title:       "Non-exhaustive match expression",
+		Summary:     "A `match` expression on an enum does not cover every declared variant and lacks a wildcard `_ => ...` fallback arm.",
+		BadExample:  "pkg app\nenum State { Idle, Run }\npub fn code(s: State) -> i32 {\n    return match s {\n        State::Idle => 0,\n    };\n}\n",
+		GoodExample: "pkg app\nenum State { Idle, Run }\npub fn code(s: State) -> i32 {\n    return match s {\n        State::Idle => 0,\n        State::Run => 1,\n    };\n}\n",
+		Remediation: "Add match arms for every missing variant or add a `_ => ...` fallback arm.",
+	},
+	{
+		Code:        "KD2302",
+		Category:    "match",
+		Severity:    "error",
+		Title:       "Invalid or mismatched enum variant pattern",
+		Summary:     "A qualified enum value or `match` arm references an unknown variant name or a different enum than the scrutinee.",
+		BadExample:  "pkg app\nenum Color { Red, Blue }\npub fn is_red(c: Color) -> bool {\n    return match c {\n        Color::Green => true,\n        _ => false,\n    };\n}\n",
+		GoodExample: "pkg app\nenum Color { Red, Blue }\npub fn is_red(c: Color) -> bool {\n    return match c {\n        Color::Red => true,\n        Color::Blue => false,\n    };\n}\n",
+		Remediation: "Use a variant belonging to the scrutinee's enum type and check spelling.",
+	},
+	{
+		Code:        "KD2501",
+		Category:    "generics",
+		Severity:    "error",
+		Title:       "Generic type argument arity mismatch",
+		Summary:     "A generic struct, enum, type alias, or function was instantiated with the wrong number of type arguments.",
+		BadExample:  "pkg app\nstruct Pair<A, B> { first: A, second: B }\ntype Bad = Pair<i64>;\n",
+		GoodExample: "pkg app\nstruct Pair<A, B> { first: A, second: B }\ntype Good = Pair<i64, bool>;\n",
+		Remediation: "Provide one concrete type argument for each declared type parameter `<T, U, ...>`.",
+	},
+	{
+		Code:        "KD2502",
+		Category:    "generics",
+		Severity:    "error",
+		Title:       "Conflicting generic type inference",
+		Summary:     "Unifying a generic function's type parameter against multiple arguments produced incompatible concrete types (for example `i64` and `f64`).",
+		BadExample:  "pkg app\nfn pick<T>(a: T, b: T) -> T { return a; }\npub fn main() -> i64 { return pick(1i64, 2.0f64); }\n",
+		GoodExample: "pkg app\nfn pick<T>(a: T, b: T) -> T { return a; }\npub fn main() -> i64 { return pick(1i64, 2i64); }\n",
+		Remediation: "Ensure all arguments mapped to the same type parameter share the same concrete type or cast explicitly.",
+	},
+	{
+		Code:        "KD2503",
+		Category:    "generics",
+		Severity:    "error",
+		Title:       "Uninferred generic type parameter",
+		Summary:     "The compiler could not infer one or more type parameters on a generic function call or generic struct literal from arguments or binding context.",
+		BadExample:  "pkg app\nstruct Box<T> { val: T }\npub fn main() -> i64 {\n    let b = Box.{ val: 1 };\n    return b.val;\n}\n",
+		GoodExample: "pkg app\nstruct Box<T> { val: T }\npub fn main() -> i64 {\n    let b: Box<i64> = Box.{ val: 1i64 };\n    return b.val;\n}\n",
+		Remediation: "Add an explicit concrete type annotation on the binding, e.g. `let b: Box<i64> = Box.{ val: 1i64 };`.",
+	},
+	{
+		Code:        "KD2504",
+		Category:    "generics",
+		Severity:    "error",
+		Title:       "Recursive generic cycle or instantiation limit",
+		Summary:     "Monomorphizing a generic struct, enum, or function created an infinite value recursion or exceeded the compiler's instantiation depth limit.",
+		BadExample:  "pkg app\nstruct Node<T> { val: T, next: Node<T> }\n",
+		GoodExample: "pkg app\nstruct Node<T> { val: T, next: Idx<Node<T>> }\n",
+		Remediation: "Break recursive generic value cycles using 4-byte arena handles (`Idx<T>`) or raw pointers (`*T`), and ensure recursive generic functions terminate on concrete types.",
+	},
+	{
+		Code:        "KD3001",
+		Category:    "memory",
+		Severity:    "error",
+		Title:       "Stored second-class view in struct or enum (Rule 1)",
+		Summary:     "Kuda enforces lifetime-free memory safety by forbidding borrowed views (`&T`, `&mut T`, and `[]T` slices where disallowed) inside structs or enum payloads.",
+		BadExample:  "pkg app\nstruct Holder { ref_val: &u32 }\n",
+		GoodExample: "pkg app\nstruct Holder { slot: Idx<u32> }\n",
+		Remediation: "Store owned values, 4-byte typed arena indices (`Idx<T>`), or copy scalars in aggregates; pass `&T`/`&mut T` strictly as function parameters.",
+	},
+	{
+		Code:        "KD3002",
+		Category:    "memory",
+		Severity:    "error",
+		Title:       "Arena-scoped view escape (Rule 1)",
+		Summary:     "A view allocated inside a lexical `arena` block cannot be returned from its function, assigned to an outer binding, or written into an outer buffer.",
+		BadExample:  "pkg app\npub fn leak() -> []u8 {\n    arena a: 4KiB {\n        let buf: []u8 = a.alloc(16);\n        return buf;\n    }\n}\n",
+		GoodExample: "pkg app\npub fn ok(out: &mut Arena) -> []u8 {\n    let buf: []u8 = out.alloc(16);\n    return buf;\n}\n",
+		Remediation: "Copy plain values out before the `arena` block ends, or allocate return views into a caller-supplied `&mut Arena`.",
+	},
+	{
+		Code:        "KD3003",
+		Category:    "memory",
+		Severity:    "error",
+		Title:       "Unconsumed linear handle (Rule 2)",
+		Summary:     "A linear Plan 9 handle (such as `Fid`, `Arena`, or `chan<T>`) reached scope exit or was overwritten without being closed/consumed via `plan9::clunk`.",
+		BadExample:  "pkg app\npub fn open_leak() uses /fs:ro {\n    let fd: Fid = plan9::open(\"/fs/a\", 0);\n}\n",
+		GoodExample: "pkg app\npub fn open_clean() uses /fs:ro {\n    let fd: Fid = plan9::open(\"/fs/a\", 0);\n    plan9::clunk(fd);\n}\n",
+		Remediation: "Consume the handle explicitly with `plan9::clunk(fd)` or register `defer plan9::clunk(fd);` immediately after opening.",
+	},
+	{
+		Code:        "KD3004",
+		Category:    "memory",
+		Severity:    "error",
+		Title:       "Use after move of linear handle (Rule 2)",
+		Summary:     "A linear handle (`Fid`, `Arena`, or `chan<T>`) was used after it had already been moved or clunked.",
+		BadExample:  "pkg app\npub fn double_clunk() uses /fs:ro {\n    let fd: Fid = plan9::open(\"/fs/a\", 0);\n    plan9::clunk(fd);\n    plan9::clunk(fd);\n}\n",
+		GoodExample: "pkg app\npub fn single_clunk() uses /fs:ro {\n    let fd: Fid = plan9::open(\"/fs/a\", 0);\n    plan9::clunk(fd);\n}\n",
+		Remediation: "Move or close each linear handle exactly once; remove the duplicate use after consumption.",
+	},
+	{
+		Code:        "KD3005",
+		Category:    "memory",
+		Severity:    "error",
+		Title:       "Aliased mutable borrow (Rule 3)",
+		Summary:     "Two overlapping `&mut` / `[]mut` arguments were passed in the same call expression, violating Kuda's aliasing-freedom guarantee.",
+		BadExample:  "pkg app\nfn swap_bufs(a: []mut u8, b: []mut u8) {}\npub fn bad(buf: []mut u8) { swap_bufs(buf, buf); }\n",
+		GoodExample: "pkg app\nfn swap_bufs(a: []mut u8, b: []mut u8) {}\npub fn ok(a: []mut u8, b: []mut u8) { swap_bufs(a, b); }\n",
+		Remediation: "Pass disjoint mutable slices or fields, or split a single slice via `slice.split_mut(mid)` before calling.",
+	},
+	{
+		Code:        "KD4200",
+		Category:    "capability",
+		Severity:    "error",
+		Title:       "Invalid Plan 9 capability mode",
+		Summary:     "A `cap` entry or `uses /path:mode` clause declared a mode outside the Plan 9 permission lattice.",
+		BadExample:  "pkg app\npub fn read_cfg() uses /fs:admin {}\n",
+		GoodExample: "pkg app\npub fn read_cfg() uses /fs:ro {}\n",
+		Remediation: "Use a valid capability mode from the lattice: `none`, `stat`, `ro`, `wo`, `rw`, or `ctl`.",
+	},
+	{
+		Code:        "KD4201",
+		Category:    "capability",
+		Severity:    "error",
+		Title:       "Missing Plan 9 capability in uses row",
+		Summary:     "A function performs a Plan 9 namespace operation or calls a callee requiring `/path:mode`, without declaring a subsuming `uses` row on its own signature.",
+		BadExample:  "pkg app\npub fn touch_net() {\n    plan9::open(\"/net/tcp\", 0);\n}\n",
+		GoodExample: "pkg app\npub fn touch_net() uses /net:ro {\n    let fd: Fid = plan9::open(\"/net/tcp\", 0);\n    plan9::clunk(fd);\n}\n",
+		Remediation: "Add the minimal required `uses /path:mode` row to the enclosing function signature, or remove the capability-bearing call.",
+	},
+	{
+		Code:        "KD4202",
+		Category:    "capability",
+		Severity:    "error",
+		Title:       "Capability exceeds kuda.toml manifest allowlist",
+		Summary:     "A function in a `kuda.toml` project declares a Plan 9 capability row that is not subsumed by the project's `[capabilities]` allowlist.",
+		BadExample:  "pkg app\npub fn write_disk() uses /fs:rw {}\n",
+		GoodExample: "pkg app\npub fn read_clock() uses /clock:ro {}\n",
+		Remediation: "Grant the minimal required `/path:mode` under `[capabilities]` in `kuda.toml`, or downgrade the function's `uses` row.",
+	},
+	{
+		Code:        "KD5001",
+		Category:    "package",
+		Severity:    "error",
+		Title:       "Circular package import cycle",
+		Summary:     "Two or more local packages or source modules form a directed import cycle, preventing deterministic topological compilation.",
+		BadExample:  "pkg a\nimport b\npub fn fa() -> i32 { return b::fb(); }\n",
+		GoodExample: "pkg a\nimport std::core\npub fn fa(x: i64) -> i64 { return core::clamp_i64(x, 0, 10); }\n",
+		Remediation: "Extract shared types or functions into a third lower-level package imported by both modules.",
+	},
+	{
+		Code:        "KD5002",
+		Category:    "package",
+		Severity:    "error",
+		Title:       "Unknown stdlib module",
+		Summary:     "An `import std::...` declaration named a module that is not in Kuda's embedded `.kd` standard library.",
+		BadExample:  "pkg app\nimport std::quantum\n",
+		GoodExample: "pkg app\nimport std::core\npub fn main() -> i64 { return core::clamp_i64(5, 0, 10); }\n",
+		Remediation: "Import one of the built-in stdlib modules: `core`, `decimal`, `plan9`, `scene3d`, `sci`, `web`, or `wire`.",
+	},
+	{
+		Code:        "KD5003",
+		Category:    "package",
+		Severity:    "error",
+		Title:       "Imported package path not found",
+		Summary:     "A local import path or dependency declared in a source file or `kuda.toml` does not exist on disk.",
+		BadExample:  "pkg app\nimport missing_pkg\n",
+		GoodExample: "pkg app\nimport std::wire\npub fn ok() -> i32 { return 0; }\n",
+		Remediation: "Check the package path spelling, add the dependency under `[dependencies]` in `kuda.toml`, or create the missing directory.",
+	},
+	{
+		Code:        "KD9000",
+		Category:    "backend",
+		Severity:    "error",
+		Title:       "C23 / ftlc backend diagnostic",
+		Summary:     "Fallback diagnostic code assigned when `ftlc` reports a backend compile, optimization, or linking diagnostic without a more specific Kuda error code.",
+		BadExample:  "pkg app\nextern \"c\" fn nonexistent_sym() -> i32;\npub fn main() -> i32 { return nonexistent_sym(); }\n",
+		GoodExample: "pkg app\npub fn main() -> i32 { return 0; }\n",
+		Remediation: "Inspect the attached `ftlc` message, notes, and `#line`-mapped source location to resolve the backend error.",
+	},
+}

@@ -1,0 +1,2752 @@
+package c23
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/odvcencio/kuda/ir"
+)
+
+// Options configures deterministic C23 code emission.
+type Options struct {
+	// EmitLineDirectives emits `#line <line> "<file>"` directives mapping back to `.kd` source.
+	EmitLineDirectives bool
+	// EmitMainWrapper generates an `int main(void)` entrypoint when the module defines a `main` function.
+	EmitMainWrapper bool
+	// EnableDCE runs target-aware dead-code elimination for TargetC23 before emitting.
+	EnableDCE bool
+	// FreestandingSandbox forces emission of the synthesized Landlock+Seccomp sandbox helper even
+	// when no function declares a `uses` row.
+	FreestandingSandbox bool
+	// AutoSeccompMain installs the synthesized zero-alloc cBPF seccomp filter at the start of `main()`
+	// before executing user code (used by cellrun for defense-in-depth inside Tier-1 cells).
+	AutoSeccompMain bool
+	// SourceFile overrides mod.SourceFile for `#line` directives when set.
+	SourceFile string
+}
+
+// DefaultOptions returns the standard C23 emission options.
+func DefaultOptions() Options {
+	return Options{
+		EmitLineDirectives: true,
+		EmitMainWrapper:    true,
+		EnableDCE:          true,
+	}
+}
+
+// Result holds deterministic generated C23 source and emission metadata.
+type Result struct {
+	Source       string
+	SourceSHA256 string
+	CapTable     []ir.UsesRow
+	WireAsserts  int
+	FuncNames    map[string]string // Kuda fn.Name -> emitted C function symbol
+}
+
+// Emit lowers a checked ir.Module into deterministic, warning-free GNU23/C23 source.
+func Emit(mod *ir.Module, opts Options) (*Result, error) {
+	if mod == nil {
+		return nil, fmt.Errorf("emit/c23: nil module")
+	}
+	workMod := mod
+	if opts.EnableDCE {
+		workMod = mod.DCE(ir.TargetC23)
+	}
+
+	e := &emitter{
+		mod:          workMod,
+		opts:         opts,
+		structsByNam: make(map[string]*ir.StructDef, len(workMod.Structs)),
+		enumsByNam:   make(map[string]*ir.EnumDef, len(workMod.Enums)),
+		funcsByNam:   make(map[string]*ir.Func, len(workMod.Funcs)),
+		externsByNam: make(map[string]*ir.ExternDecl, len(workMod.Externs)),
+		globalsByID:  make(map[int]*ir.Global, len(workMod.Globals)),
+		funcCNames:   make(map[string]string, len(workMod.Funcs)),
+		sliceTypes:   make(map[string]ir.Type),
+		optTypes:     make(map[string]ir.Type),
+		resTypes:     make(map[string]ir.Type),
+		chanTypes:    make(map[string]ir.Type),
+	}
+	for _, s := range workMod.Structs {
+		e.structsByNam[s.Name] = s
+	}
+	for _, ed := range workMod.Enums {
+		e.enumsByNam[ed.Name] = ed
+	}
+	for _, fn := range workMod.Funcs {
+		e.funcsByNam[fn.Name] = fn
+		e.funcCNames[fn.Name] = e.mangleFuncName(fn)
+	}
+	for _, ex := range workMod.Externs {
+		e.externsByNam[ex.Name] = ex
+	}
+	for _, g := range workMod.Globals {
+		e.globalsByID[g.ID] = g
+	}
+
+	// Ensure layouts are computed for 64-bit C23 target.
+	for _, ed := range workMod.Enums {
+		if ed.Size == 0 || ed.Align == 0 {
+			if err := ed.ComputeLayout(8, e.structsByNam, e.enumsByNam); err != nil {
+				return nil, fmt.Errorf("emit/c23: enum %s layout: %w", ed.Name, err)
+			}
+		}
+	}
+	for _, s := range workMod.Structs {
+		if s.Align == 0 || (len(s.Fields) > 0 && s.Size == 0) {
+			if err := s.ComputeLayout(8, e.structsByNam, e.enumsByNam); err != nil {
+				return nil, fmt.Errorf("emit/c23: struct %s layout: %w", s.Name, err)
+			}
+		}
+	}
+
+	// Collect capability rows & derived compound C typedefs deterministically.
+	e.capTable = collectCapTable(workMod)
+	e.collectCompoundTypes()
+
+	needSandbox := opts.FreestandingSandbox || opts.AutoSeccompMain || len(e.capTable) > 0 || e.hasPlan9Stmts()
+	needConcurrency := e.hasConcurrency()
+
+	var b strings.Builder
+	emitRuntimePreamble(&b, workMod, needSandbox, needConcurrency)
+
+	// Emit static read-only data segment if populated.
+	if len(workMod.Data) > 0 {
+		e.emitRodata(&b)
+	}
+
+	// Emit enums & structs in topological dependency order.
+	e.emitTypes(&b)
+
+	// Emit synthesized slice, optional, result, and channel wrapper typedefs.
+	e.emitCompoundTypedefs(&b)
+
+	// Emit Plan 9 capability schemas and module capability mount table.
+	e.emitCapTables(&b)
+
+	// Emit module constants and globals.
+	e.emitConstsAndGlobals(&b)
+
+	// Emit extern C function prototypes.
+	e.emitExternDecls(&b)
+
+	// Emit forward declarations for all module functions.
+	e.emitFuncForwardDecls(&b)
+
+	// Emit function bodies.
+	for _, fn := range workMod.Funcs {
+		if err := e.emitFunc(&b, fn); err != nil {
+			return nil, err
+		}
+	}
+
+	// Emit C `int main(void)` entrypoint wrapper if needed.
+	if opts.EmitMainWrapper {
+		e.emitMainWrapper(&b)
+	}
+	b.WriteString("#pragma GCC diagnostic pop\n")
+
+	src := b.String()
+	sum := sha256.Sum256([]byte(src))
+	return &Result{
+		Source:       src,
+		SourceSHA256: hex.EncodeToString(sum[:]),
+		CapTable:     e.capTable,
+		WireAsserts:  e.wireAsserts,
+		FuncNames:    e.funcCNames,
+	}, nil
+}
+
+type emitter struct {
+	mod          *ir.Module
+	opts         Options
+	structsByNam map[string]*ir.StructDef
+	enumsByNam   map[string]*ir.EnumDef
+	funcsByNam   map[string]*ir.Func
+	externsByNam map[string]*ir.ExternDecl
+	globalsByID  map[int]*ir.Global
+	funcCNames   map[string]string
+
+	capTable    []ir.UsesRow
+	wireAsserts int
+
+	sliceTypes map[string]ir.Type
+	sliceOrder []string
+	optTypes   map[string]ir.Type
+	optOrder   []string
+	resTypes   map[string]ir.Type
+	resOrder   []string
+	chanTypes  map[string]ir.Type
+	chanOrder  []string
+
+	curFunc        *ir.Func
+	deferStk       [][]ir.Stmt
+	tmpSeq         int
+	lastFile       string
+	lastLine       int
+	captureMap     map[int]string
+	captureRawPtr  map[int]string
+	chanSlots      map[int]chanSlotInfo
+	chanOrderFn    []chanSlotInfo
+	inParWorker    bool
+	scopeRootStmts []ir.Stmt
+	altRRDecls     []string
+	hoistedDefs    strings.Builder
+}
+
+func sanitizeCIdent(s string) string {
+	if s == "" {
+		return "kd_anon"
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := b.String()
+	if out[0] >= '0' && out[0] <= '9' {
+		out = "_" + out
+	}
+	return out
+}
+
+func (e *emitter) pkgPrefix() string {
+	if e.mod.Package == "" {
+		return "lc"
+	}
+	return sanitizeCIdent(strings.ReplaceAll(e.mod.Package, "::", "_"))
+}
+
+func (e *emitter) mangleFuncName(fn *ir.Func) string {
+	if fn.Name == "main" && e.opts.EmitMainWrapper && len(fn.Params) == 0 && fn.Ret.Kind == ir.TypeI32 {
+		return "main"
+	}
+	if fn.ExportName != "" && fn.ExportName != "main" {
+		return sanitizeCIdent(fn.ExportName)
+	}
+	base := sanitizeCIdent(strings.ReplaceAll(fn.Name, "::", "_"))
+	return e.pkgPrefix() + "_" + base
+}
+
+func (e *emitter) structCName(name string) string {
+	return "kd_" + sanitizeCIdent(name)
+}
+
+func (e *emitter) enumCName(name string) string {
+	return "kd_" + sanitizeCIdent(name)
+}
+
+func (e *emitter) enumVariantConst(enumName, variant string) string {
+	return "kd_" + sanitizeCIdent(enumName) + "_" + sanitizeCIdent(variant)
+}
+
+func (e *emitter) typeKey(t ir.Type) string {
+	switch t.Kind {
+	case ir.TypeVoid:
+		return "void"
+	case ir.TypeBool:
+		return "bool"
+	case ir.TypeU8:
+		return "u8"
+	case ir.TypeU16, ir.TypeU16LE, ir.TypeU16BE:
+		return "u16"
+	case ir.TypeU32, ir.TypeU32LE, ir.TypeU32BE:
+		return "u32"
+	case ir.TypeU64, ir.TypeU64LE, ir.TypeU64BE:
+		return "u64"
+	case ir.TypeUsize:
+		return "usize"
+	case ir.TypeI8:
+		return "i8"
+	case ir.TypeI16, ir.TypeI16LE, ir.TypeI16BE:
+		return "i16"
+	case ir.TypeI32, ir.TypeI32LE, ir.TypeI32BE:
+		return "i32"
+	case ir.TypeI64, ir.TypeI64LE, ir.TypeI64BE:
+		return "i64"
+	case ir.TypeIsize:
+		return "isize"
+	case ir.TypeF32:
+		return "f32"
+	case ir.TypeF64:
+		return "f64"
+	case ir.TypeStr:
+		return "str"
+	case ir.TypeAny:
+		return "any"
+	case ir.TypeDuration:
+		return "dur"
+	case ir.TypeBytes:
+		return "bytes"
+	case ir.TypeMoney:
+		return "money"
+	case ir.TypeVec4f:
+		return "vec4f"
+	case ir.TypeVec4i:
+		return "vec4i"
+	case ir.TypeVec16u8:
+		return "vec16u8"
+	case ir.TypeMat4f:
+		return "mat4f"
+	case ir.TypeFid:
+		return "fid"
+	case ir.TypeArena:
+		return "arena"
+	case ir.TypeIdx:
+		return "idx"
+	case ir.TypeChan:
+		if t.Elem == nil {
+			return "chan_void"
+		}
+		return "chan_" + e.typeKey(*t.Elem)
+	case ir.TypeSlice:
+		if t.Elem == nil {
+			return "slice_u8"
+		}
+		if t.Mutable {
+			return "slice_mut_" + e.typeKey(*t.Elem)
+		}
+		return "slice_" + e.typeKey(*t.Elem)
+	case ir.TypeArray:
+		if t.Elem == nil {
+			return fmt.Sprintf("arr%d_u8", t.ArrayLen)
+		}
+		return fmt.Sprintf("arr%d_%s", t.ArrayLen, e.typeKey(*t.Elem))
+	case ir.TypePtr:
+		if t.Elem == nil {
+			return "ptr_void"
+		}
+		if t.Mutable {
+			return "mptr_" + e.typeKey(*t.Elem)
+		}
+		return "ptr_" + e.typeKey(*t.Elem)
+	case ir.TypeRef:
+		if t.Elem == nil {
+			return "ref_void"
+		}
+		if t.Mutable {
+			return "mref_" + e.typeKey(*t.Elem)
+		}
+		return "ref_" + e.typeKey(*t.Elem)
+	case ir.TypeOptional:
+		if t.Elem == nil {
+			return "opt_void"
+		}
+		return "opt_" + e.typeKey(*t.Elem)
+	case ir.TypeResult:
+		okKey := "void"
+		if t.Elem != nil {
+			okKey = e.typeKey(*t.Elem)
+		}
+		errKey := "i32"
+		if t.ErrType != nil {
+			errKey = e.typeKey(*t.ErrType)
+		}
+		return "res_" + okKey + "_" + errKey
+	case ir.TypeStruct:
+		return "s_" + sanitizeCIdent(t.Name)
+	case ir.TypeEnum:
+		return "e_" + sanitizeCIdent(t.Name)
+	default:
+		return "i32"
+	}
+}
+
+func isNicheOptional(t ir.Type) bool {
+	if t.Kind != ir.TypeOptional || t.Elem == nil {
+		return false
+	}
+	switch t.Elem.Kind {
+	case ir.TypeFid, ir.TypeIdx, ir.TypePtr, ir.TypeRef, ir.TypeSlice:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *emitter) cType(t ir.Type) string {
+	switch t.Kind {
+	case ir.TypeVoid:
+		return "void"
+	case ir.TypeBool:
+		return "bool"
+	case ir.TypeU8:
+		return "uint8_t"
+	case ir.TypeU16, ir.TypeU16LE, ir.TypeU16BE:
+		return "uint16_t"
+	case ir.TypeU32, ir.TypeU32LE, ir.TypeU32BE:
+		return "uint32_t"
+	case ir.TypeU64, ir.TypeU64LE, ir.TypeU64BE:
+		return "uint64_t"
+	case ir.TypeUsize:
+		return "size_t"
+	case ir.TypeI8:
+		return "int8_t"
+	case ir.TypeI16, ir.TypeI16LE, ir.TypeI16BE:
+		return "int16_t"
+	case ir.TypeI32, ir.TypeI32LE, ir.TypeI32BE:
+		return "int32_t"
+	case ir.TypeI64, ir.TypeI64LE, ir.TypeI64BE:
+		return "int64_t"
+	case ir.TypeIsize:
+		return "ptrdiff_t"
+	case ir.TypeF32:
+		return "float"
+	case ir.TypeF64:
+		return "double"
+	case ir.TypeStr:
+		return "kd_str_t"
+	case ir.TypeAny:
+		return "void *"
+	case ir.TypeDuration:
+		return "kd_duration_t"
+	case ir.TypeBytes:
+		return "kd_bytes_t"
+	case ir.TypeMoney:
+		return "kd_money_t"
+	case ir.TypeVec4f:
+		return "kd_vec4f"
+	case ir.TypeVec4i:
+		return "kd_vec4i"
+	case ir.TypeVec16u8:
+		return "kd_vec16u8"
+	case ir.TypeMat4f:
+		return "kd_mat4f"
+	case ir.TypeFid:
+		return "kd_fid_t"
+	case ir.TypeArena:
+		return "kd_arena_t"
+	case ir.TypeIdx:
+		return "kd_idx_t"
+	case ir.TypeChan:
+		return "kd_" + e.typeKey(t)
+	case ir.TypeSlice:
+		if t.Elem != nil && t.Elem.Kind == ir.TypeU8 {
+			if t.Mutable {
+				return "kd_slice_mut_u8"
+			}
+			return "kd_slice_u8"
+		}
+		return "kd_" + e.typeKey(t)
+	case ir.TypePtr, ir.TypeRef:
+		if t.Elem == nil || t.Elem.Kind == ir.TypeVoid {
+			if t.Mutable {
+				return "void *"
+			}
+			return "const void *"
+		}
+		if t.Mutable {
+			return e.cType(*t.Elem) + " *"
+		}
+		return "const " + e.cType(*t.Elem) + " *"
+	case ir.TypeOptional:
+		if isNicheOptional(t) {
+			return e.cType(*t.Elem)
+		}
+		return "kd_" + e.typeKey(t)
+	case ir.TypeResult:
+		return "kd_" + e.typeKey(t)
+	case ir.TypeStruct:
+		return e.structCName(t.Name)
+	case ir.TypeEnum:
+		return e.enumCName(t.Name)
+	case ir.TypeArray:
+		// Callers declaring variables/fields should use cDecl; fallback pointer if used directly.
+		if t.Elem == nil {
+			return "uint8_t *"
+		}
+		return e.cType(*t.Elem) + " *"
+	default:
+		return "int32_t"
+	}
+}
+
+// cDecl formats a C variable/field/parameter declaration for `name` of type `t`.
+func (e *emitter) cDecl(t ir.Type, name string) string {
+	if t.Kind == ir.TypeArray && t.Elem != nil {
+		var dims strings.Builder
+		cur := t
+		for cur.Kind == ir.TypeArray && cur.Elem != nil {
+			fmt.Fprintf(&dims, "[%d]", cur.ArrayLen)
+			cur = *cur.Elem
+		}
+		return fmt.Sprintf("%s %s%s", e.cType(cur), name, dims.String())
+	}
+	ct := e.cType(t)
+	if strings.HasSuffix(ct, "*") {
+		return ct + name
+	}
+	return ct + " " + name
+}
+
+func (e *emitter) registerType(t ir.Type) {
+	switch t.Kind {
+	case ir.TypeSlice:
+		if t.Elem != nil {
+			e.registerType(*t.Elem)
+			if t.Elem.Kind == ir.TypeU8 {
+				return // predefined in runtime header
+			}
+		}
+		k := e.typeKey(t)
+		if _, ok := e.sliceTypes[k]; !ok {
+			e.sliceTypes[k] = t
+			e.sliceOrder = append(e.sliceOrder, k)
+		}
+	case ir.TypeArray, ir.TypePtr, ir.TypeRef, ir.TypeIdx:
+		if t.Elem != nil {
+			e.registerType(*t.Elem)
+		}
+	case ir.TypeChan:
+		if t.Elem != nil {
+			e.registerType(*t.Elem)
+		}
+		k := e.typeKey(t)
+		if _, ok := e.chanTypes[k]; !ok {
+			e.chanTypes[k] = t
+			e.chanOrder = append(e.chanOrder, k)
+		}
+	case ir.TypeOptional:
+		if t.Elem != nil {
+			e.registerType(*t.Elem)
+		}
+		if !isNicheOptional(t) {
+			k := e.typeKey(t)
+			if _, ok := e.optTypes[k]; !ok {
+				e.optTypes[k] = t
+				e.optOrder = append(e.optOrder, k)
+			}
+		}
+	case ir.TypeResult:
+		if t.Elem != nil {
+			e.registerType(*t.Elem)
+		}
+		if t.ErrType != nil {
+			e.registerType(*t.ErrType)
+		}
+		k := e.typeKey(t)
+		if _, ok := e.resTypes[k]; !ok {
+			e.resTypes[k] = t
+			e.resOrder = append(e.resOrder, k)
+		}
+	}
+}
+
+func (e *emitter) collectCompoundTypes() {
+	for _, s := range e.mod.Structs {
+		for _, f := range s.Fields {
+			e.registerType(f.Type)
+		}
+	}
+	for _, ed := range e.mod.Enums {
+		for _, v := range ed.Variants {
+			for _, pt := range v.PayloadTypes {
+				e.registerType(pt)
+			}
+			for _, pf := range v.PayloadFields {
+				e.registerType(pf.Type)
+			}
+		}
+	}
+	for _, g := range e.mod.Globals {
+		e.registerType(g.Type)
+	}
+	for _, ex := range e.mod.Externs {
+		for _, p := range ex.Params {
+			e.registerType(p.Type)
+		}
+		e.registerType(ex.Ret)
+	}
+	for _, fn := range e.mod.Funcs {
+		for _, p := range fn.Params {
+			e.registerType(p.Type)
+		}
+		for _, l := range fn.Locals {
+			e.registerType(l.Type)
+		}
+		e.registerType(fn.Ret)
+		e.scanStmtsForTypes(fn.Body)
+	}
+}
+
+func (e *emitter) scanExprForTypes(ex ir.Expr) {
+	if ex == nil {
+		return
+	}
+	e.registerType(ex.Type())
+	switch x := ex.(type) {
+	case *ir.Unary:
+		e.scanExprForTypes(x.Operand)
+	case *ir.Binary:
+		e.scanExprForTypes(x.Left)
+		e.scanExprForTypes(x.Right)
+	case *ir.Cast:
+		e.scanExprForTypes(x.Src)
+	case *ir.FieldGet:
+		e.scanExprForTypes(x.Base)
+	case *ir.IndexGet:
+		e.scanExprForTypes(x.Base)
+		e.scanExprForTypes(x.Index)
+	case *ir.StructLit:
+		for _, f := range x.Fields {
+			e.scanExprForTypes(f.Val)
+		}
+	case *ir.ArrayLit:
+		for _, el := range x.Elems {
+			e.scanExprForTypes(el)
+		}
+	case *ir.MakeEnum:
+		for _, p := range x.Payload {
+			e.scanExprForTypes(p)
+		}
+	case *ir.TagOf:
+		e.scanExprForTypes(x.Val)
+	case *ir.MemLoad:
+		e.scanExprForTypes(x.Addr)
+	case *ir.MemEq:
+		e.scanExprForTypes(x.A)
+		e.scanExprForTypes(x.B)
+		e.scanExprForTypes(x.Len)
+	case *ir.SliceMake:
+		e.scanExprForTypes(x.Ptr)
+		e.scanExprForTypes(x.Len)
+	case *ir.SlicePtr:
+		e.scanExprForTypes(x.Slice)
+	case *ir.SliceLen:
+		e.scanExprForTypes(x.Slice)
+	case *ir.SliceSub:
+		e.scanExprForTypes(x.Slice)
+		e.scanExprForTypes(x.Start)
+		e.scanExprForTypes(x.End)
+	case *ir.SimdOp:
+		for _, a := range x.Args {
+			e.scanExprForTypes(a)
+		}
+	case *ir.MathUnary:
+		e.scanExprForTypes(x.Arg)
+	case *ir.MathBinary:
+		e.scanExprForTypes(x.A)
+		e.scanExprForTypes(x.B)
+	case *ir.Call:
+		for _, a := range x.Args {
+			e.scanExprForTypes(a)
+		}
+	case *ir.ChanMake:
+		e.scanExprForTypes(x.Cap)
+	case *ir.RecvExpr:
+		e.scanExprForTypes(x.Channel)
+	case *ir.TryExpr:
+		e.scanExprForTypes(x.Operand)
+	}
+}
+
+func (e *emitter) scanStmtsForTypes(stmts []ir.Stmt) {
+	for _, st := range stmts {
+		switch s := st.(type) {
+		case *ir.LocalSet:
+			e.scanExprForTypes(s.Val)
+		case *ir.GlobalSet:
+			e.scanExprForTypes(s.Val)
+		case *ir.FieldSet:
+			e.scanExprForTypes(s.Base)
+			e.scanExprForTypes(s.Val)
+		case *ir.IndexSet:
+			e.scanExprForTypes(s.Base)
+			e.scanExprForTypes(s.Index)
+			e.scanExprForTypes(s.Val)
+		case *ir.MemStore:
+			e.scanExprForTypes(s.Addr)
+			e.scanExprForTypes(s.Val)
+		case *ir.MemCopy:
+			e.scanExprForTypes(s.Dst)
+			e.scanExprForTypes(s.Src)
+			e.scanExprForTypes(s.Len)
+		case *ir.MemZero:
+			e.scanExprForTypes(s.Dst)
+			e.scanExprForTypes(s.Len)
+		case *ir.If:
+			e.scanExprForTypes(s.Cond)
+			e.scanStmtsForTypes(s.Then)
+			e.scanStmtsForTypes(s.Else)
+		case *ir.While:
+			e.scanExprForTypes(s.Cond)
+			e.scanStmtsForTypes(s.Body)
+		case *ir.ForRange:
+			e.scanExprForTypes(s.Start)
+			e.scanExprForTypes(s.End)
+			e.scanStmtsForTypes(s.Body)
+		case *ir.Switch:
+			e.scanExprForTypes(s.Scrutinee)
+			for _, c := range s.Cases {
+				e.scanStmtsForTypes(c.Body)
+			}
+			e.scanStmtsForTypes(s.Default)
+		case *ir.Return:
+			e.scanExprForTypes(s.Val)
+		case *ir.Fail:
+			e.scanExprForTypes(s.Val)
+		case *ir.Defer:
+			e.scanStmtsForTypes(s.Body)
+		case *ir.ArenaBlock:
+			e.scanExprForTypes(s.Capacity)
+			e.scanStmtsForTypes(s.Body)
+		case *ir.RforkBlock:
+			e.scanExprForTypes(s.Flags)
+			e.scanStmtsForTypes(s.Body)
+		case *ir.MountStmt:
+			e.scanExprForTypes(s.Source)
+			e.scanExprForTypes(s.Target)
+			e.scanExprForTypes(s.Flags)
+		case *ir.BindStmt:
+			e.scanExprForTypes(s.Source)
+			e.scanExprForTypes(s.Target)
+			e.scanExprForTypes(s.Flags)
+		case *ir.ParBlock:
+			for _, br := range s.Branches {
+				e.scanStmtsForTypes(br)
+			}
+		case *ir.AltBlock:
+			for _, arm := range s.Arms {
+				e.scanExprForTypes(arm.Channel)
+				e.scanExprForTypes(arm.SendVal)
+				e.scanStmtsForTypes(arm.Body)
+			}
+		case *ir.SendStmt:
+			e.scanExprForTypes(s.Channel)
+			e.scanExprForTypes(s.Val)
+		case *ir.Eval:
+			e.scanExprForTypes(s.Expr)
+		}
+	}
+}
+
+func (e *emitter) hasPlan9Stmts() bool {
+	var check func([]ir.Stmt) bool
+	check = func(stmts []ir.Stmt) bool {
+		for _, st := range stmts {
+			switch s := st.(type) {
+			case *ir.RforkBlock, *ir.MountStmt, *ir.BindStmt:
+				return true
+			case *ir.If:
+				if check(s.Then) || check(s.Else) {
+					return true
+				}
+			case *ir.While:
+				if check(s.Body) {
+					return true
+				}
+			case *ir.ForRange:
+				if check(s.Body) {
+					return true
+				}
+			case *ir.ArenaBlock:
+				if check(s.Body) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, fn := range e.mod.Funcs {
+		if check(fn.Body) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectCapTable(mod *ir.Module) []ir.UsesRow {
+	seen := make(map[string]ir.UsesRow)
+	for _, fn := range mod.Funcs {
+		for _, u := range fn.Uses {
+			key := u.Path + "|" + u.Mode.String()
+			if _, ok := seen[key]; !ok {
+				seen[key] = u
+			}
+		}
+	}
+	keys := make([]string, 0, len(seen))
+	for k := range seen {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]ir.UsesRow, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, seen[k])
+	}
+	return out
+}
+
+func (e *emitter) emitLineDirective(b *strings.Builder, pos ir.Pos) {
+	if !e.opts.EmitLineDirectives || pos.Line <= 0 {
+		return
+	}
+	file := pos.File
+	if file == "" {
+		file = e.opts.SourceFile
+	}
+	if file == "" {
+		file = e.mod.SourceFile
+	}
+	if file == "" {
+		file = e.pkgPrefix() + ".kd"
+	}
+	if file == e.lastFile && pos.Line == e.lastLine {
+		return
+	}
+	e.lastFile = file
+	e.lastLine = pos.Line
+	fmt.Fprintf(b, "#line %d %s\n", pos.Line, escapeCString(file))
+}
+
+func (e *emitter) emitRodata(b *strings.Builder) {
+	fmt.Fprintf(b, "static const uint8_t kd_rodata[%d] = {\n   ", len(e.mod.Data))
+	for i, v := range e.mod.Data {
+		if i > 0 && i%16 == 0 {
+			b.WriteString("\n   ")
+		}
+		fmt.Fprintf(b, " 0x%02x,", v)
+	}
+	b.WriteString("\n};\n\n")
+}
+
+// emitTypes emits all enums and structs in deterministic topological order with
+// `_Static_assert` proofs for `@wire`, `@repr(c)`, `@repr(packed)`, and tagged unions.
+func (e *emitter) emitTypes(b *strings.Builder) {
+	emittedEnum := make(map[string]bool, len(e.mod.Enums))
+	emittedStruct := make(map[string]bool, len(e.mod.Structs))
+
+	var visitType func(ir.Type)
+	var emitEnum func(*ir.EnumDef)
+	var emitStruct func(*ir.StructDef)
+
+	visitType = func(t ir.Type) {
+		switch t.Kind {
+		case ir.TypeStruct:
+			if sd, ok := e.structsByNam[t.Name]; ok && !emittedStruct[sd.Name] {
+				emitStruct(sd)
+			}
+		case ir.TypeEnum:
+			if ed, ok := e.enumsByNam[t.Name]; ok && !emittedEnum[ed.Name] {
+				emitEnum(ed)
+			}
+		case ir.TypeArray, ir.TypeOptional, ir.TypeResult:
+			if t.Elem != nil {
+				visitType(*t.Elem)
+			}
+			if t.ErrType != nil {
+				visitType(*t.ErrType)
+			}
+		}
+	}
+
+	emitEnum = func(ed *ir.EnumDef) {
+		if emittedEnum[ed.Name] {
+			return
+		}
+		emittedEnum[ed.Name] = true
+		for _, v := range ed.Variants {
+			for _, pt := range v.PayloadTypes {
+				visitType(pt)
+			}
+			for _, pf := range v.PayloadFields {
+				visitType(pf.Type)
+			}
+		}
+		e.emitLineDirective(b, ed.Pos)
+		tagCType := e.cType(ir.Type{Kind: ed.Repr})
+		cname := e.enumCName(ed.Name)
+
+		if len(ed.Variants) > 0 {
+			b.WriteString("enum {\n")
+			for _, v := range ed.Variants {
+				fmt.Fprintf(b, "    %s = %d,\n", e.enumVariantConst(ed.Name, v.Name), v.Discriminant)
+			}
+			b.WriteString("};\n")
+		}
+
+		if !ed.HasPayload {
+			fmt.Fprintf(b, "typedef %s %s;\n", tagCType, cname)
+		} else {
+			fmt.Fprintf(b, "typedef struct {\n")
+			fmt.Fprintf(b, "    %s tag;\n", tagCType)
+			b.WriteString("    union {\n")
+			for _, v := range ed.Variants {
+				vName := sanitizeCIdent(v.Name)
+				if len(v.PayloadFields) > 0 {
+					b.WriteString("        struct {\n")
+					for _, pf := range v.PayloadFields {
+						fmt.Fprintf(b, "            %s;\n", e.cDecl(pf.Type, sanitizeCIdent(pf.Name)))
+					}
+					fmt.Fprintf(b, "        } %s;\n", vName)
+				} else if len(v.PayloadTypes) > 0 {
+					b.WriteString("        struct {\n")
+					for idx, pt := range v.PayloadTypes {
+						fmt.Fprintf(b, "            %s;\n", e.cDecl(pt, fmt.Sprintf("f%d", idx)))
+					}
+					fmt.Fprintf(b, "        } %s;\n", vName)
+				}
+			}
+			b.WriteString("    } payload;\n")
+			fmt.Fprintf(b, "} %s;\n", cname)
+		}
+		if ed.Size > 0 {
+			fmt.Fprintf(b, "_Static_assert(sizeof(%s) == %d, \"enum %s layout size\");\n", cname, ed.Size, ed.Name)
+			e.wireAsserts++
+		}
+		b.WriteByte('\n')
+	}
+
+	emitStruct = func(s *ir.StructDef) {
+		if emittedStruct[s.Name] {
+			return
+		}
+		emittedStruct[s.Name] = true
+		for _, f := range s.Fields {
+			visitType(f.Type)
+		}
+		e.emitLineDirective(b, s.Pos)
+		cname := e.structCName(s.Name)
+		attr := ""
+		switch s.Repr {
+		case ir.ReprWire:
+			if s.Align > 1 && s.Size%s.Align == 0 {
+				attr = fmt.Sprintf(" __attribute__((packed, aligned(%d)))", s.Align)
+			} else {
+				attr = " __attribute__((packed))"
+			}
+		case ir.ReprPacked:
+			attr = " __attribute__((packed))"
+		}
+		fmt.Fprintf(b, "typedef struct%s {\n", attr)
+		if len(s.Fields) == 0 {
+			b.WriteString("    uint8_t _empty;\n")
+		} else {
+			for _, f := range s.Fields {
+				fmt.Fprintf(b, "    %s;\n", e.cDecl(f.Type, sanitizeCIdent(f.Name)))
+			}
+		}
+		fmt.Fprintf(b, "} %s;\n", cname)
+		if len(s.Fields) > 0 && s.Size > 0 {
+			fmt.Fprintf(b, "_Static_assert(sizeof(%s) == %d, \"%s @%s(size=%d)\");\n",
+				cname, s.Size, s.Name, s.Repr.String(), s.Size)
+			e.wireAsserts++
+			if s.Repr == ir.ReprWire || s.Repr == ir.ReprC || s.Repr == ir.ReprPacked {
+				for _, f := range s.Fields {
+					fmt.Fprintf(b, "_Static_assert(offsetof(%s, %s) == %d, \"%s.%s offset\");\n",
+						cname, sanitizeCIdent(f.Name), f.Offset, s.Name, f.Name)
+					e.wireAsserts++
+				}
+			}
+		}
+		b.WriteByte('\n')
+	}
+
+	for _, ed := range e.mod.Enums {
+		emitEnum(ed)
+	}
+	for _, s := range e.mod.Structs {
+		emitStruct(s)
+	}
+}
+
+func (e *emitter) emitCompoundTypedefs(b *strings.Builder) {
+	for _, k := range e.sliceOrder {
+		t := e.sliceTypes[k]
+		if t.Elem == nil {
+			continue
+		}
+		elemCT := e.cType(*t.Elem)
+		if t.Mutable {
+			fmt.Fprintf(b, "typedef struct { %s * restrict ptr; size_t len; } kd_%s;\n", elemCT, k)
+		} else {
+			fmt.Fprintf(b, "typedef struct { const %s *ptr; size_t len; } kd_%s;\n", elemCT, k)
+		}
+	}
+	for _, k := range e.optOrder {
+		t := e.optTypes[k]
+		if t.Elem == nil {
+			continue
+		}
+		fmt.Fprintf(b, "typedef struct { bool has_val; %s; } kd_%s;\n", e.cDecl(*t.Elem, "val"), k)
+	}
+	for _, k := range e.resOrder {
+		t := e.resTypes[k]
+		errCT := "int32_t"
+		if t.ErrType != nil {
+			errCT = e.cType(*t.ErrType)
+		}
+		if t.Elem == nil || t.Elem.Kind == ir.TypeVoid {
+			fmt.Fprintf(b, "typedef struct { %s err; } kd_%s;\n", errCT, k)
+		} else {
+			fmt.Fprintf(b, "typedef struct { %s err; %s; } kd_%s;\n", errCT, e.cDecl(*t.Elem, "val"), k)
+		}
+	}
+	for _, k := range e.chanOrder {
+		t := e.chanTypes[k]
+		e.emitChanTypedef(b, k, t)
+	}
+	if len(e.sliceOrder)+len(e.optOrder)+len(e.resOrder)+len(e.chanOrder) > 0 {
+		b.WriteByte('\n')
+	}
+}
+
+func (e *emitter) emitCapTables(b *strings.Builder) {
+	for _, capDecl := range e.mod.Caps {
+		e.emitLineDirective(b, capDecl.Pos)
+		sym := "kd_cap_schema_" + sanitizeCIdent(capDecl.Name)
+		fmt.Fprintf(b, "[[maybe_unused]] static const char * const %s_mount = %s;\n", sym, escapeCString(capDecl.MountPath))
+		if len(capDecl.Entries) > 0 {
+			fmt.Fprintf(b, "[[maybe_unused]] static const kd_cap_schema_entry_t %s[] = {\n", sym)
+			for _, ent := range capDecl.Entries {
+				fmt.Fprintf(b, "    { %s, %s, %s, %s },\n",
+					escapeCString(ent.Kind),
+					escapeCString(ent.Name),
+					capModeCConst(ent.Mode),
+					escapeCString(ent.Type.String()),
+				)
+			}
+			b.WriteString("};\n\n")
+		}
+	}
+
+	if len(e.capTable) > 0 {
+		b.WriteString("[[maybe_unused]] static const kd_cap_mount_t kd_cap_table[] = {\n")
+		for _, u := range e.capTable {
+			fmt.Fprintf(b, "    { %s, %s, 0u },\n", escapeCString(u.Path), capModeCConst(u.Mode))
+		}
+		b.WriteString("};\n")
+		fmt.Fprintf(b, "[[maybe_unused]] static const size_t kd_cap_table_len = %d;\n\n", len(e.capTable))
+	} else {
+		b.WriteString("[[maybe_unused]] static const size_t kd_cap_table_len = 0;\n\n")
+	}
+}
+
+func (e *emitter) emitConstsAndGlobals(b *strings.Builder) {
+	for _, c := range e.mod.Consts {
+		e.emitLineDirective(b, c.Pos)
+		name := "kd_const_" + sanitizeCIdent(c.Name)
+		switch {
+		case c.Type.Kind == ir.TypeStr:
+			fmt.Fprintf(b, "[[maybe_unused]] static const kd_str_t %s = { (const uint8_t *)%s, %du };\n",
+				name, escapeCString(c.ValStr), len(c.ValStr))
+		case c.Type.IsFloat():
+			fmt.Fprintf(b, "[[maybe_unused]] static const %s %s = %s;\n", e.cType(c.Type), name, formatCFloat(c.ValF64, c.Type.Kind == ir.TypeF32))
+		case c.Type.IsSigned():
+			fmt.Fprintf(b, "[[maybe_unused]] static const %s %s = %dLL;\n", e.cType(c.Type), name, c.ValI64)
+		default:
+			fmt.Fprintf(b, "[[maybe_unused]] static const %s %s = %dULL;\n", e.cType(c.Type), name, c.ValU64)
+		}
+	}
+	for _, g := range e.mod.Globals {
+		e.emitLineDirective(b, g.Pos)
+		name := e.globalCName(g)
+		switch {
+		case g.InitNull:
+			fmt.Fprintf(b, "static %s = {0};\n", e.cDecl(g.Type, name))
+		case g.Type.Kind == ir.TypeStr:
+			fmt.Fprintf(b, "static kd_str_t %s = { (const uint8_t *)%s, %du };\n",
+				name, escapeCString(g.InitStr), len(g.InitStr))
+		case g.Type.IsFloat():
+			fmt.Fprintf(b, "static %s = %s;\n", e.cDecl(g.Type, name), formatCFloat(g.InitF64, g.Type.Kind == ir.TypeF32))
+		case g.Type.Kind == ir.TypeBool:
+			val := "false"
+			if g.InitU64 != 0 {
+				val = "true"
+			}
+			fmt.Fprintf(b, "static bool %s = %s;\n", name, val)
+		case g.Type.IsInteger() || g.Type.IsUnit():
+			fmt.Fprintf(b, "static %s = (%s)%dULL;\n", e.cDecl(g.Type, name), e.cType(g.Type), g.InitU64)
+		default:
+			fmt.Fprintf(b, "static %s = {0};\n", e.cDecl(g.Type, name))
+		}
+	}
+	if len(e.mod.Consts)+len(e.mod.Globals) > 0 {
+		b.WriteByte('\n')
+	}
+}
+
+func (e *emitter) globalCName(g *ir.Global) string {
+	return fmt.Sprintf("kd_g_%d_%s", g.ID, sanitizeCIdent(g.Name))
+}
+
+func (e *emitter) emitExternDecls(b *strings.Builder) {
+	for _, ex := range e.mod.Externs {
+		e.emitLineDirective(b, ex.Pos)
+		cname := sanitizeCIdent(ex.Name)
+		if ex.ImportName != "" {
+			cname = sanitizeCIdent(ex.ImportName)
+		}
+		fmt.Fprintf(b, "extern %s %s(%s);\n", e.cType(ex.Ret), cname, e.formatParams(ex.Params, false))
+	}
+	if len(e.mod.Externs) > 0 {
+		b.WriteByte('\n')
+	}
+}
+
+func (e *emitter) funcStorageClass(fn *ir.Func) string {
+	cname := e.funcCNames[fn.Name]
+	if cname == "main" {
+		return ""
+	}
+	noinline := ""
+	if len(fn.AssertFacts) > 0 {
+		noinline = "[[gnu::noinline]] "
+	}
+	if fn.Pub || fn.ExportName != "" || len(fn.AssertFacts) > 0 {
+		return noinline
+	}
+	return "[[maybe_unused]] static "
+}
+
+func (e *emitter) formatParams(params []ir.Local, markMaybeUnused bool) string {
+	if len(params) == 0 {
+		return "void"
+	}
+	parts := make([]string, len(params))
+	for i, p := range params {
+		prefix := ""
+		if markMaybeUnused {
+			prefix = "[[maybe_unused]] "
+		}
+		parts[i] = prefix + e.cDecl(p.Type, e.localCName(p))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (e *emitter) localCName(l ir.Local) string {
+	base := l.Name
+	if base == "" {
+		base = l.RawName
+	}
+	if base == "" {
+		return fmt.Sprintf("kd_v%d", l.ID)
+	}
+	return fmt.Sprintf("kd_v%d_%s", l.ID, sanitizeCIdent(base))
+}
+
+func (e *emitter) emitFuncForwardDecls(b *strings.Builder) {
+	for _, fn := range e.mod.Funcs {
+		cname := e.funcCNames[fn.Name]
+		if cname == "main" {
+			continue
+		}
+		fmt.Fprintf(b, "%s%s %s(%s);\n",
+			e.funcStorageClass(fn),
+			e.cType(fn.Ret),
+			cname,
+			e.formatParams(fn.Params, false),
+		)
+	}
+	if len(e.mod.Funcs) > 0 {
+		b.WriteByte('\n')
+	}
+}
+
+func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
+	e.curFunc = fn
+	e.deferStk = nil
+	e.captureMap = nil
+	e.captureRawPtr = nil
+	e.inParWorker = false
+	e.scopeRootStmts = fn.Body
+	e.altRRDecls = nil
+	e.hoistedDefs.Reset()
+
+	chOrder, chByID, err := e.collectLocalChanSlots(fn, fn.Body, "")
+	if err != nil {
+		e.curFunc = nil
+		return err
+	}
+	e.chanOrderFn = chOrder
+	e.chanSlots = chByID
+
+	var bodyBuf strings.Builder
+	if err := e.emitStmts(&bodyBuf, fn.Body, 1); err != nil {
+		e.curFunc = nil
+		return err
+	}
+
+	// Emit hoisted par worker structs/functions ahead of the enclosing function
+	// so every pthread_create callback is defined in topological order.
+	if e.hoistedDefs.Len() > 0 {
+		b.WriteString(e.hoistedDefs.String())
+	}
+
+	e.emitLineDirective(b, fn.Pos)
+
+	cname := e.funcCNames[fn.Name]
+	if cname == "main" {
+		b.WriteString("int main(void) {\n")
+		if e.opts.AutoSeccompMain {
+			b.WriteString("    if (kd_install_synthesized_seccomp() != 0) return 125;\n")
+		}
+	} else {
+		fmt.Fprintf(b, "%s%s %s(%s) {\n",
+			e.funcStorageClass(fn),
+			e.cType(fn.Ret),
+			cname,
+			e.formatParams(fn.Params, true),
+		)
+	}
+
+	// Declare stack-backed channel slots and all non-param locals zero-initialized up front.
+	e.emitChanSlotDecls(b, chOrder, 1)
+	for _, l := range fn.Locals {
+		if l.Type.Kind == ir.TypeVoid {
+			continue
+		}
+		fmt.Fprintf(b, "    [[maybe_unused]] %s = %s;\n", e.cDecl(l.Type, e.localCName(l)), e.zeroValue(l.Type))
+	}
+	for _, decl := range e.altRRDecls {
+		fmt.Fprintf(b, "    %s\n", decl)
+	}
+
+	b.WriteString(bodyBuf.String())
+
+	// Ensure non-void functions always terminate cleanly even if caller omitted trailing return.
+	if !stmtsEndWithReturn(fn.Body) {
+		if len(e.deferStk) > 0 {
+			if err := e.emitAllDefers(b, 1); err != nil {
+				e.curFunc = nil
+				return err
+			}
+		}
+		e.emitChanCleanups(b, chOrder, 1)
+		if cname == "main" {
+			b.WriteString("    return 0;\n")
+		} else if fn.Ret.Kind != ir.TypeVoid {
+			fmt.Fprintf(b, "    return %s;\n", e.zeroValue(fn.Ret))
+		}
+	}
+
+	b.WriteString("}\n\n")
+	e.curFunc = nil
+	e.chanOrderFn = nil
+	e.chanSlots = nil
+	e.scopeRootStmts = nil
+	e.altRRDecls = nil
+	return nil
+}
+
+func stmtsEndWithReturn(stmts []ir.Stmt) bool {
+	if len(stmts) == 0 {
+		return false
+	}
+	switch stmts[len(stmts)-1].(type) {
+	case *ir.Return, *ir.Fail:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *emitter) emitMainWrapper(b *strings.Builder) {
+	mainFn := e.funcsByNam["main"]
+	if mainFn == nil {
+		return
+	}
+	if e.funcCNames["main"] == "main" {
+		return // already emitted directly as `int main(void)`
+	}
+	cname := e.funcCNames["main"]
+	b.WriteString("int main(void) {\n")
+	if e.opts.AutoSeccompMain {
+		b.WriteString("    if (kd_install_synthesized_seccomp() != 0) return 125;\n")
+	}
+	switch mainFn.Ret.Kind {
+	case ir.TypeVoid:
+		fmt.Fprintf(b, "    %s();\n    return 0;\n", cname)
+	case ir.TypeResult:
+		fmt.Fprintf(b, "    %s _rc = %s();\n", e.cType(mainFn.Ret), cname)
+		if mainFn.Ret.Elem != nil && mainFn.Ret.Elem.IsInteger() {
+			b.WriteString("    return _rc.err != 0 ? (int)_rc.err : (int)_rc.val;\n")
+		} else {
+			b.WriteString("    return _rc.err != 0 ? (int)_rc.err : 0;\n")
+		}
+	default:
+		fmt.Fprintf(b, "    return (int)%s();\n", cname)
+	}
+	b.WriteString("}\n")
+}
+
+func (e *emitter) zeroValue(t ir.Type) string {
+	switch t.Kind {
+	case ir.TypeBool:
+		return "false"
+	case ir.TypeF32:
+		return "0.0f"
+	case ir.TypeF64:
+		return "0.0"
+	case ir.TypeFid:
+		return "KD_FID_NONE"
+	case ir.TypeIdx:
+		return "KD_IDX_NONE"
+	case ir.TypePtr, ir.TypeRef, ir.TypeAny, ir.TypeChan:
+		return "NULL"
+	case ir.TypeOptional:
+		if isNicheOptional(t) {
+			return e.zeroValue(*t.Elem)
+		}
+		return fmt.Sprintf("(%s){0}", e.cType(t))
+	case ir.TypeStruct, ir.TypeSlice, ir.TypeStr, ir.TypeArena, ir.TypeMat4f, ir.TypeResult:
+		return fmt.Sprintf("(%s){0}", e.cType(t))
+	case ir.TypeArray:
+		return "{0}"
+	case ir.TypeEnum:
+		if ed, ok := e.enumsByNam[t.Name]; ok && ed.HasPayload {
+			return fmt.Sprintf("(%s){0}", e.cType(t))
+		}
+		return "0"
+	case ir.TypeVec4f:
+		return "(kd_vec4f){0.0f, 0.0f, 0.0f, 0.0f}"
+	case ir.TypeVec4i:
+		return "(kd_vec4i){0, 0, 0, 0}"
+	case ir.TypeVec16u8:
+		return "(kd_vec16u8){0}"
+	default:
+		return "0"
+	}
+}
+
+func indentStr(depth int) string {
+	return strings.Repeat("    ", depth)
+}
+
+func (e *emitter) emitStmts(b *strings.Builder, stmts []ir.Stmt, depth int) error {
+	baseDeferLen := len(e.deferStk)
+	for _, st := range stmts {
+		if err := e.emitStmt(b, st, depth); err != nil {
+			return err
+		}
+	}
+	// Run defers registered in this block when falling off the end.
+	if len(e.deferStk) > baseDeferLen && !stmtsEndWithReturn(stmts) {
+		for i := len(e.deferStk) - 1; i >= baseDeferLen; i-- {
+			if err := e.emitStmts(b, e.deferStk[i], depth); err != nil {
+				return err
+			}
+		}
+	}
+	e.deferStk = e.deferStk[:baseDeferLen]
+	return nil
+}
+
+func (e *emitter) emitAllDefers(b *strings.Builder, depth int) error {
+	for i := len(e.deferStk) - 1; i >= 0; i-- {
+		saved := e.deferStk
+		e.deferStk = nil
+		err := e.emitStmts(b, saved[i], depth)
+		e.deferStk = saved
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
+	if st == nil {
+		return nil
+	}
+	e.emitLineDirective(b, st.StmtPos())
+	ind := indentStr(depth)
+
+	switch s := st.(type) {
+	case *ir.LocalSet:
+		loc := e.curFunc.LocalByID(s.LocalID)
+		locName := e.localRef(loc)
+		if cm, ok := s.Val.(*ir.ChanMake); ok && loc.Type.Kind == ir.TypeChan {
+			slot, hasSlot := e.chanSlots[loc.ID]
+			if !hasSlot {
+				return fmt.Errorf("emit/c23: missing stack slot for chan local %q", loc.RawName)
+			}
+			capStr := "0u"
+			if cm.Cap != nil {
+				cs, err := e.emitExpr(cm.Cap)
+				if err != nil {
+					return err
+				}
+				capStr = "(uint32_t)(" + cs + ")"
+			}
+			extRing := "NULL"
+			extCap := "0u"
+			if slot.extCap > 0 && slot.ringVar != "" {
+				extRing = slot.ringVar
+				extCap = fmt.Sprintf("%du", slot.extCap)
+			}
+			pfx := "kd_" + e.typeKey(loc.Type)
+			fmt.Fprintf(b, "%s%s = %s_init(&%s, %s, %s, %s);\n", ind, locName, pfx, slot.slotVar, extRing, extCap, capStr)
+			return nil
+		}
+		valStr, err := e.emitExpr(s.Val)
+		if err != nil {
+			return err
+		}
+		if loc.Type.Kind == ir.TypeSlice && s.Val.Type().Kind == ir.TypeSlice && loc.Type.Mutable != s.Val.Type().Mutable {
+			ct := e.cType(loc.Type)
+			elemCT := "uint8_t"
+			if loc.Type.Elem != nil {
+				elemCT = e.cType(*loc.Type.Elem)
+			}
+			ptrCast := "const " + elemCT + " *"
+			if loc.Type.Mutable {
+				ptrCast = elemCT + " *"
+			}
+			fmt.Fprintf(b, "%s{ %s _kd_sl = (%s); %s = (%s){ .ptr = (%s)(uintptr_t)_kd_sl.ptr, .len = _kd_sl.len }; }\n",
+				ind, e.cType(s.Val.Type()), valStr, locName, ct, ptrCast)
+			return nil
+		}
+		if loc.Type.Kind == ir.TypeArray {
+			// Copy array value cleanly.
+			if al, ok := s.Val.(*ir.ArrayLit); ok {
+				for idx, el := range al.Elems {
+					elStr, eerr := e.emitExpr(el)
+					if eerr != nil {
+						return eerr
+					}
+					fmt.Fprintf(b, "%s%s[%d] = %s;\n", ind, locName, idx, elStr)
+				}
+				return nil
+			}
+			if cb, ok := s.Val.(*ir.ConstBytes); ok {
+				fmt.Fprintf(b, "%s{ const uint8_t _kd_cb[] = %s; memcpy(%s, _kd_cb, sizeof(%s) < sizeof(_kd_cb) ? sizeof(%s) : sizeof(_kd_cb)); }\n",
+					ind, formatByteInitList(cb.Val), locName, locName, locName)
+				return nil
+			}
+			fmt.Fprintf(b, "%smemcpy(%s, %s, sizeof(%s));\n", ind, locName, valStr, locName)
+			return nil
+		}
+		fmt.Fprintf(b, "%s%s = %s;\n", ind, locName, valStr)
+		return nil
+
+	case *ir.GlobalSet:
+		g := e.globalsByID[s.GlobalID]
+		if g == nil {
+			return fmt.Errorf("emit/c23: unknown global id %d", s.GlobalID)
+		}
+		valStr, err := e.emitExpr(s.Val)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(b, "%s%s = %s;\n", ind, e.globalCName(g), valStr)
+		return nil
+
+	case *ir.FieldSet:
+		baseStr, err := e.emitExpr(s.Base)
+		if err != nil {
+			return err
+		}
+		valStr, err := e.emitExpr(s.Val)
+		if err != nil {
+			return err
+		}
+		op := "."
+		baseTy := s.Base.Type()
+		if baseTy.Kind == ir.TypePtr || baseTy.Kind == ir.TypeRef {
+			op = "->"
+			if baseTy.Elem != nil {
+				baseTy = *baseTy.Elem
+			}
+		}
+		// Handle big-endian wire field write conversion.
+		if baseTy.Kind == ir.TypeStruct {
+			if sd, ok := e.structsByNam[baseTy.Name]; ok {
+				if fl, fok := sd.ByName[s.Field]; fok && fl.Type.IsBigEndian() {
+					valStr = e.wrapBigEndian(valStr, fl.Type)
+				}
+			}
+		}
+		fmt.Fprintf(b, "%s(%s)%s%s = %s;\n", ind, baseStr, op, sanitizeCIdent(s.Field), valStr)
+		return nil
+
+	case *ir.IndexSet:
+		baseStr, err := e.emitExpr(s.Base)
+		if err != nil {
+			return err
+		}
+		idxStr, err := e.emitExpr(s.Index)
+		if err != nil {
+			return err
+		}
+		valStr, err := e.emitExpr(s.Val)
+		if err != nil {
+			return err
+		}
+		if s.Base.Type().Kind == ir.TypeSlice {
+			fmt.Fprintf(b, "%s(%s).ptr[(size_t)(%s)] = %s;\n", ind, baseStr, idxStr, valStr)
+		} else {
+			fmt.Fprintf(b, "%s(%s)[(size_t)(%s)] = %s;\n", ind, baseStr, idxStr, valStr)
+		}
+		return nil
+
+	case *ir.MemStore:
+		addrStr, err := e.emitExpr(s.Addr)
+		if err != nil {
+			return err
+		}
+		valStr, err := e.emitExpr(s.Val)
+		if err != nil {
+			return err
+		}
+		ptrExpr := fmt.Sprintf("((uint8_t *)(uintptr_t)(%s) + %du)", addrStr, s.Offset)
+		storeFn := memStoreFunc(s.Kind)
+		if storeFn != "" {
+			fmt.Fprintf(b, "%s%s(%s, %s);\n", ind, storeFn, ptrExpr, valStr)
+		} else {
+			ct := e.cType(ir.Type{Kind: s.Kind})
+			fmt.Fprintf(b, "%s{ %s _kd_v = (%s)(%s); memcpy(%s, &_kd_v, sizeof(_kd_v)); }\n", ind, ct, ct, valStr, ptrExpr)
+		}
+		return nil
+
+	case *ir.MemCopy:
+		dst, err := e.emitExpr(s.Dst)
+		if err != nil {
+			return err
+		}
+		src, err := e.emitExpr(s.Src)
+		if err != nil {
+			return err
+		}
+		n, err := e.emitExpr(s.Len)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(b, "%sif ((size_t)(%s) > 0) memcpy((void *)(uintptr_t)(%s), (const void *)(uintptr_t)(%s), (size_t)(%s));\n",
+			ind, n, dst, src, n)
+		return nil
+
+	case *ir.MemZero:
+		dst, err := e.emitExpr(s.Dst)
+		if err != nil {
+			return err
+		}
+		n, err := e.emitExpr(s.Len)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(b, "%sif ((size_t)(%s) > 0) memset((void *)(uintptr_t)(%s), 0, (size_t)(%s));\n",
+			ind, n, dst, n)
+		return nil
+
+	case *ir.If:
+		cond, err := e.emitExpr(s.Cond)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(b, "%sif (%s) {\n", ind, cond)
+		if err := e.emitStmts(b, s.Then, depth+1); err != nil {
+			return err
+		}
+		if len(s.Else) > 0 {
+			fmt.Fprintf(b, "%s} else {\n", ind)
+			if err := e.emitStmts(b, s.Else, depth+1); err != nil {
+				return err
+			}
+		}
+		fmt.Fprintf(b, "%s}\n", ind)
+		return nil
+
+	case *ir.While:
+		cond, err := e.emitExpr(s.Cond)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(b, "%swhile (%s) {\n", ind, cond)
+		if err := e.emitStmts(b, s.Body, depth+1); err != nil {
+			return err
+		}
+		fmt.Fprintf(b, "%s}\n", ind)
+		return nil
+
+	case *ir.ForRange:
+		item := e.curFunc.LocalByID(s.ItemID)
+		startStr, err := e.emitExpr(s.Start)
+		if err != nil {
+			return err
+		}
+		endStr, err := e.emitExpr(s.End)
+		if err != nil {
+			return err
+		}
+		e.tmpSeq++
+		endVar := fmt.Sprintf("_kd_end_%d", e.tmpSeq)
+		itemCT := e.cType(item.Type)
+		cmp := "<"
+		if s.Inclusive {
+			cmp = "<="
+		}
+		// Hoist bound into a local before the loop so ftlc -O3 sees a counted loop for AVX2 vectorization!
+		fmt.Fprintf(b, "%sconst %s %s = (%s)(%s);\n", ind, itemCT, endVar, itemCT, endStr)
+		itemRef := e.localRef(item)
+		fmt.Fprintf(b, "%sfor (%s = (%s)(%s); %s %s %s; %s++) {\n",
+			ind, itemRef, itemCT, startStr, itemRef, cmp, endVar, itemRef)
+		if err := e.emitStmts(b, s.Body, depth+1); err != nil {
+			return err
+		}
+		fmt.Fprintf(b, "%s}\n", ind)
+		return nil
+
+	case *ir.Switch:
+		scrut, err := e.emitExpr(s.Scrutinee)
+		if err != nil {
+			return err
+		}
+		scrutTy := s.Scrutinee.Type()
+		if scrutTy.Kind == ir.TypeEnum {
+			if ed, ok := e.enumsByNam[scrutTy.Name]; ok && ed.HasPayload {
+				scrut = "(" + scrut + ").tag"
+			}
+		}
+		fmt.Fprintf(b, "%sswitch (%s) {\n", ind, scrut)
+		for _, c := range s.Cases {
+			for _, tv := range c.TagValues {
+				fmt.Fprintf(b, "%scase %d:\n", ind, tv)
+			}
+			fmt.Fprintf(b, "%s{\n", ind)
+			if err := e.emitStmts(b, c.Body, depth+1); err != nil {
+				return err
+			}
+			if !stmtsEndWithReturn(c.Body) {
+				fmt.Fprintf(b, "%s    break;\n", ind)
+			}
+			fmt.Fprintf(b, "%s}\n", ind)
+		}
+		if len(s.Default) > 0 {
+			fmt.Fprintf(b, "%sdefault: {\n", ind)
+			if err := e.emitStmts(b, s.Default, depth+1); err != nil {
+				return err
+			}
+			if !stmtsEndWithReturn(s.Default) {
+				fmt.Fprintf(b, "%s    break;\n", ind)
+			}
+			fmt.Fprintf(b, "%s}\n", ind)
+		}
+		fmt.Fprintf(b, "%s}\n", ind)
+		return nil
+
+	case *ir.Break:
+		fmt.Fprintf(b, "%sbreak;\n", ind)
+		return nil
+
+	case *ir.Continue:
+		fmt.Fprintf(b, "%scontinue;\n", ind)
+		return nil
+
+	case *ir.Defer:
+		e.deferStk = append(e.deferStk, s.Body)
+		return nil
+
+	case *ir.Return:
+		if e.inParWorker {
+			if err := e.emitAllDefers(b, depth); err != nil {
+				return err
+			}
+			e.emitChanCleanups(b, e.chanOrderFn, depth)
+			fmt.Fprintf(b, "%sreturn NULL;\n", ind)
+			return nil
+		}
+		if s.Val == nil {
+			if err := e.emitAllDefers(b, depth); err != nil {
+				return err
+			}
+			e.emitChanCleanups(b, e.chanOrderFn, depth)
+			if e.curFunc != nil && e.curFunc.Ret.Kind == ir.TypeResult {
+				fmt.Fprintf(b, "%sreturn (%s){ .err = 0 };\n", ind, e.cType(e.curFunc.Ret))
+			} else if e.curFunc != nil && e.funcCNames[e.curFunc.Name] == "main" {
+				fmt.Fprintf(b, "%sreturn 0;\n", ind)
+			} else {
+				fmt.Fprintf(b, "%sreturn;\n", ind)
+			}
+			return nil
+		}
+		valStr, err := e.emitExpr(s.Val)
+		if err != nil {
+			return err
+		}
+		retStr := valStr
+		if e.curFunc != nil && e.curFunc.Ret.Kind == ir.TypeResult && s.Val.Type().Kind != ir.TypeResult {
+			if e.curFunc.Ret.Elem == nil || e.curFunc.Ret.Elem.Kind == ir.TypeVoid {
+				retStr = fmt.Sprintf("(%s){ .err = 0 }", e.cType(e.curFunc.Ret))
+			} else {
+				retStr = fmt.Sprintf("(%s){ .err = 0, .val = %s }", e.cType(e.curFunc.Ret), valStr)
+			}
+		}
+		if len(e.deferStk) > 0 || len(e.chanOrderFn) > 0 {
+			e.tmpSeq++
+			tmp := fmt.Sprintf("_kd_ret_%d", e.tmpSeq)
+			fmt.Fprintf(b, "%s%s = %s;\n", ind, e.cDecl(e.curFunc.Ret, tmp), retStr)
+			if err := e.emitAllDefers(b, depth); err != nil {
+				return err
+			}
+			e.emitChanCleanups(b, e.chanOrderFn, depth)
+			fmt.Fprintf(b, "%sreturn %s;\n", ind, tmp)
+			return nil
+		}
+		fmt.Fprintf(b, "%sreturn %s;\n", ind, retStr)
+		return nil
+
+	case *ir.Fail:
+		valStr, err := e.emitExpr(s.Val)
+		if err != nil {
+			return err
+		}
+		if err := e.emitAllDefers(b, depth); err != nil {
+			return err
+		}
+		e.emitChanCleanups(b, e.chanOrderFn, depth)
+		if e.inParWorker {
+			fmt.Fprintf(b, "%skd_trap((int)(%s));\n", ind, valStr)
+			return nil
+		}
+		if e.curFunc != nil && e.curFunc.Ret.Kind == ir.TypeResult {
+			errCT := "int32_t"
+			if e.curFunc.Ret.ErrType != nil {
+				errCT = e.cType(*e.curFunc.Ret.ErrType)
+			}
+			fmt.Fprintf(b, "%sreturn (%s){ .err = (%s)(%s) };\n", ind, e.cType(e.curFunc.Ret), errCT, valStr)
+		} else {
+			fmt.Fprintf(b, "%skd_trap((int)(%s));\n", ind, valStr)
+		}
+		return nil
+
+	case *ir.ArenaBlock:
+		e.tmpSeq++
+		bufName := fmt.Sprintf("_kd_abuf_%d", e.tmpSeq)
+		capBytes := uint64(4096)
+		if ci, ok := s.Capacity.(*ir.ConstInt); ok && ci.Val > 0 && ci.Val <= 262144 {
+			capBytes = ci.Val
+		}
+		fmt.Fprintf(b, "%s{\n", ind)
+		fmt.Fprintf(b, "%s    _Alignas(16) uint8_t %s[%d];\n", ind, bufName, capBytes)
+		loc := e.curFunc.LocalByID(s.LocalID)
+		arenaVar := e.localRef(loc)
+		if s.LocalID < 0 || loc.Type.Kind == ir.TypeInvalid {
+			arenaVar = "kd_arena_" + sanitizeCIdent(s.Name)
+			fmt.Fprintf(b, "%s    [[maybe_unused]] kd_arena_t %s = kd_arena_init(%s, sizeof(%s));\n", ind, arenaVar, bufName, bufName)
+		} else {
+			fmt.Fprintf(b, "%s    %s = kd_arena_init(%s, sizeof(%s));\n", ind, arenaVar, bufName, bufName)
+		}
+		if err := e.emitStmts(b, s.Body, depth+1); err != nil {
+			return err
+		}
+		fmt.Fprintf(b, "%s    kd_arena_reset(&%s);\n", ind, arenaVar)
+		fmt.Fprintf(b, "%s}\n", ind)
+		return nil
+
+	case *ir.RforkBlock:
+		fmt.Fprintf(b, "%s{ /* rfork lexical namespace block */\n", ind)
+		if s.Flags != nil {
+			flagStr, err := e.emitExpr(s.Flags)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(b, "%s    [[maybe_unused]] uint64_t _kd_rfork_flags = (uint64_t)(%s);\n", ind, flagStr)
+		}
+		if err := e.emitStmts(b, s.Body, depth+1); err != nil {
+			return err
+		}
+		fmt.Fprintf(b, "%s}\n", ind)
+		return nil
+
+	case *ir.MountStmt:
+		src, err := e.emitExpr(s.Source)
+		if err != nil {
+			return err
+		}
+		dst, err := e.emitExpr(s.Target)
+		if err != nil {
+			return err
+		}
+		flags := "0ULL"
+		if s.Flags != nil {
+			flags, err = e.emitExpr(s.Flags)
+			if err != nil {
+				return err
+			}
+		}
+		fmt.Fprintf(b, "%s(void)kd_plan9_mount(%s, %s, (uint64_t)(%s));\n", ind, src, dst, flags)
+		return nil
+
+	case *ir.BindStmt:
+		src, err := e.emitExpr(s.Source)
+		if err != nil {
+			return err
+		}
+		dst, err := e.emitExpr(s.Target)
+		if err != nil {
+			return err
+		}
+		flags := "0ULL"
+		if s.Flags != nil {
+			flags, err = e.emitExpr(s.Flags)
+			if err != nil {
+				return err
+			}
+		}
+		fmt.Fprintf(b, "%s(void)kd_plan9_bind(%s, %s, (uint64_t)(%s));\n", ind, src, dst, flags)
+		return nil
+
+	case *ir.ParBlock:
+		return e.emitParBlock(b, s, depth)
+
+	case *ir.AltBlock:
+		return e.emitAltBlock(b, s, depth)
+
+	case *ir.SendStmt:
+		if s.Channel == nil || s.Channel.Type().Kind != ir.TypeChan {
+			return fmt.Errorf("emit/c23: send target must be chan<T>")
+		}
+		ch, err := e.emitExpr(s.Channel)
+		if err != nil {
+			return err
+		}
+		val, err := e.emitExpr(s.Val)
+		if err != nil {
+			return err
+		}
+		pfx := "kd_" + e.typeKey(s.Channel.Type())
+		fmt.Fprintf(b, "%s(void)%s_send(%s, %s);\n", ind, pfx, ch, val)
+		return nil
+
+	case *ir.Eval:
+		if s.Expr == nil {
+			return nil
+		}
+		exprStr, err := e.emitExpr(s.Expr)
+		if err != nil {
+			return err
+		}
+		if s.Expr.Type().Kind == ir.TypeVoid || isVoidBuiltinCall(s.Expr) {
+			fmt.Fprintf(b, "%s%s;\n", ind, exprStr)
+		} else {
+			fmt.Fprintf(b, "%s(void)(%s);\n", ind, exprStr)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("emit/c23: unsupported statement %T", st)
+	}
+}
+
+func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
+	if ex == nil {
+		return "0", nil
+	}
+	switch x := ex.(type) {
+	case *ir.ConstInt:
+		if x.Ty.IsSigned() {
+			sv := int64(x.Val)
+			if sv == math.MinInt64 {
+				return fmt.Sprintf("(%s)(-9223372036854775807LL - 1LL)", e.cType(x.Ty)), nil
+			}
+			return fmt.Sprintf("(%s)(%dLL)", e.cType(x.Ty), sv), nil
+		}
+		return fmt.Sprintf("(%s)(%dULL)", e.cType(x.Ty), x.Val), nil
+
+	case *ir.ConstFloat:
+		return formatCFloat(x.Val, x.Ty.Kind == ir.TypeF32), nil
+
+	case *ir.ConstBool:
+		if x.Val {
+			return "true", nil
+		}
+		return "false", nil
+
+	case *ir.ConstStr:
+		return fmt.Sprintf("((kd_str_t){ .ptr = (const uint8_t *)%s, .len = %du })",
+			escapeCString(x.Val), len(x.Val)), nil
+
+	case *ir.ConstBytes:
+		if len(x.Val) == 0 {
+			return "((kd_slice_u8){ .ptr = NULL, .len = 0u })", nil
+		}
+		return fmt.Sprintf("((kd_slice_u8){ .ptr = (const uint8_t[])%s, .len = %du })",
+			formatByteInitList(x.Val), len(x.Val)), nil
+
+	case *ir.ConstNull:
+		return e.zeroValue(x.Type()), nil
+
+	case *ir.LocalGet:
+		return e.localRef(e.curFunc.LocalByID(x.LocalID)), nil
+
+	case *ir.GlobalGet:
+		g := e.globalsByID[x.GlobalID]
+		if g == nil {
+			return "", fmt.Errorf("emit/c23: unknown global id %d", x.GlobalID)
+		}
+		return e.globalCName(g), nil
+
+	case *ir.Unary:
+		opd, err := e.emitExpr(x.Operand)
+		if err != nil {
+			return "", err
+		}
+		switch x.Op {
+		case "-":
+			if x.Ty.IsInteger() && x.Ty.IsSigned() {
+				uType := unsignedTwin(x.Ty)
+				return fmt.Sprintf("(%s)(0u - (%s)(%s))", e.cType(x.Ty), uType, opd), nil
+			}
+			return fmt.Sprintf("(-(%s))", opd), nil
+		case "!":
+			return fmt.Sprintf("(!(%s))", opd), nil
+		case "~":
+			return fmt.Sprintf("(%s)(~(%s))", e.cType(x.Ty), opd), nil
+		case "*":
+			return fmt.Sprintf("(*(%s))", opd), nil
+		case "&", "&mut":
+			return fmt.Sprintf("(&(%s))", opd), nil
+		default:
+			return fmt.Sprintf("(%s(%s))", x.Op, opd), nil
+		}
+
+	case *ir.Binary:
+		l, err := e.emitExpr(x.Left)
+		if err != nil {
+			return "", err
+		}
+		r, err := e.emitExpr(x.Right)
+		if err != nil {
+			return "", err
+		}
+		lt := x.Left.Type()
+		rt := x.Right.Type()
+		// Structural equality for str, slices, and fixed byte arrays.
+		if x.Op == "==" || x.Op == "!=" {
+			neg := ""
+			if x.Op == "!=" {
+				neg = "!"
+			}
+			if lt.Kind == ir.TypeStr && rt.Kind == ir.TypeStr {
+				return fmt.Sprintf("(%skd_str_eq(%s, %s))", neg, l, r), nil
+			}
+			if lt.Kind == ir.TypeArray && rt.Kind == ir.TypeSlice {
+				return fmt.Sprintf("(%s((%s).len == sizeof(%s) && kd_mem_eq(%s, (%s).ptr, sizeof(%s))))",
+					neg, r, l, l, r, l), nil
+			}
+			if lt.Kind == ir.TypeArray && rt.Kind == ir.TypeArray {
+				return fmt.Sprintf("(%skd_mem_eq(%s, %s, sizeof(%s)))", neg, l, r, l), nil
+			}
+			if lt.Kind == ir.TypeSlice && rt.Kind == ir.TypeSlice {
+				return fmt.Sprintf("(%s((%s).len == (%s).len && kd_mem_eq((%s).ptr, (%s).ptr, (%s).len)))",
+					neg, l, r, l, r, l), nil
+			}
+		}
+		// UB-free signed integer wrapping arithmetic and masked shifts.
+		if x.Ty.IsInteger() {
+			switch x.Op {
+			case "+", "-", "*":
+				if x.Ty.IsSigned() {
+					uT := unsignedTwin(x.Ty)
+					return fmt.Sprintf("(%s)((%s)(%s) %s (%s)(%s))", e.cType(x.Ty), uT, l, x.Op, uT, r), nil
+				}
+			case "<<", ">>":
+				mask := uint32(31)
+				if x.Ty.Is64Bit() || x.Ty.Kind == ir.TypeUsize || x.Ty.Kind == ir.TypeIsize {
+					mask = 63
+				}
+				if x.Op == "<<" && x.Ty.IsSigned() {
+					uT := unsignedTwin(x.Ty)
+					return fmt.Sprintf("(%s)((%s)(%s) << ((uint32_t)(%s) & %du))", e.cType(x.Ty), uT, l, r, mask), nil
+				}
+				return fmt.Sprintf("(%s)((%s) %s ((uint32_t)(%s) & %du))", e.cType(x.Ty), l, x.Op, r, mask), nil
+			}
+		}
+		return fmt.Sprintf("((%s) %s (%s))", l, x.Op, r), nil
+
+	case *ir.Cast:
+		src, err := e.emitExpr(x.Src)
+		if err != nil {
+			return "", err
+		}
+		if x.DstTy.Kind == ir.TypeSlice && x.Src.Type().Kind == ir.TypeStr {
+			return fmt.Sprintf("kd_str_as_bytes(%s)", src), nil
+		}
+		return fmt.Sprintf("((%s)(%s))", e.cType(x.DstTy), src), nil
+
+	case *ir.FieldGet:
+		base, err := e.emitExpr(x.Base)
+		if err != nil {
+			return "", err
+		}
+		baseTy := x.Base.Type()
+		if (baseTy.Kind == ir.TypeSlice || baseTy.Kind == ir.TypeStr) && x.Field == "len" {
+			return fmt.Sprintf("((%s).len)", base), nil
+		}
+		if (baseTy.Kind == ir.TypeSlice || baseTy.Kind == ir.TypeStr) && x.Field == "ptr" {
+			return fmt.Sprintf("((%s).ptr)", base), nil
+		}
+		if baseTy.Kind == ir.TypeVec4f {
+			if idx, ok := vec4FieldIndex(x.Field); ok {
+				return fmt.Sprintf("((%s)[%d])", base, idx), nil
+			}
+			if swiz, ok := vec4Swizzle(base, x.Field); ok {
+				return swiz, nil
+			}
+		}
+		op := "."
+		if baseTy.Kind == ir.TypePtr || baseTy.Kind == ir.TypeRef {
+			op = "->"
+			if baseTy.Elem != nil {
+				baseTy = *baseTy.Elem
+			}
+		}
+		expr := fmt.Sprintf("((%s)%s%s)", base, op, sanitizeCIdent(x.Field))
+		if x.Ty.IsBigEndian() {
+			expr = e.wrapBigEndian(expr, x.Ty)
+		}
+		return expr, nil
+
+	case *ir.IndexGet:
+		base, err := e.emitExpr(x.Base)
+		if err != nil {
+			return "", err
+		}
+		idx, err := e.emitExpr(x.Index)
+		if err != nil {
+			return "", err
+		}
+		if x.Base.Type().Kind == ir.TypeSlice || x.Base.Type().Kind == ir.TypeStr {
+			return fmt.Sprintf("((%s).ptr[(size_t)(%s)])", base, idx), nil
+		}
+		return fmt.Sprintf("((%s)[(size_t)(%s)])", base, idx), nil
+
+	case *ir.StructLit:
+		sd := e.structsByNam[x.StructName]
+		provided := make(map[string]ir.Expr, len(x.Fields))
+		for _, f := range x.Fields {
+			provided[f.Name] = f.Val
+		}
+		var parts []string
+		if sd != nil {
+			for _, fl := range sd.Fields {
+				if vExpr, ok := provided[fl.Name]; ok {
+					valStr, err := e.emitFieldInitValue(fl, vExpr)
+					if err != nil {
+						return "", err
+					}
+					parts = append(parts, fmt.Sprintf(".%s = %s", sanitizeCIdent(fl.Name), valStr))
+				} else if fl.HasDefault {
+					if len(fl.DefaultBytes) > 0 && fl.Type.Kind == ir.TypeArray {
+						parts = append(parts, fmt.Sprintf(".%s = %s", sanitizeCIdent(fl.Name), formatByteInitList(fl.DefaultBytes)))
+					} else {
+						dv := fmt.Sprintf("(%s)%dULL", e.cType(fl.Type), fl.DefaultU64)
+						if fl.Type.IsBigEndian() {
+							dv = e.wrapBigEndian(dv, fl.Type)
+						}
+						parts = append(parts, fmt.Sprintf(".%s = %s", sanitizeCIdent(fl.Name), dv))
+					}
+				}
+			}
+		} else {
+			for _, f := range x.Fields {
+				valStr, err := e.emitExpr(f.Val)
+				if err != nil {
+					return "", err
+				}
+				parts = append(parts, fmt.Sprintf(".%s = %s", sanitizeCIdent(f.Name), valStr))
+			}
+		}
+		if len(parts) == 0 {
+			return fmt.Sprintf("((%s){0})", e.structCName(x.StructName)), nil
+		}
+		return fmt.Sprintf("((%s){ %s })", e.structCName(x.StructName), strings.Join(parts, ", ")), nil
+
+	case *ir.ArrayLit:
+		elems := make([]string, len(x.Elems))
+		for i, el := range x.Elems {
+			s, err := e.emitExpr(el)
+			if err != nil {
+				return "", err
+			}
+			elems[i] = s
+		}
+		if len(elems) == 0 {
+			return "{0}", nil
+		}
+		return "{ " + strings.Join(elems, ", ") + " }", nil
+
+	case *ir.MakeEnum:
+		ed := e.enumsByNam[x.EnumName]
+		tagExpr := strconv.FormatInt(x.Tag, 10)
+		if ed != nil && x.Variant != "" {
+			tagExpr = e.enumVariantConst(x.EnumName, x.Variant)
+		}
+		if ed == nil || !ed.HasPayload {
+			return fmt.Sprintf("((%s)(%s))", e.enumCName(x.EnumName), tagExpr), nil
+		}
+		if len(x.Payload) == 0 {
+			return fmt.Sprintf("((%s){ .tag = %s })", e.enumCName(x.EnumName), tagExpr), nil
+		}
+		v, hasV := ed.ByName[x.Variant]
+		var fields []string
+		for i, p := range x.Payload {
+			ps, err := e.emitExpr(p)
+			if err != nil {
+				return "", err
+			}
+			if hasV && i < len(v.PayloadFields) {
+				fields = append(fields, fmt.Sprintf(".%s = %s", sanitizeCIdent(v.PayloadFields[i].Name), ps))
+			} else {
+				fields = append(fields, fmt.Sprintf(".f%d = %s", i, ps))
+			}
+		}
+		return fmt.Sprintf("((%s){ .tag = %s, .payload.%s = { %s } })",
+			e.enumCName(x.EnumName), tagExpr, sanitizeCIdent(x.Variant), strings.Join(fields, ", ")), nil
+
+	case *ir.TagOf:
+		v, err := e.emitExpr(x.Val)
+		if err != nil {
+			return "", err
+		}
+		vt := x.Val.Type()
+		if vt.Kind == ir.TypeEnum {
+			if ed, ok := e.enumsByNam[vt.Name]; ok && ed.HasPayload {
+				return fmt.Sprintf("((%s).tag)", v), nil
+			}
+		}
+		return fmt.Sprintf("(%s)", v), nil
+
+	case *ir.MemLoad:
+		addr, err := e.emitExpr(x.Addr)
+		if err != nil {
+			return "", err
+		}
+		ptrExpr := fmt.Sprintf("((const uint8_t *)(uintptr_t)(%s) + %du)", addr, x.Offset)
+		loadFn := memLoadFunc(x.Kind)
+		if loadFn != "" {
+			return fmt.Sprintf("%s(%s)", loadFn, ptrExpr), nil
+		}
+		ct := e.cType(x.Ty)
+		return fmt.Sprintf("({ %s _kd_lv; memcpy(&_kd_lv, %s, sizeof(_kd_lv)); _kd_lv; })", ct, ptrExpr), nil
+
+	case *ir.MemEq:
+		a, err := e.emitExpr(x.A)
+		if err != nil {
+			return "", err
+		}
+		bExpr, err := e.emitExpr(x.B)
+		if err != nil {
+			return "", err
+		}
+		n, err := e.emitExpr(x.Len)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("kd_mem_eq((const void *)(uintptr_t)(%s), (const void *)(uintptr_t)(%s), (size_t)(%s))", a, bExpr, n), nil
+
+	case *ir.SliceMake:
+		ptr, err := e.emitExpr(x.Ptr)
+		if err != nil {
+			return "", err
+		}
+		n, err := e.emitExpr(x.Len)
+		if err != nil {
+			return "", err
+		}
+		elemCT := "uint8_t"
+		if x.Ty.Elem != nil {
+			elemCT = e.cType(*x.Ty.Elem)
+		}
+		cast := "const " + elemCT + " *"
+		if x.Ty.Mutable {
+			cast = elemCT + " *"
+		}
+		return fmt.Sprintf("((%s){ .ptr = (%s)(%s), .len = (size_t)(%s) })", e.cType(x.Type()), cast, ptr, n), nil
+
+	case *ir.SlicePtr:
+		s, err := e.emitExpr(x.Slice)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("((%s)((%s).ptr))", e.cType(x.Type()), s), nil
+
+	case *ir.SliceLen:
+		s, err := e.emitExpr(x.Slice)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("((%s).len)", s), nil
+
+	case *ir.SliceSub:
+		s, err := e.emitExpr(x.Slice)
+		if err != nil {
+			return "", err
+		}
+		lo, err := e.emitExpr(x.Start)
+		if err != nil {
+			return "", err
+		}
+		hi, err := e.emitExpr(x.End)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("({ %s _kd_s = (%s); size_t _kd_lo = (size_t)(%s); size_t _kd_hi = (size_t)(%s); (%s){ .ptr = _kd_s.ptr + _kd_lo, .len = _kd_hi >= _kd_lo ? _kd_hi - _kd_lo : 0u }; })",
+			e.cType(x.Slice.Type()), s, lo, hi, e.cType(x.Type())), nil
+
+	case *ir.SimdOp:
+		return e.emitSimdOp(x)
+
+	case *ir.MathUnary:
+		a, err := e.emitExpr(x.Arg)
+		if err != nil {
+			return "", err
+		}
+		switch x.Op {
+		case "f32_sqrt":
+			return fmt.Sprintf("sqrtf((float)(%s))", a), nil
+		case "f32_abs":
+			return fmt.Sprintf("fabsf((float)(%s))", a), nil
+		case "f32_bits":
+			return fmt.Sprintf("kd_f32_bits((float)(%s))", a), nil
+		case "f32_from_bits":
+			return fmt.Sprintf("kd_f32_from_bits((uint32_t)(%s))", a), nil
+		case "f64_sqrt":
+			return fmt.Sprintf("sqrt((double)(%s))", a), nil
+		case "f64_abs":
+			return fmt.Sprintf("fabs((double)(%s))", a), nil
+		default:
+			return "", fmt.Errorf("emit/c23: unsupported MathUnary %q", x.Op)
+		}
+
+	case *ir.MathBinary:
+		a, err := e.emitExpr(x.A)
+		if err != nil {
+			return "", err
+		}
+		bExpr, err := e.emitExpr(x.B)
+		if err != nil {
+			return "", err
+		}
+		switch x.Op {
+		case "f32_min":
+			return fmt.Sprintf("fminf((float)(%s), (float)(%s))", a, bExpr), nil
+		case "f32_max":
+			return fmt.Sprintf("fmaxf((float)(%s), (float)(%s))", a, bExpr), nil
+		case "f64_min":
+			return fmt.Sprintf("fmin((double)(%s), (double)(%s))", a, bExpr), nil
+		case "f64_max":
+			return fmt.Sprintf("fmax((double)(%s), (double)(%s))", a, bExpr), nil
+		default:
+			return "", fmt.Errorf("emit/c23: unsupported MathBinary %q", x.Op)
+		}
+
+	case *ir.Call:
+		return e.emitCall(x)
+
+	case *ir.ChanMake:
+		return "", fmt.Errorf("emit/c23: chan<T>(cap) must be bound directly to a local variable")
+
+	case *ir.RecvExpr:
+		if x.Channel == nil || x.Channel.Type().Kind != ir.TypeChan {
+			return "", fmt.Errorf("emit/c23: recv operand must be chan<T>")
+		}
+		ch, err := e.emitExpr(x.Channel)
+		if err != nil {
+			return "", err
+		}
+		pfx := "kd_" + e.typeKey(x.Channel.Type())
+		return fmt.Sprintf("%s_recv(%s)", pfx, ch), nil
+
+	case *ir.TryExpr:
+		opd, err := e.emitExpr(x.Operand)
+		if err != nil {
+			return "", err
+		}
+		opTy := x.Operand.Type()
+		if opTy.Kind != ir.TypeResult {
+			return opd, nil
+		}
+		var retErr string
+		if e.curFunc != nil && e.curFunc.Ret.Kind == ir.TypeResult {
+			retErr = fmt.Sprintf("return (%s){ .err = _kd_tr.err };", e.cType(e.curFunc.Ret))
+		} else {
+			retErr = "kd_trap((int)_kd_tr.err);"
+		}
+		if opTy.Elem == nil || opTy.Elem.Kind == ir.TypeVoid {
+			return fmt.Sprintf("({ %s _kd_tr = (%s); if (_kd_tr.err != 0) { %s } })", e.cType(opTy), opd, retErr), nil
+		}
+		return fmt.Sprintf("({ %s _kd_tr = (%s); if (_kd_tr.err != 0) { %s } _kd_tr.val; })", e.cType(opTy), opd, retErr), nil
+
+	default:
+		return "", fmt.Errorf("emit/c23: unsupported expression %T", ex)
+	}
+}
+
+func (e *emitter) emitFieldInitValue(fl ir.FieldLayout, vExpr ir.Expr) (string, error) {
+	if fl.Type.Kind == ir.TypeArray {
+		if cb, ok := vExpr.(*ir.ConstBytes); ok {
+			return formatByteInitList(cb.Val), nil
+		}
+		if cs, ok := vExpr.(*ir.ConstStr); ok {
+			return formatByteInitList([]byte(cs.Val)), nil
+		}
+	}
+	s, err := e.emitExpr(vExpr)
+	if err != nil {
+		return "", err
+	}
+	if fl.Type.IsBigEndian() {
+		s = e.wrapBigEndian(s, fl.Type)
+	}
+	return s, nil
+}
+
+func (e *emitter) emitSimdOp(x *ir.SimdOp) (string, error) {
+	args := make([]string, len(x.Args))
+	for i, a := range x.Args {
+		s, err := e.emitExpr(a)
+		if err != nil {
+			return "", err
+		}
+		args[i] = s
+	}
+	switch x.Op {
+	case "splat":
+		if len(args) != 1 {
+			return "", fmt.Errorf("emit/c23: simd splat requires 1 arg")
+		}
+		switch x.Ty.Kind {
+		case ir.TypeVec4i:
+			return fmt.Sprintf("kd_vec4i_splat((int32_t)(%s))", args[0]), nil
+		case ir.TypeVec16u8:
+			return fmt.Sprintf("kd_vec16u8_splat((uint8_t)(%s))", args[0]), nil
+		default:
+			return fmt.Sprintf("kd_vec4f_splat((float)(%s))", args[0]), nil
+		}
+	case "add":
+		return fmt.Sprintf("((%s) + (%s))", args[0], args[1]), nil
+	case "sub":
+		return fmt.Sprintf("((%s) - (%s))", args[0], args[1]), nil
+	case "mul":
+		if len(args) == 2 && x.Args[0].Type().Kind == ir.TypeMat4f && x.Args[1].Type().Kind == ir.TypeVec4f {
+			return fmt.Sprintf("kd_mat4f_mul_vec4(%s, %s)", args[0], args[1]), nil
+		}
+		return fmt.Sprintf("((%s) * (%s))", args[0], args[1]), nil
+	case "fma":
+		return fmt.Sprintf("kd_vec4f_fma(%s, %s, %s)", args[0], args[1], args[2]), nil
+	case "dot":
+		return fmt.Sprintf("kd_vec4f_dot(%s, %s)", args[0], args[1]), nil
+	case "min":
+		return fmt.Sprintf("kd_vec4f_min(%s, %s)", args[0], args[1]), nil
+	case "max":
+		return fmt.Sprintf("kd_vec4f_max(%s, %s)", args[0], args[1]), nil
+	case "load":
+		return fmt.Sprintf("kd_vec4f_load((const float *)(%s))", args[0]), nil
+	case "store":
+		return fmt.Sprintf("kd_vec4f_store((float *)(%s), %s)", args[0], args[1]), nil
+	default:
+		return "", fmt.Errorf("emit/c23: unsupported SimdOp %q", x.Op)
+	}
+}
+
+func (e *emitter) emitCall(x *ir.Call) (string, error) {
+	args := make([]string, len(x.Args))
+	for i, a := range x.Args {
+		s, err := e.emitExpr(a)
+		if err != nil {
+			return "", err
+		}
+		args[i] = s
+	}
+
+	// Built-in zero-alloc runtime intrinsics (matching frontend/showcase names).
+	switch x.FuncName {
+	case "print", "fmt::print":
+		return e.emitPrintCall(1, false, x.Args, args), nil
+	case "println", "fmt::println", "io::println":
+		return e.emitPrintCall(1, true, x.Args, args), nil
+	case "eprint", "fmt::eprint":
+		return e.emitPrintCall(2, false, x.Args, args), nil
+	case "eprintln", "fmt::eprintln", "io::eprintln":
+		return e.emitPrintCall(2, true, x.Args, args), nil
+	case "io::write_stdout":
+		if len(args) == 1 {
+			if x.Args[0].Type().Kind == ir.TypeStr || x.Args[0].Type().Kind == ir.TypeSlice {
+				return fmt.Sprintf("kd_write_fd(1, (%s).ptr, (%s).len)", args[0], args[0]), nil
+			}
+		}
+		if len(args) == 2 {
+			return fmt.Sprintf("kd_write_fd(1, (const uint8_t *)(%s), (size_t)(%s))", args[0], args[1]), nil
+		}
+	case "clock::mono", "clock::mono_ns":
+		if x.Ty.Kind == ir.TypeResult {
+			return fmt.Sprintf("((%s){ .err = 0, .val = kd_clock_mono_ns() })", e.cType(x.Ty)), nil
+		}
+		return "kd_clock_mono_ns()", nil
+	case "plan9::open":
+		if x.Ty.Kind == ir.TypeResult {
+			return fmt.Sprintf("((%s){ .err = 0, .val = (kd_fid_t)1u })", e.cType(x.Ty)), nil
+		}
+		return "((kd_fid_t)1u)", nil
+	case "plan9::clunk", "clunk":
+		if len(args) == 1 {
+			return fmt.Sprintf("kd_plan9_clunk(%s)", args[0]), nil
+		}
+	case "plan9::sandbox_self", "cells::install_sandbox":
+		if len(e.capTable) > 0 {
+			return "kd_install_synthesized_sandbox(kd_cap_table, kd_cap_table_len)", nil
+		}
+		return "kd_install_synthesized_sandbox(NULL, 0)", nil
+	case "str.as_bytes":
+		if len(args) == 1 {
+			return fmt.Sprintf("kd_str_as_bytes(%s)", args[0]), nil
+		}
+	case "some":
+		if len(args) == 1 {
+			if isNicheOptional(x.Ty) || x.Ty.Kind != ir.TypeOptional {
+				return args[0], nil
+			}
+			return fmt.Sprintf("((%s){ .has_val = true, .val = %s })", e.cType(x.Ty), args[0]), nil
+		}
+	case "wire::read_u16le":
+		return fmt.Sprintf("kd_load_u16le((%s).ptr)", args[0]), nil
+	case "wire::read_u32le":
+		return fmt.Sprintf("kd_load_u32le((%s).ptr)", args[0]), nil
+	case "wire::read_u64le":
+		return fmt.Sprintf("kd_load_u64le((%s).ptr)", args[0]), nil
+	case "wire::read_i32le":
+		return fmt.Sprintf("kd_load_i32le((%s).ptr)", args[0]), nil
+	case "wire::read_u16be":
+		return fmt.Sprintf("kd_load_u16be((%s).ptr)", args[0]), nil
+	case "wire::read_u32be":
+		return fmt.Sprintf("kd_load_u32be((%s).ptr)", args[0]), nil
+	case "wire::read_u64be":
+		return fmt.Sprintf("kd_load_u64be((%s).ptr)", args[0]), nil
+	case "assert":
+		if len(args) >= 1 {
+			return fmt.Sprintf("((%s) ? (void)0 : kd_trap(1))", args[0]), nil
+		}
+	case "panic", "trap":
+		return "kd_trap(1)", nil
+	case "arena::alloc", "Arena.alloc", "&mut Arena.alloc", "Arena.buf", "&mut Arena.buf":
+		arenaPtr := "&(" + args[0] + ")"
+		if len(x.Args) > 0 && (x.Args[0].Type().Kind == ir.TypePtr || x.Args[0].Type().Kind == ir.TypeRef) {
+			arenaPtr = "(" + args[0] + ")"
+		}
+		align := "16u"
+		if len(args) >= 3 {
+			align = "(size_t)(" + args[2] + ")"
+		}
+		if x.Ty.Kind == ir.TypeSlice {
+			return fmt.Sprintf("({ size_t _kd_an = (size_t)(%s); (%s){ .ptr = kd_arena_alloc(%s, _kd_an, %s), .len = _kd_an }; })",
+				args[1], e.cType(x.Ty), arenaPtr, align), nil
+		}
+		return fmt.Sprintf("kd_arena_alloc(%s, (size_t)(%s), %s)", arenaPtr, args[1], align), nil
+	case "arena::alloc_zeroed", "Arena.alloc_zeroed", "&mut Arena.alloc_zeroed":
+		arenaPtr := "&(" + args[0] + ")"
+		if len(x.Args) > 0 && (x.Args[0].Type().Kind == ir.TypePtr || x.Args[0].Type().Kind == ir.TypeRef) {
+			arenaPtr = "(" + args[0] + ")"
+		}
+		align := "16u"
+		if len(args) >= 3 {
+			align = "(size_t)(" + args[2] + ")"
+		}
+		if x.Ty.Kind == ir.TypeSlice {
+			return fmt.Sprintf("({ size_t _kd_an = (size_t)(%s); (%s){ .ptr = kd_arena_alloc_zeroed(%s, _kd_an, %s), .len = _kd_an }; })",
+				args[1], e.cType(x.Ty), arenaPtr, align), nil
+		}
+		return fmt.Sprintf("kd_arena_alloc_zeroed(%s, (size_t)(%s), %s)", arenaPtr, args[1], align), nil
+	case "arena::reset", "Arena.reset", "&mut Arena.reset":
+		if len(args) == 1 {
+			arenaPtr := "&(" + args[0] + ")"
+			if x.Args[0].Type().Kind == ir.TypePtr || x.Args[0].Type().Kind == ir.TypeRef {
+				arenaPtr = "(" + args[0] + ")"
+			}
+			return fmt.Sprintf("kd_arena_reset(%s)", arenaPtr), nil
+		}
+	case "chan::close":
+		if len(args) == 1 && x.Args[0].Type().Kind == ir.TypeChan {
+			return fmt.Sprintf("kd_%s_close(%s)", e.typeKey(x.Args[0].Type()), args[0]), nil
+		}
+	case "chan::try_send":
+		if len(args) == 2 && x.Args[0].Type().Kind == ir.TypeChan {
+			return fmt.Sprintf("kd_%s_try_send(%s, %s)", e.typeKey(x.Args[0].Type()), args[0], args[1]), nil
+		}
+	}
+	if len(args) >= 1 && x.Args[0].Type().Kind == ir.TypeChan {
+		pfx := "kd_" + e.typeKey(x.Args[0].Type())
+		if strings.HasSuffix(x.FuncName, ".close") {
+			return fmt.Sprintf("%s_close(%s)", pfx, args[0]), nil
+		}
+		if strings.HasSuffix(x.FuncName, ".try_send") && len(args) == 2 {
+			return fmt.Sprintf("%s_try_send(%s, %s)", pfx, args[0], args[1]), nil
+		}
+	}
+
+	if x.IsExtern {
+		cname := sanitizeCIdent(x.FuncName)
+		if ex, ok := e.externsByNam[x.FuncName]; ok && ex.ImportName != "" {
+			cname = sanitizeCIdent(ex.ImportName)
+		}
+		return fmt.Sprintf("%s(%s)", cname, strings.Join(args, ", ")), nil
+	}
+
+	cname, ok := e.funcCNames[x.FuncName]
+	if !ok {
+		cname = sanitizeCIdent(strings.ReplaceAll(x.FuncName, "::", "_"))
+	}
+	return fmt.Sprintf("%s(%s)", cname, strings.Join(args, ", ")), nil
+}
+
+func (e *emitter) emitPrintCall(fd int, nl bool, argExprs []ir.Expr, args []string) string {
+	if len(args) == 0 {
+		if nl {
+			return fmt.Sprintf("kd_write_fd(%d, (const uint8_t *)\"\\n\", 1u)", fd)
+		}
+		return "(void)0"
+	}
+	if len(args) == 1 {
+		return emitSinglePrint(fd, nl, argExprs[0].Type(), args[0])
+	}
+	var stmts []string
+	for i := range args {
+		if i > 0 {
+			stmts = append(stmts, fmt.Sprintf("kd_write_fd(%d, (const uint8_t *)\" \", 1u)", fd))
+		}
+		stmts = append(stmts, emitSinglePrint(fd, i == len(args)-1 && nl, argExprs[i].Type(), args[i]))
+	}
+	return "({ " + strings.Join(stmts, "; ") + "; })"
+}
+
+func emitSinglePrint(fd int, nl bool, ty ir.Type, arg string) string {
+	nlStr := "false"
+	if nl {
+		nlStr = "true"
+	}
+	switch {
+	case ty.Kind == ir.TypeStr:
+		if fd == 1 && nl {
+			return fmt.Sprintf("kd_println_str(%s)", arg)
+		}
+		if fd == 2 && nl {
+			return fmt.Sprintf("kd_eprintln_str(%s)", arg)
+		}
+		if fd == 1 {
+			return fmt.Sprintf("kd_print_str(%s)", arg)
+		}
+		return fmt.Sprintf("kd_write_fd(%d, (%s).ptr, (%s).len)", fd, arg, arg)
+	case ty.Kind == ir.TypeSlice && ty.Elem != nil && ty.Elem.Kind == ir.TypeU8:
+		if nl {
+			return fmt.Sprintf("({ kd_slice_u8 _s = (%s); kd_write_fd(%d, _s.ptr, _s.len); const uint8_t _nl = '\\n'; kd_write_fd(%d, &_nl, 1u); })", arg, fd, fd)
+		}
+		return fmt.Sprintf("kd_write_fd(%d, (%s).ptr, (%s).len)", fd, arg, arg)
+	case ty.Kind == ir.TypeBool:
+		return fmt.Sprintf("kd_print_bool_fd(%d, (bool)(%s), %s)", fd, arg, nlStr)
+	case ty.IsFloat():
+		return fmt.Sprintf("kd_print_f64_fd(%d, (double)(%s), %s)", fd, arg, nlStr)
+	case ty.IsSigned():
+		return fmt.Sprintf("kd_print_i64_fd(%d, (int64_t)(%s), %s)", fd, arg, nlStr)
+	default:
+		return fmt.Sprintf("kd_print_u64_fd(%d, (uint64_t)(%s), %s)", fd, arg, nlStr)
+	}
+}
+
+func (e *emitter) wrapBigEndian(expr string, t ir.Type) string {
+	switch t.Kind {
+	case ir.TypeU16BE:
+		return fmt.Sprintf("kd_bswap16((uint16_t)(%s))", expr)
+	case ir.TypeI16BE:
+		return fmt.Sprintf("((int16_t)kd_bswap16((uint16_t)(%s)))", expr)
+	case ir.TypeU32BE:
+		return fmt.Sprintf("kd_bswap32((uint32_t)(%s))", expr)
+	case ir.TypeI32BE:
+		return fmt.Sprintf("((int32_t)kd_bswap32((uint32_t)(%s)))", expr)
+	case ir.TypeU64BE:
+		return fmt.Sprintf("kd_bswap64((uint64_t)(%s))", expr)
+	case ir.TypeI64BE:
+		return fmt.Sprintf("((int64_t)kd_bswap64((uint64_t)(%s)))", expr)
+	default:
+		return expr
+	}
+}
+
+func unsignedTwin(t ir.Type) string {
+	switch t.EffectiveKind() {
+	case ir.TypeI8:
+		return "uint8_t"
+	case ir.TypeI16:
+		return "uint16_t"
+	case ir.TypeI32:
+		return "uint32_t"
+	case ir.TypeIsize:
+		return "size_t"
+	default:
+		return "uint64_t"
+	}
+}
+
+func memLoadFunc(k ir.TypeKind) string {
+	switch k {
+	case ir.TypeU16, ir.TypeU16LE:
+		return "kd_load_u16le"
+	case ir.TypeU32, ir.TypeU32LE:
+		return "kd_load_u32le"
+	case ir.TypeU64, ir.TypeU64LE, ir.TypeBytes:
+		return "kd_load_u64le"
+	case ir.TypeI16, ir.TypeI16LE:
+		return "kd_load_i16le"
+	case ir.TypeI32, ir.TypeI32LE:
+		return "kd_load_i32le"
+	case ir.TypeI64, ir.TypeI64LE, ir.TypeDuration, ir.TypeMoney:
+		return "kd_load_i64le"
+	case ir.TypeU16BE:
+		return "kd_load_u16be"
+	case ir.TypeU32BE:
+		return "kd_load_u32be"
+	case ir.TypeU64BE:
+		return "kd_load_u64be"
+	case ir.TypeI16BE:
+		return "kd_load_i16be"
+	case ir.TypeI32BE:
+		return "kd_load_i32be"
+	case ir.TypeI64BE:
+		return "kd_load_i64be"
+	case ir.TypeF32:
+		return "kd_load_f32"
+	case ir.TypeF64:
+		return "kd_load_f64"
+	default:
+		return ""
+	}
+}
+
+func memStoreFunc(k ir.TypeKind) string {
+	switch k {
+	case ir.TypeU16, ir.TypeU16LE:
+		return "kd_store_u16le"
+	case ir.TypeU32, ir.TypeU32LE:
+		return "kd_store_u32le"
+	case ir.TypeU64, ir.TypeU64LE, ir.TypeBytes:
+		return "kd_store_u64le"
+	case ir.TypeI16, ir.TypeI16LE:
+		return "kd_store_i16le"
+	case ir.TypeI32, ir.TypeI32LE:
+		return "kd_store_i32le"
+	case ir.TypeI64, ir.TypeI64LE, ir.TypeDuration, ir.TypeMoney:
+		return "kd_store_i64le"
+	case ir.TypeU16BE:
+		return "kd_store_u16be"
+	case ir.TypeU32BE:
+		return "kd_store_u32be"
+	case ir.TypeU64BE:
+		return "kd_store_u64be"
+	case ir.TypeI16BE:
+		return "kd_store_i16be"
+	case ir.TypeI32BE:
+		return "kd_store_i32be"
+	case ir.TypeI64BE:
+		return "kd_store_i64be"
+	case ir.TypeF32:
+		return "kd_store_f32"
+	case ir.TypeF64:
+		return "kd_store_f64"
+	default:
+		return ""
+	}
+}
+
+func formatCFloat(v float64, is32 bool) string {
+	if math.IsNaN(v) {
+		if is32 {
+			return "((float)NAN)"
+		}
+		return "((double)NAN)"
+	}
+	if math.IsInf(v, 1) {
+		if is32 {
+			return "((float)INFINITY)"
+		}
+		return "((double)INFINITY)"
+	}
+	if math.IsInf(v, -1) {
+		if is32 {
+			return "(-(float)INFINITY)"
+		}
+		return "(-(double)INFINITY)"
+	}
+	s := strconv.FormatFloat(v, 'g', -1, 64)
+	if !strings.ContainsAny(s, ".eE") {
+		s += ".0"
+	}
+	if is32 {
+		return s + "f"
+	}
+	return s
+}
+
+func isVoidBuiltinCall(ex ir.Expr) bool {
+	c, ok := ex.(*ir.Call)
+	if !ok {
+		return false
+	}
+	switch c.FuncName {
+	case "print", "println", "eprint", "eprintln",
+		"fmt::print", "fmt::println", "fmt::eprint", "fmt::eprintln",
+		"io::println", "io::eprintln", "io::write_stdout",
+		"plan9::clunk", "clunk", "assert", "panic", "trap",
+		"arena::reset", "Arena.reset", "&mut Arena.reset",
+		"chan::close":
+		return true
+	default:
+		return strings.HasSuffix(c.FuncName, ".close")
+	}
+}
+
+func formatByteInitList(data []byte) string {
+	if len(data) == 0 {
+		return "{0}"
+	}
+	var b strings.Builder
+	b.WriteString("{ ")
+	for i, v := range data {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "0x%02x", v)
+	}
+	b.WriteString(" }")
+	return b.String()
+}
+
+func vec4FieldIndex(name string) (int, bool) {
+	switch name {
+	case "x", "r":
+		return 0, true
+	case "y", "g":
+		return 1, true
+	case "z", "b":
+		return 2, true
+	case "w", "a":
+		return 3, true
+	default:
+		return 0, false
+	}
+}
+
+func vec4Swizzle(base, swiz string) (string, bool) {
+	if len(swiz) != 4 {
+		return "", false
+	}
+	var lanes [4]int
+	for i := 0; i < 4; i++ {
+		idx, ok := vec4FieldIndex(swiz[i : i+1])
+		if !ok {
+			return "", false
+		}
+		lanes[i] = idx
+	}
+	return fmt.Sprintf("({ kd_vec4f _v = (%s); (kd_vec4f){ _v[%d], _v[%d], _v[%d], _v[%d] }; })",
+		base, lanes[0], lanes[1], lanes[2], lanes[3]), true
+}

@@ -1,0 +1,864 @@
+package mcp
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/odvcencio/gotreesitter/overlay"
+	"github.com/odvcencio/kuda/check"
+	"github.com/odvcencio/kuda/dsl/arbiter"
+	"github.com/odvcencio/kuda/emit/c23"
+	"github.com/odvcencio/kuda/emit/gopkg"
+	emitjs "github.com/odvcencio/kuda/emit/js"
+	"github.com/odvcencio/kuda/emit/wasm32"
+	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/grammar"
+	"github.com/odvcencio/kuda/ir"
+	"github.com/odvcencio/kuda/legacy"
+	"github.com/odvcencio/kuda/pkg"
+	"github.com/odvcencio/kuda/verify"
+)
+
+func (s *Server) addTool(name, desc, schema string, fn toolHandler) {
+	s.tools = append(s.tools, ToolDef{
+		Name:        name,
+		Description: desc,
+		InputSchema: json.RawMessage(schema),
+	})
+	s.handlers[name] = fn
+}
+
+func (s *Server) registerTools() {
+	s.addTool("kuda_check",
+		"Type-check, layout-verify (@wire/@repr), and Plan 9 capability-check a .kd file, kuda.toml project/directory, or inline source.",
+		`{"type":"object","properties":{"path":{"type":"string","description":"Path to a .kd file, directory, or kuda.toml"},"source":{"type":"string","description":"Inline Kuda (.kd) source code"},"filename":{"type":"string","description":"Virtual filename for inline source (default main.kd)"}}}`,
+		s.toolCheck,
+	)
+	s.addTool("kuda_build",
+		"Compile a .kd file or kuda.toml project to c23, gopkg, wasm32, or js with byte sizes, SHA-256 digests, and .kdreceipt.json summary.",
+		`{"type":"object","required":["target"],"properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"target":{"type":"string","enum":["c23","gopkg","wasm32","js"]},"out_dir":{"type":"string","description":"Output directory (uses temporary dir if omitted)"},"minify":{"type":"boolean"},"wasm_bridge":{"type":"boolean"},"nav_loader":{"type":"boolean"}}}`,
+		s.toolBuild,
+	)
+	s.addTool("kuda_test",
+		"Compile and execute Kuda test blocks hermetically via the Typed MIR verify runner.",
+		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"filter":{"type":"string"},"seed":{"type":"integer"},"trials":{"type":"integer"}}}`,
+		s.toolTest,
+	)
+	s.addTool("kuda_explain",
+		"Explain @wire byte layouts, @derive synthesized helpers, monomorphized generics, and Plan 9 uses capability rows for a .kd file or inline source.",
+		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"line":{"type":"integer","description":"Optional 1-indexed line focus"}}}`,
+		s.toolExplain,
+	)
+	s.addTool("kuda_acid_inspect",
+		"Sub-millisecond Plan 9 acid query returning inferred signature, Merkle digests, active uses capabilities, callers, callees, and affected tests.",
+		`{"type":"object","required":["line"],"properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"line":{"type":"integer","minimum":1}}}`,
+		s.toolAcidInspect,
+	)
+	s.addTool("kuda_verify",
+		"Run deterministic PBT, Plan 9 memfs::faulty + simclock crash-recovery tests, TLA+ liveness/export, and Lean 4 theorem export.",
+		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"include_tests":{"type":"boolean"},"filter":{"type":"string"},"seed":{"type":"integer"},"trials":{"type":"integer"},"replay_token":{"type":"string"},"emit_tla_dir":{"type":"string"},"emit_lean_dir":{"type":"string"}}}`,
+		s.toolVerify,
+	)
+	s.addTool("kuda_fmt",
+		"Format Kuda (.kd) source canonically using frontend.Format.",
+		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"check_only":{"type":"boolean"}}}`,
+		s.toolFmt,
+	)
+	s.addTool("kuda_arb_verify",
+		"Verify an Arbiter (.arb) policy for TLA+ expert-session quiescence/safety and Lean 4 contradiction-freedom.",
+		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"emit_tla_dir":{"type":"string"},"emit_lean_dir":{"type":"string"}}}`,
+		s.toolArbVerify,
+	)
+	s.addTool("kuda_arb_compile",
+		"Compile an Arbiter (.arb) policy to native C23 (ftlc), CGO_ENABLED=0 GoPkg, and freestanding wasm32 (< 4 KiB).",
+		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"out_dir":{"type":"string"},"skip_c23_binary":{"type":"boolean"},"pure_go_only":{"type":"boolean"}}}`,
+		s.toolArbCompile,
+	)
+	s.addTool("kuda_port_legacy",
+		"Port COBOL or Fortran source to Kuda (.kd) + zero-alloc C23 with optional differential oracle verification and Lean 4 .port-receipt.json.",
+		`{"type":"object","required":["language"],"properties":{"language":{"type":"string","enum":["cobol","fortran"]},"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"verify":{"type":"boolean"},"num_cases":{"type":"integer"}}}`,
+		s.toolPortLegacy,
+	)
+	s.addTool("kuda_explain_error",
+		"Look up documentation, examples, and remediation steps for a Kuda diagnostic code (e.g. KD3003, KD4201).",
+		`{"type":"object","required":["code"],"properties":{"code":{"type":"string"}}}`,
+		s.toolExplainError,
+	)
+	s.addTool("kuda_doctor",
+		"Report toolchain availability (go, ftlc, node, naga, glslangValidator, spirv-val) and server environment readiness.",
+		`{"type":"object","properties":{}}`,
+		s.toolDoctor,
+	)
+}
+
+func (s *Server) resolvePath(p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(s.opts.WorkspaceDir, p)
+}
+
+func (s *Server) readInput(path, source, defaultName string) (filename string, data []byte, err error) {
+	if source != "" {
+		if path != "" {
+			return path, []byte(source), nil
+		}
+		return defaultName, []byte(source), nil
+	}
+	if path == "" {
+		return "", nil, fmt.Errorf("either path or source must be provided")
+	}
+	full := s.resolvePath(path)
+	b, err := os.ReadFile(full)
+	if err != nil {
+		return "", nil, err
+	}
+	return full, b, nil
+}
+
+func (s *Server) compileInputModule(path, source, defaultName string, target ir.Target) (*ir.Module, string, []byte, error) {
+	if source == "" && path != "" {
+		full := s.resolvePath(path)
+		if info, err := os.Stat(full); err == nil && (info.IsDir() || filepath.Base(full) == pkg.DefaultManifestFile) {
+			var opts []pkg.Options
+			if target != 0 {
+				opts = append(opts, pkg.Options{Target: target})
+			}
+			var (
+				mod *ir.Module
+				err error
+			)
+			if info.IsDir() {
+				mod, _, err = pkg.CompilePackage(full, opts...)
+			} else {
+				mod, _, err = pkg.CompileProject(full, opts...)
+			}
+			if err != nil {
+				return nil, full, nil, err
+			}
+			return mod, full, nil, nil
+		}
+	}
+	filename, src, err := s.readInput(path, source, defaultName)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	var (
+		mod   *ir.Module
+		diags any
+	)
+	if target != 0 {
+		m, ds, cerr := frontend.CompileForTarget(filename, src, target)
+		mod, diags, err = m, ds, cerr
+	} else {
+		m, ds, cerr := frontend.Compile(filename, src)
+		mod, diags, err = m, ds, cerr
+	}
+	if err != nil {
+		if ds, ok := diags.(interface{}); ok && ds != nil {
+			return nil, filename, src, fmt.Errorf("%v", err)
+		}
+		return nil, filename, src, err
+	}
+	return mod, filename, src, nil
+}
+
+func (s *Server) toolCheck(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Path     string `json:"path"`
+		Source   string `json:"source"`
+		Filename string `json:"filename"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return errorToolResult("invalid arguments: " + err.Error())
+		}
+	}
+	if in.Filename == "" {
+		in.Filename = "main.kd"
+	}
+	// Multi-file directory / kuda.toml project check.
+	if in.Source == "" && in.Path != "" {
+		full := s.resolvePath(in.Path)
+		if info, err := os.Stat(full); err == nil && (info.IsDir() || filepath.Base(full) == pkg.DefaultManifestFile) {
+			var (
+				mod *ir.Module
+				pr  *pkg.Project
+			)
+			if info.IsDir() {
+				mod, pr, err = pkg.CompilePackage(full)
+			} else {
+				mod, pr, err = pkg.CompileProject(full)
+			}
+			if err != nil {
+				return jsonTextResult(map[string]any{
+					"clean":       false,
+					"path":        in.Path,
+					"diagnostics": err.Error(),
+				}, false)
+			}
+			return jsonTextResult(map[string]any{
+				"clean":       true,
+				"package":     mod.Package,
+				"packages":    pr.Order,
+				"cache_hit":   pr.CacheHit,
+				"diag_count":  0,
+				"diagnostics": []any{},
+			}, false)
+		}
+	}
+	filename, src, err := s.readInput(in.Path, in.Source, in.Filename)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	mod, diags, cerr := frontend.Compile(filename, src)
+	if cerr != nil || len(diags) > 0 {
+		return jsonTextResult(map[string]any{
+			"clean":       false,
+			"filename":    filename,
+			"diag_count":  len(diags),
+			"diagnostics": diags,
+			"rendered":    frontend.RenderDiagnostics(src, diags),
+		}, false)
+	}
+	return jsonTextResult(map[string]any{
+		"clean":       true,
+		"filename":    filename,
+		"package":     mod.Package,
+		"diag_count":  0,
+		"diagnostics": []any{},
+		"sig_digest":  mod.SigDigest,
+		"body_digest": mod.BodyDigest,
+	}, false)
+}
+
+func (s *Server) toolBuild(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Path       string `json:"path"`
+		Source     string `json:"source"`
+		Filename   string `json:"filename"`
+		Target     string `json:"target"`
+		OutDir     string `json:"out_dir"`
+		Minify     *bool  `json:"minify"`
+		WasmBridge *bool  `json:"wasm_bridge"`
+		NavLoader  bool   `json:"nav_loader"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return errorToolResult("invalid arguments: " + err.Error())
+	}
+	if in.Filename == "" {
+		in.Filename = "main.kd"
+	}
+	outDir := in.OutDir
+	if outDir == "" {
+		td, err := os.MkdirTemp("", "kuda-mcp-build-*")
+		if err != nil {
+			return errorToolResult(err.Error())
+		}
+		outDir = td
+	} else {
+		outDir = s.resolvePath(outDir)
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			return errorToolResult(err.Error())
+		}
+	}
+	t0 := time.Now()
+	switch strings.ToLower(strings.TrimSpace(in.Target)) {
+	case "wasm32":
+		mod, _, _, err := s.compileInputModule(in.Path, in.Source, in.Filename, ir.TargetWasm32)
+		if err != nil {
+			return errorToolResult(err.Error())
+		}
+		art, err := wasm32.EmitArtifact(mod)
+		if err != nil {
+			return errorToolResult(err.Error())
+		}
+		outPath := filepath.Join(outDir, mod.Package+".wasm")
+		if err := os.WriteFile(outPath, art.Bytes, 0o644); err != nil {
+			return errorToolResult(err.Error())
+		}
+		gz, _ := emitjs.GzipBest(art.Bytes)
+		sum := sha256.Sum256(art.Bytes)
+		return jsonTextResult(map[string]any{
+			"target":         "wasm32",
+			"artifact_paths": []string{outPath},
+			"bytes":          len(art.Bytes),
+			"gzip_bytes":     len(gz),
+			"sha256":         hex.EncodeToString(sum[:]),
+			"receipt":        art.Receipt,
+			"compile_ms":     float64(time.Since(t0).Microseconds()) / 1000.0,
+		}, false)
+
+	case "js":
+		mod, _, _, err := s.compileInputModule(in.Path, in.Source, in.Filename, 0)
+		if err != nil {
+			return errorToolResult(err.Error())
+		}
+		minify := true
+		if in.Minify != nil {
+			minify = *in.Minify
+		}
+		bridge := true
+		if in.WasmBridge != nil {
+			bridge = *in.WasmBridge
+		}
+		bundle, err := emitjs.EmitWithReceipt(mod, emitjs.Options{
+			Minify:     minify,
+			WasmBridge: bridge,
+			NavLoader:  in.NavLoader,
+		})
+		if err != nil {
+			return errorToolResult(err.Error())
+		}
+		outPath := filepath.Join(outDir, mod.Package+".mjs")
+		if err := os.WriteFile(outPath, bundle.JS, 0o644); err != nil {
+			return errorToolResult(err.Error())
+		}
+		sum := sha256.Sum256(bundle.JS)
+		return jsonTextResult(map[string]any{
+			"target":         "js",
+			"artifact_paths": []string{outPath},
+			"bytes":          len(bundle.JS),
+			"gzip_bytes":     len(bundle.Gzip),
+			"sha256":         hex.EncodeToString(sum[:]),
+			"capabilities":   bundle.Capabilities,
+			"receipt":        bundle.Receipt,
+			"compile_ms":     float64(time.Since(t0).Microseconds()) / 1000.0,
+		}, false)
+
+	case "gopkg":
+		mod, _, _, err := s.compileInputModule(in.Path, in.Source, in.Filename, ir.TargetGoPkg)
+		if err != nil {
+			return errorToolResult(err.Error())
+		}
+		res, err := gopkg.Emit(mod, outDir, gopkg.Options{
+			FTLCPath:            s.opts.FTLCPath,
+			AllowPureGoFallback: true,
+		})
+		if err != nil {
+			return errorToolResult(err.Error())
+		}
+		return jsonTextResult(map[string]any{
+			"target":           "gopkg",
+			"package":          res.PackageName,
+			"out_dir":          res.OutDir,
+			"artifact_paths":   res.Files,
+			"asm_kernels":      res.AsmKernels,
+			"total_text_bytes": res.TotalTextBytes,
+			"receipt":          res.Receipt,
+			"compile_ms":       float64(time.Since(t0).Microseconds()) / 1000.0,
+		}, false)
+
+	case "c23":
+		mod, _, src, err := s.compileInputModule(in.Path, in.Source, in.Filename, ir.TargetC23)
+		if err != nil {
+			return errorToolResult(err.Error())
+		}
+		cRes, err := c23.Emit(mod, c23.Options{EnableDCE: true})
+		if err != nil {
+			return errorToolResult(err.Error())
+		}
+		cPath := filepath.Join(outDir, mod.Package+".c")
+		if err := os.WriteFile(cPath, []byte(cRes.Source), 0o644); err != nil {
+			return errorToolResult(err.Error())
+		}
+		paths := []string{cPath}
+		resp := map[string]any{
+			"target":         "c23",
+			"artifact_paths": paths,
+			"c_source_bytes": len(cRes.Source),
+			"c_sha256":       cRes.SourceSHA256,
+			"wire_asserts":   cRes.WireAsserts,
+		}
+		if ftlcBin := s.opts.FTLCPath; ftlcBin != "" {
+			br, bErr := c23.Build(context.Background(), mod, c23.BuildOptions{
+				FTLCPath:          ftlcBin,
+				OutputPath:        filepath.Join(outDir, mod.Package),
+				CSourcePath:       cPath,
+				ReceiptPath:       filepath.Join(outDir, mod.Package+".kdreceipt.json"),
+				VerifyAssertFacts: true,
+				SourceBytes:       src,
+			})
+			if bErr == nil {
+				resp["artifact_paths"] = []string{br.BinaryPath, cPath}
+				resp["bytes"] = br.BinarySize
+				resp["receipt"] = br.Receipt
+			} else {
+				resp["ftlc_note"] = bErr.Error()
+			}
+		} else if br, bErr := c23.Build(context.Background(), mod, c23.BuildOptions{
+			OutputPath:        filepath.Join(outDir, mod.Package),
+			CSourcePath:       cPath,
+			ReceiptPath:       filepath.Join(outDir, mod.Package+".kdreceipt.json"),
+			VerifyAssertFacts: true,
+			SourceBytes:       src,
+		}); bErr == nil {
+			resp["artifact_paths"] = []string{br.BinaryPath, cPath}
+			resp["bytes"] = br.BinarySize
+			resp["receipt"] = br.Receipt
+		} else {
+			resp["ftlc_note"] = bErr.Error()
+		}
+		resp["compile_ms"] = float64(time.Since(t0).Microseconds()) / 1000.0
+		return jsonTextResult(resp, false)
+
+	default:
+		return errorToolResult(fmt.Sprintf("unsupported target %q (expected c23, gopkg, wasm32, or js)", in.Target))
+	}
+}
+
+func (s *Server) toolTest(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Path     string `json:"path"`
+		Source   string `json:"source"`
+		Filename string `json:"filename"`
+		Filter   string `json:"filter"`
+		Seed     uint64 `json:"seed"`
+		Trials   int    `json:"trials"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return errorToolResult("invalid arguments: " + err.Error())
+		}
+	}
+	if in.Filename == "" {
+		in.Filename = "main.kd"
+	}
+	mod, _, _, err := s.compileInputModule(in.Path, in.Source, in.Filename, 0)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	rep, err := verify.VerifyModule(mod, verify.Options{
+		Seed:         in.Seed,
+		Trials:       in.Trials,
+		Filter:       in.Filter,
+		IncludeTests: true,
+	})
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	return jsonTextResult(map[string]any{
+		"ok":      rep.Failed == 0,
+		"package": rep.Package,
+		"passed":  rep.Passed,
+		"failed":  rep.Failed,
+		"summary": rep.Format(),
+		"reports": rep.Reports,
+	}, rep.Failed > 0)
+}
+
+func (s *Server) toolExplain(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Path     string `json:"path"`
+		Source   string `json:"source"`
+		Filename string `json:"filename"`
+		Line     int    `json:"line"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return errorToolResult("invalid arguments: " + err.Error())
+		}
+	}
+	if in.Filename == "" {
+		in.Filename = "main.kd"
+	}
+	filename, src, err := s.readInput(in.Path, in.Source, in.Filename)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	text, err := frontend.Explain(filename, src, in.Line)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	resp := map[string]any{
+		"filename": filename,
+		"explain":  text,
+	}
+	if mod, _, cerr := frontend.Compile(filename, src); cerr == nil && mod != nil {
+		var structs []map[string]any
+		for _, sd := range mod.Structs {
+			structs = append(structs, map[string]any{
+				"name":  sd.Name,
+				"size":  sd.Size,
+				"align": sd.Align,
+				"repr":  sd.Repr,
+			})
+		}
+		var funcs []map[string]any
+		for _, fn := range mod.Funcs {
+			var uses []string
+			for _, u := range fn.Uses {
+				uses = append(uses, u.String())
+			}
+			funcs = append(funcs, map[string]any{
+				"name": fn.Name,
+				"uses": uses,
+				"pure": fn.IsPure(),
+			})
+		}
+		resp["package"] = mod.Package
+		resp["structs"] = structs
+		resp["functions"] = funcs
+	}
+	return jsonTextResult(resp, false)
+}
+
+func (s *Server) toolAcidInspect(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Path     string `json:"path"`
+		Source   string `json:"source"`
+		Filename string `json:"filename"`
+		Line     int    `json:"line"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return errorToolResult("invalid arguments: " + err.Error())
+	}
+	if in.Line <= 0 {
+		return errorToolResult("line must be >= 1")
+	}
+	if in.Filename == "" {
+		in.Filename = "main.kd"
+	}
+	var (
+		idx  *check.WorkspaceIndex
+		res  *check.CheckResult
+		file string
+		err  error
+	)
+	if in.Source != "" {
+		lang, lerr := grammar.Language()
+		if lerr != nil {
+			return errorToolResult(lerr.Error())
+		}
+		layer := overlay.New()
+		file = in.Filename
+		if in.Path != "" {
+			file = in.Path
+		}
+		if err := layer.Put(file, overlay.Document{Language: lang, Source: []byte(in.Source)}); err != nil {
+			return errorToolResult(err.Error())
+		}
+		idx, res, err = check.BuildWorkspaceIndex(lang, layer)
+	} else if in.Path != "" {
+		full := s.resolvePath(in.Path)
+		file = full
+		idx, res, err = check.CheckPath(full)
+	} else {
+		return errorToolResult("either path or source must be provided")
+	}
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	info, err := idx.InspectAt(file, in.Line, res)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	return jsonTextResult(info, false)
+}
+
+func (s *Server) toolVerify(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Path         string `json:"path"`
+		Source       string `json:"source"`
+		Filename     string `json:"filename"`
+		IncludeTests bool   `json:"include_tests"`
+		Filter       string `json:"filter"`
+		Seed         uint64 `json:"seed"`
+		Trials       int    `json:"trials"`
+		ReplayToken  string `json:"replay_token"`
+		EmitTLADir   string `json:"emit_tla_dir"`
+		EmitLeanDir  string `json:"emit_lean_dir"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return errorToolResult("invalid arguments: " + err.Error())
+		}
+	}
+	if in.Filename == "" {
+		in.Filename = "main.kd"
+	}
+	mod, _, _, err := s.compileInputModule(in.Path, in.Source, in.Filename, 0)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	opts := verify.Options{
+		Seed:         in.Seed,
+		Trials:       in.Trials,
+		Filter:       in.Filter,
+		ReplayToken:  in.ReplayToken,
+		IncludeTests: in.IncludeTests,
+		EmitTLADir:   s.resolvePath(in.EmitTLADir),
+		EmitLeanDir:  s.resolvePath(in.EmitLeanDir),
+	}
+	rep, err := verify.VerifyModule(mod, opts)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	return jsonTextResult(map[string]any{
+		"ok":        rep.Failed == 0,
+		"package":   rep.Package,
+		"passed":    rep.Passed,
+		"failed":    rep.Failed,
+		"tla_files": rep.TLAFiles,
+		"lean_file": rep.LeanFile,
+		"ledger":    rep.Ledger,
+		"summary":   rep.Format(),
+	}, rep.Failed > 0)
+}
+
+func (s *Server) toolFmt(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Path      string `json:"path"`
+		Source    string `json:"source"`
+		CheckOnly bool   `json:"check_only"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return errorToolResult("invalid arguments: " + err.Error())
+		}
+	}
+	_, src, err := s.readInput(in.Path, in.Source, "main.kd")
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	formatted, err := frontend.Format(src)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	changed := string(formatted) != string(src)
+	return jsonTextResult(map[string]any{
+		"ok":        !in.CheckOnly || !changed,
+		"changed":   changed,
+		"formatted": string(formatted),
+	}, false)
+}
+
+func (s *Server) toolArbVerify(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Path        string `json:"path"`
+		Source      string `json:"source"`
+		Filename    string `json:"filename"`
+		EmitTLADir  string `json:"emit_tla_dir"`
+		EmitLeanDir string `json:"emit_lean_dir"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return errorToolResult("invalid arguments: " + err.Error())
+		}
+	}
+	if in.Filename == "" {
+		in.Filename = "policy.arb"
+	}
+	filename, src, err := s.readInput(in.Path, in.Source, in.Filename)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	pol, diags, err := arbiter.Parse(filename, src)
+	if err != nil {
+		return jsonTextResult(map[string]any{
+			"ok":          false,
+			"error":       err.Error(),
+			"diagnostics": diags,
+		}, true)
+	}
+	proof, err := arbiter.VerifyPolicy(pol, arbiter.VerifyOptions{
+		EmitTLADir:  s.resolvePath(in.EmitTLADir),
+		EmitLeanDir: s.resolvePath(in.EmitLeanDir),
+	})
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	return jsonTextResult(map[string]any{
+		"ok":    proof.OK(),
+		"proof": proof,
+	}, false)
+}
+
+func (s *Server) toolArbCompile(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Path          string `json:"path"`
+		Source        string `json:"source"`
+		Filename      string `json:"filename"`
+		OutDir        string `json:"out_dir"`
+		SkipC23Binary bool   `json:"skip_c23_binary"`
+		PureGoOnly    bool   `json:"pure_go_only"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return errorToolResult("invalid arguments: " + err.Error())
+		}
+	}
+	if in.Filename == "" {
+		in.Filename = "policy.arb"
+	}
+	filename, src, err := s.readInput(in.Path, in.Source, in.Filename)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	pol, diags, err := arbiter.Parse(filename, src)
+	if err != nil {
+		return jsonTextResult(map[string]any{
+			"ok":          false,
+			"error":       err.Error(),
+			"diagnostics": diags,
+		}, true)
+	}
+	outDir := in.OutDir
+	if outDir != "" {
+		outDir = s.resolvePath(outDir)
+	}
+	bundle, err := arbiter.CompileAll(context.Background(), pol, arbiter.CompileOptions{
+		OutDir:        outDir,
+		FTLCPath:      s.opts.FTLCPath,
+		SkipC23Binary: in.SkipC23Binary,
+		PureGoOnly:    in.PureGoOnly,
+	})
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	return jsonTextResult(map[string]any{
+		"ok":             true,
+		"policy":         pol.Name,
+		"c23_sha256":     bundle.C23SHA256,
+		"c23_zero_alloc": bundle.C23ZeroAlloc,
+		"c23_bin_bytes":  bundle.C23BinBytes,
+		"wasm_raw_bytes": bundle.WasmRawBytes,
+		"wasm_gz_bytes":  bundle.WasmGzBytes,
+		"gopkg_result":   bundle.GoPkgResult,
+	}, false)
+}
+
+func (s *Server) toolPortLegacy(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Language string `json:"language"`
+		Path     string `json:"path"`
+		Source   string `json:"source"`
+		Filename string `json:"filename"`
+		Verify   bool   `json:"verify"`
+		NumCases int    `json:"num_cases"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return errorToolResult("invalid arguments: " + err.Error())
+	}
+	lang, ok := legacy.ParseLanguage(in.Language)
+	if !ok {
+		return errorToolResult(fmt.Sprintf("unsupported language %q (expected cobol or fortran)", in.Language))
+	}
+	defaultExt := "legacy.cob"
+	if lang == legacy.LanguageFortran {
+		defaultExt = "legacy.f90"
+	}
+	if in.Filename == "" {
+		in.Filename = defaultExt
+	}
+	filename, src, err := s.readInput(in.Path, in.Source, in.Filename)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	res, err := legacy.PortSource(lang, filename, src, legacy.PortOptions{
+		FTLCPath: s.opts.FTLCPath,
+	})
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	out := map[string]any{
+		"language":    res.Language,
+		"unit_name":   res.UnitName,
+		"kuda_source": res.KudaSource,
+		"c23_source":  res.C23Source,
+		"receipt":     res.Receipt,
+	}
+	if in.Verify {
+		vSum, vErr := legacy.VerifyPort(res, legacy.VerifyOptions{
+			NumCases: in.NumCases,
+			FTLCPath: s.opts.FTLCPath,
+		})
+		if vErr != nil {
+			out["verify_error"] = vErr.Error()
+		} else {
+			out["verify_summary"] = vSum
+		}
+	}
+	return jsonTextResult(out, false)
+}
+
+func (s *Server) toolExplainError(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil || strings.TrimSpace(in.Code) == "" {
+		return errorToolResult("expected non-empty diagnostic code (e.g. KD3003)")
+	}
+	code := strings.ToUpper(strings.TrimSpace(in.Code))
+	if s.opts.DiagLookupFunc != nil {
+		if doc, ok := s.opts.DiagLookupFunc(code); ok {
+			return jsonTextResult(doc, false)
+		}
+		return errorToolResult("unknown diagnostic code: " + code)
+	}
+	if doc, ok := fallbackDiagDoc(code); ok {
+		return jsonTextResult(doc, false)
+	}
+	return errorToolResult("unknown diagnostic code: " + code)
+}
+
+func (s *Server) toolDoctor(_ json.RawMessage) ToolCallResult {
+	if s.opts.DoctorFunc != nil {
+		res, err := s.opts.DoctorFunc()
+		if err != nil {
+			return errorToolResult(err.Error())
+		}
+		return jsonTextResult(res, false)
+	}
+	tools := []string{"go", "ftlc", "node", "naga", "glslangValidator", "spirv-val"}
+	found := make(map[string]string, len(tools))
+	for _, t := range tools {
+		if t == "ftlc" && s.opts.FTLCPath != "" {
+			if _, err := os.Stat(s.opts.FTLCPath); err == nil {
+				found[t] = s.opts.FTLCPath
+				continue
+			}
+		}
+		if p, err := exec.LookPath(t); err == nil {
+			found[t] = p
+		} else {
+			found[t] = ""
+		}
+	}
+	return jsonTextResult(map[string]any{
+		"server":        s.opts.Name,
+		"version":       s.opts.Version,
+		"protocol":      ProtocolVersion,
+		"workspace_dir": s.opts.WorkspaceDir,
+		"tools":         found,
+	}, false)
+}
+
+func fallbackDiagDoc(code string) (map[string]string, bool) {
+	switch {
+	case strings.HasPrefix(code, "KD1"):
+		return map[string]string{"code": code, "category": "syntax", "summary": "CST syntax error detected by grammar/kuda.bin.", "remediation": "Check delimiters, semicolons, and Type.{ ... } struct literal syntax."}, true
+	case strings.HasPrefix(code, "KD22"):
+		return map[string]string{"code": code, "category": "wire-layout", "summary": "@wire / @repr(c) exact size or alignment mismatch.", "remediation": "Adjust field widths, padding, or @wire(size=N, align=M) contract."}, true
+	case strings.HasPrefix(code, "KD23"):
+		return map[string]string{"code": code, "category": "exhaustiveness", "summary": "Non-exhaustive enum match expression.", "remediation": "Handle all enum variants or add a wildcard _ arm."}, true
+	case strings.HasPrefix(code, "KD2"):
+		return map[string]string{"code": code, "category": "type-check", "summary": "Type, unit, generic, or symbol resolution error.", "remediation": "Check parameter/return types, physical units, and imported modules."}, true
+	case strings.HasPrefix(code, "KD3"):
+		return map[string]string{"code": code, "category": "memory-safety", "summary": "3-rule zero-GC memory safety violation (borrow, arena escape, linear Fid leak/move, or &mut alias).", "remediation": "Ensure linear Fids are consumed exactly once and arena slices do not escape their block."}, true
+	case strings.HasPrefix(code, "KD4"):
+		return map[string]string{"code": code, "category": "capabilities", "summary": "Plan 9 namespace capability violation: callee requires a capability not subsumed by caller uses.", "remediation": "Declare a subsuming `uses /path:mode` row on the enclosing pub fn or narrow the callee."}, true
+	case strings.HasPrefix(code, "KD5"):
+		return map[string]string{"code": code, "category": "packages", "summary": "Package manifest, import resolution, or dependency cycle error.", "remediation": "Check kuda.toml dependencies and break circular imports."}, true
+	default:
+		return nil, false
+	}
+}

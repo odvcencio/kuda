@@ -1,0 +1,210 @@
+# Tooling, Agent Protocol & Enterprise Supply-Chain — Kuda (`δ&`)
+
+This document is the reference for Kuda's IDE integration (`lsp/`, `editors/`), agent-native Model Context Protocol server (`mcp/`), cryptographic supply-chain attestation and artifact hardening (`attest/`), machine-readable diagnostics (`frontend/diag_catalog.go`), and crash-resistance fuzzing (`frontend/`, `pkg/`, `dsl/arbiter/`).
+
+All four subsystems preserve Kuda's core engineering rules: zero external runtime dependencies (`CGO_ENABLED=0` clean, zero `node_modules`, zero root `gotreesitter/grammars` catalog imports), deterministic outputs, and strict Plan 9 capability visibility.
+
+---
+
+## 1. LSP 3.17 Server (`lsp/`) & Editor Packages (`editors/`)
+
+Launch the Language Server Protocol 3.17 server over `Content-Length`-framed stdio:
+
+```sh
+kuda lsp
+```
+
+`lsp/` is driven directly by the embedded `21,119 B` `GLR=0` `grammar/kuda.bin` blob, `gotreesitter/overlay` incremental trees, `check.BuildWorkspaceIndex`, `grammar/highlights.scm`, and a lazily initialized embedded `stdlib` catalog (`std::{core,decimal,plan9,scene3d,sci,web,wire}`).
+
+### 1.1 Advertised Capabilities (`initialize`)
+
+| Capability | Behavior |
+|---|---|
+| `textDocumentSync` | Incremental UTF-16 edits (`change: 2`) over live overlay documents |
+| `publishDiagnostics` | Live `KDxxxx` diagnostics carrying `codeDescription.href` pointing to `https://github.com/odvcencio/kuda/blob/main/docs/SPEC.md#<KDcode>` |
+| `hoverProvider` | Markdown hover showing declaration signature, `@wire(size, align)` byte layout, Plan 9 `uses` rows, `@derive(...)` synthesized helpers, and doc comments (local, workspace, and `std::*`) |
+| `completionProvider` | Trigger chars `.`, `:`, `@`, `/` — context-aware suggestions for keywords, `std::*` modules and exports, locals/params, struct fields after `.`, enum variants after `::`, `@attributes` (`@wire`, `@derive`, `@target`, `@grad`, `@assert_fact`, `@island`), and Plan 9 capability paths (`/fs`, `/net`, `/gpu`, `/dom`, `/nav`, `/clock`, `/rand`, `/env`) |
+| `definitionProvider` | Go-to-definition across open overlays, indexed workspace files, and embedded `std::*` modules |
+| `referencesProvider` | Workspace-wide symbol references respecting local lexical scope |
+| `renameProvider` (`prepareProvider: true`) | Atomic `WorkspaceEdit` rename across open overlays and indexed workspace files; rejects keywords and immutable embedded `stdlib` symbols |
+| `documentSymbolProvider` | Hierarchical file declarations |
+| `workspaceSymbolProvider` | Fuzzy query across workspace declarations and embedded `stdlib` |
+| `documentFormattingProvider` | Canonical zero-config formatting via `frontend.Format` |
+| `codeActionProvider` | Preferred `quickfix` edits (e.g., adding missing Plan 9 `uses /path:mode` on `KD4xxx`, missing imports on `KD2005`, stdlib imports on `KD2002`) plus `source.formatDocument` |
+| `signatureHelpProvider` | Trigger chars `(`, `,` — function parameter list and active parameter index |
+| `inlayHintProvider` | Inferred local variable types, `@wire` byte sizes, and `uses` capability summaries |
+| `semanticTokensProvider` | Full LSP 3.17 5-int delta-encoded tokens (18 token types, 5 modifiers) driven by `grammar/highlights.scm` |
+| `experimental` | `{ acidInspect: true, highlights: true }` — exposes custom Plan 9 `acid/inspect` endpoint (`< 50 µs` enclosing declaration, capability, and blast-radius report) |
+
+### 1.2 Ready-to-Install Editor Configurations (`editors/`)
+
+Zero `node_modules` and zero compiled binaries are vendored under `editors/`:
+
+- **VS Code (`editors/vscode/`)**: `package.json` (language `kuda` for `.kd`), `language-configuration.json`, `syntaxes/kuda.tmLanguage.json`, and `README.md`. All JSON files are validated with Go's `encoding/json` in `TestVSCodeEditorJSONFilesValid`.
+- **Neovim (`editors/neovim/kuda.lua`)**: `vim.filetype.add` for `.kd` and `kuda.toml`, native Neovim 0.11 `vim.lsp.config("kuda", ...)` / `vim.lsp.enable("kuda")` with Neovim 0.10 `nvim-lspconfig` fallback, plus the `:KudaAcid` user command calling `acid/inspect`.
+- **Zed (`editors/zed/`)**: `extension.toml` and `languages/kuda/config.toml` wiring `kuda lsp` for `Kuda` files.
+
+Verification (`lsp/enterprise_lsp_test.go`): `GOWORK=off CGO_ENABLED=0 go vet ./lsp` PASS; `GOWORK=off go test -race -v -count=1 ./lsp` **5/5 PASS** (`1.326s`), covering every advertised LSP 3.17 capability end-to-end over `Content-Length` stdio framing including UTF-16 emoji/non-ASCII positions, cross-file references + rename, quick-fix application, semantic tokens, inlay hints, signature help, formatting, and `workspace/symbol`.
+
+---
+
+## 2. Agent-Native MCP Server (`mcp/`, Protocol `2025-03-26`)
+
+Launch Kuda's zero-dependency Model Context Protocol server over stdio:
+
+```sh
+kuda mcp [--workspace <dir>]
+```
+
+`mcp.NewServer(opts)` speaks JSON-RPC 2.0 (`protocolVersion: "2025-03-26"`), auto-detecting **both** newline-delimited MCP stdio framing **and** `Content-Length:` header framing per message and replying in the matching framing. Calls are concurrency-safe and recover panics into JSON-RPC `-32603` errors. Supported lifecycle methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, and `prompts/get`.
+
+### 2.1 Go Embedding Surface
+
+- `mcp.ProtocolVersion` (`"2025-03-26"`)
+- `mcp.Options{Name, Version, WorkspaceDir, FTLCPath, DoctorFunc, DiagLookupFunc, AllDiagsFunc}`
+- `mcp.NewServer(opts Options) *Server`
+- `(*Server).ServeStdio(in io.Reader, out io.Writer) error`
+- `(*Server).HandleMessage(raw []byte) ([]byte, bool)`
+- `(*Server).Tools() []ToolDef`
+
+Optional `DoctorFunc`, `DiagLookupFunc`, and `AllDiagsFunc` hooks let `cmd/kuda` inject live `kuda doctor` probes and the full `frontend.LookupDiag` / `frontend.AllDiagDocs` catalog with zero package coupling.
+
+### 2.2 12 Tools
+
+| Tool | Purpose |
+|---|---|
+| `kuda_check` | Check a `.kd` file, `kuda.toml` directory, or inline `source`; returns structured `KDxxxx` diagnostics and spans |
+| `kuda_build` | Compile a `.kd` file or `kuda.toml` project to `c23`, `gopkg`, `wasm32`, or `js`; returns artifact paths, sizes, SHA-256 digests, and `.kdreceipt.json` zero-alloc summary |
+| `kuda_test` | Execute Kuda `test_*` functions via `frontend` + target emitter |
+| `kuda_explain` | Expand `@wire` byte layouts, `@derive` helpers, monomorphized generics, and Plan 9 `uses` rows |
+| `kuda_acid_inspect` | Sub-millisecond `/acid` symbol, type, capability, and caller/callee inspection via `overlay` + `check.BuildWorkspaceIndex` |
+| `kuda_verify` | Run `verify/` property-based testing, `memfs::faulty`/`simclock`, TLA+ liveness, and Lean 4 export |
+| `kuda_fmt` | Canonical formatting via `frontend.Format` (`check_only` or formatted text) |
+| `kuda_arb_verify` | Verify Arbiter `.arb` policies (TLA+ quiescence + Lean 4 contradiction-freedom) |
+| `kuda_arb_compile` | Compile `.arb` policies to native C23, GoPkg, or freestanding WASM32 |
+| `kuda_port_legacy` | Port COBOL or Fortran source via `legacy/` returning `.kd`, optional differential oracle summary, and Lean 4 `.port-receipt.json` |
+| `kuda_explain_error` | Look up structured remediation and valid/invalid examples for a `KDxxxx` diagnostic |
+| `kuda_doctor` | Probe local toolchain availability (`ftlc`, `go`, `cells`, GPU tools, `node`, embedded `stdlib`) |
+
+### 2.3 9 Resources & 3 Prompts
+
+- **Resources (`resources/list`, `resources/read`)**:
+  - `kuda://stdlib/core`, `kuda://stdlib/decimal`, `kuda://stdlib/plan9`, `kuda://stdlib/scene3d`, `kuda://stdlib/sci`, `kuda://stdlib/web`, `kuda://stdlib/wire` (served live from embedded `stdlib.Source`)
+  - `kuda://diagnostics` (machine-readable `KDxxxx` JSON catalog)
+  - `kuda://spec` (`docs/SPEC.md` when inside the workspace, or embedded summary)
+- **Prompts (`prompts/list`, `prompts/get`)**:
+  - `port-cobol-to-kuda` (`path`, optional `rounding`)
+  - `write-verified-cell` (`purpose`, optional `capabilities`)
+  - `audit-capabilities` (`target`)
+
+Verification (`mcp/mcp_test.go`): `GOWORK=off CGO_ENABLED=0 go vet ./mcp` PASS; `GOWORK=off go test -race -v -count=1 ./mcp` **2/2 PASS** (`2.017s`), exercising both framings, all 12 tools live, resources, prompts, `-32601`/`-32700` errors, and 8-way concurrency under `-race`.
+
+---
+
+## 3. Supply-Chain Attestation, Reproducibility & Artifact Auditing (`attest/`)
+
+`attest/` uses only the Go standard library in production code and emits deterministic, timestamp-free supply-chain artifacts:
+
+```sh
+kuda build --attest --target=<c23|gopkg|wasm32|js> [-o out] <path>
+kuda verify-receipt <artifact> <file.slsa.json> [--sbom <file.cdx.json>] [--json]
+```
+
+### 3.1 SLSA v1.0 / in-toto Provenance (`attest/slsa.go`)
+
+`GenerateProvenance(req BuildEvidence) (*Statement, []byte, error)` emits canonical sorted JSON with:
+
+- `_type`: `https://in-toto.io/Statement/v1`
+- `predicateType`: `https://slsa.dev/provenance/v1`
+- `subject`: emitted artifact name and exact `sha256` digest
+- `predicate.buildDefinition.buildType`: `https://github.com/odvcencio/kuda/build/v1`
+- `predicate.runDetails.builder.id`: `https://github.com/odvcencio/kuda/builder/v1` (default)
+- Sorted `resolvedDependencies`: every `.kd` source file SHA-256, `kuda.toml` SHA-256, embedded `stdlib` module digests, target, and compiler version
+- Kuda extension block: declared Plan 9 `uses` capability closure, `@wire` contract count, and `ftlc --facts` summary (`zero_alloc`, `simd_loops`, `syscall_free`)
+
+`VerifyProvenance(artifactBytes, slsaJSON []byte) (*VerifyResult, error)` performs strict offline JSON decoding (rejecting trailing garbage), validates statement and predicate types, and verifies exact artifact SHA-256 equality in constant time (rejecting 1-byte tampers cleanly).
+
+### 3.2 CycloneDX 1.5 Minimal SBOM (`attest/sbom.go`)
+
+`GenerateSBOM(req BuildEvidence) (*CycloneDXBOM, []byte, error)` emits deterministic CycloneDX `1.5` JSON (`bomFormat: "CycloneDX"`) with an RFC 4122 v5 hash-derived `urn:uuid:` serial number covering the main artifact, `.kd` source units, `kuda.toml`, imported `std::*` modules, local dependencies, and target runtime (`zero-dep static C23`, `CGO_ENABLED=0 GoPkg`, `freestanding wasm32`, or `strict ESM js`) with SHA-256 digests. `ValidateSBOM(sbomJSON)` checks structural validity offline.
+
+### 3.3 Emitted Artifact Hardening Auditor (`attest/audit.go`)
+
+| Function | Enforced Invariants |
+|---|---|
+| `AuditELF(elfBytes)` | Parses real `debug/elf` headers: `ELFCLASS64`, valid machine (`EM_X86_64`/`EM_AARCH64`), zero `DT_NEEDED` dynamic libraries on static builds, zero unexpected `PT_INTERP`, non-executable `PT_GNU_STACK` (W^X clean) |
+| `AuditWASM(wasmBytes, allowedImports)` | Full binary section walker: `\x00asm\x01\x00\x00\x00` magic, exact section bounds (no truncation or trailing bytes), imports strictly within `allowedImports` (empty for freestanding), bounded linear memory |
+| `AuditJS(jsSrc)` | Verifies zero `eval(`, zero `new Function`, zero `innerHTML =`, zero `document.write`, zero `window.` or `globalThis.` mutations (CSP-safe strict ESM) |
+| `AuditGoPkg(files)` | Parses generated `.go` files via `go/parser`, forbids `import "C"` (`CGO_ENABLED=0`), checks `NOSPLIT` and `VZEROUPPER` (`c5 f8 77` before `c3`) on `.s` kernels, and audits exported GoDoc comments (`gopkg-godoc` warning when incomplete) |
+
+### 3.4 Byte-for-Byte Reproducibility & Real-Artifact Results
+
+Verified in `attest/attest_test.go` (`GOWORK=off go test -race -v -count=1 ./attest`, **5/5 PASS** in `1.458s`) by compiling identical inputs inside two distinct `t.TempDir()` directories:
+
+| Target / Artifact | Size | Identical SHA-256 Across Separate Temp Dirs | Hardening Audit |
+|---|---:|---|---|
+| `c23` `hello_cell` | `1,280 B` | `bfd95b19bd86f0f682382133fbc7d12eb59266baa60dddecbc90a6a9d9907d18` | `OK=true` (`ELF64`, `EM_X86_64`, `0` `DT_NEEDED`, no `PT_INTERP`, `PT_GNU_STACK=RW`) |
+| `c23` `workspace_demo` | `2,176 B` | `01b85f7a91ee135ce5d21fc1a77941faced7ecb98ce9fb3569f2f8744222f3cf` | Reproducible static ELF |
+| `gopkg` `gopkg_kernel` (8 emitted files) | `51,027 B` total | Exact match across `_amd64.go`, `_amd64.s`, `_generic.go`, `_mir_purego.go`, `_parity_test.go`, `_race_test.go`, `_types.go`, and `gopkgkernel.kdreceipt.json` (`6,160 B`, `5b563518b289da70d482ac1eabecf4fa7f6afe173975af658480e410b20a330b`) | `OK=true` (`0` `import "C"`, `exported_funcs=18`, `godoc_complete=true`, `missing_godoc_count=0`, `warnings=0`, `8` `NOSPLIT` kernels, `2` `YMM` kernels, `VZEROUPPER` OK) |
+| `wasm32` `gosx_island` | `1,089 B` | `a8187af56b991707a216660f2d98fe543a3a222bfb2e2641793cfd1f300d9b8b` | Fails empty allowlist (`p9.open`, `p9.write`, `p9.clunk`); `OK=true` with exact allowlist (`memory=2..64` pages); pure `97 B` WASM passes `nil` allowlist |
+| `js` (ESM) `gosx_island` | `231 B` | `e97f0352b2c964fcf85f81a11fa72f45b07fe4bac34f4937a4af89b9852ffd35` | `OK=true` (`0` `globalThis` reads, `0` unsafe DOM/eval sinks) |
+| `js` (wasm-bridge) `gosx_island` | `10,876 B` | `beb2abc311accbb2b82b9a653c9e57b7570abf3c15f0a14862fc1c15c9cec579` | `OK=true` (`3` read-only host probes, `0` mutations) |
+
+Sample attestation outputs: `SLSA=3,528 B`, `CycloneDX=4,369 B` (`7` dependencies), deterministic across reversed input slice ordering; 1-byte artifact tamper, malformed JSON, trailing JSON, wrong `predicateType`, and invalid SBOMs are all rejected.
+
+---
+
+## 4. Machine-Readable Diagnostic Catalog (`frontend/diag_catalog.go`)
+
+Every compiler error code links directly to structured documentation, bad/good `.kd` examples, and concrete remediation steps:
+
+```sh
+kuda explain-error KD3001
+kuda explain-error --all [--json]
+```
+
+Exported API in `package frontend`:
+
+- `type DiagDoc struct { Code, Category, Severity, Title, Summary, BadExample, GoodExample, Remediation string }`
+- `LookupDiag(code string) (DiagDoc, bool)` (case-insensitive, trims whitespace)
+- `AllDiagDocs() []DiagDoc` (deterministically sorted by `Code`)
+- `FormatDiagMarkdown(d DiagDoc) string`
+
+`frontend/diag_catalog_test.go` enforces two permanent invariants:
+
+1. **100% emitted-code coverage**: Dynamically scans `frontend/`, `pkg/`, `check/`, and `emit/` non-test `.go` files for `"KD[0-9]{4}"` literals and asserts every code is documented (**`37 / 37`** covered: `KD1000..KD1003`, `KD2001..KD2006`, `KD2010`, `KD2015`, `KD2020`, `KD2030`, `KD2040`, `KD2101`, `KD2201..KD2203`, `KD2301..KD2302`, `KD2501..KD2504`, `KD3001..KD3005`, `KD4200..KD4202`, `KD5001..KD5003`, `KD9000`).
+2. **CST-valid remediations**: Every `GoodExample` snippet parses cleanly with `0` CST errors and `0` missing tokens under `grammar/kuda.bin` (**`37 / 37`** PASS).
+
+---
+
+## 5. Crash-Resistance Go Fuzz Suite
+
+Native Go fuzz targets guard every untrusted parsing boundary against panics and crashes:
+
+| Target | File | Exercised Pipeline | 3s Smoke Execs | Throughput | Corpus | Crashes |
+|---|---|---|---:|---:|---:|---:|
+| `FuzzParseCheckLowerFormat` | `frontend/fuzz_test.go` | `ParseFile`, `Check`, `Lower`, `Format`, `Explain` | `2,659` | `886/sec` | `15` | `0` |
+| `FuzzParseManifest` | `pkg/fuzz_test.go` | `ParseManifest` (`kuda.toml`) | `309,377` | `103,094/sec` | `133` | `0` |
+| `FuzzParseAndLowerArbiter` | `dsl/arbiter/fuzz_test.go` | `Parse` + `Lower` (`.arb`) | `161,519` | `53,830/sec` | `149` | `0` |
+| **Total** | | | **`473,555`** | | `297` | **`0`** |
+
+Run the fuzz smoke suite locally via:
+
+```sh
+GOWORK=off go test ./frontend -run='^$' -fuzz=FuzzParseCheckLowerFormat -fuzztime=3s
+GOWORK=off go test ./pkg -run='^$' -fuzz=FuzzParseManifest -fuzztime=3s
+GOWORK=off go test ./dsl/arbiter -run='^$' -fuzz=FuzzParseAndLowerArbiter -fuzztime=3s
+```
+
+All three packages pass `GOWORK=off CGO_ENABLED=0 go vet` and `GOWORK=off go test -race -count=1` (`frontend` `1.324s`, `pkg` `1.088s`, `dsl/arbiter` `3.465s`).
+
+---
+
+## 6. Governance & Repository Hygiene
+
+Root repository standards complement the automated toolchain:
+
+- `SECURITY.md` — private disclosure policy, Plan 9 capability threat model, Tier-1 vs Tier-2 cell isolation boundary, `ftlc --facts` invariants, SLSA/SBOM and Stage-2 == Stage-3 verification, and zero-CGo/zero-npm supply-chain stance.
+- `CONTRIBUTING.md` — Go toolchain setup, `kuda doctor`, repository hygiene invariants (`KDxxxx`/`kd_` naming, zero root `gotreesitter/grammars` imports, zero host-specific paths), required vet/`-race`/fuzz gates, and PR checklist.
+- `CHANGELOG.md` — Keep-a-Changelog `v0.1.0` summary.
+- `Makefile` — `GOWORK := off` targets (`build`, `install`, `vet`, `test`, `test-race`, `doctor`, `bootstrap`, `fuzz-smoke`, `cell-run`, `clean`).

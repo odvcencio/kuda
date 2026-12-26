@@ -1,0 +1,104 @@
+package mcp
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/odvcencio/kuda/stdlib"
+)
+
+func (s *Server) listResources() []ResourceDef {
+	mods := stdlib.Modules()
+	out := make([]ResourceDef, 0, len(mods)+2)
+	for _, m := range mods {
+		name := strings.TrimPrefix(m, "std::")
+		out = append(out, ResourceDef{
+			URI:         "kuda://stdlib/" + name,
+			Name:        m,
+			Description: fmt.Sprintf("Embedded Kuda standard library module %s", m),
+			MimeType:    "text/x-kuda",
+		})
+	}
+	out = append(out,
+		ResourceDef{
+			URI:         "kuda://diagnostics",
+			Name:        "Kuda Diagnostic Catalog",
+			Description: "Machine-readable catalog of KDxxxx compiler diagnostics and remediations.",
+			MimeType:    "application/json",
+		},
+		ResourceDef{
+			URI:         "kuda://spec",
+			Name:        "Kuda Language Specification",
+			Description: "Kuda (δ&) architecture, Plan 9 capabilities, 3-rule memory safety, and verification spec.",
+			MimeType:    "text/markdown",
+		},
+	)
+	return out
+}
+
+func (s *Server) readResource(uri string) (ResourceContent, error) {
+	switch {
+	case strings.HasPrefix(uri, "kuda://stdlib/"):
+		name := strings.TrimPrefix(uri, "kuda://stdlib/")
+		src, ok := stdlib.Source(name)
+		if !ok {
+			src, ok = stdlib.Source("std::" + name)
+		}
+		if !ok {
+			return ResourceContent{}, fmt.Errorf("unknown stdlib resource %q", uri)
+		}
+		return ResourceContent{
+			URI:      uri,
+			MimeType: "text/x-kuda",
+			Text:     string(src),
+		}, nil
+
+	case uri == "kuda://diagnostics":
+		var payload any
+		if s.opts.AllDiagsFunc != nil {
+			payload = s.opts.AllDiagsFunc()
+		} else {
+			payload = []map[string]string{
+				{"prefix": "KD1xxx", "category": "syntax", "summary": "GLR=0 grammar syntax errors."},
+				{"prefix": "KD2xxx", "category": "types-wire", "summary": "Type, physical unit, @wire layout, and exhaustive match errors."},
+				{"prefix": "KD3xxx", "category": "memory", "summary": "3-rule zero-GC memory safety: borrow, arena escape, linear Fid, &mut aliasing."},
+				{"prefix": "KD4xxx", "category": "capabilities", "summary": "Plan 9 uses /path:mode capability subsumption violations."},
+				{"prefix": "KD5xxx", "category": "packages", "summary": "kuda.toml manifest, imports, and dependency cycle errors."},
+			}
+		}
+		b, err := json.MarshalIndent(payload, "", "  ")
+		if err != nil {
+			return ResourceContent{}, err
+		}
+		return ResourceContent{
+			URI:      uri,
+			MimeType: "application/json",
+			Text:     string(b),
+		}, nil
+
+	case uri == "kuda://spec":
+		specPath := filepath.Join(s.opts.WorkspaceDir, "docs", "SPEC.md")
+		if b, err := os.ReadFile(specPath); err == nil {
+			return ResourceContent{
+				URI:      uri,
+				MimeType: "text/markdown",
+				Text:     string(b),
+			}, nil
+		}
+		return ResourceContent{
+			URI:      uri,
+			MimeType: "text/markdown",
+			Text: "# Kuda (δ&) Language Specification Summary\n\n" +
+				"- **Plan 9 Capability Core**: `uses /path:mode` (`none < stat < ro, wo < rw < ctl`), `rfork`/`bind`/`mount`, linear `Fid` handles.\n" +
+				"- **3-Rule Zero-GC Memory**: non-escaping borrows, lexical bump `arena`, linear single-use `Fid` + no `&mut` aliasing.\n" +
+				"- **Targets**: `c23` (`ftlc -O3 --facts`), `gopkg` (`CGO_ENABLED=0` Plan 9 `.s` AVX2 + `-race` twin), `wasm32` (`+ simd128`), `js` (Micro-ES2022 + `/nav`, `/dom`, `/gpu` bridge).\n" +
+				"- **Verification**: `verify` PBT + `memfs::faulty`/`simclock` + TLA+ BFS/Tarjan-SCC + Lean 4 theorem export.\n",
+		}, nil
+
+	default:
+		return ResourceContent{}, fmt.Errorf("resource not found: %q", uri)
+	}
+}

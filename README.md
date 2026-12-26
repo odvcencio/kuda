@@ -1,0 +1,70 @@
+# Kuda (`δ&` — *Delta Andromedae*)
+
+Kuda is a Plan 9-flavoured, zero-GC systems, web, 3D, scientific, and formal-verification language. Source files use the `.kd` extension, multi-file projects use `kuda.toml` (with content-addressed `.kuda/cache/`), and **one Typed MIR (`ir/`)** feeds four backends plus a **Stage-3 self-hosted compiler written in Kuda itself (`selfhost/compiler.kd`)**:
+
+| Target | Package | Output |
+| --- | --- | --- |
+| `c23` | `emit/c23` | Warning-free GNU23 C compiled by `ftlc -O3 --facts` into tiny static ELFs (`1,280 B` `hello_cell.kd`), with opt-in zero-alloc Alef concurrency (`par`, `chan<T>`, `alt` over `<pthread.h>` + `<stdatomic.h>`) and Tier-1 `cells` sandboxing (`cellrun/`). |
+| `gopkg` | `emit/gopkg` | `CGO_ENABLED=0` dual-mode Go package: `NOSPLIT` Plan 9 `.s` wrapping `ftlc -O3` AVX2 code for pure leaves + pure-Go MIR twin (including native goroutine/`sync.WaitGroup`/`select` Alef concurrency) for `-race` and universal cross-builds. |
+| `wasm32` | `emit/wasm32` | Freestanding `wasm32` + `simd128` module with no WASI, TinyGo, or libc (`1,089 B` island, `1,212 B`–`2,261 B` Arbiter policies). |
+| `js` | `emit/js` | Micro-ES2022 Plan 9 `Fid` capability bridge (`/nav`, `/dom`, `/gpu`), `< 1.5 KiB` managed navigation loader (`1,417 B` raw / `796 B` gz), and tree-shaken async Alef concurrency (`__KudaChan` + `__kudaAlt`). |
+
+## Core Pillars
+
+- **Language & Packages (`frontend/`, `pkg/`, `stdlib/`)**: Parametric generics monomorphization (`Box<T>`, `Either<L, R>`, `pick_max<T>`), transparent callable `@derive(Eq, Wire, Debug, Json)` MIR synthesis, `kuda.toml` multi-file projects with 3-color cycle detection and `.kuda/cache/`, and 7 embedded `.kd` stdlib modules (`core`, `decimal`, `plan9`, `scene3d`, `sci`, `web`, `wire`).
+- **Self-Hosting (`selfhost/`)**: `3,640`-LOC Kuda compiler written in Kuda (`selfhost/compiler.kd`) achieving a cryptographic Stage-2 == Stage-3 fixed point (`stage2.c == stage3.c` `218,201 B`, `stage2 == stage3` `101,312 B` static ELF, `65/65` zero-alloc functions).
+- **Standalone 3D Engine (`scene3d/`)**: Retained 3D scene engine with **zero `std/web` dependency** — renders directly on **native GPU** (`CGO_ENABLED=0` Vulkan 1.3 SPIR-V on Linux with zero browser/WebView, Apple Metal MSL on macOS) **and in the browser** (WebGPU WGSL / WebGL2 GLSL 300 es + Elio gather over freestanding `wasm32+simd128` Plan 9 `/gpu` streams).
+- **Web, GPU HAL & Scientific/ML (`std/web`, `std/gfx3d`, `std/sci`)**: Zero-`node_modules` XSS-safe SSR + Signals + `@island` + `/webmcp.json`; Selena/Elio `std140`/`std430`/Metal shaders, 6-rule WebGL2 Gather, and `FrameGraph` buffer aliasing; zero-GC `ViewND` tensors, AVX2 `SGEMM`/`DGEMM`/`Q8_0`/FFT/Cholesky/`Philox4x32`, compile-time **`@grad` MIR reverse-mode autodiff** (`0` allocs, `< 1e-7` vs FD across `ftlc` and `wasm32`), and unified `/gpu` ML compute.
+- **Arbiter-over-Kuda DSL (`dsl/arbiter/`)**: Compiles real `.arb` governance policies directly to Kuda `ir.Module` (`3.37 ns/op` `gopkg` AVX2, `7.68 ns/eval` native `2,688 B`, `1.2–2.3 KiB` `wasm32`, `256/256` bit-identical parity) with TLA+ quiescence & Lean 4 contradiction-freedom proofs — zero bespoke bytecode VM.
+- **Enterprise Tooling, LSP 3.17, MCP & Supply-Chain Security (`lsp/`, `editors/`, `mcp/`, `attest/`, `frontend/diag_catalog.go`)**: Full LSP 3.17 server (hover, completion, cross-file references/rename, formatting, code actions, semantic tokens, inlay hints, signature help, workspace symbols, `acid/inspect`) + ready-to-install VS Code/Neovim/Zed configs; zero-dependency MCP `2025-03-26` stdio server (`12` tools, `9` resources, `3` prompts); SLSA v1.0 provenance + CycloneDX 1.5 SBOM + byte-for-byte reproducible builds across all 4 backends + ELF/WASM/JS/GoPkg hardening auditors; `37/37` `KDxxxx` diagnostic catalog + `473k+` zero-crash native Go fuzz execs.
+- **Enterprise Legacy Porting & Formal Verification (`std/decimal`, `legacy/`, `verify/`)**: Exact `Dec128`/IBM `COMP-3`/EBCDIC records, COBOL (`EVALUATE`, `PERFORM THRU/VARYING`, `OCCURS`, `ROUNDED ON SIZE ERROR`) & Fortran 90/95 (`MODULE`, assumed-shape slices, strided `DO`, `WHERE`) porting with `1,000+` differential oracle verification and Lean 4 monetary/bounds theorems sealed into `.port-receipt.json`; static interval/diff-logic discharger + TLA+ BFS/Tarjan-SCC + Lean 4 `.lean` export.
+
+## CLI Subcommands
+
+```bash
+make build                                                   # builds dist/kuda (CGO_ENABLED=0)
+./dist/kuda doctor                                           # probe go, ftlc, cells, Vulkan, naga, node, hypha, stdlib
+./dist/kuda new my_app --template=cli                        # scaffold cli|cell|web|sci|scene3d kuda.toml project
+./dist/kuda init --template=cli                              # initialize kuda.toml in current directory
+./dist/kuda check examples/workspace_demo                    # check multi-file project (uses .kuda/cache/)
+./dist/kuda run examples/workspace_demo                      # compile & execute multi-file project natively
+./dist/kuda doc examples/workspace_demo/src/math.kd          # render Markdown or --format=json API docs
+./dist/kuda cell-run examples/hello_cell.kd --cap9p --diff-opt
+./dist/kuda scene-render --backend=vulkan -o dist/out.ppm    # direct CGO_ENABLED=0 native Vulkan 1.3 render
+./dist/kuda web-build examples/web_3d_app.kd -o dist/web3d   # HTML + nav_loader + bridge + wasm + WGSL/GLSL/MSL
+./dist/kuda build --target=gopkg -o dist/gopkg_kernel examples/gopkg_kernel.kd
+./dist/kuda verify --emit-tla dist/tla --emit-lean dist/lean examples/verify_wal.kd
+./dist/kuda arb verify policy.arb --emit-tla dist/tla --emit-lean dist/lean
+./dist/kuda arb compile policy.arb --out-dir dist/arb
+./dist/kuda bootstrap                                        # Stage-1->2->3 self-hosting fixed-point verification
+./dist/kuda port cobol --verify ledger.cob -o dist/ledger
+./dist/kuda build --target=c23 --attest -o dist/hello examples/hello_cell.kd
+./dist/kuda verify-receipt dist/hello dist/hello.slsa.json --sbom dist/hello.cdx.json
+./dist/kuda explain-error KD3001                             # or --all / --json
+./dist/kuda lsp --root .                                     # LSP 3.17 server (editors/{vscode,neovim,zed})
+./dist/kuda mcp --workspace .                                # zero-dep MCP 2025-03-26 stdio server
+./dist/kuda emit-c23-parser -o dist/c23parser
+./dist/kuda help
+```
+
+Flags are accepted before or after positional paths. Guest program arguments follow `--`.
+
+## Layout
+
+- `grammar/`: GLR=0 `grammargen` grammar, embedded `kuda.bin` (`21,119 B`), and queries.
+- `ir/`, `frontend/`, `pkg/`, `stdlib/`: frozen Typed MIR, parser/checker/generics/`@derive`/lowering, `kuda.toml` + `.kuda/cache/`, and 7 embedded `.kd` stdlib modules.
+- `emit/{c23,gopkg,wasm32,js,c23parser}`, `cellrun/`, `selfhost/`: 4 backends, Stage-2 C23 batch parser, Tier-1 `cells` runner, and Stage-3 self-hosted compiler.
+- `scene3d/`, `std/{web,gfx3d,decimal,sci}/`, `dsl/arbiter/`, `legacy/`, `verify/`, `check/`, `lsp/`, `mcp/`, `attest/`, `editors/`, `bench/scene3d/`, `cmd/kuda/`.
+- `docs/`: [SPEC](docs/SPEC.md), [TOOLING_AND_ENTERPRISE](docs/TOOLING_AND_ENTERPRISE.md), [WHY_KUDA](docs/WHY_KUDA.md), [WEB_AND_GFX3D](docs/WEB_AND_GFX3D.md), [GO_INTEROP](docs/GO_INTEROP.md), [GOSX_MIGRATION](docs/GOSX_MIGRATION.md), [CELLS_RUNTIME](docs/CELLS_RUNTIME.md), [VERIFICATION](docs/VERIFICATION.md), [SELF_HOSTING](docs/SELF_HOSTING.md), [ARBITER_DSL](docs/ARBITER_DSL.md), [PACKAGES_AND_STDLIB](docs/PACKAGES_AND_STDLIB.md).
+- Governance: [LICENSE](LICENSE), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md).
+
+## Workspace Layout
+
+`github.com/odvcencio/gotreesitter` resolves directly from GitHub (`v1.0.0-rc.4`). While tagged releases for `cells` are pending, `go.mod` resolves `github.com/odvcencio/cells` (`feat/ftlc-dataplane` branch) as a sibling checkout at `../cells`. Optional corpus tests in `dsl/arbiter` look for `ARBITER_DIR` or `../arbiter`.
+
+## Checks
+
+```bash
+GOWORK=off go vet ./...
+GOWORK=off go test -race ./... -count=1
+```
