@@ -16,6 +16,7 @@ import (
 	"github.com/odvcencio/gotreesitter/overlay"
 	"github.com/odvcencio/kuda/check"
 	"github.com/odvcencio/kuda/dsl/arbiter"
+	"github.com/odvcencio/kuda/dsl/eos"
 	"github.com/odvcencio/kuda/emit/c23"
 	"github.com/odvcencio/kuda/emit/gopkg"
 	emitjs "github.com/odvcencio/kuda/emit/js"
@@ -98,6 +99,11 @@ func (s *Server) registerTools() {
 		"Compile an Arbiter (.arb) policy to native C23 (ftlc), CGO_ENABLED=0 GoPkg, and freestanding wasm32 (< 4 KiB).",
 		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"out_dir":{"type":"string"},"skip_c23_binary":{"type":"boolean"},"pure_go_only":{"type":"boolean"}}}`,
 		s.toolArbCompile,
+	)
+	s.addTool("kuda_eos_verify",
+		"Parse, statically verify (shapes, quantization alignment, MoE top_k, VRAM/KV budgets), validate Lean 4 proofs, and optionally 6-target compile an Eos (.eos) pipeline.",
+		`{"type":"object","properties":{"path":{"type":"string","description":"Path to an .eos file"},"source":{"type":"string","description":"Inline Eos (.eos) pipeline source"},"filename":{"type":"string","description":"Virtual filename for inline source (default pipeline.eos)"},"vram_budget_bytes":{"type":"integer","minimum":1,"description":"Optional VRAM budget override in bytes"},"compile_all":{"type":"boolean","description":"Also run eos.CompileAll and return 6-target byte sizes and MLL receipt"},"include_lean":{"type":"boolean","description":"Include generated Lean 4 theorem source text"}}}`,
+		s.toolEOSVerify,
 	)
 	s.addTool("kuda_port_legacy",
 		"Port COBOL or Fortran source to Kuda (.kd) + zero-alloc C23 with optional differential oracle verification and Lean 4 .port-receipt.json.",
@@ -1028,6 +1034,143 @@ func (s *Server) toolArbCompile(raw json.RawMessage) ToolCallResult {
 	}, false)
 }
 
+func (s *Server) toolEOSVerify(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Path            string `json:"path"`
+		Source          string `json:"source"`
+		Filename        string `json:"filename"`
+		VRAMBudgetBytes int64  `json:"vram_budget_bytes"`
+		CompileAll      bool   `json:"compile_all"`
+		IncludeLean     bool   `json:"include_lean"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return errorToolResult("invalid arguments: " + err.Error())
+		}
+	}
+	if in.Filename == "" {
+		in.Filename = "pipeline.eos"
+	}
+	filename, src, err := s.readInput(in.Path, in.Source, in.Filename)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	prog, diags, perr := eos.ParseString(filename, string(src))
+	if perr != nil {
+		errs := []string{perr.Error()}
+		for _, d := range diags {
+			errs = append(errs, d.Error())
+		}
+		return jsonTextResult(map[string]any{
+			"verified":    false,
+			"errors":      errs,
+			"diagnostics": diags,
+		}, true)
+	}
+	budget := eos.BudgetOptions{
+		MaxVRAMBytes: in.VRAMBudgetBytes,
+	}
+	mem, err := eos.EstimateMemory(prog, nil, budget)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	proof, err := eos.VerifyGraph(prog, nil, eos.VerifyOptions{Budget: budget})
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	leanValid, leanReason := kdm.ValidateLeanCST(proof.LeanSource)
+	pipelines := make([]map[string]any, 0, len(prog.Pipelines))
+	for _, p := range prog.Pipelines {
+		params := make([]string, 0, len(p.Params))
+		for _, pp := range p.Params {
+			params = append(params, pp.Name+": "+pp.Type.String())
+		}
+		rets := make([]string, 0, len(p.Returns))
+		for _, r := range p.Returns {
+			if r.Name != "" {
+				rets = append(rets, r.Name+": "+r.Type.String())
+			} else {
+				rets = append(rets, r.Type.String())
+			}
+		}
+		pipelines = append(pipelines, map[string]any{
+			"name":    p.Name,
+			"params":  params,
+			"returns": rets,
+		})
+	}
+	seenErr := make(map[string]bool)
+	errs := make([]string, 0)
+	addErr := func(msg string) {
+		msg = strings.TrimSpace(msg)
+		if msg == "" || seenErr[msg] {
+			return
+		}
+		seenErr[msg] = true
+		errs = append(errs, msg)
+	}
+	for _, v := range mem.Violations {
+		addErr(v)
+	}
+	for _, sc := range proof.Shapes {
+		if !sc.OK {
+			if sc.Reason != "" {
+				addErr(sc.Reason)
+			} else {
+				addErr(fmt.Sprintf("%s failed (%s: %s)", sc.Kind, sc.Subject, sc.Formula))
+			}
+		}
+	}
+	resp := map[string]any{
+		"verified":           proof.OK,
+		"program":            prog.Name,
+		"filename":           filename,
+		"pipelines":          pipelines,
+		"vram_estimate":      mem,
+		"shapes":             proof.Shapes,
+		"lean_theorem_count": proof.LeanTheoremCount,
+		"lean_sha256":        proof.LeanSHA256,
+		"lean_cst_valid":     leanValid,
+		"errors":             errs,
+	}
+	if !leanValid && leanReason != "" {
+		resp["lean_cst_error"] = leanReason
+	}
+	if in.IncludeLean {
+		resp["lean_source"] = proof.LeanSource
+	}
+	if in.CompileAll {
+		bundle, cerr := eos.CompileAll(context.Background(), prog, eos.CompileOptions{
+			FTLCPath: s.opts.FTLCPath,
+			Budget:   budget,
+		})
+		if cerr != nil {
+			return errorToolResult(cerr.Error())
+		}
+		var gopkgBytes int
+		for _, b := range bundle.GoPkgFiles {
+			gopkgBytes += len(b)
+		}
+		resp["targets"] = map[string]any{
+			"ptx_target":          bundle.PTXTarget,
+			"cuda_ptx_bytes":      len(bundle.PTX),
+			"metal_msl_bytes":     len(bundle.MSL),
+			"vulkan_glsl_bytes":   len(bundle.GLSL450),
+			"webgpu_wgsl_bytes":   len(bundle.WGSL),
+			"webgl2_gather_bytes": len(bundle.WebGL2Gather.FragmentShader),
+			"c23_source_bytes":    len(bundle.C23Source),
+			"c23_bin_bytes":       bundle.C23BinBytes,
+			"c23_zero_alloc":      bundle.C23ZeroAlloc,
+			"gopkg_bytes":         gopkgBytes,
+			"gopkg_files":         len(bundle.GoPkgFiles),
+			"wasm32_bytes":        bundle.WasmRawBytes,
+			"wasm32_gzip_bytes":   bundle.WasmGzBytes,
+		}
+		resp["mll_receipt"] = bundle.MLLReceipt
+	}
+	return jsonTextResult(resp, false)
+}
+
 func (s *Server) toolPortLegacy(raw json.RawMessage) ToolCallResult {
 	var in struct {
 		Language string `json:"language"`
@@ -1142,6 +1285,12 @@ func fallbackDiagDoc(code string) (map[string]string, bool) {
 		return map[string]string{"code": code, "category": "wire-layout", "summary": "@wire / @repr(c) exact size or alignment mismatch.", "remediation": "Adjust field widths, padding, or @wire(size=N, align=M) contract."}, true
 	case strings.HasPrefix(code, "KD23"):
 		return map[string]string{"code": code, "category": "exhaustiveness", "summary": "Non-exhaustive enum match expression.", "remediation": "Handle all enum variants or add a wildcard _ arm."}, true
+	case code == "KD2701":
+		return map[string]string{"code": code, "category": "fsm", "summary": "Invalid @fsm or @transition specification on an enum (missing/duplicate initial, unknown variant, or malformed edge).", "remediation": "Declare @fsm(initial = <State>, terminal = \"...\") and quote every edge as \"From -> To\" or \"From -> To1 | To2\" using declared enum variants."}, true
+	case code == "KD2702":
+		return map[string]string{"code": code, "category": "fsm", "summary": "Unreachable @fsm state with no incoming transition path from initial.", "remediation": "Add a @transition path from initial reaching the variant, or remove the unreachable variant."}, true
+	case code == "KD2703":
+		return map[string]string{"code": code, "category": "fsm", "summary": "Non-terminal dead-end @fsm state with zero outgoing transitions.", "remediation": "Add an outgoing @transition edge from the state, or mark it as terminal in @fsm(terminal = \"...\")."}, true
 	case strings.HasPrefix(code, "KD2"):
 		return map[string]string{"code": code, "category": "type-check", "summary": "Type, unit, generic, or symbol resolution error.", "remediation": "Check parameter/return types, physical units, and imported modules."}, true
 	case strings.HasPrefix(code, "KD3"):

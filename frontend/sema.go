@@ -54,6 +54,7 @@ type CheckedFile struct {
 	ResolvedTypeRefs map[*TypeRef]ir.Type
 	Contracts        map[string]*FnContracts
 	Budgets          map[string]*FnBudget
+	FSMs             map[string]*FSMSpec
 }
 
 // FnSig stores resolved signature metadata, target mask, assert facts, and
@@ -112,6 +113,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 			ResolvedTypeRefs: make(map[*TypeRef]ir.Type),
 			Contracts:        make(map[string]*FnContracts),
 			Budgets:          make(map[string]*FnBudget),
+			FSMs:             make(map[string]*FSMSpec),
 		},
 		genericStructs: make(map[string]*StructDecl),
 		genericEnums:   make(map[string]*EnumDecl),
@@ -125,6 +127,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 	c.registerDeclarations()
 	c.computeLayouts()
 	c.registerDeriveSigs()
+	c.registerFSMSigs()
 	c.registerCapSynthDecls()
 	c.registerGradSigs()
 	c.checkConstsAndGlobals()

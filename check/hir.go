@@ -134,6 +134,7 @@ type DeclHIR struct {
 	Pub                               bool
 	WireSize                          uint32
 	HasWireSize                       bool
+	HasFSM                            bool
 	Attrs                             []string
 	Derives                           []string
 	TypeParams                        []string
@@ -238,6 +239,9 @@ func (d *DeclHIR) RecomputeSigDigest() {
 	}
 	if len(d.Derives) > 0 {
 		_, _ = io.WriteString(h, "drv:"+strings.Join(d.Derives, ",")+"\x00")
+	}
+	if d.HasFSM {
+		_, _ = io.WriteString(h, "fsm\x00")
 	}
 	if d.HasWireSize {
 		_, _ = io.WriteString(h, "wire:"+strconv.FormatUint(uint64(d.WireSize), 10)+"\x00")
@@ -544,6 +548,8 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 					}
 				}
 			}
+		case "fsm":
+			d.HasFSM = true
 		}
 	}
 

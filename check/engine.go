@@ -1261,6 +1261,44 @@ func resolveGradOrCapCall(fi *FileIndex, scope, name string, resolveScope func(*
 			}
 		}
 	}
+	// @fsm-synthesized enum helpers:
+	//   <E>_initial() -> <E>
+	//   <E>_state_count() -> u32
+	//   <E>_is_terminal(s: <E>) -> bool
+	//   <E>_can_transition(from: <E>, to: <E>) -> bool
+	//   <E>_transition(from: <E>, to: <E>) -> !<E>
+	for _, rule := range []struct {
+		suffix string
+		kind   string
+	}{
+		{"_can_transition", "can"},
+		{"_is_terminal", "term"},
+		{"_state_count", "count"},
+		{"_transition", "trans"},
+		{"_initial", "init"},
+	} {
+		if !strings.HasSuffix(name, rule.suffix) || len(name) <= len(rule.suffix) {
+			continue
+		}
+		enumName := strings.TrimSuffix(name, rule.suffix)
+		ed, ok := resolveScope(fi, scope, enumName)
+		if !ok || ed.Kind != KindEnum || !ed.HasFSM {
+			continue
+		}
+		selfTy := qualName(scope, ed.Name)
+		switch rule.kind {
+		case "init":
+			return derivedSig{ret: selfTy}, true
+		case "count":
+			return derivedSig{ret: "u32"}, true
+		case "term":
+			return derivedSig{params: []string{selfTy}, ret: "bool"}, true
+		case "can":
+			return derivedSig{params: []string{selfTy, selfTy}, ret: "bool"}, true
+		case "trans":
+			return derivedSig{params: []string{selfTy, selfTy}, ret: "!" + selfTy}, true
+		}
+	}
 	return derivedSig{}, false
 }
 
@@ -1360,8 +1398,16 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 			}
 		}
-		if strings.HasPrefix(w0, "[]mut ") && strings.HasPrefix(g0, "[]mut ") {
-			return compat(strings.TrimPrefix(w0, "[]mut "), strings.TrimPrefix(g0, "[]mut "), nil)
+		if strings.HasPrefix(w0, "[]mut ") {
+			wElem := strings.TrimSpace(strings.TrimPrefix(w0, "[]mut "))
+			if strings.HasPrefix(g0, "[]mut ") {
+				return compat(wElem, strings.TrimPrefix(g0, "[]mut "), nil)
+			}
+			if strings.HasPrefix(g0, "[") && !strings.HasPrefix(g0, "[]") {
+				if idx := strings.IndexByte(g0, ']'); idx >= 0 {
+					return compat(wElem, g0[idx+1:], nil)
+				}
+			}
 		}
 		// Mutable reference/pointer -> immutable reference/pointer (&mut T -> &U, *mut T -> *U).
 		if strings.HasPrefix(w0, "&") && !strings.HasPrefix(w0, "&mut ") {
@@ -2011,9 +2057,21 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 				checkStmts(s.Body)
 			case StmtFor:
-				itTy := eval(s.Expr, "i32")
-				if s.Target != nil {
-					_ = eval(s.Target, itTy)
+				itTy := ""
+				if s.Target != nil && s.Expr != nil && s.Expr.Kind == ExprInt {
+					endTy := eval(s.Target, "")
+					if endTy != "" && isNumericType(endTy) {
+						itTy = endTy
+					}
+					_ = eval(s.Expr, itTy)
+				} else {
+					itTy = eval(s.Expr, "i32")
+					if s.Target != nil {
+						endTy := eval(s.Target, itTy)
+						if itTy == "" {
+							itTy = endTy
+						}
+					}
 				}
 				prev, had := scope[s.Name]
 				if itTy == "" {

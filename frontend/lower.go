@@ -74,6 +74,7 @@ func Lower(cf *CheckedFile) (*ir.Module, error) {
 	}
 
 	l.synthesizeDeriveFuncs()
+	l.synthesizeFSMFuncs()
 	l.synthesizeCapFuncs()
 	if err := l.synthesizeGradFuncs(); err != nil {
 		return nil, err

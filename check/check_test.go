@@ -427,3 +427,53 @@ pub fn run_worker(path: str) -> !i32 uses /fs:ro {
 		t.Fatalf("expected 0 diagnostics on Phase 11A program, got %d:\n%s", len(res.Diagnostics), strings.Join(msgs, "\n"))
 	}
 }
+
+func TestPhase13AFSMHelpersAndDynamicStdlib(t *testing.T) {
+	lang, err := grammar.Language()
+	if err != nil {
+		t.Fatalf("grammar.Language: %v", err)
+	}
+	src := []byte(`pkg phase13_fsm
+
+@fsm(initial = Idle, terminal = "Committed | Aborted")
+@transition("Idle -> Preparing", "Preparing -> Committed | Aborted", "Aborted -> Idle")
+pub enum TxState : u8 {
+    Idle = 0,
+    Preparing = 1,
+    Committed = 2,
+    Aborted = 3,
+}
+
+pub fn run_tx() -> !i32 {
+    let s0: TxState = TxState_initial();
+    let n: u32 = TxState_state_count();
+    let can: bool = TxState_can_transition(s0, TxState::Preparing);
+    let s1: TxState = TxState_transition(s0, TxState::Preparing)?;
+    let s2: TxState = TxState_transition(s1, TxState::Committed)?;
+    let done: bool = TxState_is_terminal(s2);
+    if n == 4 && can && done {
+        return 0;
+    }
+    return 1;
+}
+`)
+	root := overlay.New()
+	defer root.Close()
+	if err := root.Put("fsm_demo.kd", overlay.Document{Language: lang, Source: src}); err != nil {
+		t.Fatalf("root.Put: %v", err)
+	}
+	idx, res, err := check.BuildWorkspaceIndex(lang, root)
+	if err != nil {
+		t.Fatalf("BuildWorkspaceIndex: %v", err)
+	}
+	if len(res.Diagnostics) != 0 {
+		var msgs []string
+		for _, d := range res.Diagnostics {
+			msgs = append(msgs, d.Rendered)
+		}
+		t.Fatalf("expected 0 diagnostics on Phase 13A @fsm program, got %d:\n%s", len(res.Diagnostics), strings.Join(msgs, "\n"))
+	}
+	if !idx.Symbols["phase13_fsm::TxState"].HasFSM {
+		t.Fatal("expected TxState.HasFSM == true")
+	}
+}
