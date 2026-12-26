@@ -96,6 +96,12 @@ func GenerateSBOM(req BuildEvidence) (*CycloneDXBOM, []byte, error) {
 			Value: strings.Join(ev.capabilities, ","),
 		})
 	}
+	if ev.platform != "" {
+		mainProps = append(mainProps, BOMProperty{Name: "kuda:platform", Value: ev.platform})
+	}
+	if ev.toolchain != "" {
+		mainProps = append(mainProps, BOMProperty{Name: "kuda:toolchain", Value: ev.toolchain})
+	}
 	sort.Slice(mainProps, func(i, j int) bool {
 		return mainProps[i].Name < mainProps[j].Name
 	})

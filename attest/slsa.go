@@ -66,6 +66,8 @@ type BuildEvidence struct {
 	ArtifactSHA256  string // optional when ArtifactBytes is empty; cross-checked when both are set
 	Target          string
 	TargetRuntime   string // optional override for DefaultTargetRuntime(Target)
+	Platform        string // optional OS/arch pair, e.g. "darwin/arm64", "linux/arm64", "windows/amd64"
+	Toolchain       string // optional compiler toolchain, e.g. "ftlc", "zig-cc", "clang", "gcc", "portable-go"
 	CompilerName    string // defaults to "kuda"
 	CompilerVersion string // defaults to "0.1.0"
 	FTLCVersion     string
@@ -126,6 +128,8 @@ type KudaExtension struct {
 	ModuleVersion string       `json:"module_version,omitempty"`
 	Target        string       `json:"target"`
 	TargetRuntime string       `json:"target_runtime"`
+	Platform      string       `json:"platform,omitempty"`
+	Toolchain     string       `json:"toolchain,omitempty"`
 	Capabilities  []string     `json:"capabilities"`
 	WireContracts int          `json:"wire_contracts"`
 	FTLCFacts     FactsSummary `json:"ftlc_facts"`
@@ -171,6 +175,8 @@ type normalizedEvidence struct {
 	artifactSHA256  string
 	target          string
 	targetRuntime   string
+	platform        string
+	toolchain       string
 	compilerName    string
 	compilerVersion string
 	ftlcVersion     string
@@ -409,6 +415,8 @@ func normalizeEvidence(req BuildEvidence) (*normalizedEvidence, error) {
 		artifactSHA256:  artDigest,
 		target:          target,
 		targetRuntime:   runtimeDesc,
+		platform:        strings.TrimSpace(req.Platform),
+		toolchain:       strings.TrimSpace(req.Toolchain),
 		compilerName:    compName,
 		compilerVersion: compVer,
 		ftlcVersion:     strings.TrimSpace(req.FTLCVersion),
@@ -520,6 +528,12 @@ func GenerateProvenance(req BuildEvidence) (*Statement, []byte, error) {
 	if ev.ftlcVersion != "" {
 		extParams["ftlc_version"] = ev.ftlcVersion
 	}
+	if ev.platform != "" {
+		extParams["platform"] = ev.platform
+	}
+	if ev.toolchain != "" {
+		extParams["toolchain"] = ev.toolchain
+	}
 
 	builderVers := map[string]string{
 		ev.compilerName: ev.compilerVersion,
@@ -548,6 +562,8 @@ func GenerateProvenance(req BuildEvidence) (*Statement, []byte, error) {
 					ModuleVersion: ev.moduleVersion,
 					Target:        ev.target,
 					TargetRuntime: ev.targetRuntime,
+					Platform:      ev.platform,
+					Toolchain:     ev.toolchain,
 					Capabilities:  ev.capabilities,
 					WireContracts: ev.wireContracts,
 					FTLCFacts:     ev.facts,
