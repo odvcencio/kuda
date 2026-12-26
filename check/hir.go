@@ -72,6 +72,7 @@ type FieldInitHIR struct {
 type MatchArmHIR struct {
 	Wildcard            bool
 	Enum, Variant, Bind string
+	Binds               []string
 	Guard, Value        *ExprHIR
 	Body                []*StmtHIR
 	Line, Col           int
@@ -993,7 +994,11 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 					}
 					for j := 0; j < pat.NamedChildCount(); j++ {
 						if sub := pat.NamedChild(j); w.Type(sub) == "identifier" {
-							arm.Bind = w.Text(sub)
+							nm := w.Text(sub)
+							arm.Binds = append(arm.Binds, nm)
+							if arm.Bind == "" {
+								arm.Bind = nm
+							}
 						}
 					}
 				}
@@ -1018,7 +1023,7 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 			e.CastType = "*" + tName
 		}
 	case "array_literal":
-		e.Kind = ExprBytes
+		e.Kind, e.Op = ExprBytes, "array"
 		for i := 0; i < n.NamedChildCount(); i++ {
 			e.Args = append(e.Args, lowerExpr(n.NamedChild(i), w, types, calls, uses))
 		}
@@ -1244,7 +1249,8 @@ func isBuiltinType(t string) bool {
 
 func isBuiltinFunc(name string) bool {
 	switch name {
-	case "println", "print", "eprintln", "assert", "assert_eq", "clunk", "some", "len", "min", "max":
+	case "println", "print", "eprintln", "assert", "assert_eq", "clunk", "some", "len", "min", "max",
+		"money_mul_bps", "vec4f", "vec4i", "vec16u8":
 		return true
 	}
 	return false
@@ -1252,7 +1258,8 @@ func isBuiltinFunc(name string) bool {
 
 func isBuiltinScope(scope string) bool {
 	switch scope {
-	case "wire", "simd", "memfs", "simclock", "verify", "plan9", "clock", "gpu", "dom", "net", "sci", "decimal", "math":
+	case "wire", "simd", "memfs", "simclock", "verify", "plan9", "p9", "clock", "gpu", "dom", "net", "sci", "decimal", "math",
+		"str", "arena", "money", "opt":
 		return true
 	}
 	return strings.HasPrefix(scope, "std::") || strings.HasPrefix(scope, "sys::")

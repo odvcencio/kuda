@@ -914,6 +914,8 @@ func (p *parser) parsePattern(n *gts.Node) MatchPattern {
 			}
 			if p.w.Type(c) == "identifier" {
 				mp.Bindings = append(mp.Bindings, p.w.Text(c))
+			} else if p.w.Type(c) == "wildcard_pattern" {
+				mp.Bindings = append(mp.Bindings, "_")
 			}
 		}
 		return mp

@@ -1199,6 +1199,71 @@ func isDerivedWireSizeConst(fi *FileIndex, scope, name string, resolveScope func
 	return false
 }
 
+func isCapSynthesizedConst(fi *FileIndex, scope, name string) bool {
+	if scope != "" && scope != fi.Package {
+		return false
+	}
+	for _, d := range fi.Decls {
+		if d.Kind != KindCap {
+			continue
+		}
+		if name == d.Name+"_MOUNT" {
+			return true
+		}
+		for _, f := range d.Fields {
+			if name == d.Name+"_"+f.Name+"_PATH" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func resolveGradOrCapCall(fi *FileIndex, scope, name string, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) (derivedSig, bool) {
+	// @grad-synthesized companion: <fn>_grad(params..., d_<float_param>: []mut <float_ty>...) -> <ret>.
+	if strings.HasSuffix(name, "_grad") && len(name) > len("_grad") {
+		baseName := strings.TrimSuffix(name, "_grad")
+		if fn, ok := resolveScope(fi, scope, baseName); ok && fn.Kind == KindFn {
+			hasGrad := false
+			for _, a := range fn.Attrs {
+				if a == "@grad" || strings.HasPrefix(a, "@grad(") {
+					hasGrad = true
+					break
+				}
+			}
+			if hasGrad {
+				params := make([]string, 0, len(fn.Params)*2)
+				var grads []string
+				for _, p := range fn.Params {
+					params = append(params, p.Type)
+					base := strings.TrimPrefix(strings.TrimPrefix(p.Type, "[]mut "), "[]")
+					if base == "f32" || base == "f64" {
+						grads = append(grads, "[]mut "+base)
+					}
+				}
+				params = append(params, grads...)
+				ret := fn.ExplicitRet
+				if ret == "" {
+					ret = fn.InferredRet
+				}
+				return derivedSig{params: params, ret: ret}, true
+			}
+		}
+	}
+	// cap-synthesized typed opener: <Cap>_open_<entry>() -> Fid.
+	if idx := strings.Index(name, "_open_"); idx > 0 && idx+len("_open_") < len(name) {
+		capName, entryName := name[:idx], name[idx+len("_open_"):]
+		if cd, ok := resolveScope(fi, scope, capName); ok && cd.Kind == KindCap {
+			for _, f := range cd.Fields {
+				if f.Name == entryName {
+					return derivedSig{ret: "Fid"}, true
+				}
+			}
+		}
+	}
+	return derivedSig{}, false
+}
+
 func syntaxDiagnostics(file string, lang *gts.Language, src []byte, root *gts.Node) []FileDiag {
 	w := walk.NewWalker(lang, src)
 	err := w.SyntaxError(root)
@@ -1386,6 +1451,24 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		case ExprStr:
 			return "str"
 		case ExprBytes:
+			if e.Op == "array" {
+				exp0 := unwrapResultOpt(expected)
+				if strings.HasPrefix(exp0, "[") && !strings.HasPrefix(exp0, "[]") {
+					if idx := strings.IndexByte(exp0, ']'); idx > 0 {
+						elemTy := strings.TrimSpace(exp0[idx+1:])
+						for _, elem := range e.Args {
+							got := eval(elem, elemTy)
+							if got != "" && !compat(elemTy, got, elem) {
+								emit("KD2004", elem.Line, elem.Col, fmt.Sprintf("array element expects %s, got %s", elemTy, got), "")
+							}
+						}
+						return exp0
+					}
+				}
+				for _, elem := range e.Args {
+					_ = eval(elem, "")
+				}
+			}
 			return "[]u8"
 		case ExprNull:
 			return expected
@@ -1398,6 +1481,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			}
 			if isDerivedWireSizeConst(fi, "", e.Name, resolveScope) {
 				return "usize"
+			}
+			if isCapSynthesizedConst(fi, "", e.Name) {
+				return "str"
 			}
 			emit("KD2002", e.Line, e.Col, fmt.Sprintf("undefined identifier %q", e.Name), "declare variable with let")
 			return ""
@@ -1579,7 +1665,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 				return "any"
 			}
-			// 2. Builtin prelude functions (`println`, `assert`, `len`, `some`, `clunk`, ...)
+			// 2. Builtin prelude functions (`println`, `assert`, `len`, `some`, `clunk`, `money_mul_bps`, `vec4f`, ...)
 			if e.Scope == "" && isBuiltinFunc(e.Name) {
 				var firstTy string
 				for i, arg := range e.Args {
@@ -1598,6 +1684,14 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					return "any"
 				case "min", "max":
 					return firstTy
+				case "money_mul_bps":
+					return "Money"
+				case "vec4f":
+					return "vec4f"
+				case "vec4i":
+					return "vec4i"
+				case "vec16u8":
+					return "vec16u8"
 				default:
 					return "void"
 				}
@@ -1668,8 +1762,12 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 				return calleeRet
 			}
-			// 5. Synthesized @derive(Eq, Wire, Debug, Json) helper functions (including monomorphized Base__Arg_eq):
-			if dsig, ok := resolveDerivedCall(fi, e.Scope, e.Name, resolveScope); ok {
+			// 5. Synthesized @derive(Eq, Wire, Debug, Json), @grad, and cap opener helpers:
+			dsig, ok := resolveDerivedCall(fi, e.Scope, e.Name, resolveScope)
+			if !ok {
+				dsig, ok = resolveGradOrCapCall(fi, e.Scope, e.Name, resolveScope)
+			}
+			if ok {
 				if dsig.optionalParam {
 					if len(e.Args) > 1 {
 						emit("KD2006", e.Line, e.Col, fmt.Sprintf("call to %s expects 0 or 1 args, got %d", e.Name, len(e.Args)), "")
@@ -1739,6 +1837,24 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 				return "bool"
 			default:
+				if lt == "Duration" && rt == "Duration" && e.Op == "/" {
+					return "i64"
+				}
+				if lt == "Bytes" && rt == "Bytes" && e.Op == "/" {
+					return "u64"
+				}
+				if lt == "Money" && rt == "Money" && e.Op == "/" {
+					return "i64"
+				}
+				if (lt == "Duration" || lt == "Bytes" || lt == "Money") && (e.Op == "*" || e.Op == "/") && isNumericType(rt) {
+					return lt
+				}
+				if (rt == "Duration" || rt == "Bytes" || rt == "Money") && e.Op == "*" && isNumericType(lt) {
+					return rt
+				}
+				if (lt == "vec4f" || lt == "vec4i") && (rt == lt || rt == "f32" || rt == "i32" || (e.Right != nil && (e.Right.Kind == ExprInt || e.Right.Kind == ExprFloat))) {
+					return lt
+				}
 				if lt != "" && rt != "" && !compat(lt, rt, e.Right) {
 					emit("KD2004", e.Line, e.Col, fmt.Sprintf("operator %s mismatch: %s vs %s", e.Op, lt, rt), "")
 				}
@@ -1774,15 +1890,32 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			}
 			var resTy string
 			for _, arm := range e.Arms {
-				prev, had := scope[arm.Bind]
-				if arm.Bind != "" && ed != nil && ed.Kind == KindEnum {
+				binds := arm.Binds
+				if len(binds) == 0 && arm.Bind != "" {
+					binds = []string{arm.Bind}
+				}
+				type savedLocal struct {
+					name string
+					prev string
+					had  bool
+				}
+				var saved []savedLocal
+				if len(binds) > 0 && ed != nil && ed.Kind == KindEnum {
 					for _, v := range ed.Variants {
 						if v.Name == arm.Variant && v.Type != "" {
-							firstPayload := splitGenericArgs(v.Type)[0]
-							if enumTPSet != nil {
-								firstPayload = substGenericType(firstPayload, enumTPSet, enumTPBind)
+							payloads := splitGenericArgs(v.Type)
+							for i, bname := range binds {
+								if i >= len(payloads) {
+									break
+								}
+								pt := payloads[i]
+								if enumTPSet != nil {
+									pt = substGenericType(pt, enumTPSet, enumTPBind)
+								}
+								prev, had := scope[bname]
+								saved = append(saved, savedLocal{name: bname, prev: prev, had: had})
+								scope[bname] = pt
 							}
-							scope[arm.Bind] = firstPayload
 						}
 					}
 				}
@@ -1795,11 +1928,11 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 						resTy = t
 					}
 				}
-				if arm.Bind != "" {
-					if had {
-						scope[arm.Bind] = prev
+				for _, sv := range saved {
+					if sv.had {
+						scope[sv.name] = sv.prev
 					} else {
-						delete(scope, arm.Bind)
+						delete(scope, sv.name)
 					}
 				}
 			}
@@ -1959,6 +2092,14 @@ func fixedWirePrimitiveSize(t string) (uint32, bool) {
 }
 
 func builtinMethodReturn(recvTy, method, expected string) string {
+	if strings.HasPrefix(recvTy, "?") {
+		switch method {
+		case "is_some", "is_none":
+			return "bool"
+		case "unwrap_or":
+			return strings.TrimSpace(strings.TrimPrefix(recvTy, "?"))
+		}
+	}
 	if recvTy == "Arena" {
 		switch method {
 		case "alloc", "alloc_zeroed", "buf":
@@ -2008,10 +2149,37 @@ func builtinScopedReturn(scope, name, expected string) string {
 		return "i32"
 	case "wire::i64le", "wire::i64be":
 		return "i64"
-	case "simd::dot_f32":
+	case "simd::dot", "simd::dot_f32", "simd::dot32_tree_f32", "simd::hsum", "simd::abs_f32", "simd::sqrt_f32", "simd::min_f32", "simd::max_f32":
 		return "f32"
-	case "simd::fma", "simd::splat":
+	case "simd::fma", "simd::splat", "simd::add", "simd::sub", "simd::mul", "simd::div", "simd::min", "simd::max", "simd::clamp":
 		return "vec4f"
+	case "str::eq", "str::starts_with", "str::contains":
+		return "bool"
+	case "str::index_of":
+		return "i64"
+	case "str::len":
+		return "usize"
+	case "str::parse_i64":
+		return "?i64"
+	case "arena::remaining":
+		return "usize"
+	case "arena::alloc_bytes":
+		return "[]mut u8"
+	case "money::mul_bps":
+		return "Money"
+	case "opt::is_some", "opt::is_none":
+		return "bool"
+	case "opt::unwrap_or":
+		if expected != "" && expected != "void" {
+			return expected
+		}
+		return "any"
+	case "p9::open":
+		return "Fid"
+	case "p9::read", "p9::write":
+		return "i64"
+	case "p9::clunk":
+		return "void"
 	case "plan9::open", "sys::plan9::open":
 		return "!Fid"
 	case "plan9::read_file", "sys::plan9::read_file":

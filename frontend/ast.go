@@ -70,12 +70,12 @@ type Decl interface {
 }
 
 type ImportDecl struct {
-	Pos     ir.Pos
-	EndPos  ir.Pos
-	Path    string
-	IsStr   bool
-	Items   []string // non-empty for grouped imports `foo::{a, b}`
-	Alias   string
+	Pos    ir.Pos
+	EndPos ir.Pos
+	Path   string
+	IsStr  bool
+	Items  []string // non-empty for grouped imports `foo::{a, b}`
+	Alias  string
 }
 
 func (d *ImportDecl) DeclPos() ir.Pos    { return d.Pos }
@@ -105,13 +105,13 @@ type UsesDecl struct {
 }
 
 type TypeRef struct {
-	Pos       ir.Pos
-	Kind      string // "prim", "named", "slice", "array", "ptr", "ref", "opt", "err", "chan", "generic"
-	Name      string
-	Mutable   bool
-	ArrayLen  uint32
-	Elem      *TypeRef
-	Args      []*TypeRef // for generic types like Idx<Node>
+	Pos      ir.Pos
+	Kind     string // "prim", "named", "slice", "array", "ptr", "ref", "opt", "err", "chan", "generic"
+	Name     string
+	Mutable  bool
+	ArrayLen uint32
+	Elem     *TypeRef
+	Args     []*TypeRef // for generic types like Idx<Node>
 }
 
 func (t *TypeRef) String() string {
@@ -656,14 +656,14 @@ func (e *ParExpr) ExprPos() ir.Pos { return e.Pos }
 func (e *ParExpr) StmtPos() ir.Pos { return e.Pos }
 
 type MatchPattern struct {
-	Pos       ir.Pos
-	Kind      string // "wildcard", "variant", "lit", "ident", "or"
-	EnumName  string
-	Variant   string
-	Bindings  []string
-	Lit       Expr
-	Ident     string
-	Alts      []MatchPattern
+	Pos      ir.Pos
+	Kind     string // "wildcard", "variant", "lit", "ident", "or"
+	EnumName string
+	Variant  string
+	Bindings []string
+	Lit      Expr
+	Ident    string
+	Alts     []MatchPattern
 }
 
 type MatchArm struct {

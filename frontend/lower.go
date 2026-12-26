@@ -74,6 +74,10 @@ func Lower(cf *CheckedFile) (*ir.Module, error) {
 	}
 
 	l.synthesizeDeriveFuncs()
+	l.synthesizeCapFuncs()
+	if err := l.synthesizeGradFuncs(); err != nil {
+		return nil, err
+	}
 
 	for i, vd := range cf.File.Verifies {
 		prefix := "__verify_"
@@ -114,10 +118,11 @@ type lowerer struct {
 }
 
 type fnLowerCtx struct {
-	fn        *ir.Func
-	scopes    []map[string]int
-	nextID    int
+	fn         *ir.Func
+	scopes     []map[string]int
+	nextID     int
 	arenaDepth int
+	ensures    []ContractCheck
 }
 
 func (fc *fnLowerCtx) pushScope() {
@@ -179,7 +184,22 @@ func (l *lowerer) lowerFunc(sig *FnSig, body *Block) *ir.Func {
 		fc.scopes[0][p.RawName] = p.ID
 	}
 
-	fn.Body = l.lowerBlock(fc, body, sig.Ret.Kind != ir.TypeVoid)
+	var entry []ir.Stmt
+	if contracts := l.cf.Contracts[sig.Name]; contracts != nil {
+		fc.ensures = contracts.Ensures
+		entry = l.emitContractAsserts(fc, contracts.Requires)
+	}
+	bodyStmts := l.lowerBlock(fc, body, sig.Ret.Kind != ir.TypeVoid)
+	fn.Body = append(entry, bodyStmts...)
+	if len(fc.ensures) > 0 && sig.Ret.Kind == ir.TypeVoid {
+		endsWithRet := false
+		if len(fn.Body) > 0 {
+			_, endsWithRet = fn.Body[len(fn.Body)-1].(*ir.Return)
+		}
+		if !endsWithRet {
+			fn.Body = append(fn.Body, l.emitContractAsserts(fc, fc.ensures)...)
+		}
+	}
 	fn.SigDigest = computeFuncSigDigest(fn)
 	fn.BodyDigest = computeFuncBodyDigest(fn)
 	return fn
@@ -197,10 +217,17 @@ func (l *lowerer) lowerBlock(fc *fnLowerCtx, b *Block, implicitReturnTail bool) 
 		out = append(out, l.lowerStmt(fc, st)...)
 	}
 	if b.Tail != nil {
-		ev := l.lowerExpr(fc, b.Tail)
 		if implicitReturnTail {
-			out = append(out, &ir.Return{Pos: b.Tail.ExprPos(), Val: ev})
+			if me, ok := b.Tail.(*MatchExpr); ok {
+				resID := fc.allocLocal("__match_val", fc.fn.Ret, true)
+				out = append(out, l.lowerMatchStmt(fc, me, resID))
+				out = append(out, l.lowerReturnWithEnsures(fc, me.Pos, &ir.LocalGet{LocalID: resID, Ty: fc.fn.Ret})...)
+			} else {
+				ev := l.lowerExpr(fc, b.Tail)
+				out = append(out, l.lowerReturnWithEnsures(fc, b.Tail.ExprPos(), ev)...)
+			}
 		} else {
+			ev := l.lowerExpr(fc, b.Tail)
 			out = append(out, &ir.Eval{Pos: b.Tail.ExprPos(), Expr: ev})
 		}
 	}
@@ -210,6 +237,19 @@ func (l *lowerer) lowerBlock(fc *fnLowerCtx, b *Block, implicitReturnTail bool) 
 func (l *lowerer) lowerStmt(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 	switch s := st.(type) {
 	case *LetStmt:
+		if me, ok := s.Value.(*MatchExpr); ok {
+			ty := l.cf.ExprTypes[me]
+			if ty.Kind == ir.TypeInvalid {
+				ty = ir.TyAny
+			}
+			if s.TypeRef != nil {
+				if resolved := l.resolveTypeRef(s.TypeRef); resolved.Kind != ir.TypeInvalid {
+					ty = resolved
+				}
+			}
+			id := fc.allocLocal(s.Name, ty, s.Mutable || s.IsVar)
+			return []ir.Stmt{l.lowerMatchStmt(fc, me, id)}
+		}
 		val := l.lowerExpr(fc, s.Value)
 		ty := val.Type()
 		if s.TypeRef != nil {
@@ -221,6 +261,15 @@ func (l *lowerer) lowerStmt(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 		return []ir.Stmt{&ir.LocalSet{Pos: s.Pos, LocalID: id, Val: val}}
 
 	case *AssignStmt:
+		if s.Op == "=" {
+			if me, ok := s.Value.(*MatchExpr); ok {
+				if tgt, ok := s.Target.(*IdentExpr); ok {
+					if id, ok := fc.lookup(tgt.Name); ok {
+						return []ir.Stmt{l.lowerMatchStmt(fc, me, id)}
+					}
+				}
+			}
+		}
 		rhs := l.lowerExpr(fc, s.Value)
 		if s.Op != "=" {
 			lhs := l.lowerExpr(fc, s.Target)
@@ -278,11 +327,16 @@ func (l *lowerer) lowerStmt(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 		return []ir.Stmt{&ir.Eval{Pos: s.Pos, Expr: rhs}}
 
 	case *ReturnStmt:
-		var val ir.Expr
 		if s.Value != nil {
-			val = l.lowerExpr(fc, s.Value)
+			if me, ok := s.Value.(*MatchExpr); ok {
+				resID := fc.allocLocal("__match_val", fc.fn.Ret, true)
+				sw := l.lowerMatchStmt(fc, me, resID)
+				return append([]ir.Stmt{sw}, l.lowerReturnWithEnsures(fc, s.Pos, &ir.LocalGet{LocalID: resID, Ty: fc.fn.Ret})...)
+			}
+			val := l.lowerExpr(fc, s.Value)
+			return l.lowerReturnWithEnsures(fc, s.Pos, val)
 		}
-		return []ir.Stmt{&ir.Return{Pos: s.Pos, Val: val}}
+		return l.lowerReturnWithEnsures(fc, s.Pos, nil)
 
 	case *FailStmt:
 		return []ir.Stmt{&ir.Fail{Pos: s.Pos, Val: l.lowerExpr(fc, s.Value)}}
@@ -297,7 +351,12 @@ func (l *lowerer) lowerStmt(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 		return []ir.Stmt{&ir.Defer{Pos: s.Pos, Body: body}}
 
 	case *ArenaStmt:
-		capExpr := l.lowerExpr(fc, s.Capacity)
+		var capExpr ir.Expr
+		if folded, ok := l.lowerConstExprIfFoldable(s.Capacity, ir.TyBytes); ok {
+			capExpr = folded
+		} else {
+			capExpr = l.lowerExpr(fc, s.Capacity)
+		}
 		fc.arenaDepth++
 		depth := fc.arenaDepth
 		fc.pushScope()
@@ -455,36 +514,102 @@ func (l *lowerer) lowerMatchStmt(fc *fnLowerCtx, me *MatchExpr, targetLocalID in
 	if override, ok := l.cf.MatchEnumTypes[me]; ok {
 		enumName = override
 	}
+	var ed *ir.EnumDef
 	if scrut.Type().Kind == ir.TypeEnum {
-		if ed, ok := l.cf.Enums[enumName]; ok && ed.HasPayload {
-			scrut = &ir.TagOf{Val: scrut, Ty: ir.Type{Kind: ed.Repr}}
-		}
+		ed = l.cf.Enums[enumName]
+	}
+	tagScrut := scrut
+	if ed != nil && ed.HasPayload {
+		tagScrut = &ir.TagOf{Val: scrut, Ty: ir.Type{Kind: ed.Repr}}
 	}
 	sw := &ir.Switch{
 		Pos:       me.Pos,
-		Scrutinee: scrut,
+		Scrutinee: tagScrut,
 	}
 	for _, arm := range me.Arms {
+		fc.pushScope()
 		var body []ir.Stmt
+		// Extract enum payload bindings (`Shape::Circle(r) => ...`, `Either::Left(v) => ...`).
+		if arm.Pattern.Kind == "variant" && len(arm.Pattern.Bindings) > 0 && ed != nil {
+			if v, vok := ed.ByName[arm.Pattern.Variant]; vok {
+				payAlign := v.PayloadAlign
+				if payAlign == 0 {
+					payAlign = 1
+				}
+				payOff := ir.AlignUp(ed.TagSize, payAlign)
+				vName := sanitizeIdent(v.Name)
+				var fieldOff uint32
+				for idx, bname := range arm.Pattern.Bindings {
+					var bt ir.Type = ir.TyAny
+					var innerField string
+					var fOff uint32
+					if len(v.PayloadFields) > 0 {
+						matched := false
+						for _, pf := range v.PayloadFields {
+							if pf.Name == bname {
+								bt = pf.Type
+								innerField = sanitizeIdent(pf.Name)
+								fOff = pf.Offset
+								matched = true
+								break
+							}
+						}
+						if !matched && idx < len(v.PayloadFields) {
+							pf := v.PayloadFields[idx]
+							bt = pf.Type
+							innerField = sanitizeIdent(pf.Name)
+							fOff = pf.Offset
+						}
+					} else if idx < len(v.PayloadTypes) {
+						bt = v.PayloadTypes[idx]
+						ps, pa, _ := ir.TypeSizeAlign(bt, l.cf.PtrSize, l.cf.Structs, l.cf.Enums)
+						fieldOff = ir.AlignUp(fieldOff, pa)
+						fOff = fieldOff
+						fieldOff += ps
+						innerField = fmt.Sprintf("f%d", idx)
+					}
+					if bname == "_" || innerField == "" {
+						continue
+					}
+					bid := fc.allocLocal(bname, bt, false)
+					extract := &ir.FieldGet{
+						Base: &ir.FieldGet{
+							Base: &ir.FieldGet{
+								Base:   scrut,
+								Field:  "payload",
+								Offset: payOff,
+								Ty:     bt,
+							},
+							Field:  vName,
+							Offset: 0,
+							Ty:     bt,
+						},
+						Field:  innerField,
+						Offset: fOff,
+						Ty:     bt,
+					}
+					body = append(body, &ir.LocalSet{Pos: arm.Pos, LocalID: bid, Val: extract})
+				}
+			}
+		}
 		if arm.Block != nil {
 			if targetLocalID >= 0 && arm.Block.Tail != nil {
-				fc.pushScope()
 				for _, sub := range arm.Block.Stmts {
 					body = append(body, l.lowerStmt(fc, sub)...)
 				}
 				body = append(body, &ir.LocalSet{Pos: arm.Pos, LocalID: targetLocalID, Val: l.lowerExpr(fc, arm.Block.Tail)})
-				fc.popScope()
 			} else {
-				body = l.lowerBlock(fc, arm.Block, false)
+				body = append(body, l.lowerBlock(fc, arm.Block, false)...)
 			}
 		} else if arm.Expr != nil {
 			ev := l.lowerExpr(fc, arm.Expr)
 			if targetLocalID >= 0 {
-				body = []ir.Stmt{&ir.LocalSet{Pos: arm.Pos, LocalID: targetLocalID, Val: ev}}
+				body = append(body, &ir.LocalSet{Pos: arm.Pos, LocalID: targetLocalID, Val: ev})
 			} else {
-				body = []ir.Stmt{&ir.Eval{Pos: arm.Pos, Expr: ev}}
+				body = append(body, &ir.Eval{Pos: arm.Pos, Expr: ev})
 			}
 		}
+		fc.popScope()
 
 		tags, isDefault := l.patternTags(arm.Pattern, enumName)
 		if isDefault {
@@ -603,7 +728,25 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 	case *UnaryExpr:
 		return &ir.Unary{Op: ex.Op, Operand: l.lowerExpr(fc, ex.Operand), Ty: ty}
 	case *BinaryExpr:
-		return &ir.Binary{Op: ex.Op, Left: l.lowerExpr(fc, ex.Left), Right: l.lowerExpr(fc, ex.Right), Ty: ty}
+		left := l.lowerExpr(fc, ex.Left)
+		right := l.lowerExpr(fc, ex.Right)
+		if (left.Type().Kind == ir.TypeVec4f && right.Type().Kind == ir.TypeVec4f) ||
+			(left.Type().Kind == ir.TypeVec4i && right.Type().Kind == ir.TypeVec4i) {
+			switch ex.Op {
+			case "+":
+				return &ir.SimdOp{Op: "add", Args: []ir.Expr{left, right}, Ty: ty}
+			case "-":
+				return &ir.SimdOp{Op: "sub", Args: []ir.Expr{left, right}, Ty: ty}
+			case "*":
+				return &ir.SimdOp{Op: "mul", Args: []ir.Expr{left, right}, Ty: ty}
+			case "/":
+				return &ir.SimdOp{Op: "div", Args: []ir.Expr{left, right}, Ty: ty}
+			}
+		}
+		if left.Type().Kind == ir.TypeMat4f && right.Type().Kind == ir.TypeVec4f && ex.Op == "*" {
+			return &ir.SimdOp{Op: "mul", Args: []ir.Expr{left, right}, Ty: ir.TyVec4f}
+		}
+		return &ir.Binary{Op: ex.Op, Left: left, Right: right, Ty: ty}
 	case *CastExpr:
 		return &ir.Cast{Src: l.lowerExpr(fc, ex.Value), DstTy: ty}
 	case *FieldExpr:
@@ -634,6 +777,18 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 		bt := base.Type()
 		if (bt.Kind == ir.TypeRef || bt.Kind == ir.TypePtr) && bt.Elem != nil {
 			bt = *bt.Elem
+		}
+		if bt.Kind == ir.TypeVec4f || bt.Kind == ir.TypeVec4i {
+			switch ex.Field {
+			case "x", "r":
+				off = 0
+			case "y", "g":
+				off = 4
+			case "z", "b":
+				off = 8
+			case "w", "a":
+				off = 12
+			}
 		}
 		if bt.Kind == ir.TypeStruct {
 			if sd, ok := l.cf.Structs[bt.Name]; ok {
@@ -739,6 +894,16 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		case "as_u64", "as_i64", "as_u32", "as_usize":
 			return &ir.Cast{Src: obj, DstTy: ty}
 		}
+		if obj.Type().Kind == ir.TypeOptional {
+			switch fe.Field {
+			case "is_some":
+				return &ir.Call{FuncName: "opt::is_some", Args: []ir.Expr{obj}, Ty: ir.TyBool}
+			case "is_none":
+				return &ir.Call{FuncName: "opt::is_none", Args: []ir.Expr{obj}, Ty: ir.TyBool}
+			case "unwrap_or":
+				return &ir.Call{FuncName: "opt::unwrap_or", Args: append([]ir.Expr{obj}, args...), Ty: ty}
+			}
+		}
 		if obj.Type().Kind == ir.TypeAny {
 			return &ir.HostCallMethod{Obj: obj, Method: fe.Field, Args: args, Ty: ty}
 		}
@@ -763,11 +928,40 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		if sc.Scope == "simd" || sc.Scope == "std::simd" {
 			return &ir.SimdOp{Op: sc.Name, Args: args, Ty: ty}
 		}
+		switch sc.FullName() {
+		case "str::eq", "str::starts_with", "str::contains", "str::index_of", "str::len", "str::parse_i64",
+			"arena::alloc_bytes", "arena::remaining", "money::mul_bps":
+			return &ir.Call{FuncName: sc.FullName(), IsExtern: false, Args: args, Ty: ty}
+		}
 		return &ir.Call{FuncName: sc.FullName(), IsExtern: true, Args: args, Ty: ty}
 	}
 	if id, ok := ex.Callee.(*IdentExpr); ok {
 		if target, ok := l.cf.CallTargets[ex]; ok {
 			return &ir.Call{FuncName: target, Args: args, Ty: ty}
+		}
+		switch id.Name {
+		case "vec4f", "vec4i", "vec16u8":
+			op := "make"
+			if len(args) == 1 {
+				op = "splat"
+			}
+			vty := ir.TyVec4f
+			if id.Name == "vec4i" {
+				vty = ir.TyVec4i
+			} else if id.Name == "vec16u8" {
+				vty = ir.TyVec16u8
+			}
+			return &ir.SimdOp{Op: op, Args: args, Ty: vty}
+		case "sizeof":
+			if len(ex.Args) == 1 {
+				if tr := exprAsTypeRef(ex.Args[0]); tr != nil {
+					resolved := l.resolveTypeRef(tr)
+					sz, _, _ := ir.TypeSizeAlign(resolved, l.cf.PtrSize, l.cf.Structs, l.cf.Enums)
+					return &ir.ConstInt{Ty: ir.TyUsize, Val: uint64(sz)}
+				}
+			}
+		case "money_mul_bps":
+			return &ir.Call{FuncName: "money_mul_bps", IsExtern: false, Args: args, Ty: ir.TyMoney}
 		}
 		_, isExt := l.cf.Externs[id.Name]
 		return &ir.Call{FuncName: id.Name, IsExtern: isExt, Args: args, Ty: ty}

@@ -52,6 +52,7 @@ type CheckedFile struct {
 	EnumLitTypes     map[*ScopedIdentExpr]string
 	MatchEnumTypes   map[*MatchExpr]string
 	ResolvedTypeRefs map[*TypeRef]ir.Type
+	Contracts        map[string]*FnContracts
 }
 
 // FnSig stores resolved signature metadata, target mask, assert facts, and
@@ -108,6 +109,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 			EnumLitTypes:     make(map[*ScopedIdentExpr]string),
 			MatchEnumTypes:   make(map[*MatchExpr]string),
 			ResolvedTypeRefs: make(map[*TypeRef]ir.Type),
+			Contracts:        make(map[string]*FnContracts),
 		},
 		genericStructs: make(map[string]*StructDecl),
 		genericEnums:   make(map[string]*EnumDecl),
@@ -121,6 +123,8 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 	c.registerDeclarations()
 	c.computeLayouts()
 	c.registerDeriveSigs()
+	c.registerCapSynthDecls()
+	c.registerGradSigs()
 	c.checkConstsAndGlobals()
 	c.checkFunctions()
 	c.checkCapabilities()
@@ -539,7 +543,21 @@ func (c *checker) parseFnAttrs(attrs []Attr, fnName string) (ir.Target, string, 
 	var names []string
 
 	for _, a := range attrs {
-		names = append(names, a.Name)
+		switch a.Name {
+		case "requires", "ensures", "invariant":
+			for _, arg := range a.Args {
+				if raw, ok := formatContractAttrArg(arg); ok {
+					names = append(names, fmt.Sprintf("%s(%s)", a.Name, raw))
+				} else {
+					names = append(names, a.Name)
+				}
+			}
+			if len(a.Args) == 0 {
+				names = append(names, a.Name)
+			}
+		default:
+			names = append(names, a.Name)
+		}
 		switch a.Name {
 		case "target":
 			for _, arg := range a.Args {
@@ -743,26 +761,82 @@ func (c *checker) computeLayouts() {
 }
 
 func (c *checker) checkConstsAndGlobals() {
-	for _, cd := range c.cf.File.Consts {
+	consts := c.cf.File.Consts
+	evaluated := make([]bool, len(consts))
+	// Multi-pass constant folding so chained const declarations resolve cleanly.
+	for pass := 0; pass < len(consts); pass++ {
+		progressed := false
+		for i, cd := range consts {
+			if evaluated[i] {
+				continue
+			}
+			ty := c.resolveConstTypeRef(cd.TypeRef)
+			if cv, ok := c.evalConstExpr(cd.Value, 0); ok {
+				def := &ir.ConstDef{
+					Name: cd.Name,
+					Pub:  cd.Pub,
+					Type: ty,
+					Pos:  cd.Pos,
+				}
+				switch cv.kind {
+				case constInt:
+					def.ValI64 = cv.i64
+					def.ValU64 = uint64(cv.i64)
+				case constFloat:
+					def.ValF64 = cv.f64
+				case constBool:
+					if cv.b {
+						def.ValI64 = 1
+						def.ValU64 = 1
+					}
+				case constStr:
+					def.ValStr = cv.s
+					def.ValBytes = []byte(cv.s)
+				}
+				c.cf.Consts[cd.Name] = def
+				evaluated[i] = true
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+
+	for i, cd := range consts {
 		ty := c.resolveType(cd.TypeRef)
 		valTy := c.checkExpr(cd.Value, nil, ty)
 		c.checkAssignable(cd.Pos, ty, valTy, "const "+cd.Name)
-		def := &ir.ConstDef{
-			Name: cd.Name,
-			Pub:  cd.Pub,
-			Type: ty,
-			Pos:  cd.Pos,
+		def, ok := c.cf.Consts[cd.Name]
+		if !ok || !evaluated[i] {
+			def = &ir.ConstDef{
+				Name: cd.Name,
+				Pub:  cd.Pub,
+				Type: ty,
+				Pos:  cd.Pos,
+			}
+			if cv, ok2 := c.evalConstExpr(cd.Value, 0); ok2 {
+				switch cv.kind {
+				case constInt:
+					def.ValI64 = cv.i64
+					def.ValU64 = uint64(cv.i64)
+				case constFloat:
+					def.ValF64 = cv.f64
+				case constBool:
+					if cv.b {
+						def.ValI64 = 1
+						def.ValU64 = 1
+					}
+				case constStr:
+					def.ValStr = cv.s
+					def.ValBytes = []byte(cv.s)
+				}
+			} else if sl, ok2 := cd.Value.(*StringLitExpr); ok2 {
+				def.ValStr = sl.Val
+				def.ValBytes = []byte(sl.Val)
+			}
+			c.cf.Consts[cd.Name] = def
 		}
-		if iv, ok := c.evalConstInt(cd.Value); ok {
-			def.ValI64 = iv
-			def.ValU64 = uint64(iv)
-		} else if fl, ok := cd.Value.(*FloatLitExpr); ok {
-			def.ValF64 = fl.Val
-		} else if sl, ok := cd.Value.(*StringLitExpr); ok {
-			def.ValStr = sl.Val
-			def.ValBytes = []byte(sl.Val)
-		}
-		c.cf.Consts[cd.Name] = def
 		c.cf.ConstOrder = append(c.cf.ConstOrder, def)
 	}
 
@@ -779,10 +853,20 @@ func (c *checker) checkConstsAndGlobals() {
 			Targets: targets,
 			Pos:     gd.Pos,
 		}
-		if iv, ok := c.evalConstInt(gd.Value); ok {
-			g.InitU64 = uint64(iv)
-		} else if fl, ok := gd.Value.(*FloatLitExpr); ok {
-			g.InitF64 = fl.Val
+		if cv, ok := c.evalConstExpr(gd.Value, 0); ok {
+			switch cv.kind {
+			case constInt:
+				g.InitU64 = uint64(cv.i64)
+			case constFloat:
+				g.InitF64 = cv.f64
+			case constBool:
+				if cv.b {
+					g.InitU64 = 1
+				}
+			case constStr:
+				g.InitStr = cv.s
+				g.InitBytes = []byte(cv.s)
+			}
 		} else if sl, ok := gd.Value.(*StringLitExpr); ok {
 			g.InitStr = sl.Val
 			g.InitBytes = []byte(sl.Val)
@@ -857,10 +941,14 @@ type fnCheckCtx struct {
 
 func (c *checker) checkFunctions() {
 	for _, fn := range c.cf.File.Funcs {
-		if fn.Body == nil || len(fn.TypeParams) > 0 {
+		if len(fn.TypeParams) > 0 {
 			continue
 		}
 		sig := c.cf.FnSigs[fn.Name]
+		c.checkFnContracts(fn, sig)
+		if fn.Body == nil {
+			continue
+		}
 		c.checkFnBody(sig, fn.Body)
 	}
 	for i, vd := range c.cf.File.Verifies {
@@ -1538,6 +1626,14 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 			} else {
 				ty = ir.TyAny
 			}
+		case baseTy.Kind == ir.TypeVec4i:
+			if len(ex.Field) == 1 && strings.ContainsAny(ex.Field, "xyzwrgba") {
+				ty = ir.TyI32
+			} else if len(ex.Field) == 4 {
+				ty = ir.TyVec4i
+			} else {
+				ty = ir.TyAny
+			}
 		case baseTy.Kind == ir.TypeMat4f && ex.Field == "col":
 			ty = ir.ArrayOf(ir.TyVec4f, 4)
 		default:
@@ -1702,6 +1798,30 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 	// Method call syntax: target.method(args...)
 	if fe, ok := ex.Callee.(*FieldExpr); ok {
 		recvTy, recvDepth := c.checkExprWithDepth(fe.Target, ctx, ir.TyInvalid)
+		// First-class ?T Optional ergonomics: is_some(), is_none(), unwrap_or(fallback).
+		if recvTy.Kind == ir.TypeOptional && recvTy.Elem != nil {
+			switch fe.Field {
+			case "is_some", "is_none":
+				if len(ex.Args) != 0 {
+					c.errf(ex.Pos, "KD2040", "", "%s() expects 0 arguments, got %d", fe.Field, len(ex.Args))
+				}
+				for _, a := range ex.Args {
+					c.checkExpr(a, ctx, ir.TyInvalid)
+				}
+				return ir.TyBool, 0
+			case "unwrap_or":
+				if len(ex.Args) != 1 {
+					c.errf(ex.Pos, "KD2040", "", "unwrap_or() expects 1 argument, got %d", len(ex.Args))
+					for _, a := range ex.Args {
+						c.checkExpr(a, ctx, ir.TyInvalid)
+					}
+					return *recvTy.Elem, recvDepth
+				}
+				fbTy, fbDepth := c.checkExprWithDepth(ex.Args[0], ctx, *recvTy.Elem)
+				c.checkAssignable(ex.Args[0].ExprPos(), *recvTy.Elem, fbTy, "unwrap_or fallback")
+				return *recvTy.Elem, maxInt(recvDepth, fbDepth)
+			}
+		}
 		for _, a := range ex.Args {
 			c.checkExpr(a, ctx, ir.TyInvalid)
 		}
@@ -1713,6 +1833,9 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 				if b := ctx.scope.lookup(id.Name); b != nil {
 					arenaD = b.arenaDepth
 				}
+			}
+			if fe.Field == "remaining" {
+				return ir.TyUsize, 0
 			}
 			if expected.Kind != ir.TypeInvalid && expected.Kind != ir.TypeVoid {
 				return expected, arenaD
@@ -1765,6 +1888,10 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 		// Record implicit Plan 9 capability requirements for std/sys capability calls.
 		c.recordBuiltinCapabilityCall(sc, ex.Args, ex.Pos, ctx)
 
+		if retTy, retDepth, handled := c.checkScopedBuiltinCall(sc, ex, ctx, expected); handled {
+			return retTy, retDepth
+		}
+
 		for _, a := range ex.Args {
 			c.checkExpr(a, ctx, ir.TyInvalid)
 			if sc.Name == "clunk" {
@@ -1775,10 +1902,10 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 		switch sc.FullName() {
 		case "plan9::open":
 			return ir.ResultOf(ir.TyFid, nil), 0
+		case "p9::open":
+			return ir.TyFid, 0
 		case "clock::mono", "clock::mono_ns":
 			return ir.ResultOf(ir.TyDuration, nil), 0
-		case "simd::fma", "simd::splat":
-			return ir.TyVec4f, 0
 		default:
 			if expected.Kind != ir.TypeInvalid && expected.Kind != ir.TypeVoid {
 				return expected, 0
@@ -1822,7 +1949,11 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 			}
 			return sig.Ret, retDepth
 		}
-		// Builtin helpers like `clunk(fd)`, `assert(cond)`, `some(x)`, `print(...)`
+		// Builtin helpers like `clunk(fd)`, `assert(cond)`, `some(x)`, `print(...)`,
+		// `money_mul_bps(m, bps)`, `vec4f(...)`, `vec4i(...)`, `sizeof(T)`, math helpers.
+		if retTy, retDepth, handled := c.checkDirectBuiltinCall(id, ex, ctx, expected); handled {
+			return retTy, retDepth
+		}
 		maxDepth := 0
 		for _, a := range ex.Args {
 			_, ad := c.checkExprWithDepth(a, ctx, ir.TyInvalid)
@@ -1938,9 +2069,17 @@ func (c *checker) recordBuiltinCapabilityCall(sc *ScopedIdentExpr, args []Expr, 
 	switch sc.Scope {
 	case "clock", "sys::clock":
 		req = &ir.UsesRow{Path: "/clock", Mode: ir.CapRO, Pos: pos}
-	case "plan9", "sys::plan9":
+	case "plan9", "sys::plan9", "p9", "sys::p9":
 		if sc.Name == "open" && len(args) >= 1 {
-			if sl, ok := args[0].(*StringLitExpr); ok && strings.HasPrefix(sl.Val, "/") {
+			openPath := ""
+			if sl, ok := args[0].(*StringLitExpr); ok {
+				openPath = sl.Val
+			} else if id, ok := args[0].(*IdentExpr); ok {
+				if cd, ok := c.cf.Consts[id.Name]; ok && cd.Type.Kind == ir.TypeStr {
+					openPath = cd.ValStr
+				}
+			}
+			if strings.HasPrefix(openPath, "/") {
 				mode := ir.CapRO
 				if len(args) >= 2 {
 					if s2, ok := args[1].(*ScopedIdentExpr); ok {
@@ -1952,7 +2091,7 @@ func (c *checker) recordBuiltinCapabilityCall(sc *ScopedIdentExpr, args []Expr, 
 						}
 					}
 				}
-				req = &ir.UsesRow{Path: sl.Val, Mode: mode, Pos: pos}
+				req = &ir.UsesRow{Path: openPath, Mode: mode, Pos: pos}
 			}
 		}
 	case "gpu", "sys::gpu":
@@ -1978,21 +2117,38 @@ func (c *checker) checkBinaryOp(pos ir.Pos, op string, l, r ir.Type) ir.Type {
 		return r
 	}
 
-	// Physical unit arithmetic enforcement (Duration / Bytes / Money)!
+	// Physical unit dimensional arithmetic enforcement (Duration / Bytes / Money).
 	if l.IsUnit() || r.IsUnit() {
-		if l.Kind != r.Kind {
-			c.errf(pos, "KD2101", "convert explicitly with .as_u64()/.as_i64() or use matching physical units (e.g. Duration + Duration)",
-				"cannot combine physical unit %s with %s using %q", l, r, op)
+		if l.IsUnit() && r.IsUnit() {
+			if l.Kind != r.Kind {
+				c.errf(pos, "KD2101", "convert explicitly with .as_u64()/.as_i64() or use matching physical units (e.g. Duration + Duration)",
+					"cannot combine physical unit %s with %s using %q", l, r, op)
+				return ir.TyInvalid
+			}
+			if isCompareOp(op) {
+				return ir.TyBool
+			}
+			if op == "+" || op == "-" {
+				return l
+			}
+			if op == "/" {
+				if l.Kind == ir.TypeBytes {
+					return ir.TyU64
+				}
+				return ir.TyI64
+			}
+			c.errf(pos, "KD2101", "only +, -, /, and comparisons are directly valid between matching physical units",
+				"operator %q not valid on physical unit %s", op, l)
 			return ir.TyInvalid
 		}
-		if isCompareOp(op) {
-			return ir.TyBool
-		}
-		if op == "+" || op == "-" {
+		if l.IsUnit() && !r.IsUnit() && r.IsInteger() && (op == "*" || op == "/") {
 			return l
 		}
-		c.errf(pos, "KD2101", "only +, -, and comparisons are directly valid on physical units",
-			"operator %q not valid on physical unit %s", op, l)
+		if !l.IsUnit() && l.IsInteger() && r.IsUnit() && op == "*" {
+			return r
+		}
+		c.errf(pos, "KD2101", "convert explicitly with .as_u64()/.as_i64(), or scale units with * / by an integer",
+			"cannot combine physical unit %s with %s using %q", l, r, op)
 		return ir.TyInvalid
 	}
 
@@ -2001,6 +2157,9 @@ func (c *checker) checkBinaryOp(pos ir.Pos, op string, l, r ir.Type) ir.Type {
 	}
 	if isCompareOp(op) {
 		return ir.TyBool
+	}
+	if l.Kind == ir.TypeMat4f && r.Kind == ir.TypeVec4f && op == "*" {
+		return ir.TyVec4f
 	}
 	if l.IsSIMD() {
 		return l
@@ -2126,64 +2285,251 @@ func (c *checker) checkCapabilities() {
 			}
 		}
 	}
+
+	// 4. Reject private @grad functions that inferred Plan 9 capabilities.
+	for _, fn := range c.cf.File.Funcs {
+		if len(fn.TypeParams) > 0 || !hasGradAttr(fn.Attrs) {
+			continue
+		}
+		sig := c.cf.FnSigs[fn.Name]
+		if sig != nil && len(sig.Uses) > 0 && !sig.Pub {
+			c.errf(fn.Pos, "KD2602", "remove Plan 9 capability calls from @grad functions",
+				"@grad function %s must be pure (inferred uses %v)", fn.Name, sig.Uses)
+		}
+	}
 }
 
 func (c *checker) evalConstInt(e Expr) (int64, bool) {
-	if e == nil {
+	cv, ok := c.evalConstExpr(e, 0)
+	if !ok || cv.kind != constInt {
 		return 0, false
 	}
-	switch x := e.(type) {
-	case *IntLitExpr:
-		return int64(x.Val), true
-	case *UnitLitExpr:
-		return x.Val, true
-	case *ParenExpr:
-		return c.evalConstInt(x.Inner)
-	case *UnaryExpr:
-		v, ok := c.evalConstInt(x.Operand)
-		if !ok {
-			return 0, false
+	return cv.i64, true
+}
+
+func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) (ir.Type, int, bool) {
+	full := sc.FullName()
+	switch full {
+	case "str::eq", "str::starts_with", "str::contains":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments, got %d", full, len(ex.Args))
 		}
-		if x.Op == "-" {
-			return -v, true
+		for i, a := range ex.Args {
+			at := c.checkExpr(a, ctx, ir.TyStr)
+			c.checkAssignable(a.ExprPos(), ir.TyStr, at, fmt.Sprintf("argument %d of %s", i+1, full))
 		}
-		if x.Op == "~" {
-			return ^v, true
+		return ir.TyBool, 0, true
+	case "str::index_of":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments, got %d", full, len(ex.Args))
 		}
-	case *BinaryExpr:
-		l, lok := c.evalConstInt(x.Left)
-		r, rok := c.evalConstInt(x.Right)
-		if !lok || !rok {
-			return 0, false
+		for i, a := range ex.Args {
+			at := c.checkExpr(a, ctx, ir.TyStr)
+			c.checkAssignable(a.ExprPos(), ir.TyStr, at, fmt.Sprintf("argument %d of %s", i+1, full))
 		}
-		switch x.Op {
-		case "+":
-			return l + r, true
-		case "-":
-			return l - r, true
-		case "*":
-			return l * r, true
-		case "/":
-			if r != 0 {
-				return l / r, true
+		return ir.TyI64, 0, true
+	case "str::len":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument, got %d", full, len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			at := c.checkExpr(a, ctx, ir.TyStr)
+			c.checkAssignable(a.ExprPos(), ir.TyStr, at, fmt.Sprintf("argument %d of %s", i+1, full))
+		}
+		return ir.TyUsize, 0, true
+	case "str::parse_i64":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument, got %d", full, len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			at := c.checkExpr(a, ctx, ir.TyStr)
+			c.checkAssignable(a.ExprPos(), ir.TyStr, at, fmt.Sprintf("argument %d of %s", i+1, full))
+		}
+		return ir.OptionalOf(ir.TyI64), 0, true
+	case "arena::alloc_bytes":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (arena, n), got %d", full, len(ex.Args))
+		}
+		arenaD := 0
+		if len(ex.Args) >= 1 {
+			_, arenaD = c.checkExprWithDepth(ex.Args[0], ctx, ir.TyInvalid)
+			if id, ok := ex.Args[0].(*IdentExpr); ok && ctx != nil {
+				if b := ctx.scope.lookup(id.Name); b != nil {
+					arenaD = b.arenaDepth
+				}
 			}
-		case "<<":
-			return l << uint(r), true
-		case ">>":
-			return l >> uint(r), true
-		case "|":
-			return l | r, true
-		case "&":
-			return l & r, true
-		case "^":
-			return l ^ r, true
 		}
-	case *IdentExpr:
-		if cd, ok := c.cf.Consts[x.Name]; ok {
-			return cd.ValI64, true
+		if len(ex.Args) >= 2 {
+			nt := c.checkExpr(ex.Args[1], ctx, ir.TyUsize)
+			if nt.Kind != ir.TypeInvalid && nt.Kind != ir.TypeAny && !nt.IsInteger() && nt.Kind != ir.TypeBytes {
+				c.checkAssignable(ex.Args[1].ExprPos(), ir.TyUsize, nt, "argument 2 of arena::alloc_bytes")
+			}
+		}
+		for i := 2; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TySliceMutU8, arenaD, true
+	case "arena::remaining":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (arena), got %d", full, len(ex.Args))
+		}
+		for _, a := range ex.Args {
+			c.checkExpr(a, ctx, ir.TyInvalid)
+		}
+		return ir.TyUsize, 0, true
+	case "money::mul_bps":
+		return c.checkMoneyMulBps(ex, ctx, full), 0, true
+	}
+
+	if sc.Scope == "simd" || sc.Scope == "std::simd" {
+		var argTys []ir.Type
+		for _, a := range ex.Args {
+			expArg := ir.TyInvalid
+			if sc.Name == "splat" || sc.Name == "make" {
+				if expected.Kind == ir.TypeVec4i {
+					expArg = ir.TyI32
+				} else if expected.Kind == ir.TypeVec16u8 {
+					expArg = ir.TyU8
+				} else {
+					expArg = ir.TyF32
+				}
+			}
+			argTys = append(argTys, c.checkExpr(a, ctx, expArg))
+		}
+		switch sc.Name {
+		case "dot", "hsum":
+			if len(argTys) > 0 && argTys[0].Kind == ir.TypeVec4i {
+				return ir.TyI32, 0, true
+			}
+			return ir.TyF32, 0, true
+		case "dot_f32", "dot32_tree_f32", "abs_f32", "sqrt_f32", "min_f32", "max_f32":
+			return ir.TyF32, 0, true
+		case "lane0", "lane1", "lane2", "lane3":
+			if len(argTys) > 0 && argTys[0].Kind == ir.TypeVec4i {
+				return ir.TyI32, 0, true
+			}
+			if len(argTys) > 0 && argTys[0].Kind == ir.TypeVec16u8 {
+				return ir.TyU8, 0, true
+			}
+			return ir.TyF32, 0, true
+		case "store":
+			return ir.TyVoid, 0, true
+		case "splat", "make":
+			if expected.IsSIMD() {
+				return expected, 0, true
+			}
+			return ir.TyVec4f, 0, true
+		case "add", "sub", "mul", "div", "min", "max", "clamp", "fma", "cross":
+			if len(argTys) > 0 && argTys[0].IsSIMD() {
+				if argTys[0].Kind == ir.TypeMat4f && len(argTys) > 1 && argTys[1].Kind == ir.TypeVec4f {
+					return ir.TyVec4f, 0, true
+				}
+				return argTys[0], 0, true
+			}
+			return ir.TyVec4f, 0, true
+		case "mat4_mul":
+			if len(argTys) > 1 && argTys[1].Kind == ir.TypeVec4f {
+				return ir.TyVec4f, 0, true
+			}
+			return ir.TyMat4f, 0, true
+		default:
+			if expected.Kind != ir.TypeInvalid && expected.Kind != ir.TypeVoid {
+				return expected, 0, true
+			}
+			return ir.TyAny, 0, true
 		}
 	}
-	return 0, false
+
+	if (sc.Scope == "math" || sc.Scope == "sci") && normalizeGradMathName(full) != "" {
+		retTy := ir.TyF64
+		for i, a := range ex.Args {
+			at := c.checkExpr(a, ctx, expected)
+			if i == 0 && at.IsFloat() {
+				retTy = at
+			}
+		}
+		return retTy, 0, true
+	}
+
+	return ir.TyInvalid, 0, false
+}
+
+func (c *checker) checkDirectBuiltinCall(id *IdentExpr, ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) (ir.Type, int, bool) {
+	switch id.Name {
+	case "money_mul_bps":
+		return c.checkMoneyMulBps(ex, ctx, id.Name), 0, true
+	case "vec4f":
+		if len(ex.Args) != 1 && len(ex.Args) != 4 {
+			c.errf(ex.Pos, "KD2040", "", "vec4f expects 1 or 4 arguments, got %d", len(ex.Args))
+		}
+		for _, a := range ex.Args {
+			at := c.checkExpr(a, ctx, ir.TyF32)
+			if at.Kind != ir.TypeInvalid && at.Kind != ir.TypeAny && !at.IsFloat() && !at.IsInteger() {
+				c.checkAssignable(a.ExprPos(), ir.TyF32, at, "vec4f lane")
+			}
+		}
+		return ir.TyVec4f, 0, true
+	case "vec4i":
+		if len(ex.Args) != 1 && len(ex.Args) != 4 {
+			c.errf(ex.Pos, "KD2040", "", "vec4i expects 1 or 4 arguments, got %d", len(ex.Args))
+		}
+		for _, a := range ex.Args {
+			at := c.checkExpr(a, ctx, ir.TyI32)
+			if at.Kind != ir.TypeInvalid && at.Kind != ir.TypeAny && !at.IsInteger() {
+				c.checkAssignable(a.ExprPos(), ir.TyI32, at, "vec4i lane")
+			}
+		}
+		return ir.TyVec4i, 0, true
+	case "vec16u8":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "vec16u8 expects 1 argument, got %d", len(ex.Args))
+		}
+		for _, a := range ex.Args {
+			c.checkExpr(a, ctx, ir.TyU8)
+		}
+		return ir.TyVec16u8, 0, true
+	case "sizeof":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "sizeof expects 1 type argument, got %d", len(ex.Args))
+		}
+		if len(ex.Args) == 1 {
+			if tr := exprAsTypeRef(ex.Args[0]); tr != nil {
+				_ = c.resolveType(tr)
+			}
+		}
+		return ir.TyUsize, 0, true
+	}
+	if normalizeGradMathName(id.Name) != "" {
+		retTy := ir.TyF64
+		for i, a := range ex.Args {
+			at := c.checkExpr(a, ctx, expected)
+			if i == 0 && at.IsFloat() {
+				retTy = at
+			}
+		}
+		return retTy, 0, true
+	}
+	return ir.TyInvalid, 0, false
+}
+
+func (c *checker) checkMoneyMulBps(ex *CallExpr, ctx *fnCheckCtx, name string) ir.Type {
+	if len(ex.Args) != 2 {
+		c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (m: Money, bps: i64), got %d", name, len(ex.Args))
+	}
+	if len(ex.Args) >= 1 {
+		mt := c.checkExpr(ex.Args[0], ctx, ir.TyMoney)
+		c.checkAssignable(ex.Args[0].ExprPos(), ir.TyMoney, mt, "argument 1 of "+name)
+	}
+	if len(ex.Args) >= 2 {
+		bt := c.checkExpr(ex.Args[1], ctx, ir.TyI64)
+		if bt.Kind != ir.TypeInvalid && bt.Kind != ir.TypeAny && (bt.IsUnit() || !bt.IsInteger()) {
+			c.checkAssignable(ex.Args[1].ExprPos(), ir.TyI64, bt, "argument 2 of "+name)
+		}
+	}
+	for i := 2; i < len(ex.Args); i++ {
+		c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+	}
+	return ir.TyMoney
 }
 
 func extractDerives(attrs []Attr) []string {

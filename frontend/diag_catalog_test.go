@@ -12,11 +12,12 @@ import (
 	gts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
+	"github.com/odvcencio/kuda/kdm"
 )
 
 func TestDiagCatalogCoversEveryEmittedCode(t *testing.T) {
 	reCode := regexp.MustCompile(`\bKD[0-9]{4}\b`)
-	roots := []string{"../frontend", "../pkg", "../check", "../emit"}
+	roots := []string{"../frontend", "../pkg", "../check", "../emit", "../kdm"}
 	found := make(map[string][]string)
 
 	for _, root := range roots {
@@ -99,6 +100,19 @@ func TestDiagCatalogGoodExamplesParseCleanly(t *testing.T) {
 		}
 		if strings.TrimSpace(doc.Title) == "" || strings.TrimSpace(doc.Summary) == "" || strings.TrimSpace(doc.Remediation) == "" {
 			t.Fatalf("%s has incomplete metadata: %+v", doc.Code, doc)
+		}
+		if strings.HasPrefix(doc.Code, "KD6") {
+			file, parseDiags := kdm.Parse(doc.Code+".kdm", []byte(doc.GoodExample))
+			if kdm.HasErrors(parseDiags) || file == nil {
+				t.Fatalf("%s GoodExample failed kdm.Parse:\n%s\ndiags:\n%s",
+					doc.Code, doc.GoodExample, kdm.RenderDiagnostics(parseDiags))
+			}
+			checkDiags := kdm.Check(file)
+			if len(checkDiags) > 0 {
+				t.Fatalf("%s GoodExample failed kdm.Check (expected 0 diagnostics):\n%s\ndiags:\n%s",
+					doc.Code, doc.GoodExample, kdm.RenderDiagnostics(checkDiags))
+			}
+			continue
 		}
 		tree, perr := parser.Parse([]byte(doc.GoodExample))
 		if perr != nil {
