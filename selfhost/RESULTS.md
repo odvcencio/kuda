@@ -1,18 +1,20 @@
 # Kuda Stage-1 → Stage-2 → Stage-3 Self-Hosting Fixed-Point Results
 
-Self-hosted compiler source: [`selfhost/compiler.kd`](./compiler.kd) — a standalone single-file Kuda compiler written in Kuda (Lexer → Recursive-Descent AST Parser → Semantic Checker → Compile-Time Const Folder → Deterministic C23 Emitter), using static `.bss` arenas (zero heap allocations) and Plan 9 stdin/stdout filter I/O (`read`/`write` externs).
+Self-hosted compiler source: [`selfhost/compiler.kd`](./compiler.kd) — a standalone single-file Kuda compiler written in Kuda (Lexer → Recursive-Descent AST Parser → Semantic Checker → Compile-Time Const Folder → Deterministic C23 Emitter), using pure static `.bss` in-memory arenas (zero heap allocations, zero `memfs` inside compiler passes) and Plan 9 stdin/stdout filter I/O (`read`/`write` externs).
 
-- **Source size**: `4,214` LOC (`139,253` bytes)
+- **Source size**: `4,974` LOC (`170,650` bytes)
 - **CST check (`grammar/kuda.bin` via `gotreesitter` / `taproot/walk`)**: `0` ERROR/MISSING nodes
 - **C23 backend**: `ftlc 0.4.23 (x64-linux)` (discovered portably via `$FTLC` / `PATH` / `~/.local/bin/ftlc`) with `-std=gnu23 -O3 -Wall -Wextra -Werror --cache=off --facts=...`
-- **All stages pass `-Wall -Wextra -Werror` with zero warnings and zero heap-allocating functions (`75/75` functions `allocates: null`)**
+- **All stages pass `-Wall -Wextra -Werror` with zero warnings and zero heap-allocating functions (`82/82` functions `allocates: null`)**
 
-## Phase 7A Native Primitive Support in `compiler.kd`
+## Phase 14A Native Primitive Support in `compiler.kd`
 
-- **`defer` statements**: LIFO unwinding on block exit (including nested `{ ... }` blocks and `arena` scopes), every `return` (preserving non-void return values via `_ret_<seq>` temporaries), and loop `break`/`continue` (zero runtime allocation).
-- **`arena name(cap) { ... }` lexical bump-allocator blocks**: `_Alignas(16)` stack buffer with compile-time folded capacity expressions (e.g. `arena scratch(BASE_ARENA)` / `64KiB * 2`), `alloc`, `alloc_bytes`, `alloc_zeroed`, `remaining()`, `reset()`, and O(1) stack-frame release.
-- **Physical unit literals & `const` expression folding**: duration (`ns`, `us`, `ms`, `s`, `m`, `h`), byte sizes (`B`, `KB`, `MB`, `GB`, `KiB`, `MiB`, `GiB`), and money (`$12.50`, `$7`, `$0.99` in integer cents), plus compile-time `const` folding (`+`, `-`, `*`, `/`, `%`, bitwise, shifts, comparisons, logical ops, unary `-`/`~`/`!`, `sizeof`, casts, and `const` references) and 64-bit inference for unsuffixed integer literals outside `int32` range.
-- **`@requires(...)` runtime contract guards**: parses bare comparisons (`@requires(n > 0)`), bare identifiers/booleans, and quoted expressions (`@requires("d != 0")`), emitting entry guards that print `kuda-selfhost: contract @requires failed at line <line>: <expr>` to stderr and trap with exit code `2`.
+- **`@fsm(initial = ..., terminal = ..., allow_self = ...)` + `@transition("From -> To1 | To2", ...)` enums**: parses and validates state-machine graphs on `enum` declarations and synthesizes all 5 zero-alloc typed helpers (`<E>_initial()`, `<E>_state_count()`, `<E>_is_terminal(s)`, `<E>_can_transition(from, to)`, and `<E>_transition(from, to) -> !<E>`), plus `!T` result types, postfix `?` early-error propagation, `.err`/`.val`, `.is_ok()`, `.is_err()`, and `.unwrap_or(default)`.
+- **Opt-in Zero-Alloc OS/FS/String CLI Primitives** (emitted strictly when used so compiler stages stay lean `int main(void)`):
+  - `os::argc()`, `os::argv(i)` (captures `argc`/`argv` when `need_os_io == 1`)
+  - `fs::exists(path)`, `fs::read_file(arena, path) -> ![]u8`, `fs::write_file(path, data) -> !usize` (raw Linux x86-64 `faccessat`/`openat`/`lseek`/`read`/`write`/`close` syscalls, zero libc heap allocs)
+  - `str::from_bytes`, `str::as_bytes`, `str::split_line`, `str::slice`, `str::contains`, `str::eq`, `str::starts_with`, and multi-arg `{}` `println`/`eprintln`
+- **Previously added Phase 7A primitives (preserved)**: LIFO `defer` (block exit, `arena` exit, every `return`, loop `break`/`continue`), `arena name(cap) { ... }` with const-folded caps (`alloc`, `alloc_bytes`, `alloc_zeroed`, `remaining()`, `reset()`), physical unit literals (`ns`/`us`/`ms`/`s`/`m`/`h`, `B`/`KB`/`MB`/`GB`/`KiB`/`MiB`/`GiB`, `$`/cents) + `const` folding + `i64` inference outside `int32` range, and `@requires(...)` runtime contract guards.
 
 ## Cryptographic Fixed-Point Verification
 
@@ -24,32 +26,44 @@ bash ./selfhost/run_bootstrap.sh
 
 | Stage | Input → Output | Emit Time (ms) | `ftlc` Compile Time (ms) | Emitted `.c` Size | Binary Size | Zero-Alloc Functions |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Stage 0 → 1 | Go `kuda` + `compiler.kd` → `stage1.c` → `stage1` | `24.645` | `69.449` | `485,766 B` | `118,208 B` | `75 / 75` |
-| Stage 1 → 2 | `stage1 < compiler.kd` → `stage2.c` → `stage2` | `2.360` | `52.273` | `253,095 B` | `116,224 B` | `75 / 75` |
-| Stage 2 → 3 | `stage2 < compiler.kd` → `stage3.c` → `stage3` | `2.165` | `68.605` | `253,095 B` | `116,224 B` | `75 / 75` |
+| Stage 0 → 1 | Go `kuda` + `compiler.kd` → `stage1.c` → `stage1` | `32.765` | `98.193` | `617,518 B` | `141,824 B` | `82 / 82` |
+| Stage 1 → 2 | `stage1 < compiler.kd` → `stage2.c` → `stage2` | `3.338` | `95.489` | `308,458 B` | `140,096 B` | `82 / 82` |
+| Stage 2 → 3 | `stage2 < compiler.kd` → `stage3.c` → `stage3` | `4.018` | `85.822` | `308,458 B` | `140,096 B` | `82 / 82` |
 
 ### SHA-256 Digests
 
 | Artifact | SHA-256 |
 | --- | --- |
-| `stage1.c` | `1ad62564f91544d731485cfd7b846ebfec3062c7ceae32167aa65b42d3294d13` |
-| `stage2.c` | `0543934da7b9f5e7e0dff8a172e201a5ffe8d779a41540b1b8ebbceda0a8830f` |
-| `stage3.c` | `0543934da7b9f5e7e0dff8a172e201a5ffe8d779a41540b1b8ebbceda0a8830f` |
-| `stage1` ELF | `fb2111ada0461a7948a808dc67cf2a94780063366d3f642f6bc20876edc2ca11` |
-| `stage2` ELF | `af0699e178b9b5d49197d7240f38eef68c7fa6c2e3e07f6d600f4a86440c5cc8` |
-| `stage3` ELF | `af0699e178b9b5d49197d7240f38eef68c7fa6c2e3e07f6d600f4a86440c5cc8` |
+| `stage1.c` | `d8e631244c11c699b53cabefa2b3e27136aa7580932b453ce94f3cf792746d56` |
+| `stage2.c` | `336bebffbfa6656333b3f717df5c5daee2bae2c8b494b206860dc96743f2931b` |
+| `stage3.c` | `336bebffbfa6656333b3f717df5c5daee2bae2c8b494b206860dc96743f2931b` |
+| `stage1` ELF | `f1e4849d47f73d96f6f2387ec136d7dffc0e837657ef29d7586a96cd8cbaea34` |
+| `stage2` ELF | `2175751d4024c0f468313d864557d5f8c4000256a44b5f0dfb60e720b6069cad` |
+| `stage3` ELF | `2175751d4024c0f468313d864557d5f8c4000256a44b5f0dfb60e720b6069cad` |
 
 - **`FixedPointC` (`sha256(stage2.c) == sha256(stage3.c)`)**: `true`
 - **`FixedPointBin` (`sha256(stage2) == sha256(stage3)`)**: `true`
-- Stage 1 emits `stage2.c` in `2.360 ms` (`10.4x` faster than Stage 0 Go frontend+emitter) and produces `47.9%` smaller C (`253,095 B` vs `485,766 B`).
+- Stage 1 emits `stage2.c` in `3.338 ms` (`9.8x` faster than Stage 0 Go frontend+emitter) and produces `50.0%` smaller C (`308,458 B` vs `617,518 B`).
+
+## Real Dogfood Proof: `@fsm` + `kdgrep`-Style OS/FS CLI (`stage3`)
+
+`stage3` compiles a real `@fsm` + `kdgrep`-style file-searching CLI exercising `@fsm(initial = Idle, terminal = "Done | Failed")`, `@transition(...)`, `ScanState_initial`, `ScanState_state_count`, `ScanState_is_terminal`, `ScanState_can_transition`, `ScanState_transition` (legal `?` chaining and illegal `.is_err()` rejection), `os::argc`/`os::argv`, `fs::exists`, `fs::read_file` into lexical `arena scratch(64KiB)`, `str::from_bytes`/`str::split_line`/`str::contains`/`str::slice`/`str::as_bytes`, `fs::write_file`, and multi-arg `{}` `println`:
+
+- **`stage3` emit time**: `0.418 ms`
+- **`ftlc -std=gnu23 -O3 -Wall -Wextra -Werror` compile time**: `8.438 ms`
+- **Compiled binary (`kdgrep_dogfood`)**: `5,952 B` static ELF, **`10 / 10` functions zero-alloc (`allocates: null`)**
+- **Live stdout** (against mixed `\r\n`/`\n` temp file with CLI args `KUDA_OK <in> <out>`):
+  ```text
+  MATCH 1: alpha: KUDA_OK first hit
+  MATCH 3: gamma: KUDA_OK second hit
+  SUMMARY lines=4 matches=2 states=5 terminal=true
+  ```
+- **Written output file (`fs::write_file` + `fs::exists`)**: `alpha`
 
 ## Non-Quine External Program & Contract Trap Proofs (`stage3`)
 
-`stage3` compiles an unseen multi-function Kuda program exercising `@wire(size = 8, align = 4)` structs with field defaults, `enum OpKind : i32`, `match`, fixed arrays (`[4]i64`), iterative Fibonacci (`fib_iter`), `for` loops, LIFO `defer` across nested block exit and early `return`, `arena scratch(BASE_ARENA)` with `alloc_zeroed`/`alloc_bytes`/`remaining()`/`reset()`, folded physical unit `const`s (`64KiB * 2`, `5s + 250ms`, `500us + 100ns`, `$12.50 + $2.25`, `1MiB + 512B`), `@requires(n > 0)` + `@requires("d != 0")`, `println` with `{}` format interpolation, and `assert`:
-
-- **Compiled binary (`novel`)**: `2,560 B` static ELF (`ftlc -std=gnu23 -O3 -Wall -Wextra -Werror`)
-- **Stdout**: `fib10=55 fib15=610 sum10=55 pkt=742 defer=93421 scale=50 arena=130976 dur=5250000000 tick=500100 money=1475 bytes=1049088` (exit code `0`, all 15 assertions pass)
-- **Live `@requires` contract trap**: `positive_double(0)` traps cleanly with non-zero exit and stderr `kuda-selfhost: contract @requires failed at line 3: n > 0`
+- **Novel program** (`@wire(size = 8, align = 4)` defaults, `enum`/`match`, `[4]i64`, `fib_iter`, `for`, LIFO `defer`, `arena scratch(BASE_ARENA)` w/ `64KiB * 2`, folded units `5s + 250ms` / `500us + 100ns` / `$12.50 + $2.25` / `1MiB + 512B`, `@requires(n > 0)` + `@requires("d != 0")`, `println("{}")`, 15 `assert`s): `2,560 B` static ELF, stdout `fib10=55 fib15=610 sum10=55 pkt=742 defer=93421 scale=50 arena=130976 dur=5250000000 tick=500100 money=1475 bytes=1049088` (exit `0`).
+- **Live `@requires` contract trap**: `positive_double(0)` traps cleanly with non-zero exit and stderr `kuda-selfhost: contract @requires failed at line 3: n > 0`.
 
 ## Negative Diagnostic Checks (`stage3`)
 
@@ -66,11 +80,11 @@ bash ./selfhost/run_bootstrap.sh
 - **FieldMap named declarations**: `121 / 121` (`taproot` == `c23`)
 - **Go S-expr SHA-256**: `1c70a0acd36efc065c3fc0a9983f1a522416d8a6b883e969287ee30e9b2656c1`
 - **C23 S-expr SHA-256**: `1c70a0acd36efc065c3fc0a9983f1a522416d8a6b883e969287ee30e9b2656c1`
-- **Parity elapsed time**: `25.222 ms`
+- **Parity elapsed time**: `27.293 ms`
 
 ## Go API (`package selfhost`)
 
 - `DefaultCompilerSource() []byte` — returns embedded `compiler.kd`
-- `RunBootstrap(ctx context.Context, opts BootstrapOptions) (*BootstrapReport, error)` — runs Stage 0 → 1 → 2 → 3 in a temp directory (or `opts.WorkDir`), verifies C and binary fixed points, compiles and runs the unseen novel program and live `@requires` trap check with `stage3`, checks negative diagnostics, and optionally runs `emit/c23parser` 100/100 CST parity.
+- `RunBootstrap(ctx context.Context, opts BootstrapOptions) (*BootstrapReport, error)` — runs Stage 0 → 1 → 2 → 3 in a temp directory (or `opts.WorkDir`), verifies C and binary fixed points, compiles and runs the unseen novel program, live `@requires` trap check, and `@fsm` + `kdgrep`-style OS/FS CLI dogfood binary with `stage3`, checks negative diagnostics, and optionally runs `emit/c23parser` 100/100 CST parity.
 
 No compiled binaries or generated `stage*.c` files are stored in the repository.

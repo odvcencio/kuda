@@ -105,6 +105,14 @@ type BootstrapReport struct {
 	NovelProgramBinBytes int    `json:"novel_program_bin_bytes"`
 	ContractTrapOK       bool   `json:"contract_trap_ok"`
 	ContractTrapStderr   string `json:"contract_trap_stderr,omitempty"`
+	DogfoodOK            bool   `json:"dogfood_ok"`
+	DogfoodBinBytes      int    `json:"dogfood_bin_bytes"`
+	DogfoodAllZeroAlloc  bool   `json:"dogfood_all_zero_alloc"`
+	DogfoodFuncCount     int    `json:"dogfood_func_count"`
+	DogfoodOutput        string `json:"dogfood_output,omitempty"`
+	DogfoodWrittenTag    string `json:"dogfood_written_tag,omitempty"`
+	DogfoodEmitMs        float64 `json:"dogfood_emit_ms"`
+	DogfoodCompileMs     float64 `json:"dogfood_compile_ms"`
 
 	NegativeDiagnosticsOK bool     `json:"negative_diagnostics_ok"`
 	NegativeDiagnostics   []string `json:"negative_diagnostics,omitempty"`
@@ -233,6 +241,80 @@ pub fn positive_double(n: i32) -> i32 {
 
 pub fn main() -> i32 {
     return positive_double(0);
+}
+`
+
+const defaultDogfoodProgram = `module kdgrep_fsm_dogfood;
+
+@fsm(initial = Idle, terminal = "Done | Failed")
+@transition("Idle -> Scanning", "Scanning -> Matched | Done | Failed", "Matched -> Scanning | Done")
+pub enum ScanState : u8 {
+    Idle = 0,
+    Scanning = 1,
+    Matched = 2,
+    Done = 3,
+    Failed = 4,
+}
+
+pub fn main() -> i32 {
+    if os::argc() < 4 {
+        eprintln("usage: kdgrep <pattern> <in_file> <out_file>");
+        return 2;
+    }
+    let pattern: str = os::argv(1);
+    let in_path: str = os::argv(2);
+    let out_path: str = os::argv(3);
+
+    if !fs::exists(in_path) {
+        return 3;
+    }
+
+    let mut st: ScanState = ScanState_initial();
+    assert(ScanState_state_count() == 5u32);
+    assert(!ScanState_is_terminal(st));
+    assert(ScanState_can_transition(ScanState::Idle, ScanState::Scanning));
+    assert(!ScanState_can_transition(ScanState::Idle, ScanState::Matched));
+    let bad = ScanState_transition(ScanState::Idle, ScanState::Matched);
+    assert(bad.is_err());
+
+    st = ScanState_transition(st, ScanState::Scanning)?;
+    let mut matches: i64 = 0;
+    let mut lines: i64 = 0;
+
+    arena scratch(64KiB) {
+        let mut first_tag: str = "";
+        let raw: []u8 = fs::read_file(scratch, in_path)?;
+        let text: str = str::from_bytes(raw);
+        let mut off: usize = 0;
+        while off < text.len {
+            let line: str = str::split_line(text, off);
+            lines += 1;
+            if str::contains(line, pattern) {
+                st = ScanState_transition(st, ScanState::Matched)?;
+                matches += 1;
+                if matches == 1 && line.len >= 5usize {
+                    first_tag = str::slice(line, 0, 5);
+                }
+                println("MATCH {}: {}", lines, line);
+                st = ScanState_transition(st, ScanState::Scanning)?;
+            }
+            off = off + line.len;
+            if off < text.len && text[off] == 13 {
+                off = off + 1;
+            }
+            if off < text.len && text[off] == 10 {
+                off = off + 1;
+            }
+        }
+        st = ScanState_transition(st, ScanState::Done)?;
+        assert(ScanState_is_terminal(st));
+        let wrote: usize = fs::write_file(out_path, str::as_bytes(first_tag))?;
+        assert(wrote == first_tag.len);
+        assert(fs::exists(out_path));
+    }
+
+    println("SUMMARY lines={} matches={} states={} terminal={}", lines, matches, ScanState_state_count(), ScanState_is_terminal(st));
+    return 0;
 }
 `
 
@@ -484,6 +566,62 @@ func RunBootstrap(ctx context.Context, opts BootstrapOptions) (*BootstrapReport,
 		return report, fmt.Errorf("selfhost: expected @requires trap at line 3, got err=%v stderr=%q", trapRunErr, report.ContractTrapStderr)
 	}
 	report.ContractTrapOK = true
+
+	// 4c. Real dogfood proof: compile & run an @fsm + kdgrep-style OS/FS CLI program via stage3.
+	dogfoodCBytes, dogfoodEmitMs, err := runCompilerFilter(ctx, stage3BinPath, []byte(defaultDogfoodProgram))
+	if err != nil {
+		return report, fmt.Errorf("selfhost: stage3 failed on dogfood program: %w", err)
+	}
+	report.DogfoodEmitMs = dogfoodEmitMs
+	dogfoodCPath := filepath.Join(workDir, "kdgrep_dogfood.c")
+	dogfoodBinPath := filepath.Join(workDir, "kdgrep_dogfood")
+	dogfoodBuild, err := c23.BuildCSource(ctx, string(dogfoodCBytes), c23.BuildOptions{
+		FTLCPath:         ftlcPath,
+		CSourcePath:      dogfoodCPath,
+		OutputPath:       dogfoodBinPath,
+		OptLevel:         "-O3",
+		NoCache:          true,
+		WarningsAsErrors: &werror,
+	})
+	if err != nil {
+		return report, fmt.Errorf("selfhost: ftlc failed on kdgrep_dogfood.c: %w\n--- kdgrep_dogfood.c ---\n%s", err, numberLines(dogfoodCBytes))
+	}
+	report.DogfoodCompileMs = float64(dogfoodBuild.CompileTime.Microseconds()) / 1000.0
+	report.DogfoodBinBytes = int(dogfoodBuild.BinarySize)
+	dfZero, dfFuncs, dfAllocs := auditAllocFacts(dogfoodBuild.FactsRaw)
+	report.DogfoodAllZeroAlloc = dfZero
+	report.DogfoodFuncCount = dfFuncs
+	if !dfZero {
+		return report, fmt.Errorf("selfhost: dogfood binary had heap-allocating functions: %v", dfAllocs)
+	}
+
+	inFile := filepath.Join(workDir, "sample.txt")
+	outFile := filepath.Join(workDir, "tag.out")
+	sampleInput := "alpha: KUDA_OK first hit\r\nbeta: nothing here\ngamma: KUDA_OK second hit\ndelta: done\n"
+	if err := os.WriteFile(inFile, []byte(sampleInput), 0o644); err != nil {
+		return report, fmt.Errorf("selfhost: write dogfood input: %w", err)
+	}
+	dfCmd := exec.CommandContext(ctx, dogfoodBinPath, "KUDA_OK", inFile, outFile)
+	var dfOut, dfErr bytes.Buffer
+	dfCmd.Stdout = &dfOut
+	dfCmd.Stderr = &dfErr
+	if err := dfCmd.Run(); err != nil {
+		return report, fmt.Errorf("selfhost: dogfood binary failed: %w (stdout=%q stderr=%q)\n--- kdgrep_dogfood.c ---\n%s", err, dfOut.String(), dfErr.String(), numberLines(dogfoodCBytes))
+	}
+	report.DogfoodOutput = dfOut.String()
+	wantDFOut := "MATCH 1: alpha: KUDA_OK first hit\nMATCH 3: gamma: KUDA_OK second hit\nSUMMARY lines=4 matches=2 states=5 terminal=true\n"
+	if report.DogfoodOutput != wantDFOut {
+		return report, fmt.Errorf("selfhost: dogfood stdout mismatch:\n got: %q\nwant: %q", report.DogfoodOutput, wantDFOut)
+	}
+	tagBytes, err := os.ReadFile(outFile)
+	if err != nil {
+		return report, fmt.Errorf("selfhost: read dogfood output file: %w", err)
+	}
+	report.DogfoodWrittenTag = string(tagBytes)
+	if report.DogfoodWrittenTag != "alpha" {
+		return report, fmt.Errorf("selfhost: dogfood written tag mismatch: got %q, want %q", report.DogfoodWrittenTag, "alpha")
+	}
+	report.DogfoodOK = true
 
 	// 5. Negative diagnostic checks against stage3.
 	if !opts.SkipNegativeChecks {

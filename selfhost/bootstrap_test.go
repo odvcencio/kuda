@@ -32,6 +32,9 @@ func TestSelfHostBootstrapFixedPoint(t *testing.T) {
 	if !report.ContractTrapOK {
 		t.Fatalf("expected @requires contract trap verification to pass")
 	}
+	if !report.DogfoodOK || !report.DogfoodAllZeroAlloc {
+		t.Fatalf("expected @fsm + kdgrep dogfood compilation/execution (zero-alloc) to pass: ok=%v zero_alloc=%v", report.DogfoodOK, report.DogfoodAllZeroAlloc)
+	}
 	if !report.NegativeDiagnosticsOK {
 		t.Fatalf("expected negative diagnostic checks to pass")
 	}
