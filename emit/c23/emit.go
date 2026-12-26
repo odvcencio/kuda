@@ -108,12 +108,17 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 	// Collect capability rows & derived compound C typedefs deterministically.
 	e.capTable = collectCapTable(workMod)
 	e.collectCompoundTypes()
+	feat := e.scanRuntimeFeatures()
+	e.feat = feat
+	if feat.needStrOps {
+		e.registerType(ir.OptionalOf(ir.TyI64))
+	}
 
-	needSandbox := opts.FreestandingSandbox || opts.AutoSeccompMain || len(e.capTable) > 0 || e.hasPlan9Stmts()
+	needSandbox := opts.FreestandingSandbox || opts.AutoSeccompMain || len(e.capTable) > 0 || feat.needPlan9NS
 	needConcurrency := e.hasConcurrency()
 
 	var b strings.Builder
-	emitRuntimePreamble(&b, workMod, needSandbox, needConcurrency)
+	emitRuntimePreamble(&b, workMod, needSandbox, needConcurrency, feat)
 
 	// Emit static read-only data segment if populated.
 	if len(workMod.Data) > 0 {
@@ -185,7 +190,8 @@ type emitter struct {
 	chanOrder  []string
 
 	curFunc        *ir.Func
-	deferStk       [][]ir.Stmt
+	deferStk       []deferEntry
+	feat           runtimeFeatures
 	tmpSeq         int
 	lastFile       string
 	lastLine       int
@@ -197,6 +203,11 @@ type emitter struct {
 	scopeRootStmts []ir.Stmt
 	altRRDecls     []string
 	hoistedDefs    strings.Builder
+}
+
+type deferEntry struct {
+	stmts     []ir.Stmt
+	restoreNS string
 }
 
 func sanitizeCIdent(s string) string {
@@ -730,39 +741,190 @@ func (e *emitter) scanStmtsForTypes(stmts []ir.Stmt) {
 	}
 }
 
-func (e *emitter) hasPlan9Stmts() bool {
-	var check func([]ir.Stmt) bool
-	check = func(stmts []ir.Stmt) bool {
-		for _, st := range stmts {
-			switch s := st.(type) {
-			case *ir.RforkBlock, *ir.MountStmt, *ir.BindStmt:
-				return true
-			case *ir.If:
-				if check(s.Then) || check(s.Else) {
-					return true
-				}
-			case *ir.While:
-				if check(s.Body) {
-					return true
-				}
-			case *ir.ForRange:
-				if check(s.Body) {
-					return true
-				}
-			case *ir.ArenaBlock:
-				if check(s.Body) {
-					return true
-				}
+func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
+	var feat runtimeFeatures
+	var scanExpr func(ir.Expr)
+	var scanStmts func([]ir.Stmt)
+
+	scanExpr = func(ex ir.Expr) {
+		if ex == nil {
+			return
+		}
+		switch x := ex.(type) {
+		case *ir.Unary:
+			scanExpr(x.Operand)
+		case *ir.Binary:
+			scanExpr(x.Left)
+			scanExpr(x.Right)
+		case *ir.Cast:
+			scanExpr(x.Src)
+		case *ir.FieldGet:
+			scanExpr(x.Base)
+		case *ir.IndexGet:
+			scanExpr(x.Base)
+			scanExpr(x.Index)
+		case *ir.StructLit:
+			for _, f := range x.Fields {
+				scanExpr(f.Val)
+			}
+		case *ir.ArrayLit:
+			for _, el := range x.Elems {
+				scanExpr(el)
+			}
+		case *ir.MakeEnum:
+			for _, p := range x.Payload {
+				scanExpr(p)
+			}
+		case *ir.TagOf:
+			scanExpr(x.Val)
+		case *ir.MemLoad:
+			scanExpr(x.Addr)
+		case *ir.MemEq:
+			scanExpr(x.A)
+			scanExpr(x.B)
+			scanExpr(x.Len)
+		case *ir.SliceMake:
+			scanExpr(x.Ptr)
+			scanExpr(x.Len)
+		case *ir.SlicePtr:
+			scanExpr(x.Slice)
+		case *ir.SliceLen:
+			scanExpr(x.Slice)
+		case *ir.SliceSub:
+			scanExpr(x.Slice)
+			scanExpr(x.Start)
+			scanExpr(x.End)
+		case *ir.SimdOp:
+			for _, a := range x.Args {
+				scanExpr(a)
+			}
+		case *ir.MathUnary:
+			scanExpr(x.Arg)
+		case *ir.MathBinary:
+			scanExpr(x.A)
+			scanExpr(x.B)
+		case *ir.ChanMake:
+			scanExpr(x.Cap)
+		case *ir.RecvExpr:
+			scanExpr(x.Channel)
+		case *ir.TryExpr:
+			scanExpr(x.Operand)
+		case *ir.Call:
+			switch {
+			case strings.HasPrefix(x.FuncName, "p9::"),
+				strings.HasPrefix(x.FuncName, "memfs::"),
+				x.FuncName == "plan9::open",
+				x.FuncName == "plan9::read",
+				x.FuncName == "plan9::write",
+				x.FuncName == "plan9::stat",
+				x.FuncName == "plan9::walk",
+				x.FuncName == "plan9::ctl":
+				feat.needPlan9NS = true
+			case x.FuncName == "str::eq", x.FuncName == "str::starts_with", x.FuncName == "str::contains",
+				x.FuncName == "str::index_of", x.FuncName == "str::parse_i64",
+				x.FuncName == "str.eq", x.FuncName == "str.starts_with", x.FuncName == "str.contains",
+				x.FuncName == "str.index_of", x.FuncName == "str.parse_i64":
+				feat.needStrOps = true
+			case x.FuncName == "arena::alloc_bytes", x.FuncName == "arena::remaining",
+				x.FuncName == "Arena.alloc_bytes", x.FuncName == "Arena.remaining",
+				x.FuncName == "&mut Arena.alloc_bytes", x.FuncName == "&mut Arena.remaining":
+				feat.needArenaOps = true
+			case x.FuncName == "money_mul_bps", x.FuncName == "money::mul_bps", x.FuncName == "Money.mul_bps":
+				feat.needMoneyBps = true
+			}
+			for _, a := range x.Args {
+				scanExpr(a)
 			}
 		}
-		return false
 	}
-	for _, fn := range e.mod.Funcs {
-		if check(fn.Body) {
-			return true
+
+	scanStmts = func(stmts []ir.Stmt) {
+		for _, st := range stmts {
+			switch s := st.(type) {
+			case *ir.LocalSet:
+				scanExpr(s.Val)
+			case *ir.GlobalSet:
+				scanExpr(s.Val)
+			case *ir.FieldSet:
+				scanExpr(s.Base)
+				scanExpr(s.Val)
+			case *ir.IndexSet:
+				scanExpr(s.Base)
+				scanExpr(s.Index)
+				scanExpr(s.Val)
+			case *ir.MemStore:
+				scanExpr(s.Addr)
+				scanExpr(s.Val)
+			case *ir.MemCopy:
+				scanExpr(s.Dst)
+				scanExpr(s.Src)
+				scanExpr(s.Len)
+			case *ir.MemZero:
+				scanExpr(s.Dst)
+				scanExpr(s.Len)
+			case *ir.If:
+				scanExpr(s.Cond)
+				scanStmts(s.Then)
+				scanStmts(s.Else)
+			case *ir.While:
+				scanExpr(s.Cond)
+				scanStmts(s.Body)
+			case *ir.ForRange:
+				scanExpr(s.Start)
+				scanExpr(s.End)
+				scanStmts(s.Body)
+			case *ir.Switch:
+				scanExpr(s.Scrutinee)
+				for _, c := range s.Cases {
+					scanStmts(c.Body)
+				}
+				scanStmts(s.Default)
+			case *ir.Return:
+				scanExpr(s.Val)
+			case *ir.Fail:
+				scanExpr(s.Val)
+			case *ir.Defer:
+				scanStmts(s.Body)
+			case *ir.ArenaBlock:
+				scanExpr(s.Capacity)
+				scanStmts(s.Body)
+			case *ir.RforkBlock:
+				feat.needPlan9NS = true
+				scanExpr(s.Flags)
+				scanStmts(s.Body)
+			case *ir.MountStmt:
+				feat.needPlan9NS = true
+				scanExpr(s.Source)
+				scanExpr(s.Target)
+				scanExpr(s.Flags)
+			case *ir.BindStmt:
+				feat.needPlan9NS = true
+				scanExpr(s.Source)
+				scanExpr(s.Target)
+				scanExpr(s.Flags)
+			case *ir.ParBlock:
+				for _, br := range s.Branches {
+					scanStmts(br)
+				}
+			case *ir.AltBlock:
+				for _, arm := range s.Arms {
+					scanExpr(arm.Channel)
+					scanExpr(arm.SendVal)
+					scanStmts(arm.Body)
+				}
+			case *ir.SendStmt:
+				scanExpr(s.Channel)
+				scanExpr(s.Val)
+			case *ir.Eval:
+				scanExpr(s.Expr)
+			}
 		}
 	}
-	return false
+
+	for _, fn := range e.mod.Funcs {
+		scanStmts(fn.Body)
+	}
+	return feat
 }
 
 func collectCapTable(mod *ir.Module) []ir.UsesRow {
@@ -976,6 +1138,12 @@ func (e *emitter) emitCompoundTypedefs(b *strings.Builder) {
 	for _, k := range e.optOrder {
 		t := e.optTypes[k]
 		if t.Elem == nil {
+			continue
+		}
+		if k == "opt_i64" {
+			b.WriteString("#ifndef KD_OPT_I64_DEFINED\n#define KD_OPT_I64_DEFINED 1\n")
+			fmt.Fprintf(b, "typedef struct { bool has_val; %s; } kd_%s;\n", e.cDecl(*t.Elem, "val"), k)
+			b.WriteString("#endif\n")
 			continue
 		}
 		fmt.Fprintf(b, "typedef struct { bool has_val; %s; } kd_%s;\n", e.cDecl(*t.Elem, "val"), k)
@@ -1330,10 +1498,13 @@ func (e *emitter) emitStmts(b *strings.Builder, stmts []ir.Stmt, depth int) erro
 			return err
 		}
 	}
-	// Run defers registered in this block when falling off the end.
+	// Run defers and lexical namespace restores registered in this block when falling off the end.
 	if len(e.deferStk) > baseDeferLen && !stmtsEndWithReturn(stmts) {
 		for i := len(e.deferStk) - 1; i >= baseDeferLen; i-- {
-			if err := e.emitStmts(b, e.deferStk[i], depth); err != nil {
+			ent := e.deferStk[i]
+			if ent.restoreNS != "" {
+				fmt.Fprintf(b, "%s_kd_ns_cur = %s;\n", indentStr(depth), ent.restoreNS)
+			} else if err := e.emitStmts(b, ent.stmts, depth); err != nil {
 				return err
 			}
 		}
@@ -1345,8 +1516,13 @@ func (e *emitter) emitStmts(b *strings.Builder, stmts []ir.Stmt, depth int) erro
 func (e *emitter) emitAllDefers(b *strings.Builder, depth int) error {
 	for i := len(e.deferStk) - 1; i >= 0; i-- {
 		saved := e.deferStk
+		ent := saved[i]
+		if ent.restoreNS != "" {
+			fmt.Fprintf(b, "%s_kd_ns_cur = %s;\n", indentStr(depth), ent.restoreNS)
+			continue
+		}
 		e.deferStk = nil
-		err := e.emitStmts(b, saved[i], depth)
+		err := e.emitStmts(b, ent.stmts, depth)
 		e.deferStk = saved
 		if err != nil {
 			return err
@@ -1644,7 +1820,7 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		return nil
 
 	case *ir.Defer:
-		e.deferStk = append(e.deferStk, s.Body)
+		e.deferStk = append(e.deferStk, deferEntry{stmts: s.Body})
 		return nil
 
 	case *ir.Return:
@@ -1745,7 +1921,9 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		return nil
 
 	case *ir.RforkBlock:
-		fmt.Fprintf(b, "%s{ /* rfork lexical namespace block */\n", ind)
+		e.tmpSeq++
+		saveVar := fmt.Sprintf("_kd_ns_saved_%d", e.tmpSeq)
+		fmt.Fprintf(b, "%s{ /* rfork lexical namespace block (zero-alloc stack snapshot) */\n", ind)
 		if s.Flags != nil {
 			flagStr, err := e.emitExpr(s.Flags)
 			if err != nil {
@@ -1753,18 +1931,26 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			}
 			fmt.Fprintf(b, "%s    [[maybe_unused]] uint64_t _kd_rfork_flags = (uint64_t)(%s);\n", ind, flagStr)
 		}
+		fmt.Fprintf(b, "%s    kd_ns_t %s = _kd_ns_cur;\n", ind, saveVar)
+		baseDefer := len(e.deferStk)
+		e.deferStk = append(e.deferStk, deferEntry{restoreNS: saveVar})
 		if err := e.emitStmts(b, s.Body, depth+1); err != nil {
+			e.deferStk = e.deferStk[:baseDefer]
 			return err
+		}
+		e.deferStk = e.deferStk[:baseDefer]
+		if !stmtsEndWithReturn(s.Body) {
+			fmt.Fprintf(b, "%s    _kd_ns_cur = %s;\n", ind, saveVar)
 		}
 		fmt.Fprintf(b, "%s}\n", ind)
 		return nil
 
 	case *ir.MountStmt:
-		src, err := e.emitExpr(s.Source)
+		src, err := e.emitPlan9PathExpr(s.Source)
 		if err != nil {
 			return err
 		}
-		dst, err := e.emitExpr(s.Target)
+		dst, err := e.emitPlan9PathExpr(s.Target)
 		if err != nil {
 			return err
 		}
@@ -1779,11 +1965,11 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		return nil
 
 	case *ir.BindStmt:
-		src, err := e.emitExpr(s.Source)
+		src, err := e.emitPlan9PathExpr(s.Source)
 		if err != nil {
 			return err
 		}
-		dst, err := e.emitExpr(s.Target)
+		dst, err := e.emitPlan9PathExpr(s.Target)
 		if err != nil {
 			return err
 		}
@@ -1987,12 +2173,14 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		if (baseTy.Kind == ir.TypeSlice || baseTy.Kind == ir.TypeStr) && x.Field == "ptr" {
 			return fmt.Sprintf("((%s).ptr)", base), nil
 		}
-		if baseTy.Kind == ir.TypeVec4f {
+		if baseTy.Kind == ir.TypeVec4f || baseTy.Kind == ir.TypeVec4i {
 			if idx, ok := vec4FieldIndex(x.Field); ok {
 				return fmt.Sprintf("((%s)[%d])", base, idx), nil
 			}
-			if swiz, ok := vec4Swizzle(base, x.Field); ok {
-				return swiz, nil
+			if baseTy.Kind == ir.TypeVec4f {
+				if swiz, ok := vec4Swizzle(base, x.Field); ok {
+					return swiz, nil
+				}
 			}
 		}
 		op := "."
@@ -2303,6 +2491,39 @@ func (e *emitter) emitFieldInitValue(fl ir.FieldLayout, vExpr ir.Expr) (string, 
 	return s, nil
 }
 
+func (e *emitter) emitPlan9PathExpr(ex ir.Expr) (string, error) {
+	s, err := e.emitExpr(ex)
+	if err != nil {
+		return "", err
+	}
+	if ex.Type().Kind == ir.TypeAny {
+		return fmt.Sprintf("({ const char *_kd_pp = (const char *)(%s); _kd_pp ? (kd_str_t){ .ptr = (const uint8_t *)_kd_pp, .len = strlen(_kd_pp) } : (kd_str_t){ .ptr = (const uint8_t *)\"memfs:/\", .len = 7u }; })", s), nil
+	}
+	return s, nil
+}
+
+func (e *emitter) emitSimdPtrExpr(ex ir.Expr, arg string) string {
+	switch ex.Type().Kind {
+	case ir.TypeSlice, ir.TypeStr:
+		return fmt.Sprintf("(%s).ptr", arg)
+	case ir.TypeArray, ir.TypePtr, ir.TypeRef, ir.TypeAny:
+		return arg
+	default:
+		return fmt.Sprintf("(const void *)(uintptr_t)(%s)", arg)
+	}
+}
+
+func (e *emitter) emitSimdMutPtrExpr(ex ir.Expr, arg string) string {
+	switch ex.Type().Kind {
+	case ir.TypeSlice:
+		return fmt.Sprintf("(%s).ptr", arg)
+	case ir.TypeArray, ir.TypePtr, ir.TypeRef, ir.TypeAny:
+		return arg
+	default:
+		return fmt.Sprintf("(void *)(uintptr_t)(%s)", arg)
+	}
+}
+
 func (e *emitter) emitSimdOp(x *ir.SimdOp) (string, error) {
 	args := make([]string, len(x.Args))
 	for i, a := range x.Args {
@@ -2313,6 +2534,42 @@ func (e *emitter) emitSimdOp(x *ir.SimdOp) (string, error) {
 		args[i] = s
 	}
 	switch x.Op {
+	case "make":
+		switch x.Ty.Kind {
+		case ir.TypeVec4i:
+			if len(args) != 4 {
+				return "", fmt.Errorf("emit/c23: simd make vec4i requires 4 args")
+			}
+			return fmt.Sprintf("((kd_vec4i){ (int32_t)(%s), (int32_t)(%s), (int32_t)(%s), (int32_t)(%s) })",
+				args[0], args[1], args[2], args[3]), nil
+		case ir.TypeVec16u8:
+			if len(args) != 16 {
+				return "", fmt.Errorf("emit/c23: simd make vec16u8 requires 16 args")
+			}
+			castArgs := make([]string, 16)
+			for i := 0; i < 16; i++ {
+				castArgs[i] = fmt.Sprintf("(uint8_t)(%s)", args[i])
+			}
+			return fmt.Sprintf("((kd_vec16u8){ %s })", strings.Join(castArgs, ", ")), nil
+		case ir.TypeMat4f:
+			if len(args) == 4 {
+				return fmt.Sprintf("((kd_mat4f){ .col = { %s, %s, %s, %s } })", args[0], args[1], args[2], args[3]), nil
+			}
+			if len(args) == 16 {
+				return fmt.Sprintf("((kd_mat4f){ .col = { { (float)(%s), (float)(%s), (float)(%s), (float)(%s) }, { (float)(%s), (float)(%s), (float)(%s), (float)(%s) }, { (float)(%s), (float)(%s), (float)(%s), (float)(%s) }, { (float)(%s), (float)(%s), (float)(%s), (float)(%s) } } })",
+					args[0], args[1], args[2], args[3],
+					args[4], args[5], args[6], args[7],
+					args[8], args[9], args[10], args[11],
+					args[12], args[13], args[14], args[15]), nil
+			}
+			return "", fmt.Errorf("emit/c23: simd make mat4f requires 4 vec4f cols or 16 f32 scalars")
+		default:
+			if len(args) != 4 {
+				return "", fmt.Errorf("emit/c23: simd make vec4f requires 4 args")
+			}
+			return fmt.Sprintf("((kd_vec4f){ (float)(%s), (float)(%s), (float)(%s), (float)(%s) })",
+				args[0], args[1], args[2], args[3]), nil
+		}
 	case "splat":
 		if len(args) != 1 {
 			return "", fmt.Errorf("emit/c23: simd splat requires 1 arg")
@@ -2322,30 +2579,171 @@ func (e *emitter) emitSimdOp(x *ir.SimdOp) (string, error) {
 			return fmt.Sprintf("kd_vec4i_splat((int32_t)(%s))", args[0]), nil
 		case ir.TypeVec16u8:
 			return fmt.Sprintf("kd_vec16u8_splat((uint8_t)(%s))", args[0]), nil
+		case ir.TypeMat4f:
+			return fmt.Sprintf("({ kd_vec4f _kd_c = kd_vec4f_splat((float)(%s)); (kd_mat4f){ .col = { _kd_c, _kd_c, _kd_c, _kd_c } }; })", args[0]), nil
 		default:
 			return fmt.Sprintf("kd_vec4f_splat((float)(%s))", args[0]), nil
 		}
 	case "add":
+		if len(args) != 2 {
+			return "", fmt.Errorf("emit/c23: simd add requires 2 args")
+		}
+		if x.Ty.Kind == ir.TypeMat4f {
+			return fmt.Sprintf("kd_mat4f_add(%s, %s)", args[0], args[1]), nil
+		}
 		return fmt.Sprintf("((%s) + (%s))", args[0], args[1]), nil
 	case "sub":
+		if len(args) != 2 {
+			return "", fmt.Errorf("emit/c23: simd sub requires 2 args")
+		}
+		if x.Ty.Kind == ir.TypeMat4f {
+			return fmt.Sprintf("kd_mat4f_sub(%s, %s)", args[0], args[1]), nil
+		}
 		return fmt.Sprintf("((%s) - (%s))", args[0], args[1]), nil
 	case "mul":
-		if len(args) == 2 && x.Args[0].Type().Kind == ir.TypeMat4f && x.Args[1].Type().Kind == ir.TypeVec4f {
+		if len(args) != 2 {
+			return "", fmt.Errorf("emit/c23: simd mul requires 2 args")
+		}
+		if x.Args[0].Type().Kind == ir.TypeMat4f && x.Args[1].Type().Kind == ir.TypeVec4f {
 			return fmt.Sprintf("kd_mat4f_mul_vec4(%s, %s)", args[0], args[1]), nil
 		}
+		if x.Args[0].Type().Kind == ir.TypeMat4f && x.Args[1].Type().Kind == ir.TypeMat4f {
+			return fmt.Sprintf("kd_mat4f_mul(%s, %s)", args[0], args[1]), nil
+		}
 		return fmt.Sprintf("((%s) * (%s))", args[0], args[1]), nil
+	case "mat4_mul":
+		if len(args) != 2 {
+			return "", fmt.Errorf("emit/c23: simd mat4_mul requires 2 args")
+		}
+		if x.Args[1].Type().Kind == ir.TypeVec4f {
+			return fmt.Sprintf("kd_mat4f_mul_vec4(%s, %s)", args[0], args[1]), nil
+		}
+		return fmt.Sprintf("kd_mat4f_mul(%s, %s)", args[0], args[1]), nil
+	case "div":
+		if len(args) != 2 {
+			return "", fmt.Errorf("emit/c23: simd div requires 2 args")
+		}
+		return fmt.Sprintf("((%s) / (%s))", args[0], args[1]), nil
 	case "fma":
+		if len(args) != 3 {
+			return "", fmt.Errorf("emit/c23: simd fma requires 3 args")
+		}
+		if x.Ty.Kind == ir.TypeVec4i {
+			return fmt.Sprintf("kd_vec4i_fma(%s, %s, %s)", args[0], args[1], args[2]), nil
+		}
 		return fmt.Sprintf("kd_vec4f_fma(%s, %s, %s)", args[0], args[1], args[2]), nil
 	case "dot":
+		if len(args) != 2 {
+			return "", fmt.Errorf("emit/c23: simd dot requires 2 args")
+		}
+		if x.Args[0].Type().Kind == ir.TypeVec4i {
+			return fmt.Sprintf("kd_vec4i_dot(%s, %s)", args[0], args[1]), nil
+		}
 		return fmt.Sprintf("kd_vec4f_dot(%s, %s)", args[0], args[1]), nil
+	case "cross":
+		if len(args) != 2 {
+			return "", fmt.Errorf("emit/c23: simd cross requires 2 args")
+		}
+		return fmt.Sprintf("kd_vec4f_cross(%s, %s)", args[0], args[1]), nil
 	case "min":
-		return fmt.Sprintf("kd_vec4f_min(%s, %s)", args[0], args[1]), nil
+		if len(args) != 2 {
+			return "", fmt.Errorf("emit/c23: simd min requires 2 args")
+		}
+		switch x.Ty.Kind {
+		case ir.TypeVec4i:
+			return fmt.Sprintf("kd_vec4i_min(%s, %s)", args[0], args[1]), nil
+		case ir.TypeVec16u8:
+			return fmt.Sprintf("kd_vec16u8_min(%s, %s)", args[0], args[1]), nil
+		default:
+			return fmt.Sprintf("kd_vec4f_min(%s, %s)", args[0], args[1]), nil
+		}
 	case "max":
-		return fmt.Sprintf("kd_vec4f_max(%s, %s)", args[0], args[1]), nil
+		if len(args) != 2 {
+			return "", fmt.Errorf("emit/c23: simd max requires 2 args")
+		}
+		switch x.Ty.Kind {
+		case ir.TypeVec4i:
+			return fmt.Sprintf("kd_vec4i_max(%s, %s)", args[0], args[1]), nil
+		case ir.TypeVec16u8:
+			return fmt.Sprintf("kd_vec16u8_max(%s, %s)", args[0], args[1]), nil
+		default:
+			return fmt.Sprintf("kd_vec4f_max(%s, %s)", args[0], args[1]), nil
+		}
+	case "clamp":
+		if len(args) != 3 {
+			return "", fmt.Errorf("emit/c23: simd clamp requires 3 args")
+		}
+		switch x.Ty.Kind {
+		case ir.TypeVec4i:
+			return fmt.Sprintf("kd_vec4i_clamp(%s, %s, %s)", args[0], args[1], args[2]), nil
+		case ir.TypeVec16u8:
+			return fmt.Sprintf("kd_vec16u8_clamp(%s, %s, %s)", args[0], args[1], args[2]), nil
+		default:
+			return fmt.Sprintf("kd_vec4f_clamp(%s, %s, %s)", args[0], args[1], args[2]), nil
+		}
+	case "hsum":
+		if len(args) != 1 {
+			return "", fmt.Errorf("emit/c23: simd hsum requires 1 arg")
+		}
+		switch x.Args[0].Type().Kind {
+		case ir.TypeVec4i:
+			return fmt.Sprintf("kd_vec4i_hsum(%s)", args[0]), nil
+		case ir.TypeVec16u8:
+			return fmt.Sprintf("kd_vec16u8_hsum(%s)", args[0]), nil
+		default:
+			return fmt.Sprintf("kd_vec4f_hsum(%s)", args[0]), nil
+		}
+	case "lane0":
+		return fmt.Sprintf("((%s)[0])", args[0]), nil
+	case "lane1":
+		return fmt.Sprintf("((%s)[1])", args[0]), nil
+	case "lane2":
+		return fmt.Sprintf("((%s)[2])", args[0]), nil
+	case "lane3":
+		return fmt.Sprintf("((%s)[3])", args[0]), nil
+	case "lane":
+		if len(args) != 2 {
+			return "", fmt.Errorf("emit/c23: simd lane requires 2 args")
+		}
+		return fmt.Sprintf("((%s)[(size_t)(%s)])", args[0], args[1]), nil
 	case "load":
-		return fmt.Sprintf("kd_vec4f_load((const float *)(%s))", args[0]), nil
+		if len(args) < 1 || len(args) > 2 {
+			return "", fmt.Errorf("emit/c23: simd load requires 1 or 2 args")
+		}
+		ptr := e.emitSimdPtrExpr(x.Args[0], args[0])
+		if len(args) == 2 {
+			ptr = fmt.Sprintf("((const uint8_t *)(uintptr_t)(%s) + (size_t)(%s))", ptr, args[1])
+		}
+		switch x.Ty.Kind {
+		case ir.TypeVec4i:
+			return fmt.Sprintf("kd_vec4i_load(%s)", ptr), nil
+		case ir.TypeVec16u8:
+			return fmt.Sprintf("kd_vec16u8_load(%s)", ptr), nil
+		case ir.TypeMat4f:
+			return fmt.Sprintf("kd_mat4f_load(%s)", ptr), nil
+		default:
+			return fmt.Sprintf("kd_vec4f_load(%s)", ptr), nil
+		}
 	case "store":
-		return fmt.Sprintf("kd_vec4f_store((float *)(%s), %s)", args[0], args[1]), nil
+		if len(args) < 2 || len(args) > 3 {
+			return "", fmt.Errorf("emit/c23: simd store requires 2 or 3 args")
+		}
+		ptr := e.emitSimdMutPtrExpr(x.Args[0], args[0])
+		valIdx := 1
+		if len(args) == 3 {
+			ptr = fmt.Sprintf("((uint8_t *)(uintptr_t)(%s) + (size_t)(%s))", ptr, args[1])
+			valIdx = 2
+		}
+		switch x.Args[valIdx].Type().Kind {
+		case ir.TypeVec4i:
+			return fmt.Sprintf("kd_vec4i_store(%s, %s)", ptr, args[valIdx]), nil
+		case ir.TypeVec16u8:
+			return fmt.Sprintf("kd_vec16u8_store(%s, %s)", ptr, args[valIdx]), nil
+		case ir.TypeMat4f:
+			return fmt.Sprintf("kd_mat4f_store(%s, %s)", ptr, args[valIdx]), nil
+		default:
+			return fmt.Sprintf("kd_vec4f_store(%s, %s)", ptr, args[valIdx]), nil
+		}
 	default:
 		return "", fmt.Errorf("emit/c23: unsupported SimdOp %q", x.Op)
 	}
@@ -2385,15 +2783,106 @@ func (e *emitter) emitCall(x *ir.Call) (string, error) {
 			return fmt.Sprintf("((%s){ .err = 0, .val = kd_clock_mono_ns() })", e.cType(x.Ty)), nil
 		}
 		return "kd_clock_mono_ns()", nil
-	case "plan9::open":
+	case "p9::open", "plan9::open":
+		if e.feat.needPlan9NS && len(args) >= 1 {
+			modeExpr := "0ULL"
+			if len(args) >= 2 {
+				modeExpr = fmt.Sprintf("(uint64_t)(%s)", args[1])
+			}
+			call := fmt.Sprintf("kd_p9_open(%s, %s)", args[0], modeExpr)
+			if x.Ty.Kind == ir.TypeResult {
+				return fmt.Sprintf("({ kd_fid_t _kd_f = %s; (%s){ .err = _kd_f == KD_FID_NONE ? 2 : 0, .val = _kd_f }; })",
+					call, e.cType(x.Ty)), nil
+			}
+			return call, nil
+		}
 		if x.Ty.Kind == ir.TypeResult {
 			return fmt.Sprintf("((%s){ .err = 0, .val = (kd_fid_t)1u })", e.cType(x.Ty)), nil
 		}
 		return "((kd_fid_t)1u)", nil
-	case "plan9::clunk", "clunk":
+	case "p9::read", "plan9::read":
+		if e.feat.needPlan9NS && len(args) >= 2 {
+			var call string
+			if len(args) >= 3 {
+				call = fmt.Sprintf("kd_p9_read((kd_fid_t)(%s), (uint8_t *)(%s), (size_t)(%s))", args[0], args[1], args[2])
+			} else if x.Args[1].Type().Kind == ir.TypeArray {
+				call = fmt.Sprintf("kd_p9_read((kd_fid_t)(%s), (uint8_t *)(%s), sizeof(%s))", args[0], args[1], args[1])
+			} else {
+				call = fmt.Sprintf("({ %s _kd_rb = (%s); kd_p9_read((kd_fid_t)(%s), (uint8_t *)(uintptr_t)_kd_rb.ptr, _kd_rb.len); })",
+					e.cType(x.Args[1].Type()), args[1], args[0])
+			}
+			if x.Ty.Kind == ir.TypeResult {
+				return fmt.Sprintf("({ int64_t _kd_rn = %s; (%s){ .err = _kd_rn < 0 ? 13 : 0, .val = (%s)_kd_rn }; })",
+					call, e.cType(x.Ty), e.cType(*x.Ty.Elem)), nil
+			}
+			return call, nil
+		}
+	case "p9::write", "plan9::write":
+		if e.feat.needPlan9NS && len(args) >= 2 {
+			var call string
+			if len(args) >= 3 {
+				call = fmt.Sprintf("kd_p9_write((kd_fid_t)(%s), (const uint8_t *)(%s), (size_t)(%s))", args[0], args[1], args[2])
+			} else if x.Args[1].Type().Kind == ir.TypeArray {
+				call = fmt.Sprintf("kd_p9_write((kd_fid_t)(%s), (const uint8_t *)(%s), sizeof(%s))", args[0], args[1], args[1])
+			} else {
+				call = fmt.Sprintf("({ %s _kd_wb = (%s); kd_p9_write((kd_fid_t)(%s), (const uint8_t *)_kd_wb.ptr, _kd_wb.len); })",
+					e.cType(x.Args[1].Type()), args[1], args[0])
+			}
+			if x.Ty.Kind == ir.TypeResult {
+				return fmt.Sprintf("({ int64_t _kd_wn = %s; (%s){ .err = _kd_wn < 0 ? 13 : 0, .val = (%s)_kd_wn }; })",
+					call, e.cType(x.Ty), e.cType(*x.Ty.Elem)), nil
+			}
+			return call, nil
+		}
+	case "p9::stat", "plan9::stat":
+		if e.feat.needPlan9NS && len(args) >= 1 {
+			call := fmt.Sprintf("kd_p9_stat((kd_fid_t)(%s))", args[0])
+			if x.Ty.Kind == ir.TypeResult {
+				return fmt.Sprintf("({ int64_t _kd_sn = %s; (%s){ .err = _kd_sn < 0 ? 9 : 0, .val = (%s)_kd_sn }; })",
+					call, e.cType(x.Ty), e.cType(*x.Ty.Elem)), nil
+			}
+			return call, nil
+		}
+	case "p9::walk", "plan9::walk":
+		if e.feat.needPlan9NS && len(args) >= 2 {
+			call := fmt.Sprintf("kd_p9_walk((kd_fid_t)(%s), %s)", args[0], args[1])
+			if x.Ty.Kind == ir.TypeResult {
+				return fmt.Sprintf("({ kd_fid_t _kd_wf = %s; (%s){ .err = _kd_wf == KD_FID_NONE ? 2 : 0, .val = _kd_wf }; })",
+					call, e.cType(x.Ty)), nil
+			}
+			return call, nil
+		}
+	case "p9::ctl", "plan9::ctl":
+		if e.feat.needPlan9NS && len(args) >= 2 {
+			var call string
+			if x.Args[1].Type().Kind == ir.TypeStr {
+				call = fmt.Sprintf("kd_p9_ctl_str((kd_fid_t)(%s), %s)", args[0], args[1])
+			} else {
+				call = fmt.Sprintf("kd_p9_ctl((kd_fid_t)(%s), (int64_t)(%s))", args[0], args[1])
+			}
+			if x.Ty.Kind == ir.TypeResult {
+				return fmt.Sprintf("({ int64_t _kd_cn = %s; (%s){ .err = _kd_cn < 0 ? 22 : 0, .val = (%s)_kd_cn }; })",
+					call, e.cType(x.Ty), e.cType(*x.Ty.Elem)), nil
+			}
+			return call, nil
+		}
+	case "p9::clunk", "plan9::clunk", "clunk":
 		if len(args) == 1 {
+			if e.feat.needPlan9NS {
+				return fmt.Sprintf("kd_p9_clunk((kd_fid_t)(%s))", args[0]), nil
+			}
 			return fmt.Sprintf("kd_plan9_clunk(%s)", args[0]), nil
 		}
+	case "memfs::new", "memfs::faulty":
+		if x.Ty.Kind == ir.TypeAny {
+			return "((void *)\"memfs:/\")", nil
+		}
+		return "((kd_str_t){ .ptr = (const uint8_t *)\"memfs:/\", .len = 7u })", nil
+	case "memfs::reset":
+		if e.feat.needPlan9NS {
+			return "kd_memfs_reset()", nil
+		}
+		return "(void)0", nil
 	case "plan9::sandbox_self", "cells::install_sandbox":
 		if len(e.capTable) > 0 {
 			return "kd_install_synthesized_sandbox(kd_cap_table, kd_cap_table_len)", nil
@@ -2403,6 +2892,42 @@ func (e *emitter) emitCall(x *ir.Call) (string, error) {
 		if len(args) == 1 {
 			return fmt.Sprintf("kd_str_as_bytes(%s)", args[0]), nil
 		}
+	case "str::eq", "str.eq":
+		if len(args) == 2 {
+			return fmt.Sprintf("kd_str_eq(%s, %s)", args[0], args[1]), nil
+		}
+	case "str::starts_with", "str.starts_with":
+		if len(args) == 2 {
+			return fmt.Sprintf("kd_str_starts_with(%s, %s)", args[0], args[1]), nil
+		}
+	case "str::contains", "str.contains":
+		if len(args) == 2 {
+			return fmt.Sprintf("kd_str_contains(%s, %s)", args[0], args[1]), nil
+		}
+	case "str::index_of", "str.index_of":
+		if len(args) == 2 {
+			return fmt.Sprintf("kd_str_index_of(%s, %s)", args[0], args[1]), nil
+		}
+	case "str::parse_i64", "str.parse_i64":
+		if len(args) == 1 {
+			return fmt.Sprintf("kd_str_parse_i64(%s)", args[0]), nil
+		}
+	case "money_mul_bps", "money::mul_bps", "Money.mul_bps":
+		if len(args) == 2 {
+			return fmt.Sprintf("kd_money_mul_bps((kd_money_t)(%s), (int64_t)(%s))", args[0], args[1]), nil
+		}
+	case "is_some", "opt::is_some":
+		if len(args) == 1 {
+			return e.emitOptIsSome(x.Args[0].Type(), args[0]), nil
+		}
+	case "is_none", "opt::is_none":
+		if len(args) == 1 {
+			return fmt.Sprintf("(!(%s))", e.emitOptIsSome(x.Args[0].Type(), args[0])), nil
+		}
+	case "unwrap_or", "opt::unwrap_or":
+		if len(args) == 2 {
+			return e.emitOptUnwrapOr(x.Args[0].Type(), args[0], args[1]), nil
+		}
 	case "some":
 		if len(args) == 1 {
 			if isNicheOptional(x.Ty) || x.Ty.Kind != ir.TypeOptional {
@@ -2410,6 +2935,8 @@ func (e *emitter) emitCall(x *ir.Call) (string, error) {
 			}
 			return fmt.Sprintf("((%s){ .has_val = true, .val = %s })", e.cType(x.Ty), args[0]), nil
 		}
+	case "none", "opt::none":
+		return e.zeroValue(x.Ty), nil
 	case "wire::read_u16le":
 		return fmt.Sprintf("kd_load_u16le((%s).ptr)", args[0]), nil
 	case "wire::read_u32le":
@@ -2458,6 +2985,22 @@ func (e *emitter) emitCall(x *ir.Call) (string, error) {
 				args[1], e.cType(x.Ty), arenaPtr, align), nil
 		}
 		return fmt.Sprintf("kd_arena_alloc_zeroed(%s, (size_t)(%s), %s)", arenaPtr, args[1], align), nil
+	case "arena::alloc_bytes", "Arena.alloc_bytes", "&mut Arena.alloc_bytes":
+		if len(args) == 2 {
+			arenaPtr := "&(" + args[0] + ")"
+			if x.Args[0].Type().Kind == ir.TypePtr || x.Args[0].Type().Kind == ir.TypeRef {
+				arenaPtr = "(" + args[0] + ")"
+			}
+			return fmt.Sprintf("kd_arena_alloc_bytes(%s, (size_t)(%s))", arenaPtr, args[1]), nil
+		}
+	case "arena::remaining", "Arena.remaining", "&mut Arena.remaining":
+		if len(args) == 1 {
+			arenaPtr := "&(" + args[0] + ")"
+			if x.Args[0].Type().Kind == ir.TypePtr || x.Args[0].Type().Kind == ir.TypeRef {
+				arenaPtr = "(" + args[0] + ")"
+			}
+			return fmt.Sprintf("kd_arena_remaining(%s)", arenaPtr), nil
+		}
 	case "arena::reset", "Arena.reset", "&mut Arena.reset":
 		if len(args) == 1 {
 			arenaPtr := "&(" + args[0] + ")"
@@ -2473,6 +3016,16 @@ func (e *emitter) emitCall(x *ir.Call) (string, error) {
 	case "chan::try_send":
 		if len(args) == 2 && x.Args[0].Type().Kind == ir.TypeChan {
 			return fmt.Sprintf("kd_%s_try_send(%s, %s)", e.typeKey(x.Args[0].Type()), args[0], args[1]), nil
+		}
+	}
+	if len(args) >= 1 && x.Args[0].Type().Kind == ir.TypeOptional {
+		switch {
+		case strings.HasSuffix(x.FuncName, ".is_some"):
+			return e.emitOptIsSome(x.Args[0].Type(), args[0]), nil
+		case strings.HasSuffix(x.FuncName, ".is_none"):
+			return fmt.Sprintf("(!(%s))", e.emitOptIsSome(x.Args[0].Type(), args[0])), nil
+		case strings.HasSuffix(x.FuncName, ".unwrap_or") && len(args) == 2:
+			return e.emitOptUnwrapOr(x.Args[0].Type(), args[0], args[1]), nil
 		}
 	}
 	if len(args) >= 1 && x.Args[0].Type().Kind == ir.TypeChan {
@@ -2493,11 +3046,94 @@ func (e *emitter) emitCall(x *ir.Call) (string, error) {
 		return fmt.Sprintf("%s(%s)", cname, strings.Join(args, ", ")), nil
 	}
 
-	cname, ok := e.funcCNames[x.FuncName]
-	if !ok {
-		cname = sanitizeCIdent(strings.ReplaceAll(x.FuncName, "::", "_"))
+	if cname, ok := e.funcCNames[x.FuncName]; ok {
+		return fmt.Sprintf("%s(%s)", cname, strings.Join(args, ", ")), nil
 	}
+	// Built-in zero-alloc elementary math fallbacks when not explicitly defined as an ir.Func.
+	if mathExpr, ok := emitMathHelperCall(x.FuncName, x.Ty, args); ok {
+		return mathExpr, nil
+	}
+	cname := sanitizeCIdent(strings.ReplaceAll(x.FuncName, "::", "_"))
 	return fmt.Sprintf("%s(%s)", cname, strings.Join(args, ", ")), nil
+}
+
+func (e *emitter) emitOptIsSome(optTy ir.Type, arg string) string {
+	if isNicheOptional(optTy) && optTy.Elem != nil {
+		switch optTy.Elem.Kind {
+		case ir.TypeFid:
+			return fmt.Sprintf("((%s) != KD_FID_NONE)", arg)
+		case ir.TypeIdx:
+			return fmt.Sprintf("((%s) != KD_IDX_NONE)", arg)
+		case ir.TypeSlice:
+			return fmt.Sprintf("((%s).ptr != NULL)", arg)
+		default:
+			return fmt.Sprintf("((%s) != NULL)", arg)
+		}
+	}
+	return fmt.Sprintf("((%s).has_val)", arg)
+}
+
+func (e *emitter) emitOptUnwrapOr(optTy ir.Type, arg, fallback string) string {
+	ct := e.cType(optTy)
+	if isNicheOptional(optTy) && optTy.Elem != nil {
+		switch optTy.Elem.Kind {
+		case ir.TypeFid:
+			return fmt.Sprintf("({ %s _kd_o = (%s); _kd_o != KD_FID_NONE ? _kd_o : (%s); })", ct, arg, fallback)
+		case ir.TypeIdx:
+			return fmt.Sprintf("({ %s _kd_o = (%s); _kd_o != KD_IDX_NONE ? _kd_o : (%s); })", ct, arg, fallback)
+		case ir.TypeSlice:
+			return fmt.Sprintf("({ %s _kd_o = (%s); _kd_o.ptr != NULL ? _kd_o : (%s); })", ct, arg, fallback)
+		default:
+			return fmt.Sprintf("({ %s _kd_o = (%s); _kd_o != NULL ? _kd_o : (%s); })", ct, arg, fallback)
+		}
+	}
+	return fmt.Sprintf("({ %s _kd_o = (%s); _kd_o.has_val ? _kd_o.val : (%s); })", ct, arg, fallback)
+}
+
+func emitMathHelperCall(name string, ty ir.Type, args []string) (string, bool) {
+	if len(args) != 1 {
+		return "", false
+	}
+	isF32 := ty.Kind == ir.TypeF32 || strings.HasSuffix(name, "_f32")
+	switch name {
+	case "exp", "math::exp", "__kd_ad_exp", "__kd_ad_exp_f64", "__kd_ad_exp_f32":
+		if isF32 {
+			return fmt.Sprintf("expf((float)(%s))", args[0]), true
+		}
+		return fmt.Sprintf("exp((double)(%s))", args[0]), true
+	case "log", "math::log", "__kd_ad_log", "__kd_ad_log_f64", "__kd_ad_log_f32":
+		if isF32 {
+			return fmt.Sprintf("logf((float)(%s))", args[0]), true
+		}
+		return fmt.Sprintf("log((double)(%s))", args[0]), true
+	case "sin", "math::sin", "__kd_ad_sin", "__kd_ad_sin_f64", "__kd_ad_sin_f32":
+		if isF32 {
+			return fmt.Sprintf("sinf((float)(%s))", args[0]), true
+		}
+		return fmt.Sprintf("sin((double)(%s))", args[0]), true
+	case "cos", "math::cos", "__kd_ad_cos", "__kd_ad_cos_f64", "__kd_ad_cos_f32":
+		if isF32 {
+			return fmt.Sprintf("cosf((float)(%s))", args[0]), true
+		}
+		return fmt.Sprintf("cos((double)(%s))", args[0]), true
+	case "sqrt", "math::sqrt", "__kd_ad_sqrt", "__kd_ad_sqrt_f64", "__kd_ad_sqrt_f32":
+		if isF32 {
+			return fmt.Sprintf("sqrtf((float)(%s))", args[0]), true
+		}
+		return fmt.Sprintf("sqrt((double)(%s))", args[0]), true
+	case "tanh", "math::tanh", "__kd_ad_tanh", "__kd_ad_tanh_f64", "__kd_ad_tanh_f32":
+		if isF32 {
+			return fmt.Sprintf("tanhf((float)(%s))", args[0]), true
+		}
+		return fmt.Sprintf("tanh((double)(%s))", args[0]), true
+	case "relu", "math::relu", "__kd_ad_relu", "__kd_ad_relu_f64", "__kd_ad_relu_f32":
+		if isF32 {
+			return fmt.Sprintf("kd_relu_f32((float)(%s))", args[0]), true
+		}
+		return fmt.Sprintf("kd_relu_f64((double)(%s))", args[0]), true
+	default:
+		return "", false
+	}
 }
 
 func (e *emitter) emitPrintCall(fd int, nl bool, argExprs []ir.Expr, args []string) string {
@@ -2687,6 +3323,9 @@ func formatCFloat(v float64, is32 bool) string {
 }
 
 func isVoidBuiltinCall(ex ir.Expr) bool {
+	if s, ok := ex.(*ir.SimdOp); ok {
+		return s.Op == "store"
+	}
 	c, ok := ex.(*ir.Call)
 	if !ok {
 		return false
@@ -2695,7 +3334,8 @@ func isVoidBuiltinCall(ex ir.Expr) bool {
 	case "print", "println", "eprint", "eprintln",
 		"fmt::print", "fmt::println", "fmt::eprint", "fmt::eprintln",
 		"io::println", "io::eprintln", "io::write_stdout",
-		"plan9::clunk", "clunk", "assert", "panic", "trap",
+		"p9::clunk", "plan9::clunk", "clunk", "memfs::reset",
+		"assert", "panic", "trap",
 		"arena::reset", "Arena.reset", "&mut Arena.reset",
 		"chan::close":
 		return true

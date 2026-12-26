@@ -34,7 +34,7 @@ func canLowerStmtListToC23(stmts []ir.Stmt, ctx *emitContext) bool {
 	for _, st := range stmts {
 		switch s := st.(type) {
 		case *ir.LocalSet:
-			if !canLowerExprToC23(s.Val, ctx) {
+			if !canLowerExprToC23(s.Val, ctx) || s.Val.Type().Kind == ir.TypeVec4i || s.Val.Type().Kind == ir.TypeOptional {
 				return false
 			}
 		case *ir.FieldSet:
@@ -104,10 +104,16 @@ func canLowerExprToC23(e ir.Expr, ctx *emitContext) bool {
 	case *ir.Unary:
 		return canLowerExprToC23(ex.Operand, ctx)
 	case *ir.Binary:
+		if ex.Ty.Kind == ir.TypeVec4f || ex.Ty.Kind == ir.TypeVec4i || ex.Left.Type().Kind == ir.TypeVec4f || ex.Left.Type().Kind == ir.TypeVec4i {
+			return false
+		}
 		return canLowerExprToC23(ex.Left, ctx) && canLowerExprToC23(ex.Right, ctx)
 	case *ir.Cast:
 		return canLowerExprToC23(ex.Src, ctx)
 	case *ir.FieldGet:
+		if ex.Base.Type().Kind == ir.TypeVec4i || ex.Base.Type().Kind == ir.TypeOptional {
+			return false
+		}
 		return canLowerExprToC23(ex.Base, ctx)
 	case *ir.IndexGet:
 		return canLowerExprToC23(ex.Base, ctx) && canLowerExprToC23(ex.Index, ctx)
@@ -148,8 +154,16 @@ func canLowerExprToC23(e ir.Expr, ctx *emitContext) bool {
 	case *ir.SliceSub:
 		return canLowerExprToC23(ex.Slice, ctx) && canLowerExprToC23(ex.Start, ctx) && canLowerExprToC23(ex.End, ctx)
 	case *ir.SimdOp:
+		switch ex.Op {
+		case "dot", "dot_f32", "dot32_tree_f32", "abs_f32", "sqrt_f32", "min_f32", "max_f32", "splat":
+		default:
+			return false
+		}
+		if ex.Ty.Kind == ir.TypeVec4i {
+			return false
+		}
 		for _, a := range ex.Args {
-			if !canLowerExprToC23(a, ctx) {
+			if a.Type().Kind == ir.TypeVec4i || !canLowerExprToC23(a, ctx) {
 				return false
 			}
 		}

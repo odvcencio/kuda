@@ -776,6 +776,68 @@ func synthesizeImplicitExterns(mod *ir.Module) []*ir.ExternDecl {
 			case *ir.ArenaBlock:
 				walkE(s.Capacity)
 				walkS(s.Body)
+			case *ir.RforkBlock:
+				walkE(s.Flags)
+				if !known["__p9_rfork_enter"] {
+					known["__p9_rfork_enter"] = true
+					out = append(out, &ir.ExternDecl{
+						Name:       "__p9_rfork_enter",
+						ImportMod:  "p9",
+						ImportName: "rfork_enter",
+						Params:     []ir.Local{{ID: 0, Name: "flags", Type: ir.TyU32}},
+						Ret:        ir.TyI32,
+					})
+				}
+				if !known["__p9_rfork_exit"] {
+					known["__p9_rfork_exit"] = true
+					out = append(out, &ir.ExternDecl{
+						Name:       "__p9_rfork_exit",
+						ImportMod:  "p9",
+						ImportName: "rfork_exit",
+						Ret:        ir.TyVoid,
+					})
+				}
+				walkS(s.Body)
+			case *ir.MountStmt:
+				walkE(s.Source)
+				walkE(s.Target)
+				walkE(s.Flags)
+				if !known["__p9_mount"] {
+					known["__p9_mount"] = true
+					out = append(out, &ir.ExternDecl{
+						Name:       "__p9_mount",
+						ImportMod:  "p9",
+						ImportName: "mount",
+						Params: []ir.Local{
+							{ID: 0, Name: "src_ptr", Type: ir.TyU32},
+							{ID: 1, Name: "src_len", Type: ir.TyU32},
+							{ID: 2, Name: "dst_ptr", Type: ir.TyU32},
+							{ID: 3, Name: "dst_len", Type: ir.TyU32},
+							{ID: 4, Name: "flags", Type: ir.TyU32},
+						},
+						Ret: ir.TyI32,
+					})
+				}
+			case *ir.BindStmt:
+				walkE(s.Source)
+				walkE(s.Target)
+				walkE(s.Flags)
+				if !known["__p9_bind"] {
+					known["__p9_bind"] = true
+					out = append(out, &ir.ExternDecl{
+						Name:       "__p9_bind",
+						ImportMod:  "p9",
+						ImportName: "bind",
+						Params: []ir.Local{
+							{ID: 0, Name: "src_ptr", Type: ir.TyU32},
+							{ID: 1, Name: "src_len", Type: ir.TyU32},
+							{ID: 2, Name: "dst_ptr", Type: ir.TyU32},
+							{ID: 3, Name: "dst_len", Type: ir.TyU32},
+							{ID: 4, Name: "flags", Type: ir.TyU32},
+						},
+						Ret: ir.TyI32,
+					})
+				}
 			case *ir.Eval:
 				walkE(s.Expr)
 			}
@@ -805,6 +867,12 @@ func implicitP9Import(fnName string) (sym, importName string, params []ir.Local,
 		return "__p9_clunk", "clunk", mkParams(ir.TyU32), true
 	case "plan9::ctl", "sys::plan9::ctl":
 		return "__p9_ctl", "ctl", mkParams(ir.TyU32, ir.TyU32, ir.TyU32, ir.TyU32), true
+	case "plan9::rfork_enter", "p9::rfork_enter":
+		return "__p9_rfork_enter", "rfork_enter", mkParams(ir.TyU32), true
+	case "plan9::mount", "p9::mount":
+		return "__p9_mount", "mount", mkParams(ir.TyU32, ir.TyU32, ir.TyU32, ir.TyU32, ir.TyU32), true
+	case "plan9::bind", "p9::bind":
+		return "__p9_bind", "bind", mkParams(ir.TyU32, ir.TyU32, ir.TyU32, ir.TyU32, ir.TyU32), true
 	default:
 		return "", "", nil, false
 	}
