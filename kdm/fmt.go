@@ -143,7 +143,30 @@ func writeFmtDecl(b *bytes.Buffer, d IslandDecl, indent int) {
 		b.WriteString(" = ")
 		b.WriteString(FormatExpr(x.Expr))
 		b.WriteString(";\n")
+	case *InvariantDecl:
+		b.WriteString(ind)
+		b.WriteString("@invariant(")
+		b.WriteString(FormatExpr(x.Expr))
+		b.WriteString(")\n")
+	case *EventuallyDecl:
+		b.WriteString(ind)
+		b.WriteString("@eventually(")
+		b.WriteString(FormatExpr(x.Expr))
+		b.WriteString(")\n")
+	case *FairDecl:
+		b.WriteString(ind)
+		b.WriteString("@fair(")
+		b.WriteString(x.Handler)
+		b.WriteString(")\n")
 	case *FnDecl:
+		for _, sp := range x.Specs {
+			b.WriteString(ind)
+			b.WriteByte('@')
+			b.WriteString(sp.Kind)
+			b.WriteByte('(')
+			b.WriteString(FormatExpr(sp.Expr))
+			b.WriteString(")\n")
+		}
 		b.WriteString(ind)
 		if x.Pub {
 			b.WriteString("pub ")
@@ -213,22 +236,7 @@ func writeFmtStmt(b *bytes.Buffer, st Stmt, indent int) {
 		b.WriteString(";\n")
 	case *IfStmt:
 		b.WriteString(ind)
-		b.WriteString("if (")
-		b.WriteString(FormatExpr(x.Cond))
-		b.WriteString(") {\n")
-		for _, s := range x.Then {
-			writeFmtStmt(b, s, indent+1)
-		}
-		b.WriteString(ind)
-		b.WriteByte('}')
-		if len(x.Else) > 0 {
-			b.WriteString(" else {\n")
-			for _, s := range x.Else {
-				writeFmtStmt(b, s, indent+1)
-			}
-			b.WriteString(ind)
-			b.WriteByte('}')
-		}
+		writeFmtIfStmt(b, x, indent)
 		b.WriteByte('\n')
 	case *ReturnStmt:
 		b.WriteString(ind)
@@ -242,6 +250,33 @@ func writeFmtStmt(b *bytes.Buffer, st Stmt, indent int) {
 		b.WriteString(ind)
 		b.WriteString(FormatExpr(x.Expr))
 		b.WriteString(";\n")
+	}
+}
+
+func writeFmtIfStmt(b *bytes.Buffer, x *IfStmt, indent int) {
+	ind := strings.Repeat("  ", indent)
+	b.WriteString("if (")
+	b.WriteString(FormatExpr(x.Cond))
+	b.WriteString(") {\n")
+	for _, s := range x.Then {
+		writeFmtStmt(b, s, indent+1)
+	}
+	b.WriteString(ind)
+	b.WriteByte('}')
+	if len(x.Else) == 1 {
+		if elif, ok := x.Else[0].(*IfStmt); ok {
+			b.WriteString(" else ")
+			writeFmtIfStmt(b, elif, indent)
+			return
+		}
+	}
+	if len(x.Else) > 0 {
+		b.WriteString(" else {\n")
+		for _, s := range x.Else {
+			writeFmtStmt(b, s, indent+1)
+		}
+		b.WriteString(ind)
+		b.WriteByte('}')
 	}
 }
 

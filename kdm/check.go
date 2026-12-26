@@ -175,6 +175,7 @@ func Check(file *File) []Diagnostic {
 		// Collect component signals, derived bindings, and inline fn handlers.
 		signals := make(map[string]bool)
 		derived := make(map[string]bool)
+		derivedDecls := make(map[string]*DerivedDecl)
 		fns := make(map[string]*FnDecl)
 		hasSignal := false
 		for _, d := range comp.Decls {
@@ -189,6 +190,7 @@ func Check(file *File) []Diagnostic {
 				}
 			case *DerivedDecl:
 				derived[x.Name] = true
+				derivedDecls[x.Name] = x
 				if !comp.Island {
 					add("KD6006", "error", x.Span,
 						fmt.Sprintf("derived %q declared inside static component %s", x.Name, comp.Name),
@@ -196,6 +198,39 @@ func Check(file *File) []Diagnostic {
 				}
 			case *FnDecl:
 				fns[x.Name] = x
+			}
+		}
+
+		// KD6007: Reject cyclic reactive signal/derived dependency graphs.
+		if dag := AnalyzeReactiveDAG(comp); !dag.Valid {
+			pos := comp.Span
+			if len(dag.Cycle) > 0 {
+				if dd, ok := derivedDecls[dag.Cycle[0]]; ok {
+					pos = dd.Span
+				}
+			}
+			add("KD6007", "error", pos,
+				fmt.Sprintf("cyclic reactive dependency detected in %s: %s", comp.Name, strings.Join(dag.Cycle, " -> ")),
+				"Break the cycle so every derived binding depends only on signals and earlier derived values.")
+		}
+
+		// Validate @fair handler references and old(...) placement.
+		for _, d := range comp.Decls {
+			if fd, ok := d.(*FairDecl); ok {
+				if _, exists := fns[fd.Handler]; !exists {
+					add("KD6008", "error", fd.Span,
+						fmt.Sprintf("@fair(%s) references unknown handler in component %s", fd.Handler, comp.Name),
+						fmt.Sprintf("Define `fn %s() { ... }` inside %s.", fd.Handler, comp.Name))
+				}
+			}
+		}
+		for _, fn := range fns {
+			for _, sp := range fn.Specs {
+				if sp.Kind == "requires" && exprHasCall(sp.Expr, "old") {
+					add("KD6008", "error", sp.Span,
+						fmt.Sprintf("old(...) is only allowed in @ensures postconditions, not @requires on fn %s", fn.Name),
+						"Reference the current signal name directly inside @requires(...).")
+				}
 			}
 		}
 

@@ -339,6 +339,43 @@ func (p *parser) parseComponent(start int, pub, island bool) *ComponentDecl {
 			}
 			continue
 		}
+		if p.startsWith("@invariant") && !isIdentChar(byteAt(p.src, p.pos+len("@invariant"))) {
+			if d := p.parseInvariantDecl(); d != nil {
+				comp.Decls = append(comp.Decls, d)
+			}
+			continue
+		}
+		if p.startsWith("@eventually") && !isIdentChar(byteAt(p.src, p.pos+len("@eventually"))) {
+			if d := p.parseEventuallyDecl(); d != nil {
+				comp.Decls = append(comp.Decls, d)
+			}
+			continue
+		}
+		if p.startsWith("@fair") && !isIdentChar(byteAt(p.src, p.pos+len("@fair"))) {
+			if d := p.parseFairDecl(); d != nil {
+				comp.Decls = append(comp.Decls, d)
+			}
+			continue
+		}
+		if (p.startsWith("@requires") && !isIdentChar(byteAt(p.src, p.pos+len("@requires")))) ||
+			(p.startsWith("@ensures") && !isIdentChar(byteAt(p.src, p.pos+len("@ensures")))) {
+			specs := p.parseContractSpecs()
+			p.skipWSComments()
+			pubFn := false
+			if p.matchKeyword("pub") {
+				pubFn = true
+				p.skipWSComments()
+			}
+			if p.peekKeyword("fn") {
+				if d := p.parseFnDecl(pubFn); d != nil {
+					d.Specs = append(specs, d.Specs...)
+					comp.Decls = append(comp.Decls, d)
+				}
+			} else {
+				p.errAt(p.pos, p.pos, "expected 'fn' after @requires/@ensures annotation", "Attach @requires(...) / @ensures(...) directly before a component `fn` handler.")
+			}
+			continue
+		}
 		if p.peekKeyword("pub") && p.peekAfterKeyword("pub", "fn") {
 			p.matchKeyword("pub")
 			p.skipWSComments()
@@ -523,6 +560,85 @@ func (p *parser) parseDerivedDecl() *DerivedDecl {
 		p.pos++
 	}
 	return &DerivedDecl{Name: name, TypeName: typeName, Expr: expr, Span: p.span(start, p.pos)}
+}
+
+func (p *parser) parseInvariantDecl() *InvariantDecl {
+	start := p.pos
+	p.pos += len("@invariant")
+	p.skipWSComments()
+	expr := p.parseParenExprOpt()
+	p.skipWSComments()
+	if p.peek() == ';' {
+		p.pos++
+	}
+	return &InvariantDecl{Expr: expr, Span: p.span(start, p.pos)}
+}
+
+func (p *parser) parseEventuallyDecl() *EventuallyDecl {
+	start := p.pos
+	p.pos += len("@eventually")
+	p.skipWSComments()
+	expr := p.parseParenExprOpt()
+	p.skipWSComments()
+	if p.peek() == ';' {
+		p.pos++
+	}
+	return &EventuallyDecl{Expr: expr, Span: p.span(start, p.pos)}
+}
+
+func (p *parser) parseFairDecl() *FairDecl {
+	start := p.pos
+	p.pos += len("@fair")
+	p.skipWSComments()
+	hasParen := false
+	if p.peek() == '(' {
+		hasParen = true
+		p.pos++
+		p.skipWSComments()
+	}
+	name, ok := p.readIdent()
+	if !ok {
+		p.errAt(p.pos, p.pos, "expected handler name in @fair(...)", "Example: @fair(on_ok)")
+	}
+	p.skipWSComments()
+	if hasParen && p.peek() == ')' {
+		p.pos++
+	}
+	p.skipWSComments()
+	if p.peek() == ';' {
+		p.pos++
+	}
+	return &FairDecl{Handler: name, Span: p.span(start, p.pos)}
+}
+
+func (p *parser) parseContractSpecs() []ContractSpec {
+	var specs []ContractSpec
+	for {
+		p.skipWSComments()
+		start := p.pos
+		kind := ""
+		if p.startsWith("@requires") && !isIdentChar(byteAt(p.src, p.pos+len("@requires"))) {
+			kind = "requires"
+			p.pos += len("@requires")
+		} else if p.startsWith("@ensures") && !isIdentChar(byteAt(p.src, p.pos+len("@ensures"))) {
+			kind = "ensures"
+			p.pos += len("@ensures")
+		} else {
+			break
+		}
+		p.skipWSComments()
+		expr := p.parseParenExprOpt()
+		p.skipWSComments()
+		if p.peek() == ';' {
+			p.pos++
+		}
+		specs = append(specs, ContractSpec{
+			Kind: kind,
+			Expr: expr,
+			Span: p.span(start, p.pos),
+		})
+	}
+	return specs
 }
 
 func (p *parser) parseFnDecl(pub bool) *FnDecl {

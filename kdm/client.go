@@ -98,18 +98,24 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 		}
 	}
 
-	// Register reactive signals as mutable WASM i64 globals.
+	// Register reactive signals as mutable WASM globals (preserving bool vs i64).
 	sigGlobals := make(map[string]int, len(isl.Signals))
+	sigTypes := make(map[string]ir.Type, len(isl.Signals))
 	for i, s := range isl.Signals {
+		ty := kdmTypeToIR(s.TypeName)
+		if ty.Kind == ir.TypeVoid {
+			ty = ir.TyI64
+		}
 		initVal, _ := evalConstInt(s.Init, paramDefaults)
 		mod.Globals = append(mod.Globals, &ir.Global{
 			ID:      i,
 			Name:    s.Name,
-			Type:    ir.TyI64,
+			Type:    ty,
 			Targets: ir.TargetWasm32,
 			InitU64: uint64(initVal),
 		})
 		sigGlobals[s.Name] = i
+		sigTypes[s.Name] = ty
 	}
 
 	// Derived expressions map for inline evaluation during GSXM patch emission.
@@ -324,12 +330,39 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 
 	lc := &mirLowerCtx{
 		sigGlobals: sigGlobals,
+		sigTypes:   sigTypes,
 		derivedMap: derivedMap,
 		locals:     make(map[string]localInfo),
 	}
 
 	// Emit one GSXM PatchSetText (kind=0) per reactive DOM binding.
 	for _, b := range isl.IslandBindings {
+		valExpr := lc.lowerExpr(b.Expr, 0)
+		var textStmt ir.Stmt
+		if valExpr.Type().Kind == ir.TypeBool {
+			textStmt = &ir.If{
+				Cond: valExpr,
+				Then: []ir.Stmt{&ir.LocalSet{LocalID: 4, Val: &ir.Call{
+					FuncName: "write_lp_str",
+					Args:     []ir.Expr{&ir.LocalGet{LocalID: 4, Ty: ir.TyU32}, &ir.ConstStr{Val: "true"}},
+					Ty:       ir.TyU32,
+				}}},
+				Else: []ir.Stmt{&ir.LocalSet{LocalID: 4, Val: &ir.Call{
+					FuncName: "write_lp_str",
+					Args:     []ir.Expr{&ir.LocalGet{LocalID: 4, Ty: ir.TyU32}, &ir.ConstStr{Val: "false"}},
+					Ty:       ir.TyU32,
+				}}},
+			}
+		} else {
+			if valExpr.Type().Kind != ir.TypeI64 {
+				valExpr = &ir.Cast{Src: valExpr, DstTy: ir.TyI64}
+			}
+			textStmt = &ir.LocalSet{LocalID: 4, Val: &ir.Call{
+				FuncName: "write_lp_i64",
+				Args:     []ir.Expr{&ir.LocalGet{LocalID: 4, Ty: ir.TyU32}, valExpr},
+				Ty:       ir.TyU32,
+			}}
+		}
 		// kind = 0 (PatchSetText)
 		arenaStmts = append(arenaStmts,
 			&ir.MemStore{Kind: ir.TypeU8, Addr: &ir.LocalGet{LocalID: 4, Ty: ir.TyU32}, Val: &ir.ConstInt{Ty: ir.TyU32, Val: 0}},
@@ -344,11 +377,7 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 			&ir.MemStore{Kind: ir.TypeU32LE, Addr: &ir.LocalGet{LocalID: 4, Ty: ir.TyU32}, Val: &ir.ConstInt{Ty: ir.TyU32, Val: 0}},
 			&ir.LocalSet{LocalID: 4, Val: addU32(&ir.LocalGet{LocalID: 4, Ty: ir.TyU32}, 4)},
 			// text lp-str (formatted reactive expression)
-			&ir.LocalSet{LocalID: 4, Val: &ir.Call{
-				FuncName: "write_lp_i64",
-				Args:     []ir.Expr{&ir.LocalGet{LocalID: 4, Ty: ir.TyU32}, lc.lowerExpr(b.Expr, 0)},
-				Ty:       ir.TyU32,
-			}},
+			textStmt,
 			// empty attr lp-str (u32le 0) + childrenCount (u32le 0)
 			&ir.MemStore{Kind: ir.TypeU32LE, Addr: &ir.LocalGet{LocalID: 4, Ty: ir.TyU32}, Val: &ir.ConstInt{Ty: ir.TyU32, Val: 0}},
 			&ir.MemStore{Kind: ir.TypeU32LE, Addr: &ir.LocalGet{LocalID: 4, Ty: ir.TyU32}, Offset: 4, Val: &ir.ConstInt{Ty: ir.TyU32, Val: 0}},
@@ -407,19 +436,32 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 	var exports []string
 
 	// Export init(params...) if island declares params matching signals.
+	primarySigTy := ir.TyI64
+	if len(isl.Signals) > 0 {
+		primarySigTy = sigTypes[isl.Signals[0].Name]
+	}
 	if len(isl.Params) > 0 && len(isl.Signals) > 0 {
 		initParams := make([]ir.Local, len(isl.Params))
 		var initBody []ir.Stmt
 		for i, p := range isl.Params {
-			initParams[i] = ir.Local{ID: i, Name: p.Name, Type: ir.TyI64, IsParam: true}
+			pty := kdmTypeToIR(p.TypeName)
+			if pty.Kind == ir.TypeVoid {
+				pty = ir.TyI64
+			}
+			initParams[i] = ir.Local{ID: i, Name: p.Name, Type: pty, IsParam: true}
 		}
 		for i, s := range isl.Signals {
 			if id, ok := s.Init.(*IdentExpr); ok {
 				for pi, p := range isl.Params {
 					if p.Name == id.Name {
+						var val ir.Expr = &ir.LocalGet{LocalID: pi, Ty: initParams[pi].Type}
+						sty := sigTypes[s.Name]
+						if val.Type().Kind != sty.Kind {
+							val = &ir.Cast{Src: val, DstTy: sty}
+						}
 						initBody = append(initBody, &ir.GlobalSet{
 							GlobalID: i,
-							Val:      &ir.LocalGet{LocalID: pi, Ty: ir.TyI64},
+							Val:      val,
 						})
 					}
 				}
@@ -428,7 +470,7 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 		initBody = append(initBody, &ir.Eval{
 			Expr: &ir.Call{FuncName: "emit_patches", Args: []ir.Expr{&ir.ConstInt{Ty: ir.TyU32, Val: 0}}, Ty: ir.TyI32},
 		})
-		initBody = append(initBody, &ir.Return{Val: &ir.GlobalGet{GlobalID: 0, Ty: ir.TyI64}})
+		initBody = append(initBody, &ir.Return{Val: &ir.GlobalGet{GlobalID: 0, Ty: primarySigTy}})
 		mod.Funcs = append(mod.Funcs, &ir.Func{
 			Name:        "init",
 			ExportName:  "init",
@@ -437,7 +479,7 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 			Uses:        isl.Uses,
 			AssertFacts: []ir.AssertFact{{Field: "allocates", Op: "==", Value: "none"}},
 			Params:      initParams,
-			Ret:         ir.TyI64,
+			Ret:         primarySigTy,
 			Body:        initBody,
 		})
 		exports = append(exports, "init")
@@ -447,6 +489,7 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 	for _, fn := range isl.Fns {
 		fctx := &mirLowerCtx{
 			sigGlobals: sigGlobals,
+			sigTypes:   sigTypes,
 			derivedMap: derivedMap,
 			locals:     make(map[string]localInfo),
 		}
@@ -458,7 +501,7 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 		}
 		fctx.nextLocalID = len(params)
 		body := fctx.lowerStmts(fn.Body, len(isl.Signals) > 0)
-		retTy := ir.TyI64
+		retTy := primarySigTy
 		if fn.RetType != "" {
 			retTy = kdmTypeToIR(fn.RetType)
 		} else if len(isl.Signals) == 0 {
@@ -478,7 +521,7 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 				})
 			}
 			if retTy.Kind != ir.TypeVoid && len(isl.Signals) > 0 {
-				body = append(body, &ir.Return{Val: &ir.GlobalGet{GlobalID: 0, Ty: ir.TyI64}})
+				body = append(body, &ir.Return{Val: &ir.GlobalGet{GlobalID: 0, Ty: primarySigTy}})
 			}
 		}
 		mod.Funcs = append(mod.Funcs, &ir.Func{
@@ -527,6 +570,7 @@ type localInfo struct {
 
 type mirLowerCtx struct {
 	sigGlobals  map[string]int
+	sigTypes    map[string]ir.Type
 	derivedMap  map[string]Expr
 	locals      map[string]localInfo
 	extraLocals []ir.Local
@@ -552,9 +596,13 @@ func (c *mirLowerCtx) lowerStmts(stmts []Stmt, emitPatchOnReturn bool) []ir.Stmt
 		case *AssignStmt:
 			val := c.lowerExpr(x.Val, 0)
 			if gid, ok := c.sigGlobals[x.Target]; ok {
+				sty := c.sigTypes[x.Target]
+				if sty.Kind == ir.TypeInvalid {
+					sty = ir.TyI64
+				}
 				if x.Op != "=" {
 					op := strings.TrimSuffix(x.Op, "=")
-					val = &ir.Binary{Op: op, Left: &ir.GlobalGet{GlobalID: gid, Ty: ir.TyI64}, Right: val, Ty: ir.TyI64}
+					val = &ir.Binary{Op: op, Left: &ir.GlobalGet{GlobalID: gid, Ty: sty}, Right: val, Ty: sty}
 				}
 				out = append(out, &ir.GlobalSet{GlobalID: gid, Val: val})
 			} else if li, ok := c.locals[x.Target]; ok {
@@ -606,7 +654,11 @@ func (c *mirLowerCtx) lowerExpr(e Expr, depth int) ir.Expr {
 			return &ir.LocalGet{LocalID: li.id, Ty: li.ty}
 		}
 		if gid, ok := c.sigGlobals[x.Name]; ok {
-			return &ir.GlobalGet{GlobalID: gid, Ty: ir.TyI64}
+			sty := c.sigTypes[x.Name]
+			if sty.Kind == ir.TypeInvalid {
+				sty = ir.TyI64
+			}
+			return &ir.GlobalGet{GlobalID: gid, Ty: sty}
 		}
 		if de, ok := c.derivedMap[x.Name]; ok {
 			return c.lowerExpr(de, depth+1)
@@ -652,6 +704,11 @@ func evalConstInt(e Expr, env map[string]int64) (int64, bool) {
 		return 0, false
 	}
 	switch x := e.(type) {
+	case *BoolLitExpr:
+		if x.Val {
+			return 1, true
+		}
+		return 0, true
 	case *IntLitExpr:
 		return x.Val, true
 	case *IdentExpr:

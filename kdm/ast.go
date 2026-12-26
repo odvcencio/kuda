@@ -75,6 +75,40 @@ type DerivedDecl struct {
 func (*DerivedDecl) islandDeclNode()  {}
 func (d *DerivedDecl) DeclSpan() ir.Pos { return d.Span }
 
+// ContractSpec declares a handler precondition (`@requires`) or postcondition (`@ensures`).
+type ContractSpec struct {
+	Kind string // "requires" | "ensures"
+	Expr Expr
+	Span ir.Pos
+}
+
+// InvariantDecl declares a component safety invariant: `@invariant(<bool_expr>)`.
+type InvariantDecl struct {
+	Expr Expr
+	Span ir.Pos
+}
+
+func (*InvariantDecl) islandDeclNode()  {}
+func (d *InvariantDecl) DeclSpan() ir.Pos { return d.Span }
+
+// EventuallyDecl declares a temporal liveness property: `@eventually(<bool_expr>)`.
+type EventuallyDecl struct {
+	Expr Expr
+	Span ir.Pos
+}
+
+func (*EventuallyDecl) islandDeclNode()  {}
+func (d *EventuallyDecl) DeclSpan() ir.Pos { return d.Span }
+
+// FairDecl declares weak fairness on a handler: `@fair(<handler_name>)`.
+type FairDecl struct {
+	Handler string
+	Span    ir.Pos
+}
+
+func (*FairDecl) islandDeclNode()  {}
+func (d *FairDecl) DeclSpan() ir.Pos { return d.Span }
+
 // FnDecl declares an inline Kuda event handler or helper function inside an @island.
 type FnDecl struct {
 	Pub     bool
@@ -82,6 +116,7 @@ type FnDecl struct {
 	Params  []Param
 	RetType string
 	Uses    []ir.UsesRow
+	Specs   []ContractSpec
 	Body    []Stmt
 	Span    ir.Pos
 }
