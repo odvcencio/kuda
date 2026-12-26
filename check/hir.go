@@ -1249,7 +1249,7 @@ func isBuiltinType(t string) bool {
 
 func isBuiltinFunc(name string) bool {
 	switch name {
-	case "println", "print", "eprintln", "assert", "assert_eq", "clunk", "some", "len", "min", "max",
+	case "println", "print", "eprintln", "eprint", "assert", "assert_eq", "clunk", "some", "len", "min", "max",
 		"money_mul_bps", "vec4f", "vec4i", "vec16u8":
 		return true
 	}
@@ -1259,7 +1259,7 @@ func isBuiltinFunc(name string) bool {
 func isBuiltinScope(scope string) bool {
 	switch scope {
 	case "wire", "simd", "memfs", "simclock", "verify", "plan9", "p9", "clock", "gpu", "dom", "net", "sci", "decimal", "math",
-		"str", "arena", "money", "opt":
+		"str", "arena", "money", "opt", "os", "fs", "io", "rand":
 		return true
 	}
 	return strings.HasPrefix(scope, "std::") || strings.HasPrefix(scope, "sys::")

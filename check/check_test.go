@@ -321,3 +321,55 @@ pub fn verify_all() -> i32 {
 		t.Fatalf("expected body-only incremental edit, got %+v", forkRes.Stats)
 	}
 }
+
+func TestPhase9AOSFSIOClockRandPrelude(t *testing.T) {
+	lang, err := grammar.Language()
+	if err != nil {
+		t.Fatalf("grammar.Language: %v", err)
+	}
+	src := []byte(`pkg cli_demo
+
+pub fn main() -> !i32 {
+    let argc: usize = os::argc();
+    let prog: str = os::argv(0);
+    let home: ?str = os::env("HOME");
+    let home_val: str = home.unwrap_or("/tmp");
+    let exists: bool = fs::exists(prog);
+    let t0: Duration = clock::mono_ns();
+    let wall: i64 = clock::wall_ns();
+    let nonce: u64 = rand::u64();
+
+    arena scratch(64KiB) {
+        let stdin_bytes: []u8 = io::read_stdin(scratch);
+        let raw: []u8 = fs::read_file(scratch, home_val)?;
+        let written: usize = fs::write_file("/tmp/out.txt", raw)?;
+        let txt: str = str::from_bytes(raw);
+        let first: str = str::split_line(txt, 0);
+        let sub: str = str::slice(first, 0, 8);
+        let raw2: []u8 = str::as_bytes(sub);
+        if exists && str::contains(first, "a") && argc > 0 && raw2.len <= stdin_bytes.len && written > 0 {
+            println("{}:{}: {}", prog, wall, sub);
+            print("{} ", t0);
+            eprintln("nonce={}", nonce);
+            eprint("done={}", argc);
+        }
+    }
+    if wall == 0 {
+        os::exit(1);
+    }
+    return 0;
+}
+`)
+	root := overlay.New()
+	defer root.Close()
+	if err := root.Put("cli_demo.kd", overlay.Document{Language: lang, Source: src}); err != nil {
+		t.Fatalf("root.Put: %v", err)
+	}
+	_, res, err := check.BuildWorkspaceIndex(lang, root)
+	if err != nil {
+		t.Fatalf("BuildWorkspaceIndex: %v", err)
+	}
+	if len(res.Diagnostics) != 0 {
+		t.Fatalf("expected 0 diagnostics on Phase 9A CLI program, got %d:\n%s", len(res.Diagnostics), res.Diagnostics[0].Rendered)
+	}
+}

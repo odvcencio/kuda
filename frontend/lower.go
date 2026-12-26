@@ -930,7 +930,11 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		}
 		switch sc.FullName() {
 		case "str::eq", "str::starts_with", "str::contains", "str::index_of", "str::len", "str::parse_i64",
-			"arena::alloc_bytes", "arena::remaining", "money::mul_bps":
+			"str::slice", "str::split_line", "str::from_bytes", "str::as_bytes",
+			"arena::alloc_bytes", "arena::remaining", "money::mul_bps",
+			"os::argc", "os::argv", "os::env", "os::exit",
+			"fs::read_file", "fs::write_file", "fs::exists",
+			"io::read_stdin", "clock::mono_ns", "clock::wall_ns", "rand::u64":
 			return &ir.Call{FuncName: sc.FullName(), IsExtern: false, Args: args, Ty: ty}
 		}
 		return &ir.Call{FuncName: sc.FullName(), IsExtern: true, Args: args, Ty: ty}

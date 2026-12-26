@@ -1109,7 +1109,11 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 				expected = *expected.Elem
 			}
 			valTy, valDepth := c.checkExprWithDepth(s.Value, ctx, expected)
-			c.checkAssignable(s.Pos, expected, valTy, "return value")
+			if ctx.sig.Ret.Kind == ir.TypeResult && valTy.Kind == ir.TypeResult {
+				c.checkAssignable(s.Pos, ctx.sig.Ret, valTy, "return value")
+			} else {
+				c.checkAssignable(s.Pos, expected, valTy, "return value")
+			}
 			// Rule 2: returning a value tied to an internal `arena` block is forbidden.
 			if valDepth > 0 {
 				c.errf(s.Pos, "KD3002", "allocate return views into an arena passed by caller (`&mut Arena`) or return an owned/Copy value",
@@ -2069,6 +2073,21 @@ func (c *checker) recordBuiltinCapabilityCall(sc *ScopedIdentExpr, args []Expr, 
 	switch sc.Scope {
 	case "clock", "sys::clock":
 		req = &ir.UsesRow{Path: "/clock", Mode: ir.CapRO, Pos: pos}
+	case "rand", "sys::rand":
+		req = &ir.UsesRow{Path: "/rand", Mode: ir.CapRO, Pos: pos}
+	case "os", "sys::os":
+		if sc.Name == "env" {
+			req = &ir.UsesRow{Path: "/env", Mode: ir.CapRO, Pos: pos}
+		}
+	case "fs", "sys::fs":
+		switch sc.Name {
+		case "read_file":
+			req = &ir.UsesRow{Path: "/fs", Mode: ir.CapRO, Pos: pos}
+		case "write_file":
+			req = &ir.UsesRow{Path: "/fs", Mode: ir.CapWO, Pos: pos}
+		case "exists":
+			req = &ir.UsesRow{Path: "/fs", Mode: ir.CapStat, Pos: pos}
+		}
 	case "plan9", "sys::plan9", "p9", "sys::p9":
 		if sc.Name == "open" && len(args) >= 1 {
 			openPath := ""
@@ -2379,6 +2398,212 @@ func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx 
 		return ir.TyUsize, 0, true
 	case "money::mul_bps":
 		return c.checkMoneyMulBps(ex, ctx, full), 0, true
+	case "os::argc":
+		if len(ex.Args) != 0 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 0 arguments, got %d", full, len(ex.Args))
+		}
+		for _, a := range ex.Args {
+			c.checkExpr(a, ctx, ir.TyInvalid)
+		}
+		return ir.TyUsize, 0, true
+	case "os::argv":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (i: usize), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			it := c.checkExpr(ex.Args[0], ctx, ir.TyUsize)
+			if it.Kind != ir.TypeInvalid && it.Kind != ir.TypeAny && (it.IsUnit() || !it.IsInteger()) {
+				c.checkAssignable(ex.Args[0].ExprPos(), ir.TyUsize, it, "argument 1 of "+full)
+			}
+		}
+		for i := 1; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TyStr, 0, true
+	case "os::env":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (name: str), got %d", full, len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			at := c.checkExpr(a, ctx, ir.TyStr)
+			if i == 0 {
+				c.checkAssignable(a.ExprPos(), ir.TyStr, at, "argument 1 of "+full)
+			}
+		}
+		return ir.OptionalOf(ir.TyStr), 0, true
+	case "os::exit":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (code: i32), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			ct := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
+			if ct.Kind != ir.TypeInvalid && ct.Kind != ir.TypeAny && (ct.IsUnit() || !ct.IsInteger()) {
+				c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, ct, "argument 1 of "+full)
+			}
+		}
+		for i := 1; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TyVoid, 0, true
+	case "fs::read_file":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (arena, path), got %d", full, len(ex.Args))
+		}
+		arenaD := 0
+		if len(ex.Args) >= 1 {
+			_, arenaD = c.checkExprWithDepth(ex.Args[0], ctx, ir.TyInvalid)
+			if id, ok := ex.Args[0].(*IdentExpr); ok && ctx != nil {
+				if b := ctx.scope.lookup(id.Name); b != nil {
+					arenaD = b.arenaDepth
+				}
+			}
+		}
+		if len(ex.Args) >= 2 {
+			pt := c.checkExpr(ex.Args[1], ctx, ir.TyStr)
+			c.checkAssignable(ex.Args[1].ExprPos(), ir.TyStr, pt, "argument 2 of "+full)
+		}
+		for i := 2; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.ResultOf(ir.TySliceU8, nil), arenaD, true
+	case "fs::write_file":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (path, data), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			pt := c.checkExpr(ex.Args[0], ctx, ir.TyStr)
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyStr, pt, "argument 1 of "+full)
+		}
+		if len(ex.Args) >= 2 {
+			dt := c.checkExpr(ex.Args[1], ctx, ir.TySliceU8)
+			c.checkAssignable(ex.Args[1].ExprPos(), ir.TySliceU8, dt, "argument 2 of "+full)
+		}
+		for i := 2; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.ResultOf(ir.TyUsize, nil), 0, true
+	case "fs::exists":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (path: str), got %d", full, len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			at := c.checkExpr(a, ctx, ir.TyStr)
+			if i == 0 {
+				c.checkAssignable(a.ExprPos(), ir.TyStr, at, "argument 1 of "+full)
+			}
+		}
+		return ir.TyBool, 0, true
+	case "io::read_stdin":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (arena), got %d", full, len(ex.Args))
+		}
+		arenaD := 0
+		if len(ex.Args) >= 1 {
+			_, arenaD = c.checkExprWithDepth(ex.Args[0], ctx, ir.TyInvalid)
+			if id, ok := ex.Args[0].(*IdentExpr); ok && ctx != nil {
+				if b := ctx.scope.lookup(id.Name); b != nil {
+					arenaD = b.arenaDepth
+				}
+			}
+		}
+		for i := 1; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TySliceU8, arenaD, true
+	case "clock::mono_ns":
+		if len(ex.Args) != 0 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 0 arguments, got %d", full, len(ex.Args))
+		}
+		for _, a := range ex.Args {
+			c.checkExpr(a, ctx, ir.TyInvalid)
+		}
+		return ir.TyDuration, 0, true
+	case "clock::wall_ns":
+		if len(ex.Args) != 0 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 0 arguments, got %d", full, len(ex.Args))
+		}
+		for _, a := range ex.Args {
+			c.checkExpr(a, ctx, ir.TyInvalid)
+		}
+		return ir.TyI64, 0, true
+	case "rand::u64":
+		if len(ex.Args) != 0 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 0 arguments, got %d", full, len(ex.Args))
+		}
+		for _, a := range ex.Args {
+			c.checkExpr(a, ctx, ir.TyInvalid)
+		}
+		return ir.TyU64, 0, true
+	case "str::slice":
+		if len(ex.Args) != 3 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 3 arguments (s, start, end), got %d", full, len(ex.Args))
+		}
+		sDepth := 0
+		if len(ex.Args) >= 1 {
+			st, sd := c.checkExprWithDepth(ex.Args[0], ctx, ir.TyStr)
+			sDepth = sd
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyStr, st, "argument 1 of "+full)
+		}
+		for i := 1; i < len(ex.Args) && i < 3; i++ {
+			it := c.checkExpr(ex.Args[i], ctx, ir.TyUsize)
+			if it.Kind != ir.TypeInvalid && it.Kind != ir.TypeAny && (it.IsUnit() || !it.IsInteger()) {
+				c.checkAssignable(ex.Args[i].ExprPos(), ir.TyUsize, it, fmt.Sprintf("argument %d of %s", i+1, full))
+			}
+		}
+		for i := 3; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TyStr, sDepth, true
+	case "str::split_line":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (s, offset), got %d", full, len(ex.Args))
+		}
+		sDepth := 0
+		if len(ex.Args) >= 1 {
+			st, sd := c.checkExprWithDepth(ex.Args[0], ctx, ir.TyStr)
+			sDepth = sd
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyStr, st, "argument 1 of "+full)
+		}
+		if len(ex.Args) >= 2 {
+			it := c.checkExpr(ex.Args[1], ctx, ir.TyUsize)
+			if it.Kind != ir.TypeInvalid && it.Kind != ir.TypeAny && (it.IsUnit() || !it.IsInteger()) {
+				c.checkAssignable(ex.Args[1].ExprPos(), ir.TyUsize, it, "argument 2 of "+full)
+			}
+		}
+		for i := 2; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TyStr, sDepth, true
+	case "str::from_bytes":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (b: []u8), got %d", full, len(ex.Args))
+		}
+		bDepth := 0
+		if len(ex.Args) >= 1 {
+			bt, bd := c.checkExprWithDepth(ex.Args[0], ctx, ir.TySliceU8)
+			bDepth = bd
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TySliceU8, bt, "argument 1 of "+full)
+		}
+		for i := 1; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TyStr, bDepth, true
+	case "str::as_bytes":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (s: str), got %d", full, len(ex.Args))
+		}
+		sDepth := 0
+		if len(ex.Args) >= 1 {
+			st, sd := c.checkExprWithDepth(ex.Args[0], ctx, ir.TyStr)
+			sDepth = sd
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyStr, st, "argument 1 of "+full)
+		}
+		for i := 1; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.TySliceU8, sDepth, true
+	case "fmt::println", "fmt::print", "fmt::eprintln", "fmt::eprint":
+		return c.checkPrintCall(ex, ctx, full), 0, true
 	}
 
 	if sc.Scope == "simd" || sc.Scope == "std::simd" {
@@ -2456,6 +2681,8 @@ func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx 
 
 func (c *checker) checkDirectBuiltinCall(id *IdentExpr, ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) (ir.Type, int, bool) {
 	switch id.Name {
+	case "println", "print", "eprintln", "eprint":
+		return c.checkPrintCall(ex, ctx, id.Name), 0, true
 	case "money_mul_bps":
 		return c.checkMoneyMulBps(ex, ctx, id.Name), 0, true
 	case "vec4f":
@@ -2530,6 +2757,41 @@ func (c *checker) checkMoneyMulBps(ex *CallExpr, ctx *fnCheckCtx, name string) i
 		c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
 	}
 	return ir.TyMoney
+}
+
+func (c *checker) checkPrintCall(ex *CallExpr, ctx *fnCheckCtx, name string) ir.Type {
+	if len(ex.Args) == 0 {
+		return ir.TyVoid
+	}
+	if len(ex.Args) == 1 {
+		c.checkExpr(ex.Args[0], ctx, ir.TyInvalid)
+		return ir.TyVoid
+	}
+	// Multi-arg `{}` format printing: arg 0 must be str, remaining args must be printable.
+	fmtTy := c.checkExpr(ex.Args[0], ctx, ir.TyStr)
+	c.checkAssignable(ex.Args[0].ExprPos(), ir.TyStr, fmtTy, "format string of "+name)
+	for i := 1; i < len(ex.Args); i++ {
+		at := c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		if !isPrintableType(at) {
+			c.errf(ex.Args[i].ExprPos(), "KD2015", "pass a scalar, bool, str, []u8, or physical unit value",
+				"argument %d of %s is not printable: %s", i+1, name, at)
+		}
+	}
+	return ir.TyVoid
+}
+
+func isPrintableType(t ir.Type) bool {
+	if t.Kind == ir.TypeInvalid || t.Kind == ir.TypeAny || t.IsInteger() || t.IsFloat() || t.IsUnit() {
+		return true
+	}
+	switch t.Kind {
+	case ir.TypeBool, ir.TypeStr:
+		return true
+	case ir.TypeSlice, ir.TypeArray:
+		return t.Elem != nil && t.Elem.Kind == ir.TypeU8
+	default:
+		return false
+	}
 }
 
 func extractDerives(attrs []Attr) []string {

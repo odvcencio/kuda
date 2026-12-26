@@ -2161,6 +2161,32 @@ func builtinScopedReturn(scope, name, expected string) string {
 		return "usize"
 	case "str::parse_i64":
 		return "?i64"
+	case "str::slice", "str::split_line", "str::from_bytes":
+		return "str"
+	case "str::as_bytes":
+		return "[]u8"
+	case "os::argc":
+		return "usize"
+	case "os::argv":
+		return "str"
+	case "os::env":
+		return "?str"
+	case "os::exit":
+		return "void"
+	case "fs::read_file":
+		return "![]u8"
+	case "fs::write_file":
+		return "!usize"
+	case "fs::exists":
+		return "bool"
+	case "io::read_stdin":
+		return "[]u8"
+	case "rand::u64":
+		return "u64"
+	case "clock::mono_ns":
+		return "Duration"
+	case "clock::wall_ns":
+		return "i64"
 	case "arena::remaining":
 		return "usize"
 	case "arena::alloc_bytes":
@@ -2188,7 +2214,7 @@ func builtinScopedReturn(scope, name, expected string) string {
 		return "!usize"
 	case "plan9::ctl", "plan9::clunk", "sys::plan9::ctl", "sys::plan9::clunk":
 		return "void"
-	case "clock::mono", "clock::mono_ns", "sys::clock::mono", "sys::clock::mono_ns":
+	case "clock::mono", "sys::clock::mono", "sys::clock::mono_ns":
 		return "!Duration"
 	}
 	if expected != "" && expected != "void" {

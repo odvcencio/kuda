@@ -113,6 +113,11 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 	if feat.needStrOps {
 		e.registerType(ir.OptionalOf(ir.TyI64))
 	}
+	if feat.needOSIO {
+		e.registerType(ir.OptionalOf(ir.TyStr))
+		e.registerType(ir.ResultOf(ir.TySliceU8, nil))
+		e.registerType(ir.ResultOf(ir.TyUsize, nil))
+	}
 
 	needSandbox := opts.FreestandingSandbox || opts.AutoSeccompMain || len(e.capTable) > 0 || feat.needPlan9NS
 	needConcurrency := e.hasConcurrency()
@@ -125,10 +130,14 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 		e.emitRodata(&b)
 	}
 
+	// Emit forward struct declarations + primitive-independent slice/opt/res typedefs
+	// so structs containing slice/opt/res fields (and slices of structs) compile in order.
+	e.emitPreTypeCompoundTypedefs(&b)
+
 	// Emit enums & structs in topological dependency order.
 	e.emitTypes(&b)
 
-	// Emit synthesized slice, optional, result, and channel wrapper typedefs.
+	// Emit remaining enum/struct-dependent slice, optional, result, and channel typedefs.
 	e.emitCompoundTypedefs(&b)
 
 	// Emit Plan 9 capability schemas and module capability mount table.
@@ -822,9 +831,15 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 				feat.needPlan9NS = true
 			case x.FuncName == "str::eq", x.FuncName == "str::starts_with", x.FuncName == "str::contains",
 				x.FuncName == "str::index_of", x.FuncName == "str::parse_i64",
+				x.FuncName == "str::slice", x.FuncName == "str::split_line", x.FuncName == "str::from_bytes",
 				x.FuncName == "str.eq", x.FuncName == "str.starts_with", x.FuncName == "str.contains",
-				x.FuncName == "str.index_of", x.FuncName == "str.parse_i64":
+				x.FuncName == "str.index_of", x.FuncName == "str.parse_i64",
+				x.FuncName == "str.slice", x.FuncName == "str.split_line", x.FuncName == "str.from_bytes":
 				feat.needStrOps = true
+			case x.FuncName == "os::argc", x.FuncName == "os::argv", x.FuncName == "os::env", x.FuncName == "os::exit",
+				x.FuncName == "fs::exists", x.FuncName == "fs::read_file", x.FuncName == "fs::write_file",
+				x.FuncName == "io::read_stdin", x.FuncName == "clock::wall_ns", x.FuncName == "rand::u64":
+				feat.needOSIO = true
 			case x.FuncName == "arena::alloc_bytes", x.FuncName == "arena::remaining",
 				x.FuncName == "Arena.alloc_bytes", x.FuncName == "Arena.remaining",
 				x.FuncName == "&mut Arena.alloc_bytes", x.FuncName == "&mut Arena.remaining":
@@ -1090,7 +1105,7 @@ func (e *emitter) emitTypes(b *strings.Builder) {
 		case ir.ReprPacked:
 			attr = " __attribute__((packed))"
 		}
-		fmt.Fprintf(b, "typedef struct%s {\n", attr)
+		fmt.Fprintf(b, "typedef struct%s %s {\n", attr, cname)
 		if len(s.Fields) == 0 {
 			b.WriteString("    uint8_t _empty;\n")
 		} else {
@@ -1122,49 +1137,157 @@ func (e *emitter) emitTypes(b *strings.Builder) {
 	}
 }
 
-func (e *emitter) emitCompoundTypedefs(b *strings.Builder) {
+func typeUsesUserDef(t ir.Type) bool {
+	switch t.Kind {
+	case ir.TypeStruct, ir.TypeEnum:
+		return true
+	case ir.TypeSlice, ir.TypeArray, ir.TypePtr, ir.TypeRef, ir.TypeOptional, ir.TypeIdx, ir.TypeChan:
+		return t.Elem != nil && typeUsesUserDef(*t.Elem)
+	case ir.TypeResult:
+		return (t.Elem != nil && typeUsesUserDef(*t.Elem)) || (t.ErrType != nil && typeUsesUserDef(*t.ErrType))
+	default:
+		return false
+	}
+}
+
+func typeUsesEnum(t ir.Type) bool {
+	switch t.Kind {
+	case ir.TypeEnum:
+		return true
+	case ir.TypeSlice, ir.TypeArray, ir.TypePtr, ir.TypeRef, ir.TypeOptional, ir.TypeIdx, ir.TypeChan:
+		return t.Elem != nil && typeUsesEnum(*t.Elem)
+	case ir.TypeResult:
+		return (t.Elem != nil && typeUsesEnum(*t.Elem)) || (t.ErrType != nil && typeUsesEnum(*t.ErrType))
+	default:
+		return false
+	}
+}
+
+func (e *emitter) emitSliceTypedef(b *strings.Builder, k string, t ir.Type) {
+	if t.Elem == nil {
+		return
+	}
+	elemCT := e.cType(*t.Elem)
+	if t.Mutable {
+		fmt.Fprintf(b, "typedef struct { %s * restrict ptr; size_t len; } kd_%s;\n", elemCT, k)
+	} else {
+		fmt.Fprintf(b, "typedef struct { const %s *ptr; size_t len; } kd_%s;\n", elemCT, k)
+	}
+}
+
+func (e *emitter) emitOptTypedef(b *strings.Builder, k string, t ir.Type) {
+	if t.Elem == nil {
+		return
+	}
+	guard := ""
+	switch k {
+	case "opt_i64":
+		guard = "KD_OPT_I64_DEFINED"
+	case "opt_str":
+		guard = "KD_OPT_STR_DEFINED"
+	}
+	if guard != "" {
+		fmt.Fprintf(b, "#ifndef %s\n#define %s 1\n", guard, guard)
+	}
+	fmt.Fprintf(b, "typedef struct { bool has_val; %s; } kd_%s;\n", e.cDecl(*t.Elem, "val"), k)
+	if guard != "" {
+		b.WriteString("#endif\n")
+	}
+}
+
+func (e *emitter) emitResTypedef(b *strings.Builder, k string, t ir.Type) {
+	errCT := "int32_t"
+	if t.ErrType != nil {
+		errCT = e.cType(*t.ErrType)
+	}
+	guard := ""
+	switch k {
+	case "res_slice_u8_i32":
+		guard = "KD_RES_SLICE_U8_I32_DEFINED"
+	case "res_usize_i32":
+		guard = "KD_RES_USIZE_I32_DEFINED"
+	}
+	if guard != "" {
+		fmt.Fprintf(b, "#ifndef %s\n#define %s 1\n", guard, guard)
+	}
+	if t.Elem == nil || t.Elem.Kind == ir.TypeVoid {
+		fmt.Fprintf(b, "typedef struct { %s err; } kd_%s;\n", errCT, k)
+	} else {
+		fmt.Fprintf(b, "typedef struct { %s err; %s; } kd_%s;\n", errCT, e.cDecl(*t.Elem, "val"), k)
+	}
+	if guard != "" {
+		b.WriteString("#endif\n")
+	}
+}
+
+func (e *emitter) emitPreTypeCompoundTypedefs(b *strings.Builder) {
+	wrote := false
+	for _, s := range e.mod.Structs {
+		cname := e.structCName(s.Name)
+		fmt.Fprintf(b, "typedef struct %s %s;\n", cname, cname)
+		wrote = true
+	}
 	for _, k := range e.sliceOrder {
 		t := e.sliceTypes[k]
-		if t.Elem == nil {
+		if t.Elem == nil || typeUsesEnum(*t.Elem) {
 			continue
 		}
-		elemCT := e.cType(*t.Elem)
-		if t.Mutable {
-			fmt.Fprintf(b, "typedef struct { %s * restrict ptr; size_t len; } kd_%s;\n", elemCT, k)
-		} else {
-			fmt.Fprintf(b, "typedef struct { const %s *ptr; size_t len; } kd_%s;\n", elemCT, k)
-		}
+		e.emitSliceTypedef(b, k, t)
+		wrote = true
 	}
 	for _, k := range e.optOrder {
 		t := e.optTypes[k]
-		if t.Elem == nil {
+		if t.Elem == nil || typeUsesUserDef(*t.Elem) {
 			continue
 		}
-		if k == "opt_i64" {
-			b.WriteString("#ifndef KD_OPT_I64_DEFINED\n#define KD_OPT_I64_DEFINED 1\n")
-			fmt.Fprintf(b, "typedef struct { bool has_val; %s; } kd_%s;\n", e.cDecl(*t.Elem, "val"), k)
-			b.WriteString("#endif\n")
-			continue
-		}
-		fmt.Fprintf(b, "typedef struct { bool has_val; %s; } kd_%s;\n", e.cDecl(*t.Elem, "val"), k)
+		e.emitOptTypedef(b, k, t)
+		wrote = true
 	}
 	for _, k := range e.resOrder {
 		t := e.resTypes[k]
-		errCT := "int32_t"
-		if t.ErrType != nil {
-			errCT = e.cType(*t.ErrType)
+		if typeUsesUserDef(t) {
+			continue
 		}
-		if t.Elem == nil || t.Elem.Kind == ir.TypeVoid {
-			fmt.Fprintf(b, "typedef struct { %s err; } kd_%s;\n", errCT, k)
-		} else {
-			fmt.Fprintf(b, "typedef struct { %s err; %s; } kd_%s;\n", errCT, e.cDecl(*t.Elem, "val"), k)
+		e.emitResTypedef(b, k, t)
+		wrote = true
+	}
+	if wrote {
+		b.WriteByte('\n')
+	}
+}
+
+func (e *emitter) emitCompoundTypedefs(b *strings.Builder) {
+	wrote := false
+	for _, k := range e.sliceOrder {
+		t := e.sliceTypes[k]
+		if t.Elem == nil || !typeUsesEnum(*t.Elem) {
+			continue
 		}
+		e.emitSliceTypedef(b, k, t)
+		wrote = true
+	}
+	for _, k := range e.optOrder {
+		t := e.optTypes[k]
+		if t.Elem == nil || !typeUsesUserDef(*t.Elem) {
+			continue
+		}
+		e.emitOptTypedef(b, k, t)
+		wrote = true
+	}
+	for _, k := range e.resOrder {
+		t := e.resTypes[k]
+		if !typeUsesUserDef(t) {
+			continue
+		}
+		e.emitResTypedef(b, k, t)
+		wrote = true
 	}
 	for _, k := range e.chanOrder {
 		t := e.chanTypes[k]
 		e.emitChanTypedef(b, k, t)
+		wrote = true
 	}
-	if len(e.sliceOrder)+len(e.optOrder)+len(e.resOrder)+len(e.chanOrder) > 0 {
+	if wrote {
 		b.WriteByte('\n')
 	}
 }
@@ -1355,7 +1478,13 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 
 	cname := e.funcCNames[fn.Name]
 	if cname == "main" {
-		b.WriteString("int main(void) {\n")
+		if e.feat.needOSIO {
+			b.WriteString("int main(int argc, char **argv) {\n")
+			b.WriteString("    _kd_argc = argc;\n")
+			b.WriteString("    _kd_argv = argv;\n")
+		} else {
+			b.WriteString("int main(void) {\n")
+		}
 		if e.opts.AutoSeccompMain {
 			b.WriteString("    if (kd_install_synthesized_seccomp() != 0) return 125;\n")
 		}
@@ -1428,7 +1557,13 @@ func (e *emitter) emitMainWrapper(b *strings.Builder) {
 		return // already emitted directly as `int main(void)`
 	}
 	cname := e.funcCNames["main"]
-	b.WriteString("int main(void) {\n")
+	if e.feat.needOSIO {
+		b.WriteString("int main(int argc, char **argv) {\n")
+		b.WriteString("    _kd_argc = argc;\n")
+		b.WriteString("    _kd_argv = argv;\n")
+	} else {
+		b.WriteString("int main(void) {\n")
+	}
 	if e.opts.AutoSeccompMain {
 		b.WriteString("    if (kd_install_synthesized_seccomp() != 0) return 125;\n")
 	}
@@ -1569,19 +1704,12 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		if err != nil {
 			return err
 		}
-		if loc.Type.Kind == ir.TypeSlice && s.Val.Type().Kind == ir.TypeSlice && loc.Type.Mutable != s.Val.Type().Mutable {
-			ct := e.cType(loc.Type)
-			elemCT := "uint8_t"
-			if loc.Type.Elem != nil {
-				elemCT = e.cType(*loc.Type.Elem)
+		if loc.Type.Kind == ir.TypeSlice {
+			if s.Val.Type().Kind == ir.TypeArray || s.Val.Type().Kind == ir.TypeStr ||
+				(s.Val.Type().Kind == ir.TypeSlice && loc.Type.Mutable != s.Val.Type().Mutable) {
+				fmt.Fprintf(b, "%s%s = %s;\n", ind, locName, e.coerceToType(loc.Type, s.Val.Type(), valStr))
+				return nil
 			}
-			ptrCast := "const " + elemCT + " *"
-			if loc.Type.Mutable {
-				ptrCast = elemCT + " *"
-			}
-			fmt.Fprintf(b, "%s{ %s _kd_sl = (%s); %s = (%s){ .ptr = (%s)(uintptr_t)_kd_sl.ptr, .len = _kd_sl.len }; }\n",
-				ind, e.cType(s.Val.Type()), valStr, locName, ct, ptrCast)
-			return nil
 		}
 		if loc.Type.Kind == ir.TypeArray {
 			// Copy array value cleanly.
@@ -1615,6 +1743,7 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		if err != nil {
 			return err
 		}
+		valStr = e.coerceToType(g.Type, s.Val.Type(), valStr)
 		fmt.Fprintf(b, "%s%s = %s;\n", ind, e.globalCName(g), valStr)
 		return nil
 
@@ -1635,11 +1764,14 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 				baseTy = *baseTy.Elem
 			}
 		}
-		// Handle big-endian wire field write conversion.
+		// Handle big-endian wire field write conversion and array->slice coercion.
 		if baseTy.Kind == ir.TypeStruct {
 			if sd, ok := e.structsByNam[baseTy.Name]; ok {
-				if fl, fok := sd.ByName[s.Field]; fok && fl.Type.IsBigEndian() {
-					valStr = e.wrapBigEndian(valStr, fl.Type)
+				if fl, fok := sd.ByName[s.Field]; fok {
+					valStr = e.coerceToType(fl.Type, s.Val.Type(), valStr)
+					if fl.Type.IsBigEndian() {
+						valStr = e.wrapBigEndian(valStr, fl.Type)
+					}
 				}
 			}
 		}
@@ -1851,11 +1983,15 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			return err
 		}
 		retStr := valStr
-		if e.curFunc != nil && e.curFunc.Ret.Kind == ir.TypeResult && s.Val.Type().Kind != ir.TypeResult {
-			if e.curFunc.Ret.Elem == nil || e.curFunc.Ret.Elem.Kind == ir.TypeVoid {
-				retStr = fmt.Sprintf("(%s){ .err = 0 }", e.cType(e.curFunc.Ret))
+		if e.curFunc != nil {
+			if e.curFunc.Ret.Kind == ir.TypeResult && s.Val.Type().Kind != ir.TypeResult {
+				if e.curFunc.Ret.Elem == nil || e.curFunc.Ret.Elem.Kind == ir.TypeVoid {
+					retStr = fmt.Sprintf("(%s){ .err = 0 }", e.cType(e.curFunc.Ret))
+				} else {
+					retStr = fmt.Sprintf("(%s){ .err = 0, .val = %s }", e.cType(e.curFunc.Ret), e.coerceToType(*e.curFunc.Ret.Elem, s.Val.Type(), valStr))
+				}
 			} else {
-				retStr = fmt.Sprintf("(%s){ .err = 0, .val = %s }", e.cType(e.curFunc.Ret), valStr)
+				retStr = e.coerceToType(e.curFunc.Ret, s.Val.Type(), valStr)
 			}
 		}
 		if len(e.deferStk) > 0 || len(e.chanOrderFn) > 0 {
@@ -2156,8 +2292,14 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if x.DstTy.Kind == ir.TypeSlice && x.Src.Type().Kind == ir.TypeStr {
+		if x.DstTy.Kind == ir.TypeSlice && x.Src.Type().Kind == ir.TypeStr && (x.DstTy.Elem == nil || x.DstTy.Elem.Kind == ir.TypeU8) && !x.DstTy.Mutable {
 			return fmt.Sprintf("kd_str_as_bytes(%s)", src), nil
+		}
+		if x.DstTy.Kind == ir.TypeSlice {
+			coerced := e.coerceToType(x.DstTy, x.Src.Type(), src)
+			if coerced != src {
+				return coerced, nil
+			}
 		}
 		return fmt.Sprintf("((%s)(%s))", e.cType(x.DstTy), src), nil
 
@@ -2361,6 +2503,9 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		return fmt.Sprintf("((%s)((%s).ptr))", e.cType(x.Type()), s), nil
 
 	case *ir.SliceLen:
+		if x.Slice.Type().Kind == ir.TypeArray {
+			return fmt.Sprintf("((size_t)%du)", x.Slice.Type().ArrayLen), nil
+		}
 		s, err := e.emitExpr(x.Slice)
 		if err != nil {
 			return "", err
@@ -2380,8 +2525,31 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("({ %s _kd_s = (%s); size_t _kd_lo = (size_t)(%s); size_t _kd_hi = (size_t)(%s); (%s){ .ptr = _kd_s.ptr + _kd_lo, .len = _kd_hi >= _kd_lo ? _kd_hi - _kd_lo : 0u }; })",
-			e.cType(x.Slice.Type()), s, lo, hi, e.cType(x.Type())), nil
+		srcTy := x.Slice.Type()
+		dstTy := x.Type()
+		elemCT := "uint8_t"
+		if dstTy.Elem != nil {
+			elemCT = e.cType(*dstTy.Elem)
+		} else if srcTy.Elem != nil {
+			elemCT = e.cType(*srcTy.Elem)
+		}
+		ptrCast := "const " + elemCT + " *"
+		if dstTy.Mutable {
+			ptrCast = elemCT + " *"
+		}
+		arrTy := srcTy
+		isArr := arrTy.Kind == ir.TypeArray
+		if !isArr && (arrTy.Kind == ir.TypePtr || arrTy.Kind == ir.TypeRef) && arrTy.Elem != nil && arrTy.Elem.Kind == ir.TypeArray {
+			arrTy = *arrTy.Elem
+			isArr = true
+		}
+		if isArr {
+			arrLen := uint64(arrTy.ArrayLen)
+			return fmt.Sprintf("({ size_t _kd_lo = (size_t)(%s); size_t _kd_hi = (size_t)(%s); if (_kd_lo > %du) _kd_lo = %du; if (_kd_hi > %du) _kd_hi = %du; (%s){ .ptr = (%s)(%s) + _kd_lo, .len = _kd_hi >= _kd_lo ? _kd_hi - _kd_lo : 0u }; })",
+				lo, hi, arrLen, arrLen, arrLen, arrLen, e.cType(dstTy), ptrCast, s), nil
+		}
+		return fmt.Sprintf("({ %s _kd_s = (%s); size_t _kd_lo = (size_t)(%s); size_t _kd_hi = (size_t)(%s); if (_kd_lo > _kd_s.len) _kd_lo = _kd_s.len; if (_kd_hi > _kd_s.len) _kd_hi = _kd_s.len; (%s){ .ptr = (%s)(uintptr_t)_kd_s.ptr + _kd_lo, .len = _kd_hi >= _kd_lo ? _kd_hi - _kd_lo : 0u }; })",
+			e.cType(srcTy), s, lo, hi, e.cType(dstTy), ptrCast), nil
 
 	case *ir.SimdOp:
 		return e.emitSimdOp(x)
@@ -2485,10 +2653,41 @@ func (e *emitter) emitFieldInitValue(fl ir.FieldLayout, vExpr ir.Expr) (string, 
 	if err != nil {
 		return "", err
 	}
+	s = e.coerceToType(fl.Type, vExpr.Type(), s)
 	if fl.Type.IsBigEndian() {
 		s = e.wrapBigEndian(s, fl.Type)
 	}
 	return s, nil
+}
+
+func (e *emitter) coerceToType(dstTy, srcTy ir.Type, srcExpr string) string {
+	if dstTy.Kind != ir.TypeSlice {
+		return srcExpr
+	}
+	elemCT := "uint8_t"
+	if dstTy.Elem != nil {
+		elemCT = e.cType(*dstTy.Elem)
+	}
+	ptrCast := "const " + elemCT + " *"
+	if dstTy.Mutable {
+		ptrCast = elemCT + " *"
+	}
+	sliceCT := e.cType(dstTy)
+	switch srcTy.Kind {
+	case ir.TypeArray:
+		return fmt.Sprintf("((%s){ .ptr = (%s)(%s), .len = %du })", sliceCT, ptrCast, srcExpr, srcTy.ArrayLen)
+	case ir.TypeSlice:
+		if dstTy.Mutable != srcTy.Mutable {
+			return fmt.Sprintf("({ %s _kd_sl = (%s); (%s){ .ptr = (%s)(uintptr_t)_kd_sl.ptr, .len = _kd_sl.len }; })",
+				e.cType(srcTy), srcExpr, sliceCT, ptrCast)
+		}
+	case ir.TypeStr:
+		if dstTy.Elem != nil && dstTy.Elem.Kind == ir.TypeU8 {
+			return fmt.Sprintf("({ kd_str_t _kd_ss = (%s); (%s){ .ptr = (%s)(uintptr_t)_kd_ss.ptr, .len = _kd_ss.len }; })",
+				srcExpr, sliceCT, ptrCast)
+		}
+	}
+	return srcExpr
 }
 
 func (e *emitter) emitPlan9PathExpr(ex ir.Expr) (string, error) {
@@ -2912,6 +3111,106 @@ func (e *emitter) emitCall(x *ir.Call) (string, error) {
 		if len(args) == 1 {
 			return fmt.Sprintf("kd_str_parse_i64(%s)", args[0]), nil
 		}
+	case "str::slice", "str.slice":
+		if len(args) == 3 {
+			return fmt.Sprintf("kd_str_slice(%s, (size_t)(%s), (size_t)(%s))", args[0], args[1], args[2]), nil
+		}
+	case "str::split_line", "str.split_line":
+		if len(args) == 2 {
+			return fmt.Sprintf("kd_str_split_line(%s, (size_t)(%s))", args[0], args[1]), nil
+		}
+	case "str::from_bytes", "str.from_bytes":
+		if len(args) == 1 {
+			if x.Args[0].Type().Kind == ir.TypeArray {
+				return fmt.Sprintf("((kd_str_t){ .ptr = (const uint8_t *)(%s), .len = sizeof(%s) })", args[0], args[0]), nil
+			}
+			return fmt.Sprintf("({ %s _kd_sb = (%s); kd_str_from_bytes((kd_slice_u8){ .ptr = (const uint8_t *)_kd_sb.ptr, .len = _kd_sb.len }); })",
+				e.cType(x.Args[0].Type()), args[0]), nil
+		}
+	case "os::argc":
+		if e.feat.needOSIO && len(args) == 0 {
+			return "kd_os_argc()", nil
+		}
+	case "os::argv":
+		if e.feat.needOSIO && len(args) == 1 {
+			return fmt.Sprintf("kd_os_argv((size_t)(%s))", args[0]), nil
+		}
+	case "os::env":
+		if e.feat.needOSIO && len(args) == 1 {
+			return fmt.Sprintf("kd_os_env(%s)", args[0]), nil
+		}
+	case "os::exit":
+		if e.feat.needOSIO && len(args) == 1 {
+			return fmt.Sprintf("kd_os_exit((int32_t)(%s))", args[0]), nil
+		}
+	case "fs::exists":
+		if e.feat.needOSIO && len(args) == 1 {
+			return fmt.Sprintf("kd_fs_exists(%s)", args[0]), nil
+		}
+	case "fs::read_file":
+		if e.feat.needOSIO && len(args) == 2 {
+			arenaPtr := "&(" + args[0] + ")"
+			if x.Args[0].Type().Kind == ir.TypePtr || x.Args[0].Type().Kind == ir.TypeRef {
+				arenaPtr = "(" + args[0] + ")"
+			}
+			call := fmt.Sprintf("kd_fs_read_file(%s, %s)", arenaPtr, args[1])
+			if x.Ty.Kind == ir.TypeResult && e.typeKey(x.Ty) != "res_slice_u8_i32" && x.Ty.Elem != nil {
+				errCT := "int32_t"
+				if x.Ty.ErrType != nil {
+					errCT = e.cType(*x.Ty.ErrType)
+				}
+				elemPtr := "const uint8_t *"
+				if x.Ty.Elem.Mutable {
+					elemPtr = "uint8_t *"
+				}
+				return fmt.Sprintf("({ kd_res_slice_u8_i32 _kd_fr = %s; (%s){ .err = (%s)_kd_fr.err, .val = { .ptr = (%s)(uintptr_t)_kd_fr.val.ptr, .len = _kd_fr.val.len } }; })",
+					call, e.cType(x.Ty), errCT, elemPtr), nil
+			}
+			return call, nil
+		}
+	case "fs::write_file":
+		if e.feat.needOSIO && len(args) == 2 {
+			var call string
+			if x.Args[1].Type().Kind == ir.TypeArray {
+				call = fmt.Sprintf("kd_fs_write_file(%s, (kd_slice_u8){ .ptr = (const uint8_t *)(%s), .len = sizeof(%s) })", args[0], args[1], args[1])
+			} else {
+				call = fmt.Sprintf("({ %s _kd_fw = (%s); kd_fs_write_file(%s, (kd_slice_u8){ .ptr = (const uint8_t *)_kd_fw.ptr, .len = _kd_fw.len }); })",
+					e.cType(x.Args[1].Type()), args[1], args[0])
+			}
+			if x.Ty.Kind == ir.TypeResult && e.typeKey(x.Ty) != "res_usize_i32" && x.Ty.Elem != nil {
+				errCT := "int32_t"
+				if x.Ty.ErrType != nil {
+					errCT = e.cType(*x.Ty.ErrType)
+				}
+				return fmt.Sprintf("({ kd_res_usize_i32 _kd_fr = %s; (%s){ .err = (%s)_kd_fr.err, .val = (%s)_kd_fr.val }; })",
+					call, e.cType(x.Ty), errCT, e.cType(*x.Ty.Elem)), nil
+			}
+			return call, nil
+		}
+	case "io::read_stdin":
+		if e.feat.needOSIO && len(args) == 1 {
+			arenaPtr := "&(" + args[0] + ")"
+			if x.Args[0].Type().Kind == ir.TypePtr || x.Args[0].Type().Kind == ir.TypeRef {
+				arenaPtr = "(" + args[0] + ")"
+			}
+			call := fmt.Sprintf("kd_io_read_stdin(%s)", arenaPtr)
+			if x.Ty.Kind == ir.TypeSlice && x.Ty.Mutable {
+				return fmt.Sprintf("({ kd_slice_u8 _kd_si = %s; (%s){ .ptr = (uint8_t *)(uintptr_t)_kd_si.ptr, .len = _kd_si.len }; })",
+					call, e.cType(x.Ty)), nil
+			}
+			return call, nil
+		}
+	case "clock::wall_ns":
+		if e.feat.needOSIO && len(args) == 0 {
+			if x.Ty.Kind == ir.TypeResult {
+				return fmt.Sprintf("((%s){ .err = 0, .val = kd_clock_wall_ns() })", e.cType(x.Ty)), nil
+			}
+			return "kd_clock_wall_ns()", nil
+		}
+	case "rand::u64":
+		if e.feat.needOSIO && len(args) == 0 {
+			return "kd_rand_u64()", nil
+		}
 	case "money_mul_bps", "money::mul_bps", "Money.mul_bps":
 		if len(args) == 2 {
 			return fmt.Sprintf("kd_money_mul_bps((kd_money_t)(%s), (int64_t)(%s))", args[0], args[1]), nil
@@ -3040,12 +3339,22 @@ func (e *emitter) emitCall(x *ir.Call) (string, error) {
 
 	if x.IsExtern {
 		cname := sanitizeCIdent(x.FuncName)
-		if ex, ok := e.externsByNam[x.FuncName]; ok && ex.ImportName != "" {
-			cname = sanitizeCIdent(ex.ImportName)
+		if ex, ok := e.externsByNam[x.FuncName]; ok {
+			if ex.ImportName != "" {
+				cname = sanitizeCIdent(ex.ImportName)
+			}
+			for i := 0; i < len(args) && i < len(ex.Params); i++ {
+				args[i] = e.coerceToType(ex.Params[i].Type, x.Args[i].Type(), args[i])
+			}
 		}
 		return fmt.Sprintf("%s(%s)", cname, strings.Join(args, ", ")), nil
 	}
 
+	if fn, ok := e.funcsByNam[x.FuncName]; ok {
+		for i := 0; i < len(args) && i < len(fn.Params); i++ {
+			args[i] = e.coerceToType(fn.Params[i].Type, x.Args[i].Type(), args[i])
+		}
+	}
 	if cname, ok := e.funcCNames[x.FuncName]; ok {
 		return fmt.Sprintf("%s(%s)", cname, strings.Join(args, ", ")), nil
 	}
@@ -3146,12 +3455,64 @@ func (e *emitter) emitPrintCall(fd int, nl bool, argExprs []ir.Expr, args []stri
 	if len(args) == 1 {
 		return emitSinglePrint(fd, nl, argExprs[0].Type(), args[0])
 	}
+	if cs, ok := argExprs[0].(*ir.ConstStr); ok && strings.Contains(cs.Val, "{}") {
+		return emitFmtPrintCall(fd, nl, cs.Val, argExprs[1:], args[1:])
+	}
 	var stmts []string
 	for i := range args {
 		if i > 0 {
 			stmts = append(stmts, fmt.Sprintf("kd_write_fd(%d, (const uint8_t *)\" \", 1u)", fd))
 		}
 		stmts = append(stmts, emitSinglePrint(fd, i == len(args)-1 && nl, argExprs[i].Type(), args[i]))
+	}
+	return "({ " + strings.Join(stmts, "; ") + "; })"
+}
+
+func emitFmtPrintCall(fd int, nl bool, fmtStr string, argExprs []ir.Expr, args []string) string {
+	var stmts []string
+	var lit strings.Builder
+	flushLit := func() {
+		if lit.Len() == 0 {
+			return
+		}
+		s := lit.String()
+		lit.Reset()
+		stmts = append(stmts, fmt.Sprintf("kd_write_fd(%d, (const uint8_t *)%s, %du)", fd, escapeCString(s), len(s)))
+	}
+
+	argIdx := 0
+	for i := 0; i < len(fmtStr); {
+		if i+1 < len(fmtStr) && fmtStr[i] == '{' && fmtStr[i+1] == '}' && argIdx < len(args) {
+			flushLit()
+			stmts = append(stmts, emitSinglePrint(fd, false, argExprs[argIdx].Type(), args[argIdx]))
+			argIdx++
+			i += 2
+			continue
+		}
+		if i+1 < len(fmtStr) && fmtStr[i] == '{' && fmtStr[i+1] == '{' {
+			lit.WriteByte('{')
+			i += 2
+			continue
+		}
+		if i+1 < len(fmtStr) && fmtStr[i] == '}' && fmtStr[i+1] == '}' {
+			lit.WriteByte('}')
+			i += 2
+			continue
+		}
+		lit.WriteByte(fmtStr[i])
+		i++
+	}
+	for ; argIdx < len(args); argIdx++ {
+		lit.WriteByte(' ')
+		flushLit()
+		stmts = append(stmts, emitSinglePrint(fd, false, argExprs[argIdx].Type(), args[argIdx]))
+	}
+	if nl {
+		lit.WriteByte('\n')
+	}
+	flushLit()
+	if len(stmts) == 0 {
+		return "(void)0"
 	}
 	return "({ " + strings.Join(stmts, "; ") + "; })"
 }
@@ -3335,7 +3696,7 @@ func isVoidBuiltinCall(ex ir.Expr) bool {
 		"fmt::print", "fmt::println", "fmt::eprint", "fmt::eprintln",
 		"io::println", "io::eprintln", "io::write_stdout",
 		"p9::clunk", "plan9::clunk", "clunk", "memfs::reset",
-		"assert", "panic", "trap",
+		"os::exit", "assert", "panic", "trap",
 		"arena::reset", "Arena.reset", "&mut Arena.reset",
 		"chan::close":
 		return true
