@@ -217,6 +217,9 @@ func (s *Server) hover(uri string, pos Position) (*Hover, error) {
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", uri)
 	}
+	if doc.isKDM {
+		return kdmHover(doc, pos), nil
+	}
 	w := walk.NewWalker(s.lang, doc.tree.Source())
 	node := identNodeAtUTF16(doc, pos, w)
 	if node == nil {
@@ -373,6 +376,9 @@ func (s *Server) signatureHelp(uri string, pos Position) (*SignatureHelp, error)
 	doc, ok := s.openDocs[uri]
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", uri)
+	}
+	if doc.isKDM {
+		return nil, nil
 	}
 	src := doc.tree.Source()
 	cu := doc.offsetUTF16(pos)

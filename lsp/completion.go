@@ -117,6 +117,9 @@ func (s *Server) completion(uri string, pos Position) (CompletionList, error) {
 	if !ok {
 		return CompletionList{}, nil
 	}
+	if doc.isKDM {
+		return kdmCompletion(doc, pos), nil
+	}
 	prefix := doc.linePrefixAtUTF16(pos)
 	trimmed := strings.TrimSpace(prefix)
 

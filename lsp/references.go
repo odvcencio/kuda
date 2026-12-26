@@ -270,6 +270,9 @@ func (s *Server) references(uri string, pos Position, includeDecl bool) ([]Locat
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", uri)
 	}
+	if doc.isKDM {
+		return []Location{}, nil
+	}
 	target, _, err := s.resolveTargetAtLocked(doc, pos)
 	if err != nil {
 		return nil, err
@@ -283,6 +286,9 @@ func (s *Server) prepareRename(uri string, pos Position) (*PrepareRenameResult, 
 	doc, ok := s.openDocs[uri]
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", uri)
+	}
+	if doc.isKDM {
+		return nil, fmt.Errorf("rename not yet supported for .kdm documents")
 	}
 	target, node, err := s.resolveTargetAtLocked(doc, pos)
 	if err != nil {
@@ -307,6 +313,9 @@ func (s *Server) rename(uri string, pos Position, newName string) (*WorkspaceEdi
 	doc, ok := s.openDocs[uri]
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", uri)
+	}
+	if doc.isKDM {
+		return nil, fmt.Errorf("rename not yet supported for .kdm documents")
 	}
 	target, _, err := s.resolveTargetAtLocked(doc, pos)
 	if err != nil {

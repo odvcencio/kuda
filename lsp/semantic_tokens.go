@@ -110,6 +110,9 @@ func (s *Server) semanticTokensFull(uri string) (*SemanticTokens, error) {
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", uri)
 	}
+	if doc.isKDM {
+		return &SemanticTokens{Data: []uint32{}}, nil
+	}
 	ranges := s.highlighter.HighlightTreeUTF16(doc.tree)
 	var toks []absSemanticToken
 	for _, r := range ranges {

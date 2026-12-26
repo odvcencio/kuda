@@ -22,6 +22,7 @@ import (
 	"github.com/odvcencio/gotreesitter/taproot/walk"
 	"github.com/odvcencio/kuda/check"
 	"github.com/odvcencio/kuda/grammar"
+	"github.com/odvcencio/kuda/kdm"
 	"github.com/odvcencio/kuda/stdlib"
 )
 
@@ -117,6 +118,10 @@ type openDoc struct {
 	units      []uint16
 	lineStarts []uint32
 	tree       *gts.Tree
+	isKDM      bool
+	src        []byte
+	kdmFile    *kdm.File
+	kdmDiags   []kdm.Diagnostic
 }
 
 type stdlibCatalog struct {
@@ -705,6 +710,20 @@ func (s *Server) didOpen(uri string, version int, text string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	units := utf16.Encode([]rune(text))
+	path := s.resolveWorkspacePathLocked(uri)
+	if isKDMURI(uri) {
+		if old, ok := s.openDocs[uri]; ok && old.tree != nil {
+			old.tree.Release()
+		}
+		doc := &openDoc{
+			uri: uri, path: path, version: version,
+			units: units, lineStarts: buildLineStartsUTF16(units),
+			isKDM: true, src: []byte(text),
+		}
+		s.openDocs[uri] = doc
+		s.refreshKDMDocLocked(doc)
+		return nil
+	}
 	tree, err := s.pool.ParseUTF16(units)
 	if err != nil {
 		return err
@@ -712,7 +731,6 @@ func (s *Server) didOpen(uri string, version int, text string) error {
 	if old, ok := s.openDocs[uri]; ok && old.tree != nil {
 		old.tree.Release()
 	}
-	path := s.resolveWorkspacePathLocked(uri)
 	doc := &openDoc{uri: uri, path: path, version: version, units: units, lineStarts: buildLineStartsUTF16(units), tree: tree}
 	s.openDocs[uri] = doc
 	return s.refreshWorkspaceAndPublishLocked(doc)
@@ -739,6 +757,10 @@ func (s *Server) didChange(uri string, version int, changes []ContentChange) err
 	for _, ch := range changes {
 		ins := utf16.Encode([]rune(ch.Text))
 		if ch.Range == nil {
+			if doc.isKDM {
+				doc.units, doc.lineStarts, doc.src = ins, buildLineStartsUTF16(ins), []byte(ch.Text)
+				continue
+			}
 			newTree, err := s.pool.ParseUTF16(ins)
 			if err != nil {
 				return err
@@ -755,6 +777,11 @@ func (s *Server) didChange(uri string, version int, changes []ContentChange) err
 		copy(newUnits[startCU:], ins)
 		copy(newUnits[newEndCU:], doc.units[oldEndCU:])
 
+		if doc.isKDM {
+			doc.units, doc.lineStarts = newUnits, buildLineStartsUTF16(newUnits)
+			doc.src = []byte(string(utf16.Decode(newUnits)))
+			continue
+		}
 		var newTree *gts.Tree
 		var err error
 		if doc.tree.EditUTF16(gts.UTF16Edit{StartCodeUnit: startCU, OldEndCodeUnit: oldEndCU, NewEndCodeUnit: newEndCU}, newUnits) {
@@ -771,6 +798,10 @@ func (s *Server) didChange(uri string, version int, changes []ContentChange) err
 		doc.units, doc.lineStarts, doc.tree = newUnits, buildLineStartsUTF16(newUnits), newTree
 	}
 	doc.version = version
+	if doc.isKDM {
+		s.refreshKDMDocLocked(doc)
+		return nil
+	}
 	return s.refreshWorkspaceAndPublishLocked(doc)
 }
 
@@ -782,6 +813,9 @@ func (s *Server) refreshWorkspaceAndPublishLocked(doc *openDoc) error {
 			return err
 		}
 		for _, od := range s.openDocs {
+			if od.isKDM || od.tree == nil {
+				continue
+			}
 			if err := fork.Put(od.path, overlay.Document{Language: s.lang, Source: od.tree.Source()}); err != nil {
 				fork.Close()
 				return err
@@ -883,6 +917,9 @@ func (s *Server) documentSymbols(uri string) ([]DocumentSymbol, error) {
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", uri)
 	}
+	if doc.isKDM {
+		return kdmDocumentSymbols(doc), nil
+	}
 	rawSyms, _ := s.outliner.OutlineTree(doc.tree)
 	return convertOutlineSymbols(doc.tree, rawSyms), nil
 }
@@ -943,6 +980,9 @@ func (s *Server) definition(uri string, pos Position) (*Location, error) {
 	doc, ok := s.openDocs[uri]
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", uri)
+	}
+	if doc.isKDM {
+		return kdmDefinition(doc, pos), nil
 	}
 	w := walk.NewWalker(s.lang, doc.tree.Source())
 	node := identNodeAtUTF16(doc, pos, w)
@@ -1116,7 +1156,7 @@ func findLocalBindingNode(fnNode *gts.Node, ident string, limitByte uint32, w *w
 func (s *Server) highlightCount(uri string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if doc, ok := s.openDocs[uri]; ok {
+	if doc, ok := s.openDocs[uri]; ok && !doc.isKDM && doc.tree != nil {
 		return len(s.highlighter.HighlightTreeUTF16(doc.tree))
 	}
 	return 0

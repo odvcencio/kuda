@@ -24,6 +24,9 @@ func (s *Server) inlayHints(uri string, rng *Range) ([]InlayHint, error) {
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", uri)
 	}
+	if doc.isKDM {
+		return []InlayHint{}, nil
+	}
 	src := doc.tree.Source()
 	w := walk.NewWalker(s.lang, src)
 	inRange := func(p Position) bool {

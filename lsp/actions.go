@@ -44,6 +44,9 @@ func (s *Server) formatting(uri string) ([]TextEdit, error) {
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", uri)
 	}
+	if doc.isKDM {
+		return kdmFormat(doc)
+	}
 	src := doc.tree.Source()
 	formatted, err := frontend.Format(src)
 	if err != nil {
@@ -64,6 +67,9 @@ func (s *Server) codeAction(params CodeActionParams) ([]CodeAction, error) {
 	doc, ok := s.openDocs[params.TextDocument.URI]
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", params.TextDocument.URI)
+	}
+	if doc.isKDM {
+		return kdmCodeAction(doc), nil
 	}
 	src := doc.tree.Source()
 	actions := make([]CodeAction, 0, 4)

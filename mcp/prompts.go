@@ -27,6 +27,14 @@ func listPrompts() []PromptDef {
 				{Name: "target", Description: "Path to a .kd file or kuda.toml project", Required: true},
 			},
 		},
+		{
+			Name:        "build-kdm-page",
+			Description: "Guide for authoring a zero-VDOM, zero-XSS Kuda Markup (.kdm) page with scoped <style>, <Slot />, <Link prefetch=\"hover\" transition>, and optional @island components.",
+			Arguments: []PromptArg{
+				{Name: "purpose", Description: "Short description of the page or interactive island", Required: true},
+				{Name: "interactive", Description: "true to include an @island component with least-privilege /dom uses", Required: false},
+			},
+		},
 	}
 }
 
@@ -104,6 +112,34 @@ func getPrompt(name string, args map[string]string) (string, []PromptMessage, er
 								"2. Run `kuda_explain` and `kuda_acid_inspect` on each public entrypoint to list minimal active `uses` rows.\n"+
 								"3. Recommend narrowing overly broad prefixes (e.g. /fs:rw -> /fs/sub:ro) and verify with `kuda_verify`.",
 							target,
+						),
+					},
+				},
+			}, nil
+
+	case "build-kdm-page":
+		purpose := args["purpose"]
+		if purpose == "" {
+			return "", nil, fmt.Errorf("prompt %q requires argument %q", name, "purpose")
+		}
+		interactive := args["interactive"]
+		if interactive == "" {
+			interactive = "false"
+		}
+		return "Author a zero-VDOM, zero-XSS Kuda Markup (.kdm) page",
+			[]PromptMessage{
+				{
+					Role: "user",
+					Content: ContentBlock{
+						Type: "text",
+						Text: fmt.Sprintf(
+							"Build a Kuda Markup (.kdm) page for: %s (interactive=%s)\n"+
+								"1. Keep static shells zero-JS using `pub component`, `<Slot />`, and `<Link href=\"...\" prefetch=\"hover\" transition>`.\n"+
+								"2. Co-locate hash-scoped CSS inside `<style>` (no raw `@import`, `javascript:`, or `expression(`; pass KD6005).\n"+
+								"3. Use typed `@click={handler}` / `@input={handler}` / `@submit={handler}` bindings — NEVER raw `onclick=\"...\"` (KD6001) or `<script>` tags (KD6002).\n"+
+								"4. For interactive state (when interactive=\"true\"), declare `@island component Name(...) uses /dom/<id>:rw { signal ...; derived ...; fn ... }` with explicit `key={...}` on `@for` loops (KD6004).\n"+
+								"5. Format with `kuda_fmt` (filename=\"page.kdm\"), verify 0 diagnostics with `kuda_kdm_check`, and compile via `kuda_kdm_build` checking `client_wasm_bytes` (0 for static, <2 KiB for islands) and Nonce CSP + SRI sha384.",
+							purpose, interactive,
 						),
 					},
 				},

@@ -103,8 +103,8 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 	if err := json.Unmarshal(toolsBytes, &toolList); err != nil {
 		t.Fatal(err)
 	}
-	if len(toolList.Tools) != 12 {
-		t.Fatalf("expected 12 registered tools, got %d", len(toolList.Tools))
+	if len(toolList.Tools) != 14 {
+		t.Fatalf("expected 14 registered tools, got %d", len(toolList.Tools))
 	}
 	for _, td := range toolList.Tools {
 		var schema map[string]any
@@ -150,6 +150,7 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 		{"port-cobol-to-kuda", map[string]string{"path": "ledger.cob", "rounding": "half_even"}},
 		{"write-verified-cell", map[string]string{"purpose": "hash packets"}},
 		{"audit-capabilities", map[string]string{"target": "examples/hello_cell.kd"}},
+		{"build-kdm-page", map[string]string{"purpose": "counter dashboard", "interactive": "true"}},
 	} {
 		pr := callRPC(t, srv, 30+i, "prompts/get", tc)
 		if pr.Error != nil || !strings.Contains(string(mustMarshal(pr.Result)), "messages") {
@@ -351,6 +352,79 @@ test "pair math" {
 	malformed, has := plain.HandleMessage([]byte("{bad json"))
 	if !has || !strings.Contains(string(malformed), "-32700") {
 		t.Fatalf("expected -32700 parse error, got %s", string(malformed))
+	}
+
+	// 12. Kuda Markup (.kdm) tools: kuda_kdm_check (clean + KD6001), kuda_kdm_build (static 0 B + @island < 2 KiB), and kuda_fmt on .kdm.
+	const staticKDM = `package docs_page;
+pub component Home() {
+  <main class="shell">
+    <h1>Hello Kuda Markup</h1>
+    <Link href="/about" prefetch="hover" transition>About</Link>
+    <Slot />
+    <style>.shell { padding: 1rem; }</style>
+  </main>
+}
+`
+	const badKDM = `package bad_page;
+pub component Bad() {
+  <button onclick="alert(1)">Boom</button>
+}
+`
+	const islandKDM = `package counter_app;
+@island component Counter(initial: i64) uses /dom/counter:rw {
+  signal count: i64 = initial;
+  derived doubled: i64 = count * 2;
+  fn inc() {
+    count = count + 1;
+  }
+  <section class="counter">
+    <p>{count}</p>
+    <div><span>{doubled}</span></div>
+    <button @click={inc}>+</button>
+  </section>
+}
+`
+	_, kdmOk := decodeToolJSON(t, callRPC(t, srv, 200, "tools/call", map[string]any{
+		"name":      "kuda_kdm_check",
+		"arguments": map[string]any{"source": staticKDM, "filename": "home.kdm"},
+	}))
+	if kdmOk["clean"] != true {
+		t.Fatalf("expected clean kuda_kdm_check, got %+v", kdmOk)
+	}
+	_, kdmBad := decodeToolJSON(t, callRPC(t, srv, 201, "tools/call", map[string]any{
+		"name":      "kuda_kdm_check",
+		"arguments": map[string]any{"source": badKDM, "filename": "bad.kdm"},
+	}))
+	if kdmBad["has_errors"] != true || !strings.Contains(fmt.Sprint(kdmBad["rendered"]), "KD6001") {
+		t.Fatalf("expected KD6001 from kuda_kdm_check, got %+v", kdmBad)
+	}
+	tr, kdmStatic := decodeToolJSON(t, callRPC(t, srv, 202, "tools/call", map[string]any{
+		"name":      "kuda_kdm_build",
+		"arguments": map[string]any{"source": staticKDM, "filename": "home.kdm", "title": "Docs"},
+	}))
+	if tr.IsError || kdmStatic["client_wasm_bytes"].(float64) != 0 || kdmStatic["client_js_bytes"].(float64) != 0 {
+		t.Fatalf("static .kdm must emit 0 client JS/WASM bytes, got %+v (err=%v)", kdmStatic, tr.IsError)
+	}
+	if !strings.Contains(fmt.Sprint(kdmStatic["csp_header"]), "script-src 'none'") {
+		t.Fatalf("expected strict script-src 'none' CSP on static .kdm, got %+v", kdmStatic)
+	}
+	kdmOutDir := filepath.Join(tmp, "kdm_dist")
+	tr, kdmIsl := decodeToolJSON(t, callRPC(t, srv, 203, "tools/call", map[string]any{
+		"name":      "kuda_kdm_build",
+		"arguments": map[string]any{"source": islandKDM, "filename": "counter.kdm", "component": "Counter", "title": "Counter", "out_dir": kdmOutDir},
+	}))
+	if tr.IsError || kdmIsl["client_wasm_bytes"].(float64) <= 0 || kdmIsl["client_wasm_bytes"].(float64) >= 2048 {
+		t.Fatalf("expected @island .kdm wasm in (0, 2048), got %+v (err=%v)", kdmIsl, tr.IsError)
+	}
+	if !strings.Contains(fmt.Sprint(kdmIsl["sri_hashes"]), "sha384-") {
+		t.Fatalf("expected sha384 SRI hash in kuda_kdm_build, got %+v", kdmIsl)
+	}
+	_, kdmFmt := decodeToolJSON(t, callRPC(t, srv, 204, "tools/call", map[string]any{
+		"name":      "kuda_fmt",
+		"arguments": map[string]any{"source": "package p;\npub component C(){<div>hi</div>}\n", "filename": "c.kdm"},
+	}))
+	if kdmFmt["ok"] != true || !strings.Contains(fmt.Sprint(kdmFmt["formatted"]), "pub component C()") {
+		t.Fatalf("unexpected kuda_fmt .kdm result: %+v", kdmFmt)
 	}
 
 	// 11. Concurrent -race stress test.

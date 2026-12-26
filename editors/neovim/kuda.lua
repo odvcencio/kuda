@@ -1,9 +1,10 @@
--- Kuda (.kd) filetype detection and LSP 3.17 setup for Neovim 0.11+ (with 0.10 fallback).
+-- Kuda (.kd) and Kuda Markup (.kdm) filetype detection and LSP 3.17 setup for Neovim 0.11+ (with 0.10 fallback).
 -- Place in ~/.config/nvim/plugin/kuda.lua or require from your init.lua.
 
 vim.filetype.add({
   extension = {
     kd = "kuda",
+    kdm = "kdm",
   },
   filename = {
     ["kuda.toml"] = "toml",
@@ -16,7 +17,7 @@ local root_markers = { "kuda.toml", ".git" }
 if vim.lsp and vim.lsp.config and vim.lsp.enable then
   vim.lsp.config("kuda", {
     cmd = { "kuda", "lsp" },
-    filetypes = { "kuda" },
+    filetypes = { "kuda", "kdm" },
     root_markers = root_markers,
     settings = {
       kuda = {
@@ -35,7 +36,7 @@ else
       configs.kuda = {
         default_config = {
           cmd = { "kuda", "lsp" },
-          filetypes = { "kuda" },
+          filetypes = { "kuda", "kdm" },
           root_dir = util.root_pattern(unpack(root_markers)),
           single_file_support = true,
         },

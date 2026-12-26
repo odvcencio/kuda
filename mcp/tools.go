@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -22,6 +23,7 @@ import (
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
 	"github.com/odvcencio/kuda/ir"
+	"github.com/odvcencio/kuda/kdm"
 	"github.com/odvcencio/kuda/legacy"
 	"github.com/odvcencio/kuda/pkg"
 	"github.com/odvcencio/kuda/verify"
@@ -68,9 +70,19 @@ func (s *Server) registerTools() {
 		s.toolVerify,
 	)
 	s.addTool("kuda_fmt",
-		"Format Kuda (.kd) source canonically using frontend.Format.",
-		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"check_only":{"type":"boolean"}}}`,
+		"Format Kuda (.kd) or Kuda Markup (.kdm) source canonically using frontend.Format or kdm.FormatKDM.",
+		`{"type":"object","properties":{"path":{"type":"string"},"filename":{"type":"string"},"source":{"type":"string"},"check_only":{"type":"boolean"}}}`,
 		s.toolFmt,
+	)
+	s.addTool("kuda_kdm_check",
+		"Parse and check a Kuda Markup (.kdm) file or inline source for KD6000-KD6006 XSS, A11y, CSS, and Plan 9 capability diagnostics.",
+		`{"type":"object","properties":{"path":{"type":"string","description":"Path to a .kdm file"},"source":{"type":"string","description":"Inline .kdm source code"},"filename":{"type":"string","description":"Virtual filename for inline source (default page.kdm)"}}}`,
+		s.toolKDMCheck,
+	)
+	s.addTool("kuda_kdm_build",
+		"Compile a Kuda Markup (.kdm) file or inline source into zero-VDOM SSR HTML, scoped CSS, Nonce CSP header, and freestanding WASM32 @island bundles (0 B client JS/WASM on static pages).",
+		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"component":{"type":"string","description":"Root component to render via RenderPage (defaults to first pub/declared component)"},"title":{"type":"string"},"out_dir":{"type":"string","description":"Optional directory to write index.html, scoped.css, and island .wasm artifacts"}}}`,
+		s.toolKDMBuild,
 	)
 	s.addTool("kuda_arb_verify",
 		"Verify an Arbiter (.arb) policy for TLA+ expert-session quiescence/safety and Lean 4 contradiction-freedom.",
@@ -617,6 +629,7 @@ func (s *Server) toolVerify(raw json.RawMessage) ToolCallResult {
 func (s *Server) toolFmt(raw json.RawMessage) ToolCallResult {
 	var in struct {
 		Path      string `json:"path"`
+		Filename  string `json:"filename"`
 		Source    string `json:"source"`
 		CheckOnly bool   `json:"check_only"`
 	}
@@ -625,11 +638,20 @@ func (s *Server) toolFmt(raw json.RawMessage) ToolCallResult {
 			return errorToolResult("invalid arguments: " + err.Error())
 		}
 	}
-	_, src, err := s.readInput(in.Path, in.Source, "main.kd")
+	defName := "main.kd"
+	if in.Filename != "" {
+		defName = in.Filename
+	}
+	filename, src, err := s.readInput(in.Path, in.Source, defName)
 	if err != nil {
 		return errorToolResult(err.Error())
 	}
-	formatted, err := frontend.Format(src)
+	var formatted []byte
+	if strings.HasSuffix(strings.ToLower(filename), ".kdm") || strings.HasSuffix(strings.ToLower(in.Filename), ".kdm") {
+		formatted, err = kdm.FormatKDM(src)
+	} else {
+		formatted, err = frontend.Format(src)
+	}
 	if err != nil {
 		return errorToolResult(err.Error())
 	}
@@ -638,6 +660,174 @@ func (s *Server) toolFmt(raw json.RawMessage) ToolCallResult {
 		"ok":        !in.CheckOnly || !changed,
 		"changed":   changed,
 		"formatted": string(formatted),
+	}, false)
+}
+
+func (s *Server) toolKDMCheck(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Path     string `json:"path"`
+		Source   string `json:"source"`
+		Filename string `json:"filename"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return errorToolResult("invalid arguments: " + err.Error())
+		}
+	}
+	if in.Filename == "" {
+		in.Filename = "page.kdm"
+	}
+	filename, src, err := s.readInput(in.Path, in.Source, in.Filename)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	file, parseDiags := kdm.Parse(filename, src)
+	var all []kdm.Diagnostic
+	all = append(all, parseDiags...)
+	if file != nil {
+		all = append(all, kdm.Check(file)...)
+	}
+	comps := make([]map[string]any, 0)
+	if file != nil {
+		for _, c := range file.Components {
+			var uses []string
+			for _, u := range c.Uses {
+				uses = append(uses, u.String())
+			}
+			comps = append(comps, map[string]any{
+				"name":      c.Name,
+				"pub":       c.Pub,
+				"is_island": c.Island,
+				"uses":      uses,
+			})
+		}
+	}
+	hasErr := kdm.HasErrors(all)
+	return jsonTextResult(map[string]any{
+		"clean":       !hasErr && len(all) == 0,
+		"has_errors":  hasErr,
+		"filename":    filename,
+		"diag_count":  len(all),
+		"diagnostics": all,
+		"rendered":    kdm.RenderDiagnostics(all),
+		"components":  comps,
+	}, false)
+}
+
+func (s *Server) toolKDMBuild(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Path      string `json:"path"`
+		Source    string `json:"source"`
+		Filename  string `json:"filename"`
+		Component string `json:"component"`
+		Title     string `json:"title"`
+		OutDir    string `json:"out_dir"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return errorToolResult("invalid arguments: " + err.Error())
+		}
+	}
+	if in.Filename == "" {
+		in.Filename = "page.kdm"
+	}
+	filename, src, err := s.readInput(in.Path, in.Source, in.Filename)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	prog, diags, err := kdm.Compile(filename, src)
+	if err != nil {
+		return jsonTextResult(map[string]any{
+			"ok":          false,
+			"error":       err.Error(),
+			"diagnostics": diags,
+			"rendered":    kdm.RenderDiagnostics(diags),
+		}, true)
+	}
+	bundle, err := kdm.CompileBundle(prog)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	root := in.Component
+	if root == "" {
+		for _, nm := range prog.Order {
+			if cp, ok := prog.Components[nm]; ok && cp.Pub {
+				root = nm
+				break
+			}
+		}
+		if root == "" && len(prog.Order) > 0 {
+			root = prog.Order[0]
+		}
+	}
+	var htmlBuf bytes.Buffer
+	pageOpts := kdm.PageOptions{Title: in.Title}
+	if len(bundle.Islands) > 0 {
+		first := bundle.Islands[0]
+		pageOpts.WasmURL = "/" + first.IslandID + ".wasm"
+		pageOpts.WasmSRI = first.SRI
+		pageOpts.ClientWasmBytes = first.WasmBytes
+	}
+	pageRes, err := kdm.RenderPage(&htmlBuf, prog, root, nil, pageOpts)
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	sris := make(map[string]string, len(bundle.Islands))
+	islandSummaries := make([]map[string]any, 0, len(bundle.Islands))
+	var written []string
+	var outDir string
+	if in.OutDir != "" {
+		outDir = s.resolvePath(in.OutDir)
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			return errorToolResult(err.Error())
+		}
+		htmlPath := filepath.Join(outDir, "index.html")
+		if err := os.WriteFile(htmlPath, htmlBuf.Bytes(), 0o644); err != nil {
+			return errorToolResult(err.Error())
+		}
+		written = append(written, htmlPath)
+		if bundle.ScopedCSS != "" {
+			cssPath := filepath.Join(outDir, "scoped.css")
+			if err := os.WriteFile(cssPath, []byte(bundle.ScopedCSS), 0o644); err != nil {
+				return errorToolResult(err.Error())
+			}
+			written = append(written, cssPath)
+		}
+	}
+	for _, isl := range bundle.Islands {
+		sris[isl.IslandID] = isl.SRI
+		item := map[string]any{
+			"name":       isl.Name,
+			"island_id":  isl.IslandID,
+			"wasm_bytes": isl.WasmBytes,
+			"sri":        isl.SRI,
+			"patch_path": isl.PatchPath,
+			"exports":    isl.Exports,
+		}
+		if outDir != "" {
+			wp := filepath.Join(outDir, isl.IslandID+".wasm")
+			if err := os.WriteFile(wp, isl.Wasm, 0o644); err != nil {
+				return errorToolResult(err.Error())
+			}
+			item["wasm_path"] = wp
+			written = append(written, wp)
+		}
+		islandSummaries = append(islandSummaries, item)
+	}
+	return jsonTextResult(map[string]any{
+		"ok":                true,
+		"package":           prog.Package,
+		"root_component":    root,
+		"html_bytes":        htmlBuf.Len(),
+		"scoped_css_bytes":  len(bundle.ScopedCSS),
+		"client_js_bytes":   bundle.TotalClientJSBytes,
+		"client_wasm_bytes": bundle.TotalClientWasmBytes,
+		"csp_header":        pageRes.CSPHeader,
+		"style_nonce":       pageRes.StyleNonce,
+		"sri_hashes":        sris,
+		"islands":           islandSummaries,
+		"artifact_paths":    written,
+		"diag_count":        len(diags),
 	}, false)
 }
 
