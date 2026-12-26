@@ -44,6 +44,12 @@ func FormatKDM(src []byte) ([]byte, error) {
 		}
 		b.WriteString(";\n")
 	}
+	for _, act := range file.Actions {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		writeFmtAction(&b, act)
+	}
 	for _, sb := range file.Styles {
 		if b.Len() > 0 {
 			b.WriteByte('\n')
@@ -62,6 +68,44 @@ func FormatKDM(src []byte) ([]byte, error) {
 type formatError struct{ msg string }
 
 func (e *formatError) Error() string { return "kdm fmt: " + e.msg }
+
+func writeFmtAction(b *bytes.Buffer, act *ActionDecl) {
+	if act.Pub {
+		b.WriteString("pub ")
+	}
+	b.WriteString("@action fn ")
+	b.WriteString(act.Name)
+	b.WriteByte('(')
+	for i, p := range act.Params {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(p.Name)
+		if p.TypeName != "" {
+			b.WriteString(": ")
+			b.WriteString(p.TypeName)
+		}
+	}
+	b.WriteByte(')')
+	if act.RetType != "" {
+		b.WriteString(" -> ")
+		b.WriteString(act.RetType)
+	}
+	if len(act.Uses) > 0 {
+		b.WriteString(" uses ")
+		for i, u := range act.Uses {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(u.String())
+		}
+	}
+	b.WriteString(" {\n")
+	for _, st := range act.Body {
+		writeFmtStmt(b, st, 1)
+	}
+	b.WriteString("}\n")
+}
 
 func writeFmtComponent(b *bytes.Buffer, comp *ComponentDecl) {
 	if comp.Island {

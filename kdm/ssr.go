@@ -54,23 +54,27 @@ type Props map[string]Value
 type SSROptions struct {
 	DefaultSlot *ComponentPlan
 	NamedSlots  map[string]*ComponentPlan
+	CSRFToken   string // injected as hidden `_kd_csrf` input inside `<Form>` tags
 }
 
 // PageOptions configures full HTML5 document streaming SSR.
 type PageOptions struct {
-	Title         string
-	Lang          string // defaults to "en"
-	Description   string
-	StyleNonce    string // optional; CSPRNG 128-bit hex nonce generated when empty
-	ScriptNonce   string // optional; generated only when emitting scripts
-	WasmURL       string // optional URL emitted ONLY when page has @island components
-	WasmSRI       string // optional sha384-... SRI integrity digest
-	ClientJSURL   string // optional client bridge JS URL emitted ONLY when page has @island components
-	ClientJSSRI   string // optional sha384-... SRI integrity digest
-	ClientJSBytes int    // byte size reported in PageResult when ClientJSURL is attached
-	ClientWasmBytes int  // byte size reported in PageResult when WasmURL is attached
-	NavLoaderURL  string // explicit opt-in nav loader (strictly ignored when empty)
-	ExtraCSS      string // optional pre-sanitized token CSS
+	Title           string
+	Lang            string // defaults to "en"
+	Description     string
+	StyleNonce      string // optional; CSPRNG 128-bit hex nonce generated when empty
+	ScriptNonce     string // optional; generated only when emitting scripts
+	WasmURL         string // optional URL emitted ONLY when page has @island components
+	WasmSRI         string // optional sha384-... SRI integrity digest
+	ClientJSURL     string // optional client bridge JS URL emitted ONLY when page has @island components
+	ClientJSSRI     string // optional sha384-... SRI integrity digest
+	ClientJSBytes   int    // byte size reported in PageResult when ClientJSURL is attached
+	ClientWasmBytes int    // byte size reported in PageResult when WasmURL is attached
+	NavLoaderURL    string // explicit opt-in nav loader (strictly ignored when empty)
+	ExtraCSS        string // optional pre-sanitized token CSS
+	CSRFToken       string // injected as hidden `_kd_csrf` input inside `<Form>` tags
+	DefaultSlot     *ComponentPlan
+	HasIslands      bool // overrides prog.Stats.Islands when wrapping island route inside static layout
 }
 
 // PageResult reports security headers and exact wire-byte accounting for RenderPage.
@@ -109,6 +113,7 @@ func RenderSSR(w io.Writer, prog *Program, componentName string, props Props, op
 	if opts != nil {
 		ctx.defaultSlot = opts.DefaultSlot
 		ctx.namedSlots = opts.NamedSlots
+		ctx.csrfToken = opts.CSRFToken
 	}
 	_, err := ctx.renderPlan(w, cp, scope)
 	return err
@@ -129,7 +134,7 @@ func RenderPage(w io.Writer, prog *Program, componentName string, props Props, o
 
 	cw := &countingWriter{w: w}
 	res := &PageResult{
-		HasIslands: prog.Stats.Islands > 0,
+		HasIslands: prog.Stats.Islands > 0 || opts.HasIslands,
 	}
 
 	lang := opts.Lang
@@ -235,7 +240,11 @@ func RenderPage(w io.Writer, prog *Program, componentName string, props Props, o
 
 	// Stream component body directly via zero-VDOM static-chunk fusion.
 	scope := makeScope(cp, props)
-	ctx := &ssrCtx{prog: prog}
+	ctx := &ssrCtx{
+		prog:        prog,
+		defaultSlot: opts.DefaultSlot,
+		csrfToken:   opts.CSRFToken,
+	}
 	staticN, err := ctx.renderPlan(cw, cp, scope)
 	if err != nil {
 		return nil, err
@@ -324,6 +333,7 @@ type ssrCtx struct {
 	prog        *Program
 	defaultSlot *ComponentPlan
 	namedSlots  map[string]*ComponentPlan
+	csrfToken   string
 }
 
 type envFrame struct {
@@ -560,6 +570,17 @@ func (c *ssrCtx) renderSlot(w io.Writer, s Slot, scope *envFrame) (int, error) {
 			return c.renderPlan(w, s.Children[0], scope)
 		}
 		return 0, nil
+
+	case SlotCSRF:
+		if c.csrfToken == "" {
+			return 0, nil
+		}
+		if _, err := io.WriteString(w, `<input type="hidden" name="_kd_csrf" value="`); err != nil {
+			return 0, err
+		}
+		writeEscapedAttr(w, c.csrfToken)
+		_, err := io.WriteString(w, `">`)
+		return 0, err
 
 	case SlotComponent, SlotIsland:
 		target, ok := c.prog.Components[s.Tag]

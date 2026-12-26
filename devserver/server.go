@@ -34,21 +34,22 @@ import (
 	"sync/atomic"
 	"time"
 
-	emitjs "github.com/odvcencio/kuda/emit/js"
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/kdm"
+	"github.com/odvcencio/kuda/std/web"
 )
 
 const defaultWatchInterval = 150 * time.Millisecond
 
 // Options configures a live `.kdm` dev or production server.
 type Options struct {
-	EntryPath      string        // Path to a `.kdm` file or project dir containing `kuda.toml` / `src/app.kdm` / `app.kdm`.
-	Addr           string        // TCP listen address (defaults to "127.0.0.1:0" when empty).
-	DevMode        bool          // Enables SSE `/_kuda/events`, polling watcher, and escaped diagnostic overlay.
-	Verify         bool          // Runs `kdm.VerifyProgram` mathematical safety/liveness checks.
-	WatchInterval  time.Duration // Polling interval in DevMode (defaults to 150ms).
-	EntryComponent string        // Optional root component override.
+	EntryPath      string                   // Path to a `.kdm` file, multi-route `.kdm` dir, or project dir.
+	Addr           string                   // TCP listen address (defaults to "127.0.0.1:0" when empty).
+	DevMode        bool                     // Enables SSE `/_kuda/events`, polling watcher, and escaped diagnostic overlay.
+	Verify         bool                     // Runs `kdm.VerifyProgram` / `RouteTree.VerifyAll` safety/liveness checks.
+	WatchInterval  time.Duration            // Polling interval in DevMode (defaults to 150ms).
+	EntryComponent string                   // Optional root component override (single-file mode).
+	ActionHandlers map[string]ActionHandler // Optional handlers for CSRF-verified POST `/_kuda/action/<name>`.
 }
 
 // Asset holds one compiled static web asset with precomputed ETag and W3C SRI digest.
@@ -72,15 +73,21 @@ type BuildSnapshot struct {
 	Error           string
 	Diagnostics     []kdm.Diagnostic
 	Counterexamples []kdm.Counterexample
+	IsSite          bool
+	RouteTree       *kdm.RouteTree
+	SiteVerify      *kdm.SiteVerifyReport
 	Program         *kdm.Program
 	Bundle          *kdm.Bundle
 	VerifyReport    *kdm.VerifyReport
 	Proofs          []kdm.ProofReceipt
+	Actions         map[string]*kdm.ActionDecl
 	Assets          map[string]*Asset
 	WasmAssets      map[string]*Asset
 	PrimaryWasmName string
 	PrimaryWasmSRI  string
 	BridgeAsset     *Asset
+	HydrateAsset    *Asset
+	BootAsset       *Asset
 	NavAsset        *Asset
 	CSSAsset        *Asset
 	WebMCPJSON      []byte
@@ -97,6 +104,8 @@ type sseMessage struct {
 type Server struct {
 	opts      Options
 	entryPath string
+	isSite    bool
+	csrf      *web.CSRFManager
 
 	mu            sync.RWMutex
 	snap          *BuildSnapshot
@@ -119,7 +128,7 @@ func New(opts Options) (*Server, error) {
 	if strings.TrimSpace(opts.EntryPath) == "" {
 		return nil, errors.New("devserver: EntryPath is required")
 	}
-	entry, err := resolveEntryPath(opts.EntryPath)
+	entry, isSite, err := detectSiteDir(opts.EntryPath)
 	if err != nil {
 		return nil, err
 	}
@@ -134,6 +143,8 @@ func New(opts Options) (*Server, error) {
 	s := &Server{
 		opts:      opts,
 		entryPath: entry,
+		isSite:    isSite,
+		csrf:      web.NewCSRFManager(nil, 0),
 		subs:      make(map[chan sseMessage]struct{}),
 	}
 	s.mux = s.buildMux()
@@ -227,6 +238,9 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 // Rebuild recompiles (and optionally verifies) EntryPath atomically, updates the
 // active snapshot, and broadcasts `reload` or `diag` over SSE in DevMode.
 func (s *Server) Rebuild() error {
+	if s.isSite {
+		return s.rebuildSite(s.versionSeq.Add(1))
+	}
 	src, err := os.ReadFile(s.entryPath)
 	if err != nil {
 		return s.storeFailure(nil, nil, fmt.Sprintf("read %s: %v", filepath.Base(s.entryPath), err), "")
@@ -335,20 +349,16 @@ func (s *Server) Rebuild() error {
 		}
 	}
 
-	bridgeJS, err := emitjs.EmitCapBridge(mergedMod, minify)
+	bridgeAsset, hydrateAsset, bootAsset, navAsset, err := buildClientAssets(mergedMod, minify)
 	if err != nil {
-		return s.storeFailure(diags, nil, fmt.Sprintf("emit cap bridge: %v", err), srcSHA)
+		return s.storeFailure(diags, nil, err.Error(), srcSHA)
 	}
-	navJS, err := emitjs.EmitNavLoader(minify)
-	if err != nil {
-		return s.storeFailure(diags, nil, fmt.Sprintf("emit nav loader: %v", err), srcSHA)
-	}
-	bridgeAsset := makeAsset("bridge.js", "text/javascript; charset=utf-8", bridgeJS)
-	navAsset := makeAsset("nav.js", "text/javascript; charset=utf-8", navJS)
 	cssAsset := makeAsset("scoped.css", "text/css; charset=utf-8", []byte(bundle.ScopedCSS))
 
 	assets := map[string]*Asset{
 		"bridge.js":  bridgeAsset,
+		"hydrate.js": hydrateAsset,
+		"boot.js":    bootAsset,
 		"nav.js":     navAsset,
 		"scoped.css": cssAsset,
 	}
@@ -356,6 +366,10 @@ func (s *Server) Rebuild() error {
 		assets[k] = v
 	}
 
+	actions := make(map[string]*kdm.ActionDecl, len(prog.File.Actions))
+	for _, act := range prog.File.Actions {
+		actions[act.Name] = act
+	}
 	webMCP := buildWebMCPManifest(prog, bundle, entryComp, verified, primaryWasmName, primaryWasmSRI)
 
 	snap := &BuildSnapshot{
@@ -371,11 +385,14 @@ func (s *Server) Rebuild() error {
 		Bundle:          bundle,
 		VerifyReport:    vRep,
 		Proofs:          proofs,
+		Actions:         actions,
 		Assets:          assets,
 		WasmAssets:      wasmAssets,
 		PrimaryWasmName: primaryWasmName,
 		PrimaryWasmSRI:  primaryWasmSRI,
 		BridgeAsset:     bridgeAsset,
+		HydrateAsset:    hydrateAsset,
+		BootAsset:       bootAsset,
 		NavAsset:        navAsset,
 		CSSAsset:        cssAsset,
 		WebMCPJSON:      webMCP,
@@ -426,6 +443,20 @@ func (s *Server) watchLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if s.isSite {
+				fp, err := snapshotDirFingerprint(s.entryPath)
+				if err != nil {
+					continue
+				}
+				s.mu.RLock()
+				prevSHA := s.lastSrcSHA
+				s.mu.RUnlock()
+				if fp == prevSHA {
+					continue
+				}
+				_ = s.Rebuild()
+				continue
+			}
 			info, err := os.Stat(s.entryPath)
 			if err != nil {
 				continue
@@ -461,6 +492,7 @@ func (s *Server) buildMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/assets/", s.handleAsset)
+	mux.HandleFunc("/_kuda/action/", s.handleAction)
 	mux.HandleFunc("/_kuda/proof.json", s.handleProofJSON)
 	mux.HandleFunc("/_kuda/events", s.handleEvents)
 	mux.HandleFunc("/webmcp.json", s.handleWebMCP)
@@ -468,21 +500,26 @@ func (s *Server) buildMux() http.Handler {
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" && r.URL.Path != "/index.html" {
-		http.NotFound(w, r)
-		return
-	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
 	snap := s.Snapshot()
-	if snap == nil || snap.VerifyFailed || snap.Program == nil {
+	if snap == nil || snap.VerifyFailed || (!snap.IsSite && snap.Program == nil) || (snap.IsSite && snap.RouteTree == nil) {
 		s.serveDiagnosticOverlay(w, r, snap)
 		return
 	}
+	if snap.IsSite {
+		s.handleSiteRoute(w, r, snap)
+		return
+	}
+	if r.URL.Path != "/" && r.URL.Path != "/index.html" {
+		http.NotFound(w, r)
+		return
+	}
 
+	_, csrfTok := s.ensureSessionAndCSRF(w, r)
 	styleNonce, err := newNonce()
 	if err != nil {
 		http.Error(w, "nonce generation failed", http.StatusInternalServerError)
@@ -494,16 +531,17 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	hasIslands := snap.Program.Stats.Islands > 0
 	opts := kdm.PageOptions{
-		Title:           snap.EntryComponent,
-		StyleNonce:      styleNonce,
-		ScriptNonce:     scriptNonce,
-		ClientJSURL:     "/assets/bridge.js",
-		ClientJSSRI:     snap.BridgeAsset.SRI,
-		ClientJSBytes:   len(snap.BridgeAsset.Body),
-		WasmURL:         "",
-		WasmSRI:         "",
-		ClientWasmBytes: 0,
+		Title:       snap.EntryComponent,
+		StyleNonce:  styleNonce,
+		ScriptNonce: scriptNonce,
+		CSRFToken:   csrfTok,
+	}
+	if hasIslands {
+		opts.ClientJSURL = "/assets/boot.js"
+		opts.ClientJSSRI = snap.BootAsset.SRI
+		opts.ClientJSBytes = len(snap.BootAsset.Body) + len(snap.HydrateAsset.Body) + len(snap.BridgeAsset.Body)
 	}
 	if snap.PrimaryWasmName != "" {
 		opts.WasmURL = "/assets/" + snap.PrimaryWasmName
@@ -523,7 +561,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	csp := pageRes.CSPHeader
+	csp := upgradeStrictDynamicCSP(pageRes.CSPHeader, hasIslands, scriptNonce)
 	htmlBytes := buf.Bytes()
 	if s.opts.DevMode {
 		// Ensure the injected SSE live-reload script uses the exact per-request nonce.
@@ -646,7 +684,7 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	}
 
 	snap := s.Snapshot()
-	if snap == nil || snap.VerifyFailed || snap.Program == nil {
+	if snap == nil || snap.VerifyFailed || (!snap.IsSite && snap.Program == nil) || (snap.IsSite && snap.RouteTree == nil) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Kuda-Verify", "failed")
 		w.Header().Set("Cache-Control", "no-store")
@@ -812,29 +850,6 @@ func setSecurityHeaders(hdr http.Header, csp string) {
 	hdr.Set("Cross-Origin-Opener-Policy", "same-origin")
 	hdr.Set("Cross-Origin-Embedder-Policy", "require-corp")
 	hdr.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-}
-
-func resolveEntryPath(p string) (string, error) {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
-	}
-	info, err := os.Stat(abs)
-	if err != nil {
-		return "", fmt.Errorf("devserver: stat %s: %w", p, err)
-	}
-	if !info.IsDir() {
-		return abs, nil
-	}
-	for _, cand := range []string{
-		filepath.Join(abs, "src", "app.kdm"),
-		filepath.Join(abs, "app.kdm"),
-	} {
-		if st, serr := os.Stat(cand); serr == nil && !st.IsDir() {
-			return cand, nil
-		}
-	}
-	return "", fmt.Errorf("devserver: no src/app.kdm or app.kdm found in %s", p)
 }
 
 func selectEntryComponent(prog *kdm.Program, requested string) string {

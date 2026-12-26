@@ -147,6 +147,17 @@ func Check(file *File) []Diagnostic {
 		}
 	}
 
+	// Validate top-level @action server action capability rows (KD6006).
+	seenAction := make(map[string]bool, len(file.Actions))
+	for _, act := range file.Actions {
+		if seenAction[act.Name] {
+			add("KD6000", "error", act.Span, fmt.Sprintf("duplicate @action %q", act.Name), "Rename one of the duplicate @action declarations.")
+		}
+		seenAction[act.Name] = true
+		actUses := mergeUses(file.Uses, act.Uses)
+		checkFnCaps(&FnDecl{Name: act.Name, Params: act.Params, RetType: act.RetType, Uses: act.Uses, Body: act.Body, Span: act.Span}, actUses, add)
+	}
+
 	seenComp := make(map[string]bool, len(file.Components))
 	for _, comp := range file.Components {
 		if seenComp[comp.Name] {
@@ -535,6 +546,16 @@ func checkFnCaps(fn *FnDecl, effective []ir.UsesRow, add func(code, sev string, 
 						add("KD6006", "error", x.Span,
 							fmt.Sprintf("handler %s calls %s without declaring /dom write capability", fn.Name, id.Name),
 							fmt.Sprintf("Add `uses /dom:rw` (or `/dom/<name>:rw`) to fn %s or its @island.", fn.Name))
+					}
+				case strings.HasPrefix(id.Name, "fs::"):
+					needMode := ir.CapRO
+					if id.Name == "fs::write_file" || id.Name == "fs::remove" || id.Name == "fs::mkdir" {
+						needMode = ir.CapWO
+					}
+					if !hasCapPrefixAndMode(effective, "/fs", needMode) {
+						add("KD6006", "error", x.Span,
+							fmt.Sprintf("handler %s calls %s without declaring /fs:%s capability", fn.Name, id.Name, needMode),
+							fmt.Sprintf("Add `uses /fs:%s` (or `/fs/<scope>:%s`) to fn %s or its enclosing declaration.", needMode, needMode, fn.Name))
 					}
 				case strings.HasPrefix(id.Name, "nav::"):
 					needMode := ir.CapCtl

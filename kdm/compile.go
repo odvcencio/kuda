@@ -21,6 +21,7 @@ const (
 	SlotComponent                 // Nested component invocation `<Card ...>...</Card>`
 	SlotSlot                      // `<Slot />` or `<Slot name="..." />`
 	SlotIsland                    // Embedded `@island` mount point
+	SlotCSRF                      // Hidden `_kd_csrf` input injected inside `<Form>` when CSRFToken is set
 )
 
 // Slot describes one dynamic emission point separating fused static byte chunks.
@@ -227,7 +228,9 @@ func compileFile(file *File) *Program {
 			writeEscapedAttr(&fb.static, islandDOMID)
 			fb.static.WriteString(`" data-kd-island="`)
 			writeEscapedAttr(&fb.static, c.Name)
-			fb.static.WriteString(`"`)
+			fb.static.WriteString(`" data-kd-wasm="/assets/`)
+			writeEscapedAttr(&fb.static, c.Name)
+			fb.static.WriteString(`.wasm"`)
 			if c.ScopeHash != "" && cp.ScopedCSS != "" {
 				fb.static.WriteString(` data-kd-s="`)
 				fb.static.WriteString(c.ScopeHash)
@@ -480,6 +483,64 @@ func (fb *fuseBuilder) fuseElem(el *ElemNode, childIdx *int) {
 		fb.static.WriteByte('>')
 		fb.fuseNodes(el.Children)
 		fb.static.WriteString("</a>")
+		*childIdx++
+		return
+	}
+
+	// Built-in progressive <Form action={fn_name} method="post"> primitive.
+	if el.Tag == "Form" {
+		method := "post"
+		actionName := ""
+		actionURL := ""
+		for _, a := range el.Attrs {
+			switch strings.ToLower(a.Name) {
+			case "method":
+				if !a.IsExpr && !a.IsBool && strings.TrimSpace(a.StrVal) != "" {
+					method = strings.ToLower(strings.TrimSpace(a.StrVal))
+				}
+			case "action":
+				if a.IsExpr {
+					if id, ok := a.ExprVal.(*IdentExpr); ok {
+						actionName = id.Name
+						actionURL = "/_kuda/action/" + id.Name
+					} else if sl, ok2 := a.ExprVal.(*StrLitExpr); ok2 {
+						actionURL = sl.Val
+					}
+				} else if !a.IsBool {
+					actionURL = a.StrVal
+				}
+			}
+		}
+		fb.static.WriteString(`<form`)
+		fb.writeScopeAttr()
+		fb.static.WriteString(` method="`)
+		writeEscapedAttr(&fb.static, method)
+		fb.static.WriteByte('"')
+		if actionURL != "" {
+			if safe, ok := SafeURL(actionURL); ok {
+				fb.static.WriteString(` action="`)
+				writeEscapedAttr(&fb.static, safe)
+				fb.static.WriteByte('"')
+			}
+		}
+		if actionName != "" {
+			fb.static.WriteString(` data-kd-action="`)
+			writeEscapedAttr(&fb.static, actionName)
+			fb.static.WriteByte('"')
+		}
+		for _, a := range el.Attrs {
+			al := strings.ToLower(a.Name)
+			if al == "method" || al == "action" {
+				continue
+			}
+			fb.writeAttr(a)
+		}
+		fb.static.WriteByte('>')
+		if method != "get" {
+			fb.emitSlot(Slot{Kind: SlotCSRF})
+		}
+		fb.fuseNodes(el.Children)
+		fb.static.WriteString("</form>")
 		*childIdx++
 		return
 	}

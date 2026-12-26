@@ -211,21 +211,22 @@ pub fn alt_select_and_default() -> i64 {
 @target(js)
 pub fn alt_send_arm() -> i64 {
     let ch = chan<i64>(0);
-    let mut got: i64 = 0;
+    let mut g1: i64 = 0;
+    let mut g2: i64 = 0;
     par {
         {
             alt {
                 ch <- 77 => {
-                    got = got + 1;
+                    g1 = 1;
                 }
             }
         }
         {
             let v = <-ch;
-            got = got + v;
+            g2 = v;
         }
     }
-    return got;
+    return g1 + g2;
 }
 
 @target(js)

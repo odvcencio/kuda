@@ -13,9 +13,21 @@ type File struct {
 	Package    string
 	Imports    []ImportDecl
 	Uses       []ir.UsesRow
+	Actions    []*ActionDecl
 	Components []*ComponentDecl
 	Styles     []*StyleBlock
 	Span       ir.Pos
+}
+
+// ActionDecl represents a progressive server action (`pub @action fn name(...) uses ... { ... }`).
+type ActionDecl struct {
+	Pub     bool
+	Name    string
+	Params  []Param
+	RetType string
+	Uses    []ir.UsesRow
+	Body    []Stmt
+	Span    ir.Pos
 }
 
 // ImportDecl represents an import statement in a .kdm file.

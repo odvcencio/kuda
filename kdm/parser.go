@@ -163,17 +163,45 @@ func (p *parser) parseFile() *File {
 		}
 		pub := false
 		island := false
+		action := false
 		if p.matchKeyword("pub") {
 			pub = true
 			p.skipWSComments()
 		}
-		if p.matchKeyword("@island") {
+		if p.matchKeyword("@action") {
+			action = true
+			p.skipWSComments()
+			if !pub && p.matchKeyword("pub") {
+				pub = true
+				p.skipWSComments()
+			}
+		} else if p.matchKeyword("@island") {
 			island = true
 			p.skipWSComments()
 			if !pub && p.matchKeyword("pub") {
 				pub = true
 				p.skipWSComments()
 			}
+		}
+		if action {
+			if p.peekKeyword("fn") {
+				fn := p.parseFnDecl(pub)
+				if fn != nil {
+					f.Actions = append(f.Actions, &ActionDecl{
+						Pub:     fn.Pub,
+						Name:    fn.Name,
+						Params:  fn.Params,
+						RetType: fn.RetType,
+						Uses:    fn.Uses,
+						Body:    fn.Body,
+						Span:    p.span(posBefore, int(fn.Span.EndByte)),
+					})
+				}
+			} else {
+				p.errAt(posBefore, p.pos, "expected 'fn' after @action", "Declare server actions as `pub @action fn create_order(...) uses /fs/orders:rw { ... }`.")
+				p.skipToSync()
+			}
+			continue
 		}
 		if p.matchKeyword("component") {
 			comp := p.parseComponent(posBefore, pub, island)
@@ -187,7 +215,7 @@ func (p *parser) parseFile() *File {
 			p.skipToSync()
 			continue
 		}
-		p.errAt(p.pos, p.pos+1, fmt.Sprintf("unexpected token %q at top level", string(p.peek())), "Expected `package`, `import`, `uses`, `component`, `@island component`, or `<style>`.")
+		p.errAt(p.pos, p.pos+1, fmt.Sprintf("unexpected token %q at top level", string(p.peek())), "Expected `package`, `import`, `uses`, `@action fn`, `component`, `@island component`, or `<style>`.")
 		p.skipToSync()
 		if p.pos == posBefore {
 			p.pos++
