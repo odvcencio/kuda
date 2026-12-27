@@ -301,10 +301,10 @@ func Run() -> i64 {
 	cf, sdiags := frontend.Check(f)
 	// Strip only unresolved external stdlib package calls if any — check const/global/let directly.
 	_ = sdiags
-	if cBase := cf.Consts["Base"]; cBase == nil || cBase.ValI64 != 40 || cBase.Type != ir.TyI64 {
+	if cBase := cf.Consts["Base"]; cBase == nil || cBase.ValI64 != 40 || !cBase.Type.Equal(ir.TyI64) {
 		t.Fatalf("expected inferred const Base: i64 = 40, got %+v", cBase)
 	}
-	if cTot := cf.Consts["Total"]; cTot == nil || cTot.ValI64 != 42 || cTot.Type != ir.TyI64 {
+	if cTot := cf.Consts["Total"]; cTot == nil || cTot.ValI64 != 42 || !cTot.Type.Equal(ir.TyI64) {
 		t.Fatalf("expected inferred const Total: i64 = 42, got %+v", cTot)
 	}
 	if gCnt := cf.Globals["Counter"]; gCnt == nil || !gCnt.InitNull {

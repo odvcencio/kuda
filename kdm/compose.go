@@ -802,6 +802,22 @@ func (l *kdImportLinker) ensureFunc(alias, fnName string) (string, *ir.Func, err
 			cp := *x
 			cp.Elems = elems
 			return &cp, nil
+		case *ir.TupleLit:
+			elems, err := remapExprs(x.Elems)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Elems = elems
+			return &cp, nil
+		case *ir.TupleGet:
+			base, err := remapExpr(x.Base)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Base = base
+			return &cp, nil
 		case *ir.TagOf:
 			v, err := remapExpr(x.Val)
 			if err != nil {

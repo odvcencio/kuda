@@ -698,6 +698,22 @@ type ArrayLit struct {
 
 func (e *ArrayLit) Type() Type { return e.Ty }
 
+type TupleLit struct {
+	Elems []Expr
+	Ty    Type
+}
+
+func (e *TupleLit) Type() Type { return e.Ty }
+
+type TupleGet struct {
+	Base   Expr
+	Index  uint32
+	Offset uint32
+	Ty     Type
+}
+
+func (e *TupleGet) Type() Type { return e.Ty }
+
 type MakeEnum struct {
 	EnumName string
 	Variant  string

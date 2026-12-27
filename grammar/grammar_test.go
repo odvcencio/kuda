@@ -754,3 +754,75 @@ func TestErrDefer(t *testing.T) {
 		t.Fatal(tree)
 	}
 }
+
+func TestGrammarParsesWave4AClosuresAndTuples(t *testing.T) {
+	const src = `
+pkg wave4a.demo
+
+func next_pair() -> (i32, i32) {
+    return (1, 2);
+}
+
+func check_err_union(p: (i32, bool)) -> (i32, f32) ! (IoErr | ParseErr) {
+    let (n, flag) = p;
+    let (_, b) = next_pair();
+    let triple = (n, b, flag);
+    let nested = (n, (b, 3.0f32));
+    let bits = n | b;
+    let logic = flag || (bits == 0);
+    let (
+        g1: i32 = 1;
+        g2 = 2;
+    )
+    let f = |x| x + 1;
+    let g = |x: i32, y: i32| {
+        let z = x + y;
+        z * 2
+    };
+    let _ = f(g1) + g(g1, g2);
+    let _ = triple;
+    let _ = nested;
+    let _ = logic;
+    return (n, 1.0f32);
+}
+
+func Total(xs: []i32, bias: i32) -> i32 {
+    return xs.iter().map(|x| x + bias).filter(|x| x > 3).sum();
+}
+
+func scan_map(items: [](i32, i64)) -> i64 {
+    var acc: i64 = 0;
+    for (k, v) in items {
+        acc += (k as i64) + v;
+    }
+    for i, item in items {
+        let (_, v) = item;
+        acc += (i as i64) + v;
+    }
+    return acc;
+}
+`
+	root, w, err := walk.ParseFromBlob(LanguageName, Blob(), []byte(src))
+	if err != nil {
+		t.Fatalf("ParseFromBlob failed: %v", err)
+	}
+	if root == nil || w == nil {
+		t.Fatalf("expected non-nil root and walker")
+	}
+	if root.HasError() || root.HasErrorOrMissing() {
+		lang, _ := Language()
+		t.Fatalf("Wave 4A CST contains error/missing nodes:\n%s", root.SExpr(lang))
+	}
+
+	for _, bad := range []string{
+		"pkg bad\nfunc f() { let (a) = (1, 2); }\n",
+		"pkg bad\nfunc f() { let g = || 1; }\n",
+		"pkg bad\nfunc f(x: (i32)) {}\n",
+	} {
+		r, _, e := walk.ParseFromBlob(LanguageName, Blob(), []byte(bad))
+		if e == nil && r != nil && !r.HasError() && !r.HasErrorOrMissing() {
+			lang, _ := Language()
+			t.Errorf("expected parse failure for %q, got:\n%s", bad, r.SExpr(lang))
+		}
+	}
+}

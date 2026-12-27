@@ -392,6 +392,14 @@ func goTypeString(t ir.Type, ctx *emitContext) string {
 		return ExportGoName(t.Name)
 	case ir.TypeEnum:
 		return ExportGoName(t.Name)
+	case ir.TypeTuple:
+		var b strings.Builder
+		b.WriteString("struct { ")
+		for i, ft := range t.Fields {
+			fmt.Fprintf(&b, "F%d %s; ", i, goTypeString(ft, ctx))
+		}
+		b.WriteByte('}')
+		return b.String()
 	default:
 		return "uintptr"
 	}
@@ -1213,7 +1221,7 @@ func renderGoZeroValue(t ir.Type, ctx *emitContext) string {
 		return "0"
 	case ir.TypeStr:
 		return `""`
-	case ir.TypeStruct, ir.TypeArray, ir.TypeOptional, ir.TypeResult,
+	case ir.TypeStruct, ir.TypeArray, ir.TypeOptional, ir.TypeResult, ir.TypeTuple,
 		ir.TypeVec4f, ir.TypeVec4i, ir.TypeVec16u8, ir.TypeMat4f, ir.TypeEnum:
 		if ctx != nil {
 			return goTypeString(t, ctx) + "{}"
@@ -1387,6 +1395,20 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 
 	case *ir.IndexGet:
 		return fmt.Sprintf("(%s)[%s]", renderGoExpr(ex.Base, sc), renderGoExpr(ex.Index, sc))
+
+	case *ir.TupleLit:
+		inits := make([]string, len(ex.Elems))
+		for i, el := range ex.Elems {
+			var fty ir.Type
+			if i < len(ex.Ty.Fields) {
+				fty = ex.Ty.Fields[i]
+			}
+			inits[i] = fmt.Sprintf("F%d: %s", i, coerceGoExpr(el, fty, sc))
+		}
+		return fmt.Sprintf("%s{%s}", goTypeString(ex.Ty, sc.ctx), strings.Join(inits, ", "))
+
+	case *ir.TupleGet:
+		return fmt.Sprintf("(%s).F%d", renderGoExpr(ex.Base, sc), ex.Index)
 
 	case *ir.StructLit:
 		if ex.Ty.Kind == ir.TypeVec4f {

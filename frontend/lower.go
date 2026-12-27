@@ -207,6 +207,7 @@ type fnLowerCtx struct {
 	arenaDepth int
 	ensures    []ContractCheck
 	preStmts   []ir.Stmt
+	closures   map[string]*closureBinding
 }
 
 func (fc *fnLowerCtx) pushScope() {
@@ -351,6 +352,18 @@ func (l *lowerer) lowerStmt(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 	switch s := st.(type) {
 	case *LetStmt:
+		if s.Pattern != nil {
+			return l.lowerLetTuple(fc, s)
+		}
+		if lam, ok := unwrapParens(s.Value).(*LambdaExpr); ok && s.TypeRef == nil {
+			l.recordLocalClosure(fc, s.Name, lam)
+			pre := fc.preStmts
+			fc.preStmts = nil
+			return pre
+		}
+		if _, isIter := l.cf.IterPending[s.Value]; isIter {
+			return nil
+		}
 		if me, ok := s.Value.(*MatchExpr); ok {
 			ty := l.cf.ExprTypes[me]
 			if ty.Kind == ir.TypeInvalid {
@@ -658,6 +671,9 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 	case *ForStmt:
 		fc.pushScope()
 		defer fc.popScope()
+		if s.Pattern != nil {
+			return l.lowerForTuple(fc, s)
+		}
 		if s.IsRange {
 			bounds := l.operands(fc, s.Pos, nil, []Expr{s.Start, s.End}, nil)
 			startExpr, endExpr := bounds[0], bounds[1]
@@ -1407,6 +1423,11 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 		return sl
 	case *ArrayLitExpr:
 		return &ir.ArrayLit{Ty: ty, Elems: l.operands(fc, ex.Pos, nil, ex.Elems, nil)}
+	case *TupleExpr:
+		return &ir.TupleLit{Ty: ty, Elems: l.operands(fc, ex.Pos, nil, ex.Elems, nil)}
+	case *LambdaExpr:
+		// Transient closure nodes are always inlined at call sites or fused into iterator loops.
+		return &ir.ConstInt{Ty: ir.TyVoid, Val: 0}
 	case *CallExpr:
 		return fc.arrayValue(ex.Pos, l.lowerCallExpr(fc, ex, ty))
 	case *IntrinsicExpr:
@@ -1489,6 +1510,12 @@ func (l *lowerer) lowerValueBlock(fc *fnLowerCtx, b *Block, targetLocalID int) [
 }
 
 func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Expr {
+	if res, ok := l.lowerLocalClosureCall(fc, ex); ok {
+		return res
+	}
+	if res, ok := l.lowerIterPipeline(fc, ex); ok {
+		return res
+	}
 	if ic, ok := l.cf.InterpCalls[ex]; ok {
 		off := l.mod.AddData([]byte(ic.Format))
 		args := make([]ir.Expr, 1+len(ic.Args))
@@ -2112,6 +2139,17 @@ func hashExpr(b *strings.Builder, e ir.Expr) {
 			b.WriteByte(',')
 		}
 		b.WriteByte(']')
+	case *ir.TupleLit:
+		b.WriteString("TL(")
+		for _, el := range x.Elems {
+			hashExpr(b, el)
+			b.WriteByte(',')
+		}
+		b.WriteByte(')')
+	case *ir.TupleGet:
+		b.WriteString("TG(")
+		hashExpr(b, x.Base)
+		fmt.Fprintf(b, ".%d@%d)", x.Index, x.Offset)
 	case *ir.MakeEnum:
 		fmt.Fprintf(b, "ME(%s::%s=%d(", x.EnumName, x.Variant, x.Tag)
 		for _, p := range x.Payload {

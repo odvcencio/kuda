@@ -181,6 +181,14 @@ func (cg *codegen) collectReachable() {
 			for _, el := range ex.Elems {
 				scanExpr(el)
 			}
+		case *ir.TupleLit:
+			cg.registerType(ex.Ty)
+			for _, el := range ex.Elems {
+				scanExpr(el)
+			}
+		case *ir.TupleGet:
+			cg.registerType(ex.Ty)
+			scanExpr(ex.Base)
 		case *ir.MakeEnum:
 			for _, p := range ex.Payload {
 				scanExpr(p)
@@ -549,6 +557,12 @@ func (cg *codegen) typeKey(t ir.Type) string {
 		return "idx"
 	case ir.TypeStruct, ir.TypeEnum:
 		return sanitizeIdent(t.Name)
+	case ir.TypeTuple:
+		parts := make([]string, len(t.Fields))
+		for i, ft := range t.Fields {
+			parts[i] = cg.typeKey(ft)
+		}
+		return "tup_" + strings.Join(parts, "_")
 	default:
 		return sanitizeIdent(t.Kind.String())
 	}
@@ -629,6 +643,14 @@ func (cg *codegen) goType(t ir.Type) string {
 		return "kdS_" + sanitizeIdent(t.Name)
 	case ir.TypeEnum:
 		return "kdE_" + sanitizeIdent(t.Name)
+	case ir.TypeTuple:
+		var b strings.Builder
+		b.WriteString("struct { ")
+		for i, ft := range t.Fields {
+			fmt.Fprintf(&b, "F%d %s; ", i, cg.goType(ft))
+		}
+		b.WriteByte('}')
+		return b.String()
 	default:
 		return "any"
 	}
@@ -2325,6 +2347,25 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 			return "", err
 		}
 		return fmt.Sprintf("(%s)[%s]", base, idx), nil
+	case *ir.TupleLit:
+		parts := make([]string, 0, len(x.Elems))
+		for i, el := range x.Elems {
+			ev, err := fe.emitExpr(el, depth)
+			if err != nil {
+				return "", err
+			}
+			if i < len(x.Ty.Fields) {
+				ev = fe.coerce(x.Ty.Fields[i], el, ev)
+			}
+			parts = append(parts, fmt.Sprintf("F%d: %s", i, ev))
+		}
+		return fmt.Sprintf("%s{%s}", fe.cg.goType(x.Ty), strings.Join(parts, ", ")), nil
+	case *ir.TupleGet:
+		base, err := fe.emitExpr(x.Base, depth)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("(%s).F%d", base, x.Index), nil
 	case *ir.StructLit:
 		sname := fe.cg.goType(x.Ty)
 		if sname == "" || sname == "any" {
@@ -3165,7 +3206,7 @@ func (cg *codegen) zeroVal(t ir.Type) string {
 		return `""`
 	case ir.TypeSlice, ir.TypeChan, ir.TypePtr, ir.TypeRef, ir.TypeArena, ir.TypeAny:
 		return "nil"
-	case ir.TypeOptional, ir.TypeResult, ir.TypeStruct, ir.TypeArray, ir.TypeVec4f, ir.TypeVec4i, ir.TypeVec16u8, ir.TypeMat4f:
+	case ir.TypeOptional, ir.TypeResult, ir.TypeStruct, ir.TypeArray, ir.TypeTuple, ir.TypeVec4f, ir.TypeVec4i, ir.TypeVec16u8, ir.TypeMat4f:
 		return cg.goType(t) + "{}"
 	case ir.TypeEnum:
 		if ed, ok := cg.enums[t.Name]; ok && ed.HasPayload {

@@ -203,6 +203,12 @@ func stmtsHaveConcurrencyOp(stmts []ir.Stmt) bool {
 			for _, el := range ex.Elems {
 				walkE(el)
 			}
+		case *ir.TupleLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *ir.TupleGet:
+			walkE(ex.Base)
 		case *ir.HostGetProp:
 			walkE(ex.Obj)
 		case *ir.HostGetIndex:
@@ -316,6 +322,12 @@ func stmtsNeedAsync(stmts []ir.Stmt) bool {
 			for _, el := range ex.Elems {
 				walkE(el)
 			}
+		case *ir.TupleLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *ir.TupleGet:
+			walkE(ex.Base)
 		case *ir.HostGetProp:
 			walkE(ex.Obj)
 		case *ir.HostGetIndex:

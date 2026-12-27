@@ -344,6 +344,9 @@ func collectFuncDeps(fn *ir.Func) (callees, structs, enums []string) {
 		if t.ErrType != nil {
 			scanType(*t.ErrType)
 		}
+		for _, f := range t.Fields {
+			scanType(f)
+		}
 	}
 
 	var scanExpr func(e ir.Expr)
@@ -379,6 +382,12 @@ func collectFuncDeps(fn *ir.Func) (callees, structs, enums []string) {
 			for _, el := range x.Elems {
 				scanExpr(el)
 			}
+		case *ir.TupleLit:
+			for _, el := range x.Elems {
+				scanExpr(el)
+			}
+		case *ir.TupleGet:
+			scanExpr(x.Base)
 		case *ir.MakeEnum:
 			if x.EnumName != "" {
 				enumSet[x.EnumName] = true
@@ -805,6 +814,17 @@ func casHashExpr(b *strings.Builder, e ir.Expr) {
 			b.WriteByte(',')
 		}
 		b.WriteString("])")
+	case *ir.TupleLit:
+		fmt.Fprintf(b, "TL(%s(", x.Ty)
+		for _, el := range x.Elems {
+			casHashExpr(b, el)
+			b.WriteByte(',')
+		}
+		b.WriteString("))")
+	case *ir.TupleGet:
+		b.WriteString("TG(")
+		casHashExpr(b, x.Base)
+		fmt.Fprintf(b, ".%d@%d)", x.Index, x.Offset)
 	case *ir.MakeEnum:
 		fmt.Fprintf(b, "ME(%s::%s=%d(", x.EnumName, x.Variant, x.Tag)
 		for _, p := range x.Payload {

@@ -62,6 +62,8 @@ func init() {
 	gob.Register(&ir.IndexGet{})
 	gob.Register(&ir.StructLit{})
 	gob.Register(&ir.ArrayLit{})
+	gob.Register(&ir.TupleLit{})
+	gob.Register(&ir.TupleGet{})
 	gob.Register(&ir.MakeEnum{})
 	gob.Register(&ir.TagOf{})
 	gob.Register(&ir.MemLoad{})
@@ -104,8 +106,8 @@ func CacheKey(sourceHashes map[string]string, manifestHash string, target ir.Tar
 		compilerVersion = CompilerVersion
 	}
 	h := sha256.New()
-	// v2 erased the sign of zero in float fields.
-	fmt.Fprintf(h, "kuda.buildcache.v3|ver=%s|target=%s|ptr=%d|manifest=%s\n",
+	// v4 adds TypeTuple, TupleLit, and TupleGet.
+	fmt.Fprintf(h, "kuda.buildcache.v4|ver=%s|target=%s|ptr=%d|manifest=%s\n",
 		compilerVersion, target.String(), ptrSize, manifestHash)
 	keys := make([]string, 0, len(sourceHashes))
 	for k := range sourceHashes {

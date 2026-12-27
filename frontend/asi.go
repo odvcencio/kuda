@@ -443,8 +443,14 @@ func InsertSemicolonsWithMap(src []byte) ([]byte, ASIMap) {
 				switch toks[idx-1].text {
 				case "import":
 					pk = asiParenImportGroup
-				case "const", "var", "let":
+				case "const", "var":
 					pk = asiParenDeclGroup
+				case "let":
+					// `let (a, b) = expr` is tuple destructuring, not a grouped declaration.
+					isTupleBind := idx+2 < len(toks) && toks[idx+1].isID && toks[idx+2].text == ","
+					if !isTupleBind {
+						pk = asiParenDeclGroup
+					}
 				}
 			}
 			parenStack = append(parenStack, pk)

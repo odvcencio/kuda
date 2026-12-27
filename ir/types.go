@@ -171,6 +171,7 @@ const (
 	TypeResult   // !T or T ! E
 	TypeStruct   // named struct
 	TypeEnum     // unboxed tagged enum
+	TypeTuple    // anonymous aligned tuple (T0, T1, ...)
 )
 
 // Type represents a resolved static type in Kuda's Typed MIR.
@@ -179,6 +180,7 @@ type Type struct {
 	Name     string   `json:"name,omitempty"`      // struct/enum/primitive canonical name
 	Elem     *Type    `json:"elem,omitempty"`      // element type for slice/array/ptr/ref/opt/idx/chan/result
 	ErrType  *Type    `json:"err_type,omitempty"`  // optional error type for TypeResult (nil => Errno/i32)
+	Fields   []Type   `json:"fields,omitempty"`    // element types for TypeTuple
 	ArrayLen uint32   `json:"array_len,omitempty"` // fixed length for TypeArray
 	Mutable  bool     `json:"mutable,omitempty"`   // mut qualifier for slice/ptr/ref
 	Repr     TypeKind `json:"repr,omitempty"`      // discriminant integer kind for TypeEnum
@@ -291,6 +293,12 @@ func EnumType(name string, repr TypeKind) Type {
 		repr = TypeU8
 	}
 	return Type{Kind: TypeEnum, Name: name, Repr: repr}
+}
+
+func TupleOf(fields ...Type) Type {
+	cp := make([]Type, len(fields))
+	copy(cp, fields)
+	return Type{Kind: TypeTuple, Fields: cp}
 }
 
 // LookupPrimitive resolves a primitive or built-in type name.
@@ -432,6 +440,12 @@ func (t Type) String() string {
 		return "chan<" + t.Elem.String() + ">"
 	case TypeStruct, TypeEnum:
 		return t.Name
+	case TypeTuple:
+		parts := make([]string, len(t.Fields))
+		for i, f := range t.Fields {
+			parts[i] = f.String()
+		}
+		return "(" + strings.Join(parts, ", ") + ")"
 	default:
 		if t.Name != "" {
 			return t.Name
@@ -536,6 +550,8 @@ func (k TypeKind) String() string {
 		return "struct"
 	case TypeEnum:
 		return "enum"
+	case TypeTuple:
+		return "tuple"
 	default:
 		return "invalid"
 	}
@@ -660,6 +676,16 @@ func (t Type) Equal(o Type) bool {
 	switch t.Kind {
 	case TypeStruct, TypeEnum:
 		return t.Name == o.Name
+	case TypeTuple:
+		if len(t.Fields) != len(o.Fields) {
+			return false
+		}
+		for i := range t.Fields {
+			if !t.Fields[i].Equal(o.Fields[i]) {
+				return false
+			}
+		}
+		return true
 	case TypeSlice, TypeArray, TypePtr, TypeRef, TypeOptional, TypeIdx, TypeChan:
 		if t.Elem == nil || o.Elem == nil {
 			return t.Elem == o.Elem
@@ -779,9 +805,51 @@ func TypeSizeAlign(t Type, ptrSize uint32, structs map[string]*StructDef, enums 
 			return TypeSizeAlign(Type{Kind: t.Repr}, ptrSize, nil, nil)
 		}
 		return 1, 1, true
+	case TypeTuple:
+		_, size, align, ok := TupleLayout(t, ptrSize, structs, enums)
+		return size, align, ok
 	default:
 		return 0, 0, false
 	}
+}
+
+// TupleLayout computes ordinary aligned aggregate layout for a TypeTuple.
+func TupleLayout(t Type, ptrSize uint32, structs map[string]*StructDef, enums map[string]*EnumDef) (fields []FieldLayout, size, align uint32, ok bool) {
+	if ptrSize == 0 {
+		ptrSize = 8
+	}
+	if t.Kind != TypeTuple {
+		return nil, 0, 0, false
+	}
+	fields = make([]FieldLayout, len(t.Fields))
+	var off uint32
+	var maxAlign uint32 = 1
+	for i, ft := range t.Fields {
+		fs, fa, fok := TypeSizeAlign(ft, ptrSize, structs, enums)
+		if !fok {
+			return nil, 0, 0, false
+		}
+		start, end, lok := layoutField(off, fs, fa)
+		if !lok {
+			return nil, 0, 0, false
+		}
+		fields[i] = FieldLayout{
+			Name:   fmt.Sprintf("f%d", i),
+			Type:   ft,
+			Offset: start,
+			Size:   fs,
+			Align:  fa,
+		}
+		off = end
+		if fa > maxAlign {
+			maxAlign = fa
+		}
+	}
+	total := AlignUp(off, maxAlign)
+	if total < off {
+		return nil, 0, 0, false
+	}
+	return fields, total, maxAlign, true
 }
 
 // Check both the padding before a field and the full extent of the

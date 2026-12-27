@@ -65,6 +65,10 @@ type CheckedFile struct {
 	FnMethodNames    map[*FnDecl]string
 	MethodCalls      map[*CallExpr]MethodCallInfo
 	iterationViews   map[*ForStmt]*CallExpr
+	Closures         map[*LambdaExpr]*ClosureInfo
+	ClosureCalls     map[*CallExpr]*ClosureInfo
+	IterPipelines    map[*CallExpr]*iterPipelineInfo
+	IterPending      map[Expr]*iterPipelineInfo
 	Phase15OrigFile  *File
 	WireBitLayouts   map[string]*WireBitLayout
 	UnitEnv          *UnitEnv
@@ -212,6 +216,10 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 			FnMethodNames:    make(map[*FnDecl]string),
 			MethodCalls:      make(map[*CallExpr]MethodCallInfo),
 			iterationViews:   make(map[*ForStmt]*CallExpr),
+			Closures:         make(map[*LambdaExpr]*ClosureInfo),
+			ClosureCalls:     make(map[*CallExpr]*ClosureInfo),
+			IterPipelines:    make(map[*CallExpr]*iterPipelineInfo),
+			IterPending:      make(map[Expr]*iterPipelineInfo),
 			Phase15OrigFile:  dotOrigFile,
 			WireBitLayouts:   wireLayouts,
 			UnitEnv:          unitEnv,
@@ -1279,6 +1287,12 @@ func (c *checker) resolveTypeInner(tr *TypeRef) ir.Type {
 		return ir.TyUsize
 	case "chan":
 		return ir.ChanOf(c.resolveType(tr.Elem))
+	case "tuple":
+		fields := make([]ir.Type, len(tr.Args))
+		for i, a := range tr.Args {
+			fields[i] = c.resolveType(a)
+		}
+		return ir.TupleOf(fields...)
 	case "generic":
 		if tr.Name == "Idx" && len(tr.Args) == 1 {
 			return ir.IdxOf(c.resolveType(tr.Args[0]))
@@ -1466,9 +1480,13 @@ type varBinding struct {
 	declDepth  int  // lexical arena depth where this variable was declared
 	isArena    bool // true for `arena name(...)` handle
 	borrow     *BorrowBinding
-	moved      bool
-	deferred   bool
-	consumed   bool
+	moved        bool
+	deferred     bool
+	consumed     bool
+	closure      *ClosureInfo
+	isIter       bool
+	iterConsumed bool
+	iterChain    *iterPipelineInfo
 }
 
 type scope struct {
@@ -1525,6 +1543,31 @@ type fnCheckCtx struct {
 	arenaNameMap map[int]string
 	callees      map[string]bool
 	directCaps   []ir.UsesRow
+	iterLocked   map[string]int
+}
+
+func (ctx *fnCheckCtx) lockIter(name string) {
+	if ctx == nil || name == "" {
+		return
+	}
+	if ctx.iterLocked == nil {
+		ctx.iterLocked = make(map[string]int)
+	}
+	ctx.iterLocked[name]++
+}
+
+func (ctx *fnCheckCtx) unlockIter(name string) {
+	if ctx == nil || name == "" || ctx.iterLocked == nil {
+		return
+	}
+	ctx.iterLocked[name]--
+	if ctx.iterLocked[name] <= 0 {
+		delete(ctx.iterLocked, name)
+	}
+}
+
+func (ctx *fnCheckCtx) isIterLocked(name string) bool {
+	return ctx != nil && name != "" && ctx.iterLocked != nil && ctx.iterLocked[name] > 0
 }
 
 func (c *checker) checkFunctions() {
@@ -1669,6 +1712,26 @@ func (c *checker) checkBlock(ctx *fnCheckCtx, b *Block, expected ir.Type) ir.Typ
 func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 	switch s := st.(type) {
 	case *LetStmt:
+		if s.Pattern != nil {
+			c.checkLetTuple(ctx, s)
+			return
+		}
+		if lam, ok := unwrapParens(s.Value).(*LambdaExpr); ok && s.TypeRef == nil {
+			info, retTy := c.checkLambda(lam, ctx, nil)
+			b := &varBinding{
+				name:       s.Name,
+				ty:         retTy,
+				mutable:    false,
+				pos:        s.Pos,
+				arenaDepth: ctx.curArena,
+				declDepth:  ctx.curArena,
+				closure:    info,
+				borrow:     NewBorrowBinding(s.Name, ctx.scope.level, BorrowValue{}, nil, false),
+			}
+			ctx.scope.vars[s.Name] = b
+			ctx.scope.order = append(ctx.scope.order, b)
+			return
+		}
 		var declared ir.Type
 		if s.TypeRef != nil {
 			declared = c.resolveType(s.TypeRef)
@@ -1709,12 +1772,21 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 			declDepth:  ctx.curArena,
 			borrow:     NewBorrowBinding(s.Name, ctx.scope.level, ctx.borrows[s.Value], c.borrowShape(ty), false),
 		}
+		if pipe, ok := c.cf.IterPending[s.Value]; ok {
+			b.isIter = true
+			b.iterChain = pipe
+		}
 		ctx.scope.vars[s.Name] = b
 		ctx.scope.order = append(ctx.scope.order, b)
 
 	case *AssignStmt:
 		// Check target binding & arena escape (Rule 2).
 		target := unwrapParens(s.Target)
+		if ctx.isIterLocked(rootIdent(target)) {
+			c.errf(s.Pos, "KD3306", "finish iterating before mutating "+rootIdent(target),
+				"cannot mutate %q while it is borrowed by an active iterator loop", rootIdent(target))
+		}
+		c.rejectEscapingClosure(ctx, s.Value, "assignment")
 		tgtTy := c.checkExpr(s.Target, ctx, ir.TyInvalid)
 		if ctx.parallel != nil {
 			c.checkParallelStore(ctx, s)
@@ -1772,6 +1844,9 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 
 	case *ReturnStmt:
 		if s.Value != nil {
+			if c.rejectEscapingClosure(ctx, s.Value, "return") {
+				return
+			}
 			expected := ctx.sig.Ret
 			if expected.Kind == ir.TypeResult && expected.Elem != nil {
 				expected = *expected.Elem
@@ -1913,6 +1988,10 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 			}
 		}
 		sc := newScope(ctx.scope, ctx.curArena, ctx.arenaNameMap[ctx.curArena])
+		if s.Pattern != nil {
+			c.checkForTuple(ctx, s, sc)
+			return
+		}
 		if s.Index != "" && s.Index == s.Item {
 			c.errf(s.Pos, "KD2001", "give the index and element different names", "duplicate loop binding %s", s.Item)
 			return
@@ -1927,7 +2006,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 					exp = enTy
 				}
 				stTy := c.checkExpr(s.Start, ctx, exp)
-				if exp != ir.TyUsize {
+				if !exp.Equal(ir.TyUsize) {
 					itemTy = exp
 				} else if stTy.IsInteger() {
 					itemTy = stTy
@@ -1997,6 +2076,13 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 					"cannot iterate over non-iterable type %s", it)
 			}
 		}
+		lockName := ""
+		if !s.IsRange {
+			lockName = rootIdent(iter)
+			if lockName != "" {
+				ctx.lockIter(lockName)
+			}
+		}
 		prev := ctx.scope
 		ctx.scope = sc
 		for _, sub := range s.Body.Stmts {
@@ -2005,6 +2091,9 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		c.checkLinearScopeExit(sc)
 		ctx.scope = prev
 		ctx.parallel = parent
+		if lockName != "" {
+			ctx.unlockIter(lockName)
+		}
 
 	case *GuardStmt:
 		ct := c.checkExpr(s.Cond, ctx, ir.TyBool)
@@ -2064,6 +2153,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 
 	case *SendStmt:
 		c.checkExpr(s.Channel, ctx, ir.TyInvalid)
+		c.rejectEscapingClosure(ctx, s.Value, "channel send")
 		c.checkExpr(s.Value, ctx, ir.TyInvalid)
 		c.consumeIfLinearMove(ctx, s.Value)
 
@@ -2313,6 +2403,28 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 	case *ParenExpr:
 		ty, depth = c.checkExprWithDepth(ex.Inner, ctx, expected)
 
+	case *TupleExpr:
+		fields := make([]ir.Type, len(ex.Elems))
+		for i, el := range ex.Elems {
+			var elemExp ir.Type
+			if expected.Kind == ir.TypeTuple && i < len(expected.Fields) {
+				elemExp = expected.Fields[i]
+			}
+			c.rejectEscapingClosure(ctx, el, "tuple element")
+			et, ed := c.checkExprWithDepth(el, ctx, elemExp)
+			if elemExp.Kind != ir.TypeInvalid {
+				c.checkAssignable(el.ExprPos(), elemExp, et, "tuple element")
+			}
+			if ed > depth {
+				depth = ed
+			}
+			fields[i] = et
+		}
+		ty = ir.TupleOf(fields...)
+
+	case *LambdaExpr:
+		_, ty = c.checkLambda(ex, ctx, nil)
+
 	case *UnaryExpr:
 		if ex.Op == "-" {
 			if il, ok := ex.Operand.(*IntLitExpr); ok && il.Suffix == "" {
@@ -2339,6 +2451,10 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 				}
 			}
 		case "&mut":
+			if ctx.isIterLocked(rootIdent(ex.Operand)) {
+				c.errf(ex.Pos, "KD3306", "finish iterating before taking `&mut "+rootIdent(ex.Operand)+"`",
+					"cannot mutably borrow %q while it is borrowed by an active iterator loop", rootIdent(ex.Operand))
+			}
 			c.checkMutableByteIndex(ex.Operand)
 			ty = ir.RefOf(opTy, true)
 			if id, ok := ex.Operand.(*IdentExpr); ok && ctx != nil {
@@ -2619,6 +2735,7 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 				c.cf.StructLitTypes[ex] = sd.Name
 			}
 			for _, fi := range ex.Fields {
+				c.rejectEscapingClosure(ctx, fi.Value, "struct field")
 				if fl, fok := sd.ByName[fi.Name]; fok {
 					vt, fd := c.checkExprWithDepth(fi.Value, ctx, fl.Type)
 					if len(c.borrowShape(fl.Type)) > 0 {
@@ -2652,6 +2769,7 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 		}
 		var elemTy ir.Type = elemExp
 		for _, el := range ex.Elems {
+			c.rejectEscapingClosure(ctx, el, "array element")
 			et := c.checkExpr(el, ctx, elemExp)
 			c.checkAssignable(el.ExprPos(), elemTy, et, "array element")
 			if elemTy.Kind == ir.TypeInvalid {
@@ -2758,6 +2876,15 @@ func (c *checker) enumVariant(ed *ir.EnumDef, name string, pos ir.Pos, args []Ex
 }
 
 func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) (ir.Type, int) {
+	if ty, depth, handled := c.checkLocalClosureCall(ex, ctx); handled {
+		return ty, depth
+	}
+	if ty, depth, handled := c.checkIterCall(ex, ctx); handled {
+		return ty, depth
+	}
+	for _, a := range ex.Args {
+		c.rejectEscapingClosure(ctx, a, "function call")
+	}
 	if dot, ok := ex.Callee.(*DotEnumExpr); ok {
 		return c.contextVariant(dot, ex.Args, ctx, expected)
 	}

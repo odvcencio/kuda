@@ -12,8 +12,9 @@ import (
 func (v ConstFloat) GobEncode() ([]byte, error) {
 	b := make([]byte, 9)
 	binary.LittleEndian.PutUint64(b, math.Float64bits(v.Val))
-	switch v.Ty {
-	case TyF32, TyF64:
+	if (v.Ty.Kind == TypeF32 && v.Ty.Name == TyF32.Name || v.Ty.Kind == TypeF64 && v.Ty.Name == TyF64.Name) &&
+		v.Ty.UnitDim == "" && v.Ty.Elem == nil && v.Ty.ErrType == nil && len(v.Ty.Fields) == 0 &&
+		!v.Ty.Mutable && v.Ty.ArrayLen == 0 && v.Ty.Repr == 0 {
 		b[8] = byte(v.Ty.Kind)
 		return b, nil
 	}

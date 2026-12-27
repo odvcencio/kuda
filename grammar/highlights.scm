@@ -76,6 +76,7 @@
 (cap_mode) @keyword.modifier
 
 (param name: (identifier) @variable.parameter)
+(lambda_param name: (identifier) @variable.parameter)
 (field_decl name: (identifier) @property)
 (field_expr field: (identifier) @property)
 (field_init name: (identifier) @property)

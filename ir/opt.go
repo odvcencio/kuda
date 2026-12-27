@@ -347,6 +347,12 @@ func (fo *funcOpt) scanExpr(e Expr) {
 		for _, el := range ex.Elems {
 			fo.scanExpr(el)
 		}
+	case *TupleLit:
+		for _, el := range ex.Elems {
+			fo.scanExpr(el)
+		}
+	case *TupleGet:
+		fo.scanExpr(ex.Base)
 	case *MakeEnum:
 		for _, p := range ex.Payload {
 			fo.scanExpr(p)
@@ -796,6 +802,14 @@ func (fo *funcOpt) optExpr(e Expr, env propEnv) Expr {
 		for i := range ex.Elems {
 			ex.Elems[i] = fo.optExpr(ex.Elems[i], env)
 		}
+		return ex
+	case *TupleLit:
+		for i := range ex.Elems {
+			ex.Elems[i] = fo.optExpr(ex.Elems[i], env)
+		}
+		return ex
+	case *TupleGet:
+		ex.Base = fo.optExpr(ex.Base, env)
 		return ex
 	case *MakeEnum:
 		for i := range ex.Payload {
@@ -1489,6 +1503,12 @@ func walkElisionSites(fn *Func, visit func(site, op string, node any)) {
 			for _, el := range ex.Elems {
 				walkE(el)
 			}
+		case *TupleLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *TupleGet:
+			walkE(ex.Base)
 		case *MakeEnum:
 			for _, p := range ex.Payload {
 				walkE(p)

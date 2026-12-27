@@ -51,7 +51,7 @@ func (c *checker) checkTasks() {
 		} else if sd.Size > taskEnvLimit {
 			c.errf(fn.Pos, "KD8106", "reduce the environment to 65,384 bytes", "@task environment needs %d bytes", sd.Size)
 		}
-		seen := make(map[ir.Type]bool)
+		seen := make(map[string]bool)
 		c.checkTaskType(fn.Pos, env, seen)
 		if sig.Ret.Kind != ir.TypeVoid {
 			c.checkTaskType(fn.Pos, sig.Ret, seen)
@@ -66,11 +66,12 @@ func (c *checker) checkTasks() {
 }
 
 // Walk resolved types so aliases cannot hide borrowed or linear fields.
-func (c *checker) checkTaskType(pos ir.Pos, t ir.Type, seen map[ir.Type]bool) {
-	if seen[t] {
+func (c *checker) checkTaskType(pos ir.Pos, t ir.Type, seen map[string]bool) {
+	key := t.String()
+	if seen[key] {
 		return
 	}
-	seen[t] = true
+	seen[key] = true
 	linear := t.IsLinear()
 	_, _, ok := ir.TypeSizeAlign(t, c.cf.PtrSize, c.cf.Structs, c.cf.Enums)
 	copyable := true

@@ -618,6 +618,25 @@ func (st *evalState) evalExpr(e ir.Expr, locals map[int]mirVal, depth int) (mirV
 			flds[f.Name] = fv
 		}
 		return mirVal{ty: x.Ty, flds: flds}, nil
+	case *ir.TupleLit:
+		flds := make(map[string]mirVal, len(x.Elems))
+		for i, el := range x.Elems {
+			fv, err := st.evalExpr(el, locals, depth)
+			if err != nil {
+				return mirVal{}, err
+			}
+			flds[fmt.Sprintf("f%d", i)] = fv
+		}
+		return mirVal{ty: x.Ty, flds: flds}, nil
+	case *ir.TupleGet:
+		bv, err := st.evalExpr(x.Base, locals, depth)
+		if err != nil {
+			return mirVal{}, err
+		}
+		if fv, ok := bv.flds[fmt.Sprintf("f%d", x.Index)]; ok {
+			return fv, nil
+		}
+		return mirVal{ty: x.Ty}, nil
 	case *ir.FieldGet:
 		bv, err := st.evalExpr(x.Base, locals, depth)
 		if err != nil {

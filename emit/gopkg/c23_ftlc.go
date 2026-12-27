@@ -127,6 +127,8 @@ func canLowerExprToC23Visited(e ir.Expr, ctx *emitContext, visiting map[string]b
 		return canLowerExprToC23Visited(ex.Base, ctx, visiting)
 	case *ir.IndexGet:
 		return canLowerExprToC23Visited(ex.Base, ctx, visiting) && canLowerExprToC23Visited(ex.Index, ctx, visiting)
+	case *ir.TupleLit, *ir.TupleGet:
+		return false
 	case *ir.StructLit:
 		if ex.Ty.Kind == ir.TypeVec4f {
 			for _, f := range ex.Fields {

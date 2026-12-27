@@ -1264,6 +1264,12 @@ func collectAddrTakenLocals(fn *ir.Func) map[int]bool {
 			for _, el := range ex.Elems {
 				walkE(el)
 			}
+		case *ir.TupleLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *ir.TupleGet:
+			walkE(ex.Base)
 		case *ir.MakeEnum:
 			for _, p := range ex.Payload {
 				walkE(p)

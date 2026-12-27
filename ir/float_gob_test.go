@@ -16,7 +16,7 @@ func TestConstFloatCacheEncoding(t *testing.T) {
 		if err := out.GobDecode(encoded); err != nil {
 			t.Fatal(err)
 		}
-		if out.Ty != v.Ty || math.Float64bits(out.Val) != math.Float64bits(v.Val) {
+		if !out.Ty.Equal(v.Ty) || out.Ty.UnitDim != v.Ty.UnitDim || out.Ty.Name != v.Ty.Name || math.Float64bits(out.Val) != math.Float64bits(v.Val) {
 			t.Fatalf("lost value for %v: %+v", ty, out)
 		}
 	}

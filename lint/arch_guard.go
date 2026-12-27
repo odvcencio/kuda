@@ -1252,6 +1252,12 @@ func walkIRCalls(stmts []ir.Stmt, loopDepth int, fn func(c *ir.Call, loopDepth i
 			for _, el := range x.Elems {
 				walkExpr(el, ld)
 			}
+		case *ir.TupleLit:
+			for _, el := range x.Elems {
+				walkExpr(el, ld)
+			}
+		case *ir.TupleGet:
+			walkExpr(x.Base, ld)
 		case *ir.MakeEnum:
 			for _, p := range x.Payload {
 				walkExpr(p, ld)

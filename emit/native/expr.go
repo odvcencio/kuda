@@ -38,6 +38,19 @@ func (g *compiler) put(x ir.Expr, out int) {
 	case *ir.StructLit:
 		g.record(v, out)
 		return
+	case *ir.TupleLit:
+		fields, _, _, ok := ir.TupleLayout(t, 8, g.structs, g.enums)
+		if !ok {
+			g.fail("invalid tuple layout %s", t)
+		}
+		g.clear(out, n)
+		for i, el := range v.Elems {
+			if i >= len(fields) {
+				break
+			}
+			g.assign(el, out+int(fields[i].Offset), fields[i].Type)
+		}
+		return
 	case *ir.MakeEnum:
 		g.variant(v, out)
 		return

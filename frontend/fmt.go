@@ -376,6 +376,10 @@ func (f *formatter) formatStmt(st Stmt) {
 		} else {
 			f.b.WriteString("let ")
 		}
+		if s.Pattern != nil {
+			fmt.Fprintf(&f.b, "(%s) = %s\n", strings.Join(s.Pattern.Names, ", "), formatExpr(s.Value))
+			return
+		}
 		f.b.WriteString(s.Name)
 		if s.TypeRef != nil {
 			fmt.Fprintf(&f.b, ": %s", s.TypeRef.String())
@@ -438,6 +442,8 @@ func (f *formatter) formatStmt(st Stmt) {
 				op = "..="
 			}
 			fmt.Fprintf(&f.b, "for %s in %s%s%s ", s.Item, formatExpr(s.Start), op, formatExpr(s.End))
+		} else if s.Pattern != nil {
+			fmt.Fprintf(&f.b, "for (%s) in %s ", strings.Join(s.Pattern.Names, ", "), formatExpr(s.Iter))
 		} else if s.Index != "" {
 			fmt.Fprintf(&f.b, "for %s, %s in %s ", s.Index, s.Item, formatExpr(s.Iter))
 		} else {
@@ -593,6 +599,27 @@ func formatExpr(e Expr) string {
 		return x.Raw
 	case *ParenExpr:
 		return "(" + formatExpr(x.Inner) + ")"
+	case *TupleExpr:
+		parts := make([]string, len(x.Elems))
+		for i, e := range x.Elems {
+			parts[i] = formatExpr(e)
+		}
+		return "(" + strings.Join(parts, ", ") + ")"
+	case *LambdaExpr:
+		params := make([]string, len(x.Params))
+		for i, p := range x.Params {
+			if p.TypeRef != nil {
+				params[i] = p.Name + ": " + p.TypeRef.String()
+			} else {
+				params[i] = p.Name
+			}
+		}
+		if x.Body != nil {
+			var fb formatter
+			fb.formatBlock(x.Body)
+			return fmt.Sprintf("|%s| %s", strings.Join(params, ", "), fb.b.String())
+		}
+		return fmt.Sprintf("|%s| %s", strings.Join(params, ", "), formatExpr(x.Expr))
 	case *UnaryExpr:
 		if x.Op == "&mut" {
 			return "&mut " + formatExpr(x.Operand)

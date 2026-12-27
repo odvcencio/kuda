@@ -820,6 +820,12 @@ func (sc *fsScanner) scanExpr(ex ir.Expr, pos ir.Pos) {
 		for _, el := range x.Elems {
 			sc.scanExpr(el, pos)
 		}
+	case *ir.TupleLit:
+		for _, el := range x.Elems {
+			sc.scanExpr(el, pos)
+		}
+	case *ir.TupleGet:
+		sc.scanExpr(x.Base, pos)
 	case *ir.MakeEnum:
 		for _, p := range x.Payload {
 			sc.scanExpr(p, pos)

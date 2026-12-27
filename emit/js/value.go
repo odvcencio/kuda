@@ -22,6 +22,23 @@ func (c *emitCtx) emitValue(fn *ir.Func, locals map[int]string, e ir.Expr) strin
 
 func (c *emitCtx) copyValue(t ir.Type, src string) string {
 	switch t.Kind {
+	case ir.TypeTuple:
+		allScalar := true
+		for _, f := range t.Fields {
+			if c.copyValue(f, "v") != "v" {
+				allScalar = false
+				break
+			}
+		}
+		if allScalar {
+			return "({..." + src + "})"
+		}
+		parts := make([]string, len(t.Fields))
+		for i, f := range t.Fields {
+			access := fmt.Sprintf("(%s).f%d", src, i)
+			parts[i] = fmt.Sprintf("f%d: %s", i, c.copyValue(f, access))
+		}
+		return "({ " + strings.Join(parts, ", ") + " })"
 	case ir.TypeStruct:
 		var nested []string
 		if def := c.mod.StructByName(t.Name); def != nil {
@@ -122,6 +139,12 @@ func (c *emitCtx) borrowScalar(fn *ir.Func, locals map[int]string, e ir.Expr, mu
 func (c *emitCtx) assignValue(t ir.Type, dst, src string) string {
 	var body strings.Builder
 	switch t.Kind {
+	case ir.TypeTuple:
+		for i, f := range t.Fields {
+			d := fmt.Sprintf("$d.f%d", i)
+			s := fmt.Sprintf("$s.f%d", i)
+			fmt.Fprintf(&body, "%s=%s;", d, c.assignValue(f, d, s))
+		}
 	case ir.TypeStruct:
 		def := c.mod.StructByName(t.Name)
 		if def == nil {
@@ -141,5 +164,5 @@ func (c *emitCtx) assignValue(t ir.Type, dst, src string) string {
 	default:
 		return src
 	}
-	return "(($d,$s)=>{if(!$d)return $s;" + body.String() + "return $d})(" + dst + "," + src + ")"
+	return "(function($d,$s){if(!$d)return $s;" + body.String() + "return $d})(" + dst + "," + src + ")"
 }
