@@ -183,9 +183,13 @@ func (g *compiler) closeFile(fd int) {
 func (g *compiler) winFileError() {
 	g.windows("GetLastError")
 	g.extend(4, false)
+	g.translateFileError()
+}
+
+func (g *compiler) translateFileError() {
 	end := new(label)
 	// File/path missing, access denied, invalid name, disk full and memory.
-	for _, pair := range [][2]uint64{{2, 2}, {3, 2}, {5, 13}, {32, 13}, {123, 22}, {112, 28}, {8, 12}, {14, 12}} {
+	for _, pair := range [][2]uint64{{2, 2}, {3, 2}, {5, 13}, {32, 13}, {6, 9}, {87, 22}, {123, 22}, {112, 28}, {8, 12}, {14, 12}} {
 		next := new(label)
 		g.imm(b, pair[0])
 		g.cmp(a, b)
@@ -293,6 +297,26 @@ func (g *compiler) statLayout() (syscall, mode, size int) {
 	}
 }
 
+// fileSize leaves st_size in a and returns the frame offset of st_mode
+// on Unix. Windows has no mode field.
+func (g *compiler) fileSize(fd int, failed *label) int {
+	if g.target.OS == "windows" {
+		size := g.reserve(8, 8)
+		g.windows("GetFileSizeEx", winLoad(fd), winPtr(size))
+		g.checkedFileCall(failed)
+		g.reload(a, size)
+		return 0
+	}
+	stat := g.reserve(256, 16)
+	nr, mode, size := g.statLayout()
+	g.reload(a, fd)
+	g.lea(b, fp, stat)
+	g.sys(nr, nr, nr)
+	g.checkedFileCall(failed)
+	g.load(a, fp, stat+size, 8, true)
+	return stat + mode
+}
+
 // readBuffer reserves a 16-byte aligned region in the caller's arena. A
 // regular empty file succeeds without consuming storage. Devices and pipes
 // with no advertised size use just the remaining capacity.
@@ -300,27 +324,13 @@ func (g *compiler) readBuffer(fd, arena int, failed, nomem, invalid *label) (buf
 	buf = ioBuffer{g.reserve(8, 8), g.reserve(8, 8)}
 	start = g.reserve(8, 8)
 	reserve, ready := new(label), new(label)
-	win := g.target.OS == "windows"
-	if win {
-		g.windows("GetFileSizeEx", winLoad(fd), winPtr(buf.limit))
-		g.checkedFileCall(failed)
-		g.reload(a, buf.limit)
-		g.test(a)
-		g.branch(less, invalid)
-		g.branch(notEqual, reserve)
-	} else {
-		stat := g.reserve(256, 16)
-		nr, mode, size := g.statLayout()
-		g.reload(a, fd)
-		g.lea(b, fp, stat)
-		g.sys(nr, nr, nr)
-		g.checkedFileCall(failed)
-		g.load(a, fp, stat+size, 8, true)
-		g.store(a, fp, buf.limit, 8)
-		g.test(a)
-		g.branch(less, invalid)
-		g.branch(notEqual, reserve)
-		g.load(a, fp, stat+mode, 2, false)
+	mode := g.fileSize(fd, failed)
+	g.store(a, fp, buf.limit, 8)
+	g.test(a)
+	g.branch(less, invalid)
+	g.branch(notEqual, reserve)
+	if g.target.OS != "windows" {
+		g.load(a, fp, mode, 2, false)
 		g.imm(b, 0xf000)
 		g.bitwise("&")
 		g.imm(b, 0x8000) // S_IFREG

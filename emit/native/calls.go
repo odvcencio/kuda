@@ -84,6 +84,18 @@ func (g *compiler) invoke(x *ir.Call, out int) {
 		require(1)
 		g.value(args[0])
 		g.exit()
+	case "fs::open_ro":
+		require(1)
+		g.fileCall = x.FuncName
+		g.openDescriptor(x, out)
+	case "fs::close", "fs::fsize", "fs::pread":
+		if x.FuncName == "fs::pread" {
+			require(3)
+		} else {
+			require(1)
+		}
+		g.fileCall = x.FuncName
+		g.descriptor(x, out)
 	case "fs::exists":
 		require(1)
 		g.fileCall = x.FuncName

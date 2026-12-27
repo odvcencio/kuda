@@ -61,9 +61,33 @@ error code.
 `fs.read_file` reads a file into a caller-owned arena. A regular file
 larger than the available aligned space returns error 12. Both sample
 tools reserve 64 KiB. Use `str.split_line` for a borrowed line without
-the CR or LF terminator. `fs.exists`, `fs.read_file` and `fs.write_file`
+the CR or LF terminator. `fs.exists`, `fs.open_ro`, `fs.read_file` and `fs.write_file`
 accept paths of 1 to 4,095 bytes without embedded NULs. The host may
 impose a shorter limit. Windows expects UTF-8 paths.
+
+Use `fs.open_ro` and `fs.pread` to read part of a file into existing
+storage. `fs.fsize(fd)?` returns the file length in bytes. A read may
+return fewer bytes than requested. With a nonempty destination, zero
+bytes means end of file.
+
+```kuda
+pkg header
+func main() ! uses /fs:ro, /io/stdout:wo {
+    let fd = fs.open_ro(os.argv(1))?
+    defer fs.close(fd)
+    var header: [16]u8
+    let n = fs.pread(fd, 0, header[..])?
+    print(header[0..n])
+}
+```
+
+Offsets run from zero through `0x7fffffffffffffff`. Each call performs
+one read at that offset. A Windows executable supports 1,024 simultaneous
+file descriptors and reads up to 1 GiB per call. Unix uses the process
+descriptor limit. Close each descriptor once and discard its number.
+
+In an infallible function, a failed `?` runs pending cleanup and traps
+with exit code 70. Use a fallible entry point to return the error code.
 
 Use `@budget(disk_write = 4KiB)` to cap writes during a call, including
 nested calls and deferred cleanup. The strictest active ceiling applies.

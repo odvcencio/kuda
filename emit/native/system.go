@@ -27,7 +27,8 @@ func (m *assembler) exit() {
 	}
 }
 
-// Unix process services use three arguments. Darwin and FreeBSD return
+// Unix calls take arguments in a, b and c. The optional fourth argument
+// goes in r10 (AMD64) or x3 (ARM64). Darwin and FreeBSD return
 // positive errno with carry set. Normalize errors to a negative result.
 func (m *assembler) sys(bsd, linuxX, linuxA int) {
 	os := m.target.OS
