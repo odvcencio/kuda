@@ -12,7 +12,7 @@ import (
 
 type meshRangeV2 struct {
 	vertexOffset, vertexCount            uint32
-	activeVertices                       uint32 // draw prefix, always the full count for indexed meshes
+	activeCount                          uint32 // draw prefix in indices for indexed meshes, vertices otherwise
 	indexOffset, indexCount, indexFormat uint32
 	materialGroup                        uint32
 	instanceRangeV2
@@ -35,7 +35,26 @@ func (p *BrowserPlanV2) SetActiveVertexCount(id ObjectID, count int) error {
 	if count < 0 || count > int(r.vertexCount) || count%3 != 0 {
 		return fmt.Errorf("scene3d: object %d requires complete triangles within %d vertices, got %d", id, r.vertexCount, count)
 	}
-	r.activeVertices = uint32(count)
+	r.activeCount = uint32(count)
+	return nil
+}
+
+// SetActiveIndexCount draws the first count indices of an indexed mesh.
+// The default is the full index list. Count must be a multiple of three
+// within that list. Zero suppresses the draw without changing visibility,
+// instance rows or the retained mesh. Count changes need no uploads.
+func (p *BrowserPlanV2) SetActiveIndexCount(id ObjectID, count int) error {
+	if p == nil || id < 0 || int(id) >= len(p.ranges) {
+		return fmt.Errorf("scene3d: invalid object id %d", id)
+	}
+	r := &p.ranges[id]
+	if r.indexCount == 0 {
+		return fmt.Errorf("scene3d: cannot set active index count on non-indexed object %d", id)
+	}
+	if count < 0 || count > int(r.indexCount) || count%3 != 0 {
+		return fmt.Errorf("scene3d: object %d requires complete triangles within %d indices, got %d", id, r.indexCount, count)
+	}
+	r.activeCount = uint32(count)
 	return nil
 }
 
@@ -119,8 +138,11 @@ func (p *BrowserPlanV2) snapshotMeshes(s *Scene, indices map[ObjectID][]int, cap
 			return fmt.Errorf("scene3d: object %d exceeds GPU v2 frame size", i)
 		}
 		r := meshRangeV2{
-			vertexOffset: uint32(vertexSize), vertexCount: uint32(len(verts)), activeVertices: uint32(len(verts)),
+			vertexOffset: uint32(vertexSize), vertexCount: uint32(len(verts)), activeCount: uint32(len(verts)),
 			indexOffset: uint32(indexSize), indexCount: uint32(len(idx)),
+		}
+		if indexed {
+			r.activeCount = r.indexCount
 		}
 		for _, n := range idx {
 			if n < 0 || n >= len(verts) {
