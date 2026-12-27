@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/kuda-m31-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/kuda-m31-lockup-light.svg" />
+    <img alt="Kuda — M31 Labs" src="assets/brand/kuda-m31-lockup-dark.svg" width="640" />
+  </picture>
+</p>
+
 # Kuda (`δ&` — *Delta Andromedae*)
 
 Kuda is a Plan 9-flavoured, zero-GC systems, web, 3D, scientific, and formal-verification language. Source files use the `.kd` extension, multi-file projects use `kuda.toml` (with content-addressed `.kuda/cache/`), and **one Typed MIR (`ir/`)** feeds four backends plus a **Stage-3 self-hosted compiler written in Kuda itself (`selfhost/compiler.kd`)**:
