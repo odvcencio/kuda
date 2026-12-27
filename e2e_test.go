@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/odvcencio/kuda/devserver"
+	"github.com/odvcencio/kuda/frontend"
 )
 
 var (
@@ -1632,7 +1634,7 @@ func TestE2E_Phase8VerifiableKDMCheckout(t *testing.T) {
 		}
 	}
 
-	// 5. Diagnostic catalog covers all 126 emitted KDxxxx codes across the repo (incl. KD3205, KD4401, KD5004, KD5005, KD6009, KD6010, KD8101..KD8108, KD8201..KD8208, KD8210..KD8214)
+	// 5. Check individual diagnostics and the full text catalog.
 	for _, code := range []string{"KD2701", "KD2702", "KD2703", "KD2801", "KD3006", "KD3007", "KD3101", "KD3201", "KD3205", "KD4301", "KD4305", "KD4401", "KD5004", "KD5005", "KD5010", "KD5011", "KD6007", "KD6008", "KD6009", "KD6010", "KD7001", "KD7002", "KD7003", "KD7004", "KD8001", "KD8004"} {
 		dOut, _, _ := runLC(t, "explain-error", code)
 		if !strings.Contains(dOut, code) {
@@ -1640,8 +1642,29 @@ func TestE2E_Phase8VerifiableKDMCheckout(t *testing.T) {
 		}
 	}
 	allOut, _, _ := runLC(t, "explain-error", "--all")
-	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 126 {
-		t.Fatalf("expected 126 documented KDxxxx codes, got %d", got)
+	codes := strings.Split(strings.TrimSpace(allOut), "\n")
+	for i, line := range codes {
+		codes[i], _, _ = strings.Cut(line, " ")
+	}
+	checkDiagnosticCodes(t, codes)
+}
+
+func checkDiagnosticCodes(t *testing.T, codes []string) {
+	t.Helper()
+	docs := frontend.AllDiagDocs()
+	if len(codes) != len(docs) {
+		t.Fatalf("explain-error --all returned %d codes, want %d", len(codes), len(docs))
+	}
+	if !slices.Contains(codes, "KD2041") {
+		t.Fatal("explain-error --all missing KD2041")
+	}
+	for i, code := range codes {
+		if i > 0 && code <= codes[i-1] {
+			t.Fatalf("explain-error --all codes must be unique and sorted, got %q after %q", code, codes[i-1])
+		}
+		if code != docs[i].Code {
+			t.Fatalf("explain-error --all entry %d is %q, want %q", i, code, docs[i].Code)
+		}
 	}
 }
 
@@ -2012,7 +2035,7 @@ func TestE2E_Phase13EosTurboQuantAndFSM(t *testing.T) {
 		}
 	}
 
-	// 3. Diagnostic catalog covers all 126 KDxxxx codes (`126/126`)
+	// 3. Check individual diagnostics and the full JSON catalog.
 	for _, code := range []string{"KD2701", "KD2702", "KD2703"} {
 		dOut, _, _ := runLC(t, "explain-error", code)
 		if !strings.Contains(dOut, code) {
@@ -2020,11 +2043,15 @@ func TestE2E_Phase13EosTurboQuantAndFSM(t *testing.T) {
 		}
 	}
 	allJSON, _, _ := runLC(t, "explain-error", "--all", "--json")
-	var entries []map[string]any
+	var entries []struct {
+		Code string `json:"code"`
+	}
 	if err := json.Unmarshal([]byte(allJSON), &entries); err != nil {
 		t.Fatalf("unmarshal explain-error --all --json: %v", err)
 	}
-	if len(entries) != 126 {
-		t.Fatalf("expected 126 KDxxxx JSON entries, got %d", len(entries))
+	codes := make([]string, len(entries))
+	for i, entry := range entries {
+		codes[i] = entry.Code
 	}
+	checkDiagnosticCodes(t, codes)
 }
