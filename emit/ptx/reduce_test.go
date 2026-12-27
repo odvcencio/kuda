@@ -143,3 +143,36 @@ func TestRejectInvalidReduction(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectNarrowIndices(t *testing.T) {
+	const src = `pkg sum
+@fastmath
+@export("rows")
+func rows(x: []f32, y: []mut f32) {
+    par for row in 0..y.len {
+        var sum: f32 = 0.0f32
+        for j in 0..x.len {
+            sum = sum + x[j]
+        }
+        y[row] = sum
+    }
+}
+`
+	// A 128-element slice bound narrows to -128 for an i8 loop in the
+	// CPU reference. The PTX ABI cannot represent that iteration domain.
+	for _, program := range []string{
+		strings.Replace(src, "0..x.len", "0i8..x.len", 1),
+		strings.Replace(src, "0..y.len", "0i8..y.len", 1),
+		strings.Replace(sample, "0..y.len", "0i8..y.len", 1),
+	} {
+		mod := compile(t, program)
+		for _, opt := range []bool{false, true} {
+			if opt {
+				ir.OptimizeModule(mod, ir.OptOptions{})
+			}
+			if text, err := ptx.Emit(mod, "sm_75"); err == nil || !strings.Contains(err.Error(), "usize") || text != "" {
+				t.Fatalf("opt=%t: missing induction type check: %v", opt, err)
+			}
+		}
+	}
+}

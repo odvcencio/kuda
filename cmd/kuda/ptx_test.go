@@ -167,6 +167,9 @@ func mv(w: []f32,x: []f32,y: []mut f32) {
 			t.Fatalf("missing grouped ABI: %v\n%s", err, data)
 		}
 	}
+	if err := cmdBuild([]string{"--target=js", "--nav-loader", "--ptx-groups=2", "-o", out}); err == nil || !strings.Contains(err.Error(), "ptx-groups") {
+		t.Fatalf("nav-loader accepted --ptx-groups: %v", err)
+	}
 	for _, args := range [][]string{{"--target=ptx", "--ptx-groups=33"}, {"--target=js", "--ptx-groups=2"}} {
 		if err := cmdBuild(append(args, "-o", out, src)); err == nil || !strings.Contains(err.Error(), "ptx-groups") {
 			t.Fatalf("%v: %v", args, err)

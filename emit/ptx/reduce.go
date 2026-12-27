@@ -40,8 +40,8 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 	}
 	zero, isZero := inner.Start.(*ir.ConstInt)
 	length, isLength := inner.End.(*ir.SliceLen)
-	if !isZero || zero.Val != 0 || !isLength {
-		return badShape
+	if !isZero || zero.Val != 0 || !isLength || zero.Ty.Kind != ir.TypeUsize || k.fn.LocalByID(inner.ItemID).Type.Kind != ir.TypeUsize {
+		return fmt.Errorf("expected usize column range 0..slice.len")
 	}
 	r := &reduction{
 		row: outer.ItemID, col: inner.ItemID, bound: localID(length.Slice), sum: init.LocalID, dst: localID(end.Slice),

@@ -132,8 +132,8 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 	}
 	start, ok1 := loop.Start.(*ir.ConstInt)
 	end, ok2 := loop.End.(*ir.SliceLen)
-	if !ok1 || start.Val != 0 || !ok2 {
-		return fmt.Errorf("expected range 0..slice.len")
+	if !ok1 || start.Val != 0 || !ok2 || start.Ty.Kind != ir.TypeUsize || fn.LocalByID(loop.ItemID).Type.Kind != ir.TypeUsize {
+		return fmt.Errorf("expected usize range 0..slice.len")
 	}
 	k.index = loop.ItemID
 	fmt.Fprintf(out, "\n.visible .entry %s(\n", fn.ExportName)

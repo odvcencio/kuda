@@ -284,7 +284,8 @@ restrict an export to PTX. The default CUDA target is `sm_80`. Choose `sm_75`
 for Turing or set `--march` to another supported CUDA architecture.
 
 The elementwise PTX target accepts pure, void `@export` functions with one parallel
-loop from zero to a slice length. Each thread owns one index. It can read or
+loop from zero to a slice length. Use `usize` indices for both elementwise
+and reduction loops. Each thread owns one index. It can read or
 write that index on any slice, use local `f32` variables, compare them in
 `if` statements, and evaluate `+`, `-`, `*`, `/`, `math.sqrt` and `math.abs`.
 Floating-point operations use separate round-to-nearest instructions.

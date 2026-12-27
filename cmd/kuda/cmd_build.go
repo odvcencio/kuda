@@ -263,6 +263,9 @@ func cmdBuild(args []string) error {
 	if !ok {
 		return fmt.Errorf("unknown --target=%q (expected c23, gopkg, wasm32, js, or ptx)", *targetStr)
 	}
+	if *ptxGroups != 0 && target != ir.TargetPTX {
+		return fmt.Errorf("--ptx-groups requires --target=ptx")
+	}
 	runtimeMode, err := parseC23RuntimeFlag(*runtimeStr)
 	if err != nil {
 		return err
@@ -293,9 +296,6 @@ func cmdBuild(args []string) error {
 		}
 	}
 
-	if *ptxGroups != 0 && target != ir.TargetPTX {
-		return fmt.Errorf("--ptx-groups requires --target=ptx")
-	}
 	if target == ir.TargetPTX {
 		if *emitAttest || *profileStr != "" || *emitABIStr != "" {
 			return fmt.Errorf("--target=ptx does not support --attest, --profile or --emit-abi")
