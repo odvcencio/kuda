@@ -17,11 +17,14 @@
   "dir"
   "struct"
   "enum"
+  "trait"
+  "impl"
   "const"
   "type"
   "let"
   "var"
   "mut"
+  "linear"
   "if"
   "else"
   "guard"
@@ -41,6 +44,7 @@
   "bind"
   "par"
   "alt"
+  "timeout"
   "chan"
   "verify"
   "test"
@@ -64,15 +68,21 @@
 
 (primitive_type) @type.builtin
 (type_identifier) @type
+(type_param name: (identifier) @type.parameter)
 (struct_decl name: (identifier) @type.definition)
 (enum_decl name: (identifier) @type.definition)
-(cap_decl name: (identifier) @type.definition)
+(trait_decl name: (identifier) @type.definition)
 (capability_decl name: (identifier) @type.definition)
-(cap_method name: (identifier) @function.method)
+(cap_decl name: (identifier) @type.definition)
 (type_alias_decl name: (identifier) @type.definition)
+(const_spec name: (identifier) @constant)
+(import_spec alias: (identifier) @namespace)
 
 (fn_decl name: (identifier) @function)
 (extern_decl name: (identifier) @function)
+(trait_method decl: (fn_decl name: (identifier) @function.method))
+(impl_method decl: (fn_decl name: (identifier) @function.method))
+(cap_method name: (identifier) @function.method)
 (call_expr callee: (identifier) @function.call)
 (attribute name: (identifier) @attribute)
 (cap_path) @string.special.path

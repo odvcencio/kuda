@@ -6,22 +6,36 @@
 (extern_decl
   name: (identifier) @name) @definition.function
 
+(trait_method
+  decl: (fn_decl
+    name: (identifier) @name)) @definition.method
+
+(impl_method
+  decl: (fn_decl
+    name: (identifier) @name)) @definition.method
+
+(cap_method
+  name: (identifier) @name) @definition.method
+
 (struct_decl
   name: (identifier) @name) @definition.class
 
 (enum_decl
   name: (identifier) @name) @definition.class
 
-(cap_decl
+(trait_decl
   name: (identifier) @name) @definition.interface
 
 (capability_decl
   name: (identifier) @name) @definition.interface
 
+(cap_decl
+  name: (identifier) @name) @definition.interface
+
 (type_alias_decl
   name: (identifier) @name) @definition.type
 
-(const_decl
+(const_spec
   name: (identifier) @name) @definition.constant
 
 (call_expr
@@ -32,13 +46,13 @@
     field: (identifier) @name)) @reference.call
 
 (suite_decl
-  name: (string_literal) @name) @definition.function
+  tier: (_) @name) @definition.function
 
 (scenario_decl
-  name: (string_literal) @name) @definition.function
+  kind: (_) @name) @definition.function
 
 (table_decl
-  name: (string_literal) @name) @definition.function
+  (string_literal) @name) @definition.function
 
 (property_decl
-  name: (string_literal) @name) @definition.function
+  (string_literal) @name) @definition.function
