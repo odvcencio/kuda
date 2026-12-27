@@ -1,6 +1,6 @@
 # Kuda (`δ&`) Public Roadmap
 
-High-level milestone plan from `v0.5.0` to `v1.0.0`. For the canonical language specification, see [`docs/SPEC.md`](docs/SPEC.md); for shipped release details, see [`CHANGELOG.md`](CHANGELOG.md); for verified numbers, see [`BENCHMARKS.md`](BENCHMARKS.md).
+High-level milestone plan from `v0.5.0` through `v0.10.0+` toward `v1.0.0`. For the canonical language specification, see [`docs/SPEC.md`](docs/SPEC.md); for shipped release details, see [`CHANGELOG.md`](CHANGELOG.md); for verified numbers, see [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## Milestones
 
@@ -10,7 +10,8 @@ High-level milestone plan from `v0.5.0` to `v1.0.0`. For the canonical language 
 | `v0.6.0` | Systems, safety, and verification (`traits`, `linear`, `T ! E`, `audit`, `.kdmod`, `miri`, `--sim`, `freestanding`, `netplay`, `media`, `collections`) | Shipped |
 | `v0.7.0` | Stage-1 pure-Kuda `kudac` CLI (5-way parity), PQC/crypto/math3d stdlib (`14/14`), default-on safe MIR opt, soundness hardening | Shipped |
 | `v0.8.0`–`v0.9.0` | Native pure-Kuda CLI, verifier, package manager, and servers | Planned |
-| `v1.0.0` | Zero-Go bootstrap from an auditable `stage0.c` seed & stability guarantee | Planned |
+| `v0.10.0+` | Zero-Go bootstrap from an auditable `stage0.c` seed & Diverse Double-Compiling | Planned |
+| `v1.0.0` | Stability guarantee — **held** until external users, battle-tested production workloads, and explicit maintainer sign-off | Gated |
 
 ## `v0.5.0` — Shipped Foundation
 
@@ -37,11 +38,16 @@ High-level milestone plan from `v0.5.0` to `v1.0.0`. For the canonical language 
 - Port the remaining host tooling incrementally to compiled pure-Kuda binaries: `fmt`, `lint`, `check`, `test`, `pkg`/`lock`/`audit`, `verify`, `doc`, `acid`, `lsp`, `mcp`, `dev`/`serve`, and supply-chain attestation.
 - Validate every ported command against the Go oracle on diagnostics, receipts, binary audits, latency, and peak RSS across Linux, macOS, and Windows.
 
-## `v1.0.0` — Zero-Go Bootstrap & Stability Guarantee
+## `v0.10.0+` — Zero-Go Bootstrap
 
 - Bootstrap `kudac` from a minimal, human-auditable `stage0.c` seed with no Go compiler required in the build environment.
 - Pass Diverse Double-Compiling verification across independent C23 compilers (`ftlc`, `gcc`, `clang`) producing bit-identical `kudac` stages.
-- Freeze the `v1.0` `docs/SPEC.md` language contract, `.kdreceipt.json` / `kuda.lock` schemas, and signed multi-platform releases.
+- Continue shipping `v0.x.0` minor releases (`v0.8.0`, `v0.9.0`, `v0.10.0`, ...) as features and production readiness mature.
+
+## `v1.0.0` — Held Stability Guarantee
+
+- **`v1.0.0` is intentionally held** until Kuda has real external users, battle-tested production applications running reliably across target platforms, and explicit maintainer sign-off.
+- Freeze the `v1.0` `docs/SPEC.md` language contract, `.kdreceipt.json` / `kuda.lock` schemas, and signed multi-platform releases once that bar is met.
 
 ## Guiding Principles
 

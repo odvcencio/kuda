@@ -62,6 +62,8 @@ func run(args []string) int {
 		exitCode, err = cmdAudit(rest)
 	case "mod":
 		exitCode, err = cmdMod(rest)
+	case "k8s":
+		exitCode, err = cmdK8s(rest)
 	case "miri":
 		exitCode, err = cmdMIRI(rest)
 	case "fix":
@@ -148,6 +150,8 @@ Commands:
                           Verify capability-diff supply-chain firewall & dep ceilings (KD4305/KD4306)
   mod <pack|verify> [--out file.kdmod] [--pure] [--allow-unsafe] [--pubkey hex] <dir|file.kdmod>
                           Pack or verify Ed25519-signed build-script-free .kdmod modules
+  k8s emit [--name app] [--namespace ns] [--image img] [--runtime class] [--replicas N] [--cellpool] [--port P] [--allow-unsafe] [--out file.yaml] [--json] <file.kd|dir>
+                          Derive least-privilege Kubernetes/CellPool YAML manifests from receipt, uses, @budget, and kuda.lock
   miri [--fn name] [--max-steps N] [--json] <file.kd>
                           Interpret Typed MIR with strict overflow, aliasing & enum checks (KD8001/KD8002)
   fix [--json] <file.kd>  Emit structured AutoFix repair suggestions for compiler & lint diagnostics

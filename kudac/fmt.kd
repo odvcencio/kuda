@@ -1,0 +1,403 @@
+// Pure-Kuda zero-allocation canonical Kuda source formatter over gtsv3.kd CST leaf spans.
+// Preserves comments, strings, @attrs, and achieves strict idempotence:
+//   fmt(fmt(src)) == fmt(src).
+// Static .bss footprint: ~144 KiB (<= 256 KiB budget). Zero heap allocs, zero memfs (KD7003).
+pkg kudac
+
+const FMT_BUF_CAP: u32 = 131072u32;
+const FMT_MAX_STK: u32 = 2048u32;
+
+const FTK_NONE: u32 = 0u32;
+const FTK_WORD: u32 = 1u32;
+const FTK_KW_SP: u32 = 2u32;      // if, else, while, for, match, return, let, var, mut, in, pub, fn, ...
+const FTK_OP_BIN: u32 = 3u32;     // =, ==, !=, <, <=, >, >=, +, -, *, /, %, &&, ||, &, |, ^, <<, >>, +=, ...
+const FTK_OP_PRE: u32 = 4u32;     // unary prefix (-, !, ~, &, * in prefix position)
+const FTK_LPAREN: u32 = 5u32;
+const FTK_RPAREN: u32 = 6u32;
+const FTK_LBRACK: u32 = 7u32;
+const FTK_RBRACK: u32 = 8u32;
+const FTK_LBRACE: u32 = 9u32;
+const FTK_RBRACE: u32 = 10u32;
+const FTK_COMMA: u32 = 11u32;
+const FTK_SEMI: u32 = 12u32;
+const FTK_COLON: u32 = 13u32;
+const FTK_TIGHT: u32 = 14u32;     // ., ::, .., ..=
+const FTK_AT: u32 = 15u32;        // @
+const FTK_QUEST: u32 = 16u32;     // ?
+const FTK_ARROW: u32 = 17u32;     // ->, =>
+const FTK_COMMENT: u32 = 18u32;   // // or /* ... */
+const FTK_STR: u32 = 19u32;       // string / char
+const FTK_CAP_PATH: u32 = 20u32;  // /fs, /gpu/cmd, ...
+
+var g_fmt_buf: [131072]u8 = null;
+var g_fmt_len: u32 = 0u32;
+var g_fmt_overflow: bool = false;
+
+var g_fmt_stk_nd: [2048]u32 = null;
+var g_fmt_stk_off: [2048]u32 = null;
+
+var g_fmt_syms_ready: u32 = 0u32;
+var g_fsym_comment: u32 = 4294967295u32;
+var g_fsym_str_lit: u32 = 4294967295u32;
+var g_fsym_char_lit: u32 = 4294967295u32;
+var g_fsym_cap_path: u32 = 4294967295u32;
+
+fn fmt_init_syms(blob: []u8) -> void {
+    g_fsym_comment = ast_find_sym(blob, "comment");
+    g_fsym_str_lit = ast_find_sym(blob, "string_literal");
+    g_fsym_char_lit = ast_find_sym(blob, "char_literal");
+    g_fsym_cap_path = ast_find_sym(blob, "cap_path");
+    g_fmt_syms_ready = 1u32;
+}
+
+fn fmt_put(b: u8) -> void {
+    if g_fmt_len < FMT_BUF_CAP {
+        g_fmt_buf[g_fmt_len as usize] = b;
+        g_fmt_len = g_fmt_len + 1u32;
+    } else {
+        g_fmt_overflow = true;
+    }
+}
+
+fn fmt_put_span(src: []u8, st: u32, en: u32) -> void {
+    let mut i: u32 = st;
+    while i < en && (i as usize) < src.len {
+        fmt_put(src[i as usize]);
+        i = i + 1u32;
+    }
+}
+
+fn fmt_put_indent(lvl: u32) -> void {
+    let mut i: u32 = 0u32;
+    while i < lvl {
+        fmt_put(32u8);
+        fmt_put(32u8);
+        fmt_put(32u8);
+        fmt_put(32u8);
+        i = i + 1u32;
+    }
+}
+
+fn fmt_count_newlines(src: []u8, st: u32, en: u32) -> u32 {
+    let mut n: u32 = 0u32;
+    let mut i: u32 = st;
+    while i < en && (i as usize) < src.len {
+        if src[i as usize] == 10u8 {
+            n = n + 1u32;
+        }
+        i = i + 1u32;
+    }
+    return n;
+}
+
+fn fmt_is_stmt_kw(src: []u8, st: u32, en: u32) -> bool {
+    return ast_src_eq(src, st, en, "if") || ast_src_eq(src, st, en, "else") ||
+           ast_src_eq(src, st, en, "while") || ast_src_eq(src, st, en, "for") ||
+           ast_src_eq(src, st, en, "match") || ast_src_eq(src, st, en, "return") ||
+           ast_src_eq(src, st, en, "let") || ast_src_eq(src, st, en, "var") ||
+           ast_src_eq(src, st, en, "mut") || ast_src_eq(src, st, en, "in") ||
+           ast_src_eq(src, st, en, "as") || ast_src_eq(src, st, en, "pkg") ||
+           ast_src_eq(src, st, en, "import") || ast_src_eq(src, st, en, "pub") ||
+           ast_src_eq(src, st, en, "fn") || ast_src_eq(src, st, en, "struct") ||
+           ast_src_eq(src, st, en, "enum") || ast_src_eq(src, st, en, "trait") ||
+           ast_src_eq(src, st, en, "impl") || ast_src_eq(src, st, en, "cap") ||
+           ast_src_eq(src, st, en, "uses") || ast_src_eq(src, st, en, "const") ||
+           ast_src_eq(src, st, en, "type") || ast_src_eq(src, st, en, "extern") ||
+           ast_src_eq(src, st, en, "defer") || ast_src_eq(src, st, en, "linear") ||
+           ast_src_eq(src, st, en, "arena") || ast_src_eq(src, st, en, "par") ||
+           ast_src_eq(src, st, en, "file") || ast_src_eq(src, st, en, "dir") ||
+           ast_src_eq(src, st, en, "at") || ast_src_eq(src, st, en, "verify") ||
+           ast_src_eq(src, st, en, "test");
+}
+
+fn fmt_prev_allows_prefix(prev_k: u32) -> bool {
+    return prev_k == FTK_NONE || prev_k == FTK_OP_BIN || prev_k == FTK_OP_PRE ||
+           prev_k == FTK_LPAREN || prev_k == FTK_LBRACK || prev_k == FTK_LBRACE ||
+           prev_k == FTK_COMMA || prev_k == FTK_SEMI || prev_k == FTK_COLON ||
+           prev_k == FTK_ARROW || prev_k == FTK_KW_SP;
+}
+
+fn fmt_classify(src: []u8, sym: u32, st: u32, en: u32, prev_k: u32) -> u32 {
+    if sym == g_fsym_comment { return FTK_COMMENT; }
+    if sym == g_fsym_str_lit || sym == g_fsym_char_lit {
+        return FTK_STR;
+    }
+    if sym == g_fsym_cap_path {
+        return FTK_CAP_PATH;
+    }
+    if ast_src_eq(src, st, en, "(") { return FTK_LPAREN; }
+    if ast_src_eq(src, st, en, ")") { return FTK_RPAREN; }
+    if ast_src_eq(src, st, en, "[") { return FTK_LBRACK; }
+    if ast_src_eq(src, st, en, "]") { return FTK_RBRACK; }
+    if ast_src_eq(src, st, en, "{") { return FTK_LBRACE; }
+    if ast_src_eq(src, st, en, "}") { return FTK_RBRACE; }
+    if ast_src_eq(src, st, en, ",") { return FTK_COMMA; }
+    if ast_src_eq(src, st, en, ";") { return FTK_SEMI; }
+    if ast_src_eq(src, st, en, ":") { return FTK_COLON; }
+    if ast_src_eq(src, st, en, "@") { return FTK_AT; }
+    if ast_src_eq(src, st, en, "?") { return FTK_QUEST; }
+    if ast_src_eq(src, st, en, ".") || ast_src_eq(src, st, en, "::") ||
+       ast_src_eq(src, st, en, "..") || ast_src_eq(src, st, en, "..=") {
+        return FTK_TIGHT;
+    }
+    if ast_src_eq(src, st, en, "->") || ast_src_eq(src, st, en, "=>") {
+        return FTK_ARROW;
+    }
+    if ast_src_eq(src, st, en, "!") || ast_src_eq(src, st, en, "~") {
+        return FTK_OP_PRE;
+    }
+    if ast_src_eq(src, st, en, "-") || ast_src_eq(src, st, en, "&") || ast_src_eq(src, st, en, "*") {
+        if fmt_prev_allows_prefix(prev_k) {
+            return FTK_OP_PRE;
+        }
+        return FTK_OP_BIN;
+    }
+    if ast_src_eq(src, st, en, "+") || ast_src_eq(src, st, en, "/") || ast_src_eq(src, st, en, "%") ||
+       ast_src_eq(src, st, en, "=") || ast_src_eq(src, st, en, "==") || ast_src_eq(src, st, en, "!=") ||
+       ast_src_eq(src, st, en, "<") || ast_src_eq(src, st, en, "<=") ||
+       ast_src_eq(src, st, en, ">") || ast_src_eq(src, st, en, ">=") ||
+       ast_src_eq(src, st, en, "&&") || ast_src_eq(src, st, en, "||") ||
+       ast_src_eq(src, st, en, "|") || ast_src_eq(src, st, en, "^") ||
+       ast_src_eq(src, st, en, "<<") || ast_src_eq(src, st, en, ">>") ||
+       ast_src_eq(src, st, en, "+=") || ast_src_eq(src, st, en, "-=") ||
+       ast_src_eq(src, st, en, "*=") || ast_src_eq(src, st, en, "/=") ||
+       ast_src_eq(src, st, en, "%=") || ast_src_eq(src, st, en, "&=") ||
+       ast_src_eq(src, st, en, "|=") || ast_src_eq(src, st, en, "^=") ||
+       ast_src_eq(src, st, en, "<<=") || ast_src_eq(src, st, en, ">>=") ||
+       ast_src_eq(src, st, en, "<-") {
+        return FTK_OP_BIN;
+    }
+    if fmt_is_stmt_kw(src, st, en) {
+        return FTK_KW_SP;
+    }
+    return FTK_WORD;
+}
+
+fn fmt_need_space(prev_k: u32, cur_k: u32, src: []u8, cst: u32, cen: u32) -> bool {
+    if prev_k == FTK_NONE || prev_k == FTK_LPAREN || prev_k == FTK_LBRACK ||
+       prev_k == FTK_TIGHT || prev_k == FTK_AT || prev_k == FTK_OP_PRE {
+        return false;
+    }
+    if cur_k == FTK_RPAREN || cur_k == FTK_RBRACK || cur_k == FTK_COMMA ||
+       cur_k == FTK_SEMI || cur_k == FTK_COLON || cur_k == FTK_TIGHT ||
+       cur_k == FTK_QUEST {
+        return false;
+    }
+    if cur_k == FTK_LBRACE {
+        return prev_k != FTK_LBRACE;
+    }
+    if prev_k == FTK_LBRACE {
+        return cur_k != FTK_RBRACE;
+    }
+    if cur_k == FTK_LPAREN {
+        return prev_k == FTK_KW_SP || prev_k == FTK_OP_BIN || prev_k == FTK_ARROW ||
+               prev_k == FTK_COMMA || prev_k == FTK_COLON || prev_k == FTK_SEMI;
+    }
+    if cur_k == FTK_LBRACK {
+        return prev_k == FTK_KW_SP || prev_k == FTK_OP_BIN || prev_k == FTK_ARROW ||
+               prev_k == FTK_COMMA || prev_k == FTK_COLON || prev_k == FTK_SEMI;
+    }
+    if prev_k == FTK_RBRACK {
+        if cur_k == FTK_OP_BIN || cur_k == FTK_ARROW || cur_k == FTK_LBRACE ||
+           cur_k == FTK_RBRACE || cur_k == FTK_KW_SP {
+            return true;
+        }
+        return false;
+    }
+    if cur_k == FTK_OP_BIN || prev_k == FTK_OP_BIN ||
+       cur_k == FTK_ARROW || prev_k == FTK_ARROW ||
+       prev_k == FTK_COMMA || prev_k == FTK_COLON || prev_k == FTK_SEMI ||
+       prev_k == FTK_KW_SP || cur_k == FTK_KW_SP || cur_k == FTK_COMMENT {
+        if cur_k == FTK_RBRACE && prev_k == FTK_SEMI {
+            return false;
+        }
+        return true;
+    }
+    if prev_k == FTK_RPAREN && (cur_k == FTK_WORD || cur_k == FTK_STR || cur_k == FTK_CAP_PATH || cur_k == FTK_AT) {
+        return !ast_src_eq(src, cst, cen, ")");
+    }
+    return true;
+}
+
+// Formats a parsed CST rooted at `root` into g_fmt_buf.
+// Returns formatted byte length (0 on empty input or overflow).
+pub fn fmt_source(blob: []u8, root: u32, src: []u8) -> u32 {
+    if g_fmt_syms_ready == 0u32 {
+        fmt_init_syms(blob);
+    }
+    g_fmt_len = 0u32;
+    g_fmt_overflow = false;
+    if root == 0u32 || root >= g_node_count {
+        return 0u32;
+    }
+
+    let mut indent: u32 = 0u32;
+    let mut paren_depth: u32 = 0u32;
+    let mut at_line_start: bool = true;
+    let mut pending_nl: u32 = 0u32;
+    let mut prev_k: u32 = FTK_NONE;
+    let mut prev_end: u32 = 0u32;
+    let mut emitted_any: bool = false;
+    let mut prev_was_lbrace: bool = false;
+    let mut prev_was_semi: bool = false;
+    let mut prev_was_rbrace: bool = false;
+    let mut prev_was_line_cmt: bool = false;
+    let mut prev_was_cap_colon: bool = false;
+
+    g_fmt_stk_nd[0] = root;
+    g_fmt_stk_off[0] = 0u32;
+    let mut sp: u32 = 1u32;
+
+    while sp > 0u32 {
+        sp = sp - 1u32;
+        let cur: u32 = g_fmt_stk_nd[sp as usize];
+        let cur_off: u32 = g_fmt_stk_off[sp as usize];
+        let ci: usize = cur as usize;
+        let kc: u32 = cst_kids_len[ci];
+        let ks: u32 = cst_kids_start[ci];
+
+        if kc > 0u32 {
+            let mut off: u32 = cur_off;
+            let base: u32 = sp;
+            let mut i: u32 = 0u32;
+            while i < kc {
+                let ch: u32 = cst_kids[(ks + i) as usize];
+                let chi: usize = ch as usize;
+                let ce: u32 = off + cst_pad[chi] + cst_size[chi];
+                if sp < FMT_MAX_STK {
+                    g_fmt_stk_nd[sp as usize] = ch;
+                    g_fmt_stk_off[sp as usize] = off;
+                    sp = sp + 1u32;
+                } else {
+                    g_fmt_overflow = true;
+                }
+                off = ce;
+                i = i + 1u32;
+            }
+            let mut l: u32 = base;
+            let mut r: u32 = sp;
+            while (l + 1u32) < r {
+                r = r - 1u32;
+                let tn: u32 = g_fmt_stk_nd[l as usize];
+                let to: u32 = g_fmt_stk_off[l as usize];
+                g_fmt_stk_nd[l as usize] = g_fmt_stk_nd[r as usize];
+                g_fmt_stk_off[l as usize] = g_fmt_stk_off[r as usize];
+                g_fmt_stk_nd[r as usize] = tn;
+                g_fmt_stk_off[r as usize] = to;
+                l = l + 1u32;
+            }
+            continue;
+        }
+
+        let sym: u32 = cst_sym[ci] as u32;
+        if sym == 0u32 {
+            continue;
+        }
+        let cst: u32 = cur_off + cst_pad[ci];
+        let cen: u32 = cst + cst_size[ci];
+        if cen <= cst {
+            continue;
+        }
+        let cur_k: u32 = fmt_classify(src, sym, cst, cen, prev_k);
+        let nl_between: u32 = fmt_count_newlines(src, prev_end, cst);
+        let is_line_cmt: bool = cur_k == FTK_COMMENT && (cen - cst) >= 2u32 && src[(cst + 1u32) as usize] == 47u8;
+        let is_else: bool = cur_k == FTK_KW_SP && ast_src_eq(src, cst, cen, "else");
+
+        if emitted_any {
+            if prev_was_line_cmt {
+                pending_nl = 1u32;
+                if nl_between >= 1u32 {
+                    pending_nl = 2u32;
+                }
+            } else if nl_between >= 2u32 {
+                pending_nl = 2u32;
+            } else if nl_between == 1u32 && pending_nl < 1u32 {
+                pending_nl = 1u32;
+            }
+
+            if prev_was_lbrace && cur_k != FTK_RBRACE && !is_line_cmt && pending_nl == 0u32 {
+                pending_nl = 1u32;
+            }
+            if prev_was_semi && paren_depth == 0u32 && cur_k != FTK_COMMENT && pending_nl == 0u32 {
+                pending_nl = 1u32;
+            }
+            if prev_was_rbrace && !is_else && cur_k != FTK_SEMI && cur_k != FTK_COMMA &&
+               cur_k != FTK_RPAREN && cur_k != FTK_RBRACK && cur_k != FTK_RBRACE &&
+               cur_k != FTK_COMMENT && paren_depth == 0u32 && pending_nl == 0u32 {
+                pending_nl = 1u32;
+            }
+            if cur_k == FTK_RBRACE && !prev_was_lbrace && pending_nl == 0u32 {
+                pending_nl = 1u32;
+            }
+            if prev_was_rbrace && is_else && pending_nl == 1u32 {
+                pending_nl = 0u32;
+            }
+            // Keep trailing `//` comment on same line when source had no newline before it
+            if is_line_cmt && nl_between == 0u32 && !prev_was_line_cmt {
+                pending_nl = 0u32;
+            }
+        }
+
+        if cur_k == FTK_RBRACE && indent > 0u32 {
+            indent = indent - 1u32;
+        }
+
+        if emitted_any && pending_nl > 0u32 {
+            fmt_put(10u8);
+            if pending_nl >= 2u32 && cur_k != FTK_RBRACE && !prev_was_lbrace {
+                fmt_put(10u8);
+            }
+            at_line_start = true;
+            pending_nl = 0u32;
+        }
+
+        if at_line_start {
+            fmt_put_indent(indent);
+            at_line_start = false;
+        } else if !prev_was_cap_colon && fmt_need_space(prev_k, cur_k, src, cst, cen) {
+            fmt_put(32u8);
+        }
+
+        fmt_put_span(src, cst, cen);
+        emitted_any = true;
+
+        if cur_k == FTK_LBRACE {
+            indent = indent + 1u32;
+        } else if cur_k == FTK_LPAREN || cur_k == FTK_LBRACK {
+            paren_depth = paren_depth + 1u32;
+        } else if (cur_k == FTK_RPAREN || cur_k == FTK_RBRACK) && paren_depth > 0u32 {
+            paren_depth = paren_depth - 1u32;
+        }
+
+        prev_was_cap_colon = (prev_k == FTK_CAP_PATH && cur_k == FTK_COLON);
+        prev_k = cur_k;
+        prev_end = cen;
+        prev_was_lbrace = cur_k == FTK_LBRACE;
+        prev_was_semi = cur_k == FTK_SEMI;
+        prev_was_rbrace = cur_k == FTK_RBRACE;
+        prev_was_line_cmt = is_line_cmt && (src[(cen - 1u32) as usize] != 10u8);
+    }
+
+    if emitted_any {
+        fmt_put(10u8);
+    }
+    if g_fmt_overflow {
+        return 0u32;
+    }
+    return g_fmt_len;
+}
+
+pub fn fmt_len() -> u32 {
+    return g_fmt_len;
+}
+
+pub fn fmt_byte(i: u32) -> u8 {
+    if i >= g_fmt_len {
+        return 0u8;
+    }
+    return g_fmt_buf[i as usize];
+}
+
+pub fn fmt_overflow() -> bool {
+    return g_fmt_overflow;
+}

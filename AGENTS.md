@@ -40,6 +40,7 @@ Every change must uphold these four boundary invariants (full rationale and Do/D
 - **Canonical `GLR=0` grammar**: Any `grammar/grammar.go` edit must regenerate `grammar/kuda.bin` with zero LR conflicts and keep `emit/c23parser` parity passing.
 - **Diagnostic catalog at 100%**: Every `"KD[0-9]{4}"` code emitted across `frontend/`, `pkg/`, `check/`, `emit/`, `kdm/`, and `lint/` must be documented in `frontend/diag_catalog.go` with a valid `GoodExample`.
 - **Do not weaken security or verification gates**: Never suppress `KD6xxx` XSS/A11y/formal checks, `KD3006`/`KD3007` budget/race checks, `AuditBinaryAuto` checks, or `kuda web-build --verify`.
+- **Versioning policy (`v0.x.0` until production-proven)**: Hold `v1.0.0` until Kuda has real external users, battle-tested production applications, and explicit maintainer sign-off. Continue cutting `v0.x.0` minor releases (`v0.8.0`, `v0.9.0`, `v0.10.0`, ...).
 
 ## 4. Verification Commands
 

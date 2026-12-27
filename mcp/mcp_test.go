@@ -91,7 +91,7 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 		t.Fatalf("protocolVersion mismatch: %+v", initRes)
 	}
 
-	// Verify all 21 tools expose valid JSON Schema objects.
+	// Verify all 22 tools expose valid JSON Schema objects.
 	var toolsResp RPCResponse
 	if err := json.Unmarshal([]byte(lines[2]), &toolsResp); err != nil {
 		t.Fatal(err)
@@ -103,8 +103,8 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 	if err := json.Unmarshal(toolsBytes, &toolList); err != nil {
 		t.Fatal(err)
 	}
-	if len(toolList.Tools) != 21 {
-		t.Fatalf("expected 21 registered tools, got %d", len(toolList.Tools))
+	if len(toolList.Tools) != 22 {
+		t.Fatalf("expected 22 registered tools, got %d", len(toolList.Tools))
 	}
 	seenTools := make(map[string]bool, len(toolList.Tools))
 	for _, td := range toolList.Tools {
@@ -114,7 +114,7 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 			t.Fatalf("tool %q has invalid JSON Schema: %s", td.Name, string(td.InputSchema))
 		}
 	}
-	for _, want := range []string{"kuda_lint", "kuda_audit", "kuda_miri", "kuda_abi", "kuda_fix"} {
+	for _, want := range []string{"kuda_lint", "kuda_audit", "kuda_miri", "kuda_abi", "kuda_fix", "kuda_k8s_emit"} {
 		if !seenTools[want] {
 			t.Fatalf("expected %s in registered tools list", want)
 		}
@@ -767,6 +767,79 @@ pub fn oops() -> i32 uses /fs:ro {
 	fixList, _ := fixRes["fixes"].([]any)
 	if tr.IsError || fixRes["verified"] != false || len(fixList) == 0 {
 		t.Fatalf("expected actionable fixes from kuda_fix, got %+v (err=%v)", fixRes, tr.IsError)
+	}
+
+	// 10b. kuda_k8s_emit (pure deny-all, networked CellPool, and KD4306 fail-closed /unsafe).
+	const pureK8sSrc = `pkg pure_svc
+pub fn answer() -> i32 {
+    return 42;
+}
+`
+	tr, k8sPure1 := decodeToolJSON(t, callRPC(t, plain, 245, "tools/call", map[string]any{
+		"name":      "kuda_k8s_emit",
+		"arguments": map[string]any{"source": pureK8sSrc, "name": "pure-svc"},
+	}))
+	if tr.IsError {
+		t.Fatalf("kuda_k8s_emit pure failed: %+v", k8sPure1)
+	}
+	tr, k8sPure2 := decodeToolJSON(t, callRPC(t, plain, 246, "tools/call", map[string]any{
+		"name":      "kuda_k8s_emit",
+		"arguments": map[string]any{"source": pureK8sSrc, "name": "pure-svc"},
+	}))
+	if tr.IsError || k8sPure1["sha256"] != k8sPure2["sha256"] || k8sPure1["sha256"] == "" {
+		t.Fatalf("expected deterministic sha256 from kuda_k8s_emit, got %v vs %v", k8sPure1["sha256"], k8sPure2["sha256"])
+	}
+	purePol, _ := k8sPure1["policy_summary"].(map[string]any)
+	pureYAML, _ := k8sPure1["yaml"].(string)
+	if purePol["read_only_root_fs"] != true || purePol["deny_all_net"] != true || !strings.Contains(pureYAML, "readOnlyRootFilesystem: true") || !strings.Contains(pureYAML, "NetworkPolicy") {
+		t.Fatalf("expected read-only deny-all policy for pure_svc, got pol=%+v yaml=%s", purePol, pureYAML)
+	}
+
+	const netCellSrc = `pkg api_cell
+@budget(arena = 64MiB, threads = 2)
+pub fn serve() -> i32 uses /net/tcp:rw {
+    return 0;
+}
+`
+	tr, k8sCell := decodeToolJSON(t, callRPC(t, plain, 247, "tools/call", map[string]any{
+		"name": "kuda_k8s_emit",
+		"arguments": map[string]any{
+			"source":         netCellSrc,
+			"name":           "api-cell",
+			"namespace":      "prod",
+			"runtime_class":  "cells",
+			"emit_cell_pool": true,
+			"expose_port":    8080,
+			"replicas":       2,
+		},
+	}))
+	cellYAML, _ := k8sCell["yaml"].(string)
+	cellPol, _ := k8sCell["policy_summary"].(map[string]any)
+	if tr.IsError || cellPol["deny_all_net"] != false || !strings.Contains(cellYAML, "kind: CellPool") || !strings.Contains(cellYAML, "runtimeClassName: cells") || !strings.Contains(cellYAML, "port: 8080") {
+		t.Fatalf("unexpected CellPool manifest: err=%v pol=%+v yaml=%s", tr.IsError, cellPol, cellYAML)
+	}
+
+	const unsafeK8sSrc = `pkg unsafe_svc
+pub fn peek(p: *i64) -> i64 uses /unsafe/raw:ro {
+    return *p;
+}
+`
+	unsafeResp := callRPC(t, plain, 248, "tools/call", map[string]any{
+		"name":      "kuda_k8s_emit",
+		"arguments": map[string]any{"source": unsafeK8sSrc},
+	})
+	ub, _ := json.Marshal(unsafeResp.Result)
+	var unsafeTR ToolCallResult
+	_ = json.Unmarshal(ub, &unsafeTR)
+	if !unsafeTR.IsError || len(unsafeTR.Content) == 0 || !strings.Contains(unsafeTR.Content[0].Text, "KD4306") {
+		t.Fatalf("expected KD4306 fail-closed on /unsafe/raw without allow_unsafe, got %+v", unsafeTR)
+	}
+	tr, unsafeOK := decodeToolJSON(t, callRPC(t, plain, 249, "tools/call", map[string]any{
+		"name":      "kuda_k8s_emit",
+		"arguments": map[string]any{"source": unsafeK8sSrc, "allow_unsafe": true},
+	}))
+	if tr.IsError || unsafeOK["sha256"] == "" {
+		t.Fatalf("expected allow_unsafe=true to succeed, got %+v (err=%v)", unsafeOK, tr.IsError)
 	}
 
 	// 11. Concurrent -race stress test.

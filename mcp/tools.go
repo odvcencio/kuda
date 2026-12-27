@@ -131,6 +131,11 @@ func (s *Server) registerTools() {
 		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"verify":{"type":"boolean","description":"Set verified=true only when 0 errors and 0 warnings remain"}}}`,
 		s.toolFix,
 	)
+	s.addTool("kuda_k8s_emit",
+		"Derive deterministic least-privilege Kubernetes or CellPool YAML manifests from Kuda (.kd) source, its IR receipt, and an optional kuda.lock envelope (fails closed with KD4306 on /unsafe/* unless allow_unsafe is true).",
+		`{"type":"object","required":["source"],"properties":{"source":{"type":"string","description":"Kuda (.kd) source code"},"filename":{"type":"string","description":"Virtual filename for diagnostics (default main.kd)"},"name":{"type":"string","description":"Optional Kubernetes resource base name"},"namespace":{"type":"string","description":"Optional Kubernetes namespace (default default)"},"image":{"type":"string","description":"Optional container image reference"},"runtime_class":{"type":"string","description":"Optional Kubernetes runtimeClassName (e.g. cells)"},"replicas":{"type":"integer","minimum":1,"description":"Desired replica count (default 1)"},"emit_cell_pool":{"type":"boolean","description":"Emit a CellPool CRD instead of a Deployment"},"expose_port":{"type":"integer","minimum":1,"maximum":65535,"description":"Optional TCP Service port to expose"},"allow_unsafe":{"type":"boolean","description":"Allow /unsafe/* capabilities (otherwise fails closed with KD4306)"},"lock_toml":{"type":"string","description":"Optional kuda.lock TOML content for supply-chain provenance"}}}`,
+		s.toolK8sEmit,
+	)
 	s.addTool("kuda_port_legacy",
 		"Port COBOL or Fortran source to Kuda (.kd) + zero-alloc C23 with optional differential oracle verification and Lean 4 .port-receipt.json.",
 		`{"type":"object","required":["language"],"properties":{"language":{"type":"string","enum":["cobol","fortran"]},"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"verify":{"type":"boolean"},"num_cases":{"type":"integer"}}}`,

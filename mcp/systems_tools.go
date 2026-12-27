@@ -10,6 +10,8 @@ import (
 
 	"github.com/odvcencio/kuda/emit/abi"
 	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/ir"
+	"github.com/odvcencio/kuda/k8s"
 	"github.com/odvcencio/kuda/lint"
 	"github.com/odvcencio/kuda/pkg"
 	"github.com/odvcencio/kuda/verify"
@@ -299,6 +301,61 @@ func (s *Server) toolFix(raw json.RawMessage) ToolCallResult {
 		"warning_count": warnCount,
 		"verified":      verified,
 		"fixes":         fixes,
+	}, false)
+}
+
+func (s *Server) toolK8sEmit(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Source       string `json:"source"`
+		Filename     string `json:"filename"`
+		Name         string `json:"name"`
+		Namespace    string `json:"namespace"`
+		Image        string `json:"image"`
+		RuntimeClass string `json:"runtime_class"`
+		Replicas     int    `json:"replicas"`
+		EmitCellPool bool   `json:"emit_cell_pool"`
+		ExposePort   int    `json:"expose_port"`
+		AllowUnsafe  bool   `json:"allow_unsafe"`
+		LockTOML     string `json:"lock_toml"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return errorToolResult("invalid arguments: " + err.Error())
+	}
+	if strings.TrimSpace(in.Source) == "" {
+		return errorToolResult("source is required")
+	}
+	filename := defaultStr(in.Filename, "main.kd")
+	src := []byte(in.Source)
+	mod, diags, err := frontend.Compile(filename, src)
+	if err != nil {
+		return errorToolResult("compile failed:\n" + frontend.RenderDiagnostics(src, diags))
+	}
+	rec := ir.BuildReceipt(mod, "c23")
+	var lock *pkg.Lockfile
+	if strings.TrimSpace(in.LockTOML) != "" {
+		lock, err = pkg.ParseLockfile([]byte(in.LockTOML))
+		if err != nil {
+			return errorToolResult("parse lock_toml: " + err.Error())
+		}
+	}
+	bundle, err := k8s.EmitFromModule(mod, rec, lock, k8s.Options{
+		Name:         in.Name,
+		Namespace:    in.Namespace,
+		Image:        in.Image,
+		RuntimeClass: in.RuntimeClass,
+		Replicas:     in.Replicas,
+		EmitCellPool: in.EmitCellPool,
+		ExposePort:   in.ExposePort,
+		AllowUnsafe:  in.AllowUnsafe,
+	})
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	return jsonTextResult(map[string]any{
+		"sha256":         bundle.SHA256,
+		"resources":      bundle.Resources,
+		"policy_summary": bundle.PolicySummary,
+		"yaml":           string(bundle.YAML),
 	}, false)
 }
 
