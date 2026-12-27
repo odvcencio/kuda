@@ -255,6 +255,54 @@ In C23 and generated Go packages, `par for i in lo..hi` splits the range into co
 
 The default limit is four workers. Set `@budget(threads = M)` on the function to change it. The emitters cap each pool at 64 workers and the number of iterations. C23 uses zero-alloc M:N work-stealing cooperative fibers by default (`--runtime=pthread` for explicit 1:1 OS pthread opt-in). Cooperative fibers also respect `MaxFibers`. C23 runs a single chunk or a failed launch inline. Go uses goroutines and a wait group. Loops with nonlocal exits run sequentially. MIRI always visits iterations in ascending order.
 
+#### CUDA kernels from `par for`
+
+Save this as `axpy.kd` and run `kuda build --target=ptx --march=sm_80 -o axpy.ptx axpy.kd`.
+The compiler emits PTX and a `.kdreceipt.json` file in pure Go. To check the
+module with the NVIDIA toolkit, run `ptxas -arch=sm_80 axpy.ptx -o axpy.cubin`.
+
+```kuda
+pkg ops
+
+@export("axpy")
+func axpy(x: []f32, y: []mut f32, scale: f32) {
+    par for i in 0..y.len {
+        y[i] = x[i] * scale + y[i]
+    }
+}
+```
+
+Load `axpy.ptx` with the CUDA driver and look up `axpy`. Pass the device
+addresses of `x` and `y`, the `f32` scale, then a `u32` element count `n`.
+For `n > 0`, use a one-dimensional grid of `ceil(n / 256)` blocks of 256 threads.
+Skip an empty launch. Other block widths work too. The driver copies argument
+values from the pointers in the launch parameter array.
+
+The same source can produce a CPU reference with
+`kuda build --target=gopkg --purego -o ops axpy.kd`. Use `@target(ptx)` to
+restrict an export to PTX. The default CUDA target is `sm_80`. Choose `sm_75`
+for Turing or set `--march` to another supported CUDA architecture.
+
+The PTX target accepts pure, void `@export` functions with one parallel
+loop from zero to a slice length. Each thread owns one index. It can read or
+write that index on any slice, use local `f32` variables, compare them in
+`if` statements, and evaluate `+`, `-`, `*`, `/`, `math.sqrt` and `math.abs`.
+Floating-point operations use separate round-to-nearest instructions.
+The compiler rejects other indices, calls, unsupported attributes and
+nonlocal control flow. PTX builds cannot use `--attest`, `--profile` or `--emit-abi`.
+
+The caller must satisfy the launch contract for every entry.
+
+1. Pass each parameter in declaration order. A slice is one 64-bit device
+   address. A scalar is one `f32`. Append the common `u32` slice length once.
+2. Give every slice the same number of elements. Each element is an `f32`
+   or a flat `@repr(c)` record of `f32` fields in declaration order. A record
+   counts as one element. Use the receipt to check field offsets.
+3. Provide four-byte-aligned, live device buffers. A writable slice must
+   be disjoint from every other argument. Keep the buffers alive through
+   stream completion. The generated kernel checks the index against `n`.
+   It cannot check allocation sizes or aliasing through the driver ABI.
+
 ### 5.3 Deep Core Primitives (`frontend/`, `emit/c23/`, `emit/wasm32/`, `verify/`)
 
 All six core language ergonomics lower cleanly onto existing `ir/` nodes with zero new grammar conflicts:

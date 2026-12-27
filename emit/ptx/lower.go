@@ -1,0 +1,208 @@
+package ptx
+
+import (
+	"fmt"
+	"maps"
+	"math"
+
+	"github.com/odvcencio/kuda/ir"
+)
+
+func (k *kernel) line(format string, args ...any) {
+	fmt.Fprintf(&k.body, "    "+format+"\n", args...)
+}
+
+func (k *kernel) temp() string {
+	reg := fmt.Sprintf("%%f%d", k.floats)
+	k.floats++
+	return reg
+}
+
+// address accepts only parameter[i] and parameter[i].field. With the
+// common-length ABI, the entry guard proves every access in the loop.
+func (k *kernel) address(base, index ir.Expr, field string, write bool) (string, error) {
+	p, ok := base.(*ir.LocalGet)
+	i, isIndex := index.(*ir.LocalGet)
+	if !ok || !isIndex || i.LocalID != k.index {
+		return "", fmt.Errorf("every slice access must use the loop index directly")
+	}
+	b, ok := k.slices[p.LocalID]
+	if !ok || write && !b.writable {
+		return "", fmt.Errorf("invalid slice access to %s", k.fn.LocalByID(p.LocalID).Name)
+	}
+	if b.record == nil && field == "" {
+		return fmt.Sprintf("[%%base%d]", p.LocalID), nil
+	}
+	if b.record != nil {
+		for _, f := range b.record.Fields {
+			if f.Name == field {
+				return fmt.Sprintf("[%%base%d+%d]", p.LocalID, f.Offset), nil
+			}
+		}
+	}
+	return "", fmt.Errorf("expected a named f32 field of an indexed record")
+}
+
+func (k *kernel) access(x *ir.IndexGet, field string) (string, error) {
+	addr, err := k.address(x.Base, x.Index, field, false)
+	if err != nil {
+		return "", err
+	}
+	dst := k.temp()
+	k.line("ld.global.f32 %s, %s;", dst, addr)
+	return dst, nil
+}
+
+func (k *kernel) value(expr ir.Expr) (string, error) {
+	if expr == nil || expr.Type().Kind != ir.TypeF32 {
+		return "", fmt.Errorf("expected f32 expression, got %T", expr)
+	}
+	switch x := expr.(type) {
+	case *ir.LocalGet:
+		if v, ok := k.values[x.LocalID]; ok {
+			return v, nil
+		}
+		return "", fmt.Errorf("uninitialized local %s", k.fn.LocalByID(x.LocalID).Name)
+	case *ir.ConstFloat:
+		return fmt.Sprintf("0f%08X", math.Float32bits(float32(x.Val))), nil
+	case *ir.IndexGet:
+		return k.access(x, "")
+	case *ir.FieldGet:
+		if rec, ok := x.Base.(*ir.IndexGet); ok {
+			return k.access(rec, x.Field)
+		}
+	case *ir.Unary:
+		if x.Op == "-" {
+			return k.unary("neg", x.Operand)
+		}
+	case *ir.MathUnary:
+		switch x.Op {
+		case "f32_sqrt":
+			return k.unary("sqrt.rn", x.Arg)
+		case "f32_abs":
+			return k.unary("abs", x.Arg)
+		}
+	case *ir.Binary:
+		op := map[string]string{"+": "add", "-": "sub", "*": "mul", "/": "div"}[x.Op]
+		if op == "" {
+			return "", fmt.Errorf("unsupported f32 operator %q", x.Op)
+		}
+		a, err := k.value(x.Left)
+		if err != nil {
+			return "", err
+		}
+		b, err := k.value(x.Right)
+		if err != nil {
+			return "", err
+		}
+		dst := k.temp()
+		// Explicit rounding prevents the assembler contracting mul and add.
+		k.line("%s.rn.f32 %s, %s, %s;", op, dst, a, b)
+		return dst, nil
+	}
+	return "", fmt.Errorf("unsupported f32 expression %T", expr)
+}
+
+func (k *kernel) unary(op string, arg ir.Expr) (string, error) {
+	src, err := k.value(arg)
+	if err != nil {
+		return "", err
+	}
+	dst := k.temp()
+	k.line("%s.f32 %s, %s;", op, dst, src)
+	return dst, nil
+}
+
+func (k *kernel) store(base, index ir.Expr, field string, val ir.Expr) error {
+	addr, err := k.address(base, index, field, true)
+	if err != nil {
+		return err
+	}
+	src, err := k.value(val)
+	if err != nil {
+		return err
+	}
+	k.line("st.global.f32 %s, %s;", addr, src)
+	return nil
+}
+
+func (k *kernel) stmts(body []ir.Stmt) error {
+	for _, stmt := range body {
+		switch s := stmt.(type) {
+		case *ir.LocalSet:
+			local := k.fn.LocalByID(s.LocalID)
+			if s.LocalID < len(k.fn.Params) || s.LocalID == k.index || local.Type.Kind != ir.TypeF32 {
+				return fmt.Errorf("expected a private f32 local, got %s", local.Name)
+			}
+			src, err := k.value(s.Val)
+			if err != nil {
+				return err
+			}
+			dst := k.values[s.LocalID]
+			if dst == "" {
+				dst = k.temp()
+				k.values[s.LocalID] = dst
+			}
+			k.line("mov.f32 %s, %s;", dst, src)
+		case *ir.IndexSet:
+			if err := k.store(s.Base, s.Index, "", s.Val); err != nil {
+				return err
+			}
+		case *ir.FieldSet:
+			rec, ok := s.Base.(*ir.IndexGet)
+			if !ok {
+				return fmt.Errorf("field assignment requires an indexed record")
+			}
+			if err := k.store(rec.Base, rec.Index, s.Field, s.Val); err != nil {
+				return err
+			}
+		case *ir.If:
+			if err := k.branch(s); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("unsupported loop statement %T", stmt)
+		}
+	}
+	return nil
+}
+
+func (k *kernel) branch(s *ir.If) error {
+	cmp, ok := s.Cond.(*ir.Binary)
+	if !ok {
+		return fmt.Errorf("expected f32 comparison in if")
+	}
+	// Only != is true when either operand is NaN.
+	op := map[string]string{"<": "lt", "<=": "le", ">": "gt", ">=": "ge", "==": "eq", "!=": "neu"}[cmp.Op]
+	if op == "" {
+		return fmt.Errorf("unsupported comparison %q", cmp.Op)
+	}
+	a, err := k.value(cmp.Left)
+	if err != nil {
+		return err
+	}
+	b, err := k.value(cmp.Right)
+	if err != nil {
+		return err
+	}
+	n := k.labels
+	k.labels++
+	k.line("setp.%s.f32 %%p, %s, %s;", op, a, b)
+	k.line("@!%%p bra kd_else%d;", n)
+	// Assignments to outer locals update the same registers in either
+	// branch. Branch-local declarations are private to that branch.
+	outer := k.values
+	k.values = maps.Clone(outer)
+	if err := k.stmts(s.Then); err != nil {
+		return err
+	}
+	k.line("bra kd_join%d;", n)
+	k.line("kd_else%d:", n)
+	k.values = maps.Clone(outer)
+	if err := k.stmts(s.Else); err != nil {
+		return err
+	}
+	k.line("kd_join%d:", n)
+	k.values = outer
+	return nil
+}
