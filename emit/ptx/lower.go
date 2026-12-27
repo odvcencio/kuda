@@ -18,25 +18,37 @@ func (k *kernel) temp() string {
 	return reg
 }
 
-// address accepts only parameter[i] and parameter[i].field. With the
-// common-length ABI, the entry guard proves every access in the loop.
+// Ordinary accesses must use the loop index. Row maps may also read
+// the first value of an immutable slice dedicated to a broadcast.
 func (k *kernel) address(base, index ir.Expr, field string, write bool) (string, error) {
 	p, ok := base.(*ir.LocalGet)
-	i, isIndex := index.(*ir.LocalGet)
-	if !ok || !isIndex || i.LocalID != k.index {
+	if !ok || k.index < 0 {
 		return "", fmt.Errorf("every slice access must use the loop index directly")
 	}
 	b, ok := k.slices[p.LocalID]
 	if !ok || write && !b.writable {
 		return "", fmt.Errorf("invalid slice access to %s", k.fn.LocalByID(p.LocalID).Name)
 	}
+	reg := "base"
+	if i, isIndex := index.(*ir.LocalGet); isIndex && i.LocalID == k.index {
+		b.indexed = true
+	} else if _, block := k.grouped.(*blockMap); block && k.rowVariants && !b.writable && isBroadcastIndex(index) {
+		b.broadcast = true
+		reg = "arg"
+	} else {
+		return "", fmt.Errorf("every slice access must use the loop index directly")
+	}
+	if b.indexed && b.broadcast {
+		return "", fmt.Errorf("a broadcast slice cannot also be indexed per element")
+	}
+	k.slices[p.LocalID] = b
 	if b.record == nil && field == "" {
-		return fmt.Sprintf("[%%base%d]", p.LocalID), nil
+		return fmt.Sprintf("[%%%s%d]", reg, p.LocalID), nil
 	}
 	if b.record != nil {
 		for _, f := range b.record.Fields {
 			if f.Name == field {
-				return fmt.Sprintf("[%%base%d+%d]", p.LocalID, f.Offset), nil
+				return fmt.Sprintf("[%%%s%d+%d]", reg, p.LocalID, f.Offset), nil
 			}
 		}
 	}

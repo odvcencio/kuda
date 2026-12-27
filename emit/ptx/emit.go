@@ -23,6 +23,20 @@ func Emit(mod *ir.Module, target string) (string, error) {
 // when groups is positive. Its one by-value argument contains groups
 // records with naturally aligned arguments and an eight-byte stride alignment.
 func EmitWithGroups(mod *ir.Module, target string, groups int) (string, error) {
+	return EmitWithOptions(mod, target, Options{Groups: groups})
+}
+
+// Options selects additional PTX launch layouts. The zero value emits
+// only the ordinary entry point for each exported kernel.
+type Options struct {
+	Groups int  // number of descriptors for _grouped entries, or zero
+	Rows   bool // also emit _rows entries for block reductions with a map
+}
+
+// EmitWithOptions preserves the ordinary entry points and checks all
+// generated names and parameter sizes before returning any code.
+func EmitWithOptions(mod *ir.Module, target string, opt Options) (string, error) {
+	groups := opt.Groups
 	if groups < 0 || groups > 32 {
 		return "", fmt.Errorf("ptx: --ptx-groups must be between 0 and 32")
 	}
@@ -42,21 +56,39 @@ func EmitWithGroups(mod *ir.Module, target string, groups int) (string, error) {
 			return "", fmt.Errorf("ptx: invalid or duplicate entry name %q", name)
 		}
 		seen[name] = true
-		k := &kernel{fn: fn, slices: map[int]buffer{}, values: map[int]string{}}
+		k := &kernel{fn: fn, rowVariants: opt.Rows, slices: map[int]buffer{}, values: map[int]string{}}
 		if err := k.emit(mod, &out); err != nil {
 			return "", fmt.Errorf("ptx: %s: %w", name, err)
 		}
+
+		extra := func(suffix string, plan groupedKernel, count int) error {
+			entry := name + suffix
+			if seen[entry] {
+				return fmt.Errorf("ptx: duplicate entry name %q", entry)
+			}
+			seen[entry] = true
+			if plan.stride() > 4096/max(1, count) {
+				return fmt.Errorf("ptx: %s parameters exceed 4096 bytes", entry)
+			}
+			fmt.Fprintf(&out, "\n.visible .entry %s(\n", entry)
+			plan.writeKernel(k, &out, count)
+			return nil
+		}
 		if groups > 0 {
-			grouped := name + "_grouped"
-			if seen[grouped] {
-				return "", fmt.Errorf("ptx: duplicate entry name %q", grouped)
+			if err := extra("_grouped", k.grouped, groups); err != nil {
+				return "", err
 			}
-			seen[grouped] = true
-			if k.grouped.stride() > 4096/groups {
-				return "", fmt.Errorf("ptx: %s grouped parameters exceed 4096 bytes", name)
+		}
+		if block, ok := k.grouped.(*blockMap); opt.Rows && ok {
+			rows := block.withRows()
+			if err := extra("_rows", rows, 0); err != nil {
+				return "", err
 			}
-			fmt.Fprintf(&out, "\n.visible .entry %s(\n", grouped)
-			k.grouped.writeKernel(k, &out, groups)
+			if groups > 0 {
+				if err := extra("_rows_grouped", rows, groups); err != nil {
+					return "", err
+				}
+			}
 		}
 	}
 	if len(seen) == 0 {
@@ -66,10 +98,11 @@ func EmitWithGroups(mod *ir.Module, target string, groups int) (string, error) {
 }
 
 type buffer struct {
-	stride   uint32
-	record   *ir.StructDef
-	writable bool
-	word     bool
+	broadcast, indexed bool
+	stride             uint32
+	record             *ir.StructDef
+	writable           bool
+	word               bool
 }
 
 func layout(mod *ir.Module, t ir.Type) (buffer, error) {
@@ -97,6 +130,7 @@ type groupedKernel interface {
 }
 
 type kernel struct {
+	rowVariants    bool
 	grouped        groupedKernel
 	fn             *ir.Func
 	index          int

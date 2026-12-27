@@ -471,6 +471,33 @@ All lanes participate, even for slices shorter than a warp.
    grouped row reductions. Different jobs can have different lengths.
    A zero-length job writes nothing.
 
+#### Repeating a block reduction over rows
+
+Use `--ptx-rows` to apply the same function to independent rows of a
+matrix. For example, `kuda build --target=ptx --ptx-rows --ptx-groups=3 -o norm.ptx norm.kd`
+keeps both entries above and adds `normalize_rows` and
+`normalize_rows_grouped`. Only the reduction followed by a map has
+these extra entries.
+
+1. Pass the declared arguments, then two `u32` counts for rows and
+   elements per row. Launch `grid = (rows, 1, 1)` with 256 threads per
+   block. Each block sees a single contiguous row of every slice.
+   Provide `rows * elementsPerRow` elements per slice, with byte sizes
+   and offsets that fit the allocation and a 64-bit device address.
+2. For `normalize_rows_grouped` use one array of three descriptors.
+   Each holds `x`, `width`, `y`, `eps`, rows and elements per row at byte
+   offsets 0, 8, 16, 24, 28 and 32. The stride is 40 bytes. Use
+   `grid = (maxRows, numberOfJobs, 1)`. Jobs may have different widths
+   and row counts. Empty jobs and excess blocks do no work.
+3. Scalars are shared across rows of one job. To give each row its own
+   value, pass an immutable slice and read `bias[0]` or a record field
+   such as `controls[0].scale` inside either loop. With `--ptx-rows`
+   this uses one element per row. For the original single-row entries,
+   supply one element per nonempty job. A slice read this way cannot
+   define the loop length or also use the loop index. Mutable slices
+   always use the loop index. Keep writable storage disjoint across all
+   parameters, rows and jobs.
+
 ### 5.3 Deep Core Primitives (`frontend/`, `emit/c23/`, `emit/wasm32/`, `verify/`)
 
 All six core language ergonomics lower cleanly onto existing `ir/` nodes with zero new grammar conflicts:
