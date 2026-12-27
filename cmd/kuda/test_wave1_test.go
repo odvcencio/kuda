@@ -48,7 +48,7 @@ name = "demo"
 version = "0.1.0"
 edition = "2026"
 [targets]
-enabled = ["c23"]
+enabled = ["bin"]
 `,
 		"main.kd": "pkg demo\nfunc main() -> i32 { return 0 }\n",
 		"math.kd": "pkg demo\nstruct Result { value: i64 }\nfunc Add(a: i64, b: i64) -> i64 { return a + b }\n",
@@ -140,7 +140,7 @@ func TestWave1ProductionELF(t *testing.T) {
 		build := func(dir string) []byte {
 			t.Helper()
 			out := filepath.Join(t.TempDir(), "release")
-			if code := run([]string{"build", "--target=c23", "--no-cache", "-o", out, filepath.Join(dir, entry)}); code != 0 {
+			if code := run([]string{"build", "--target=bin", "--no-cache", "-o", out, filepath.Join(dir, entry)}); code != 0 {
 				t.Fatalf("build %s exited %d", entry, code)
 			}
 			data, err := os.ReadFile(out)

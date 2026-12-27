@@ -46,7 +46,7 @@ func (s *Server) toolBenchmark(raw json.RawMessage) ToolCallResult {
 	if len(cases) != 1 {
 		return errorToolResult(fmt.Sprintf("expected one benchmark, found %d", len(cases)))
 	}
-	report, err := measure.Run(context.Background(), m, cases, measure.Options{Target: "c23", Count: 3, Duration: 100 * time.Millisecond, Timeout: 15 * time.Second, Profile: in.Profile})
+	report, err := measure.Run(context.Background(), m, cases, measure.Options{Target: "bin", Count: 3, Duration: 100 * time.Millisecond, Timeout: 15 * time.Second, Profile: in.Profile})
 	if err != nil {
 		return errorToolResult(err.Error())
 	}

@@ -39,7 +39,7 @@ struct GsxmHeader {
     flags:        u32le,
 }
 
-@target(gopkg, c23)
+@target(gopkg, bin)
 @assert_fact(allocates == none)
 @assert_fact(vectorized == true)
 fn dot_f32(a: []f32, b: []f32, n: usize) -> f32 {

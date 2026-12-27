@@ -210,7 +210,7 @@ func SHA256Hex(b []byte) string {
 // DefaultTargetRuntime returns the canonical runtime description for a Kuda target.
 func DefaultTargetRuntime(target string) string {
 	switch strings.ToLower(strings.TrimSpace(target)) {
-	case "c23", "c23-ftlc", "elf", "native", "cell":
+	case "bin", "bin-ftlc", "elf", "native", "cell":
 		return "zero-dep static C23"
 	case "gopkg", "go":
 		return "CGO_ENABLED=0 GoPkg"

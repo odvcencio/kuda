@@ -88,7 +88,7 @@ func emitAttestationFilesWithMeta(artifactPath string, artifactBytes []byte, tar
 			ev.WireContracts = len(receipt.WireLayouts)
 		}
 	}
-	if (target == "c23" || target == "gopkg") && (meta.Toolchain == "" || meta.Toolchain == "ftlc") {
+	if (target == "bin" || target == "gopkg") && (meta.Toolchain == "" || meta.Toolchain == "ftlc") {
 		if ftlcPath, ferr := c23.FindFTLC(); ferr == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			ev.FTLCVersion = runOneLine(ctx, ftlcPath, "--version")
@@ -299,7 +299,7 @@ func cmdVerifyReceipt(args []string) (int, error) {
 	var audit *attest.ArtifactAudit
 	var aerr error
 	switch target {
-	case "auto", "elf", "c23", "macho", "macho64", "pe", "pe32+":
+	case "auto", "elf", "bin", "macho", "macho64", "pe", "pe32+":
 		audit, aerr = attest.AuditBinaryAuto(artBytes)
 		if aerr == nil && audit != nil && target == "auto" {
 			rep.Target = audit.Kind

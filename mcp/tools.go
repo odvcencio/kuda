@@ -52,7 +52,7 @@ func (s *Server) registerTools() {
 	)
 	s.addTool("kuda_build",
 		"Compile a .kd file or kuda.toml project to c23, gopkg, wasm32, or js with byte sizes, SHA-256 digests, and .kdreceipt.json summary.",
-		`{"type":"object","required":["target"],"properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"target":{"type":"string","enum":["c23","gopkg","wasm32","js"]},"out_dir":{"type":"string","description":"Output directory (uses temporary dir if omitted)"},"minify":{"type":"boolean"},"wasm_bridge":{"type":"boolean"},"nav_loader":{"type":"boolean"}}}`,
+		`{"type":"object","required":["target"],"properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"target":{"type":"string","enum":["bin","gopkg","wasm32","js"]},"out_dir":{"type":"string","description":"Output directory (uses temporary dir if omitted)"},"minify":{"type":"boolean"},"wasm_bridge":{"type":"boolean"},"nav_loader":{"type":"boolean"}}}`,
 		s.toolBuild,
 	)
 	s.addTool("kuda_test",
@@ -415,7 +415,7 @@ func (s *Server) toolBuild(raw json.RawMessage) ToolCallResult {
 			"compile_ms":       float64(time.Since(t0).Microseconds()) / 1000.0,
 		}, false)
 
-	case "c23":
+	case "bin":
 		mod, _, src, err := s.compileInputModule(in.Path, in.Source, in.Filename, ir.TargetC23)
 		if err != nil {
 			return errorToolResult(err.Error())
@@ -430,7 +430,7 @@ func (s *Server) toolBuild(raw json.RawMessage) ToolCallResult {
 		}
 		paths := []string{cPath}
 		resp := map[string]any{
-			"target":         "c23",
+			"target":         "bin",
 			"artifact_paths": paths,
 			"c_source_bytes": len(cRes.Source),
 			"c_sha256":       cRes.SourceSHA256,
@@ -469,7 +469,7 @@ func (s *Server) toolBuild(raw json.RawMessage) ToolCallResult {
 		return jsonTextResult(resp, false)
 
 	default:
-		return errorToolResult(fmt.Sprintf("unsupported target %q (expected c23, gopkg, wasm32, or js)", in.Target))
+		return errorToolResult(fmt.Sprintf("unsupported target %q (expected bin, gopkg, wasm32, or js)", in.Target))
 	}
 }
 

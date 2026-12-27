@@ -24,7 +24,7 @@ func TestEmitPureServiceStrictLeastPrivilege(t *testing.T) {
 	rec := &ir.Receipt{
 		Version: ir.ReceiptVersion,
 		Module:  "pure_svc",
-		Target:  "c23",
+		Target:  "bin",
 	}
 	lock := &pkg.Lockfile{
 		Version:         pkg.LockfileVersion,

@@ -88,7 +88,7 @@ func tl_check_wrap_case(text: []u8, max_w: f64, want_n: usize, w0: []u8, w1: []u
     return 0u32
 }
 
-@target(c23)
+@target(bin)
 func VerifyTextlayout(
     ubuntu_b: []u8,
     dejavu_b: []u8,

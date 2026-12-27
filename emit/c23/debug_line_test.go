@@ -98,7 +98,7 @@ func TestDebugLineDWARF(t *testing.T) {
 	if opts.Debug || opts.EmitLineDirectives {
 		t.Fatal("Build mutated emission options")
 	}
-	if res.Receipt == nil || res.Receipt.Target != "c23-ftlc-O0" {
+	if res.Receipt == nil || res.Receipt.Target != "bin-ftlc-O0" {
 		t.Fatalf("expected -O0 debug receipt, got %+v", res.Receipt)
 	}
 	sections := run("readelf", "-S", bin)

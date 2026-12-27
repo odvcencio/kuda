@@ -123,7 +123,7 @@ func scaffoldProject(dir, rawName, tmpl string, force bool) error {
 	var mainSrc string
 	switch tmpl {
 	case "cli":
-		manifest.Targets = []string{"c23"}
+		manifest.Targets = []string{"bin"}
 		mainSrc = fmt.Sprintf(`// %s — Kuda CLI project
 pkg %s
 
@@ -145,7 +145,7 @@ func main() -> i32 {
 
 	case "cell":
 		manifest.Capabilities = []string{"/fs/workspace:ro", "/clock:ro"}
-		manifest.Targets = []string{"c23"}
+		manifest.Targets = []string{"bin"}
 		mainSrc = fmt.Sprintf(`// %s — zero-alloc Tier-1 cells sandbox project
 pkg %s
 
@@ -230,7 +230,7 @@ func main() -> i32 uses /fs/workspace:ro, /clock:ro {
 `, pkgName)
 
 	case "sci":
-		manifest.Targets = []string{"c23", "gopkg"}
+		manifest.Targets = []string{"bin", "gopkg"}
 		mainSrc = fmt.Sprintf(`// %s — zero-GC scientific computing project
 pkg %s
 
@@ -264,7 +264,7 @@ func main() -> i32 {
 
 	case "scene3d":
 		manifest.Capabilities = []string{"/gpu:rw"}
-		manifest.Targets = []string{"c23", "wasm32"}
+		manifest.Targets = []string{"bin", "wasm32"}
 		mainSrc = fmt.Sprintf(`// %s — standalone 3D GPU/SIMD scene project
 pkg %s
 
@@ -281,7 +281,7 @@ struct BVHNode {
     right_or_count: u32le,
 }
 
-@target(c23, wasm32)
+@target(bin, wasm32)
 @assert_fact(allocates == none)
 func FrustumExtent(scale: f32, bias: f32) -> u32 {
     let v: vec4f = simd.fma(simd.splat(scale), simd.splat(2.0f32), simd.splat(bias))

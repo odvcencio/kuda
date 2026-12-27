@@ -289,7 +289,7 @@ func packageInput(inFile string) string {
 
 func cmdBuild(args []string) error {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
-	targetStr := fs.String("target", "c23", "compilation target: c23, native, gopkg, wasm32, js, ptx")
+	targetStr := fs.String("target", "bin", "compilation target: bin, native, gopkg, wasm32, js, ptx")
 	outPath := fs.String("o", "", "output file or directory path")
 	receiptPath := fs.String("receipt", "", "optional .kdreceipt.json output path")
 	debug := debugFlag(fs)
@@ -302,7 +302,7 @@ func cmdBuild(args []string) error {
 	ptxRows := fs.Bool("ptx-rows", false, "also emit row-batched PTX entries for block reductions with a map")
 	ptxGroups := fs.Int("ptx-groups", 0, "also emit grouped PTX kernels for up to N jobs (1..32)")
 	march := fs.String("march", "", "target microarchitecture (e.g. native, haswell, sm_80)")
-	diffOpt := fs.Bool("diff-opt", false, "run ftlc --diff-opt (-O0 vs -O3) differential check for c23")
+	diffOpt := fs.Bool("diff-opt", false, "run ftlc --diff-opt (-O0 vs -O3) differential check for bin")
 	noCache := fs.Bool("no-cache", false, "disable .kuda/cache/ incremental build cache")
 	locked := fs.Bool("locked", false, "fail closed unless kuda.lock matches all sources, manifests, and stdlib (KD5010)")
 	mirOpt := fs.Bool("mir-opt", true, "run pure deterministic Typed MIR optimizer (ir.OptimizeModule) before emission (default: true)")
@@ -327,7 +327,7 @@ func cmdBuild(args []string) error {
 	emitAttest := fs.Bool("attest", false, "emit SLSA v1.0 provenance (.slsa.json) and CycloneDX 1.5 SBOM (.cdx.json)")
 	platformStr := fs.String("platform", "", "native cross-compile target(s): os/arch[,os/arch...] or all")
 	ccStr := fs.String("cc", "", "native compiler backend: auto, native, ftlc, zig, clang, gcc, or portable")
-	runtimeStr := fs.String("runtime", "fibers", "concurrency runtime for c23 target: pthread or fibers")
+	runtimeStr := fs.String("runtime", "fibers", "concurrency runtime for bin target: pthread or fibers")
 	simdStr := fs.String("simd", "auto", "SIMD codegen mode: auto, scalar, avx2, neon, simd128")
 	pos, _, err := parseInterspersedMulti(fs, args)
 	if err != nil {
@@ -339,9 +339,31 @@ func cmdBuild(args []string) error {
 	if err != nil {
 		return err
 	}
+	targetExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "target" {
+			targetExplicit = true
+		}
+	})
+	if !targetExplicit {
+		switch strings.ToLower(filepath.Ext(*outPath)) {
+		case ".wasm":
+			*targetStr = "wasm32"
+		case ".ptx":
+			*targetStr = "ptx"
+		case ".js":
+			*targetStr = "js"
+		default:
+			if len(pos) >= 1 && isKudaProject(packageInput(pos[0])) {
+				*targetStr = defaultProjectTarget(packageInput(pos[0])).String()
+			} else {
+				*targetStr = "bin"
+			}
+		}
+	}
 	target, ok := ir.ParseTarget(*targetStr)
 	if !ok {
-		return fmt.Errorf("unknown --target=%q (expected c23, native, gopkg, wasm32, js, or ptx)", *targetStr)
+		return fmt.Errorf("unknown --target=%q (expected bin, native, gopkg, wasm32, js, or ptx)", *targetStr)
 	}
 	if err := ir.ValidateSIMDFeature(target, *simdStr); err != nil {
 		return err
@@ -375,7 +397,7 @@ func cmdBuild(args []string) error {
 		target = ir.TargetNative
 	}
 	if useMultiPlatform && target != ir.TargetC23 && target != ir.TargetNative {
-		return fmt.Errorf("--platform/--cc only apply to c23 or native builds (got --target=%s)", target)
+		return fmt.Errorf("--platform/--cc only apply to bin or native builds (got --target=%s)", target)
 	}
 
 	if *browserRuntime {
@@ -828,13 +850,13 @@ func buildC23Module(mod *ir.Module, inFile string, src []byte, proj *pkg.Project
 		if rerr != nil {
 			return fmt.Errorf("read built binary for attestation: %w", rerr)
 		}
-		slsaPath, sbomPath, aerr := emitAttestationFiles(res.BinaryPath, binBytes, "c23", mod, res.Receipt, res.AllZeroAlloc, inFile, src, proj)
+		slsaPath, sbomPath, aerr := emitAttestationFiles(res.BinaryPath, binBytes, "bin", mod, res.Receipt, res.AllZeroAlloc, inFile, src, proj)
 		if aerr != nil {
 			return aerr
 		}
 		attestMsg = fmt.Sprintf(" slsa=%s sbom=%s", slsaPath, sbomPath)
 	}
-	fmt.Printf("built %s (target=c23 size=%d B compile=%.2f ms %s receipt=%s%s%s%s)\n",
+	fmt.Printf("built %s (target=bin size=%d B compile=%.2f ms %s receipt=%s%s%s%s)\n",
 		res.BinaryPath, res.BinarySize, float64(time.Since(t0).Microseconds())/1000.0, allocStatus, res.ReceiptPath, diffMsg, cacheMsg, attestMsg)
 	return nil
 }
@@ -1155,7 +1177,7 @@ func buildMultiPlatformModule(mod *ir.Module, inFile string, src []byte, proj *p
 			binPath     string
 			canonPlat   string
 			tcName      string
-			targetLabel = "c23"
+			targetLabel = "bin"
 			runtimeDesc string
 			sizeBytes   int64
 			shaHex      string
@@ -1203,7 +1225,7 @@ func buildMultiPlatformModule(mod *ir.Module, inFile string, src []byte, proj *p
 				zeroAlloc = res.ZeroAlloc
 				builtOS = res.Platform.OS
 				buildDur = res.Duration
-				receipt = ir.BuildReceipt(mod, "c23")
+				receipt = ir.BuildReceipt(mod, "bin")
 				if len(res.FactsJSON) > 0 {
 					if facts, _, _, perr := c23.ParseFTLCFactsDetailed(res.FactsJSON); perr == nil {
 						receipt.MergeFtlcFacts(facts)
@@ -1229,7 +1251,7 @@ func buildMultiPlatformModule(mod *ir.Module, inFile string, src []byte, proj *p
 			}
 			canonPlat = res.Target.String()
 			tcName = "portable-go"
-			targetLabel = "c23"
+			targetLabel = "bin"
 			runtimeDesc = "portable-go (CGO_ENABLED=0)"
 			sizeBytes = res.SizeBytes
 			shaHex = res.SHA256

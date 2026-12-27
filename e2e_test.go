@@ -166,8 +166,8 @@ func TestE2E_HelloCellBuildRunAndTier1CellSandbox(t *testing.T) {
 	binOut := filepath.Join(tmp, "hello_cell")
 	recOut := filepath.Join(tmp, "hello_cell.kdreceipt.json")
 
-	// 1. kuda build --target=c23 --diff-opt
-	buildStdout, _, buildDur := runLC(t, "build", "--target=c23", "--diff-opt", "-o", binOut, "--receipt", recOut, "examples/hello_cell.kd")
+	// 1. kuda build --target=bin --diff-opt
+	buildStdout, _, buildDur := runLC(t, "build", "--target=bin", "--diff-opt", "-o", binOut, "--receipt", recOut, "examples/hello_cell.kd")
 	if !strings.Contains(buildStdout, "allocates:null") || !strings.Contains(buildStdout, "diff_opt=true") {
 		t.Fatalf("unexpected build output: %s", buildStdout)
 	}
@@ -959,7 +959,7 @@ func TestE2E_Phase5DoctorNewWorkspaceDoc(t *testing.T) {
 	}
 	cliProj := filepath.Join(tmp, "proj_cli")
 	cliBin := filepath.Join(tmp, "proj_cli_bin")
-	buildOut, _, _ := runLC(t, "build", "--target=c23", "-o", cliBin, cliProj)
+	buildOut, _, _ := runLC(t, "build", "--target=bin", "-o", cliBin, cliProj)
 	if !strings.Contains(buildOut, "allocates:null") {
 		t.Fatalf("expected zero-alloc build for scaffolded cli project:\n%s", buildOut)
 	}
@@ -1149,7 +1149,7 @@ func TestE2E_BuildAttestAndVerifyReceipt(t *testing.T) {
 
 	tmp := t.TempDir()
 	binOut := filepath.Join(tmp, "hello_cell")
-	buildOut, _, _ := runLC(t, "build", "--target=c23", "--attest", "-o", binOut, "examples/hello_cell.kd")
+	buildOut, _, _ := runLC(t, "build", "--target=bin", "--attest", "-o", binOut, "examples/hello_cell.kd")
 	slsaPath := binOut + ".slsa.json"
 	sbomPath := binOut + ".cdx.json"
 	if !strings.Contains(buildOut, "slsa=") || !strings.Contains(buildOut, "sbom=") {

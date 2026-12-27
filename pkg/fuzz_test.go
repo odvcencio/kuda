@@ -17,7 +17,7 @@ edition = "2026"
 math = { path = "../math" }
 
 capabilities = ["/clock:ro", "/fs/data:rw"]
-targets = ["c23", "gopkg", "wasm32", "js"]
+targets = ["bin", "gopkg", "wasm32", "js"]
 `,
 		`[package]
 name = "bare"
@@ -28,7 +28,7 @@ name = "cap_section"
 [capabilities]
 paths = ["/net:rw", "/gpu:ctl"]
 [targets]
-enabled = ["c23"]
+enabled = ["bin"]
 `,
 		``,
 		`# comment only`,

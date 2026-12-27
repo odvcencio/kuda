@@ -107,7 +107,7 @@ make build                                                   # builds dist/kuda 
 ./dist/kuda arb compile policy.arb --out-dir dist/arb
 ./dist/kuda bootstrap                                        # Stage-1->2->3 self-hosting fixed-point verification
 ./dist/kuda port cobol --verify ledger.cob -o dist/ledger
-./dist/kuda build --target=c23 --attest -o dist/hello examples/hello_cell.kd
+./dist/kuda build --target=bin --attest -o dist/hello examples/hello_cell.kd
 ./dist/kuda verify-receipt dist/hello dist/hello.slsa.json --sbom dist/hello.cdx.json
 ./dist/kuda explain-error KD3001                             # or --all / --json
 ./dist/kuda lsp --root .                                     # LSP 3.17 server (editors/{vscode,neovim,zed})

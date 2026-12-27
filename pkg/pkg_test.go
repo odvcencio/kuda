@@ -32,7 +32,7 @@ allow = [
 ]
 
 [targets]
-enabled = ["c23", "wasm32", "gopkg"]
+enabled = ["bin", "wasm32", "gopkg"]
 `
 	m, err := ParseManifest([]byte(raw))
 	if err != nil {
@@ -112,7 +112,7 @@ mathlib = { path = "../mathlib" }
 allow = ["/clock:ro"]
 
 [targets]
-enabled = ["c23"]
+enabled = ["bin"]
 `)
 	helpersPath := filepath.Join(appDir, "helpers.kd")
 	writeFile(t, helpersPath, `pkg app

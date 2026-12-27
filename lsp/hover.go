@@ -77,7 +77,7 @@ var attrDocs = map[string]string{
 	"wire":         "`@wire(size = N, align = A)` — Exact wire-format struct layout with zero implicit padding and compile-time size verification.",
 	"derive":       "`@derive(Eq, Debug, Wire, Json)` — Synthesizes zero-alloc pure-MIR helper functions for structs and enums.",
 	"repr":         "`@repr(c | packed | u8..u64)` — Controls C ABI alignment, packed layout, or explicit enum discriminant width.",
-	"target":       "`@target(c23 | gopkg | wasm32 | js)` — Restricts declaration emission to the listed target backends.",
+	"target":       "`@target(bin | gopkg | wasm32 | js)` — Restricts declaration emission to the listed target backends.",
 	"grad":         "`@grad` — Compile-time MIR reverse-mode automatic differentiation generating a zero-alloc `<func>_grad` companion.",
 	"assert_fact":  "`@assert_fact(allocates == none)` — Enforces static `ftlc --facts` machine-code guarantees at build time.",
 	"island":       "`@island` — Marks a GoSX/WebGPU island component emitted for browser `wasm32` + micro-ES2022.",

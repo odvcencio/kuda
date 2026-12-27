@@ -140,7 +140,7 @@ edition = "2026"
 members = ["core", "cli"]
 
 [targets]
-enabled = ["c23", "wasm32"]
+enabled = ["bin", "wasm32"]
 
 [capabilities]
 allow = ["/fs:ro", "/clock:ro"]

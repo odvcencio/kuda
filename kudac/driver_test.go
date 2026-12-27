@@ -87,7 +87,7 @@ func TestDirectCompiler(t *testing.T) {
 	// files. An explicit override is validated and cannot silently fall back.
 	write("kuda.gtsv3raw", "not a grammar")
 	run(0, "pure-Kuda", "version")
-	run(0, "c23\nwasm32\ngopkg\nnative\n", "targets")
+	run(0, "bin\nwasm32\ngopkg\nnative\n", "targets")
 	run(0, `"ok":true`, "check", "--json", "answer.kd")
 	run(0, `"ok":true`, "lint", "--json", "answer.kd")
 	run(0, `"ok":true`, "verify", "--json", "answer.kd")
@@ -199,7 +199,7 @@ func main() ! { let _n = fs.create_executable("unsafe", "data".bytes())? }
 	if err != nil || !bytes.Equal(saved, got) {
 		t.Fatal("failed build changed a previous output")
 	}
-	run(0, "", "build", "--target=c23", "answer.kd", "selected.c")
+	run(0, "", "build", "--target=bin", "answer.kd", "selected.c")
 	if selected, err := os.ReadFile(filepath.Join(dir, "selected.c")); err != nil || !bytes.Equal(selected, got) {
 		t.Fatal("selecting c23 changed the default output")
 	}

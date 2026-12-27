@@ -88,7 +88,7 @@ func eq_digest(d: &Sha256Digest, want: [32]u8) -> bool {
     return true
 }
 
-@target(c23, wasm32)
+@target(bin, wasm32)
 func VerifyCrypto() -> u64 {
     // 1. NIST FIPS 180-4 SHA-256 vectors ("" / "abc" / 56-byte multi-block padding).
     var d0: Sha256Digest = Sha256Digest.{}

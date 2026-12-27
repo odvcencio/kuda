@@ -512,7 +512,7 @@ func buildInSealedCell(
 		return nil, fmt.Errorf("cellrun: parse sealed facts: %w", err)
 	}
 
-	rec := ir.BuildReceipt(mod, "c23-ftlc"+optLevel+"-sealed")
+	rec := ir.BuildReceipt(mod, "bin-ftlc"+optLevel+"-sealed")
 	rec.MergeFtlcFacts(reorderFactsForReceipt(parsed, emitted.FuncNames))
 
 	if opts.ReceiptPath != "" {

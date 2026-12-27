@@ -59,7 +59,7 @@ func cmdK8sEmit(args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	rec := ir.BuildReceipt(mod, "c23")
+	rec := ir.BuildReceipt(mod, "bin")
 
 	// Read kuda.lock when present beside the target project or file.
 	lockDir := inPath

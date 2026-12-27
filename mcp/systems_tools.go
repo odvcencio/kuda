@@ -330,7 +330,7 @@ func (s *Server) toolK8sEmit(raw json.RawMessage) ToolCallResult {
 	if err != nil {
 		return errorToolResult("compile failed:\n" + frontend.RenderDiagnostics(src, diags))
 	}
-	rec := ir.BuildReceipt(mod, "c23")
+	rec := ir.BuildReceipt(mod, "bin")
 	var lock *pkg.Lockfile
 	if strings.TrimSpace(in.LockTOML) != "" {
 		lock, err = pkg.ParseLockfile([]byte(in.LockTOML))

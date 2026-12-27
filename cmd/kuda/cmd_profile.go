@@ -175,7 +175,7 @@ func (f *measurementFlags) flags(fs *flag.FlagSet) {
 	fs.StringVar(&f.duration, "bench-time", "100ms", "duration per sample or exact iterations (e.g. 500x)")
 	fs.IntVar(&f.opt.Count, "count", 5, "independent benchmark rounds")
 	fs.DurationVar(&f.opt.Deadline, "deadline", 0, "fail if a latency observation exceeds this duration")
-	fs.StringVar(&f.opt.Target, "target", "c23", "compiled runner: c23, gopkg, wasm32")
+	fs.StringVar(&f.opt.Target, "target", "bin", "compiled runner: bin, gopkg, wasm32")
 	fs.StringVar(&f.compare, "compare", "", "baseline JSON report")
 	fs.Float64Var(&f.maxRegression, "max-regression", 5, "allowed median slowdown in percent")
 	fs.BoolVar(&f.opt.Cover, "cover", false, "gather native Kuda source coverage")

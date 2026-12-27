@@ -189,7 +189,7 @@ func TestReceiptMergeAndAssertFacts(t *testing.T) {
 			},
 		},
 	}
-	rec := BuildReceipt(mod, "c23-ftlc-O3")
+	rec := BuildReceipt(mod, "bin-ftlc-O3")
 	factsJSON := `[{"name":"cells_zygote_verify_cellbin","ir_before":173,"ir_after":113,"code_bytes":302,"frame_bytes":0,"spill_slots":0,"may_throw":null,"allocates":null,"syscall":null}]`
 	facts, err := ParseFtlcFacts([]byte(factsJSON))
 	if err != nil {
@@ -215,7 +215,7 @@ func TestReceiptMergeAndAssertFacts(t *testing.T) {
 		{Name: "alpha", Pub: true, Targets: TargetC23, Ret: TyI32},
 		{Name: "beta", Pub: true, Targets: TargetC23, Ret: TyI32},
 	}
-	rec2 := BuildReceipt(mod2, "c23-ftlc-O3")
+	rec2 := BuildReceipt(mod2, "bin-ftlc-O3")
 	rec2.MergeFtlcFacts([]FtlcFact{
 		{Name: "__ftl_start", CodeBytes: 16},
 		{Name: "__ftl_exit", CodeBytes: 24},

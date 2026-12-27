@@ -256,7 +256,7 @@ func compileCSource(ctx context.Context, cSource string, mod *ir.Module, funcNam
 		res.UserFuncCount = userCount
 
 		if mod != nil {
-			targetLabel := "c23-ftlc" + optLevel
+			targetLabel := "bin-ftlc" + optLevel
 			rec := ir.BuildReceipt(mod, targetLabel)
 			normalized := remapFactsToKudaNames(parsed, funcNames)
 			rec.MergeFtlcFacts(normalized)

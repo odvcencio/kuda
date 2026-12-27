@@ -26,7 +26,7 @@ const scriptCacheSchema = "kuda-script-cache-v2"
 
 func cmdRun(args []string) (int, error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	targetName := fs.String("target", "c23", "execution backend: c23 or native")
+	targetName := fs.String("target", "bin", "execution backend: bin or native")
 	var prof profileOutput
 	prof.flags(fs)
 	durable := fs.Bool("durable", false, "record effects for replay")
@@ -49,7 +49,7 @@ func cmdRun(args []string) (int, error) {
 	}
 	target, ok := ir.ParseTarget(*targetName)
 	if !ok || (target != ir.TargetC23 && target != ir.TargetNative) {
-		return 2, fmt.Errorf("run expects --target=c23 or --target=native")
+		return 2, fmt.Errorf("run expects --target=bin or --target=native")
 	}
 	effLogLevel, err := ir.EffectiveLogLevel(*logLevelStr, *debug)
 	if err != nil {

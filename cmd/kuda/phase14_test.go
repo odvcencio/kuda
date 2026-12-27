@@ -104,7 +104,7 @@ name = "lockproj"
 version = "0.1.0"
 
 [targets]
-enabled = ["c23"]
+enabled = ["bin"]
 `
 	if err := os.WriteFile(filepath.Join(projDir, "kuda.toml"), []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)

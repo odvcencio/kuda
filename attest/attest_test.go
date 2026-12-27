@@ -573,7 +573,7 @@ func TestSLSAProvenanceAndCycloneDXSBOM(t *testing.T) {
 	ev1 := attest.BuildEvidence{
 		ArtifactName:    "workspace_demo",
 		ArtifactBytes:   elfBytes,
-		Target:          "c23",
+		Target:          "bin",
 		CompilerVersion: "0.1.0",
 		ModuleName:      proj.Manifest.Package.Name,
 		ModuleVersion:   proj.Manifest.Package.Version,
@@ -691,7 +691,7 @@ func TestSLSAProvenanceAndCycloneDXSBOM(t *testing.T) {
 		target string
 		wantRT string
 	}{
-		{"c23", "zero-dep static C23"},
+		{"bin", "zero-dep static C23"},
 		{"gopkg", "CGO_ENABLED=0 GoPkg"},
 		{"wasm32", "freestanding wasm32"},
 		{"js", "strict ESM js"},

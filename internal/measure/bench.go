@@ -252,8 +252,8 @@ func Run(ctx context.Context, m *ir.Module, cases []Case, opt Options) (*Report,
 	if opt.Profile != "" && len(cases) != 1 {
 		return nil, fmt.Errorf("choose exactly one workload per profile")
 	}
-	if opt.Target != "c23" && (opt.Profile != "" || opt.Race || opt.Cover) {
-		return nil, fmt.Errorf("native instrumentation requires --target=c23")
+	if opt.Target != "bin" && (opt.Profile != "" || opt.Race || opt.Cover) {
+		return nil, fmt.Errorf("native instrumentation requires --target=bin")
 	}
 	if opt.Race && (!opt.Tests || opt.Profile != "" || opt.Cover) {
 		return nil, fmt.Errorf("run --race on tests separately from other instrumentation")
@@ -263,8 +263,8 @@ func Run(ctx context.Context, m *ir.Module, cases []Case, opt Options) (*Report,
 	}
 	rep := &Report{Version: 1, Target: opt.Target, Host: runtime.GOOS + "/" + runtime.GOARCH + "/" + hostID()}
 	for _, c := range cases {
-		if c.Manual && opt.Target != "c23" {
-			return nil, fmt.Errorf("explicit Bench timers require c23, use an automatic benchmark for %s", opt.Target)
+		if c.Manual && opt.Target != "bin" {
+			return nil, fmt.Errorf("explicit Bench timers require bin, use an automatic benchmark for %s", opt.Target)
 		}
 		target, ok := ir.ParseTarget(opt.Target)
 		if !ok {
@@ -296,13 +296,13 @@ func Run(ctx context.Context, m *ir.Module, cases []Case, opt Options) (*Report,
 		sub, cancel := context.WithTimeout(ctx, opt.Timeout)
 		var lat []int64
 		switch opt.Target {
-		case "c23":
+		case "bin":
 			rep.Compiler, lat, err = runNative(sub, mod, c, opt, &result)
 		case "wasm32", "gopkg":
 			budgets, e := callbackBudgets(mod, c.Function)
 			if e != nil || len(budgets) > 0 {
 				cancel()
-				return nil, fmt.Errorf("nested callback budgets require c23")
+				return nil, fmt.Errorf("nested callback budgets require bin")
 			}
 			rep.Compiler, lat, err = runPortable(sub, mod, c, opt, &result)
 		default:
