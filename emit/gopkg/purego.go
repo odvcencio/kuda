@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/odvcencio/kuda/emit/internal/parfor"
+	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -1508,6 +1509,25 @@ func renderGoMemLoad(kind ir.TypeKind, ty ir.Type, sl string, sc *goFuncScope) s
 }
 
 func renderGoCall(ex *ir.Call, sc *goFuncScope) string {
+	if sc.ctx.funcMap[ex.FuncName] == nil && ex.Ty.IsFloat() {
+		scope, name, qualified := strings.Cut(ex.FuncName, "::")
+		if !qualified {
+			scope, name = "", ex.FuncName
+		}
+		// A free extern belongs to its host. Qualified builtin calls use
+		// the external-call representation until a target lowers them.
+		if arity := mathcall.Arity(scope, name); arity != 0 && len(ex.Args) == arity && (qualified || !ex.IsExtern) {
+			args := make([]string, arity)
+			for i, arg := range ex.Args {
+				args[i] = coerceGoExpr(arg, ir.TyF64, sc)
+			}
+			call := "math." + ExportGoName(name) + "(" + strings.Join(args, ", ") + ")"
+			if ex.Ty.Kind == ir.TypeF32 {
+				return "float32(" + call + ")"
+			}
+			return call
+		}
+	}
 	switch normalizeGoIntrinsic(ex.FuncName) {
 	case "assert":
 		if len(ex.Args) == 1 {

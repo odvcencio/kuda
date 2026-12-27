@@ -365,6 +365,10 @@ func sanitizeGoIdent(s string, exported bool) string {
 		runes[0] = unicode.ToLower(runes[0])
 	}
 	res := string(runes)
+	// A parameter named math would mask the generated math package import.
+	if strings.TrimRight(res, "_") == "math" {
+		return res + "_"
+	}
 	switch res {
 	case "type", "func", "var", "const", "range", "map", "chan", "go", "select", "defer", "return", "switch", "case", "default", "break", "continue", "for", "if", "else", "struct", "interface", "package", "import", "fallthrough", "goto":
 		return res + "_"

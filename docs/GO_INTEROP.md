@@ -82,6 +82,18 @@ Because Go's ThreadSanitizer (`-race`) cannot see memory loads/stores inside `.s
 - Running `CGO_ENABLED=0 go test -race ./...` compiles `kernel_generic.go`, giving **100% race-detector instrumentation** across every byte read and written inside the kernel (verified by `TestRaceDetectorInstrumentsKernelReads`).
 - Cross-compiling to **any** Go target works in `< 50 ms` with zero C compiler installed.
 
+#### Scalar math
+
+Use `math.hypot(x, y)` to compute a length without squaring large values first.
+For example, `func Radius(x: f64, y: f64) -> f64 { return math.hypot(x, y) }`
+exports `Radius` to Go.
+
+The Go package target supports `math.abs`, `math.sqrt`, `math.sin`, `math.cos`,
+`math.tan`, `math.min`, `math.max` and `math.hypot`. Angles are in radians.
+These calls use Go's `math` package with or without `--purego`. A call on
+`f32` inputs rounds its result to `f32`. Mixing `f32` and `f64` inputs gives
+an `f64` result. Use an explicit cast for an integer variable.
+
 ### 2.3 Zero-Copy `@wire` & `@repr(c)` Layout Proofs
 `types.go` emits bidirectional unsigned underflow constants verifying at Go compile time that Go's struct layout matches Kuda's `ir.StructDef` (`Size`, `Align`, and every `Field.Offset`) to the exact byte:
 

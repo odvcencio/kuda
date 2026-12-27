@@ -19,6 +19,7 @@ import (
 	"github.com/odvcencio/gotreesitter/taproot/walk"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
+	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/stdlib"
 )
@@ -2160,6 +2161,35 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 				return dsig.ret
 			}
+			// Preserve prelude min/max and prefer resolved user functions.
+			if arity := mathcall.Arity(callScope, e.Name); arity != 0 {
+				if len(e.Args) != arity {
+					emit("KD2040", e.Line, e.Col, fmt.Sprintf("%s expects %d argument(s), got %d", e.Name, arity, len(e.Args)), "")
+				}
+				result := ""
+				for i, arg := range e.Args {
+					if mathLiteral(arg) {
+						continue
+					}
+					got := expandTypeAlias(fi, eval(arg, ""), resolveScope)
+					switch got {
+					case "f32", "f64":
+						if result == "" || got == "f64" {
+							result = got
+						}
+					case "":
+					default:
+						emit("KD2015", arg.Line, arg.Col, fmt.Sprintf("argument %d of %s must be f32 or f64, got %s", i+1, e.Name, got), "")
+					}
+				}
+				if result == "" {
+					if expected == "f32" {
+						return "f32"
+					}
+					return "f64"
+				}
+				return result
+			}
 			// 6. Builtin standard/system intrinsic scopes (`wire.u32le`, `simd.fma`, `plan9.open`, `memfs.*`, `verify.*`, ...):
 			if callScope != "" && isBuiltinScope(callScope) {
 				for _, arg := range e.Args {
@@ -2722,6 +2752,22 @@ func builtinMethodReturn(recvTy, method, expected string) string {
 		return expected
 	}
 	return "any"
+}
+
+func mathLiteral(e *ExprHIR) bool {
+	if e == nil {
+		return false
+	}
+	switch e.Kind {
+	case ExprInt:
+		_, ok := parseCheckIntLit(e.Text)
+		return ok
+	case ExprFloat:
+		return !strings.HasSuffix(e.Text, "f32") && !strings.HasSuffix(e.Text, "f64")
+	case ExprUnary:
+		return e.Op == "-" && mathLiteral(e.Left)
+	}
+	return false
 }
 
 func builtinScopedReturn(scope, name, expected string) string {

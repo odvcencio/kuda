@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/odvcencio/gotreesitter/taproot/diag"
+	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -3457,8 +3458,61 @@ func (c *checker) evalConstInt(e Expr) (int64, bool) {
 	return cv.i64, true
 }
 
+// Untyped literals take their precision from the other operand, then the
+// surrounding expression, then f64. Explicit f64 inputs promote the result.
+func (c *checker) checkMathCall(name string, arity int, ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) ir.Type {
+	if len(ex.Args) != arity {
+		c.errf(ex.Pos, "KD2040", "", "%s expects %d argument(s), got %d", name, arity, len(ex.Args))
+	}
+	result := ir.TyInvalid
+	for i, arg := range ex.Args {
+		if mathLiteral(arg) {
+			continue
+		}
+		t := c.checkExpr(arg, ctx, expected)
+		if !t.IsFloat() {
+			if t.Kind != ir.TypeInvalid {
+				c.errf(arg.ExprPos(), "KD2015", "", "argument %d of %s must be f32 or f64, got %s", i+1, name, t)
+			}
+			continue
+		}
+		if !result.IsFloat() || t.Kind == ir.TypeF64 {
+			result = t
+		}
+	}
+	if !result.IsFloat() {
+		result = ir.TyF64
+		if expected.IsFloat() {
+			result = expected
+		}
+	}
+	for _, arg := range ex.Args {
+		if mathLiteral(arg) {
+			c.checkExpr(arg, ctx, result)
+		}
+	}
+	return result
+}
+
+func mathLiteral(e Expr) bool {
+	switch a := e.(type) {
+	case *IntLitExpr:
+		return a.Suffix == ""
+	case *FloatLitExpr:
+		return a.Suffix == ""
+	case *UnaryExpr:
+		return a.Op == "-" && mathLiteral(a.Operand)
+	case *ParenExpr:
+		return mathLiteral(a.Inner)
+	}
+	return false
+}
+
 func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) (ir.Type, int, bool) {
 	full := sc.FullName()
+	if arity := mathcall.Arity(sc.Scope, sc.Name); arity != 0 {
+		return c.checkMathCall(sc.Name, arity, ex, ctx, expected), 0, true
+	}
 	switch full {
 	case "str::eq", "str::starts_with", "str::contains":
 		if len(ex.Args) != 2 {
