@@ -440,6 +440,83 @@ func Rounded(a: f64, d: f64) -> f64 {
 	}
 }
 
+func TestDivisorAfterCompoundCallGuard(t *testing.T) {
+	const helpers = `pkg compound
+func finite(x: f64) -> bool { return x - x == 0.0 }
+func reset(mut d: &mut f64) -> bool {
+    (*d) = 0.0
+    return false
+}
+`
+	for _, tc := range []struct {
+		name string
+		body string
+		safe bool
+	}{
+		{"finite_range", `if !finite(d) || d <= 0.0 { return 0.0 }
+    var i = 0
+    while i < 2 {
+        if !finite(a) { return 0.0 }
+        i = i + 1
+    }
+    return a / d`, true},
+		{"positive_arm", `if finite(d) && d != -0.0 { return a / d }
+    return 0.0`, true},
+		{"unaliased_before_call", `if 0.0 >= d || !finite(d) { return 0.0 }
+    return a / d`, true},
+		{"negated_guard", `if !(finite(d) && d > 0.0) { return 0.0 }
+    return a / d`, true},
+		{"loop_guard", `while finite(d) && d > 0.0 { return a / d }
+    return 0.0`, true},
+		{"admits_zero", `if !finite(d) || d < 0.0 { return 0.0 }
+    return a / d`, false},
+		{"or_short_circuit", `if finite(a) || d != 0.0 { return a / d }
+    return 0.0`, false},
+		{"and_short_circuit", `if !finite(a) && d <= 0.0 { return 0.0 }
+    return a / d`, false},
+		{"late_write", `var x = d
+    if x == 0.0 || reset(&mut x) { return 0.0 }
+    return a / x`, false},
+		{"loop_write", `var x = d
+    if !finite(x) || x <= 0.0 { return 0.0 }
+    while x > 0.0 { x = 0.0 }
+    return a / x`, false},
+		{"narrowed", `if !finite(d) || d <= 0.0 { return 0.0 }
+    let x = d as f32
+    return a / (x as f64)`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := helpers + "func Divide(a: f64, d: f64) -> f64 {\n    " + tc.body + "\n}\n"
+			m := compileBridgeFixture(t, src, 8)
+			res, err := verify.OptimizeWithContractProofs(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var elided bool
+			for _, hint := range res.Hints {
+				if hint.Op == "div_non_zero" {
+					elided = true
+				}
+			}
+			for _, fn := range res.Report.Functions {
+				for _, ob := range fn.Obligations {
+					if ob.Kind != verify.ContractDivZero {
+						continue
+					}
+					if tc.name == "admits_zero" && (ob.Status != verify.ContractCounterexample || ob.Counterexample == nil || ob.Counterexample.Inputs["d"] != 0) {
+						t.Fatalf("missing reachable zero witness: %+v", ob)
+					}
+					if (ob.Status == verify.ContractProvenStatic) != tc.safe || ob.GuardElided != tc.safe || elided != tc.safe {
+						t.Fatalf("want proof=%t, got %s (%s), hints=%v", tc.safe, ob.Status, ob.Reason, res.Hints)
+					}
+					return
+				}
+			}
+			t.Fatal("missing division obligation")
+		})
+	}
+}
+
 func TestContractsCounterexampleAndRuntimeGuard(t *testing.T) {
 	// 1. Buggy function: `bad_sub(x) = x - 1` claiming `@ensures("result >= 0")` with no precondition.
 	fnBadSub := &ir.Func{
