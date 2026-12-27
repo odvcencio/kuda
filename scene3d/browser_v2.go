@@ -21,6 +21,7 @@ type BrowserPlanV2 struct {
 	state                           Scene
 	surface                         gfx3d.ReplayCapabilities
 	ranges                          []meshRangeV2
+	overlay                         *depthOverlayV2
 	textures                        []RGBA8Texture
 	mipmaps                         map[int][]RGBA8Texture // additional levels by snapshot texture index
 	vertices, indices, shader       []byte
@@ -51,11 +52,13 @@ func BuildBrowserPlanV2WithInstanceCapacity(s *Scene, surface gfx3d.ReplayCapabi
 }
 
 // BrowserPlanOptionsV2 specifies optional mesh data by Scene.AddMesh ID.
-// Reusing a texture pointer shares one upload and bind group across objects.
+// Use keyed literals to allow additional options.
+// Reusing a texture pointer shares one upload and one bind group per pipeline.
 type BrowserPlanOptionsV2 struct {
 	Indices           map[ObjectID][]int
 	InstanceCapacity  map[ObjectID]int
 	BaseColorTextures map[ObjectID]*RGBA8Texture
+	Overlay           BrowserDepthOverlayV2
 }
 
 // BuildBrowserPlanV2WithOptions snapshots geometry, instances and base color
@@ -155,7 +158,7 @@ func BuildBrowserPlanV2WithMipmaps(s *Scene, surface gfx3d.ReplayCapabilities, o
 	if err != nil {
 		return nil, err
 	}
-	p.Manifest, err = cg.BuildManifest(gfx3d.ManifestOptions{
+	manifest := gfx3d.ManifestOptions{
 		Shaders: []gfx3d.ApprovedShaderArtifact{{ID: 1, SHA256: sha256.Sum256(p.shader)}},
 		Pipelines: []gfx3d.PipelineDescriptor{{
 			ID: 1, SampleCount: 1, VertexEntry: "vs_main", FragmentEntry: "fs_main", VertexStrides: strides,
@@ -171,7 +174,11 @@ func BuildBrowserPlanV2WithMipmaps(s *Scene, surface gfx3d.ReplayCapabilities, o
 				Blend: []string{"alpha"}, CullMode: "none",
 			},
 		}},
-	})
+	}
+	if err = p.snapshotOverlay(options.Overlay, &manifest); err != nil {
+		return nil, err
+	}
+	p.Manifest, err = cg.BuildManifest(manifest)
 	if err != nil {
 		return nil, err
 	}
@@ -271,6 +278,10 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 			surface = textureHandleV2(len(p.textures)) // first slot after persistent resources
 		}
 		p.createResources(&e)
+		if p.overlay != nil {
+			p.overlay.createResources(&e)
+			surface = p.overlay.nextSlot()
+		}
 	} else if p.verticesDirty || p.instanceStride != 0 {
 		for _, r := range p.ranges {
 			if r.vertexDirtyEnd != 0 {
@@ -315,12 +326,22 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 	if p.instanceStride != 0 {
 		e.Record(gfx3d.GpuOpSetVertexBuffer, 1, instancesV2, 0, uint32(len(p.instances)))
 	}
-	for i, r := range p.ranges {
+	frameGroup := frameGroupV2
+	for draw := range p.ranges {
+		i := draw
+		if o := p.overlay; o != nil {
+			i = o.order[draw]
+			if draw == o.first {
+				e.Record(gfx3d.GpuOpSetPipeline, o.pipeline)
+				frameGroup = o.pipeline + 1
+			}
+		}
+		r := p.ranges[i]
 		if !p.state.Objects[i].Visible || r.vertexCount == 0 || r.instanceCount == 0 {
 			continue
 		}
 		off := uint32(i) * uniformStrideV2
-		e.Record(gfx3d.GpuOpSetBindGroup, 0, frameGroupV2, 1, e.BulkWords(off))
+		e.Record(gfx3d.GpuOpSetBindGroup, 0, frameGroup, 1, e.BulkWords(off))
 		e.Record(gfx3d.GpuOpSetBindGroup, 1, r.materialGroup, 1, e.BulkWords(off))
 		e.Record(gfx3d.GpuOpSetVertexBuffer, 0, verticesV2, r.vertexOffset, r.vertexCount*32)
 		if r.indexCount == 0 {

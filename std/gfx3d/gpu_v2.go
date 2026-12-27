@@ -501,7 +501,7 @@ type gpuValidation struct {
 	idle, retiring                              bool
 	pass, passID, surface, pipeline, indexCount uint32
 	indexed                                     bool
-	width, height, samples, depth               uint32
+	width, height, samples, depth, depthAspects uint32
 	colors                                      []uint32
 	vertices                                    map[uint32]uint32
 	groups                                      map[uint32]bool
@@ -688,7 +688,7 @@ func (v *gpuValidation) create(rec GPURecordV2, c, data []uint32) error {
 			!validSamples(w[7]) || w[7] == 4 && (w[6] != 1 || w[3] != 1) {
 			return fmt.Errorf("invalid texture")
 		}
-		if v.m.webGPUVersion == 2 && w[5]&GpuTextureStorage != 0 && (w[7] != 1 || !webGPUStorageFormat(w[4])) {
+		if v.m.webGPUVersion >= 2 && w[5]&GpuTextureStorage != 0 && (w[7] != 1 || !webGPUStorageFormat(w[4])) {
 			return fmt.Errorf("unsupported WebGPU storage texture")
 		}
 	case GpuResTextureView:
@@ -709,7 +709,7 @@ func (v *gpuValidation) create(rec GPURecordV2, c, data []uint32) error {
 		if w[1] > 1 || w[2] > 1 || w[3] > 1 || w[4] > 2 || w[5] > 2 || w[6] > 2 || w[7] > CompareAlways || w[7] == CompareAlways && !v.caps.DistinctCompareAlways || w[8] > 16 {
 			return fmt.Errorf("unsupported sampler")
 		}
-		if v.m.webGPUVersion == 2 && w[8] > 1 && (w[1] != GpuFilterLinear || w[2] != GpuFilterLinear || w[3] != GpuFilterLinear) {
+		if v.m.webGPUVersion >= 2 && w[8] > 1 && (w[1] != GpuFilterLinear || w[2] != GpuFilterLinear || w[3] != GpuFilterLinear) {
 			return fmt.Errorf("anisotropic sampling requires linear filters")
 		}
 	case GpuResSurfaceView:
@@ -793,7 +793,7 @@ func (v *gpuValidation) render(data, depth []uint32) error {
 		if d[2] > 1 || d[3] > 1 || d[5] > 1 || d[6] > 1 || !finiteGPU(d[4]) || clearDepth < 0 || clearDepth > 1 {
 			return fmt.Errorf("invalid depth attachment")
 		}
-		v.depth = f
+		v.depth, v.depthAspects = f, flags
 		d[0] = v.logical(d[0])
 	}
 	return nil
@@ -978,7 +978,7 @@ func (v *gpuValidation) command(r GPURecordV2, c, data, depth []uint32) error {
 			v.indexed = false
 			v.vertices = make(map[uint32]uint32)
 			if op == GpuOpBeginRenderPass {
-				v.width, v.height, v.samples, v.depth = 0, 0, w[4], 0
+				v.width, v.height, v.samples, v.depth, v.depthAspects = 0, 0, w[4], 0, 0
 				v.colors = nil
 				c[2], c[3] = 0, 0
 				err := v.render(data, depth)
@@ -1033,6 +1033,14 @@ func (v *gpuValidation) command(r GPURecordV2, c, data, depth []uint32) error {
 		if pipe.w[1] == 0 {
 			if p.SampleCount != v.samples || p.DepthFormat != v.depth || len(p.ColorFormats) != len(v.colors) {
 				return fmt.Errorf("incompatible render targets")
+			}
+			if s := p.WebGPU; s != nil {
+				if s.DepthWrite && v.depthAspects&5 != 1 {
+					return fmt.Errorf("depth writes require a writable depth aspect")
+				}
+				if s.DepthBias != (WebGPUDepthBias{}) && v.depthAspects&1 == 0 {
+					return fmt.Errorf("depth bias requires a depth aspect")
+				}
 			}
 			for i, f := range v.colors {
 				if f != 0 && p.ColorFormats[i] != f {

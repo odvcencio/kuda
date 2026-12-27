@@ -488,7 +488,39 @@ Run the example in a Go goroutine and send one pose per presentation. Use
 `gfx3d.GpuFormatBGRA8` or `gfx3d.GpuFormatRGBA8` for this plan. It seals
 the vertex, depth and blend settings and both dynamic uniform bindings.
 The single-sample pass uses a Depth24Plus attachment and straight-alpha
-blending with depth writes. It draws visible objects in scene order.
+blending with depth writes. By default it draws visible objects in scene order.
+
+#### Draw coplanar markings
+
+Select decal or shadow meshes by the IDs returned from `AddMesh`.
+
+```go
+plan, err := scene3d.BuildBrowserPlanV2WithOptions(s, caps, scene3d.BrowserPlanOptionsV2{
+    Overlay: scene3d.BrowserDepthOverlayV2{
+        Objects: []scene3d.ObjectID{markings, shadow},
+        Bias:    gfx3d.WebGPUDepthBias{Constant: -1},
+    },
+})
+if err != nil {
+    return err
+}
+```
+
+The plan draws ordinary objects first and overlays last, keeping scene order
+within each group. Overlays use the same straight-alpha blending, test
+less-or-equal against existing depth and leave depth unchanged. An object
+closer than the biased surface occludes it. Start with zero bias for exactly
+coplanar triangles. Use the smallest negative offset that prevents flicker
+because a large offset can pull a decal in front of nearby geometry. Each
+overlay ID must be unique. The same options work with
+`BuildBrowserPlanV2WithMipmaps`. Ordinary objects and overlays can share
+an image, with one upload per mip level per epoch.
+
+Use keyed literals for `BrowserPlanOptionsV2` and `WebGPUState`. If you
+previously supplied values by position, name the fields before upgrading
+to the versions with `Overlay` and `DepthBias`.
+
+#### Mesh and snapshot updates
 
 Indices address each mesh's local vertices. Their order and separate vertices
 at UV seams are preserved. A mesh uses 16-bit indices when every index fits
@@ -551,7 +583,7 @@ instance alpha multiply once. The plan fixes each stream's input format
 and capacity at build time. Without an explicit reservation, the initial
 row count is the capacity. Rebuild to change the format or exceed that count.
 
-The single WebGPU pipeline uses 64-byte rows, or 80-byte rows if any
+The plan uses 64-byte rows, or 80-byte rows if any
 reserved stream includes color, even when hidden. Untinted rows use white
 in a mixed pass. Ordinary meshes share one identity row. Hidden objects
 and empty streams issue no draw. A replacement can shrink to zero and
@@ -663,6 +695,12 @@ pipeline := gfx3d.PipelineDescriptor{
 }
 ```
 
+- For a triangle-list render pipeline with a depth attachment, set
+  `WebGPUState.DepthBias` to a `gfx3d.WebGPUDepthBias`. The signed `Constant`
+  is in depth units. `SlopeScale` multiplies the maximum depth slope. A
+  positive `Clamp` sets an upper bound on the offset, a negative value sets
+  a lower bound and zero leaves the offset unclamped. Both floats must be
+  finite. A read-only depth attachment requires `DepthWrite: false`.
 - Vertex slots require explicit attributes. A stride alone cannot specify their
   types or locations. The optional `WebGPU` state is part of the graph digest.
   Existing graphs without this state retain their canonical bytes.
@@ -716,9 +754,12 @@ KGPU v2 command format stays the same.
   or `GpuFormatR32Uint`. Use `GpuTextureStorage`, one sample and one mip in a
   2D or 2D array view. Only fragment and compute stages can write.
 
-Setting any of the five new fields selects version 2 of the sealed `KWGP`
-manifest suffix for all pipelines. Existing layouts retain version 1. Graphs
-without WebGPU state still have no suffix. Kuda validates each resource
+Setting any of the five binding fields selects at least version 2 of the
+sealed `KWGP` manifest suffix for all pipelines. Nonzero depth bias selects
+version 3, which includes the version 2 binding fields and appends the three
+bias words to each pipeline state. With zero bias, existing version 1 and 2
+layouts retain their exact bytes and digests. Graphs without WebGPU state
+still have no suffix. Kuda validates each resource
 against its declared binding before replay. The device checks how the shader
 uses textures and samplers together under the [WebGPU binding rules](https://www.w3.org/TR/webgpu/#dom-gpudevice-createbindgroup).
 

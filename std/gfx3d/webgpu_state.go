@@ -2,6 +2,7 @@ package gfx3d
 
 import (
 	"fmt"
+	"math"
 	"slices"
 )
 
@@ -12,8 +13,17 @@ type WebGPUState struct {
 	BindGroups    [][]WebGPUBinding    // indexed by group, empty for automatic layout
 	DepthCompare  uint32               // CompareDisabled selects an unconditional test
 	DepthWrite    bool
+	DepthBias     WebGPUDepthBias
 	Blend         []string // per color target: "", "alpha", "premultiplied" or "additive"
 	CullMode      string   // "", "none", "front" or "back"
+}
+
+// WebGPUDepthBias offsets triangle depth before the comparison. Constant is
+// measured in depth units. A zero Clamp leaves the offset unclamped.
+type WebGPUDepthBias struct {
+	Constant   int32
+	SlopeScale float32
+	Clamp      float32
 }
 
 type WebGPUVertexLayout struct {
@@ -68,6 +78,9 @@ func (e WebGPUBinding) hasViewOptions() bool {
 }
 
 func (s *WebGPUState) layoutVersion() uint32 {
+	if s.DepthBias != (WebGPUDepthBias{}) {
+		return 3
+	}
 	for _, group := range s.BindGroups {
 		for _, e := range group {
 			if e.hasViewOptions() || e.SamplerType != "" {
@@ -153,6 +166,13 @@ func (p PipelineDescriptor) validateWebGPU() error {
 	if s.DepthCompare > CompareAlways || p.DepthFormat == 0 && (s.DepthCompare != 0 || s.DepthWrite) {
 		return fmt.Errorf("invalid depth state")
 	}
+	// KGPU v2 render pipelines use triangle lists exclusively.
+	if b := s.DepthBias; b != (WebGPUDepthBias{}) {
+		if p.Kind != 0 || !isDepthFormat(p.DepthFormat) ||
+			!finiteGPU(math.Float32bits(b.SlopeScale)) || !finiteGPU(math.Float32bits(b.Clamp)) {
+			return fmt.Errorf("invalid triangle depth bias")
+		}
+	}
 	if s.CullMode != "" && s.CullMode != "none" && s.CullMode != "back" && s.CullMode != "front" {
 		return fmt.Errorf("invalid cull mode")
 	}
@@ -218,7 +238,7 @@ func (s *WebGPUState) seal(version uint32, put func(uint32), str func(string)) {
 			put(e.Kind)
 			put(e.Visibility)
 			flag(e.Dynamic)
-			if version == 2 {
+			if version >= 2 {
 				put(e.ViewDimension)
 				str(e.SampleType)
 				str(e.SamplerType)
@@ -234,4 +254,9 @@ func (s *WebGPUState) seal(version uint32, put func(uint32), str func(string)) {
 		str(mode)
 	}
 	str(s.CullMode)
+	if version >= 3 {
+		put(uint32(s.DepthBias.Constant))
+		put(math.Float32bits(s.DepthBias.SlopeScale))
+		put(math.Float32bits(s.DepthBias.Clamp))
+	}
 }
