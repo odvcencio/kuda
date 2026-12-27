@@ -3,6 +3,7 @@ package check_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/odvcencio/kuda/check"
@@ -208,6 +209,34 @@ func TestCheckerVsBuildParityNegativeFixtures(t *testing.T) {
 			name: "iterate_non_iterable",
 			src:  "pkg p\nfunc f(x: i32) -> i32 {\n    for _item in x {\n        return 1\n    }\n    return 0\n}\n",
 		},
+		{
+			name: "par_block_write_write_race",
+			src:  "pkg p\nfunc f() -> i64 {\n    var x: i64 = 0\n    par {\n        x = 1\n        x = 2\n    }\n    return x\n}\n",
+		},
+		{
+			name: "par_block_read_write_race",
+			src:  "pkg p\nfunc f() -> i64 {\n    var x: i64 = 0\n    var y: i64 = 0\n    par {\n        x = 1\n        y = x\n    }\n    return y\n}\n",
+		},
+		{
+			name: "linear_unconsumed_leak",
+			src:  "pkg p\nlinear struct Handle { fd: i32 }\nfunc leak() {\n    let h = Handle.{ fd: 1 }\n}\n",
+		},
+		{
+			name: "unit_mismatch_in_func",
+			src:  "pkg p\n@unit(\"m\") const D: f64 = 10.0\n@unit(\"s\") const T: f64 = 2.0\nfunc bad() -> f64 {\n    return D + T\n}\n",
+		},
+		{
+			name: "unit_mismatch_in_const",
+			src:  "pkg p\n@unit(\"m\") const D: f64 = 10.0;\n@unit(\"s\") const T: f64 = 2.0;\nconst BAD: f64 = D + T;\n",
+		},
+	}
+
+	wantCode := map[string]string{
+		"par_block_write_write_race": "KD3007",
+		"par_block_read_write_race":  "KD3007",
+		"linear_unconsumed_leak":     "KD3101",
+		"unit_mismatch_in_func":      "KD2903",
+		"unit_mismatch_in_const":     "KD2903",
 	}
 
 	for _, tc := range cases {
@@ -218,6 +247,18 @@ func TestCheckerVsBuildParityNegativeFixtures(t *testing.T) {
 			if !checkHasErr || !buildHasErr {
 				t.Fatalf("parity mismatch on %s: checkHasErr=%v (diags=%+v) buildHasErr=%v (msg=%s)",
 					tc.name, checkHasErr, cdiags, buildHasErr, bmsg)
+			}
+			if want, ok := wantCode[tc.name]; ok {
+				hasCheckCode := false
+				for _, d := range cdiags {
+					if d.Diag.Code == want {
+						hasCheckCode = true
+					}
+				}
+				if !hasCheckCode || !strings.Contains(bmsg, want) {
+					t.Fatalf("expected %s in both check and build on %s:\ncheck=%+v\nbuild=%s",
+						want, tc.name, cdiags, bmsg)
+				}
 			}
 		})
 	}

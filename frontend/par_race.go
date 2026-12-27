@@ -1,8 +1,10 @@
 package frontend
 
 import (
+	"fmt"
 	"sort"
 
+	"github.com/odvcencio/gotreesitter/taproot/diag"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -10,6 +12,171 @@ type parAccess struct {
 	plainRead   bool
 	plainWrite  bool
 	atomicTouch bool
+}
+
+// CheckParBlockRaces runs pairwise `par { ... }` block data-race checking
+// over a parsed AST (used by `check` / `kuda lsp` for parity with `frontend.Compile`).
+func CheckParBlockRaces(file *File) []diag.Diagnostic {
+	if file == nil {
+		return nil
+	}
+	file = desugarDotScopes(file)
+	globals := make(map[string]ir.Type, len(file.Globals))
+	for _, g := range file.Globals {
+		globals[g.Name] = ir.TyInvalid
+	}
+	var out []diag.Diagnostic
+	var checkBlock func(*Block, map[string]ir.Type)
+	var checkStmt func(Stmt, map[string]ir.Type)
+	var checkExpr func(Expr, map[string]ir.Type)
+	checkExpr = func(e Expr, outer map[string]ir.Type) {
+		if e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *ParExpr:
+			if x.Body != nil && len(x.Body.Stmts) >= 2 {
+				branches := x.Body.Stmts
+				accesses := make([]map[string]*parAccess, len(branches))
+				for i, br := range branches {
+					acc := make(map[string]*parAccess)
+					shadow := make(map[string]bool)
+					collectParStmtAccess(br, outer, shadow, acc)
+					accesses[i] = acc
+				}
+				reported := make(map[string]bool)
+				for i := 0; i < len(accesses); i++ {
+					for j := i + 1; j < len(accesses); j++ {
+						var names []string
+						for name := range accesses[i] {
+							if _, ok := accesses[j][name]; ok {
+								names = append(names, name)
+							}
+						}
+						sort.Strings(names)
+						for _, name := range names {
+							a, b := accesses[i][name], accesses[j][name]
+							conflict := ""
+							switch {
+							case a.plainWrite && b.plainWrite:
+								conflict = "write-write"
+							case (a.plainWrite && b.plainRead) || (a.plainRead && b.plainWrite):
+								conflict = "read-write"
+							case (a.atomicTouch && (b.plainRead || b.plainWrite)) || (b.atomicTouch && (a.plainRead || a.plainWrite)):
+								conflict = "mixed atomic/non-atomic"
+							}
+							if conflict == "" || reported[name] {
+								continue
+							}
+							reported[name] = true
+							pos := branches[j].StmtPos()
+							out = append(out, diag.Diagnostic{
+								Code:     "KD3007",
+								Severity: diag.SeverityError,
+								Line:     pos.Line,
+								Col:      pos.Col,
+								Message:  fmt.Sprintf("data race in par block: %s conflict on shared variable %q between branch %d and branch %d", conflict, name, i+1, j+1),
+								Hint:     "use disjoint branch-local variables, communicate over chan<T>, or synchronize with atomic::*",
+							})
+						}
+					}
+				}
+				for _, br := range branches {
+					checkStmt(br, outer)
+				}
+			}
+		case *IfExpr:
+			checkExpr(x.Cond, outer)
+			checkBlock(x.Then, outer)
+			checkStmt(x.Else, outer)
+		case *ParenExpr:
+			checkExpr(x.Inner, outer)
+		case *UnaryExpr:
+			checkExpr(x.Operand, outer)
+		case *BinaryExpr:
+			checkExpr(x.Left, outer)
+			checkExpr(x.Right, outer)
+		case *CallExpr:
+			checkExpr(x.Callee, outer)
+			for _, a := range x.Args {
+				checkExpr(a, outer)
+			}
+		}
+	}
+	checkStmt = func(st Stmt, scope map[string]ir.Type) {
+		if st == nil {
+			return
+		}
+		switch s := st.(type) {
+		case *LetStmt:
+			checkExpr(s.Value, scope)
+			scope[s.Name] = ir.TyInvalid
+		case *AssignStmt:
+			checkExpr(s.Target, scope)
+			checkExpr(s.Value, scope)
+		case *ExprStmt:
+			checkExpr(s.Expr, scope)
+		case *ParExpr:
+			checkExpr(s, scope)
+		case *ReturnStmt:
+			checkExpr(s.Value, scope)
+		case *WhileStmt:
+			checkExpr(s.Cond, scope)
+			checkBlock(s.Body, scope)
+		case *ForStmt:
+			checkExpr(s.Start, scope)
+			checkExpr(s.End, scope)
+			checkExpr(s.Iter, scope)
+			loopScope := make(map[string]ir.Type, len(scope)+2)
+			for k, v := range scope {
+				loopScope[k] = v
+			}
+			if s.Index != "" {
+				loopScope[s.Index] = ir.TyInvalid
+			}
+			if s.Item != "" {
+				loopScope[s.Item] = ir.TyInvalid
+			}
+			checkBlock(s.Body, loopScope)
+		case *Block:
+			checkBlock(s, scope)
+		case *DeferStmt:
+			checkBlock(s.Body, scope)
+		case *ArenaStmt:
+			checkExpr(s.Capacity, scope)
+			checkBlock(s.Body, scope)
+		case *RforkStmt:
+			checkExpr(s.Flags, scope)
+			checkBlock(s.Body, scope)
+		}
+	}
+	checkBlock = func(b *Block, parent map[string]ir.Type) {
+		if b == nil {
+			return
+		}
+		scope := make(map[string]ir.Type, len(parent)+len(b.Stmts))
+		for k, v := range parent {
+			scope[k] = v
+		}
+		for _, st := range b.Stmts {
+			checkStmt(st, scope)
+		}
+		checkExpr(b.Tail, scope)
+	}
+	for _, fn := range file.Funcs {
+		if fn.Body == nil {
+			continue
+		}
+		scope := make(map[string]ir.Type, len(globals)+len(fn.Params))
+		for k, v := range globals {
+			scope[k] = v
+		}
+		for _, p := range fn.Params {
+			scope[p.Name] = ir.TyInvalid
+		}
+		checkBlock(fn.Body, scope)
+	}
+	return out
 }
 
 // checkParDataRaces statically verifies that no two branches of a `par` block

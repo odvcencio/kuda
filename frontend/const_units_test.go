@@ -242,6 +242,36 @@ func bad_fn(d: Meters) -> f64 {
 	if count2904 < 2 {
 		t.Fatalf("expected >=2 KD2904 diagnostics (sin(m), sqrt(m)), got %d: %+v", count2904, d2904)
 	}
+
+	// Const initializer dimensional checks (KD2903).
+	const badConstUnit = `
+pkg const_units_bad
+@unit("m") const D: f64 = 10.0;
+@unit("s") const T: f64 = 2.0;
+const BAD: f64 = D + T;
+`
+	if _, diags, err := frontend.Compile("const_units_bad.kd", []byte(badConstUnit)); err == nil || !hasDiagCode(diags, "KD2903") {
+		t.Fatalf("expected KD2903 on const BAD = D + T, got err=%v diags=%+v", err, diags)
+	}
+	const badConstAnnot = `
+pkg const_units_bad_annot
+@unit("m") const D: f64 = 10.0;
+@unit("s") const T: f64 = 2.0;
+@unit("m") const BAD: f64 = D / T;
+`
+	if _, diags, err := frontend.Compile("const_units_bad_annot.kd", []byte(badConstAnnot)); err == nil || !hasDiagCode(diags, "KD2903") {
+		t.Fatalf("expected KD2903 on @unit(\"m\") const BAD = D / T, got err=%v diags=%+v", err, diags)
+	}
+	const okConstUnit = `
+pkg const_units_ok
+@unit("m") const D: f64 = 10.0;
+@unit("s") const T: f64 = 2.0;
+@unit("m/s") const V: f64 = D / T;
+@unit("m") const D2: f64 = 2.0 * D;
+`
+	if _, diags, err := frontend.Compile("const_units_ok.kd", []byte(okConstUnit)); err != nil {
+		t.Fatalf("expected valid const unit algebra, got err=%v\n%s", err, frontend.RenderDiagnostics([]byte(okConstUnit), diags))
+	}
 }
 
 func TestWireBitfieldsValidateViewAndNegatives(t *testing.T) {

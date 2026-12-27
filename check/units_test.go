@@ -97,3 +97,55 @@ func TestScalarNumberFamilies(t *testing.T) {
 		})
 	}
 }
+
+func TestConstUnitDimensionsAcrossCheckAndBuild(t *testing.T) {
+	cases := []struct {
+		name  string
+		src   string
+		valid bool
+	}{
+		{
+			name:  "valid_velocity_ratio",
+			src:   "pkg u\n@unit(\"m\") const D: f64 = 10.0;\n@unit(\"s\") const T: f64 = 2.0;\n@unit(\"m/s\") const V: f64 = D / T;\n",
+			valid: true,
+		},
+		{
+			name:  "valid_dimensionless_scale",
+			src:   "pkg u\n@unit(\"m\") const D: f64 = 10.0;\n@unit(\"m\") const D2: f64 = 2.0 * D;\n",
+			valid: true,
+		},
+		{
+			name:  "bad_const_add_m_s",
+			src:   "pkg u\n@unit(\"m\") const D: f64 = 10.0;\n@unit(\"s\") const T: f64 = 2.0;\nconst BAD: f64 = D + T;\n",
+			valid: false,
+		},
+		{
+			name:  "bad_annotated_const_ratio",
+			src:   "pkg u\n@unit(\"m\") const D: f64 = 10.0;\n@unit(\"s\") const T: f64 = 2.0;\n@unit(\"m\") const BAD: f64 = D / T;\n",
+			valid: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fail, msg := runBuildOnSingleFile(tc.name+".kd", tc.src)
+			if fail == tc.valid || (fail && !strings.Contains(msg, "KD2903")) {
+				t.Errorf("build fail=%v want valid=%v: %s", fail, tc.valid, msg)
+			}
+			ds := runCheckOnSingleFile(t, tc.name+".kd", tc.src)
+			if (len(ds) == 0) != tc.valid {
+				t.Errorf("check diags=%+v want valid=%v", ds, tc.valid)
+			}
+			if !tc.valid {
+				has2903 := false
+				for _, d := range ds {
+					if d.Diag.Code == "KD2903" {
+						has2903 = true
+					}
+				}
+				if !has2903 {
+					t.Errorf("expected KD2903 from check, got %+v", ds)
+				}
+			}
+		})
+	}
+}
