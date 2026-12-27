@@ -238,6 +238,11 @@ func (fo *funcOpt) scanStmts(stmts []Stmt, inConcurrentOrDefer bool) {
 		case *MemStore:
 			fo.scanExpr(s.Addr)
 			fo.scanExpr(s.Val)
+		case *SimdStore:
+			fo.scanExpr(s.Base)
+			fo.scanExpr(s.Index)
+			fo.scanExpr(s.Value)
+			fo.scanExpr(s.Mask)
 		case *MemCopy:
 			fo.scanExpr(s.Dst)
 			fo.scanExpr(s.Src)
@@ -381,6 +386,7 @@ func (fo *funcOpt) scanExpr(e Expr) {
 		for _, a := range ex.Args {
 			fo.scanExpr(a)
 		}
+		fo.scanExpr(ex.Active)
 	case *MathUnary:
 		fo.scanExpr(ex.Arg)
 	case *MathBinary:
@@ -485,6 +491,13 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 		case *MemStore:
 			s.Addr = fo.optExpr(s.Addr, env)
 			s.Val = fo.optExpr(s.Val, env)
+			out = append(out, s)
+
+		case *SimdStore:
+			s.Base = fo.optExpr(s.Base, env)
+			s.Index = fo.optExpr(s.Index, env)
+			s.Value = fo.optExpr(s.Value, env)
+			s.Mask = fo.optExpr(s.Mask, env)
 			out = append(out, s)
 
 		case *MemCopy:
@@ -860,6 +873,9 @@ func (fo *funcOpt) optExpr(e Expr, env propEnv) Expr {
 	case *SimdOp:
 		for i := range ex.Args {
 			ex.Args[i] = fo.optExpr(ex.Args[i], env)
+		}
+		if ex.Active != nil {
+			ex.Active = fo.optExpr(ex.Active, env)
 		}
 		return ex
 	case *MathUnary:
@@ -1622,6 +1638,7 @@ func walkElisionSites(fn *Func, visit func(site, op string, node any)) {
 			for _, a := range ex.Args {
 				walkE(a)
 			}
+			walkE(ex.Active)
 		case *MathUnary:
 			walkE(ex.Arg)
 		case *MathBinary:
@@ -1687,6 +1704,11 @@ func walkElisionSites(fn *Func, visit func(site, op string, node any)) {
 			case *MemStore:
 				walkE(s.Addr)
 				walkE(s.Val)
+			case *SimdStore:
+				walkE(s.Base)
+				walkE(s.Index)
+				walkE(s.Value)
+				walkE(s.Mask)
 			case *MemCopy:
 				walkE(s.Dst)
 				walkE(s.Src)

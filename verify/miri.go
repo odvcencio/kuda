@@ -883,6 +883,12 @@ func (vm *miriVM) execBlock(fr *miriFrame, stmts []ir.Stmt) (MiriValue, miriFlow
 				}
 			}
 
+		case *ir.SimdStore:
+			vm.execSimdStore(fr, st)
+			if vm.halted {
+				return finish(MiriValue{}, miriNext)
+			}
+
 		case *ir.MemStore:
 			addr, ok1 := vm.evalExpr(fr, st.Addr, st.Pos)
 			val, ok2 := vm.evalExpr(fr, st.Val, st.Pos)
@@ -1233,9 +1239,15 @@ func (vm *miriVM) evalExpr(fr *miriFrame, e ir.Expr, pos ir.Pos) (MiriValue, boo
 			return MiriValue{}, false
 		}
 		if a.slots != nil {
-			return a.slots[absIdx], true
+			v := a.slots[absIdx]
+			if x.Base.Type().IsMask() {
+				return MiriValue{Kind: MiriBool, Bool: asUint64(v) != 0, Ty: ir.TyBool}, true
+			}
+			return v, true
 		}
 		return MiriValue{Kind: MiriInt, Int: a.data[absIdx], Ty: x.Ty}, true
+	case *ir.SimdOp:
+		return vm.evalSimdOp(fr, x, pos)
 	case *ir.MathUnary:
 		a, ok := vm.evalExpr(fr, x.Arg, pos)
 		if !ok || !vm.checkInitialized(fn.Name, pos, a, "math operand") {

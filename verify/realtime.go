@@ -430,6 +430,7 @@ func (s *rtScan) exprs(live int64, es ...ir.Expr) {
 			walk(v.Left, v.Right)
 		case *ir.SimdOp:
 			walk(v.Args...)
+			walk(v.Active)
 		case *ir.ChanMake:
 			s.n.effects[rtInit] = true
 			walk(v.Cap)

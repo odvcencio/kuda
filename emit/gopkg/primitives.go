@@ -536,6 +536,9 @@ func renderGoVecBinary(kind ir.TypeKind, op, a, b string) string {
 }
 
 func renderGoSimdOp(ex *ir.SimdOp, sc *goFuncScope) string {
+	if isPortableGoPkgSimd(ex) {
+		return renderGoPortableSimdOp(ex, sc)
+	}
 	isInt := ex.Ty.Kind == ir.TypeVec4i
 	if !isInt && len(ex.Args) > 0 && ex.Args[0].Type().Kind == ir.TypeVec4i {
 		isInt = true

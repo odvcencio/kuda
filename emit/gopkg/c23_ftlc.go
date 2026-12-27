@@ -50,6 +50,8 @@ func canLowerStmtListToC23Visited(stmts []ir.Stmt, ctx *emitContext, visiting ma
 			if !canLowerExprToC23Visited(s.Base, ctx, visiting) || !canLowerExprToC23Visited(s.Index, ctx, visiting) || !canLowerExprToC23Visited(s.Val, ctx, visiting) {
 				return false
 			}
+		case *ir.SimdStore:
+			return false
 		case *ir.MemStore:
 			if !canLowerExprToC23Visited(s.Addr, ctx, visiting) || !canLowerExprToC23Visited(s.Val, ctx, visiting) {
 				return false
@@ -175,11 +177,11 @@ func canLowerExprToC23Visited(e ir.Expr, ctx *emitContext, visiting map[string]b
 		default:
 			return false
 		}
-		if ex.Ty.Kind == ir.TypeVec4i {
+		if ex.Ty.Kind == ir.TypeVec4i || ex.Ty.IsVector() || ex.Ty.IsMask() {
 			return false
 		}
 		for _, a := range ex.Args {
-			if a.Type().Kind == ir.TypeVec4i || !canLowerExprToC23Visited(a, ctx, visiting) {
+			if a.Type().Kind == ir.TypeVec4i || a.Type().IsVector() || a.Type().IsMask() || !canLowerExprToC23Visited(a, ctx, visiting) {
 				return false
 			}
 		}

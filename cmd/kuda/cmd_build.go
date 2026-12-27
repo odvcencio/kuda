@@ -288,6 +288,7 @@ func cmdBuild(args []string) error {
 	platformStr := fs.String("platform", "", "native cross-compile target(s): os/arch[,os/arch...] or all")
 	ccStr := fs.String("cc", "", "native compiler backend: auto, native, ftlc, zig, clang, gcc, or portable")
 	runtimeStr := fs.String("runtime", "fibers", "concurrency runtime for c23 target: pthread or fibers")
+	simdStr := fs.String("simd", "auto", "SIMD codegen mode: auto, scalar, avx2, neon, simd128")
 	pos, _, err := parseInterspersedMulti(fs, args)
 	if err != nil {
 		return err
@@ -297,6 +298,9 @@ func cmdBuild(args []string) error {
 	target, ok := ir.ParseTarget(*targetStr)
 	if !ok {
 		return fmt.Errorf("unknown --target=%q (expected c23, native, gopkg, wasm32, js, or ptx)", *targetStr)
+	}
+	if err := ir.ValidateSIMDFeature(target, *simdStr); err != nil {
+		return err
 	}
 	if *ptxRows && target != ir.TargetPTX {
 		return fmt.Errorf("--ptx-rows requires --target=ptx")

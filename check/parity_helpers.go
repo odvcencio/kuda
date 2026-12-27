@@ -363,7 +363,7 @@ func isTypeParamName(tps []string, name string) bool {
 
 func isKnownCheckType(t string) bool {
 	switch t {
-	case "Arena", "Fid", "Idx", "Duration", "Bytes", "Money", "Self", "void", "bool", "str", "vec4f", "vec4i", "vec16u8", "mat4f":
+	case "Arena", "Fid", "Idx", "Duration", "Bytes", "Money", "Self", "void", "bool", "str", "vec4f", "vec4i", "vec16u8", "mat4f", "Vec", "Mask":
 		return true
 	}
 	return false

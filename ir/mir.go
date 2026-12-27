@@ -445,6 +445,7 @@ type ForRange struct {
 	End       Expr
 	Inclusive bool
 	Parallel  bool
+	VecPlan   *VectorPlan `json:"vec_plan,omitempty"`
 	Body      []Stmt
 }
 
@@ -842,9 +843,12 @@ func (e *SliceSub) IsFullByteArrayView() bool {
 }
 
 type SimdOp struct {
-	Op   string // "splat", "add", "sub", "mul", "fma", "dot", "min", "max", "swizzle", "load", "store"
-	Args []Expr
-	Ty   Type
+	Op      string  // "splat", "load", "store", "add", "sub", "mul", "div", "fma", "dot", "min", "max", "eq", "ne", "lt", "le", "gt", "ge", "select", "any", "all", "count", "reduce_add", "reduce_mul", "reduce_min", "reduce_max", "gather", "scatter", "shuffle", "sat_add", "sat_sub", "sat_mul", "from_legacy", "to_legacy"
+	Args    []Expr
+	Ty      Type
+	Indices []uint8 `json:"indices,omitempty"`
+	Ordered bool    `json:"ordered,omitempty"`
+	Active  Expr    `json:"active,omitempty"`
 }
 
 func (e *SimdOp) Type() Type { return e.Ty }
@@ -1092,6 +1096,7 @@ func (m *Module) DCE(target Target, onlyExports ...string) *Module {
 			for _, a := range ex.Args {
 				scanExpr(a)
 			}
+			scanExpr(ex.Active)
 		case *MathUnary:
 			scanExpr(ex.Arg)
 		case *MathBinary:
@@ -1165,6 +1170,11 @@ func (m *Module) DCE(target Target, onlyExports ...string) *Module {
 			case *MemStore:
 				scanExpr(s.Addr)
 				scanExpr(s.Val)
+			case *SimdStore:
+				scanExpr(s.Base)
+				scanExpr(s.Index)
+				scanExpr(s.Value)
+				scanExpr(s.Mask)
 			case *MemCopy:
 				scanExpr(s.Dst)
 				scanExpr(s.Src)
@@ -1340,6 +1350,7 @@ func (f *Func) DirectCallees() []string {
 			for _, a := range ex.Args {
 				walkE(a)
 			}
+			walkE(ex.Active)
 		case *MathUnary:
 			walkE(ex.Arg)
 		case *MathBinary:
@@ -1399,6 +1410,11 @@ func (f *Func) DirectCallees() []string {
 			case *MemStore:
 				walkE(s.Addr)
 				walkE(s.Val)
+			case *SimdStore:
+				walkE(s.Base)
+				walkE(s.Index)
+				walkE(s.Value)
+				walkE(s.Mask)
 			case *MemCopy:
 				walkE(s.Dst)
 				walkE(s.Src)

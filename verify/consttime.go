@@ -431,7 +431,7 @@ func ctExprTainted(ms *ctModuleState, fnName string, e ir.Expr) bool {
 				return true
 			}
 		}
-		return false
+		return ctExprTainted(ms, fnName, ex.Active)
 	case *ir.MathUnary:
 		return ctExprTainted(ms, fnName, ex.Arg)
 	case *ir.MathBinary:

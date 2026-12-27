@@ -538,6 +538,9 @@ func exprHasConcurrency(ex ir.Expr) bool {
 				return true
 			}
 		}
+		if exprHasConcurrency(x.Active) {
+			return true
+		}
 	case *ir.MathUnary:
 		return exprHasConcurrency(x.Arg)
 	case *ir.MathBinary:
@@ -579,6 +582,10 @@ func stmtsHaveConcurrency(stmts []ir.Stmt) bool {
 			}
 		case *ir.MemStore:
 			if exprHasConcurrency(s.Addr) || exprHasConcurrency(s.Val) {
+				return true
+			}
+		case *ir.SimdStore:
+			if exprHasConcurrency(s.Base) || exprHasConcurrency(s.Index) || exprHasConcurrency(s.Value) || exprHasConcurrency(s.Mask) {
 				return true
 			}
 		case *ir.MemCopy:

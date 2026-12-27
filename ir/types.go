@@ -176,6 +176,10 @@ const (
 	TypeI128
 	TypeU128
 	TypeErrorSet // canonical sorted typed error set (appended to preserve TypeKind values)
+
+	// Appended portable SIMD types
+	TypeVec  // portable SIMD vector Vec<T, N>
+	TypeMask // portable SIMD mask Mask<N> (canonical 0x00 / 0xff bytes)
 )
 
 // Type represents a resolved static type in Kuda's Typed MIR.
@@ -562,6 +566,13 @@ func (t Type) String() string {
 			return "chan<" + "invalid>"
 		}
 		return "chan<" + t.Elem.String() + ">"
+	case TypeVec:
+		if t.Elem == nil {
+			return fmt.Sprintf("Vec<invalid, %d>", t.ArrayLen)
+		}
+		return fmt.Sprintf("Vec<%s, %d>", t.Elem.String(), t.ArrayLen)
+	case TypeMask:
+		return fmt.Sprintf("Mask<%d>", t.ArrayLen)
 	case TypeStruct, TypeEnum, TypeErrorSet:
 		return t.Name
 	case TypeTuple:
@@ -793,7 +804,7 @@ func (t Type) IsUnit() bool {
 }
 
 func (t Type) IsSIMD() bool {
-	return t.Kind == TypeVec4f || t.Kind == TypeVec4i || t.Kind == TypeVec16u8 || t.Kind == TypeMat4f
+	return t.Kind == TypeVec4f || t.Kind == TypeVec4i || t.Kind == TypeVec16u8 || t.Kind == TypeMat4f || t.Kind == TypeVec || t.Kind == TypeMask
 }
 
 // IsLinear reports whether t is a move-only linear resource handle (must be consumed).
@@ -825,11 +836,13 @@ func (t Type) Equal(o Type) bool {
 			}
 		}
 		return true
-	case TypeSlice, TypeArray, TypePtr, TypeRef, TypeOptional, TypeIdx, TypeChan:
+	case TypeSlice, TypeArray, TypePtr, TypeRef, TypeOptional, TypeIdx, TypeChan, TypeVec:
 		if t.Elem == nil || o.Elem == nil {
 			return t.Elem == o.Elem
 		}
 		return t.Elem.Equal(*o.Elem)
+	case TypeMask:
+		return t.ArrayLen == o.ArrayLen
 	case TypeResult:
 		if (t.Elem == nil) != (o.Elem == nil) {
 			return false
@@ -882,6 +895,24 @@ func TypeSizeAlign(t Type, ptrSize uint32, structs map[string]*StructDef, enums 
 		return 16, 16, true
 	case TypeMat4f:
 		return 64, 16, true
+	case TypeVec:
+		if t.Elem == nil {
+			return 0, 0, false
+		}
+		es, ea, eok := TypeSizeAlign(*t.Elem, ptrSize, structs, enums)
+		if !eok {
+			return 0, 0, false
+		}
+		size := uint64(es) * uint64(t.ArrayLen)
+		if size > 64 || size == 0 {
+			return 0, 0, false
+		}
+		return uint32(size), ea, true
+	case TypeMask:
+		if !ValidVecLanes(t.ArrayLen) {
+			return 0, 0, false
+		}
+		return t.ArrayLen, 1, true
 	case TypeArray:
 		if t.Elem == nil {
 			return 0, 0, false

@@ -295,6 +295,11 @@ func (cg *codegen) collectReachable() {
 				scanExpr(s.Base)
 				scanExpr(s.Index)
 				scanExpr(s.Val)
+			case *ir.SimdStore:
+				scanExpr(s.Base)
+				scanExpr(s.Index)
+				scanExpr(s.Value)
+				scanExpr(s.Mask)
 			case *ir.MemStore:
 				if !scalarStore(s) {
 					cg.feat.memOps = true
@@ -649,6 +654,8 @@ func (cg *codegen) goType(t ir.Type) string {
 		return "kdVec16u8"
 	case ir.TypeMat4f:
 		return "kdMat4f"
+	case ir.TypeVec, ir.TypeMask:
+		return portableVecGoType(t)
 	case ir.TypeArena:
 		return "*kdArena"
 	case ir.TypeChan:
@@ -1883,6 +1890,8 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 		}
 		fe.indent(depth)
 		fmt.Fprintf(fe.b, "%s[%s] = %s\n", base, idx, v)
+	case *ir.SimdStore:
+		return fe.emitSimdStore(s, depth)
 	case *ir.MemStore:
 		addr, err := fe.emitExpr(s.Addr, depth)
 		if err != nil {
@@ -2454,6 +2463,9 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if x.Base.Type().IsMask() {
+			return fmt.Sprintf("((%s)[%s] != 0)", base, idx), nil
+		}
 		return fmt.Sprintf("(%s)[%s]", base, idx), nil
 	case *ir.TupleLit:
 		parts := make([]string, 0, len(x.Elems))
@@ -2939,6 +2951,9 @@ func (fe *fnEmit) emitSimd(x *ir.SimdOp, depth int) (string, error) {
 			return "", err
 		}
 		args[i] = av
+	}
+	if isPortableVecSimd(x) {
+		return fe.emitPortableVecSimd(x, args)
 	}
 	switch x.Op {
 	case "make":
