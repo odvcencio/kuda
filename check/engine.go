@@ -1619,6 +1619,24 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 	}
 
 	var checkStmts func([]*StmtHIR)
+	checkInner := func(stmts []*StmtHIR) {
+		savedScope := make(map[string]string, len(scope))
+		for k, v := range scope {
+			savedScope[k] = v
+		}
+		savedMut := make(map[string]bool, len(mutScope))
+		for k, v := range mutScope {
+			savedMut[k] = v
+		}
+		savedSOA := make(map[string]string, len(soaVars))
+		for k, v := range soaVars {
+			savedSOA[k] = v
+		}
+		checkStmts(stmts)
+		scope = savedScope
+		mutScope = savedMut
+		soaVars = savedSOA
+	}
 	var eval func(e *ExprHIR, expected string) string
 
 	eval = func(e *ExprHIR, expected string) string {
@@ -2263,12 +2281,12 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			if got := eval(e.Left, "bool"); got != "" && got != "bool" {
 				emit("KD2004", e.Line, e.Col, "if condition requires bool, got "+got, "")
 			}
-			checkStmts(e.Then)
+			checkInner(e.Then)
 			t1 := ""
 			if e.Right != nil {
 				t1 = eval(e.Right, expected)
 			}
-			checkStmts(e.Else)
+			checkInner(e.Else)
 			if e.Extra != nil {
 				_ = eval(e.Extra, expected)
 			}
@@ -2321,7 +2339,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				if arm.Guard != nil {
 					_ = eval(arm.Guard, "bool")
 				}
-				checkStmts(arm.Body)
+				checkInner(arm.Body)
 				if arm.Value != nil {
 					if t := eval(arm.Value, expected); resTy == "" {
 						resTy = t
@@ -2403,7 +2421,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			case StmtFail:
 				_ = eval(s.Expr, "")
 			case StmtDefer:
-				checkStmts(s.Body)
+				checkInner(s.Body)
 				if s.Expr != nil {
 					_ = eval(s.Expr, "")
 				}
@@ -2411,7 +2429,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				_ = eval(s.Expr, "Bytes")
 				prev, had := scope[s.Name]
 				scope[s.Name] = "Arena"
-				checkStmts(s.Body)
+				checkInner(s.Body)
 				if had {
 					scope[s.Name] = prev
 				} else {
@@ -2419,7 +2437,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 			case StmtRfork:
 				_ = eval(s.Expr, "")
-				checkStmts(s.Body)
+				checkInner(s.Body)
 			case StmtMount, StmtBind:
 				_ = eval(s.Expr, "")
 				_ = eval(s.Target, "")
@@ -2437,12 +2455,12 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				if got := eval(s.Expr, "bool"); got != "" && got != "bool" {
 					emit("KD2004", s.Line, s.Col, "while condition requires bool, got "+got, "")
 				}
-				checkStmts(s.Body)
+				checkInner(s.Body)
 			case StmtGuard:
 				if got := eval(s.Expr, "bool"); got != "" && got != "bool" {
 					emit("KD2004", s.Line, s.Col, "guard condition requires bool, got "+got, "")
 				}
-				checkStmts(s.Body)
+				checkInner(s.Body)
 				if !checkStmtsDiverges(s.Body) {
 					emit("KD2004", s.Line, s.Col, "`guard` else block must diverge on every path",
 						"end the `guard ... else` block with `return`, `break`, `continue`, or `fail`")
@@ -2494,7 +2512,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					itTy = "usize"
 				}
 				scope[s.Name] = itTy
-				checkStmts(s.Body)
+				checkInner(s.Body)
 				if had {
 					scope[s.Name] = prev
 				} else {
@@ -2513,7 +2531,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					if got := eval(s.Expr, ""); got != "" && got != "Duration" {
 						emit("KD2004", s.Line, s.Col, "alt timeout requires Duration, got "+got, "")
 					}
-					checkStmts(s.Body)
+					checkInner(s.Body)
 				case "recv":
 					chTy := eval(s.Expr, "")
 					elemTy := "any"
@@ -2522,7 +2540,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					}
 					prev, had := scope[s.Name]
 					scope[s.Name] = elemTy
-					checkStmts(s.Body)
+					checkInner(s.Body)
 					if had {
 						scope[s.Name] = prev
 					} else {
@@ -2531,12 +2549,12 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				case "send":
 					_ = eval(s.Expr, "")
 					_ = eval(s.Target, "")
-					checkStmts(s.Body)
+					checkInner(s.Body)
 				default:
-					checkStmts(s.Body)
+					checkInner(s.Body)
 				}
 			case StmtPar:
-				checkStmts(s.Body)
+				checkInner(s.Body)
 			case StmtExpr:
 				if s.Target != nil {
 					_ = eval(s.Target, "")
@@ -2754,6 +2772,22 @@ func builtinScopedReturn(scope, name, expected string) string {
 		return "![]u8"
 	case "fs.munmap":
 		return "void"
+	case "fs.open_append", "fs.open_rw", "fs.open_ro":
+		return "!i32"
+	case "fs.pread", "fs.pwrite", "fs.append":
+		return "!usize"
+	case "fs.fsize":
+		return "!u64"
+	case "fs.fsync", "fs.truncate", "fs.rename", "fs.sync_dir", "fs.mkdir_all":
+		return "!void"
+	case "fs.close", "net.close":
+		return "void"
+	case "net.listen", "net.accept", "net.accept_timeout", "net.dial":
+		return "!i32"
+	case "net.local_port":
+		return "!u16"
+	case "net.read", "net.read_timeout", "net.write":
+		return "!usize"
 	case "io.read_stdin":
 		return "[]u8"
 	case "rand.u64":

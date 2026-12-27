@@ -1,0 +1,580 @@
+package c23
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/odvcencio/kuda/ir"
+)
+
+// emitIOResultTypes emits self-contained C23 result structs used by the opt-in
+// zero-alloc durable storage (`fs.*`) and TCP socket (`net.*`) runtimes so they
+// never depend on pre-type compound typedef ordering.
+func emitIOResultTypes(b *strings.Builder) {
+	b.WriteString(`#ifndef KD_IO_RES_TYPES_DEFINED
+#define KD_IO_RES_TYPES_DEFINED 1
+typedef struct { int32_t err; int32_t val; } kd_io_res_i32;
+typedef struct { int32_t err; uint16_t val; } kd_io_res_u16;
+typedef struct { int32_t err; size_t val; } kd_io_res_usize;
+typedef struct { int32_t err; uint64_t val; } kd_io_res_u64;
+typedef struct { int32_t err; } kd_io_res_void;
+
+[[maybe_unused]] static inline int32_t kd_io_copy_path(kd_str_t s, char out[4096]) {
+    if (!s.ptr || s.len == 0 || s.len >= 4096u) return 22; /* EINVAL */
+    for (size_t i = 0; i < s.len; ++i) {
+        if (s.ptr[i] == 0) return 22; /* EINVAL */
+        out[i] = (char)s.ptr[i];
+    }
+    out[s.len] = '\0';
+    return 0;
+}
+#endif /* KD_IO_RES_TYPES_DEFINED */
+
+`)
+}
+
+// emitDurableFSRuntime emits the opt-in, zero-heap-allocation POSIX durable
+// file-descriptor storage helpers gated behind `#ifdef KD_NEED_DURABLE_FS`.
+func emitDurableFSRuntime(b *strings.Builder) {
+	emitIOResultTypes(b)
+	b.WriteString(`#define KD_NEED_DURABLE_FS 1
+#ifdef KD_NEED_DURABLE_FS
+#if !defined(_WIN32)
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+[[maybe_unused]] static inline kd_io_res_i32 kd_fs_open_flags(kd_str_t path, int flags, mode_t mode) {
+    char p[4096];
+    int32_t cerr = kd_io_copy_path(path, p);
+    if (cerr != 0) return (kd_io_res_i32){ .err = cerr, .val = -1 };
+    for (;;) {
+        int fd = open(p, flags, mode);
+        if (fd >= 0) return (kd_io_res_i32){ .err = 0, .val = (int32_t)fd };
+        if (errno == EINTR) continue;
+        return (kd_io_res_i32){ .err = errno ? errno : 5, .val = -1 };
+    }
+}
+
+[[maybe_unused]] static inline kd_io_res_i32 kd_fs_open_append(kd_str_t path) {
+    return kd_fs_open_flags(path, O_RDWR | O_CREAT | O_APPEND, 0600);
+}
+
+[[maybe_unused]] static inline kd_io_res_i32 kd_fs_open_rw(kd_str_t path) {
+    return kd_fs_open_flags(path, O_RDWR | O_CREAT, 0600);
+}
+
+[[maybe_unused]] static inline kd_io_res_i32 kd_fs_open_ro(kd_str_t path) {
+    return kd_fs_open_flags(path, O_RDONLY, 0);
+}
+
+[[maybe_unused]] static inline kd_io_res_usize kd_fs_pread(int32_t fd, uint64_t offset, uint8_t *buf, size_t len) {
+    if (fd < 0) return (kd_io_res_usize){ .err = 9, .val = 0 }; /* EBADF */
+    if (len == 0) return (kd_io_res_usize){ .err = 0, .val = 0 };
+    if (!buf) return (kd_io_res_usize){ .err = 22, .val = 0 };
+    if (offset > (uint64_t)INT64_MAX) return (kd_io_res_usize){ .err = 22, .val = 0 };
+    for (;;) {
+        ssize_t n = pread(fd, buf, len, (off_t)offset);
+        if (n >= 0) return (kd_io_res_usize){ .err = 0, .val = (size_t)n };
+        if (errno == EINTR) continue;
+        return (kd_io_res_usize){ .err = errno ? errno : 5, .val = 0 };
+    }
+}
+
+[[maybe_unused]] static inline kd_io_res_usize kd_fs_pwrite(int32_t fd, uint64_t offset, const uint8_t *data, size_t len) {
+    if (fd < 0) return (kd_io_res_usize){ .err = 9, .val = 0 };
+    if (len == 0) return (kd_io_res_usize){ .err = 0, .val = 0 };
+    if (!data) return (kd_io_res_usize){ .err = 22, .val = 0 };
+    size_t off = 0;
+    while (off < len) {
+        if (offset > (uint64_t)INT64_MAX - (uint64_t)off) return (kd_io_res_usize){ .err = 22, .val = off };
+        ssize_t n = pwrite(fd, data + off, len - off, (off_t)(offset + (uint64_t)off));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return (kd_io_res_usize){ .err = errno ? errno : 5, .val = off };
+        }
+        if (n == 0) return (kd_io_res_usize){ .err = 5, .val = off };
+        off += (size_t)n;
+    }
+    return (kd_io_res_usize){ .err = 0, .val = off };
+}
+
+[[maybe_unused]] static inline kd_io_res_usize kd_fs_append(int32_t fd, const uint8_t *data, size_t len) {
+    if (fd < 0) return (kd_io_res_usize){ .err = 9, .val = 0 };
+    if (len == 0) return (kd_io_res_usize){ .err = 0, .val = 0 };
+    if (!data) return (kd_io_res_usize){ .err = 22, .val = 0 };
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return (kd_io_res_usize){ .err = errno ? errno : 5, .val = off };
+        }
+        if (n == 0) return (kd_io_res_usize){ .err = 5, .val = off };
+        off += (size_t)n;
+    }
+    return (kd_io_res_usize){ .err = 0, .val = off };
+}
+
+[[maybe_unused]] static inline kd_io_res_void kd_fs_fsync(int32_t fd) {
+    if (fd < 0) return (kd_io_res_void){ .err = 9 };
+    for (;;) {
+        if (fsync(fd) == 0) return (kd_io_res_void){ .err = 0 };
+        if (errno == EINTR) continue;
+        return (kd_io_res_void){ .err = errno ? errno : 5 };
+    }
+}
+
+[[maybe_unused]] static inline kd_io_res_u64 kd_fs_fsize(int32_t fd) {
+    if (fd < 0) return (kd_io_res_u64){ .err = 9, .val = 0 };
+    struct stat st;
+    if (fstat(fd, &st) != 0) return (kd_io_res_u64){ .err = errno ? errno : 5, .val = 0 };
+    if (st.st_size < 0) return (kd_io_res_u64){ .err = 5, .val = 0 };
+    return (kd_io_res_u64){ .err = 0, .val = (uint64_t)st.st_size };
+}
+
+[[maybe_unused]] static inline kd_io_res_void kd_fs_truncate(int32_t fd, uint64_t size) {
+    if (fd < 0) return (kd_io_res_void){ .err = 9 };
+    if (size > (uint64_t)INT64_MAX) return (kd_io_res_void){ .err = 22 };
+    for (;;) {
+        if (ftruncate(fd, (off_t)size) == 0) return (kd_io_res_void){ .err = 0 };
+        if (errno == EINTR) continue;
+        return (kd_io_res_void){ .err = errno ? errno : 5 };
+    }
+}
+
+[[maybe_unused]] static inline kd_io_res_void kd_fs_rename(kd_str_t old_path, kd_str_t new_path) {
+    char op[4096], np[4096];
+    int32_t e1 = kd_io_copy_path(old_path, op);
+    if (e1 != 0) return (kd_io_res_void){ .err = e1 };
+    int32_t e2 = kd_io_copy_path(new_path, np);
+    if (e2 != 0) return (kd_io_res_void){ .err = e2 };
+    if (rename(op, np) == 0) return (kd_io_res_void){ .err = 0 };
+    return (kd_io_res_void){ .err = errno ? errno : 5 };
+}
+
+[[maybe_unused]] static inline kd_io_res_void kd_fs_sync_dir(kd_str_t dir_path) {
+    char p[4096];
+    int32_t cerr = kd_io_copy_path(dir_path, p);
+    if (cerr != 0) return (kd_io_res_void){ .err = cerr };
+    int flags = O_RDONLY;
+#ifdef O_DIRECTORY
+    flags |= O_DIRECTORY;
+#endif
+    int dfd = -1;
+    for (;;) {
+        dfd = open(p, flags, 0);
+        if (dfd >= 0) break;
+        if (errno == EINTR) continue;
+        return (kd_io_res_void){ .err = errno ? errno : 5 };
+    }
+    int32_t err = 0;
+    for (;;) {
+        if (fsync(dfd) == 0) break;
+        if (errno == EINTR) continue;
+        err = errno ? errno : 5;
+        break;
+    }
+    (void)close(dfd);
+    return (kd_io_res_void){ .err = err };
+}
+
+[[maybe_unused]] static inline kd_io_res_void kd_fs_mkdir_all(kd_str_t path) {
+    char p[4096];
+    int32_t cerr = kd_io_copy_path(path, p);
+    if (cerr != 0) return (kd_io_res_void){ .err = cerr };
+    size_t n = path.len;
+    while (n > 1 && p[n - 1] == '/') {
+        p[--n] = '\0';
+    }
+    for (size_t i = 1; i <= n; ++i) {
+        if (i == n || p[i] == '/') {
+            char saved = p[i];
+            p[i] = '\0';
+            if (p[0] != '\0' && !(p[0] == '/' && p[1] == '\0')) {
+                if (mkdir(p, 0700) != 0) {
+                    if (errno == EEXIST) {
+                        struct stat st;
+                        if (stat(p, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                            p[i] = saved;
+                            return (kd_io_res_void){ .err = 20 }; /* ENOTDIR */
+                        }
+                    } else {
+                        int e = errno ? errno : 5;
+                        p[i] = saved;
+                        return (kd_io_res_void){ .err = e };
+                    }
+                }
+            }
+            p[i] = saved;
+        }
+    }
+    return (kd_io_res_void){ .err = 0 };
+}
+
+[[maybe_unused]] static inline void kd_fs_close(int32_t fd) {
+    if (fd >= 0) (void)close(fd);
+}
+#else
+[[maybe_unused]] static inline kd_io_res_i32 kd_fs_open_append(kd_str_t p) { (void)p; return (kd_io_res_i32){ .err = 95, .val = -1 }; }
+[[maybe_unused]] static inline kd_io_res_i32 kd_fs_open_rw(kd_str_t p) { (void)p; return (kd_io_res_i32){ .err = 95, .val = -1 }; }
+[[maybe_unused]] static inline kd_io_res_i32 kd_fs_open_ro(kd_str_t p) { (void)p; return (kd_io_res_i32){ .err = 95, .val = -1 }; }
+[[maybe_unused]] static inline kd_io_res_usize kd_fs_pread(int32_t f, uint64_t o, uint8_t *b, size_t l) { (void)f; (void)o; (void)b; (void)l; return (kd_io_res_usize){ .err = 95, .val = 0 }; }
+[[maybe_unused]] static inline kd_io_res_usize kd_fs_pwrite(int32_t f, uint64_t o, const uint8_t *d, size_t l) { (void)f; (void)o; (void)d; (void)l; return (kd_io_res_usize){ .err = 95, .val = 0 }; }
+[[maybe_unused]] static inline kd_io_res_usize kd_fs_append(int32_t f, const uint8_t *d, size_t l) { (void)f; (void)d; (void)l; return (kd_io_res_usize){ .err = 95, .val = 0 }; }
+[[maybe_unused]] static inline kd_io_res_void kd_fs_fsync(int32_t f) { (void)f; return (kd_io_res_void){ .err = 95 }; }
+[[maybe_unused]] static inline kd_io_res_u64 kd_fs_fsize(int32_t f) { (void)f; return (kd_io_res_u64){ .err = 95, .val = 0 }; }
+[[maybe_unused]] static inline kd_io_res_void kd_fs_truncate(int32_t f, uint64_t s) { (void)f; (void)s; return (kd_io_res_void){ .err = 95 }; }
+[[maybe_unused]] static inline kd_io_res_void kd_fs_rename(kd_str_t o, kd_str_t n) { (void)o; (void)n; return (kd_io_res_void){ .err = 95 }; }
+[[maybe_unused]] static inline kd_io_res_void kd_fs_sync_dir(kd_str_t d) { (void)d; return (kd_io_res_void){ .err = 95 }; }
+[[maybe_unused]] static inline kd_io_res_void kd_fs_mkdir_all(kd_str_t p) { (void)p; return (kd_io_res_void){ .err = 95 }; }
+[[maybe_unused]] static inline void kd_fs_close(int32_t f) { (void)f; }
+#endif
+#endif /* KD_NEED_DURABLE_FS */
+
+`)
+}
+
+// emitNetIORuntime emits the opt-in, zero-heap-allocation, fiber-aware POSIX
+// TCP networking helpers gated behind `#ifdef KD_NEED_NET_IO`. Emitted after
+// `emitFiberConcurrencyRuntime` so cooperative `kd_fiber_timeout` waiting is
+// available whenever a socket call executes inside a Kuda M:N fiber.
+func emitNetIORuntime(b *strings.Builder) {
+	emitIOResultTypes(b)
+	b.WriteString(`#define KD_NEED_NET_IO 1
+#ifdef KD_NEED_NET_IO
+#if !defined(_WIN32)
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#define KD_NET_ETIMEDOUT 110
+
+[[maybe_unused]] static inline int64_t kd_net_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+[[maybe_unused]] static inline int32_t kd_net_set_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return errno ? errno : 5;
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) return errno ? errno : 5;
+    return 0;
+}
+
+[[maybe_unused]] static inline void kd_net_set_nodelay(int fd) {
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, (socklen_t)sizeof(one));
+#ifdef SO_NOSIGPIPE
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
+#endif
+}
+
+[[maybe_unused]] static inline int32_t kd_net_parse_ipv4_addr(kd_str_t addr, struct sockaddr_in *out) {
+    if (!addr.ptr || addr.len == 0 || addr.len >= 64u || !out) return 22;
+    char buf[64];
+    int colon = -1;
+    for (size_t i = 0; i < addr.len; ++i) {
+        if (addr.ptr[i] == 0) return 22;
+        if (addr.ptr[i] == ':') {
+            if (colon >= 0) return 22;
+            colon = (int)i;
+        }
+        buf[i] = (char)addr.ptr[i];
+    }
+    buf[addr.len] = '\0';
+    if (colon < 0 || (size_t)(colon + 1) >= addr.len) return 22;
+    uint32_t port = 0;
+    for (size_t i = (size_t)(colon + 1); i < addr.len; ++i) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c < '0' || c > '9') return 22;
+        port = port * 10u + (uint32_t)(c - '0');
+        if (port > 65535u) return 22;
+    }
+    memset(out, 0, sizeof(*out));
+    out->sin_family = AF_INET;
+    out->sin_port = htons((uint16_t)port);
+    if (colon == 0) {
+        out->sin_addr.s_addr = htonl(INADDR_ANY);
+        return 0;
+    }
+    buf[colon] = '\0';
+    if (inet_pton(AF_INET, buf, &out->sin_addr) != 1) return 22;
+    return 0;
+}
+
+/* Cooperatively yields inside M:N fibers (250us probe slice) so OS worker threads
+   never block on slow peers; falls back to blocking poll outside fibers. */
+[[maybe_unused]] static inline int32_t kd_net_wait_fd(int fd, short events, int64_t timeout_ms) {
+    int64_t deadline_ns = 0;
+    if (timeout_ms >= 0) {
+        deadline_ns = kd_net_now_ns() + timeout_ms * 1000000LL;
+    }
+#ifdef KD_FIBER_RUNTIME_INCLUDED
+    kd_fiber_worker_t *w = kd_fiber_get_worker();
+    if (w && w->sched && w->cur_id >= 0) {
+        for (;;) {
+            struct pollfd pfd = { .fd = fd, .events = events, .revents = 0 };
+            int rc = poll(&pfd, 1, 0);
+            if (rc > 0) return 0;
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                return errno ? errno : 5;
+            }
+            int64_t step_ns = 250000LL;
+            if (timeout_ms >= 0) {
+                int64_t rem_ns = deadline_ns - kd_net_now_ns();
+                if (rem_ns <= 0) return KD_NET_ETIMEDOUT;
+                if (rem_ns < step_ns) step_ns = rem_ns;
+            }
+            kd_fiber_timeout(w->sched, step_ns);
+            w = kd_fiber_get_worker();
+            if (!w || !w->sched || w->cur_id < 0) break;
+        }
+    }
+#endif
+    for (;;) {
+        int wait_ms = -1;
+        if (timeout_ms >= 0) {
+            int64_t rem_ns = deadline_ns - kd_net_now_ns();
+            if (rem_ns <= 0) return KD_NET_ETIMEDOUT;
+            int64_t ms = (rem_ns + 999999LL) / 1000000LL;
+            wait_ms = ms > (int64_t)0x7fffffff ? 0x7fffffff : (int)ms;
+        }
+        struct pollfd pfd = { .fd = fd, .events = events, .revents = 0 };
+        int rc = poll(&pfd, 1, wait_ms);
+        if (rc > 0) return 0;
+        if (rc == 0) return KD_NET_ETIMEDOUT;
+        if (errno == EINTR) continue;
+        return errno ? errno : 5;
+    }
+}
+
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_listen(kd_str_t addr) {
+    struct sockaddr_in sa;
+    int32_t perr = kd_net_parse_ipv4_addr(addr, &sa);
+    if (perr != 0) return (kd_io_res_i32){ .err = perr, .val = -1 };
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return (kd_io_res_i32){ .err = errno ? errno : 5, .val = -1 };
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one));
+#ifdef SO_NOSIGPIPE
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
+#endif
+    int32_t nerr = kd_net_set_nonblock(fd);
+    if (nerr != 0) { (void)close(fd); return (kd_io_res_i32){ .err = nerr, .val = -1 }; }
+    if (bind(fd, (const struct sockaddr *)&sa, (socklen_t)sizeof(sa)) != 0) {
+        int e = errno ? errno : 5;
+        (void)close(fd);
+        return (kd_io_res_i32){ .err = e, .val = -1 };
+    }
+    if (listen(fd, 128) != 0) {
+        int e = errno ? errno : 5;
+        (void)close(fd);
+        return (kd_io_res_i32){ .err = e, .val = -1 };
+    }
+    return (kd_io_res_i32){ .err = 0, .val = (int32_t)fd };
+}
+
+[[maybe_unused]] static inline kd_io_res_u16 kd_net_local_port(int32_t fd) {
+    if (fd < 0) return (kd_io_res_u16){ .err = 9, .val = 0 };
+    struct sockaddr_in sa;
+    socklen_t slen = (socklen_t)sizeof(sa);
+    if (getsockname(fd, (struct sockaddr *)&sa, &slen) != 0) {
+        return (kd_io_res_u16){ .err = errno ? errno : 5, .val = 0 };
+    }
+    return (kd_io_res_u16){ .err = 0, .val = ntohs(sa.sin_port) };
+}
+
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_accept_impl(int32_t lfd, int64_t timeout_ms) {
+    if (lfd < 0) return (kd_io_res_i32){ .err = 9, .val = -1 };
+    int64_t deadline_ns = timeout_ms >= 0 ? kd_net_now_ns() + timeout_ms * 1000000LL : 0;
+    for (;;) {
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd >= 0) {
+            int32_t nerr = kd_net_set_nonblock(cfd);
+            if (nerr != 0) { (void)close(cfd); return (kd_io_res_i32){ .err = nerr, .val = -1 }; }
+            kd_net_set_nodelay(cfd);
+            return (kd_io_res_i32){ .err = 0, .val = (int32_t)cfd };
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            int64_t rem_ms = -1;
+            if (timeout_ms >= 0) {
+                int64_t rem_ns = deadline_ns - kd_net_now_ns();
+                if (rem_ns <= 0) return (kd_io_res_i32){ .err = KD_NET_ETIMEDOUT, .val = -1 };
+                rem_ms = (rem_ns + 999999LL) / 1000000LL;
+            }
+            int32_t werr = kd_net_wait_fd(lfd, POLLIN, rem_ms);
+            if (werr != 0) return (kd_io_res_i32){ .err = werr, .val = -1 };
+            continue;
+        }
+        return (kd_io_res_i32){ .err = errno ? errno : 5, .val = -1 };
+    }
+}
+
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_accept(int32_t lfd) {
+    return kd_net_accept_impl(lfd, -1);
+}
+
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_accept_timeout(int32_t lfd, uint32_t timeout_ms) {
+    return kd_net_accept_impl(lfd, (int64_t)timeout_ms);
+}
+
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_dial(kd_str_t addr) {
+    struct sockaddr_in sa;
+    int32_t perr = kd_net_parse_ipv4_addr(addr, &sa);
+    if (perr != 0) return (kd_io_res_i32){ .err = perr, .val = -1 };
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return (kd_io_res_i32){ .err = errno ? errno : 5, .val = -1 };
+    int32_t nerr = kd_net_set_nonblock(fd);
+    if (nerr != 0) { (void)close(fd); return (kd_io_res_i32){ .err = nerr, .val = -1 }; }
+    kd_net_set_nodelay(fd);
+    int rc = connect(fd, (const struct sockaddr *)&sa, (socklen_t)sizeof(sa));
+    if (rc == 0) return (kd_io_res_i32){ .err = 0, .val = (int32_t)fd };
+    if (errno != EINPROGRESS) {
+        int e = errno ? errno : 5;
+        (void)close(fd);
+        return (kd_io_res_i32){ .err = e, .val = -1 };
+    }
+    int32_t werr = kd_net_wait_fd(fd, POLLOUT, 5000);
+    if (werr != 0) { (void)close(fd); return (kd_io_res_i32){ .err = werr, .val = -1 }; }
+    int so_err = 0;
+    socklen_t slen = (socklen_t)sizeof(so_err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0) {
+        int e = errno ? errno : 5;
+        (void)close(fd);
+        return (kd_io_res_i32){ .err = e, .val = -1 };
+    }
+    if (so_err != 0) { (void)close(fd); return (kd_io_res_i32){ .err = (int32_t)so_err, .val = -1 }; }
+    return (kd_io_res_i32){ .err = 0, .val = (int32_t)fd };
+}
+
+[[maybe_unused]] static inline kd_io_res_usize kd_net_read_impl(int32_t fd, uint8_t *buf, size_t len, int64_t timeout_ms) {
+    if (fd < 0) return (kd_io_res_usize){ .err = 9, .val = 0 };
+    if (len == 0) return (kd_io_res_usize){ .err = 0, .val = 0 };
+    if (!buf) return (kd_io_res_usize){ .err = 22, .val = 0 };
+    int64_t deadline_ns = timeout_ms >= 0 ? kd_net_now_ns() + timeout_ms * 1000000LL : 0;
+    for (;;) {
+        ssize_t n = read(fd, buf, len);
+        if (n >= 0) return (kd_io_res_usize){ .err = 0, .val = (size_t)n };
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            int64_t rem_ms = -1;
+            if (timeout_ms >= 0) {
+                int64_t rem_ns = deadline_ns - kd_net_now_ns();
+                if (rem_ns <= 0) return (kd_io_res_usize){ .err = KD_NET_ETIMEDOUT, .val = 0 };
+                rem_ms = (rem_ns + 999999LL) / 1000000LL;
+            }
+            int32_t werr = kd_net_wait_fd(fd, POLLIN, rem_ms);
+            if (werr != 0) return (kd_io_res_usize){ .err = werr, .val = 0 };
+            continue;
+        }
+        return (kd_io_res_usize){ .err = errno ? errno : 5, .val = 0 };
+    }
+}
+
+[[maybe_unused]] static inline kd_io_res_usize kd_net_read(int32_t fd, uint8_t *buf, size_t len) {
+    return kd_net_read_impl(fd, buf, len, -1);
+}
+
+[[maybe_unused]] static inline kd_io_res_usize kd_net_read_timeout(int32_t fd, uint8_t *buf, size_t len, uint32_t timeout_ms) {
+    return kd_net_read_impl(fd, buf, len, (int64_t)timeout_ms);
+}
+
+[[maybe_unused]] static inline kd_io_res_usize kd_net_write(int32_t fd, const uint8_t *data, size_t len) {
+    if (fd < 0) return (kd_io_res_usize){ .err = 9, .val = 0 };
+    if (len == 0) return (kd_io_res_usize){ .err = 0, .val = 0 };
+    if (!data) return (kd_io_res_usize){ .err = 22, .val = 0 };
+    int sflags = 0;
+#ifdef MSG_NOSIGNAL
+    sflags |= MSG_NOSIGNAL;
+#endif
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, data + off, len - off, sflags);
+        if (n > 0) { off += (size_t)n; continue; }
+        if (n == 0) return (kd_io_res_usize){ .err = 32, .val = off }; /* EPIPE */
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            int32_t werr = kd_net_wait_fd(fd, POLLOUT, -1);
+            if (werr != 0) return (kd_io_res_usize){ .err = werr, .val = off };
+            continue;
+        }
+        return (kd_io_res_usize){ .err = errno ? errno : 5, .val = off };
+    }
+    return (kd_io_res_usize){ .err = 0, .val = off };
+}
+
+[[maybe_unused]] static inline void kd_net_close(int32_t fd) {
+    if (fd >= 0) (void)close(fd);
+}
+#else
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_listen(kd_str_t a) { (void)a; return (kd_io_res_i32){ .err = 95, .val = -1 }; }
+[[maybe_unused]] static inline kd_io_res_u16 kd_net_local_port(int32_t f) { (void)f; return (kd_io_res_u16){ .err = 95, .val = 0 }; }
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_accept(int32_t f) { (void)f; return (kd_io_res_i32){ .err = 95, .val = -1 }; }
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_accept_timeout(int32_t f, uint32_t t) { (void)f; (void)t; return (kd_io_res_i32){ .err = 95, .val = -1 }; }
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_dial(kd_str_t a) { (void)a; return (kd_io_res_i32){ .err = 95, .val = -1 }; }
+[[maybe_unused]] static inline kd_io_res_usize kd_net_read(int32_t f, uint8_t *b, size_t l) { (void)f; (void)b; (void)l; return (kd_io_res_usize){ .err = 95, .val = 0 }; }
+[[maybe_unused]] static inline kd_io_res_usize kd_net_read_timeout(int32_t f, uint8_t *b, size_t l, uint32_t t) { (void)f; (void)b; (void)l; (void)t; return (kd_io_res_usize){ .err = 95, .val = 0 }; }
+[[maybe_unused]] static inline kd_io_res_usize kd_net_write(int32_t f, const uint8_t *d, size_t l) { (void)f; (void)d; (void)l; return (kd_io_res_usize){ .err = 95, .val = 0 }; }
+[[maybe_unused]] static inline void kd_net_close(int32_t f) { (void)f; }
+#endif
+#endif /* KD_NEED_NET_IO */
+
+`)
+}
+
+func (e *emitter) wrapIOResVal(ty ir.Type, rawCT, call string) string {
+	if ty.Kind != ir.TypeResult || ty.Elem == nil || ty.Elem.Kind == ir.TypeVoid {
+		return call
+	}
+	errCT := "int32_t"
+	if ty.ErrType != nil {
+		errCT = e.cType(*ty.ErrType)
+	}
+	return fmt.Sprintf("({ %s _kd_io = %s; (%s){ .err = (%s)_kd_io.err, .val = (%s)_kd_io.val }; })",
+		rawCT, call, e.cType(ty), errCT, e.cType(*ty.Elem))
+}
+
+func (e *emitter) wrapIOResVoid(ty ir.Type, call string) string {
+	if ty.Kind != ir.TypeResult {
+		return call
+	}
+	errCT := "int32_t"
+	if ty.ErrType != nil {
+		errCT = e.cType(*ty.ErrType)
+	}
+	return fmt.Sprintf("({ kd_io_res_void _kd_io = %s; (%s){ .err = (%s)_kd_io.err }; })",
+		call, e.cType(ty), errCT)
+}
+
+func (e *emitter) emitIOBufCall(fnName string, leadArgs []string, bufArgTy ir.Type, bufArg string, mutable bool, trailArgs ...string) string {
+	ptrCast := "(const uint8_t *)"
+	if mutable {
+		ptrCast = "(uint8_t *)(uintptr_t)"
+	}
+	prefix := ""
+	if len(leadArgs) > 0 {
+		prefix = strings.Join(leadArgs, ", ") + ", "
+	}
+	suffix := ""
+	if len(trailArgs) > 0 {
+		suffix = ", " + strings.Join(trailArgs, ", ")
+	}
+	if bufArgTy.Kind == ir.TypeArray {
+		return fmt.Sprintf("%s(%s%s(%s), sizeof(%s)%s)", fnName, prefix, ptrCast, bufArg, bufArg, suffix)
+	}
+	return fmt.Sprintf("({ %s _kd_iob = (%s); %s(%s%s_kd_iob.ptr, _kd_iob.len%s); })",
+		e.cType(bufArgTy), bufArg, fnName, prefix, ptrCast, suffix)
+}

@@ -855,6 +855,24 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 				x.FuncName == "fs::exists", x.FuncName == "fs::read_file", x.FuncName == "fs::write_file",
 				x.FuncName == "io::read_stdin", x.FuncName == "clock::wall_ns", x.FuncName == "rand::u64":
 				feat.needOSIO = true
+			case x.FuncName == "fs::open_append", x.FuncName == "fs::open_rw", x.FuncName == "fs::open_ro",
+				x.FuncName == "fs::pread", x.FuncName == "fs::pwrite", x.FuncName == "fs::append",
+				x.FuncName == "fs::fsync", x.FuncName == "fs::fsize", x.FuncName == "fs::truncate",
+				x.FuncName == "fs::rename", x.FuncName == "fs::sync_dir", x.FuncName == "fs::mkdir_all",
+				x.FuncName == "fs::close",
+				x.FuncName == "fs.open_append", x.FuncName == "fs.open_rw", x.FuncName == "fs.open_ro",
+				x.FuncName == "fs.pread", x.FuncName == "fs.pwrite", x.FuncName == "fs.append",
+				x.FuncName == "fs.fsync", x.FuncName == "fs.fsize", x.FuncName == "fs.truncate",
+				x.FuncName == "fs.rename", x.FuncName == "fs.sync_dir", x.FuncName == "fs.mkdir_all",
+				x.FuncName == "fs.close":
+				feat.needDurableFS = true
+			case x.FuncName == "net::listen", x.FuncName == "net::local_port", x.FuncName == "net::accept",
+				x.FuncName == "net::accept_timeout", x.FuncName == "net::dial", x.FuncName == "net::read",
+				x.FuncName == "net::read_timeout", x.FuncName == "net::write", x.FuncName == "net::close",
+				x.FuncName == "net.listen", x.FuncName == "net.local_port", x.FuncName == "net.accept",
+				x.FuncName == "net.accept_timeout", x.FuncName == "net.dial", x.FuncName == "net.read",
+				x.FuncName == "net.read_timeout", x.FuncName == "net.write", x.FuncName == "net.close":
+				feat.needNetIO = true
 			case strings.HasPrefix(x.FuncName, "atomic::"),
 				strings.HasPrefix(x.FuncName, "cancel::"),
 				x.FuncName == "os::cpu_count", x.FuncName == "par::cpu_count", x.FuncName == "sys::cpu_count", x.FuncName == "cpu::count":
@@ -3480,6 +3498,100 @@ func (e *emitter) emitCall(x *ir.Call) (string, error) {
 					call, e.cType(x.Ty), errCT, e.cType(*x.Ty.Elem)), nil
 			}
 			return call, nil
+		}
+	case "fs::open_append", "fs.open_append":
+		if e.feat.needDurableFS && len(args) == 1 {
+			return e.wrapIOResVal(x.Ty, "kd_io_res_i32", fmt.Sprintf("kd_fs_open_append(%s)", args[0])), nil
+		}
+	case "fs::open_rw", "fs.open_rw":
+		if e.feat.needDurableFS && len(args) == 1 {
+			return e.wrapIOResVal(x.Ty, "kd_io_res_i32", fmt.Sprintf("kd_fs_open_rw(%s)", args[0])), nil
+		}
+	case "fs::open_ro", "fs.open_ro":
+		if e.feat.needDurableFS && len(args) == 1 {
+			return e.wrapIOResVal(x.Ty, "kd_io_res_i32", fmt.Sprintf("kd_fs_open_ro(%s)", args[0])), nil
+		}
+	case "fs::pread", "fs.pread":
+		if e.feat.needDurableFS && len(args) == 3 {
+			return e.wrapIOResVal(x.Ty, "kd_io_res_usize",
+				e.emitIOBufCall("kd_fs_pread", []string{fmt.Sprintf("(int32_t)(%s)", args[0]), fmt.Sprintf("(uint64_t)(%s)", args[1])}, x.Args[2].Type(), args[2], true)), nil
+		}
+	case "fs::pwrite", "fs.pwrite":
+		if e.feat.needDurableFS && len(args) == 3 {
+			return e.wrapIOResVal(x.Ty, "kd_io_res_usize",
+				e.emitIOBufCall("kd_fs_pwrite", []string{fmt.Sprintf("(int32_t)(%s)", args[0]), fmt.Sprintf("(uint64_t)(%s)", args[1])}, x.Args[2].Type(), args[2], false)), nil
+		}
+	case "fs::append", "fs.append":
+		if e.feat.needDurableFS && len(args) == 2 {
+			return e.wrapIOResVal(x.Ty, "kd_io_res_usize",
+				e.emitIOBufCall("kd_fs_append", []string{fmt.Sprintf("(int32_t)(%s)", args[0])}, x.Args[1].Type(), args[1], false)), nil
+		}
+	case "fs::fsync", "fs.fsync":
+		if e.feat.needDurableFS && len(args) == 1 {
+			return e.wrapIOResVoid(x.Ty, fmt.Sprintf("kd_fs_fsync((int32_t)(%s))", args[0])), nil
+		}
+	case "fs::fsize", "fs.fsize":
+		if e.feat.needDurableFS && len(args) == 1 {
+			return e.wrapIOResVal(x.Ty, "kd_io_res_u64", fmt.Sprintf("kd_fs_fsize((int32_t)(%s))", args[0])), nil
+		}
+	case "fs::truncate", "fs.truncate":
+		if e.feat.needDurableFS && len(args) == 2 {
+			return e.wrapIOResVoid(x.Ty, fmt.Sprintf("kd_fs_truncate((int32_t)(%s), (uint64_t)(%s))", args[0], args[1])), nil
+		}
+	case "fs::rename", "fs.rename":
+		if e.feat.needDurableFS && len(args) == 2 {
+			return e.wrapIOResVoid(x.Ty, fmt.Sprintf("kd_fs_rename(%s, %s)", args[0], args[1])), nil
+		}
+	case "fs::sync_dir", "fs.sync_dir":
+		if e.feat.needDurableFS && len(args) == 1 {
+			return e.wrapIOResVoid(x.Ty, fmt.Sprintf("kd_fs_sync_dir(%s)", args[0])), nil
+		}
+	case "fs::mkdir_all", "fs.mkdir_all":
+		if e.feat.needDurableFS && len(args) == 1 {
+			return e.wrapIOResVoid(x.Ty, fmt.Sprintf("kd_fs_mkdir_all(%s)", args[0])), nil
+		}
+	case "fs::close", "fs.close":
+		if e.feat.needDurableFS && len(args) == 1 {
+			return fmt.Sprintf("kd_fs_close((int32_t)(%s))", args[0]), nil
+		}
+	case "net::listen", "net.listen":
+		if e.feat.needNetIO && len(args) == 1 {
+			return e.wrapIOResVal(x.Ty, "kd_io_res_i32", fmt.Sprintf("kd_net_listen(%s)", args[0])), nil
+		}
+	case "net::local_port", "net.local_port":
+		if e.feat.needNetIO && len(args) == 1 {
+			return e.wrapIOResVal(x.Ty, "kd_io_res_u16", fmt.Sprintf("kd_net_local_port((int32_t)(%s))", args[0])), nil
+		}
+	case "net::accept", "net.accept":
+		if e.feat.needNetIO && len(args) == 1 {
+			return e.wrapIOResVal(x.Ty, "kd_io_res_i32", fmt.Sprintf("kd_net_accept((int32_t)(%s))", args[0])), nil
+		}
+	case "net::accept_timeout", "net.accept_timeout":
+		if e.feat.needNetIO && len(args) == 2 {
+			return e.wrapIOResVal(x.Ty, "kd_io_res_i32", fmt.Sprintf("kd_net_accept_timeout((int32_t)(%s), (uint32_t)(%s))", args[0], args[1])), nil
+		}
+	case "net::dial", "net.dial":
+		if e.feat.needNetIO && len(args) == 1 {
+			return e.wrapIOResVal(x.Ty, "kd_io_res_i32", fmt.Sprintf("kd_net_dial(%s)", args[0])), nil
+		}
+	case "net::read", "net.read":
+		if e.feat.needNetIO && len(args) == 2 {
+			return e.wrapIOResVal(x.Ty, "kd_io_res_usize",
+				e.emitIOBufCall("kd_net_read", []string{fmt.Sprintf("(int32_t)(%s)", args[0])}, x.Args[1].Type(), args[1], true)), nil
+		}
+	case "net::read_timeout", "net.read_timeout":
+		if e.feat.needNetIO && len(args) == 3 {
+			return e.wrapIOResVal(x.Ty, "kd_io_res_usize",
+				e.emitIOBufCall("kd_net_read_timeout", []string{fmt.Sprintf("(int32_t)(%s)", args[0])}, x.Args[1].Type(), args[1], true, fmt.Sprintf("(uint32_t)(%s)", args[2]))), nil
+		}
+	case "net::write", "net.write":
+		if e.feat.needNetIO && len(args) == 2 {
+			return e.wrapIOResVal(x.Ty, "kd_io_res_usize",
+				e.emitIOBufCall("kd_net_write", []string{fmt.Sprintf("(int32_t)(%s)", args[0])}, x.Args[1].Type(), args[1], false)), nil
+		}
+	case "net::close", "net.close":
+		if e.feat.needNetIO && len(args) == 1 {
+			return fmt.Sprintf("kd_net_close((int32_t)(%s))", args[0]), nil
 		}
 	case "io::read_stdin":
 		if e.feat.needOSIO && len(args) == 1 {

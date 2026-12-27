@@ -2429,9 +2429,9 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 			ty = baseTy
 		case ir.TypeArray:
 			if baseTy.Elem != nil {
-				ty = ir.SliceOf(*baseTy.Elem, false)
+				ty = ir.SliceOf(*baseTy.Elem, c.isMutArrayTarget(ex.Target, ctx))
 			} else {
-				ty = ir.TySliceU8
+				ty = ir.SliceOf(ir.TyU8, c.isMutArrayTarget(ex.Target, ctx))
 			}
 		case ir.TypeStr:
 			ty = ir.TyStr
@@ -2861,7 +2861,7 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 				c.consumeIfLinearMove(ctx, a)
 			}
 		}
-		if !c.isKnownFreeBuiltin(id.Name) && len(c.cf.File.Imports) == 0 && !c.isHostInteropFile() {
+		if !c.isKnownFreeBuiltin(id.Name) && !c.isImportedItem(id.Name) && !c.isHostInteropFile() {
 			c.errf(ex.Pos, "KD2002", "declare `func "+id.Name+"(...)` or import the package defining it",
 				"undefined function %q", id.Name)
 			return ir.TyInvalid, 0
@@ -3019,12 +3019,14 @@ func (c *checker) recordBuiltinCapabilityCall(sc *ScopedIdentExpr, args []Expr, 
 		}
 	case "fs", "sys::fs":
 		switch sc.Name {
-		case "read_file", "mmap_ro":
+		case "read_file", "mmap_ro", "open_ro", "pread", "fsize", "close":
 			req = &ir.UsesRow{Path: "/fs", Mode: ir.CapRO, Pos: pos}
 		case "write_file":
 			req = &ir.UsesRow{Path: "/fs", Mode: ir.CapWO, Pos: pos}
 		case "exists":
 			req = &ir.UsesRow{Path: "/fs", Mode: ir.CapStat, Pos: pos}
+		case "open_append", "open_rw", "pwrite", "append", "fsync", "truncate", "rename", "sync_dir", "mkdir_all":
+			req = &ir.UsesRow{Path: "/fs", Mode: ir.CapRW, Pos: pos}
 		}
 	case "plan9", "sys::plan9", "p9", "sys::p9":
 		if sc.Name == "open" && len(args) >= 1 {
@@ -3056,7 +3058,18 @@ func (c *checker) recordBuiltinCapabilityCall(sc *ScopedIdentExpr, args []Expr, 
 	case "dom", "sys::dom":
 		req = &ir.UsesRow{Path: "/dom", Mode: ir.CapRW, Pos: pos}
 	case "net", "sys::net":
-		req = &ir.UsesRow{Path: "/net", Mode: ir.CapRW, Pos: pos}
+		switch sc.Name {
+		case "read", "read_timeout":
+			req = &ir.UsesRow{Path: "/net/tcp", Mode: ir.CapRO, Pos: pos}
+		case "write":
+			req = &ir.UsesRow{Path: "/net/tcp", Mode: ir.CapWO, Pos: pos}
+		case "close", "local_port":
+			req = &ir.UsesRow{Path: "/net/tcp", Mode: ir.CapStat, Pos: pos}
+		case "listen", "accept", "accept_timeout", "dial":
+			req = &ir.UsesRow{Path: "/net/tcp", Mode: ir.CapRW, Pos: pos}
+		default:
+			req = &ir.UsesRow{Path: "/net", Mode: ir.CapRW, Pos: pos}
+		}
 	}
 	if req != nil && !ctx.scope.hasMountedCap(*req) {
 		ctx.directCaps = append(ctx.directCaps, *req)
@@ -3853,6 +3866,254 @@ func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx 
 			c.checkExpr(a, ctx, ir.TyInvalid)
 		}
 		return ir.TyBytes, 0, true
+
+	// Native capability-gated TCP sockets (`net.*`).
+	case "net::listen", "net::dial":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (addr: str), got %d", full, len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			at := c.checkExpr(a, ctx, ir.TyStr)
+			if i == 0 {
+				c.checkAssignable(a.ExprPos(), ir.TyStr, at, "argument 1 of "+full)
+			}
+		}
+		return ir.ResultOf(ir.TyI32, nil), 0, true
+	case "net::local_port":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (fd: i32), got %d", full, len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			at := c.checkExpr(a, ctx, ir.TyI32)
+			if i == 0 {
+				c.checkAssignable(a.ExprPos(), ir.TyI32, at, "argument 1 of "+full)
+			}
+		}
+		return ir.ResultOf(ir.TyU16, nil), 0, true
+	case "net::accept":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (listen_fd: i32), got %d", full, len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			at := c.checkExpr(a, ctx, ir.TyI32)
+			if i == 0 {
+				c.checkAssignable(a.ExprPos(), ir.TyI32, at, "argument 1 of "+full)
+			}
+		}
+		return ir.ResultOf(ir.TyI32, nil), 0, true
+	case "net::accept_timeout":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (listen_fd: i32, timeout_ms: u32), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			at := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, at, "argument 1 of "+full)
+		}
+		if len(ex.Args) >= 2 {
+			tt := c.checkExpr(ex.Args[1], ctx, ir.TyU32)
+			c.checkAssignable(ex.Args[1].ExprPos(), ir.TyU32, tt, "argument 2 of "+full)
+		}
+		for i := 2; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.ResultOf(ir.TyI32, nil), 0, true
+	case "net::read":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (fd: i32, buf: []mut u8), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			ft := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
+		}
+		if len(ex.Args) >= 2 {
+			bt := c.checkExpr(ex.Args[1], ctx, ir.TySliceMutU8)
+			c.checkAssignable(ex.Args[1].ExprPos(), ir.TySliceMutU8, bt, "argument 2 of "+full)
+		}
+		for i := 2; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.ResultOf(ir.TyUsize, nil), 0, true
+	case "net::read_timeout":
+		if len(ex.Args) != 3 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 3 arguments (fd: i32, buf: []mut u8, timeout_ms: u32), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			ft := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
+		}
+		if len(ex.Args) >= 2 {
+			bt := c.checkExpr(ex.Args[1], ctx, ir.TySliceMutU8)
+			c.checkAssignable(ex.Args[1].ExprPos(), ir.TySliceMutU8, bt, "argument 2 of "+full)
+		}
+		if len(ex.Args) >= 3 {
+			tt := c.checkExpr(ex.Args[2], ctx, ir.TyU32)
+			c.checkAssignable(ex.Args[2].ExprPos(), ir.TyU32, tt, "argument 3 of "+full)
+		}
+		for i := 3; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.ResultOf(ir.TyUsize, nil), 0, true
+	case "net::write":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (fd: i32, data: []u8), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			ft := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
+		}
+		if len(ex.Args) >= 2 {
+			dt := c.checkExpr(ex.Args[1], ctx, ir.TySliceU8)
+			c.checkAssignable(ex.Args[1].ExprPos(), ir.TySliceU8, dt, "argument 2 of "+full)
+		}
+		for i := 2; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.ResultOf(ir.TyUsize, nil), 0, true
+	case "net::close", "fs::close":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (fd: i32), got %d", full, len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			ft := c.checkExpr(a, ctx, ir.TyI32)
+			if i == 0 {
+				c.checkAssignable(a.ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
+			}
+		}
+		return ir.TyVoid, 0, true
+
+	// Durable file-descriptor storage primitives (`fs.*`).
+	case "fs::open_append", "fs::open_rw", "fs::open_ro":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (path: str), got %d", full, len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			pt := c.checkExpr(a, ctx, ir.TyStr)
+			if i == 0 {
+				c.checkAssignable(a.ExprPos(), ir.TyStr, pt, "argument 1 of "+full)
+			}
+		}
+		return ir.ResultOf(ir.TyI32, nil), 0, true
+	case "fs::pread":
+		if len(ex.Args) != 3 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 3 arguments (fd: i32, offset: u64, buf: []mut u8), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			ft := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
+		}
+		if len(ex.Args) >= 2 {
+			ot := c.checkExpr(ex.Args[1], ctx, ir.TyU64)
+			c.checkAssignable(ex.Args[1].ExprPos(), ir.TyU64, ot, "argument 2 of "+full)
+		}
+		if len(ex.Args) >= 3 {
+			bt := c.checkExpr(ex.Args[2], ctx, ir.TySliceMutU8)
+			c.checkAssignable(ex.Args[2].ExprPos(), ir.TySliceMutU8, bt, "argument 3 of "+full)
+		}
+		for i := 3; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.ResultOf(ir.TyUsize, nil), 0, true
+	case "fs::pwrite":
+		if len(ex.Args) != 3 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 3 arguments (fd: i32, offset: u64, data: []u8), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			ft := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
+		}
+		if len(ex.Args) >= 2 {
+			ot := c.checkExpr(ex.Args[1], ctx, ir.TyU64)
+			c.checkAssignable(ex.Args[1].ExprPos(), ir.TyU64, ot, "argument 2 of "+full)
+		}
+		if len(ex.Args) >= 3 {
+			dt := c.checkExpr(ex.Args[2], ctx, ir.TySliceU8)
+			c.checkAssignable(ex.Args[2].ExprPos(), ir.TySliceU8, dt, "argument 3 of "+full)
+		}
+		for i := 3; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.ResultOf(ir.TyUsize, nil), 0, true
+	case "fs::append":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (fd: i32, data: []u8), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			ft := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
+		}
+		if len(ex.Args) >= 2 {
+			dt := c.checkExpr(ex.Args[1], ctx, ir.TySliceU8)
+			c.checkAssignable(ex.Args[1].ExprPos(), ir.TySliceU8, dt, "argument 2 of "+full)
+		}
+		for i := 2; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.ResultOf(ir.TyUsize, nil), 0, true
+	case "fs::fsync":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (fd: i32), got %d", full, len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			ft := c.checkExpr(a, ctx, ir.TyI32)
+			if i == 0 {
+				c.checkAssignable(a.ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
+			}
+		}
+		return ir.ResultOf(ir.TyVoid, nil), 0, true
+	case "fs::fsize":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (fd: i32), got %d", full, len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			ft := c.checkExpr(a, ctx, ir.TyI32)
+			if i == 0 {
+				c.checkAssignable(a.ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
+			}
+		}
+		return ir.ResultOf(ir.TyU64, nil), 0, true
+	case "fs::truncate":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (fd: i32, size: u64), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			ft := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
+		}
+		if len(ex.Args) >= 2 {
+			st := c.checkExpr(ex.Args[1], ctx, ir.TyU64)
+			c.checkAssignable(ex.Args[1].ExprPos(), ir.TyU64, st, "argument 2 of "+full)
+		}
+		for i := 2; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.ResultOf(ir.TyVoid, nil), 0, true
+	case "fs::rename":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (old_path: str, new_path: str), got %d", full, len(ex.Args))
+		}
+		if len(ex.Args) >= 1 {
+			pt := c.checkExpr(ex.Args[0], ctx, ir.TyStr)
+			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyStr, pt, "argument 1 of "+full)
+		}
+		if len(ex.Args) >= 2 {
+			pt := c.checkExpr(ex.Args[1], ctx, ir.TyStr)
+			c.checkAssignable(ex.Args[1].ExprPos(), ir.TyStr, pt, "argument 2 of "+full)
+		}
+		for i := 2; i < len(ex.Args); i++ {
+			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
+		}
+		return ir.ResultOf(ir.TyVoid, nil), 0, true
+	case "fs::sync_dir", "fs::mkdir_all":
+		if len(ex.Args) != 1 {
+			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (path: str), got %d", full, len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			pt := c.checkExpr(a, ctx, ir.TyStr)
+			if i == 0 {
+				c.checkAssignable(a.ExprPos(), ir.TyStr, pt, "argument 1 of "+full)
+			}
+		}
+		return ir.ResultOf(ir.TyVoid, nil), 0, true
 	}
 
 	if sc.Scope == "simd" || sc.Scope == "std::simd" {
@@ -4027,6 +4288,45 @@ func allCharsIn(s, chars string) bool {
 		}
 	}
 	return len(s) > 0
+}
+
+func (c *checker) isMutArrayTarget(e Expr, ctx *fnCheckCtx) bool {
+	switch x := e.(type) {
+	case *IdentExpr:
+		if ctx != nil {
+			if b := ctx.scope.lookup(x.Name); b != nil {
+				return b.mutable
+			}
+		}
+		if c.cf != nil && c.cf.Globals[x.Name] != nil {
+			return true
+		}
+		return false
+	case *FieldExpr:
+		if bt, ok := c.cf.ExprTypes[x.Target]; ok && (bt.Kind == ir.TypeRef || bt.Kind == ir.TypePtr) {
+			return bt.Mutable
+		}
+		return c.isMutArrayTarget(x.Target, ctx)
+	case *IndexExpr:
+		return c.isMutArrayTarget(x.Target, ctx)
+	case *ParenExpr:
+		return c.isMutArrayTarget(x.Inner, ctx)
+	}
+	return false
+}
+
+func (c *checker) isImportedItem(name string) bool {
+	if c.cf == nil || c.cf.File == nil {
+		return false
+	}
+	for _, imp := range c.cf.File.Imports {
+		for _, item := range imp.Items {
+			if item == name {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c *checker) isHostInteropFile() bool {

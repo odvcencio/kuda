@@ -206,6 +206,12 @@ To build standalone real-world CLI tools (such as `examples/kdgrep/`) with **zer
 | `fs.exists` | `(path: str) -> bool` | `/fs:stat` (`KD4201`) | 4,096 B stack buffer + `access(F_OK)` |
 | `fs.read_file` | `(a: arena, path: str) -> ![]u8` | `/fs:ro` (`KD4201`) | Propagates `ArenaDepth` (`KD3002` on escape); `open`/`fstat`/`kd_arena_alloc`/`read` |
 | `fs.write_file` | `(path: str, data: []u8) -> !usize` | `/fs:wo` (`KD4201`) | Rejected under `/fs:ro`; full write loop + `close` |
+| `fs.open_ro` / `fs.pread` / `fs.fsize` / `fs.close` | `(str) -> !i32`, `(i32, u64, []mut u8) -> !usize`, `(i32) -> !u64`, `(i32) -> void` | `/fs:ro` (`KD4201`) | Durable FD read/stat/close (4,096 B stack path, zero malloc) |
+| `fs.open_append` / `fs.open_rw` / `fs.pwrite` / `fs.append` / `fs.fsync` / `fs.truncate` / `fs.rename` / `fs.sync_dir` / `fs.mkdir_all` | `(str) -> !i32`, `(i32, u64, []u8) -> !usize`, `(i32, []u8) -> !usize`, `(i32) -> !void`, `(i32, u64) -> !void`, `(str, str) -> !void`, `(str) -> !void` | `/fs:rw` (`KD4201`) | Atomic crash-safe FD/WAL primitives (`KD7012` warns on unbudgeted `pwrite`/`append`) |
+| `net.listen` / `net.dial` / `net.accept` / `net.accept_timeout` | `(str) -> !i32`, `(i32) -> !i32`, `(i32, u32) -> !i32` | `/net/tcp:rw` (`KD4201`) | Non-blocking, fiber-aware cooperative TCP sockets (`TCP_NODELAY`, `O_NONBLOCK`) |
+| `net.read` / `net.read_timeout` | `(i32, []mut u8) -> !usize`, `(i32, []mut u8, u32) -> !usize` | `/net/tcp:ro` (`KD4201`) | Cooperative `POLLIN` wait; `Ok(0)` on EOF, `Err(110)` on timeout |
+| `net.write` | `(i32, []u8) -> !usize` | `/net/tcp:wo` (`KD4201`) | Full write-all loop with `MSG_NOSIGNAL` / `SO_NOSIGPIPE` |
+| `net.local_port` / `net.close` | `(i32) -> !u16`, `(i32) -> void` | `/net/tcp:stat` (any `/net/tcp` cap) | `getsockname` host-order port and safe FD close |
 | `io.read_stdin` | `(a: arena) -> []u8` | Pure | Reads fd 0 into remaining bump arena capacity (`KD3002` on escape) |
 | `clock.mono_ns` / `clock.wall_ns` | `() -> Duration`, `() -> i64` | `/clock:ro` (`KD4201`) | `CLOCK_MONOTONIC` / `CLOCK_REALTIME` |
 | `rand.u64` | `() -> u64` | `/rand:ro` (`KD4201`) | Linux x86-64 `SYS_getrandom` with `/dev/urandom` fallback |

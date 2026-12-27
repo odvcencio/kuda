@@ -1189,12 +1189,14 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 			switch callScope {
 			case "fs", "sys.fs":
 				switch e.Name {
-				case "read_file", "mmap_ro":
+				case "read_file", "mmap_ro", "open_ro", "pread", "fsize", "close":
 					*uses = append(*uses, ir.UsesRow{Path: "/fs", Mode: ir.CapRO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
 				case "write_file":
 					*uses = append(*uses, ir.UsesRow{Path: "/fs", Mode: ir.CapWO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
 				case "exists":
 					*uses = append(*uses, ir.UsesRow{Path: "/fs", Mode: ir.CapStat, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+				case "open_append", "open_rw", "pwrite", "append", "fsync", "truncate", "rename", "sync_dir", "mkdir_all":
+					*uses = append(*uses, ir.UsesRow{Path: "/fs", Mode: ir.CapRW, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
 				}
 			case "os", "sys.os":
 				if e.Name == "env" {
@@ -1213,7 +1215,18 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 			case "dom", "sys.dom":
 				*uses = append(*uses, ir.UsesRow{Path: "/dom", Mode: ir.CapRW, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
 			case "net", "sys.net":
-				*uses = append(*uses, ir.UsesRow{Path: "/net", Mode: ir.CapRW, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+				switch e.Name {
+				case "read", "read_timeout":
+					*uses = append(*uses, ir.UsesRow{Path: "/net/tcp", Mode: ir.CapRO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+				case "write":
+					*uses = append(*uses, ir.UsesRow{Path: "/net/tcp", Mode: ir.CapWO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+				case "close", "local_port":
+					*uses = append(*uses, ir.UsesRow{Path: "/net/tcp", Mode: ir.CapStat, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+				case "listen", "accept", "accept_timeout", "dial":
+					*uses = append(*uses, ir.UsesRow{Path: "/net/tcp", Mode: ir.CapRW, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+				default:
+					*uses = append(*uses, ir.UsesRow{Path: "/net", Mode: ir.CapRW, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+				}
 			}
 		}
 	case "field_expr":

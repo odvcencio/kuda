@@ -34,16 +34,28 @@ func CompileForTarget(filename string, src []byte, target ir.Target, onlyExports
 	if target == ir.TargetWasm32 {
 		opts = append(opts, WithPtrSize(4))
 	}
-	mod, diags, err := Compile(filename, src, opts...)
+	file, diags, err := Parse(filename, src)
 	if err != nil {
 		return nil, diags, err
 	}
-	return mod.DCE(target, onlyExports...), nil, nil
+	cf, checkDiags := Check(file, opts...)
+	if len(checkDiags) > 0 {
+		return nil, checkDiags, &DiagnosticError{Src: src, Diags: checkDiags}
+	}
+	mod, err := LowerForTarget(cf, target, onlyExports...)
+	if err != nil {
+		return nil, nil, err
+	}
+	return mod, nil, nil
 }
 
 // Lower lowers a checked AST into a frozen Typed MIR *ir.Module complete with
 // two-tier span-independent SigDigest and BodyDigest SHA-256 hashes.
 func Lower(cf *CheckedFile) (*ir.Module, error) {
+	return lowerWithTarget(cf, 0)
+}
+
+func lowerWithTarget(cf *CheckedFile, target ir.Target) (*ir.Module, error) {
 	mod := ir.NewModule(cf.File.Package)
 	mod.SourceFile = cf.File.Filename
 	mod.Structs = append(mod.Structs, cf.StructOrder...)
@@ -53,7 +65,7 @@ func Lower(cf *CheckedFile) (*ir.Module, error) {
 	mod.Globals = append(mod.Globals, cf.GlobalOrder...)
 	mod.Externs = append(mod.Externs, cf.ExternOrder...)
 
-	l := &lowerer{cf: cf, mod: mod}
+	l := &lowerer{cf: cf, mod: mod, target: target}
 
 	for _, fn := range cf.File.Funcs {
 		if fn.Body == nil || len(fn.TypeParams) > 0 {
@@ -149,7 +161,7 @@ func Lower(cf *CheckedFile) (*ir.Module, error) {
 
 // LowerForTarget lowers cf and specializes the resulting Module with DCE(target).
 func LowerForTarget(cf *CheckedFile, target ir.Target, onlyExports ...string) (*ir.Module, error) {
-	mod, err := Lower(cf)
+	mod, err := lowerWithTarget(cf, target)
 	if err != nil {
 		return nil, err
 	}
@@ -159,6 +171,7 @@ func LowerForTarget(cf *CheckedFile, target ir.Target, onlyExports ...string) (*
 type lowerer struct {
 	cf      *CheckedFile
 	mod     *ir.Module
+	target  ir.Target
 	hostErr error
 }
 
@@ -166,8 +179,13 @@ func (l *lowerer) failNonHost(fc *fnLowerCtx, pos ir.Pos, what string) {
 	if fc != nil && fc.fn != nil && (fc.fn.IsVerify || fc.fn.IsTest) {
 		return
 	}
-	if l.hostErr == nil && !l.isHostInteropFile() {
-		l.hostErr = fmt.Errorf("frontend/lower: %s:%d:%d: %s requires JS/DOM host interop context (refusing Host* fallback on native target)", pos.File, pos.Line, pos.Col, what)
+	if l.target == ir.TargetJS || l.target == ir.TargetWasm32 {
+		if l.isHostInteropFile() {
+			return
+		}
+	}
+	if l.hostErr == nil {
+		l.hostErr = fmt.Errorf("frontend/lower: %s:%d:%d: %s requires JS/WASM32 host interop target (refusing Host* fallback on native target)", pos.File, pos.Line, pos.Col, what)
 	}
 }
 
@@ -1518,6 +1536,11 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 			"arena::alloc_bytes", "arena::remaining", "money::mul_bps",
 			"os::argc", "os::argv", "os::env", "os::exit", "os::cpu_count", "sys::cpu_count", "par::cpu_count",
 			"fs::read_file", "fs::write_file", "fs::exists", "fs::mmap_ro", "fs::munmap",
+			"fs::open_append", "fs::open_rw", "fs::open_ro", "fs::pread", "fs::pwrite",
+			"fs::append", "fs::fsync", "fs::fsize", "fs::truncate", "fs::rename",
+			"fs::sync_dir", "fs::mkdir_all", "fs::close",
+			"net::listen", "net::local_port", "net::accept", "net::accept_timeout",
+			"net::dial", "net::read", "net::read_timeout", "net::write", "net::close",
 			"io::read_stdin", "clock::mono_ns", "clock::wall_ns", "rand::u64",
 			"atomic::load_i64", "atomic::store_i64", "atomic::add_i64", "atomic::sub_i64",
 			"atomic::cas_i64", "atomic::xchg_i64", "atomic::fence",

@@ -305,6 +305,15 @@ static void kd_fiber_swap(kd_fiber_ctx_t *from, const kd_fiber_ctx_t *to) { (voi
 /* A suspended call may return on a different worker. Never reuse the old TLS value. */
 __attribute__((noinline)) static void kd_fiber_suspend(kd_fiber_sched_t *s, int32_t op) {
     kd_fiber_worker_t *w = kd_fiber_get_worker();
+    uint64_t canary;
+    memcpy(&canary, &s->stacks[w->cur_id][0], sizeof(canary));
+    if (canary != KD_FIBER_STACK_CANARY) {
+#ifdef KD_HAS_TRAP
+        kd_trap(75); /* EOVERFLOW */
+#else
+        __builtin_trap();
+#endif
+    }
     w->post_op = op;
     w->post_id = w->cur_id;
     kd_fiber_swap(&s->slots[w->cur_id].ctx, &w->sched_ctx);
@@ -556,16 +565,19 @@ static inline void kd_fiber_push_ready(kd_fiber_sched_t *s, int32_t id) {
 
 const fiberStealingC = `static pthread_key_t kd_fiber_tls_key;
 static pthread_once_t kd_fiber_tls_once = PTHREAD_ONCE_INIT;
+static _Atomic int kd_fiber_tls_ready;
 static void kd_fiber_tls_init(void) {
     if (pthread_key_create(&kd_fiber_tls_key, NULL)) __builtin_trap();
 #if defined(__FTLC__) && defined(__x86_64__)
     kd_fiber_capturing = 1;
     kd_fiber_trampoline();
 #endif
+    atomic_store_explicit(&kd_fiber_tls_ready, 1, memory_order_release);
 }
 
 __attribute__((noinline)) static kd_fiber_worker_t *kd_fiber_get_worker(void) {
     __asm__ volatile("" ::: "memory");
+    if (!atomic_load_explicit(&kd_fiber_tls_ready, memory_order_acquire)) return NULL;
     return (kd_fiber_worker_t *)pthread_getspecific(kd_fiber_tls_key);
 }
 

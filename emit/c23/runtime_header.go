@@ -13,14 +13,16 @@ import (
 // runtimeFeatures records which optional zero-alloc runtime subsystems a module uses
 // so unused subsystems emit zero C code and keep minimal static ELFs (e.g. hello_cell.kd at 1,280 B).
 type runtimeFeatures struct {
-	needPlan9NS  bool
-	needStrOps   bool
-	needArenaOps bool
-	needMoneyBps bool
-	needOSIO     bool
-	needAtomics  bool
-	needMmap     bool
-	needBudget   bool
+	needPlan9NS   bool
+	needStrOps    bool
+	needArenaOps  bool
+	needMoneyBps  bool
+	needOSIO      bool
+	needDurableFS bool
+	needNetIO     bool
+	needAtomics   bool
+	needMmap      bool
+	needBudget    bool
 }
 
 // emitRuntimePreamble writes the hermetic, zero-heap-allocation C23 runtime header
@@ -399,6 +401,7 @@ func emitRuntimePreamble(b *strings.Builder, mod *ir.Module, needSandbox, needCo
 	b.WriteString("#endif\n")
 	b.WriteString("}\n\n")
 
+	b.WriteString("#define KD_HAS_TRAP 1\n")
 	b.WriteString("[[maybe_unused]] static inline void kd_trap(int code) {\n")
 	b.WriteString("#if defined(__linux__) && defined(__x86_64__)\n")
 	b.WriteString("    kd_sys1(231 /* SYS_exit_group */, (long)code);\n")
@@ -475,6 +478,12 @@ func emitRuntimePreamble(b *strings.Builder, mod *ir.Module, needSandbox, needCo
 		} else {
 			emitConcurrencyRuntime(b)
 		}
+	}
+	if feat.needDurableFS {
+		emitDurableFSRuntime(b)
+	}
+	if feat.needNetIO {
+		emitNetIORuntime(b)
 	}
 }
 
