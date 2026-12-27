@@ -99,6 +99,14 @@ operations round products before addition and use `detmath` for trigonometry.
 Use finite inputs whose squared lengths fit in binary64. Normalization and
 axis-angle construction return the identity for lengths up to 1e-9.
 
+To blend two sampled poses, use `a.Nlerp(b, weight)`. This normalizes
+both keys, chooses the closer sign of the second key and normalizes the
+linear blend. Angular speed can vary. Animation keys with length below
+1e-12 become the identity. For an additive layer, compute the local
+change with `delta := rest.Normalize().Conjugate().Mul(key.Normalize())`.
+Apply the weighted change with
+`pose.Mul(gfx3d.Quat64{W: 1}.Nlerp(delta, weight)).Normalize()`.
+
 For glTF LINEAR rotation tracks, use `tr.SetRotationSlerp(a, b, t)` with
 unit `gfx3d.Quat` keys. It computes weights in float64 and blends components
 in float32. A twist joint can follow its sibling with
