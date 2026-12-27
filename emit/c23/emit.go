@@ -2167,7 +2167,17 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		if e.curFunc != nil {
 			if e.curFunc.Ret.Kind == ir.TypeResult && s.Val.Type().Kind != ir.TypeResult {
 				if e.curFunc.Ret.Elem == nil || e.curFunc.Ret.Elem.Kind == ir.TypeVoid {
-					retStr = fmt.Sprintf("(%s){ .err = 0 }", e.cType(e.curFunc.Ret))
+					if s.Val.Type().Kind == ir.TypeVoid || isVoidBuiltinCall(s.Val) {
+						fmt.Fprintf(b, "%s%s;\n", ind, valStr)
+					} else {
+						fmt.Fprintf(b, "%s(void)(%s);\n", ind, valStr)
+					}
+					if err := e.emitAllDefers(b, depth); err != nil {
+						return err
+					}
+					e.emitChanCleanups(b, e.chanOrderFn, depth)
+					fmt.Fprintf(b, "%sreturn (%s){ .err = 0 };\n", ind, e.cType(e.curFunc.Ret))
+					return nil
 				} else {
 					retStr = fmt.Sprintf("(%s){ .err = 0, .val = %s }", e.cType(e.curFunc.Ret), e.coerceToType(*e.curFunc.Ret.Elem, s.Val.Type(), valStr))
 				}

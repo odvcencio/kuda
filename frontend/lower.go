@@ -426,7 +426,7 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 			if fe, ok := target.(*FieldExpr); ok {
 				var pre []ir.Stmt
 				var baseRef ir.Expr
-				if ix, ok := fe.Target.(*IndexExpr); ok {
+				if ix, ok := unwrapParens(fe.Target).(*IndexExpr); ok {
 					arrBase := l.lowerExpr(fc, ix.Target)
 					idx := widenUnsignedIndex(l.lowerExpr(fc, ix.Index))
 					idxRef := idx

@@ -180,7 +180,9 @@ func compileFuncBody(mctx *moduleCtx, fn *ir.Func) ([]byte, []string, error) {
 		c.emitGlobalSet(mctx.arenaGlobalIdx)
 	}
 
-	if fn.Ret.Kind != ir.TypeVoid {
+	if fn.Ret.Kind == ir.TypeResult && (fn.Ret.Elem == nil || fn.Ret.Elem.Kind == ir.TypeVoid) {
+		c.emitI64Const(0) // Ok(void) on implicit fallthrough
+	} else if fn.Ret.Kind != ir.TypeVoid {
 		c.code.WriteByte(0x00) // unreachable after explicit returns
 	}
 	c.code.WriteByte(0x0B) // end function
@@ -710,6 +712,9 @@ func (c *fnCompiler) emitPackWideResultOk(val ir.Expr, okTy ir.Type, coerced boo
 
 func (c *fnCompiler) emitPackResultOk(val ir.Expr) error {
 	if val.Type().Kind == ir.TypeVoid {
+		if err := c.emitExpr(val); err != nil {
+			return err
+		}
 		c.emitI64Const(0)
 		return nil
 	}
@@ -965,7 +970,14 @@ func (c *fnCompiler) emitExprCoerced(ex ir.Expr, dstTy ir.Type) error {
 		if dstTy.Elem != nil && dstTy.Elem.Kind != ir.TypeVoid && dstTy.Elem.Kind != ir.TypeInvalid {
 			return c.emitPackResultOkCoerced(ex, *dstTy.Elem)
 		}
-		return c.emitPackResultOk(ex)
+		if err := c.emitExpr(ex); err != nil {
+			return err
+		}
+		if srcTy.Kind != ir.TypeVoid {
+			c.code.WriteByte(0x1A) // drop unused non-void value for Ok(void)
+		}
+		c.emitI64Const(0)
+		return nil
 	}
 	_, isNull := ex.(*ir.ConstNull)
 	if dstTy.Kind == ir.TypeOptional && srcTy.Kind != ir.TypeOptional && !isNull {
