@@ -147,17 +147,34 @@ function createGPUPlayer(cfg = {}) {
   function pipeline(shader,id) {
     const custom = cfg.gpuPipelines?.[id];
     if (custom) return device.createRenderPipeline(custom(device,shader,format));
-    if (id !== 64 && id !== 80) throw Error("unknown KGPU pipeline descriptor");
+    // Scene descriptors use the low byte for the instance stride. Profile
+    // zero is the original triangle. Meshes use 1 (opaque) or 2 (alpha).
+    const stride = id & 255, profile = id >>> 8;
+    if (profile > 2 || (stride !== 64 && stride !== 80)) throw Error("unknown KGPU pipeline descriptor");
+    if (profile && format !== "bgra8unorm") throw Error("mesh profile requires bgra8unorm");
     const entries = [
       {binding:0,visibility:1,buffer:{type:"uniform",hasDynamicOffset:true,minBindingSize:240}},
       {binding:1,visibility:2,texture:{}},
       {binding:2,visibility:2,sampler:{}}
     ];
     const layout = device.createPipelineLayout({bindGroupLayouts:[device.createBindGroupLayout({entries})]});
-    const attributes = Array.from({length:id/16},(_,i)=>({shaderLocation:i,offset:i*16,format:"float32x4"}));
-    return device.createRenderPipeline({layout,
-      vertex:{module:shader,entryPoint:"vs"+id,buffers:[{arrayStride:id,stepMode:"instance",attributes}]},
-      fragment:{module:shader,entryPoint:"fs",targets:[{format}]}});
+    const buffers = [];
+    if (profile) buffers.push({arrayStride:32,stepMode:"vertex",attributes:[
+      {shaderLocation:0,offset:0,format:"float32x3"},
+      {shaderLocation:1,offset:12,format:"float32x3"},
+      {shaderLocation:2,offset:24,format:"float32x2"}
+    ]});
+    const attributes = Array.from({length:stride/16},(_,i)=>({shaderLocation:i+(profile?3:0),offset:i*16,format:"float32x4"}));
+    buffers.push({arrayStride:stride,stepMode:"instance",attributes});
+    const target = {format};
+    if (profile === 2) target.blend = {
+      color:{srcFactor:"src-alpha",dstFactor:"one-minus-src-alpha"},
+      alpha:{srcFactor:"one",dstFactor:"one-minus-src-alpha"}
+    };
+    const desc = {layout,vertex:{module:shader,entryPoint:"vs"+stride,buffers},
+      fragment:{module:shader,entryPoint:"fs",targets:[target]}};
+    if (profile) desc.depthStencil = {format:"depth24plus",depthCompare:"less",depthWriteEnabled:profile===1};
+    return device.createRenderPipeline(desc);
   }
 
   function execute(frame) {
