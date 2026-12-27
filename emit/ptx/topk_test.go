@@ -156,6 +156,44 @@ func TestTopKRejectsOtherScans(t *testing.T) {
 	}
 }
 
+func TestTopKPropagatedScalars(t *testing.T) {
+	for _, tc := range []struct{ score, key string }{
+		{"x[j]", "score"},
+		{"mx", "score"},
+		{"scale", "score"},
+		{"x[j]", "mx"},
+		{"1.0f32", "2.0f32"},
+		{"1.0f32", "score + bias[j]"},
+		{"math.f32_exp_approx(x[j] - mx)", "score"},
+	} {
+		src := strings.NewReplacer("math.f32_exp_approx(x[j] - mx)", tc.score, "score + bias[j]", tc.key).Replace(rankedScores)
+		mod := compile(t, src)
+		for _, opt := range []bool{false, true} {
+			if opt {
+				ir.OptimizeModule(mod, ir.OptOptions{})
+			}
+			if _, err := ptx.Emit(mod, "sm_75"); err != nil {
+				t.Errorf("%+v optimized=%t: %v", tc, opt, err)
+			}
+		}
+	}
+}
+
+func TestTopKRejectsDifferentCopies(t *testing.T) {
+	src := strings.NewReplacer("math.f32_exp_approx(x[j] - mx)", "1.0f32", "score + bias[j]", "scale").Replace(rankedScores)
+	for _, bad := range []string{"bestKey = mx", "bestScore = 2.0f32", "bestKey = score"} {
+		old := "bestKey = key"
+		if strings.HasPrefix(bad, "bestScore") {
+			old = "bestScore = score"
+		}
+		mod := compile(t, strings.Replace(src, old, bad, 1))
+		ir.OptimizeModule(mod, ir.OptOptions{})
+		if code, err := ptx.Emit(mod, "sm_75"); err == nil || code != "" {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}
+
 func TestTopKRejectsMalformedMIR(t *testing.T) {
 	for i, change := range []func(*ir.Func, *ir.ForRange, *ir.ForRange, *ir.If){
 		func(f *ir.Func, _ *ir.ForRange, _ *ir.ForRange, _ *ir.If) {
@@ -177,6 +215,17 @@ func TestTopKRejectsMalformedMIR(t *testing.T) {
 			c.Then[1].(*ir.LocalSet).Val.(*ir.Binary).Right.(*ir.IndexGet).Index.(*ir.LocalGet).Ty = ir.TyU32
 		},
 		func(_ *ir.Func, _, _ *ir.ForRange, c *ir.If) { c.Then[0].(*ir.LocalSet).Val = nil },
+		func(_ *ir.Func, _, _ *ir.ForRange, c *ir.If) {
+			key := c.Then[1].(*ir.LocalSet).Val.(*ir.Binary)
+			key.Right = &ir.FieldGet{Base: key.Right, Field: "", Offset: 4, Ty: ir.TyF32}
+		},
+		func(_ *ir.Func, _, _ *ir.ForRange, c *ir.If) { c.Then[0].(*ir.LocalSet).Val = (*ir.Call)(nil) },
+		func(_ *ir.Func, _, _ *ir.ForRange, c *ir.If) {
+			c.Then[1].(*ir.LocalSet).Val.(*ir.Binary).Left = (*ir.ConstFloat)(nil)
+		},
+		func(_ *ir.Func, _, _ *ir.ForRange, c *ir.If) {
+			c.Then[0].(*ir.LocalSet).Val = &ir.MathUnary{Op: "f32_from_bits", Arg: (*ir.ConstInt)(nil), Ty: ir.TyF32}
+		},
 	} {
 		mod := compile(t, rankedScores)
 		fn := mod.FuncByName("route")

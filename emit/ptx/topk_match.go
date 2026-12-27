@@ -143,6 +143,28 @@ func (m *topKMatch) maxPrefix(init, scan ir.Stmt) bool {
 	return body != nil && topKSet(body[0], m.maximum, x)
 }
 
+// Optimization can substitute a local copy or literal at each use of
+// score and key. Compare only the initializer forms that can propagate.
+// The candidate emitter still checks the initializer's permitted reads.
+func (m *topKMatch) valueOf(set *ir.LocalSet) topKExpr {
+	return func(e ir.Expr) bool {
+		if m.local(set.LocalID)(e) {
+			return true
+		}
+		switch init := set.Val.(type) {
+		case *ir.LocalGet:
+			return init != nil && init.Ty.Equal(ir.TyF32) && m.local(init.LocalID)(e)
+		case *ir.ConstFloat:
+			v, ok := e.(*ir.ConstFloat)
+			return ok && v != nil && init != nil && v.Ty.Equal(ir.TyF32) && init.Ty.Equal(ir.TyF32) && math.Float64bits(init.Val) == math.Float64bits(v.Val)
+		case *ir.ConstInt:
+			v, ok := e.(*ir.ConstInt)
+			return ok && v != nil && init != nil && v.Ty.Equal(ir.TyF32) && init.Ty.Equal(ir.TyF32) && init.Val == v.Val
+		}
+		return false
+	}
+}
+
 // Each candidate starts available and is eliminated by any of
 // ids[0..rank]. A different scan or a non-strict comparison would
 // change which index wins on tied or unordered keys.
@@ -178,11 +200,11 @@ func (m *topKMatch) candidates(scan *ir.ForRange, rank, best, bestKey, bestScore
 		return false
 	}
 	first := topKBinary("==", ir.TyBool, m.local(best), m.size(0))
-	better := topKBinary(">", ir.TyBool, m.local(key.LocalID), m.local(bestKey))
+	better := topKBinary(">", ir.TyBool, m.valueOf(key), m.local(bestKey))
 	update := topKIf(body[2], topKBinary("||", ir.TyBool, first, better), 3)
 	m.score, m.scoreExpr, m.keyExpr = score.LocalID, score.Val, key.Val
 	return update != nil && topKSet(update[0], best, m.local(m.item)) &&
-		topKSet(update[1], bestKey, m.local(key.LocalID)) && topKSet(update[2], bestScore, m.local(m.score))
+		topKSet(update[1], bestKey, m.valueOf(key)) && topKSet(update[2], bestScore, m.valueOf(score))
 }
 
 func (m *topKMatch) selection(s ir.Stmt) bool {
@@ -263,10 +285,44 @@ func (m *topKMatch) load(x *ir.IndexGet, index int) (string, error) {
 	return "", fmt.Errorf("top-k requires inputs at the candidate index or output scores at the final rank")
 }
 
+// Check nodes before asking them for Type. Direct MIR can contain
+// typed nil pointers. Field loads are never valid for these scalar slices.
+func topKScalar(e ir.Expr) bool {
+	switch v := e.(type) {
+	case *ir.ConstInt:
+		return v != nil && v.Ty.Equal(ir.TyF32)
+	case *ir.ConstFloat:
+		return v != nil && v.Ty.Equal(ir.TyF32)
+	case *ir.LocalGet:
+		return v != nil && v.Ty.Equal(ir.TyF32)
+	case *ir.IndexGet:
+		return v != nil && v.Ty.Equal(ir.TyF32)
+	case *ir.Unary:
+		return v != nil && v.Ty.Equal(ir.TyF32) && topKScalar(v.Operand)
+	case *ir.Binary:
+		return v != nil && v.Ty.Equal(ir.TyF32) && topKScalar(v.Left) && topKScalar(v.Right)
+	case *ir.Call:
+		return v != nil && v.Ty.Equal(ir.TyF32) && len(v.Args) == 1 && topKScalar(v.Args[0])
+	case *ir.MathUnary:
+		if v == nil || !v.Ty.Equal(ir.TyF32) {
+			return false
+		}
+		if v.Op == "f32_from_bits" {
+			bits, ok := v.Arg.(*ir.ConstInt)
+			return ok && bits != nil && bits.Ty.Equal(ir.TyU32)
+		}
+		return topKScalar(v.Arg)
+	}
+	return false
+}
+
 // Each candidate is scored once before ranking. Neither expression
 // may depend on previous selections, running totals or other candidates.
 // No user function calls or control flow may escape the repeated fragment.
 func (m *topKMatch) emit(k *kernel, out *strings.Builder) error {
+	if !topKScalar(m.scoreExpr) || !topKScalar(m.keyExpr) || !topKScalar(m.resultExpr) {
+		return fmt.Errorf("top-k requires scalar f32 expressions")
+	}
 	p := &topKPlan{match: m}
 	part := &kernel{fn: k.fn, grouped: p, index: m.item, values: map[int]string{4: "%scale"}}
 	if m.maximum >= 0 {
