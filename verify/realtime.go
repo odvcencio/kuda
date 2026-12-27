@@ -374,6 +374,8 @@ func (s *rtScan) block(stmts []ir.Stmt, live int64) {
 			expr(x.Grant)
 		case *ir.CapClunk:
 			expr(x.Grant)
+		case *ir.CounterAdd:
+			s.n.effects["KD3402: profiling counter inside @realtime"] = true
 		case *ir.Eval:
 			expr(x.Expr)
 		default:

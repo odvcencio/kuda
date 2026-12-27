@@ -3,12 +3,13 @@ package ir
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
 // ReceiptVersion is the schema version emitted in `.kdreceipt.json`.
-const ReceiptVersion = 1
+const ReceiptVersion = 2
 
 // ProofElisionRecord captures one statically proven check elided from MIR.
 type ProofElisionRecord struct {
@@ -34,6 +35,7 @@ type Receipt struct {
 	Capabilities  []string             `json:"capabilities,omitempty"`
 	GuardsElided  int                  `json:"guards_elided,omitempty"`
 	ProofElisions []ProofElisionRecord `json:"proof_elisions,omitempty"`
+	FusionProofs  []FusionProof        `json:"fusion_proofs,omitempty"`
 	Functions     []FuncReceipt        `json:"functions,omitempty"`
 }
 
@@ -59,6 +61,16 @@ type WireFieldReceipt struct {
 	Size   uint32 `json:"size"`
 }
 
+// ResourceProof records verified or measured per-function stack and allocation bounds.
+type ResourceProof struct {
+	FrameBytes   int64  `json:"frame_bytes"`
+	PeakBytes    int64  `json:"peak_bytes"`
+	RuntimeBytes int64  `json:"runtime_bytes"`
+	AllocBytes   int64  `json:"alloc_bytes"`
+	Evidence     string `json:"evidence"` // "static_proof", "machine_code", "runtime", or "unavailable"
+	Complete     bool   `json:"complete"`
+}
+
 // FuncReceipt records per-function capability rows, effects, and `ftlc --facts` codegen metrics.
 type FuncReceipt struct {
 	Name               string          `json:"name"`
@@ -66,9 +78,11 @@ type FuncReceipt struct {
 	Pub                bool            `json:"pub"`
 	SigDigest          string          `json:"sig_digest,omitempty"`
 	BodyDigest         string          `json:"body_digest,omitempty"`
+	Specialization     string          `json:"specialization,omitempty"`
 	Uses               []string        `json:"uses,omitempty"`
 	SynthesizedSandbox *SandboxReceipt `json:"synthesized_sandbox,omitempty"`
 	Effects            EffectsReceipt  `json:"effects"`
+	Resources          *ResourceProof  `json:"resources,omitempty"`
 	Codegen            *CodegenReceipt `json:"codegen,omitempty"`
 	Callees            []string        `json:"callees,omitempty"`
 }
@@ -111,13 +125,19 @@ type CodegenReceipt struct {
 	Loops      []LoopFact `json:"loops,omitempty"`
 }
 
-// LoopFact matches `ftlc --facts` per-loop vectorization reports.
+// LoopFact matches `ftlc --facts` per-loop vectorization and fusion reports.
 type LoopFact struct {
-	At         string `json:"at,omitempty"`
-	Line       int    `json:"line,omitempty"`
-	Vectorized bool   `json:"vectorized"`
-	How        string `json:"how,omitempty"`
-	Why        string `json:"why,omitempty"`
+	ID             string `json:"id,omitempty"`
+	At             string `json:"at,omitempty"`
+	Line           int    `json:"line,omitempty"`
+	Vectorized     bool   `json:"vectorized"`
+	Fused          bool   `json:"fused,omitempty"`
+	StageCount     int    `json:"stage_count,omitempty"`
+	TraversalCount int    `json:"traversal_count,omitempty"`
+	ScalarTail     bool   `json:"scalar_tail,omitempty"`
+	How            string `json:"how,omitempty"`
+	Why            string `json:"why,omitempty"`
+	Reason         string `json:"reason,omitempty"`
 }
 
 // FtlcFact mirrors the JSON object emitted per function by `ftlc --facts=<path>`.
@@ -169,6 +189,7 @@ func BuildReceipt(mod *Module, target string) *Receipt {
 			SigDigest:  mod.SigDigest,
 			BodyDigest: mod.BodyDigest,
 		},
+		FusionProofs: append([]FusionProof(nil), mod.FusionProofs...),
 	}
 
 	for _, s := range mod.Structs {
@@ -277,6 +298,15 @@ func (r *Receipt) MergeFtlcFacts(facts []FtlcFact) {
 				inlined = append(inlined, inl.Callee)
 			}
 		}
+		loops := make([]LoopFact, len(f.Loops))
+		copy(loops, f.Loops)
+		for li := range loops {
+			if loops[li].At != "" {
+				// Strip ephemeral build-directory prefixes (e.g. kuda-c23-*/module.c:419)
+				// so receipts stay byte-for-byte deterministic across clean builds.
+				loops[li].At = filepath.Base(loops[li].At)
+			}
+		}
 		target.Codegen = &CodegenReceipt{
 			IRBefore:   f.IRBefore,
 			IRAfter:    f.IRAfter,
@@ -284,7 +314,7 @@ func (r *Receipt) MergeFtlcFacts(facts []FtlcFact) {
 			FrameBytes: f.FrameBytes,
 			SpillSlots: f.SpillSlots,
 			Inlined:    inlined,
-			Loops:      f.Loops,
+			Loops:      loops,
 		}
 	}
 }
@@ -372,6 +402,20 @@ func (r *Receipt) VerifyAssertFacts(mod *Module) []error {
 				if !anyVec {
 					errs = append(errs, fmt.Errorf("%s: @assert_fact(vectorized == true) failed: no vectorized loops", fn.Name))
 				}
+			case "fused":
+				if af.Value != "true" {
+					continue
+				}
+				foundFused := false
+				for _, fp := range r.FusionProofs {
+					if fp.Func == fn.Name && fp.Checks.AllPassed() {
+						foundFused = true
+						break
+					}
+				}
+				if !foundFused {
+					errs = append(errs, fmt.Errorf("%s: KD3401 @assert_fact(fused = true) failed: no verified fusion proof", fn.Name))
+				}
 			}
 		}
 	}
@@ -384,10 +428,22 @@ func (r *Receipt) MarshalJSONIndent() ([]byte, error) {
 }
 
 // UnmarshalReceipt parses a `.kdreceipt.json` document.
+// Supports schema version 1 by preserving records and explicitly marking
+// missing resource evidence as unavailable rather than assuming zero allocation.
 func UnmarshalReceipt(data []byte) (*Receipt, error) {
 	var r Receipt
 	if err := json.Unmarshal(data, &r); err != nil {
 		return nil, err
+	}
+	if r.Version == 1 {
+		for i := range r.Functions {
+			if r.Functions[i].Resources == nil {
+				r.Functions[i].Resources = &ResourceProof{
+					Evidence: "unavailable",
+					Complete: false,
+				}
+			}
+		}
 	}
 	return &r, nil
 }

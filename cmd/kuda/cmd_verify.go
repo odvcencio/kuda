@@ -98,6 +98,7 @@ func cmdVerify(args []string) (int, error) {
 	emitLean := fs.String("emit-lean", "", "export Lean 4 .lean proof-obligation module into dir")
 	mermaidOut := fs.String("mermaid-out", "", "export @fsm Mermaid stateDiagram-v2 (.mmd) files into dir")
 	constantTime := fs.Bool("constant-time", false, "enforce constant-time taint verification (KD4401) pre- and post-optimization")
+	fusionCheck := fs.Bool("fusion", false, "independently verify loop-fusion proofs and @prove_fused (KD3401/KD8101)")
 	asJSON := fs.Bool("json", false, "print verification report as JSON")
 	inFile, _, err := parseInterspersed(fs, args)
 	if err != nil {
@@ -134,6 +135,10 @@ func cmdVerify(args []string) (int, error) {
 	concRep := verify.VerifyConcurrency(mod)
 	budgetRep := verify.VerifyResourceBudgets(mod)
 	fsmRep := verify.VerifyFSMs(mod)
+	var fusionRep *verify.FusionReport
+	if *fusionCheck || len(mod.FusionProofs) > 0 {
+		fusionRep = verify.VerifyFusion(mod)
+	}
 	var ctRep *verify.ConstTimeReport
 	var ctErr error
 	if *constantTime {
@@ -199,6 +204,7 @@ func cmdVerify(args []string) (int, error) {
 			Concurrency  *verify.ConcurrencyReport `json:"concurrency,omitempty"`
 			Budgets      *verify.BudgetReport      `json:"budgets,omitempty"`
 			FSMs         *verify.FSMReport         `json:"fsms,omitempty"`
+			Fusion       *verify.FusionReport      `json:"fusion,omitempty"`
 			ConstantTime *verify.ConstTimeReport   `json:"constant_time,omitempty"`
 		}{
 			ModuleReport: rep, Realtime: rt,
@@ -206,6 +212,7 @@ func cmdVerify(args []string) (int, error) {
 			Concurrency:  concRep,
 			Budgets:      budgetRep,
 			FSMs:         fsmRep,
+			Fusion:       fusionRep,
 			ConstantTime: ctRep,
 		}
 		raw, err := json.MarshalIndent(payload, "", "  ")
@@ -241,6 +248,9 @@ func cmdVerify(args []string) (int, error) {
 		if fsmRep != nil && (len(fsmRep.FSMs) > 0 || len(fsmRep.Errors) > 0) {
 			fmt.Print(fsmRep.Format())
 		}
+		if fusionRep != nil && (*fusionCheck || fusionRep.Checked > 0 || !fusionRep.Passed) {
+			fmt.Println(fusionRep.Format())
+		}
 		if ctRep != nil && (*constantTime || ctRep.CheckedFuncs > 0 || !ctRep.Passed) {
 			fmt.Printf("constant-time: checked=%d passed=%v violations=%d\n",
 				ctRep.CheckedFuncs, ctRep.Passed, len(ctRep.Violations))
@@ -258,6 +268,10 @@ func cmdVerify(args []string) (int, error) {
 	contractsOK := contractRep == nil || (contractRep.Summary.Counterexamples == 0 && contractRep.Summary.AttenuationOK)
 	concOK := concRep == nil || concRep.DeadlockFree
 	budgetOK := budgetRep == nil || budgetRep.OK
+	fusionOK := fusionRep == nil || fusionRep.Passed
+	if !fusionOK && *fusionCheck {
+		return 1, fmt.Errorf("%s", fusionRep.Format())
+	}
 	fsmOK := fsmRep == nil || fsmRep.AllVerified
 	ctOK := ctRep == nil || ctRep.Passed
 	hasChecks := rt.CheckedFuncs > 0 || len(rep.Reports) > 0 ||

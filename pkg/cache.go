@@ -49,6 +49,7 @@ func init() {
 	gob.Register(&ir.CapRevoke{})
 	gob.Register(&ir.CapClunk{})
 	gob.Register(&ir.Eval{})
+	gob.Register(&ir.CounterAdd{})
 
 	// Register all concrete ir.Expr implementations.
 	gob.Register(&ir.ConstInt{})
@@ -121,7 +122,7 @@ func CacheKey(sourceHashes map[string]string, manifestHash string, target ir.Tar
 		compilerVersion = CompilerVersion
 	}
 	h := sha256.New()
-	// v4 adds TypeTuple; v5 adds 128-bit & error-set MIR; v6 adds Specialization metadata; v7 adds TypeGrant & Cap* MIR nodes.
+	// v4 adds TypeTuple; v5 adds 128-bit & error-set MIR; v6 adds Specialization metadata; v7 adds TypeGrant/Cap*, CounterAdd/FusionProof.
 	fmt.Fprintf(h, "kuda.buildcache.v7|ver=%s|target=%s|ptr=%d|manifest=%s\n",
 		compilerVersion, target.String(), ptrSize, manifestHash)
 	keys := make([]string, 0, len(sourceHashes))

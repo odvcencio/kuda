@@ -83,6 +83,16 @@ func EmitWithReceipt(rawMod *ir.Module, opts Options) (*Bundle, error) {
 	if needWideInt {
 		sb.WriteString(wideIntRuntimeJS)
 	}
+	if jsMod.CounterTable != nil && len(jsMod.CounterTable.Sites) > 0 {
+		fmt.Fprintf(&sb, "const __kd_counters = new Uint32Array(%d);\nlet __kd_counter_overflow = false;\n", len(jsMod.CounterTable.Sites)*2)
+		sb.WriteString("function __kd_counter_add(id, d) {\n")
+		sb.WriteString("  const i = id * 2, lo = __kd_counters[i] >>> 0, hi = __kd_counters[i+1] >>> 0;\n")
+		sb.WriteString("  const dlo = d >>> 0, dhi = Math.floor(d / 4294967296) >>> 0;\n")
+		sb.WriteString("  const sum = lo + dlo, c = sum > 0xffffffff ? 1 : 0;\n")
+		sb.WriteString("  const nh = hi + dhi + c;\n")
+		sb.WriteString("  if (nh > 0xffffffff) { __kd_counters[i] = 0xffffffff; __kd_counters[i+1] = 0xffffffff; __kd_counter_overflow = true; }\n")
+		sb.WriteString("  else { __kd_counters[i] = sum >>> 0; __kd_counters[i+1] = nh >>> 0; }\n}\n")
+	}
 	if needMem {
 		pages := jsMod.MemoryPages
 		if pages == 0 {
@@ -745,6 +755,10 @@ func (c *emitCtx) emitStmtsInner(sb *strings.Builder, fn *ir.Func, locals map[in
 			fmt.Fprintf(sb, "%s$kdGrantRevoke(%s);\n", indent, c.emitValue(fn, locals, s.Grant))
 		case *ir.CapClunk:
 			fmt.Fprintf(sb, "%s$kdGrantClunk(%s);\n", indent, c.emitValue(fn, locals, s.Grant))
+		case *ir.CounterAdd:
+			if c.mod.CounterTable != nil && len(c.mod.CounterTable.Sites) > 0 {
+				fmt.Fprintf(sb, "%s__kd_counter_add(%d, %d);\n", indent, s.CounterID, s.Delta)
+			}
 		case *ir.Eval:
 			fmt.Fprintf(sb, "%s%s;\n", indent, c.emitExpr(fn, locals, s.Expr))
 		}
@@ -1628,7 +1642,7 @@ func usesLinearMem(mod *ir.Module) bool {
 				walkS(s.Default)
 			case *ir.Return:
 				walkE(s.Val)
-			case *ir.Eval:
+		case *ir.Eval:
 				walkE(s.Expr)
 			}
 		}
@@ -1718,7 +1732,7 @@ func usesJSIntrinsic(mod *ir.Module, name string) bool {
 				walkS(s.Default)
 			case *ir.Return:
 				walkE(s.Val)
-			case *ir.Eval:
+		case *ir.Eval:
 				walkE(s.Expr)
 			}
 		}

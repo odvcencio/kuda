@@ -271,6 +271,8 @@ type Module struct {
 	MemoryPages     uint32        `json:"memory_pages"`
 	SigDigest       string        `json:"sig_digest,omitempty"`
 	BodyDigest      string        `json:"body_digest,omitempty"`
+	FusionProofs    []FusionProof `json:"fusion_proofs,omitempty"`
+	CounterTable    *CounterTable `json:"counter_table,omitempty"`
 }
 
 // NewModule initializes a Module with standard linear-memory defaults.
@@ -433,15 +435,18 @@ type If struct {
 func (s *If) StmtPos() Pos { return s.Pos }
 
 type While struct {
-	Pos  Pos
-	Cond Expr
-	Body []Stmt
+	Pos     Pos
+	LoopID  string      `json:"loop_id,omitempty"`
+	VecPlan *VectorPlan `json:"vec_plan,omitempty"`
+	Cond    Expr
+	Body    []Stmt
 }
 
 func (s *While) StmtPos() Pos { return s.Pos }
 
 type ForRange struct {
 	Pos       Pos
+	LoopID    string `json:"loop_id,omitempty"`
 	ItemID    int
 	Start     Expr
 	End       Expr
@@ -452,6 +457,16 @@ type ForRange struct {
 }
 
 func (s *ForRange) StmtPos() Pos { return s.Pos }
+
+// CounterAdd is an instrumentation-only statement emitted when
+// `--instrument=counts` is enabled. Increments CounterID using saturating u64 arithmetic.
+type CounterAdd struct {
+	Pos       Pos
+	CounterID uint32
+	Delta     uint64
+}
+
+func (s *CounterAdd) StmtPos() Pos { return s.Pos }
 
 type SwitchCase struct {
 	TagValues []int64
@@ -1270,8 +1285,14 @@ func (m *Module) DCE(target Target, onlyExports ...string) *Module {
 		Data:            append([]byte(nil), m.Data...),
 		HostScratchBase: m.HostScratchBase,
 		MemoryPages:     m.MemoryPages,
+		CounterTable:    m.CounterTable,
 		SigDigest:       m.SigDigest,
 		BodyDigest:      m.BodyDigest,
+	}
+	for _, fp := range m.FusionProofs {
+		if liveFn[fp.Func] {
+			out.FusionProofs = append(out.FusionProofs, fp)
+		}
 	}
 
 	for _, g := range m.Globals {

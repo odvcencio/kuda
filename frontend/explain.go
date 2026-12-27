@@ -1,11 +1,85 @@
 package frontend
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/odvcencio/kuda/ir"
 )
+
+// ExplainReport is the machine-readable JSON representation emitted by
+// `kuda explain --json`. It never executes user code.
+type ExplainReport struct {
+	File         string           `json:"file"`
+	Package      string           `json:"package"`
+	PtrSize      uint32           `json:"ptr_size"`
+	Line         int              `json:"line,omitempty"`
+	Text         string           `json:"text"`
+	FusionProofs []ir.FusionProof `json:"fusion_proofs,omitempty"`
+	RejectedOpts []string         `json:"rejected_opts,omitempty"`
+}
+
+// ExplainJSON compiles src without executing any user code and returns the
+// deterministic JSON explanation (including actual fusion proofs and capture layouts).
+func ExplainJSON(filename string, src []byte, line int) ([]byte, error) {
+	file, _, err := Parse(filename, src)
+	if err != nil {
+		return nil, err
+	}
+	cf, diags := Check(file)
+	if len(diags) > 0 {
+		return nil, &DiagnosticError{Src: src, Diags: diags}
+	}
+	rep := ExplainReport{
+		File:    filename,
+		Package: file.Package,
+		PtrSize: cf.PtrSize,
+		Line:    line,
+		Text:    ExplainChecked(cf, line),
+	}
+	if mod, _, cerr := Compile(filename, src); cerr == nil && mod != nil {
+		for _, fp := range mod.FusionProofs {
+			if line <= 0 {
+				rep.FusionProofs = append(rep.FusionProofs, fp)
+				continue
+			}
+			if fn := mod.FuncByName(fp.Func); fn != nil {
+				if line >= fn.Pos.Line && (fn.EndPos.Line < fn.Pos.Line || line <= fn.EndPos.Line) {
+					rep.FusionProofs = append(rep.FusionProofs, fp)
+				}
+			}
+		}
+		// Record rejected fusion requests explicitly so explain reflects real pipeline decisions.
+		for _, fn := range mod.Funcs {
+			wants := false
+			for _, a := range fn.Attrs {
+				if a == "prove_fused" {
+					wants = true
+				}
+			}
+			for _, af := range fn.AssertFacts {
+				if af.Field == "fused" && af.Value == "true" {
+					wants = true
+				}
+			}
+			if !wants {
+				continue
+			}
+			found := false
+			for _, fp := range mod.FusionProofs {
+				if fp.Func == fn.Name && fp.Checks.AllPassed() {
+					found = true
+					break
+				}
+			}
+			if !found {
+				rep.RejectedOpts = append(rep.RejectedOpts, fmt.Sprintf("%s: fusion required but no fused pipeline produced", fn.Name))
+			}
+		}
+	}
+	return json.MarshalIndent(rep, "", "  ")
+}
 
 // Explain parses and checks src, then produces a transparent human- and agent-readable
 // explanation of `@derive(...)` expansions, exact `@wire`/`@repr(c)` byte layouts,

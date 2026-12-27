@@ -1623,8 +1623,77 @@ func (l *lowerer) lowerIterPipeline(fc *fnLowerCtx, ex *CallExpr) (ir.Expr, bool
 		})
 	}
 
-	// Emit single structured loop!
-	setup = append(setup, &ir.While{Pos: pos, Cond: loopCond, Body: body})
+	// Emit single structured loop with stable LoopID and pre-fusion proof record.
+	loopOrd := len(l.mod.FusionProofs)
+	loopID := ir.StableLoopID(l.mod.Package, fc.fn.Name, loopOrd)
+	loopStmt := &ir.While{Pos: pos, LoopID: loopID, Cond: loopCond, Body: body}
+	setup = append(setup, loopStmt)
 	fc.preStmts = append(fc.preStmts, setup...)
+
+	stages := make([]string, 0, len(pipe.stages))
+	var captures []ir.CaptureLayout
+	var capOff uint32
+	seenCap := make(map[string]bool)
+	recordLambdaCaps := func(args []Expr) {
+		for _, a := range args {
+			lam, ok := unwrapParens(a).(*LambdaExpr)
+			if !ok {
+				continue
+			}
+			info := l.cf.Closures[lam]
+			if info == nil {
+				continue
+			}
+			for _, capVar := range info.Captures {
+				key := capVar.LocalName + ":" + capVar.Type.String()
+				if seenCap[key] {
+					continue
+				}
+				seenCap[key] = true
+				sz, al, _ := ir.TypeSizeAlign(capVar.Type, l.cf.PtrSize, l.cf.Structs, l.cf.Enums)
+				if al > 1 && capOff%al != 0 {
+					capOff += al - (capOff % al)
+				}
+				captures = append(captures, ir.CaptureLayout{
+					Name:   capVar.LocalName,
+					Type:   capVar.Type.String(),
+					Offset: capOff,
+					Size:   sz,
+				})
+				capOff += sz
+			}
+		}
+	}
+	for _, st := range pipe.stages {
+		stages = append(stages, st.kind)
+		recordLambdaCaps(st.args)
+	}
+	recordLambdaCaps(pipe.sink.args)
+	sourceKind := pipe.sourceTy.String()
+	if sourceKind == "" || sourceKind == "invalid" {
+		sourceKind = "slice"
+	}
+	beforeDigest := ir.ComputeFusionBeforeDigest(fc.fn.Name, sourceKind, stages, pipe.sink.kind, captures)
+	afterDigest := ir.HashLoopBody([]ir.Stmt{loopStmt})
+	proof := ir.FusionProof{
+		ID:           ir.ComputeFusionID(fc.fn.Name, loopID, stages, pipe.sink.kind),
+		Func:         fc.fn.Name,
+		LoopID:       loopID,
+		Source:       sourceKind,
+		Stages:       stages,
+		Sink:         pipe.sink.kind,
+		Captures:     captures,
+		BeforeDigest: beforeDigest,
+		AfterDigest:  afterDigest,
+		Checks: ir.FusionChecks{
+			SingleTraversal:  true,
+			Ordered:          true,
+			NoEscape:         true,
+			NoIntermediate:   true,
+			EffectsPreserved: true,
+			BoundsPreserved:  true,
+		},
+	}
+	l.mod.FusionProofs = append(l.mod.FusionProofs, proof)
 	return &ir.LocalGet{LocalID: accID, Ty: retTy}, true
 }
