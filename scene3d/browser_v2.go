@@ -27,6 +27,7 @@ type BrowserPlanV2 struct {
 	frameSize, materialSize         uint32
 	overlay                         *depthOverlayV2
 	textures                        []RGBA8Texture
+	orm                             *ormBindingsV2
 	mipmaps                         map[int][]RGBA8Texture // additional levels by snapshot texture index
 	staging                         *textureStagingV2
 	vertices, indices, shader       []byte
@@ -60,27 +61,31 @@ func BuildBrowserPlanV2WithInstanceCapacity(s *Scene, surface gfx3d.ReplayCapabi
 
 // BrowserPlanOptionsV2 specifies optional mesh data by Scene.AddMesh ID.
 // Use keyed literals to allow additional options.
-// Reusing a texture pointer shares one upload and one bind group per pipeline.
+// Reusing a texture pointer shares one upload per color space. Objects with
+// the same pair of textures share a bind group per pipeline.
 type BrowserPlanOptionsV2 struct {
 	Indices           map[ObjectID][]int
 	InstanceCapacity  map[ObjectID]int
 	BaseColorTextures map[ObjectID]*RGBA8Texture
-	Skins             map[ObjectID]BrowserSkinV2
-	Fresnel           map[ObjectID]BrowserFresnelV2 // automatically drawn as depth overlays
-	Overlay           BrowserDepthOverlayV2
+	// ORMTextures holds linear data on the mesh UVs. R scales ambient
+	// light, G scales roughness, B scales metalness and A is ignored.
+	ORMTextures map[ObjectID]*RGBA8Texture
+	Skins       map[ObjectID]BrowserSkinV2
+	Fresnel     map[ObjectID]BrowserFresnelV2 // automatically drawn as depth overlays
+	Overlay     BrowserDepthOverlayV2
 	// TextureStagingBytes opts into PrepareTextures and caps the total
 	// unique image bytes, including mipmaps. Zero keeps single-frame setup.
 	TextureStagingBytes uint32
 }
 
-// BuildBrowserPlanV2WithOptions snapshots geometry, instances, skins and base
-// color textures. Omit a texture to use the material color without modulation.
+// BuildBrowserPlanV2WithOptions snapshots geometry, instances, skins and
+// textures. Omit either map to leave its material channels unchanged.
 func BuildBrowserPlanV2WithOptions(s *Scene, surface gfx3d.ReplayCapabilities, options BrowserPlanOptionsV2) (*BrowserPlanV2, error) {
 	return BuildBrowserPlanV2WithMipmaps(s, surface, options, nil)
 }
 
-// BuildBrowserPlanV2WithMipmaps snapshots additional base color levels.
-// Each key must be a pointer in options.BaseColorTextures. Its slice starts
+// BuildBrowserPlanV2WithMipmaps snapshots additional texture levels.
+// Each key must occur in BaseColorTextures or ORMTextures. Its slice starts
 // at level 1. Halve each axis independently, rounding down to at least one
 // texel. Stop at or before 1x1. The sampler blends adjacent levels linearly.
 // An omitted or empty slice keeps only the original image.
@@ -126,11 +131,19 @@ func BuildBrowserPlanV2WithMipmaps(s *Scene, surface gfx3d.ReplayCapabilities, o
 	materialBindings := []gfx3d.WebGPUBinding{
 		{Binding: 0, Kind: gfx3d.GpuBindingUniform, Visibility: gfx3d.WebGPUFragment, Dynamic: true},
 	}
-	if len(options.BaseColorTextures) != 0 {
+	textured := len(options.BaseColorTextures) != 0 || len(options.ORMTextures) != 0
+	if textured {
 		prog.Modules |= gfx3d.ModBaseColorTexture
 		materialBindings = append(materialBindings,
 			gfx3d.WebGPUBinding{Binding: 1, Kind: gfx3d.GpuBindingView, Visibility: gfx3d.WebGPUFragment},
 			gfx3d.WebGPUBinding{Binding: 2, Kind: gfx3d.GpuBindingSampler, Visibility: gfx3d.WebGPUFragment})
+	}
+	if len(options.ORMTextures) != 0 {
+		prog.Modules |= gfx3d.ModORMTexture
+		materialBindings[1].SampleFormat = gfx3d.GpuFormatRGBA8SRGB
+		materialBindings = append(materialBindings, gfx3d.WebGPUBinding{
+			Binding: 3, Kind: gfx3d.GpuBindingView, Visibility: gfx3d.WebGPUFragment, SampleFormat: gfx3d.GpuFormatRGBA8,
+		})
 	}
 	strides := []uint32{32}
 	layouts := []gfx3d.WebGPUVertexLayout{{Attributes: []gfx3d.WebGPUVertexAttribute{
@@ -164,10 +177,10 @@ func BuildBrowserPlanV2WithMipmaps(s *Scene, surface gfx3d.ReplayCapabilities, o
 	sizes[0].Size = p.frameSize
 	sizes = append(sizes, gfx3d.BindingSize{Group: 1, Binding: 0, Size: p.materialSize})
 	p.shader = []byte(artifact.Source)
-	if options.TextureStagingBytes != 0 && len(options.BaseColorTextures) != 0 {
+	if options.TextureStagingBytes != 0 && textured {
 		p.staging = &textureStagingV2{budget: options.TextureStagingBytes}
 	}
-	if err := p.snapshotTextures(options.BaseColorTextures, mipmaps); err != nil {
+	if err := p.snapshotTextures(options.BaseColorTextures, options.ORMTextures, mipmaps); err != nil {
 		return nil, err
 	}
 	if err := p.snapshotSkins(options.Skins); err != nil {
@@ -230,12 +243,19 @@ func BuildBrowserPlanV2WithMipmaps(s *Scene, surface gfx3d.ReplayCapabilities, o
 	}
 	if p.staging != nil {
 		uploads := make([]gfx3d.TextureUploadV2, len(p.textures))
+		var formats []uint32
+		if p.orm != nil {
+			formats = make([]uint32, len(uploads))
+		}
 		for i, tex := range p.textures {
+			if formats != nil {
+				formats[i] = p.textureFormat(i)
+			}
 			uploads[i] = gfx3d.TextureUploadV2{
-				Handle: textureHandleV2(i), Width: tex.Width, Height: tex.Height, MipLevels: uint32(1 + len(p.mipmaps[i])),
+				Handle: p.textureHandle(i), Width: tex.Width, Height: tex.Height, MipLevels: uint32(1 + len(p.mipmaps[i])),
 			}
 		}
-		p.Manifest, err = p.Manifest.WithTextureUploads(uploads)
+		p.Manifest, err = p.Manifest.WithTextureUploadFormats(uploads, formats)
 		if err != nil {
 			return nil, err
 		}
@@ -303,6 +323,8 @@ func (p *BrowserPlanV2) nextSlot() uint32 {
 		return p.overlay.nextSlot()
 	case p.skins != nil:
 		return p.skins.first + 2
+	case p.orm != nil:
+		return p.textureHandle(len(p.textures)) + uint32(len(p.orm.pairs))
 	case len(p.textures) > 0:
 		return textureHandleV2(len(p.textures))
 	}

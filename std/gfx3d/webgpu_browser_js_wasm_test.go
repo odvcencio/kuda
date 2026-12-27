@@ -24,6 +24,9 @@ func (s *browserDeviceSpy) method(receiver js.Value, name string, result js.Valu
 		}
 		s.calls[name] = append(s.calls[name], args)
 		switch name {
+		case "createView":
+			// Distinct views let integration tests check binding identity.
+			return js.Global().Get("Object").New()
 		case "addEventListener":
 			s.onError = args[1]
 		case "removeEventListener":

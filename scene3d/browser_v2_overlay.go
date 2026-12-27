@@ -18,7 +18,7 @@ type depthOverlayV2 struct {
 	order    []int
 	first    int
 	pipeline uint32
-	views    []uint32 // one per material group, zero for an untextured plan
+	views    []materialViewsV2 // one pair per material group
 }
 
 // The extra pipeline, frame group and material groups occupy consecutive
@@ -51,7 +51,7 @@ func (p *BrowserPlanV2) snapshotOverlay(config BrowserDepthOverlayV2, manifest *
 	o := &depthOverlayV2{pipeline: p.nextSlot(), first: len(selected) - count, order: make([]int, len(selected))}
 	// Count hidden objects and empty streams too. Each overlay needs a
 	// group for its pipeline, but can reuse the original view and sampler.
-	groups := make(map[uint32]uint32)
+	groups := make(map[materialViewsV2]uint32)
 	ordinary, overlay := 0, o.first
 	for i := range p.ranges {
 		r := &p.ranges[i]
@@ -62,9 +62,11 @@ func (p *BrowserPlanV2) snapshotOverlay(config BrowserDepthOverlayV2, manifest *
 		}
 		o.order[overlay] = i
 		overlay++
-		var view uint32
-		if len(p.textures) != 0 {
-			view = r.materialGroup - 1 // texture, view, material group
+		var view materialViewsV2
+		if p.orm != nil {
+			view = p.orm.pairs[r.materialGroup-p.textureHandle(len(p.textures))]
+		} else if len(p.textures) != 0 {
+			view.color = r.materialGroup - 1 // texture, view, material group
 		}
 		group, found := groups[view]
 		if !found {
@@ -91,12 +93,6 @@ func (p *BrowserPlanV2) createOverlayResources(e *gfx3d.GPUCommandEncoderV2) {
 	e.Record(gfx3d.GpuResPipeline, o.pipeline, 0, shaderV2, 2)
 	p.createFrameGroup(e, o.pipeline+1, o.pipeline)
 	for i, view := range o.views {
-		entries := []uint32{0, gfx3d.GpuBindingUniform, materialsV2, 0, p.materialSize, 1}
-		if view != 0 {
-			entries = append(entries,
-				1, gfx3d.GpuBindingView, view, 0, 0, 0,
-				2, gfx3d.GpuBindingSampler, baseColorSamplerV2, 0, 0, 0)
-		}
-		e.Record(gfx3d.GpuResBindGroup, o.pipeline+2+uint32(i), o.pipeline, 1, uint32(len(entries)/6), e.BulkWords(entries...))
+		p.createMaterialGroup(e, o.pipeline+2+uint32(i), o.pipeline, view)
 	}
 }

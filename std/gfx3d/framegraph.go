@@ -341,6 +341,7 @@ type GraphManifest struct {
 	pipelines     map[uint32]PipelineDescriptor
 	webGPUVersion uint32
 	uploads       []TextureUploadV2
+	uploadFormats []uint32 // nil for the original all-sRGB KTEX layout
 }
 
 func (m *GraphManifest) valid() bool {
@@ -549,7 +550,7 @@ func (cg *CompiledGraph) EncodeFrameV2(enc *GPUCommandEncoderV2, m *GraphManifes
 	}
 	expected, err := cg.BuildManifest(opts)
 	if err == nil && len(m.uploads) != 0 {
-		expected, err = expected.WithTextureUploads(m.uploads)
+		expected, err = expected.WithTextureUploadFormats(m.uploads, m.uploadFormats)
 	}
 	if err != nil || expected.Digest != m.Digest {
 		return nil, fmt.Errorf("graph does not match manifest")

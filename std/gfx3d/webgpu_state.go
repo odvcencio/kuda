@@ -48,6 +48,7 @@ type WebGPUBinding struct {
 	SamplerType               string // filtering, non-filtering, comparison
 	StorageFormat             uint32 // GpuFormat* paired with StorageAccess
 	StorageAccess             string // write-only
+	SampleFormat              uint32 // optional exact GpuFormat* for sampled view replay validation
 }
 
 const (
@@ -74,21 +75,25 @@ func (s *WebGPUState) clone() *WebGPUState {
 }
 
 func (e WebGPUBinding) hasViewOptions() bool {
-	return e.ViewDimension != 0 || e.SampleType != "" || e.StorageFormat != 0 || e.StorageAccess != ""
+	return e.ViewDimension != 0 || e.SampleType != "" || e.SampleFormat != 0 || e.StorageFormat != 0 || e.StorageAccess != ""
 }
 
 func (s *WebGPUState) layoutVersion() uint32 {
+	version := uint32(1)
 	if s.DepthBias != (WebGPUDepthBias{}) {
-		return 3
+		version = 3
 	}
 	for _, group := range s.BindGroups {
 		for _, e := range group {
+			if e.SampleFormat != 0 {
+				return 4
+			}
 			if e.hasViewOptions() || e.SamplerType != "" {
-				return 2
+				version = max(version, 2)
 			}
 		}
 	}
-	return 1
+	return version
 }
 
 // The KGPU format set has three portable writable formats. BGRA storage
@@ -104,12 +109,12 @@ func (e WebGPUBinding) validOptions() bool {
 			return false
 		}
 		if e.StorageFormat != 0 || e.StorageAccess != "" {
-			return e.SampleType == "" && e.ViewDimension <= GpuView2DArray && e.Visibility&WebGPUVertex == 0 &&
+			return e.SampleFormat == 0 && e.SampleType == "" && e.ViewDimension <= GpuView2DArray && e.Visibility&WebGPUVertex == 0 &&
 				e.StorageAccess == "write-only" && webGPUStorageFormat(e.StorageFormat)
 		}
 		switch e.SampleType {
 		case "", "float", "unfilterable-float", "depth", "uint":
-			return true
+			return e.SampleFormat == 0 || e.acceptsSampleFormat(e.SampleFormat)
 		}
 	case GpuBindingSampler:
 		switch e.SamplerType {
@@ -244,6 +249,9 @@ func (s *WebGPUState) seal(version uint32, put func(uint32), str func(string)) {
 				str(e.SamplerType)
 				put(e.StorageFormat)
 				str(e.StorageAccess)
+			}
+			if version >= 4 {
+				put(e.SampleFormat)
 			}
 		}
 	}

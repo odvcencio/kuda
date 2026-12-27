@@ -840,16 +840,47 @@ by the material and optional instance tint before lighting. Each alpha
 factor applies once. The pass keeps its existing depth writes and draw order.
 
 Use `InstanceCapacity` in the same options to reserve rows. Objects omitted
-from `BaseColorTextures` use white in a mixed pass. An empty map keeps the
-original shader and bindings. The plan copies the pixels at construction.
+from `BaseColorTextures` use white in a mixed pass. Leaving both texture
+maps empty keeps the original shader and bindings. The plan copies the pixels at construction.
 Visibility, material and row changes reuse the uploaded images. Rebuild
 the plan and player to replace an image.
 
-#### Supply base color mipmaps
+#### Share a linear surface finish
+
+For two meshes with different colors and the same finish, use a shared
+occlusion, roughness and metalness (ORM) image. The WebGPU plan samples
+both maps at the same UV coordinates, including on skinned instances.
+
+```go
+finish := &scene3d.RGBA8Texture{Width: 256, Height: 256, Pixels: ormBytes}
+opts := scene3d.BrowserPlanOptionsV2{
+    BaseColorTextures: map[scene3d.ObjectID]*scene3d.RGBA8Texture{
+        panel: blue, wall: gray,
+    },
+    ORMTextures: map[scene3d.ObjectID]*scene3d.RGBA8Texture{
+        panel: finish, wall: finish,
+    },
+}
+plan, err := scene3d.BuildBrowserPlanV2WithOptions(s, caps, opts)
+if err != nil {
+    return err
+}
+```
+
+Supply raw linear RGBA8 bytes. Red scales ambient light only. Green and
+blue multiply the material's roughness and metalness, respectively. Set both
+material factors to 1 to take these values entirely from the map. Alpha
+has no effect. A missing finish uses white and leaves lighting unchanged.
+An ORM-only mesh uses the material's base color. The plan uploads each
+distinct pointer once per color space and shares identical pairs of views
+within each pipeline. Use keyed literals for `BrowserPlanOptionsV2` and
+`gfx3d.WebGPUBinding` to accommodate the new fields.
+
+#### Supply texture mipmaps
 
 For a surface that recedes into the distance, supply successively smaller
 copies of its texture to `BuildBrowserPlanV2WithMipmaps`. Pass the same
-pointer used in `BaseColorTextures` as the key. The base image is level 0,
+pointer used in `BaseColorTextures` or `ORMTextures` as the key. The base image is level 0,
 so the slice begins at level 1. A 7 × 3 image has two smaller levels.
 
 ```go
@@ -873,7 +904,7 @@ if err != nil {
 
 Halve each dimension independently, round down and keep at least one
 texel per axis. You can stop early. The plan copies each supplied level
-using the same packed sRGB and straight-alpha format as the base. It
+using the same format as its base. Filter ORM data in linear space. The plan
 uploads each level once per epoch and blends linearly within and between
 levels. Omit a key for a single-level image. Kuda generates no extra levels.
 
@@ -928,6 +959,10 @@ At the graph level, `GraphManifest.WithTextureUploads` seals the ordered
 handles, dimensions and mip counts in a new manifest. Only that manifest
 accepts the corresponding pass-free upload packets. Replay checks every
 level and requires all declared images before executing a render pass.
+For a mix of linear and sRGB images, `WithTextureUploadFormats` also seals
+one `GpuFormatRGBA8` or `GpuFormatRGBA8SRGB` per image. Linear images select
+version 2 of the `KTEX` suffix. A nil or all-sRGB format list preserves the
+original manifest bytes.
 
 #### Describe an indexed, instanced mesh
 
@@ -968,6 +1003,11 @@ pipeline := gfx3d.PipelineDescriptor{
 - Omit `BindGroups` to infer static layouts from WGSL. Dynamic uniforms require
   explicit bindings in increasing binding order. Align offsets to the player's
   uniform alignment, 256 bytes by default.
+- Set `WebGPUBinding.SampleFormat` to require an exact format when validating
+  sampled views. The ORM shader uses material group 1 with an sRGB base at
+  binding 1, a shared sampler at 2 and a linear RGBA8 finish at 3. At the
+  shader level, `ModORMTexture` requires `ModLighting`, `ModBaseColorTexture`
+  and a WGSL target.
 - Create persistent buffers, textures and pipelines once. Include
   `GpuUsageCopyDst` on buffers that receive `GpuOpWriteBuffer`. Upload changes
   before the first pass. Bind vertex slots 0 and 1 and an index buffer, then
@@ -1010,16 +1050,17 @@ KGPU v2 command format stays the same.
 - The default sampler type is `"filtering"`. Use `"comparison"` with a compare
   function such as `CompareLessEqual`. For a `"non-filtering"` sampler, choose
   nearest magnification, minification and mipmap filters. This works with `"unfilterable-float"`.
-- For a writable view, leave `SampleType` empty. Set `StorageAccess` to
+- For a writable view, leave `SampleType` and `SampleFormat` unset. Set `StorageAccess` to
   `"write-only"` and `StorageFormat` to `GpuFormatRGBA8`, `GpuFormatRGBA16Float`
   or `GpuFormatR32Uint`. Use `GpuTextureStorage`, one sample and one mip in a
   2D or 2D array view. Only fragment and compute stages can write.
 
-Setting any of the five binding fields selects at least version 2 of the
+Setting any of the optional binding fields selects at least version 2 of the
 sealed `KWGP` manifest suffix for all pipelines. Nonzero depth bias selects
-version 3, which includes the version 2 binding fields and appends the three
-bias words to each pipeline state. With zero bias, existing version 1 and 2
-layouts retain their exact bytes and digests. Graphs without WebGPU state
+at least version 3, which includes the version 2 binding fields and appends
+the three bias words to each pipeline state. Setting `SampleFormat` selects
+version 4, which adds the exact format to each binding. Existing layouts
+retain their exact bytes and digests. Graphs without WebGPU state
 still have no suffix. Kuda validates each resource
 against its declared binding before replay. The device checks how the shader
 uses textures and samplers together under the [WebGPU binding rules](https://www.w3.org/TR/webgpu/#dom-gpudevice-createbindgroup).

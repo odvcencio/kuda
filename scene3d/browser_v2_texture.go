@@ -7,19 +7,42 @@ import (
 	"github.com/odvcencio/kuda/std/gfx3d"
 )
 
-// RGBA8Texture holds tightly packed rows of sRGB color with straight, linear
-// alpha. UV (0, 0) is the top left. The browser plan uses linear filtering
-// and clamps both axes to the edge. Each mip level has its own descriptor.
+// RGBA8Texture holds tightly packed RGBA bytes. Base color uses sRGB with
+// straight linear alpha. ORM uses linear channels. UV (0, 0) is the top left.
+// The browser plan uses linear filtering and clamps both axes to the edge.
+// Each mip level has its own descriptor.
 type RGBA8Texture struct {
 	Width, Height uint32
 	Pixels        []byte
 }
 
 // A textured plan uses the old surface slot for one shared sampler. Each
-// image then owns three consecutive slots: texture, view and material group.
+// color-only image owns three slots: texture, view and material group.
+// With ORM, each image gets a texture and a view. Shared pairs of views
+// get separate group slots after all images, in first-use order.
 const baseColorSamplerV2 = firstSurfaceV2
 
 func textureHandleV2(i int) uint32 { return baseColorSamplerV2 + 1 + 3*uint32(i) }
+
+type materialViewsV2 struct{ color, orm uint32 }
+type ormBindingsV2 struct {
+	firstLinear int
+	pairs       []materialViewsV2
+}
+
+func (p *BrowserPlanV2) textureHandle(i int) uint32 {
+	if p.orm == nil {
+		return textureHandleV2(i)
+	}
+	return baseColorSamplerV2 + 1 + 2*uint32(i)
+}
+
+func (p *BrowserPlanV2) textureFormat(i int) uint32 {
+	if p.orm != nil && i >= p.orm.firstLinear {
+		return gfx3d.GpuFormatRGBA8
+	}
+	return gfx3d.GpuFormatRGBA8SRGB
+}
 
 func uploadSizeV2(data []byte) uint64 { return (uint64(len(data)) + 15) &^ 15 }
 
@@ -43,13 +66,18 @@ func validateTextureV2(id ObjectID, base *RGBA8Texture, levels []RGBA8Texture) e
 	return nil
 }
 
-// Each image adds a texture, base upload, view and material group. The
-// shared sampler replaces the original material group in the setup budget.
+// The shared sampler replaces the original material group in the setup
+// budget. Staged images need only the views and groups at setup.
 func (p *BrowserPlanV2) textureRecordCount() uint64 {
-	if p.staging != nil {
-		return 2 * uint64(len(p.textures)) // only the view and material group
+	groups := len(p.textures)
+	if p.orm != nil {
+		groups = len(p.orm.pairs)
 	}
-	n := 4 * uint64(len(p.textures))
+	n := uint64(len(p.textures) + groups)
+	if p.staging != nil {
+		return n
+	}
+	n += 2 * uint64(len(p.textures))
 	for _, levels := range p.mipmaps {
 		n += uint64(len(levels))
 	}
@@ -96,7 +124,7 @@ func (p *BrowserPlanV2) checkSetupLimits(feature string) error {
 
 // Reserve 48 bytes per command, two aligned offsets per draw and two
 // attachments. Each pipeline has a frame group and its own material groups.
-// A group occupies 32 bytes for one binding or 80 for three aligned together.
+// Groups use 24 bytes per binding rounded up to 16 bytes for the whole group.
 func (p *BrowserPlanV2) setupBytes(records uint64, overlayGroups int) uint64 {
 	size := 96 + 48*records + uint64(32*len(p.ranges)+64+32)
 	if overlayGroups != 0 {
@@ -108,7 +136,9 @@ func (p *BrowserPlanV2) setupBytes(records uint64, overlayGroups int) uint64 {
 			size += 48
 		}
 	}
-	if len(p.textures) == 0 {
+	if p.orm != nil {
+		size += 96 * uint64(len(p.orm.pairs)+overlayGroups)
+	} else if len(p.textures) == 0 {
 		size += 32 * uint64(1+overlayGroups)
 	} else {
 		size += 80 * uint64(len(p.textures)+overlayGroups)
@@ -128,48 +158,81 @@ func (p *BrowserPlanV2) setupBytes(records uint64, overlayGroups int) uint64 {
 	return size
 }
 
-func (p *BrowserPlanV2) snapshotTextures(src map[ObjectID]*RGBA8Texture, mipmaps map[*RGBA8Texture][]RGBA8Texture) error {
-	if len(src) == 0 && len(mipmaps) == 0 {
+// Assign one view per distinct image in draw order, including hidden objects.
+// A missing image gets an identity texel. An explicitly nil image is invalid.
+func (p *BrowserPlanV2) snapshotViews(src map[ObjectID]*RGBA8Texture, mipmaps map[*RGBA8Texture][]RGBA8Texture) (map[*RGBA8Texture]uint32, error) {
+	for id, tex := range src {
+		if id < 0 || int(id) >= len(p.ranges) || tex == nil {
+			return nil, fmt.Errorf("scene3d: invalid texture or object %d", id)
+		}
+	}
+	views := make(map[*RGBA8Texture]uint32)
+	for i := range p.ranges {
+		key := src[ObjectID(i)]
+		if _, ok := views[key]; ok {
+			continue
+		}
+		tex := key
+		if tex == nil {
+			tex = &RGBA8Texture{Width: 1, Height: 1, Pixels: []byte{255, 255, 255, 255}}
+		}
+		levels := mipmaps[tex]
+		if err := validateTextureV2(ObjectID(i), tex, levels); err != nil {
+			return nil, err
+		}
+		index := len(p.textures)
+		if len(levels) != 0 {
+			if p.mipmaps == nil {
+				p.mipmaps = make(map[int][]RGBA8Texture)
+			}
+			p.mipmaps[index] = levels
+		}
+		views[key] = p.textureHandle(index) + 1
+		p.textures = append(p.textures, *tex)
+	}
+	return views, nil
+}
+
+func (p *BrowserPlanV2) snapshotTextures(src, orm map[ObjectID]*RGBA8Texture, mipmaps map[*RGBA8Texture][]RGBA8Texture) error {
+	if len(src) == 0 && len(orm) == 0 && len(mipmaps) == 0 {
 		return nil
 	}
-	for id := range src {
-		if id < 0 || int(id) >= len(p.ranges) {
-			return fmt.Errorf("scene3d: texture supplied for unknown object %d", id)
+	if len(orm) != 0 {
+		p.orm = &ormBindingsV2{}
+	}
+	colors, err := p.snapshotViews(src, mipmaps)
+	if err != nil {
+		return err
+	}
+	var linear map[*RGBA8Texture]uint32
+	if p.orm != nil {
+		p.orm.firstLinear = len(p.textures)
+		linear, err = p.snapshotViews(orm, mipmaps)
+		if err != nil {
+			return err
 		}
 	}
-
-	// Assign handles in draw order, including currently hidden draws. Only a
-	// mixed scene needs a white texel for untextured material colors.
-	white := RGBA8Texture{Width: 1, Height: 1, Pixels: []byte{255, 255, 255, 255}}
-	groups := make(map[*RGBA8Texture]uint32)
-	for i := range p.ranges {
-		tex, supplied := src[ObjectID(i)]
-		if !supplied {
-			tex = &white
+	for key := range mipmaps {
+		if key == nil || colors[key] == 0 && linear[key] == 0 {
+			return fmt.Errorf("scene3d: mipmaps supplied for unknown texture")
 		}
-		group, ok := groups[tex]
+	}
+	groups := make(map[materialViewsV2]uint32)
+	for i := range p.ranges {
+		id := ObjectID(i)
+		color := colors[src[id]]
+		if p.orm == nil {
+			p.ranges[i].materialGroup = color + 1
+			continue
+		}
+		pair := materialViewsV2{color, linear[orm[id]]}
+		group, ok := groups[pair]
 		if !ok {
-			levels := mipmaps[tex]
-			if err := validateTextureV2(ObjectID(i), tex, levels); err != nil {
-				return err
-			}
-			index := len(p.textures)
-			if len(levels) != 0 {
-				if p.mipmaps == nil {
-					p.mipmaps = make(map[int][]RGBA8Texture)
-				}
-				p.mipmaps[index] = levels
-			}
-			group = textureHandleV2(index) + 2
-			groups[tex] = group
-			p.textures = append(p.textures, *tex)
+			group = p.textureHandle(len(p.textures)) + uint32(len(p.orm.pairs))
+			groups[pair] = group
+			p.orm.pairs = append(p.orm.pairs, pair)
 		}
 		p.ranges[i].materialGroup = group
-	}
-	for base := range mipmaps {
-		if _, ok := groups[base]; !ok {
-			return fmt.Errorf("scene3d: mipmaps supplied for unknown base color texture")
-		}
 	}
 
 	// Reserve the full setup frame before copying any images. Count hidden
@@ -196,10 +259,10 @@ func (p *BrowserPlanV2) snapshotTextures(src map[ObjectID]*RGBA8Texture, mipmaps
 }
 
 func (p *BrowserPlanV2) uploadTexture(e *gfx3d.GPUCommandEncoderV2, i int) {
-	h := textureHandleV2(i)
+	h := p.textureHandle(i)
 	tex, levels := p.textures[i], p.mipmaps[i]
 	count := uint32(1 + len(levels))
-	e.Record(gfx3d.GpuResTexture, h, tex.Width, tex.Height, 1, gfx3d.GpuFormatRGBA8SRGB, gfx3d.GpuTextureBinding|gfx3d.GpuTextureCopyDst, count, 1)
+	e.Record(gfx3d.GpuResTexture, h, tex.Width, tex.Height, 1, p.textureFormat(i), gfx3d.GpuTextureBinding|gfx3d.GpuTextureCopyDst, count, 1)
 	for level := range count {
 		if level != 0 {
 			tex = levels[level-1]
@@ -216,16 +279,36 @@ func (p *BrowserPlanV2) createTextureGroups(e *gfx3d.GPUCommandEncoderV2) {
 	e.Record(gfx3d.GpuResSampler, baseColorSamplerV2, gfx3d.GpuFilterLinear, gfx3d.GpuFilterLinear, filter,
 		gfx3d.GpuAddressClamp, gfx3d.GpuAddressClamp, gfx3d.GpuAddressClamp, gfx3d.CompareDisabled, 1)
 	for i := range p.textures {
-		h := textureHandleV2(i)
+		h := p.textureHandle(i)
 		count := uint32(1 + len(p.mipmaps[i]))
 		if p.staging == nil {
 			p.uploadTexture(e, i)
 		}
-		e.Record(gfx3d.GpuResTextureView, h+1, h, gfx3d.GpuView2D, gfx3d.GpuFormatRGBA8SRGB, 0, count, 0, 1)
-		entries := e.BulkWords(
-			0, gfx3d.GpuBindingUniform, materialsV2, 0, p.materialSize, 1,
-			1, gfx3d.GpuBindingView, h+1, 0, 0, 0,
-			2, gfx3d.GpuBindingSampler, baseColorSamplerV2, 0, 0, 0)
-		e.Record(gfx3d.GpuResBindGroup, h+2, pipelineV2, 1, 3, entries)
+		e.Record(gfx3d.GpuResTextureView, h+1, h, gfx3d.GpuView2D, p.textureFormat(i), 0, count, 0, 1)
+		if p.orm == nil {
+			p.createMaterialGroup(e, h+2, pipelineV2, materialViewsV2{color: h + 1})
+		}
 	}
+	if p.orm != nil {
+		first := p.textureHandle(len(p.textures))
+		for i, pair := range p.orm.pairs {
+			p.createMaterialGroup(e, first+uint32(i), pipelineV2, pair)
+		}
+	}
+}
+
+func (p *BrowserPlanV2) createMaterialGroup(e *gfx3d.GPUCommandEncoderV2, handle, pipeline uint32, views materialViewsV2) {
+	entries := [24]uint32{
+		0, gfx3d.GpuBindingUniform, materialsV2, 0, p.materialSize, 1,
+		1, gfx3d.GpuBindingView, views.color, 0, 0, 0,
+		2, gfx3d.GpuBindingSampler, baseColorSamplerV2, 0, 0, 0,
+		3, gfx3d.GpuBindingView, views.orm, 0, 0, 0,
+	}
+	count := 1
+	if views.orm != 0 {
+		count = 4
+	} else if views.color != 0 {
+		count = 3
+	}
+	e.Record(gfx3d.GpuResBindGroup, handle, pipeline, 1, uint32(count), e.BulkWords(entries[:6*count]...))
 }

@@ -35,6 +35,7 @@ const (
 	ModBaseColorTexture                              // WGSL material group 1: 2D view at binding 1, sampler at 2
 	ModSkinning                                      // WGSL frame group 0: vertex influences at 1, joint matrices at 2
 	ModFresnel                                       // WGSL two-sided Fresnel tint, opacity and optional glint
+	ModORMTexture                                    // WGSL linear occlusion, roughness and metalness at group 1 binding 3
 )
 
 // ShaderType describes a uniform or storage field type with exact std140/std430/Metal sizing.
@@ -444,6 +445,9 @@ func CompileShader(prog ShaderProgram, targets ...ShaderTarget) (*ShaderBundle, 
 
 	layouts := make([]LayoutReport, 0, len(prog.Uniforms))
 	for _, u := range prog.Uniforms {
+		if prog.Modules&ModORMTexture != 0 && u.Group == 1 && u.Binding == 3 {
+			return nil, fmt.Errorf("uniform %s conflicts with ORM texture binding 3", u.Name)
+		}
 		if prog.Modules&ModBaseColorTexture != 0 && u.Group == 1 && (u.Binding == 1 || u.Binding == 2) {
 			return nil, fmt.Errorf("uniform %s conflicts with base color texture binding %d", u.Name, u.Binding)
 		}
@@ -478,6 +482,12 @@ func CompileShader(prog ShaderProgram, targets ...ShaderTarget) (*ShaderBundle, 
 	}
 	if prog.Modules&ModFresnel != 0 {
 		mods = append(mods, "fresnel")
+	}
+	if prog.Modules&ModORMTexture != 0 {
+		if prog.Modules&ModBaseColorTexture == 0 || prog.Modules&ModLighting == 0 {
+			return nil, fmt.Errorf("ORM requires lighting and the base color sampler")
+		}
+		mods = append(mods, "orm_texture")
 	}
 
 	bundle := &ShaderBundle{
@@ -582,6 +592,7 @@ func emitWGSL(prog ShaderProgram, lighting, cinema, mrt bool) string {
 		fmt.Fprintf(&b, "@group(%d) @binding(%d) var<uniform> %s: %s;\n\n", u.Group, u.Binding, varName, u.Name)
 	}
 	textured := prog.Modules&ModBaseColorTexture != 0
+	orm := prog.Modules&ModORMTexture != 0
 	fresnel := prog.Modules&ModFresnel != 0
 	if fresnel {
 		b.WriteString(fresnelUnitWGSL)
@@ -593,6 +604,9 @@ func emitWGSL(prog ShaderProgram, lighting, cinema, mrt bool) string {
 	if textured {
 		b.WriteString("@group(1) @binding(1) var base_color_texture: texture_2d<f32>;\n")
 		b.WriteString("@group(1) @binding(2) var base_color_sampler: sampler;\n\n")
+	}
+	if orm {
+		b.WriteString("@group(1) @binding(3) var orm_texture: texture_2d<f32>;\n\n")
 	}
 	b.WriteString(`struct VertexInput {
   @location(0) position: vec3<f32>,
@@ -669,17 +683,22 @@ struct VertexOutput {
 }
 `)
 	if lighting {
-		b.WriteString(`
-fn kd_eval_lighting(n: vec3<f32>, base: vec3<f32>, rough: f32, metal: f32) -> vec3<f32> {
+		param, ambient := "", "hemi"
+		if orm {
+			// Ambient occlusion affects only the indirect contribution.
+			param, ambient = ", occlusion: f32", "hemi * occlusion"
+		}
+		fmt.Fprintf(&b, `
+fn kd_eval_lighting(n: vec3<f32>, base: vec3<f32>, rough: f32, metal: f32%s) -> vec3<f32> {
   let ldir = normalize(vec3<f32>(0.45, 0.80, 0.38));
   let ndl = max(dot(n, ldir), 0.0);
   let hemi = 0.25 + 0.20 * n.y;
   let spec_pow = mix(64.0, 4.0, rough);
   let hvec = normalize(ldir + vec3<f32>(0.0, 0.0, 1.0));
   let spec = pow(max(dot(n, hvec), 0.0), spec_pow) * mix(0.04, 1.0, metal);
-  return base * (hemi + ndl * 0.85) + vec3<f32>(spec);
+  return base * (%s + ndl * 0.85) + vec3<f32>(spec);
 }
-`)
+`, param, ambient)
 	}
 	if cinema {
 		b.WriteString(`
@@ -716,7 +735,10 @@ fn kd_cinema_aces(c: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
 		alpha += " * inp.instance_color.a"
 	}
 	fmt.Fprintf(&b, "  var rgb = %s;\n", rgb)
-	if lighting {
+	if orm {
+		b.WriteString("  let orm = textureSample(orm_texture, base_color_sampler, inp.uv).rgb;\n")
+		fmt.Fprintf(&b, "  rgb = kd_eval_lighting(%s, rgb, u_materialuniforms.roughness * orm.g, u_materialuniforms.metalness * orm.b, orm.r);\n", litNormal)
+	} else if lighting {
 		fmt.Fprintf(&b, "  rgb = kd_eval_lighting(%s, rgb, u_materialuniforms.roughness, u_materialuniforms.metalness);\n", litNormal)
 	} else {
 		fmt.Fprintf(&b, "  rgb = rgb * (0.4 + 0.6 * max(%s, 0.0));\n", normalY)
