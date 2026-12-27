@@ -11,6 +11,7 @@ import (
 	"github.com/odvcencio/kuda/emit/internal/gocleanup"
 	"github.com/odvcencio/kuda/emit/internal/goliteral"
 	"github.com/odvcencio/kuda/emit/internal/goview"
+	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -136,6 +137,7 @@ func (cg *codegen) collectReachable() {
 		}
 	}
 
+	var owner *ir.Func
 	var scanExpr func(ir.Expr)
 	var scanStmts func([]ir.Stmt)
 
@@ -158,6 +160,9 @@ func (cg *codegen) collectReachable() {
 		case *ir.Unary:
 			scanExpr(ex.Operand)
 		case *ir.Binary:
+			if mathcall.InvalidResult(owner, ex) {
+				cg.feat.math = true
+			}
 			scanExpr(ex.Left)
 			scanExpr(ex.Right)
 		case *ir.Cast:
@@ -352,6 +357,7 @@ func (cg *codegen) collectReachable() {
 		for _, l := range fn.Locals {
 			scanType(l.Type)
 		}
+		owner = fn
 		scanStmts(fn.Body)
 	}
 
@@ -2262,6 +2268,9 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if mathcall.InvalidResult(fe.fn, x) {
+			return goliteral.Arithmetic(x.Ty, x.Op, l, r), nil
+		}
 		return fe.emitBinary(x.Op, fe.effType(x.Left), fe.effType(x.Right), l, r, x.Ty), nil
 	case *ir.Cast:
 		src, err := fe.emitExpr(x.Src, depth)
@@ -2740,7 +2749,7 @@ func (fe *fnEmit) emitMathUnary(x *ir.MathUnary, depth int) (string, error) {
 	}
 	switch x.Op {
 	case "f32_sqrt":
-		return fmt.Sprintf("float32(math.Sqrt(float64(%s)))", a), nil
+		return goliteral.Arithmetic(x.Ty, "sqrt", a, ""), nil
 	case "f32_abs":
 		return fmt.Sprintf("float32(math.Abs(float64(%s)))", a), nil
 	case "f64_bits":
@@ -2752,7 +2761,7 @@ func (fe *fnEmit) emitMathUnary(x *ir.MathUnary, depth int) (string, error) {
 	case "f32_from_bits":
 		return fmt.Sprintf("math.Float32frombits(%s)", a), nil
 	case "f64_sqrt":
-		return fmt.Sprintf("math.Sqrt(%s)", a), nil
+		return goliteral.Arithmetic(x.Ty, "sqrt", a, ""), nil
 	case "f64_abs":
 		return fmt.Sprintf("math.Abs(%s)", a), nil
 	default:

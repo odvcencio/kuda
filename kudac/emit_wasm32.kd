@@ -195,6 +195,52 @@ func kw_emit_fn_name_s(fi: u32) {
     }
 }
 
+// Evaluate the operands once, even for nested calls. Allocate a group
+// of three scratch locals only when a function uses that precision.
+var kw_fp32: u32
+var kw_fp64: u32
+var kw_next_slot: u32
+
+func kw_arithmetic(op: u8, t: u32, unary: bool) {
+    let vt = kw_val_type(t)
+    var eq: u8 = 91
+    var bits: u64 = 0xffc00000u64
+    var x = kw_fp32
+    if vt == KW_F64 {
+        eq = 97
+        bits = 0xfff8000000000000u64
+        x = kw_fp64
+    }
+    if x == IR_NONE {
+        x = kw_next_slot
+        kw_next_slot = x + 3u32
+        if vt == KW_F64 { kw_fp64 = x }
+        else { kw_fp32 = x }
+    }
+    let y = x + 1u32
+    let z = x + 2u32
+    if !unary { kw_ins(33u8, y) }
+    kw_ins(34u8, x)
+    if !unary { kw_ins(32u8, y) }
+    kw_c(op)
+    kw_ins(34u8, z)
+    kw_ins(32u8, z)
+    kw_c(eq)
+    kw_c(4u8); kw_c(vt)
+    kw_ins(32u8, z)
+    kw_c(5u8)
+    // Invalid when neither input was already NaN.
+    kw_const(t, bits as i64, IR_FLOAT_BITS)
+    kw_ins(32u8, z)
+    kw_ins(32u8, x); kw_ins(32u8, x); kw_c(eq)
+    if !unary {
+        kw_ins(32u8, y); kw_ins(32u8, y); kw_c(eq)
+        kw_c(113u8)
+    }
+    kw_c(27u8)
+    kw_c(11u8)
+}
+
 func kw_emit_binop(op: u32, t: u32) {
     if op >= 150u32 { kw_c(op as u8); return; }
     let vt: u8 = kw_val_type(t)
@@ -462,7 +508,12 @@ func kw_emit_expr(ex: u32, depth: u32) {
         kw_address(ex, depth)
         if !mir_ty_aggregate(t) { kw_access(t, false); }
     } else if k == IR_EXPR_UNOP {
-        if op >= 139u32 { kw_emit_expr(l, d); kw_c(op as u8); return; }
+        if op >= 139u32 {
+            kw_emit_expr(l, d)
+            if op == 145u32 || op == 159u32 { kw_arithmetic(op as u8, t, true) }
+            else { kw_c(op as u8) }
+            return
+        }
         if op == IR_UOP_NOT { kw_as(l, IR_TY_BOOL, d); kw_c(69u8); }
         else if op == IR_UOP_NEG && mir_ty_float(t) {
             kw_emit_expr(l, d)
@@ -499,7 +550,11 @@ func kw_emit_expr(ex: u32, depth: u32) {
             if op >= IR_OP_EQ { operand = mir_ex_ty(l); }
             kw_as(l, operand, d)
             kw_as(r, operand, d)
-            kw_emit_binop(op, operand)
+            if mir_ty_float(operand) && ir_fp_may_invalidate(operand, op, l, r) {
+                var code: u8 = 145u8 + (op as u8)
+                if kw_val_type(operand) == KW_F64 { code = code + 14u8 }
+                kw_arithmetic(code, operand, false)
+            } else { kw_emit_binop(op, operand) }
         }
     } else if k == IR_EXPR_CALL {
         kw_call(ex, IR_NONE, depth)
@@ -654,6 +709,26 @@ func kw_frame_addr(i: u32) {
     kw_c(106u8)
 }
 
+// The body determines which temporary groups it needs. Write the
+// final vector length before the original locals and the extra groups.
+func kw_flush_body(groups: u32, locals_end: u32) {
+    var count = groups
+    if kw_fp32 != IR_NONE { count = count + 1u32 }
+    if kw_fp64 != IR_NONE { count = count + 1u32 }
+    var size = g_kw_code_len + 1u32 + (count - groups) * 2u32
+    var n = count
+    while n >= 128u32 { size = size + 1u32; n = n >> 7u32 }
+    kw_uleb_s(size as u64)
+    kw_uleb_s(count as u64)
+    var i: u32 = 0
+    while i < locals_end { kw_s(kw_code[i]); i = i + 1u32 }
+    if kw_fp32 < kw_fp64 { kw_s(3u8); kw_s(KW_F32) }
+    if kw_fp64 != IR_NONE { kw_s(3u8); kw_s(KW_F64) }
+    if kw_fp32 != IR_NONE && kw_fp32 > kw_fp64 { kw_s(3u8); kw_s(KW_F32) }
+    while i < g_kw_code_len { kw_s(kw_code[i]); i = i + 1u32 }
+    g_kw_code_len = 0u32
+}
+
 func kw_body(fi: u32) {
     g_kw_code_len = 0u32
     kw_frame = 0u32
@@ -680,7 +755,6 @@ func kw_body(fi: u32) {
     kw_sret = slot
     if mir_ty_aggregate(kw_ret) { slot = slot + 1u32; }
     if checked { groups = groups + 1u32; }
-    kw_uleb_c(groups as u64)
     i = ir_fn_loc_head[fi] as u32
     while i != 65535u32 {
         if ir_loc_is_param[i] == 0u8 {
@@ -693,7 +767,11 @@ func kw_body(fi: u32) {
         i = ir_loc_next[i] as u32
     }
     kw_scratch = slot
-    if checked { kw_c(1u8); kw_c(KW_I64); }
+    if checked { kw_c(1u8); kw_c(KW_I64); slot = slot + 1u32 }
+    kw_fp32 = IR_NONE
+    kw_fp64 = IR_NONE
+    kw_next_slot = slot
+    let locals_end = g_kw_code_len
     if kw_frame != 0u32 {
         // Guard subtraction before changing SP. Nested calls use disjoint frames.
         kw_ins(35u8, g_ir_glob_count)
@@ -733,6 +811,7 @@ func kw_body(fi: u32) {
     kw_restore()
     if kw_ret != IR_TY_VOID { kw_c(0u8); }
     kw_c(11u8)
+    kw_flush_body(groups, locals_end)
 }
 
 func kw_flush_code() {
@@ -846,8 +925,6 @@ func wasm_emit_module() -> u32 {
     i = 0u32
     while i < g_ir_fn_count {
         kw_body(i)
-        kw_uleb_s(g_kw_code_len as u64)
-        kw_flush_code()
         i = i + 1u32
     }
     kw_flush_sec(10u8)

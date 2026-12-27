@@ -46,3 +46,16 @@ func FloatExpr(v float64, kind ir.TypeKind) string {
 	}
 	return "[1]float64{" + strconv.FormatFloat(v, 'g', -1, 64) + "}[0]"
 }
+
+// Arithmetic evaluates operands once. Preserve NaN inputs and normalize
+// invalid results, including zero divided by zero and negative square roots.
+func Arithmetic(t ir.Type, op, l, r string) string {
+	ty, invalid := "float64", "math.Float64frombits(0xfff8000000000000)"
+	if t.Kind == ir.TypeF32 {
+		ty, invalid = "float32", "math.Float32frombits(0xffc00000)"
+	}
+	if op == "sqrt" {
+		return fmt.Sprintf("func(x %[1]s) %[1]s { if x<0 { return %[2]s }; return %[1]s(math.Sqrt(float64(x))) }(%[1]s(%[3]s))", ty, invalid, l)
+	}
+	return fmt.Sprintf("func(x,y %[1]s) %[1]s { v := %[1]s(x %[2]s y); if v!=v && x==x && y==y { return %[3]s }; return v }(%[1]s(%[4]s),%[1]s(%[5]s))", ty, op, invalid, l, r)
+}

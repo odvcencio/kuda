@@ -1365,6 +1365,9 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 			if ex.Ty.IsFloat() && sc.fn != nil && slices.Contains(sc.fn.Attrs, "fastmath") {
 				return fmt.Sprintf("(%s %s %s)", l, ex.Op, r)
 			}
+			if mathcall.InvalidResult(sc.fn, ex) {
+				return goliteral.Arithmetic(ex.Ty, ex.Op, l, r)
+			}
 			// Explicit float32(...) / float64(...) conversion prevents Go cmd/compile FMA contraction on arm64/riscv64!
 			if ex.Ty.Kind == ir.TypeF32 {
 				return fmt.Sprintf("float32(%s %s %s)", l, ex.Op, r)
@@ -1507,9 +1510,9 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 		case "f64_abs":
 			return fmt.Sprintf("math.Abs(float64(%s))", a)
 		case "f32_sqrt":
-			return fmt.Sprintf("float32(math.Sqrt(float64(%s)))", a)
+			return goliteral.Arithmetic(ex.Ty, "sqrt", a, "")
 		case "f64_sqrt":
-			return fmt.Sprintf("math.Sqrt(float64(%s))", a)
+			return goliteral.Arithmetic(ex.Ty, "sqrt", a, "")
 		case "f64_bits":
 			return fmt.Sprintf("math.Float64bits(float64(%s))", a)
 		case "f64_from_bits":
@@ -1590,6 +1593,9 @@ func renderGoMemLoad(kind ir.TypeKind, ty ir.Type, sl string, sc *goFuncScope) s
 
 func renderGoCall(ex *ir.Call, sc *goFuncScope) string {
 	if name := mathcall.Builtin(ex); name != "" && sc.ctx.funcMap[ex.FuncName] == nil {
+		if name == "sqrt" {
+			return goliteral.Arithmetic(ex.Ty, name, renderGoExpr(ex.Args[0], sc), "")
+		}
 		if name == "min" || name == "max" {
 			// Go's predeclared bounds preserve integers, signed zeros and
 			// NaNs, including NaN paired with an infinity.
