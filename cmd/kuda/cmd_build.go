@@ -230,6 +230,7 @@ func cmdBuild(args []string) error {
 	receiptPath := fs.String("receipt", "", "optional .kdreceipt.json output path")
 	debug := debugFlag(fs)
 	optLevel := fs.String("opt", "", "C23 optimization level (default -O3, -O0 with --debug)")
+	ptxGroups := fs.Int("ptx-groups", 0, "also emit grouped PTX row reductions for up to N jobs (1..32)")
 	march := fs.String("march", "", "target microarchitecture (e.g. native, haswell, sm_80)")
 	diffOpt := fs.Bool("diff-opt", false, "run ftlc --diff-opt (-O0 vs -O3) differential check for c23")
 	noCache := fs.Bool("no-cache", false, "disable .kuda/cache/ incremental build cache")
@@ -292,6 +293,9 @@ func cmdBuild(args []string) error {
 		}
 	}
 
+	if *ptxGroups != 0 && target != ir.TargetPTX {
+		return fmt.Errorf("--ptx-groups requires --target=ptx")
+	}
 	if target == ir.TargetPTX {
 		if *emitAttest || *profileStr != "" || *emitABIStr != "" {
 			return fmt.Errorf("--target=ptx does not support --attest, --profile or --emit-abi")
@@ -402,7 +406,7 @@ func cmdBuild(args []string) error {
 						return err
 					}
 				case ir.TargetPTX:
-					if err := buildPTXModule(mod, memberOut+".ptx", "", name, *march, lastProofOpt); err != nil {
+					if err := buildPTXModule(mod, memberOut+".ptx", "", name, *march, *ptxGroups, lastProofOpt); err != nil {
 						return fmt.Errorf("workspace member %s: %w", name, err)
 					}
 				case ir.TargetWasm32:
@@ -457,7 +461,7 @@ func cmdBuild(args []string) error {
 		case ir.TargetJS:
 			return buildJSModule(mod, inFile, nil, proj, *outPath, *receiptPath, stem, *minifyJS, *wasmBridge, *navLoader, *iifeJS, *emitAttest, t0)
 		case ir.TargetPTX:
-			return buildPTXModule(mod, *outPath, *receiptPath, stem, *march, lastProofOpt)
+			return buildPTXModule(mod, *outPath, *receiptPath, stem, *march, *ptxGroups, lastProofOpt)
 		case ir.TargetWasm32:
 			return buildWasm32Module(mod, inFile, nil, proj, *outPath, *receiptPath, stem, *emitAttest, t0)
 		default:
@@ -550,7 +554,7 @@ func cmdBuild(args []string) error {
 			fmt.Println(note)
 		}
 		if target == ir.TargetPTX {
-			return buildPTXModule(mod, *outPath, *receiptPath, defaultStem(inFile), *march, lastProofOpt)
+			return buildPTXModule(mod, *outPath, *receiptPath, defaultStem(inFile), *march, *ptxGroups, lastProofOpt)
 		}
 		return buildWasm32Module(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *emitAttest, t0)
 	default:
@@ -825,8 +829,8 @@ func writePTXOutput(path, receipt, code string) (err error) {
 	return err
 }
 
-func buildPTXModule(mod *ir.Module, outPath, receiptPath, stem, march string, proof *verify.ProofOptResult) error {
-	code, err := ptx.Emit(mod, march)
+func buildPTXModule(mod *ir.Module, outPath, receiptPath, stem, march string, groups int, proof *verify.ProofOptResult) error {
+	code, err := ptx.EmitWithGroups(mod, march, groups)
 	if err != nil {
 		return err
 	}

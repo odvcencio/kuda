@@ -137,3 +137,39 @@ func round_inputs(x: []mut f32) {
 		}
 	}
 }
+
+func TestBuildPTXGroups(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "matvec.kd")
+	out := filepath.Join(dir, "matvec.ptx")
+	const body = `pkg mv
+@fastmath
+@export("mv")
+func mv(w: []f32,x: []f32,y: []mut f32) {
+    par for row in 0..y.len {
+        var sum: f32=0.0f32
+        for j in 0..x.len {
+            sum = sum + w[row * x.len + j] * x[j]
+        }
+        y[row] = sum
+    }
+}
+`
+	if err := os.WriteFile(src, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"--target=ptx", "--ptx-groups=4"}, {"--target=ptx", "--ptx-groups=4", "--no-mir-opt"}} {
+		if err := cmdBuild(append(args, "-o", out, src)); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(out)
+		if err != nil || !strings.Contains(string(data), ".entry mv(") || !strings.Contains(string(data), ".entry mv_grouped(") || !strings.Contains(string(data), "kd_jobs[128]") {
+			t.Fatalf("missing grouped ABI: %v\n%s", err, data)
+		}
+	}
+	for _, args := range [][]string{{"--target=ptx", "--ptx-groups=33"}, {"--target=js", "--ptx-groups=2"}} {
+		if err := cmdBuild(append(args, "-o", out, src)); err == nil || !strings.Contains(err.Error(), "ptx-groups") {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+}

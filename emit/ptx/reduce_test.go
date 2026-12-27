@@ -1,0 +1,145 @@
+package ptx_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/odvcencio/kuda/emit/ptx"
+	"github.com/odvcencio/kuda/ir"
+)
+
+const product = `pkg reductions
+@fastmath
+@export("dot")
+func dot(m: []f32, x: []f32, y: []mut f32) {
+    par for row in 0..y.len {
+        var sum: f32 = 0.0f32
+        for j in 0..x.len {
+            let i = row * x.len + j
+            let a = m[i] * x[j]
+            sum = sum + a
+        }
+        y[row] = sum
+    }
+}
+`
+
+const packed = `
+@repr(c)
+struct Four { a: f32, b: f32, c: f32, d: f32, }
+
+@fastmath
+@export("packed")
+func packed(q: []u32, scales: []f32, x: []Four, y: []mut f32) {
+    par for row in 0..y.len {
+        var sum: f32 = 0.0f32
+        for j in 0..x.len {
+            let i = row * x.len + j
+            let bits = q[i]
+            let a = (((bits >> 4u32) & 15u32) as f32) * x[j].a
+            let b = ((bits & 15u32) as f32) * x[j].d
+            sum = sum + (a + b) * scales[i / 8]
+        }
+        y[row] = sum
+    }
+}
+`
+
+func TestRowReductions(t *testing.T) {
+	mod := compile(t, product+packed)
+	for _, optimize := range []bool{false, true} {
+		if optimize {
+			ir.OptimizeModule(mod, ir.OptOptions{})
+		}
+		code, err := ptx.Emit(mod, "sm_75")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(code, "_grouped(") || strings.Count(code, ".visible .entry ") != 2 {
+			t.Fatal("unexpected default exports")
+		}
+		for _, target := range []string{"sm_75", "sm_80", "sm_120"} {
+			code, err = ptx.EmitWithGroups(mod, target, 8)
+			if err != nil {
+				t.Fatal(err)
+			}
+			again, err := ptx.EmitWithGroups(mod, target, 8)
+			if err != nil || code != again {
+				t.Errorf("unstable output: %v", err)
+			}
+			if strings.Count(code, ".visible .entry ") != 4 {
+				t.Fatal("wrong grouped entry count")
+			}
+			for _, entry := range strings.Split(code, ".visible .entry ")[1:] {
+				name := strings.SplitN(entry, "(", 2)[0]
+				parts := []string{".reqntid 128, 1, 1", "%ctaid.z", "%ctaid.y", "mul.wide.u32 %row64", "setp.ge.u64 %p, %row64", "setp.gt.u64 %p, %wide", "setp.ge.u32 %p, %j, %cols", "@%p bra kd_reduce;", "ld.global", "sub.u32 %left, %cols, %j", "setp.le.u32 %p, %left, 32", "add.u32 %j, %j, 32", "kd_reduce:", "shfl.sync.down.b32 %other, %sum, 16", "shfl.sync.down.b32 %other, %sum, 1,", "setp.ne.u32 %p, %lane, 0", "st.global.f32 [%dst]"}
+				tail := entry
+				for _, part := range parts {
+					_, rest, found := strings.Cut(tail, part)
+					if !found {
+						t.Fatalf("%s missing or misplaced %q", name, part)
+					}
+					tail = rest
+				}
+				if strings.Count(entry, "shfl.sync.down") != 5 || strings.Count(entry, "st.global.") != 1 || strings.Index(entry, "ld.global") < strings.Index(entry, "kd_col:") {
+					t.Fatalf("unsafe row or tail in %s", name)
+				}
+				if strings.HasSuffix(name, "_grouped") {
+					size, cols := "kd_jobs[256]", "[%task+28]"
+					if name == "packed_grouped" {
+						size, cols = "kd_jobs[320]", "[%task+36]"
+					}
+					guard := strings.Index(entry, "setp.ge.u32 %p, %extra, 8;\n    @%p bra kd_end;")
+					if !strings.Contains(entry, size) || !strings.Contains(entry, cols) || guard < 0 || guard > strings.Index(entry, "ld.param.") {
+						t.Fatalf("bad group ABI for %s", name)
+					}
+				} else if !strings.Contains(entry, ".param .u32 kd_rows,\n    .param .u32 kd_cols") {
+					t.Fatalf("missing dimensions for %s", name)
+				}
+				if strings.HasPrefix(name, "packed") {
+					for _, part := range []string{"ld.global.v4.f32", "ld.global.u32", "shr.u64 %offset, %flat, 3", "shr.u32", "cvt.rn.f32.u32", "and.b32 %u"} {
+						if !strings.Contains(entry, part) {
+							t.Fatalf("%s missing %s", name, part)
+						}
+					}
+					if strings.Count(entry, "ld.global.v4.f32") != 1 || strings.Count(entry, "ld.global.u32") != 1 {
+						t.Fatal("redundant packed loads")
+					}
+				}
+			}
+			assemble(t, target, code)
+		}
+	}
+}
+
+func TestRejectInvalidReduction(t *testing.T) {
+	for _, tc := range []struct{ name, from, to string }{
+		{"ordered", "@fastmath", ""},
+		{"initial", "= 0.0f32", "= 1.0f32"},
+		{"bounds", "0..x.len", "1..x.len"},
+		{"cross_row", "m[i]", "m[i+1]"},
+		{"wrong_length", "row * x.len", "row * y.len"},
+		{"mixed", "m[i] * x[j]", "m[i] + m[j] * x[j]"},
+		{"flat_vector", "x[j]", "x[i]"},
+		{"recurrence", "m[i] * x[j]", "m[i] * x[j] + sum"},
+		{"product", "sum = sum + a", "sum = sum * a"},
+		{"extra", "y[row] = sum", "y[row] = sum + 2.0f32"},
+		{"shared", "m: []f32", "m: []mut f32"},
+		{"read_output", "m[i] * x[j]", "m[i] * x[j] + y[row]"},
+		{"non_power_of_two", "i / 8", "i / 3"},
+		{"collision", `@export("packed")`, `@export("dot_grouped")`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := strings.Replace(product+packed, tc.from, tc.to, 1)
+			if code, err := ptx.EmitWithGroups(compile(t, src), "sm_80", 4); err == nil || code != "" {
+				t.Fatalf("accepted %s: %v", tc.name, err)
+			}
+		})
+	}
+	mod := compile(t, product)
+	for _, n := range []int{-1, 33} {
+		if _, err := ptx.EmitWithGroups(mod, "sm_75", n); err == nil {
+			t.Errorf("accepted %d jobs", n)
+		}
+	}
+}

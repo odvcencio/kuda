@@ -95,20 +95,7 @@ func TestParallelKernels(t *testing.T) {
 					}
 				}
 			}
-			if assembler, err := exec.LookPath("ptxas"); err == nil {
-				dir := t.TempDir()
-				path := filepath.Join(dir, "kernels.ptx")
-				if err := os.WriteFile(path, []byte(text), 0600); err != nil {
-					t.Fatal(err)
-				}
-				cmd := exec.CommandContext(t.Context(), assembler, "-arch="+target, "-o", filepath.Join(dir, "kernels.cubin"), path)
-				if out, err := cmd.CombinedOutput(); err != nil {
-					if strings.Contains(string(out), "not defined for option 'gpu-name'") {
-						t.Skipf("assembler lacks %s", target)
-					}
-					t.Fatalf("ptxas: %v\n%s", err, out)
-				}
-			}
+			assemble(t, target, text)
 		})
 	}
 }
@@ -154,5 +141,23 @@ func TestRejectInvalidModule(t *testing.T) {
 				t.Fatalf("invalid module produced %q, %v", text, err)
 			}
 		})
+	}
+}
+
+func assemble(t *testing.T, target, text string) {
+	t.Helper()
+	if assembler, err := exec.LookPath("ptxas"); err == nil {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "kernels.ptx")
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), assembler, "-arch="+target, "-o", filepath.Join(dir, "kernels.cubin"), path)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			if strings.Contains(string(out), "not defined for option 'gpu-name'") {
+				t.Skipf("assembler lacks %s", target)
+			}
+			t.Fatalf("ptxas: %v\n%s", err, out)
+		}
 	}
 }

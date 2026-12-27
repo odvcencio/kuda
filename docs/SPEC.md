@@ -283,7 +283,7 @@ The same source can produce a CPU reference with
 restrict an export to PTX. The default CUDA target is `sm_80`. Choose `sm_75`
 for Turing or set `--march` to another supported CUDA architecture.
 
-The PTX target accepts pure, void `@export` functions with one parallel
+The elementwise PTX target accepts pure, void `@export` functions with one parallel
 loop from zero to a slice length. Each thread owns one index. It can read or
 write that index on any slice, use local `f32` variables, compare them in
 `if` statements, and evaluate `+`, `-`, `*`, `/`, `math.sqrt` and `math.abs`.
@@ -291,7 +291,7 @@ Floating-point operations use separate round-to-nearest instructions.
 The compiler rejects other indices, calls, unsupported attributes and
 nonlocal control flow. PTX builds cannot use `--attest`, `--profile` or `--emit-abi`.
 
-The caller must satisfy the launch contract for every entry.
+The caller must satisfy the launch contract for every elementwise entry.
 
 1. Pass each parameter in declaration order. A slice is one 64-bit device
    address. A scalar is one `f32`. Append the common `u32` slice length once.
@@ -302,6 +302,69 @@ The caller must satisfy the launch contract for every entry.
    be disjoint from every other argument. Keep the buffers alive through
    stream completion. The generated kernel checks the index against `n`.
    It cannot check allocation sizes or aliasing through the driver ABI.
+
+#### CUDA row reductions and grouped launches
+
+Build this matrix-vector product with
+`kuda build --target=ptx --ptx-groups=8 -o mv.ptx mv.kd`.
+
+```kuda
+pkg mv
+
+@fastmath
+@export("mv")
+func mv(w: []f32, x: []f32, y: []mut f32) {
+    par for row in 0..y.len {
+        var sum: f32 = 0.0f32
+        for j in 0..x.len {
+            sum = sum + w[row * x.len + j] * x[j]
+        }
+        y[row] = sum
+    }
+}
+```
+
+For `mv`, pass the device addresses of `w`, `x` and `y`, then two `u32`
+values for rows and columns. The matrix has `rows * columns` elements in
+row-major order. The vector has `columns` elements and the output has
+`rows` elements. Launch `ceil(rows / 4)` blocks of exactly 128 threads.
+Skip zero rows. A zero-column product writes zero to every output.
+
+One warp sums each row. Lane `l` visits columns `l, l + 32, ...`. The
+lanes combine partial sums at distances 16, 8, 4, 2 and 1. This changes
+the addition order, so the compiler requires `@fastmath`. The products
+and additions still round separately. A serial CPU sum can differ in its
+last bits. Build the same source with `--target=gopkg --purego` to compare.
+
+The inner loop may define single-assignment locals before its final
+`sum = sum + term`. Use the column index for vector inputs and the flat
+index `row * x.len + j` for matrices. A grouped scale can use the flat
+index divided by a constant power of two, for example `scales[i / 8]`.
+Supply `ceil(rows * columns / 8)` scales in that case. Each input must use
+just one indexing pattern. Read-only inputs can be `f32` values, flat
+`@repr(c)` records of `f32` fields, or `u32` words. To unpack a word, use
+constant masks and right shifts, for example `((q >> 4u32) & 15u32) as f32`.
+The column count is in elements of the vector slice, including whole
+records. Align records with a stride divisible by 16 to 16 bytes for
+vector loads. Other buffers require four-byte alignment. All offsets and
+the product of both dimensions and the largest stride must fit in 64 bits.
+
+`--ptx-groups=N` adds `mv_grouped`. Omit the flag for the single entry.
+Use a capacity from 1 through 32. The entire argument must fit in 4096
+bytes. To launch several independent products together, follow these steps.
+
+1. Prepare an array of exactly `N` descriptors aligned to eight bytes. A
+   descriptor contains each device address in parameter order as a `u64`,
+   then `u32 rows` and `u32 columns`. In this example each descriptor is
+   32 bytes. Zero unused slots.
+2. Pass the array by value as the kernel's only argument. With the CUDA
+   driver, `kernelParams[0]` points to the host array. No upload is needed.
+3. Use `grid.x = ceil(maxRows / 4)`, `grid.y = numberOfJobs` and `grid.z = 1`.
+   Every block has exactly 128 threads along x. Each job can have different
+   dimensions. Launch at most `N` jobs. Skip an empty batch.
+4. Keep every output disjoint from all other buffers across the batch.
+   Read-only inputs may be shared. Keep device storage live through stream
+   completion. The driver cannot check the supplied allocation sizes.
 
 ### 5.3 Deep Core Primitives (`frontend/`, `emit/c23/`, `emit/wasm32/`, `verify/`)
 
