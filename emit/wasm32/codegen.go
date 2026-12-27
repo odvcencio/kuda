@@ -124,6 +124,8 @@ type fnCompiler struct {
 	fnSavedSP     uint32
 	hasFnArena    bool
 	addrTakenSlot map[int]uint32
+	valueSlots    map[int]uint32
+	operandSlots  map[*ir.Unary]uint32
 }
 
 func compileFuncBody(mctx *moduleCtx, fn *ir.Func) ([]byte, []string, error) {
@@ -132,8 +134,8 @@ func compileFuncBody(mctx *moduleCtx, fn *ir.Func) ([]byte, []string, error) {
 		fn:   fn,
 	}
 
-	addrTaken := collectAddrTakenScalarLocals(fn, mctx.enums)
-	needArena := len(addrTaken) > 0 || usesImplicitStackAlloc(fn.Body, mctx.enums)
+	addrTaken, copies, operands := collectFrameSlots(fn, mctx.enums)
+	needArena := len(addrTaken)+len(copies)+len(operands) > 0 || usesImplicitStackAlloc(fn.Body, mctx.enums)
 
 	// Check if function allocates stack StructLit / ArrayLit / payload MakeEnum or spills
 	// address-taken scalar locals outside an explicit ArenaBlock; if so (and the function
@@ -167,6 +169,33 @@ func compileFuncBody(mctx *moduleCtx, fn *ir.Func) ([]byte, []string, error) {
 		}
 	}
 
+	// Reserve once per invocation. A repeated assignment in a loop must not
+	// grow the stack or replace an existing borrow of the destination.
+	if len(copies) > 0 {
+		c.valueSlots = make(map[int]uint32, len(copies))
+		for _, id := range copies {
+			l := fn.LocalByID(id)
+			sz, _, ok := ir.TypeSizeAlign(l.Type, 4, mctx.structs, mctx.enums)
+			if !ok {
+				return nil, nil, fmt.Errorf("cannot size local %s of type %s", l.Name, l.Type)
+			}
+			slot := c.emitArenaBumpConst(sz)
+			c.valueSlots[id] = slot
+			if l.IsParam {
+				if err := c.emitTypedStore(l.Type.Kind, &rawLocalAddrExpr{localID: slot}, 0, &ir.LocalGet{LocalID: id, Ty: l.Type}); err != nil {
+					return nil, nil, err
+				}
+			}
+			c.emitLocalGet(slot)
+			c.emitLocalSet(uint32(id))
+		}
+	}
+	if len(operands) > 0 {
+		c.operandSlots = make(map[*ir.Unary]uint32, len(operands))
+		for _, op := range operands {
+			c.operandSlots[op] = c.emitArenaBumpConst(16)
+		}
+	}
 	c.pushScope(false, 0)
 	for _, st := range fn.Body {
 		if err := c.emitStmt(st); err != nil {
@@ -433,6 +462,17 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 	switch s := st.(type) {
 	case *ir.LocalSet:
 		dstTy := c.fn.LocalByID(s.LocalID).Type
+		if slot, ok := c.valueSlots[s.LocalID]; ok {
+			if _, zero := s.Val.(*ir.ConstNull); zero {
+				sz, _, _ := ir.TypeSizeAlign(dstTy, 4, c.mctx.structs, c.mctx.enums)
+				c.emitLocalGet(slot)
+				c.emitI32Const(0)
+				c.emitI32Const(int32(sz))
+				c.code.Write([]byte{0xfc, 0x0b, 0x00}) // memory.fill
+				return nil
+			}
+			return c.emitTypedStore(dstTy.Kind, &rawLocalAddrExpr{localID: slot}, 0, s.Val)
+		}
 		if slotLoc, spilled := c.addrTakenSlot[s.LocalID]; spilled {
 			if err := c.emitStoreScalarToSlot(slotLoc, dstTy, func() error {
 				return c.emitExprCoerced(s.Val, dstTy)
@@ -1433,68 +1473,11 @@ func (c *fnCompiler) emitIndexSet(s *ir.IndexSet) error {
 	default:
 		return fmt.Errorf("IndexSet unsupported on %s", bt)
 	}
-	elemSz, _, ok := ir.TypeSizeAlign(elemTy, 4, c.mctx.structs, c.mctx.enums)
-	if !ok {
-		return fmt.Errorf("IndexSet unknown element size for %s", elemTy)
+	addr, err := c.indexAddress(s.Base, s.Index, elemTy, s.CheckElided)
+	if err != nil {
+		return err
 	}
-
-	addrTmp := c.allocTemp(valI32)
-	if bt.Kind == ir.TypeSlice {
-		baseTmp := c.allocTemp(valI64)
-		ptrTmp := c.allocTemp(valI32)
-		idxTmp := c.allocTemp(valI32)
-		if err := c.emitExpr(s.Base); err != nil {
-			return err
-		}
-		c.emitLocalTee(baseTmp)
-		c.code.WriteByte(0xA7) // i32.wrap_i64 (ptr)
-		c.emitLocalSet(ptrTmp)
-		if err := c.emitExprAsI32(s.Index); err != nil {
-			return err
-		}
-		c.emitLocalTee(idxTmp)
-		if !s.CheckElided {
-			c.emitLocalGet(baseTmp)
-			c.emitI64Const(32)
-			c.code.WriteByte(0x88) // i64.shr_u (len)
-			c.code.WriteByte(0xA7) // i32.wrap_i64
-			c.code.WriteByte(0x4F) // i32.ge_u
-			c.code.Write([]byte{0x04, valVoid, 0x00, 0x0B})
-			c.emitLocalGet(idxTmp)
-		}
-		if elemSz > 1 {
-			c.emitI32Const(int32(elemSz))
-			c.code.WriteByte(0x6C) // i32.mul
-		}
-		c.emitLocalGet(ptrTmp)
-		c.code.WriteByte(0x6A) // i32.add
-		c.emitLocalSet(addrTmp)
-	} else {
-		if err := c.emitExprAsI32(s.Base); err != nil {
-			return err
-		}
-		idxTmp := c.allocTemp(valI32)
-		if err := c.emitExprAsI32(s.Index); err != nil {
-			return err
-		}
-		c.emitLocalTee(idxTmp)
-		if !s.CheckElided && bt.Kind == ir.TypeArray && bt.ArrayLen > 0 {
-			c.emitI32Const(int32(bt.ArrayLen))
-			c.code.WriteByte(0x4F) // i32.ge_u
-			c.code.Write([]byte{0x04, valVoid, 0x00, 0x0B})
-			c.emitLocalGet(idxTmp)
-		}
-		if elemSz > 1 {
-			c.emitI32Const(int32(elemSz))
-			c.code.WriteByte(0x6C) // i32.mul
-		}
-		c.code.WriteByte(0x6A) // i32.add
-		c.emitLocalSet(addrTmp)
-	}
-
-	// Store at computed linear address
-	addrGet := &rawLocalAddrExpr{localID: addrTmp}
-	return c.emitTypedStore(elemTy.Kind, addrGet, 0, s.Val)
+	return c.emitTypedStore(elemTy.Kind, addr, 0, s.Val)
 }
 
 type rawLocalAddrExpr struct {
@@ -1669,13 +1652,49 @@ func (c *fnCompiler) emitExpr(ex ir.Expr) error {
 func (c *fnCompiler) emitUnary(v *ir.Unary) error {
 	switch v.Op {
 	case "&", "&mut":
-		if lg, ok := v.Operand.(*ir.LocalGet); ok {
-			if slotLoc, spilled := c.addrTakenSlot[lg.LocalID]; spilled {
-				c.emitLocalGet(slotLoc)
+		switch x := v.Operand.(type) {
+		case *ir.LocalGet:
+			if slot, ok := c.addrTakenSlot[x.LocalID]; ok {
+				c.emitLocalGet(slot)
 				return nil
+			}
+		case *ir.FieldGet:
+			if sd := c.resolveStructDef(x.Base.Type()); sd != nil {
+				f, ok := sd.ByName[x.Field]
+				if !ok {
+					return fmt.Errorf("struct %s has no field %q", sd.Name, x.Field)
+				}
+				if err := c.emitExprAsI32(x.Base); err != nil {
+					return err
+				}
+				if f.Offset != 0 {
+					c.emitI32Const(int32(f.Offset))
+					c.code.WriteByte(0x6A)
+				}
+				return nil
+			}
+		case *ir.IndexGet:
+			addr, err := c.indexAddress(x.Base, x.Index, x.Ty, x.CheckElided)
+			if err != nil {
+				return err
+			}
+			return c.emitExpr(addr)
+		case *ir.Unary:
+			if x.Op == "*" {
+				return c.emitExpr(x.Operand)
 			}
 		}
 		// Aggregates already live at their linear-memory address on wasm32.
+		if slot, ok := c.operandSlots[v]; ok {
+			if v.Op == "&mut" {
+				return fmt.Errorf("cannot take mutable address of %T", v.Operand)
+			}
+			if err := c.emitStoreScalarToSlot(slot, v.Operand.Type(), func() error { return c.emitExpr(v.Operand) }); err != nil {
+				return err
+			}
+			c.emitLocalGet(slot)
+			return nil
+		}
 		return c.emitExpr(v.Operand)
 	case "*":
 		return c.emitTypedLoad(v.Ty.Kind, v.Operand, 0, v.Ty)
@@ -2408,9 +2427,20 @@ func (c *fnCompiler) emitIndexGet(v *ir.IndexGet) error {
 	default:
 		return fmt.Errorf("IndexGet unsupported on %s", bt)
 	}
+	addr, err := c.indexAddress(v.Base, v.Index, elemTy, v.CheckElided)
+	if err != nil {
+		return err
+	}
+	return c.emitTypedLoad(elemTy.Kind, addr, 0, v.Ty)
+}
+
+// Loads, stores and borrows must evaluate the base and the subscript once
+// and apply the same bound and the same target-specific stride.
+func (c *fnCompiler) indexAddress(base, index ir.Expr, elemTy ir.Type, elided bool) (*rawLocalAddrExpr, error) {
+	bt := base.Type()
 	elemSz, _, ok := ir.TypeSizeAlign(elemTy, 4, c.mctx.structs, c.mctx.enums)
 	if !ok {
-		return fmt.Errorf("IndexGet unknown element size for %s", elemTy)
+		return nil, fmt.Errorf("IndexGet unknown element size for %s", elemTy)
 	}
 
 	addrTmp := c.allocTemp(valI32)
@@ -2418,17 +2448,17 @@ func (c *fnCompiler) emitIndexGet(v *ir.IndexGet) error {
 		baseTmp := c.allocTemp(valI64)
 		ptrTmp := c.allocTemp(valI32)
 		idxTmp := c.allocTemp(valI32)
-		if err := c.emitExpr(v.Base); err != nil {
-			return err
+		if err := c.emitExpr(base); err != nil {
+			return nil, err
 		}
 		c.emitLocalTee(baseTmp)
 		c.code.WriteByte(0xA7) // ptr
 		c.emitLocalSet(ptrTmp)
-		if err := c.emitExprAsI32(v.Index); err != nil {
-			return err
+		if err := c.emitExprAsI32(index); err != nil {
+			return nil, err
 		}
 		c.emitLocalTee(idxTmp)
-		if !v.CheckElided {
+		if !elided {
 			c.emitLocalGet(baseTmp)
 			c.emitI64Const(32)
 			c.code.WriteByte(0x88) // i64.shr_u (len)
@@ -2445,15 +2475,15 @@ func (c *fnCompiler) emitIndexGet(v *ir.IndexGet) error {
 		c.code.WriteByte(0x6A)
 		c.emitLocalSet(addrTmp)
 	} else {
-		if err := c.emitExprAsI32(v.Base); err != nil {
-			return err
+		if err := c.emitExprAsI32(base); err != nil {
+			return nil, err
 		}
 		idxTmp := c.allocTemp(valI32)
-		if err := c.emitExprAsI32(v.Index); err != nil {
-			return err
+		if err := c.emitExprAsI32(index); err != nil {
+			return nil, err
 		}
 		c.emitLocalTee(idxTmp)
-		if !v.CheckElided && bt.Kind == ir.TypeArray && bt.ArrayLen > 0 {
+		if !elided && bt.Kind == ir.TypeArray && bt.ArrayLen > 0 {
 			c.emitI32Const(int32(bt.ArrayLen))
 			c.code.WriteByte(0x4F) // i32.ge_u
 			c.code.Write([]byte{0x04, valVoid, 0x00, 0x0B})
@@ -2467,7 +2497,7 @@ func (c *fnCompiler) emitIndexGet(v *ir.IndexGet) error {
 		c.emitLocalSet(addrTmp)
 	}
 
-	return c.emitTypedLoad(elemTy.Kind, &rawLocalAddrExpr{localID: addrTmp}, 0, v.Ty)
+	return &rawLocalAddrExpr{localID: addrTmp}, nil
 }
 
 func (c *fnCompiler) emitStructLit(v *ir.StructLit) error {
@@ -3932,8 +3962,22 @@ func isSpillableScalarLocal(t ir.Type, enums map[string]*ir.EnumDef) bool {
 	}
 }
 
-func collectAddrTakenScalarLocals(fn *ir.Func, enums map[string]*ir.EnumDef) map[int]bool {
+func valueInMemory(t ir.Type, enums map[string]*ir.EnumDef) bool {
+	return t.Kind == ir.TypeStruct || t.Kind == ir.TypeArray || t.Kind == ir.TypeMat4f ||
+		t.Kind == ir.TypeEnum && enums[t.Name] != nil && enums[t.Name].HasPayload
+}
+
+func collectFrameSlots(fn *ir.Func, enums map[string]*ir.EnumDef) (map[int]bool, []int, []*ir.Unary) {
 	out := make(map[int]bool)
+	var copies []int
+	var operands []*ir.Unary
+	seen := make(map[int]bool)
+	for _, p := range fn.Params {
+		if p.Mutable && valueInMemory(p.Type, enums) {
+			seen[p.ID] = true
+			copies = append(copies, p.ID)
+		}
+	}
 	var walkE func(ir.Expr)
 	var walkS func([]ir.Stmt)
 
@@ -3947,6 +3991,17 @@ func collectAddrTakenScalarLocals(fn *ir.Func, enums map[string]*ir.EnumDef) map
 				if lg, ok := ex.Operand.(*ir.LocalGet); ok {
 					if isSpillableScalarLocal(fn.LocalByID(lg.LocalID).Type, enums) {
 						out[lg.LocalID] = true
+					}
+				} else if isSpillableScalarLocal(ex.Operand.Type(), enums) {
+					switch x := ex.Operand.(type) {
+					case *ir.IndexGet, *ir.FieldGet:
+						// Addressable projections already have storage.
+					case *ir.Unary:
+						if x.Op != "*" {
+							operands = append(operands, ex)
+						}
+					default:
+						operands = append(operands, ex)
 					}
 				}
 			}
@@ -4037,6 +4092,15 @@ func collectAddrTakenScalarLocals(fn *ir.Func, enums map[string]*ir.EnumDef) map
 		for _, st := range ss {
 			switch s := st.(type) {
 			case *ir.LocalSet:
+				if !seen[s.LocalID] && valueInMemory(fn.LocalByID(s.LocalID).Type, enums) {
+					switch s.Val.(type) {
+					case *ir.StructLit, *ir.ArrayLit, *ir.MakeEnum, *ir.ConstNull:
+						// Literal expressions already own fresh storage.
+					default:
+						seen[s.LocalID] = true
+						copies = append(copies, s.LocalID)
+					}
+				}
 				walkE(s.Val)
 			case *ir.GlobalSet:
 				walkE(s.Val)
@@ -4119,7 +4183,7 @@ func collectAddrTakenScalarLocals(fn *ir.Func, enums map[string]*ir.EnumDef) map
 	}
 
 	walkS(fn.Body)
-	return out
+	return out, copies, operands
 }
 
 func (c *fnCompiler) emitLoadScalarFromSlot(slotLoc uint32, ty ir.Type) error {

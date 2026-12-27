@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +38,7 @@ const (
 
 type MemberDef struct {
 	Name, Type string
+	Mutable    bool
 	// PayloadNames is set only for record variants, in declaration order.
 	PayloadNames []string
 	Bits         uint32
@@ -416,6 +418,10 @@ type FileIndex struct {
 // When base and changedRanges (from overlay.ChangedRanges) are provided, untouched
 // declarations reuse their HIR body and two-level Merkle digests in O(1).
 func LowerFile(file string, lang *gts.Language, src []byte, root *gts.Node, base *FileIndex, changedRanges []gts.Range) *FileIndex {
+	return lowerFileInModule(file, lang, src, root, base, changedRanges, "")
+}
+
+func lowerFileInModule(file string, lang *gts.Language, src []byte, root *gts.Node, base *FileIndex, changedRanges []gts.Range, module string) *FileIndex {
 	w := walk.NewWalker(lang, src)
 	fi := &FileIndex{
 		Path:      file,
@@ -436,6 +442,11 @@ func LowerFile(file string, lang *gts.Language, src []byte, root *gts.Node, base
 		case "import_decl":
 			fi.Imports = append(fi.Imports, parseImportDecl(c, w)...)
 		}
+	}
+	// CheckPath stores module-relative slash paths. Namespace a subpackage
+	// before computing symbol IDs so two directories named "model" stay distinct.
+	if dir := path.Dir(file); module != "" && dir != "." && !path.IsAbs(dir) && dir != ".." && !strings.HasPrefix(dir, "../") {
+		fi.Package = module + "." + strings.ReplaceAll(dir, "/", ".")
 	}
 	canReuse := base != nil && !fi.HasSyntax && !base.HasSyntax &&
 		base.Package == fi.Package && importsEqual(base.Imports, fi.Imports)
@@ -897,7 +908,7 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 				ts := cleanTypeText(w.Text(rtype))
 				recordCustomTypes(ts, types)
 				rl, rcol := w.Pos(rname)
-				d.Receiver = &MemberDef{Name: w.Text(rname), Type: ts, Byte: rname.StartByte(), Line: rl, Col: rcol}
+				d.Receiver = &MemberDef{Name: w.Text(rname), Type: ts, Mutable: w.Field(rn, "mutable") != nil, Byte: rname.StartByte(), Line: rl, Col: rcol}
 			}
 		}
 		if pl := w.Field(declNode, "params"); pl != nil {
@@ -911,7 +922,7 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 					ts := cleanTypeText(w.Text(pt))
 					recordCustomTypes(ts, types)
 					pl2, pcol := w.Pos(pn)
-					d.Params = append(d.Params, MemberDef{Name: w.Text(pn), Type: ts, Byte: pn.StartByte(), Line: pl2, Col: pcol})
+					d.Params = append(d.Params, MemberDef{Name: w.Text(pn), Type: ts, Mutable: w.Field(pc, "mutable") != nil, Byte: pn.StartByte(), Line: pl2, Col: pcol})
 				}
 			}
 		}
@@ -1245,8 +1256,13 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 				targetNode := w.Field(callee, "target")
 				e.Left = lowerExpr(targetNode, w, types, calls, uses)
 				e.Name = w.Text(w.Field(callee, "field"))
-				if sc, ok := exprDotChain(e.Left); ok && e.Name != "" && !isBuiltinScope(sc) {
-					calls[CallRef{Scope: sc, Name: e.Name}] = struct{}{}
+				if sc, ok := exprDotChain(e.Left); ok {
+					if e.Name != "" && !isBuiltinScope(sc) {
+						calls[CallRef{Scope: sc, Name: e.Name}] = struct{}{}
+					}
+				} else if e.Name != "" {
+					// An indexed or computed receiver has no lexical module path.
+					calls[CallRef{Scope: ".", Name: e.Name}] = struct{}{}
 				}
 			default:
 				e.Op = "indirect"

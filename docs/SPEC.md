@@ -261,6 +261,43 @@ A struct and its copies may live only as long as every borrowed field. You can r
 - **Transparent `@derive(Eq, Wire, Debug, Json)` (`frontend/derive.go`)**: Synthesizes real callable `ir.Func`s — `<T>_eq(a, b) -> bool`, `<T>_wire_size() -> u32`, `<T>_wire_align() -> u32`, `<T>_debug() -> str`, `<T>_debug_fields() -> usize`, `<T>_to_json(v, out) -> usize` (zero-alloc pure-MIR encoder), and `<T>_json_schema() -> str` — inspectable via `kuda explain` (`3,968 B` live C23 ELF, `allocates: null`).
 - **Multi-File Packages and Embedded Modules**: See [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md) for `kuda.toml`, `.kuda/cache/` (`5.07x` warm speedup), 3-color DFS cycle detection (`KD5001`), `[capabilities]` enforcement (`KD4202`), and the 16 core `std.*` and 7 application `x.*` modules.
 
+#### Methods on generic records and enums
+
+A method can use the type parameters of its receiver. For example, calling
+`box.Replace(9)` on a `Box<i64>` makes both the parameter and the return
+value of `Replace` an `i64`.
+
+```kuda
+pkg boxes
+struct Box<T> { item: T }
+
+func (b: &Box<T>) Read() -> T { return b.item }
+func (b: &mut Box<T>) Replace(x: T) -> T {
+    let old = b.Read()
+    b.item = x
+    return old
+}
+
+func example() -> i64 {
+    var box: Box<i64>
+    let first = box.Replace(9)
+    var copy = box
+    copy.Replace(12)
+    return first + box.Read() + copy.Read()
+}
+```
+
+The example returns 21. Assigning a record copies its values, including
+fixed arrays. A slice or a reference in a copied record still points to the
+original storage. A method with an `&mut` receiver requires mutable storage.
+
+Use the owner's parameter names in declaration order. To rename them, write
+the same parameters after the method name, as in
+`func (b: &Box<U>) Read<U>() -> U`. A method declared on a concrete type
+such as `Box<i64>` applies only to that type. Different types may use the
+same method name. The compiler selects trait implementations after it knows
+the concrete receiver type.
+
 ### 5.2 Package & Directory Layout (Go-Style Flat Packages)
 
 Kuda uses a clean-break flat package layout anchored at `kuda.toml` (no `src/` wrapper directory and no quoted relative imports):

@@ -441,7 +441,12 @@ func (c *checker) instantiateGenericFn(baseName string, args []ir.Type, pos ir.P
 		c.errf(pos, "KD2501", "", "generic function %s expects %d type argument(s), got %d", baseName, len(tmpl.TypeParams), len(args))
 		return nil, ""
 	}
-	mangled := mangleGenericName(baseName, args)
+	return c.instantiateTemplate(tmpl, mangleGenericName(baseName, args), args, pos)
+}
+
+// Both free functions and inherent methods use the same substitution,
+// worklist and recursion limits. Receiver methods supply self as parameter 0.
+func (c *checker) instantiateTemplate(tmpl *FnDecl, mangled string, args []ir.Type, pos ir.Pos) (*FnSig, string) {
 	if sig, exists := c.cf.FnSigs[mangled]; exists {
 		return sig, mangled
 	}
@@ -462,7 +467,7 @@ func (c *checker) instantiateGenericFn(baseName string, args []ir.Type, pos ir.P
 		Pos:     tmpl.Pos,
 		EndPos:  tmpl.EndPos,
 		Attrs:   append([]Attr(nil), tmpl.Attrs...),
-		Pub:     false, // keep monomorphized instances private so DCE strips unused ones
+		Pub:     tmpl.Pub, // retain the source capability boundary. The concrete signature stays private.
 		Name:    mangled,
 		Params:  make([]ParamDecl, len(tmpl.Params)),
 		RetType: cloneTypeRefSubst(tmpl.RetType, subst),
@@ -509,6 +514,24 @@ func (c *checker) instantiateGenericFn(baseName string, args []ir.Type, pos ir.P
 		Attrs:       attrNames,
 		Pos:         cloned.Pos,
 		EndPos:      cloned.EndPos,
+	}
+	if m := c.traits; m != nil && len(args) > 0 {
+		for _, tp := range tmpl.TypeParamSpecs {
+			for _, bound := range tp.Bounds {
+				_, ds := m.env.CheckSatisfiesBound(bound, subst[tp.Name], pos)
+				c.diags = append(c.diags, ds...)
+			}
+		}
+		// A blanket implementation and a specialization can both apply to
+		// the same source body. Resolve only on its private, substituted AST.
+		if cloned.Body != nil {
+			cloned.Body = m.rewriteBlock(cloned.Body, m.scopeForFn(cloned, nil), nil)
+		}
+		for _, fn := range m.drain() {
+			c.instantiateTemplate(fn, fn.Name, nil, fn.Pos)
+		}
+		c.diags = append(c.diags, m.diags...)
+		m.diags = nil
 	}
 	c.cf.FnSigs[mangled] = sig
 	c.cf.MonoFuncs = append(c.cf.MonoFuncs, cloned)
@@ -694,14 +717,21 @@ func cloneTypeRefSubst(tr *TypeRef, subst map[string]*TypeRef) *TypeRef {
 // TraitEnv, emitting zero-vtable concrete static witness functions
 // (`Target__method`) and monomorphized concrete functions without mutating file.
 func MonomorphizeWithTraits(file *File, env *TraitEnv) (*File, []diag.Diagnostic) {
+	out, _, ds := prepareTraits(file, env)
+	return out, ds
+}
+
+// Keep witness selection available after the first pass. Unbounded generics
+// can contain trait calls whose receiver is known only at instantiation.
+func prepareTraits(file *File, env *TraitEnv) (*File, *traitMono, []diag.Diagnostic) {
 	if file == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if env == nil {
 		var diags []diag.Diagnostic
 		env, diags = CheckAndResolveTraits(file)
 		if len(diags) > 0 {
-			return nil, diags
+			return nil, nil, diags
 		}
 	}
 
@@ -781,7 +811,7 @@ func MonomorphizeWithTraits(file *File, env *TraitEnv) (*File, []diag.Diagnostic
 
 	// Rewrite existing non-bounded functions & verifications, collecting demanded witnesses and mono fns.
 	for _, fn := range out.Funcs {
-		if fn.Body == nil {
+		if fn.Body == nil || len(fn.TypeParams) != 0 || m.genericReceiver(fn) {
 			continue
 		}
 		scope := m.scopeForFn(fn, nil)
@@ -798,16 +828,7 @@ func MonomorphizeWithTraits(file *File, env *TraitEnv) (*File, []diag.Diagnostic
 		vd.Body = m.rewriteBlock(vd.Body, scope, nil)
 	}
 
-	// Drain queued witness functions and monomorphized bounded generic functions until fixed point.
-	for len(m.queue) > 0 {
-		item := m.queue[0]
-		m.queue = m.queue[1:]
-		if item.fn.Body != nil {
-			scope := m.scopeForFn(item.fn, nil)
-			item.fn.Body = m.rewriteBlock(item.fn.Body, scope, item.activeTrait)
-		}
-		out.Funcs = append(out.Funcs, item.fn)
-	}
+	out.Funcs = append(out.Funcs, m.drain()...)
 
 	// Rebuild Decls cleanly in deterministic order.
 	for _, d := range out.Imports {
@@ -841,10 +862,40 @@ func MonomorphizeWithTraits(file *File, env *TraitEnv) (*File, []diag.Diagnostic
 		out.Decls = append(out.Decls, d)
 	}
 
-	if len(m.diags) > 0 {
-		return out, m.diags
+	return out, m, m.diags
+}
+
+func (m *traitMono) drain() []*FnDecl {
+	var materialized []*FnDecl
+	// Drain queued witness functions and monomorphized bounded generic functions until fixed point.
+	for len(m.queue) > 0 {
+		item := m.queue[0]
+		m.queue = m.queue[1:]
+		if item.fn.Body != nil {
+			scope := m.scopeForFn(item.fn, nil)
+			item.fn.Body = m.rewriteBlock(item.fn.Body, scope, item.activeTrait)
+		}
+		materialized = append(materialized, item.fn)
 	}
-	return out, nil
+
+	return materialized
+}
+
+func (m *traitMono) genericReceiver(fn *FnDecl) bool {
+	if fn.Receiver == nil {
+		return false
+	}
+	r := stripRefTypeRef(fn.Receiver.TypeRef)
+	if r == nil || len(r.Args) == 0 {
+		return false
+	}
+	var owner []string
+	if sd := m.structDefs[r.Name]; sd != nil {
+		owner = sd.TypeParams
+	} else if ed := m.enumDefs[r.Name]; ed != nil {
+		owner = ed.TypeParams
+	}
+	return len(receiverParams(owner, r, fn.TypeParams)) != 0
 }
 
 type monoTraitItem struct {
@@ -1289,7 +1340,8 @@ func (m *traitMono) findTraitForMethod(baseType *TypeRef, method string, activeT
 	// Do not hijack inherent receiver methods declared directly on baseType.
 	for _, fn := range m.file.Funcs {
 		if fn.Receiver != nil && fn.Name == method {
-			if typeRefKey(stripRefTypeRef(fn.Receiver.TypeRef)) == typeRefKey(baseType) {
+			r := stripRefTypeRef(fn.Receiver.TypeRef)
+			if typeRefKey(r) == typeRefKey(baseType) || r != nil && r.Name == baseType.Name && m.genericReceiver(fn) {
 				return "", false
 			}
 		}
@@ -1376,10 +1428,21 @@ func (m *traitMono) inferExprType(e Expr, scope map[string]*TypeRef) *TypeRef {
 			return tt.Elem
 		}
 	case *FieldExpr:
-		if tt := stripRefTypeRef(m.inferExprType(x.Target, scope)); tt != nil && tt.Kind == "named" {
-			if fm, ok := m.structFields[tt.Name]; ok {
-				return fm[x.Field]
+		if tt := stripRefTypeRef(m.inferExprType(x.Target, scope)); tt != nil {
+			field := m.structFields[tt.Name][x.Field]
+			if field == nil || len(tt.Args) == 0 {
+				return field
 			}
+			owner := m.structDefs[tt.Name]
+			if owner == nil || len(owner.TypeParams) != len(tt.Args) {
+				return nil
+			}
+			// Use the field's concrete type for trait dispatch on self.item.
+			bindings := make(map[string]*TypeRef, len(tt.Args))
+			for i, name := range owner.TypeParams {
+				bindings[name] = tt.Args[i]
+			}
+			return cloneTypeRefSubst(field, bindings)
 		}
 	case *IntLitExpr:
 		if x.Suffix != "" {

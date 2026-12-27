@@ -122,7 +122,7 @@ func EmitWithReceipt(rawMod *ir.Module, opts Options) (*Bundle, error) {
 			if g.Type.EffectiveKind() == ir.TypeAny && !g.InitNull && g.InitStr == "" {
 				bindings = append(bindings, globalNames[g.ID])
 			} else {
-				bindings = append(bindings, fmt.Sprintf("%s=%s", globalNames[g.ID], formatGlobalInit(g)))
+				bindings = append(bindings, fmt.Sprintf("%s=%s", globalNames[g.ID], ctx.formatGlobalInit(g)))
 			}
 		}
 		for _, fn := range jsMod.Funcs {
@@ -140,7 +140,7 @@ func EmitWithReceipt(rawMod *ir.Module, opts Options) (*Bundle, error) {
 	} else {
 		for _, g := range jsMod.Globals {
 			gName := globalNames[g.ID]
-			fmt.Fprintf(&sb, "let %s = %s;\n", gName, formatGlobalInit(g))
+			fmt.Fprintf(&sb, "let %s = %s;\n", gName, ctx.formatGlobalInit(g))
 		}
 		for _, fn := range jsMod.Funcs {
 			if opts.IIFE && (fn.Name == "__init" || fn.ExportName == "__init") {
@@ -382,7 +382,7 @@ func (c *emitCtx) emitArrowBinding(fn *ir.Func) string {
 	sb.WriteString("=>")
 	if len(fn.Locals) == 0 && len(fn.Body) == 1 && fn.Ret.Kind != ir.TypeResult {
 		if ret, ok := fn.Body[0].(*ir.Return); ok && ret.Val != nil {
-			sb.WriteString(c.emitExpr(fn, locals, ret.Val))
+			sb.WriteString(c.emitValue(fn, locals, ret.Val))
 			return sb.String()
 		}
 	}
@@ -413,7 +413,7 @@ func (c *emitCtx) emitArrowBinding(fn *ir.Func) string {
 				if tdz {
 					break
 				}
-				letParts = append(letParts, fmt.Sprintf("%s=%s", locals[ls.LocalID], c.emitExpr(fn, locals, ls.Val)))
+				letParts = append(letParts, fmt.Sprintf("%s=%s", locals[ls.LocalID], c.emitValue(fn, locals, ls.Val)))
 				fused[ls.LocalID] = true
 				bodyRest = bodyRest[1:]
 			}
@@ -449,7 +449,7 @@ func (c *emitCtx) emitFunc(sb *strings.Builder, fn *ir.Func) {
 				}
 				sb.WriteString(locals[p.ID])
 			}
-			fmt.Fprintf(sb, ")=>%s;\n", c.emitExpr(fn, locals, ret.Val))
+			fmt.Fprintf(sb, ")=>%s;\n", c.emitValue(fn, locals, ret.Val))
 			return
 		}
 	}
@@ -515,14 +515,14 @@ func (c *emitCtx) emitStmtsInner(sb *strings.Builder, fn *ir.Func, locals map[in
 	for _, st := range stmts {
 		switch s := st.(type) {
 		case *ir.LocalSet:
-			fmt.Fprintf(sb, "%s%s = %s;\n", indent, locals[s.LocalID], c.emitExpr(fn, locals, s.Val))
+			fmt.Fprintf(sb, "%s%s = %s;\n", indent, locals[s.LocalID], c.emitValue(fn, locals, s.Val))
 		case *ir.GlobalSet:
-			fmt.Fprintf(sb, "%s%s = %s;\n", indent, c.globalNames[s.GlobalID], c.emitExpr(fn, locals, s.Val))
+			fmt.Fprintf(sb, "%s%s = %s;\n", indent, c.globalNames[s.GlobalID], c.emitValue(fn, locals, s.Val))
 		case *ir.FieldSet:
-			fmt.Fprintf(sb, "%s%s.%s = %s;\n", indent, c.emitExpr(fn, locals, s.Base), s.Field, c.emitExpr(fn, locals, s.Val))
+			fmt.Fprintf(sb, "%s%s.%s = %s;\n", indent, c.emitExpr(fn, locals, s.Base), s.Field, c.emitValue(fn, locals, s.Val))
 		case *ir.IndexSet:
 			val := arrayStoreValue(s.Base.Type().Elem, s.Val)
-			fmt.Fprintf(sb, "%s%s[%s] = %s;\n", indent, c.emitExpr(fn, locals, s.Base), c.emitExpr(fn, locals, s.Index), c.emitExpr(fn, locals, val))
+			fmt.Fprintf(sb, "%s%s[%s] = %s;\n", indent, c.emitExpr(fn, locals, s.Base), c.emitExpr(fn, locals, s.Index), c.emitValue(fn, locals, val))
 		case *ir.MemStore:
 			addr := c.addrExpr(fn, locals, s.Addr, s.Offset)
 			val := c.emitExpr(fn, locals, s.Val)
@@ -596,13 +596,13 @@ func (c *emitCtx) emitStmtsInner(sb *strings.Builder, fn *ir.Func, locals map[in
 			if fn.Ret.Kind == ir.TypeResult && s.Val == nil {
 				fmt.Fprintf(sb, "%sreturn { ok: true };\n", indent)
 			} else if s.Val != nil && s.Val.Type().Kind == ir.TypeResult && fn.Ret.Kind == ir.TypeResult {
-				fmt.Fprintf(sb, "%s{ const __r = %s; __kdErrExit = Number(__r.err ?? 0) !== 0; return __r; }\n", indent, c.emitExpr(fn, locals, s.Val))
+				fmt.Fprintf(sb, "%s{ const __r = %s; __kdErrExit = Number(__r.err ?? 0) !== 0; return __r; }\n", indent, c.emitValue(fn, locals, s.Val))
 			} else if s.Val == nil {
 				fmt.Fprintf(sb, "%sreturn;\n", indent)
 			} else if fn.Ret.Kind == ir.TypeResult {
-				fmt.Fprintf(sb, "%sreturn { ok: true, val: %s };\n", indent, c.emitExpr(fn, locals, s.Val))
+				fmt.Fprintf(sb, "%sreturn { ok: true, val: %s };\n", indent, c.emitValue(fn, locals, s.Val))
 			} else {
-				fmt.Fprintf(sb, "%sreturn %s;\n", indent, c.emitExpr(fn, locals, s.Val))
+				fmt.Fprintf(sb, "%sreturn %s;\n", indent, c.emitValue(fn, locals, s.Val))
 			}
 		case *ir.Fail:
 			if fn.Ret.Kind == ir.TypeResult {
@@ -713,8 +713,8 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		}
 		return "new Uint8Array([" + strings.Join(parts, ",") + "])"
 	case *ir.ConstNull:
-		if v.Ty.Kind == ir.TypeArray {
-			return zeroValueJS(v.Ty)
+		if v.Ty.Kind == ir.TypeArray || v.Ty.Kind == ir.TypeStruct || v.Ty.Kind == ir.TypeEnum || v.Ty.Kind == ir.TypeSlice {
+			return c.zeroValueJS(v.Ty)
 		}
 		return "null"
 	case *ir.LocalGet:
@@ -829,15 +829,11 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 	case *ir.IndexGet:
 		return fmt.Sprintf("%s[%s]", c.emitExpr(fn, locals, v.Base), c.emitExpr(fn, locals, v.Index))
 	case *ir.StructLit:
-		fields := make([]string, len(v.Fields))
-		for i, f := range v.Fields {
-			fields[i] = fmt.Sprintf("%s: %s", f.Name, c.emitExpr(fn, locals, f.Val))
-		}
-		return "{ " + strings.Join(fields, ", ") + " }"
+		return c.structLiteral(fn, locals, v)
 	case *ir.ArrayLit:
 		elems := make([]string, len(v.Elems))
 		for i, el := range v.Elems {
-			elems[i] = c.emitExpr(fn, locals, el)
+			elems[i] = c.emitValue(fn, locals, el)
 		}
 		return "[" + strings.Join(elems, ", ") + "]"
 	case *ir.MakeEnum:
@@ -846,9 +842,9 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		}
 		ps := make([]string, len(v.Payload))
 		for i, p := range v.Payload {
-			ps[i] = c.emitExpr(fn, locals, p)
+			ps[i] = c.emitValue(fn, locals, p)
 		}
-		return fmt.Sprintf("{ $tag: %d, $p: [%s] }", v.Tag, strings.Join(ps, ", "))
+		return fmt.Sprintf("({ $tag: %d, $p: [%s] })", v.Tag, strings.Join(ps, ", "))
 	case *ir.TagOf:
 		val := c.emitExpr(fn, locals, v.Val)
 		return fmt.Sprintf("(typeof %s === \"object\" && %s !== null ? %s.$tag : %s)", val, val, val, val)
@@ -912,8 +908,13 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		return fmt.Sprintf("(await %s.recv())", c.emitExpr(fn, locals, v.Channel))
 	case *ir.Call:
 		args := make([]string, len(v.Args))
+		target := c.mod.FuncByName(v.FuncName)
 		for i, a := range v.Args {
-			args[i] = c.emitExpr(fn, locals, a)
+			if target != nil && i < len(target.Params) && target.Params[i].Type.Kind == a.Type().Kind || v.FuncName == "some" {
+				args[i] = c.emitValue(fn, locals, a)
+			} else {
+				args[i] = c.emitExpr(fn, locals, a)
+			}
 		}
 		if op := mathcall.Builtin(v); op != "" && c.mod.FuncByName(v.FuncName) == nil && c.mod.ExternByName(v.FuncName) == nil {
 			if v.Ty.IsInteger() && v.Ty.Is64Bit() {
@@ -1211,9 +1212,9 @@ func emitDataViewStore(k ir.TypeKind, addr, val string) string {
 	}
 }
 
-func formatGlobalInit(g *ir.Global) string {
-	if g.Type.Kind == ir.TypeArray || g.Type.Kind == ir.TypeOptional {
-		return zeroValueJS(g.Type)
+func (c *emitCtx) formatGlobalInit(g *ir.Global) string {
+	if g.Type.Kind == ir.TypeArray || g.Type.Kind == ir.TypeOptional || g.Type.Kind == ir.TypeStruct {
+		return c.zeroValueJS(g.Type)
 	}
 	if g.InitNull {
 		return "null"
@@ -1246,11 +1247,45 @@ func formatGlobalInit(g *ir.Global) string {
 
 // Allocate aggregates at the declaration's assignment, including on each
 // iteration of a loop. Nested arrays need independent elements.
-func zeroValueJS(t ir.Type) string {
-	if t.Kind == ir.TypeArray && t.Elem != nil {
-		return fmt.Sprintf("Array.from({length: %d}, () => %s)", t.ArrayLen, zeroValueJS(*t.Elem))
+func (c *emitCtx) zeroValueJS(t ir.Type) string {
+	switch t.Kind {
+	case ir.TypeArray:
+		if t.Elem != nil {
+			return fmt.Sprintf("Array.from({length: %d}, () => %s)", t.ArrayLen, c.zeroValueJS(*t.Elem))
+		}
+	case ir.TypeSlice:
+		return "[]"
+	case ir.TypeEnum:
+		if ed := c.mod.EnumByName(t.Name); ed != nil && ed.HasPayload {
+			for _, v := range ed.Variants {
+				if v.Discriminant != 0 || len(v.Members()) == 0 {
+					continue
+				}
+				parts := make([]string, len(v.Members()))
+				for i, f := range v.Members() {
+					parts[i] = c.zeroValueJS(f.Type)
+				}
+				return "({$tag:0,$p:[" + strings.Join(parts, ",") + "]})"
+			}
+		}
+		return "0"
+	case ir.TypeStruct:
+		if sd := c.mod.StructByName(t.Name); sd != nil {
+			fields := make([]string, len(sd.Fields))
+			for i, f := range sd.Fields {
+				fields[i] = fmt.Sprintf("%s: %s", jsFieldKey(f.Name), c.zeroValueJS(f.Type))
+			}
+			return "({ " + strings.Join(fields, ", ") + " })"
+		}
 	}
 	return defaultValJS(t)
+}
+
+func jsFieldKey(name string) string {
+	if name == "__proto__" {
+		return `["__proto__"]`
+	}
+	return name
 }
 
 func defaultValJS(t ir.Type) string {

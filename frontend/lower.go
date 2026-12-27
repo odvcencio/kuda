@@ -72,7 +72,7 @@ func lowerWithTarget(cf *CheckedFile, target ir.Target) (*ir.Module, error) {
 	l := &lowerer{cf: cf, mod: mod, target: target}
 
 	for _, fn := range cf.File.Funcs {
-		if fn.Body == nil || len(fn.TypeParams) > 0 {
+		if fn.Body == nil || cf.isTemplate(fn) {
 			continue
 		}
 		sigName := fn.Name
