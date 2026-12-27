@@ -1342,7 +1342,7 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 				}
 			}
 		}
-		return &ir.FieldGet{Base: base, Field: ex.Field, Offset: off, Ty: ty}
+		return fc.arrayValue(ex.Pos, &ir.FieldGet{Base: base, Field: ex.Field, Offset: off, Ty: ty})
 	case *IndexExpr:
 		base := l.lowerExpr(fc, ex.Target)
 		index, pre := l.operand(fc, ex.Index)
@@ -1380,7 +1380,7 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 		}
 		return &ir.SliceSub{Slice: group[0], Start: start, End: end, Ty: ty}
 	case *TryExpr:
-		return &ir.TryExpr{Operand: l.lowerExpr(fc, ex.Operand), Ty: ty}
+		return fc.arrayValue(ex.Pos, &ir.TryExpr{Operand: l.lowerExpr(fc, ex.Operand), Ty: ty})
 	case *RecvExpr:
 		return &ir.RecvExpr{Channel: l.lowerExpr(fc, ex.Channel), Ty: ty}
 	case *ChanExpr:
@@ -1408,7 +1408,7 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 	case *ArrayLitExpr:
 		return &ir.ArrayLit{Ty: ty, Elems: l.operands(fc, ex.Pos, nil, ex.Elems, nil)}
 	case *CallExpr:
-		return l.lowerCallExpr(fc, ex, ty)
+		return fc.arrayValue(ex.Pos, l.lowerCallExpr(fc, ex, ty))
 	case *IntrinsicExpr:
 		switch ex.Kind {
 		case "sizeof":

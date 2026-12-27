@@ -1431,6 +1431,12 @@ func (e *emitter) emitCompoundTypedefs(b *strings.Builder) {
 		e.emitChanTypedef(b, k, t)
 		wrote = true
 	}
+	for _, fn := range e.mod.Funcs {
+		if fn.Ret.Kind == ir.TypeArray {
+			fmt.Fprintf(b, "%s { %s; };\n", e.functionResult(fn), e.cDecl(fn.Ret, "items"))
+			wrote = true
+		}
+	}
 	if wrote {
 		b.WriteByte('\n')
 	}
@@ -1554,7 +1560,11 @@ func (e *emitter) formatParams(params []ir.Local, markMaybeUnused bool) string {
 		if markMaybeUnused {
 			prefix = "[[maybe_unused]] "
 		}
-		parts[i] = prefix + e.cDecl(p.Type, e.localCName(p))
+		name := e.localCName(p)
+		if markMaybeUnused && p.Type.Kind == ir.TypeArray {
+			name = fmt.Sprintf("_kd_input_%d", p.ID)
+		}
+		parts[i] = prefix + e.cDecl(p.Type, name)
 	}
 	return strings.Join(parts, ", ")
 }
@@ -1570,6 +1580,34 @@ func (e *emitter) localCName(l ir.Local) string {
 	return fmt.Sprintf("kd_v%d_%s", l.ID, sanitizeCIdent(base))
 }
 
+// C cannot return an array directly. The wrapper carries the entire value
+// across the call, and copies it before any pending cleanup can modify it.
+func (e *emitter) functionResult(fn *ir.Func) string {
+	if fn.Ret.Kind == ir.TypeArray {
+		return "struct kd_return_" + e.funcCNames[fn.Name]
+	}
+	return e.cType(fn.Ret)
+}
+
+func (e *emitter) emitArrayReturn(b *strings.Builder, depth int, v ir.Expr, value string) error {
+	fn := e.curFunc
+	ind := strings.Repeat("    ", depth)
+	e.tmpSeq++
+	name := fmt.Sprintf("_kd_ret_%d", e.tmpSeq)
+	if isArrayInitLiteral(v) {
+		fmt.Fprintf(b, "%s%s %s = { .items = %s };\n", ind, e.functionResult(fn), name, value)
+	} else {
+		fmt.Fprintf(b, "%s%s %s;\n", ind, e.functionResult(fn), name)
+		fmt.Fprintf(b, "%smemcpy(%s.items, %s, sizeof(%s.items));\n", ind, name, value, name)
+	}
+	if err := e.emitAllDefers(b, depth, ""); err != nil {
+		return err
+	}
+	e.emitChanCleanups(b, e.chanOrderFn, depth)
+	fmt.Fprintf(b, "%sreturn %s;\n", ind, name)
+	return nil
+}
+
 func (e *emitter) emitFuncForwardDecls(b *strings.Builder) {
 	for _, fn := range e.mod.Funcs {
 		cname := e.funcCNames[fn.Name]
@@ -1578,7 +1616,7 @@ func (e *emitter) emitFuncForwardDecls(b *strings.Builder) {
 		}
 		fmt.Fprintf(b, "%s%s %s(%s);\n",
 			e.funcStorageClass(fn),
-			e.cType(fn.Ret),
+			e.functionResult(fn),
 			cname,
 			e.formatParams(fn.Params, false),
 		)
@@ -1645,7 +1683,7 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 			b.WriteString("int main(void) {\n")
 		}
 	} else {
-		fmt.Fprintf(b, "%s%s %s(%s) {\n", e.funcStorageClass(fn), e.cType(fn.Ret), cname, e.formatParams(fn.Params, true))
+		fmt.Fprintf(b, "%s%s %s(%s) {\n", e.funcStorageClass(fn), e.functionResult(fn), cname, e.formatParams(fn.Params, true))
 	}
 	if fast {
 		b.WriteString("#ifdef __clang__\n#pragma clang fp reassociate(on) contract(fast)\n#endif\n")
@@ -1661,6 +1699,15 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 		}
 		if e.opts.AutoSeccompMain {
 			b.WriteString("    if (kd_install_synthesized_seccomp() != 0) return 125;\n")
+		}
+	}
+
+	// C adjusts array parameters to pointers. Kuda passes fixed arrays
+	// by value, so the function body gets a private, full-sized copy.
+	for _, arg := range fn.Params {
+		if arg.Type.Kind == ir.TypeArray {
+			name := e.localCName(arg)
+			fmt.Fprintf(b, "    %s;\n    memcpy(%s, _kd_input_%d, sizeof(%s));\n", e.cDecl(arg.Type, name), name, arg.ID, name)
 		}
 	}
 
@@ -1702,6 +1749,8 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 		e.emitChanCleanups(b, chOrder, 1)
 		if cname == "main" {
 			b.WriteString("    return 0;\n")
+		} else if fn.Ret.Kind == ir.TypeArray {
+			fmt.Fprintf(b, "    return (%s){0};\n", e.functionResult(fn))
 		} else if fn.Ret.Kind != ir.TypeVoid {
 			fmt.Fprintf(b, "    return %s;\n", e.zeroValue(fn.Ret))
 		}
@@ -2276,6 +2325,9 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		valStr, err := e.emitExpr(s.Val)
 		if err != nil {
 			return err
+		}
+		if e.curFunc != nil && e.curFunc.Ret.Kind == ir.TypeArray {
+			return e.emitArrayReturn(b, depth, s.Val, valStr)
 		}
 		retStr := valStr
 		if e.curFunc != nil {
@@ -4054,7 +4106,11 @@ func (e *emitter) emitCallArgs(x *ir.Call, args []string) (string, error) {
 		}
 	}
 	if cname, ok := e.funcCNames[x.FuncName]; ok {
-		return fmt.Sprintf("%s(%s)", cname, strings.Join(args, ", ")), nil
+		call := fmt.Sprintf("%s(%s)", cname, strings.Join(args, ", "))
+		if x.Ty.Kind == ir.TypeArray {
+			call += ".items"
+		}
+		return call, nil
 	}
 	// Built-in zero-alloc elementary math fallbacks when not explicitly defined as an ir.Func.
 	if mathExpr, ok := emitMathHelperCall(x.FuncName, x.Ty, args); ok {

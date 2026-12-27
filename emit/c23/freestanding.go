@@ -165,7 +165,7 @@ func EmitFreestandingC23(mod *ir.Module, opts FreestandingOptions) ([]byte, erro
 			fmt.Fprintf(&b, "%s__attribute__((section(%s))) %s %s(%s);\n",
 				e.funcStorageClass(fn),
 				escapeCString(sec),
-				e.cType(fn.Ret),
+				e.functionResult(fn),
 				cname,
 				e.formatParams(fn.Params, false),
 			)

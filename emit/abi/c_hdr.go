@@ -96,6 +96,10 @@ func emitCHeader(ctx *layoutCtx) []byte {
 	for _, fn := range ctx.funcs {
 		retC := cType(fn.Ret)
 		fname := sanitizeIdent(exportedFuncName(fn))
+		if fn.Ret.Kind == ir.TypeArray {
+			retC = "struct kd_return_" + fname
+			fmt.Fprintf(&b, "%s { %s; };\n", retC, cFieldDecl(fn.Ret, "items"))
+		}
 		params := make([]string, 0, len(fn.Params))
 		for i, p := range fn.Params {
 			pn := sanitizeIdent(p.Name)
@@ -116,6 +120,9 @@ func emitCHeader(ctx *layoutCtx) []byte {
 
 func moduleNeedsSliceTypes(ctx *layoutCtx) bool {
 	check := func(t ir.Type) bool {
+		for t.Kind == ir.TypeArray && t.Elem != nil {
+			t = *t.Elem
+		}
 		return t.Kind == ir.TypeSlice || t.Kind == ir.TypeStr
 	}
 	for _, sd := range ctx.structs {
@@ -218,7 +225,7 @@ func cFieldDecl(t ir.Type, name string) string {
 	switch t.Kind {
 	case ir.TypeArray:
 		if t.Elem != nil {
-			return fmt.Sprintf("%s %s[%d]", cType(*t.Elem), name, t.ArrayLen)
+			return cFieldDecl(*t.Elem, fmt.Sprintf("%s[%d]", name, t.ArrayLen))
 		}
 	case ir.TypeVec4f:
 		return fmt.Sprintf("float %s[4]", name)
@@ -233,5 +240,8 @@ func cFieldDecl(t ir.Type, name string) string {
 }
 
 func cParamDecl(t ir.Type, name string) string {
+	if t.Kind == ir.TypeArray {
+		return cFieldDecl(t, name)
+	}
 	return fmt.Sprintf("%s %s", cType(t), name)
 }

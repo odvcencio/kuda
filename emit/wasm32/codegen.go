@@ -59,6 +59,7 @@ const (
 )
 
 type moduleCtx struct {
+	privateFrames  map[string]bool
 	mod            *ir.Module
 	structs        map[string]*ir.StructDef
 	enums          map[string]*ir.EnumDef
@@ -116,6 +117,7 @@ type scopeFrame struct {
 }
 
 type fnCompiler struct {
+	returnSlot    *uint32
 	mctx          *moduleCtx
 	fn            *ir.Func
 	extraLocals   []byte
@@ -129,6 +131,37 @@ type fnCompiler struct {
 	addrTakenSlot map[int]uint32
 	valueSlots    map[int]uint32
 	operandSlots  map[*ir.Unary]uint32
+}
+
+// A private call tree cannot allocate in a caller's explicit arena or
+// hand memory to a foreign function. Propagate those exclusions to all
+// callers before reclaiming a copied return value. Cycles without such
+// calls are safe to reclaim too.
+func privateFrames(mod *ir.Module) map[string]bool {
+	private := make(map[string]bool, len(mod.Funcs))
+	for _, fn := range mod.Funcs {
+		private[fn.Name] = true
+	}
+	callers := make(map[string][]string)
+	var work []string
+	for _, fn := range mod.Funcs {
+		for _, name := range fn.DirectCallees() {
+			if !private[name] {
+				work = append(work, fn.Name)
+				break
+			}
+			callers[name] = append(callers[name], fn.Name)
+		}
+	}
+	for len(work) > 0 {
+		name := work[len(work)-1]
+		work = work[:len(work)-1]
+		if private[name] {
+			delete(private, name)
+			work = append(work, callers[name]...)
+		}
+	}
+	return private
 }
 
 func compileFuncBody(mctx *moduleCtx, fn *ir.Func, slots frameSlots) ([]byte, []string, error) {
@@ -150,6 +183,16 @@ func compileFuncBody(mctx *moduleCtx, fn *ir.Func, slots frameSlots) ([]byte, []
 		c.emitLocalSet(c.fnSavedSP)
 	}
 
+	// A return value must survive any writes performed by cleanup and
+	// any inner arena restored at the return. Allocate once per call.
+	if valueInMemory(fn.Ret, mctx.enums) && (ir.HasDefer(fn.Body) || ir.HasResources(fn.Body)) {
+		sz, _, ok := ir.TypeSizeAlign(fn.Ret, 4, mctx.structs, mctx.enums)
+		if !ok {
+			return nil, nil, fmt.Errorf("cannot size return value of type %s", fn.Ret)
+		}
+		slot := c.emitArenaBumpConst(sz)
+		c.returnSlot = &slot
+	}
 	if len(addrTaken) > 0 {
 		ids := make([]int, 0, len(addrTaken))
 		for id := range addrTaken {
@@ -700,7 +743,12 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 			return err
 		}
 		retTmp := c.allocTemp(vt)
-		if err := c.emitExprCoerced(s.Val, c.fn.Ret); err != nil {
+		if c.returnSlot != nil {
+			if err := c.emitTypedStore(c.fn.Ret.Kind, &rawLocalAddrExpr{localID: *c.returnSlot}, 0, s.Val); err != nil {
+				return err
+			}
+			c.emitLocalGet(*c.returnSlot)
+		} else if err := c.emitExprCoerced(s.Val, c.fn.Ret); err != nil {
 			return err
 		}
 		c.emitLocalSet(retTmp)
@@ -1340,11 +1388,26 @@ func (c *fnCompiler) emitTypedStore(kind ir.TypeKind, addr ir.Expr, offset uint3
 			c.emitI32Const(int32(offset))
 			c.code.WriteByte(0x6A)
 		}
+		// Only the destination remains live after this copy. Reclaim
+		// temporary arrays and records produced by the callee, even
+		// when this assignment is inside a long-running loop.
+		_, call := val.(*ir.Call)
+		reclaim := call && c.mctx.privateFrames[c.fn.Name]
+		var saved uint32
+		if reclaim {
+			saved = c.allocTemp(valI32)
+			c.emitGlobalGet(c.mctx.arenaGlobalIdx)
+			c.emitLocalSet(saved)
+		}
 		if err := c.emitExprAsI32(val); err != nil {
 			return err
 		}
 		c.emitI32Const(int32(sz))
 		c.code.Write([]byte{0xFC, 0x0A, 0x00, 0x00}) // memory.copy
+		if reclaim {
+			c.emitLocalGet(saved)
+			c.emitGlobalSet(c.mctx.arenaGlobalIdx)
+		}
 		return nil
 	}
 

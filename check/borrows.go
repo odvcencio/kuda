@@ -169,7 +169,6 @@ func (b *borrowCheck) record(e *ExprHIR, ty, expected string) {
 		}
 	case ExprBytes:
 		if e.Op == "array" {
-			v = frontend.NewBorrowBinding("array literal", b.level, frontend.BorrowValue{}, nil, false).BorrowValue
 			for _, el := range e.Args {
 				v.Join(b.values[el])
 			}
@@ -268,6 +267,12 @@ func (b *borrowCheck) record(e *ExprHIR, ty, expected string) {
 		}
 	default:
 		return
+	}
+	if fixedArrayElemType(ty) != "" {
+		switch e.Kind {
+		case ExprBytes, ExprCall, ExprIf, ExprMatch, ExprField, ExprIndex, ExprTry:
+			v = v.WithArrayStorage(b.level)
+		}
 	}
 	if strings.HasPrefix(expected, "[]") && fixedArrayElemType(ty) != "" {
 		v = v.ArrayStorage()

@@ -27,6 +27,34 @@ func Fill(dst: &mut List<str>, s: str) { dst.Put(s) }
 		name, body string
 		escapes    bool
 	}{
+		{"owned_strings", `func F() -> [2]Entry<str> {
+    let rows: [2]Entry<str> = [Entry.{val:"lead"},Entry.{val:"pad"}]
+    return rows
+}`, false},
+		{"borrowed_strings", `func F(s:str) -> [2]Entry<str> {
+    let rows: [2]Entry<str> = [Entry.{val:"lead"},Entry.{val:s}]
+    return rows
+}`, false},
+		{"local_strings", `func F() -> [2]Entry<str> {
+    var buf:[4]u8
+    let rows: [2]Entry<str> = [Entry.{val:"lead"},Entry.{val:buf[..].as_str()}]
+    return rows
+}`, true},
+		{"local_array_slice", `func F() -> []Entry<str> {
+    let rows: [2]Entry<str> = [Entry.{val:"lead"},Entry.{val:"pad"}]
+    return rows[..]
+}`, true},
+		{"call_array_slice", `func Pair()->[2]i64 { return [1,2] }
+func F()->[]i64 {return Pair()[..]}`, true},
+		{"call_array_implicit", `func Pair()->[2]i64 { return [1,2] }
+func F()->[]i64 {return Pair()}`, true},
+		{"call_array_local", `func Pair()->[2]i64 { return [1,2] }
+func F()->i64 {let a=Pair()[..];return a[1]}`, false},
+		{"temporary_field", `struct Block {samples:[2]i64}
+func Load()->Block {return Block.{samples:[1,2]}}
+func F()->[]i64 {return Load().samples[..]}`, true},
+		{"borrowed_field", `struct Block {samples:[2]i64}
+func F(block:&Block)->[]i64 {return block.samples[..]}`, false},
 		{"caller_storage", `func F(mut slots: []mut str) {
     var v: List<str>
     v.Init(slots)

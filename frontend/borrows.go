@@ -341,6 +341,16 @@ func (v BorrowValue) ArrayElement() BorrowValue {
 	return v
 }
 
+// WithArrayStorage gives a temporary array an address for the lifetime
+// of its scope. A field or row may already have an owning allocation.
+func (v BorrowValue) WithArrayStorage(level int) BorrowValue {
+	if len(v.places) == 0 {
+		owner := NewBorrowBinding("array temporary", level, BorrowValue{}, nil, false)
+		v.places = owner.places
+	}
+	return v
+}
+
 // ArrayStorage borrows the array itself. A stored string can outlive
 // the array containing its descriptor without extending the array's life.
 func (v BorrowValue) ArrayStorage() BorrowValue {
@@ -624,7 +634,6 @@ func (c *checker) recordBorrow(ctx *fnCheckCtx, e Expr, ty, expected ir.Type) {
 	case *CastExpr:
 		v = values[x.Value].As(c.borrowShape(ty))
 	case *ArrayLitExpr:
-		v.places = []loan{{root: &borrowRoot{name: "array literal", level: ctx.scope.level}}}
 		for _, el := range x.Elems {
 			v.Join(values[el])
 		}
@@ -658,6 +667,12 @@ func (c *checker) recordBorrow(ctx *fnCheckCtx, e Expr, ty, expected ir.Type) {
 		}
 	case *ParExpr:
 		v = values[x.Body.Tail]
+	}
+	if ty.Kind == ir.TypeArray {
+		switch e.(type) {
+		case *ArrayLitExpr, *CallExpr, *IfExpr, *MatchExpr, *FieldExpr, *IndexExpr, *TryExpr:
+			v = v.WithArrayStorage(ctx.scope.level)
+		}
 	}
 	if expected.Kind == ir.TypeSlice && ty.Kind == ir.TypeArray {
 		v = v.ArrayStorage().As(c.borrowShape(expected))
