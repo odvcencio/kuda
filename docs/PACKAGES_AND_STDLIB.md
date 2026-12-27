@@ -75,7 +75,7 @@ func main() -> i32 {
 
     var bytes: [32]u8
     var line = text.NewStringBuilder(bytes[..])
-    for i, note in notes.Items() {
+    for i, note in notes {
         if i > 0 && !line.Append(",") { return 4 }
         if !line.AppendI64(note as i64) { return 5 }
     }
@@ -95,6 +95,9 @@ func main() -> i32 {
   addition cannot fit. `Pop`, `Remove` and `SwapRemove` return `?T`.
   `Remove` preserves order. `SwapRemove` fills the gap with the last item.
   `Items()` and `MutItems()` borrow the occupied part of the buffer.
+  A loop over a list calls `Items()` once and visits the occupied elements
+  in order. The index starts at zero. Use `MutItems()` explicitly for a
+  writable slice.
 - `StringBuilder` appends strings, bytes, code points and numbers.
   `AppendF64(value, precision)` uses fixed decimal places and rounds ties
   to even. An append that fails leaves both the length and bytes unchanged.
@@ -198,6 +201,27 @@ adjacent joints or a blended target at the shoulder leave the pose
 unchanged and return `false`. Use `gfx3d.Quat64FromTo(from, to, weight)` for
 a single joint. Its weight selects a fraction of the angle between the
 two directions.
+
+Use `gfx3d.SolveTwoBoneOutsideCapsule` to keep the end joint clear of a
+moving obstacle. Build the capsule from the current world positions on the
+other body. Include room for the hand in the radius.
+
+```go
+wall := gfx3d.Capsule{Start: chest, End: neck, Radius: .22}
+first, second, ok := gfx3d.SolveTwoBoneOutsideCapsule(shoulder, elbow, wrist, goal, wall)
+```
+
+Apply both rotations in the same order as above. Clearance acts on the
+blended, reach-limited wrist position. It can slide along the reach sphere
+or change the bend to clear the obstacle. The elbow and links have no
+collision constraints. At the centerline the pole or animated bend chooses
+the side of the correction. Coincident capsule endpoints define a sphere.
+
+Zero radius gives the ordinary solve. At zero weight only a penetrating
+wrist moves, so a released hand can clear a moving surface without pulling
+toward the old target. A clear wrist at zero weight, negative weight or
+radius, nonfinite inputs, or an obstacle enclosing every reachable point
+returns two identities and `false`.
 
 Use `gfx3d.Quat64FromToLimited(from, to, maxAngle, weight)` to bound a
 joint's turn from its animated direction. Both directions must use the same

@@ -253,8 +253,10 @@ func (cg *codegen) collectReachable() {
 				scanExpr(s.Index)
 				scanExpr(s.Val)
 			case *ir.MemStore:
-				cg.feat.memOps = true
-				cg.feat.binary = true
+				if !scalarStore(s) {
+					cg.feat.memOps = true
+					cg.feat.binary = true
+				}
 				scanExpr(s.Addr)
 				scanExpr(s.Val)
 			case *ir.MemCopy:
@@ -1769,7 +1771,12 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 		if err != nil {
 			return err
 		}
-		fe.emitMemStore(s.Kind, addr, s.Offset, v, depth)
+		if scalarStore(s) {
+			fe.indent(depth)
+			fmt.Fprintf(fe.b, "*(%s) = %s\n", addr, fe.coerce(*s.Addr.Type().Elem, s.Val, v))
+		} else {
+			fe.emitMemStore(s.Kind, addr, s.Offset, v, depth)
+		}
 	case *ir.MemCopy:
 		dst, err := fe.emitExpr(s.Dst, depth)
 		if err != nil {
@@ -2132,6 +2139,11 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 	return nil
 }
 
+func scalarStore(s *ir.MemStore) bool {
+	t := s.Addr.Type()
+	return s.Offset == 0 && (t.Kind == ir.TypeRef || t.Kind == ir.TypePtr) && t.Elem != nil && (t.Elem.IsNumeric() || t.Elem.Kind == ir.TypeBool)
+}
+
 func (fe *fnEmit) emitMemStore(kind ir.TypeKind, addr string, off uint32, val string, depth int) {
 	fe.indent(depth)
 	switch kind {
@@ -2196,7 +2208,7 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 		}
 		return fe.cg.integerLiteral(x.Ty, x.Val), nil
 	case *ir.ConstFloat:
-		return goliteral.Float(x.Val, x.Ty.Kind), nil
+		return goliteral.FloatExpr(x.Val, x.Ty.EffectiveKind()), nil
 	case *ir.ConstBool:
 		if x.Val {
 			return "true", nil
@@ -2228,7 +2240,7 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 			if x.Operand.Type().Kind == ir.TypeArena {
 				return opd, nil
 			}
-			if goview.Addressable(x.Operand) {
+			if ir.Addressable(x.Operand) {
 				return "&(" + opd + ")", nil
 			}
 			tmp := fe.cg.nextTmp()

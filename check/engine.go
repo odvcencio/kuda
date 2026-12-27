@@ -1684,7 +1684,12 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 	}
 
 	var checkStmts func([]*StmtHIR)
-	var eval func(e *ExprHIR, expected string) string
+	// Implicit Items calls already have a checked receiver. Reuse its
+	// type and borrow state without evaluating a second time.
+	var evalWithReceiver func(e *ExprHIR, expected, receiver string) string
+	eval := func(e *ExprHIR, expected string) string {
+		return evalWithReceiver(e, expected, "")
+	}
 	checkInnerValue := func(stmts []*StmtHIR, tail *ExprHIR, expected string) string {
 		defer borrows.enter()()
 		savedScope := make(map[string]string, len(scope))
@@ -1783,7 +1788,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 		emit("KD2302", e.Line, e.Col, fmt.Sprintf("unknown variant %s.%s", ed.Name, e.Name), "")
 		return result
 	}
-	eval = func(e *ExprHIR, expected string) (ty string) {
+	evalWithReceiver = func(e *ExprHIR, expected, receiver string) (ty string) {
 		if e == nil {
 			return "void"
 		}
@@ -2100,7 +2105,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 			callScope := e.Scope
 			if e.Op == "." {
 				isScoped := false
-				if chain, ok := exprDotChain(e.Left); ok {
+				if chain, ok := exprDotChain(e.Left); ok && receiver == "" {
 					if _, inLocal := scope[firstDotSegment(chain)]; !inLocal {
 						if ed, ok2 := resolveTypeDecl(fi, chain, resolveScope); ok2 && ed.Kind == KindEnum {
 							callScope, isScoped = chain, true
@@ -2116,7 +2121,11 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 					}
 				}
 				if !isScoped {
-					rawRecvTy := expandTypeAlias(fi, eval(e.Left, ""), resolveScope)
+					rawRecvTy := receiver
+					if rawRecvTy == "" {
+						rawRecvTy = eval(e.Left, "")
+					}
+					rawRecvTy = expandTypeAlias(fi, rawRecvTy, resolveScope)
 					recvTy := unwrapRefPtr(rawRecvTy)
 					if strings.HasPrefix(recvTy, "[") && (e.Name == "split_at_mut_left" || e.Name == "split_at_mut_right") {
 						if len(e.Args) != 1 {
@@ -2766,8 +2775,17 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 					continue
 				}
 				itTy := ""
+				iter := s.Expr
 				if s.Target == nil {
-					iterTy := unwrapRefPtr(eval(s.Expr, ""))
+					raw := expandTypeAlias(fi, eval(iter, ""), resolveScope)
+					iterTy := unwrapRefPtr(raw)
+					if call := iterationCall(iter, iterTy, fi, resolveScope); call != nil {
+						iter = call
+						view := expandTypeAlias(fi, evalWithReceiver(call, "", raw), resolveScope)
+						if strings.HasPrefix(view, "[]") && !strings.HasPrefix(view, "[]mut ") {
+							iterTy = view
+						}
+					}
 					switch {
 					case strings.HasPrefix(iterTy, "[]mut "):
 						itTy = strings.TrimSpace(strings.TrimPrefix(iterTy, "[]mut "))
@@ -2816,7 +2834,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 				leave := borrows.enter()
 				var item frontend.BorrowValue
 				if s.Target == nil {
-					item = borrows.values[s.Expr].Element(strings.HasPrefix(borrows.types[s.Expr], "[]"))
+					item = borrows.values[iter].Element(strings.HasPrefix(borrows.types[iter], "[]"))
 				}
 				borrows.bindings[s.Name] = frontend.NewBorrowBinding(s.Name, borrows.level, item, borrows.shape(itTy), false)
 				if s.IndexName != "" {

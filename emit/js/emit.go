@@ -5,6 +5,7 @@ package js
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -546,13 +547,25 @@ func (c *emitCtx) emitStmtsInner(sb *strings.Builder, fn *ir.Func, locals map[in
 	for _, st := range stmts {
 		switch s := st.(type) {
 		case *ir.LocalSet:
-			fmt.Fprintf(sb, "%s%s = %s;\n", indent, locals[s.LocalID], c.emitValue(fn, locals, s.Val))
+			dst := locals[s.LocalID]
+			fmt.Fprintf(sb, "%s%s = %s;\n", indent, dst, c.assignValue(fn.LocalByID(s.LocalID).Type, dst, c.emitValue(fn, locals, s.Val)))
 		case *ir.GlobalSet:
-			fmt.Fprintf(sb, "%s%s = %s;\n", indent, c.globalNames[s.GlobalID], c.emitValue(fn, locals, s.Val))
+			dst := c.globalNames[s.GlobalID]
+			fmt.Fprintf(sb, "%s%s = %s;\n", indent, dst, c.assignValue(s.Val.Type(), dst, c.emitValue(fn, locals, s.Val)))
 		case *ir.FieldSet:
-			fmt.Fprintf(sb, "%s%s.%s = %s;\n", indent, c.emitExpr(fn, locals, s.Base), s.Field, c.emitValue(fn, locals, s.Val))
+			base, val := c.emitExpr(fn, locals, s.Base), c.emitValue(fn, locals, s.Val)
+			if moved := c.assignValue(s.Val.Type(), "$a."+s.Field, "$x"); moved != "$x" {
+				fmt.Fprintf(sb, "%s(($a,$x)=>{$a.%s=%s})(%s,%s);\n", indent, s.Field, moved, base, val)
+			} else {
+				fmt.Fprintf(sb, "%s%s.%s = %s;\n", indent, base, s.Field, val)
+			}
 		case *ir.IndexSet:
 			val := arrayStoreValue(s.Base.Type().Elem, s.Val)
+			if moved := c.assignValue(val.Type(), "$read($a,$i)", "$x"); moved != "$x" {
+				c.views.slices = true
+				fmt.Fprintf(sb, "%s(($a,$i,$x)=>$write($a,$i,%s))(%s,%s,%s);\n", indent, moved, c.emitExpr(fn, locals, s.Base), c.emitExpr(fn, locals, s.Index), c.emitValue(fn, locals, val))
+				continue
+			}
 			if kind := s.Base.Type().Kind; kind == ir.TypeSlice || kind == ir.TypeArray && !s.CheckElided {
 				c.views.slices = true
 				fmt.Fprintf(sb, "%s$write(%s,%s,%s);\n", indent, c.emitExpr(fn, locals, s.Base), c.emitExpr(fn, locals, s.Index), c.emitValue(fn, locals, val))
@@ -560,6 +573,11 @@ func (c *emitCtx) emitStmtsInner(sb *strings.Builder, fn *ir.Func, locals map[in
 				fmt.Fprintf(sb, "%s%s[%s] = %s;\n", indent, c.emitExpr(fn, locals, s.Base), c.emitExpr(fn, locals, s.Index), c.emitValue(fn, locals, val))
 			}
 		case *ir.MemStore:
+			if s.Offset == 0 && scalarRef(s.Addr.Type()) {
+				val := arrayStoreValue(s.Addr.Type().Elem, s.Val)
+				fmt.Fprintf(sb, "%s(%s).v = %s;\n", indent, c.emitExpr(fn, locals, s.Addr), c.emitExpr(fn, locals, val))
+				continue
+			}
 			addr := c.addrExpr(fn, locals, s.Addr, s.Offset)
 			val := c.emitExpr(fn, locals, s.Val)
 			fmt.Fprintf(sb, "%s%s;\n", indent, emitDataViewStore(s.Kind, addr, val))
@@ -731,10 +749,7 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		}
 		return fmt.Sprintf("%d", uint32(v.Val))
 	case *ir.ConstFloat:
-		if v.Ty.Kind == ir.TypeF32 {
-			return fmt.Sprintf("Math.fround(%g)", v.Val)
-		}
-		return strconv.FormatFloat(v.Val, 'g', -1, 64)
+		return floatLiteral(v.Val, v.Ty.EffectiveKind())
 	case *ir.ConstBool:
 		if v.Val {
 			return "true"
@@ -769,7 +784,13 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		}
 		return fmt.Sprintf("_g%d", v.GlobalID)
 	case *ir.Unary:
+		if (v.Op == "&" || v.Op == "&mut") && scalarRef(v.Ty) {
+			return c.borrowScalar(fn, locals, v.Operand, v.Op == "&mut")
+		}
 		inner := c.emitExpr(fn, locals, v.Operand)
+		if v.Op == "*" && scalarRef(v.Operand.Type()) {
+			return "(" + inner + ").v"
+		}
 		if v.Op == "&" || v.Op == "&mut" || v.Op == "*" {
 			return inner
 		}
@@ -1288,6 +1309,26 @@ func emitDataViewStore(k ir.TypeKind, addr, val string) string {
 	}
 }
 
+// Go's %g formats infinities as +Inf and -Inf, which are identifiers in JS.
+// Reconstruct NaNs from their bits so the sign and payload survive a bitcast.
+func floatLiteral(v float64, k ir.TypeKind) string {
+	switch {
+	case math.IsInf(v, 1):
+		return "(1/0)"
+	case math.IsInf(v, -1):
+		return "(-1/0)"
+	case math.IsNaN(v):
+		if k == ir.TypeF32 {
+			return fmt.Sprintf("((d)=>{d.setUint32(0,%d);return d.getFloat32(0)})(new DataView(new ArrayBuffer(4)))", math.Float32bits(float32(v)))
+		}
+		return fmt.Sprintf("((d)=>{d.setBigUint64(0,%dn);return d.getFloat64(0)})(new DataView(new ArrayBuffer(8)))", math.Float64bits(v))
+	case k == ir.TypeF32:
+		return fmt.Sprintf("Math.fround(%g)", v)
+	default:
+		return strconv.FormatFloat(v, 'g', -1, 64)
+	}
+}
+
 func (c *emitCtx) formatGlobalInit(g *ir.Global) string {
 	if g.Type.Kind == ir.TypeArray || g.Type.Kind == ir.TypeOptional || g.Type.Kind == ir.TypeStruct {
 		return c.zeroValueJS(g.Type)
@@ -1306,10 +1347,8 @@ func (c *emitCtx) formatGlobalInit(g *ir.Global) string {
 		return "false"
 	case ir.TypeStr:
 		return jsString(g.InitStr)
-	case ir.TypeF32:
-		return fmt.Sprintf("Math.fround(%g)", g.InitF64)
-	case ir.TypeF64:
-		return strconv.FormatFloat(g.InitF64, 'g', -1, 64)
+	case ir.TypeF32, ir.TypeF64:
+		return floatLiteral(g.InitF64, g.Type.EffectiveKind())
 	case ir.TypeI64:
 		return fmt.Sprintf("%dn", int64(g.InitU64))
 	case ir.TypeU64:
@@ -1428,7 +1467,13 @@ func usesLinearMem(mod *ir.Module) bool {
 				return
 			}
 			switch s := st.(type) {
-			case *ir.MemStore, *ir.MemCopy, *ir.MemZero, *ir.ArenaBlock:
+			case *ir.MemStore:
+				if s.Offset != 0 || !scalarRef(s.Addr.Type()) {
+					found = true
+				}
+				walkE(s.Addr)
+				walkE(s.Val)
+			case *ir.MemCopy, *ir.MemZero, *ir.ArenaBlock:
 				found = true
 			case *ir.LocalSet:
 				walkE(s.Val)

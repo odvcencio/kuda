@@ -340,7 +340,7 @@ func lw_string(src: []u8, n: u32) -> u32 {
     return mir_expr_node(IR_EXPR_STR, lw_str_type(), base, pos - base)
 }
 
-func lw_number(src: []u8, n: u32) -> u32 {
+func lw_number(src: []u8, n: u32, want: u32) -> u32 {
     var i: u32 = lw_start[n]
     let en: u32 = i + cst_size[n]
     var base: u64 = 10u64
@@ -360,40 +360,55 @@ func lw_number(src: []u8, n: u32) -> u32 {
     }
     var t: u32 = IR_TY_I64
     if i < en { t = lw_named_type(src, i, en); }
+    else if mir_ty_float(want) {
+        var bits = math.f64_bits(v as f64)
+        if !ir_fp_wide(want) { bits = math.f32_bits(v as f32) as u64 }
+        return lw_float(want, bits as i64, IR_FLOAT_BITS)
+    }
     return mir_expr_int(t, ir_narrow(t, v as i64))
 }
 
-func lw_decimal(src: []u8, n: u32) -> u32 {
-    var i: u32 = lw_start[n]
-    let en: u32 = i + cst_size[n]
-    var v: i64 = 0i64
-    var frac: bool = false
-    var power: bool = false
-    var sign: i32 = 1i32
-    var shift: i32 = 0i32
-    var exp: i32 = 0i32
-    var t: u32 = IR_TY_F64
+func lw_decimal(src: []u8, n: u32, want: u32) -> u32 {
+    var i = lw_start[n]
+    let en = i + cst_size[n]
+    var ty = IR_TY_F64
+    if mir_ty_float(want) { ty = want }
+    var a: [128]u32
+    var used: u32 = 0u32
+    var digits = 0i32
+    var shift = 0i32
+    var expo = 0i32
+    var sign = 1i32
+    var frac = false
+    var power = false
+    var sticky = false
     while i < en {
-        let c: u8 = src[i as usize]
-        if c == 102u8 { t = lw_named_type(src, i, en); break; }
-        if c == 46u8 { frac = true; }
-        if c == 101u8 || c == 69u8 { power = true; }
-        if c == 45u8 { sign = -1i32; }
+        let c = src[i as usize]
+        if c == 102u8 { ty = lw_named_type(src, i, en); break }
+        if c == 46u8 { frac = true }
+        if c == 101u8 || c == 69u8 { power = true }
+        if c == 45u8 { sign = -1i32 }
         if c >= 48u8 && c <= 57u8 {
-            let digit: i64 = (c - 48u8) as i64
+            let digit = (c - 48u8) as u32
             if power {
-                if exp < 1000i32 { exp = exp * 10i32 + (digit as i32); }
-            }
-            if !power {
-                if v < 100000000000000000i64 { v = v * 10i64 + digit; }
-                else { shift = shift + 1i32; }
-                if frac { shift = shift - 1i32; }
+                if expo < 1000000i32 { expo = expo * 10i32 + (digit as i32) }
+            } else {
+                if frac { shift = shift - 1i32 }
+                if digits < 800i32 {
+                    used = ir_scale(a, used, 10u32, digit)
+                    if used != 0u32 { digits = digits + 1i32 }
+                } else {
+                    if digit != 0u32 { sticky = true }
+                    shift = shift + 1i32
+                }
             }
         }
         i = i + 1u32
     }
-    if v == 0i64 { return lw_float(t, 0i64, 0i32); }
-    return lw_float(t, v, shift + sign * exp)
+    let wide = ir_fp_wide(ty)
+    let bits = ir_decimal_bits(a, used, shift + sign * expo, digits, sticky, wide)
+    if bits == 0u64 { return lw_float(ty, 0i64, 0i32) }
+    return lw_float(ty, bits as i64, IR_FLOAT_BITS)
 }
 
 func lw_float(t: u32, v: i64, exp: i32) -> u32 {
@@ -463,7 +478,7 @@ func lw_type(src: []u8, n: u32, depth: u32) -> u32 {
         if (cst_sym[n] as u32) == lw_s_slice_type { return lw_sequence(IR_TY_SLICE, elem, 0u32); }
         let size: u32 = lw_next[lw_first[n]]
         var len: i64 = 0i64
-        if (cst_sym[size] as u32) == lw_s_int_literal { len = mir_expr_ival(lw_number(src, size)); }
+        if (cst_sym[size] as u32) == lw_s_int_literal { len = mir_expr_ival(lw_number(src, size, IR_NONE)); }
         else {
             let h: u64 = lw_hash(src, size)
             var i: u32 = 0u32
@@ -891,8 +906,8 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
     let z: u32 = lw_last[n]
     let d: u32 = depth + 1u32
     if sym == lw_s_string_literal { return lw_string(src, n); }
-    if sym == lw_s_int_literal { return lw_number(src, n); }
-    if sym == lw_s_float_literal { return lw_decimal(src, n); }
+    if sym == lw_s_int_literal { return lw_number(src, n, want); }
+    if sym == lw_s_float_literal { return lw_decimal(src, n, want); }
     if sym == lw_s_null_literal {
         if mir_ty_aggregate(want) { return mir_expr_node(IR_EXPR_ZERO, want, IR_NONE, 0u32); }
         return mir_expr_int(IR_TY_I64, 0i64)
@@ -924,7 +939,11 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
         if lw_eq(src, a, "!") { return mir_expr_unop(IR_TY_BOOL, IR_UOP_NOT, ex); }
         if lw_eq(src, a, "~") { return mir_expr_unop(mir_ex_ty(ex), IR_UOP_BITNOT, ex); }
         if mir_expr_kind(ex) == IR_EXPR_FLOAT {
-            if ir_ex_ival[ex] == 0i64 {
+            if (ir_ex_op[ex] as i32) == IR_FLOAT_BITS {
+                var sign = 2147483648u64
+                if ir_fp_wide(mir_ex_ty(ex)) { sign = sign << 32u64 }
+                ir_ex_ival[ex] = ((ir_ex_ival[ex] as u64) ^ sign) as i64
+            } else if ir_ex_ival[ex] == 0i64 {
                 if (ir_ex_op[ex] as i32) == IR_NEG_ZERO_EXP { ir_ex_op[ex] = 0u32; }
                 else { ir_ex_op[ex] = IR_NEG_ZERO_EXP as u32; }
             } else { ir_ex_ival[ex] = 0i64 - ir_ex_ival[ex]; }
@@ -934,9 +953,13 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
     }
     if sym == lw_s_binary_expr {
         let op: u32 = lw_bin_op(src, lw_start[b], lw_start[b] + cst_size[b])
-        var left: u32 = lw_expr(src, a, IR_NONE, d)
+        var hint = IR_NONE
+        if op < IR_OP_EQ && mir_ty_float(want) { hint = want }
+        var left: u32 = lw_expr(src, a, hint, d)
+        var right_hint = IR_NONE
+        if mir_ty_float(mir_ex_ty(left)) { right_hint = mir_ex_ty(left) }
         lw_push()
-        var right: u32 = lw_expr(src, z, IR_NONE, d)
+        var right: u32 = lw_expr(src, z, right_hint, d)
         let prep: u32 = lw_pop()
         let logic: bool = op == IR_OP_LAND || op == IR_OP_LOR
         if prep != IR_NONE {
@@ -953,7 +976,7 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
         }
         var t: u32 = mir_ex_ty(left)
         if mir_expr_kind(left) == IR_EXPR_INT && mir_expr_kind(right) != IR_EXPR_INT { t = mir_ex_ty(right); }
-        if mir_ty_float(mir_ex_ty(right)) { t = mir_ex_ty(right); }
+        if mir_ty_float(mir_ex_ty(right)) && t != IR_TY_F64 { t = mir_ex_ty(right); }
         if logic { t = IR_TY_BOOL; }
         left = lw_cast(left, t)
         right = lw_cast(right, t)
@@ -1396,7 +1419,7 @@ func lw_register_type(src: []u8, di: u32) {
 
 func lw_eval(src: []u8, n: u32, t: u32) -> u32 {
     let ex: u32 = lw_expr(src, n, t, 0u32)
-    let v: u32 = ir_opt_expr(ex, 0u32)
+    let v: u32 = ir_opt_expr(lw_cast(ex, t), 0u32)
     let k: u32 = mir_expr_kind(v)
     if k != IR_EXPR_INT && k != IR_EXPR_BOOL && k != IR_EXPR_FLOAT { return lw_bad(); }
     return v

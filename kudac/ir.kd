@@ -799,6 +799,258 @@ func ir_fold_binop(op: u32, a: i64, b: i64, dst: u32) -> bool {
     return false
 }
 
+// Exact decimal conversion. Keep enough significant digits to include
+// every binary64 halfway point. Even 2^-1075 times a 54-bit integer
+// needs fewer than 800 significant decimal digits. Later nonzero digits
+// therefore matter only on an exact tie. A 4096-bit buffer covers both
+// sides of the ratio, including the shift for a subnormal result.
+func ir_scale(a: []mut u32, n: u32, factor: u32, digit: u32) -> u32 {
+    var carry = digit as u64
+    var i: u32 = 0
+    while i < n {
+        let v = (a[i] as u64) * (factor as u64) + carry
+        a[i] = v as u32
+        carry = v >> 32u64
+        i = i + 1u32
+    }
+    if carry == 0u64 { return n }
+    a[n] = carry as u32
+    return n + 1u32
+}
+
+func ir_pow10(a: []mut u32, n: u32, digits: i32) -> u32 {
+    var k = digits
+    var size = n
+    while k >= 9i32 {
+        size = ir_scale(a, size, 1000000000u32, 0u32)
+        k = k - 9i32
+    }
+    var m: u32 = 1
+    while k > 0i32 { m = m * 10u32; k = k - 1i32 }
+    return ir_scale(a, size, m, 0u32)
+}
+
+func ir_decimal_shift(a: []mut u32, n: u32, bits: i32) -> u32 {
+    var k = bits
+    var size = n
+    while k >= 31i32 {
+        size = ir_scale(a, size, 2147483648u32, 0u32)
+        k = k - 31i32
+    }
+    return ir_scale(a, size, 1u32 << (k as u32), 0u32)
+}
+
+func ir_decimal_width(a: []u32, n: u32) -> i32 {
+    var top = a[n - 1u32]
+    var width = (n as i32) * 32i32 - 32i32
+    while top != 0u32 { width = width + 1i32; top = top >> 1u32 }
+    return width
+}
+
+func ir_decimal_cmp(a: []u32, n: u32, b: []u32, m: u32) -> i32 {
+    if n != m { return (n as i32) - (m as i32) }
+    var i = n
+    while i > 0u32 {
+        i = i - 1u32
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    return 0i32
+}
+
+func ir_decimal_sub(a: []mut u32, n: u32, b: []u32, m: u32) -> u32 {
+    var borrow: u64 = 0u64
+    var i: u32 = 0
+    while i < n {
+        var v = (a[i] as u64) - borrow
+        if i < m { v = v - (b[i] as u64) }
+        a[i] = v as u32
+        borrow = v >> 63u64
+        i = i + 1u32
+    }
+    var k = n
+    while k > 0u32 && a[k - 1u32] == 0u32 { k = k - 1u32 }
+    return k
+}
+
+func ir_decimal_bits(a: []mut u32, used: u32, power: i32, digits: i32, sticky: bool, wide: bool) -> u64 {
+    if used == 0u32 || power + digits < -323i32 { return 0u64 }
+    var bits: u64 = 23
+    var bias: i32 = 127
+    if wide { bits = 52u64; bias = 1023i32 }
+    let inf = ((bias * 2i32 + 1i32) as u64) << bits
+    if power + digits > 309i32 { return inf }
+    var b: [128]u32
+    b[0] = 1u32
+    var n = used
+    var m: u32 = 1
+    if power > 0i32 { n = ir_pow10(a, n, power) }
+    if power < 0i32 { m = ir_pow10(b, m, -power) }
+    var e = ir_decimal_width(a, n) - ir_decimal_width(b, m)
+    if e > 0i32 { m = ir_decimal_shift(b, m, e) }
+    if e < 0i32 { n = ir_decimal_shift(a, n, -e) }
+    if ir_decimal_cmp(a, n, b, m) < 0i32 {
+        e = e - 1i32
+        n = ir_scale(a, n, 2u32, 0u32)
+    }
+    if e > bias { return inf }
+    if e < -bias - (bits as i32) { return 0u64 }
+    if e < 1i32 - bias {
+        // Move the implied leading bit into the fraction.
+        m = ir_decimal_shift(b, m, 1i32 - bias - e)
+        e = 1i32 - bias
+    }
+    var mantissa: u64 = 0u64
+    var i: u64 = 0u64
+    while i <= bits {
+        mantissa = mantissa << 1u64
+        if ir_decimal_cmp(a, n, b, m) >= 0i32 {
+            n = ir_decimal_sub(a, n, b, m)
+            mantissa = mantissa | 1u64
+        }
+        n = ir_scale(a, n, 2u32, 0u32)
+        i = i + 1u64
+    }
+    let halfway = ir_decimal_cmp(a, n, b, m)
+    if halfway > 0i32 || (halfway == 0i32 && (sticky || (mantissa & 1u64) != 0u64)) {
+        mantissa = mantissa + 1u64
+    }
+    return (((e + bias - 1i32) as u64) << bits) + mantissa
+}
+
+// Folded expressions and source decimals share an exact binary value.
+// Distinguish it from a compact coefficient and decimal exponent.
+const IR_FLOAT_BITS: i32 = -2147483646i32
+
+func ir_fp_wide(t:u32) -> bool { return mir_ty_repr(t) == IR_TY_F64 }
+
+func ir_fp_bits(t: u32, v: i64, exp: i32) -> u64 {
+    if exp == IR_FLOAT_BITS { return v as u64 }
+    let wide = ir_fp_wide(t)
+    var sign: u64 = 0u64
+    if v < 0i64 || (v == 0i64 && exp == IR_NEG_ZERO_EXP) {
+        sign = 2147483648u64
+        if wide { sign = sign << 32u64 }
+    }
+    if v == 0i64 { return sign }
+    var x = v as u64
+    if v < 0i64 { x = 0u64 - x }
+    var a: [128]u32
+    a[0] = x as u32
+    a[1] = (x >> 32u64) as u32
+    var n: u32 = 1u32
+    if a[1] != 0u32 { n = 2u32 }
+    var digits: i32 = 0i32
+    while x > 0u64 { digits = digits + 1i32; x = x / 10u64 }
+    return sign | ir_decimal_bits(a, n, exp, digits, false, wide)
+}
+
+func ir_fp_value(i: u32) -> f64 {
+    let t = ir_ex_ty[i]
+    let bits = ir_fp_bits(t, ir_ex_ival[i], ir_ex_op[i] as i32)
+    if ir_fp_wide(t) { return math.f64_from_bits(bits) }
+    return math.f32_from_bits(bits as u32) as f64
+}
+
+func ir_fp_finite(bits: u64, wide: bool) -> bool {
+    var mask = 2139095040u64
+    if wide { mask = 9218868437227405312u64 }
+    return (bits & mask) != mask
+}
+
+func ir_fp_fold(i: u32, value: f64) {
+    let wide = ir_fp_wide(ir_ex_ty[i])
+    var bits = math.f64_bits(value)
+    if !wide { bits = math.f32_bits(value as f32) as u64 }
+    if !ir_fp_finite(bits, wide) { return }
+    ir_ex_kind[i] = IR_EXPR_FLOAT
+    ir_ex_op[i] = IR_FLOAT_BITS as u32
+    ir_ex_ival[i] = bits as i64
+    ir_ex_lhs[i] = IR_NONE
+    ir_ex_rhs[i] = IR_NONE
+    g_ir_opt_folded = g_ir_opt_folded + 1u32
+}
+
+func ir_fp_cast(i: u32, arg: u32) {
+    if mir_expr_kind(arg) == IR_EXPR_FLOAT {
+        ir_fp_fold(i, ir_fp_value(arg))
+    } else if mir_expr_kind(arg) == IR_EXPR_INT {
+        let v = ir_ex_ival[arg]
+        if mir_ty_signed(ir_ex_ty[arg]) {
+            if ir_fp_wide(ir_ex_ty[i]) { ir_fp_fold(i, v as f64) }
+            else { ir_fp_fold(i, (v as f32) as f64) }
+        } else {
+            if ir_fp_wide(ir_ex_ty[i]) { ir_fp_fold(i, (v as u64) as f64) }
+            else { ir_fp_fold(i, ((v as u64) as f32) as f64) }
+        }
+    }
+}
+
+func ir_fp_binary(i: u32, op: u32, l: u32, r: u32) {
+    let x = ir_fp_value(l)
+    let y = ir_fp_value(r)
+    if op == IR_OP_ADD { ir_fp_fold(i, x + y) }
+    if op == IR_OP_SUB { ir_fp_fold(i, x - y) }
+    if op == IR_OP_MUL { ir_fp_fold(i, x * y) }
+    if op == IR_OP_DIV && y != 0.0 { ir_fp_fold(i, x / y) }
+    if op < IR_OP_EQ || op > IR_OP_GE { return }
+    var yes: bool = false
+    if op == IR_OP_EQ { yes = x == y }
+    if op == IR_OP_NE { yes = x != y }
+    if op == IR_OP_LT { yes = x < y }
+    if op == IR_OP_LE { yes = x <= y }
+    if op == IR_OP_GT { yes = x > y }
+    if op == IR_OP_GE { yes = x >= y }
+    ir_ex_kind[i] = IR_EXPR_BOOL
+    ir_ex_op[i] = 0u32
+    ir_ex_ival[i] = yes as i64
+    ir_ex_lhs[i] = IR_NONE
+    ir_ex_rhs[i] = IR_NONE
+    g_ir_opt_folded = g_ir_opt_folded + 1u32
+}
+
+// C23 and Go both accept an integer hexadecimal significand followed
+// by a signed binary exponent. This avoids decimal round trips.
+func ir_fp_hex(dst: []mut u8, t: u32, v: i64) -> u32 {
+    var bits = 23u64
+    var bias = 127i32
+    var top = 31u64
+    if ir_fp_wide(t) { bits = 52u64; bias = 1023i32; top = 63u64 }
+    let word = v as u64
+    var out = 0u32
+    if (word >> top) != 0u64 { dst[out] = 45u8; out = out + 1u32 }
+    let one = 1u64 << bits
+    var m = word & (one - 1u64)
+    var e = ((word >> bits) & ((bias * 2i32 + 1i32) as u64)) as i32
+    if e == 0i32 { e = 1i32 } else { m = m | one }
+    dst[out] = 48u8
+    dst[out + 1u32] = 120u8
+    out = out + 2u32
+    var shift = (bits / 4u64) * 4u64
+    while true {
+        var ch = ((m >> shift) & 15u64) as u8
+        if ch < 10u8 { ch = ch + 48u8 } else { ch = ch + 87u8 }
+        dst[out] = ch
+        out = out + 1u32
+        if shift == 0u64 { break }
+        shift = shift - 4u64
+    }
+    dst[out] = 112u8
+    out = out + 1u32
+    var power = e - bias - (bits as i32)
+    if power < 0i32 { dst[out] = 45u8; out = out + 1u32; power = -power }
+    var digit = 1000i32
+    while digit > power && digit > 1i32 { digit = digit / 10i32 }
+    while digit > 0i32 {
+        dst[out] = ((power / digit) as u8) + 48u8
+        out = out + 1u32
+        power = power % digit
+        digit = digit / 10i32
+    }
+    return out
+}
+
+
 func ir_opt_expr(idx: u32, depth: u32) -> u32 {
     if idx == IR_NONE || idx >= g_ir_ex_count || depth >= 32u32 {
         return idx
@@ -806,6 +1058,10 @@ func ir_opt_expr(idx: u32, depth: u32) -> u32 {
     let kind: u32 = ir_ex_kind[idx]
     if kind == IR_EXPR_CAST || kind == IR_EXPR_FIELD || kind == IR_EXPR_LEN {
         let arg: u32 = ir_opt_expr(ir_ex_lhs[idx], depth + 1u32)
+        if kind == IR_EXPR_CAST && mir_ty_float(ir_ex_ty[idx]) {
+            ir_fp_cast(idx, arg)
+            return idx
+        }
         if kind == IR_EXPR_CAST && (mir_expr_kind(arg) == IR_EXPR_INT || mir_expr_kind(arg) == IR_EXPR_BOOL) && !mir_ty_float(ir_ex_ty[idx]) && !mir_ty_float(ir_ex_ty[arg]) {
             ir_ex_kind[idx] = IR_EXPR_INT
             if ir_ex_ty[idx] == IR_TY_BOOL { ir_ex_kind[idx] = IR_EXPR_BOOL; }
@@ -821,7 +1077,9 @@ func ir_opt_expr(idx: u32, depth: u32) -> u32 {
         if a < g_ir_ex_count {
             let ak: u32 = ir_ex_kind[a]
             let op: u32 = ir_ex_op[idx]
-            if op == IR_UOP_NEG && ak == IR_EXPR_INT {
+            if op == IR_UOP_NEG && ak == IR_EXPR_FLOAT {
+                ir_fp_fold(idx, -ir_fp_value(a))
+            } else if op == IR_UOP_NEG && ak == IR_EXPR_INT {
                 ir_ex_kind[idx] = IR_EXPR_INT
                 ir_ex_ival[idx] = ir_narrow(ir_ex_ty[idx], (0u64 - (ir_ex_ival[a] as u64)) as i64)
                 ir_ex_lhs[idx] = IR_NONE
@@ -874,6 +1132,10 @@ func ir_opt_expr(idx: u32, depth: u32) -> u32 {
     let lv: i64 = ir_ex_ival[l]
     let rv: i64 = ir_ex_ival[r]
 
+    if lk == IR_EXPR_FLOAT && rk == IR_EXPR_FLOAT {
+        ir_fp_binary(idx, op, l, r)
+        return idx
+    }
     // 1. Constant folding (both sides Int).
     if mir_ty_float(ir_ex_ty[l]) || mir_ty_float(ir_ex_ty[r]) { return idx; }
     if (lk == IR_EXPR_INT || lk == IR_EXPR_BOOL) && (rk == IR_EXPR_INT || rk == IR_EXPR_BOOL) {

@@ -1279,7 +1279,7 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 		return fmt.Sprintf("%s(0x%x)", goT, ex.Val)
 
 	case *ir.ConstFloat:
-		return goliteral.Float(ex.Val, ex.Ty.Kind)
+		return goliteral.FloatExpr(ex.Val, ex.Ty.EffectiveKind())
 
 	case *ir.ConstBool:
 		if ex.Val {

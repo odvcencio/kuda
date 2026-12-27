@@ -1,6 +1,7 @@
 package frontend
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/odvcencio/kuda/ir"
@@ -145,4 +146,99 @@ func receiverParams(owner []string, recv *TypeRef, explicit []string) []string {
 		args[i] = a.String()
 	}
 	return ReceiverParameters(owner, args, explicit)
+}
+
+// Iterate a borrowed view using the same method call, effect and lifetime
+// checks as an explicit receiver.Items(). Leave the source AST untouched.
+func (c *checker) iterationView(ctx *fnCheckCtx, s *ForStmt, recv ir.Type, depth int) *CallExpr {
+	base := recv
+	if (base.Kind == ir.TypeRef || base.Kind == ir.TypePtr) && base.Elem != nil {
+		base = *base.Elem
+	}
+	if base.Kind != ir.TypeStruct && base.Kind != ir.TypeEnum {
+		return nil
+	}
+	method := c.receiverMethod(base, "Items", s.Pos)
+	if method == nil || method.SelfTy.Kind != ir.TypeRef || method.SelfTy.Mutable ||
+		len(method.Sig.Params) != 1 || method.Sig.Ret.Kind != ir.TypeSlice || method.Sig.Ret.Mutable {
+		return nil
+	}
+	p := s.Iter.ExprPos()
+	field := &FieldExpr{Pos: p, Target: s.Iter, Field: "Items"}
+	call := &CallExpr{Pos: p, Callee: field}
+	ty, _ := c.checkReceiverCall(ctx, call, field, method, base, recv, depth)
+	c.cf.ExprTypes[call] = ty
+	c.cf.iterationViews[s] = call
+	if ctx.borrows != nil {
+		c.recordBorrow(ctx, call, ty, ir.TyInvalid)
+	}
+	return call
+}
+
+func (c *checker) checkReceiverCall(ctx *fnCheckCtx, ex *CallExpr, fe *FieldExpr, mi *MethodInfo, baseTy, recvTy ir.Type, recvDepth int) (ir.Type, int) {
+	if ctx != nil {
+		ctx.callees[mi.FnName] = true
+	}
+	wantArgs := len(mi.Sig.Params) - 1
+	if len(ex.Args) != wantArgs {
+		c.errf(ex.Pos, "KD2040", "", "method %s.%s expects %d argument(s), got %d", baseTy.Name, fe.Field, wantArgs, len(ex.Args))
+	}
+	selfMode := "as_is"
+	switch {
+	case mi.SelfTy.Kind == ir.TypeRef && mi.SelfTy.Mutable:
+		if recvTy.Kind == ir.TypeRef || recvTy.Kind == ir.TypePtr {
+			if !recvTy.Mutable {
+				c.errf(ex.Pos, "KD2015", "borrow the receiver mutably as &mut",
+					"cannot call &mut method %s.%s on immutable reference %s", baseTy.Name, fe.Field, recvTy)
+			}
+			selfMode = "as_is"
+		} else {
+			if root := rootIdent(fe.Target); root != "" && ctx != nil {
+				if b := ctx.scope.lookup(root); b != nil && !b.mutable {
+					c.errf(ex.Pos, "KD2015", "declare the receiver binding with `var`",
+						"cannot call &mut method %s.%s on immutable binding %q", baseTy.Name, fe.Field, root)
+				}
+			}
+			selfMode = "addr_mut"
+		}
+	case mi.SelfTy.Kind == ir.TypeRef && !mi.SelfTy.Mutable:
+		if recvTy.Kind == ir.TypeRef || recvTy.Kind == ir.TypePtr {
+			selfMode = "as_is"
+		} else {
+			selfMode = "addr"
+		}
+	default:
+		if recvTy.Kind == ir.TypeRef || recvTy.Kind == ir.TypePtr {
+			selfMode = "deref"
+		} else {
+			selfMode = "as_is"
+		}
+	}
+	c.cf.MethodCalls[ex] = MethodCallInfo{
+		Target:   mi.FnName,
+		SelfMode: selfMode,
+		SelfTy:   mi.SelfTy,
+	}
+	maxDepth := recvDepth
+	for i, a := range ex.Args {
+		var pty ir.Type
+		if i+1 < len(mi.Sig.Params) {
+			pty = mi.Sig.Params[i+1].Type
+		}
+		at, ad := c.checkExprWithDepth(a, ctx, pty)
+		if ad > maxDepth {
+			maxDepth = ad
+		}
+		if i+1 < len(mi.Sig.Params) {
+			c.checkAssignable(a.ExprPos(), pty, at, fmt.Sprintf("argument %d of %s.%s", i+1, baseTy.Name, fe.Field))
+		}
+		if pty.Kind == ir.TypeFid {
+			c.consumeIfLinearMove(ctx, a)
+		}
+	}
+	retDepth := 0
+	if len(c.borrowShape(mi.Sig.Ret)) != 0 {
+		retDepth = maxDepth
+	}
+	return mi.Sig.Ret, retDepth
 }

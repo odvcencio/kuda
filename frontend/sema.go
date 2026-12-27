@@ -64,6 +64,7 @@ type CheckedFile struct {
 	recvTemplates    map[*FnDecl]bool
 	FnMethodNames    map[*FnDecl]string
 	MethodCalls      map[*CallExpr]MethodCallInfo
+	iterationViews   map[*ForStmt]*CallExpr
 	Phase15OrigFile  *File
 	WireBitLayouts   map[string]*WireBitLayout
 	UnitEnv          *UnitEnv
@@ -210,6 +211,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 			recvTemplates:    make(map[*FnDecl]bool),
 			FnMethodNames:    make(map[*FnDecl]string),
 			MethodCalls:      make(map[*CallExpr]MethodCallInfo),
+			iterationViews:   make(map[*ForStmt]*CallExpr),
 			Phase15OrigFile:  dotOrigFile,
 			WireBitLayouts:   wireLayouts,
 			UnitEnv:          unitEnv,
@@ -1342,51 +1344,36 @@ func (c *checker) computeLayouts() {
 	}
 }
 
+func foldedConstant(cd *ConstDecl, ty ir.Type, cv constVal) *ir.ConstDef {
+	cv = cv.coerceFloat(ty)
+	def := &ir.ConstDef{
+		Name: cd.Name,
+		Pub:  cd.Pub,
+		Type: ty,
+		Pos:  cd.Pos,
+	}
+	switch cv.kind {
+	case constInt:
+		def.ValI64 = cv.i64
+		def.ValU64 = uint64(cv.i64)
+	case constFloat:
+		def.ValF64 = cv.f64
+	case constBool:
+		if cv.b {
+			def.ValI64 = 1
+			def.ValU64 = 1
+		}
+	case constStr:
+		def.ValStr = cv.s
+		def.ValBytes = []byte(cv.s)
+	}
+
+	return def
+}
+
 func (c *checker) checkConstsAndGlobals() {
 	consts := c.cf.File.Consts
-	evaluated := make([]bool, len(consts))
-	// Multi-pass constant folding so chained const declarations resolve cleanly.
-	for pass := 0; pass < len(consts); pass++ {
-		progressed := false
-		for i, cd := range consts {
-			if evaluated[i] {
-				continue
-			}
-			ty := c.resolveConstTypeRef(cd.TypeRef)
-			if cv, ok := c.evalConstExpr(cd.Value, 0); ok {
-				if cd.TypeRef == nil && cv.ty.Kind != ir.TypeInvalid {
-					ty = cv.ty
-				}
-				def := &ir.ConstDef{
-					Name: cd.Name,
-					Pub:  cd.Pub,
-					Type: ty,
-					Pos:  cd.Pos,
-				}
-				switch cv.kind {
-				case constInt:
-					def.ValI64 = cv.i64
-					def.ValU64 = uint64(cv.i64)
-				case constFloat:
-					def.ValF64 = cv.f64
-				case constBool:
-					if cv.b {
-						def.ValI64 = 1
-						def.ValU64 = 1
-					}
-				case constStr:
-					def.ValStr = cv.s
-					def.ValBytes = []byte(cv.s)
-				}
-				c.cf.Consts[cd.Name] = def
-				evaluated[i] = true
-				progressed = true
-			}
-		}
-		if !progressed {
-			break
-		}
-	}
+	evaluated := c.preEvalConsts()
 
 	for i, cd := range consts {
 		var ty ir.Type
@@ -1405,31 +1392,13 @@ func (c *checker) checkConstsAndGlobals() {
 		}
 		def, ok := c.cf.Consts[cd.Name]
 		if !ok || !evaluated[i] {
-			def = &ir.ConstDef{
-				Name: cd.Name,
-				Pub:  cd.Pub,
-				Type: ty,
-				Pos:  cd.Pos,
-			}
-			if cv, ok2 := c.evalConstExpr(cd.Value, 0); ok2 {
-				switch cv.kind {
-				case constInt:
-					def.ValI64 = cv.i64
-					def.ValU64 = uint64(cv.i64)
-				case constFloat:
-					def.ValF64 = cv.f64
-				case constBool:
-					if cv.b {
-						def.ValI64 = 1
-						def.ValU64 = 1
-					}
-				case constStr:
-					def.ValStr = cv.s
-					def.ValBytes = []byte(cv.s)
+			cv, ok2 := c.evalConstAs(cd.Value, ty, 0)
+			def = foldedConstant(cd, ty, cv)
+			if !ok2 {
+				if sl, lit := cd.Value.(*StringLitExpr); lit {
+					def.ValStr = sl.Val
+					def.ValBytes = []byte(sl.Val)
 				}
-			} else if sl, ok2 := cd.Value.(*StringLitExpr); ok2 {
-				def.ValStr = sl.Val
-				def.ValBytes = []byte(sl.Val)
 			}
 			c.cf.Consts[cd.Name] = def
 		}
@@ -1455,7 +1424,8 @@ func (c *checker) checkConstsAndGlobals() {
 		} else {
 			valTy := c.checkExpr(gd.Value, nil, ty)
 			c.checkAssignable(gd.Pos, ty, valTy, "var "+gd.Name)
-			if cv, ok := c.evalConstExpr(gd.Value, 0); ok {
+			if cv, ok := c.evalConstAs(gd.Value, ty, 0); ok {
+				cv = cv.coerceFloat(ty)
 				switch cv.kind {
 				case constInt:
 					g.InitU64 = uint64(cv.i64)
@@ -1947,6 +1917,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 			c.errf(s.Pos, "KD2001", "give the index and element different names", "duplicate loop binding %s", s.Item)
 			return
 		}
+		iter := s.Iter
 		var itemTy ir.Type = ir.TyUsize
 		if s.IsRange {
 			if isUntypedIntLit(s.Start) && !isUntypedIntLit(s.End) {
@@ -1971,7 +1942,11 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 				}
 			}
 		} else {
-			iterTy := c.checkExpr(s.Iter, ctx, ir.TyInvalid)
+			iterTy, depth := c.checkExprWithDepth(iter, ctx, ir.TyInvalid)
+			if view := c.iterationView(ctx, s, iterTy, depth); view != nil {
+				iter = view
+				iterTy = c.cf.ExprTypes[view]
+			}
 			if iterTy.Kind == ir.TypeStr {
 				itemTy = ir.TyU8
 			} else if (iterTy.Kind == ir.TypeSlice || iterTy.Kind == ir.TypeArray) && iterTy.Elem != nil {
@@ -1999,7 +1974,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		}
 		var item BorrowValue
 		if !s.IsRange {
-			item = ctx.borrows[s.Iter].Element(c.cf.ExprTypes[s.Iter].Kind == ir.TypeSlice)
+			item = ctx.borrows[iter].Element(c.cf.ExprTypes[iter].Kind == ir.TypeSlice)
 		}
 		b.borrow = NewBorrowBinding(s.Item, sc.level, item, c.borrowShape(itemTy), false)
 		sc.vars[s.Item] = b
@@ -2015,10 +1990,10 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 			ctx.parallel = NewParallelLoop(parent, sc.level, key)
 		}
 		if !s.IsRange {
-			it := c.cf.ExprTypes[s.Iter]
+			it := c.cf.ExprTypes[iter]
 			if it.Kind != ir.TypeInvalid && it.Kind != ir.TypeAny &&
 				it.Kind != ir.TypeSlice && it.Kind != ir.TypeArray && it.Kind != ir.TypeStr {
-				c.errf(s.Pos, "KD2004", "iterate over a slice `[]T`, array `[N]T`, `str`, or range `0..n`",
+				c.errf(s.Pos, "KD2004", "iterate over a slice, array, str, range, or a shared Items() method returning []T",
 					"cannot iterate over non-iterable type %s", it)
 			}
 		}
@@ -2867,71 +2842,7 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 		}
 		if (baseTy.Kind == ir.TypeStruct || baseTy.Kind == ir.TypeEnum) && baseTy.Name != "" {
 			if mi := c.receiverMethod(baseTy, fe.Field, ex.Pos); mi != nil {
-				if ctx != nil {
-					ctx.callees[mi.FnName] = true
-				}
-				wantArgs := len(mi.Sig.Params) - 1
-				if len(ex.Args) != wantArgs {
-					c.errf(ex.Pos, "KD2040", "", "method %s.%s expects %d argument(s), got %d", baseTy.Name, fe.Field, wantArgs, len(ex.Args))
-				}
-				selfMode := "as_is"
-				switch {
-				case mi.SelfTy.Kind == ir.TypeRef && mi.SelfTy.Mutable:
-					if recvTy.Kind == ir.TypeRef || recvTy.Kind == ir.TypePtr {
-						if !recvTy.Mutable {
-							c.errf(ex.Pos, "KD2015", "borrow the receiver mutably as &mut",
-								"cannot call &mut method %s.%s on immutable reference %s", baseTy.Name, fe.Field, recvTy)
-						}
-						selfMode = "as_is"
-					} else {
-						if root := rootIdent(fe.Target); root != "" && ctx != nil {
-							if b := ctx.scope.lookup(root); b != nil && !b.mutable {
-								c.errf(ex.Pos, "KD2015", "declare the receiver binding with `var`",
-									"cannot call &mut method %s.%s on immutable binding %q", baseTy.Name, fe.Field, root)
-							}
-						}
-						selfMode = "addr_mut"
-					}
-				case mi.SelfTy.Kind == ir.TypeRef && !mi.SelfTy.Mutable:
-					if recvTy.Kind == ir.TypeRef || recvTy.Kind == ir.TypePtr {
-						selfMode = "as_is"
-					} else {
-						selfMode = "addr"
-					}
-				default:
-					if recvTy.Kind == ir.TypeRef || recvTy.Kind == ir.TypePtr {
-						selfMode = "deref"
-					} else {
-						selfMode = "as_is"
-					}
-				}
-				c.cf.MethodCalls[ex] = MethodCallInfo{
-					Target:   mi.FnName,
-					SelfMode: selfMode,
-					SelfTy:   mi.SelfTy,
-				}
-				maxDepth := recvDepth
-				for i, a := range ex.Args {
-					var pty ir.Type
-					if i+1 < len(mi.Sig.Params) {
-						pty = mi.Sig.Params[i+1].Type
-					}
-					at, ad := c.checkExprWithDepth(a, ctx, pty)
-					if ad > maxDepth {
-						maxDepth = ad
-					}
-					if i+1 < len(mi.Sig.Params) {
-						c.checkAssignable(a.ExprPos(), pty, at, fmt.Sprintf("argument %d of %s.%s", i+1, baseTy.Name, fe.Field))
-					}
-					if pty.Kind == ir.TypeFid {
-						c.consumeIfLinearMove(ctx, a)
-					}
-				}
-				retDepth := 0
-				if len(c.borrowShape(mi.Sig.Ret)) != 0 {
-					retDepth = maxDepth
-				}
-				return mi.Sig.Ret, retDepth
+				return c.checkReceiverCall(ctx, ex, fe, mi, baseTy, recvTy, recvDepth)
 			}
 		}
 		for _, a := range ex.Args {
@@ -3547,9 +3458,10 @@ func (c *checker) fnSigName(fn *FnDecl) string {
 	return fn.Name
 }
 
-func (c *checker) preEvalConsts() {
+func (c *checker) preEvalConsts() []bool {
 	consts := c.cf.File.Consts
 	evaluated := make([]bool, len(consts))
+	// Multi-pass constant folding so chained const declarations resolve cleanly.
 	for pass := 0; pass < len(consts); pass++ {
 		progressed := false
 		for i, cd := range consts {
@@ -3557,29 +3469,12 @@ func (c *checker) preEvalConsts() {
 				continue
 			}
 			ty := c.resolveConstTypeRef(cd.TypeRef)
-			if cv, ok := c.evalConstExpr(cd.Value, 0); ok {
-				def := &ir.ConstDef{
-					Name: cd.Name,
-					Pub:  cd.Pub,
-					Type: ty,
-					Pos:  cd.Pos,
+			if cv, ok := c.evalConstAs(cd.Value, ty, 0); ok {
+				if cd.TypeRef == nil && cv.ty.Kind != ir.TypeInvalid {
+					ty = cv.ty
 				}
-				switch cv.kind {
-				case constInt:
-					def.ValI64 = cv.i64
-					def.ValU64 = uint64(cv.i64)
-				case constFloat:
-					def.ValF64 = cv.f64
-				case constBool:
-					if cv.b {
-						def.ValI64 = 1
-						def.ValU64 = 1
-					}
-				case constStr:
-					def.ValStr = cv.s
-					def.ValBytes = []byte(cv.s)
-				}
-				c.cf.Consts[cd.Name] = def
+				c.cf.Consts[cd.Name] = foldedConstant(cd, ty, cv)
+
 				evaluated[i] = true
 				progressed = true
 			}
@@ -3588,6 +3483,8 @@ func (c *checker) preEvalConsts() {
 			break
 		}
 	}
+
+	return evaluated
 }
 
 func (c *checker) evalConstInt(e Expr) (int64, bool) {

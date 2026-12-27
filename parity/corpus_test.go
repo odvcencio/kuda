@@ -39,6 +39,142 @@ func fullCompilerCorpus(t *testing.T) []program {
 		t.Fatal("missing std.text")
 	}
 	return []program{
+		{"typed_constants", "f64", `const Rate: f64 = 44100
+const Half: f64 = 1 / 2
+const Gain: f32 = 16777217.0`, `return Rate * Half + ((Gain - 16777216.0f32) as f64) + (x as f64)`, 0x40d5894000000000},
+		{"ratio", "i64", "", `let elapsed: Duration = 8ms * x
+    let budget: Bytes = 3KiB * 2
+    return 100 * (elapsed / 2ms) + (budget / 1KiB) as i64`, 1206},
+		{"refs_scalar", "i64", `func add(p:&mut i64,y:i64){*p=*p+y}
+func read(p:&i64)->i64{return *p}`, `
+    var n:i64=x
+    add(&mut n,3)
+    let m=read(&n)
+    n=n+2
+    add(&mut n,5)
+    return m*10+n`, 73},
+		{"refs_field", "i64", `struct Voice { f:i64, a:[2]i64 }
+func add(p:&mut i64,y:i64){*p=*p+y}`, `
+    var v:Voice
+    v.f=x
+    v.a[1]=5
+    add(&mut v.f,7)
+    add(&mut v.a[1],2)
+    return v.f*10+v.a[1]`, 107},
+		{"refs_global", "i64", `var volume:i64=5
+func add(p:&mut i64,y:i64){*p=*p+y}
+func read(p:&i64)->i64{return *p}`, `
+    add(&mut volume,x)
+    let n=read(&volume)
+    volume=volume+1
+    return n*10+volume`, 89},
+		{"refs_slice", "i64", `func inc(p:&mut i64){*p=*p+1}
+func mul(view:[]mut i64,x:usize) {inc(&mut view[x])}`, `
+    var output:[5]i64
+    output[2]=x
+    mul(output[1..],1)
+    return output[2]`, 4},
+		{"refs_index_once", "i64", `var calls:i64
+func add(p:&mut i64,y:i64) {*p=*p+y}
+func where()->usize {calls=calls+1;return 1}`, `
+    var data:[2]i64
+    add(&mut data[where()],x)
+    return data[1]*10+calls`, 31},
+		{"refs_rebind", "i64", `struct Voice { gain:i64, vals:[2]i64 }
+func read(p:&i64)->i64{return *p}`, `
+    var a:Voice
+    a.gain=1
+    a.vals[0]=2
+    let b=a.vals[..]
+    var other:Voice
+    other.vals[0]=7
+    a=other
+    return read(&a.vals[0])*10+b[0]`, 77},
+		{"refs_initial", "i64", `var gain:f32 = -0.0f32
+var step:f64 = -1.25
+var id:i16 = -7
+var bits:u64 = 0x123456789abcdef0u64
+func before()->i64 {
+    if math.f32_bits(gain)!=0x80000000u32 {return 1}
+    if step != -1.25 || id != -7 || bits != 0x123456789abcdef0u64 {return 2}
+    return 0
+}
+func edit(p:&mut f32,q:&mut f64,i:&mut i16,b:&mut u64){
+    *p=1.0f32
+    *q=*q+1.75
+    *i=*i+9i16
+    *b=*b+2u64
+}`, `
+    if before()!=0 {return 1}
+    edit(&mut gain,&mut step,&mut id,&mut bits)
+    if gain!=1.0f32 || step!=0.5 || id!=2 || bits!=0x123456789abcdef2u64 {return 2}
+    return x+39`, 42},
+		{"refs_forward", "i64", `func add(p:&mut i64,y:i64){*p=*p+y}
+func twice(p:&mut i64){add(p,2);add(p,5)}`, `
+    var n:i64=x
+    twice(&mut n)
+    return n`, 10},
+		{"refs_replace_field", "i64", `struct Voice {gain:i64,vals:[2]i64}
+struct Track {v:Voice,list:[2]Voice}`, `
+    var t:Track
+    t.v.vals[0]=1
+    t.list[1].vals[1]=2
+    let left=t.v.vals[..]
+    let right=t.list[1].vals[..]
+    var n:Voice
+    n.vals[0]=4
+    n.vals[1]=2
+    t.v=n
+    t.list[1]=n
+    n.vals[0]=7
+    n.vals[1]=8
+    return left[0]*10+right[1]`, 42},
+		{"refs_asi", "i64", `func mix(p:&mut i64,k:i64){
+    *p=7
+    *p /* increment */ += 2
+    let product=*p
+        * k
+    let ok=k
+        *k == 9
+    *p=product
+    if ok { *p += 15 }
+}`, `
+    var n=x
+    mix(&mut n,x)
+    return n`, 42},
+		{"items_generic", "i64", `struct Shelf<T> { data:[]T, count:usize }
+func (s:&Shelf<T>) Items()->[]T {return s.data[0..s.count]}
+func sum(s:&Shelf<i64>)->i64{
+    var total:i64
+    for i,n in s { total=total+n*((i as i64)+1) }
+    return total
+}`, `
+    let values:[4]i64=[x,5,7,90]
+    let s=Shelf.{data:values[..], count:3}
+    var total:i64
+    for n in s { total=total+n }
+    return total+sum(&s)`, 49},
+		{"items_once", "i64", `var calls:i64
+struct Shelf { values:[]i64 }
+func (s:&Shelf) Items()->[]i64 {calls=calls+1;return s.values}
+func get(s:Shelf)->Shelf {calls=calls+10;return s}`, `
+    let values:[3]i64=[x,2,5]
+    let s=Shelf.{values:values[..]}
+    var answer:i64
+    for n in get(s) { answer=answer+n }
+    return calls*10+answer`, 120},
+		{"items_nested", "i64", `struct Voice { gain:i64 }
+struct Bank { voices:[]Voice }
+func (b:&Bank) Items()->[]Voice {return b.voices}
+struct Synth { bank:Bank }
+`, `
+    var voices:[3]Voice
+    voices[1].gain=x
+    voices[2].gain=14
+    let s=Synth.{bank:Bank.{voices:voices[..]}}
+    var n:i64
+    for v in s.bank { n=n+v.gain }
+    return n`, 17},
 		{"ordered_borrow", "i64", `var calls:i64
 func mark(n:i64)->i64 {calls=calls+1;return n}
 func put(buf:[]mut i64,n:i64) {buf[0]=n}
@@ -264,7 +400,7 @@ func fetch(i:i64) -> Item { reads=reads+1
     if (list.Remove(1) ?? 0) != 8 || (list.Remove(3) ?? 10) != 10 { return 2 }
     if (list.SwapRemove(0) ?? 0) != x || list.Len() != 2 || list.Cap() != 4 { return 3 }
     var sum: i64 = 0
-    for i, value in list.Items() { sum = sum + value * (i as i64 + 1) }
+    for i, value in list { sum = sum + value * (i as i64 + 1) }
     let writable = list.MutItems()
     writable[0] = 20
     if (list.Pop() ?? 0) != 11 || (list.Pop() ?? 0) != 20 || (list.Pop() ?? -1) != -1 { return 4 }

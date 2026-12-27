@@ -121,3 +121,26 @@ func NumericPair(name string) *StructDef {
 	}
 	return nil
 }
+
+// RoundFloat gives a MIR floating-point value its declared precision.
+func RoundFloat(v float64, ty Type) float64 {
+	if ty.Kind == TypeF32 {
+		return float64(float32(v))
+	}
+	return v
+}
+
+// FloatFromInt rounds once in the destination precision. Converting a
+// wide integer to f64 first can move it onto the wrong side of an f32 tie.
+func FloatFromInt(bits uint64, signed bool, dst Type) float64 {
+	if signed {
+		if dst.Kind == TypeF32 {
+			return float64(float32(int64(bits)))
+		}
+		return float64(int64(bits))
+	}
+	if dst.Kind == TypeF32 {
+		return float64(float32(bits))
+	}
+	return float64(bits)
+}

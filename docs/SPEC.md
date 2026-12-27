@@ -124,6 +124,15 @@ The same applies to the fallback in `value ?? fallback()` and
 from left to right. A `while` loop repeats its whole condition after
 each iteration, including after `continue`.
 
+Use `for item in collection` or `for index, item in collection` on a
+record or enum with a method such as `func (s: &Shelf<T>) Items() -> []T`.
+The receiver must be a shared reference. The method takes no additional
+arguments and returns a read-only slice. The loop evaluates the receiver
+and calls `Items()` once before the first iteration, even for an empty
+slice. The usual lifetime, capability and parallel access checks apply
+as for `for item in collection.Items()`. Arrays, slices, strings and
+ranges keep their built-in iteration rules.
+
 ### 2.3 Operator Precedence (Lowest `1` to Highest `13`)
 
 | Prec | Category | Operators | Associativity |
@@ -159,6 +168,21 @@ each iteration, including after `continue`.
 | Slices & Strings | `str`, `[]T`, `[]mut T` | `16 B` (`{ptr, len}`) | `8 B` (`{ptr, len}`) | Never reallocate implicitly; `[]mut T` lowers to `T * restrict` |
 | Linear & Index Handles | `Fid`, `Idx<T>`, `Arena`, `chan<T>` | `4 B`, `4 B`, `24 B`, `8 B` | `4 B`, `4 B`, `12 B`, `4 B` | `Fid` & `Idx<T>` use `0xffff_ffff` niche so `?Fid` / `?Idx<T>` = `4 B` |
 | Sum & Result Types | `enum E : u8 { ... }`, `?T`, `!T` (`T ! E`) | Unboxed inline | Unboxed inline | Exhaustive `match`; `return v;` wraps success, `fail e;` exits error |
+
+#### Typed numeric expressions
+
+An explicit floating-point type gives unsuffixed numeric literals their
+precision. Each operation rounds at its own precision. For example,
+`const rate: f64 = 44100` stores `44100.0`, `const half: f64 = 1 / 2`
+performs floating-point division and `const gain: f32 = 16777217.0`
+rounds to `16777216.0`. The same rules apply to local bindings and global
+initializers.
+
+An explicit suffix or cast controls where rounding happens. In
+`(1 / 2) as f64` the division finishes in integers before the cast,
+so the result is `0.0`. A decimal literal in an `f32` context rounds
+directly to the nearest `f32`, with ties going to the even significand.
+Writing an `f64` suffix first rounds the literal to `f64`.
 
 ### 3.2 Layout Attributes (`ir.ReprKind`)
 - **`@wire(size=N, align=A)` (`ir.ReprWire`)**: Zero implicit compiler padding. Every field offset is the exact sum of preceding field sizes; if total byte width `!= N`, `frontend/sema.go` rejects the struct and prints the computed byte-offset table.

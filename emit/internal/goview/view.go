@@ -8,25 +8,9 @@ import (
 	"github.com/odvcencio/kuda/ir"
 )
 
-// Addressable distinguishes existing storage from an array returned by value.
-func Addressable(e ir.Expr) bool {
-	switch v := e.(type) {
-	case *ir.LocalGet, *ir.GlobalGet:
-		return true
-	case *ir.Unary:
-		return v.Op == "*"
-	case *ir.FieldGet:
-		t := v.Base.Type().Kind
-		return t == ir.TypeRef || t == ir.TypePtr || Addressable(v.Base)
-	case *ir.IndexGet:
-		return v.Base.Type().Kind == ir.TypeSlice || Addressable(v.Base)
-	}
-	return false
-}
-
 // Array borrows the original array. Only a temporary value needs a new home.
 func Array(e ir.Expr, code string, typ func(ir.Type) string) string {
-	if Addressable(e) || e.Type().Kind != ir.TypeArray {
+	if ir.Addressable(e) || e.Type().Kind != ir.TypeArray {
 		return "(" + code + ")[:]"
 	}
 	t := e.Type()

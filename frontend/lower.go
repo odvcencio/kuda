@@ -686,13 +686,17 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 			}}
 		}
 		// Element / indexed loop over []T, [N]T, or str (binds item: T = iter[idx]).
-		iterExpr := l.lowerExpr(fc, s.Iter)
+		iter := s.Iter
+		if view := l.cf.iterationViews[s]; view != nil {
+			iter = view
+		}
+		iterExpr := l.lowerExpr(fc, iter)
 		iterTy := iterExpr.Type()
 		var pre []ir.Stmt
 		iterRef := iterExpr
 		if iterTy.Kind == ir.TypeArray {
 			// Avoid copying large arrays onto the stack when iterating an existing lvalue.
-			switch s.Iter.(type) {
+			switch iter.(type) {
 			case *IdentExpr, *FieldExpr:
 			default:
 				tmpID := fc.allocLocal("__for_iter", iterTy, false)
@@ -1099,18 +1103,12 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 
 	switch ex := e.(type) {
 	case *IntLitExpr:
-		// An unsuffixed integer can take a float type from its context.
-		// Give every backend a floating constant. For f32, round the
-		// integer directly before storing the result in the f64 field.
-		switch ty.Kind {
-		case ir.TypeF32:
-			return &ir.ConstFloat{Ty: ty, Val: float64(float32(ex.Val))}
-		case ir.TypeF64:
-			return &ir.ConstFloat{Ty: ty, Val: float64(ex.Val)}
+		if ty.IsFloat() {
+			return &ir.ConstFloat{Ty: ty, Val: ir.FloatFromInt(ex.Val, false, ty)}
 		}
 		return &ir.ConstInt{Ty: ty, Val: ex.Val}
 	case *FloatLitExpr:
-		return &ir.ConstFloat{Ty: ty, Val: ex.Val}
+		return &ir.ConstFloat{Ty: ty, Val: ex.valueAt(ty)}
 	case *UnitLitExpr:
 		return &ir.ConstInt{Ty: ex.Ty, Val: uint64(ex.Val)}
 	case *BoolLitExpr:
@@ -1516,9 +1514,9 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		if mc, ok := l.cf.MethodCalls[ex]; ok {
 			switch mc.SelfMode {
 			case "addr":
-				obj = &ir.Unary{Op: "&", Operand: obj, Ty: mc.SelfTy}
+				obj = fc.borrow(ex.Pos, "&", obj, mc.SelfTy)
 			case "addr_mut":
-				obj = &ir.Unary{Op: "&mut", Operand: obj, Ty: mc.SelfTy}
+				obj = fc.borrow(ex.Pos, "&mut", obj, mc.SelfTy)
 			case "deref":
 				obj = &ir.Unary{Op: "*", Operand: obj, Ty: mc.SelfTy}
 			}
