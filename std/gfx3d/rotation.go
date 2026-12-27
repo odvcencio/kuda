@@ -116,7 +116,9 @@ func (tr *Transform) SetRotationSlerp(a, b Quat, t float64) {
 // hemisphere. ToMat4 normalizes this midpoint on the shorter arc. A zero
 // quaternion gives the identity.
 func (tr *Transform) SetHalfRotation(q Quat) {
-	n2 := q.X*q.X + q.Y*q.Y + q.Z*q.Z + q.W*q.W
+	// Accumulate from rounded X². Otherwise a fused multiply-add can
+	// round Y² first and move the twist joint by one ULP.
+	n2 := float32(q.X*q.X) + q.Y*q.Y + q.Z*q.Z + q.W*q.W
 	if n2 < 0x1p-120 || n2 > 0x1p120 {
 		// The midpoint can have four times the squared length of q.
 		// Keep both norms in the normal range. Divide components directly
@@ -127,7 +129,7 @@ func (tr *Transform) SetHalfRotation(q Quat) {
 			return
 		}
 		q = Quat{X: q.X / s, Y: q.Y / s, Z: q.Z / s, W: q.W / s}
-		n2 = q.X*q.X + q.Y*q.Y + q.Z*q.Z + q.W*q.W
+		n2 = float32(q.X*q.X) + q.Y*q.Y + q.Z*q.Z + q.W*q.W
 	}
 	length := gosxSqrtf(n2)
 	if q.W < 0 {
