@@ -67,7 +67,10 @@ func (c Camera) WriteRibbon(dst []Vertex, points []gfx3d.Vec3f, viewportHeight u
 		if az != bz {
 			t0, t1 = (start-az)/(bz-az), (end-az)/(bz-az)
 		}
-		dx, dy := bx*az-ax*bz, by*az-ay*bz
+		// Round both products before subtracting. Fusing only one leaves
+		// a spurious tangent for points on the same viewing ray.
+		dx := float64(bx*az) - float64(ax*bz)
+		dy := float64(by*az) - float64(ay*bz)
 		length := math.Sqrt(dx*dx + dy*dy)
 		if length == 0 || t0 >= t1 {
 			continue
@@ -92,7 +95,8 @@ func (c Camera) WriteRibbon(dst []Vertex, points []gfx3d.Vec3f, viewportHeight u
 		}
 		// Share the bisector at bends. Split at reversals instead of
 		// stretching a join or twisting the triangles across the path.
-		cos := lastX*sx + lastY*sy
+		// Round symmetrically here too so an exact right angle joins.
+		cos := float64(lastX*sx) + float64(lastY*sy)
 		join = join && t0 == 0 && cos >= 0
 		x, y := sx, sy
 		if join {

@@ -111,6 +111,61 @@ func TestRibbonClipAndDegeneracies(t *testing.T) {
 	}
 }
 
+func TestRibbonObliqueStationary(t *testing.T) {
+	// A portrait view moved four units off the overhead axis.
+	c := DefaultCamera(.5)
+	h := float32(130.2 / (2 * math.Tan(float64(c.FovY)/2)))
+	c.LookAt(gfx3d.Vec3f{X: 4, Y: h + .002, Z: -50}, gfx3d.Vec3f{Y: .002, Z: -50}, gfx3d.Vec3f{Z: -1})
+	c.Near, c.Far = h/4, h*2
+	a := gfx3d.Vec3f{X: 12, Y: 5, Z: -40}
+	b := a
+	b.X = math.Nextafter32(b.X, 0)
+	var dst [18]Vertex
+	check := func(name string, want int, path ...gfx3d.Vec3f) {
+		t.Helper()
+		n, err := c.WriteRibbon(dst[:], path, 1536, 3.6, .55)
+		if err != nil || n != want {
+			t.Fatalf("%s: %d vertices, want %d, %v", name, n, want, err)
+		}
+		for i, v := range dst[n:] {
+			if v != (Vertex{}) {
+				t.Fatalf("%s: stale vertex %d", name, n+i)
+			}
+		}
+	}
+	check("one step", 6, a, b)
+	check("stationary", 0, a, a)
+	check("repeated corner", 12, b, a, a, gfx3d.Vec3f{X: 12, Y: 5, Z: -41})
+	if dst[5].UV[0] != 1.0/3 || dst[6].UV[0] != 2.0/3 || dst[5].Pos == dst[6].Pos {
+		t.Fatal("a skipped segment must keep separate ends and the original fade position")
+	}
+	// Distinct endpoints can be on exactly the same viewing ray.
+	c.LookAt(gfx3d.Vec3f{}, gfx3d.Vec3f{X: 1, Y: -2, Z: -3}, gfx3d.Vec3f{Y: 1})
+	a, b = gfx3d.Vec3f{X: 12, Y: -5, Z: -64}, gfx3d.Vec3f{X: 24, Y: -10, Z: -128}
+	check("same ray", 0, a, b)
+	b.X = math.Nextafter32(b.X, 0)
+	check("adjacent ray", 6, a, b)
+	c = ribbonCamera()
+	check("tiny step", 6, gfx3d.Vec3f{Z: -2}, gfx3d.Vec3f{X: math.SmallestNonzeroFloat32, Z: -2})
+}
+
+func TestRibbonRotatedRightAngle(t *testing.T) {
+	c := ribbonCamera()
+	for _, sign := range []float32{-1, 1} {
+		p := []gfx3d.Vec3f{{X: -3, Y: -4, Z: -10}, {Z: -10}, {X: 4 * sign, Y: -3 * sign, Z: -10}}
+		var dst [12]Vertex
+		for _, wantJoin := range []bool{true, false} {
+			n, err := c.WriteRibbon(dst[:], p, 1080, 4, 4)
+			joined := dst[5] == dst[6] && dst[2] == dst[7]
+			if err != nil || n != 12 || joined != wantJoin {
+				t.Fatalf("turn to %v: %d vertices, joined=%v, want %v, %v", p[2], n, joined, wantJoin, err)
+			}
+			// One representable step past the right angle requires butt ends.
+			p[2].Y = math.Nextafter32(p[2].Y, -4)
+		}
+	}
+}
+
 func TestRibbonInvalidInput(t *testing.T) {
 	c := ribbonCamera()
 	path := []gfx3d.Vec3f{{Z: -3}, {X: 1, Z: -3}}
