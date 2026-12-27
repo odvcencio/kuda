@@ -2653,6 +2653,7 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 		var elemTy ir.Type = elemExp
 		for _, el := range ex.Elems {
 			et := c.checkExpr(el, ctx, elemExp)
+			c.checkAssignable(el.ExprPos(), elemTy, et, "array element")
 			if elemTy.Kind == ir.TypeInvalid {
 				elemTy = et
 			}

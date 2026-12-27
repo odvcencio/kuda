@@ -1714,25 +1714,39 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		case ExprStr:
 			return "str"
 		case ExprBytes:
-			if e.Op == "array" {
-				exp0 := unwrapResultOpt(expected)
-				if strings.HasPrefix(exp0, "[") && !strings.HasPrefix(exp0, "[]") {
-					if idx := strings.IndexByte(exp0, ']'); idx > 0 {
-						elemTy := strings.TrimSpace(exp0[idx+1:])
-						for _, elem := range e.Args {
-							got := eval(elem, elemTy)
-							if got != "" && !compat(elemTy, got, elem) {
-								emit("KD2004", elem.Line, elem.Col, fmt.Sprintf("array element expects %s, got %s", elemTy, got), "")
-							}
-						}
-						return exp0
-					}
+			if e.Op != "array" {
+				return "[]u8"
+			}
+			want := expandTypeAlias(fi, unwrapResultOpt(expected), resolveScope)
+			hint := fixedArrayElemType(want)
+			fixed := hint != ""
+			if strings.HasPrefix(want, "[]") {
+				hint = strings.TrimSpace(strings.TrimPrefix(want[2:], "mut "))
+			}
+			// Only an explicit context types later literals. The first element
+			// sets the inferred type, but must not coerce the remaining inputs.
+			elemTy := hint
+			for _, elem := range e.Args {
+				argHint := hint
+				if literal, integer := mathLiteral(elem); integer && !literal {
+					argHint = "" // an integer suffix overrides the context
 				}
-				for _, elem := range e.Args {
-					_ = eval(elem, "")
+				got := expandTypeAlias(fi, eval(elem, argHint), resolveScope)
+				if elemTy == "" {
+					elemTy = got
+				} else if got != "" && !compat(elemTy, got, nil) && !arrayNumberAssignable(elemTy, got) {
+					emit("KD2004", elem.Line, elem.Col, fmt.Sprintf("array element expects %s, got %s", elemTy, got), "")
 				}
 			}
-			return "[]u8"
+			if fixed {
+				// Preserve named and generic bounds until constant evaluation.
+				bound := want[1:strings.IndexByte(want, ']')]
+				if n, known := parseCheckIntLit(bound); known && n != uint64(len(e.Args)) {
+					emit("KD2015", e.Line, e.Col, fmt.Sprintf("array expects %d elements, got %d", n, len(e.Args)), "")
+				}
+				return want
+			}
+			return arrayLiteralType(e, hint, elemTy)
 		case ExprNull:
 			return expected
 		case ExprIdent:
@@ -1957,7 +1971,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			}
 			return ""
 		case ExprIndex:
-			ot := strings.TrimSpace(eval(e.Left, ""))
+			ot := expandTypeAlias(fi, eval(e.Left, ""), resolveScope)
 			for _, pfx := range []string{"&mut ", "&"} {
 				ot = strings.TrimPrefix(ot, pfx)
 			}
@@ -2902,6 +2916,14 @@ func builtinMethodReturn(recvTy, method, expected string) string {
 		return expected
 	}
 	return "any"
+}
+
+// The frontend permits mixed widths inside each numeric family. Physical
+// units require an exact match, already checked by compat.
+func arrayNumberAssignable(want, got string) bool {
+	w, _ := ir.LookupPrimitive(want)
+	g, _ := ir.LookupPrimitive(got)
+	return w.IsFloat() && g.IsFloat() || w.IsInteger() && g.IsInteger() && !w.IsUnit() && !g.IsUnit()
 }
 
 // lowerExpr already unwraps each paren_expr when building the HIR.
