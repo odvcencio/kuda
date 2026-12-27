@@ -14,6 +14,17 @@ import (
 // a stable perpendicular axis. Directions shorter than 1e-6, non-finite
 // inputs and nonpositive weights give the identity.
 func Quat64FromTo(from, to [3]float64, weight float64) Quat64 {
+	return Quat64FromToLimited(from, to, math.Pi, weight)
+}
+
+// Quat64FromToLimited caps the shortest arc at maxAngle radians before
+// applying weight. A cap of pi or more gives Quat64FromTo. A nonpositive
+// or non-finite cap gives the identity. Direction and weight rules match
+// Quat64FromTo, including the choice of axis for opposite directions.
+func Quat64FromToLimited(from, to [3]float64, maxAngle, weight float64) Quat64 {
+	if !(maxAngle > 0 && maxAngle <= math.MaxFloat64) {
+		return Quat64{W: 1}
+	}
 	a, b := vec3d(from), vec3d(to)
 	la, lb := a.length(), b.length()
 	if !(la >= directionEpsilon && lb >= directionEpsilon && weight > 0) || math.IsInf(la+lb+weight, 1) {
@@ -34,7 +45,7 @@ func Quat64FromTo(from, to [3]float64, weight float64) Quat64 {
 		}
 		length = axis.length()
 	}
-	half := .5 * min(weight, 1) * detmath.Atan2(sine, dot)
+	half := .5 * min(weight, 1) * min(maxAngle, detmath.Atan2(sine, dot))
 	k := detmath.Sin(half) / length
 	return Quat64{X: axis[0] * k, Y: axis[1] * k, Z: axis[2] * k, W: detmath.Cos(half)}
 }

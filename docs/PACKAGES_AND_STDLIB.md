@@ -199,6 +199,18 @@ unchanged and return `false`. Use `gfx3d.Quat64FromTo(from, to, weight)` for
 a single joint. Its weight selects a fraction of the angle between the
 two directions.
 
+Use `gfx3d.Quat64FromToLimited(from, to, maxAngle, weight)` to bound a
+joint's turn from its animated direction. Both directions must use the same
+coordinate space. The cap is in radians and applies before the weight.
+For example, a quarter turn capped at 0.8 radians with weight 0.5 produces
+a 0.4-radian turn. Apply a world-space turn with
+`jointWorld = turn.Mul(jointWorld).Normalize()`.
+
+A cap of π or more leaves the arc unrestricted. Opposite directions use
+the same stable axis as `Quat64FromTo`. Weights above one clamp to one.
+A nonpositive cap or weight, a direction shorter than 1e-6, or any
+non-finite input gives the identity rotation.
+
 ### Turn a palm toward a surface
 
 After the reach, use `gfx3d.AimEnd` with the new world rotations of the
