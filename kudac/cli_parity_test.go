@@ -686,7 +686,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			t.Fatal(err)
 		}
 		raw := string(cliRead(t, path))
-		// kudac checks a single source, while kuda check now links the enclosing
+		// kudac checks/verifies a single source, while kuda check/verify now links the enclosing
 		// project. Check the real project, then compare identical standalone
 		// bytes for both CLIs, retaining the missing-sibling diagnostic gate.
 		checkPath := path
@@ -740,8 +740,8 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		}
 		warnings += lint.Count
 
-		goVerify := g.run(t, "verify", "--json", path)
-		nativeVerify := n.want(t, goVerify.status, "verify", "--json", path)
+		goVerify := g.run(t, "verify", "--json", checkPath)
+		nativeVerify := n.want(t, goVerify.status, "verify", "--json", checkPath)
 		if goCheck.status != 0 {
 			goVerify.codes(t, append([]string{"KD2002"}, check.Codes...)...)
 			nativeVerify.codes(t, check.Codes...)

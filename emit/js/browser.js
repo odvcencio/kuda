@@ -6,6 +6,8 @@ const requireValid = ok => { if (!ok) throw Error("invalid Kuda browser message"
 const nameOK = s => /^[a-z_][\w-]*$/i.test(s);
 const attrOK = s => /^(?:aria-[\w-]+|data-[\w-]+|title|class|disabled|hidden|checked|role|alt|tabindex)$/i.test(s);
 
+export {createGPUPlayer};
+
 // Decode the complete mailbox and resolve every target before mutating the DOM.
 // A $signal uses an island ID as the first segment of each operation's path.
 export function applyGSXM(bytes, doc = document) {
@@ -217,13 +219,15 @@ export function connectLive(win,bridge) {
     const out=doc.querySelector("[data-kor-status]");
     if (out) out.textContent=e.message;
   };
-  const render = packet => {
+  const render = (packet, asset) => {
     if (!player) return;
     const current=player;
     const frame=bridge.frame(packet);
     if (frame) queue=queue.then(async()=>{
       if (current!==player) return;
-      const n=await current.replay(frame);
+      const n=asset !== undefined
+        ? await current.replayWithTextureAsset(frame, asset)
+        : await current.replay(frame);
       if (current!==player) return;
       if (n!==frame.length) throw Error("WebGPU replay failed");
       display(true);

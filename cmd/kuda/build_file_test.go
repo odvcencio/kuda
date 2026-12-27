@@ -157,3 +157,113 @@ func TestStandaloneWebSources(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyModuleSourceFile(t *testing.T) {
+	root := t.TempDir()
+	for path, src := range map[string]string{
+		"kuda.toml":    "[package]\nname = \"app\"\n",
+		"lib/value.kd": "pkg app.lib\nfunc Value() -> i32 { return 42 }\n",
+		"nested/helper.kd": `pkg app.nested
+import app.lib
+func Answer() -> i32 { return lib.Value() }
+`,
+		"nested/main.kd": `pkg app.nested
+@requires(x >= 0)
+@ensures(result >= 42)
+func Check(x: i32) -> i32 { return Answer() + x }
+verify "imported answer" {
+	assert(Answer() == 42)
+}
+func main() -> i32 { return Check(0) - 42 }
+`,
+	} {
+		name := filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("nested file in project", func(t *testing.T) {
+		file := filepath.Join(root, "nested", "main.kd")
+		if status, err := cmdVerify([]string{file}); err != nil || status != 0 {
+			t.Fatalf("verify %s exit %d: %v", file, status, err)
+		}
+	})
+
+	t.Run("project subdir", func(t *testing.T) {
+		dir := filepath.Join(root, "nested")
+		if status, err := cmdVerify([]string{dir}); err != nil || status != 0 {
+			t.Fatalf("verify %s exit %d: %v", dir, status, err)
+		}
+	})
+
+	t.Run("root manifest and dir", func(t *testing.T) {
+		rootMain := filepath.Join(root, "main.kd")
+		rootSrc := `pkg app
+import app.lib
+verify "root imported answer" {
+	assert(lib.Value() == 42)
+}
+func main() -> i32 { return lib.Value() - 42 }
+`
+		if err := os.WriteFile(rootMain, []byte(rootSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, target := range []string{root, filepath.Join(root, "kuda.toml"), rootMain} {
+			if status, err := cmdVerify([]string{target}); err != nil || status != 0 {
+				t.Fatalf("verify %s exit %d: %v", target, status, err)
+			}
+		}
+	})
+
+	t.Run("failing imported verify fails", func(t *testing.T) {
+		badRoot := t.TempDir()
+		for path, src := range map[string]string{
+			"kuda.toml":    "[package]\nname = \"badapp\"\n",
+			"lib/value.kd": "pkg badapp.lib\nfunc Value() -> i32 { return 7 }\n",
+			"main.kd": `pkg badapp
+import badapp.lib
+verify "bad imported answer" {
+	assert(lib.Value() == 42)
+}
+func main() -> i32 { return 0 }
+`,
+		} {
+			name := filepath.Join(badRoot, path)
+			if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(name, []byte(src), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		status, err := cmdVerify([]string{filepath.Join(badRoot, "main.kd")})
+		if err == nil && status == 0 {
+			t.Fatal("expected verify failure for failing assertion against imported package")
+		}
+	})
+
+	t.Run("standalone file preserved", func(t *testing.T) {
+		dir := t.TempDir()
+		solo := filepath.Join(dir, "solo.kd")
+		if err := os.WriteFile(solo, []byte("pkg solo\nverify \"ok\" { assert(1 + 1 == 2) }\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "other.kd"), []byte("pkg solo\nfunc Helper() -> i32 { return 9 }\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if status, err := cmdVerify([]string{solo}); err != nil || status != 0 {
+			t.Fatalf("standalone verify exit %d: %v", status, err)
+		}
+	})
+
+	t.Run("missing file inside project errors", func(t *testing.T) {
+		missing := filepath.Join(root, "nested", "missing.kd")
+		if status, err := cmdVerify([]string{missing}); err == nil && status == 0 {
+			t.Fatal("expected error for missing file inside project")
+		}
+	})
+}
