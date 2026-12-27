@@ -662,7 +662,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(corpus)-start != map[string]int{"stdlib": 16, "examples": 16}[root] {
+		if len(corpus)-start != map[string]int{"stdlib": 16, "examples": 17}[root] {
 			t.Fatalf("incomplete %s corpus", root)
 		}
 		t.Logf("%s %d files", root, len(corpus)-start)
@@ -671,7 +671,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 	const workspace = "examples/workspace_demo/main.kd"
 	var checkFailed, lintFailed, warnings, verifyFailed, canonical, exact int
 	nativeEmit := []string{"stdlib/decimal.kd", "stdlib/math3d.kd", "stdlib/pqc.kd", "stdlib/sci.kd"}
-	goLink := []string{workspace, "examples/workspace_demo/math.kd", "examples/kdgrep/main.kd", "examples/concurrent_pipeline.kd", "examples/hello_cell.kd", "examples/phase14_maturity.kd", "examples/primitives_showcase.kd", "examples/systems_showcase.kd", "examples/wc_script.kd"}
+	goLink := []string{workspace, "examples/workspace_demo/math.kd", "examples/kdgrep/main.kd", "examples/concurrent_pipeline.kd", "examples/hello_cell.kd", "examples/phase14_maturity.kd", "examples/primitives_showcase.kd", "examples/scene3d_wasm/main.kd", "examples/systems_showcase.kd", "examples/wc_script.kd"}
 	var lowerFailures, goFailures []string
 	n.stats = make(map[string]*cliMeasurement)
 	g.stats = make(map[string]*cliMeasurement)
