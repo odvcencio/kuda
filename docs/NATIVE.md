@@ -100,6 +100,18 @@ partial writes. Entering a function or changing a limit keeps the count.
 A write that exceeds the remaining budget returns error 28 before opening
 the file, preserving its contents.
 
+## Index typed storage
+
+The direct backend accepts a pointer derived from the address of a
+typed object, including an immutable copy of that pointer. For example,
+`let p = (&value) as *u8` gives access to the object's bytes. Use
+`(&mut value) as *mut u8` to write them. The compiler computes the
+number of complete elements that fit in the original object. An
+out-of-range index traps with exit code 70.
+
+For buffers passed into a function, use a slice. A raw pointer parameter
+carries no byte length, so the direct backend rejects indexing it.
+
 ## Choose a backend
 
 The direct backend is experimental. It supports single-threaded programs
