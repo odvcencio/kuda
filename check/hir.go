@@ -21,6 +21,8 @@ type DeclKind string
 const (
 	KindStruct DeclKind = "struct"
 	KindEnum   DeclKind = "enum"
+	KindTrait  DeclKind = "trait"
+	KindImpl   DeclKind = "impl"
 	KindCap    DeclKind = "cap"
 	KindConst  DeclKind = "const"
 	KindGlobal DeclKind = "var"
@@ -33,6 +35,7 @@ const (
 
 type MemberDef struct {
 	Name, Type string
+	Bits       uint32
 	Byte       uint32
 	Line, Col  int
 }
@@ -134,10 +137,16 @@ type DeclHIR struct {
 	Pub                               bool
 	WireSize                          uint32
 	HasWireSize                       bool
+	HasBitfields                      bool
 	HasFSM                            bool
+	IsLinear                          bool
+	TraitName                         string
+	TargetType                        string
+	Methods                           []*DeclHIR
 	Attrs                             []string
 	Derives                           []string
 	TypeParams                        []string
+	ConstParams                       []MemberDef
 	StartByte, EndByte                uint32
 	NameByte, NameEndB                uint32
 	StartLine, EndLine                int
@@ -193,6 +202,10 @@ func (d *DeclHIR) FormatSignature() string {
 	if d.Pub {
 		vis = "pub "
 	}
+	lin := ""
+	if d.IsLinear {
+		lin = "linear "
+	}
 	tp := ""
 	if len(d.TypeParams) > 0 {
 		tp = "<" + strings.Join(d.TypeParams, ", ") + ">"
@@ -203,7 +216,7 @@ func (d *DeclHIR) FormatSignature() string {
 		for i, f := range d.Fields {
 			ps[i] = f.Name + ": " + f.Type
 		}
-		return vis + "struct " + d.Name + tp + " { " + strings.Join(ps, ", ") + " }"
+		return vis + lin + "struct " + d.Name + tp + " { " + strings.Join(ps, ", ") + " }"
 	case KindEnum:
 		ps := make([]string, len(d.Variants))
 		for i, v := range d.Variants {
@@ -213,7 +226,14 @@ func (d *DeclHIR) FormatSignature() string {
 				ps[i] = v.Name
 			}
 		}
-		return vis + "enum " + d.Name + tp + " { " + strings.Join(ps, ", ") + " }"
+		return vis + lin + "enum " + d.Name + tp + " { " + strings.Join(ps, ", ") + " }"
+	case KindTrait:
+		return vis + "trait " + d.Name + tp
+	case KindImpl:
+		if d.TargetType != "" && d.TargetType != d.TraitName {
+			return "impl" + tp + " " + d.TraitName + " for " + d.TargetType
+		}
+		return "impl" + tp + " " + d.TraitName
 	case KindCap:
 		return vis + "cap " + d.Name
 	case KindConst, KindGlobal, KindAlias:
@@ -419,10 +439,23 @@ func LowerFile(file string, lang *gts.Language, src []byte, root *gts.Node, base
 			continue
 		}
 		nn := w.Field(declNode, "name")
-		if nn == nil {
+		name := ""
+		if nn != nil {
+			name = strings.TrimSpace(w.Text(nn))
+		} else if kind == KindImpl {
+			trNode := w.Field(declNode, "trait")
+			tgNode := w.Field(declNode, "target")
+			if trNode == nil {
+				continue
+			}
+			name = cleanTypeText(w.Text(trNode))
+			nn = trNode
+			if tgNode != nil {
+				name = name + " for " + cleanTypeText(w.Text(tgNode))
+			}
+		} else {
 			continue
 		}
-		name := strings.TrimSpace(w.Text(nn))
 		key := string(kind) + ":" + name
 		if rn := w.Field(declNode, "receiver"); rn != nil {
 			if rt := w.Field(rn, "type"); rt != nil {
@@ -521,6 +554,10 @@ func nodeDeclKind(typ string) (DeclKind, bool) {
 		return KindStruct, true
 	case "enum_decl":
 		return KindEnum, true
+	case "trait_decl":
+		return KindTrait, true
+	case "impl_decl":
+		return KindImpl, true
 	case "cap_decl":
 		return KindCap, true
 	case "const_decl":
@@ -600,9 +637,26 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 	if tpn := w.Field(declNode, "type_params"); tpn != nil {
 		for i := 0; i < tpn.NamedChildCount(); i++ {
 			c := tpn.NamedChild(i)
-			if w.Type(c) == "identifier" {
+			switch w.Type(c) {
+			case "identifier":
 				if tp := strings.TrimSpace(w.Text(c)); tp != "" {
 					d.TypeParams = append(d.TypeParams, tp)
+				}
+			case "type_param":
+				if nm := w.Field(c, "name"); nm != nil {
+					if tp := strings.TrimSpace(w.Text(nm)); tp != "" {
+						d.TypeParams = append(d.TypeParams, tp)
+						if ct := w.Field(c, "const_type"); ct != nil {
+							cl, ccol := w.Pos(nm)
+							d.ConstParams = append(d.ConstParams, MemberDef{
+								Name: tp,
+								Type: cleanTypeText(w.Text(ct)),
+								Byte: nm.StartByte(),
+								Line: cl,
+								Col:  ccol,
+							})
+						}
+					}
 				}
 			}
 		}
@@ -613,6 +667,7 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 
 	switch kind {
 	case KindStruct:
+		d.IsLinear = w.Field(declNode, "linear") != nil
 		for i := 0; i < declNode.NamedChildCount(); i++ {
 			fc := declNode.NamedChild(i)
 			if w.Type(fc) != "field_decl" {
@@ -623,10 +678,27 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 				tStr := cleanTypeText(w.Text(ft))
 				recordCustomTypes(tStr, types)
 				fl, fcol := w.Pos(fn)
-				d.Fields = append(d.Fields, MemberDef{Name: w.Text(fn), Type: tStr, Byte: fn.StartByte(), Line: fl, Col: fcol})
+				var bits uint32
+				for j := 0; j < fc.NamedChildCount(); j++ {
+					ac := fc.NamedChild(j)
+					if w.Type(ac) != "attribute" || w.Text(w.Field(ac, "name")) != "bits" {
+						continue
+					}
+					for k := 0; k < ac.NamedChildCount(); k++ {
+						arg := ac.NamedChild(k)
+						if w.Type(arg) == "attr_arg" {
+							if v, err := strconv.ParseUint(strings.ReplaceAll(strings.TrimSpace(w.Text(arg)), "_", ""), 0, 32); err == nil && v > 0 {
+								bits = uint32(v)
+								d.HasBitfields = true
+							}
+						}
+					}
+				}
+				d.Fields = append(d.Fields, MemberDef{Name: w.Text(fn), Type: tStr, Bits: bits, Byte: fn.StartByte(), Line: fl, Col: fcol})
 			}
 		}
 	case KindEnum:
+		d.IsLinear = w.Field(declNode, "linear") != nil
 		for i := 0; i < declNode.NamedChildCount(); i++ {
 			vc := declNode.NamedChild(i)
 			if w.Type(vc) != "enum_variant" {
@@ -656,6 +728,66 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 			}
 			vl, vcol := w.Pos(vn)
 			d.Variants = append(d.Variants, MemberDef{Name: w.Text(vn), Type: strings.Join(payloadTypes, ","), Byte: vn.StartByte(), Line: vl, Col: vcol})
+		}
+	case KindTrait:
+		for i := 0; i < declNode.NamedChildCount(); i++ {
+			tm := declNode.NamedChild(i)
+			if w.Type(tm) != "trait_method" {
+				continue
+			}
+			fnNode := w.Field(tm, "decl")
+			if fnNode == nil {
+				continue
+			}
+			mn := w.Field(fnNode, "name")
+			if mn == nil {
+				continue
+			}
+			md := lowerAnnotatedItem(file, pkg, KindFn, strings.TrimSpace(w.Text(mn)), mn, tm, fnNode, w)
+			if md.Receiver == nil && len(md.Params) > 0 && md.Params[0].Name == "self" {
+				r := md.Params[0]
+				md.Receiver = &r
+				md.Params = md.Params[1:]
+			}
+			md.ID = pkg + "::trait:" + d.Name + "." + md.Name
+			d.Methods = append(d.Methods, md)
+		}
+	case KindImpl:
+		if tr := w.Field(declNode, "trait"); tr != nil {
+			d.TraitName = cleanTypeText(w.Text(tr))
+		}
+		if tg := w.Field(declNode, "target"); tg != nil {
+			d.TargetType = cleanTypeText(w.Text(tg))
+		} else {
+			d.TargetType = d.TraitName
+		}
+		targetBase, _ := splitGenericType(d.TargetType)
+		for i := 0; i < declNode.NamedChildCount(); i++ {
+			im := declNode.NamedChild(i)
+			if w.Type(im) != "impl_method" {
+				continue
+			}
+			fnNode := w.Field(im, "decl")
+			if fnNode == nil {
+				continue
+			}
+			mn := w.Field(fnNode, "name")
+			if mn == nil {
+				continue
+			}
+			md := lowerAnnotatedItem(file, pkg, KindFn, strings.TrimSpace(w.Text(mn)), mn, im, fnNode, w)
+			if md.Receiver == nil && len(md.Params) > 0 && md.Params[0].Name == "self" {
+				r := md.Params[0]
+				md.Receiver = &r
+				md.Params = md.Params[1:]
+			}
+			if md.Receiver == nil && targetBase != "" {
+				md.Receiver = &MemberDef{Name: "self", Type: targetBase}
+			}
+			if targetBase != "" {
+				md.ID = pkg + "::" + targetBase + "." + md.Name
+			}
+			d.Methods = append(d.Methods, md)
 		}
 	case KindCap:
 		for i := 0; i < declNode.NamedChildCount(); i++ {
@@ -1297,8 +1429,53 @@ func splitGenericArgs(inner string) []string {
 	return args
 }
 
+func splitErrorUnion(t string) (okType string, errTypes []string, isUnion bool) {
+	t = strings.TrimSpace(t)
+	depthAngle, depthParen := 0, 0
+	for i := 0; i < len(t); i++ {
+		switch t[i] {
+		case '<':
+			depthAngle++
+		case '>':
+			if depthAngle > 0 {
+				depthAngle--
+			}
+		case '(':
+			depthParen++
+		case ')':
+			if depthParen > 0 {
+				depthParen--
+			}
+		case '!':
+			if i > 0 && depthAngle == 0 && depthParen == 0 {
+				okType = strings.TrimSpace(t[:i])
+				rest := strings.TrimSpace(t[i+1:])
+				if strings.HasPrefix(rest, "(") && strings.HasSuffix(rest, ")") {
+					rest = strings.TrimSpace(rest[1 : len(rest)-1])
+				}
+				for _, part := range strings.Split(rest, "|") {
+					if ep := strings.TrimSpace(part); ep != "" {
+						errTypes = append(errTypes, ep)
+					}
+				}
+				if okType != "" && len(errTypes) > 0 {
+					return okType, errTypes, true
+				}
+			}
+		}
+	}
+	return t, nil, false
+}
+
 func recordCustomTypes(t string, m map[string]struct{}) {
 	t = strings.TrimSpace(t)
+	if okTy, errTys, isU := splitErrorUnion(t); isU {
+		recordCustomTypes(okTy, m)
+		for _, et := range errTys {
+			recordCustomTypes(et, m)
+		}
+		return
+	}
 	for _, pfx := range []string{"!", "?", "&mut ", "&", "*mut ", "*", "[]mut ", "[]"} {
 		for strings.HasPrefix(t, pfx) {
 			t = strings.TrimSpace(strings.TrimPrefix(t, pfx))

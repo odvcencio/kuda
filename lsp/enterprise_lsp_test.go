@@ -747,3 +747,124 @@ pub fn run() -> i64 {
 		}
 	}
 }
+
+func TestPhase15LSPTraitsImplLinearSymbolsHoverAndCompletion(t *testing.T) {
+	lang, err := grammar.Language()
+	if err != nil {
+		t.Fatalf("grammar.Language: %v", err)
+	}
+	src := `pkg p15
+
+pub trait Scorable {
+    fn score(self: &Self) -> i64;
+}
+
+pub linear struct Conn {
+    id: i64,
+}
+
+impl Scorable for Conn {
+    fn score(self: &Conn) -> i64 {
+        return self.id;
+    }
+}
+
+pub fn run(c: Conn) -> i64 {
+    let s = c.score();
+    return s;
+}
+`
+	root := overlay.New()
+	defer root.Close()
+	if err := root.Put("p15.kd", overlay.Document{Language: lang, Source: []byte(src)}); err != nil {
+		t.Fatalf("root.Put: %v", err)
+	}
+	idx, coldRes, err := check.BuildWorkspaceIndex(lang, root)
+	if err != nil {
+		t.Fatalf("BuildWorkspaceIndex: %v", err)
+	}
+	if len(coldRes.Diagnostics) != 0 {
+		t.Fatalf("expected 0 cold diagnostics, got %+v", coldRes.Diagnostics)
+	}
+	srv, err := lsp.NewServer(idx, nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	uri := "file:///workspace/p15.kd"
+	findPos := func(needle string, offset int) lsp.Position {
+		idxB := strings.Index(src, needle)
+		if idxB < 0 {
+			t.Fatalf("needle %q not found", needle)
+		}
+		target := idxB + offset
+		line := strings.Count(src[:target], "\n")
+		ls := strings.LastIndexByte(src[:target], '\n') + 1
+		return lsp.Position{Line: line, Character: target - ls}
+	}
+	client := newFramedClient(t, srv)
+	resps, _ := client.sendAll([]map[string]any{
+		{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}},
+		{"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": map[string]any{
+			"textDocument": map[string]any{"uri": uri, "version": 1, "text": src},
+		}},
+		{"jsonrpc": "2.0", "id": 2, "method": "textDocument/documentSymbol", "params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+		}},
+		{"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     findPos("c.score()", 4),
+		}},
+		{"jsonrpc": "2.0", "id": 4, "method": "textDocument/hover", "params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     findPos("linear struct Conn", len("linear struct ")+1),
+		}},
+		{"jsonrpc": "2.0", "method": "textDocument/didChange", "params": map[string]any{
+			"textDocument": map[string]any{"uri": uri, "version": 2},
+			"contentChanges": []map[string]any{{
+				"range": map[string]any{"start": map[string]any{"line": 17, "character": 0}, "end": map[string]any{"line": 17, "character": 0}},
+				"text":  "    let _x = c.\n",
+			}},
+		}},
+		{"jsonrpc": "2.0", "id": 5, "method": "textDocument/completion", "params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     lsp.Position{Line: 17, Character: 15},
+		}},
+	})
+
+	var syms []lsp.DocumentSymbol
+	_ = json.Unmarshal(resps[2], &syms)
+	foundTrait, foundImplMethod := false, false
+	for _, sy := range syms {
+		if sy.Name == "Scorable" && sy.Kind == 11 {
+			foundTrait = true
+		}
+		if sy.Name == "score" && sy.Kind == 6 && strings.Contains(sy.Detail, "impl Scorable for Conn") {
+			foundImplMethod = true
+		}
+	}
+	if !foundTrait || !foundImplMethod {
+		t.Fatalf("expected trait Scorable (kind 11) and impl method score (kind 6), got %+v", syms)
+	}
+
+	var hvMethod, hvStruct lsp.Hover
+	_ = json.Unmarshal(resps[3], &hvMethod)
+	_ = json.Unmarshal(resps[4], &hvStruct)
+	if !strings.Contains(hvMethod.Contents.Value, "fn (self: &Conn) score() -> i64") {
+		t.Fatalf("unexpected impl method hover:\n%s", hvMethod.Contents.Value)
+	}
+	if !strings.Contains(hvStruct.Contents.Value, "linear struct Conn") {
+		t.Fatalf("unexpected linear struct hover:\n%s", hvStruct.Contents.Value)
+	}
+
+	var comp lsp.CompletionList
+	_ = json.Unmarshal(resps[5], &comp)
+	var labels []string
+	for _, it := range comp.Items {
+		labels = append(labels, it.Label)
+	}
+	if !slices.Contains(labels, "id") || !slices.Contains(labels, "score") {
+		t.Fatalf("c. completion missing id or score: %v", labels)
+	}
+}

@@ -111,6 +111,26 @@ func (s *Server) registerTools() {
 		`{"type":"object","required":["mode"],"properties":{"mode":{"type":"string","enum":["kd","kdm","path","arch"],"description":"Lint mode: kd source, kdm source, file/directory path, or repo Watch-Out audit (arch)"},"filename":{"type":"string","description":"Virtual filename for kd/kdm mode (default input.kd or input.kdm)"},"source":{"type":"string","description":"Inline .kd or .kdm source for kd/kdm mode"},"path":{"type":"string","description":"File or directory path for path mode, or repo root for arch mode"},"strict":{"type":"boolean","description":"Fail passed when warnings are present"},"check_arch":{"type":"boolean","description":"Enable repository-level Watch-Out checks in path mode (default true)"}}}`,
 		s.toolLint,
 	)
+	s.addTool("kuda_audit",
+		"Run capability-diff supply-chain firewall (pkg.AuditCapabilities and pkg.CheckDependencyCeilings) against kuda.lock.",
+		`{"type":"object","properties":{"path":{"type":"string","description":"Project directory or kuda.toml path (defaults to workspace dir)"},"lockfile":{"type":"string","description":"Optional path to kuda.lock (defaults to <project>/kuda.lock)"},"check_ceilings":{"type":"boolean","description":"Also verify dependency capability ceilings (default true)"}}}`,
+		s.toolAudit,
+	)
+	s.addTool("kuda_miri",
+		"Strictly interpret a compiled Kuda function under verify.EvalMIRI checking provenance, aliasing (KD8002), uninit reads, overflow, OOB, and enum discriminants (KD8001).",
+		`{"type":"object","required":["func"],"properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"func":{"type":"string","description":"Function name to interpret"},"args":{"type":"array","description":"Scalar arguments (int, float, bool, or string)"},"max_steps":{"type":"integer","minimum":1}}}`,
+		s.toolMIRI,
+	)
+	s.addTool("kuda_abi",
+		"Emit deterministic zero-build.rs polyglot ABI headers/stubs (.h, .d.ts, .pyi, .lean) from a Kuda module via emit/abi.Emit.",
+		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"targets":{"type":"array","items":{"type":"string","enum":["c","ts","py","lean"]},"description":"ABI targets to emit (defaults to all 4)"}}}`,
+		s.toolABI,
+	)
+	s.addTool("kuda_fix",
+		"Check and lint Kuda (.kd) source and return structured machine-applicable AutoFix diagnostics via frontend.LookupDiag.",
+		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"verify":{"type":"boolean","description":"Set verified=true only when 0 errors and 0 warnings remain"}}}`,
+		s.toolFix,
+	)
 	s.addTool("kuda_port_legacy",
 		"Port COBOL or Fortran source to Kuda (.kd) + zero-alloc C23 with optional differential oracle verification and Lean 4 .port-receipt.json.",
 		`{"type":"object","required":["language"],"properties":{"language":{"type":"string","enum":["cobol","fortran"]},"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"verify":{"type":"boolean"},"num_cases":{"type":"integer"}}}`,

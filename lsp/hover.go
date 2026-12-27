@@ -74,13 +74,22 @@ var builtinScopedSigs = map[string]builtinSig{
 }
 
 var attrDocs = map[string]string{
-	"wire":        "`@wire(size = N, align = A)` — Exact wire-format struct layout with zero implicit padding and compile-time size verification.",
-	"derive":      "`@derive(Eq, Debug, Wire, Json)` — Synthesizes zero-alloc pure-MIR helper functions for structs and enums.",
-	"repr":        "`@repr(c | packed | u8..u64)` — Controls C ABI alignment, packed layout, or explicit enum discriminant width.",
-	"target":      "`@target(c23 | gopkg | wasm32 | js)` — Restricts declaration emission to the listed target backends.",
-	"grad":        "`@grad` — Compile-time MIR reverse-mode automatic differentiation generating a zero-alloc `<fn>_grad` companion.",
-	"assert_fact": "`@assert_fact(allocates == none)` — Enforces static `ftlc --facts` machine-code guarantees at build time.",
-	"island":      "`@island` — Marks a GoSX/WebGPU island component emitted for browser `wasm32` + micro-ES2022.",
+	"wire":         "`@wire(size = N, align = A)` — Exact wire-format struct layout with zero implicit padding and compile-time size verification.",
+	"derive":       "`@derive(Eq, Debug, Wire, Json)` — Synthesizes zero-alloc pure-MIR helper functions for structs and enums.",
+	"repr":         "`@repr(c | packed | u8..u64)` — Controls C ABI alignment, packed layout, or explicit enum discriminant width.",
+	"target":       "`@target(c23 | gopkg | wasm32 | js)` — Restricts declaration emission to the listed target backends.",
+	"grad":         "`@grad` — Compile-time MIR reverse-mode automatic differentiation generating a zero-alloc `<fn>_grad` companion.",
+	"assert_fact":  "`@assert_fact(allocates == none)` — Enforces static `ftlc --facts` machine-code guarantees at build time.",
+	"island":       "`@island` — Marks a GoSX/WebGPU island component emitted for browser `wasm32` + micro-ES2022.",
+	"unit":         "`@unit(\"m/s\")` — Dimensional unit annotation checked statically across arithmetic and assignments.",
+	"bits":         "`@bits(N)` — Exact bitfield width inside a `@wire` packed struct.",
+	"bitorder":     "`@bitorder(lsb | msb)` — Bit ordering for `@wire` bitfields.",
+	"no_panic":     "`@no_panic` — Rejects panic, assert, unwrap, or trap paths inside the function.",
+	"shareable":    "`@shareable` — Seals a type's thread-safety contract in `kuda.lock` (checked by `pkg.AuditCapabilities`).",
+	"prove_elided": "`@prove_elided` — Requires static bounds/div-zero/overflow proofs for every check in the function (`KD2505`).",
+	"atomic_step":  "`@atomic_step` — Marks a non-yielding cancellation-safe `alt` arm step (`KD3105`).",
+	"step":         "`@step(hz = N, rollback = fn)` — Fixed-rate step handler with deterministic rollback metadata.",
+	"specialize":   "`@specialize` — Marks a concrete `impl` specialization overriding a generic trait impl.",
 }
 
 func derivedHelpersForDecl(d *check.DeclHIR) []derivedHelperInfo {
@@ -176,6 +185,12 @@ func (s *Server) formatDeclHoverLocked(d *check.DeclHIR) string {
 		fmt.Fprintf(&b, "\n\n**@derive(%s)** helpers:", strings.Join(d.Derives, ", "))
 		for _, h := range helpers {
 			fmt.Fprintf(&b, "\n- `%s`", h.sig)
+		}
+	}
+	if len(d.Methods) > 0 {
+		fmt.Fprintf(&b, "\n\n**Methods**:")
+		for _, m := range d.Methods {
+			fmt.Fprintf(&b, "\n- `%s`", m.FormatSignature())
 		}
 	}
 	fmt.Fprintf(&b, "\n\n*Defined in `%s:%d`*", d.File, d.StartLine)

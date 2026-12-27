@@ -24,8 +24,9 @@ type CompletionList struct {
 
 var kudaKeywords = []string{
 	"pkg", "module", "import", "as", "pub", "fn", "extern", "struct", "enum",
+	"trait", "impl", "for", "linear",
 	"cap", "at", "file", "dir", "const", "var", "type", "let", "mut",
-	"if", "else", "match", "while", "for", "in", "return", "fail",
+	"if", "else", "match", "while", "in", "return", "fail",
 	"break", "continue", "defer", "arena", "rfork", "mount", "bind",
 	"par", "alt", "chan", "uses", "verify", "test", "true", "false", "null", "none",
 }
@@ -60,6 +61,15 @@ var kudaAttrs = []struct{ label, insert, doc string }{
 	{"grad", "grad", attrDocs["grad"]},
 	{"assert_fact", "assert_fact(allocates == none)", attrDocs["assert_fact"]},
 	{"island", "island", attrDocs["island"]},
+	{"unit", `unit("m/s")`, attrDocs["unit"]},
+	{"bits", "bits(4)", attrDocs["bits"]},
+	{"bitorder", "bitorder(lsb)", attrDocs["bitorder"]},
+	{"no_panic", "no_panic", attrDocs["no_panic"]},
+	{"shareable", "shareable", attrDocs["shareable"]},
+	{"prove_elided", "prove_elided", attrDocs["prove_elided"]},
+	{"atomic_step", "atomic_step", attrDocs["atomic_step"]},
+	{"step", "step(hz = 60)", attrDocs["step"]},
+	{"specialize", "specialize", attrDocs["specialize"]},
 	{"sizeof", "sizeof(T)", "Compile-time byte size of type T."},
 	{"offsetof", "offsetof(T, field)", "Compile-time byte offset of struct field."},
 	{"at", "at(T, addr)", "Typed pointer view at a byte buffer/address."},

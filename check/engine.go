@@ -277,6 +277,13 @@ func BuildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer) (*WorkspaceIn
 		}
 		for _, d := range fi.Decls {
 			idx.Symbols[d.ID] = d
+			if d.Kind == KindImpl {
+				for _, m := range d.Methods {
+					idx.Symbols[m.ID] = m
+					exp[m.ExportName()] = m.ID
+				}
+				continue
+			}
 			if d.Kind != KindTest && d.Kind != KindVerify {
 				exp[d.ExportName()] = d.ID
 			} else {
@@ -505,6 +512,16 @@ func (idx *WorkspaceIndex) CheckFork(fork *overlay.Layer) (*CheckResult, error) 
 				reLowered++
 			}
 			overlaySyms[d.ID] = d
+			if d.Kind == KindImpl {
+				if overlayExports[newFI.Package] == nil {
+					overlayExports[newFI.Package] = make(map[string]string)
+				}
+				for _, m := range d.Methods {
+					overlaySyms[m.ID] = m
+					overlayExports[newFI.Package][m.ExportName()] = m.ID
+				}
+				continue
+			}
 			if d.Kind != KindTest && d.Kind != KindVerify {
 				if overlayExports[newFI.Package] == nil {
 					overlayExports[newFI.Package] = make(map[string]string)
@@ -935,12 +952,26 @@ func resolveTypeDecl(fi *FileIndex, t string, resolveScope func(*FileIndex, stri
 }
 
 func isValidTypeRef(t string, typeParams []string, fi *FileIndex, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) bool {
+	if okTy, errTys, isU := splitErrorUnion(t); isU {
+		if !isValidTypeRef(okTy, typeParams, fi, resolveScope) {
+			return false
+		}
+		for _, et := range errTys {
+			if !isValidTypeRef(et, typeParams, fi, resolveScope) {
+				return false
+			}
+		}
+		return true
+	}
 	cur := unwrapTypeModifiers(t)
-	if cur == "" || isBuiltinType(cur) || slices.Contains(typeParams, cur) {
+	if cur == "" || cur == "Self" || isBuiltinType(cur) || slices.Contains(typeParams, cur) {
 		return true
 	}
 	base, args := splitGenericType(cur)
 	for _, a := range args {
+		if isDigitsOrIdentConst(a) {
+			continue
+		}
 		if !isValidTypeRef(a, typeParams, fi, resolveScope) {
 			return false
 		}
@@ -950,6 +981,21 @@ func isValidTypeRef(t string, typeParams []string, fi *FileIndex, resolveScope f
 	}
 	_, ok := resolveTypeDecl(fi, base, resolveScope)
 	return ok
+}
+
+func isDigitsOrIdentConst(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	allDigits := true
+	for i := 0; i < len(s); i++ {
+		if (s[i] < '0' || s[i] > '9') && s[i] != '_' {
+			allDigits = false
+			break
+		}
+	}
+	return allDigits
 }
 
 func expandTypeAlias(fi *FileIndex, t string, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) string {
@@ -1299,6 +1345,13 @@ func resolveGradOrCapCall(fi *FileIndex, scope, name string, resolveScope func(*
 			return derivedSig{params: []string{selfTy, selfTy}, ret: "!" + selfTy}, true
 		}
 	}
+	// @wire / @bits synthesized view validator: <Struct>__validate_view(buf: []u8) -> i32.
+	if strings.HasSuffix(name, "__validate_view") && len(name) > len("__validate_view") {
+		structName := strings.TrimSuffix(name, "__validate_view")
+		if sd, ok := resolveScope(fi, scope, structName); ok && sd.Kind == KindStruct && (sd.HasWireSize || sd.HasBitfields) {
+			return derivedSig{params: []string{"[]u8"}, ret: "i32"}, true
+		}
+	}
 	return derivedSig{}, false
 }
 
@@ -1330,17 +1383,25 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 
 	switch d.Kind {
 	case KindStruct:
-		var wireBytes uint32
+		var wireBytes, totalBits uint32
 		allPrim := true
 		for _, f := range d.Fields {
+			if f.Bits > 0 {
+				totalBits += f.Bits
+				continue
+			}
 			if sz, ok := fixedWirePrimitiveSize(f.Type); ok {
 				wireBytes += sz
+				totalBits += sz * 8
 			} else {
 				allPrim = false
 				if !isValidTypeRef(f.Type, d.TypeParams, fi, resolveScope) {
 					emit("KD2001", f.Line, f.Col, fmt.Sprintf("unknown field type %q in struct %s", f.Type, d.Name), "import or declare the type")
 				}
 			}
+		}
+		if d.HasBitfields {
+			wireBytes = (totalBits + 7) / 8
 		}
 		if d.HasWireSize && allPrim && wireBytes != d.WireSize {
 			emit("KD2101", d.NameLine, d.NameCol,
@@ -1364,7 +1425,12 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			}
 		}
 		return out
-	case KindConst, KindGlobal, KindAlias, KindExtern:
+	case KindConst, KindGlobal, KindAlias, KindExtern, KindTrait:
+		return out
+	case KindImpl:
+		for _, m := range d.Methods {
+			out = append(out, checkDecl(m, fi, src, resolveScope)...)
+		}
 		return out
 	}
 
@@ -1458,9 +1524,12 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 
 	enforceUses := d.Pub || d.HasExplicitUses
 	haveUses := d.EffUses
-	scope := make(map[string]string, len(d.Params)+12)
+	scope := make(map[string]string, len(d.Params)+len(d.ConstParams)+12)
 	if d.Receiver != nil {
 		scope[d.Receiver.Name] = d.Receiver.Type
+	}
+	for _, cp := range d.ConstParams {
+		scope[cp.Name] = cp.Type
 	}
 	for _, p := range d.Params {
 		scope[p.Name] = p.Type
@@ -1942,6 +2011,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				if (lt == "vec4f" || lt == "vec4i") && (rt == lt || rt == "f32" || rt == "i32" || (e.Right != nil && (e.Right.Kind == ExprInt || e.Right.Kind == ExprFloat))) {
 					return lt
 				}
+				if e.Left != nil && (e.Left.Kind == ExprInt || e.Left.Kind == ExprFloat) && isNumericType(rt) {
+					return rt
+				}
 				if lt != "" && rt != "" && !compat(lt, rt, e.Right) {
 					emit("KD2004", e.Line, e.Col, fmt.Sprintf("operator %s mismatch: %s vs %s", e.Op, lt, rt), "")
 				}
@@ -2098,13 +2170,13 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			case StmtFor:
 				itTy := ""
 				if s.Target != nil && s.Expr != nil && s.Expr.Kind == ExprInt {
-					endTy := eval(s.Target, "")
+					endTy := eval(s.Target, "usize")
 					if endTy != "" && isNumericType(endTy) {
 						itTy = endTy
 					}
 					_ = eval(s.Expr, itTy)
 				} else {
-					itTy = eval(s.Expr, "i32")
+					itTy = eval(s.Expr, "usize")
 					if s.Target != nil {
 						endTy := eval(s.Target, itTy)
 						if itTy == "" {
@@ -2114,7 +2186,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 				prev, had := scope[s.Name]
 				if itTy == "" {
-					itTy = "i32"
+					itTy = "usize"
 				}
 				scope[s.Name] = itTy
 				checkStmts(s.Body)
@@ -2402,6 +2474,9 @@ func unwrapTypeModifiers(t string) string {
 
 func unwrapResultOpt(t string) string {
 	t = strings.TrimSpace(t)
+	if okTy, _, isU := splitErrorUnion(t); isU {
+		t = okTy
+	}
 	t = strings.TrimPrefix(t, "!")
 	t = strings.TrimPrefix(t, "?")
 	return strings.TrimSpace(t)

@@ -602,3 +602,82 @@ pub fn run_all() -> i32 {
 		t.Fatalf("expected KD2004 Duration error on timeout(42), got %+v", badRes.Diagnostics)
 	}
 }
+
+func TestPhase15TraitsImplLinearErrorUnionAndConstGenerics(t *testing.T) {
+	lang, err := grammar.Language()
+	if err != nil {
+		t.Fatalf("grammar.Language: %v", err)
+	}
+	src := []byte(`pkg phase15_demo
+
+pub enum IoErr {
+    NotFound,
+}
+
+pub enum ParseErr {
+    BadSyntax,
+}
+
+@shareable
+pub trait Scorable {
+    fn score(self: &Self) -> i64;
+}
+
+@unit("m/s")
+@no_panic
+@prove_elided
+pub fn clamp_speed(v: i64) -> i64 {
+    return v;
+}
+
+pub struct Mat<T, const R: usize, const C: usize> {
+    data: T,
+}
+
+@shareable
+pub linear struct Handle {
+    fd: i32,
+}
+
+@specialize
+impl Scorable for Handle {
+    fn score(self: &Handle) -> i64 {
+        return self.fd as i64;
+    }
+}
+
+pub fn open_and_score(h: Handle) -> i64 ! (IoErr | ParseErr) {
+    return h.score();
+}
+
+@atomic_step
+@step(hz = 60)
+pub fn tick() -> void {
+}
+`)
+	root := overlay.New()
+	defer root.Close()
+	if err := root.Put("phase15.kd", overlay.Document{Language: lang, Source: src}); err != nil {
+		t.Fatalf("root.Put: %v", err)
+	}
+	idx, res, err := check.BuildWorkspaceIndex(lang, root)
+	if err != nil {
+		t.Fatalf("BuildWorkspaceIndex: %v", err)
+	}
+	if len(res.Diagnostics) != 0 {
+		var msgs []string
+		for _, d := range res.Diagnostics {
+			msgs = append(msgs, d.Rendered)
+		}
+		t.Fatalf("expected 0 diagnostics on Phase 15 program, got %d:\n%s", len(res.Diagnostics), strings.Join(msgs, "\n"))
+	}
+	if h := idx.Symbols["phase15_demo::Handle"]; h == nil || !h.IsLinear {
+		t.Fatalf("expected Handle.IsLinear == true, got %+v", h)
+	}
+	if sc := idx.Symbols["phase15_demo::Scorable"]; sc == nil || sc.Kind != check.KindTrait || len(sc.Methods) != 1 {
+		t.Fatalf("expected trait Scorable with 1 method, got %+v", sc)
+	}
+	if im := idx.Symbols["phase15_demo::Handle.score"]; im == nil || im.Receiver == nil {
+		t.Fatalf("expected impl method Handle.score indexed, got %+v", im)
+	}
+}

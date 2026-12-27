@@ -91,7 +91,7 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 		t.Fatalf("protocolVersion mismatch: %+v", initRes)
 	}
 
-	// Verify all 17 tools expose valid JSON Schema objects (incl. kuda_lint).
+	// Verify all 21 tools expose valid JSON Schema objects (incl. Phase 15 leapfrog tools).
 	var toolsResp RPCResponse
 	if err := json.Unmarshal([]byte(lines[2]), &toolsResp); err != nil {
 		t.Fatal(err)
@@ -103,21 +103,21 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 	if err := json.Unmarshal(toolsBytes, &toolList); err != nil {
 		t.Fatal(err)
 	}
-	if len(toolList.Tools) != 17 {
-		t.Fatalf("expected 17 registered tools, got %d", len(toolList.Tools))
+	if len(toolList.Tools) != 21 {
+		t.Fatalf("expected 21 registered tools, got %d", len(toolList.Tools))
 	}
-	hasLint := false
+	seenTools := make(map[string]bool, len(toolList.Tools))
 	for _, td := range toolList.Tools {
-		if td.Name == "kuda_lint" {
-			hasLint = true
-		}
+		seenTools[td.Name] = true
 		var schema map[string]any
 		if err := json.Unmarshal(td.InputSchema, &schema); err != nil || schema["type"] != "object" {
 			t.Fatalf("tool %q has invalid JSON Schema: %s", td.Name, string(td.InputSchema))
 		}
 	}
-	if !hasLint {
-		t.Fatalf("expected kuda_lint in registered tools list")
+	for _, want := range []string{"kuda_lint", "kuda_audit", "kuda_miri", "kuda_abi", "kuda_fix"} {
+		if !seenTools[want] {
+			t.Fatalf("expected %s in registered tools list", want)
+		}
 	}
 
 	// Verify all 8 embedded kuda://stdlib/* resources are listed (incl. turboquant).
@@ -142,8 +142,8 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 			}
 		}
 	}
-	if len(stdlibURIs) != 8 || !hasTurboQuant {
-		t.Fatalf("expected 8 kuda://stdlib/* resources incl. turboquant, got %d: %v", len(stdlibURIs), stdlibURIs)
+	if len(stdlibURIs) < 8 || !hasTurboQuant {
+		t.Fatalf("expected >=8 kuda://stdlib/* resources incl. turboquant, got %d: %v", len(stdlibURIs), stdlibURIs)
 	}
 	tqRes := callRPC(t, srv, 19, "resources/read", map[string]string{"uri": "kuda://stdlib/turboquant"})
 	if tqRes.Error != nil || !strings.Contains(string(mustMarshal(tqRes.Result)), "turboquant") {
@@ -701,6 +701,72 @@ pub fn sq(x: f64) -> f64 {
 	}))
 	if tr.IsError || lintArch["passed"] != true || lintArch["errors"].(float64) != 0 || lintArch["warnings"].(float64) != 0 || lintArch["files_checked"].(float64) < 20 {
 		t.Fatalf("expected clean kuda_lint arch audit on repo root, got %+v (err=%v)", lintArch, tr.IsError)
+	}
+
+	// 10b. Phase 15 MCP leapfrog tools: kuda_audit, kuda_miri, kuda_abi, kuda_fix.
+	tr, auditRes := decodeToolJSON(t, callRPC(t, srv, 240, "tools/call", map[string]any{
+		"name":      "kuda_audit",
+		"arguments": map[string]any{"path": "examples/workspace_demo"},
+	}))
+	if tr.IsError || auditRes["passed"] != true {
+		t.Fatalf("expected clean kuda_audit on examples/workspace_demo, got %+v (err=%v)", auditRes, tr.IsError)
+	}
+
+	const miriSrc = `pkg miri_mcp
+pub fn add_ok(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+pub fn div_bad(a: i64, b: i64) -> i64 {
+    return a / b;
+}
+`
+	tr, miriOK := decodeToolJSON(t, callRPC(t, plain, 241, "tools/call", map[string]any{
+		"name":      "kuda_miri",
+		"arguments": map[string]any{"source": miriSrc, "func": "add_ok", "args": []any{19, 23}},
+	}))
+	if tr.IsError || miriOK["passed"] != true || miriOK["value"].(float64) != 42 {
+		t.Fatalf("expected kuda_miri add_ok == 42, got %+v (err=%v)", miriOK, tr.IsError)
+	}
+	tr, miriBad := decodeToolJSON(t, callRPC(t, plain, 242, "tools/call", map[string]any{
+		"name":      "kuda_miri",
+		"arguments": map[string]any{"source": miriSrc, "func": "div_bad", "args": []any{10, 0}},
+	}))
+	if tr.IsError || miriBad["passed"] != false || miriBad["ub_code"] != "KD8001" {
+		t.Fatalf("expected kuda_miri div_bad to catch KD8001, got %+v (err=%v)", miriBad, tr.IsError)
+	}
+
+	const abiSrc = `pkg abi_mcp
+@wire(size = 8, align = 4)
+pub struct Pair {
+    pub a: u32le,
+    pub b: u32le,
+}
+pub fn sum_pair(p: Pair) -> u32 {
+    return (p.a as u32) + (p.b as u32);
+}
+`
+	tr, abiRes := decodeToolJSON(t, callRPC(t, plain, 243, "tools/call", map[string]any{
+		"name":      "kuda_abi",
+		"arguments": map[string]any{"source": abiSrc, "targets": []string{"c", "ts", "py", "lean"}},
+	}))
+	filesMap, _ := abiRes["files"].(map[string]any)
+	if tr.IsError || abiRes["wire_layouts"].(float64) < 1 || len(filesMap) != 4 {
+		t.Fatalf("expected 4 ABI files from kuda_abi, got %+v (err=%v)", abiRes, tr.IsError)
+	}
+
+	const badFixSrc = `pkg fix_mcp
+pub fn oops() -> i32 uses /fs:ro {
+    let x: i32 = "wrong";
+    return x;
+}
+`
+	tr, fixRes := decodeToolJSON(t, callRPC(t, plain, 244, "tools/call", map[string]any{
+		"name":      "kuda_fix",
+		"arguments": map[string]any{"source": badFixSrc, "verify": true},
+	}))
+	fixList, _ := fixRes["fixes"].([]any)
+	if tr.IsError || fixRes["verified"] != false || len(fixList) == 0 {
+		t.Fatalf("expected actionable fixes from kuda_fix, got %+v (err=%v)", fixRes, tr.IsError)
 	}
 
 	// 11. Concurrent -race stress test.

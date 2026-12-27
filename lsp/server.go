@@ -931,6 +931,34 @@ func (s *Server) documentSymbols(uri string) ([]DocumentSymbol, error) {
 			if d.Receiver != nil {
 				methodByLine[d.NameLine] = d
 			}
+			if d.Kind == check.KindTrait {
+				r := Range{
+					Start: Position{Line: max(0, d.StartLine-1), Character: 0},
+					End:   Position{Line: max(0, d.EndLine-1), Character: 0},
+				}
+				sel := Range{
+					Start: Position{Line: max(0, d.NameLine-1), Character: max(0, d.NameCol-1)},
+					End:   Position{Line: max(0, d.NameLine-1), Character: max(0, d.NameCol-1) + utf16Len(d.Name)},
+				}
+				var children []DocumentSymbol
+				for _, m := range d.Methods {
+					mr := Range{
+						Start: Position{Line: max(0, m.NameLine-1), Character: max(0, m.NameCol-1)},
+						End:   Position{Line: max(0, m.NameLine-1), Character: max(0, m.NameCol-1) + utf16Len(m.Name)},
+					}
+					children = append(children, DocumentSymbol{Name: m.Name, Detail: m.FormatSignature(), Kind: 6, Range: mr, SelectionRange: mr})
+				}
+				syms = append(syms, DocumentSymbol{Name: d.Name, Kind: 11, Range: r, SelectionRange: sel, Children: children})
+			}
+			if d.Kind == check.KindImpl {
+				for _, m := range d.Methods {
+					mr := Range{
+						Start: Position{Line: max(0, m.NameLine-1), Character: max(0, m.NameCol-1)},
+						End:   Position{Line: max(0, m.NameLine-1), Character: max(0, m.NameCol-1) + utf16Len(m.Name)},
+					}
+					syms = append(syms, DocumentSymbol{Name: m.Name, Detail: d.FormatSignature(), Kind: 6, Range: mr, SelectionRange: mr})
+				}
+			}
 		}
 		for i := range syms {
 			if md := methodByLine[syms[i].SelectionRange.Start.Line+1]; md != nil && md.Name == syms[i].Name {
