@@ -47,10 +47,21 @@ func Render(src []byte, opts frontend.MDPPRenderOptions) (string, error) {
 				if lang != "kuda" && lang != "kd" && lang != "kdm" {
 					return false
 				}
-				hl, herr := frontend.HighlightHTML([]byte(n.Literal), frontend.HighlightOptions{
-					GrammarBlobPath: opts.GrammarBlobPath,
-					QueryPath:       opts.QueryPath,
-				})
+				var (
+					hl   string
+					herr error
+				)
+				if lang == "kdm" {
+					hl, herr = frontend.HighlightKDMHTML([]byte(n.Literal), frontend.HighlightOptions{
+						GrammarBlobPath: opts.GrammarBlobPath,
+						QueryPath:       opts.QueryPath,
+					})
+				} else {
+					hl, herr = frontend.HighlightHTML([]byte(n.Literal), frontend.HighlightOptions{
+						GrammarBlobPath: opts.GrammarBlobPath,
+						QueryPath:       opts.QueryPath,
+					})
+				}
 				if herr != nil {
 					highlightErr = herr
 					return false

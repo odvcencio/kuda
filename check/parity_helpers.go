@@ -170,6 +170,64 @@ func lookupBuiltinMethodReturn(recvTy, method, expected string) (string, bool) {
 			return "usize", true
 		}
 	}
+	if recvTy == "Bench" {
+		switch method {
+		case "ResetTimer", "StartTimer", "StopTimer", "Consume":
+			return "void", true
+		}
+	}
+	if strings.HasPrefix(recvTy, "Grant<") {
+		switch method {
+		case "delegate":
+			if expected != "" && expected != "void" {
+				return expected, true
+			}
+			return "!" + recvTy, true
+		case "revoke", "clunk":
+			return "void", true
+		}
+	}
+	if strings.HasPrefix(recvTy, "[]") || fixedArrayElemType(recvTy) != "" {
+		elem := fixedArrayElemType(recvTy)
+		if elem == "" {
+			elem = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(recvTy, "[]mut "), "[]"))
+		}
+		if method == "iter" {
+			return "Iter<" + elem + ">", true
+		}
+		if method == "as_str" && (elem == "u8") {
+			return "str", true
+		}
+	}
+	if strings.HasPrefix(recvTy, "Iter<") {
+		base, args := splitGenericType(recvTy)
+		if base == "Iter" && len(args) == 1 {
+			elem := args[0]
+			switch method {
+			case "map":
+				return "Iter<any>", true
+			case "filter", "take", "skip", "chunks", "windows":
+				return "Iter<" + elem + ">", true
+			case "enumerate":
+				return "Iter<(usize, " + elem + ")>", true
+			case "zip":
+				return "Iter<(" + elem + ", any)>", true
+			case "sum":
+				return elem, true
+			case "count":
+				return "usize", true
+			case "fold", "reduce":
+				if expected != "" && expected != "void" {
+					return expected, true
+				}
+				return elem, true
+			case "any", "all":
+				return "bool", true
+			case "find":
+				return "?" + elem, true
+			}
+		}
+	}
 	if recvTy == "[]u8" || recvTy == "[]mut u8" {
 		if method == "as_str" {
 			return "str", true
@@ -363,8 +421,26 @@ func isTypeParamName(tps []string, name string) bool {
 
 func isKnownCheckType(t string) bool {
 	switch t {
-	case "Arena", "Fid", "Idx", "Duration", "Bytes", "Money", "Self", "void", "bool", "str", "vec4f", "vec4i", "vec16u8", "mat4f", "Vec", "Mask":
+	case "Arena", "Fid", "Idx", "Duration", "Bytes", "Money", "Self", "void", "bool", "str", "vec4f", "vec4i", "vec16u8", "mat4f", "Vec", "Mask", "Grant", "Bench", "Iter":
 		return true
 	}
 	return false
+}
+
+func canonicalSIMDVec(t string) string {
+	switch strings.TrimSpace(t) {
+	case "vec4f", "Vec<f32, 4>", "Vec<f32,4>":
+		return "Vec<f32, 4>"
+	case "vec4i", "Vec<i32, 4>", "Vec<i32,4>":
+		return "Vec<i32, 4>"
+	case "vec16u8", "Vec<u8, 16>", "Vec<u8,16>":
+		return "Vec<u8, 16>"
+	default:
+		return strings.TrimSpace(t)
+	}
+}
+
+func isSIMDVecCompat(a, b string) bool {
+	ca, cb := canonicalSIMDVec(a), canonicalSIMDVec(b)
+	return ca == cb && strings.HasPrefix(ca, "Vec<")
 }

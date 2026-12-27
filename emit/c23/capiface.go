@@ -37,7 +37,7 @@ func emitGrantRuntime(b *strings.Builder, mod *ir.Module) {
 	b.WriteString("typedef struct { uint32_t slot; uint32_t gen; } kd_grant_t;\n")
 	b.WriteString("typedef struct { int32_t err; kd_grant_t val; } kd_res_grant_t;\n")
 	b.WriteString("typedef struct { int32_t err; size_t val; } kd_res_grant_sz_t;\n")
-	b.WriteString("typedef struct { uint32_t id; const char *path; uint8_t mode; uint8_t verbs; } kd_cap_binding_t;\n")
+	b.WriteString("typedef struct { const char *path; uint32_t id; uint8_t mode; uint8_t verbs; uint16_t _pad; } kd_cap_binding_t;\n")
 	b.WriteString("typedef struct {\n")
 	b.WriteString("  uint8_t active;\n")
 	b.WriteString("  uint8_t revoked;\n")
@@ -64,9 +64,9 @@ func emitGrantRuntime(b *strings.Builder, mod *ir.Module) {
 		if bind == nil {
 			continue
 		}
-		fmt.Fprintf(b, "  { %du, %s, %du, %du },\n", bind.ID, escapeCString(bind.Path), uint8(bind.Mode), uint8(bind.VerbMask))
+		fmt.Fprintf(b, "  { %s, %du, %du, %du, 0u },\n", escapeCString(bind.Path), bind.ID, uint8(bind.Mode), uint8(bind.VerbMask))
 	}
-	b.WriteString("  { 0u, \"\", 0u, 0u }\n};\n")
+	b.WriteString("  { \"\", 0u, 0u, 0u, 0u }\n};\n")
 	b.WriteString(`static const kd_cap_binding_t *kd_grant_find_binding(uint32_t id) {
   for (size_t i = 0; kd_cap_bindings[i].id != 0u; i++) {
     if (kd_cap_bindings[i].id == id) return &kd_cap_bindings[i];

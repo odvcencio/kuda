@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/odvcencio/kuda/frontend"
 )
@@ -13,6 +15,7 @@ func cmdHighlight(args []string) error {
 	var (
 		jsonOut     bool
 		htmlOut     bool
+		langFlag    string
 		grammarPath string
 		queryPath   string
 		files       []string
@@ -24,6 +27,12 @@ func cmdHighlight(args []string) error {
 			jsonOut = true
 		case "--html":
 			htmlOut = true
+		case "--lang":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--lang requires a language (kuda or kdm)")
+			}
+			i++
+			langFlag = args[i]
 		case "--grammar":
 			if i+1 >= len(args) {
 				return fmt.Errorf("--grammar requires a path")
@@ -37,9 +46,13 @@ func cmdHighlight(args []string) error {
 			i++
 			queryPath = args[i]
 		case "-h", "--help":
-			fmt.Fprintln(os.Stdout, "Usage: kuda highlight [--html|--json] [--grammar <kuda.bin>] [--query <highlights.scm>] [file.kd|-]")
+			fmt.Fprintln(os.Stdout, "Usage: kuda highlight [--html|--json] [--lang kuda|kdm] [--grammar <kuda.bin>] [--query <highlights.scm>] [file.kd|file.kdm|-]")
 			return nil
 		default:
+			if strings.HasPrefix(a, "--lang=") {
+				langFlag = strings.TrimPrefix(a, "--lang=")
+				continue
+			}
 			if len(a) > 1 && a[0] == '-' {
 				return fmt.Errorf("unknown flag %q", a)
 			}
@@ -73,6 +86,13 @@ func cmdHighlight(args []string) error {
 		GrammarBlobPath: grammarPath,
 		QueryPath:       queryPath,
 	}
+	lang := strings.ToLower(strings.TrimSpace(langFlag))
+	if lang == "" && len(files) == 1 && strings.EqualFold(filepath.Ext(files[0]), ".kdm") {
+		lang = "kdm"
+	}
+	if lang != "" && lang != "kuda" && lang != "kd" && lang != "kdm" {
+		return fmt.Errorf("unknown --lang=%q (expected kuda or kdm)", langFlag)
+	}
 	if jsonOut {
 		spans, herr := frontend.HighlightSpans(src, opts)
 		if herr != nil {
@@ -89,7 +109,15 @@ func cmdHighlight(args []string) error {
 		return err
 	}
 
-	out, herr := frontend.HighlightHTML(src, opts)
+	var (
+		out  string
+		herr error
+	)
+	if lang == "kdm" {
+		out, herr = frontend.HighlightKDMHTML(src, opts)
+	} else {
+		out, herr = frontend.HighlightHTML(src, opts)
+	}
 	if herr != nil {
 		return herr
 	}
