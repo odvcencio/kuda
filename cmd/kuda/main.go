@@ -8,6 +8,10 @@ import (
 
 const kudaVersion = "0.10.2"
 
+// The release packager supplies this even on a linked Git worktree,
+// where the Go toolchain may omit vcs.revision from the build info.
+var releaseRevision string
+
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
@@ -100,6 +104,9 @@ func run(args []string) int {
 		exitCode, err = cmdPort(rest)
 	case "version", "--version", "-v":
 		fmt.Printf("kuda %s (Kuda δ& — Delta Andromedae)\n", kudaVersion)
+		if releaseRevision != "" {
+			fmt.Printf("revision %s\n", releaseRevision)
+		}
 		return 0
 	case "help", "-h", "--help":
 		printUsage(os.Stdout)
@@ -134,7 +141,7 @@ Commands:
   doctor [--json]         Probe live toolchain health (go, ftlc, zig, clang, gcc, cells, Vulkan, naga, node, hypha, stdlib, x)
   doc [--format=md|json] <file|dir>
                           Render structured API docs from .kd source files
-  build [--target=c23|gopkg|wasm32|js|ptx] [--march=sm_80] [--ptx-groups=N] [--platform=os/arch,...|all] [--cc=auto|ftlc|zig|clang|gcc|portable] [--profile=freestanding] [--emit-abi=c,ts,py,lean] [--no-mir-opt] [--opt-dce] [--proof-opt] [--locked] [--attest] [-o out] <file.kd|dir|kuda.toml>
+  build [--target=c23|native|gopkg|wasm32|js|ptx] [--march=sm_80] [--ptx-groups=N] [--platform=os/arch,...|all] [--cc=auto|native|ftlc|zig|clang|gcc|portable] [--profile=freestanding] [--emit-abi=c,ts,py,lean] [--no-mir-opt] [--opt-dce] [--proof-opt] [--locked] [--attest] [-o out] <file.kd|dir|kuda.toml>
                           Compile Kuda source, project, or [workspace] (incl. zero-libc freestanding, polyglot ABI, proof-guided elision, 6-platform C23, & 9-target portable Go)
   verify-receipt <artifact|gopkg-dir> <file.slsa.json> [--sbom file.cdx.json] [--allow-import ...] [--json]
                           Verify SLSA v1.0 provenance, optional CycloneDX 1.5 SBOM, and ELF64/Mach-O 64/PE32+/WASM/JS/GoPkg hardening
@@ -148,7 +155,7 @@ Commands:
                           Fail-closed production .kdm HTTP server (Nonce CSP L3, SRI, proof.json, webmcp.json)
   scene-render [--backend=auto|vulkan|metal|browser|mock] [--width 256] [--height 256] [-o frame.ppm|dir]
                           Render standalone scene3d on native GPU (Vulkan/Metal) or emit browser /gpu bundle
-  run [--durable] [--journal dir] [--no-cache] <file.kd|-|dir|kuda.toml> [-- args...]
+  run [--target=c23|native] [--durable] [--journal dir] [--no-cache] <file.kd|-|dir|kuda.toml> [-- args...]
                           Compile via C23 + ftlc -O3 (content-addressed cache) and execute with streaming stdio
   resume [--journal dir] [--inspect] <run_id>
                           Replay a durable run or inspect its journal without executing code

@@ -1,5 +1,10 @@
 # Multi-Platform Native Builds, Concurrency & Resource Budgets
 
+The [direct native backend](NATIVE.md) builds executables for eight platforms
+with `kuda build --target=native --platform=all`.
+It currently targets single-threaded code. For the hosted concurrency
+runtime, use the C23 options below.
+
 Kuda (`δ&`) targets **6 native C23 platforms** across **4 C compilers** (`ftlc`, `zig cc`, `clang`, `gcc`) plus **9 zero-C portable targets** (`emit/portable/`), while guaranteeing compile-time `par` data-race freedom (`KD3007`), static deadlock freedom (`verify/concurrency.go`), and bounded arena/thread/disk budgets (`KD3006` + fail-closed `err=28`).
 
 ---

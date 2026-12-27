@@ -1,6 +1,6 @@
 // Package ir defines the frozen Typed MIR, type/layout contracts, Plan 9
 // capability schemas, and build receipt structs shared across Kuda's
-// frontend, backends (c23, gopkg, wasm32, js, ptx), incremental checker, LSP,
+// frontend, backends (c23, gopkg, wasm32, js, ptx, native), incremental checker, LSP,
 // and verification engine.
 package ir
 
@@ -39,17 +39,20 @@ const (
 	TargetWasm32                    // Freestanding wasm32 (+ simd128) binary
 	TargetJS                        // Micro-ES2022 + Plan 9 Fid slab browser bridge
 	TargetPTX                       // CUDA driver module for parallel kernels
-	TargetAll    = TargetC23 | TargetGoPkg | TargetWasm32 | TargetJS | TargetPTX
+	TargetNative                    // Direct machine code and native executable images
+	TargetAll    = TargetC23 | TargetGoPkg | TargetWasm32 | TargetJS | TargetPTX | TargetNative
 )
 
 // Has reports whether mask m includes target t.
 func (m Target) Has(t Target) bool { return m&t != 0 }
 
-// ParseTarget parses a canonical target name ("c23", "gopkg", "wasm32", "js", "ptx", "all").
+// ParseTarget parses a canonical target name or a supported alias.
 func ParseTarget(s string) (Target, bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "c23", "native", "c":
+	case "c23", "c":
 		return TargetC23, true
+	case "native":
+		return TargetNative, true
 	case "gopkg", "go":
 		return TargetGoPkg, true
 	case "wasm32", "wasm":
@@ -82,6 +85,9 @@ func (m Target) Names() []string {
 	}
 	if m.Has(TargetPTX) {
 		out = append(out, "ptx")
+	}
+	if m.Has(TargetNative) {
+		out = append(out, "native")
 	}
 	return out
 }

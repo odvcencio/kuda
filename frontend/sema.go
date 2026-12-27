@@ -1099,7 +1099,7 @@ func (c *checker) parseFnAttrs(attrs []Attr, fnName string) (ir.Target, string, 
 				if t, ok := ir.ParseTarget(arg.Value); ok {
 					targets |= t
 				} else {
-					c.errf(arg.Pos, "KD2010", "valid targets: c23, gopkg, wasm32, js, ptx, all", "unknown @target %q", arg.Value)
+					c.errf(arg.Pos, "KD2010", "valid targets: c23, gopkg, wasm32, js, ptx, native, all", "unknown @target %q", arg.Value)
 				}
 			}
 		case "export":
@@ -2653,6 +2653,7 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 		var elemTy ir.Type = elemExp
 		for _, el := range ex.Elems {
 			et := c.checkExpr(el, ctx, elemExp)
+			c.checkAssignable(el.ExprPos(), elemTy, et, "array element")
 			if elemTy.Kind == ir.TypeInvalid {
 				elemTy = et
 			}

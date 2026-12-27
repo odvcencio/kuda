@@ -48,15 +48,22 @@ func (p *profileOutput) flags(fs *flag.FlagSet) {
 
 // Never truncate a source file on an incomplete run or follow a symlink.
 func atomicOutput(path string, write func(io.Writer) error) error {
+	return atomicOutputMode(path, 0600, write)
+}
+
+func atomicOutputMode(path string, mode os.FileMode, write func(io.Writer) error) error {
 	if ext := filepath.Ext(path); ext == ".kd" || ext == ".kdm" || filepath.Base(path) == pkg.DefaultManifestFile || filepath.Base(path) == pkg.DefaultLockFile {
 		return fmt.Errorf("refusing to replace source or manifest %s", path)
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".kuda-measure-*")
+	f, err := os.CreateTemp(filepath.Dir(path), ".kuda-output-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
 	err = write(f)
+	if err == nil {
+		err = f.Chmod(mode)
+	}
 	cerr := f.Close()
 	if err != nil {
 		return err

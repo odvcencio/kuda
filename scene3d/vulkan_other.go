@@ -1,4 +1,4 @@
-//go:build !(linux && amd64)
+//go:build !(linux && amd64) || kuda_static
 
 package scene3d
 
@@ -16,7 +16,7 @@ func VulkanAvailable() bool {
 	return false
 }
 
-// ListVulkanDevices returns ErrVulkanUnavailable on non-linux/amd64 targets.
+// ListVulkanDevices returns ErrVulkanUnavailable when the Vulkan loader is disabled.
 func ListVulkanDevices() ([]VulkanDeviceInfo, error) {
 	return nil, ErrVulkanUnavailable
 }
