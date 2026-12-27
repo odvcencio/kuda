@@ -90,7 +90,10 @@ func EmitWithOptions(mod *ir.Module, target string, opt Options) (string, error)
 			}
 		}
 		if row, ok := k.grouped.(*reduction); opt.SplitRows && ok && row.columns != nil {
-			if err := extra("_parts", &columnParts{row, k}, 0); err != nil {
+			if err := extra("_tile4", &columnParts{reduction: row, loop: k, short: true}, 0); err != nil {
+				return "", err
+			}
+			if err := extra("_parts", &columnParts{reduction: row, loop: k}, 0); err != nil {
 				return "", err
 			}
 			if row.canPackColumns() {

@@ -7,13 +7,15 @@ import (
 	"github.com/odvcencio/kuda/ir"
 )
 
-// Each warp reads 32 or 256 adjacent rows of a column. The eight warps in
+// Each warp reads 32 or 256 adjacent rows of a column. The warps in
 // the block take different columns, then combine their sums by row.
-// Plane p owns columns (8*p + warp) mod (8*grid.y) and writes one
-// contiguous row of the [grid.y][rows] partials matrix.
+// Plane p owns columns (W*p + warp) mod (W*grid.y) and writes one
+// contiguous row of the [grid.y][rows] partials matrix. A short tile
+// uses W=4 with a single plane. Split entries use W=8.
 type columnParts struct {
 	*reduction
-	loop *kernel
+	loop  *kernel
+	short bool
 }
 
 // A group of eight adjacent rows may share a word, scale or vector
@@ -65,7 +67,7 @@ func (r *reduction) packColumns(k *kernel) (*columnParts, error) {
 		}
 		body.line("mov.f32 %%acc%d, %%sum;", lane)
 	}
-	return &columnParts{v, body}, nil
+	return &columnParts{reduction: v, loop: body}, nil
 }
 
 func (r *columnParts) writeKernel(_ *kernel, out *strings.Builder, _ int) {
@@ -73,24 +75,27 @@ func (r *columnParts) writeKernel(_ *kernel, out *strings.Builder, _ int) {
 	if r.packed {
 		width = 8
 	}
+	warps, maxParts := 8, 256
+	if r.short {
+		warps, maxParts = 4, 1
+	}
+	planeBytes := warps * 32 * 4
 	r.writeParameters(out, 0)
-	out.WriteString(`)
-.reqntid 256, 1, 1
-{
+	fmt.Fprintf(out, ")\n.reqntid %d, 1, 1\n", warps*32)
+	out.WriteString(`{
     .reg .pred %p, %skip;
     .reg .b32 %thread, %warp, %lane, %block, %row, %rows, %cols, %j, %left;
     .reg .b32 %job, %part, %parts, %step;
     .reg .b64 %row64, %wide, %flat, %start, %offset, %dst, %scratch, %sharedAddr;
     .reg .f32 %sum, %other;
 `)
-	fmt.Fprintf(out, "    .reg .f32 %%acc<%d>;\n    .shared .align 4 .b8 kd_sums[%d];\n", width, width*1024)
+	fmt.Fprintf(out, "    .reg .f32 %%acc<%d>;\n    .shared .align 4 .b8 kd_sums[%d];\n", width, width*planeBytes)
 	r.writeBodyRegisters(r.loop, out)
 	out.WriteString(`
     mov.u32 %job, %ctaid.z;
     mov.u32 %parts, %nctaid.y;
-    setp.gt.u32 %p, %parts, 256;
-    @%p bra kd_end;
 `)
+	fmt.Fprintf(out, "    setp.gt.u32 %%p, %%parts, %d;\n    @%%p bra kd_end;\n", maxParts)
 	r.loadParameters(out, 0)
 	if r.packed {
 		out.WriteString("    and.b32 %left, %rows, 7;\n    setp.ne.u32 %p, %left, 0;\n    @%p bra kd_end;\n")
@@ -112,9 +117,15 @@ func (r *columnParts) writeKernel(_ *kernel, out *strings.Builder, _ int) {
     @%skip bra kd_reduce;
     cvt.u32.u64 %row, %row64;
     mul.wide.u32 %start, %row, %cols;
-    mad.lo.u32 %j, %part, 8, %warp;
-    shl.b32 %step, %parts, 3;
-    setp.ge.u32 %p, %j, %cols;
+`)
+	if r.short {
+		// Four independent sums start at columns 0..3. No partial
+		// buffer or final launch is needed for short column ranges.
+		out.WriteString("    mov.u32 %j, %warp;\n    mov.u32 %step, 4;\n")
+	} else {
+		out.WriteString("    mad.lo.u32 %j, %part, 8, %warp;\n    shl.b32 %step, %parts, 3;\n")
+	}
+	out.WriteString(`    setp.ge.u32 %p, %j, %cols;
     @%p bra kd_reduce;
 kd_col:
     cvt.u64.u32 %wide, %j;
@@ -138,7 +149,7 @@ kd_reduce:
     mad.wide.u32 %sharedAddr, %thread, 4, %scratch;
 `)
 	for i := range width {
-		fmt.Fprintf(out, "    st.shared.f32 [%%sharedAddr+%d], %%acc%d;\n", 1024*i, i)
+		fmt.Fprintf(out, "    st.shared.f32 [%%sharedAddr+%d], %%acc%d;\n", planeBytes*i, i)
 	}
 	out.WriteString(`    bar.sync 0;
     setp.ne.u32 %p, %warp, 0;
@@ -146,8 +157,8 @@ kd_reduce:
     @%skip bra kd_end;
 `)
 	for i := range width {
-		for warp := 1; warp < 8; warp++ {
-			fmt.Fprintf(out, "    ld.shared.f32 %%other, [%%sharedAddr+%d];\n    add.rn.f32 %%acc%d, %%acc%d, %%other;\n", 1024*i+warp*128, i, i)
+		for warp := 1; warp < warps; warp++ {
+			fmt.Fprintf(out, "    ld.shared.f32 %%other, [%%sharedAddr+%d];\n    add.rn.f32 %%acc%d, %%acc%d, %%other;\n", planeBytes*i+warp*128, i, i)
 		}
 	}
 	fmt.Fprintf(out, `    mad.wide.u32 %%wide, %%part, %%rows, %%row64;

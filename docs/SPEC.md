@@ -718,6 +718,14 @@ entry remains available. Choose a partition count `parts` from 1 to 256.
    from all inputs. With one partition the first launch writes the result
    directly.
 
+For short column ranges, `--ptx-split-rows` also emits a direct
+`q4_transpose_tile4` entry. Pass the ordinary arguments and launch 128
+threads per block with grid `(ceil(rows / 32), 1, 1)`. No scratch buffer
+or finish launch is needed. Each of the four warps starts at its own
+column (0 through 3) and advances by four. Warp zero adds the four
+partial sums in increasing warp order. This layout lets callers preserve
+that order when migrating an existing four-warp reduction.
+
 A fixed partition count and entry use a fixed summation order. Changing
 either can change rounding. An empty column range produces zeros.
 

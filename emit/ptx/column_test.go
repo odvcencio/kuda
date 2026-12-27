@@ -53,14 +53,14 @@ func TestSplitPackedColumns(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.HasPrefix(code, ordinary) || strings.Count(code, ".visible .entry ") != 7 {
-			t.Fatal("expected direct, grouped and block entries plus three split entries")
+		if !strings.HasPrefix(code, ordinary) || strings.Count(code, ".visible .entry ") != 8 {
+			t.Fatal("expected direct, grouped and block entries plus four column entries")
 		}
 		again, err := ptx.EmitWithOptions(mod, "sm_75", options)
 		if err != nil || code != again {
 			t.Fatal("split emission changed the input module or emitted unstable PTX")
 		}
-		for _, suffix := range []string{"", "_grouped", "_block", "_block_grouped", "_parts"} {
+		for _, suffix := range []string{"", "_grouped", "_block", "_block_grouped", "_parts", "_tile4"} {
 			entry := columnEntry(t, code, suffix)
 			for _, need := range []string{
 				"mul.wide.u32 %offset, %j, %rows;\n    add.u64 %offset, %offset, %row64;\n    shr.u64 %offset, %offset, 3;",
@@ -83,6 +83,15 @@ func TestSplitPackedColumns(t *testing.T) {
 			if strings.Count(entry, "bar.sync 0;") != 1 || strings.Index(entry, "bar.sync 0;") > strings.Index(entry, "@%skip bra kd_end;") {
 				t.Fatalf("%s: masked lanes must reach the barrier", suffix)
 			}
+		}
+		short := columnEntry(t, code, "_tile4")
+		for _, need := range []string{".reqntid 128, 1, 1", "kd_sums[512]", "setp.gt.u32 %p, %parts, 1;", "mov.u32 %j, %warp;", "mov.u32 %step, 4;", "mad.wide.u32 %row64, %block, 32, %wide;"} {
+			if !strings.Contains(short, need) {
+				t.Fatalf("short tile: missing %q", need)
+			}
+		}
+		if strings.Count(short, "ld.shared.f32") != 3 || strings.Count(short, "bar.sync 0;") != 1 || strings.Count(short, "st.global.f32") != 1 {
+			t.Fatal("short tile must combine four warp sums into one output")
 		}
 		packed := columnEntry(t, code, "_parts8")
 		if strings.Count(packed, "ld.global.u32") != 1 || strings.Count(packed, "ld.global.f32") != 2 ||
@@ -128,7 +137,7 @@ func TestSplitColumnEligibility(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(code, "transpose_parts(") != tc.split || strings.Contains(code, "transpose_finish(") != tc.split ||
+			if strings.Contains(code, "transpose_tile4(") != tc.split || strings.Contains(code, "transpose_parts(") != tc.split || strings.Contains(code, "transpose_finish(") != tc.split ||
 				strings.Contains(code, "transpose_parts8(") != tc.pack {
 				t.Fatal("unexpected split entries")
 			}
@@ -189,19 +198,21 @@ func TestPackedColumnMIRTypes(t *testing.T) {
 	}
 }
 
-func TestPackedColumnEntryCollision(t *testing.T) {
-	mod := compile(t, transposeQ4+`
-@export("eos_q4_transpose_parts8")
+func TestColumnEntryCollision(t *testing.T) {
+	for _, suffix := range []string{"_tile4", "_parts", "_parts8", "_finish"} {
+		mod := compile(t, transposeQ4+`
+@export("eos_q4_transpose`+suffix+`")
 func other(x: []mut u32) {
     par for i in 0..x.len { x[i] = 0u32 }
 }
 `)
-	if _, err := ptx.Emit(mod, "sm_75"); err != nil {
-		t.Fatal(err)
-	}
-	code, err := ptx.EmitWithOptions(mod, "sm_75", ptx.Options{SplitRows: true})
-	if err == nil || code != "" || !strings.Contains(err.Error(), "duplicate entry name") {
-		t.Fatalf("unexpected collision result: %v", err)
+		if _, err := ptx.Emit(mod, "sm_75"); err != nil {
+			t.Fatal(err)
+		}
+		code, err := ptx.EmitWithOptions(mod, "sm_75", ptx.Options{SplitRows: true})
+		if err == nil || code != "" || !strings.Contains(err.Error(), "duplicate entry name") {
+			t.Fatalf("unexpected collision result for %q: %v", suffix, err)
+		}
 	}
 }
 
@@ -237,5 +248,38 @@ func TestColumnLiterals(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			check(t, strings.Replace(transposeQ4, "((i % 8) as u32) * 4u32", replacement, 1))
 		})
+	}
+}
+
+// Pin the summation order for clients matching an existing four-warp
+// reduction. Each warp walks every fourth column in increasing order.
+func TestShortColumnOrder(t *testing.T) {
+	src := strings.Replace(product, "row * x.len + j", "j * y.len + row", 1)
+	code, err := ptx.EmitWithOptions(compile(t, src), "sm_75", ptx.Options{SplitRows: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(code, "dot_parts8(") {
+		t.Fatal("unpacked matrix must use scalar loads")
+	}
+	_, entry, ok := strings.Cut(code, ".visible .entry dot_tile4(")
+	if !ok {
+		t.Fatal("missing four-warp column entry")
+	}
+	entry, _, _ = strings.Cut(entry, ".visible .entry ")
+	for _, op := range []string{
+		"setp.gt.u32 %p, %parts, 1;", "setp.ge.u32 %p, %job, 1;",
+		"@%skip bra kd_reduce;", "mov.u32 %j, %warp;", "mov.u32 %step, 4;",
+		"@%p bra kd_reduce;", "kd_col:", "mul.rn.f32", "add.rn.f32 %sum, %sum,",
+		"setp.le.u32 %p, %left, %step;", "add.u32 %j, %j, %step;", "kd_reduce:",
+		"bar.sync 0;", "@%skip bra kd_end;",
+		"[%sharedAddr+128]", "add.rn.f32 %acc0, %acc0, %other;",
+		"[%sharedAddr+256]", "add.rn.f32 %acc0, %acc0, %other;",
+		"[%sharedAddr+384]", "add.rn.f32 %acc0, %acc0, %other;", "st.global.f32",
+	} {
+		_, entry, ok = strings.Cut(entry, op)
+		if !ok {
+			t.Fatalf("missing or out of order: %q", op)
+		}
 	}
 }
