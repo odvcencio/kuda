@@ -404,9 +404,6 @@ func renderPureGoMIRFile(ctx *emitContext) string {
 	if useMoney {
 		imports = append(imports, `"math/bits"`)
 	}
-	if useRuntime {
-		imports = append(imports, `"runtime"`)
-	}
 	if useStr {
 		imports = append(imports, `"strings"`)
 	}
@@ -417,6 +414,9 @@ func renderPureGoMIRFile(ctx *emitContext) string {
 		if renderPureGoFunc(&funcs, fp, ctx) {
 			usesSync = true
 		}
+	}
+	if useRuntime || ctx.usesSincos {
+		imports = append(imports, `"runtime"`)
 	}
 	if usesSync {
 		imports = append(imports, `"sync"`)
@@ -433,6 +433,21 @@ func renderPureGoMIRFile(ctx *emitContext) string {
 	}
 	b.WriteString(")\n\n")
 	b.WriteString("var (\n\t_ = bytes.Equal\n\t_ = binary.LittleEndian\n\t_ = math.Float32bits\n)\n\n")
+	if ctx.usesSincos {
+		b.WriteString(`func kdPureSincos64(x float64) (float64, float64) {
+	// Keep the hardware implementations on s390x.
+	if runtime.GOARCH == "s390x" {
+		return math.Sin(x), math.Cos(x)
+	}
+	s, c := math.Sincos(x)
+	if x != x { // Sin propagates the input NaN and Sincos returns a canonical NaN.
+		s = x
+	}
+	return s, c
+}
+
+`)
+	}
 	if useParseI64 {
 		b.WriteString(pureGoStrParseI64Helper)
 	}
@@ -703,11 +718,16 @@ func renderGoBlock(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope, loop bo
 	if sc.cleanup != nil {
 		defer sc.cleanup.Block(b, stmts, loop, endsWithReturn(stmts))()
 	}
-	for _, st := range stmts {
+	for i := 0; i < len(stmts); i++ {
+		st := stmts[i]
 		switch s := st.(type) {
 		case *ir.LocalSet:
 			v := sc.localVars[s.LocalID]
 			loc := sc.fn.LocalByID(s.LocalID)
+			if i+1 < len(stmts) && loc.Type.Kind == ir.TypeF64 && emitSincosLocals(b, s, stmts[i+1], sc) {
+				i++
+				continue
+			}
 			if tryEx, ok := s.Val.(*ir.TryExpr); ok {
 				tmp := emitGoTryCheck(b, tryEx, sc)
 				if loc.Type.Kind != ir.TypeVoid {
@@ -1222,6 +1242,48 @@ func renderGoZeroValue(t ir.Type, ctx *emitContext) string {
 	}
 }
 
+// Pair only resolved builtins reading the same f64 local. Re-evaluating
+// a call, global, field or indexed load can have observable effects.
+func sincosAngle(first, second ir.Expr, sc *goFuncScope) *ir.LocalGet {
+	s, ok := first.(*ir.Call)
+	if !ok || s.Ty.Kind != ir.TypeF64 || mathcall.Builtin(s) != "sin" || sc.ctx.funcMap[s.FuncName] != nil {
+		return nil
+	}
+	c, ok := second.(*ir.Call)
+	if !ok || c.Ty.Kind != ir.TypeF64 || mathcall.Builtin(c) != "cos" || sc.ctx.funcMap[c.FuncName] != nil {
+		return nil
+	}
+	x, xok := s.Args[0].(*ir.LocalGet)
+	y, yok := c.Args[0].(*ir.LocalGet)
+	if !xok || !yok || x.LocalID != y.LocalID || x.Ty.Kind != ir.TypeF64 || y.Ty.Kind != ir.TypeF64 {
+		return nil
+	}
+	for _, p := range sc.fn.Params {
+		if sc.localVars[p.ID] == "kdPureSincos64" {
+			return nil
+		}
+	}
+	return x
+}
+
+func emitSincosLocals(b *strings.Builder, first *ir.LocalSet, stmt ir.Stmt, sc *goFuncScope) bool {
+	second, ok := stmt.(*ir.LocalSet)
+	if !ok || first.LocalID == second.LocalID || sc.fn.LocalByID(second.LocalID).Type.Kind != ir.TypeF64 {
+		return false
+	}
+	arg := sincosAngle(first.Val, second.Val, sc)
+	if arg == nil || arg.LocalID == first.LocalID { // the first write would change the second angle
+		return false
+	}
+	fmt.Fprintf(b, "\t%s, %s = %s\n", sc.localVars[first.LocalID], sc.localVars[second.LocalID], renderSincos(arg, sc))
+	return true
+}
+
+func renderSincos(arg *ir.LocalGet, sc *goFuncScope) string {
+	sc.ctx.usesSincos = true
+	return "kdPureSincos64(" + renderGoExpr(arg, sc) + ")"
+}
+
 func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 	if e == nil {
 		return "0"
@@ -1361,6 +1423,14 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 		}
 		goS := ExportGoName(ex.StructName)
 		sp := sc.ctx.structMap[ex.StructName]
+		if sp != nil && len(ex.Fields) == 2 && len(sp.def.Fields) == 2 &&
+			sp.def.Fields[0].Type.Kind == ir.TypeF64 && sp.def.Fields[1].Type.Kind == ir.TypeF64 {
+			a, b := ex.Fields[0], ex.Fields[1]
+			if arg := sincosAngle(a.Val, b.Val, sc); arg != nil {
+				return fmt.Sprintf("func(s, c float64) %s { return %s{%s: s, %s: c} }(%s)",
+					goS, goS, ExportGoName(a.Name), ExportGoName(b.Name), renderSincos(arg, sc))
+			}
+		}
 		var flds []string
 		for _, f := range ex.Fields {
 			var fTy ir.Type
@@ -1374,6 +1444,11 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 		return fmt.Sprintf("%s{%s}", goS, strings.Join(flds, ", "))
 
 	case *ir.ArrayLit:
+		if len(ex.Elems) == 2 && ex.Ty.Equal(ir.ArrayOf(ir.TyF64, 2)) {
+			if arg := sincosAngle(ex.Elems[0], ex.Elems[1], sc); arg != nil {
+				return "func(s, c float64) [2]float64 { return [2]float64{s, c} }(" + renderSincos(arg, sc) + ")"
+			}
+		}
 		var els []string
 		var elemTy ir.Type
 		if ex.Ty.Elem != nil {
