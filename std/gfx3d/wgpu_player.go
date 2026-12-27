@@ -147,29 +147,37 @@ func (t handleTable) destroy() {
 	}
 }
 
+// Destroy can call back into the player. Publish the new session state and
+// detach the handles before calling the backend so each resource has one owner.
+func (p *WGPUPlayer) retireResources() {
+	old := p.table
+	p.table = handleTable{}
+	old.destroy()
+}
+
 func (p *WGPUPlayer) Reset(epoch uint32) error {
 	if p.closed || p.hasEpoch && epoch <= p.epoch {
 		return fmt.Errorf("invalid reset epoch")
 	}
-	p.table.destroy()
-	p.table = handleTable{}
 	p.transition = p.hasEpoch
 	p.hasEpoch = true
 	p.epoch = epoch
 	p.lost = false
+	p.retireResources()
+	if p.closed || p.lost {
+		return fmt.Errorf("player unavailable during reset")
+	}
 	return nil
 }
 
 func (p *WGPUPlayer) HandleDeviceLost() {
-	p.table.destroy()
-	p.table = handleTable{}
 	p.lost = true
+	p.retireResources()
 }
 
 func (p *WGPUPlayer) Close() {
-	p.table.destroy()
-	p.table = handleTable{}
 	p.closed = true
+	p.retireResources()
 }
 
 func (p *WGPUPlayer) Replay(frame []byte) (FrameReceipt, error) {
@@ -220,16 +228,11 @@ func (p *WGPUPlayer) Replay(frame []byte) (FrameReceipt, error) {
 			return FrameReceipt{}, &ReplayError{id, r.Offset, r.Opcode, err.Error()}
 		}
 	}
-	if change {
-		p.table.destroy()
-	}
-	for _, r := range f.Records {
-		if r.Opcode == GpuResRelease {
-			run.get(r.Words[0]).Destroy()
-		}
-	}
-	if s := v.live[v.surface]; s != nil {
-		s.object.Destroy()
+	// Submission succeeded. A Close during retirement must see the surviving
+	// resources and must never reacquire a handle being destroyed.
+	old := p.table
+	surface := v.live[v.surface]
+	if surface != nil {
 		delete(v.live, v.surface)
 	}
 	p.table = v.handleTable
@@ -238,6 +241,17 @@ func (p *WGPUPlayer) Replay(frame []byte) (FrameReceipt, error) {
 	p.hasEpoch = true
 	p.started = true
 	p.transition = false
+	if change {
+		old.destroy()
+	}
+	for _, r := range f.Records {
+		if r.Opcode == GpuResRelease {
+			run.get(r.Words[0]).Destroy()
+		}
+	}
+	if surface != nil {
+		surface.object.Destroy()
+	}
 	return f.FrameReceipt, nil
 }
 

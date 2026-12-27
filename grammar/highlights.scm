@@ -43,6 +43,7 @@
   "chan"
   "verify"
   "test"
+  "bench"
   "unit"
   "integration"
   "e2e"

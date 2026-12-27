@@ -12,6 +12,7 @@ type FiberBudget struct {
 	StackBytes    int  // Fixed stack size per fiber in bytes, 16-byte aligned (default 4096).
 	WorkerThreads int  // Worker count from `@budget(threads = M)` (default 1).
 	NetPoll       bool // Include Linux socket waits for programs using net.*.
+	Observe       bool // Instrument dispatch, blocking, steals and fiber-local profiled stacks.
 }
 
 func normalizeFiberBudget(b FiberBudget) FiberBudget {
@@ -119,6 +120,9 @@ typedef struct {
     const kd_fiber_done_t *join_count;
     uint32_t join_target, state;
 `, budget.MaxFibers, budget.StackBytes, budget.WorkerThreads)
+	if budget.Observe {
+		b.WriteString("    kd_shadow *trace;\n")
+	}
 	if multi {
 		b.WriteString("    _Atomic uint32_t sched_flag; /* 0 off CPU, 1 running, 2 wake pending */\n")
 	} else {
@@ -343,8 +347,18 @@ __attribute__((noinline)) static void kd_fiber_suspend(kd_fiber_sched_t *s, int3
     }
     w->post_op = op;
     w->post_id = w->cur_id;
-    kd_fiber_swap(&s->slots[w->cur_id].ctx, &w->sched_ctx);
-    (void)kd_fiber_get_worker();
+`)
+	if budget.Observe {
+		b.WriteString(`    uint64_t since = KD_MODE == KD_BLOCK && op == KD_POST_PARK ? kd_tick() : 0;
+`)
+	}
+	b.WriteString(`    kd_fiber_swap(&s->slots[w->cur_id].ctx, &w->sched_ctx);
+`)
+	if budget.Observe {
+		b.WriteString(`    if (since) kd_record_event(KD_BLOCK, kd_tick() - since, 0);
+`)
+	}
+	b.WriteString(`    (void)kd_fiber_get_worker();
 }
 
 __attribute__((noinline)) static void kd_fiber_run_current(void) {
@@ -389,7 +403,12 @@ __attribute__((noinline)) static void kd_fiber_trampoline(void) {
     uintptr_t top = (uintptr_t)(&s->stacks[id][KD_FIBER_STACK_BYTES]);
     top &= ~(uintptr_t)15u;
     kd_fiber_t *f = &s->slots[id];
-    memset(&f->ctx, 0, sizeof(f->ctx));
+`)
+	if budget.Observe {
+		b.WriteString(`    f->trace = NULL;
+`)
+	}
+	b.WriteString(`    memset(&f->ctx, 0, sizeof(f->ctx));
 #if defined(__FTLC__) && defined(__x86_64__)
     f->ctx.bp = (uint64_t)top;
     f->ctx.sp = (uint64_t)(top - 128u);
@@ -490,8 +509,19 @@ static inline void kd_fiber_dispatch(kd_fiber_worker_t *w, int32_t id) {
 `)
 	}
 	b.WriteString(`    KD_UNLOCK(s->park_mu);
-    kd_fiber_swap(&w->sched_ctx, &f->ctx);
-    w = kd_fiber_get_worker();
+`)
+	if budget.Observe {
+		b.WriteString(`    kd_shadow *saved = atomic_exchange(&kd_top, f->trace);
+    kd_record_event(KD_FIBER, 1, 0);
+`)
+	}
+	b.WriteString(`    kd_fiber_swap(&w->sched_ctx, &f->ctx);
+`)
+	if budget.Observe {
+		b.WriteString(`    f->trace = atomic_exchange(&kd_top, saved);
+`)
+	}
+	b.WriteString(`    w = kd_fiber_get_worker();
     KD_LOCK(s->park_mu);
     w->cur_id = -1;
     id = w->post_id;
@@ -538,7 +568,7 @@ static inline void kd_fiber_dispatch(kd_fiber_worker_t *w, int32_t id) {
 
 `)
 	if multi {
-		emitFiberWorkers(&b, budget.NetPoll)
+		emitFiberWorkers(&b, budget.NetPoll, budget.Observe)
 	} else {
 		b.WriteString(`[[maybe_unused]] static inline void kd_fiber_run(kd_fiber_sched_t *s) {
     kd_fiber_active_sched = s;
@@ -682,9 +712,14 @@ static inline int32_t kd_fiber_steal(kd_fiber_worker_t *victim) {
 `)
 }
 
-func emitFiberWorkers(b *strings.Builder, netPoll bool) {
+func emitFiberWorkers(b *strings.Builder, netPoll, observe bool) {
 	b.WriteString(`static void *kd_fiber_worker_main(void *raw) {
-    kd_fiber_worker_t *w = (kd_fiber_worker_t *)raw;
+`)
+	if observe {
+		b.WriteString(`    kd_sample_stack();
+`)
+	}
+	b.WriteString(`    kd_fiber_worker_t *w = (kd_fiber_worker_t *)raw;
     kd_fiber_sched_t *s = w->sched;
     if (pthread_setspecific(kd_fiber_tls_key, w)) __builtin_trap();
     KD_LOCK(s->park_mu);
@@ -702,7 +737,12 @@ func emitFiberWorkers(b *strings.Builder, netPoll bool) {
                 }
                 KD_LOCK(s->park_mu);
                 if (id < 0) continue;
-                ++s->steals;
+`)
+	if observe {
+		b.WriteString(`                kd_record_event(KD_STEAL, 1, 0);
+`)
+	}
+	b.WriteString(`                ++s->steals;
             }
             kd_fiber_dispatch(w, id);
             continue;

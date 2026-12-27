@@ -103,6 +103,9 @@ func emitRuntimePreamble(b *strings.Builder, mod *ir.Module, needSandbox, needCo
 	b.WriteString("    size_t aligned = a->off + pad;\n")
 	b.WriteString("    if (size > a->cap - aligned) return NULL;\n")
 	b.WriteString("    a->off = aligned + size;\n")
+	if opts.Observe {
+		b.WriteString("    KD_ARENA(size, a->off);\n")
+	}
 	b.WriteString("    return a->base + aligned;\n")
 	b.WriteString("}\n\n")
 
@@ -434,7 +437,7 @@ func emitRuntimePreamble(b *strings.Builder, mod *ir.Module, needSandbox, needCo
 	b.WriteString("} kd_cap_schema_entry_t;\n\n")
 
 	if feat.needPlan9NS {
-		emitPlan9NamespaceRuntime(b)
+		emitPlan9NamespaceRuntime(b, opts.Observe)
 	} else {
 		// Lightweight clunk stub when full lexical namespace runtime is not needed.
 		b.WriteString("[[maybe_unused]] static inline void kd_plan9_clunk(kd_fid_t fid) {\n")
@@ -479,6 +482,7 @@ func emitRuntimePreamble(b *strings.Builder, mod *ir.Module, needSandbox, needCo
 				StackBytes:    stackBytes,
 				WorkerThreads: resolveFiberWorkers(mod, opts.FiberWorkers),
 				NetPoll:       feat.needNetIO,
+				Observe:       opts.Observe,
 			})
 		} else {
 			emitConcurrencyRuntime(b)
@@ -495,7 +499,7 @@ func emitRuntimePreamble(b *strings.Builder, mod *ir.Module, needSandbox, needCo
 // emitPlan9NamespaceRuntime emits the opt-in zero-alloc, stack-snapshotted Plan 9
 // lexical namespace mount table (`kd_ns_t`) and static fixed-slab `memfs` (`kd_memfs_file_t`),
 // gated behind `#ifdef KD_NEED_PLAN9_NS`.
-func emitPlan9NamespaceRuntime(b *strings.Builder) {
+func emitPlan9NamespaceRuntime(b *strings.Builder, observe bool) {
 	b.WriteString("#define KD_NEED_PLAN9_NS 1\n")
 	b.WriteString("#ifdef KD_NEED_PLAN9_NS\n")
 	b.WriteString("enum {\n")
@@ -817,6 +821,9 @@ func emitPlan9NamespaceRuntime(b *strings.Builder) {
 	b.WriteString("}\n\n")
 
 	b.WriteString("[[maybe_unused]] static int64_t kd_p9_read(kd_fid_t fid, uint8_t *buf, size_t len) {\n")
+	if observe {
+		b.WriteString("    uint64_t kd_start = (KD_MODE == KD_CAP || KD_MODE == KD_GPU) ? kd_tick() : 0;\n")
+	}
 	b.WriteString("    if (fid >= KD_MAX_FIDS || !_kd_fids[fid].used) return -1;\n")
 	b.WriteString("    kd_fid_entry_t *e = &_kd_fids[fid];\n")
 	b.WriteString("    if (e->is_dir || e->file_idx < 0 || e->file_idx >= KD_MAX_MEMFS_FILES) return -1;\n")
@@ -826,11 +833,19 @@ func emitPlan9NamespaceRuntime(b *strings.Builder) {
 	b.WriteString("    size_t avail = (size_t)(f->data_len - e->offset);\n")
 	b.WriteString("    size_t n = avail < len ? avail : len;\n")
 	b.WriteString("    if (n > 0u && buf) memcpy(buf, f->data + e->offset, n);\n")
+	if observe {
+		b.WriteString("    uint64_t kd_elapsed_ns = kd_start ? kd_tick() - kd_start : 0;\n")
+		b.WriteString("    kd_record_event(KD_CAP, n, kd_elapsed_ns);\n")
+		b.WriteString("    if (e->path_len >= 4 && !memcmp(e->path, \"/gpu\", 4) && (e->path_len == 4 || e->path[4] == '/')) kd_record_event(KD_GPU, n, kd_elapsed_ns);\n")
+	}
 	b.WriteString("    e->offset += (uint32_t)n;\n")
 	b.WriteString("    return (int64_t)n;\n")
 	b.WriteString("}\n\n")
 
 	b.WriteString("[[maybe_unused]] static int64_t kd_p9_write(kd_fid_t fid, const uint8_t *buf, size_t len) {\n")
+	if observe {
+		b.WriteString("    uint64_t kd_start = (KD_MODE == KD_CAP || KD_MODE == KD_GPU) ? kd_tick() : 0;\n")
+	}
 	b.WriteString("    if (fid >= KD_MAX_FIDS || !_kd_fids[fid].used) return -1;\n")
 	b.WriteString("    kd_fid_entry_t *e = &_kd_fids[fid];\n")
 	b.WriteString("    if (e->is_dir || e->file_idx < 0 || e->file_idx >= KD_MAX_MEMFS_FILES) return -1;\n")
@@ -842,6 +857,11 @@ func emitPlan9NamespaceRuntime(b *strings.Builder) {
 	b.WriteString("    size_t room = (size_t)(KD_MAX_MEMFS_DATA - e->offset);\n")
 	b.WriteString("    size_t n = len < room ? len : room;\n")
 	b.WriteString("    if (n > 0u && buf) memcpy(f->data + e->offset, buf, n);\n")
+	if observe {
+		b.WriteString("    uint64_t kd_elapsed_ns = kd_start ? kd_tick() - kd_start : 0;\n")
+		b.WriteString("    kd_record_event(KD_CAP, n, kd_elapsed_ns);\n")
+		b.WriteString("    if (e->path_len >= 4 && !memcmp(e->path, \"/gpu\", 4) && (e->path_len == 4 || e->path[4] == '/')) kd_record_event(KD_GPU, n, kd_elapsed_ns);\n")
+	}
 	b.WriteString("    e->offset += (uint32_t)n;\n")
 	b.WriteString("    if (e->offset > f->data_len) f->data_len = e->offset;\n")
 	b.WriteString("    return (int64_t)n;\n")

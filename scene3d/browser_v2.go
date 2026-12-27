@@ -10,9 +10,9 @@ import (
 
 const uniformStrideV2 = 256
 
-// BrowserPlanV2 owns one static geometry snapshot and one GPU replay session.
+// BrowserPlanV2 owns one fixed-topology snapshot and one GPU replay session.
 // Use its setters to animate the snapshot. Rebuild it and its player to change
-// geometry, the object list or the surface. A plan is not safe for concurrent use.
+// topology, the object list or the surface. A plan is not safe for concurrent use.
 type BrowserPlanV2 struct {
 	Manifest   *gfx3d.GraphManifest
 	Camera     Camera
@@ -21,11 +21,13 @@ type BrowserPlanV2 struct {
 	state                           Scene
 	surface                         gfx3d.ReplayCapabilities
 	ranges                          []meshRangeV2
+	textures                        []RGBA8Texture
 	vertices, indices, shader       []byte
 	instances                       []byte
 	instanceStride                  int // floats per row in slot 1, zero for ordinary scenes
 	uniforms, materials             []byte
 	lastCamera                      Camera
+	verticesDirty                   bool
 	transformsDirty, materialsDirty bool
 	lastID                          uint64
 	epoch, surfaceHandle            uint32
@@ -44,6 +46,20 @@ func BuildBrowserPlanV2(s *Scene, surface gfx3d.ReplayCapabilities, indices map[
 // declared with Scene.SetInstances or Scene.SetInstanceTransforms. Each map
 // value is the maximum number of rows, including the initial ones.
 func BuildBrowserPlanV2WithInstanceCapacity(s *Scene, surface gfx3d.ReplayCapabilities, indices map[ObjectID][]int, capacity map[ObjectID]int) (*BrowserPlanV2, error) {
+	return BuildBrowserPlanV2WithOptions(s, surface, BrowserPlanOptionsV2{Indices: indices, InstanceCapacity: capacity})
+}
+
+// BrowserPlanOptionsV2 specifies optional mesh data by Scene.AddMesh ID.
+// Reusing a texture pointer shares one upload and bind group across objects.
+type BrowserPlanOptionsV2 struct {
+	Indices           map[ObjectID][]int
+	InstanceCapacity  map[ObjectID]int
+	BaseColorTextures map[ObjectID]*RGBA8Texture
+}
+
+// BuildBrowserPlanV2WithOptions snapshots geometry, instances and base color
+// textures. Omit a texture to use the material color without modulation.
+func BuildBrowserPlanV2WithOptions(s *Scene, surface gfx3d.ReplayCapabilities, options BrowserPlanOptionsV2) (*BrowserPlanV2, error) {
 	if s == nil {
 		return nil, fmt.Errorf("scene3d: nil scene")
 	}
@@ -57,12 +73,21 @@ func BuildBrowserPlanV2WithInstanceCapacity(s *Scene, surface gfx3d.ReplayCapabi
 		return nil, fmt.Errorf("scene3d: expected an RGBA8 or BGRA8 surface")
 	}
 	p := &BrowserPlanV2{surface: surface, Camera: s.Camera, ClearColor: s.ClearColor}
-	if err := p.snapshotMeshes(s, indices, capacity); err != nil {
+	if err := p.snapshotMeshes(s, options.Indices, options.InstanceCapacity); err != nil {
 		return nil, err
 	}
 	p.uniforms = make([]byte, uniformStrideV2*len(p.ranges))
 	p.materials = make([]byte, len(p.uniforms))
 	prog := DefaultShaderProgram()
+	materialBindings := []gfx3d.WebGPUBinding{
+		{Binding: 0, Kind: gfx3d.GpuBindingUniform, Visibility: gfx3d.WebGPUFragment, Dynamic: true},
+	}
+	if len(options.BaseColorTextures) != 0 {
+		prog.Modules |= gfx3d.ModBaseColorTexture
+		materialBindings = append(materialBindings,
+			gfx3d.WebGPUBinding{Binding: 1, Kind: gfx3d.GpuBindingView, Visibility: gfx3d.WebGPUFragment},
+			gfx3d.WebGPUBinding{Binding: 2, Kind: gfx3d.GpuBindingSampler, Visibility: gfx3d.WebGPUFragment})
+	}
 	strides := []uint32{32}
 	layouts := []gfx3d.WebGPUVertexLayout{{Attributes: []gfx3d.WebGPUVertexAttribute{
 		{Location: 0, Offset: 0, Format: "float32x3"},
@@ -89,6 +114,9 @@ func BuildBrowserPlanV2WithInstanceCapacity(s *Scene, surface gfx3d.ReplayCapabi
 	}
 	artifact := bundle.Artifacts[gfx3d.TargetWGSL]
 	p.shader = []byte(artifact.Source)
+	if err := p.snapshotTextures(options.BaseColorTextures); err != nil {
+		return nil, err
+	}
 
 	g := gfx3d.NewFrameGraph("scene3d_browser_v2")
 	var reads []string
@@ -127,7 +155,7 @@ func BuildBrowserPlanV2WithInstanceCapacity(s *Scene, surface gfx3d.ReplayCapabi
 				VertexBuffers: layouts,
 				BindGroups: [][]gfx3d.WebGPUBinding{
 					{{Binding: 0, Kind: gfx3d.GpuBindingUniform, Visibility: gfx3d.WebGPUVertex | gfx3d.WebGPUFragment, Dynamic: true}},
-					{{Binding: 0, Kind: gfx3d.GpuBindingUniform, Visibility: gfx3d.WebGPUFragment, Dynamic: true}},
+					materialBindings,
 				},
 				DepthCompare: gfx3d.CompareLess, DepthWrite: true,
 				Blend: []string{"alpha"}, CullMode: "none",
@@ -229,9 +257,16 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 	}
 	var e gfx3d.GPUCommandEncoderV2
 	if setup {
+		if len(p.textures) != 0 {
+			surface = textureHandleV2(len(p.textures)) // first slot after persistent resources
+		}
 		p.createResources(&e)
-	} else if p.instanceStride != 0 {
+	} else if p.verticesDirty || p.instanceStride != 0 {
 		for _, r := range p.ranges {
+			if r.vertexDirtyEnd != 0 {
+				start, end := r.vertexDirtyStart, r.vertexDirtyEnd
+				e.Record(gfx3d.GpuOpWriteBuffer, verticesV2, uint32(start), e.Bulk(p.vertices[start:end]), uint32(end-start))
+			}
 			if r.dirtyEnd != 0 {
 				start, end := r.dirtyStart, r.dirtyEnd
 				e.Record(gfx3d.GpuOpWriteBuffer, instancesV2, uint32(start), e.Bulk(p.instances[start:end]), uint32(end-start))
@@ -276,7 +311,7 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 		}
 		off := uint32(i) * uniformStrideV2
 		e.Record(gfx3d.GpuOpSetBindGroup, 0, frameGroupV2, 1, e.BulkWords(off))
-		e.Record(gfx3d.GpuOpSetBindGroup, 1, materialGroupV2, 1, e.BulkWords(off))
+		e.Record(gfx3d.GpuOpSetBindGroup, 1, r.materialGroup, 1, e.BulkWords(off))
 		e.Record(gfx3d.GpuOpSetVertexBuffer, 0, verticesV2, r.vertexOffset, r.vertexCount*32)
 		if r.indexCount == 0 {
 			e.Record(gfx3d.GpuOpDraw, r.vertexCount, uint32(r.instanceCount), 0, uint32(r.firstInstance))
@@ -287,13 +322,17 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 	}
 	e.Record(gfx3d.GpuOpEndPass)
 	e.Record(gfx3d.GpuOpSubmit)
+	// Count actual writes so static scenes need no per-mesh upload reservation.
+	limits := gfx3d.DefaultDeviceLimits()
+	if !setup && e.RecordCount() > limits.MaxRecords {
+		return nil, fmt.Errorf("scene3d: too many GPU v2 frame records")
+	}
 	// Record defers encoding errors to Finalize. Standalone validation only
 	// applies to full frames. Replay validates deltas against live resources.
 	frame, err := e.Finalize(p.Manifest, frameID, epoch, flags)
 	if err != nil {
 		return nil, err
 	}
-	limits := gfx3d.DefaultDeviceLimits()
 	if setup {
 		if _, err = gfx3d.DecodeAndValidateGPUFrameV2(frame, p.Manifest, limits); err != nil {
 			return nil, err
@@ -301,10 +340,12 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 	} else if len(frame) > int(limits.MaxFrameBytes) {
 		return nil, fmt.Errorf("scene3d: GPU v2 frame too large")
 	}
-	if p.instanceStride != 0 {
+	if p.verticesDirty || p.instanceStride != 0 {
 		for i := range p.ranges {
+			p.ranges[i].vertexDirtyEnd = 0
 			p.ranges[i].dirtyEnd = 0
 		}
+		p.verticesDirty = false
 	}
 	p.surfaceHandle, p.epoch, p.lastID = surface, epoch, frameID
 	p.lastCamera, p.transformsDirty, p.materialsDirty = p.Camera, false, false
@@ -331,6 +372,10 @@ func (p *BrowserPlanV2) createResources(e *gfx3d.GPUCommandEncoderV2) {
 	for group, size := range [2]uint32{128, 64} {
 		handle := uniformsV2 + uint32(group)
 		e.Record(gfx3d.GpuResBuffer, handle, uint32(len(p.uniforms)), gfx3d.GpuUsageUniform|gfx3d.GpuUsageCopyDst)
+		if group == 1 && len(p.textures) != 0 {
+			p.createTextureGroups(e)
+			continue
+		}
 		entry := e.BulkWords(0, gfx3d.GpuBindingUniform, handle, 0, size, 1)
 		e.Record(gfx3d.GpuResBindGroup, frameGroupV2+uint32(group), pipelineV2, uint32(group), 1, entry)
 	}

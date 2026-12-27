@@ -41,6 +41,10 @@ func (s *Server) addTool(name, desc, schema string, fn toolHandler) {
 }
 
 func (s *Server) registerTools() {
+	if s.opts.AllowBenchmarks {
+		s.addTool("kuda_benchmark", "Run one named native benchmark from a trusted workspace file and return timings and optional source hotspots.",
+			`{"type":"object","required":["path","name"],"properties":{"path":{"type":"string"},"name":{"type":"string"},"profile":{"type":"string"}}}`, s.toolBenchmark)
+	}
 	s.addTool("kuda_check",
 		"Type-check, layout-verify (@wire/@repr), and Plan 9 capability-check a .kd file, kuda.toml project/directory, or inline source.",
 		`{"type":"object","properties":{"path":{"type":"string","description":"Path to a .kd file, directory, or kuda.toml"},"source":{"type":"string","description":"Inline Kuda (.kd) source code"},"filename":{"type":"string","description":"Virtual filename for inline source (default main.kd)"}}}`,

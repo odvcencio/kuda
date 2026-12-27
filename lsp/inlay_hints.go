@@ -235,5 +235,12 @@ func (s *Server) inlayHints(uri string, rng *Range) ([]InlayHint, error) {
 		}
 		return gts.WalkContinue
 	})
+	if s.trustedWorkspace && s.profilePath == doc.path && s.profileSnapshot == s.snapshotIDLocked() {
+		for _, h := range s.profileHints {
+			if inRange(h.Position) {
+				hints = append(hints, h)
+			}
+		}
+	}
 	return hints, nil
 }

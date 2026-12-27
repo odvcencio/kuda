@@ -28,10 +28,11 @@ func AllShaderTargets() []ShaderTarget {
 type ShaderModuleFlag uint32
 
 const (
-	ModLighting      ShaderModuleFlag = 1 << iota // GGX PBR directional + hemisphere IBL lighting
-	ModCinema                                     // ACES Filmic tonemapping + vignette / film grain
-	ModInstancing                                 // browser instance transform at locations 3..6
-	ModInstanceColor                              // optional RGBA at location 7, requires ModInstancing
+	ModLighting         ShaderModuleFlag = 1 << iota // GGX PBR directional + hemisphere IBL lighting
+	ModCinema                                        // ACES Filmic tonemapping + vignette / film grain
+	ModInstancing                                    // browser instance transform at locations 3..6
+	ModInstanceColor                                 // optional RGBA at location 7, requires ModInstancing
+	ModBaseColorTexture                              // WGSL material group 1: 2D view at binding 1, sampler at 2
 )
 
 // ShaderType describes a uniform or storage field type with exact std140/std430/Metal sizing.
@@ -427,6 +428,9 @@ func CompileShader(prog ShaderProgram, targets ...ShaderTarget) (*ShaderBundle, 
 
 	layouts := make([]LayoutReport, 0, len(prog.Uniforms))
 	for _, u := range prog.Uniforms {
+		if prog.Modules&ModBaseColorTexture != 0 && u.Group == 1 && (u.Binding == 1 || u.Binding == 2) {
+			return nil, fmt.Errorf("uniform %s conflicts with base color texture binding %d", u.Name, u.Binding)
+		}
 		rep, err := VerifyUniformParity(u)
 		if err != nil {
 			return nil, err
@@ -450,6 +454,9 @@ func CompileShader(prog ShaderProgram, targets ...ShaderTarget) (*ShaderBundle, 
 		}
 		mods = append(mods, "instance_color")
 	}
+	if prog.Modules&ModBaseColorTexture != 0 {
+		mods = append(mods, "base_color_texture")
+	}
 
 	bundle := &ShaderBundle{
 		Name:        prog.Name,
@@ -463,6 +470,9 @@ func CompileShader(prog ShaderProgram, targets ...ShaderTarget) (*ShaderBundle, 
 	hasCinema := prog.Modules&ModCinema != 0
 
 	for _, tgt := range targets {
+		if prog.Modules&ModBaseColorTexture != 0 && tgt != TargetWGSL {
+			return nil, fmt.Errorf("base color textures require WGSL, got %q", tgt)
+		}
 		if prog.Modules&ModInstancing != 0 && tgt != TargetWGSL && tgt != TargetGLSL300ES {
 			return nil, fmt.Errorf("instancing requires WGSL or GLSL 300 es, got %q", tgt)
 		}
@@ -542,6 +552,11 @@ func emitWGSL(prog ShaderProgram, lighting, cinema, mrt bool) string {
 		b.WriteString("};\n")
 		varName := "u_" + strings.ToLower(u.Name)
 		fmt.Fprintf(&b, "@group(%d) @binding(%d) var<uniform> %s: %s;\n\n", u.Group, u.Binding, varName, u.Name)
+	}
+	textured := prog.Modules&ModBaseColorTexture != 0
+	if textured {
+		b.WriteString("@group(1) @binding(1) var base_color_texture: texture_2d<f32>;\n")
+		b.WriteString("@group(1) @binding(2) var base_color_sampler: sampler;\n\n")
 	}
 	b.WriteString(`struct VertexInput {
   @location(0) position: vec3<f32>,
@@ -635,11 +650,17 @@ fn kd_cinema_aces(c: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
 		b.WriteString("\n@fragment\nfn fs_main(inp: VertexOutput) -> @location(0) vec4<f32> {\n")
 	}
 	fmt.Fprintf(&b, "  let tint = vec3<f32>(%.4f, %.4f, %.4f);\n", prog.TintColor.X, prog.TintColor.Y, prog.TintColor.Z)
-	if colored {
-		b.WriteString("  var rgb = u_materialuniforms.base_color.rgb * tint * inp.instance_color.rgb;\n")
-	} else {
-		b.WriteString("  var rgb = u_materialuniforms.base_color.rgb * tint;\n")
+	base := "u_materialuniforms.base_color"
+	if textured {
+		b.WriteString("  let albedo = u_materialuniforms.base_color * textureSample(base_color_texture, base_color_sampler, inp.uv);\n")
+		base = "albedo"
 	}
+	rgb, alpha := base+".rgb * tint", base+".a * u_frameuniforms.material_params.z"
+	if colored {
+		rgb += " * inp.instance_color.rgb"
+		alpha += " * inp.instance_color.a"
+	}
+	fmt.Fprintf(&b, "  var rgb = %s;\n", rgb)
 	if lighting {
 		b.WriteString("  rgb = kd_eval_lighting(normalize(inp.world_normal), rgb, u_materialuniforms.roughness, u_materialuniforms.metalness);\n")
 	} else {
@@ -649,11 +670,7 @@ fn kd_cinema_aces(c: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
 	if cinema {
 		b.WriteString("  rgb = kd_cinema_aces(rgb, inp.uv);\n")
 	}
-	if colored {
-		b.WriteString("  let alpha = u_materialuniforms.base_color.a * u_frameuniforms.material_params.z * inp.instance_color.a;\n")
-	} else {
-		b.WriteString("  let alpha = u_materialuniforms.base_color.a * u_frameuniforms.material_params.z;\n")
-	}
+	fmt.Fprintf(&b, "  let alpha = %s;\n", alpha)
 	if mrt {
 		b.WriteString("  var out: FragMRT;\n  out.color0 = vec4<f32>(rgb, alpha);\n  out.specular1 = vec4<f32>(vec3<f32>(u_materialuniforms.clearcoat), alpha);\n  return out;\n}\n")
 	} else {

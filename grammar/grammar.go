@@ -120,6 +120,7 @@ func Grammar() *gg.Grammar {
 			gg.Sym("extern_decl"),
 			gg.Sym("verify_decl"),
 			gg.Sym("test_decl"),
+			gg.Sym("bench_decl"),
 			gg.Sym("suite_decl"),
 			gg.Sym("table_decl"),
 			gg.Sym("property_decl"),
@@ -451,6 +452,14 @@ func Grammar() *gg.Grammar {
 		gg.Optional(gg.Field("params", gg.Sym("param_list"))),
 		gg.Optional(gg.Field("uses", gg.Sym("uses_clause"))),
 		gg.Field("body", gg.Sym("test_block")),
+	))
+
+	g.Define("bench_decl", gg.Seq(
+		gg.Str("bench"),
+		gg.Field("name", gg.Sym("string_literal")),
+		gg.Optional(gg.Field("params", gg.Sym("param_list"))),
+		gg.Optional(gg.Field("uses", gg.Sym("uses_clause"))),
+		gg.Field("body", gg.Sym("block")),
 	))
 
 	g.Define("test_decl", gg.Seq(

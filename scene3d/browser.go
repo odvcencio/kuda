@@ -195,17 +195,20 @@ func BuildBrowserPlan(s *Scene, width, height int) (*BrowserPlan, error) {
 func verticesToBytes(vs []Vertex) []byte {
 	out := make([]byte, len(vs)*32)
 	for i, v := range vs {
-		o := i * 32
-		binary.LittleEndian.PutUint32(out[o+0:], math.Float32bits(v.Pos[0]))
-		binary.LittleEndian.PutUint32(out[o+4:], math.Float32bits(v.Pos[1]))
-		binary.LittleEndian.PutUint32(out[o+8:], math.Float32bits(v.Pos[2]))
-		binary.LittleEndian.PutUint32(out[o+12:], math.Float32bits(v.Normal[0]))
-		binary.LittleEndian.PutUint32(out[o+16:], math.Float32bits(v.Normal[1]))
-		binary.LittleEndian.PutUint32(out[o+20:], math.Float32bits(v.Normal[2]))
-		binary.LittleEndian.PutUint32(out[o+24:], math.Float32bits(v.UV[0]))
-		binary.LittleEndian.PutUint32(out[o+28:], math.Float32bits(v.UV[1]))
+		putVertex(out[i*32:], v)
 	}
 	return out
+}
+
+func putVertex(out []byte, v Vertex) {
+	binary.LittleEndian.PutUint32(out, math.Float32bits(v.Pos[0]))
+	binary.LittleEndian.PutUint32(out[4:], math.Float32bits(v.Pos[1]))
+	binary.LittleEndian.PutUint32(out[8:], math.Float32bits(v.Pos[2]))
+	binary.LittleEndian.PutUint32(out[12:], math.Float32bits(v.Normal[0]))
+	binary.LittleEndian.PutUint32(out[16:], math.Float32bits(v.Normal[1]))
+	binary.LittleEndian.PutUint32(out[20:], math.Float32bits(v.Normal[2]))
+	binary.LittleEndian.PutUint32(out[24:], math.Float32bits(v.UV[0]))
+	binary.LittleEndian.PutUint32(out[28:], math.Float32bits(v.UV[1]))
 }
 
 func uniformSlabToBytes(u gfx3d.UniformSlab) []byte {
