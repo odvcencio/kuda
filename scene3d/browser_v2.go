@@ -28,6 +28,7 @@ type BrowserPlanV2 struct {
 	overlay                         *depthOverlayV2
 	textures                        []RGBA8Texture
 	mipmaps                         map[int][]RGBA8Texture // additional levels by snapshot texture index
+	staging                         *textureStagingV2
 	vertices, indices, shader       []byte
 	instances                       []byte
 	instanceStride                  int // floats per row in slot 1, zero for ordinary scenes
@@ -67,6 +68,9 @@ type BrowserPlanOptionsV2 struct {
 	Skins             map[ObjectID]BrowserSkinV2
 	Fresnel           map[ObjectID]BrowserFresnelV2 // automatically drawn as depth overlays
 	Overlay           BrowserDepthOverlayV2
+	// TextureStagingBytes opts into PrepareTextures and caps the total
+	// unique image bytes, including mipmaps. Zero keeps single-frame setup.
+	TextureStagingBytes uint32
 }
 
 // BuildBrowserPlanV2WithOptions snapshots geometry, instances, skins and base
@@ -160,6 +164,9 @@ func BuildBrowserPlanV2WithMipmaps(s *Scene, surface gfx3d.ReplayCapabilities, o
 	sizes[0].Size = p.frameSize
 	sizes = append(sizes, gfx3d.BindingSize{Group: 1, Binding: 0, Size: p.materialSize})
 	p.shader = []byte(artifact.Source)
+	if options.TextureStagingBytes != 0 && len(options.BaseColorTextures) != 0 {
+		p.staging = &textureStagingV2{budget: options.TextureStagingBytes}
+	}
 	if err := p.snapshotTextures(options.BaseColorTextures, mipmaps); err != nil {
 		return nil, err
 	}
@@ -220,6 +227,18 @@ func BuildBrowserPlanV2WithMipmaps(s *Scene, surface gfx3d.ReplayCapabilities, o
 	p.Manifest, err = cg.BuildManifest(manifest)
 	if err != nil {
 		return nil, err
+	}
+	if p.staging != nil {
+		uploads := make([]gfx3d.TextureUploadV2, len(p.textures))
+		for i, tex := range p.textures {
+			uploads[i] = gfx3d.TextureUploadV2{
+				Handle: textureHandleV2(i), Width: tex.Width, Height: tex.Height, MipLevels: uint32(1 + len(p.mipmaps[i])),
+			}
+		}
+		p.Manifest, err = p.Manifest.WithTextureUploads(uploads)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return p, nil
 }
@@ -306,12 +325,16 @@ func nextSurfaceV2(previous uint32) (uint32, error) {
 // Frame encodes a single KGPU v2 submission. Send results to the same player
 // in order, retrying the exact bytes after a failed submission. Increasing the
 // epoch re-creates all resources. Frame IDs must increase across epochs too.
+// Staged plans require PrepareTextures before the first Frame of each epoch.
 func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 	if p == nil || p.Manifest == nil {
 		return nil, fmt.Errorf("scene3d: uninitialized browser plan")
 	}
 	first := p.surfaceHandle == 0
-	if !first && (frameID <= p.lastID || epoch < p.epoch) {
+	if s := p.staging; s != nil && (s.busy || s.done != len(s.ends) || epoch != p.epoch) {
+		return nil, fmt.Errorf("scene3d: call PrepareTextures before Frame for epoch %d", epoch)
+	}
+	if (!first || p.staging != nil) && (frameID <= p.lastID || epoch < p.epoch) {
 		return nil, fmt.Errorf("scene3d: stale frame or epoch")
 	}
 	setup := first || epoch != p.epoch

@@ -46,6 +46,9 @@ func validateTextureV2(id ObjectID, base *RGBA8Texture, levels []RGBA8Texture) e
 // Each image adds a texture, base upload, view and material group. The
 // shared sampler replaces the original material group in the setup budget.
 func (p *BrowserPlanV2) textureRecordCount() uint64 {
+	if p.staging != nil {
+		return 2 * uint64(len(p.textures)) // only the view and material group
+	}
 	n := 4 * uint64(len(p.textures))
 	for _, levels := range p.mipmaps {
 		n += uint64(len(levels))
@@ -113,6 +116,9 @@ func (p *BrowserPlanV2) setupBytes(records uint64, overlayGroups int) uint64 {
 	for _, data := range [][]byte{p.vertices, p.indices, p.instances, p.shader, p.uniforms, p.materials} {
 		size += uploadSizeV2(data)
 	}
+	if p.staging != nil {
+		return size
+	}
 	for i, image := range p.textures {
 		size += uploadSizeV2(image.Pixels)
 		for _, level := range p.mipmaps[i] {
@@ -171,6 +177,11 @@ func (p *BrowserPlanV2) snapshotTextures(src map[ObjectID]*RGBA8Texture, mipmaps
 	if err := p.checkSetupLimits("texture setup"); err != nil {
 		return err
 	}
+	if p.staging != nil {
+		if err := p.partitionTextures(gfx3d.DefaultDeviceLimits()); err != nil {
+			return err
+		}
+	}
 	for i := range p.textures {
 		p.textures[i].Pixels = slices.Clone(p.textures[i].Pixels)
 	}
@@ -184,6 +195,19 @@ func (p *BrowserPlanV2) snapshotTextures(src map[ObjectID]*RGBA8Texture, mipmaps
 	return nil
 }
 
+func (p *BrowserPlanV2) uploadTexture(e *gfx3d.GPUCommandEncoderV2, i int) {
+	h := textureHandleV2(i)
+	tex, levels := p.textures[i], p.mipmaps[i]
+	count := uint32(1 + len(levels))
+	e.Record(gfx3d.GpuResTexture, h, tex.Width, tex.Height, 1, gfx3d.GpuFormatRGBA8SRGB, gfx3d.GpuTextureBinding|gfx3d.GpuTextureCopyDst, count, 1)
+	for level := range count {
+		if level != 0 {
+			tex = levels[level-1]
+		}
+		e.Record(gfx3d.GpuOpWriteTexture, h, level, 0, tex.Width, tex.Height, 4*tex.Width, tex.Height, e.Bulk(tex.Pixels), uint32(len(tex.Pixels)))
+	}
+}
+
 func (p *BrowserPlanV2) createTextureGroups(e *gfx3d.GPUCommandEncoderV2) {
 	filter := uint32(gfx3d.GpuFilterNearest)
 	if len(p.mipmaps) != 0 {
@@ -191,19 +215,13 @@ func (p *BrowserPlanV2) createTextureGroups(e *gfx3d.GPUCommandEncoderV2) {
 	}
 	e.Record(gfx3d.GpuResSampler, baseColorSamplerV2, gfx3d.GpuFilterLinear, gfx3d.GpuFilterLinear, filter,
 		gfx3d.GpuAddressClamp, gfx3d.GpuAddressClamp, gfx3d.GpuAddressClamp, gfx3d.CompareDisabled, 1)
-	const format = gfx3d.GpuFormatRGBA8SRGB
-	for i, tex := range p.textures {
+	for i := range p.textures {
 		h := textureHandleV2(i)
-		levels := p.mipmaps[i]
-		count := uint32(1 + len(levels))
-		e.Record(gfx3d.GpuResTexture, h, tex.Width, tex.Height, 1, format, gfx3d.GpuTextureBinding|gfx3d.GpuTextureCopyDst, count, 1)
-		for level := range count {
-			if level != 0 {
-				tex = levels[level-1]
-			}
-			e.Record(gfx3d.GpuOpWriteTexture, h, level, 0, tex.Width, tex.Height, 4*tex.Width, tex.Height, e.Bulk(tex.Pixels), uint32(len(tex.Pixels)))
+		count := uint32(1 + len(p.mipmaps[i]))
+		if p.staging == nil {
+			p.uploadTexture(e, i)
 		}
-		e.Record(gfx3d.GpuResTextureView, h+1, h, gfx3d.GpuView2D, format, 0, count, 0, 1)
+		e.Record(gfx3d.GpuResTextureView, h+1, h, gfx3d.GpuView2D, gfx3d.GpuFormatRGBA8SRGB, 0, count, 0, 1)
 		entries := e.BulkWords(
 			0, gfx3d.GpuBindingUniform, materialsV2, 0, p.materialSize, 1,
 			1, gfx3d.GpuBindingView, h+1, 0, 0, 0,
