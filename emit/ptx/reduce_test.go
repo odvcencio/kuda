@@ -176,3 +176,56 @@ func rows(x: []f32, y: []mut f32) {
 		}
 	}
 }
+
+// The loop reads two complete words per lane when possible. The final
+// word must be protected before either address crosses the row boundary.
+func TestPackedFieldReduction(t *testing.T) {
+	const src = `pkg packed
+@fastmath
+@export("decode")
+func decode(w: []u32, x: []f32, out: []mut f32) {
+ par for row in 0..out.len {
+  var sum: f32 = 0.0f32
+  for j in 0..x.len {
+   let q=w[row*x.len+j]
+   let a=((q & 15u32) as f32)-8.0f32
+   let b=(((q >> 4u32) & 15u32) as f32)-8.0f32
+   let c=(((q >> 16u32) & 15u32) as f32)-8.0f32
+   let d=(((q >> 28u32) & 15u32) as f32)-8.0f32
+   sum=sum+(a+b+c+d)*x[j]
+  }
+  out[row]=sum
+ }
+}
+`
+	mod := compile(t, src)
+	for _, optimize := range []bool{false, true} {
+		if optimize {
+			ir.OptimizeModule(mod, ir.OptOptions{})
+		}
+		code, err := ptx.EmitWithGroups(mod, "sm_75", 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range strings.Split(code, ".visible .entry ")[1:] {
+			if strings.Contains(entry, "cvt.rn.f32.u32") || strings.Count(entry, "shr.u32 %u") != 3 || strings.Count(entry, "or.b32 %u") != 12 {
+				t.Fatal("expected one upper half per iteration and four centered fields")
+			}
+			tail := entry
+			for _, token := range []string{"setp.ge.u32 %p, %j, %cols", "@%p bra kd_reduce;", "kd_col:", "sub.u32 %left, %cols, %j;", "setp.le.u32 %p, %left, 32;", "@%p bra kd_tail;", "ld.global.u32", "add.rn.f32 %sum, %sum", "add.u32 %j, %j, 32;", "ld.global.u32", "add.rn.f32 %sum, %sum", "setp.le.u32 %p, %left, 64;", "@%p bra kd_reduce;", "add.u32 %j, %j, 32;", "bra kd_col;", "kd_tail:", "ld.global.u32", "add.rn.f32 %sum, %sum", "kd_reduce:"} {
+				_, rest, ok := strings.Cut(tail, token)
+				if !ok {
+					t.Fatalf("missing or misplaced %s", token)
+				}
+				tail = rest
+			}
+		}
+		assemble(t, "sm_75", code)
+	}
+	// Non-centered fields retain the ordinary conversion and original loop.
+	other := compile(t, strings.ReplaceAll(src, "-8.0f32", "-8.25f32"))
+	code, err := ptx.Emit(other, "sm_75")
+	if err != nil || strings.Contains(code, "kd_tail:") || strings.Count(code, "cvt.rn.f32.u32") != 4 {
+		t.Fatalf("unexpected fallback: %v", err)
+	}
+}
