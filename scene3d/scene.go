@@ -12,13 +12,14 @@ type ObjectID int
 
 // Object binds a mesh, material, and scene-graph transform node.
 type Object struct {
-	ID       ObjectID
-	Name     string
-	NodeID   int32
-	Mesh     Mesh
-	Material Material
-	Visible  bool
-	SpinRate float32 // optional Y-axis radians/sec for Step(dt)
+	ID        ObjectID
+	Name      string
+	NodeID    int32
+	Mesh      Mesh
+	Material  Material
+	Visible   bool
+	SpinRate  float32 // optional Y-axis radians/sec for Step(dt)
+	instances instanceStream
 }
 
 // Scene is Kuda's standalone retained 3D scene graph backed by std/gfx3d's
