@@ -227,10 +227,17 @@ func cli_input(cmd: str, backend: str, flag: bool, blob: []u8, input: str, out: 
 
 // pkg_parse_manifest reuses its slabs. Retain names, directories and edge
 // policies across reads, then check ceilings in dependency-first order.
+// A span always points into cli_text. Never retain a view of the manifest
+// arena or of the caller's path after the call that supplied it.
+struct CliSpan {
+    start: u32,
+    size: u32,
+}
+
 var cli_text: [262144]u8
 var cli_used: usize
-var cli_dirs: [128]str
-var cli_names: [128]str
+var cli_dirs: [128]CliSpan
+var cli_names: [128]CliSpan
 var cli_uses: [128]u64
 var cli_nodes: u32
 var cli_parent: [1024]u32
@@ -238,8 +245,8 @@ var cli_dep: [1024]u32
 var cli_flags: [1024]u32
 var cli_caps: [1024]u64
 var cli_edges: u32
-var cli_dep_name: [1024]str
-var cli_dep_dir: [1024]str
+var cli_dep_name: [1024]CliSpan
+var cli_dep_dir: [1024]CliSpan
 var cli_seen: [128]bool
 
 func cli_append(text: str) {
@@ -251,17 +258,29 @@ func cli_append(text: str) {
     }
 }
 
-func cli_join(a: str, b: str, c: str) -> str {
+func cli_store(a: str, b: str, c: str) -> CliSpan {
     let start: usize = cli_used
-    if start + a.len + b.len + c.len > 262144usize { return "" }
+    var left = cli_text.len - start
+    if a.len > left { return CliSpan.{ size: 0 }; }
+    left = left - a.len
+    if b.len > left || c.len > left - b.len { return CliSpan.{ size: 0 }; }
     cli_append(a)
     cli_append(b)
     cli_append(c)
-    return str.from_bytes(cli_text[start..cli_used])
+    return CliSpan.{ start: start as u32, size: (cli_used - start) as u32 }
 }
 
-func cli_add_node(dir: str, name: str) -> u32 {
-    if cli_nodes >= PKG_MAX_NODES || dir.len == 0 || dir.len >= 4096 { return PKG_ERR_OVERFLOW }
+func cli_string(span: CliSpan) -> str {
+    let start = span.start as usize
+    return str.from_bytes(cli_text[start..start + (span.size as usize)])
+}
+
+func cli_join(a: str, b: str, c: str) -> str {
+    return cli_string(cli_store(a, b, c))
+}
+
+func cli_add_node(dir: CliSpan, name: CliSpan) -> u32 {
+    if cli_nodes >= PKG_MAX_NODES || dir.size == 0 || dir.size >= 4096 { return PKG_ERR_OVERFLOW }
     cli_dirs[cli_nodes] = dir
     cli_names[cli_nodes] = name
     cli_nodes = cli_nodes + 1
@@ -269,21 +288,24 @@ func cli_add_node(dir: str, name: str) -> u32 {
 }
 
 func cli_dependencies(id: u32, src: []u8, m: ManifestSummary) -> u32 {
-    let dir: str = cli_dirs[id]
+    let dir = cli_string(cli_dirs[id])
     let name: str = str.from_bytes(src[m.name_start..m.name_end])
     if name.len == 0 && m.member_count == 0 { return PKG_ERR_PARSE }
-    if cli_names[id].len > 0 && cli_names[id] != name { return PKG_ERR_PARSE }
-    cli_names[id] = cli_join(name, "", "")
-    if name.len > 0 && cli_names[id].len == 0 { return PKG_ERR_OVERFLOW }
+    if cli_names[id].size > 0 {
+        if cli_string(cli_names[id]) != name { return PKG_ERR_PARSE }
+    } else {
+        cli_names[id] = cli_store(name, "", "")
+        if name.len > 0 && cli_names[id].size == 0 { return PKG_ERR_OVERFLOW }
+    }
     var i: u32 = 0
     while i < id {
-        if cli_names[i] == name { return 5011u32 }
+        if cli_string(cli_names[i]) == name { return 5011u32 }
         i = i + 1
     }
     i = 0
     while i < m.member_count {
         let member: str = str.from_bytes(src[pkg_ws_member_start(i)..pkg_ws_member_end(i)])
-        let rc: u32 = cli_add_node(cli_join(dir, member, "/"), "")
+        let rc: u32 = cli_add_node(cli_store(dir, member, "/"), CliSpan.{size:0})
         if rc != PKG_OK { return rc }
         i = i + 1
     }
@@ -292,13 +314,13 @@ func cli_dependencies(id: u32, src: []u8, m: ManifestSummary) -> u32 {
         if cli_edges >= PKG_MAX_EDGES { return PKG_ERR_OVERFLOW }
         let dep: str = str.from_bytes(src[pkg_dep_name_start(i)..pkg_dep_name_end(i)])
         let path: str = str.from_bytes(src[pkg_dep_path_start(i)..pkg_dep_path_end(i)])
-        cli_dep_name[cli_edges] = cli_join(dep, "", "")
-        if cli_dep_name[cli_edges].len == 0 { return PKG_ERR_OVERFLOW }
+        cli_dep_name[cli_edges] = cli_store(dep, "", "")
+        if cli_dep_name[cli_edges].size == 0 { return PKG_ERR_OVERFLOW }
         if path.len > 0 {
             var base: str = dir
             if path[0] == 47u8 { base = "" }
-            cli_dep_dir[cli_edges] = cli_join(base, path, "/")
-            if cli_dep_dir[cli_edges].len == 0 { return PKG_ERR_OVERFLOW }
+            cli_dep_dir[cli_edges] = cli_store(base, path, "/")
+            if cli_dep_dir[cli_edges].size == 0 { return PKG_ERR_OVERFLOW }
         }
         cli_parent[cli_edges] = id
         cli_flags[cli_edges] = pkg_dep_flags(i)
@@ -312,13 +334,13 @@ func cli_dependencies(id: u32, src: []u8, m: ManifestSummary) -> u32 {
 // Resolve edges only after all workspace members have supplied their names.
 // An external dependency adds one more local manifest to the queue.
 func cli_resolve(edge: u32) -> u32 {
-    let name: str = cli_dep_name[edge]
+    let name = cli_string(cli_dep_name[edge])
     var child: u32 = 0
-    while child < cli_nodes && cli_names[child] != name { child = child + 1 }
+    while child < cli_nodes && cli_string(cli_names[child]) != name { child = child + 1 }
     cli_dep[edge] = child
     if child < cli_nodes { return PKG_OK }
-    if cli_dep_dir[edge].len == 0 { return PKG_ERR_PARSE }
-    return cli_add_node(cli_dep_dir[edge], name)
+    if cli_dep_dir[edge].size == 0 { return PKG_ERR_PARSE }
+    return cli_add_node(cli_dep_dir[edge], cli_dep_name[edge])
 }
 
 func cli_graph(allow: u64) -> u32 {
@@ -473,7 +495,7 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
         if pkg_read_quoted(lock, eq + 1, end) != end { return PKG_ERR_TAMPER }
         let value: str = str.from_bytes(lock[g_pkg_qs..g_pkg_qe])
         if is_name {
-            active = value == cli_names[id]
+            active = value == cli_string(cli_names[id])
             if active && checked { return PKG_ERR_TAMPER }
         } else if is_manifest {
             if checked || cli_digest(manifest, value) != PKG_OK { return PKG_ERR_TAMPER }
@@ -492,7 +514,7 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
 }
 
 func cli_files(id: u32, manifest: []u8, lock: []u8) -> !u32 uses /fs:ro {
-    var dir: str = cli_dirs[id]
+    var dir = cli_string(cli_dirs[id])
     let sub: str = cli_join(dir, "src/", "")
     if sub.len == 0 { return PKG_ERR_OVERFLOW }
     if fs.exists(sub) { dir = sub }
@@ -502,7 +524,7 @@ func cli_files(id: u32, manifest: []u8, lock: []u8) -> !u32 uses /fs:ro {
     }
     // The native FS surface has no directory iterator. Without a lock,
     // inspect conventional entry points and the package-named source.
-    let named: str = cli_join(cli_names[id], ".kd", "")
+    let named: str = cli_join(cli_string(cli_names[id]), ".kd", "")
     if named.len == 0 { return PKG_ERR_OVERFLOW }
     let a: u32 = cli_read_source(id, dir, named, "")?
     if a != PKG_OK { return a }
@@ -524,7 +546,7 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
             continue
         }
         var file: str = path
-        if id > 0 { file = cli_join(cli_dirs[id], "kuda.toml", "") }
+        if id > 0 { file = cli_join(cli_string(cli_dirs[id]), "kuda.toml", "") }
         if !fs.exists(file) {
             eprintln("kudac: missing manifest {}", file)
             return PKG_ERR_PARSE
@@ -537,13 +559,13 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
             if rc != PKG_OK { return rc }
             if id == 0 {
                 allow = m.caps_mask
-                println("package={} deps={} members={} targets={}", cli_names[id], m.dep_count, m.member_count, m.target_count)
+                println("package={} deps={} members={} targets={}", cli_string(cli_names[id]), m.dep_count, m.member_count, m.target_count)
             }
-            if cli_names[id].len > 0 {
+            if cli_names[id].size > 0 {
                 let status: u32 = cli_files(id, raw, lock)?
                 if status != PKG_OK { return status }
                 if !cli_seen[id] && (id > 0 || allow != 0u64) {
-                    eprintln("kudac: no source found for {}, provide a kuda.lock with source digests", cli_names[id])
+                    eprintln("kudac: no source found for {}, provide a kuda.lock with source digests", cli_string(cli_names[id]))
                     return PKG_ERR_PARSE
                 }
             }
@@ -558,7 +580,7 @@ func cli_pkg(path: str) -> !i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     while cut > 0 && path[cut - 1] != 47u8 { cut = cut - 1 }
     var dir: str = "./"
     if cut > 0 { dir = str.slice(path, 0, cut) }
-    let root: u32 = cli_add_node(dir, "")
+    let root: u32 = cli_add_node(cli_store(dir, "", ""), CliSpan.{size:0})
     if root != PKG_OK { return 2 }
     let sibling: str = cli_join(dir, "kuda.lock", "")
     var rc: u32 = PKG_OK

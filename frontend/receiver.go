@@ -99,7 +99,8 @@ func (c *checker) receiverMethod(base ir.Type, field string, pos ir.Pos) *Method
 	if sig == nil {
 		return nil
 	}
-	mi := &MethodInfo{FnName: name, SelfTy: sig.Params[0].Type, Sig: sig}
+	mi := &MethodInfo{FnName: name, SelfTy: sig.Params[0].Type, Sig: sig,
+		viewField: directViewField(tmpl.Body, tmpl.Params[0].Name)}
 	c.cf.Methods[key] = mi
 	return mi
 }

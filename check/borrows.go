@@ -10,14 +10,67 @@ import (
 // borrowCheck supplies resolved HIR types and lexical bindings to the same
 // range and lifetime checks as the compiler. Nothing is cached across forks.
 type borrowCheck struct {
-	file     *FileIndex
-	resolve  func(*FileIndex, string, string) (*DeclHIR, bool)
-	emit     func(string, int, int, string, string)
-	shapes   map[string]frontend.BorrowShape
-	bindings map[string]*frontend.BorrowBinding
-	values   map[*ExprHIR]frontend.BorrowValue
-	types    map[*ExprHIR]string
-	level    int
+	file      *FileIndex
+	resolve   func(*FileIndex, string, string) (*DeclHIR, bool)
+	emit      func(string, int, int, string, string)
+	shapes    map[string]frontend.BorrowShape
+	bindings  map[string]*frontend.BorrowBinding
+	values    map[*ExprHIR]frontend.BorrowValue
+	types     map[*ExprHIR]string
+	receivers map[*ExprHIR]receiverBorrow
+	level     int
+}
+
+// Method calls implicitly supply their receiver as the first argument.
+// Keep this per check, since the same HIR may have a different binding in a fork.
+type receiverBorrow struct {
+	value     frontend.BorrowValue
+	output    string
+	viewField string
+}
+
+func (b *borrowCheck) receiver(e *ExprHIR, raw, base string, md *DeclHIR) {
+	r := receiverBorrow{value: b.values[e.Left]}
+	self := md.Receiver.Type
+	mutable := strings.HasPrefix(self, "&mut ")
+	if raw == base && strings.HasPrefix(self, "&") {
+		r.value = r.value.Address(mutable)
+	}
+	if mutable {
+		r.output = base
+	}
+	if name := accessorField(md); name != "" {
+		if sd, ok := resolveTypeDecl(b.file, base, b.resolve); ok {
+			for _, field := range sd.Fields {
+				if field.Name == name && (field.Type == "str" || strings.HasPrefix(field.Type, "[]")) {
+					r.viewField = name
+				}
+			}
+		}
+	}
+	if b.receivers == nil {
+		b.receivers = make(map[*ExprHIR]receiverBorrow)
+	}
+	b.receivers[e] = r
+}
+
+// Match frontend.directViewField. Inline arrays must keep their receiver
+// address as a possible source, even if their elements are themselves views.
+func accessorField(md *DeclHIR) string {
+	if md.Receiver == nil || len(md.Body) != 1 || md.TailExpr != nil || md.Body[0].Kind != StmtReturn {
+		return ""
+	}
+	e := md.Body[0].Expr
+	if e != nil && e.Kind == ExprCall && e.Op == "." && len(e.Args) == 0 && (e.Name == "as_str" || e.Name == "bytes") {
+		e = e.Left
+	}
+	if e != nil && e.Kind == ExprSlice {
+		e = e.Left
+	}
+	if e != nil && e.Kind == ExprField && e.Left != nil && e.Left.Kind == ExprIdent && e.Left.Name == md.Receiver.Name {
+		return e.Name
+	}
+	return ""
 }
 
 func newBorrowCheck(fi *FileIndex, resolve func(*FileIndex, string, string) (*DeclHIR, bool), emit func(string, int, int, string, string)) *borrowCheck {
@@ -38,6 +91,8 @@ func (b *borrowCheck) shape(t string) frontend.BorrowShape {
 	ty := expandTypeAlias(b.file, unwrapResultOpt(t), b.resolve)
 	var s frontend.BorrowShape
 	switch {
+	case ty == "str":
+		s = frontend.BorrowShape{{String: true}}
 	case strings.HasPrefix(ty, "[]"), strings.HasPrefix(ty, "&"):
 		s = frontend.BorrowShape{{Reference: strings.HasPrefix(ty, "&"), Mutable: strings.HasPrefix(ty, "[]mut ") || strings.HasPrefix(ty, "&mut ")}}
 	case fixedArrayElemType(ty) != "":
@@ -112,7 +167,11 @@ func (b *borrowCheck) record(e *ExprHIR, ty, expected string) {
 			}
 		}
 	case ExprSlice:
-		v = left.Slice(b.values[e.Right], b.values[e.Extra], strings.HasPrefix(ty, "[]mut "))
+		if ty == "str" {
+			v = left.StringSlice(b.values[e.Right], b.values[e.Extra])
+		} else {
+			v = left.Slice(b.values[e.Right], b.values[e.Extra], strings.HasPrefix(ty, "[]mut "))
+		}
 	case ExprUnary:
 		switch e.Op {
 		case "&", "&mut":
@@ -122,6 +181,11 @@ func (b *borrowCheck) record(e *ExprHIR, ty, expected string) {
 		}
 	case ExprTry, ExprCast:
 		v = left.As(b.shape(ty))
+	case ExprBinary:
+		if e.Op == "??" {
+			v.Join(left)
+			v.Join(b.values[e.Right])
+		}
 	case ExprStructLit:
 		for _, f := range e.Fields {
 			field := b.values[f.Value]
@@ -144,7 +208,10 @@ func (b *borrowCheck) record(e *ExprHIR, ty, expected string) {
 			v = left.Allocation(b.shape(ty))
 		default:
 			var args []frontend.BorrowValue
-			if e.Op == "." && b.types[e.Left] != "" {
+			r, method := b.receivers[e]
+			if method {
+				args = append(args, r.value)
+			} else if e.Op == "." && b.types[e.Left] != "" {
 				args = append(args, left)
 			}
 			for i, a := range e.Args {
@@ -160,12 +227,24 @@ func (b *borrowCheck) record(e *ExprHIR, ty, expected string) {
 				}
 				args = append(args, arg)
 			}
+			if r.output != "" {
+				if msg := frontend.CheckViewOutput(b.shape(r.output), args, 0); msg != "" {
+					b.emit("KD3002", e.Line, e.Col, msg, "keep the receiver and its views in the same scope")
+				}
+			}
 			for i, a := range e.Args {
-				if dst, ok := strings.CutPrefix(b.types[a], "&mut "); ok {
+				dst, ok := strings.CutPrefix(b.types[a], "&mut ")
+				if !ok {
+					dst, ok = strings.CutPrefix(b.types[a], "[]mut ")
+				}
+				if ok {
 					if msg := frontend.CheckViewOutput(b.shape(dst), args, len(args)-len(e.Args)+i); msg != "" {
 						b.emit("KD3002", e.Line, e.Col, msg, "keep the destination and its views in the same scope")
 					}
 				}
+			}
+			if r.viewField != "" && (ty == "str" || strings.HasPrefix(ty, "[]")) {
+				args[0] = args[0].ViewSource(r.viewField)
 			}
 			v = frontend.BorrowCallResult(b.shape(ty), args)
 		}
@@ -295,6 +374,9 @@ func usesParam(e *ExprHIR, param string) bool {
 // A caller can depend on whether a function reads the previous contents of
 // an output struct. Ordinary body edits still only invalidate the edited decl.
 func (b *borrowCheck) hasViewOutput(d *DeclHIR) bool {
+	if d.Receiver != nil && (d.ExplicitRet == "str" || strings.HasPrefix(d.ExplicitRet, "[]")) {
+		return true
+	}
 	for _, p := range d.Params {
 		if dst, ok := strings.CutPrefix(p.Type, "&mut "); ok && b.shape(dst).HasFields() {
 			return true

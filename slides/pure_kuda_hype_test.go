@@ -181,6 +181,12 @@ func TestPureKudaHype(t *testing.T) {
 	t.Run("ParseDeck", func(t *testing.T) {
 		src := append(read(t, "deck.kd"), `
 func main() -> i32 uses /fs:ro {
+    var buf: [6]u8
+    let md = "# Song"
+    for i in 0..buf.len { buf[i] = md[i] }
+    if ParseDeck(buf[..].as_str()) != 0 { return 8 }
+    buf[2] = 88
+    if Lines[0].content != "Song" { return 9 }
     let status = LoadDeck(os.argv(1))?
     if status != 0 || DeckCount != 4 { return 1 }
     let badge = Lines[Slides[3].first+1]

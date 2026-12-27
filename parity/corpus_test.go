@@ -27,6 +27,15 @@ func corpus(t *testing.T) []program {
 		t.Fatal("missing std.core")
 	}
 	return []program{
+		{"array_len", "i64", `var a: [8]i64
+var calls: i64
+func row() -> usize {
+    calls = calls + 1
+    return 1
+}`, `    var m: [2][9]i32
+    var b: [3]u32
+    let n = m[row()].len
+    return (a.len as i64)*1000 + (b.len as i64)*100 + (n as i64)*10 + calls + x`, 8394},
 		{"clipped_views", "i64", "", `    var data: [6]i64
     data[4] = 8
     let a = data[1..5]
