@@ -1021,6 +1021,22 @@ func (c *checker) parseFnAttrs(attrs []Attr, fnName string) (ir.Target, string, 
 			} else {
 				names = append(names, "step")
 			}
+		case "law", "equiv_to":
+			var parts []string
+			for _, arg := range a.Args {
+				if arg.Key != "" {
+					parts = append(parts, fmt.Sprintf("%s=%s", arg.Key, arg.Value))
+				} else if arg.IsStr {
+					parts = append(parts, fmt.Sprintf("%q", arg.Value))
+				} else if arg.Value != "" {
+					parts = append(parts, arg.Value)
+				}
+			}
+			if len(parts) > 0 {
+				names = append(names, fmt.Sprintf("%s(%s)", a.Name, strings.Join(parts, ",")))
+			} else {
+				names = append(names, a.Name)
+			}
 		default:
 			names = append(names, a.Name)
 		}
@@ -1568,7 +1584,10 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		tgtTy, tgtDepth := c.checkExprWithDepth(s.Target, ctx, ir.TyInvalid)
 		valTy, valDepth := c.checkExprWithDepth(s.Value, ctx, tgtTy)
 		if ue, ok := s.Target.(*UnaryExpr); ok && ue.Op == "*" {
-			opTy, _ := c.checkExprWithDepth(ue.Operand, ctx, ir.TyInvalid)
+			opTy, ok := c.cf.ExprTypes[ue.Operand]
+			if !ok {
+				opTy, _ = c.checkExprWithDepth(ue.Operand, ctx, ir.TyInvalid)
+			}
 			if (opTy.Kind == ir.TypeRef || opTy.Kind == ir.TypePtr) && !opTy.Mutable {
 				c.errf(s.Pos, "KD3005", "declare the parameter or binding as `&mut T` or `*mut T` to mutate through it",
 					"cannot assign through immutable %s", opTy)
