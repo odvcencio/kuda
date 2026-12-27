@@ -504,6 +504,14 @@ func exprHasConcurrency(ex ir.Expr) bool {
 				return true
 			}
 		}
+	case *ir.TupleLit:
+		for _, el := range x.Elems {
+			if exprHasConcurrency(el) {
+				return true
+			}
+		}
+	case *ir.TupleGet:
+		return exprHasConcurrency(x.Base)
 	case *ir.MakeEnum:
 		for _, p := range x.Payload {
 			if exprHasConcurrency(p) {

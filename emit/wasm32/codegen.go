@@ -1348,8 +1348,8 @@ func (c *fnCompiler) emitTypedLoad(kind ir.TypeKind, addr ir.Expr, offset uint32
 		c.emitSIMD(simdV128Load)
 		writeULEB(&c.code, 0)
 		writeULEB(&c.code, uint64(offset))
-	case ir.TypeStruct, ir.TypeArray, ir.TypeMat4f:
-		// Nested struct/array field evaluates to its linear-memory address (base + offset).
+	case ir.TypeStruct, ir.TypeArray, ir.TypeMat4f, ir.TypeTuple:
+		// Nested struct/array/tuple field evaluates to its linear-memory address (base + offset).
 		if offset > 0 {
 			c.emitI32Const(int32(offset))
 			c.code.WriteByte(0x6A)
@@ -1375,8 +1375,8 @@ func (c *fnCompiler) emitTypedStore(kind ir.TypeKind, addr ir.Expr, offset uint3
 		}
 	}
 
-	// Struct / Array / Mat4f copy by value in linear memory
-	if eff == ir.TypeStruct || eff == ir.TypeArray || eff == ir.TypeMat4f {
+	// Struct / Array / Mat4f / Tuple copy by value in linear memory
+	if eff == ir.TypeStruct || eff == ir.TypeArray || eff == ir.TypeMat4f || eff == ir.TypeTuple {
 		sz, _, ok := ir.TypeSizeAlign(val.Type(), 4, c.mctx.structs, c.mctx.enums)
 		if !ok {
 			return fmt.Errorf("cannot determine byte size for aggregate store of %s", val.Type())
@@ -1706,6 +1706,10 @@ func (c *fnCompiler) emitExpr(ex ir.Expr) error {
 		return c.emitIndexGet(v)
 	case *ir.StructLit:
 		return c.emitStructLit(v)
+	case *ir.TupleLit:
+		return c.emitTupleLit(v)
+	case *ir.TupleGet:
+		return c.emitTupleGet(v)
 	case *ir.ArrayLit:
 		return c.emitArrayLit(v)
 	case *ir.MakeEnum:
@@ -2674,6 +2678,37 @@ func (c *fnCompiler) emitStructLit(v *ir.StructLit) error {
 	}
 	c.emitLocalGet(ptrLoc)
 	return nil
+}
+
+func (c *fnCompiler) emitTupleLit(v *ir.TupleLit) error {
+	fields, sz, _, ok := ir.TupleLayout(v.Ty, 4, c.mctx.structs, c.mctx.enums)
+	if !ok {
+		return fmt.Errorf("TupleLit invalid type %s", v.Ty)
+	}
+	ptrLoc := c.emitArenaBumpConst(sz)
+	c.emitLocalGet(ptrLoc)
+	c.emitI32Const(0)
+	c.emitI32Const(int32(sz))
+	c.code.Write([]byte{0xFC, 0x0B, 0x00}) // memory.fill
+	baseRef := &rawLocalAddrExpr{localID: ptrLoc}
+	for i, el := range v.Elems {
+		if i >= len(fields) {
+			break
+		}
+		if err := c.emitTypedStore(fields[i].Type.Kind, baseRef, fields[i].Offset, el); err != nil {
+			return err
+		}
+	}
+	c.emitLocalGet(ptrLoc)
+	return nil
+}
+
+func (c *fnCompiler) emitTupleGet(v *ir.TupleGet) error {
+	off := v.Offset
+	if fields, _, _, ok := ir.TupleLayout(v.Base.Type(), 4, c.mctx.structs, c.mctx.enums); ok && int(v.Index) < len(fields) {
+		off = fields[v.Index].Offset
+	}
+	return c.emitTypedLoad(v.Ty.Kind, v.Base, off, v.Ty)
 }
 
 func (c *fnCompiler) emitArrayLit(v *ir.ArrayLit) error {
@@ -3955,7 +3990,7 @@ func (c *fnCompiler) emitMemEq(m *ir.MemEq) error {
 
 func returnsArenaAggregate(t ir.Type, enums map[string]*ir.EnumDef) bool {
 	switch t.Kind {
-	case ir.TypeStruct, ir.TypeArray, ir.TypeMat4f, ir.TypePtr, ir.TypeRef:
+	case ir.TypeStruct, ir.TypeArray, ir.TypeMat4f, ir.TypeTuple, ir.TypePtr, ir.TypeRef:
 		return true
 	case ir.TypeEnum:
 		if enums != nil {
@@ -3981,11 +4016,11 @@ func usesImplicitStackAlloc(stmts []ir.Stmt, enums map[string]*ir.EnumDef) bool 
 			return
 		}
 		switch ex := e.(type) {
-		case *ir.StructLit, *ir.ArrayLit:
+		case *ir.StructLit, *ir.ArrayLit, *ir.TupleLit:
 			found = true
 		case *ir.ConstNull:
 			t := ex.Type()
-			if t.Kind == ir.TypeStruct || t.Kind == ir.TypeArray {
+			if t.Kind == ir.TypeStruct || t.Kind == ir.TypeArray || t.Kind == ir.TypeTuple {
 				found = true
 			} else if t.Kind == ir.TypeEnum && enums != nil {
 				if ed := enums[t.Name]; ed != nil && ed.HasPayload {
@@ -4140,7 +4175,7 @@ func isSpillableScalarLocal(t ir.Type, enums map[string]*ir.EnumDef) bool {
 }
 
 func valueInMemory(t ir.Type, enums map[string]*ir.EnumDef) bool {
-	return t.Kind == ir.TypeStruct || t.Kind == ir.TypeArray || t.Kind == ir.TypeMat4f ||
+	return t.Kind == ir.TypeStruct || t.Kind == ir.TypeArray || t.Kind == ir.TypeMat4f || t.Kind == ir.TypeTuple ||
 		t.Kind == ir.TypeEnum && enums[t.Name] != nil && enums[t.Name].HasPayload
 }
 
@@ -4213,6 +4248,12 @@ func collectFrameSlots(fn *ir.Func, enums map[string]*ir.EnumDef, globals map[in
 			for _, el := range ex.Elems {
 				walkE(el)
 			}
+		case *ir.TupleLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *ir.TupleGet:
+			walkE(ex.Base)
 		case *ir.MakeEnum:
 			for _, p := range ex.Payload {
 				walkE(p)
@@ -4283,7 +4324,7 @@ func collectFrameSlots(fn *ir.Func, enums map[string]*ir.EnumDef, globals map[in
 			case *ir.LocalSet:
 				if !seen[s.LocalID] && valueInMemory(fn.LocalByID(s.LocalID).Type, enums) {
 					switch s.Val.(type) {
-					case *ir.StructLit, *ir.ArrayLit, *ir.MakeEnum, *ir.ConstNull:
+					case *ir.StructLit, *ir.ArrayLit, *ir.TupleLit, *ir.MakeEnum, *ir.ConstNull:
 						// Literal expressions already own fresh storage.
 					default:
 						seen[s.LocalID] = true

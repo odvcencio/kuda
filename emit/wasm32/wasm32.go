@@ -480,7 +480,7 @@ func wasmValType(t ir.Type, enums map[string]*ir.EnumDef) (byte, error) {
 		ir.TypeU16LE, ir.TypeU32LE, ir.TypeI16LE, ir.TypeI32LE,
 		ir.TypeU16BE, ir.TypeU32BE, ir.TypeI16BE, ir.TypeI32BE,
 		ir.TypeFid, ir.TypeIdx, ir.TypePtr, ir.TypeRef, ir.TypeChan, ir.TypeArena,
-		ir.TypeStruct, ir.TypeArray, ir.TypeMat4f, ir.TypeAny:
+		ir.TypeStruct, ir.TypeArray, ir.TypeMat4f, ir.TypeTuple, ir.TypeAny:
 		return valI32, nil
 	case ir.TypeU64, ir.TypeI64,
 		ir.TypeU64LE, ir.TypeI64LE, ir.TypeU64BE, ir.TypeI64BE,
@@ -630,6 +630,12 @@ func synthesizeImplicitExterns(mod *ir.Module) []*ir.ExternDecl {
 			for _, el := range ex.Elems {
 				walkE(el)
 			}
+		case *ir.TupleLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *ir.TupleGet:
+			walkE(ex.Base)
 		case *ir.MakeEnum:
 			for _, p := range ex.Payload {
 				walkE(p)

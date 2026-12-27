@@ -209,6 +209,12 @@ func (t *TypeRef) String() string {
 		return t.Name
 	case "chan":
 		return "chan<" + t.Elem.String() + ">"
+	case "tuple":
+		parts := make([]string, len(t.Args))
+		for i, a := range t.Args {
+			parts[i] = a.String()
+		}
+		return "(" + strings.Join(parts, ", ") + ")"
 	case "generic":
 		parts := make([]string, len(t.Args))
 		for i, a := range t.Args {
@@ -507,11 +513,17 @@ type Stmt interface {
 	StmtPos() ir.Pos
 }
 
+type TuplePattern struct {
+	Pos   ir.Pos
+	Names []string
+}
+
 type LetStmt struct {
 	Pos     ir.Pos
 	Mutable bool
 	IsVar   bool
 	Name    string
+	Pattern *TuplePattern
 	TypeRef *TypeRef
 	Value   Expr
 }
@@ -580,6 +592,7 @@ type ForStmt struct {
 	Pos       ir.Pos
 	Index     string // optional index var for `for i, x in iter`
 	Item      string
+	Pattern   *TuplePattern
 	IsRange   bool
 	IsPar     bool // true for `par for ...`
 	Inclusive bool
@@ -831,6 +844,22 @@ type ArrayLitExpr struct {
 }
 
 func (e *ArrayLitExpr) ExprPos() ir.Pos { return e.Pos }
+
+type TupleExpr struct {
+	Pos   ir.Pos
+	Elems []Expr
+}
+
+func (e *TupleExpr) ExprPos() ir.Pos { return e.Pos }
+
+type LambdaExpr struct {
+	Pos    ir.Pos
+	Params []ParamDecl
+	Expr   Expr
+	Body   *Block
+}
+
+func (e *LambdaExpr) ExprPos() ir.Pos { return e.Pos }
 
 type ParenExpr struct {
 	Pos   ir.Pos

@@ -409,6 +409,12 @@ func (vm *miriVM) zeroValue(ty ir.Type) MiriValue {
 			}
 		}
 		return vm.newFieldAlloc(ty, fields)
+	case ir.TypeTuple:
+		fields := make(map[string]MiriValue, len(ty.Fields))
+		for i, ft := range ty.Fields {
+			fields[fmt.Sprintf("f%d", i)] = vm.zeroValue(ft)
+		}
+		return vm.newFieldAlloc(ty, fields)
 	case ir.TypeArray:
 		n := int64(ty.ArrayLen)
 		a := vm.newAlloc(n, 0, true)
@@ -912,6 +918,33 @@ func (vm *miriVM) evalExpr(fr *miriFrame, e ir.Expr, pos ir.Pos) (MiriValue, boo
 			fields[f.Name] = vm.storeSlot(fields[f.Name], fv)
 		}
 		return vm.newFieldAlloc(x.Ty, fields), true
+	case *ir.TupleLit:
+		fields := make(map[string]MiriValue, len(x.Elems))
+		for i, el := range x.Elems {
+			ev, ok := vm.evalExpr(fr, el, pos)
+			if !ok {
+				return MiriValue{}, false
+			}
+			key := fmt.Sprintf("f%d", i)
+			fields[key] = vm.storeSlot(MiriValue{}, ev)
+		}
+		return vm.newFieldAlloc(x.Ty, fields), true
+	case *ir.TupleGet:
+		base, ok := vm.evalExpr(fr, x.Base, pos)
+		if !ok || !vm.checkInitialized(fn.Name, pos, base, "tuple base") {
+			return MiriValue{}, false
+		}
+		a, ok := vm.checkAllocAlive(fn.Name, pos, base)
+		if !ok {
+			return MiriValue{}, false
+		}
+		key := fmt.Sprintf("f%d", x.Index)
+		fv, found := a.fields[key]
+		if !found {
+			vm.fail(DiagMIRIUB, "uninit", fn.Name, pos, "missing tuple element %d", x.Index)
+			return MiriValue{}, false
+		}
+		return fv, true
 	case *ir.ArrayLit:
 		n := int64(len(x.Elems))
 		a := vm.newAlloc(n, 0, true)

@@ -764,7 +764,7 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		}
 		return "new Uint8Array([" + strings.Join(parts, ",") + "])"
 	case *ir.ConstNull:
-		if v.Ty.Kind == ir.TypeArray || v.Ty.Kind == ir.TypeStruct || v.Ty.Kind == ir.TypeEnum || v.Ty.Kind == ir.TypeSlice {
+		if v.Ty.Kind == ir.TypeArray || v.Ty.Kind == ir.TypeStruct || v.Ty.Kind == ir.TypeEnum || v.Ty.Kind == ir.TypeSlice || v.Ty.Kind == ir.TypeTuple {
 			return c.zeroValueJS(v.Ty)
 		}
 		return "null"
@@ -913,6 +913,14 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		return fmt.Sprintf("%s[%s]", base, index)
 	case *ir.StructLit:
 		return c.structLiteral(fn, locals, v)
+	case *ir.TupleLit:
+		fields := make([]string, len(v.Elems))
+		for i, el := range v.Elems {
+			fields[i] = fmt.Sprintf("f%d: %s", i, c.emitValue(fn, locals, el))
+		}
+		return "({ " + strings.Join(fields, ", ") + " })"
+	case *ir.TupleGet:
+		return fmt.Sprintf("(%s).f%d", c.emitValue(fn, locals, v.Base), v.Index)
 	case *ir.ArrayLit:
 		elems := make([]string, len(v.Elems))
 		for i, el := range v.Elems {
@@ -1336,7 +1344,7 @@ func floatLiteral(v float64, k ir.TypeKind) string {
 }
 
 func (c *emitCtx) formatGlobalInit(g *ir.Global) string {
-	if g.Type.Kind == ir.TypeArray || g.Type.Kind == ir.TypeOptional || g.Type.Kind == ir.TypeStruct {
+	if g.Type.Kind == ir.TypeArray || g.Type.Kind == ir.TypeOptional || g.Type.Kind == ir.TypeStruct || g.Type.Kind == ir.TypeTuple {
 		return c.zeroValueJS(g.Type)
 	}
 	if g.InitNull {
@@ -1401,6 +1409,12 @@ func (c *emitCtx) zeroValueJS(t ir.Type) string {
 			}
 			return "({ " + strings.Join(fields, ", ") + " })"
 		}
+	case ir.TypeTuple:
+		fields := make([]string, len(t.Fields))
+		for i, f := range t.Fields {
+			fields[i] = fmt.Sprintf("f%d: %s", i, c.zeroValueJS(f))
+		}
+		return "({ " + strings.Join(fields, ", ") + " })"
 	}
 	return defaultValJS(t)
 }

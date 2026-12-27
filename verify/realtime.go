@@ -399,6 +399,10 @@ func (s *rtScan) exprs(live int64, es ...ir.Expr) {
 			}
 		case *ir.ArrayLit:
 			walk(v.Elems...)
+		case *ir.TupleLit:
+			walk(v.Elems...)
+		case *ir.TupleGet:
+			walk(v.Base)
 		case *ir.MakeEnum:
 			walk(v.Payload...)
 		case *ir.TagOf:

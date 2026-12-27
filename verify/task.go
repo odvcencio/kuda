@@ -58,13 +58,14 @@ func VerifyModuleTasks(mod *ir.Module, parentGrants []string, parentBudget ir.Ta
 		if t.EnvSize > task.MaxEnvLen {
 			report("KD8106", "environment too large")
 		}
-		seenTypes := map[ir.Type]bool{}
+		seenTypes := map[string]bool{}
 		var check func(ir.Type)
 		check = func(ty ir.Type) {
-			if seenTypes[ty] {
+			key := ty.String()
+			if seenTypes[key] {
 				return
 			}
-			seenTypes[ty] = true
+			seenTypes[key] = true
 			if ty.IsLinear() {
 				report("KD8103", ty.String())
 				return
@@ -123,7 +124,7 @@ func VerifyModuleTasks(mod *ir.Module, parentGrants []string, parentBudget ir.Ta
 				return
 			}
 			if name == t.Name {
-				if len(fn.Params) != 1 || t.EnvType.Kind != ir.TypeStruct || fn.Params[0].Type != t.EnvType || fn.Ret != t.RetType {
+				if len(fn.Params) != 1 || t.EnvType.Kind != ir.TypeStruct || !fn.Params[0].Type.Equal(t.EnvType) || !fn.Ret.Equal(t.RetType) {
 					report("KD8105", "task signature differs from its wire contract")
 				} else if sd := mod.StructByName(t.EnvType.Name); sd != nil && (sd.Size != t.EnvSize || sd.Align == 0 || sd.Align != t.EnvAlign) {
 					report("KD8105", "task environment layout differs from its wire contract")

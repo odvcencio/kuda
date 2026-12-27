@@ -895,6 +895,18 @@ func (p *parser) parseTypeRef(n *gts.Node) *TypeRef {
 			Kind: "chan",
 			Elem: p.parseTypeRef(p.w.Field(n, "elem")),
 		}
+	case "tuple_type":
+		tr := &TypeRef{
+			Pos:  p.pos(n),
+			Kind: "tuple",
+		}
+		for i := 0; i < n.ChildCount(); i++ {
+			c := n.Child(i)
+			if c.IsNamed() && p.w.Type(c) != "comment" {
+				tr.Args = append(tr.Args, p.parseTypeRef(c))
+			}
+		}
+		return tr
 	case "generic_type":
 		tr := &TypeRef{
 			Pos:  p.pos(n),
@@ -1002,6 +1014,15 @@ func (p *parser) parseStmts(n *gts.Node) []Stmt {
 	switch p.w.Type(n) {
 	case "let_stmt", "var_stmt":
 		isVar := p.w.Type(n) == "var_stmt"
+		if patNode := p.w.Field(n, "pattern"); patNode != nil {
+			return []Stmt{&LetStmt{
+				Pos:     p.pos(n),
+				Mutable: isVar,
+				IsVar:   isVar,
+				Pattern: p.parseTuplePattern(patNode),
+				Value:   p.parseExpr(p.w.Field(n, "value")),
+			}}
+		}
 		var out []Stmt
 		for i := 0; i < n.ChildCount(); i++ {
 			sc := n.Child(i)
@@ -1106,6 +1127,9 @@ func (p *parser) parseStmt(n *gts.Node) Stmt {
 			Item:  p.w.Text(p.w.Field(n, "item")),
 			Body:  p.parseBlock(p.w.Field(n, "body")),
 		}
+		if patNode := p.w.Field(n, "pattern"); patNode != nil {
+			fs.Pattern = p.parseTuplePattern(patNode)
+		}
 		if rop := p.w.Field(n, "range_op"); rop != nil {
 			fs.IsRange = true
 			fs.Inclusive = p.w.Text(rop) == "..="
@@ -1186,6 +1210,20 @@ func (p *parser) parseStmt(n *gts.Node) Stmt {
 	default:
 		return nil
 	}
+}
+
+func (p *parser) parseTuplePattern(n *gts.Node) *TuplePattern {
+	if n == nil {
+		return nil
+	}
+	tp := &TuplePattern{Pos: p.pos(n)}
+	for i := 0; i < n.ChildCount(); i++ {
+		c := n.Child(i)
+		if c.IsNamed() && p.w.Type(c) != "comment" {
+			tp.Names = append(tp.Names, p.w.Text(c))
+		}
+	}
+	return tp
 }
 
 func (p *parser) parseIfExpr(n *gts.Node) *IfExpr {
@@ -1438,6 +1476,37 @@ func (p *parser) parseExpr(n *gts.Node) Expr {
 			}
 		}
 		return al
+	case "tuple_expr":
+		te := &TupleExpr{Pos: p.pos(n)}
+		for i := 0; i < n.ChildCount(); i++ {
+			c := n.Child(i)
+			if c.IsNamed() && p.w.Type(c) != "comment" {
+				te.Elems = append(te.Elems, p.parseExpr(c))
+			}
+		}
+		return te
+	case "lambda_expr":
+		le := &LambdaExpr{Pos: p.pos(n)}
+		for i := 0; i < n.ChildCount(); i++ {
+			c := n.Child(i)
+			if !c.IsNamed() || p.w.Type(c) == "comment" {
+				continue
+			}
+			if p.w.Type(c) == "lambda_param" {
+				le.Params = append(le.Params, ParamDecl{
+					Pos:     p.pos(c),
+					Name:    p.w.Text(p.w.Field(c, "name")),
+					TypeRef: p.parseTypeRef(p.w.Field(c, "type")),
+				})
+				continue
+			}
+			if p.w.Type(c) == "block" {
+				le.Body = p.parseBlock(c)
+			} else {
+				le.Expr = p.parseExpr(c)
+			}
+		}
+		return le
 	case "paren_expr":
 		return &ParenExpr{Pos: p.pos(n), Inner: p.parseExpr(p.w.Field(n, "inner"))}
 	case "if_expr":

@@ -106,6 +106,18 @@ func SuggestFix(code, sourceLine string) *AutoFix {
 		patch = "guard partial op explicitly (e.g. `if b == 0 { return 0; }`) or return `T ! Err`"
 	case "KD3205":
 		patch = "use defer or declare a fallible return type"
+	case "KD3301":
+		patch = "add explicit parameter types, e.g. `|x: i32| x + 1`"
+	case "KD3302":
+		patch = "keep the closure local or inline its computation before returning"
+	case "KD3303":
+		patch = "borrow the resource explicitly or avoid capturing linear handles"
+	case "KD3304":
+		patch = "match the tuple element count and use unique binding names"
+	case "KD3305":
+		patch = "use a valid iterator stage signature and consume each iterator pipeline once"
+	case "KD3306":
+		patch = "complete collection iteration before mutating the collection"
 	case "KD4201":
 		patch = "add minimal `uses /path:mode` clause to function signature"
 	case "KD4301":
@@ -782,6 +794,66 @@ var diagCatalog = []DiagDoc{
 		BadExample:  "pkg app\nfunc cleanup() {}\nfunc run() { errdefer cleanup(); }\n",
 		GoodExample: "pkg app\nfunc cleanup() {}\nfunc main() ! { errdefer cleanup(); fail 1; }\n",
 		Remediation: "Use defer for unconditional cleanup or declare a fallible return type.",
+	},
+	{
+		Code:        "KD3301",
+		Category:    "closures",
+		Severity:    "error",
+		Title:       "Closure parameter or return type cannot be inferred",
+		Summary:     "A lambda expression had a parameter or return type with no expected signature or explicit type annotation.",
+		BadExample:  "pkg app\nfunc demo() { let f = |x| x + 1; }\n",
+		GoodExample: "pkg app\nfunc demo() -> i32 {\n    let f = |x: i32| x + 1;\n    return f(1);\n}\n",
+		Remediation: "Annotate lambda parameters explicitly (`|x: i32| ...`) or pass the lambda where an expected element/callback type is known.",
+	},
+	{
+		Code:        "KD3302",
+		Category:    "closures",
+		Severity:    "error",
+		Title:       "Closure or captured view escapes its region",
+		Summary:     "Unboxed zero-allocation closures cannot be returned, stored in globals or escaping aggregates, sent over channels, or passed to opaque foreign calls.",
+		BadExample:  "pkg app\nfunc make_adder(k: i32) -> i32 {\n    let f = |x: i32| x + k;\n    return f;\n}\n",
+		GoodExample: "pkg app\nfunc add_with(x: i32, k: i32) -> i32 {\n    let f = |v: i32| v + k;\n    return f(x);\n}\n",
+		Remediation: "Keep closures within their defining scope and invoke them directly or via a fused iterator pipeline.",
+	},
+	{
+		Code:        "KD3303",
+		Category:    "closures",
+		Severity:    "error",
+		Title:       "Invalid linear capture or unsupported callback storage",
+		Summary:     "A closure implicitly captured a linear ownership handle (`Fid`, `Arena`, `chan<T>`) or attempted to discard a linear value with `_`.",
+		BadExample:  "pkg app\nfunc bad(c: chan<i32>) {\n    let f = |x: i32| x;\n    let _ = c;\n}\n",
+		GoodExample: "pkg app\nfunc ok(x: i32) -> i32 {\n    let f = |v: i32| v + x;\n    return f(1);\n}\n",
+		Remediation: "Do not implicitly capture linear handles inside closures or discard linear values with `_`.",
+	},
+	{
+		Code:        "KD3304",
+		Category:    "closures",
+		Severity:    "error",
+		Title:       "Tuple shape, binding count, or duplicate binding mismatch",
+		Summary:     "A tuple literal, type, or destructuring pattern had fewer than two elements, mismatched arity, or duplicate binding names.",
+		BadExample:  "pkg app\nfunc bad() -> i32 {\n    let (a, b, c) = (1, 2);\n    return a + b + c;\n}\n",
+		GoodExample: "pkg app\nfunc ok() -> i32 {\n    let (a, b) = (1, 2);\n    return a + b;\n}\n",
+		Remediation: "Match the number of bindings to the tuple arity and ensure each non-wildcard binding name is unique.",
+	},
+	{
+		Code:        "KD3305",
+		Category:    "iterators",
+		Severity:    "error",
+		Title:       "Consumed iterator reused or invalid stage signature",
+		Summary:     "An iterator pipeline stage received an invalid argument count/signature, or an iterator value was reused after being consumed.",
+		BadExample:  "pkg app\nfunc bad(xs: []i32) -> i32 {\n    return xs.iter().map().sum();\n}\n",
+		GoodExample: "pkg app\nfunc ok(xs: []i32) -> i32 {\n    return xs.iter().map(|x| x + 1).sum();\n}\n",
+		Remediation: "Pass the expected stage closure/argument and build a fresh `.iter()` pipeline for each traversal.",
+	},
+	{
+		Code:        "KD3306",
+		Category:    "iterators",
+		Severity:    "error",
+		Title:       "Structural mutation during collection iteration",
+		Summary:     "A collection or map was mutated (inserted into, removed from, or mutably aliased) while an active shared-borrow iterator scanned it.",
+		BadExample:  "pkg app\nfunc bad(xs: []mut i32) {\n    for x in xs {\n        xs[0] = x;\n    }\n}\n",
+		GoodExample: "pkg app\nfunc ok(xs: []i32) -> i32 {\n    var total: i32 = 0;\n    for x in xs {\n        total = total + x;\n    }\n    return total;\n}\n",
+		Remediation: "Finish iterating over the collection before mutating or rehashing it.",
 	},
 	{
 		Code:        "KD4200",

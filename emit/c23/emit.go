@@ -111,6 +111,7 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 		optTypes:     make(map[string]ir.Type),
 		resTypes:     make(map[string]ir.Type),
 		chanTypes:    make(map[string]ir.Type),
+		tupleTypes:   make(map[string]ir.Type),
 	}
 	for _, s := range workMod.Structs {
 		e.structsByNam[s.Name] = s
@@ -222,7 +223,7 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 	// Emit C `int main(void)` entrypoint wrapper if needed.
 	if opts.FactEntry != "" {
 		fn := e.funcsByNam[opts.FactEntry]
-		if fn == nil || len(fn.Params) > 1 || (len(fn.Params) == 1 && fn.Params[0].Type != ir.TyUsize) {
+		if fn == nil || len(fn.Params) > 1 || (len(fn.Params) == 1 && !fn.Params[0].Type.Equal(ir.TyUsize)) {
 			return nil, fmt.Errorf("invalid measurement entrypoint %q", opts.FactEntry)
 		}
 		name := e.funcCNames[opts.FactEntry]
@@ -273,6 +274,8 @@ type emitter struct {
 	resOrder   []string
 	chanTypes  map[string]ir.Type
 	chanOrder  []string
+	tupleTypes map[string]ir.Type
+	tupleOrder []string
 
 	curFunc        *ir.Func
 	deferStk       []deferEntry
@@ -457,6 +460,12 @@ func (e *emitter) typeKey(t ir.Type) string {
 		return "s_" + sanitizeCIdent(t.Name)
 	case ir.TypeEnum:
 		return "e_" + sanitizeCIdent(t.Name)
+	case ir.TypeTuple:
+		parts := make([]string, len(t.Fields))
+		for i, f := range t.Fields {
+			parts[i] = e.typeKey(f)
+		}
+		return "tup_" + strings.Join(parts, "_")
 	default:
 		return "i32"
 	}
@@ -560,6 +569,8 @@ func (e *emitter) cType(t ir.Type) string {
 		return e.structCName(t.Name)
 	case ir.TypeEnum:
 		return e.enumCName(t.Name)
+	case ir.TypeTuple:
+		return "kd_" + e.typeKey(t)
 	case ir.TypeArray:
 		// Callers declaring variables/fields should use cDecl; fallback pointer if used directly.
 		if t.Elem == nil {
@@ -639,6 +650,15 @@ func (e *emitter) registerType(t ir.Type) {
 			e.resTypes[k] = t
 			e.resOrder = append(e.resOrder, k)
 		}
+	case ir.TypeTuple:
+		for _, f := range t.Fields {
+			e.registerType(f)
+		}
+		k := e.typeKey(t)
+		if _, ok := e.tupleTypes[k]; !ok {
+			e.tupleTypes[k] = t
+			e.tupleOrder = append(e.tupleOrder, k)
+		}
 	}
 }
 
@@ -705,6 +725,14 @@ func (e *emitter) scanExprForTypes(ex ir.Expr) {
 		for _, el := range x.Elems {
 			e.scanExprForTypes(el)
 		}
+	case *ir.TupleLit:
+		e.registerType(x.Ty)
+		for _, el := range x.Elems {
+			e.scanExprForTypes(el)
+		}
+	case *ir.TupleGet:
+		e.registerType(x.Ty)
+		e.scanExprForTypes(x.Base)
 	case *ir.MakeEnum:
 		for _, p := range x.Payload {
 			e.scanExprForTypes(p)
@@ -852,7 +880,7 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 		case *ir.IndexGet:
 			scanExpr(x.Base)
 			scanExpr(x.Index)
-		case *ir.StructLit:
+			case *ir.StructLit:
 			for _, f := range x.Fields {
 				scanExpr(f.Val)
 			}
@@ -860,6 +888,12 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 			for _, el := range x.Elems {
 				scanExpr(el)
 			}
+		case *ir.TupleLit:
+			for _, el := range x.Elems {
+				scanExpr(el)
+			}
+		case *ir.TupleGet:
+			scanExpr(x.Base)
 		case *ir.MakeEnum:
 			for _, p := range x.Payload {
 				scanExpr(p)
@@ -1168,6 +1202,10 @@ func (e *emitter) emitTypes(b *strings.Builder) {
 			if t.ErrType != nil {
 				visitType(*t.ErrType)
 			}
+		case ir.TypeTuple:
+			for _, f := range t.Fields {
+				visitType(f)
+			}
 		}
 	}
 
@@ -1289,6 +1327,13 @@ func typeUsesUserDef(t ir.Type) bool {
 		return t.Elem != nil && typeUsesUserDef(*t.Elem)
 	case ir.TypeResult:
 		return (t.Elem != nil && typeUsesUserDef(*t.Elem)) || (t.ErrType != nil && typeUsesUserDef(*t.ErrType))
+	case ir.TypeTuple:
+		for _, f := range t.Fields {
+			if typeUsesUserDef(f) {
+				return true
+			}
+		}
+		return false
 	default:
 		return false
 	}
@@ -1302,6 +1347,13 @@ func typeUsesEnum(t ir.Type) bool {
 		return t.Elem != nil && typeUsesEnum(*t.Elem)
 	case ir.TypeResult:
 		return (t.Elem != nil && typeUsesEnum(*t.Elem)) || (t.ErrType != nil && typeUsesEnum(*t.ErrType))
+	case ir.TypeTuple:
+		for _, f := range t.Fields {
+			if typeUsesEnum(f) {
+				return true
+			}
+		}
+		return false
 	default:
 		return false
 	}
@@ -1317,6 +1369,14 @@ func (e *emitter) emitSliceTypedef(b *strings.Builder, k string, t ir.Type) {
 	} else {
 		fmt.Fprintf(b, "typedef struct { const %s *ptr; size_t len; } kd_%s;\n", elemCT, k)
 	}
+}
+
+func (e *emitter) emitTupleTypedef(b *strings.Builder, k string, t ir.Type) {
+	fmt.Fprintf(b, "typedef struct { ")
+	for i, ft := range t.Fields {
+		fmt.Fprintf(b, "%s; ", e.cDecl(ft, fmt.Sprintf("f%d", i)))
+	}
+	fmt.Fprintf(b, "} kd_%s;\n", k)
 }
 
 func (e *emitter) emitOptTypedef(b *strings.Builder, k string, t ir.Type) {
@@ -1371,6 +1431,14 @@ func (e *emitter) emitPreTypeCompoundTypedefs(b *strings.Builder) {
 		fmt.Fprintf(b, "typedef struct %s %s;\n", cname, cname)
 		wrote = true
 	}
+	for _, k := range e.tupleOrder {
+		t := e.tupleTypes[k]
+		if typeUsesUserDef(t) {
+			continue
+		}
+		e.emitTupleTypedef(b, k, t)
+		wrote = true
+	}
 	for _, k := range e.sliceOrder {
 		t := e.sliceTypes[k]
 		if t.Elem == nil || typeUsesEnum(*t.Elem) {
@@ -1402,6 +1470,14 @@ func (e *emitter) emitPreTypeCompoundTypedefs(b *strings.Builder) {
 
 func (e *emitter) emitCompoundTypedefs(b *strings.Builder) {
 	wrote := false
+	for _, k := range e.tupleOrder {
+		t := e.tupleTypes[k]
+		if !typeUsesUserDef(t) {
+			continue
+		}
+		e.emitTupleTypedef(b, k, t)
+		wrote = true
+	}
 	for _, k := range e.sliceOrder {
 		t := e.sliceTypes[k]
 		if t.Elem == nil || !typeUsesEnum(*t.Elem) {
@@ -1822,7 +1898,7 @@ func (e *emitter) zeroValue(t ir.Type) string {
 			return e.zeroValue(*t.Elem)
 		}
 		return fmt.Sprintf("(%s){0}", e.cType(t))
-	case ir.TypeStruct, ir.TypeSlice, ir.TypeStr, ir.TypeArena, ir.TypeMat4f, ir.TypeResult:
+	case ir.TypeStruct, ir.TypeSlice, ir.TypeStr, ir.TypeArena, ir.TypeMat4f, ir.TypeResult, ir.TypeTuple:
 		return fmt.Sprintf("(%s){0}", e.cType(t))
 	case ir.TypeArray:
 		return "{0}"
@@ -2764,6 +2840,24 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 				aiVar, idx, aiVar, baseTy.ArrayLen, base, aiVar), nil
 		}
 		return fmt.Sprintf("((%s)[(size_t)(%s)])", base, idx), nil
+
+	case *ir.TupleLit:
+		parts := make([]string, len(x.Elems))
+		for i, el := range x.Elems {
+			valStr, err := e.emitExpr(el)
+			if err != nil {
+				return "", err
+			}
+			parts[i] = fmt.Sprintf(".f%d = %s", i, valStr)
+		}
+		return fmt.Sprintf("((%s){ %s })", e.cType(x.Ty), strings.Join(parts, ", ")), nil
+
+	case *ir.TupleGet:
+		baseStr, err := e.emitExpr(x.Base)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("((%s).f%d)", baseStr, x.Index), nil
 
 	case *ir.StructLit:
 		sd := e.structsByNam[x.StructName]

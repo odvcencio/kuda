@@ -192,6 +192,12 @@ func walkFuncExprs(stmts []ir.Stmt, visit func(ir.Expr)) {
 			for _, el := range ex.Elems {
 				walkExpr(el)
 			}
+		case *ir.TupleLit:
+			for _, el := range ex.Elems {
+				walkExpr(el)
+			}
+		case *ir.TupleGet:
+			walkExpr(ex.Base)
 		case *ir.TagOf:
 			walkExpr(ex.Val)
 		case *ir.MemLoad:

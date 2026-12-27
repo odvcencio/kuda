@@ -512,6 +512,12 @@ func (bc *bridgeCollector) walkExpr(cs *contractState, pos ir.Pos, e ir.Expr) {
 		for _, el := range ex.Elems {
 			bc.walkExpr(cs, pos, el)
 		}
+	case *ir.TupleLit:
+		for _, el := range ex.Elems {
+			bc.walkExpr(cs, pos, el)
+		}
+	case *ir.TupleGet:
+		bc.walkExpr(cs, pos, ex.Base)
 	case *ir.MakeEnum:
 		for _, p := range ex.Payload {
 			bc.walkExpr(cs, pos, p)

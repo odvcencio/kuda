@@ -99,6 +99,12 @@ func collect(stmts []ir.Stmt, skip ir.Stmt, out, outer, addressed map[int]bool) 
 			for _, el := range x.Elems {
 				walkE(el)
 			}
+		case *ir.TupleLit:
+			for _, el := range x.Elems {
+				walkE(el)
+			}
+		case *ir.TupleGet:
+			walkE(x.Base)
 		case *ir.MakeEnum:
 			for _, p := range x.Payload {
 				walkE(p)

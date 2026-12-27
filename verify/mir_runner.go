@@ -416,6 +416,12 @@ func (vm *mirVM) arbitraryForType(ty ir.Type) mirVal {
 			}
 			return mirVal{kind: vkStruct, tyName: sd.Name, fields: flds}
 		}
+	case ir.TypeTuple:
+		flds := make(map[string]mirVal, len(ty.Fields))
+		for i, ft := range ty.Fields {
+			flds[fmt.Sprintf("f%d", i)] = vm.arbitraryForType(ft)
+		}
+		return mirVal{kind: vkStruct, tyName: ty.String(), fields: flds}
 	}
 	if ty.Kind == ir.TypeEnum {
 		if ed := vm.mod.EnumByName(ty.Name); ed != nil && len(ed.Variants) > 0 {
@@ -506,6 +512,12 @@ func zeroVal(ty ir.Type, mod *ir.Module) mirVal {
 			}
 		}
 		return mirVal{kind: vkStruct, tyName: ty.Name, fields: flds}
+	case ir.TypeTuple:
+		flds := make(map[string]mirVal, len(ty.Fields))
+		for i, ft := range ty.Fields {
+			flds[fmt.Sprintf("f%d", i)] = zeroVal(ft, mod)
+		}
+		return mirVal{kind: vkStruct, tyName: ty.String(), fields: flds}
 	default:
 		return mirVal{kind: vkInt}
 	}
@@ -1115,6 +1127,33 @@ func (vm *mirVM) evalExpr(e ir.Expr, locals map[int]mirVal) (mirVal, ctrlFlow, e
 			v.fields[f.Name] = fv
 		}
 		return v, cfNone, nil
+	case *ir.TupleLit:
+		v := zeroVal(ex.Ty, vm.mod)
+		v.kind = vkStruct
+		v.tyName = ex.Ty.String()
+		if v.fields == nil {
+			v.fields = make(map[string]mirVal, len(ex.Elems))
+		}
+		for i, el := range ex.Elems {
+			ev, cf, err := vm.evalExpr(el, locals)
+			if err != nil || cf != cfNone {
+				return ev, cf, err
+			}
+			v.fields[fmt.Sprintf("f%d", i)] = ev
+		}
+		return v, cfNone, nil
+	case *ir.TupleGet:
+		base, cf, err := vm.evalExpr(ex.Base, locals)
+		if err != nil || cf != cfNone {
+			return base, cf, err
+		}
+		if base.fields == nil {
+			return zeroVal(ex.Ty, vm.mod), cfNone, nil
+		}
+		if fv, ok := base.fields[fmt.Sprintf("f%d", ex.Index)]; ok {
+			return fv, cfNone, nil
+		}
+		return zeroVal(ex.Ty, vm.mod), cfNone, nil
 
 	case *ir.ArrayLit:
 		elems := make([]mirVal, len(ex.Elems))

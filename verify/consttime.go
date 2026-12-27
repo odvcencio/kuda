@@ -261,6 +261,12 @@ func ctBlockReadsAnyGlobal(stmts []ir.Stmt, taintedGlobals map[int]bool) bool {
 			for _, el := range ex.Elems {
 				walkE(el)
 			}
+		case *ir.TupleLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *ir.TupleGet:
+			walkE(ex.Base)
 		case *ir.MakeEnum:
 			for _, p := range ex.Payload {
 				walkE(p)
@@ -386,6 +392,15 @@ func ctExprTainted(ms *ctModuleState, fnName string, e ir.Expr) bool {
 			}
 		}
 		return false
+	case *ir.TupleLit:
+		for _, el := range ex.Elems {
+			if ctExprTainted(ms, fnName, el) {
+				return true
+			}
+		}
+		return false
+	case *ir.TupleGet:
+		return ctExprTainted(ms, fnName, ex.Base)
 	case *ir.MakeEnum:
 		for _, p := range ex.Payload {
 			if ctExprTainted(ms, fnName, p) {
@@ -518,6 +533,14 @@ func ctPropagateCallsInExpr(ms *ctModuleState, fnName string, e ir.Expr) bool {
 				changed = true
 			}
 		}
+	case *ir.TupleLit:
+		for _, el := range ex.Elems {
+			if ctPropagateCallsInExpr(ms, fnName, el) {
+				changed = true
+			}
+		}
+	case *ir.TupleGet:
+		return ctPropagateCallsInExpr(ms, fnName, ex.Base)
 	case *ir.MakeEnum:
 		for _, p := range ex.Payload {
 			if ctPropagateCallsInExpr(ms, fnName, p) {
@@ -876,6 +899,12 @@ func ctCheckExpr(ms *ctModuleState, fnName string, e ir.Expr, out *[]ConstTimeVi
 		for _, el := range ex.Elems {
 			ctCheckExpr(ms, fnName, el, out)
 		}
+	case *ir.TupleLit:
+		for _, el := range ex.Elems {
+			ctCheckExpr(ms, fnName, el, out)
+		}
+	case *ir.TupleGet:
+		ctCheckExpr(ms, fnName, ex.Base, out)
 	case *ir.MakeEnum:
 		for _, p := range ex.Payload {
 			ctCheckExpr(ms, fnName, p, out)

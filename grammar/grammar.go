@@ -531,6 +531,15 @@ func Grammar() *gg.Grammar {
 		gg.Sym("optional_type"),
 		gg.Sym("error_type"),
 		gg.Sym("generic_type"),
+		gg.Sym("tuple_type"),
+	))
+
+	g.Define("tuple_type", gg.Seq(
+		gg.Str("("),
+		gg.Field("first", gg.Sym("_type")),
+		gg.Str(","),
+		commaSep1("_tuple_types", gg.Sym("_type")),
+		gg.Str(")"),
 	))
 
 	g.Define("_cast_type", gg.Choice(
@@ -668,8 +677,23 @@ func Grammar() *gg.Grammar {
 		gg.Sym("expr_stmt"),
 	))
 
+	g.Define("tuple_bind", gg.Seq(
+		gg.Str("("),
+		gg.Field("first", gg.Sym("_var_ident")),
+		gg.Str(","),
+		commaSep1("_bind_list", gg.Sym("_var_ident")),
+		gg.Str(")"),
+	))
+
 	g.Define("let_stmt", gg.Choice(
 		gg.Seq(gg.Str("let"), gg.Sym("var_spec")),
+		gg.Seq(
+			gg.Str("let"),
+			gg.Field("pattern", gg.Sym("tuple_bind")),
+			gg.Str("="),
+			gg.Field("value", gg.Sym("_expr")),
+			gg.Str(";"),
+		),
 		gg.Seq(
 			gg.Str("let"),
 			gg.Str("("),
@@ -766,6 +790,11 @@ func Grammar() *gg.Grammar {
 	g.Define("for_stmt", gg.Seq(
 		gg.Str("for"),
 		gg.Choice(
+			gg.Seq(
+				gg.Field("pattern", gg.Sym("tuple_bind")),
+				gg.Str("in"),
+				gg.Field("iter", gg.Sym("_non_block_expr")),
+			),
 			gg.Seq(
 				gg.Field("index", gg.Sym("identifier")),
 				gg.Str(","),
@@ -942,9 +971,25 @@ func Grammar() *gg.Grammar {
 	// Expressions
 	g.Define("_expr", gg.Choice(
 		gg.Sym("_non_block_expr"),
+		gg.Sym("lambda_expr"),
 		gg.Sym("if_expr"),
 		gg.Sym("match_expr"),
 		gg.Sym("par_expr"),
+	))
+
+	g.Define("lambda_expr", gg.Seq(
+		gg.Str("|"),
+		commaSep1("_lambda_params", gg.Sym("lambda_param")),
+		gg.Str("|"),
+		gg.Choice(
+			gg.Sym("_expr"),
+			gg.Sym("block"),
+		),
+	))
+
+	g.Define("lambda_param", gg.Seq(
+		gg.Field("name", gg.Sym("identifier")),
+		gg.Optional(gg.Seq(gg.Str(":"), gg.Field("type", gg.Sym("_type")))),
 	))
 
 	g.Define("_non_block_expr", gg.Choice(
@@ -1041,11 +1086,20 @@ func Grammar() *gg.Grammar {
 		gg.Sym("chan_expr"),
 		gg.Sym("struct_literal"),
 		gg.Sym("array_literal"),
+		gg.Sym("tuple_expr"),
 		gg.Sym("paren_expr"),
 		gg.Sym("at_expr"),
 		gg.Sym("sizeof_expr"),
 		gg.Sym("offsetof_expr"),
 		gg.Sym("bytes_expr"),
+	))
+
+	g.Define("tuple_expr", gg.Seq(
+		gg.Str("("),
+		gg.Field("first", gg.Sym("_expr")),
+		gg.Str(","),
+		commaSep1("_tuple_elems", gg.Sym("_expr")),
+		gg.Str(")"),
 	))
 
 	// Contextual enum dot-shorthand: .Fn, .Ok, .Pending
