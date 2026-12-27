@@ -186,6 +186,54 @@ func LoadPath(targetPath string) (*overlay.Layer, *gts.Language, error) {
 
 // CheckPath loads targetPath (.kd file or workspace directory) into an overlay.Layer
 // and builds the complete two-level Merkle WorkspaceIndex. Caller owns idx.Layer.Close().
+// checkFrontendParityDiags runs targeted frontend AST passes that have no
+// single-declaration HIR equivalent yet (error unions, @unit dimensions,
+// linear consumption, and par-block races) so `kuda check` and `kuda lsp`
+// match `kuda build` without slowing down files that omit those features.
+func checkFrontendParityDiags(p string, src []byte) []FileDiag {
+	s := string(src)
+	needErr := strings.Contains(s, "!") || strings.Contains(s, "@trace")
+	needUnit := strings.Contains(s, "@unit")
+	needLin := strings.Contains(s, "linear")
+	needPar := strings.Contains(s, "par")
+	if !needErr && !needUnit && !needLin && !needPar {
+		return nil
+	}
+	af, _, perr := frontend.Parse(p, src)
+	if perr != nil || af == nil {
+		return nil
+	}
+	var out []FileDiag
+	appendDiags := func(ds []diag.Diagnostic) {
+		for _, ed := range ds {
+			out = append(out, FileDiag{File: p, Diag: ed})
+		}
+	}
+	if needErr {
+		_, ediags := frontend.CheckErrorUnions(af)
+		appendDiags(ediags)
+	}
+	if needUnit {
+		_, udiags := frontend.CheckUnitDimensions(af)
+		appendDiags(udiags)
+	}
+	if needLin {
+		appendDiags(frontend.CheckLinearAndCancelSafety(af))
+	}
+	if needPar {
+		appendDiags(frontend.CheckParBlockRaces(af))
+	}
+	return out
+}
+
+func isFrontendParityDiagCode(code string) bool {
+	switch code {
+	case "KD2903", "KD2904", "KD3007", "KD3101", "KD3102":
+		return true
+	}
+	return strings.HasPrefix(code, "KD32")
+}
+
 func CheckPath(targetPath string) (*WorkspaceIndex, *CheckResult, error) {
 	var module string
 	if info, err := os.Stat(targetPath); err == nil && info.IsDir() {
@@ -348,17 +396,7 @@ func buildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer, module string
 					out = append(out, checkDecl(d, fi, src, idx.resolveScopeExport, nil)...)
 				}
 				out = append(out, checkUnusedImportsFile(fi, src)...)
-				if strings.Contains(string(src), "!") || strings.Contains(string(src), "@trace") {
-					if af, _, perr := frontend.Parse(p, src); perr == nil && af != nil {
-						_, ediags := frontend.CheckErrorUnions(af)
-						for _, ed := range ediags {
-							out = append(out, FileDiag{
-								File: p,
-								Diag: ed,
-							})
-						}
-					}
-				}
+				out = append(out, checkFrontendParityDiags(p, src)...)
 				fileDiags[i] = out
 			}
 		}()
@@ -722,16 +760,18 @@ func (idx *WorkspaceIndex) CheckFork(fork *overlay.Layer) (*CheckResult, error) 
 			if len(sdiags) == 0 {
 				if src, ok2 := fork.Source(path); ok2 {
 					mergedDiags = append(mergedDiags, checkUnusedImportsFile(getFile(path), src)...)
+					mergedDiags = append(mergedDiags, checkFrontendParityDiags(path, src)...)
 				}
 			}
 		} else {
 			for _, fd := range oldList {
-				if fd.DeclID == "" && fd.Diag.Code != "KD2050" {
+				if fd.DeclID == "" && fd.Diag.Code != "KD2050" && !isFrontendParityDiagCode(fd.Diag.Code) {
 					mergedDiags = append(mergedDiags, fd)
 				}
 			}
 			if src, ok2 := fork.Source(path); ok2 {
 				mergedDiags = append(mergedDiags, checkUnusedImportsFile(getFile(path), src)...)
+				mergedDiags = append(mergedDiags, checkFrontendParityDiags(path, src)...)
 			}
 		}
 		oldByDecl := make(map[string][]FileDiag)

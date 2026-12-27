@@ -401,6 +401,38 @@ func CheckUnitDimensions(file *File) (*UnitEnv, []diag.Diagnostic) {
 		}
 	}
 
+	// 1b. Check top-level constant and global initializers (KD2903/KD2904).
+	for _, cd := range file.Consts {
+		if cd.Value == nil {
+			continue
+		}
+		got, gotOK := uc.inferExpr(cd.Value, nil)
+		if want, hasWant := env.NamedDims[cd.Name]; hasWant {
+			if gotOK && !got.IsDimensionless() && !want.Equal(got) {
+				uc.addDiag(cd.Pos, "KD2903",
+					fmt.Sprintf("const %s has dimension %s, but initializer has dimension %s", cd.Name, dimLabel(want), dimLabel(got)),
+					"Match the initializer's @unit dimension or update the @unit annotation on the constant.")
+			}
+		} else if gotOK && !got.IsDimensionless() {
+			env.NamedDims[cd.Name] = got
+		}
+	}
+	for _, g := range file.Globals {
+		if g.Value == nil {
+			continue
+		}
+		got, gotOK := uc.inferExpr(g.Value, nil)
+		if want, hasWant := env.NamedDims[g.Name]; hasWant {
+			if gotOK && !got.IsDimensionless() && !want.Equal(got) {
+				uc.addDiag(g.Pos, "KD2903",
+					fmt.Sprintf("global %s has dimension %s, but initializer has dimension %s", g.Name, dimLabel(want), dimLabel(got)),
+					"Match the initializer's @unit dimension or update the @unit annotation on the global.")
+			}
+		} else if gotOK && !got.IsDimensionless() {
+			env.NamedDims[g.Name] = got
+		}
+	}
+
 	// 2. Check every function body.
 	for _, fn := range file.Funcs {
 		if fn.Body == nil {
