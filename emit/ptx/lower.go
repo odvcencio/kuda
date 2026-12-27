@@ -89,6 +89,8 @@ func (k *kernel) value(expr ir.Expr) (string, error) {
 		return "", fmt.Errorf("expected f32 expression, got %T", expr)
 	}
 	switch x := expr.(type) {
+	case *ir.Call:
+		return k.scalarCall(x)
 	case *ir.LocalGet:
 		return k.localValue(x)
 	case *ir.ConstInt:
