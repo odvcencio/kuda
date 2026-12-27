@@ -647,6 +647,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", meter, meter+".go").CombinedOutput(); err != nil {
 		t.Fatalf("build meter: %v %s", err, out)
 	}
+	const scene = "examples/scene3d_wasm/main.kd"
 	var corpus []string
 	for _, root := range []string{"stdlib", "examples"} {
 		start := len(corpus)
@@ -662,8 +663,9 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(corpus)-start != map[string]int{"stdlib": 16, "examples": 17}[root] {
-			t.Fatalf("incomplete %s corpus", root)
+		files := corpus[start:]
+		if len(files) != map[string]int{"stdlib": 16, "examples": 17}[root] || root == "examples" && !slices.Contains(files, scene) {
+			t.Fatalf("unexpected %s corpus: %v", root, files)
 		}
 		t.Logf("%s %d files", root, len(corpus)-start)
 	}
@@ -671,7 +673,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 	const workspace = "examples/workspace_demo/main.kd"
 	var checkFailed, lintFailed, warnings, verifyFailed, canonical, exact int
 	nativeEmit := []string{"stdlib/decimal.kd", "stdlib/math3d.kd", "stdlib/pqc.kd", "stdlib/sci.kd"}
-	goLink := []string{workspace, "examples/workspace_demo/math.kd", "examples/kdgrep/main.kd", "examples/concurrent_pipeline.kd", "examples/hello_cell.kd", "examples/phase14_maturity.kd", "examples/primitives_showcase.kd", "examples/scene3d_wasm/main.kd", "examples/systems_showcase.kd", "examples/wc_script.kd"}
+	goLink := []string{workspace, "examples/workspace_demo/math.kd", "examples/kdgrep/main.kd", "examples/concurrent_pipeline.kd", "examples/hello_cell.kd", "examples/phase14_maturity.kd", "examples/primitives_showcase.kd", scene, "examples/systems_showcase.kd", "examples/wc_script.kd"}
 	var lowerFailures, goFailures []string
 	n.stats = make(map[string]*cliMeasurement)
 	g.stats = make(map[string]*cliMeasurement)
@@ -785,9 +787,18 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 				lowerFailures = append(lowerFailures, name)
 			}
 		}
-		args := []string{"build", "--no-cache", "-o", filepath.Join(g.dir, "linked"), path}
+		linked := filepath.Join(g.dir, "linked")
+		args := []string{"build", "--no-cache", "-o", linked, path}
 		if slices.Contains(goLink, name) {
 			g.want(t, 0, args...).codes(t)
+			if name == scene {
+				// The source path builds the enclosing package. Run its C23
+				// server outside the measured batch and check the wire snapshot.
+				snapshot := cliTool{bin: linked, dir: g.dir}.want(t, 0).stdout
+				if len(snapshot) != 636 || !strings.HasPrefix(snapshot, "KSCN\x01\x00\x00\x00") {
+					t.Fatalf("%s: invalid KSCN v1 snapshot (%d bytes)", name, len(snapshot))
+				}
+			}
 		} else {
 			r := g.want(t, 1, args...)
 			reason := "no definition of 'main'"
