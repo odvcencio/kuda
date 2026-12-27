@@ -370,7 +370,28 @@ effect. Use `plan.Camera`, `SetTransform`, `SetMaterial` and `SetVisible` to
 change the snapshot. Each frame batches pending transforms and propagates
 them to descendants once. Camera and transform changes upload frame uniforms.
 Material changes also upload materials. Visibility changes need only commands.
-Rebuild the plan and player for a new mesh, object list or canvas size.
+Rebuild the plan and player for new mesh topology, an object list change
+or a different canvas size.
+
+For a moving cloth edge, keep the triangles and update the vertices before
+`Frame`. The panel below uses local vertex indices 1 and 2.
+
+```go
+vertices := s.Objects[panel].Mesh.Vertices
+edge := [2]scene3d.Vertex{vertices[1], vertices[2]}
+edge[0].Pos[2] += .05
+edge[1].Pos[2] += .08
+if err := plan.UpdateVertices(panel, 1, edge[:]); err != nil {
+    return err
+}
+```
+
+The plan copies complete 32-byte vertices (position, normal and UV).
+You can reuse the input immediately. Out-of-range writes and non-finite
+values leave the snapshot unchanged. Each frame uploads one span per
+edited mesh, from the first changed vertex to the last, even for a hidden
+mesh or an empty instance stream. Identical vertices need no upload.
+Indices and instance rows stay in place.
 
 To draw many copies of the same indexed panel, declare its instance stream
 before building the plan. This example starts empty, reserves 100 copies

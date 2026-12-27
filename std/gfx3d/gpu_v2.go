@@ -178,6 +178,10 @@ type GPUCommandEncoderV2 struct {
 	err                        error
 }
 
+// RecordCount returns the number of records successfully encoded since
+// construction or the last Reset. It does not finalize the frame.
+func (e *GPUCommandEncoderV2) RecordCount() uint32 { return e.records }
+
 func (e *GPUCommandEncoderV2) Reset() {
 	*e = GPUCommandEncoderV2{
 		commands:    e.commands[:0],
