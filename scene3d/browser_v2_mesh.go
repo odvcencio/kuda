@@ -12,6 +12,7 @@ import (
 type meshRangeV2 struct {
 	vertexOffset, vertexCount            uint32
 	indexOffset, indexCount, indexFormat uint32
+	materialGroup                        uint32
 	instanceRangeV2
 }
 
@@ -66,6 +67,7 @@ func (p *BrowserPlanV2) snapshotMeshes(s *Scene, indices map[ObjectID][]int, cap
 		if vertexSize+indexSize+uint64(len(s.Objects))*2*uniformStrideV2 > uint64(limits.MaxFrameBytes) {
 			return fmt.Errorf("scene3d: geometry exceeds GPU v2 frame size")
 		}
+		r.materialGroup = materialGroupV2
 		p.ranges[i] = r
 		// Copy values only. Neither the original vertex slices nor later scene
 		// changes are consulted when the plan renders its immutable geometry.
