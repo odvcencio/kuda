@@ -109,6 +109,13 @@ func CheckAll(path: str) -> !i32 uses /fs:rw, /clock:ro, /rand:ro, /env:ro {
         let _w2: i64 = p9.write(f2, "inner");
         p9.clunk(f2);
     }
+    for i in 0..3 {
+        rfork(1) {
+            mount("memfs:/v2", "/virtual", 0)
+            if i == 0 { continue }
+            break
+        }
+    }
     let f3: Fid = p9.open("/virtual/note", 0);
     var rbuf: [5]u8 = [0, 0, 0, 0, 0];
     let nread: i64 = p9.read(f3, rbuf);

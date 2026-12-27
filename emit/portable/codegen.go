@@ -1584,9 +1584,11 @@ func (cg *codegen) emitFunc(b *strings.Builder, fn *ir.Func) error {
 		params[i] = fmt.Sprintf("%s %s", fe.localVar(p.ID), cg.goType(p.Type))
 	}
 	ret := cg.goType(fn.Ret)
-	if fn.Ret.Kind == ir.TypeResult && ir.HasDefer(fn.Body) {
-		fe.cleanup = &gocleanup.Stack{}
-		ret = "(__kdResult " + ret + ")"
+	cleanup := gocleanup.Required(fn) || ir.HasResources(fn.Body)
+	if cleanup {
+		if fn.Ret.Kind == ir.TypeResult {
+			ret = "(__kdResult " + ret + ")"
+		}
 	}
 	if ret != "" {
 		fmt.Fprintf(b, "func %s(%s) %s {\n", fnName, strings.Join(params, ", "), ret)
@@ -1599,8 +1601,8 @@ func (cg *codegen) emitFunc(b *strings.Builder, fn *ir.Func) error {
 		fmt.Fprintf(b, "\tkdDiskScope%d.Add(1)\n", lim)
 		fmt.Fprintf(b, "\tdefer kdDiskScope%d.Add(^uint64(0))\n", lim)
 	}
-	if fe.cleanup != nil {
-		gocleanup.Begin(b)
+	if cleanup {
+		fe.cleanup = gocleanup.Begin(b, fn.Ret.Kind == ir.TypeResult)
 	}
 	for _, p := range fn.Params {
 		fmt.Fprintf(b, "\t_ = %s\n", fe.localVar(p.ID))
@@ -1615,7 +1617,7 @@ func (cg *codegen) emitFunc(b *strings.Builder, fn *ir.Func) error {
 	if err := fe.emitStmts(fn.Body, 1); err != nil {
 		return err
 	}
-	if ret != "" && !stmtsAlwaysReturn(fn.Body) {
+	if ret != "" && !ir.BlockExits(fn.Body) {
 		fmt.Fprintf(b, "\treturn %s\n", cg.zeroVal(fn.Ret))
 	}
 	b.WriteString("}\n")
@@ -1638,7 +1640,7 @@ func (fe *fnEmit) emitStmts(stmts []ir.Stmt, depth int) error {
 
 func (fe *fnEmit) emitBlock(stmts []ir.Stmt, depth int, loop bool) error {
 	if fe.cleanup != nil {
-		defer fe.cleanup.Block(fe.b, stmts, loop, stmtsAlwaysReturn(stmts))()
+		defer fe.cleanup.Block(fe.b, stmts, loop)()
 	}
 	for _, st := range stmts {
 		if err := fe.emitStmt(st, depth); err != nil {
@@ -1934,20 +1936,16 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 		fe.indent(depth)
 		fmt.Fprintf(fe.b, "%s = kdNewArena(uint64(%s))\n", avar, capExpr)
 		fe.indent(depth)
-		fmt.Fprintf(fe.b, "defer kdArenaReset(%s)\n", avar)
+		defer fe.cleanup.Resource(fe.b, s.Body, fmt.Sprintf("kdArenaReset(%s)", avar))()
 		if err := fe.emitStmts(s.Body, depth); err != nil {
 			return err
-		}
-		if !stmtsAlwaysReturn(s.Body) {
-			fe.indent(depth)
-			fmt.Fprintf(fe.b, "kdArenaReset(%s)\n", avar)
 		}
 	case *ir.RforkBlock:
 		snap := fe.cg.nextTmp()
 		fe.indent(depth)
 		fmt.Fprintf(fe.b, "%s := kdP9Snapshot()\n", snap)
 		fe.indent(depth)
-		fmt.Fprintf(fe.b, "defer kdP9Restore(%s)\n", snap)
+		defer fe.cleanup.Resource(fe.b, s.Body, fmt.Sprintf("kdP9Restore(%s)", snap))()
 		if s.Flags != nil {
 			fl, err := fe.emitExpr(s.Flags, depth)
 			if err != nil {
@@ -1958,10 +1956,6 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 		}
 		if err := fe.emitStmts(s.Body, depth); err != nil {
 			return err
-		}
-		if !stmtsAlwaysReturn(s.Body) {
-			fe.indent(depth)
-			fmt.Fprintf(fe.b, "kdP9Restore(%s)\n", snap)
 		}
 	case *ir.MountStmt:
 		src, err := fe.emitExpr(s.Source, depth)
@@ -2012,6 +2006,9 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 			fmt.Fprintf(fe.b, "defer %s.Done()\n", wg)
 			worker := *fe
 			worker.cleanup = nil
+			if ir.HasDefer(br) || ir.HasResources(br) {
+				worker.cleanup = gocleanup.Begin(fe.b, false)
+			}
 			if err := worker.emitStmts(br, depth+1); err != nil {
 				return err
 			}
@@ -3166,20 +3163,6 @@ func containsTryExpr(e ir.Expr) bool {
 	case *ir.Call:
 		for _, a := range x.Args {
 			if containsTryExpr(a) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func stmtsAlwaysReturn(stmts []ir.Stmt) bool {
-	for i := len(stmts) - 1; i >= 0; i-- {
-		switch s := stmts[i].(type) {
-		case *ir.Return, *ir.Fail:
-			return true
-		case *ir.If:
-			if len(s.Else) > 0 && stmtsAlwaysReturn(s.Then) && stmtsAlwaysReturn(s.Else) {
 				return true
 			}
 		}

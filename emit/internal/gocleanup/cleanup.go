@@ -16,37 +16,77 @@ type Stack struct {
 	loopBase int
 }
 
-func Begin(b *strings.Builder) {
+// Plain top-level defers already have Go's function lifetime. Use a
+// lexical stack for nested scopes or error-sensitive cleanup.
+func Required(fn *ir.Func) bool {
+	if fn.Ret.Kind == ir.TypeResult {
+		return ir.HasDefer(fn.Body)
+	}
+	for _, st := range fn.Body {
+		if d, ok := st.(*ir.Defer); ok {
+			if ir.HasDefer(d.Body) {
+				return true
+			}
+		} else if ir.HasDefer([]ir.Stmt{st}) {
+			return true
+		}
+	}
+	return false
+}
+
+// Begin creates one cleanup stack per function or worker.
+func Begin(b *strings.Builder, result bool) *Stack {
 	b.WriteString(`
  var __kdDefers []func(bool)
  __kdDrain := func(base int, failed bool) {
    for len(__kdDefers)>base {
      i:=len(__kdDefers)-1
      run:=__kdDefers[i]
+     __kdDefers[i]=nil
      __kdDefers=__kdDefers[:i]
      run(failed)
    }
  }
  var __kdFailed bool
- defer func(){ __kdDrain(0, __kdFailed || __kdResult.Err != 0) }()
 `)
+	if result {
+		b.WriteString("defer func(){ __kdDrain(0, __kdFailed || __kdResult.Err != 0) }()\n")
+	} else {
+		b.WriteString("defer func(){ __kdDrain(0, __kdFailed) }()\n")
+	}
+	return &Stack{}
 }
 
-func (s *Stack) Block(b *strings.Builder, stmts []ir.Stmt, loop, terminal bool) func() {
+// Resource scopes need a mark even without a user-written defer. Both
+// break and continue can bypass a release written after the block.
+func (s *Stack) Resource(b *strings.Builder, body []ir.Stmt, release string) func() {
+	leave := s.enter(b, body, false, true)
+	fmt.Fprintf(b, "__kdDefers=append(__kdDefers,func(bool){ %s })\n", release)
+	return leave
+}
+
+func (s *Stack) Block(b *strings.Builder, stmts []ir.Stmt, loop bool) func() {
+	return s.enter(b, stmts, loop, ir.HasDirectDefer(stmts))
+}
+
+func (s *Stack) enter(b *strings.Builder, stmts []ir.Stmt, loop, markScope bool) func() {
 	prev := s.loopBase
 	if loop {
 		s.loopBase = len(s.marks)
 	}
-	if terminal {
-		return func() { s.loopBase = prev }
-	}
-	if ir.HasDirectDefer(stmts) {
+	if markScope {
 		s.seq++
 		mark := fmt.Sprintf("__kdBase%d", s.seq)
 		s.marks = append(s.marks, mark)
 		fmt.Fprintf(b, "%s := len(__kdDefers)\n", mark)
+		terminal := ir.BlockExits(stmts)
+		if terminal {
+			fmt.Fprintf(b, "_ = %s\n", mark)
+		}
 		return func() {
-			fmt.Fprintf(b, "__kdDrain(%s,false)\n", mark)
+			if !terminal {
+				fmt.Fprintf(b, "__kdDrain(%s,false)\n", mark)
+			}
 			s.marks = s.marks[:len(s.marks)-1]
 			s.loopBase = prev
 		}

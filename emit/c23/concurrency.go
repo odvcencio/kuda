@@ -825,7 +825,7 @@ func (e *emitter) workerBody(stmts []ir.Stmt, refs, ptrs map[int]string, prefix 
 	if e.opts.Observe {
 		fmt.Fprintf(&body, "%sKD_OBSERVE(%d);\n", indentStr(depth), e.observe(e.curFunc.Pos))
 	}
-	err = e.emitStmts(&body, stmts, depth)
+	err = e.emitLoopBody(&body, stmts, depth)
 	return body.String(), chOrder, e.altRRDecls, err
 }
 
@@ -948,7 +948,7 @@ func (e *emitter) emitParBlock(b *strings.Builder, s *ir.ParBlock, depth int) er
 			fmt.Fprintf(&e.hoistedDefs, "    %s\n", decl)
 		}
 		e.hoistedDefs.WriteString(body)
-		if !stmtsEndWithReturn(br) {
+		if !ir.BlockExits(br) {
 			e.emitChanCleanups(&e.hoistedDefs, channels, 1)
 			if e.opts.UseFibers {
 				e.hoistedDefs.WriteString("    kd_fiber_atomic_inc_u32(_kd_ctx->_kd_par_done);\n")
@@ -1169,7 +1169,7 @@ func (e *emitter) emitAltBlock(b *strings.Builder, s *ir.AltBlock, depth int) er
 			if err := e.emitStmts(b, arm.Body, depth+4); err != nil {
 				return err
 			}
-			if !stmtsEndWithReturn(arm.Body) {
+			if !ir.BlockExits(arm.Body) {
 				fmt.Fprintf(b, "%s    goto %s;\n", caseInd, doneLbl)
 			}
 			fmt.Fprintf(b, "%s}\n", caseInd)
@@ -1181,7 +1181,7 @@ func (e *emitter) emitAltBlock(b *strings.Builder, s *ir.AltBlock, depth int) er
 			if err := e.emitStmts(b, arm.Body, depth+4); err != nil {
 				return err
 			}
-			if !stmtsEndWithReturn(arm.Body) {
+			if !ir.BlockExits(arm.Body) {
 				fmt.Fprintf(b, "%s    goto %s;\n", caseInd, doneLbl)
 			}
 			fmt.Fprintf(b, "%s}\n", caseInd)
@@ -1202,7 +1202,7 @@ func (e *emitter) emitAltBlock(b *strings.Builder, s *ir.AltBlock, depth int) er
 			if err := e.emitStmts(b, timeoutArm.Body, depth+3); err != nil {
 				return err
 			}
-			if !stmtsEndWithReturn(timeoutArm.Body) {
+			if !ir.BlockExits(timeoutArm.Body) {
 				fmt.Fprintf(b, "%s    goto %s;\n", loopInd, doneLbl)
 			}
 			fmt.Fprintf(b, "%s}\n", loopInd)

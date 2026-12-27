@@ -276,6 +276,7 @@ type emitter struct {
 
 	curFunc        *ir.Func
 	deferStk       []deferEntry
+	loopBase       int // cleanup stack at the innermost loop entry
 	feat           runtimeFeatures
 	tmpSeq         int
 	lastFile       string
@@ -1682,7 +1683,7 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 	b.WriteString(bodyBuf.String())
 
 	// Ensure non-void functions always terminate cleanly even if caller omitted trailing return.
-	if !stmtsEndWithReturn(fn.Body) {
+	if !ir.BlockExits(fn.Body) {
 		if len(e.deferStk) > 0 {
 			if err := e.emitAllDefers(b, 1, ""); err != nil {
 				e.curFunc = nil
@@ -1704,34 +1705,6 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 	e.scopeRootStmts = nil
 	e.altRRDecls = nil
 	return nil
-}
-
-func stmtsEndWithReturn(stmts []ir.Stmt) bool {
-	if len(stmts) == 0 {
-		return false
-	}
-	switch last := stmts[len(stmts)-1].(type) {
-	case *ir.Return, *ir.Fail:
-		return true
-	case *ir.ArenaBlock:
-		return stmtsEndWithReturn(last.Body)
-	case *ir.RforkBlock:
-		return stmtsEndWithReturn(last.Body)
-	case *ir.If:
-		return stmtsEndWithReturn(last.Then) && stmtsEndWithReturn(last.Else)
-	case *ir.Switch:
-		if !stmtsEndWithReturn(last.Default) {
-			return false
-		}
-		for _, c := range last.Cases {
-			if !stmtsEndWithReturn(c.Body) {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
 }
 
 func (e *emitter) emitMainWrapper(b *strings.Builder) {
@@ -1822,20 +1795,9 @@ func (e *emitter) emitStmts(b *strings.Builder, stmts []ir.Stmt, depth int) erro
 			return err
 		}
 	}
-	// Run defers and lexical namespace restores registered in this block when falling off the end.
-	if len(e.deferStk) > baseDeferLen && !stmtsEndWithReturn(stmts) {
-		for i := len(e.deferStk) - 1; i >= baseDeferLen; i-- {
-			ent := e.deferStk[i]
-			if ent.errOnly {
-				continue
-			}
-			if ent.restoreNS != "" {
-				fmt.Fprintf(b, "%s_kd_ns_cur = %s;\n", indentStr(depth), ent.restoreNS)
-			} else if ent.leaveDiskBudget != "" {
-				fmt.Fprintf(b, "%satomic_fetch_sub_explicit(&%s, 1ULL, memory_order_seq_cst);\n", indentStr(depth), ent.leaveDiskBudget)
-			} else if err := e.emitStmts(b, ent.stmts, depth); err != nil {
-				return err
-			}
+	if !ir.BlockExits(stmts) {
+		if err := e.emitDefersFrom(b, baseDeferLen, depth, ""); err != nil {
+			return err
 		}
 	}
 	e.deferStk = e.deferStk[:baseDeferLen]
@@ -1848,7 +1810,19 @@ func (e *emitter) hasExitCleanup() bool {
 
 // errorCond is empty for success, "1" for failure, or a saved result tag test.
 func (e *emitter) emitAllDefers(b *strings.Builder, depth int, errorCond string) error {
-	for i := len(e.deferStk) - 1; i >= 0; i-- {
+	return e.emitDefersFrom(b, 0, depth, errorCond)
+}
+
+func (e *emitter) emitLoopBody(b *strings.Builder, body []ir.Stmt, depth int) error {
+	outer := e.loopBase
+	e.loopBase = len(e.deferStk)
+	defer func() { e.loopBase = outer }()
+	return e.emitStmts(b, body, depth)
+}
+
+// Loop exits drain only scopes created in the current iteration.
+func (e *emitter) emitDefersFrom(b *strings.Builder, base, depth int, errorCond string) error {
+	for i := len(e.deferStk) - 1; i >= base; i-- {
 		saved := e.deferStk
 		ent := saved[i]
 		if ent.errOnly && errorCond == "" {
@@ -2156,7 +2130,7 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			return err
 		}
 		fmt.Fprintf(b, "%swhile (%s) {\n", ind, cond)
-		if err := e.emitStmts(b, s.Body, depth+1); err != nil {
+		if err := e.emitLoopBody(b, s.Body, depth+1); err != nil {
 			return err
 		}
 		fmt.Fprintf(b, "%s}\n", ind)
@@ -2197,7 +2171,7 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		}
 		fmt.Fprintf(b, "%sfor (%s = (%s)(%s); %s %s %s; %s++) {\n",
 			ind, itemRef, itemCT, startStr, itemRef, cmp, endVar, itemRef)
-		if err := e.emitStmts(b, s.Body, depth+1); err != nil {
+		if err := e.emitLoopBody(b, s.Body, depth+1); err != nil {
 			return err
 		}
 		fmt.Fprintf(b, "%s}\n", ind)
@@ -2226,7 +2200,7 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			if err := e.emitStmts(b, c.Body, depth+1); err != nil {
 				return err
 			}
-			if !stmtsEndWithReturn(c.Body) {
+			if !ir.BlockExits(c.Body) {
 				fmt.Fprintf(b, "%s    break;\n", ind)
 			}
 			fmt.Fprintf(b, "%s}\n", ind)
@@ -2236,7 +2210,7 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			if err := e.emitStmts(b, s.Default, depth+1); err != nil {
 				return err
 			}
-			if !stmtsEndWithReturn(s.Default) {
+			if !ir.BlockExits(s.Default) {
 				fmt.Fprintf(b, "%s    break;\n", ind)
 			}
 			fmt.Fprintf(b, "%s}\n", ind)
@@ -2245,10 +2219,16 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		return nil
 
 	case *ir.Break:
+		if err := e.emitDefersFrom(b, e.loopBase, depth, ""); err != nil {
+			return err
+		}
 		fmt.Fprintf(b, "%sbreak;\n", ind)
 		return nil
 
 	case *ir.Continue:
+		if err := e.emitDefersFrom(b, e.loopBase, depth, ""); err != nil {
+			return err
+		}
 		fmt.Fprintf(b, "%scontinue;\n", ind)
 		return nil
 
@@ -2387,7 +2367,7 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		if err := e.emitStmts(b, s.Body, depth+1); err != nil {
 			return err
 		}
-		if !stmtsEndWithReturn(s.Body) {
+		if !ir.BlockExits(s.Body) {
 			fmt.Fprintf(b, "%s    kd_arena_reset(&%s);\n", ind, arenaVar)
 		}
 		fmt.Fprintf(b, "%s}\n", ind)
@@ -2412,7 +2392,7 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			return err
 		}
 		e.deferStk = e.deferStk[:baseDefer]
-		if !stmtsEndWithReturn(s.Body) {
+		if !ir.BlockExits(s.Body) {
 			fmt.Fprintf(b, "%s    _kd_ns_cur = %s;\n", ind, saveVar)
 		}
 		fmt.Fprintf(b, "%s}\n", ind)

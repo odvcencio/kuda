@@ -646,9 +646,8 @@ func renderPureGoFunc(b *strings.Builder, fp *funcPlan, ctx *emitContext) bool {
 		fmt.Fprintf(b, "// %s is the pure-Go Typed MIR implementation of %s.\n", fnName, fn.Name)
 	}
 	fmt.Fprintf(b, "%s {\n", goPublicSig(fp, fnName, ctx))
-	if fn.Ret.Kind == ir.TypeResult && ir.HasDefer(fn.Body) {
-		sc.cleanup = &gocleanup.Stack{}
-		gocleanup.Begin(b)
+	if gocleanup.Required(fn) {
+		sc.cleanup = gocleanup.Begin(b, fn.Ret.Kind == ir.TypeResult)
 	}
 	for _, loc := range fn.Locals {
 		vName := fmt.Sprintf("loc_%d_%s", loc.ID, sanitizeGoIdent(loc.Name, false))
@@ -656,35 +655,11 @@ func renderPureGoFunc(b *strings.Builder, fp *funcPlan, ctx *emitContext) bool {
 		fmt.Fprintf(b, "\tvar %s %s\n\t_ = %s\n", vName, goTypeString(loc.Type, ctx), vName)
 	}
 	renderGoStmts(b, fn.Body, sc)
-	if fn.Ret.Kind != ir.TypeVoid && !endsWithReturn(fn.Body) {
+	if fn.Ret.Kind != ir.TypeVoid && !ir.BlockExits(fn.Body) {
 		fmt.Fprintf(b, "\tvar __zero %s\n\treturn __zero\n", goTypeString(fn.Ret, ctx))
 	}
 	b.WriteString("}\n\n")
 	return sc.wgSeq > 0
-}
-
-func endsWithReturn(stmts []ir.Stmt) bool {
-	if len(stmts) == 0 {
-		return false
-	}
-	switch last := stmts[len(stmts)-1].(type) {
-	case *ir.Return, *ir.Fail:
-		return true
-	case *ir.If:
-		return len(last.Else) > 0 && endsWithReturn(last.Then) && endsWithReturn(last.Else)
-	case *ir.Switch:
-		if len(last.Default) == 0 || !endsWithReturn(last.Default) {
-			return false
-		}
-		for _, cs := range last.Cases {
-			if !endsWithReturn(cs.Body) {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
 }
 
 // renderGoParFor shares only read-only captures and disjoint indexed storage.
@@ -710,7 +685,15 @@ for __w := uint64(0); __w < __n; __w++ {
     if __w > __span%__n { __last-- }
     go func(__start, __end uint64) {
         defer __wg.Done()
-        for __i, __more := __start, true; __more; __i, __more = __i+1, __i!=__end {
+`)
+	worker := *sc
+	worker.inWorker = true
+	worker.cleanup = nil
+	if ir.HasDefer(s.Body) {
+		// A worker only drains its own iterations.
+		worker.cleanup = gocleanup.Begin(b, false)
+	}
+	b.WriteString(`        for __i, __more := __start, true; __more; __i, __more = __i+1, __i!=__end {
 `)
 	iv := sc.localVars[s.ItemID]
 	fmt.Fprintf(b, "%s := %s(__i)\n_ = %s\n", iv, ty, iv)
@@ -718,9 +701,7 @@ for __w := uint64(0); __w < __n; __w++ {
 		name := sc.localVars[l.ID]
 		fmt.Fprintf(b, "var %s %s\n_ = %s\n", name, goTypeString(l.Type, sc.ctx), name)
 	}
-	sc.inWorker = true
-	renderGoStmts(b, s.Body, sc)
-	sc.inWorker = false
+	renderGoBlock(b, s.Body, &worker, true)
 	b.WriteString(`        }
     }(__first, __last)
     __first = __last+1
@@ -737,7 +718,7 @@ func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
 
 func renderGoBlock(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope, loop bool) {
 	if sc.cleanup != nil {
-		defer sc.cleanup.Block(b, stmts, loop, endsWithReturn(stmts))()
+		defer sc.cleanup.Block(b, stmts, loop)()
 	}
 	for i := 0; i < len(stmts); i++ {
 		st := stmts[i]
@@ -956,6 +937,9 @@ func renderGoBlock(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope, loop bo
 				fmt.Fprintf(b, "\t\t\tdefer %s.Done()\n", wgName)
 				worker := *sc
 				worker.cleanup = nil
+				if ir.HasDefer(br) {
+					worker.cleanup = gocleanup.Begin(b, false)
+				}
 				renderGoStmts(b, br, &worker)
 				b.WriteString("\t\t}()\n")
 			}
