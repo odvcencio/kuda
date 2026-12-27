@@ -2997,6 +2997,8 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 			return ir.ResultOf(ir.TyFid, nil), 0
 		case "p9::open":
 			return ir.TyFid, 0
+		case "p9::read", "p9::write":
+			return ir.TyI64, 0
 		case "clock::mono", "clock::mono_ns":
 			return ir.ResultOf(ir.TyDuration, nil), 0
 		default:

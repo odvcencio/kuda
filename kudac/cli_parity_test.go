@@ -565,8 +565,13 @@ func bad(secret: i32) -> i32 {
 				if doc.C4301 != 1 {
 					t.Fatal(r.stdout)
 				}
-				// The incremental checker only objects to the result type.
+				// The write result is i64. Both integer widths are valid.
+				// Check a separate family mismatch so the type diagnostic
+				// cannot hide a change in the verifier's capability policy.
+				g.want(t, 0, "check", path).codes(t)
+				cliWrite(t, path, []byte(strings.Replace(src, "_n: i32", "_n: f32", 1)))
 				g.want(t, 1, "check", path).codes(t, "KD2004")
+				g.want(t, 1, "build", "--no-cache", "-o", path+".out", path).codes(t, "KD2015")
 				cliWrite(t, path, []byte(strings.Replace(src, "_n: i32", "_n: i64", 1)))
 				g.want(t, 0, "check", path).codes(t)
 				g.want(t, 0, "verify", "--json", path).codes(t)

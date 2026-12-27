@@ -83,9 +83,11 @@ func TestScalarNumberFamilies(t *testing.T) {
 		{"let n: Small = -1", false},
 		{"let n: Small = 255", true},
 		{"let n: u16 = other", true},
+		{"let n: i32 = p9.write(fid, \"a\")", true},
+		{"let n: f32 = p9.write(fid, \"a\")", false},
 	} {
 		t.Run(tc.expr, func(t *testing.T) {
-			src := "pkg demo\ntype Small = u8\nfunc take(x: f64) {}\nfunc test(other: u32) { " + tc.expr + " }\n"
+			src := "pkg demo\ntype Small = u8\nfunc take(x: f64) {}\nfunc test(other: u32, fid: Fid) { " + tc.expr + "; p9.clunk(fid) }\n"
 			if fail, why := runBuildOnSingleFile("scalar.kd", src); fail == tc.valid {
 				t.Fatalf("build valid=%v, want %v: %s", !fail, tc.valid, why)
 			}
