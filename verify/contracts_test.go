@@ -333,6 +333,113 @@ func SliceSumLoop(s: []u8) -> u64 {
 	t.Logf("Safe contract report:\n%s", rep.Format())
 }
 
+func TestFloatDivisorGuardAndReachableZero(t *testing.T) {
+	const src = `pkg guards
+func Guarded(a: f64, d: f64) -> f64 {
+    if d <= 0.0 || a <= 0.0 { return 0.0 }
+    return a / d
+}
+func Reversed(a: f32, d: f32) -> f32 {
+    if 0.0 >= d { return 0.0 }
+    return a / d
+}
+func SignedZero(a: f64, d: f64) -> f64 {
+    if d == -0.0 { return 0.0 }
+    return a / d
+}
+func IntCast(a: f64, d: i64) -> f64 {
+    if d <= 0 { return 0.0 }
+    return a / (d as f64)
+}
+func CopiedCast(a: f64, d: i64) -> f64 {
+    if d <= 0 { return 0.0 }
+    let x = d as f64
+    return a / x
+}
+func ReachableCast(a: f64, d: i64) -> f64 {
+    if d < 0 { return 0.0 }
+    return a / (d as f64)
+}
+func BothArms(a: f64, d: f64) -> f64 {
+    if a < 0.0 {
+        if d <= 0.0 { return 0.0 }
+    } else {
+        if d == 0.0 { return 0.0 }
+    }
+    return a / d
+}
+func Reachable(a: f64, d: f64) -> f64 {
+    if d < 0.0 { return 0.0 }
+    return a / d
+}
+func OtherLiteral(a: f64, d: f64) -> f64 {
+    if d == 1.0 { return 0.0 }
+    return a / d
+}
+func Reassigned(a: f64, d: f64) -> f64 {
+    var x = d
+    if x <= 0.0 { return 0.0 }
+    x = a
+    return d / x
+}
+func OneArmWrites(a: f64, d: f64) -> f64 {
+    var x = d
+    if x <= 0.0 { return 0.0 }
+    if a > 0.0 { x = 0.0 }
+    return a / x
+}
+func Narrowed(a: f64, d: f64) -> f64 {
+    if d <= 0.0 { return 0.0 }
+    let x = d as f32
+    return a / (x as f64)
+}
+func Rounded(a: f64, d: f64) -> f64 {
+    if d == 0.0 { return 0.0 }
+    let x = (d + a) - a
+    return a / x
+}
+`
+	m, diags, err := frontend.Compile("guards.kd", []byte(src))
+	if err != nil {
+		t.Fatalf("compile: %v %v", err, diags)
+	}
+	for _, name := range []string{"Guarded", "Reversed", "SignedZero", "BothArms",
+		"IntCast", "CopiedCast", "ReachableCast", "Reachable",
+		"OtherLiteral", "Reassigned", "OneArmWrites", "Narrowed", "Rounded"} {
+		t.Run(name, func(t *testing.T) {
+			report, err := verify.CheckFuncContracts(m.FuncByName(name), nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, ob := range report.Obligations {
+				if ob.Kind != verify.ContractDivZero {
+					continue
+				}
+				switch name {
+				case "Guarded", "Reversed", "SignedZero", "BothArms":
+					if ob.Status != verify.ContractProvenStatic || ob.Method != "nonzero_fact" {
+						t.Fatalf("guard excludes zero: %+v", ob)
+					}
+				case "IntCast", "CopiedCast":
+					if ob.Status != verify.ContractProvenStatic || !ob.GuardElided {
+						t.Fatalf("integer cast lost nonzero guard: %+v", ob)
+					}
+				case "Reachable", "ReachableCast", "OtherLiteral":
+					if ob.Status != verify.ContractCounterexample || ob.Counterexample == nil || ob.Counterexample.Inputs["d"] != 0 {
+						t.Fatalf("missing zero witness: %+v", ob)
+					}
+				default:
+					if ob.Status == verify.ContractProvenStatic || ob.GuardElided {
+						t.Fatalf("unjustified nonzero fact: %+v", ob)
+					}
+				}
+				return
+			}
+			t.Fatal("missing division obligation")
+		})
+	}
+}
+
 func TestContractsCounterexampleAndRuntimeGuard(t *testing.T) {
 	// 1. Buggy function: `bad_sub(x) = x - 1` claiming `@ensures("result >= 0")` with no precondition.
 	fnBadSub := &ir.Func{

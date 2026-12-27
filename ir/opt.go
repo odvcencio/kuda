@@ -518,6 +518,14 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 			env.clear()
 
 		case *While:
+			// The condition runs again after every iteration. A copy of a
+			// mutable local keeps its value from before the loop, even when
+			// the body writes the source through a nested branch.
+			for src := range env.deps {
+				if fo.defCounts[src] != 1 || fo.fn.LocalByID(src).Mutable {
+					env.invalidateLocal(src)
+				}
+			}
 			s.Cond = fo.optExpr(s.Cond, env)
 			if cb, ok := s.Cond.(*ConstBool); ok && !cb.Val {
 				fo.stats.PrunedBranches++
