@@ -12,10 +12,31 @@ import (
 
 type meshRangeV2 struct {
 	vertexOffset, vertexCount            uint32
+	activeVertices                       uint32 // draw prefix, always the full count for indexed meshes
 	indexOffset, indexCount, indexFormat uint32
 	materialGroup                        uint32
 	instanceRangeV2
 	vertexDirtyStart, vertexDirtyEnd int // absolute byte interval, empty when end is zero
+}
+
+// SetActiveVertexCount draws the first count vertices of a non-indexed mesh.
+// The default is the whole mesh. Count must be a multiple of three within
+// that capacity. Zero suppresses the draw without changing visibility or
+// instance rows. Changing the count never uploads vertices or restricts
+// the range writable by UpdateVertices.
+func (p *BrowserPlanV2) SetActiveVertexCount(id ObjectID, count int) error {
+	if p == nil || id < 0 || int(id) >= len(p.ranges) {
+		return fmt.Errorf("scene3d: invalid object id %d", id)
+	}
+	r := &p.ranges[id]
+	if r.indexCount != 0 {
+		return fmt.Errorf("scene3d: cannot set active vertex count on indexed object %d", id)
+	}
+	if count < 0 || count > int(r.vertexCount) || count%3 != 0 {
+		return fmt.Errorf("scene3d: object %d requires complete triangles within %d vertices, got %d", id, r.vertexCount, count)
+	}
+	r.activeVertices = uint32(count)
+	return nil
 }
 
 // UpdateVertices copies positions, normals and UVs into an existing mesh.
@@ -97,7 +118,10 @@ func (p *BrowserPlanV2) snapshotMeshes(s *Scene, indices map[ObjectID][]int, cap
 		if uint64(len(verts)) > uint64(limits.MaxFrameBytes)/32 || uint64(len(idx)) > uint64(limits.MaxFrameBytes)/2 {
 			return fmt.Errorf("scene3d: object %d exceeds GPU v2 frame size", i)
 		}
-		r := meshRangeV2{vertexOffset: uint32(vertexSize), vertexCount: uint32(len(verts)), indexOffset: uint32(indexSize), indexCount: uint32(len(idx))}
+		r := meshRangeV2{
+			vertexOffset: uint32(vertexSize), vertexCount: uint32(len(verts)), activeVertices: uint32(len(verts)),
+			indexOffset: uint32(indexSize), indexCount: uint32(len(idx)),
+		}
 		for _, n := range idx {
 			if n < 0 || n >= len(verts) {
 				return fmt.Errorf("scene3d: object %d index %d outside %d vertices", i, n, len(verts))

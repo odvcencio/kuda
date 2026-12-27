@@ -579,6 +579,13 @@ edited mesh, from the first changed vertex to the last, even for a hidden
 mesh or an empty instance stream. Identical vertices need no upload.
 Indices and instance rows stay in place.
 
+For a non-indexed mesh, `plan.SetActiveVertexCount(id, n)` draws the first
+`n` vertices. The default is the whole mesh. Choose a multiple of three up
+to the original vertex count. Zero suppresses the draw independently of
+visibility and instance count. You can still update vertices beyond the
+active prefix. Changing the count alone needs no upload, and the selected
+count survives an epoch reset. Indexed meshes reject this setter.
+
 #### Draw a screen-width trail
 
 `Camera.WriteRibbon` takes world-space points in head-first order. Reserve
@@ -611,10 +618,10 @@ n, err := plan.Camera.WriteRibbon(vertices, points, caps.SurfaceHeight, 3.6, .55
 if err != nil {
     return err
 }
-if err := plan.UpdateVertices(id, 0, vertices); err != nil {
+if err := plan.UpdateVertices(id, 0, vertices[:n]); err != nil {
     return err
 }
-if err := plan.SetVisible(id, n != 0); err != nil {
+if err := plan.SetActiveVertexCount(id, n); err != nil {
     return err
 }
 ```
@@ -626,8 +633,8 @@ perpendicular to each segment. Sharper turns split the strip so the join
 cannot extend more than √2 times the half-width from the centerline.
 The camera clips segments against its near and far planes and skips
 segments with no projected length. The returned count covers active
-vertices. Pass the full slice to `UpdateVertices` so the zeroed triangles
-erase the previous tail when the path shrinks.
+vertices. Updating just that prefix keeps a shorter trail from uploading
+or drawing the unused tail.
 
 #### Reserve instance streams
 
