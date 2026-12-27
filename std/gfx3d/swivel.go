@@ -56,28 +56,6 @@ type swivelArc struct {
 	radius                  float64
 }
 
-// closest returns points on [0,link] and [start,start+span]. Project the
-// first segment onto the plane normal to the capsule axis. If its nearest
-// point lies past a cap, minimize against that fixed cap instead.
-func (s *swivelArc) closest(link vec3d) (p, q vec3d) {
-	n := link.cross(s.span)
-	if d := n.dot(n); d > 0 {
-		t := s.start.cross(s.span).dot(n) / d
-		p = link.scale(min(1, max(0, t)))
-	}
-	along := p.sub(s.start).dot(s.span)
-	length2 := s.span.dot(s.span)
-	switch {
-	case along <= 0:
-		q = s.start
-	case along >= length2:
-		q = s.start.add(s.span)
-	default:
-		return p, s.start.add(s.span.scale(along / length2))
-	}
-	return link.scale(min(1, max(0, q.dot(link)/link.dot(link)))), q
-}
-
 func (s *swivelArc) seek(angle, bound, sign float64) (Quat64, float64, bool) {
 	limit := s.radius * (1 - 1e-10)
 	const advances = 48
@@ -86,7 +64,9 @@ func (s *swivelArc) seek(angle, bound, sign float64) (Quat64, float64, bool) {
 		if angle != 0 {
 			q = Quat64FromAxisAngle(s.axis, angle)
 		}
-		p, center := s.closest(s.link.rotate(q))
+		link := s.link.rotate(q)
+		t, u := segmentParameters(link, s.start, s.span)
+		p, center := link.scale(t), s.start.add(s.span.scale(u))
 		diff := p.sub(center)
 		d2 := diff.dot(diff)
 		if d2 >= float64(limit*limit) {

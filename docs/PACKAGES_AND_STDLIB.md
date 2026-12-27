@@ -273,6 +273,26 @@ steps per direction return the identity, zero and `false`. A failure can
 mean the search reached its limit near tangency. A wrist inside the capsule
 must move before a swivel can help.
 
+Use `gfx3d.ClosestSegmentPoints` to measure clearance between two capsule
+axes in the same world space. Subtract the sum of their radii to get the
+surface gap. A negative gap means the capsules overlap.
+
+```go
+p, q, ok := gfx3d.ClosestSegmentPoints(elbow, wrist, chest, neck)
+if ok {
+    dx, dy, dz := p[0]-q[0], p[1]-q[1], p[2]-q[2]
+    distance := math.Sqrt(dx*dx + dy*dy + dz*dz)
+    gap := distance - (armRadius + torsoRadius)
+    fmt.Println(gap)
+}
+```
+
+The vector from `q` to `p` points away from the second axis. At zero
+distance there is no unique normal. Equal endpoints describe a point.
+Parallel overlaps select the first nearest pair in X, Y, Z order, even
+when the endpoints are reversed. Nonfinite coordinates or an unrepresentable
+relative scale return two zero points and `false`.
+
 Use `gfx3d.Quat64FromToLimited(from, to, maxAngle, weight)` to bound a
 joint's turn from its animated direction. Both directions must use the same
 coordinate space. The cap is in radians and applies before the weight.
