@@ -2729,6 +2729,16 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 			}
 			return ir.OptionalOf(at), ad
 		}
+		maxDepth := 0
+		for _, a := range ex.Args {
+			_, ad := c.checkExprWithDepth(a, ctx, ir.TyInvalid)
+			if ad > maxDepth {
+				maxDepth = ad
+			}
+			if id.Name == "clunk" {
+				c.consumeIfLinearMove(ctx, a)
+			}
+		}
 		return ir.TyAny, 0
 	}
 
