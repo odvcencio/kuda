@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -3093,7 +3094,20 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 		case "at":
 			c.checkExpr(ex.Arg, ctx, ir.TyU32)
 			ty = ir.PtrOf(ir.StructType(ex.TypeName), true)
-		case "bytes":
+		case "bytes", "mdpp":
+			ty = ir.TySliceU8
+		case "mdpp_file":
+			baseFile := ""
+			if c.cf != nil && c.cf.File != nil {
+				baseFile = c.cf.File.Filename
+			}
+			full, perr := ResolveMDPPFilePath(baseFile, ex.StrVal)
+			if perr != nil {
+				c.errf(ex.Pos, "KD5003", "use a safe relative path inside the source directory", "%v", perr)
+			} else if _, serr := os.Stat(full); serr != nil {
+				c.errf(ex.Pos, "KD5003", "ensure the Markdown++ file exists relative to the compiling source file",
+					"mdpp_file %q: %v", ex.StrVal, serr)
+			}
 			ty = ir.TySliceU8
 		}
 	}

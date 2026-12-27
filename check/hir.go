@@ -1208,8 +1208,13 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 		e.Kind, e.Text = ExprBool, w.Text(n)
 	case "string_literal", "multiline_string_literal":
 		e.Kind, e.Text = ExprStr, w.Text(n)
-	case "byte_string_literal", "bytes_expr":
+	case "byte_string_literal", "bytes_expr", "mdpp_expr":
 		e.Kind, e.Text = ExprBytes, w.Text(n)
+	case "mdpp_file_expr":
+		e.Kind, e.Op, e.Text = ExprBytes, "mdpp_file", ""
+		if pn := w.Field(n, "path"); pn != nil {
+			e.Text = w.Text(pn)
+		}
 	case "null_literal":
 		e.Kind, e.Text = ExprNull, w.Text(n)
 	case "identifier":

@@ -85,6 +85,14 @@
 (cap_method name: (identifier) @function.method)
 (call_expr callee: (identifier) @function.call)
 (attribute "@" @attribute name: (identifier) @attribute)
+[
+  "@at"
+  "@sizeof"
+  "@offsetof"
+  "@bytes"
+  "@mdpp"
+  "@mdpp_file"
+] @attribute
 (cap_path) @string.special.path
 [
   "mut"

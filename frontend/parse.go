@@ -1622,6 +1622,24 @@ func (p *parser) parseExpr(n *gts.Node) Expr {
 			Kind:   "bytes",
 			StrVal: unquoteString(p.w.Text(p.w.Field(n, "value"))),
 		}
+	case "mdpp_expr":
+		srcNode := p.w.Field(n, "source")
+		raw := p.w.Text(srcNode)
+		val := unquoteString(raw)
+		if p.w.Type(srcNode) == "multiline_string_literal" {
+			val = p.unquoteMultilineString(srcNode, raw)
+		}
+		return &IntrinsicExpr{
+			Pos:    p.pos(n),
+			Kind:   "mdpp",
+			StrVal: val,
+		}
+	case "mdpp_file_expr":
+		return &IntrinsicExpr{
+			Pos:    p.pos(n),
+			Kind:   "mdpp_file",
+			StrVal: unquoteString(p.w.Text(p.w.Field(n, "path"))),
+		}
 	default:
 		return nil
 	}

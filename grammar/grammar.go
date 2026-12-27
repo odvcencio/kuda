@@ -1159,6 +1159,8 @@ func Grammar() *gg.Grammar {
 		gg.Sym("sizeof_expr"),
 		gg.Sym("offsetof_expr"),
 		gg.Sym("bytes_expr"),
+		gg.Sym("mdpp_expr"),
+		gg.Sym("mdpp_file_expr"),
 	))
 
 	g.Define("tuple_expr", gg.Seq(
@@ -1239,6 +1241,20 @@ func Grammar() *gg.Grammar {
 		gg.Str("@bytes"),
 		gg.Str("("),
 		gg.Field("value", gg.Sym("string_literal")),
+		gg.Str(")"),
+	))
+
+	g.Define("mdpp_expr", gg.Seq(
+		gg.Str("@mdpp"),
+		gg.Str("("),
+		gg.Field("source", gg.Choice(gg.Sym("string_literal"), gg.Sym("multiline_string_literal"))),
+		gg.Str(")"),
+	))
+
+	g.Define("mdpp_file_expr", gg.Seq(
+		gg.Str("@mdpp_file"),
+		gg.Str("("),
+		gg.Field("path", gg.Sym("string_literal")),
 		gg.Str(")"),
 	))
 

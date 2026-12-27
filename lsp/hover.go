@@ -589,7 +589,7 @@ func (s *Server) inferExprTypeLocked(docPath string, fnNode *gts.Node, e *gts.No
 		return "bool"
 	case "string_literal":
 		return "str"
-	case "byte_string_literal", "bytes_expr":
+	case "byte_string_literal", "bytes_expr", "mdpp_expr", "mdpp_file_expr":
 		return "[]u8"
 	case "paren_expr":
 		return s.inferExprTypeLocked(docPath, fnNode, w.Field(e, "inner"), w)
