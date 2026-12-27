@@ -4064,6 +4064,14 @@ func (e *emitter) emitCallArgs(x *ir.Call, args []string) (string, error) {
 		return e.emitPrintCall(2, false, x.Args, args), nil
 	case "eprintln", "fmt::eprintln", "io::eprintln":
 		return e.emitPrintCall(2, true, x.Args, args), nil
+	case "log::debug":
+		return e.emitLogCall("[DEBUG] ", x.Args, args), nil
+	case "log::info":
+		return e.emitLogCall("[INFO] ", x.Args, args), nil
+	case "log::warn":
+		return e.emitLogCall("[WARN] ", x.Args, args), nil
+	case "log::error":
+		return e.emitLogCall("[ERROR] ", x.Args, args), nil
 	case "io::write_stdout":
 		if len(args) == 1 {
 			if x.Args[0].Type().Kind == ir.TypeStr || x.Args[0].Type().Kind == ir.TypeSlice {
@@ -4775,6 +4783,11 @@ func emitMathHelperCall(name string, ty ir.Type, args []string) (string, bool) {
 	}
 }
 
+func (e *emitter) emitLogCall(prefix string, argExprs []ir.Expr, args []string) string {
+	return fmt.Sprintf("({ kd_write_fd(2, (const uint8_t *)%s, %du); %s; })",
+		escapeCString(prefix), len(prefix), e.emitPrintCall(2, true, argExprs, args))
+}
+
 func (e *emitter) emitPrintCall(fd int, nl bool, argExprs []ir.Expr, args []string) string {
 	if len(args) == 0 {
 		if nl {
@@ -5032,6 +5045,7 @@ func isVoidBuiltinCall(ex ir.Expr) bool {
 	switch c.FuncName {
 	case "print", "println", "eprint", "eprintln",
 		"fmt::print", "fmt::println", "fmt::eprint", "fmt::eprintln",
+		"log::debug", "log::info", "log::warn", "log::error",
 		"io::println", "io::eprintln", "io::write_stdout",
 		"p9::clunk", "plan9::clunk", "clunk", "memfs::reset",
 		"os::exit", "atomic::store_i64", "atomic::fence", "cancel::trigger",

@@ -460,6 +460,7 @@ func (cg *codegen) noteCallFeature(name string) {
 	switch name {
 	case "println", "print", "eprintln", "eprint",
 		"fmt::println", "fmt::print", "fmt::eprintln", "fmt::eprint",
+		"log::debug", "log::info", "log::warn", "log::error",
 		"io::println":
 		cg.feat.printOps = true
 		cg.feat.fmt = true
@@ -3179,6 +3180,14 @@ func (fe *fnEmit) emitCall(x *ir.Call, depth int) (string, error) {
 		return fmt.Sprintf("kdWrite(os.Stderr, true%s)", joinCommaArgs(args)), nil
 	case "eprint", "fmt::eprint":
 		return fmt.Sprintf("kdWrite(os.Stderr, false%s)", joinCommaArgs(args)), nil
+	case "log::debug":
+		return fmt.Sprintf("func() { kdWrite(os.Stderr, false, %q); kdWrite(os.Stderr, true%s) }()", "[DEBUG] ", joinCommaArgs(args)), nil
+	case "log::info":
+		return fmt.Sprintf("func() { kdWrite(os.Stderr, false, %q); kdWrite(os.Stderr, true%s) }()", "[INFO] ", joinCommaArgs(args)), nil
+	case "log::warn":
+		return fmt.Sprintf("func() { kdWrite(os.Stderr, false, %q); kdWrite(os.Stderr, true%s) }()", "[WARN] ", joinCommaArgs(args)), nil
+	case "log::error":
+		return fmt.Sprintf("func() { kdWrite(os.Stderr, false, %q); kdWrite(os.Stderr, true%s) }()", "[ERROR] ", joinCommaArgs(args)), nil
 	case "os::argc":
 		return "kdOSArgc()", nil
 	case "os::argv":
@@ -3551,7 +3560,8 @@ func isVoidCall(e ir.Expr) bool {
 	}
 	switch c.FuncName {
 	case "println", "print", "eprintln", "eprint",
-		"fmt::println", "fmt::print", "fmt::eprintln", "fmt::eprint", "io::println",
+		"fmt::println", "fmt::print", "fmt::eprintln", "fmt::eprint",
+		"log::debug", "log::info", "log::warn", "log::error", "io::println",
 		"os::exit", "assert", "panic", "trap",
 		"atomic::store_i64", "atomic::fence", "cancel::trigger",
 		"fs::munmap", "disk::set_write_budget",

@@ -1129,7 +1129,8 @@ To build standalone real-world CLI tools (such as `examples/kdgrep/`) with **zer
 | `rand.u64` | `() -> u64` | `/rand:ro` (`KD4201`) | Linux x86-64 `SYS_getrandom` with `/dev/urandom` fallback |
 | `str.slice` / `str.split_line` | `(s, start, end) -> str`, `(s, off) -> str` | Pure | Clamped zero-copy views (`\r\n`/`\n`/EOF) |
 | `str.from_bytes` / `s.bytes()` | `([]u8) -> str`, `() -> []u8` | Pure | Zero-copy conversion preserving `ArenaDepth` (`b.as_str()` alias on `[]u8`) |
-| `println` / `print` / `eprintln` / `eprint` | `("{path}: {lines}", ...)` or `("{}", args...)` | Pure | Zero-alloc compile-time `{expr}` interpolation & `{}` formatting (`{{`/`}}` escapes, `0` malloc) |
+| `println` / `print` / `eprintln` / `eprint` | `("{path}: {lines}", ...)` or `("{}", args...)` | Capability-scoped (`stdout`/`stderr`) or debug-exempt | Zero-alloc compile-time `{expr}` interpolation & `{}` formatting (`{{`/`}}` escapes, `0` malloc); bare calls without `/io/stdout:wo` or `/io/stderr:wo` are debug-exempt and elided in release builds and `@realtime` functions |
+| `log.debug` / `log.info` / `log.warn` / `log.error` | `("{msg}", ...)` or `("{}", args...)` | Zero capability contagion (`stderr`) | Zero-alloc diagnostic sink to fd 2 with `[DEBUG] `/`[INFO] `/`[WARN] `/`[ERROR] ` prefix; compile-time filtered by `--log-level=off\|error\|warn\|info\|debug` (default `info` in release, `debug` with `--debug`/`-g` or `kuda test`); always elided inside `@realtime` functions |
 
 Socket addresses use numeric IPv4 or bracketed IPv6 with a decimal port, such as `127.0.0.1:80` or `[::1]:80`. Bind port zero to request an ephemeral port. Use a 64-byte address buffer and pass only the returned bytes back to a dial or send call. Timeouts use milliseconds. Socket operations and `rand.fill` are forbidden in realtime functions. Freestanding C23 and WASM32 return error 95 for these operations without a host implementation.
 

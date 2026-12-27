@@ -130,12 +130,14 @@ func compileProjectTargetLocked(path string, target ir.Target, disableCache, loc
 }
 
 type emitPrepOptions struct {
-	MIROpt     bool
-	OptDCE     bool
-	ProofOpt   bool
-	Instrument string
-	Explain    bool
-	Debug      bool
+	MIROpt      bool
+	OptDCE      bool
+	ProofOpt    bool
+	Instrument  string
+	Explain     bool
+	Debug       bool
+	LogLevel    ir.LogLevel
+	LogLevelSet bool
 }
 
 type emitPrepResult struct {
@@ -163,7 +165,13 @@ func prepareModuleForEmit(mod *ir.Module, opts emitPrepOptions) (emitPrepResult,
 	if mod == nil {
 		return res, fmt.Errorf("prepareModuleForEmit: nil module")
 	}
+	var parts []string
 	ir.ElideDebugPrints(mod, opts.Debug)
+	if opts.LogLevelSet {
+		if n := ir.ElideLogCalls(mod, opts.LogLevel); n > 0 {
+			parts = append(parts, fmt.Sprintf("log_elided=%d", n))
+		}
+	}
 	rt, err := verify.VerifyRealtime(mod)
 	if err != nil {
 		return res, err
@@ -180,7 +188,6 @@ func prepareModuleForEmit(mod *ir.Module, opts emitPrepOptions) (emitPrepResult,
 	}
 	res.ConstTime = preCT
 
-	var parts []string
 	// Verify loop-fusion proofs before optimizer passes so pre-opt tampering is rejected.
 	preFus := verify.VerifyFusion(mod)
 	res.Fusion = preFus
@@ -238,6 +245,10 @@ func debugFlag(fs *flag.FlagSet) *bool {
 	return debug
 }
 
+func logLevelFlag(fs *flag.FlagSet) *string {
+	return fs.String("log-level", "", "compile-time log.* level: off, error, warn, info, or debug (default info in release, debug with --debug)")
+}
+
 func defaultOptLevel(opt string, debug bool) string {
 	if opt != "" {
 		return opt
@@ -282,6 +293,7 @@ func cmdBuild(args []string) error {
 	outPath := fs.String("o", "", "output file or directory path")
 	receiptPath := fs.String("receipt", "", "optional .kdreceipt.json output path")
 	debug := debugFlag(fs)
+	logLevelStr := logLevelFlag(fs)
 	optLevel := fs.String("opt", "", "C23 optimization level (default -O3, -O0 with --debug)")
 	ptxSplitRows := fs.Bool("ptx-split-rows", false, "also emit split PTX row argmax and fast column-major sums")
 	ptxIndexedRows := fs.Bool("ptx-indexed-rows", false, "select matrix banks from device indices for @fastmath PTX row sums")
@@ -323,6 +335,10 @@ func cmdBuild(args []string) error {
 	}
 
 	*optLevel = defaultOptLevel(*optLevel, *debug)
+	effLogLevel, err := ir.EffectiveLogLevel(*logLevelStr, *debug)
+	if err != nil {
+		return err
+	}
 	target, ok := ir.ParseTarget(*targetStr)
 	if !ok {
 		return fmt.Errorf("unknown --target=%q (expected c23, native, gopkg, wasm32, js, or ptx)", *targetStr)
@@ -423,7 +439,7 @@ func cmdBuild(args []string) error {
 			return fmt.Errorf("--target=native cannot use --cc=%s", *ccStr)
 		}
 		opts := nativeOptions{platform: *platformStr, output: *outPath, receipt: *receiptPath, attest: *emitAttest, noCache: *noCache, locked: *locked,
-			prep: emitPrepOptions{MIROpt: *mirOpt && !*noMIROpt, OptDCE: *optDCE, ProofOpt: *proofOpt, Debug: *debug}}
+			prep: emitPrepOptions{MIROpt: *mirOpt && !*noMIROpt, OptDCE: *optDCE, ProofOpt: *proofOpt, Debug: *debug, LogLevel: effLogLevel, LogLevelSet: true}}
 		return buildNative(inFile, opts)
 	}
 	if target == ir.TargetPTX {
@@ -441,12 +457,14 @@ func cmdBuild(args []string) error {
 		return buildEmitABI(inFile, *outPath, *emitABIStr, *noCache, *locked)
 	}
 	prepOpts := emitPrepOptions{
-		MIROpt:     *mirOpt && !*noMIROpt,
-		OptDCE:     *optDCE,
-		ProofOpt:   *proofOpt,
-		Instrument: *instrumentStr,
-		Explain:    *explainBuild,
-		Debug:      *debug,
+		MIROpt:      *mirOpt && !*noMIROpt,
+		OptDCE:      *optDCE,
+		ProofOpt:    *proofOpt,
+		Instrument:  *instrumentStr,
+		Explain:     *explainBuild,
+		Debug:       *debug,
+		LogLevel:    effLogLevel,
+		LogLevelSet: true,
 	}
 	if s := strings.ToLower(strings.TrimSpace(*profileStr)); s != "" {
 		if s != "freestanding" {

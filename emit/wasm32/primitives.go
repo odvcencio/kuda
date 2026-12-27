@@ -106,6 +106,16 @@ func (c *fnCompiler) emitPrimitiveCall(v *ir.Call) (bool, error) {
 		return true, nil
 	}
 	switch {
+	case name == "log::debug" || name == "log::info" || name == "log::warn" || name == "log::error":
+		// Freestanding WASM32 has no host stderr import; keep log.* zero-import.
+		for _, a := range v.Args {
+			if err := c.emitExpr(a); err != nil {
+				return true, err
+			}
+			c.code.WriteByte(0x1a) // drop
+		}
+		return true, nil
+
 	case name == "none":
 		return true, c.emitExpr(&ir.ConstNull{Ty: v.Ty})
 

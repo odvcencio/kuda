@@ -4354,6 +4354,8 @@ func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx 
 		return ir.TySliceU8, sDepth, true
 	case "fmt::println", "fmt::print", "fmt::eprintln", "fmt::eprint":
 		return c.checkPrintCall(ex, ctx, full), 0, true
+	case "log::debug", "log::info", "log::warn", "log::error":
+		return c.checkPrintCall(ex, ctx, full), 0, true
 	case "atomic::load_i64":
 		if len(ex.Args) != 1 {
 			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (ptr: &i64), got %d", full, len(ex.Args))

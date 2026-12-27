@@ -32,6 +32,7 @@ func cmdRun(args []string) (int, error) {
 	durable := fs.Bool("durable", false, "record effects for replay")
 	journal := fs.String("journal", "", "durable journal directory (default .kuda/runs)")
 	debug := debugFlag(fs)
+	logLevelStr := logLevelFlag(fs)
 	optLevel := fs.String("opt", "", "ftlc optimization level (default -O3, -O0 with --debug)")
 	march := fs.String("march", "", "target microarchitecture")
 	diffOpt := fs.Bool("diff-opt", false, "verify -O0 vs -O3 agreement before running")
@@ -50,11 +51,15 @@ func cmdRun(args []string) (int, error) {
 	if !ok || (target != ir.TargetC23 && target != ir.TargetNative) {
 		return 2, fmt.Errorf("run expects --target=c23 or --target=native")
 	}
+	effLogLevel, err := ir.EffectiveLogLevel(*logLevelStr, *debug)
+	if err != nil {
+		return 2, err
+	}
 	if target == ir.TargetNative {
 		if err := nativeFlags(fs); err != nil {
 			return 2, err
 		}
-		return runNative(packageInput(inFile), progArgs, nativeOptions{noCache: *noCache, prep: emitPrepOptions{MIROpt: *mirOpt && !*noMIROpt, OptDCE: *optDCE, ProofOpt: *proofOpt, Debug: *debug}})
+		return runNative(packageInput(inFile), progArgs, nativeOptions{noCache: *noCache, prep: emitPrepOptions{MIROpt: *mirOpt && !*noMIROpt, OptDCE: *optDCE, ProofOpt: *proofOpt, Debug: *debug, LogLevel: effLogLevel, LogLevelSet: true}})
 	}
 	*optLevel = defaultOptLevel(*optLevel, *debug)
 	runtimeMode, err := parseC23RuntimeFlag(*runtimeStr)
@@ -80,10 +85,12 @@ func cmdRun(args []string) (int, error) {
 	}
 
 	prep := emitPrepOptions{
-		MIROpt:   *mirOpt && !*noMIROpt,
-		OptDCE:   *optDCE,
-		ProofOpt: *proofOpt,
-		Debug:    *debug,
+		MIROpt:      *mirOpt && !*noMIROpt,
+		OptDCE:      *optDCE,
+		ProofOpt:    *proofOpt,
+		Debug:       *debug,
+		LogLevel:    effLogLevel,
+		LogLevelSet: true,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -227,6 +234,9 @@ func scriptCacheKey(canonical []byte, optLevel, march, runtimeMode string, prep 
 		optLevel, march, runtimeMode, prep.MIROpt, prep.OptDCE, prep.ProofOpt, extra)
 	if debug {
 		h.Write([]byte("debug\x00"))
+	}
+	if prep.LogLevelSet {
+		fmt.Fprintf(h, "log=%s\x00", prep.LogLevel.String())
 	}
 	h.Write(canonical)
 	return hex.EncodeToString(h.Sum(nil))
