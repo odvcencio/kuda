@@ -22,6 +22,56 @@ import (
 // matrices. Keep each probe self-contained, in pkg probe, returning i64.
 func kernelCorpus() []program {
 	return []program{
+		{"ordered_values", "i64", `pkg probe
+struct Pair {a:i64,b:i64}
+var cell:i64=9
+func mark(n:i64)->i64 {cell=n;return n}
+`, `
+    let a:[2]i64=[cell,mark(x)]
+    if a[0]!=9 || a[1]!=3 {return 1}
+    let p=Pair.{a:cell,b:mark(4)}
+    if p.a!=3 || p.b!=4 {return 2}
+    return a[0]*1000+a[1]*100+p.a*10+p.b
+`, 9334},
+		{"ordered_call_guard", "i64", `pkg probe
+var cell:i64=9
+var count:i64
+func visit(n:i64)->i64 {
+    count=count+1
+    cell=n
+    return n
+}
+func accept(a:i64,b:i64)->bool { return a>b }
+`, `
+    if x==3 || accept(cell,visit(x)) {cell=8}
+    if x!=3 && accept(cell,visit(x)) {return 1}
+    if count!=0 {return 2}
+    var turns:i64
+    while accept(cell,visit(x)) {
+        turns=turns+1
+        if turns>2 {return 3}
+    }
+    if count!=2 || turns!=1 {return 4}
+    return count*10+turns
+`, 21},
+		{"ordered_args", "i64", `pkg probe
+var cell:i64=9
+var history:i64
+func mark(n:i64)->i64 {
+    cell=n
+    history=history*10+n
+    return n
+}
+func combine(a:i64,b:i64)->i64 {return a*10+b}
+`, `
+    if combine(cell,mark(x))!=93 {return 1}
+    if cell*10+mark(4)!=34 {return 2}
+    if combine(mark(5),mark(6))!=56 {return 3}
+    if combine(cell,combine(cell,mark(7)))!=127 {return 4}
+    if history!=34567 {return 5}
+    if combine(mark(8),cell)!=88 {return 6}
+    return history
+`, 345678},
 		{"globals_owned", "i64", `pkg probe
 struct Tile { id:u64, gains:[3]i32 }
 var head:u8=9

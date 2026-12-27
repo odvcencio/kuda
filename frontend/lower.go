@@ -200,6 +200,7 @@ func (l *lowerer) failNonHost(fc *fnLowerCtx, pos ir.Pos, what string) {
 }
 
 type fnLowerCtx struct {
+	cf         *CheckedFile
 	fn         *ir.Func
 	scopes     []map[string]int
 	nextID     int
@@ -260,6 +261,7 @@ func (l *lowerer) lowerFunc(sig *FnSig, body *Block) *ir.Func {
 	}
 
 	fc := &fnLowerCtx{
+		cf:     l.cf,
 		fn:     fn,
 		nextID: len(fn.Params),
 	}
@@ -643,18 +645,28 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 		return []ir.Stmt{&ir.MountStmt{Pos: s.Pos, Source: src, Target: tgt, Flags: fl}}
 
 	case *WhileStmt:
-		return []ir.Stmt{&ir.While{
-			Pos:  s.Pos,
-			Cond: l.lowerExpr(fc, s.Cond),
-			Body: l.lowerBlock(fc, s.Body, false),
-		}}
+		cond, pre := l.operand(fc, s.Cond)
+		body := l.lowerBlock(fc, s.Body, false)
+		if len(pre) != 0 {
+			// A continue must run the prerequisites again before the next test.
+			pre = append(pre, &ir.If{Pos: s.Pos, Cond: &ir.Unary{Op: "!", Operand: cond, Ty: ir.TyBool}, Then: []ir.Stmt{&ir.Break{Pos: s.Pos}}})
+			body = append(pre, body...)
+			cond = &ir.ConstBool{Val: true}
+		}
+		return []ir.Stmt{&ir.While{Pos: s.Pos, Cond: cond, Body: body}}
 
 	case *ForStmt:
 		fc.pushScope()
 		defer fc.popScope()
 		if s.IsRange {
-			startExpr := l.lowerExpr(fc, s.Start)
-			endExpr := l.lowerExpr(fc, s.End)
+			bounds := l.operands(fc, s.Pos, nil, []Expr{s.Start, s.End}, nil)
+			startExpr, endExpr := bounds[0], bounds[1]
+			// Some targets use End directly in the loop condition. Freeze
+			// observable bounds once, in order, before the body can change them.
+			if fc.evaluation(endExpr) != 0 {
+				startExpr = fc.snapshot(s.Pos, startExpr)
+				endExpr = fc.snapshot(s.Pos, endExpr)
+			}
 			itemTy := ir.TyUsize
 			if st := startExpr.Type(); st.IsInteger() {
 				itemTy = st
@@ -1176,44 +1188,13 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 	case *BinaryExpr:
 		if ex.Op == "??" {
 			left := l.lowerExpr(fc, ex.Left)
-			lTy := left.Type()
-			resTy := ty
-			if (lTy.Kind == ir.TypeOptional || lTy.Kind == ir.TypeResult) && lTy.Elem != nil {
-				resTy = *lTy.Elem
-			}
-			tmpL := fc.allocLocal("__co_l", lTy, false)
-			tmpR := fc.allocLocal("__co_r", resTy, true)
-			fc.preStmts = append(fc.preStmts, &ir.LocalSet{Pos: ex.Pos, LocalID: tmpL, Val: left})
-			var cond ir.Expr
-			var okVal ir.Expr
-			lRef := &ir.LocalGet{LocalID: tmpL, Ty: lTy}
-			if lTy.Kind == ir.TypeOptional {
-				if lTy.Elem != nil && (lTy.Elem.Kind == ir.TypeFid || lTy.Elem.Kind == ir.TypeIdx) {
-					cond = &ir.Binary{Op: "!=", Left: lRef, Right: &ir.ConstInt{Ty: *lTy.Elem, Val: 0xFFFFFFFF}, Ty: ir.TyBool}
-					okVal = &ir.LocalGet{LocalID: tmpL, Ty: resTy}
-				} else {
-					cond = &ir.FieldGet{Base: lRef, Field: "has_val", Ty: ir.TyBool}
-					okVal = &ir.FieldGet{Base: lRef, Field: "val", Ty: resTy}
-				}
-			} else {
-				cond = &ir.Binary{Op: "==", Left: &ir.FieldGet{Base: lRef, Field: "err", Ty: ir.TyI32}, Right: &ir.ConstInt{Ty: ir.TyI32, Val: 0}, Ty: ir.TyBool}
-				okVal = &ir.FieldGet{Base: lRef, Field: "val", Ty: resTy}
-			}
-			savedPre := fc.preStmts
-			fc.preStmts = nil
-			right := l.lowerExpr(fc, ex.Right)
-			elseStmts := append(fc.preStmts, &ir.LocalSet{Pos: ex.Pos, LocalID: tmpR, Val: right})
-			fc.preStmts = savedPre
-			fc.preStmts = append(fc.preStmts, &ir.If{
-				Pos:  ex.Pos,
-				Cond: cond,
-				Then: []ir.Stmt{&ir.LocalSet{Pos: ex.Pos, LocalID: tmpR, Val: okVal}},
-				Else: elseStmts,
-			})
-			return &ir.LocalGet{LocalID: tmpR, Ty: resTy}
+			right, pre := l.operand(fc, ex.Right)
+			return fc.coalesce(ex.Pos, ty, left, right, pre)
 		}
-		left := l.lowerExpr(fc, ex.Left)
-		right := l.lowerExpr(fc, ex.Right)
+		left, right := l.binaryOperands(fc, ex)
+		if right == nil {
+			return left
+		}
 		// Pure-MIR content equality for []u8 == []u8 / []u8 != []u8 across all backends.
 		if (ex.Op == "==" || ex.Op == "!=") &&
 			left.Type().Kind == ir.TypeSlice && left.Type().Elem != nil && left.Type().Elem.Kind == ir.TypeU8 &&
@@ -1357,7 +1338,16 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 		return &ir.FieldGet{Base: base, Field: ex.Field, Offset: off, Ty: ty}
 	case *IndexExpr:
 		base := l.lowerExpr(fc, ex.Target)
-		idx := widenUnsignedIndex(l.lowerExpr(fc, ex.Index))
+		index, pre := l.operand(fc, ex.Index)
+		if len(pre) != 0 || fc.evaluation(index)&changes != 0 {
+			want := base.Type()
+			if want.Kind == ir.TypeArray && want.Elem != nil {
+				want = ir.SliceOf(*want.Elem, false)
+			}
+			base = fc.beforeEffect(ex.Pos, base, want)
+		}
+		fc.preStmts = append(fc.preStmts, pre...)
+		idx := widenUnsignedIndex(index)
 		if base.Type().Kind == ir.TypeAny {
 			l.failNonHost(fc, ex.Pos, "dynamic index access")
 			return &ir.HostGetIndex{Obj: base, Index: idx, Ty: ty}
@@ -1365,16 +1355,23 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 		return &ir.IndexGet{Base: base, Index: idx, Ty: ty}
 	case *SliceExpr:
 		base := l.lowerExpr(fc, ex.Target)
-		var st, en ir.Expr
+		var bounds []Expr
 		if ex.Start != nil {
-			st = l.lowerExpr(fc, ex.Start)
-		} else {
-			st = &ir.ConstInt{Ty: ir.TyUsize, Val: 0}
+			bounds = append(bounds, ex.Start)
 		}
 		if ex.End != nil {
-			en = l.lowerExpr(fc, ex.End)
+			bounds = append(bounds, ex.End)
 		}
-		return &ir.SliceSub{Slice: base, Start: st, End: en, Ty: ty}
+		group := l.operands(fc, ex.Pos, base, bounds, []ir.Local{{Type: ty}})
+		var start ir.Expr = &ir.ConstInt{Ty: ir.TyUsize}
+		var end ir.Expr
+		if ex.Start != nil {
+			start = group[1]
+		}
+		if ex.End != nil {
+			end = group[len(group)-1]
+		}
+		return &ir.SliceSub{Slice: group[0], Start: start, End: end, Ty: ty}
 	case *TryExpr:
 		return &ir.TryExpr{Operand: l.lowerExpr(fc, ex.Operand), Ty: ty}
 	case *RecvExpr:
@@ -1393,16 +1390,16 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 			sName = override
 		}
 		sl := &ir.StructLit{StructName: sName, Ty: ir.StructType(sName)}
-		for _, f := range ex.Fields {
-			sl.Fields = append(sl.Fields, ir.StructLitField{Name: f.Name, Val: l.lowerExpr(fc, f.Value)})
+		values := make([]Expr, len(ex.Fields))
+		for i, f := range ex.Fields {
+			values[i] = f.Value
+		}
+		for i, v := range l.operands(fc, ex.Pos, nil, values, nil) {
+			sl.Fields = append(sl.Fields, ir.StructLitField{Name: ex.Fields[i].Name, Val: v})
 		}
 		return sl
 	case *ArrayLitExpr:
-		al := &ir.ArrayLit{Ty: ty}
-		for _, el := range ex.Elems {
-			al.Elems = append(al.Elems, l.lowerExpr(fc, el))
-		}
-		return al
+		return &ir.ArrayLit{Ty: ty, Elems: l.operands(fc, ex.Pos, nil, ex.Elems, nil)}
 	case *CallExpr:
 		return l.lowerCallExpr(fc, ex, ty)
 	case *IntrinsicExpr:
@@ -1489,9 +1486,7 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		off := l.mod.AddData([]byte(ic.Format))
 		args := make([]ir.Expr, 1+len(ic.Args))
 		args[0] = &ir.ConstStr{Val: ic.Format, DataOff: off}
-		for i, a := range ic.Args {
-			args[1+i] = l.lowerExpr(fc, a)
-		}
+		copy(args[1:], l.operands(fc, ex.Pos, nil, ic.Args, nil))
 		if id, ok := ex.Callee.(*IdentExpr); ok {
 			return &ir.Call{FuncName: id.Name, Args: args, Ty: ty}
 		}
@@ -1499,9 +1494,31 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 			return &ir.Call{FuncName: sc.FullName(), Args: args, Ty: ty}
 		}
 	}
-	args := make([]ir.Expr, len(ex.Args))
-	for i, a := range ex.Args {
-		args[i] = l.lowerExpr(fc, a)
+	var obj ir.Expr
+	if fe, ok := ex.Callee.(*FieldExpr); ok {
+		obj = l.lowerExpr(fc, fe.Target)
+		if obj.Type().Kind == ir.TypeOptional && fe.Field == "unwrap_or" && len(ex.Args) == 1 {
+			fallback, pre := l.operand(fc, ex.Args[0])
+			if len(pre) != 0 {
+				return fc.coalesce(ex.Pos, ty, obj, fallback, pre)
+			}
+			return &ir.Call{FuncName: "opt::unwrap_or", Args: []ir.Expr{obj, fallback}, Ty: ty}
+		}
+		if mc, ok := l.cf.MethodCalls[ex]; ok {
+			switch mc.SelfMode {
+			case "addr":
+				obj = &ir.Unary{Op: "&", Operand: obj, Ty: mc.SelfTy}
+			case "addr_mut":
+				obj = &ir.Unary{Op: "&mut", Operand: obj, Ty: mc.SelfTy}
+			case "deref":
+				obj = &ir.Unary{Op: "*", Operand: obj, Ty: mc.SelfTy}
+			}
+			return &ir.Call{FuncName: mc.Target, Args: l.operands(fc, ex.Pos, obj, ex.Args, fc.callParams(ex)), Ty: ty}
+		}
+	}
+	args := l.operands(fc, ex.Pos, obj, ex.Args, fc.callParams(ex))
+	if obj != nil {
+		obj, args = args[0], args[1:]
 	}
 	if dot, ok := ex.Callee.(*DotEnumExpr); ok {
 		ed := l.cf.Enums[l.cf.DotEnumTypes[dot]]
@@ -1514,7 +1531,6 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		if op := benchField(fc.fn.Params, fc.fn.Attrs, fe); op != "" {
 			return &ir.Call{FuncName: "bench::" + op, Args: args, Ty: ir.TyVoid}
 		}
-		obj := l.lowerExpr(fc, fe.Target)
 		if (obj.Type().Kind == ir.TypeSlice || obj.Type().Kind == ir.TypeArray) && len(args) == 1 {
 			switch fe.Field {
 			case "split_at_mut_left":
@@ -1559,21 +1575,7 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 				return &ir.Call{FuncName: "opt::is_some", Args: []ir.Expr{obj}, Ty: ir.TyBool}
 			case "is_none":
 				return &ir.Call{FuncName: "opt::is_none", Args: []ir.Expr{obj}, Ty: ir.TyBool}
-			case "unwrap_or":
-				return &ir.Call{FuncName: "opt::unwrap_or", Args: append([]ir.Expr{obj}, args...), Ty: ty}
 			}
-		}
-		if mc, ok := l.cf.MethodCalls[ex]; ok {
-			selfArg := obj
-			switch mc.SelfMode {
-			case "addr":
-				selfArg = &ir.Unary{Op: "&", Operand: obj, Ty: mc.SelfTy}
-			case "addr_mut":
-				selfArg = &ir.Unary{Op: "&mut", Operand: obj, Ty: mc.SelfTy}
-			case "deref":
-				selfArg = &ir.Unary{Op: "*", Operand: obj, Ty: mc.SelfTy}
-			}
-			return &ir.Call{FuncName: mc.Target, Args: append([]ir.Expr{selfArg}, args...), Ty: ty}
 		}
 		if fe.Field == "as_bytes" && obj.Type().IsByteArray() {
 			// A byte array already has byte stride. Borrow its storage as
