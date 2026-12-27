@@ -30,6 +30,7 @@ type reduction struct {
 	packed                    bool
 	lane                      int
 	row, col, bound, sum, dst int
+	second                    int // second accumulator ID, or zero for one sum (IDs follow slice parameters)
 	maxStride                 uint32
 	inputs                    map[int]*rowInput
 	indices                   map[int]rowIndex
@@ -55,7 +56,15 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 		return badShape
 	}
 	init, a := outer.Body[0].(*ir.LocalSet)
-	inner, b := outer.Body[1].(*ir.ForRange)
+	loopAt := 1
+	second, paired := outer.Body[1].(*ir.LocalSet)
+	if paired {
+		if schedule != warpRow || len(outer.Body) < 4 {
+			return badShape
+		}
+		loopAt = 2
+	}
+	inner, b := outer.Body[loopAt].(*ir.ForRange)
 	if !a || !b || inner.Parallel || inner.Inclusive || len(inner.Body) == 0 {
 		return badShape
 	}
@@ -79,6 +88,14 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 	}
 	if !positiveZero(init.Val) {
 		return badShape
+	}
+	if paired {
+		id := second.LocalID
+		if id < params || id == r.sum || id == r.row || id == r.col || k.fn.LocalByID(id).Type.Kind != ir.TypeF32 ||
+			!positiveZero(second.Val) || init.Val.Type().Kind != ir.TypeF32 || second.Val.Type().Kind != ir.TypeF32 || len(inner.Body) < 2 {
+			return fmt.Errorf("expected two independent f32 sums initialized to zero")
+		}
+		r.second = id
 	}
 	r.maxStride = 4
 	for _, p := range k.fn.Params {
@@ -122,7 +139,7 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 	if err := r.reduceBody(k, inner.Body); err != nil {
 		return err
 	}
-	if err := r.prepareResult(k, outer.Body[2:], inner.Body); err != nil {
+	if err := r.prepareResult(k, outer.Body[loopAt+1:], inner.Body); err != nil {
 		return err
 	}
 	r.writeKernel(k, out, 0)
@@ -142,6 +159,10 @@ func positiveZero(v ir.Expr) bool {
 // Leave the accumulator unbound until after the loop. Reading it in the
 // term or a temporary would create a loop dependency.
 func (k *kernel) accumulate(sum int, s *ir.LocalSet) error {
+	return k.accumulateInto(sum, "%sum", s)
+}
+
+func (k *kernel) accumulateInto(sum int, reg string, s *ir.LocalSet) error {
 	// Only explicit f32 math.fma has one rounding. The ordinary sum
 	// path still rounds the multiplication and addition separately.
 	if call, ok := s.Val.(*ir.Call); ok && call.NumericOp == "fma" {
@@ -158,18 +179,19 @@ func (k *kernel) accumulate(sum int, s *ir.LocalSet) error {
 		if err != nil {
 			return err
 		}
-		k.line("fma.rn.f32 %%sum, %s, %s, %%sum;", a, b)
+		k.line("fma.rn.f32 %s, %s, %s, %s;", reg, a, b, reg)
 		return nil
 	}
 	add, ok := s.Val.(*ir.Binary)
-	if s.LocalID != sum || !ok || add.Op != "+" || localID(add.Left) != sum {
+	if s.LocalID != sum || !ok || add.Op != "+" || localID(add.Left) != sum ||
+		add.Left.Type().Kind != ir.TypeF32 || add.Type().Kind != ir.TypeF32 {
 		return fmt.Errorf("expected sum = sum + term")
 	}
 	term, err := k.value(add.Right)
 	if err != nil {
 		return err
 	}
-	k.line("add.rn.f32 %%sum, %%sum, %s;", term)
+	k.line("add.rn.f32 %s, %s, %s;", reg, reg, term)
 	return nil
 }
 
@@ -180,10 +202,19 @@ func (r *reduction) reduceBody(k *kernel, body []ir.Stmt) error {
 			return fmt.Errorf("row loop requires private locals followed by sum = sum + term")
 		}
 		id := s.LocalID
+		if r.second != 0 && i == len(body)-2 {
+			if err := k.accumulate(r.sum, s); err != nil {
+				return err
+			}
+			continue
+		}
 		if i == len(body)-1 {
+			if r.second != 0 {
+				return k.accumulateInto(r.second, "%sum2", s)
+			}
 			return k.accumulate(r.sum, s)
 		}
-		if id < len(k.fn.Params) || id == r.sum || id == r.row || id == r.col || k.values[id] != "" || r.words[id] != "" || r.indices[id] != (rowIndex{}) {
+		if id < len(k.fn.Params) || id == r.sum || id == r.second || id == r.row || id == r.col || k.values[id] != "" || r.words[id] != "" || r.indices[id] != (rowIndex{}) {
 			return fmt.Errorf("row loop only accepts single-assignment temporaries")
 		}
 		var err error
@@ -206,13 +237,16 @@ func (r *reduction) reduceBody(k *kernel, body []ir.Stmt) error {
 	return nil
 }
 
-// Only the accumulator and scalar parameters cross the column loop.
+// Only the accumulators and scalar parameters cross the column loop.
 // The final map can use extra row-sized buffers. A matrix or column
 // vector cannot double as a row buffer because its extent is different.
 func (r *reduction) prepareResult(k *kernel, body, columns []ir.Stmt) error {
 	result := &kernel{fn: k.fn, index: r.row, floats: k.floats,
 		slices: map[int]buffer{r.dst: {stride: 4, writable: true}},
 		values: map[int]string{r.sum: "%sum"},
+	}
+	if r.second != 0 {
+		result.values[r.second] = "%sum2"
 	}
 	for _, p := range k.fn.Params {
 		if p.Type.Kind == ir.TypeF32 {
@@ -233,7 +267,7 @@ func (r *reduction) prepareResult(k *kernel, body, columns []ir.Stmt) error {
 		result.line("mad.wide.u32 %%base%d, %%row, %d, %%base%d;", p.ID, b.stride, p.ID)
 	}
 	// Keep the simple store and its generated code unchanged.
-	if len(body) == 1 && len(result.slices) == 1 {
+	if r.second == 0 && len(body) == 1 && len(result.slices) == 1 {
 		if store, ok := body[0].(*ir.IndexSet); ok && localID(store.Base) == r.dst && localID(store.Index) == r.row &&
 			localID(store.Val) == r.sum && store.Val.Type().Kind == ir.TypeF32 {
 			r.finish = "    st.global.f32 [%dst], %sum;\n"
@@ -305,6 +339,9 @@ func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
     .reg .f32 %sum, %other;
 `)
 	r.writeBodyRegisters(k, out)
+	if r.second != 0 {
+		out.WriteString("    .reg .f32 %sum2;\n")
+	}
 	if r.schedule == blockRow {
 		out.WriteString(`    .reg .b64 %scratch, %partial, %source;
     .shared .align 4 .b8 kd_sums[32];
@@ -366,6 +403,9 @@ func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
 	out.WriteString(`    mul.wide.u32 %start, %row, %cols;
     mov.f32 %sum, 0f00000000;
 `)
+	if r.second != 0 {
+		out.WriteString("    mov.f32 %sum2, 0f00000000;\n")
+	}
 	switch r.schedule {
 	case blockRow:
 		out.WriteString(`    mov.u64 %scratch, kd_sums;
@@ -393,6 +433,9 @@ kd_col:
 `)
 	case warpRow:
 		writeWarpSum(out)
+		if r.second != 0 {
+			writeWarpSumInto(out, "%sum2")
+		}
 		out.WriteString(`    setp.ne.u32 %p, %lane, 0;
     @%p bra kd_end;
 `)
@@ -405,9 +448,13 @@ kd_col:
 }
 
 func writeWarpSum(out *strings.Builder) {
+	writeWarpSumInto(out, "%sum")
+}
+
+func writeWarpSumInto(out *strings.Builder, reg string) {
 	for d := 16; d > 0; d >>= 1 {
-		fmt.Fprintf(out, "    shfl.sync.down.b32 %%other, %%sum, %d, 31, 0xffffffff;\n", d)
-		out.WriteString("    add.rn.f32 %sum, %sum, %other;\n")
+		fmt.Fprintf(out, "    shfl.sync.down.b32 %%other, %s, %d, 31, 0xffffffff;\n", reg, d)
+		fmt.Fprintf(out, "    add.rn.f32 %s, %s, %%other;\n", reg, reg)
 	}
 }
 
@@ -453,7 +500,7 @@ func (r *reduction) writeColumns(k *kernel, out *strings.Builder) {
     setp.lt.u32 %p, %j, %cols;
     @%p bra kd_col;
 `)
-	} else if r.schedule == warpRow && r.fields >= 4 {
+	} else if r.schedule == warpRow && r.second == 0 && r.fields >= 4 {
 		out.WriteString(`    sub.u32 %left, %cols, %j;
     setp.le.u32 %p, %left, 32;
     @%p bra kd_tail;

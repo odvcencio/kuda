@@ -130,7 +130,7 @@ func EmitWithOptions(mod *ir.Module, target string, opt Options) (string, error)
 				return "", err
 			}
 		}
-		if row, ok := k.grouped.(*reduction); opt.BlockRows && ok && row.schedule == warpRow {
+		if row, ok := k.grouped.(*reduction); opt.BlockRows && ok && row.schedule == warpRow && row.second == 0 {
 			block := *row
 			block.schedule = blockRow
 			if err := extra("_block", &block, 0); err != nil {

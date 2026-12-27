@@ -601,8 +601,38 @@ the addition order, so the compiler requires `@fastmath`. The products
 and additions still round separately. A serial CPU sum can differ in its
 last bits. Build the same source with `--target=gopkg --purego` to compare.
 
+To reuse one input in two projections, initialize two `f32` sums to
+positive zero before the column loop. Finish the loop body with one
+addition per sum, in declaration order. Both terms can use the same
+temporary values. Neither term may read either running sum. Combine the
+two totals after the loop.
+
+```kuda
+pkg projections
+
+@fastmath
+@export("mix")
+func mix(a: []f32, b: []f32, x: []f32, y: []mut f32) {
+    par for row in 0..y.len {
+        var left: f32 = 0.0f32
+        var right: f32 = 0.0f32
+        for j in 0..x.len {
+            let i = row * x.len + j
+            let v = x[j]
+            left = left + a[i] * v
+            right = right + b[i] * v
+        }
+        y[row] = left * right
+    }
+}
+```
+
+The paired kernel uses the same launch shape as `mv`. Grouped launches
+and indexed matrix banks also support pairs. Block, batch and split
+variants require a single sum.
+
 For a small number of wide rows, try `--ptx-block-rows`. This option
-adds `mv_block` alongside `mv` for each `@fastmath` row sum. Launch one
+adds `mv_block` alongside `mv` for a single `@fastmath` row sum. Launch one
 block per row with exactly 256 threads. Thread `i` visits columns
 `i, i + 256, ...`. Each of the eight warps sums its partials as above.
 The first warp sums those eight results and 24 zeros in the same tree.
@@ -632,6 +662,8 @@ that order. Pass the usual `mv` arguments, then the following arguments.
 2. The number of slots and the number of matrices in each bank, both `u32`.
 3. One `u32` byte stride per input slice in parameter order. Omit scalars
    and the output. Use zero to broadcast an input across all slots.
+   Compute byte sizes in 64 bits and check they fit before converting to
+   `u32`. Truncating 4 GiB to zero would broadcast the first input.
 
 For a bank of eight tightly packed f32 matrices, pass IDs `[7, 2, 7]`,
 counts `3, 8` and strides `rows * columns * 4, 0`. To give each slot its
