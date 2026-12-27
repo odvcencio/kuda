@@ -702,6 +702,9 @@ func (e *linearEnv) checkStmt(s Stmt) {
 		e.checkAllLiveAtExit(x.Pos)
 
 	case *DeferStmt:
+		if x.ErrOnly {
+			defer e.restore(e.snapshot())
+		}
 		e.checkBlock(x.Body, false)
 		if x.Expr != nil {
 			e.checkExpr(x.Expr, false)
@@ -1028,7 +1031,7 @@ func (e *linearEnv) checkAltCancelSafety(alt *AltStmt) {
 			}
 			switch x := s.(type) {
 			case *DeferStmt:
-				hasDefer = true
+				hasDefer = hasDefer || !x.ErrOnly
 				walkBlock(x.Body)
 				walkExpr(x.Expr)
 			case *LetStmt:

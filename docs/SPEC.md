@@ -81,17 +81,21 @@ verify_decl     = "verify" ( string_lit | ident ) [ param_list ] [ uses_clause ]
 test_decl       = "test"   ( string_lit | ident ) [ uses_clause ] block ;
 
 block           = "{" { stmt } [ non_block_expr ] "}" ;
-stmt            = let_stmt | var_stmt | guard_stmt | return_stmt | fail_stmt | defer_stmt
+stmt            = let_stmt | var_stmt | guard_stmt | return_stmt | fail_stmt | defer_stmt | errdefer_stmt
                 | arena_stmt | rfork_stmt | mount_stmt | bind_stmt
                 | while_stmt | for_stmt | par_for_stmt | alt_stmt | break_stmt | continue_stmt
                 | if_expr | match_expr | par_expr | block | assign_stmt | send_stmt | expr_stmt ;
 let_stmt        = "let" ( "(" { var_spec } ")" | var_spec ) [ ";" ] ;
 var_stmt        = "var" ( "(" { var_spec } ")" | var_spec ) [ ";" ] ;
+defer_stmt      = "defer" ( block | non_block_expr ";" ) ;
+errdefer_stmt   = "errdefer" ( block | non_block_expr ";" ) ;
 guard_stmt      = "guard" expr "else" block ;
 for_stmt        = [ "par" ] "for" [ ident "," ] ident "in" expr block ;
 ```
 
 `func` and unified `.` are the sole canonical forms (zero legacy aliases). `func main()` (void, exits `0`) and `func main() !` (`!void`, supports `?` propagation, exits `0`/`1`) are both supported. `@soa struct` enables Struct-of-Arrays memory layout for cache-friendly vector loops.
+
+In a fallible function, use `errdefer cleanup()` or `errdefer { cleanup() }` for cleanup on error. Each block runs its active cleanup handlers in reverse registration order. On `fail`, a failed `?`, or a returned result with a nonzero error tag, both `defer` and `errdefer` run. On success or normal block exit, only `defer` runs. Leaving a block removes its handlers. An infallible function rejects `errdefer` with `KD3205`.
 
 ### 2.3 Operator Precedence (Lowest `1` to Highest `13`)
 

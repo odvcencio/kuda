@@ -379,7 +379,7 @@ func (c *emitCtx) emitArrowBinding(fn *ir.Func) string {
 		sb.WriteByte(')')
 	}
 	sb.WriteString("=>")
-	if len(fn.Locals) == 0 && len(fn.Body) == 1 && !hasDefer(fn.Body) {
+	if len(fn.Locals) == 0 && len(fn.Body) == 1 && fn.Ret.Kind != ir.TypeResult {
 		if ret, ok := fn.Body[0].(*ir.Return); ok && ret.Val != nil {
 			sb.WriteString(c.emitExpr(fn, locals, ret.Val))
 			return sb.String()
@@ -394,7 +394,7 @@ func (c *emitCtx) emitArrowBinding(fn *ir.Func) string {
 		}
 		fused := make(map[int]bool, len(fn.Locals))
 		var letParts []string
-		if !hasDirectDefer(fn.Body) {
+		if fn.Ret.Kind != ir.TypeResult && !ir.HasDirectDefer(fn.Body) {
 			for len(bodyRest) > 0 {
 				ls, ok := bodyRest[0].(*ir.LocalSet)
 				if !ok || !isLocal[ls.LocalID] || fused[ls.LocalID] {
@@ -426,7 +426,7 @@ func (c *emitCtx) emitArrowBinding(fn *ir.Func) string {
 		sb.WriteString(strings.Join(letParts, ","))
 		sb.WriteByte(';')
 	}
-	c.emitBlockStmts(&sb, fn, locals, bodyRest, "")
+	c.emitFunctionBody(&sb, fn, locals, bodyRest, "")
 	sb.WriteByte('}')
 	return sb.String()
 }
@@ -439,7 +439,7 @@ func (c *emitCtx) emitFunc(sb *strings.Builder, fn *ir.Func) {
 	}
 
 	// In minified IIFE mode, single-return functions emit as ultra-compact arrow bindings!
-	if c.minify && c.iife && len(fn.Locals) == 0 && len(fn.Body) == 1 && !hasDefer(fn.Body) {
+	if c.minify && c.iife && len(fn.Locals) == 0 && len(fn.Body) == 1 && fn.Ret.Kind != ir.TypeResult {
 		if ret, ok := fn.Body[0].(*ir.Return); ok && ret.Val != nil {
 			fmt.Fprintf(sb, "const %s=(", fnIdent)
 			for i, p := range fn.Params {
@@ -478,18 +478,33 @@ func (c *emitCtx) emitFunc(sb *strings.Builder, fn *ir.Func) {
 		}
 		sb.WriteString(";\n")
 	}
-	c.emitBlockStmts(sb, fn, locals, fn.Body, "  ")
+	c.emitFunctionBody(sb, fn, locals, fn.Body, "  ")
 	sb.WriteString("}\n")
 	if exported && fn.ExportName != "" && fn.ExportName != fn.Name {
 		fmt.Fprintf(sb, "export { %s as %s };\n", fnIdent, fn.ExportName)
 	}
 }
 
+func (c *emitCtx) emitFunctionBody(sb *strings.Builder, fn *ir.Func, locals map[int]string, stmts []ir.Stmt, indent string) {
+	if fn.Ret.Kind != ir.TypeResult {
+		c.emitBlockStmts(sb, fn, locals, stmts, indent)
+		return
+	}
+	// Try expressions set the flag before throwing through lexical finally blocks.
+	sb.WriteString("let __kdErrExit = false;\ntry {\n")
+	c.emitBlockStmts(sb, fn, locals, stmts, indent+"  ")
+	sb.WriteString("return { ok: true };\n} catch (__err) { if (__err && __err.ok === false) return __err; throw __err; }\n")
+}
+
 func (c *emitCtx) emitBlockStmts(sb *strings.Builder, fn *ir.Func, locals map[int]string, stmts []ir.Stmt, indent string) {
-	if hasDirectDefer(stmts) {
+	if ir.HasDirectDefer(stmts) {
 		fmt.Fprintf(sb, "%sconst __defers = [];\n%stry {\n", indent, indent)
 		c.emitStmtsInner(sb, fn, locals, stmts, indent+"  ")
-		fmt.Fprintf(sb, "%s} finally {\n%s  for (let __i = __defers.length - 1; __i >= 0; __i--) __defers[__i]();\n%s}\n", indent, indent, indent)
+		await := ""
+		if c.asyncFns[fn.Name] {
+			await = "await "
+		}
+		fmt.Fprintf(sb, "%s} finally {\n%s  for (let __i = __defers.length - 1; __i >= 0; __i--) %s__defers[__i]();\n%s}\n", indent, indent, await, indent)
 		return
 	}
 	c.emitStmtsInner(sb, fn, locals, stmts, indent)
@@ -524,7 +539,7 @@ func (c *emitCtx) emitStmtsInner(sb *strings.Builder, fn *ir.Func, locals map[in
 		case *ir.HostSetIndex:
 			fmt.Fprintf(sb, "%s%s[%s] = %s;\n", indent, locals[s.ObjLocalID], c.emitExpr(fn, locals, s.Index), c.emitExpr(fn, locals, s.Val))
 		case *ir.If:
-			if c.minify && len(s.Else) == 0 && len(s.Then) == 1 {
+			if fn.Ret.Kind != ir.TypeResult && c.minify && len(s.Else) == 0 && len(s.Then) == 1 {
 				if ret, ok := s.Then[0].(*ir.Return); ok && ret.Val == nil {
 					fmt.Fprintf(sb, "%sif(%s)return;\n", indent, c.emitExpr(fn, locals, s.Cond))
 					break
@@ -576,7 +591,11 @@ func (c *emitCtx) emitStmtsInner(sb *strings.Builder, fn *ir.Func, locals map[in
 		case *ir.Continue:
 			fmt.Fprintf(sb, "%scontinue;\n", indent)
 		case *ir.Return:
-			if s.Val == nil {
+			if fn.Ret.Kind == ir.TypeResult && s.Val == nil {
+				fmt.Fprintf(sb, "%sreturn { ok: true };\n", indent)
+			} else if s.Val != nil && s.Val.Type().Kind == ir.TypeResult && fn.Ret.Kind == ir.TypeResult {
+				fmt.Fprintf(sb, "%s{ const __r = %s; __kdErrExit = Number(__r.err ?? 0) !== 0; return __r; }\n", indent, c.emitExpr(fn, locals, s.Val))
+			} else if s.Val == nil {
 				fmt.Fprintf(sb, "%sreturn;\n", indent)
 			} else if fn.Ret.Kind == ir.TypeResult {
 				fmt.Fprintf(sb, "%sreturn { ok: true, val: %s };\n", indent, c.emitExpr(fn, locals, s.Val))
@@ -584,10 +603,20 @@ func (c *emitCtx) emitStmtsInner(sb *strings.Builder, fn *ir.Func, locals map[in
 				fmt.Fprintf(sb, "%sreturn %s;\n", indent, c.emitExpr(fn, locals, s.Val))
 			}
 		case *ir.Fail:
+			if fn.Ret.Kind == ir.TypeResult {
+				sb.WriteString("__kdErrExit = true;\n")
+			}
 			fmt.Fprintf(sb, "%sreturn { ok: false, err: %s };\n", indent, c.emitExpr(fn, locals, s.Val))
 		case *ir.Defer:
-			fmt.Fprintf(sb, "%s__defers.push(() => {\n", indent)
-			c.emitStmtsInner(sb, fn, locals, s.Body, indent+"  ")
+			async := ""
+			if c.asyncFns[fn.Name] {
+				async = "async "
+			}
+			fmt.Fprintf(sb, "%s__defers.push(%s() => {\n", indent, async)
+			if s.ErrOnly {
+				sb.WriteString("if (!__kdErrExit) return;\n")
+			}
+			c.emitBlockStmts(sb, fn, locals, s.Body, indent+"  ")
 			fmt.Fprintf(sb, "%s});\n", indent)
 		case *ir.ArenaBlock:
 			arVar := locals[s.LocalID]
@@ -738,6 +767,9 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 			return inner
 		}
 	case *ir.FieldGet:
+		if v.Base.Type().Kind == ir.TypeResult && v.Field == "err" {
+			return fmt.Sprintf("(%s.err ?? 0)", c.emitExpr(fn, locals, v.Base))
+		}
 		return fmt.Sprintf("%s.%s", c.emitExpr(fn, locals, v.Base), v.Field)
 	case *ir.IndexGet:
 		return fmt.Sprintf("%s[%s]", c.emitExpr(fn, locals, v.Base), c.emitExpr(fn, locals, v.Index))
@@ -853,6 +885,9 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		return callExpr
 	case *ir.TryExpr:
 		op := c.emitExpr(fn, locals, v.Operand)
+		if fn.Ret.Kind == ir.TypeResult {
+			return fmt.Sprintf("((__r => { if (__r.ok === false) { __kdErrExit = true; throw __r; } return __r.val; })(%s))", op)
+		}
 		return fmt.Sprintf("((__r => { if (__r && __r.ok === false) throw __r; return __r && __r.ok === true ? __r.val : __r; })(%s))", op)
 	case *ir.HostGetProp:
 		return fmt.Sprintf("%s.%s", c.emitExpr(fn, locals, v.Obj), v.Prop)
@@ -1091,41 +1126,6 @@ func sanitizeIdent(s string) string {
 		return "_anon"
 	}
 	return out
-}
-
-func hasDirectDefer(stmts []ir.Stmt) bool {
-	for _, st := range stmts {
-		if _, ok := st.(*ir.Defer); ok {
-			return true
-		}
-	}
-	return false
-}
-
-func hasDefer(stmts []ir.Stmt) bool {
-	for _, st := range stmts {
-		switch s := st.(type) {
-		case *ir.Defer:
-			return true
-		case *ir.If:
-			if hasDefer(s.Then) || hasDefer(s.Else) {
-				return true
-			}
-		case *ir.While:
-			if hasDefer(s.Body) {
-				return true
-			}
-		case *ir.ForRange:
-			if hasDefer(s.Body) {
-				return true
-			}
-		case *ir.ArenaBlock:
-			if hasDefer(s.Body) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func usesLinearMem(mod *ir.Module) bool {

@@ -318,7 +318,7 @@ func InsertSemicolonsWithMap(src []byte) ([]byte, ASIMap) {
 		sawAssign    bool
 		sawNonStmtOp bool // `=` or `<-` or `=>`
 		nonStmtBrace bool // struct/enum/cap/match/alt/import/struct-lit
-		declBrace    bool // func/verify/test/trait/impl/while/for/guard/defer/arena/rfork
+		declBrace    bool // func/verify/test/trait/impl/while/for/guard/defer/errdefer/arena/rfork
 		inAttr       bool // true after `@` until end of `@name` or `@name(...)`
 		attrSawName  bool
 		sawArrow     bool
@@ -381,7 +381,7 @@ func InsertSemicolonsWithMap(src []byte) ([]byte, ASIMap) {
 				switch t.text {
 				case "struct", "enum", "cap", "match", "alt":
 					st.nonStmtBrace = true
-				case "func", "verify", "test", "trait", "impl", "while", "for", "guard", "defer", "arena", "rfork", "par":
+				case "func", "verify", "test", "trait", "impl", "while", "for", "guard", "defer", "errdefer", "arena", "rfork", "par":
 					st.declBrace = true
 				case "=", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<<=", ">>=", ":=":
 					st.sawAssign = true
@@ -648,7 +648,7 @@ func isASIDigit(b byte) bool {
 func asiIsStmtStartKw(kw string) bool {
 	switch kw {
 	case "let", "var", "const", "type", "extern", "return", "fail", "break", "continue",
-		"defer", "mount", "bind", "for", "par", "while", "guard", "arena", "rfork", "alt":
+		"defer", "errdefer", "mount", "bind", "for", "par", "while", "guard", "arena", "rfork", "alt":
 		return true
 	}
 	return false
@@ -681,7 +681,7 @@ func asiCanEndStmt(t struct {
 	// Keywords that do NOT end statements (unless also a literal/value/return/break/continue).
 	case "let", "var", "const", "func", "extern", "type", "struct", "enum", "cap", "trait", "impl",
 		"pkg", "module", "import", "as", "linear", "if", "else", "match", "while", "for",
-		"par", "in", "guard", "arena", "rfork", "defer", "alt", "fail", "uses", "mut", "chan",
+		"par", "in", "guard", "arena", "rfork", "defer", "errdefer", "alt", "fail", "uses", "mut", "chan",
 		"verify", "test":
 		return false
 	default:

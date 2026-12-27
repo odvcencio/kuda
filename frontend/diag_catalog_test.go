@@ -276,9 +276,9 @@ func wrap(m: Mat<f32, 2, 3>) -> Mat<f32, 2, 3> ! WireErr {
 		t.Fatalf("Format is not idempotent!\n--- Pass 1 ---\n%s\n--- Pass 2 ---\n%s", formatted1, formatted2)
 	}
 
-	// Verify exact catalog count = 125 (104 prior + KD8101..KD8108 + KD8201..KD8208 + KD8210..KD8212 + KD8213..KD8214).
-	if got := len(frontend.AllDiagDocs()); got != 125 {
-		t.Fatalf("expected 125 diag catalog docs, got %d", got)
+	// Verify exact catalog count = 126 (104 prior + KD3205 + KD8101..KD8108 + KD8201..KD8208 + KD8210..KD8212 + KD8213..KD8214).
+	if got := len(frontend.AllDiagDocs()); got != 126 {
+		t.Fatalf("expected 126 diag catalog docs, got %d", got)
 	}
 	if fix := frontend.SuggestFix("kd4401", "if secret_cond != 0 {"); fix == nil || fix.Code != "KD4401" || !strings.Contains(fix.PatchPreview, "ct_select") {
 		t.Fatalf("unexpected SuggestFix(KD4401): %+v", fix)

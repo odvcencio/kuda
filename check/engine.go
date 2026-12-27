@@ -2421,6 +2421,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			case StmtFail:
 				_ = eval(s.Expr, "")
 			case StmtDefer:
+				if _, _, union := splitErrorUnion(d.ExplicitRet); s.Op == "errdefer" && !union && !strings.HasPrefix(d.ExplicitRet, "!") {
+					emit("KD3205", s.Line, s.Col, "errdefer requires a fallible function", "use defer for unconditional cleanup or declare a fallible return type")
+				}
 				checkInner(s.Body)
 				if s.Expr != nil {
 					_ = eval(s.Expr, "")

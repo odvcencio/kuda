@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/odvcencio/kuda/emit/internal/gocleanup"
 	"github.com/odvcencio/kuda/emit/internal/parfor"
 	"github.com/odvcencio/kuda/ir"
 )
@@ -372,6 +373,7 @@ type arenaTrack struct {
 }
 
 type goFuncScope struct {
+	cleanup   *gocleanup.Stack
 	ctx       *emitContext
 	fn        *ir.Func
 	localVars map[int]string
@@ -578,6 +580,9 @@ func goPublicSig(fp *funcPlan, fnName string, ctx *emitContext) string {
 		params = append(params, fmt.Sprintf("%s %s", pName, goTypeString(p.Type, ctx)))
 	}
 	ret := goTypeString(fp.fn.Ret, ctx)
+	if fp.fn.Ret.Kind == ir.TypeResult && ir.HasDefer(fp.fn.Body) {
+		ret = "(__kdResult " + ret + ")"
+	}
 	if ret != "" {
 		return fmt.Sprintf("func %s(%s) %s", fnName, strings.Join(params, ", "), ret)
 	}
@@ -603,6 +608,10 @@ func renderPureGoFunc(b *strings.Builder, fp *funcPlan, ctx *emitContext) bool {
 		fmt.Fprintf(b, "// %s is the pure-Go Typed MIR implementation of %s.\n", fnName, fn.Name)
 	}
 	fmt.Fprintf(b, "%s {\n", goPublicSig(fp, fnName, ctx))
+	if fn.Ret.Kind == ir.TypeResult && ir.HasDefer(fn.Body) {
+		sc.cleanup = &gocleanup.Stack{}
+		gocleanup.Begin(b)
+	}
 	for _, loc := range fn.Locals {
 		vName := fmt.Sprintf("loc_%d_%s", loc.ID, sanitizeGoIdent(loc.Name, false))
 		sc.localVars[loc.ID] = vName
@@ -685,6 +694,13 @@ __wg.Wait()
 }
 
 func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
+	renderGoBlock(b, stmts, sc, false)
+}
+
+func renderGoBlock(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope, loop bool) {
+	if sc.cleanup != nil {
+		defer sc.cleanup.Block(b, stmts, loop, endsWithReturn(stmts))()
+	}
 	for _, st := range stmts {
 		switch s := st.(type) {
 		case *ir.LocalSet:
@@ -751,7 +767,7 @@ func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
 
 		case *ir.While:
 			fmt.Fprintf(b, "\tfor %s {\n", renderGoCond(s.Cond, sc))
-			renderGoStmts(b, s.Body, sc)
+			renderGoBlock(b, s.Body, sc, true)
 			b.WriteString("\t}\n")
 
 		case *ir.ForRange:
@@ -770,7 +786,7 @@ func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
 			fmt.Fprintf(b, "\tfor %s = %s; %s %s %s; %s++ {\n",
 				iv, coerceGoExpr(s.Start, ivLoc.Type, sc),
 				iv, cmp, coerceGoExpr(s.End, ivLoc.Type, sc), iv)
-			renderGoStmts(b, s.Body, sc)
+			renderGoBlock(b, s.Body, sc, true)
 			b.WriteString("\t}\n")
 
 		case *ir.Switch:
@@ -796,8 +812,14 @@ func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
 			b.WriteString("\t}\n")
 
 		case *ir.Break:
+			if sc.cleanup != nil {
+				sc.cleanup.LeaveLoop(b)
+			}
 			b.WriteString("\tbreak\n")
 		case *ir.Continue:
+			if sc.cleanup != nil {
+				sc.cleanup.LeaveLoop(b)
+			}
 			b.WriteString("\tcontinue\n")
 		case *ir.Return:
 			if s.Val == nil {
@@ -821,6 +843,9 @@ func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
 				fmt.Fprintf(b, "\treturn %s\n", coerceGoExpr(s.Val, sc.fn.Ret, sc))
 			}
 		case *ir.Fail:
+			if sc.cleanup != nil {
+				b.WriteString("__kdFailed=true\n")
+			}
 			if sc.fn.Ret.Kind == ir.TypeResult {
 				errCode := "int32(1)"
 				if s.Val != nil {
@@ -831,9 +856,17 @@ func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
 				b.WriteString("\tpanic(\"kuda: fail\")\n")
 			}
 		case *ir.Defer:
-			b.WriteString("\tdefer func() {\n")
+			if sc.cleanup != nil {
+				gocleanup.Register(b, s)
+			} else {
+				b.WriteString("defer func() {\n")
+			}
 			renderGoStmts(b, s.Body, sc)
-			b.WriteString("\t}()\n")
+			if sc.cleanup != nil {
+				b.WriteString("})\n")
+			} else {
+				b.WriteString("}()\n")
+			}
 		case *ir.ArenaBlock:
 			if s.LocalID >= 0 && moduleUsesArenaOps(sc.ctx) {
 				seq := sc.arenaSeq
@@ -878,7 +911,9 @@ func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
 			for _, br := range s.Branches {
 				b.WriteString("\t\tgo func() {\n")
 				fmt.Fprintf(b, "\t\t\tdefer %s.Done()\n", wgName)
-				renderGoStmts(b, br, sc)
+				worker := *sc
+				worker.cleanup = nil
+				renderGoStmts(b, br, &worker)
 				b.WriteString("\t\t}()\n")
 			}
 			fmt.Fprintf(b, "\t\t%s.Wait()\n", wgName)

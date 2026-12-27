@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/odvcencio/kuda/emit/internal/gocleanup"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -1535,9 +1536,10 @@ func (cg *codegen) emitEntryMain(b *strings.Builder) {
 }
 
 type fnEmit struct {
-	cg *codegen
-	fn *ir.Func
-	b  *strings.Builder
+	cleanup *gocleanup.Stack
+	cg      *codegen
+	fn      *ir.Func
+	b       *strings.Builder
 }
 
 func (cg *codegen) emitFunc(b *strings.Builder, fn *ir.Func) error {
@@ -1548,10 +1550,17 @@ func (cg *codegen) emitFunc(b *strings.Builder, fn *ir.Func) error {
 		params[i] = fmt.Sprintf("%s %s", fe.localVar(p.ID), cg.goType(p.Type))
 	}
 	ret := cg.goType(fn.Ret)
+	if fn.Ret.Kind == ir.TypeResult && ir.HasDefer(fn.Body) {
+		fe.cleanup = &gocleanup.Stack{}
+		ret = "(__kdResult " + ret + ")"
+	}
 	if ret != "" {
 		fmt.Fprintf(b, "func %s(%s) %s {\n", fnName, strings.Join(params, ", "), ret)
 	} else {
 		fmt.Fprintf(b, "func %s(%s) {\n", fnName, strings.Join(params, ", "))
+	}
+	if fe.cleanup != nil {
+		gocleanup.Begin(b)
 	}
 	for _, p := range fn.Params {
 		fmt.Fprintf(b, "\t_ = %s\n", fe.localVar(p.ID))
@@ -1589,6 +1598,13 @@ func (fe *fnEmit) indent(depth int) {
 }
 
 func (fe *fnEmit) emitStmts(stmts []ir.Stmt, depth int) error {
+	return fe.emitBlock(stmts, depth, false)
+}
+
+func (fe *fnEmit) emitBlock(stmts []ir.Stmt, depth int, loop bool) error {
+	if fe.cleanup != nil {
+		defer fe.cleanup.Block(fe.b, stmts, loop, stmtsAlwaysReturn(stmts))()
+	}
 	for _, st := range stmts {
 		if err := fe.emitStmt(st, depth); err != nil {
 			return err
@@ -1745,7 +1761,7 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 			fe.indent(depth + 1)
 			fmt.Fprintf(fe.b, "if !(%s) { break }\n", cond)
 		}
-		if err := fe.emitStmts(s.Body, depth+1); err != nil {
+		if err := fe.emitBlock(s.Body, depth+1, true); err != nil {
 			return err
 		}
 		fe.indent(depth)
@@ -1774,7 +1790,7 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 			fe.indent(depth + 1)
 			fmt.Fprintf(fe.b, "%s = %s(%s)\n", fe.localVar(s.ItemID), fe.cg.goType(loc.Type), tmp)
 		}
-		if err := fe.emitStmts(s.Body, depth+1); err != nil {
+		if err := fe.emitBlock(s.Body, depth+1, true); err != nil {
 			return err
 		}
 		fe.indent(depth)
@@ -1815,12 +1831,22 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 		fe.indent(depth)
 		fe.b.WriteString("}\n")
 	case *ir.Break:
+		if fe.cleanup != nil {
+			fe.cleanup.LeaveLoop(fe.b)
+		}
 		fe.indent(depth)
 		fe.b.WriteString("break\n")
 	case *ir.Continue:
+		if fe.cleanup != nil {
+			fe.cleanup.LeaveLoop(fe.b)
+		}
 		fe.indent(depth)
 		fe.b.WriteString("continue\n")
 	case *ir.Return:
+		if s.Val == nil && fe.fn.Ret.Kind == ir.TypeResult {
+			fmt.Fprintf(fe.b, "return %s{}\n", fe.cg.goType(fe.fn.Ret))
+			return nil
+		}
 		if s.Val == nil || fe.fn.Ret.Kind == ir.TypeVoid {
 			fe.indent(depth)
 			fe.b.WriteString("return\n")
@@ -1834,6 +1860,9 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 		fe.indent(depth)
 		fmt.Fprintf(fe.b, "return %s\n", v)
 	case *ir.Fail:
+		if fe.cleanup != nil {
+			fe.b.WriteString("__kdFailed=true\n")
+		}
 		v, err := fe.emitExpr(s.Val, depth)
 		if err != nil {
 			return err
@@ -1848,13 +1877,19 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 			fmt.Fprintf(fe.b, "return %s\n", fe.coerce(fe.fn.Ret, s.Val.Type(), v, depth))
 		}
 	case *ir.Defer:
-		fe.indent(depth)
-		fe.b.WriteString("defer func() {\n")
+		if fe.cleanup != nil {
+			gocleanup.Register(fe.b, s)
+		} else {
+			fe.b.WriteString("defer func() {\n")
+		}
 		if err := fe.emitStmts(s.Body, depth+1); err != nil {
 			return err
 		}
-		fe.indent(depth)
-		fe.b.WriteString("}()\n")
+		if fe.cleanup != nil {
+			fe.b.WriteString("})\n")
+		} else {
+			fe.b.WriteString("}()\n")
+		}
 	case *ir.ArenaBlock:
 		capExpr, err := fe.emitExpr(s.Capacity, depth)
 		if err != nil {
@@ -1940,7 +1975,9 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 			fe.b.WriteString("go func() {\n")
 			fe.indent(depth + 1)
 			fmt.Fprintf(fe.b, "defer %s.Done()\n", wg)
-			if err := fe.emitStmts(br, depth+1); err != nil {
+			worker := *fe
+			worker.cleanup = nil
+			if err := worker.emitStmts(br, depth+1); err != nil {
 				return err
 			}
 			fe.indent(depth)

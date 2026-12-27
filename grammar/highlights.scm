@@ -33,6 +33,7 @@
   "break"
   "continue"
   "defer"
+  "errdefer"
   "arena"
   "rfork"
   "mount"

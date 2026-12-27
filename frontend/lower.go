@@ -584,9 +584,11 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 		if s.Body != nil {
 			body = l.lowerBlock(fc, s.Body, false)
 		} else if s.Expr != nil {
-			body = []ir.Stmt{&ir.Eval{Pos: s.Pos, Expr: l.lowerExpr(fc, s.Expr)}}
+			expr := l.lowerExpr(fc, s.Expr)
+			body = append(fc.preStmts, &ir.Eval{Pos: s.Pos, Expr: expr})
+			fc.preStmts = nil
 		}
-		return []ir.Stmt{&ir.Defer{Pos: s.Pos, Body: body}}
+		return []ir.Stmt{&ir.Defer{Pos: s.Pos, ErrOnly: s.ErrOnly, Body: body}}
 
 	case *ArenaStmt:
 		var capExpr ir.Expr
@@ -800,7 +802,7 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 		return []ir.Stmt{pb}
 
 	case *Block:
-		return l.lowerBlock(fc, s, false)
+		return ir.ScopedBlock(s.Pos, l.lowerBlock(fc, s, false))
 
 	case *SendStmt:
 		return []ir.Stmt{&ir.SendStmt{

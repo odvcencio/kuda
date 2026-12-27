@@ -1632,16 +1632,16 @@ func TestE2E_Phase8VerifiableKDMCheckout(t *testing.T) {
 		}
 	}
 
-	// 5. Diagnostic catalog covers all 104 emitted KDxxxx codes across the repo (incl. KD4401, KD5004, KD5005, KD6009, KD6010)
-	for _, code := range []string{"KD2701", "KD2702", "KD2703", "KD2801", "KD3006", "KD3007", "KD3101", "KD3201", "KD4301", "KD4305", "KD4401", "KD5004", "KD5005", "KD5010", "KD5011", "KD6007", "KD6008", "KD6009", "KD6010", "KD7001", "KD7002", "KD7003", "KD7004", "KD8001", "KD8004"} {
+	// 5. Diagnostic catalog covers all 126 emitted KDxxxx codes across the repo (incl. KD3205, KD4401, KD5004, KD5005, KD6009, KD6010, KD8101..KD8108, KD8201..KD8208, KD8210..KD8214)
+	for _, code := range []string{"KD2701", "KD2702", "KD2703", "KD2801", "KD3006", "KD3007", "KD3101", "KD3201", "KD3205", "KD4301", "KD4305", "KD4401", "KD5004", "KD5005", "KD5010", "KD5011", "KD6007", "KD6008", "KD6009", "KD6010", "KD7001", "KD7002", "KD7003", "KD7004", "KD8001", "KD8004"} {
 		dOut, _, _ := runLC(t, "explain-error", code)
 		if !strings.Contains(dOut, code) {
 			t.Fatalf("explain-error %s missing code:\n%s", code, dOut)
 		}
 	}
 	allOut, _, _ := runLC(t, "explain-error", "--all")
-	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 104 {
-		t.Fatalf("expected 104 documented KDxxxx codes, got %d", got)
+	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 126 {
+		t.Fatalf("expected 126 documented KDxxxx codes, got %d", got)
 	}
 }
 
@@ -2012,7 +2012,7 @@ func TestE2E_Phase13EosTurboQuantAndFSM(t *testing.T) {
 		}
 	}
 
-	// 3. Diagnostic catalog covers all 104 KDxxxx codes (`104/104`)
+	// 3. Diagnostic catalog covers all 126 KDxxxx codes (`126/126`)
 	for _, code := range []string{"KD2701", "KD2702", "KD2703"} {
 		dOut, _, _ := runLC(t, "explain-error", code)
 		if !strings.Contains(dOut, code) {
@@ -2024,7 +2024,7 @@ func TestE2E_Phase13EosTurboQuantAndFSM(t *testing.T) {
 	if err := json.Unmarshal([]byte(allJSON), &entries); err != nil {
 		t.Fatalf("unmarshal explain-error --all --json: %v", err)
 	}
-	if len(entries) != 104 {
-		t.Fatalf("expected 104 KDxxxx JSON entries, got %d", len(entries))
+	if len(entries) != 126 {
+		t.Fatalf("expected 126 KDxxxx JSON entries, got %d", len(entries))
 	}
 }

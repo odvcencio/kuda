@@ -391,6 +391,9 @@ func (f *formatter) formatStmt(st Stmt) {
 	case *FailStmt:
 		fmt.Fprintf(&f.b, "fail %s\n", formatExpr(s.Value))
 	case *DeferStmt:
+		if s.ErrOnly {
+			f.b.WriteString("err")
+		}
 		if s.Body != nil {
 			f.b.WriteString("defer ")
 			f.formatBlock(s.Body)

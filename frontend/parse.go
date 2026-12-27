@@ -1049,11 +1049,12 @@ func (p *parser) parseStmt(n *gts.Node) Stmt {
 			Pos:   p.pos(n),
 			Value: p.parseExpr(p.w.Field(n, "value")),
 		}
-	case "defer_stmt":
+	case "defer_stmt", "errdefer_stmt":
 		return &DeferStmt{
-			Pos:  p.pos(n),
-			Body: p.parseBlock(p.w.Field(n, "body")),
-			Expr: p.parseExpr(p.w.Field(n, "expr")),
+			ErrOnly: p.w.Type(n) == "errdefer_stmt",
+			Pos:     p.pos(n),
+			Body:    p.parseBlock(p.w.Field(n, "body")),
+			Expr:    p.parseExpr(p.w.Field(n, "expr")),
 		}
 	case "arena_stmt":
 		return &ArenaStmt{

@@ -106,7 +106,7 @@ const (
 )
 
 type scopeFrame struct {
-	defers        [][]ir.Stmt
+	defers        []*ir.Defer
 	hasSavedArena bool
 	savedArenaLoc uint32
 	hasRfork      bool
@@ -261,10 +261,11 @@ func (c *fnCompiler) popScopeEmitCleanup() error {
 	top := c.scopes[len(c.scopes)-1]
 	c.scopes = c.scopes[:len(c.scopes)-1]
 	for i := len(top.defers) - 1; i >= 0; i-- {
-		for _, ds := range top.defers[i] {
-			if err := c.emitStmt(ds); err != nil {
-				return err
-			}
+		if top.defers[i].ErrOnly {
+			continue
+		}
+		if err := c.emitDeferredBody(top.defers[i].Body); err != nil {
+			return err
 		}
 	}
 	if top.hasSavedArena {
@@ -280,16 +281,46 @@ func (c *fnCompiler) popScopeEmitCleanup() error {
 	return nil
 }
 
+// A deferred block has its own registrations. Do not re-enter the cleanup
+// currently being emitted when compiling a nested exit.
+func (c *fnCompiler) emitDeferredBody(body []ir.Stmt) error {
+	outer := c.scopes
+	c.scopes = nil
+	defer func() { c.scopes = outer }()
+	c.pushScope(false, 0)
+	for _, st := range body {
+		if err := c.emitStmt(st); err != nil {
+			return err
+		}
+	}
+	return c.popScopeEmitCleanup()
+}
+
 // emitAllReturnCleanup runs all active defers (LIFO), exits active rfork scopes, and restores the outermost arena pointer before return.
-func (c *fnCompiler) emitAllReturnCleanup() error {
+func (c *fnCompiler) emitAllReturnCleanup(failed bool, result *uint32) error {
 	var earliestArena *uint32
 	for i := len(c.scopes) - 1; i >= 0; i-- {
 		sc := c.scopes[i]
 		for j := len(sc.defers) - 1; j >= 0; j-- {
-			for _, ds := range sc.defers[j] {
-				if err := c.emitStmt(ds); err != nil {
-					return err
+			d := sc.defers[j]
+			if d.ErrOnly && !failed {
+				if result == nil {
+					continue
 				}
+				c.emitLocalGet(*result)
+				c.code.WriteByte(0xA7) // packed error or wide result pointer
+				if isWideResultType(c.fn.Ret, c.mctx.enums) {
+					c.code.Write([]byte{0x28, 0x02, 0x08})
+				}
+				c.code.Write([]byte{0x04, valVoid})
+				c.pushLabel(lblOther)
+			}
+			if err := c.emitDeferredBody(d.Body); err != nil {
+				return err
+			}
+			if d.ErrOnly && !failed {
+				c.popLabel()
+				c.code.WriteByte(0x0B)
 			}
 		}
 		if sc.hasRfork {
@@ -518,7 +549,7 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 		writeULEB(&c.code, uint64(c.nearestLabel(lblLoopCont)))
 	case *ir.Defer:
 		sc := &c.scopes[len(c.scopes)-1]
-		sc.defers = append(sc.defers, s.Body)
+		sc.defers = append(sc.defers, s)
 	case *ir.ArenaBlock:
 		savedLoc := c.allocTemp(valI32)
 		c.emitGlobalGet(c.mctx.arenaGlobalIdx)
@@ -565,7 +596,7 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 		return c.emitP9MountBind("__p9_bind", s.Source, s.Target, s.Flags)
 	case *ir.Return:
 		if s.Val == nil {
-			if err := c.emitAllReturnCleanup(); err != nil {
+			if err := c.emitAllReturnCleanup(false, nil); err != nil {
 				return err
 			}
 			if c.fn.Ret.Kind == ir.TypeResult {
@@ -597,7 +628,11 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 			return err
 		}
 		c.emitLocalSet(retTmp)
-		if err := c.emitAllReturnCleanup(); err != nil {
+		var result *uint32
+		if s.Val.Type().Kind == ir.TypeResult {
+			result = &retTmp
+		}
+		if err := c.emitAllReturnCleanup(false, result); err != nil {
 			return err
 		}
 		c.emitLocalGet(retTmp)
@@ -613,7 +648,7 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 			c.emitBoxWideResultErr(errI32, slotLoc)
 			errTmp := c.allocTemp(valI64)
 			c.emitLocalSet(errTmp)
-			if err := c.emitAllReturnCleanup(); err != nil {
+			if err := c.emitAllReturnCleanup(true, nil); err != nil {
 				return err
 			}
 			c.emitLocalGet(errTmp)
@@ -626,7 +661,7 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 		}
 		c.code.WriteByte(0xAD) // i64.extend_i32_u (low 32 bits = non-zero err)
 		c.emitLocalSet(errTmp)
-		if err := c.emitAllReturnCleanup(); err != nil {
+		if err := c.emitAllReturnCleanup(true, nil); err != nil {
 			return err
 		}
 		c.emitLocalGet(errTmp)
@@ -3023,7 +3058,7 @@ func (c *fnCompiler) emitTryExpr(v *ir.TryExpr) error {
 		c.emitLocalTee(errLoc)
 		c.code.Write([]byte{0x04, valVoid}) // if err != 0 -> propagate failure
 		c.pushLabel(lblOther)
-		if err := c.emitAllReturnCleanup(); err != nil {
+		if err := c.emitAllReturnCleanup(true, nil); err != nil {
 			return err
 		}
 		if callerWide {
@@ -3054,7 +3089,7 @@ func (c *fnCompiler) emitTryExpr(v *ir.TryExpr) error {
 	c.code.WriteByte(0xA7)              // i32.wrap_i64 (low 32 bits = err)
 	c.code.Write([]byte{0x04, valVoid}) // if err != 0 -> propagate failure
 	c.pushLabel(lblOther)
-	if err := c.emitAllReturnCleanup(); err != nil {
+	if err := c.emitAllReturnCleanup(true, nil); err != nil {
 		return err
 	}
 	if callerWide {

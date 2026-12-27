@@ -492,7 +492,7 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 
 		case *If:
 			s.Cond = fo.optExpr(s.Cond, env)
-			if cb, ok := s.Cond.(*ConstBool); ok {
+			if cb, ok := s.Cond.(*ConstBool); ok && !(cb.Val && len(s.Else) == 0 && HasDirectDefer(s.Then)) {
 				fo.stats.PrunedBranches++
 				var chosen []Stmt
 				if cb.Val {
@@ -502,7 +502,7 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 					fo.stats.EliminatedStmts += len(s.Then)
 					chosen = fo.optBlock(s.Else, env)
 				}
-				out = append(out, chosen...)
+				out = append(out, ScopedBlock(s.Pos, chosen)...)
 				if blockAlwaysTerminates(chosen) {
 					if rem := len(stmts) - i - 1; rem > 0 {
 						fo.stats.EliminatedStmts += rem
@@ -569,7 +569,7 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 				}
 				fo.stats.PrunedBranches++
 				chosenOpt := fo.optBlock(chosen, env)
-				out = append(out, chosenOpt...)
+				out = append(out, ScopedBlock(s.Pos, chosenOpt)...)
 				if blockAlwaysTerminates(chosenOpt) {
 					if rem := len(stmts) - i - 1; rem > 0 {
 						fo.stats.EliminatedStmts += rem

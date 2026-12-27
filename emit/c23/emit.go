@@ -235,6 +235,7 @@ type emitter struct {
 }
 
 type deferEntry struct {
+	errOnly           bool
 	stmts             []ir.Stmt
 	restoreNS         string
 	restoreDiskBudget string
@@ -1622,7 +1623,7 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 	// Ensure non-void functions always terminate cleanly even if caller omitted trailing return.
 	if !stmtsEndWithReturn(fn.Body) {
 		if len(e.deferStk) > 0 {
-			if err := e.emitAllDefers(b, 1); err != nil {
+			if err := e.emitAllDefers(b, 1, ""); err != nil {
 				e.curFunc = nil
 				return err
 			}
@@ -1748,6 +1749,9 @@ func (e *emitter) emitStmts(b *strings.Builder, stmts []ir.Stmt, depth int) erro
 	if len(e.deferStk) > baseDeferLen && !stmtsEndWithReturn(stmts) {
 		for i := len(e.deferStk) - 1; i >= baseDeferLen; i-- {
 			ent := e.deferStk[i]
+			if ent.errOnly {
+				continue
+			}
 			if ent.restoreNS != "" {
 				fmt.Fprintf(b, "%s_kd_ns_cur = %s;\n", indentStr(depth), ent.restoreNS)
 			} else if ent.restoreDiskBudget != "" {
@@ -1761,10 +1765,28 @@ func (e *emitter) emitStmts(b *strings.Builder, stmts []ir.Stmt, depth int) erro
 	return nil
 }
 
-func (e *emitter) emitAllDefers(b *strings.Builder, depth int) error {
+func (e *emitter) hasErrDefer() bool {
+	for _, d := range e.deferStk {
+		if d.errOnly {
+			return true
+		}
+	}
+	return false
+}
+
+// errorCond is empty for success, "1" for failure, or a saved result tag test.
+func (e *emitter) emitAllDefers(b *strings.Builder, depth int, errorCond string) error {
 	for i := len(e.deferStk) - 1; i >= 0; i-- {
 		saved := e.deferStk
 		ent := saved[i]
+		if ent.errOnly && errorCond == "" {
+			continue
+		}
+		guarded := ent.errOnly && errorCond != "1"
+		if guarded {
+			fmt.Fprintf(b, "%sif (%s) {\n", indentStr(depth), errorCond)
+			depth++
+		}
 		if ent.restoreNS != "" {
 			fmt.Fprintf(b, "%s_kd_ns_cur = %s;\n", indentStr(depth), ent.restoreNS)
 			continue
@@ -1776,6 +1798,10 @@ func (e *emitter) emitAllDefers(b *strings.Builder, depth int) error {
 		e.deferStk = nil
 		err := e.emitStmts(b, ent.stmts, depth)
 		e.deferStk = saved
+		if guarded {
+			depth--
+			fmt.Fprintf(b, "%s}\n", indentStr(depth))
+		}
 		if err != nil {
 			return err
 		}
@@ -2141,12 +2167,12 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		return nil
 
 	case *ir.Defer:
-		e.deferStk = append(e.deferStk, deferEntry{stmts: s.Body})
+		e.deferStk = append(e.deferStk, deferEntry{stmts: s.Body, errOnly: s.ErrOnly})
 		return nil
 
 	case *ir.Return:
 		if e.inParWorker {
-			if err := e.emitAllDefers(b, depth); err != nil {
+			if err := e.emitAllDefers(b, depth, ""); err != nil {
 				return err
 			}
 			e.emitChanCleanups(b, e.chanOrderFn, depth)
@@ -2159,7 +2185,7 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			return nil
 		}
 		if s.Val == nil {
-			if err := e.emitAllDefers(b, depth); err != nil {
+			if err := e.emitAllDefers(b, depth, ""); err != nil {
 				return err
 			}
 			e.emitChanCleanups(b, e.chanOrderFn, depth)
@@ -2185,7 +2211,7 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 					} else {
 						fmt.Fprintf(b, "%s(void)(%s);\n", ind, valStr)
 					}
-					if err := e.emitAllDefers(b, depth); err != nil {
+					if err := e.emitAllDefers(b, depth, ""); err != nil {
 						return err
 					}
 					e.emitChanCleanups(b, e.chanOrderFn, depth)
@@ -2202,7 +2228,11 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			e.tmpSeq++
 			tmp := fmt.Sprintf("_kd_ret_%d", e.tmpSeq)
 			fmt.Fprintf(b, "%s%s = %s;\n", ind, e.cDecl(e.curFunc.Ret, tmp), retStr)
-			if err := e.emitAllDefers(b, depth); err != nil {
+			errorCond := ""
+			if s.Val.Type().Kind == ir.TypeResult {
+				errorCond = tmp + ".err != 0"
+			}
+			if err := e.emitAllDefers(b, depth, errorCond); err != nil {
 				return err
 			}
 			e.emitChanCleanups(b, e.chanOrderFn, depth)
@@ -2217,7 +2247,14 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		if err != nil {
 			return err
 		}
-		if err := e.emitAllDefers(b, depth); err != nil {
+		// Freeze the error before a cleanup can change its source.
+		if e.hasErrDefer() {
+			e.tmpSeq++
+			tmp := fmt.Sprintf("_kd_fail_%d", e.tmpSeq)
+			fmt.Fprintf(b, "%sconst int32_t %s = (int32_t)(%s);\n", ind, tmp, valStr)
+			valStr = tmp
+		}
+		if err := e.emitAllDefers(b, depth, "1"); err != nil {
 			return err
 		}
 		e.emitChanCleanups(b, e.chanOrderFn, depth)
@@ -2914,6 +2951,13 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 			retErr = fmt.Sprintf("return (%s){ .err = _kd_tr.err };", e.cType(e.curFunc.Ret))
 		} else {
 			retErr = "kd_trap((int)_kd_tr.err);"
+		}
+		if e.hasErrDefer() {
+			var cleanup strings.Builder
+			if err := e.emitAllDefers(&cleanup, 1, "1"); err != nil {
+				return "", err
+			}
+			retErr = "\n" + cleanup.String() + retErr
 		}
 		if opTy.Elem == nil || opTy.Elem.Kind == ir.TypeVoid {
 			return fmt.Sprintf("({ %s _kd_tr = (%s); if (_kd_tr.err != 0) { %s } })", e.cType(opTy), opd, retErr), nil

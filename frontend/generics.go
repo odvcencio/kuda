@@ -1492,7 +1492,7 @@ func cloneStmtSubst(st Stmt, subst map[string]*TypeRef) Stmt {
 	case *FailStmt:
 		return &FailStmt{Pos: s.Pos, Value: cloneExprSubst(s.Value, subst)}
 	case *DeferStmt:
-		return &DeferStmt{Pos: s.Pos, Body: cloneBlockSubst(s.Body, subst), Expr: cloneExprSubst(s.Expr, subst)}
+		return &DeferStmt{Pos: s.Pos, ErrOnly: s.ErrOnly, Body: cloneBlockSubst(s.Body, subst), Expr: cloneExprSubst(s.Expr, subst)}
 	case *ArenaStmt:
 		return &ArenaStmt{Pos: s.Pos, Name: s.Name, Capacity: cloneExprSubst(s.Capacity, subst), Body: cloneBlockSubst(s.Body, subst)}
 	case *RforkStmt:

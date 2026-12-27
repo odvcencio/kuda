@@ -638,6 +638,7 @@ func Grammar() *gg.Grammar {
 		gg.Sym("return_stmt"),
 		gg.Sym("fail_stmt"),
 		gg.Sym("defer_stmt"),
+		gg.Sym("errdefer_stmt"),
 		gg.Sym("arena_stmt"),
 		gg.Sym("rfork_stmt"),
 		gg.Sym("mount_stmt"),
@@ -694,6 +695,14 @@ func Grammar() *gg.Grammar {
 
 	g.Define("defer_stmt", gg.Seq(
 		gg.Str("defer"),
+		gg.Choice(
+			gg.Field("body", gg.Sym("block")),
+			gg.Seq(gg.Field("expr", gg.Sym("_non_block_expr")), gg.Str(";")),
+		),
+	))
+
+	g.Define("errdefer_stmt", gg.Seq(
+		gg.Str("errdefer"),
 		gg.Choice(
 			gg.Field("body", gg.Sym("block")),
 			gg.Seq(gg.Field("expr", gg.Sym("_non_block_expr")), gg.Str(";")),

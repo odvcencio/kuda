@@ -997,7 +997,7 @@ func rewritePackageFile(
 		if tr == nil {
 			return
 		}
-		if tr.Kind == "named" {
+		if tr.Kind == "named" || tr.Kind == "generic" {
 			tr.Name = resolveTypeName(tr.Name)
 		}
 		rwType(tr.Elem)
@@ -1147,6 +1147,7 @@ func rewritePackageFile(
 		case *frontend.ParExpr:
 			rwBlock(x.Body, cloneShadow(sh))
 		case *frontend.IntrinsicExpr:
+			x.TypeName = resolveTypeName(x.TypeName)
 			rwType(x.TypeRef)
 			x.Arg = rwExpr(x.Arg, sh)
 		}

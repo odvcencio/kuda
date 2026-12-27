@@ -11,6 +11,7 @@ import (
 	"github.com/odvcencio/kuda/emit/c23"
 	"github.com/odvcencio/kuda/emit/wasm32"
 	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/lint"
 	"github.com/odvcencio/kuda/stdlib"
 )
@@ -46,6 +47,13 @@ func runDualC23AndWasm32Buf(t *testing.T, pkgPrefix, name, source, entry string,
 	cMod, cDiags, err := frontend.Compile(name+".kd", []byte(source))
 	if err != nil {
 		t.Fatalf("%s C23 compile failed: %v\n%s", name, err, frontend.RenderDiagnostics([]byte(source), cDiags))
+	}
+	// An allocation assertion keeps the function out of line so ftlc
+	// reports its own facts even when all call sites could be inlined.
+	if name == "arena_collections" {
+		for _, fn := range cMod.Funcs {
+			fn.AssertFacts = append(fn.AssertFacts, ir.AssertFact{Field: "allocates", Value: "none"})
+		}
 	}
 	cRes, err := c23.Emit(cMod, c23.Options{EmitMainWrapper: false, EnableDCE: false})
 	if err != nil {
@@ -84,19 +92,32 @@ func runDualC23AndWasm32Buf(t *testing.T, pkgPrefix, name, source, entry string,
 	}
 	var facts struct {
 		Functions []struct {
-			Name      string `json:"name"`
-			Runtime   bool   `json:"runtime"`
-			Allocates any    `json:"allocates"`
+			Name      string          `json:"name"`
+			Runtime   bool            `json:"runtime"`
+			Allocates json.RawMessage `json:"allocates"`
 		} `json:"functions"`
 	}
 	if err := json.Unmarshal(fraw, &facts); err != nil {
 		t.Fatal(err)
 	}
+	checked := make(map[string]bool)
 	for _, fn := range facts.Functions {
-		if !fn.Runtime && fn.Allocates != nil {
-			t.Fatalf("%s ftlc --facts found heap allocation in %s: %v", name, fn.Name, fn.Allocates)
+		if fn.Runtime {
+			continue
+		}
+		if string(fn.Allocates) != "null" {
+			t.Fatalf("%s ftlc --facts for %s: expected allocates: null, got %s", name, fn.Name, fn.Allocates)
+		}
+		checked[fn.Name] = true
+	}
+	if name == "arena_collections" {
+		for _, sym := range cRes.FuncNames {
+			if !checked[sym] {
+				t.Fatalf("missing allocation facts for %s (%d checked)", sym, len(checked))
+			}
 		}
 	}
+	t.Logf("%d user functions with allocates: null", len(checked))
 	cOut, err := exec.Command(bp).CombinedOutput()
 	if err != nil {
 		t.Fatalf("%s C23 run failed: %v\n%s", name, err, string(cOut))
@@ -192,8 +213,8 @@ func checkStdlibSourceClean(t *testing.T, modName string) []byte {
 }
 
 func TestStdlibTextJsonPathAndCollectionsErgonomics(t *testing.T) {
-	if got := len(stdlib.Modules()); got != 18 {
-		t.Fatalf("len(stdlib.Modules()) = %d, want 18 (%v)", got, stdlib.Modules())
+	if got := len(stdlib.Modules()); got != 19 {
+		t.Fatalf("len(stdlib.Modules()) = %d, want 19 (%v)", got, stdlib.Modules())
 	}
 
 	// 1. std.text

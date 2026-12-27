@@ -84,6 +84,10 @@ func TestCheckerVsBuildParityNegativeFixtures(t *testing.T) {
 		src  string
 	}{
 		{
+			name: "errdefer_infallible",
+			src:  "pkg p\nfunc cleanup() {}\nfunc f() { errdefer cleanup(); }\n",
+		},
+		{
 			name: "unused_bare_import",
 			src:  "pkg p\nimport std.math\nfunc main() -> i32 { return 0 }\n",
 		},

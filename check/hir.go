@@ -1058,8 +1058,11 @@ func lowerStmt(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 		s.Kind, s.Expr = StmtReturn, lowerExpr(w.Field(n, "value"), w, types, calls, uses)
 	case "fail_stmt":
 		s.Kind, s.Expr = StmtFail, lowerExpr(w.Field(n, "value"), w, types, calls, uses)
-	case "defer_stmt":
+	case "defer_stmt", "errdefer_stmt":
 		s.Kind = StmtDefer
+		if w.Type(n) == "errdefer_stmt" {
+			s.Op = "errdefer"
+		}
 		s.Body, _ = lowerBlock(w.Field(n, "body"), w, types, calls, uses)
 		s.Expr = lowerExpr(w.Field(n, "expr"), w, types, calls, uses)
 	case "arena_stmt":

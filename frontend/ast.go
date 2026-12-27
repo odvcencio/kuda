@@ -532,9 +532,10 @@ type FailStmt struct {
 func (s *FailStmt) StmtPos() ir.Pos { return s.Pos }
 
 type DeferStmt struct {
-	Pos  ir.Pos
-	Body *Block
-	Expr Expr
+	ErrOnly bool
+	Pos     ir.Pos
+	Body    *Block
+	Expr    Expr
 }
 
 func (s *DeferStmt) StmtPos() ir.Pos { return s.Pos }

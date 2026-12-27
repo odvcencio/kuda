@@ -104,6 +104,8 @@ func SuggestFix(code, sourceLine string) *AutoFix {
 		}
 	case "KD3204":
 		patch = "guard partial op explicitly (e.g. `if b == 0 { return 0; }`) or return `T ! Err`"
+	case "KD3205":
+		patch = "use defer or declare a fallible return type"
 	case "KD4201":
 		patch = "add minimal `uses /path:mode` clause to function signature"
 	case "KD4301":
@@ -765,6 +767,16 @@ var diagCatalog = []DiagDoc{
 		BadExample:  "pkg app\n@no_panic\nfunc div(a: i64, b: i64) -> i64 { return a / b; }\n",
 		GoodExample: "pkg app\n@no_panic\nfunc safe_div(a: i64, b: i64) -> i64 {\n    if b == 0 {\n        return 0;\n    }\n    return a / b;\n}\n",
 		Remediation: "Guard partial operations explicitly or return a `T ! E` error union instead of trapping.",
+	},
+	{
+		Code:        "KD3205",
+		Category:    "errors",
+		Severity:    "error",
+		Title:       "errdefer requires a fallible function",
+		Summary:     "An infallible function has no error exit on which to run errdefer.",
+		BadExample:  "pkg app\nfunc cleanup() {}\nfunc run() { errdefer cleanup(); }\n",
+		GoodExample: "pkg app\nfunc cleanup() {}\nfunc main() ! { errdefer cleanup(); fail 1; }\n",
+		Remediation: "Use defer for unconditional cleanup or declare a fallible return type.",
 	},
 	{
 		Code:        "KD4200",

@@ -1726,13 +1726,27 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		}
 
 	case *DeferStmt:
+		if s.ErrOnly {
+			if ctx.sig.Ret.Kind != ir.TypeResult {
+				c.errf(s.Pos, "KD3205", "use defer for unconditional cleanup or declare a fallible return type", "errdefer requires a fallible function")
+			}
+			// Cleanup on failure cannot discharge ownership on the success path.
+			for sc := ctx.scope; sc != nil; sc = sc.parent {
+				for _, b := range sc.order {
+					if b.ty.Kind == ir.TypeFid {
+						saved := *b
+						defer func() { *b = saved }()
+					}
+				}
+			}
+		}
 		if s.Body != nil {
 			c.checkBlock(ctx, s.Body, ir.TyVoid)
 		}
 		if s.Expr != nil {
 			c.checkExpr(s.Expr, ctx, ir.TyVoid)
 			// Mark linear handles passed to `defer clunk(fd)` as safely deferred.
-			if ce, ok := s.Expr.(*CallExpr); ok {
+			if ce, ok := s.Expr.(*CallExpr); ok && !s.ErrOnly {
 				for _, arg := range ce.Args {
 					if id, ok := arg.(*IdentExpr); ok {
 						if b := ctx.scope.lookup(id.Name); b != nil && b.ty.Kind == ir.TypeFid {

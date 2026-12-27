@@ -1,6 +1,7 @@
 package grammar
 
 import (
+	"strings"
 	"testing"
 
 	gts "github.com/odvcencio/gotreesitter"
@@ -739,5 +740,17 @@ func TestTestingDeclarations(t *testing.T) {
 		if err == nil && root != nil && !root.HasErrorOrMissing() {
 			t.Errorf("accepted %s", src)
 		}
+	}
+}
+
+func TestErrDefer(t *testing.T) {
+	const src = "pkg app\nfunc main() ! { errdefer cleanup(); errdefer { cleanup(); } fail 1; }"
+	root, _, err := walk.ParseFromBlob(LanguageName, Blob(), []byte(src))
+	if err != nil || root == nil || root.HasErrorOrMissing() {
+		t.Fatalf("errdefer parse failed: %v", err)
+	}
+	lang, _ := Language()
+	if tree := root.SExpr(lang); strings.Count(tree, "(errdefer_stmt") != 2 {
+		t.Fatal(tree)
 	}
 }

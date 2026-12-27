@@ -482,8 +482,9 @@ type Fail struct {
 func (s *Fail) StmtPos() Pos { return s.Pos }
 
 type Defer struct {
-	Pos  Pos
-	Body []Stmt
+	ErrOnly bool
+	Pos     Pos
+	Body    []Stmt
 }
 
 func (s *Defer) StmtPos() Pos { return s.Pos }
@@ -1367,4 +1368,69 @@ func (m *Module) Format() string {
 		fmt.Fprintf(&b, "fn %s(...) -> %s [%s]%s\n", fn.Name, fn.Ret, fn.Targets, usesStr)
 	}
 	return b.String()
+}
+
+// HasDirectDefer reports whether the block itself registers cleanup.
+func HasDirectDefer(stmts []Stmt) bool {
+	for _, st := range stmts {
+		if _, ok := st.(*Defer); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// ScopedBlock keeps a lexical boundary when inlining a block would move
+// its cleanup registrations into the enclosing scope.
+func ScopedBlock(pos Pos, body []Stmt) []Stmt {
+	if HasDirectDefer(body) {
+		return []Stmt{&If{Pos: pos, Cond: &ConstBool{Val: true}, Then: body}}
+	}
+	return body
+}
+
+// HasDefer reports whether this function scope registers any cleanup.
+func HasDefer(stmts []Stmt) bool {
+	for _, st := range stmts {
+		switch s := st.(type) {
+		case *Defer:
+			return true
+		case *If:
+			if HasDefer(s.Then) || HasDefer(s.Else) {
+				return true
+			}
+		case *While:
+			if HasDefer(s.Body) {
+				return true
+			}
+		case *ForRange:
+			if HasDefer(s.Body) {
+				return true
+			}
+		case *Switch:
+			for _, arm := range s.Cases {
+				if HasDefer(arm.Body) {
+					return true
+				}
+			}
+			if HasDefer(s.Default) {
+				return true
+			}
+		case *AltBlock:
+			for _, arm := range s.Arms {
+				if HasDefer(arm.Body) {
+					return true
+				}
+			}
+		case *RforkBlock:
+			if HasDefer(s.Body) {
+				return true
+			}
+		case *ArenaBlock:
+			if HasDefer(s.Body) {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -1,0 +1,772 @@
+// Reuse the same arena with each collection. Reset invalidates all offsets and views.
+// Let ArenaInit infer the type locally (Arena is also a language built-in).
+pkg std.arena_collections
+
+enum ArenaErr : u8 {
+    Ok(0),
+    OutOfMemory(1),
+    InvalidArg(2),
+    Full(3),
+    NotFound(4),
+    LeakDetected(5),
+    UnexpectedAlloc(6),
+}
+
+type Arena = SlabArena
+
+struct SlabArena {
+    slab: []mut u8,
+    offset: usize,
+    high_water: usize,
+}
+
+func ArenaInit(mut slab: []mut u8) -> SlabArena {
+    return SlabArena.{ slab: slab }
+}
+
+func ArenaUsed(a: &SlabArena) -> usize {
+    return a.offset
+}
+
+func ArenaRemaining(a: &SlabArena) -> usize {
+    return a.slab.len - a.offset
+}
+
+func ArenaHighWater(a: &SlabArena) -> usize {
+    return a.high_water
+}
+
+func ArenaReset(a: &mut SlabArena) {
+    a.offset = 0
+}
+
+struct ArenaBlock {
+    start: usize,
+    err: ArenaErr,
+}
+
+// On success, slab[start..start+size] belongs to the caller until reset.
+func ArenaAlloc(a: &mut SlabArena, size: usize) -> ArenaBlock {
+    if size > ArenaRemaining(a) {
+        return ArenaBlock.{ err: ArenaErr.OutOfMemory }
+    }
+    let start = a.offset
+    a.offset = start + size
+    if a.offset > a.high_water { a.high_water = a.offset }
+    return ArenaBlock.{ start: start, err: ArenaErr.Ok }
+}
+
+// Use plain, copyable values without references. Copying their representation
+// byte by byte avoids alignment requirements on the caller's slab.
+struct Vec<T> {
+    start: usize,
+    count: usize,
+    capacity: usize,
+}
+
+struct VecResult<T> {
+    value: T,
+    err: ArenaErr,
+}
+
+func VecInit<T>(v: &mut Vec<T>) {
+    v.start = 0
+    v.count = 0
+    v.capacity = 0
+}
+
+func VecLen<T>(v: &Vec<T>) -> usize {
+    return v.count
+}
+
+func VecCap<T>(v: &Vec<T>) -> usize {
+    return v.capacity
+}
+
+func VecClear<T>(v: &mut Vec<T>) {
+    v.count = 0
+}
+
+// Reserve at least needed elements. Check the byte budget before doubling
+// or multiplying. The old region remains valid until ArenaReset.
+func VecReserve<T>(v: &mut Vec<T>, a: &mut SlabArena, needed: usize) -> ArenaErr {
+    if needed <= v.capacity { return ArenaErr.Ok }
+    let width: usize = @sizeof(T)
+    if width == 0 { return ArenaErr.InvalidArg }
+    let limit = ArenaRemaining(a) / width
+    var n = v.capacity
+    if n == 0 { n = 1 }
+    while n < needed {
+        if n > limit / 2 { return ArenaErr.OutOfMemory }
+        n = n * 2
+    }
+    let block = ArenaAlloc(a, n * width)
+    if block.err != ArenaErr.Ok { return block.err }
+    for i in 0..(v.count * width) {
+        a.slab[block.start + i] = a.slab[v.start + i]
+    }
+    v.start = block.start
+    v.capacity = n
+    return ArenaErr.Ok
+}
+
+func VecSet<T>(v: &Vec<T>, a: &mut SlabArena, index: usize, value: T) -> ArenaErr {
+    if index >= v.count { return ArenaErr.InvalidArg }
+    let p = (&value) as *u8
+    let start = v.start + index * @sizeof(T)
+    for i in 0..@sizeof(T) {
+        a.slab[start + i] = p[i]
+    }
+    return ArenaErr.Ok
+}
+
+func VecPush<T>(v: &mut Vec<T>, a: &mut SlabArena, value: T) -> ArenaErr {
+    let err = VecReserve(v, a, v.count + 1)
+    if err != ArenaErr.Ok { return err }
+    v.count = v.count + 1
+    return VecSet(v, a, v.count - 1, value)
+}
+
+func VecGet<T>(v: &Vec<T>, a: &SlabArena, index: usize) -> VecResult<T> {
+    var x: T
+    if index >= v.count {
+        return VecResult.{ value: x, err: ArenaErr.InvalidArg }
+    }
+    let p = (&mut x) as *mut u8
+    let start = v.start + index * @sizeof(T)
+    for i in 0..@sizeof(T) {
+        p[i] = a.slab[start + i]
+    }
+    return VecResult.{ value: x, err: ArenaErr.Ok }
+}
+
+func VecPop<T>(v: &mut Vec<T>, a: &SlabArena) -> VecResult<T> {
+    if v.count == 0 { return VecGet(v, a, 0) }
+    let result = VecGet(v, a, v.count - 1)
+    v.count = v.count - 1
+    return result
+}
+
+type ArenaVecU8 = Vec<u8>
+type ArenaVecU32 = Vec<u32>
+type ArenaVecI64 = Vec<i64>
+type ArenaVecF32 = Vec<f32>
+type ArenaVecF64 = Vec<f64>
+
+// The typed operations use fixed-size local arrays with @at for multi-byte
+// values. GoPkg supports these loads and stores but cannot convert a generic
+// value pointer to a byte pointer. Use the typed functions on that target.
+func ArenaVecU8Init(v: &mut ArenaVecU8) {
+    VecInit(v)
+}
+
+func ArenaVecU8Len(v: &ArenaVecU8) -> usize {
+    return VecLen(v)
+}
+
+func ArenaVecU8Cap(v: &ArenaVecU8) -> usize {
+    return VecCap(v)
+}
+
+func ArenaVecU8Clear(v: &mut ArenaVecU8) {
+    VecClear(v)
+}
+
+func ArenaVecU8Reserve(v: &mut ArenaVecU8, a: &mut SlabArena, needed: usize) -> ArenaErr {
+    return VecReserve(v, a, needed)
+}
+
+func ArenaVecU8Set(v: &ArenaVecU8, a: &mut SlabArena, index: usize, value: u8) -> ArenaErr {
+    if index >= v.count { return ArenaErr.InvalidArg }
+    a.slab[v.start + index] = value
+    return ArenaErr.Ok
+}
+
+func ArenaVecU8Push(v: &mut ArenaVecU8, a: &mut SlabArena, value: u8) -> ArenaErr {
+    let err = VecReserve(v, a, v.count + 1)
+    if err != ArenaErr.Ok { return err }
+    v.count = v.count + 1
+    return ArenaVecU8Set(v, a, v.count - 1, value)
+}
+
+func ArenaVecU8Get(v: &ArenaVecU8, a: &SlabArena, index: usize) -> VecResult<u8> {
+    if index >= v.count {
+        return VecResult.{ err: ArenaErr.InvalidArg }
+    }
+    return VecResult.{ value: a.slab[v.start + index], err: ArenaErr.Ok }
+}
+
+func ArenaVecU8Pop(v: &mut ArenaVecU8, a: &SlabArena) -> VecResult<u8> {
+    if v.count == 0 { return ArenaVecU8Get(v, a, 0) }
+    let result = ArenaVecU8Get(v, a, v.count - 1)
+    v.count = v.count - 1
+    return result
+}
+
+// ArenaVecU32 uses the same layout as Vec<u32>.
+struct cell_u32 { value: u32, }
+
+func ArenaVecU32Init(v: &mut ArenaVecU32) {
+    VecInit(v)
+}
+
+func ArenaVecU32Len(v: &ArenaVecU32) -> usize {
+    return VecLen(v)
+}
+
+func ArenaVecU32Cap(v: &ArenaVecU32) -> usize {
+    return VecCap(v)
+}
+
+func ArenaVecU32Clear(v: &mut ArenaVecU32) {
+    VecClear(v)
+}
+
+func ArenaVecU32Reserve(v: &mut ArenaVecU32, a: &mut SlabArena, needed: usize) -> ArenaErr {
+    return VecReserve(v, a, needed)
+}
+
+func ArenaVecU32Set(v: &ArenaVecU32, a: &mut SlabArena, index: usize, value: u32) -> ArenaErr {
+    if index >= v.count { return ArenaErr.InvalidArg }
+    var tmp: [4]u8
+    @at(cell_u32, tmp).value = value
+    let start = v.start + index * 4
+    for i in 0..4 { a.slab[start + i] = tmp[i] }
+    return ArenaErr.Ok
+}
+
+func ArenaVecU32Push(v: &mut ArenaVecU32, a: &mut SlabArena, value: u32) -> ArenaErr {
+    let err = VecReserve(v, a, v.count + 1)
+    if err != ArenaErr.Ok { return err }
+    v.count = v.count + 1
+    return ArenaVecU32Set(v, a, v.count - 1, value)
+}
+
+func ArenaVecU32Get(v: &ArenaVecU32, a: &SlabArena, index: usize) -> VecResult<u32> {
+    if index >= v.count {
+        return VecResult.{ err: ArenaErr.InvalidArg }
+    }
+    var tmp: [4]u8
+    let start = v.start + index * 4
+    for i in 0..4 { tmp[i] = a.slab[start + i] }
+    return VecResult.{ value: @at(cell_u32, tmp).value, err: ArenaErr.Ok }
+}
+
+func ArenaVecU32Pop(v: &mut ArenaVecU32, a: &SlabArena) -> VecResult<u32> {
+    if v.count == 0 { return ArenaVecU32Get(v, a, 0) }
+    let result = ArenaVecU32Get(v, a, v.count - 1)
+    v.count = v.count - 1
+    return result
+}
+
+// ArenaVecI64 uses the same layout as Vec<i64>.
+struct cell_i64 { value: i64, }
+
+func ArenaVecI64Init(v: &mut ArenaVecI64) {
+    VecInit(v)
+}
+
+func ArenaVecI64Len(v: &ArenaVecI64) -> usize {
+    return VecLen(v)
+}
+
+func ArenaVecI64Cap(v: &ArenaVecI64) -> usize {
+    return VecCap(v)
+}
+
+func ArenaVecI64Clear(v: &mut ArenaVecI64) {
+    VecClear(v)
+}
+
+func ArenaVecI64Reserve(v: &mut ArenaVecI64, a: &mut SlabArena, needed: usize) -> ArenaErr {
+    return VecReserve(v, a, needed)
+}
+
+func ArenaVecI64Set(v: &ArenaVecI64, a: &mut SlabArena, index: usize, value: i64) -> ArenaErr {
+    if index >= v.count { return ArenaErr.InvalidArg }
+    var tmp: [8]u8
+    @at(cell_i64, tmp).value = value
+    let start = v.start + index * 8
+    for i in 0..8 { a.slab[start + i] = tmp[i] }
+    return ArenaErr.Ok
+}
+
+func ArenaVecI64Push(v: &mut ArenaVecI64, a: &mut SlabArena, value: i64) -> ArenaErr {
+    let err = VecReserve(v, a, v.count + 1)
+    if err != ArenaErr.Ok { return err }
+    v.count = v.count + 1
+    return ArenaVecI64Set(v, a, v.count - 1, value)
+}
+
+func ArenaVecI64Get(v: &ArenaVecI64, a: &SlabArena, index: usize) -> VecResult<i64> {
+    if index >= v.count {
+        return VecResult.{ err: ArenaErr.InvalidArg }
+    }
+    var tmp: [8]u8
+    let start = v.start + index * 8
+    for i in 0..8 { tmp[i] = a.slab[start + i] }
+    return VecResult.{ value: @at(cell_i64, tmp).value, err: ArenaErr.Ok }
+}
+
+func ArenaVecI64Pop(v: &mut ArenaVecI64, a: &SlabArena) -> VecResult<i64> {
+    if v.count == 0 { return ArenaVecI64Get(v, a, 0) }
+    let result = ArenaVecI64Get(v, a, v.count - 1)
+    v.count = v.count - 1
+    return result
+}
+
+// ArenaVecF32 uses the same layout as Vec<f32>.
+struct cell_f32 { value: f32, }
+
+func ArenaVecF32Init(v: &mut ArenaVecF32) {
+    VecInit(v)
+}
+
+func ArenaVecF32Len(v: &ArenaVecF32) -> usize {
+    return VecLen(v)
+}
+
+func ArenaVecF32Cap(v: &ArenaVecF32) -> usize {
+    return VecCap(v)
+}
+
+func ArenaVecF32Clear(v: &mut ArenaVecF32) {
+    VecClear(v)
+}
+
+func ArenaVecF32Reserve(v: &mut ArenaVecF32, a: &mut SlabArena, needed: usize) -> ArenaErr {
+    return VecReserve(v, a, needed)
+}
+
+func ArenaVecF32Set(v: &ArenaVecF32, a: &mut SlabArena, index: usize, value: f32) -> ArenaErr {
+    if index >= v.count { return ArenaErr.InvalidArg }
+    var tmp: [4]u8
+    @at(cell_f32, tmp).value = value
+    let start = v.start + index * 4
+    for i in 0..4 { a.slab[start + i] = tmp[i] }
+    return ArenaErr.Ok
+}
+
+func ArenaVecF32Push(v: &mut ArenaVecF32, a: &mut SlabArena, value: f32) -> ArenaErr {
+    let err = VecReserve(v, a, v.count + 1)
+    if err != ArenaErr.Ok { return err }
+    v.count = v.count + 1
+    return ArenaVecF32Set(v, a, v.count - 1, value)
+}
+
+func ArenaVecF32Get(v: &ArenaVecF32, a: &SlabArena, index: usize) -> VecResult<f32> {
+    if index >= v.count {
+        return VecResult.{ err: ArenaErr.InvalidArg }
+    }
+    var tmp: [4]u8
+    let start = v.start + index * 4
+    for i in 0..4 { tmp[i] = a.slab[start + i] }
+    return VecResult.{ value: @at(cell_f32, tmp).value, err: ArenaErr.Ok }
+}
+
+func ArenaVecF32Pop(v: &mut ArenaVecF32, a: &SlabArena) -> VecResult<f32> {
+    if v.count == 0 { return ArenaVecF32Get(v, a, 0) }
+    let result = ArenaVecF32Get(v, a, v.count - 1)
+    v.count = v.count - 1
+    return result
+}
+
+// ArenaVecF64 uses the same layout as Vec<f64>.
+struct cell_f64 { value: f64, }
+
+func ArenaVecF64Init(v: &mut ArenaVecF64) {
+    VecInit(v)
+}
+
+func ArenaVecF64Len(v: &ArenaVecF64) -> usize {
+    return VecLen(v)
+}
+
+func ArenaVecF64Cap(v: &ArenaVecF64) -> usize {
+    return VecCap(v)
+}
+
+func ArenaVecF64Clear(v: &mut ArenaVecF64) {
+    VecClear(v)
+}
+
+func ArenaVecF64Reserve(v: &mut ArenaVecF64, a: &mut SlabArena, needed: usize) -> ArenaErr {
+    return VecReserve(v, a, needed)
+}
+
+func ArenaVecF64Set(v: &ArenaVecF64, a: &mut SlabArena, index: usize, value: f64) -> ArenaErr {
+    if index >= v.count { return ArenaErr.InvalidArg }
+    var tmp: [8]u8
+    @at(cell_f64, tmp).value = value
+    let start = v.start + index * 8
+    for i in 0..8 { a.slab[start + i] = tmp[i] }
+    return ArenaErr.Ok
+}
+
+func ArenaVecF64Push(v: &mut ArenaVecF64, a: &mut SlabArena, value: f64) -> ArenaErr {
+    let err = VecReserve(v, a, v.count + 1)
+    if err != ArenaErr.Ok { return err }
+    v.count = v.count + 1
+    return ArenaVecF64Set(v, a, v.count - 1, value)
+}
+
+func ArenaVecF64Get(v: &ArenaVecF64, a: &SlabArena, index: usize) -> VecResult<f64> {
+    if index >= v.count {
+        return VecResult.{ err: ArenaErr.InvalidArg }
+    }
+    var tmp: [8]u8
+    let start = v.start + index * 8
+    for i in 0..8 { tmp[i] = a.slab[start + i] }
+    return VecResult.{ value: @at(cell_f64, tmp).value, err: ArenaErr.Ok }
+}
+
+func ArenaVecF64Pop(v: &mut ArenaVecF64, a: &SlabArena) -> VecResult<f64> {
+    if v.count == 0 { return ArenaVecF64Get(v, a, 0) }
+    let result = ArenaVecF64Get(v, a, v.count - 1)
+    v.count = v.count - 1
+    return result
+}
+
+// Linear probing with 17-byte slots: state (empty/live/deleted), u64 key,
+// u64 value. All keys are legal, including zero.
+struct ArenaMap {
+    start: usize,
+    capacity: usize,
+    count: usize,
+    deleted: usize,
+}
+
+struct ArenaMapResult {
+    value: u64,
+    err: ArenaErr,
+}
+
+func ArenaMapLen(m: &ArenaMap) -> usize {
+    return m.count
+}
+
+func ArenaMapCap(m: &ArenaMap) -> usize {
+    return m.capacity
+}
+
+func ArenaMapTombstones(m: &ArenaMap) -> usize {
+    return m.deleted
+}
+
+func write_word(a: &mut SlabArena, pos: usize, x: u64) {
+    for i in 0..8 {
+        a.slab[pos + i] = (x >> ((i * 8) as u64)) as u8
+    }
+}
+
+func read_word(a: &SlabArena, pos: usize) -> u64 {
+    var x = 0u64
+    for i in 0..8 {
+        x = x | ((a.slab[pos + i] as u64) << ((i * 8) as u64))
+    }
+    return x
+}
+
+func ArenaMapInit(m: &mut ArenaMap, a: &mut SlabArena, slots: usize) -> ArenaErr {
+    if slots < 2 { return ArenaErr.InvalidArg }
+    if slots > ArenaRemaining(a) / 17 { return ArenaErr.OutOfMemory }
+    let block = ArenaAlloc(a, slots * 17)
+    m.start = block.start
+    m.capacity = slots
+    m.count = 0
+    m.deleted = 0
+    for i in 0..slots {
+        a.slab[m.start + i * 17] = 0u8
+    }
+    return ArenaErr.Ok
+}
+
+// Return a matching slot or the first reusable slot. The load limit
+// guarantees at least one empty slot after every insertion.
+func probe(m: &ArenaMap, a: &SlabArena, key: u64) -> usize {
+    let mixed = (key ^ (key >> 32)) * 0x9e3779b97f4a7c15u64
+    var i = (mixed as usize) % m.capacity
+    var first = m.capacity
+    for step in 0..m.capacity {
+        let pos = m.start + i * 17
+        let state = a.slab[pos]
+        if state == 1u8 {
+            if read_word(a, pos + 1) == key { return pos }
+        } else {
+            if first == m.capacity { first = i }
+            if state != 2u8 { return m.start + first * 17 }
+        }
+        i = (i + 1) % m.capacity
+    }
+    return m.start + first * 17
+}
+
+func map_write(m: &mut ArenaMap, a: &mut SlabArena, pos: usize, key: u64, value: u64) {
+    if a.slab[pos] == 2u8 { m.deleted = m.deleted - 1 }
+    a.slab[pos] = 1u8
+    write_word(a, pos + 1, key)
+    write_word(a, pos + 9, value)
+    m.count = m.count + 1
+}
+
+// State 3 marks an entry waiting to be reinserted. If an insertion lands
+// on another pending entry, carry it forward before overwriting its slot.
+// Each iteration places one live entry. Reclamation consumes no arena space.
+func ArenaMapReclaim(m: &mut ArenaMap, a: &mut SlabArena) {
+    if m.deleted == 0 { return }
+    for i in 0..m.capacity {
+        let pos = m.start + i * 17
+        if a.slab[pos] == 1u8 {
+            a.slab[pos] = 3u8
+        } else {
+            a.slab[pos] = 0u8
+        }
+    }
+    m.count = 0
+    m.deleted = 0
+    for i in 0..m.capacity {
+        let pos = m.start + i * 17
+        if a.slab[pos] == 3u8 {
+            var key = read_word(a, pos + 1)
+            var value = read_word(a, pos + 9)
+            a.slab[pos] = 0u8
+            var pending = true
+            while pending {
+                let dest = probe(m, a, key)
+                pending = a.slab[dest] == 3u8
+                if pending {
+                    let next_key = read_word(a, dest + 1)
+                    let next_value = read_word(a, dest + 9)
+                    map_write(m, a, dest, key, value)
+                    key = next_key
+                    value = next_value
+                } else {
+                    map_write(m, a, dest, key, value)
+                }
+            }
+        }
+    }
+}
+
+func ArenaMapPut(m: &mut ArenaMap, a: &mut SlabArena, key: u64, value: u64) -> ArenaErr {
+    if m.capacity == 0 { return ArenaErr.InvalidArg }
+    let pos = probe(m, a, key)
+    if a.slab[pos] == 1u8 {
+        write_word(a, pos + 9, value)
+        return ArenaErr.Ok
+    }
+    let limit = m.capacity * 3 / 4
+    if m.count + m.deleted < limit {
+        map_write(m, a, pos, key, value)
+        return ArenaErr.Ok
+    }
+    if m.count >= limit {
+        let old_start = m.start
+        let old_cap = m.capacity
+        let err = ArenaMapInit(m, a, old_cap * 2)
+        if err != ArenaErr.Ok { return err }
+        for i in 0..old_cap {
+            let src = old_start + i * 17
+            if a.slab[src] == 1u8 {
+                let k = read_word(a, src + 1)
+                let val = read_word(a, src + 9)
+                let dest = probe(m, a, k)
+                map_write(m, a, dest, k, val)
+            }
+        }
+    } else {
+        ArenaMapReclaim(m, a)
+    }
+    let dest = probe(m, a, key)
+    map_write(m, a, dest, key, value)
+    return ArenaErr.Ok
+}
+
+func ArenaMapGet(m: &ArenaMap, a: &SlabArena, key: u64) -> ArenaMapResult {
+    if m.capacity > 0 {
+        let pos = probe(m, a, key)
+        if a.slab[pos] == 1u8 {
+            return ArenaMapResult.{ value: read_word(a, pos + 9), err: ArenaErr.Ok }
+        }
+    }
+    return ArenaMapResult.{ err: ArenaErr.NotFound }
+}
+
+func ArenaMapHas(m: &ArenaMap, a: &SlabArena, key: u64) -> bool {
+    return ArenaMapGet(m, a, key).err == ArenaErr.Ok
+}
+
+func ArenaMapDelete(m: &mut ArenaMap, a: &mut SlabArena, key: u64) -> ArenaErr {
+    if m.capacity == 0 { return ArenaErr.NotFound }
+    let pos = probe(m, a, key)
+    if a.slab[pos] != 1u8 { return ArenaErr.NotFound }
+    a.slab[pos] = 2u8
+    m.deleted = m.deleted + 1
+    m.count = m.count - 1
+    return ArenaErr.Ok
+}
+// StringBuf stores UTF-8 bytes. AppendByte leaves UTF-8 validity to the caller.
+// The string view expires on the next mutation or arena reset.
+type StringBuf = ArenaVecU8
+
+func StringBufInit(b: &mut StringBuf) {
+    ArenaVecU8Init(b)
+}
+
+func StringBufLen(b: &StringBuf) -> usize {
+    return b.count
+}
+
+func StringBufCap(b: &StringBuf) -> usize {
+    return b.capacity
+}
+
+func StringBufReset(b: &mut StringBuf) {
+    ArenaVecU8Clear(b)
+}
+
+func StringBufAsStr(b: &StringBuf, a: &SlabArena) -> str {
+    return a.slab[b.start..(b.start + b.count)].as_str()
+}
+
+func StringBufAppendByte(b: &mut StringBuf, a: &mut SlabArena, x: u8) -> ArenaErr {
+    return ArenaVecU8Push(b, a, x)
+}
+
+func StringBufAppendStr(b: &mut StringBuf, a: &mut SlabArena, s: str) -> ArenaErr {
+    if s.len > (a.slab.len - b.count) { return ArenaErr.OutOfMemory }
+    let err = VecReserve(b, a, b.count + s.len)
+    if err != ArenaErr.Ok { return err }
+    for i in 0..s.len {
+        a.slab[b.start + b.count + i] = s[i]
+    }
+    b.count = b.count + s.len
+    return ArenaErr.Ok
+}
+
+// Build digits in reverse and reserve once so an error leaves no partial text.
+func append_number(b: &mut StringBuf, a: &mut SlabArena, negative: bool, whole: u64, fraction: u64) -> ArenaErr {
+    var tmp: [28]u8
+    var n: usize = 0
+    var f = fraction
+    if f != 0u64 {
+        var places: usize = 6
+        while f % 10u64 == 0u64 {
+            f = f / 10u64
+            places = places - 1
+        }
+        for i in 0..places {
+            tmp[n] = (48u64 + f % 10u64) as u8
+            n = n + 1
+            f = f / 10u64
+        }
+        tmp[n] = 46u8
+        n = n + 1
+    }
+    var x = whole
+    let digits_start = n
+    while x > 0u64 || n == digits_start {
+        tmp[n] = (48u64 + x % 10u64) as u8
+        n = n + 1
+        x = x / 10u64
+    }
+    if negative {
+        tmp[n] = 45u8
+        n = n + 1
+    }
+    if n > a.slab.len - b.count { return ArenaErr.OutOfMemory }
+    let err = VecReserve(b, a, b.count + n)
+    if err != ArenaErr.Ok { return err }
+    for i in 0..n {
+        a.slab[b.start + b.count + i] = tmp[n - 1 - i]
+    }
+    b.count = b.count + n
+    return ArenaErr.Ok
+}
+
+func StringBufAppendI64(b: &mut StringBuf, a: &mut SlabArena, x: i64) -> ArenaErr {
+    var magnitude = x as u64
+    if x < 0 { magnitude = 0u64 - magnitude }
+    return append_number(b, a, x < 0, magnitude, 0u64)
+}
+
+// Fixed point, rounded to six decimal places with trailing zeros removed.
+// Reject non-finite values and magnitudes outside the u64 conversion range.
+func StringBufAppendF64(b: &mut StringBuf, a: &mut SlabArena, value: f64) -> ArenaErr {
+    var x = value
+    if x < 0.0f64 { x = -x }
+    if !(x < 18446744073709551616.0f64) { return ArenaErr.InvalidArg }
+    var whole = x as u64
+    var fraction = ((x - (whole as f64)) * 1000000.0f64 + 0.5f64) as u64
+    if fraction >= 1000000u64 {
+        whole = whole + 1u64
+        fraction = 0u64
+    }
+    return append_number(b, a, value < 0.0f64, whole, fraction)
+}
+
+// TestingAllocator owns its slab. Each allocation stores the previous top
+// in an eight-byte header. Free accepts only the most recent live offset.
+// Byte counters exclude headers and failed calls leave the counters intact.
+struct TestingAllocator {
+    storage: SlabArena,
+    top: usize,
+    allocations: usize,
+    frees: usize,
+    live: usize,
+    peak: usize,
+}
+
+func TestingAllocatorInit(mut slab: []mut u8) -> TestingAllocator {
+    return TestingAllocator.{ storage: ArenaInit(slab) }
+}
+
+func TestingAllocatorAlloc(t: &mut TestingAllocator, size: usize) -> ArenaBlock {
+    let left = ArenaRemaining(&t.storage)
+    if left < 8 || size > left - 8 {
+        return ArenaBlock.{ err: ArenaErr.OutOfMemory }
+    }
+    let block = ArenaAlloc(&mut t.storage, size + 8)
+    write_word(&mut t.storage, block.start, t.top as u64)
+    t.top = block.start + 8
+    t.allocations = t.allocations + 1
+    t.live = t.live + size
+    if t.live > t.peak { t.peak = t.live }
+    return ArenaBlock.{ start: t.top, err: ArenaErr.Ok }
+}
+
+func TestingAllocatorFree(t: &mut TestingAllocator, start: usize) -> ArenaErr {
+    if start == 0 || start != t.top { return ArenaErr.InvalidArg }
+    let size = t.storage.offset - start
+    t.top = read_word(&t.storage, start - 8) as usize
+    t.storage.offset = start - 8
+    t.frees = t.frees + 1
+    t.live = t.live - size
+    return ArenaErr.Ok
+}
+
+func TestingAllocatorAllocCount(t: &TestingAllocator) -> usize {
+    return t.allocations
+}
+
+func TestingAllocatorFreeCount(t: &TestingAllocator) -> usize {
+    return t.frees
+}
+
+func TestingAllocatorLiveBytes(t: &TestingAllocator) -> usize {
+    return t.live
+}
+
+func TestingAllocatorPeakBytes(t: &TestingAllocator) -> usize {
+    return t.peak
+}
+
+func TestingAllocatorAssertNoLeaks(t: &TestingAllocator) -> ArenaErr {
+    if t.allocations != t.frees { return ArenaErr.LeakDetected }
+    return ArenaErr.Ok
+}
+
+func TestingAllocatorAssertZeroAlloc(t: &TestingAllocator) -> ArenaErr {
+    if t.allocations != 0 { return ArenaErr.UnexpectedAlloc }
+    return ArenaErr.Ok
+}
