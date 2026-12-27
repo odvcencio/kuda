@@ -1,4 +1,4 @@
-package stdlib
+package stdlib_test
 
 import (
 	"testing"
@@ -7,12 +7,13 @@ import (
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
 	"github.com/odvcencio/kuda/lint"
+	"github.com/odvcencio/kuda/stdlib"
 	"github.com/odvcencio/kuda/verify"
 )
 
 func TestAllStdlibModulesParseAndCompileClean(t *testing.T) {
-	mods := Modules()
-	want := []string{"collections", "core", "crypto", "decimal", "math3d", "media", "netplay", "plan9", "pqc", "scene3d", "sci", "turboquant", "web", "wire"}
+	mods := stdlib.Modules()
+	want := []string{"collections", "core", "crypto", "decimal", "json", "math3d", "media", "netplay", "path", "plan9", "pqc", "scene3d", "sci", "text", "turboquant", "web", "wire"}
 	if len(mods) != len(want) {
 		t.Fatalf("Modules() = %v, want %v", mods, want)
 	}
@@ -22,13 +23,13 @@ func TestAllStdlibModulesParseAndCompileClean(t *testing.T) {
 		}
 		// Verify lookup normalization ("core", "std.core", "core.kd").
 		for _, key := range []string{w, "std." + w, w + ".kd"} {
-			src, ok := Source(key)
+			src, ok := stdlib.Source(key)
 			if !ok || len(src) == 0 {
 				t.Fatalf("Source(%q) missing or empty", key)
 			}
 		}
 
-		src, _ := Source(w)
+		src, _ := stdlib.Source(w)
 		// 1. Strict GLR=0 CST parse (with Go-style ASI) with 0 error/missing nodes.
 		root, _, err := walk.ParseFromBlob(grammar.LanguageName, grammar.Blob(), frontend.InsertSemicolons(src))
 		if err != nil {

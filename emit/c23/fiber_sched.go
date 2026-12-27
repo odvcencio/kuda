@@ -90,6 +90,22 @@ typedef struct {
     uint64_t saved[14];
 #endif
 } kd_fiber_ctx_t;
+#if defined(__x86_64__)
+_Static_assert(offsetof(kd_fiber_ctx_t, sp) == 0, "kd_fiber_ctx_t.sp offset");
+_Static_assert(offsetof(kd_fiber_ctx_t, bp) == 8, "kd_fiber_ctx_t.bp offset");
+_Static_assert(offsetof(kd_fiber_ctx_t, r1) == 16, "kd_fiber_ctx_t.r1 offset");
+_Static_assert(offsetof(kd_fiber_ctx_t, r2) == 24, "kd_fiber_ctx_t.r2 offset");
+_Static_assert(offsetof(kd_fiber_ctx_t, r3) == 32, "kd_fiber_ctx_t.r3 offset");
+_Static_assert(offsetof(kd_fiber_ctx_t, r4) == 40, "kd_fiber_ctx_t.r4 offset");
+_Static_assert(offsetof(kd_fiber_ctx_t, r5) == 48, "kd_fiber_ctx_t.r5 offset");
+_Static_assert(offsetof(kd_fiber_ctx_t, ip) == 56, "kd_fiber_ctx_t.ip offset");
+_Static_assert(sizeof(kd_fiber_ctx_t) == 64, "kd_fiber_ctx_t x86_64 size");
+#elif defined(__aarch64__)
+_Static_assert(offsetof(kd_fiber_ctx_t, sp) == 0, "kd_fiber_ctx_t.sp offset");
+_Static_assert(offsetof(kd_fiber_ctx_t, bp) == 8, "kd_fiber_ctx_t.bp offset");
+_Static_assert(offsetof(kd_fiber_ctx_t, ip) == 56, "kd_fiber_ctx_t.ip offset");
+_Static_assert(sizeof(kd_fiber_ctx_t) >= 176, "kd_fiber_ctx_t aarch64 size");
+#endif
 
 typedef struct {
     kd_fiber_ctx_t ctx;
@@ -182,7 +198,7 @@ __attribute__((naked, noinline)) static void kd_fiber_swap([[maybe_unused]] kd_f
         "stp x23, x30, [x0, #48]\n\t"
         "stp x24, x25, [x0, #64]\n\t"
         "stp x26, x27, [x0, #80]\n\t"
-        "stp x28, xzr, [x0, #96]\n\t"
+        "str x28, [x0, #96]\n\t"
         "stp d8, d9, [x0, #112]\n\t"
         "stp d10, d11, [x0, #128]\n\t"
         "stp d12, d13, [x0, #144]\n\t"
@@ -194,12 +210,12 @@ __attribute__((naked, noinline)) static void kd_fiber_swap([[maybe_unused]] kd_f
         "ldp x23, x30, [x1, #48]\n\t"
         "ldp x24, x25, [x1, #64]\n\t"
         "ldp x26, x27, [x1, #80]\n\t"
-        "ldp x28, xzr, [x1, #96]\n\t"
+        "ldr x28, [x1, #96]\n\t"
         "ldp d8, d9, [x1, #112]\n\t"
         "ldp d10, d11, [x1, #128]\n\t"
         "ldp d12, d13, [x1, #144]\n\t"
         "ldp d14, d15, [x1, #160]\n\t"
-        "br x30\n\t"
+        "ret\n\t"
     );
 }
 #else

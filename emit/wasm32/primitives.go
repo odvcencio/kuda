@@ -16,7 +16,7 @@ func isPrimitiveCall(name string) bool {
 	switch name {
 	case "none", "is_some", "is_none", "unwrap_or",
 		"opt::is_some", "opt::is_none", "opt::unwrap_or",
-		"str::eq", "str::starts_with", "str::contains", "str::index_of", "str::len", "str::parse_i64",
+		"str::eq", "str::starts_with", "str::contains", "str::index_of", "str::len", "str::parse_i64", "str::as_bytes", "str::from_bytes",
 		"arena::alloc_bytes", "Arena.alloc_bytes", "&mut Arena.alloc_bytes", "arena.alloc_bytes", "&mut arena.alloc_bytes",
 		"arena::remaining", "Arena.remaining", "&mut Arena.remaining", "arena.remaining", "&mut arena.remaining",
 		"money_mul_bps", "money::mul_bps":
@@ -105,6 +105,12 @@ func (c *fnCompiler) emitPrimitiveCall(v *ir.Call) (bool, error) {
 			c.code.WriteByte(0xA7) // i32.wrap_i64
 		}
 		return true, nil
+
+	case name == "str::as_bytes", name == "str::from_bytes":
+		if len(v.Args) != 1 {
+			return true, fmt.Errorf("%s expects 1 arg", name)
+		}
+		return true, c.emitExpr(v.Args[0])
 
 	case name == "str::eq":
 		if len(v.Args) != 2 {

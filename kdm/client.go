@@ -20,28 +20,28 @@ type BundleOptions struct {
 // IslandArtifact holds one compiled freestanding WASM32 @island binary plus
 // its Plan 9 capability manifest, SRI sha384 hash, and DOM binding table.
 type IslandArtifact struct {
-	Name       string           `json:"name"`
-	IslandID   string           `json:"island_id"`
-	Wasm       []byte           `json:"-"`
-	WasmBytes  int              `json:"wasm_bytes"`
-	SRI        string           `json:"sri"`
-	Uses       []ir.UsesRow     `json:"uses,omitempty"`
-	Exports    []string         `json:"exports"`
-	Bindings   []IslandBinding  `json:"bindings,omitempty"`
-	Events     []EventBinding   `json:"events,omitempty"`
-	PatchPath  string           `json:"patch_path"`
-	Receipt    *ir.Receipt      `json:"receipt,omitempty"`
-	Module     *ir.Module       `json:"-"`
+	Name      string          `json:"name"`
+	IslandID  string          `json:"island_id"`
+	Wasm      []byte          `json:"-"`
+	WasmBytes int             `json:"wasm_bytes"`
+	SRI       string          `json:"sri"`
+	Uses      []ir.UsesRow    `json:"uses,omitempty"`
+	Exports   []string        `json:"exports"`
+	Bindings  []IslandBinding `json:"bindings,omitempty"`
+	Events    []EventBinding  `json:"events,omitempty"`
+	PatchPath string          `json:"patch_path"`
+	Receipt   *ir.Receipt     `json:"receipt,omitempty"`
+	Module    *ir.Module      `json:"-"`
 }
 
 // Bundle is the complete client-side build output of CompileBundle.
 // Pure static .kdm programs produce zero islands and 0 client bytes.
 type Bundle struct {
-	Package             string            `json:"package"`
-	Islands             []*IslandArtifact `json:"islands,omitempty"`
-	TotalClientWasmBytes int              `json:"total_client_wasm_bytes"`
-	TotalClientJSBytes   int              `json:"total_client_js_bytes"`
-	ScopedCSS           string            `json:"scoped_css,omitempty"`
+	Package              string            `json:"package"`
+	Islands              []*IslandArtifact `json:"islands,omitempty"`
+	TotalClientWasmBytes int               `json:"total_client_wasm_bytes"`
+	TotalClientJSBytes   int               `json:"total_client_js_bytes"`
+	ScopedCSS            string            `json:"scoped_css,omitempty"`
 }
 
 // CompileBundle compiles every @island in prog into a real Kuda ir.Module and
@@ -59,6 +59,9 @@ func CompileBundle(prog *Program, opts ...BundleOptions) (*Bundle, error) {
 	maxBytes := opt.MaxIslandBytes
 	if maxBytes <= 0 {
 		maxBytes = 2048
+		if len(prog.KDModules) > 0 {
+			maxBytes = 4096
+		}
 	}
 
 	out := &Bundle{
@@ -250,7 +253,7 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 								Val: &ir.Binary{
 									Op: "+",
 									Left: &ir.Cast{
-										Src: &ir.Binary{Op: "%", Left: &ir.LocalGet{LocalID: 3, Ty: ir.TyU64}, Right: &ir.ConstInt{Ty: ir.TyU64, Val: 10}, Ty: ir.TyU64},
+										Src:   &ir.Binary{Op: "%", Left: &ir.LocalGet{LocalID: 3, Ty: ir.TyU64}, Right: &ir.ConstInt{Ty: ir.TyU64, Val: 10}, Ty: ir.TyU64},
 										DstTy: ir.TyU32,
 									},
 									Right: &ir.ConstInt{Ty: ir.TyU32, Val: '0'},
@@ -333,11 +336,16 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 		sigTypes:   sigTypes,
 		derivedMap: derivedMap,
 		locals:     make(map[string]localInfo),
+		kdModules:  isl.kdModules,
+		linker:     newKDImportLinker(mod, isl.kdModules),
 	}
 
 	// Emit one GSXM PatchSetText (kind=0) per reactive DOM binding.
 	for _, b := range isl.IslandBindings {
 		valExpr := lc.lowerExpr(b.Expr, 0)
+		if lc.err != nil {
+			return nil, lc.err
+		}
 		var textStmt ir.Stmt
 		if valExpr.Type().Kind == ir.TypeBool {
 			textStmt = &ir.If{
@@ -409,6 +417,14 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 		}},
 	)
 
+	arenaCap := uint64(1024)
+	allocSz := uint64(512)
+	if len(isl.IslandBindings) > 6 {
+		allocSz = uint64(128 + len(isl.IslandBindings)*96)
+		arenaCap = allocSz + 512
+	}
+	arenaStmts[0] = &ir.LocalSet{LocalID: 2, Val: &ir.Call{FuncName: "__kd_arena_alloc", Args: []ir.Expr{&ir.ConstInt{Ty: ir.TyU32, Val: allocSz}}, Ty: ir.TyU32}}
+
 	fnEmitPatches := &ir.Func{
 		Name:        "emit_patches",
 		Targets:     ir.TargetWasm32,
@@ -426,7 +442,7 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 			&ir.ArenaBlock{
 				LocalID:  1,
 				Name:     "frame",
-				Capacity: &ir.ConstInt{Ty: ir.TyU32, Val: 1024},
+				Capacity: &ir.ConstInt{Ty: ir.TyU32, Val: arenaCap},
 				Body:     arenaStmts,
 			},
 		},
@@ -492,6 +508,8 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 			sigTypes:   sigTypes,
 			derivedMap: derivedMap,
 			locals:     make(map[string]localInfo),
+			kdModules:  isl.kdModules,
+			linker:     lc.linker,
 		}
 		var params []ir.Local
 		for i, p := range fn.Params {
@@ -501,6 +519,9 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 		}
 		fctx.nextLocalID = len(params)
 		body := fctx.lowerStmts(fn.Body, len(isl.Signals) > 0)
+		if fctx.err != nil {
+			return nil, fctx.err
+		}
 		retTy := primarySigTy
 		if fn.RetType != "" {
 			retTy = kdmTypeToIR(fn.RetType)
@@ -575,6 +596,9 @@ type mirLowerCtx struct {
 	locals      map[string]localInfo
 	extraLocals []ir.Local
 	nextLocalID int
+	kdModules   map[string]*KDModule
+	linker      *kdImportLinker
+	err         error
 }
 
 func (c *mirLowerCtx) lowerStmts(stmts []Stmt, emitPatchOnReturn bool) []ir.Stmt {
@@ -591,7 +615,7 @@ func (c *mirLowerCtx) lowerStmts(stmts []Stmt, emitPatchOnReturn bool) []ir.Stmt
 			c.extraLocals = append(c.extraLocals, ir.Local{ID: id, Name: x.Name, Type: ty, Mutable: x.Mutable})
 			c.locals[x.Name] = localInfo{id: id, ty: ty}
 			if x.Init != nil {
-				out = append(out, &ir.LocalSet{LocalID: id, Val: c.lowerExpr(x.Init, 0)})
+				out = append(out, &ir.LocalSet{LocalID: id, Val: coerceIRType(c.lowerExpr(x.Init, 0), ty)})
 			}
 		case *AssignStmt:
 			val := c.lowerExpr(x.Val, 0)
@@ -600,12 +624,14 @@ func (c *mirLowerCtx) lowerStmts(stmts []Stmt, emitPatchOnReturn bool) []ir.Stmt
 				if sty.Kind == ir.TypeInvalid {
 					sty = ir.TyI64
 				}
+				val = coerceIRType(val, sty)
 				if x.Op != "=" {
 					op := strings.TrimSuffix(x.Op, "=")
 					val = &ir.Binary{Op: op, Left: &ir.GlobalGet{GlobalID: gid, Ty: sty}, Right: val, Ty: sty}
 				}
 				out = append(out, &ir.GlobalSet{GlobalID: gid, Val: val})
 			} else if li, ok := c.locals[x.Target]; ok {
+				val = coerceIRType(val, li.ty)
 				if x.Op != "=" {
 					op := strings.TrimSuffix(x.Op, "=")
 					val = &ir.Binary{Op: op, Left: &ir.LocalGet{LocalID: li.id, Ty: li.ty}, Right: val, Ty: li.ty}
@@ -682,10 +708,62 @@ func (c *mirLowerCtx) lowerExpr(e Expr, depth int) ir.Expr {
 		switch x.Op {
 		case "==", "!=", "<", "<=", ">", ">=", "&&", "||":
 			ty = ir.TyBool
+			if x.Op == "&&" || x.Op == "||" {
+				l = coerceIRType(l, ir.TyBool)
+				r = coerceIRType(r, ir.TyBool)
+			} else if l.Type().Kind != r.Type().Kind {
+				l = coerceIRType(l, ir.TyI64)
+				r = coerceIRType(r, ir.TyI64)
+			}
+		default:
+			l = coerceIRType(l, ir.TyI64)
+			r = coerceIRType(r, ir.TyI64)
 		}
 		return &ir.Binary{Op: x.Op, Left: l, Right: r, Ty: ty}
+	case *CallExpr:
+		if km, fn, matched := lookupKDModuleAlias(c.kdModules, x.Callee); matched && c.linker != nil {
+			if fn == nil {
+				c.err = fmt.Errorf("module %q does not define function %q", km.Alias, exprCalleeName(x.Callee))
+				return &ir.ConstInt{Ty: ir.TyI64, Val: 0}
+			}
+			if !fn.Pub {
+				c.err = fmt.Errorf("cannot call private function %s.%s", km.Alias, fn.Name)
+				return &ir.ConstInt{Ty: ir.TyI64, Val: 0}
+			}
+			mangled, srcFn, err := c.linker.ensureFunc(km.Alias, fn.Name)
+			if err != nil {
+				c.err = err
+				return &ir.ConstInt{Ty: ir.TyI64, Val: 0}
+			}
+			args := make([]ir.Expr, len(x.Args))
+			for i, a := range x.Args {
+				la := c.lowerExpr(a, depth+1)
+				if i < len(srcFn.Params) {
+					la = coerceIRType(la, srcFn.Params[i].Type)
+				}
+				args[i] = la
+			}
+			call := &ir.Call{FuncName: mangled, Args: args, Ty: srcFn.Ret}
+			if srcFn.Ret.Kind == ir.TypeBool {
+				return call
+			}
+			return coerceIRType(call, ir.TyI64)
+		}
 	}
 	return &ir.ConstInt{Ty: ir.TyI64, Val: 0}
+}
+
+func coerceIRType(e ir.Expr, target ir.Type) ir.Expr {
+	if e == nil || target.Kind == ir.TypeInvalid || target.Kind == ir.TypeVoid {
+		return e
+	}
+	if e.Type().Kind == target.Kind {
+		return e
+	}
+	if target.Kind == ir.TypeBool {
+		return &ir.Binary{Op: "!=", Left: coerceIRType(e, ir.TyI64), Right: &ir.ConstInt{Ty: ir.TyI64, Val: 0}, Ty: ir.TyBool}
+	}
+	return &ir.Cast{Src: e, DstTy: target}
 }
 
 func selectDOMPatchPath(uses []ir.UsesRow, islandID string) string {

@@ -1,6 +1,7 @@
 // Package stdlib embeds Kuda's canonical `.kd` standard library modules
-// (`collections`, `core`, `crypto`, `decimal`, `math3d`, `media`, `netplay`,
-// `plan9`, `pqc`, `scene3d`, `sci`, `turboquant`, `web`, `wire`).
+// (`collections`, `core`, `crypto`, `decimal`, `json`, `math3d`, `media`,
+// `netplay`, `path`, `plan9`, `pqc`, `scene3d`, `sci`, `text`, `turboquant`,
+// `web`, `wire`).
 // Every embedded module parses with 0 CST errors under `grammar/kuda.bin`
 // and compiles cleanly when imported via `import std.<module>`.
 package stdlib
@@ -19,13 +20,16 @@ var canonicalModules = []string{
 	"core",
 	"crypto",
 	"decimal",
+	"json",
 	"math3d",
 	"media",
 	"netplay",
+	"path",
 	"plan9",
 	"pqc",
 	"scene3d",
 	"sci",
+	"text",
 	"turboquant",
 	"web",
 	"wire",

@@ -141,6 +141,9 @@ func Lower(cf *CheckedFile) (*ir.Module, error) {
 	}
 
 	computeModuleDigests(mod)
+	if l.hostErr != nil {
+		return nil, l.hostErr
+	}
 	return mod, nil
 }
 
@@ -154,8 +157,18 @@ func LowerForTarget(cf *CheckedFile, target ir.Target, onlyExports ...string) (*
 }
 
 type lowerer struct {
-	cf  *CheckedFile
-	mod *ir.Module
+	cf      *CheckedFile
+	mod     *ir.Module
+	hostErr error
+}
+
+func (l *lowerer) failNonHost(fc *fnLowerCtx, pos ir.Pos, what string) {
+	if fc != nil && fc.fn != nil && (fc.fn.IsVerify || fc.fn.IsTest) {
+		return
+	}
+	if l.hostErr == nil && !l.isHostInteropFile() {
+		l.hostErr = fmt.Errorf("frontend/lower: %s:%d:%d: %s requires JS/DOM host interop context (refusing Host* fallback on native target)", pos.File, pos.Line, pos.Col, what)
+	}
 }
 
 type fnLowerCtx struct {
@@ -381,6 +394,7 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 				rhs := l.lowerExpr(fc, s.Value)
 				lhs := &ir.IndexGet{Base: baseRef, Index: idxRef, Ty: elemTy}
 				if base.Type().Kind == ir.TypeAny {
+					l.failNonHost(fc, s.Pos, "dynamic index assignment")
 					lhsAny := &ir.HostGetIndex{Obj: baseRef, Index: idxRef, Ty: elemTy}
 					if idExpr, ok := ix.Target.(*IdentExpr); ok {
 						if lid, ok := fc.lookup(idExpr.Name); ok {
@@ -443,6 +457,7 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 				rhs := l.lowerExpr(fc, s.Value)
 				lhs := &ir.FieldGet{Base: baseRef, Field: fe.Field, Ty: fieldTy}
 				if baseRef.Type().Kind == ir.TypeAny {
+					l.failNonHost(fc, s.Pos, "dynamic field assignment `."+fe.Field+"`")
 					if idExpr, ok := fe.Target.(*IdentExpr); ok {
 						if lid, ok := fc.lookup(idExpr.Name); ok {
 							return append(pre, &ir.HostSetProp{Pos: s.Pos, ObjLocalID: lid, Prop: fe.Field, Val: &ir.Binary{Op: op, Left: &ir.HostGetProp{Obj: baseRef, Prop: fe.Field, Ty: fieldTy}, Right: rhs, Ty: fieldTy}})
@@ -473,6 +488,7 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 		case *FieldExpr:
 			base := l.lowerExpr(fc, tgt.Target)
 			if base.Type().Kind == ir.TypeAny {
+				l.failNonHost(fc, s.Pos, "dynamic field assignment `."+tgt.Field+"`")
 				if idExpr, ok := tgt.Target.(*IdentExpr); ok {
 					if lid, ok := fc.lookup(idExpr.Name); ok {
 						return []ir.Stmt{&ir.HostSetProp{Pos: s.Pos, ObjLocalID: lid, Prop: tgt.Field, Val: rhs}}
@@ -498,6 +514,7 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 			base := l.lowerExpr(fc, tgt.Target)
 			idx := widenUnsignedIndex(l.lowerExpr(fc, tgt.Index))
 			if base.Type().Kind == ir.TypeAny {
+				l.failNonHost(fc, s.Pos, "dynamic index assignment")
 				if idExpr, ok := tgt.Target.(*IdentExpr); ok {
 					if lid, ok := fc.lookup(idExpr.Name); ok {
 						return []ir.Stmt{&ir.HostSetIndex{Pos: s.Pos, ObjLocalID: lid, Index: idx, Val: rhs}}
@@ -1247,6 +1264,7 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 			return &ir.SlicePtr{Slice: base, Ty: ty}
 		}
 		if base.Type().Kind == ir.TypeAny {
+			l.failNonHost(fc, ex.Pos, "dynamic property access `."+ex.Field+"`")
 			return &ir.HostGetProp{Obj: base, Prop: ex.Field, Ty: ty}
 		}
 		var off uint32
@@ -1278,6 +1296,7 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 		base := l.lowerExpr(fc, ex.Target)
 		idx := widenUnsignedIndex(l.lowerExpr(fc, ex.Index))
 		if base.Type().Kind == ir.TypeAny {
+			l.failNonHost(fc, ex.Pos, "dynamic index access")
 			return &ir.HostGetIndex{Obj: base, Index: idx, Ty: ty}
 		}
 		return &ir.IndexGet{Base: base, Index: idx, Ty: ty}
@@ -1469,6 +1488,7 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 			return &ir.Call{FuncName: mc.Target, Args: append([]ir.Expr{selfArg}, args...), Ty: ty}
 		}
 		if obj.Type().Kind == ir.TypeAny {
+			l.failNonHost(fc, ex.Pos, "dynamic method call `."+fe.Field+"(...)`")
 			return &ir.HostCallMethod{Obj: obj, Method: fe.Field, Args: args, Ty: ty}
 		}
 		return &ir.Call{FuncName: obj.Type().String() + "." + fe.Field, Args: append([]ir.Expr{obj}, args...), Ty: ty}
@@ -1540,6 +1560,7 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		_, isExt := l.cf.Externs[id.Name]
 		return &ir.Call{FuncName: id.Name, IsExtern: isExt, Args: args, Ty: ty}
 	}
+	l.failNonHost(fc, ex.Pos, "dynamic indirect call")
 	return &ir.HostCallValue{Callee: l.lowerExpr(fc, ex.Callee), Args: args, Ty: ty}
 }
 
@@ -1657,6 +1678,24 @@ func zeroExprForType(ty ir.Type) ir.Expr {
 	default:
 		return &ir.ConstNull{Ty: ty}
 	}
+}
+
+func (l *lowerer) isHostInteropFile() bool {
+	if l.cf == nil || l.cf.File == nil {
+		return false
+	}
+	for _, ex := range l.cf.File.Externs {
+		if strings.EqualFold(ex.ABI, "js") || strings.EqualFold(ex.ABI, "host") {
+			return true
+		}
+	}
+	for _, imp := range l.cf.File.Imports {
+		p := strings.ReplaceAll(strings.ToLower(imp.Path), "::", ".")
+		if p == "dom" || p == "js" || strings.HasSuffix(p, ".dom") || strings.HasSuffix(p, ".js") {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *lowerer) resolveTypeRef(tr *TypeRef) ir.Type {

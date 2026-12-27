@@ -16,6 +16,7 @@ type File struct {
 	Actions    []*ActionDecl
 	Components []*ComponentDecl
 	Styles     []*StyleBlock
+	KDModules  map[string]*KDModule
 	Span       ir.Pos
 }
 
@@ -33,9 +34,10 @@ type ActionDecl struct {
 
 // ImportDecl represents an import statement in a .kdm file.
 type ImportDecl struct {
-	Alias string
-	Path  string
-	Span  ir.Pos
+	Alias    string
+	Path     string
+	IsModule bool
+	Span     ir.Pos
 }
 
 // ComponentDecl represents a static component or interactive @island declaration.
@@ -49,6 +51,8 @@ type ComponentDecl struct {
 	Body      []Node
 	Styles    []*StyleBlock
 	ScopeHash string // deterministic 8-hex [data-kd-s="<hash>"] scope token
+	sourcePkg string // originating package for imported child components
+	imported  bool   // true when merged from an imported .kdm file
 	Span      ir.Pos
 }
 
@@ -74,7 +78,7 @@ type SignalDecl struct {
 	Span     ir.Pos
 }
 
-func (*SignalDecl) islandDeclNode()  {}
+func (*SignalDecl) islandDeclNode()    {}
 func (d *SignalDecl) DeclSpan() ir.Pos { return d.Span }
 
 // DerivedDecl declares a reactive derived binding: `derived doubled: i64 = count * 2`
@@ -85,7 +89,7 @@ type DerivedDecl struct {
 	Span     ir.Pos
 }
 
-func (*DerivedDecl) islandDeclNode()  {}
+func (*DerivedDecl) islandDeclNode()    {}
 func (d *DerivedDecl) DeclSpan() ir.Pos { return d.Span }
 
 // ContractSpec declares a handler precondition (`@requires`) or postcondition (`@ensures`).
@@ -101,7 +105,7 @@ type InvariantDecl struct {
 	Span ir.Pos
 }
 
-func (*InvariantDecl) islandDeclNode()  {}
+func (*InvariantDecl) islandDeclNode()    {}
 func (d *InvariantDecl) DeclSpan() ir.Pos { return d.Span }
 
 // EventuallyDecl declares a temporal liveness property: `@eventually(<bool_expr>)`.
@@ -110,7 +114,7 @@ type EventuallyDecl struct {
 	Span ir.Pos
 }
 
-func (*EventuallyDecl) islandDeclNode()  {}
+func (*EventuallyDecl) islandDeclNode()    {}
 func (d *EventuallyDecl) DeclSpan() ir.Pos { return d.Span }
 
 // FairDecl declares weak fairness on a handler: `@fair(<handler_name>)`.
@@ -119,7 +123,7 @@ type FairDecl struct {
 	Span    ir.Pos
 }
 
-func (*FairDecl) islandDeclNode()  {}
+func (*FairDecl) islandDeclNode()    {}
 func (d *FairDecl) DeclSpan() ir.Pos { return d.Span }
 
 // FnDecl declares an inline Kuda event handler or helper function inside an @island.
@@ -135,7 +139,7 @@ type FnDecl struct {
 	Span     ir.Pos
 }
 
-func (*FnDecl) islandDeclNode()  {}
+func (*FnDecl) islandDeclNode()    {}
 func (d *FnDecl) DeclSpan() ir.Pos { return d.Span }
 
 // Stmt is a statement inside an inline Kuda func handler.
@@ -153,7 +157,7 @@ type LetStmt struct {
 	Span     ir.Pos
 }
 
-func (*LetStmt) stmtNode()        {}
+func (*LetStmt) stmtNode()          {}
 func (s *LetStmt) StmtSpan() ir.Pos { return s.Span }
 
 // GuardStmt represents `guard cond else { ... }`.
@@ -163,7 +167,7 @@ type GuardStmt struct {
 	Span ir.Pos
 }
 
-func (*GuardStmt) stmtNode()        {}
+func (*GuardStmt) stmtNode()          {}
 func (s *GuardStmt) StmtSpan() ir.Pos { return s.Span }
 
 // AssignStmt represents `target = expr`
@@ -174,7 +178,7 @@ type AssignStmt struct {
 	Span   ir.Pos
 }
 
-func (*AssignStmt) stmtNode()        {}
+func (*AssignStmt) stmtNode()          {}
 func (s *AssignStmt) StmtSpan() ir.Pos { return s.Span }
 
 // IfStmt represents `if (cond) { ... } else { ... }` inside an inline func.
@@ -185,7 +189,7 @@ type IfStmt struct {
 	Span ir.Pos
 }
 
-func (*IfStmt) stmtNode()        {}
+func (*IfStmt) stmtNode()          {}
 func (s *IfStmt) StmtSpan() ir.Pos { return s.Span }
 
 // ReturnStmt represents `return [expr]`
@@ -194,7 +198,7 @@ type ReturnStmt struct {
 	Span ir.Pos
 }
 
-func (*ReturnStmt) stmtNode()        {}
+func (*ReturnStmt) stmtNode()          {}
 func (s *ReturnStmt) StmtSpan() ir.Pos { return s.Span }
 
 // ExprStmt represents a standalone expression statement inside an inline func.
@@ -203,7 +207,7 @@ type ExprStmt struct {
 	Span ir.Pos
 }
 
-func (*ExprStmt) stmtNode()        {}
+func (*ExprStmt) stmtNode()          {}
 func (s *ExprStmt) StmtSpan() ir.Pos { return s.Span }
 
 // Expr is a pure expression used in interpolations, attributes, conditions,
@@ -219,7 +223,7 @@ type IdentExpr struct {
 	Span ir.Pos
 }
 
-func (*IdentExpr) exprNode()        {}
+func (*IdentExpr) exprNode()          {}
 func (e *IdentExpr) ExprSpan() ir.Pos { return e.Span }
 
 // IntLitExpr represents a decimal or hexadecimal integer literal.
@@ -229,7 +233,7 @@ type IntLitExpr struct {
 	Span ir.Pos
 }
 
-func (*IntLitExpr) exprNode()        {}
+func (*IntLitExpr) exprNode()          {}
 func (e *IntLitExpr) ExprSpan() ir.Pos { return e.Span }
 
 // FloatLitExpr represents a floating-point literal.
@@ -239,7 +243,7 @@ type FloatLitExpr struct {
 	Span ir.Pos
 }
 
-func (*FloatLitExpr) exprNode()        {}
+func (*FloatLitExpr) exprNode()          {}
 func (e *FloatLitExpr) ExprSpan() ir.Pos { return e.Span }
 
 // StrLitExpr represents a quoted string literal (decoded value in Val).
@@ -248,7 +252,7 @@ type StrLitExpr struct {
 	Span ir.Pos
 }
 
-func (*StrLitExpr) exprNode()        {}
+func (*StrLitExpr) exprNode()          {}
 func (e *StrLitExpr) ExprSpan() ir.Pos { return e.Span }
 
 // BoolLitExpr represents `true` or `false`.
@@ -257,7 +261,7 @@ type BoolLitExpr struct {
 	Span ir.Pos
 }
 
-func (*BoolLitExpr) exprNode()        {}
+func (*BoolLitExpr) exprNode()          {}
 func (e *BoolLitExpr) ExprSpan() ir.Pos { return e.Span }
 
 // UnaryExpr represents `-x` or `!x`.
@@ -267,7 +271,7 @@ type UnaryExpr struct {
 	Span    ir.Pos
 }
 
-func (*UnaryExpr) exprNode()        {}
+func (*UnaryExpr) exprNode()          {}
 func (e *UnaryExpr) ExprSpan() ir.Pos { return e.Span }
 
 // BinaryExpr represents a binary operator expression.
@@ -278,7 +282,7 @@ type BinaryExpr struct {
 	Span  ir.Pos
 }
 
-func (*BinaryExpr) exprNode()        {}
+func (*BinaryExpr) exprNode()          {}
 func (e *BinaryExpr) ExprSpan() ir.Pos { return e.Span }
 
 // MemberExpr represents `base.field`.
@@ -288,7 +292,7 @@ type MemberExpr struct {
 	Span  ir.Pos
 }
 
-func (*MemberExpr) exprNode()        {}
+func (*MemberExpr) exprNode()          {}
 func (e *MemberExpr) ExprSpan() ir.Pos { return e.Span }
 
 // IndexExpr represents `base[index]`.
@@ -298,7 +302,7 @@ type IndexExpr struct {
 	Span  ir.Pos
 }
 
-func (*IndexExpr) exprNode()        {}
+func (*IndexExpr) exprNode()          {}
 func (e *IndexExpr) ExprSpan() ir.Pos { return e.Span }
 
 // CallExpr represents `callee(args...)`.
@@ -308,7 +312,7 @@ type CallExpr struct {
 	Span   ir.Pos
 }
 
-func (*CallExpr) exprNode()        {}
+func (*CallExpr) exprNode()          {}
 func (e *CallExpr) ExprSpan() ir.Pos { return e.Span }
 
 // ParenExpr represents `(expr)`.
@@ -317,7 +321,7 @@ type ParenExpr struct {
 	Span  ir.Pos
 }
 
-func (*ParenExpr) exprNode()        {}
+func (*ParenExpr) exprNode()          {}
 func (e *ParenExpr) ExprSpan() ir.Pos { return e.Span }
 
 // Node is a markup AST node inside a component body.
@@ -332,7 +336,7 @@ type TextNode struct {
 	Span ir.Pos
 }
 
-func (*TextNode) markupNode()      {}
+func (*TextNode) markupNode()        {}
 func (n *TextNode) NodeSpan() ir.Pos { return n.Span }
 
 // ExprNode represents dynamic `{expr}` interpolation in markup position.
@@ -341,7 +345,7 @@ type ExprNode struct {
 	Span ir.Pos
 }
 
-func (*ExprNode) markupNode()      {}
+func (*ExprNode) markupNode()        {}
 func (n *ExprNode) NodeSpan() ir.Pos { return n.Span }
 
 // Attr represents an HTML/component attribute or typed `@event={handler}` binding.
@@ -366,7 +370,7 @@ type ElemNode struct {
 	Span        ir.Pos
 }
 
-func (*ElemNode) markupNode()      {}
+func (*ElemNode) markupNode()        {}
 func (n *ElemNode) NodeSpan() ir.Pos { return n.Span }
 
 // IsComponentTag reports whether name starts with an ASCII uppercase letter.
@@ -388,7 +392,7 @@ type IfNode struct {
 	Span     ir.Pos
 }
 
-func (*IfNode) markupNode()      {}
+func (*IfNode) markupNode()        {}
 func (n *IfNode) NodeSpan() ir.Pos { return n.Span }
 
 // ForNode represents `@for (item in items) key={item.id} { ... }`.
@@ -401,7 +405,7 @@ type ForNode struct {
 	Span     ir.Pos
 }
 
-func (*ForNode) markupNode()      {}
+func (*ForNode) markupNode()        {}
 func (n *ForNode) NodeSpan() ir.Pos { return n.Span }
 
 // MatchArm is one arm of `@match (expr) { Variant(x) => { ... }, _ => { ... } }`.
@@ -421,7 +425,7 @@ type MatchNode struct {
 	Span ir.Pos
 }
 
-func (*MatchNode) markupNode()      {}
+func (*MatchNode) markupNode()        {}
 func (n *MatchNode) NodeSpan() ir.Pos { return n.Span }
 
 // StyleBlock represents a first-class `<style>...</style>` block inside .kdm.
@@ -431,7 +435,7 @@ type StyleBlock struct {
 	Span      ir.Pos
 }
 
-func (*StyleBlock) markupNode()      {}
+func (*StyleBlock) markupNode()        {}
 func (n *StyleBlock) NodeSpan() ir.Pos { return n.Span }
 
 // FormatExpr renders e as canonical Kuda expression syntax.

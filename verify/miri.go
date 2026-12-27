@@ -105,14 +105,25 @@ type miriAlloc struct {
 	arenaGen  uint64
 	freed     bool
 	initBytes []bool
-	data      []int64 // element-addressed slots for typed slice/array/struct checks
+	data      []int64              // element-addressed slots for typed slice/array/struct checks
+	slots     []MiriValue          // typed element slots when populated
+	fields    map[string]MiriValue // named fields for structs, optionals, results, and payload enums
 	borrows   []borrowItem
+}
+
+type miriFrame struct {
+	fn       *ir.Func
+	locals   map[int]MiriValue
+	boxes    map[int]uint64 // localID -> backing 1-slot allocID when address-taken
+	earlyRet *MiriValue     // set by TryExpr error propagation to unwind current function
 }
 
 type miriVM struct {
 	mod       *ir.Module
 	cfg       MiriConfig
+	structs   map[string]*ir.StructDef
 	enums     map[string]map[int64]bool
+	enumDefs  map[string]*ir.EnumDef
 	funcs     map[string]*ir.Func
 	allocs    map[uint64]*miriAlloc
 	nextAlloc uint64
@@ -145,7 +156,9 @@ func EvalMIRI(mod *ir.Module, fnName string, args []MiriValue, cfg MiriConfig) (
 	vm := &miriVM{
 		mod:       mod,
 		cfg:       cfg,
+		structs:   make(map[string]*ir.StructDef, len(mod.Structs)),
 		enums:     make(map[string]map[int64]bool, len(mod.Enums)),
+		enumDefs:  make(map[string]*ir.EnumDef, len(mod.Enums)),
 		funcs:     make(map[string]*ir.Func, len(mod.Funcs)),
 		allocs:    make(map[uint64]*miriAlloc),
 		nextAlloc: 1,
@@ -153,12 +166,16 @@ func EvalMIRI(mod *ir.Module, fnName string, args []MiriValue, cfg MiriConfig) (
 		nextGen:   1,
 		liveGens:  map[uint64]bool{0: true},
 	}
+	for _, sd := range mod.Structs {
+		vm.structs[sd.Name] = sd
+	}
 	for _, ed := range mod.Enums {
 		valid := make(map[int64]bool, len(ed.Variants))
 		for _, v := range ed.Variants {
 			valid[int64(v.Discriminant)] = true
 		}
 		vm.enums[ed.Name] = valid
+		vm.enumDefs[ed.Name] = ed
 	}
 	for _, fn := range mod.Funcs {
 		vm.funcs[fn.Name] = fn
@@ -296,18 +313,21 @@ func (vm *miriVM) checkEnumValid(fnName string, pos ir.Pos, enumName string, dis
 }
 
 func (vm *miriVM) callFunc(fn *ir.Func, args []MiriValue) (MiriValue, bool) {
-	locals := make(map[int]MiriValue, len(fn.Params)+len(fn.Locals))
+	fr := &miriFrame{
+		fn:     fn,
+		locals: make(map[int]MiriValue, len(fn.Params)+len(fn.Locals)),
+	}
 	for i, p := range fn.Params {
 		v := args[i]
 		if v.Ty.Kind == ir.TypeInvalid {
 			v.Ty = p.Type
 		}
-		locals[p.ID] = v
+		fr.locals[p.ID] = v
 	}
 	for _, loc := range fn.Locals {
-		locals[loc.ID] = MiriValue{Kind: MiriUninit, Ty: loc.Type}
+		fr.locals[loc.ID] = MiriValue{Kind: MiriUninit, Ty: loc.Type}
 	}
-	retVal, returned := vm.execBlock(fn, fn.Body, locals)
+	retVal, returned := vm.execBlock(fr, fn.Body)
 	if vm.halted {
 		return MiriValue{}, false
 	}
@@ -320,6 +340,118 @@ func (vm *miriVM) callFunc(fn *ir.Func, args []MiriValue) (MiriValue, bool) {
 	return retVal, true
 }
 
+func (vm *miriVM) newFieldAlloc(ty ir.Type, fields map[string]MiriValue) MiriValue {
+	a := vm.newAlloc(0, 0, true)
+	a.fields = fields
+	return MiriValue{Kind: MiriPtr, AllocID: a.id, BorrowTag: a.borrows[0].tag, IsMut: true, Ty: ty}
+}
+
+func (vm *miriVM) newOptSome(val MiriValue, optTy ir.Type) MiriValue {
+	return vm.newFieldAlloc(optTy, map[string]MiriValue{
+		"has_val": {Kind: MiriBool, Bool: true, Ty: ir.TyBool},
+		"val":     val,
+	})
+}
+
+func (vm *miriVM) newOptNone(optTy ir.Type) MiriValue {
+	return vm.newFieldAlloc(optTy, map[string]MiriValue{
+		"has_val": {Kind: MiriBool, Bool: false, Ty: ir.TyBool},
+	})
+}
+
+func (vm *miriVM) newResultOk(val MiriValue, resTy ir.Type) MiriValue {
+	return vm.newFieldAlloc(resTy, map[string]MiriValue{
+		"err": {Kind: MiriInt, Int: 0, Ty: ir.TyI32},
+		"val": val,
+	})
+}
+
+func (vm *miriVM) newResultErr(errVal MiriValue, resTy ir.Type) MiriValue {
+	e := int64(int32(asInt64(errVal)))
+	return vm.newFieldAlloc(resTy, map[string]MiriValue{
+		"err": {Kind: MiriInt, Int: e, Ty: ir.TyI32},
+	})
+}
+
+func (vm *miriVM) zeroValue(ty ir.Type) MiriValue {
+	switch ty.EffectiveKind() {
+	case ir.TypeVoid:
+		return MiriValue{Kind: MiriVoid, Ty: ty}
+	case ir.TypeBool:
+		return MiriValue{Kind: MiriBool, Bool: false, Ty: ty}
+	case ir.TypeF32, ir.TypeF64:
+		return MiriValue{Kind: MiriFloat, Float: 0, Ty: ty}
+	case ir.TypeStr:
+		return MiriValue{Kind: MiriStr, Str: "", Ty: ty}
+	case ir.TypeU8, ir.TypeU16, ir.TypeU32, ir.TypeU64, ir.TypeUsize:
+		return MiriValue{Kind: MiriUint, Uint: 0, Ty: ty}
+	case ir.TypeI8, ir.TypeI16, ir.TypeI32, ir.TypeI64, ir.TypeIsize, ir.TypeDuration, ir.TypeBytes, ir.TypeMoney:
+		return MiriValue{Kind: MiriInt, Int: 0, Ty: ty}
+	case ir.TypeStruct:
+		fields := make(map[string]MiriValue)
+		if sd := vm.structs[ty.Name]; sd != nil {
+			for _, fl := range sd.Fields {
+				fields[fl.Name] = vm.zeroValue(fl.Type)
+			}
+		}
+		return vm.newFieldAlloc(ty, fields)
+	case ir.TypeArray:
+		n := int64(ty.ArrayLen)
+		a := vm.newAlloc(n, 0, true)
+		a.slots = make([]MiriValue, n)
+		if ty.Elem != nil {
+			for i := int64(0); i < n; i++ {
+				zv := vm.zeroValue(*ty.Elem)
+				a.slots[i] = zv
+				a.data[i] = asInt64(zv)
+			}
+		}
+		return MiriValue{Kind: MiriSlice, AllocID: a.id, SliceLen: n, BorrowTag: a.borrows[0].tag, IsMut: true, Ty: ty}
+	case ir.TypeSlice:
+		a := vm.newAlloc(0, 0, true)
+		return MiriValue{Kind: MiriSlice, AllocID: a.id, SliceLen: 0, BorrowTag: a.borrows[0].tag, IsMut: true, Ty: ty}
+	case ir.TypeOptional:
+		return vm.newOptNone(ty)
+	case ir.TypeResult:
+		return vm.newResultOk(MiriValue{Kind: MiriVoid}, ty)
+	case ir.TypeEnum:
+		if ed := vm.enumDefs[ty.Name]; ed != nil && ed.HasPayload {
+			a := vm.newAlloc(0, 0, true)
+			a.fields = make(map[string]MiriValue)
+			return MiriValue{Kind: MiriEnum, Discrim: 0, EnumName: ty.Name, AllocID: a.id, BorrowTag: a.borrows[0].tag, IsMut: true, Ty: ty}
+		}
+		return MiriValue{Kind: MiriEnum, Discrim: 0, EnumName: ty.Name, Ty: ty}
+	default:
+		return MiriValue{Kind: MiriPtr, AllocID: 0, Ty: ty}
+	}
+}
+
+func (vm *miriVM) getOrBoxLocal(fr *miriFrame, localID int, isMut bool, ptrTy ir.Type) MiriValue {
+	if fr.boxes == nil {
+		fr.boxes = make(map[int]uint64)
+	}
+	id, ok := fr.boxes[localID]
+	var a *miriAlloc
+	if ok {
+		a = vm.allocs[id]
+	}
+	if a == nil {
+		cur := fr.locals[localID]
+		a = vm.newAlloc(1, 0, cur.Kind != MiriUninit)
+		a.slots = []MiriValue{cur}
+		a.data[0] = asInt64(cur)
+		fr.boxes[localID] = a.id
+	}
+	return MiriValue{
+		Kind:      MiriPtr,
+		AllocID:   a.id,
+		Offset:    0,
+		BorrowTag: a.borrows[0].tag,
+		IsMut:     isMut,
+		Ty:        ptrTy,
+	}
+}
+
 type miriFlow uint8
 
 const (
@@ -329,15 +461,49 @@ const (
 	miriContinue
 )
 
-func (vm *miriVM) execBlock(fn *ir.Func, stmts []ir.Stmt, locals map[int]MiriValue) (MiriValue, miriFlow) {
+func (vm *miriVM) execBlock(fr *miriFrame, stmts []ir.Stmt) (MiriValue, miriFlow) {
+	fn := fr.fn
+	locals := fr.locals
+	var defers [][]ir.Stmt
+	runDefers := func() {
+		for i := len(defers) - 1; i >= 0 && !vm.halted; i-- {
+			vm.execBlock(fr, defers[i])
+		}
+	}
+	finish := func(rv MiriValue, flow miriFlow) (MiriValue, miriFlow) {
+		runDefers()
+		return rv, flow
+	}
+	unwrapEarly := func() (MiriValue, miriFlow) {
+		rv := *fr.earlyRet
+		fr.earlyRet = nil
+		return finish(rv, miriReturn)
+	}
+	setLocal := func(id int, v MiriValue) {
+		locals[id] = v
+		if fr.boxes != nil {
+			if aid, boxed := fr.boxes[id]; boxed {
+				if a := vm.allocs[aid]; a != nil && a.size > 0 {
+					a.data[0] = asInt64(v)
+					if a.slots != nil {
+						a.slots[0] = v
+					}
+					a.initBytes[0] = v.Kind != MiriUninit
+				}
+			}
+		}
+	}
 	for _, s := range stmts {
 		if !vm.tick(fn.Name, s.StmtPos()) {
 			return MiriValue{}, miriNext
 		}
 		switch st := s.(type) {
 		case *ir.LocalSet:
-			v, ok := vm.evalExpr(fn, st.Val, locals, st.Pos)
+			v, ok := vm.evalExpr(fr, st.Val, st.Pos)
 			if !ok {
+				if fr.earlyRet != nil {
+					return unwrapEarly()
+				}
 				return MiriValue{}, miriNext
 			}
 			loc := fn.LocalByID(st.LocalID)
@@ -357,13 +523,46 @@ func (vm *miriVM) execBlock(fn *ir.Func, stmts []ir.Stmt, locals map[int]MiriVal
 					}
 				}
 			}
-			locals[st.LocalID] = v
+			setLocal(st.LocalID, v)
+
+		case *ir.FieldSet:
+			base, ok1 := vm.evalExpr(fr, st.Base, st.Pos)
+			if !ok1 {
+				if fr.earlyRet != nil {
+					return unwrapEarly()
+				}
+				return MiriValue{}, miriNext
+			}
+			val, ok2 := vm.evalExpr(fr, st.Val, st.Pos)
+			if !ok2 {
+				if fr.earlyRet != nil {
+					return unwrapEarly()
+				}
+				return MiriValue{}, miriNext
+			}
+			if !vm.checkInitialized(fn.Name, st.Pos, val, "field store value") {
+				return MiriValue{}, miriNext
+			}
+			a, ok := vm.checkAllocAlive(fn.Name, st.Pos, base)
+			if !ok {
+				return MiriValue{}, miriNext
+			}
+			if !vm.checkBorrowAccess(fn.Name, st.Pos, a, base.BorrowTag, true) {
+				return MiriValue{}, miriNext
+			}
+			if a.fields == nil {
+				a.fields = make(map[string]MiriValue)
+			}
+			a.fields[st.Field] = val
 
 		case *ir.IndexSet:
-			base, ok1 := vm.evalExpr(fn, st.Base, locals, st.Pos)
-			idxV, ok2 := vm.evalExpr(fn, st.Index, locals, st.Pos)
-			val, ok3 := vm.evalExpr(fn, st.Val, locals, st.Pos)
+			base, ok1 := vm.evalExpr(fr, st.Base, st.Pos)
+			idxV, ok2 := vm.evalExpr(fr, st.Index, st.Pos)
+			val, ok3 := vm.evalExpr(fr, st.Val, st.Pos)
 			if !ok1 || !ok2 || !ok3 {
+				if fr.earlyRet != nil {
+					return unwrapEarly()
+				}
 				return MiriValue{}, miriNext
 			}
 			if !vm.checkInitialized(fn.Name, st.Pos, idxV, "index") || !vm.checkInitialized(fn.Name, st.Pos, val, "store value") {
@@ -378,7 +577,7 @@ func (vm *miriVM) execBlock(fn *ir.Func, stmts []ir.Stmt, locals map[int]MiriVal
 			}
 			idx := asInt64(idxV)
 			limit := a.size
-			if base.SliceLen > 0 && base.SliceLen < limit {
+			if base.Kind == MiriSlice && base.SliceLen < limit {
 				limit = base.SliceLen
 			}
 			absIdx := base.Offset + idx
@@ -387,49 +586,87 @@ func (vm *miriVM) execBlock(fn *ir.Func, stmts []ir.Stmt, locals map[int]MiriVal
 				return MiriValue{}, miriNext
 			}
 			a.data[absIdx] = asInt64(val)
+			if a.slots != nil {
+				a.slots[absIdx] = val
+			}
 			a.initBytes[absIdx] = true
 
 		case *ir.Eval:
-			if _, ok := vm.evalExpr(fn, st.Expr, locals, st.Pos); !ok {
+			if _, ok := vm.evalExpr(fr, st.Expr, st.Pos); !ok {
+				if fr.earlyRet != nil {
+					return unwrapEarly()
+				}
 				return MiriValue{}, miriNext
 			}
 
 		case *ir.Break:
-			return MiriValue{}, miriBreak
+			return finish(MiriValue{}, miriBreak)
 		case *ir.Continue:
-			return MiriValue{}, miriContinue
+			return finish(MiriValue{}, miriContinue)
 		case *ir.Return:
 			if st.Val == nil {
-				return MiriValue{Kind: MiriVoid}, miriReturn
+				rv := MiriValue{Kind: MiriVoid}
+				if fn.Ret.Kind == ir.TypeResult {
+					rv = vm.newResultOk(rv, fn.Ret)
+				}
+				return finish(rv, miriReturn)
 			}
-			v, ok := vm.evalExpr(fn, st.Val, locals, st.Pos)
+			v, ok := vm.evalExpr(fr, st.Val, st.Pos)
 			if !ok {
+				if fr.earlyRet != nil {
+					return unwrapEarly()
+				}
 				return MiriValue{}, miriNext
 			}
 			if !vm.checkInitialized(fn.Name, st.Pos, v, "return value") {
 				return MiriValue{}, miriNext
 			}
-			return v, miriReturn
+			if fn.Ret.Kind == ir.TypeResult && v.Ty.Kind != ir.TypeResult {
+				v = vm.newResultOk(v, fn.Ret)
+			}
+			return finish(v, miriReturn)
+
+		case *ir.Fail:
+			v, ok := vm.evalExpr(fr, st.Val, st.Pos)
+			if !ok {
+				if fr.earlyRet != nil {
+					return unwrapEarly()
+				}
+				return MiriValue{}, miriNext
+			}
+			if !vm.checkInitialized(fn.Name, st.Pos, v, "fail value") {
+				return MiriValue{}, miriNext
+			}
+			return finish(vm.newResultErr(v, fn.Ret), miriReturn)
 
 		case *ir.If:
-			c, ok := vm.evalExpr(fn, st.Cond, locals, st.Pos)
-			if !ok || !vm.checkInitialized(fn.Name, st.Pos, c, "if condition") {
+			c, ok := vm.evalExpr(fr, st.Cond, st.Pos)
+			if !ok {
+				if fr.earlyRet != nil {
+					return unwrapEarly()
+				}
+				return MiriValue{}, miriNext
+			}
+			if !vm.checkInitialized(fn.Name, st.Pos, c, "if condition") {
 				return MiriValue{}, miriNext
 			}
 			if c.Bool || c.Int != 0 || c.Uint != 0 {
-				if rv, ret := vm.execBlock(fn, st.Then, locals); ret != miriNext || vm.halted {
-					return rv, ret
+				if rv, ret := vm.execBlock(fr, st.Then); ret != miriNext || vm.halted {
+					return finish(rv, ret)
 				}
 			} else {
-				if rv, ret := vm.execBlock(fn, st.Else, locals); ret != miriNext || vm.halted {
-					return rv, ret
+				if rv, ret := vm.execBlock(fr, st.Else); ret != miriNext || vm.halted {
+					return finish(rv, ret)
 				}
 			}
 
 		case *ir.ForRange:
-			loV, ok1 := vm.evalExpr(fn, st.Start, locals, st.Pos)
-			hiV, ok2 := vm.evalExpr(fn, st.End, locals, st.Pos)
+			loV, ok1 := vm.evalExpr(fr, st.Start, st.Pos)
+			hiV, ok2 := vm.evalExpr(fr, st.End, st.Pos)
 			if !ok1 || !ok2 {
+				if fr.earlyRet != nil {
+					return unwrapEarly()
+				}
 				return MiriValue{}, miriNext
 			}
 			// Parallel MIR uses the same deterministic ascending schedule as
@@ -452,13 +689,13 @@ func (vm *miriVM) execBlock(fn *ir.Func, stmts []ir.Stmt, locals map[int]MiriVal
 					return MiriValue{}, miriNext
 				}
 				if ty.IsUnsigned() {
-					locals[st.ItemID] = MiriValue{Kind: MiriUint, Uint: i, Ty: ty}
+					setLocal(st.ItemID, MiriValue{Kind: MiriUint, Uint: i, Ty: ty})
 				} else {
-					locals[st.ItemID] = MiriValue{Kind: MiriInt, Int: int64(i), Ty: ty}
+					setLocal(st.ItemID, MiriValue{Kind: MiriInt, Int: int64(i), Ty: ty})
 				}
-				rv, flow := vm.execBlock(fn, st.Body, locals)
+				rv, flow := vm.execBlock(fr, st.Body)
 				if flow == miriReturn || vm.halted {
-					return rv, flow
+					return finish(rv, flow)
 				}
 				if flow == miriBreak || i == last {
 					break
@@ -470,16 +707,22 @@ func (vm *miriVM) execBlock(fn *ir.Func, stmts []ir.Stmt, locals map[int]MiriVal
 				if !vm.tick(fn.Name, st.Pos) {
 					return MiriValue{}, miriNext
 				}
-				c, ok := vm.evalExpr(fn, st.Cond, locals, st.Pos)
-				if !ok || !vm.checkInitialized(fn.Name, st.Pos, c, "while condition") {
+				c, ok := vm.evalExpr(fr, st.Cond, st.Pos)
+				if !ok {
+					if fr.earlyRet != nil {
+						return unwrapEarly()
+					}
+					return MiriValue{}, miriNext
+				}
+				if !vm.checkInitialized(fn.Name, st.Pos, c, "while condition") {
 					return MiriValue{}, miriNext
 				}
 				if !c.Bool && c.Int == 0 && c.Uint == 0 {
 					break
 				}
-				rv, flow := vm.execBlock(fn, st.Body, locals)
+				rv, flow := vm.execBlock(fr, st.Body)
 				if flow == miriReturn || vm.halted {
-					return rv, flow
+					return finish(rv, flow)
 				}
 				if flow == miriBreak {
 					break
@@ -490,8 +733,8 @@ func (vm *miriVM) execBlock(fn *ir.Func, stmts []ir.Stmt, locals map[int]MiriVal
 			gen := vm.nextGen
 			vm.nextGen++
 			vm.liveGens[gen] = true
-			locals[st.LocalID] = MiriValue{Kind: MiriUint, Uint: gen, ArenaGen: gen, Ty: ir.TyArena}
-			rv, ret := vm.execBlock(fn, st.Body, locals)
+			setLocal(st.LocalID, MiriValue{Kind: MiriUint, Uint: gen, ArenaGen: gen, Ty: ir.TyArena})
+			rv, ret := vm.execBlock(fr, st.Body)
 			// Invalidate all allocations belonging to this arena generation on scope exit.
 			delete(vm.liveGens, gen)
 			for _, a := range vm.allocs {
@@ -508,12 +751,18 @@ func (vm *miriVM) execBlock(fn *ir.Func, stmts []ir.Stmt, locals map[int]MiriVal
 						return MiriValue{}, miriNext
 					}
 				}
-				return rv, ret
+				return finish(rv, ret)
 			}
 
 		case *ir.Switch:
-			sc, ok := vm.evalExpr(fn, st.Scrutinee, locals, st.Pos)
-			if !ok || !vm.checkInitialized(fn.Name, st.Pos, sc, "switch scrutinee") {
+			sc, ok := vm.evalExpr(fr, st.Scrutinee, st.Pos)
+			if !ok {
+				if fr.earlyRet != nil {
+					return unwrapEarly()
+				}
+				return MiriValue{}, miriNext
+			}
+			if !vm.checkInitialized(fn.Name, st.Pos, sc, "switch scrutinee") {
 				return MiriValue{}, miriNext
 			}
 			if sc.Kind == MiriEnum && !vm.checkEnumValid(fn.Name, st.Pos, sc.EnumName, sc.Discrim) {
@@ -525,8 +774,8 @@ func (vm *miriVM) execBlock(fn *ir.Func, stmts []ir.Stmt, locals map[int]MiriVal
 				for _, tv := range c.TagValues {
 					if sv == tv {
 						matched = true
-						if rv, ret := vm.execBlock(fn, c.Body, locals); ret != miriNext || vm.halted {
-							return rv, ret
+						if rv, ret := vm.execBlock(fr, c.Body); ret != miriNext || vm.halted {
+							return finish(rv, ret)
 						}
 						break
 					}
@@ -536,15 +785,18 @@ func (vm *miriVM) execBlock(fn *ir.Func, stmts []ir.Stmt, locals map[int]MiriVal
 				}
 			}
 			if !matched {
-				if rv, ret := vm.execBlock(fn, st.Default, locals); ret != miriNext || vm.halted {
-					return rv, ret
+				if rv, ret := vm.execBlock(fr, st.Default); ret != miriNext || vm.halted {
+					return finish(rv, ret)
 				}
 			}
 
 		case *ir.MemStore:
-			addr, ok1 := vm.evalExpr(fn, st.Addr, locals, st.Pos)
-			val, ok2 := vm.evalExpr(fn, st.Val, locals, st.Pos)
+			addr, ok1 := vm.evalExpr(fr, st.Addr, st.Pos)
+			val, ok2 := vm.evalExpr(fr, st.Val, st.Pos)
 			if !ok1 || !ok2 {
+				if fr.earlyRet != nil {
+					return unwrapEarly()
+				}
 				return MiriValue{}, miriNext
 			}
 			if !vm.checkInitialized(fn.Name, st.Pos, addr, "store address") ||
@@ -564,17 +816,20 @@ func (vm *miriVM) execBlock(fn *ir.Func, stmts []ir.Stmt, locals map[int]MiriVal
 				return MiriValue{}, miriNext
 			}
 			a.data[off] = asInt64(val)
+			if a.slots != nil {
+				a.slots[off] = val
+			}
 			a.initBytes[off] = true
 
 		case *ir.Defer:
-			// Simple inline execution on normal fallthrough isn't modeled as unwind here; skip safely.
+			defers = append(defers, st.Body)
 
 		default:
 			vm.fail(DiagMIRIUB, "unsupported_stmt", fn.Name, s.StmtPos(), "unsupported MIR statement %T", s)
 			return MiriValue{}, miriNext
 		}
 	}
-	return MiriValue{Kind: MiriVoid}, miriNext
+	return finish(MiriValue{Kind: MiriVoid}, miriNext)
 }
 
 func (vm *miriVM) checkInitialized(fnName string, pos ir.Pos, v MiriValue, what string) bool {
@@ -585,7 +840,9 @@ func (vm *miriVM) checkInitialized(fnName string, pos ir.Pos, v MiriValue, what 
 	return true
 }
 
-func (vm *miriVM) evalExpr(fn *ir.Func, e ir.Expr, locals map[int]MiriValue, pos ir.Pos) (MiriValue, bool) {
+func (vm *miriVM) evalExpr(fr *miriFrame, e ir.Expr, pos ir.Pos) (MiriValue, bool) {
+	fn := fr.fn
+	locals := fr.locals
 	if e == nil {
 		return MiriValue{Kind: MiriVoid}, true
 	}
@@ -601,15 +858,144 @@ func (vm *miriVM) evalExpr(fn *ir.Func, e ir.Expr, locals map[int]MiriValue, pos
 		return MiriValue{Kind: MiriBool, Bool: x.Val, Ty: ir.TyBool}, true
 	case *ir.ConstStr:
 		return MiriValue{Kind: MiriStr, Str: x.Val, Ty: ir.TyStr}, true
+	case *ir.ConstBytes:
+		n := int64(len(x.Val))
+		a := vm.newAlloc(n, 0, true)
+		a.slots = make([]MiriValue, n)
+		for i, b := range x.Val {
+			a.data[i] = int64(b)
+			a.slots[i] = MiriValue{Kind: MiriUint, Uint: uint64(b), Int: int64(b), Ty: ir.TyU8}
+		}
+		return MiriValue{Kind: MiriSlice, AllocID: a.id, SliceLen: n, BorrowTag: a.borrows[0].tag, IsMut: false, Ty: x.Type()}, true
+	case *ir.ConstNull:
+		return vm.zeroValue(x.Type()), true
 	case *ir.LocalGet:
+		if fr.boxes != nil {
+			if aid, boxed := fr.boxes[x.LocalID]; boxed {
+				if a := vm.allocs[aid]; a != nil && a.size > 0 {
+					if !a.initBytes[0] {
+						vm.fail(DiagMIRIUB, "uninit", fn.Name, pos, "read of uninitialized local slot %d", x.LocalID)
+						return MiriValue{}, false
+					}
+					if a.slots != nil {
+						return a.slots[0], true
+					}
+				}
+			}
+		}
 		v, ok := locals[x.LocalID]
 		if !ok || v.Kind == MiriUninit {
 			vm.fail(DiagMIRIUB, "uninit", fn.Name, pos, "read of uninitialized local slot %d", x.LocalID)
 			return MiriValue{}, false
 		}
 		return v, true
+	case *ir.StructLit:
+		fields := make(map[string]MiriValue, len(x.Fields))
+		if sd := vm.structs[x.StructName]; sd != nil {
+			for _, fl := range sd.Fields {
+				fields[fl.Name] = vm.zeroValue(fl.Type)
+			}
+		}
+		for _, f := range x.Fields {
+			fv, ok := vm.evalExpr(fr, f.Val, pos)
+			if !ok {
+				return MiriValue{}, false
+			}
+			fields[f.Name] = fv
+		}
+		return vm.newFieldAlloc(x.Ty, fields), true
+	case *ir.ArrayLit:
+		n := int64(len(x.Elems))
+		a := vm.newAlloc(n, 0, true)
+		a.slots = make([]MiriValue, n)
+		for i, el := range x.Elems {
+			ev, ok := vm.evalExpr(fr, el, pos)
+			if !ok {
+				return MiriValue{}, false
+			}
+			a.slots[i] = ev
+			a.data[i] = asInt64(ev)
+		}
+		return MiriValue{Kind: MiriSlice, AllocID: a.id, SliceLen: n, BorrowTag: a.borrows[0].tag, IsMut: true, Ty: x.Ty}, true
+	case *ir.MakeEnum:
+		if !vm.checkEnumValid(fn.Name, pos, x.EnumName, x.Tag) {
+			return MiriValue{}, false
+		}
+		ed := vm.enumDefs[x.EnumName]
+		if (ed != nil && ed.HasPayload) || len(x.Payload) > 0 {
+			a := vm.newAlloc(0, 0, true)
+			a.fields = make(map[string]MiriValue, len(x.Payload))
+			for i, p := range x.Payload {
+				pv, ok := vm.evalExpr(fr, p, pos)
+				if !ok {
+					return MiriValue{}, false
+				}
+				a.fields[fmt.Sprintf("f%d", i)] = pv
+			}
+			return MiriValue{Kind: MiriEnum, Discrim: x.Tag, Int: x.Tag, EnumName: x.EnumName, AllocID: a.id, BorrowTag: a.borrows[0].tag, IsMut: true, Ty: x.Ty}, true
+		}
+		return MiriValue{Kind: MiriEnum, Discrim: x.Tag, Int: x.Tag, EnumName: x.EnumName, Ty: x.Ty}, true
+	case *ir.TagOf:
+		ev, ok := vm.evalExpr(fr, x.Val, pos)
+		if !ok || !vm.checkInitialized(fn.Name, pos, ev, "enum tag operand") {
+			return MiriValue{}, false
+		}
+		if ev.Kind == MiriEnum && !vm.checkEnumValid(fn.Name, pos, ev.EnumName, ev.Discrim) {
+			return MiriValue{}, false
+		}
+		d := asInt64(ev)
+		if x.Ty.IsUnsigned() {
+			return MiriValue{Kind: MiriUint, Uint: uint64(d), Int: d, Ty: x.Ty}, true
+		}
+		return MiriValue{Kind: MiriInt, Int: d, Ty: x.Ty}, true
+	case *ir.FieldGet:
+		if fgV, ok := x.Base.(*ir.FieldGet); ok {
+			if fgP, ok2 := fgV.Base.(*ir.FieldGet); ok2 && fgP.Field == "payload" && fgP.Base.Type().Kind == ir.TypeEnum {
+				ev, ok := vm.evalExpr(fr, fgP.Base, pos)
+				if !ok || !vm.checkInitialized(fn.Name, pos, ev, "enum payload base") {
+					return MiriValue{}, false
+				}
+				if !vm.checkEnumValid(fn.Name, pos, ev.EnumName, ev.Discrim) {
+					return MiriValue{}, false
+				}
+				a, ok := vm.checkAllocAlive(fn.Name, pos, ev)
+				if !ok {
+					return MiriValue{}, false
+				}
+				fv, found := a.fields[x.Field]
+				if !found {
+					vm.fail(DiagMIRIUB, "uninit", fn.Name, pos, "missing enum payload field %q on %s.%s", x.Field, ev.EnumName, fgV.Field)
+					return MiriValue{}, false
+				}
+				return fv, true
+			}
+		}
+		base, ok := vm.evalExpr(fr, x.Base, pos)
+		if !ok || !vm.checkInitialized(fn.Name, pos, base, "field base") {
+			return MiriValue{}, false
+		}
+		if (base.Kind == MiriSlice || base.Kind == MiriStr) && x.Field == "len" {
+			ln := base.SliceLen
+			if base.Kind == MiriStr {
+				ln = int64(len(base.Str))
+			}
+			return MiriValue{Kind: MiriUint, Uint: uint64(ln), Int: ln, Ty: x.Ty}, true
+		}
+		a, ok := vm.checkAllocAlive(fn.Name, pos, base)
+		if !ok {
+			return MiriValue{}, false
+		}
+		if !vm.checkBorrowAccess(fn.Name, pos, a, base.BorrowTag, false) {
+			return MiriValue{}, false
+		}
+		fv, found := a.fields[x.Field]
+		if !found {
+			vm.fail(DiagMIRIUB, "uninit", fn.Name, pos, "missing or uninitialized field %q", x.Field)
+			return MiriValue{}, false
+		}
+		return fv, true
 	case *ir.SliceMake:
-		lenV, ok := vm.evalExpr(fn, x.Len, locals, pos)
+		lenV, ok := vm.evalExpr(fr, x.Len, pos)
 		if !ok || !vm.checkInitialized(fn.Name, pos, lenV, "slice length") {
 			return MiriValue{}, false
 		}
@@ -620,7 +1006,7 @@ func (vm *miriVM) evalExpr(fn *ir.Func, e ir.Expr, locals map[int]MiriValue, pos
 		}
 		var gen uint64
 		if x.Ptr != nil {
-			pV, okP := vm.evalExpr(fn, x.Ptr, locals, pos)
+			pV, okP := vm.evalExpr(fr, x.Ptr, pos)
 			if !okP {
 				return MiriValue{}, false
 			}
@@ -637,16 +1023,58 @@ func (vm *miriVM) evalExpr(fn *ir.Func, e ir.Expr, locals map[int]MiriValue, pos
 			Ty:        x.Ty,
 		}, true
 	case *ir.SliceLen:
-		s, ok := vm.evalExpr(fn, x.Slice, locals, pos)
+		s, ok := vm.evalExpr(fr, x.Slice, pos)
 		if !ok {
 			return MiriValue{}, false
 		}
-		return MiriValue{Kind: MiriInt, Int: s.SliceLen, Ty: ir.TyUsize}, true
+		ln := s.SliceLen
+		if s.Kind == MiriStr {
+			ln = int64(len(s.Str))
+		}
+		return MiriValue{Kind: MiriUint, Uint: uint64(ln), Int: ln, Ty: ir.TyUsize}, true
+	case *ir.SliceSub:
+		s, ok1 := vm.evalExpr(fr, x.Slice, pos)
+		stV, ok2 := vm.evalExpr(fr, x.Start, pos)
+		enV, ok3 := vm.evalExpr(fr, x.End, pos)
+		if !ok1 || !ok2 || !ok3 {
+			return MiriValue{}, false
+		}
+		start, end := asInt64(stV), asInt64(enV)
+		if s.Kind == MiriStr {
+			ln := int64(len(s.Str))
+			if start < 0 || end < start || end > ln {
+				vm.fail(DiagMIRIUB, "oob", fn.Name, pos, "string slice [%d..%d] out of bounds [0, %d]", start, end, ln)
+				return MiriValue{}, false
+			}
+			return MiriValue{Kind: MiriStr, Str: s.Str[start:end], Ty: x.Ty}, true
+		}
+		if _, ok := vm.checkAllocAlive(fn.Name, pos, s); !ok {
+			return MiriValue{}, false
+		}
+		if start < 0 || end < start || end > s.SliceLen {
+			vm.fail(DiagMIRIUB, "oob", fn.Name, pos, "slice [%d..%d] out of bounds [0, %d]", start, end, s.SliceLen)
+			return MiriValue{}, false
+		}
+		out := s
+		out.Kind = MiriSlice
+		out.Offset = s.Offset + start
+		out.SliceLen = end - start
+		out.Ty = x.Ty
+		return out, true
 	case *ir.IndexGet:
-		base, ok1 := vm.evalExpr(fn, x.Base, locals, pos)
-		idxV, ok2 := vm.evalExpr(fn, x.Index, locals, pos)
+		base, ok1 := vm.evalExpr(fr, x.Base, pos)
+		idxV, ok2 := vm.evalExpr(fr, x.Index, pos)
 		if !ok1 || !ok2 || !vm.checkInitialized(fn.Name, pos, idxV, "index") {
 			return MiriValue{}, false
+		}
+		if base.Kind == MiriStr {
+			idx := asInt64(idxV)
+			if idx < 0 || idx >= int64(len(base.Str)) {
+				vm.fail(DiagMIRIUB, "oob", fn.Name, pos, "string index %d out of bounds [0, %d)", idx, len(base.Str))
+				return MiriValue{}, false
+			}
+			b := base.Str[idx]
+			return MiriValue{Kind: MiriUint, Uint: uint64(b), Int: int64(b), Ty: x.Ty}, true
 		}
 		a, ok := vm.checkAllocAlive(fn.Name, pos, base)
 		if !ok {
@@ -657,7 +1085,7 @@ func (vm *miriVM) evalExpr(fn *ir.Func, e ir.Expr, locals map[int]MiriValue, pos
 		}
 		idx := asInt64(idxV)
 		limit := a.size
-		if base.SliceLen > 0 && base.SliceLen < limit {
+		if base.Kind == MiriSlice && base.SliceLen < limit {
 			limit = base.SliceLen
 		}
 		absIdx := base.Offset + idx
@@ -669,9 +1097,12 @@ func (vm *miriVM) evalExpr(fn *ir.Func, e ir.Expr, locals map[int]MiriValue, pos
 			vm.fail(DiagMIRIUB, "uninit", fn.Name, pos, "read of uninitialized element [%d] in allocation %d", absIdx, a.id)
 			return MiriValue{}, false
 		}
+		if a.slots != nil {
+			return a.slots[absIdx], true
+		}
 		return MiriValue{Kind: MiriInt, Int: a.data[absIdx], Ty: x.Ty}, true
 	case *ir.Cast:
-		src, ok := vm.evalExpr(fn, x.Src, locals, pos)
+		src, ok := vm.evalExpr(fr, x.Src, pos)
 		if !ok || !vm.checkInitialized(fn.Name, pos, src, "cast operand") {
 			return MiriValue{}, false
 		}
@@ -682,14 +1113,47 @@ func (vm *miriVM) evalExpr(fn *ir.Func, e ir.Expr, locals map[int]MiriValue, pos
 			}
 			return MiriValue{Kind: MiriEnum, Discrim: d, Int: d, EnumName: x.DstTy.Name, Ty: x.DstTy}, true
 		}
-		src.Ty = x.DstTy
-		return src, true
+		return castMiriValue(src, x.DstTy), true
 	case *ir.Unary:
-		opV, ok := vm.evalExpr(fn, x.Operand, locals, pos)
+		if x.Op == "&" || x.Op == "&mut" {
+			if lg, ok := x.Operand.(*ir.LocalGet); ok {
+				loc := fn.LocalByID(lg.LocalID)
+				if loc.Type.Kind != ir.TypeStruct && loc.Type.Kind != ir.TypeArray && loc.Type.Kind != ir.TypeEnum {
+					return vm.getOrBoxLocal(fr, lg.LocalID, x.Op == "&mut", x.Ty), true
+				}
+			}
+			v, ok := vm.evalExpr(fr, x.Operand, pos)
+			if !ok {
+				return MiriValue{}, false
+			}
+			return v, true
+		}
+		opV, ok := vm.evalExpr(fr, x.Operand, pos)
 		if !ok || !vm.checkInitialized(fn.Name, pos, opV, "unary operand") {
 			return MiriValue{}, false
 		}
 		switch x.Op {
+		case "*":
+			a, ok := vm.checkAllocAlive(fn.Name, pos, opV)
+			if !ok {
+				return MiriValue{}, false
+			}
+			if !vm.checkBorrowAccess(fn.Name, pos, a, opV.BorrowTag, false) {
+				return MiriValue{}, false
+			}
+			off := opV.Offset
+			if off < 0 || off >= a.size {
+				vm.fail(DiagMIRIUB, "oob", fn.Name, pos, "deref offset %d out of bounds [0, %d)", off, a.size)
+				return MiriValue{}, false
+			}
+			if !a.initBytes[off] {
+				vm.fail(DiagMIRIUB, "uninit", fn.Name, pos, "deref of uninitialized allocation %d offset %d", a.id, off)
+				return MiriValue{}, false
+			}
+			if a.slots != nil {
+				return a.slots[off], true
+			}
+			return MiriValue{Kind: MiriInt, Int: a.data[off], Ty: x.Ty}, true
 		case "-":
 			v := asInt64(opV)
 			if vm.cfg.StrictOverflow && isSignedType(x.Ty) && v == minSigned(x.Ty) {
@@ -697,19 +1161,61 @@ func (vm *miriVM) evalExpr(fn *ir.Func, e ir.Expr, locals map[int]MiriValue, pos
 				return MiriValue{}, false
 			}
 			return MiriValue{Kind: MiriInt, Int: -v, Ty: x.Ty}, true
+		case "~":
+			v := ^asInt64(opV)
+			return castMiriValue(MiriValue{Kind: MiriInt, Int: v, Ty: x.Ty}, x.Ty), true
 		case "!":
 			return MiriValue{Kind: MiriBool, Bool: !opV.Bool && opV.Int == 0 && opV.Uint == 0, Ty: ir.TyBool}, true
 		}
+		vm.fail(DiagMIRIUB, "unsupported_unary", fn.Name, pos, "unsupported unary op %q", x.Op)
 		return MiriValue{}, false
 	case *ir.Binary:
-		l, ok1 := vm.evalExpr(fn, x.Left, locals, pos)
-		r, ok2 := vm.evalExpr(fn, x.Right, locals, pos)
-		if !ok1 || !ok2 || !vm.checkInitialized(fn.Name, pos, l, "lhs") || !vm.checkInitialized(fn.Name, pos, r, "rhs") {
+		if x.Op == "&&" || x.Op == "||" {
+			l, ok1 := vm.evalExpr(fr, x.Left, pos)
+			if !ok1 || !vm.checkInitialized(fn.Name, pos, l, "lhs") {
+				return MiriValue{}, false
+			}
+			lt := l.Bool || l.Int != 0 || l.Uint != 0
+			if x.Op == "&&" && !lt {
+				return MiriValue{Kind: MiriBool, Bool: false, Ty: ir.TyBool}, true
+			}
+			if x.Op == "||" && lt {
+				return MiriValue{Kind: MiriBool, Bool: true, Ty: ir.TyBool}, true
+			}
+			r, ok2 := vm.evalExpr(fr, x.Right, pos)
+			if !ok2 || !vm.checkInitialized(fn.Name, pos, r, "rhs") {
+				return MiriValue{}, false
+			}
+			rt := r.Bool || r.Int != 0 || r.Uint != 0
+			return MiriValue{Kind: MiriBool, Bool: rt, Ty: ir.TyBool}, true
+		}
+		l, ok1 := vm.evalExpr(fr, x.Left, pos)
+		if !ok1 {
+			return MiriValue{}, false
+		}
+		r, ok2 := vm.evalExpr(fr, x.Right, pos)
+		if !ok2 || !vm.checkInitialized(fn.Name, pos, l, "lhs") || !vm.checkInitialized(fn.Name, pos, r, "rhs") {
 			return MiriValue{}, false
 		}
 		return vm.evalBinary(fn.Name, pos, x.Op, x.Ty, l, r)
+	case *ir.TryExpr:
+		opV, ok := vm.evalExpr(fr, x.Operand, pos)
+		if !ok {
+			return MiriValue{}, false
+		}
+		a, ok := vm.checkAllocAlive(fn.Name, pos, opV)
+		if !ok {
+			return MiriValue{}, false
+		}
+		errV := a.fields["err"]
+		if asInt64(errV) != 0 {
+			cp := vm.newResultErr(errV, fn.Ret)
+			fr.earlyRet = &cp
+			return MiriValue{}, false
+		}
+		return a.fields["val"], true
 	case *ir.Call:
-		return vm.evalCall(fn, x, locals, pos)
+		return vm.evalCall(fr, x, pos)
 	}
 	vm.fail(DiagMIRIUB, "unsupported_expr", fn.Name, pos, "unsupported MIR expression %T", e)
 	return MiriValue{}, false
@@ -771,20 +1277,41 @@ func (vm *miriVM) evalBinary(fnName string, pos ir.Pos, op string, ty ir.Type, l
 			return MiriValue{}, false
 		}
 		if op == "<<" {
-			return MiriValue{Kind: MiriInt, Int: lv << uint(rv), Ty: ty}, true
+			return castMiriValue(MiriValue{Kind: MiriInt, Int: lv << uint(rv), Ty: ty}, ty), true
 		}
-		return MiriValue{Kind: MiriInt, Int: lv >> uint(rv), Ty: ty}, true
+		if !isSignedType(ty) {
+			return castMiriValue(MiriValue{Kind: MiriUint, Uint: uint64(lv) >> uint(rv), Ty: ty}, ty), true
+		}
+		return castMiriValue(MiriValue{Kind: MiriInt, Int: lv >> uint(rv), Ty: ty}, ty), true
 	case "==":
+		if l.Kind == MiriStr && r.Kind == MiriStr {
+			return MiriValue{Kind: MiriBool, Bool: l.Str == r.Str, Ty: ir.TyBool}, true
+		}
 		return MiriValue{Kind: MiriBool, Bool: lv == rv, Ty: ir.TyBool}, true
 	case "!=":
+		if l.Kind == MiriStr && r.Kind == MiriStr {
+			return MiriValue{Kind: MiriBool, Bool: l.Str != r.Str, Ty: ir.TyBool}, true
+		}
 		return MiriValue{Kind: MiriBool, Bool: lv != rv, Ty: ir.TyBool}, true
 	case "<":
+		if l.Ty.IsUnsigned() || r.Ty.IsUnsigned() {
+			return MiriValue{Kind: MiriBool, Bool: uint64(lv) < uint64(rv), Ty: ir.TyBool}, true
+		}
 		return MiriValue{Kind: MiriBool, Bool: lv < rv, Ty: ir.TyBool}, true
 	case "<=":
+		if l.Ty.IsUnsigned() || r.Ty.IsUnsigned() {
+			return MiriValue{Kind: MiriBool, Bool: uint64(lv) <= uint64(rv), Ty: ir.TyBool}, true
+		}
 		return MiriValue{Kind: MiriBool, Bool: lv <= rv, Ty: ir.TyBool}, true
 	case ">":
+		if l.Ty.IsUnsigned() || r.Ty.IsUnsigned() {
+			return MiriValue{Kind: MiriBool, Bool: uint64(lv) > uint64(rv), Ty: ir.TyBool}, true
+		}
 		return MiriValue{Kind: MiriBool, Bool: lv > rv, Ty: ir.TyBool}, true
 	case ">=":
+		if l.Ty.IsUnsigned() || r.Ty.IsUnsigned() {
+			return MiriValue{Kind: MiriBool, Bool: uint64(lv) >= uint64(rv), Ty: ir.TyBool}, true
+		}
 		return MiriValue{Kind: MiriBool, Bool: lv >= rv, Ty: ir.TyBool}, true
 	case "&&":
 		return MiriValue{Kind: MiriBool, Bool: (l.Bool || l.Int != 0) && (r.Bool || r.Int != 0), Ty: ir.TyBool}, true
@@ -800,10 +1327,11 @@ func (vm *miriVM) evalBinary(fnName string, pos ir.Pos, op string, ty ir.Type, l
 	return MiriValue{Kind: MiriVoid}, true
 }
 
-func (vm *miriVM) evalCall(fn *ir.Func, c *ir.Call, locals map[int]MiriValue, pos ir.Pos) (MiriValue, bool) {
+func (vm *miriVM) evalCall(fr *miriFrame, c *ir.Call, pos ir.Pos) (MiriValue, bool) {
+	fn := fr.fn
 	args := make([]MiriValue, len(c.Args))
 	for i, a := range c.Args {
-		v, ok := vm.evalExpr(fn, a, locals, pos)
+		v, ok := vm.evalExpr(fr, a, pos)
 		if !ok {
 			return MiriValue{}, false
 		}
@@ -811,6 +1339,58 @@ func (vm *miriVM) evalCall(fn *ir.Func, c *ir.Call, locals map[int]MiriValue, po
 	}
 
 	switch c.FuncName {
+	case "some":
+		if len(args) == 1 {
+			return vm.newOptSome(args[0], c.Ty), true
+		}
+	case "str::as_bytes":
+		if len(args) == 1 {
+			bs := []byte(args[0].Str)
+			n := int64(len(bs))
+			a := vm.newAlloc(n, 0, true)
+			a.slots = make([]MiriValue, n)
+			for i, b := range bs {
+				a.data[i] = int64(b)
+				a.slots[i] = MiriValue{Kind: MiriUint, Uint: uint64(b), Int: int64(b), Ty: ir.TyU8}
+			}
+			return MiriValue{Kind: MiriSlice, AllocID: a.id, SliceLen: n, BorrowTag: a.borrows[0].tag, IsMut: false, Ty: c.Ty}, true
+		}
+	case "str::from_bytes":
+		if len(args) == 1 {
+			a, ok := vm.checkAllocAlive(fn.Name, pos, args[0])
+			if !ok {
+				return MiriValue{}, false
+			}
+			if !vm.checkBorrowAccess(fn.Name, pos, a, args[0].BorrowTag, false) {
+				return MiriValue{}, false
+			}
+			n := args[0].SliceLen
+			if args[0].Offset < 0 || args[0].Offset+n > a.size {
+				vm.fail(DiagMIRIUB, "oob", fn.Name, pos, "str::from_bytes slice [%d..%d] out of bounds [0, %d)", args[0].Offset, args[0].Offset+n, a.size)
+				return MiriValue{}, false
+			}
+			bs := make([]byte, n)
+			for i := int64(0); i < n; i++ {
+				if !a.initBytes[args[0].Offset+i] {
+					vm.fail(DiagMIRIUB, "uninit", fn.Name, pos, "str::from_bytes read of uninitialized byte %d", args[0].Offset+i)
+					return MiriValue{}, false
+				}
+				bs[i] = byte(a.data[args[0].Offset+i])
+			}
+			return MiriValue{Kind: MiriStr, Str: string(bs), Ty: ir.TyStr}, true
+		}
+	case "str::contains":
+		if len(args) == 2 {
+			return MiriValue{Kind: MiriBool, Bool: strings.Contains(args[0].Str, args[1].Str), Ty: ir.TyBool}, true
+		}
+	case "str::starts_with":
+		if len(args) == 2 {
+			return MiriValue{Kind: MiriBool, Bool: strings.HasPrefix(args[0].Str, args[1].Str), Ty: ir.TyBool}, true
+		}
+	case "str::ends_with":
+		if len(args) == 2 {
+			return MiriValue{Kind: MiriBool, Bool: strings.HasSuffix(args[0].Str, args[1].Str), Ty: ir.TyBool}, true
+		}
 	case "arena::alloc_bytes":
 		if len(args) >= 2 {
 			gen := args[0].ArenaGen
@@ -909,6 +1489,32 @@ func (vm *miriVM) evalCall(fn *ir.Func, c *ir.Call, locals map[int]MiriValue, po
 	}
 	vm.fail(DiagMIRIUB, "unsupported_call", fn.Name, pos, "unknown or unmodeled call %q", c.FuncName)
 	return MiriValue{}, false
+}
+
+func castMiriValue(v MiriValue, dst ir.Type) MiriValue {
+	if !dst.IsInteger() {
+		v.Ty = dst
+		return v
+	}
+	raw := uint64(asInt64(v))
+	switch dst.EffectiveKind() {
+	case ir.TypeI8:
+		return MiriValue{Kind: MiriInt, Int: int64(int8(raw)), Ty: dst}
+	case ir.TypeU8:
+		return MiriValue{Kind: MiriUint, Uint: uint64(uint8(raw)), Int: int64(uint8(raw)), Ty: dst}
+	case ir.TypeI16, ir.TypeI16LE, ir.TypeI16BE:
+		return MiriValue{Kind: MiriInt, Int: int64(int16(raw)), Ty: dst}
+	case ir.TypeU16, ir.TypeU16LE, ir.TypeU16BE:
+		return MiriValue{Kind: MiriUint, Uint: uint64(uint16(raw)), Int: int64(uint16(raw)), Ty: dst}
+	case ir.TypeI32, ir.TypeI32LE, ir.TypeI32BE:
+		return MiriValue{Kind: MiriInt, Int: int64(int32(raw)), Ty: dst}
+	case ir.TypeU32, ir.TypeU32LE, ir.TypeU32BE:
+		return MiriValue{Kind: MiriUint, Uint: uint64(uint32(raw)), Int: int64(uint32(raw)), Ty: dst}
+	case ir.TypeU64, ir.TypeU64LE, ir.TypeU64BE, ir.TypeUsize:
+		return MiriValue{Kind: MiriUint, Uint: raw, Int: int64(raw), Ty: dst}
+	default:
+		return MiriValue{Kind: MiriInt, Int: int64(raw), Ty: dst}
+	}
 }
 
 func asInt64(v MiriValue) int64 {

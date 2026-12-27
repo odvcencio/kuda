@@ -36,13 +36,13 @@ type Value struct {
 	Fields  map[string]Value
 }
 
-func NullVal() Value                      { return Value{Kind: ValNull} }
-func BoolVal(v bool) Value                { return Value{Kind: ValBool, Bool: v} }
-func IntVal(v int64) Value                { return Value{Kind: ValInt, Int: v} }
-func FloatVal(v float64) Value            { return Value{Kind: ValFloat, Float: v} }
-func StrVal(v string) Value               { return Value{Kind: ValStr, Str: v} }
-func ListVal(vs ...Value) Value           { return Value{Kind: ValList, List: vs} }
-func StructVal(m map[string]Value) Value  { return Value{Kind: ValFields, Fields: m} }
+func NullVal() Value                     { return Value{Kind: ValNull} }
+func BoolVal(v bool) Value               { return Value{Kind: ValBool, Bool: v} }
+func IntVal(v int64) Value               { return Value{Kind: ValInt, Int: v} }
+func FloatVal(v float64) Value           { return Value{Kind: ValFloat, Float: v} }
+func StrVal(v string) Value              { return Value{Kind: ValStr, Str: v} }
+func ListVal(vs ...Value) Value          { return Value{Kind: ValList, List: vs} }
+func StructVal(m map[string]Value) Value { return Value{Kind: ValFields, Fields: m} }
 func VariantVal(name string, args ...Value) Value {
 	return Value{Kind: ValVariant, Variant: name, Payload: args}
 }
@@ -106,7 +106,7 @@ func RenderSSR(w io.Writer, prog *Program, componentName string, props Props, op
 		_, err := w.Write(cp.Chunks[0])
 		return err
 	}
-	scope := makeScope(cp, props)
+	scope := makeScope(cp, props, prog.KDModules)
 	ctx := ssrCtx{
 		prog: prog,
 	}
@@ -239,7 +239,7 @@ func RenderPage(w io.Writer, prog *Program, componentName string, props Props, o
 	}
 
 	// Stream component body directly via zero-VDOM static-chunk fusion.
-	scope := makeScope(cp, props)
+	scope := makeScope(cp, props, prog.KDModules)
 	ctx := &ssrCtx{
 		prog:        prog,
 		defaultSlot: opts.DefaultSlot,
@@ -337,8 +337,18 @@ type ssrCtx struct {
 }
 
 type envFrame struct {
-	parent *envFrame
-	vars   Props
+	parent    *envFrame
+	vars      Props
+	kdModules map[string]*KDModule
+}
+
+func (e *envFrame) lookupKDModules() map[string]*KDModule {
+	for cur := e; cur != nil; cur = cur.parent {
+		if len(cur.kdModules) > 0 {
+			return cur.kdModules
+		}
+	}
+	return nil
 }
 
 func (e *envFrame) get(name string) (Value, bool) {
@@ -352,16 +362,20 @@ func (e *envFrame) get(name string) (Value, bool) {
 	return Value{}, false
 }
 
-func makeScope(cp *ComponentPlan, props Props) *envFrame {
-	// Zero-allocation fast path when a static component takes no props and has no decls.
-	if len(cp.Params) == 0 && len(cp.Decls) == 0 && len(props) == 0 {
+func makeScope(cp *ComponentPlan, props Props, kdModules ...map[string]*KDModule) *envFrame {
+	var km map[string]*KDModule
+	if len(kdModules) > 0 {
+		km = kdModules[0]
+	}
+	// Zero-allocation fast path when a static component takes no props, decls, or .kd modules.
+	if len(cp.Params) == 0 && len(cp.Decls) == 0 && len(props) == 0 && len(km) == 0 {
 		return nil
 	}
 	vars := make(Props, len(props)+len(cp.Params)+len(cp.Signals)+len(cp.Derived))
 	for k, v := range props {
 		vars[k] = v
 	}
-	scope := &envFrame{vars: vars}
+	scope := &envFrame{vars: vars, kdModules: km}
 	for _, p := range cp.Params {
 		if _, ok := vars[p.Name]; !ok && p.Default != nil {
 			vars[p.Name] = evalExpr(p.Default, scope)
@@ -451,6 +465,9 @@ func (c *ssrCtx) renderPlanWithKey(w io.Writer, cp *ComponentPlan, scope *envFra
 
 func (c *ssrCtx) renderSlot(w io.Writer, s Slot, scope *envFrame) (int, error) {
 	switch s.Kind {
+	case SlotIslandInit:
+		return 0, writeIslandInit(w, c.prog.Components[s.Tag], scope)
+
 	case SlotText:
 		v := evalExpr(s.Expr, scope)
 		return 0, writeValueHTML(w, v)
@@ -624,7 +641,7 @@ func (c *ssrCtx) renderComponentCall(w io.Writer, target *ComponentPlan, childPr
 		c.defaultSlot = savedDef
 		c.namedSlots = savedNamed
 	}()
-	return c.renderPlan(w, target, makeScope(target, childProps))
+	return c.renderPlan(w, target, makeScope(target, childProps, c.prog.KDModules))
 }
 
 func wrapScopedPlan(p *ComponentPlan, scope *envFrame, prog *Program, def *ComponentPlan, named map[string]*ComponentPlan) *ComponentPlan {
@@ -762,6 +779,15 @@ func evalExpr(e Expr, scope *envFrame) Value {
 			}
 		}
 	case *CallExpr:
+		if km := scope.lookupKDModules(); len(km) > 0 {
+			args := make([]Value, len(x.Args))
+			for i, a := range x.Args {
+				args[i] = evalExpr(a, scope)
+			}
+			if val, ok := evalKDCall(km, x.Callee, args); ok {
+				return val
+			}
+		}
 		if id, ok := x.Callee.(*IdentExpr); ok {
 			switch id.Name {
 			case "len":

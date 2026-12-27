@@ -1,0 +1,596 @@
+// Pure-Kuda zero-allocation API documentation extractor over gtsv3.kd + ast.kd slabs.
+// Extracts all `pub func`, `pub struct`, `pub enum`, and `pub trait` declarations,
+// their normalized signatures, `uses` capability clauses, attached attributes
+// (`@budget`, `@wire`, `@soa`, `@constant_time`, `@no_panic`, etc.), and immediately
+// preceding `///` or `//` doc comments.
+// Emits deterministic Markdown or structured JSON into a bounded 64 KiB static slab
+// with fail-closed overflow reporting. Zero heap allocs, zero syscalls, zero memfs (KD7003).
+pkg kudac
+
+const DOC_BUF_CAP: u32 = 65536u32
+
+pub struct DocSummary {
+    pub item_count: u32,
+    pub fn_count: u32,
+    pub struct_count: u32,
+    pub enum_count: u32,
+    pub trait_count: u32,
+    pub out_len: u32,
+    pub overflow: bool,
+    pub ok: bool,
+}
+
+// Static .bss output slab (~64 KiB, <= 96 KiB budget; zero malloc)
+var g_doc_buf: [65536]u8
+var g_doc_len: u32 = 0u32
+var g_doc_overflow: bool = false
+var g_doc_items: u32 = 0u32
+var g_doc_fns: u32 = 0u32
+var g_doc_structs: u32 = 0u32
+var g_doc_enums: u32 = 0u32
+var g_doc_traits: u32 = 0u32
+
+pub func doc_overflow() -> bool {
+    return g_doc_overflow
+}
+
+pub func doc_len() -> u32 {
+    return g_doc_len
+}
+
+pub func doc_item_count() -> u32 {
+    return g_doc_items
+}
+
+pub func doc_byte(i: u32) -> u8 {
+    if i >= g_doc_len || i >= DOC_BUF_CAP {
+        return 0u8
+    }
+    return g_doc_buf[i as usize]
+}
+
+func doc_reset() -> void {
+    g_doc_len = 0u32
+    g_doc_overflow = false
+    g_doc_items = 0u32
+    g_doc_fns = 0u32
+    g_doc_structs = 0u32
+    g_doc_enums = 0u32
+    g_doc_traits = 0u32
+}
+
+func doc_put(b: u8) -> void {
+    if g_doc_len < DOC_BUF_CAP {
+        g_doc_buf[g_doc_len as usize] = b
+        g_doc_len = g_doc_len + 1u32
+    } else {
+        g_doc_overflow = true
+    }
+}
+
+func doc_puts(s: str) -> void {
+    var i: usize = 0usize
+    while i < s.len {
+        doc_put(s[i])
+        i = i + 1usize
+    }
+}
+
+func doc_put_span(src: []u8, st: u32, en: u32) -> void {
+    if en <= st || (st as usize) >= src.len {
+        return
+    }
+    var lim: u32 = en
+    if (lim as usize) > src.len {
+        lim = src.len as u32
+    }
+    var i: u32 = st
+    while i < lim {
+        doc_put(src[i as usize])
+        i = i + 1u32
+    }
+}
+
+func doc_put_hex_nibble(v: u8) -> void {
+    let n: u8 = v & 15u8
+    if n < 10u8 {
+        doc_put(48u8 + n)
+    } else {
+        doc_put(87u8 + n)
+    }
+}
+
+func doc_put_json_byte(b: u8) -> void {
+    if b == 34u8 {
+        doc_put(92u8)
+        doc_put(34u8)
+    } else if b == 92u8 {
+        doc_put(92u8)
+        doc_put(92u8)
+    } else if b == 10u8 {
+        doc_put(92u8)
+        doc_put(110u8)
+    } else if b == 13u8 {
+        doc_put(92u8)
+        doc_put(114u8)
+    } else if b == 9u8 {
+        doc_put(92u8)
+        doc_put(116u8)
+    } else if b < 32u8 {
+        doc_puts("\\u00")
+        doc_put_hex_nibble(b >> 4)
+        doc_put_hex_nibble(b)
+    } else {
+        doc_put(b)
+    }
+}
+
+func doc_put_json_span(src: []u8, st: u32, en: u32) -> void {
+    if en <= st || (st as usize) >= src.len {
+        return
+    }
+    var lim: u32 = en
+    if (lim as usize) > src.len {
+        lim = src.len as u32
+    }
+    var i: u32 = st
+    while i < lim {
+        doc_put_json_byte(src[i as usize])
+        i = i + 1u32
+    }
+}
+
+func doc_is_ws(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+func doc_is_id_part(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+func doc_is_pub_doc_kind(kind: u32) -> bool {
+    return kind == AST_DECL_FN || kind == AST_DECL_STRUCT || kind == AST_DECL_ENUM || kind == AST_DECL_TRAIT
+}
+
+func doc_kind_name(kind: u32) -> str {
+    if kind == AST_DECL_FN { return "func"; }
+    if kind == AST_DECL_STRUCT { return "struct"; }
+    if kind == AST_DECL_ENUM { return "enum"; }
+    if kind == AST_DECL_TRAIT { return "trait"; }
+    return "item"
+}
+
+func doc_skip_ws(src: []u8, pos: u32, lim: u32) -> u32 {
+    var p: u32 = pos
+    while p < lim && doc_is_ws(src[p as usize]) {
+        p = p + 1u32
+    }
+    return p
+}
+
+// Compute the byte offset where the item's signature begins (after any leading attributes).
+func doc_sig_start(src: []u8, di: u32) -> u32 {
+    let idx: usize = di as usize
+    var p: u32 = ast_start[idx]
+    let lim: u32 = ast_end[idx]
+    let ac: u32 = ast_attr_count[idx]
+    if ac > 0u32 {
+        let last_a: usize = (ast_attr_start[idx] + ac - 1u32) as usize
+        if attr_end[last_a] > p {
+            p = attr_end[last_a]
+        }
+    }
+    return doc_skip_ws(src, p, lim)
+}
+
+// Find the end of the declaration header (before `{` or `;` at depth 0),
+// skipping comments and string/char literals.
+func doc_sig_end(src: []u8, st: u32, lim: u32) -> u32 {
+    var p: u32 = st
+    var pdepth: u32 = 0u32
+    var in_str: bool = false
+    while p < lim && (p as usize) < src.len {
+        let b: u8 = src[p as usize]
+        if in_str {
+            if b == 92u8 && (p + 1u32) < lim {
+                p = p + 2u32
+                continue
+            }
+            if b == 34u8 {
+                in_str = false
+            }
+            p = p + 1u32
+            continue
+        }
+        if b == 47u8 && (p + 1u32) < lim && src[(p + 1u32) as usize] == 47u8 {
+            p = p + 2u32
+            while p < lim && src[p as usize] != 10u8 { p = p + 1u32; }
+            continue
+        }
+        if b == 47u8 && (p + 1u32) < lim && src[(p + 1u32) as usize] == 42u8 {
+            p = p + 2u32
+            while (p + 1u32) < lim && !(src[p as usize] == 42u8 && src[(p + 1u32) as usize] == 47u8) {
+                p = p + 1u32
+            }
+            if (p + 1u32) < lim { p = p + 2u32; } else { p = lim; }
+            continue
+        }
+        if b == 34u8 {
+            in_str = true
+            p = p + 1u32
+            continue
+        }
+        if b == 39u8 {
+            p = p + 1u32
+            while p < lim {
+                let c: u8 = src[p as usize]
+                p = p + 1u32
+                if c == 92u8 && p < lim { p = p + 1u32; }
+                else if c == 39u8 { break; }
+            }
+            continue
+        }
+        if b == 40u8 || b == 91u8 {
+            pdepth = pdepth + 1u32
+        } else if (b == 41u8 || b == 93u8) && pdepth > 0u32 {
+            pdepth = pdepth - 1u32
+        } else if pdepth == 0u32 && (b == 123u8 || b == 59u8) {
+            break
+        }
+        p = p + 1u32
+    }
+    while p > st && doc_is_ws(src[(p - 1u32) as usize]) {
+        p = p - 1u32
+    }
+    return p
+}
+
+// Emit a span collapsing runs of whitespace/newlines/comments to single spaces.
+func doc_put_collapsed(src: []u8, st: u32, en: u32, as_json: bool) -> void {
+    var i: u32 = doc_skip_ws(src, st, en)
+    var end_t: u32 = en
+    while end_t > i && doc_is_ws(src[(end_t - 1u32) as usize]) {
+        end_t = end_t - 1u32
+    }
+    var pending_space: bool = false
+    var emitted_any: bool = false
+    while i < end_t {
+        let b: u8 = src[i as usize]
+        if b == 47u8 && (i + 1u32) < end_t && src[(i + 1u32) as usize] == 47u8 {
+            i = i + 2u32
+            while i < end_t && src[i as usize] != 10u8 { i = i + 1u32; }
+            if emitted_any { pending_space = true; }
+            continue
+        }
+        if b == 47u8 && (i + 1u32) < end_t && src[(i + 1u32) as usize] == 42u8 {
+            i = i + 2u32
+            while (i + 1u32) < end_t && !(src[i as usize] == 42u8 && src[(i + 1u32) as usize] == 47u8) {
+                i = i + 1u32
+            }
+            if (i + 1u32) < end_t { i = i + 2u32; } else { i = end_t; }
+            if emitted_any { pending_space = true; }
+            continue
+        }
+        if doc_is_ws(b) {
+            if emitted_any { pending_space = true; }
+        } else {
+            if pending_space {
+                doc_put(32u8)
+                pending_space = false
+            }
+            if as_json {
+                doc_put_json_byte(b)
+            } else {
+                doc_put(b)
+            }
+            emitted_any = true
+        }
+        i = i + 1u32
+    }
+}
+
+// Locate `uses <clause>` inside [sig_st, sig_en) at paren depth 0,
+// skipping comments and string/char literals. Returns sig_en if absent.
+func doc_find_uses_start(src: []u8, sig_st: u32, sig_en: u32) -> u32 {
+    var p: u32 = sig_st
+    var pdepth: u32 = 0u32
+    var in_str: bool = false
+    while p < sig_en {
+        let b: u8 = src[p as usize]
+        if in_str {
+            if b == 92u8 && (p + 1u32) < sig_en {
+                p = p + 2u32
+                continue
+            }
+            if b == 34u8 { in_str = false; }
+            p = p + 1u32
+            continue
+        }
+        if b == 47u8 && (p + 1u32) < sig_en && src[(p + 1u32) as usize] == 47u8 {
+            p = p + 2u32
+            while p < sig_en && src[p as usize] != 10u8 { p = p + 1u32; }
+            continue
+        }
+        if b == 47u8 && (p + 1u32) < sig_en && src[(p + 1u32) as usize] == 42u8 {
+            p = p + 2u32
+            while (p + 1u32) < sig_en && !(src[p as usize] == 42u8 && src[(p + 1u32) as usize] == 47u8) {
+                p = p + 1u32
+            }
+            if (p + 1u32) < sig_en { p = p + 2u32; } else { p = sig_en; }
+            continue
+        }
+        if b == 34u8 {
+            in_str = true
+            p = p + 1u32
+            continue
+        }
+        if b == 39u8 {
+            p = p + 1u32
+            while p < sig_en {
+                let c: u8 = src[p as usize]
+                p = p + 1u32
+                if c == 92u8 && p < sig_en { p = p + 1u32; }
+                else if c == 39u8 { break; }
+            }
+            continue
+        }
+        if b == 40u8 || b == 91u8 {
+            pdepth = pdepth + 1u32
+        } else if (b == 41u8 || b == 93u8) && pdepth > 0u32 {
+            pdepth = pdepth - 1u32
+        } else if pdepth == 0u32 && b == 117u8 && (p + 4u32) <= sig_en {
+            let prev_ok: bool = p == sig_st || !doc_is_id_part(src[(p - 1u32) as usize])
+            let next_ok: bool = (p + 4u32) == sig_en || !doc_is_id_part(src[(p + 4u32) as usize])
+            if prev_ok && next_ok && ast_src_eq(src, p, p + 4u32, "uses") {
+                return doc_skip_ws(src, p + 4u32, sig_en)
+            }
+        }
+        p = p + 1u32
+    }
+    return sig_en
+}
+
+// Find start of immediately preceding contiguous `///` or `//` comment lines before item_st.
+func doc_find_comment_start(src: []u8, item_st: u32) -> u32 {
+    if item_st == 0u32 || (item_st as usize) > src.len {
+        return item_st
+    }
+    // Walk back to start of the line containing item_st.
+    var line_st: u32 = item_st
+    while line_st > 0u32 && src[(line_st - 1u32) as usize] != 10u8 {
+        line_st = line_st - 1u32
+    }
+    var doc_st: u32 = line_st
+    var cur_end: u32 = line_st
+    while cur_end > 0u32 {
+        // Step past preceding '\n' (and optional '\r').
+        var prev_end: u32 = cur_end - 1u32
+        if prev_end > 0u32 && src[(prev_end - 1u32) as usize] == 13u8 {
+            prev_end = prev_end - 1u32
+        }
+        var prev_st: u32 = prev_end
+        while prev_st > 0u32 && src[(prev_st - 1u32) as usize] != 10u8 {
+            prev_st = prev_st - 1u32
+        }
+        var first: u32 = prev_st
+        while first < prev_end && (src[first as usize] == 32u8 || src[first as usize] == 9u8) {
+            first = first + 1u32
+        }
+        if (first + 1u32) < prev_end && src[first as usize] == 47u8 && src[(first + 1u32) as usize] == 47u8 {
+            doc_st = prev_st
+            cur_end = prev_st
+        } else {
+            break
+        }
+    }
+    return doc_st
+}
+
+func doc_emit_comment_block(src: []u8, c_st: u32, c_en: u32, as_json: bool) -> void {
+    var p: u32 = c_st
+    var emitted_line: bool = false
+    while p < c_en {
+        var le: u32 = p
+        while le < c_en && src[le as usize] != 10u8 {
+            le = le + 1u32
+        }
+        var trim_e: u32 = le
+        if trim_e > p && src[(trim_e - 1u32) as usize] == 13u8 {
+            trim_e = trim_e - 1u32
+        }
+        while trim_e > p && (src[(trim_e - 1u32) as usize] == 32u8 || src[(trim_e - 1u32) as usize] == 9u8) {
+            trim_e = trim_e - 1u32
+        }
+        var s: u32 = p
+        while s < trim_e && (src[s as usize] == 32u8 || src[s as usize] == 9u8) {
+            s = s + 1u32
+        }
+        if (s + 1u32) < trim_e && src[s as usize] == 47u8 && src[(s + 1u32) as usize] == 47u8 {
+            s = s + 2u32
+            if s < trim_e && src[s as usize] == 47u8 {
+                s = s + 1u32
+            }
+            if s < trim_e && src[s as usize] == 32u8 {
+                s = s + 1u32
+            }
+            if emitted_line {
+                if as_json {
+                    doc_put_json_byte(10u8)
+                } else {
+                    doc_put(10u8)
+                }
+            }
+            if as_json {
+                doc_put_json_span(src, s, trim_e)
+            } else {
+                doc_put_span(src, s, trim_e)
+            }
+            emitted_line = true
+        }
+        if le < c_en {
+            p = le + 1u32
+        } else {
+            p = c_en
+        }
+    }
+}
+
+func doc_record_kind(kind: u32) -> void {
+    g_doc_items = g_doc_items + 1u32
+    if kind == AST_DECL_FN { g_doc_fns = g_doc_fns + 1u32; }
+    else if kind == AST_DECL_STRUCT { g_doc_structs = g_doc_structs + 1u32; }
+    else if kind == AST_DECL_ENUM { g_doc_enums = g_doc_enums + 1u32; }
+    else if kind == AST_DECL_TRAIT { g_doc_traits = g_doc_traits + 1u32; }
+}
+
+func doc_make_summary(ast_ok: bool) -> DocSummary {
+    return DocSummary.{
+        item_count: g_doc_items,
+        fn_count: g_doc_fns,
+        struct_count: g_doc_structs,
+        enum_count: g_doc_enums,
+        trait_count: g_doc_traits,
+        out_len: g_doc_len,
+        overflow: g_doc_overflow,
+        ok: ast_ok && !g_doc_overflow,
+    }
+}
+
+pub func doc_emit_markdown(blob: []u8, root: u32, src: []u8) -> DocSummary {
+    doc_reset()
+    let ar: AstSummary = ast_build(blob, root, src)
+    if !ar.ok {
+        return doc_make_summary(false)
+    }
+    doc_puts("# ")
+    if g_ast_has_pkg {
+        doc_put(96u8)
+        doc_put_span(src, g_ast_pkg_start, g_ast_pkg_end)
+        doc_put(96u8)
+    } else {
+        doc_puts("module")
+    }
+    doc_put(10u8)
+
+    var di: u32 = 0u32
+    while di < g_ast_decl_count {
+        let idx: usize = di as usize
+        let kind: u32 = ast_kind[idx]
+        let flags: u32 = ast_flags[idx]
+        if doc_is_pub_doc_kind(kind) && (flags & AST_FLAG_PUB) != 0u32 {
+            doc_record_kind(kind)
+            let sig_st: u32 = doc_sig_start(src, di)
+            let sig_en: u32 = doc_sig_end(src, sig_st, ast_end[idx])
+            let uses_st: u32 = doc_find_uses_start(src, sig_st, sig_en)
+            let c_st: u32 = doc_find_comment_start(src, ast_start[idx])
+            var c_en: u32 = ast_start[idx]
+            while c_en > c_st && src[(c_en - 1u32) as usize] != 10u8 {
+                c_en = c_en - 1u32
+            }
+
+            doc_puts("\n## `pub ")
+            doc_puts(doc_kind_name(kind))
+            doc_puts("` `")
+            doc_put_span(src, ast_name_start[idx], ast_name_end[idx])
+            doc_puts("`\n")
+
+            let ac: u32 = ast_attr_count[idx]
+            if ac > 0u32 {
+                doc_puts("- Attributes: ")
+                var ai: u32 = 0u32
+                while ai < ac {
+                    if ai > 0u32 { doc_puts(", "); }
+                    let aidx: usize = (ast_attr_start[idx] + ai) as usize
+                    doc_put(96u8)
+                    doc_put_collapsed(src, attr_start[aidx], attr_end[aidx], false)
+                    doc_put(96u8)
+                    ai = ai + 1u32
+                }
+                doc_put(10u8)
+            }
+
+            doc_puts("- Signature: `")
+            doc_put_collapsed(src, sig_st, sig_en, false)
+            doc_puts("`\n")
+
+            if uses_st < sig_en {
+                doc_puts("- Uses: `")
+                doc_put_collapsed(src, uses_st, sig_en, false)
+                doc_puts("`\n")
+            }
+
+            if c_st < c_en {
+                doc_put(10u8)
+                doc_emit_comment_block(src, c_st, c_en, false)
+                doc_put(10u8)
+            }
+        }
+        di = di + 1u32
+    }
+    return doc_make_summary(true)
+}
+
+pub func doc_emit_json(blob: []u8, root: u32, src: []u8) -> DocSummary {
+    doc_reset()
+    let ar: AstSummary = ast_build(blob, root, src)
+    if !ar.ok {
+        return doc_make_summary(false)
+    }
+    doc_puts("{\"module\":\"")
+    if g_ast_has_pkg {
+        doc_put_json_span(src, g_ast_pkg_start, g_ast_pkg_end)
+    }
+    doc_puts("\",\"items\":[")
+
+    var di: u32 = 0u32
+    var first: bool = true
+    while di < g_ast_decl_count {
+        let idx: usize = di as usize
+        let kind: u32 = ast_kind[idx]
+        let flags: u32 = ast_flags[idx]
+        if doc_is_pub_doc_kind(kind) && (flags & AST_FLAG_PUB) != 0u32 {
+            doc_record_kind(kind)
+            if !first { doc_put(44u8); }
+            first = false
+
+            let sig_st: u32 = doc_sig_start(src, di)
+            let sig_en: u32 = doc_sig_end(src, sig_st, ast_end[idx])
+            let uses_st: u32 = doc_find_uses_start(src, sig_st, sig_en)
+            let c_st: u32 = doc_find_comment_start(src, ast_start[idx])
+            var c_en: u32 = ast_start[idx]
+            while c_en > c_st && src[(c_en - 1u32) as usize] != 10u8 {
+                c_en = c_en - 1u32
+            }
+
+            doc_puts("{\"kind\":\"")
+            doc_puts(doc_kind_name(kind))
+            doc_puts("\",\"name\":\"")
+            doc_put_json_span(src, ast_name_start[idx], ast_name_end[idx])
+            doc_puts("\",\"signature\":\"")
+            doc_put_collapsed(src, sig_st, sig_en, true)
+            doc_puts("\",\"uses\":\"")
+            if uses_st < sig_en {
+                doc_put_collapsed(src, uses_st, sig_en, true)
+            }
+            doc_puts("\",\"doc\":\"")
+            if c_st < c_en {
+                doc_emit_comment_block(src, c_st, c_en, true)
+            }
+            doc_puts("\",\"attrs\":[")
+            let ac: u32 = ast_attr_count[idx]
+            var ai: u32 = 0u32
+            while ai < ac {
+                if ai > 0u32 { doc_put(44u8); }
+                let aidx: usize = (ast_attr_start[idx] + ai) as usize
+                doc_put(34u8)
+                doc_put_collapsed(src, attr_start[aidx], attr_end[aidx], true)
+                doc_put(34u8)
+                ai = ai + 1u32
+            }
+            doc_puts("]}")
+        }
+        di = di + 1u32
+    }
+    doc_puts("]}")
+    return doc_make_summary(true)
+}

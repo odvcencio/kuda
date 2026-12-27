@@ -500,7 +500,7 @@ func snapshotDirFingerprint(dir string) (string, error) {
 			}
 			return nil
 		}
-		if strings.HasSuffix(d.Name(), ".kdm") {
+		if strings.HasSuffix(d.Name(), ".kdm") || strings.HasSuffix(d.Name(), ".kd") {
 			paths = append(paths, path)
 		}
 		return nil

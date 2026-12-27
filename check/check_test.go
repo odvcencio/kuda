@@ -330,7 +330,7 @@ func TestPhase9AOSFSIOClockRandPrelude(t *testing.T) {
 	}
 	src := frontend.InsertSemicolons([]byte(`pkg cli_demo
 
-pub func main() ! {
+pub func main() ! uses /env:ro, /fs:rw, /clock:ro, /rand:ro, /io/stdin:ro {
     let argc: usize = os.argc()
     let prog: str = os.argv(0)
     let home: ?str = os.env("HOME")

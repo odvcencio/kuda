@@ -333,6 +333,7 @@ func BuildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer) (*WorkspaceIn
 				for _, d := range fi.Decls {
 					out = append(out, checkDecl(d, fi, src, idx.resolveScopeExport)...)
 				}
+				out = append(out, checkUnusedImportsFile(fi, src)...)
 				fileDiags[i] = out
 			}
 		}()
@@ -433,11 +434,11 @@ func (idx *WorkspaceIndex) rebuildEdgesAndInferUses() {
 	for k, m := range revT {
 		idx.RevTypes[k] = sortedKeys(m)
 	}
-	// Fixpoint capability inference for module-private unannotated `fn` helpers.
+	// Fixpoint capability inference for module-private unannotated `func` helpers.
 	for iter, changed := 0, true; changed && iter < 8; iter++ {
 		changed = false
 		for _, d := range idx.Symbols {
-			if d.Kind != KindFn || d.Pub || d.HasExplicitUses {
+			if d.Kind != KindFn || d.Pub || d.Name == "main" || d.HasExplicitUses {
 				continue
 			}
 			eff := d.DirectUses
@@ -717,11 +718,19 @@ func (idx *WorkspaceIndex) CheckFork(fork *overlay.Layer) (*CheckResult, error) 
 		}
 		if sdiags, ok := syntaxDiags[path]; ok {
 			mergedDiags = append(mergedDiags, sdiags...)
+			if len(sdiags) == 0 {
+				if src, ok2 := fork.Source(path); ok2 {
+					mergedDiags = append(mergedDiags, checkUnusedImportsFile(getFile(path), src)...)
+				}
+			}
 		} else {
 			for _, fd := range oldList {
-				if fd.DeclID == "" {
+				if fd.DeclID == "" && fd.Diag.Code != "KD2050" {
 					mergedDiags = append(mergedDiags, fd)
 				}
+			}
+			if src, ok2 := fork.Source(path); ok2 {
+				mergedDiags = append(mergedDiags, checkUnusedImportsFile(getFile(path), src)...)
 			}
 		}
 		oldByDecl := make(map[string][]FileDiag)
@@ -1462,7 +1471,14 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			}
 		}
 		return out
-	case KindConst, KindGlobal, KindAlias, KindExtern, KindTrait:
+	case KindGlobal:
+		if d.ConstExpr != nil && d.ConstExpr.Kind == ExprNull && fixedArrayElemType(d.ExplicitRet) != "" {
+			emit("KD2004", d.NameLine, d.NameCol,
+				fmt.Sprintf("cannot initialize non-nullable array %s: %s with null", d.Name, d.ExplicitRet),
+				"omit initializer for auto-zero-init")
+		}
+		return out
+	case KindConst, KindAlias, KindExtern, KindTrait:
 		return out
 	case KindImpl:
 		for _, m := range d.Methods {
@@ -1559,22 +1575,54 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		return false
 	}
 
-	enforceUses := d.Pub || d.HasExplicitUses
+	enforceUses := d.Pub || d.Name == "main" || d.HasExplicitUses
 	haveUses := d.EffUses
+	if enforceUses {
+		for _, req := range d.DirectUses {
+			if !ir.UsesSubsumes(haveUses, req) {
+				emit("KD4201", d.NameLine, d.NameCol,
+					fmt.Sprintf("Plan 9 capability %q required by %s is not declared in `uses`", req.String(), d.Name),
+					fmt.Sprintf("add `uses %s` to %s", req.String(), d.Name))
+			}
+		}
+	}
+	soaStructs := make(map[string]map[string]string)
+	soaVars := make(map[string]string)
+	for _, md := range fi.Decls {
+		if md.Kind == KindStruct && declHasAttr(md, "soa") {
+			fmap := make(map[string]string, len(md.Fields))
+			for _, f := range md.Fields {
+				fmap[f.Name] = f.Type
+			}
+			soaStructs[md.Name] = fmap
+		} else if md.Kind == KindGlobal {
+			if elem := fixedArrayElemType(md.ExplicitRet); elem != "" {
+				if _, ok := soaStructs[elem]; ok {
+					soaVars[md.Name] = elem
+				}
+			}
+		}
+	}
+	mutScope := make(map[string]bool, len(d.Params)+4)
 	scope := make(map[string]string, len(d.Params)+len(d.ConstParams)+12)
 	if d.Receiver != nil {
 		scope[d.Receiver.Name] = d.Receiver.Type
+		mutScope[d.Receiver.Name] = true
 	}
 	for _, cp := range d.ConstParams {
 		scope[cp.Name] = cp.Type
 	}
 	for _, p := range d.Params {
 		scope[p.Name] = p.Type
+		mutScope[p.Name] = true
 	}
 	// Module-level consts/globals in scope.
 	for _, md := range fi.Decls {
 		if (md.Kind == KindConst || md.Kind == KindGlobal) && md.ExplicitRet != "" {
 			scope[md.Name] = md.ExplicitRet
+			if md.Kind == KindGlobal {
+				mutScope[md.Name] = true
+			}
 		}
 	}
 
@@ -1588,7 +1636,15 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		switch e.Kind {
 		case ExprInt:
 			if expected != "" && isNumericType(unwrapResultOpt(expected)) {
-				return unwrapResultOpt(expected)
+				tgt := unwrapResultOpt(expected)
+				if !strings.HasSuffix(e.Text, "u8") && !strings.HasSuffix(e.Text, "u16") && !strings.HasSuffix(e.Text, "u32") &&
+					!strings.HasSuffix(e.Text, "u64") && !strings.HasSuffix(e.Text, "i8") && !strings.HasSuffix(e.Text, "i16") &&
+					!strings.HasSuffix(e.Text, "i32") && !strings.HasSuffix(e.Text, "i64") && !strings.HasSuffix(e.Text, "usize") && !strings.HasSuffix(e.Text, "isize") {
+					if v, ok := parseCheckIntLit(e.Text); ok {
+						checkIntLitRange(emit, e.Line, e.Col, v, false, tgt)
+					}
+				}
+				return tgt
 			}
 			return intLiteralType(e.Text)
 		case ExprFloat:
@@ -1770,8 +1826,22 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			if ot == "any" {
 				return "any"
 			}
-			if (strings.HasPrefix(ot, "[]") || strings.HasPrefix(ot, "[") || ot == "str") && e.Name == "len" {
-				return "usize"
+			if strings.HasPrefix(ot, "[]") || strings.HasPrefix(ot, "[") || ot == "str" {
+				if e.Name == "len" {
+					return "usize"
+				}
+				if e.Name == "ptr" {
+					return "*u8"
+				}
+				if elem := fixedArrayElemType(ot); elem != "" {
+					if fmap, isSOA := soaStructs[elem]; isSOA {
+						if ft, ok := fmap[e.Name]; ok {
+							return "[]" + ft
+						}
+					}
+				}
+				emit("KD2030", e.Line, e.Col, fmt.Sprintf("type %s has no field %q", ot, e.Name), "")
+				return ""
 			}
 			if ot == "mat4f" && e.Name == "col" {
 				return "[4]vec4f"
@@ -1817,6 +1887,12 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					}
 				}
 				emit("KD2003", e.Line, e.Col, fmt.Sprintf("struct %s has no field %q", sd.Name, e.Name), "")
+				return ""
+			}
+			if ot != "any" && ot != "vec4f" && ot != "vec4i" && ot != "mat4f" &&
+				!strings.HasPrefix(ot, "!") && !strings.HasPrefix(ot, "?") &&
+				!isImported(fi, ot) {
+				emit("KD2030", e.Line, e.Col, fmt.Sprintf("type %s has no field %q", ot, e.Name), "")
 			}
 			return ""
 		case ExprIndex:
@@ -1832,6 +1908,18 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				if idx := strings.IndexByte(ot, ']'); idx >= 0 {
 					return ot[idx+1:]
 				}
+			}
+			if ot == "str" || ot == "vec16u8" {
+				return "u8"
+			}
+			if ot == "vec4f" {
+				return "f32"
+			}
+			if ot == "vec4i" {
+				return "i32"
+			}
+			if ot != "" && ot != "any" && !strings.HasPrefix(ot, "*") {
+				emit("KD2004", e.Line, e.Col, fmt.Sprintf("cannot index value of type %s", ot), "")
 			}
 			return ""
 		case ExprSlice:
@@ -1909,15 +1997,24 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					for _, arg := range e.Args {
 						_ = eval(arg, "")
 					}
-					return builtinMethodReturn(recvTy, e.Name, expected)
+					if ret, ok := lookupBuiltinMethodReturn(recvTy, e.Name, expected); ok {
+						return ret
+					}
+					if recvTy != "" && recvTy != "any" && !isTypeParamName(d.TypeParams, recvBase) {
+						emit("KD2030", e.Line, e.Col, fmt.Sprintf("type %s has no method %q", recvTy, e.Name), "")
+					}
+					return ""
 				}
 			}
 			if e.Op == "indirect" {
-				_ = eval(e.Left, "")
+				ct := eval(e.Left, "")
 				for _, arg := range e.Args {
 					_ = eval(arg, "")
 				}
-				return "any"
+				if ct != "" && ct != "any" {
+					emit("KD2004", e.Line, e.Col, fmt.Sprintf("cannot call non-function value of type %s", ct), "")
+				}
+				return ""
 			}
 			// 2. Builtin prelude functions (`println`, `assert`, `len`, `some`, `clunk`, `money_mul_bps`, `vec4f`, ...)
 			if callScope == "" && isBuiltinFunc(e.Name) {
@@ -2068,21 +2165,43 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			return ""
 		case ExprUnary:
 			switch e.Op {
-			case "&mut":
-				t := eval(e.Left, stripOneRefPtr(expected))
-				if t != "" {
-					return "&mut " + t
+			case "&mut", "&":
+				if e.Left != nil && e.Left.Kind == ExprIndex && e.Left.Left != nil && e.Left.Left.Kind == ExprIdent {
+					if _, isSOA := soaVars[e.Left.Left.Name]; isSOA {
+						emit("KD3001", e.Line, e.Col,
+							fmt.Sprintf("cannot take address of @soa element %s[i]", e.Left.Left.Name),
+							"use `"+e.Left.Left.Name+".field` for column slices")
+					}
 				}
-				return ""
-			case "&":
 				t := eval(e.Left, stripOneRefPtr(expected))
 				if t != "" {
+					if e.Op == "&mut" {
+						return "&mut " + t
+					}
 					return "&" + t
 				}
 				return ""
 			case "*":
 				t := eval(e.Left, "")
 				return stripOneRefPtr(t)
+			case "<-":
+				ct := eval(e.Left, "")
+				if strings.HasPrefix(ct, "chan<") && strings.HasSuffix(ct, ">") {
+					return strings.TrimSpace(ct[len("chan<") : len(ct)-1])
+				}
+				if ct != "" && ct != "any" {
+					emit("KD2004", e.Line, e.Col, fmt.Sprintf("cannot receive from non-channel type %s", ct),
+						"receive `<-ch` requires a channel value `chan<T>`")
+				}
+				return ""
+			case "-":
+				if e.Left != nil && e.Left.Kind == ExprInt && expected != "" && isNumericType(unwrapResultOpt(expected)) {
+					tgt := unwrapResultOpt(expected)
+					if v, ok := parseCheckIntLit(e.Left.Text); ok {
+						checkIntLitRange(emit, e.Line, e.Col, v, true, tgt)
+					}
+					return tgt
+				}
 			}
 			t := eval(e.Left, expected)
 			if e.Op == "!" && t != "" && t != "bool" {
@@ -2233,6 +2352,16 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		for _, s := range stmts {
 			switch s.Kind {
 			case StmtLet:
+				mutScope[s.Name] = s.Mutable
+				if elem := fixedArrayElemType(s.Type); elem != "" {
+					if _, ok := soaStructs[elem]; ok {
+						soaVars[s.Name] = elem
+					} else {
+						delete(soaVars, s.Name)
+					}
+				} else {
+					delete(soaVars, s.Name)
+				}
 				if s.Expr == nil {
 					if s.Type != "" {
 						scope[s.Name] = s.Type
@@ -2258,6 +2387,13 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					scope[s.Name] = "any"
 				}
 			case StmtAssign:
+				if s.Target != nil && s.Target.Kind == ExprIdent {
+					if isM, exists := mutScope[s.Target.Name]; exists && !isM {
+						emit("KD3005", s.Line, s.Col,
+							fmt.Sprintf("cannot assign to immutable binding %q", s.Target.Name),
+							"declare `"+s.Target.Name+"` with `var` instead of `let`")
+					}
+				}
 				want := eval(s.Target, "")
 				got := eval(s.Expr, want)
 				if want != "" && got != "" && !compat(want, got, s.Expr) {
@@ -2309,6 +2445,16 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					emit("KD2004", s.Line, s.Col, "while condition requires bool, got "+got, "")
 				}
 				checkStmts(s.Body)
+			case StmtGuard:
+				if got := eval(s.Expr, "bool"); got != "" && got != "bool" {
+					emit("KD2004", s.Line, s.Col, "guard condition requires bool, got "+got, "")
+				}
+				checkStmts(s.Body)
+				if !checkStmtsDiverges(s.Body) {
+					emit("KD2004", s.Line, s.Col, "`guard` else block must diverge on every path",
+						"end the `guard ... else` block with `return`, `break`, `continue`, or `fail`")
+				}
+			case StmtBreak, StmtContinue:
 			case StmtFor:
 				itTy := ""
 				if s.Target == nil {
@@ -2325,6 +2471,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					case iterTy == "str":
 						itTy = "u8"
 					default:
+						if iterTy != "" && iterTy != "any" {
+							emit("KD2004", s.Line, s.Col, fmt.Sprintf("cannot iterate over non-iterable type %s", iterTy), "")
+						}
 						itTy = "any"
 					}
 				} else if s.Expr != nil && s.Expr.Kind == ExprInt {
@@ -2339,6 +2488,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					if itTy == "" {
 						itTy = endTy
 					}
+				}
+				if s.IsPar {
+					checkParForRacesHIR(s, scope, emit)
 				}
 				prevIdx, hadIdx := scope[s.IndexName]
 				if s.IndexName != "" {

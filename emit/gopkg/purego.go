@@ -1039,7 +1039,18 @@ func resolveGoFieldAccess(base ir.Expr, field string, sc *goFuncScope) (string, 
 	}
 	goFld := ExportGoName(field)
 	var fTy ir.Type
-	if innerTy.Kind == ir.TypeVec4f {
+	if innerTy.Kind == ir.TypeOptional {
+		switch field {
+		case "has_val":
+			goFld = "Valid"
+			fTy = ir.TyBool
+		case "val":
+			goFld = "Val"
+			if innerTy.Elem != nil {
+				fTy = *innerTy.Elem
+			}
+		}
+	} else if innerTy.Kind == ir.TypeVec4f {
 		goFld = strings.ToUpper(field)
 		fTy = ir.TyF32
 	} else if innerTy.Kind == ir.TypeVec4i {
@@ -1072,6 +1083,10 @@ func renderGoByteSlice(addr ir.Expr, off uint32, sc *goFuncScope) string {
 }
 
 func renderGoMemStore(kind ir.TypeKind, addr ir.Expr, off uint32, val ir.Expr, sc *goFuncScope) string {
+	at := addr.Type()
+	if off == 0 && (at.Kind == ir.TypePtr || at.Kind == ir.TypeRef) && at.Elem != nil && (at.Elem.IsNumeric() || at.Elem.Kind == ir.TypeBool) {
+		return fmt.Sprintf("*(%s) = %s", renderGoExpr(addr, sc), coerceGoExpr(val, *at.Elem, sc))
+	}
 	return renderGoMemStoreSlice(kind, renderGoByteSlice(addr, off, sc), renderGoExpr(val, sc))
 }
 
@@ -1383,6 +1398,10 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 		return renderGoExpr(ex.Val, sc)
 
 	case *ir.MemLoad:
+		at := ex.Addr.Type()
+		if ex.Offset == 0 && (at.Kind == ir.TypePtr || at.Kind == ir.TypeRef) && at.Elem != nil && (at.Elem.IsNumeric() || at.Elem.Kind == ir.TypeBool) {
+			return fmt.Sprintf("(*(%s))", renderGoExpr(ex.Addr, sc))
+		}
 		sl := renderGoByteSlice(ex.Addr, ex.Offset, sc)
 		return renderGoMemLoad(ex.Kind, ex.Ty, sl, sc)
 
@@ -1562,6 +1581,19 @@ func renderGoCall(ex *ir.Call, sc *goFuncScope) string {
 			optExpr := renderGoExpr(ex.Args[0], sc)
 			fbExpr := coerceGoExpr(ex.Args[1], elemTy, sc)
 			return fmt.Sprintf("func() %s { if _o := %s; _o.Valid { return _o.Val }; return %s }()", elemGo, optExpr, fbExpr)
+		}
+	case "some":
+		if len(ex.Args) == 1 && ex.Ty.Kind == ir.TypeOptional && ex.Ty.Elem != nil {
+			optGo := goTypeString(ex.Ty, sc.ctx)
+			return fmt.Sprintf("%s{Val: %s, Valid: true}", optGo, coerceGoExpr(ex.Args[0], *ex.Ty.Elem, sc))
+		}
+	case "str::as_bytes":
+		if len(ex.Args) == 1 {
+			return fmt.Sprintf("[]byte(%s)", renderGoExpr(ex.Args[0], sc))
+		}
+	case "str::from_bytes":
+		if len(ex.Args) == 1 {
+			return fmt.Sprintf("string(%s)", renderGoExpr(ex.Args[0], sc))
 		}
 	case "str::eq":
 		if len(ex.Args) == 2 {

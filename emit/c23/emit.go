@@ -2364,8 +2364,8 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		if len(x.Val) == 0 {
 			return "((kd_slice_u8){ .ptr = NULL, .len = 0u })", nil
 		}
-		return fmt.Sprintf("((kd_slice_u8){ .ptr = (const uint8_t[])%s, .len = %du })",
-			formatByteInitList(x.Val), len(x.Val)), nil
+		return fmt.Sprintf("((kd_slice_u8){ .ptr = (const uint8_t *)%s, .len = %du })",
+			escapeCString(string(x.Val)), len(x.Val)), nil
 
 	case *ir.ConstNull:
 		return e.zeroValue(x.Type()), nil

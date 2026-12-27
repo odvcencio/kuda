@@ -85,7 +85,7 @@ func LoadRoutesDir(dir string) (*RouteTree, error) {
 		}
 		if d.IsDir() {
 			base := d.Name()
-			if base != "." && (strings.HasPrefix(base, ".") || base == "node_modules") {
+			if base != "." && (strings.HasPrefix(base, ".") || base == "node_modules" || base == "components") {
 				return filepath.SkipDir
 			}
 			return nil
@@ -110,7 +110,10 @@ func LoadRoutesDir(dir string) (*RouteTree, error) {
 			return nil, err
 		}
 		relSlash := filepath.ToSlash(rel)
-		prog, diags, err := Compile(relSlash, src)
+		prog, diags, err := CompileWithOptions(relSlash, src, CompileOptions{
+			BaseDir: filepath.Dir(fullPath),
+			RootDir: dir,
+		})
 		if err != nil || HasErrors(diags) {
 			return nil, fmt.Errorf("kdm routes: compile %s: %s", relSlash, RenderDiagnostics(diags))
 		}

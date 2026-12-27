@@ -32,61 +32,65 @@ type extractedKernel struct {
 }
 
 func canLowerStmtListToC23(stmts []ir.Stmt, ctx *emitContext) bool {
+	return canLowerStmtListToC23Visited(stmts, ctx, make(map[string]bool))
+}
+
+func canLowerStmtListToC23Visited(stmts []ir.Stmt, ctx *emitContext, visiting map[string]bool) bool {
 	for _, st := range stmts {
 		switch s := st.(type) {
 		case *ir.LocalSet:
-			if !canLowerExprToC23(s.Val, ctx) || s.Val.Type().Kind == ir.TypeVec4i || s.Val.Type().Kind == ir.TypeOptional {
+			if !canLowerExprToC23Visited(s.Val, ctx, visiting) || s.Val.Type().Kind == ir.TypeVec4i || s.Val.Type().Kind == ir.TypeOptional {
 				return false
 			}
 		case *ir.FieldSet:
-			if !canLowerExprToC23(s.Base, ctx) || !canLowerExprToC23(s.Val, ctx) {
+			if !canLowerExprToC23Visited(s.Base, ctx, visiting) || !canLowerExprToC23Visited(s.Val, ctx, visiting) {
 				return false
 			}
 		case *ir.IndexSet:
-			if !canLowerExprToC23(s.Base, ctx) || !canLowerExprToC23(s.Index, ctx) || !canLowerExprToC23(s.Val, ctx) {
+			if !canLowerExprToC23Visited(s.Base, ctx, visiting) || !canLowerExprToC23Visited(s.Index, ctx, visiting) || !canLowerExprToC23Visited(s.Val, ctx, visiting) {
 				return false
 			}
 		case *ir.MemStore:
-			if !canLowerExprToC23(s.Addr, ctx) || !canLowerExprToC23(s.Val, ctx) {
+			if !canLowerExprToC23Visited(s.Addr, ctx, visiting) || !canLowerExprToC23Visited(s.Val, ctx, visiting) {
 				return false
 			}
 		case *ir.MemCopy:
-			if !canLowerExprToC23(s.Dst, ctx) || !canLowerExprToC23(s.Src, ctx) || !canLowerExprToC23(s.Len, ctx) {
+			if !canLowerExprToC23Visited(s.Dst, ctx, visiting) || !canLowerExprToC23Visited(s.Src, ctx, visiting) || !canLowerExprToC23Visited(s.Len, ctx, visiting) {
 				return false
 			}
 		case *ir.MemZero:
-			if !canLowerExprToC23(s.Dst, ctx) || !canLowerExprToC23(s.Len, ctx) {
+			if !canLowerExprToC23Visited(s.Dst, ctx, visiting) || !canLowerExprToC23Visited(s.Len, ctx, visiting) {
 				return false
 			}
 		case *ir.If:
-			if !canLowerExprToC23(s.Cond, ctx) || !canLowerStmtListToC23(s.Then, ctx) || !canLowerStmtListToC23(s.Else, ctx) {
+			if !canLowerExprToC23Visited(s.Cond, ctx, visiting) || !canLowerStmtListToC23Visited(s.Then, ctx, visiting) || !canLowerStmtListToC23Visited(s.Else, ctx, visiting) {
 				return false
 			}
 		case *ir.While:
-			if !canLowerExprToC23(s.Cond, ctx) || !canLowerStmtListToC23(s.Body, ctx) {
+			if !canLowerExprToC23Visited(s.Cond, ctx, visiting) || !canLowerStmtListToC23Visited(s.Body, ctx, visiting) {
 				return false
 			}
 		case *ir.ForRange:
 			// Parallel loops need the Go scheduler, even on amd64.
-			if s.Parallel || !canLowerExprToC23(s.Start, ctx) || !canLowerExprToC23(s.End, ctx) || !canLowerStmtListToC23(s.Body, ctx) {
+			if s.Parallel || !canLowerExprToC23Visited(s.Start, ctx, visiting) || !canLowerExprToC23Visited(s.End, ctx, visiting) || !canLowerStmtListToC23Visited(s.Body, ctx, visiting) {
 				return false
 			}
 		case *ir.Switch:
-			if !canLowerExprToC23(s.Scrutinee, ctx) || !canLowerStmtListToC23(s.Default, ctx) {
+			if !canLowerExprToC23Visited(s.Scrutinee, ctx, visiting) || !canLowerStmtListToC23Visited(s.Default, ctx, visiting) {
 				return false
 			}
 			for _, c := range s.Cases {
-				if !canLowerStmtListToC23(c.Body, ctx) {
+				if !canLowerStmtListToC23Visited(c.Body, ctx, visiting) {
 					return false
 				}
 			}
 		case *ir.Break, *ir.Continue:
 		case *ir.Return:
-			if s.Val != nil && !canLowerExprToC23(s.Val, ctx) {
+			if s.Val != nil && !canLowerExprToC23Visited(s.Val, ctx, visiting) {
 				return false
 			}
 		case *ir.Eval:
-			if !canLowerExprToC23(s.Expr, ctx) {
+			if !canLowerExprToC23Visited(s.Expr, ctx, visiting) {
 				return false
 			}
 		default:
@@ -97,6 +101,10 @@ func canLowerStmtListToC23(stmts []ir.Stmt, ctx *emitContext) bool {
 }
 
 func canLowerExprToC23(e ir.Expr, ctx *emitContext) bool {
+	return canLowerExprToC23Visited(e, ctx, make(map[string]bool))
+}
+
+func canLowerExprToC23Visited(e ir.Expr, ctx *emitContext, visiting map[string]bool) bool {
 	if e == nil {
 		return true
 	}
@@ -104,25 +112,25 @@ func canLowerExprToC23(e ir.Expr, ctx *emitContext) bool {
 	case *ir.ConstInt, *ir.ConstFloat, *ir.ConstBool, *ir.LocalGet:
 		return true
 	case *ir.Unary:
-		return canLowerExprToC23(ex.Operand, ctx)
+		return canLowerExprToC23Visited(ex.Operand, ctx, visiting)
 	case *ir.Binary:
 		if ex.Ty.Kind == ir.TypeVec4f || ex.Ty.Kind == ir.TypeVec4i || ex.Left.Type().Kind == ir.TypeVec4f || ex.Left.Type().Kind == ir.TypeVec4i {
 			return false
 		}
-		return canLowerExprToC23(ex.Left, ctx) && canLowerExprToC23(ex.Right, ctx)
+		return canLowerExprToC23Visited(ex.Left, ctx, visiting) && canLowerExprToC23Visited(ex.Right, ctx, visiting)
 	case *ir.Cast:
-		return canLowerExprToC23(ex.Src, ctx)
+		return canLowerExprToC23Visited(ex.Src, ctx, visiting)
 	case *ir.FieldGet:
 		if ex.Base.Type().Kind == ir.TypeVec4i || ex.Base.Type().Kind == ir.TypeOptional {
 			return false
 		}
-		return canLowerExprToC23(ex.Base, ctx)
+		return canLowerExprToC23Visited(ex.Base, ctx, visiting)
 	case *ir.IndexGet:
-		return canLowerExprToC23(ex.Base, ctx) && canLowerExprToC23(ex.Index, ctx)
+		return canLowerExprToC23Visited(ex.Base, ctx, visiting) && canLowerExprToC23Visited(ex.Index, ctx, visiting)
 	case *ir.StructLit:
 		if ex.Ty.Kind == ir.TypeVec4f {
 			for _, f := range ex.Fields {
-				if !canLowerExprToC23(f.Val, ctx) {
+				if !canLowerExprToC23Visited(f.Val, ctx, visiting) {
 					return false
 				}
 			}
@@ -133,7 +141,7 @@ func canLowerExprToC23(e ir.Expr, ctx *emitContext) bool {
 			return false
 		}
 		for _, f := range ex.Fields {
-			if !canLowerExprToC23(f.Val, ctx) {
+			if !canLowerExprToC23Visited(f.Val, ctx, visiting) {
 				return false
 			}
 		}
@@ -144,17 +152,17 @@ func canLowerExprToC23(e ir.Expr, ctx *emitContext) bool {
 		}
 		return false
 	case *ir.TagOf:
-		return canLowerExprToC23(ex.Val, ctx)
+		return canLowerExprToC23Visited(ex.Val, ctx, visiting)
 	case *ir.MemLoad:
-		return canLowerExprToC23(ex.Addr, ctx)
+		return canLowerExprToC23Visited(ex.Addr, ctx, visiting)
 	case *ir.MemEq:
-		return canLowerExprToC23(ex.A, ctx) && canLowerExprToC23(ex.B, ctx) && canLowerExprToC23(ex.Len, ctx)
+		return canLowerExprToC23Visited(ex.A, ctx, visiting) && canLowerExprToC23Visited(ex.B, ctx, visiting) && canLowerExprToC23Visited(ex.Len, ctx, visiting)
 	case *ir.SliceLen:
-		return canLowerExprToC23(ex.Slice, ctx)
+		return canLowerExprToC23Visited(ex.Slice, ctx, visiting)
 	case *ir.SlicePtr:
-		return canLowerExprToC23(ex.Slice, ctx)
+		return canLowerExprToC23Visited(ex.Slice, ctx, visiting)
 	case *ir.SliceSub:
-		return canLowerExprToC23(ex.Slice, ctx) && canLowerExprToC23(ex.Start, ctx) && canLowerExprToC23(ex.End, ctx)
+		return canLowerExprToC23Visited(ex.Slice, ctx, visiting) && canLowerExprToC23Visited(ex.Start, ctx, visiting) && canLowerExprToC23Visited(ex.End, ctx, visiting)
 	case *ir.SimdOp:
 		switch ex.Op {
 		case "dot", "dot_f32", "dot32_tree_f32", "abs_f32", "sqrt_f32", "min_f32", "max_f32", "splat":
@@ -165,19 +173,19 @@ func canLowerExprToC23(e ir.Expr, ctx *emitContext) bool {
 			return false
 		}
 		for _, a := range ex.Args {
-			if a.Type().Kind == ir.TypeVec4i || !canLowerExprToC23(a, ctx) {
+			if a.Type().Kind == ir.TypeVec4i || !canLowerExprToC23Visited(a, ctx, visiting) {
 				return false
 			}
 		}
 		return true
 	case *ir.MathUnary:
-		return canLowerExprToC23(ex.Arg, ctx)
+		return canLowerExprToC23Visited(ex.Arg, ctx, visiting)
 	case *ir.MathBinary:
-		return canLowerExprToC23(ex.A, ctx) && canLowerExprToC23(ex.B, ctx)
+		return canLowerExprToC23Visited(ex.A, ctx, visiting) && canLowerExprToC23Visited(ex.B, ctx, visiting)
 	case *ir.Call:
 		if isBuiltinC23Intrinsic(ex.FuncName) {
 			for _, a := range ex.Args {
-				if !canLowerExprToC23(a, ctx) {
+				if !canLowerExprToC23Visited(a, ctx, visiting) {
 					return false
 				}
 			}
@@ -190,12 +198,18 @@ func canLowerExprToC23(e ir.Expr, ctx *emitContext) bool {
 		if callee == nil || !callee.IsPure() {
 			return false
 		}
+		if visiting[callee.Name] {
+			return false
+		}
 		for _, a := range ex.Args {
-			if !canLowerExprToC23(a, ctx) {
+			if !canLowerExprToC23Visited(a, ctx, visiting) {
 				return false
 			}
 		}
-		return canLowerStmtListToC23(callee.Body, ctx)
+		visiting[callee.Name] = true
+		ok := canLowerStmtListToC23Visited(callee.Body, ctx, visiting)
+		delete(visiting, callee.Name)
+		return ok
 	default:
 		return false
 	}

@@ -1738,7 +1738,7 @@ func escapeCString(s string) string {
 			b.WriteString(`\t`)
 		default:
 			if c < 0x20 || c >= 0x7f {
-				fmt.Fprintf(&b, `\x%02x`, c)
+				fmt.Fprintf(&b, `\%03o`, c)
 			} else {
 				b.WriteByte(c)
 			}

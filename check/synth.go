@@ -105,7 +105,7 @@ func GenerateSyntheticWorkspace(numFiles int) *SyntheticProject {
 			fmt.Fprintf(&b, "    let frame: %s = %s.{ seq: seed, weight: delta + %d, flags: 1 }\n", structName, structName, fnIdx+1)
 			fmt.Fprintf(&b, "    var acc: i32 = frame.seq + frame.weight\n")
 
-			if fnIdx > 0 && (fnIdx%3 == 0) {
+			if fnIdx > 0 && (fnIdx%3 == 0) && !callDep2 {
 				fmt.Fprintf(&b, "    let step: i32 = compute_%02d_fn0(acc, %d)\n", subIdx, fnIdx)
 				fmt.Fprintf(&b, "    acc = acc + step\n")
 			} else if callDep1 && dep1*filesPerPkg+subIdx < fIdx {

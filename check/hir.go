@@ -108,6 +108,9 @@ const (
 	StmtBind
 	StmtWhile
 	StmtFor
+	StmtGuard
+	StmtBreak
+	StmtContinue
 	StmtAlt
 	StmtPar
 	StmtExpr
@@ -116,6 +119,7 @@ const (
 type StmtHIR struct {
 	Kind                      StmtKind
 	Mutable                   bool
+	IsPar                     bool
 	Name, IndexName, Type, Op string
 	Expr, Target              *ExprHIR
 	Body, Else                []*StmtHIR
@@ -126,9 +130,12 @@ type StmtHIR struct {
 type CallRef struct{ Scope, Name string }
 
 type ImportSpec struct {
-	RawPath string
-	Pkg     string
-	Alias   string
+	RawPath       string
+	Pkg           string
+	Alias         string
+	ExplicitAlias bool
+	Items         []string
+	Line, Col     int
 }
 
 type DeclHIR struct {
@@ -509,10 +516,18 @@ func LowerFile(file string, lang *gts.Language, src []byte, root *gts.Node, base
 
 func parseImportDecl(c *gts.Node, w *walk.Walker) ImportSpec {
 	var sp ImportSpec
+	sp.Line, sp.Col = w.Pos(c)
 	if p := w.Field(c, "path"); p != nil {
 		raw := strings.Trim(strings.TrimSpace(w.Text(p)), `"`)
 		sp.RawPath = raw
 		if idx := strings.Index(raw, ".{"); idx > 0 {
+			inner := strings.TrimSuffix(strings.TrimPrefix(raw[idx+1:], "{"), "}")
+			for _, item := range strings.Split(inner, ",") {
+				item = strings.TrimSpace(item)
+				if item != "" {
+					sp.Items = append(sp.Items, item)
+				}
+			}
 			raw = raw[:idx]
 		}
 		sp.Pkg = raw
@@ -523,6 +538,7 @@ func parseImportDecl(c *gts.Node, w *walk.Walker) ImportSpec {
 	}
 	if al := w.Field(c, "alias"); al != nil {
 		sp.Alias = strings.TrimSpace(w.Text(al))
+		sp.ExplicitAlias = true
 	}
 	return sp
 }
@@ -532,8 +548,13 @@ func importsEqual(a, b []ImportSpec) bool {
 		return false
 	}
 	for i := range a {
-		if a[i] != b[i] {
+		if a[i].RawPath != b[i].RawPath || a[i].Pkg != b[i].Pkg || a[i].Alias != b[i].Alias || a[i].ExplicitAlias != b[i].ExplicitAlias || len(a[i].Items) != len(b[i].Items) {
 			return false
+		}
+		for j := range a[i].Items {
+			if a[i].Items[j] != b[i].Items[j] {
+				return false
+			}
 		}
 	}
 	return true
@@ -1007,18 +1028,15 @@ func lowerStmt(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 		}
 		s.Body, _ = lowerBlock(w.Field(n, "body"), w, types, calls, uses)
 	case "par_for_stmt":
-		return lowerStmt(w.Field(n, "loop"), w, types, calls, uses)
-	case "guard_stmt":
-		s.Kind = StmtExpr
-		alt, _ := lowerBlock(w.Field(n, "alternative"), w, types, calls, uses)
-		s.Expr = &ExprHIR{
-			Kind:   ExprIf,
-			Left:   lowerExpr(w.Field(n, "condition"), w, types, calls, uses),
-			Else:   alt,
-			StartB: n.StartByte(),
-			Line:   line,
-			Col:    col,
+		lp := lowerStmt(w.Field(n, "loop"), w, types, calls, uses)
+		if lp != nil {
+			lp.IsPar = true
 		}
+		return lp
+	case "guard_stmt":
+		s.Kind = StmtGuard
+		s.Expr = lowerExpr(w.Field(n, "condition"), w, types, calls, uses)
+		s.Body, _ = lowerBlock(w.Field(n, "alternative"), w, types, calls, uses)
 	case "alt_stmt":
 		s.Kind = StmtAlt
 		for i := 0; i < n.NamedChildCount(); i++ {
@@ -1060,8 +1078,10 @@ func lowerStmt(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 		s.Kind, s.Expr = StmtExpr, lowerExpr(w.Field(n, "expr"), w, types, calls, uses)
 	case "if_expr", "match_expr":
 		s.Kind, s.Expr = StmtExpr, lowerExpr(n, w, types, calls, uses)
-	case "break_stmt", "continue_stmt":
-		s.Kind, s.Op = StmtExpr, w.Type(n)
+	case "break_stmt":
+		s.Kind, s.Op = StmtBreak, "break_stmt"
+	case "continue_stmt":
+		s.Kind, s.Op = StmtContinue, "continue_stmt"
 	default:
 		return nil
 	}
@@ -1164,6 +1184,36 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 			p := strings.Trim(e.Args[0].Text, `"`)
 			if strings.HasPrefix(p, "/") {
 				*uses = append(*uses, ir.UsesRow{Path: p, Mode: ir.CapRO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+			}
+		} else if callScope != "" {
+			switch callScope {
+			case "fs", "sys.fs":
+				switch e.Name {
+				case "read_file", "mmap_ro":
+					*uses = append(*uses, ir.UsesRow{Path: "/fs", Mode: ir.CapRO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+				case "write_file":
+					*uses = append(*uses, ir.UsesRow{Path: "/fs", Mode: ir.CapWO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+				case "exists":
+					*uses = append(*uses, ir.UsesRow{Path: "/fs", Mode: ir.CapStat, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+				}
+			case "os", "sys.os":
+				if e.Name == "env" {
+					*uses = append(*uses, ir.UsesRow{Path: "/env", Mode: ir.CapRO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+				}
+			case "clock", "sys.clock":
+				*uses = append(*uses, ir.UsesRow{Path: "/clock", Mode: ir.CapRO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+			case "rand", "sys.rand":
+				*uses = append(*uses, ir.UsesRow{Path: "/rand", Mode: ir.CapRO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+			case "io", "sys.io":
+				if e.Name == "read_stdin" {
+					*uses = append(*uses, ir.UsesRow{Path: "/io/stdin", Mode: ir.CapRO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+				}
+			case "gpu", "sys.gpu":
+				*uses = append(*uses, ir.UsesRow{Path: "/gpu", Mode: ir.CapRW, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+			case "dom", "sys.dom":
+				*uses = append(*uses, ir.UsesRow{Path: "/dom", Mode: ir.CapRW, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
+			case "net", "sys.net":
+				*uses = append(*uses, ir.UsesRow{Path: "/net", Mode: ir.CapRW, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
 			}
 		}
 	case "field_expr":

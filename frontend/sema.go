@@ -1643,6 +1643,10 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		}
 		if id, ok := s.Target.(*IdentExpr); ok {
 			if b := ctx.scope.lookup(id.Name); b != nil {
+				if !b.mutable {
+					c.errf(s.Pos, "KD3005", "declare `"+b.name+"` with `var` instead of `let` to allow reassignment",
+						"cannot assign to immutable binding %q", b.name)
+				}
 				if valDepth > b.declDepth {
 					c.errf(s.Pos, "KD3002", "cannot store a view from inner arena "+ctx.arenaNameMap[valDepth]+" into outer binding "+b.name,
 						"arena escape: value from arena %q (depth %d) assigned to outer variable %q (depth %d)",
@@ -1844,6 +1848,14 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		sc.order = append(sc.order, b)
 		if s.IsPar {
 			c.checkParForRaces(s, ctx)
+		}
+		if !s.IsRange {
+			it := c.cf.ExprTypes[s.Iter]
+			if it.Kind != ir.TypeInvalid && it.Kind != ir.TypeAny &&
+				it.Kind != ir.TypeSlice && it.Kind != ir.TypeArray && it.Kind != ir.TypeStr {
+				c.errf(s.Pos, "KD2004", "iterate over a slice `[]T`, array `[N]T`, `str`, or range `0..n`",
+					"cannot iterate over non-iterable type %s", it)
+			}
 		}
 		prev := ctx.scope
 		ctx.scope = sc
@@ -2306,8 +2318,11 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 					c.errf(ex.Pos, "KD2030", "", "struct %s has no field %q", sd.Name, ex.Field)
 					ty = ir.TyInvalid
 				}
-			} else {
+			} else if c.isHostInteropFile() {
 				ty = ir.TyAny
+			} else {
+				c.errf(ex.Pos, "KD2005", "declare or import struct "+baseTy.Name, "unknown struct type %q", baseTy.Name)
+				ty = ir.TyInvalid
 			}
 		case baseTy.Kind == ir.TypeSlice || baseTy.Kind == ir.TypeArray || baseTy.Kind == ir.TypeStr:
 			switch ex.Field {
@@ -2316,29 +2331,66 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 			case "ptr":
 				ty = ir.PtrOf(ir.TyU8, baseTy.Mutable)
 			default:
-				ty = ir.TyAny
+				c.errf(ex.Pos, "KD2030", "only `.len` and `.ptr` are valid fields on "+baseTy.String(),
+					"type %s has no field %q", baseTy, ex.Field)
+				ty = ir.TyInvalid
 			}
 		case baseTy.Kind == ir.TypeVec4f:
 			// Support swizzles like .x, .y, .z, .w, .xxxx
 			if len(ex.Field) == 1 && strings.ContainsAny(ex.Field, "xyzwrgba") {
 				ty = ir.TyF32
-			} else if len(ex.Field) == 4 {
+			} else if len(ex.Field) == 4 && allCharsIn(ex.Field, "xyzwrgba") {
 				ty = ir.TyVec4f
 			} else {
-				ty = ir.TyAny
+				c.errf(ex.Pos, "KD2030", "", "type vec4f has no field %q", ex.Field)
+				ty = ir.TyInvalid
 			}
 		case baseTy.Kind == ir.TypeVec4i:
 			if len(ex.Field) == 1 && strings.ContainsAny(ex.Field, "xyzwrgba") {
 				ty = ir.TyI32
-			} else if len(ex.Field) == 4 {
+			} else if len(ex.Field) == 4 && allCharsIn(ex.Field, "xyzwrgba") {
 				ty = ir.TyVec4i
 			} else {
-				ty = ir.TyAny
+				c.errf(ex.Pos, "KD2030", "", "type vec4i has no field %q", ex.Field)
+				ty = ir.TyInvalid
 			}
 		case baseTy.Kind == ir.TypeMat4f && ex.Field == "col":
 			ty = ir.ArrayOf(ir.TyVec4f, 4)
-		default:
+		case baseTy.Kind == ir.TypeResult:
+			switch ex.Field {
+			case "err":
+				ty = ir.TyI32
+			case "val":
+				if baseTy.Elem != nil {
+					ty = *baseTy.Elem
+				} else {
+					ty = ir.TyVoid
+				}
+			default:
+				c.errf(ex.Pos, "KD2030", "only `.err` and `.val` are valid fields on "+baseTy.String(),
+					"type %s has no field %q", baseTy, ex.Field)
+				ty = ir.TyInvalid
+			}
+		case baseTy.Kind == ir.TypeOptional:
+			switch ex.Field {
+			case "has_val":
+				ty = ir.TyBool
+			case "val":
+				if baseTy.Elem != nil {
+					ty = *baseTy.Elem
+				} else {
+					ty = ir.TyVoid
+				}
+			default:
+				c.errf(ex.Pos, "KD2030", "only `.has_val` and `.val` are valid fields on "+baseTy.String(),
+					"type %s has no field %q", baseTy, ex.Field)
+				ty = ir.TyInvalid
+			}
+		case baseTy.Kind == ir.TypeInvalid || baseTy.Kind == ir.TypeAny:
 			ty = ir.TyAny
+		default:
+			c.errf(ex.Pos, "KD2030", "", "type %s has no field %q", baseTy, ex.Field)
+			ty = ir.TyInvalid
 		}
 
 	case *IndexExpr:
@@ -2349,8 +2401,18 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 			ty = *baseTy.Elem
 		} else if baseTy.Kind == ir.TypeStr {
 			ty = ir.TyU8
-		} else {
+		} else if baseTy.Kind == ir.TypeVec4f {
+			ty = ir.TyF32
+		} else if baseTy.Kind == ir.TypeVec4i {
+			ty = ir.TyI32
+		} else if baseTy.Kind == ir.TypeVec16u8 {
+			ty = ir.TyU8
+		} else if baseTy.Kind == ir.TypeInvalid || baseTy.Kind == ir.TypeAny {
 			ty = ir.TyAny
+		} else {
+			c.errf(ex.Pos, "KD2004", "index only slices `[]T`, arrays `[N]T`, pointers `*T`, `str`, or SIMD vectors",
+				"cannot index value of type %s", baseTy)
+			ty = ir.TyInvalid
 		}
 
 	case *SliceExpr:
@@ -2392,8 +2454,12 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 		chTy := c.checkExpr(ex.Channel, ctx, ir.TyInvalid)
 		if chTy.Kind == ir.TypeChan && chTy.Elem != nil {
 			ty = *chTy.Elem
-		} else {
+		} else if chTy.Kind == ir.TypeInvalid || chTy.Kind == ir.TypeAny {
 			ty = ir.TyAny
+		} else {
+			c.errf(ex.Pos, "KD2004", "receive `<-ch` requires a channel value `chan<T>`",
+				"cannot receive from non-channel type %s", chTy)
+			ty = ir.TyInvalid
 		}
 
 	case *ChanExpr:
@@ -2433,11 +2499,17 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 				}
 			}
 			ty = ir.StructType(sd.Name)
-		} else {
+		} else if c.isHostInteropFile() {
 			for _, fi := range ex.Fields {
 				c.checkExpr(fi.Value, ctx, ir.TyInvalid)
 			}
 			ty = ir.StructType(ex.TypeName)
+		} else {
+			for _, fi := range ex.Fields {
+				c.checkExpr(fi.Value, ctx, ir.TyInvalid)
+			}
+			c.errf(ex.Pos, "KD2005", "declare or import struct "+ex.TypeName, "unknown struct %q", ex.TypeName)
+			ty = ir.TyInvalid
 		}
 
 	case *ArrayLitExpr:
@@ -2664,6 +2736,10 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 		case "as_bytes":
 			return ir.TySliceU8, recvDepth
 		}
+		if recvTy.Kind != ir.TypeInvalid && recvTy.Kind != ir.TypeAny && !c.isHostInteropFile() {
+			c.errf(ex.Pos, "KD2030", "", "type %s has no method %q", recvTy, fe.Field)
+			return ir.TyInvalid, 0
+		}
 		return ir.TyAny, recvDepth
 	}
 
@@ -2785,13 +2861,22 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 				c.consumeIfLinearMove(ctx, a)
 			}
 		}
+		if !c.isKnownFreeBuiltin(id.Name) && len(c.cf.File.Imports) == 0 && !c.isHostInteropFile() {
+			c.errf(ex.Pos, "KD2002", "declare `func "+id.Name+"(...)` or import the package defining it",
+				"undefined function %q", id.Name)
+			return ir.TyInvalid, 0
+		}
 		return ir.TyAny, 0
 	}
 
 	// Indirect / expression callee
-	c.checkExpr(ex.Callee, ctx, ir.TyInvalid)
+	calleeTy, _ := c.checkExprWithDepth(ex.Callee, ctx, ir.TyInvalid)
 	for _, a := range ex.Args {
 		c.checkExpr(a, ctx, ir.TyInvalid)
+	}
+	if calleeTy.Kind != ir.TypeInvalid && calleeTy.Kind != ir.TypeAny && !c.isHostInteropFile() {
+		c.errf(ex.Pos, "KD2004", "", "cannot call non-function value of type %s", calleeTy)
+		return ir.TyInvalid, 0
 	}
 	return ir.TyAny, 0
 }
@@ -3933,6 +4018,55 @@ func (c *checker) checkMoneyMulBps(ex *CallExpr, ctx *fnCheckCtx, name string) i
 		c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
 	}
 	return ir.TyMoney
+}
+
+func allCharsIn(s, chars string) bool {
+	for i := 0; i < len(s); i++ {
+		if strings.IndexByte(chars, s[i]) < 0 {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func (c *checker) isHostInteropFile() bool {
+	if c.cf == nil || c.cf.File == nil {
+		return false
+	}
+	for _, ex := range c.cf.File.Externs {
+		if strings.EqualFold(ex.ABI, "js") || strings.EqualFold(ex.ABI, "host") {
+			return true
+		}
+	}
+	for _, imp := range c.cf.File.Imports {
+		p := strings.ReplaceAll(strings.ToLower(imp.Path), "::", ".")
+		if p == "dom" || p == "js" || strings.HasSuffix(p, ".dom") || strings.HasSuffix(p, ".js") {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *checker) isKnownFreeBuiltin(name string) bool {
+	switch name {
+	case "clunk", "assert", "panic", "trap", "some", "none", "is_some", "is_none", "unwrap_or",
+		"len", "sizeof", "money_mul_bps", "timeout", "vec4f", "vec4i", "vec16u8", "mat4f",
+		"print", "println", "eprint", "eprintln", "mount", "bind",
+		"volatile_load", "volatile_store", "asm",
+		"exp", "log", "sin", "cos", "sqrt", "tanh", "relu", "abs", "min", "max", "floor", "ceil", "round", "fabs",
+		"ct_select", "ct_eq", "ct_select_u64", "ct_select_i64", "ct_select_u32", "ct_select_u8",
+		"is_err", "is_ok", "unwrap":
+		return true
+	}
+	if strings.HasPrefix(name, "__kd_ad_") || strings.Contains(name, "_open_") {
+		return true
+	}
+	for _, suf := range []string{"_eq", "_wire_size", "_wire_align", "_view", "_debug", "_debug_fields", "_to_json", "_json_schema", "_arbitrary", "_validate_view", "_grad", "_step"} {
+		if strings.HasSuffix(name, suf) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *checker) lookupStructByMaybeQualified(name string) (*ir.StructDef, bool) {

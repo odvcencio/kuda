@@ -30,10 +30,11 @@ type doctorCheck struct {
 }
 
 type doctorReport struct {
-	KudaVersion string        `json:"kuda_version"`
-	GOOS        string        `json:"goos"`
-	GOARCH      string        `json:"goarch"`
-	Checks      []doctorCheck `json:"checks"`
+	KudaVersion    string        `json:"kuda_version"`
+	GOOS           string        `json:"goos"`
+	GOARCH         string        `json:"goarch"`
+	DefaultRuntime string        `json:"default_runtime"`
+	Checks         []doctorCheck `json:"checks"`
 }
 
 func cmdDoctor(args []string) error {
@@ -57,7 +58,7 @@ func cmdDoctor(args []string) error {
 		return nil
 	}
 
-	fmt.Printf("kuda doctor (kuda %s, %s/%s)\n", rep.KudaVersion, rep.GOOS, rep.GOARCH)
+	fmt.Printf("kuda doctor (kuda %s, %s/%s, default_runtime=%s)\n", rep.KudaVersion, rep.GOOS, rep.GOARCH, rep.DefaultRuntime)
 	for _, c := range rep.Checks {
 		status := "OK  "
 		if !c.OK {
@@ -134,7 +135,22 @@ func collectDoctorReport(ctx context.Context) doctorReport {
 	checks = append(checks, probeOptionalBin(ctx, "hypha", "--version",
 		filepath.Join(userHomeDir(), ".local", "bin", "hypha")))
 
-	// 8. Embedded stdlib .kd modules
+	// 8. Default execution runtime & 3-way DDC readiness (ftlc, gcc, clang + scripts/bootstrap_zero_go.sh)
+	defaultRuntime := "pthread"
+	runtimeDetail := "default_runtime=pthread (--runtime=fibers opt-in)"
+	if c23.DefaultOptions().UseFibers {
+		defaultRuntime = "fibers"
+		runtimeDetail = "default_runtime=fibers (M:N work-stealing; --runtime=pthread opt-in)"
+	}
+	checks = append(checks, doctorCheck{
+		Name:    "runtime",
+		OK:      true,
+		Version: defaultRuntime,
+		Detail:  runtimeDetail,
+	})
+	checks = append(checks, probeDDCDoctor(tc))
+
+	// 9. Embedded stdlib .kd modules
 	mods := stdlib.Modules()
 	checks = append(checks, doctorCheck{
 		Name:    "stdlib",
@@ -144,10 +160,11 @@ func collectDoctorReport(ctx context.Context) doctorReport {
 	})
 
 	return doctorReport{
-		KudaVersion: kudaVersion,
-		GOOS:        runtime.GOOS,
-		GOARCH:      runtime.GOARCH,
-		Checks:      checks,
+		KudaVersion:    kudaVersion,
+		GOOS:           runtime.GOOS,
+		GOARCH:         runtime.GOARCH,
+		DefaultRuntime: defaultRuntime,
+		Checks:         checks,
 	}
 }
 
@@ -267,6 +284,65 @@ func probeCellsDoctor(ctx context.Context) doctorCheck {
 	detail := fmt.Sprintf("backend=%s max_tier=%d landlock=abi%d overlayfs=%v seccomp_insns=%d dataplane=%s",
 		caps.Backend, caps.MaxTier, caps.LandlockABI, caps.OverlayFS, len(insns), dpDetail)
 	return doctorCheck{Name: "cells", OK: caps.MaxTier >= uint8(cells.TierHardened), Detail: detail}
+}
+
+func probeDDCDoctor(tc c23.ToolchainInfo) doctorCheck {
+	var found, missing []string
+	if tc.FTLC != "" {
+		found = append(found, "ftlc")
+	} else {
+		missing = append(missing, "ftlc")
+	}
+	if tc.GCC != "" {
+		found = append(found, "gcc")
+	} else {
+		missing = append(missing, "gcc")
+	}
+	if tc.Clang != "" {
+		found = append(found, "clang")
+	} else {
+		missing = append(missing, "clang")
+	}
+	scriptPath := findBootstrapScript()
+	details := []string{
+		fmt.Sprintf("compilers=%d/3", len(found)),
+	}
+	if len(found) > 0 {
+		details = append(details, "present="+strings.Join(found, ","))
+	}
+	if len(missing) > 0 {
+		details = append(details, "missing="+strings.Join(missing, ","))
+	}
+	if scriptPath != "" {
+		details = append(details, "script=scripts/bootstrap_zero_go.sh")
+	} else {
+		details = append(details, "script=not-found-in-tree")
+	}
+	return doctorCheck{
+		Name:    "ddc",
+		OK:      len(found) == 3 && scriptPath != "",
+		Version: fmt.Sprintf("%d/3 compilers", len(found)),
+		Path:    scriptPath,
+		Detail:  strings.Join(details, " | "),
+	}
+}
+
+func findBootstrapScript() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	for {
+		cand := filepath.Join(dir, "scripts", "bootstrap_zero_go.sh")
+		if st, serr := os.Stat(cand); serr == nil && !st.IsDir() {
+			return cand
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
 }
 
 func probeVulkanDoctor() doctorCheck {

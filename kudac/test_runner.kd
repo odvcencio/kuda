@@ -1,0 +1,619 @@
+// Pure-Kuda zero-allocation test & verify discovery + runnable harness generator.
+// Discovers every `test "name" { ... }`, `verify "name"(...) { ... }`, and `func test_*()`
+// declaration over gtsv3.kd + ast.kd slabs and emits a zero-alloc Swift/Go Kuda harness
+// printing deterministic PASS/FAIL/SKIP lines and SUMMARY counts.
+// Static .bss footprint: ~54 KiB (<= 64 KiB budget). Zero heap allocs, zero syscalls, zero memfs (KD7003).
+pkg kudac
+
+const TR_MAX_TESTS: u32 = 256u32
+const TR_BUF_CAP: u32 = 49152u32
+
+const TR_KIND_TEST: u32 = 1u32
+const TR_KIND_VERIFY: u32 = 2u32
+const TR_KIND_FUNC: u32 = 3u32
+
+const TR_FLAG_HAS_PARAMS: u8 = 1u8
+const TR_FLAG_RET_BOOL: u8 = 2u8
+const TR_FLAG_RET_I32: u8 = 4u8
+
+pub struct TestSummary {
+    pub test_count: u32,
+    pub test_block_count: u32,
+    pub verify_count: u32,
+    pub func_test_count: u32,
+    pub harness_len: u32,
+    pub overflow: bool,
+    pub ok: bool,
+}
+
+// Flat SoA discovered-test slab (6,400 B) + harness output slab (49,152 B)
+var g_tr_kind: [256]u32
+var g_tr_name_st: [256]u32
+var g_tr_name_en: [256]u32
+var g_tr_off: [256]u32
+var g_tr_body_st: [256]u32
+var g_tr_body_en: [256]u32
+var g_tr_flags: [256]u8
+var g_tr_count: u32 = 0u32
+var g_tr_blocks: u32 = 0u32
+var g_tr_verifies: u32 = 0u32
+var g_tr_funcs: u32 = 0u32
+var g_tr_overflow: bool = false
+
+var g_tr_buf: [49152]u8
+var g_tr_len: u32 = 0u32
+
+pub func test_count() -> u32 {
+    return g_tr_count
+}
+
+pub func test_kind(i: u32) -> u32 {
+    if i >= g_tr_count { return 0u32; }
+    return g_tr_kind[i as usize]
+}
+
+pub func test_name_start(i: u32) -> u32 {
+    if i >= g_tr_count { return 0u32; }
+    return g_tr_name_st[i as usize]
+}
+
+pub func test_name_end(i: u32) -> u32 {
+    if i >= g_tr_count { return 0u32; }
+    return g_tr_name_en[i as usize]
+}
+
+pub func test_offset(i: u32) -> u32 {
+    if i >= g_tr_count { return 0u32; }
+    return g_tr_off[i as usize]
+}
+
+pub func test_overflow() -> bool {
+    return g_tr_overflow
+}
+
+pub func test_harness_len() -> u32 {
+    return g_tr_len
+}
+
+pub func test_harness_byte(i: u32) -> u8 {
+    if i >= g_tr_len || i >= TR_BUF_CAP { return 0u8; }
+    return g_tr_buf[i as usize]
+}
+
+func tr_reset() -> void {
+    g_tr_count = 0u32
+    g_tr_blocks = 0u32
+    g_tr_verifies = 0u32
+    g_tr_funcs = 0u32
+    g_tr_overflow = false
+    g_tr_len = 0u32
+}
+
+func tr_put(b: u8) -> void {
+    if g_tr_len < TR_BUF_CAP {
+        g_tr_buf[g_tr_len as usize] = b
+        g_tr_len = g_tr_len + 1u32
+    } else {
+        g_tr_overflow = true
+    }
+}
+
+func tr_puts(s: str) -> void {
+    var i: usize = 0usize
+    while i < s.len {
+        tr_put(s[i])
+        i = i + 1usize
+    }
+}
+
+func tr_put_u32(v: u32) -> void {
+    if v == 0u32 {
+        tr_put(48u8)
+        return
+    }
+    var digits: [10]u8
+    var n: u32 = 0u32
+    var x: u32 = v
+    while x > 0u32 && n < 10u32 {
+        digits[n as usize] = (48u8 + ((x % 10u32) as u8))
+        x = x / 10u32
+        n = n + 1u32
+    }
+    while n > 0u32 {
+        n = n - 1u32
+        tr_put(digits[n as usize])
+    }
+}
+
+func tr_put_span(src: []u8, st: u32, en: u32) -> void {
+    if en <= st || (st as usize) >= src.len {
+        return
+    }
+    var lim: u32 = en
+    if (lim as usize) > src.len {
+        lim = src.len as u32
+    }
+    var i: u32 = st
+    while i < lim {
+        tr_put(src[i as usize])
+        i = i + 1u32
+    }
+}
+
+func tr_put_escaped_name(src: []u8, st: u32, en: u32) -> void {
+    if en <= st || (st as usize) >= src.len {
+        return
+    }
+    var lim: u32 = en
+    if (lim as usize) > src.len {
+        lim = src.len as u32
+    }
+    var i: u32 = st
+    while i < lim {
+        let b: u8 = src[i as usize]
+        if b == 34u8 || b == 92u8 {
+            tr_put(92u8)
+            tr_put(b)
+        } else if b == 10u8 {
+            tr_put(92u8)
+            tr_put(110u8)
+        } else if b == 13u8 {
+            tr_put(92u8)
+            tr_put(114u8)
+        } else if b == 9u8 {
+            tr_put(92u8)
+            tr_put(116u8)
+        } else if b == 0u8 {
+            tr_put(92u8)
+            tr_put(48u8)
+        } else if b < 32u8 {
+            tr_put(63u8)
+        } else {
+            tr_put(b)
+        }
+        i = i + 1u32
+    }
+}
+
+func tr_is_ws(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+func tr_is_id_part(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+func tr_starts_with(src: []u8, st: u32, en: u32, pfx: str) -> bool {
+    if en < st || (en as usize) > src.len || ((en - st) as usize) < pfx.len {
+        return false
+    }
+    var i: usize = 0usize
+    while i < pfx.len {
+        if src[(st as usize) + i] != pfx[i] {
+            return false
+        }
+        i = i + 1usize
+    }
+    return true
+}
+
+func tr_eq(src: []u8, st: u32, en: u32, want: str) -> bool {
+    return ast_src_eq(src, st, en, want)
+}
+
+// Find matching `)` starting just after `(` (at depth 1). Returns lim if unmatched.
+func tr_match_delim(src: []u8, after_open: u32, lim: u32, open_b: u8, close_b: u8) -> u32 {
+    var p: u32 = after_open
+    var depth: u32 = 1u32
+    while p < lim && (p as usize) < src.len {
+        let b: u8 = src[p as usize]
+        if b == 47u8 && (p + 1u32) < lim && src[(p + 1u32) as usize] == 47u8 {
+            while p < lim && src[p as usize] != 10u8 { p = p + 1u32; }
+            continue
+        }
+        if b == 47u8 && (p + 1u32) < lim && src[(p + 1u32) as usize] == 42u8 {
+            p = p + 2u32
+            while (p + 1u32) < lim && !(src[p as usize] == 42u8 && src[(p + 1u32) as usize] == 47u8) {
+                p = p + 1u32
+            }
+            if (p + 1u32) < lim { p = p + 2u32; } else { p = lim; }
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            let q: u8 = b
+            p = p + 1u32
+            while p < lim {
+                let c: u8 = src[p as usize]
+                p = p + 1u32
+                if c == 92u8 && p < lim { p = p + 1u32; }
+                else if c == q { break; }
+            }
+            continue
+        }
+        if b == open_b {
+            depth = depth + 1u32
+        } else if b == close_b {
+            depth = depth - 1u32
+            if depth == 0u32 {
+                return p
+            }
+        }
+        p = p + 1u32
+    }
+    return lim
+}
+
+// Inspect a `test`/`verify` decl to find its body `{...}` interior and whether it has `(params)`.
+func tr_find_block(src: []u8, decl_st: u32, decl_en: u32, check_params: bool) -> u32 {
+    var p: u32 = decl_st
+    var has_params: bool = false
+    while p < decl_en && (p as usize) < src.len {
+        let b: u8 = src[p as usize]
+        if b == 47u8 && (p + 1u32) < decl_en && src[(p + 1u32) as usize] == 47u8 {
+            while p < decl_en && src[p as usize] != 10u8 { p = p + 1u32; }
+            continue
+        }
+        if b == 47u8 && (p + 1u32) < decl_en && src[(p + 1u32) as usize] == 42u8 {
+            p = p + 2u32
+            while (p + 1u32) < decl_en && !(src[p as usize] == 42u8 && src[(p + 1u32) as usize] == 47u8) {
+                p = p + 1u32
+            }
+            if (p + 1u32) < decl_en { p = p + 2u32; } else { p = decl_en; }
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            let q: u8 = b
+            p = p + 1u32
+            while p < decl_en {
+                let c: u8 = src[p as usize]
+                p = p + 1u32
+                if c == 92u8 && p < decl_en { p = p + 1u32; }
+                else if c == q { break; }
+            }
+            continue
+        }
+        if check_params && b == 40u8 {
+            let close_p: u32 = tr_match_delim(src, p + 1u32, decl_en, 40u8, 41u8)
+            var q: u32 = p + 1u32
+            while q < close_p && tr_is_ws(src[q as usize]) { q = q + 1u32; }
+            if q < close_p { has_params = true; }
+            if close_p < decl_en { p = close_p + 1u32; } else { p = decl_en; }
+            continue
+        }
+        if b == 123u8 {
+            if has_params {
+                g_tr_flags[g_tr_count as usize] = g_tr_flags[g_tr_count as usize] | TR_FLAG_HAS_PARAMS
+            }
+            return p + 1u32
+        }
+        p = p + 1u32
+    }
+    return decl_en
+}
+
+// Inspect a `func test_*()` signature to record params and `-> bool` or `-> i32`.
+func tr_scan_func_ret(src: []u8, decl_st: u32, decl_en: u32) -> u8 {
+    var p: u32 = decl_st
+    var pdepth: u32 = 0u32
+    var saw_arrow: bool = false
+    var saw_params: bool = false
+    var flags: u8 = 0u8
+    while p < decl_en && (p as usize) < src.len {
+        let b: u8 = src[p as usize]
+        if b == 47u8 && (p + 1u32) < decl_en && src[(p + 1u32) as usize] == 47u8 {
+            while p < decl_en && src[p as usize] != 10u8 { p = p + 1u32; }
+            continue
+        }
+        if b == 47u8 && (p + 1u32) < decl_en && src[(p + 1u32) as usize] == 42u8 {
+            p = p + 2u32
+            while (p + 1u32) < decl_en && !(src[p as usize] == 42u8 && src[(p + 1u32) as usize] == 47u8) {
+                p = p + 1u32
+            }
+            if (p + 1u32) < decl_en { p = p + 2u32; } else { p = decl_en; }
+            continue
+        }
+        if b == 40u8 && pdepth == 0u32 && !saw_params {
+            saw_params = true
+            let close_p: u32 = tr_match_delim(src, p + 1u32, decl_en, 40u8, 41u8)
+            var q: u32 = p + 1u32
+            while q < close_p && tr_is_ws(src[q as usize]) { q = q + 1u32; }
+            if q < close_p { flags = flags | TR_FLAG_HAS_PARAMS; }
+            if close_p < decl_en { p = close_p + 1u32; } else { p = decl_en; }
+            continue
+        }
+        if b == 40u8 || b == 91u8 { pdepth = pdepth + 1u32; }
+        else if (b == 41u8 || b == 93u8) && pdepth > 0u32 { pdepth = pdepth - 1u32; }
+        else if pdepth == 0u32 && b == 123u8 { break; }
+        else if pdepth == 0u32 && !saw_arrow && b == 45u8 && (p + 1u32) < decl_en && src[(p + 1u32) as usize] == 62u8 {
+            saw_arrow = true
+            p = p + 2u32
+            while p < decl_en && tr_is_ws(src[p as usize]) { p = p + 1u32; }
+            let rst: u32 = p
+            while p < decl_en && tr_is_id_part(src[p as usize]) { p = p + 1u32; }
+            if tr_eq(src, rst, p, "bool") { return flags | TR_FLAG_RET_BOOL; }
+            if tr_eq(src, rst, p, "i32") { return flags | TR_FLAG_RET_I32; }
+            return flags
+        }
+        p = p + 1u32
+    }
+    return flags
+}
+
+func tr_make_summary(ast_ok: bool) -> TestSummary {
+    return TestSummary.{
+        test_count: g_tr_count,
+        test_block_count: g_tr_blocks,
+        verify_count: g_tr_verifies,
+        func_test_count: g_tr_funcs,
+        harness_len: g_tr_len,
+        overflow: g_tr_overflow,
+        ok: ast_ok && !g_tr_overflow,
+    }
+}
+
+pub func test_discover(blob: []u8, root: u32, src: []u8) -> TestSummary {
+    tr_reset()
+    let ar: AstSummary = ast_build(blob, root, src)
+    if !ar.ok {
+        return tr_make_summary(false)
+    }
+    var di: u32 = 0u32
+    while di < g_ast_decl_count {
+        let idx: usize = di as usize
+        let kind: u32 = ast_kind[idx]
+        let nst: u32 = ast_name_start[idx]
+        let nen: u32 = ast_name_end[idx]
+        let dst: u32 = ast_start[idx]
+        let den: u32 = ast_end[idx]
+        var tkind: u32 = 0u32
+        if kind == AST_DECL_TEST {
+            tkind = TR_KIND_TEST
+        } else if kind == AST_DECL_VERIFY {
+            tkind = TR_KIND_VERIFY
+        } else if kind == AST_DECL_FN && tr_starts_with(src, nst, nen, "test_") {
+            tkind = TR_KIND_FUNC
+        }
+        if tkind != 0u32 {
+            if g_tr_count >= TR_MAX_TESTS {
+                g_tr_overflow = true
+                break
+            }
+            let ti: usize = g_tr_count as usize
+            g_tr_kind[ti] = tkind
+            g_tr_name_st[ti] = nst
+            g_tr_name_en[ti] = nen
+            g_tr_off[ti] = dst
+            g_tr_flags[ti] = 0u8
+            if tkind == TR_KIND_TEST || tkind == TR_KIND_VERIFY {
+                let bst: u32 = tr_find_block(src, dst, den, tkind == TR_KIND_VERIFY)
+                g_tr_body_st[ti] = bst
+                if bst < den {
+                    g_tr_body_en[ti] = tr_match_delim(src, bst, den, 123u8, 125u8)
+                } else {
+                    g_tr_body_en[ti] = den
+                }
+                if tkind == TR_KIND_TEST { g_tr_blocks = g_tr_blocks + 1u32; }
+                else { g_tr_verifies = g_tr_verifies + 1u32; }
+            } else {
+                g_tr_body_st[ti] = dst
+                g_tr_body_en[ti] = den
+                g_tr_flags[ti] = tr_scan_func_ret(src, dst, den)
+                g_tr_funcs = g_tr_funcs + 1u32
+            }
+            g_tr_count = g_tr_count + 1u32
+        }
+        di = di + 1u32
+    }
+    return tr_make_summary(true)
+}
+
+// Emit a test/verify body rewriting `assert(cond)` and `verify.invariant(cond, msg)`
+// into non-trapping `if !(cond) { return 1i32 }` checks so the runner summarizes all cases.
+func tr_emit_rewritten_body(src: []u8, bst: u32, ben: u32) -> void {
+    var p: u32 = bst
+    while p < ben && (p as usize) < src.len {
+        let b: u8 = src[p as usize]
+        if b == 47u8 && (p + 1u32) < ben && src[(p + 1u32) as usize] == 47u8 {
+            while p < ben && src[p as usize] != 10u8 {
+                tr_put(src[p as usize])
+                p = p + 1u32
+            }
+            continue
+        }
+        if b == 47u8 && (p + 1u32) < ben && src[(p + 1u32) as usize] == 42u8 {
+            tr_put(src[p as usize])
+            tr_put(src[(p + 1u32) as usize])
+            p = p + 2u32
+            while (p + 1u32) < ben && !(src[p as usize] == 42u8 && src[(p + 1u32) as usize] == 47u8) {
+                tr_put(src[p as usize])
+                p = p + 1u32
+            }
+            if (p + 1u32) < ben {
+                tr_put(42u8)
+                tr_put(47u8)
+                p = p + 2u32
+            } else if p < ben {
+                tr_put(src[p as usize])
+                p = ben
+            }
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            let q: u8 = b
+            tr_put(b)
+            p = p + 1u32
+            while p < ben {
+                let c: u8 = src[p as usize]
+                tr_put(c)
+                p = p + 1u32
+                if c == 92u8 && p < ben {
+                    tr_put(src[p as usize])
+                    p = p + 1u32
+                } else if c == q {
+                    break
+                }
+            }
+            continue
+        }
+        let prev_ok: bool = p == bst || (!tr_is_id_part(src[(p - 1u32) as usize]) && src[(p - 1u32) as usize] != 46u8)
+        if prev_ok && tr_starts_with(src, p, ben, "assert(") {
+            let open_after: u32 = p + 7u32
+            let close_p: u32 = tr_match_delim(src, open_after, ben, 40u8, 41u8)
+            if close_p < ben {
+                tr_puts("if !(")
+                tr_put_span(src, open_after, close_p)
+                tr_puts(") { return 1i32 }")
+                p = close_p + 1u32
+                while p < ben && (src[p as usize] == 32u8 || src[p as usize] == 9u8) { p = p + 1u32; }
+                if p < ben && src[p as usize] == 59u8 { p = p + 1u32; }
+                continue
+            }
+        }
+        if prev_ok && tr_starts_with(src, p, ben, "verify.invariant(") {
+            let open_after: u32 = p + 17u32
+            let close_p: u32 = tr_match_delim(src, open_after, ben, 40u8, 41u8)
+            if close_p < ben {
+                // Take first argument up to top-level `,` (or closing `)`).
+                var arg_en: u32 = open_after
+                var dp: u32 = 0u32
+                while arg_en < close_p {
+                    let ch: u8 = src[arg_en as usize]
+                    if ch == 40u8 || ch == 91u8 { dp = dp + 1u32; }
+                    else if (ch == 41u8 || ch == 93u8) && dp > 0u32 { dp = dp - 1u32; }
+                    else if dp == 0u32 && ch == 44u8 { break; }
+                    arg_en = arg_en + 1u32
+                }
+                tr_puts("if !(")
+                tr_put_span(src, open_after, arg_en)
+                tr_puts(") { return 1i32 }")
+                p = close_p + 1u32
+                while p < ben && (src[p as usize] == 32u8 || src[p as usize] == 9u8) { p = p + 1u32; }
+                if p < ben && src[p as usize] == 59u8 { p = p + 1u32; }
+                continue
+            }
+        }
+        tr_put(b)
+        p = p + 1u32
+    }
+}
+
+pub func test_emit_harness(blob: []u8, root: u32, src: []u8) -> TestSummary {
+    let ts: TestSummary = test_discover(blob, root, src)
+    if !ts.ok {
+        return ts
+    }
+
+    // 1. Copy all source bytes outside AST_DECL_TEST and AST_DECL_VERIFY declarations.
+    var cursor: u32 = 0u32
+    var di: u32 = 0u32
+    while di < g_ast_decl_count {
+        let idx: usize = di as usize
+        let kind: u32 = ast_kind[idx]
+        if kind == AST_DECL_TEST || kind == AST_DECL_VERIFY {
+            if ast_start[idx] > cursor {
+                tr_put_span(src, cursor, ast_start[idx])
+            }
+            if ast_end[idx] > cursor {
+                cursor = ast_end[idx]
+            }
+        }
+        di = di + 1u32
+    }
+    if (cursor as usize) < src.len {
+        tr_put_span(src, cursor, src.len as u32)
+    }
+    tr_put(10u8)
+
+    // 2. Emit wrapper functions for parameterless `test` and `verify` blocks.
+    var ti: u32 = 0u32
+    while ti < g_tr_count {
+        let idx: usize = ti as usize
+        let kind: u32 = g_tr_kind[idx]
+        let flags: u8 = g_tr_flags[idx]
+        if (kind == TR_KIND_TEST || kind == TR_KIND_VERIFY) && (flags & TR_FLAG_HAS_PARAMS) == 0u8 {
+            tr_puts("func __kuda_tr_")
+            tr_put_u32(ti)
+            tr_puts("() -> i32 {\n")
+            tr_emit_rewritten_body(src, g_tr_body_st[idx], g_tr_body_en[idx])
+            tr_puts("\n    return 0i32\n}\n\n")
+        }
+        ti = ti + 1u32
+    }
+
+    // 3. Emit zero-alloc runner entry point.
+    tr_puts("pub func main() -> i32 uses /io/stdout:wo {\n")
+    tr_puts("    var passed: u32 = 0u32\n")
+    tr_puts("    var failed: u32 = 0u32\n")
+    tr_puts("    var skipped: u32 = 0u32\n")
+    ti = 0u32
+    while ti < g_tr_count {
+        let idx: usize = ti as usize
+        let kind: u32 = g_tr_kind[idx]
+        let flags: u8 = g_tr_flags[idx]
+        let nst: u32 = g_tr_name_st[idx]
+        let nen: u32 = g_tr_name_en[idx]
+        if (kind == TR_KIND_TEST || kind == TR_KIND_VERIFY || kind == TR_KIND_FUNC) && (flags & TR_FLAG_HAS_PARAMS) != 0u8 {
+            tr_puts("    skipped = skipped + 1u32\n")
+            tr_puts("    println(\"SKIP {}\", \"")
+            tr_put_escaped_name(src, nst, nen)
+            tr_puts("\")\n")
+        } else if kind == TR_KIND_TEST || kind == TR_KIND_VERIFY {
+            tr_puts("    if __kuda_tr_")
+            tr_put_u32(ti)
+            tr_puts("() == 0i32 {\n")
+            tr_puts("        passed = passed + 1u32\n")
+            tr_puts("        println(\"PASS {}\", \"")
+            tr_put_escaped_name(src, nst, nen)
+            tr_puts("\")\n")
+            tr_puts("    } else {\n")
+            tr_puts("        failed = failed + 1u32\n")
+            tr_puts("        println(\"FAIL {}\", \"")
+            tr_put_escaped_name(src, nst, nen)
+            tr_puts("\")\n")
+            tr_puts("    }\n")
+        } else if kind == TR_KIND_FUNC {
+            if (flags & TR_FLAG_RET_BOOL) != 0u8 {
+                tr_puts("    if ")
+                tr_put_span(src, nst, nen)
+                tr_puts("() {\n")
+                tr_puts("        passed = passed + 1u32\n")
+                tr_puts("        println(\"PASS {}\", \"")
+                tr_put_escaped_name(src, nst, nen)
+                tr_puts("\")\n")
+                tr_puts("    } else {\n")
+                tr_puts("        failed = failed + 1u32\n")
+                tr_puts("        println(\"FAIL {}\", \"")
+                tr_put_escaped_name(src, nst, nen)
+                tr_puts("\")\n")
+                tr_puts("    }\n")
+            } else if (flags & TR_FLAG_RET_I32) != 0u8 {
+                tr_puts("    if ")
+                tr_put_span(src, nst, nen)
+                tr_puts("() == 0i32 {\n")
+                tr_puts("        passed = passed + 1u32\n")
+                tr_puts("        println(\"PASS {}\", \"")
+                tr_put_escaped_name(src, nst, nen)
+                tr_puts("\")\n")
+                tr_puts("    } else {\n")
+                tr_puts("        failed = failed + 1u32\n")
+                tr_puts("        println(\"FAIL {}\", \"")
+                tr_put_escaped_name(src, nst, nen)
+                tr_puts("\")\n")
+                tr_puts("    }\n")
+            } else {
+                tr_puts("    ")
+                tr_put_span(src, nst, nen)
+                tr_puts("()\n")
+                tr_puts("    passed = passed + 1u32\n")
+                tr_puts("    println(\"PASS {}\", \"")
+                tr_put_escaped_name(src, nst, nen)
+                tr_puts("\")\n")
+            }
+        }
+        ti = ti + 1u32
+    }
+    tr_puts("    println(\"SUMMARY total={} passed={} failed={} skipped={}\", passed + failed + skipped, passed, failed, skipped)\n")
+    tr_puts("    if failed != 0u32 { return 1i32 }\n")
+    tr_puts("    return 0i32\n}\n")
+    return tr_make_summary(true)
+}

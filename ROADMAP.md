@@ -10,8 +10,8 @@ High-level milestone plan from `v0.5.0` through `v0.10.0+` toward `v1.0.0`. For 
 | `v0.6.0` | Systems, safety, and verification (`traits`, `linear`, `T ! E`, `audit`, `.kdmod`, `miri`, `--sim`, `freestanding`, `netplay`, `media`, `collections`) | Shipped |
 | `v0.7.0` | Stage-1 pure-Kuda `kudac` CLI (5-way parity), PQC/crypto/math3d stdlib (`14/14`), default-on safe MIR opt, soundness hardening | Shipped |
 | `v0.8.0` | Swift/Go clean-break syntax, default M:N work-stealing fibers, `par for` + `guard` elision, Stage-2 fixed point, 3-way Zero-Go DDC, cached scripting, `k8s emit`, `vmbridge` | Shipped |
-| `v0.9.0` | Expanded native pure-Kuda CLI, verifier, package manager, and servers | Planned |
-| `v0.10.0+` | Zero-Go bootstrap from an auditable `stage0.c` seed & Diverse Double-Compiling | Planned |
+| `v0.9.0` | Semantic consistency & adoption: checker/build parity, target parity, everyday stdlib, composable `.kdm`, GoSX app, comparison corpus, native pure-Kuda CLI | Planned |
+| `v0.10.0+` | Standalone zero-Go release distribution & retiring the Go host bootstrap toolchain | Planned |
 | `v1.0.0` | Stability guarantee — **held** until external users, battle-tested production workloads, and explicit maintainer sign-off | Gated |
 
 ## `v0.5.0` — Shipped Foundation
@@ -41,15 +41,19 @@ High-level milestone plan from `v0.5.0` through `v0.10.0+` toward `v1.0.0`. For 
 - **Stage-2 Fixed Point & 3-Way Zero-Go DDC**: `kudac --unit` compiles all 7 core modules (`6,811` LOC) to `kudac2 == kudac3` (`174,912 B`, `129/129` zero-alloc, `8/8` SHA-256), pure-Kuda `kudac/{lint,fmt,verify}.kd`, and `bootstrap/ddc/` + `scripts/bootstrap_zero_go.sh` proving **9/9 bit-exact SHA-256** across `ftlc 0.4.23` (`562 ms`), `gcc 13.3.0` (`9.63 s`), and `clang 18.1.3` (`5.99 s`) with Go blocked on `PATH`.
 - **Scripting, K8s & VM Migration Kit**: `#!/usr/bin/env -S kuda run` (`0700` ELF cache `cold 15 ms -> warm 3.7 ms`), capability-validated `kuda eval`/`-e`, `kuda new --script`, `kuda k8s emit` (CLI + MCP tool #22), and `dsl/vmbridge/` (`1.14 ns/op` Plan 9 `.s`).
 
-## `v0.9.0` — Native Kuda Toolchain
+## `v0.9.0` — Semantic Consistency & Adoption Release
 
-- Port the remaining host tooling incrementally to compiled pure-Kuda binaries: `fmt`, `lint`, `check`, `test`, `pkg`/`lock`/`audit`, `verify`, `doc`, `acid`, `lsp`, `mcp`, `dev`/`serve`, and supply-chain attestation.
-- Validate every ported command against the Go oracle on diagnostics, receipts, binary audits, latency, and peak RSS across Linux, macOS, and Windows.
+- **Eliminate silent fallbacks & checker/build disagreements**: Replace silent fallback paths with explicit `KDxxxx` diagnostics and enforce differential parity so `kuda check` and `kuda build` agree on valid and invalid programs.
+- **Cross-target behavioral parity**: Establish a multi-target differential conformance suite covering native C23, freestanding WASM32, `CGO_ENABLED=0` Go packages (Plan 9 `.s` and pure-Go), and the Typed MIR interpreter, including trap semantics.
+- **Everyday stdlib ergonomics**: Expand zero-allocation collections (`BitSet256`, `MapU64`) and add embedded `std.text`, streaming `std.json`, and POSIX/Plan 9 `std.path` modules (`17` stdlib modules total).
+- **Composable `.kdm` components**: Support importing ordinary `.kd` modules and composing child `.kdm` components with typed prop checking and scoped CSS merging inside zero-VDOM WASM32 islands.
+- **First multi-route Kuda-backed GoSX application**: Ship `examples/kuda_board/` as a zero-`node_modules`, multi-route full-stack web application backed by pure-Kuda domain logic and verified `@fsm` state transitions.
+- **Multi-language `gotreesitter` comparison corpus & complete native CLI**: Establish a multi-language CST parity and throughput corpus beyond Kuda's own grammar, alongside the complete native pure-Kuda CLI (`check`, `lint`, `fmt`, `verify`, `doc`, `test`, `pkg`/`lock`/`audit`, `lsp`, `mcp`, `acid`, `dev`/`serve`, and supply-chain attestation) validated against the Go oracle on diagnostics, receipts, latency, and peak RSS across Linux, macOS, and Windows.
 
-## `v0.10.0+` — Zero-Go Bootstrap
+## `v0.10.0+` — Standalone Zero-Go Distribution
 
-- Bootstrap `kudac` from a minimal, human-auditable `stage0.c` seed with no Go compiler required in the build environment.
-- Pass Diverse Double-Compiling verification across independent C23 compilers (`ftlc`, `gcc`, `clang`) producing bit-identical `kudac` stages.
+- Build directly on `v0.8.0`'s verified `stage0` 3-way Zero-Go DDC proof (`ftlc == gcc == clang`, `scripts/bootstrap_zero_go.sh` + `bootstrap/ddc/`) and Stage-2 multi-file fixed point (`kudac2 == kudac3`).
+- Ship standalone zero-Go release tarballs/installers and retire the Go host bootstrap toolchain once the full native `v0.9.0` CLI reaches parity across target platforms.
 - Continue shipping `v0.x.0` minor releases (`v0.8.0`, `v0.9.0`, `v0.10.0`, ...) as features and production readiness mature.
 
 ## `v1.0.0` — Held Stability Guarantee

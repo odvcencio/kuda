@@ -237,26 +237,53 @@ func (p *parser) parseImport(start int) *ImportDecl {
 			return nil
 		}
 		imp.Path = s
+		imp.Alias = defaultImportAlias(s, false)
 	} else {
-		alias, ok := p.readIdent()
+		first, ok := p.readIdent()
 		if !ok {
-			p.errAt(p.pos, p.pos, "expected import path or alias", `Example: import "ui/card.kdm"`)
+			p.errAt(p.pos, p.pos, "expected import path or alias", `Example: import "./model.kd" or import std.decimal`)
 			p.skipToSync()
 			return nil
 		}
-		imp.Alias = alias
 		p.skipWSComments()
 		if p.peek() == '=' {
 			p.pos++
 			p.skipWSComments()
+			s, err := p.readString()
+			if err != nil {
+				p.errAt(p.pos, p.pos, err.Error(), `Example: import Card = "./components/task_card.kdm"`)
+				p.skipToSync()
+				return nil
+			}
+			imp.Alias = first
+			imp.Path = s
+		} else {
+			path := first
+			for p.peek() == '.' {
+				p.pos++
+				seg, ok2 := p.readIdent()
+				if !ok2 {
+					p.errAt(p.pos, p.pos, "expected module segment after '.'", "Example: import std.decimal")
+					p.skipToSync()
+					return nil
+				}
+				path += "." + seg
+			}
+			imp.Path = path
+			imp.IsModule = true
+			imp.Alias = defaultImportAlias(path, true)
+			p.skipWSComments()
+			if p.matchKeyword("as") {
+				p.skipWSComments()
+				alias, ok2 := p.readIdent()
+				if !ok2 {
+					p.errAt(p.pos, p.pos, "expected alias identifier after 'as'", "Example: import std.decimal as dec")
+					p.skipToSync()
+					return nil
+				}
+				imp.Alias = alias
+			}
 		}
-		s, err := p.readString()
-		if err != nil {
-			p.errAt(p.pos, p.pos, err.Error(), `Example: import Card = "ui/card.kdm"`)
-			p.skipToSync()
-			return nil
-		}
-		imp.Path = s
 	}
 	p.skipWSComments()
 	if p.peek() == ';' {

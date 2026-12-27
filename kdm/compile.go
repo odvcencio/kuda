@@ -13,15 +13,16 @@ import (
 type SlotKind uint8
 
 const (
-	SlotText      SlotKind = iota // Dynamic escaped text interpolation `{expr}`
-	SlotAttr                      // Dynamic attribute value `attr={expr}` (with URL/bool handling)
-	SlotBranch                    // `@if` / `@else if` / `@else`
-	SlotLoop                      // `@for (item in items) key={...}`
-	SlotMatch                     // `@match (expr) { ... }`
-	SlotComponent                 // Nested component invocation `<Card ...>...</Card>`
-	SlotSlot                      // `<Slot />` or `<Slot name="..." />`
-	SlotIsland                    // Embedded `@island` mount point
-	SlotCSRF                      // Hidden `_kd_csrf` input injected inside `<Form>` when CSRFToken is set
+	SlotText       SlotKind = iota // Dynamic escaped text interpolation `{expr}`
+	SlotAttr                       // Dynamic attribute value `attr={expr}` (with URL/bool handling)
+	SlotBranch                     // `@if` / `@else if` / `@else`
+	SlotLoop                       // `@for (item in items) key={...}`
+	SlotMatch                      // `@match (expr) { ... }`
+	SlotComponent                  // Nested component invocation `<Card ...>...</Card>`
+	SlotSlot                       // `<Slot />` or `<Slot name="..." />`
+	SlotIsland                     // Embedded `@island` mount point
+	SlotCSRF                       // Hidden `_kd_csrf` input injected inside `<Form>` when CSRFToken is set
+	SlotIslandInit                 // Positional arguments for the island's Wasm init export
 )
 
 // Slot describes one dynamic emission point separating fused static byte chunks.
@@ -114,6 +115,7 @@ type ComponentPlan struct {
 	Fns            []*FnDecl
 	IslandBindings []IslandBinding
 	EventBindings  []EventBinding
+	kdModules      map[string]*KDModule
 }
 
 // EventBinding maps a DOM event inside an @island to its Kuda handler func.
@@ -126,15 +128,15 @@ type EventBinding struct {
 
 // ProgramStats summarizes static-chunk fusion and zero-JS properties.
 type ProgramStats struct {
-	Components         int  `json:"components"`
-	Islands            int  `json:"islands"`
-	StaticChunks       int  `json:"static_chunks"`
-	StaticBytes        int  `json:"static_bytes"`
-	DynamicSlots       int  `json:"dynamic_slots"`
-	ScopedStyleBytes   int  `json:"scoped_style_bytes"`
-	HasManagedNav      bool `json:"has_managed_nav"`
-	HasCanvas          bool `json:"has_canvas"`
-	ZeroClientJSByDef  bool `json:"zero_client_js"`
+	Components        int  `json:"components"`
+	Islands           int  `json:"islands"`
+	StaticChunks      int  `json:"static_chunks"`
+	StaticBytes       int  `json:"static_bytes"`
+	DynamicSlots      int  `json:"dynamic_slots"`
+	ScopedStyleBytes  int  `json:"scoped_style_bytes"`
+	HasManagedNav     bool `json:"has_managed_nav"`
+	HasCanvas         bool `json:"has_canvas"`
+	ZeroClientJSByDef bool `json:"zero_client_js"`
 }
 
 // Program is a checked, static-chunk-fused .kdm compilation unit.
@@ -148,6 +150,7 @@ type Program struct {
 	Components map[string]*ComponentPlan
 	Order      []string
 	Islands    []*ComponentPlan
+	KDModules  map[string]*KDModule
 	Stats      ProgramStats
 }
 
@@ -173,6 +176,7 @@ func compileFile(file *File) *Program {
 		File:       file,
 		Uses:       append([]ir.UsesRow(nil), file.Uses...),
 		Components: make(map[string]*ComponentPlan, len(file.Components)),
+		KDModules:  file.KDModules,
 	}
 
 	var globalCSS bytes.Buffer
@@ -198,6 +202,7 @@ func compileFile(file *File) *Program {
 			Uses:      mergeUses(file.Uses, c.Uses),
 			ScopeHash: c.ScopeHash,
 			Decls:     c.Decls,
+			kdModules: file.KDModules,
 		}
 		var cssBuf bytes.Buffer
 		for _, sb := range c.Styles {
@@ -231,6 +236,9 @@ func compileFile(file *File) *Program {
 			fb.static.WriteString(`" data-kd-wasm="/assets/`)
 			writeEscapedAttr(&fb.static, c.Name)
 			fb.static.WriteString(`.wasm"`)
+			if len(cp.Params) > 0 && len(cp.Signals) > 0 {
+				fb.emitSlot(Slot{Kind: SlotIslandInit, Tag: c.Name})
+			}
 			if c.ScopeHash != "" && cp.ScopedCSS != "" {
 				fb.static.WriteString(` data-kd-s="`)
 				fb.static.WriteString(c.ScopeHash)

@@ -1486,14 +1486,45 @@ func (c *fnCompiler) emitExpr(ex ir.Expr) error {
 		packed := (uint64(len(v.Val)) << 32) | uint64(off)
 		c.emitI64Const(int64(packed))
 	case *ir.ConstNull:
-		vt, err := wasmValType(v.Type(), c.mctx.enums)
+		t := v.Type()
+		if t.Kind == ir.TypeStruct || t.Kind == ir.TypeArray || (t.Kind == ir.TypeEnum && c.mctx.enums[t.Name] != nil && c.mctx.enums[t.Name].HasPayload) {
+			if sz, _, ok := ir.TypeSizeAlign(t, 4, c.mctx.structs, c.mctx.enums); ok && sz > 0 {
+				ptrLoc := c.emitArenaBumpConst(sz)
+				for off := uint32(0); off+8 <= sz; off += 8 {
+					c.emitLocalGet(ptrLoc)
+					c.emitI64Const(0)
+					c.code.WriteByte(0x37) // i64.store
+					c.code.WriteByte(0x03)
+					writeULEB(&c.code, uint64(off))
+				}
+				remOff := (sz / 8) * 8
+				if remOff+4 <= sz {
+					c.emitLocalGet(ptrLoc)
+					c.emitI32Const(0)
+					c.code.WriteByte(0x36) // i32.store
+					c.code.WriteByte(0x02)
+					writeULEB(&c.code, uint64(remOff))
+					remOff += 4
+				}
+				for off := remOff; off < sz; off++ {
+					c.emitLocalGet(ptrLoc)
+					c.emitI32Const(0)
+					c.code.WriteByte(0x3A) // i32.store8
+					c.code.WriteByte(0x00)
+					writeULEB(&c.code, uint64(off))
+				}
+				c.emitLocalGet(ptrLoc)
+				return nil
+			}
+		}
+		vt, err := wasmValType(t, c.mctx.enums)
 		if err != nil {
 			c.emitI32Const(0)
 			return nil
 		}
 		if vt == valI64 {
 			c.emitI64Const(0)
-		} else if v.Type().Kind == ir.TypeOptional && v.Type().Elem != nil && v.Type().Elem.Kind == ir.TypeFid {
+		} else if t.Kind == ir.TypeOptional && t.Elem != nil && t.Elem.Kind == ir.TypeFid {
 			c.emitI32Const(-1) // 0xffffffff niche for ?Fid
 		} else {
 			c.emitI32Const(0)
@@ -2177,6 +2208,93 @@ func (c *fnCompiler) emitFieldGet(v *ir.FieldGet) error {
 			return nil
 		}
 		return fmt.Errorf("slice/str has no field .%s", v.Field)
+	case ir.TypeOptional:
+		if v.Field == "has_val" {
+			return c.emitOptHasVal(v.Base, false)
+		}
+		if v.Field == "val" {
+			if bt.Elem == nil {
+				return fmt.Errorf("optional missing element type for .val")
+			}
+			switch bt.Elem.Kind {
+			case ir.TypeFid, ir.TypeIdx, ir.TypePtr, ir.TypeRef, ir.TypeSlice, ir.TypeStr:
+				return c.emitExpr(v.Base)
+			}
+			ovt, err := wasmValType(bt, c.mctx.enums)
+			if err != nil {
+				return err
+			}
+			if ovt == valI64 {
+				// Packed 32-bit scalar optional: (val << 32) | has_val.
+				if err := c.emitExpr(v.Base); err != nil {
+					return err
+				}
+				c.emitI64Const(32)
+				c.code.WriteByte(0x88) // i64.shr_u
+				c.code.WriteByte(0xA7) // i32.wrap_i64
+				if bt.Elem.Kind == ir.TypeF32 {
+					c.code.WriteByte(0xBE) // f32.reinterpret_i32
+				} else {
+					c.maskNarrowInt(*bt.Elem)
+				}
+				return nil
+			}
+			// 16-byte arena cell { has_val: i32 @ 0, val: T @ 8 }.
+			return c.emitTypedLoad(bt.Elem.Kind, v.Base, 8, *bt.Elem)
+		}
+		return fmt.Errorf("optional has no field .%s", v.Field)
+	case ir.TypeResult:
+		wide := isWideResultType(bt, c.mctx.enums)
+		if v.Field == "err" {
+			if wide {
+				return c.emitTypedLoad(ir.TypeI32, v.Base, 8, ir.TyI32)
+			}
+			if err := c.emitExpr(v.Base); err != nil {
+				return err
+			}
+			c.code.WriteByte(0xA7) // i32.wrap_i64
+			return nil
+		}
+		if v.Field == "val" {
+			if bt.Elem == nil || bt.Elem.Kind == ir.TypeVoid {
+				return nil
+			}
+			if wide {
+				return c.emitTypedLoad(bt.Elem.Kind, v.Base, 0, *bt.Elem)
+			}
+			if err := c.emitExpr(v.Base); err != nil {
+				return err
+			}
+			c.emitI64Const(32)
+			c.code.WriteByte(0x88) // i64.shr_u
+			c.code.WriteByte(0xA7) // i32.wrap_i64
+			if bt.Elem.Kind == ir.TypeF32 {
+				c.code.WriteByte(0xBE) // f32.reinterpret_i32
+			} else {
+				c.maskNarrowInt(*bt.Elem)
+			}
+			return nil
+		}
+		return fmt.Errorf("result has no field .%s", v.Field)
+	}
+
+	// Payload enum match extraction lowered as FieldGet(FieldGet(FieldGet(enumVal, "payload"), variant), field).
+	if fgV, ok := v.Base.(*ir.FieldGet); ok {
+		if fgP, ok2 := fgV.Base.(*ir.FieldGet); ok2 && fgP.Field == "payload" && fgP.Base.Type().Kind == ir.TypeEnum {
+			payOff := fgP.Offset
+			if payOff == 0 {
+				if ed := c.mctx.enums[fgP.Base.Type().Name]; ed != nil && ed.HasPayload {
+					if ev, ok := ed.ByName[fgV.Field]; ok {
+						pa := ev.PayloadAlign
+						if pa == 0 {
+							pa = 1
+						}
+						payOff = ir.AlignUp(ed.TagSize, pa)
+					}
+				}
+			}
+			return c.emitTypedLoad(v.Ty.Kind, fgP.Base, payOff+fgV.Offset+v.Offset, v.Ty)
+		}
 	}
 
 	off := v.Offset
@@ -2426,6 +2544,9 @@ func (c *fnCompiler) emitSliceSub(v *ir.SliceSub) error {
 
 	if err := c.emitExpr(v.Slice); err != nil {
 		return err
+	}
+	if v.Slice.Type().Kind == ir.TypeArray {
+		c.code.WriteByte(0xAD) // i64.extend_i32_u: fixed array evaluates to i32 linear address
 	}
 	c.emitLocalSet(slTmp)
 
@@ -3586,6 +3707,15 @@ func usesImplicitStackAlloc(stmts []ir.Stmt, enums map[string]*ir.EnumDef) bool 
 		switch ex := e.(type) {
 		case *ir.StructLit, *ir.ArrayLit:
 			found = true
+		case *ir.ConstNull:
+			t := ex.Type()
+			if t.Kind == ir.TypeStruct || t.Kind == ir.TypeArray {
+				found = true
+			} else if t.Kind == ir.TypeEnum && enums != nil {
+				if ed := enums[t.Name]; ed != nil && ed.HasPayload {
+					found = true
+				}
+			}
 		case *ir.MakeEnum:
 			if enums != nil {
 				if ed := enums[ex.EnumName]; ed != nil && ed.HasPayload {

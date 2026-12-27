@@ -155,23 +155,40 @@ func Check(file *File) []Diagnostic {
 		}
 		seenAction[act.Name] = true
 		actUses := mergeUses(file.Uses, act.Uses)
-		checkFnCaps(&FnDecl{Name: act.Name, Params: act.Params, RetType: act.RetType, Uses: act.Uses, Body: act.Body, Span: act.Span}, actUses, add)
+		checkFnCaps(&FnDecl{Name: act.Name, Params: act.Params, RetType: act.RetType, Uses: act.Uses, Body: act.Body, Span: act.Span}, actUses, file.KDModules, add)
 	}
 
 	seenComp := make(map[string]bool, len(file.Components))
+	compDecls := make(map[string]*ComponentDecl, len(file.Components))
 	for _, comp := range file.Components {
 		if seenComp[comp.Name] {
-			add("KD6000", "error", comp.Span, fmt.Sprintf("duplicate component %q", comp.Name), "Rename one of the duplicate component declarations.")
+			if !comp.imported {
+				add("KD6000", "error", comp.Span, fmt.Sprintf("duplicate component %q", comp.Name), "Rename one of the duplicate component declarations.")
+			}
+			continue
 		}
 		seenComp[comp.Name] = true
+		compDecls[comp.Name] = comp
+	}
 
-		// Compute deterministic scope hash from package, component name, and raw CSS.
+	seenCheck := make(map[string]bool, len(file.Components))
+	for _, comp := range file.Components {
+		if seenCheck[comp.Name] {
+			continue
+		}
+		seenCheck[comp.Name] = true
+
+		// Compute deterministic scope hash from originating package, component name, and raw CSS.
+		scopePkg := file.Package
+		if comp.sourcePkg != "" {
+			scopePkg = comp.sourcePkg
+		}
 		var rawCSSJoined strings.Builder
 		for _, sb := range comp.Styles {
 			rawCSSJoined.WriteString(sb.RawCSS)
 			rawCSSJoined.WriteByte('\n')
 		}
-		comp.ScopeHash = computeScopeHash(file.Package, comp.Name, rawCSSJoined.String())
+		comp.ScopeHash = computeScopeHash(scopePkg, comp.Name, rawCSSJoined.String())
 
 		// Sanitize & scope component <style> blocks (KD6005).
 		for _, sb := range comp.Styles {
@@ -257,21 +274,39 @@ func Check(file *File) []Diagnostic {
 			}
 		}
 
-		// Validate inline func handler capability usage (KD6006).
+		// Validate inline func handler capability usage (KD6006) and imported .kd calls (KD6009).
 		for _, fn := range fns {
 			fnUses := mergeUses(compUses, fn.Uses)
-			checkFnCaps(fn, fnUses, add)
+			checkFnCaps(fn, fnUses, file.KDModules, add)
+		}
+		for _, dd := range derivedDecls {
+			checkExprKDCaps(dd.Name, dd.Expr, compUses, file.KDModules, add)
 		}
 
-		// Walk markup tree for KD6001..KD6006.
+		varTypes := make(map[string]string, len(comp.Params)+len(signals)+len(derived))
+		for _, p := range comp.Params {
+			varTypes[p.Name] = p.TypeName
+		}
+		for _, d := range comp.Decls {
+			switch x := d.(type) {
+			case *SignalDecl:
+				varTypes[x.Name] = x.TypeName
+			case *DerivedDecl:
+				varTypes[x.Name] = x.TypeName
+			}
+		}
+
+		// Walk markup tree for KD6001..KD6010.
 		cctx := &checkCtx{
-			file:     file,
-			comp:     comp,
-			compUses: compUses,
-			signals:  signals,
-			derived:  derived,
-			fns:      fns,
-			add:      add,
+			file:      file,
+			comp:      comp,
+			compDecls: compDecls,
+			compUses:  compUses,
+			signals:   signals,
+			derived:   derived,
+			fns:       fns,
+			varTypes:  varTypes,
+			add:       add,
 		}
 		for _, n := range comp.Body {
 			cctx.checkNode(n)
@@ -282,21 +317,26 @@ func Check(file *File) []Diagnostic {
 }
 
 type checkCtx struct {
-	file     *File
-	comp     *ComponentDecl
-	compUses []ir.UsesRow
-	signals  map[string]bool
-	derived  map[string]bool
-	fns      map[string]*FnDecl
-	add      func(code, sev string, pos ir.Pos, msg, hint string)
+	file      *File
+	comp      *ComponentDecl
+	compDecls map[string]*ComponentDecl
+	compUses  []ir.UsesRow
+	signals   map[string]bool
+	derived   map[string]bool
+	fns       map[string]*FnDecl
+	varTypes  map[string]string
+	add       func(code, sev string, pos ir.Pos, msg, hint string)
 }
 
 func (c *checkCtx) checkNode(n Node) {
 	switch x := n.(type) {
+	case *ExprNode:
+		checkExprKDCaps(c.comp.Name, x.Expr, c.compUses, c.file.KDModules, c.add)
 	case *ElemNode:
 		c.checkElem(x)
 	case *IfNode:
 		for _, br := range x.Branches {
+			checkExprKDCaps(c.comp.Name, br.Cond, c.compUses, c.file.KDModules, c.add)
 			for _, child := range br.Body {
 				c.checkNode(child)
 			}
@@ -305,6 +345,7 @@ func (c *checkCtx) checkNode(n Node) {
 			c.checkNode(child)
 		}
 	case *ForNode:
+		checkExprKDCaps(c.comp.Name, x.Iter, c.compUses, c.file.KDModules, c.add)
 		if x.Key == nil {
 			sev := "warning"
 			if c.comp.Island {
@@ -313,11 +354,14 @@ func (c *checkCtx) checkNode(n Node) {
 			c.add("KD6004", sev, x.Span,
 				fmt.Sprintf("@for loop over %q is missing key={...}", FormatExpr(x.Iter)),
 				"Add a stable unique key, e.g. `@for (item in items) key={item.id} { ... }`.")
+		} else {
+			checkExprKDCaps(c.comp.Name, x.Key, c.compUses, c.file.KDModules, c.add)
 		}
 		for _, child := range x.Body {
 			c.checkNode(child)
 		}
 	case *MatchNode:
+		checkExprKDCaps(c.comp.Name, x.Expr, c.compUses, c.file.KDModules, c.add)
 		for _, arm := range x.Arms {
 			for _, child := range arm.Body {
 				c.checkNode(child)
@@ -418,6 +462,11 @@ func (c *checkCtx) checkElem(el *ElemNode) {
 			}
 		}
 
+		// Validate inline expression props for .kd calls / capabilities (KD6006/KD6009).
+		if a.IsExpr && !a.IsEvent {
+			checkExprKDCaps(c.comp.Name, a.ExprVal, c.compUses, c.file.KDModules, c.add)
+		}
+
 		// KD6003: Reject static dangerous URL schemes.
 		if urlAttrs[nameLow] && !a.IsExpr && !a.IsBool {
 			if _, ok := SafeURL(a.StrVal); !ok {
@@ -461,7 +510,9 @@ func (c *checkCtx) checkElem(el *ElemNode) {
 	}
 
 	// KD6004: Compile-time A11y checks.
-	if !IsComponentTag(el.Tag) {
+	if IsComponentTag(el.Tag) {
+		c.checkComponentProps(el)
+	} else {
 		if tagLow == "img" && !hasAlt {
 			c.add("KD6004", "error", el.Span,
 				"<img> element is missing required alt attribute",
@@ -520,7 +571,14 @@ func exprCalleeName(e Expr) string {
 	}
 }
 
-func checkFnCaps(fn *FnDecl, effective []ir.UsesRow, add func(code, sev string, pos ir.Pos, msg, hint string)) {
+func checkExprKDCaps(owner string, expr Expr, effective []ir.UsesRow, kdModules map[string]*KDModule, add func(code, sev string, pos ir.Pos, msg, hint string)) {
+	if len(kdModules) == 0 || expr == nil {
+		return
+	}
+	checkFnCaps(&FnDecl{Name: owner, Body: []Stmt{&ExprStmt{Expr: expr}}}, effective, kdModules, add)
+}
+
+func checkFnCaps(fn *FnDecl, effective []ir.UsesRow, kdModules map[string]*KDModule, add func(code, sev string, pos ir.Pos, msg, hint string)) {
 	var walkStmt func(s Stmt)
 	var walkExpr func(e Expr)
 
@@ -530,7 +588,31 @@ func checkFnCaps(fn *FnDecl, effective []ir.UsesRow, add func(code, sev string, 
 		}
 		switch x := e.(type) {
 		case *CallExpr:
-			if calleeName := exprCalleeName(x.Callee); calleeName != "" {
+			if km, kfn, matched := lookupKDModuleAlias(kdModules, x.Callee); matched {
+				calleeName := exprCalleeName(x.Callee)
+				if kfn == nil {
+					add("KD6009", "error", x.Span,
+						fmt.Sprintf("module %q does not define function %q", km.Alias, calleeName),
+						fmt.Sprintf("Export a matching `pub func` from %s.", km.Path))
+				} else if !kfn.Pub {
+					add("KD6009", "error", x.Span,
+						fmt.Sprintf("function %s is private in %q", calleeName, km.Alias),
+						fmt.Sprintf("Mark %s as `pub func` in %s.", kfn.Name, km.Path))
+				} else {
+					if len(x.Args) != len(kfn.Params) {
+						add("KD6009", "error", x.Span,
+							fmt.Sprintf("%s expects %d argument(s), got %d", calleeName, len(kfn.Params), len(x.Args)),
+							"Match the imported .kd function signature.")
+					}
+					for _, req := range kfn.Uses {
+						if !ir.UsesSubsumes(effective, req) {
+							add("KD6006", "error", x.Span,
+								fmt.Sprintf("%s calls %s which requires capability %s without matching uses declaration", fn.Name, calleeName, req),
+								fmt.Sprintf("Add `uses %s` to %s or its enclosing declaration.", req, fn.Name))
+						}
+					}
+				}
+			} else if calleeName := exprCalleeName(x.Callee); calleeName != "" {
 				switch {
 				case calleeName == "plan9.open" || calleeName == "sys.plan9.open":
 					if len(x.Args) > 0 {

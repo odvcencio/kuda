@@ -23,11 +23,19 @@ func FormatKDM(src []byte) ([]byte, error) {
 		}
 		for _, imp := range file.Imports {
 			b.WriteString("import ")
-			if imp.Alias != "" {
-				b.WriteString(imp.Alias)
-				b.WriteString(" = ")
+			if imp.IsModule {
+				b.WriteString(imp.Path)
+				if imp.Alias != "" && imp.Alias != defaultImportAlias(imp.Path, true) {
+					b.WriteString(" as ")
+					b.WriteString(imp.Alias)
+				}
+			} else {
+				if imp.Alias != "" && imp.Alias != defaultImportAlias(imp.Path, false) {
+					b.WriteString(imp.Alias)
+					b.WriteString(" = ")
+				}
+				b.WriteString(quoteStr(imp.Path))
 			}
-			b.WriteString(quoteStr(imp.Path))
 			b.WriteByte('\n')
 		}
 	}
