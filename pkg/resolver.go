@@ -165,6 +165,46 @@ func loadProjectWithTests(dirOrManifest string, includeTests bool) (*Project, er
 		Manifest:     manifest,
 		PkgByName:    make(map[string]*LoadedPackage),
 	}
+	return loadPackageGraph(proj, includeTests, nil)
+}
+
+// CompileGoPkgFile compiles one standalone source with its embedded imports.
+// Use CompilePackage for sibling files and disk dependencies.
+func CompileGoPkgFile(filename string, src []byte) (*ir.Module, []diag.Diagnostic, error) {
+	file, diags, err := frontend.Parse(filename, src)
+	if err != nil {
+		return nil, diags, err
+	}
+	var imports, external []*frontend.ImportDecl
+	for _, imp := range file.Imports {
+		if embedded.IsImport(resolveImportDeclPkg(imp, nil, nil)) {
+			imports = append(imports, imp)
+		} else {
+			external = append(external, imp)
+		}
+	}
+	if len(imports) != 0 {
+		file.Imports = imports
+		proj := &Project{EntryPackage: file.Package, PkgByName: make(map[string]*LoadedPackage)}
+		if _, err := loadPackageGraph(proj, false, file); err != nil {
+			return nil, nil, err
+		}
+		file, err = mergeForTarget(proj, ir.TargetGoPkg)
+		if err != nil {
+			return nil, nil, err
+		}
+		file.Filename, file.Src, file.Imports = filename, src, external
+	}
+	cf, diags := frontend.Check(file)
+	if len(diags) != 0 {
+		return nil, diags, &frontend.DiagnosticError{Src: src, Diags: diags}
+	}
+	mod, err := frontend.LowerForTarget(cf, ir.TargetGoPkg)
+	return mod, nil, err
+}
+
+func loadPackageGraph(proj *Project, includeTests bool, standalone *frontend.File) (*Project, error) {
+	rootDir, entryDir, entryPkg, manifest := proj.RootDir, proj.EntryDir, proj.EntryPackage, proj.Manifest
 
 	// Build loader state with 3-color cycle detection.
 	const (
@@ -201,7 +241,9 @@ func loadProjectWithTests(dirOrManifest string, includeTests bool) (*Project, er
 
 		var lp *LoadedPackage
 		var err error
-		if isStd && strings.HasPrefix(name, "x.") {
+		if standalone != nil && name == entryPkg {
+			lp = &LoadedPackage{Name: name, ASTs: []*frontend.File{standalone}}
+		} else if isStd && strings.HasPrefix(name, "x.") {
 			lp, err = loadXPackage(name)
 		} else if isStd {
 			lp, err = loadStdPackage(name)
@@ -313,6 +355,9 @@ func compileEntry(dirOrManifest string, opts ...Options) (*ir.Module, *Project, 
 		cacheDir = filepath.Join(proj.RootDir, ".kuda", "cache")
 	}
 	extraKey := proj.EntryPackage
+	if opt.Target == ir.TargetGoPkg {
+		extraKey += "|private-embedded"
+	}
 	if opt.IncludeTests {
 		extraKey += "|tests"
 	}
@@ -332,7 +377,7 @@ func compileEntry(dirOrManifest string, opts ...Options) (*ir.Module, *Project, 
 		}
 	}
 
-	merged, err := mergeProjectASTs(proj)
+	merged, err := mergeForTarget(proj, opt.Target)
 	if err != nil {
 		return nil, proj, err
 	}
@@ -774,12 +819,16 @@ func resolveImportDeclPkg(imp *frontend.ImportDecl, curManifest, rootManifest *M
 	return p
 }
 
-// mergeProjectASTs merges all resolved packages in topological dependency-first order
+func mergeProjectASTs(proj *Project) (*frontend.File, error) {
+	return mergeForTarget(proj, 0)
+}
+
+// mergeForTarget merges all resolved packages in topological dependency-first order
 // into one unified *frontend.File. Non-entry packages have their top-level symbols
 // isolated with unique `<pkg_mangle>__<sym>` prefixes so distinct packages can share
 // identical symbol names (e.g. `storage.Open` & `raft.Open`, `wire.Header` & `raft.Header`)
 // without collision, while enforcing Go-style capitalization visibility across packages.
-func mergeProjectASTs(proj *Project) (*frontend.File, error) {
+func mergeForTarget(proj *Project, target ir.Target) (*frontend.File, error) {
 	entryPkg := proj.EntryPackage
 	if entryPkg == "" {
 		entryPkg = proj.Manifest.Package.Name
@@ -876,8 +925,15 @@ func mergeProjectASTs(proj *Project) (*frontend.File, error) {
 				}
 			}
 
-			if err := rewritePackageFile(af, lp.Name, !isEntry, ownSyms, importAliases, directImports, pkgSyms, allEnums); err != nil {
+			if err := rewritePackageFile(af, lp.Name, !isEntry, ownSyms, importAliases, directImports, pkgSyms, allEnums, target); err != nil {
 				return nil, err
+			}
+			// Visibility was recorded before mangling. Keep embedded functions
+			// private in the Go package so DCE follows only reachable calls.
+			if target == ir.TargetGoPkg && lp.IsStd {
+				for _, fn := range af.Funcs {
+					fn.Pub = false
+				}
 			}
 
 			merged.Caps = append(merged.Caps, af.Caps...)
@@ -939,6 +995,7 @@ func rewritePackageFile(
 	directImports map[string]pkgSymInfo,
 	pkgSyms map[string]map[string]pkgSymInfo,
 	allEnums map[string]bool,
+	target ir.Target,
 ) error {
 	var firstErr error
 	setErr := func(err error) {
@@ -960,8 +1017,13 @@ func rewritePackageFile(
 			}
 			return ps.mangled, true
 		}
-		if isIntrinsicNS(scope) {
+		// Lowercase intrinsic calls such as math.sqrt belong to the
+		// frontend. A missing library export cannot become a Go helper.
+		if isIntrinsicNS(scope) && !frontend.IsExportedName(sym) {
 			return "", false
+		}
+		if target == ir.TargetGoPkg && embedded.IsImport(depPkg) {
+			setErr(fmt.Errorf("package %s has no symbol %s.%s", depPkg, scope, sym))
 		}
 		return "", false
 	}

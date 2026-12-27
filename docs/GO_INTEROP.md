@@ -110,6 +110,17 @@ evaluations or when either function is user-defined. Paired calls retain
 the signed zeros and NaN payloads of the original scalar operations.
 On s390x the generated code keeps the hardware-specific scalar functions.
 
+#### Calling Kuda library functions
+
+Use `import std.math` and call `math.Atan2F64(y, x)`, or use
+`import std.math as scalar` and call `scalar.Atan2F64(y, x)`. A standalone
+`kuda build --target=gopkg` resolves embedded imports and includes the
+Kuda functions reachable from your entry points. This also works with
+`--purego`.
+
+In Go, pass the module returned by `pkg.CompileGoPkgFile` to `gopkg.Emit`.
+Use `pkg.CompilePackage` for a package with sibling files or local dependencies.
+
 ### 2.3 Zero-Copy `@wire` & `@repr(c)` Layout Proofs
 `types.go` emits bidirectional unsigned underflow constants verifying at Go compile time that Go's struct layout matches Kuda's `ir.StructDef` (`Size`, `Align`, and every `Field.Offset`) to the exact byte:
 
