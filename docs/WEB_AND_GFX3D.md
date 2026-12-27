@@ -555,6 +555,58 @@ edited mesh, from the first changed vertex to the last, even for a hidden
 mesh or an empty instance stream. Identical vertices need no upload.
 Indices and instance rows stay in place.
 
+#### Draw a screen-width trail
+
+`Camera.WriteRibbon` takes world-space points in head-first order. Reserve
+six vertices per possible segment once. An identity transform keeps those
+coordinates in the same space as the camera.
+
+```go
+vertices := make([]scene3d.Vertex, 6*(96-1))
+paint := scene3d.MatteMaterial("trail", 1, .9, .7, 1)
+paint.PBR.BaseColor.W = .48
+id, err := s.AddMesh("trail", -1, gfx3d.IdentityTransform(),
+    scene3d.Mesh{Vertices: vertices}, paint)
+if err != nil {
+    return err
+}
+// U runs from 0 at the head to 1 at the tail. Fade the alpha channel.
+ramp := &scene3d.RGBA8Texture{Width: 256, Height: 1, Pixels: make([]byte, 256*4)}
+for i := range 256 {
+    copy(ramp.Pixels[4*i:], []byte{255, 255, 255, byte(255-i)})
+}
+plan, err := scene3d.BuildBrowserPlanV2WithOptions(s, caps, scene3d.BrowserPlanOptionsV2{
+    BaseColorTextures: map[scene3d.ObjectID]*scene3d.RGBA8Texture{id: ramp},
+})
+if err != nil {
+    return err
+}
+
+// Repeat after changing the points or camera, before plan.Frame.
+n, err := plan.Camera.WriteRibbon(vertices, points, caps.SurfaceHeight, 3.6, .55)
+if err != nil {
+    return err
+}
+if err := plan.UpdateVertices(id, 0, vertices); err != nil {
+    return err
+}
+if err := plan.SetVisible(id, n != 0); err != nil {
+    return err
+}
+```
+
+Widths are full widths in pixels at the supplied viewport height. Width
+and U vary linearly by point index. V crosses the strip from 0 to 1.
+At a turn of up to 90 degrees, a shared miter keeps the requested width
+perpendicular to each segment. Sharper turns split the strip so the join
+cannot extend more than √2 times the half-width from the centerline.
+The camera clips segments against its near and far planes and skips
+segments with no projected length. The returned count covers active
+vertices. Pass the full slice to `UpdateVertices` so the zeroed triangles
+erase the previous tail when the path shrinks.
+
+#### Reserve instance streams
+
 To draw many copies of the same indexed panel, declare its instance stream
 before building the plan. This example starts empty, reserves 100 copies
 and fills the active rows before the first frame.
