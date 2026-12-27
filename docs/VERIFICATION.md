@@ -239,3 +239,31 @@ kuda verify examples/verify_wal.kd --replay=lcv1_...
 # Export TLC-ready TLA+ (.tla + .cfg) and grammar-validated Lean 4 (.lean) proof obligations:
 kuda verify --emit-tla ./specs --emit-lean ./proofs examples/verify_wal.kd
 ```
+
+## 7. Check one program across implementations
+
+Run the incremental checker and strict MIR interpreter on the same programs
+that drive the backend tests. Each program supplies an independent expected
+result for `Probe(3)`. The tests compare floating-point results by their bits,
+including the sign of zero.
+
+```sh
+GOWORK=off go test -count=1 -run '^TestSharedSemantics$' ./parity
+```
+
+Each run checks the source in a fresh workspace and interprets three fresh
+modules. The first has no optimizer passes, the second uses the ordinary
+optimizer, and the third uses contract proofs before optimization. A diagnostic,
+an unsupported operation or a different result fails the test.
+
+`verify.EvalMIRI` starts each evaluation with fresh globals. Calls in one
+evaluation share the same globals. Assigning a record or fixed array copies
+its contents. A slice retains its reference to the original storage.
+The interpreter checks a concrete execution. It cannot prove correctness for
+other inputs or explore all possible schedules.
+
+For a new regression, add a case to `parity/corpus_test.go`. If both compilers
+accept the program, use `parity/kudac_test.go` instead. The latter cases also
+run through the Kuda-written compiler's native, WebAssembly, Go and C23
+outputs. Run `GOWORK=off go test -count=1 ./parity` on Linux with the target
+runners installed to exercise the complete suite.
