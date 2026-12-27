@@ -276,8 +276,11 @@ pub fn wrap(m: Mat<f32, 2, 3>) -> Mat<f32, 2, 3> ! WireErr {
 		t.Fatalf("Format is not idempotent!\n--- Pass 1 ---\n%s\n--- Pass 2 ---\n%s", formatted1, formatted2)
 	}
 
-	// Verify exact catalog count = 98 (64 existing + 34 reserved Phase 15 codes).
-	if got := len(frontend.AllDiagDocs()); got != 98 {
-		t.Fatalf("expected 98 diag catalog docs, got %d", got)
+	// Verify exact catalog count = 99 (98 Phase 15 codes + KD4401).
+	if got := len(frontend.AllDiagDocs()); got != 99 {
+		t.Fatalf("expected 99 diag catalog docs, got %d", got)
+	}
+	if fix := frontend.SuggestFix("kd4401", "if secret_cond != 0 {"); fix == nil || fix.Code != "KD4401" || !strings.Contains(fix.PatchPreview, "ct_select") {
+		t.Fatalf("unexpected SuggestFix(KD4401): %+v", fix)
 	}
 }

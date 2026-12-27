@@ -1567,6 +1567,13 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		// Check target binding & arena escape (Rule 2).
 		tgtTy, tgtDepth := c.checkExprWithDepth(s.Target, ctx, ir.TyInvalid)
 		valTy, valDepth := c.checkExprWithDepth(s.Value, ctx, tgtTy)
+		if ue, ok := s.Target.(*UnaryExpr); ok && ue.Op == "*" {
+			opTy, _ := c.checkExprWithDepth(ue.Operand, ctx, ir.TyInvalid)
+			if (opTy.Kind == ir.TypeRef || opTy.Kind == ir.TypePtr) && !opTy.Mutable {
+				c.errf(s.Pos, "KD3005", "declare the parameter or binding as `&mut T` or `*mut T` to mutate through it",
+					"cannot assign through immutable %s", opTy)
+			}
+		}
 		if s.Op == "=" {
 			c.checkAssignable(s.Pos, tgtTy, valTy, "assignment")
 		} else {

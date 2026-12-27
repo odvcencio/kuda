@@ -2,12 +2,16 @@ package frontend
 
 import (
 	"context"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/odvcencio/kuda/emit/c23"
+	"github.com/odvcencio/kuda/emit/wasm32"
+	"github.com/odvcencio/kuda/ir"
 )
 
 func TestPhase15EndToEndHookupZeroAllocC23(t *testing.T) {
@@ -208,5 +212,142 @@ func TestSuggestFixAgentCodes(t *testing.T) {
 	}
 	if fix := SuggestFix("KD9999", ""); fix != nil {
 		t.Fatalf("expected nil AutoFix for unknown code, got %+v", fix)
+	}
+}
+
+func TestScalarDerefStoreMutAndImmutableReject(t *testing.T) {
+	const src = `
+pkg deref_store_demo
+
+pub fn bump_i64(p: &mut i64) {
+    *p = *p + 10i64;
+}
+
+pub fn add_u32(p: &mut u32, delta: u32) {
+    *p += delta;
+}
+
+pub fn set_usize(p: &mut usize, v: usize) {
+    *p = v;
+}
+
+pub fn run_all() -> i64 {
+    let mut a: i64 = 5i64;
+    let mut b: u32 = 7u32;
+    let mut c: usize = 0usize;
+    bump_i64(&mut a);
+    add_u32(&mut b, 3u32);
+    set_usize(&mut c, 17usize);
+    return a + (b as i64) + (c as i64);
+}
+
+pub fn main() -> i32 {
+    let total: i64 = run_all();
+    if total == 42 {
+        println("DEREF_STORE_OK total={}", total);
+        return 0;
+    }
+    return 1;
+}
+`
+	// 1. Check + Lower produces ir.MemStore for *p = v and *p += delta.
+	mod, diags, err := Compile("deref_store.kd", []byte(src))
+	if err != nil || len(diags) > 0 {
+		t.Fatalf("Compile failed: err=%v\n%s", err, RenderDiagnostics([]byte(src), diags))
+	}
+	for _, fnName := range []string{"bump_i64", "add_u32", "set_usize"} {
+		fn := mod.FuncByName(fnName)
+		if fn == nil || len(fn.Body) == 0 {
+			t.Fatalf("missing lowered body for %s", fnName)
+		}
+		if _, isStore := fn.Body[0].(*ir.MemStore); !isStore {
+			t.Fatalf("expected %s body[0] to be *ir.MemStore, got %T", fnName, fn.Body[0])
+		}
+	}
+
+	// 2. Live C23 execution (ftlc -O3 --facts, zero_alloc=true).
+	if ftlcPath, ferr := c23.FindFTLC(); ferr == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		emitOpts := c23.DefaultOptions()
+		rr, rerr := c23.Run(ctx, mod, c23.BuildOptions{
+			FTLCPath:    ftlcPath,
+			OutputPath:  filepath.Join(t.TempDir(), "deref_store"),
+			EmitOptions: &emitOpts,
+		})
+		if rerr != nil {
+			t.Fatalf("c23.Run failed: %v", rerr)
+		}
+		if rr.ExitCode != 0 || strings.TrimSpace(rr.Stdout) != "DEREF_STORE_OK total=42" {
+			t.Fatalf("unexpected C23 output: exit=%d stdout=%q stderr=%q", rr.ExitCode, rr.Stdout, rr.Stderr)
+		}
+		if rr.Build.Receipt != nil {
+			for _, f := range rr.Build.Receipt.Functions {
+				if f.Effects.Allocates != nil {
+					t.Fatalf("expected zero-alloc fn %s, got allocates=%+v", f.Name, f.Effects.Allocates)
+				}
+			}
+		}
+		t.Logf("deref store C23 ELF: %dB zero_alloc=true stdout=%q", rr.Build.BinarySize, strings.TrimSpace(rr.Stdout))
+	}
+
+	// 3. Live WASM32 execution via Node (0 imports) proving lowered *ir.MemStore works on
+	// linear-memory &mut T parameters (note: taking &mut of a scalar local in wasm32 requires
+	// stack-slot spilling in emit/wasm32/codegen.go:1355, outside frontend/).
+	wmod, wdiags, werr := CompileForTarget("deref_store.kd", []byte(src), ir.TargetWasm32, "bump_i64", "add_u32", "set_usize")
+	if werr != nil || len(wdiags) > 0 {
+		t.Fatalf("CompileForTarget(wasm32) failed: err=%v\n%s", werr, RenderDiagnostics([]byte(src), wdiags))
+	}
+	wres, werr := wasm32.Emit(wmod)
+	if werr != nil {
+		t.Fatalf("wasm32.Emit failed: %v", werr)
+	}
+	if nodeBin, nerr := exec.LookPath("node"); nerr == nil {
+		tmp := t.TempDir()
+		pw := filepath.Join(tmp, "deref.wasm")
+		pj := filepath.Join(tmp, "run.js")
+		if err := os.WriteFile(pw, wres, 0o644); err != nil {
+			t.Fatalf("write wasm: %v", err)
+		}
+		js := `const fs = require("fs");
+const exp = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2]))).exports;
+const dv = new DataView(exp.memory.buffer);
+dv.setBigInt64(1024, 5n, true);
+dv.setUint32(1032, 7, true);
+dv.setUint32(1036, 0, true);
+exp.bump_i64(1024);
+exp.add_u32(1032, 3);
+exp.set_usize(1036, 17);
+const a = Number(dv.getBigInt64(1024, true));
+const b = dv.getUint32(1032, true);
+const c = dv.getUint32(1036, true);
+if (a !== 15 || b !== 10 || c !== 17 || a + b + c !== 42) {
+  throw new Error("unexpected values: " + a + "," + b + "," + c);
+}
+console.log("DEREF_WASM_OK=" + (a + b + c));`
+		if err := os.WriteFile(pj, []byte(js), 0o644); err != nil {
+			t.Fatalf("write js: %v", err)
+		}
+		out, oerr := exec.Command(nodeBin, pj, pw).CombinedOutput()
+		if oerr != nil || !strings.Contains(string(out), "DEREF_WASM_OK=42") {
+			t.Fatalf("Node wasm32 failed: %v\n%s", oerr, string(out))
+		}
+		t.Logf("deref store WASM32 OK (%d B, stdout=%q)", len(wres), strings.TrimSpace(string(out)))
+	}
+
+	// 4. Negative check: immutable &i64 and *i64 reject dereference assignment with KD3005.
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{"imm_ref", "pkg bad_ref\npub fn f(ro_ptr: &i64) { *ro_ptr = 1i64; }\n"},
+		{"imm_ptr", "pkg bad_ptr\npub fn f(ro_ptr: *i64) { *ro_ptr = 1i64; }\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, bdiags, berr := Compile(tc.name+".kd", []byte(tc.src))
+			if berr == nil || !hasDiagCode(bdiags, "KD3005") {
+				t.Fatalf("expected KD3005 for %s, got err=%v diags=%+v", tc.name, berr, bdiags)
+			}
+		})
 	}
 }

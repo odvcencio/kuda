@@ -364,6 +364,21 @@ func (l *lowerer) lowerStmt(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 				}
 			}
 			return []ir.Stmt{&ir.IndexSet{Pos: s.Pos, Base: base, Index: idx, Val: rhs}}
+		case *UnaryExpr:
+			if tgt.Op == "*" {
+				addr := l.lowerExpr(fc, tgt.Operand)
+				elemKind := rhs.Type().Kind
+				if addrTy := addr.Type(); (addrTy.Kind == ir.TypeRef || addrTy.Kind == ir.TypePtr) && addrTy.Elem != nil {
+					elemKind = addrTy.Elem.Kind
+				}
+				return []ir.Stmt{&ir.MemStore{
+					Pos:    s.Pos,
+					Kind:   elemKind,
+					Addr:   addr,
+					Offset: 0,
+					Val:    rhs,
+				}}
+			}
 		}
 		return []ir.Stmt{&ir.Eval{Pos: s.Pos, Expr: rhs}}
 

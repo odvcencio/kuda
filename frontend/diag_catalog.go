@@ -118,6 +118,8 @@ func SuggestFix(code, sourceLine string) *AutoFix {
 		patch = "revert widened uses/budget/@shareable or approve explicitly in kuda.lock"
 	case "KD4306":
 		patch = "remove unapproved /unsafe/* row or build hooks before packing .kdmod"
+	case "KD4401":
+		patch = "replace secret branch/lookup/div with branchless bitwise mask `ct_select` (`std::pqc`)"
 	case "KD7001":
 		patch = "batch /gpu commands into a FrameGraph/GPUCommandEncoder outside the loop"
 	case "KD7002":
@@ -843,6 +845,16 @@ var diagCatalog = []DiagDoc{
 		BadExample:  "pkg dep\npub fn raw() uses /unsafe/raw:rw {}\n",
 		GoodExample: "pkg dep\npub fn safe() -> i64 { return 0; }\n",
 		Remediation: "Audit the dependency's new `/unsafe/*` sites before approving the updated envelope in `kuda.lock`.",
+	},
+	{
+		Code:        "KD4401",
+		Category:    "security",
+		Severity:    "error",
+		Title:       "Constant-time timing side-channel violation",
+		Summary:     "A `@constant_time` function (or code handling `secret*` / `@secret` tainted values) leaked secret data through a secret-dependent branch/loop condition (`if`, `switch`, `while`, `for`), a cache-timing table lookup index (`IndexGet`/`IndexSet`), or a variable-time division/modulo (`/` or `%`).",
+		BadExample:  "pkg crypto\n@constant_time\npub fn pick(secret_cond: u32, a: u32, b: u32) -> u32 {\n    if secret_cond != 0 {\n        return a;\n    }\n    return b;\n}\n",
+		GoodExample: "pkg crypto\n@constant_time\npub fn ct_select_u32(secret_mask: u32, a: u32, b: u32) -> u32 {\n    return (a & secret_mask) | (b & ~secret_mask);\n}\n",
+		Remediation: "Replace secret-dependent branches, loop bounds, table indices, and `/` or `%` with branchless bitwise masks (`ct_select` / `std::pqc` primitives) and re-run `VerifyConstantTimeAfterOpt`.",
 	},
 	{
 		Code:        "KD5001",
