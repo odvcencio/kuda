@@ -39,7 +39,9 @@ for arch in amd64 arm64; do
     cp docs/NATIVE.md "$root/README.md"
     git archive "$revision" -- 'stdlib/*.kd' 'x/*.kd' 'kudac/*.kd' grammar/kuda.bin |
         tar -xf - -C "$root/share/kuda"
-    git archive "$revision" -- examples/hello_cell.kd 'examples/workspace_demo/*.kd' examples/workspace_demo/kuda.toml |
+    git archive "$revision" -- examples/hello_cell.kd examples/wc_script.kd \
+        examples/kdgrep/main.kd examples/kdgrep/kuda.toml \
+        'examples/workspace_demo/*.kd' examples/workspace_demo/kuda.toml |
         tar -xf - -C "$root"
     (
         cd "$root"
@@ -69,6 +71,8 @@ for arch in amd64 arm64; do
         [[ $("$app") == $'HELLO_KUDA_TIER1_CELL\n15069632' ]] || die "native program returned unexpected output"
         kuda verify-receipt "$app" "$app.slsa.json" --sbom "$app.cdx.json"
         [[ $(kuda run --target=native --no-cache examples/workspace_demo) == $'WORKSPACE_DEMO_OK\n{"id":7,"value":42,"seq":1}' ]] || die "native package check failed"
+        [[ $(kuda run --target=native examples/wc_script.kd -- BUILD) == "BUILD: 3 lines, $(wc -c <BUILD) bytes" ]] || die "file read check failed"
+        [[ $(kuda run --target=native --no-cache examples/kdgrep -- revision BUILD) == "BUILD:2: revision $revision"$'\nmatches=1' ]] || die "project file search failed"
     )
 done
 [[ $(git rev-parse HEAD) == "$revision" && -z $(git status --porcelain) ]] || die "release inputs changed"

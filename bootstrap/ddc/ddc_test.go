@@ -242,7 +242,7 @@ int main(void) {
   if (!sum.ok || sum.err_code != 0u || sum.member_count != 2u || sum.dep_count != 3u || sum.target_count != 2u || sum.caps_mask != 17ULL) return 1;
   if (!(sum.name_start < sum.name_end && sum.version_start < sum.version_end && sum.edition_start < sum.edition_end)) return 2;
   ManifestSummary ksum = pkg_parse_manifest(mk_sl(KDGREP_TOML, %du));
-  if (!ksum.ok || ksum.target_count != 1u) return 3;
+  if (!ksum.ok || ksum.target_count != 2u) return 3;
   (void)pkg_parse_manifest(m);
   if (pkg_check_ceiling(0u, 0ULL) != 0u || pkg_check_ceiling(0u, 1ULL) != 4305u || pkg_check_ceiling(0u, 1024ULL) != 4306u) return 4;
   if (pkg_check_ceiling(1u, 1ULL) != 0u || pkg_check_ceiling(1u, 2ULL) != 0u || pkg_check_ceiling(1u, 4ULL) != 4305u || pkg_check_ceiling(1u, 2048ULL) != 4306u) return 5;

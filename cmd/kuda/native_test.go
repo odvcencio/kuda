@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/odvcencio/kuda/emit/native"
 	"github.com/odvcencio/kuda/ir"
@@ -118,4 +121,52 @@ func TestNativePreflight(t *testing.T) {
 	if entries, _ := os.ReadDir(dir); len(entries) > 3 {
 		t.Fatal("unexpected artifacts on failure", entries)
 	}
+}
+
+func TestNativeFileTools(t *testing.T) {
+	host, err := native.ParseTarget("host")
+	if err != nil {
+		t.Skip(err)
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", t.TempDir())
+	build := func(src, name string) string {
+		t.Helper()
+		out := filepath.Join(dir, name+host.ExeSuffix())
+		if err := cmdBuild([]string{"--target=native", "--no-cache", "--proof-opt", "-o", out, filepath.Join("..", "..", "examples", src)}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	wc := build("wc_script.kd", "wc")
+	grep := build("kdgrep", "grep")
+	check := func(bin string, code int, want string, args ...string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.Dir = dir
+		got, err := cmd.CombinedOutput()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != code || string(got) != want {
+			t.Errorf("%s %q: got %q (%v), want %q and exit %d", bin, args, got, err, want, code)
+		}
+	}
+	const file = "words κ.txt"
+	write := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(wc, 2, "usage: wc_script <path>\n")
+	check(wc, 1, "missing file: "+file+"\n", file)
+	check(grep, 2, "usage: kdgrep <needle> <path>\n")
+	check(grep, 1, "kdgrep: missing file: "+file+"\n", "λ", file)
+	write("λ one\r\n\nabc\nλ two")
+	check(grep, 0, file+":1: λ one\n"+file+":4: λ two\nmatches=2\n", "λ", file)
+	check(grep, 1, "matches=0\n", "z", file)
+	write(strings.Repeat("a\n", 32768))
+	check(wc, 0, file+": 32768 lines, 65536 bytes\n", file)
+	write(strings.Repeat("a", 65537))
+	check(wc, 12, "", file)
 }
