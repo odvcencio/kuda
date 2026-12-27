@@ -56,7 +56,7 @@ func TestBrowserPlanV2TextureInputs(t *testing.T) {
 		tex := *pixel
 		many[ObjectID(i)] = &tex
 	}
-	if p.snapshotTextures(many, nil) == nil {
+	if p.snapshotTextures(many, nil, nil) == nil {
 		t.Fatal("accepted a plan exceeding the texture command budget")
 	}
 }

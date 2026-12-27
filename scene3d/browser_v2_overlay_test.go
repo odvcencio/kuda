@@ -125,7 +125,7 @@ func TestBrowserPlanV2OverlayMipmapBudget(t *testing.T) {
 	levels := []RGBA8Texture{mipImage(2, 2, 22), mipImage(1, 1, 33)}
 	for count := 1; count <= 2; count++ {
 		p := BrowserPlanV2{ranges: make([]meshRangeV2, n)}
-		if err := p.snapshotTextures(images, map[*RGBA8Texture][]RGBA8Texture{&base: levels[:count]}); err != nil {
+		if err := p.snapshotTextures(images, nil, map[*RGBA8Texture][]RGBA8Texture{&base: levels[:count]}); err != nil {
 			t.Fatal(err)
 		}
 		m := gfx3d.ManifestOptions{Pipelines: []gfx3d.PipelineDescriptor{{ID: 1, WebGPU: &gfx3d.WebGPUState{}}}}
@@ -159,7 +159,7 @@ func TestBrowserPlanV2OverlayByteBudget(t *testing.T) {
 		}
 		for _, excess := range []int{0, 16} {
 			p := BrowserPlanV2{ranges: make([]meshRangeV2, 3), vertices: slab[:limit-reserved+excess]}
-			if err := p.snapshotTextures(images, chains); err != nil {
+			if err := p.snapshotTextures(images, nil, chains); err != nil {
 				t.Fatal(err)
 			}
 			m := gfx3d.ManifestOptions{Pipelines: []gfx3d.PipelineDescriptor{{ID: 1, WebGPU: &gfx3d.WebGPUState{}}}}

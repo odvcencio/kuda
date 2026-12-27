@@ -560,9 +560,13 @@ func (e WebGPUBinding) acceptsView(view, texture []uint32) bool {
 	if e.StorageFormat != 0 {
 		return usage&GpuTextureStorage != 0 && format == e.StorageFormat && view[5] == 1
 	}
+	return usage&GpuTextureBinding != 0 && e.acceptsSampleFormat(format)
+}
+
+func (e WebGPUBinding) acceptsSampleFormat(format uint32) bool {
 	// KGPU views select all aspects, so a combined depth/stencil view
 	// cannot act as a depth-only shader resource.
-	if usage&GpuTextureBinding == 0 || format == GpuFormatDepth24PlusStencil8 {
+	if (e.SampleFormat != 0 && e.SampleFormat != format) || format == GpuFormatDepth24PlusStencil8 {
 		return false
 	}
 	switch e.SampleType {
@@ -571,7 +575,7 @@ func (e WebGPUBinding) acceptsView(view, texture []uint32) bool {
 	case "depth":
 		return isDepthFormat(format)
 	case "unfilterable-float":
-		return format != GpuFormatR32Uint
+		return (isColorFormat(format) || isDepthFormat(format)) && format != GpuFormatR32Uint
 	default:
 		return isColorFormat(format) && format != GpuFormatR32Uint
 	}

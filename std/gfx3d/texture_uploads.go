@@ -7,7 +7,7 @@ import (
 	"slices"
 )
 
-// TextureUploadV2 declares a persistent, single-layer RGBA8 sRGB texture.
+// TextureUploadV2 declares a persistent, single-layer RGBA8 texture.
 // MipLevels includes the base image. Handles must use increasing slot IDs.
 type TextureUploadV2 struct {
 	Handle, Width, Height, MipLevels uint32
@@ -22,8 +22,28 @@ func (t TextureUploadV2) descriptor() [8]uint32 {
 // one or more whole images, with no render pass or surface. The original
 // manifest and the caller's descriptors are independent of the result.
 func (m *GraphManifest) WithTextureUploads(textures []TextureUploadV2) (*GraphManifest, error) {
+	return m.WithTextureUploadFormats(textures, nil)
+}
+
+// WithTextureUploadFormats seals the same upload sequence with an explicit
+// GpuFormatRGBA8 or GpuFormatRGBA8SRGB per texture. A nil slice or an
+// all-sRGB list preserves the WithTextureUploads manifest byte for byte.
+func (m *GraphManifest) WithTextureUploadFormats(textures []TextureUploadV2, formats []uint32) (*GraphManifest, error) {
 	if !m.valid() || len(m.passes) == 0 || len(m.uploads) != 0 || len(textures) == 0 || len(textures) > math.MaxUint16 {
 		return nil, fmt.Errorf("invalid texture upload manifest")
+	}
+	if formats != nil && len(formats) != len(textures) {
+		return nil, fmt.Errorf("expected one upload format per texture")
+	}
+	version := uint32(1)
+	for i, f := range formats {
+		switch f {
+		case GpuFormatRGBA8:
+			version = 2
+		case GpuFormatRGBA8SRGB:
+		default:
+			return nil, fmt.Errorf("invalid texture upload format at %d", i)
+		}
 	}
 	var slot uint16
 	for i, t := range textures {
@@ -36,12 +56,26 @@ func (m *GraphManifest) WithTextureUploads(textures []TextureUploadV2) (*GraphMa
 	derived := *m
 	derived.uploads = slices.Clone(textures)
 	b := append(m.CanonicalBytes(), "KTEX"...)
-	b = append(b, gpuBytes(1, uint32(len(textures)))...)
-	for _, t := range textures {
+	b = append(b, gpuBytes(version, uint32(len(textures)))...)
+	if version == 2 {
+		derived.uploadFormats = slices.Clone(formats)
+	}
+	for i, t := range textures {
 		b = append(b, gpuBytes(t.Handle, t.Width, t.Height, t.MipLevels)...)
+		if version == 2 {
+			b = append(b, gpuBytes(formats[i])...)
+		}
 	}
 	derived.canonical, derived.Digest = b, sha256.Sum256(b)
 	return &derived, nil
+}
+
+func (m *GraphManifest) uploadDescriptor(i int) [8]uint32 {
+	d := m.uploads[i].descriptor()
+	if m.uploadFormats != nil {
+		d[4] = m.uploadFormats[i]
+	}
+	return d
 }
 
 // The only valid prefix is a declared texture followed by exactly one
@@ -61,7 +95,7 @@ func (v *gpuValidation) validateTextureUploads() error {
 	}
 	for len(records) > 0 {
 		r := records[0]
-		if v.uploaded >= len(all) || r.Opcode != GpuResTexture || [8]uint32(r.Words) != all[v.uploaded].descriptor() {
+		if v.uploaded >= len(all) || r.Opcode != GpuResTexture || [8]uint32(r.Words) != v.m.uploadDescriptor(v.uploaded) {
 			return &ReplayError{v.f.FrameID, r.Offset, r.Opcode, "unexpected staged texture"}
 		}
 		t := all[v.uploaded]
@@ -91,8 +125,8 @@ func (v *gpuValidation) requireTextureUploads() error {
 		// Validate dependent views and groups against the sealed descriptors.
 		// The actual player must own every resource before any pass may run.
 		v.uploaded = len(v.m.uploads)
-		for _, t := range v.m.uploads {
-			w := t.descriptor()
+		for i, t := range v.m.uploads {
+			w := v.m.uploadDescriptor(i)
 			v.live[t.Handle] = &gpuResource{op: GpuResTexture, w: w[:], staged: true}
 			v.generations[uint16(t.Handle)] = uint16(t.Handle >> 16)
 		}

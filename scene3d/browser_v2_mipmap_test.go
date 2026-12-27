@@ -232,7 +232,7 @@ func TestBrowserPlanV2MipmapCommandLimit(t *testing.T) {
 		images[ObjectID(i)] = &image
 		chains[&image] = level
 	}
-	if err := plan.snapshotTextures(images, chains); err == nil || !strings.Contains(err.Error(), "record limits") {
+	if err := plan.snapshotTextures(images, nil, chains); err == nil || !strings.Contains(err.Error(), "record limits") {
 		t.Fatalf("mip uploads omitted from record budget: %v", err)
 	}
 }

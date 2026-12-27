@@ -291,6 +291,110 @@ func TestBrowserWGPUSceneTextures(t *testing.T) {
 	}
 }
 
+// A shared linear map must survive pose edits and epoch replacement without
+// changing any sRGB albedo or making the draw wait for a separate queue.
+func TestBrowserWGPUSceneORM(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := scene3d.BuildDefaultDemoScene()
+	row := []float32{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}
+	check(s.SetInstanceTransforms(0, row))
+	palette := []gfx3d.Mat4f{gfx3d.IdentityMat4()}
+	skin := scene3d.BrowserSkinV2{Influences: make([]scene3d.SkinVertex, len(s.Objects[0].Mesh.Vertices)), Palette: palette}
+	for i := range skin.Influences {
+		skin.Influences[i].Weights[0] = 1
+	}
+	cloth := &scene3d.RGBA8Texture{Width: 1, Height: 1, Pixels: []byte{2, 86, 95, 255}}
+	trim := &scene3d.RGBA8Texture{Width: 1, Height: 1, Pixels: []byte{242, 179, 61, 255}}
+	finish := &scene3d.RGBA8Texture{Width: 2, Height: 1, Pixels: []byte{255, 230, 0, 0, 255, 36, 10, 0}}
+	caps := gfx3d.ReplayCapabilities{SurfaceWidth: 16, SurfaceHeight: 16, SurfaceFormat: gfx3d.GpuFormatBGRA8SRGB}
+	opts := scene3d.BrowserPlanOptionsV2{
+		BaseColorTextures:   map[scene3d.ObjectID]*scene3d.RGBA8Texture{0: cloth, 1: trim, 2: cloth, 3: trim},
+		ORMTextures:         map[scene3d.ObjectID]*scene3d.RGBA8Texture{0: finish, 1: finish, 2: finish, 3: finish},
+		Skins:               map[scene3d.ObjectID]scene3d.BrowserSkinV2{0: skin},
+		Overlay:             scene3d.BrowserDepthOverlayV2{Objects: []scene3d.ObjectID{3}},
+		TextureStagingBytes: 16,
+	}
+	plan, err := scene3d.BuildBrowserPlanV2WithOptions(s, caps, opts)
+	check(err)
+	device, ctx, calls := gfx3d.BrowserTestDevice(t)
+	player, err := gfx3d.NewBrowserWGPUPlayer(device, ctx, caps.SurfaceFormat, plan.Manifest, gfx3d.DeviceLimits{})
+	check(err)
+	t.Cleanup(player.Close)
+	id := uint64(1)
+	for epoch := uint32(1); epoch <= 2; epoch++ {
+		id, err = plan.PrepareTextures(id, epoch, player.Replay)
+		check(err)
+		n := int(epoch)
+		if len(calls["writeTexture"]) != 3*n {
+			t.Fatal("missing staged textures")
+		}
+		// Read the final transfer before the queue reuses its staging array.
+		transferred := make([]byte, 8)
+		js.CopyBytesToGo(transferred, calls["writeTexture"][3*n-1][1])
+		if !bytes.Equal(transferred, finish.Pixels) {
+			t.Fatalf("changed ORM bytes %v", transferred)
+		}
+		draw := func() uint64 {
+			t.Helper()
+			wire, err := plan.Frame(id, epoch)
+			check(err)
+			receipt, err := player.Replay(wire)
+			check(err)
+			id++
+			if receipt.Draws != 4 {
+				t.Fatalf("missing draw: %+v", receipt)
+			}
+			return receipt.UploadedBytes
+		}
+		if draw() == 0 {
+			t.Fatal("missing setup")
+		}
+		palette[0][12] += 1
+		check(plan.SetSkinPalette(0, palette))
+		if draw() != 64 || draw() != 0 {
+			t.Fatal("pose edit should upload only one matrix")
+		}
+
+		if len(calls["writeTexture"]) != 3*n || len(calls["createTexture"]) != 4*n || len(calls["createSampler"]) != n {
+			t.Fatal("expected one copy per texture and epoch")
+		}
+		for i, format := range []string{"rgba8unorm-srgb", "rgba8unorm-srgb", "rgba8unorm"} {
+			if got := calls["createTexture"][4*(n-1)+i][0].Get("format").String(); got != format {
+				t.Fatalf("texture %d: got %q, want %q", i, got, format)
+			}
+		}
+		layout := calls["createBindGroupLayout"][4*n-3][0].Get("entries")
+		if layout.Length() != 4 || layout.Index(3).Get("binding").Int() != 3 || layout.Index(3).Get("texture").IsUndefined() {
+			t.Fatal("missing ORM view layout")
+		}
+		// Both main bind groups and the overlay refer to the same live view.
+		var first js.Value
+		groups := 0
+		for _, call := range calls["createBindGroup"][5*(n-1):] {
+			entries := call[0].Get("entries")
+			if entries.Length() != 4 {
+				continue
+			}
+			view := entries.Index(3).Get("resource")
+			if groups == 0 {
+				first = view
+			}
+			if view.IsUndefined() || !first.Equal(view) || view.Equal(entries.Index(1).Get("resource")) {
+				t.Fatal("incorrect image sharing")
+			}
+			groups++
+		}
+		if groups != 3 {
+			t.Fatalf("got %d material groups", groups)
+		}
+	}
+}
+
 func TestBrowserWGPUSceneInstances(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
