@@ -118,6 +118,7 @@ func TestSceneMeshInterop(t *testing.T) {
 		t.Fatal("trailing packet data")
 	}
 	cases := meshCases(packets)
+	cases = append(cases, meshDrawCountCases(t, bin, packets)...)
 	var wire, trace []byte
 	for _, tc := range cases {
 		wire = le.AppendUint32(wire, uint32(len(tc.packet)))
@@ -130,7 +131,7 @@ func TestSceneMeshInterop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var frames [][]byte
+	var frames, countFrames [][]byte
 	for _, tc := range cases {
 		if len(out) < 4 {
 			t.Fatalf("%s: missing result", tc.name)
@@ -145,11 +146,14 @@ func TestSceneMeshInterop(t *testing.T) {
 		trace = le.AppendUint32(trace, uint32(size))
 		trace = append(trace, tc.packet...)
 		trace = append(trace, out[:size]...)
-		if tc.valid {
+		if tc.valid && le.Uint32(tc.packet[16:]) >= countEpoch {
+			countFrames = append(countFrames, out[:size])
+		} else if tc.valid {
 			frames = append(frames, out[:size])
 		}
 		out = out[size:]
 	}
+	checkMeshDrawCounts(t, frames[0], countFrames)
 	if len(out) != 0 {
 		t.Fatal("extra native frame data")
 	}
@@ -168,7 +172,7 @@ func TestSceneMeshInterop(t *testing.T) {
 		}
 		cmd := exec.Command(node, "--input-type=module")
 		cmd.Dir = dir
-		cmd.Stdin = bytes.NewReader(bytes.Join([][]byte{bundle.JS, []byte(meshBrowser)}, []byte("\n")))
+		cmd.Stdin = bytes.NewReader(bytes.Join([][]byte{bundle.JS, []byte(meshBrowser), []byte(meshCountBrowser)}, []byte("\n")))
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("mesh browser: %v\n%s", err, out)
 		}
@@ -308,6 +312,14 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    if (argv[1][0]=='c') {
+        kd_slice_mut_u8 b = {packet,56};
+        if (mesh_count_packet(b,102,10,0,1) || mesh_count_packet(b,102,10,4,0) ||
+            mesh_count_packet(b,102,10,1,16380) || !mesh_count_packet(b,102,10,1,16379) ||
+            mesh_count_packet((kd_slice_mut_u8){packet,55},102,10,1,1)) return 4;
+        size_t n = mesh_count_packet(b,102,10,1,1);
+        return n != 56 || write(1,packet,n) != n;
+    }
     uint32_t n, size;
     while (read(0,&n,4) == 4) {
         if (n > sizeof packet || read(0,&size,4) != 4 || size > sizeof frame) return 2;
@@ -328,6 +340,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 const wasm = readFileSync("mesh.wasm"), trace = readFileSync("mesh.trace");
 const {instance:{exports:x}} = await WebAssembly.instantiate(wasm);
+const countPackets = [];
 const slice = (p,n) => BigInt(p)|(BigInt(n)<<32n);
 const base = x.memory.grow(1)*65536, input = base+4096, output = base+8192;
 const bytes = new Uint8Array(x.memory.buffer), packets = [], expected = [], encoded = [];
@@ -341,6 +354,11 @@ for (let p=0; p<trace.length;) {
   p += 12+size;
   if (n) {
     assert.ok(trace.subarray(p,p+n).equals(bytes.subarray(output,output+n)),"frame at "+p);
+    if (packet.readUInt32LE(16) >= 10) {
+      countPackets.push([packet,n]);
+      p += n;
+      continue;
+    }
     packets.push(packet);
     encoded.push(trace.subarray(p,p+n));
     expected.push(n);

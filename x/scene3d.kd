@@ -400,7 +400,11 @@ func GpuOpSubmit(mut b: []mut u8) -> u32 {
 }
 
 // Keep two 1 KiB banks. Decode into the second bank and commit only after
-// the output fits. Each object retains row count, color flag and draw mode.
+// the output fits. Each object retains row capacity, color flag and draw mode.
+// Even without headers, 1 MiB / 64 bytes = 16,384 rows. The low 16 bits
+// always fit capacity, leaving the high 16 bits for the v2 active count.
+const rowCapacityMask: u32 = 0xffff
+
 func SceneInit(mut state: []mut u8) -> bool {
     if state.len < 2048 { return false; }
     zero(state, 0, 2048)
@@ -493,10 +497,12 @@ func applySceneRecords(mut state: []mut u8, packet: []u8, version: u32) -> bool 
         let slot = 32+12*(obj as usize)
         if setup {
             if first != 0 { return false; }
-            put(state, 1024+slot, count)
+            var rows = count
+            if version == 2 { rows = count | (count << 16); }
+            put(state, 1024+slot, rows)
             put(state, 1028+slot, color)
         } else {
-            if color != word(old, slot+4) || first+count > word(old, slot) { return false; }
+            if color != word(old, slot+4) || first+count > (word(old, slot) & rowCapacityMask) { return false; }
         }
         let n = (count*(64+16*color)) as usize
         p = p+@sizeof(InstanceDelta)
@@ -505,9 +511,8 @@ func applySceneRecords(mut state: []mut u8, packet: []u8, version: u32) -> bool 
         prev = obj
         p = p+n
     }
-    if version == 2 && setup {
-        put(state, 1028, p as u32)
-        return true
+    if version == 2 && (setup || p != packet.len) {
+        return stageMeshDrawCounts(state[1024..2048], packet, p, setup)
     }
     return p == packet.len
 }
@@ -701,6 +706,49 @@ func SceneBeginMeshWire(mut b: []mut u8, id: u64, epoch: u32, objects: u32, came
     return p
 }
 
+// Optional ordered records follow all row writes. The tag disambiguates
+// object IDs from the surface width (1..4096) in an epoch snapshot.
+const meshDrawCountTag: u32 = 0x80000000
+
+func ScenePutMeshDrawCount(mut b: []mut u8, p: usize, obj: u32, count: u32) -> usize {
+    if p < @sizeof(SceneSyncHeader) || p%4 != 0 || p > SceneMaxPacketBytes-8 || p+8 > b.len { return 0; }
+    let h = b.as_bytes()
+    if word(h, @offsetof(SceneSyncHeader, version)) != 2 || count > SceneMaxInstanceRows(0) { return 0; }
+    if obj == 0 || obj > 64 || obj > word(h, @offsetof(SceneSyncHeader, objects)) { return 0; }
+    put(b, p, meshDrawCountTag | obj)
+    put(b, p+4, count)
+    return p+8
+}
+
+func stageMeshDrawCounts(mut next: []mut u8, packet: []u8, start: usize, setup: bool) -> bool {
+    let staged = next.as_bytes()
+    let objects = word(staged, 20)
+    // Track visible objects across deltas for exact KGPU command sizing.
+    var visible = word(staged, 28)
+    if setup { visible = objects; }
+    var p = start
+    var prev: u32 = 0
+    while p+8 <= packet.len {
+        let tagged = word(packet, p)
+        if (tagged & meshDrawCountTag) == 0 { break; }
+        let obj = tagged ^ meshDrawCountTag
+        if obj <= prev || obj > objects { return false; }
+        let slot = 32+12*(obj as usize)
+        let rows = word(staged, slot)
+        let capacity = rows & rowCapacityMask
+        let count = word(packet, p+4)
+        if count > capacity { return false; }
+        if (rows >> 16) == 0 && count != 0 { visible = visible+1; }
+        if (rows >> 16) != 0 && count == 0 { visible = visible-1; }
+        put(next, slot, capacity | (count << 16))
+        prev = obj
+        p = p+8
+    }
+    put(next, 28, visible)
+    if setup { put(next, 4, p as u32); }
+    return setup || p == packet.len
+}
+
 // Check dimensions before multiplying. Even on wasm32 the largest product
 // here fits in usize. The entire snapshot still has to fit in one MiB.
 func atlasBytes(width: u32, height: u32, w: u32, h: u32) -> usize {
@@ -879,7 +927,9 @@ func meshDraw(mut b: []mut u8, next: []u8, objects: usize, meta: []u8) {
         for i in 0..objects {
             let slot = 32+12*(i+1)
             if word(next, slot+8) == (phase as u32) {
-                let count = word(next, slot)
+                let rows = word(next, slot)
+                let count = rows >> 16
+                if count == 0 { continue; }
                 let rgba = word(next, slot+4)
                 let pipe = 2*(phase as u32)+rgba
                 let obj = i as u32
@@ -891,7 +941,7 @@ func meshDraw(mut b: []mut u8, next: []u8, objects: usize, meta: []u8) {
                 put(b, dynamic, 256*obj)
                 GpuOpSetBindGroup(b, 0, meshGroupBase+pipe, 1, dynamic as u32)
                 GpuOpSetVertexBuffer(b, 0, vertexBase+obj, 0, word(meta, i*12))
-                GpuOpSetVertexBuffer(b, 1, instanceBase+1+obj, 0, count*(64+16*rgba))
+                GpuOpSetVertexBuffer(b, 1, instanceBase+1+obj, 0, (rows & rowCapacityMask)*(64+16*rgba))
                 GpuOpSetIndexBuffer(b, meshIndexBase+obj, format, 0, indices*(2+2*format))
                 GpuOpDrawIndexed(b, indices, count, 0, 0, 0)
             }
@@ -914,7 +964,7 @@ func SceneEncodeMeshFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) 
     let start = word(next, 4) as usize
     let writes = objects*word(packet, 24)+word(packet, 28)+word(packet, 32)+word(packet, 36)
     // Surface, pass, end and submit, plus six commands per indexed draw.
-    var commands: usize = 64+24*(writes as usize)+144*(objects as usize)
+    var commands: usize = 64+24*(writes as usize)+144*(word(next, 28) as usize)
     var flags: u32 = 1
     var base: usize = 2048
     if setup {
