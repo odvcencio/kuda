@@ -296,7 +296,12 @@ func (f *formatter) formatFnDecl(x *FnDecl) {
 	f.formatAttrs(x.Attrs)
 	f.writeIndent()
 	tp := formatTypeParams(x.TypeParams, x.TypeParamSpecs)
-	if x.Receiver != nil {
+	if x.BenchName != "" {
+		fmt.Fprintf(&f.b, "bench %q", x.BenchName)
+		if len(x.Params) > 0 {
+			fmt.Fprintf(&f.b, " (%s)", formatParams(x.Params))
+		}
+	} else if x.Receiver != nil {
 		fmt.Fprintf(&f.b, "func (%s) %s%s(%s)", formatParams([]ParamDecl{*x.Receiver}), x.Name, tp, formatParams(x.Params))
 	} else {
 		fmt.Fprintf(&f.b, "func %s%s(%s)", x.Name, tp, formatParams(x.Params))

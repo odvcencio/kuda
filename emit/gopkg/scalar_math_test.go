@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/odvcencio/kuda/check"
@@ -195,6 +196,7 @@ func TestScalarMathGoPkgAliasedCallIsExternal(t *testing.T) {
 	const src = `pkg scalar
 import geometry as math
 func Custom(x: bool) -> f64 { return math.abs(x) }
+func Aliased(x: f64) -> [2]f64 { return [math.sin(x), math.cos(x)] }
 `
 	mod, diags, err := frontend.Compile("scalar.kd", []byte(src))
 	if err != nil {
@@ -204,6 +206,20 @@ func Custom(x: bool) -> f64 { return math.abs(x) }
 	call, ok := ret.Val.(*ir.Call)
 	if !ok || !call.IsExtern || call.FuncName != "geometry::abs" {
 		t.Fatalf("aliased external lowered as %#v", ret.Val)
+	}
+	// The unresolved import must retain both external calls even with an
+	// otherwise eligible literal.
+	out := t.TempDir()
+	if _, err := gopkg.Emit(mod, out, gopkg.Options{PureGoOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	generated, err := os.ReadFile(filepath.Join(out, "scalar_mir_purego.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := string(generated)
+	if strings.Contains(code, "math.Sincos(") || !strings.Contains(code, "geometrysin(x)") || !strings.Contains(code, "geometrycos(x)") {
+		t.Fatal("an aliased function was replaced by a builtin")
 	}
 }
 
@@ -228,6 +244,127 @@ func Custom() -> f64 { return max(true, 2.0) }
 import "testing"
 func TestCustom(t *testing.T) {
     if Custom() != 25 { t.Fatal("builtin replaced user function") }
+}
+`)
+}
+
+func TestScalarMathGoPkgPairedSincos(t *testing.T) {
+	const source = `pkg scalar
+@repr(c)
+struct Axis {
+    sine: f64,
+    cosine: f64,
+}
+func Pair(angle: f64) -> [2]f64 { return [math.sin(angle), math.cos(angle)] }
+func Local(angle: f64) -> [2]f64 {
+    let pair = [math.sin(angle), math.cos(angle)]
+    return pair
+}
+func Turn(angle: f64) -> Axis {
+    if angle == 0.0 {
+        return Axis.{ sine: 0.0, cosine: 1.0 }
+    }
+    return Axis.{ sine: math.sin(angle), cosine: math.cos(angle) }
+}
+func Half(angle: f64) -> [2]f64 {
+    let a = angle * 0.5
+    let y = sin(a)
+    let w = cos(a)
+    return [y, w]
+}
+`
+	mod, diags, err := frontend.Compile("scalar.kd", []byte(source))
+	if err != nil {
+		t.Fatal(frontend.RenderDiagnostics([]byte(source), diags))
+	}
+	runScalarMathGoPkg(t, mod, `package scalar
+import (
+    "math"
+    "os"
+    "strings"
+    "testing"
+)
+func TestResults(t *testing.T) {
+    source, err := os.ReadFile("scalar_mir_purego.go")
+    if err != nil { t.Fatal(err) }
+    if strings.Count(string(source), "kdPureSincos64(") != 5 || !strings.Contains(string(source), "math.Sincos(") {
+        t.Fatal("expected a shared paired trig helper and four paired calls")
+    }
+    bits := math.Float64bits
+    check := func(x, s, c float64) {
+        t.Helper()
+        if bits(s) != bits(math.Sin(x)) || bits(c) != bits(math.Cos(x)) {
+            t.Fatalf("angle %#x: got [%#x %#x], want [%#x %#x]", bits(x), bits(s), bits(c), bits(math.Sin(x)), bits(math.Cos(x)))
+        }
+    }
+    for _, x := range []float64{0, math.Copysign(0, -1), .5, -1.18, math.Pi/2, math.Pi, math.SmallestNonzeroFloat64,
+        math.MaxFloat64, math.Inf(1), math.Inf(-1), math.Float64frombits(0xfff8000000000042), math.Float64frombits(0x7ff0000000000003)} {
+        p := Pair(x)
+        check(x, p[0], p[1])
+        local := Local(x)
+        check(x, local[0], local[1])
+        a := Turn(x)
+        if x == 0 { check(0, a.Sine, a.Cosine) } else { check(x, a.Sine, a.Cosine) }
+        h := Half(x)
+        check(x*0.5, h[0], h[1])
+    }
+}
+`)
+}
+
+func TestScalarMathGoPkgSeparateTrig(t *testing.T) {
+	const source = `pkg scalar
+func sin(x: f64) -> f64 { return x + 7.0 }
+func Shadow(x: f64) -> [2]f64 { return [sin(x), cos(x)] }
+func Distinct(x: f64, y: f64) -> [2]f64 { return [math.sin(x), math.cos(y)] }
+func Small(x: f32) -> [2]f32 { return [math.sin(x), math.cos(x)] }
+func Reserved(kdPureSincos64: f64) -> [2]f64 {
+    return [math.sin(kdPureSincos64), math.cos(kdPureSincos64)]
+}
+func Intervening(x: f64) -> [2]f64 {
+    let s = math.sin(x)
+    let t = x * x
+    let c = math.cos(x)
+    return [s, t + c]
+}
+func Changed(x: f64) -> [2]f64 {
+    var a = x
+    a = math.sin(a)
+    let c = math.cos(a)
+    return [a, c]
+}
+func advance(v: []mut f64) -> f64 {
+    v[0] = v[0] + 1.0
+    return v[0]
+}
+func Twice(v: []mut f64) -> [2]f64 {
+    return [math.sin(advance(v)), math.cos(advance(v))]
+}
+`
+	mod, diags, err := frontend.Compile("scalar.kd", []byte(source))
+	if err != nil {
+		t.Fatal(frontend.RenderDiagnostics([]byte(source), diags))
+	}
+	runScalarMathGoPkg(t, mod, `package scalar
+import (
+    "math"
+    "os"
+    "strings"
+    "testing"
+)
+func TestResults(t *testing.T) {
+    source, err := os.ReadFile("scalar_mir_purego.go")
+    if err != nil { t.Fatal(err) }
+    if strings.Contains(string(source), "math.Sincos(") { t.Fatal("unrelated calls paired") }
+    if Shadow(1) != [2]float64{8, math.Cos(1)} || Distinct(1, 2) != [2]float64{math.Sin(1), math.Cos(2)} ||
+        Small(1) != [2]float32{float32(math.Sin(1)), float32(math.Cos(1))} ||
+        Reserved(1) != [2]float64{math.Sin(1), math.Cos(1)} ||
+        Intervening(1) != [2]float64{math.Sin(1), 1 + math.Cos(1)} ||
+        Changed(1) != [2]float64{math.Sin(1), math.Cos(math.Sin(1))} {
+        t.Fatal("shadow, operand, precision or local update changed")
+    }
+    v := []float64{0}
+    if Twice(v) != [2]float64{math.Sin(1), math.Cos(2)} || v[0] != 2 { t.Fatal("call evaluation changed") }
 }
 `)
 }

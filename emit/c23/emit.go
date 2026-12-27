@@ -18,6 +18,12 @@ import (
 
 // Options configures deterministic C23 code emission.
 type Options struct {
+	// Observe enables private hooks supplied by the measurement harness only.
+	// Site IDs are 1-based indices into Result.Sites.
+	Observe bool
+	// FactEntry links a test or benchmark as the entrypoint of an
+	// uninstrumented FTLC receipt build. The resulting file is never run.
+	FactEntry string
 	// Durable records and replays external calls through a private KDJ1 journal.
 	Durable bool
 	// Debug preserves repeated statement locations and hides absolute source paths.
@@ -60,7 +66,13 @@ func DefaultOptions() Options {
 }
 
 // Result holds deterministic generated C23 source and emission metadata.
+type Site struct {
+	Function string
+	Pos      ir.Pos
+}
+
 type Result struct {
+	Sites        []Site
 	Source       string
 	SourceSHA256 string
 	CapTable     []ir.UsesRow
@@ -194,7 +206,20 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 	}
 
 	// Emit C `int main(void)` entrypoint wrapper if needed.
-	if opts.EmitMainWrapper {
+	if opts.FactEntry != "" {
+		fn := e.funcsByNam[opts.FactEntry]
+		if fn == nil || len(fn.Params) > 1 || (len(fn.Params) == 1 && fn.Params[0].Type != ir.TyUsize) {
+			return nil, fmt.Errorf("invalid measurement entrypoint %q", opts.FactEntry)
+		}
+		name := e.funcCNames[opts.FactEntry]
+		fmt.Fprintf(&b, "int main(void) { __typeof__(&%s) volatile entry = &%s; ", name, name)
+		if len(fn.Params) == 1 {
+			b.WriteString("volatile size_t n = 1; (void)entry(n);")
+		} else {
+			b.WriteString("(void)entry();")
+		}
+		b.WriteString(" return 0; }\n")
+	} else if opts.EmitMainWrapper {
 		e.emitMainWrapper(&b)
 	}
 	b.WriteString("#pragma GCC diagnostic pop\n")
@@ -202,6 +227,7 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 	src := b.String()
 	sum := sha256.Sum256([]byte(src))
 	return &Result{
+		Sites:        e.sites,
 		Source:       src,
 		SourceSHA256: hex.EncodeToString(sum[:]),
 		CapTable:     e.capTable,
@@ -211,6 +237,7 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 }
 
 type emitter struct {
+	sites        []Site
 	mod          *ir.Module
 	opts         Options
 	freestanding bool
@@ -889,7 +916,7 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 				x.FuncName == "fs.rename", x.FuncName == "fs.sync_dir", x.FuncName == "fs.mkdir_all",
 				x.FuncName == "fs.close":
 				feat.needDurableFS = true
-			case x.FuncName == "net::listen", x.FuncName == "net::local_port", x.FuncName == "net::accept",
+			case netPrimitive(x.FuncName), x.FuncName == "net::listen", x.FuncName == "net::local_port", x.FuncName == "net::accept",
 				x.FuncName == "net::accept_timeout", x.FuncName == "net::dial", x.FuncName == "net::read",
 				x.FuncName == "net::read_timeout", x.FuncName == "net::write", x.FuncName == "net::close",
 				x.FuncName == "net.listen", x.FuncName == "net.local_port", x.FuncName == "net.accept",
@@ -1562,6 +1589,14 @@ func (e *emitter) emitFuncForwardDecls(b *strings.Builder) {
 	}
 }
 
+func (e *emitter) observe(pos ir.Pos) int {
+	if pos.File == "" {
+		pos.File = e.mod.SourceFile
+	}
+	e.sites = append(e.sites, Site{e.curFunc.Name, pos})
+	return len(e.sites)
+}
+
 func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 	e.curFunc = fn
 	e.deferStk = nil
@@ -1639,6 +1674,16 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 	}
 
 	// Declare stack-backed channel slots and all non-param locals zero-initialized up front.
+	if e.opts.Observe {
+		site := e.observe(fn.Pos)
+		fmt.Fprintf(b, "    KD_OBSERVE(%d);\n", site)
+		for _, attr := range fn.Attrs {
+			if attr == "realtime" || strings.HasPrefix(attr, "performance(") {
+				fmt.Fprintf(b, "    KD_TIMED(%d);\n", site)
+				break
+			}
+		}
+	}
 	e.emitChanSlotDecls(b, chOrder, 1)
 	for _, l := range fn.Locals {
 		if l.Type.Kind == ir.TypeVoid {
@@ -1851,6 +1896,9 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 	}
 	e.emitLineDirective(b, st.StmtPos())
 	ind := indentStr(depth)
+	if e.opts.Observe && st.StmtPos().Line > 0 {
+		fmt.Fprintf(b, "%sKD_LINE(%d);\n", ind, e.observe(st.StmtPos()))
+	}
 
 	switch s := st.(type) {
 	case *ir.LocalSet:
@@ -2148,12 +2196,23 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		// Hoist bound into a local before the loop so ftlc -O3 sees a counted loop for AVX2 vectorization!
 		fmt.Fprintf(b, "%sconst %s %s = (%s)(%s);\n", ind, itemCT, endVar, itemCT, endStr)
 		itemRef := e.localRef(item)
+		// Check the induction variable once on exit. A counter inside the
+		// timed loop would distort tight kernels and inhibit vectorization.
+		start, zero := s.Start.(*ir.ConstInt)
+		end, bound := s.End.(*ir.LocalGet)
+		measured := e.opts.Observe && !s.Inclusive && zero && start.Val == 0 && bound && end.LocalID == 0 && slices.Contains(e.curFunc.Attrs, "bench.context")
+		if measured {
+			fmt.Fprintf(b, "%skd_bench_loop_begin();\n", ind)
+		}
 		fmt.Fprintf(b, "%sfor (%s = (%s)(%s); %s %s %s; %s++) {\n",
 			ind, itemRef, itemCT, startStr, itemRef, cmp, endVar, itemRef)
 		if err := e.emitStmts(b, s.Body, depth+1); err != nil {
 			return err
 		}
 		fmt.Fprintf(b, "%s}\n", ind)
+		if measured {
+			fmt.Fprintf(b, "%skd_bench_loop_end(%s);\n", ind, itemRef)
+		}
 		return nil
 
 	case *ir.Switch:
@@ -3396,6 +3455,17 @@ func (e *emitter) emitCallArgs(x *ir.Call, args []string) (string, error) {
 			return fmt.Sprintf("({ %s _kd_view = (%s); (kd_slice_u8){ .ptr = _kd_view.ptr, .len = _kd_view.len }; })",
 				e.cType(x.Args[0].Type()), args[0]), nil
 		}
+	case "bench::ResetTimer", "bench::StopTimer", "bench::Consume":
+		if e.opts.FactEntry != "" {
+			if x.FuncName == "bench::Consume" && len(args) == 1 {
+				return fmt.Sprintf("({ volatile __typeof__(%s) _kd_sink = (%s); (void)_kd_sink; })", args[0], args[0]), nil
+			}
+			return "((void)0)", nil
+		}
+		if !e.opts.Observe {
+			return "", fmt.Errorf("benchmark context requires kuda test --bench")
+		}
+		return "kd_bench_" + strings.TrimPrefix(x.FuncName, "bench::") + "(" + strings.Join(args, ",") + ")", nil
 	case "print", "fmt::print":
 		return e.emitPrintCall(1, false, x.Args, args), nil
 	case "println", "fmt::println", "io::println":
@@ -3717,6 +3787,11 @@ func (e *emitter) emitCallArgs(x *ir.Call, args []string) (string, error) {
 			return e.wrapIOResVal(x.Ty, "kd_io_res_usize",
 				e.emitIOBufCall("kd_net_write", []string{fmt.Sprintf("(int32_t)(%s)", args[0])}, x.Args[1].Type(), args[1], false)), nil
 		}
+	case "net::dial_timeout", "net::write_timeout", "net::shutdown", "net::peer_addr", "net::udp_bind",
+		"net::udp_send_to", "net::udp_recv_from", "net::poll", "rand::fill",
+		"net.dial_timeout", "net.write_timeout", "net.shutdown", "net.peer_addr", "net.udp_bind",
+		"net.udp_send_to", "net.udp_recv_from", "net.poll", "rand.fill":
+		return e.emitNetPrimitive(x, args), nil
 	case "net::close", "net.close":
 		if e.feat.needNetIO && len(args) == 1 {
 			return fmt.Sprintf("kd_net_close((int32_t)(%s))", args[0]), nil
@@ -4352,7 +4427,7 @@ func isVoidBuiltinCall(ex ir.Expr) bool {
 		"os::exit", "atomic::store_i64", "atomic::fence", "cancel::trigger",
 		"fs::munmap", "disk::set_write_budget", "assert", "panic", "trap",
 		"arena::reset", "Arena.reset", "&mut Arena.reset",
-		"chan::close":
+		"chan::close", "bench::ResetTimer", "bench::StopTimer", "bench::Consume":
 		return true
 	default:
 		return strings.HasSuffix(c.FuncName, ".close")

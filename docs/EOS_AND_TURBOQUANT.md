@@ -19,11 +19,13 @@ kuda eos compile examples/score.eos --out-dir dist/score
   - Enforces matmul inner-dimension match, quantization group alignment (`D % 32 == 0` / `D % 128 == 0` — rejects `D=30`), MoE `top_k <= num_experts` (rejects `top_k=16 > E=8`), KV-cache bounds, and `@budget(vram=...)` oversubscription **before** loading weights (`weights=385,824 B`, `kv=0 B`, `transient=16,384 B`, `saved=1,024 B`, `total=402,208 B`).
   - **`13` Lean 4 theorems** CST-validated live via standalone leaf `github.com/odvcencio/gotreesitter/grammars/lean` (`0` CST errors).
 
+The CUDA artifact provides a Q8 matrix-vector kernel. It takes separate row-major signed byte weights, float32 scales (one per 32 columns), a float32 input vector, a float32 output vector and two unsigned 32-bit dimensions (rows, columns). Columns must be a positive multiple of 32. Launch `eos_q8_matvec` with one block per row and exactly 32 threads per block. The compiler selects a PTX version for `--cuda-target` and rejects unknown targets. To check assembly for every architecture supported by your local `ptxas`, put it on `PATH` and run `go test -count=1 -run TestPTXTargets ./dsl/eos`.
+
 ### 1.1 Six Unified Targets From One `.eos` Pipeline (`CompileAll`, `95.033 ms`)
 
 | Target | Artifact Size | Verification / Hardware Proof |
 |---|---:|---|
-| CUDA PTX (`sm_120`) | `2,212 B` | `.version 8.5`, `shfl.sync.down.b32`, `fma.rn.f32`, `0` `.local` spills *(structural check; not executed on GPU hardware)* |
+| CUDA PTX (`sm_120`) | Q8 matrix-vector kernel | PTX 8.7, warp reduction, one 32-thread block per output row |
 | Apple Silicon Metal 4 (MSL) | `1,233 B` | `static_assert(sizeof(Q8MatVecUniforms) == 16)`, `simd_sum`, UMA layout |
 | Vulkan 1.3 GLSL 450 compute | `1,496 B` | **`glslangValidator -V --target-env vulkan1.3` + `spirv-val` PASS** |
 | WebGPU WGSL + Elio WebGL2 Gather | `1,597 B` + `720 B` | **`naga` PASS** + **`glslangValidator -S frag` PASS** |

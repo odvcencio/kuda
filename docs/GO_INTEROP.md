@@ -102,6 +102,14 @@ precedence over a prelude function of the same name.
 With or without `--purego`, generated Go uses the built-in `min` and `max`
 for bounds and the `math` package for the other operations.
 
+For a local `f64` angle, `return [math.sin(angle), math.cos(angle)]` lets
+the Go backend compute both values with `math.Sincos`. This also works
+with a two-field `f64` struct or two consecutive local assignments.
+The backend keeps separate calls when the arguments might change between
+evaluations or when either function is user-defined. Paired calls retain
+the signed zeros and NaN payloads of the original scalar operations.
+On s390x the generated code keeps the hardware-specific scalar functions.
+
 ### 2.3 Zero-Copy `@wire` & `@repr(c)` Layout Proofs
 `types.go` emits bidirectional unsigned underflow constants verifying at Go compile time that Go's struct layout matches Kuda's `ir.StructDef` (`Size`, `Align`, and every `Field.Offset`) to the exact byte:
 

@@ -132,6 +132,92 @@ func TestBrowserWGPUSceneIndexed(t *testing.T) {
 	}
 }
 
+func TestBrowserWGPUSceneTextures(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := scene3d.BuildDefaultDemoScene()
+	row := []float32{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1, 1, .5, .25, .5}
+	check(s.SetInstances(0, row))
+	palette := &scene3d.RGBA8Texture{Width: 3, Height: 2, Pixels: bytes.Repeat([]byte{128, 64, 32, 170}, 6)}
+	caps := gfx3d.ReplayCapabilities{SurfaceWidth: 16, SurfaceHeight: 16, SurfaceFormat: gfx3d.GpuFormatRGBA8}
+	plan, err := scene3d.BuildBrowserPlanV2WithOptions(s, caps, scene3d.BrowserPlanOptionsV2{
+		Indices:           map[scene3d.ObjectID][]int{0: {0, 1, 2}},
+		InstanceCapacity:  map[scene3d.ObjectID]int{0: 2},
+		BaseColorTextures: map[scene3d.ObjectID]*scene3d.RGBA8Texture{0: palette, 2: palette},
+	})
+	check(err)
+	device, ctx, calls := gfx3d.BrowserTestDevice(t)
+	player, err := gfx3d.NewBrowserWGPUPlayer(device, ctx, caps.SurfaceFormat, plan.Manifest, gfx3d.DeviceLimits{})
+	check(err)
+	t.Cleanup(player.Close)
+	play := func(id uint64, epoch, draws uint32, upload uint64) {
+		t.Helper()
+		frame, err := plan.Frame(id, epoch)
+		check(err)
+		r, err := player.Replay(frame)
+		check(err)
+		if r.Draws != draws || r.UploadedBytes != upload {
+			t.Fatalf("frame %d: %+v, want %d draws and %d bytes", id, r, draws, upload)
+		}
+		// Two sampled images (one shared palette and white), one depth
+		// attachment, one sampler, one frame group and two material groups.
+		n := int(epoch)
+		if len(calls["writeTexture"]) != 2*n || len(calls["createTexture"]) != 3*n ||
+			len(calls["createSampler"]) != n || len(calls["createBindGroup"]) != 3*n ||
+			len(calls["createRenderPipeline"]) != n {
+			t.Fatalf("frame %d: wrong lifetime for sampled resources", id)
+		}
+	}
+	full := uint64(4*512 + 8 + 3*80 + len(palette.Pixels) + 4)
+	for _, obj := range s.Objects {
+		full += uint64(len(obj.Mesh.Vertices) * 32)
+	}
+	play(1, 1, 4, full)
+	if len(calls["drawIndexed"]) != 1 || len(calls["draw"]) != 3 {
+		t.Fatal("mixed scene did not submit indexed instances and ordinary meshes")
+	}
+	tex := calls["createTexture"][0][0]
+	write := calls["writeTexture"][0]
+	if tex.Get("format").String() != "rgba8unorm-srgb" || tex.Get("mipLevelCount").Int() != 1 ||
+		write[2].Get("bytesPerRow").Int() != 12 || write[2].Get("rowsPerImage").Int() != 2 ||
+		write[1].Length() != len(palette.Pixels) || calls["writeTexture"][1][1].Length() != 4 {
+		t.Fatal("wrong texture encoding, row pitch or fallback size")
+	}
+	sampler := calls["createSampler"][0][0]
+	if sampler.Get("minFilter").String() != "linear" || sampler.Get("magFilter").String() != "linear" ||
+		sampler.Get("addressModeU").String() != "clamp-to-edge" || sampler.Get("addressModeV").String() != "clamp-to-edge" {
+		t.Fatal("wrong base color sampling")
+	}
+	layout := calls["createBindGroupLayout"][1][0].Get("entries")
+	if layout.Length() != 3 || !layout.Index(0).Get("buffer").Get("hasDynamicOffset").Bool() ||
+		layout.Index(1).Get("texture").IsUndefined() || layout.Index(2).Get("sampler").IsUndefined() {
+		t.Fatal("missing dynamic material, view or sampler binding")
+	}
+	check(plan.SetVisible(2, false))
+	play(2, 1, 3, 0)
+	row[19] = .75
+	check(plan.UpdateInstances(0, 0, row))
+	play(3, 1, 3, 80)
+	check(plan.UpdateInstances(0, 0, row))
+	play(4, 1, 3, 0)
+	check(plan.SetMaterial(0, scene3d.MatteMaterial("new", .2, .5, .1, .8)))
+	play(5, 1, 3, 4*512)
+	check(plan.SetVisible(2, true))
+	check(player.Reset(2))
+	play(6, 2, 4, full)
+	if len(calls["destroy"]) != 8 {
+		t.Fatal("reset should retire five buffers and three textures")
+	}
+	player.Close()
+	if len(calls["destroy"]) != 16 {
+		t.Fatal("close leaked resources")
+	}
+}
+
 func TestBrowserWGPUSceneInstances(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

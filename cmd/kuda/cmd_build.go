@@ -18,6 +18,7 @@ import (
 	"github.com/odvcencio/kuda/emit/gopkg"
 	emitjs "github.com/odvcencio/kuda/emit/js"
 	"github.com/odvcencio/kuda/emit/portable"
+	"github.com/odvcencio/kuda/emit/ptx"
 	"github.com/odvcencio/kuda/emit/wasm32"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/ir"
@@ -144,6 +145,13 @@ func prepareModuleForEmit(mod *ir.Module, opts emitPrepOptions) (emitPrepResult,
 	if mod == nil {
 		return res, fmt.Errorf("prepareModuleForEmit: nil module")
 	}
+	rt, err := verify.VerifyRealtime(mod)
+	if err != nil {
+		return res, err
+	}
+	if !rt.Passed {
+		return res, fmt.Errorf("%s", rt.Format())
+	}
 	preCT, err := verify.VerifyConstantTime(mod)
 	if err != nil {
 		return res, err
@@ -217,12 +225,12 @@ func c23EmitOptions(proj *pkg.Project, debug, useFibers bool) c23.Options {
 
 func cmdBuild(args []string) error {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
-	targetStr := fs.String("target", "c23", "compilation target: c23, gopkg, wasm32, js")
+	targetStr := fs.String("target", "c23", "compilation target: c23, gopkg, wasm32, js, ptx")
 	outPath := fs.String("o", "", "output file or directory path")
 	receiptPath := fs.String("receipt", "", "optional .kdreceipt.json output path")
 	debug := debugFlag(fs)
 	optLevel := fs.String("opt", "", "C23 optimization level (default -O3, -O0 with --debug)")
-	march := fs.String("march", "", "target microarchitecture (e.g. native, haswell)")
+	march := fs.String("march", "", "target microarchitecture (e.g. native, haswell, sm_80)")
 	diffOpt := fs.Bool("diff-opt", false, "run ftlc --diff-opt (-O0 vs -O3) differential check for c23")
 	noCache := fs.Bool("no-cache", false, "disable .kuda/cache/ incremental build cache")
 	locked := fs.Bool("locked", false, "fail closed unless kuda.lock matches all sources, manifests, and stdlib (KD5010)")
@@ -252,7 +260,7 @@ func cmdBuild(args []string) error {
 	*optLevel = defaultOptLevel(*optLevel, *debug)
 	target, ok := ir.ParseTarget(*targetStr)
 	if !ok {
-		return fmt.Errorf("unknown --target=%q (expected c23, gopkg, wasm32, or js)", *targetStr)
+		return fmt.Errorf("unknown --target=%q (expected c23, gopkg, wasm32, js, or ptx)", *targetStr)
 	}
 	runtimeMode, err := parseC23RuntimeFlag(*runtimeStr)
 	if err != nil {
@@ -273,7 +281,28 @@ func cmdBuild(args []string) error {
 		return fmt.Errorf("missing input <file.kd|dir|kuda.toml>")
 	}
 	inFile := pos[0]
+	// A source path selects its enclosing package, including sibling files,
+	// local imports, lock checks and manifest capabilities. Standalone files
+	// outside modules still use the single-source frontend.
+	if filepath.Ext(inFile) == ".kd" {
+		if info, err := os.Stat(inFile); err == nil && !info.IsDir() {
+			if _, _, found := pkg.FindModuleRoot(inFile); found {
+				inFile = filepath.Dir(inFile)
+			}
+		}
+	}
 
+	if target == ir.TargetPTX {
+		if *emitAttest || *profileStr != "" || *emitABIStr != "" {
+			return fmt.Errorf("--target=ptx does not support --attest, --profile or --emit-abi")
+		}
+		if *march == "" {
+			*march = "sm_80"
+		}
+		if _, err := ptx.Header(*march); err != nil {
+			return err
+		}
+	}
 	if strings.TrimSpace(*emitABIStr) != "" {
 		return buildEmitABI(inFile, *outPath, *emitABIStr, *noCache, *locked)
 	}
@@ -321,6 +350,9 @@ func cmdBuild(args []string) error {
 	}
 
 	if isWorkspaceProject(inFile) {
+		if target == ir.TargetPTX && *outPath == "" {
+			return fmt.Errorf("PTX workspace builds need -o <output directory>")
+		}
 		var ptrSize uint32 = 8
 		if target == ir.TargetWasm32 {
 			ptrSize = 4
@@ -368,6 +400,10 @@ func cmdBuild(args []string) error {
 				case ir.TargetJS:
 					if err := buildJSModule(mod, inFile, nil, memberProj, memberOut+".mjs", "", name, *minifyJS, *wasmBridge, *navLoader, *iifeJS, *emitAttest, t0); err != nil {
 						return err
+					}
+				case ir.TargetPTX:
+					if err := buildPTXModule(mod, memberOut+".ptx", "", name, *march, lastProofOpt); err != nil {
+						return fmt.Errorf("workspace member %s: %w", name, err)
 					}
 				case ir.TargetWasm32:
 					if err := buildWasm32Module(mod, inFile, nil, memberProj, memberOut+".wasm", "", name, *emitAttest, t0); err != nil {
@@ -420,6 +456,8 @@ func cmdBuild(args []string) error {
 			return buildGoPkgModule(mod, inFile, nil, proj, *outPath, *receiptPath, stem, *pkgName, *modPath, *march, *emitParity, *pureGoOnly, *emitAttest, t0)
 		case ir.TargetJS:
 			return buildJSModule(mod, inFile, nil, proj, *outPath, *receiptPath, stem, *minifyJS, *wasmBridge, *navLoader, *iifeJS, *emitAttest, t0)
+		case ir.TargetPTX:
+			return buildPTXModule(mod, *outPath, *receiptPath, stem, *march, lastProofOpt)
 		case ir.TargetWasm32:
 			return buildWasm32Module(mod, inFile, nil, proj, *outPath, *receiptPath, stem, *emitAttest, t0)
 		default:
@@ -496,8 +534,8 @@ func cmdBuild(args []string) error {
 			fmt.Println(note)
 		}
 		return buildJSModule(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *minifyJS, *wasmBridge, *navLoader, *iifeJS, *emitAttest, t0)
-	case ir.TargetWasm32:
-		mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetWasm32)
+	case ir.TargetWasm32, ir.TargetPTX:
+		mod, diags, err := frontend.CompileForTarget(inFile, src, target)
 		if err != nil {
 			if len(diags) > 0 {
 				return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
@@ -510,6 +548,9 @@ func cmdBuild(args []string) error {
 		}
 		if note != "" {
 			fmt.Println(note)
+		}
+		if target == ir.TargetPTX {
+			return buildPTXModule(mod, *outPath, *receiptPath, defaultStem(inFile), *march, lastProofOpt)
 		}
 		return buildWasm32Module(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *emitAttest, t0)
 	default:
@@ -736,6 +777,38 @@ func buildJSNavLoader(outPath, receiptPath string, minify, _ bool) error {
 	fmt.Printf("built %s (target=js-nav-loader raw=%d B gzip=%d B compile=%.2f ms receipt=%s)\n",
 		outPath, len(bundle.JS), len(bundle.Gzip),
 		float64(time.Since(t0).Microseconds())/1000.0, receiptPath)
+	return nil
+}
+
+func buildPTXModule(mod *ir.Module, outPath, receiptPath, stem, march string, proof *verify.ProofOptResult) error {
+	code, err := ptx.Emit(mod, march)
+	if err != nil {
+		return err
+	}
+	if outPath == "" {
+		outPath = stem + ".ptx"
+	}
+	if receiptPath == "" {
+		receiptPath = outPath + ".kdreceipt.json"
+	}
+	if filepath.Clean(receiptPath) == filepath.Clean(outPath) {
+		return fmt.Errorf("PTX output and receipt paths must differ")
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(outPath, []byte(code), 0644); err != nil {
+		return err
+	}
+	receipt := ir.BuildReceipt(mod, "ptx")
+	if proof != nil && proof.Receipt != nil {
+		receipt.GuardsElided = proof.Receipt.GuardsElided
+		receipt.ProofElisions = proof.Receipt.ProofElisions
+	}
+	if err := writeReceiptFile(receiptPath, receipt); err != nil {
+		return err
+	}
+	fmt.Printf("built %s (target=ptx march=%s size=%d B receipt=%s)\n", outPath, march, len(code), receiptPath)
 	return nil
 }
 

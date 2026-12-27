@@ -26,6 +26,8 @@ const scriptCacheSchema = "kuda-script-cache-v2"
 
 func cmdRun(args []string) (int, error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	var prof profileOutput
+	prof.flags(fs)
 	durable := fs.Bool("durable", false, "record effects for replay")
 	journal := fs.String("journal", "", "durable journal directory (default .kuda/runs)")
 	debug := debugFlag(fs)
@@ -48,6 +50,12 @@ func cmdRun(args []string) (int, error) {
 		return 2, err
 	}
 
+	if prof.kind != "" {
+		if *durable || *diffOpt || *debug || *march != "" || *optLevel != "-O3" {
+			return 2, errors.New("profiling requires a separate hosted -O3 run without debug, march, diff-opt or durable")
+		}
+		*noCache = true
+	}
 	var dr *durableRun
 	if *durable {
 		if *diffOpt {
@@ -76,6 +84,9 @@ func cmdRun(args []string) (int, error) {
 		if _, perr := prepareModuleForEmit(mod, prep); perr != nil {
 			return 1, perr
 		}
+		if prof.kind != "" {
+			return prof.run(ctx, mod, proj, runtimeMode, progArgs)
+		}
 		extra := mod.SigDigest + "|" + mod.BodyDigest
 		return buildCacheAndExecModule(ctx, mod, nil, *optLevel, *march, runtimeMode, prep, extra, proj, *debug, *noCache, *diffOpt, progArgs, dr)
 	}
@@ -94,7 +105,7 @@ func cmdRun(args []string) (int, error) {
 			return 1, fmt.Errorf("read %s: %w", inFile, err)
 		}
 	}
-	return runScriptSourceWithRuntime(ctx, displayName, rawSrc, *optLevel, *march, runtimeMode, prep, *debug, *noCache, *diffOpt, progArgs, dr)
+	return runScriptSourceWithRuntime(ctx, displayName, rawSrc, *optLevel, *march, runtimeMode, prep, *debug, *noCache, *diffOpt, progArgs, dr, prof)
 }
 
 // normalizeScriptSource strips a leading `#!...` shebang line (preserving line
@@ -212,10 +223,10 @@ func hasEmbeddedImport(name string, src []byte) bool {
 }
 
 func runScriptSource(ctx context.Context, displayName string, rawSrc []byte, optLevel, march string, prep emitPrepOptions, noCache, diffOpt bool, progArgs []string) (int, error) {
-	return runScriptSourceWithRuntime(ctx, displayName, rawSrc, optLevel, march, "fibers", prep, false, noCache, diffOpt, progArgs, nil)
+	return runScriptSourceWithRuntime(ctx, displayName, rawSrc, optLevel, march, "fibers", prep, false, noCache, diffOpt, progArgs, nil, profileOutput{})
 }
 
-func runScriptSourceWithRuntime(ctx context.Context, displayName string, rawSrc []byte, optLevel, march, runtimeMode string, prep emitPrepOptions, debug, noCache, diffOpt bool, progArgs []string, dr *durableRun) (int, error) {
+func runScriptSourceWithRuntime(ctx context.Context, displayName string, rawSrc []byte, optLevel, march, runtimeMode string, prep emitPrepOptions, debug, noCache, diffOpt bool, progArgs []string, dr *durableRun, prof profileOutput) (int, error) {
 	canonical := normalizeScriptSource(rawSrc)
 
 	extra := ""
@@ -275,6 +286,9 @@ func runScriptSourceWithRuntime(ctx context.Context, displayName string, rawSrc 
 
 	if _, perr := prepareModuleForEmit(mod, prep); perr != nil {
 		return 1, perr
+	}
+	if prof.kind != "" {
+		return prof.run(ctx, mod, nil, runtimeMode, progArgs)
 	}
 	return buildCacheAndExecModule(ctx, mod, canonical, optLevel, march, runtimeMode, prep, extra, nil, debug, noCache, diffOpt, progArgs, dr)
 }

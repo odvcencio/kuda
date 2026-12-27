@@ -1284,6 +1284,9 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 	case *CastExpr:
 		return &ir.Cast{Src: l.lowerExpr(fc, ex.Value), DstTy: ty}
 	case *FieldExpr:
+		if benchField(fc.fn.Params, fc.fn.Attrs, ex) == "N" {
+			return &ir.LocalGet{LocalID: 0, Ty: ir.TyUsize}
+		}
 		// Lower `@at(Struct, addr).field` directly to MemLoad.
 		if intr, ok := ex.Target.(*IntrinsicExpr); ok && intr.Kind == "at" {
 			if sd, ok := l.cf.Structs[intr.TypeName]; ok {
@@ -1351,6 +1354,9 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 		}
 		if ex.End != nil {
 			en = l.lowerExpr(fc, ex.End)
+		} else if base.Type().Kind == ir.TypeArray {
+			// A fixed array is an address on wasm32, not a packed slice.
+			en = &ir.ConstInt{Ty: ir.TyUsize, Val: uint64(base.Type().ArrayLen)}
 		} else {
 			en = &ir.SliceLen{Slice: base}
 		}
@@ -1484,6 +1490,9 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		args[i] = l.lowerExpr(fc, a)
 	}
 	if fe, ok := ex.Callee.(*FieldExpr); ok {
+		if op := benchField(fc.fn.Params, fc.fn.Attrs, fe); op != "" {
+			return &ir.Call{FuncName: "bench::" + op, Args: args, Ty: ir.TyVoid}
+		}
 		obj := l.lowerExpr(fc, fe.Target)
 		if (obj.Type().Kind == ir.TypeSlice || obj.Type().Kind == ir.TypeArray) && len(args) == 1 {
 			switch fe.Field {
@@ -1593,6 +1602,9 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		if sc.Scope == "simd" || sc.Scope == "std::simd" {
 			return &ir.SimdOp{Op: sc.Name, Args: args, Ty: ty}
 		}
+		if _, ok := socketBuiltins[sc.FullName()]; ok {
+			return &ir.Call{FuncName: sc.FullName(), Args: args, Ty: ty}
+		}
 		switch sc.FullName() {
 		case "str::eq", "str::starts_with", "str::contains", "str::index_of", "str::len", "str::parse_i64",
 			"str::slice", "str::split_line", "str::from_bytes", "str::as_bytes",
@@ -1602,8 +1614,7 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 			"fs::open_append", "fs::open_rw", "fs::open_ro", "fs::pread", "fs::pwrite",
 			"fs::append", "fs::fsync", "fs::fsize", "fs::truncate", "fs::rename",
 			"fs::sync_dir", "fs::mkdir_all", "fs::close",
-			"net::listen", "net::local_port", "net::accept", "net::accept_timeout",
-			"net::dial", "net::read", "net::read_timeout", "net::write", "net::close",
+			"net::close",
 			"io::read_stdin", "clock::mono_ns", "clock::wall_ns", "rand::u64",
 			"atomic::load_i64", "atomic::store_i64", "atomic::add_i64", "atomic::sub_i64",
 			"atomic::cas_i64", "atomic::xchg_i64", "atomic::fence",
