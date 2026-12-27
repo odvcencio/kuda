@@ -22,24 +22,55 @@ func Cos(x float64) float64 {
 	var result float64
 	if j&2 != 0 {
 		// Odd quarter turns require the sine of the remainder.
-		p := float64(1.58962301576546568060e-10*zz) - 2.50507477628578072866e-8
-		p = float64(p*zz) + 2.75573136213857245213e-6
-		p = float64(p*zz) - 1.98412698295895385996e-4
-		p = float64(p*zz) + 8.33333333332211858878e-3
-		p = float64(p*zz) - 1.66666666666666307295e-1
-		result = z + float64(float64(z*zz)*p)
+		result = sinPoly(z, zz)
 	} else {
-		p := float64(-1.13585365213876817300e-11*zz) + 2.08757008419747316778e-9
-		p = float64(p*zz) - 2.75573141792967388112e-7
-		p = float64(p*zz) + 2.48015872888517045348e-5
-		p = float64(p*zz) - 1.38888888888730564116e-3
-		p = float64(p*zz) + 4.16666666666665929218e-2
-		result = (1 - float64(.5*zz)) + float64(float64(zz*zz)*p)
+		result = cosPoly(zz)
 	}
 	if j == 2 || j == 4 {
 		return -result
 	}
 	return result
+}
+
+// Sin returns the sine of x in radians, preserving signed zero and NaN.
+// An infinite argument returns math.NaN().
+func Sin(x float64) float64 {
+	if x == 0 || math.IsNaN(x) {
+		return x
+	}
+	if math.IsInf(x, 0) {
+		return math.NaN()
+	}
+	j, z := reduce(math.Abs(x))
+	zz := float64(z * z)
+	var result float64
+	if j&2 == 0 {
+		result = sinPoly(z, zz)
+	} else {
+		result = cosPoly(zz)
+	}
+	if (j >= 4) != (x < 0) {
+		return -result
+	}
+	return result
+}
+
+func sinPoly(z, zz float64) float64 {
+	p := float64(1.58962301576546568060e-10*zz) - 2.50507477628578072866e-8
+	p = float64(p*zz) + 2.75573136213857245213e-6
+	p = float64(p*zz) - 1.98412698295895385996e-4
+	p = float64(p*zz) + 8.33333333332211858878e-3
+	p = float64(p*zz) - 1.66666666666666307295e-1
+	return z + float64(float64(z*zz)*p)
+}
+
+func cosPoly(zz float64) float64 {
+	p := float64(-1.13585365213876817300e-11*zz) + 2.08757008419747316778e-9
+	p = float64(p*zz) - 2.75573141792967388112e-7
+	p = float64(p*zz) + 2.48015872888517045348e-5
+	p = float64(p*zz) - 1.38888888888730564116e-3
+	p = float64(p*zz) + 4.16666666666665929218e-2
+	return (1 - float64(.5*zz)) + float64(float64(zz*zz)*p)
 }
 
 // reduce returns an even octant modulo eight and the signed remainder.
