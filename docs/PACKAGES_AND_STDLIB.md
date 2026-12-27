@@ -129,6 +129,29 @@ pin the replay results, including signed zeros and exceptional inputs.
 This Go package uses only the standard library. Kuda source keeps the
 existing `std.math` functions and their own numerical guarantees.
 
+### Apply an impulse away from the center of mass
+
+Use [`rigid.PointImpulse`](../std/sci/rigid/impulse.go) to compute the
+velocity changes from one impact. Here a 2 N·s push along +X, one meter
+above the center of a 2 kg body, adds 1 m/s along +X and −0.5 rad/s about Z.
+
+```go
+import "github.com/odvcencio/kuda/std/sci/rigid"
+
+func impact() (dv, dw [3]float64, ok bool) {
+    offset := [3]float64{0, 1, 0}
+    impulse := [3]float64{2, 0, 0}
+    invInertia := [3][3]float64{{.5, 0, 0}, {0, .5, 0}, {0, 0, .25}}
+    return rigid.PointImpulse(offset, impulse, .5, invInertia)
+}
+```
+
+Use world coordinates for the offset (contact point minus center of mass),
+impulse and three **columns** of inverse inertia. Add both deltas to the
+current velocities once. Zero inverse mass fixes translation, and a zero
+tensor fixes rotation. The function applies no minimum offset. It returns
+zero deltas and `false` for negative inverse mass, nonfinite data or overflow.
+
 ### Rotate a model and sample its joints in Go
 
 Use [`gfx3d.Quat64`](../std/gfx3d/rotation.go) for replay calculations.
