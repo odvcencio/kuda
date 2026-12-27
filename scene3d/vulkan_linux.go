@@ -1,4 +1,4 @@
-//go:build linux && amd64
+//go:build linux && amd64 && !kuda_static
 
 package scene3d
 

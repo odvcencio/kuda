@@ -223,9 +223,23 @@ func c23EmitOptions(proj *pkg.Project, debug, useFibers bool) c23.Options {
 	return opts
 }
 
+func packageInput(inFile string) string {
+	// A source path selects its enclosing package, including sibling files,
+	// local imports, lock checks and manifest capabilities. Standalone files
+	// outside modules still use the single-source frontend.
+	if filepath.Ext(inFile) == ".kd" {
+		if info, err := os.Stat(inFile); err == nil && !info.IsDir() {
+			if _, _, found := pkg.FindModuleRoot(inFile); found {
+				inFile = filepath.Dir(inFile)
+			}
+		}
+	}
+	return inFile
+}
+
 func cmdBuild(args []string) error {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
-	targetStr := fs.String("target", "c23", "compilation target: c23, gopkg, wasm32, js, ptx")
+	targetStr := fs.String("target", "c23", "compilation target: c23, native, gopkg, wasm32, js, ptx")
 	outPath := fs.String("o", "", "output file or directory path")
 	receiptPath := fs.String("receipt", "", "optional .kdreceipt.json output path")
 	debug := debugFlag(fs)
@@ -250,7 +264,7 @@ func cmdBuild(args []string) error {
 	iifeJS := fs.Bool("iife", false, "wrap JS output in a classic-script IIFE")
 	emitAttest := fs.Bool("attest", false, "emit SLSA v1.0 provenance (.slsa.json) and CycloneDX 1.5 SBOM (.cdx.json)")
 	platformStr := fs.String("platform", "", "native cross-compile target(s): os/arch[,os/arch...] or all")
-	ccStr := fs.String("cc", "", "native compiler backend: auto, ftlc, zig, clang, gcc, or portable")
+	ccStr := fs.String("cc", "", "native compiler backend: auto, native, ftlc, zig, clang, gcc, or portable")
 	runtimeStr := fs.String("runtime", "fibers", "concurrency runtime for c23 target: pthread or fibers")
 	pos, _, err := parseInterspersedMulti(fs, args)
 	if err != nil {
@@ -260,7 +274,7 @@ func cmdBuild(args []string) error {
 	*optLevel = defaultOptLevel(*optLevel, *debug)
 	target, ok := ir.ParseTarget(*targetStr)
 	if !ok {
-		return fmt.Errorf("unknown --target=%q (expected c23, gopkg, wasm32, js, or ptx)", *targetStr)
+		return fmt.Errorf("unknown --target=%q (expected c23, native, gopkg, wasm32, js, or ptx)", *targetStr)
 	}
 	runtimeMode, err := parseC23RuntimeFlag(*runtimeStr)
 	if err != nil {
@@ -268,8 +282,11 @@ func cmdBuild(args []string) error {
 	}
 	useFibers := runtimeMode == "fibers"
 	useMultiPlatform := strings.TrimSpace(*platformStr) != "" || strings.TrimSpace(*ccStr) != ""
-	if useMultiPlatform && target != ir.TargetC23 {
-		return fmt.Errorf("--platform/--cc only apply to native c23 builds (got --target=%s)", target)
+	if *ccStr == "native" && target == ir.TargetC23 {
+		target = ir.TargetNative
+	}
+	if useMultiPlatform && target != ir.TargetC23 && target != ir.TargetNative {
+		return fmt.Errorf("--platform/--cc only apply to c23 or native builds (got --target=%s)", target)
 	}
 
 	// Allow standalone `kuda build --target=js --nav-loader -o nav_loader.min.js` without an input file.
@@ -280,18 +297,21 @@ func cmdBuild(args []string) error {
 	if len(pos) < 1 {
 		return fmt.Errorf("missing input <file.kd|dir|kuda.toml>")
 	}
-	inFile := pos[0]
-	// A source path selects its enclosing package, including sibling files,
-	// local imports, lock checks and manifest capabilities. Standalone files
-	// outside modules still use the single-source frontend.
-	if filepath.Ext(inFile) == ".kd" {
-		if info, err := os.Stat(inFile); err == nil && !info.IsDir() {
-			if _, _, found := pkg.FindModuleRoot(inFile); found {
-				inFile = filepath.Dir(inFile)
-			}
+	inFile := packageInput(pos[0])
+	if target == ir.TargetNative {
+		if len(pos) != 1 {
+			return fmt.Errorf("native build expects one input")
 		}
+		if err := nativeFlags(fs); err != nil {
+			return err
+		}
+		if *ccStr != "" && *ccStr != "native" {
+			return fmt.Errorf("--target=native cannot use --cc=%s", *ccStr)
+		}
+		opts := nativeOptions{platform: *platformStr, output: *outPath, receipt: *receiptPath, attest: *emitAttest, noCache: *noCache, locked: *locked,
+			prep: emitPrepOptions{MIROpt: *mirOpt && !*noMIROpt, OptDCE: *optDCE, ProofOpt: *proofOpt}}
+		return buildNative(inFile, opts)
 	}
-
 	if target == ir.TargetPTX {
 		if *emitAttest || *profileStr != "" || *emitABIStr != "" {
 			return fmt.Errorf("--target=ptx does not support --attest, --profile or --emit-abi")
