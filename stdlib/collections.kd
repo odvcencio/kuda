@@ -421,7 +421,54 @@ func MapU64Del(m: &mut MapU64, key: u64) -> bool {
 }
 
 // Table* operates on Map<K,V>. Map* remains the legacy HashMap64 API.
-// Keys must support equality and conversion to u64 (integer keys).
+// Keys are compared by value. The bits only select the first bucket.
+// Strings borrow UTF-8 bytes from the caller. Keep them stable until removal.
+trait TableKey {
+    func table_bits(self: &Self) -> u64
+}
+
+impl TableKey for i8 {
+    func table_bits(self: &i8) -> u64 { return (*self) as u64 }
+}
+impl TableKey for u8 {
+    func table_bits(self: &u8) -> u64 { return (*self) as u64 }
+}
+impl TableKey for i16 {
+    func table_bits(self: &i16) -> u64 { return (*self) as u64 }
+}
+impl TableKey for u16 {
+    func table_bits(self: &u16) -> u64 { return (*self) as u64 }
+}
+impl TableKey for i32 {
+    func table_bits(self: &i32) -> u64 { return (*self) as u64 }
+}
+impl TableKey for u32 {
+    func table_bits(self: &u32) -> u64 { return (*self) as u64 }
+}
+impl TableKey for i64 {
+    func table_bits(self: &i64) -> u64 { return (*self) as u64 }
+}
+impl TableKey for u64 {
+    func table_bits(self: &u64) -> u64 { return (*self) as u64 }
+}
+impl TableKey for isize {
+    func table_bits(self: &isize) -> u64 { return (*self) as u64 }
+}
+impl TableKey for usize {
+    func table_bits(self: &usize) -> u64 { return (*self) as u64 }
+}
+impl TableKey for str {
+    func table_bits(self: &str) -> u64 {
+        // FNV-1a over the exact bytes, including embedded zeroes. Use a
+        // wider accumulator so the 32-bit reduction never traps on overflow.
+        var h: u64 = 2166136261
+        for b in *self {
+            h = ((h ^ (b as u64)) * 16777619u64) & 0xffffffffu64
+        }
+        return h
+    }
+}
+
 // State 0 terminates a probe, 1 is live, 2 is a reusable tombstone.
 struct MapSlot<K, V> {
     key: K,
@@ -450,7 +497,7 @@ func table_probe<K, V>(m: &Map<K, V>, key: K) -> usize {
     if n == 0 {
         return n
     }
-    let bits = key as u64
+    let bits = key.table_bits()
     var i = ((bits ^ (bits >> 32)) as usize) % n
     var hole = n
     for step in 0..n {
@@ -1608,3 +1655,134 @@ func HeapPop<T>(h: &mut Heap<T>) -> VecResult<T> {
     h.data[i] = last
     return VecResult.{ value: x, err: ArenaErr.Ok }
 }
+
+// Backing storage belongs to the caller. Init resets every slot and takes
+// constant extra space. Put returns false only when a new key cannot fit.
+func (m: &mut Map<K, V>) Init(mut slots: []mut MapSlot<K, V>) { TableInit(m, slots) }
+func (m: &Map<K, V>) Len() -> usize { return m.count }
+func (m: &Map<K, V>) Has(key: K) -> bool { return TableFind(m, key) < m.slots.len }
+func (m: &Map<K, V>) Get(key: K) -> ?V {
+    let i = TableFind(m, key)
+    if i == m.slots.len { return none }
+    return some(m.slots[i].value)
+}
+func (m: &mut Map<K, V>) Put(key: K, value: V) -> bool { return TablePut(m, key, value) }
+func (m: &mut Map<K, V>) Delete(key: K) -> bool { return TableDelete(m, key) }
+
+func (s: &mut Set<T>) Init(mut slots: []mut MapSlot<T, u8>) { SetInit(s, slots) }
+func (s: &Set<T>) Len() -> usize { return s.table.count }
+func (s: &Set<T>) Has(key: T) -> bool { return SetHas(s, key) }
+func (s: &mut Set<T>) Insert(key: T) -> bool { return SetInsert(s, key) }
+func (s: &mut Set<T>) Delete(key: T) -> bool { return SetDelete(s, key) }
+
+func (m: &mut OrderedMap<K, V>) Init(mut slots: []mut MapSlot<K, V>, mut order: []mut usize) -> bool {
+    return OrderedMapInit(m, slots, order)
+}
+func (m: &OrderedMap<K, V>) Len() -> usize { return m.table.count }
+func (m: &OrderedMap<K, V>) Has(key: K) -> bool { return m.table.Has(key) }
+func (m: &OrderedMap<K, V>) Get(key: K) -> ?V { return m.table.Get(key) }
+func (m: &OrderedMap<K, V>) At(index: usize) -> MapSlot<K, V> { return OrderedMapAt(m, index) }
+func (m: &mut OrderedMap<K, V>) Put(key: K, value: V) -> bool { return OrderedMapPut(m, key, value) }
+func (m: &mut OrderedMap<K, V>) Delete(key: K) -> bool { return OrderedMapDelete(m, key) }
+
+// List is a bounded growable prefix of a caller-owned slice. Operations
+// never allocate. Push and Extend leave the list unchanged on failure.
+struct List<T> {
+    data: []mut T,
+    count: usize,
+}
+
+func NewList<T>(mut data: []mut T) -> List<T> {
+    return List.{ data: data, count: 0 }
+}
+
+func (v: &List<T>) Len() -> usize { return v.count }
+func (v: &List<T>) Cap() -> usize { return v.data.len }
+func (v: &mut List<T>) Clear() { v.count = 0 }
+func (v: &List<T>) Items() -> []T { return v.data[0..v.count] }
+func (v: &mut List<T>) MutItems() -> []mut T { return v.data[0..v.count] }
+
+func (v: &mut List<T>) Push(value: T) -> bool {
+    if v.count >= v.data.len { return false }
+    v.data[v.count] = value
+    v.count = v.count + 1
+    return true
+}
+
+func (v: &mut List<T>) Extend(items: []T) -> bool {
+    if v.count > v.data.len || items.len > v.data.len - v.count { return false }
+    for i, value in items {
+        v.data[v.count + i] = value
+    }
+    v.count = v.count + items.len
+    return true
+}
+
+func (v: &mut List<T>) Pop() -> ?T {
+    if v.count == 0 { return none }
+    v.count = v.count - 1
+    return some(v.data[v.count])
+}
+
+func (v: &mut List<T>) Remove(index: usize) -> ?T {
+    if index >= v.count { return none }
+    let out = v.data[index]
+    for i in index+1..v.count {
+        v.data[i-1] = v.data[i]
+    }
+    v.count = v.count - 1
+    return some(out)
+}
+
+// Constant time. The last element takes the vacated position.
+func (v: &mut List<T>) SwapRemove(index: usize) -> ?T {
+    if index >= v.count { return none }
+    let out = v.data[index]
+    v.count = v.count - 1
+    v.data[index] = v.data[v.count]
+    return some(out)
+}
+
+// The arena stays explicit for every operation that reads or changes it.
+func (v: &mut Vec<T>) Init() { VecInit(v) }
+func (v: &Vec<T>) Len() -> usize { return VecLen(v) }
+func (v: &Vec<T>) Cap() -> usize { return VecCap(v) }
+func (v: &mut Vec<T>) Clear() { VecClear(v) }
+func (v: &mut Vec<T>) Reserve(a: &mut SlabArena, needed: usize) -> ArenaErr { return VecReserve(v, a, needed) }
+func (v: &Vec<T>) Set(a: &mut SlabArena, index: usize, value: T) -> ArenaErr { return VecSet(v, a, index, value) }
+func (v: &mut Vec<T>) Push(a: &mut SlabArena, value: T) -> ArenaErr { return VecPush(v, a, value) }
+func (v: &Vec<T>) Get(a: &SlabArena, index: usize) -> VecResult<T> { return VecGet(v, a, index) }
+func (v: &mut Vec<T>) Pop(a: &SlabArena) -> VecResult<T> { return VecPop(v, a) }
+
+func (v: &mut SmallVec<T>) Init() { SmallVecInit(v) }
+func (v: &SmallVec<T>) Len() -> usize { return v.count }
+func (v: &mut SmallVec<T>) Push(a: &mut SlabArena, x: T) -> ArenaErr { return SmallVecPush(v, a, x) }
+func (v: &SmallVec<T>) Get(a: &SlabArena, i: usize) -> VecResult<T> { return SmallVecGet(v, a, i) }
+
+func (r: &mut Ring<T>) Init(mut data: []mut T) { RingInit(r, data) }
+func (r: &Ring<T>) Len() -> usize { return r.count }
+func (r: &Ring<T>) Cap() -> usize { return r.data.len }
+func (r: &mut Ring<T>) Push(x: T) -> ArenaErr { return RingPush(r, x) }
+func (r: &mut Ring<T>) Pop() -> VecResult<T> { return RingPop(r) }
+
+func (d: &mut Deque<T>) Init(mut data: []mut T) { DequeInit(d, data) }
+func (d: &Deque<T>) Len() -> usize { return d.ring.count }
+func (d: &Deque<T>) Cap() -> usize { return d.ring.data.len }
+func (d: &mut Deque<T>) PushBack(x: T) -> ArenaErr { return DequePushBack(d, x) }
+func (d: &mut Deque<T>) PopFront() -> VecResult<T> { return DequePopFront(d) }
+func (d: &mut Deque<T>) PushFront(x: T) -> ArenaErr { return DequePushFront(d, x) }
+func (d: &mut Deque<T>) PopBack() -> VecResult<T> { return DequePopBack(d) }
+
+func (h: &mut Heap<T>) Init(mut data: []mut T) { HeapInit(h, data) }
+func (h: &Heap<T>) Len() -> usize { return h.count }
+func (h: &Heap<T>) Cap() -> usize { return h.data.len }
+func (h: &mut Heap<T>) Push(x: T) -> ArenaErr { return HeapPush(h, x) }
+func (h: &mut Heap<T>) Pop() -> VecResult<T> { return HeapPop(h) }
+
+func (s: &mut Slab<T>) Init(mut slots: []mut SlabSlot<T>) -> ArenaErr { return SlabInit(s, slots) }
+func (s: &Slab<T>) Len() -> usize { return s.count }
+func (s: &Slab<T>) Cap() -> usize { return s.slots.len }
+func (s: &mut Slab<T>) Insert(x: T) -> GenIdx<T> { return SlabInsert(s, x) }
+func (s: &Slab<T>) Has(id: GenIdx<T>) -> bool { return SlabHas(s, id) }
+func (s: &Slab<T>) Get(id: GenIdx<T>) -> VecResult<T> { return SlabGet(s, id) }
+func (s: &mut Slab<T>) Remove(id: GenIdx<T>) -> ArenaErr { return SlabRemove(s, id) }

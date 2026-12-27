@@ -218,17 +218,21 @@ func VerifyArena(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
 }
 
 func TestArenaCollections(t *testing.T) {
-	// Reach both sets of helpers from one entry point so FTLC retains
+	// Reach all the helpers from one entry point so FTLC retains
 	// allocation facts for every function in the merged module.
 	src := checkStdlibSourceClean(t, "collections")
 	const driver = `
 func VerifyCollections(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
     let fixed = VerifyCollectionsV09()
     if fixed != 1004u32 { return fixed }
+    let methods = VerifyMethods()
+    if methods != 0 { return 1100u32 + methods }
+    let keys = VerifyKeys()
+    if keys != 0 { return 1200u32 + (keys as u32) }
     return VerifyArena(buf, ro, tiny)
 }
 `
-	source := string(src) + genericCollectionsDriver + fixedCollectionsDriver + arenaDriver() + driver
+	source := string(src) + genericCollectionsDriver + fixedCollectionsDriver + arenaDriver() + collectionMethodsDriver + integerKeyCases("") + driver
 	runDualC23AndWasm32Buf(t, "std_collections", "collections", source, "VerifyCollections", 4096, 1005, true)
 }
 
