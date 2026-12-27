@@ -19,6 +19,7 @@ import (
 	"github.com/odvcencio/kuda/emit/c23"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
+	"github.com/odvcencio/kuda/ir"
 )
 
 func cliWrite(t *testing.T, path string, data []byte) {
@@ -51,6 +52,25 @@ func buildNativeCLI(t *testing.T, dir string) string {
 	if err != nil || len(diags) != 0 {
 		t.Fatalf("compile: %v\n%s", err, frontend.RenderDiagnostics(combined, diags))
 	}
+	// Sum zero-initialized formatter symbols, excluding linker padding.
+	var bss uint64
+	for _, global := range mod.Globals {
+		if !strings.HasPrefix(global.Name, "g_fmt_") && !strings.HasPrefix(global.Name, "g_fsym_") {
+			continue
+		}
+		if global.InitU64 != 0 {
+			continue
+		}
+		size, _, ok := ir.TypeSizeAlign(global.Type, 8, nil, nil)
+		if !ok {
+			t.Fatalf("unknown size of %s", global.Name)
+		}
+		bss += uint64(size)
+	}
+	if bss < 131072 || bss > 256<<10 {
+		t.Fatalf("formatter .bss %d B", bss)
+	}
+	t.Logf("fmt.kd .bss symbols %d B", bss)
 	bin := filepath.Join(dir, "kudac")
 	strict := true
 	// Build invokes c23.Emit and compiles with -std=gnu23 -Wall -Wextra --facts.
@@ -223,7 +243,11 @@ type cliJSON struct {
 	NP                   int `json:"np_checked"`
 	C4401, C8003, C4301  int
 	Codes                []string
-	Findings             []struct {
+	Contracts            []struct {
+		Kind, Status string
+		Count        int
+	}
+	Findings []struct {
 		Code   string
 		Offset int
 	}
@@ -245,11 +269,46 @@ func (r cliResult) report(t *testing.T, cmd string) cliJSON {
 			t.Fatalf("invalid lint: %s", r.stdout)
 		}
 	case "verify":
-		if doc.Codes == nil || doc.Count != len(doc.Codes) || doc.Count != doc.C4401+doc.C8003+doc.C4301 || *doc.OK != (doc.Count == 0) {
+		if doc.Codes == nil || doc.Count != len(doc.Codes) || doc.Count != doc.C4401+doc.C8003+doc.C4301 || doc.Contracts == nil || *doc.OK != (doc.Count == 0 && len(doc.Contracts) == 0) {
 			t.Fatalf("invalid verify: %s", r.stdout)
 		}
 	}
 	return doc
+}
+
+// Compare the kinds of failed obligations. The Go prover can attach the same
+// witness to several sites, while the native probe stops at a failing path.
+func compareContracts(t *testing.T, name string, doc cliJSON, oracle cliResult) {
+	t.Helper()
+	var report struct {
+		Contracts struct {
+			Functions []struct {
+				Obligations []struct{ Kind, Status string }
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(oracle.stdout), &report); err != nil {
+		t.Fatalf("%s: invalid Go verification report: %v", name, err)
+	}
+	var want, got []string
+	for _, f := range report.Contracts.Functions {
+		for _, ob := range f.Obligations {
+			if ob.Status == "COUNTEREXAMPLE" && !slices.Contains(want, ob.Kind) {
+				want = append(want, ob.Kind)
+			}
+		}
+	}
+	for _, ob := range doc.Contracts {
+		if ob.Status != "COUNTEREXAMPLE" || ob.Count < 1 {
+			t.Fatalf("%s: invalid contract %+v", name, ob)
+		}
+		got = append(got, ob.Kind)
+	}
+	slices.Sort(want)
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("%s: counterexamples %v, want %v", name, got, want)
+	}
 }
 
 func TestNativeKudacCLIOracleParity(t *testing.T) {
@@ -289,7 +348,7 @@ func TestNativeKudacCLIOracleParity(t *testing.T) {
 }
 
 func cliCommands(t *testing.T, n, g cliTool, ftlc string) {
-	if got := n.want(t, 0, "version").stdout; got != "kudac 0.9.0-dev (pure-Kuda native toolchain)\n" {
+	if got := n.want(t, 0, "version").stdout; got != "kudac 0.10.0 (pure-Kuda native toolchain)\n" {
 		t.Fatal(got)
 	}
 	if !strings.HasPrefix(g.want(t, 0, "version").stdout, "kuda ") {
@@ -349,10 +408,49 @@ func cliCommands(t *testing.T, n, g cliTool, ftlc string) {
 
 func cliDiagnostics(t *testing.T, n, g cliTool) {
 	raw := filepath.Join(n.dir, "raw.kd")
-	cliWrite(t, raw, []byte("pkg demo\npub func load(p: *i64) -> i64 {\n    return *p\n}\n"))
-	g.want(t, 1, "verify", "--json", raw).codes(t, "KD4301")
-	n.want(t, 0, "verify", "--json", raw).report(t, "verify")
-	t.Log("KD4301: Go rejects a raw-pointer load without uses, native accepts it")
+	for _, src := range []string{
+		"pub func load(p: *i64) -> i64 {\n    return *p\n}",
+		"pub func load(p: *i64) -> i64 uses /fs:ro {\n    return *p\n}",
+		"pub func store(p: *mut i64) uses /unsafe/raw:ro {\n    *p = 1\n}",
+	} {
+		cliWrite(t, raw, []byte("pkg demo\n"+src+"\n"))
+		g.want(t, 1, "verify", "--json", raw).codes(t, "KD4301")
+		r := n.want(t, 1, "verify", "--json", raw)
+		r.codes(t, "KD4301")
+		if r.report(t, "verify").C4301 != 1 {
+			t.Fatal(r.stdout)
+		}
+	}
+	for _, src := range []string{
+		"pub func load(p: *i64) -> i64 uses /unsafe/raw:ro {\n    return *p\n}",
+		"pub func load(p: &i64) -> i64 {\n    return *p\n}",
+		"pub func load(p: []u8) -> u8 {\n    if p.len == 0 {\n        return 0\n    }\n    return p[0]\n}",
+	} {
+		cliWrite(t, raw, []byte("pkg demo\n"+src+"\n"))
+		g.want(t, 0, "verify", "--json", raw).codes(t)
+		n.want(t, 0, "verify", "--json", raw).report(t, "verify")
+	}
+	t.Log("KD4301 raw loads and read-only store rejected by both, authorized load, reference and guarded slice accepted")
+	for _, tc := range []struct {
+		kind, src string
+		np        int
+	}{
+		{"slice_bounds", "pub func load(p: []u8) -> u8 {\n    return p[0]\n}", 0},
+		{"div_non_zero", "@no_panic\npub func bad(a: i32, b: i32) -> i32 {\n    return a / b\n}", 1},
+		{"div_non_zero", "@no_panic\npub func bad(a: i32) -> i32 {\n    return a / 0\n}", 1},
+	} {
+		cliWrite(t, raw, []byte("pkg demo\n"+tc.src+"\n"))
+		oracle := g.want(t, 1, "verify", "--json", raw)
+		native := n.want(t, 1, "verify", "--json", raw)
+		oracle.codes(t)
+		native.codes(t)
+		doc := native.report(t, "verify")
+		compareContracts(t, tc.kind, doc, oracle)
+		if doc.NP != tc.np || len(doc.Contracts) != 1 || doc.Contracts[0].Kind != tc.kind || doc.Contracts[0].Count != 1 {
+			t.Fatal(native.stdout)
+		}
+	}
+	t.Log("both rejected an unchecked slice and variable and literal zero divisors via contracts")
 	for _, tc := range []struct {
 		cmd, code, src string
 		marks          []string
@@ -381,6 +479,17 @@ pub func caller() -> i32 {
     file "one": ctl u32,
     file "two": ctl u32,
 }`, []string{`"c/d"`, "cap TooDeep"}},
+		{"lint", "KD7010", `pub func unused() -> i32 {
+    var unread: i32
+    unread = 1
+    let _ignored = 2
+    let x = 4
+    if x > 0 {
+        let x = x + 1
+        return x
+    }
+    return 0
+}`, []string{"var unread"}},
 		{"lint", "KD7011", `pub func bad() -> i32 {
     if false {
         return 1
@@ -393,10 +502,6 @@ pub func bad(secret: i32) -> i32 {
         return 1
     }
     return 0
-}`, nil},
-		{"verify", "KD8003", `@no_panic
-pub func bad(a: i32, b: i32) -> i32 {
-    return a / b
 }`, nil},
 		{"verify", "KD4301", `pub func bad() -> i32 {
     let _n: i32 = p9.write("/fs/a", "x")
@@ -444,19 +549,18 @@ pub func bad(a: i32, b: i32) -> i32 {
 				if doc.CT != 1 || doc.C4401 != 1 {
 					t.Fatal(r.stdout)
 				}
-			case "KD8003":
-				goReport := g.want(t, 1, "verify", "--json", path)
-				goReport.codes(t)
-				if doc.NP != 1 || doc.C8003 != 1 || !strings.Contains(goReport.stdout, "div_nonzero") || !strings.Contains(goReport.stdout, "COUNTEREXAMPLE") {
-					t.Fatal("missing division check")
-				}
-				t.Log("KD8003: Go rejects division via a contract counterexample without a KD code")
 			case "KD4301":
 				g.want(t, 0, "verify", "--json", path).codes(t)
 				if doc.C4301 != 1 {
 					t.Fatal(r.stdout)
 				}
-				t.Log("KD4301: native rejects p9.write without uses, Go accepts it")
+				// The incremental checker only objects to the result type.
+				g.want(t, 1, "check", path).codes(t, "KD2004")
+				cliWrite(t, path, []byte(strings.Replace(src, "_n: i32", "_n: i64", 1)))
+				g.want(t, 0, "check", path).codes(t)
+				g.want(t, 0, "verify", "--json", path).codes(t)
+				n.want(t, 1, "verify", "--json", path).codes(t, "KD4301")
+				t.Log("KD4301: native rejects p9.write without uses for both result types, Go verify accepts both")
 			}
 		}
 	}
@@ -547,19 +651,17 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(corpus)-start < 14 {
+		if len(corpus)-start != map[string]int{"stdlib": 17, "examples": 16}[root] {
 			t.Fatalf("incomplete %s corpus", root)
 		}
 		t.Logf("%s %d files", root, len(corpus)-start)
 	}
-	// Every exception is pinned to a specific file and failure mode.
+	// Build targets differ. Keep the C object and linked binary gates independent.
 	const workspace = "examples/workspace_demo/main.kd"
-	contracts := []string{"stdlib/crypto.kd", "stdlib/json.kd", "stdlib/math3d.kd", "stdlib/media.kd", "stdlib/path.kd", "stdlib/sci.kd", "stdlib/text.kd"}
-	unused := map[string]int{"examples/gosx_island.kd": 1, "examples/web_3d_app.kd": 3}
-	goCanonical := []string{"examples/gopkg_kernel.kd", "examples/kdgrep/main.kd", "examples/kuda_board/model.kd", "examples/workspace_demo/math.kd", "stdlib/collections.kd", "stdlib/core.kd", "stdlib/path.kd", "stdlib/text.kd", "stdlib/turboquant.kd"}
+	var checkFailed, lintFailed, warnings, verifyFailed, canonical, exact int
 	nativeEmit := []string{"stdlib/decimal.kd", "stdlib/math3d.kd", "stdlib/media.kd", "stdlib/pqc.kd", "stdlib/sci.kd", "stdlib/turboquant.kd", "stdlib/web.kd"}
 	goLink := []string{"examples/concurrent_pipeline.kd", "examples/hello_cell.kd", "examples/phase14_maturity.kd", "examples/primitives_showcase.kd", "examples/systems_showcase.kd", "examples/wc_script.kd"}
-	var fmtDelta, lowerFailures, goFailures []string
+	var lowerFailures, goFailures []string
 	n.stats = make(map[string]*cliMeasurement)
 	g.stats = make(map[string]*cliMeasurement)
 	for _, name := range corpus {
@@ -568,38 +670,68 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			t.Fatal(err)
 		}
 		raw := string(cliRead(t, path))
-		check := n.want(t, 0, "check", "--json", path).report(t, "check")
+		goCheck := g.run(t, "check", path)
+		nativeCheck := n.want(t, goCheck.status, "check", "--json", path)
+		check := nativeCheck.report(t, "check")
 		if check.Stage != "sema" || check.Decls == 0 {
 			t.Fatalf("%s: %+v", name, check)
 		}
-		if name == workspace {
-			g.want(t, 1, "check", path).codes(t, "KD2002", "KD2001", "KD2001", "KD2002", "KD2001", "KD2001", "KD2002", "KD2002", "KD2002")
+		if goCheck.status != 0 {
+			// The incremental checker reports missing constructors and calls.
+			// The compiler (used for verify and build) resolves named types.
+			goCheck.codes(t, "KD2002", "KD2001", "KD2001", "KD2002", "KD2001", "KD2001", "KD2002", "KD2002", "KD2002")
+			nativeCheck.codes(t, "KD2005", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005")
+			checkFailed++
 		} else {
-			g.want(t, 0, "check", path).codes(t)
+			goCheck.codes(t)
 		}
-		n.want(t, 0, "lint", "--json", path).report(t, "lint")
-		if count := unused[name]; count > 0 {
-			g.want(t, 1, "lint", "--strict", "--json", path).codes(t, strings.Fields(strings.Repeat("KD7010 ", count))...)
-		} else {
-			g.want(t, 0, "lint", "--strict", "--json", path).codes(t)
+
+		goLint := g.run(t, "lint", "--strict", "--json", path)
+		nativeLint := n.want(t, goLint.status, "lint", "--json", path)
+		lint := nativeLint.report(t, "lint")
+		nativeLint.codes(t, cliCode.FindAllString(goLint.stdout, -1)...)
+		var locations struct{ Findings []struct{ Line, Col int } }
+		if err := json.Unmarshal([]byte(goLint.stdout), &locations); err != nil || len(locations.Findings) != lint.Count {
+			t.Fatalf("%s: invalid lint oracle: %v %s", name, err, goLint.stdout)
 		}
-		n.want(t, 0, "verify", "--json", path).report(t, "verify")
-		switch {
-		case name == workspace:
-			g.want(t, 1, "verify", "--json", path).codes(t, "KD2005", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005")
-		case slices.Contains(contracts, name):
-			r := g.want(t, 1, "verify", "--json", path)
-			r.codes(t)
-			if !strings.Contains(r.stdout, "COUNTEREXAMPLE") {
-				t.Fatalf("%s: expected contract counterexample", name)
+		for i, hit := range lint.Findings {
+			if hit.Offset < 0 || hit.Offset >= len(raw) {
+				t.Fatalf("%s: bad offset %d", name, hit.Offset)
 			}
-		default:
-			g.want(t, 0, "verify", "--json", path).codes(t)
+			prefix := raw[:hit.Offset]
+			want := locations.Findings[i]
+			if hit.Code != "KD7010" || strings.Count(prefix, "\n")+1 != want.Line || len(prefix)-strings.LastIndexByte(prefix, '\n') != want.Col {
+				t.Fatalf("%s: unexpected finding %+v at %+v", name, hit, want)
+			}
 		}
-		formatted := func(tool cliTool, wantCheck int) string {
+		if lint.Count > 0 {
+			lintFailed++
+		}
+		warnings += lint.Count
+
+		goVerify := g.run(t, "verify", "--json", path)
+		nativeVerify := n.want(t, goVerify.status, "verify", "--json", path)
+		nativeVerify.codes(t, cliCode.FindAllString(goVerify.stdout+goVerify.stderr, -1)...)
+		if goCheck.status != 0 {
+			if nativeVerify.report(t, "check").Stage != "sema" {
+				t.Fatalf("%s: missing semantic error", name)
+			}
+		} else {
+			doc := nativeVerify.report(t, "verify")
+			compareContracts(t, name, doc, goVerify)
+		}
+		if goVerify.status != 0 {
+			verifyFailed++
+		}
+
+		formatted := func(tool cliTool) string {
 			out := tool.want(t, 0, "fmt", path).stdout
-			if out == "" || (raw == out) != (wantCheck == 0) {
-				t.Fatalf("unexpected formatting for %s (%s)", name, tool.bin)
+			if out == "" {
+				t.Fatalf("empty formatting for %s (%s)", name, tool.bin)
+			}
+			wantCheck := 1
+			if out == raw {
+				wantCheck = 0
 			}
 			tool.want(t, wantCheck, "fmt", "--check", path)
 			// Keep the second pass out of the measured batch.
@@ -612,13 +744,14 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			}
 			return out
 		}
-		goStatus := 1
-		if slices.Contains(goCanonical, name) {
-			goStatus = 0
+		want := formatted(g)
+		if got := formatted(n); got != want {
+			t.Fatalf("%s: formatter byte mismatch (native %d, Go %d)", name, len(got), len(want))
 		}
-		if formatted(n, 1) != formatted(g, goStatus) {
-			fmtDelta = append(fmtDelta, name)
+		if raw == want {
+			canonical++
 		}
+		exact++
 		c := filepath.Join(n.dir, "module.c")
 		if slices.Contains(nativeEmit, name) {
 			cliWrite(t, c, nil)
@@ -631,10 +764,14 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			}
 		} else {
 			r := n.want(t, 1, "build", path, c)
-			if !strings.Contains(r.stderr, "lowering failed") {
-				t.Fatalf("%s: %s", name, r.stderr)
+			if name == workspace {
+				r.codes(t, check.Codes...)
+			} else {
+				if !strings.Contains(r.stderr, "lowering failed") {
+					t.Fatalf("%s: %s", name, r.stderr)
+				}
+				lowerFailures = append(lowerFailures, name)
 			}
-			lowerFailures = append(lowerFailures, name)
 		}
 		args := []string{"build", "--no-cache", "-o", filepath.Join(g.dir, "linked"), path}
 		if slices.Contains(goLink, name) {
@@ -657,11 +794,13 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			goFailures = append(goFailures, name)
 		}
 	}
-	t.Logf("Go-only failures: check 1 [%s], strict lint KD7010 %d %v, verify %d %v", workspace, len(unused), unused, len(contracts)+1, append(contracts, workspace))
-	t.Logf("fmt idempotent %d/%d each, --check differences %d %v", len(corpus), len(corpus), len(goCanonical), goCanonical)
-	t.Logf("fmt byte differences %d %v", len(fmtDelta), fmtDelta)
-	t.Logf("native C23 compiled to objects %d %v, lowering failed %d %v", len(nativeEmit), nativeEmit, len(lowerFailures), lowerFailures)
-	t.Logf("Go linked %d %v, build failed %d %v", len(goLink), goLink, len(goFailures), goFailures)
+	if checkFailed != 1 || lintFailed != 2 || warnings != 4 || verifyFailed != 8 || canonical != 9 || exact != 33 {
+		t.Fatalf("unexpected corpus results: check=%d lint=%d warnings=%d verify=%d canonical=%d exact=%d", checkFailed, lintFailed, warnings, verifyFailed, canonical, exact)
+	}
+	t.Logf("agreement check 33/33, strict lint 33/33, verify 33/33 (both rejected %d, %d, %d files, %d KD7010)", checkFailed, lintFailed, verifyFailed, warnings)
+	t.Logf("fmt byte-exact %d/33, idempotent 33/33 each, --check differences 0 (%d canonical)", exact, canonical)
+	t.Logf("native C23 objects %d, semantic errors %d, lowering failed %d", len(nativeEmit), checkFailed, len(lowerFailures))
+	t.Logf("Go linked %d, build failed %d", len(goLink), len(goFailures))
 	t.Log("command | runs each | kudac mean ms | kuda mean ms | kudac peak KiB | kuda peak KiB")
 	for _, cmd := range []string{"check", "lint", "fmt", "fmt --check", "verify", "build"} {
 		a, b := n.stats[cmd], g.stats[cmd]

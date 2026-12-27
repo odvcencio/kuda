@@ -3,6 +3,7 @@
 // Zero heap allocations, zero syscalls, zero memfs, zero external dependencies.
 pkg kudac
 
+const SEMA_DIAG_UNKNOWN_TYPE: u32 = 2005
 const SEMA_DIAG_DUP_DECL: u32 = 2001
 const SEMA_DIAG_CAP_VIOLATION: u32 = 4201
 const SEMA_DIAG_WIRE_INVALID: u32 = 2601
@@ -86,11 +87,15 @@ var sema_decl_sym: [4096]u32
 // Static iterative CST traversal stack
 var sema_stk_nd: [4096]u32
 var sema_stk_off: [4096]u32
-var sema_attr_nd: [256]u32
-var sema_attr_off: [256]u32
+var g_sema_overflow: bool
+var sema_param_start: [256]u32
+var sema_param_end: [256]u32
 
 // Cached grammar symbol IDs for sema checks
 var g_sema_syms_ready: u32 = 0
+var g_ssym_struct_literal: u32 = AST_SYM_NONE
+var g_ssym_type_identifier: u32 = AST_SYM_NONE
+var g_ssym_type_param: u32 = AST_SYM_NONE
 var g_ssym_uses_entry: u32 = 4294967295u32
 var g_ssym_cap_path: u32 = 4294967295u32
 var g_ssym_cap_mode: u32 = 4294967295u32
@@ -104,6 +109,9 @@ var g_ssym_enum_variant: u32 = 4294967295u32
 
 // ── Initialization & helpers ────────────────────────────────────────────────
 func sema_init_syms(blob: []u8) -> void {
+    g_ssym_struct_literal = ast_find_sym(blob, "struct_literal")
+    g_ssym_type_identifier = ast_find_sym(blob, "type_identifier")
+    g_ssym_type_param = ast_find_sym(blob, "type_param")
     g_ssym_uses_entry = ast_find_sym(blob, "uses_entry")
     g_ssym_cap_path = ast_find_sym(blob, "cap_path")
     g_ssym_cap_mode = ast_find_sym(blob, "cap_mode")
@@ -128,6 +136,7 @@ func sema_reset() -> void {
         sema_decl_sym[i as usize] = AST_SYM_NONE
         i = i + 1u32
     }
+    g_sema_overflow = false
     g_sema_sym_count = 0u32
     g_sema_cap_count = 0u32
     g_sema_call_count = 0u32
@@ -159,25 +168,7 @@ func sema_hash_key(src: []u8, ns: u32, st: u32, en: u32) -> u64 {
 }
 
 func sema_span_eq(src: []u8, a_st: u32, a_en: u32, b_st: u32, b_en: u32) -> bool {
-    if a_en < a_st || b_en < b_st {
-        return false
-    }
-    let al: u32 = a_en - a_st
-    let bl: u32 = b_en - b_st
-    if al != bl {
-        return false
-    }
-    if (a_en as usize) > src.len || (b_en as usize) > src.len {
-        return false
-    }
-    var i: u32 = 0u32
-    while i < al {
-        if src[(a_st + i) as usize] != src[(b_st + i) as usize] {
-            return false
-        }
-        i = i + 1u32
-    }
-    return true
+    return ast_span_eq(src, a_st, a_en, b_st, b_en)
 }
 
 func sema_span_starts_with(src: []u8, st: u32, en: u32, pfx: str) -> bool {
@@ -222,26 +213,58 @@ func sema_path_covers(src: []u8, c_st: u32, c_en: u32, r_st: u32, r_en: u32) -> 
 }
 
 func sema_mode_bits(src: []u8, st: u32, en: u32) -> u32 {
-    if ast_src_eq(src, st, en, "stat") { return SEMA_MODE_STAT; }
-    if ast_src_eq(src, st, en, "ro") { return SEMA_MODE_RO; }
-    if ast_src_eq(src, st, en, "wo") { return SEMA_MODE_WO; }
-    if ast_src_eq(src, st, en, "rw") { return SEMA_MODE_RW; }
-    if ast_src_eq(src, st, en, "ctl") { return SEMA_MODE_CTL; }
-    if ast_src_eq(src, st, en, "none") { return 0u32; }
+    if ast_src_eq(src, st, en, "stat") {
+        return SEMA_MODE_STAT
+    }
+    if ast_src_eq(src, st, en, "ro") {
+        return SEMA_MODE_RO
+    }
+    if ast_src_eq(src, st, en, "wo") {
+        return SEMA_MODE_WO
+    }
+    if ast_src_eq(src, st, en, "rw") {
+        return SEMA_MODE_RW
+    }
+    if ast_src_eq(src, st, en, "ctl") {
+        return SEMA_MODE_CTL
+    }
+    if ast_src_eq(src, st, en, "none") {
+        return 0u32
+    }
     return SEMA_MODE_RW
 }
 
 func sema_path_mask_bit(src: []u8, st: u32, en: u32) -> u64 {
-    if sema_span_starts_with(src, st, en, "/fs") { return 1u64; }
-    if sema_span_starts_with(src, st, en, "/clock") { return 2u64; }
-    if sema_span_starts_with(src, st, en, "/net") { return 4u64; }
-    if sema_span_starts_with(src, st, en, "/gpu") { return 8u64; }
-    if sema_span_starts_with(src, st, en, "/dom") { return 16u64; }
-    if sema_span_starts_with(src, st, en, "/rand") { return 32u64; }
-    if sema_span_starts_with(src, st, en, "/env") { return 64u64; }
-    if sema_span_starts_with(src, st, en, "/mem") { return 128u64; }
-    if sema_span_starts_with(src, st, en, "/proc") { return 256u64; }
-    if sema_span_starts_with(src, st, en, "/unsafe") { return 512u64; }
+    if sema_span_starts_with(src, st, en, "/fs") {
+        return 1u64
+    }
+    if sema_span_starts_with(src, st, en, "/clock") {
+        return 2u64
+    }
+    if sema_span_starts_with(src, st, en, "/net") {
+        return 4u64
+    }
+    if sema_span_starts_with(src, st, en, "/gpu") {
+        return 8u64
+    }
+    if sema_span_starts_with(src, st, en, "/dom") {
+        return 16u64
+    }
+    if sema_span_starts_with(src, st, en, "/rand") {
+        return 32u64
+    }
+    if sema_span_starts_with(src, st, en, "/env") {
+        return 64u64
+    }
+    if sema_span_starts_with(src, st, en, "/mem") {
+        return 128u64
+    }
+    if sema_span_starts_with(src, st, en, "/proc") {
+        return 256u64
+    }
+    if sema_span_starts_with(src, st, en, "/unsafe") {
+        return 512u64
+    }
     return 1024u64
 }
 
@@ -548,6 +571,55 @@ func sema_compute_cst_decl_start(decl_idx: u32) -> u32 {
     return 0u32
 }
 
+// Resolve unqualified named types and struct constructors after registration,
+// so forward references work. Generic applications have their own CST node.
+func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
+    var params: usize = 0
+    walk_begin(nd, off)
+    while walk_next() {
+        if walk_leaving {
+            continue
+        }
+        let sym: u32 = cst_sym[walk_node()] as u32
+        if sym == g_ssym_type_param {
+            let name: ChildSpan = walk_child(0)
+            if params < 256 && name.sym == g_sym_identifier {
+                sema_param_start[params] = name.st
+                sema_param_end[params] = name.en
+                params = params + 1
+            }
+        }
+        if sym != g_ssym_struct_literal && sym != g_ssym_type_identifier {
+            continue
+        }
+        let name: ChildSpan = walk_child(0)
+        if name.sym != g_sym_identifier {
+            continue
+        }
+        let si: u32 = sema_lookup(src, SEMA_NS_TYPE, name.st, name.en)
+        if sym == g_ssym_struct_literal {
+            if si != AST_SYM_NONE && sema_sym_kind[si as usize] == AST_DECL_STRUCT {
+                continue
+            }
+        } else {
+            if si != AST_SYM_NONE || ast_src_eq(src, name.st, name.en, "Errno") || ast_src_eq(src, name.st, name.en, "Self") {
+                continue
+            }
+            var i: usize = 0
+            while i < params && !sema_span_eq(src, name.st, name.en, sema_param_start[i], sema_param_end[i]) {
+                i = i + 1
+            }
+            if i < params {
+                continue
+            }
+        }
+        sema_push_diag(SEMA_DIAG_UNKNOWN_TYPE, SEMA_SEV_ERROR, name.st, di)
+    }
+    if walk_overflow {
+        g_sema_overflow = true
+    }
+}
+
 // ── Public Sema Entrypoint ──────────────────────────────────────────────────
 pub func sema_check(blob: []u8, src: []u8) -> SemaSummary {
     if g_sema_syms_ready == 0u32 {
@@ -601,6 +673,9 @@ pub func sema_check(blob: []u8, src: []u8) -> SemaSummary {
         let cst_nd: u32 = ast_cst_node[idx]
         let decl_st: u32 = sema_compute_cst_decl_start(di)
 
+        if cst_nd != 0 && k != AST_DECL_IMPORT {
+            sema_check_types(src, di, cst_nd, decl_st)
+        }
         if k == AST_DECL_FN || k == AST_DECL_EXTERN {
             fn_chk = fn_chk + 1u32
             let si: u32 = sema_decl_sym[idx]
@@ -699,7 +774,7 @@ pub func sema_check(blob: []u8, src: []u8) -> SemaSummary {
         dup_errors: dup_errs,
         cap_errors: cap_errs,
         attr_errors: attr_errs,
-        ok: errs == 0u32,
+        ok: errs == 0u32 && !g_sema_overflow,
     }
 }
 
@@ -726,13 +801,21 @@ pub func sema_check_from_src(blob: []u8, src: []u8) -> SemaSummary {
 }
 
 // ── Accessors for downstream Stage 1 Kuda compiler passes ───────────────────
-pub func sema_diag_count() -> u32 { return g_sema_diag_count; }
+pub func sema_diag_count() -> u32 {
+    return g_sema_diag_count
+}
 pub func sema_diag_code_at(i: u32) -> u32 {
-    if i >= g_sema_diag_count { return 0u32; }
+    if i >= g_sema_diag_count {
+        return 0u32
+    }
     return sema_diag_code[i as usize]
 }
 pub func sema_diag_byte_at(i: u32) -> u32 {
-    if i >= g_sema_diag_count { return 0u32; }
+    if i >= g_sema_diag_count {
+        return 0u32
+    }
     return sema_diag_byte[i as usize]
 }
-pub func sema_sym_count() -> u32 { return g_sema_sym_count; }
+pub func sema_sym_count() -> u32 {
+    return g_sema_sym_count
+}
