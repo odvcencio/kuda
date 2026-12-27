@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/internal/mdppdoc"
 )
 
 type docItem struct {
@@ -30,7 +31,7 @@ type docFile struct {
 
 func cmdDoc(args []string) error {
 	fs := flag.NewFlagSet("doc", flag.ContinueOnError)
-	format := fs.String("format", "md", "output format: md or json")
+	format := fs.String("format", "md", "output format: md, mdpp, html, or json")
 	pos, _, err := parseInterspersedMulti(fs, args)
 	if err != nil {
 		return err
@@ -84,8 +85,27 @@ func cmdDoc(args []string) error {
 	case "md", "markdown":
 		fmt.Print(renderDocsMarkdown(docs))
 		return nil
+	case "mdpp":
+		md := renderDocsMDPP(docs)
+		formatted, ferr := mdppdoc.Format([]byte(md))
+		if ferr != nil {
+			return ferr
+		}
+		_, err = os.Stdout.Write(formatted)
+		return err
+	case "html":
+		md := renderDocsMDPP(docs)
+		rendered, rerr := mdppdoc.Render([]byte(md), frontend.MDPPRenderOptions{
+			HeadingIDs:    true,
+			HighlightCode: true,
+		})
+		if rerr != nil {
+			return rerr
+		}
+		fmt.Print(rendered)
+		return nil
 	default:
-		return fmt.Errorf("unknown --format=%q (expected md or json)", *format)
+		return fmt.Errorf("unknown --format=%q (expected md, mdpp, html, or json)", *format)
 	}
 }
 
@@ -315,6 +335,31 @@ func renderDocsMarkdown(docs []docFile) string {
 		fmt.Fprintf(&b, "# Package `%s` (`%s`)\n\n", df.Package, df.File)
 		for _, it := range df.Items {
 			fmt.Fprintf(&b, "## `%s` (line %d)\n", it.Signature, it.Line)
+			if len(it.Attrs) > 0 {
+				fmt.Fprintf(&b, "- Attributes: `%s`\n", strings.Join(it.Attrs, "`, `"))
+			}
+			if it.Doc != "" {
+				fmt.Fprintf(&b, "\n%s\n", it.Doc)
+			}
+			if len(it.Uses) > 0 {
+				fmt.Fprintf(&b, "- Capabilities (`uses`): `%s`\n", strings.Join(it.Uses, "`, `"))
+			}
+			if len(it.Fields) > 0 {
+				fmt.Fprintf(&b, "- Members: `%s`\n", strings.Join(it.Fields, "`, `"))
+			}
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+func renderDocsMDPP(docs []docFile) string {
+	var b strings.Builder
+	for _, df := range docs {
+		fmt.Fprintf(&b, "# Package `%s` (`%s`)\n\n", df.Package, df.File)
+		for _, it := range df.Items {
+			fmt.Fprintf(&b, "## `%s` (line %d)\n\n", it.Name, it.Line)
+			fmt.Fprintf(&b, "```kuda\n%s\n```\n\n", it.Signature)
 			if len(it.Attrs) > 0 {
 				fmt.Fprintf(&b, "- Attributes: `%s`\n", strings.Join(it.Attrs, "`, `"))
 			}

@@ -1586,6 +1586,37 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 		case "bytes":
 			off := l.mod.AddData([]byte(ex.StrVal))
 			return &ir.ConstBytes{Val: []byte(ex.StrVal), DataOff: off}
+		case "mdpp":
+			rendered, rerr := RenderMDPP([]byte(ex.StrVal), MDPPRenderOptions{
+				HeadingIDs:    true,
+				HighlightCode: true,
+			})
+			if rerr != nil {
+				if l.hostErr == nil {
+					l.hostErr = fmt.Errorf("line %d:%d: @mdpp: %w", ex.Pos.Line, ex.Pos.Col, rerr)
+				}
+				return &ir.ConstBytes{}
+			}
+			raw := []byte(rendered)
+			off := l.mod.AddData(raw)
+			return &ir.ConstBytes{Val: raw, DataOff: off}
+		case "mdpp_file":
+			baseFile := ""
+			if l.cf != nil && l.cf.File != nil {
+				baseFile = l.cf.File.Filename
+			}
+			raw, rerr := RenderMDPPFile(baseFile, ex.StrVal, MDPPRenderOptions{
+				HeadingIDs:    true,
+				HighlightCode: true,
+			})
+			if rerr != nil {
+				if l.hostErr == nil {
+					l.hostErr = fmt.Errorf("line %d:%d: @mdpp_file: %w", ex.Pos.Line, ex.Pos.Col, rerr)
+				}
+				return &ir.ConstBytes{}
+			}
+			off := l.mod.AddData(raw)
+			return &ir.ConstBytes{Val: raw, DataOff: off}
 		case "at":
 			return &ir.Cast{Src: l.lowerExpr(fc, ex.Arg), DstTy: ty}
 		}

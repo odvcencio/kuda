@@ -1851,6 +1851,19 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 		case ExprStr:
 			return "str"
 		case ExprBytes:
+			if e.Op == "mdpp_file" {
+				rel := strings.TrimSpace(e.Text)
+				if len(rel) >= 2 && rel[0] == '"' && rel[len(rel)-1] == '"' {
+					rel = rel[1 : len(rel)-1]
+				}
+				full, perr := frontend.ResolveMDPPFilePath(fi.Path, rel)
+				if perr != nil {
+					emit("KD5003", e.Line, e.Col, perr.Error(), "use a safe relative path inside the source directory")
+				} else if _, serr := os.Stat(full); serr != nil {
+					emit("KD5003", e.Line, e.Col, fmt.Sprintf("mdpp_file %q: %v", rel, serr), "ensure the Markdown++ file exists relative to the compiling source file")
+				}
+				return "[]u8"
+			}
 			if e.Op != "array" {
 				return "[]u8"
 			}

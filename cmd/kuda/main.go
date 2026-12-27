@@ -88,6 +88,8 @@ func run(args []string) int {
 		err = cmdFmt(rest)
 	case "highlight":
 		err = cmdHighlight(rest)
+	case "md", "mdpp":
+		exitCode, err = cmdMDPP(rest)
 	case "explain":
 		err = cmdExplain(rest)
 	case "explain-error":
@@ -141,7 +143,7 @@ Commands:
   init [--template=cli|cell|web|sci|scene3d]
                           Initialize a kuda.toml project in the current directory
   doctor [--json]         Probe live toolchain health (go, ftlc, zig, clang, gcc, cells, Vulkan, naga, node, hypha, stdlib, x)
-  doc [--format=md|json] <file|dir>
+  doc [--format=md|mdpp|html|json] <file|dir>
                           Render structured API docs from .kd source files
   build [--target=c23|native|gopkg|wasm32|js|ptx] [--march=sm_80] [--ptx-groups=N] [--ptx-rows] [--ptx-block-rows] [--ptx-split-rows] [--ptx-batch-rows=N] [--ptx-indexed-rows] [--platform=os/arch,...|all] [--cc=auto|native|ftlc|zig|clang|gcc|portable] [--profile=freestanding] [--emit-abi=c,ts,py,lean] [--no-mir-opt] [--opt-dce] [--proof-opt] [--locked] [--attest] [-o out] <file.kd|dir|kuda.toml>
                           Compile Kuda source, project, or [workspace] (incl. zero-libc freestanding, polyglot ABI, proof-guided elision, 6-platform C23, & 9-target portable Go)
@@ -203,6 +205,8 @@ Commands:
                           Canonical zero-config source formatter for .kd and .kdm
   highlight [--html|--json] [--grammar <kuda.bin>] [--query <highlights.scm>] [file.kd|-]
                           Emit tree-sitter HTML or JSON syntax-highlight spans from kuda.bin
+  md <render|fmt|lint|parse|check-examples> [flags] [file.md|-]
+                          Parse, lint, format, render (HTML/slides with Kuda tree-sitter highlighting), or check Kuda code fences in Markdown++
   explain [--line N] <file.kd>
                           Expand @derive, @wire layouts, uses rows, & sandbox policy
   explain-error [--all] [--json] <KDxxxx>
