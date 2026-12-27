@@ -662,7 +662,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(corpus)-start != map[string]int{"stdlib": 20, "examples": 16}[root] {
+		if len(corpus)-start != map[string]int{"stdlib": 21, "examples": 16}[root] {
 			t.Fatalf("incomplete %s corpus", root)
 		}
 		t.Logf("%s %d files", root, len(corpus)-start)
@@ -721,9 +721,10 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		warnings += lint.Count
 
 		goVerify := g.run(t, "verify", "--json", path)
-		if name == "stdlib/slides.kd" && goVerify.status == 1 {
-			// Go verify's integer-only interval analyzer does not refine f64 `if bpm <= 0.0 { return 0 }`,
-			// reporting a spurious BeatToMs div_non_zero witness; native verify stops on the unknown guard.
+		if (name == "stdlib/slides.kd" || name == "stdlib/textlayout.kd") && goVerify.status == 1 {
+			// Go verify's integer-only interval analyzer does not refine f64 guards
+			// (BeatToMs `bpm <= 0.0`, rasterize_distance `pixel_range <= 0.0`), reporting
+			// a spurious div_non_zero witness; native verify stops on the unknown guard.
 			n.want(t, 0, "verify", "--json", path).codes(t)
 			verifyFailed++
 		} else {
@@ -815,11 +816,11 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			goFailures = append(goFailures, name)
 		}
 	}
-	if checkFailed != 1 || lintFailed != 2 || warnings != 4 || verifyFailed != 10 || canonical != 10 || exact != 36 {
+	if checkFailed != 1 || lintFailed != 2 || warnings != 4 || verifyFailed != 11 || canonical != 10 || exact != 37 {
 		t.Fatalf("unexpected corpus results: check=%d lint=%d warnings=%d verify=%d canonical=%d exact=%d", checkFailed, lintFailed, warnings, verifyFailed, canonical, exact)
 	}
-	t.Logf("agreement check 36/36, strict lint 36/36, verify 35/36 (1 Go f64 BeatToMs guard diff; rejected %d, %d, %d files, %d KD7010)", checkFailed, lintFailed, verifyFailed, warnings)
-	t.Logf("fmt byte-exact %d/36, idempotent 36/36 each, --check differences 0 (%d canonical)", exact, canonical)
+	t.Logf("agreement check 37/37, strict lint 37/37, verify 35/37 (2 Go f64 guard diffs: BeatToMs, rasterize_distance; rejected %d, %d, %d files, %d KD7010)", checkFailed, lintFailed, verifyFailed, warnings)
+	t.Logf("fmt byte-exact %d/37, idempotent 37/37 each, --check differences 0 (%d canonical)", exact, canonical)
 	t.Logf("native C23 objects %d, semantic errors %d, lowering failed %d", len(nativeEmit), checkFailed, len(lowerFailures))
 	t.Logf("Go linked %d, build failed %d", len(goLink), len(goFailures))
 	t.Log("command | runs each | kudac mean ms | kuda mean ms | kudac peak KiB | kuda peak KiB")
