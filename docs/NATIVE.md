@@ -154,10 +154,18 @@ instructions, links calls and writes ELF, Mach-O or PE directly. The
 macOS output includes an ad-hoc signature.
 
 This path supports single-file numeric programs with a parameterless
-`func main()` or `func main() -> i32`. They can use scalar globals, calls,
-recursion, loops, arrays, slices and records. Use the full `kuda` CLI for
+`func main()` or `func main() -> i32`. They can use calls, recursion,
+loops, arrays, slices and records. Use the full `kuda` CLI for
 projects, standard streams, files, fallible functions and attestations.
 An unsupported target or operation returns an error.
+
+Both native and WebAssembly programs can keep numeric state in global
+variables. For example, `var history: [4096]f32` starts with zeroes and
+keeps writes between calls. Global arrays and records own their data.
+Assigning one record to another copies its fields, including fixed arrays.
+They cannot contain a slice into a function's storage. The Kuda-written
+compiler reserves up to 1 MiB for globals in these targets, rounding each
+variable's size up to a multiple of eight bytes.
 
 ### Rebuild the Kuda-written compiler
 

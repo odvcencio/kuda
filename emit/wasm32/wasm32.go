@@ -33,7 +33,7 @@ type Options struct {
 	// MaxPages caps linear memory growth (64 KiB per page; default 64 = 4 MiB).
 	MaxPages uint32
 	// ArenaBase sets the initial linear-memory byte offset of $__kd_arena_sp
-	// (default: max(65536, 16-byte-aligned end of static data + host scratch)).
+	// (default: at least 65536, after static data, host scratch and globals).
 	ArenaBase uint32
 }
 
@@ -218,16 +218,9 @@ func EmitArtifact(rawMod *ir.Module, opts ...Options) (*Artifact, error) {
 	if scratchBase == 0 {
 		scratchBase = ir.DefaultHostScratchBase
 	}
-	minArena := ir.AlignUp(dataBase+uint32(len(dataSeg))+4096, 16)
-	if scratchEnd := scratchBase + 16384; scratchEnd > minArena {
-		minArena = ir.AlignUp(scratchEnd, 16)
-	}
-	arenaBase := opt.ArenaBase
-	if arenaBase == 0 {
-		arenaBase = 65536 // Default 64 KiB
-	}
-	if arenaBase < minArena {
-		arenaBase = ir.AlignUp(minArena, 16)
+	globalAddrs, arenaBase, err := layoutGlobalValues(mctx, uint64(dataBase)+uint64(len(dataSeg)), scratchBase, opt.ArenaBase)
+	if err != nil {
+		return nil, err
 	}
 
 	minPages := opt.MinPages
@@ -237,7 +230,7 @@ func EmitArtifact(rawMod *ir.Module, opts ...Options) (*Artifact, error) {
 	if minPages == 0 {
 		minPages = ir.DefaultMemoryPages
 	}
-	neededPages := (arenaBase + 65536 + 65535) / 65536
+	neededPages := uint32((uint64(arenaBase) + 65536 + 65535) / 65536)
 	if minPages < neededPages {
 		minPages = neededPages
 	}
@@ -246,7 +239,13 @@ func EmitArtifact(rawMod *ir.Module, opts ...Options) (*Artifact, error) {
 		maxPages = 64 // 4 MiB max
 	}
 	if maxPages < minPages {
+		if opt.MaxPages != 0 {
+			return nil, fmt.Errorf("wasm32: minimum %d pages exceeds maximum %d", minPages, maxPages)
+		}
 		maxPages = minPages
+	}
+	if maxPages > 65536 {
+		return nil, fmt.Errorf("wasm32: memory exceeds the 32-bit address space")
 	}
 
 	var out bytes.Buffer
@@ -321,6 +320,14 @@ func EmitArtifact(rawMod *ir.Module, opts ...Options) (*Artifact, error) {
 				return nil, fmt.Errorf("wasm32: global %s: %w", g.Name, err)
 			}
 			sec.WriteByte(vt)
+			if off, ok := globalAddrs[g.ID]; ok {
+				// The pointer is immutable. Only the bytes it names change.
+				sec.WriteByte(0)
+				sec.WriteByte(0x41)
+				writeSLEB(&sec, int64(int32(off)))
+				sec.WriteByte(0x0b)
+				continue
+			}
 			sec.WriteByte(0x01) // mutable
 			switch vt {
 			case valI32:

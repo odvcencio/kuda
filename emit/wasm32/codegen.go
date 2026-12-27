@@ -508,7 +508,13 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 		if !ok {
 			return fmt.Errorf("unresolved global ID %d", s.GlobalID)
 		}
-		if err := c.emitExprCoerced(s.Val, c.mctx.globalTypes[s.GlobalID]); err != nil {
+		t := c.mctx.globalTypes[s.GlobalID]
+		if valueInMemory(t, c.mctx.enums) {
+			// Keep the destination address stable across assignments.
+			addr := &ir.GlobalGet{GlobalID: s.GlobalID, Ty: t}
+			return c.emitTypedStore(t.Kind, addr, 0, s.Val)
+		}
+		if err := c.emitExprCoerced(s.Val, t); err != nil {
 			return err
 		}
 		c.emitGlobalSet(gidx)

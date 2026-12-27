@@ -723,7 +723,11 @@ func TypeSizeAlign(t Type, ptrSize uint32, structs map[string]*StructDef, enums 
 		if !eok {
 			return 0, 0, false
 		}
-		return es * t.ArrayLen, ea, true
+		size := uint64(es) * uint64(t.ArrayLen)
+		if size > 1<<32-1 {
+			return 0, 0, false
+		}
+		return uint32(size), ea, true
 	case TypeOptional:
 		if t.Elem == nil {
 			return 0, 0, false
@@ -738,8 +742,7 @@ func TypeSizeAlign(t Type, ptrSize uint32, structs map[string]*StructDef, enums 
 				return 0, 0, false
 			}
 			// { bool has_val; T val; }
-			off := AlignUp(1, ea)
-			return AlignUp(off+es, ea), ea, true
+			return taggedSize(1, es, ea, ea)
 		}
 	case TypeResult:
 		if t.Elem == nil {
@@ -751,13 +754,14 @@ func TypeSizeAlign(t Type, ptrSize uint32, structs map[string]*StructDef, enums 
 		}
 		errS, errA := uint32(4), uint32(4)
 		if t.ErrType != nil {
-			if s, a, ok2 := TypeSizeAlign(*t.ErrType, ptrSize, structs, enums); ok2 {
-				errS, errA = s, a
+			s, a, ok := TypeSizeAlign(*t.ErrType, ptrSize, structs, enums)
+			if !ok {
+				return 0, 0, false
 			}
+			errS, errA = s, a
 		}
 		a := maxU32(ea, errA)
-		off := AlignUp(errS, ea)
-		return AlignUp(off+es, a), a, true
+		return taggedSize(errS, es, ea, a)
 	case TypeStruct:
 		if structs != nil {
 			if sd, found := structs[t.Name]; found && sd.Align > 0 {
@@ -778,6 +782,25 @@ func TypeSizeAlign(t Type, ptrSize uint32, structs map[string]*StructDef, enums 
 	default:
 		return 0, 0, false
 	}
+}
+
+// Check both the padding before a field and the full extent of the
+// field. All target layouts use 32-bit byte offsets, even on 64-bit CPUs.
+func layoutField(offset, size, align uint32) (start, end uint32, ok bool) {
+	start = AlignUp(offset, align)
+	if start < offset || size > ^uint32(0)-start {
+		return 0, 0, false
+	}
+	return start, start + size, true
+}
+
+func taggedSize(prefix, payload, payloadAlign, align uint32) (uint32, uint32, bool) {
+	_, end, ok := layoutField(prefix, payload, payloadAlign)
+	size := AlignUp(end, align)
+	if !ok || size < end {
+		return 0, 0, false
+	}
+	return size, align, true
 }
 
 // AlignUp rounds v up to the next multiple of align (align >= 1).
@@ -872,20 +895,14 @@ func (s *StructDef) ComputeLayout(ptrSize uint32, structs map[string]*StructDef,
 		}
 		if s.Repr == ReprWire || s.Repr == ReprPacked {
 			// Zero implicit padding in wire/packed structs.
-			f.Offset = off
-			f.Size = fSize
-			f.Align = 1
-			off += fSize
-		} else {
-			off = AlignUp(off, fAlign)
-			f.Offset = off
-			f.Size = fSize
-			f.Align = fAlign
-			off += fSize
-			if fAlign > maxAlign {
-				maxAlign = fAlign
-			}
+			fAlign = 1
 		}
+		f.Offset, off, ok = layoutField(off, fSize, fAlign)
+		if !ok {
+			return fmt.Errorf("struct %s.%s: field exceeds 32-bit layout", s.Name, f.Name)
+		}
+		f.Size, f.Align = fSize, fAlign
+		maxAlign = maxU32(maxAlign, fAlign)
 		s.ByName[f.Name] = *f
 	}
 
@@ -906,6 +923,9 @@ func (s *StructDef) ComputeLayout(ptrSize uint32, structs map[string]*StructDef,
 	default:
 		s.Align = maxAlign
 		s.Size = AlignUp(off, maxAlign)
+		if s.Size < off {
+			return fmt.Errorf("struct %s: trailing padding exceeds 32-bit layout", s.Name)
+		}
 	}
 	return nil
 }
@@ -964,14 +984,20 @@ func (e *EnumDef) ComputeLayout(ptrSize uint32, structs map[string]*StructDef, e
 				if !pok {
 					return fmt.Errorf("enum %s.%s: cannot compute layout of payload %s", e.Name, v.Name, pt)
 				}
-				off = AlignUp(off, pa)
-				v.tupleFields[j] = FieldLayout{Name: fmt.Sprintf("f%d", j), Type: pt, Offset: off, Size: ps, Align: pa}
-				off += ps
+				start, end, ok := layoutField(off, ps, pa)
+				if !ok {
+					return fmt.Errorf("enum %s.%s: tuple exceeds 32-bit layout", e.Name, v.Name)
+				}
+				v.tupleFields[j] = FieldLayout{Name: fmt.Sprintf("f%d", j), Type: pt, Offset: start, Size: ps, Align: pa}
+				off = end
 				if pa > va {
 					va = pa
 				}
 			}
 			v.PayloadSize = AlignUp(off, va)
+			if v.PayloadSize < off {
+				return fmt.Errorf("enum %s.%s: tuple padding exceeds 32-bit layout", e.Name, v.Name)
+			}
 			v.PayloadAlign = va
 		} else if len(v.PayloadFields) > 0 {
 			e.HasPayload = true
@@ -983,16 +1009,19 @@ func (e *EnumDef) ComputeLayout(ptrSize uint32, structs map[string]*StructDef, e
 				if !pok {
 					return fmt.Errorf("enum %s.%s.%s: cannot compute layout of %s", e.Name, v.Name, pf.Name, pf.Type)
 				}
-				off = AlignUp(off, pa)
-				pf.Offset = off
-				pf.Size = ps
-				pf.Align = pa
-				off += ps
+				pf.Offset, off, pok = layoutField(off, ps, pa)
+				if !pok {
+					return fmt.Errorf("enum %s.%s.%s: field exceeds 32-bit layout", e.Name, v.Name, pf.Name)
+				}
+				pf.Size, pf.Align = ps, pa
 				if pa > va {
 					va = pa
 				}
 			}
 			v.PayloadSize = AlignUp(off, va)
+			if v.PayloadSize < off {
+				return fmt.Errorf("enum %s.%s: payload padding exceeds 32-bit layout", e.Name, v.Name)
+			}
 			v.PayloadAlign = va
 		}
 		if v.PayloadSize > maxPaySize {
@@ -1009,9 +1038,11 @@ func (e *EnumDef) ComputeLayout(ptrSize uint32, structs map[string]*StructDef, e
 		e.Align = tagA
 		return nil
 	}
-	e.Align = maxU32(tagA, maxPayAlign)
-	payOff := e.PayloadOffset()
-	e.Size = AlignUp(payOff+maxPaySize, e.Align)
+	align := maxU32(tagA, maxPayAlign)
+	e.Size, e.Align, ok = taggedSize(e.TagSize, maxPaySize, align, align)
+	if !ok {
+		return fmt.Errorf("enum %s: payload exceeds 32-bit layout", e.Name)
+	}
 	return nil
 }
 
