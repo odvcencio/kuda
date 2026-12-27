@@ -2573,6 +2573,10 @@ func (fe *fnEmit) emitSliceSub(x *ir.SliceSub, depth int) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if x.IsFullByteArrayView() && isAddressable(x.Slice) {
+		// Slicing a temporary array would borrow a copy.
+		return "(" + base + ")[:]", nil
+	}
 	st, err := fe.emitExpr(x.Start, depth)
 	if err != nil {
 		return "", err

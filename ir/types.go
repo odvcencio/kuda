@@ -554,6 +554,11 @@ func (t Type) EffectiveKind() TypeKind {
 	}
 }
 
+// IsByteArray recognizes a fixed [N]u8 array, including aliases.
+func (t Type) IsByteArray() bool {
+	return t.Kind == TypeArray && t.Elem != nil && t.Elem.Kind == TypeU8
+}
+
 func (t Type) IsInteger() bool {
 	switch t.EffectiveKind() {
 	case TypeU8, TypeU16, TypeU32, TypeU64, TypeUsize,

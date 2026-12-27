@@ -1684,6 +1684,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		if b := ctx.scope.lookup(rootIdent(s.Target)); b == nil || valDepth <= b.declDepth {
 			c.checkBorrowStore(ctx, s, tgtTy)
 		}
+		c.checkMutableByteIndex(target)
 		if ue, ok := target.(*UnaryExpr); ok && ue.Op == "*" {
 			opTy, ok := c.cf.ExprTypes[ue.Operand]
 			if !ok {
@@ -2296,6 +2297,7 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 				}
 			}
 		case "&mut":
+			c.checkMutableByteIndex(ex.Operand)
 			ty = ir.RefOf(opTy, true)
 			if id, ok := ex.Operand.(*IdentExpr); ok && ctx != nil {
 				if b := ctx.scope.lookup(id.Name); b != nil && b.declDepth > depth {
@@ -2373,8 +2375,12 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 		ty = c.checkBinaryOp(ex.Pos, ex.Op, lTy, rTy)
 
 	case *CastExpr:
-		_, depth = c.checkExprWithDepth(ex.Value, ctx, ir.TyInvalid)
+		var from ir.Type
+		from, depth = c.checkExprWithDepth(ex.Value, ctx, ir.TyInvalid)
 		ty = c.resolveType(ex.TypeRef)
+		if from.Equal(ir.TySliceU8) && ty.Equal(ir.TySliceMutU8) {
+			c.errf(ex.Pos, "KD3005", "borrow mutable storage directly", "cannot cast []u8 to []mut u8")
+		}
 
 	case *FieldExpr:
 		baseTy, baseDepth := c.checkExprWithDepth(ex.Target, ctx, ir.TyInvalid)
@@ -2843,6 +2849,14 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 		case "as_usize":
 			return ir.TyUsize, 0
 		case "as_bytes":
+			if recvTy.IsByteArray() {
+				if len(ex.Args) != 0 {
+					c.errf(ex.Pos, "KD2040", "", "%s.as_bytes() expects 0 arguments, got %d", recvTy, len(ex.Args))
+				}
+				if rootIdent(fe.Target) == "" {
+					c.errf(ex.Pos, "KD3002", "bind the array before calling as_bytes()", "cannot borrow a temporary array")
+				}
+			}
 			return ir.TySliceU8, recvDepth
 		}
 		if recvTy.Kind != ir.TypeInvalid && recvTy.Kind != ir.TypeAny && !c.isHostInteropFile() {
@@ -2997,6 +3011,12 @@ func unwrapParens(e Expr) Expr {
 			return e
 		}
 		e = pe.Inner
+	}
+}
+
+func (c *checker) checkMutableByteIndex(e Expr) {
+	if idx, ok := unwrapParens(e).(*IndexExpr); ok && c.cf.ExprTypes[idx.Target].Equal(ir.TySliceU8) {
+		c.errf(idx.Pos, "KD3005", "use a []mut u8 destination", "cannot mutate through immutable []u8")
 	}
 }
 

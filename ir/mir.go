@@ -777,6 +777,15 @@ func (e *SliceSub) Type() Type {
 	return e.Ty
 }
 
+// IsFullByteArrayView reports whether no offset or bounds adjustment is needed.
+func (e *SliceSub) IsFullByteArrayView() bool {
+	array := e.Slice.Type()
+	lo, _ := e.Start.(*ConstInt)
+	hi, _ := e.End.(*ConstInt)
+	return array.IsByteArray() && e.Type().Equal(TySliceU8) &&
+		lo != nil && lo.Val == 0 && hi != nil && hi.Val == uint64(array.ArrayLen)
+}
+
 type SimdOp struct {
 	Op   string // "splat", "add", "sub", "mul", "fma", "dot", "min", "max", "swizzle", "load", "store"
 	Args []Expr

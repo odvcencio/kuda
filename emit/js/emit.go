@@ -870,6 +870,9 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		return fmt.Sprintf("(%s.len ?? %s.length ?? 0)", s, s)
 	case *ir.SliceSub:
 		s := c.emitExpr(fn, locals, v.Slice)
+		if v.IsFullByteArrayView() {
+			return s // Array.slice would copy the backing bytes.
+		}
 		st := c.emitExpr(fn, locals, v.Start)
 		en := c.emitExpr(fn, locals, v.End)
 		return fmt.Sprintf("(%s.subarray ? %s.subarray(%s, %s) : %s.slice(%s, %s))", s, s, st, en, s, st, en)

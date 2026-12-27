@@ -54,6 +54,21 @@ func f(t: DrumTables) {
 		{"local_refs", "func f() -> Refs { var a: u32; var b: u32; return Refs.{a:&a,b:&mut b}; }", "KD3002"},
 		{"split_arity", "func f(buf: []mut u8) { let v = buf.split_at_mut_right(); }", "KD2040"},
 		{"split_readonly", "func f(buf: []u8) { let v = buf.split_at_mut_left(1); }", "KD3005"},
+		{"bytes_alias", "type Packet = [2048]u8; func f() { var a: Packet; let v: []u8 = a.as_bytes(); }", ""},
+		{"bytes_alias_escape", "type Byte = u8; type Buf = [10]Byte; func f() -> []u8 { var a: Buf; return a.as_bytes(); }", "KD3002"},
+		{"bytes_param_escape", "func f(a: [4]u8) -> []u8 { return a.as_bytes(); }", "KD3002"},
+		{"bytes_slice", "func f(a: []mut u8) -> []u8 { a[0] = 3; return a.as_bytes(); }", ""},
+		{"bytes_method", "struct H { i: u8 } func (self: H) as_bytes() -> u8 { return self.i; } func f(x: H) -> u8 { return x.as_bytes(); }", ""},
+		{"bytes_arity", "func f() { var a: [160]u8; let v = a.as_bytes(1); }", "KD2040"},
+		{"bytes_escape", "func f() -> []u8 { var a: [160]u8; return a.as_bytes(); }", "KD3002"},
+		{"bytes_conflict", "func both(a: []u8, b: []mut u8) {} func f() { var a: [8]u8; both(a.as_bytes(), a[0..4]); }", "KD3002"},
+		{"bytes_write", "func f() { var a: [4]u8; let v = a.as_bytes(); v[0] = 1; }", "KD3005"},
+		{"bytes_mut_ref", "func f() { var a: [4]u8; let v = a.as_bytes(); let p = &mut v[0]; }", "KD3005"},
+		{"bytes_mut_cast", "func f() { var a: [4]u8; let v = a.as_bytes() as []mut u8; }", "KD3005"},
+		{"bytes_temporary", "func f() { let v = [7u8, 9u8].as_bytes(); }", "KD3002"},
+		{"bytes_field_escape", "struct H { data: [8]u8 } func f() -> []u8 { var a: H; return a.data.as_bytes(); }", "KD3002"},
+		{"bytes_read", "func both(a: []u8, b: []u8) {} func f() { var a: [8]u8; both(a.as_bytes(), a.as_bytes()); }", ""},
+		{"bytes_reborrow", "func f() { var a: [8]u8; let v = a.as_bytes(); let w = v.split_at_mut_left(2); }", "KD3005"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := viewDecls + tc.src + "\n"
