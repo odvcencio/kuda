@@ -26,12 +26,12 @@ type BufferDesc struct {
 
 // PassDesc declares one compute or render pass and its buffer read/write edges.
 type PassDesc struct {
-	Name      string           `json:"name"`
-	Kind      PassKind         `json:"kind"`
-	Reads     []string         `json:"reads,omitempty"`
-	Writes    []string         `json:"writes,omitempty"`
-	Kernel    *ComputeKernelIR `json:"kernel,omitempty"` // optional Elio gather check for compute passes
-	Shader    string           `json:"shader,omitempty"` // optional sealed shader artifact hash
+	Name   string           `json:"name"`
+	Kind   PassKind         `json:"kind"`
+	Reads  []string         `json:"reads,omitempty"`
+	Writes []string         `json:"writes,omitempty"`
+	Kernel *ComputeKernelIR `json:"kernel,omitempty"` // optional Elio gather check for compute passes
+	Shader string           `json:"shader,omitempty"` // optional sealed shader artifact hash
 }
 
 // AliasSlot represents one physical GPU buffer slot shared by non-overlapping transient buffers.
@@ -302,4 +302,268 @@ func (fg *FrameGraph) Compile(targetWebGL2 bool) (*CompiledGraph, error) {
 	}
 	cg.SealedArtifactDigest = hex.EncodeToString(h.Sum(nil))
 	return cg, nil
+}
+
+type ApprovedShaderArtifact struct {
+	ID     uint32
+	SHA256 [32]byte
+}
+
+type BindingSize struct{ Group, Binding, Size uint32 }
+
+type PipelineDescriptor struct {
+	ID, Kind, SampleCount                    uint32
+	VertexEntry, FragmentEntry, ComputeEntry string
+	VertexStrides, ColorFormats              []uint32
+	DepthFormat                              uint32
+	MinBindingSizes                          []BindingSize
+}
+
+type ManifestOptions struct {
+	Shaders   []ApprovedShaderArtifact
+	Pipelines []PipelineDescriptor
+}
+
+type graphEdge struct {
+	src, dst uint32
+	name     string
+}
+
+// GraphManifest owns the canonical bytes and independent copies of approved descriptors.
+type GraphManifest struct {
+	Digest    [32]byte
+	canonical []byte
+	passes    []PassKind
+	edges     []graphEdge
+	sizes     map[string]uint64
+	shaders   map[uint32][32]byte
+	pipelines map[uint32]PipelineDescriptor
+}
+
+func (m *GraphManifest) valid() bool {
+	return m != nil && len(m.canonical) > 0 && sha256.Sum256(m.canonical) == m.Digest
+}
+
+func (m *GraphManifest) CanonicalBytes() []byte { return append([]byte(nil), m.canonical...) }
+
+func (p PipelineDescriptor) clone() PipelineDescriptor {
+	p.VertexStrides = append([]uint32(nil), p.VertexStrides...)
+	p.ColorFormats = append([]uint32(nil), p.ColorFormats...)
+	p.MinBindingSizes = append([]BindingSize(nil), p.MinBindingSizes...)
+	return p
+}
+
+// BuildManifest seals the compiled schedule. Wire pass IDs start at one.
+func (cg *CompiledGraph) BuildManifest(opts ManifestOptions) (*GraphManifest, error) {
+	m := &GraphManifest{shaders: make(map[uint32][32]byte), pipelines: make(map[uint32]PipelineDescriptor)}
+	m.sizes = make(map[string]uint64)
+	b := []byte("KGFG")
+	put := func(v uint32) { b = leGPU.AppendUint32(b, v) }
+	count := func(n int) { put(uint32(n)) }
+	str := func(s string) { count(len(s)); b = append(b, s...) }
+	names := func(a []string) []string { a = append([]string(nil), a...); sort.Strings(a); return a }
+	put(2)
+	str(cg.Name)
+	life := append([]BufferLifetime(nil), cg.Lifetimes...)
+	sort.Slice(life, func(i, j int) bool { return life[i].Name < life[j].Name })
+	count(len(life))
+	for _, l := range life {
+		if _, dup := m.sizes[l.Name]; dup || l.Name == "" {
+			return nil, fmt.Errorf("invalid resource %q", l.Name)
+		}
+		m.sizes[l.Name] = l.SizeBytes
+		str(l.Name)
+		b = leGPU.AppendUint64(b, l.SizeBytes)
+	}
+	writers := make(map[string]uint32)
+	for i, p := range cg.Passes {
+		for _, w := range p.Writes {
+			if _, ok := m.sizes[w]; !ok {
+				return nil, fmt.Errorf("unknown output %q", w)
+			}
+			if writers[w] != 0 {
+				return nil, fmt.Errorf("multiple writers for %q", w)
+			}
+			writers[w] = uint32(i + 1)
+		}
+	}
+	count(len(cg.Passes))
+	for i, p := range cg.Passes {
+		if p.Kind != PassRender && p.Kind != PassCompute && p.Kind != PassGatherFragment {
+			return nil, fmt.Errorf("unsupported GPU pass %q", p.Name)
+		}
+		m.passes = append(m.passes, p.Kind)
+		str(p.Name)
+		str(string(p.Kind))
+		str(p.ResolvedBackend)
+		str(p.ShaderHash)
+		count(len(p.Reads))
+		for _, r := range names(p.Reads) {
+			if _, ok := m.sizes[r]; !ok || writers[r] > uint32(i+1) {
+				return nil, fmt.Errorf("unknown or unscheduled input %q", r)
+			}
+			str(r)
+			if src := writers[r]; src != 0 && src != uint32(i+1) {
+				m.edges = append(m.edges, graphEdge{src, uint32(i + 1), r})
+			}
+		}
+		count(len(p.Writes))
+		for _, w := range names(p.Writes) {
+			str(w)
+		}
+	}
+	count(len(m.edges))
+	for _, e := range m.edges {
+		put(e.src)
+		put(e.dst)
+		str(e.name)
+		put(GpuAccessWrite)
+		put(GpuAccessRead)
+	}
+	count(len(life))
+	for _, l := range life {
+		str(l.Name)
+		put(uint32(l.FirstPass))
+		put(uint32(l.LastPass))
+		put(uint32(l.SlotID))
+	}
+	count(len(cg.AliasSlots))
+	for _, a := range cg.AliasSlots {
+		put(uint32(a.SlotID))
+		b = leGPU.AppendUint64(b, a.SizeBytes)
+		count(len(a.Members))
+		for _, s := range names(a.Members) {
+			str(s)
+		}
+	}
+	shaders := append([]ApprovedShaderArtifact(nil), opts.Shaders...)
+	sort.Slice(shaders, func(i, j int) bool { return shaders[i].ID < shaders[j].ID })
+	count(len(shaders))
+	for _, s := range shaders {
+		if _, ok := m.shaders[s.ID]; ok {
+			return nil, fmt.Errorf("duplicate shader %d", s.ID)
+		}
+		m.shaders[s.ID] = s.SHA256
+		put(s.ID)
+		b = append(b, s.SHA256[:]...)
+	}
+	pipes := append([]PipelineDescriptor(nil), opts.Pipelines...)
+	sort.Slice(pipes, func(i, j int) bool { return pipes[i].ID < pipes[j].ID })
+	count(len(pipes))
+	for _, p := range pipes {
+		if _, ok := m.pipelines[p.ID]; ok || p.Kind > 1 || !validSamples(p.SampleCount) || p.Kind == 1 && p.SampleCount != 1 {
+			return nil, fmt.Errorf("invalid pipeline %d", p.ID)
+		}
+		p = p.clone()
+		put(p.ID)
+		put(p.Kind)
+		put(p.SampleCount)
+		str(p.VertexEntry)
+		str(p.FragmentEntry)
+		str(p.ComputeEntry)
+		count(len(p.VertexStrides))
+		for _, v := range p.VertexStrides {
+			if v == 0 || v%4 != 0 {
+				return nil, fmt.Errorf("invalid stride")
+			}
+			put(v)
+		}
+		count(len(p.ColorFormats))
+		for _, v := range p.ColorFormats {
+			if !isColorFormat(v) {
+				return nil, fmt.Errorf("invalid color format")
+			}
+			put(v)
+		}
+		if p.DepthFormat != 0 && !isDepthFormat(p.DepthFormat) {
+			return nil, fmt.Errorf("invalid depth format")
+		}
+		put(p.DepthFormat)
+		sizes := p.MinBindingSizes
+		sort.Slice(sizes, func(i, j int) bool {
+			if sizes[i].Group != sizes[j].Group {
+				return sizes[i].Group < sizes[j].Group
+			}
+			return sizes[i].Binding < sizes[j].Binding
+		})
+		count(len(sizes))
+		for i, v := range sizes {
+			if i > 0 && sizes[i-1].Group == v.Group && sizes[i-1].Binding == v.Binding {
+				return nil, fmt.Errorf("duplicate binding")
+			}
+			put(v.Group)
+			put(v.Binding)
+			put(v.Size)
+		}
+		m.pipelines[p.ID] = p
+	}
+	m.canonical = b
+	m.Digest = sha256.Sum256(b)
+	return m, nil
+}
+
+// GraphPassOps supplies render attachments and the commands inside one scheduled pass.
+// Buffers maps input names to handles for incoming barriers.
+type GraphPassOps struct {
+	Colors  [][8]uint32
+	Depth   *[8]uint32
+	Samples uint32
+	Buffers map[string]uint32
+	Encode  func(*GPUCommandEncoderV2) error
+}
+
+// EncodeFrameV2 appends the schedule after the caller's resource and upload prefix.
+func (cg *CompiledGraph) EncodeFrameV2(enc *GPUCommandEncoderV2, m *GraphManifest, frameID uint64, epoch, flags uint32, passOps []GraphPassOps) ([]byte, error) {
+	if !m.valid() || len(passOps) != len(cg.Passes) {
+		return nil, fmt.Errorf("invalid manifest or pass count")
+	}
+	var opts ManifestOptions
+	for id, h := range m.shaders {
+		opts.Shaders = append(opts.Shaders, ApprovedShaderArtifact{id, h})
+	}
+	for _, p := range m.pipelines {
+		opts.Pipelines = append(opts.Pipelines, p)
+	}
+	expected, err := cg.BuildManifest(opts)
+	if err != nil || expected.Digest != m.Digest {
+		return nil, fmt.Errorf("graph does not match manifest")
+	}
+	edges := m.edges
+	for i, p := range passOps {
+		id := uint32(i + 1)
+		for len(edges) > 0 && edges[0].dst == id {
+			edge := edges[0]
+			edges = edges[1:]
+			off := enc.BulkWords(p.Buffers[edge.name], GpuAccessWrite, GpuAccessRead, 0)
+			enc.Record(GpuOpBarrier, edge.src, id, 1, off)
+		}
+		if m.passes[i] == PassCompute {
+			enc.Record(GpuOpBeginComputePass, id)
+		} else {
+			var colors []uint32
+			for _, c := range p.Colors {
+				colors = append(colors, c[:]...)
+			}
+			var depth uint32
+			if p.Depth != nil {
+				depth = enc.BulkWords(p.Depth[:]...)
+			}
+			enc.Record(GpuOpBeginRenderPass, id, uint32(len(p.Colors)), enc.BulkWords(colors...), depth, p.Samples)
+		}
+		if p.Encode != nil {
+			if err := p.Encode(enc); err != nil {
+				return nil, err
+			}
+		}
+		enc.Record(GpuOpEndPass)
+	}
+	enc.Record(GpuOpSubmit)
+	frame, err := enc.Finalize(m, frameID, epoch, flags)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = DecodeAndValidateGPUFrameV2(frame, m, DefaultDeviceLimits()); err != nil {
+		return nil, err
+	}
+	return frame, nil
 }

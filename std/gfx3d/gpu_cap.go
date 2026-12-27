@@ -101,11 +101,11 @@ func (e *GPUCommandEncoder) Bytes() []byte {
 
 // MockGPURecord captures every decoded binary command for hermetic GPU-free CI verification.
 type MockGPURecord struct {
-	Op        string
-	Arg0      uint32
-	Arg1      uint32
-	Arg2      uint32
-	Arg3      uint32
+	Op   string
+	Arg0 uint32
+	Arg1 uint32
+	Arg2 uint32
+	Arg3 uint32
 }
 
 // MockGPU deterministically executes and records a `/gpu` binary command stream without hardware.
@@ -217,4 +217,20 @@ func (m *MockGPU) Execute(stream []byte) (int, error) {
 		count++
 	}
 	return count, nil
+}
+
+const (
+	GpuStreamV1        = 1
+	GpuStreamV2        = 2
+	GpuCtlNegotiateABI = 1
+	GpuCtlSubmitFrame  = 2
+	GpuCtlResetEpoch   = 3
+)
+
+func NegotiateGPUStreamVersion(requested uint16) (uint16, error) {
+	switch requested {
+	case GpuStreamV1, GpuStreamV2:
+		return requested, nil
+	}
+	return 0, fmt.Errorf("unsupported GPU stream version %d", requested)
 }
