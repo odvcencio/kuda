@@ -39,6 +39,84 @@ func fullCompilerCorpus(t *testing.T) []program {
 		t.Fatal("missing std.text")
 	}
 	return []program{
+		{"ordered_borrow", "i64", `var calls:i64
+func mark(n:i64)->i64 {calls=calls+1;return n}
+func put(buf:[]mut i64,n:i64) {buf[0]=n}
+`, `
+    var a:[3]i64
+    put(a,mark(x))
+    if a[0]!=3 || calls!=1 {return 1}
+    put(a[1..],mark(7))
+    if a[1]!=7 || calls!=2 {return 2}
+    return a[0]*10+a[1]
+`, 37},
+		{"ordered_view_base", "i64", `var trace:i64
+func mark(n:i64)->usize {trace=trace*10+n;return 1}
+func last(a:usize,b:usize)->usize {return a+b}
+func change(buf:[]mut i64) {buf[0]=9}
+`, `
+    var a:[2][3]i64
+    a[1][1]=x
+    let v=a[mark(1)][mark(2)..last(mark(3),mark(4))]
+    if trace!=1234 || v.len!=1 || v[0]!=x {return 1}
+    trace=0
+    change(a[mark(1)][mark(2)..last(mark(3),mark(4))])
+    if trace!=1234 || a[1][1]!=9 {return 2}
+    trace=0
+    let element=a[mark(1)][last(mark(2),mark(3))]
+    if trace!=123 || element!=0 {return 3}
+    trace=0
+    var total:usize
+    for i in mark(1)..last(mark(2),mark(3)) {total=total+i}
+    if trace!=123 || total!=1 {return 4}
+    var end:usize=3
+    for i in 0..end {end=1;total=total+i}
+    if total!=4 {return 5}
+    return trace
+`, 123},
+
+		{"ordered_shadow", "i64", `var level:f64=9.0
+func sin(x:f64)->f64 {level=0.5;return x}
+func pair(a:f64,b:f64)->f64 { return a*10.0+b }
+`, `
+    let v=pair(level,sin(x as f64))
+    if level!=0.5 || v!=93.0 {return 1}
+    return v as i64
+`, 93},
+
+		{"ordered_lazy_default", "i64", `var hits:i64
+func step(n:i64)->i64 {hits=hits*10+n; return n}
+func pair(a:i64,b:i64)->i64 {return a*10+b}
+func maybe(n:i64)->?i64 {
+    if n>0 {return some(n)}
+    return none
+}
+`, `
+    let a=maybe(x).unwrap_or(pair(step(1),step(2)))
+    if hits!=0 || a!=3 {return 1}
+    let b=maybe(-x).unwrap_or(pair(step(3),step(4)))
+    if hits!=34 || b!=34 {return 2}
+    return a*100+b
+`, 334},
+		{"ordered_receiver", "i64", `struct Box {n:i64}
+var cell:i64
+func (self:&mut Box) Put(v:i64){self.n=v}
+func next(n:i64)->i64 {cell=cell+1;return n}
+`, `
+    var boxes:[2]Box
+    boxes[cell].Put(next(x))
+    if cell!=1 || boxes[0].n!=3 || boxes[1].n!=0 {return 1}
+    return boxes[0].n
+`, 3},
+		{"ordered_views", "i64", `var cell:usize=1
+func move()->usize {cell=3;return 3}
+`, `
+    let data:[4]i64=[1,x,7,9]
+    let parts=data[cell..move()]
+    if parts.len!=2 {return 1}
+    return parts[0]*10+parts[1]
+`, 37},
+
 		{"scope_for", "i64", `var trace:i64
 func visit(n:i64)->i64 {
     defer { trace = trace * 10 + 8 }

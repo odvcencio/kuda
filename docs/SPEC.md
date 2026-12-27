@@ -114,6 +114,16 @@ expression is evaluated before its cleanup handlers run.
 `match` evaluates its input once, even when a guard fails or an arm binds
 payload fields. A `break` inside an arm exits the enclosing loop.
 
+Calls evaluate the receiver first, then the arguments from left to right.
+In `pair(level, update())`, the first argument receives the value of
+`level` before `update()` runs. A slice argument still borrows its backing
+array. Record fields, array elements and slice bounds also evaluate in
+source order. The right operand of `&&` or `||` runs only when needed.
+The same applies to the fallback in `value ?? fallback()` and
+`value.unwrap_or(fallback())`. A range loop evaluates its bounds once,
+from left to right. A `while` loop repeats its whole condition after
+each iteration, including after `continue`.
+
 ### 2.3 Operator Precedence (Lowest `1` to Highest `13`)
 
 | Prec | Category | Operators | Associativity |
