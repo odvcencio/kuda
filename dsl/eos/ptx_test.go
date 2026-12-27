@@ -45,6 +45,22 @@ func TestPTXTargets(t *testing.T) {
 	}
 }
 
+// A 131,073 x 32,768 projection has valid u32 extents. Its last row
+// starts at byte 2^32, where a low-half multiplication aliases row zero.
+// Check the driver instructions without allocating gigabytes on CI.
+func TestQ8LargeMatrixAddresses(t *testing.T) {
+	for _, instruction := range []string{
+		"mad.wide.u32 %rd1, %r3, %r2, %rd1;",  // row * columns
+		"shr.u32 %r11, %r2, 3;",               // columns / 32 * sizeof(float)
+		"mad.wide.u32 %rd2, %r3, %r11, %rd2;", // row * scale bytes
+		"mul.wide.u32 %rd11, %r3, 4;",         // row * sizeof(float)
+	} {
+		if !strings.Contains(q8MatVecPTX, instruction) {
+			t.Fatalf("missing wide Q8 address calculation %q", instruction)
+		}
+	}
+}
+
 func TestCompileRejectsInvalidCUDATarget(t *testing.T) {
 	for _, target := range []string{"sm_999", "sm_80\n.entry unexpected()", "sm_90, debug"} {
 		_, err := CompileAll(context.Background(), &Program{}, CompileOptions{CUDATarget: target})
