@@ -1,0 +1,213 @@
+// studio_3d_netplay — flagship Kuda showcase combining:
+//   - @step(hz=60, rollback=8) deterministic Q16.16 fixed-point 3D arena + AABB collision
+//   - @wire(size=8, align=1) InputPacket + FNV-64a WorldState checksum
+//   - Coarse 64-byte UniformSlab64 transform + IMA-ADPCM audio frame index (KD7001 clean)
+//   - Minimal 7-verb /net/rtc and /media/audio capability schemas (KD7004 clean)
+//   - Zero uses on pure simulation -> bit-exact parity across native C23 (ftlc -O3) and WASM32 (0 imports)
+pkg studio_3d_netplay
+
+pub const ARENA_HALF_Q16: i32 = 262144;
+pub const AABB_HALF_OBJ_Q16: i32 = 32768;
+pub const Q16_ONE: i32 = 65536;
+pub const Q16_GRAVITY: i32 = 1024;
+pub const Q16_JUMP_IMPULSE: i32 = 16384;
+pub const Q16_ACCEL: i32 = 2048;
+pub const AUDIO_SAMPLES_PER_FRAME: u32 = 800;
+pub const FNV64_OFFSET: u64 = 14695981039346656037;
+pub const FNV64_PRIME: u64 = 1099511628211;
+
+pub cap NetRTC at "/net/rtc" {
+    file "ctl": rw str,
+    file "data": rw []u8,
+    file "stats": ro str,
+}
+
+pub cap MediaAudio at "/media/audio" {
+    file "ctl": ctl Bytes,
+    file "in": wo Bytes,
+    file "out": ro Bytes,
+}
+
+@wire(size = 8, align = 1)
+@derive(Eq, Debug, Wire)
+pub struct InputPacket {
+    pub peer: u8,
+    pub flags: u8,
+    pub buttons: u16le,
+    pub axis_x: i16le,
+    pub axis_y: i16le,
+}
+
+@wire(size = 64, align = 4)
+@derive(Eq, Debug, Wire)
+pub struct UniformSlab64 {
+    pub pos_x_q16: i32le,
+    pub pos_y_q16: i32le,
+    pub pos_z_q16: i32le,
+    pub vel_x_q16: i32le,
+    pub vel_y_q16: i32le,
+    pub vel_z_q16: i32le,
+    pub yaw_q16: i32le,
+    pub audio_frame: u32le,
+    pub checksum_lo: u32le,
+    pub checksum_hi: u32le,
+    pub frame: u32le,
+    pub collided: u32le,
+    pub rng_lo: u32le,
+    pub rng_hi: u32le,
+    pub pad0: u32le,
+    pub pad1: u32le,
+}
+
+pub fn rng_next(state: u64) -> u64 {
+    let mut x: u64 = state;
+    if x == 0 {
+        x = 0x9e3779b97f4a7c15;
+    }
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    return x * 0x2545f4914f6cdd1d;
+}
+
+pub fn fnv64_i32(hash: u64, v: i32) -> u64 {
+    let u: u32 = v as u32;
+    let mut h: u64 = (hash ^ ((u & 255) as u64)) * FNV64_PRIME;
+    h = (h ^ (((u >> 8) & 255) as u64)) * FNV64_PRIME;
+    h = (h ^ (((u >> 16) & 255) as u64)) * FNV64_PRIME;
+    h = (h ^ (((u >> 24) & 255) as u64)) * FNV64_PRIME;
+    return h;
+}
+
+pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    return x;
+}
+
+pub fn audio_adpcm_frame_idx(frame: u32, speed_q16: i32) -> u32 {
+    let mut s: i32 = speed_q16;
+    if s < 0 {
+        s = 0 - s;
+    }
+    let pitch_bonus: u32 = (s >> 12) as u32;
+    return (frame * AUDIO_SAMPLES_PER_FRAME) + pitch_bonus;
+}
+
+// Deterministic @step(hz=60, rollback=8) pure simulation step (zero uses, flat scalars, zero allocs).
+@step(hz = 60, rollback = 8)
+pub fn step_world_hash(state_hash: u64, frame: u32, ax: i32, ay: i32, buttons: u32) -> u64 {
+    let mut h: u64 = fnv64_i32(state_hash, frame as i32);
+    h = fnv64_i32(h, ax);
+    h = fnv64_i32(h, ay);
+    h = fnv64_i32(h, buttons as i32);
+    return h;
+}
+
+// Runs `frames` ticks of deterministic Q16.16 3D arena motion + AABB clamping and returns
+// either the FNV-64a WorldState checksum (mode=0) or final X/Y/Z Q16.16 position (mode=1/2/3).
+pub fn sim_arena_query(seed: u64, frames: u32, mode: u32) -> u64 {
+    let limit: i32 = ARENA_HALF_Q16 - AABB_HALF_OBJ_Q16;
+    let mut px: i32 = 0;
+    let mut py: i32 = 0;
+    let mut pz: i32 = 0;
+    let mut vx: i32 = 0;
+    let mut vy: i32 = 0;
+    let mut vz: i32 = 0;
+    let mut yaw: i32 = 0;
+    let mut collided: u32 = 0;
+    let mut rng: u64 = seed;
+    let mut h: u64 = FNV64_OFFSET;
+    let mut f: u32 = 0;
+
+    while f < frames {
+        rng = rng_next(rng);
+        let ax: i32 = ((rng & 3) as i32) - 1;
+        let az: i32 = (((rng >> 4) & 3) as i32) - 1;
+        let jump: u32 = ((rng >> 8) & 7) as u32;
+
+        vx = vx + (ax * Q16_ACCEL);
+        vz = vz + (az * Q16_ACCEL);
+        if jump == 0 && py == 0 {
+            vy = Q16_JUMP_IMPULSE;
+        }
+        vy = vy - Q16_GRAVITY;
+
+        px = px + vx;
+        py = py + vy;
+        pz = pz + vz;
+
+        let cx: i32 = clamp_i32(px, 0 - limit, limit);
+        if cx != px {
+            px = cx;
+            vx = 0 - (vx >> 1);
+            collided = collided + 1;
+        }
+        let cz: i32 = clamp_i32(pz, 0 - limit, limit);
+        if cz != pz {
+            pz = cz;
+            vz = 0 - (vz >> 1);
+            collided = collided + 1;
+        }
+        if py < 0 {
+            py = 0;
+            vy = 0;
+            collided = collided + 1;
+        }
+        yaw = yaw + (ax * 1024);
+
+        h = step_world_hash(h, f, px, py, collided);
+        h = fnv64_i32(h, pz);
+        h = fnv64_i32(h, yaw);
+        f = f + 1;
+    }
+
+    if mode == 1 {
+        return (px as u32) as u64;
+    }
+    if mode == 2 {
+        return (py as u32) as u64;
+    }
+    if mode == 3 {
+        return (pz as u32) as u64;
+    }
+    if mode == 4 {
+        return audio_adpcm_frame_idx(frames, vx + vz) as u64;
+    }
+    return h;
+}
+
+pub fn run_match_60(seed: u64) -> u64 {
+    return sim_arena_query(seed, 60, 0);
+}
+
+// Emits one coarse 64-byte UniformSlab64 transform strictly outside simulation loops (KD7001 clean).
+pub fn build_coarse_uniform_slab(seed: u64, frames: u32) -> UniformSlab64 {
+    let px: i32 = sim_arena_query(seed, frames, 1) as i32;
+    let py: i32 = sim_arena_query(seed, frames, 2) as i32;
+    let pz: i32 = sim_arena_query(seed, frames, 3) as i32;
+    let h: u64 = sim_arena_query(seed, frames, 0);
+    let af: u32 = sim_arena_query(seed, frames, 4) as u32;
+    return UniformSlab64.{
+        pos_x_q16: px,
+        pos_y_q16: py,
+        pos_z_q16: pz,
+        vel_x_q16: 0,
+        vel_y_q16: 0,
+        vel_z_q16: 0,
+        yaw_q16: 0,
+        audio_frame: af,
+        checksum_lo: (h & 4294967295) as u32,
+        checksum_hi: (h >> 32) as u32,
+        frame: frames,
+        collided: 0,
+        rng_lo: (seed & 4294967295) as u32,
+        rng_hi: (seed >> 32) as u32,
+        pad0: 0,
+        pad1: 0,
+    };
+}

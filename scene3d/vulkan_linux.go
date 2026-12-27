@@ -469,6 +469,9 @@ func renderOnPhysicalDevice(
 
 	var queue uintptr
 	vkCall(pGetQueue, dev, uintptr(gfxFamily), 0, uintptr(unsafe.Pointer(&queue)))
+	if queue == 0 {
+		return nil, fmt.Errorf("vkGetDeviceQueue returned null queue")
+	}
 
 	createBuffer := func(size uint64, usage, memFlags uint32) (uint64, uint64, error) {
 		ci := vkBufferCreateInfo{
@@ -480,8 +483,8 @@ func renderOnPhysicalDevice(
 		var buf uint64
 		r := int32(vkCall(pCreateBuf, dev, uintptr(unsafe.Pointer(&ci)), 0, uintptr(unsafe.Pointer(&buf))))
 		runtime.KeepAlive(&ci)
-		if r != vkSuccess {
-			return 0, 0, fmt.Errorf("vkCreateBuffer=%d", r)
+		if r != vkSuccess || buf == 0 {
+			return 0, 0, fmt.Errorf("vkCreateBuffer=%d buf=0x%x", r, buf)
 		}
 		var req vkMemoryRequirements
 		vkCall(pGetBufMemReq, dev, uintptr(buf), uintptr(unsafe.Pointer(&req)))
@@ -498,9 +501,9 @@ func renderOnPhysicalDevice(
 		var mem uint64
 		r = int32(vkCall(pAllocMem, dev, uintptr(unsafe.Pointer(&mai)), 0, uintptr(unsafe.Pointer(&mem))))
 		runtime.KeepAlive(&mai)
-		if r != vkSuccess {
+		if r != vkSuccess || mem == 0 {
 			vkCall(pDestroyBuf, dev, uintptr(buf), 0)
-			return 0, 0, fmt.Errorf("vkAllocateMemory(buf)=%d", r)
+			return 0, 0, fmt.Errorf("vkAllocateMemory(buf)=%d mem=0x%x", r, mem)
 		}
 		r = int32(vkCall(pBindBufMem, dev, uintptr(buf), uintptr(mem), 0))
 		if r != vkSuccess {
@@ -540,8 +543,8 @@ func renderOnPhysicalDevice(
 		var img uint64
 		r := int32(vkCall(pCreateImg, dev, uintptr(unsafe.Pointer(&ci)), 0, uintptr(unsafe.Pointer(&img))))
 		runtime.KeepAlive(&ci)
-		if r != vkSuccess {
-			return 0, 0, 0, fmt.Errorf("vkCreateImage=%d", r)
+		if r != vkSuccess || img == 0 {
+			return 0, 0, 0, fmt.Errorf("vkCreateImage=%d img=0x%x", r, img)
 		}
 		var req vkMemoryRequirements
 		vkCall(pGetImgMemReq, dev, uintptr(img), uintptr(unsafe.Pointer(&req)))
@@ -561,9 +564,9 @@ func renderOnPhysicalDevice(
 		var mem uint64
 		r = int32(vkCall(pAllocMem, dev, uintptr(unsafe.Pointer(&mai)), 0, uintptr(unsafe.Pointer(&mem))))
 		runtime.KeepAlive(&mai)
-		if r != vkSuccess {
+		if r != vkSuccess || mem == 0 {
 			vkCall(pDestroyImg, dev, uintptr(img), 0)
-			return 0, 0, 0, fmt.Errorf("vkAllocateMemory(img)=%d", r)
+			return 0, 0, 0, fmt.Errorf("vkAllocateMemory(img)=%d mem=0x%x", r, mem)
 		}
 		r = int32(vkCall(pBindImgMem, dev, uintptr(img), uintptr(mem), 0))
 		if r != vkSuccess {
@@ -585,10 +588,10 @@ func renderOnPhysicalDevice(
 		var view uint64
 		r = int32(vkCall(pCreateView, dev, uintptr(unsafe.Pointer(&vci)), 0, uintptr(unsafe.Pointer(&view))))
 		runtime.KeepAlive(&vci)
-		if r != vkSuccess {
+		if r != vkSuccess || view == 0 {
 			vkCall(pFreeMem, dev, uintptr(mem), 0)
 			vkCall(pDestroyImg, dev, uintptr(img), 0)
-			return 0, 0, 0, fmt.Errorf("vkCreateImageView=%d", r)
+			return 0, 0, 0, fmt.Errorf("vkCreateImageView=%d view=0x%x", r, view)
 		}
 		return img, mem, view, nil
 	}
@@ -739,8 +742,8 @@ func renderOnPhysicalDevice(
 		PDependencies:   uintptr(unsafe.Pointer(&dep)),
 	}
 	var rp uint64
-	if r := int32(vkCall(pCreateRP, dev, uintptr(unsafe.Pointer(&rpci)), 0, uintptr(unsafe.Pointer(&rp)))); r != vkSuccess {
-		return nil, fmt.Errorf("vkCreateRenderPass=%d", r)
+	if r := int32(vkCall(pCreateRP, dev, uintptr(unsafe.Pointer(&rpci)), 0, uintptr(unsafe.Pointer(&rp)))); r != vkSuccess || rp == 0 {
+		return nil, fmt.Errorf("vkCreateRenderPass=%d rp=0x%x", r, rp)
 	}
 	runtime.KeepAlive(&atts)
 	runtime.KeepAlive(&colorRef)
@@ -762,8 +765,8 @@ func renderOnPhysicalDevice(
 		Layers:          1,
 	}
 	var fb uint64
-	if r := int32(vkCall(pCreateFB, dev, uintptr(unsafe.Pointer(&fbci)), 0, uintptr(unsafe.Pointer(&fb)))); r != vkSuccess {
-		return nil, fmt.Errorf("vkCreateFramebuffer=%d", r)
+	if r := int32(vkCall(pCreateFB, dev, uintptr(unsafe.Pointer(&fbci)), 0, uintptr(unsafe.Pointer(&fb)))); r != vkSuccess || fb == 0 {
+		return nil, fmt.Errorf("vkCreateFramebuffer=%d fb=0x%x", r, fb)
 	}
 	runtime.KeepAlive(&fbAtts)
 	runtime.KeepAlive(&fbci)
@@ -786,8 +789,8 @@ func renderOnPhysicalDevice(
 		r := int32(vkCall(pCreateDSL, dev, uintptr(unsafe.Pointer(&dci)), 0, uintptr(unsafe.Pointer(&dsl))))
 		runtime.KeepAlive(&bind)
 		runtime.KeepAlive(&dci)
-		if r != vkSuccess {
-			return 0, fmt.Errorf("vkCreateDescriptorSetLayout=%d", r)
+		if r != vkSuccess || dsl == 0 {
+			return 0, fmt.Errorf("vkCreateDescriptorSetLayout=%d dsl=0x%x", r, dsl)
 		}
 		return dsl, nil
 	}
@@ -811,8 +814,8 @@ func renderOnPhysicalDevice(
 		PPoolSizes:    uintptr(unsafe.Pointer(&ps)),
 	}
 	var dpool uint64
-	if r := int32(vkCall(pCreateDPool, dev, uintptr(unsafe.Pointer(&dpci)), 0, uintptr(unsafe.Pointer(&dpool)))); r != vkSuccess {
-		return nil, fmt.Errorf("vkCreateDescriptorPool=%d", r)
+	if r := int32(vkCall(pCreateDPool, dev, uintptr(unsafe.Pointer(&dpci)), 0, uintptr(unsafe.Pointer(&dpool)))); r != vkSuccess || dpool == 0 {
+		return nil, fmt.Errorf("vkCreateDescriptorPool=%d dpool=0x%x", r, dpool)
 	}
 	runtime.KeepAlive(&ps)
 	runtime.KeepAlive(&dpci)
@@ -826,8 +829,8 @@ func renderOnPhysicalDevice(
 		PSetLayouts:        uintptr(unsafe.Pointer(&dsls[0])),
 	}
 	var dsets [2]uint64
-	if r := int32(vkCall(pAllocDS, dev, uintptr(unsafe.Pointer(&dsai)), uintptr(unsafe.Pointer(&dsets[0])))); r != vkSuccess {
-		return nil, fmt.Errorf("vkAllocateDescriptorSets=%d", r)
+	if r := int32(vkCall(pAllocDS, dev, uintptr(unsafe.Pointer(&dsai)), uintptr(unsafe.Pointer(&dsets[0])))); r != vkSuccess || dsets[0] == 0 || dsets[1] == 0 {
+		return nil, fmt.Errorf("vkAllocateDescriptorSets=%d dsets=[0x%x,0x%x]", r, dsets[0], dsets[1])
 	}
 	runtime.KeepAlive(&dsai)
 
@@ -863,8 +866,8 @@ func renderOnPhysicalDevice(
 		PSetLayouts:    uintptr(unsafe.Pointer(&dsls[0])),
 	}
 	var pLayout uint64
-	if r := int32(vkCall(pCreatePLayout, dev, uintptr(unsafe.Pointer(&plci)), 0, uintptr(unsafe.Pointer(&pLayout)))); r != vkSuccess {
-		return nil, fmt.Errorf("vkCreatePipelineLayout=%d", r)
+	if r := int32(vkCall(pCreatePLayout, dev, uintptr(unsafe.Pointer(&plci)), 0, uintptr(unsafe.Pointer(&pLayout)))); r != vkSuccess || pLayout == 0 {
+		return nil, fmt.Errorf("vkCreatePipelineLayout=%d layout=0x%x", r, pLayout)
 	}
 	runtime.KeepAlive(&dsls)
 	runtime.KeepAlive(&plci)
@@ -881,8 +884,8 @@ func renderOnPhysicalDevice(
 		r := int32(vkCall(pCreateShader, dev, uintptr(unsafe.Pointer(&smci)), 0, uintptr(unsafe.Pointer(&mod))))
 		runtime.KeepAlive(words)
 		runtime.KeepAlive(&smci)
-		if r != vkSuccess {
-			return 0, fmt.Errorf("vkCreateShaderModule=%d", r)
+		if r != vkSuccess || mod == 0 {
+			return 0, fmt.Errorf("vkCreateShaderModule=%d mod=0x%x", r, mod)
 		}
 		return mod, nil
 	}
@@ -968,8 +971,8 @@ func renderOnPhysicalDevice(
 		RenderPass:          rp,
 	}
 	var pipe uint64
-	if r := int32(vkCall(pCreateGPipes, dev, 0, 1, uintptr(unsafe.Pointer(&gpci)), 0, uintptr(unsafe.Pointer(&pipe)))); r != vkSuccess {
-		return nil, fmt.Errorf("vkCreateGraphicsPipelines=%d", r)
+	if r := int32(vkCall(pCreateGPipes, dev, 0, 1, uintptr(unsafe.Pointer(&gpci)), 0, uintptr(unsafe.Pointer(&pipe)))); r != vkSuccess || pipe == 0 {
+		return nil, fmt.Errorf("vkCreateGraphicsPipelines=%d pipe=0x%x", r, pipe)
 	}
 	runtime.KeepAlive(entry)
 	runtime.KeepAlive(&stages)
@@ -995,8 +998,8 @@ func renderOnPhysicalDevice(
 		QueueFamilyIndex: uint32(gfxFamily),
 	}
 	var cpool uint64
-	if r := int32(vkCall(pCreateCPool, dev, uintptr(unsafe.Pointer(&cpci)), 0, uintptr(unsafe.Pointer(&cpool)))); r != vkSuccess {
-		return nil, fmt.Errorf("vkCreateCommandPool=%d", r)
+	if r := int32(vkCall(pCreateCPool, dev, uintptr(unsafe.Pointer(&cpci)), 0, uintptr(unsafe.Pointer(&cpool)))); r != vkSuccess || cpool == 0 {
+		return nil, fmt.Errorf("vkCreateCommandPool=%d cpool=0x%x", r, cpool)
 	}
 	runtime.KeepAlive(&cpci)
 	defer vkCall(pDestroyCPool, dev, uintptr(cpool), 0)
@@ -1008,8 +1011,8 @@ func renderOnPhysicalDevice(
 		CommandBufferCount: 1,
 	}
 	var cmd uintptr
-	if r := int32(vkCall(pAllocCB, dev, uintptr(unsafe.Pointer(&cbai)), uintptr(unsafe.Pointer(&cmd)))); r != vkSuccess {
-		return nil, fmt.Errorf("vkAllocateCommandBuffers=%d", r)
+	if r := int32(vkCall(pAllocCB, dev, uintptr(unsafe.Pointer(&cbai)), uintptr(unsafe.Pointer(&cmd)))); r != vkSuccess || cmd == 0 {
+		return nil, fmt.Errorf("vkAllocateCommandBuffers=%d cmd=0x%x", r, cmd)
 	}
 	runtime.KeepAlive(&cbai)
 
@@ -1094,8 +1097,8 @@ func renderOnPhysicalDevice(
 	// Fence + Submit + Wait.
 	fci := vkFenceCreateInfo{SType: vkSTypeFenceCreateInfo}
 	var fence uint64
-	if r := int32(vkCall(pCreateFence, dev, uintptr(unsafe.Pointer(&fci)), 0, uintptr(unsafe.Pointer(&fence)))); r != vkSuccess {
-		return nil, fmt.Errorf("vkCreateFence=%d", r)
+	if r := int32(vkCall(pCreateFence, dev, uintptr(unsafe.Pointer(&fci)), 0, uintptr(unsafe.Pointer(&fence)))); r != vkSuccess || fence == 0 {
+		return nil, fmt.Errorf("vkCreateFence=%d fence=0x%x", r, fence)
 	}
 	runtime.KeepAlive(&fci)
 	defer vkCall(pDestroyFence, dev, uintptr(fence), 0)
