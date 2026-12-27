@@ -17,7 +17,8 @@ type reduction struct {
 	inputs                    map[int]*rowInput
 	indices                   map[int]rowIndex
 	words                     map[int]string
-	regs                      int
+	regs, fields              int
+	upper                     map[string]string
 }
 
 func localID(expr ir.Expr) int {
@@ -226,19 +227,39 @@ func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
     setp.ge.u32 %p, %j, %cols;
     @%p bra kd_reduce;
 kd_col:
-    cvt.u64.u32 %wide, %j;
-    add.u64 %flat, %start, %wide;
 `)
-	out.WriteString(k.body.String())
-	// Check the remaining distance before incrementing the u32 index.
-	// Even a zero-column row must reduce all 32 lanes and write +0.
-	out.WriteString(`    sub.u32 %left, %cols, %j;
+	column := `    cvt.u64.u32 %wide, %j;
+    add.u64 %flat, %start, %wide;
+` + k.body.String()
+	// Dense packed dot products have enough independent arithmetic to
+	// overlap a second set of loads. Preserve the original per-lane order.
+	// Check distance before every increment, even near MaxUint32.
+	if r.fields >= 4 {
+		out.WriteString(`    sub.u32 %left, %cols, %j;
+    setp.le.u32 %p, %left, 32;
+    @%p bra kd_tail;
+`)
+		out.WriteString(column)
+		out.WriteString("    add.u32 %j, %j, 32;\n")
+		out.WriteString(column)
+		out.WriteString(`    setp.le.u32 %p, %left, 64;
+    @%p bra kd_reduce;
+    add.u32 %j, %j, 32;
+    bra kd_col;
+kd_tail:
+`)
+		out.WriteString(column)
+	} else {
+		out.WriteString(column)
+		out.WriteString(`    sub.u32 %left, %cols, %j;
     setp.le.u32 %p, %left, 32;
     @%p bra kd_reduce;
     add.u32 %j, %j, 32;
     bra kd_col;
-kd_reduce:
 `)
+	}
+	// All lanes must participate even when the row is empty.
+	out.WriteString("kd_reduce:\n")
 	for d := 16; d > 0; d >>= 1 {
 		fmt.Fprintf(out, "    shfl.sync.down.b32 %%other, %%sum, %d, 31, 0xffffffff;\n", d)
 		out.WriteString("    add.rn.f32 %sum, %sum, %other;\n")

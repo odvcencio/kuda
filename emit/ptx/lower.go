@@ -104,6 +104,11 @@ func (k *kernel) value(expr ir.Expr) (string, error) {
 			return k.unary("abs", x.Arg)
 		}
 	case *ir.Binary:
+		if k.row != nil {
+			if f, ok := matchCentered(x); ok {
+				return k.row.unpack(k, f)
+			}
+		}
 		op := map[string]string{"+": "add", "-": "sub", "*": "mul", "/": "div"}[x.Op]
 		if op == "" {
 			return "", fmt.Errorf("unsupported f32 operator %q", x.Op)
