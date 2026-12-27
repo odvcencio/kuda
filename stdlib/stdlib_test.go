@@ -62,6 +62,9 @@ func TestAllStdlibModulesParseAndCompileClean(t *testing.T) {
 			if ctErr != nil {
 				t.Fatalf("stdlib pqc VerifyConstantTime error: %v", ctErr)
 			}
+			if ctRep.CheckedFuncs < 10 {
+				t.Fatalf("stdlib pqc VerifyConstantTime checked %d funcs, want >= 10", ctRep.CheckedFuncs)
+			}
 			if !ctRep.Passed || len(ctRep.Violations) != 0 {
 				t.Fatalf("stdlib pqc failed VerifyConstantTime: %+v", ctRep.Violations)
 			}

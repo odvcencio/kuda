@@ -14,7 +14,7 @@ Launch the Language Server Protocol 3.17 server over `Content-Length`-framed std
 kuda lsp
 ```
 
-`lsp/` is driven directly by the embedded `21,119 B` `GLR=0` `grammar/kuda.bin` blob, `gotreesitter/overlay` incremental trees, `check.BuildWorkspaceIndex`, `grammar/highlights.scm`, and a lazily initialized embedded `stdlib` catalog (`std::{core,decimal,plan9,scene3d,sci,web,wire}`).
+`lsp/` is driven directly by the embedded `23,539 B` `GLR=0` `grammar/kuda.bin` blob, `gotreesitter/overlay` incremental trees, `check.BuildWorkspaceIndex`, `grammar/highlights.scm`, and a lazily initialized embedded `stdlib` catalog (`std::{core,decimal,plan9,scene3d,sci,web,wire}`).
 
 ### 1.1 Advertised Capabilities (`initialize`)
 
