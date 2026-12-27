@@ -69,6 +69,17 @@ func (b *borrowCheck) enter() func() {
 	return func() { b.bindings = outer; b.level-- }
 }
 
+func (b *borrowCheck) isByteArray(t string) bool {
+	elem := fixedArrayElemType(expandTypeAlias(b.file, t, b.resolve))
+	return elem != "" && expandTypeAlias(b.file, elem, b.resolve) == "u8"
+}
+
+func (b *borrowCheck) checkMutableByteIndex(e *ExprHIR) {
+	if e != nil && e.Kind == ExprIndex && expandTypeAlias(b.file, b.types[e.Left], b.resolve) == "[]u8" {
+		b.emit("KD3005", e.Line, e.Col, "cannot mutate through immutable []u8", "use a []mut u8 destination")
+	}
+}
+
 func (b *borrowCheck) record(e *ExprHIR, ty, expected string) {
 	b.types[e] = ty
 	left := b.values[e.Left]
@@ -121,6 +132,8 @@ func (b *borrowCheck) record(e *ExprHIR, ty, expected string) {
 		}
 	case ExprCall:
 		switch {
+		case e.Op == "." && e.Name == "as_bytes" && b.isByteArray(b.types[e.Left]):
+			v = left.Slice(frontend.BorrowConstant(0), frontend.BorrowValue{}, false)
 		case e.Name == "split_at_mut_left" && len(e.Args) == 1 && e.Op == ".":
 			v = left.Slice(frontend.BorrowConstant(0), b.values[e.Args[0]], true)
 		case e.Name == "split_at_mut_right" && len(e.Args) == 1 && e.Op == ".":

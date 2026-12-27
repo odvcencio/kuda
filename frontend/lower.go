@@ -1554,6 +1554,13 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 			}
 			return &ir.Call{FuncName: mc.Target, Args: append([]ir.Expr{selfArg}, args...), Ty: ty}
 		}
+		if fe.Field == "as_bytes" && obj.Type().IsByteArray() {
+			// A byte array already has byte stride. Borrow its storage as
+			// a[..], with a read-only result even when a is mutable.
+			return &ir.SliceSub{Slice: obj, Ty: ir.TySliceU8,
+				Start: &ir.ConstInt{Ty: ir.TyUsize},
+				End:   &ir.ConstInt{Ty: ir.TyUsize, Val: uint64(obj.Type().ArrayLen)}}
+		}
 		if obj.Type().Kind == ir.TypeAny {
 			l.failNonHost(fc, ex.Pos, "dynamic method call `."+fe.Field+"(...)`")
 			return &ir.HostCallMethod{Obj: obj, Method: fe.Field, Args: args, Ty: ty}

@@ -536,6 +536,9 @@ func (c *checker) callBorrows(ctx *fnCheckCtx, call *CallExpr, ty ir.Type) Borro
 	if fe, ok := call.Callee.(*FieldExpr); ok {
 		recv := values[fe.Target]
 		rt := c.cf.ExprTypes[fe.Target]
+		if _, method := c.cf.MethodCalls[call]; !method && fe.Field == "as_bytes" && rt.IsByteArray() {
+			return recv.Slice(BorrowConstant(0), BorrowConstant(uint64(rt.ArrayLen)), false)
+		}
 		if (rt.Kind == ir.TypeArray || rt.Kind == ir.TypeSlice) && len(call.Args) == 1 {
 			switch fe.Field {
 			case "split_at_mut_left":

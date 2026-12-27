@@ -204,6 +204,8 @@ func render(buf: []mut u8, mid: usize) {
 
 The two methods take one integer index and return ordinary mutable slices. They also work on mutable fixed arrays. The left method selects `[0..mid]` and the right method selects `[mid..buf.len]`. Use the same unchanged index for both. A repeated buffer, overlapping ranges such as `[0..513]` and `[512..1024]`, or unrelated bounds such as `[a..b]` and `[c..d]` produce `KD3002`. Two read-only views may overlap.
 
+For a fixed byte array `a: [N]u8`, `a.as_bytes()` borrows all `N` bytes as a read-only `[]u8`. The view sees later writes to the array and cannot outlive it. Bind temporary arrays before taking a view. To write through a slice, take `a[..]` from a mutable array.
+
 #### Grouping borrowed views
 
 A struct can group `[]T`, `[]mut T`, `&T`, and `&mut T` fields. Passing the struct copies the views. The referenced elements stay in their original storage.

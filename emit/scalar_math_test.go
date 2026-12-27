@@ -15,6 +15,7 @@ import (
 	"github.com/odvcencio/kuda/emit/portable"
 	"github.com/odvcencio/kuda/emit/wasm32"
 	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/ir"
 )
 
 // Exercise the same checked calls through four executable backends. Parameters
@@ -72,6 +73,11 @@ func main() -> i32 {
 	if _, err := c23.EmitFreestandingC23(mod, c23.DefaultFreestandingOptions()); err == nil || !strings.Contains(err.Error(), "tan") {
 		t.Errorf("expected freestanding C23 diagnostic naming tan, got %v", err)
 	}
+	testExecutableTargets(t, mod)
+}
+
+func testExecutableTargets(t *testing.T, mod *ir.Module) {
+	t.Helper()
 	run := func(t *testing.T, cmd *exec.Cmd) {
 		t.Helper()
 		if out, err := cmd.CombinedOutput(); err != nil {

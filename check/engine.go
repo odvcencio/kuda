@@ -2023,7 +2023,10 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			}
 			return ot
 		case ExprCast:
-			_ = eval(e.Left, "")
+			from := eval(e.Left, "")
+			if expandTypeAlias(fi, e.CastType, resolveScope) == "[]mut u8" && expandTypeAlias(fi, from, resolveScope) == "[]u8" {
+				emit("KD3005", e.Line, e.Col, "cannot cast []u8 to []mut u8", "borrow mutable storage directly")
+			}
 			return e.CastType
 		case ExprTry:
 			return unwrapResultOpt(eval(e.Left, ""))
@@ -2116,6 +2119,18 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					}
 					for _, arg := range e.Args {
 						_ = eval(arg, "")
+					}
+					if e.Name == "as_bytes" && (borrows.isByteArray(recvTy) || e.Left.Kind == ExprBytes && e.Left.Op == "array") {
+						if len(e.Args) != 0 {
+							emit("KD2040", e.Line, e.Col, fmt.Sprintf("%s.as_bytes() expects 0 arguments, got %d", recvTy, len(e.Args)), "")
+						}
+						root := e.Left
+						for root != nil && (root.Kind == ExprField || root.Kind == ExprIndex || root.Kind == ExprSlice || root.Kind == ExprUnary && root.Op == "*") {
+							root = root.Left
+						}
+						if root == nil || root.Kind != ExprIdent {
+							emit("KD3002", e.Line, e.Col, "cannot borrow a temporary array", "bind the array before calling as_bytes()")
+						}
 					}
 					if ret, ok := lookupBuiltinMethodReturn(recvTy, e.Name, expected); ok {
 						return ret
@@ -2371,6 +2386,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					}
 				}
 				t := eval(e.Left, stripOneRefPtr(expected))
+				if e.Op == "&mut" {
+					borrows.checkMutableByteIndex(e.Left)
+				}
 				if t != "" {
 					if e.Op == "&mut" {
 						return "&mut " + t
@@ -2584,6 +2602,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					}
 				}
 				want := eval(s.Target, "")
+				borrows.checkMutableByteIndex(s.Target)
 				got := eval(s.Expr, want)
 				borrows.store(s, want)
 				if want != "" && got != "" && !compat(want, got, s.Expr) {
