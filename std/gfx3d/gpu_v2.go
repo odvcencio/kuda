@@ -510,6 +510,21 @@ func (v *gpuValidation) bindings(r *gpuResource, data []uint32) error {
 		return fmt.Errorf("missing group pipeline")
 	}
 	r.parents = []uint32{w[1]}
+	p := v.m.pipelines[pipe.w[3]]
+	if p.WebGPU != nil && len(p.WebGPU.BindGroups) != 0 {
+		if uint64(w[2]) >= uint64(len(p.WebGPU.BindGroups)) {
+			return fmt.Errorf("unknown bind group")
+		}
+		layout := p.WebGPU.BindGroups[w[2]]
+		if len(layout) != len(data)/6 {
+			return fmt.Errorf("bind group size mismatch")
+		}
+		for i, entry := range layout {
+			if data[6*i] != entry.Binding || data[6*i+1] != entry.Kind || (data[6*i+5] != 0) != entry.Dynamic {
+				return fmt.Errorf("binding layout mismatch")
+			}
+		}
+	}
 	r.entries = append([]uint32(nil), data...)
 	sizes := make(map[uint32]uint32)
 	for i := 0; i < len(data); i += 6 {
@@ -553,7 +568,7 @@ func (v *gpuValidation) bindings(r *gpuResource, data []uint32) error {
 		r.parents = append(r.parents, h)
 		b[2] = v.logical(h)
 	}
-	for _, minSize := range v.m.pipelines[pipe.w[3]].MinBindingSizes {
+	for _, minSize := range p.MinBindingSizes {
 		if minSize.Group == w[2] {
 			if n, ok := sizes[minSize.Binding]; !ok || n < minSize.Size {
 				return fmt.Errorf("missing or undersized binding")
@@ -764,8 +779,21 @@ func (v *gpuValidation) work(op uint32, w, c []uint32) error {
 			return fmt.Errorf("missing bind group")
 		}
 	}
+	if p.WebGPU != nil {
+		for group, entries := range p.WebGPU.BindGroups {
+			if len(entries) != 0 && !v.groups[uint32(group)] {
+				return fmt.Errorf("missing bind group")
+			}
+		}
+	}
 	for i, stride := range p.VertexStrides {
 		size := v.vertices[uint32(i)]
+		if p.WebGPU != nil && p.WebGPU.VertexBuffers[i].Instance {
+			if size == 0 || (op == GpuOpDraw || op == GpuOpDrawIndexed) && uint64(w[1])+uint64(w[len(w)-1]) > uint64(size)/uint64(stride) {
+				return fmt.Errorf("instance range")
+			}
+			continue
+		}
 		if size == 0 || op == GpuOpDraw && uint64(w[0])+uint64(w[2]) > uint64(size)/uint64(stride) {
 			return fmt.Errorf("vertex range")
 		}

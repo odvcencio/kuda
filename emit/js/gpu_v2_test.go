@@ -198,7 +198,7 @@ const gpuPlayer = {
     assert.equal(meta.len, frame.length);
     assert.equal(createHash("sha256").update(view).digest("hex"), fixture.hash);
   },
-  reset(value) { epoch = value; }
+  reset(value) { if (value === epoch) return -22; epoch = value; }
 };
 const {p9,p9_gpu:gpu} = createCapBridge({memory,gpuDevice,gpuPlayer}).imports;
 const path = "/gpu/submit";
@@ -207,6 +207,7 @@ assert.ok(submit > 0 && dev > 0 && cmd > 0);
 assert.equal(gpu.ctl(submit,1),2);
 assert.equal(gpu.ctl(submit,3,-1),0);
 assert.equal(epoch,0xffffffff);
+assert.equal(gpu.ctl(submit,3,-1),-22);
 new Uint32Array(memory.buffer,128,2).set([16,8]);
 const buf = gpu.open(dev,16,128,8);
 assert.ok(buf > 0);

@@ -618,7 +618,10 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
     }
     if (cmd === %d) {
       if (!gpuPlayer?.reset) return -95;
-      try { gpuPlayer.reset(arg >>> 0); return 0; } catch { return -5; }
+      try {
+        const result = gpuPlayer.reset(arg >>> 0);
+        return typeof result === "number" && result < 0 ? result : 0;
+      } catch { return -5; }
     }
     return 0;
   };`, GpuCtlNegotiateABI, GpuStreamV2, GpuStreamV1, GpuCtlSubmitFrame, GpuCtlResetEpoch)
