@@ -257,20 +257,33 @@ uniform records and single vertex slot.
 ### 3.6 Replay KGPU v2 on browser WebGPU from Go
 
 Build the Go host with `GOOS=js GOARCH=wasm`. Serve it from HTTPS or localhost.
-In the browser, check `navigator.gpu`, await `requestAdapter()` and then
-`adapter.requestDevice()`. Handle a null adapter or rejected promise before
-starting the render loop. In Go, return from JavaScript callbacks while waiting
-for a promise so the browser can deliver its result.
+Set the canvas backing width and height in pixels. Run this loop in a Go
+goroutine. If you start it from a `syscall/js` callback, return immediately
+so the browser can settle the adapter and device requests.
 
-Use the same color format in the manifest and canvas configuration. For example,
-map `navigator.gpu.getPreferredCanvasFormat()` to `gfx3d.GpuFormatBGRA8` for
-`bgra8unorm` or `gfx3d.GpuFormatRGBA8` for `rgba8unorm`. Set the canvas backing
-width and height in pixels. Given a GPUDevice, the canvas, the format and a
-sealed manifest, the Go adapter configures the canvas and owns its configuration
-until the player closes.
+`AcquireBrowserWGPU` requests a default device and returns its raw
+`GPUDevice`, the canvas's `GPUCanvasContext` and the preferred format
+(`gfx3d.GpuFormatBGRA8` or `gfx3d.GpuFormatRGBA8`). Use that format when
+building the sealed manifest. The player owns the canvas configuration
+until it closes. You own the device and must destroy it even if player
+creation fails. Acquisition returns an error if WebGPU is unavailable.
+
+To try the [Scene3D example](../examples/browser-scene/main_js_wasm.go), run
+`GOOS=js GOARCH=wasm go build -o test.wasm ./examples/browser-scene` from the
+repository root. In a separate web root, place `test.wasm` beside Go's official
+`misc/wasm/wasm_exec.html` in `misc/wasm/`. Copy `lib/wasm/wasm_exec.js` from
+the Go toolchain that built the example to `lib/wasm/` under that same root.
+Serve the root on localhost, open `/misc/wasm/wasm_exec.html` and select **Run**.
+You'll see amber and teal diamonds overlapping a translucent center diamond
+and the message **Rendered 3 frames**.
 
 ```go
-ctx := canvas.Call("getContext", "webgpu")
+device, ctx, format, err := gfx3d.AcquireBrowserWGPU(canvas)
+if err != nil {
+    return err
+}
+defer device.Call("destroy")
+// Build the manifest for format before creating the player.
 limits := gfx3d.DefaultDeviceLimits()
 limits.MaxFrameBytes = 16 << 20 // Optional 16 MiB frame budget.
 player, err := gfx3d.NewBrowserWGPUPlayer(device, ctx, format, manifest, limits)
