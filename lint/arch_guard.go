@@ -688,9 +688,12 @@ func auditGoAndSelfhostNoMemfs(repoRoot string) (*Report, error) {
 		}
 	}
 
-	selfDir := filepath.Join(repoRoot, "selfhost")
-	if _, err := os.Stat(selfDir); err == nil {
-		entries, err := os.ReadDir(selfDir)
+	for _, relKDDir := range []string{"selfhost", "kudac"} {
+		kdDir := filepath.Join(repoRoot, relKDDir)
+		if _, err := os.Stat(kdDir); err != nil {
+			continue
+		}
+		entries, err := os.ReadDir(kdDir)
 		if err != nil {
 			return nil, err
 		}
@@ -698,7 +701,7 @@ func auditGoAndSelfhostNoMemfs(repoRoot string) (*Report, error) {
 			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".kd") || strings.HasSuffix(ent.Name(), "_test.kd") {
 				continue
 			}
-			p := filepath.Join(selfDir, ent.Name())
+			p := filepath.Join(kdDir, ent.Name())
 			src, rerr := os.ReadFile(p)
 			if rerr != nil {
 				return nil, rerr
@@ -718,8 +721,8 @@ func auditGoAndSelfhostNoMemfs(repoRoot string) (*Report, error) {
 								File:     p,
 								Line:     c.Pos.Line,
 								Col:      c.Pos.Col,
-								Message:  fmt.Sprintf("selfhost compiler function %q calls %s", fn.Name, nm),
-								Hint:     "Keep selfhost compiler passes purely in-memory using lexical arenas.",
+								Message:  fmt.Sprintf("%s compiler function %q calls %s", relKDDir, fn.Name, nm),
+								Hint:     "Keep compiler passes purely in-memory using lexical arenas.",
 							}, true)
 						}
 					})
@@ -732,8 +735,8 @@ func auditGoAndSelfhostNoMemfs(repoRoot string) (*Report, error) {
 								File:     p,
 								Line:     m.Pos.Line,
 								Col:      m.Pos.Col,
-								Message:  fmt.Sprintf("selfhost compiler function %q mounts %q", fn.Name, srcURI),
-								Hint:     "Keep selfhost compiler passes purely in-memory using lexical arenas.",
+								Message:  fmt.Sprintf("%s compiler function %q mounts %q", relKDDir, fn.Name, srcURI),
+								Hint:     "Keep compiler passes purely in-memory using lexical arenas.",
 							}, true)
 						}
 					})

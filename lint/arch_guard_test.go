@@ -34,6 +34,13 @@ func TestAuditDetectsPhase15MemfsAndStrayHookScripts(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(abiDir, "bad.go"), []byte("package abi\nvar _ = \"memfs:/x\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	kudacDir := filepath.Join(tmp, "kudac")
+	if err := os.MkdirAll(kudacDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kudacDir, "bad.kd"), []byte("pkg kudac\npub fn f() -> void {\n    memfs::open(\"/x\", 0);\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(tmp, "build.rs"), []byte("fn main() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -47,11 +54,18 @@ func TestAuditDetectsPhase15MemfsAndStrayHookScripts(t *testing.T) {
 	if rep.Passed || !hasCode(rep, "KD7003") || !hasCode(rep, "KD4306") {
 		t.Fatalf("expected KD7003 + KD4306 findings, got %+v", rep)
 	}
+	memfsCount := 0
 	hookCount := 0
 	for _, f := range rep.Findings {
+		if f.Code == "KD7003" {
+			memfsCount++
+		}
 		if f.Code == "KD4306" {
 			hookCount++
 		}
+	}
+	if memfsCount != 2 {
+		t.Fatalf("expected 2 KD7003 findings (emit/abi + kudac), got %+v", rep.Findings)
 	}
 	if hookCount != 2 {
 		t.Fatalf("expected 2 KD4306 findings (build.rs + postinstall.sh), got %+v", rep.Findings)

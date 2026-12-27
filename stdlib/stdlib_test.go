@@ -7,11 +7,12 @@ import (
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
 	"github.com/odvcencio/kuda/lint"
+	"github.com/odvcencio/kuda/verify"
 )
 
 func TestAllStdlibModulesParseAndCompileClean(t *testing.T) {
 	mods := Modules()
-	want := []string{"collections", "core", "decimal", "media", "netplay", "plan9", "scene3d", "sci", "turboquant", "web", "wire"}
+	want := []string{"collections", "core", "crypto", "decimal", "math3d", "media", "netplay", "plan9", "pqc", "scene3d", "sci", "turboquant", "web", "wire"}
 	if len(mods) != len(want) {
 		t.Fatalf("Modules() = %v, want %v", mods, want)
 	}
@@ -54,6 +55,16 @@ func TestAllStdlibModulesParseAndCompileClean(t *testing.T) {
 		}
 		if !lintRep.Passed || lintRep.Errors != 0 || lintRep.Warnings != 0 {
 			t.Fatalf("stdlib %s failed lint: %+v", w, lintRep.Findings)
+		}
+		if w == "pqc" {
+			// 4. Constant-time side-channel check (KD4401) on std::pqc.
+			ctRep, ctErr := verify.VerifyConstantTime(mod)
+			if ctErr != nil {
+				t.Fatalf("stdlib pqc VerifyConstantTime error: %v", ctErr)
+			}
+			if !ctRep.Passed || len(ctRep.Violations) != 0 {
+				t.Fatalf("stdlib pqc failed VerifyConstantTime: %+v", ctRep.Violations)
+			}
 		}
 		t.Logf("std::%-11s OK (%4dB, %d structs, %d enums, %d caps, %d funcs, lint=0)",
 			w, len(src), len(mod.Structs), len(mod.Enums), len(mod.Caps), len(mod.Funcs))
