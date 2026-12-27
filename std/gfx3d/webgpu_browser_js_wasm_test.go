@@ -17,6 +17,12 @@ type browserDeviceSpy struct {
 
 func (s *browserDeviceSpy) method(receiver js.Value, name string, result js.Value) {
 	f := js.FuncOf(func(this js.Value, args []js.Value) any {
+		// Like the real queue, capture the bytes before the next upload
+		// reuses the staging array.
+		if name == "writeBuffer" {
+			start := args[3].Int()
+			args[2] = args[2].Call("slice", start, start+args[4].Int())
+		}
 		s.calls[name] = append(s.calls[name], args)
 		switch name {
 		case "addEventListener":
@@ -32,6 +38,13 @@ func (s *browserDeviceSpy) method(receiver js.Value, name string, result js.Valu
 
 func (s *browserDeviceSpy) count(name string) int       { return len(s.calls[name]) }
 func (s *browserDeviceSpy) args(name string) []js.Value { return s.calls[name][0] }
+
+// BrowserTestDevice shares the recording device with external integration
+// tests that import a producer built on top of gfx3d.
+func BrowserTestDevice(t *testing.T) (js.Value, js.Value, map[string][][]js.Value) {
+	s := fakeBrowserDevice(t)
+	return s.device, s.context, s.calls
+}
 
 func fakeBrowserDevice(t *testing.T) *browserDeviceSpy {
 	t.Helper()

@@ -1,0 +1,288 @@
+package scene3d
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"math"
+
+	"github.com/odvcencio/kuda/std/gfx3d"
+)
+
+const uniformStrideV2 = 256
+
+// BrowserPlanV2 owns one static geometry snapshot and one GPU replay session.
+// Use its setters to animate the snapshot. Rebuild it and its player to change
+// geometry, the object list or the surface. A plan is not safe for concurrent use.
+type BrowserPlanV2 struct {
+	Manifest   *gfx3d.GraphManifest
+	Camera     Camera
+	ClearColor [4]float32
+
+	state                           Scene
+	surface                         gfx3d.ReplayCapabilities
+	ranges                          []meshRangeV2
+	vertices, indices, shader       []byte
+	uniforms, materials             []byte
+	lastCamera                      Camera
+	transformsDirty, materialsDirty bool
+	lastID                          uint64
+	epoch, surfaceHandle            uint32
+}
+
+// BuildBrowserPlanV2 copies the scene into a WebGPU triangle-list plan. Each
+// optional index slice addresses the vertices of the object returned by AddMesh.
+// An absent key means consecutive triangles. Geometry and scene edits made by
+// the caller after this call never affect the snapshot.
+func BuildBrowserPlanV2(s *Scene, surface gfx3d.ReplayCapabilities, indices map[ObjectID][]int) (*BrowserPlanV2, error) {
+	if s == nil {
+		return nil, fmt.Errorf("scene3d: nil scene")
+	}
+	pixels := uint64(surface.SurfaceWidth) * uint64(surface.SurfaceHeight)
+	if pixels == 0 || pixels > math.MaxUint32/4 {
+		return nil, fmt.Errorf("scene3d: invalid surface dimensions")
+	}
+	switch surface.SurfaceFormat {
+	case gfx3d.GpuFormatBGRA8, gfx3d.GpuFormatRGBA8:
+	default:
+		return nil, fmt.Errorf("scene3d: expected an RGBA8 or BGRA8 surface")
+	}
+	p := &BrowserPlanV2{surface: surface, Camera: s.Camera, ClearColor: s.ClearColor}
+	if err := p.snapshotMeshes(s, indices); err != nil {
+		return nil, err
+	}
+	p.uniforms = make([]byte, uniformStrideV2*len(p.ranges))
+	p.materials = make([]byte, len(p.uniforms))
+	bundle, err := gfx3d.CompileShader(DefaultShaderProgram(), gfx3d.TargetWGSL)
+	if err != nil {
+		return nil, err
+	}
+	artifact := bundle.Artifacts[gfx3d.TargetWGSL]
+	p.shader = []byte(artifact.Source)
+
+	g := gfx3d.NewFrameGraph("scene3d_browser_v2")
+	var reads []string
+	for _, b := range []gfx3d.BufferDesc{
+		{Name: "vertices", SizeBytes: uint64(len(p.vertices)), External: true},
+		{Name: "indices", SizeBytes: uint64(len(p.indices)), External: true},
+		{Name: "uniforms", SizeBytes: uint64(len(p.uniforms)), External: true},
+		{Name: "materials", SizeBytes: uint64(len(p.materials)), External: true},
+	} {
+		if b.SizeBytes == 0 {
+			continue
+		}
+		if err = g.AddBuffer(b); err != nil {
+			return nil, err
+		}
+		reads = append(reads, b.Name)
+	}
+	if err = g.AddBuffer(gfx3d.BufferDesc{Name: "surface", SizeBytes: pixels * 4, External: true}); err != nil {
+		return nil, err
+	}
+	if err = g.AddPass(gfx3d.PassDesc{Name: "geometry", Kind: gfx3d.PassRender, Reads: reads, Writes: []string{"surface"}, Shader: artifact.SHA256}); err != nil {
+		return nil, err
+	}
+	cg, err := g.Compile(false)
+	if err != nil {
+		return nil, err
+	}
+	p.Manifest, err = cg.BuildManifest(gfx3d.ManifestOptions{
+		Shaders: []gfx3d.ApprovedShaderArtifact{{ID: 1, SHA256: sha256.Sum256(p.shader)}},
+		Pipelines: []gfx3d.PipelineDescriptor{{
+			ID: 1, SampleCount: 1, VertexEntry: "vs_main", FragmentEntry: "fs_main", VertexStrides: []uint32{32},
+			ColorFormats: []uint32{surface.SurfaceFormat}, DepthFormat: gfx3d.GpuFormatDepth24Plus,
+			MinBindingSizes: []gfx3d.BindingSize{{Group: 0, Binding: 0, Size: 128}, {Group: 1, Binding: 0, Size: 64}},
+			WebGPU: &gfx3d.WebGPUState{
+				VertexBuffers: []gfx3d.WebGPUVertexLayout{{Attributes: []gfx3d.WebGPUVertexAttribute{
+					{Location: 0, Offset: 0, Format: "float32x3"},
+					{Location: 1, Offset: 12, Format: "float32x3"},
+					{Location: 2, Offset: 24, Format: "float32x2"},
+				}}},
+				BindGroups: [][]gfx3d.WebGPUBinding{
+					{{Binding: 0, Kind: gfx3d.GpuBindingUniform, Visibility: gfx3d.WebGPUVertex | gfx3d.WebGPUFragment, Dynamic: true}},
+					{{Binding: 0, Kind: gfx3d.GpuBindingUniform, Visibility: gfx3d.WebGPUFragment, Dynamic: true}},
+				},
+				DepthCompare: gfx3d.CompareLess, DepthWrite: true,
+				Blend: []string{"alpha"}, CullMode: "none",
+			},
+		}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// SetTransform updates only the local transform. Frame propagates all pending
+// edits to descendants in one traversal before packing uniforms.
+func (p *BrowserPlanV2) SetTransform(id ObjectID, tr gfx3d.Transform) error {
+	if id < 0 || int(id) >= len(p.state.Objects) {
+		return fmt.Errorf("scene3d: invalid object id %d", id)
+	}
+	node := &p.state.Graph.Nodes[p.state.Objects[id].NodeID]
+	if node.Local != tr {
+		node.Local = tr
+		p.transformsDirty = true
+	}
+	return nil
+}
+
+// SetVisible toggles a draw without re-uploading the mesh.
+func (p *BrowserPlanV2) SetVisible(id ObjectID, visible bool) error {
+	if id < 0 || int(id) >= len(p.state.Objects) {
+		return fmt.Errorf("scene3d: invalid object id %d", id)
+	}
+	p.state.Objects[id].Visible = visible
+	return nil
+}
+
+// SetMaterial replaces the snapshot's PBR material, leaving geometry untouched.
+func (p *BrowserPlanV2) SetMaterial(id ObjectID, material Material) error {
+	if id < 0 || int(id) >= len(p.state.Objects) {
+		return fmt.Errorf("scene3d: invalid object id %d", id)
+	}
+	if p.state.Objects[id].Material.PBR != material.PBR {
+		p.state.Objects[id].Material = material
+		p.materialsDirty = true
+	}
+	return nil
+}
+
+// A handle packs a nonzero generation in the upper half and slot in the lower
+// half. Only the surface view is automatically retired by Replay after a frame.
+const (
+	verticesV2 uint32 = 1<<16 + iota + 1
+	indicesV2
+	uniformsV2
+	materialsV2
+	shaderV2
+	pipelineV2
+	frameGroupV2
+	materialGroupV2
+	depthV2
+	depthViewV2
+	firstSurfaceV2
+)
+
+func nextSurfaceV2(previous uint32) (uint32, error) {
+	if previous == 0 {
+		return firstSurfaceV2, nil
+	}
+	if previous == math.MaxUint32 {
+		return 0, fmt.Errorf("scene3d: surface handles exhausted, advance the epoch")
+	}
+	if previous>>16 == math.MaxUint16 {
+		return 1<<16 + uint32(uint16(previous)) + 1, nil
+	}
+	return previous + (1 << 16), nil
+}
+
+// Frame encodes a single KGPU v2 submission. Send results to the same player
+// in order, retrying the exact bytes after a failed submission. Increasing the
+// epoch re-creates all resources. Frame IDs must increase across epochs too.
+func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
+	if p == nil || p.Manifest == nil {
+		return nil, fmt.Errorf("scene3d: uninitialized browser plan")
+	}
+	first := p.surfaceHandle == 0
+	if !first && (frameID <= p.lastID || epoch < p.epoch) {
+		return nil, fmt.Errorf("scene3d: stale frame or epoch")
+	}
+	setup := first || epoch != p.epoch
+	flags := uint32(gfx3d.GpuFrameSurface)
+	previous := p.surfaceHandle
+	if setup && !first {
+		flags |= gfx3d.GpuFrameResourceReset
+		previous = 0
+	}
+	surface, err := nextSurfaceV2(previous)
+	if err != nil {
+		return nil, err
+	}
+	var e gfx3d.GPUCommandEncoderV2
+	if setup {
+		p.createResources(&e)
+	}
+	if first || p.transformsDirty {
+		p.state.Graph.UpdateWorldMatrices()
+	}
+	if setup || p.transformsDirty || p.materialsDirty || p.lastCamera != p.Camera {
+		vp, _ := p.Camera.ViewProjection(float32(p.surface.SurfaceWidth) / float32(p.surface.SurfaceHeight))
+		for i, obj := range p.state.Objects {
+			slab := p.state.buildFrameUniform(obj, vp)
+			slab.MaterialParams.Z = 1 // base_color already carries material opacity
+			copy(p.uniforms[i*uniformStrideV2:], uniformSlabToBytes(slab))
+		}
+		uploadV2(&e, uniformsV2, p.uniforms)
+	}
+	if setup || p.materialsDirty {
+		for i, obj := range p.state.Objects {
+			copy(p.materials[i*uniformStrideV2:], materialPBRToBytes(obj.Material.PBR))
+		}
+		uploadV2(&e, materialsV2, p.materials)
+	}
+	e.Record(gfx3d.GpuResSurfaceView, surface)
+	color := [8]uint32{surface, 0, gfx3d.GpuLoadClear, gfx3d.GpuStoreStore}
+	for i, v := range p.ClearColor {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return nil, fmt.Errorf("scene3d: non-finite clear color")
+		}
+		color[4+i] = math.Float32bits(v)
+	}
+	depth := [8]uint32{depthViewV2, 1, gfx3d.GpuLoadClear, gfx3d.GpuStoreDiscard, math.Float32bits(1)}
+	e.Record(gfx3d.GpuOpBeginRenderPass, 1, 1, e.BulkWords(color[:]...), e.BulkWords(depth[:]...), 1)
+	e.Record(gfx3d.GpuOpSetPipeline, pipelineV2)
+	for i, r := range p.ranges {
+		if !p.state.Objects[i].Visible || r.vertexCount == 0 {
+			continue
+		}
+		off := uint32(i) * uniformStrideV2
+		e.Record(gfx3d.GpuOpSetBindGroup, 0, frameGroupV2, 1, e.BulkWords(off))
+		e.Record(gfx3d.GpuOpSetBindGroup, 1, materialGroupV2, 1, e.BulkWords(off))
+		e.Record(gfx3d.GpuOpSetVertexBuffer, 0, verticesV2, r.vertexOffset, r.vertexCount*32)
+		if r.indexCount == 0 {
+			e.Record(gfx3d.GpuOpDraw, r.vertexCount, 1, 0, 0)
+		} else {
+			e.Record(gfx3d.GpuOpSetIndexBuffer, indicesV2, r.indexFormat, r.indexOffset, r.indexBytes())
+			e.Record(gfx3d.GpuOpDrawIndexed, r.indexCount, 1, 0, 0, 0)
+		}
+	}
+	e.Record(gfx3d.GpuOpEndPass)
+	e.Record(gfx3d.GpuOpSubmit)
+	// Record defers encoding errors to Finalize. Standalone validation only
+	// applies to full frames. Replay validates deltas against live resources.
+	frame, err := e.Finalize(p.Manifest, frameID, epoch, flags)
+	if err != nil {
+		return nil, err
+	}
+	if setup {
+		if _, err = gfx3d.DecodeAndValidateGPUFrameV2(frame, p.Manifest, gfx3d.DefaultDeviceLimits()); err != nil {
+			return nil, err
+		}
+	}
+	p.surfaceHandle, p.epoch, p.lastID = surface, epoch, frameID
+	p.lastCamera, p.transformsDirty, p.materialsDirty = p.Camera, false, false
+	return frame, nil
+}
+
+func uploadV2(e *gfx3d.GPUCommandEncoderV2, handle uint32, data []byte) {
+	e.Record(gfx3d.GpuOpWriteBuffer, handle, 0, e.Bulk(data), uint32(len(data)))
+}
+
+func (p *BrowserPlanV2) createResources(e *gfx3d.GPUCommandEncoderV2) {
+	e.Record(gfx3d.GpuResBuffer, verticesV2, uint32(len(p.vertices)), gfx3d.GpuUsageVertex|gfx3d.GpuUsageCopyDst)
+	uploadV2(e, verticesV2, p.vertices)
+	if len(p.indices) > 0 {
+		e.Record(gfx3d.GpuResBuffer, indicesV2, uint32(len(p.indices)), gfx3d.GpuUsageIndex|gfx3d.GpuUsageCopyDst)
+		uploadV2(e, indicesV2, p.indices)
+	}
+	e.Record(gfx3d.GpuResShader, shaderV2, 1, e.Bulk(p.shader), uint32(len(p.shader)))
+	e.Record(gfx3d.GpuResPipeline, pipelineV2, 0, shaderV2, 1)
+	for group, size := range [2]uint32{128, 64} {
+		handle := uniformsV2 + uint32(group)
+		e.Record(gfx3d.GpuResBuffer, handle, uint32(len(p.uniforms)), gfx3d.GpuUsageUniform|gfx3d.GpuUsageCopyDst)
+		entry := e.BulkWords(0, gfx3d.GpuBindingUniform, handle, 0, size, 1)
+		e.Record(gfx3d.GpuResBindGroup, frameGroupV2+uint32(group), pipelineV2, uint32(group), 1, entry)
+	}
+	e.Record(gfx3d.GpuResTexture, depthV2, p.surface.SurfaceWidth, p.surface.SurfaceHeight, 1, gfx3d.GpuFormatDepth24Plus, gfx3d.GpuTextureAttachment, 1, 1)
+	e.Record(gfx3d.GpuResTextureView, depthViewV2, depthV2, gfx3d.GpuView2D, gfx3d.GpuFormatDepth24Plus, 0, 1, 0, 1)
+}

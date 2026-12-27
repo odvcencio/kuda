@@ -157,6 +157,74 @@ creating its imports. The bridge copies the bounded frame slab into Go and
 returns negative status codes on failure. A Go producer can pass the bytes
 from `GPUCommandEncoderV2.Finalize` directly to `Replay`.
 
+#### Keep indexed scene geometry on the GPU
+
+Use `scene3d.BuildBrowserPlanV2` to upload static meshes once and move them
+without sending the geometry again. For a panel with four vertices in
+perimeter order, use its `Scene.AddMesh` ID and the two triangles below.
+Other objects in the same scene can use consecutive triangle vertices.
+
+```go
+func showPanel(device, canvas js.Value, format uint32, s *scene3d.Scene,
+    panel scene3d.ObjectID, poses <-chan gfx3d.Transform) error {
+    caps := gfx3d.ReplayCapabilities{
+        SurfaceWidth:  uint32(canvas.Get("width").Int()),
+        SurfaceHeight: uint32(canvas.Get("height").Int()),
+        SurfaceFormat: format,
+    }
+    indices := map[scene3d.ObjectID][]int{panel: {0, 1, 2, 0, 2, 3}}
+    plan, err := scene3d.BuildBrowserPlanV2(s, caps, indices)
+    if err != nil {
+        return err
+    }
+    ctx := canvas.Call("getContext", "webgpu")
+    player, err := gfx3d.NewBrowserWGPUPlayer(device, ctx, format,
+        plan.Manifest, gfx3d.DeviceLimits{})
+    if err != nil {
+        return err
+    }
+    defer player.Close()
+    var id uint64
+    for pose := range poses {
+        if err := plan.SetTransform(panel, pose); err != nil {
+            return err
+        }
+        id++
+        frame, err := plan.Frame(id, 1)
+        if err != nil {
+            return err
+        }
+        if _, err := player.Replay(frame); err != nil {
+            return err
+        }
+    }
+    return player.Err()
+}
+```
+
+Run the example in a Go goroutine and send one pose per presentation. Use
+`gfx3d.GpuFormatBGRA8` or `gfx3d.GpuFormatRGBA8` for this plan. It seals
+the vertex, depth and blend settings and both dynamic uniform bindings.
+The single-sample pass uses a Depth24Plus attachment and straight-alpha
+blending with depth writes. It draws visible objects in scene order.
+
+Indices address each mesh's local vertices. Their order and separate vertices
+at UV seams are preserved. A mesh uses 16-bit indices when every index fits
+and 32-bit indices otherwise. Negative and out-of-range indices, unknown
+object IDs and incomplete triangles fail before submission.
+
+The plan owns a snapshot. Editing the source scene or index slices has no
+effect. Use `plan.Camera`, `SetTransform`, `SetMaterial` and `SetVisible` to
+change the snapshot. Each frame batches pending transforms and propagates
+them to descendants once. Camera and transform changes upload frame uniforms.
+Material changes also upload materials. Visibility changes need only commands.
+Rebuild the plan and player for a new mesh, object list or canvas size.
+
+Submit each frame in order to one player. Keep frame IDs increasing across
+epochs. For a retryable submission failure, retry the same bytes. To restore
+all resources on the same player, increase the epoch passed to `plan.Frame`.
+After device loss, rebuild both the player and plan with a working device.
+
 #### Describe an indexed, instanced mesh
 
 Seal the WGSL bytes with `ApprovedShaderArtifact` and include the pipeline in
