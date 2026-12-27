@@ -5,6 +5,21 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.2] - 2026-12-26
+
+Zero-allocation Linux `epoll` + `eventfd` netpoller integrated into the default M:N fiber scheduler, replacing the `250 µs` timer polling loop for event-driven microsecond socket wakeup.
+
+### Changed
+
+- **Zero-alloc Linux `epoll` + `eventfd` fiber netpoller (`emit/c23/{fiber_netpoll,fiber_sched,net_fs_runtime,runtime_header}.go`)**: Replaced the `250 µs` `kd_fiber_timeout` timer poll in `kd_net_wait_fd` with an opt-in Linux `epoll` + `eventfd` netpoller (`KD_NETPOLL_MAX_WAITERS = 256`, combined `EPOLLIN`/`EPOLLOUT` + `EPOLLONESHOT` masks, 32-bit non-zero generation tags, stack-linked overflow fallback, `CLOCK_MONOTONIC` deadlines, `kd_netpoll_cancel` on `close`, and non-Linux POSIX `poll()` preserved).
+- **Strict opt-in isolation**: `FiberBudget.NetPoll = feat.needNetIO` keeps pure fiber programs free of `epoll`/`eventfd` code (`hello_cell.kd` exact `1,280 B`, `10k` fibers `41,344 B` / `42,432 B`, `allocates: null`).
+- Bumped `kudaVersion` to `"0.10.2"` and `pkg.CompilerVersion` to `"kuda-0.10.2"`.
+- **`v1.0.0` remains held** until real external users, battle-tested production applications, and explicit maintainer sign-off.
+
+### Added
+
+- **High-concurrency TCP & socketpair regression test (`emit/c23/net_fs_test.go`)**: Added `TestNetFSFiberEpollHighConcurrencyAndThroughput` (`32` simultaneous clients × `16` echoes; `workers=1` loopback TCP **`6.28 µs` / `159,197 ops/s`**, Unix socketpair **`4.00 µs` / `249,707 ops/s`**, `67/67` `allocates: null`; `workers=4` TCP **`28.96 µs` / `34,533 ops/s`**, socketpair **`14.81 µs` / `67,535 ops/s`**, `116/116` `allocates: null`).
+
 ## [0.10.1] - 2026-12-26
 
 Patch release fixing four compiler and runtime bugs surfaced while building the pure-Kuda zero-Go `DeltaDB v0.2.0` server.

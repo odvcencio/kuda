@@ -237,7 +237,21 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 
 ---
 
-## 15. Reproduction
+## 15. `v0.10.2` — Zero-Alloc Linux `epoll` + `eventfd` Fiber Netpoller
+
+| Workload (`32` clients × `16` echoes, median of `5 × 64` RTTs) | Workers | RTT | Throughput | `allocates: null` |
+| :--- | ---: | ---: | ---: | ---: |
+| Previous `250 µs` timer polling floor | `1–4` | `>= 250 µs` | `~3,145–3,193 ops/s` *(DeltaDB RESP3 `GET`)* | yes |
+| Loopback TCP (`epoll` + `eventfd`) | `1` | **`6.28 µs`** | **`159,197 ops/s`** | **`67/67`** |
+| Unix socketpair (`epoll` + `eventfd`) | `1` | **`4.00 µs`** | **`249,707 ops/s`** | **`67/67`** |
+| Loopback TCP (`epoll` + `eventfd`) | `4` | **`28.96 µs`** | **`34,533 ops/s`** | **`116/116`** |
+| Unix socketpair (`epoll` + `eventfd`) | `4` | **`14.81 µs`** | **`67,535 ops/s`** | **`116/116`** |
+
+Non-regression invariants: `hello_cell.kd` exact **`1,280 B`** (`zero_alloc=true`, zero netpoller code emitted), `10k` fibers **`42,432 B`** / **`41,344 B`** (`72/72` `allocates: null`).
+
+---
+
+## 16. Reproduction
 
 ```bash
 make build
