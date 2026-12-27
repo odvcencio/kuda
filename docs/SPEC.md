@@ -241,11 +241,31 @@ array, `a[2..99]` has two elements and `a[1..3][1..99]` has one. An omitted
 end uses the length of the base, which is evaluated once. A single index
 such as `a[4]` traps when it falls outside the view.
 
+For a fixed array `a: [N]T`, `a.len` is `N` as a `usize`. An expression
+such as `rows[next()].len` calls `next()` once and checks the row index.
+
 Strings use UTF-8 byte offsets. For example, `"Aλ🎹".len` is 7 and
 `str.index_of("Aλ🎹", "🎹")` returns 3. A missing match returns `-1` as
 an `i64`. A byte view can split a multi-byte character. The JavaScript
 backend returns valid text as a string and undecodable bytes as a
 `Uint8Array` from a function that exports a `str`.
+
+Converting a byte slice with `.as_str()` borrows its storage. The same
+lifetime applies through copies, slices, optionals and either side of
+`??`. A string literal has static storage. Returning a string made from
+a local byte array gives `KD3002`. To return formatted text, accept the
+buffer from the caller and return a view of the written prefix.
+
+A global may hold a string literal or a string backed by a module-level
+byte array. A record containing only those strings and owned values may
+also be global. A function cannot retain a caller's string parameter in
+a global. Copy the bytes into storage owned by the module first.
+
+A method that initializes a view through `&mut` has the same lifetime and
+alias checks as a function taking an explicit mutable reference. A direct
+accessor can return a slice or string held by a local descriptor when its
+buffer belongs to the caller. A view into an inline array still borrows
+the descriptor itself.
 
 #### Grouping borrowed views
 

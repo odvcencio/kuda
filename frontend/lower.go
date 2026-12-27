@@ -1270,6 +1270,26 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 			}
 		}
 		base := l.lowerExpr(fc, ex.Target)
+		if ex.Field == "len" {
+			bt := base.Type()
+			if (bt.Kind == ir.TypeRef || bt.Kind == ir.TypePtr) && bt.Elem != nil && bt.Elem.Kind == ir.TypeArray {
+				bt = *bt.Elem
+				base = &ir.Unary{Op: "*", Operand: base, Ty: bt}
+			}
+			if bt.Kind == ir.TypeArray && bt.Elem != nil {
+				n := &ir.ConstInt{Ty: ir.TyUsize, Val: uint64(bt.ArrayLen)}
+				switch base.(type) {
+				case *ir.LocalGet, *ir.GlobalGet:
+					return n
+				}
+				// Evaluate a computed base once, including any index checks.
+				// A zero-copy view keeps those effects at the use site.
+				return &ir.SliceLen{Slice: &ir.SliceSub{
+					Slice: base, Start: &ir.ConstInt{Ty: ir.TyUsize}, End: n,
+					Ty: ir.SliceOf(*bt.Elem, false),
+				}}
+			}
+		}
 		if (base.Type().Kind == ir.TypeSlice || base.Type().Kind == ir.TypeStr) && ex.Field == "len" {
 			return &ir.SliceLen{Slice: base}
 		}

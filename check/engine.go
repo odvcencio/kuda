@@ -1458,7 +1458,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		}
 		return out
 	case KindGlobal:
-		if newBorrowCheck(fi, resolveScope, emit).shape(d.ExplicitRet).HasFields() {
+		if newBorrowCheck(fi, resolveScope, emit).shape(d.ExplicitRet).HasLocalFields() {
 			emit("KD3002", d.NameLine, d.NameCol, "global "+d.Name+" cannot hold a struct with borrowed fields", "keep structs with borrowed fields local")
 		}
 		if d.ConstExpr != nil && d.ConstExpr.Kind == ExprNull && fixedArrayElemType(d.ExplicitRet) != "" {
@@ -2124,6 +2124,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 									}
 								}
 							}
+							borrows.receiver(e, rawRecvTy, recvTy, md)
 							if strings.HasPrefix(md.Receiver.Type, "&mut ") {
 								isRef := rawRecvTy != recvTy
 								root := receiverRoot(e.Left)

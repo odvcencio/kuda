@@ -74,9 +74,10 @@ type CheckedFile struct {
 
 // MethodInfo describes a resolved inherent receiver method (`fn (self: &T) m(...)`).
 type MethodInfo struct {
-	FnName string
-	SelfTy ir.Type
-	Sig    *FnSig
+	FnName    string
+	SelfTy    ir.Type
+	Sig       *FnSig
+	viewField string
 }
 
 // MethodCallInfo records the mangled callee and auto-borrow/deref mode for a method call.
@@ -944,9 +945,10 @@ func (c *checker) registerDeclarations() {
 		c.cf.FnSigs[sigName] = sig
 		if fn.Receiver != nil && baseName != "" {
 			c.cf.Methods[baseName+"."+fn.Name] = &MethodInfo{
-				FnName: sigName,
-				SelfTy: recvTy,
-				Sig:    sig,
+				FnName:    sigName,
+				SelfTy:    recvTy,
+				Sig:       sig,
+				viewField: directViewField(fn.Body, fn.Receiver.Name),
 			}
 		}
 	}
@@ -1408,7 +1410,7 @@ func (c *checker) checkConstsAndGlobals() {
 
 	for id, gd := range c.cf.File.Globals {
 		ty := c.resolveType(gd.TypeRef)
-		if c.borrowShape(ty).HasFields() {
+		if c.borrowShape(ty).HasLocalFields() {
 			c.errf(gd.Pos, "KD3002", "keep structs with borrowed fields local", "global %q cannot hold a struct with borrowed fields", gd.Name)
 		}
 		targets, _, _, _ := c.parseFnAttrs(gd.Attrs, gd.Name)

@@ -14,6 +14,7 @@ type BorrowShape []struct {
 	Path      string
 	Mutable   bool
 	Reference bool
+	String    bool // String literals and zero values have no local backing array.
 }
 
 func (s BorrowShape) In(field string) BorrowShape {
@@ -33,8 +34,21 @@ func (s BorrowShape) HasFields() bool {
 	return false
 }
 
+// Strings can be stored in module data when each assignment proves the
+// source bytes are static. Ordinary references and slices stay local.
+func (s BorrowShape) HasLocalFields() bool {
+	for _, f := range s {
+		if f.Path != "" && !f.String {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *checker) borrowShape(t ir.Type) BorrowShape {
 	switch t.Kind {
+	case ir.TypeStr:
+		return BorrowShape{{String: true}}
 	case ir.TypeRef, ir.TypeSlice:
 		return BorrowShape{{Mutable: t.Mutable, Reference: t.Kind == ir.TypeRef}}
 	case ir.TypeOptional, ir.TypeResult, ir.TypeArray:
@@ -68,6 +82,7 @@ type borrowRoot struct {
 	name         string
 	level        int
 	owner        *BorrowBinding
+	static       bool
 	addressTaken bool
 }
 
@@ -112,6 +127,7 @@ type loan struct {
 	span  *interval
 	mut   bool
 	ref   bool
+	text  bool
 }
 
 // BorrowValue separates the address of a binding from the views it holds.
@@ -130,7 +146,7 @@ type BorrowBinding struct {
 
 func NewBorrowBinding(name string, level int, value BorrowValue, shape BorrowShape, parameter bool) *BorrowBinding {
 	b := &BorrowBinding{level: level}
-	root := &borrowRoot{name: name, level: level, owner: b}
+	root := &borrowRoot{name: name, level: level, owner: b, static: level == 0 && !parameter}
 	b.places = []loan{{root: root}}
 	if level > 0 {
 		b.bound = boundary{known: true, symbol: root}
@@ -141,7 +157,10 @@ func NewBorrowBinding(name string, level int, value BorrowValue, shape BorrowSha
 			root = &borrowRoot{name: name}
 		}
 		for _, f := range shape {
-			b.views = append(b.views, loan{root: root, path: f.Path, field: f.Path, mut: f.Mutable, ref: f.Reference})
+			if f.String && !parameter {
+				continue
+			}
+			b.views = append(b.views, loan{root: root, path: f.Path, field: f.Path, mut: f.Mutable, ref: f.Reference, text: f.String})
 		}
 	}
 	return b
@@ -183,14 +202,14 @@ func (v BorrowValue) As(shape BorrowShape) BorrowValue {
 		for _, p := range v.places {
 			if p.root.owner == nil {
 				for _, f := range shape {
-					v.views = append(v.views, loan{root: p.root, path: p.path + f.Path, field: f.Path, mut: f.Mutable, ref: f.Reference, span: p.span})
+					v.views = append(v.views, loan{root: p.root, path: p.path + f.Path, field: f.Path, mut: f.Mutable, ref: f.Reference, text: f.String, span: p.span})
 				}
 			}
 		}
 	}
 	if len(shape) == 1 && shape[0].Path == "" {
 		views := v.views
-		if len(views) == 0 {
+		if len(views) == 0 && !shape[0].String {
 			views = v.places
 		}
 		v.views = slices.Clone(views)
@@ -198,6 +217,7 @@ func (v BorrowValue) As(shape BorrowShape) BorrowValue {
 			if v.views[i].field == "" {
 				v.views[i].mut = shape[0].Mutable
 				v.views[i].ref = shape[0].Reference
+				v.views[i].text = shape[0].String
 			}
 		}
 	}
@@ -240,6 +260,46 @@ func (v BorrowValue) Field(name string, throughRef bool) BorrowValue {
 	return out
 }
 
+// ViewSource narrows the result of a proven accessor to the backing storage
+// of its field. Passing the address of a local descriptor to such a method
+// does not shorten the life of the caller's buffer. When an origin is
+// unknown, keep the full receiver, including its address.
+func (v BorrowValue) ViewSource(field string) BorrowValue {
+	if field != "" {
+		if src := v.Field(field, true); len(src.views) != 0 {
+			return src
+		}
+	}
+	return v
+}
+
+// Only a single direct return can prove this without a control-flow analysis.
+// The result type and the field's declared storage are checked at the call.
+func directViewField(body *Block, self string) string {
+	if body == nil || len(body.Stmts) != 1 || body.Tail != nil {
+		return ""
+	}
+	ret, ok := body.Stmts[0].(*ReturnStmt)
+	if !ok {
+		return ""
+	}
+	e := unwrapParens(ret.Value)
+	if call, ok := e.(*CallExpr); ok && len(call.Args) == 0 {
+		if method, ok := call.Callee.(*FieldExpr); ok && (method.Field == "as_str" || method.Field == "bytes") {
+			e = unwrapParens(method.Target)
+		}
+	}
+	if sub, ok := e.(*SliceExpr); ok {
+		e = unwrapParens(sub.Target)
+	}
+	if f, ok := e.(*FieldExpr); ok {
+		if id, ok := f.Target.(*IdentExpr); ok && id.Name == self {
+			return f.Field
+		}
+	}
+	return ""
+}
+
 func (v BorrowValue) Element(throughView bool) BorrowValue {
 	if throughView {
 		var out BorrowValue
@@ -273,6 +333,14 @@ func (v BorrowValue) Slice(lo, hi BorrowValue, mutable bool) BorrowValue {
 	return BorrowValue{views: v.views}
 }
 
+// Slicing a string never borrows the stack slot holding the descriptor.
+func (v BorrowValue) StringSlice(lo, hi BorrowValue) BorrowValue {
+	if len(v.views) == 0 {
+		return BorrowValue{}
+	}
+	return v.Slice(lo, hi, false).As(BorrowShape{{String: true}})
+}
+
 func (v BorrowValue) In(field string) BorrowValue {
 	out := BorrowValue{views: slices.Clone(v.views)}
 	for i := range out.views {
@@ -297,6 +365,16 @@ func (v BorrowValue) Escapes(level int) bool {
 		}
 	}
 	return false
+}
+
+// A parameter also has level zero, but its owner may be a caller's stack.
+func (v BorrowValue) canStoreGlobal() bool {
+	for _, p := range v.views {
+		if !p.text || !p.root.static {
+			return false
+		}
+	}
+	return true
 }
 
 func (v BorrowValue) conflictWith(a loan) string {
@@ -333,6 +411,9 @@ func (v BorrowValue) CallConflict(other BorrowValue, directRef bool) (code, msg 
 // Store records every possible source of a later read. An assignment can be
 // conditional, so dropping the old source here would lose a path through an if.
 func (b *BorrowBinding) Store(target, value BorrowValue) string {
+	if b.level == 0 && !value.canStoreGlobal() {
+		return "cannot store a borrowed view in global storage"
+	}
 	level := b.level
 	for _, place := range target.places {
 		level = min(level, place.root.level)
@@ -370,7 +451,7 @@ func (b *BorrowBinding) Store(target, value BorrowValue) string {
 // CheckViewOutput accounts for a call that can rebind fields through a
 // mutable reference. A callee may store any compatible input in the destination.
 func CheckViewOutput(shape BorrowShape, args []BorrowValue, index int) string {
-	if !shape.HasFields() {
+	if !shape.HasFields() && !(len(shape) == 1 && shape[0].String) {
 		return ""
 	}
 	var sources BorrowValue
@@ -392,7 +473,7 @@ func CheckViewOutput(shape BorrowShape, args []BorrowValue, index int) string {
 				if f.Reference != p.ref || f.Mutable && !p.mut {
 					continue
 				}
-				p.field, p.mut = f.Path, f.Mutable
+				p.field, p.mut, p.text = f.Path, f.Mutable, f.String
 				p.span = &interval{parent: p.span}
 				stored.views = append(stored.views, p)
 			}
@@ -419,11 +500,17 @@ func BorrowCallResult(shape BorrowShape, args []BorrowValue) BorrowValue {
 				if f.Mutable && !p.mut {
 					continue
 				}
-				p.field, p.mut, p.ref = f.Path, f.Mutable, f.Reference
+				p.field, p.mut, p.ref, p.text = f.Path, f.Mutable, f.Reference, f.String
 				p.span = &interval{parent: p.span}
 				out.views = append(out.views, p)
 			}
 		}
+	}
+	// A read-only slice with no borrowed inputs, such as the bytes of a
+	// string literal, does not live in the local holding its descriptor.
+	if len(out.views) == 0 && len(shape) == 1 && shape[0].Path == "" &&
+		!shape[0].Reference && !shape[0].Mutable && !shape[0].String {
+		out.views = []loan{{root: &borrowRoot{name: "read-only result", static: true}}}
 	}
 	return out
 }
@@ -459,6 +546,11 @@ func (c *checker) recordBorrow(ctx *fnCheckCtx, e Expr, ty, expected ir.Type) {
 		v = BorrowConstant(x.Val)
 	case *ParenExpr:
 		v = values[x.Inner]
+	case *BinaryExpr:
+		if x.Op == "??" {
+			v.Join(values[x.Left])
+			v.Join(values[x.Right])
+		}
 	case *UnaryExpr:
 		switch x.Op {
 		case "&", "&mut":
@@ -474,7 +566,11 @@ func (c *checker) recordBorrow(ctx *fnCheckCtx, e Expr, ty, expected ir.Type) {
 	case *FieldExpr:
 		v = values[x.Target].Field(x.Field, c.cf.ExprTypes[x.Target].Kind == ir.TypeRef)
 	case *SliceExpr:
-		v = values[x.Target].Slice(values[x.Start], values[x.End], ty.Mutable)
+		if ty.Kind == ir.TypeStr {
+			v = values[x.Target].StringSlice(values[x.Start], values[x.End])
+		} else {
+			v = values[x.Target].Slice(values[x.Start], values[x.End], ty.Mutable)
+		}
 	case *TryExpr:
 		v = values[x.Operand]
 	case *CastExpr:
@@ -525,6 +621,7 @@ func (c *checker) recordBorrow(ctx *fnCheckCtx, e Expr, ty, expected ir.Type) {
 
 func (c *checker) callBorrows(ctx *fnCheckCtx, call *CallExpr, ty ir.Type) BorrowValue {
 	values := ctx.borrows
+	var viewField string
 	args := make([]BorrowValue, 0, len(call.Args)+1)
 	if sc, ok := call.Callee.(*ScopedIdentExpr); ok && sc.FullName() == "arena::alloc_bytes" && len(call.Args) > 0 {
 		return values[call.Args[0]].Allocation(c.borrowShape(ty))
@@ -555,6 +652,18 @@ func (c *checker) callBorrows(ctx *fnCheckCtx, call *CallExpr, ty ir.Type) Borro
 			if method.SelfMode == "addr" || method.SelfMode == "addr_mut" {
 				recv = recv.Address(method.SelfTy.Mutable)
 			}
+			if ty.Kind == ir.TypeStr || ty.Kind == ir.TypeSlice {
+				base := method.SelfTy
+				if base.Kind == ir.TypeRef && base.Elem != nil {
+					base = *base.Elem
+				}
+				sd, mi := c.cf.Structs[base.Name], c.cf.Methods[base.Name+"."+fe.Field]
+				if sd != nil && mi != nil && mi.viewField != "" {
+					if f, ok := sd.ByName[mi.viewField]; ok && (f.Type.Kind == ir.TypeSlice || f.Type.Kind == ir.TypeStr) {
+						viewField = mi.viewField
+					}
+				}
+			}
 		}
 		args = append(args, recv)
 	}
@@ -580,12 +689,15 @@ func (c *checker) callBorrows(ctx *fnCheckCtx, call *CallExpr, ty ir.Type) Borro
 	if sig != nil && len(args) == len(sig.Params) {
 		for i, param := range sig.Params {
 			t := param.Type
-			if t.Kind == ir.TypeRef && t.Mutable && t.Elem != nil {
+			if (t.Kind == ir.TypeRef || t.Kind == ir.TypeSlice) && t.Mutable && t.Elem != nil {
 				if msg := CheckViewOutput(c.borrowShape(*t.Elem), args, i); msg != "" {
 					c.errf(call.Pos, "KD3002", "keep the destination and its views in the same scope", "%s", msg)
 				}
 			}
 		}
+	}
+	if viewField != "" {
+		args[0] = args[0].ViewSource(viewField)
 	}
 	return BorrowCallResult(c.borrowShape(ty), args)
 }
@@ -595,7 +707,7 @@ func (c *checker) checkBorrowStore(ctx *fnCheckCtx, s *AssignStmt, ty ir.Type) {
 	b := ctx.scope.lookup(name)
 	v := ctx.borrows[s.Value].As(c.borrowShape(ty))
 	if b == nil {
-		if len(v.views) > 0 && c.cf.Globals[name] != nil {
+		if !v.canStoreGlobal() && c.cf.Globals[name] != nil {
 			c.errf(s.Pos, "KD3002", "keep the view in a local binding", "cannot store a borrowed view in global %q", name)
 		}
 		return
