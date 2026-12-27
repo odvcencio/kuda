@@ -83,19 +83,31 @@ func emitDurableFSRuntime(b *strings.Builder) {
     }
 }
 
+[[maybe_unused]] static inline kd_io_res_usize kd_io_write_error(int err, size_t reserved, size_t done) {
+#ifdef KD_NEED_BUDGET
+    kd_disk_release((uint64_t)(reserved - done));
+#else
+    (void)reserved;
+#endif
+    return (kd_io_res_usize){ .err = err, .val = done };
+}
+
 [[maybe_unused]] static inline kd_io_res_usize kd_fs_pwrite(int32_t fd, uint64_t offset, const uint8_t *data, size_t len) {
     if (fd < 0) return (kd_io_res_usize){ .err = 9, .val = 0 };
     if (len == 0) return (kd_io_res_usize){ .err = 0, .val = 0 };
-    if (!data) return (kd_io_res_usize){ .err = 22, .val = 0 };
+    if (!data || offset > (uint64_t)INT64_MAX) return (kd_io_res_usize){ .err = 22, .val = 0 };
+#ifdef KD_NEED_BUDGET
+    if (!kd_disk_try_reserve((uint64_t)len)) return (kd_io_res_usize){ .err = 28, .val = 0 };
+#endif
     size_t off = 0;
     while (off < len) {
-        if (offset > (uint64_t)INT64_MAX - (uint64_t)off) return (kd_io_res_usize){ .err = 22, .val = off };
+        if ((uint64_t)off > (uint64_t)INT64_MAX - offset) return kd_io_write_error(22, len, off);
         ssize_t n = pwrite(fd, data + off, len - off, (off_t)(offset + (uint64_t)off));
         if (n < 0) {
             if (errno == EINTR) continue;
-            return (kd_io_res_usize){ .err = errno ? errno : 5, .val = off };
+            return kd_io_write_error(errno ? errno : 5, len, off);
         }
-        if (n == 0) return (kd_io_res_usize){ .err = 5, .val = off };
+        if (n == 0) return kd_io_write_error(5, len, off);
         off += (size_t)n;
     }
     return (kd_io_res_usize){ .err = 0, .val = off };
@@ -105,14 +117,17 @@ func emitDurableFSRuntime(b *strings.Builder) {
     if (fd < 0) return (kd_io_res_usize){ .err = 9, .val = 0 };
     if (len == 0) return (kd_io_res_usize){ .err = 0, .val = 0 };
     if (!data) return (kd_io_res_usize){ .err = 22, .val = 0 };
+#ifdef KD_NEED_BUDGET
+    if (!kd_disk_try_reserve((uint64_t)len)) return (kd_io_res_usize){ .err = 28, .val = 0 };
+#endif
     size_t off = 0;
     while (off < len) {
         ssize_t n = write(fd, data + off, len - off);
         if (n < 0) {
             if (errno == EINTR) continue;
-            return (kd_io_res_usize){ .err = errno ? errno : 5, .val = off };
+            return kd_io_write_error(errno ? errno : 5, len, off);
         }
-        if (n == 0) return (kd_io_res_usize){ .err = 5, .val = off };
+        if (n == 0) return kd_io_write_error(5, len, off);
         off += (size_t)n;
     }
     return (kd_io_res_usize){ .err = 0, .val = off };

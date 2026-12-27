@@ -338,7 +338,7 @@ func (cg *codegen) collectReachable() {
 		queue = queue[1:]
 		fn := cg.funcs[name]
 		cg.liveFuncs = append(cg.liveFuncs, fn)
-		if _, ok := parseDiskWriteBudgetAttr(fn.Attrs); ok {
+		if _, ok := ir.DiskWriteBudget(fn.Attrs); ok {
 			cg.feat.atomic = true
 			cg.feat.diskBudget = true
 		}
@@ -947,6 +947,10 @@ func kdCancelIsCancelled(tok uint64) bool {
 	}
 
 	if cg.feat.diskBudget {
+		limits := ir.DiskWriteBudgets(cg.liveFuncs)
+		for _, limit := range limits {
+			fmt.Fprintf(b, "var kdDiskScope%d atomic.Uint64\n", limit)
+		}
 		b.WriteString(`var (
 	kdDiskWriteLimit   atomic.Uint64
 	kdDiskBytesWritten atomic.Uint64
@@ -954,15 +958,19 @@ func kdCancelIsCancelled(tok uint64) bool {
 
 func kdDiskSetWriteBudget(limit uint64) { kdDiskWriteLimit.Store(limit) }
 func kdDiskBytesWrittenVal() uint64     { return kdDiskBytesWritten.Load() }
-func kdDiskSwapLimit(limit uint64) uint64 {
-	return kdDiskWriteLimit.Swap(limit)
-}
 
 func kdDiskReserveWrite(n uint64) bool {
 	for {
 		lim := kdDiskWriteLimit.Load()
-		cur := kdDiskBytesWritten.Load()
-		if lim > 0 && cur+n > lim {
+		if lim == 0 {
+			lim = ^uint64(0)
+		}
+`)
+		for _, limit := range limits {
+			fmt.Fprintf(b, "if kdDiskScope%[1]d.Load() != 0 { lim = min(lim, uint64(%[1]d)) }\n", limit)
+		}
+		b.WriteString(`		cur := kdDiskBytesWritten.Load()
+		if n > lim || cur > lim-n {
 			return false
 		}
 		if kdDiskBytesWritten.CompareAndSwap(cur, cur+n) {
@@ -990,6 +998,23 @@ func kdOSArgv(i uint64) string {
 	return os.Args[i]
 }
 `)
+		if cg.feat.fsOps {
+			b.WriteString(`func kdWriteHost(path string, data []uint8) (uint64, int32) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	n := 0
+	if err == nil {
+		n, err = f.Write(data)
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+	}
+	if err != nil {
+` + cg.emitDiskReleaseSnippet() + `		return uint64(n), 5
+	}
+	return uint64(n), 0
+}
+`)
+		}
 		if cg.feat.fsOps && cg.feat.plan9NS {
 			b.WriteString(`func kdFSExists(path string) bool {
 	resolved := kdP9Resolve(path)
@@ -1029,10 +1054,7 @@ func kdFSWriteBytes(path string, data []uint8) (uint64, int32) {
 		kdMemFSWrite(resolved, data)
 		return uint64(len(data)), 0
 	}
-	if err := os.WriteFile(resolved, data, 0o644); err != nil {
-` + cg.emitDiskReleaseSnippet() + `		return 0, 5
-	}
-	return uint64(len(data)), 0
+	return kdWriteHost(resolved, data)
 }
 
 func kdFSMmapRO(path string) ([]uint8, int32) {
@@ -1070,10 +1092,7 @@ func kdFSReadBytes(a *kdArena, path string) ([]uint8, int32) {
 }
 
 func kdFSWriteBytes(path string, data []uint8) (uint64, int32) {
-` + cg.emitDiskReserveSnippet() + `	if err := os.WriteFile(path, data, 0o644); err != nil {
-` + cg.emitDiskReleaseSnippet() + `		return 0, 5
-	}
-	return uint64(len(data)), 0
+` + cg.emitDiskReserveSnippet() + `	return kdWriteHost(path, data)
 }
 
 func kdFSMmapRO(path string) ([]uint8, int32) {
@@ -1563,6 +1582,12 @@ func (cg *codegen) emitFunc(b *strings.Builder, fn *ir.Func) error {
 	} else {
 		fmt.Fprintf(b, "func %s(%s) {\n", fnName, strings.Join(params, ", "))
 	}
+	// Go unwinds in reverse registration order. User defers must run
+	// while the enclosing budget is still active, including on ?.
+	if lim, ok := ir.DiskWriteBudget(fn.Attrs); ok {
+		fmt.Fprintf(b, "\tkdDiskScope%d.Add(1)\n", lim)
+		fmt.Fprintf(b, "\tdefer kdDiskScope%d.Add(^uint64(0))\n", lim)
+	}
 	if fe.cleanup != nil {
 		gocleanup.Begin(b)
 	}
@@ -1575,11 +1600,6 @@ func (cg *codegen) emitFunc(b *strings.Builder, fn *ir.Func) error {
 		}
 		fmt.Fprintf(b, "\tvar %s %s\n", fe.localVar(l.ID), cg.goType(l.Type))
 		fmt.Fprintf(b, "\t_ = %s\n", fe.localVar(l.ID))
-	}
-	if lim, ok := parseDiskWriteBudgetAttr(fn.Attrs); ok {
-		prev := cg.nextTmp()
-		fmt.Fprintf(b, "\t%s := kdDiskSwapLimit(%d)\n", prev, lim)
-		fmt.Fprintf(b, "\tdefer kdDiskSetWriteBudget(%s)\n", prev)
 	}
 	if err := fe.emitStmts(fn.Body, 1); err != nil {
 		return err
@@ -3299,7 +3319,7 @@ func (cg *codegen) emitDiskReleaseSnippet() string {
 	if !cg.feat.diskBudget {
 		return ""
 	}
-	return "\t\tkdDiskReleaseWrite(uint64(len(data)))\n"
+	return "\t\tkdDiskReleaseWrite(uint64(len(data)-n))\n"
 }
 
 func isAddressable(e ir.Expr) bool {
@@ -3325,27 +3345,6 @@ func timeoutArmDurExpr(arm ir.AltArm) (ir.Expr, bool) {
 		}
 	}
 	return nil, false
-}
-
-func parseDiskWriteBudgetAttr(attrs []string) (uint64, bool) {
-	for _, a := range attrs {
-		s := strings.TrimSpace(a)
-		if !strings.HasPrefix(s, "budget(") || !strings.HasSuffix(s, ")") {
-			continue
-		}
-		inner := s[len("budget(") : len(s)-1]
-		for _, part := range strings.Split(inner, ",") {
-			k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
-			if !ok || strings.TrimSpace(k) != "disk_write" {
-				continue
-			}
-			n, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
-			if err == nil && n > 0 {
-				return n, true
-			}
-		}
-	}
-	return 0, false
 }
 
 func fieldIdent(name string) string {

@@ -2,6 +2,7 @@ package verify
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -938,54 +939,24 @@ func ParseResourceBudget(attrs []string) ResourceBudget {
 					b.HasThreads = true
 					b.Threads = n
 				}
-			case "disk_write", "disk_write_bytes":
-				if n, ok := parseByteUnit(v); ok {
-					b.HasDiskWrite = true
-					b.DiskWriteBytes = n
-				}
 			}
 		}
+	}
+	// MIR can represent limits above MaxInt64. The report fields are signed,
+	// so saturate instead of dropping a declared limit.
+	if n, ok := ir.DiskWriteBudget(attrs); ok {
+		b.HasDiskWrite = true
+		b.DiskWriteBytes = int64(min(n, math.MaxInt64))
 	}
 	return b
 }
 
 func parseByteUnit(raw string) (int64, bool) {
-	s := strings.ReplaceAll(strings.TrimSpace(raw), "_", "")
-	if s == "" {
+	n, ok := ir.ParseByteCount(raw)
+	if !ok || n > math.MaxInt64 {
 		return 0, false
 	}
-	split := len(s)
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			split = i
-			break
-		}
-	}
-	num, err := strconv.ParseInt(s[:split], 10, 64)
-	if err != nil || num < 0 {
-		return 0, false
-	}
-	unit := strings.ToLower(strings.TrimSpace(s[split:]))
-	mult := int64(1)
-	switch unit {
-	case "", "b":
-		mult = 1
-	case "kb":
-		mult = 1_000
-	case "kib":
-		mult = 1024
-	case "mb":
-		mult = 1_000_000
-	case "mib":
-		mult = 1024 * 1024
-	case "gb":
-		mult = 1_000_000_000
-	case "gib":
-		mult = 1024 * 1024 * 1024
-	default:
-		return 0, false
-	}
-	return num * mult, true
+	return int64(n), true
 }
 
 // VerifyResourceBudgets statically computes whole-module call-graph peak arena
@@ -1218,10 +1189,11 @@ func VerifyResourceBudgets(mod *ir.Module) *BudgetReport {
 		visiting[fn.Name] = true
 		found := false
 		walkCalls(fn.Body, func(c *ir.Call) {
-			if c.FuncName == "fs::write_file" || c.FuncName == "plan9::write_file" || c.FuncName == "fs::write" {
+			switch c.FuncName {
+			case "fs::write_file", "plan9::write_file", "fs::write", "fs::pwrite", "fs::append", "fs.pwrite", "fs.append":
 				found = true
-			} else if callee := fnByName[c.FuncName]; callee != nil {
-				if fnDiskWrites(callee, visiting) {
+			default:
+				if callee := fnByName[c.FuncName]; callee != nil && fnDiskWrites(callee, visiting) {
 					found = true
 				}
 			}

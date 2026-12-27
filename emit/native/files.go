@@ -2,13 +2,30 @@ package native
 
 import "github.com/odvcencio/kuda/ir"
 
-// The direct runtime currently schedules one worker. Keep the disk limit and
-// actual bytes written in a process-wide pair of zero-initialized words.
+// The direct runtime schedules one worker. Track the explicit limit, actual
+// bytes written and the innermost effective attribute in separate words.
 func (g *compiler) diskState() *label {
 	if g.disk == nil {
-		g.disk = g.data(16, 8)
+		g.disk = g.data(24, 8)
 	}
 	return g.disk
+}
+
+// Store the scoped limit plus one. Zero-initialized storage decodes to
+// MaxUint64 and a zero-byte budget is distinct from an absent budget.
+func (g *compiler) pushDiskLimit(limit uint64) int {
+	g.address(d, g.diskState())
+	g.load(a, d, 16, 8, false)
+	previous := g.save(a)
+	g.lea(a, a, -1)
+	g.imm(b, limit)
+	g.cmp(a, b)
+	keep := new(label)
+	g.branch(belowEq, keep)
+	g.lea(b, b, 1)
+	g.store(b, d, 16, 8)
+	g.mark(keep)
+	return previous
 }
 
 // Validate the entire counted string before passing a terminated path to an
@@ -174,9 +191,17 @@ func (g *compiler) winFileError() {
 func (g *compiler) checkDiskLimit(n int, full *label) {
 	g.address(d, g.diskState())
 	g.load(a, d, 0, 8, false)
+	g.load(b, d, 16, 8, false)
+	g.lea(b, b, -1)
+	// disk.set_write_budget(0B) disables only the explicit limit.
 	g.test(a)
-	ok := new(label)
-	g.branch(equal, ok)
+	scoped, check := new(label), new(label)
+	g.branch(equal, scoped)
+	g.cmp(a, b)
+	g.branch(belowEq, check)
+	g.mark(scoped)
+	g.mov(a, b)
+	g.mark(check)
 	g.load(b, d, 8, 8, false)
 	g.cmp(a, b)
 	g.branch(below, full)
@@ -184,7 +209,6 @@ func (g *compiler) checkDiskLimit(n int, full *label) {
 	g.reload(b, n)
 	g.cmp(a, b)
 	g.branch(below, full)
-	g.mark(ok)
 }
 
 // ioBuffer is a pair of frame slots. fileIO reads at most limit bytes and

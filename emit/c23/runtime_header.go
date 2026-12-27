@@ -18,6 +18,7 @@ type runtimeFeatures struct {
 	needArenaOps  bool
 	needMoneyBps  bool
 	needOSIO      bool
+	pathScratch   int
 	needDurableFS bool
 	needNetIO     bool
 	needAtomics   bool
@@ -458,7 +459,7 @@ func emitRuntimePreamble(b *strings.Builder, mod *ir.Module, needSandbox, needCo
 		emitAtomicsRuntime(b)
 	}
 	if feat.needBudget {
-		emitBudgetRuntime(b)
+		emitBudgetRuntime(b, ir.DiskWriteBudgets(mod.Funcs))
 	}
 	if feat.needMmap {
 		emitMmapRuntime(b)
@@ -472,14 +473,9 @@ func emitRuntimePreamble(b *strings.Builder, mod *ir.Module, needSandbox, needCo
 	}
 	if needConcurrency {
 		if opts.UseFibers {
-			stackBytes := opts.FiberStackBytes
-			if stackBytes <= 0 && (feat.needDurableFS || feat.needNetIO) {
-				// Durable fs.* and net.* helpers allocate 4 KiB path buffers on the C stack.
-				stackBytes = 32768
-			}
 			emitFiberConcurrencyRuntime(b, FiberBudget{
 				MaxFibers:     opts.MaxFibers,
-				StackBytes:    stackBytes,
+				StackBytes:    opts.FiberStackBytes,
 				WorkerThreads: resolveFiberWorkers(mod, opts.FiberWorkers),
 				NetPoll:       feat.needNetIO,
 				Observe:       opts.Observe,
@@ -1241,6 +1237,16 @@ func emitOSIORuntime(b *strings.Builder) {
 	b.WriteString("#endif\n")
 	b.WriteString("}\n\n")
 
+	b.WriteString(`[[maybe_unused]] static inline kd_res_usize_i32 kd_fs_write_error(int err, size_t reserved, size_t done) {
+#ifdef KD_NEED_BUDGET
+    kd_disk_release((uint64_t)(reserved - done));
+#else
+    (void)reserved;
+#endif
+    return (kd_res_usize_i32){ .err = err, .val = done };
+}
+
+`)
 	b.WriteString("[[maybe_unused]] static kd_res_usize_i32 kd_fs_write_file(kd_str_t path, kd_slice_u8 data) {\n")
 	b.WriteString("    char buf[4096];\n")
 	b.WriteString("    if (!kd_fs_cpath(path, buf)) return (kd_res_usize_i32){ .err = EINVAL, .val = 0u };\n")
@@ -1261,11 +1267,11 @@ func emitOSIORuntime(b *strings.Builder) {
 	b.WriteString("    while (off < data.len) {\n")
 	b.WriteString("        unsigned int chunk = (data.len - off) > 0x40000000u ? 0x40000000u : (unsigned int)(data.len - off);\n")
 	b.WriteString("        int w = _write(fd, data.ptr + off, chunk);\n")
-	b.WriteString("        if (w < 0) { if (errno == EINTR) continue; int e = errno != 0 ? errno : EIO; (void)_close(fd); return (kd_res_usize_i32){ .err = e, .val = off }; }\n")
-	b.WriteString("        if (w == 0) { (void)_close(fd); return (kd_res_usize_i32){ .err = EIO, .val = off }; }\n")
+	b.WriteString("        if (w < 0) { if (errno == EINTR) continue; int e = errno != 0 ? errno : EIO; (void)_close(fd); return kd_fs_write_error(e, data.len, off); }\n")
+	b.WriteString("        if (w == 0) { (void)_close(fd); return kd_fs_write_error(EIO, data.len, off); }\n")
 	b.WriteString("        off += (size_t)w;\n")
 	b.WriteString("    }\n")
-	b.WriteString("    if (_close(fd) < 0) { int e = errno != 0 ? errno : EIO; return (kd_res_usize_i32){ .err = e, .val = off }; }\n")
+	b.WriteString("    if (_close(fd) < 0) { int e = errno != 0 ? errno : EIO; return kd_fs_write_error(e, data.len, off); }\n")
 	b.WriteString("    return (kd_res_usize_i32){ .err = 0, .val = off };\n")
 	b.WriteString("#else\n")
 	b.WriteString("    int fd = open(buf, O_WRONLY | O_CREAT | O_TRUNC, 0644);\n")
@@ -1283,17 +1289,17 @@ func emitOSIORuntime(b *strings.Builder) {
 	b.WriteString("            if (errno == EINTR) continue;\n")
 	b.WriteString("            int e = errno != 0 ? errno : EIO;\n")
 	b.WriteString("            (void)close(fd);\n")
-	b.WriteString("            return (kd_res_usize_i32){ .err = e, .val = off };\n")
+	b.WriteString("            return kd_fs_write_error(e, data.len, off);\n")
 	b.WriteString("        }\n")
 	b.WriteString("        if (w == 0) {\n")
 	b.WriteString("            (void)close(fd);\n")
-	b.WriteString("            return (kd_res_usize_i32){ .err = EIO, .val = off };\n")
+	b.WriteString("            return kd_fs_write_error(EIO, data.len, off);\n")
 	b.WriteString("        }\n")
 	b.WriteString("        off += (size_t)w;\n")
 	b.WriteString("    }\n")
 	b.WriteString("    if (close(fd) < 0) {\n")
 	b.WriteString("        int e = errno != 0 ? errno : EIO;\n")
-	b.WriteString("        return (kd_res_usize_i32){ .err = e, .val = off };\n")
+	b.WriteString("        return kd_fs_write_error(e, data.len, off);\n")
 	b.WriteString("    }\n")
 	b.WriteString("    return (kd_res_usize_i32){ .err = 0, .val = off };\n")
 	b.WriteString("#endif\n")
@@ -1533,7 +1539,7 @@ func emitMmapRuntime(b *strings.Builder) {
 
 // emitBudgetRuntime emits opt-in host RSS telemetry and atomic disk-write budget enforcement
 // gated behind `#ifdef KD_NEED_BUDGET`.
-func emitBudgetRuntime(b *strings.Builder) {
+func emitBudgetRuntime(b *strings.Builder, limits []uint64) {
 	b.WriteString("#define KD_NEED_BUDGET 1\n")
 	b.WriteString("#ifdef KD_NEED_BUDGET\n")
 	b.WriteString("#include <stdatomic.h>\n")
@@ -1548,6 +1554,11 @@ func emitBudgetRuntime(b *strings.Builder) {
 	b.WriteString("#include <unistd.h>\n")
 	b.WriteString("#endif\n\n")
 
+	// One counter per distinct ceiling supports recursion and overlapping
+	// workers. A worker leaving a scope must never remove another worker's cap.
+	for _, limit := range limits {
+		fmt.Fprintf(b, "static _Atomic uint64_t _kd_disk_scope_%d = 0ULL;\n", limit)
+	}
 	b.WriteString("static _Atomic uint64_t _kd_disk_write_limit = 0ULL;\n")
 	b.WriteString("static _Atomic uint64_t _kd_disk_bytes_written = 0ULL;\n\n")
 
@@ -1561,11 +1572,11 @@ func emitBudgetRuntime(b *strings.Builder) {
 	b.WriteString("    return atomic_load_explicit(&_kd_disk_bytes_written, memory_order_acquire);\n")
 	b.WriteString("}\n")
 	b.WriteString("[[maybe_unused]] static inline bool kd_disk_try_reserve(uint64_t n) {\n")
-	b.WriteString("    uint64_t limit = atomic_load_explicit(&_kd_disk_write_limit, memory_order_acquire);\n")
-	b.WriteString("    if (limit == 0ULL) {\n")
-	b.WriteString("        (void)atomic_fetch_add_explicit(&_kd_disk_bytes_written, n, memory_order_acq_rel);\n")
-	b.WriteString("        return true;\n")
-	b.WriteString("    }\n")
+	b.WriteString("    uint64_t limit = kd_disk_get_write_budget();\n")
+	b.WriteString("    if (limit == 0ULL) limit = UINT64_MAX;\n")
+	for _, limit := range limits {
+		fmt.Fprintf(b, "    if (atomic_load_explicit(&_kd_disk_scope_%[1]d, memory_order_seq_cst) != 0ULL && limit > %[1]dULL) limit = %[1]dULL;\n", limit)
+	}
 	b.WriteString("    uint64_t cur = atomic_load_explicit(&_kd_disk_bytes_written, memory_order_acquire);\n")
 	b.WriteString("    for (;;) {\n")
 	b.WriteString("        if (n > limit || cur > limit - n) return false;\n")
