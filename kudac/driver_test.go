@@ -3,6 +3,10 @@ package kudac
 import (
 	"bytes"
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,6 +47,7 @@ func TestDirectCompiler(t *testing.T) {
 	if _, err = DriverSource(os.DirFS(t.TempDir()), grammarBytes); err == nil {
 		t.Fatal("missing sources accepted")
 	}
+	tools := os.Getenv("PATH")
 	t.Setenv("PATH", t.TempDir())
 	mod, ds, err := frontend.CompileForTarget("driver.kd", src, ir.TargetNative)
 	if err != nil || len(ds) > 0 {
@@ -81,6 +86,7 @@ func TestDirectCompiler(t *testing.T) {
 	// files. An explicit override is validated and cannot silently fall back.
 	write("kuda.gtsv3raw", "not a grammar")
 	run(0, "pure-Kuda", "version")
+	run(0, "c23\nwasm32\ngopkg\n", "targets")
 	run(0, `"ok":true`, "check", "--json", "answer.kd")
 	run(0, `"ok":true`, "lint", "--json", "answer.kd")
 	run(0, `"ok":true`, "verify", "--json", "answer.kd")
@@ -98,4 +104,92 @@ func TestDirectCompiler(t *testing.T) {
 	if err != nil || !bytes.Equal(saved, got) {
 		t.Fatal("failed build changed a previous output")
 	}
+	run(0, "", "build", "--target=c23", "answer.kd", "selected.c")
+	if selected, err := os.ReadFile(filepath.Join(dir, "selected.c")); err != nil || !bytes.Equal(selected, got) {
+		t.Fatal("selecting c23 changed the default output")
+	}
+	write("probe.kd", driverProbe)
+	run(0, "", "build", "--target=wasm32", "probe.kd", "probe.wasm")
+	wasm, err := os.ReadFile(filepath.Join(dir, "probe.wasm"))
+	if err != nil || !bytes.HasPrefix(wasm, []byte("\x00asm\x01\x00\x00\x00")) ||
+		!bytes.Contains(wasm, []byte("Sum")) || !bytes.Contains(wasm, []byte("Answer")) {
+		t.Fatalf("missing WebAssembly header or names: %v", err)
+	}
+	run(0, "", "build", "--target=gopkg", "probe.kd", "probe.go")
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, filepath.Join(dir, "probe.go"), nil, parser.AllErrors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := new(types.Config).Check("probe", fset, []*ast.File{f}, nil)
+	if err != nil || pkg.Scope().Lookup("Answer") == nil {
+		t.Fatalf("invalid Go package: %v", err)
+	}
+	write("text.kd", "pkg probe\nfunc Echo(s: str) -> str { return s }\n")
+	write("reserved.kd", "pkg probe\nfunc memory(x: []i64) -> i64 { return x[0] }\n")
+	run(2, "unknown target", "build", "--target=typo", "probe.kd", "probe.wasm")
+	run(2, "usage", "build", "--target=wasm32", "probe.kd", "probe.kd")
+	run(2, "usage", "build", "--target=wasm32", "probe.kd", "probe.wasm", "probe.wasm")
+	run(1, "emission failed", "build", "--target=wasm32", "reserved.kd", "probe.wasm")
+	for _, target := range []string{"wasm32", "gopkg"} {
+		run(1, "numeric kernel", "build", "--target="+target, "text.kd", "probe.wasm")
+	}
+	if saved, err := os.ReadFile(filepath.Join(dir, "probe.wasm")); err != nil || !bytes.Equal(saved, wasm) {
+		t.Fatal("rejected target overwrote a previous output")
+	}
+	t.Run("execute", func(t *testing.T) {
+		// The external engine only consumes the final bytes. All compiler
+		// invocations above ran with an empty tool directory.
+		t.Setenv("PATH", tools)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, findNodeEmit(t), "-e", driverWasmProbe)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("WebAssembly: %s (%v)", out, err)
+		}
+	})
 }
+
+const driverProbe = `pkg probe
+struct Pair { left: i64, right: i64 }
+func Sum(n: i64) -> i64 {
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        i = i + 1
+        acc = acc + i
+    }
+    return acc
+}
+func Answer(n: i64) -> i64 {
+    var pair: Pair
+    pair.left = Sum(n)
+    pair.right = pair.left
+    var data: [2]i64
+    data[1] = pair.right
+    return data[0] + pair.left + data[1]
+}
+func Factorial(n: i64) -> i64 {
+    if n < 2 { return 1 }
+    return n * Factorial(n - 1)
+}
+func Scale(x: f32) -> f32 { return x * 0.75f32 + 1.5f32 }
+func Pick(data: []i64, i: u64) -> i64 { return data[i] }
+`
+
+const driverWasmProbe = `
+const assert = require("node:assert/strict")
+const m = new WebAssembly.Module(require("node:fs").readFileSync("probe.wasm"))
+assert.deepEqual(WebAssembly.Module.imports(m), [])
+const f = new WebAssembly.Instance(m).exports
+assert.equal(f.Sum(6n), 21n)
+assert.equal(f.Answer(6n), 42n)
+assert.equal(f.Factorial(12n), 479001600n)
+assert.equal(f.Scale(5), 5.25)
+new BigInt64Array(f.memory.buffer, 16, 2).set([1n, 42n])
+assert.equal(f.Pick(16, 2, 1n), 42n)
+for (const i of [2n, 0x100000001n, -1n]) {
+  assert.throws(() => f.Pick(16, 2, i), WebAssembly.RuntimeError)
+}
+`
