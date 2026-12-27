@@ -504,6 +504,51 @@ func TestGPUV2Session(t *testing.T) {
 	rejectGPU(t, "closed", d, p, frame(7, 5, 4, gpuBase+1, false))
 }
 
+type destroyCallback func()
+
+func (f destroyCallback) Destroy() { f() }
+
+func TestGPUV2CloseDuringRetirement(t *testing.T) {
+	m, err := (&CompiledGraph{}).BuildManifest(ManifestOptions{})
+	gpuCheck(t, err)
+	for _, action := range []string{"release", "new-epoch"} {
+		t.Run(action, func(t *testing.T) {
+			d, p := testGPU(t, m)
+			var e GPUCommandEncoderV2
+			play := func(id uint64, epoch, flags uint32) {
+				e.Record(GpuOpSubmit)
+				frame, err := e.Finalize(m, id, epoch, flags)
+				gpuCheck(t, err)
+				_, err = p.Replay(frame)
+				gpuCheck(t, err)
+				e.Reset()
+			}
+			e.Record(GpuResBuffer, gpuBase+1, 16, GpuUsageCopyDst)
+			play(1, 1, 0)
+			old := p.table.live[gpuBase+1]
+			buffer := old.object
+			calls := 0
+			old.object = destroyCallback(func() {
+				calls++
+				if calls == 1 {
+					buffer.Destroy()
+					p.Close()
+				}
+			})
+			e.Record(GpuResBuffer, gpuBase+2, 16, GpuUsageCopyDst)
+			if action == "release" {
+				e.Record(GpuResRelease, gpuBase+1)
+				play(2, 1, 0)
+			} else {
+				play(2, 2, GpuFrameResourceReset)
+			}
+			if calls != 1 || !p.closed || d.live != 0 || len(p.table.live) != 0 {
+				t.Fatalf("destroys=%d closed=%t live resources=%d retained handles=%d", calls, p.closed, d.live, len(p.table.live))
+			}
+		})
+	}
+}
+
 func TestGPUV2Rollback(t *testing.T) {
 	_, m := testGraph(t)
 	b := goldenGPU(t, m)
