@@ -670,7 +670,7 @@ func emitComponentLean(comp *ComponentDecl, kdModules map[string]*KDModule) (str
 		initFields = append(initFields, "unit := 0")
 	} else {
 		for _, s := range signals {
-			v, _ := evalConstInt(s.Init, paramDefaults)
+			v := initialSignal(s, paramDefaults, kdModules)
 			if s.TypeName == "bool" {
 				bs := "false"
 				if v != 0 {
@@ -814,6 +814,7 @@ type kdmStateModel struct {
 	fairs      map[string]bool
 	fns        []*FnDecl
 	fnByName   map[string]*FnDecl
+	boundArgs  map[*FnDecl][]Expr
 	bounds     map[string][2]int64
 	explicitB  map[string]bool
 	initVals   []int64
@@ -828,6 +829,7 @@ func buildComponentModel(comp *ComponentDecl, dag DAGReport, opt VerifyOptions) 
 		topoOrder: dag.TopoOrder,
 		fairs:     make(map[string]bool),
 		fnByName:  make(map[string]*FnDecl),
+		boundArgs: make(map[*FnDecl][]Expr),
 		bounds:    make(map[string][2]int64),
 		explicitB: make(map[string]bool),
 		kdModules: opt.KDModules,
@@ -851,7 +853,7 @@ func buildComponentModel(comp *ComponentDecl, dag DAGReport, opt VerifyOptions) 
 			} else {
 				m.bounds[x.Name] = [2]int64{opt.DefaultMin, opt.DefaultMax}
 			}
-			initV, _ := evalConstInt(x.Init, paramDefaults)
+			initV := initialSignal(x, paramDefaults, m.kdModules)
 			m.initVals = append(m.initVals, initV)
 		case *DerivedDecl:
 			m.derived[x.Name] = x
@@ -865,6 +867,9 @@ func buildComponentModel(comp *ComponentDecl, dag DAGReport, opt VerifyOptions) 
 			m.fns = append(m.fns, x)
 			m.fnByName[x.Name] = x
 		}
+	}
+	if err := m.bindHandlers(); err != nil {
+		return nil, err
 	}
 	for name, b := range opt.Bounds {
 		m.bounds[name] = b
@@ -918,6 +923,13 @@ func (m *kdmStateModel) Step(s kdmState, action string) (kdmState, bool) {
 
 func (m *kdmStateModel) stepCheckEnsures(s kdmState, fn *FnDecl) (kdmState, bool, *ensuresFailure) {
 	preEnv := m.envForState(s)
+	locals := make(map[string]int64)
+	for i, expr := range m.boundArgs[fn] {
+		locals[fn.Params[i].Name] = m.evalInt(expr, preEnv, nil)
+	}
+	for key, val := range locals {
+		preEnv[key] = val
+	}
 	// Evaluate @requires preconditions.
 	for _, sp := range fn.Specs {
 		if sp.Kind == "requires" {
@@ -936,9 +948,8 @@ func (m *kdmStateModel) stepCheckEnsures(s kdmState, fn *FnDecl) (kdmState, bool
 	}
 
 	next := s.clone()
-	locals := make(map[string]int64)
 	m.execStmts(fn.Body, &next, locals)
-	postEnv := m.envForState(next)
+	postEnv := m.envWithLocals(next, locals)
 
 	for _, sp := range fn.Specs {
 		if sp.Kind == "ensures" {
@@ -958,6 +969,30 @@ func (m *kdmStateModel) execStmts(stmts []Stmt, st *kdmState, locals map[string]
 		switch x := raw.(type) {
 		case *LetStmt:
 			env := m.envWithLocals(*st, locals)
+			if val, handled, failed := m.tryValue(x.Init, env, locals); handled {
+				if failed {
+					return true
+				}
+				locals[x.Name] = val
+				continue
+			}
+			if call, ok := x.Init.(*CallExpr); ok {
+				if _, fn, found := lookupKDCall(m.kdModules, call.Callee); found && needsProjection(fn) {
+					args := make([]Value, len(call.Args))
+					for i, a := range call.Args {
+						args[i] = IntVal(m.evalInt(a, env, nil))
+					}
+					if v, ok := evalKDCall(m.kdModules, call.Callee, args); ok && v.Kind == ValFields {
+						for key, f := range v.Fields {
+							locals[x.Name+"."+key] = f.Int
+							if f.Kind == ValBool && f.Bool {
+								locals[x.Name+"."+key] = 1
+							}
+						}
+						continue
+					}
+				}
+			}
 			locals[x.Name] = m.evalInt(x.Init, env, nil)
 		case *GuardStmt:
 			env := m.envWithLocals(*st, locals)
@@ -968,7 +1003,13 @@ func (m *kdmStateModel) execStmts(stmts []Stmt, st *kdmState, locals map[string]
 			}
 		case *AssignStmt:
 			env := m.envWithLocals(*st, locals)
-			rhs := m.evalInt(x.Val, env, nil)
+			rhs, handled, failed := m.tryValue(x.Val, env, locals)
+			if failed {
+				return true
+			}
+			if !handled {
+				rhs = m.evalInt(x.Val, env, nil)
+			}
 			if idx, ok := m.sigIdx[x.Target]; ok {
 				st.vals[idx] = applyAssignOp(st.vals[idx], x.Op, rhs)
 				if m.sigIsBool[idx] {
@@ -1113,6 +1154,8 @@ func (m *kdmStateModel) evalInt(e Expr, env, oldEnv map[string]int64) int64 {
 		return 0
 	case *IdentExpr:
 		return env[x.Name]
+	case *MemberExpr:
+		return env[exprCalleeName(x)]
 	case *ParenExpr:
 		return m.evalInt(x.Inner, env, oldEnv)
 	case *CallExpr:
@@ -1511,4 +1554,86 @@ func buildProofReceipt(srcSHA256 string, p *ComponentProof, opt VerifyOptions) P
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// Every distinct event binding is a transition with its own arguments.
+// Evaluating an unbound parameter as integer zero can hide a counterexample.
+func (m *kdmStateModel) bindHandlers() error {
+	calls := map[string][]*CallExpr{}
+	var visit func([]Node)
+	visit = func(nodes []Node) {
+		for _, node := range nodes {
+			switch x := node.(type) {
+			case *ElemNode:
+				for _, a := range x.Attrs {
+					call, ok := a.ExprVal.(*CallExpr)
+					if !a.IsEvent || !ok {
+						continue
+					}
+					if id, ok := call.Callee.(*IdentExpr); ok {
+						calls[id.Name] = append(calls[id.Name], call)
+					}
+				}
+				visit(x.Children)
+			case *IfNode:
+				for _, b := range x.Branches {
+					visit(b.Body)
+				}
+				visit(x.Else)
+			case *ForNode:
+				visit(x.Body)
+			case *MatchNode:
+				for _, a := range x.Arms {
+					visit(a.Body)
+				}
+			}
+		}
+	}
+	visit(m.comp.Body)
+	for _, fn := range m.fns {
+		if len(fn.Params) == 0 {
+			continue
+		}
+		if len(calls[fn.Name]) == 0 {
+			return fmt.Errorf("handler %s has no typed event binding", fn.Name)
+		}
+		for i, call := range calls[fn.Name] {
+			if len(call.Args) != len(fn.Params) {
+				return fmt.Errorf("incorrect event arity for %s", fn.Name)
+			}
+			action := fn
+			if i > 0 {
+				copyFn := *fn
+				copyFn.Name = fmt.Sprintf("%s#%d", fn.Name, i+1)
+				m.fns = append(m.fns, &copyFn)
+				m.fnByName[copyFn.Name] = &copyFn
+				if m.fairs[fn.Name] {
+					m.fairs[copyFn.Name] = true
+				}
+				action = &copyFn
+			}
+			m.boundArgs[action] = call.Args
+		}
+	}
+	return nil
+}
+
+func (m *kdmStateModel) tryValue(e Expr, env, locals map[string]int64) (value int64, handled, failed bool) {
+	u, ok := e.(*UnaryExpr)
+	if !ok || u.Op != "?" {
+		return 0, false, false
+	}
+	switch operand := u.Operand.(type) {
+	case *IdentExpr:
+		return locals[operand.Name+".val"], true, locals[operand.Name+".err"] != 0
+	case *CallExpr:
+		args := make([]Value, len(operand.Args))
+		for i, a := range operand.Args {
+			args[i] = IntVal(m.evalInt(a, env, nil))
+		}
+		if r, ok := evalKDCall(m.kdModules, operand.Callee, args); ok && r.Kind == ValFields {
+			return r.Fields["val"].Int, true, r.Fields["err"].Int != 0
+		}
+	}
+	return 0, true, true
 }

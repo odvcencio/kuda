@@ -52,6 +52,13 @@ func FormatKDM(src []byte) ([]byte, error) {
 		}
 		b.WriteByte('\n')
 	}
+	for _, decl := range file.KudaDecls {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(decl)
+		b.WriteByte('\n')
+	}
 	for _, act := range file.Actions {
 		if b.Len() > 0 {
 			b.WriteByte('\n')

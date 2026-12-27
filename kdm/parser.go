@@ -18,6 +18,9 @@ func Parse(filename string, src []byte) (*File, []Diagnostic) {
 		src:      string(src),
 	}
 	file := p.parseFile()
+	if len(file.KudaDecls) != 0 && !HasErrors(p.diags) {
+		p.diags = append(p.diags, compileDeclarations(file)...)
+	}
 	return file, p.diags
 }
 
@@ -162,6 +165,10 @@ func (p *parser) parseFile() *File {
 			if sb != nil {
 				f.Styles = append(f.Styles, sb)
 			}
+			continue
+		}
+		if p.peekKeyword("struct") || p.peekKeyword("enum") || p.peekKeyword("func") {
+			f.KudaDecls = append(f.KudaDecls, p.readKudaDecl())
 			continue
 		}
 		island := false
@@ -950,10 +957,11 @@ func (p *parser) parseMarkupChildren(stopTag string) []Node {
 		if stopTag == "" && p.peek() == '}' {
 			break
 		}
+		start := p.pos
 		n := p.parseMarkupNode()
 		if n != nil {
 			nodes = append(nodes, n)
-		} else if !p.eof() {
+		} else if !p.eof() && p.pos == start {
 			p.pos++
 		}
 	}
@@ -1513,6 +1521,11 @@ func (p *parser) parsePostfix() Expr {
 			p.skipHorizWS()
 		}
 		start := int(expr.ExprSpan().StartByte)
+		if p.peek() == '?' && !p.startsWith("??") {
+			p.pos++
+			expr = &UnaryExpr{Op: "?", Operand: expr, Span: p.span(start, p.pos)}
+			continue
+		}
 		if p.peek() == '.' {
 			p.pos++
 			field, ok := p.readIdent()

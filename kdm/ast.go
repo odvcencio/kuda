@@ -9,9 +9,11 @@ import "github.com/odvcencio/kuda/ir"
 
 // File is the parsed AST of a single .kdm source file.
 type File struct {
-	Filename   string
-	Package    string
-	Imports    []ImportDecl
+	Filename string
+	Package  string
+	Imports  []ImportDecl
+	// Kuda declarations retain source for the ordinary language frontend and formatter.
+	KudaDecls  []string
 	Uses       []ir.UsesRow
 	Actions    []*ActionDecl
 	Components []*ComponentDecl
@@ -420,6 +422,7 @@ type MatchArm struct {
 
 // MatchNode represents `@match (expr) { ... }`.
 type MatchNode struct {
+	enum *ir.EnumDef
 	Expr Expr
 	Arms []MatchArm
 	Span ir.Pos
@@ -458,6 +461,9 @@ func FormatExpr(e Expr) string {
 		}
 		return "false"
 	case *UnaryExpr:
+		if x.Op == "?" {
+			return FormatExpr(x.Operand) + "?"
+		}
 		return x.Op + FormatExpr(x.Operand)
 	case *BinaryExpr:
 		return FormatExpr(x.Left) + " " + x.Op + " " + FormatExpr(x.Right)

@@ -21,12 +21,16 @@ type CompileOptions struct {
 
 // KDModule holds a compiled pure-Kuda .kd module imported by a .kdm component.
 type KDModule struct {
-	Alias  string
-	Path   string
-	Source []byte
-	Module *ir.Module
-	Funcs  map[string]*ir.Func
-	PubFns map[string]*ir.Func
+	Alias     string
+	Path      string
+	Source    []byte
+	Module    *ir.Module
+	Funcs     map[string]*ir.Func
+	PubFns    map[string]*ir.Func
+	generics  map[string]bool
+	bound     map[Expr]string
+	instances map[string]string
+	probes    string
 }
 
 func defaultImportAlias(path string, isModule bool) string {
@@ -340,7 +344,7 @@ func (rs *resolveState) loadKDModule(resolvedPath, alias string, stdSrc []byte) 
 			return nil, nil, err
 		}
 	}
-	mod, fdiags, err := frontend.Compile(resolvedPath, src)
+	mod, fdiags, err := frontend.Compile(resolvedPath, src, frontend.WithPtrSize(4))
 	if err != nil {
 		var out []Diagnostic
 		for _, d := range fdiags {
@@ -373,6 +377,18 @@ func (rs *resolveState) loadKDModule(resolvedPath, alias string, stdSrc []byte) 
 		Module: mod,
 		Funcs:  funcs,
 		PubFns: pubFns,
+	}
+	if strings.Contains(string(src), "<") {
+		if ast, _, err := frontend.Parse(resolvedPath, src); err == nil {
+			for _, fn := range ast.Funcs {
+				if len(fn.TypeParams) > 0 {
+					if km.generics == nil {
+						km.generics = map[string]bool{}
+					}
+					km.generics[fn.Name] = true
+				}
+			}
+		}
 	}
 	rs.kdCache[resolvedPath] = km
 	return km, nil, nil
@@ -417,6 +433,16 @@ func lookupKDModuleAlias(kdModules map[string]*KDModule, e Expr) (*KDModule, *ir
 	if len(kdModules) == 0 {
 		return nil, nil, false
 	}
+	if id, ok := e.(*IdentExpr); ok {
+		if km := kdModules[localModuleName(id.Span.File)]; km != nil {
+			if name := km.bound[e]; name != "" {
+				return km, km.Funcs[name], true
+			}
+			if fn := km.Funcs[id.Name]; fn != nil || km.generics[id.Name] {
+				return km, fn, true
+			}
+		}
+	}
 	me, ok := e.(*MemberExpr)
 	if !ok {
 		return nil, nil, false
@@ -428,6 +454,9 @@ func lookupKDModuleAlias(kdModules map[string]*KDModule, e Expr) (*KDModule, *ir
 	km, ok := kdModules[id.Name]
 	if !ok || km == nil {
 		return nil, nil, false
+	}
+	if name := km.bound[e]; name != "" {
+		return km, km.Funcs[name], true
 	}
 	return km, km.Funcs[me.Field], true
 }
@@ -444,8 +473,11 @@ func lookupKDCall(kdModules map[string]*KDModule, e Expr) (*KDModule, *ir.Func, 
 // (ir.MakeEnum / ir.TagOf) not yet modeled in verify.EvalMIRI.
 func evalKDCall(kdModules map[string]*KDModule, callee Expr, args []Value) (Value, bool) {
 	km, fn, ok := lookupKDCall(kdModules, callee)
-	if !ok || fn == nil || !fn.Pub || len(args) != len(fn.Params) {
+	if !ok || fn == nil || !visibleKD(km, fn, callee) || len(args) != len(fn.Params) {
 		return NullVal(), false
+	}
+	if needsProjection(fn) {
+		return evalProjected(km, fn, args)
 	}
 	margs := make([]verify.MiriValue, len(args))
 	for i, a := range args {
@@ -1172,6 +1204,9 @@ func (l *kdImportLinker) ensureFunc(alias, fnName string) (string, *ir.Func, err
 			cp.Channel = ch
 			return &cp, nil
 		case *ir.TryExpr:
+			if x.Operand.Type().Kind == ir.TypeResult && srcFn.Ret.Kind != ir.TypeResult {
+				return nil, fmt.Errorf("%s propagates an error with ? but does not return !T", fnName)
+			}
 			op, err := remapExpr(x.Operand)
 			if err != nil {
 				return nil, err
@@ -1614,9 +1649,16 @@ func irTypeToKDMType(ty ir.Type) string {
 		return "f64"
 	case ir.TypeStr:
 		return "str"
+	case ir.TypeStruct, ir.TypeEnum:
+		return ty.Name
+	case ir.TypeResult:
+		if ty.Elem != nil {
+			return "!" + irTypeToKDMType(*ty.Elem)
+		}
+		return "!"
 	case ir.TypeVoid:
 		return "void"
-	case ir.TypeI8, ir.TypeI16, ir.TypeI32, ir.TypeI64, ir.TypeIsize, ir.TypeEnum:
+	case ir.TypeI8, ir.TypeI16, ir.TypeI32, ir.TypeI64, ir.TypeIsize:
 		return "i64"
 	case ir.TypeU8, ir.TypeU16, ir.TypeU32, ir.TypeU64, ir.TypeUsize:
 		return "u64"
@@ -1674,6 +1716,9 @@ func (c *checkCtx) inferExprType(e Expr) string {
 		}
 		return ""
 	case *UnaryExpr:
+		if x.Op == "?" {
+			return strings.TrimPrefix(c.inferExprType(x.Operand), "!")
+		}
 		if x.Op == "!" {
 			return "bool"
 		}
