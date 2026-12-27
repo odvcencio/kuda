@@ -26,6 +26,13 @@ type Options struct {
 	// AutoSeccompMain installs the synthesized zero-alloc cBPF seccomp filter at the start of `main()`
 	// before executing user code (used by cellrun for defense-in-depth inside Tier-1 cells).
 	AutoSeccompMain bool
+	// UseFibers lowers `par`, `chan<T>`, and `alt` onto the zero-alloc M:N cooperative
+	// fiber scheduler (`EmitFiberRuntimeC23`) instead of `<pthread.h>`, avoiding `-lpthread`.
+	UseFibers bool
+	// MaxFibers overrides the static fiber slab capacity when UseFibers is true (default 1024).
+	MaxFibers int
+	// FiberStackBytes overrides the fixed per-fiber stack size in bytes when UseFibers is true (default 4096).
+	FiberStackBytes int
 	// SourceFile overrides mod.SourceFile for `#line` directives when set.
 	SourceFile string
 }
@@ -125,7 +132,7 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 	needConcurrency := e.hasConcurrency()
 
 	var b strings.Builder
-	emitRuntimePreamble(&b, workMod, needSandbox, needConcurrency, feat)
+	emitRuntimePreamble(&b, workMod, needSandbox, needConcurrency, feat, opts)
 
 	// Emit static read-only data segment if populated.
 	if len(workMod.Data) > 0 {
@@ -2102,7 +2109,12 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 				return err
 			}
 			e.emitChanCleanups(b, e.chanOrderFn, depth)
-			fmt.Fprintf(b, "%sreturn NULL;\n", ind)
+			if e.opts.UseFibers {
+				fmt.Fprintf(b, "%s(*_kd_ctx->_kd_par_done)++;\n", ind)
+				fmt.Fprintf(b, "%sreturn;\n", ind)
+			} else {
+				fmt.Fprintf(b, "%sreturn NULL;\n", ind)
+			}
 			return nil
 		}
 		if s.Val == nil {

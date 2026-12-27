@@ -146,7 +146,11 @@ func (f *formatter) formatDecl(d Decl) {
 		if x.Pub {
 			f.b.WriteString("pub ")
 		}
-		fmt.Fprintf(&f.b, "var %s: %s = %s;\n", x.Name, x.TypeRef.String(), formatExpr(x.Value))
+		if x.Value != nil {
+			fmt.Fprintf(&f.b, "var %s: %s = %s;\n", x.Name, x.TypeRef.String(), formatExpr(x.Value))
+		} else {
+			fmt.Fprintf(&f.b, "var %s: %s;\n", x.Name, x.TypeRef.String())
+		}
 
 	case *TypeAliasDecl:
 		f.formatAttrs(x.Attrs)
@@ -400,7 +404,11 @@ func (f *formatter) formatStmt(st Stmt) {
 		if s.TypeRef != nil {
 			fmt.Fprintf(&f.b, ": %s", s.TypeRef.String())
 		}
-		fmt.Fprintf(&f.b, " = %s;\n", formatExpr(s.Value))
+		if s.Value != nil {
+			fmt.Fprintf(&f.b, " = %s;\n", formatExpr(s.Value))
+		} else {
+			f.b.WriteString(";\n")
+		}
 	case *AssignStmt:
 		fmt.Fprintf(&f.b, "%s %s %s;\n", formatExpr(s.Target), s.Op, formatExpr(s.Value))
 	case *ReturnStmt:
@@ -442,16 +450,25 @@ func (f *formatter) formatStmt(st Stmt) {
 		f.formatBlock(s.Body)
 		f.b.WriteByte('\n')
 	case *ForStmt:
+		if s.IsPar {
+			f.b.WriteString("par ")
+		}
 		if s.IsRange {
 			op := ".."
 			if s.Inclusive {
 				op = "..="
 			}
 			fmt.Fprintf(&f.b, "for %s in %s%s%s ", s.Item, formatExpr(s.Start), op, formatExpr(s.End))
+		} else if s.Index != "" {
+			fmt.Fprintf(&f.b, "for %s, %s in %s ", s.Index, s.Item, formatExpr(s.Iter))
 		} else {
 			fmt.Fprintf(&f.b, "for %s in %s ", s.Item, formatExpr(s.Iter))
 		}
 		f.formatBlock(s.Body)
+		f.b.WriteByte('\n')
+	case *GuardStmt:
+		fmt.Fprintf(&f.b, "guard %s else ", formatExpr(s.Cond))
+		f.formatBlock(s.Else)
 		f.b.WriteByte('\n')
 	case *BreakStmt:
 		f.b.WriteString("break;\n")
@@ -567,6 +584,8 @@ func formatExpr(e Expr) string {
 		return x.Name
 	case *ScopedIdentExpr:
 		return x.Scope + "::" + x.Name
+	case *DotEnumExpr:
+		return "." + x.Variant
 	case *IntLitExpr:
 		return x.Raw
 	case *FloatLitExpr:

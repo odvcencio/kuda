@@ -190,6 +190,7 @@ func cmdBuild(args []string) error {
 	emitAttest := fs.Bool("attest", false, "emit SLSA v1.0 provenance (.slsa.json) and CycloneDX 1.5 SBOM (.cdx.json)")
 	platformStr := fs.String("platform", "", "native cross-compile target(s): os/arch[,os/arch...] or all")
 	ccStr := fs.String("cc", "", "native compiler backend: auto, ftlc, zig, clang, gcc, or portable")
+	runtimeStr := fs.String("runtime", "pthread", "concurrency runtime for c23 target: pthread or fibers")
 	pos, _, err := parseInterspersedMulti(fs, args)
 	if err != nil {
 		return err
@@ -199,6 +200,11 @@ func cmdBuild(args []string) error {
 	if !ok {
 		return fmt.Errorf("unknown --target=%q (expected c23, gopkg, wasm32, or js)", *targetStr)
 	}
+	runtimeMode, err := parseC23RuntimeFlag(*runtimeStr)
+	if err != nil {
+		return err
+	}
+	useFibers := runtimeMode == "fibers"
 	useMultiPlatform := strings.TrimSpace(*platformStr) != "" || strings.TrimSpace(*ccStr) != ""
 	if useMultiPlatform && target != ir.TargetC23 {
 		return fmt.Errorf("--platform/--cc only apply to native c23 builds (got --target=%s)", target)
@@ -295,10 +301,10 @@ func cmdBuild(args []string) error {
 				switch target {
 				case ir.TargetC23:
 					if useMultiPlatform {
-						if err := buildMultiPlatformModule(mod, inFile, nil, memberProj, memberOut, name, *platformStr, *ccStr, *optLevel, *emitAttest, t0); err != nil {
+						if err := buildMultiPlatformModule(mod, inFile, nil, memberProj, memberOut, name, *platformStr, *ccStr, *optLevel, *emitAttest, useFibers, t0); err != nil {
 							return err
 						}
-					} else if err := buildC23Module(mod, inFile, nil, memberProj, memberOut, "", name, *optLevel, *march, *diffOpt, wsRes.CacheHits[name], *emitAttest, t0); err != nil {
+					} else if err := buildC23Module(mod, inFile, nil, memberProj, memberOut, "", name, *optLevel, *march, *diffOpt, wsRes.CacheHits[name], *emitAttest, useFibers, t0); err != nil {
 						return err
 					}
 				case ir.TargetGoPkg:
@@ -338,9 +344,9 @@ func cmdBuild(args []string) error {
 		switch target {
 		case ir.TargetC23:
 			if useMultiPlatform {
-				return buildMultiPlatformModule(mod, inFile, nil, proj, *outPath, stem, *platformStr, *ccStr, *optLevel, *emitAttest, t0)
+				return buildMultiPlatformModule(mod, inFile, nil, proj, *outPath, stem, *platformStr, *ccStr, *optLevel, *emitAttest, useFibers, t0)
 			}
-			err = buildC23Module(mod, inFile, nil, proj, *outPath, *receiptPath, stem, *optLevel, *march, *diffOpt, proj.CacheHit, *emitAttest, t0)
+			err = buildC23Module(mod, inFile, nil, proj, *outPath, *receiptPath, stem, *optLevel, *march, *diffOpt, proj.CacheHit, *emitAttest, useFibers, t0)
 			if err == nil && lastProofOpt != nil {
 				rp := *receiptPath
 				if rp == "" {
@@ -386,9 +392,9 @@ func cmdBuild(args []string) error {
 			fmt.Println(note)
 		}
 		if useMultiPlatform {
-			return buildMultiPlatformModule(mod, inFile, src, nil, *outPath, defaultStem(inFile), *platformStr, *ccStr, *optLevel, *emitAttest, t0)
+			return buildMultiPlatformModule(mod, inFile, src, nil, *outPath, defaultStem(inFile), *platformStr, *ccStr, *optLevel, *emitAttest, useFibers, t0)
 		}
-		err = buildC23Module(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *optLevel, *march, *diffOpt, false, *emitAttest, t0)
+		err = buildC23Module(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *optLevel, *march, *diffOpt, false, *emitAttest, useFibers, t0)
 		if err == nil && lastProofOpt != nil {
 			rp := *receiptPath
 			if rp == "" {
@@ -473,7 +479,20 @@ func writeReceiptFile(path string, r *ir.Receipt) error {
 	return os.WriteFile(path, raw, 0o644)
 }
 
-func buildC23Module(mod *ir.Module, inFile string, src []byte, proj *pkg.Project, outPath, receiptPath, stem, optLevel, march string, diffOpt, cacheHit, emitAttest bool, t0 time.Time) error {
+func parseC23RuntimeFlag(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode == "" {
+		return "pthread", nil
+	}
+	switch mode {
+	case "pthread", "fibers":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid --runtime=%q (expected pthread or fibers)", raw)
+	}
+}
+
+func buildC23Module(mod *ir.Module, inFile string, src []byte, proj *pkg.Project, outPath, receiptPath, stem, optLevel, march string, diffOpt, cacheHit, emitAttest, useFibers bool, t0 time.Time) error {
 	if outPath == "" {
 		outPath = stem
 	}
@@ -484,14 +503,18 @@ func buildC23Module(mod *ir.Module, inFile string, src []byte, proj *pkg.Project
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	res, err := c23.Build(ctx, mod, c23.BuildOptions{
+	emitOpts := c23.DefaultOptions()
+	emitOpts.UseFibers = useFibers
+	bopts := c23.BuildOptions{
 		OutputPath:        outPath,
 		ReceiptPath:       receiptPath,
 		OptLevel:          optLevel,
 		March:             march,
+		EmitOptions:       &emitOpts,
 		VerifyAssertFacts: true,
 		SourceBytes:       src,
-	})
+	}
+	res, err := c23.Build(ctx, mod, bopts)
 	if err != nil {
 		if res != nil && len(res.RenderedDiagnostics) > 0 {
 			return fmt.Errorf("%w\n%s", err, strings.Join(res.RenderedDiagnostics, "\n"))
@@ -504,6 +527,7 @@ func buildC23Module(mod *ir.Module, inFile string, src []byte, proj *pkg.Project
 		dres, derr := c23.DiffOpt(ctx, mod, c23.BuildOptions{
 			OptLevel:    optLevel,
 			March:       march,
+			EmitOptions: &emitOpts,
 			SourceBytes: src,
 		})
 		if derr != nil {
@@ -746,7 +770,7 @@ func toolchainLabel(kind c23.CompilerKind) string {
 	return string(kind)
 }
 
-func buildMultiPlatformModule(mod *ir.Module, inFile string, src []byte, proj *pkg.Project, outPath, stem, platformStr, ccStr, optLevel string, emitAttest bool, t0 time.Time) error {
+func buildMultiPlatformModule(mod *ir.Module, inFile string, src []byte, proj *pkg.Project, outPath, stem, platformStr, ccStr, optLevel string, emitAttest, useFibers bool, t0 time.Time) error {
 	cc := strings.ToLower(strings.TrimSpace(ccStr))
 	if cc == "" {
 		cc = "auto"
@@ -803,6 +827,8 @@ func buildMultiPlatformModule(mod *ir.Module, inFile string, src []byte, proj *p
 
 		if !usePortable {
 			binPath = formatPlatformOutputPath(outPath, stem, c23Plat.OS, c23Plat.Arch, c23Plat.ExeSuffix(), multi)
+			emitOpts := c23.DefaultOptions()
+			emitOpts.UseFibers = useFibers
 			res, berr := c23.BuildNative(ctx, mod, c23.NativeBuildOptions{
 				Platform:   c23Plat,
 				Compiler:   c23.CompilerKind(cc),
@@ -810,6 +836,7 @@ func buildMultiPlatformModule(mod *ir.Module, inFile string, src []byte, proj *p
 				OutputPath: binPath,
 				EmitFacts:  true,
 				Static:     true,
+				EmitOpts:   &emitOpts,
 			})
 			if berr != nil {
 				if cc != "auto" {

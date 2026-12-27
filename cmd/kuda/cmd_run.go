@@ -2,9 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -16,93 +21,268 @@ import (
 	"github.com/odvcencio/kuda/pkg"
 )
 
+const scriptCacheSchema = "kuda-script-cache-v1"
+
 func cmdRun(args []string) (int, error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	optLevel := fs.String("opt", "-O3", "ftlc optimization level")
 	march := fs.String("march", "", "target microarchitecture")
 	diffOpt := fs.Bool("diff-opt", false, "verify -O0 vs -O3 agreement before running")
-	noCache := fs.Bool("no-cache", false, "disable .kuda/cache/ incremental build cache")
+	noCache := fs.Bool("no-cache", false, "disable .kuda/cache/ and native script binary cache")
 	mirOpt := fs.Bool("mir-opt", true, "run pure deterministic Typed MIR optimizer (ir.OptimizeModule) before running (default: true)")
 	noMIROpt := fs.Bool("no-mir-opt", false, "disable default Typed MIR optimizer before running")
 	optDCE := fs.Bool("opt-dce", false, "enable call-graph dead-function elimination with --mir-opt")
 	proofOpt := fs.Bool("proof-opt", false, "run proof-guided optimization before running")
+	runtimeStr := fs.String("runtime", "pthread", "concurrency runtime: pthread or fibers")
 	inFile, progArgs, err := parseInterspersed(fs, args)
 	if err != nil {
 		return 2, err
 	}
-
-	var mod *ir.Module
-	var src []byte
-	if isKudaProject(inFile) {
-		var proj *pkg.Project
-		mod, proj, err = compileProjectTarget(inFile, ir.TargetC23, *noCache)
-		if err != nil {
-			return 1, err
-		}
-		_ = proj
-	} else {
-		src, err = os.ReadFile(inFile)
-		if err != nil {
-			return 1, fmt.Errorf("read %s: %w", inFile, err)
-		}
-		if strings.Contains(string(src), "import std::") {
-			tmpDir, terr := os.MkdirTemp("", "kuda-single-std-*")
-			if terr != nil {
-				return 1, terr
-			}
-			defer os.RemoveAll(tmpDir)
-			srcDir := filepath.Join(tmpDir, "src")
-			if merr := os.MkdirAll(srcDir, 0o755); merr != nil {
-				return 1, merr
-			}
-			pkgName := defaultStem(inFile)
-			manifest := fmt.Sprintf("[package]\nname = %q\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"c23\"]\n", pkgName)
-			mPath := filepath.Join(tmpDir, pkg.DefaultManifestFile)
-			if werr := os.WriteFile(mPath, []byte(manifest), 0o600); werr != nil {
-				return 1, werr
-			}
-			if werr := os.WriteFile(filepath.Join(srcDir, "main.kd"), src, 0o600); werr != nil {
-				return 1, werr
-			}
-			mod, _, err = pkg.CompileProject(mPath, pkg.Options{
-				Target:              ir.TargetC23,
-				PtrSize:             8,
-				DisableCache:        true,
-				EnforceCapabilities: true,
-			})
-			if err != nil {
-				return 1, err
-			}
-		} else {
-			compiled, rawDiags, cerr := frontend.CompileForTarget(inFile, src, ir.TargetC23)
-			if cerr != nil {
-				if len(rawDiags) > 0 {
-					return 1, fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, rawDiags))
-				}
-				return 1, cerr
-			}
-			mod = compiled
-		}
+	runtimeMode, err := parseC23RuntimeFlag(*runtimeStr)
+	if err != nil {
+		return 2, err
 	}
 
-	if _, perr := prepareModuleForEmit(mod, emitPrepOptions{
+	prep := emitPrepOptions{
 		MIROpt:   *mirOpt && !*noMIROpt,
 		OptDCE:   *optDCE,
 		ProofOpt: *proofOpt,
-	}); perr != nil {
-		return 1, perr
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	bopts := c23.BuildOptions{
-		OptLevel:          *optLevel,
-		March:             *march,
-		VerifyAssertFacts: true,
-		SourceBytes:       src,
+	if isKudaProject(inFile) {
+		mod, _, cerr := compileProjectTarget(inFile, ir.TargetC23, *noCache)
+		if cerr != nil {
+			return 1, cerr
+		}
+		if _, perr := prepareModuleForEmit(mod, prep); perr != nil {
+			return 1, perr
+		}
+		extra := mod.SigDigest + "|" + mod.BodyDigest
+		return buildCacheAndExecModule(ctx, mod, nil, *optLevel, *march, runtimeMode, prep, extra, *noCache, *diffOpt, progArgs)
 	}
-	if *diffOpt {
+
+	var rawSrc []byte
+	displayName := inFile
+	if inFile == "-" {
+		rawSrc, err = io.ReadAll(os.Stdin)
+		if err != nil {
+			return 1, fmt.Errorf("read stdin: %w", err)
+		}
+		displayName = "<stdin>"
+	} else {
+		rawSrc, err = os.ReadFile(inFile)
+		if err != nil {
+			return 1, fmt.Errorf("read %s: %w", inFile, err)
+		}
+	}
+	return runScriptSourceWithRuntime(ctx, displayName, rawSrc, *optLevel, *march, runtimeMode, prep, *noCache, *diffOpt, progArgs)
+}
+
+// normalizeScriptSource strips a leading `#!...` shebang line (preserving line
+// numbers 1-for-1) and inserts `pkg main` if the script omits a package header.
+func normalizeScriptSource(src []byte) []byte {
+	text := string(src)
+	hadShebang := false
+	shebangRest := ""
+	if strings.HasPrefix(text, "#!") {
+		hadShebang = true
+		if nl := strings.IndexByte(text, '\n'); nl >= 0 {
+			shebangRest = text[nl+1:]
+		} else {
+			shebangRest = ""
+		}
+		text = "//\n" + shebangRest
+	}
+	if hasPackageDecl(text) {
+		return []byte(text)
+	}
+	if hadShebang {
+		// Replace the blanked shebang line with `pkg main` so line numbers match 1-for-1.
+		return []byte("pkg main\n" + shebangRest)
+	}
+	return []byte("pkg main\n" + text)
+}
+
+func hasPackageDecl(src string) bool {
+	inBlock := false
+	i := 0
+	for i < len(src) {
+		// Skip whitespace.
+		for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') {
+			i++
+		}
+		if i >= len(src) {
+			return false
+		}
+		if inBlock {
+			if src[i] == '*' && i+1 < len(src) && src[i+1] == '/' {
+				inBlock = false
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if src[i] == '/' && i+1 < len(src) && src[i+1] == '/' {
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if src[i] == '/' && i+1 < len(src) && src[i+1] == '*' {
+			inBlock = true
+			i += 2
+			continue
+		}
+		// Check first non-comment token for `pkg` or `package`.
+		end := i
+		for end < len(src) && ((src[end] >= 'a' && src[end] <= 'z') || (src[end] >= 'A' && src[end] <= 'Z') || (src[end] >= '0' && src[end] <= '9') || src[end] == '_') {
+			end++
+		}
+		tok := src[i:end]
+		return tok == "pkg" || tok == "package"
+	}
+	return false
+}
+
+func scriptCacheDir() (string, error) {
+	if custom := strings.TrimSpace(os.Getenv("KUDA_SCRIPT_CACHE")); custom != "" {
+		if err := os.MkdirAll(custom, 0o700); err != nil {
+			return "", fmt.Errorf("create KUDA_SCRIPT_CACHE %s: %w", custom, err)
+		}
+		return custom, nil
+	}
+	root, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve user cache dir: %w", err)
+	}
+	dir := filepath.Join(root, "kuda", "scripts")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create script cache %s: %w", dir, err)
+	}
+	return dir, nil
+}
+
+func scriptCacheKey(canonical []byte, optLevel, march, runtimeMode string, prep emitPrepOptions, extra string) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%t\x00%t\x00%t\x00%s\x00",
+		scriptCacheSchema, kudaVersion, pkg.CompilerVersion,
+		optLevel, march, runtimeMode, prep.MIROpt, prep.OptDCE, prep.ProofOpt, extra)
+	h.Write(canonical)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func runScriptSource(ctx context.Context, displayName string, rawSrc []byte, optLevel, march string, prep emitPrepOptions, noCache, diffOpt bool, progArgs []string) (int, error) {
+	return runScriptSourceWithRuntime(ctx, displayName, rawSrc, optLevel, march, "pthread", prep, noCache, diffOpt, progArgs)
+}
+
+func runScriptSourceWithRuntime(ctx context.Context, displayName string, rawSrc []byte, optLevel, march, runtimeMode string, prep emitPrepOptions, noCache, diffOpt bool, progArgs []string) (int, error) {
+	canonical := normalizeScriptSource(rawSrc)
+
+	useCache := !noCache && !diffOpt
+	var cachePath string
+	if useCache {
+		if cacheDir, err := scriptCacheDir(); err == nil {
+			cachePath = filepath.Join(cacheDir, scriptCacheKey(canonical, optLevel, march, runtimeMode, prep, ""))
+			if st, serr := os.Stat(cachePath); serr == nil && !st.IsDir() {
+				return execCachedScriptBinary(ctx, cachePath, progArgs)
+			}
+		}
+	}
+
+	var mod *ir.Module
+	var err error
+	if strings.Contains(string(canonical), "import std::") {
+		tmpDir, terr := os.MkdirTemp("", "kuda-single-std-*")
+		if terr != nil {
+			return 1, terr
+		}
+		defer os.RemoveAll(tmpDir)
+		srcDir := filepath.Join(tmpDir, "src")
+		if merr := os.MkdirAll(srcDir, 0o755); merr != nil {
+			return 1, merr
+		}
+		pkgName := defaultStem(displayName)
+		if displayName == "<stdin>" || pkgName == "" {
+			pkgName = "main"
+		}
+		manifest := fmt.Sprintf("[package]\nname = %q\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"c23\"]\n", pkgName)
+		mPath := filepath.Join(tmpDir, pkg.DefaultManifestFile)
+		if werr := os.WriteFile(mPath, []byte(manifest), 0o600); werr != nil {
+			return 1, werr
+		}
+		if werr := os.WriteFile(filepath.Join(srcDir, "main.kd"), canonical, 0o600); werr != nil {
+			return 1, werr
+		}
+		mod, _, err = pkg.CompileProject(mPath, pkg.Options{
+			Target:              ir.TargetC23,
+			PtrSize:             8,
+			DisableCache:        true,
+			EnforceCapabilities: true,
+		})
+		if err != nil {
+			return 1, err
+		}
+	} else {
+		compiled, rawDiags, cerr := frontend.CompileForTarget(displayName, canonical, ir.TargetC23)
+		if cerr != nil {
+			if len(rawDiags) > 0 {
+				return 1, fmt.Errorf("compile %s:\n%s", displayName, frontend.RenderDiagnostics(canonical, rawDiags))
+			}
+			return 1, cerr
+		}
+		mod = compiled
+	}
+
+	if _, perr := prepareModuleForEmit(mod, prep); perr != nil {
+		return 1, perr
+	}
+	return buildCacheAndExecModule(ctx, mod, canonical, optLevel, march, runtimeMode, prep, "", noCache, diffOpt, progArgs)
+}
+
+func buildCacheAndExecModule(ctx context.Context, mod *ir.Module, canonical []byte, optLevel, march, runtimeMode string, prep emitPrepOptions, extra string, noCache, diffOpt bool, progArgs []string) (int, error) {
+	useCache := !noCache && !diffOpt
+	var cacheDir, cachePath string
+	if useCache {
+		if dir, err := scriptCacheDir(); err == nil {
+			cacheDir = dir
+			keySrc := canonical
+			if len(keySrc) == 0 {
+				keySrc = []byte(mod.Package + "\x00" + mod.SigDigest + "\x00" + mod.BodyDigest)
+			}
+			cachePath = filepath.Join(cacheDir, scriptCacheKey(keySrc, optLevel, march, runtimeMode, prep, extra))
+			if st, serr := os.Stat(cachePath); serr == nil && !st.IsDir() {
+				return execCachedScriptBinary(ctx, cachePath, progArgs)
+			}
+		}
+	}
+
+	buildBase := cacheDir
+	if buildBase == "" {
+		buildBase = ""
+	}
+	tmpBuildDir, err := os.MkdirTemp(buildBase, ".kuda-build-*")
+	if err != nil {
+		return 1, fmt.Errorf("create temp script build dir: %w", err)
+	}
+	defer os.RemoveAll(tmpBuildDir)
+
+	tmpBin := filepath.Join(tmpBuildDir, "script.elf")
+	emitOpts := c23.DefaultOptions()
+	emitOpts.UseFibers = runtimeMode == "fibers"
+	bopts := c23.BuildOptions{
+		OutputPath:        tmpBin,
+		ReceiptPath:       filepath.Join(tmpBuildDir, "script.kdreceipt.json"),
+		OptLevel:          optLevel,
+		March:             march,
+		EmitOptions:       &emitOpts,
+		VerifyAssertFacts: true,
+		SourceBytes:       canonical,
+	}
+	if diffOpt {
 		dres, derr := c23.DiffOpt(ctx, mod, bopts, progArgs...)
 		if derr != nil {
 			return 1, fmt.Errorf("diff-opt: %w", derr)
@@ -112,17 +292,36 @@ func cmdRun(args []string) (int, error) {
 		}
 	}
 
-	res, err := c23.Run(ctx, mod, bopts, progArgs...)
-	if err != nil {
-		return 1, err
+	if _, berr := c23.Build(ctx, mod, bopts); berr != nil {
+		return 1, berr
 	}
-	if res.Stdout != "" {
-		os.Stdout.WriteString(res.Stdout)
+	if cerr := os.Chmod(tmpBin, 0o700); cerr != nil {
+		return 1, cerr
 	}
-	if res.Stderr != "" {
-		os.Stderr.WriteString(res.Stderr)
+
+	execPath := tmpBin
+	if cachePath != "" {
+		if rerr := os.Rename(tmpBin, cachePath); rerr == nil {
+			execPath = cachePath
+		}
 	}
-	return res.ExitCode, nil
+	return execCachedScriptBinary(ctx, execPath, progArgs)
+}
+
+func execCachedScriptBinary(ctx context.Context, binPath string, progArgs []string) (int, error) {
+	cmd := exec.CommandContext(ctx, binPath, progArgs...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	err := cmd.Run()
+	if err == nil {
+		return 0, nil
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode(), nil
+	}
+	return 1, err
 }
 
 func cmdCellRun(args []string) (int, error) {

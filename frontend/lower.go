@@ -320,11 +320,22 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 			id := fc.allocLocal(s.Name, ty, s.Mutable || s.IsVar)
 			return l.lowerMatchStmt(fc, me, id)
 		}
-		val := l.lowerExpr(fc, s.Value)
-		ty := val.Type()
-		if s.TypeRef != nil {
-			if resolved := l.resolveTypeRef(s.TypeRef); resolved.Kind != ir.TypeInvalid {
-				ty = resolved
+		var val ir.Expr
+		var ty ir.Type
+		if s.Value == nil {
+			if s.TypeRef != nil {
+				ty = l.resolveTypeRef(s.TypeRef)
+			} else {
+				ty = ir.TyInvalid
+			}
+			val = &ir.ConstNull{Ty: ty}
+		} else {
+			val = l.lowerExpr(fc, s.Value)
+			ty = val.Type()
+			if s.TypeRef != nil {
+				if resolved := l.resolveTypeRef(s.TypeRef); resolved.Kind != ir.TypeInvalid {
+					ty = resolved
+				}
 			}
 		}
 		id := fc.allocLocal(s.Name, ty, s.Mutable || s.IsVar)
@@ -338,6 +349,107 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 						return l.lowerMatchStmt(fc, me, id)
 					}
 				}
+			}
+		}
+		if s.Op != "=" {
+			op := strings.TrimSuffix(s.Op, "=")
+			// Single-evaluation compound assign for indexed and field targets (`arr[f()] += 1`, `s.n += 1`).
+			if ix, ok := s.Target.(*IndexExpr); ok {
+				base := l.lowerExpr(fc, ix.Target)
+				idx := widenUnsignedIndex(l.lowerExpr(fc, ix.Index))
+				var pre []ir.Stmt
+				idxRef := idx
+				if _, isConst := idx.(*ir.ConstInt); !isConst {
+					if _, isLG := idx.(*ir.LocalGet); !isLG {
+						idxID := fc.allocLocal("__ca_idx", ir.TyUsize, false)
+						pre = append(pre, &ir.LocalSet{Pos: s.Pos, LocalID: idxID, Val: idx})
+						idxRef = &ir.LocalGet{LocalID: idxID, Ty: ir.TyUsize}
+					}
+				}
+				baseRef := base
+				if _, isLG := base.(*ir.LocalGet); !isLG {
+					if _, isGG := base.(*ir.GlobalGet); !isGG && base.Type().Kind == ir.TypeSlice {
+						bID := fc.allocLocal("__ca_base", base.Type(), true)
+						pre = append(pre, &ir.LocalSet{Pos: s.Pos, LocalID: bID, Val: base})
+						baseRef = &ir.LocalGet{LocalID: bID, Ty: base.Type()}
+					}
+				}
+				elemTy := l.cf.ExprTypes[ix]
+				if elemTy.Kind == ir.TypeInvalid && base.Type().Elem != nil {
+					elemTy = *base.Type().Elem
+				}
+				rhs := l.lowerExpr(fc, s.Value)
+				lhs := &ir.IndexGet{Base: baseRef, Index: idxRef, Ty: elemTy}
+				if base.Type().Kind == ir.TypeAny {
+					lhsAny := &ir.HostGetIndex{Obj: baseRef, Index: idxRef, Ty: elemTy}
+					if idExpr, ok := ix.Target.(*IdentExpr); ok {
+						if lid, ok := fc.lookup(idExpr.Name); ok {
+							return append(pre, &ir.HostSetIndex{Pos: s.Pos, ObjLocalID: lid, Index: idxRef, Val: &ir.Binary{Op: op, Left: lhsAny, Right: rhs, Ty: elemTy}})
+						}
+					}
+				}
+				return append(pre, &ir.IndexSet{Pos: s.Pos, Base: baseRef, Index: idxRef, Val: &ir.Binary{Op: op, Left: lhs, Right: rhs, Ty: elemTy}})
+			}
+			if fe, ok := s.Target.(*FieldExpr); ok {
+				var pre []ir.Stmt
+				var baseRef ir.Expr
+				if ix, ok := fe.Target.(*IndexExpr); ok {
+					arrBase := l.lowerExpr(fc, ix.Target)
+					idx := widenUnsignedIndex(l.lowerExpr(fc, ix.Index))
+					idxRef := idx
+					if _, isConst := idx.(*ir.ConstInt); !isConst {
+						if _, isLG := idx.(*ir.LocalGet); !isLG {
+							idxID := fc.allocLocal("__ca_idx", ir.TyUsize, false)
+							pre = append(pre, &ir.LocalSet{Pos: s.Pos, LocalID: idxID, Val: idx})
+							idxRef = &ir.LocalGet{LocalID: idxID, Ty: ir.TyUsize}
+						}
+					}
+					arrRef := arrBase
+					if _, isLG := arrBase.(*ir.LocalGet); !isLG {
+						if _, isGG := arrBase.(*ir.GlobalGet); !isGG && arrBase.Type().Kind == ir.TypeSlice {
+							bID := fc.allocLocal("__ca_base", arrBase.Type(), true)
+							pre = append(pre, &ir.LocalSet{Pos: s.Pos, LocalID: bID, Val: arrBase})
+							arrRef = &ir.LocalGet{LocalID: bID, Ty: arrBase.Type()}
+						}
+					}
+					elemTy := l.cf.ExprTypes[ix]
+					if elemTy.Kind == ir.TypeInvalid && arrBase.Type().Elem != nil {
+						elemTy = *arrBase.Type().Elem
+					}
+					baseRef = &ir.IndexGet{Base: arrRef, Index: idxRef, Ty: elemTy}
+				} else {
+					rawBase := l.lowerExpr(fc, fe.Target)
+					baseRef = rawBase
+					if _, isLG := rawBase.(*ir.LocalGet); !isLG {
+						if _, isGG := rawBase.(*ir.GlobalGet); !isGG && (rawBase.Type().Kind == ir.TypePtr || rawBase.Type().Kind == ir.TypeRef) {
+							bID := fc.allocLocal("__ca_base", rawBase.Type(), true)
+							pre = append(pre, &ir.LocalSet{Pos: s.Pos, LocalID: bID, Val: rawBase})
+							baseRef = &ir.LocalGet{LocalID: bID, Ty: rawBase.Type()}
+						}
+					}
+				}
+				fieldTy := l.cf.ExprTypes[fe]
+				if fieldTy.Kind == ir.TypeInvalid {
+					bt := baseRef.Type()
+					if (bt.Kind == ir.TypeRef || bt.Kind == ir.TypePtr) && bt.Elem != nil {
+						bt = *bt.Elem
+					}
+					if sd, ok := l.cf.Structs[bt.Name]; ok {
+						if fl, ok := sd.ByName[fe.Field]; ok {
+							fieldTy = fl.Type
+						}
+					}
+				}
+				rhs := l.lowerExpr(fc, s.Value)
+				lhs := &ir.FieldGet{Base: baseRef, Field: fe.Field, Ty: fieldTy}
+				if baseRef.Type().Kind == ir.TypeAny {
+					if idExpr, ok := fe.Target.(*IdentExpr); ok {
+						if lid, ok := fc.lookup(idExpr.Name); ok {
+							return append(pre, &ir.HostSetProp{Pos: s.Pos, ObjLocalID: lid, Prop: fe.Field, Val: &ir.Binary{Op: op, Left: &ir.HostGetProp{Obj: baseRef, Prop: fe.Field, Ty: fieldTy}, Right: rhs, Ty: fieldTy}})
+						}
+					}
+				}
+				return append(pre, &ir.FieldSet{Pos: s.Pos, Base: baseRef, Field: fe.Field, Val: &ir.Binary{Op: op, Left: lhs, Right: rhs, Ty: fieldTy}})
 			}
 		}
 		rhs := l.lowerExpr(fc, s.Value)
@@ -384,7 +496,7 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 			return []ir.Stmt{&ir.FieldSet{Pos: s.Pos, Base: base, Field: tgt.Field, Val: rhs}}
 		case *IndexExpr:
 			base := l.lowerExpr(fc, tgt.Target)
-			idx := l.lowerExpr(fc, tgt.Index)
+			idx := widenUnsignedIndex(l.lowerExpr(fc, tgt.Index))
 			if base.Type().Kind == ir.TypeAny {
 				if idExpr, ok := tgt.Target.(*IdentExpr); ok {
 					if lid, ok := fc.lookup(idExpr.Name); ok {
@@ -491,23 +603,91 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 	case *ForStmt:
 		fc.pushScope()
 		defer fc.popScope()
-		itemID := fc.allocLocal(s.Item, ir.TyUsize, false)
-		var startExpr, endExpr ir.Expr
 		if s.IsRange {
-			startExpr = l.lowerExpr(fc, s.Start)
-			endExpr = l.lowerExpr(fc, s.End)
-		} else {
-			startExpr = &ir.ConstInt{Ty: ir.TyUsize, Val: 0}
-			endExpr = &ir.SliceLen{Slice: l.lowerExpr(fc, s.Iter)}
+			startExpr := l.lowerExpr(fc, s.Start)
+			endExpr := l.lowerExpr(fc, s.End)
+			itemTy := ir.TyUsize
+			if st := startExpr.Type(); st.IsInteger() {
+				itemTy = st
+			} else if et := endExpr.Type(); et.IsInteger() {
+				itemTy = et
+			}
+			itemID := fc.allocLocal(s.Item, itemTy, false)
+			body := l.lowerBlock(fc, s.Body, false)
+			return []ir.Stmt{&ir.ForRange{
+				Pos:       s.Pos,
+				ItemID:    itemID,
+				Start:     startExpr,
+				End:       endExpr,
+				Inclusive: s.Inclusive,
+				Parallel:  s.IsPar,
+				Body:      body,
+			}}
 		}
-		body := l.lowerBlock(fc, s.Body, false)
-		return []ir.Stmt{&ir.ForRange{
+		// Element / indexed loop over []T, [N]T, or str (binds item: T = iter[idx]).
+		iterExpr := l.lowerExpr(fc, s.Iter)
+		iterTy := iterExpr.Type()
+		var pre []ir.Stmt
+		iterRef := iterExpr
+		if iterTy.Kind == ir.TypeArray {
+			// Avoid copying large arrays onto the stack when iterating an existing lvalue.
+			switch s.Iter.(type) {
+			case *IdentExpr, *FieldExpr:
+			default:
+				tmpID := fc.allocLocal("__for_iter", iterTy, false)
+				pre = append(pre, &ir.LocalSet{Pos: s.Pos, LocalID: tmpID, Val: iterExpr})
+				iterRef = &ir.LocalGet{LocalID: tmpID, Ty: iterTy}
+			}
+		} else {
+			tmpID := fc.allocLocal("__for_iter", iterTy, false)
+			pre = append(pre, &ir.LocalSet{Pos: s.Pos, LocalID: tmpID, Val: iterExpr})
+			iterRef = &ir.LocalGet{LocalID: tmpID, Ty: iterTy}
+		}
+		idxName := s.Index
+		if idxName == "" {
+			idxName = "__for_idx"
+		}
+		idxID := fc.allocLocal(idxName, ir.TyUsize, false)
+		elemTy := ir.TyAny
+		if iterTy.Kind == ir.TypeStr {
+			elemTy = ir.TyU8
+		} else if (iterTy.Kind == ir.TypeSlice || iterTy.Kind == ir.TypeArray) && iterTy.Elem != nil {
+			elemTy = *iterTy.Elem
+		}
+		itemID := fc.allocLocal(s.Item, elemTy, false)
+		body := []ir.Stmt{
+			&ir.LocalSet{
+				Pos:     s.Pos,
+				LocalID: itemID,
+				Val: &ir.IndexGet{
+					Base:  iterRef,
+					Index: &ir.LocalGet{LocalID: idxID, Ty: ir.TyUsize},
+					Ty:    elemTy,
+				},
+			},
+		}
+		body = append(body, l.lowerBlock(fc, s.Body, false)...)
+		var endExpr ir.Expr
+		if iterTy.Kind == ir.TypeArray {
+			endExpr = &ir.ConstInt{Ty: ir.TyUsize, Val: uint64(iterTy.ArrayLen)}
+		} else {
+			endExpr = &ir.SliceLen{Slice: iterRef}
+		}
+		return append(pre, &ir.ForRange{
 			Pos:       s.Pos,
-			ItemID:    itemID,
-			Start:     startExpr,
+			ItemID:    idxID,
+			Start:     &ir.ConstInt{Ty: ir.TyUsize, Val: 0},
 			End:       endExpr,
-			Inclusive: s.Inclusive,
+			Inclusive: false,
+			Parallel:  s.IsPar,
 			Body:      body,
+		})
+
+	case *GuardStmt:
+		return []ir.Stmt{&ir.If{
+			Pos:  s.Pos,
+			Cond: &ir.Unary{Op: "!", Operand: l.lowerExpr(fc, s.Cond), Ty: ir.TyBool},
+			Then: l.lowerBlock(fc, s.Else, false),
 		}}
 
 	case *AltStmt:
@@ -839,6 +1019,15 @@ func (l *lowerer) patternTags(pat MatchPattern, enumOverride string) ([]int64, b
 	return nil, true
 }
 
+func widenUnsignedIndex(idx ir.Expr) ir.Expr {
+	switch idx.Type().Kind {
+	case ir.TypeU8, ir.TypeU16, ir.TypeU32:
+		return &ir.Cast{Src: idx, DstTy: ir.TyUsize}
+	default:
+		return idx
+	}
+}
+
 func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 	if e == nil {
 		return &ir.ConstInt{Ty: ir.TyVoid, Val: 0}
@@ -899,13 +1088,124 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 			}
 		}
 		return &ir.ConstInt{Ty: ty, Val: 0}
+	case *DotEnumExpr:
+		enumName := l.cf.DotEnumTypes[ex]
+		if ed, ok := l.cf.Enums[enumName]; ok {
+			if v, vok := ed.ByName[ex.Variant]; vok {
+				return &ir.MakeEnum{
+					EnumName: ed.Name,
+					Variant:  v.Name,
+					Tag:      v.Discriminant,
+					Ty:       ir.EnumType(ed.Name, ed.Repr),
+				}
+			}
+		}
+		return &ir.ConstInt{Ty: ty, Val: 0}
 	case *ParenExpr:
 		return l.lowerExpr(fc, ex.Inner)
 	case *UnaryExpr:
+		if ex.Op == "-" {
+			if il, ok := ex.Operand.(*IntLitExpr); ok && il.Suffix == "" && ty.IsInteger() && !ty.IsUnit() && ty.Kind != ir.TypeEnum {
+				var v uint64
+				if il.Val == uint64(1)<<63 {
+					v = il.Val
+				} else {
+					v = uint64(-int64(il.Val))
+				}
+				return &ir.ConstInt{Ty: ty, Val: v}
+			}
+		}
 		return &ir.Unary{Op: ex.Op, Operand: l.lowerExpr(fc, ex.Operand), Ty: ty}
 	case *BinaryExpr:
+		if ex.Op == "??" {
+			left := l.lowerExpr(fc, ex.Left)
+			lTy := left.Type()
+			resTy := ty
+			if (lTy.Kind == ir.TypeOptional || lTy.Kind == ir.TypeResult) && lTy.Elem != nil {
+				resTy = *lTy.Elem
+			}
+			tmpL := fc.allocLocal("__co_l", lTy, false)
+			tmpR := fc.allocLocal("__co_r", resTy, true)
+			fc.preStmts = append(fc.preStmts, &ir.LocalSet{Pos: ex.Pos, LocalID: tmpL, Val: left})
+			var cond ir.Expr
+			var okVal ir.Expr
+			lRef := &ir.LocalGet{LocalID: tmpL, Ty: lTy}
+			if lTy.Kind == ir.TypeOptional {
+				if lTy.Elem != nil && (lTy.Elem.Kind == ir.TypeFid || lTy.Elem.Kind == ir.TypeIdx) {
+					cond = &ir.Binary{Op: "!=", Left: lRef, Right: &ir.ConstInt{Ty: *lTy.Elem, Val: 0xFFFFFFFF}, Ty: ir.TyBool}
+					okVal = &ir.LocalGet{LocalID: tmpL, Ty: resTy}
+				} else {
+					cond = &ir.FieldGet{Base: lRef, Field: "has_val", Ty: ir.TyBool}
+					okVal = &ir.FieldGet{Base: lRef, Field: "val", Ty: resTy}
+				}
+			} else {
+				cond = &ir.Binary{Op: "==", Left: &ir.FieldGet{Base: lRef, Field: "err", Ty: ir.TyI32}, Right: &ir.ConstInt{Ty: ir.TyI32, Val: 0}, Ty: ir.TyBool}
+				okVal = &ir.FieldGet{Base: lRef, Field: "val", Ty: resTy}
+			}
+			savedPre := fc.preStmts
+			fc.preStmts = nil
+			right := l.lowerExpr(fc, ex.Right)
+			elseStmts := append(fc.preStmts, &ir.LocalSet{Pos: ex.Pos, LocalID: tmpR, Val: right})
+			fc.preStmts = savedPre
+			fc.preStmts = append(fc.preStmts, &ir.If{
+				Pos:  ex.Pos,
+				Cond: cond,
+				Then: []ir.Stmt{&ir.LocalSet{Pos: ex.Pos, LocalID: tmpR, Val: okVal}},
+				Else: elseStmts,
+			})
+			return &ir.LocalGet{LocalID: tmpR, Ty: resTy}
+		}
 		left := l.lowerExpr(fc, ex.Left)
 		right := l.lowerExpr(fc, ex.Right)
+		// Pure-MIR content equality for []u8 == []u8 / []u8 != []u8 across all backends.
+		if (ex.Op == "==" || ex.Op == "!=") &&
+			left.Type().Kind == ir.TypeSlice && left.Type().Elem != nil && left.Type().Elem.Kind == ir.TypeU8 &&
+			right.Type().Kind == ir.TypeSlice && right.Type().Elem != nil && right.Type().Elem.Kind == ir.TypeU8 {
+			aID := fc.allocLocal("__beq_a", left.Type(), false)
+			bID := fc.allocLocal("__beq_b", right.Type(), false)
+			eqID := fc.allocLocal("__beq_res", ir.TyBool, true)
+			iID := fc.allocLocal("__beq_i", ir.TyUsize, false)
+			aRef := &ir.LocalGet{LocalID: aID, Ty: left.Type()}
+			bRef := &ir.LocalGet{LocalID: bID, Ty: right.Type()}
+			fc.preStmts = append(fc.preStmts,
+				&ir.LocalSet{Pos: ex.Pos, LocalID: aID, Val: left},
+				&ir.LocalSet{Pos: ex.Pos, LocalID: bID, Val: right},
+				&ir.LocalSet{Pos: ex.Pos, LocalID: eqID, Val: &ir.ConstBool{Val: false}},
+				&ir.If{
+					Pos:  ex.Pos,
+					Cond: &ir.Binary{Op: "==", Left: &ir.SliceLen{Slice: aRef}, Right: &ir.SliceLen{Slice: bRef}, Ty: ir.TyBool},
+					Then: []ir.Stmt{
+						&ir.LocalSet{Pos: ex.Pos, LocalID: eqID, Val: &ir.ConstBool{Val: true}},
+						&ir.ForRange{
+							Pos:    ex.Pos,
+							ItemID: iID,
+							Start:  &ir.ConstInt{Ty: ir.TyUsize, Val: 0},
+							End:    &ir.SliceLen{Slice: aRef},
+							Body: []ir.Stmt{
+								&ir.If{
+									Pos: ex.Pos,
+									Cond: &ir.Binary{
+										Op:    "!=",
+										Left:  &ir.IndexGet{Base: aRef, Index: &ir.LocalGet{LocalID: iID, Ty: ir.TyUsize}, Ty: ir.TyU8},
+										Right: &ir.IndexGet{Base: bRef, Index: &ir.LocalGet{LocalID: iID, Ty: ir.TyUsize}, Ty: ir.TyU8},
+										Ty:    ir.TyBool,
+									},
+									Then: []ir.Stmt{
+										&ir.LocalSet{Pos: ex.Pos, LocalID: eqID, Val: &ir.ConstBool{Val: false}},
+										&ir.Break{Pos: ex.Pos},
+									},
+								},
+							},
+						},
+					},
+				},
+			)
+			res := ir.Expr(&ir.LocalGet{LocalID: eqID, Ty: ir.TyBool})
+			if ex.Op == "!=" {
+				res = &ir.Unary{Op: "!", Operand: res, Ty: ir.TyBool}
+			}
+			return res
+		}
 		if (left.Type().Kind == ir.TypeVec4f && right.Type().Kind == ir.TypeVec4f) ||
 			(left.Type().Kind == ir.TypeVec4i && right.Type().Kind == ir.TypeVec4i) {
 			switch ex.Op {
@@ -976,7 +1276,7 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 		return &ir.FieldGet{Base: base, Field: ex.Field, Offset: off, Ty: ty}
 	case *IndexExpr:
 		base := l.lowerExpr(fc, ex.Target)
-		idx := l.lowerExpr(fc, ex.Index)
+		idx := widenUnsignedIndex(l.lowerExpr(fc, ex.Index))
 		if base.Type().Kind == ir.TypeAny {
 			return &ir.HostGetIndex{Obj: base, Index: idx, Ty: ty}
 		}

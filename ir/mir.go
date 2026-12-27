@@ -434,6 +434,7 @@ type ForRange struct {
 	Start     Expr
 	End       Expr
 	Inclusive bool
+	Parallel  bool
 	Body      []Stmt
 }
 

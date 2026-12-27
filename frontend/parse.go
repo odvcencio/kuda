@@ -916,9 +916,10 @@ func (p *parser) parseStmt(n *gts.Node) Stmt {
 		}
 	case "for_stmt":
 		fs := &ForStmt{
-			Pos:  p.pos(n),
-			Item: p.w.Text(p.w.Field(n, "item")),
-			Body: p.parseBlock(p.w.Field(n, "body")),
+			Pos:   p.pos(n),
+			Index: p.w.Text(p.w.Field(n, "index")),
+			Item:  p.w.Text(p.w.Field(n, "item")),
+			Body:  p.parseBlock(p.w.Field(n, "body")),
 		}
 		if rop := p.w.Field(n, "range_op"); rop != nil {
 			fs.IsRange = true
@@ -929,6 +930,20 @@ func (p *parser) parseStmt(n *gts.Node) Stmt {
 			fs.Iter = p.parseExpr(p.w.Field(n, "iter"))
 		}
 		return fs
+	case "par_for_stmt":
+		if lp := p.parseStmt(p.w.Field(n, "loop")); lp != nil {
+			if fs, ok := lp.(*ForStmt); ok {
+				fs.IsPar = true
+				return fs
+			}
+		}
+		return nil
+	case "guard_stmt":
+		return &GuardStmt{
+			Pos:  p.pos(n),
+			Cond: p.parseExpr(p.w.Field(n, "condition")),
+			Else: p.parseBlock(p.w.Field(n, "alternative")),
+		}
 	case "break_stmt":
 		return &BreakStmt{Pos: p.pos(n)}
 	case "continue_stmt":
@@ -1103,6 +1118,8 @@ func (p *parser) parseExpr(n *gts.Node) Expr {
 	switch p.w.Type(n) {
 	case "identifier":
 		return &IdentExpr{Pos: p.pos(n), Name: p.w.Text(n)}
+	case "dot_enum_expr":
+		return &DotEnumExpr{Pos: p.pos(n), Variant: p.w.Text(p.w.Field(n, "variant"))}
 	case "scoped_identifier":
 		return &ScopedIdentExpr{
 			Pos:   p.pos(n),

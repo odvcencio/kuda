@@ -1101,7 +1101,10 @@ var (
 	ripTargetCommentRe = regexp.MustCompile(`#\s*([0-9a-fA-F]+)`)
 )
 
-var errNonPICJumpTable = errors.New("non-PIC indirect jump table")
+var (
+	errNonPICJumpTable = errors.New("non-PIC indirect jump table")
+	errABIGate4Demote  = errors.New("ABI gate 4 demote to mir-purego")
+)
 
 func compileAndExtractFTLC(ftlcPath, march string, ctx *emitContext) (map[string]*extractedKernel, []ir.FtlcFact, string, error) {
 	tmpDir, err := os.MkdirTemp("", "kuda-emit-gopkg-*")
@@ -1226,7 +1229,7 @@ func compileAndExtractFTLC(ftlcPath, march string, ctx *emitContext) (map[string
 
 		ext, err := verifyDisasmAndPatchRodata(fp.goName, fp.cSymbol, sym.Value, rawCode, string(disOut), roAddr, roData)
 		if err != nil {
-			if errors.Is(err, errNonPICJumpTable) {
+			if errors.Is(err, errNonPICJumpTable) || errors.Is(err, errABIGate4Demote) {
 				fp.asmEligible = false
 				fp.ineligibleWhy = err.Error()
 				continue
@@ -1355,8 +1358,12 @@ func verifyDisasmAndPatchRodata(
 			return nil, fmt.Errorf("gopkg ABI gate 2 (%s / %s): %w %q", goName, cSymbol, errNonPICJumpTable, instNoComment)
 		}
 		if bad := hardForbiddenAsmRe.FindString(lowInst); bad != "" {
-			return nil, fmt.Errorf("gopkg ABI gate failed (%s / %s): instruction %q touches forbidden register/op %q (R14=g, RBP=frame, CALL/SYSCALL)",
-				goName, cSymbol, instNoComment, bad)
+			if bad == "syscall" {
+				return nil, fmt.Errorf("gopkg ABI gate failed (%s / %s): instruction %q touches forbidden register/op %q (R14=g, RBP=frame, CALL/SYSCALL)",
+					goName, cSymbol, instNoComment, bad)
+			}
+			return nil, fmt.Errorf("gopkg ABI gate 4 failed (%s / %s): %w: instruction %q touches forbidden register/op %q (R14=g, RBP=frame, CALL/SYSCALL)",
+				goName, cSymbol, errABIGate4Demote, instNoComment, bad)
 		}
 
 		// Track balanced callee-saved register pushes/pops if ftlc spilled into rbx/r12/r13/r15:
@@ -1369,8 +1376,8 @@ func verifyDisasmAndPatchRodata(
 		} else if cs := calleeSavedRegRe.FindString(lowInst); cs != "" {
 			canon := canonicalCalleeSaved64(cs)
 			if pushes[canon] == 0 {
-				return nil, fmt.Errorf("gopkg ABI gate 4 failed (%s): clobbers callee-saved register %q without push in %q",
-					goName, cs, instNoComment)
+				return nil, fmt.Errorf("gopkg ABI gate 4 failed (%s): %w: clobbers callee-saved register %q without push in %q",
+					goName, errABIGate4Demote, cs, instNoComment)
 			}
 		}
 
@@ -1433,8 +1440,8 @@ func verifyDisasmAndPatchRodata(
 	}
 	for reg, pushCnt := range pushes {
 		if pops[reg] < pushCnt {
-			return nil, fmt.Errorf("gopkg ABI gate 4 failed (%s): unbalanced push/pop on callee-saved %s (push=%d pop=%d)",
-				goName, reg, pushCnt, pops[reg])
+			return nil, fmt.Errorf("gopkg ABI gate 4 failed (%s): %w: unbalanced push/pop on callee-saved %s (push=%d pop=%d)",
+				goName, errABIGate4Demote, reg, pushCnt, pops[reg])
 		}
 	}
 	// Gate 5: VZEROUPPER mandatory whenever 256-bit YMM registers are touched!

@@ -61,14 +61,14 @@ func Grammar() *gg.Grammar {
 		gg.Sym("annotated_item"),
 	))
 
-	// pkg foo::bar (also accepts module foo::bar)
+	// pkg foo.bar or pkg foo::bar (also accepts module foo.bar / module foo::bar)
 	g.Define("pkg_decl", gg.Seq(
 		gg.Choice(gg.Str("pkg"), gg.Str("module")),
-		gg.Field("name", gg.Sym("_path")),
+		gg.Field("name", gg.Sym("_module_path")),
 		gg.Optional(gg.Str(";")),
 	))
 
-	// import foo::bar, import foo::bar::{a, b}, import "path" as alias
+	// import foo.bar, import foo.bar.{a, b}, import foo::bar, import foo::bar::{a, b}, import "path" as alias
 	g.Define("import_decl", gg.Seq(
 		gg.Str("import"),
 		gg.Choice(
@@ -85,7 +85,7 @@ func Grammar() *gg.Grammar {
 	))
 
 	g.Define("_import_tail", gg.Seq(
-		gg.Str("::"),
+		gg.Choice(gg.Str("::"), gg.Str(".")),
 		gg.Choice(
 			gg.Seq(gg.Sym("identifier"), gg.Optional(gg.Sym("_import_tail"))),
 			gg.Seq(gg.Str("{"), commaSep1Trail("_import_names", gg.Sym("identifier")), gg.Str("}")),
@@ -191,14 +191,13 @@ func Grammar() *gg.Grammar {
 		gg.Str(";"),
 	))
 
-	// var NAME: Type = expr; (module-level global)
+	// var NAME: Type [= expr]; (module-level global; zero-init when initializer omitted)
 	g.Define("global_decl", gg.Seq(
 		gg.Str("var"),
 		gg.Field("name", gg.Sym("identifier")),
 		gg.Str(":"),
 		gg.Field("type", gg.Sym("_type")),
-		gg.Str("="),
-		gg.Field("value", gg.Sym("_expr")),
+		gg.Optional(gg.Seq(gg.Str("="), gg.Field("value", gg.Sym("_expr")))),
 		gg.Str(";"),
 	))
 
@@ -374,7 +373,10 @@ func Grammar() *gg.Grammar {
 		gg.Field("name", gg.Sym("identifier")),
 		gg.Optional(gg.Field("type_params", gg.Sym("type_params"))),
 		gg.Field("params", gg.Sym("param_list")),
-		gg.Optional(gg.Seq(gg.Str("->"), gg.Field("return_type", gg.Sym("_type")))),
+		gg.Optional(gg.Choice(
+			gg.Seq(gg.Str("->"), gg.Field("return_type", gg.Sym("_type"))),
+			gg.Field("fallible", gg.Str("!")),
+		)),
 		gg.Optional(gg.Field("uses", gg.Sym("uses_clause"))),
 		gg.Choice(
 			gg.Field("body", gg.Sym("block")),
@@ -542,6 +544,8 @@ func Grammar() *gg.Grammar {
 		gg.Sym("bind_stmt"),
 		gg.Sym("while_stmt"),
 		gg.Sym("for_stmt"),
+		gg.Sym("par_for_stmt"),
+		gg.Sym("guard_stmt"),
 		gg.Sym("alt_stmt"),
 		gg.Sym("break_stmt"),
 		gg.Sym("continue_stmt"),
@@ -557,7 +561,7 @@ func Grammar() *gg.Grammar {
 	g.Define("let_stmt", gg.Seq(
 		gg.Str("let"),
 		gg.Optional(gg.Field("mutable", gg.Str("mut"))),
-		gg.Field("name", gg.Sym("identifier")),
+		gg.Field("name", gg.Sym("_var_ident")),
 		gg.Optional(gg.Seq(gg.Str(":"), gg.Field("type", gg.Sym("_type")))),
 		gg.Str("="),
 		gg.Field("value", gg.Sym("_expr")),
@@ -566,10 +570,18 @@ func Grammar() *gg.Grammar {
 
 	g.Define("var_stmt", gg.Seq(
 		gg.Str("var"),
-		gg.Field("name", gg.Sym("identifier")),
-		gg.Optional(gg.Seq(gg.Str(":"), gg.Field("type", gg.Sym("_type")))),
-		gg.Str("="),
-		gg.Field("value", gg.Sym("_expr")),
+		gg.Field("name", gg.Sym("_var_ident")),
+		gg.Choice(
+			gg.Seq(
+				gg.Str(":"),
+				gg.Field("type", gg.Sym("_type")),
+				gg.Optional(gg.Seq(gg.Str("="), gg.Field("value", gg.Sym("_expr")))),
+			),
+			gg.Seq(
+				gg.Str("="),
+				gg.Field("value", gg.Sym("_expr")),
+			),
+		),
 		gg.Str(";"),
 	))
 
@@ -640,18 +652,41 @@ func Grammar() *gg.Grammar {
 
 	g.Define("for_stmt", gg.Seq(
 		gg.Str("for"),
-		gg.Field("item", gg.Sym("identifier")),
-		gg.Str("in"),
 		gg.Choice(
 			gg.Seq(
-				gg.Field("start", gg.Sym("_non_block_expr")),
-				gg.Field("range_op", gg.Choice(gg.Str(".."), gg.Str("..="))),
-				gg.Field("end", gg.Sym("_non_block_expr")),
+				gg.Field("index", gg.Sym("identifier")),
+				gg.Str(","),
+				gg.Field("item", gg.Sym("identifier")),
+				gg.Str("in"),
+				gg.Field("iter", gg.Sym("_non_block_expr")),
 			),
-			gg.Field("iter", gg.Sym("_non_block_expr")),
+			gg.Seq(
+				gg.Field("item", gg.Sym("identifier")),
+				gg.Str("in"),
+				gg.Choice(
+					gg.Seq(
+						gg.Field("start", gg.Sym("_non_block_expr")),
+						gg.Field("range_op", gg.Choice(gg.Str(".."), gg.Str("..="))),
+						gg.Field("end", gg.Sym("_non_block_expr")),
+					),
+					gg.Field("iter", gg.Sym("_non_block_expr")),
+				),
+			),
 		),
 		gg.Field("body", gg.Sym("block")),
 	))
+
+	g.Define("par_for_stmt", gg.Seq(
+		gg.Str("par"),
+		gg.Field("loop", gg.Sym("for_stmt")),
+	))
+
+	g.Define("guard_stmt", gg.Prec(1, gg.Seq(
+		gg.Str("guard"),
+		gg.Field("condition", gg.Sym("_non_block_expr")),
+		gg.Str("else"),
+		gg.Field("alternative", gg.Sym("block")),
+	)))
 
 	g.Define("break_stmt", gg.Seq(gg.Str("break"), gg.Str(";")))
 	g.Define("continue_stmt", gg.Seq(gg.Str("continue"), gg.Str(";")))
@@ -809,27 +844,28 @@ func Grammar() *gg.Grammar {
 		gg.Sym("_primary_expr"),
 	))
 
-	// 10-level binary operator precedence hierarchy
+	// 11-level binary operator precedence hierarchy (?? below ||)
 	g.Define("binary_expr", gg.Choice(
-		gg.PrecLeft(1, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Str("||")), gg.Field("right", gg.Sym("_non_block_expr")))),
-		gg.PrecLeft(2, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Str("&&")), gg.Field("right", gg.Sym("_non_block_expr")))),
-		gg.PrecLeft(3, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Str("|")), gg.Field("right", gg.Sym("_non_block_expr")))),
-		gg.PrecLeft(4, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Str("^")), gg.Field("right", gg.Sym("_non_block_expr")))),
-		gg.PrecLeft(5, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Str("&")), gg.Field("right", gg.Sym("_non_block_expr")))),
-		gg.PrecLeft(6, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Choice(gg.Str("=="), gg.Str("!="))), gg.Field("right", gg.Sym("_non_block_expr")))),
-		gg.PrecLeft(7, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Choice(gg.Str("<"), gg.Str("<="), gg.Str(">"), gg.Str(">="))), gg.Field("right", gg.Sym("_non_block_expr")))),
-		gg.PrecLeft(8, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Choice(gg.Str("<<"), gg.Str(">>"))), gg.Field("right", gg.Sym("_non_block_expr")))),
-		gg.PrecLeft(9, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Choice(gg.Str("+"), gg.Str("-"))), gg.Field("right", gg.Sym("_non_block_expr")))),
-		gg.PrecLeft(10, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Choice(gg.Str("*"), gg.Str("/"), gg.Str("%"))), gg.Field("right", gg.Sym("_non_block_expr")))),
+		gg.PrecRight(1, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Str("??")), gg.Field("right", gg.Sym("_non_block_expr")))),
+		gg.PrecLeft(2, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Str("||")), gg.Field("right", gg.Sym("_non_block_expr")))),
+		gg.PrecLeft(3, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Str("&&")), gg.Field("right", gg.Sym("_non_block_expr")))),
+		gg.PrecLeft(4, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Str("|")), gg.Field("right", gg.Sym("_non_block_expr")))),
+		gg.PrecLeft(5, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Str("^")), gg.Field("right", gg.Sym("_non_block_expr")))),
+		gg.PrecLeft(6, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Str("&")), gg.Field("right", gg.Sym("_non_block_expr")))),
+		gg.PrecLeft(7, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Choice(gg.Str("=="), gg.Str("!="))), gg.Field("right", gg.Sym("_non_block_expr")))),
+		gg.PrecLeft(8, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Choice(gg.Str("<"), gg.Str("<="), gg.Str(">"), gg.Str(">="))), gg.Field("right", gg.Sym("_non_block_expr")))),
+		gg.PrecLeft(9, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Choice(gg.Str("<<"), gg.Str(">>"))), gg.Field("right", gg.Sym("_non_block_expr")))),
+		gg.PrecLeft(10, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Choice(gg.Str("+"), gg.Str("-"))), gg.Field("right", gg.Sym("_non_block_expr")))),
+		gg.PrecLeft(11, gg.Seq(gg.Field("left", gg.Sym("_non_block_expr")), gg.Field("operator", gg.Choice(gg.Str("*"), gg.Str("/"), gg.Str("%"))), gg.Field("right", gg.Sym("_non_block_expr")))),
 	))
 
-	g.Define("cast_expr", gg.PrecLeft(11, gg.Seq(
+	g.Define("cast_expr", gg.PrecLeft(12, gg.Seq(
 		gg.Field("value", gg.Sym("_non_block_expr")),
 		gg.Str("as"),
 		gg.Field("type", gg.Sym("_cast_type")),
 	)))
 
-	g.Define("unary_expr", gg.Prec(12, gg.Seq(
+	g.Define("unary_expr", gg.Prec(13, gg.Seq(
 		gg.Field("operator", gg.Choice(
 			gg.Str("-"),
 			gg.Str("!"),
@@ -841,32 +877,32 @@ func Grammar() *gg.Grammar {
 		gg.Field("operand", gg.Sym("_non_block_expr")),
 	)))
 
-	g.Define("recv_expr", gg.Prec(12, gg.Seq(
+	g.Define("recv_expr", gg.Prec(13, gg.Seq(
 		gg.Str("<-"),
 		gg.Field("channel", gg.Sym("_non_block_expr")),
 	)))
 
-	g.Define("try_expr", gg.PrecLeft(13, gg.Seq(
+	g.Define("try_expr", gg.PrecLeft(14, gg.Seq(
 		gg.Field("operand", gg.Sym("_non_block_expr")),
 		gg.Str("?"),
 	)))
 
 	// Postfix expressions
-	g.Define("call_expr", gg.PrecLeft(13, gg.Seq(
+	g.Define("call_expr", gg.PrecLeft(14, gg.Seq(
 		gg.Field("callee", gg.Sym("_non_block_expr")),
 		gg.Str("("),
 		commaSepTrail("_call_args", gg.Sym("_expr")),
 		gg.Str(")"),
 	)))
 
-	g.Define("index_expr", gg.PrecLeft(13, gg.Seq(
+	g.Define("index_expr", gg.PrecLeft(14, gg.Seq(
 		gg.Field("target", gg.Sym("_non_block_expr")),
 		gg.Str("["),
 		gg.Field("index", gg.Sym("_expr")),
 		gg.Str("]"),
 	)))
 
-	g.Define("slice_expr", gg.PrecLeft(13, gg.Seq(
+	g.Define("slice_expr", gg.PrecLeft(14, gg.Seq(
 		gg.Field("target", gg.Sym("_non_block_expr")),
 		gg.Str("["),
 		gg.Optional(gg.Field("start", gg.Sym("_non_block_expr"))),
@@ -875,7 +911,7 @@ func Grammar() *gg.Grammar {
 		gg.Str("]"),
 	)))
 
-	g.Define("field_expr", gg.PrecLeft(13, gg.Seq(
+	g.Define("field_expr", gg.PrecLeft(14, gg.Seq(
 		gg.Field("target", gg.Sym("_non_block_expr")),
 		gg.Str("."),
 		gg.Field("field", gg.Sym("identifier")),
@@ -883,8 +919,9 @@ func Grammar() *gg.Grammar {
 
 	// Primary expressions & built-in low-level intrinsics
 	g.Define("_primary_expr", gg.Choice(
-		gg.Sym("identifier"),
+		gg.Sym("_var_ident"),
 		gg.Sym("scoped_identifier"),
+		gg.Sym("dot_enum_expr"),
 		gg.Sym("_literal"),
 		gg.Sym("chan_expr"),
 		gg.Sym("struct_literal"),
@@ -894,6 +931,12 @@ func Grammar() *gg.Grammar {
 		gg.Sym("sizeof_expr"),
 		gg.Sym("offsetof_expr"),
 		gg.Sym("bytes_expr"),
+	))
+
+	// Contextual enum dot-shorthand: .Fn, .Ok, .Pending
+	g.Define("dot_enum_expr", gg.Seq(
+		gg.Str("."),
+		gg.Field("variant", gg.Sym("identifier")),
 	))
 
 	g.Define("chan_expr", gg.Seq(
@@ -964,16 +1007,35 @@ func Grammar() *gg.Grammar {
 	))
 
 	// Paths & Identifiers
+	g.Define("_module_path", gg.Choice(
+		gg.Sym("identifier"),
+		gg.Sym("scoped_identifier"),
+		gg.Sym("dotted_identifier"),
+	))
+
+	g.Define("dotted_identifier", gg.PrecLeft(15, gg.Seq(
+		gg.Field("scope", gg.Choice(gg.Sym("identifier"), gg.Sym("dotted_identifier"))),
+		gg.Str("."),
+		gg.Field("name", gg.Sym("identifier")),
+	)))
+
 	g.Define("_path", gg.Choice(
 		gg.Sym("identifier"),
 		gg.Sym("scoped_identifier"),
 	))
 
-	g.Define("scoped_identifier", gg.PrecLeft(14, gg.Seq(
+	g.Define("scoped_identifier", gg.PrecLeft(15, gg.Seq(
 		gg.Field("scope", gg.Sym("_path")),
 		gg.Str("::"),
 		gg.Field("name", gg.Sym("identifier")),
 	)))
+
+	// Contextual keyword compatibility: allow `guard` as a local variable name
+	// while supporting `guard <cond> else { ... }` under strict GLR=0.
+	g.Define("_var_ident", gg.Choice(
+		gg.Sym("identifier"),
+		gg.Alias(gg.Str("guard"), "identifier", true),
+	))
 
 	g.Define("identifier", gg.Pat(`[A-Za-z_][A-Za-z0-9_]*`))
 

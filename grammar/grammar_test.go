@@ -1,6 +1,8 @@
 package grammar
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	gts "github.com/odvcencio/gotreesitter"
@@ -203,9 +205,9 @@ test "unit_arithmetic" {
 	}
 }
 
-func TestGrammarParsesPhase15LeapfrogSyntax(t *testing.T) {
+func TestGrammarParsesSystemsSyntax(t *testing.T) {
 	const src = `
-pkg leapfrog::demo
+pkg systems.demo
 
 pub trait Eq {
     fn eq(self: &Self, other: &Self) -> bool;
@@ -291,6 +293,172 @@ pub fn dot<const N: usize>(m: Mat<f32, 2, 3>) -> Mat<f32, 2, 3> {
 	}
 	if root.HasError() || root.HasErrorOrMissing() {
 		lang, _ := Language()
-		t.Fatalf("Phase 15 CST contains error/missing nodes:\n%s", root.SExpr(lang))
+		t.Fatalf("Systems CST contains error/missing nodes:\n%s", root.SExpr(lang))
 	}
+}
+
+func TestGrammarParsesWave20Ergonomics(t *testing.T) {
+	const src = `
+pkg ergonomics::demo
+
+var nodes: [4096]u32;
+var active: u32 = 0;
+
+@soa
+pub struct Particle {
+    pub x: f32,
+    pub y: f32,
+}
+
+pub enum Tag : u32 {
+    Fn = 1,
+    Ok,
+    Pending,
+}
+
+fn accept(t: Tag) -> Tag {
+    return t;
+}
+
+pub fn run(items: []u8, opt: ?u32, cond: bool, other: bool) -> u32 {
+    var local_buf: [64]u8;
+    var count = 0;
+    let b: u32 = 7;
+    let raw: []u8 = b"hello\x00world";
+    let t: Tag = .Pending;
+    let u: Tag = accept(.Ok);
+    let f: f32 = 1.25f32;
+    let v: u32 = opt ?? b ?? 0;
+    let ok: bool = cond || other;
+    let _x: u32 = local_buf[0] as u32;
+    let _y: u32 = raw[0] as u32;
+    let _z: bool = (t == .Fn) && (u == .Ok) && ok && (f > 0.0f32);
+
+    guard v > 0 else {
+        return 0;
+    }
+
+    for i, item in items {
+        count += (i as u32) + (item as u32);
+    }
+    for j in 0..4 {
+        count += j as u32;
+    }
+    par for j in 0..4 {
+        let _p: u32 = j as u32;
+    }
+    par for item in items {
+        let _q: u32 = item as u32;
+    }
+    par for i, item in items {
+        let _r: u32 = (i as u32) + (item as u32);
+    }
+    nodes[0] = count;
+    return nodes[0] + active + v;
+}
+`
+	root, w, err := walk.ParseFromBlob(LanguageName, Blob(), []byte(src))
+	if err != nil {
+		t.Fatalf("ParseFromBlob failed: %v", err)
+	}
+	if root == nil || w == nil {
+		t.Fatalf("expected non-nil root and walker")
+	}
+	if root.HasError() || root.HasErrorOrMissing() {
+		lang, _ := Language()
+		t.Fatalf("Wave 20 CST contains error/missing nodes:\n%s", root.SExpr(lang))
+	}
+}
+
+func TestGrammarParsesWave20CSurfacePolish(t *testing.T) {
+	const src = `
+pkg app.cli.demo
+import std.crypto
+import std.crypto.sha256
+import std.crypto.{crc32, fnv64a}
+import std.io as io
+import std::wire
+import sys::plan9::{self, Fid}
+
+pub struct Task {
+    status: Status
+    cost: u32
+    label: str = "init"
+    retries: u32
+}
+
+pub enum Status {
+    Pending
+    Running(u32)
+    Failed = 9
+    Done { code: u32 }
+}
+
+pub trait Runner {
+    fn step(self: &mut Self) !;
+}
+
+pub fn main() ! uses /fs:ro {
+    return;
+}
+
+pub fn run_all() ! {
+    return;
+}
+`
+	root, w, err := walk.ParseFromBlob(LanguageName, Blob(), []byte(src))
+	if err != nil {
+		t.Fatalf("ParseFromBlob failed: %v", err)
+	}
+	if root == nil || w == nil {
+		t.Fatalf("expected non-nil root and walker")
+	}
+	if root.HasError() || root.HasErrorOrMissing() {
+		lang, _ := Language()
+		t.Fatalf("Wave 20C CST contains error/missing nodes:\n%s", root.SExpr(lang))
+	}
+
+	// Reject combining `-> Type` and trailing `!` on fn_decl.
+	const bad = `
+pkg bad.demo
+pub fn main() -> i32 ! {
+    return 0;
+}
+`
+	badRoot, _, berr := walk.ParseFromBlob(LanguageName, Blob(), []byte(bad))
+	if berr == nil && badRoot != nil && !badRoot.HasError() && !badRoot.HasErrorOrMissing() {
+		t.Fatalf("expected syntax error for fn returning '-> i32 !'")
+	}
+}
+
+func TestGrammarParsesAllRepoKDFilesZeroErrors(t *testing.T) {
+	lang, err := Language()
+	if err != nil {
+		t.Fatalf("Language() failed: %v", err)
+	}
+	var files []string
+	for _, pat := range []string{"../stdlib/*.kd", "../examples/*.kd", "../kudac/*.kd"} {
+		matches, gerr := filepath.Glob(pat)
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		files = append(files, matches...)
+	}
+	if len(files) < 25 {
+		t.Fatalf("expected >= 25 repo .kd files, found %d", len(files))
+	}
+	for _, p := range files {
+		src, rerr := os.ReadFile(p)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		root, _, perr := walk.ParseFromBlob(LanguageName, Blob(), src)
+		if perr != nil {
+			t.Fatalf("%s parse error: %v", p, perr)
+		}
+		if root == nil || root.HasError() || root.HasErrorOrMissing() {
+			t.Fatalf("%s CST contains error/missing nodes:\n%s", p, root.SExpr(lang))
+		}
+	}
+	t.Logf("Parsed %d/%d repo .kd files (stdlib + examples + kudac) with 0 CST errors", len(files), len(files))
 }

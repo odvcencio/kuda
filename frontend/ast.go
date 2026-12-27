@@ -487,8 +487,10 @@ func (s *WhileStmt) StmtPos() ir.Pos { return s.Pos }
 
 type ForStmt struct {
 	Pos       ir.Pos
+	Index     string // optional index var for `for i, x in iter`
 	Item      string
 	IsRange   bool
+	IsPar     bool // true for `par for ...`
 	Inclusive bool
 	Start     Expr
 	End       Expr
@@ -497,6 +499,14 @@ type ForStmt struct {
 }
 
 func (s *ForStmt) StmtPos() ir.Pos { return s.Pos }
+
+type GuardStmt struct {
+	Pos  ir.Pos
+	Cond Expr
+	Else *Block
+}
+
+func (s *GuardStmt) StmtPos() ir.Pos { return s.Pos }
 
 type BreakStmt struct{ Pos ir.Pos }
 
@@ -572,6 +582,13 @@ type ScopedIdentExpr struct {
 func (e *ScopedIdentExpr) ExprPos() ir.Pos { return e.Pos }
 
 func (e *ScopedIdentExpr) FullName() string { return e.Scope + "::" + e.Name }
+
+type DotEnumExpr struct {
+	Pos     ir.Pos
+	Variant string
+}
+
+func (e *DotEnumExpr) ExprPos() ir.Pos { return e.Pos }
 
 type IntLitExpr struct {
 	Pos    ir.Pos

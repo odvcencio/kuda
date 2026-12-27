@@ -11,9 +11,9 @@
 //     - Gate 2: Strict leaf `.text` (`0` `call` / `syscall` instructions; private helpers inlined).
 //     - Gate 3: Bounded `NOSPLIT` stack frame (`frame_bytes <= 256` within Go's 800 B redzone).
 //     - Gate 4: `R14` (Go `g` pointer) and `BP` (frame-pointer unwinder) 100% untouched,
-//       plus balanced callee-saved register preservation.
+//     plus balanced callee-saved register preservation.
 //     - Gate 5: `VZEROUPPER` (`c5 f8 77`) before `RET` whenever 256-bit `YMM` registers are used,
-//       preventing ~70-cycle AVX-to-SSE transition stalls on Go's post-ABI0 `XORPS X15, X15`.
+//     preventing ~70-cycle AVX-to-SSE transition stalls on Go's post-ABI0 `XORPS X15, X15`.
 //
 //  2. `<pkg>_generic.go` (`//go:build race || !amd64 || purego`) + `<pkg>_mir_purego.go`:
 //     Zero-alloc pure-Go Typed MIR lowering providing 100% `go test -race` ThreadSanitizer
@@ -55,16 +55,16 @@ type Options struct {
 
 // AsmKernelReport summarizes one verified `ftlc -O3` machine-code kernel embedded in `<pkg>_amd64.s`.
 type AsmKernelReport struct {
-	GoName      string `json:"go_name"`
-	CSymbol     string `json:"c_symbol"`
-	TextBytes   int    `json:"text_bytes"`
-	RodataBytes int    `json:"rodata_bytes"`
-	FrameBytes  int    `json:"frame_bytes"`
-	SpillSlots  int    `json:"spill_slots"`
-	UsesYMM     bool   `json:"uses_ymm"`
-	HasVZeroUp  bool   `json:"has_vzeroupper"`
-	Vectorized  bool   `json:"vectorized"`
-	PassViaFrame bool  `json:"pass_via_frame"`
+	GoName       string `json:"go_name"`
+	CSymbol      string `json:"c_symbol"`
+	TextBytes    int    `json:"text_bytes"`
+	RodataBytes  int    `json:"rodata_bytes"`
+	FrameBytes   int    `json:"frame_bytes"`
+	SpillSlots   int    `json:"spill_slots"`
+	UsesYMM      bool   `json:"uses_ymm"`
+	HasVZeroUp   bool   `json:"has_vzeroupper"`
+	Vectorized   bool   `json:"vectorized"`
+	PassViaFrame bool   `json:"pass_via_frame"`
 }
 
 // Result reports the generated files, verified `ftlc -O3` assembly metrics, and merged `.kdreceipt.json`.
@@ -74,6 +74,7 @@ type Result struct {
 	Files           []string          `json:"files"`
 	AsmKernels      []AsmKernelReport `json:"asm_kernels,omitempty"`
 	PureGoOnlyFuncs []string          `json:"purego_only_funcs,omitempty"`
+	PureGoDemotions map[string]string `json:"purego_demotions,omitempty"`
 	TotalTextBytes  int               `json:"total_text_bytes"`
 	FTLCVersion     string            `json:"ftlc_version,omitempty"`
 	Receipt         *ir.Receipt       `json:"receipt"`
@@ -204,6 +205,12 @@ func EmitFiles(rawMod *ir.Module, opts Options) (map[string][]byte, *Result, err
 			res.TotalTextBytes += len(ext.blob)
 		} else {
 			res.PureGoOnlyFuncs = append(res.PureGoOnlyFuncs, fn.goName)
+			if fn.ineligibleWhy != "" {
+				if res.PureGoDemotions == nil {
+					res.PureGoDemotions = make(map[string]string)
+				}
+				res.PureGoDemotions[fn.goName] = fn.ineligibleWhy
+			}
 		}
 	}
 
@@ -382,21 +389,21 @@ type abiSlot struct {
 }
 
 type funcPlan struct {
-	fn           *ir.Func
-	goName       string
-	pureGoName   string
-	asmStubName  string
-	cSymbol      string
-	isExported   bool
-	asmEligible  bool
+	fn            *ir.Func
+	goName        string
+	pureGoName    string
+	asmStubName   string
+	cSymbol       string
+	isExported    bool
+	asmEligible   bool
 	ineligibleWhy string
-	passViaFrame bool
-	abiSlots     []abiSlot
-	abiRetGoType string
-	abiRetCType  string
-	abiRetSize   int
-	abiRetOff    int
-	abiTotalSize int
+	passViaFrame  bool
+	abiSlots      []abiSlot
+	abiRetGoType  string
+	abiRetCType   string
+	abiRetSize    int
+	abiRetOff     int
+	abiTotalSize  int
 }
 
 type structPlan struct {

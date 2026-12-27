@@ -13,18 +13,53 @@ import (
 func cmdNew(args []string) error {
 	fs := flag.NewFlagSet("new", flag.ContinueOnError)
 	tmpl := fs.String("template", "cli", "project template: cli, cell, web, sci, scene3d")
+	script := fs.Bool("script", false, "create a single executable #!/usr/bin/env -S kuda run script file")
 	force := fs.Bool("force", false, "overwrite existing scaffold files")
 	pos, _, err := parseInterspersedMulti(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) < 1 {
-		return fmt.Errorf("usage: kuda new <name> [--template=cli|cell|web|sci|scene3d]")
+		return fmt.Errorf("usage: kuda new [--script] <name> [--template=cli|cell|web|sci|scene3d]")
 	}
 	name := pos[0]
+	if *script {
+		return scaffoldScript(name, *force)
+	}
 	dir := name
 	pkgName := filepath.Base(filepath.Clean(name))
 	return scaffoldProject(dir, pkgName, *tmpl, *force)
+}
+
+func scaffoldScript(path string, force bool) error {
+	if !strings.HasSuffix(path, ".kd") {
+		path += ".kd"
+	}
+	if !force {
+		if _, err := os.Stat(path); err == nil {
+			return fmt.Errorf("refusing to overwrite existing script %s (pass --force)", path)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	const src = `#!/usr/bin/env -S kuda run
+
+pub fn main() -> i32 uses /io/stdout:wo {
+    let argc: usize = os::argc();
+    if argc > 1 {
+        println("hello, {}", os::argv(1));
+    } else {
+        println("hello from kuda script");
+    }
+    return 0;
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o755); err != nil {
+		return err
+	}
+	fmt.Printf("created executable script %s (mode=0755)\n", path)
+	return nil
 }
 
 func cmdInit(args []string) error {

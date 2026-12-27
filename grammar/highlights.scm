@@ -24,6 +24,7 @@
   "mut"
   "if"
   "else"
+  "guard"
   "match"
   "while"
   "for"
@@ -65,6 +66,7 @@
 (field_expr field: (identifier) @property)
 (field_init name: (identifier) @property)
 (enum_variant name: (identifier) @constant)
+(dot_enum_expr variant: (identifier) @constant)
 
 (int_literal) @number
 (float_literal) @number.float

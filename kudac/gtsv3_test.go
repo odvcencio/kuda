@@ -417,7 +417,7 @@ pub fn main() -> i32 uses /fs:ro, /clock:ro {
         eprintln("usage: gtsv3_driver <blob> <file>...");
         return 2;
     }
-    arena blob_arena(262144) {
+    arena blob_arena(524288) {
         let blob_path: str = os::argv(1);
         let blob_raw: []u8 = fs::read_file(blob_arena, blob_path)?;
         let rc: i32 = gtsv3_load(blob_raw);

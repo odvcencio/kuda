@@ -223,6 +223,39 @@ func emitConcurrencyRuntime(b *strings.Builder) {
 	b.WriteString("#endif /* KUDA_NEED_CONCURRENCY */\n\n")
 }
 
+// emitFiberConcurrencyRuntime emits the zero-alloc cooperative M:N fiber runtime
+// (`par`, `alt`, bounded ring-buffer `chan<T>`) with zero `<pthread.h>` or `-lpthread`.
+func emitFiberConcurrencyRuntime(b *strings.Builder, budget FiberBudget) {
+	b.WriteString("enum {\n")
+	fmt.Fprintf(b, "    KUDA_CHAN_DEFAULT_CAP = %du,\n", kudaChanDefaultCap)
+	fmt.Fprintf(b, "    KUDA_CHAN_INLINE_CAP  = %du,\n", kudaChanInlineCap)
+	b.WriteString("};\n\n")
+	b.WriteString("#define KD_FIBER_DEADLOCK_TRAP() kd_trap(35 /* EDEADLK */)\n")
+	b.WriteString(EmitFiberRuntimeC23(budget))
+	b.WriteString("\n#define KD_FIBER_LANG_RUNTIME 1\n")
+	b.WriteString("static kd_fiber_sched_t kd_global_fiber_sched;\n")
+	b.WriteString("static bool kd_global_fiber_inited = false;\n")
+	b.WriteString("[[maybe_unused]] static inline kd_fiber_sched_t *kd_fiber_default_sched(void) {\n")
+	b.WriteString("    if (!kd_global_fiber_inited) {\n")
+	b.WriteString("        kd_fiber_init(&kd_global_fiber_sched);\n")
+	b.WriteString("        kd_global_fiber_inited = true;\n")
+	b.WriteString("    }\n")
+	b.WriteString("    return &kd_global_fiber_sched;\n")
+	b.WriteString("}\n")
+	b.WriteString("[[maybe_unused]] static inline void kd_fiber_join_group(kd_fiber_sched_t *s, const uint32_t *done_count, uint32_t want) {\n")
+	b.WriteString("    if (s->cur_id >= 0) {\n")
+	b.WriteString("        while (*done_count < want) {\n")
+	b.WriteString("            kd_fiber_yield(s);\n")
+	b.WriteString("        }\n")
+	b.WriteString("        return;\n")
+	b.WriteString("    }\n")
+	b.WriteString("    kd_fiber_run(s);\n")
+	b.WriteString("    if (*done_count < want) {\n")
+	b.WriteString("        kd_trap(35 /* EDEADLK */);\n")
+	b.WriteString("    }\n")
+	b.WriteString("}\n\n")
+}
+
 // emitChanTypedef emits the typed zero-heap bounded channel wrapper for a `chan<T>`.
 func (e *emitter) emitChanTypedef(b *strings.Builder, key string, t ir.Type) {
 	elemTy := ir.TyI64
@@ -233,6 +266,61 @@ func (e *emitter) emitChanTypedef(b *strings.Builder, key string, t ir.Type) {
 	pfx := "kd_" + key
 	objT := pfx + "_obj"
 	ptrT := pfx
+
+	if e.opts.UseFibers {
+		fmt.Fprintf(b, "typedef struct {\n")
+		fmt.Fprintf(b, "    kd_fiber_chan_t sync;\n")
+		fmt.Fprintf(b, "    %s *ring;\n", elemCT)
+		fmt.Fprintf(b, "    uint32_t backing_cap;\n")
+		fmt.Fprintf(b, "    %s inline_buf[KUDA_CHAN_INLINE_CAP];\n", elemCT)
+		fmt.Fprintf(b, "} %s;\n", objT)
+		fmt.Fprintf(b, "typedef %s *%s;\n", objT, ptrT)
+
+		fmt.Fprintf(b, "[[maybe_unused]] static inline %s %s_init(%s *obj, %s *ext_ring, uint32_t ext_cap, uint32_t req_cap) {\n",
+			ptrT, pfx, objT, elemCT)
+		b.WriteString("    if (ext_ring && ext_cap > 0u) {\n")
+		b.WriteString("        obj->ring = ext_ring;\n")
+		b.WriteString("        obj->backing_cap = ext_cap;\n")
+		b.WriteString("    } else {\n")
+		b.WriteString("        obj->ring = obj->inline_buf;\n")
+		b.WriteString("        obj->backing_cap = KUDA_CHAN_INLINE_CAP;\n")
+		b.WriteString("    }\n")
+		b.WriteString("    uint32_t cap = req_cap == 0u ? KUDA_CHAN_DEFAULT_CAP : req_cap;\n")
+		b.WriteString("    if (cap > obj->backing_cap) cap = obj->backing_cap;\n")
+		b.WriteString("    if (cap == 0u) cap = 1u;\n")
+		fmt.Fprintf(b, "    kd_fiber_chan_init(&obj->sync, (uint8_t *)obj->ring, cap, (uint32_t)sizeof(%s));\n", elemCT)
+		b.WriteString("    return obj;\n")
+		b.WriteString("}\n")
+
+		fmt.Fprintf(b, "[[maybe_unused]] static inline void %s_destroy(%s *obj) { (void)obj; }\n", pfx, objT)
+
+		fmt.Fprintf(b, "[[maybe_unused]] static inline void %s_close(%s ch) {\n", pfx, ptrT)
+		b.WriteString("    if (ch) kd_fiber_chan_close(kd_fiber_default_sched(), &ch->sync);\n")
+		b.WriteString("}\n")
+
+		fmt.Fprintf(b, "[[maybe_unused]] static inline bool %s_send(%s ch, %s val) {\n", pfx, ptrT, elemCT)
+		b.WriteString("    if (!ch) return false;\n")
+		b.WriteString("    return kd_fiber_chan_send(kd_fiber_default_sched(), &ch->sync, &val);\n")
+		b.WriteString("}\n")
+
+		fmt.Fprintf(b, "[[maybe_unused]] static inline bool %s_try_send(%s ch, %s val) {\n", pfx, ptrT, elemCT)
+		b.WriteString("    if (!ch) return false;\n")
+		b.WriteString("    return kd_fiber_chan_try_send(kd_fiber_default_sched(), &ch->sync, &val);\n")
+		b.WriteString("}\n")
+
+		fmt.Fprintf(b, "[[maybe_unused]] static inline %s %s_recv(%s ch) {\n", elemCT, pfx, ptrT)
+		fmt.Fprintf(b, "    %s out = %s;\n", elemCT, e.zeroValue(elemTy))
+		b.WriteString("    if (!ch) return out;\n")
+		b.WriteString("    (void)kd_fiber_chan_recv(kd_fiber_default_sched(), &ch->sync, &out);\n")
+		b.WriteString("    return out;\n")
+		b.WriteString("}\n")
+
+		fmt.Fprintf(b, "[[maybe_unused]] static inline bool %s_try_recv(%s ch, %s *out) {\n", pfx, ptrT, elemCT)
+		b.WriteString("    if (!ch) return false;\n")
+		b.WriteString("    return kd_fiber_chan_try_recv(kd_fiber_default_sched(), &ch->sync, out);\n")
+		b.WriteString("}\n\n")
+		return
+	}
 
 	fmt.Fprintf(b, "typedef struct {\n")
 	fmt.Fprintf(b, "    kuda_chan_sync_t sync;\n")
@@ -1091,7 +1179,10 @@ func (e *emitter) emitParBlock(b *strings.Builder, s *ir.ParBlock, depth int) er
 
 		// Append context struct and static worker function to e.hoistedDefs.
 		fmt.Fprintf(&e.hoistedDefs, "typedef struct {\n")
-		if len(plan.captured) == 0 {
+		if e.opts.UseFibers {
+			e.hoistedDefs.WriteString("    uint32_t *_kd_par_done;\n")
+		}
+		if len(plan.captured) == 0 && !e.opts.UseFibers {
 			e.hoistedDefs.WriteString("    uint8_t _unused;\n")
 		} else {
 			for _, loc := range plan.captured {
@@ -1099,7 +1190,11 @@ func (e *emitter) emitParBlock(b *strings.Builder, s *ir.ParBlock, depth int) er
 			}
 		}
 		fmt.Fprintf(&e.hoistedDefs, "} %s;\n", plan.ctxType)
-		fmt.Fprintf(&e.hoistedDefs, "static void *%s(void *_kd_arg) {\n", plan.fnName)
+		if e.opts.UseFibers {
+			fmt.Fprintf(&e.hoistedDefs, "static void %s([[maybe_unused]] kd_fiber_sched_t *_kd_sched, void *_kd_arg) {\n", plan.fnName)
+		} else {
+			fmt.Fprintf(&e.hoistedDefs, "static void *%s(void *_kd_arg) {\n", plan.fnName)
+		}
 		fmt.Fprintf(&e.hoistedDefs, "    [[maybe_unused]] %s *_kd_ctx = (%s *)_kd_arg;\n", plan.ctxType, plan.ctxType)
 		e.emitChanSlotDecls(&e.hoistedDefs, plan.chanOrder, 1)
 		for _, loc := range plan.privLocal {
@@ -1112,11 +1207,41 @@ func (e *emitter) emitParBlock(b *strings.Builder, s *ir.ParBlock, depth int) er
 		e.hoistedDefs.WriteString(bodyBuf.String())
 		if !stmtsEndWithReturn(br) {
 			e.emitChanCleanups(&e.hoistedDefs, plan.chanOrder, 1)
-			e.hoistedDefs.WriteString("    return NULL;\n")
+			if e.opts.UseFibers {
+				e.hoistedDefs.WriteString("    (*_kd_ctx->_kd_par_done)++;\n")
+			} else {
+				e.hoistedDefs.WriteString("    return NULL;\n")
+			}
 		}
 		e.hoistedDefs.WriteString("}\n\n")
 
 		plans[i] = plan
+	}
+
+	if e.opts.UseFibers {
+		fmt.Fprintf(b, "%s{ /* par structured fork-join on cooperative fibers (%d branches) */\n", ind, n)
+		fmt.Fprintf(b, "%s    kd_fiber_sched_t *_kd_fs_%d = kd_fiber_default_sched();\n", ind, parID)
+		fmt.Fprintf(b, "%s    uint32_t _kd_pdone_%d = 0u;\n", ind, parID)
+		for i, plan := range plans {
+			ctxVar := fmt.Sprintf("_kd_pctx_%d_%d", parID, i)
+			inits := make([]string, 0, len(plan.captured)+1)
+			inits = append(inits, fmt.Sprintf("._kd_par_done = &_kd_pdone_%d", parID))
+			for _, loc := range plan.captured {
+				inits = append(inits, fmt.Sprintf(".%s = %s", e.localCName(loc), e.localAddrExpr(loc)))
+			}
+			fmt.Fprintf(b, "%s    %s %s = { %s };\n", ind, plan.ctxType, ctxVar, strings.Join(inits, ", "))
+		}
+		fmt.Fprintf(b, "%s    bool _kd_pfail_%d = false;\n", ind, parID)
+		fmt.Fprintf(b, "%s    uint32_t _kd_pspawned_%d = 0u;\n", ind, parID)
+		for i, plan := range plans {
+			fmt.Fprintf(b, "%s    if (kd_fiber_spawn(_kd_fs_%d, %s, &_kd_pctx_%d_%d) >= 0) { _kd_pspawned_%d++; } else { _kd_pfail_%d = true; }\n",
+				ind, parID, plan.fnName, parID, i, parID, parID)
+		}
+		fmt.Fprintf(b, "%s    if (_kd_pfail_%d) { kd_trap(11 /* EAGAIN */); }\n", ind, parID)
+		fmt.Fprintf(b, "%s    kd_fiber_join_group(_kd_fs_%d, &_kd_pdone_%d, _kd_pspawned_%d);\n", ind, parID, parID, parID)
+		fmt.Fprintf(b, "%s    if (_kd_fs_%d->stack_overflows > 0u) { kd_trap(75 /* EOVERFLOW */); }\n", ind, parID)
+		fmt.Fprintf(b, "%s}\n", ind)
+		return nil
 	}
 
 	// Emit stack-allocated context structs and structured pthread fork-join.
@@ -1195,6 +1320,10 @@ func (e *emitter) emitAltBlock(b *strings.Builder, s *ir.AltBlock, depth int) er
 			chanArms = append(chanArms, s.Arms[i])
 		}
 	}
+	if e.opts.UseFibers {
+		return e.emitFiberAltBlock(b, altID, chanArms, defaultArm, timeoutArm, timeoutDur, depth)
+	}
+
 	if len(chanArms) == 0 {
 		if defaultArm != nil {
 			return e.emitStmts(b, defaultArm.Body, depth)
@@ -1346,6 +1475,154 @@ func (e *emitter) emitAltBlock(b *strings.Builder, s *ir.AltBlock, depth int) er
 	}
 
 	fmt.Fprintf(b, "%s    %s: (void)0;\n", ind, doneLbl)
+	fmt.Fprintf(b, "%s}\n", ind)
+	return nil
+}
+
+// emitFiberAltBlock lowers Alef `alt { ... }` onto `kd_fiber_alt` / `kd_fiber_timeout`
+// with deterministic round-robin arm rotation and zero `<pthread.h>` dependency.
+func (e *emitter) emitFiberAltBlock(
+	b *strings.Builder,
+	altID int,
+	chanArms []ir.AltArm,
+	defaultArm *ir.AltArm,
+	timeoutArm *ir.AltArm,
+	timeoutDur ir.Expr,
+	depth int,
+) error {
+	ind := indentStr(depth)
+	if len(chanArms) == 0 {
+		if defaultArm != nil {
+			return e.emitStmts(b, defaultArm.Body, depth)
+		}
+		if timeoutArm != nil {
+			durStr, err := e.emitExpr(timeoutDur)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(b, "%s{ /* alt timeout-only on cooperative fibers */\n", ind)
+			fmt.Fprintf(b, "%s    kd_fiber_sched_t *_kd_fs_%d = kd_fiber_default_sched();\n", ind, altID)
+			fmt.Fprintf(b, "%s    int64_t _kd_adur_%d = (int64_t)(%s);\n", ind, altID, durStr)
+			fmt.Fprintf(b, "%s    if (_kd_fs_%d->cur_id >= 0) { kd_fiber_timeout(_kd_fs_%d, _kd_adur_%d); }\n", ind, altID, altID, altID)
+			fmt.Fprintf(b, "%s    else { kd_fiber_park_wait_ns(_kd_fs_%d, _kd_adur_%d); }\n", ind, altID, altID)
+			if err := e.emitStmts(b, timeoutArm.Body, depth+1); err != nil {
+				return err
+			}
+			fmt.Fprintf(b, "%s}\n", ind)
+		}
+		return nil
+	}
+
+	rrVar := fmt.Sprintf("_kd_alt_rr_%d", altID)
+	e.altRRDecls = append(e.altRRDecls, fmt.Sprintf("[[maybe_unused]] uint32_t %s = 0u;", rrVar))
+
+	fmt.Fprintf(b, "%s{ /* alt structured channel select on cooperative fibers (%d arms, default=%v, timeout=%v) */\n",
+		ind, len(chanArms), defaultArm != nil, timeoutArm != nil)
+	fmt.Fprintf(b, "%s    kd_fiber_sched_t *_kd_fs_%d = kd_fiber_default_sched();\n", ind, altID)
+
+	chVars := make([]string, len(chanArms))
+	valVars := make([]string, len(chanArms))
+	tmpVars := make([]string, len(chanArms))
+	elemTypes := make([]ir.Type, len(chanArms))
+	for i, arm := range chanArms {
+		if arm.Channel == nil || arm.Channel.Type().Kind != ir.TypeChan {
+			return fmt.Errorf("emit/c23: alt arm %d requires a chan<T> expression", i)
+		}
+		chTy := arm.Channel.Type()
+		elemTy := ir.TyI64
+		if chTy.Elem != nil && chTy.Elem.Kind != ir.TypeVoid {
+			elemTy = *chTy.Elem
+		}
+		elemTypes[i] = elemTy
+		chStr, err := e.emitExpr(arm.Channel)
+		if err != nil {
+			return err
+		}
+		chVars[i] = fmt.Sprintf("_kd_ach_%d_%d", altID, i)
+		fmt.Fprintf(b, "%s    %s %s = %s;\n", ind, e.cType(chTy), chVars[i], chStr)
+		if arm.IsSend {
+			vs, err := e.emitExpr(arm.SendVal)
+			if err != nil {
+				return err
+			}
+			valVars[i] = fmt.Sprintf("_kd_aval_%d_%d", altID, i)
+			fmt.Fprintf(b, "%s    %s %s = %s;\n", ind, e.cType(elemTy), valVars[i], vs)
+		} else if arm.IsRecv {
+			tmpVars[i] = fmt.Sprintf("_kd_atmp_%d_%d", altID, i)
+			fmt.Fprintf(b, "%s    %s %s = %s;\n", ind, e.cType(elemTy), tmpVars[i], e.zeroValue(elemTy))
+		}
+	}
+
+	fmt.Fprintf(b, "%s    const uint32_t _kd_astart_%d = %s++;\n", ind, altID, rrVar)
+	fmt.Fprintf(b, "%s    kd_fiber_alt_arm_t _kd_arms_%d[%d];\n", ind, altID, len(chanArms))
+	fmt.Fprintf(b, "%s    for (uint32_t _kd_ak_%d = 0u; _kd_ak_%d < %du; _kd_ak_%d++) {\n",
+		ind, altID, altID, len(chanArms), altID)
+	fmt.Fprintf(b, "%s        switch ((_kd_astart_%d + _kd_ak_%d) %% %du) {\n",
+		ind, altID, altID, len(chanArms))
+	for i, arm := range chanArms {
+		fmt.Fprintf(b, "%s        case %d:\n", ind, i)
+		fmt.Fprintf(b, "%s            _kd_arms_%d[_kd_ak_%d].ch = %s ? &%s->sync : NULL;\n", ind, altID, altID, chVars[i], chVars[i])
+		if arm.IsRecv {
+			fmt.Fprintf(b, "%s            _kd_arms_%d[_kd_ak_%d].buf = &%s;\n", ind, altID, altID, tmpVars[i])
+			fmt.Fprintf(b, "%s            _kd_arms_%d[_kd_ak_%d].op = KD_FIBER_ALT_RECV;\n", ind, altID, altID)
+		} else if arm.IsSend {
+			fmt.Fprintf(b, "%s            _kd_arms_%d[_kd_ak_%d].buf = &%s;\n", ind, altID, altID, valVars[i])
+			fmt.Fprintf(b, "%s            _kd_arms_%d[_kd_ak_%d].op = KD_FIBER_ALT_SEND;\n", ind, altID, altID)
+		} else {
+			fmt.Fprintf(b, "%s            _kd_arms_%d[_kd_ak_%d].buf = NULL;\n", ind, altID, altID)
+			fmt.Fprintf(b, "%s            _kd_arms_%d[_kd_ak_%d].op = 0u;\n", ind, altID, altID)
+		}
+		fmt.Fprintf(b, "%s            break;\n", ind)
+	}
+	fmt.Fprintf(b, "%s        default: break;\n", ind)
+	fmt.Fprintf(b, "%s        }\n", ind)
+	fmt.Fprintf(b, "%s    }\n", ind)
+
+	timeoutExpr := "-1"
+	if defaultArm != nil {
+		timeoutExpr = "0"
+	} else if timeoutArm != nil {
+		durStr, err := e.emitExpr(timeoutDur)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(b, "%s    int64_t _kd_adur_%d = (int64_t)(%s);\n", ind, altID, durStr)
+		fmt.Fprintf(b, "%s    if (_kd_adur_%d < 0) _kd_adur_%d = 0;\n", ind, altID, altID)
+		timeoutExpr = fmt.Sprintf("_kd_adur_%d", altID)
+	}
+
+	fmt.Fprintf(b, "%s    const int32_t _kd_arc_%d = kd_fiber_alt(_kd_fs_%d, _kd_arms_%d, %du, %s);\n",
+		ind, altID, altID, altID, len(chanArms), timeoutExpr)
+	fmt.Fprintf(b, "%s    if (_kd_arc_%d >= 0) {\n", ind, altID)
+	fmt.Fprintf(b, "%s        switch ((_kd_astart_%d + (uint32_t)_kd_arc_%d) %% %du) {\n",
+		ind, altID, altID, len(chanArms))
+	for i, arm := range chanArms {
+		fmt.Fprintf(b, "%s        case %d: {\n", ind, i)
+		if arm.IsRecv && arm.BindID >= 0 {
+			loc := e.curFunc.LocalByID(arm.BindID)
+			fmt.Fprintf(b, "%s            %s = %s;\n", ind, e.localRef(loc), tmpVars[i])
+		}
+		if err := e.emitStmts(b, arm.Body, depth+3); err != nil {
+			return err
+		}
+		fmt.Fprintf(b, "%s            break;\n", ind)
+		fmt.Fprintf(b, "%s        }\n", ind)
+	}
+	fmt.Fprintf(b, "%s        default: break;\n", ind)
+	fmt.Fprintf(b, "%s        }\n", ind)
+	if timeoutArm != nil && defaultArm == nil {
+		fmt.Fprintf(b, "%s    } else if (_kd_arc_%d == KD_FIBER_ALT_TIMEOUT || _kd_arc_%d == KD_FIBER_ALT_NONE) {\n",
+			ind, altID, altID)
+		if err := e.emitStmts(b, timeoutArm.Body, depth+2); err != nil {
+			return err
+		}
+	} else if defaultArm != nil {
+		fmt.Fprintf(b, "%s    } else {\n", ind)
+		if err := e.emitStmts(b, defaultArm.Body, depth+2); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(b, "%s    }\n", ind)
 	fmt.Fprintf(b, "%s}\n", ind)
 	return nil
 }

@@ -50,6 +50,8 @@ func run(args []string) int {
 		err = cmdSceneRender(rest)
 	case "run":
 		exitCode, err = cmdRun(rest)
+	case "eval", "-e":
+		exitCode, err = cmdEval(rest)
 	case "cell-run":
 		exitCode, err = cmdCellRun(rest)
 	case "check":
@@ -119,8 +121,8 @@ Usage:
   kuda <command> [flags] [args]
 
 Commands:
-  new <name> [--template=cli|cell|web|sci|scene3d]
-                          Scaffold a new kuda.toml multi-file project
+  new [--script] <name> [--template=cli|cell|web|sci|scene3d]
+                          Scaffold a kuda.toml project or executable #!/usr/bin/env -S kuda run script
   init [--template=cli|cell|web|sci|scene3d]
                           Initialize a kuda.toml project in the current directory
   doctor [--json]         Probe live toolchain health (go, ftlc, zig, clang, gcc, cells, Vulkan, naga, node, hypha, stdlib)
@@ -138,8 +140,10 @@ Commands:
                           Fail-closed production .kdm HTTP server (Nonce CSP L3, SRI, proof.json, webmcp.json)
   scene-render [--backend=auto|vulkan|metal|browser|mock] [--width 256] [--height 256] [-o frame.ppm|dir]
                           Render standalone scene3d on native GPU (Vulkan/Metal) or emit browser /gpu bundle
-  run <file.kd|dir|kuda.toml>
-                          Compile via C23 + ftlc -O3 and execute natively
+  run [--no-cache] <file.kd|-|dir|kuda.toml> [-- args...]
+                          Compile via C23 + ftlc -O3 (content-addressed cache) and execute with streaming stdio
+  eval, -e [--uses /io/stdout:wo] '<expr-or-stmts>'
+                          Evaluate a capability-safe Kuda one-liner through the cached native runtime
   cell-run <file.kd>      Compile & execute inside a hardened Tier-1 cells sandbox
   check [--locked] [--opt] <dir|file.kd|file.kdm|kuda.toml>
                           Incremental overlay Merkle check, .kdm safety/A11y check, multi-file project, or [workspace] verification

@@ -50,6 +50,7 @@ type CheckedFile struct {
 	CallTargets      map[*CallExpr]string
 	StructLitTypes   map[*StructLitExpr]string
 	EnumLitTypes     map[*ScopedIdentExpr]string
+	DotEnumTypes     map[*DotEnumExpr]string
 	MatchEnumTypes   map[*MatchExpr]string
 	ResolvedTypeRefs map[*TypeRef]ir.Type
 	Contracts        map[string]*FnContracts
@@ -165,6 +166,11 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 		wireLayouts, wdiags = CheckWireBitfields(origFile)
 		preDiags = append(preDiags, wdiags...)
 	}
+	if hasSOADecls(file) {
+		var sdiags []diag.Diagnostic
+		file, sdiags = desugarSOA(file)
+		preDiags = append(preDiags, sdiags...)
+	}
 
 	c := &checker{
 		cf: &CheckedFile{
@@ -182,6 +188,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 			CallTargets:      make(map[*CallExpr]string),
 			StructLitTypes:   make(map[*StructLitExpr]string),
 			EnumLitTypes:     make(map[*ScopedIdentExpr]string),
+			DotEnumTypes:     make(map[*DotEnumExpr]string),
 			MatchEnumTypes:   make(map[*MatchExpr]string),
 			ResolvedTypeRefs: make(map[*TypeRef]ir.Type),
 			Contracts:        make(map[string]*FnContracts),
@@ -1356,8 +1363,6 @@ func (c *checker) checkConstsAndGlobals() {
 
 	for id, gd := range c.cf.File.Globals {
 		ty := c.resolveType(gd.TypeRef)
-		valTy := c.checkExpr(gd.Value, nil, ty)
-		c.checkAssignable(gd.Pos, ty, valTy, "var "+gd.Name)
 		targets, _, _, _ := c.parseFnAttrs(gd.Attrs, gd.Name)
 		g := &ir.Global{
 			ID:      id,
@@ -1367,25 +1372,31 @@ func (c *checker) checkConstsAndGlobals() {
 			Targets: targets,
 			Pos:     gd.Pos,
 		}
-		if cv, ok := c.evalConstExpr(gd.Value, 0); ok {
-			switch cv.kind {
-			case constInt:
-				g.InitU64 = uint64(cv.i64)
-			case constFloat:
-				g.InitF64 = cv.f64
-			case constBool:
-				if cv.b {
-					g.InitU64 = 1
-				}
-			case constStr:
-				g.InitStr = cv.s
-				g.InitBytes = []byte(cv.s)
-			}
-		} else if sl, ok := gd.Value.(*StringLitExpr); ok {
-			g.InitStr = sl.Val
-			g.InitBytes = []byte(sl.Val)
-		} else if _, ok := gd.Value.(*NullLitExpr); ok {
+		if gd.Value == nil {
 			g.InitNull = true
+		} else {
+			valTy := c.checkExpr(gd.Value, nil, ty)
+			c.checkAssignable(gd.Pos, ty, valTy, "var "+gd.Name)
+			if cv, ok := c.evalConstExpr(gd.Value, 0); ok {
+				switch cv.kind {
+				case constInt:
+					g.InitU64 = uint64(cv.i64)
+				case constFloat:
+					g.InitF64 = cv.f64
+				case constBool:
+					if cv.b {
+						g.InitU64 = 1
+					}
+				case constStr:
+					g.InitStr = cv.s
+					g.InitBytes = []byte(cv.s)
+				}
+			} else if sl, ok := gd.Value.(*StringLitExpr); ok {
+				g.InitStr = sl.Val
+				g.InitBytes = []byte(sl.Val)
+			} else if _, ok := gd.Value.(*NullLitExpr); ok {
+				g.InitNull = true
+			}
 		}
 		c.cf.Globals[gd.Name] = g
 		c.cf.GlobalOrder = append(c.cf.GlobalOrder, g)
@@ -1563,14 +1574,29 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		if s.TypeRef != nil {
 			declared = c.resolveType(s.TypeRef)
 		}
-		valTy, valDepth := c.checkExprWithDepth(s.Value, ctx, declared)
+		var valTy ir.Type
+		var valDepth int
+		if s.Value == nil {
+			if s.TypeRef == nil {
+				c.errf(s.Pos, "KD2003", "add a type annotation or initializer expression",
+					"variable %q requires either a type annotation or an initializer", s.Name)
+				valTy = ir.TyInvalid
+			} else {
+				valTy = declared
+				valDepth = ctx.curArena
+			}
+		} else {
+			valTy, valDepth = c.checkExprWithDepth(s.Value, ctx, declared)
+			if s.TypeRef != nil {
+				c.checkAssignable(s.Pos, declared, valTy, "let "+s.Name)
+			}
+			// Consume linear Fid if transferred by value into new binding.
+			c.consumeIfLinearMove(ctx, s.Value)
+		}
 		ty := valTy
 		if s.TypeRef != nil {
-			c.checkAssignable(s.Pos, declared, valTy, "let "+s.Name)
 			ty = declared
 		}
-		// Consume linear Fid if transferred by value into new binding.
-		c.consumeIfLinearMove(ctx, s.Value)
 		b := &varBinding{
 			name:       s.Name,
 			ty:         ty,
@@ -1578,7 +1604,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 			pos:        s.Pos,
 			arenaDepth: valDepth,
 			declDepth:  ctx.curArena,
-			isLocalRef: isLocalAddressEscape(s.Value, ctx),
+			isLocalRef: s.Value != nil && isLocalAddressEscape(s.Value, ctx),
 		}
 		ctx.scope.vars[s.Name] = b
 		ctx.scope.order = append(ctx.scope.order, b)
@@ -1754,18 +1780,45 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		sc := newScope(ctx.scope, ctx.curArena, ctx.arenaNameMap[ctx.curArena])
 		var itemTy ir.Type = ir.TyUsize
 		if s.IsRange {
-			stTy := c.checkExpr(s.Start, ctx, ir.TyUsize)
-			enTy := c.checkExpr(s.End, ctx, stTy)
-			if stTy.IsInteger() {
-				itemTy = stTy
-			} else if enTy.IsInteger() {
-				itemTy = enTy
+			if isUntypedIntLit(s.Start) && !isUntypedIntLit(s.End) {
+				enTy := c.checkExpr(s.End, ctx, ir.TyInvalid)
+				exp := ir.TyUsize
+				if enTy.IsInteger() && !enTy.IsUnit() && enTy.Kind != ir.TypeEnum {
+					exp = enTy
+				}
+				stTy := c.checkExpr(s.Start, ctx, exp)
+				if exp != ir.TyUsize {
+					itemTy = exp
+				} else if stTy.IsInteger() {
+					itemTy = stTy
+				}
+			} else {
+				stTy := c.checkExpr(s.Start, ctx, ir.TyUsize)
+				enTy := c.checkExpr(s.End, ctx, stTy)
+				if stTy.IsInteger() {
+					itemTy = stTy
+				} else if enTy.IsInteger() {
+					itemTy = enTy
+				}
 			}
 		} else {
 			iterTy := c.checkExpr(s.Iter, ctx, ir.TyInvalid)
-			if (iterTy.Kind == ir.TypeSlice || iterTy.Kind == ir.TypeArray) && iterTy.Elem != nil {
+			if iterTy.Kind == ir.TypeStr {
+				itemTy = ir.TyU8
+			} else if (iterTy.Kind == ir.TypeSlice || iterTy.Kind == ir.TypeArray) && iterTy.Elem != nil {
 				itemTy = *iterTy.Elem
 			}
+		}
+		if s.Index != "" {
+			ib := &varBinding{
+				name:       s.Index,
+				ty:         ir.TyUsize,
+				pos:        s.Pos,
+				arenaDepth: ctx.curArena,
+				declDepth:  ctx.curArena,
+			}
+			sc.vars[s.Index] = ib
+			sc.order = append(sc.order, ib)
 		}
 		b := &varBinding{
 			name:       s.Item,
@@ -1776,6 +1829,9 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		}
 		sc.vars[s.Item] = b
 		sc.order = append(sc.order, b)
+		if s.IsPar {
+			c.checkParForRaces(s, ctx)
+		}
 		prev := ctx.scope
 		ctx.scope = sc
 		for _, sub := range s.Body.Stmts {
@@ -1783,6 +1839,15 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		}
 		c.checkLinearScopeExit(sc)
 		ctx.scope = prev
+
+	case *GuardStmt:
+		ct := c.checkExpr(s.Cond, ctx, ir.TyBool)
+		c.checkAssignable(s.Pos, ir.TyBool, ct, "guard condition")
+		c.checkBlock(ctx, s.Else, ir.TyVoid)
+		if !blockAlwaysDiverges(s.Else) {
+			c.errf(s.Pos, "KD2004", "end the `guard ... else` block with `return`, `break`, `continue`, or `fail`",
+				"`guard` else block must diverge on every path")
+		}
 
 	case *AltStmt:
 		for _, arm := range s.Arms {
@@ -2001,11 +2066,33 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 		}
 		if expected.IsInteger() && !expected.IsUnit() && expected.Kind != ir.TypeEnum {
 			ty = expected
+			c.checkIntLitFits(ex.Pos, ex.Val, false, expected)
 		} else if expected.IsFloat() {
 			ty = expected
 		} else {
 			ty = ir.TyI64
 		}
+
+	case *DotEnumExpr:
+		if expected.Kind != ir.TypeEnum {
+			c.errf(ex.Pos, "KD2004", "add an explicit enum type annotation or write `EnumName::"+ex.Variant+"`",
+				"cannot infer enum type for contextual variant `.%s`", ex.Variant)
+			ty = ir.TyInvalid
+			break
+		}
+		ed, ok := c.cf.Enums[expected.Name]
+		if !ok {
+			c.errf(ex.Pos, "KD2030", "", "unknown enum %s for contextual variant `.%s`", expected.Name, ex.Variant)
+			ty = ir.TyInvalid
+			break
+		}
+		if _, vok := ed.ByName[ex.Variant]; !vok {
+			c.errf(ex.Pos, "KD2030", "", "enum %s has no variant %q", ed.Name, ex.Variant)
+			ty = ir.TyInvalid
+			break
+		}
+		c.cf.DotEnumTypes[ex] = ed.Name
+		ty = expected
 
 	case *FloatLitExpr:
 		if ex.Suffix == "f32" {
@@ -2086,6 +2173,16 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 		ty, depth = c.checkExprWithDepth(ex.Inner, ctx, expected)
 
 	case *UnaryExpr:
+		if ex.Op == "-" {
+			if il, ok := ex.Operand.(*IntLitExpr); ok && il.Suffix == "" {
+				if expected.IsInteger() && !expected.IsUnit() && expected.Kind != ir.TypeEnum {
+					ty = expected
+					c.checkIntLitFits(ex.Pos, il.Val, true, expected)
+					c.cf.ExprTypes[ex.Operand] = ty
+					break
+				}
+			}
+		}
 		opTy, opDepth := c.checkExprWithDepth(ex.Operand, ctx, expected)
 		depth = opDepth
 		switch ex.Op {
@@ -2122,10 +2219,56 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 		}
 
 	case *BinaryExpr:
-		lTy, lD := c.checkExprWithDepth(ex.Left, ctx, expected)
+		if ex.Op == "??" {
+			lTy, lD := c.checkExprWithDepth(ex.Left, ctx, ir.TyInvalid)
+			var inner ir.Type
+			switch {
+			case lTy.Kind == ir.TypeOptional && lTy.Elem != nil:
+				inner = *lTy.Elem
+			case lTy.Kind == ir.TypeResult && lTy.Elem != nil:
+				inner = *lTy.Elem
+			case lTy.Kind == ir.TypeInvalid || lTy.Kind == ir.TypeAny:
+				inner = expected
+			default:
+				c.errf(ex.Pos, "KD2004", "left operand of `??` must be optional `?T` or result `!T`",
+					"cannot apply `??` to %s", lTy)
+				inner = ir.TyInvalid
+			}
+			rTy, rD := c.checkExprWithDepth(ex.Right, ctx, inner)
+			depth = maxInt(lD, rD)
+			if inner.Kind != ir.TypeInvalid && inner.Kind != ir.TypeAny {
+				c.checkAssignable(ex.Pos, inner, rTy, "`??` fallback")
+				ty = inner
+			} else {
+				ty = rTy
+			}
+			break
+		}
+		_, lIsDot := ex.Left.(*DotEnumExpr)
+		_, rIsDot := ex.Right.(*DotEnumExpr)
+		if (isUntypedIntLit(ex.Left) && !isUntypedIntLit(ex.Right)) || (lIsDot && !rIsDot && (ex.Op == "==" || ex.Op == "!=")) {
+			rExp := expected
+			if ex.Op == "==" || ex.Op == "!=" || isCompareOp(ex.Op) {
+				rExp = ir.TyInvalid
+			}
+			rTy, rD := c.checkExprWithDepth(ex.Right, ctx, rExp)
+			lExp := rTy
+			if lExp.Kind == ir.TypeInvalid || lExp.Kind == ir.TypeAny {
+				lExp = expected
+			}
+			lTy, lD := c.checkExprWithDepth(ex.Left, ctx, lExp)
+			depth = maxInt(lD, rD)
+			ty = c.checkBinaryOp(ex.Pos, ex.Op, lTy, rTy)
+			break
+		}
+		lExp := expected
+		if (ex.Op == "==" || ex.Op == "!=" || isCompareOp(ex.Op)) && expected.Kind == ir.TypeBool {
+			lExp = ir.TyInvalid
+		}
+		lTy, lD := c.checkExprWithDepth(ex.Left, ctx, lExp)
 		rExp := lTy
 		if rExp.Kind == ir.TypeInvalid || rExp.Kind == ir.TypeAny {
-			rExp = expected
+			rExp = lExp
 		}
 		rTy, rD := c.checkExprWithDepth(ex.Right, ctx, rExp)
 		depth = maxInt(lD, rD)
@@ -2574,18 +2717,17 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 		if retTy, retDepth, handled := c.checkDirectBuiltinCall(id, ex, ctx, expected); handled {
 			return retTy, retDepth
 		}
-		maxDepth := 0
-		for _, a := range ex.Args {
-			_, ad := c.checkExprWithDepth(a, ctx, ir.TyInvalid)
-			if ad > maxDepth {
-				maxDepth = ad
-			}
-			if id.Name == "clunk" {
-				c.consumeIfLinearMove(ctx, a)
-			}
-		}
 		if id.Name == "some" && len(ex.Args) == 1 {
-			return ir.OptionalOf(c.cf.ExprTypes[ex.Args[0]]), maxDepth
+			innerExp := ir.TyInvalid
+			if expected.Kind == ir.TypeOptional && expected.Elem != nil {
+				innerExp = *expected.Elem
+			}
+			at, ad := c.checkExprWithDepth(ex.Args[0], ctx, innerExp)
+			if innerExp.Kind != ir.TypeInvalid && innerExp.Kind != ir.TypeAny {
+				c.checkAssignable(ex.Args[0].ExprPos(), innerExp, at, "argument 1 of some")
+				return expected, ad
+			}
+			return ir.OptionalOf(at), ad
 		}
 		return ir.TyAny, 0
 	}
@@ -2778,6 +2920,97 @@ func (c *checker) recordBuiltinCapabilityCall(sc *ScopedIdentExpr, args []Expr, 
 	if req != nil && !ctx.scope.hasMountedCap(*req) {
 		ctx.directCaps = append(ctx.directCaps, *req)
 	}
+}
+
+func isUntypedIntLit(e Expr) bool {
+	il, ok := e.(*IntLitExpr)
+	return ok && il.Suffix == ""
+}
+
+func (c *checker) checkIntLitFits(pos ir.Pos, val uint64, neg bool, ty ir.Type) {
+	if neg {
+		switch ty.Kind {
+		case ir.TypeU8, ir.TypeU16, ir.TypeU32, ir.TypeU64, ir.TypeUsize:
+			if val > 0 {
+				c.errf(pos, "KD2004", "use a non-negative value or a signed integer type",
+					"integer literal -%d underflows unsigned type %s", val, ty)
+			}
+			return
+		}
+		var maxAbs uint64
+		switch ty.Kind {
+		case ir.TypeI8:
+			maxAbs = 128
+		case ir.TypeI16:
+			maxAbs = 32768
+		case ir.TypeI32:
+			maxAbs = 0x80000000
+		case ir.TypeI64, ir.TypeIsize:
+			maxAbs = 0x8000000000000000
+		default:
+			return
+		}
+		if val > maxAbs {
+			c.errf(pos, "KD2004", fmt.Sprintf("use a value in range -%d..=%d or a wider integer type", maxAbs, maxAbs-1),
+				"integer literal -%d overflows type %s", val, ty)
+		}
+		return
+	}
+	var max uint64
+	switch ty.Kind {
+	case ir.TypeU8:
+		max = 255
+	case ir.TypeU16:
+		max = 65535
+	case ir.TypeU32:
+		max = 0xFFFFFFFF
+	case ir.TypeU64, ir.TypeUsize:
+		return
+	case ir.TypeI8:
+		max = 127
+	case ir.TypeI16:
+		max = 32767
+	case ir.TypeI32:
+		max = 0x7FFFFFFF
+	case ir.TypeI64, ir.TypeIsize:
+		max = 0x7FFFFFFFFFFFFFFF
+	default:
+		return
+	}
+	if val > max {
+		c.errf(pos, "KD2004", fmt.Sprintf("use a value in range 0..=%d or a wider integer type", max),
+			"integer literal %d overflows type %s", val, ty)
+	}
+}
+
+func stmtAlwaysDiverges(st Stmt) bool {
+	switch s := st.(type) {
+	case *ReturnStmt, *BreakStmt, *ContinueStmt, *FailStmt:
+		return true
+	case *Block:
+		return blockAlwaysDiverges(s)
+	case *ExprStmt:
+		if ife, ok := s.Expr.(*IfExpr); ok && ife.Else != nil {
+			return blockAlwaysDiverges(ife.Then) && stmtAlwaysDiverges(ife.Else)
+		}
+	case *IfExpr:
+		if s.Else != nil {
+			return blockAlwaysDiverges(s.Then) && stmtAlwaysDiverges(s.Else)
+		}
+	}
+	return false
+}
+
+func blockAlwaysDiverges(b *Block) bool {
+	if b == nil {
+		return false
+	}
+	for _, st := range b.Stmts {
+		if stmtAlwaysDiverges(st) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *checker) checkBinaryOp(pos ir.Pos, op string, l, r ir.Type) ir.Type {
