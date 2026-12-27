@@ -148,6 +148,13 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 	if fn.Ret.Kind != ir.TypeVoid || !fn.IsPure() || fn.Task != nil || len(fn.AssertFacts) > 0 {
 		return fmt.Errorf("expected a pure void function without tasks or facts")
 	}
+	// Parameter IDs select descriptor fields in declaration order. The
+	// emitter can receive MIR directly, without a frontend validation pass.
+	for i, p := range fn.Params {
+		if p.ID != i {
+			return fmt.Errorf("parameter %s has ID %d, expected %d", p.Name, p.ID, i)
+		}
+	}
 	var reduce, deterministic bool
 	for _, a := range fn.Attrs {
 		switch a {

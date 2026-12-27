@@ -319,3 +319,19 @@ func TestRowResultScope(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectInvalidRowParameterIDs(t *testing.T) {
+	for _, attr := range []string{"", "@fastmath"} {
+		for _, id := range []int{-1, 0, 4, 6} {
+			src := strings.Replace(product, "@fastmath", attr, 1)
+			src = strings.Replace(src, "y: []mut f32)", "y: []mut f32, bias: f32)", 1)
+			mod := compile(t, src)
+			mod.Funcs[0].Params[3].ID = id
+			for _, groups := range []int{0, 5} {
+				if code, err := ptx.EmitWithGroups(mod, "sm_75", groups); err == nil || code != "" {
+					t.Fatalf("attr=%q groups=%d accepted scalar parameter ID %d", attr, groups, id)
+				}
+			}
+		}
+	}
+}
