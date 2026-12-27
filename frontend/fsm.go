@@ -559,3 +559,224 @@ func (l *lowerer) synthesizeFSMFuncs() {
 		})
 	}
 }
+
+// ── Typestate Linear Handles backed by @fsm Enums (KD3103 / KD3104) ───────────
+
+func (s *FSMSpec) isTerminal(state string) bool {
+	for _, t := range s.Terminals {
+		if t == state {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *FSMSpec) canTransition(from, to string) bool {
+	if s.AllowSelf && from == to {
+		return true
+	}
+	for _, e := range s.Edges {
+		if e.From == from && e.To == to {
+			return true
+		}
+	}
+	return false
+}
+
+type typestateTypeInfo struct {
+	structName    string
+	fsmEnum       string
+	stateParamIdx int // -1 when configured via @typestate(Enum)
+}
+
+func collectFSMSpecsFromAST(file *File) map[string]*FSMSpec {
+	specs := make(map[string]*FSMSpec)
+	for _, ed := range file.Enums {
+		if !hasFSMAttr(ed.Attrs) {
+			continue
+		}
+		validVariant := make(map[string]bool, len(ed.Variants))
+		for _, v := range ed.Variants {
+			validVariant[v.Name] = true
+		}
+		spec := &FSMSpec{EnumName: ed.Name, Pos: ed.Pos}
+		for _, attr := range ed.Attrs {
+			switch attr.Name {
+			case "fsm":
+				for _, arg := range attr.Args {
+					switch arg.Key {
+					case "initial":
+						val := strings.TrimSpace(arg.Value)
+						if validVariant[val] && spec.Initial == "" {
+							spec.Initial = val
+						}
+					case "terminal":
+						for _, nm := range splitFSMStateList(arg.Value) {
+							if validVariant[nm] {
+								spec.Terminals = append(spec.Terminals, nm)
+							}
+						}
+					case "allow_self":
+						spec.AllowSelf = strings.EqualFold(strings.TrimSpace(arg.Value), "true")
+					}
+				}
+			case "transition":
+				for _, arg := range attr.Args {
+					if !arg.IsStr {
+						continue
+					}
+					froms, tos, ok := parseFSMTransitionExpr(arg.Value)
+					if !ok {
+						continue
+					}
+					for _, from := range froms {
+						for _, to := range tos {
+							if validVariant[from] && validVariant[to] {
+								spec.Edges = append(spec.Edges, FSMEdge{From: from, To: to, Pos: arg.Pos})
+							}
+						}
+					}
+				}
+			}
+		}
+		if spec.Initial != "" {
+			specs[ed.Name] = spec
+		}
+	}
+	return specs
+}
+
+func collectTypestateTypes(file *File, linearTypes map[string]bool, fsmSpecs map[string]*FSMSpec) map[string]*typestateTypeInfo {
+	out := make(map[string]*typestateTypeInfo)
+	for _, sd := range file.Structs {
+		if !linearTypes[sd.Name] {
+			continue
+		}
+		// Form 1: @typestate(FSMEnum) on linear struct.
+		for _, attr := range sd.Attrs {
+			if attr.Name == "typestate" && len(attr.Args) > 0 {
+				enumName := strings.TrimSpace(attr.Args[0].Value)
+				if _, ok := fsmSpecs[enumName]; ok {
+					out[sd.Name] = &typestateTypeInfo{
+						structName:    sd.Name,
+						fsmEnum:       enumName,
+						stateParamIdx: -1,
+					}
+				}
+			}
+		}
+		// Form 2: linear struct Conn<S: FSMEnum>.
+		if _, exists := out[sd.Name]; !exists {
+			for i, tp := range sd.TypeParamSpecs {
+				for _, b := range tp.Bounds {
+					if _, ok := fsmSpecs[b]; ok {
+						out[sd.Name] = &typestateTypeInfo{
+							structName:    sd.Name,
+							fsmEnum:       b,
+							stateParamIdx: i,
+						}
+						break
+					}
+				}
+				if _, exists = out[sd.Name]; exists {
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+func extractTransitionAttr(attrs []Attr) (from, to string, ok bool) {
+	var hasFrom, hasTo bool
+	for _, attr := range attrs {
+		switch attr.Name {
+		case "transition":
+			if len(attr.Args) > 0 && attr.Args[0].IsStr {
+				froms, tos, parsed := parseFSMTransitionExpr(attr.Args[0].Value)
+				if parsed && len(froms) == 1 && len(tos) == 1 {
+					return froms[0], tos[0], true
+				}
+			}
+		case "from":
+			if len(attr.Args) > 0 {
+				from = strings.TrimSpace(attr.Args[0].Value)
+				hasFrom = from != ""
+			}
+		case "to":
+			if len(attr.Args) > 0 {
+				to = strings.TrimSpace(attr.Args[0].Value)
+				hasTo = to != ""
+			}
+		}
+	}
+	return from, to, hasFrom && hasTo
+}
+
+func (e *linearEnv) checkCallTransition(ex Expr) {
+	call, ok := ex.(*CallExpr)
+	if !ok {
+		return
+	}
+	var sig *FnDecl
+	var targetBinding *linearBinding
+
+	if fe, isField := call.Callee.(*FieldExpr); isField {
+		if recvID, isID := fe.Target.(*IdentExpr); isID {
+			targetBinding = e.lookup(recvID.Name)
+			if targetBinding != nil {
+				sig = e.fnSigs[targetBinding.typeName+"__"+fe.Field]
+			}
+		}
+	} else {
+		nm := exprCalleeName(call.Callee)
+		if nm != "" {
+			sig = e.fnSigs[strings.ReplaceAll(nm, "::", "__")]
+			if sig == nil {
+				sig = e.fnSigs[nm]
+			}
+		}
+		if len(call.Args) > 0 {
+			if argID, isID := call.Args[0].(*IdentExpr); isID {
+				targetBinding = e.lookup(argID.Name)
+			}
+		}
+	}
+
+	if targetBinding == nil || targetBinding.tsEnum == "" {
+		return
+	}
+	spec := e.fsmSpecs[targetBinding.tsEnum]
+	if spec == nil {
+		return
+	}
+
+	// Determine target state from @transition/@from+@to attrs or return generic arg Conn<State>.
+	toState := ""
+	if sig != nil {
+		if attrFrom, attrTo, hasAttr := extractTransitionAttr(sig.Attrs); hasAttr {
+			if targetBinding.tsState != "" && targetBinding.tsState != attrFrom {
+				e.errf(call.Pos, "KD3103",
+					fmt.Sprintf("call a transition valid from state %s::%s", targetBinding.tsEnum, targetBinding.tsState),
+					"illegal typestate transition on %q: expected state %s::%s, handle is in %s::%s",
+					targetBinding.name, targetBinding.tsEnum, attrFrom, targetBinding.tsEnum, targetBinding.tsState)
+				return
+			}
+			toState = attrTo
+		}
+		if toState == "" && sig.RetType != nil {
+			rt, _ := baseTypeName(sig.RetType)
+			if rt == targetBinding.typeName {
+				_, retState := e.initialTypestate(rt, sig.RetType)
+				toState = retState
+			}
+		}
+	}
+
+	if toState != "" && targetBinding.tsState != "" && !spec.canTransition(targetBinding.tsState, toState) {
+		e.errf(call.Pos, "KD3103",
+			fmt.Sprintf("follow a declared @transition edge on @fsm enum %s", targetBinding.tsEnum),
+			"illegal typestate transition %s::%s -> %s::%s on handle %q",
+			targetBinding.tsEnum, targetBinding.tsState, targetBinding.tsEnum, toState, targetBinding.name)
+	}
+}

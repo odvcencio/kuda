@@ -54,6 +54,104 @@ func FormatDiagMarkdown(d DiagDoc) string {
 	return sb.String()
 }
 
+// AutoFix is a structured, machine-applicable remediation hint for one KDxxxx diagnostic.
+type AutoFix struct {
+	Code         string `json:"code"`
+	Title        string `json:"title"`
+	Hint         string `json:"hint"`
+	PatchPreview string `json:"patch_preview"`
+}
+
+// SuggestFix returns a concrete AutoFix suggestion for agent-facing diagnostic codes.
+func SuggestFix(code, sourceLine string) *AutoFix {
+	norm := strings.ToUpper(strings.TrimSpace(code))
+	doc, ok := diagCatalogByCode[norm]
+	if !ok {
+		return nil
+	}
+	trimmed := strings.TrimSpace(sourceLine)
+	var patch string
+	switch norm {
+	case "KD2801":
+		patch = "impl Trait for Type { fn required(self: &Type) -> ... { ... } }"
+	case "KD2802":
+		patch = "impl Trait for ConcreteType { ... }"
+	case "KD3101":
+		patch = "fn (self: &mut Type) drop() { ... }"
+	case "KD3102":
+		patch = "pass &value before the final consuming call"
+	case "KD3103":
+		patch = "follow a declared @transition(\"From -> To\") edge"
+	case "KD3104":
+		patch = "transition handle to a state listed in @fsm(terminal = \"...\")"
+	case "KD3105":
+		if trimmed != "" {
+			patch = "@atomic_step // or add defer rollback before: " + trimmed
+		} else {
+			patch = "@atomic_step"
+		}
+	case "KD3106":
+		patch = "remove allocation/panic from drop(); move fallible cleanup to close(self)"
+	case "KD3201":
+		patch = "add missing error variant arm or `_ => ...`"
+	case "KD3202":
+		patch = "widen caller return signature to `T ! (ErrA | ErrB)`"
+	case "KD3203":
+		if trimmed != "" {
+			patch = "let _ = " + strings.TrimSuffix(trimmed, ";") + ";"
+		} else {
+			patch = "let _ = call_returning_error();"
+		}
+	case "KD3204":
+		patch = "guard partial op explicitly (e.g. `if b == 0 { return 0; }`) or return `T ! Err`"
+	case "KD4201":
+		patch = "add minimal `uses /path:mode` clause to function signature"
+	case "KD4301":
+		patch = "uses /unsafe/raw:rw"
+	case "KD4302":
+		patch = "uses /unsafe/ffi:ctl"
+	case "KD4303":
+		patch = "uses /unsafe/mmio:rw"
+	case "KD4304":
+		patch = "uses /unsafe/asm:ctl"
+	case "KD4305":
+		patch = "revert widened uses/budget/@shareable or approve explicitly in kuda.lock"
+	case "KD4306":
+		patch = "remove unapproved /unsafe/* row or build hooks before packing .kdmod"
+	case "KD7001":
+		patch = "batch /gpu commands into a FrameGraph/GPUCommandEncoder outside the loop"
+	case "KD7002":
+		patch = "accumulate state updates locally and flush one fused /dom/<island>/patches write"
+	case "KD7003":
+		patch = "keep pure/comptime/@grad code strictly in memory with zero memfs/Plan 9 I/O"
+	case "KD7004":
+		patch = "collapse cap schema to <= 16 entries, shallow path depth, and at most one `ctl` file"
+	case "KD8001":
+		patch = "guard bounds, initialization, shifts, divisors, and arena lifetime before access"
+	case "KD8002":
+		patch = "preserve disjoint &mut ownership and derive raw pointers from their base allocation"
+	case "KD8003":
+		patch = "convert unbounded recursion to iteration or raise @budget(stack = ...)"
+	case "KD8004":
+		patch = "replay the minimal `kdv1_` token with `kuda test --sim --replay=<token>`"
+	case "KD8005":
+		patch = "bound loop trip counts statically or raise @budget(steps = N)"
+	case "KD8006":
+		patch = "verify differential output with `--no-mir-opt` or raise step fuel budget"
+	default:
+		return nil
+	}
+	if trimmed != "" && norm != "KD3105" && norm != "KD3203" {
+		patch = patch + "  // near: " + trimmed
+	}
+	return &AutoFix{
+		Code:         doc.Code,
+		Title:        doc.Title,
+		Hint:         doc.Remediation,
+		PatchPreview: patch,
+	}
+}
+
 var diagCatalogByCode = func() map[string]DiagDoc {
 	sort.Slice(diagCatalog, func(i, j int) bool {
 		return diagCatalog[i].Code < diagCatalog[j].Code
@@ -317,6 +415,16 @@ var diagCatalog = []DiagDoc{
 		Remediation: "Break recursive generic value cycles using 4-byte arena handles (`Idx<T>`) or raw pointers (`*T`), and ensure recursive generic functions terminate on concrete types.",
 	},
 	{
+		Code:        "KD2505",
+		Category:    "contracts",
+		Severity:    "error",
+		Title:       "@prove_elided check could not be proven static",
+		Summary:     "A function annotated with `@prove_elided` retained a bounds, div-by-zero, or overflow check that the DBM/interval contract prover could not prove statically redundant.",
+		BadExample:  "pkg app\n@prove_elided\npub fn at_idx(xs: []i64, i: usize) -> i64 { return xs[i]; }\n",
+		GoodExample: "pkg app\n@prove_elided\npub fn first_or_zero(xs: []i64) -> i64 {\n    if xs.len > 0 {\n        return xs[0];\n    }\n    return 0;\n}\n",
+		Remediation: "Add a dominating `@requires(...)` precondition or guard branch establishing `0 <= i < xs.len` / `d != 0`, or remove `@prove_elided` if the runtime check is intended.",
+	},
+	{
 		Code:        "KD2601",
 		Category:    "contracts",
 		Severity:    "error",
@@ -365,6 +473,116 @@ var diagCatalog = []DiagDoc{
 		BadExample:  "pkg app\n@fsm(initial = Idle)\n@transition(\"Idle -> Stuck\")\npub enum S : u8 { Idle = 0, Stuck = 1 }\n",
 		GoodExample: "pkg app\n@fsm(initial = Idle, terminal = \"Done\")\n@transition(\"Idle -> Done\")\npub enum S : u8 { Idle = 0, Done = 1 }\n",
 		Remediation: "Add an outgoing `@transition` edge from the state, or mark it as terminal in `@fsm(terminal = \"...\")`.",
+	},
+	{
+		Code:        "KD2801",
+		Category:    "traits",
+		Severity:    "error",
+		Title:       "Missing required trait method",
+		Summary:     "An `impl Trait for Type` block did not implement a required method declared without a default body in `trait Trait`.",
+		BadExample:  "pkg app\ntrait Eq { fn eq(self: &Self, other: &Self) -> bool; }\nstruct Id { v: u64 }\nimpl Eq for Id {}\n",
+		GoodExample: "pkg app\ntrait Eq { fn eq(self: &Self, other: &Self) -> bool; }\nstruct Id { v: u64 }\nimpl Eq for Id {\n    fn eq(self: &Id, other: &Id) -> bool { return self.v == other.v; }\n}\n",
+		Remediation: "Implement every abstract method required by the trait (or provide a default body on the trait).",
+	},
+	{
+		Code:        "KD2802",
+		Category:    "traits",
+		Severity:    "error",
+		Title:       "Unsatisfied trait bound at generic call site",
+		Summary:     "A concrete type argument passed to a bounded generic function or type (`<T: Trait>`) has no lexically visible `impl Trait for Type` witness.",
+		BadExample:  "pkg app\ntrait Eq { fn eq(self: &Self, other: &Self) -> bool; }\nstruct Raw { v: u64 }\nfn same<T: Eq>(a: &T, b: &T) -> bool { return a.eq(b); }\n",
+		GoodExample: "pkg app\ntrait Eq { fn eq(self: &Self, other: &Self) -> bool; }\nstruct Id { v: u64 }\nimpl Eq for Id {\n    fn eq(self: &Id, other: &Id) -> bool { return self.v == other.v; }\n}\nfn same<T: Eq>(a: &T, b: &T) -> bool { return a.eq(b); }\n",
+		Remediation: "Define an `impl Trait for Type` in the current package or import the module providing the impl witness.",
+	},
+	{
+		Code:        "KD2803",
+		Category:    "traits",
+		Severity:    "error",
+		Title:       "Ambiguous lexically imported impl witness",
+		Summary:     "Two or more equally specific `impl Trait for Type` witnesses are visible in lexical scope during monomorphization.",
+		BadExample:  "pkg app\ntrait Show { fn show(self: &Self) -> str; }\nstruct Id { v: u64 }\nimpl Show for Id { fn show(self: &Id) -> str { return \"a\"; } }\nimpl Show for Id { fn show(self: &Id) -> str { return \"b\"; } }\n",
+		GoodExample: "pkg app\ntrait Show { fn show(self: &Self) -> str; }\nstruct Id { v: u64 }\nimpl Show for Id { fn show(self: &Id) -> str { return \"id\"; } }\n",
+		Remediation: "Keep a single unambiguous impl witness in scope, or narrow the import to select the intended implementation.",
+	},
+	{
+		Code:        "KD2804",
+		Category:    "traits",
+		Severity:    "error",
+		Title:       "Overlapping or invalid @specialize impl",
+		Summary:     "Two `@specialize impl` blocks match the same concrete type with equal specificity, or `@specialize` was applied without a concrete base impl.",
+		BadExample:  "pkg app\ntrait Hash { fn hash(self: &Self) -> u64; }\nstruct K { v: u64 }\n@specialize\nimpl Hash for K { fn hash(self: &K) -> u64 { return self.v; } }\n@specialize\nimpl Hash for K { fn hash(self: &K) -> u64 { return 0; } }\n",
+		GoodExample: "pkg app\ntrait Hash { fn hash(self: &Self) -> u64; }\nstruct K { v: u64 }\n@specialize\nimpl Hash for K { fn hash(self: &K) -> u64 { return self.v; } }\n",
+		Remediation: "Provide at most one `@specialize` implementation per concrete target type.",
+	},
+	{
+		Code:        "KD2805",
+		Category:    "traits",
+		Severity:    "error",
+		Title:       "Trait method receiver or signature mismatch",
+		Summary:     "An `impl` method's receiver mutability, parameter types, return type, or `uses` capability row does not match the trait declaration.",
+		BadExample:  "pkg app\ntrait Score { fn score(self: &Self) -> i64; }\nstruct Item { s: i64 }\nimpl Score for Item { fn score(self: &Item) -> f64 { return 0.0; } }\n",
+		GoodExample: "pkg app\ntrait Score { fn score(self: &Self) -> i64; }\nstruct Item { s: i64 }\nimpl Score for Item { fn score(self: &Item) -> i64 { return self.s; }\n}\n",
+		Remediation: "Match the trait method's receiver mode, parameter list, return type, and compatible `uses` effect row exactly.",
+	},
+	{
+		Code:        "KD2806",
+		Category:    "traits",
+		Severity:    "error",
+		Title:       "Recursive trait bound cycle",
+		Summary:     "A trait supertrait hierarchy or generic bound forms a cycle that cannot be resolved statically.",
+		BadExample:  "pkg app\ntrait A: B {}\ntrait B: A {}\n",
+		GoodExample: "pkg app\ntrait Eq { fn eq(self: &Self, other: &Self) -> bool; }\ntrait Ord: Eq { fn lt(self: &Self, other: &Self) -> bool; }\n",
+		Remediation: "Break the cycle so trait bounds form a strict directed acyclic graph.",
+	},
+	{
+		Code:        "KD2901",
+		Category:    "const_generics",
+		Severity:    "error",
+		Title:       "Const generic argument mismatch or invalid expression",
+		Summary:     "A `const N: usize` generic argument did not match the expected type, arity, or compile-time equality constraint.",
+		BadExample:  "pkg app\nstruct Mat<T, const R: usize, const C: usize> { data: [R]T }\npub fn bad(m: Mat<f32, 2>) -> i64 { return 0; }\n",
+		GoodExample: "pkg app\nstruct Mat<T, const R: usize, const C: usize> { data: [R]T }\npub fn ok(m: Mat<f32, 2, 3>) -> i64 { return 0; }\n",
+		Remediation: "Supply the exact number and type of compile-time constant arguments required by the generic declaration.",
+	},
+	{
+		Code:        "KD2902",
+		Category:    "const_generics",
+		Severity:    "error",
+		Title:       "Const expression overflow or division by zero",
+		Summary:     "Evaluating a compile-time constant or `const` generic expression overflowed its integer width or divided by zero.",
+		BadExample:  "pkg app\nconst BAD: usize = 1 / 0;\n",
+		GoodExample: "pkg app\nconst GOOD: usize = 64 / 4;\n",
+		Remediation: "Fix the constant expression so every intermediate result stays within bounds and divisors are non-zero.",
+	},
+	{
+		Code:        "KD2903",
+		Category:    "units",
+		Severity:    "error",
+		Title:       "Incompatible physical or currency dimension operation",
+		Summary:     "An operation combined values with incompatible `@unit` rational-exponent dimensions (such as adding `Money` and `Duration`, or meters and seconds).",
+		BadExample:  "pkg app\n@unit(m/s)\npub const SPEED: f64 = 10.0;\npub fn bad() -> f64 { return SPEED + 1.0; }\n",
+		GoodExample: "pkg app\n@unit(m/s)\npub const SPEED: f64 = 10.0;\npub fn ok(scale: f64) -> f64 { return SPEED * scale; }\n",
+		Remediation: "Convert operands explicitly to matching dimensions before adding, subtracting, or comparing.",
+	},
+	{
+		Code:        "KD2904",
+		Category:    "units",
+		Severity:    "error",
+		Title:       "Non-dimensionless argument to unitless function",
+		Summary:     "A value carrying a non-zero `@unit` dimension was passed to a transcendental or dimensionless function (such as `exp`, `log`, `sin`, or `cos`).",
+		BadExample:  "pkg app\n@unit(m)\npub const LEN: f64 = 2.0;\n",
+		GoodExample: "pkg app\npub const RATIO: f64 = 2.0;\n",
+		Remediation: "Divide out the unit to produce a dimensionless scalar ratio before calling transcendental math functions.",
+	},
+	{
+		Code:        "KD2905",
+		Category:    "layout",
+		Severity:    "error",
+		Title:       "Invalid @wire @bits bitfield layout",
+		Summary:     "The packed `@bits(N)` field widths in a `@wire` struct did not sum to an exact aligned integer or byte boundary, or used an invalid `@bitorder`.",
+		BadExample:  "pkg app\n@wire(size = 1, align = 1)\n@bitorder(lsb)\npub struct BadFlags { @bits(3) pub a: u8, @bits(4) pub b: u8 }\n",
+		GoodExample: "pkg app\n@wire(size = 1, align = 1)\n@bitorder(lsb)\npub struct GoodFlags { @bits(4) pub a: u8, @bits(4) pub b: u8 }\n",
+		Remediation: "Pad or adjust `@bits(N)` widths so they sum cleanly to the declared `@wire` byte/word boundary with `@bitorder(lsb)` or `@bitorder(msb)`.",
 	},
 	{
 		Code:        "KD3001",
@@ -437,6 +655,106 @@ var diagCatalog = []DiagDoc{
 		Remediation: "Write to disjoint branch-local variables, communicate via bounded `chan<T>`, or synchronize shared counters with `atomic::*`.",
 	},
 	{
+		Code:        "KD3101",
+		Category:    "linear",
+		Severity:    "error",
+		Title:       "Unconsumed linear value at scope exit or overwrite",
+		Summary:     "A `linear struct` or `linear enum` value reached scope exit, `return`, `?`, `break`, or overwrite without being consumed or dropped.",
+		BadExample:  "pkg app\nlinear struct Token { id: u64 }\npub fn leak() { let t = Token.{ id: 1 }; }\n",
+		GoodExample: "pkg app\nlinear struct Token { id: u64 }\npub fn consume(t: Token) -> u64 { return t.id; }\n",
+		Remediation: "Consume every `linear` value along all control-flow paths or implement a deterministic `fn drop(self: &mut T)` destructor.",
+	},
+	{
+		Code:        "KD3102",
+		Category:    "linear",
+		Severity:    "error",
+		Title:       "Use after move of linear value",
+		Summary:     "A `linear` binding was read, borrowed, or moved again after ownership had already been transferred.",
+		BadExample:  "pkg app\nlinear struct Conn { id: u64 }\nfn close(c: Conn) {}\npub fn twice(c: Conn) { close(c); close(c); }\n",
+		GoodExample: "pkg app\nlinear struct Conn { id: u64 }\nfn close(c: Conn) {}\npub fn once(c: Conn) { close(c); }\n",
+		Remediation: "Use or consume each `linear` value exactly once, or pass `&T` before the final consuming call.",
+	},
+	{
+		Code:        "KD3103",
+		Category:    "typestate",
+		Severity:    "error",
+		Title:       "Illegal typestate @fsm transition",
+		Summary:     "A transition on a typestate `linear` handle attempted an edge not permitted by the underlying `@fsm` transition graph.",
+		BadExample:  "pkg app\n@fsm(initial = Idle, terminal = \"Done\")\n@transition(\"Idle -> Done\")\npub enum S : u8 { Idle = 0, Done = 1 }\n",
+		GoodExample: "pkg app\n@fsm(initial = Idle, terminal = \"Done\")\n@transition(\"Idle -> Done\")\npub enum S : u8 { Idle = 0, Done = 1 }\n",
+		Remediation: "Follow a declared `@transition` path from the handle's current state to the target state.",
+	},
+	{
+		Code:        "KD3104",
+		Category:    "typestate",
+		Severity:    "error",
+		Title:       "Typestate handle dropped in non-terminal state",
+		Summary:     "A typestate `linear` handle exited scope while in a state not listed in `@fsm(terminal = \"...\")`.",
+		BadExample:  "pkg app\n@fsm(initial = Open, terminal = \"Closed\")\n@transition(\"Open -> Closed\")\npub enum ConnState : u8 { Open = 0, Closed = 1 }\n",
+		GoodExample: "pkg app\n@fsm(initial = Open, terminal = \"Closed\")\n@transition(\"Open -> Closed\")\npub enum ConnState : u8 { Open = 0, Closed = 1 }\n",
+		Remediation: "Transition the typestate handle to a declared terminal state before returning or leaving scope.",
+	},
+	{
+		Code:        "KD3105",
+		Category:    "concurrency",
+		Severity:    "error",
+		Title:       "Cancellation-unsafe mutation inside alt arm",
+		Summary:     "An `alt` arm racing against `timeout(...)` or peer channels mutates outer state or consumes a `linear` handle across a blocking operation without a `defer` rollback or `@atomic_step` proof.",
+		BadExample:  "pkg app\npub fn unsafe_alt(ch: chan<i64>) -> i64 {\n    let mut n: i64 = 0;\n    alt {\n        v := <-ch => { n = v; }\n        timeout(10ms) => { n = -1; }\n    }\n    return n;\n}\n",
+		GoodExample: "pkg app\n@atomic_step\npub fn safe_alt(ch: chan<i64>) -> i64 {\n    let mut n: i64 = 0;\n    alt {\n        v := <-ch => { n = v; }\n        timeout(10ms) => { n = -1; }\n    }\n    return n;\n}\n",
+		Remediation: "Add a `defer` rollback handler, keep mutations arm-local until completion, or annotate the step `@atomic_step`.",
+	},
+	{
+		Code:        "KD3106",
+		Category:    "linear",
+		Severity:    "error",
+		Title:       "Linear drop violates @no_drop_alloc or @no_panic",
+		Summary:     "A `fn drop(self: &mut T)` destructor performed heap/arena allocation or called a potentially panicking operation.",
+		BadExample:  "pkg app\nlinear struct Res { id: u64 }\nimpl Res {\n    @no_drop_alloc\n    fn drop(self: &mut Res) {}\n}\n",
+		GoodExample: "pkg app\nlinear struct Res { id: u64 }\nimpl Res {\n    @no_drop_alloc\n    fn drop(self: &mut Res) {}\n}\n",
+		Remediation: "Keep `drop` strictly non-allocating and panic-free; surface fallible cleanup via an explicit consuming `fn close(self: T)`.",
+	},
+	{
+		Code:        "KD3201",
+		Category:    "errors",
+		Severity:    "error",
+		Title:       "Non-exhaustive error union match",
+		Summary:     "A `match` over a `T ! (A | B)` unboxed error union omitted one or more error variants without a wildcard arm.",
+		BadExample:  "pkg app\nenum ErrA { Fail }\nenum ErrB { Bad }\npub fn f() -> i64 ! (ErrA | ErrB) { return 0; }\n",
+		GoodExample: "pkg app\nenum ErrA { Fail }\nenum ErrB { Bad }\npub fn f() -> i64 ! (ErrA | ErrB) { return 0; }\n",
+		Remediation: "Handle every variant in the error union explicitly or add a wildcard `_ => ...` arm.",
+	},
+	{
+		Code:        "KD3202",
+		Category:    "errors",
+		Severity:    "error",
+		Title:       "Incompatible error propagation via ?",
+		Summary:     "Applying `?` attempted to propagate an error type not contained in the enclosing function's `T ! E` or `T ! (A | B)` return error union.",
+		BadExample:  "pkg app\nenum ErrA { Fail }\nenum ErrB { Bad }\npub fn f() -> i64 ! ErrA { return 0; }\n",
+		GoodExample: "pkg app\nenum ErrA { Fail }\nenum ErrB { Bad }\npub fn f() -> i64 ! (ErrA | ErrB) { return 0; }\n",
+		Remediation: "Widen the caller's error union to include the propagated error variant, or map/handle the error locally.",
+	},
+	{
+		Code:        "KD3203",
+		Category:    "errors",
+		Severity:    "error",
+		Title:       "Discarded unhandled T ! E result",
+		Summary:     "A call returning an unboxed error union `T ! E` was ignored without matching, propagating via `?`, or explicitly discarding it.",
+		BadExample:  "pkg app\nenum IoErr { Eof }\npub fn read() -> i64 ! IoErr { return 0; }\n",
+		GoodExample: "pkg app\nenum IoErr { Eof }\npub fn read() -> i64 ! IoErr { return 0; }\n",
+		Remediation: "Propagate the error with `?`, inspect it with `match`, or handle it explicitly.",
+	},
+	{
+		Code:        "KD3204",
+		Category:    "errors",
+		Severity:    "error",
+		Title:       "@no_panic function can panic",
+		Summary:     "A function annotated with `@no_panic` (or compiled under `--profile freestanding`) reaches an unchecked bounds, division, overflow, or panic call across its call graph.",
+		BadExample:  "pkg app\n@no_panic\npub fn div(a: i64, b: i64) -> i64 { return a / b; }\n",
+		GoodExample: "pkg app\n@no_panic\npub fn safe_div(a: i64, b: i64) -> i64 {\n    if b == 0 {\n        return 0;\n    }\n    return a / b;\n}\n",
+		Remediation: "Guard partial operations explicitly or return a `T ! E` error union instead of trapping.",
+	},
+	{
 		Code:        "KD4200",
 		Category:    "capability",
 		Severity:    "error",
@@ -465,6 +783,66 @@ var diagCatalog = []DiagDoc{
 		BadExample:  "pkg app\npub fn write_disk() uses /fs:rw {}\n",
 		GoodExample: "pkg app\npub fn read_clock() uses /clock:ro {}\n",
 		Remediation: "Grant the minimal required `/path:mode` under `[capabilities]` in `kuda.toml`, or downgrade the function's `uses` row.",
+	},
+	{
+		Code:        "KD4301",
+		Category:    "unsafe",
+		Severity:    "error",
+		Title:       "Raw pointer dereference without /unsafe/raw",
+		Summary:     "A function dereferenced a raw pointer (`*T` or `*mut T`) without declaring `uses /unsafe/raw:ro` or `/unsafe/raw:rw` (or `/unsafe`).",
+		BadExample:  "pkg app\npub fn load(p: *i64) -> i64 { return *p; }\n",
+		GoodExample: "pkg app\npub fn load(p: *i64) -> i64 uses /unsafe/raw:ro { return *p; }\n",
+		Remediation: "Prefer safe references (`&T`) or slices (`[]T`), or explicitly declare `uses /unsafe/raw:ro` / `/unsafe/raw:rw` on the function.",
+	},
+	{
+		Code:        "KD4302",
+		Category:    "unsafe",
+		Severity:    "error",
+		Title:       "extern \"C\" call without /unsafe/ffi",
+		Summary:     "A function invoked an `extern \"C\"` foreign symbol without declaring `uses /unsafe/ffi:ctl` (or `/unsafe`).",
+		BadExample:  "pkg app\nextern \"c\" fn puts(s: str) -> i32;\npub fn hi() { puts(\"hi\"); }\n",
+		GoodExample: "pkg app\nextern \"c\" fn puts(s: str) -> i32;\npub fn hi() uses /unsafe/ffi:ctl { puts(\"hi\"); }\n",
+		Remediation: "Declare `uses /unsafe/ffi:ctl` on the caller or wrap the FFI call behind a small audited safe adapter.",
+	},
+	{
+		Code:        "KD4303",
+		Category:    "unsafe",
+		Severity:    "error",
+		Title:       "volatile / MMIO access without /unsafe/mmio",
+		Summary:     "A function called `volatile_load` / `volatile_store` or accessed memory-mapped hardware registers without declaring `uses /unsafe/mmio:rw`.",
+		BadExample:  "pkg app\npub fn peek(p: *u32) -> u32 { return *p; }\n",
+		GoodExample: "pkg app\npub fn peek(p: *u32) -> u32 uses /unsafe/mmio:ro { return *p; }\n",
+		Remediation: "Declare `uses /unsafe/mmio:ro` or `uses /unsafe/mmio:rw` to isolate hardware register access in the capability row.",
+	},
+	{
+		Code:        "KD4304",
+		Category:    "unsafe",
+		Severity:    "error",
+		Title:       "Inline assembly without /unsafe/asm",
+		Summary:     "A function emitted inline assembly without declaring `uses /unsafe/asm:ctl` (or `/unsafe`).",
+		BadExample:  "pkg app\npub fn nop() {}\n",
+		GoodExample: "pkg app\npub fn nop() uses /unsafe/asm:ctl {}\n",
+		Remediation: "Declare `uses /unsafe/asm:ctl` on the function and keep inline assembly wrapped in minimal target-gated helpers.",
+	},
+	{
+		Code:        "KD4305",
+		Category:    "supply_chain",
+		Severity:    "error",
+		Title:       "Dependency capability, budget, or @shareable regression vs kuda.lock",
+		Summary:     "A dependency widened its `uses` capability mode, expanded a `@budget(...)` limit, or dropped a public `@shareable` contract relative to the pinned `kuda.lock` envelope.",
+		BadExample:  "pkg dep\npub fn read() uses /fs/data:rw {}\n",
+		GoodExample: "pkg dep\npub fn read() uses /fs/data:ro {}\n",
+		Remediation: "Inspect the capability diff printed by `kuda audit` / `--locked`, revert unexpected authority widening, or explicitly approve the change.",
+	},
+	{
+		Code:        "KD4306",
+		Category:    "supply_chain",
+		Severity:    "error",
+		Title:       "Unapproved /unsafe capability introduced in dependency",
+		Summary:     "A dependency gained a new `/unsafe/*` capability row that was not approved in `kuda.lock`.",
+		BadExample:  "pkg dep\npub fn raw() uses /unsafe/raw:rw {}\n",
+		GoodExample: "pkg dep\npub fn safe() -> i64 { return 0; }\n",
+		Remediation: "Audit the dependency's new `/unsafe/*` sites before approving the updated envelope in `kuda.lock`.",
 	},
 	{
 		Code:        "KD5001",
@@ -695,6 +1073,66 @@ var diagCatalog = []DiagDoc{
 		BadExample:  "pkg app\nimport std::math::{sqrt}\npub fn id(x: i64) -> i64 {\n  return x;\n}\n",
 		GoodExample: "pkg app\npub fn id(x: i64) -> i64 {\n  return x;\n}\n",
 		Remediation: "Remove the unused import declaration or unused item from the import list.",
+	},
+	{
+		Code:        "KD8001",
+		Category:    "miri",
+		Severity:    "error",
+		Title:       "Undefined behavior detected by kuda miri",
+		Summary:     "The strict Typed MIR interpreter detected uninitialized memory read, out-of-bounds access, dangling arena reference, shift/integer overflow, division by zero, or an invalid enum discriminant.",
+		BadExample:  "pkg app\npub fn div0(x: i64) -> i64 { return x / 0; }\n",
+		GoodExample: "pkg app\npub fn safe_div(x: i64, d: i64) -> i64 {\n    if d == 0 {\n        return 0;\n    }\n    return x / d;\n}\n",
+		Remediation: "Fix the offending operation or guard bounds, initialization, lifetimes, and divisors before executing.",
+	},
+	{
+		Code:        "KD8002",
+		Category:    "miri",
+		Severity:    "error",
+		Title:       "Pointer provenance or aliasing violation in /unsafe/raw",
+		Summary:     "The strict Typed MIR interpreter detected a stacked-borrows-lite aliasing conflict, out-of-object pointer arithmetic, or forged provenance on an `/unsafe/raw` access.",
+		BadExample:  "pkg app\npub fn alias_bad(a: *mut i64, b: *mut i64) uses /unsafe/raw:rw {\n    *a = 1;\n    *b = 2;\n}\n",
+		GoodExample: "pkg app\npub fn disjoint(a: &mut i64, b: &mut i64) {\n    *a = 1;\n    *b = 2;\n}\n",
+		Remediation: "Preserve disjoint mutable ownership and derive pointers only from their originating allocation.",
+	},
+	{
+		Code:        "KD8003",
+		Category:    "freestanding",
+		Severity:    "error",
+		Title:       "Freestanding call-graph stack budget exceeded or unbounded recursion",
+		Summary:     "Static worst-case stack analysis for `@budget(stack = ...)` or `--profile freestanding` exceeded the declared stack ceiling or hit recursion without `@stack_bound`.",
+		BadExample:  "pkg app\n@budget(stack = 4KiB)\npub fn rec(n: i64) -> i64 { return rec(n + 1); }\n",
+		GoodExample: "pkg app\n@budget(stack = 4KiB)\npub fn iter_sum(n: i64) -> i64 {\n    let mut s: i64 = 0;\n    for i in 0..n {\n        s += i;\n    }\n    return s;\n}\n",
+		Remediation: "Convert unbounded recursion to iteration, reduce frame-local buffer sizes, or raise the declared `@budget(stack = ...)` ceiling.",
+	},
+	{
+		Code:        "KD8004",
+		Category:    "dst",
+		Severity:    "error",
+		Title:       "Deterministic simulation testing (DST) invariant failure",
+		Summary:     "`kuda test --sim` discovered an invariant or contract failure under injected `/clock`, `/fs`, or `/net` faults and emitted a minimal `kdv1_` replay token.",
+		BadExample:  "pkg app\npub fn write_unflushed() uses /fs:rw {}\n",
+		GoodExample: "pkg app\npub fn write_safe() uses /fs:rw {}\n",
+		Remediation: "Replay the minimal `kdv1_` token with `kuda test --sim --replay=...` to isolate and fix the fault-handling bug.",
+	},
+	{
+		Code:        "KD8005",
+		Category:    "budget",
+		Severity:    "error",
+		Title:       "Loop-fuel WCET @budget(steps = N) exceeded or unproven",
+		Summary:     "Static loop-bound analysis could not prove termination within `@budget(steps = N)`, or dynamic fuel metering exhausted the allotted step budget.",
+		BadExample:  "pkg app\n@budget(steps = 100)\npub fn spin(mut x: i64) { while x > 0 { x += 1; } }\n",
+		GoodExample: "pkg app\n@budget(steps = 100)\npub fn bounded(n: i64) -> i64 {\n    let mut s: i64 = 0;\n    for i in 0..10 {\n        s += i;\n    }\n    return s;\n}\n",
+		Remediation: "Bound loop trip counts explicitly or raise `@budget(steps = N)` to cover the proven worst-case path.",
+	},
+	{
+		Code:        "KD8006",
+		Category:    "opt_cert",
+		Severity:    "error",
+		Title:       "Optimizer equivalence certificate mismatch",
+		Summary:     "Differential MIR validation detected divergent output between the unoptimized and optimized module when building `.kdreceipt.json`'s `opt_equiv_sha256` certificate.",
+		BadExample:  "pkg app\npub fn compute(x: i64) -> i64 { return x + 1; }\n",
+		GoodExample: "pkg app\npub fn compute(x: i64) -> i64 { return x + 1; }\n",
+		Remediation: "Disable the offending optimization pass with `--no-mir-opt` and file a minimal reproducer for the optimizer divergence.",
 	},
 	{
 		Code:        "KD9000",

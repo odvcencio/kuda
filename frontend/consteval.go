@@ -1,8 +1,12 @@
 package frontend
 
 import (
+	"fmt"
 	"math"
+	"strconv"
+	"strings"
 
+	"github.com/odvcencio/gotreesitter/taproot/diag"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -479,4 +483,787 @@ func (l *lowerer) lowerConstExprIfFoldable(e Expr, ty ir.Type) (ir.Expr, bool) {
 	default:
 		return nil, false
 	}
+}
+
+// ── Phase 15B-4: Full `const` Generics Checker (KD2901 / KD2902) ──────────────
+
+// ConstGenericDecl records the generic parameter signature of a struct, enum,
+// alias, trait, or function declaration.
+type ConstGenericDecl struct {
+	Name       string
+	Kind       string // "struct" | "enum" | "alias" | "trait" | "fn"
+	Params     []TypeParam
+	ConstCount int
+	TotalCount int
+	FnDecl     *FnDecl
+	StructDecl *StructDecl
+}
+
+// ConstGenericInstance records one validated instantiation of a const-generic item.
+type ConstGenericInstance struct {
+	Name      string
+	Args      []string
+	ConstArgs map[string]int64
+	Pos       ir.Pos
+}
+
+// ConstGenericEnv holds evaluated top-level constants, generic declarations, and
+// validated const-generic instantiations produced by CheckConstGenerics.
+type ConstGenericEnv struct {
+	Decls     map[string]*ConstGenericDecl
+	Consts    map[string]int64
+	Instances []ConstGenericInstance
+}
+
+// CheckConstGenerics validates `const N: usize` generic parameters, normalized
+// linear const expressions (`R * C`, `N + 1`, equality across calls/bindings),
+// overflow/division-by-zero (`KD2902`), and argument mismatches (`KD2901`).
+func CheckConstGenerics(file *File) (*ConstGenericEnv, []diag.Diagnostic) {
+	env := &ConstGenericEnv{
+		Decls:  make(map[string]*ConstGenericDecl),
+		Consts: make(map[string]int64),
+	}
+	if file == nil {
+		return env, nil
+	}
+	cg := &constGenericChecker{env: env}
+
+	// 1. Evaluate top-level integer constants strictly (KD2902 on overflow/div0).
+	for _, cd := range file.Consts {
+		if cd == nil || cd.Value == nil {
+			continue
+		}
+		val, code, msg := cg.evalIntStrict(cd.Value, nil, 0)
+		if code != "" {
+			if code == "KD2902" {
+				cg.addDiag(cd.Pos, code, msg, "Ensure constant expressions do not overflow or divide by zero.")
+			}
+			continue
+		}
+		if cd.TypeRef != nil && !cg.fitsConstType(val, cd.TypeRef) {
+			cg.addDiag(cd.Pos, "KD2902",
+				fmt.Sprintf("const %s value %d out of range for %s", cd.Name, val, cd.TypeRef.String()),
+				"Adjust the constant value or widen its integer type.")
+			continue
+		}
+		env.Consts[cd.Name] = val
+	}
+
+	// 2. Register generic declarations.
+	registerDecl := func(name, kind string, specs []TypeParam, legacy []string, pos ir.Pos, fn *FnDecl, st *StructDecl) {
+		params := specs
+		if len(params) == 0 && len(legacy) > 0 {
+			params = make([]TypeParam, len(legacy))
+			for i, n := range legacy {
+				params[i] = TypeParam{Pos: pos, Name: n}
+			}
+		}
+		constCount := 0
+		for _, p := range params {
+			if p.IsConst {
+				constCount++
+				if p.ConstType == nil || !isConstIntTypeRef(p.ConstType) {
+					cg.addDiag(p.Pos, "KD2901",
+						fmt.Sprintf("const generic parameter %s in %s must have an integer type", p.Name, name),
+						"Use an integer type such as `const N: usize`.")
+				}
+			}
+		}
+		env.Decls[name] = &ConstGenericDecl{
+			Name:       name,
+			Kind:       kind,
+			Params:     params,
+			ConstCount: constCount,
+			TotalCount: len(params),
+			FnDecl:     fn,
+			StructDecl: st,
+		}
+	}
+
+	for _, st := range file.Structs {
+		registerDecl(st.Name, "struct", st.TypeParamSpecs, st.TypeParams, st.Pos, nil, st)
+	}
+	for _, en := range file.Enums {
+		registerDecl(en.Name, "enum", en.TypeParamSpecs, en.TypeParams, en.Pos, nil, nil)
+	}
+	for _, al := range file.Aliases {
+		registerDecl(al.Name, "alias", al.TypeParamSpecs, al.TypeParams, al.Pos, nil, nil)
+	}
+	for _, tr := range file.Traits {
+		registerDecl(tr.Name, "trait", tr.TypeParamSpecs, tr.TypeParams, tr.Pos, nil, nil)
+	}
+	for _, fn := range file.Funcs {
+		registerDecl(fn.Name, "fn", fn.TypeParamSpecs, fn.TypeParams, fn.Pos, fn, nil)
+	}
+
+	// 3. Validate all declaration TypeRefs (including `[CONST]T` lengths).
+	for _, st := range file.Structs {
+		scope := constParamScope(st.TypeParamSpecs)
+		for _, f := range st.Fields {
+			cg.checkTypeRef(f.TypeRef, scope)
+		}
+	}
+	for _, en := range file.Enums {
+		scope := constParamScope(en.TypeParamSpecs)
+		for _, v := range en.Variants {
+			for _, tt := range v.TupleTypes {
+				cg.checkTypeRef(tt, scope)
+			}
+			for _, rf := range v.RecordFields {
+				cg.checkTypeRef(rf.TypeRef, scope)
+			}
+		}
+	}
+	for _, al := range file.Aliases {
+		cg.checkTypeRef(al.TypeRef, constParamScope(al.TypeParamSpecs))
+	}
+	for _, g := range file.Globals {
+		cg.checkTypeRef(g.TypeRef, nil)
+	}
+
+	// 4. Validate function bodies and const-generic call unification (e.g. matmul<T, R, K, C>).
+	for _, fn := range file.Funcs {
+		scope := constParamScope(fn.TypeParamSpecs)
+		varTypes := make(map[string]*TypeRef)
+		if fn.Receiver != nil {
+			cg.checkTypeRef(fn.Receiver.TypeRef, scope)
+			varTypes[fn.Receiver.Name] = fn.Receiver.TypeRef
+		}
+		for _, p := range fn.Params {
+			cg.checkTypeRef(p.TypeRef, scope)
+			varTypes[p.Name] = p.TypeRef
+		}
+		cg.checkTypeRef(fn.RetType, scope)
+		if fn.Body != nil {
+			cg.checkBlock(fn.Body, scope, varTypes, fn.RetType)
+		}
+	}
+	return env, cg.diags
+}
+
+type constGenericChecker struct {
+	env   *ConstGenericEnv
+	diags []diag.Diagnostic
+}
+
+func (cg *constGenericChecker) addDiag(pos ir.Pos, code, msg, hint string) {
+	cg.diags = append(cg.diags, diag.Diagnostic{
+		Code:     code,
+		Severity: diag.SeverityError,
+		Line:     pos.Line,
+		Col:      pos.Col,
+		Message:  msg,
+		Hint:     hint,
+	})
+}
+
+func constParamScope(specs []TypeParam) map[string]TypeParam {
+	out := make(map[string]TypeParam)
+	for _, p := range specs {
+		if p.IsConst {
+			out[p.Name] = p
+		}
+	}
+	return out
+}
+
+func isConstIntTypeRef(tr *TypeRef) bool {
+	if tr == nil {
+		return false
+	}
+	t, ok := ir.LookupPrimitive(tr.Name)
+	return ok && t.IsInteger()
+}
+
+func (cg *constGenericChecker) fitsConstType(v int64, tr *TypeRef) bool {
+	if tr == nil {
+		return true
+	}
+	t, ok := ir.LookupPrimitive(tr.Name)
+	if !ok {
+		return true
+	}
+	switch t.EffectiveKind() {
+	case ir.TypeU8:
+		return v >= 0 && v <= math.MaxUint8
+	case ir.TypeU16:
+		return v >= 0 && v <= math.MaxUint16
+	case ir.TypeU32:
+		return v >= 0 && v <= math.MaxUint32
+	case ir.TypeU64, ir.TypeUsize:
+		return v >= 0
+	case ir.TypeI8:
+		return v >= math.MinInt8 && v <= math.MaxInt8
+	case ir.TypeI16:
+		return v >= math.MinInt16 && v <= math.MaxInt16
+	case ir.TypeI32:
+		return v >= math.MinInt32 && v <= math.MaxInt32
+	default:
+		return true
+	}
+}
+
+func (cg *constGenericChecker) checkTypeRef(tr *TypeRef, scope map[string]TypeParam) {
+	if tr == nil {
+		return
+	}
+	switch tr.Kind {
+	case "slice", "ptr", "ref", "opt", "err", "chan":
+		cg.checkTypeRef(tr.Elem, scope)
+	case "err_union":
+		if tr.ErrUnion != nil {
+			cg.checkTypeRef(tr.ErrUnion.OkType, scope)
+			for _, et := range tr.ErrUnion.ErrTypes {
+				cg.checkTypeRef(et, scope)
+			}
+		}
+	case "array":
+		if tr.ArrayLenConst != "" {
+			if _, inScope := scope[tr.ArrayLenConst]; !inScope {
+				val, code, msg := cg.evalConstStringStrict(tr.ArrayLenConst, nil)
+				if code != "" {
+					cg.addDiag(tr.Pos, code, msg, "Use a valid positive integer constant expression for array length.")
+				} else if val <= 0 {
+					cg.addDiag(tr.Pos, "KD2902",
+						fmt.Sprintf("array length %q must be positive, got %d", tr.ArrayLenConst, val),
+						"Specify a positive compile-time array length.")
+				}
+			}
+		}
+		cg.checkTypeRef(tr.Elem, scope)
+	case "generic":
+		for _, a := range tr.Args {
+			cg.checkTypeRef(a, scope)
+		}
+		decl, ok := cg.env.Decls[tr.Name]
+		if !ok || decl.ConstCount == 0 {
+			return
+		}
+		if len(tr.Args) != decl.TotalCount {
+			cg.addDiag(tr.Pos, "KD2901",
+				fmt.Sprintf("%s expects %d generic argument(s), got %d", tr.Name, decl.TotalCount, len(tr.Args)),
+				"Supply the exact number of type and const generic arguments.")
+			return
+		}
+		inst := ConstGenericInstance{
+			Name:      tr.Name,
+			Args:      make([]string, len(tr.Args)),
+			ConstArgs: make(map[string]int64),
+			Pos:       tr.Pos,
+		}
+		for i, tp := range decl.Params {
+			arg := tr.Args[i]
+			inst.Args[i] = arg.String()
+			if tp.IsConst {
+				val, known, code, msg := cg.evalTypeArgConst(arg, scope)
+				if code != "" {
+					cg.addDiag(arg.Pos, code, msg, "Supply a compile-time integer constant for this const generic parameter.")
+					continue
+				}
+				if known {
+					if !cg.fitsConstType(val, tp.ConstType) {
+						cg.addDiag(arg.Pos, "KD2902",
+							fmt.Sprintf("const generic argument %s=%d out of range for %s", tp.Name, val, tp.ConstType.String()),
+							"Keep const generic dimensions within the declared integer bounds.")
+						continue
+					}
+					inst.ConstArgs[tp.Name] = val
+				}
+			} else if arg.Kind == "const_int" {
+				cg.addDiag(arg.Pos, "KD2901",
+					fmt.Sprintf("expected type argument for %s in %s, got const integer %s", tp.Name, tr.Name, arg.Name),
+					"Pass a type name for non-const generic parameters.")
+			}
+		}
+		cg.env.Instances = append(cg.env.Instances, inst)
+	}
+}
+
+func (cg *constGenericChecker) evalTypeArgConst(arg *TypeRef, scope map[string]TypeParam) (val int64, known bool, code, msg string) {
+	if arg == nil {
+		return 0, false, "KD2901", "missing const generic argument"
+	}
+	if arg.Kind == "const_int" {
+		if arg.ConstVal > math.MaxInt64 {
+			return 0, false, "KD2902", fmt.Sprintf("const integer literal %s overflows i64", arg.Name)
+		}
+		return int64(arg.ConstVal), true, "", ""
+	}
+	if arg.Kind == "named" || arg.Kind == "prim" {
+		if _, inScope := scope[arg.Name]; inScope {
+			return 0, false, "", ""
+		}
+		if v, ok := cg.env.Consts[arg.Name]; ok {
+			return v, true, "", ""
+		}
+		// Allow normalized linear expressions encoded in Name (e.g. "R*C" or "N+1").
+		if strings.ContainsAny(arg.Name, "+-*/") {
+			v, c, m := cg.evalConstStringStrict(arg.Name, scope)
+			if c != "" {
+				return 0, false, c, m
+			}
+			return v, true, "", ""
+		}
+		return 0, false, "KD2901", fmt.Sprintf("expected integer const for generic argument, got %q", arg.Name)
+	}
+	return 0, false, "KD2901", fmt.Sprintf("expected integer const for generic argument, got %s", arg.String())
+}
+
+func (cg *constGenericChecker) evalConstStringStrict(expr string, scope map[string]TypeParam) (int64, string, string) {
+	toks := tokenizeLinearConst(expr)
+	p := &linearConstParser{toks: toks, consts: cg.env.Consts, scope: scope}
+	v, code, msg := p.parseAddSub()
+	if code != "" {
+		return 0, code, msg
+	}
+	if p.pos < len(p.toks) {
+		return 0, "KD2901", fmt.Sprintf("unexpected token %q in const expression %q", p.toks[p.pos], expr)
+	}
+	return v, "", ""
+}
+
+func (cg *constGenericChecker) evalIntStrict(e Expr, bindings map[string]int64, depth int) (int64, string, string) {
+	if e == nil || depth > maxConstEvalDepth {
+		return 0, "KD2901", "invalid or overly nested const expression"
+	}
+	switch x := e.(type) {
+	case *IntLitExpr:
+		if x.Val > math.MaxInt64 {
+			return 0, "KD2902", fmt.Sprintf("integer literal %s overflows signed 64-bit const range", x.Raw)
+		}
+		return int64(x.Val), "", ""
+	case *ParenExpr:
+		return cg.evalIntStrict(x.Inner, bindings, depth+1)
+	case *IdentExpr:
+		if bindings != nil {
+			if v, ok := bindings[x.Name]; ok {
+				return v, "", ""
+			}
+		}
+		if v, ok := cg.env.Consts[x.Name]; ok {
+			return v, "", ""
+		}
+		return 0, "KD2901", fmt.Sprintf("unknown const identifier %q", x.Name)
+	case *UnaryExpr:
+		v, code, msg := cg.evalIntStrict(x.Operand, bindings, depth+1)
+		if code != "" {
+			return 0, code, msg
+		}
+		switch x.Op {
+		case "-":
+			if v == math.MinInt64 {
+				return 0, "KD2902", "const unary negation overflow on i64 min"
+			}
+			return -v, "", ""
+		case "+":
+			return v, "", ""
+		default:
+			return 0, "KD2901", fmt.Sprintf("unsupported const unary operator %q", x.Op)
+		}
+	case *BinaryExpr:
+		l, lc, lm := cg.evalIntStrict(x.Left, bindings, depth+1)
+		if lc != "" {
+			return 0, lc, lm
+		}
+		r, rc, rm := cg.evalIntStrict(x.Right, bindings, depth+1)
+		if rc != "" {
+			return 0, rc, rm
+		}
+		return evalCheckedIntOp(x.Op, l, r)
+	default:
+		return 0, "KD2901", "expression is not a compile-time integer constant"
+	}
+}
+
+func evalCheckedIntOp(op string, l, r int64) (int64, string, string) {
+	switch op {
+	case "+":
+		if (r > 0 && l > math.MaxInt64-r) || (r < 0 && l < math.MinInt64-r) {
+			return 0, "KD2902", fmt.Sprintf("const addition overflow: %d + %d", l, r)
+		}
+		return l + r, "", ""
+	case "-":
+		if (r < 0 && l > math.MaxInt64+r) || (r > 0 && l < math.MinInt64+r) {
+			return 0, "KD2902", fmt.Sprintf("const subtraction overflow: %d - %d", l, r)
+		}
+		return l - r, "", ""
+	case "*":
+		if l == 0 || r == 0 {
+			return 0, "", ""
+		}
+		if (l == -1 && r == math.MinInt64) || (r == -1 && l == math.MinInt64) {
+			return 0, "KD2902", fmt.Sprintf("const multiplication overflow: %d * %d", l, r)
+		}
+		prod := l * r
+		if prod/r != l {
+			return 0, "KD2902", fmt.Sprintf("const multiplication overflow: %d * %d", l, r)
+		}
+		return prod, "", ""
+	case "/":
+		if r == 0 {
+			return 0, "KD2902", "const division by zero"
+		}
+		if l == math.MinInt64 && r == -1 {
+			return 0, "KD2902", "const division overflow: i64 min / -1"
+		}
+		return l / r, "", ""
+	case "%":
+		if r == 0 {
+			return 0, "KD2902", "const modulo by zero"
+		}
+		if l == math.MinInt64 && r == -1 {
+			return 0, "KD2902", "const modulo overflow: i64 min % -1"
+		}
+		return l % r, "", ""
+	case "<<":
+		if r < 0 || r >= 64 {
+			return 0, "KD2902", fmt.Sprintf("const shift out of range: << %d", r)
+		}
+		return int64(uint64(l) << uint(r)), "", ""
+	case ">>":
+		if r < 0 || r >= 64 {
+			return 0, "KD2902", fmt.Sprintf("const shift out of range: >> %d", r)
+		}
+		return l >> uint(r), "", ""
+	default:
+		return 0, "KD2901", fmt.Sprintf("unsupported const operator %q", op)
+	}
+}
+
+func (cg *constGenericChecker) checkBlock(b *Block, scope map[string]TypeParam, vars map[string]*TypeRef, retTy *TypeRef) {
+	if b == nil {
+		return
+	}
+	localVars := make(map[string]*TypeRef, len(vars))
+	for k, v := range vars {
+		localVars[k] = v
+	}
+	for _, st := range b.Stmts {
+		switch s := st.(type) {
+		case *LetStmt:
+			if s.TypeRef != nil {
+				cg.checkTypeRef(s.TypeRef, scope)
+			}
+			rhsTy := cg.inferExprTypeRef(s.Value, scope, localVars)
+			if s.TypeRef != nil && rhsTy != nil {
+				cg.checkTypeRefCompat(s.Pos, s.TypeRef, rhsTy, scope)
+			}
+			if s.TypeRef != nil {
+				localVars[s.Name] = s.TypeRef
+			} else if rhsTy != nil {
+				localVars[s.Name] = rhsTy
+			}
+		case *ReturnStmt:
+			if s.Value != nil {
+				rhsTy := cg.inferExprTypeRef(s.Value, scope, localVars)
+				if retTy != nil && rhsTy != nil {
+					cg.checkTypeRefCompat(s.Pos, retTy, rhsTy, scope)
+				}
+			}
+		case *AssignStmt:
+			cg.inferExprTypeRef(s.Value, scope, localVars)
+		case *ExprStmt:
+			cg.inferExprTypeRef(s.Expr, scope, localVars)
+		case *WhileStmt:
+			cg.inferExprTypeRef(s.Cond, scope, localVars)
+			cg.checkBlock(s.Body, scope, localVars, retTy)
+		case *ForStmt:
+			cg.inferExprTypeRef(s.Start, scope, localVars)
+			cg.inferExprTypeRef(s.End, scope, localVars)
+			cg.checkBlock(s.Body, scope, localVars, retTy)
+		case *IfExpr:
+			cg.checkIfExpr(s, scope, localVars, retTy)
+		}
+	}
+	if b.Tail != nil {
+		cg.inferExprTypeRef(b.Tail, scope, localVars)
+	}
+}
+
+func (cg *constGenericChecker) checkIfExpr(s *IfExpr, scope map[string]TypeParam, vars map[string]*TypeRef, retTy *TypeRef) {
+	cg.inferExprTypeRef(s.Cond, scope, vars)
+	cg.checkBlock(s.Then, scope, vars, retTy)
+	switch e := s.Else.(type) {
+	case *Block:
+		cg.checkBlock(e, scope, vars, retTy)
+	case *IfExpr:
+		cg.checkIfExpr(e, scope, vars, retTy)
+	}
+}
+
+func (cg *constGenericChecker) inferExprTypeRef(e Expr, scope map[string]TypeParam, vars map[string]*TypeRef) *TypeRef {
+	if e == nil {
+		return nil
+	}
+	switch x := e.(type) {
+	case *IdentExpr:
+		return vars[x.Name]
+	case *ParenExpr:
+		return cg.inferExprTypeRef(x.Inner, scope, vars)
+	case *CastExpr:
+		cg.checkTypeRef(x.TypeRef, scope)
+		cg.inferExprTypeRef(x.Value, scope, vars)
+		return x.TypeRef
+	case *CallExpr:
+		argTys := make([]*TypeRef, len(x.Args))
+		for i, a := range x.Args {
+			argTys[i] = cg.inferExprTypeRef(a, scope, vars)
+		}
+		id, ok := x.Callee.(*IdentExpr)
+		if !ok {
+			return nil
+		}
+		decl, ok := cg.env.Decls[id.Name]
+		if !ok || decl.FnDecl == nil || decl.ConstCount == 0 {
+			return nil
+		}
+		fn := decl.FnDecl
+		if len(x.Args) != len(fn.Params) {
+			return nil
+		}
+		constBindings := make(map[string]int64)
+		typeBindings := make(map[string]string)
+		paramConsts := constParamScope(decl.Params)
+		for i, p := range fn.Params {
+			if argTys[i] != nil && p.TypeRef != nil {
+				cg.unifyTypeRefs(x.Args[i].ExprPos(), fn.Name, p.TypeRef, argTys[i], paramConsts, scope, constBindings, typeBindings)
+			}
+		}
+		return substituteTypeRef(fn.RetType, constBindings, typeBindings, x.Pos)
+	case *IfExpr:
+		cg.checkIfExpr(x, scope, vars, nil)
+	case *BinaryExpr:
+		cg.inferExprTypeRef(x.Left, scope, vars)
+		cg.inferExprTypeRef(x.Right, scope, vars)
+	case *UnaryExpr:
+		cg.inferExprTypeRef(x.Operand, scope, vars)
+	}
+	return nil
+}
+
+func (cg *constGenericChecker) checkTypeRefCompat(pos ir.Pos, want, got *TypeRef, scope map[string]TypeParam) {
+	if want == nil || got == nil || want.Kind != "generic" || got.Kind != "generic" {
+		return
+	}
+	if want.Name != got.Name {
+		return
+	}
+	decl, ok := cg.env.Decls[want.Name]
+	if !ok || decl.ConstCount == 0 || len(want.Args) != len(got.Args) || len(want.Args) != decl.TotalCount {
+		return
+	}
+	for i, tp := range decl.Params {
+		if !tp.IsConst {
+			continue
+		}
+		wv, wKnown, _, _ := cg.evalTypeArgConst(want.Args[i], scope)
+		gv, gKnown, _, _ := cg.evalTypeArgConst(got.Args[i], scope)
+		if wKnown && gKnown && wv != gv {
+			cg.addDiag(pos, "KD2901",
+				fmt.Sprintf("const generic mismatch on %s.%s: got %d, expected %d", want.Name, tp.Name, gv, wv),
+				"Ensure both generic types share identical const dimensions.")
+		}
+	}
+}
+
+func (cg *constGenericChecker) unifyTypeRefs(
+	pos ir.Pos,
+	fnName string,
+	pat *TypeRef,
+	arg *TypeRef,
+	patConsts map[string]TypeParam,
+	callerScope map[string]TypeParam,
+	constBindings map[string]int64,
+	typeBindings map[string]string,
+) {
+	if pat == nil || arg == nil {
+		return
+	}
+	if pat.Kind == "named" || pat.Kind == "prim" {
+		if prev, exists := typeBindings[pat.Name]; exists && prev != arg.String() {
+			return
+		}
+		typeBindings[pat.Name] = arg.String()
+		return
+	}
+	if pat.Kind == "ref" || pat.Kind == "ptr" || pat.Kind == "slice" {
+		if arg.Kind == pat.Kind {
+			cg.unifyTypeRefs(pos, fnName, pat.Elem, arg.Elem, patConsts, callerScope, constBindings, typeBindings)
+		}
+		return
+	}
+	if pat.Kind != "generic" || arg.Kind != "generic" || pat.Name != arg.Name || len(pat.Args) != len(arg.Args) {
+		return
+	}
+	decl := cg.env.Decls[pat.Name]
+	for i := range pat.Args {
+		pa := pat.Args[i]
+		aa := arg.Args[i]
+		isConstSlot := decl != nil && i < len(decl.Params) && decl.Params[i].IsConst
+		if !isConstSlot {
+			cg.unifyTypeRefs(pos, fnName, pa, aa, patConsts, callerScope, constBindings, typeBindings)
+			continue
+		}
+		av, aKnown, _, _ := cg.evalTypeArgConst(aa, callerScope)
+		if !aKnown {
+			continue
+		}
+		if _, isParam := patConsts[pa.Name]; isParam {
+			if prev, exists := constBindings[pa.Name]; exists {
+				if prev != av {
+					cg.addDiag(pos, "KD2901",
+						fmt.Sprintf("call to %s mismatches const generic %s: got %d, expected %d", fnName, pa.Name, av, prev),
+						"Align the const generic dimensions across all arguments.")
+				}
+			} else {
+				constBindings[pa.Name] = av
+			}
+		} else if pv, pKnown, _, _ := cg.evalTypeArgConst(pa, nil); pKnown && pv != av {
+			cg.addDiag(pos, "KD2901",
+				fmt.Sprintf("call to %s mismatches const dimension: got %d, expected %d", fnName, av, pv),
+				"Pass an argument matching the declared const dimension.")
+		}
+	}
+}
+
+func substituteTypeRef(tr *TypeRef, constBindings map[string]int64, typeBindings map[string]string, pos ir.Pos) *TypeRef {
+	if tr == nil {
+		return nil
+	}
+	cp := *tr
+	cp.Pos = pos
+	switch tr.Kind {
+	case "const_int":
+		return &cp
+	case "named", "prim":
+		if v, ok := constBindings[tr.Name]; ok {
+			return &TypeRef{Pos: pos, Kind: "const_int", Name: strconv.FormatInt(v, 10), ConstVal: uint64(v)}
+		}
+		if tn, ok := typeBindings[tr.Name]; ok {
+			return &TypeRef{Pos: pos, Kind: "named", Name: tn}
+		}
+		return &cp
+	case "generic":
+		cp.Args = make([]*TypeRef, len(tr.Args))
+		for i, a := range tr.Args {
+			cp.Args[i] = substituteTypeRef(a, constBindings, typeBindings, pos)
+		}
+		return &cp
+	case "ref", "ptr", "slice", "opt", "err", "chan":
+		cp.Elem = substituteTypeRef(tr.Elem, constBindings, typeBindings, pos)
+		return &cp
+	default:
+		return &cp
+	}
+}
+
+func tokenizeLinearConst(s string) []string {
+	var out []string
+	i := 0
+	for i < len(s) {
+		ch := s[i]
+		if ch == ' ' || ch == '\t' {
+			i++
+			continue
+		}
+		if strings.ContainsRune("+-*/%()", rune(ch)) {
+			out = append(out, string(ch))
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && !strings.ContainsRune(" \t+-*/%()", rune(s[j])) {
+			j++
+		}
+		out = append(out, s[i:j])
+		i = j
+	}
+	return out
+}
+
+type linearConstParser struct {
+	toks   []string
+	pos    int
+	consts map[string]int64
+	scope  map[string]TypeParam
+}
+
+func (p *linearConstParser) parseAddSub() (int64, string, string) {
+	l, c, m := p.parseMulDiv()
+	if c != "" {
+		return 0, c, m
+	}
+	for p.pos < len(p.toks) && (p.toks[p.pos] == "+" || p.toks[p.pos] == "-") {
+		op := p.toks[p.pos]
+		p.pos++
+		r, rc, rm := p.parseMulDiv()
+		if rc != "" {
+			return 0, rc, rm
+		}
+		var ec, em string
+		l, ec, em = evalCheckedIntOp(op, l, r)
+		if ec != "" {
+			return 0, ec, em
+		}
+	}
+	return l, "", ""
+}
+
+func (p *linearConstParser) parseMulDiv() (int64, string, string) {
+	l, c, m := p.parsePrimary()
+	if c != "" {
+		return 0, c, m
+	}
+	for p.pos < len(p.toks) && (p.toks[p.pos] == "*" || p.toks[p.pos] == "/" || p.toks[p.pos] == "%") {
+		op := p.toks[p.pos]
+		p.pos++
+		r, rc, rm := p.parsePrimary()
+		if rc != "" {
+			return 0, rc, rm
+		}
+		var ec, em string
+		l, ec, em = evalCheckedIntOp(op, l, r)
+		if ec != "" {
+			return 0, ec, em
+		}
+	}
+	return l, "", ""
+}
+
+func (p *linearConstParser) parsePrimary() (int64, string, string) {
+	if p.pos >= len(p.toks) {
+		return 0, "KD2901", "unexpected end of const expression"
+	}
+	tok := p.toks[p.pos]
+	if tok == "(" {
+		p.pos++
+		v, c, m := p.parseAddSub()
+		if c != "" {
+			return 0, c, m
+		}
+		if p.pos >= len(p.toks) || p.toks[p.pos] != ")" {
+			return 0, "KD2901", "unclosed parenthesis in const expression"
+		}
+		p.pos++
+		return v, "", ""
+	}
+	if tok == "-" {
+		p.pos++
+		v, c, m := p.parsePrimary()
+		if c != "" {
+			return 0, c, m
+		}
+		if v == math.MinInt64 {
+			return 0, "KD2902", "const unary negation overflow"
+		}
+		return -v, "", ""
+	}
+	p.pos++
+	if v, err := strconv.ParseInt(tok, 0, 64); err == nil {
+		return v, "", ""
+	}
+	if v, ok := p.consts[tok]; ok {
+		return v, "", ""
+	}
+	return 0, "KD2901", fmt.Sprintf("unknown symbol %q in const expression", tok)
 }

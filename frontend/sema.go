@@ -58,6 +58,12 @@ type CheckedFile struct {
 	Methods          map[string]*MethodInfo
 	FnMethodNames    map[*FnDecl]string
 	MethodCalls      map[*CallExpr]MethodCallInfo
+	Phase15OrigFile  *File
+	WireBitLayouts   map[string]*WireBitLayout
+	UnitEnv          *UnitEnv
+	ConstGenericEnv  *ConstGenericEnv
+	ErrorUnionInfo   *ErrorUnionInfo
+	TraitEnv         *TraitEnv
 }
 
 // MethodInfo describes a resolved inherent receiver method (`fn (self: &T) m(...)`).
@@ -110,6 +116,56 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 		}
 	}
 
+	origFile := file
+	feats := detectPhase15Features(origFile)
+	var preDiags []diag.Diagnostic
+	var traitEnv *TraitEnv
+	var wireLayouts map[string]*WireBitLayout
+	var unitEnv *UnitEnv
+	var constGenEnv *ConstGenericEnv
+	var errUnionInfo *ErrorUnionInfo
+
+	// Run Phase 15 static analyses against the original AST before trait monomorphization
+	// rewrites declarations or drops Traits/Impls.
+	if feats.hasTraits {
+		var tdiags []diag.Diagnostic
+		traitEnv, tdiags = CheckAndResolveTraits(origFile)
+		preDiags = append(preDiags, tdiags...)
+		if len(tdiags) == 0 {
+			monoFile, mdiags := MonomorphizeWithTraits(origFile, traitEnv)
+			preDiags = append(preDiags, mdiags...)
+			if len(mdiags) == 0 && monoFile != nil {
+				file = monoFile
+			}
+		}
+	}
+	if feats.hasLinear {
+		preDiags = append(preDiags, CheckLinearAndCancelSafety(origFile)...)
+	}
+	if feats.hasErrUnion {
+		var ediags []diag.Diagnostic
+		errUnionInfo, ediags = CheckErrorUnions(origFile)
+		preDiags = append(preDiags, ediags...)
+	}
+	if feats.hasUnsafe {
+		preDiags = append(preDiags, CheckUnsafeLattice(origFile)...)
+	}
+	if feats.hasConstGenerics {
+		var cdiags []diag.Diagnostic
+		constGenEnv, cdiags = CheckConstGenerics(origFile)
+		preDiags = append(preDiags, cdiags...)
+	}
+	if feats.hasUnits {
+		var udiags []diag.Diagnostic
+		unitEnv, udiags = CheckUnitDimensions(origFile)
+		preDiags = append(preDiags, udiags...)
+	}
+	if feats.hasWireBits {
+		var wdiags []diag.Diagnostic
+		wireLayouts, wdiags = CheckWireBitfields(origFile)
+		preDiags = append(preDiags, wdiags...)
+	}
+
 	c := &checker{
 		cf: &CheckedFile{
 			File:             file,
@@ -134,7 +190,14 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 			Methods:          make(map[string]*MethodInfo),
 			FnMethodNames:    make(map[*FnDecl]string),
 			MethodCalls:      make(map[*CallExpr]MethodCallInfo),
+			Phase15OrigFile:  origFile,
+			WireBitLayouts:   wireLayouts,
+			UnitEnv:          unitEnv,
+			ConstGenericEnv:  constGenEnv,
+			ErrorUnionInfo:   errUnionInfo,
+			TraitEnv:         traitEnv,
 		},
+		diags:          preDiags,
 		genericStructs: make(map[string]*StructDecl),
 		genericEnums:   make(map[string]*EnumDecl),
 		genericAliases: make(map[string]*TypeAliasDecl),
@@ -148,6 +211,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 	c.computeLayouts()
 	c.registerDeriveSigs()
 	c.registerFSMSigs()
+	c.registerWireViewSigs()
 	c.registerCapSynthDecls()
 	c.registerGradSigs()
 	c.checkConstsAndGlobals()
@@ -155,6 +219,315 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 	c.checkCapabilities()
 
 	return c.cf, c.diags
+}
+
+type phase15Features struct {
+	hasTraits        bool
+	hasLinear        bool
+	hasErrUnion      bool
+	hasUnsafe        bool
+	hasConstGenerics bool
+	hasUnits         bool
+	hasWireBits      bool
+}
+
+func detectPhase15Features(file *File) phase15Features {
+	var ft phase15Features
+	if file == nil {
+		return ft
+	}
+	if len(file.Traits) > 0 || len(file.Impls) > 0 {
+		ft.hasTraits = true
+	}
+
+	var scanType func(*TypeRef)
+	scanType = func(tr *TypeRef) {
+		if tr == nil {
+			return
+		}
+		switch tr.Kind {
+		case "err_union":
+			ft.hasErrUnion = true
+			if tr.ErrUnion != nil {
+				scanType(tr.ErrUnion.OkType)
+				for _, et := range tr.ErrUnion.ErrTypes {
+					scanType(et)
+				}
+			}
+		case "const_int":
+			ft.hasConstGenerics = true
+		}
+		scanType(tr.Elem)
+		for _, a := range tr.Args {
+			scanType(a)
+		}
+	}
+
+	scanAttrs := func(attrs []Attr) {
+		for _, a := range attrs {
+			switch a.Name {
+			case "unit":
+				ft.hasUnits = true
+			case "bits", "bitorder":
+				ft.hasWireBits = true
+			case "atomic_step", "typestate", "no_drop_alloc":
+				ft.hasLinear = true
+			case "audited_unsafe":
+				ft.hasUnsafe = true
+			}
+		}
+	}
+
+	scanUses := func(uses []UsesDecl) {
+		for _, u := range uses {
+			if strings.HasPrefix(u.Path, "/unsafe") {
+				ft.hasUnsafe = true
+			}
+		}
+	}
+
+	scanTPs := func(specs []TypeParam) {
+		for _, sp := range specs {
+			if sp.IsConst {
+				ft.hasConstGenerics = true
+			}
+		}
+	}
+
+	var scanBlock func(*Block)
+	var scanStmt func(Stmt)
+	var scanExpr func(Expr)
+
+	scanBlock = func(b *Block) {
+		if b == nil {
+			return
+		}
+		for _, s := range b.Stmts {
+			scanStmt(s)
+		}
+		scanExpr(b.Tail)
+	}
+	scanStmt = func(st Stmt) {
+		if st == nil {
+			return
+		}
+		switch s := st.(type) {
+		case *LetStmt:
+			scanType(s.TypeRef)
+			scanExpr(s.Value)
+		case *ReturnStmt:
+			scanExpr(s.Value)
+		case *FailStmt:
+			scanExpr(s.Value)
+		case *DeferStmt:
+			scanBlock(s.Body)
+			scanExpr(s.Expr)
+		case *ArenaStmt:
+			scanExpr(s.Capacity)
+			scanBlock(s.Body)
+		case *RforkStmt:
+			scanExpr(s.Flags)
+			scanBlock(s.Body)
+		case *MountStmt:
+			scanExpr(s.Source)
+			scanExpr(s.Target)
+			scanExpr(s.Flags)
+		case *WhileStmt:
+			scanExpr(s.Cond)
+			scanBlock(s.Body)
+		case *ForStmt:
+			scanExpr(s.Start)
+			scanExpr(s.End)
+			scanExpr(s.Iter)
+			scanBlock(s.Body)
+		case *AssignStmt:
+			scanExpr(s.Target)
+			scanExpr(s.Value)
+		case *SendStmt:
+			scanExpr(s.Channel)
+			scanExpr(s.Value)
+		case *AltStmt:
+			for _, arm := range s.Arms {
+				scanExpr(arm.Channel)
+				scanExpr(arm.Value)
+				scanExpr(arm.TimeoutDur)
+				if arm.Body != nil {
+					for _, inner := range arm.Body.Stmts {
+						if _, isDefer := inner.(*DeferStmt); isDefer {
+							ft.hasLinear = true
+						}
+						if _, isSend := inner.(*SendStmt); isSend {
+							ft.hasLinear = true
+						}
+					}
+					scanBlock(arm.Body)
+				}
+			}
+		case *IfExpr:
+			scanExpr(s.Cond)
+			scanBlock(s.Then)
+			scanStmt(s.Else)
+		case *MatchExpr:
+			scanExpr(s.Scrutinee)
+			for _, arm := range s.Arms {
+				scanExpr(arm.Guard)
+				scanBlock(arm.Block)
+				scanExpr(arm.Expr)
+			}
+		case *ParExpr:
+			scanBlock(s.Body)
+		case *Block:
+			scanBlock(s)
+		case *ExprStmt:
+			scanExpr(s.Expr)
+		}
+	}
+	scanExpr = func(e Expr) {
+		if e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *CallExpr:
+			if sc, ok := x.Callee.(*ScopedIdentExpr); ok {
+				switch sc.Scope {
+				case "raw", "mmio", "asm", "ffi":
+					ft.hasUnsafe = true
+				}
+			} else if id, ok := x.Callee.(*IdentExpr); ok {
+				if id.Name == "volatile_load" || strings.HasPrefix(id.Name, "volatile_load_") ||
+					id.Name == "volatile_store" || strings.HasPrefix(id.Name, "volatile_store_") ||
+					id.Name == "asm" {
+					ft.hasUnsafe = true
+				}
+			}
+			scanExpr(x.Callee)
+			for _, a := range x.Args {
+				scanExpr(a)
+			}
+		case *BinaryExpr:
+			scanExpr(x.Left)
+			scanExpr(x.Right)
+		case *UnaryExpr:
+			scanExpr(x.Operand)
+		case *CastExpr:
+			scanType(x.TypeRef)
+			scanExpr(x.Value)
+		case *FieldExpr:
+			scanExpr(x.Target)
+		case *IndexExpr:
+			scanExpr(x.Target)
+			scanExpr(x.Index)
+		case *SliceExpr:
+			scanExpr(x.Target)
+			scanExpr(x.Start)
+			scanExpr(x.End)
+		case *TryExpr:
+			scanExpr(x.Operand)
+		case *RecvExpr:
+			scanExpr(x.Channel)
+		case *ChanExpr:
+			scanType(x.ElemType)
+			scanExpr(x.Capacity)
+		case *StructLitExpr:
+			for _, fi := range x.Fields {
+				scanExpr(fi.Value)
+			}
+		case *ArrayLitExpr:
+			for _, el := range x.Elems {
+				scanExpr(el)
+			}
+		case *ParenExpr:
+			scanExpr(x.Inner)
+		case *IfExpr:
+			scanExpr(x.Cond)
+			scanBlock(x.Then)
+			scanStmt(x.Else)
+		case *MatchExpr:
+			scanExpr(x.Scrutinee)
+			for _, arm := range x.Arms {
+				scanExpr(arm.Guard)
+				scanBlock(arm.Block)
+				scanExpr(arm.Expr)
+			}
+		case *ParExpr:
+			scanBlock(x.Body)
+		case *IntrinsicExpr:
+			scanType(x.TypeRef)
+			scanExpr(x.Arg)
+		}
+	}
+
+	for _, c := range file.Consts {
+		scanAttrs(c.Attrs)
+		scanType(c.TypeRef)
+		scanExpr(c.Value)
+	}
+	for _, g := range file.Globals {
+		scanAttrs(g.Attrs)
+		scanType(g.TypeRef)
+		scanExpr(g.Value)
+	}
+	for _, a := range file.Aliases {
+		scanAttrs(a.Attrs)
+		scanTPs(a.TypeParamSpecs)
+		scanType(a.TypeRef)
+	}
+	for _, sd := range file.Structs {
+		if sd.IsLinear {
+			ft.hasLinear = true
+		}
+		scanAttrs(sd.Attrs)
+		scanTPs(sd.TypeParamSpecs)
+		for _, fld := range sd.Fields {
+			scanAttrs(fld.Attrs)
+			scanType(fld.TypeRef)
+			scanExpr(fld.Default)
+		}
+	}
+	for _, ed := range file.Enums {
+		if ed.IsLinear {
+			ft.hasLinear = true
+		}
+		scanAttrs(ed.Attrs)
+		scanTPs(ed.TypeParamSpecs)
+		for _, v := range ed.Variants {
+			scanAttrs(v.Attrs)
+			for _, tt := range v.TupleTypes {
+				scanType(tt)
+			}
+			for _, rf := range v.RecordFields {
+				scanAttrs(rf.Attrs)
+				scanType(rf.TypeRef)
+			}
+		}
+	}
+	for _, ex := range file.Externs {
+		scanAttrs(ex.Attrs)
+		scanUses(ex.Uses)
+		for _, p := range ex.Params {
+			scanType(p.TypeRef)
+		}
+		scanType(ex.RetType)
+	}
+	for _, fn := range file.Funcs {
+		scanAttrs(fn.Attrs)
+		scanUses(fn.Uses)
+		scanTPs(fn.TypeParamSpecs)
+		if fn.Receiver != nil {
+			scanType(fn.Receiver.TypeRef)
+		}
+		for _, p := range fn.Params {
+			scanType(p.TypeRef)
+		}
+		scanType(fn.RetType)
+		scanBlock(fn.Body)
+	}
+	for _, vd := range file.Verifies {
+		scanAttrs(vd.Attrs)
+		scanUses(vd.Uses)
+		scanBlock(vd.Body)
+	}
+	return ft
 }
 
 type monoWorkItem struct {
@@ -182,6 +555,24 @@ func (c *checker) registerDeriveSigs() {
 	}
 	for _, ed := range c.cf.EnumOrder {
 		c.registerEnumDeriveSigs(ed)
+	}
+}
+
+func (c *checker) registerWireViewSigs() {
+	for name := range c.cf.WireBitLayouts {
+		fnName := name + "__validate_view"
+		if _, exists := c.cf.FnSigs[fnName]; exists {
+			continue
+		}
+		c.cf.FnSigs[fnName] = &FnSig{
+			Name:    fnName,
+			Pub:     true,
+			Targets: ir.TargetAll,
+			Params: []ir.Local{
+				{ID: 0, Name: "buf", RawName: "buf", Type: ir.TySliceU8, IsParam: true},
+			},
+			Ret: ir.TyI32,
+		}
 	}
 }
 
@@ -616,6 +1007,20 @@ func (c *checker) parseFnAttrs(attrs []Attr, fnName string) (ir.Target, string, 
 			if len(a.Args) == 0 {
 				names = append(names, a.Name)
 			}
+		case "step":
+			var parts []string
+			for _, arg := range a.Args {
+				if arg.Key != "" {
+					parts = append(parts, fmt.Sprintf("%s=%s", arg.Key, arg.Value))
+				} else if arg.Value != "" {
+					parts = append(parts, arg.Value)
+				}
+			}
+			if len(parts) > 0 {
+				names = append(names, fmt.Sprintf("step(%s)", strings.Join(parts, ",")))
+			} else {
+				names = append(names, "step")
+			}
 		default:
 			names = append(names, a.Name)
 		}
@@ -749,6 +1154,13 @@ func (c *checker) resolveTypeInner(tr *TypeRef) ir.Type {
 		return ir.OptionalOf(c.resolveType(tr.Elem))
 	case "err":
 		return ir.ResultOf(c.resolveType(tr.Elem), nil)
+	case "err_union":
+		if tr.ErrUnion != nil {
+			return ir.ResultOf(c.resolveType(tr.ErrUnion.OkType), nil)
+		}
+		return ir.ResultOf(c.resolveType(tr.Elem), nil)
+	case "const_int":
+		return ir.TyUsize
 	case "chan":
 		return ir.ChanOf(c.resolveType(tr.Elem))
 	case "generic":
@@ -821,6 +1233,19 @@ func (c *checker) computeLayouts() {
 		}
 	}
 	for _, sd := range c.cf.StructOrder {
+		if c.cf.WireBitLayouts != nil {
+			if layout, ok := c.cf.WireBitLayouts[sd.Name]; ok {
+				sd.WireSize = uint32(layout.TotalBytes)
+				// Unpacked C struct fields cannot match bit-packed sizeof; keep packed C layout for ABI while
+				// validate_view checks the exact WireSize packed bytes via bitwise masks/shifts.
+				if sd.Repr == ir.ReprWire {
+					sd.Repr = ir.ReprPacked
+				}
+				_ = sd.ComputeLayout(c.cf.PtrSize, c.cf.Structs, c.cf.Enums)
+				ApplyWireBitLayout(sd, layout)
+				continue
+			}
+		}
 		if err := sd.ComputeLayout(c.cf.PtrSize, c.cf.Structs, c.cf.Enums); err != nil {
 			hint := ""
 			if sd.Repr == ir.ReprWire {

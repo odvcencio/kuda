@@ -1,15 +1,33 @@
 package ir
 
 import (
+	"fmt"
 	"math"
 	"strings"
 )
 
+// ElisionProof attaches a static safety proof from an external verifier to a MIR site.
+// BranchConst, when non-zero on a `cond#N` site, marks a proven-constant branch
+// (+1 always true, -1 always false) so OptimizeModule folds the guard branch away.
+type ElisionProof struct {
+	Op              string `json:"op"`
+	Site            string `json:"site"`
+	ProofMethod     string `json:"proof_method"`
+	LeanTheoremHash string `json:"lean_theorem_hash,omitempty"`
+	BranchConst     int8   `json:"branch_const,omitempty"`
+}
+
+// ElisionSiteKey returns the canonical map key used in OptOptions.ElisionHints.
+func ElisionSiteKey(fnName, site string) string {
+	return fnName + ":" + site
+}
+
 // OptOptions configures the pure in-memory Typed MIR optimizer.
 type OptOptions struct {
-	MaxPasses int             // Maximum fixed-point iterations (defaults to 8 when <= 0).
-	EnableDCE bool            // Enables call-graph dead-function elimination for unreachable private helpers.
-	KeepFuncs map[string]bool // Additional root function names preserved when EnableDCE is true.
+	MaxPasses    int                     // Maximum fixed-point iterations (defaults to 8 when <= 0).
+	EnableDCE    bool                    // Enables call-graph dead-function elimination for unreachable private helpers.
+	KeepFuncs    map[string]bool         // Additional root function names preserved when EnableDCE is true.
+	ElisionHints map[string]ElisionProof // Optional verifier-supplied check-elision proofs keyed by ElisionSiteKey.
 }
 
 // OptStats summarizes deterministic optimizations performed by OptimizeModule.
@@ -20,10 +38,12 @@ type OptStats struct {
 	EliminatedStmts  int `json:"eliminated_stmts"`
 	EliminatedFuncs  int `json:"eliminated_funcs"`
 	PropagatedCopies int `json:"propagated_copies"`
+	GuardsElided     int `json:"guards_elided"`
+	ProvenBounds     int `json:"proven_bounds"`
 }
 
 func (s OptStats) totalChanges() int {
-	return s.FoldedExprs + s.PrunedBranches + s.EliminatedStmts + s.EliminatedFuncs + s.PropagatedCopies
+	return s.FoldedExprs + s.PrunedBranches + s.EliminatedStmts + s.EliminatedFuncs + s.PropagatedCopies + s.GuardsElided
 }
 
 // OptimizeModule runs pure deterministic fixed-point optimizations over mod in place.
@@ -42,6 +62,17 @@ func OptimizeModule(mod *Module, opts ...OptOptions) OptStats {
 	maxPasses := opt.MaxPasses
 	if maxPasses <= 0 {
 		maxPasses = 8
+	}
+
+	// Stamp verifier check-elision hints once against original pre-opt site indices
+	// so fixed-point pruning cannot shift occurrence counters on subsequent passes.
+	if len(opt.ElisionHints) > 0 {
+		for _, fn := range mod.Funcs {
+			if fn == nil || len(fn.Body) == 0 {
+				continue
+			}
+			applyElisionHints(fn, opt.ElisionHints, &stats)
+		}
 	}
 
 	for pass := 0; pass < maxPasses; pass++ {
@@ -1292,4 +1323,323 @@ func eliminateDeadFuncs(mod *Module, keep map[string]bool) int {
 		mod.Funcs = kept
 	}
 	return removed
+}
+
+// ── Proof-Guided Check-Elision Site Traversal ─────────────────────────────────
+
+type elisionCounters struct {
+	bounds    int
+	boundsSet int
+	divNZ     int
+	overflow  int
+	cond      int
+}
+
+func (c *elisionCounters) next(prefix string) string {
+	switch prefix {
+	case "bounds":
+		s := fmt.Sprintf("bounds#%d", c.bounds)
+		c.bounds++
+		return s
+	case "bounds_set":
+		s := fmt.Sprintf("bounds_set#%d", c.boundsSet)
+		c.boundsSet++
+		return s
+	case "div_nz":
+		s := fmt.Sprintf("div_nz#%d", c.divNZ)
+		c.divNZ++
+		return s
+	case "overflow":
+		s := fmt.Sprintf("overflow#%d", c.overflow)
+		c.overflow++
+		return s
+	case "cond":
+		s := fmt.Sprintf("cond#%d", c.cond)
+		c.cond++
+		return s
+	default:
+		return prefix
+	}
+}
+
+func walkElisionSites(fn *Func, visit func(site, op string, node any)) {
+	if fn == nil || len(fn.Body) == 0 {
+		return
+	}
+	var cnt elisionCounters
+	var walkE func(Expr)
+	var walkS func([]Stmt)
+
+	walkE = func(e Expr) {
+		if e == nil {
+			return
+		}
+		switch ex := e.(type) {
+		case *IndexGet:
+			visit(cnt.next("bounds"), "slice_bounds", ex)
+			walkE(ex.Base)
+			walkE(ex.Index)
+		case *Binary:
+			if ex.Op == "/" || ex.Op == "%" {
+				visit(cnt.next("div_nz"), "div_non_zero", ex)
+			} else if ex.Op == "+" || ex.Op == "-" || ex.Op == "*" {
+				if _, ok := constFoldWidth(ex.Ty); ok {
+					visit(cnt.next("overflow"), "overflow", ex)
+				}
+			}
+			walkE(ex.Left)
+			walkE(ex.Right)
+		case *Unary:
+			walkE(ex.Operand)
+		case *Cast:
+			walkE(ex.Src)
+		case *FieldGet:
+			walkE(ex.Base)
+		case *StructLit:
+			for _, f := range ex.Fields {
+				walkE(f.Val)
+			}
+		case *ArrayLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *MakeEnum:
+			for _, p := range ex.Payload {
+				walkE(p)
+			}
+		case *TagOf:
+			walkE(ex.Val)
+		case *MemLoad:
+			walkE(ex.Addr)
+		case *MemEq:
+			walkE(ex.A)
+			walkE(ex.B)
+			walkE(ex.Len)
+		case *SliceMake:
+			walkE(ex.Ptr)
+			walkE(ex.Len)
+		case *SlicePtr:
+			walkE(ex.Slice)
+		case *SliceLen:
+			walkE(ex.Slice)
+		case *SliceSub:
+			walkE(ex.Slice)
+			walkE(ex.Start)
+			walkE(ex.End)
+		case *SimdOp:
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *MathUnary:
+			walkE(ex.Arg)
+		case *MathBinary:
+			walkE(ex.A)
+			walkE(ex.B)
+		case *Call:
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *ChanMake:
+			walkE(ex.Cap)
+		case *RecvExpr:
+			walkE(ex.Channel)
+		case *TryExpr:
+			walkE(ex.Operand)
+		case *HostGetProp:
+			walkE(ex.Obj)
+		case *HostGetIndex:
+			walkE(ex.Obj)
+			walkE(ex.Index)
+		case *HostCallMethod:
+			walkE(ex.Obj)
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *HostCallValue:
+			walkE(ex.Callee)
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *JSIntrinsic:
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		}
+	}
+
+	walkS = func(stmts []Stmt) {
+		for _, st := range stmts {
+			switch s := st.(type) {
+			case *LocalSet:
+				walkE(s.Val)
+			case *GlobalSet:
+				walkE(s.Val)
+			case *FieldSet:
+				walkE(s.Base)
+				walkE(s.Val)
+			case *IndexSet:
+				walkE(s.Base)
+				walkE(s.Index)
+				walkE(s.Val)
+				visit(cnt.next("bounds_set"), "slice_bounds", s)
+			case *MemStore:
+				walkE(s.Addr)
+				walkE(s.Val)
+			case *MemCopy:
+				walkE(s.Dst)
+				walkE(s.Src)
+				walkE(s.Len)
+			case *MemZero:
+				walkE(s.Dst)
+				walkE(s.Len)
+			case *HostSetProp:
+				walkE(s.Val)
+			case *HostSetIndex:
+				walkE(s.Index)
+				walkE(s.Val)
+			case *If:
+				visit(cnt.next("cond"), "cond_guard", s)
+				walkE(s.Cond)
+				walkS(s.Then)
+				walkS(s.Else)
+			case *While:
+				walkE(s.Cond)
+				walkS(s.Body)
+			case *ForRange:
+				walkE(s.Start)
+				walkE(s.End)
+				walkS(s.Body)
+			case *Switch:
+				walkE(s.Scrutinee)
+				for _, c := range s.Cases {
+					walkS(c.Body)
+				}
+				walkS(s.Default)
+			case *Return:
+				walkE(s.Val)
+			case *Fail:
+				walkE(s.Val)
+			case *Defer:
+				walkS(s.Body)
+			case *ArenaBlock:
+				walkE(s.Capacity)
+				walkS(s.Body)
+			case *RforkBlock:
+				walkE(s.Flags)
+				walkS(s.Body)
+			case *MountStmt:
+				walkE(s.Source)
+				walkE(s.Target)
+				walkE(s.Flags)
+			case *BindStmt:
+				walkE(s.Source)
+				walkE(s.Target)
+				walkE(s.Flags)
+			case *ParBlock:
+				for _, br := range s.Branches {
+					walkS(br)
+				}
+			case *AltBlock:
+				for _, arm := range s.Arms {
+					walkE(arm.Channel)
+					walkE(arm.SendVal)
+					walkS(arm.Body)
+				}
+			case *SendStmt:
+				walkE(s.Channel)
+				walkE(s.Val)
+			case *Eval:
+				walkE(s.Expr)
+			}
+		}
+	}
+
+	walkS(fn.Body)
+}
+
+func applyElisionHints(fn *Func, hints map[string]ElisionProof, stats *OptStats) {
+	walkElisionSites(fn, func(site, op string, node any) {
+		proof, ok := hints[ElisionSiteKey(fn.Name, site)]
+		if !ok {
+			return
+		}
+		method := proof.ProofMethod
+		if method == "" {
+			method = "interval"
+		}
+		switch n := node.(type) {
+		case *IndexGet:
+			if !n.CheckElided {
+				n.CheckElided = true
+				n.ProofMethod = method
+				n.LeanTheoremHash = proof.LeanTheoremHash
+				stats.GuardsElided++
+				stats.ProvenBounds++
+			}
+		case *IndexSet:
+			if !n.CheckElided {
+				n.CheckElided = true
+				n.ProofMethod = method
+				n.LeanTheoremHash = proof.LeanTheoremHash
+				stats.GuardsElided++
+				stats.ProvenBounds++
+			}
+		case *Binary:
+			if !n.CheckElided {
+				n.CheckElided = true
+				n.ProofMethod = method
+				n.LeanTheoremHash = proof.LeanTheoremHash
+				stats.GuardsElided++
+			}
+		case *If:
+			if proof.BranchConst != 0 {
+				if _, alreadyConst := n.Cond.(*ConstBool); !alreadyConst {
+					n.Cond = &ConstBool{Val: proof.BranchConst > 0}
+					stats.GuardsElided++
+					if strings.Contains(proof.Op, "bounds") {
+						stats.ProvenBounds++
+					}
+				}
+			}
+		}
+	})
+}
+
+func collectProofElisions(fn *Func) []ProofElisionRecord {
+	var out []ProofElisionRecord
+	walkElisionSites(fn, func(site, op string, node any) {
+		switch n := node.(type) {
+		case *IndexGet:
+			if n.CheckElided {
+				out = append(out, ProofElisionRecord{
+					Func:            fn.Name,
+					Op:              op,
+					Site:            site,
+					ProofMethod:     n.ProofMethod,
+					LeanTheoremHash: n.LeanTheoremHash,
+				})
+			}
+		case *IndexSet:
+			if n.CheckElided {
+				out = append(out, ProofElisionRecord{
+					Func:            fn.Name,
+					Op:              op,
+					Site:            site,
+					ProofMethod:     n.ProofMethod,
+					LeanTheoremHash: n.LeanTheoremHash,
+				})
+			}
+		case *Binary:
+			if n.CheckElided {
+				out = append(out, ProofElisionRecord{
+					Func:            fn.Name,
+					Op:              op,
+					Site:            site,
+					ProofMethod:     n.ProofMethod,
+					LeanTheoremHash: n.LeanTheoremHash,
+				})
+			}
+		}
+	})
+	return out
 }

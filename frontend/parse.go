@@ -249,14 +249,16 @@ func (p *parser) parseAnnotatedItem(f *File, n *gts.Node) {
 		f.Globals = append(f.Globals, d)
 		f.Decls = append(f.Decls, d)
 	case "type_alias_decl":
+		tpNames, tpSpecs := p.parseTypeParams(p.w.Field(decl, "type_params"))
 		d := &TypeAliasDecl{
-			Pos:        p.pos(n),
-			EndPos:     p.endPos(n),
-			Attrs:      attrs,
-			Pub:        pub,
-			Name:       p.w.Text(p.w.Field(decl, "name")),
-			TypeParams: p.parseTypeParams(p.w.Field(decl, "type_params")),
-			TypeRef:    p.parseTypeRef(p.w.Field(decl, "type")),
+			Pos:            p.pos(n),
+			EndPos:         p.endPos(n),
+			Attrs:          attrs,
+			Pub:            pub,
+			Name:           p.w.Text(p.w.Field(decl, "name")),
+			TypeParams:     tpNames,
+			TypeParamSpecs: tpSpecs,
+			TypeRef:        p.parseTypeRef(p.w.Field(decl, "type")),
 		}
 		f.Aliases = append(f.Aliases, d)
 		f.Decls = append(f.Decls, d)
@@ -271,6 +273,14 @@ func (p *parser) parseAnnotatedItem(f *File, n *gts.Node) {
 	case "enum_decl":
 		d := p.parseEnumDecl(n, decl, attrs, pub)
 		f.Enums = append(f.Enums, d)
+		f.Decls = append(f.Decls, d)
+	case "trait_decl":
+		d := p.parseTraitDecl(n, decl, attrs, pub)
+		f.Traits = append(f.Traits, d)
+		f.Decls = append(f.Decls, d)
+	case "impl_decl":
+		d := p.parseImplDecl(n, decl, attrs, pub)
+		f.Impls = append(f.Impls, d)
 		f.Decls = append(f.Decls, d)
 	case "extern_decl":
 		d := p.parseExternDecl(n, decl, attrs, pub)
@@ -346,18 +356,45 @@ func (p *parser) fillAttrVal(arg *AttrArg, n *gts.Node) {
 	}
 }
 
-func (p *parser) parseTypeParams(n *gts.Node) []string {
+func (p *parser) parseTypeParams(n *gts.Node) ([]string, []TypeParam) {
 	if n == nil {
-		return nil
+		return nil, nil
 	}
-	var out []string
+	var names []string
+	var specs []TypeParam
 	for i := 0; i < n.ChildCount(); i++ {
 		c := n.Child(i)
-		if p.w.Type(c) == "identifier" {
-			out = append(out, p.w.Text(c))
+		switch p.w.Type(c) {
+		case "type_param":
+			nameNode := p.w.Field(c, "name")
+			tp := TypeParam{
+				Pos:  p.pos(c),
+				Name: p.w.Text(nameNode),
+			}
+			if ct := p.w.Field(c, "const_type"); ct != nil {
+				tp.IsConst = true
+				tp.ConstType = p.parseTypeRef(ct)
+			} else {
+				for j := 0; j < c.ChildCount(); j++ {
+					bc := c.Child(j)
+					if bc == nameNode || !bc.IsNamed() {
+						continue
+					}
+					switch p.w.Type(bc) {
+					case "identifier", "scoped_identifier":
+						tp.Bounds = append(tp.Bounds, p.w.Text(bc))
+					}
+				}
+			}
+			names = append(names, tp.Name)
+			specs = append(specs, tp)
+		case "identifier":
+			name := p.w.Text(c)
+			names = append(names, name)
+			specs = append(specs, TypeParam{Pos: p.pos(c), Name: name})
 		}
 	}
-	return out
+	return names, specs
 }
 
 func (p *parser) parseCapDecl(outer, n *gts.Node, attrs []Attr, pub bool) *CapDecl {
@@ -396,13 +433,16 @@ func (p *parser) parseCapDecl(outer, n *gts.Node, attrs []Attr, pub bool) *CapDe
 }
 
 func (p *parser) parseStructDecl(outer, n *gts.Node, attrs []Attr, pub bool) *StructDecl {
+	tpNames, tpSpecs := p.parseTypeParams(p.w.Field(n, "type_params"))
 	d := &StructDecl{
-		Pos:        p.pos(outer),
-		EndPos:     p.endPos(outer),
-		Attrs:      attrs,
-		Pub:        pub,
-		Name:       p.w.Text(p.w.Field(n, "name")),
-		TypeParams: p.parseTypeParams(p.w.Field(n, "type_params")),
+		Pos:            p.pos(outer),
+		EndPos:         p.endPos(outer),
+		Attrs:          attrs,
+		Pub:            pub,
+		IsLinear:       p.w.Field(n, "linear") != nil,
+		Name:           p.w.Text(p.w.Field(n, "name")),
+		TypeParams:     tpNames,
+		TypeParamSpecs: tpSpecs,
 	}
 	for i := 0; i < n.ChildCount(); i++ {
 		c := n.Child(i)
@@ -433,13 +473,16 @@ func (p *parser) parseFieldDecl(n *gts.Node) FieldDecl {
 }
 
 func (p *parser) parseEnumDecl(outer, n *gts.Node, attrs []Attr, pub bool) *EnumDecl {
+	tpNames, tpSpecs := p.parseTypeParams(p.w.Field(n, "type_params"))
 	d := &EnumDecl{
-		Pos:        p.pos(outer),
-		EndPos:     p.endPos(outer),
-		Attrs:      attrs,
-		Pub:        pub,
-		Name:       p.w.Text(p.w.Field(n, "name")),
-		TypeParams: p.parseTypeParams(p.w.Field(n, "type_params")),
+		Pos:            p.pos(outer),
+		EndPos:         p.endPos(outer),
+		Attrs:          attrs,
+		Pub:            pub,
+		IsLinear:       p.w.Field(n, "linear") != nil,
+		Name:           p.w.Text(p.w.Field(n, "name")),
+		TypeParams:     tpNames,
+		TypeParamSpecs: tpSpecs,
 	}
 	if repr := p.w.Field(n, "repr"); repr != nil {
 		d.Repr = p.w.Text(repr)
@@ -448,6 +491,80 @@ func (p *parser) parseEnumDecl(outer, n *gts.Node, attrs []Attr, pub bool) *Enum
 		c := n.Child(i)
 		if p.w.Type(c) == "enum_variant" {
 			d.Variants = append(d.Variants, p.parseEnumVariant(c))
+		}
+	}
+	return d
+}
+
+func (p *parser) parseTraitDecl(outer, n *gts.Node, attrs []Attr, pub bool) *TraitDecl {
+	nameNode := p.w.Field(n, "name")
+	tpNode := p.w.Field(n, "type_params")
+	tpNames, tpSpecs := p.parseTypeParams(tpNode)
+	d := &TraitDecl{
+		Pos:            p.pos(outer),
+		EndPos:         p.endPos(outer),
+		Attrs:          attrs,
+		Pub:            pub,
+		Name:           p.w.Text(nameNode),
+		TypeParams:     tpNames,
+		TypeParamSpecs: tpSpecs,
+	}
+	for i := 0; i < n.ChildCount(); i++ {
+		c := n.Child(i)
+		if c == nameNode || c == tpNode || !c.IsNamed() {
+			continue
+		}
+		switch p.w.Type(c) {
+		case "identifier", "scoped_identifier":
+			d.Bounds = append(d.Bounds, p.w.Text(c))
+		case "trait_method":
+			var mAttrs []Attr
+			for j := 0; j < c.ChildCount(); j++ {
+				mc := c.Child(j)
+				if p.w.Type(mc) == "attribute" {
+					mAttrs = append(mAttrs, p.parseAttribute(mc))
+				}
+			}
+			if fnNode := p.w.Field(c, "decl"); fnNode != nil {
+				d.Methods = append(d.Methods, p.parseFnDecl(c, fnNode, mAttrs, false))
+			}
+		}
+	}
+	return d
+}
+
+func (p *parser) parseImplDecl(outer, n *gts.Node, attrs []Attr, pub bool) *ImplDecl {
+	tpNames, tpSpecs := p.parseTypeParams(p.w.Field(n, "type_params"))
+	d := &ImplDecl{
+		Pos:            p.pos(outer),
+		EndPos:         p.endPos(outer),
+		Attrs:          attrs,
+		Pub:            pub,
+		TypeParams:     tpNames,
+		TypeParamSpecs: tpSpecs,
+	}
+	traitNode := p.w.Field(n, "trait")
+	targetNode := p.w.Field(n, "target")
+	if targetNode != nil {
+		d.Trait = p.parseTypeRef(traitNode)
+		d.Target = p.parseTypeRef(targetNode)
+	} else {
+		d.Target = p.parseTypeRef(traitNode)
+	}
+	for i := 0; i < n.ChildCount(); i++ {
+		c := n.Child(i)
+		if p.w.Type(c) == "impl_method" {
+			var mAttrs []Attr
+			for j := 0; j < c.ChildCount(); j++ {
+				mc := c.Child(j)
+				if p.w.Type(mc) == "attribute" {
+					mAttrs = append(mAttrs, p.parseAttribute(mc))
+				}
+			}
+			mPub := p.w.Field(c, "visibility") != nil
+			if fnNode := p.w.Field(c, "decl"); fnNode != nil {
+				d.Methods = append(d.Methods, p.parseFnDecl(c, fnNode, mAttrs, mPub))
+			}
 		}
 	}
 	return d
@@ -468,7 +585,7 @@ func (p *parser) parseEnumVariant(n *gts.Node) EnumVariantDecl {
 			v.Attrs = append(v.Attrs, p.parseAttribute(c))
 		case "field_decl":
 			v.RecordFields = append(v.RecordFields, p.parseFieldDecl(c))
-		case "primitive_type", "pointer_type", "ref_type", "optional_type", "error_type",
+		case "primitive_type", "pointer_type", "ref_type", "optional_type", "error_type", "error_union_type",
 			"slice_type", "array_type", "chan_type", "type_identifier", "generic_type":
 			v.TupleTypes = append(v.TupleTypes, p.parseTypeRef(c))
 		}
@@ -536,16 +653,18 @@ func (p *parser) parseExternDecl(outer, n *gts.Node, attrs []Attr, pub bool) *Ex
 }
 
 func (p *parser) parseFnDecl(outer, n *gts.Node, attrs []Attr, pub bool) *FnDecl {
+	tpNames, tpSpecs := p.parseTypeParams(p.w.Field(n, "type_params"))
 	d := &FnDecl{
-		Pos:        p.pos(outer),
-		EndPos:     p.endPos(outer),
-		Attrs:      attrs,
-		Pub:        pub,
-		Name:       p.w.Text(p.w.Field(n, "name")),
-		TypeParams: p.parseTypeParams(p.w.Field(n, "type_params")),
-		Params:     p.parseParams(p.w.Field(n, "params")),
-		RetType:    p.parseTypeRef(p.w.Field(n, "return_type")),
-		Uses:       p.parseUses(p.w.Field(n, "uses")),
+		Pos:            p.pos(outer),
+		EndPos:         p.endPos(outer),
+		Attrs:          attrs,
+		Pub:            pub,
+		Name:           p.w.Text(p.w.Field(n, "name")),
+		TypeParams:     tpNames,
+		TypeParamSpecs: tpSpecs,
+		Params:         p.parseParams(p.w.Field(n, "params")),
+		RetType:        p.parseTypeRef(p.w.Field(n, "return_type")),
+		Uses:           p.parseUses(p.w.Field(n, "uses")),
 	}
 	if rn := p.w.Field(n, "receiver"); rn != nil {
 		d.Receiver = &ParamDecl{
@@ -640,6 +759,28 @@ func (p *parser) parseTypeRef(n *gts.Node) *TypeRef {
 			Kind: "err",
 			Elem: p.parseTypeRef(p.w.Field(n, "elem")),
 		}
+	case "error_union_type":
+		okNode := p.w.Field(n, "ok")
+		okType := p.parseTypeRef(okNode)
+		var errTypes []*TypeRef
+		for i := 0; i < n.ChildCount(); i++ {
+			c := n.Child(i)
+			if c == okNode || !c.IsNamed() || p.w.Type(c) == "comment" {
+				continue
+			}
+			errTypes = append(errTypes, p.parseTypeRef(c))
+		}
+		eu := &ErrorUnionType{
+			Pos:      p.pos(n),
+			OkType:   okType,
+			ErrTypes: errTypes,
+		}
+		return &TypeRef{
+			Pos:      p.pos(n),
+			Kind:     "err_union",
+			Elem:     okType,
+			ErrUnion: eu,
+		}
 	case "chan_type":
 		return &TypeRef{
 			Pos:  p.pos(n),
@@ -655,7 +796,19 @@ func (p *parser) parseTypeRef(n *gts.Node) *TypeRef {
 		baseNode := p.w.Field(n, "base")
 		for i := 0; i < n.ChildCount(); i++ {
 			c := n.Child(i)
-			if c == baseNode || !c.IsNamed() {
+			if c == baseNode || !c.IsNamed() || p.w.Type(c) == "comment" {
+				continue
+			}
+			if p.w.Type(c) == "int_literal" {
+				raw := p.w.Text(c)
+				v, _ := parseIntLiteral(raw)
+				tr.Args = append(tr.Args, &TypeRef{
+					Pos:      p.pos(c),
+					Kind:     "const_int",
+					Name:     raw,
+					ArrayLen: uint32(v),
+					ConstVal: v,
+				})
 				continue
 			}
 			tr.Args = append(tr.Args, p.parseTypeRef(c))

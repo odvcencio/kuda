@@ -17,7 +17,7 @@ import (
 
 func TestDiagCatalogCoversEveryEmittedCode(t *testing.T) {
 	reCode := regexp.MustCompile(`\bKD[0-9]{4}\b`)
-	roots := []string{"../frontend", "../pkg", "../check", "../emit", "../kdm", "../lint"}
+	roots := []string{"../frontend", "../pkg", "../check", "../emit", "../kdm", "../lint", "../verify"}
 	found := make(map[string][]string)
 
 	for _, root := range roots {
@@ -83,7 +83,7 @@ func TestDiagCatalogCoversEveryEmittedCode(t *testing.T) {
 	if !strings.Contains(md, "## KD4201") || !strings.Contains(md, "```kuda") || !strings.Contains(md, "**Remediation:**") {
 		t.Fatalf("unexpected FormatDiagMarkdown output:\n%s", md)
 	}
-	t.Logf("Verified 100%% coverage: %d documented KDxxxx codes covering %d emitted codes across frontend/pkg/check/emit/kdm/lint", len(docs), len(found))
+	t.Logf("Verified 100%% coverage: %d documented KDxxxx codes covering %d emitted codes across frontend/pkg/check/emit/kdm/lint/verify", len(docs), len(found))
 }
 
 func TestDiagCatalogGoodExamplesParseCleanly(t *testing.T) {
@@ -148,5 +148,136 @@ func TestDiagCatalogGoodExamplesParseCleanly(t *testing.T) {
 		if strings.Contains(sexpr, "(ERROR") || strings.Contains(sexpr, "(MISSING") {
 			t.Fatalf("%s GoodExample CST contains ERROR/MISSING:\n%s\nCST:\n%s", doc.Code, doc.GoodExample, sexpr)
 		}
+	}
+}
+
+func TestPhase15ASTParseAndFormatRoundTrip(t *testing.T) {
+	const src = `pkg leapfrog::syntax
+
+pub trait Eq {
+    fn eq(self: &Self, other: &Self) -> bool;
+}
+
+pub trait Display: Eq {
+    fn show(self: &Self) -> str {
+        return "ok";
+    }
+}
+
+pub linear struct Conn {
+    fd: Fid,
+}
+
+pub linear enum Handle {
+    Open(Fid),
+    Closed,
+}
+
+pub struct Mat<T, const R: usize, const C: usize> {
+    data: [R]T,
+}
+
+@specialize
+impl Eq for Conn {
+    fn eq(self: &Conn, other: &Conn) -> bool {
+        return true;
+    }
+}
+
+impl Conn {
+    @no_drop_alloc
+    fn drop(self: &mut Conn) {
+        return;
+    }
+}
+
+@wire(size = 2, align = 1)
+@bitorder(lsb)
+pub struct HeaderFlags {
+    @bits(4)
+    pub ver: u8,
+    @bits(4)
+    pub kind: u8,
+    @bits(8)
+    pub tag: u8,
+}
+
+@unit(m/s)
+pub const MAX_VEL: f64 = 42.0;
+
+@shareable
+@no_panic
+@prove_elided
+@atomic_step
+@budget(steps = 1000, stack = 4KiB, alloc = 0B)
+pub fn sort<T: Ord + Eq>(xs: []mut T) -> i64 ! (IoErr | ParseErr) {
+    return 0;
+}
+
+pub fn wrap(m: Mat<f32, 2, 3>) -> Mat<f32, 2, 3> ! WireErr {
+    return m;
+}
+`
+	file, diags, err := frontend.Parse("phase15.kd", []byte(src))
+	if err != nil || len(diags) > 0 {
+		t.Fatalf("Parse failed: err=%v diags=%+v", err, diags)
+	}
+	if len(file.Traits) != 2 || file.Traits[1].Name != "Display" || len(file.Traits[1].Bounds) != 1 || file.Traits[1].Bounds[0] != "Eq" {
+		t.Fatalf("unexpected Traits: %+v", file.Traits)
+	}
+	if len(file.Traits[0].Methods) != 1 || file.Traits[0].Methods[0].Name != "eq" || file.Traits[0].Methods[0].Body != nil {
+		t.Fatalf("unexpected trait method: %+v", file.Traits[0].Methods)
+	}
+	if len(file.Impls) != 2 || file.Impls[0].Trait == nil || file.Impls[0].Trait.Name != "Eq" || file.Impls[0].Target.Name != "Conn" {
+		t.Fatalf("unexpected trait Impl: %+v", file.Impls)
+	}
+	if file.Impls[1].Trait != nil || file.Impls[1].Target.Name != "Conn" || len(file.Impls[1].Methods) != 1 || file.Impls[1].Methods[0].Name != "drop" {
+		t.Fatalf("unexpected inherent Impl: %+v", file.Impls)
+	}
+	if !file.Structs[0].IsLinear || !file.Enums[0].IsLinear {
+		t.Fatalf("expected linear struct and linear enum: struct=%v enum=%v", file.Structs[0].IsLinear, file.Enums[0].IsLinear)
+	}
+	mat := file.Structs[1]
+	if len(mat.TypeParamSpecs) != 3 || !mat.TypeParamSpecs[1].IsConst || mat.TypeParamSpecs[1].Name != "R" || mat.TypeParamSpecs[1].ConstType.String() != "usize" {
+		t.Fatalf("unexpected Mat TypeParamSpecs: %+v", mat.TypeParamSpecs)
+	}
+	sortFn := file.Funcs[0]
+	if len(sortFn.TypeParamSpecs) != 1 || len(sortFn.TypeParamSpecs[0].Bounds) != 2 || sortFn.TypeParamSpecs[0].Bounds[0] != "Ord" || sortFn.TypeParamSpecs[0].Bounds[1] != "Eq" {
+		t.Fatalf("unexpected sort TypeParamSpecs: %+v", sortFn.TypeParamSpecs)
+	}
+	if sortFn.RetType == nil || sortFn.RetType.Kind != "err_union" || sortFn.RetType.ErrUnion == nil || len(sortFn.RetType.ErrUnion.ErrTypes) != 2 {
+		t.Fatalf("unexpected sort RetType: %+v", sortFn.RetType)
+	}
+	if got := sortFn.RetType.String(); got != "i64 ! (IoErr | ParseErr)" {
+		t.Fatalf("sort RetType.String() = %q", got)
+	}
+	wrapFn := file.Funcs[1]
+	if wrapFn.RetType.Kind != "err_union" || len(wrapFn.RetType.ErrUnion.ErrTypes) != 1 || wrapFn.RetType.String() != "Mat<f32, 2, 3> ! WireErr" {
+		t.Fatalf("unexpected wrap RetType: %q (%+v)", wrapFn.RetType.String(), wrapFn.RetType)
+	}
+	matParam := wrapFn.Params[0].TypeRef
+	if len(matParam.Args) != 3 || matParam.Args[1].Kind != "const_int" || matParam.Args[1].ConstVal != 2 || matParam.Args[2].ConstVal != 3 {
+		t.Fatalf("unexpected const generic args: %+v", matParam.Args)
+	}
+	if file.Consts[0].Attrs[0].Name != "unit" || file.Consts[0].Attrs[0].Args[0].Value != "m/s" {
+		t.Fatalf("unexpected @unit attr: %+v", file.Consts[0].Attrs)
+	}
+
+	// Verify canonical formatting is idempotent.
+	formatted1, err := frontend.Format([]byte(src))
+	if err != nil {
+		t.Fatalf("Format pass 1 failed: %v", err)
+	}
+	formatted2, err := frontend.Format(formatted1)
+	if err != nil {
+		t.Fatalf("Format pass 2 failed: %v\nPass 1:\n%s", err, formatted1)
+	}
+	if string(formatted1) != string(formatted2) {
+		t.Fatalf("Format is not idempotent!\n--- Pass 1 ---\n%s\n--- Pass 2 ---\n%s", formatted1, formatted2)
+	}
+
+	// Verify exact catalog count = 98 (64 existing + 34 reserved Phase 15 codes).
+	if got := len(frontend.AllDiagDocs()); got != 98 {
+		t.Fatalf("expected 98 diag catalog docs, got %d", got)
 	}
 }

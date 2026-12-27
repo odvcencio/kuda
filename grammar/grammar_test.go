@@ -202,3 +202,95 @@ test "unit_arithmetic" {
 		t.Fatalf("CST contains error/missing nodes:\n%s", root.SExpr(lang))
 	}
 }
+
+func TestGrammarParsesPhase15LeapfrogSyntax(t *testing.T) {
+	const src = `
+pkg leapfrog::demo
+
+pub trait Eq {
+    fn eq(self: &Self, other: &Self) -> bool;
+}
+
+pub trait Display: Eq {
+    fn show(self: &Self) -> str {
+        return "item";
+    }
+}
+
+pub linear struct Conn {
+    fd: Fid,
+}
+
+pub linear enum Handle {
+    Open(Fid),
+    Closed,
+}
+
+@wire(size = 2, align = 1)
+@bitorder(lsb)
+pub struct Flags {
+    @bits(4)
+    pub version: u8,
+    @bits(4)
+    pub kind: u8,
+    @bits(8)
+    pub tag: u8,
+}
+
+pub struct Mat<T, const R: usize, const C: usize> {
+    data: [R]T,
+}
+
+@specialize
+impl Eq for Conn {
+    fn eq(self: &Conn, other: &Conn) -> bool {
+        return true;
+    }
+}
+
+impl Conn {
+    @no_drop_alloc
+    fn drop(self: &mut Conn) {
+        return;
+    }
+}
+
+@shareable
+pub struct Packet {
+    seq: u64,
+}
+
+@unit(m/s)
+pub const MAX_SPEED: f64 = 30.0;
+
+@unit("kg*m/s^2")
+pub const MAX_FORCE: f64 = 100.0;
+
+@no_panic
+@prove_elided
+@atomic_step
+@budget(steps = 1000, stack = 4KiB, alloc = 0B)
+pub fn sort<T: Ord + Eq>(xs: []mut T) -> i64 ! (IoErr | ParseErr) {
+    return 0;
+}
+
+pub fn validate_view(f: &Flags, buf: []u8) -> &Flags ! WireErr uses /unsafe/raw:ro {
+    return f;
+}
+
+pub fn dot<const N: usize>(m: Mat<f32, 2, 3>) -> Mat<f32, 2, 3> {
+    return m;
+}
+`
+	root, w, err := walk.ParseFromBlob(LanguageName, Blob(), []byte(src))
+	if err != nil {
+		t.Fatalf("ParseFromBlob failed: %v", err)
+	}
+	if root == nil || w == nil {
+		t.Fatalf("expected non-nil root and walker")
+	}
+	if root.HasError() || root.HasErrorOrMissing() {
+		lang, _ := Language()
+		t.Fatalf("Phase 15 CST contains error/missing nodes:\n%s", root.SExpr(lang))
+	}
+}

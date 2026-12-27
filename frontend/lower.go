@@ -92,6 +92,34 @@ func Lower(cf *CheckedFile) (*ir.Module, error) {
 		return nil, err
 	}
 
+	if len(cf.WireBitLayouts) > 0 {
+		orig := cf.Phase15OrigFile
+		if orig == nil {
+			orig = cf.File
+		}
+		declsByName := make(map[string]*StructDecl, len(orig.Structs))
+		for _, st := range orig.Structs {
+			declsByName[st.Name] = st
+		}
+		for _, sd := range mod.Structs {
+			layout, ok := cf.WireBitLayouts[sd.Name]
+			if !ok {
+				continue
+			}
+			ApplyWireBitLayout(sd, layout)
+			validatorName := sd.Name + "__validate_view"
+			if mod.FuncByName(validatorName) == nil {
+				mod.Funcs = append(mod.Funcs, SynthesizeValidateViewMIR(declsByName[sd.Name], layout))
+			}
+		}
+	}
+
+	if orig := cf.Phase15OrigFile; orig != nil {
+		InsertLIFODrops(orig, mod)
+	} else {
+		InsertLIFODrops(cf.File, mod)
+	}
+
 	for i, vd := range cf.File.Verifies {
 		prefix := "__verify_"
 		if vd.IsTest {

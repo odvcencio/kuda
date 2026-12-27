@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/odvcencio/gotreesitter/taproot/diag"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -669,10 +670,792 @@ func cloneTypeRefSubst(tr *TypeRef, subst map[string]*TypeRef) *TypeRef {
 			out.Args[i] = cloneTypeRefSubst(a, subst)
 		}
 		return &out
+	case "err_union":
+		out := *tr
+		if tr.ErrUnion != nil {
+			eu := &ErrorUnionType{
+				Pos:      tr.ErrUnion.Pos,
+				OkType:   cloneTypeRefSubst(tr.ErrUnion.OkType, subst),
+				ErrTypes: make([]*TypeRef, len(tr.ErrUnion.ErrTypes)),
+			}
+			for i, et := range tr.ErrUnion.ErrTypes {
+				eu.ErrTypes[i] = cloneTypeRefSubst(et, subst)
+			}
+			out.ErrUnion = eu
+			out.Elem = eu.OkType
+		} else {
+			out.Elem = cloneTypeRefSubst(tr.Elem, subst)
+		}
+		return &out
 	default:
 		out := *tr
 		return &out
 	}
+}
+
+// MonomorphizeWithTraits resolves bounded generic calls (`fn f<T: Trait>(...)`)
+// and trait method calls (`x.method(...)`) against the lexically visible
+// TraitEnv, emitting zero-vtable concrete static witness functions
+// (`Target__method`) and monomorphized concrete functions without mutating file.
+func MonomorphizeWithTraits(file *File, env *TraitEnv) (*File, []diag.Diagnostic) {
+	if file == nil {
+		return nil, nil
+	}
+	if env == nil {
+		var diags []diag.Diagnostic
+		env, diags = CheckAndResolveTraits(file)
+		if len(diags) > 0 {
+			return nil, diags
+		}
+	}
+
+	m := &traitMono{
+		file:         file,
+		env:          env,
+		boundedFuncs: make(map[string]*FnDecl),
+		structFields: make(map[string]map[string]*TypeRef),
+		structDefs:   make(map[string]*StructDecl),
+		enumDefs:     make(map[string]*EnumDecl),
+		emittedFn:    make(map[string]bool),
+		witnessNames: make(map[string]string),
+		monoFuncs:    make(map[string]bool),
+		varTypes:     make(map[string]*TypeRef),
+		fnRetTypes:   make(map[string]*TypeRef),
+	}
+
+	for _, sd := range file.Structs {
+		m.structDefs[sd.Name] = sd
+		fm := make(map[string]*TypeRef, len(sd.Fields))
+		for _, fd := range sd.Fields {
+			fm[fd.Name] = fd.TypeRef
+		}
+		m.structFields[sd.Name] = fm
+	}
+	for _, ed := range file.Enums {
+		m.enumDefs[ed.Name] = ed
+	}
+	for _, fn := range file.Funcs {
+		if fn.Receiver == nil {
+			m.fnRetTypes[fn.Name] = fn.RetType
+			if fnHasTraitBounds(fn) {
+				m.boundedFuncs[fn.Name] = fn
+			} else {
+				m.emittedFn[fn.Name] = true
+			}
+		}
+	}
+
+	out := &File{
+		Filename: file.Filename,
+		Src:      file.Src,
+		Package:  file.Package,
+		PkgPos:   file.PkgPos,
+		Comments: append([]Comment(nil), file.Comments...),
+		Imports:  append([]*ImportDecl(nil), file.Imports...),
+		Caps:     append([]*CapDecl(nil), file.Caps...),
+		Consts:   append([]*ConstDecl(nil), file.Consts...),
+		Globals:  append([]*GlobalDecl(nil), file.Globals...),
+		Aliases:  append([]*TypeAliasDecl(nil), file.Aliases...),
+		Structs:  append([]*StructDecl(nil), file.Structs...),
+		Enums:    append([]*EnumDecl(nil), file.Enums...),
+		Externs:  append([]*ExternDecl(nil), file.Externs...),
+		Verifies: make([]*VerifyDecl, 0, len(file.Verifies)),
+	}
+
+	// Copy non-bounded functions (rewriting calls inside cloned bodies so input file stays immutable).
+	for _, fn := range file.Funcs {
+		if fn.Receiver == nil && fnHasTraitBounds(fn) {
+			continue
+		}
+		cp := cloneFnDeclShallow(fn)
+		if fn.Body != nil {
+			cp.Body = cloneBlockSubst(fn.Body, nil)
+		}
+		out.Funcs = append(out.Funcs, cp)
+	}
+
+	// Clone verify/test blocks so call rewrites never mutate the input AST.
+	for _, vd := range file.Verifies {
+		vcp := *vd
+		if vd.Body != nil {
+			vcp.Body = cloneBlockSubst(vd.Body, nil)
+		}
+		out.Verifies = append(out.Verifies, &vcp)
+	}
+
+	// Rewrite existing non-bounded functions & verifications, collecting demanded witnesses and mono fns.
+	for _, fn := range out.Funcs {
+		if fn.Body == nil {
+			continue
+		}
+		scope := m.scopeForFn(fn, nil)
+		fn.Body = m.rewriteBlock(fn.Body, scope, nil)
+	}
+	for _, vd := range out.Verifies {
+		if vd.Body == nil {
+			continue
+		}
+		scope := make(map[string]*TypeRef)
+		for _, p := range vd.Params {
+			scope[p.Name] = p.TypeRef
+		}
+		vd.Body = m.rewriteBlock(vd.Body, scope, nil)
+	}
+
+	// Drain queued witness functions and monomorphized bounded generic functions until fixed point.
+	for len(m.queue) > 0 {
+		item := m.queue[0]
+		m.queue = m.queue[1:]
+		if item.fn.Body != nil {
+			scope := m.scopeForFn(item.fn, nil)
+			item.fn.Body = m.rewriteBlock(item.fn.Body, scope, item.activeTrait)
+		}
+		out.Funcs = append(out.Funcs, item.fn)
+	}
+
+	// Rebuild Decls cleanly in deterministic order.
+	for _, d := range out.Imports {
+		out.Decls = append(out.Decls, d)
+	}
+	for _, d := range out.Caps {
+		out.Decls = append(out.Decls, d)
+	}
+	for _, d := range out.Consts {
+		out.Decls = append(out.Decls, d)
+	}
+	for _, d := range out.Globals {
+		out.Decls = append(out.Decls, d)
+	}
+	for _, d := range out.Aliases {
+		out.Decls = append(out.Decls, d)
+	}
+	for _, d := range out.Structs {
+		out.Decls = append(out.Decls, d)
+	}
+	for _, d := range out.Enums {
+		out.Decls = append(out.Decls, d)
+	}
+	for _, d := range out.Externs {
+		out.Decls = append(out.Decls, d)
+	}
+	for _, d := range out.Funcs {
+		out.Decls = append(out.Decls, d)
+	}
+	for _, d := range out.Verifies {
+		out.Decls = append(out.Decls, d)
+	}
+
+	if len(m.diags) > 0 {
+		return out, m.diags
+	}
+	return out, nil
+}
+
+type monoTraitItem struct {
+	fn          *FnDecl
+	activeTrait *TraitDef
+}
+
+type traitMono struct {
+	file         *File
+	env          *TraitEnv
+	boundedFuncs map[string]*FnDecl
+	structFields map[string]map[string]*TypeRef
+	structDefs   map[string]*StructDecl
+	enumDefs     map[string]*EnumDecl
+	emittedFn    map[string]bool
+	witnessNames map[string]string // trait|targetKey|method -> fnName
+	monoFuncs    map[string]bool
+	varTypes     map[string]*TypeRef
+	fnRetTypes   map[string]*TypeRef
+	queue        []monoTraitItem
+	diags        []diag.Diagnostic
+}
+
+func fnHasTraitBounds(fn *FnDecl) bool {
+	if fn == nil {
+		return false
+	}
+	for _, tp := range fn.TypeParamSpecs {
+		if len(tp.Bounds) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneFnDeclShallow(fn *FnDecl) *FnDecl {
+	cp := *fn
+	cp.Attrs = append([]Attr(nil), fn.Attrs...)
+	cp.TypeParams = append([]string(nil), fn.TypeParams...)
+	cp.TypeParamSpecs = append([]TypeParam(nil), fn.TypeParamSpecs...)
+	cp.Params = append([]ParamDecl(nil), fn.Params...)
+	cp.Uses = append([]UsesDecl(nil), fn.Uses...)
+	if fn.Receiver != nil {
+		rcp := *fn.Receiver
+		cp.Receiver = &rcp
+	}
+	return &cp
+}
+
+func (m *traitMono) scopeForFn(fn *FnDecl, extra map[string]*TypeRef) map[string]*TypeRef {
+	scope := make(map[string]*TypeRef, len(fn.Params)+len(extra)+2)
+	if fn.Receiver != nil {
+		scope[fn.Receiver.Name] = fn.Receiver.TypeRef
+	}
+	for _, p := range fn.Params {
+		scope[p.Name] = p.TypeRef
+	}
+	for k, v := range extra {
+		scope[k] = v
+	}
+	return scope
+}
+
+func (m *traitMono) ensureWitness(traitName string, target *TypeRef, methodName string, pos ir.Pos) (string, *TraitMethodSig, bool) {
+	if target == nil {
+		return "", nil, false
+	}
+	baseTarget := stripRefTypeRef(target)
+	wkey := traitName + "|" + typeRefKey(baseTarget) + "|" + methodName
+	if name, ok := m.witnessNames[wkey]; ok {
+		var sig *TraitMethodSig
+		if td, tok := m.env.Traits[traitName]; tok {
+			sig = td.Methods[methodName]
+		}
+		return name, sig, true
+	}
+
+	w, rdiags := m.env.ResolveImpl(traitName, baseTarget, pos)
+	if len(rdiags) > 0 {
+		m.diags = append(m.diags, rdiags...)
+		return "", nil, false
+	}
+	if w == nil {
+		return "", nil, false
+	}
+
+	// Build substitution map: Self -> baseTarget, plus blanket impl type params -> matched concrete types.
+	subst := map[string]*TypeRef{"Self": baseTarget}
+	if w.IsBlanket {
+		if matched, ok := matchTypeRefPattern(w.Target, baseTarget, w.TypeParams); ok {
+			for k, v := range matched {
+				subst[k] = v
+			}
+		}
+	}
+
+	var tdef *TraitDef
+	var tsig *TraitMethodSig
+	if td, ok := m.env.Traits[traitName]; ok {
+		tdef = td
+		tsig = td.Methods[methodName]
+	}
+
+	var srcFn *FnDecl
+	if fn, ok := w.Methods[methodName]; ok {
+		srcFn = fn
+	} else if tsig != nil && tsig.HasDefault {
+		srcFn = tsig.DefaultFn
+	} else {
+		return "", tsig, false
+	}
+
+	fnName := WitnessFnName(baseTarget, methodName)
+	if m.emittedFn[fnName] {
+		fnName = sanitizeIdent(traitName) + "__" + fnName
+	}
+	m.witnessNames[wkey] = fnName
+	m.emittedFn[fnName] = true
+
+	// Flatten receiver + params into a plain free static function (zero vtable!).
+	sigInfo := extractTraitMethodSig(traitName, srcFn)
+	var params []ParamDecl
+	if sigInfo.Receiver != nil {
+		params = append(params, ParamDecl{
+			Pos:     sigInfo.Receiver.Pos,
+			Mutable: sigInfo.Receiver.Mutable,
+			Name:    sigInfo.Receiver.Name,
+			TypeRef: cloneTypeRefSubst(sigInfo.Receiver.TypeRef, subst),
+		})
+	}
+	for _, p := range sigInfo.Params {
+		params = append(params, ParamDecl{
+			Pos:     p.Pos,
+			Mutable: p.Mutable,
+			Name:    p.Name,
+			TypeRef: cloneTypeRefSubst(p.TypeRef, subst),
+		})
+	}
+	var ret *TypeRef
+	if srcFn.RetType != nil {
+		ret = cloneTypeRefSubst(srcFn.RetType, subst)
+	}
+	if tsig == nil {
+		tsig = sigInfo
+	}
+	// Substitute Self in returned trait sig copy for auto-borrow decisions.
+	subSig := &TraitMethodSig{
+		TraitName: traitName,
+		Name:      methodName,
+		RetType:   ret,
+	}
+	if sigInfo.Receiver != nil {
+		rcp := params[0]
+		subSig.Receiver = &rcp
+	}
+
+	emitted := &FnDecl{
+		Pos:     srcFn.Pos,
+		EndPos:  srcFn.EndPos,
+		Attrs:   filterOutAttr(srcFn.Attrs, "specialize"),
+		Pub:     false,
+		Name:    fnName,
+		Params:  params,
+		RetType: ret,
+		Uses:    append([]UsesDecl(nil), srcFn.Uses...),
+		Body:    cloneBlockSubst(srcFn.Body, subst),
+	}
+	m.fnRetTypes[fnName] = ret
+	m.queue = append(m.queue, monoTraitItem{fn: emitted, activeTrait: tdef})
+	return fnName, subSig, true
+}
+
+func (m *traitMono) instantiateBoundedFn(tmpl *FnDecl, typeArgs map[string]*TypeRef, pos ir.Pos) (string, *TypeRef, bool) {
+	if len(m.monoFuncs) > 256 {
+		m.diags = append(m.diags, makeTraitDiag(pos, "KD2504",
+			fmt.Sprintf("generic instantiation limit exceeded for %s", tmpl.Name),
+			"check for unbounded recursive bounded generic instantiation"))
+		return "", nil, false
+	}
+
+	// Verify all type params bound and satisfy declared trait bounds (KD2802/KD2803/KD2804).
+	mangleParts := make([]string, len(tmpl.TypeParamSpecs))
+	for i, tp := range tmpl.TypeParamSpecs {
+		arg, ok := typeArgs[tp.Name]
+		if !ok || arg == nil {
+			m.diags = append(m.diags, makeTraitDiag(pos, "KD2503",
+				fmt.Sprintf("cannot infer type parameter %s for bounded generic function %s", tp.Name, tmpl.Name),
+				"add a concrete type annotation on the binding or arguments"))
+			return "", nil, false
+		}
+		mangleParts[i] = typeRefMangle(arg)
+		for _, bound := range tp.Bounds {
+			if _, bdiags := m.env.CheckSatisfiesBound(bound, arg, pos); len(bdiags) > 0 {
+				m.diags = append(m.diags, bdiags...)
+				return "", nil, false
+			}
+		}
+	}
+
+	mangled := sanitizeIdent(tmpl.Name) + "__" + strings.Join(mangleParts, "__")
+	ret := cloneTypeRefSubst(tmpl.RetType, typeArgs)
+	if m.monoFuncs[mangled] {
+		return mangled, ret, true
+	}
+	m.monoFuncs[mangled] = true
+	m.emittedFn[mangled] = true
+
+	cloned := &FnDecl{
+		Pos:     tmpl.Pos,
+		EndPos:  tmpl.EndPos,
+		Attrs:   append([]Attr(nil), tmpl.Attrs...),
+		Pub:     false,
+		Name:    mangled,
+		Params:  make([]ParamDecl, len(tmpl.Params)),
+		RetType: ret,
+		Uses:    append([]UsesDecl(nil), tmpl.Uses...),
+		Body:    cloneBlockSubst(tmpl.Body, typeArgs),
+	}
+	for i, p := range tmpl.Params {
+		cloned.Params[i] = ParamDecl{
+			Pos:     p.Pos,
+			Mutable: p.Mutable,
+			Name:    p.Name,
+			TypeRef: cloneTypeRefSubst(p.TypeRef, typeArgs),
+		}
+	}
+	m.fnRetTypes[mangled] = ret
+	m.queue = append(m.queue, monoTraitItem{fn: cloned})
+	return mangled, ret, true
+}
+
+func (m *traitMono) rewriteBlock(b *Block, scope map[string]*TypeRef, activeTrait *TraitDef) *Block {
+	if b == nil {
+		return nil
+	}
+	local := make(map[string]*TypeRef, len(scope))
+	for k, v := range scope {
+		local[k] = v
+	}
+	for i, st := range b.Stmts {
+		b.Stmts[i] = m.rewriteStmt(st, local, activeTrait)
+	}
+	if b.Tail != nil {
+		b.Tail = m.rewriteExpr(b.Tail, local, activeTrait)
+	}
+	return b
+}
+
+func (m *traitMono) rewriteStmt(st Stmt, scope map[string]*TypeRef, activeTrait *TraitDef) Stmt {
+	switch s := st.(type) {
+	case *LetStmt:
+		s.Value = m.rewriteExpr(s.Value, scope, activeTrait)
+		if s.TypeRef != nil {
+			scope[s.Name] = s.TypeRef
+		} else if inf := m.inferExprType(s.Value, scope); inf != nil {
+			scope[s.Name] = inf
+		}
+	case *ReturnStmt:
+		s.Value = m.rewriteExpr(s.Value, scope, activeTrait)
+	case *FailStmt:
+		s.Value = m.rewriteExpr(s.Value, scope, activeTrait)
+	case *DeferStmt:
+		if s.Body != nil {
+			s.Body = m.rewriteBlock(s.Body, scope, activeTrait)
+		}
+		s.Expr = m.rewriteExpr(s.Expr, scope, activeTrait)
+	case *ArenaStmt:
+		s.Capacity = m.rewriteExpr(s.Capacity, scope, activeTrait)
+		s.Body = m.rewriteBlock(s.Body, scope, activeTrait)
+	case *RforkStmt:
+		s.Flags = m.rewriteExpr(s.Flags, scope, activeTrait)
+		s.Body = m.rewriteBlock(s.Body, scope, activeTrait)
+	case *MountStmt:
+		s.Source = m.rewriteExpr(s.Source, scope, activeTrait)
+		s.Target = m.rewriteExpr(s.Target, scope, activeTrait)
+		s.Flags = m.rewriteExpr(s.Flags, scope, activeTrait)
+	case *WhileStmt:
+		s.Cond = m.rewriteExpr(s.Cond, scope, activeTrait)
+		s.Body = m.rewriteBlock(s.Body, scope, activeTrait)
+	case *ForStmt:
+		s.Start = m.rewriteExpr(s.Start, scope, activeTrait)
+		s.End = m.rewriteExpr(s.End, scope, activeTrait)
+		s.Iter = m.rewriteExpr(s.Iter, scope, activeTrait)
+		loopScope := make(map[string]*TypeRef, len(scope)+1)
+		for k, v := range scope {
+			loopScope[k] = v
+		}
+		if s.IsRange {
+			loopScope[s.Item] = &TypeRef{Kind: "prim", Name: "i64"}
+		} else if it := m.inferExprType(s.Iter, scope); it != nil && (it.Kind == "slice" || it.Kind == "array") {
+			loopScope[s.Item] = it.Elem
+		}
+		s.Body = m.rewriteBlock(s.Body, loopScope, activeTrait)
+	case *AssignStmt:
+		s.Target = m.rewriteExpr(s.Target, scope, activeTrait)
+		s.Value = m.rewriteExpr(s.Value, scope, activeTrait)
+	case *SendStmt:
+		s.Channel = m.rewriteExpr(s.Channel, scope, activeTrait)
+		s.Value = m.rewriteExpr(s.Value, scope, activeTrait)
+	case *AltStmt:
+		for i := range s.Arms {
+			s.Arms[i].Channel = m.rewriteExpr(s.Arms[i].Channel, scope, activeTrait)
+			s.Arms[i].Value = m.rewriteExpr(s.Arms[i].Value, scope, activeTrait)
+			s.Arms[i].TimeoutDur = m.rewriteExpr(s.Arms[i].TimeoutDur, scope, activeTrait)
+			s.Arms[i].Body = m.rewriteBlock(s.Arms[i].Body, scope, activeTrait)
+		}
+	case *IfExpr:
+		s.Cond = m.rewriteExpr(s.Cond, scope, activeTrait)
+		s.Then = m.rewriteBlock(s.Then, scope, activeTrait)
+		if s.Else != nil {
+			s.Else = m.rewriteStmt(s.Else, scope, activeTrait)
+		}
+	case *MatchExpr:
+		s.Scrutinee = m.rewriteExpr(s.Scrutinee, scope, activeTrait)
+		for i := range s.Arms {
+			s.Arms[i].Guard = m.rewriteExpr(s.Arms[i].Guard, scope, activeTrait)
+			s.Arms[i].Block = m.rewriteBlock(s.Arms[i].Block, scope, activeTrait)
+			s.Arms[i].Expr = m.rewriteExpr(s.Arms[i].Expr, scope, activeTrait)
+		}
+	case *ParExpr:
+		s.Body = m.rewriteBlock(s.Body, scope, activeTrait)
+	case *Block:
+		return m.rewriteBlock(s, scope, activeTrait)
+	case *ExprStmt:
+		s.Expr = m.rewriteExpr(s.Expr, scope, activeTrait)
+	}
+	return st
+}
+
+func (m *traitMono) rewriteExpr(e Expr, scope map[string]*TypeRef, activeTrait *TraitDef) Expr {
+	if e == nil {
+		return nil
+	}
+	switch x := e.(type) {
+	case *CallExpr:
+		for i, a := range x.Args {
+			x.Args[i] = m.rewriteExpr(a, scope, activeTrait)
+		}
+		// Case 1: bounded generic free call `sum_all(items)`.
+		if id, ok := x.Callee.(*IdentExpr); ok {
+			if tmpl, isBounded := m.boundedFuncs[id.Name]; isBounded {
+				tpSet := make(map[string]bool, len(tmpl.TypeParams))
+				for _, tp := range tmpl.TypeParams {
+					tpSet[tp] = true
+				}
+				subst := make(map[string]*TypeRef, len(tmpl.TypeParams))
+				for i, a := range x.Args {
+					if i >= len(tmpl.Params) {
+						break
+					}
+					if at := m.inferExprType(a, scope); at != nil {
+						unifyTypeRefPat(tmpl.Params[i].TypeRef, at, tpSet, subst)
+					}
+				}
+				if mangled, _, ok := m.instantiateBoundedFn(tmpl, subst, x.Pos); ok {
+					x.Callee = &IdentExpr{Pos: id.Pos, Name: mangled}
+				}
+				return x
+			}
+		}
+		// Case 2: method call `recv.method(args...)` resolving to a visible trait witness.
+		if fe, ok := x.Callee.(*FieldExpr); ok {
+			fe.Target = m.rewriteExpr(fe.Target, scope, activeTrait)
+			recvType := m.inferExprType(fe.Target, scope)
+			if recvType != nil {
+				baseType := stripRefTypeRef(recvType)
+				if traitName, ok := m.findTraitForMethod(baseType, fe.Field, activeTrait); ok {
+					if wfn, sig, wok := m.ensureWitness(traitName, baseType, fe.Field, x.Pos); wok {
+						recvArg := adaptRecvArg(fe.Target, recvType, sig, x.Pos)
+						newArgs := make([]Expr, 0, len(x.Args)+1)
+						newArgs = append(newArgs, recvArg)
+						newArgs = append(newArgs, x.Args...)
+						return &CallExpr{
+							Pos:    x.Pos,
+							Callee: &IdentExpr{Pos: fe.Pos, Name: wfn},
+							Args:   newArgs,
+						}
+					}
+				}
+			}
+			return x
+		}
+		x.Callee = m.rewriteExpr(x.Callee, scope, activeTrait)
+		return x
+	case *BinaryExpr:
+		x.Left = m.rewriteExpr(x.Left, scope, activeTrait)
+		x.Right = m.rewriteExpr(x.Right, scope, activeTrait)
+	case *UnaryExpr:
+		x.Operand = m.rewriteExpr(x.Operand, scope, activeTrait)
+	case *CastExpr:
+		x.Value = m.rewriteExpr(x.Value, scope, activeTrait)
+	case *FieldExpr:
+		x.Target = m.rewriteExpr(x.Target, scope, activeTrait)
+	case *IndexExpr:
+		x.Target = m.rewriteExpr(x.Target, scope, activeTrait)
+		x.Index = m.rewriteExpr(x.Index, scope, activeTrait)
+	case *SliceExpr:
+		x.Target = m.rewriteExpr(x.Target, scope, activeTrait)
+		x.Start = m.rewriteExpr(x.Start, scope, activeTrait)
+		x.End = m.rewriteExpr(x.End, scope, activeTrait)
+	case *TryExpr:
+		x.Operand = m.rewriteExpr(x.Operand, scope, activeTrait)
+	case *RecvExpr:
+		x.Channel = m.rewriteExpr(x.Channel, scope, activeTrait)
+	case *ChanExpr:
+		x.Capacity = m.rewriteExpr(x.Capacity, scope, activeTrait)
+	case *StructLitExpr:
+		for i := range x.Fields {
+			x.Fields[i].Value = m.rewriteExpr(x.Fields[i].Value, scope, activeTrait)
+		}
+	case *ArrayLitExpr:
+		for i := range x.Elems {
+			x.Elems[i] = m.rewriteExpr(x.Elems[i], scope, activeTrait)
+		}
+	case *ParenExpr:
+		x.Inner = m.rewriteExpr(x.Inner, scope, activeTrait)
+	case *IfExpr:
+		x.Cond = m.rewriteExpr(x.Cond, scope, activeTrait)
+		x.Then = m.rewriteBlock(x.Then, scope, activeTrait)
+		if x.Else != nil {
+			x.Else = m.rewriteStmt(x.Else, scope, activeTrait)
+		}
+	case *MatchExpr:
+		x.Scrutinee = m.rewriteExpr(x.Scrutinee, scope, activeTrait)
+		for i := range x.Arms {
+			x.Arms[i].Guard = m.rewriteExpr(x.Arms[i].Guard, scope, activeTrait)
+			x.Arms[i].Block = m.rewriteBlock(x.Arms[i].Block, scope, activeTrait)
+			x.Arms[i].Expr = m.rewriteExpr(x.Arms[i].Expr, scope, activeTrait)
+		}
+	case *ParExpr:
+		x.Body = m.rewriteBlock(x.Body, scope, activeTrait)
+	case *IntrinsicExpr:
+		x.Arg = m.rewriteExpr(x.Arg, scope, activeTrait)
+	}
+	return e
+}
+
+func (m *traitMono) findTraitForMethod(baseType *TypeRef, method string, activeTrait *TraitDef) (string, bool) {
+	if baseType == nil {
+		return "", false
+	}
+	// Do not hijack inherent receiver methods declared directly on baseType.
+	for _, fn := range m.file.Funcs {
+		if fn.Receiver != nil && fn.Name == method {
+			if typeRefKey(stripRefTypeRef(fn.Receiver.TypeRef)) == typeRefKey(baseType) {
+				return "", false
+			}
+		}
+	}
+	// Prefer active trait (and its supertraits) when rewriting inside a default/witness body.
+	if activeTrait != nil {
+		if _, ok := activeTrait.Methods[method]; ok {
+			return activeTrait.Name, true
+		}
+		for _, super := range activeTrait.Bounds {
+			if td, ok := m.env.Traits[super]; ok {
+				if _, mok := td.Methods[method]; mok {
+					return super, true
+				}
+			}
+		}
+	}
+	// Search all traits declaring `method` for which `baseType` has a matching witness.
+	var matches []string
+	for _, td := range m.env.Traits {
+		if _, ok := td.Methods[method]; !ok {
+			continue
+		}
+		if w, rdiags := m.env.ResolveImpl(td.Name, baseType, ir.Pos{}); len(rdiags) > 0 || w != nil {
+			matches = append(matches, td.Name)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], true
+	}
+	// Check witness methods even if trait definition lives outside this file (imported impls).
+	if len(matches) == 0 {
+		for traitName, impls := range m.env.Impls {
+			for _, w := range impls {
+				if _, ok := w.Methods[method]; ok {
+					matches = append(matches, traitName)
+					break
+				}
+			}
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], true
+	}
+	return "", false
+}
+
+func (m *traitMono) inferExprType(e Expr, scope map[string]*TypeRef) *TypeRef {
+	if e == nil {
+		return nil
+	}
+	switch x := e.(type) {
+	case *IdentExpr:
+		return scope[x.Name]
+	case *ParenExpr:
+		return m.inferExprType(x.Inner, scope)
+	case *UnaryExpr:
+		opTy := m.inferExprType(x.Operand, scope)
+		if opTy == nil {
+			return nil
+		}
+		if x.Op == "&" {
+			return &TypeRef{Kind: "ref", Mutable: false, Elem: opTy}
+		}
+		if x.Op == "&mut" {
+			return &TypeRef{Kind: "ref", Mutable: true, Elem: opTy}
+		}
+		if (x.Op == "*" || x.Op == "") && (opTy.Kind == "ref" || opTy.Kind == "ptr") {
+			return opTy.Elem
+		}
+		return opTy
+	case *StructLitExpr:
+		return &TypeRef{Kind: "named", Name: x.TypeName}
+	case *ArrayLitExpr:
+		if len(x.Elems) > 0 {
+			if el := m.inferExprType(x.Elems[0], scope); el != nil {
+				return &TypeRef{Kind: "array", ArrayLen: uint32(len(x.Elems)), Elem: el}
+			}
+		}
+	case *SliceExpr:
+		return m.inferExprType(x.Target, scope)
+	case *IndexExpr:
+		if tt := m.inferExprType(x.Target, scope); tt != nil && (tt.Kind == "slice" || tt.Kind == "array") {
+			return tt.Elem
+		}
+	case *FieldExpr:
+		if tt := stripRefTypeRef(m.inferExprType(x.Target, scope)); tt != nil && tt.Kind == "named" {
+			if fm, ok := m.structFields[tt.Name]; ok {
+				return fm[x.Field]
+			}
+		}
+	case *IntLitExpr:
+		if x.Suffix != "" {
+			return &TypeRef{Kind: "prim", Name: x.Suffix}
+		}
+		return &TypeRef{Kind: "prim", Name: "i64"}
+	case *FloatLitExpr:
+		if x.Suffix != "" {
+			return &TypeRef{Kind: "prim", Name: x.Suffix}
+		}
+		return &TypeRef{Kind: "prim", Name: "f64"}
+	case *BoolLitExpr:
+		return &TypeRef{Kind: "prim", Name: "bool"}
+	case *StringLitExpr:
+		return &TypeRef{Kind: "prim", Name: "str"}
+	case *CastExpr:
+		return x.TypeRef
+	case *CallExpr:
+		if id, ok := x.Callee.(*IdentExpr); ok {
+			if rt, ok := m.fnRetTypes[id.Name]; ok {
+				return rt
+			}
+		}
+		if fe, ok := x.Callee.(*FieldExpr); ok {
+			if recvTy := stripRefTypeRef(m.inferExprType(fe.Target, scope)); recvTy != nil {
+				if traitName, ok := m.findTraitForMethod(recvTy, fe.Field, nil); ok {
+					if td, ok := m.env.Traits[traitName]; ok {
+						if ms, ok := td.Methods[fe.Field]; ok {
+							return cloneTypeRefSubst(ms.RetType, map[string]*TypeRef{"Self": recvTy})
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func stripRefTypeRef(tr *TypeRef) *TypeRef {
+	for tr != nil && tr.Kind == "ref" {
+		tr = tr.Elem
+	}
+	return tr
+}
+
+func adaptRecvArg(recv Expr, recvType *TypeRef, sig *TraitMethodSig, pos ir.Pos) Expr {
+	if sig == nil || sig.Receiver == nil || sig.Receiver.TypeRef == nil {
+		return recv
+	}
+	wantRef := sig.Receiver.TypeRef.Kind == "ref"
+	haveRef := recvType != nil && recvType.Kind == "ref"
+	if wantRef && !haveRef {
+		op := "&"
+		if sig.Receiver.TypeRef.Mutable {
+			op = "&mut"
+		}
+		return &UnaryExpr{Pos: pos, Op: op, Operand: recv}
+	}
+	if !wantRef && haveRef {
+		return &UnaryExpr{Pos: pos, Op: "*", Operand: recv}
+	}
+	return recv
+}
+
+func filterOutAttr(attrs []Attr, name string) []Attr {
+	var out []Attr
+	for _, a := range attrs {
+		if a.Name != name {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func cloneBlockSubst(b *Block, subst map[string]*TypeRef) *Block {

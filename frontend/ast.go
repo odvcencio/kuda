@@ -50,6 +50,8 @@ type File struct {
 	Aliases  []*TypeAliasDecl
 	Structs  []*StructDecl
 	Enums    []*EnumDecl
+	Traits   []*TraitDecl
+	Impls    []*ImplDecl
 	Externs  []*ExternDecl
 	Funcs    []*FnDecl
 	Verifies []*VerifyDecl
@@ -104,15 +106,57 @@ type UsesDecl struct {
 	Mode string // "", "ro", "wo", "rw", "ctl", "stat", "none"
 }
 
+type TypeParam struct {
+	Pos       ir.Pos
+	Name      string
+	Bounds    []string // e.g. ["Ord", "Eq"] for `T: Ord + Eq`
+	IsConst   bool     // true for `const N: usize`
+	ConstType *TypeRef // type after `:` when IsConst is true
+}
+
+func (tp TypeParam) String() string {
+	if tp.IsConst {
+		return fmt.Sprintf("const %s: %s", tp.Name, tp.ConstType.String())
+	}
+	if len(tp.Bounds) > 0 {
+		return fmt.Sprintf("%s: %s", tp.Name, strings.Join(tp.Bounds, " + "))
+	}
+	return tp.Name
+}
+
+// ErrorUnionType represents an unboxed typed error union `T ! E` or `T ! (A | B)`.
+type ErrorUnionType struct {
+	Pos      ir.Pos
+	OkType   *TypeRef
+	ErrTypes []*TypeRef
+}
+
+func (e *ErrorUnionType) String() string {
+	if e == nil {
+		return "void"
+	}
+	ok := e.OkType.String()
+	if len(e.ErrTypes) == 1 {
+		return ok + " ! " + e.ErrTypes[0].String()
+	}
+	parts := make([]string, len(e.ErrTypes))
+	for i, et := range e.ErrTypes {
+		parts[i] = et.String()
+	}
+	return fmt.Sprintf("%s ! (%s)", ok, strings.Join(parts, " | "))
+}
+
 type TypeRef struct {
 	Pos           ir.Pos
-	Kind          string // "prim", "named", "slice", "array", "ptr", "ref", "opt", "err", "chan", "generic"
+	Kind          string // "prim", "named", "slice", "array", "ptr", "ref", "opt", "err", "err_union", "chan", "generic", "const_int"
 	Name          string
 	Mutable       bool
 	ArrayLen      uint32
 	ArrayLenConst string // non-empty for `[CONST]T` array lengths
+	ConstVal      uint64 // literal value for `const_int` generic arguments
 	Elem          *TypeRef
-	Args          []*TypeRef // for generic types like Idx<Node>
+	ErrUnion      *ErrorUnionType // populated when Kind == "err_union"
+	Args          []*TypeRef      // for generic types like Idx<Node> or Mat<f32, 2, 3>
 }
 
 func (t *TypeRef) String() string {
@@ -144,6 +188,13 @@ func (t *TypeRef) String() string {
 		return "?" + t.Elem.String()
 	case "err":
 		return "!" + t.Elem.String()
+	case "err_union":
+		if t.ErrUnion != nil {
+			return t.ErrUnion.String()
+		}
+		return "!" + t.Elem.String()
+	case "const_int":
+		return t.Name
 	case "chan":
 		return "chan<" + t.Elem.String() + ">"
 	case "generic":
@@ -184,13 +235,14 @@ func (d *GlobalDecl) DeclPos() ir.Pos    { return d.Pos }
 func (d *GlobalDecl) DeclEndPos() ir.Pos { return d.EndPos }
 
 type TypeAliasDecl struct {
-	Pos        ir.Pos
-	EndPos     ir.Pos
-	Attrs      []Attr
-	Pub        bool
-	Name       string
-	TypeParams []string
-	TypeRef    *TypeRef
+	Pos            ir.Pos
+	EndPos         ir.Pos
+	Attrs          []Attr
+	Pub            bool
+	Name           string
+	TypeParams     []string
+	TypeParamSpecs []TypeParam
+	TypeRef        *TypeRef
 }
 
 func (d *TypeAliasDecl) DeclPos() ir.Pos    { return d.Pos }
@@ -218,13 +270,15 @@ type CapEntryDecl struct {
 }
 
 type StructDecl struct {
-	Pos        ir.Pos
-	EndPos     ir.Pos
-	Attrs      []Attr
-	Pub        bool
-	Name       string
-	TypeParams []string
-	Fields     []FieldDecl
+	Pos            ir.Pos
+	EndPos         ir.Pos
+	Attrs          []Attr
+	Pub            bool
+	IsLinear       bool
+	Name           string
+	TypeParams     []string
+	TypeParamSpecs []TypeParam
+	Fields         []FieldDecl
 }
 
 func (d *StructDecl) DeclPos() ir.Pos    { return d.Pos }
@@ -240,18 +294,50 @@ type FieldDecl struct {
 }
 
 type EnumDecl struct {
-	Pos        ir.Pos
-	EndPos     ir.Pos
-	Attrs      []Attr
-	Pub        bool
-	Name       string
-	TypeParams []string
-	Repr       string // optional `: u8`
-	Variants   []EnumVariantDecl
+	Pos            ir.Pos
+	EndPos         ir.Pos
+	Attrs          []Attr
+	Pub            bool
+	IsLinear       bool
+	Name           string
+	TypeParams     []string
+	TypeParamSpecs []TypeParam
+	Repr           string // optional `: u8`
+	Variants       []EnumVariantDecl
 }
 
 func (d *EnumDecl) DeclPos() ir.Pos    { return d.Pos }
 func (d *EnumDecl) DeclEndPos() ir.Pos { return d.EndPos }
+
+type TraitDecl struct {
+	Pos            ir.Pos
+	EndPos         ir.Pos
+	Attrs          []Attr
+	Pub            bool
+	Name           string
+	TypeParams     []string
+	TypeParamSpecs []TypeParam
+	Bounds         []string // optional supertrait bounds
+	Methods        []*FnDecl
+}
+
+func (d *TraitDecl) DeclPos() ir.Pos    { return d.Pos }
+func (d *TraitDecl) DeclEndPos() ir.Pos { return d.EndPos }
+
+type ImplDecl struct {
+	Pos            ir.Pos
+	EndPos         ir.Pos
+	Attrs          []Attr
+	Pub            bool
+	TypeParams     []string
+	TypeParamSpecs []TypeParam
+	Trait          *TypeRef // nil for inherent `impl Target { ... }`
+	Target         *TypeRef
+	Methods        []*FnDecl
+}
+
+func (d *ImplDecl) DeclPos() ir.Pos    { return d.Pos }
+func (d *ImplDecl) DeclEndPos() ir.Pos { return d.EndPos }
 
 type EnumVariantDecl struct {
 	Pos          ir.Pos
@@ -285,17 +371,18 @@ func (d *ExternDecl) DeclPos() ir.Pos    { return d.Pos }
 func (d *ExternDecl) DeclEndPos() ir.Pos { return d.EndPos }
 
 type FnDecl struct {
-	Pos        ir.Pos
-	EndPos     ir.Pos
-	Attrs      []Attr
-	Pub        bool
-	Receiver   *ParamDecl // non-nil for inherent receiver methods `fn (self: &T) name(...)`
-	Name       string
-	TypeParams []string
-	Params     []ParamDecl
-	RetType    *TypeRef
-	Uses       []UsesDecl
-	Body       *Block // nil for forward declaration ending in `;`
+	Pos            ir.Pos
+	EndPos         ir.Pos
+	Attrs          []Attr
+	Pub            bool
+	Receiver       *ParamDecl // non-nil for inherent receiver methods `fn (self: &T) name(...)`
+	Name           string
+	TypeParams     []string
+	TypeParamSpecs []TypeParam
+	Params         []ParamDecl
+	RetType        *TypeRef
+	Uses           []UsesDecl
+	Body           *Block // nil for forward declaration ending in `;`
 }
 
 func (d *FnDecl) DeclPos() ir.Pos    { return d.Pos }

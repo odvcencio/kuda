@@ -98,6 +98,20 @@ func (f *formatter) formatAttrs(attrs []Attr) {
 	}
 }
 
+func formatTypeParams(names []string, specs []TypeParam) string {
+	if len(specs) > 0 {
+		parts := make([]string, len(specs))
+		for i, sp := range specs {
+			parts[i] = sp.String()
+		}
+		return "<" + strings.Join(parts, ", ") + ">"
+	}
+	if len(names) > 0 {
+		return "<" + strings.Join(names, ", ") + ">"
+	}
+	return ""
+}
+
 func formatAttrVal(arg AttrArg) string {
 	if arg.IsStr {
 		return fmt.Sprintf("%q", arg.Value)
@@ -139,10 +153,7 @@ func (f *formatter) formatDecl(d Decl) {
 		if x.Pub {
 			f.b.WriteString("pub ")
 		}
-		tp := ""
-		if len(x.TypeParams) > 0 {
-			tp = "<" + strings.Join(x.TypeParams, ", ") + ">"
-		}
+		tp := formatTypeParams(x.TypeParams, x.TypeParamSpecs)
 		fmt.Fprintf(&f.b, "type %s%s = %s;\n", x.Name, tp, x.TypeRef.String())
 
 	case *CapDecl:
@@ -168,10 +179,10 @@ func (f *formatter) formatDecl(d Decl) {
 		if x.Pub {
 			f.b.WriteString("pub ")
 		}
-		tp := ""
-		if len(x.TypeParams) > 0 {
-			tp = "<" + strings.Join(x.TypeParams, ", ") + ">"
+		if x.IsLinear {
+			f.b.WriteString("linear ")
 		}
+		tp := formatTypeParams(x.TypeParams, x.TypeParamSpecs)
 		fmt.Fprintf(&f.b, "struct %s%s {\n", x.Name, tp)
 		f.indent++
 		for _, fld := range x.Fields {
@@ -194,10 +205,10 @@ func (f *formatter) formatDecl(d Decl) {
 		if x.Pub {
 			f.b.WriteString("pub ")
 		}
-		tp := ""
-		if len(x.TypeParams) > 0 {
-			tp = "<" + strings.Join(x.TypeParams, ", ") + ">"
+		if x.IsLinear {
+			f.b.WriteString("linear ")
 		}
+		tp := formatTypeParams(x.TypeParams, x.TypeParamSpecs)
 		fmt.Fprintf(&f.b, "enum %s%s", x.Name, tp)
 		if x.Repr != "" {
 			fmt.Fprintf(&f.b, " : %s", x.Repr)
@@ -231,6 +242,42 @@ func (f *formatter) formatDecl(d Decl) {
 		f.indent--
 		f.b.WriteString("}\n")
 
+	case *TraitDecl:
+		f.formatAttrs(x.Attrs)
+		if x.Pub {
+			f.b.WriteString("pub ")
+		}
+		tp := formatTypeParams(x.TypeParams, x.TypeParamSpecs)
+		fmt.Fprintf(&f.b, "trait %s%s", x.Name, tp)
+		if len(x.Bounds) > 0 {
+			fmt.Fprintf(&f.b, ": %s", strings.Join(x.Bounds, " + "))
+		}
+		f.b.WriteString(" {\n")
+		f.indent++
+		for _, m := range x.Methods {
+			f.formatFnDecl(m)
+		}
+		f.indent--
+		f.b.WriteString("}\n")
+
+	case *ImplDecl:
+		f.formatAttrs(x.Attrs)
+		if x.Pub {
+			f.b.WriteString("pub ")
+		}
+		tp := formatTypeParams(x.TypeParams, x.TypeParamSpecs)
+		if x.Trait != nil {
+			fmt.Fprintf(&f.b, "impl%s %s for %s {\n", tp, x.Trait.String(), x.Target.String())
+		} else {
+			fmt.Fprintf(&f.b, "impl%s %s {\n", tp, x.Target.String())
+		}
+		f.indent++
+		for _, m := range x.Methods {
+			f.formatFnDecl(m)
+		}
+		f.indent--
+		f.b.WriteString("}\n")
+
 	case *ExternDecl:
 		f.formatAttrs(x.Attrs)
 		if x.Pub {
@@ -246,32 +293,7 @@ func (f *formatter) formatDecl(d Decl) {
 		f.b.WriteString(";\n")
 
 	case *FnDecl:
-		f.formatAttrs(x.Attrs)
-		if x.Pub {
-			f.b.WriteString("pub ")
-		}
-		tp := ""
-		if len(x.TypeParams) > 0 {
-			tp = "<" + strings.Join(x.TypeParams, ", ") + ">"
-		}
-		if x.Receiver != nil {
-			fmt.Fprintf(&f.b, "fn (%s) %s%s(%s)", formatParams([]ParamDecl{*x.Receiver}), x.Name, tp, formatParams(x.Params))
-		} else {
-			fmt.Fprintf(&f.b, "fn %s%s(%s)", x.Name, tp, formatParams(x.Params))
-		}
-		if x.RetType != nil {
-			fmt.Fprintf(&f.b, " -> %s", x.RetType.String())
-		}
-		if len(x.Uses) > 0 {
-			fmt.Fprintf(&f.b, " uses %s", formatUses(x.Uses))
-		}
-		if x.Body == nil {
-			f.b.WriteString(";\n")
-		} else {
-			f.b.WriteByte(' ')
-			f.formatBlock(x.Body)
-			f.b.WriteByte('\n')
-		}
+		f.formatFnDecl(x)
 
 	case *VerifyDecl:
 		f.formatAttrs(x.Attrs)
@@ -286,6 +308,33 @@ func (f *formatter) formatDecl(d Decl) {
 		if len(x.Uses) > 0 {
 			fmt.Fprintf(&f.b, " uses %s", formatUses(x.Uses))
 		}
+		f.b.WriteByte(' ')
+		f.formatBlock(x.Body)
+		f.b.WriteByte('\n')
+	}
+}
+
+func (f *formatter) formatFnDecl(x *FnDecl) {
+	f.formatAttrs(x.Attrs)
+	f.writeIndent()
+	if x.Pub {
+		f.b.WriteString("pub ")
+	}
+	tp := formatTypeParams(x.TypeParams, x.TypeParamSpecs)
+	if x.Receiver != nil {
+		fmt.Fprintf(&f.b, "fn (%s) %s%s(%s)", formatParams([]ParamDecl{*x.Receiver}), x.Name, tp, formatParams(x.Params))
+	} else {
+		fmt.Fprintf(&f.b, "fn %s%s(%s)", x.Name, tp, formatParams(x.Params))
+	}
+	if x.RetType != nil {
+		fmt.Fprintf(&f.b, " -> %s", x.RetType.String())
+	}
+	if len(x.Uses) > 0 {
+		fmt.Fprintf(&f.b, " uses %s", formatUses(x.Uses))
+	}
+	if x.Body == nil {
+		f.b.WriteString(";\n")
+	} else {
 		f.b.WriteByte(' ')
 		f.formatBlock(x.Body)
 		f.b.WriteByte('\n')

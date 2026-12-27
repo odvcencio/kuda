@@ -170,6 +170,7 @@ type Type struct {
 	ArrayLen uint32   `json:"array_len,omitempty"` // fixed length for TypeArray
 	Mutable  bool     `json:"mutable,omitempty"`   // mut qualifier for slice/ptr/ref
 	Repr     TypeKind `json:"repr,omitempty"`      // discriminant integer kind for TypeEnum
+	UnitDim  string   `json:"unit_dim,omitempty"`  // canonical rational @unit dimension (e.g. "m^1*s^-1", "USD^1")
 }
 
 // Predefined singleton primitive and common slice types.
@@ -815,6 +816,9 @@ type FieldLayout struct {
 	HasDefault   bool   `json:"has_default,omitempty"`
 	DefaultU64   uint64 `json:"default_u64,omitempty"`
 	DefaultBytes []byte `json:"default_bytes,omitempty"`
+	BitOffset    int    `json:"bit_offset,omitempty"`
+	BitWidth     int    `json:"bit_width,omitempty"`
+	BitOrder     string `json:"bit_order,omitempty"` // "lsb" | "msb"
 }
 
 // StructDef is a resolved struct layout contract shared by all backends.

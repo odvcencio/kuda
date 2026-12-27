@@ -324,3 +324,99 @@ func TestOptimizeModuleEdgeCasesWrappingAndDivZero(t *testing.T) {
 		t.Fatalf("expected empty default switch pruned leaving Return(7), stats=%+v len=%d", emStats, len(emFn.Body))
 	}
 }
+
+func TestOptimizeModuleElisionHintsAndReceipt(t *testing.T) {
+	mod := ir.NewModule("elision_receipt")
+	sliceI32 := ir.SliceOf(ir.TyI32, false)
+	idxExpr := &ir.IndexGet{
+		Base:  &ir.LocalGet{LocalID: 0, Ty: sliceI32},
+		Index: &ir.LocalGet{LocalID: 1, Ty: ir.TyI64},
+		Ty:    ir.TyI32,
+	}
+	divExpr := &ir.Binary{
+		Op:    "/",
+		Left:  idxExpr,
+		Right: &ir.LocalGet{LocalID: 2, Ty: ir.TyI32},
+		Ty:    ir.TyI32,
+	}
+	fn := &ir.Func{
+		Name: "guarded_elem_div",
+		Pub:  true,
+		Params: []ir.Local{
+			{ID: 0, Name: "xs", RawName: "xs", Type: sliceI32, IsParam: true},
+			{ID: 1, Name: "i", RawName: "i", Type: ir.TyI64, IsParam: true},
+			{ID: 2, Name: "d", RawName: "d", Type: ir.TyI32, IsParam: true},
+		},
+		Ret: ir.TyI32,
+		Body: []ir.Stmt{
+			&ir.If{
+				Cond: &ir.Binary{Op: "<", Left: &ir.LocalGet{LocalID: 1, Ty: ir.TyI64}, Right: &ir.SliceLen{Slice: &ir.LocalGet{LocalID: 0, Ty: sliceI32}}, Ty: ir.TyBool},
+				Then: []ir.Stmt{
+					&ir.IndexSet{
+						Base:  &ir.LocalGet{LocalID: 0, Ty: sliceI32},
+						Index: &ir.LocalGet{LocalID: 1, Ty: ir.TyI64},
+						Val:   &ir.ConstInt{Ty: ir.TyI32, Val: 9},
+					},
+					&ir.Return{Val: divExpr},
+				},
+				Else: []ir.Stmt{
+					&ir.Return{Val: &ir.ConstInt{Ty: ir.TyI32, Val: 0}},
+				},
+			},
+		},
+	}
+	mod.Funcs = append(mod.Funcs, fn)
+
+	hints := map[string]ir.ElisionProof{
+		ir.ElisionSiteKey("guarded_elem_div", "cond#0"): {
+			Op:              "bounds_guard",
+			Site:            "cond#0",
+			ProofMethod:     "diff_logic",
+			LeanTheoremHash: "sha256:cond0",
+			BranchConst:     1,
+		},
+		ir.ElisionSiteKey("guarded_elem_div", "bounds_set#0"): {
+			Op:              "slice_bounds",
+			Site:            "bounds_set#0",
+			ProofMethod:     "diff_logic",
+			LeanTheoremHash: "sha256:bset0",
+		},
+		ir.ElisionSiteKey("guarded_elem_div", "div_nz#0"): {
+			Op:              "div_non_zero",
+			Site:            "div_nz#0",
+			ProofMethod:     "nonzero_fact",
+			LeanTheoremHash: "sha256:div0",
+		},
+		ir.ElisionSiteKey("guarded_elem_div", "bounds#0"): {
+			Op:              "slice_bounds",
+			Site:            "bounds#0",
+			ProofMethod:     "diff_logic",
+			LeanTheoremHash: "sha256:bget0",
+		},
+	}
+
+	st := ir.OptimizeModule(mod, ir.OptOptions{ElisionHints: hints})
+	if st.GuardsElided != 4 || st.ProvenBounds != 3 || st.PrunedBranches != 1 {
+		t.Fatalf("unexpected elision OptStats: %+v", st)
+	}
+	if len(fn.Body) != 2 {
+		t.Fatalf("expected proven-true If pruned to [IndexSet, Return], got %d stmts", len(fn.Body))
+	}
+	if !idxExpr.CheckElided || idxExpr.ProofMethod != "diff_logic" || idxExpr.LeanTheoremHash != "sha256:bget0" {
+		t.Fatalf("IndexGet proof metadata missing: %+v", idxExpr)
+	}
+	if !divExpr.CheckElided || divExpr.ProofMethod != "nonzero_fact" || divExpr.LeanTheoremHash != "sha256:div0" {
+		t.Fatalf("Binary div proof metadata missing: %+v", divExpr)
+	}
+
+	rec := ir.BuildReceipt(mod, "mir")
+	if rec.GuardsElided != 3 || len(rec.ProofElisions) != 3 {
+		t.Fatalf("expected 3 surviving proof elisions in receipt, got count=%d records=%+v", rec.GuardsElided, rec.ProofElisions)
+	}
+
+	// Re-running with identical hints must reach fixed point with 0 new changes.
+	st2 := ir.OptimizeModule(mod, ir.OptOptions{ElisionHints: hints})
+	if st2.Passes != 1 || st2.GuardsElided != 0 || st2.PrunedBranches != 0 {
+		t.Fatalf("expected idempotent no-op second pass, got %+v", st2)
+	}
+}

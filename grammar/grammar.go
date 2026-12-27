@@ -100,6 +100,8 @@ func Grammar() *gg.Grammar {
 			gg.Sym("fn_decl"),
 			gg.Sym("struct_decl"),
 			gg.Sym("enum_decl"),
+			gg.Sym("trait_decl"),
+			gg.Sym("impl_decl"),
 			gg.Sym("cap_decl"),
 			gg.Sym("const_decl"),
 			gg.Sym("global_decl"),
@@ -139,15 +141,43 @@ func Grammar() *gg.Grammar {
 				gg.Sym("cap_path"),
 			)),
 		),
+		gg.Sym("attr_unit_expr"),
 		gg.Sym("identifier"),
 		gg.Sym("_literal"),
 		gg.Sym("cap_path"),
 	))
 
+	// Unquoted unit expressions inside attributes, e.g. @unit(m/s) or @unit(kg*m/s^2)
+	g.Define("attr_unit_expr", gg.PrecLeft(1, gg.Choice(
+		gg.Seq(gg.Sym("identifier"), gg.Choice(gg.Str("/"), gg.Str("*"), gg.Str("^")), gg.Choice(gg.Sym("identifier"), gg.Sym("int_literal"))),
+		gg.Seq(gg.Sym("attr_unit_expr"), gg.Choice(gg.Str("/"), gg.Str("*"), gg.Str("^")), gg.Choice(gg.Sym("identifier"), gg.Sym("int_literal"))),
+	)))
+
 	g.Define("type_params", gg.Seq(
 		gg.Str("<"),
-		commaSep1("_type_param_list", gg.Sym("identifier")),
+		commaSep1("_type_param_list", gg.Sym("type_param")),
 		gg.Str(">"),
+	))
+
+	g.Define("type_param", gg.Choice(
+		gg.Seq(
+			gg.Str("const"),
+			gg.Field("name", gg.Sym("identifier")),
+			gg.Str(":"),
+			gg.Field("const_type", gg.Sym("_non_err_type")),
+		),
+		gg.Seq(
+			gg.Field("name", gg.Sym("identifier")),
+			gg.Optional(gg.Seq(
+				gg.Str(":"),
+				gg.Field("bounds", gg.Sym("_trait_bounds")),
+			)),
+		),
+	))
+
+	g.Define("_trait_bounds", gg.Choice(
+		gg.Sym("_path"),
+		gg.Seq(gg.Sym("_trait_bounds"), gg.Str("+"), gg.Sym("_path")),
 	))
 
 	// const NAME: Type = expr;
@@ -225,8 +255,9 @@ func Grammar() *gg.Grammar {
 		gg.Str("none"),
 	))
 
-	// Struct declarations
+	// Struct declarations (with optional `linear` modifier)
 	g.Define("struct_decl", gg.Seq(
+		gg.Optional(gg.Field("linear", gg.Str("linear"))),
 		gg.Str("struct"),
 		gg.Field("name", gg.Sym("identifier")),
 		gg.Optional(gg.Field("type_params", gg.Sym("type_params"))),
@@ -249,8 +280,9 @@ func Grammar() *gg.Grammar {
 		gg.Optional(gg.Seq(gg.Str("="), gg.Field("default", gg.Sym("_non_block_expr")))),
 	))
 
-	// Enum declarations (unit, explicit discriminant `= N` or `(N)`, tuple `(T...)`, record `{...}`)
+	// Enum declarations (optional `linear`, unit, explicit discriminant `= N` or `(N)`, tuple `(T...)`, record `{...}`)
 	g.Define("enum_decl", gg.Seq(
+		gg.Optional(gg.Field("linear", gg.Str("linear"))),
 		gg.Str("enum"),
 		gg.Field("name", gg.Sym("identifier")),
 		gg.Optional(gg.Field("type_params", gg.Sym("type_params"))),
@@ -258,6 +290,48 @@ func Grammar() *gg.Grammar {
 		gg.Str("{"),
 		gg.Optional(gg.Sym("_variant_list")),
 		gg.Str("}"),
+	))
+
+	// Trait and impl declarations (zero-orphan lexical dispatch + concrete @specialize)
+	g.Define("trait_decl", gg.Seq(
+		gg.Str("trait"),
+		gg.Field("name", gg.Sym("identifier")),
+		gg.Optional(gg.Field("type_params", gg.Sym("type_params"))),
+		gg.Optional(gg.Seq(gg.Str(":"), gg.Field("bounds", gg.Sym("_trait_bounds")))),
+		gg.Str("{"),
+		gg.Optional(gg.Sym("_trait_items")),
+		gg.Str("}"),
+	))
+
+	g.Define("_trait_items", gg.Choice(
+		gg.Sym("trait_method"),
+		gg.Seq(gg.Sym("_trait_items"), gg.Sym("trait_method")),
+	))
+
+	g.Define("trait_method", gg.Seq(
+		gg.Optional(gg.Sym("_attr_list")),
+		gg.Field("decl", gg.Sym("fn_decl")),
+	))
+
+	g.Define("impl_decl", gg.Seq(
+		gg.Str("impl"),
+		gg.Optional(gg.Field("type_params", gg.Sym("type_params"))),
+		gg.Field("trait", gg.Sym("_non_err_type")),
+		gg.Optional(gg.Seq(gg.Str("for"), gg.Field("target", gg.Sym("_non_err_type")))),
+		gg.Str("{"),
+		gg.Optional(gg.Sym("_impl_items")),
+		gg.Str("}"),
+	))
+
+	g.Define("_impl_items", gg.Choice(
+		gg.Sym("impl_method"),
+		gg.Seq(gg.Sym("_impl_items"), gg.Sym("impl_method")),
+	))
+
+	g.Define("impl_method", gg.Seq(
+		gg.Optional(gg.Sym("_attr_list")),
+		gg.Optional(gg.Field("visibility", gg.Str("pub"))),
+		gg.Field("decl", gg.Sym("fn_decl")),
 	))
 
 	g.Define("_variant_list", gg.Choice(
@@ -336,6 +410,11 @@ func Grammar() *gg.Grammar {
 
 	// Types
 	g.Define("_type", gg.Choice(
+		gg.Sym("_non_err_type"),
+		gg.Sym("error_union_type"),
+	))
+
+	g.Define("_non_err_type", gg.Choice(
 		gg.Sym("_cast_type"),
 		gg.Sym("ref_type"),
 		gg.Sym("optional_type"),
@@ -376,31 +455,45 @@ func Grammar() *gg.Grammar {
 	g.Define("ref_type", gg.Seq(
 		gg.Str("&"),
 		gg.Optional(gg.Field("mutable", gg.Str("mut"))),
-		gg.Field("elem", gg.Sym("_type")),
+		gg.Field("elem", gg.Sym("_non_err_type")),
 	))
 
 	g.Define("optional_type", gg.Seq(
 		gg.Str("?"),
-		gg.Field("elem", gg.Sym("_type")),
+		gg.Field("elem", gg.Sym("_non_err_type")),
 	))
 
 	g.Define("error_type", gg.Seq(
 		gg.Str("!"),
-		gg.Field("elem", gg.Sym("_type")),
+		gg.Field("elem", gg.Sym("_non_err_type")),
+	))
+
+	g.Define("error_union_type", gg.PrecLeft(1, gg.Seq(
+		gg.Field("ok", gg.Sym("_non_err_type")),
+		gg.Str("!"),
+		gg.Field("err", gg.Choice(
+			gg.Seq(gg.Str("("), gg.Sym("_err_union_types"), gg.Str(")")),
+			gg.Sym("_non_err_type"),
+		)),
+	)))
+
+	g.Define("_err_union_types", gg.Choice(
+		gg.Sym("_non_err_type"),
+		gg.Seq(gg.Sym("_err_union_types"), gg.Str("|"), gg.Sym("_non_err_type")),
 	))
 
 	g.Define("slice_type", gg.Seq(
 		gg.Str("["),
 		gg.Str("]"),
 		gg.Optional(gg.Field("mutable", gg.Str("mut"))),
-		gg.Field("elem", gg.Sym("_type")),
+		gg.Field("elem", gg.Sym("_non_err_type")),
 	))
 
 	g.Define("array_type", gg.Seq(
 		gg.Str("["),
 		gg.Field("length", gg.Choice(gg.Sym("int_literal"), gg.Sym("identifier"))),
 		gg.Str("]"),
-		gg.Field("elem", gg.Sym("_type")),
+		gg.Field("elem", gg.Sym("_non_err_type")),
 	))
 
 	g.Define("chan_type", gg.Seq(
@@ -415,9 +508,14 @@ func Grammar() *gg.Grammar {
 	g.Define("generic_type", gg.Prec(1, gg.Seq(
 		gg.Field("base", gg.Sym("_path")),
 		gg.Str("<"),
-		commaSep1("_generic_args", gg.Sym("_type")),
+		commaSep1("_generic_args", gg.Sym("_generic_arg")),
 		gg.Str(">"),
 	)))
+
+	g.Define("_generic_arg", gg.Choice(
+		gg.Sym("_type"),
+		gg.Sym("int_literal"),
+	))
 
 	// Blocks & Statements (left-recursive _stmt_list + optional tail expression, strictly GLR=0)
 	g.Define("block", gg.Choice(

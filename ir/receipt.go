@@ -10,18 +10,29 @@ import (
 // ReceiptVersion is the schema version emitted in `.kdreceipt.json`.
 const ReceiptVersion = 1
 
+// ProofElisionRecord captures one statically proven check elided from MIR.
+type ProofElisionRecord struct {
+	Func            string `json:"func"`
+	Op              string `json:"op"`
+	Site            string `json:"site"`
+	ProofMethod     string `json:"proof_method"`
+	LeanTheoremHash string `json:"lean_theorem_hash,omitempty"`
+}
+
 // Receipt is the unified `.kdreceipt.json` build receipt combining AST/MIR
-// capability rows, exact `@wire` layouts, Merkle digests, and `ftlc --facts`
-// machine-code telemetry.
+// capability rows, exact `@wire` layouts, Merkle digests, proof-guided check
+// elisions, and `ftlc --facts` machine-code telemetry.
 type Receipt struct {
-	Version      int                 `json:"kdreceipt_version"`
-	CanopySchema string              `json:"canopy_schema,omitempty"`
-	Module       string              `json:"module"`
-	Target       string              `json:"target"`
-	Merkle       MerkleDigest        `json:"merkle"`
-	WireLayouts  []WireLayoutReceipt `json:"wire_layouts,omitempty"`
-	Capabilities []string            `json:"capabilities,omitempty"`
-	Functions    []FuncReceipt       `json:"functions,omitempty"`
+	Version       int                  `json:"kdreceipt_version"`
+	CanopySchema  string               `json:"canopy_schema,omitempty"`
+	Module        string               `json:"module"`
+	Target        string               `json:"target"`
+	Merkle        MerkleDigest         `json:"merkle"`
+	WireLayouts   []WireLayoutReceipt  `json:"wire_layouts,omitempty"`
+	Capabilities  []string             `json:"capabilities,omitempty"`
+	GuardsElided  int                  `json:"guards_elided,omitempty"`
+	ProofElisions []ProofElisionRecord `json:"proof_elisions,omitempty"`
+	Functions     []FuncReceipt        `json:"functions,omitempty"`
 }
 
 // MerkleDigest stores two-tier signature and body hashes for incremental check/test.
@@ -221,7 +232,9 @@ func BuildReceipt(mod *Module, target string) *Receipt {
 			}
 		}
 		r.Functions = append(r.Functions, fr)
+		r.ProofElisions = append(r.ProofElisions, collectProofElisions(fn)...)
 	}
+	r.GuardsElided = len(r.ProofElisions)
 	return r
 }
 

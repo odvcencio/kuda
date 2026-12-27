@@ -355,10 +355,13 @@ type FieldSet struct {
 func (s *FieldSet) StmtPos() Pos { return s.Pos }
 
 type IndexSet struct {
-	Pos   Pos
-	Base  Expr
-	Index Expr
-	Val   Expr
+	Pos             Pos
+	Base            Expr
+	Index           Expr
+	Val             Expr
+	CheckElided     bool   `json:"check_elided,omitempty"`
+	ProofMethod     string `json:"proof_method,omitempty"`
+	LeanTheoremHash string `json:"lean_theorem_hash,omitempty"`
 }
 
 func (s *IndexSet) StmtPos() Pos { return s.Pos }
@@ -630,10 +633,13 @@ type Unary struct {
 func (e *Unary) Type() Type { return e.Ty }
 
 type Binary struct {
-	Op    string // "+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "==", "!=", "<", "<=", ">", ">=", "&&", "||"
-	Left  Expr
-	Right Expr
-	Ty    Type
+	Op              string // "+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "==", "!=", "<", "<=", ">", ">=", "&&", "||"
+	Left            Expr
+	Right           Expr
+	Ty              Type
+	CheckElided     bool   `json:"check_elided,omitempty"`
+	ProofMethod     string `json:"proof_method,omitempty"`
+	LeanTheoremHash string `json:"lean_theorem_hash,omitempty"`
 }
 
 func (e *Binary) Type() Type { return e.Ty }
@@ -655,9 +661,12 @@ type FieldGet struct {
 func (e *FieldGet) Type() Type { return e.Ty }
 
 type IndexGet struct {
-	Base  Expr
-	Index Expr
-	Ty    Type
+	Base            Expr
+	Index           Expr
+	Ty              Type
+	CheckElided     bool   `json:"check_elided,omitempty"`
+	ProofMethod     string `json:"proof_method,omitempty"`
+	LeanTheoremHash string `json:"lean_theorem_hash,omitempty"`
 }
 
 func (e *IndexGet) Type() Type { return e.Ty }
