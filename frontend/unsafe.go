@@ -59,12 +59,18 @@ func CheckUnsafeLattice(file *File) []diag.Diagnostic {
 		reqs := make(map[string]unsafeReq)
 		var calls []callSite
 		ptrVars := make(map[string]bool)
+		refVars := make(map[string]bool)
 		for _, p := range fn.Params {
-			if p.TypeRef != nil && p.TypeRef.Kind == "ptr" {
-				ptrVars[p.Name] = true
+			if p.TypeRef != nil {
+				switch p.TypeRef.Kind {
+				case "ptr":
+					ptrVars[p.Name] = true
+				case "ref":
+					refVars[p.Name] = true
+				}
 			}
 		}
-		collectUnsafeFromBlock(fn.Body, externC, ptrVars, reqs, &calls)
+		collectUnsafeFromBlock(fn.Body, externC, ptrVars, refVars, reqs, &calls)
 		direct[fn.Name] = reqs
 		callees[fn.Name] = calls
 	}
@@ -204,77 +210,90 @@ type callSite struct {
 	pos  ir.Pos
 }
 
-func collectUnsafeFromBlock(b *Block, externC map[string]bool, ptrVars map[string]bool, reqs map[string]unsafeReq, calls *[]callSite) {
+func collectUnsafeFromBlock(b *Block, externC map[string]bool, ptrVars, refVars map[string]bool, reqs map[string]unsafeReq, calls *[]callSite) {
 	if b == nil {
 		return
 	}
 	for _, st := range b.Stmts {
-		collectUnsafeFromStmt(st, externC, ptrVars, reqs, calls)
+		collectUnsafeFromStmt(st, externC, ptrVars, refVars, reqs, calls)
 	}
 	if b.Tail != nil {
-		collectUnsafeFromExpr(b.Tail, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(b.Tail, false, externC, ptrVars, refVars, reqs, calls)
 	}
 }
 
-func collectUnsafeFromStmt(st Stmt, externC map[string]bool, ptrVars map[string]bool, reqs map[string]unsafeReq, calls *[]callSite) {
+func collectUnsafeFromStmt(st Stmt, externC map[string]bool, ptrVars, refVars map[string]bool, reqs map[string]unsafeReq, calls *[]callSite) {
 	switch s := st.(type) {
 	case *LetStmt:
-		if s.TypeRef != nil && s.TypeRef.Kind == "ptr" {
-			ptrVars[s.Name] = true
+		if s.TypeRef != nil {
+			switch s.TypeRef.Kind {
+			case "ptr":
+				ptrVars[s.Name] = true
+			case "ref":
+				refVars[s.Name] = true
+			}
+		} else if ue, ok := s.Value.(*UnaryExpr); ok && (ue.Op == "&" || ue.Op == "&mut") {
+			refVars[s.Name] = true
+		} else if id, ok := s.Value.(*IdentExpr); ok {
+			if ptrVars[id.Name] {
+				ptrVars[s.Name] = true
+			} else if refVars[id.Name] {
+				refVars[s.Name] = true
+			}
 		}
-		collectUnsafeFromExpr(s.Value, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(s.Value, false, externC, ptrVars, refVars, reqs, calls)
 	case *AssignStmt:
-		collectUnsafeFromExpr(s.Target, true, externC, ptrVars, reqs, calls)
-		collectUnsafeFromExpr(s.Value, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(s.Target, true, externC, ptrVars, refVars, reqs, calls)
+		collectUnsafeFromExpr(s.Value, false, externC, ptrVars, refVars, reqs, calls)
 	case *ReturnStmt:
-		collectUnsafeFromExpr(s.Value, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(s.Value, false, externC, ptrVars, refVars, reqs, calls)
 	case *FailStmt:
-		collectUnsafeFromExpr(s.Value, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(s.Value, false, externC, ptrVars, refVars, reqs, calls)
 	case *DeferStmt:
-		collectUnsafeFromBlock(s.Body, externC, ptrVars, reqs, calls)
-		collectUnsafeFromExpr(s.Expr, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromBlock(s.Body, externC, ptrVars, refVars, reqs, calls)
+		collectUnsafeFromExpr(s.Expr, false, externC, ptrVars, refVars, reqs, calls)
 	case *ArenaStmt:
-		collectUnsafeFromBlock(s.Body, externC, ptrVars, reqs, calls)
+		collectUnsafeFromBlock(s.Body, externC, ptrVars, refVars, reqs, calls)
 	case *RforkStmt:
-		collectUnsafeFromBlock(s.Body, externC, ptrVars, reqs, calls)
+		collectUnsafeFromBlock(s.Body, externC, ptrVars, refVars, reqs, calls)
 	case *WhileStmt:
-		collectUnsafeFromExpr(s.Cond, false, externC, ptrVars, reqs, calls)
-		collectUnsafeFromBlock(s.Body, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(s.Cond, false, externC, ptrVars, refVars, reqs, calls)
+		collectUnsafeFromBlock(s.Body, externC, ptrVars, refVars, reqs, calls)
 	case *ForStmt:
-		collectUnsafeFromExpr(s.Start, false, externC, ptrVars, reqs, calls)
-		collectUnsafeFromExpr(s.End, false, externC, ptrVars, reqs, calls)
-		collectUnsafeFromExpr(s.Iter, false, externC, ptrVars, reqs, calls)
-		collectUnsafeFromBlock(s.Body, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(s.Start, false, externC, ptrVars, refVars, reqs, calls)
+		collectUnsafeFromExpr(s.End, false, externC, ptrVars, refVars, reqs, calls)
+		collectUnsafeFromExpr(s.Iter, false, externC, ptrVars, refVars, reqs, calls)
+		collectUnsafeFromBlock(s.Body, externC, ptrVars, refVars, reqs, calls)
 	case *IfExpr:
-		collectUnsafeFromExpr(s.Cond, false, externC, ptrVars, reqs, calls)
-		collectUnsafeFromBlock(s.Then, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(s.Cond, false, externC, ptrVars, refVars, reqs, calls)
+		collectUnsafeFromBlock(s.Then, externC, ptrVars, refVars, reqs, calls)
 		if s.Else != nil {
-			collectUnsafeFromStmt(s.Else, externC, ptrVars, reqs, calls)
+			collectUnsafeFromStmt(s.Else, externC, ptrVars, refVars, reqs, calls)
 		}
 	case *MatchExpr:
-		collectUnsafeFromExpr(s.Scrutinee, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(s.Scrutinee, false, externC, ptrVars, refVars, reqs, calls)
 		for _, arm := range s.Arms {
-			collectUnsafeFromExpr(arm.Guard, false, externC, ptrVars, reqs, calls)
-			collectUnsafeFromBlock(arm.Block, externC, ptrVars, reqs, calls)
-			collectUnsafeFromExpr(arm.Expr, false, externC, ptrVars, reqs, calls)
+			collectUnsafeFromExpr(arm.Guard, false, externC, ptrVars, refVars, reqs, calls)
+			collectUnsafeFromBlock(arm.Block, externC, ptrVars, refVars, reqs, calls)
+			collectUnsafeFromExpr(arm.Expr, false, externC, ptrVars, refVars, reqs, calls)
 		}
 	case *ParExpr:
-		collectUnsafeFromBlock(s.Body, externC, ptrVars, reqs, calls)
+		collectUnsafeFromBlock(s.Body, externC, ptrVars, refVars, reqs, calls)
 	case *AltStmt:
 		for _, arm := range s.Arms {
-			collectUnsafeFromBlock(arm.Body, externC, ptrVars, reqs, calls)
+			collectUnsafeFromBlock(arm.Body, externC, ptrVars, refVars, reqs, calls)
 		}
 	case *SendStmt:
-		collectUnsafeFromExpr(s.Channel, false, externC, ptrVars, reqs, calls)
-		collectUnsafeFromExpr(s.Value, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(s.Channel, false, externC, ptrVars, refVars, reqs, calls)
+		collectUnsafeFromExpr(s.Value, false, externC, ptrVars, refVars, reqs, calls)
 	case *Block:
-		collectUnsafeFromBlock(s, externC, ptrVars, reqs, calls)
+		collectUnsafeFromBlock(s, externC, ptrVars, refVars, reqs, calls)
 	case *ExprStmt:
-		collectUnsafeFromExpr(s.Expr, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(s.Expr, false, externC, ptrVars, refVars, reqs, calls)
 	}
 }
 
-func collectUnsafeFromExpr(e Expr, isWriteTarget bool, externC map[string]bool, ptrVars map[string]bool, reqs map[string]unsafeReq, calls *[]callSite) {
+func collectUnsafeFromExpr(e Expr, isWriteTarget bool, externC map[string]bool, ptrVars, refVars map[string]bool, reqs map[string]unsafeReq, calls *[]callSite) {
 	if e == nil {
 		return
 	}
@@ -293,12 +312,13 @@ func collectUnsafeFromExpr(e Expr, isWriteTarget bool, externC map[string]bool, 
 				mode = ir.CapRW
 				reason = "writes through raw pointer"
 			}
-			// Check if operand is a known non-pointer safe ref; otherwise enforce /unsafe/raw.
-			if id, ok := x.Operand.(*IdentExpr); !ok || ptrVars[id.Name] || !strings.HasPrefix(id.Name, "ref_") {
+			// Require /unsafe/raw for raw pointers (regardless of variable name!) and unknown expressions.
+			id, isIdent := x.Operand.(*IdentExpr)
+			if !isIdent || ptrVars[id.Name] || !refVars[id.Name] {
 				addReq(UnsafeRaw, "KD4301", mode, reason, x.Pos)
 			}
 		}
-		collectUnsafeFromExpr(x.Operand, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(x.Operand, false, externC, ptrVars, refVars, reqs, calls)
 	case *CallExpr:
 		name := callExprName(x.Callee)
 		if name != "" {
@@ -322,54 +342,54 @@ func collectUnsafeFromExpr(e Expr, isWriteTarget bool, externC map[string]bool, 
 				addReq(UnsafeASM, "KD4304", ir.CapCtl, fmt.Sprintf("executes inline assembly `%s`", name), x.Pos)
 			}
 		}
-		collectUnsafeFromExpr(x.Callee, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(x.Callee, false, externC, ptrVars, refVars, reqs, calls)
 		for _, a := range x.Args {
-			collectUnsafeFromExpr(a, false, externC, ptrVars, reqs, calls)
+			collectUnsafeFromExpr(a, false, externC, ptrVars, refVars, reqs, calls)
 		}
 	case *BinaryExpr:
-		collectUnsafeFromExpr(x.Left, false, externC, ptrVars, reqs, calls)
-		collectUnsafeFromExpr(x.Right, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(x.Left, false, externC, ptrVars, refVars, reqs, calls)
+		collectUnsafeFromExpr(x.Right, false, externC, ptrVars, refVars, reqs, calls)
 	case *CastExpr:
-		collectUnsafeFromExpr(x.Value, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(x.Value, false, externC, ptrVars, refVars, reqs, calls)
 	case *FieldExpr:
-		collectUnsafeFromExpr(x.Target, isWriteTarget, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(x.Target, isWriteTarget, externC, ptrVars, refVars, reqs, calls)
 	case *IndexExpr:
-		collectUnsafeFromExpr(x.Target, isWriteTarget, externC, ptrVars, reqs, calls)
-		collectUnsafeFromExpr(x.Index, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(x.Target, isWriteTarget, externC, ptrVars, refVars, reqs, calls)
+		collectUnsafeFromExpr(x.Index, false, externC, ptrVars, refVars, reqs, calls)
 	case *SliceExpr:
-		collectUnsafeFromExpr(x.Target, false, externC, ptrVars, reqs, calls)
-		collectUnsafeFromExpr(x.Start, false, externC, ptrVars, reqs, calls)
-		collectUnsafeFromExpr(x.End, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(x.Target, false, externC, ptrVars, refVars, reqs, calls)
+		collectUnsafeFromExpr(x.Start, false, externC, ptrVars, refVars, reqs, calls)
+		collectUnsafeFromExpr(x.End, false, externC, ptrVars, refVars, reqs, calls)
 	case *TryExpr:
-		collectUnsafeFromExpr(x.Operand, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(x.Operand, false, externC, ptrVars, refVars, reqs, calls)
 	case *ParenExpr:
-		collectUnsafeFromExpr(x.Inner, isWriteTarget, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(x.Inner, isWriteTarget, externC, ptrVars, refVars, reqs, calls)
 	case *StructLitExpr:
 		for _, fi := range x.Fields {
-			collectUnsafeFromExpr(fi.Value, false, externC, ptrVars, reqs, calls)
+			collectUnsafeFromExpr(fi.Value, false, externC, ptrVars, refVars, reqs, calls)
 		}
 	case *ArrayLitExpr:
 		for _, el := range x.Elems {
-			collectUnsafeFromExpr(el, false, externC, ptrVars, reqs, calls)
+			collectUnsafeFromExpr(el, false, externC, ptrVars, refVars, reqs, calls)
 		}
 	case *IfExpr:
-		collectUnsafeFromExpr(x.Cond, false, externC, ptrVars, reqs, calls)
-		collectUnsafeFromBlock(x.Then, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(x.Cond, false, externC, ptrVars, refVars, reqs, calls)
+		collectUnsafeFromBlock(x.Then, externC, ptrVars, refVars, reqs, calls)
 		if x.Else != nil {
-			collectUnsafeFromStmt(x.Else, externC, ptrVars, reqs, calls)
+			collectUnsafeFromStmt(x.Else, externC, ptrVars, refVars, reqs, calls)
 		}
 	case *MatchExpr:
-		collectUnsafeFromExpr(x.Scrutinee, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(x.Scrutinee, false, externC, ptrVars, refVars, reqs, calls)
 		for _, arm := range x.Arms {
-			collectUnsafeFromExpr(arm.Guard, false, externC, ptrVars, reqs, calls)
-			collectUnsafeFromBlock(arm.Block, externC, ptrVars, reqs, calls)
-			collectUnsafeFromExpr(arm.Expr, false, externC, ptrVars, reqs, calls)
+			collectUnsafeFromExpr(arm.Guard, false, externC, ptrVars, refVars, reqs, calls)
+			collectUnsafeFromBlock(arm.Block, externC, ptrVars, refVars, reqs, calls)
+			collectUnsafeFromExpr(arm.Expr, false, externC, ptrVars, refVars, reqs, calls)
 		}
 	case *IntrinsicExpr:
 		if x.Kind == "asm" {
 			addReq(UnsafeASM, "KD4304", ir.CapCtl, "executes inline assembly intrinsic", x.Pos)
 		}
-		collectUnsafeFromExpr(x.Arg, false, externC, ptrVars, reqs, calls)
+		collectUnsafeFromExpr(x.Arg, false, externC, ptrVars, refVars, reqs, calls)
 	}
 }
 

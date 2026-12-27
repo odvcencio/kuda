@@ -722,13 +722,17 @@ func (e *linearEnv) checkStmt(s Stmt) {
 
 	case *WhileStmt:
 		e.checkExpr(x.Cond, false)
+		before := e.snapshot()
 		e.checkBlock(x.Body, false)
+		e.rejectLoopLinearMoves(before, x.Pos)
 
 	case *ForStmt:
 		e.checkExpr(x.Start, false)
 		e.checkExpr(x.End, false)
 		e.checkExpr(x.Iter, false)
+		before := e.snapshot()
 		e.checkBlock(x.Body, false)
+		e.rejectLoopLinearMoves(before, x.Pos)
 
 	case *SendStmt:
 		e.checkExpr(x.Channel, false)
@@ -777,7 +781,7 @@ func (e *linearEnv) checkIf(x *IfExpr) {
 	} else {
 		elseSnap = base
 	}
-	e.restore(mergeLinearSnapshots(base, [][][]linearBinding{thenSnap, elseSnap}))
+	e.restore(e.mergeLinearSnapshots(x.Pos, base, [][][]linearBinding{thenSnap, elseSnap}))
 }
 
 func (e *linearEnv) checkMatch(x *MatchExpr) {
@@ -800,20 +804,47 @@ func (e *linearEnv) checkMatch(x *MatchExpr) {
 		}
 		snaps = append(snaps, e.snapshot())
 	}
-	e.restore(mergeLinearSnapshots(base, snaps))
+	e.restore(e.mergeLinearSnapshots(x.Pos, base, snaps))
 }
 
-func mergeLinearSnapshots(base [][]linearBinding, branches [][][]linearBinding) [][]linearBinding {
+func (e *linearEnv) rejectLoopLinearMoves(before [][]linearBinding, pos ir.Pos) {
+	for i := range before {
+		if i >= len(e.scopes) {
+			break
+		}
+		for j := range before[i] {
+			if j >= len(e.scopes[i]) {
+				break
+			}
+			if before[i][j].state == linearLive && e.scopes[i][j].state == linearMoved {
+				if !e.scopes[i][j].reported {
+					e.errf(pos, "KD3102",
+						"borrow the linear binding with &T inside the loop or move it after the loop",
+						"linear binding %q cannot be moved inside a loop body (would move more than once across iterations)",
+						e.scopes[i][j].name)
+				}
+				e.scopes[i][j].state = linearMoved
+				e.scopes[i][j].consumed = true
+				e.scopes[i][j].reported = true
+			}
+		}
+	}
+}
+
+func (e *linearEnv) mergeLinearSnapshots(pos ir.Pos, base [][]linearBinding, branches [][][]linearBinding) [][]linearBinding {
 	merged := make([][]linearBinding, len(base))
 	for i := range base {
 		merged[i] = make([]linearBinding, len(base[i]))
 		copy(merged[i], base[i])
 		for j := range merged[i] {
 			allMoved := true
+			anyMoved := false
 			anyReported := false
 			for _, br := range branches {
 				if i < len(br) && j < len(br[i]) {
-					if br[i][j].state != linearMoved {
+					if br[i][j].state == linearMoved {
+						anyMoved = true
+					} else {
 						allMoved = false
 					}
 					if br[i][j].reported {
@@ -826,6 +857,16 @@ func mergeLinearSnapshots(base [][]linearBinding, branches [][][]linearBinding) 
 			if allMoved {
 				merged[i][j].state = linearMoved
 				merged[i][j].consumed = true
+			} else if anyMoved && base[i][j].state == linearLive {
+				if !anyReported {
+					e.errf(pos, "KD3101",
+						"consume linear binding "+base[i][j].name+" on every branch, or borrow it instead",
+						"partial move of linear binding %q across branches",
+						base[i][j].name)
+				}
+				merged[i][j].state = linearMoved
+				merged[i][j].consumed = true
+				anyReported = true
 			} else {
 				merged[i][j].state = linearLive
 			}

@@ -256,6 +256,8 @@ func detectPhase15Features(file *File) phase15Features {
 			}
 		case "const_int":
 			ft.hasConstGenerics = true
+		case "ptr":
+			ft.hasUnsafe = true
 		}
 		scanType(tr.Elem)
 		for _, a := range tr.Args {
@@ -1400,6 +1402,7 @@ type varBinding struct {
 	arenaDepth int  // region depth where this variable's value originates (0 = fn root)
 	declDepth  int  // lexical arena depth where this variable was declared
 	isArena    bool // true for `arena name(...)` handle
+	isLocalRef bool // true for bindings holding `&local` / `&mut local`
 	moved      bool
 	deferred   bool
 	consumed   bool
@@ -1575,6 +1578,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 			pos:        s.Pos,
 			arenaDepth: valDepth,
 			declDepth:  ctx.curArena,
+			isLocalRef: isLocalAddressEscape(s.Value, ctx),
 		}
 		ctx.scope.vars[s.Name] = b
 		ctx.scope.order = append(ctx.scope.order, b)
@@ -1636,6 +1640,11 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 				c.checkAssignable(s.Pos, ctx.sig.Ret, valTy, "return value")
 			} else {
 				c.checkAssignable(s.Pos, expected, valTy, "return value")
+			}
+			// Rule 2: returning the address of a stack local variable is forbidden.
+			if isLocalAddressEscape(s.Value, ctx) {
+				c.errf(s.Pos, "KD3002", "return an owned value by copy/move or write into a caller-provided &mut parameter",
+					"stack escape: cannot return reference to local variable")
 			}
 			// Rule 2: returning a value tied to an internal `arena` block is forbidden.
 			if valDepth > 0 {
@@ -2101,8 +2110,12 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 		case "*":
 			if (opTy.Kind == ir.TypePtr || opTy.Kind == ir.TypeRef) && opTy.Elem != nil {
 				ty = *opTy.Elem
+			} else if opTy.Kind != ir.TypeInvalid {
+				c.errf(ex.Pos, "KD2004", "only pointer (*T/*mut T) or reference (&T/&mut T) values can be dereferenced",
+					"cannot dereference non-pointer value of type %s", opTy)
+				ty = ir.TyInvalid
 			} else {
-				ty = ir.TyAny
+				ty = ir.TyInvalid
 			}
 		default:
 			ty = opTy
@@ -2637,6 +2650,45 @@ func accessRootPath(e Expr) (root, path string) {
 	default:
 		return "", ""
 	}
+}
+
+func isLocalAddressEscape(e Expr, ctx *fnCheckCtx) bool {
+	if ctx == nil {
+		return false
+	}
+	for {
+		pe, ok := e.(*ParenExpr)
+		if !ok {
+			break
+		}
+		e = pe.Inner
+	}
+	if id, ok := e.(*IdentExpr); ok {
+		b := ctx.scope.lookup(id.Name)
+		return b != nil && b.isLocalRef
+	}
+	ue, ok := e.(*UnaryExpr)
+	if !ok || (ue.Op != "&" && ue.Op != "&mut") {
+		return false
+	}
+	cur := ue.Operand
+	for cur != nil {
+		switch x := cur.(type) {
+		case *ParenExpr:
+			cur = x.Inner
+		case *FieldExpr:
+			cur = x.Target
+		case *IndexExpr:
+			cur = x.Target
+		case *SliceExpr:
+			cur = x.Target
+		case *IdentExpr:
+			return ctx.scope.lookup(x.Name) != nil
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func rootIdent(e Expr) string {

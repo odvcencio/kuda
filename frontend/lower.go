@@ -164,6 +164,7 @@ type fnLowerCtx struct {
 	nextID     int
 	arenaDepth int
 	ensures    []ContractCheck
+	preStmts   []ir.Stmt
 }
 
 func (fc *fnLowerCtx) pushScope() {
@@ -261,14 +262,30 @@ func (l *lowerer) lowerBlock(fc *fnLowerCtx, b *Block, implicitReturnTail bool) 
 		if implicitReturnTail {
 			if me, ok := b.Tail.(*MatchExpr); ok {
 				resID := fc.allocLocal("__match_val", fc.fn.Ret, true)
-				out = append(out, l.lowerMatchStmt(fc, me, resID))
+				outer := fc.preStmts
+				fc.preStmts = nil
+				sw := l.lowerMatchStmt(fc, me, resID)
+				pre := fc.preStmts
+				fc.preStmts = outer
+				out = append(out, pre...)
+				out = append(out, sw...)
 				out = append(out, l.lowerReturnWithEnsures(fc, me.Pos, &ir.LocalGet{LocalID: resID, Ty: fc.fn.Ret})...)
 			} else {
+				outer := fc.preStmts
+				fc.preStmts = nil
 				ev := l.lowerExpr(fc, b.Tail)
+				pre := fc.preStmts
+				fc.preStmts = outer
+				out = append(out, pre...)
 				out = append(out, l.lowerReturnWithEnsures(fc, b.Tail.ExprPos(), ev)...)
 			}
 		} else {
+			outer := fc.preStmts
+			fc.preStmts = nil
 			ev := l.lowerExpr(fc, b.Tail)
+			pre := fc.preStmts
+			fc.preStmts = outer
+			out = append(out, pre...)
 			out = append(out, &ir.Eval{Pos: b.Tail.ExprPos(), Expr: ev})
 		}
 	}
@@ -276,6 +293,18 @@ func (l *lowerer) lowerBlock(fc *fnLowerCtx, b *Block, implicitReturnTail bool) 
 }
 
 func (l *lowerer) lowerStmt(fc *fnLowerCtx, st Stmt) []ir.Stmt {
+	outer := fc.preStmts
+	fc.preStmts = nil
+	body := l.lowerStmtInner(fc, st)
+	pre := fc.preStmts
+	fc.preStmts = outer
+	if len(pre) > 0 {
+		return append(pre, body...)
+	}
+	return body
+}
+
+func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 	switch s := st.(type) {
 	case *LetStmt:
 		if me, ok := s.Value.(*MatchExpr); ok {
@@ -289,7 +318,7 @@ func (l *lowerer) lowerStmt(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 				}
 			}
 			id := fc.allocLocal(s.Name, ty, s.Mutable || s.IsVar)
-			return []ir.Stmt{l.lowerMatchStmt(fc, me, id)}
+			return l.lowerMatchStmt(fc, me, id)
 		}
 		val := l.lowerExpr(fc, s.Value)
 		ty := val.Type()
@@ -306,7 +335,7 @@ func (l *lowerer) lowerStmt(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 			if me, ok := s.Value.(*MatchExpr); ok {
 				if tgt, ok := s.Target.(*IdentExpr); ok {
 					if id, ok := fc.lookup(tgt.Name); ok {
-						return []ir.Stmt{l.lowerMatchStmt(fc, me, id)}
+						return l.lowerMatchStmt(fc, me, id)
 					}
 				}
 			}
@@ -367,17 +396,15 @@ func (l *lowerer) lowerStmt(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 		case *UnaryExpr:
 			if tgt.Op == "*" {
 				addr := l.lowerExpr(fc, tgt.Operand)
-				elemKind := rhs.Type().Kind
 				if addrTy := addr.Type(); (addrTy.Kind == ir.TypeRef || addrTy.Kind == ir.TypePtr) && addrTy.Elem != nil {
-					elemKind = addrTy.Elem.Kind
+					return []ir.Stmt{&ir.MemStore{
+						Pos:    s.Pos,
+						Kind:   addrTy.Elem.Kind,
+						Addr:   addr,
+						Offset: 0,
+						Val:    rhs,
+					}}
 				}
-				return []ir.Stmt{&ir.MemStore{
-					Pos:    s.Pos,
-					Kind:   elemKind,
-					Addr:   addr,
-					Offset: 0,
-					Val:    rhs,
-				}}
 			}
 		}
 		return []ir.Stmt{&ir.Eval{Pos: s.Pos, Expr: rhs}}
@@ -387,7 +414,7 @@ func (l *lowerer) lowerStmt(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 			if me, ok := s.Value.(*MatchExpr); ok {
 				resID := fc.allocLocal("__match_val", fc.fn.Ret, true)
 				sw := l.lowerMatchStmt(fc, me, resID)
-				return append([]ir.Stmt{sw}, l.lowerReturnWithEnsures(fc, s.Pos, &ir.LocalGet{LocalID: resID, Ty: fc.fn.Ret})...)
+				return append(sw, l.lowerReturnWithEnsures(fc, s.Pos, &ir.LocalGet{LocalID: resID, Ty: fc.fn.Ret})...)
 			}
 			val := l.lowerExpr(fc, s.Value)
 			return l.lowerReturnWithEnsures(fc, s.Pos, val)
@@ -534,7 +561,7 @@ func (l *lowerer) lowerStmt(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 		return []ir.Stmt{&ir.If{Pos: s.Pos, Cond: l.lowerExpr(fc, s.Cond), Then: thenBody, Else: elseBody}}
 
 	case *MatchExpr:
-		return []ir.Stmt{l.lowerMatchStmt(fc, s, -1)}
+		return l.lowerMatchStmt(fc, s, -1)
 
 	case *ParExpr:
 		pb := &ir.ParBlock{Pos: s.Pos}
@@ -571,7 +598,7 @@ func (l *lowerer) lowerStmt(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 	return nil
 }
 
-func (l *lowerer) lowerMatchStmt(fc *fnLowerCtx, me *MatchExpr, targetLocalID int) *ir.Switch {
+func (l *lowerer) lowerMatchStmt(fc *fnLowerCtx, me *MatchExpr, targetLocalID int) []ir.Stmt {
 	scrut := l.lowerExpr(fc, me.Scrutinee)
 	enumName := scrut.Type().Name
 	if override, ok := l.cf.MatchEnumTypes[me]; ok {
@@ -585,6 +612,17 @@ func (l *lowerer) lowerMatchStmt(fc *fnLowerCtx, me *MatchExpr, targetLocalID in
 	if ed != nil && ed.HasPayload {
 		tagScrut = &ir.TagOf{Val: scrut, Ty: ir.Type{Kind: ed.Repr}}
 	}
+	hasGuard := false
+	for _, arm := range me.Arms {
+		if arm.Guard != nil {
+			hasGuard = true
+			break
+		}
+	}
+	if hasGuard {
+		return l.lowerGuardedMatchStmt(fc, me, scrut, tagScrut, ed, enumName, targetLocalID)
+	}
+
 	sw := &ir.Switch{
 		Pos:       me.Pos,
 		Scrutinee: tagScrut,
@@ -592,86 +630,8 @@ func (l *lowerer) lowerMatchStmt(fc *fnLowerCtx, me *MatchExpr, targetLocalID in
 	for _, arm := range me.Arms {
 		fc.pushScope()
 		var body []ir.Stmt
-		// Extract enum payload bindings (`Shape::Circle(r) => ...`, `Either::Left(v) => ...`).
-		if arm.Pattern.Kind == "variant" && len(arm.Pattern.Bindings) > 0 && ed != nil {
-			if v, vok := ed.ByName[arm.Pattern.Variant]; vok {
-				payAlign := v.PayloadAlign
-				if payAlign == 0 {
-					payAlign = 1
-				}
-				payOff := ir.AlignUp(ed.TagSize, payAlign)
-				vName := sanitizeIdent(v.Name)
-				var fieldOff uint32
-				for idx, bname := range arm.Pattern.Bindings {
-					var bt ir.Type = ir.TyAny
-					var innerField string
-					var fOff uint32
-					if len(v.PayloadFields) > 0 {
-						matched := false
-						for _, pf := range v.PayloadFields {
-							if pf.Name == bname {
-								bt = pf.Type
-								innerField = sanitizeIdent(pf.Name)
-								fOff = pf.Offset
-								matched = true
-								break
-							}
-						}
-						if !matched && idx < len(v.PayloadFields) {
-							pf := v.PayloadFields[idx]
-							bt = pf.Type
-							innerField = sanitizeIdent(pf.Name)
-							fOff = pf.Offset
-						}
-					} else if idx < len(v.PayloadTypes) {
-						bt = v.PayloadTypes[idx]
-						ps, pa, _ := ir.TypeSizeAlign(bt, l.cf.PtrSize, l.cf.Structs, l.cf.Enums)
-						fieldOff = ir.AlignUp(fieldOff, pa)
-						fOff = fieldOff
-						fieldOff += ps
-						innerField = fmt.Sprintf("f%d", idx)
-					}
-					if bname == "_" || innerField == "" {
-						continue
-					}
-					bid := fc.allocLocal(bname, bt, false)
-					extract := &ir.FieldGet{
-						Base: &ir.FieldGet{
-							Base: &ir.FieldGet{
-								Base:   scrut,
-								Field:  "payload",
-								Offset: payOff,
-								Ty:     bt,
-							},
-							Field:  vName,
-							Offset: 0,
-							Ty:     bt,
-						},
-						Field:  innerField,
-						Offset: fOff,
-						Ty:     bt,
-					}
-					body = append(body, &ir.LocalSet{Pos: arm.Pos, LocalID: bid, Val: extract})
-				}
-			}
-		}
-		if arm.Block != nil {
-			if targetLocalID >= 0 && arm.Block.Tail != nil {
-				for _, sub := range arm.Block.Stmts {
-					body = append(body, l.lowerStmt(fc, sub)...)
-				}
-				body = append(body, &ir.LocalSet{Pos: arm.Pos, LocalID: targetLocalID, Val: l.lowerExpr(fc, arm.Block.Tail)})
-			} else {
-				body = append(body, l.lowerBlock(fc, arm.Block, false)...)
-			}
-		} else if arm.Expr != nil {
-			ev := l.lowerExpr(fc, arm.Expr)
-			if targetLocalID >= 0 {
-				body = append(body, &ir.LocalSet{Pos: arm.Pos, LocalID: targetLocalID, Val: ev})
-			} else {
-				body = append(body, &ir.Eval{Pos: arm.Pos, Expr: ev})
-			}
-		}
+		body = append(body, l.extractMatchBindings(fc, arm, scrut, ed)...)
+		body = append(body, l.lowerMatchArmBody(fc, arm, targetLocalID)...)
 		fc.popScope()
 
 		tags, isDefault := l.patternTags(arm.Pattern, enumName)
@@ -681,7 +641,160 @@ func (l *lowerer) lowerMatchStmt(fc *fnLowerCtx, me *MatchExpr, targetLocalID in
 			sw.Cases = append(sw.Cases, ir.SwitchCase{TagValues: tags, Body: body})
 		}
 	}
-	return sw
+	return []ir.Stmt{sw}
+}
+
+func (l *lowerer) extractMatchBindings(fc *fnLowerCtx, arm MatchArm, scrut ir.Expr, ed *ir.EnumDef) []ir.Stmt {
+	var body []ir.Stmt
+	if arm.Pattern.Kind == "variant" && len(arm.Pattern.Bindings) > 0 && ed != nil {
+		if v, vok := ed.ByName[arm.Pattern.Variant]; vok {
+			payAlign := v.PayloadAlign
+			if payAlign == 0 {
+				payAlign = 1
+			}
+			payOff := ir.AlignUp(ed.TagSize, payAlign)
+			vName := sanitizeIdent(v.Name)
+			var fieldOff uint32
+			for idx, bname := range arm.Pattern.Bindings {
+				var bt ir.Type = ir.TyAny
+				var innerField string
+				var fOff uint32
+				if len(v.PayloadFields) > 0 {
+					matched := false
+					for _, pf := range v.PayloadFields {
+						if pf.Name == bname {
+							bt = pf.Type
+							innerField = sanitizeIdent(pf.Name)
+							fOff = pf.Offset
+							matched = true
+							break
+						}
+					}
+					if !matched && idx < len(v.PayloadFields) {
+						pf := v.PayloadFields[idx]
+						bt = pf.Type
+						innerField = sanitizeIdent(pf.Name)
+						fOff = pf.Offset
+					}
+				} else if idx < len(v.PayloadTypes) {
+					bt = v.PayloadTypes[idx]
+					ps, pa, _ := ir.TypeSizeAlign(bt, l.cf.PtrSize, l.cf.Structs, l.cf.Enums)
+					fieldOff = ir.AlignUp(fieldOff, pa)
+					fOff = fieldOff
+					fieldOff += ps
+					innerField = fmt.Sprintf("f%d", idx)
+				}
+				if bname == "_" || innerField == "" {
+					continue
+				}
+				bid := fc.allocLocal(bname, bt, false)
+				extract := &ir.FieldGet{
+					Base: &ir.FieldGet{
+						Base: &ir.FieldGet{
+							Base:   scrut,
+							Field:  "payload",
+							Offset: payOff,
+							Ty:     bt,
+						},
+						Field:  vName,
+						Offset: 0,
+						Ty:     bt,
+					},
+					Field:  innerField,
+					Offset: fOff,
+					Ty:     bt,
+				}
+				body = append(body, &ir.LocalSet{Pos: arm.Pos, LocalID: bid, Val: extract})
+			}
+		}
+	}
+	return body
+}
+
+func (l *lowerer) lowerMatchArmBody(fc *fnLowerCtx, arm MatchArm, targetLocalID int) []ir.Stmt {
+	var body []ir.Stmt
+	outer := fc.preStmts
+	fc.preStmts = nil
+	if arm.Block != nil {
+		if targetLocalID >= 0 && arm.Block.Tail != nil {
+			for _, sub := range arm.Block.Stmts {
+				body = append(body, l.lowerStmt(fc, sub)...)
+			}
+			tailVal := l.lowerExpr(fc, arm.Block.Tail)
+			body = append(body, fc.preStmts...)
+			fc.preStmts = nil
+			body = append(body, &ir.LocalSet{Pos: arm.Pos, LocalID: targetLocalID, Val: tailVal})
+		} else {
+			body = append(body, l.lowerBlock(fc, arm.Block, false)...)
+		}
+	} else if arm.Expr != nil {
+		ev := l.lowerExpr(fc, arm.Expr)
+		body = append(body, fc.preStmts...)
+		fc.preStmts = nil
+		if targetLocalID >= 0 {
+			body = append(body, &ir.LocalSet{Pos: arm.Pos, LocalID: targetLocalID, Val: ev})
+		} else {
+			body = append(body, &ir.Eval{Pos: arm.Pos, Expr: ev})
+		}
+	}
+	fc.preStmts = outer
+	return body
+}
+
+func (l *lowerer) lowerGuardedMatchStmt(fc *fnLowerCtx, me *MatchExpr, scrut, tagScrut ir.Expr, ed *ir.EnumDef, enumName string, targetLocalID int) []ir.Stmt {
+	doneID := fc.allocLocal("__match_done", ir.TyBool, true)
+	stmts := []ir.Stmt{
+		&ir.LocalSet{Pos: me.Pos, LocalID: doneID, Val: &ir.ConstBool{Val: false}},
+	}
+	for _, arm := range me.Arms {
+		fc.pushScope()
+		bindings := l.extractMatchBindings(fc, arm, scrut, ed)
+		armBody := l.lowerMatchArmBody(fc, arm, targetLocalID)
+		armBody = append(armBody, &ir.LocalSet{Pos: arm.Pos, LocalID: doneID, Val: &ir.ConstBool{Val: true}})
+		var inner []ir.Stmt
+		inner = append(inner, bindings...)
+		if arm.Guard != nil {
+			outer := fc.preStmts
+			fc.preStmts = nil
+			gExpr := l.lowerExpr(fc, arm.Guard)
+			inner = append(inner, fc.preStmts...)
+			fc.preStmts = outer
+			inner = append(inner, &ir.If{
+				Pos:  arm.Pos,
+				Cond: gExpr,
+				Then: armBody,
+			})
+		} else {
+			inner = append(inner, armBody...)
+		}
+		fc.popScope()
+
+		cond := ir.Expr(&ir.Unary{Op: "!", Operand: &ir.LocalGet{LocalID: doneID, Ty: ir.TyBool}, Ty: ir.TyBool})
+		tags, isDefault := l.patternTags(arm.Pattern, enumName)
+		if !isDefault && len(tags) > 0 {
+			var tagCond ir.Expr
+			for _, tv := range tags {
+				eq := &ir.Binary{
+					Op:    "==",
+					Left:  tagScrut,
+					Right: &ir.ConstInt{Ty: tagScrut.Type(), Val: uint64(tv)},
+					Ty:    ir.TyBool,
+				}
+				if tagCond == nil {
+					tagCond = eq
+				} else {
+					tagCond = &ir.Binary{Op: "||", Left: tagCond, Right: eq, Ty: ir.TyBool}
+				}
+			}
+			cond = &ir.Binary{Op: "&&", Left: cond, Right: tagCond, Ty: ir.TyBool}
+		}
+		stmts = append(stmts, &ir.If{
+			Pos:  arm.Pos,
+			Cond: cond,
+			Then: inner,
+		})
+	}
+	return stmts
 }
 
 func (l *lowerer) patternTags(pat MatchPattern, enumOverride string) ([]int64, bool) {
@@ -933,17 +1046,62 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 			return &ir.Cast{Src: l.lowerExpr(fc, ex.Arg), DstTy: ty}
 		}
 	case *MatchExpr:
-		// Value-producing match: allocate temporary local? Keep expression pure by returning first arm if constant,
-		// or emit a synthetic Call/Local pattern; for expression position, use first arm value fallback when lowering inline.
-		if len(ex.Arms) > 0 && ex.Arms[0].Expr != nil {
-			return l.lowerExpr(fc, ex.Arms[0].Expr)
-		}
+		tmpID := fc.allocLocal("__match_val", ty, true)
+		outer := fc.preStmts
+		fc.preStmts = nil
+		stmts := l.lowerMatchStmt(fc, ex, tmpID)
+		nestedPre := fc.preStmts
+		fc.preStmts = outer
+		fc.preStmts = append(fc.preStmts, nestedPre...)
+		fc.preStmts = append(fc.preStmts, stmts...)
+		return &ir.LocalGet{LocalID: tmpID, Ty: ty}
 	case *IfExpr:
-		if ex.Then != nil && ex.Then.Tail != nil {
-			return l.lowerExpr(fc, ex.Then.Tail)
+		tmpID := fc.allocLocal("__if_val", ty, true)
+		cond := l.lowerExpr(fc, ex.Cond)
+		thenStmts := l.lowerValueBlock(fc, ex.Then, tmpID)
+		var elseStmts []ir.Stmt
+		switch el := ex.Else.(type) {
+		case *Block:
+			elseStmts = l.lowerValueBlock(fc, el, tmpID)
+		case *IfExpr:
+			outer := fc.preStmts
+			fc.preStmts = nil
+			ev := l.lowerExpr(fc, el)
+			elseStmts = append(elseStmts, fc.preStmts...)
+			fc.preStmts = outer
+			elseStmts = append(elseStmts, &ir.LocalSet{Pos: el.Pos, LocalID: tmpID, Val: ev})
 		}
+		fc.preStmts = append(fc.preStmts, &ir.If{
+			Pos:  ex.Pos,
+			Cond: cond,
+			Then: thenStmts,
+			Else: elseStmts,
+		})
+		return &ir.LocalGet{LocalID: tmpID, Ty: ty}
 	}
 	return &ir.ConstInt{Ty: ty, Val: 0}
+}
+
+func (l *lowerer) lowerValueBlock(fc *fnLowerCtx, b *Block, targetLocalID int) []ir.Stmt {
+	if b == nil {
+		return nil
+	}
+	fc.pushScope()
+	defer fc.popScope()
+	outer := fc.preStmts
+	fc.preStmts = nil
+	var out []ir.Stmt
+	for _, sub := range b.Stmts {
+		out = append(out, l.lowerStmt(fc, sub)...)
+	}
+	if b.Tail != nil {
+		ev := l.lowerExpr(fc, b.Tail)
+		out = append(out, fc.preStmts...)
+		fc.preStmts = nil
+		out = append(out, &ir.LocalSet{Pos: b.Tail.ExprPos(), LocalID: targetLocalID, Val: ev})
+	}
+	fc.preStmts = outer
+	return out
 }
 
 func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Expr {

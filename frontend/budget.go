@@ -9,7 +9,7 @@ import (
 )
 
 // FnBudget holds validated compile-time resource budgets declared via
-// `@budget(arena = ..., threads = ..., disk_write = ...)`.
+// `@budget(arena = ..., threads = ..., disk_write = ..., stack = ..., alloc = ..., steps = ...)`.
 type FnBudget struct {
 	HasArena     bool
 	ArenaBytes   uint64
@@ -17,6 +17,12 @@ type FnBudget struct {
 	MaxThreads   uint64
 	HasDiskWrite bool
 	DiskWrite    uint64
+	HasStack     bool
+	StackBytes   uint64
+	HasAlloc     bool
+	AllocBytes   uint64
+	HasSteps     bool
+	MaxSteps     uint64
 	Pos          ir.Pos
 }
 
@@ -30,6 +36,15 @@ func formatBudgetAttr(b *FnBudget) string {
 	}
 	if b.HasDiskWrite {
 		parts = append(parts, fmt.Sprintf("disk_write=%d", b.DiskWrite))
+	}
+	if b.HasStack {
+		parts = append(parts, fmt.Sprintf("stack=%d", b.StackBytes))
+	}
+	if b.HasAlloc {
+		parts = append(parts, fmt.Sprintf("alloc=%d", b.AllocBytes))
+	}
+	if b.HasSteps {
+		parts = append(parts, fmt.Sprintf("steps=%d", b.MaxSteps))
 	}
 	if len(parts) == 0 {
 		return "budget"
@@ -85,8 +100,22 @@ func (c *checker) checkFnBudget(fn *FnDecl, sig *FnSig) {
 			case "disk_write":
 				fb.HasDiskWrite = true
 				fb.DiskWrite = val
+			case "stack":
+				fb.HasStack = true
+				fb.StackBytes = val
+			case "alloc":
+				fb.HasAlloc = true
+				fb.AllocBytes = val
+			case "steps":
+				if val == 0 {
+					c.errf(arg.Pos, "KD3006", "steps budget must be at least 1",
+						"invalid @budget steps = 0 on function %s", fn.Name)
+					continue
+				}
+				fb.HasSteps = true
+				fb.MaxSteps = val
 			default:
-				c.errf(arg.Pos, "KD3006", "supported @budget keys: arena, threads, disk_write",
+				c.errf(arg.Pos, "KD3006", "supported @budget keys: arena, threads, disk_write, stack, alloc, steps",
 					"unknown @budget key %q on function %s", arg.Key, fn.Name)
 			}
 		}
