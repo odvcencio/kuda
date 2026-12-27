@@ -23,6 +23,30 @@ type rowInput struct {
 	loaded map[uint32]string
 }
 
+// A suffixed constant retains its own integer type, even when the
+// enclosing expression is usize or u32. Reject values that would
+// truncate in their declared type or in the emitted u32 operation.
+func wordLiteral(c *ir.ConstInt) bool {
+	if c == nil || c.Val > math.MaxUint32 {
+		return false
+	}
+	switch c.Ty.EffectiveKind() {
+	case ir.TypeU8:
+		return c.Val <= math.MaxUint8
+	case ir.TypeI8:
+		return c.Val <= math.MaxInt8
+	case ir.TypeU16:
+		return c.Val <= math.MaxUint16
+	case ir.TypeI16:
+		return c.Val <= math.MaxInt16
+	case ir.TypeI32:
+		return c.Val <= math.MaxInt32
+	case ir.TypeU32, ir.TypeU64, ir.TypeUsize, ir.TypeI64, ir.TypeIsize:
+		return true
+	}
+	return false
+}
+
 func (r *reduction) index(e ir.Expr) (rowIndex, error) {
 	if id := localID(e); id == r.col {
 		return rowIndex{vector: true, group: 1}, nil
@@ -47,9 +71,11 @@ func (r *reduction) index(e ir.Expr) (rowIndex, error) {
 			}
 		case "/":
 			d, ok := b.Right.(*ir.ConstInt)
-			if ok && d.Val > 0 && d.Val <= math.MaxUint32 && d.Val&(d.Val-1) == 0 {
-				if base, err := r.index(b.Left); err == nil && !base.vector && !base.columnMajor && base.group == 1 {
-					return rowIndex{group: uint32(d.Val)}, nil
+			if ok && wordLiteral(d) && b.Left != nil && b.Left.Type().Kind == ir.TypeUsize &&
+				d.Val > 0 && d.Val&(d.Val-1) == 0 {
+				if base, err := r.index(b.Left); err == nil && !base.vector && base.group == 1 {
+					base.group = uint32(d.Val)
+					return base, nil
 				}
 			}
 		}
@@ -86,8 +112,9 @@ func (r *reduction) load(k *kernel, x *ir.IndexGet, field string) (string, error
 				k.line("mul.wide.u32 %%offset, %%j, %%rows;")
 				k.line("add.u64 %%offset, %%offset, %%row64;")
 				src = "%offset"
-			} else if idx.group > 1 {
-				k.line("shr.u64 %%offset, %%flat, %d;", bits.TrailingZeros32(idx.group))
+			}
+			if idx.group > 1 {
+				k.line("shr.u64 %%offset, %s, %d;", src, bits.TrailingZeros32(idx.group))
 				src = "%offset"
 			}
 			k.line("mul.lo.u64 %%offset, %s, %d;", src, b.stride)
@@ -157,14 +184,79 @@ func (r *reduction) halfWord(k *kernel, e ir.Expr) (string, error) {
 	return "", fmt.Errorf("expected u16 row load or local")
 }
 
-// Reject out-of-range shifts instead of relying on PTX and host
-// languages to agree on them.
+type shiftBound struct {
+	max   uint32
+	exact bool // constant for the current packed lane
+}
+
+// Track proven upper bounds only for words usable as shift counts. Keep
+// the proof on the register so it survives single-assignment local names.
+func (r *reduction) boundShift(reg string, upper uint64, exact bool) {
+	if upper < 32 {
+		if r.shiftMax == nil {
+			r.shiftMax = make(map[string]shiftBound)
+		}
+		r.shiftMax[reg] = shiftBound{uint32(upper), exact}
+	}
+}
+
+// Converting a flat index modulo a small power of two to u32 only needs
+// the low bits. Preserve the full 64-bit index for addressing the word.
+func (r *reduction) fieldIndex(k *kernel, mod *ir.Binary) (string, error) {
+	n, ok := mod.Right.(*ir.ConstInt)
+	if mod.Ty.Kind != ir.TypeUsize || !ok || !wordLiteral(n) || n.Val < 1 || n.Val > 32 || n.Val&(n.Val-1) != 0 ||
+		mod.Left == nil || mod.Left.Type().Kind != ir.TypeUsize {
+		return "", fmt.Errorf("expected matrix index modulo a power of two from 1 through 32")
+	}
+	idx, err := r.index(mod.Left)
+	if err != nil || idx.vector || idx.group != 1 {
+		return "", fmt.Errorf("expected an ungrouped matrix index for the field offset")
+	}
+	if !idx.columnMajor || n.Val > 8 {
+		r.packable = false
+	}
+	if r.packed {
+		// Both the start of a column and this thread's first row are
+		// multiples of eight. Each field is constant within its lane.
+		reg := r.temp()
+		value := uint64(r.lane) % n.Val
+		k.line("mov.u32 %s, %d;", reg, value)
+		r.boundShift(reg, value, true)
+		return reg, nil
+	}
+	src := "%flat"
+	if idx.columnMajor {
+		k.line("mul.wide.u32 %%offset, %%j, %%rows;")
+		k.line("add.u64 %%offset, %%offset, %%row64;")
+		src = "%offset"
+	}
+	reg := r.temp()
+	k.line("cvt.u32.u64 %s, %s;", reg, src)
+	k.line("and.b32 %s, %s, %d;", reg, reg, n.Val-1)
+	r.boundShift(reg, n.Val-1, false)
+	return reg, nil
+}
+
+// PTX and the other targets need not agree on an out-of-range shift.
+// Accept a computed shift only when every possible count fits in 0..31.
 func (r *reduction) word(k *kernel, e ir.Expr) (string, error) {
 	if e == nil || e.Type().Kind != ir.TypeU32 {
 		return "", fmt.Errorf("expected u32 word")
 	}
 	switch x := e.(type) {
+	case *ir.ConstInt:
+		// The optimizer can fold a masked field (e.g. q & 0) into a literal.
+		if !wordLiteral(x) {
+			return "", fmt.Errorf("expected u32 literal")
+		}
+		dst := r.temp()
+		k.line("mov.u32 %s, %d;", dst, x.Val)
+		r.boundShift(dst, x.Val, true)
+		return dst, nil
 	case *ir.Cast:
+		if mod, ok := x.Src.(*ir.Binary); ok && mod.Op == "%" {
+			return r.fieldIndex(k, mod)
+		}
 		return r.halfWord(k, x.Src)
 	case *ir.LocalGet:
 		if reg := r.words[x.LocalID]; reg != "" && k.fn.LocalByID(x.LocalID).Type.Kind == ir.TypeU32 {
@@ -173,20 +265,51 @@ func (r *reduction) word(k *kernel, e ir.Expr) (string, error) {
 	case *ir.IndexGet:
 		return r.load(k, x, "")
 	case *ir.Binary:
-		amount, ok := x.Right.(*ir.ConstInt)
-		if !ok || !amount.Ty.IsInteger() || amount.Val > math.MaxUint32 || (x.Op == ">>" || x.Op == "<<") && amount.Val >= 32 {
-			return "", fmt.Errorf("expected constant u32 mask or shift below 32")
+		op := map[string]string{"&": "and.b32", ">>": "shr.u32", "<<": "shl.b32", "*": "mul.lo.u32"}[x.Op]
+		if op == "" {
+			break
 		}
-		op := map[string]string{"&": "and.b32", ">>": "shr.u32", "<<": "shl.b32"}[x.Op]
-		if op != "" {
-			src, err := r.word(k, x.Left)
+		left, right := x.Left, x.Right
+		if _, literal := left.(*ir.ConstInt); literal && (x.Op == "*" || x.Op == "&") {
+			if _, both := right.(*ir.ConstInt); !both {
+				left, right = right, left
+			}
+		}
+		src, err := r.word(k, left)
+		if err != nil {
+			return "", err
+		}
+		amount, ok := right.(*ir.ConstInt)
+		if !ok && (x.Op == "<<" || x.Op == ">>") {
+			count, err := r.word(k, right)
 			if err != nil {
 				return "", err
 			}
+			if _, known := r.shiftMax[count]; !known {
+				return "", fmt.Errorf("unbounded u32 shift count")
+			}
 			dst := r.temp()
-			k.line("%s %s, %s, %d;", op, dst, src, amount.Val)
+			k.line("%s %s, %s, %s;", op, dst, src, count)
 			return dst, nil
 		}
+		if !ok || !wordLiteral(amount) || (x.Op == ">>" || x.Op == "<<") && amount.Val >= 32 {
+			return "", fmt.Errorf("expected constant u32 mask, multiplier or shift below 32")
+		}
+		dst := r.temp()
+		k.line("%s %s, %s, %d;", op, dst, src, amount.Val)
+		if x.Op == "&" {
+			r.boundShift(dst, amount.Val, amount.Val == 0)
+		}
+		if bound, ok := r.shiftMax[src]; ok {
+			// Multiplication by a power of two becomes a shift in optimized MIR.
+			switch x.Op {
+			case "*":
+				r.boundShift(dst, uint64(bound.max)*amount.Val, bound.exact)
+			case "<<":
+				r.boundShift(dst, uint64(bound.max)<<amount.Val, bound.exact)
+			}
+		}
+		return dst, nil
 	}
 	return "", fmt.Errorf("unsupported u32 expression %T in row reduction", e)
 }

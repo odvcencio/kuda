@@ -617,14 +617,18 @@ fused accumulation under `@fastmath`.
 
 The inner loop may define single-assignment locals before the update.
 Use the column index for vector inputs and `row * x.len + j` for a
-row-major matrix. A grouped scale can use the row-major index divided
-by a constant power of two, for example `scales[i / 8]`.
+row-major matrix. A grouped scale or packed word can use either matrix index
+divided by a constant power of two, for example `scales[i / 8]`.
 Supply `ceil(rows * columns / 8)` scales in that case. Each input must use
 just one indexing pattern. Read-only inputs can be `f32` values, flat
 `@repr(c)` records of `f32` fields, `u32` words or `u16` elements. Widen
 each `u16` with `as u32` before arithmetic. To unpack a `u32`, use constant
 masks or constant shifts from 0 through 31, for example
-`((q >> 4u32) & 15u32) as f32`. To load a BF16 weight stored in `w: []u16`,
+`((q >> 4u32) & 15u32) as f32`. A `u32` shift count may also use the
+flat matrix index modulo a power of two up to 32, cast to `u32`, or a
+masked word. The compiler must prove the count remains in 0 through 31,
+including after multiplication or a left shift by a constant.
+To load a BF16 weight stored in `w: []u16`,
 use `math.f32_from_bits((w[i] as u32) << 16u32)`. This places the bits in
 the high half of an `f32` and clears the low half. Each load reads just
 two bytes, including the last weight in an odd-width row.
@@ -657,6 +661,65 @@ bytes. To launch several independent products together, follow these steps.
 4. Keep every output disjoint from all other buffers across the batch.
    Read-only inputs may be shared. Keep device storage live through stream
    completion. The driver cannot check the supplied allocation sizes.
+
+#### Splitting a column-major sum on CUDA
+
+The following kernel multiplies a transposed four-bit matrix by a vector.
+Each `u32` holds eight weights, starting with the low four bits. One
+scale covers 64 consecutive weights. The groups continue across column
+boundaries, so the last word and scale may cover a partial group.
+
+```kuda
+pkg transpose
+
+@fastmath
+@export("q4_transpose")
+func q4_transpose(packed: []u32, scales: []f32, x: []f32, out: []mut f32) {
+    par for row in 0..out.len {
+        var sum: f32 = 0.0f32
+        for j in 0..x.len {
+            let i = j * out.len + row
+            let q = packed[i / 8]
+            let shift = ((i % 8) as u32) * 4u32
+            let v = (((q >> shift) & 15u32) as f32) - 8.0f32
+            let xs = x[j] * scales[i / 64]
+            sum = sum + v * xs
+        }
+        out[row] = sum
+    }
+}
+```
+
+Build with `kuda build --target=ptx --ptx-split-rows -o transpose.ptx transpose.kd`.
+The flag adds split entries to an `@fastmath` sum with a column-major
+input and a single final assignment `out[row] = sum`. The ordinary
+entry remains available. Choose a partition count `parts` from 1 to 256.
+
+1. Skip the launch for zero rows. Use `ceil(rows * cols / 8)` words,
+   `ceil(rows * cols / 64)` scales, `cols` vector elements and `rows`
+   output elements. For more than one partition, allocate
+   `parts * rows` additional `f32` elements for partial sums.
+2. Launch `q4_transpose_parts` with 256 threads and grid
+   `(ceil(rows / 32), parts, 1)`. Pass the ordinary arguments, including
+   `u32 rows` and `u32 cols`. Replace the output address with the partial
+   sums address when `parts > 1`. Each plane writes its own contiguous
+   `rows` elements. No initialization or atomic updates are needed.
+3. For a row count divisible by eight, `q4_transpose_parts8` can replace
+   the previous launch. Use 256 threads and grid
+   `(ceil(rows / 256), parts, 1)` with the same arguments. Each thread
+   shares input loads across eight adjacent rows. Kuda emits this entry
+   only when all matrix inputs use column-major groups of at least eight
+   and all field offsets use the column-major index modulo 1, 2, 4 or 8.
+   The entry returns without writing if the row count is incompatible.
+4. For more than one partition, launch
+   `q4_transpose_finish(partials, out, rows, parts)` with 128 threads and
+   grid `(ceil(rows / 128), 1, 1)` on the same stream. Pass two distinct
+   device addresses followed by two `u32` counts. Keep partials disjoint
+   from all inputs. With one partition the first launch writes the result
+   directly.
+
+A fixed partition count and entry use a fixed summation order. Changing
+either can change rounding. An empty column range produces zeros.
 
 #### Finding the first maximum in each row on CUDA
 
