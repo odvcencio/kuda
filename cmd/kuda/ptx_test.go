@@ -181,3 +181,39 @@ func move_values(x: []f32, y: []mut f32) {
 		}
 	}
 }
+
+func TestBuildPTXRows(t *testing.T) {
+	dir := t.TempDir()
+	src, out := filepath.Join(dir, "rows.kd"), filepath.Join(dir, "rows.ptx")
+	const body = `pkg norm
+@fastmath
+@export("center")
+func center(x: []f32, bias: []f32, out: []mut f32, width: f32) {
+    var sum: f32 = 0.0f32
+    for j in 0..x.len {
+        sum = sum + x[j]
+    }
+    let mean = sum / width
+    par for i in 0..out.len {
+        out[i] = x[i] - mean + bias[0]
+    }
+}
+`
+	if err := os.WriteFile(src, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"--target=ptx", "--ptx-rows"}, {"--target=ptx", "--ptx-rows", "--ptx-groups=3", "--no-mir-opt"}} {
+		if err := cmdBuild(append(args, "-o", out, src)); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(out)
+		if err != nil || !strings.Contains(string(data), ".entry center_rows(") || strings.Contains(string(data), ".entry center_rows_grouped(") != (len(args) > 2) {
+			t.Fatalf("missing row entry for %v: %v", args, err)
+		}
+	}
+	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-rows"}, {"--target=c23", "--ptx-rows"}} {
+		if err := cmdBuild(append(args, "-o", out, src)); err == nil || !strings.Contains(err.Error(), "ptx-rows") {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+}

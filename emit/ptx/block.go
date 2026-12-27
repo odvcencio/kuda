@@ -12,6 +12,7 @@ import (
 // expression from the sum, and maps over the same slices. Keeping both
 // passes in one block avoids a temporary allocation and a second launch.
 type blockMap struct {
+	rows bool
 	mapArguments
 	fold, finish, apply string
 }
@@ -30,6 +31,7 @@ func (k *kernel) emitBlock(mod *ir.Module, out *strings.Builder, body []ir.Stmt,
 		return fmt.Errorf("expected a private f32 sum and usize range 0..slice.len")
 	}
 	plan := &blockMap{}
+	k.grouped = plan
 	if err := plan.prepare(k, mod, "arg"); err != nil {
 		return err
 	}
@@ -78,7 +80,9 @@ func (k *kernel) emitBlock(mod *ir.Module, out *strings.Builder, body []ir.Stmt,
 	}
 	plan.apply = k.body.String()
 	k.body.Reset()
-	k.grouped = plan
+	if k.slices[localID(length.Slice)].broadcast || k.slices[localID(end.Slice)].broadcast {
+		return fmt.Errorf("a broadcast slice cannot define the loop width")
+	}
 	plan.writeKernel(k, out, 0)
 	return nil
 }
@@ -124,15 +128,25 @@ func (b *blockMap) writeKernel(k *kernel, out *strings.Builder, groups int) {
 	if groups > 0 {
 		out.WriteString("    .reg .b64 %jobs, %task;\n")
 	}
+	if b.rows {
+		out.WriteString("    .reg .b32 %row, %rows;\n    .reg .b64 %rowStart, %byteOffset;\n")
+	}
 	// Every exit before a barrier is uniform across the block.
 	out.WriteString(`    mov.u32 %extra, %ctaid.z;
-    mov.u32 %job, %ctaid.x;
+`)
+	if !b.rows {
+		out.WriteString(`    mov.u32 %job, %ctaid.x;
     or.b32 %extra, %extra, %job;
-    setp.ne.u32 %p, %extra, 0;
+`)
+	}
+	out.WriteString(`    setp.ne.u32 %p, %extra, 0;
     @%p bra kd_end;
     mov.u32 %job, %ctaid.y;
 `)
 	b.loadParameters(out, groups)
+	if b.rows {
+		k.writeRowOffsets(out)
+	}
 	out.WriteString(`    setp.eq.u32 %p, %n, 0;
     @%p bra kd_end;
     mov.u32 %thread, %tid.x;
@@ -153,7 +167,7 @@ func (b *blockMap) writeKernel(k *kernel, out *strings.Builder, groups int) {
 func (k *kernel) writeBlockPass(out *strings.Builder, label, end, body string) {
 	fmt.Fprintf(out, "    mov.u32 %%i, %%thread;\n    setp.ge.u32 %%p, %%i, %%n;\n    @%%p bra %s;\n%s:\n", end, label)
 	for _, p := range k.fn.Params {
-		if b, ok := k.slices[p.ID]; ok {
+		if b, ok := k.slices[p.ID]; ok && !b.broadcast {
 			fmt.Fprintf(out, "    mad.wide.u32 %%base%d, %%i, %d, %%arg%d;\n", p.ID, b.stride, p.ID)
 		}
 	}

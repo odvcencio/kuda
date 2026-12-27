@@ -56,15 +56,28 @@ func (b *mapArguments) prepare(k *kernel, mod *ir.Module, base string) error {
 	return nil
 }
 
+func (a mapArg) name(i int) string {
+	switch a.reg {
+	case "%rows":
+		return "kd_rows"
+	case "%n":
+		return "kd_n"
+	}
+	return fmt.Sprintf("kd_arg%d", i)
+}
+
 func (b *mapArguments) writeParameters(out *strings.Builder, groups int) {
 	if groups > 0 {
 		fmt.Fprintf(out, "    .param .align 8 .b8 kd_jobs[%d]\n", groups*b.stride())
-	} else {
-		for i, a := range b.args[:len(b.args)-1] {
-			fmt.Fprintf(out, "    .param .%s kd_arg%d,\n", a.kind, i)
-		}
-		out.WriteString("    .param .u32 kd_n\n")
+		return
 	}
+	for i, a := range b.args {
+		if i > 0 {
+			out.WriteString(",\n")
+		}
+		fmt.Fprintf(out, "    .param .%s %s", a.kind, a.name(i))
+	}
+	out.WriteByte('\n')
 }
 
 // The caller sets %job from grid.y and rejects extra launch dimensions.
@@ -75,10 +88,7 @@ func (b *mapArguments) loadParameters(out *strings.Builder, groups int) {
 		fmt.Fprintf(out, "    mad.wide.u32 %%task, %%job, %d, %%jobs;\n", b.stride())
 	}
 	for i, a := range b.args {
-		arg := fmt.Sprintf("kd_arg%d", i)
-		if i == len(b.args)-1 {
-			arg = "kd_n"
-		}
+		arg := a.name(i)
 		if groups > 0 {
 			arg = fmt.Sprintf("%%task+%d", a.offset)
 		}
