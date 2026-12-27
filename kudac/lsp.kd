@@ -1,0 +1,1027 @@
+pkg kudac
+
+// Load the grammar with gtsv3_load once before serving requests. One
+// session owns the compiler slabs until the caller has drained its reply.
+
+// Decode into one slab. Each decoded byte consumes at least one wire byte.
+// Only fields on known paths are indexed. Unknown values still have to parse.
+const LSP_ROOT: u32 = 1
+const LSP_ID: u32 = 2
+const LSP_METHOD: u32 = 3
+const LSP_PARAMS: u32 = 4
+const LSP_VERSION: u32 = 5
+const LSP_DOC: u32 = 6
+const LSP_POS: u32 = 7
+const LSP_CHANGES: u32 = 8
+const LSP_URI: u32 = 9
+const LSP_TEXT: u32 = 10
+const LSP_LINE: u32 = 11
+const LSP_COL: u32 = 12
+const LSP_NEW: u32 = 13
+const LSP_RANGE: u32 = 14
+const LSP_CHANGE: u32 = 15
+
+var lsp_data: [65536]u8
+var lsp_used: u32
+var lsp_pos: u32
+var lsp_type: [16]u32
+var lsp_lo: [16]u32
+var lsp_hi: [16]u32
+var lsp_out: [131072]u8
+var lsp_size: u32
+var lsp_full: bool
+var lsp_failed: bool
+
+pub func lsp_out_len() -> u32 { return lsp_size; }
+pub func lsp_overflow() -> bool { return lsp_failed || lsp_full; }
+
+pub func lsp_out_byte(i: u32) -> u8 {
+    if i >= lsp_size { return 0u8; }
+    return lsp_out[i]
+}
+
+func lsp_put(b: u8) {
+    if lsp_size >= 131072u32 {
+        lsp_full = true
+        return
+    }
+    lsp_out[lsp_size] = b
+    lsp_size = lsp_size + 1u32
+}
+
+func lsp_write(s: str) {
+    var i: usize = 0usize
+    while i < s.len {
+        lsp_put(s[i])
+        i = i + 1usize
+    }
+}
+
+func lsp_uint(x: u32) {
+    var scale: u32 = 1u32
+    while scale <= x / 10u32 {
+        scale = scale * 10u32
+    }
+    while scale > 0u32 {
+        lsp_put((48u32 + (x / scale) % 10u32) as u8)
+        scale = scale / 10u32
+    }
+}
+
+func lsp_escape(b: u8) {
+    if b == 34u8 || b == 92u8 {
+        lsp_put(92u8)
+        lsp_put(b)
+    } else if b == 10u8 {
+        lsp_write("\\n")
+    } else if b == 13u8 {
+        lsp_write("\\r")
+    } else if b == 9u8 {
+        lsp_write("\\t")
+    } else if b == 8u8 {
+        lsp_write("\\b")
+    } else if b == 12u8 {
+        lsp_write("\\f")
+    } else if b < 32u8 {
+        let digits: str = "0123456789abcdef"
+        lsp_write("\\u00")
+        lsp_put(digits[(b / 16u8) as usize])
+        lsp_put(digits[(b % 16u8) as usize])
+    } else {
+        lsp_put(b)
+    }
+}
+
+func lsp_text(s: []u8) {
+    var i: usize = 0usize
+    while i < s.len {
+        lsp_escape(s[i])
+        i = i + 1usize
+    }
+}
+
+func lsp_space(c: u32) -> bool {
+    return c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32
+}
+
+func lsp_skip(s: []u8) {
+    while lsp_space(rd_u8(s, lsp_pos)) {
+        lsp_pos = lsp_pos + 1u32
+    }
+}
+
+func lsp_take(s: []u8) -> u32 {
+    let c: u32 = rd_u8(s, lsp_pos)
+    lsp_pos = lsp_pos + 1u32
+    return c
+}
+
+func lsp_save(c: u32) {
+    lsp_data[lsp_used] = c as u8
+    lsp_used = lsp_used + 1u32
+}
+
+func lsp_hex4(s: []u8) -> u32 {
+    var x: u32 = 0u32
+    var i: u32 = 0u32
+    while i < 4u32 {
+        let c: u32 = lsp_take(s)
+        x = x * 16u32
+        if c >= 48u32 && c <= 57u32 {
+            x = x + c - 48u32
+        } else if (c | 32u32) >= 97u32 && (c | 32u32) <= 102u32 {
+            x = x + (c | 32u32) - 87u32
+        } else {
+            return 65536u32
+        }
+        i = i + 1u32
+    }
+    return x
+}
+
+func lsp_unicode(s: []u8) -> bool {
+    var x: u32 = lsp_hex4(s)
+    if x > 65535u32 { return false; }
+    if x >= 55296u32 && x <= 57343u32 {
+        if x >= 56320u32 || lsp_take(s) != 92u32 || lsp_take(s) != 117u32 { return false; }
+        let low: u32 = lsp_hex4(s)
+        if low < 56320u32 || low > 57343u32 { return false; }
+        x = 65536u32 + (x - 55296u32) * 1024u32 + low - 56320u32
+    }
+    if x < 128u32 {
+        lsp_save(x)
+        return true
+    }
+    if x >= 65536u32 {
+        lsp_save(240u32 + (x >> 18))
+        lsp_save(128u32 + ((x >> 12) & 63u32))
+    } else if x >= 2048u32 {
+        lsp_save(224u32 + (x >> 12))
+    }
+    if x >= 2048u32 {
+        lsp_save(128u32 + ((x >> 6) & 63u32))
+    } else {
+        lsp_save(192u32 + (x >> 6))
+    }
+    lsp_save(128u32 + (x & 63u32))
+    return true
+}
+
+func lsp_utf8(s: []u8, lead: u32) -> bool {
+    if lead < 194u32 || lead > 244u32 { return false; }
+    let b: u32 = rd_u8(s, lsp_pos)
+    if (lead == 224u32 && b < 160u32) || (lead == 237u32 && b >= 160u32) { return false; }
+    if (lead == 240u32 && b < 144u32) || (lead == 244u32 && b >= 144u32) { return false; }
+    lsp_save(lead)
+    var n: u32 = 1u32
+    if lead >= 224u32 { n = 2u32; }
+    if lead >= 240u32 { n = 3u32; }
+    while n > 0u32 {
+        let c: u32 = lsp_take(s)
+        if c < 128u32 || c > 191u32 { return false; }
+        lsp_save(c)
+        n = n - 1u32
+    }
+    return true
+}
+
+func lsp_string(s: []u8) -> bool {
+    if lsp_take(s) != 34u32 { return false; }
+    while lsp_pos < (s.len as u32) {
+        let c: u32 = lsp_take(s)
+        if c == 34u32 { return true; }
+        if c < 32u32 { return false; }
+        if c == 92u32 {
+            let e: u32 = lsp_take(s)
+            if e == 117u32 {
+                if !lsp_unicode(s) { return false; }
+            } else if e == 110u32 { lsp_save(10u32); }
+            else if e == 114u32 { lsp_save(13u32); }
+            else if e == 116u32 { lsp_save(9u32); }
+            else if e == 98u32 { lsp_save(8u32); }
+            else if e == 102u32 { lsp_save(12u32); }
+            else if e == 34u32 || e == 47u32 || e == 92u32 { lsp_save(e); }
+            else { return false; }
+        } else if c >= 128u32 {
+            if !lsp_utf8(s, c) { return false; }
+        } else {
+            lsp_save(c)
+        }
+    }
+    return false
+}
+
+func lsp_digit(c: u32) -> bool { return c >= 48u32 && c <= 57u32; }
+
+func lsp_digits(s: []u8) -> bool {
+    let start: u32 = lsp_pos
+    while lsp_digit(rd_u8(s, lsp_pos)) {
+        lsp_pos = lsp_pos + 1u32
+    }
+    return lsp_pos > start
+}
+
+func lsp_atom(s: []u8, field: u32) -> bool {
+    let start: u32 = lsp_pos
+    let c: u32 = rd_u8(s, start)
+    if c == 110u32 || c == 116u32 || c == 102u32 {
+        while rd_u8(s, lsp_pos) >= 97u32 && rd_u8(s, lsp_pos) <= 122u32 {
+            lsp_pos = lsp_pos + 1u32
+        }
+        return asi_word_eq(s, start, lsp_pos, "null") || asi_word_eq(s, start, lsp_pos, "true") || asi_word_eq(s, start, lsp_pos, "false")
+    }
+    if c == 45u32 { lsp_pos = lsp_pos + 1u32; }
+    if rd_u8(s, lsp_pos) == 48u32 {
+        lsp_pos = lsp_pos + 1u32
+    } else if !lsp_digits(s) { return false; }
+    if field == 0u32 {
+        if rd_u8(s, lsp_pos) == 46u32 {
+            lsp_pos = lsp_pos + 1u32
+            if !lsp_digits(s) { return false; }
+        }
+        if (rd_u8(s, lsp_pos) | 32u32) == 101u32 {
+            lsp_pos = lsp_pos + 1u32
+            let sign: u32 = rd_u8(s, lsp_pos)
+            if sign == 43u32 || sign == 45u32 { lsp_pos = lsp_pos + 1u32; }
+            if !lsp_digits(s) { return false; }
+        }
+    } else {
+        var i: u32 = start
+        while i < lsp_pos {
+            lsp_save(rd_u8(s, i))
+            i = i + 1u32
+        }
+    }
+    return true
+}
+
+func lsp_key(parent: u32, key: []u8) -> u32 {
+    let n: u32 = key.len as u32
+    if parent == LSP_ROOT {
+        if asi_word_eq(key, 0u32, n, "id") { return LSP_ID; }
+        if asi_word_eq(key, 0u32, n, "method") { return LSP_METHOD; }
+        if asi_word_eq(key, 0u32, n, "params") { return LSP_PARAMS; }
+        if asi_word_eq(key, 0u32, n, "jsonrpc") { return LSP_VERSION; }
+    }
+    if parent == LSP_PARAMS {
+        if asi_word_eq(key, 0u32, n, "textDocument") { return LSP_DOC; }
+        if asi_word_eq(key, 0u32, n, "position") { return LSP_POS; }
+        if asi_word_eq(key, 0u32, n, "contentChanges") { return LSP_CHANGES; }
+    }
+    if parent == LSP_DOC {
+        if asi_word_eq(key, 0u32, n, "uri") { return LSP_URI; }
+        if asi_word_eq(key, 0u32, n, "text") { return LSP_TEXT; }
+    }
+    if parent == LSP_POS {
+        if asi_word_eq(key, 0u32, n, "line") { return LSP_LINE; }
+        if asi_word_eq(key, 0u32, n, "character") { return LSP_COL; }
+    }
+    if parent == LSP_CHANGE {
+        if asi_word_eq(key, 0u32, n, "text") { return LSP_NEW; }
+        if asi_word_eq(key, 0u32, n, "range") { return LSP_RANGE; }
+    }
+    return 0u32
+}
+
+func lsp_value(s: []u8, field: u32, depth: u32) -> bool {
+    if depth > 48u32 { return false; }
+    lsp_skip(s)
+    let c: u32 = rd_u8(s, lsp_pos)
+    if field != 0u32 {
+        if lsp_type[field] != 0u32 { return false; }
+        lsp_type[field] = c
+        lsp_lo[field] = lsp_used
+    }
+    if c == 123u32 || c == 91u32 {
+        let closer: u32 = c + 2u32
+        lsp_pos = lsp_pos + 1u32
+        lsp_skip(s)
+        if rd_u8(s, lsp_pos) == closer {
+            lsp_pos = lsp_pos + 1u32
+            return true
+        }
+        var index: u32 = 0u32
+        while lsp_pos < (s.len as u32) {
+            var child: u32 = 0u32
+            if c == 123u32 {
+                let start: u32 = lsp_used
+                if !lsp_string(s) { return false; }
+                child = lsp_key(field, lsp_data[(start as usize)..(lsp_used as usize)])
+                lsp_skip(s)
+                if lsp_take(s) != 58u32 { return false; }
+            } else if field == LSP_CHANGES && index == 0u32 {
+                child = LSP_CHANGE
+            }
+            if !lsp_value(s, child, depth + 1u32) { return false; }
+            lsp_skip(s)
+            let sep: u32 = lsp_take(s)
+            if sep == closer { return true; }
+            if sep != 44u32 { return false; }
+            lsp_skip(s)
+            index = index + 1u32
+        }
+        return false
+    }
+    if c == 34u32 {
+        if !lsp_string(s) { return false; }
+    } else if !lsp_atom(s, field) { return false; }
+    lsp_hi[field] = lsp_used
+    return true
+}
+
+func lsp_get(field: u32) -> []u8 {
+    return lsp_data[(lsp_lo[field] as usize)..(lsp_hi[field] as usize)]
+}
+
+func lsp_is(field: u32, name: str) -> bool {
+    if lsp_type[field] != 34u32 { return false; }
+    let v: []u8 = lsp_get(field)
+    return asi_word_eq(v, 0u32, v.len as u32, name)
+}
+
+func lsp_parse(s: []u8, field: u32) -> bool {
+    lsp_pos = 0u32
+    lsp_used = 0u32
+    var i: u32 = 0u32
+    while i < 16u32 {
+        lsp_type[i] = 0u32
+        i = i + 1u32
+    }
+    if !lsp_value(s, field, 0u32) { return false; }
+    lsp_skip(s)
+    let id: u32 = lsp_type[LSP_ID]
+    if id != 0u32 && id != 34u32 && id != 110u32 && id != 45u32 && !lsp_digit(id) { return false; }
+    return lsp_pos == (s.len as u32)
+}
+
+func lsp_begin() {
+    lsp_write("{\"jsonrpc\":\"2.0\",\"id\":")
+    let tag: u32 = lsp_type[LSP_ID]
+    if tag == 0u32 || tag == 110u32 {
+        lsp_write("null")
+    } else if tag == 34u32 {
+        lsp_put(34u8)
+        lsp_text(lsp_get(LSP_ID))
+        lsp_put(34u8)
+    } else {
+        let v: []u8 = lsp_get(LSP_ID)
+        var i: usize = 0usize
+        while i < v.len {
+            lsp_put(v[i])
+            i = i + 1usize
+        }
+    }
+}
+
+func lsp_result() {
+    lsp_begin()
+    lsp_write(",\"result\":")
+}
+
+func lsp_error(code: u32) {
+    lsp_begin()
+    lsp_write(",\"error\":{\"code\":-")
+    lsp_uint(code)
+    if code == 32700u32 { lsp_write(",\"message\":\"Parse error\"}}"); }
+    else if code == 32601u32 { lsp_write(",\"message\":\"Method not found\"}}"); }
+    else { lsp_write(",\"message\":\"Invalid or oversized params\"}}"); }
+}
+
+// ASI inserts terminators and preserves the width of the leading script line.
+// Store raw insertion offsets in 16 bits. Adding the insertion index
+// recovers the corresponding normalized position for binary search.
+var lsp_insertions: [32768]u16
+var lsp_added: u32
+
+func lsp_index(raw: []u8, src: []u8) {
+    lsp_added = 0u32
+    var i: u32 = 0u32
+    while i < (src.len as u32) {
+        if src[i] == 59u8 && rd_u8(raw, i - lsp_added) != 59u32 {
+            lsp_insertions[lsp_added] = (i - lsp_added) as u16
+            lsp_added = lsp_added + 1u32
+        }
+        i = i + 1u32
+    }
+}
+
+func lsp_offset(pos: u32) -> u32 {
+    var left: u32 = 0u32
+    var right: u32 = lsp_added
+    while left < right {
+        let mid: u32 = (left + right) / 2u32
+        if (lsp_insertions[mid] as u32) + mid < pos {
+            left = mid + 1u32
+        } else {
+            right = mid
+        }
+    }
+    return pos - left
+}
+
+func lsp_syntax_offset(src: []u8) -> u32 {
+    if stk_top == 0u32 { return 0u32; }
+    return asi_skip_ws_comments(src, stk_pos[stk_top - 1u32])
+}
+
+// The header and payload reuse the same input storage. A rejected payload
+// with a known size is drained without interpreting any bytes as requests.
+var lsp_frame: [65536]u8
+var lsp_have: u32
+var lsp_need: u32
+var lsp_drop: u32
+var lsp_header_tail: u32
+var lsp_bad_header: bool
+var lsp_recover: bool
+var lsp_shutdown: bool
+var lsp_exit: bool
+
+var lsp_docs: [131072]u8
+var lsp_lengths: [4]u32
+var lsp_uris: [4096]u8
+var lsp_uri_lengths: [4]u32
+
+pub func lsp_clear_out() {
+    lsp_size = 0u32
+    lsp_full = false
+    lsp_failed = false
+}
+
+pub func lsp_reset() {
+    lsp_clear_out()
+    lsp_have = 0u32
+    lsp_need = 0u32
+    lsp_drop = 0u32
+    lsp_header_tail = 0u32
+    lsp_bad_header = false
+    lsp_recover = false
+    lsp_shutdown = false
+    lsp_exit = false
+    var i: u32 = 0u32
+    while i < 4u32 {
+        lsp_uri_lengths[i] = 0u32
+        i = i + 1u32
+    }
+}
+
+pub func lsp_init() { lsp_reset(); }
+pub func lsp_should_exit() -> bool { return lsp_exit; }
+
+pub func lsp_exit_code() -> i32 {
+    if lsp_shutdown { return 0; }
+    return 1
+}
+
+func lsp_length_key(st: u32, en: u32) -> bool {
+    let key: str = "content-length"
+    if en - st != (key.len as u32) { return false; }
+    var i: u32 = 0u32
+    while i < (key.len as u32) {
+        if (lsp_frame[st + i] | 32u8) != key[i] { return false; }
+        i = i + 1u32
+    }
+    return true
+}
+
+func lsp_header() -> u32 {
+    var i: u32 = 0u32
+    var size: u32 = 0u32
+    var found: bool = false
+    while i + 2u32 < lsp_have {
+        let start: u32 = i
+        while i < lsp_have && lsp_frame[i] != 58u8 {
+            if lsp_frame[i] <= 32u8 || lsp_frame[i] >= 127u8 { return 0u32; }
+            i = i + 1u32
+        }
+        if i == lsp_have || i == start { return 0u32; }
+        let length: bool = lsp_length_key(start, i)
+        i = i + 1u32
+        while i < lsp_have && (lsp_frame[i] == 32u8 || lsp_frame[i] == 9u8) {
+            i = i + 1u32
+        }
+        if length {
+            if found || i == lsp_have || !lsp_digit(lsp_frame[i] as u32) { return 0u32; }
+            found = true
+            while i < lsp_have && lsp_digit(lsp_frame[i] as u32) {
+                let digit: u32 = (lsp_frame[i] as u32) - 48u32
+                if size > (4294967295u32 - digit) / 10u32 { return 0u32; }
+                size = size * 10u32 + digit
+                i = i + 1u32
+            }
+        }
+        while i < lsp_have && lsp_frame[i] != 13u8 {
+            if length && lsp_frame[i] != 32u8 && lsp_frame[i] != 9u8 { return 0u32; }
+            if lsp_frame[i] == 10u8 { return 0u32; }
+            i = i + 1u32
+        }
+        if i + 1u32 >= lsp_have || lsp_frame[i + 1u32] != 10u8 { return 0u32; }
+        i = i + 2u32
+    }
+    return size
+}
+
+// Commit only complete frames. Leave space for a final error if a batch
+// exhausts the output slab. An oversized reply never leaks a partial body.
+func lsp_commit(start: u32) {
+    if lsp_size == start && !lsp_full { return; }
+    if lsp_full || lsp_size > 130912u32 {
+        lsp_size = start
+        lsp_failed = true
+        lsp_full = false
+        if start > 130940u32 { return; }
+        lsp_error(32602u32)
+        if lsp_full || lsp_size > 131046u32 {
+            lsp_size = start
+            lsp_full = false
+            lsp_type[LSP_ID] = 0u32
+            lsp_error(32602u32)
+        }
+    }
+    let n: u32 = lsp_size - start
+    var digits: u32 = 1u32
+    var x: u32 = n
+    while x >= 10u32 {
+        x = x / 10u32
+        digits = digits + 1u32
+    }
+    let header: u32 = 20u32 + digits
+    var i: u32 = lsp_size
+    while i > start {
+        i = i - 1u32
+        lsp_out[i + header] = lsp_out[i]
+    }
+    lsp_size = start
+    lsp_write("Content-Length: ")
+    lsp_uint(n)
+    lsp_write("\r\n\r\n")
+    lsp_size = lsp_size + n
+}
+
+func lsp_read_header(b: u8) {
+    // Without a valid length, skip stray payload bytes until the
+    // next length field. Preserve partial matches across feed calls.
+    if lsp_recover {
+        let key: str = "content-length:"
+        if (b | 32u8) != key[lsp_have] {
+            lsp_have = 0u32
+            if (b | 32u8) != key[0] { return; }
+        }
+        lsp_frame[lsp_have] = b
+        lsp_have = lsp_have + 1u32
+        if lsp_have == (key.len as u32) { lsp_recover = false; }
+        return
+    }
+    lsp_header_tail = (lsp_header_tail << 8) | (b as u32)
+    if lsp_have < 4096u32 {
+        lsp_frame[lsp_have] = b
+        lsp_have = lsp_have + 1u32
+    } else {
+        lsp_bad_header = true
+    }
+    if lsp_header_tail != 0x0d0a0d0au32 { return; }
+    lsp_header_tail = 0u32
+    if !lsp_bad_header { lsp_need = lsp_header(); }
+    lsp_have = 0u32
+    if lsp_need == 0u32 || lsp_need > 65536u32 {
+        lsp_recover = lsp_need == 0u32
+        lsp_drop = lsp_need
+        lsp_need = 0u32
+        let start: u32 = lsp_size
+        lsp_type[LSP_ID] = 0u32
+        if lsp_bad_header || lsp_drop > 0u32 {
+            lsp_failed = true
+            lsp_error(32602u32)
+        } else {
+            lsp_error(32700u32)
+        }
+        lsp_commit(start)
+    }
+    lsp_bad_header = false
+}
+
+// Return the number of buffered output bytes. Clearing output leaves
+// partially received headers, payloads and open documents intact.
+pub func lsp_feed(blob: []u8, chunk: []u8) -> u32 {
+    var i: usize = 0usize
+    while i < chunk.len && !lsp_exit {
+        let b: u8 = chunk[i]
+        i = i + 1usize
+        if lsp_drop > 0u32 {
+            lsp_drop = lsp_drop - 1u32
+        } else if lsp_need == 0u32 {
+            lsp_read_header(b)
+        } else {
+            lsp_frame[lsp_have] = b
+            lsp_have = lsp_have + 1u32
+            if lsp_have == lsp_need {
+                let start: u32 = lsp_size
+                lsp_dispatch(blob, lsp_frame[0usize..(lsp_have as usize)])
+                lsp_commit(start)
+                lsp_have = 0u32
+                lsp_need = 0u32
+            }
+        }
+    }
+    return lsp_size
+}
+
+// The wire uses UTF-16 columns. Source slabs and compiler spans use bytes.
+// Keep line starts for binary search and count only leading UTF-8 bytes.
+var lsp_starts: [32769]u16
+var lsp_last: u32
+
+func lsp_lines(raw: []u8) {
+    lsp_last = 0u32
+    lsp_starts[0] = 0u16
+    var i: u32 = 0u32
+    while i < (raw.len as u32) {
+        let c: u8 = raw[i]
+        i = i + 1u32
+        if c == 13u8 && rd_u8(raw, i) == 10u32 { i = i + 1u32; }
+        if c == 10u8 || c == 13u8 {
+            lsp_last = lsp_last + 1u32
+            lsp_starts[lsp_last] = i as u16
+        }
+    }
+}
+
+func lsp_units(c: u8) -> u32 {
+    if c >= 240u8 { return 2u32; }
+    if c >= 128u8 && c < 192u8 { return 0u32; }
+    return 1u32
+}
+
+func lsp_position(raw: []u8, off: u32) {
+    var line: u32 = 0u32
+    var end: u32 = lsp_last + 1u32
+    while line + 1u32 < end {
+        let mid: u32 = (line + end) / 2u32
+        if (lsp_starts[mid] as u32) <= off {
+            line = mid
+        } else {
+            end = mid
+        }
+    }
+    var col: u32 = 0u32
+    var i: u32 = lsp_starts[line] as u32
+    while i < off && i < (raw.len as u32) {
+        col = col + lsp_units(raw[i])
+        i = i + 1u32
+    }
+    lsp_write("{\"line\":")
+    lsp_uint(line)
+    lsp_write(",\"character\":")
+    lsp_uint(col)
+    lsp_put(125u8)
+}
+
+func lsp_range(raw: []u8, start: u32, end: u32) {
+    lsp_write("{\"start\":")
+    lsp_position(raw, start)
+    lsp_write(",\"end\":")
+    lsp_position(raw, end)
+    lsp_put(125u8)
+}
+
+func lsp_coord(field: u32) -> u32 {
+    if !lsp_digit(lsp_type[field]) { return 65536u32; }
+    let v: []u8 = lsp_get(field)
+    var i: usize = 0usize
+    var n: u32 = 0u32
+    while i < v.len {
+        n = n * 10u32 + (v[i] as u32) - 48u32
+        if n > 32768u32 { return 65536u32; }
+        i = i + 1usize
+    }
+    return n
+}
+
+func lsp_cursor(raw: []u8) -> u32 {
+    let line: u32 = lsp_coord(LSP_LINE)
+    let col: u32 = lsp_coord(LSP_COL)
+    if line > lsp_last { return 65536u32; }
+    var i: u32 = lsp_starts[line] as u32
+    var x: u32 = 0u32
+    while i < (raw.len as u32) && raw[i] != 10u8 && raw[i] != 13u8 {
+        let units: u32 = lsp_units(raw[i])
+        if units > 0u32 && x == col { return i; }
+        x = x + units
+        i = i + 1u32
+    }
+    return 65536u32
+}
+
+func lsp_doc(uri: []u8, create: bool) -> u32 {
+    var free_slot: u32 = 4u32
+    var i: u32 = 0u32
+    while i < 4u32 {
+        let n: u32 = lsp_uri_lengths[i]
+        if n == 0u32 {
+            free_slot = i
+        } else if n == (uri.len as u32) {
+            var j: u32 = 0u32
+            while j < n && lsp_uris[i * 1024u32 + j] == uri[j] {
+                j = j + 1u32
+            }
+            if j == n { return i; }
+        }
+        i = i + 1u32
+    }
+    if create { return free_slot; }
+    return 4u32
+}
+
+func lsp_store(slot: u32, uri: []u8, raw: []u8) {
+    lsp_uri_lengths[slot] = uri.len as u32
+    lsp_lengths[slot] = raw.len as u32
+    var j: u32 = 0u32
+    while j < (uri.len as u32) {
+        lsp_uris[slot * 1024u32 + j] = uri[j]
+        j = j + 1u32
+    }
+    j = 0u32
+    while j < (raw.len as u32) {
+        lsp_docs[slot * 32768u32 + j] = raw[j]
+        j = j + 1u32
+    }
+}
+
+func lsp_message(code: u32) {
+    if code == 1001u32 { lsp_write("Unexpected syntax"); }
+    else if code == 2001u32 { lsp_write("Duplicate declaration"); }
+    else if code == 4201u32 { lsp_write("Caller lacks a required capability"); }
+    else if code == 2601u32 { lsp_write("Invalid wire layout"); }
+    else if code == 2701u32 { lsp_write("Invalid state machine"); }
+    else if code == 7001u32 { lsp_write("Batch GPU commands outside the loop"); }
+    else if code == 7003u32 { lsp_write("Unexpected I/O in pure code"); }
+    else if code == 7004u32 { lsp_write("Capability schema exceeds limits"); }
+    else if code == 7011u32 { lsp_write("Unreachable branch or loop"); }
+    else { lsp_write("Document or analysis exceeds server capacity"); }
+}
+
+func lsp_diag(raw: []u8, code: u32, severity: u32, off: u32) {
+    var end: u32 = off
+    if end < (raw.len as u32) && raw[end] != 10u8 && raw[end] != 13u8 {
+        end = end + 1u32
+        while end < (raw.len as u32) && lsp_units(raw[end]) == 0u32 {
+            end = end + 1u32
+        }
+        if asi_is_id_start(raw[off]) {
+            while end < (raw.len as u32) && asi_is_id_cont(raw[end]) {
+                end = end + 1u32
+            }
+        }
+    }
+    lsp_write("{\"range\":")
+    lsp_range(raw, off, end)
+    lsp_write(",\"source\":\"kudac\",\"severity\":")
+    lsp_uint(severity)
+    lsp_write(",\"code\":\"KD")
+    lsp_uint(code)
+    lsp_write("\",\"message\":\"")
+    lsp_message(code)
+    lsp_write("\"}")
+}
+
+func lsp_diagnostics(blob: []u8, raw: []u8, src: []u8) {
+    let pr: ParseResult = gtsv3_parse(blob, src)
+    if !pr.ok || gtsv3_error_count() > 0u32 {
+        lsp_diag(raw, 1001u32, 1u32, lsp_offset(lsp_syntax_offset(src)))
+        return
+    }
+    let ar: AstSummary = ast_build(blob, pr.root, src)
+    if !ar.ok {
+        lsp_diag(raw, 1001u32, 1u32, 0u32)
+        return
+    }
+    let _sema: SemaSummary = sema_check(blob, src)
+    let _lint: LintSummary = lint_module(blob, src)
+    if lint_overflow() {
+        lsp_failed = true
+        lsp_diag(raw, 1000u32, 1u32, 0u32)
+        return
+    }
+    var i: u32 = 0u32
+    while i < sema_diag_count() && !lsp_full {
+        if i > 0u32 { lsp_put(44u8); }
+        lsp_diag(raw, sema_diag_code_at(i), sema_diag_sev[i], lsp_offset(sema_diag_byte_at(i)))
+        i = i + 1u32
+    }
+    i = 0u32
+    while i < lint_count() && !lsp_full {
+        if i > 0u32 || sema_diag_count() > 0u32 { lsp_put(44u8); }
+        let code: u32 = lint_code(i)
+        var severity: u32 = 1u32
+        if code == 7011u32 { severity = 2u32; }
+        lsp_diag(raw, code, severity, lsp_offset(lint_offset(i)))
+        i = i + 1u32
+    }
+}
+
+func lsp_publish(blob: []u8, uri: []u8, raw: []u8, slot: u32) {
+    lsp_write("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
+    lsp_text(uri)
+    lsp_write("\",\"diagnostics\":[")
+    lsp_last = 0u32
+    if slot >= 4u32 || raw.len > 32768usize || uri.len > 1024usize {
+        lsp_failed = true
+        lsp_diag(raw[0usize..0usize], 1000u32, 1u32, 0u32)
+    } else {
+        lsp_store(slot, uri, raw)
+        let src: []u8 = asi_normalize(raw)
+        if asi_overflow() {
+            lsp_failed = true
+            lsp_diag(raw, 1000u32, 1u32, 0u32)
+        } else {
+            lsp_lines(raw)
+            lsp_index(raw, src)
+            lsp_diagnostics(blob, raw, src)
+        }
+    }
+    lsp_write("]}}")
+}
+
+func lsp_kind(i: u32) -> u32 {
+    let k: u32 = ast_decl_kind(i)
+    if k == AST_DECL_IMPORT { return 2u32; }
+    if k == AST_DECL_STRUCT || k == AST_DECL_ALIAS { return 23u32; }
+    if k == AST_DECL_ENUM { return 10u32; }
+    if k == AST_DECL_TRAIT || k == AST_DECL_CAP { return 11u32; }
+    if k == AST_DECL_CONST { return 14u32; }
+    if k == AST_DECL_GLOBAL { return 13u32; }
+    if k == AST_DECL_IMPL { return 5u32; }
+    if (ast_decl_flags(i) & AST_FLAG_RECEIVER) != 0u32 { return 6u32; }
+    return 12u32
+}
+
+func lsp_symbols(raw: []u8) {
+    lsp_put(91u8)
+    var i: u32 = 0u32
+    while i < ast_decl_count() && !lsp_full {
+        if i > 0u32 { lsp_put(44u8); }
+        let start: u32 = lsp_offset(ast_decl_name_start(i))
+        let end: u32 = lsp_offset(ast_decl_name_end(i))
+        lsp_write("{\"name\":\"")
+        lsp_text(raw[(start as usize)..(end as usize)])
+        lsp_write("\",\"kind\":")
+        lsp_uint(lsp_kind(i))
+        lsp_write(",\"range\":")
+        lsp_range(raw, lsp_offset(ast_decl_start(i)), lsp_offset(ast_decl_end(i)))
+        lsp_write(",\"selectionRange\":")
+        lsp_range(raw, start, end)
+        lsp_put(125u8)
+        i = i + 1u32
+    }
+    lsp_put(93u8)
+}
+
+func lsp_hover(raw: []u8) {
+    let pos: u32 = lsp_cursor(raw)
+    if pos >= (raw.len as u32) {
+        lsp_write("null")
+        return
+    }
+    var left: u32 = pos
+    var right: u32 = pos
+    if asi_is_id_cont(raw[pos]) {
+        while left > 0u32 && asi_is_id_cont(raw[left - 1u32]) {
+            left = left - 1u32
+        }
+        while right < (raw.len as u32) && asi_is_id_cont(raw[right]) {
+            right = right + 1u32
+        }
+    }
+    var i: u32 = 0u32
+    var match_idx: u32 = ast_decl_count()
+    while i < ast_decl_count() {
+        let ns: u32 = lsp_offset(ast_decl_name_start(i))
+        let ne: u32 = lsp_offset(ast_decl_name_end(i))
+        if right > left && sema_span_eq(raw, left, right, ns, ne) {
+            match_idx = i
+            break
+        }
+        if pos >= lsp_offset(ast_decl_start(i)) && pos < lsp_offset(ast_decl_end(i)) {
+            match_idx = i
+        }
+        i = i + 1u32
+    }
+    if match_idx == ast_decl_count() {
+        lsp_write("null")
+        return
+    }
+    let start: u32 = lsp_offset(ast_decl_start(match_idx))
+    let end: u32 = lsp_offset(ast_decl_end(match_idx))
+    var stop: u32 = lsp_offset(ast_decl_name_end(match_idx))
+    if stop < start { stop = start; }
+    while stop < end && raw[stop] != 123u8 && raw[stop] != 59u8 {
+        stop = stop + 1u32
+    }
+    while stop > start && lsp_space(raw[stop - 1u32] as u32) {
+        stop = stop - 1u32
+    }
+    lsp_write("{\"contents\":{\"kind\":\"markdown\",\"value\":\"")
+    lsp_text(raw[(start as usize)..(stop as usize)])
+    lsp_write("\"}}")
+}
+
+func lsp_format(blob: []u8, raw: []u8, src: []u8, root: u32) {
+    let n: u32 = fmt_source(blob, root, src)
+    if fmt_overflow() {
+        lsp_failed = true
+        lsp_write("[]")
+        return
+    }
+    lsp_write("[{\"range\":")
+    lsp_range(raw, 0u32, raw.len as u32)
+    lsp_write(",\"newText\":\"")
+    var i: u32 = 0u32
+    while i < n {
+        lsp_escape(fmt_byte(i))
+        i = i + 1u32
+    }
+    lsp_write("\"}]")
+}
+
+func lsp_query(blob: []u8, raw: []u8, hover: bool, format: bool) {
+    let src: []u8 = asi_normalize(raw)
+    if asi_overflow() {
+        lsp_failed = true
+        lsp_error(32602u32)
+        return
+    }
+    lsp_lines(raw)
+    lsp_index(raw, src)
+    let pr: ParseResult = gtsv3_parse(blob, src)
+    lsp_result()
+    if !pr.ok || gtsv3_error_count() > 0u32 {
+        if hover { lsp_write("null"); }
+        else { lsp_write("[]"); }
+    } else if format {
+        lsp_format(blob, raw, src, pr.root)
+    } else {
+        let ar: AstSummary = ast_build(blob, pr.root, src)
+        if !ar.ok && hover { lsp_write("null"); }
+        else if !ar.ok { lsp_write("[]"); }
+        else if hover { lsp_hover(raw); }
+        else { lsp_symbols(raw); }
+    }
+    lsp_put(125u8)
+}
+
+func lsp_document(blob: []u8) {
+    let opening: bool = lsp_is(LSP_METHOD, "textDocument/didOpen")
+    let change: bool = lsp_is(LSP_METHOD, "textDocument/didChange")
+    let hover: bool = lsp_is(LSP_METHOD, "textDocument/hover")
+    let format: bool = lsp_is(LSP_METHOD, "textDocument/formatting")
+    let closing: bool = lsp_is(LSP_METHOD, "textDocument/didClose")
+    if !opening && !change && !closing && !hover && !format && !lsp_is(LSP_METHOD, "textDocument/documentSymbol") {
+        if lsp_type[LSP_ID] != 0u32 { lsp_error(32601u32); }
+        return
+    }
+    if lsp_type[LSP_URI] != 34u32 || lsp_hi[LSP_URI] == lsp_lo[LSP_URI] {
+        lsp_error(32602u32)
+        return
+    }
+    let uri: []u8 = lsp_get(LSP_URI)
+    let slot: u32 = lsp_doc(uri, opening)
+    if opening || change {
+        var field: u32 = LSP_TEXT
+        if change { field = LSP_NEW; }
+        if lsp_type[field] != 34u32 || (change && (slot >= 4u32 || lsp_type[LSP_CHANGES] != 91u32 || lsp_type[LSP_RANGE] != 0u32)) {
+            lsp_error(32602u32)
+            return
+        }
+        lsp_publish(blob, uri, lsp_get(field), slot)
+    } else if closing {
+        if slot < 4u32 { lsp_uri_lengths[slot] = 0u32; }
+    } else if slot >= 4u32 {
+        lsp_error(32602u32)
+    } else {
+        let start: u32 = slot * 32768u32
+        let end: u32 = start + lsp_lengths[slot]
+        lsp_query(blob, lsp_docs[(start as usize)..(end as usize)], hover, format)
+    }
+}
+
+func lsp_dispatch(blob: []u8, body: []u8) {
+    if !lsp_parse(body, LSP_ROOT) {
+        lsp_type[LSP_ID] = 0u32
+        lsp_error(32700u32)
+    } else if !lsp_is(LSP_VERSION, "2.0") || lsp_type[LSP_METHOD] != 34u32 {
+        lsp_error(32602u32)
+    } else if lsp_is(LSP_METHOD, "exit") {
+        lsp_exit = true
+    } else if lsp_shutdown {
+        if lsp_type[LSP_ID] != 0u32 { lsp_error(32602u32); }
+    } else if lsp_is(LSP_METHOD, "initialize") {
+        lsp_result()
+        lsp_write("{\"capabilities\":{\"textDocumentSync\":1,\"documentSymbolProvider\":true,\"hoverProvider\":true,\"documentFormattingProvider\":true},")
+        lsp_write("\"serverInfo\":{\"name\":\"kudac-lsp\",\"version\":\"0.9.0-dev\"}}}")
+    } else if lsp_is(LSP_METHOD, "shutdown") {
+        lsp_shutdown = true
+        lsp_result()
+        lsp_write("null}")
+    } else if !lsp_is(LSP_METHOD, "initialized") {
+        lsp_document(blob)
+    }
+}
