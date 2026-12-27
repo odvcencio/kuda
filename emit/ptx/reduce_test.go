@@ -114,7 +114,6 @@ func TestRowReductions(t *testing.T) {
 
 func TestRejectInvalidReduction(t *testing.T) {
 	for _, tc := range []struct{ name, from, to string }{
-		{"ordered", "@fastmath", ""},
 		{"initial", "= 0.0f32", "= 1.0f32"},
 		{"bounds", "0..x.len", "1..x.len"},
 		{"cross_row", "m[i]", "m[i+1]"},
@@ -123,7 +122,7 @@ func TestRejectInvalidReduction(t *testing.T) {
 		{"flat_vector", "x[j]", "x[i]"},
 		{"recurrence", "m[i] * x[j]", "m[i] * x[j] + sum"},
 		{"product", "sum = sum + a", "sum = sum * a"},
-		{"extra", "y[row] = sum", "y[row] = sum + 2.0f32"},
+		{"column_input_in_store", "y[row] = sum", "y[row] = sum + x[row]"},
 		{"shared", "m: []f32", "m: []mut f32"},
 		{"read_output", "m[i] * x[j]", "m[i] * x[j] + y[row]"},
 		{"non_power_of_two", "i / 8", "i / 3"},
@@ -227,5 +226,112 @@ func decode(w: []u32, x: []f32, out: []mut f32) {
 	code, err := ptx.Emit(other, "sm_75")
 	if err != nil || strings.Contains(code, "kd_tail:") || strings.Count(code, "cvt.rn.f32.u32") != 4 {
 		t.Fatalf("unexpected fallback: %v", err)
+	}
+}
+
+// Ordered rows preserve cancellation and rounding even with optimization.
+// The output is only read once the last column has been processed.
+func TestOrderedRowResult(t *testing.T) {
+	src := `pkg ordered
+
+@export("axpy_rows")
+func apply(weights: []f32, x: []f32, scale: f32, out: []mut f32) {
+    par for row in 0..out.len {
+        var sum: f32 = 0.0f32
+        for j in 0..x.len {
+            let i = row * x.len + j
+            sum = sum + weights[i] * x[j]
+        }
+        out[row] = out[row] + scale * sum
+    }
+}
+
+@export("ordered_dot")
+func ordered_dot(m: []f32, x: []f32, y: []mut f32) {
+    par for row in 0..y.len {
+        var sum: f32 = 0.0f32
+        for j in 0..x.len {
+            sum = sum + m[row * x.len + j] * x[j]
+        }
+        y[row] = sum
+    }
+}
+`
+	for _, opt := range []bool{false, true} {
+		mod := compile(t, src)
+		if opt {
+			ir.OptimizeModule(mod, ir.OptOptions{})
+		}
+		code, err := ptx.EmitWithGroups(mod, "sm_75", 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(code, ".visible .entry ") != 4 || strings.Contains(code, "shfl.") || strings.Contains(code, "fma.") {
+			t.Fatal("unexpected ordered PTX")
+		}
+		for _, entry := range strings.Split(code, ".visible .entry ")[1:] {
+			name := strings.SplitN(entry, "(", 2)[0]
+			parts := []string{".reqntid 128, 1, 1", "mul.wide.u32 %row64, %block, 128", "cvt.u64.u32 %wide, %thread", "setp.ge.u64 %p, %row64", "mov.u32 %j, 0;", "@%p bra kd_reduce;", "kd_col:", "mul.rn.f32", "add.rn.f32 %sum, %sum,", "add.u32 %j, %j, 1;", "setp.lt.u32 %p, %j, %cols;", "@%p bra kd_col;", "kd_reduce:"}
+			if strings.HasPrefix(name, "axpy_rows") {
+				parts = append(parts, "mov.b64 %base3, %dst;", "ld.global.f32", "[%base3];", "mul.rn.f32", ", %sum;", "add.rn.f32", "st.global.f32 [%base3]")
+			} else {
+				parts = append(parts, "st.global.f32 [%dst], %sum;")
+			}
+			tail := entry
+			for _, part := range parts {
+				_, rest, found := strings.Cut(tail, part)
+				if !found {
+					t.Fatalf("optimized=%t %s missing or misplaced %s", opt, name, part)
+				}
+				tail = rest
+			}
+			if name == "axpy_rows_grouped" {
+				for _, want := range []string{"kd_jobs[200]", "%extra, 5;", "[%task+32]", "[%task+36]", "ld.param.f32 %f0, [%task+16]", "ld.param.u64 %base3, [%task+24]"} {
+					if !strings.Contains(entry, want) {
+						t.Fatalf("%s missing %s", name, want)
+					}
+				}
+			}
+		}
+		assemble(t, "sm_75", code)
+	}
+}
+
+func TestRowResultScope(t *testing.T) {
+	for _, attr := range []string{"@fastmath", "", "@deterministic"} {
+		src := strings.Replace(product, "@fastmath", attr, 1)
+		src = strings.Replace(src, "m: []f32", "bias: f32, gain: f32, m: []f32", 1)
+		src = strings.Replace(src, "sum = sum + a", "sum = sum + a * gain", 1)
+		src = strings.Replace(src, "y[row] = sum", "y[row] = (sum + bias) * gain + y[row]", 1)
+		code, err := ptx.EmitWithGroups(compile(t, src), "sm_80", 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(code, "kd_jobs[120]") || !strings.Contains(code, "ld.param.f32 %f1, [%task+4]") || strings.Contains(code, "shfl.sync") != (attr == "@fastmath") {
+			t.Fatal("invalid scalar ABI or row order")
+		}
+		assemble(t, "sm_80", code)
+		for _, bad := range []string{"x[row]", "m[row]", "y[row+1]"} {
+			malformed := strings.Replace(src, "+ y[row]", "+ "+bad, 1)
+			if code, err := ptx.EmitWithGroups(compile(t, malformed), "sm_75", 3); err == nil || code != "" {
+				t.Fatalf("%s accepted result with %s", attr, bad)
+			}
+		}
+	}
+}
+
+func TestRejectInvalidRowParameterIDs(t *testing.T) {
+	for _, attr := range []string{"", "@fastmath"} {
+		for _, id := range []int{-1, 0, 4, 6} {
+			src := strings.Replace(product, "@fastmath", attr, 1)
+			src = strings.Replace(src, "y: []mut f32)", "y: []mut f32, bias: f32)", 1)
+			mod := compile(t, src)
+			mod.Funcs[0].Params[3].ID = id
+			for _, groups := range []int{0, 5} {
+				if code, err := ptx.EmitWithGroups(mod, "sm_75", groups); err == nil || code != "" {
+					t.Fatalf("attr=%q groups=%d accepted scalar parameter ID %d", attr, groups, id)
+				}
+			}
+		}
 	}
 }

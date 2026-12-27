@@ -11,7 +11,7 @@ import (
 
 var entryName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// Emit lowers exported elementwise loops and @fastmath reductions.
+// Emit lowers exported elementwise loops, row sums and block reductions.
 // Pass arguments in declaration order and append the common u32 length
 // for elementwise and block kernels or u32 rows and columns for row sums. The
 // caller must keep writable slices disjoint from the other arguments.
@@ -148,6 +148,13 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 	if fn.Ret.Kind != ir.TypeVoid || !fn.IsPure() || fn.Task != nil || len(fn.AssertFacts) > 0 {
 		return fmt.Errorf("expected a pure void function without tasks or facts")
 	}
+	// Parameter IDs select descriptor fields in declaration order. The
+	// emitter can receive MIR directly, without a frontend validation pass.
+	for i, p := range fn.Params {
+		if p.ID != i {
+			return fmt.Errorf("parameter %s has ID %d, expected %d", p.Name, p.ID, i)
+		}
+	}
 	var reduce, deterministic bool
 	for _, a := range fn.Attrs {
 		switch a {
@@ -187,7 +194,12 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 		if len(body) > 1 {
 			return k.emitBlock(mod, out, body[:len(body)-1], loop, end)
 		}
-		return k.emitReduction(mod, out, loop, end)
+		return k.emitReduction(mod, out, loop, end, false)
+	}
+	if len(loop.Body) == 3 {
+		if _, ok := loop.Body[1].(*ir.ForRange); ok {
+			return k.emitReduction(mod, out, loop, end, true)
+		}
 	}
 	plan := &elementMap{}
 	k.grouped = plan

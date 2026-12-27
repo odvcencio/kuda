@@ -441,7 +441,7 @@ Use a pure function without `@export`, tasks, contracts or capabilities.
 All parameters, locals and the result must be `f32`. Use assignments to
 local variables, comparisons, conditionals, the supported scalar operations
 and one final `return`. The helper cannot call another user function or
-access a slice. Warp row reductions still require the expression in the loop.
+access a slice. Row reductions still require the expression in the loop.
 
 #### CUDA row reductions and grouped launches
 
@@ -476,6 +476,33 @@ the addition order, so the compiler requires `@fastmath`. The products
 and additions still round separately. A serial CPU sum can differ in its
 last bits. Build the same source with `--target=gopkg --purego` to compare.
 
+Omit `@fastmath` to visit the columns of each row in source order. One
+thread computes a whole row. Launch `ceil(rows / 128)` blocks of 128
+threads. This order matters when large positive and negative terms cancel.
+
+Both variants accept `f32` parameters and an expression in the final
+store. For example, this kernel adds a scaled product to an existing
+output. It reads the original output after the loop, even for zero columns.
+
+```kuda
+pkg projections
+
+@export("apply_rows")
+func apply(weights: []f32, x: []f32, scale: f32, out: []mut f32) {
+    par for row in 0..out.len {
+        var sum: f32 = 0.0f32
+        for j in 0..x.len {
+            sum = sum + weights[row * x.len + j] * x[j]
+        }
+        out[row] = out[row] + scale * sum
+    }
+}
+```
+
+Pass each scalar by value in parameter order. The final expression can use
+the sum, `f32` parameters, literals and the current output element. It
+cannot refer to column temporaries or inputs from the inner loop.
+
 The inner loop may define single-assignment locals before its final
 `sum = sum + term`. Use the column index for vector inputs and the flat
 index `row * x.len + j` for matrices. A grouped scale can use the flat
@@ -494,13 +521,17 @@ Use a capacity from 1 through 32. The entire argument must fit in 4096
 bytes. To launch several independent products together, follow these steps.
 
 1. Prepare an array of exactly `N` descriptors aligned to eight bytes. A
-   descriptor contains each device address in parameter order as a `u64`,
-   then `u32 rows` and `u32 columns`. In this example each descriptor is
-   32 bytes. Zero unused slots.
+   descriptor contains each `u64` device address and `f32` scalar in
+   parameter order, then `u32 rows` and `u32 columns`. Align each field to
+   its size and round the stride up to eight bytes. The `mv` descriptor is
+   32 bytes. For `apply_rows` the stride is 40 bytes with four bytes of
+   padding after `scale`. Zero unused slots.
 2. Pass the array by value as the kernel's only argument. With the CUDA
    driver, `kernelParams[0]` points to the host array. No upload is needed.
-3. Use `grid.x = ceil(maxRows / 4)`, `grid.y = numberOfJobs` and `grid.z = 1`.
-   Every block has exactly 128 threads along x. Each job can have different
+3. Use `grid.x = ceil(maxRows / 4)` with `@fastmath` or
+   `grid.x = ceil(maxRows / 128)` for source order. Set
+   `grid.y = numberOfJobs` and `grid.z = 1`. Every block has exactly
+   128 threads along x. Each job can have different
    dimensions. Launch at most `N` jobs. Skip an empty batch.
 4. Keep every output disjoint from all other buffers across the batch.
    Read-only inputs may be shared. Keep device storage live through stream
