@@ -52,7 +52,11 @@ func CompileForTarget(filename string, src []byte, target ir.Target, onlyExports
 // Lower lowers a checked AST into a frozen Typed MIR *ir.Module complete with
 // two-tier span-independent SigDigest and BodyDigest SHA-256 hashes.
 func Lower(cf *CheckedFile) (*ir.Module, error) {
-	return lowerWithTarget(cf, 0)
+	mod, err := lowerWithTarget(cf, 0)
+	if err == nil {
+		lowerTasks(cf, mod)
+	}
+	return mod, err
 }
 
 func lowerWithTarget(cf *CheckedFile, target ir.Target) (*ir.Module, error) {
@@ -165,7 +169,9 @@ func LowerForTarget(cf *CheckedFile, target ir.Target, onlyExports ...string) (*
 	if err != nil {
 		return nil, err
 	}
-	return mod.DCE(target, onlyExports...), nil
+	mod = mod.DCE(target, onlyExports...)
+	lowerTasks(cf, mod)
+	return mod, nil
 }
 
 type lowerer struct {
@@ -233,6 +239,7 @@ func (fc *fnLowerCtx) allocLocal(rawName string, ty ir.Type, mut bool) int {
 
 func (l *lowerer) lowerFunc(sig *FnSig, body *Block) *ir.Func {
 	fn := &ir.Func{
+		StepKey:     sig.stepKey,
 		Name:        sig.Name,
 		ExportName:  sig.ExportName,
 		Pub:         sig.Pub,

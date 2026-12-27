@@ -196,6 +196,8 @@ type AssertFact struct {
 
 // Func is a lowered Typed MIR function, test, or verify entrypoint.
 type Func struct {
+	StepKey     string       `json:"step_key,omitempty"`
+	Task        *TaskSpec    `json:"task,omitempty"`
 	Name        string       `json:"name"`
 	ExportName  string       `json:"export_name,omitempty"`
 	Pub         bool         `json:"pub,omitempty"`
@@ -243,6 +245,9 @@ type VerifySpec struct {
 
 // Module is the complete frozen Typed MIR representation of a Kuda compilation unit.
 type Module struct {
+	Tasks           []*TaskSpec   `json:"tasks,omitempty"`
+	UsesDict        []string      `json:"uses_dict,omitempty"`
+	CodeDigest      string        `json:"code_digest,omitempty"`
 	Package         string        `json:"package"`
 	SourceFile      string        `json:"source_file,omitempty"`
 	Structs         []*StructDef  `json:"structs,omitempty"`
@@ -528,14 +533,14 @@ type ParBlock struct {
 func (s *ParBlock) StmtPos() Pos { return s.Pos }
 
 type AltArm struct {
-	Pos      Pos
-	IsRecv   bool
-	IsSend   bool
+	Pos       Pos
+	IsRecv    bool
+	IsSend    bool
 	IsDefault bool
-	BindID   int
-	Channel  Expr
-	SendVal  Expr
-	Body     []Stmt
+	BindID    int
+	Channel   Expr
+	SendVal   Expr
+	Body      []Stmt
 }
 
 type AltBlock struct {

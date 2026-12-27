@@ -50,6 +50,10 @@ func run(args []string) int {
 		err = cmdSceneRender(rest)
 	case "run":
 		exitCode, err = cmdRun(rest)
+	case "resume":
+		exitCode, err = cmdResume(rest)
+	case "task":
+		err = cmdTask(rest)
 	case "eval", "-e":
 		exitCode, err = cmdEval(rest)
 	case "cell-run":
@@ -140,8 +144,12 @@ Commands:
                           Fail-closed production .kdm HTTP server (Nonce CSP L3, SRI, proof.json, webmcp.json)
   scene-render [--backend=auto|vulkan|metal|browser|mock] [--width 256] [--height 256] [-o frame.ppm|dir]
                           Render standalone scene3d on native GPU (Vulkan/Metal) or emit browser /gpu bundle
-  run [--no-cache] <file.kd|-|dir|kuda.toml> [-- args...]
+  run [--durable] [--journal dir] [--no-cache] <file.kd|-|dir|kuda.toml> [-- args...]
                           Compile via C23 + ftlc -O3 (content-addressed cache) and execute with streaming stdio
+  resume [--journal dir] [--inspect] <run_id>
+                          Replay a durable run or inspect its journal without executing code
+  task manifest <file.kd> [--json]
+  task inspect <frame.bin> [--manifest file.kd] [--json]
   eval, -e [--uses /io/stdout:wo] '<expr-or-stmts>'
                           Evaluate a capability-safe Kuda one-liner through the cached native runtime
   cell-run <file.kd>      Compile & execute inside a hardened Tier-1 cells sandbox

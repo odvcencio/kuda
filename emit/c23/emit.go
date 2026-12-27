@@ -15,6 +15,8 @@ import (
 
 // Options configures deterministic C23 code emission.
 type Options struct {
+	// Durable records and replays external calls through a private KDJ1 journal.
+	Durable bool
 	// EmitLineDirectives emits `#line <line> "<file>"` directives mapping back to `.kd` source.
 	EmitLineDirectives bool
 	// EmitMainWrapper generates an `int main(void)` entrypoint when the module defines a `main` function.
@@ -66,7 +68,7 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 	}
 	workMod := mod
 	if opts.EnableDCE {
-		workMod = mod.DCE(ir.TargetC23)
+		workMod = taskDCE(mod)
 	}
 
 	e := &emitter{
@@ -164,6 +166,11 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 
 	// Emit forward declarations for all module functions.
 	e.emitFuncForwardDecls(&b)
+	if len(mod.Tasks) > 0 || opts.Durable {
+		if err := e.emitTaskRuntime(&b); err != nil {
+			return nil, err
+		}
+	}
 
 	// Emit function bodies.
 	for _, fn := range workMod.Funcs {
@@ -1579,6 +1586,9 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 		} else {
 			b.WriteString("int main(void) {\n")
 		}
+		if e.opts.Durable {
+			b.WriteString("    kd_j_init();\n")
+		}
 		if e.opts.AutoSeccompMain {
 			b.WriteString("    if (kd_install_synthesized_seccomp() != 0) return 125;\n")
 		}
@@ -1661,6 +1671,9 @@ func (e *emitter) emitMainWrapper(b *strings.Builder) {
 		b.WriteString("    _kd_argv = argv;\n")
 	} else {
 		b.WriteString("int main(void) {\n")
+	}
+	if e.opts.Durable {
+		b.WriteString("    kd_j_init();\n")
 	}
 	if e.opts.AutoSeccompMain {
 		b.WriteString("    if (kd_install_synthesized_seccomp() != 0) return 125;\n")
@@ -2296,6 +2309,9 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 				return err
 			}
 		}
+		if e.opts.Durable {
+			return e.emitDurableNamespace(b, ind, "mount", src, dst, flags)
+		}
 		fmt.Fprintf(b, "%s(void)kd_plan9_mount(%s, %s, (uint64_t)(%s));\n", ind, src, dst, flags)
 		return nil
 
@@ -2314,6 +2330,9 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			if err != nil {
 				return err
 			}
+		}
+		if e.opts.Durable {
+			return e.emitDurableNamespace(b, ind, "bind", src, dst, flags)
 		}
 		fmt.Fprintf(b, "%s(void)kd_plan9_bind(%s, %s, (uint64_t)(%s));\n", ind, src, dst, flags)
 		return nil
@@ -3280,6 +3299,13 @@ func (e *emitter) emitCall(x *ir.Call) (string, error) {
 		args[i] = s
 	}
 
+	if e.opts.Durable && durableBoundary(x.FuncName) {
+		return e.emitDurableCall(x, args)
+	}
+	return e.emitCallArgs(x, args)
+}
+
+func (e *emitter) emitCallArgs(x *ir.Call, args []string) (string, error) {
 	// Built-in zero-alloc runtime intrinsics (matching frontend/showcase names).
 	switch x.FuncName {
 	case "print", "fmt::print":

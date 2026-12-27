@@ -25,6 +25,8 @@ const scriptCacheSchema = "kuda-script-cache-v2"
 
 func cmdRun(args []string) (int, error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	durable := fs.Bool("durable", false, "record effects for replay")
+	journal := fs.String("journal", "", "durable journal directory (default .kuda/runs)")
 	optLevel := fs.String("opt", "-O3", "ftlc optimization level")
 	march := fs.String("march", "", "target microarchitecture")
 	diffOpt := fs.Bool("diff-opt", false, "verify -O0 vs -O3 agreement before running")
@@ -41,6 +43,17 @@ func cmdRun(args []string) (int, error) {
 	runtimeMode, err := parseC23RuntimeFlag(*runtimeStr)
 	if err != nil {
 		return 2, err
+	}
+
+	var dr *durableRun
+	if *durable {
+		if *diffOpt {
+			return 2, errors.New("--diff-opt runs the program twice and cannot be used with --durable")
+		}
+		dr, err = newDurableRun(*journal, inFile, progArgs)
+		if err != nil {
+			return 1, err
+		}
 	}
 
 	prep := emitPrepOptions{
@@ -61,7 +74,7 @@ func cmdRun(args []string) (int, error) {
 			return 1, perr
 		}
 		extra := mod.SigDigest + "|" + mod.BodyDigest
-		return buildCacheAndExecModule(ctx, mod, nil, *optLevel, *march, runtimeMode, prep, extra, *noCache, *diffOpt, progArgs)
+		return buildCacheAndExecModule(ctx, mod, nil, *optLevel, *march, runtimeMode, prep, extra, *noCache, *diffOpt, progArgs, dr)
 	}
 
 	var rawSrc []byte
@@ -78,7 +91,7 @@ func cmdRun(args []string) (int, error) {
 			return 1, fmt.Errorf("read %s: %w", inFile, err)
 		}
 	}
-	return runScriptSourceWithRuntime(ctx, displayName, rawSrc, *optLevel, *march, runtimeMode, prep, *noCache, *diffOpt, progArgs)
+	return runScriptSourceWithRuntime(ctx, displayName, rawSrc, *optLevel, *march, runtimeMode, prep, *noCache, *diffOpt, progArgs, dr)
 }
 
 // normalizeScriptSource strips a leading `#!...` shebang line (preserving line
@@ -176,13 +189,13 @@ func scriptCacheKey(canonical []byte, optLevel, march, runtimeMode string, prep 
 }
 
 func runScriptSource(ctx context.Context, displayName string, rawSrc []byte, optLevel, march string, prep emitPrepOptions, noCache, diffOpt bool, progArgs []string) (int, error) {
-	return runScriptSourceWithRuntime(ctx, displayName, rawSrc, optLevel, march, "fibers", prep, noCache, diffOpt, progArgs)
+	return runScriptSourceWithRuntime(ctx, displayName, rawSrc, optLevel, march, "fibers", prep, noCache, diffOpt, progArgs, nil)
 }
 
-func runScriptSourceWithRuntime(ctx context.Context, displayName string, rawSrc []byte, optLevel, march, runtimeMode string, prep emitPrepOptions, noCache, diffOpt bool, progArgs []string) (int, error) {
+func runScriptSourceWithRuntime(ctx context.Context, displayName string, rawSrc []byte, optLevel, march, runtimeMode string, prep emitPrepOptions, noCache, diffOpt bool, progArgs []string, dr *durableRun) (int, error) {
 	canonical := normalizeScriptSource(rawSrc)
 
-	useCache := !noCache && !diffOpt
+	useCache := dr == nil && !noCache && !diffOpt
 	var cachePath string
 	if useCache {
 		if cacheDir, err := scriptCacheDir(); err == nil {
@@ -236,11 +249,11 @@ func runScriptSourceWithRuntime(ctx context.Context, displayName string, rawSrc 
 	if _, perr := prepareModuleForEmit(mod, prep); perr != nil {
 		return 1, perr
 	}
-	return buildCacheAndExecModule(ctx, mod, canonical, optLevel, march, runtimeMode, prep, "", noCache, diffOpt, progArgs)
+	return buildCacheAndExecModule(ctx, mod, canonical, optLevel, march, runtimeMode, prep, "", noCache, diffOpt, progArgs, dr)
 }
 
-func buildCacheAndExecModule(ctx context.Context, mod *ir.Module, canonical []byte, optLevel, march, runtimeMode string, prep emitPrepOptions, extra string, noCache, diffOpt bool, progArgs []string) (int, error) {
-	useCache := !noCache && !diffOpt
+func buildCacheAndExecModule(ctx context.Context, mod *ir.Module, canonical []byte, optLevel, march, runtimeMode string, prep emitPrepOptions, extra string, noCache, diffOpt bool, progArgs []string, dr *durableRun) (int, error) {
+	useCache := dr == nil && !noCache && !diffOpt
 	var cacheDir, cachePath string
 	if useCache {
 		if dir, err := scriptCacheDir(); err == nil {
@@ -257,8 +270,8 @@ func buildCacheAndExecModule(ctx context.Context, mod *ir.Module, canonical []by
 	}
 
 	buildBase := cacheDir
-	if buildBase == "" {
-		buildBase = ""
+	if dr != nil {
+		buildBase = dr.dir
 	}
 	tmpBuildDir, err := os.MkdirTemp(buildBase, ".kuda-build-*")
 	if err != nil {
@@ -268,6 +281,7 @@ func buildCacheAndExecModule(ctx context.Context, mod *ir.Module, canonical []by
 
 	tmpBin := filepath.Join(tmpBuildDir, "script.elf")
 	emitOpts := c23.DefaultOptions()
+	emitOpts.Durable = dr != nil
 	emitOpts.UseFibers = runtimeMode == "fibers"
 	bopts := c23.BuildOptions{
 		OutputPath:        tmpBin,
@@ -295,6 +309,9 @@ func buildCacheAndExecModule(ctx context.Context, mod *ir.Module, canonical []by
 		return 1, cerr
 	}
 
+	if dr != nil {
+		return dr.saveAndRun(ctx, tmpBin)
+	}
 	execPath := tmpBin
 	if cachePath != "" {
 		if rerr := os.Rename(tmpBin, cachePath); rerr == nil {
@@ -306,6 +323,10 @@ func buildCacheAndExecModule(ctx context.Context, mod *ir.Module, canonical []by
 
 func execCachedScriptBinary(ctx context.Context, binPath string, progArgs []string) (int, error) {
 	cmd := exec.CommandContext(ctx, binPath, progArgs...)
+	return execScript(cmd)
+}
+
+func execScript(cmd *exec.Cmd) (int, error) {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

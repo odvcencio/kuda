@@ -85,6 +85,8 @@ type MethodCallInfo struct {
 // FnSig stores resolved signature metadata, target mask, assert facts, and
 // declared/inferred Plan 9 capability rows for a function or verify block.
 type FnSig struct {
+	stepKey     string
+	taskBudget  *ir.TaskBudget
 	Name        string
 	ExportName  string
 	Pub         bool
@@ -226,6 +228,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 	c.registerGradSigs()
 	c.checkConstsAndGlobals()
 	c.checkFunctions()
+	c.checkTasks()
 	c.checkCapabilities()
 	c.checkUnusedImports()
 
@@ -1495,7 +1498,11 @@ func (c *checker) checkFunctions() {
 		}
 		sig := c.cf.FnSigs[c.fnSigName(fn)]
 		c.checkFnContracts(fn, sig)
-		c.checkFnBudget(fn, sig)
+		if hasAttrName(fn.Attrs, "task") {
+			c.checkTaskBudget(fn, sig)
+		} else {
+			c.checkFnBudget(fn, sig)
+		}
 		if fn.Body == nil {
 			continue
 		}
@@ -3311,7 +3318,7 @@ func (c *checker) checkCapabilities() {
 	isBoundary := make(map[string]bool, len(c.cf.FnSigs))
 	for _, fn := range c.cf.File.Funcs {
 		if sig := c.cf.FnSigs[c.fnSigName(fn)]; sig != nil {
-			if sig.Pub || sig.Name == "main" || len(fn.Uses) > 0 {
+			if sig.Pub || sig.Name == "main" || len(fn.Uses) > 0 || sig.taskBudget != nil {
 				isBoundary[sig.Name] = true
 			}
 		}
@@ -3364,9 +3371,13 @@ func (c *checker) checkCapabilities() {
 		if sig == nil || !isBoundary[sig.Name] {
 			continue
 		}
+		code := "KD4201"
+		if sig.taskBudget != nil {
+			code = "KD8104"
+		}
 		for _, dc := range sig.DirectCaps {
 			if !ir.UsesSubsumes(sig.Uses, dc) {
-				c.errf(dc.Pos, "KD4201", fmt.Sprintf("add `uses %s` to `func %s`", dc.String(), sig.Name),
+				c.errf(dc.Pos, code, fmt.Sprintf("add `uses %s` to `func %s`", dc.String(), sig.Name),
 					"capability violation in `func %s`: requires %s which is not declared in `uses`", sig.Name, dc.String())
 			}
 		}
@@ -3377,7 +3388,7 @@ func (c *checker) checkCapabilities() {
 			}
 			for _, need := range callee.Uses {
 				if !ir.UsesSubsumes(sig.Uses, need) {
-					c.errf(sig.Pos, "KD4201", fmt.Sprintf("add `uses %s` to `func %s` or remove call to `%s`", need.String(), sig.Name, cname),
+					c.errf(sig.Pos, code, fmt.Sprintf("add `uses %s` to `func %s` or remove call to `%s`", need.String(), sig.Name, cname),
 						"capability violation in `func %s`: calls `%s` which requires %s", sig.Name, cname, need.String())
 				}
 			}
