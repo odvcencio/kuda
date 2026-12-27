@@ -51,6 +51,30 @@ Kuda imports use the final segment as the local name. For example, [`examples/fs
 
 Run `kuda doctor` to list both embedded libraries. The Go packages [`stdlib`](../stdlib/stdlib.go) and [`x`](../x/x.go) each expose `Modules()`, `Source(name)`, and `FS()`. For example, `x.Source` accepts `"slides"`, `"x.slides"`, and `"slides.kd"`.
 
+### Replaying simulations on Go hosts
+
+Use [`std/sci/detmath`](../std/sci/detmath) when a recorded simulation
+depends on the exact binary64 results of `Atan2`, `Cos` and `Exp`. For
+example, this function computes the same directional weight on amd64,
+arm64 and Go's `js/wasm` target.
+
+```go
+import "github.com/odvcencio/kuda/std/sci/detmath"
+
+func directionalWeight(y, x float64) float64 {
+    angle := detmath.Atan2(y, x)
+    return 1 / (1 + detmath.Exp(-detmath.Cos(angle)))
+}
+```
+
+Angles are in radians. The functions round intermediate products before
+addition to keep results stable on CPUs with fused multiply-add. Apply
+the same rule to surrounding calculations, for example
+`float64(a*b) + c`. The [bit-pattern tests](../std/sci/detmath/detmath_test.go)
+pin the replay results, including signed zeros and exceptional inputs.
+This Go package uses only the standard library. Kuda source keeps the
+existing `std.math` functions and their own numerical guarantees.
+
 ### Updating existing projects
 
 1. Change imports for the seven application modules to `x.<name>`. Calls using the short name stay the same.
