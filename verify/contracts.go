@@ -1749,21 +1749,39 @@ func unwrapLocalID(e ir.Expr) (int, bool) {
 	return -1, false
 }
 
+func isZeroFloatConst(e ir.Expr) bool {
+	if neg, ok := e.(*ir.Unary); ok && neg.Op == "-" && neg.Ty.IsFloat() {
+		e = neg.Operand
+	}
+	switch c := e.(type) {
+	case *ir.ConstFloat:
+		return c.Val == 0
+	case *ir.MathUnary:
+		// Lowering encodes -0.0 via {f32,f64}_from_bits so Go constant
+		// folding and code generation preserve the sign bit.
+		arg, ok := c.Arg.(*ir.ConstInt)
+		if !ok {
+			return false
+		}
+		switch c.Op {
+		case "f32_from_bits":
+			return arg.Val == 0 || arg.Val == 1<<31
+		case "f64_from_bits":
+			return arg.Val == 0 || arg.Val == uint64(1)<<63
+		}
+	}
+	return false
+}
+
 func matchVarZeroCmp(left, right ir.Expr) (int, bool) {
 	match := func(local, literal ir.Expr) (int, bool) {
-		// Before constant folding, -0.0 still has a unary minus.
-		if neg, ok := literal.(*ir.Unary); ok && neg.Op == "-" && neg.Ty.IsFloat() {
-			literal = neg.Operand
+		if c, ok := literal.(*ir.ConstInt); ok && c.Val == 0 {
+			return unwrapLocalID(local)
 		}
-		switch c := literal.(type) {
-		case *ir.ConstInt:
-			if c.Val == 0 {
-				return unwrapLocalID(local)
-			}
-		case *ir.ConstFloat:
+		if isZeroFloatConst(literal) {
 			// A direct comparison excludes both signs of zero. Do not
 			// transfer this fact across rounding or narrowing conversions.
-			if v, ok := local.(*ir.LocalGet); ok && v.Ty.IsFloat() && c.Val == 0 {
+			if v, ok := local.(*ir.LocalGet); ok && v.Ty.IsFloat() {
 				return v.LocalID, true
 			}
 		}
@@ -1868,6 +1886,8 @@ func stablePredicate(e ir.Expr) bool {
 		return true
 	case *ir.ConstFloat:
 		return x.Val == 0
+	case *ir.MathUnary:
+		return isZeroFloatConst(x)
 	case *ir.Unary:
 		return stablePredicate(x.Operand)
 	case *ir.Binary:
