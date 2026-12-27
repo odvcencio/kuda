@@ -1429,7 +1429,9 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 	case "array_literal":
 		e.Kind, e.Op = ExprBytes, "array"
 		for i := 0; i < n.NamedChildCount(); i++ {
-			e.Args = append(e.Args, lowerExpr(n.NamedChild(i), w, types, calls, uses))
+			if child := n.NamedChild(i); w.Type(child) != "comment" {
+				e.Args = append(e.Args, lowerExpr(child, w, types, calls, uses))
+			}
 		}
 	case "chan_expr":
 		e.Kind = ExprCast
@@ -1512,7 +1514,14 @@ func shallowExprType(e *ExprHIR, locals map[string]string, structs map[string]ma
 	case ExprStr:
 		return "str"
 	case ExprBytes:
-		return "[]u8"
+		if e.Op != "array" {
+			return "[]u8"
+		}
+		var first string
+		if len(e.Args) != 0 {
+			first = shallowExprType(e.Args[0], locals, structs)
+		}
+		return arrayLiteralType(e, "", first)
 	case ExprIdent:
 		return locals[e.Name]
 	case ExprScopedIdent:
@@ -1551,6 +1560,24 @@ func shallowExprType(e *ExprHIR, locals map[string]string, structs map[string]ma
 		}
 	}
 	return ""
+}
+
+// Array literals have a fixed length, even when a slice is expected. With
+// no element context the compiler uses the first element, or u8 for [].
+func arrayLiteralType(e *ExprHIR, hint, first string) string {
+	if hint == "" {
+		if len(e.Args) == 0 {
+			return "[0]u8"
+		}
+		if first == "" {
+			return ""
+		}
+		hint = first
+		if literal, integer := mathLiteral(e.Args[0]); literal && integer {
+			hint = "i64"
+		}
+	}
+	return "[" + strconv.Itoa(len(e.Args)) + "]" + hint
 }
 
 func intLiteralType(lit string) string {
