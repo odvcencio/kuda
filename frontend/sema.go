@@ -3309,33 +3309,13 @@ func (c *checker) checkBinaryOp(pos ir.Pos, op string, l, r ir.Type) ir.Type {
 
 	// Physical unit dimensional arithmetic enforcement (Duration / Bytes / Money).
 	if l.IsUnit() || r.IsUnit() {
-		if l.IsUnit() && r.IsUnit() {
-			if l.Kind != r.Kind {
-				c.errf(pos, "KD2101", "convert explicitly with .as_u64()/.as_i64() or use matching physical units (e.g. Duration + Duration)",
-					"cannot combine physical unit %s with %s using %q", l, r, op)
-				return ir.TyInvalid
-			}
-			if isCompareOp(op) {
-				return ir.TyBool
-			}
-			if op == "+" || op == "-" {
-				return l
-			}
-			if op == "/" {
-				if l.Kind == ir.TypeBytes {
-					return ir.TyU64
-				}
-				return ir.TyI64
-			}
+		if result := ir.UnitBinaryResult(op, l, r); result.Kind != ir.TypeInvalid {
+			return result
+		}
+		if l.IsUnit() && l.Kind == r.Kind {
 			c.errf(pos, "KD2101", "only +, -, /, and comparisons are directly valid between matching physical units",
 				"operator %q not valid on physical unit %s", op, l)
 			return ir.TyInvalid
-		}
-		if l.IsUnit() && !r.IsUnit() && r.IsInteger() && (op == "*" || op == "/") {
-			return l
-		}
-		if !l.IsUnit() && l.IsInteger() && r.IsUnit() && op == "*" {
-			return r
 		}
 		c.errf(pos, "KD2101", "convert explicitly with .as_u64()/.as_i64(), or scale units with * / by an integer",
 			"cannot combine physical unit %s with %s using %q", l, r, op)
@@ -3380,10 +3360,7 @@ func (c *checker) checkAssignable(pos ir.Pos, want, got ir.Type, context string)
 		return
 	}
 	// Allow integer literal / compatible integer & wire-endian interop (e.g., u32 -> u32le).
-	if want.IsInteger() && got.IsInteger() {
-		return
-	}
-	if want.IsFloat() && got.IsFloat() {
+	if ir.SameNumberFamily(want, got) {
 		return
 	}
 	// Allow returning T inside !T or assigning T into ?T.

@@ -71,27 +71,38 @@ func TestMerkleIncrementalCheckAndParallelAgents250Files(t *testing.T) {
 		t.Fatalf("expected >99%% unaffected tests skipped, got %.2f%%", resBody.Stats.SkippedTestsPct)
 	}
 
-	// 2. Signature-changing 1-line edit (i32 -> i64 on cross-package fn0):
+	// 2. Recheck all six callers even if the new signature remains compatible.
+	// The full frontend allows integer widths to differ. A family change must
+	// still report KD2004 in a caller, even if the edited body has other errors.
 	sigOld := []byte("func Compute_02_fn0(seed: i32, delta: i32) -> i32")
-	sigNew := []byte("func Compute_02_fn0(seed: i32, delta: i64) -> i32")
-	sigEdited := bytes.Replace(orig, sigOld, sigNew, 1)
-
-	fk2, err := root.Fork()
-	if err != nil {
-		t.Fatalf("Fork2: %v", err)
-	}
-	defer fk2.Close()
-	_ = fk2.Put(targetFile, overlay.Document{Language: lang, Source: frontend.InsertSemicolons(sigEdited)})
-
-	resSig, err := idx.CheckFork(fk2)
-	if err != nil {
-		t.Fatalf("CheckFork sig: %v", err)
-	}
-	if resSig.Stats.SigChangedDecls != 1 || resSig.Stats.DeclsRechecked != 7 {
-		t.Fatalf("expected sigChanged=1 and 7 direct callers+self rechecked, got %+v", resSig.Stats)
-	}
-	if len(resSig.Diagnostics) == 0 {
-		t.Fatal("expected KD2004 caller diagnostics after i32->i64 signature change")
+	for _, ty := range []string{"i64", "bool"} {
+		sigNew := []byte("func Compute_02_fn0(seed: i32, delta: " + ty + ") -> i32")
+		sigEdited := bytes.Replace(orig, sigOld, sigNew, 1)
+		fk2, err := root.Fork()
+		if err != nil {
+			t.Fatalf("Fork2: %v", err)
+		}
+		_ = fk2.Put(targetFile, overlay.Document{Language: lang, Source: frontend.InsertSemicolons(sigEdited)})
+		resSig, err := idx.CheckFork(fk2)
+		fk2.Close()
+		if err != nil {
+			t.Fatalf("CheckFork sig: %v", err)
+		}
+		if resSig.Stats.SigChangedDecls != 1 || resSig.Stats.DeclsRechecked != 7 {
+			t.Fatalf("expected sigChanged=1 and 7 direct callers+self rechecked for %s, got %+v", ty, resSig.Stats)
+		}
+		if ty == "i64" && len(resSig.Diagnostics) != 0 {
+			t.Fatalf("integer width change rejected: %+v", resSig.Diagnostics[0])
+		}
+		callerMismatch := false
+		for _, d := range resSig.Diagnostics {
+			if d.Diag.Code == "KD2004" && d.File != targetFile {
+				callerMismatch = true
+			}
+		}
+		if ty == "bool" && !callerMismatch {
+			t.Fatalf("expected KD2004 in a caller after i32 to bool signature change, got %+v", resSig.Diagnostics)
+		}
 	}
 
 	// 3. Plan 9 capability escalation edit (`uses /gpu:rw` -> `uses /gpu:rw, /secrets:ro`):
