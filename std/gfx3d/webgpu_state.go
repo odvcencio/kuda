@@ -28,11 +28,16 @@ type WebGPUVertexAttribute struct {
 }
 
 // WebGPUBinding uses a GpuBinding kind and WebGPU shader visibility bits.
-// Texture views and samplers in explicit layouts are sampled 2D floats and
-// filtering samplers. Use automatic layout for other shader-reflected types.
+// Use keyed literals. Zero-valued options keep the original sampled 2D
+// float texture and filtering sampler defaults.
 type WebGPUBinding struct {
 	Binding, Kind, Visibility uint32
 	Dynamic                   bool
+	ViewDimension             uint32 // GpuView* for sampled or storage views
+	SampleType                string // float, unfilterable-float, depth, uint
+	SamplerType               string // filtering, non-filtering, comparison
+	StorageFormat             uint32 // GpuFormat* paired with StorageAccess
+	StorageAccess             string // write-only
 }
 
 const (
@@ -56,6 +61,52 @@ func (s *WebGPUState) clone() *WebGPUState {
 	}
 	c.Blend = slices.Clone(s.Blend)
 	return &c
+}
+
+func (e WebGPUBinding) hasViewOptions() bool {
+	return e.ViewDimension != 0 || e.SampleType != "" || e.StorageFormat != 0 || e.StorageAccess != ""
+}
+
+func (s *WebGPUState) layoutVersion() uint32 {
+	for _, group := range s.BindGroups {
+		for _, e := range group {
+			if e.hasViewOptions() || e.SamplerType != "" {
+				return 2
+			}
+		}
+	}
+	return 1
+}
+
+// The KGPU format set has three portable writable formats. BGRA storage
+// needs an optional device feature, which the manifest does not negotiate.
+func webGPUStorageFormat(format uint32) bool {
+	return format == GpuFormatRGBA8 || format == GpuFormatRGBA16Float || format == GpuFormatR32Uint
+}
+
+func (e WebGPUBinding) validOptions() bool {
+	switch e.Kind {
+	case GpuBindingView:
+		if e.SamplerType != "" || e.ViewDimension > GpuViewCubeArray {
+			return false
+		}
+		if e.StorageFormat != 0 || e.StorageAccess != "" {
+			return e.SampleType == "" && e.ViewDimension <= GpuView2DArray && e.Visibility&WebGPUVertex == 0 &&
+				e.StorageAccess == "write-only" && webGPUStorageFormat(e.StorageFormat)
+		}
+		switch e.SampleType {
+		case "", "float", "unfilterable-float", "depth", "uint":
+			return true
+		}
+	case GpuBindingSampler:
+		switch e.SamplerType {
+		case "", "filtering", "non-filtering", "comparison":
+			return !e.hasViewOptions()
+		}
+	default:
+		return !e.hasViewOptions() && e.SamplerType == ""
+	}
+	return false
 }
 
 // Restrict the manifest to portable WebGPU vertex formats.
@@ -124,7 +175,8 @@ func (p PipelineDescriptor) validateWebGPU() error {
 	for i, g := range s.BindGroups {
 		for j, e := range g {
 			if j != 0 && e.Binding <= g[j-1].Binding || e.Visibility == 0 || e.Visibility&^stages != 0 || e.Dynamic && e.Kind != GpuBindingUniform ||
-				e.Kind < GpuBindingUniform || e.Kind > GpuBindingSampler || e.Kind == GpuBindingStorage && e.Visibility&WebGPUVertex != 0 {
+				e.Kind < GpuBindingUniform || e.Kind > GpuBindingSampler || e.Kind == GpuBindingStorage && e.Visibility&WebGPUVertex != 0 ||
+				!e.validOptions() {
 				return fmt.Errorf("invalid layout at group %d binding %d", i, e.Binding)
 			}
 			if e.Kind <= GpuBindingStorage {
@@ -140,7 +192,7 @@ func (p PipelineDescriptor) validateWebGPU() error {
 	return nil
 }
 
-func (s *WebGPUState) seal(put func(uint32), str func(string)) {
+func (s *WebGPUState) seal(version uint32, put func(uint32), str func(string)) {
 	flag := func(b bool) {
 		if b {
 			put(1)
@@ -166,6 +218,13 @@ func (s *WebGPUState) seal(put func(uint32), str func(string)) {
 			put(e.Kind)
 			put(e.Visibility)
 			flag(e.Dynamic)
+			if version == 2 {
+				put(e.ViewDimension)
+				str(e.SampleType)
+				str(e.SamplerType)
+				put(e.StorageFormat)
+				str(e.StorageAccess)
+			}
 		}
 	}
 	put(s.DepthCompare)

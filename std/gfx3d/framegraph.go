@@ -332,13 +332,14 @@ type graphEdge struct {
 
 // GraphManifest owns the canonical bytes and independent copies of approved descriptors.
 type GraphManifest struct {
-	Digest    [32]byte
-	canonical []byte
-	passes    []PassKind
-	edges     []graphEdge
-	sizes     map[string]uint64
-	shaders   map[uint32][32]byte
-	pipelines map[uint32]PipelineDescriptor
+	Digest        [32]byte
+	canonical     []byte
+	passes        []PassKind
+	edges         []graphEdge
+	sizes         map[string]uint64
+	shaders       map[uint32][32]byte
+	pipelines     map[uint32]PipelineDescriptor
+	webGPUVersion uint32
 }
 
 func (m *GraphManifest) valid() bool {
@@ -503,6 +504,7 @@ func (cg *CompiledGraph) BuildManifest(opts ManifestOptions) (*GraphManifest, er
 				return nil, fmt.Errorf("pipeline %d: %w", p.ID, err)
 			}
 			extended = append(extended, p.ID)
+			m.webGPUVersion = max(m.webGPUVersion, p.WebGPU.layoutVersion())
 		}
 		m.pipelines[p.ID] = p
 	}
@@ -510,11 +512,11 @@ func (cg *CompiledGraph) BuildManifest(opts ManifestOptions) (*GraphManifest, er
 	// the same sorted pipeline order as the original KGFG records.
 	if len(extended) != 0 {
 		b = append(b, "KWGP"...)
-		put(1)
+		put(m.webGPUVersion)
 		count(len(extended))
 		for _, id := range extended {
 			put(id)
-			m.pipelines[id].WebGPU.seal(put, str)
+			m.pipelines[id].WebGPU.seal(m.webGPUVersion, put, str)
 		}
 	}
 	m.canonical = b
