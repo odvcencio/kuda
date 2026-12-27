@@ -69,6 +69,7 @@ type buffer struct {
 	stride   uint32
 	record   *ir.StructDef
 	writable bool
+	word     bool
 }
 
 func layout(mod *ir.Module, t ir.Type) (buffer, error) {
@@ -103,6 +104,7 @@ type kernel struct {
 	values         map[int]string
 	body           strings.Builder
 	floats, labels int
+	wordRegs       int
 	row            *reduction
 }
 
@@ -153,6 +155,7 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 		return k.emitReduction(mod, out, loop, end)
 	}
 	plan := &elementMap{}
+	k.grouped = plan
 	if err := plan.prepare(k, mod, "base"); err != nil {
 		return err
 	}
@@ -168,7 +171,6 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 	if err := k.stmts(loop.Body); err != nil {
 		return err
 	}
-	k.grouped = plan
 	plan.writeKernel(k, out, 0)
 	return nil
 }
@@ -181,6 +183,9 @@ func (b *elementMap) writeKernel(k *kernel, out *strings.Builder, groups int) {
 	fmt.Fprintf(out, "    .reg .b64 %%base<%d>;\n", len(k.fn.Params))
 	if k.floats > 0 {
 		fmt.Fprintf(out, "    .reg .f32 %%f<%d>;\n", k.floats)
+	}
+	if k.wordRegs > 0 {
+		fmt.Fprintf(out, "    .reg .b32 %%word<%d>;\n", k.wordRegs)
 	}
 	// Keep the index wide until the bounds check. Ignore extra rows and
 	// planes of a multidimensional launch to preserve single ownership.

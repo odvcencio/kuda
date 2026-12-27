@@ -319,14 +319,22 @@ and reduction loops. Each thread owns one index. It can read or
 write that index on any slice, use local `f32` variables, compare them in
 `if` statements, and evaluate `+`, `-`, `*`, `/`, `math.sqrt` and `math.abs`.
 Floating-point operations use separate round-to-nearest instructions.
+
+Use `u32` for raw words, counters and packed weights. Elementwise kernels
+can copy and fill `u32` slices, use private `u32` locals and combine words
+with `&`, `|` and `^`. For example, `dst[i] = src[i] & mask` keeps only the
+bits selected by a `u32` scalar. These operations preserve the requested
+bits through integer loads and stores. Integer arithmetic, shifts and
+conversions between `u32` and `f32` are outside this elementwise subset.
+
 The compiler rejects other indices, calls, unsupported attributes and
 nonlocal control flow. PTX builds cannot use `--attest`, `--profile` or `--emit-abi`.
 
 The caller must satisfy the launch contract for every elementwise entry.
 
 1. Pass each parameter in declaration order. A slice is one 64-bit device
-   address. A scalar is one `f32`. Append the common `u32` slice length once.
-2. Give every slice the same number of elements. Each element is an `f32`
+   address. A scalar is an `f32` or `u32`. Append the common `u32` length once.
+2. Give every slice the same number of elements. Each element is `f32`, `u32`
    or a flat `@repr(c)` record of `f32` fields in declaration order. A record
    counts as one element. Use the receipt to check field offsets.
 3. Provide four-byte-aligned, live device buffers. A writable slice must
@@ -348,8 +356,8 @@ reserves the `_grouped` name for each kernel in the module.
 2. Pass exactly `N` descriptors as one eight-byte-aligned argument by
    value. The array may use up to 4096 bytes. Zero unused descriptors.
 3. Use `grid.x = ceil(maxLength / 256)`, `grid.y = numberOfJobs` and
-   `grid.z = 1` with blocks of 256 threads along x. Skip a batch with
-   no work. A job with zero length performs no memory accesses to slices.
+   `grid.z = 1` with blocks of 256 threads along x. Launch at most `N` jobs.
+   Skip a batch with no work. A job with zero length performs no memory accesses to slices.
 4. Keep writable buffers disjoint across jobs and arguments. Jobs can
    share read-only inputs. Keep all device storage live through completion.
 
