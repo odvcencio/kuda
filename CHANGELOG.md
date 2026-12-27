@@ -5,6 +5,41 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-26
+
+Clean-break Swift/Go surface syntax, zero-alloc M:N work-stealing cooperative fibers as the default concurrency runtime, multi-core/fiber `par for` and automatic `guard ... else` proof-guided check elision, true multi-file Stage-2 == Stage-3 self-hosted fixed point (`kudac2 == kudac3`), 3-way Zero-Go Diverse Double-Compiling (`ftlc == gcc == clang`), fast cached scripting (`kuda run` / `kuda eval` / `kuda new --script`), compiler-derived Kubernetes manifests (`kuda k8s emit`), and the reusable `dsl/vmbridge/` migration kit.
+
+### Breaking Changes
+
+- **Clean-Break Swift/Go Surface Syntax** (`grammar/kuda.bin`: `24,522 B`, `1,073` states, `286` symbols, `glr_conflicts=0`):
+  - `func` replaces `fn` across all declarations and externs.
+  - Unified `.` replaces `::` across packages, imports (`import std.crypto.{sha256, crc32}`), qualified calls, enum variants (`Status.Ready`), and struct literals (`pkg.Type.{ ... }`).
+  - `let` (immutable) and `var` (mutable) replace `let mut`, with automatic zero-initialization on omitted `= expr` (non-nullable `[N]T = null` is now rejected with `KD2004`).
+  - Go-style Automatic Semicolon Insertion (`frontend/asi.go`, pure-Kuda `asi_normalize` in `kudac/gtsv3.kd`) preserves 1-to-1 diagnostic line numbers with clean newline-terminated statements.
+  - Unused imports are rejected with **`KD2050`** (diagnostic catalog now **`100/100`**).
+
+### Added
+
+- **Expressive Ergonomics & Proof-Guided Check Elision (`frontend/`, `verify/`, `emit/`)**:
+  - `@soa struct` flat parallel column lowering (`frontend/soa.go`), `guard cond else { <diverge> }` with automatic path-sensitive bounds and div-zero check elision (C23 `832 B -> 768 B`, `-64 B`; WASM32 `184 B -> 160 B`, `-24 B`; explicit traps `2 -> 0`).
+  - Real element and indexed loops (`for b in iter`, `for i, b in iter`), inferred range loops (`for i in 0..count`), `par for` (chunked `pthread`/fiber worker pools in C23, `sync.WaitGroup` goroutines in `emit/gopkg`, deterministic execution in `verify/miri.go`).
+  - Coalescing `??`, contextual `.Variant` enum shorthand, compile-time zero-alloc `"{expr}"` interpolation in `println`/`eprintln`, `func main() !` fallible-void shorthand, and zero-alloc `str`/`[]u8` dot methods (`bytes`, `as_str`, `trim`, `contains`, `starts_with`, `ends_with`).
+- **Zero-Alloc M:N Work-Stealing Fibers as Default Runtime (`emit/c23/`, `cmd/kuda/`)**:
+  - `--runtime=fibers` is now the default concurrency runtime (`--runtime=pthread` explicit opt-in) with an adaptive ladder: zero runtime on single-threaded binaries (`hello_cell.kd` unchanged at `1,280 B`), lock-free single-worker zero-pthread fast path (`10,880 B`, `379 µs`), and multi-worker Chase-Lev work-stealing M:N scheduler (`10,000` fibers across `4/4` OS workers in `41,216 B` / `33.4 ms`, `allocates:null=72/72`, `overflows=0`, `EDEADLK` fail-closed).
+- **Stage-2 Multi-File Self-Hosted Fixed Point & 3-Way Zero-Go DDC (`kudac/`, `bootstrap/ddc/`, `scripts/bootstrap_zero_go.sh`)**:
+  - Added `kudac --unit` separate translation-unit compilation producing `kudac2 == kudac3` (`174,912 B`, `129/129` zero-alloc, `8/8` bit-exact SHA-256 across `kudac_common.h` + `unit_0..6.c`, plus identical `pkg.kd` `PKG_OK`).
+  - Added pure-Kuda `kudac/lint.kd`, `kudac/fmt.kd`, and `kudac/verify.kd` (`std.pqc` `checked_ct=10 violations=0`).
+  - Added `scripts/bootstrap_zero_go.sh` and `bootstrap/ddc/` proving **9/9 bit-exact SHA-256 Diverse Double-Compiling** with Go blocked on `PATH` across **`ftlc 0.4.23` (`562 ms`, `174,912 B`), `gcc 13.3.0` (`9.63 s`, `271,080 B`), and `clang 18.1.3` (`5.99 s`, `239,024 B`)**.
+- **Fast Cached Scripting, Compiler-Derived K8s & VM Migration Kit (`cmd/kuda/`, `k8s/`, `mcp/`, `dsl/vmbridge/`, `emit/gopkg/`)**:
+  - Added `#!/usr/bin/env -S kuda run` (`examples/wc_script.kd`), `kuda run -`, `0700` content-addressed native ELF script cache (`cold 15 ms -> warm 3.7 ms`, `1,664 B`), streaming stdio, strictly capability-validated `kuda eval` / `-e`, and `kuda new --script`.
+  - Added `k8s/` + `kuda k8s emit` + MCP tool #22 `kuda_k8s_emit` deriving least-privilege `ServiceAccount`, `Deployment`/`CellPool`, `NetworkPolicy`, and `Service` YAML from `.kdreceipt.json`, `uses`, `@budget`, and `kuda.lock` (strict RFC 1123 validation, `KD4306` fail-closed on `/unsafe/*`).
+  - Added `dsl/vmbridge/` reusable bytecode VM migration kit (`1.14 ns/op` Plan 9 `.s` vs `698 ns/op` Go VM interpreter, `0 allocs/op`) and per-function ABI Gate-4 `mir-purego` demotion in `emit/gopkg/`.
+
+### Changed
+
+- Bumped `kudaVersion` to `"0.8.0"` and `pkg.CompilerVersion` to `"kuda-0.8.0"`.
+- Migrated all `14/14` `stdlib/*.kd`, `14/14` `examples/*.kd`, `7/7` `examples/**/*.kdm`, `14/14` `kudac/*.kd`, `selfhost/compiler.kd`, `check/`, `lsp/`, `mcp/`, `kdm/`, `legacy/`, and repository tests to clean-break Swift/Go Kuda (`41/41` tested packages pass `-race`).
+
 ## [0.7.0] - 2026-12-26
 
 Stage-1 pure-Kuda compiler CLI (`kudac/`), post-quantum/crypto/math3d stdlib (`14/14`), crypto-agile hybrid signatures, `@law`/`@equiv_to` proof-carrying math verification, consumer-GPU local AI budgets + `22 B` TQ wire header, 60-frame bit-exact 3D rollback showcase, default-on safe Typed MIR optimization with live `CheckElided` bounds/div-zero elision, and comprehensive compiler/verifier/backend soundness hardening.

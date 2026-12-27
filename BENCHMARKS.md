@@ -195,7 +195,19 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 
 ---
 
-## 12. Reproduction
+## 12. `v0.8.0` — Swift/Go Clean-Break, Default M:N Work-Stealing Fibers, Stage-2 Fixed Point & 3-Way Zero-Go DDC
+
+| Area | Artifact / Command | Verified Result |
+| :--- | :--- | :--- |
+| Clean-Break Swift/Go Grammar & ASI | `grammar/kuda.bin`, `frontend/{asi,dotscope,soa}.go` | **`24,522 B` (`-672 B`), `1,073` states, `286` symbols, `glr_conflicts=0`**; `swiftgo_demo` `3,200 B` `zero_alloc=true`; `examples/wc_script.kd` matches `wc -lc README.md` (`120` lines, `17,275 B`); **`100/100`** `KDxxxx` catalog (`KD2050`); **`137`** arch-lint files clean |
+| Default M:N Work-Stealing Fibers | `emit/c23/{fiber_sched,concurrency,parfor}.go` | Default `--runtime=fibers` (`--runtime=pthread` opt-in): `hello_cell.kd` exact **`1,280 B`**; single-worker zero-pthread **`10,880 B` (`379 µs`)**; `256` fibers `N=4` **`36,608 B` (`workers=4/4`, `steals=255`, `66/66 allocates:null`)**; **`10,000` fibers `N=4` `41,216 B` (`33.4 ms`, `steals=10,889`, `72/72 allocates:null`, `overflows=0`)** |
+| Real `par for` & `guard` Elision | `emit/{c23,gopkg}/`, `verify/` | `10,000`-elem `par for`: fibers `36,288 B` (`62/62 allocates:null`), pthread `26,112 B` (`44/44 allocates:null`); `guard ... else` automatic elision: C23 **`832 B -> 768 B` (`-64 B`)**, WASM32 **`184 B -> 160 B` (`-24 B`)**, explicit traps **`2 -> 0`** |
+| Stage-2 Fixed Point & 3-Way Zero-Go DDC | `kudac/`, `bootstrap/ddc/`, `scripts/bootstrap_zero_go.sh` | `kudac --unit`: **`kudac2 == kudac3 == 174,912 B` (`129/129` zero-alloc, `8/8` SHA-256)**; `kudac/{lint,fmt,verify}.kd` (`std.pqc checked_ct=10 violations=0`); **9/9 SHA-256 DDC (`go` blocked)**: `ftlc 0.4.23` **`562 ms` (`174,912 B`)** == `gcc 13.3.0` `9.63 s` (`271,080 B`) == `clang 18.1.3` `5.99 s` (`239,024 B`); `pkg_by_s3.c` `PKG_OK` |
+| Cached Scripting, K8s & VM Bridge | `cmd/kuda/`, `k8s/`, `mcp/`, `dsl/vmbridge/` | Script cache (`0700`): **`cold 15 ms -> warm 3.7 ms` (`1,664 B`)**; `kuda k8s emit` + MCP tool #22 (`22` tools / `16` resources); `dsl/vmbridge`: **`1.14 ns/op` Plan 9 `.s`** vs `698 ns/op` Go VM (`0 allocs/op`); **`41/41`** tested packages `-race` PASS |
+
+---
+
+## 13. Reproduction
 
 ```bash
 make build

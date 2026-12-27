@@ -9,7 +9,8 @@ High-level milestone plan from `v0.5.0` through `v0.10.0+` toward `v1.0.0`. For 
 | `v0.5.0` | Zero-GC core, multi-platform backends, verified `.kdm`, `scene3d`, Eos & TurboQuant, single-file self-hosting | Shipped |
 | `v0.6.0` | Systems, safety, and verification (`traits`, `linear`, `T ! E`, `audit`, `.kdmod`, `miri`, `--sim`, `freestanding`, `netplay`, `media`, `collections`) | Shipped |
 | `v0.7.0` | Stage-1 pure-Kuda `kudac` CLI (5-way parity), PQC/crypto/math3d stdlib (`14/14`), default-on safe MIR opt, soundness hardening | Shipped |
-| `v0.8.0`–`v0.9.0` | Native pure-Kuda CLI, verifier, package manager, and servers | Planned |
+| `v0.8.0` | Swift/Go clean-break syntax, default M:N work-stealing fibers, `par for` + `guard` elision, Stage-2 fixed point, 3-way Zero-Go DDC, cached scripting, `k8s emit`, `vmbridge` | Shipped |
+| `v0.9.0` | Expanded native pure-Kuda CLI, verifier, package manager, and servers | Planned |
 | `v0.10.0+` | Zero-Go bootstrap from an auditable `stage0.c` seed & Diverse Double-Compiling | Planned |
 | `v1.0.0` | Stability guarantee — **held** until external users, battle-tested production workloads, and explicit maintainer sign-off | Gated |
 
@@ -33,7 +34,14 @@ High-level milestone plan from `v0.5.0` through `v0.10.0+` toward `v1.0.0`. For 
 - **Cryptography, Proofs & Local AI**: Added `std::crypto`, `std::math3d`, and `std::pqc` (`14/14` stdlib; `10/10` `@constant_time` core crypto funcs pass `KD4401`), crypto-agile `ed25519+wots-sha256` hybrid signatures (`pkg/hybrid_sig.go`), `@law` Lean 4 trait obligations + `@equiv_to` proof-carrying kernel verifier (`frontend/laws.go`), `PlacementStrictDevice` + `8/16/24 GiB` consumer-GPU KV budgets (`dsl/eos/`), `22 B` `TQ\x00\x01` wire header (`std/turboquant/wire_tq.go`), and 60-frame bit-exact Q16.16 3D rollback (`examples/studio_3d_netplay.kd`).
 - **Default-On Safe MIR Opt, Live `CheckElided` & Full-Stack Soundness**: Enabled safe `ir.OptimizeModule` + pre-/post-opt `KD4401` gating by default in `kuda build`/`run` (`--no-mir-opt` opt-out), fail-closed `--proof-opt` & `--diff-opt`, live `CheckElided` bounds/div-zero elision in C23 and WASM32, arena underflow/swap/mul-UB/error-tag fixes, frontend deref/escape/guard/linear/budget fixes, interprocedural constant-time & fail-closed MIRI/receipt checks, single-pass lockfile + proof-aware CAS keys, tightened `KD7001`–`KD7004` guards (`130` files clean), and `emit/gopkg` Plan 9 AVX2 fixes (31 kernels on real 2,315-LOC projects).
 
-## `v0.8.0`–`v0.9.0` — Native Kuda Toolchain
+## `v0.8.0` — Shipped Swift/Go Syntax, Default M:N Fibers, Stage-2 Fixed Point & 3-Way Zero-Go DDC
+
+- **Clean-Break Swift/Go Language**: `func`, unified `.` paths/calls, `let`/`var` auto-zero-initialization, Go-style ASI (1-to-1 diagnostic lines), `@soa struct` columns, `guard ... else` automatic proof-guided check elision (`-64 B` C23 / `-24 B` WASM32), `for b in` / `for i, b in` / inferred `for i in 0..n` / `par for`, `??`, `.Variant`, `"{expr}"` interpolation, `str`/`[]u8` dot methods, `func main() !`, and `KD2050` unused imports (`100/100` catalog, `grammar/kuda.bin` `24,522 B` `glr_conflicts=0`).
+- **Default Zero-Alloc M:N Work-Stealing Fibers**: `--runtime=fibers` default (`--runtime=pthread` opt-in) with Chase-Lev work stealing (`10,000` fibers across `4/4` OS workers in `41,216 B` / `allocates:null=72/72`), single-worker zero-pthread fast path (`10,880 B`), and chunked multi-core/fiber `par for` across C23, GoPkg, and MIRI.
+- **Stage-2 Fixed Point & 3-Way Zero-Go DDC**: `kudac --unit` compiles all 7 core modules (`6,811` LOC) to `kudac2 == kudac3` (`174,912 B`, `129/129` zero-alloc, `8/8` SHA-256), pure-Kuda `kudac/{lint,fmt,verify}.kd`, and `bootstrap/ddc/` + `scripts/bootstrap_zero_go.sh` proving **9/9 bit-exact SHA-256** across `ftlc 0.4.23` (`562 ms`), `gcc 13.3.0` (`9.63 s`), and `clang 18.1.3` (`5.99 s`) with Go blocked on `PATH`.
+- **Scripting, K8s & VM Migration Kit**: `#!/usr/bin/env -S kuda run` (`0700` ELF cache `cold 15 ms -> warm 3.7 ms`), capability-validated `kuda eval`/`-e`, `kuda new --script`, `kuda k8s emit` (CLI + MCP tool #22), and `dsl/vmbridge/` (`1.14 ns/op` Plan 9 `.s`).
+
+## `v0.9.0` — Native Kuda Toolchain
 
 - Port the remaining host tooling incrementally to compiled pure-Kuda binaries: `fmt`, `lint`, `check`, `test`, `pkg`/`lock`/`audit`, `verify`, `doc`, `acid`, `lsp`, `mcp`, `dev`/`serve`, and supply-chain attestation.
 - Validate every ported command against the Go oracle on diagnostics, receipts, binary audits, latency, and peak RSS across Linux, macOS, and Windows.

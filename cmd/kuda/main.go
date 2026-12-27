@@ -6,7 +6,7 @@ import (
 	"os"
 )
 
-const kudaVersion = "0.7.0"
+const kudaVersion = "0.8.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
