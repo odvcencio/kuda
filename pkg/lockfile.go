@@ -16,10 +16,11 @@ import (
 const DefaultLockFile = "kuda.lock"
 
 // LockfileVersion identifies the serialized kuda.lock schema version.
-const LockfileVersion = 1
+// Version 2 extends Version 1 with per-package capability and contract envelopes.
+const LockfileVersion = 2
 
-// Lockfile captures exact cryptographic hashes for a resolved Kuda project,
-// its local dependencies, and every imported embedded stdlib module.
+// Lockfile captures exact cryptographic hashes and capability/contract envelopes
+// for a resolved Kuda project, its local dependencies, and every imported embedded stdlib module.
 type Lockfile struct {
 	Version         int
 	CompilerVersion string
@@ -27,7 +28,7 @@ type Lockfile struct {
 	Packages        []LockedPackage
 }
 
-// LockedPackage records the deterministic digest snapshot of one package.
+// LockedPackage records the deterministic digest and capability/contract envelope of one package.
 type LockedPackage struct {
 	Name           string
 	Version        string
@@ -35,6 +36,16 @@ type LockedPackage struct {
 	ManifestSHA256 string
 	Sources        map[string]string
 	Deps           []string
+
+	// Capability and contract envelope (v2).
+	Uses           []string
+	UnsafeRows     []string
+	MaxArenaBytes  int64
+	MaxThreads     int
+	MaxDiskWrite   int64
+	MaxStackBytes  int64
+	HasNoPanic     bool
+	ShareableTypes []string
 }
 
 // GenerateLockfile computes a deterministic Lockfile snapshot from proj.
@@ -52,6 +63,8 @@ func GenerateLockfile(proj *Project) (*Lockfile, error) {
 	sort.Slice(sortedPkgs, func(i, j int) bool {
 		return sortedPkgs[i].Name < sortedPkgs[j].Name
 	})
+
+	envelopes := extractProjectEnvelopes(proj)
 
 	for _, lp := range sortedPkgs {
 		sources := make(map[string]string, len(lp.Sources))
@@ -82,6 +95,7 @@ func GenerateLockfile(proj *Project) (*Lockfile, error) {
 			fmt.Fprintf(stdHash, "%s:%s\n", lp.Name, lp.Hash)
 		}
 
+		env := envelopes[lp.Name]
 		pkgs = append(pkgs, LockedPackage{
 			Name:           lp.Name,
 			Version:        ver,
@@ -89,6 +103,14 @@ func GenerateLockfile(proj *Project) (*Lockfile, error) {
 			ManifestSHA256: manifestSHA,
 			Sources:        sources,
 			Deps:           deps,
+			Uses:           env.Uses,
+			UnsafeRows:     env.UnsafeRows,
+			MaxArenaBytes:  env.MaxArenaBytes,
+			MaxThreads:     env.MaxThreads,
+			MaxDiskWrite:   env.MaxDiskWrite,
+			MaxStackBytes:  env.MaxStackBytes,
+			HasNoPanic:     env.HasNoPanic,
+			ShareableTypes: env.ShareableTypes,
 		})
 	}
 
@@ -159,17 +181,31 @@ func (l *Lockfile) Format() []byte {
 		fmt.Fprintf(&b, "path = %q\n", p.Path)
 		fmt.Fprintf(&b, "manifest_sha256 = %q\n", p.ManifestSHA256)
 		if len(p.Deps) > 0 {
-			deps := make([]string, len(p.Deps))
-			copy(deps, p.Deps)
-			sort.Strings(deps)
-			b.WriteString("deps = [")
-			for i, d := range deps {
-				if i > 0 {
-					b.WriteString(", ")
-				}
-				fmt.Fprintf(&b, "%q", d)
-			}
-			b.WriteString("]\n")
+			writeTOMLStringSlice(&b, "deps", p.Deps)
+		}
+		if len(p.Uses) > 0 {
+			writeTOMLStringSlice(&b, "uses", p.Uses)
+		}
+		if len(p.UnsafeRows) > 0 {
+			writeTOMLStringSlice(&b, "unsafe_rows", p.UnsafeRows)
+		}
+		if p.MaxArenaBytes > 0 {
+			fmt.Fprintf(&b, "max_arena_bytes = %d\n", p.MaxArenaBytes)
+		}
+		if p.MaxThreads > 0 {
+			fmt.Fprintf(&b, "max_threads = %d\n", p.MaxThreads)
+		}
+		if p.MaxDiskWrite > 0 {
+			fmt.Fprintf(&b, "max_disk_write = %d\n", p.MaxDiskWrite)
+		}
+		if p.MaxStackBytes > 0 {
+			fmt.Fprintf(&b, "max_stack_bytes = %d\n", p.MaxStackBytes)
+		}
+		if p.HasNoPanic {
+			b.WriteString("has_no_panic = true\n")
+		}
+		if len(p.ShareableTypes) > 0 {
+			writeTOMLStringSlice(&b, "shareable_types", p.ShareableTypes)
 		}
 		if len(p.Sources) > 0 {
 			b.WriteString("[package.sources]\n")
@@ -292,6 +328,54 @@ func ParseLockfile(data []byte) (*Lockfile, error) {
 					return nil, fmt.Errorf("line %d: package.deps: %w", i+1, err)
 				}
 				p.Deps = arr
+			case "uses":
+				arr, err := parseTOMLStringArray(val)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: package.uses: %w", i+1, err)
+				}
+				p.Uses = arr
+			case "unsafe_rows":
+				arr, err := parseTOMLStringArray(val)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: package.unsafe_rows: %w", i+1, err)
+				}
+				p.UnsafeRows = arr
+			case "max_arena_bytes":
+				n, err := strconv.ParseInt(val, 10, 64)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: package.max_arena_bytes: %w", i+1, err)
+				}
+				p.MaxArenaBytes = n
+			case "max_threads":
+				n, err := strconv.Atoi(val)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: package.max_threads: %w", i+1, err)
+				}
+				p.MaxThreads = n
+			case "max_disk_write":
+				n, err := strconv.ParseInt(val, 10, 64)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: package.max_disk_write: %w", i+1, err)
+				}
+				p.MaxDiskWrite = n
+			case "max_stack_bytes":
+				n, err := strconv.ParseInt(val, 10, 64)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: package.max_stack_bytes: %w", i+1, err)
+				}
+				p.MaxStackBytes = n
+			case "has_no_panic":
+				bv, err := strconv.ParseBool(val)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: package.has_no_panic: %w", i+1, err)
+				}
+				p.HasNoPanic = bv
+			case "shareable_types":
+				arr, err := parseTOMLStringArray(val)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: package.shareable_types: %w", i+1, err)
+				}
+				p.ShareableTypes = arr
 			default:
 				return nil, fmt.Errorf("line %d: unknown package key %q", i+1, rawKey)
 			}
@@ -308,8 +392,8 @@ func ParseLockfile(data []byte) (*Lockfile, error) {
 		}
 	}
 
-	if lock.Version != LockfileVersion {
-		return nil, fmt.Errorf("unsupported lockfile version %d (expected %d)", lock.Version, LockfileVersion)
+	if lock.Version != 1 && lock.Version != LockfileVersion {
+		return nil, fmt.Errorf("unsupported lockfile version %d (expected 1 or %d)", lock.Version, LockfileVersion)
 	}
 	for i := range lock.Packages {
 		if lock.Packages[i].Name == "" {
@@ -351,22 +435,40 @@ func ReadLockfile(path string) (*Lockfile, error) {
 	return lock, nil
 }
 
-// VerifyLockfile fails closed if any manifest, source file, dependency edge,
-// compiler version, or imported stdlib module differs from lock.
+// VerifyLockfile fails closed if any capability/contract envelope widens (KD4305/KD4306)
+// or if any manifest, source file, dependency edge, compiler version, or imported stdlib
+// module differs from lock (KD5010).
 func VerifyLockfile(proj *Project, lock *Lockfile) error {
+	return verifyLockfileWithOptions(proj, lock, nil)
+}
+
+func verifyLockfileWithOptions(proj *Project, lock *Lockfile, allowCapDiff map[string]bool) error {
 	if proj == nil {
 		return errors.New("KD5010: cannot verify lockfile for nil project")
 	}
 	if lock == nil {
 		return errors.New("KD5010: nil lockfile")
 	}
+
+	// Run the capability-diff supply-chain firewall first for v2 lockfiles so
+	// authority escalations always surface as KD4305/KD4306 rather than opaque hash drift.
+	if lock.Version >= 2 {
+		report, err := auditCapabilitiesWithAllow(proj, lock, allowCapDiff)
+		if err != nil {
+			return err
+		}
+		if !report.Passed {
+			return formatCapAuditError(report)
+		}
+	}
+
 	actual, err := GenerateLockfile(proj)
 	if err != nil {
 		return err
 	}
 
 	var diffs []string
-	if lock.Version != actual.Version {
+	if lock.Version != 1 && lock.Version != actual.Version {
 		diffs = append(diffs, fmt.Sprintf("version: lock=%d actual=%d", lock.Version, actual.Version))
 	}
 	if lock.CompilerVersion != actual.CompilerVersion {
@@ -450,6 +552,18 @@ func VerifyLockfile(proj *Project, lock *Lockfile) error {
 		return fmt.Errorf("KD5010: lockfile verification failed:\n  - %s", strings.Join(diffs, "\n  - "))
 	}
 	return nil
+}
+
+func writeTOMLStringSlice(b *strings.Builder, key string, items []string) {
+	cp := sortedCopy(items)
+	fmt.Fprintf(b, "%s = [", key)
+	for i, s := range cp {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(b, "%q", s)
+	}
+	b.WriteString("]\n")
 }
 
 func sortedCopy(in []string) []string {

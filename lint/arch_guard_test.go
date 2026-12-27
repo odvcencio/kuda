@@ -1,6 +1,7 @@
 package lint
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -21,5 +22,38 @@ func TestRepoArchitectureWatchOutsPass(t *testing.T) {
 			t.Errorf("%s", f.String())
 		}
 		t.Fatalf("repository violated Watch-Out invariant(s): errors=%d warnings=%d", rep.Errors, rep.Warnings)
+	}
+}
+
+func TestAuditDetectsPhase15MemfsAndStrayHookScripts(t *testing.T) {
+	tmp := t.TempDir()
+	abiDir := filepath.Join(tmp, "emit", "abi")
+	if err := os.MkdirAll(abiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(abiDir, "bad.go"), []byte("package abi\nvar _ = \"memfs:/x\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "build.rs"), []byte("fn main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "postinstall.sh"), []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := AuditRepoArchitecture(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Passed || !hasCode(rep, "KD7003") || !hasCode(rep, "KD4306") {
+		t.Fatalf("expected KD7003 + KD4306 findings, got %+v", rep)
+	}
+	hookCount := 0
+	for _, f := range rep.Findings {
+		if f.Code == "KD4306" {
+			hookCount++
+		}
+	}
+	if hookCount != 2 {
+		t.Fatalf("expected 2 KD4306 findings (build.rs + postinstall.sh), got %+v", rep.Findings)
 	}
 }

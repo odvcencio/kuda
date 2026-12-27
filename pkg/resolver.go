@@ -26,6 +26,9 @@ type Options struct {
 	EnforceCapabilities bool
 	// Locked requires and verifies `kuda.lock` before compiling or serving from cache.
 	Locked bool
+	// AllowCapDiff approves capability/contract envelope changes (KD4305/KD4306)
+	// for the named packages during locked verification.
+	AllowCapDiff map[string]bool
 }
 
 // LoadedPackage represents a single resolved package (root, local dep, or stdlib module).
@@ -218,9 +221,13 @@ func compileEntry(dirOrManifest string, opts ...Options) (*ir.Module, *Project, 
 		if err != nil {
 			return nil, proj, fmt.Errorf("KD5010: locked build failed: %w", err)
 		}
-		if err := VerifyLockfile(proj, lock); err != nil {
+		if err := verifyLockfileWithOptions(proj, lock, opt.AllowCapDiff); err != nil {
 			return nil, proj, err
 		}
+	}
+
+	if err := CheckDependencyCeilings(proj); err != nil {
+		return nil, proj, err
 	}
 
 	cacheDir := opt.CacheDir

@@ -27,11 +27,20 @@ type PackageMeta struct {
 	SrcDir  string `json:"src_dir,omitempty"`
 }
 
-// Dependency describes an entry under `[dependencies]` in `kuda.toml`.
+// Dependency (aliased as DepSpec) describes an entry under `[dependencies]` in `kuda.toml`,
+// including optional default-deny capability and budget ceilings.
 type Dependency struct {
-	Path    string `json:"path,omitempty"`
-	Version string `json:"version,omitempty"`
+	Path     string   `json:"path,omitempty"`
+	Version  string   `json:"version,omitempty"`
+	Caps     []string `json:"caps,omitempty"`
+	HasCaps  bool     `json:"has_caps,omitempty"`
+	Pure     bool     `json:"pure,omitempty"`
+	Unsafe   bool     `json:"unsafe,omitempty"`
+	MaxArena string   `json:"max_arena,omitempty"`
 }
+
+// DepSpec is an alias for Dependency exposing per-dependency policy ceilings.
+type DepSpec = Dependency
 
 // WorkspaceMeta describes the optional `[workspace]` table of `kuda.toml`.
 type WorkspaceMeta struct {
@@ -233,10 +242,32 @@ func (m *Manifest) Format() []byte {
 		sort.Strings(keys)
 		for _, k := range keys {
 			d := m.Dependencies[k]
-			if d.Version != "" && d.Path != "" {
-				fmt.Fprintf(&b, "%s = { path = %q, version = %q }\n", k, d.Path, d.Version)
-			} else if d.Path != "" {
-				fmt.Fprintf(&b, "%s = { path = %q }\n", k, d.Path)
+			hasPolicy := d.HasCaps || d.Pure || d.Unsafe || d.MaxArena != ""
+			if d.Path != "" || hasPolicy {
+				var fields []string
+				if d.Path != "" {
+					fields = append(fields, fmt.Sprintf("path = %q", d.Path))
+				}
+				if d.Version != "" {
+					fields = append(fields, fmt.Sprintf("version = %q", d.Version))
+				}
+				if d.HasCaps {
+					var capItems []string
+					for _, c := range sortedCopy(d.Caps) {
+						capItems = append(capItems, fmt.Sprintf("%q", c))
+					}
+					fields = append(fields, fmt.Sprintf("caps = [%s]", strings.Join(capItems, ", ")))
+				}
+				if d.Pure {
+					fields = append(fields, "pure = true")
+				}
+				if d.Unsafe {
+					fields = append(fields, "unsafe = true")
+				}
+				if d.MaxArena != "" {
+					fields = append(fields, fmt.Sprintf("max_arena = %q", d.MaxArena))
+				}
+				fmt.Fprintf(&b, "%s = { %s }\n", k, strings.Join(fields, ", "))
 			} else {
 				fmt.Fprintf(&b, "%s = %q\n", k, d.Version)
 			}
@@ -399,15 +430,45 @@ func parseTOMLDep(val string) (Dependency, error) {
 				return dep, fmt.Errorf("invalid inline dependency entry %q", part)
 			}
 			k := strings.TrimSpace(part[:eq])
-			s, err := parseTOMLString(part[eq+1:])
-			if err != nil {
-				return dep, err
-			}
+			rawVal := part[eq+1:]
 			switch k {
 			case "path":
+				s, err := parseTOMLString(rawVal)
+				if err != nil {
+					return dep, err
+				}
 				dep.Path = s
 			case "version":
+				s, err := parseTOMLString(rawVal)
+				if err != nil {
+					return dep, err
+				}
 				dep.Version = s
+			case "caps":
+				arr, err := parseTOMLStringArray(rawVal)
+				if err != nil {
+					return dep, err
+				}
+				dep.Caps = arr
+				dep.HasCaps = true
+			case "pure":
+				bv, err := strconv.ParseBool(strings.TrimSpace(rawVal))
+				if err != nil {
+					return dep, fmt.Errorf("invalid pure flag %q: %w", rawVal, err)
+				}
+				dep.Pure = bv
+			case "unsafe":
+				bv, err := strconv.ParseBool(strings.TrimSpace(rawVal))
+				if err != nil {
+					return dep, fmt.Errorf("invalid unsafe flag %q: %w", rawVal, err)
+				}
+				dep.Unsafe = bv
+			case "max_arena":
+				s, err := parseTOMLString(rawVal)
+				if err != nil {
+					return dep, err
+				}
+				dep.MaxArena = s
 			}
 		}
 		return dep, nil
@@ -428,6 +489,7 @@ func splitTOMLComma(s string) []string {
 	var cur strings.Builder
 	inQuote := byte(0)
 	escaped := false
+	bracketDepth := 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if escaped {
@@ -444,13 +506,26 @@ func splitTOMLComma(s string) []string {
 			cur.WriteByte(c)
 			continue
 		}
-		if c == '"' || c == '\'' {
+		switch c {
+		case '"', '\'':
 			inQuote = c
 			cur.WriteByte(c)
-		} else if c == ',' {
-			parts = append(parts, cur.String())
-			cur.Reset()
-		} else {
+		case '[':
+			bracketDepth++
+			cur.WriteByte(c)
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+			cur.WriteByte(c)
+		case ',':
+			if bracketDepth == 0 {
+				parts = append(parts, cur.String())
+				cur.Reset()
+			} else {
+				cur.WriteByte(c)
+			}
+		default:
 			cur.WriteByte(c)
 		}
 	}

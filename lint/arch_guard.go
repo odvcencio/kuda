@@ -546,13 +546,120 @@ func AuditRepoArchitecture(repoRoot string) (*Report, error) {
 	}
 	rep.merge(gpuRep, true)
 
+	// 4. Supply-chain invariant: flag any stray build.rs or postinstall.sh hook scripts.
+	hookRep, err := auditNoBuildHookScripts(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	rep.merge(hookRep, true)
+
+	return rep, nil
+}
+
+func auditNoBuildHookScripts(repoRoot string) (*Report, error) {
+	rep := newReport()
+	err := filepath.WalkDir(repoRoot, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", ".kuda", "node_modules", "vendor":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		switch strings.ToLower(d.Name()) {
+		case "build.rs", "postinstall.sh":
+			rep.FilesChecked++
+			rep.add(Finding{
+				Code:     "KD4306",
+				Rule:     "no-build-hook-scripts",
+				Severity: SeverityError,
+				File:     p,
+				Message:  fmt.Sprintf("disallowed build/install hook script %q found in repository", d.Name()),
+				Hint:     "Remove arbitrary host build/install scripts; express code generation via pure comptime/@derive or Go generators.",
+			}, true)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
 	return rep, nil
 }
 
 func auditGoAndSelfhostNoMemfs(repoRoot string) (*Report, error) {
 	rep := newReport()
-	pureGoDirs := []string{"ir", "frontend", "std/sci", "std/turboquant"}
+	pureGoDirs := []string{"ir", "frontend", "emit/abi", "std/sci", "std/turboquant"}
+	pureGoFiles := []string{
+		"std/netplay/step.go",
+		"std/netplay/rollback.go",
+		"std/netplay/packet.go",
+		"std/media/bitstream.go",
+		"std/media/containers.go",
+		"std/media/audio.go",
+		"std/media/video.go",
+	}
 	fset := token.NewFileSet()
+	scanGoFile := func(relDir, fullPath, baseName string) error {
+		af, perr := parser.ParseFile(fset, fullPath, nil, 0)
+		if perr != nil {
+			return perr
+		}
+		rep.FilesChecked++
+		// Documentation prose and BadExample strings in diag_catalog.go describe
+		// KD7003 itself; keep scanning its imports and identifiers.
+		isDiagCatalog := relDir == "frontend" && baseName == "diag_catalog.go"
+		ast.Inspect(af, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.ImportSpec:
+				if x.Path != nil && strings.Contains(strings.ToLower(x.Path.Value), "memfs") {
+					pos := fset.Position(x.Pos())
+					rep.add(Finding{
+						Code:     "KD7003",
+						Rule:     "no-memfs-in-pure-algo",
+						Severity: SeverityError,
+						File:     fullPath,
+						Line:     pos.Line,
+						Col:      pos.Column,
+						Message:  fmt.Sprintf("pure package %s imports memfs (%s)", relDir, x.Path.Value),
+						Hint:     "Keep memfs strictly for testing, sandboxing, and genuine rfork boundary substitution.",
+					}, true)
+				}
+			case *ast.BasicLit:
+				if !isDiagCatalog && x.Kind == token.STRING && strings.Contains(strings.ToLower(x.Value), "memfs:") {
+					pos := fset.Position(x.Pos())
+					rep.add(Finding{
+						Code:     "KD7003",
+						Rule:     "no-memfs-in-pure-algo",
+						Severity: SeverityError,
+						File:     fullPath,
+						Line:     pos.Line,
+						Col:      pos.Column,
+						Message:  fmt.Sprintf("pure package %s references synthetic memfs URI %s", relDir, x.Value),
+						Hint:     "Keep internal compiler passes and math libraries purely in-memory without memfs.",
+					}, true)
+				}
+			case *ast.Ident:
+				if x.Name == "memfs" {
+					pos := fset.Position(x.Pos())
+					rep.add(Finding{
+						Code:     "KD7003",
+						Rule:     "no-memfs-in-pure-algo",
+						Severity: SeverityError,
+						File:     fullPath,
+						Line:     pos.Line,
+						Col:      pos.Column,
+						Message:  fmt.Sprintf("pure package %s references memfs identifier", relDir),
+						Hint:     "Keep internal compiler passes and math libraries purely in-memory without memfs.",
+					}, true)
+				}
+			}
+			return true
+		})
+		return nil
+	}
 	for _, rel := range pureGoDirs {
 		dir := filepath.Join(repoRoot, rel)
 		if _, err := os.Stat(dir); err != nil {
@@ -566,62 +673,18 @@ func auditGoAndSelfhostNoMemfs(repoRoot string) (*Report, error) {
 			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
 				continue
 			}
-			p := filepath.Join(dir, ent.Name())
-			af, perr := parser.ParseFile(fset, p, nil, 0)
-			if perr != nil {
-				return nil, perr
+			if err := scanGoFile(rel, filepath.Join(dir, ent.Name()), ent.Name()); err != nil {
+				return nil, err
 			}
-			rep.FilesChecked++
-			// Documentation prose and BadExample strings in diag_catalog.go describe
-			// KD7003 itself; keep scanning its imports and identifiers.
-			isDiagCatalog := rel == "frontend" && ent.Name() == "diag_catalog.go"
-			ast.Inspect(af, func(n ast.Node) bool {
-				switch x := n.(type) {
-				case *ast.ImportSpec:
-					if x.Path != nil && strings.Contains(strings.ToLower(x.Path.Value), "memfs") {
-						pos := fset.Position(x.Pos())
-						rep.add(Finding{
-							Code:     "KD7003",
-							Rule:     "no-memfs-in-pure-algo",
-							Severity: SeverityError,
-							File:     p,
-							Line:     pos.Line,
-							Col:      pos.Column,
-							Message:  fmt.Sprintf("pure package %s imports memfs (%s)", rel, x.Path.Value),
-							Hint:     "Keep memfs strictly for testing, sandboxing, and genuine rfork boundary substitution.",
-						}, true)
-					}
-				case *ast.BasicLit:
-					if !isDiagCatalog && x.Kind == token.STRING && strings.Contains(strings.ToLower(x.Value), "memfs:") {
-						pos := fset.Position(x.Pos())
-						rep.add(Finding{
-							Code:     "KD7003",
-							Rule:     "no-memfs-in-pure-algo",
-							Severity: SeverityError,
-							File:     p,
-							Line:     pos.Line,
-							Col:      pos.Column,
-							Message:  fmt.Sprintf("pure package %s references synthetic memfs URI %s", rel, x.Value),
-							Hint:     "Keep internal compiler passes and math libraries purely in-memory without memfs.",
-						}, true)
-					}
-				case *ast.Ident:
-					if x.Name == "memfs" {
-						pos := fset.Position(x.Pos())
-						rep.add(Finding{
-							Code:     "KD7003",
-							Rule:     "no-memfs-in-pure-algo",
-							Severity: SeverityError,
-							File:     p,
-							Line:     pos.Line,
-							Col:      pos.Column,
-							Message:  fmt.Sprintf("pure package %s references memfs identifier", rel),
-							Hint:     "Keep internal compiler passes and math libraries purely in-memory without memfs.",
-						}, true)
-					}
-				}
-				return true
-			})
+		}
+	}
+	for _, relFile := range pureGoFiles {
+		full := filepath.Join(repoRoot, relFile)
+		if _, err := os.Stat(full); err != nil {
+			continue
+		}
+		if err := scanGoFile(filepath.Dir(relFile), full, filepath.Base(relFile)); err != nil {
+			return nil, err
 		}
 	}
 
