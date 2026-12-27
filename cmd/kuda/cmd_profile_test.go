@@ -113,3 +113,27 @@ func TestCompiledTestsRefuseSkippedAssertions(t *testing.T) {
 		}
 	}
 }
+
+func TestPprofWebRequestsLoopbackPort(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	// Inspect the exact process arguments without opening a GUI in CI.
+	shim := `#!/bin/sh
+[ "$#" = 4 ] && [ "$1" = tool ] && [ "$2" = pprof ] &&
+[ "$3" = "-http=127.0.0.1:" ] && [ "$4" = "$EXPECTED_PROFILE" ]
+`
+	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(shim), 0700); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(dir, "bench.pprof")
+	if err := os.WriteFile(name, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("EXPECTED_PROFILE", name)
+	if err := cmdPprof([]string{"--web", name}); err != nil {
+		t.Fatal(err)
+	}
+}

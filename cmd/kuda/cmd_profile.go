@@ -113,7 +113,9 @@ func cmdPprof(args []string) error {
 	argv := []string{"tool", "pprof"}
 	switch {
 	case *web:
-		argv = append(argv, "-http=127.0.0.1:0")
+		// pprof picks and advertises a free port only for an empty
+		// port string. A literal zero produces an unusable browser URL.
+		argv = append(argv, "-http=127.0.0.1:")
 	case *top:
 		argv = append(argv, "-top")
 	case *list != "":
