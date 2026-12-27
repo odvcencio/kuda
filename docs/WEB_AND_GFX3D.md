@@ -58,6 +58,49 @@ but cannot extend the stream.
 
 The `/gpu/submit` capability uses the same replayer when `gpuPlayer` is omitted. Supply `gpuDevice` for synchronous initialization. Otherwise the first valid write returns `-11` while the adapter starts. Await `bridge.gpuPlayer.ready` and retry the same bytes. The standalone loader handles startup automatically.
 
+### Draw indexed meshes with KSCN v2
+
+Build the [indexed mesh fixture](../x/testdata/scene3d_mesh/main.kd) to see
+two transparent instances over depth-tested quads.
+
+```sh
+kuda web-build --scene3d x/testdata/scene3d_mesh -o dist/mesh
+kuda build --target=c23 x/testdata/scene3d_mesh -o dist/mesh-server
+./dist/mesh-server > dist/mesh/snapshot.bin
+```
+
+Use `SceneBeginMeshWire` in place of `SceneBeginWire` and pass the sealed
+packet to `SceneEncodeMeshFrameV2` in your `scene_frame` export. Supply
+4 KiB of zeroed state per scene and keep the packet and output buffers
+separate. The loader already provides these buffers. Each packet, including
+all mesh and pixel data, must fit in 1 MiB.
+
+1. Write the same camera, transforms, materials and instance sections as
+   v1. Use one identity row for a mesh with no additional transforms.
+2. On the first frame of each epoch, call `ScenePutMeshSurface` once.
+   Pass canvas width and height in pixels, texture width and height, and
+   tightly packed RGBA8 pixels shared by all meshes. The four dimensions
+   are little-endian `u32` values from 1 through 4096. Use one white pixel
+   for solid colors.
+3. In that same snapshot call `ScenePutMesh` for each object in ID order.
+   Each record starts with four little-endian `u32` values for object ID,
+   vertex count, index count and index format. Vertex data follows, with
+   eight little-endian `f32` values per vertex for position XYZ, normal XYZ
+   and UV. Supply triangle indices as `MeshIndexUint16` (0) or
+   `MeshIndexUint32` (1). The writer pads the index bytes to four-byte
+   alignment. Indices start at zero within each mesh.
+4. Call `SceneSealWire`. Omit the surface and meshes from later packets.
+   To change geometry, atlas, canvas size, row counts or strides, increment
+   the epoch and send a complete snapshot.
+
+The unlit, double-sided profile targets a single-sample `bgra8unorm` canvas.
+It samples the shared atlas at each vertex's interpolated UV and multiplies
+the result by the material and instance colors. The normal, roughness and
+metallic fields are reserved for lighting. Set material flags to
+`MeshOpaque` (0) for depth writes or `MeshAlpha` (1) for straight-alpha
+blending with depth testing and no depth writes. Opaque objects draw
+first. Assign translucent object IDs in back-to-front order.
+
 ## 1. The M31 Grand Unification & Crisp 3-Package Separation
 
 | Package / Legacy Stack | Role & Dependency Boundary | Wire / Target Lowerings |

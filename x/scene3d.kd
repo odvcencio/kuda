@@ -426,9 +426,15 @@ func SceneNextFrame(state: []u8) -> u64 {
 // Validate the complete packet before reading any payload into a GPU record.
 // IDs in each section are strictly increasing. A new epoch has all sections.
 func SceneApplyWire(mut state: []mut u8, packet: []u8) -> bool {
+    return applySceneRecords(state, packet, 1)
+}
+
+// Both profiles share the dynamic records. Only a mesh snapshot has a
+// static suffix. Record its offset in the staging bank for mesh validation.
+func applySceneRecords(mut state: []mut u8, packet: []u8, version: u32) -> bool {
     if state.len < 2048 || packet.len < @sizeof(SceneSyncHeader) || packet.len > SceneMaxPacketBytes { return false; }
     if word(packet, @offsetof(SceneSyncHeader, magic)) != 0x4e43534b { return false; }
-    if word(packet, @offsetof(SceneSyncHeader, version)) != 1 { return false; }
+    if word(packet, @offsetof(SceneSyncHeader, version)) != version { return false; }
     if word(packet, @offsetof(SceneSyncHeader, total_bytes)) != (packet.len as u32) { return false; }
     if crc32c(packet, packet.len, @offsetof(SceneSyncHeader, crc32c)) != word(packet, @offsetof(SceneSyncHeader, crc32c)) { return false; }
     let old = state.as_bytes()
@@ -446,11 +452,12 @@ func SceneApplyWire(mut state: []mut u8, packet: []u8) -> bool {
         if cam != 1 || tx != objects || mat != objects || inst != objects { return false; }
         serial = 0
     } else {
-        if objects != word(old, 20) || serial >= 0x7fff0000 { return false; }
+        if objects != word(old, 20) || serial >= 0x7fff0000 || word(old, 24) != version-1 { return false; }
     }
     for i in 0..1024 { state[1024+i] = state[i]; }
     put(state, 1024, serial+1)
     blit(state, 1032, packet[8usize..24usize])
+    put(state, 1048, version-1)
     var p: usize = @sizeof(SceneSyncHeader)
     let fixed = @sizeof(CameraSync)*(cam as usize) + @sizeof(TransformSync)*(tx as usize) + @sizeof(MaterialSync)*(mat as usize)
     if p + fixed > packet.len { return false; }
@@ -498,6 +505,10 @@ func SceneApplyWire(mut state: []mut u8, packet: []u8) -> bool {
         prev = obj
         p = p+n
     }
+    if version == 2 && setup {
+        put(state, 1028, p as u32)
+        return true
+    }
     return p == packet.len
 }
 
@@ -535,21 +546,25 @@ func sceneResources(mut b: []mut u8, objects: u32) {
     for i in 0..2 {
         let k = i as u32
         GpuResPipeline(b, pipelineBase+k, shaderHandle, 64+16*k)
-        let p = bulkSpace(b, 72)
-        if p == 0 { return; }
-        zero(b, p, p+72)
-        put(b, p+4, 1)
-        put(b, p+8, uniformHandle)
-        put(b, p+16, 240)
-        put(b, p+20, 1)
-        put(b, p+24, 1)
-        put(b, p+28, 4)
-        put(b, p+32, viewHandle)
-        put(b, p+48, 2)
-        put(b, p+52, 5)
-        put(b, p+56, samplerHandle)
-        GpuResBindGroup(b, groupBase+k, pipelineBase+k, 0, 3, p as u32)
+        sceneGroup(b, groupBase+k, pipelineBase+k)
     }
+}
+
+func sceneGroup(mut b: []mut u8, handle: u32, pipeline: u32) {
+    let p = bulkSpace(b, 72)
+    if p == 0 { return; }
+    zero(b, p, p+72)
+    put(b, p+4, 1)
+    put(b, p+8, uniformHandle)
+    put(b, p+16, 240)
+    put(b, p+20, 1)
+    put(b, p+24, 1)
+    put(b, p+28, 4)
+    put(b, p+32, viewHandle)
+    put(b, p+48, 2)
+    put(b, p+52, 5)
+    put(b, p+56, samplerHandle)
+    GpuResBindGroup(b, handle, pipeline, 0, 3, p as u32)
 }
 
 func sceneUploads(mut b: []mut u8, packet: []u8, setup: bool) {
@@ -581,17 +596,23 @@ func sceneUploads(mut b: []mut u8, packet: []u8, setup: bool) {
     }
 }
 
-func sceneDraw(mut b: []mut u8, next: []u8, objects: usize) {
+func sceneSurface(mut b: []mut u8, next: []u8) -> u32 {
     let serial = word(next, 0)-1
     // Each acquired surface needs a newer generation. Move to the next slot on wrap.
     let surface = ((1+serial%65535) << 16) | (32768+serial/65535)
     GpuResSurfaceView(b, surface)
     let p = bulkSpace(b, 32)
-    if p == 0 { return; }
+    if p == 0 { return 0; }
     zero(b, p, p+32)
     put(b, p, surface)
     put(b, p+28, 0x3f800000)
-    GpuOpBeginRenderPass(b, 1, 1, p as u32, 0, 1)
+    return p as u32
+}
+
+func sceneDraw(mut b: []mut u8, next: []u8, objects: usize) {
+    let p = sceneSurface(b, next)
+    if p == 0 { return; }
+    GpuOpBeginRenderPass(b, 1, 1, p, 0, 1)
     GpuOpSetIndexBuffer(b, indexHandle, 0, 0, 8)
     for i in 0..objects {
         let slot = 32+12*(i+1)
@@ -642,5 +663,246 @@ func SceneEncodeFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) -> u
     sceneDraw(b, next, objects as usize)
     let n = GpuOpSubmit(b)
     if n != 0 { for i in 0..1024 { state[i] = state[1024+i]; } }
+    return n
+}
+
+// KSCN v2 adds static geometry to the first packet of each epoch.
+// The dynamic sections keep their v1 layout. Material bit 0 now selects
+// straight-alpha blending. Every mesh uses an indexed triangle list.
+const MeshOpaque: u32 = 0
+const MeshAlpha: u32 = 1
+const MeshIndexUint16: u32 = 0
+const MeshIndexUint32: u32 = 1
+
+@wire(size = 16, align = 4)
+@derive(Wire)
+struct MeshSurface {
+    width: u32le,
+    height: u32le,
+    atlas_width: u32le,
+    atlas_height: u32le,
+}
+
+@wire(size = 16, align = 4)
+@derive(Wire)
+struct MeshSync {
+    object_id: u32le,
+    vertices: u32le,
+    indices: u32le,
+    index_format: u32le,
+}
+
+func SceneBeginMeshWire(mut b: []mut u8, id: u64, epoch: u32, objects: u32, cameras: u32, transforms: u32, materials: u32, instances: u32) -> usize {
+    let p = SceneBeginWire(b, id, epoch, objects, cameras, transforms, materials, instances)
+    if p != 0 { put(b, @offsetof(SceneSyncHeader, version), 2); }
+    return p
+}
+
+// Check dimensions before multiplying. Even on wasm32 the largest product
+// here fits in usize. The entire snapshot still has to fit in one MiB.
+func atlasBytes(width: u32, height: u32, w: u32, h: u32) -> usize {
+    if width == 0 || width > 4096 || height == 0 || height > 4096 { return 0; }
+    if w == 0 || w > 4096 || h == 0 || h > 4096 { return 0; }
+    return (4*w*h) as usize
+}
+
+func ScenePutMeshSurface(mut b: []mut u8, p: usize, width: u32, height: u32, w: u32, h: u32, rgba: []u8) -> usize {
+    let n = atlasBytes(width, height, w, h)
+    if p < @sizeof(SceneSyncHeader) || p > SceneMaxPacketBytes || p%4 != 0 || n == 0 || n != rgba.len { return 0; }
+    let start = p+@sizeof(MeshSurface)
+    if start+n > b.len || start+n > SceneMaxPacketBytes { return 0; }
+    put(b, p, width)
+    put(b, p+4, height)
+    put(b, p+8, w)
+    put(b, p+12, h)
+    blit(b, start, rgba)
+    return start+n
+}
+
+func validMesh(vertices: []u8, indices: []u8, format: u32) -> bool {
+    if vertices.len == 0 || vertices.len%32 != 0 || indices.len == 0 || format > 1 { return false; }
+    let stride = (2+2*format) as usize
+    if indices.len%(3*stride) != 0 || !finiteWords(vertices, 0, vertices.len) { return false; }
+    for i in 0..(indices.len/stride) {
+        let p = i*stride
+        var index = (indices[p] as u32) | ((indices[p+1] as u32) << 8)
+        if format == 1 { index = word(indices, p); }
+        if (index as usize) >= vertices.len/32 { return false; }
+    }
+    return true
+}
+
+// Vertices are little-endian f32 position.xyz, normal.xyz, uv.xy. Supply
+// unpadded index bytes. The wire includes zero padding for 4-byte writes.
+func ScenePutMesh(mut b: []mut u8, p: usize, obj: u32, vertices: []u8, format: u32, indices: []u8) -> usize {
+    if p < @sizeof(SceneSyncHeader) || p > SceneMaxPacketBytes || obj == 0 || obj > 64 { return 0; }
+    if vertices.len > SceneMaxPacketBytes || indices.len > SceneMaxPacketBytes { return 0; }
+    let start = p+@sizeof(MeshSync)
+    let end = start+vertices.len+indices.len
+    let padded = ((end+3)/4)*4
+    if p%4 != 0 || padded > b.len || padded > SceneMaxPacketBytes || !validMesh(vertices, indices, format) { return 0; }
+    put(b, p, obj)
+    put(b, p+4, (vertices.len/32) as u32)
+    put(b, p+8, (indices.len as u32)/(2+2*format))
+    put(b, p+12, format)
+    blit(b, start, vertices)
+    blit(b, start+vertices.len, indices)
+    zero(b, end, padded)
+    return padded
+}
+
+// Preserve only stream sizes and index formats across frames. Packet and
+// frame storage belong to the caller and may be overwritten after submit.
+func stageMeshes(mut meta: []mut u8, packet: []u8, start: usize, objects: usize) -> bool {
+    if start+@sizeof(MeshSurface) > packet.len { return false; }
+    let n = atlasBytes(word(packet, start), word(packet, start+4), word(packet, start+8), word(packet, start+12))
+    if n == 0 { return false; }
+    var p = start+@sizeof(MeshSurface)+n
+    for i in 0..objects {
+        if p+@sizeof(MeshSync) > packet.len { return false; }
+        if word(packet, p) != (i as u32)+1 { return false; }
+        let vertices = word(packet, p+4) as usize
+        let count = word(packet, p+8) as usize
+        let format = word(packet, p+12)
+        if vertices > packet.len/32 || count > packet.len/2 || format > 1 { return false; }
+        let first = p+@sizeof(MeshSync)
+        let indices = first+32*vertices
+        let end = indices+count*((2+2*format) as usize)
+        p = ((end+3)/4)*4
+        if p > packet.len { return false; }
+        if !validMesh(packet[first..indices], packet[indices..end], format) { return false; }
+        for j in end..p { if packet[j] != 0 { return false; } }
+        put(meta, 12*i, (32*vertices) as u32)
+        put(meta, 12*i+4, count as u32)
+        put(meta, 12*i+8, format)
+    }
+    return p == packet.len
+}
+
+// Unlit, double-sided base color. The normal is part of the 32-byte vertex
+// layout so the same mesh can also be used in a lit Scene3D pipeline.
+func SceneMeshShader() -> []u8 {
+    return b"struct U { view:mat4x4f, proj:mat4x4f, flags:u32, model:mat4x4f, color:vec4f, rough:f32, metal:f32, mode:u32 }; @group(0) @binding(0) var<uniform> u:U; @group(0) @binding(1) var tex:texture_2d<f32>; @group(0) @binding(2) var samp:sampler; struct V { @builtin(position) p:vec4f, @location(0) c:vec4f, @location(1) uv:vec2f }; struct P { @location(0) p:vec3f, @location(1) normal:vec3f, @location(2) uv:vec2f }; struct M { @location(3) a:vec4f, @location(4) b:vec4f, @location(5) c:vec4f, @location(6) d:vec4f }; fn vertex(v:P,m:M,t:vec4f)->V { var q=u.proj*u.view*u.model*mat4x4f(m.a,m.b,m.c,m.d)*vec4f(v.p,1); if(u.flags==1u){q.y=-q.y;} return V(q,t*u.color,v.uv); } @vertex fn vs64(v:P,m:M)->V { return vertex(v,m,vec4f(1)); } @vertex fn vs80(v:P,m:M,@location(7) color:vec4f)->V { return vertex(v,m,color); } @fragment fn fs(v:V)->@location(0) vec4f { return v.c*textureSample(tex,samp,v.uv); }"
+}
+
+// Sealed gfx3d mesh profile, reconstructed in the interop test.
+func SceneMeshDigest() -> []u8 {
+    return b"\x76\xc1\x3d\x4c\x66\x28\x9a\x20\x6a\x00\x39\x19\x7c\x0e\xcc\x06\x02\x47\x57\x3e\x46\xa4\x5f\xc9\x19\x40\x4b\x18\x5f\x16\x80\x45"
+}
+
+// Slots 7..10 are the four pipelines. 11..14 hold their bind groups.
+// Depth uses 15..16. Instances use 17..80, vertices 81..144 and indices
+// 145..208. The acquired surface uses a separate slot starting at 32768.
+const meshGroupBase: u32 = 0x1000b
+const depthHandle: u32 = 0x1000f
+const depthView: u32 = 0x10010
+const vertexBase: u32 = 0x10051
+const meshIndexBase: u32 = 0x10091
+
+func meshResources(mut b: []mut u8, packet: []u8, start: usize, objects: usize, meta: []u8) {
+    GpuResShader(b, shaderHandle, 1, SceneMeshShader())
+    GpuResBuffer(b, uniformHandle, 256*(objects as u32), 72)
+    let w = word(packet, start+8)
+    let h = word(packet, start+12)
+    let pixels = start+@sizeof(MeshSurface)
+    var p = pixels+((w*h*4) as usize)
+    GpuResTexture(b, textureHandle, w, h, 1, 6)
+    GpuResTextureView(b, viewHandle, textureHandle, 1)
+    GpuResSampler(b, samplerHandle, 1, 0)
+    GpuOpWriteTexture(b, textureHandle, w, h, 4*w, packet[pixels..p])
+    GpuResTexture(b, depthHandle, word(packet, start), word(packet, start+4), 5, 16)
+    GpuResTextureView(b, depthView, depthHandle, 5)
+    for i in 0..4 {
+        let k = i as u32
+        // Descriptor high byte is 1 for opaque, 2 for alpha. Low byte is stride.
+        GpuResPipeline(b, pipelineBase+k, shaderHandle, 256*(1+k/2)+64+16*(k%2))
+        sceneGroup(b, meshGroupBase+k, pipelineBase+k)
+    }
+    for i in 0..objects {
+        let k = i as u32
+        let size = word(meta, i*12)
+        let n = word(meta, i*12+4)*(2+2*word(meta, i*12+8))
+        let padded = ((n+3)/4)*4
+        let first = p+@sizeof(MeshSync)
+        let indices = first+(size as usize)
+        p = indices+(padded as usize)
+        GpuResBuffer(b, vertexBase+k, size, 40)
+        GpuOpWriteBuffer(b, vertexBase+k, 0, packet[first..indices])
+        GpuResBuffer(b, meshIndexBase+k, padded, 24)
+        GpuOpWriteBuffer(b, meshIndexBase+k, 0, packet[indices..p])
+    }
+}
+
+func meshDraw(mut b: []mut u8, next: []u8, objects: usize, meta: []u8) {
+    let color = sceneSurface(b, next)
+    let depth = bulkSpace(b, 32)
+    if depth == 0 { return; }
+    zero(b, depth, depth+32)
+    put(b, depth, depthView)
+    put(b, depth+4, 1)
+    put(b, depth+16, 0x3f800000)
+    GpuOpBeginRenderPass(b, 1, 1, color, depth as u32, 1)
+    // Draw all depth writers first, then translucent surfaces in object order.
+    for phase in 0..2 {
+        for i in 0..objects {
+            let slot = 32+12*(i+1)
+            if word(next, slot+8) == (phase as u32) {
+                let count = word(next, slot)
+                let rgba = word(next, slot+4)
+                let pipe = 2*(phase as u32)+rgba
+                let obj = i as u32
+                let indices = word(meta, i*12+4)
+                let format = word(meta, i*12+8)
+                GpuOpSetPipeline(b, pipelineBase+pipe)
+                let dynamic = bulkSpace(b, 4)
+                if dynamic == 0 { return; }
+                put(b, dynamic, 256*obj)
+                GpuOpSetBindGroup(b, 0, meshGroupBase+pipe, 1, dynamic as u32)
+                GpuOpSetVertexBuffer(b, 0, vertexBase+obj, 0, word(meta, i*12))
+                GpuOpSetVertexBuffer(b, 1, instanceBase+1+obj, 0, count*(64+16*rgba))
+                GpuOpSetIndexBuffer(b, meshIndexBase+obj, format, 0, indices*(2+2*format))
+                GpuOpDrawIndexed(b, indices, count, 0, 0, 0)
+            }
+        }
+    }
+    GpuOpEndPass(b)
+}
+
+// Use 4 KiB of zero-initialized state, a KSCN v2 packet and disjoint output.
+// The first two 1 KiB banks hold the dynamic records. The next two each
+// hold 64 mesh descriptors of 12 bytes, independent of the instance counts.
+// Keep the previous epoch live until the complete replacement frame fits.
+func SceneEncodeMeshFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) -> u32 {
+    if state.len < 4096 || !applySceneRecords(state, packet, 2) { return 0; }
+    let old = state.as_bytes()
+    let next = old[1024usize..2048usize]
+    let epoch = word(next, 16)
+    let setup = epoch != word(old, 16)
+    let objects = word(next, 20)
+    let start = word(next, 4) as usize
+    let writes = objects*word(packet, 24)+word(packet, 28)+word(packet, 32)+word(packet, 36)
+    // Surface, pass, end and submit, plus six commands per indexed draw.
+    var commands: usize = 64+24*(writes as usize)+144*(objects as usize)
+    var flags: u32 = 1
+    var base: usize = 2048
+    if setup {
+        base = 3072
+        if !stageMeshes(state[3072..4096], packet, start, objects as usize) { return 0; }
+        // Shared descriptors plus three buffers and two static uploads per mesh.
+        commands = commands+528+120*(objects as usize)
+        if word(old, 16) != 0 { flags = 5; }
+    }
+    if !GpuBeginFrameV2(b, commands, frameID(next), epoch, flags, SceneMeshDigest()) { return 0; }
+    let meta = old[base..(base+1024)]
+    if setup { meshResources(b, packet, start, objects as usize, meta); }
+    sceneUploads(b, packet, setup)
+    meshDraw(b, next, objects as usize, meta)
+    let n = GpuOpSubmit(b)
+    if n != 0 {
+        for i in 0..1024 { state[i] = state[1024+i]; }
+        if setup {
+            for i in 0..(12*(objects as usize)) { state[2048+i] = state[3072+i]; }
+        }
+    }
     return n
 }
