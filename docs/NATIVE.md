@@ -116,11 +116,27 @@ The command sends one Kuda source file, including the grammar tables, to
 standard output. Use `--platform` on the build command to cross-compile it.
 The normal `kuda bootstrap --json` fixed-point test remains separate.
 
-`kudac` has its own version and a smaller language subset. It supports
-`check`, `lint`, `verify`, `fmt` and `pkg`. Its `build input.kd output.c`
-command emits C23 for a subset of checked files. Passing `kudac check`
-does not guarantee that this emitter can lower a program. Use
-`kuda build --target=native` to produce an executable without a C compiler.
+### Select an output from the Kuda-written compiler
+
+```sh
+printf 'pkg example\nfunc Twice(n: i64) -> i64 { return 2 * n }\n' > twice.kd
+./bin/kudac targets
+./bin/kudac build --target=wasm32 twice.kd twice.wasm
+./bin/kudac build --target=gopkg twice.kd twice.go
+./bin/kudac build twice.kd twice.c
+```
+
+The WebAssembly module exports `Twice` under its source name. It has no
+host imports. The other two commands emit Go and C23 source respectively.
+C23 is the default. None of these steps invokes an external toolchain.
+
+`kudac` has its own version and supports `check`, `lint`, `verify`, `fmt`
+and `pkg`. Its backends accept a subset of the single files that pass
+`kudac check`. Use WebAssembly and Go output for numeric kernels, including
+loops, local arrays and records. The WebAssembly backend exports linear
+memory as `memory` when needed. A slice parameter takes two i32 values
+for the byte offset and element count. This backend rejects slice returns.
+Use `kuda build --target=native` to produce a standalone executable.
 
 ## Reproduce a Linux release
 

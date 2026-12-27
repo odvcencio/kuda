@@ -4,8 +4,8 @@ pkg kudac
 func cli_usage() -> i32 uses /io/stderr:wo {
     eprintln("usage: kudac (check|lint|verify) [--json] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac fmt [--check] <file.kd> [blob.gtsv3raw]")
-    eprintln("       kudac build <in.kd> <out.c> [blob.gtsv3raw]")
-    eprintln("       kudac pkg <kuda.toml> | version")
+    eprintln("       kudac build [--target=c23|wasm32|gopkg] <in.kd> <output> [blob.gtsv3raw]")
+    eprintln("       kudac pkg <kuda.toml> | version | targets")
     return 2
 }
 
@@ -129,16 +129,46 @@ func cli_fmt(blob: []u8, root: u32, src: []u8, raw: []u8, check: bool) -> i32 us
     return 0
 }
 
-func cli_build(blob: []u8, src: []u8, path: str) -> !i32 uses /fs:rw, /io/stderr:wo {
+// Backends with no host runtime cannot implement file, arena, or process
+// operations. Reject them before emission so an existing output is safe.
+func cli_kernel_supported() -> bool {
+    for i in 0..g_ir_ty_count {
+        if ir_ty_kind[i] == IR_TY_STR { return false }
+    }
+    for i in 0..g_ir_glob_count {
+        if mir_ty_aggregate(ir_glob_ty[i]) || mir_ty_kind(ir_glob_ty[i]) == IR_TY_SLICE { return false }
+    }
+    for i in 0..g_ir_st_count {
+        if ir_st_kind[i] == IR_STMT_TRY || ir_st_kind[i] == IR_STMT_ARENA { return false }
+    }
+    for i in 0..g_ir_ex_count {
+        if ir_ex_kind[i] == IR_EXPR_STR || ir_ex_kind[i] == IR_EXPR_SLICE { return false }
+        if ir_ex_kind[i] == IR_EXPR_CALL && ir_ex_op[i] >= g_ir_fn_count { return false }
+    }
+    return true
+}
+
+func cli_build(backend: str, blob: []u8, src: []u8, path: str) -> !i32 uses /fs:rw, /io/stderr:wo {
     let lr: LowerSummary = lower_module(blob, src)
     if !lr.ok {
         eprintln("kudac: lowering failed ({} errors)", lr.err_count)
         return 1
     }
     let _opt: IrOptStats = mir_optimize()
-    let n: u32 = c23_emit_named_module()
-    if kc23_overflow || n == 0 {
-        eprintln("kudac: C23 emission failed")
+    var n: u32 = 0
+    if backend == "c23" {
+        n = c23_emit_named_module()
+        if kc23_overflow { n = 0 }
+    } else if !cli_kernel_supported() {
+        eprintln("kudac: {} requires a numeric kernel without host operations", backend)
+        return 1
+    } else if backend == "wasm32" {
+        n = wasm_emit_named_module()
+    } else if backend == "gopkg" {
+        n = gopkg_emit_module()
+    }
+    if n == 0 {
+        eprintln("kudac: {} emission failed", backend)
         return 1
     }
     let wrote: usize = fs.write_file(path, ir_out_buf[0usize..(n as usize)])?
@@ -146,7 +176,7 @@ func cli_build(blob: []u8, src: []u8, path: str) -> !i32 uses /fs:rw, /io/stderr
     return 0
 }
 
-func cli_source(cmd: str, flag: bool, blob: []u8, raw: []u8, out: str) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func cli_source(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, out: str) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let json: bool = flag && cmd != "fmt"
     let src: []u8 = asi_normalize(raw)
     if asi_overflow() { return cli_report(json, "asi", 1, 0) }
@@ -170,16 +200,16 @@ func cli_source(cmd: str, flag: bool, blob: []u8, raw: []u8, out: str) -> i32 us
         return cli_report(json, "sema", sr.error_count, ar.decl_count)
     }
     if cmd == "verify" { return cli_verify(blob, src, raw, json) }
-    let result: i32 = cli_build(blob, src, out) ?? 2i32
+    let result: i32 = cli_build(backend, blob, src, out) ?? 2i32
     if result == 2 { eprintln("kudac: cannot write {}", out) }
     return result
 }
 
-func cli_input(cmd: str, flag: bool, blob: []u8, input: str, out: str) -> !i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func cli_input(cmd: str, backend: str, flag: bool, blob: []u8, input: str, out: str) -> !i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var result: i32 = 1
     arena src_arena(262144) {
         let raw: []u8 = fs.read_file(src_arena, input)?
-        result = cli_source(cmd, flag, blob, raw, out)
+        result = cli_source(cmd, backend, flag, blob, raw, out)
     }
     return result
 }
@@ -548,13 +578,28 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
         println("kudac 0.10.0 (pure-Kuda native toolchain)")
         return 0
     }
+    if cmd == "targets" && argc == 2 {
+        println("c23")
+        println("wasm32")
+        println("gopkg")
+        return 0
+    }
     if argc < 3 { return cli_usage() }
     let diagnostic: bool = cmd == "check" || cmd == "lint" || cmd == "verify"
     if !diagnostic && cmd != "fmt" && cmd != "pkg" && cmd != "build" { return cli_usage() }
     let arg: str = os.argv(2)
     let flag: bool = (diagnostic && arg == "--json") || (cmd == "fmt" && arg == "--check")
+    var backend: str = "c23"
     var first: usize = 2
     if flag { first = 3 }
+    if cmd == "build" && arg.starts_with("--target=") {
+        backend = str.slice(arg, 9, arg.len)
+        if backend != "c23" && backend != "wasm32" && backend != "gopkg" {
+            eprintln("kudac: unknown target {}", backend)
+            return 2
+        }
+        first = 3
+    }
     var end: usize = first + 1
     if cmd == "build" { end = end + 1 }
     if argc < end || argc > end + 1 || (cmd == "pkg" && argc != end) { return cli_usage() }
@@ -575,11 +620,14 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
         if out == input { return cli_usage() }
     }
     var grammar_path: str = "kuda.gtsv3raw"
-    if argc > end { grammar_path = os.argv(end) }
+    if argc > end {
+        grammar_path = os.argv(end)
+        if out == grammar_path { return cli_usage() }
+    }
     if argc == end {
         let builtin = cli_builtin_grammar()
         if builtin.len > 0 {
-            return cli_loaded(cmd, flag, builtin, input, out, "embedded table")
+            return cli_loaded(cmd, backend, flag, builtin, input, out, "embedded table")
         }
     }
     if !fs.exists(grammar_path) {
@@ -588,11 +636,11 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     }
     arena blob_arena(524288) {
         let blob: []u8 = fs.read_file(blob_arena, grammar_path)?
-        return cli_loaded(cmd, flag, blob, input, out, grammar_path)
+        return cli_loaded(cmd, backend, flag, blob, input, out, grammar_path)
     }
 }
 
-func cli_loaded(cmd: str, flag: bool, blob: []u8, input: str, out: str, name: str) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func cli_loaded(cmd: str, backend: str, flag: bool, blob: []u8, input: str, out: str, name: str) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if !fs.exists(input) {
         eprintln("kudac: missing input {}", input)
         return 2
@@ -601,7 +649,7 @@ func cli_loaded(cmd: str, flag: bool, blob: []u8, input: str, out: str, name: st
         eprintln("kudac: invalid grammar {}", name)
         return 2
     }
-    let status: i32 = cli_input(cmd, flag, blob, input, out) ?? -1i32
+    let status: i32 = cli_input(cmd, backend, flag, blob, input, out) ?? -1i32
     if status < 0 {
         let diagnostic: bool = cmd == "check" || cmd == "lint" || cmd == "verify"
         return cli_report(flag && diagnostic, "input read or capacity", 1, 0)

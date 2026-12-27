@@ -17,7 +17,7 @@ var g_kw_sec_len: u32 = 0u32
 var kw_code: [262144]u8
 var g_kw_code_len: u32 = 0u32
 
-var kw_loc_map: [2048]u32
+var kw_loc_map: [4096]u32
 var kw_digits: [16]u8
 
 func wasm_len() -> u32 {
@@ -131,7 +131,7 @@ var kw_frame: u32 = 0u32
 var kw_sret: u32 = 0u32
 var kw_ret: u32 = 0u32
 var kw_scratch: u32 = 0u32
-var kw_offset: [2048]u32
+var kw_offset: [4096]u32
 var kw_memory: bool = false
 
 func kw_val_type(ty: u32) -> u8 {
@@ -142,7 +142,37 @@ func kw_val_type(ty: u32) -> u8 {
     return KW_I32
 }
 
+// Keep the ordinal export ABI for bootstrap clients. The command driver
+// requests source names and rejects duplicates, including exported memory.
+var kw_named: bool = false
+
 func kw_emit_fn_name_s(fi: u32) {
+    if kw_named {
+        let off = mir_fn_name_off(fi)
+        let size = mir_fn_name_len(fi)
+        if size == 0 || off > mir_name_len() || size > mir_name_len() - off {
+            kw_failed = true
+            return
+        }
+        var j: u32 = 0
+        while j < fi {
+            if ir_fn_name_hash[j] == ir_fn_name_hash[fi] && mir_fn_name_len(j) == size {
+                let prior = mir_fn_name_off(j)
+                if ir_name_pool[prior..prior+size].as_str() == ir_name_pool[off..off+size].as_str() {
+                    kw_failed = true
+                    return
+                }
+            }
+            j = j + 1
+        }
+        if kw_memory && size == 6 && ir_name_pool[off..off+size].as_str() == "memory" {
+            kw_failed = true
+            return
+        }
+        kw_uleb_s(size as u64)
+        for i in 0..size { kw_s(mir_name_byte(off + (i as u32))) }
+        return
+    }
     var x: u32 = fi
     var n: u32 = 0u32
     if x == 0u32 {
@@ -170,6 +200,7 @@ func kw_emit_binop(op: u32, t: u32) {
     if mir_ty_float(t) {
         var delta: u8 = 0u8
         if vt == KW_F64 { delta = 14u8; }
+        if op > IR_OP_DIV && op < IR_OP_EQ { kw_failed = true; return; }
         if op <= IR_OP_DIV { kw_c(145u8 + (op as u8) + delta); return; }
         if vt == KW_F64 { delta = 6u8; }
         if op == IR_OP_EQ { kw_c(91u8 + delta); }
@@ -359,7 +390,7 @@ func kw_convert(src: u32, dst: u32) {
 }
 
 func kw_as(ex: u32, t: u32, depth: u32) {
-    if depth >= 32u32 || ex >= g_ir_ex_count { kw_const(t, 0i64, 0i32); return; }
+    if depth >= 32u32 || ex >= g_ir_ex_count { kw_failed = true; return; }
     kw_emit_expr(ex, depth)
     kw_convert(ir_ex_ty[ex], t)
 }
@@ -391,12 +422,16 @@ func kw_access(t: u32, write: bool) {
 func kw_length(obj: u32) {
     let t: u32 = mir_ex_ty(obj)
     if mir_ty_kind(t) == IR_TY_ARRAY { kw_i32(ir_ty_len[t]); }
-    else { kw_ins(32u8, kw_loc_map[ir_ex_lhs[obj]] + 1u32); }
+    else if mir_ty_kind(t) == IR_TY_SLICE && mir_ex_kind(obj) == IR_EXPR_LOCAL {
+        kw_ins(32u8, kw_loc_map[ir_ex_lhs[obj]] + 1u32)
+    } else if mir_ty_kind(t) == IR_TY_SLICE && mir_ex_kind(obj) == IR_EXPR_ZERO {
+        kw_i32(0u32)
+    } else { kw_failed = true; }
 }
 
 // Keep the full unsigned index until the bounds check has succeeded.
 func kw_address(ex: u32, depth: u32) {
-    if depth >= 32u32 { kw_i32(0u32); return; }
+    if depth >= 32u32 || ex >= g_ir_ex_count { kw_failed = true; return; }
     let obj: u32 = ir_ex_lhs[ex]
     if ir_ex_kind[ex] == IR_EXPR_LOCAL { kw_ins(32u8, kw_loc_map[obj]); return; }
     kw_emit_expr(obj, depth + 1u32)
@@ -421,8 +456,13 @@ func kw_address(ex: u32, depth: u32) {
 }
 
 func kw_call(ex: u32, out_slot: u32, depth: u32) {
-    if depth >= 32u32 { return; }
+    if depth >= 32u32 { kw_failed = true; return; }
     let fi: u32 = ir_ex_op[ex]
+    if fi >= g_ir_fn_count || mir_ex_arg_count(ex) != mir_fn_param_count(fi) {
+        kw_failed = true
+        return
+    }
+    if mir_ty_aggregate(mir_fn_ret_ty(fi)) && out_slot == IR_NONE { kw_failed = true; return; }
     var i: u32 = 0u32
     while i < mir_ex_arg_count(ex) {
         let arg: u32 = mir_ex_arg(ex, i)
@@ -436,7 +476,7 @@ func kw_call(ex: u32, out_slot: u32, depth: u32) {
 }
 
 func kw_emit_expr(ex: u32, depth: u32) {
-    if depth >= 32u32 || ex >= g_ir_ex_count { kw_i32(0u32); return; }
+    if depth >= 32u32 || ex >= g_ir_ex_count { kw_failed = true; return; }
     let k: u32 = ir_ex_kind[ex]
     let t: u32 = ir_ex_ty[ex]
     let l: u32 = ir_ex_lhs[ex]
@@ -486,7 +526,9 @@ func kw_emit_expr(ex: u32, depth: u32) {
         }
     } else if k == IR_EXPR_CALL {
         kw_call(ex, IR_NONE, depth)
-    } else { kw_i32(0u32); }
+    } else if k == IR_EXPR_ZERO && !mir_ty_aggregate(t) {
+        kw_const(t, 0i64, 0i32)
+    } else { kw_failed = true; }
     if k == IR_EXPR_BINOP || k == IR_EXPR_UNOP { kw_narrow(t); }
 }
 
@@ -521,10 +563,10 @@ func kw_restore() {
 
 // loop_depth counts intervening if labels, reset at the innermost loop.
 func kw_emit_block(head: u32, depth: u32, loop_depth: u32) {
-    if depth >= 32u32 { return; }
+    if depth >= 32u32 { kw_failed = true; return; }
     var cur: u32 = head
     var guard: u32 = 0u32
-    while cur < g_ir_st_count && guard < IR_MAX_STMTS {
+    while cur < g_ir_st_count && guard < IR_MAX_STMTS && !kw_failed {
         guard = guard + 1u32
         let k: u32 = ir_st_kind[cur]
         let ex: u32 = ir_st_expr[cur]
@@ -579,12 +621,16 @@ func kw_emit_block(head: u32, depth: u32, loop_depth: u32) {
                 kw_ins(32u8, kw_sret)
                 kw_store_value(kw_ret, ex)
             } else if kw_ret != IR_TY_VOID { kw_as(ex, kw_ret, 0u32); }
+            else if ex < g_ir_ex_count {
+                kw_emit_expr(ex, 0u32)
+                if mir_ex_ty(ex) != IR_TY_VOID { kw_c(26u8); }
+            }
             kw_restore()
             kw_c(15u8)
         } else if k == IR_STMT_CALL || k == IR_STMT_EXPR {
             kw_emit_expr(ex, 0u32)
             if mir_ex_ty(ex) != IR_TY_VOID { kw_c(26u8); }
-        }
+        } else if k != IR_STMT_NOP { kw_failed = true; return; }
         cur = ir_st_next[cur]
     }
 }
@@ -736,12 +782,34 @@ func kw_storage() {
     kw_flush_sec(6u8)
 }
 
+func wasm_emit_named_module() -> u32 {
+    kw_named = true
+    let size = wasm_emit_module()
+    kw_named = false
+    return size
+}
+
 func wasm_emit_module() -> u32 {
     g_kw_out_len = 0u32
     kw_failed = false
     g_kw_sec_len = 0u32
     g_kw_code_len = 0u32
     kw_memory = false
+    // Slice parameters and locals occupy two slots. A single return slot
+    // or scalar memory access would silently discard their length.
+    for f in 0..g_ir_fn_count {
+        if mir_ty_kind(ir_fn_ret_ty[f]) == IR_TY_SLICE { kw_failed = true; return 0; }
+    }
+    for f in 0..g_ir_field_count {
+        if mir_ty_kind(ir_field_ty[f]) == IR_TY_SLICE { kw_failed = true; return 0; }
+    }
+    for ty in 0..g_ir_ty_count {
+        let kind = ir_ty_kind[ty]
+        if (kind == IR_TY_ARRAY || kind == IR_TY_SLICE) && mir_ty_kind(ir_ty_elem[ty]) == IR_TY_SLICE {
+            kw_failed = true
+            return 0
+        }
+    }
     var i: u32 = 0u32
     while i < g_ir_loc_count {
         if mir_ty_aggregate(ir_loc_ty[i]) || mir_ty_kind(ir_loc_ty[i]) == IR_TY_SLICE { kw_memory = true; }

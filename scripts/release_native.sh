@@ -87,6 +87,11 @@ for arch in "$host" "$other"; do
         printf 'pkg answer\nfunc main() -> i32 { return 6 * 7 }\n' >"$work/check/answer.kd"
         kudac build "$work/check/answer.kd" "$work/check/answer.c"
         test -s "$work/check/answer.c" || die "empty kudac output"
+        kudac targets | grep -Fx wasm32
+        kudac build --target=wasm32 "$work/check/answer.kd" "$work/check/answer.wasm"
+        printf '\x00asm\x01\x00\x00\x00' | cmp -n 8 - "$work/check/answer.wasm"
+        kudac build --target=gopkg "$work/check/answer.kd" "$work/check/answer.go"
+        grep -Fx 'package answer' "$work/check/answer.go"
         kuda bootstrap --emit-kudac --source share/kuda/kudac |
             kuda build --target=native -o "$work/check/kudac" -
         cmp bin/kudac "$work/check/kudac"
