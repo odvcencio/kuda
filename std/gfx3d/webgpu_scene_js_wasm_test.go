@@ -131,3 +131,120 @@ func TestBrowserWGPUSceneIndexed(t *testing.T) {
 		t.Fatal("reset did not restore original meshes and current transforms")
 	}
 }
+
+func TestBrowserWGPUSceneInstances(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stride int
+	}{{"transforms", 64}, {"mixed", 80}} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			s := scene3d.BuildDefaultDemoScene()
+			row := []float32{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 4, 5, 6, 1}
+			check(s.SetInstanceTransforms(0, append(row, row...)))
+			if tc.stride == 80 {
+				check(s.SetInstances(1, append(row, 1, .5, .25, .5)))
+				s.Objects[1].Visible = false
+			} else {
+				check(s.SetInstanceTransforms(1, row))
+			}
+			check(s.SetInstanceTransforms(2, nil))
+			caps := gfx3d.ReplayCapabilities{SurfaceWidth: 16, SurfaceHeight: 16, SurfaceFormat: gfx3d.GpuFormatRGBA8}
+			plan, err := scene3d.BuildBrowserPlanV2WithInstanceCapacity(s, caps,
+				map[scene3d.ObjectID][]int{0: {0, 1, 2}}, map[scene3d.ObjectID]int{2: 2})
+			check(err)
+			device, ctx, calls := gfx3d.BrowserTestDevice(t)
+			player, err := gfx3d.NewBrowserWGPUPlayer(device, ctx, caps.SurfaceFormat, plan.Manifest, gfx3d.DeviceLimits{})
+			check(err)
+			t.Cleanup(player.Close)
+			play := func(id uint64, epoch, draws uint32, bytes uint64) {
+				t.Helper()
+				frame, err := plan.Frame(id, epoch)
+				check(err)
+				receipt, err := player.Replay(frame)
+				check(err)
+				if receipt.Draws != draws || receipt.UploadedBytes != bytes {
+					t.Fatalf("frame %d: %+v, want %d draws and %d bytes", id, receipt, draws, bytes)
+				}
+			}
+			firstDraws := uint32(3)
+			if tc.stride == 80 {
+				firstDraws--
+			}
+			full := uint64(4*512 + 8 + 6*tc.stride)
+			for _, obj := range s.Objects {
+				full += uint64(len(obj.Mesh.Vertices) * 32)
+			}
+			play(1, 1, firstDraws, full)
+			slot := calls["setVertexBuffer"][0]
+			if slot[0].Int() != 1 || slot[2].Int() != 0 || slot[3].Int() != 6*tc.stride {
+				t.Fatal("expected a shared slot 1 buffer covering all reserved rows")
+			}
+			layout := calls["createRenderPipeline"][0][0].Get("vertex").Get("buffers").Index(1)
+			attrs := layout.Get("attributes")
+			if layout.Get("arrayStride").Int() != tc.stride || layout.Get("stepMode").String() != "instance" || attrs.Length() != tc.stride/16 {
+				t.Fatal("wrong instance layout")
+			}
+			for i := 0; i < attrs.Length(); i++ {
+				a := attrs.Index(i)
+				if a.Get("offset").Int() != 16*i || a.Get("shaderLocation").Int() != i+3 || a.Get("format").String() != "float32x4" {
+					t.Fatalf("wrong instance attribute %d", i)
+				}
+			}
+			indexed := calls["drawIndexed"][0]
+			if indexed[0].Int() != 3 || indexed[1].Int() != 2 || indexed[4].Int() != 1 {
+				t.Fatal("wrong indexed instance range")
+			}
+			check(plan.SetVisible(1, true))
+			check(plan.SetInstanceTransforms(2, append(row, row...)))
+			play(2, 1, 4, uint64(2*tc.stride))
+			draws := calls["draw"]
+			batch, ordinary := draws[len(draws)-2], draws[len(draws)-1]
+			if batch[1].Int() != 2 || batch[3].Int() != 4 || ordinary[1].Int() != 1 || ordinary[3].Int() != 0 {
+				t.Fatal("wrong nonindexed instance range or missing identity")
+			}
+			row[12] = 9
+			check(plan.UpdateInstanceTransforms(0, 1, row))
+			plan.ClearColor[0] = float32(math.NaN())
+			if _, err := plan.Frame(3, 1); err == nil {
+				t.Fatal("invalid color accepted")
+			}
+			plan.ClearColor[0] = 0
+			play(3, 1, 4, uint64(tc.stride))
+			writes := calls["writeBuffer"]
+			delta := writes[len(writes)-1]
+			read := func(v js.Value, offset int) float32 {
+				var data [4]byte
+				if js.CopyBytesToGo(data[:], v.Call("subarray", offset, offset+4)) != len(data) {
+					t.Fatal("short instance upload")
+				}
+				return math.Float32frombits(binary.LittleEndian.Uint32(data[:]))
+			}
+			if delta[1].Int() != 2*tc.stride || delta[2].Length() != tc.stride || read(delta[2], 12*4) != row[12] {
+				t.Fatal("retry lost updated translation or wrote outside the changed row")
+			}
+			check(plan.UpdateInstanceTransforms(0, 1, row))
+			check(plan.SetInstanceTransforms(2, row[:0]))
+			play(4, 1, 3, 0)
+			if tc.stride == 80 {
+				check(plan.UpdateInstances(1, 0, append(row, 1, .5, .25, .75)))
+			}
+			check(player.Reset(2))
+			play(5, 2, 3, full)
+			writes = calls["writeBuffer"]
+			if len(writes) != 12 || len(calls["createBuffer"]) != 10 || len(calls["createRenderPipeline"]) != 2 {
+				t.Fatal("expected one set of resources per epoch")
+			}
+			restored := writes[len(writes)-3][2]
+			if restored.Length() != 6*tc.stride || read(restored, 2*tc.stride+12*4) != row[12] ||
+				tc.stride == 80 && read(restored, 3*tc.stride+19*4) != .75 {
+				t.Fatal("epoch reset did not restore current transforms and pending tint")
+			}
+		})
+	}
+}

@@ -12,11 +12,12 @@ import (
 type meshRangeV2 struct {
 	vertexOffset, vertexCount            uint32
 	indexOffset, indexCount, indexFormat uint32
+	instanceRangeV2
 }
 
 // snapshotMeshes packs local indices. Binding each draw's own vertex range
 // keeps indices small even when the combined buffer contains over 65536 vertices.
-func (p *BrowserPlanV2) snapshotMeshes(s *Scene, indices map[ObjectID][]int) error {
+func (p *BrowserPlanV2) snapshotMeshes(s *Scene, indices map[ObjectID][]int, capacity map[ObjectID]int) error {
 	for id := range indices {
 		if id < 0 || int(id) >= len(s.Objects) {
 			return fmt.Errorf("scene3d: indices supplied for unknown object %d", id)
@@ -28,10 +29,11 @@ func (p *BrowserPlanV2) snapshotMeshes(s *Scene, indices map[ObjectID][]int) err
 		}
 	}
 	limits := gfx3d.DefaultDeviceLimits()
-	// A complete frame needs at most 19 setup/pass commands and four per
+	// A basic frame needs at most 19 setup/pass commands and four per
 	// object, plus one index binding per indexed mesh. Include hidden draws
 	// so that making them visible cannot exceed the record budget.
-	if len(s.Objects) == 0 || 4*uint64(len(s.Objects))+uint64(len(indices))+19 > uint64(limits.MaxRecords) {
+	drawRecords := 4*uint64(len(s.Objects)) + uint64(len(indices))
+	if len(s.Objects) == 0 || drawRecords+19 > uint64(limits.MaxRecords) {
 		return fmt.Errorf("scene3d: invalid object count %d for GPU v2", len(s.Objects))
 	}
 	p.state.Graph.Nodes = slices.Clone(s.Graph.Nodes)
@@ -71,6 +73,10 @@ func (p *BrowserPlanV2) snapshotMeshes(s *Scene, indices map[ObjectID][]int) err
 	}
 	if vertexSize == 0 {
 		return fmt.Errorf("scene3d: no mesh vertices")
+	}
+	remaining := uint64(limits.MaxFrameBytes) - vertexSize - indexSize - uint64(len(s.Objects))*2*uniformStrideV2
+	if err := p.snapshotInstances(s, capacity, remaining, uint64(limits.MaxRecords)-drawRecords); err != nil {
+		return err
 	}
 	p.vertices = make([]byte, 0, vertexSize)
 	p.indices = make([]byte, indexSize)
