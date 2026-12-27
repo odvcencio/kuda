@@ -87,6 +87,23 @@ func TestTransformRotationTracks(t *testing.T) {
 	}
 }
 
+func TestHalfRotationScale(t *testing.T) {
+	tr := IdentityTransform()
+	for _, scale := range []float32{math.SmallestNonzeroFloat32, 0x1p-75, 1, 0x1p60, math.MaxFloat32 / 4} {
+		for _, k := range []float32{scale, -scale} {
+			tr.SetHalfRotation(Quat{Y: 3 * k, W: 4 * k})
+			m := tr.ToMat4()
+			if !(math.Abs(float64(m[8])-.6) < 1e-6 && math.Abs(float64(m[10])-.8) < 1e-6) {
+				t.Fatalf("wrong midpoint at scale %g: %v", k, m)
+			}
+		}
+	}
+	tr.SetHalfRotation(Quat{})
+	if tr != IdentityTransform() {
+		t.Fatalf("zero rotation: %v", tr)
+	}
+}
+
 func TestRotationReuse(t *testing.T) {
 	tr := IdentityTransform()
 	if n := testing.AllocsPerRun(100, func() {

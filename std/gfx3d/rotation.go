@@ -111,11 +111,25 @@ func (tr *Transform) SetRotationSlerp(a, b Quat, t float64) {
 	tr.Rotation = Quat{X: a.X*x + b.X*y, Y: a.Y*x + b.Y*y, Z: a.Z*x + b.Z*y, W: a.W*x + b.W*y}
 }
 
-// SetHalfRotation follows half of a nonzero local rotation, useful for
+// SetHalfRotation follows half of a finite local rotation, useful for
 // twist joints. It sums q with the identity of equal length in the same
-// hemisphere. ToMat4 normalizes this midpoint on the shorter arc.
+// hemisphere. ToMat4 normalizes this midpoint on the shorter arc. A zero
+// quaternion gives the identity.
 func (tr *Transform) SetHalfRotation(q Quat) {
-	length := float32(math.Sqrt(float64(q.X*q.X + q.Y*q.Y + q.Z*q.Z + q.W*q.W)))
+	n2 := q.X*q.X + q.Y*q.Y + q.Z*q.Z + q.W*q.W
+	if n2 < 0x1p-120 || n2 > 0x1p120 {
+		// The midpoint can have four times the squared length of q.
+		// Keep both norms in the normal range. Divide components directly
+		// because the reciprocal of a subnormal scale can overflow.
+		s := max(gosxAbsf(q.X), gosxAbsf(q.Y), gosxAbsf(q.Z), gosxAbsf(q.W))
+		if s == 0 {
+			tr.Rotation = Quat{W: 1}
+			return
+		}
+		q = Quat{X: q.X / s, Y: q.Y / s, Z: q.Z / s, W: q.W / s}
+		n2 = q.X*q.X + q.Y*q.Y + q.Z*q.Z + q.W*q.W
+	}
+	length := gosxSqrtf(n2)
 	if q.W < 0 {
 		length = -length
 	}

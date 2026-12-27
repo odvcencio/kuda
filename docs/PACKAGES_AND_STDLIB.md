@@ -102,7 +102,8 @@ axis-angle construction return the identity for lengths up to 1e-9.
 For glTF LINEAR rotation tracks, use `tr.SetRotationSlerp(a, b, t)` with
 unit `gfx3d.Quat` keys. It computes weights in float64 and blends components
 in float32. A twist joint can follow its sibling with
-`twist.SetHalfRotation(tr.Rotation)`. Both setters leave translation and
+`twist.SetHalfRotation(tr.Rotation)`. The half rotation accepts any finite
+scale and treats a zero quaternion as the identity. Both setters leave translation and
 scale alone. Call `ToMat4` for the normalized rotation matrix. The setters
 defer normalization to that call, so the intermediate components need
 not have unit length. These rendering operations use native floating-point
