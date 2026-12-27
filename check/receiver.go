@@ -7,6 +7,24 @@ import (
 
 type memberResolver func(*FileIndex, string, string) (*DeclHIR, bool)
 
+// A collection can opt into iteration with a shared, zero-argument Items
+// method. The regular call checker resolves its result and checks effects.
+func iterationCall(iter *ExprHIR, typ string, fi *FileIndex, resolve memberResolver) *ExprHIR {
+	if iter == nil || typ == "" || strings.HasPrefix(typ, "[") || typ == "str" || typ == "any" {
+		return nil
+	}
+	base, _ := splitGenericType(typ)
+	md, ok := resolve(fi, typeScope(typ), shortPkgName(base)+".Items")
+	if !ok || md.Kind != KindFn || md.Receiver == nil || len(md.Params) != 0 ||
+		!strings.HasPrefix(md.Receiver.Type, "&") || strings.HasPrefix(md.Receiver.Type, "&mut ") {
+		return nil
+	}
+	return &ExprHIR{
+		Kind: ExprCall, Op: ".", Left: iter, Name: "Items",
+		Line: iter.Line, Col: iter.Col, StartB: iter.StartB, EndB: iter.EndB,
+	}
+}
+
 // A dotted call can name a package, a variable or a computed expression.
 // Let the expression checker resolve value receivers before building caller
 // edges. A second inference algorithm would miss nested or shadowed types.

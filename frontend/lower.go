@@ -686,13 +686,17 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 			}}
 		}
 		// Element / indexed loop over []T, [N]T, or str (binds item: T = iter[idx]).
-		iterExpr := l.lowerExpr(fc, s.Iter)
+		iter := s.Iter
+		if view := l.cf.iterationViews[s]; view != nil {
+			iter = view
+		}
+		iterExpr := l.lowerExpr(fc, iter)
 		iterTy := iterExpr.Type()
 		var pre []ir.Stmt
 		iterRef := iterExpr
 		if iterTy.Kind == ir.TypeArray {
 			// Avoid copying large arrays onto the stack when iterating an existing lvalue.
-			switch s.Iter.(type) {
+			switch iter.(type) {
 			case *IdentExpr, *FieldExpr:
 			default:
 				tmpID := fc.allocLocal("__for_iter", iterTy, false)
@@ -1510,9 +1514,9 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		if mc, ok := l.cf.MethodCalls[ex]; ok {
 			switch mc.SelfMode {
 			case "addr":
-				obj = &ir.Unary{Op: "&", Operand: obj, Ty: mc.SelfTy}
+				obj = fc.borrow(ex.Pos, "&", obj, mc.SelfTy)
 			case "addr_mut":
-				obj = &ir.Unary{Op: "&mut", Operand: obj, Ty: mc.SelfTy}
+				obj = fc.borrow(ex.Pos, "&mut", obj, mc.SelfTy)
 			case "deref":
 				obj = &ir.Unary{Op: "*", Operand: obj, Ty: mc.SelfTy}
 			}

@@ -306,6 +306,17 @@ func InsertSemicolonsWithMap(src []byte) ([]byte, ASIMap) {
 		return src, m
 	}
 
+	// A leading star normally continues a product. A dereference followed
+	// by assignment starts a statement. Comments are absent from toks.
+	continues := func(i int) bool {
+		if toks[i].text == "*" && i+2 < len(toks) && toks[i+1].isID {
+			switch toks[i+2].text {
+			case "=", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<<=", ">>=":
+				return false
+			}
+		}
+		return asiIsContinuation(toks[i].text)
+	}
 	var inserts []int
 	braces := make([]asiBraceFrame, 0, 8)
 	parenStack := make([]asiParenKind, 0, 8)
@@ -542,7 +553,7 @@ func InsertSemicolonsWithMap(src []byte) ([]byte, ASIMap) {
 			// A closing block can also terminate the final statement on the same line.
 			if idx+1 < len(toks) && inTopOrDeclGroup() && bracketDepth == 0 && inStmtContext() {
 				next := toks[idx+1]
-				isCont := asiIsContinuation(next.text) && !(inDeclGroup() && next.text == ")")
+				isCont := continues(idx+1) && !(inDeclGroup() && next.text == ")")
 				endsStmt := next.line > prevEndLine(idx)
 				if next.text == "}" {
 					endsStmt = needsTerminator()
@@ -602,7 +613,7 @@ func InsertSemicolonsWithMap(src []byte) ([]byte, ASIMap) {
 		}
 
 		// Do not insert `;` if the next line continues the current expression/statement.
-		if asiIsContinuation(next.text) && !(inDeclGroup() && next.text == ")") {
+		if continues(idx+1) && !(inDeclGroup() && next.text == ")") {
 			continue
 		}
 

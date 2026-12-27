@@ -194,6 +194,7 @@ func EmitArtifact(rawMod *ir.Module, opts ...Options) (*Artifact, error) {
 		enums:          enums,
 		globalIdx:      globalIdx,
 		globalTypes:    globalTypes,
+		scalarGlobals:  make(map[int]bool),
 		arenaGlobalIdx: arenaGlobalIdx,
 		funcIndices:    funcIndices,
 		fnRetTypes:     fnSigs,
@@ -202,10 +203,17 @@ func EmitArtifact(rawMod *ir.Module, opts ...Options) (*Artifact, error) {
 		internData:     internData,
 	}
 
+	// A later function may take the address of a scalar read by an
+	// earlier one. Resolve storage for the whole module before emitting
+	// any bodies, reusing the pass that already discovers local spills.
+	slots := make([]frameSlots, len(mod.Funcs))
+	for i, fn := range mod.Funcs {
+		slots[i] = collectFrameSlots(fn, enums, mctx.scalarGlobals)
+	}
 	compiledBodies := make([][]byte, len(mod.Funcs))
 	arenasByFn := make([][]string, len(mod.Funcs))
 	for i, fn := range mod.Funcs {
-		body, arenas, err := compileFuncBody(mctx, fn)
+		body, arenas, err := compileFuncBody(mctx, fn, slots[i])
 		if err != nil {
 			return nil, fmt.Errorf("wasm32: fn %s: %w", fn.Name, err)
 		}
@@ -319,8 +327,8 @@ func EmitArtifact(rawMod *ir.Module, opts ...Options) (*Artifact, error) {
 			if err != nil {
 				return nil, fmt.Errorf("wasm32: global %s: %w", g.Name, err)
 			}
-			sec.WriteByte(vt)
 			if off, ok := globalAddrs[g.ID]; ok {
+				sec.WriteByte(valI32)
 				// The pointer is immutable. Only the bytes it names change.
 				sec.WriteByte(0)
 				sec.WriteByte(0x41)
@@ -328,6 +336,7 @@ func EmitArtifact(rawMod *ir.Module, opts ...Options) (*Artifact, error) {
 				sec.WriteByte(0x0b)
 				continue
 			}
+			sec.WriteByte(vt)
 			sec.WriteByte(0x01) // mutable
 			switch vt {
 			case valI32:
@@ -414,16 +423,26 @@ func EmitArtifact(rawMod *ir.Module, opts ...Options) (*Artifact, error) {
 		writeSection(&out, 10, sec.Bytes())
 	}
 
-	// Section 11: Active Data Segment
+	// Section 11. Emit the literal pool and borrowed scalar initializers
+	// in declaration order. Zero-filled storage needs no data segment.
+	segments, err := scalarSegments(mctx, globalAddrs)
+	if err != nil {
+		return nil, err
+	}
 	if len(dataSeg) > 0 {
+		segments = append([]dataSegment{{dataBase, dataSeg}}, segments...)
+	}
+	if len(segments) > 0 {
 		var sec bytes.Buffer
-		writeULEB(&sec, 1)
-		sec.WriteByte(0x00) // active memory 0
-		sec.WriteByte(0x41) // i32.const dataBase
-		writeSLEB(&sec, int64(dataBase))
-		sec.WriteByte(0x0B)
-		writeULEB(&sec, uint64(len(dataSeg)))
-		sec.Write(dataSeg)
+		writeULEB(&sec, uint64(len(segments)))
+		for _, segment := range segments {
+			sec.WriteByte(0x00) // active memory 0
+			sec.WriteByte(0x41)
+			writeSLEB(&sec, int64(int32(segment.addr)))
+			sec.WriteByte(0x0b)
+			writeULEB(&sec, uint64(len(segment.data)))
+			sec.Write(segment.data)
+		}
 		writeSection(&out, 11, sec.Bytes())
 	}
 

@@ -124,6 +124,15 @@ The same applies to the fallback in `value ?? fallback()` and
 from left to right. A `while` loop repeats its whole condition after
 each iteration, including after `continue`.
 
+Use `for item in collection` or `for index, item in collection` on a
+record or enum with a method such as `func (s: &Shelf<T>) Items() -> []T`.
+The receiver must be a shared reference. The method takes no additional
+arguments and returns a read-only slice. The loop evaluates the receiver
+and calls `Items()` once before the first iteration, even for an empty
+slice. The usual lifetime, capability and parallel access checks apply
+as for `for item in collection.Items()`. Arrays, slices, strings and
+ranges keep their built-in iteration rules.
+
 ### 2.3 Operator Precedence (Lowest `1` to Highest `13`)
 
 | Prec | Category | Operators | Associativity |

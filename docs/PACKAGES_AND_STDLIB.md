@@ -75,7 +75,7 @@ func main() -> i32 {
 
     var bytes: [32]u8
     var line = text.NewStringBuilder(bytes[..])
-    for i, note in notes.Items() {
+    for i, note in notes {
         if i > 0 && !line.Append(",") { return 4 }
         if !line.AppendI64(note as i64) { return 5 }
     }
@@ -95,6 +95,9 @@ func main() -> i32 {
   addition cannot fit. `Pop`, `Remove` and `SwapRemove` return `?T`.
   `Remove` preserves order. `SwapRemove` fills the gap with the last item.
   `Items()` and `MutItems()` borrow the occupied part of the buffer.
+  A loop over a list calls `Items()` once and visits the occupied elements
+  in order. The index starts at zero. Use `MutItems()` explicitly for a
+  writable slice.
 - `StringBuilder` appends strings, bytes, code points and numbers.
   `AppendF64(value, precision)` uses fixed decimal places and rounds ties
   to even. An append that fails leaves both the length and bytes unchanged.
