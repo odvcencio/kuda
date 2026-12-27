@@ -102,21 +102,48 @@ func TestCosExp(t *testing.T) {
 	}
 }
 
+func TestSinAcos(t *testing.T) {
+	for _, v := range []struct {
+		x         float64
+		sin, acos uint64
+	}{
+		{0, 0, 0x3ff921fb54442d18},
+		{math.Copysign(0, -1), 0x8000000000000000, 0x3ff921fb54442d18},
+		{1, 0x3feaed548f090cee, 0},
+		{-1, 0xbfeaed548f090cee, 0x400921fb54442d18},
+		{.7, 0x3fe49d6e694619b8, 0x3fe973e83f5d5c9b},
+		{math.Nextafter(.7, 1), 0x3fe49d6e694619b9, 0x3fe973e83f5d5c9a},
+		{math.Nextafter(1, 0), 0x3feaed548f090ced, 0x3e50000000000000},
+		{math.Nextafter(1, 2), 0x3feaed548f090cef, 0x7ff8000000000001},
+		{math.Inf(1), 0x7ff8000000000001, 0x7ff8000000000001},
+		{math.Float64frombits(0xfff8cefefabcd123), 0xfff8cefefabcd123, 0xfff8cefefabcd123},
+	} {
+		if got := math.Float64bits(Sin(v.x)); got != v.sin {
+			t.Errorf("Sin(%g) = %016x, want %016x", v.x, got, v.sin)
+		}
+		if got := math.Float64bits(Acos(v.x)); got != v.acos {
+			t.Errorf("Acos(%g) = %016x, want %016x", v.x, got, v.acos)
+		}
+	}
+}
+
 func TestReplayDigest(t *testing.T) {
 	// Sample common angles and log odds densely, then use all exponent
 	// ranges for argument reduction and widely separated coordinates.
 	rng := rand.NewPCG(0xd2b74407b1ce6e93, 0x9e3779b97f4a7c15)
-	var sums [3]hash.Hash
+	var sums [5]hash.Hash
 	for i := range sums {
 		sums[i] = sha256.New()
 	}
 	for range 32768 {
 		x, y := math.Float64frombits(rng.Uint64()), math.Float64frombits(rng.Uint64())
 		a, b := float64(int64(rng.Uint64()))*0x1p-60, float64(int64(rng.Uint64()))*0x1p-60
-		for i, pair := range [3][2]float64{
+		for i, pair := range [5][2]float64{
 			{Atan2(a, b), Atan2(x, y)},
 			{Cos(a), Cos(x)},
 			{Exp(a), Exp(b * 96)},
+			{Sin(a), Sin(x)},
+			{Acos(a / 8), Acos(b / 8)},
 		} {
 			var buf [16]byte
 			binary.LittleEndian.PutUint64(buf[:], math.Float64bits(pair[0]))
@@ -128,6 +155,8 @@ func TestReplayDigest(t *testing.T) {
 		{"Atan2", "16ac1b334af33a8956e98f8e35ca2cdffaf33f707faff71d539db042e5d71fdb"},
 		{"Cos", "92feec77e1867afa0949c63be11690111728b463454b1508cedef0e6f3f9c1c1"},
 		{"Exp", "aa18da0a99f718cad4822f9aaa5b52433a7aee26b360d5d21e3c52283af50130"},
+		{"Sin", "5143c45657bdce167c399f10a391d1635b369adb1c3405e3c3c24a05bde33c72"},
+		{"Acos", "9e7f60447fb6363081bcf9527c21d79c7529a4b9cff2edade2cefe028e8e983b"},
 	} {
 		if got := hex.EncodeToString(sums[i].Sum(nil)); got != tc.want {
 			t.Errorf("%s replay digest %s, want %s", tc.name, got, tc.want)

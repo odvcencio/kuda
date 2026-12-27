@@ -12,6 +12,28 @@ package detmath
 
 import "math"
 
+// Acos returns the inverse cosine of x in radians in [0, π]. It returns
+// math.NaN() outside [-1, 1].
+func Acos(x float64) float64 {
+	if math.IsNaN(x) {
+		return x
+	}
+	a := math.Abs(x)
+	if a > 1 {
+		return math.NaN()
+	}
+	// Compute asin from the smaller ratio. Keep both subtractions
+	// near ±1 to match the rounding of the replay calculation.
+	b := math.Sqrt(1 - float64(a*a))
+	var angle float64
+	if a > .7 {
+		angle = math.Pi/2 - atanPositive(b/a)
+	} else {
+		angle = atanPositive(a / b)
+	}
+	return math.Pi/2 - math.Copysign(angle, x)
+}
+
 // Atan2 returns the angle in radians from the positive x-axis to (x, y).
 // The sign of y selects the side of the axis, including for signed zero.
 // A NaN argument returns math.NaN().

@@ -54,7 +54,7 @@ Run `kuda doctor` to list both embedded libraries. The Go packages [`stdlib`](..
 ### Replaying simulations on Go hosts
 
 Use [`std/sci/detmath`](../std/sci/detmath) when a recorded simulation
-depends on the exact binary64 results of `Atan2`, `Cos` and `Exp`. For
+depends on the exact binary64 results of `Atan2`, `Acos`, `Sin`, `Cos` and `Exp`. For
 example, this function computes the same directional weight on amd64,
 arm64 and Go's `js/wasm` target.
 
@@ -74,6 +74,41 @@ the same rule to surrounding calculations, for example
 pin the replay results, including signed zeros and exceptional inputs.
 This Go package uses only the standard library. Kuda source keeps the
 existing `std.math` functions and their own numerical guarantees.
+
+### Rotate a model and sample its joints in Go
+
+Use [`gfx3d.Quat64`](../std/gfx3d/rotation.go) for replay calculations.
+The components are X, Y, Z, W, with W the scalar. Keep the local keys and
+the rotation about a joint axis in binary64 until the transform is ready.
+
+```go
+import "github.com/odvcencio/kuda/std/gfx3d"
+
+func joint(a, b gfx3d.Quat64, t, radians float64) gfx3d.Transform {
+    local := gfx3d.Quat64FromAxisAngle([3]float64{0, 1, 0}, radians)
+    tr := gfx3d.IdentityTransform()
+    tr.Rotation = a.Slerp(b, t).Mul(local).Normalize().Float32()
+    return tr
+}
+```
+
+`Mul` applies the right operand first. `Slerp` normalizes the two keys,
+chooses the shortest arc and normalizes the result. It uses linear
+interpolation when the absolute dot product exceeds 0.9995. The replay
+operations round products before addition and use `detmath` for trigonometry.
+Use finite inputs whose squared lengths fit in binary64. Normalization and
+axis-angle construction return the identity for lengths up to 1e-9.
+
+For glTF LINEAR rotation tracks, use `tr.SetRotationSlerp(a, b, t)` with
+unit `gfx3d.Quat` keys. It computes weights in float64 and blends components
+in float32. A twist joint can follow its sibling with
+`twist.SetHalfRotation(tr.Rotation)`. The half rotation accepts any finite
+scale and treats a zero quaternion as the identity. Both setters leave translation and
+scale alone. Call `ToMat4` for the normalized rotation matrix. The setters
+defer normalization to that call, so the intermediate components need
+not have unit length. These rendering operations use native floating-point
+rounding and can differ across hosts. All these operations reuse value
+types and allocate no heap storage.
 
 ### Updating existing projects
 
