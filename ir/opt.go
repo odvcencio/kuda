@@ -399,6 +399,13 @@ func (fo *funcOpt) scanExpr(e Expr) {
 		fo.scanExpr(ex.Channel)
 	case *TryExpr:
 		fo.scanExpr(ex.Operand)
+		fo.scanExpr(ex.TraceBuf)
+	case *ResultMake:
+		fo.scanExpr(ex.Value)
+	case *ResultTag:
+		fo.scanExpr(ex.Base)
+	case *ResultPayload:
+		fo.scanExpr(ex.Base)
 	case *HostGetProp:
 		fo.scanExpr(ex.Obj)
 	case *HostGetIndex:
@@ -618,6 +625,10 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 				fo.stats.EliminatedStmts += rem
 			}
 			return out
+
+		case *TraceAppend:
+			s.Buffer = fo.optExpr(s.Buffer, env)
+			out = append(out, s)
 
 		case *Break, *Continue:
 			out = append(out, s)
@@ -890,6 +901,16 @@ func (fo *funcOpt) optExpr(e Expr, env propEnv) Expr {
 		return ex
 	case *TryExpr:
 		ex.Operand = fo.optExpr(ex.Operand, env)
+		ex.TraceBuf = fo.optExpr(ex.TraceBuf, env)
+		return ex
+	case *ResultMake:
+		ex.Value = fo.optExpr(ex.Value, env)
+		return ex
+	case *ResultTag:
+		ex.Base = fo.optExpr(ex.Base, env)
+		return ex
+	case *ResultPayload:
+		ex.Base = fo.optExpr(ex.Base, env)
 		return ex
 	case *HostGetProp:
 		ex.Obj = fo.optExpr(ex.Obj, env)
@@ -1619,6 +1640,13 @@ func walkElisionSites(fn *Func, visit func(site, op string, node any)) {
 			walkE(ex.Channel)
 		case *TryExpr:
 			walkE(ex.Operand)
+			walkE(ex.TraceBuf)
+		case *ResultMake:
+			walkE(ex.Value)
+		case *ResultTag:
+			walkE(ex.Base)
+		case *ResultPayload:
+			walkE(ex.Base)
 		case *HostGetProp:
 			walkE(ex.Obj)
 		case *HostGetIndex:
@@ -1693,6 +1721,8 @@ func walkElisionSites(fn *Func, visit func(site, op string, node any)) {
 				walkE(s.Val)
 			case *Fail:
 				walkE(s.Val)
+			case *TraceAppend:
+				walkE(s.Buffer)
 			case *Defer:
 				walkS(s.Body)
 			case *ArenaBlock:

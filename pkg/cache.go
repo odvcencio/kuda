@@ -15,7 +15,7 @@ import (
 )
 
 // CompilerVersion is folded into every build cache key so upgrades invalidate stale entries.
-const CompilerVersion = "kuda-0.10.2"
+const CompilerVersion = "kuda-0.10.3"
 
 func init() {
 	// Register all concrete ir.Stmt implementations for lossless gob round-tripping.
@@ -36,6 +36,7 @@ func init() {
 	gob.Register(&ir.Continue{})
 	gob.Register(&ir.Return{})
 	gob.Register(&ir.Fail{})
+	gob.Register(&ir.TraceAppend{})
 	gob.Register(&ir.Defer{})
 	gob.Register(&ir.ArenaBlock{})
 	gob.Register(&ir.RforkBlock{})
@@ -81,6 +82,9 @@ func init() {
 	gob.Register(&ir.ChanMake{})
 	gob.Register(&ir.RecvExpr{})
 	gob.Register(&ir.TryExpr{})
+	gob.Register(&ir.ResultMake{})
+	gob.Register(&ir.ResultTag{})
+	gob.Register(&ir.ResultPayload{})
 	gob.Register(&ir.HostGetProp{})
 	gob.Register(&ir.HostGetIndex{})
 	gob.Register(&ir.HostCallMethod{})

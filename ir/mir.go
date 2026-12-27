@@ -253,8 +253,9 @@ type Module struct {
 	CodeDigest      string        `json:"code_digest,omitempty"`
 	Package         string        `json:"package"`
 	SourceFile      string        `json:"source_file,omitempty"`
-	Structs         []*StructDef  `json:"structs,omitempty"`
-	Enums           []*EnumDef    `json:"enums,omitempty"`
+	Structs         []*StructDef   `json:"structs,omitempty"`
+	Enums           []*EnumDef     `json:"enums,omitempty"`
+	ErrorSets       []*ErrorSetDef `json:"error_sets,omitempty"`
 	Caps            []*CapDecl    `json:"caps,omitempty"`
 	Consts          []*ConstDef   `json:"consts,omitempty"`
 	Globals         []*Global     `json:"globals,omitempty"`
@@ -891,11 +892,57 @@ type RecvExpr struct {
 func (e *RecvExpr) Type() Type { return e.Ty }
 
 type TryExpr struct {
-	Operand Expr
-	Ty      Type
+	Operand      Expr
+	Ty           Type
+	TagMap       []uint32 `json:"tag_map,omitempty"` // src tag -> dst tag (0 unused); empty means identity
+	TraceBuf     Expr     `json:"trace_buf,omitempty"`
+	TraceTextOff uint32   `json:"trace_text_off,omitempty"`
+	TraceTextLen uint32   `json:"trace_text_len,omitempty"`
+	TraceText    string   `json:"trace_text,omitempty"`
 }
 
 func (e *TryExpr) Type() Type { return e.Ty }
+
+// ResultMake constructs a typed error-set result value (Ok when Ok==true / Member==0,
+// or error member 1..N when Ok==false).
+type ResultMake struct {
+	Ok     bool
+	Member uint32
+	Value  Expr
+	Ty     Type
+}
+
+func (e *ResultMake) Type() Type { return e.Ty }
+
+// ResultTag reads the outer tag (0 = Ok, 1..N = sorted error member) of a typed error-set result.
+type ResultTag struct {
+	Base Expr
+	Ty   Type
+}
+
+func (e *ResultTag) Type() Type { return e.Ty }
+
+// ResultPayload extracts the Ok value (Member==0) or error member payload (Member>=1)
+// from a typed error-set result.
+type ResultPayload struct {
+	Base   Expr
+	Member uint32
+	Ty     Type
+}
+
+func (e *ResultPayload) Type() Type { return e.Ty }
+
+// TraceAppend appends a static UTF-8 context literal ([u16 LE len][bytes]) into a
+// caller-owned ErrorTrace buffer, setting truncated=true if insufficient space.
+type TraceAppend struct {
+	Pos        Pos
+	Buffer     Expr
+	TextOffset uint32
+	TextLen    uint32
+	Text       string
+}
+
+func (s *TraceAppend) StmtPos() Pos { return s.Pos }
 
 type HostGetProp struct {
 	Obj  Expr
@@ -1070,6 +1117,13 @@ func (m *Module) DCE(target Target, onlyExports ...string) *Module {
 			scanExpr(ex.Channel)
 		case *TryExpr:
 			scanExpr(ex.Operand)
+			scanExpr(ex.TraceBuf)
+		case *ResultMake:
+			scanExpr(ex.Value)
+		case *ResultTag:
+			scanExpr(ex.Base)
+		case *ResultPayload:
+			scanExpr(ex.Base)
 		case *HostGetProp:
 			scanExpr(ex.Obj)
 		case *HostGetIndex:
@@ -1143,6 +1197,8 @@ func (m *Module) DCE(target Target, onlyExports ...string) *Module {
 				scanExpr(s.Val)
 			case *Fail:
 				scanExpr(s.Val)
+			case *TraceAppend:
+				scanExpr(s.Buffer)
 			case *Defer:
 				scanStmts(s.Body)
 			case *ArenaBlock:
@@ -1191,6 +1247,7 @@ func (m *Module) DCE(target Target, onlyExports ...string) *Module {
 		SourceFile:      m.SourceFile,
 		Structs:         m.Structs,
 		Enums:           m.Enums,
+		ErrorSets:       m.ErrorSets,
 		Caps:            m.Caps,
 		Consts:          m.Consts,
 		Verifies:        m.Verifies,
@@ -1296,6 +1353,13 @@ func (f *Func) DirectCallees() []string {
 			walkE(ex.Channel)
 		case *TryExpr:
 			walkE(ex.Operand)
+			walkE(ex.TraceBuf)
+		case *ResultMake:
+			walkE(ex.Value)
+		case *ResultTag:
+			walkE(ex.Base)
+		case *ResultPayload:
+			walkE(ex.Base)
 		case *HostGetProp:
 			walkE(ex.Obj)
 		case *HostGetIndex:
@@ -1367,6 +1431,8 @@ func (f *Func) DirectCallees() []string {
 				walkE(s.Val)
 			case *Fail:
 				walkE(s.Val)
+			case *TraceAppend:
+				walkE(s.Buffer)
 			case *Defer:
 				walkS(s.Body)
 			case *ArenaBlock:

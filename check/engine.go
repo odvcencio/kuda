@@ -348,6 +348,17 @@ func buildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer, module string
 					out = append(out, checkDecl(d, fi, src, idx.resolveScopeExport, nil)...)
 				}
 				out = append(out, checkUnusedImportsFile(fi, src)...)
+				if strings.Contains(string(src), "!") || strings.Contains(string(src), "@trace") {
+					if af, _, perr := frontend.Parse(p, src); perr == nil && af != nil {
+						_, ediags := frontend.CheckErrorUnions(af)
+						for _, ed := range ediags {
+							out = append(out, FileDiag{
+								File: p,
+								Diag: ed,
+							})
+						}
+					}
+				}
 				fileDiags[i] = out
 			}
 		}()
@@ -3045,6 +3056,9 @@ func fixedWirePrimitiveSize(t string) (uint32, bool) {
 }
 
 func builtinMethodReturn(recvTy, method, expected string) string {
+	if method == "context" && (strings.Contains(recvTy, "!") || strings.HasPrefix(recvTy, "!")) {
+		return recvTy
+	}
 	if strings.HasPrefix(recvTy, "?") {
 		if recvTy == "str" {
 			switch method {

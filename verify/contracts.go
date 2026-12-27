@@ -1295,6 +1295,13 @@ func collectAddrTakenLocals(fn *ir.Func) map[int]bool {
 			}
 		case *ir.TryExpr:
 			walkE(ex.Operand)
+			walkE(ex.TraceBuf)
+		case *ir.ResultMake:
+			walkE(ex.Value)
+		case *ir.ResultTag:
+			walkE(ex.Base)
+		case *ir.ResultPayload:
+			walkE(ex.Base)
 		}
 	}
 	walkS = func(stmts []ir.Stmt) {
@@ -1342,6 +1349,8 @@ func collectAddrTakenLocals(fn *ir.Func) map[int]bool {
 				walkE(s.Val)
 			case *ir.Fail:
 				walkE(s.Val)
+			case *ir.TraceAppend:
+				walkE(s.Buffer)
 			case *ir.Defer:
 				walkS(s.Body)
 			case *ir.ArenaBlock:

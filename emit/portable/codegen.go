@@ -52,6 +52,7 @@ type features struct {
 	atomic     bool
 	runtimePkg bool
 	arena      bool
+	trace      bool
 	plan9NS    bool
 	strOps     bool
 	printOps   bool
@@ -252,6 +253,17 @@ func (cg *codegen) collectReachable() {
 			scanExpr(ex.Channel)
 		case *ir.TryExpr:
 			scanExpr(ex.Operand)
+			if ex.TraceBuf != nil {
+				cg.feat.trace = true
+				scanExpr(ex.TraceBuf)
+			}
+		case *ir.ResultMake:
+			cg.registerType(ex.Ty)
+			scanExpr(ex.Value)
+		case *ir.ResultTag:
+			scanExpr(ex.Base)
+		case *ir.ResultPayload:
+			scanExpr(ex.Base)
 		case *ir.HostGetProp:
 			scanExpr(ex.Obj)
 		case *ir.Call:
@@ -318,6 +330,9 @@ func (cg *codegen) collectReachable() {
 				scanExpr(s.Val)
 			case *ir.Fail:
 				scanExpr(s.Val)
+			case *ir.TraceAppend:
+				cg.feat.trace = true
+				scanExpr(s.Buffer)
 			case *ir.Defer:
 				scanStmts(s.Body)
 			case *ir.ArenaBlock:
@@ -551,6 +566,8 @@ func (cg *codegen) typeKey(t ir.Type) string {
 			erk = cg.typeKey(*t.ErrType)
 		}
 		return "res_" + ek + "_" + erk
+	case ir.TypeErrorSet:
+		return "es_" + sanitizeIdent(strings.ReplaceAll(t.Name, "|", "__"))
 	case ir.TypeSlice:
 		if t.Elem == nil {
 			return "sl_any"
@@ -1503,12 +1520,49 @@ func (cg *codegen) emitTypes(b *strings.Builder) {
 	sort.Strings(resKeys)
 	for _, k := range resKeys {
 		t := cg.resTypes[k]
+		if ir.IsTypedErrorResult(t) {
+			var es *ir.ErrorSetDef
+			for _, e := range cg.mod.ErrorSets {
+				if e.Name == t.ErrType.Name {
+					es = e
+					break
+				}
+			}
+			tagGo := "uint8"
+			if es != nil && len(es.Members) > 255 {
+				tagGo = "uint32"
+			}
+			fmt.Fprintf(b, "type kd_%s struct {\n\tTag %s\n", k, tagGo)
+			if t.Elem != nil && t.Elem.Kind != ir.TypeVoid {
+				fmt.Fprintf(b, "\tOk %s\n", cg.goType(*t.Elem))
+			}
+			if es != nil {
+				for i, m := range es.Members {
+					if m.Kind != ir.TypeVoid {
+						fmt.Fprintf(b, "\tE%d %s\n", es.Tags[i], cg.goType(m))
+					}
+				}
+			}
+			b.WriteString("}\n\n")
+			continue
+		}
 		errGo := cg.resErrGoType(t)
 		if t.Elem == nil || t.Elem.Kind == ir.TypeVoid {
 			fmt.Fprintf(b, "type kd_%s struct {\n\tErr %s\n}\n\n", k, errGo)
 		} else {
 			fmt.Fprintf(b, "type kd_%s struct {\n\tVal %s\n\tErr %s\n}\n\n", k, cg.goType(*t.Elem), errGo)
 		}
+	}
+	if cg.feat.trace {
+		b.WriteString("func kdTraceAppend(tr *kdS_ErrorTrace, msg string) {\n")
+		b.WriteString("\tneed := uint64(len(msg)) + 2\n")
+		b.WriteString("\tif uint64(tr.Used)+need > uint64(len(tr.Bytes)) || len(msg) > 65535 {\n")
+		b.WriteString("\t\ttr.Truncated = true\n\t\treturn\n\t}\n")
+		b.WriteString("\toff := int(tr.Used)\n")
+		b.WriteString("\ttr.Bytes[off] = byte(len(msg) & 0xff)\n")
+		b.WriteString("\ttr.Bytes[off+1] = byte((len(msg) >> 8) & 0xff)\n")
+		b.WriteString("\tcopy(tr.Bytes[off+2:], msg)\n")
+		b.WriteString("\ttr.Used += uint32(need)\n}\n\n")
 	}
 }
 
@@ -1654,9 +1708,16 @@ func (cg *codegen) emitEntryMain(b *strings.Builder) {
 		fmt.Fprintf(b, "\t%s()\n", fnName)
 	case mf.Ret.Kind == ir.TypeResult:
 		fmt.Fprintf(b, "\tr := %s()\n", fnName)
-		b.WriteString("\tif r.Err != 0 {\n\t\tos.Exit(int(r.Err))\n\t}\n")
-		if mf.Ret.Elem != nil && mf.Ret.Elem.IsInteger() {
-			b.WriteString("\tif r.Val != 0 {\n\t\tos.Exit(int(r.Val))\n\t}\n")
+		if ir.IsTypedErrorResult(mf.Ret) {
+			b.WriteString("\tif r.Tag != 0 {\n\t\tos.Exit(int(r.Tag))\n\t}\n")
+			if mf.Ret.Elem != nil && mf.Ret.Elem.IsInteger() {
+				b.WriteString("\tif r.Ok != 0 {\n\t\tos.Exit(int(r.Ok))\n\t}\n")
+			}
+		} else {
+			b.WriteString("\tif r.Err != 0 {\n\t\tos.Exit(int(r.Err))\n\t}\n")
+			if mf.Ret.Elem != nil && mf.Ret.Elem.IsInteger() {
+				b.WriteString("\tif r.Val != 0 {\n\t\tos.Exit(int(r.Val))\n\t}\n")
+			}
 		}
 	case mf.Ret.IsInteger():
 		fmt.Fprintf(b, "\tif rc := %s(); rc != 0 {\n\t\tos.Exit(int(rc))\n\t}\n", fnName)
@@ -1699,7 +1760,7 @@ func (cg *codegen) emitFunc(b *strings.Builder, fn *ir.Func) error {
 		fmt.Fprintf(b, "\tdefer kdDiskScope%d.Add(^uint64(0))\n", lim)
 	}
 	if cleanup {
-		fe.cleanup = gocleanup.Begin(b, fn.Ret.Kind == ir.TypeResult)
+		fe.cleanup = gocleanup.BeginTyped(b, fn.Ret.Kind == ir.TypeResult, ir.IsTypedErrorResult(fn.Ret))
 	}
 	for _, p := range fn.Params {
 		fmt.Fprintf(b, "\t_ = %s\n", fe.localVar(p.ID))
@@ -2006,7 +2067,10 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 		if err != nil {
 			return err
 		}
-		if fe.fn.Ret.Kind == ir.TypeResult {
+		if ir.IsTypedErrorResult(fe.fn.Ret) && s.Val != nil && ir.IsTypedErrorResult(s.Val.Type()) {
+			fe.indent(depth)
+			fmt.Fprintf(fe.b, "return %s\n", v)
+		} else if fe.fn.Ret.Kind == ir.TypeResult {
 			errGo := fe.cg.resErrGoType(fe.fn.Ret)
 			rt := fe.cg.goType(fe.fn.Ret)
 			fe.indent(depth)
@@ -2015,6 +2079,13 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 			fe.indent(depth)
 			fmt.Fprintf(fe.b, "return %s\n", fe.coerce(fe.fn.Ret, s.Val, v))
 		}
+	case *ir.TraceAppend:
+		buf, err := fe.emitExpr(s.Buffer, depth)
+		if err != nil {
+			return err
+		}
+		fe.indent(depth)
+		fmt.Fprintf(fe.b, "kdTraceAppend(%s, %q)\n", buf, s.Text)
 	case *ir.Defer:
 		if fe.cleanup != nil {
 			gocleanup.Register(fe.b, s)
@@ -2537,6 +2608,41 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 			return "", err
 		}
 		return fmt.Sprintf("(<-%s)", ch), nil
+	case *ir.ResultMake:
+		rt := fe.cg.goType(x.Ty)
+		if x.Ok {
+			if x.Value == nil || x.Value.Type().Kind == ir.TypeVoid {
+				return rt + "{Tag: 0}", nil
+			}
+			v, err := fe.emitExpr(x.Value, depth)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("%s{Tag: 0, Ok: %s}", rt, v), nil
+		}
+		if x.Value == nil || x.Value.Type().Kind == ir.TypeVoid {
+			return fmt.Sprintf("%s{Tag: %d}", rt, x.Member), nil
+		}
+		v, err := fe.emitExpr(x.Value, depth)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%s{Tag: %d, E%d: %s}", rt, x.Member, x.Member, v), nil
+	case *ir.ResultTag:
+		b, err := fe.emitExpr(x.Base, depth)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("(%s).Tag", b), nil
+	case *ir.ResultPayload:
+		b, err := fe.emitExpr(x.Base, depth)
+		if err != nil {
+			return "", err
+		}
+		if x.Member == 0 {
+			return fmt.Sprintf("(%s).Ok", b), nil
+		}
+		return fmt.Sprintf("(%s).E%d", b, x.Member), nil
 	case *ir.TryExpr:
 		op, err := fe.emitExpr(x.Operand, depth)
 		if err != nil {
@@ -2545,6 +2651,61 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 		tmp := fe.cg.nextTmp()
 		fe.indent(depth)
 		fmt.Fprintf(fe.b, "%s := %s\n", tmp, op)
+		opTy := x.Operand.Type()
+		if ir.IsTypedErrorResult(opTy) || ir.IsTypedErrorResult(fe.fn.Ret) {
+			errCond := tmp + ".Tag != 0"
+			if !ir.IsTypedErrorResult(opTy) {
+				errCond = tmp + ".Err != 0"
+			}
+			fe.indent(depth)
+			fmt.Fprintf(fe.b, "if %s {\n", errCond)
+			if x.TraceBuf != nil {
+				tb, terr := fe.emitExpr(x.TraceBuf, depth+1)
+				if terr != nil {
+					return "", terr
+				}
+				fe.indent(depth + 1)
+				fmt.Fprintf(fe.b, "kdTraceAppend(%s, %q)\n", tb, x.TraceText)
+			}
+			if ir.IsTypedErrorResult(fe.fn.Ret) {
+				rt := fe.cg.goType(fe.fn.Ret)
+				if !ir.IsTypedErrorResult(opTy) && len(x.TagMap) > 1 {
+					dstTag := x.TagMap[1]
+					fe.indent(depth + 1)
+					fmt.Fprintf(fe.b, "return %s{Tag: %d, E%d: %s.Err}\n", rt, dstTag, dstTag, tmp)
+				} else if len(x.TagMap) > 0 {
+					fe.indent(depth + 1)
+					fmt.Fprintf(fe.b, "switch %s.Tag {\n", tmp)
+					for srcTag := 1; srcTag < len(x.TagMap); srcTag++ {
+						dstTag := x.TagMap[srcTag]
+						if dstTag == 0 {
+							continue
+						}
+						fe.indent(depth + 1)
+						fmt.Fprintf(fe.b, "case %d: return %s{Tag: %d, E%d: %s.E%d}\n", srcTag, rt, dstTag, dstTag, tmp, srcTag)
+					}
+					fe.indent(depth + 1)
+					fmt.Fprintf(fe.b, "default: return %s{Tag: %s.Tag}\n", rt, tmp)
+					fe.indent(depth + 1)
+					fe.b.WriteString("}\n")
+				} else {
+					fe.indent(depth + 1)
+					fmt.Fprintf(fe.b, "return %s\n", tmp)
+				}
+			} else {
+				fe.indent(depth + 1)
+				fmt.Fprintf(fe.b, "return %s\n", fe.cg.zeroVal(fe.fn.Ret))
+			}
+			fe.indent(depth)
+			fe.b.WriteString("}\n")
+			if x.Ty.Kind == ir.TypeVoid {
+				return "", nil
+			}
+			if !ir.IsTypedErrorResult(opTy) {
+				return tmp + ".Val", nil
+			}
+			return tmp + ".Ok", nil
+		}
 		fe.indent(depth)
 		if fe.fn.Ret.Kind == ir.TypeResult {
 			errGo := fe.cg.resErrGoType(fe.fn.Ret)

@@ -893,6 +893,7 @@ type MatchPattern struct {
 	EnumName string
 	Variant  string
 	Bindings []string
+	Record   bool // true for `{ field, ... }` record patterns, false for `( a, ... )` positional
 	Lit      Expr
 	Ident    string
 	Alts     []MatchPattern

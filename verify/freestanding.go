@@ -737,7 +737,11 @@ func (sc *fsScanner) scanStmt(st ir.Stmt) fsScanState {
 		sc.scanExpr(s.Val, s.Pos)
 	case *ir.Fail:
 		sc.scanExpr(s.Val, s.Pos)
-		sc.addPanic(fmt.Sprintf("fail at line %d", s.Pos.Line))
+		if !ir.IsTypedErrorResult(s.Val.Type()) {
+			sc.addPanic(fmt.Sprintf("fail at line %d", s.Pos.Line))
+		}
+	case *ir.TraceAppend:
+		sc.scanExpr(s.Buffer, s.Pos)
 	case *ir.Defer:
 		merge(sc.scanBlock(s.Body))
 	case *ir.ArenaBlock:
@@ -880,6 +884,15 @@ func (sc *fsScanner) scanExpr(ex ir.Expr, pos ir.Pos) {
 		sc.scanExpr(x.Channel, pos)
 	case *ir.TryExpr:
 		sc.scanExpr(x.Operand, pos)
+		if x.TraceBuf != nil {
+			sc.scanExpr(x.TraceBuf, pos)
+		}
+	case *ir.ResultMake:
+		sc.scanExpr(x.Value, pos)
+	case *ir.ResultTag:
+		sc.scanExpr(x.Base, pos)
+	case *ir.ResultPayload:
+		sc.scanExpr(x.Base, pos)
 	case *ir.HostGetProp:
 		sc.scanExpr(x.Obj, pos)
 	case *ir.HostGetIndex:

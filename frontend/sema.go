@@ -37,6 +37,7 @@ type CheckedFile struct {
 	Aliases          map[string]ir.Type
 	Structs          map[string]*ir.StructDef
 	Enums            map[string]*ir.EnumDef
+	ErrorSets        map[string]*ir.ErrorSetDef
 	Caps             map[string]*ir.CapDecl
 	Consts           map[string]*ir.ConstDef
 	Globals          map[string]*ir.Global
@@ -45,6 +46,7 @@ type CheckedFile struct {
 	ExprTypes        map[Expr]ir.Type
 	StructOrder      []*ir.StructDef
 	EnumOrder        []*ir.EnumDef
+	ErrorSetOrder    []*ir.ErrorSetDef
 	CapOrder         []*ir.CapDecl
 	ConstOrder       []*ir.ConstDef
 	GlobalOrder      []*ir.Global
@@ -52,6 +54,7 @@ type CheckedFile struct {
 	MonoFuncs        []*FnDecl
 	CallTargets      map[*CallExpr]string
 	StructLitTypes   map[*StructLitExpr]string
+	EnumStructLits   map[*StructLitExpr]*EnumStructLitInfo
 	EnumLitTypes     map[*ScopedIdentExpr]string
 	DotEnumTypes     map[*DotEnumExpr]string
 	MatchEnumTypes   map[*MatchExpr]string
@@ -75,6 +78,16 @@ type CheckedFile struct {
 	ConstGenericEnv  *ConstGenericEnv
 	ErrorUnionInfo   *ErrorUnionInfo
 	TraitEnv         *TraitEnv
+}
+
+// EnumStructLitInfo records a resolved named-payload enum variant constructor
+// written with struct-literal syntax `Enum.Variant.{field: value, ...}`.
+type EnumStructLitInfo struct {
+	EnumName string
+	Variant  string
+	Tag      int64
+	Fields   []string // declared PayloadFields order
+	Ty       ir.Type
 }
 
 // MethodInfo describes a resolved inherent receiver method (`fn (self: &T) m(...)`).
@@ -195,6 +208,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 			Aliases:          make(map[string]ir.Type),
 			Structs:          make(map[string]*ir.StructDef),
 			Enums:            make(map[string]*ir.EnumDef),
+			ErrorSets:        make(map[string]*ir.ErrorSetDef),
 			Caps:             make(map[string]*ir.CapDecl),
 			Consts:           make(map[string]*ir.ConstDef),
 			Globals:          make(map[string]*ir.Global),
@@ -203,6 +217,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 			ExprTypes:        make(map[Expr]ir.Type),
 			CallTargets:      make(map[*CallExpr]string),
 			StructLitTypes:   make(map[*StructLitExpr]string),
+			EnumStructLits:   make(map[*StructLitExpr]*EnumStructLitInfo),
 			EnumLitTypes:     make(map[*ScopedIdentExpr]string),
 			DotEnumTypes:     make(map[*DotEnumExpr]string),
 			MatchEnumTypes:   make(map[*MatchExpr]string),
@@ -310,6 +325,8 @@ func detectPhase15Features(file *File) phase15Features {
 				ft.hasLinear = true
 			case "audited_unsafe":
 				ft.hasUnsafe = true
+			case "trace":
+				ft.hasErrUnion = true
 			}
 		}
 	}
@@ -1099,7 +1116,7 @@ func (c *checker) parseFnAttrs(attrs []Attr, fnName string) (ir.Target, string, 
 			} else {
 				names = append(names, a.Name)
 			}
-		case "law", "equiv_to":
+		case "law", "equiv_to", "trace":
 			var parts []string
 			for _, arg := range a.Args {
 				if arg.Key != "" {
@@ -1254,6 +1271,10 @@ func (c *checker) resolveTypeInner(tr *TypeRef) ir.Type {
 		if tr.Name == "Errno" {
 			return ir.TyI32
 		}
+		if tr.Name == "ErrorTrace" {
+			c.ensureErrorTraceStruct()
+			return ir.StructType("ErrorTrace")
+		}
 		c.errf(tr.Pos, "KD2005", "", "unknown type %q", tr.Name)
 		return ir.TyInvalid
 	case "slice":
@@ -1280,7 +1301,9 @@ func (c *checker) resolveTypeInner(tr *TypeRef) ir.Type {
 		return ir.ResultOf(c.resolveType(tr.Elem), nil)
 	case "err_union":
 		if tr.ErrUnion != nil {
-			return ir.ResultOf(c.resolveType(tr.ErrUnion.OkType), nil)
+			okTy := c.resolveType(tr.ErrUnion.OkType)
+			esTy := c.resolveErrorSet(tr.ErrUnion)
+			return ir.ResultOf(okTy, &esTy)
 		}
 		return ir.ResultOf(c.resolveType(tr.Elem), nil)
 	case "const_int":
@@ -1878,7 +1901,24 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		}
 
 	case *FailStmt:
-		if s.Value != nil {
+		if ir.IsTypedErrorResult(ctx.sig.Ret) {
+			es := c.cf.ErrorSets[ctx.sig.Ret.ErrType.Name]
+			if s.Value != nil {
+				vTy := c.checkExpr(s.Value, ctx, ir.TyInvalid)
+				if es != nil {
+					memberName := vTy.String()
+					if vTy.Kind == ir.TypeEnum || vTy.Kind == ir.TypeStruct {
+						memberName = vTy.Name
+					} else if vTy.IsInteger() {
+						memberName = "Errno"
+					}
+					if !es.HasMember(memberName) && !es.HasMember(vTy.Name) {
+						c.errf(s.Pos, "KD3210", "widen the function's return error set to include "+memberName,
+							"error type %s is not declared in return error set %s", memberName, es.Name)
+					}
+				}
+			}
+		} else if s.Value != nil {
 			c.checkExpr(s.Value, ctx, ir.TyI32)
 		}
 
@@ -2192,9 +2232,10 @@ func (c *checker) checkIfExpr(ctx *fnCheckCtx, ie *IfExpr, expected ir.Type) ir.
 func (c *checker) checkMatchExpr(ctx *fnCheckCtx, me *MatchExpr, expected ir.Type) ir.Type {
 	scrutTy := c.checkExpr(me.Scrutinee, ctx, ir.TyInvalid)
 
-	// Exhaustive enum match checking!
+	// Exhaustive enum & typed error-set match checking!
 	var enumDef *ir.EnumDef
 	var enumBase string
+	var errSetDef *ir.ErrorSetDef
 	if scrutTy.Kind == ir.TypeEnum {
 		enumDef = c.cf.Enums[scrutTy.Name]
 		if enumDef != nil {
@@ -2203,6 +2244,8 @@ func (c *checker) checkMatchExpr(ctx *fnCheckCtx, me *MatchExpr, expected ir.Typ
 				enumBase = info.base
 			}
 		}
+	} else if ir.IsTypedErrorResult(scrutTy) {
+		errSetDef = c.cf.ErrorSets[scrutTy.ErrType.Name]
 	}
 
 	covered := make(map[string]bool)
@@ -2230,6 +2273,87 @@ func (c *checker) checkMatchExpr(ctx *fnCheckCtx, me *MatchExpr, expected ir.Typ
 				collectPat(alt, guarded, sc)
 			}
 		case "variant":
+			if errSetDef != nil {
+				normEnum := strings.ReplaceAll(pat.EnumName, "::", ".")
+				if (normEnum == "Result" && pat.Variant == "Ok") || (normEnum == "" && pat.Variant == "Ok") {
+					if len(pat.Bindings) == 1 && pat.Bindings[0] != "_" && sc != nil && scrutTy.Elem != nil {
+						b := &varBinding{name: pat.Bindings[0], ty: *scrutTy.Elem, pos: pat.Pos, arenaDepth: ctx.curArena, declDepth: ctx.curArena}
+						sc.vars[pat.Bindings[0]] = b
+						sc.order = append(sc.order, b)
+					}
+					return
+				}
+				if normEnum == "" && pat.Variant == "Errno" && errSetDef.HasMember("Errno") {
+					if len(pat.Bindings) == 1 && pat.Bindings[0] != "_" && sc != nil {
+						b := &varBinding{name: pat.Bindings[0], ty: ir.TyI32, pos: pat.Pos, arenaDepth: ctx.curArena, declDepth: ctx.curArena}
+						sc.vars[pat.Bindings[0]] = b
+						sc.order = append(sc.order, b)
+					}
+					return
+				}
+				if (normEnum == "Result" && pat.Variant == "Err") || (normEnum == "Err") || (normEnum == "" && pat.Variant == "Err") {
+					if len(pat.Bindings) == 1 && pat.Bindings[0] != "_" && sc != nil {
+						var bt ir.Type = ir.TyI32
+						if len(errSetDef.Members) == 1 {
+							bt = errSetDef.Members[0]
+						}
+						b := &varBinding{name: pat.Bindings[0], ty: bt, pos: pat.Pos, arenaDepth: ctx.curArena, declDepth: ctx.curArena}
+						sc.vars[pat.Bindings[0]] = b
+						sc.order = append(sc.order, b)
+					}
+					return
+				}
+				if ed := c.cf.Enums[normEnum]; ed != nil && errSetDef.HasMember(normEnum) {
+					v, ok := ed.ByName[pat.Variant]
+					if !ok {
+						c.errf(pat.Pos, "KD2302", "", "unknown variant %q on enum %s", pat.Variant, ed.Name)
+						return
+					}
+					if len(pat.Bindings) > len(v.Members()) {
+						c.errf(pat.Pos, "KD2040", "", "too many bindings for %s.%s", ed.Name, pat.Variant)
+					} else if sc != nil {
+						for idx, bname := range pat.Bindings {
+							if bname == "_" {
+								continue
+							}
+							var field ir.FieldLayout
+							var found bool
+							if pat.Record {
+								for _, pf := range v.PayloadFields {
+									if pf.Name == bname {
+										field = pf
+										found = true
+										break
+									}
+								}
+							} else {
+								field, found = v.Binding(idx, bname)
+							}
+							if !found {
+								c.errf(pat.Pos, "KD2302", "", "unknown field %s in %s.%s", bname, ed.Name, pat.Variant)
+								continue
+							}
+							b := &varBinding{name: bname, ty: field.Type, pos: pat.Pos, arenaDepth: ctx.curArena, declDepth: ctx.curArena}
+							sc.vars[bname] = b
+							sc.order = append(sc.order, b)
+						}
+					}
+					return
+				}
+				if errSetDef.HasMember(pat.Variant) && normEnum == "" {
+					if len(pat.Bindings) == 1 && pat.Bindings[0] != "_" && sc != nil {
+						if tag, ok := errSetDef.MemberTag(pat.Variant); ok {
+							if mt, mok := errSetDef.MemberByTag(tag); mok {
+								b := &varBinding{name: pat.Bindings[0], ty: mt, pos: pat.Pos, arenaDepth: ctx.curArena, declDepth: ctx.curArena}
+								sc.vars[pat.Bindings[0]] = b
+								sc.order = append(sc.order, b)
+							}
+						}
+					}
+					return
+				}
+				return
+			}
 			if enumDef != nil {
 				if pat.EnumName != "" && pat.EnumName != enumDef.Name && pat.EnumName != enumBase {
 					c.errf(pat.Pos, "KD2302", "", "match arm pattern %s.%s does not match scrutinee enum %s", pat.EnumName, pat.Variant, enumDef.Name)
@@ -2246,7 +2370,19 @@ func (c *checker) checkMatchExpr(ctx *fnCheckCtx, me *MatchExpr, expected ir.Typ
 							if bname == "_" {
 								continue
 							}
-							field, found := v.Binding(idx, bname)
+							var field ir.FieldLayout
+							var found bool
+							if pat.Record {
+								for _, pf := range v.PayloadFields {
+									if pf.Name == bname {
+										field = pf
+										found = true
+										break
+									}
+								}
+							} else {
+								field, found = v.Binding(idx, bname)
+							}
 							if !found {
 								c.errf(pat.Pos, "KD2302", "", "unknown field %s in %s.%s", bname, enumDef.Name, pat.Variant)
 								continue
@@ -2728,6 +2864,50 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 		ty = ir.ChanOf(c.resolveType(ex.ElemType))
 
 	case *StructLitExpr:
+		if ex.TypeName == "ErrorTrace" {
+			c.ensureErrorTraceStruct()
+		}
+		if eName, vName, isEnumVar := splitEnumVariantName(ex.TypeName); isEnumVar {
+			if ed, eok := c.lookupEnumByMaybeQualified(eName); eok {
+				if v, vok := ed.ByName[vName]; vok {
+					ordered := make([]string, len(v.PayloadFields))
+					fieldMap := make(map[string]ir.FieldLayout, len(v.PayloadFields))
+					for i, pf := range v.PayloadFields {
+						ordered[i] = pf.Name
+						fieldMap[pf.Name] = pf
+					}
+					seen := make(map[string]bool, len(ex.Fields))
+					for _, fi := range ex.Fields {
+						if pf, fok := fieldMap[fi.Name]; fok {
+							seen[fi.Name] = true
+							vt, fd := c.checkExprWithDepth(fi.Value, ctx, pf.Type)
+							if len(c.borrowShape(pf.Type)) > 0 {
+								depth = maxInt(depth, fd)
+							}
+							c.checkAssignable(fi.Pos, pf.Type, vt, ed.Name+"."+v.Name+"."+fi.Name)
+						} else {
+							c.checkExpr(fi.Value, ctx, ir.TyInvalid)
+							c.errf(fi.Pos, "KD3210", "", "enum variant %s.%s has no field %q", ed.Name, v.Name, fi.Name)
+						}
+					}
+					for _, pf := range v.PayloadFields {
+						if !seen[pf.Name] {
+							c.errf(ex.Pos, "KD3210", "supply field "+pf.Name, "missing payload field %q in %s.%s", pf.Name, ed.Name, v.Name)
+						}
+					}
+					ety := ir.EnumType(ed.Name, ed.Repr)
+					c.cf.EnumStructLits[ex] = &EnumStructLitInfo{
+						EnumName: ed.Name,
+						Variant:  v.Name,
+						Tag:      v.Discriminant,
+						Fields:   ordered,
+						Ty:       ety,
+					}
+					ty = ety
+					break
+				}
+			}
+		}
 		if resolvedName, handled := c.tryResolveGenericStructLit(ex, ctx, expected); handled {
 			if resolvedName != "" {
 				c.cf.StructLitTypes[ex] = resolvedName
@@ -2955,6 +3135,13 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 				c.cf.StructOrder = append(c.cf.StructOrder, pair)
 			}
 			return c.numericArgs(ex, ctx, fe.Field, sig, 0), 0
+		}
+		// Caller-buffered error context propagation: res.context("static literal")
+		if recvTy.Kind == ir.TypeResult && fe.Field == "context" {
+			for _, a := range ex.Args {
+				c.checkExpr(a, ctx, ir.TyInvalid)
+			}
+			return recvTy, recvDepth
 		}
 		// First-class ?T Optional ergonomics: is_some(), is_none(), unwrap_or(fallback).
 		if recvTy.Kind == ir.TypeOptional && recvTy.Elem != nil {
@@ -3493,6 +3680,25 @@ func (c *checker) checkAssignable(pos ir.Pos, want, got ir.Type, context string)
 	}
 	if want.Kind == ir.TypeResult && want.Elem != nil && want.Elem.Equal(got) {
 		return
+	}
+	if ir.IsTypedErrorResult(want) && ir.IsTypedErrorResult(got) && want.Elem != nil && got.Elem != nil && want.Elem.Equal(*got.Elem) {
+		if want.ErrType.Name == got.ErrType.Name {
+			return
+		}
+		wantES := c.cf.ErrorSets[want.ErrType.Name]
+		gotES := c.cf.ErrorSets[got.ErrType.Name]
+		if wantES != nil && gotES != nil {
+			allOk := true
+			for _, m := range gotES.Members {
+				if !wantES.HasMember(m.String()) && !wantES.HasMember(m.Name) {
+					allOk = false
+					break
+				}
+			}
+			if allOk {
+				return
+			}
+		}
 	}
 	// Allow immutable slice view of mutable slice ([]mut T -> []T) or array ([N]T -> []T).
 	if want.Kind == ir.TypeSlice && !want.Mutable && got.Kind == ir.TypeSlice && want.Elem != nil && got.Elem != nil && want.Elem.Equal(*got.Elem) {
@@ -4678,6 +4884,103 @@ func (c *checker) lookupStructByMaybeQualified(name string) (*ir.StructDef, bool
 		}
 	}
 	return nil, false
+}
+
+func (c *checker) lookupEnumByMaybeQualified(name string) (*ir.EnumDef, bool) {
+	norm := strings.ReplaceAll(name, "::", ".")
+	if ed, ok := c.cf.Enums[norm]; ok {
+		return ed, true
+	}
+	if idx := strings.LastIndexByte(norm, '.'); idx >= 0 {
+		if ed, ok := c.cf.Enums[norm[idx+1:]]; ok {
+			return ed, true
+		}
+	}
+	return nil, false
+}
+
+func (c *checker) ensureErrorTraceStruct() {
+	if _, ok := c.cf.Structs["ErrorTrace"]; ok {
+		return
+	}
+	sd := &ir.StructDef{
+		Name: "ErrorTrace",
+		Fields: []ir.FieldLayout{
+			{Name: "bytes", Type: ir.SliceOf(ir.TyU8, true)},
+			{Name: "used", Type: ir.TyU32},
+			{Name: "truncated", Type: ir.TyBool},
+		},
+	}
+	_ = sd.ComputeLayout(c.cf.PtrSize, c.cf.Structs, c.cf.Enums)
+	c.cf.Structs["ErrorTrace"] = sd
+	c.cf.StructOrder = append(c.cf.StructOrder, sd)
+}
+
+func (c *checker) resolveErrorSet(eu *ErrorUnionType) ir.Type {
+	seen := make(map[string]ir.Type)
+	var flatten func(tr *TypeRef)
+	flatten = func(tr *TypeRef) {
+		if tr == nil {
+			return
+		}
+		if tr.Kind == "err_union" && tr.ErrUnion != nil {
+			for _, sub := range tr.ErrUnion.ErrTypes {
+				flatten(sub)
+			}
+			return
+		}
+		if tr.Kind == "named" {
+			if al := c.lookupAliasAST(tr.Name); al != nil && al.Kind == "err_union" && al.ErrUnion != nil {
+				for _, sub := range al.ErrUnion.ErrTypes {
+					flatten(sub)
+				}
+				return
+			}
+		}
+		name := strings.ReplaceAll(tr.String(), "::", ".")
+		if name == "Errno" {
+			seen["Errno"] = ir.Type{Kind: ir.TypeI32, Name: "Errno"}
+			return
+		}
+		if _, exists := seen[name]; !exists {
+			seen[name] = c.resolveType(tr)
+		}
+	}
+	for _, et := range eu.ErrTypes {
+		flatten(et)
+	}
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	key := strings.Join(names, "|")
+	if _, exists := c.cf.ErrorSets[key]; !exists {
+		es := &ir.ErrorSetDef{
+			Name:    key,
+			Members: make([]ir.Type, len(names)),
+			Tags:    make([]uint32, len(names)),
+		}
+		for i, name := range names {
+			es.Members[i] = seen[name]
+			es.Tags[i] = uint32(i + 1)
+		}
+		c.cf.ErrorSets[key] = es
+		c.cf.ErrorSetOrder = append(c.cf.ErrorSetOrder, es)
+	}
+	return ir.ErrorSetOf(key)
+}
+
+func (c *checker) lookupAliasAST(name string) *TypeRef {
+	if c.cf.File == nil {
+		return nil
+	}
+	for _, al := range c.cf.File.Aliases {
+		if al.Name == name {
+			return al.TypeRef
+		}
+	}
+	return nil
 }
 
 func (c *checker) checkPrintCall(ex *CallExpr, ctx *fnCheckCtx, name string) ir.Type {

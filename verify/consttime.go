@@ -285,6 +285,13 @@ func ctBlockReadsAnyGlobal(stmts []ir.Stmt, taintedGlobals map[int]bool) bool {
 			}
 		case *ir.TryExpr:
 			walkE(ex.Operand)
+			walkE(ex.TraceBuf)
+		case *ir.ResultMake:
+			walkE(ex.Value)
+		case *ir.ResultTag:
+			walkE(ex.Base)
+		case *ir.ResultPayload:
+			walkE(ex.Base)
 		}
 	}
 	walkS = func(ss []ir.Stmt) {
@@ -328,6 +335,8 @@ func ctBlockReadsAnyGlobal(stmts []ir.Stmt, taintedGlobals map[int]bool) bool {
 				walkE(s.Val)
 			case *ir.Fail:
 				walkE(s.Val)
+			case *ir.TraceAppend:
+				walkE(s.Buffer)
 			case *ir.Defer:
 				walkS(s.Body)
 			case *ir.ArenaBlock:
@@ -554,7 +563,17 @@ func ctPropagateCallsInExpr(ms *ctModuleState, fnName string, e ir.Expr) bool {
 	case *ir.MemLoad:
 		return ctPropagateCallsInExpr(ms, fnName, ex.Addr)
 	case *ir.TryExpr:
-		return ctPropagateCallsInExpr(ms, fnName, ex.Operand)
+		changed := ctPropagateCallsInExpr(ms, fnName, ex.Operand)
+		if ex.TraceBuf != nil && ctPropagateCallsInExpr(ms, fnName, ex.TraceBuf) {
+			changed = true
+		}
+		return changed
+	case *ir.ResultMake:
+		return ctPropagateCallsInExpr(ms, fnName, ex.Value)
+	case *ir.ResultTag:
+		return ctPropagateCallsInExpr(ms, fnName, ex.Base)
+	case *ir.ResultPayload:
+		return ctPropagateCallsInExpr(ms, fnName, ex.Base)
 	}
 	return changed
 }
@@ -946,6 +965,15 @@ func ctCheckExpr(ms *ctModuleState, fnName string, e ir.Expr, out *[]ConstTimeVi
 		ctCheckExpr(ms, fnName, ex.Channel, out)
 	case *ir.TryExpr:
 		ctCheckExpr(ms, fnName, ex.Operand, out)
+		if ex.TraceBuf != nil {
+			ctCheckExpr(ms, fnName, ex.TraceBuf, out)
+		}
+	case *ir.ResultMake:
+		ctCheckExpr(ms, fnName, ex.Value, out)
+	case *ir.ResultTag:
+		ctCheckExpr(ms, fnName, ex.Base, out)
+	case *ir.ResultPayload:
+		ctCheckExpr(ms, fnName, ex.Base, out)
 	case *ir.HostGetProp:
 		ctCheckExpr(ms, fnName, ex.Obj, out)
 	case *ir.HostCallMethod:

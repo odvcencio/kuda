@@ -79,15 +79,36 @@ const (
 		fmt.Fprintf(&b, "type %s struct {\n\tVal %s\n\tValid bool\n}\n\n", opt.goName, opt.elemGo)
 	}
 
-	// Zero-alloc result (!T) value wrapper structs when used:
+	// Zero-alloc result (!T and T ! (A | B)) value wrapper structs when used:
 	for _, res := range collectResTypes(ctx) {
-		if res.isVoid {
+		if res.errSet != nil {
+			fmt.Fprintf(&b, "// %s represents Kuda's typed error-set result with zero heap allocation.\n", res.goName)
+			fmt.Fprintf(&b, "type %s struct {\n\tTag %s\n", res.goName, res.tagGo)
+			if !res.isVoid {
+				fmt.Fprintf(&b, "\tOk %s\n", res.elemGo)
+			}
+			for i, mt := range res.members {
+				fmt.Fprintf(&b, "\tE%d %s\n", res.tags[i], mt)
+			}
+			b.WriteString("}\n\n")
+		} else if res.isVoid {
 			fmt.Fprintf(&b, "// %s represents Kuda's fallible void result with zero heap allocation.\n", res.goName)
 			fmt.Fprintf(&b, "type %s struct {\n\tErr int32\n}\n\n", res.goName)
 		} else {
 			fmt.Fprintf(&b, "// %s represents Kuda's fallible %s result with zero heap allocation.\n", res.goName, res.elemGo)
 			fmt.Fprintf(&b, "type %s struct {\n\tVal %s\n\tErr int32\n}\n\n", res.goName, res.elemGo)
 		}
+	}
+	if moduleUsesTrace(ctx.mod) {
+		b.WriteString("func kdTraceAppend(tr *ErrorTrace, msg string) {\n")
+		b.WriteString("\tneed := uint64(len(msg)) + 2\n")
+		b.WriteString("\tif uint64(tr.Used)+need > uint64(len(tr.Bytes)) || len(msg) > 65535 {\n")
+		b.WriteString("\t\ttr.Truncated = true\n\t\treturn\n\t}\n")
+		b.WriteString("\toff := int(tr.Used)\n")
+		b.WriteString("\ttr.Bytes[off] = byte(len(msg) & 0xff)\n")
+		b.WriteString("\ttr.Bytes[off+1] = byte((len(msg) >> 8) & 0xff)\n")
+		b.WriteString("\tcopy(tr.Bytes[off+2:], msg)\n")
+		b.WriteString("\ttr.Used += uint32(need)\n}\n\n")
 	}
 
 	// Constants:
@@ -676,7 +697,7 @@ func renderPureGoFunc(b *strings.Builder, fp *funcPlan, ctx *emitContext) bool {
 	}
 	fmt.Fprintf(b, "%s {\n", goPublicSig(fp, fnName, ctx))
 	if gocleanup.Required(fn) {
-		sc.cleanup = gocleanup.Begin(b, fn.Ret.Kind == ir.TypeResult)
+		sc.cleanup = gocleanup.BeginTyped(b, fn.Ret.Kind == ir.TypeResult, ir.IsTypedErrorResult(fn.Ret))
 	}
 	for _, loc := range fn.Locals {
 		vName := fmt.Sprintf("loc_%d_%s", loc.ID, sanitizeGoIdent(loc.Name, false))
@@ -762,7 +783,11 @@ func renderGoBlock(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope, loop bo
 			if tryEx, ok := s.Val.(*ir.TryExpr); ok {
 				tmp := emitGoTryCheck(b, tryEx, sc)
 				if loc.Type.Kind != ir.TypeVoid {
-					fmt.Fprintf(b, "\t%s = %s.Val\n", v, tmp)
+					field := ".Val"
+					if ir.IsTypedErrorResult(tryEx.Operand.Type()) {
+						field = ".Ok"
+					}
+					fmt.Fprintf(b, "\t%s = %s%s\n", v, tmp, field)
 				}
 				continue
 			}
@@ -883,14 +908,28 @@ func renderGoBlock(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope, loop bo
 				}
 			} else if tryEx, ok := s.Val.(*ir.TryExpr); ok {
 				tmp := emitGoTryCheck(b, tryEx, sc)
-				if sc.fn.Ret.Kind == ir.TypeResult {
+				if ir.IsTypedErrorResult(sc.fn.Ret) {
+					if sc.fn.Ret.Elem == nil || sc.fn.Ret.Elem.Kind == ir.TypeVoid {
+						fmt.Fprintf(b, "\treturn %s{}\n", resTypeGoName(sc.fn.Ret, sc.ctx))
+					} else {
+						field := ".Val"
+						if ir.IsTypedErrorResult(tryEx.Operand.Type()) {
+							field = ".Ok"
+						}
+						fmt.Fprintf(b, "\treturn %s{Tag: 0, Ok: %s%s}\n", resTypeGoName(sc.fn.Ret, sc.ctx), tmp, field)
+					}
+				} else if sc.fn.Ret.Kind == ir.TypeResult {
 					if sc.fn.Ret.Elem == nil || sc.fn.Ret.Elem.Kind == ir.TypeVoid {
 						fmt.Fprintf(b, "\treturn %s{}\n", resTypeGoName(sc.fn.Ret, sc.ctx))
 					} else {
 						fmt.Fprintf(b, "\treturn %s{Val: %s.Val}\n", resTypeGoName(sc.fn.Ret, sc.ctx), tmp)
 					}
 				} else {
-					fmt.Fprintf(b, "\treturn %s.Val\n", tmp)
+					field := ".Val"
+					if ir.IsTypedErrorResult(tryEx.Operand.Type()) {
+						field = ".Ok"
+					}
+					fmt.Fprintf(b, "\treturn %s%s\n", tmp, field)
 				}
 			} else {
 				fmt.Fprintf(b, "\treturn %s\n", coerceGoExpr(s.Val, sc.fn.Ret, sc))
@@ -899,7 +938,9 @@ func renderGoBlock(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope, loop bo
 			if sc.cleanup != nil {
 				b.WriteString("__kdFailed=true\n")
 			}
-			if sc.fn.Ret.Kind == ir.TypeResult {
+			if ir.IsTypedErrorResult(sc.fn.Ret) && s.Val != nil && ir.IsTypedErrorResult(s.Val.Type()) {
+				fmt.Fprintf(b, "\treturn %s\n", renderGoExpr(s.Val, sc))
+			} else if sc.fn.Ret.Kind == ir.TypeResult {
 				errCode := "int32(1)"
 				if s.Val != nil {
 					errCode = fmt.Sprintf("int32(%s)", renderGoExpr(s.Val, sc))
@@ -908,6 +949,8 @@ func renderGoBlock(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope, loop bo
 			} else {
 				b.WriteString("\tpanic(\"kuda: fail\")\n")
 			}
+		case *ir.TraceAppend:
+			fmt.Fprintf(b, "\tkdTraceAppend(%s, %q)\n", renderGoExpr(s.Buffer, sc), s.Text)
 		case *ir.Defer:
 			if sc.cleanup != nil {
 				gocleanup.Register(b, s)
@@ -1058,10 +1101,131 @@ func renderGoBlock(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope, loop bo
 	}
 }
 
+func moduleUsesTrace(mod *ir.Module) bool {
+	if mod == nil {
+		return false
+	}
+	found := false
+	var walkS func([]ir.Stmt)
+	var walkE func(ir.Expr)
+	walkE = func(e ir.Expr) {
+		if e == nil || found {
+			return
+		}
+		switch x := e.(type) {
+		case *ir.TryExpr:
+			if x.TraceBuf != nil {
+				found = true
+				return
+			}
+			walkE(x.Operand)
+		case *ir.ResultMake:
+			walkE(x.Value)
+		case *ir.ResultTag:
+			walkE(x.Base)
+		case *ir.ResultPayload:
+			walkE(x.Base)
+		case *ir.Unary:
+			walkE(x.Operand)
+		case *ir.Binary:
+			walkE(x.Left)
+			walkE(x.Right)
+		case *ir.Cast:
+			walkE(x.Src)
+		case *ir.Call:
+			for _, a := range x.Args {
+				walkE(a)
+			}
+		}
+	}
+	walkS = func(stmts []ir.Stmt) {
+		for _, st := range stmts {
+			if found {
+				return
+			}
+			switch s := st.(type) {
+			case *ir.TraceAppend:
+				found = true
+				return
+			case *ir.LocalSet:
+				walkE(s.Val)
+			case *ir.Return:
+				walkE(s.Val)
+			case *ir.Fail:
+				walkE(s.Val)
+			case *ir.Eval:
+				walkE(s.Expr)
+			case *ir.If:
+				walkE(s.Cond)
+				walkS(s.Then)
+				walkS(s.Else)
+			case *ir.While:
+				walkE(s.Cond)
+				walkS(s.Body)
+			case *ir.ForRange:
+				walkE(s.Start)
+				walkE(s.End)
+				walkS(s.Body)
+			case *ir.Switch:
+				walkE(s.Scrutinee)
+				for _, c := range s.Cases {
+					walkS(c.Body)
+				}
+				walkS(s.Default)
+			case *ir.Defer:
+				walkS(s.Body)
+			}
+		}
+	}
+	for _, fn := range mod.Funcs {
+		if fn != nil {
+			walkS(fn.Body)
+		}
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
 func emitGoTryCheck(b *strings.Builder, tryEx *ir.TryExpr, sc *goFuncScope) string {
 	tmp := fmt.Sprintf("__try_%d", sc.trySeq)
 	sc.trySeq++
 	fmt.Fprintf(b, "\t%s := %s\n", tmp, renderGoExpr(tryEx.Operand, sc))
+	opTy := tryEx.Operand.Type()
+	if ir.IsTypedErrorResult(opTy) || ir.IsTypedErrorResult(sc.fn.Ret) {
+		errCond := tmp + ".Tag != 0"
+		if !ir.IsTypedErrorResult(opTy) {
+			errCond = tmp + ".Err != 0"
+		}
+		fmt.Fprintf(b, "\tif %s {\n", errCond)
+		if tryEx.TraceBuf != nil {
+			fmt.Fprintf(b, "\t\tkdTraceAppend(%s, %q)\n", renderGoExpr(tryEx.TraceBuf, sc), tryEx.TraceText)
+		}
+		if ir.IsTypedErrorResult(sc.fn.Ret) {
+			rn := resTypeGoName(sc.fn.Ret, sc.ctx)
+			if !ir.IsTypedErrorResult(opTy) && len(tryEx.TagMap) > 1 {
+				dstTag := tryEx.TagMap[1]
+				fmt.Fprintf(b, "\t\treturn %s{Tag: %d, E%d: %s.Err}\n", rn, dstTag, dstTag, tmp)
+			} else if len(tryEx.TagMap) > 0 {
+				fmt.Fprintf(b, "\t\tswitch %s.Tag {\n", tmp)
+				for srcTag := 1; srcTag < len(tryEx.TagMap); srcTag++ {
+					dstTag := tryEx.TagMap[srcTag]
+					if dstTag == 0 {
+						continue
+					}
+					fmt.Fprintf(b, "\t\tcase %d: return %s{Tag: %d, E%d: %s.E%d}\n", srcTag, rn, dstTag, dstTag, tmp, srcTag)
+				}
+				fmt.Fprintf(b, "\t\tdefault: return %s{Tag: %s.Tag}\n\t\t}\n", rn, tmp)
+			} else {
+				fmt.Fprintf(b, "\t\treturn %s\n", tmp)
+			}
+		} else {
+			fmt.Fprintf(b, "\t\tpanic(\"kuda: unhandled try error\")\n")
+		}
+		b.WriteString("\t}\n")
+		return tmp
+	}
 	if sc.fn.Ret.Kind == ir.TypeResult {
 		fmt.Fprintf(b, "\tif %s.Err != 0 {\n\t\treturn %s{Err: %s.Err}\n\t}\n", tmp, resTypeGoName(sc.fn.Ret, sc.ctx), tmp)
 	} else {
@@ -1521,6 +1685,28 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 			return fmt.Sprintf("(%s).Tag", renderGoExpr(ex.Val, sc))
 		}
 		return renderGoExpr(ex.Val, sc)
+
+	case *ir.ResultMake:
+		rn := resTypeGoName(ex.Ty, sc.ctx)
+		if ex.Ok {
+			if ex.Value == nil || ex.Value.Type().Kind == ir.TypeVoid {
+				return rn + "{Tag: 0}"
+			}
+			return fmt.Sprintf("%s{Tag: 0, Ok: %s}", rn, renderGoExpr(ex.Value, sc))
+		}
+		if ex.Value == nil || ex.Value.Type().Kind == ir.TypeVoid {
+			return fmt.Sprintf("%s{Tag: %d}", rn, ex.Member)
+		}
+		return fmt.Sprintf("%s{Tag: %d, E%d: %s}", rn, ex.Member, ex.Member, renderGoExpr(ex.Value, sc))
+
+	case *ir.ResultTag:
+		return fmt.Sprintf("(%s).Tag", renderGoExpr(ex.Base, sc))
+
+	case *ir.ResultPayload:
+		if ex.Member == 0 {
+			return fmt.Sprintf("(%s).Ok", renderGoExpr(ex.Base, sc))
+		}
+		return fmt.Sprintf("(%s).E%d", renderGoExpr(ex.Base, sc), ex.Member)
 
 	case *ir.MemLoad:
 		at := ex.Addr.Type()

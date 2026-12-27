@@ -327,6 +327,9 @@ func (s *rtScan) block(stmts []ir.Stmt, live int64) {
 			expr(x.Val)
 		case *ir.Fail:
 			expr(x.Val)
+		case *ir.TraceAppend:
+			s.n.effects["KD3209: trace operation survives @realtime specialization"] = true
+			expr(x.Buffer)
 		case *ir.Defer:
 			s.block(x.Body, live)
 		case *ir.ArenaBlock:
@@ -434,7 +437,17 @@ func (s *rtScan) exprs(live int64, es ...ir.Expr) {
 			s.n.effects[rtChannel] = true
 			walk(v.Channel)
 		case *ir.TryExpr:
+			if v.TraceBuf != nil || v.TraceTextLen > 0 || v.TraceText != "" {
+				s.n.effects["KD3209: trace operation survives @realtime specialization"] = true
+				walk(v.TraceBuf)
+			}
 			walk(v.Operand)
+		case *ir.ResultMake:
+			walk(v.Value)
+		case *ir.ResultTag:
+			walk(v.Base)
+		case *ir.ResultPayload:
+			walk(v.Base)
 		case *ir.HostGetProp:
 			s.n.effects[rtIndirect] = true
 			walk(v.Obj)

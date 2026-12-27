@@ -375,6 +375,13 @@ func (vm *miriVM) newOptNone(optTy ir.Type) MiriValue {
 }
 
 func (vm *miriVM) newResultOk(val MiriValue, resTy ir.Type) MiriValue {
+	if ir.IsTypedErrorResult(resTy) {
+		return vm.newFieldAlloc(resTy, map[string]MiriValue{
+			"tag": {Kind: MiriUint, Uint: 0, Ty: ir.TyU32},
+			"err": {Kind: MiriInt, Int: 0, Ty: ir.TyI32},
+			"val": val,
+		})
+	}
 	return vm.newFieldAlloc(resTy, map[string]MiriValue{
 		"err": {Kind: MiriInt, Int: 0, Ty: ir.TyI32},
 		"val": val,
@@ -382,10 +389,58 @@ func (vm *miriVM) newResultOk(val MiriValue, resTy ir.Type) MiriValue {
 }
 
 func (vm *miriVM) newResultErr(errVal MiriValue, resTy ir.Type) MiriValue {
+	if ir.IsTypedErrorResult(resTy) {
+		return vm.newFieldAlloc(resTy, map[string]MiriValue{
+			"tag": {Kind: MiriUint, Uint: 1, Ty: ir.TyU32},
+			"err": {Kind: MiriInt, Int: 1, Ty: ir.TyI32},
+			"val": errVal,
+		})
+	}
 	e := int64(int32(asInt64(errVal)))
 	return vm.newFieldAlloc(resTy, map[string]MiriValue{
 		"err": {Kind: MiriInt, Int: e, Ty: ir.TyI32},
 	})
+}
+
+func (vm *miriVM) newTypedResult(tag uint32, val MiriValue, resTy ir.Type) MiriValue {
+	return vm.newFieldAlloc(resTy, map[string]MiriValue{
+		"tag": {Kind: MiriUint, Uint: uint64(tag), Ty: ir.TyU32},
+		"err": {Kind: MiriInt, Int: int64(tag), Ty: ir.TyI32},
+		"val": val,
+	})
+}
+
+func (vm *miriVM) applyTraceAppend(fnName string, pos ir.Pos, bufVal MiriValue, text string) {
+	if bufVal.AllocID == 0 {
+		return
+	}
+	a, ok := vm.checkAllocAlive(fnName, pos, bufVal)
+	if !ok {
+		return
+	}
+	used := uint32(asInt64(a.fields["used"]))
+	sl := a.fields["bytes"]
+	sa, sok := vm.checkAllocAlive(fnName, pos, sl)
+	if !sok {
+		return
+	}
+	need := uint64(len(text)) + 2
+	if uint64(used)+need > uint64(sl.SliceLen) || len(text) > 65535 {
+		a.fields["truncated"] = MiriValue{Kind: MiriBool, Bool: true, Ty: ir.TyBool}
+		return
+	}
+	off := int(used)
+	if sa.data != nil {
+		for off+int(need) > len(sa.data) {
+			sa.data = append(sa.data, 0)
+		}
+		sa.data[off] = int64(uint8(len(text) & 0xff))
+		sa.data[off+1] = int64(uint8((len(text) >> 8) & 0xff))
+		for i := 0; i < len(text); i++ {
+			sa.data[off+2+i] = int64(text[i])
+		}
+	}
+	a.fields["used"] = MiriValue{Kind: MiriUint, Uint: uint64(used + uint32(need)), Ty: ir.TyU32}
 }
 
 func (vm *miriVM) zeroValue(ty ir.Type) MiriValue {
@@ -662,7 +717,20 @@ func (vm *miriVM) execBlock(fr *miriFrame, stmts []ir.Stmt) (MiriValue, miriFlow
 			if !vm.checkInitialized(fn.Name, st.Pos, v, "fail value") {
 				return MiriValue{}, miriNext
 			}
+			if ir.IsTypedErrorResult(fn.Ret) && ir.IsTypedErrorResult(v.Ty) {
+				return finish(v, miriReturn)
+			}
 			return finish(vm.newResultErr(v, fn.Ret), miriReturn)
+
+		case *ir.TraceAppend:
+			bv, ok := vm.evalExpr(fr, st.Buffer, st.Pos)
+			if !ok {
+				if fr.earlyRet != nil {
+					return unwrapEarly()
+				}
+				return MiriValue{}, miriNext
+			}
+			vm.applyTraceAppend(fn.Name, st.Pos, bv, st.Text)
 
 		case *ir.If:
 			c, ok := vm.evalExpr(fr, st.Cond, st.Pos)
@@ -1412,6 +1480,41 @@ func (vm *miriVM) evalExpr(fr *miriFrame, e ir.Expr, pos ir.Pos) (MiriValue, boo
 			return MiriValue{}, false
 		}
 		return vm.evalBinary(fn.Name, pos, x.Op, x.Ty, l, r)
+	case *ir.ResultMake:
+		var val MiriValue = MiriValue{Kind: MiriVoid}
+		if x.Value != nil {
+			var ok bool
+			val, ok = vm.evalExpr(fr, x.Value, pos)
+			if !ok {
+				return MiriValue{}, false
+			}
+		}
+		tag := x.Member
+		if x.Ok {
+			tag = 0
+		}
+		return vm.newTypedResult(tag, val, x.Ty), true
+	case *ir.ResultTag:
+		baseV, ok := vm.evalExpr(fr, x.Base, pos)
+		if !ok {
+			return MiriValue{}, false
+		}
+		a, ok := vm.checkAllocAlive(fn.Name, pos, baseV)
+		if !ok {
+			return MiriValue{}, false
+		}
+		tv := uint64(asInt64(a.fields["tag"]))
+		return MiriValue{Kind: MiriUint, Uint: tv, Ty: x.Ty}, true
+	case *ir.ResultPayload:
+		baseV, ok := vm.evalExpr(fr, x.Base, pos)
+		if !ok {
+			return MiriValue{}, false
+		}
+		a, ok := vm.checkAllocAlive(fn.Name, pos, baseV)
+		if !ok {
+			return MiriValue{}, false
+		}
+		return a.fields["val"], true
 	case *ir.TryExpr:
 		opV, ok := vm.evalExpr(fr, x.Operand, pos)
 		if !ok {
@@ -1421,8 +1524,36 @@ func (vm *miriVM) evalExpr(fr *miriFrame, e ir.Expr, pos ir.Pos) (MiriValue, boo
 		if !ok {
 			return MiriValue{}, false
 		}
+		if ir.IsTypedErrorResult(x.Operand.Type()) {
+			srcTag := uint32(asInt64(a.fields["tag"]))
+			if srcTag != 0 {
+				if x.TraceBuf != nil {
+					if bv, bok := vm.evalExpr(fr, x.TraceBuf, pos); bok {
+						vm.applyTraceAppend(fn.Name, pos, bv, x.TraceText)
+					}
+				}
+				dstTag := srcTag
+				if int(srcTag) < len(x.TagMap) && x.TagMap[srcTag] != 0 {
+					dstTag = x.TagMap[srcTag]
+				}
+				cp := vm.newTypedResult(dstTag, a.fields["val"], fn.Ret)
+				fr.earlyRet = &cp
+				return MiriValue{}, false
+			}
+			return a.fields["val"], true
+		}
 		errV := a.fields["err"]
 		if asInt64(errV) != 0 {
+			if x.TraceBuf != nil {
+				if bv, bok := vm.evalExpr(fr, x.TraceBuf, pos); bok {
+					vm.applyTraceAppend(fn.Name, pos, bv, x.TraceText)
+				}
+			}
+			if ir.IsTypedErrorResult(fn.Ret) && len(x.TagMap) > 1 && x.TagMap[1] != 0 {
+				cp := vm.newTypedResult(x.TagMap[1], errV, fn.Ret)
+				fr.earlyRet = &cp
+				return MiriValue{}, false
+			}
 			cp := vm.newResultErr(errV, fn.Ret)
 			fr.earlyRet = &cp
 			return MiriValue{}, false

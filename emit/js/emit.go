@@ -554,6 +554,10 @@ func (c *emitCtx) emitStmtsInner(sb *strings.Builder, fn *ir.Func, locals map[in
 		switch s := st.(type) {
 		case *ir.LocalSet:
 			dst := locals[s.LocalID]
+			if tr, ok := s.Val.(*ir.TryExpr); ok && (ir.IsTypedErrorResult(tr.Operand.Type()) || ir.IsTypedErrorResult(fn.Ret)) {
+				c.emitJSTryStmt(sb, fn, locals, tr, indent, dst)
+				continue
+			}
 			fmt.Fprintf(sb, "%s%s = %s;\n", indent, dst, c.assignValue(fn.LocalByID(s.LocalID).Type, dst, c.emitValue(fn, locals, s.Val)))
 		case *ir.GlobalSet:
 			dst := c.globalNames[s.GlobalID]
@@ -653,22 +657,50 @@ func (c *emitCtx) emitStmtsInner(sb *strings.Builder, fn *ir.Func, locals map[in
 		case *ir.Continue:
 			fmt.Fprintf(sb, "%scontinue;\n", indent)
 		case *ir.Return:
-			if fn.Ret.Kind == ir.TypeResult && s.Val == nil {
+			if tr, ok := s.Val.(*ir.TryExpr); ok && (ir.IsTypedErrorResult(tr.Operand.Type()) || ir.IsTypedErrorResult(fn.Ret)) {
+				tmp := c.emitJSTryStmt(sb, fn, locals, tr, indent, "")
+				if ir.IsTypedErrorResult(fn.Ret) {
+					if fn.Ret.Elem == nil || fn.Ret.Elem.Kind == ir.TypeVoid {
+						fmt.Fprintf(sb, "%sreturn { tag: 0 };\n", indent)
+					} else {
+						fmt.Fprintf(sb, "%sreturn { tag: 0, val: %s };\n", indent, tmp)
+					}
+				} else {
+					fmt.Fprintf(sb, "%sreturn %s;\n", indent, tmp)
+				}
+				continue
+			}
+			if ir.IsTypedErrorResult(fn.Ret) && s.Val == nil {
+				fmt.Fprintf(sb, "%sreturn { tag: 0 };\n", indent)
+			} else if fn.Ret.Kind == ir.TypeResult && s.Val == nil {
 				fmt.Fprintf(sb, "%sreturn { ok: true };\n", indent)
 			} else if s.Val != nil && s.Val.Type().Kind == ir.TypeResult && fn.Ret.Kind == ir.TypeResult {
-				fmt.Fprintf(sb, "%s{ const __r = %s; __kdErrExit = Number(__r.err ?? 0) !== 0; return __r; }\n", indent, c.emitValue(fn, locals, s.Val))
+				if ir.IsTypedErrorResult(fn.Ret) {
+					fmt.Fprintf(sb, "%s{ const __r = %s; __kdErrExit = (__r.tag !== 0); return __r; }\n", indent, c.emitValue(fn, locals, s.Val))
+				} else {
+					fmt.Fprintf(sb, "%s{ const __r = %s; __kdErrExit = Number(__r.err ?? 0) !== 0; return __r; }\n", indent, c.emitValue(fn, locals, s.Val))
+				}
 			} else if s.Val == nil {
 				fmt.Fprintf(sb, "%sreturn;\n", indent)
+			} else if ir.IsTypedErrorResult(fn.Ret) {
+				fmt.Fprintf(sb, "%sreturn { tag: 0, val: %s };\n", indent, c.emitValue(fn, locals, s.Val))
 			} else if fn.Ret.Kind == ir.TypeResult {
 				fmt.Fprintf(sb, "%sreturn { ok: true, val: %s };\n", indent, c.emitValue(fn, locals, s.Val))
 			} else {
 				fmt.Fprintf(sb, "%sreturn %s;\n", indent, c.emitValue(fn, locals, s.Val))
 			}
 		case *ir.Fail:
-			if fn.Ret.Kind == ir.TypeResult {
+			if ir.IsTypedErrorResult(fn.Ret) && s.Val != nil && ir.IsTypedErrorResult(s.Val.Type()) {
 				sb.WriteString("__kdErrExit = true;\n")
+				fmt.Fprintf(sb, "%sreturn %s;\n", indent, c.emitValue(fn, locals, s.Val))
+			} else {
+				if fn.Ret.Kind == ir.TypeResult {
+					sb.WriteString("__kdErrExit = true;\n")
+				}
+				fmt.Fprintf(sb, "%sreturn { ok: false, err: %s };\n", indent, c.emitExpr(fn, locals, s.Val))
 			}
-			fmt.Fprintf(sb, "%sreturn { ok: false, err: %s };\n", indent, c.emitExpr(fn, locals, s.Val))
+		case *ir.TraceAppend:
+			fmt.Fprintf(sb, "%s((tr, msg) => { const enc = new TextEncoder().encode(msg); const need = enc.length + 2; if (tr.used + need > tr.bytes.length || enc.length > 65535) { tr.truncated = true; return; } tr.bytes[tr.used] = enc.length & 255; tr.bytes[tr.used + 1] = (enc.length >> 8) & 255; tr.bytes.set(enc, tr.used + 2); tr.used += need; })(%s, %q);\n", indent, c.emitExpr(fn, locals, s.Buffer), s.Text)
 		case *ir.Defer:
 			async := ""
 			if c.asyncFns[fn.Name] {
@@ -1127,8 +1159,26 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 			return "(await " + callExpr + ")"
 		}
 		return callExpr
+	case *ir.ResultMake:
+		if v.Ok {
+			if v.Value == nil || v.Value.Type().Kind == ir.TypeVoid {
+				return "({ tag: 0 })"
+			}
+			return fmt.Sprintf("({ tag: 0, val: %s })", c.emitValue(fn, locals, v.Value))
+		}
+		if v.Value == nil || v.Value.Type().Kind == ir.TypeVoid {
+			return fmt.Sprintf("({ tag: %d })", v.Member)
+		}
+		return fmt.Sprintf("({ tag: %d, val: %s })", v.Member, c.emitValue(fn, locals, v.Value))
+	case *ir.ResultTag:
+		return fmt.Sprintf("(%s.tag)", c.emitExpr(fn, locals, v.Base))
+	case *ir.ResultPayload:
+		return fmt.Sprintf("(%s.val)", c.emitExpr(fn, locals, v.Base))
 	case *ir.TryExpr:
 		op := c.emitExpr(fn, locals, v.Operand)
+		if ir.IsTypedErrorResult(v.Operand.Type()) {
+			return fmt.Sprintf("((__r => { if (__r.tag !== 0) { __kdErrExit = true; throw __r; } return __r.val; })(%s))", op)
+		}
 		if fn.Ret.Kind == ir.TypeResult {
 			return fmt.Sprintf("((__r => { if (__r.ok === false) { __kdErrExit = true; throw __r; } return __r.val; })(%s))", op)
 		}
@@ -1902,4 +1952,46 @@ func strictArithmetic(t ir.Type, op, left, right string) string {
 		raw = "Math.fround(" + raw + ")"
 	}
 	return fmt.Sprintf("((%s)=>{const z=%s;return %s ? -Number.NaN : z})(%s)", params, raw, test, args)
+}
+
+func (c *emitCtx) emitJSTryStmt(sb *strings.Builder, fn *ir.Func, locals map[int]string, tr *ir.TryExpr, indent, dst string) string {
+	op := c.emitExpr(fn, locals, tr.Operand)
+	opTy := tr.Operand.Type()
+	tmp := fmt.Sprintf("__tr_%d", sb.Len())
+	fmt.Fprintf(sb, "%sconst %s = %s;\n", indent, tmp, op)
+	errCond := tmp + ".tag !== 0"
+	okVal := tmp + ".val"
+	if !ir.IsTypedErrorResult(opTy) {
+		errCond = tmp + ".ok === false"
+	}
+	fmt.Fprintf(sb, "%sif (%s) {\n", indent, errCond)
+	fmt.Fprintf(sb, "%s  __kdErrExit = true;\n", indent)
+	if tr.TraceBuf != nil {
+		fmt.Fprintf(sb, "%s  ((tr, msg) => { const enc = new TextEncoder().encode(msg); const need = enc.length + 2; if (tr.used + need > tr.bytes.length || enc.length > 65535) { tr.truncated = true; return; } tr.bytes[tr.used] = enc.length & 255; tr.bytes[tr.used + 1] = (enc.length >> 8) & 255; tr.bytes.set(enc, tr.used + 2); tr.used += need; })(%s, %q);\n", indent, c.emitExpr(fn, locals, tr.TraceBuf), tr.TraceText)
+	}
+	if ir.IsTypedErrorResult(fn.Ret) {
+		if !ir.IsTypedErrorResult(opTy) && len(tr.TagMap) > 1 {
+			fmt.Fprintf(sb, "%s  return { tag: %d, val: %s.err };\n", indent, tr.TagMap[1], tmp)
+		} else if len(tr.TagMap) > 0 {
+			fmt.Fprintf(sb, "%s  switch (%s.tag) {\n", indent, tmp)
+			for srcTag := 1; srcTag < len(tr.TagMap); srcTag++ {
+				dstTag := tr.TagMap[srcTag]
+				if dstTag == 0 {
+					continue
+				}
+				fmt.Fprintf(sb, "%s    case %d: return { tag: %d, val: %s.val };\n", indent, srcTag, dstTag, tmp)
+			}
+			fmt.Fprintf(sb, "%s    default: return %s;\n%s  }\n", indent, tmp, indent)
+		} else {
+			fmt.Fprintf(sb, "%s  return %s;\n", indent, tmp)
+		}
+	} else {
+		fmt.Fprintf(sb, "%s  return 0;\n", indent)
+	}
+	fmt.Fprintf(sb, "%s}\n", indent)
+	if dst != "" {
+		fmt.Fprintf(sb, "%s%s = %s;\n", indent, dst, c.assignValue(fn.Ret, dst, okVal))
+		return dst
+	}
+	return okVal
 }
