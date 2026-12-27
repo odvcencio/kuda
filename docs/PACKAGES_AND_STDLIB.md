@@ -51,6 +51,13 @@ Kuda imports use the final segment as the local name. For example, [`examples/fs
 
 Run `kuda doctor` to list both embedded libraries. The Go packages [`stdlib`](../stdlib/stdlib.go) and [`x`](../x/x.go) each expose `Modules()`, `Source(name)`, and `FS()`. For example, `x.Source` accepts `"slides"`, `"x.slides"`, and `"slides.kd"`.
 
+### Updating existing projects
+
+1. Change imports for the seven application modules to `x.<name>`. Calls using the short name stay the same.
+2. Import `std.collections` for both fixed-capacity and arena-backed collections. The generic `Ring` and `Slab` helpers keep their names. For `Ring64` use `Ring64Init`, `Ring64Push`, and `Ring64Pop`. For `Slab64` use `Slab64Init`, `Slab64Get`, and `Slab64Has`.
+3. Use `std.math` for the `F32` and `F64` forms of `Clamp`, `Fract`, `Lerp`, `Remap`, `Saturate`, and `Sign`. Keep using `std.sci` for geometry, signal processing, and statistics.
+4. Run `kuda lock` to refresh an existing lockfile. Kuda records embedded modules with paths such as `std://math` and `x://slides` and includes both libraries' imported sources in `stdlib_digest`.
+
 ### Save and replay a fixed-step simulation in Go
 
 Import `github.com/odvcencio/kuda/std/netplay/replay`. Implement
@@ -109,13 +116,6 @@ streams, markers and an FNV-1a checksum. The checksum detects corruption.
 Bound decompression before calling `Unmarshal` and validate application
 payloads separately. Implement `RestoreSnapshot([]byte) error` to reject
 invalid snapshots without altering simulation state.
-
-### Updating existing projects
-
-1. Change imports for the seven application modules to `x.<name>`. Calls using the short name stay the same.
-2. Import `std.collections` for both fixed-capacity and arena-backed collections. The generic `Ring` and `Slab` helpers keep their names. For `Ring64` use `Ring64Init`, `Ring64Push`, and `Ring64Pop`. For `Slab64` use `Slab64Init`, `Slab64Get`, and `Slab64Has`.
-3. Use `std.math` for the `F32` and `F64` forms of `Clamp`, `Fract`, `Lerp`, `Remap`, `Saturate`, and `Sign`. Keep using `std.sci` for geometry, signal processing, and statistics.
-4. Run `kuda lock` to refresh an existing lockfile. Kuda records embedded modules with paths such as `std://math` and `x://slides` and includes both libraries' imported sources in `stdlib_digest`.
 
 ---
 
