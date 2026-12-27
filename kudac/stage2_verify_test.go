@@ -164,13 +164,13 @@ func TestStage2PureKudaVerify(t *testing.T) {
 		t.Fatalf("write blob: %v", err)
 	}
 
-	// 5. Run pure-Kuda verify.kd across ALL 14/14 stdlib/*.kd (0 false positives, pqc checked_ct >= 10!).
+	// 5. Run pure-Kuda verify.kd across ALL stdlib/*.kd (0 false positives, pqc checked_ct >= 10!).
 	stdlibFiles, err := filepath.Glob(filepath.Join("..", "stdlib", "*.kd"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stdlibFiles) != 14 {
-		t.Fatalf("expected 14 stdlib/*.kd files, got %d", len(stdlibFiles))
+	if len(stdlibFiles) < 14 {
+		t.Fatalf("expected >=14 stdlib/*.kd files, got %d", len(stdlibFiles))
 	}
 	args := append([]string{blobPath}, stdlibFiles...)
 	cmd := exec.Command(binPath, args...)
@@ -190,8 +190,8 @@ func TestStage2PureKudaVerify(t *testing.T) {
 		return m
 	}
 	lines := strings.Split(strings.TrimSpace(outBuf.String()), "\n")
-	if len(lines) != 14 {
-		t.Fatalf("expected 14 verify lines, got %d:\n%s", len(lines), outBuf.String())
+	if len(lines) != len(stdlibFiles) {
+		t.Fatalf("expected %d verify lines, got %d:\n%s", len(stdlibFiles), len(lines), outBuf.String())
 	}
 	pqcCT := 0
 	for _, ln := range lines {
@@ -366,7 +366,7 @@ pub func alias_and_field_idx(s: SecretBuf, secret_arr: []u8) -> i32 {
 	}
 
 	t.Logf("STAGE 2 PURE-KUDA verify.kd PASS!")
-	t.Logf("  stdlib=14/14 0 false positives | stdlib/pqc.kd checked_ct=%d violations=0", pqcCT)
+	t.Logf("  stdlib=%d/%d 0 false positives | stdlib/pqc.kd checked_ct=%d violations=0", len(stdlibFiles), len(stdlibFiles), pqcCT)
 	t.Logf("  neg_checks=4/4 (KD4401 branch/div/table/taint, KD8003 panic/div0/nonlit, KD4301 p9/plan9, impl methods + comments)")
 	t.Logf("  bin=%d B | compile=%v | zero_alloc=%d/%d | pure_no_ambient_syscall=%d",
 		buildRes.BinarySize, buildRes.CompileTime, len(facts), len(facts), pureFuncs)

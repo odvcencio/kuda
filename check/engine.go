@@ -1577,15 +1577,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 
 	enforceUses := d.Pub || d.Name == "main" || d.HasExplicitUses
 	haveUses := d.EffUses
-	if enforceUses {
-		for _, req := range d.DirectUses {
-			if !ir.UsesSubsumes(haveUses, req) {
-				emit("KD4201", d.NameLine, d.NameCol,
-					fmt.Sprintf("Plan 9 capability %q required by %s is not declared in `uses`", req.String(), d.Name),
-					fmt.Sprintf("add `uses %s` to %s", req.String(), d.Name))
-			}
-		}
-	}
+	var reportedUses []ir.UsesRow
 	soaStructs := make(map[string]map[string]string)
 	soaVars := make(map[string]string)
 	for _, md := range fi.Decls {
@@ -2435,6 +2427,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					p := strings.Trim(s.Target.Text, `"`)
 					need := ir.UsesRow{Path: p, Mode: ir.CapRW}
 					if strings.HasPrefix(p, "/") && !ir.UsesSubsumes(haveUses, need) {
+						reportedUses = append(reportedUses, need)
 						emit("KD4201", s.Line, s.Col,
 							fmt.Sprintf("mount/bind target %q exceeds declared capability uses of %s", p, d.Name),
 							fmt.Sprintf("add `uses %s:rw` to %s", p, d.Name))
@@ -2560,6 +2553,15 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		got := eval(d.TailExpr, want)
 		if d.ExplicitRet != "" && unwrapResultOpt(d.ExplicitRet) != "void" && got != "" && !compat(want, got, d.TailExpr) {
 			emit("KD2004", d.TailExpr.Line, d.TailExpr.Col, fmt.Sprintf("func %s tail returns %s, got %s", d.Name, d.ExplicitRet, got), "")
+		}
+	}
+	if enforceUses {
+		for _, req := range d.DirectUses {
+			if !ir.UsesSubsumes(haveUses, req) && !ir.UsesSubsumes(reportedUses, req) {
+				emit("KD4201", d.NameLine, d.NameCol,
+					fmt.Sprintf("Plan 9 capability %q required by %s is not declared in `uses`", req.String(), d.Name),
+					fmt.Sprintf("add `uses %s` to %s", req.String(), d.Name))
+			}
 		}
 	}
 	return out

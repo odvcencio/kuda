@@ -57,8 +57,9 @@ import util
 pub func main() -> i32 {
     let b: i64 = util.boost(32);
     let c: i64 = core.clamp_i64(b, 0, 50);
-    let q: i32 = turboquant.tq_quantize_q4_scalar(0.25);
-    if c == 42 && q >= 0 {
+    let v: [2]f32 = [3.0f32, 4.0f32];
+    let q: f32 = turboquant.l2_norm_sq_f32(v);
+    if c == 42 && q >= 0.0f32 {
         return 0;
     }
     return 1;
