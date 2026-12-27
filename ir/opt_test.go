@@ -27,6 +27,42 @@ func compileSample(t *testing.T, src string, ptrSize uint32) *ir.Module {
 	return mod
 }
 
+func TestWhileConditionKeepsSnapshotOfMutatedLocal(t *testing.T) {
+	const src = `pkg loop
+func Advance(start: i32) -> i32 {
+    var n = start
+    let initial = n
+    let bound = 2 + 1
+    while n == initial || n < bound {
+        if n < 0 { n = 0 } else { n = n + 1 }
+    }
+    return n
+}
+`
+	m := compileSample(t, src, 8)
+	ir.OptimizeModule(m, ir.OptOptions{})
+	fn := m.FuncByName("Advance")
+	for _, st := range fn.Body {
+		loop, ok := st.(*ir.While)
+		if !ok {
+			continue
+		}
+		cond := loop.Cond.(*ir.Binary)
+		eq := cond.Left.(*ir.Binary)
+		n := fn.LocalByID(eq.Left.(*ir.LocalGet).LocalID).RawName
+		snapshot := fn.LocalByID(eq.Right.(*ir.LocalGet).LocalID).RawName
+		if cond.Op != "||" || eq.Op != "==" || n != "n" || snapshot != "initial" {
+			t.Fatalf("expected n == initial, got %s %s %s", n, eq.Op, snapshot)
+		}
+		// The immutable bound can still be folded and propagated.
+		if limit, ok := cond.Right.(*ir.Binary).Right.(*ir.ConstInt); !ok || limit.Val != 3 {
+			t.Fatalf("condition lost constant bound: %+v", cond.Right)
+		}
+		return
+	}
+	t.Fatal("missing while loop")
+}
+
 func TestOptimizeModuleDeterminismAndSafetyPreservation(t *testing.T) {
 	const src = `
 pkg opt_safety

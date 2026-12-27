@@ -1128,6 +1128,19 @@ func (cs *contractState) havocVar(v int) {
 }
 
 func (cs *contractState) isNonZero(fc *funcDischarger, e ir.Expr) (bool, string) {
+	// Integer affine identities cannot transfer a floating-point guard.
+	// For example, (d + a) - a can round to zero even when d is nonzero.
+	if e != nil && e.Type().IsFloat() {
+		if v, ok := e.(*ir.LocalGet); ok && cs.nonZero[v.LocalID] {
+			return true, "h_" + fc.localName(v.LocalID) + "_nz"
+		}
+		// Conversion can round an integer, but a nonzero integer has
+		// magnitude at least one in either floating-point format.
+		if c, ok := e.(*ir.Cast); ok && c.Src.Type().IsInteger() {
+			return cs.isNonZero(fc, c.Src)
+		}
+		return false, ""
+	}
 	iv, af, _ := fc.evalAbstract(cs.st, e)
 	if iv.Known && (iv.Lo > 0 || iv.Hi < 0) {
 		return true, ""
@@ -1737,17 +1750,29 @@ func unwrapLocalID(e ir.Expr) (int, bool) {
 }
 
 func matchVarZeroCmp(left, right ir.Expr) (int, bool) {
-	if id, ok := unwrapLocalID(left); ok {
-		if ci, okC := right.(*ir.ConstInt); okC && ci.Val == 0 {
-			return id, true
+	match := func(local, literal ir.Expr) (int, bool) {
+		// Before constant folding, -0.0 still has a unary minus.
+		if neg, ok := literal.(*ir.Unary); ok && neg.Op == "-" && neg.Ty.IsFloat() {
+			literal = neg.Operand
 		}
-	}
-	if id, ok := unwrapLocalID(right); ok {
-		if ci, okC := left.(*ir.ConstInt); okC && ci.Val == 0 {
-			return id, true
+		switch c := literal.(type) {
+		case *ir.ConstInt:
+			if c.Val == 0 {
+				return unwrapLocalID(local)
+			}
+		case *ir.ConstFloat:
+			// A direct comparison excludes both signs of zero. Do not
+			// transfer this fact across rounding or narrowing conversions.
+			if v, ok := local.(*ir.LocalGet); ok && v.Ty.IsFloat() && c.Val == 0 {
+				return v.LocalID, true
+			}
 		}
+		return -1, false
 	}
-	return -1, false
+	if id, ok := match(left, right); ok {
+		return id, true
+	}
+	return match(right, left)
 }
 
 func (ca *contractAnalyzer) proveCond(cs *contractState, cond ir.Expr) bool {
@@ -1802,7 +1827,7 @@ func (ca *contractAnalyzer) assignLocal(cs *contractState, s *ir.LocalSet) *cont
 	} else {
 		cs.st.affines[s.LocalID] = affineVar(s.LocalID)
 	}
-	if nz {
+	if nz && (!loc.Type.IsFloat() || loc.Type.Equal(s.Val.Type())) {
 		cs.nonZero[s.LocalID] = true
 	}
 	if lenIv.Known {
@@ -1841,6 +1866,8 @@ func stablePredicate(e ir.Expr) bool {
 	switch x := e.(type) {
 	case *ir.ConstBool, *ir.ConstInt, *ir.LocalGet:
 		return true
+	case *ir.ConstFloat:
+		return x.Val == 0
 	case *ir.Unary:
 		return stablePredicate(x.Operand)
 	case *ir.Binary:
