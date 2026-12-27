@@ -2,6 +2,8 @@ pkg kudac
 
 const KC23_CAP: u32 = 1048576u32;
 
+var kc23_named: bool = false;
+var kc23_const_bytes: bool = false;
 var kc23_digits: [24]u8 = null;
 var kc23_overflow: bool = false;
 var g_kc23_len: u32 = 0u32;
@@ -71,11 +73,56 @@ fn kc23_indent(lvl: u32) {
     }
 }
 
+fn kc23_keyword(off: u32, size: u32) -> bool {
+    let words: str = "alignas alignof auto bool break case char const constexpr continue default do double else enum extern false float for goto if inline int long nullptr register restrict return short signed sizeof static static_assert struct switch thread_local true typedef typeof typeof_unqual union unsigned void volatile while _Alignas _Alignof _Atomic _BitInt _Bool _Complex _Decimal32 _Decimal64 _Decimal128 _Generic _Imaginary _Noreturn _Static_assert _Thread_local ";
+    let mut start: usize = 0usize;
+    let mut i: usize = 0usize;
+    while i < words.len {
+        if words[i] == 32u8 {
+            if i - start == (size as usize) {
+                let mut j: u32 = 0u32;
+                while j < size && ir_name_pool[off + j] == words[start + (j as usize)] {
+                    j = j + 1u32;
+                }
+                if j == size { return true; }
+            }
+            start = i + 1usize;
+        }
+        i = i + 1usize;
+    }
+    return false;
+}
+
+fn kc23_name(prefix: str, id: u32, off: u32, size: u32) {
+    if !kc23_named || size == 0u32 || kc23_keyword(off, size) {
+        kc23_str(prefix);
+        kc23_u64(id as u64);
+        return;
+    }
+    let mut i: u32 = 0u32;
+    while i < size {
+        kc23_b(ir_name_pool[off + i]);
+        i = i + 1u32;
+    }
+}
+
+fn kc23_function(id: u32) {
+    kc23_name("fn", id, ir_fn_name_off[id], ir_fn_name_len[id]);
+}
+
+fn kc23_global(id: u32) {
+    kc23_name("g", id, ir_glob_name_off[id], ir_glob_name_len[id]);
+}
+
+fn kc23_field(id: u32) {
+    kc23_name("f", id, ir_field_name_off[id], ir_field_name_len[id]);
+}
+
 fn kc23_emit_type(t: u32) {
     let ty: u32 = mir_ty_repr(t);
     if ty == IR_TY_STRUCT {
-        kc23_str("st");
-        kc23_u64(ir_ty_elem[t] as u64);
+        let id: u32 = ir_ty_elem[t];
+        kc23_name("st", id, ir_struct_name_off[id], ir_struct_name_len[id]);
         return;
     }
     if ty == IR_TY_ARRAY || ty == IR_TY_SLICE {
@@ -83,6 +130,7 @@ fn kc23_emit_type(t: u32) {
         kc23_u64(t as u64);
         return;
     }
+    if ty == IR_TY_STR { kc23_str("kd_str_t"); return; }
     if ty == IR_TY_VOID {
         kc23_str("void");
     } else if ty == IR_TY_BOOL {
@@ -173,14 +221,15 @@ fn kc23_definition(t: u32, depth: u32) {
         while i < end {
             kc23_str("  ");
             kc23_emit_type(ir_field_ty[i]);
-            kc23_str(" f");
-            kc23_u64(i as u64);
+            kc23_b(32u8);
+            kc23_field(i);
             kc23_str(";\n");
             i = i + 1u32;
         }
     } else if k == IR_TY_ARRAY || k == IR_TY_SLICE {
         kc23_definition(id, depth + 1u32);
         kc23_str("typedef struct { ");
+        if k == IR_TY_SLICE && id == IR_TY_U8 && kc23_const_bytes { kc23_str("const "); }
         kc23_emit_type(id);
         if k == IR_TY_ARRAY {
             kc23_str(" data[");
@@ -203,6 +252,12 @@ fn kc23_literal(t: u32, v: i64, exp: i32) {
         kc23_i64(v);
         kc23_str("e");
         kc23_i64(exp as i64);
+    } else if mir_ty_repr(t) == IR_TY_U64 {
+        kc23_u64(v as u64);
+        kc23_str("ULL");
+    } else if mir_ty_repr(t) == IR_TY_U32 || mir_ty_repr(t) == IR_TY_U16 || mir_ty_repr(t) == IR_TY_U8 {
+        kc23_u64(ir_narrow(t, v) as u64);
+        kc23_b(117u8);
     } else { kc23_i64(v); }
     kc23_b(41u8);
 }
@@ -231,6 +286,22 @@ fn kc23_emit_expr(idx: u32, depth: u32) {
     let d: u32 = depth + 1u32;
     if k == IR_EXPR_INT || k == IR_EXPR_FLOAT {
         kc23_literal(t, ir_ex_ival[idx], op as i32);
+    } else if k == IR_EXPR_STR {
+        kc23_str("(kd_str_t){kd_str_data + ");
+        kc23_u64(l as u64);
+        kc23_str(", ");
+        kc23_u64(op as u64);
+        kc23_b(125u8);
+    } else if k == IR_EXPR_CAST && mir_ty_kind(t) == IR_TY_SLICE && mir_ty_kind(mir_ex_ty(l)) == IR_TY_STR {
+        // Lowering materializes calls before the conversion.
+        kc23_b(40u8);
+        kc23_emit_type(t);
+        kc23_str("){");
+        if !kc23_const_bytes { kc23_str("(uint8_t *)"); }
+        kc23_emit_expr(l, d);
+        kc23_str(".data, ");
+        kc23_emit_expr(l, d);
+        kc23_str(".len}");
     } else if k == IR_EXPR_ZERO {
         kc23_str("(");
         kc23_emit_type(t);
@@ -239,11 +310,11 @@ fn kc23_emit_expr(idx: u32, depth: u32) {
         if ir_ex_ival[idx] != 0i64 { kc23_str("true"); }
         else { kc23_str("false"); }
     } else if k == IR_EXPR_LOCAL || k == IR_EXPR_GLOBAL {
-        if k == IR_EXPR_LOCAL { kc23_b(108u8); } else { kc23_b(103u8); }
-        kc23_u64(l as u64);
+        if k == IR_EXPR_LOCAL { kc23_b(108u8); kc23_u64(l as u64); }
+        else { kc23_global(l); }
     } else if k == IR_EXPR_FIELD || k == IR_EXPR_LEN {
         kc23_emit_expr(l, d);
-        if k == IR_EXPR_FIELD { kc23_str(".f"); kc23_u64(op as u64); }
+        if k == IR_EXPR_FIELD { kc23_b(46u8); kc23_field(op); }
         else { kc23_str(".len"); }
     } else if k == IR_EXPR_CAST || k == IR_EXPR_UNOP || k == IR_EXPR_BINOP {
         kc23_str("((");
@@ -258,7 +329,7 @@ fn kc23_emit_expr(idx: u32, depth: u32) {
             if op == IR_UOP_NOT { kc23_b(33u8); }
             if op == IR_UOP_BITNOT { kc23_b(126u8); }
         }
-        if k == IR_EXPR_BINOP && !mir_ty_float(t) && (op == IR_OP_ADD || op == IR_OP_SUB || op == IR_OP_MUL || op == IR_OP_SHL) {
+        if k == IR_EXPR_BINOP && !mir_ty_float(t) && (op == IR_OP_ADD || op == IR_OP_SUB || op == IR_OP_MUL || op == IR_OP_SHL || (op == IR_OP_SHR && !mir_ty_signed(t))) {
             if mir_ty_size(t) == 8u32 { kc23_str("(uint64_t)"); }
             else { kc23_str("(uint32_t)"); }
         }
@@ -274,8 +345,7 @@ fn kc23_emit_expr(idx: u32, depth: u32) {
         }
         kc23_str("))");
     } else if k == IR_EXPR_CALL {
-        kc23_str("fn");
-        kc23_u64(op as u64);
+        kc23_function(op);
         kc23_b(40u8);
         let mut i: u32 = 0u32;
         while i < mir_ex_arg_count(idx) {
@@ -318,8 +388,10 @@ fn kc23_emit_block(head: u32, lvl: u32, depth: u32) {
             kc23_indent(lvl);
             if k == IR_STMT_FIELD_SET || k == IR_STMT_INDEX_SET || k == IR_STMT_MEMCPY {
                 kc23_emit_expr(ir_st_target[cur], 0u32);
+            } else if k == IR_STMT_GLOBAL_SET {
+                kc23_global(ir_st_target[cur]);
             } else {
-                if k == IR_STMT_GLOBAL_SET { kc23_b(103u8); } else { kc23_b(108u8); }
+                kc23_b(108u8);
                 kc23_u64(ir_st_target[cur] as u64);
             }
             kc23_str(" = ");
@@ -369,8 +441,8 @@ fn kc23_emit_block(head: u32, lvl: u32, depth: u32) {
 
 fn kc23_emit_sig(fi: u32) {
     kc23_emit_type(ir_fn_ret_ty[fi]);
-    kc23_str(" fn");
-    kc23_u64(fi as u64);
+    kc23_b(32u8);
+    kc23_function(fi);
     kc23_b(40u8);
     let mut emitted: u32 = 0u32;
     let mut li: u32 = ir_fn_loc_head[fi] as u32;
@@ -395,17 +467,64 @@ fn kc23_emit_sig(fi: u32) {
 // Emits complete freestanding ISO C23 source for the current kudac/ir.kd module.
 // Returns total byte length inside shared ir_out_buf.
 pub fn c23_emit_module() -> u32 {
+    kc23_named = false;
+    return kc23_module();
+}
+
+pub fn c23_emit_named_module() -> u32 {
+    kc23_named = true;
+    let size: u32 = kc23_module();
+    kc23_named = false;
+    return size;
+}
+
+fn kc23_readonly_bytes() -> bool {
+    let mut i: u32 = 0u32;
+    while i < g_ir_st_count {
+        if ir_st_kind[i] == IR_STMT_INDEX_SET {
+            let base: u32 = mir_ex_ty(mir_expr_lhs(ir_st_target[i]));
+            if mir_ty_kind(base) == IR_TY_SLICE && mir_ty_elem(base) == IR_TY_U8 { return false; }
+        }
+        i = i + 1u32;
+    }
+    return true;
+}
+
+fn kc23_strings() {
+    if g_ir_str_ty == IR_NONE { return; }
+    kc23_str("typedef struct { const uint8_t *data; uint64_t len; } kd_str_t;\n");
+    kc23_str("static const uint8_t kd_str_data[] __attribute__((unused)) = {");
+    let mut i: u32 = 0u32;
+    while i < g_ir_str_len {
+        if (i % 24u32) == 0u32 { kc23_str("\n  "); }
+        kc23_u64(ir_str_pool[i] as u64);
+        kc23_str(", ");
+        i = i + 1u32;
+    }
+    kc23_str("0};\n");
+}
+
+fn kc23_module() -> u32 {
     g_kc23_len = 0u32;
     kc23_overflow = false;
     kc23_str("/* Generated by pure-Kuda kudac/emit_c23.kd */\n");
     kc23_str("#include <stdint.h>\n#include <stdbool.h>\n\n");
 
     let mut i: u32 = 0u32;
+    kc23_const_bytes = (kc23_named || g_ir_str_ty != IR_NONE) && kc23_readonly_bytes();
+    kc23_strings();
     while i < g_ir_ty_count { kc23_done[i] = 0u8; i = i + 1u32; }
     i = 0u32;
     while i < g_ir_loc_count {
         if ir_loc_ty[i] == IR_TY_SLICE { kc23_definition(IR_TY_SLICE, 0u32); }
         i = i + 1u32;
+    }
+    if kc23_named {
+        i = 16u32;
+        while i < g_ir_ty_count {
+            if ir_ty_kind[i] == IR_TY_ARRAY || ir_ty_kind[i] == IR_TY_SLICE { kc23_definition(i, 0u32); }
+            i = i + 1u32;
+        }
     }
     i = 16u32;
     while i < g_ir_ty_count { kc23_definition(i, 0u32); i = i + 1u32; }
@@ -421,10 +540,11 @@ pub fn c23_emit_module() -> u32 {
     while i < g_ir_glob_count {
         kc23_str("static __attribute__((unused)) ");
         kc23_emit_type(ir_glob_ty[i]);
-        kc23_str(" g");
-        kc23_u64(i as u64);
+        kc23_b(32u8);
+        kc23_global(i);
         kc23_str(" = ");
-        kc23_literal(ir_glob_ty[i], ir_glob_value[i], ir_glob_exp[i]);
+        if mir_ty_kind(ir_glob_ty[i]) == IR_TY_ARRAY { kc23_str("{0}"); }
+        else { kc23_literal(ir_glob_ty[i], ir_glob_value[i], ir_glob_exp[i]); }
         kc23_str(";\n");
         i = i + 1u32;
     }
