@@ -22,6 +22,64 @@ import (
 // matrices. Keep each probe self-contained, in pkg probe, returning i64.
 func kernelCorpus() []program {
 	return []program{
+		{"typed_bindings", "i64", `pkg probe
+const Rate:f64=44100
+const Half:f64=1/2
+const Gain:f32=16777217.0
+const Delta:f32=(16777216.0+1.0)-16777216.0
+var offset:f64=7/2
+var first:f32=16777219
+`, `
+    let local:f64=1/4
+    if Rate!=44100.0 {return 1}
+    if Half!=0.5 {return 2}
+    if Gain!=16777216.0f32 {return 3}
+    if Delta!=0.0f32 {return 4}
+    if offset!=3.5 {return 5}
+    if first!=16777220.0f32 {return 6}
+    if local!=0.25 {return 7}
+    return (Rate*Half) as i64+x
+`, 22053},
+		{"typed_cast", "i64", `pkg probe
+const One:f32=1
+const Two:f64 = 2
+const Quotient:f64=One as f64 / Two
+const Extra:f32 = (16777217.0f64-16777216.0f64) as f32
+const Truncated:f64 = (1/2) as f64
+`, `
+    if Quotient!=0.5 { return 1 }
+    if Extra!=1.0f32 { return 2 }
+    if Truncated!=0.0 { return 3 }
+    return x
+`, 3},
+		{"typed_limits", "i64", `pkg probe
+const Above:f32 = 4.0e38
+var low:f64 = -1.8e308
+`, `
+    if math.f32_bits(Above) != 0x7f800000u32 {return 1}
+    if math.f64_bits(low) != 0xfff0000000000000u64 {return 2}
+    if math.f32_bits(-4.0e38f32) != 0xff800000u32 {return 3}
+    if math.f64_bits(9.0e400) != 0x7ff0000000000000u64 {return 4}
+    if math.f32_bits(-1.0e-55f32) != 0x80000000u32 {return 5}
+    return x
+`, 3},
+		{"typed_decimal_ties", "i64", `pkg probe
+const Mid:f32 = 1.000000059604644775390625
+const Above:f32 = 1.00000005960464477539062500001
+const Below:f32 = 1.00000005960464477539062499999
+const Wider:f64 = 1.00000000000000011102230246251565404236316680908203126
+const Narrow:f32 = 1.00000005960464477539062500001f64 as f32
+`, `
+    if math.f32_bits(Mid) != 0x3f800000u32 {return 1}
+    if math.f32_bits(Above) != 0x3f800001u32 {return 2}
+    if math.f32_bits(Below) != 0x3f800000u32 {return 3}
+    if math.f64_bits(Wider) != 0x3ff0000000000001u64 {return 4}
+    if math.f32_bits(Narrow) != 0x3f800000u32 {return 5}
+    if math.f32_bits(1.000000059604644775390625001f32) != 0x3f800001u32 {return 6}
+    if math.f64_bits(4.9406564584124654e-324) != 1u64 {return 7}
+    if math.f64_bits(1.7976931348623157e308) != 0x7fefffffffffffffu64 {return 8}
+    return x
+`, 3},
 		{"ieee_rounding", "i64", `pkg probe
 const Neg:f64 = -0.0
 var sign:f32 = -0.0f32

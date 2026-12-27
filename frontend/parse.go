@@ -1502,6 +1502,20 @@ func parseIntLiteral(raw string) (uint64, string) {
 }
 
 func parseFloatLiteral(raw string) (float64, string) {
+	return parseFloatAt(raw, 64)
+}
+
+// Parse the original decimal at the chosen precision. Using the f64
+// value first can erase a digit that breaks a tie between two f32s.
+func (e *FloatLitExpr) valueAt(t ir.Type) float64 {
+	if t.Kind == ir.TypeF32 && e.Raw != "" {
+		v, _ := parseFloatAt(e.Raw, 32)
+		return v
+	}
+	return ir.RoundFloat(e.Val, t)
+}
+
+func parseFloatAt(raw string, bits int) (float64, string) {
 	s := strings.ReplaceAll(raw, "_", "")
 	suf := ""
 	if strings.HasSuffix(s, "f32") {
@@ -1511,7 +1525,7 @@ func parseFloatLiteral(raw string) (float64, string) {
 		suf = "f64"
 		s = strings.TrimSuffix(s, "f64")
 	}
-	v, _ := strconv.ParseFloat(s, 64)
+	v, _ := strconv.ParseFloat(s, bits)
 	return v, suf
 }
 

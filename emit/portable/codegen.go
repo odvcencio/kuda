@@ -2196,7 +2196,7 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 		}
 		return fe.cg.integerLiteral(x.Ty, x.Val), nil
 	case *ir.ConstFloat:
-		return goliteral.Float(x.Val, x.Ty.Kind), nil
+		return goliteral.FloatExpr(x.Val, x.Ty.EffectiveKind()), nil
 	case *ir.ConstBool:
 		if x.Val {
 			return "true", nil

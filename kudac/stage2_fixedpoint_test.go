@@ -374,7 +374,7 @@ int main(void) {
 		t.Fatalf("pkg2 mismatch: got=%q want=%q", gotPkg, wantPkg)
 	}
 
-	t.Logf("TRUE STAGE 2 == STAGE 3 MULTI-FILE SELF-HOSTED FIXED POINT PASS (7 core kudac modules, 6,811 LOC)!")
+	t.Logf("Stage 2 and stage 3 match across %d core modules and the shared header", len(coreFiles))
 	t.Logf("  kudac1_elf=%d B | kudac2_elf=%d B (zero_alloc=%d/%d) | kudac3_elf=%d B",
 		b1.BinarySize, kudac2Size, len(factsDoc.Functions), len(factsDoc.Functions), kudac3Size)
 	t.Logf("  stage2_emit=%v | stage3_emit=%v", s2Dur, s3Dur)

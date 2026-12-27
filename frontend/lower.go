@@ -1099,9 +1099,12 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 
 	switch ex := e.(type) {
 	case *IntLitExpr:
+		if ty.IsFloat() {
+			return &ir.ConstFloat{Ty: ty, Val: ir.FloatFromInt(ex.Val, false, ty)}
+		}
 		return &ir.ConstInt{Ty: ty, Val: ex.Val}
 	case *FloatLitExpr:
-		return &ir.ConstFloat{Ty: ty, Val: ex.Val}
+		return &ir.ConstFloat{Ty: ty, Val: ex.valueAt(ty)}
 	case *UnitLitExpr:
 		return &ir.ConstInt{Ty: ex.Ty, Val: uint64(ex.Val)}
 	case *BoolLitExpr:
