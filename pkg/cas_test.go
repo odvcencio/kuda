@@ -148,3 +148,61 @@ func TestFuncCASHitsMissesIsolationAndPrune(t *testing.T) {
 	t.Logf("FuncCAS verified: cold=%v warm=%v single_edit=%v (hits=%d/%d) pruned=%d->%d",
 		st1.Elapsed, st2.Elapsed, st3.Elapsed, st3.CacheHits, st3.TotalFuncs, beforeStats.Entries, afterStats.Entries)
 }
+
+func TestFuncCASKeyIncludesProofElisionAndHostExprs(t *testing.T) {
+	makeIdxFn := func(elided bool, pm, lh string) *ir.Func {
+		return &ir.Func{
+			Name: "idx",
+			Ret:  ir.TyI64,
+			Body: []ir.Stmt{
+				&ir.Return{Val: &ir.IndexGet{
+					Base:            &ir.LocalGet{LocalID: 0, Ty: ir.TySliceU8},
+					Index:           &ir.ConstInt{Ty: ir.TyUsize, Val: 0},
+					Ty:              ir.TyI64,
+					CheckElided:     elided,
+					ProofMethod:     pm,
+					LeanTheoremHash: lh,
+				}},
+			},
+		}
+	}
+	kBase := FuncCASKey(makeIdxFn(false, "", ""), "c23", "-O3")
+	kElided := FuncCASKey(makeIdxFn(true, "dbm", "sha256:aaa"), "c23", "-O3")
+	kOtherHash := FuncCASKey(makeIdxFn(true, "dbm", "sha256:bbb"), "c23", "-O3")
+	if kBase == kElided || kElided == kOtherHash {
+		t.Fatalf("FuncCASKey must distinguish CheckElided/LeanTheoremHash: base=%s elided=%s other=%s", kBase, kElided, kOtherHash)
+	}
+
+	makeBinFn := func(elided bool) *ir.Func {
+		return &ir.Func{
+			Name: "div",
+			Ret:  ir.TyI64,
+			Body: []ir.Stmt{
+				&ir.Return{Val: &ir.Binary{
+					Op:          "/",
+					Left:        &ir.ConstInt{Ty: ir.TyI64, Val: 10},
+					Right:       &ir.LocalGet{LocalID: 0, Ty: ir.TyI64},
+					Ty:          ir.TyI64,
+					CheckElided: elided,
+				}},
+			},
+		}
+	}
+	if FuncCASKey(makeBinFn(false), "wasm32", "-O2") == FuncCASKey(makeBinFn(true), "wasm32", "-O2") {
+		t.Fatalf("FuncCASKey must distinguish Binary.CheckElided")
+	}
+
+	makeHostFn := func(prop string) *ir.Func {
+		return &ir.Func{
+			Name: "jsget",
+			Ret:  ir.TyAny,
+			Body: []ir.Stmt{
+				&ir.HostSetProp{ObjLocalID: 0, Prop: prop, Val: &ir.ConstInt{Ty: ir.TyI64, Val: 1}},
+				&ir.Return{Val: &ir.HostGetProp{Obj: &ir.LocalGet{LocalID: 0, Ty: ir.TyAny}, Prop: prop, Ty: ir.TyAny}},
+			},
+		}
+	}
+	if FuncCASKey(makeHostFn("foo"), "js", "") == FuncCASKey(makeHostFn("bar"), "js", "") {
+		t.Fatalf("FuncCASKey must distinguish HostSetProp/HostGetProp property names")
+	}
+}

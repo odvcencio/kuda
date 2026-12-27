@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -556,7 +557,7 @@ func casStructDigest(sd *ir.StructDef) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "struct:%s|repr=%s|size=%d|align=%d|", sd.Name, sd.Repr, sd.Size, sd.Align)
 	for _, f := range sd.Fields {
-		fmt.Fprintf(&b, "%s:%s@%d(%d),", f.Name, f.Type, f.Offset, f.Size)
+		fmt.Fprintf(&b, "%s:%s@%d(%d)bits(%d:%d:%s),", f.Name, f.Type, f.Offset, f.Size, f.BitOffset, f.BitWidth, f.BitOrder)
 	}
 	return HashBytes([]byte(b.String()))
 }
@@ -595,9 +596,19 @@ func casHashStmts(b *strings.Builder, stmts []ir.Stmt) {
 			casHashExpr(b, s.Val)
 			b.WriteString(");")
 		case *ir.IndexSet:
-			b.WriteString("IS(")
+			fmt.Fprintf(b, "IS(el=%t,pm=%q,lh=%q,", s.CheckElided, s.ProofMethod, s.LeanTheoremHash)
 			casHashExpr(b, s.Base)
 			b.WriteByte('[')
+			casHashExpr(b, s.Index)
+			b.WriteString("]=")
+			casHashExpr(b, s.Val)
+			b.WriteString(");")
+		case *ir.HostSetProp:
+			fmt.Fprintf(b, "HSP(%d.%s=", s.ObjLocalID, s.Prop)
+			casHashExpr(b, s.Val)
+			b.WriteString(");")
+		case *ir.HostSetIndex:
+			fmt.Fprintf(b, "HSI(%d[", s.ObjLocalID)
 			casHashExpr(b, s.Index)
 			b.WriteString("]=")
 			casHashExpr(b, s.Val)
@@ -742,7 +753,7 @@ func casHashExpr(b *strings.Builder, e ir.Expr) {
 	case *ir.ConstInt:
 		fmt.Fprintf(b, "I(%s:%d)", x.Ty, x.Val)
 	case *ir.ConstFloat:
-		fmt.Fprintf(b, "F(%s:%x)", x.Ty, x.Val)
+		fmt.Fprintf(b, "F(%s:%x)", x.Ty, math.Float64bits(x.Val))
 	case *ir.ConstBool:
 		fmt.Fprintf(b, "B(%t)", x.Val)
 	case *ir.ConstStr:
@@ -760,7 +771,7 @@ func casHashExpr(b *strings.Builder, e ir.Expr) {
 		casHashExpr(b, x.Operand)
 		b.WriteByte(')')
 	case *ir.Binary:
-		fmt.Fprintf(b, "BIN(%s,", x.Op)
+		fmt.Fprintf(b, "BIN(%s,el=%t,pm=%q,lh=%q,", x.Op, x.CheckElided, x.ProofMethod, x.LeanTheoremHash)
 		casHashExpr(b, x.Left)
 		b.WriteByte(',')
 		casHashExpr(b, x.Right)
@@ -774,7 +785,7 @@ func casHashExpr(b *strings.Builder, e ir.Expr) {
 		casHashExpr(b, x.Base)
 		fmt.Fprintf(b, ".%s@%d)", x.Field, x.Offset)
 	case *ir.IndexGet:
-		b.WriteString("IG(")
+		fmt.Fprintf(b, "IG(el=%t,pm=%q,lh=%q,", x.CheckElided, x.ProofMethod, x.LeanTheoremHash)
 		casHashExpr(b, x.Base)
 		b.WriteByte('[')
 		casHashExpr(b, x.Index)
@@ -875,7 +886,40 @@ func casHashExpr(b *strings.Builder, e ir.Expr) {
 		b.WriteString("TRY(")
 		casHashExpr(b, x.Operand)
 		b.WriteByte(')')
+	case *ir.HostGetProp:
+		fmt.Fprintf(b, "HGP(%s,", x.Prop)
+		casHashExpr(b, x.Obj)
+		b.WriteByte(')')
+	case *ir.HostGetIndex:
+		b.WriteString("HGI(")
+		casHashExpr(b, x.Obj)
+		b.WriteByte('[')
+		casHashExpr(b, x.Index)
+		b.WriteString("])")
+	case *ir.HostCallMethod:
+		fmt.Fprintf(b, "HCM(%s,", x.Method)
+		casHashExpr(b, x.Obj)
+		for _, a := range x.Args {
+			b.WriteByte(',')
+			casHashExpr(b, a)
+		}
+		b.WriteByte(')')
+	case *ir.HostCallValue:
+		b.WriteString("HCV(")
+		casHashExpr(b, x.Callee)
+		for _, a := range x.Args {
+			b.WriteByte(',')
+			casHashExpr(b, a)
+		}
+		b.WriteByte(')')
+	case *ir.JSIntrinsic:
+		fmt.Fprintf(b, "JSI(%s", x.Name)
+		for _, a := range x.Args {
+			b.WriteByte(',')
+			casHashExpr(b, a)
+		}
+		b.WriteByte(')')
 	default:
-		fmt.Fprintf(b, "OT(%s)", e.Type())
+		fmt.Fprintf(b, "OT(%T:%s)", e, e.Type())
 	}
 }

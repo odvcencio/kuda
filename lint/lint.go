@@ -297,6 +297,8 @@ func checkDeadBranchesBlock(filename string, blk *frontend.Block) []Finding {
 			return
 		}
 		switch x := s.(type) {
+		case *frontend.Block:
+			walkBlock(x)
 		case *frontend.LetStmt:
 			walkExpr(x.Value)
 		case *frontend.ReturnStmt:
@@ -499,6 +501,8 @@ func checkUnusedLocalsBlock(filename string, root *frontend.Block) []Finding {
 			return
 		}
 		switch x := s.(type) {
+		case *frontend.Block:
+			walkBlock(x)
 		case *frontend.LetStmt:
 			walkExpr(x.Value)
 			declare(x.Name, x.Pos.Line, x.Pos.Col)
@@ -785,6 +789,8 @@ func collectUsedSymbols(file *frontend.File) map[string]bool {
 			return
 		}
 		switch x := s.(type) {
+		case *frontend.Block:
+			walkBlock(x)
 		case *frontend.LetStmt:
 			walkType(x.TypeRef)
 			walkExpr(x.Value)

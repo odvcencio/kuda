@@ -68,7 +68,10 @@ func auditCapabilitiesWithAllow(proj *Project, lock *Lockfile, allowCapDiff map[
 	if err != nil {
 		return nil, err
 	}
+	return auditCapabilitiesWithActual(actual, lock, allowCapDiff), nil
+}
 
+func auditCapabilitiesWithActual(actual, lock *Lockfile, allowCapDiff map[string]bool) *CapAuditReport {
 	wantMap := make(map[string]LockedPackage, len(lock.Packages))
 	for _, p := range lock.Packages {
 		wantMap[p.Name] = p
@@ -125,7 +128,7 @@ func auditCapabilitiesWithAllow(proj *Project, lock *Lockfile, allowCapDiff map[
 		Diffs:  diffs,
 	}
 	report.Summary = formatCapAuditSummary(report)
-	return report, nil
+	return report
 }
 
 func diffPackageEnvelope(want, got LockedPackage) CapDiff {

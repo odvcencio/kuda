@@ -236,3 +236,33 @@ func TestCapFirewallScenarios(t *testing.T) {
 		t.Fatalf("(f) expected AllowCapDiff[dep]=true to permit audited update, got %v", err)
 	}
 }
+
+func TestLockfileEqualsInSourcePathRoundTrip(t *testing.T) {
+	lock := &Lockfile{
+		Version:         2,
+		CompilerVersion: CompilerVersion,
+		StdlibDigest:    "abc123",
+		Packages: []LockedPackage{
+			{
+				Name:           "eq_pkg",
+				Version:        "0.1.0",
+				Path:           ".",
+				ManifestSHA256: "deadbeef",
+				Sources: map[string]string{
+					"src/a=b.kd": "0123456789abcdef",
+				},
+			},
+		},
+	}
+	raw := lock.Format()
+	parsed, err := ParseLockfile(raw)
+	if err != nil {
+		t.Fatalf("ParseLockfile failed on key containing '=': %v\nraw:\n%s", err, raw)
+	}
+	if got := parsed.Packages[0].Sources["src/a=b.kd"]; got != "0123456789abcdef" {
+		t.Fatalf("source map lost key with '=': got %+v", parsed.Packages[0].Sources)
+	}
+	if !bytes.Equal(raw, parsed.Format()) {
+		t.Fatalf("lockfile round-trip mismatch for '=' key:\ngot:\n%s\nwant:\n%s", parsed.Format(), raw)
+	}
+}

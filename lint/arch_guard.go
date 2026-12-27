@@ -95,9 +95,10 @@ func unwrapCallExpr(e frontend.Expr) *frontend.CallExpr {
 }
 
 // checkCoarseGPUBoundary enforces Watch-Out #1 (KD7001): no p9::*/plan9::* I/O
-// targeting /gpu inside a for/while loop.
+// targeting /gpu inside a for/while loop (following constant path and FID aliases).
 func checkCoarseGPUBoundary(filename, fnName string, root *frontend.Block) []Finding {
 	gpuFids := make(map[string]bool)
+	constPaths := make(map[string]string)
 	var out []Finding
 
 	var walkBlock func(*frontend.Block, int)
@@ -108,10 +109,50 @@ func checkCoarseGPUBoundary(filename, fnName string, root *frontend.Block) []Fin
 		if s, ok := stringLitVal(e); ok && isGPUPath(s) {
 			return true
 		}
-		if id, ok := e.(*frontend.IdentExpr); ok && gpuFids[id.Name] {
-			return true
+		if id, ok := e.(*frontend.IdentExpr); ok {
+			if gpuFids[id.Name] {
+				return true
+			}
+			if p, okP := constPaths[id.Name]; okP && isGPUPath(p) {
+				return true
+			}
 		}
 		return false
+	}
+
+	trackBinding := func(name string, val frontend.Expr) {
+		if name == "" {
+			return
+		}
+		if s, ok := stringLitVal(val); ok {
+			constPaths[name] = s
+			delete(gpuFids, name)
+			return
+		}
+		if id, ok := val.(*frontend.IdentExpr); ok {
+			if p, okP := constPaths[id.Name]; okP {
+				constPaths[name] = p
+			} else {
+				delete(constPaths, name)
+			}
+			if gpuFids[id.Name] {
+				gpuFids[name] = true
+			} else {
+				delete(gpuFids, name)
+			}
+			return
+		}
+		delete(constPaths, name)
+		if c := unwrapCallExpr(val); c != nil {
+			nm := callName(c.Callee)
+			if isP9Open(nm) {
+				if strings.Contains(nm, "GpuTree_open_") || (len(c.Args) > 0 && exprIsGPU(c.Args[0])) {
+					gpuFids[name] = true
+					return
+				}
+			}
+		}
+		delete(gpuFids, name)
 	}
 
 	walkBlock = func(b *frontend.Block, loopDepth int) {
@@ -129,15 +170,10 @@ func checkCoarseGPUBoundary(filename, fnName string, root *frontend.Block) []Fin
 			return
 		}
 		switch x := s.(type) {
+		case *frontend.Block:
+			walkBlock(x, loopDepth)
 		case *frontend.LetStmt:
-			if c := unwrapCallExpr(x.Value); c != nil {
-				nm := callName(c.Callee)
-				if isP9Open(nm) {
-					if strings.Contains(nm, "GpuTree_open_") || (len(c.Args) > 0 && exprIsGPU(c.Args[0])) {
-						gpuFids[x.Name] = true
-					}
-				}
-			}
+			trackBinding(x.Name, x.Value)
 			walkExpr(x.Value, loopDepth)
 		case *frontend.ReturnStmt:
 			walkExpr(x.Value, loopDepth)
@@ -165,12 +201,8 @@ func checkCoarseGPUBoundary(filename, fnName string, root *frontend.Block) []Fin
 			walkExpr(x.Iter, loopDepth)
 			walkBlock(x.Body, loopDepth+1)
 		case *frontend.AssignStmt:
-			if id, ok := x.Target.(*frontend.IdentExpr); ok {
-				if c := unwrapCallExpr(x.Value); c != nil && isP9Open(callName(c.Callee)) {
-					if strings.Contains(callName(c.Callee), "GpuTree_open_") || (len(c.Args) > 0 && exprIsGPU(c.Args[0])) {
-						gpuFids[id.Name] = true
-					}
-				}
+			if id, ok := x.Target.(*frontend.IdentExpr); ok && x.Op == "=" {
+				trackBinding(id.Name, x.Value)
 			}
 			walkExpr(x.Target, loopDepth)
 			walkExpr(x.Value, loopDepth)
@@ -346,7 +378,7 @@ func checkCapSchemaMinimal(filename string, cd *frontend.CapDecl) []Finding {
 	ctlCount := 0
 	for _, entry := range cd.Entries {
 		entrySegs := countPathSegments(entry.Name)
-		if entrySegs > 3 || mountSegs+entrySegs > 4 {
+		if entrySegs > 3 || mountSegs+entrySegs > 3 {
 			out = append(out, Finding{
 				Code:     "KD7004",
 				Rule:     "minimal-cap-schema",
@@ -354,11 +386,26 @@ func checkCapSchemaMinimal(filename string, cd *frontend.CapDecl) []Finding {
 				File:     filename,
 				Line:     entry.Pos.Line,
 				Col:      entry.Pos.Col,
-				Message:  fmt.Sprintf("cap %q entry %q exceeds shallow path depth limit (mount=%d, entry=%d)", cd.Name, entry.Name, mountSegs, entrySegs),
-				Hint:     "Keep capability entry paths <= 3 segments deep.",
+				Message:  fmt.Sprintf("cap %q entry %q exceeds shallow combined path depth limit 3 (mount=%d, entry=%d)", cd.Name, entry.Name, mountSegs, entrySegs),
+				Hint:     "Keep combined mount + entry capability paths <= 3 segments deep.",
 			})
 		}
-		if strings.EqualFold(entry.Mode, "ctl") {
+		mode := strings.ToLower(strings.TrimSpace(entry.Mode))
+		switch mode {
+		case "", "ro", "wo", "rw", "ctl", "stat":
+		default:
+			out = append(out, Finding{
+				Code:     "KD7004",
+				Rule:     "minimal-cap-schema",
+				Severity: SeverityError,
+				File:     filename,
+				Line:     entry.Pos.Line,
+				Col:      entry.Pos.Col,
+				Message:  fmt.Sprintf("cap %q entry %q uses non-standard capability mode %q", cd.Name, entry.Name, entry.Mode),
+				Hint:     "Use only canonical 7-verb Plan 9 capability modes: ro, wo, rw, ctl, or stat.",
+			})
+		}
+		if mode == "ctl" {
 			ctlCount++
 		}
 	}
@@ -411,12 +458,153 @@ func CheckIslandModuleDOMPatches(filename string, art *kdm.IslandArtifact) []Fin
 	memo := make(map[string]int, len(art.Module.Funcs))
 	visiting := make(map[string]bool, len(art.Module.Funcs))
 
+	isDOMWriteCall := func(name string) bool {
+		switch name {
+		case "p9_write", "p9.write", "p9::write", "plan9::write":
+			return true
+		}
+		return false
+	}
+
+	// Fixed-point reachability to identify functions that can transitively emit
+	// a DOM p9_write, so recursive cycles involving non-DOM helpers do not false-positive.
+	mayWrite := make(map[string]bool, len(art.Module.Funcs))
+	for _, fn := range art.Module.Funcs {
+		walkIRCalls(fn.Body, 0, func(c *ir.Call, _ int) {
+			if isDOMWriteCall(c.FuncName) {
+				mayWrite[fn.Name] = true
+			}
+		})
+	}
+	changed := true
+	for changed {
+		changed = false
+		for _, fn := range art.Module.Funcs {
+			if mayWrite[fn.Name] {
+				continue
+			}
+			walkIRCalls(fn.Body, 0, func(c *ir.Call, _ int) {
+				if !c.IsExtern && mayWrite[c.FuncName] {
+					mayWrite[fn.Name] = true
+					changed = true
+				}
+			})
+		}
+	}
+
 	var countWrites func(name string) int
+	var countStmts func(stmts []ir.Stmt, loopDepth int) int
+	countExpr := func(e ir.Expr, loopDepth int) int {
+		if e == nil {
+			return 0
+		}
+		total := 0
+		walkIRExprCalls(e, loopDepth, func(c *ir.Call, ld int) {
+			if isDOMWriteCall(c.FuncName) {
+				if ld > 0 {
+					total = unbounded
+				} else {
+					total++
+				}
+				return
+			}
+			if !c.IsExtern && mayWrite[c.FuncName] {
+				sub := countWrites(c.FuncName)
+				if sub > 0 && ld > 0 {
+					total = unbounded
+				} else {
+					total += sub
+				}
+			}
+		})
+		return total
+	}
+	countStmts = func(stmts []ir.Stmt, loopDepth int) int {
+		total := 0
+		for _, s := range stmts {
+			if total >= unbounded {
+				return unbounded
+			}
+			switch x := s.(type) {
+			case *ir.If:
+				total += countExpr(x.Cond, loopDepth)
+				tW := countStmts(x.Then, loopDepth)
+				eW := countStmts(x.Else, loopDepth)
+				if eW > tW {
+					tW = eW
+				}
+				total += tW
+			case *ir.Switch:
+				total += countExpr(x.Scrutinee, loopDepth)
+				maxArm := countStmts(x.Default, loopDepth)
+				for _, c := range x.Cases {
+					if cw := countStmts(c.Body, loopDepth); cw > maxArm {
+						maxArm = cw
+					}
+				}
+				total += maxArm
+			case *ir.While:
+				total += countExpr(x.Cond, loopDepth+1)
+				total += countStmts(x.Body, loopDepth+1)
+			case *ir.ForRange:
+				total += countExpr(x.Start, loopDepth)
+				total += countExpr(x.End, loopDepth)
+				total += countStmts(x.Body, loopDepth+1)
+			case *ir.Defer:
+				total += countStmts(x.Body, loopDepth)
+			case *ir.ArenaBlock:
+				total += countExpr(x.Capacity, loopDepth)
+				total += countStmts(x.Body, loopDepth)
+			case *ir.RforkBlock:
+				total += countExpr(x.Flags, loopDepth)
+				total += countStmts(x.Body, loopDepth)
+			case *ir.ParBlock:
+				for _, br := range x.Branches {
+					total += countStmts(br, loopDepth)
+				}
+			case *ir.AltBlock:
+				maxArm := 0
+				for _, arm := range x.Arms {
+					aw := countExpr(arm.Channel, loopDepth) + countExpr(arm.SendVal, loopDepth) + countStmts(arm.Body, loopDepth)
+					if aw > maxArm {
+						maxArm = aw
+					}
+				}
+				total += maxArm
+			default:
+				walkIRCalls([]ir.Stmt{s}, loopDepth, func(c *ir.Call, ld int) {
+					if isDOMWriteCall(c.FuncName) {
+						if ld > 0 {
+							total = unbounded
+						} else {
+							total++
+						}
+						return
+					}
+					if !c.IsExtern && mayWrite[c.FuncName] {
+						sub := countWrites(c.FuncName)
+						if sub > 0 && ld > 0 {
+							total = unbounded
+						} else {
+							total += sub
+						}
+					}
+				})
+			}
+		}
+		if total > unbounded {
+			return unbounded
+		}
+		return total
+	}
 	countWrites = func(name string) int {
 		if v, ok := memo[name]; ok {
 			return v
 		}
 		if visiting[name] {
+			if mayWrite[name] {
+				return unbounded
+			}
 			return 0
 		}
 		fn := fnByName[name]
@@ -424,25 +612,7 @@ func CheckIslandModuleDOMPatches(filename string, art *kdm.IslandArtifact) []Fin
 			return 0
 		}
 		visiting[name] = true
-		total := 0
-		walkIRCalls(fn.Body, 0, func(c *ir.Call, loopDepth int) {
-			if c.FuncName == "p9_write" || c.FuncName == "p9.write" {
-				if loopDepth > 0 {
-					total = unbounded
-				} else {
-					total++
-				}
-				return
-			}
-			if !c.IsExtern {
-				sub := countWrites(c.FuncName)
-				if sub > 0 && loopDepth > 0 {
-					total = unbounded
-				} else {
-					total += sub
-				}
-			}
-		})
+		total := countStmts(fn.Body, 0)
 		delete(visiting, name)
 		memo[name] = total
 		return total
@@ -753,6 +923,7 @@ func auditGoGPUBoundary(repoRoot string) (*Report, error) {
 	targets := []string{
 		filepath.Join(repoRoot, "std/gfx3d"),
 		filepath.Join(repoRoot, "std/sci/gpu_ml.go"),
+		filepath.Join(repoRoot, "scene3d"),
 	}
 	var files []string
 	for _, t := range targets {
@@ -861,6 +1032,8 @@ func walkKDCalls(root *frontend.Block, fn func(call *frontend.CallExpr, calleeNa
 			return
 		}
 		switch x := s.(type) {
+		case *frontend.Block:
+			walkBlock(x, loopDepth)
 		case *frontend.LetStmt:
 			walkExpr(x.Value, loopDepth)
 		case *frontend.ReturnStmt:
@@ -992,6 +1165,8 @@ func walkKDMounts(root *frontend.Block, fn func(*frontend.MountStmt)) {
 			return
 		}
 		switch x := s.(type) {
+		case *frontend.Block:
+			walkBlock(x)
 		case *frontend.MountStmt:
 			fn(x)
 		case *frontend.DeferStmt:
@@ -1034,6 +1209,10 @@ func walkKDMounts(root *frontend.Block, fn func(*frontend.MountStmt)) {
 		}
 	}
 	walkBlock(root)
+}
+
+func walkIRExprCalls(e ir.Expr, loopDepth int, fn func(c *ir.Call, loopDepth int)) {
+	walkIRCalls([]ir.Stmt{&ir.Eval{Expr: e}}, loopDepth, fn)
 }
 
 func walkIRCalls(stmts []ir.Stmt, loopDepth int, fn func(c *ir.Call, loopDepth int)) {

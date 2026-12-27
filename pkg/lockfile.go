@@ -222,6 +222,36 @@ func (l *Lockfile) Format() []byte {
 	return []byte(b.String())
 }
 
+// findTOMLEquals finds the first '=' outside double-quoted strings so keys
+// containing '=' (such as source path "a=b.kd") and values containing '=' both parse cleanly.
+func findTOMLEquals(line string) int {
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuote {
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if c == '"' {
+			inQuote = true
+			continue
+		}
+		if c == '=' {
+			return i
+		}
+	}
+	return -1
+}
+
 // ParseLockfile parses a canonical kuda.lock TOML snapshot.
 func ParseLockfile(data []byte) (*Lockfile, error) {
 	lock := &Lockfile{}
@@ -250,7 +280,7 @@ func ParseLockfile(data []byte) (*Lockfile, error) {
 			continue
 		}
 
-		eq := strings.IndexByte(line, '=')
+		eq := findTOMLEquals(line)
 		if eq <= 0 {
 			return nil, fmt.Errorf("line %d: expected key = value, got %q", i+1, line)
 		}
@@ -450,21 +480,20 @@ func verifyLockfileWithOptions(proj *Project, lock *Lockfile, allowCapDiff map[s
 		return errors.New("KD5010: nil lockfile")
 	}
 
-	// Run the capability-diff supply-chain firewall first for v2 lockfiles so
-	// authority escalations always surface as KD4305/KD4306 rather than opaque hash drift.
-	if lock.Version >= 2 {
-		report, err := auditCapabilitiesWithAllow(proj, lock, allowCapDiff)
-		if err != nil {
-			return err
-		}
-		if !report.Passed {
-			return formatCapAuditError(report)
-		}
-	}
-
+	// Generate the verified project snapshot ONCE and reuse it for both the
+	// capability-diff firewall (KD4305/KD4306) and exact lockfile drift check (KD5010).
 	actual, err := GenerateLockfile(proj)
 	if err != nil {
 		return err
+	}
+
+	// Run the capability-diff supply-chain firewall first for v2 lockfiles so
+	// authority escalations always surface as KD4305/KD4306 rather than opaque hash drift.
+	if lock.Version >= 2 {
+		report := auditCapabilitiesWithActual(actual, lock, allowCapDiff)
+		if !report.Passed {
+			return formatCapAuditError(report)
+		}
 	}
 
 	var diffs []string
