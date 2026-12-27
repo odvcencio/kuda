@@ -915,7 +915,7 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 				x.FuncName == "str.index_of", x.FuncName == "str.parse_i64",
 				x.FuncName == "str.slice", x.FuncName == "str.split_line", x.FuncName == "str.from_bytes":
 				feat.needStrOps = true
-			case x.FuncName == "fs::exists", x.FuncName == "fs::read_file", x.FuncName == "fs::write_file":
+			case x.FuncName == "fs::exists", x.FuncName == "fs::read_file", x.FuncName == "fs::write_file", x.FuncName == "fs::create_executable":
 				feat.needOSIO = true
 				feat.pathScratch = max(feat.pathScratch, 4096)
 			case x.FuncName == "os::argc", x.FuncName == "os::argv", x.FuncName == "os::env", x.FuncName == "os::exit",
@@ -3672,14 +3672,15 @@ func (e *emitter) emitCallArgs(x *ir.Call, args []string) (string, error) {
 			}
 			return call, nil
 		}
-	case "fs::write_file":
+	case "fs::write_file", "fs::create_executable":
 		if e.feat.needOSIO && len(args) == 2 {
 			var call string
+			executable := x.FuncName == "fs::create_executable"
 			if x.Args[1].Type().Kind == ir.TypeArray {
-				call = fmt.Sprintf("kd_fs_write_file(%s, (kd_slice_u8){ .ptr = (const uint8_t *)(%s), .len = sizeof(%s) })", args[0], args[1], args[1])
+				call = fmt.Sprintf("kd_fs_write_file(%s, (kd_slice_u8){ .ptr = (const uint8_t *)(%s), .len = sizeof(%s) }, %t)", args[0], args[1], args[1], executable)
 			} else {
-				call = fmt.Sprintf("({ %s _kd_fw = (%s); kd_fs_write_file(%s, (kd_slice_u8){ .ptr = (const uint8_t *)_kd_fw.ptr, .len = _kd_fw.len }); })",
-					e.cType(x.Args[1].Type()), args[1], args[0])
+				call = fmt.Sprintf("({ %s _kd_fw = (%s); kd_fs_write_file(%s, (kd_slice_u8){ .ptr = (const uint8_t *)_kd_fw.ptr, .len = _kd_fw.len }, %t); })",
+					e.cType(x.Args[1].Type()), args[1], args[0], executable)
 			}
 			if x.Ty.Kind == ir.TypeResult && e.typeKey(x.Ty) != "res_usize_i32" && x.Ty.Elem != nil {
 				errCT := "int32_t"

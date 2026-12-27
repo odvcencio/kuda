@@ -148,14 +148,14 @@ func VerifyModuleTasks(mod *ir.Module, parentGrants []string, parentBudget ir.Ta
 						return
 					}
 					switch c.FuncName {
-					case "fs::read_file", "fs::exists", "fs::open_ro", "fs::pread", "fs::fsize", "fs::write_file", "fs::open_rw", "fs::append", "fs::pwrite", "clock::mono", "clock::mono_ns", "clock::wall_ns":
+					case "fs::read_file", "fs::exists", "fs::open_ro", "fs::pread", "fs::fsize", "fs::write_file", "fs::create_executable", "fs::open_rw", "fs::append", "fs::pwrite", "clock::mono", "clock::mono_ns", "clock::wall_ns":
 						path := "/fs"
 						mode := ir.CapRO
 						if strings.HasPrefix(c.FuncName, "clock") {
 							path = "/clock"
 						} else {
 							switch c.FuncName {
-							case "fs::write_file", "fs::append", "fs::pwrite":
+							case "fs::write_file", "fs::create_executable", "fs::append", "fs::pwrite":
 								mode = ir.CapWO
 							case "fs::open_rw":
 								mode = ir.CapRW

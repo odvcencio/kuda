@@ -3577,7 +3577,7 @@ func inferPlan9CallNeed(call *ir.Call) (ir.UsesRow, bool) {
 		return ir.UsesRow{Path: pathStr.Val, Mode: mode}, true
 	case "plan9::read_file", "fs::read", "fs::read_file":
 		return ir.UsesRow{Path: pathStr.Val, Mode: ir.CapRO}, true
-	case "plan9::write_file", "fs::write", "fs::write_file":
+	case "plan9::write_file", "fs::write", "fs::write_file", "fs::create_executable":
 		return ir.UsesRow{Path: pathStr.Val, Mode: ir.CapWO}, true
 	case "plan9::stat", "fs::stat":
 		return ir.UsesRow{Path: pathStr.Val, Mode: ir.CapStat}, true

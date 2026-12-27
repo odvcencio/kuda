@@ -126,19 +126,29 @@ func (g *compiler) checkedFileCall(errExit *label) {
 	g.mark(ok)
 }
 
-func (g *compiler) openFile(buf int, write bool, fail *label) int {
+func (g *compiler) openFile(buf int, write, executable bool, fail *label) int {
 	if g.target.OS == "windows" {
 		access, create := uint64(0x80000000), uint64(3) // GENERIC_READ, OPEN_EXISTING
 		if write {
 			access, create = 0x40000000, 2
+			if executable {
+				create = 1 // CREATE_NEW, including when the last component is a link
+			}
 		}
 		g.windows("CreateFileW", winPtr(buf), winInt(access), winInt(7), winInt(0), winInt(create), winInt(0x80), winInt(0))
 		g.imm(b, ^uint64(0))
 		g.cmp(a, b)
 		g.branch(equal, fail)
 	} else {
-		flags := uint64(0)
-		if write {
+		flags, mode := uint64(0), uint64(0644)
+		if executable {
+			// O_WRONLY | O_CREAT | O_EXCL. An existing destination is never
+			// followed, chmodded or truncated.
+			flags, mode = 0xa01, 0700
+			if g.target.OS == "linux" {
+				flags = 0xc1
+			}
+		} else if write {
 			flags = 0x601 // O_WRONLY | O_CREAT | O_TRUNC
 			if g.target.OS == "linux" {
 				flags = 0x241
@@ -148,12 +158,12 @@ func (g *compiler) openFile(buf int, write bool, fail *label) int {
 			g.imm(a, ^uint64(99))
 			g.lea(b, fp, buf)
 			g.imm(c, flags)
-			g.imm(d, 0644)
+			g.imm(d, mode)
 			g.sys(0, 0, 56) // openat
 		} else {
 			g.lea(a, fp, buf)
 			g.imm(b, flags)
-			g.imm(c, 0644)
+			g.imm(c, mode)
 			g.sys(5, 2, 0)
 		}
 		g.checkedFileCall(fail)
@@ -350,7 +360,8 @@ func (g *compiler) readBuffer(fd, arena int, failed, nomem, invalid *label) (buf
 }
 
 func (g *compiler) wholeFile(x *ir.Call, out int) {
-	write := x.FuncName == "fs::write_file"
+	executable := x.FuncName == "fs::create_executable"
+	write := x.FuncName == "fs::write_file" || executable
 	var path, arena int
 	var buf ioBuffer
 	if write {
@@ -370,7 +381,7 @@ func (g *compiler) wholeFile(x *ir.Call, out int) {
 	if write {
 		g.checkDiskLimit(buf.limit, full)
 	}
-	fd := g.openFile(name, write, openFailed)
+	fd := g.openFile(name, write, executable, openFailed)
 	var start int
 	if !write {
 		buf, start = g.readBuffer(fd, arena, failed, noMem, badSize)

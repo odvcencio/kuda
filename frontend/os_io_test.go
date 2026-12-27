@@ -119,6 +119,12 @@ func Bad() -> ?str { return os.env("HOME"); }`,
 func Bad(path: str, data: []u8) -> !usize uses /fs:ro { return fs.write_file(path, data); }`,
 		},
 		{
+			name: "fs_create_executable_under_ro",
+			code: "KD4201",
+			src: `pkg n2
+func Bad(path: str, data: []u8) -> !usize uses /fs:ro { return fs.create_executable(path, data) }`,
+		},
+		{
 			name: "fs_read_under_stat",
 			code: "KD4201",
 			src: `pkg n3

@@ -1190,7 +1190,7 @@ func VerifyResourceBudgets(mod *ir.Module) *BudgetReport {
 		found := false
 		walkCalls(fn.Body, func(c *ir.Call) {
 			switch c.FuncName {
-			case "fs::write_file", "plan9::write_file", "fs::write", "fs::pwrite", "fs::append", "fs.pwrite", "fs.append":
+			case "fs::write_file", "fs::create_executable", "plan9::write_file", "fs::write", "fs::pwrite", "fs::append", "fs.pwrite", "fs.append":
 				found = true
 			default:
 				if callee := fnByName[c.FuncName]; callee != nil && fnDiskWrites(callee, visiting) {

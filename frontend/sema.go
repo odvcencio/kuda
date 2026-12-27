@@ -3156,7 +3156,7 @@ func (c *checker) recordBuiltinCapabilityCall(sc *ScopedIdentExpr, args []Expr, 
 		switch sc.Name {
 		case "read_file", "mmap_ro", "open_ro", "pread", "fsize", "close":
 			req = &ir.UsesRow{Path: "/fs", Mode: ir.CapRO, Pos: pos}
-		case "write_file":
+		case "write_file", "create_executable":
 			req = &ir.UsesRow{Path: "/fs", Mode: ir.CapWO, Pos: pos}
 		case "exists":
 			req = &ir.UsesRow{Path: "/fs", Mode: ir.CapStat, Pos: pos}
@@ -3774,7 +3774,7 @@ func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx 
 			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
 		}
 		return ir.ResultOf(ir.TySliceU8, nil), arenaD, true
-	case "fs::write_file":
+	case "fs::write_file", "fs::create_executable":
 		if len(ex.Args) != 2 {
 			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (path, data), got %d", full, len(ex.Args))
 		}

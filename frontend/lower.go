@@ -1593,7 +1593,7 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 			"str::slice", "str::split_line", "str::from_bytes", "str::as_bytes",
 			"arena::alloc_bytes", "arena::remaining", "money::mul_bps",
 			"os::argc", "os::argv", "os::env", "os::exit", "os::cpu_count", "sys::cpu_count", "par::cpu_count",
-			"fs::read_file", "fs::write_file", "fs::exists", "fs::mmap_ro", "fs::munmap",
+			"fs::read_file", "fs::write_file", "fs::create_executable", "fs::exists", "fs::mmap_ro", "fs::munmap",
 			"fs::open_append", "fs::open_rw", "fs::open_ro", "fs::pread", "fs::pwrite",
 			"fs::append", "fs::fsync", "fs::fsize", "fs::truncate", "fs::rename",
 			"fs::sync_dir", "fs::mkdir_all", "fs::close",

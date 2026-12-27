@@ -674,7 +674,7 @@ func checkFnCaps(fn *FnDecl, effective []ir.UsesRow, kdModules map[string]*KDMod
 					}
 				case strings.HasPrefix(calleeName, "fs."):
 					needMode := ir.CapRO
-					if calleeName == "fs.write_file" || calleeName == "fs.remove" || calleeName == "fs.mkdir" {
+					if calleeName == "fs.write_file" || calleeName == "fs.create_executable" || calleeName == "fs.remove" || calleeName == "fs.mkdir" {
 						needMode = ir.CapWO
 					}
 					if !hasCapPrefixAndMode(effective, "/fs", needMode) {
