@@ -3,8 +3,11 @@ package ir
 import "strings"
 
 // SameNumberFamily permits widening and narrowing inside a scalar family.
-// Unit values need an exact type match, even when the storage widths agree.
+// Units and enums need an exact match. In particular a tag is not a payload.
 func SameNumberFamily(a, b Type) bool {
+	if a.Kind == TypeEnum || b.Kind == TypeEnum {
+		return false
+	}
 	return a.IsFloat() && b.IsFloat() || a.IsInteger() && b.IsInteger() && !a.IsUnit() && !b.IsUnit()
 }
 

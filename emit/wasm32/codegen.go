@@ -1161,8 +1161,17 @@ func (c *fnCompiler) emitTypedLoad(kind ir.TypeKind, addr ir.Expr, offset uint32
 	}
 
 	eff := resTy.EffectiveKind()
-	if kind != ir.TypeInvalid {
+	if kind != ir.TypeInvalid && kind != ir.TypeEnum {
 		eff = (ir.Type{Kind: kind}).EffectiveKind()
+	}
+	if kind == ir.TypeEnum {
+		if ed := c.mctx.enums[resTy.Name]; ed != nil && ed.HasPayload {
+			if offset != 0 {
+				c.emitI32Const(int32(offset))
+				c.code.WriteByte(0x6a)
+			}
+			return nil
+		}
 	}
 
 	switch eff {
@@ -1234,8 +1243,13 @@ func (c *fnCompiler) emitTypedStore(kind ir.TypeKind, addr ir.Expr, offset uint3
 		kind == ir.TypeU64BE || kind == ir.TypeI64BE
 
 	eff := val.Type().EffectiveKind()
-	if kind != ir.TypeInvalid {
+	if kind != ir.TypeInvalid && kind != ir.TypeEnum {
 		eff = (ir.Type{Kind: kind}).EffectiveKind()
+	}
+	if kind == ir.TypeEnum {
+		if ed := c.mctx.enums[val.Type().Name]; ed != nil && ed.HasPayload {
+			eff = ir.TypeStruct
+		}
 	}
 
 	// Struct / Array / Mat4f copy by value in linear memory
@@ -2329,19 +2343,15 @@ func (c *fnCompiler) emitFieldGet(v *ir.FieldGet) error {
 	// Payload enum match extraction lowered as FieldGet(FieldGet(FieldGet(enumVal, "payload"), variant), field).
 	if fgV, ok := v.Base.(*ir.FieldGet); ok {
 		if fgP, ok2 := fgV.Base.(*ir.FieldGet); ok2 && fgP.Field == "payload" && fgP.Base.Type().Kind == ir.TypeEnum {
-			payOff := fgP.Offset
-			if payOff == 0 {
-				if ed := c.mctx.enums[fgP.Base.Type().Name]; ed != nil && ed.HasPayload {
-					if ev, ok := ed.ByName[fgV.Field]; ok {
-						pa := ev.PayloadAlign
-						if pa == 0 {
-							pa = 1
-						}
-						payOff = ir.AlignUp(ed.TagSize, pa)
-					}
-				}
+			ed := c.mctx.enums[fgP.Base.Type().Name]
+			if ed == nil {
+				return fmt.Errorf("unknown enum %s", fgP.Base.Type())
 			}
-			return c.emitTypedLoad(v.Ty.Kind, fgP.Base, payOff+fgV.Offset+v.Offset, v.Ty)
+			f, ok := ed.Member(fgV.Field, v.Field)
+			if !ok {
+				return fmt.Errorf("unknown payload field %s.%s.%s", ed.Name, fgV.Field, v.Field)
+			}
+			return c.emitTypedLoad(f.Type.Kind, fgP.Base, ed.PayloadOffset()+f.Offset, f.Type)
 		}
 	}
 
@@ -2549,19 +2559,18 @@ func (c *fnCompiler) emitMakeEnum(v *ir.MakeEnum) error {
 	if err := c.emitTypedStore(ed.Repr, baseRef, 0, &ir.ConstInt{Ty: tagTy, Val: uint64(v.Tag)}); err != nil {
 		return err
 	}
-	if ev, ok := ed.ByName[v.Variant]; ok {
-		payAlign := ev.PayloadAlign
-		if payAlign == 0 {
-			payAlign = 1
-		}
-		off := ir.AlignUp(ed.TagSize, payAlign)
-		for _, pExpr := range v.Payload {
-			ps, pa, _ := ir.TypeSizeAlign(pExpr.Type(), 4, c.mctx.structs, c.mctx.enums)
-			off = ir.AlignUp(off, pa)
-			if err := c.emitTypedStore(pExpr.Type().Kind, baseRef, off, pExpr); err != nil {
-				return err
-			}
-			off += ps
+	ev, ok := ed.ByName[v.Variant]
+	if !ok {
+		return fmt.Errorf("unknown variant %s.%s", ed.Name, v.Variant)
+	}
+	fields := ev.Members()
+	if len(fields) != len(v.Payload) {
+		return fmt.Errorf("wrong number of fields for %s.%s", ed.Name, v.Variant)
+	}
+	for i, pExpr := range v.Payload {
+		f := fields[i]
+		if err := c.emitTypedStore(f.Type.Kind, baseRef, ed.PayloadOffset()+f.Offset, pExpr); err != nil {
+			return err
 		}
 	}
 	c.emitLocalGet(ptrLoc)

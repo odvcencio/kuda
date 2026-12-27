@@ -877,45 +877,14 @@ func (l *lowerer) extractMatchBindings(fc *fnLowerCtx, arm MatchArm, scrut ir.Ex
 	var body []ir.Stmt
 	if arm.Pattern.Kind == "variant" && len(arm.Pattern.Bindings) > 0 && ed != nil {
 		if v, vok := ed.ByName[arm.Pattern.Variant]; vok {
-			payAlign := v.PayloadAlign
-			if payAlign == 0 {
-				payAlign = 1
-			}
-			payOff := ir.AlignUp(ed.TagSize, payAlign)
+			payOff := ed.PayloadOffset()
 			vName := sanitizeIdent(v.Name)
-			var fieldOff uint32
 			for idx, bname := range arm.Pattern.Bindings {
-				var bt ir.Type = ir.TyAny
-				var innerField string
-				var fOff uint32
-				if len(v.PayloadFields) > 0 {
-					matched := false
-					for _, pf := range v.PayloadFields {
-						if pf.Name == bname {
-							bt = pf.Type
-							innerField = sanitizeIdent(pf.Name)
-							fOff = pf.Offset
-							matched = true
-							break
-						}
-					}
-					if !matched && idx < len(v.PayloadFields) {
-						pf := v.PayloadFields[idx]
-						bt = pf.Type
-						innerField = sanitizeIdent(pf.Name)
-						fOff = pf.Offset
-					}
-				} else if idx < len(v.PayloadTypes) {
-					bt = v.PayloadTypes[idx]
-					ps, pa, _ := ir.TypeSizeAlign(bt, l.cf.PtrSize, l.cf.Structs, l.cf.Enums)
-					fieldOff = ir.AlignUp(fieldOff, pa)
-					fOff = fieldOff
-					fieldOff += ps
-					innerField = fmt.Sprintf("f%d", idx)
-				}
-				if bname == "_" || innerField == "" {
+				field, ok := v.Binding(idx, bname)
+				if bname == "_" || !ok {
 					continue
 				}
+				bt, innerField, fOff := field.Type, sanitizeIdent(field.Name), field.Offset
 				bid := fc.allocLocal(bname, bt, false)
 				extract := &ir.FieldGet{
 					Base: &ir.FieldGet{
@@ -1488,6 +1457,13 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 	args := make([]ir.Expr, len(ex.Args))
 	for i, a := range ex.Args {
 		args[i] = l.lowerExpr(fc, a)
+	}
+	if dot, ok := ex.Callee.(*DotEnumExpr); ok {
+		ed := l.cf.Enums[l.cf.DotEnumTypes[dot]]
+		if ed != nil {
+			v := ed.ByName[dot.Variant]
+			return &ir.MakeEnum{EnumName: ed.Name, Variant: v.Name, Tag: v.Discriminant, Payload: args, Ty: ir.EnumType(ed.Name, ed.Repr)}
+		}
 	}
 	if fe, ok := ex.Callee.(*FieldExpr); ok {
 		if op := benchField(fc.fn.Params, fc.fn.Attrs, fe); op != "" {

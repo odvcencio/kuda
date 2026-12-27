@@ -117,12 +117,31 @@ const (
 			}
 			b.WriteString(")\n\n")
 		} else {
-			payOff := ir.AlignUp(ed.TagSize, ed.Align)
-			payBytes := int(ed.Size - payOff)
-			if payBytes < 0 {
-				payBytes = 0
+			payOff := ed.PayloadOffset()
+			alignType := fmt.Sprintf("uint%d", 8*ed.Align)
+			fmt.Fprintf(&b, "type %s struct {\n", eName)
+			if ed.Align > ed.TagSize {
+				fmt.Fprintf(&b, "\t_ [0]%s\n", alignType)
 			}
-			fmt.Fprintf(&b, "type %s struct {\n\tTag %s\n\tPayload [%d]byte\n}\n\n", eName, reprGo, payBytes)
+			fmt.Fprintf(&b, "\tTag %s\n", reprGo)
+			if pad := payOff - ed.TagSize; pad != 0 {
+				fmt.Fprintf(&b, "\t_ [%d]byte\n", pad)
+			}
+			if ed.Size > payOff {
+				fmt.Fprintf(&b, "\tPayload [%d]byte\n", ed.Size-payOff)
+			}
+			b.WriteString("}\n\nconst (\n")
+			// A negative result in either direction is an invalid uintptr constant.
+			proof := func(a, bound string) {
+				fmt.Fprintf(&b, "\t_ = uint(%s - %s)\n\t_ = uint(%s - %s)\n", a, bound, bound, a)
+			}
+			proof("unsafe.Sizeof("+eName+"{})", fmt.Sprint(ed.Size))
+			proof("unsafe.Alignof("+eName+"{})", "unsafe.Alignof("+alignType+"(0))")
+			proof("unsafe.Offsetof("+eName+"{}.Tag)", "0")
+			if ed.Size > payOff {
+				proof("unsafe.Offsetof("+eName+"{}.Payload)", fmt.Sprint(payOff))
+			}
+			b.WriteString(")\n\n")
 		}
 	}
 
@@ -586,6 +605,7 @@ func renderPureGoMIRFile(ctx *emitContext) string {
 		b.WriteString("\n")
 	}
 
+	b.WriteString(ctx.payloadCode.String())
 	b.WriteString(funcs.String())
 	return b.String()
 }
@@ -1046,45 +1066,15 @@ func resolveGoFieldAccess(base ir.Expr, field string, sc *goFuncScope) (string, 
 			}
 			if enumTy.Kind == ir.TypeEnum {
 				if ed, found := sc.ctx.enums[enumTy.Name]; found && ed.HasPayload {
-					v, hasV := ed.ByName[fgV.Field]
-					pTy := fgV.Ty
-					var pOff uint32
-					if hasV {
-						structDefs := make(map[string]*ir.StructDef, len(sc.ctx.structMap))
-						for k, sp := range sc.ctx.structMap {
-							if sp != nil {
-								structDefs[k] = sp.def
-							}
-						}
-						matched := false
-						for _, fl := range v.PayloadFields {
-							if fl.Name == field {
-								pOff = fl.Offset
-								if fl.Type.Kind != ir.TypeInvalid {
-									pTy = fl.Type
-								}
-								matched = true
-								break
-							}
-						}
-						if !matched && strings.HasPrefix(field, "f") {
-							if idx, err := strconv.Atoi(field[1:]); err == nil && idx >= 0 && idx < len(v.PayloadTypes) {
-								var cur uint32
-								for i := 0; i <= idx; i++ {
-									t := v.PayloadTypes[i]
-									sz, al, okSA := ir.TypeSizeAlign(t, 8, structDefs, sc.ctx.enums)
-									if !okSA {
-										sz, al = 8, 8
-									}
-									pOff = ir.AlignUp(cur, al)
-									cur = pOff + sz
-								}
-								pTy = v.PayloadTypes[idx]
-							}
-						}
+					member, ok := ed.Member(fgV.Field, field)
+					if !ok {
+						sc.ctx.renderErr = fmt.Errorf("gopkg: unknown payload field %s.%s.%s", ed.Name, fgV.Field, field)
+						return "", ir.TyInvalid
 					}
+					pTy, pOff := member.Type, member.Offset
 					sl := fmt.Sprintf("(%s).Payload[%d:]", renderGoExpr(fgP.Base, sc), pOff)
-					return renderGoMemLoad(pTy.Kind, pTy, sl, sc), pTy
+					codec := payloadCodec(sc, pTy, member.Size)
+					return codec + "Get(" + sl + ")", pTy
 				}
 			}
 		}
@@ -1462,44 +1452,22 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 	case *ir.MakeEnum:
 		goEnum := goTypeString(ex.Ty, sc.ctx)
 		if ed, ok := sc.ctx.enums[ex.EnumName]; ok && ed.HasPayload {
+			variant, known := ed.ByName[ex.Variant]
+			members := variant.Members()
+			if !known || len(members) != len(ex.Payload) {
+				sc.ctx.renderErr = fmt.Errorf("gopkg: invalid payload for %s.%s", ed.Name, ex.Variant)
+				return goEnum + "{}"
+			}
 			if len(ex.Payload) == 0 {
 				return fmt.Sprintf("%s{Tag: %d}", goEnum, ex.Tag)
 			}
 			var stmts []string
 			stmts = append(stmts, fmt.Sprintf("var _e %s; _e.Tag = %d", goEnum, ex.Tag))
-			v, hasV := ed.ByName[ex.Variant]
-			var off uint32
 			for i, p := range ex.Payload {
-				pTy := p.Type()
-				var pOff uint32 = off
-				if hasV && i < len(v.PayloadFields) {
-					pOff = v.PayloadFields[i].Offset
-					if v.PayloadFields[i].Type.Kind != ir.TypeInvalid {
-						pTy = v.PayloadFields[i].Type
-					}
-				} else if hasV && i < len(v.PayloadTypes) {
-					pTy = v.PayloadTypes[i]
-				}
-				structDefs := make(map[string]*ir.StructDef, len(sc.ctx.structMap))
-				for k, sp := range sc.ctx.structMap {
-					if sp != nil {
-						structDefs[k] = sp.def
-					}
-				}
-				sz, al, okSA := ir.TypeSizeAlign(pTy, 8, structDefs, sc.ctx.enums)
-				if !okSA {
-					sz, al = 8, 8
-				}
-				if !(hasV && i < len(v.PayloadFields)) {
-					pOff = ir.AlignUp(off, al)
-					off = pOff + sz
-				}
+				pTy, pOff := members[i].Type, members[i].Offset
 				pe := coerceGoExpr(p, pTy, sc)
-				if pTy.Kind == ir.TypeBool {
-					stmts = append(stmts, fmt.Sprintf("if %s { _e.Payload[%d] = 1 }", pe, pOff))
-				} else {
-					stmts = append(stmts, renderGoMemStoreSlice(pTy.Kind, fmt.Sprintf("_e.Payload[%d:]", pOff), pe))
-				}
+				codec := payloadCodec(sc, pTy, members[i].Size)
+				stmts = append(stmts, fmt.Sprintf("%sPut(_e.Payload[%d:],%s)", codec, pOff, pe))
 			}
 			stmts = append(stmts, "return _e")
 			return fmt.Sprintf("func() %s { %s }()", goEnum, strings.Join(stmts, "; "))

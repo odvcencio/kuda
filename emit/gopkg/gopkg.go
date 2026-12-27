@@ -140,7 +140,17 @@ func EmitFiles(rawMod *ir.Module, opts Options) (map[string][]byte, *Result, err
 	if rawMod == nil {
 		return nil, nil, fmt.Errorf("gopkg: nil ir.Module")
 	}
-	mod := prepareModule(rawMod)
+	mod := rawMod.DCE(ir.TargetGoPkg)
+	layout, err := ir.LayoutForTarget(mod, 8)
+	if err != nil {
+		return nil, nil, fmt.Errorf("gopkg: %w", err)
+	}
+	for _, ed := range layout.Enums {
+		if ed.HasPayload && ed.Align > 8 {
+			return nil, nil, fmt.Errorf("gopkg: %s requires %d-byte payload alignment, exceeding Go's 8-byte limit", ed.Name, ed.Align)
+		}
+	}
+	mod.Structs, mod.Enums = layout.Structs, layout.Enums
 	pkgName := SanitizePkgName(opts.PackageName)
 	if opts.PackageName == "" {
 		pkgName = SanitizePkgName(mod.Package)
@@ -217,6 +227,9 @@ func EmitFiles(rawMod *ir.Module, opts Options) (map[string][]byte, *Result, err
 	rawFiles := make(map[string]string)
 	rawFiles[pkgName+"_types.go"] = renderTypesFile(ctx)
 	rawFiles[pkgName+"_mir_purego.go"] = renderPureGoMIRFile(ctx)
+	if ctx.renderErr != nil {
+		return nil, nil, ctx.renderErr
+	}
 
 	if len(extracted) > 0 {
 		rawFiles[pkgName+"_generic.go"] = renderGenericDispatchFile(ctx, true)
@@ -255,30 +268,6 @@ func EmitFiles(rawMod *ir.Module, opts Options) (map[string][]byte, *Result, err
 	}
 
 	return outFiles, res, nil
-}
-
-func prepareModule(raw *ir.Module) *ir.Module {
-	// Retain all functions compatible with TargetGoPkg (or unrestricted Targets == 0).
-	mod := raw.DCE(ir.TargetGoPkg)
-	structMap := make(map[string]*ir.StructDef, len(mod.Structs))
-	enumMap := make(map[string]*ir.EnumDef, len(mod.Enums))
-	for _, e := range mod.Enums {
-		enumMap[e.Name] = e
-	}
-	for _, e := range mod.Enums {
-		if e.Size == 0 {
-			_ = e.ComputeLayout(8, structMap, enumMap)
-		}
-	}
-	for _, s := range mod.Structs {
-		structMap[s.Name] = s
-	}
-	for _, s := range mod.Structs {
-		if s.Size == 0 {
-			_ = s.ComputeLayout(8, structMap, enumMap)
-		}
-	}
-	return mod
 }
 
 // SanitizePkgName normalizes a Kuda module path (e.g. "gosx::interop") into a valid lowercase Go package name.
@@ -429,7 +418,10 @@ type emitContext struct {
 	funcMap   map[string]*funcPlan
 	exported  []*funcPlan
 
-	usesSincos bool
+	usesSincos   bool
+	renderErr    error
+	payloadCode  strings.Builder
+	payloadNames map[string]string
 }
 
 func (c *emitContext) asmEligibleFuncs() []*funcPlan {
@@ -519,6 +511,12 @@ func checkNaturalGoStructLayout(s *ir.StructDef, ctx *emitContext) (natural bool
 }
 
 func goNaturalAlign64And32(t ir.Type, ctx *emitContext) (al64 int, al32 int, ok bool) {
+	if t.Kind == ir.TypeEnum {
+		if ed := ctx.enums[t.Name]; ed != nil && ed.HasPayload {
+			a := int(ed.Align)
+			return a, min(a, 4), a > 0 && a <= 8
+		}
+	}
 	switch t.EffectiveKind() {
 	case ir.TypeBool, ir.TypeU8, ir.TypeI8:
 		return 1, 1, true

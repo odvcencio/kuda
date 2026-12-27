@@ -1275,57 +1275,29 @@ func (c *checker) resolveTypeInner(tr *TypeRef) ir.Type {
 }
 
 func (c *checker) computeLayouts() {
-	// Multi-pass fixed point so nested structs/enums resolve regardless of declaration order.
-	for pass := 0; pass < 4; pass++ {
-		progressed := false
-		for _, ed := range c.cf.EnumOrder {
-			if ed.Align > 0 {
-				continue
-			}
-			if err := ed.ComputeLayout(c.cf.PtrSize, c.cf.Structs, c.cf.Enums); err == nil {
-				progressed = true
-			}
-		}
-		for _, sd := range c.cf.StructOrder {
-			if sd.Align > 0 {
-				continue
-			}
-			if err := sd.ComputeLayout(c.cf.PtrSize, c.cf.Structs, c.cf.Enums); err == nil {
-				progressed = true
-			}
-		}
-		if !progressed {
-			break
-		}
-	}
-
-	// Report any layout or @wire(size=N) verification errors.
-	for _, ed := range c.cf.EnumOrder {
-		if err := ed.ComputeLayout(c.cf.PtrSize, c.cf.Structs, c.cf.Enums); err != nil {
-			c.errf(ed.Pos, "KD2203", "", "%v", err)
-		}
-	}
+	// Bitfield views keep a packed host layout. Their separate bit offsets
+	// describe the wire representation used by validate_view.
 	for _, sd := range c.cf.StructOrder {
-		if c.cf.WireBitLayouts != nil {
-			if layout, ok := c.cf.WireBitLayouts[sd.Name]; ok {
-				sd.WireSize = uint32(layout.TotalBytes)
-				// Unpacked C struct fields cannot match bit-packed sizeof; keep packed C layout for ABI while
-				// validate_view checks the exact WireSize packed bytes via bitwise masks/shifts.
-				if sd.Repr == ir.ReprWire {
-					sd.Repr = ir.ReprPacked
-				}
-				_ = sd.ComputeLayout(c.cf.PtrSize, c.cf.Structs, c.cf.Enums)
-				ApplyWireBitLayout(sd, layout)
-				continue
-			}
-		}
-		if err := sd.ComputeLayout(c.cf.PtrSize, c.cf.Structs, c.cf.Enums); err != nil {
-			hint := ""
+		if layout := c.cf.WireBitLayouts[sd.Name]; layout != nil {
+			sd.WireSize = uint32(layout.TotalBytes)
 			if sd.Repr == ir.ReprWire {
-				hint = fmt.Sprintf("adjust @wire(size = %d) or add explicit reserved padding bytes", sd.Size)
+				sd.Repr = ir.ReprPacked
 			}
-			c.errf(sd.Pos, "KD2201", hint, "%v", err)
+			ApplyWireBitLayout(sd, layout)
 		}
+	}
+	_, issues := ir.ComputeLayouts(c.cf.PtrSize, c.cf.StructOrder, c.cf.EnumOrder)
+	for _, issue := range issues {
+		if ed := issue.Enum; ed != nil {
+			c.errf(ed.Pos, "KD2203", "", "%v", issue.Err)
+			continue
+		}
+		sd := issue.Struct
+		hint := ""
+		if sd.Repr == ir.ReprWire {
+			hint = fmt.Sprintf("adjust @wire(size = %d) or add explicit reserved padding bytes", sd.Size)
+		}
+		c.errf(sd.Pos, "KD2201", hint, "%v", issue.Err)
 	}
 }
 
@@ -2124,20 +2096,19 @@ func (c *checker) checkMatchExpr(ctx *fnCheckCtx, me *MatchExpr, expected ir.Typ
 					if !guarded {
 						covered[pat.Variant] = true
 					}
-					if sc != nil {
+					if len(pat.Bindings) > len(v.Members()) {
+						c.errf(pat.Pos, "KD2040", "", "too many bindings for %s.%s", enumDef.Name, pat.Variant)
+					} else if sc != nil {
 						for idx, bname := range pat.Bindings {
-							var bt ir.Type = ir.TyAny
-							if idx < len(v.PayloadTypes) {
-								bt = v.PayloadTypes[idx]
-							} else {
-								for _, pf := range v.PayloadFields {
-									if pf.Name == bname {
-										bt = pf.Type
-										break
-									}
-								}
+							if bname == "_" {
+								continue
 							}
-							b := &varBinding{name: bname, ty: bt, pos: pat.Pos, arenaDepth: ctx.curArena, declDepth: ctx.curArena}
+							field, found := v.Binding(idx, bname)
+							if !found {
+								c.errf(pat.Pos, "KD2302", "", "unknown field %s in %s.%s", bname, enumDef.Name, pat.Variant)
+								continue
+							}
+							b := &varBinding{name: bname, ty: field.Type, pos: pat.Pos, arenaDepth: ctx.curArena, declDepth: ctx.curArena}
 							sc.vars[bname] = b
 							sc.order = append(sc.order, b)
 						}
@@ -2221,25 +2192,7 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 		}
 
 	case *DotEnumExpr:
-		if expected.Kind != ir.TypeEnum {
-			c.errf(ex.Pos, "KD2004", "add an explicit enum type annotation or write `EnumName::"+ex.Variant+"`",
-				"cannot infer enum type for contextual variant `.%s`", ex.Variant)
-			ty = ir.TyInvalid
-			break
-		}
-		ed, ok := c.cf.Enums[expected.Name]
-		if !ok {
-			c.errf(ex.Pos, "KD2030", "", "unknown enum %s for contextual variant `.%s`", expected.Name, ex.Variant)
-			ty = ir.TyInvalid
-			break
-		}
-		if _, vok := ed.ByName[ex.Variant]; !vok {
-			c.errf(ex.Pos, "KD2030", "", "enum %s has no variant %q", ed.Name, ex.Variant)
-			ty = ir.TyInvalid
-			break
-		}
-		c.cf.DotEnumTypes[ex] = ed.Name
-		ty = expected
+		ty, depth = c.contextVariant(ex, nil, ctx, expected)
 
 	case *FloatLitExpr:
 		if ex.Suffix == "f32" {
@@ -2296,18 +2249,12 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 
 	case *ScopedIdentExpr:
 		if ed, ok := c.cf.Enums[ex.Scope]; ok {
-			if _, vok := ed.ByName[ex.Name]; !vok {
-				c.errf(ex.Pos, "KD2302", "", "unknown variant %s::%s", ex.Scope, ex.Name)
-			}
-			ty = ir.EnumType(ed.Name, ed.Repr)
+			ty, depth = c.enumVariant(ed, ex.Name, ex.Pos, nil, ctx)
 		} else if expected.Kind == ir.TypeEnum {
 			if info, ok := c.enumMeta[expected.Name]; ok && info.base == ex.Scope {
 				if ed, ok := c.cf.Enums[expected.Name]; ok {
-					if _, vok := ed.ByName[ex.Name]; !vok {
-						c.errf(ex.Pos, "KD2302", "", "unknown variant %s::%s", expected.Name, ex.Name)
-					}
 					c.cf.EnumLitTypes[ex] = expected.Name
-					ty = expected
+					ty, depth = c.enumVariant(ed, ex.Name, ex.Pos, nil, ctx)
 					break
 				}
 			}
@@ -2724,7 +2671,49 @@ func benchField(params []ir.Local, attrs []string, fe *FieldExpr) string {
 	return ""
 }
 
+func (c *checker) contextVariant(ex *DotEnumExpr, args []Expr, ctx *fnCheckCtx, expected ir.Type) (ir.Type, int) {
+	if expected.Kind != ir.TypeEnum {
+		c.errf(ex.Pos, "KD2004", "add an explicit enum type annotation or write EnumName."+ex.Variant, "cannot infer enum type for contextual variant .%s", ex.Variant)
+		return ir.TyInvalid, 0
+	}
+	ed := c.cf.Enums[expected.Name]
+	if ed == nil {
+		c.errf(ex.Pos, "KD2030", "", "unknown enum %s for contextual variant .%s", expected.Name, ex.Variant)
+		return ir.TyInvalid, 0
+	}
+	c.cf.DotEnumTypes[ex] = ed.Name
+	return c.enumVariant(ed, ex.Variant, ex.Pos, args, ctx)
+}
+
+// Check named and contextual constructors against the same specialized payload.
+func (c *checker) enumVariant(ed *ir.EnumDef, name string, pos ir.Pos, args []Expr, ctx *fnCheckCtx) (ir.Type, int) {
+	v, ok := ed.ByName[name]
+	if !ok {
+		c.errf(pos, "KD2302", "", "unknown variant %s.%s", ed.Name, name)
+		return ir.TyInvalid, 0
+	}
+	fields := v.Members()
+	if len(args) != len(fields) {
+		c.errf(pos, "KD2040", "", "%s.%s expects %d arguments, got %d", ed.Name, name, len(fields), len(args))
+	}
+	depth := 0
+	for i, a := range args {
+		var want ir.Type
+		if i < len(fields) {
+			want = fields[i].Type
+		}
+		got, d := c.checkExprWithDepth(a, ctx, want)
+		depth = maxInt(depth, d)
+		c.checkAssignable(a.ExprPos(), want, got, ed.Name+"."+name)
+		c.consumeIfLinearMove(ctx, a)
+	}
+	return ir.EnumType(ed.Name, ed.Repr), depth
+}
+
 func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) (ir.Type, int) {
+	if dot, ok := ex.Callee.(*DotEnumExpr); ok {
+		return c.contextVariant(dot, ex.Args, ctx, expected)
+	}
 	if fe, ok := ex.Callee.(*FieldExpr); ok && ctx != nil && ctx.sig != nil {
 		if op := benchField(ctx.sig.Params, ctx.sig.Attrs, fe); op != "" {
 			n := 0
@@ -2966,16 +2955,7 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 			}
 		}
 		if ed != nil {
-			if v, vok := ed.ByName[sc.Name]; vok {
-				for i, a := range ex.Args {
-					var pt ir.Type
-					if i < len(v.PayloadTypes) {
-						pt = v.PayloadTypes[i]
-					}
-					c.checkExpr(a, ctx, pt)
-				}
-				return ir.EnumType(ed.Name, ed.Repr), 0
-			}
+			return c.enumVariant(ed, sc.Name, ex.Pos, ex.Args, ctx)
 		}
 
 		// Record implicit Plan 9 capability requirements for std/sys capability calls.

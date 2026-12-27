@@ -67,15 +67,13 @@ func Emit(mod *ir.Module, target Target) (result *Result, err error) {
 			panic(x)
 		}
 	}()
+	layout, err := ir.LayoutForTarget(mod, 8)
+	if err != nil {
+		return nil, fmt.Errorf("native: %w", err)
+	}
 	g := &compiler{assembler: newAssembler(target), mod: mod.DCE(ir.TargetNative, "main"),
-		structs: map[string]*ir.StructDef{}, enums: map[string]*ir.EnumDef{},
+		structs: layout.StructByName, enums: layout.EnumByName,
 		functions: map[string]*routine{}, globals: map[int]*label{}}
-	for _, s := range g.mod.Structs {
-		g.structs[s.Name] = s
-	}
-	for _, v := range g.mod.Enums {
-		g.enums[v.Name] = v
-	}
 	for _, fn := range g.mod.Funcs {
 		g.pos = fn.Pos
 		if fn.Task != nil {

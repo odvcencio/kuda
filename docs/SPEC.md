@@ -157,6 +157,34 @@ see [scalar math imports](WEB_AND_GFX3D.md#scalar-math-imports).
 
 ---
 
+### 3.4 Enum constructors and layout
+
+Use a leading dot when the surrounding type identifies the enum. This works
+in annotated bindings, return values and arguments, including the payload of
+another constructor.
+
+```kuda
+pkg events
+enum Level { Silent, Gain(u8), Wide(i64) }
+enum Event { Stop, Set(Level) }
+
+func initial() -> Event {
+    let quiet: Level = .Gain(7)
+    return .Set(quiet)
+}
+```
+
+`Level.Gain(7)` and `.Gain(7)` take the same arguments. The compiler checks
+the declared payload types after generic specialization. A missing or extra
+argument produces `KD2040`. A tag alone cannot initialize a payload.
+
+For an inline tagged union, the tag starts at byte zero. Every variant uses
+one payload offset, aligned for the most demanding member. Tuple elements
+and record fields use their own alignment within that payload. For example,
+a one-byte tag followed by either a byte or an `i64` puts both values at
+offset 8. The union occupies 16 bytes. Layout follows by-value dependencies
+regardless of declaration order. Break recursive storage with a reference.
+
 ## 4. Plan 9 Capability Namespaces (`ir/mir.go`)
 
 ### 4.1 Capability Mode Lattice & Prefix Subsumption

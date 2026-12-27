@@ -37,9 +37,11 @@ const (
 
 type MemberDef struct {
 	Name, Type string
-	Bits       uint32
-	Byte       uint32
-	Line, Col  int
+	// PayloadNames is set only for record variants, in declaration order.
+	PayloadNames []string
+	Bits         uint32
+	Byte         uint32
+	Line, Col    int
 }
 
 type ExprKind uint8
@@ -313,7 +315,7 @@ func (d *DeclHIR) RecomputeSigDigest() {
 		}
 	case KindEnum:
 		for _, v := range d.Variants {
-			_, _ = io.WriteString(h, v.Name+"("+v.Type+");")
+			_, _ = io.WriteString(h, v.Name+"("+v.Type+"){"+strings.Join(v.PayloadNames, ",")+"};")
 		}
 	case KindConst, KindGlobal, KindAlias:
 		_, _ = io.WriteString(h, d.ExplicitRet)
@@ -785,14 +787,15 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 			if vn == nil {
 				continue
 			}
-			var payloadTypes []string
+			var payloadTypes, payloadNames []string
 			for j := 0; j < vc.NamedChildCount(); j++ {
 				sub := vc.NamedChild(j)
-				if sub == vn || sub == w.Field(vc, "discriminant") || w.Type(sub) == "attribute" {
+				if sub == vn || sub == w.Field(vc, "discriminant") || w.Type(sub) == "attribute" || w.Type(sub) == "comment" {
 					continue
 				}
 				if w.Type(sub) == "field_decl" {
 					if ft := w.Field(sub, "type"); ft != nil {
+						payloadNames = append(payloadNames, w.Text(w.Field(sub, "name")))
 						ts := cleanTypeText(w.Text(ft))
 						recordCustomTypes(ts, types)
 						payloadTypes = append(payloadTypes, ts)
@@ -804,7 +807,7 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 				}
 			}
 			vl, vcol := w.Pos(vn)
-			d.Variants = append(d.Variants, MemberDef{Name: w.Text(vn), Type: strings.Join(payloadTypes, ","), Byte: vn.StartByte(), Line: vl, Col: vcol})
+			d.Variants = append(d.Variants, MemberDef{Name: w.Text(vn), Type: strings.Join(payloadTypes, ","), PayloadNames: payloadNames, Byte: vn.StartByte(), Line: vl, Col: vcol})
 		}
 	case KindTrait:
 		for i := 0; i < declNode.NamedChildCount(); i++ {
@@ -1227,6 +1230,9 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 				if e.Name != "" && !isBuiltinFunc(e.Name) {
 					calls[CallRef{Name: e.Name}] = struct{}{}
 				}
+			case "dot_enum_expr":
+				e.Op = "variant"
+				e.Name = strings.TrimSpace(w.Text(w.Field(callee, "variant")))
 			case "scoped_identifier":
 				e.Scope = strings.TrimSpace(w.Text(w.Field(callee, "scope")))
 				e.Name = w.Text(w.Field(callee, "name"))
@@ -1249,7 +1255,7 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 		}
 		for i := 0; i < n.NamedChildCount(); i++ {
 			argNode := n.NamedChild(i)
-			if argNode == callee {
+			if argNode == callee || w.Type(argNode) == "comment" {
 				continue
 			}
 			e.Args = append(e.Args, lowerExpr(argNode, w, types, calls, uses))
@@ -1391,7 +1397,9 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 						}
 					}
 					for j := 0; j < pat.NamedChildCount(); j++ {
-						if sub := pat.NamedChild(j); w.Type(sub) == "identifier" {
+						if sub := pat.NamedChild(j); w.Type(sub) == "wildcard_pattern" {
+							arm.Binds = append(arm.Binds, "_")
+						} else if w.Type(sub) == "identifier" {
 							nm := w.Text(sub)
 							arm.Binds = append(arm.Binds, nm)
 							if arm.Bind == "" {
