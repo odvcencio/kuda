@@ -9,12 +9,19 @@ import (
 )
 
 func needsProjection(fn *ir.Func) bool {
+	aggregate := func(t ir.Type) bool {
+		switch t.Kind {
+		case ir.TypeStruct, ir.TypeEnum, ir.TypeArray, ir.TypeSlice, ir.TypeResult, ir.TypeOptional:
+			return true
+		}
+		return false
+	}
 	for _, p := range fn.Params {
-		if p.Type.Kind == ir.TypeStruct || p.Type.Kind == ir.TypeEnum {
+		if aggregate(p.Type) {
 			return true
 		}
 	}
-	return fn.Ret.Kind == ir.TypeStruct || fn.Ret.Kind == ir.TypeResult || fn.Ret.Kind == ir.TypeEnum
+	return aggregate(fn.Ret)
 }
 
 func findEnum(mod *ir.Module, name string) *ir.EnumDef {
@@ -26,17 +33,43 @@ func findEnum(mod *ir.Module, name string) *ir.EnumDef {
 	return nil
 }
 
-// Aggregate values in MIRI refer to a single interpreter's allocation table.
-// Materialize argument fields and project return fields inside that interpreter,
-// never carrying an allocation ID from one EvalMIRI invocation to another.
+// Build the arguments inside the same evaluation as the call. Only
+// scalar inputs and an owned result tree cross the interpreter boundary.
 type projection struct {
-	mod    ir.Module
-	params []ir.Local
-	args   []verify.MiriValue
+	mod       ir.Module
+	params    []ir.Local
+	args      []verify.MiriValue
+	remaining int
 }
 
-func (p *projection) argument(v Value, ty ir.Type) ir.Expr {
+// Bound the work before building literals. Props may contain large lists
+// or recursive host data. The interpreter separately meters execution
+// and the copy of its result.
+func (p *projection) argument(v Value, ty ir.Type, depth int) ir.Expr {
+	if p.remaining <= 0 || depth > 128 {
+		return nil
+	}
+	p.remaining--
 	switch ty.Kind {
+	case ir.TypeArray, ir.TypeSlice:
+		if v.Kind != ValList || ty.Elem == nil || ty.Mutable || len(v.List) > p.remaining ||
+			ty.Kind == ir.TypeArray && uint64(ty.ArrayLen) != uint64(len(v.List)) {
+			return nil
+		}
+		lit := &ir.ArrayLit{Ty: ir.ArrayOf(*ty.Elem, uint32(len(v.List))), Elems: make([]ir.Expr, 0, len(v.List))}
+		for _, child := range v.List {
+			arg := p.argument(child, *ty.Elem, depth+1)
+			if arg == nil {
+				return nil
+			}
+			lit.Elems = append(lit.Elems, arg)
+		}
+		if ty.Kind == ir.TypeSlice {
+			return &ir.SliceSub{Slice: lit, Start: &ir.ConstInt{Ty: ir.TyUsize}, Ty: ty}
+		}
+		return lit
+	case ir.TypeResult, ir.TypeOptional, ir.TypeRef, ir.TypePtr:
+		return nil
 	case ir.TypeStruct:
 		if v.Kind != ValFields {
 			return nil
@@ -51,7 +84,7 @@ func (p *projection) argument(v Value, ty ir.Type) ir.Expr {
 				if !ok {
 					return nil
 				}
-				arg := p.argument(value, f.Type)
+				arg := p.argument(value, f.Type, depth+1)
 				if arg == nil {
 					return nil
 				}
@@ -66,12 +99,16 @@ func (p *projection) argument(v Value, ty ir.Type) ir.Expr {
 			return nil
 		}
 		variant, ok := ed.ByName[v.Variant]
-		if !ok || len(v.Payload) != len(variant.PayloadTypes) {
+		if !ok {
+			return nil
+		}
+		members := variant.Members()
+		if len(v.Payload) != len(members) {
 			return nil
 		}
 		lit := &ir.MakeEnum{Ty: ty, EnumName: ty.Name, Variant: v.Variant, Tag: variant.Discriminant}
 		for i, val := range v.Payload {
-			a := p.argument(val, variant.PayloadTypes[i])
+			a := p.argument(val, members[i].Type, depth+1)
 			if a == nil {
 				return nil
 			}
@@ -79,96 +116,89 @@ func (p *projection) argument(v Value, ty ir.Type) ir.Expr {
 		}
 		return lit
 	}
+	if v.Kind == ValFields || v.Kind == ValList || v.Kind == ValVariant {
+		return nil
+	}
 	id := len(p.args)
 	p.params = append(p.params, ir.Local{ID: id, Type: ty, IsParam: true})
 	p.args = append(p.args, valueToMiri(v, ty))
 	return &ir.LocalGet{LocalID: id, Ty: ty}
 }
 
-func (p *projection) scalar(e ir.Expr) (Value, bool) {
-	fn := &ir.Func{Name: "$project", Params: p.params, Ret: e.Type(), Body: []ir.Stmt{&ir.Return{Val: e}}}
-	p.mod.Funcs[len(p.mod.Funcs)-1] = fn
-	r, err := verify.EvalMIRI(&p.mod, fn.Name, p.args, verify.MiriConfig{MaxSteps: 100000})
-	if err != nil || r == nil || !r.OK {
-		return NullVal(), false
-	}
-	v := miriToValue(r.Value, e.Type())
-	return v, v.Kind != ValNull
-}
-
-func (p *projection) value(e ir.Expr) (Value, bool) {
-	ty := e.Type()
+// Reconstruct KDM values from one completed call. Enum payloads use
+// their declared names when present, otherwise their positional names.
+func projectedValue(mod *ir.Module, data verify.MiriSnapshot) (Value, bool) {
+	ty := data.Value.Ty
 	switch ty.Kind {
-	case ir.TypeStruct, ir.TypeResult:
-		var names []string
-		if ty.Kind == ir.TypeResult {
-			names = []string{"err", "val"}
-		} else {
-			for _, sd := range p.mod.Structs {
-				if sd.Name == ty.Name {
-					for _, f := range sd.Fields {
-						names = append(names, f.Name)
-					}
-				}
-			}
-		}
-		fields := make(map[string]Value, len(names))
-		for _, name := range names {
-			t, off, ok := fieldType(&p.mod, ty, name)
-			if !ok || t.Kind == ir.TypeVoid {
+	case ir.TypeStruct, ir.TypeResult, ir.TypeOptional:
+		fields := make(map[string]Value, len(data.Fields))
+		for name, item := range data.Fields {
+			if item.Value.Kind == verify.MiriVoid {
 				continue
 			}
-			if ty.Kind == ir.TypeResult && name == "val" && fields["err"].Int != 0 {
-				break
-			}
-			v, ok := p.value(&ir.FieldGet{Base: e, Field: name, Ty: t, Offset: off})
+			child, ok := projectedValue(mod, item)
 			if !ok {
 				return NullVal(), false
 			}
-			fields[name] = v
+			fields[name] = child
 		}
 		return StructVal(fields), true
 	case ir.TypeEnum:
-		ed := findEnum(&p.mod, ty.Name)
+		ed := findEnum(mod, ty.Name)
 		if ed == nil {
 			return NullVal(), false
 		}
-		tag, ok := p.scalar(&ir.TagOf{Val: e, Ty: ir.TyI64})
-		if !ok {
-			return NullVal(), false
-		}
 		for _, variant := range ed.Variants {
-			if variant.Discriminant != tag.Int {
+			if variant.Discriminant != data.Value.Discrim {
 				continue
 			}
-			payload := &ir.FieldGet{Base: &ir.FieldGet{Base: e, Field: "payload"}, Field: variant.Name}
-			values := make([]Value, len(variant.PayloadTypes))
-			for i, t := range variant.PayloadTypes {
-				val, ok := p.value(&ir.FieldGet{Base: payload, Field: fmt.Sprintf("f%d", i), Ty: t})
+			members := variant.Members()
+			values := make([]Value, len(members))
+			for i := range values {
+				name := members[i].Name
+				item, ok := data.Fields[name]
 				if !ok {
 					return NullVal(), false
 				}
-				values[i] = val
+				if values[i], ok = projectedValue(mod, item); !ok {
+					return NullVal(), false
+				}
 			}
 			return VariantVal(variant.Name, values...), true
 		}
 		return NullVal(), false
+	case ir.TypeArray, ir.TypeSlice:
+		items := make([]Value, len(data.Items))
+		for i, elem := range data.Items {
+			v, ok := projectedValue(mod, elem)
+			if !ok {
+				return NullVal(), false
+			}
+			items[i] = v
+		}
+		return ListVal(items...), true
 	}
-	return p.scalar(e)
+	v := miriToValue(data.Value, ty)
+	return v, v.Kind != ValNull
 }
 
 func evalProjected(km *KDModule, fn *ir.Func, args []Value) (Value, bool) {
-	p := projection{mod: *km.Module}
-	p.mod.Funcs = append(km.Module.Funcs[:len(km.Module.Funcs):len(km.Module.Funcs)], nil)
+	p := projection{mod: *km.Module, remaining: kdCallBudget}
 	call := &ir.Call{FuncName: fn.Name, Ty: fn.Ret}
 	for i, v := range args {
-		arg := p.argument(v, fn.Params[i].Type)
+		arg := p.argument(v, fn.Params[i].Type, 0)
 		if arg == nil {
 			return NullVal(), false
 		}
 		call.Args = append(call.Args, arg)
 	}
-	return p.value(call)
+	entry := &ir.Func{Name: "$project", Params: p.params, Ret: fn.Ret, Body: []ir.Stmt{&ir.Return{Val: call}}}
+	p.mod.Funcs = append(km.Module.Funcs[:len(km.Module.Funcs):len(km.Module.Funcs)], entry)
+	res, err := verify.EvalMIRI(&p.mod, entry.Name, p.args, verify.MiriConfig{MaxSteps: kdCallBudget, CopyResult: true})
+	if err != nil || res == nil || !res.OK || res.Snapshot == nil {
+		return NullVal(), false
+	}
+	return projectedValue(&p.mod, *res.Snapshot)
 }
 
 func (c *checkCtx) checkEnumMatch(n *MatchNode) {
@@ -205,7 +235,7 @@ func (c *checkCtx) checkEnumMatch(n *MatchNode) {
 			continue
 		}
 		v, ok := ed.ByName[arm.Variant]
-		if !ok || len(v.PayloadTypes) != len(arm.BindVars) {
+		if !ok || len(v.Members()) != len(arm.BindVars) {
 			c.add("KD6009", "error", arm.Span, fmt.Sprintf("invalid %s pattern %q", ed.Name, arm.Variant), "Match the declared variant and payload.")
 		}
 		seen[arm.Variant] = true
@@ -251,7 +281,7 @@ func (c *mirLowerCtx) matchText(binding IslandBinding, subject ir.Expr) (ir.Expr
 			id := len(fn.Locals)
 			fn.Locals = append(fn.Locals, ir.Local{ID: id, Name: name, Type: t})
 			sub.locals[name] = localInfo{id: id, ty: t}
-			body = append(body, &ir.LocalSet{LocalID: id, Val: &ir.FieldGet{Base: data, Field: fmt.Sprintf("f%d", i), Offset: offset, Ty: t}})
+			body = append(body, &ir.LocalSet{LocalID: id, Val: &ir.FieldGet{Base: data, Field: fields[i].Name, Offset: offset, Ty: t}})
 		}
 		var val ir.Expr
 		if len(arm.Body) == 1 {

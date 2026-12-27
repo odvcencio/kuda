@@ -107,13 +107,12 @@ type Server struct {
 	isSite    bool
 	csrf      *web.CSRFManager
 
-	mu            sync.RWMutex
-	snap          *BuildSnapshot
-	boundAddr     string
-	lastMtimeNano int64
-	lastSize      int64
-	lastSrcSHA    string
-	versionSeq    atomic.Uint64
+	mu         sync.RWMutex
+	snap       *BuildSnapshot
+	boundAddr  string
+	imports    *kdm.SourceWatch
+	lastSrcSHA string
+	versionSeq atomic.Uint64
 
 	subMu sync.Mutex
 	subs  map[chan sseMessage]struct{}
@@ -243,24 +242,28 @@ func (s *Server) Rebuild() error {
 	}
 	src, err := os.ReadFile(s.entryPath)
 	if err != nil {
+		s.mu.Lock()
+		s.lastSrcSHA = ""
+		s.imports = nil
+		s.mu.Unlock()
 		return s.storeFailure(nil, nil, fmt.Sprintf("read %s: %v", filepath.Base(s.entryPath), err), "")
 	}
-	info, _ := os.Stat(s.entryPath)
 	srcSHA := sha256Hex(src)
-
-	s.mu.Lock()
-	if info != nil {
-		s.lastMtimeNano = info.ModTime().UnixNano()
-		s.lastSize = info.Size()
+	ver := s.versionSeq.Add(1)
+	var watch *kdm.SourceWatch
+	if s.opts.DevMode {
+		watch = &kdm.SourceWatch{}
 	}
+	prog, diags, compErr := kdm.CompileEntry(s.entryPath, src, watch)
+	s.mu.Lock()
+	s.imports = watch
 	s.lastSrcSHA = srcSHA
 	s.mu.Unlock()
 
-	ver := s.versionSeq.Add(1)
-	prog, diags, compErr := kdm.Compile(s.entryPath, src)
 	if compErr != nil {
 		return s.storeFailure(diags, nil, compErr.Error(), srcSHA)
 	}
+	srcSHA = prog.File.SourceSHA256(src)
 
 	entryComp := selectEntryComponent(prog, s.opts.EntryComponent)
 	if entryComp == "" {
@@ -457,33 +460,20 @@ func (s *Server) watchLoop(ctx context.Context) {
 				_ = s.Rebuild()
 				continue
 			}
-			info, err := os.Stat(s.entryPath)
-			if err != nil {
-				continue
-			}
 			s.mu.RLock()
-			prevMtime := s.lastMtimeNano
-			prevSize := s.lastSize
+			imports := s.imports
 			prevSHA := s.lastSrcSHA
 			s.mu.RUnlock()
 
-			// Check mtime/size first, then confirm SHA-256 to avoid duplicate reloads on no-op saves.
-			if info.ModTime().UnixNano() == prevMtime && info.Size() == prevSize {
-				continue
-			}
+			// Include helpers, missing imports and same-size atomic saves.
 			src, rerr := os.ReadFile(s.entryPath)
 			if rerr != nil {
-				continue
+				if prevSHA != "" {
+					_ = s.Rebuild()
+				}
+			} else if sha256Hex(src) != prevSHA || imports.Changed() {
+				_ = s.Rebuild()
 			}
-			curSHA := sha256Hex(src)
-			if curSHA == prevSHA {
-				s.mu.Lock()
-				s.lastMtimeNano = info.ModTime().UnixNano()
-				s.lastSize = info.Size()
-				s.mu.Unlock()
-				continue
-			}
-			_ = s.Rebuild()
 		}
 	}
 }

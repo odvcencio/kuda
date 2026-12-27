@@ -109,7 +109,10 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 		if ty.Kind == ir.TypeVoid {
 			ty = ir.TyI64
 		}
-		initVal := initialSignal(s, paramDefaults, isl.kdModules)
+		initVal, err := initialSignal(s, paramDefaults, isl.kdModules)
+		if err != nil {
+			return nil, err
+		}
 		mod.Globals = append(mod.Globals, &ir.Global{
 			ID:      i,
 			Name:    s.Name,

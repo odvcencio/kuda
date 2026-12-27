@@ -157,18 +157,9 @@ type Program struct {
 }
 
 // Compile parses, checks, scopes CSS, and fuses a .kdm file into a zero-VDOM *Program.
-// If any error-severity diagnostics occur, Compile returns nil *Program along with
-// all diagnostics and a summary error.
+// It never reads local imports. Use CompileEntry or CompileFile to allow them.
 func Compile(filename string, src []byte) (*Program, []Diagnostic, error) {
-	file, parseDiags := Parse(filename, src)
-	checkDiags := Check(file)
-	allDiags := append(parseDiags, checkDiags...)
-	if HasErrors(allDiags) {
-		return nil, allDiags, fmt.Errorf("kdm: %s failed with %d diagnostic(s):\n%s",
-			filename, len(allDiags), RenderDiagnostics(allDiags))
-	}
-	prog := compileFile(file)
-	return prog, allDiags, nil
+	return compileWithOptions(filename, src, CompileOptions{}, nil)
 }
 
 func compileFile(file *File) *Program {

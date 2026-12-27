@@ -207,12 +207,14 @@ func AnalyzeReactiveDAG(comp *ComponentDecl) DAGReport {
 
 // VerifyFile formally verifies every @island component in file.
 func VerifyFile(file *File, src []byte, opts ...VerifyOptions) *VerifyReport {
-	srcHash := sha256Hex(src)
+	srcHash := file.SourceSHA256(src)
 	rep := &VerifyReport{
 		SourceSHA256: srcHash,
 		Verified:     true,
 	}
-	if file == nil {
+	if file == nil || len(file.Imports) > 0 && file.entrySHA != sha256Hex(src) {
+		rep.Verified = false
+		rep.Diagnostics = []Diagnostic{{Code: "KD6009", Severity: "error", Message: "verification needs a checked component and its exact source with all imports resolved"}}
 		return rep
 	}
 	opt := normalizeVerifyOptions(opts)
@@ -220,7 +222,7 @@ func VerifyFile(file *File, src []byte, opts ...VerifyOptions) *VerifyReport {
 		opt.KDModules = file.KDModules
 	}
 	for _, comp := range file.Components {
-		if !comp.Island || comp.imported {
+		if !comp.Island {
 			continue
 		}
 		cp := VerifyComponent(file.Package, comp, srcHash, opt)
@@ -235,8 +237,8 @@ func VerifyFile(file *File, src []byte, opts ...VerifyOptions) *VerifyReport {
 
 // VerifyProgram formally verifies every @island component in a compiled *Program.
 func VerifyProgram(prog *Program, src []byte, opts ...VerifyOptions) *VerifyReport {
-	if prog == nil || prog.File == nil {
-		return &VerifyReport{SourceSHA256: sha256Hex(src), Verified: true}
+	if prog == nil {
+		return VerifyFile(nil, src, opts...)
 	}
 	return VerifyFile(prog.File, src, opts...)
 }
@@ -439,6 +441,18 @@ func VerifyComponent(pkg string, comp *ComponentDecl, srcSHA256 string, opts ...
 				Pos:      model.eventuals[li].Span,
 			})
 		}
+	}
+
+	// A failed imported call cannot stand in for a zero-valued transition.
+	if model.evalErr != nil {
+		proof.InvariantsProven = nil
+		proof.EnsuresProven = nil
+		proof.LivenessProven = nil
+		proof.Exhausted = false
+		proof.Counterexamples = []Counterexample{{Kind: "spec", Property: "model_evaluation", Message: model.evalErr.Error()}}
+		proof.Diagnostics = []Diagnostic{{Code: "KD6008", Severity: "error", Message: model.evalErr.Error(), Pos: comp.Span}}
+		proof.Receipt = buildProofReceipt(srcSHA256, proof, opt)
+		return proof
 	}
 
 	// Proof 4a: TLA+ (.tla + .cfg) export via verify.EmitModelTLA.
@@ -670,7 +684,10 @@ func emitComponentLean(comp *ComponentDecl, kdModules map[string]*KDModule) (str
 		initFields = append(initFields, "unit := 0")
 	} else {
 		for _, s := range signals {
-			v := initialSignal(s, paramDefaults, kdModules)
+			v, err := initialSignal(s, paramDefaults, kdModules)
+			if err != nil {
+				return "", err
+			}
 			if s.TypeName == "bool" {
 				bs := "false"
 				if v != 0 {
@@ -803,6 +820,7 @@ type ensuresFailure struct {
 }
 
 type kdmStateModel struct {
+	evalErr    error
 	comp       *ComponentDecl
 	signals    []*SignalDecl
 	sigIdx     map[string]int
@@ -853,7 +871,10 @@ func buildComponentModel(comp *ComponentDecl, dag DAGReport, opt VerifyOptions) 
 			} else {
 				m.bounds[x.Name] = [2]int64{opt.DefaultMin, opt.DefaultMax}
 			}
-			initV := initialSignal(x, paramDefaults, m.kdModules)
+			initV, err := initialSignal(x, paramDefaults, m.kdModules)
+			if err != nil {
+				return nil, err
+			}
 			m.initVals = append(m.initVals, initV)
 		case *DerivedDecl:
 			m.derived[x.Name] = x
@@ -976,22 +997,9 @@ func (m *kdmStateModel) execStmts(stmts []Stmt, st *kdmState, locals map[string]
 				locals[x.Name] = val
 				continue
 			}
-			if call, ok := x.Init.(*CallExpr); ok {
-				if _, fn, found := lookupKDCall(m.kdModules, call.Callee); found && needsProjection(fn) {
-					args := make([]Value, len(call.Args))
-					for i, a := range call.Args {
-						args[i] = IntVal(m.evalInt(a, env, nil))
-					}
-					if v, ok := evalKDCall(m.kdModules, call.Callee, args); ok && v.Kind == ValFields {
-						for key, f := range v.Fields {
-							locals[x.Name+"."+key] = f.Int
-							if f.Kind == ValBool && f.Bool {
-								locals[x.Name+"."+key] = 1
-							}
-						}
-						continue
-					}
-				}
+			if val, ok := m.importedValue(x.Init, env, nil); ok {
+				m.bindValue(locals, x.Name, val)
+				continue
 			}
 			locals[x.Name] = m.evalInt(x.Init, env, nil)
 		case *GuardStmt:
@@ -1136,13 +1144,105 @@ func (m *kdmStateModel) envWithLocals(s kdmState, locals map[string]int64) map[s
 	return env
 }
 
+// Keep records and lists intact between nested Kuda calls. Only integers
+// and booleans can enter the finite state vector.
+func (m *kdmStateModel) importedValue(e Expr, env, oldEnv map[string]int64) (Value, bool) {
+	if len(m.kdModules) == 0 {
+		return Value{}, false
+	}
+	switch x := e.(type) {
+	case *CallExpr:
+		_, fn, ok := lookupKDCall(m.kdModules, x.Callee)
+		if !ok {
+			return Value{}, false
+		}
+		args := make([]Value, len(x.Args))
+		for i, a := range x.Args {
+			if v, ok := m.importedValue(a, env, oldEnv); ok {
+				args[i] = v
+				continue
+			}
+			switch lit := a.(type) {
+			case *StrLitExpr:
+				args[i] = StrVal(lit.Val)
+			case *FloatLitExpr:
+				args[i] = FloatVal(lit.Val)
+			default:
+				args[i] = IntVal(m.evalInt(a, env, oldEnv))
+			}
+		}
+		if m.evalErr != nil {
+			return NullVal(), true
+		}
+		v, ok := evalKDCall(m.kdModules, x.Callee, args)
+		if !ok {
+			m.evalErr = fmt.Errorf("cannot evaluate Kuda call %s at %s:%d", fn.Name, x.Span.File, x.Span.Line)
+		}
+		return v, true
+	case *ParenExpr:
+		return m.importedValue(x.Inner, env, oldEnv)
+	case *MemberExpr:
+		if v, ok := m.importedValue(x.Base, env, oldEnv); ok {
+			if x.Field == "len" && v.Kind == ValList {
+				return IntVal(int64(len(v.List))), true
+			}
+			child, found := v.Fields[x.Field]
+			if !found && m.evalErr == nil {
+				m.evalErr = fmt.Errorf("missing field %s in Kuda result", x.Field)
+			}
+			return child, true
+		}
+	case *IndexExpr:
+		if v, ok := m.importedValue(x.Base, env, oldEnv); ok {
+			i := m.evalInt(x.Index, env, oldEnv)
+			if v.Kind == ValList && i >= 0 && i < int64(len(v.List)) {
+				return v.List[i], true
+			}
+			if m.evalErr == nil {
+				m.evalErr = fmt.Errorf("index %d outside Kuda result", i)
+			}
+			return NullVal(), true
+		}
+	}
+	return Value{}, false
+}
+
+func (m *kdmStateModel) stateScalar(v Value) int64 {
+	switch v.Kind {
+	case ValBool:
+		if v.Bool {
+			return 1
+		}
+		return 0
+	case ValInt:
+		return v.Int
+	}
+	if m.evalErr == nil {
+		m.evalErr = fmt.Errorf("Kuda result is not an integer or boolean state value")
+	}
+	return 0
+}
+
+func (m *kdmStateModel) bindValue(locals map[string]int64, name string, v Value) {
+	if v.Kind == ValFields {
+		for k, field := range v.Fields {
+			m.bindValue(locals, name+"."+k, field)
+		}
+		return
+	}
+	locals[name] = m.stateScalar(v)
+}
+
 func (m *kdmStateModel) evalBool(e Expr, env, oldEnv map[string]int64) bool {
 	return m.evalInt(e, env, oldEnv) != 0
 }
 
 func (m *kdmStateModel) evalInt(e Expr, env, oldEnv map[string]int64) int64 {
-	if e == nil {
+	if e == nil || m.evalErr != nil {
 		return 0
+	}
+	if v, ok := m.importedValue(e, env, oldEnv); ok {
+		return m.stateScalar(v)
 	}
 	switch x := e.(type) {
 	case *IntLitExpr:
@@ -1161,21 +1261,6 @@ func (m *kdmStateModel) evalInt(e Expr, env, oldEnv map[string]int64) int64 {
 	case *CallExpr:
 		if id, ok := x.Callee.(*IdentExpr); ok && id.Name == "old" && len(x.Args) == 1 && oldEnv != nil {
 			return m.evalInt(x.Args[0], oldEnv, nil)
-		}
-		if len(m.kdModules) > 0 {
-			args := make([]Value, len(x.Args))
-			for i, a := range x.Args {
-				args[i] = IntVal(m.evalInt(a, env, oldEnv))
-			}
-			if val, ok := evalKDCall(m.kdModules, x.Callee, args); ok {
-				if val.Kind == ValBool {
-					if val.Bool {
-						return 1
-					}
-					return 0
-				}
-				return val.Int
-			}
 		}
 		return 0
 	case *UnaryExpr:
@@ -1627,12 +1712,14 @@ func (m *kdmStateModel) tryValue(e Expr, env, locals map[string]int64) (value in
 	case *IdentExpr:
 		return locals[operand.Name+".val"], true, locals[operand.Name+".err"] != 0
 	case *CallExpr:
-		args := make([]Value, len(operand.Args))
-		for i, a := range operand.Args {
-			args[i] = IntVal(m.evalInt(a, env, nil))
-		}
-		if r, ok := evalKDCall(m.kdModules, operand.Callee, args); ok && r.Kind == ValFields {
-			return r.Fields["val"].Int, true, r.Fields["err"].Int != 0
+		if r, ok := m.importedValue(operand, env, nil); ok && r.Kind == ValFields {
+			if r.Fields["err"].Int != 0 {
+				return 0, true, true
+			}
+			if val, ok := r.Fields["val"]; ok {
+				return m.stateScalar(val), true, false
+			}
+			return 0, true, false
 		}
 	}
 	return 0, true, true

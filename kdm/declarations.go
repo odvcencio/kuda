@@ -240,7 +240,7 @@ func (c *checkCtx) specialize(km *KDModule, call *CallExpr, name string) (*ir.Fu
 
 // Use the same pure helper evaluation as SSR when computing the initial
 // integer state for the WASM globals, the state explorer and Lean.
-func initialSignal(s *SignalDecl, env map[string]int64, modules map[string]*KDModule) int64 {
+func initialSignal(s *SignalDecl, env map[string]int64, modules map[string]*KDModule) (int64, error) {
 	value, ok := evalConstInt(s.Init, env)
 	if !ok && s.Init != nil {
 		scope := &envFrame{vars: Props{}, kdModules: modules}
@@ -248,11 +248,14 @@ func initialSignal(s *SignalDecl, env map[string]int64, modules map[string]*KDMo
 			scope.vars[k] = IntVal(v)
 		}
 		v := evalExpr(s.Init, scope)
+		if scope.err != nil {
+			return 0, scope.err
+		}
 		value = v.Int
 		if v.Kind == ValBool && v.Bool {
 			value = 1
 		}
 	}
 	env[s.Name] = value
-	return value
+	return value, nil
 }

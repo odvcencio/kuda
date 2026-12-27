@@ -709,6 +709,14 @@ func (s *Server) toolFmt(raw json.RawMessage) ToolCallResult {
 	}, false)
 }
 
+func compileKDMInput(filename string, src []byte, fromDisk bool) (*kdm.Program, []kdm.Diagnostic, error) {
+	if fromDisk {
+		return kdm.CompileEntry(filename, src, nil)
+	}
+	// A diagnostic filename on inline input never authorizes disk imports.
+	return kdm.Compile(filename, src)
+}
+
 func (s *Server) toolKDMCheck(raw json.RawMessage) ToolCallResult {
 	var in struct {
 		Path     string `json:"path"`
@@ -727,15 +735,10 @@ func (s *Server) toolKDMCheck(raw json.RawMessage) ToolCallResult {
 	if err != nil {
 		return errorToolResult(err.Error())
 	}
-	file, parseDiags := kdm.Parse(filename, src)
-	var all []kdm.Diagnostic
-	all = append(all, parseDiags...)
-	if file != nil {
-		all = append(all, kdm.Check(file)...)
-	}
+	prog, all, compileErr := compileKDMInput(filename, src, in.Source == "")
 	comps := make([]map[string]any, 0)
-	if file != nil {
-		for _, c := range file.Components {
+	if prog != nil {
+		for _, c := range prog.File.Components {
 			var uses []string
 			for _, u := range c.Uses {
 				uses = append(uses, u.String())
@@ -748,7 +751,7 @@ func (s *Server) toolKDMCheck(raw json.RawMessage) ToolCallResult {
 			})
 		}
 	}
-	hasErr := kdm.HasErrors(all)
+	hasErr := compileErr != nil || kdm.HasErrors(all)
 	return jsonTextResult(map[string]any{
 		"clean":       !hasErr && len(all) == 0,
 		"has_errors":  hasErr,
@@ -781,7 +784,7 @@ func (s *Server) toolKDMBuild(raw json.RawMessage) ToolCallResult {
 	if err != nil {
 		return errorToolResult(err.Error())
 	}
-	prog, diags, err := kdm.Compile(filename, src)
+	prog, diags, err := compileKDMInput(filename, src, in.Source == "")
 	if err != nil {
 		return jsonTextResult(map[string]any{
 			"ok":          false,
@@ -904,31 +907,22 @@ func (s *Server) toolKDMVerify(raw json.RawMessage) ToolCallResult {
 		ValidateLeanCST: true,
 	}
 
-	var rep *kdm.VerifyReport
 	wasmByComp := make(map[string]*kdm.IslandArtifact)
-	prog, compDiags, compErr := kdm.Compile(filename, src)
-	if compErr == nil && prog != nil {
-		if in.BindWasm {
-			bundle, bErr := kdm.CompileBundle(prog)
-			if bErr == nil && bundle != nil {
-				for _, isl := range bundle.Islands {
-					wasmByComp[isl.Name] = isl
-				}
-				vOpts.WasmArtifacts = wasmByComp
-			}
-		}
-		rep = kdm.VerifyProgram(prog, src, vOpts)
-	} else {
-		file, parseDiags := kdm.Parse(filename, src)
-		if file == nil {
-			return jsonTextResult(map[string]any{
-				"verified":    false,
-				"error":       fmt.Sprintf("%v", compErr),
-				"diagnostics": append(parseDiags, compDiags...),
-			}, true)
-		}
-		rep = kdm.VerifyFile(file, src, vOpts)
+	prog, compDiags, compErr := compileKDMInput(filename, src, in.Source == "")
+	if compErr != nil {
+		return jsonTextResult(map[string]any{"verified": false, "error": compErr.Error(), "diagnostics": compDiags}, true)
 	}
+	if in.BindWasm {
+		bundle, err := kdm.CompileBundle(prog)
+		if err != nil {
+			return jsonTextResult(map[string]any{"verified": false, "error": err.Error()}, true)
+		}
+		for _, isl := range bundle.Islands {
+			wasmByComp[isl.Name] = isl
+		}
+		vOpts.WasmArtifacts = wasmByComp
+	}
+	rep := kdm.VerifyProgram(prog, src, vOpts)
 
 	comps := make([]map[string]any, 0, len(rep.Components))
 	for _, cp := range rep.Components {

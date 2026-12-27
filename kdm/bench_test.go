@@ -41,7 +41,7 @@ func BenchmarkSSRStaticPage(b *testing.B) {
 }
 
 func BenchmarkSSRDynamicLayout(b *testing.B) {
-	prog, _, err := kdm.Compile("app.kdm", []byte(fullAppKDM))
+	prog, _, err := compileFullApp("app.kdm", []byte(fullAppKDM))
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func BenchmarkCompileStaticKDM(b *testing.B) {
 }
 
 func BenchmarkCompileIslandWasm(b *testing.B) {
-	prog, _, err := kdm.Compile("app.kdm", []byte(fullAppKDM))
+	prog, _, err := compileFullApp("app.kdm", []byte(fullAppKDM))
 	if err != nil {
 		b.Fatal(err)
 	}
