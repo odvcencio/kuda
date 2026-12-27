@@ -1094,6 +1094,41 @@ type FieldLayout struct {
 	BitOrder     string `json:"bit_order,omitempty"` // "lsb" | "msb"
 }
 
+// ConstArg records one resolved compile-time constant generic argument.
+type ConstArg struct {
+	Name string   `json:"name"`
+	Ty   TypeKind `json:"ty"`
+	Bits Uint128  `json:"bits"`
+}
+
+// Specialization records the generic template origin and concrete type/const
+// arguments from which a monomorphized struct, enum, or function was emitted.
+type Specialization struct {
+	Origin string     `json:"origin"`
+	Types  []Type     `json:"types,omitempty"`
+	Consts []ConstArg `json:"consts,omitempty"`
+}
+
+// DigestKey returns a canonical deterministic string representation for hashing.
+func (s *Specialization) DigestKey() string {
+	if s == nil {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s<", s.Origin)
+	for i, t := range s.Types {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(t.String())
+	}
+	for _, c := range s.Consts {
+		fmt.Fprintf(&b, ",%s:%s=%d:%d", c.Name, c.Ty.String(), c.Bits.Hi, c.Bits.Lo)
+	}
+	b.WriteByte('>')
+	return b.String()
+}
+
 // StructDef is a resolved struct layout contract shared by all backends.
 type StructDef struct {
 	Name      string                 `json:"name"`
@@ -1105,6 +1140,7 @@ type StructDef struct {
 	Size      uint32                 `json:"size"`
 	Align     uint32                 `json:"align"`
 	Derives   []string               `json:"derives,omitempty"`
+	Spec      *Specialization        `json:"spec,omitempty"`
 	Fields    []FieldLayout          `json:"fields"`
 	ByName    map[string]FieldLayout `json:"-"`
 }
@@ -1185,6 +1221,7 @@ type EnumDef struct {
 	Align      uint32                 `json:"align"`
 	HasPayload bool                   `json:"has_payload,omitempty"`
 	Derives    []string               `json:"derives,omitempty"`
+	Spec       *Specialization        `json:"spec,omitempty"`
 	Variants   []EnumVariant          `json:"variants"`
 	ByName     map[string]EnumVariant `json:"-"`
 }

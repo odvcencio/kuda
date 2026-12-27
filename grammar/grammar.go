@@ -609,9 +609,43 @@ func Grammar() *gg.Grammar {
 		gg.Field("elem", gg.Sym("_non_err_type")),
 	))
 
+	g.Define("_dim_sum", gg.Choice(
+		gg.Sym("_dim_product"),
+		gg.Sym("dim_sum_expr"),
+	))
+
+	g.Define("dim_sum_expr", gg.Seq(
+		gg.Field("left", gg.Sym("_dim_sum")),
+		gg.Field("op", gg.Choice(gg.Str("+"), gg.Str("-"))),
+		gg.Field("right", gg.Sym("_dim_product")),
+	))
+
+	g.Define("_dim_product", gg.Choice(
+		gg.Sym("_dim_atom"),
+		gg.Sym("dim_prod_expr"),
+	))
+
+	g.Define("dim_prod_expr", gg.Seq(
+		gg.Field("left", gg.Sym("_dim_product")),
+		gg.Field("op", gg.Choice(gg.Str("*"), gg.Str("/"), gg.Str("%"))),
+		gg.Field("right", gg.Sym("_dim_atom")),
+	))
+
+	g.Define("_dim_atom", gg.Choice(
+		gg.Sym("int_literal"),
+		gg.Sym("identifier"),
+		gg.Sym("dim_paren_expr"),
+	))
+
+	g.Define("dim_paren_expr", gg.Seq(
+		gg.Str("("),
+		gg.Field("inner", gg.Sym("_dim_sum")),
+		gg.Str(")"),
+	))
+
 	g.Define("array_type", gg.Seq(
 		gg.Str("["),
-		gg.Field("length", gg.Choice(gg.Sym("int_literal"), gg.Sym("identifier"))),
+		gg.Field("length", gg.Sym("_dim_sum")),
 		gg.Str("]"),
 		gg.Field("elem", gg.Sym("_non_err_type")),
 	))
@@ -632,9 +666,16 @@ func Grammar() *gg.Grammar {
 		gg.Str(">"),
 	)))
 
+	g.Define("const_expr_arg", gg.Seq(
+		gg.Str("{"),
+		gg.Field("expr", gg.Sym("_dim_sum")),
+		gg.Str("}"),
+	))
+
 	g.Define("_generic_arg", gg.Choice(
 		gg.Sym("_type"),
 		gg.Sym("int_literal"),
+		gg.Sym("const_expr_arg"),
 	))
 
 	// Blocks & Statements (left-recursive _stmt_list + optional tail expression, strictly GLR=0)

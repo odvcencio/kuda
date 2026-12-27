@@ -158,6 +158,23 @@ func (e *ErrorUnionType) String() string {
 	return fmt.Sprintf("%s ! (%s)", ok, strings.Join(parts, " | "))
 }
 
+// GenericArgKind distinguishes type and compile-time integer generic arguments.
+type GenericArgKind uint8
+
+const (
+	GenericArgType GenericArgKind = iota
+	GenericArgConst
+)
+
+// GenericArg represents one syntactic or evaluated generic argument.
+type GenericArg struct {
+	Kind  GenericArgKind
+	Type  *TypeRef
+	Value int64
+	Expr  Expr
+	Pos   ir.Pos
+}
+
 type TypeRef struct {
 	Pos           ir.Pos
 	Kind          string // "prim", "named", "slice", "array", "ptr", "ref", "opt", "err", "err_union", "chan", "generic", "const_int"
@@ -165,7 +182,9 @@ type TypeRef struct {
 	Mutable       bool
 	ArrayLen      uint32
 	ArrayLenConst string // non-empty for `[CONST]T` array lengths
+	ArrayLenExpr  Expr   // non-nil for arithmetic array lengths like `[1+(N-1)/64]u64`
 	ConstVal      uint64 // literal value for `const_int` generic arguments
+	ConstExpr     Expr   // non-nil for `{dim_sum}` const generic arguments
 	Elem          *TypeRef
 	ErrUnion      *ErrorUnionType // populated when Kind == "err_union"
 	Args          []*TypeRef      // for generic types like Idx<Node> or Mat<f32, 2, 3>
@@ -182,6 +201,9 @@ func (t *TypeRef) String() string {
 		}
 		return "[]" + t.Elem.String()
 	case "array":
+		if t.ArrayLenExpr != nil {
+			return fmt.Sprintf("[%s]%s", formatExpr(t.ArrayLenExpr), t.Elem.String())
+		}
 		if t.ArrayLenConst != "" {
 			return fmt.Sprintf("[%s]%s", t.ArrayLenConst, t.Elem.String())
 		}
@@ -206,6 +228,9 @@ func (t *TypeRef) String() string {
 		}
 		return "!" + t.Elem.String()
 	case "const_int":
+		if t.ConstExpr != nil {
+			return "{" + formatExpr(t.ConstExpr) + "}"
+		}
 		return t.Name
 	case "chan":
 		return "chan<" + t.Elem.String() + ">"

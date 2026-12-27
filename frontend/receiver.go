@@ -78,10 +78,13 @@ func (c *checker) registerReceiverTemplate(fn *FnDecl) bool {
 		return false
 	}
 	var owner []string
-	if sd := c.genericStructs[recv.Name]; sd != nil {
+	var ownerSpecs []TypeParam
+	if sd := c.lookupGenericStruct(recv.Name, len(recv.Args)); sd != nil {
 		owner = sd.TypeParams
+		ownerSpecs = sd.TypeParamSpecs
 	} else if ed := c.genericEnums[recv.Name]; ed != nil {
 		owner = ed.TypeParams
+		ownerSpecs = ed.TypeParamSpecs
 	}
 	if len(owner) == 0 && len(fn.TypeParams) == 0 {
 		return false
@@ -96,13 +99,21 @@ func (c *checker) registerReceiverTemplate(fn *FnDecl) bool {
 	}
 	c.checkTemplateSignature(fn, params)
 	c.cf.recvTemplates[fn] = true
-	key := recv.Name + "." + fn.Name
+	key := genericArityKey(recv.Name, len(params)) + "." + fn.Name
 	if c.genericMethods[key] != nil {
-		c.errf(fn.Pos, "KD2001", "", "duplicate method %s", key)
+		c.errf(fn.Pos, "KD2001", "", "duplicate method %s", recv.Name+"."+fn.Name)
 		return true
 	}
 	tmpl := cloneFnDeclShallow(fn)
 	tmpl.TypeParams = slices.Clone(params)
+	if len(ownerSpecs) == len(params) {
+		specs := make([]TypeParam, len(params))
+		for i, sp := range ownerSpecs {
+			sp.Name = params[i]
+			specs[i] = sp
+		}
+		tmpl.TypeParamSpecs = specs
+	}
 	tmpl.Params = append([]ParamDecl{*tmpl.Receiver}, tmpl.Params...)
 	tmpl.Receiver = nil
 	c.genericMethods[key] = tmpl
@@ -121,7 +132,10 @@ func (c *checker) receiverMethod(base ir.Type, field string, pos ir.Pos) *Method
 	if !ok {
 		return nil
 	}
-	tmpl := c.genericMethods[info.base+"."+field]
+	tmpl := c.genericMethods[genericArityKey(info.base, len(info.args))+"."+field]
+	if tmpl == nil {
+		tmpl = c.genericMethods[info.base+"."+field]
+	}
 	if tmpl == nil {
 		return nil
 	}
@@ -130,7 +144,11 @@ func (c *checker) receiverMethod(base ir.Type, field string, pos ir.Pos) *Method
 		c.errf(pos, "KD2001", "rename the conflicting function", "method %s conflicts with function %s", key, name)
 		return nil
 	}
-	sig, _ := c.instantiateTemplate(tmpl, name, info.args, pos)
+	argVals := info.argVals
+	if len(argVals) == 0 && len(info.args) > 0 {
+		argVals = resolvedFromTypes(info.args, pos)
+	}
+	sig, _ := c.instantiateTemplateArgs(tmpl, name, argVals, pos)
 	if sig == nil {
 		return nil
 	}

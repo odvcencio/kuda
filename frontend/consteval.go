@@ -659,9 +659,10 @@ type ConstGenericInstance struct {
 // ConstGenericEnv holds evaluated top-level constants, generic declarations, and
 // validated const-generic instantiations produced by CheckConstGenerics.
 type ConstGenericEnv struct {
-	Decls     map[string]*ConstGenericDecl
-	Consts    map[string]int64
-	Instances []ConstGenericInstance
+	Decls        map[string]*ConstGenericDecl
+	DeclsByArity map[string]*ConstGenericDecl
+	Consts       map[string]int64
+	Instances    []ConstGenericInstance
 }
 
 // CheckConstGenerics validates `const N: usize` generic parameters, normalized
@@ -669,8 +670,9 @@ type ConstGenericEnv struct {
 // overflow/division-by-zero (`KD2902`), and argument mismatches (`KD2901`).
 func CheckConstGenerics(file *File) (*ConstGenericEnv, []diag.Diagnostic) {
 	env := &ConstGenericEnv{
-		Decls:  make(map[string]*ConstGenericDecl),
-		Consts: make(map[string]int64),
+		Decls:        make(map[string]*ConstGenericDecl),
+		DeclsByArity: make(map[string]*ConstGenericDecl),
+		Consts:       make(map[string]int64),
 	}
 	if file == nil {
 		return env, nil
@@ -718,7 +720,7 @@ func CheckConstGenerics(file *File) (*ConstGenericEnv, []diag.Diagnostic) {
 				}
 			}
 		}
-		env.Decls[name] = &ConstGenericDecl{
+		d := &ConstGenericDecl{
 			Name:       name,
 			Kind:       kind,
 			Params:     params,
@@ -727,6 +729,10 @@ func CheckConstGenerics(file *File) (*ConstGenericEnv, []diag.Diagnostic) {
 			FnDecl:     fn,
 			StructDecl: st,
 		}
+		if _, exists := env.Decls[name]; !exists {
+			env.Decls[name] = d
+		}
+		env.DeclsByArity[genericArityKey(name, len(params))] = d
 	}
 
 	for _, st := range file.Structs {
@@ -773,6 +779,23 @@ func CheckConstGenerics(file *File) (*ConstGenericEnv, []diag.Diagnostic) {
 	// 4. Validate function bodies and const-generic call unification (e.g. matmul<T, R, K, C>).
 	for _, fn := range file.Funcs {
 		scope := constParamScope(fn.TypeParamSpecs)
+		if fn.Receiver != nil {
+			if recv := stripRefTypeRef(fn.Receiver.TypeRef); recv != nil && recv.Kind == "generic" {
+				decl, ok := env.DeclsByArity[genericArityKey(recv.Name, len(recv.Args))]
+				if !ok {
+					decl = env.Decls[recv.Name]
+				}
+				if decl != nil {
+					for i, p := range decl.Params {
+						if p.IsConst && i < len(recv.Args) && recv.Args[i] != nil && recv.Args[i].Kind == "named" {
+							tp := p
+							tp.Name = recv.Args[i].Name
+							scope[tp.Name] = tp
+						}
+					}
+				}
+			}
+		}
 		varTypes := make(map[string]*TypeRef)
 		if fn.Receiver != nil {
 			cg.checkTypeRef(fn.Receiver.TypeRef, scope)
@@ -867,12 +890,23 @@ func (cg *constGenericChecker) checkTypeRef(tr *TypeRef, scope map[string]TypePa
 			}
 		}
 	case "array":
-		if tr.ArrayLenConst != "" {
+		if tr.ArrayLenExpr != nil {
+			if !dimExprUsesScope(tr.ArrayLenExpr, scope) {
+				val, code, msg := evalDimExprChecked(tr.ArrayLenExpr, cg.env.Consts, 0)
+				if code != "" {
+					cg.addDiag(tr.Pos, code, msg, "Use a valid positive integer constant expression for array length.")
+				} else if val <= 0 || val > math.MaxUint32 {
+					cg.addDiag(tr.Pos, "KD2902",
+						fmt.Sprintf("array length %q must be in 1..%d, got %d", formatExpr(tr.ArrayLenExpr), uint64(math.MaxUint32), val),
+						"Specify a positive compile-time array length within uint32 range.")
+				}
+			}
+		} else if tr.ArrayLenConst != "" {
 			if _, inScope := scope[tr.ArrayLenConst]; !inScope {
 				val, code, msg := cg.evalConstStringStrict(tr.ArrayLenConst, nil)
 				if code != "" {
 					cg.addDiag(tr.Pos, code, msg, "Use a valid positive integer constant expression for array length.")
-				} else if val <= 0 {
+				} else if val <= 0 || val > math.MaxUint32 {
 					cg.addDiag(tr.Pos, "KD2902",
 						fmt.Sprintf("array length %q must be positive, got %d", tr.ArrayLenConst, val),
 						"Specify a positive compile-time array length.")
@@ -884,7 +918,10 @@ func (cg *constGenericChecker) checkTypeRef(tr *TypeRef, scope map[string]TypePa
 		for _, a := range tr.Args {
 			cg.checkTypeRef(a, scope)
 		}
-		decl, ok := cg.env.Decls[tr.Name]
+		decl, ok := cg.env.DeclsByArity[genericArityKey(tr.Name, len(tr.Args))]
+		if !ok {
+			decl, ok = cg.env.Decls[tr.Name]
+		}
 		if !ok || decl.ConstCount == 0 {
 			return
 		}
@@ -933,6 +970,16 @@ func (cg *constGenericChecker) evalTypeArgConst(arg *TypeRef, scope map[string]T
 		return 0, false, "KD2901", "missing const generic argument"
 	}
 	if arg.Kind == "const_int" {
+		if arg.ConstExpr != nil {
+			if dimExprUsesScope(arg.ConstExpr, scope) {
+				return 0, false, "", ""
+			}
+			v, c, m := evalDimExprChecked(arg.ConstExpr, cg.env.Consts, 0)
+			if c != "" {
+				return 0, false, c, m
+			}
+			return v, true, "", ""
+		}
 		if arg.ConstVal > math.MaxInt64 {
 			return 0, false, "KD2902", fmt.Sprintf("const integer literal %s overflows i64", arg.Name)
 		}

@@ -1966,6 +1966,20 @@ func (c *fnCompiler) emitBinary(b *ir.Binary) error {
 	}
 
 	lt := b.Left.Type()
+	// Optional equality against `none` (ConstNull) uses emitOptHasVal so packed i64
+	// optionals (e.g. ?u32) never fall through to an i32.eq/i32.ne mismatch.
+	if b.Op == "==" || b.Op == "!=" {
+		if lt.Kind == ir.TypeOptional {
+			if _, isNull := b.Right.(*ir.ConstNull); isNull {
+				return c.emitOptHasVal(b.Left, b.Op == "==")
+			}
+		}
+		if b.Right.Type().Kind == ir.TypeOptional {
+			if _, isNull := b.Left.(*ir.ConstNull); isNull {
+				return c.emitOptHasVal(b.Right, b.Op == "==")
+			}
+		}
+	}
 	// Byte-array equality (e.g. hdr.magic == b"CELLBIN\x01")
 	if lt.Kind == ir.TypeArray && (b.Op == "==" || b.Op == "!=") {
 		sz, _, ok := ir.TypeSizeAlign(lt, 4, c.mctx.structs, c.mctx.enums)

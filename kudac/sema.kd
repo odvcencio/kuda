@@ -17,6 +17,7 @@ const SEMA_NS_VALUE: u32 = 0
 const SEMA_NS_TYPE: u32 = 1
 const SEMA_NS_CAP: u32 = 2
 const SEMA_NS_RECEIVER: u32 = 3
+const SEMA_NS_TYPE_ARITY: u32 = 0x80000000u32
 
 const SEMA_MODE_STAT: u32 = 1
 const SEMA_MODE_RO: u32 = 2
@@ -707,6 +708,22 @@ func sema_decl_arity(di: u32) -> u32 {
     return 0
 }
 
+func sema_lookup_type_arity(src: []u8, st: u32, en: u32, arity: u32) -> u32 {
+    if arity > 0u32 {
+        let si: u32 = sema_lookup(src, SEMA_NS_TYPE_ARITY + arity, st, en)
+        if si != AST_SYM_NONE { return si }
+    }
+    return sema_lookup(src, SEMA_NS_TYPE, st, en)
+}
+
+func sema_type_param_name(src: []u8) -> ChildSpan {
+    let p0: ChildSpan = walk_child(0)
+    if p0.sym != g_sym_identifier && ast_src_eq(src, p0.st, p0.en, "const") {
+        return walk_child(1)
+    }
+    return p0
+}
+
 // Validate after visiting the arguments, so a misspelled name is the
 // first diagnostic even when the type also has the wrong arity.
 func sema_check_application(src: []u8, di: u32) {
@@ -715,7 +732,7 @@ func sema_check_application(src: []u8, di: u32) {
     let n = 1u32 + sema_count_decl_members(walk_node() as u32, g_ssym_comma)
     var expected: u32 = 1
     if !ast_src_eq(src, name.st, name.en, "Idx") {
-        let si = sema_lookup(src, SEMA_NS_TYPE, name.st, name.en)
+        let si = sema_lookup_type_arity(src, name.st, name.en, n)
         if si == AST_SYM_NONE {
             sema_push_diag(SEMA_DIAG_UNKNOWN_TYPE, SEMA_SEV_ERROR, name.st, di)
             return
@@ -738,6 +755,7 @@ func sema_param_matches(src: []u8, p: ChildSpan, i: usize) -> bool {
 func sema_receiver_params(src: []u8, di: u32, nd: u32, off: u32) -> usize {
     var owner = AST_SYM_NONE
     var generic: u32 = 0
+    var owner_st: u32 = 0
     var name_end: u32 = 0
     var args: usize = 0
     var explicit: usize = 0
@@ -753,7 +771,7 @@ func sema_receiver_params(src: []u8, di: u32, nd: u32, off: u32) -> usize {
         let sym = cst_sym[node] as u32
         if sym == g_ssym_param_list { break }
         if sym == g_ssym_type_param {
-            let param = walk_child(0)
+            let param = sema_type_param_name(src)
             if explicit >= args || !sema_param_matches(src, param, explicit) {
                 valid = false
             }
@@ -767,6 +785,7 @@ func sema_receiver_params(src: []u8, di: u32, nd: u32, off: u32) -> usize {
             }
             generic = node as u32
             let name = walk_child(0)
+            owner_st = name.st
             name_end = name.en
             if name.sym == g_sym_identifier {
                 let si = sema_lookup(src, SEMA_NS_TYPE, name.st, name.en)
@@ -801,6 +820,10 @@ func sema_receiver_params(src: []u8, di: u32, nd: u32, off: u32) -> usize {
         g_sema_overflow = true
         return 0
     }
+    if owner_st < name_end && args > 0 {
+        let asi = sema_lookup_type_arity(src, owner_st, name_end, args as u32)
+        if asi != AST_SYM_NONE { owner = sema_sym_decl[asi] }
+    }
     if owner == AST_SYM_NONE || !simple || (explicit > 0 && explicit != args) {
         valid = false
     } else {
@@ -811,7 +834,7 @@ func sema_receiver_params(src: []u8, di: u32, nd: u32, off: u32) -> usize {
             let sym = cst_sym[walk_node()] as u32
             if sym == g_sym_field_decl || sym == g_sym_enum_variant { break }
             if sym == g_ssym_type_param {
-                let param = walk_child(0)
+                let param = sema_type_param_name(src)
                 if explicit == 0 && (count >= args || !sema_param_matches(src, param, count)) {
                     valid = false
                 }
@@ -853,7 +876,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
         }
         let sym: u32 = cst_sym[walk_node()] as u32
         if !receiver && sym == g_ssym_type_param {
-            let name: ChildSpan = walk_child(0)
+            let name: ChildSpan = sema_type_param_name(src)
             if name.sym == g_sym_identifier {
                 if params < 256 {
                     sema_param_start[params] = name.st
@@ -931,11 +954,23 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
         }
         if nen > nst {
             let ns: u32 = sema_decl_ns(k)
-            let si: u32 = sema_insert(src, ns, k, di, nst, nen, fl)
-            if si == AST_SYM_NONE {
-                sema_push_diag(SEMA_DIAG_DUP_DECL, SEMA_SEV_ERROR, nst, di)
+            if k == AST_DECL_STRUCT && sema_type_arity[idx] > 0u32 {
+                let asi: u32 = sema_insert(src, SEMA_NS_TYPE_ARITY + sema_type_arity[idx], k, di, nst, nen, fl)
+                if asi == AST_SYM_NONE {
+                    sema_push_diag(SEMA_DIAG_DUP_DECL, SEMA_SEV_ERROR, nst, di)
+                } else {
+                    sema_decl_sym[idx] = asi
+                    if sema_lookup(src, ns, nst, nen) == AST_SYM_NONE {
+                        let _base: u32 = sema_insert(src, ns, k, di, nst, nen, fl)
+                    }
+                }
             } else {
-                sema_decl_sym[idx] = si
+                let si: u32 = sema_insert(src, ns, k, di, nst, nen, fl)
+                if si == AST_SYM_NONE {
+                    sema_push_diag(SEMA_DIAG_DUP_DECL, SEMA_SEV_ERROR, nst, di)
+                } else {
+                    sema_decl_sym[idx] = si
+                }
             }
         }
         di = di + 1u32

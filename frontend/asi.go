@@ -26,6 +26,7 @@ type asiBraceFrame struct {
 	kind           asiBraceKind
 	semiAfterClose bool
 	allowTail      bool // value block (e.g. `let x = if c { ... }`, match arm `=> { ... }`)
+	constArg       bool // const-generic `{dim_sum}` argument inside `<...>`
 }
 
 // InsertSemicolons performs Go-style deterministic automatic semicolon insertion
@@ -498,6 +499,25 @@ func InsertSemicolonsWithMap(src []byte) ([]byte, ASIMap) {
 			braces = append(braces, asiBraceFrame{kind: asiBraceNonStmt, semiAfterClose: semiAfter})
 			stmtStack = append(stmtStack, stmtTracker{})
 		case "{":
+			if idx > 0 && (toks[idx-1].text == "," || toks[idx-1].text == "<") {
+				// Check for const-generic `{dim_sum}` argument followed by `,` or `>`.
+				depth := 1
+				j := idx + 1
+				for j < len(toks) && depth > 0 {
+					if toks[j].text == "{" {
+						depth++
+					} else if toks[j].text == "}" {
+						depth--
+					}
+					j++
+				}
+				if depth == 0 && j < len(toks) && (toks[j].text == ">" || toks[j].text == ",") {
+					frame := asiBraceFrame{kind: asiBraceNonStmt, semiAfterClose: false, constArg: true}
+					braces = append(braces, frame)
+					stmtStack = append(stmtStack, stmtTracker{})
+					break
+				}
+			}
 			if inTopOrDeclGroup() && bracketDepth == 0 {
 				angleDepth = 0
 			}
@@ -537,6 +557,11 @@ func InsertSemicolonsWithMap(src []byte) ([]byte, ASIMap) {
 			braces = append(braces, frame)
 			stmtStack = append(stmtStack, stmtTracker{})
 		case "}":
+			if len(braces) > 0 && braces[len(braces)-1].constArg {
+				braces = braces[:len(braces)-1]
+				stmtStack = stmtStack[:len(stmtStack)-1]
+				continue
+			}
 			if idx > 0 && inTopOrDeclGroup() && bracketDepth == 0 && inStmtContext() && prevEndLine(idx-1) == t.line {
 				prev := toks[idx-1]
 				var prevPrev string
