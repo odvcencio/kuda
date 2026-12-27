@@ -1345,6 +1345,14 @@ func (c *checker) resolveTypeInner(tr *TypeRef) ir.Type {
 		}
 		return ir.TupleOf(fields...)
 	case "generic":
+		if tr.Name == "Vec" && len(tr.Args) == 2 {
+			return c.resolveVecTypeRef(tr)
+		}
+		if tr.Name == "Mask" {
+			if _, isGS := c.genericStructs[tr.Name]; !isGS || len(tr.Args) == 1 {
+				return c.resolveMaskTypeRef(tr)
+			}
+		}
 		if tr.Name == "Idx" && len(tr.Args) == 1 {
 			return ir.IdxOf(c.resolveType(tr.Args[0]))
 		}
@@ -2855,6 +2863,10 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 			ty = ir.TyI32
 		} else if baseTy.Kind == ir.TypeVec16u8 {
 			ty = ir.TyU8
+		} else if baseTy.IsVector() {
+			ty = *baseTy.Elem
+		} else if baseTy.IsMask() {
+			ty = ir.TyBool
 		} else if baseTy.Kind == ir.TypeInvalid || baseTy.Kind == ir.TypeAny {
 			ty = ir.TyAny
 		} else {
@@ -3686,6 +3698,22 @@ func (c *checker) checkBinaryOp(pos ir.Pos, op string, l, r ir.Type) ir.Type {
 		return ir.TyInvalid
 	}
 
+	if l.IsVector() || r.IsVector() {
+		if !l.Equal(r) {
+			c.errf(pos, "KD2411", "", "incompatible SIMD vector operands: %s vs %s", l.String(), r.String())
+			return ir.TyInvalid
+		}
+		if isCompareOp(op) {
+			return ir.MaskOf(l.ArrayLen)
+		}
+		switch op {
+		case "+", "-", "*", "/":
+			return l
+		default:
+			c.errf(pos, "KD2411", "", "unsupported operator %q on %s", op, l.String())
+			return ir.TyInvalid
+		}
+	}
 	if op == "&&" || op == "||" {
 		return ir.TyBool
 	}
@@ -4591,7 +4619,20 @@ func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx 
 	}
 
 	if sc.Scope == "simd" || sc.Scope == "std::simd" {
+		switch sc.Name {
+		case "store_masked", "eq", "ne", "lt", "le", "gt", "ge",
+			"select", "any", "all", "count",
+			"reduce_add", "reduce_mul", "reduce_min", "reduce_max",
+			"gather", "scatter", "shuffle",
+			"sat_add", "sat_sub", "sat_mul",
+			"from_vec4f", "to_vec4f", "from_vec4i", "to_vec4i", "from_vec16u8", "to_vec16u8":
+			return c.checkSimdCall(ex, sc, ctx, expected), 0, true
+		}
+		if (expected.IsVector() || expected.IsMask()) && isPortableSimdOp(sc.Name) {
+			return c.checkSimdCall(ex, sc, ctx, expected), 0, true
+		}
 		var argTys []ir.Type
+		hasPortableVec := false
 		for _, a := range ex.Args {
 			expArg := ir.TyInvalid
 			if sc.Name == "splat" || sc.Name == "make" {
@@ -4603,7 +4644,36 @@ func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx 
 					expArg = ir.TyF32
 				}
 			}
-			argTys = append(argTys, c.checkExpr(a, ctx, expArg))
+			at := c.checkExpr(a, ctx, expArg)
+			if at.IsVector() || at.IsMask() {
+				hasPortableVec = true
+			}
+			argTys = append(argTys, at)
+		}
+		if hasPortableVec && isPortableSimdOp(sc.Name) {
+			switch sc.Name {
+			case "add", "sub", "mul", "div":
+				if len(argTys) != 2 {
+					c.errf(ex.Pos, "KD2411", "", "simd.%s expects 2 arguments, got %d", sc.Name, len(argTys))
+					return argTys[0], 0, true
+				}
+				if argTys[0].IsVector() && !argTys[1].Equal(argTys[0]) {
+					c.errf(ex.Args[1].ExprPos(), "KD2411", "", "simd.%s operand types do not match: %s vs %s", sc.Name, argTys[0].String(), argTys[1].String())
+				}
+				return argTys[0], 0, true
+			case "store":
+				if len(argTys) != 3 {
+					c.errf(ex.Pos, "KD2411", "", "simd.store expects 3 arguments (dst, offset, value), got %d", len(argTys))
+				} else if argTys[2].IsVector() {
+					if argTys[0].Kind == ir.TypeSlice && !argTys[0].Mutable {
+						c.errf(ex.Args[0].ExprPos(), "KD2411", "", "simd.store requires mutable slice destination")
+					}
+					if (argTys[0].Kind == ir.TypeSlice || argTys[0].Kind == ir.TypeArray) && argTys[0].Elem != nil && !argTys[0].Elem.Equal(*argTys[2].Elem) {
+						c.errf(ex.Args[0].ExprPos(), "KD2411", "", "simd.store destination element %s does not match vector element %s", argTys[0].Elem.String(), argTys[2].Elem.String())
+					}
+				}
+				return ir.TyVoid, 0, true
+			}
 		}
 		switch sc.Name {
 		case "dot", "hsum":

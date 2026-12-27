@@ -24,6 +24,7 @@ func init() {
 	gob.Register(&ir.FieldSet{})
 	gob.Register(&ir.IndexSet{})
 	gob.Register(&ir.MemStore{})
+	gob.Register(&ir.SimdStore{})
 	gob.Register(&ir.MemCopy{})
 	gob.Register(&ir.MemZero{})
 	gob.Register(&ir.HostSetProp{})

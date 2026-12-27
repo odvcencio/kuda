@@ -109,6 +109,7 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 		globalsByID:  make(map[int]*ir.Global, len(workMod.Globals)),
 		funcCNames:   make(map[string]string, len(workMod.Funcs)),
 		sliceTypes:   make(map[string]ir.Type),
+		vecTypes:     make(map[string]ir.Type),
 		optTypes:     make(map[string]ir.Type),
 		resTypes:     make(map[string]ir.Type),
 		chanTypes:    make(map[string]ir.Type),
@@ -311,6 +312,9 @@ type emitter struct {
 
 	sliceTypes map[string]ir.Type
 	sliceOrder []string
+	vecTypes           map[string]ir.Type
+	vecOrder           []string
+	vecTypedefsEmitted bool
 	optTypes   map[string]ir.Type
 	optOrder   []string
 	resTypes   map[string]ir.Type
@@ -451,6 +455,8 @@ func (e *emitter) typeKey(t ir.Type) string {
 		return "vec16u8"
 	case ir.TypeMat4f:
 		return "mat4f"
+	case ir.TypeVec, ir.TypeMask:
+		return ir.VecCTypeName(t)
 	case ir.TypeFid:
 		return "fid"
 	case ir.TypeArena:
@@ -587,6 +593,8 @@ func (e *emitter) cType(t ir.Type) string {
 		return "kd_vec16u8"
 	case ir.TypeMat4f:
 		return "kd_mat4f"
+	case ir.TypeVec, ir.TypeMask:
+		return ir.VecCTypeName(t)
 	case ir.TypeFid:
 		return "kd_fid_t"
 	case ir.TypeArena:
@@ -674,6 +682,8 @@ func (e *emitter) registerType(t ir.Type) {
 		if t.Elem != nil {
 			e.registerType(*t.Elem)
 		}
+	case ir.TypeVec, ir.TypeMask:
+		e.registerVecType(t)
 	case ir.TypeChan:
 		if t.Elem != nil {
 			e.registerType(*t.Elem)
@@ -816,6 +826,7 @@ func (e *emitter) scanExprForTypes(ex ir.Expr) {
 		for _, a := range x.Args {
 			e.scanExprForTypes(a)
 		}
+		e.scanExprForTypes(x.Active)
 	case *ir.MathUnary:
 		e.scanExprForTypes(x.Arg)
 	case *ir.MathBinary:
@@ -865,6 +876,13 @@ func (e *emitter) scanStmtsForTypes(stmts []ir.Stmt) {
 		case *ir.MemStore:
 			e.scanExprForTypes(s.Addr)
 			e.scanExprForTypes(s.Val)
+		case *ir.SimdStore:
+			e.registerVecType(s.Value.Type())
+			e.registerVecType(s.Mask.Type())
+			e.scanExprForTypes(s.Base)
+			e.scanExprForTypes(s.Index)
+			e.scanExprForTypes(s.Value)
+			e.scanExprForTypes(s.Mask)
 		case *ir.MemCopy:
 			e.scanExprForTypes(s.Dst)
 			e.scanExprForTypes(s.Src)
@@ -1003,6 +1021,7 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 			for _, a := range x.Args {
 				scanExpr(a)
 			}
+			scanExpr(x.Active)
 		case *ir.MathUnary:
 			scanExpr(x.Arg)
 		case *ir.MathBinary:
@@ -1104,6 +1123,11 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 			case *ir.MemStore:
 				scanExpr(s.Addr)
 				scanExpr(s.Val)
+			case *ir.SimdStore:
+				scanExpr(s.Base)
+				scanExpr(s.Index)
+				scanExpr(s.Value)
+				scanExpr(s.Mask)
 			case *ir.MemCopy:
 				scanExpr(s.Dst)
 				scanExpr(s.Src)
@@ -1580,6 +1604,7 @@ func (e *emitter) emitPreTypeCompoundTypedefs(b *strings.Builder) {
 	if wrote {
 		b.WriteByte('\n')
 	}
+	e.emitVecTypedefs(b)
 }
 
 func (e *emitter) emitCompoundTypedefs(b *strings.Builder) {
@@ -1630,6 +1655,7 @@ func (e *emitter) emitCompoundTypedefs(b *strings.Builder) {
 	if wrote {
 		b.WriteByte('\n')
 	}
+	e.emitVecTypedefs(b)
 }
 
 func (e *emitter) emitCapTables(b *strings.Builder) {
@@ -2039,6 +2065,8 @@ func (e *emitter) zeroValue(t ir.Type) string {
 		return "(kd_vec4i){0, 0, 0, 0}"
 	case ir.TypeVec16u8:
 		return "(kd_vec16u8){0}"
+	case ir.TypeVec, ir.TypeMask:
+		return fmt.Sprintf("(%s){0}", e.cType(t))
 	default:
 		return "0"
 	}
@@ -2316,6 +2344,9 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		}
 		fmt.Fprintf(b, "%s(%s)[(size_t)(%s)] = %s;\n", ind, baseStr, idxStr, valStr)
 		return nil
+
+	case *ir.SimdStore:
+		return e.emitSimdStore(b, s, depth)
 
 	case *ir.MemStore:
 		addrStr, err := e.emitExpr(s.Addr)
@@ -3012,6 +3043,24 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 			return fmt.Sprintf("(*({ %s %s = (%s); size_t %s = (size_t)(%s); if (%s >= %s.len) kd_trap(2); &%s.ptr[%s]; }))",
 				e.cType(baseTy), sbVar, base, siVar, idx, siVar, sbVar, sbVar, siVar), nil
 		}
+		if baseTy.IsVector() {
+			if !x.CheckElided && !isStaticConstInBounds(baseTy, x.Index) {
+				e.tmpSeq++
+				aiVar := fmt.Sprintf("_kd_ai_%d", e.tmpSeq)
+				return fmt.Sprintf("(*({ size_t %s = (size_t)(%s); if (%s >= %du) kd_trap(2); &(%s).v[%s]; }))",
+					aiVar, idx, aiVar, baseTy.ArrayLen, base, aiVar), nil
+			}
+			return fmt.Sprintf("((%s).v[(size_t)(%s)])", base, idx), nil
+		}
+		if baseTy.IsMask() {
+			if !x.CheckElided && !isStaticConstInBounds(baseTy, x.Index) {
+				e.tmpSeq++
+				aiVar := fmt.Sprintf("_kd_ai_%d", e.tmpSeq)
+				return fmt.Sprintf("(({ size_t %s = (size_t)(%s); if (%s >= %du) kd_trap(2); (%s).v[%s] != 0; }))",
+					aiVar, idx, aiVar, baseTy.ArrayLen, base, aiVar), nil
+			}
+			return fmt.Sprintf("((%s).v[(size_t)(%s)] != 0)", base, idx), nil
+		}
 		if baseTy.Kind == ir.TypeArray && !x.CheckElided && !isStaticConstInBounds(baseTy, x.Index) {
 			e.tmpSeq++
 			aiVar := fmt.Sprintf("_kd_ai_%d", e.tmpSeq)
@@ -3647,6 +3696,9 @@ func (e *emitter) emitSimdMutPtrExpr(ex ir.Expr, arg string) string {
 }
 
 func (e *emitter) emitSimdOp(x *ir.SimdOp) (string, error) {
+	if e.isPortableSimdExpr(x) {
+		return e.emitPortableSimdOp(x)
+	}
 	args := make([]string, len(x.Args))
 	for i, a := range x.Args {
 		s, err := e.emitExpr(a)

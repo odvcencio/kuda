@@ -598,6 +598,8 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 			return err
 		}
 		c.emitGlobalSet(gidx)
+	case *ir.SimdStore:
+		return c.emitSimdStore(s)
 	case *ir.MemStore:
 		return c.emitTypedStore(s.Kind, s.Addr, s.Offset, s.Val)
 	case *ir.FieldSet:
@@ -1395,8 +1397,8 @@ func (c *fnCompiler) emitTypedLoad(kind ir.TypeKind, addr ir.Expr, offset uint32
 		c.emitSIMD(simdV128Load)
 		writeULEB(&c.code, 0)
 		writeULEB(&c.code, uint64(offset))
-	case ir.TypeStruct, ir.TypeArray, ir.TypeMat4f, ir.TypeTuple:
-		// Nested struct/array/tuple field evaluates to its linear-memory address (base + offset).
+	case ir.TypeStruct, ir.TypeArray, ir.TypeMat4f, ir.TypeTuple, ir.TypeVec, ir.TypeMask:
+		// Nested struct/array/tuple/vector field evaluates to its linear-memory address (base + offset).
 		if offset > 0 {
 			c.emitI32Const(int32(offset))
 			c.code.WriteByte(0x6A)
@@ -1422,8 +1424,8 @@ func (c *fnCompiler) emitTypedStore(kind ir.TypeKind, addr ir.Expr, offset uint3
 		}
 	}
 
-	// Struct / Array / Mat4f / Tuple copy by value in linear memory
-	if eff == ir.TypeStruct || eff == ir.TypeArray || eff == ir.TypeMat4f || eff == ir.TypeTuple {
+	// Struct / Array / Mat4f / Tuple / Vec / Mask copy by value in linear memory
+	if eff == ir.TypeStruct || eff == ir.TypeArray || eff == ir.TypeMat4f || eff == ir.TypeTuple || eff == ir.TypeVec || eff == ir.TypeMask {
 		sz, _, ok := ir.TypeSizeAlign(val.Type(), 4, c.mctx.structs, c.mctx.enums)
 		if !ok {
 			return fmt.Errorf("cannot determine byte size for aggregate store of %s", val.Type())
@@ -2589,6 +2591,9 @@ func vec4Lane(name string) (byte, bool) {
 
 func (c *fnCompiler) emitIndexGet(v *ir.IndexGet) error {
 	bt := v.Base.Type()
+	if bt.IsVector() || bt.IsMask() {
+		return c.emitPortableIndexGet(v)
+	}
 	var elemTy ir.Type
 	switch bt.Kind {
 	case ir.TypeSlice, ir.TypeArray, ir.TypePtr:
@@ -2949,6 +2954,9 @@ func (c *fnCompiler) emitSliceSub(v *ir.SliceSub) error {
 }
 
 func (c *fnCompiler) emitSimdOp(v *ir.SimdOp) error {
+	if isPortableWasmSimdOp(v) {
+		return c.emitPortableSimdOp(v)
+	}
 	isInt := v.Ty.Kind == ir.TypeVec4i || (len(v.Args) > 0 && v.Args[0].Type().Kind == ir.TypeVec4i)
 	switch v.Op {
 	case "splat":
@@ -4060,7 +4068,7 @@ func (c *fnCompiler) emitMemEq(m *ir.MemEq) error {
 
 func returnsArenaAggregate(t ir.Type, enums map[string]*ir.EnumDef) bool {
 	switch t.Kind {
-	case ir.TypeStruct, ir.TypeArray, ir.TypeMat4f, ir.TypeTuple, ir.TypePtr, ir.TypeRef:
+	case ir.TypeStruct, ir.TypeArray, ir.TypeMat4f, ir.TypeTuple, ir.TypeVec, ir.TypeMask, ir.TypePtr, ir.TypeRef:
 		return true
 	case ir.TypeEnum:
 		if enums != nil {
@@ -4184,6 +4192,11 @@ func usesImplicitStackAlloc(stmts []ir.Stmt, enums map[string]*ir.EnumDef) bool 
 				walkE(s.Base)
 				walkE(s.Index)
 				walkE(s.Val)
+			case *ir.SimdStore:
+				walkE(s.Base)
+				walkE(s.Index)
+				walkE(s.Value)
+				walkE(s.Mask)
 			case *ir.MemStore:
 				walkE(s.Addr)
 				walkE(s.Val)
@@ -4256,7 +4269,7 @@ func isSpillableScalarLocal(t ir.Type, enums map[string]*ir.EnumDef) bool {
 }
 
 func valueInMemory(t ir.Type, enums map[string]*ir.EnumDef) bool {
-	return t.Kind == ir.TypeStruct || t.Kind == ir.TypeArray || t.Kind == ir.TypeMat4f || t.Kind == ir.TypeTuple ||
+	return t.Kind == ir.TypeStruct || t.Kind == ir.TypeArray || t.Kind == ir.TypeMat4f || t.Kind == ir.TypeTuple || t.Kind == ir.TypeVec || t.Kind == ir.TypeMask ||
 		t.Kind == ir.TypeEnum && enums[t.Name] != nil && enums[t.Name].HasPayload
 }
 
@@ -4431,6 +4444,11 @@ func collectFrameSlots(fn *ir.Func, enums map[string]*ir.EnumDef, globals map[in
 				walkE(s.Base)
 				walkE(s.Index)
 				walkE(s.Val)
+			case *ir.SimdStore:
+				walkE(s.Base)
+				walkE(s.Index)
+				walkE(s.Value)
+				walkE(s.Mask)
 			case *ir.MemStore:
 				walkE(s.Addr)
 				walkE(s.Val)

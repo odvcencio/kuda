@@ -582,6 +582,8 @@ func (c *emitCtx) emitStmtsInner(sb *strings.Builder, fn *ir.Func, locals map[in
 			} else {
 				fmt.Fprintf(sb, "%s%s[%s] = %s;\n", indent, c.emitExpr(fn, locals, s.Base), c.emitExpr(fn, locals, s.Index), c.emitValue(fn, locals, val))
 			}
+		case *ir.SimdStore:
+			fmt.Fprintf(sb, "%s%s\n", indent, c.emitSimdStoreStmt(fn, locals, s))
 		case *ir.MemStore:
 			if s.Offset == 0 && scalarRef(s.Addr.Type()) {
 				val := arrayStoreValue(s.Addr.Type().Elem, s.Val)
@@ -960,6 +962,9 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		if kind == ir.TypeStr {
 			base = c.views.byteExpr(base)
 		}
+		if kind == ir.TypeMask {
+			return fmt.Sprintf("(%s[%s]!==0)", base, index)
+		}
 		if kind == ir.TypeSlice || kind == ir.TypeStr || kind == ir.TypeArray && !v.CheckElided {
 			c.views.slices = true
 			return fmt.Sprintf("$read(%s,%s)", base, index)
@@ -1234,6 +1239,9 @@ func (c *emitCtx) enumPayloadIndex(x *ir.FieldGet) (ir.Expr, int) {
 }
 
 func (c *emitCtx) emitSimdOp(fn *ir.Func, locals map[int]string, v *ir.SimdOp) string {
+	if isPortableJSSimdOp(v) {
+		return c.emitPortableSimdOp(fn, locals, v)
+	}
 	args := make([]string, len(v.Args))
 	for i, a := range v.Args {
 		args[i] = c.emitExpr(fn, locals, a)
@@ -1566,6 +1574,11 @@ func usesLinearMem(mod *ir.Module) bool {
 				return
 			}
 			switch s := st.(type) {
+			case *ir.SimdStore:
+				walkE(s.Base)
+				walkE(s.Index)
+				walkE(s.Value)
+				walkE(s.Mask)
 			case *ir.MemStore:
 				if s.Offset != 0 || !scalarRef(s.Addr.Type()) {
 					found = true

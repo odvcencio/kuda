@@ -857,6 +857,7 @@ func (sc *fsScanner) scanExpr(ex ir.Expr, pos ir.Pos) {
 		for _, a := range x.Args {
 			sc.scanExpr(a, pos)
 		}
+		sc.scanExpr(x.Active, pos)
 	case *ir.MathUnary:
 		sc.scanExpr(x.Arg, pos)
 	case *ir.MathBinary:

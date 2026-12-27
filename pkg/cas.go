@@ -432,6 +432,7 @@ func collectFuncDeps(fn *ir.Func) (callees, structs, enums []string) {
 			for _, a := range x.Args {
 				scanExpr(a)
 			}
+			scanExpr(x.Active)
 		case *ir.MathUnary:
 			scanExpr(x.Arg)
 		case *ir.MathBinary:
@@ -480,6 +481,11 @@ func collectFuncDeps(fn *ir.Func) (callees, structs, enums []string) {
 			case *ir.MemStore:
 				scanExpr(s.Addr)
 				scanExpr(s.Val)
+			case *ir.SimdStore:
+				scanExpr(s.Base)
+				scanExpr(s.Index)
+				scanExpr(s.Value)
+				scanExpr(s.Mask)
 			case *ir.MemCopy:
 				scanExpr(s.Dst)
 				scanExpr(s.Src)
@@ -667,6 +673,16 @@ func casHashStmts(b *strings.Builder, stmts []ir.Stmt) {
 			b.WriteByte(',')
 			casHashExpr(b, s.Val)
 			b.WriteString(");")
+		case *ir.SimdStore:
+			fmt.Fprintf(b, "SST(")
+			casHashExpr(b, s.Base)
+			b.WriteByte(',')
+			casHashExpr(b, s.Index)
+			b.WriteByte(',')
+			casHashExpr(b, s.Value)
+			b.WriteByte(',')
+			casHashExpr(b, s.Mask)
+			fmt.Fprintf(b, ",%v);", s.Indices)
 		case *ir.MemCopy:
 			b.WriteString("MCP(")
 			casHashExpr(b, s.Dst)
@@ -922,10 +938,13 @@ func casHashExpr(b *strings.Builder, e ir.Expr) {
 		casHashExpr(b, x.End)
 		b.WriteString("])")
 	case *ir.SimdOp:
-		fmt.Fprintf(b, "SIMD(%s,", x.Op)
+		fmt.Fprintf(b, "SIMD(%s,%v,%v,", x.Op, x.Ordered, x.Indices)
 		for _, a := range x.Args {
 			casHashExpr(b, a)
 			b.WriteByte(',')
+		}
+		if x.Active != nil {
+			casHashExpr(b, x.Active)
 		}
 		b.WriteByte(')')
 	case *ir.MathUnary:

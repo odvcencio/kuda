@@ -62,7 +62,14 @@ func (fc *fnLowerCtx) evaluation(e ir.Expr) evaluation {
 			return fc.evaluations(x.Args)
 		}
 	case *ir.SimdOp:
-		return fc.evaluations(x.Args)
+		if x.Op == "store" || x.Op == "store_masked" || x.Op == "scatter" {
+			return changes
+		}
+		eff := fc.evaluations(x.Args) | fc.evaluation(x.Active)
+		if x.Op == "load" || x.Op == "gather" {
+			eff |= observes
+		}
+		return eff
 	case *ir.StructLit:
 		var effects evaluation
 		for _, f := range x.Fields {

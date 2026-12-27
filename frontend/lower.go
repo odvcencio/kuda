@@ -886,6 +886,30 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 		return []ir.Stmt{&ir.Continue{Pos: s.Pos}}
 
 	case *ExprStmt:
+		if call, ok := s.Expr.(*CallExpr); ok {
+			if sc, ok := call.Callee.(*ScopedIdentExpr); ok && isPortableSimdScope(sc) && len(call.Args) == 4 {
+				if sc.Name == "scatter" {
+					args := l.operands(fc, call.Pos, nil, call.Args, nil)
+					return []ir.Stmt{&ir.SimdStore{
+						Pos:   s.Pos,
+						Base:  args[0],
+						Index: args[1],
+						Value: args[2],
+						Mask:  args[3],
+					}}
+				}
+				if sc.Name == "store_masked" {
+					args := l.operands(fc, call.Pos, nil, call.Args, nil)
+					return []ir.Stmt{&ir.SimdStore{
+						Pos:   s.Pos,
+						Base:  args[0],
+						Index: args[1],
+						Value: args[2],
+						Mask:  args[3],
+					}}
+				}
+			}
+		}
 		return []ir.Stmt{&ir.Eval{Pos: s.Pos, Expr: l.lowerExpr(fc, s.Expr)}}
 	}
 	return nil
@@ -1313,6 +1337,30 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 				res = &ir.Unary{Op: "!", Operand: res, Ty: ir.TyBool}
 			}
 			return res
+		}
+		if left.Type().IsVector() && right.Type().IsVector() {
+			switch ex.Op {
+			case "+":
+				return &ir.SimdOp{Op: "add", Args: []ir.Expr{left, right}, Ty: ty}
+			case "-":
+				return &ir.SimdOp{Op: "sub", Args: []ir.Expr{left, right}, Ty: ty}
+			case "*":
+				return &ir.SimdOp{Op: "mul", Args: []ir.Expr{left, right}, Ty: ty}
+			case "/":
+				return &ir.SimdOp{Op: "div", Args: []ir.Expr{left, right}, Ty: ty}
+			case "==":
+				return &ir.SimdOp{Op: "eq", Args: []ir.Expr{left, right}, Ty: ty}
+			case "!=":
+				return &ir.SimdOp{Op: "ne", Args: []ir.Expr{left, right}, Ty: ty}
+			case "<":
+				return &ir.SimdOp{Op: "lt", Args: []ir.Expr{left, right}, Ty: ty}
+			case "<=":
+				return &ir.SimdOp{Op: "le", Args: []ir.Expr{left, right}, Ty: ty}
+			case ">":
+				return &ir.SimdOp{Op: "gt", Args: []ir.Expr{left, right}, Ty: ty}
+			case ">=":
+				return &ir.SimdOp{Op: "ge", Args: []ir.Expr{left, right}, Ty: ty}
+			}
 		}
 		if (left.Type().Kind == ir.TypeVec4f && right.Type().Kind == ir.TypeVec4f) ||
 			(left.Type().Kind == ir.TypeVec4i && right.Type().Kind == ir.TypeVec4i) {
@@ -1801,7 +1849,21 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 			}
 		}
 		if sc.Scope == "simd" || sc.Scope == "std::simd" {
-			return &ir.SimdOp{Op: sc.Name, Args: args, Ty: ty}
+			sop := &ir.SimdOp{Op: sc.Name, Args: args, Ty: ty}
+			switch sc.Name {
+			case "shuffle":
+				if len(ex.Args) == 3 {
+					sop.Indices = extractShuffleIndices(ex.Args[2])
+					sop.Args = args[:2]
+				}
+			case "reduce_add", "reduce_mul", "reduce_min", "reduce_max":
+				sop.Ordered = true
+			case "gather":
+				if len(args) == 4 {
+					sop.Active = args[2]
+				}
+			}
+			return sop
 		}
 		if _, ok := socketBuiltins[sc.FullName()]; ok {
 			return &ir.Call{FuncName: sc.FullName(), Args: args, Ty: ty}
@@ -2349,10 +2411,13 @@ func hashExpr(b *strings.Builder, e ir.Expr) {
 		hashExpr(b, x.End)
 		b.WriteByte(')')
 	case *ir.SimdOp:
-		fmt.Fprintf(b, "SIMD(%s(", x.Op)
+		fmt.Fprintf(b, "SIMD(%s,%v,%v(", x.Op, x.Ordered, x.Indices)
 		for _, a := range x.Args {
 			hashExpr(b, a)
 			b.WriteByte(',')
+		}
+		if x.Active != nil {
+			hashExpr(b, x.Active)
 		}
 		b.WriteString("))")
 	case *ir.MathUnary:

@@ -401,6 +401,8 @@ func goTypeString(t ir.Type, ctx *emitContext) string {
 		return "[16]byte"
 	case ir.TypeMat4f:
 		return "[16]float32"
+	case ir.TypeVec, ir.TypeMask:
+		return goPkgVecType(t)
 	case ir.TypeSlice:
 		if t.Elem == nil {
 			return "[]byte"
@@ -823,6 +825,9 @@ func renderGoBlock(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope, loop bo
 			}
 			fmt.Fprintf(b, "\t%s[%s] = %s\n", renderGoExpr(s.Base, sc), renderGoExpr(s.Index, sc), coerceGoExpr(s.Val, elemTy, sc))
 
+		case *ir.SimdStore:
+			b.WriteString("\t" + renderGoSimdStore(s, sc) + "\n")
+
 		case *ir.MemStore:
 			b.WriteString("\t" + renderGoMemStore(s.Kind, s.Addr, s.Offset, s.Val, sc) + "\n")
 
@@ -1057,6 +1062,10 @@ func renderGoBlock(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope, loop bo
 			}
 			b.WriteString("\t}\n")
 		case *ir.Eval:
+			if sop, ok := s.Expr.(*ir.SimdOp); ok && sop.Op == "store" && isPortableGoPkgSimd(sop) {
+				b.WriteString("\t" + renderGoPortableSimdOp(sop, sc) + "\n")
+				continue
+			}
 			if call, ok := s.Expr.(*ir.Call); ok {
 				n := normalizeGoIntrinsic(call.FuncName)
 				switch n {
@@ -1586,6 +1595,9 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 		return acc
 
 	case *ir.IndexGet:
+		if ex.Base.Type().IsMask() {
+			return fmt.Sprintf("((%s)[%s] != 0)", renderGoExpr(ex.Base, sc), renderGoExpr(ex.Index, sc))
+		}
 		return fmt.Sprintf("(%s)[%s]", renderGoExpr(ex.Base, sc), renderGoExpr(ex.Index, sc))
 
 	case *ir.TupleLit:
