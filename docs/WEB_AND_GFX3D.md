@@ -633,6 +633,50 @@ an epoch reset. Later frames send only the span from the first changed
 joint to the last in each palette. Repeating a pose sends no joint data.
 `UpdateVertices` still edits the underlying bind mesh.
 
+#### Tint a curved surface by viewing angle
+
+Use a Fresnel layer on a transparent shield, canopy or lens. Start with a
+white base color at full opacity to use the face and rim tints directly.
+For a rigid attachment, give every vertex weight 1 on joint 0 and update
+its single joint matrix with `SetSkinPalette`.
+
+```go
+glass := scene3d.BrowserFresnelV2{
+    Face: gfx3d.Vec4f{X: .12, Y: .24, Z: .38, W: .16},
+    Rim:  gfx3d.Vec4f{X: .5, Y: .8, Z: 1, W: .68},
+    Power: 2.2,
+    Glint: gfx3d.Vec4f{X: .3, Y: .4, Z: .5, W: .08},
+    LightDirection: gfx3d.Vec3f{X: .45, Y: .8, Z: .38},
+    GlintPower: 96,
+}
+plan, err := scene3d.BuildBrowserPlanV2WithOptions(s, caps, scene3d.BrowserPlanOptionsV2{
+    Fresnel: map[scene3d.ObjectID]scene3d.BrowserFresnelV2{shield: glass},
+})
+if err != nil {
+    return err
+}
+// Update the existing material layer before a later frame.
+glass.Face.W = .24
+if err := plan.SetFresnel(shield, glass); err != nil {
+    return err
+}
+```
+
+The shader uses unit world-space normal and eye vectors after skinning,
+instancing and object transforms. It mixes straight linear RGBA from
+`Face` to `Rim` by `pow(1 - abs(dot(N, V)), Power)` on either side.
+Choose RGBA factors in [0, 1] and a positive power. The optional glint
+adds linear RGB and an opacity boost at the specular highlight. For a
+glint, specify a positive exponent and a nonzero world-space direction
+toward the light. The layer opacity is capped at one and multiplied by
+material, texture and instance alpha once each.
+
+Fresnel objects automatically join the existing depth-tested overlay
+group after opaque draws. They never write depth. Overlays share one
+depth bias and keep scene order. Add overlapping surfaces back to front.
+`SetMaterial` leaves the layer in place. Changing just one layer uploads
+80 bytes. Plans without layers keep their original shader and block sizes.
+
 #### Draw a screen-width trail
 
 `Camera.WriteRibbon` takes world-space points in head-first order. Reserve

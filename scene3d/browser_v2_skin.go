@@ -173,14 +173,15 @@ func (s *skinStateV2) createResources(e *gfx3d.GPUCommandEncoderV2) {
 	}
 }
 
-func createFrameGroupV2(e *gfx3d.GPUCommandEncoderV2, group, pipeline uint32, s *skinStateV2) {
+func (p *BrowserPlanV2) createFrameGroup(e *gfx3d.GPUCommandEncoderV2, group, pipeline uint32) {
+	s := p.skins
 	if s == nil {
-		entry := e.BulkWords(0, gfx3d.GpuBindingUniform, uniformsV2, 0, 128, 1)
+		entry := e.BulkWords(0, gfx3d.GpuBindingUniform, uniformsV2, 0, p.frameSize, 1)
 		e.Record(gfx3d.GpuResBindGroup, group, pipeline, 0, 1, entry)
 		return
 	}
 	entries := e.BulkWords(
-		0, gfx3d.GpuBindingUniform, uniformsV2, 0, gfx3d.SkinnedFrameSize, 1,
+		0, gfx3d.GpuBindingUniform, uniformsV2, 0, p.frameSize, 1,
 		1, gfx3d.GpuBindingReadStorage, s.first, 0, uint32(len(s.influences)), 0,
 		2, gfx3d.GpuBindingReadStorage, s.first+1, 0, uint32(len(s.palette)), 0)
 	e.Record(gfx3d.GpuResBindGroup, group, pipeline, 0, 3, entries)

@@ -205,7 +205,7 @@ func (p *BrowserPlanV2) createTextureGroups(e *gfx3d.GPUCommandEncoderV2) {
 		}
 		e.Record(gfx3d.GpuResTextureView, h+1, h, gfx3d.GpuView2D, format, 0, count, 0, 1)
 		entries := e.BulkWords(
-			0, gfx3d.GpuBindingUniform, materialsV2, 0, 64, 1,
+			0, gfx3d.GpuBindingUniform, materialsV2, 0, p.materialSize, 1,
 			1, gfx3d.GpuBindingView, h+1, 0, 0, 0,
 			2, gfx3d.GpuBindingSampler, baseColorSamplerV2, 0, 0, 0)
 		e.Record(gfx3d.GpuResBindGroup, h+2, pipelineV2, 1, 3, entries)

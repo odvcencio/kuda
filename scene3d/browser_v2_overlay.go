@@ -26,7 +26,7 @@ type depthOverlayV2 struct {
 func (o *depthOverlayV2) nextSlot() uint32 { return o.pipeline + 2 + uint32(len(o.views)) }
 
 func (p *BrowserPlanV2) snapshotOverlay(config BrowserDepthOverlayV2, manifest *gfx3d.ManifestOptions) error {
-	if len(config.Objects) == 0 {
+	if len(config.Objects) == 0 && len(p.fresnel) == 0 {
 		if config.Bias != (gfx3d.WebGPUDepthBias{}) {
 			return fmt.Errorf("scene3d: depth bias requires overlay objects")
 		}
@@ -39,7 +39,16 @@ func (p *BrowserPlanV2) snapshotOverlay(config BrowserDepthOverlayV2, manifest *
 		}
 		selected[id] = true
 	}
-	o := &depthOverlayV2{pipeline: p.nextSlot(), first: len(selected) - len(config.Objects), order: make([]int, len(selected))}
+	// A translucent Fresnel object uses the same depth-tested, non-writing
+	// pipeline. Explicitly naming it in Objects does not add a second draw.
+	count := len(config.Objects)
+	for id := range p.fresnel {
+		if !selected[id] {
+			count++
+			selected[id] = true
+		}
+	}
+	o := &depthOverlayV2{pipeline: p.nextSlot(), first: len(selected) - count, order: make([]int, len(selected))}
 	// Count hidden objects and empty streams too. Each overlay needs a
 	// group for its pipeline, but can reuse the original view and sampler.
 	groups := make(map[uint32]uint32)
@@ -77,11 +86,12 @@ func (p *BrowserPlanV2) snapshotOverlay(config BrowserDepthOverlayV2, manifest *
 	return nil
 }
 
-func (o *depthOverlayV2) createResources(e *gfx3d.GPUCommandEncoderV2, skins *skinStateV2) {
+func (p *BrowserPlanV2) createOverlayResources(e *gfx3d.GPUCommandEncoderV2) {
+	o := p.overlay
 	e.Record(gfx3d.GpuResPipeline, o.pipeline, 0, shaderV2, 2)
-	createFrameGroupV2(e, o.pipeline+1, o.pipeline, skins)
+	p.createFrameGroup(e, o.pipeline+1, o.pipeline)
 	for i, view := range o.views {
-		entries := []uint32{0, gfx3d.GpuBindingUniform, materialsV2, 0, 64, 1}
+		entries := []uint32{0, gfx3d.GpuBindingUniform, materialsV2, 0, p.materialSize, 1}
 		if view != 0 {
 			entries = append(entries,
 				1, gfx3d.GpuBindingView, view, 0, 0, 0,
