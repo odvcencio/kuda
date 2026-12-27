@@ -56,7 +56,7 @@ func EmitWithOptions(mod *ir.Module, target string, opt Options) (string, error)
 			return "", fmt.Errorf("ptx: invalid or duplicate entry name %q", name)
 		}
 		seen[name] = true
-		k := &kernel{fn: fn, rowVariants: opt.Rows, slices: map[int]buffer{}, values: map[int]string{}}
+		k := &kernel{mod: mod, fn: fn, rowVariants: opt.Rows, slices: map[int]buffer{}, values: map[int]string{}}
 		if err := k.emit(mod, &out); err != nil {
 			return "", fmt.Errorf("ptx: %s: %w", name, err)
 		}
@@ -130,6 +130,7 @@ type groupedKernel interface {
 }
 
 type kernel struct {
+	mod            *ir.Module
 	rowVariants    bool
 	grouped        groupedKernel
 	fn             *ir.Func

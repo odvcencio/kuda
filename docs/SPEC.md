@@ -398,6 +398,33 @@ reserves the `_grouped` name for each kernel in the module.
 4. Keep writable buffers disjoint across jobs and arguments. Jobs can
    share read-only inputs. Keep all device storage live through completion.
 
+#### Sharing scalar math between kernels
+
+Define a helper in the same module when several kernels use one formula.
+For example, place this function after `pkg ops` and call
+`attenuate(x[i], scale)` in the `axpy` loop above.
+
+```kuda
+func attenuate(v: f32, scale: f32) -> f32 {
+    var weight: f32 = scale
+    if v < 0.0f32 {
+        weight = 0.0f32
+    }
+    return v * weight
+}
+```
+
+PTX inlines these calls in elementwise maps and in both passes and the
+scalar calculation of a block reduction followed by a map. Evaluate slice
+reads in the caller and pass their values. Each call gets its own local
+variables. The helper adds no kernel arguments or device entry point.
+
+Use a pure function without `@export`, tasks, contracts or capabilities.
+All parameters, locals and the result must be `f32`. Use assignments to
+local variables, comparisons, conditionals, the supported scalar operations
+and one final `return`. The helper cannot call another user function or
+access a slice. Warp row reductions still require the expression in the loop.
+
 #### CUDA row reductions and grouped launches
 
 Build this matrix-vector product with
