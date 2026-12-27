@@ -667,7 +667,7 @@ func checkUnbudgetedDiskWrite(filename string, fn *frontend.FnDecl) []Finding {
 		switch calleeName {
 		case "disk.set_write_budget", "disk::set_write_budget":
 			hasSetBudget = true
-		case "fs.write_file", "fs::write_file", "fs.pwrite", "fs::pwrite", "fs.append", "fs::append":
+		case "fs.write_file", "fs.create_executable", "fs::write_file", "fs::create_executable", "fs.pwrite", "fs::pwrite", "fs.append", "fs::append":
 			if writePos == nil {
 				writePos = call
 			}

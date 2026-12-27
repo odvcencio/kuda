@@ -334,7 +334,7 @@ func (d *DeclHIR) RecomputeSigDigest() {
 		}
 		_, _ = io.WriteString(h, "->"+ret+"\x00")
 		uses := d.DeclaredUses
-		if !d.Pub && !d.HasExplicitUses && len(d.EffUses) > 0 {
+		if d.infersUses() && len(d.EffUses) > 0 {
 			uses = d.EffUses
 		}
 		for _, u := range uses {
@@ -944,7 +944,7 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 	}
 
 	d.DirectUses = normalizeUses(directUses)
-	if d.Pub || d.HasExplicitUses {
+	if d.capabilityBoundary() {
 		d.EffUses = normalizeUses(d.DeclaredUses)
 	} else {
 		d.EffUses = mergeUses(d.DeclaredUses, d.DirectUses)
@@ -1294,7 +1294,7 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 				switch e.Name {
 				case "read_file", "mmap_ro", "open_ro", "pread", "fsize", "close":
 					*uses = append(*uses, ir.UsesRow{Path: "/fs", Mode: ir.CapRO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
-				case "write_file":
+				case "write_file", "create_executable":
 					*uses = append(*uses, ir.UsesRow{Path: "/fs", Mode: ir.CapWO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
 				case "exists":
 					*uses = append(*uses, ir.UsesRow{Path: "/fs", Mode: ir.CapStat, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
@@ -1789,28 +1789,6 @@ func isNumericType(t string) bool {
 		return ty.IsNumeric() && !ty.IsUnit()
 	}
 	return false
-}
-
-func normalizeUses(rows []ir.UsesRow) []ir.UsesRow {
-	if len(rows) == 0 {
-		return nil
-	}
-	byPath := make(map[string]ir.UsesRow, len(rows))
-	for _, r := range rows {
-		if prev, ok := byPath[r.Path]; ok {
-			if r.Mode.Subsumes(prev.Mode) {
-				byPath[r.Path] = r
-			}
-		} else {
-			byPath[r.Path] = r
-		}
-	}
-	out := make([]ir.UsesRow, 0, len(byPath))
-	for _, r := range byPath {
-		out = append(out, r)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	return out
 }
 
 func mergeUses(a, b []ir.UsesRow) []ir.UsesRow {

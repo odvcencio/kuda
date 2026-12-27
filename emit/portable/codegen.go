@@ -399,7 +399,7 @@ func (cg *codegen) noteCallFeature(name string) {
 	case "os::argc", "os::argv", "os::exit":
 		cg.feat.osIO = true
 		cg.feat.os = true
-	case "fs::exists", "fs::read_file", "fs::write_file", "fs::mmap_ro", "fs::munmap":
+	case "fs::exists", "fs::read_file", "fs::write_file", "fs::create_executable", "fs::mmap_ro", "fs::munmap":
 		cg.feat.osIO = true
 		cg.feat.fsOps = true
 		cg.feat.os = true
@@ -999,8 +999,12 @@ func kdOSArgv(i uint64) string {
 }
 `)
 		if cg.feat.fsOps {
-			b.WriteString(`func kdWriteHost(path string, data []uint8) (uint64, int32) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+			b.WriteString(`func kdWriteHost(path string, data []uint8, executable bool) (uint64, int32) {
+	flags, mode := os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(0o644)
+	if executable {
+		flags, mode = os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700
+	}
+	f, err := os.OpenFile(path, flags, mode)
 	n := 0
 	if err == nil {
 		n, err = f.Write(data)
@@ -1048,13 +1052,15 @@ func kdFSReadBytes(a *kdArena, path string) ([]uint8, int32) {
 	return data, 0
 }
 
-func kdFSWriteBytes(path string, data []uint8) (uint64, int32) {
+func kdFSWriteBytes(path string, data []uint8, executable bool) (uint64, int32) {
 	resolved := kdP9Resolve(path)
 ` + cg.emitDiskReserveSnippet() + `	if strings.HasPrefix(resolved, "memfs:/") {
-		kdMemFSWrite(resolved, data)
+		if !kdMemFSWrite(resolved, data, executable) {
+` + cg.emitDiskReleaseAllSnippet() + `			return 0, 17
+		}
 		return uint64(len(data)), 0
 	}
-	return kdWriteHost(resolved, data)
+	return kdWriteHost(resolved, data, executable)
 }
 
 func kdFSMmapRO(path string) ([]uint8, int32) {
@@ -1091,8 +1097,8 @@ func kdFSReadBytes(a *kdArena, path string) ([]uint8, int32) {
 	return data, 0
 }
 
-func kdFSWriteBytes(path string, data []uint8) (uint64, int32) {
-` + cg.emitDiskReserveSnippet() + `	return kdWriteHost(path, data)
+func kdFSWriteBytes(path string, data []uint8, executable bool) (uint64, int32) {
+` + cg.emitDiskReserveSnippet() + `	return kdWriteHost(path, data, executable)
 }
 
 func kdFSMmapRO(path string) ([]uint8, int32) {
@@ -1248,12 +1254,16 @@ func kdMemFSRead(path string) ([]uint8, bool) {
 	return cp, true
 }
 
-func kdMemFSWrite(path string, data []uint8) {
+func kdMemFSWrite(path string, data []uint8, exclusive bool) bool {
 	kdP9Mu.Lock()
 	defer kdP9Mu.Unlock()
+	if _, exists := kdP9Files[path]; exists && exclusive {
+		return false
+	}
 	cp := make([]uint8, len(data))
 	copy(cp, data)
 	kdP9Files[path] = cp
+	return true
 }
 
 func kdMemFSReset() {
@@ -2852,12 +2862,12 @@ func (fe *fnEmit) emitCall(x *ir.Call, depth int) (string, error) {
 		fe.indent(depth)
 		fmt.Fprintf(fe.b, "%s, %s := kdFSReadBytes(%s, %s)\n", td, te, args[0], args[1])
 		return fmt.Sprintf("%s{Val: %s, Err: %s}", rt, td, te), nil
-	case "fs::write_file":
+	case "fs::write_file", "fs::create_executable":
 		data := fe.coerce(ir.TySliceU8, x.Args[1].Type(), args[1], depth)
 		rt := fe.cg.goType(x.Ty)
 		tn, te := fe.cg.nextTmp(), fe.cg.nextTmp()
 		fe.indent(depth)
-		fmt.Fprintf(fe.b, "%s, %s := kdFSWriteBytes(%s, %s)\n", tn, te, args[0], data)
+		fmt.Fprintf(fe.b, "%s, %s := kdFSWriteBytes(%s, %s, %t)\n", tn, te, args[0], data, x.FuncName == "fs::create_executable")
 		return fmt.Sprintf("%s{Val: %s, Err: %s}", rt, tn, te), nil
 	case "fs::mmap_ro":
 		rt := fe.cg.goType(x.Ty)
@@ -3320,6 +3330,13 @@ func (cg *codegen) emitDiskReleaseSnippet() string {
 		return ""
 	}
 	return "\t\tkdDiskReleaseWrite(uint64(len(data)-n))\n"
+}
+
+func (cg *codegen) emitDiskReleaseAllSnippet() string {
+	if !cg.feat.diskBudget {
+		return ""
+	}
+	return "\t\t\tkdDiskReleaseWrite(uint64(len(data)))\n"
 }
 
 func isAddressable(e ir.Expr) bool {

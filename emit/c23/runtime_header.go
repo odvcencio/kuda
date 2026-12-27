@@ -1247,7 +1247,7 @@ func emitOSIORuntime(b *strings.Builder) {
 }
 
 `)
-	b.WriteString("[[maybe_unused]] static kd_res_usize_i32 kd_fs_write_file(kd_str_t path, kd_slice_u8 data) {\n")
+	b.WriteString("[[maybe_unused]] static kd_res_usize_i32 kd_fs_write_file(kd_str_t path, kd_slice_u8 data, bool executable) {\n")
 	b.WriteString("    char buf[4096];\n")
 	b.WriteString("    if (!kd_fs_cpath(path, buf)) return (kd_res_usize_i32){ .err = EINVAL, .val = 0u };\n")
 	b.WriteString("#ifdef KD_NEED_BUDGET\n")
@@ -1256,7 +1256,7 @@ func emitOSIORuntime(b *strings.Builder) {
 	b.WriteString("    }\n")
 	b.WriteString("#endif\n")
 	b.WriteString("#if defined(_WIN32)\n")
-	b.WriteString("    int fd = _open(buf, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);\n")
+	b.WriteString("    int fd = _open(buf, _O_WRONLY | _O_CREAT | (executable ? _O_EXCL : _O_TRUNC) | _O_BINARY, _S_IREAD | _S_IWRITE);\n")
 	b.WriteString("    if (fd < 0) {\n")
 	b.WriteString("#ifdef KD_NEED_BUDGET\n")
 	b.WriteString("        kd_disk_release((uint64_t)data.len);\n")
@@ -1274,7 +1274,7 @@ func emitOSIORuntime(b *strings.Builder) {
 	b.WriteString("    if (_close(fd) < 0) { int e = errno != 0 ? errno : EIO; return kd_fs_write_error(e, data.len, off); }\n")
 	b.WriteString("    return (kd_res_usize_i32){ .err = 0, .val = off };\n")
 	b.WriteString("#else\n")
-	b.WriteString("    int fd = open(buf, O_WRONLY | O_CREAT | O_TRUNC, 0644);\n")
+	b.WriteString("    int fd = open(buf, O_WRONLY | O_CREAT | (executable ? O_EXCL : O_TRUNC), executable ? 0700 : 0644);\n")
 	b.WriteString("    if (fd < 0) {\n")
 	b.WriteString("#ifdef KD_NEED_BUDGET\n")
 	b.WriteString("        kd_disk_release((uint64_t)data.len);\n")

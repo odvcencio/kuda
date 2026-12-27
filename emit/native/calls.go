@@ -88,7 +88,7 @@ func (g *compiler) invoke(x *ir.Call, out int) {
 		require(1)
 		g.fileCall = x.FuncName
 		g.exists(g.tempValue(args[0]), out)
-	case "fs::read_file", "fs::write_file":
+	case "fs::read_file", "fs::write_file", "fs::create_executable":
 		require(2)
 		g.fileCall = x.FuncName
 		g.wholeFile(x, out)

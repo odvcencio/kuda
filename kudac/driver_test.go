@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/odvcencio/kuda/bootstrap/ddc"
+	"github.com/odvcencio/kuda/check"
 	"github.com/odvcencio/kuda/emit/native"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
@@ -94,6 +95,50 @@ func TestDirectCompiler(t *testing.T) {
 	run(1, "KD1001", "check", "--json", "bad.kd")
 	run(2, "invalid grammar", "check", "answer.kd", "kuda.gtsv3raw")
 	run(2, "missing input", "check", "missing.kd")
+	for _, call := range []string{"fs.write_file", "fs.create_executable", "sys.fs.create_executable", "fs /*gap*/ . create_executable"} {
+		base := "pkg grant\nfunc save(p: str, b: []u8) -> !usize { return " + call + "(p, b) }\n" +
+			"func forward(p: str, b: []u8) -> !usize { return save(p, b) }\n"
+		for _, row := range []string{"", " uses /fs:ro", " uses /fs2:rw", " uses /fs/dir:wo", " uses /fs:wo", " uses /fs:rw"} {
+			source := base + "func Export(p: str, b: []u8) -> !usize" + row + " { return forward(p, b) }\n"
+			write("grant.kd", source)
+			idx, report, checkErr := check.CheckPath(filepath.Join(dir, "grant.kd"))
+			if checkErr != nil {
+				t.Fatal(checkErr)
+			}
+			idx.Layer.Close()
+			_, ds, err := frontend.Compile("grant.kd", []byte(source))
+			if row == " uses /fs:wo" || row == " uses /fs:rw" {
+				if len(report.Diagnostics) != 0 {
+					t.Fatalf("checker rejected %q: %v", source, report.Diagnostics)
+				}
+				if err != nil || len(ds) != 0 {
+					t.Fatalf("valid %q: %v %v", source, ds, err)
+				}
+				run(0, `"ok":true`, "check", "--json", "grant.kd")
+			} else {
+				if len(report.Diagnostics) == 0 || report.Diagnostics[0].Diag.Code != "KD4201" {
+					t.Fatalf("checker missed %q: %v", source, report.Diagnostics)
+				}
+				if len(ds) == 0 || ds[0].Code != "KD4201" {
+					t.Fatalf("missing capability for %q: %v %v", source, ds, err)
+				}
+				run(1, "KD4201", "check", "--json", "grant.kd")
+			}
+		}
+	}
+	write("recursive.kd", `pkg grant
+func a(n: i64) -> bool { if n == 0 { return fs.exists("item") } return b(n-1) }
+func b(n: i64) -> bool { return a(n) }
+func Inspect() -> bool uses /fs:ro { return b(2) }
+`)
+	run(0, `"ok":true`, "check", "--json", "recursive.kd")
+	write("missing-cap.kd", `pkg grant
+func main() ! { let _n = fs.create_executable("unsafe", "data".bytes())? }
+`)
+	run(1, "KD4201", "build", "missing-cap.kd", "must-not-exist.c")
+	if _, err := os.Stat(filepath.Join(dir, "must-not-exist.c")); !os.IsNotExist(err) {
+		t.Fatal("created output for denied operation")
+	}
 	run(0, "", "build", "answer.kd", "answer.c")
 	got, err := os.ReadFile(filepath.Join(dir, "answer.c"))
 	if err != nil || !bytes.Contains(got, []byte("42")) {

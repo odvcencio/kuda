@@ -448,26 +448,10 @@ func (idx *WorkspaceIndex) rebuildEdgesAndInferUses() {
 	for k, m := range revT {
 		idx.RevTypes[k] = sortedKeys(m)
 	}
-	// Fixpoint capability inference for module-private unannotated `func` helpers.
-	for iter, changed := 0, true; changed && iter < 8; iter++ {
-		changed = false
-		for _, d := range idx.Symbols {
-			if d.Kind != KindFn || d.Pub || d.Name == "main" || d.HasExplicitUses {
-				continue
-			}
-			eff := d.DirectUses
-			for _, cid := range idx.Callees[d.ID] {
-				if callee, ok := idx.Symbols[cid]; ok {
-					eff = mergeUses(eff, callee.EffUses)
-				}
-			}
-			if !usesEqual(eff, d.EffUses) {
-				d.EffUses = eff
-				d.RecomputeSigDigest()
-				changed = true
-			}
-		}
-	}
+	inferPrivateUses(idx.Symbols, idx.Callees, func(id string) (*DeclHIR, bool) {
+		decl, ok := idx.Symbols[id]
+		return decl, ok
+	})
 }
 
 func usesEqual(a, b []ir.UsesRow) bool {
@@ -637,14 +621,7 @@ func (idx *WorkspaceIndex) CheckFork(fork *overlay.Layer) (*CheckResult, error) 
 		return idx.Files[path]
 	}
 
-	for _, d := range overlaySyms {
-		if d.Kind == KindFn && !d.Pub && !d.HasExplicitUses {
-			if eff := computeInferredUses(d, getFile(d.File), resolveScope); !usesEqual(eff, d.EffUses) {
-				d.EffUses = eff
-				d.RecomputeSigDigest()
-			}
-		}
-	}
+	idx.inferForkUses(overlaySyms, deletedSyms, getSym, getFile, resolveScope)
 
 	recheckSet := make(map[string]struct{}, 16)
 	dirtyForTests := make(map[string]struct{}, 16)
@@ -693,15 +670,7 @@ func (idx *WorkspaceIndex) CheckFork(fork *overlay.Layer) (*CheckResult, error) 
 			if ok && newBorrowCheck(getFile(cd.File), resolveScope, nil).hasViewOutput(cd) {
 				sigQueue = append(sigQueue, callerID)
 			}
-			if ok && cd.Kind == KindFn && !cd.Pub && !cd.HasExplicitUses {
-				if eff := computeInferredUses(cd, getFile(cd.File), resolveScope); !usesEqual(eff, cd.EffUses) {
-					cp := *cd
-					cp.EffUses = eff
-					cp.RecomputeSigDigest()
-					overlaySyms[callerID] = &cp
-					sigQueue = append(sigQueue, callerID)
-				}
-			}
+
 		}
 		for _, userID := range idx.RevTypes[cur] {
 			if _, del := deletedSyms[userID]; !del {
@@ -807,16 +776,6 @@ func (idx *WorkspaceIndex) CheckFork(fork *overlay.Layer) (*CheckResult, error) 
 			MerkleRoot: hex.EncodeToString(idx.MerkleRoot[:8]),
 		},
 	}, nil
-}
-
-func computeInferredUses(d *DeclHIR, fi *FileIndex, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) []ir.UsesRow {
-	eff := d.DirectUses
-	for _, cr := range callsWithMethods(d, fi, resolveScope) {
-		if callee, ok := resolveScope(fi, cr.Scope, cr.Name); ok {
-			eff = mergeUses(eff, callee.EffUses)
-		}
-	}
-	return eff
 }
 
 func (idx *WorkspaceIndex) selectAffectedTests(dirty map[string]struct{}, overlaySyms, deletedSyms map[string]*DeclHIR, modFiles map[string]*FileIndex, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) []string {
@@ -1637,7 +1596,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		return false
 	}
 
-	enforceUses := d.Pub || d.Name == "main" || d.HasExplicitUses
+	enforceUses := d.capabilityBoundary()
 	haveUses := d.EffUses
 	var reportedUses []ir.UsesRow
 	soaStructs := make(map[string]map[string]string)
@@ -3081,7 +3040,7 @@ func builtinScopedReturn(scope, name, expected string) string {
 		return "void"
 	case "fs.read_file":
 		return "![]u8"
-	case "fs.write_file":
+	case "fs.write_file", "fs.create_executable":
 		return "!usize"
 	case "fs.exists":
 		return "bool"
