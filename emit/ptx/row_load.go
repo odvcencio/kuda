@@ -18,7 +18,7 @@ type rowIndex struct {
 
 type rowInput struct {
 	buffer
-	packed bool
+	kind   ir.TypeKind
 	index  rowIndex
 	loaded map[uint32]string
 }
@@ -56,6 +56,9 @@ func (r *reduction) load(k *kernel, x *ir.IndexGet, field string) (string, error
 	if b == nil {
 		return "", fmt.Errorf("row loads require read-only slice parameters")
 	}
+	if x.Ty.Kind != b.kind {
+		return "", fmt.Errorf("row load type differs from its slice element")
+	}
 	idx, err := r.index(x.Index)
 	if err != nil {
 		return "", err
@@ -91,16 +94,18 @@ func (r *reduction) load(k *kernel, x *ir.IndexGet, field string) (string, error
 		if !found {
 			return "", fmt.Errorf("expected a named f32 field of an indexed record")
 		}
-	case field != "" || b.packed != (x.Ty.Kind == ir.TypeU32):
+	case field != "":
 		return "", fmt.Errorf("invalid scalar row load")
 	}
 	if reg := b.loaded[offset]; reg != "" {
 		return reg, nil
 	}
 	switch {
-	case b.packed:
+	case b.kind == ir.TypeU16 || b.kind == ir.TypeU32:
+		// A narrow unsigned load into a 32-bit register zero-extends.
+		// Reading just the addressed half avoids touching the next row.
 		b.loaded[0] = r.temp()
-		k.line("ld.global.u32 %s, [%%addr%d];", b.loaded[0], id)
+		k.line("ld.global.u%d %s, [%%addr%d];", 8*b.stride, b.loaded[0], id)
 	case b.stride%16 == 0:
 		// The launch contract requires 16-byte alignment for records
 		// with a 16-byte multiple stride. No read crosses an element.
@@ -122,26 +127,44 @@ func (r *reduction) temp() string {
 	return reg
 }
 
-// Only logical right shifts and constant masks are needed to unpack
-// integer weights. Reject out-of-range shifts instead of relying on PTX
-// and host languages to agree on them.
+// Half words can be loaded, saved in a local and widened. Arithmetic
+// happens only after an explicit conversion to u32.
+func (r *reduction) halfWord(k *kernel, e ir.Expr) (string, error) {
+	if e == nil || e.Type().Kind != ir.TypeU16 {
+		return "", fmt.Errorf("expected u16 element")
+	}
+	switch x := e.(type) {
+	case *ir.IndexGet:
+		return r.load(k, x, "")
+	case *ir.LocalGet:
+		if reg := r.words[x.LocalID]; reg != "" && k.fn.LocalByID(x.LocalID).Type.Kind == ir.TypeU16 {
+			return reg, nil
+		}
+	}
+	return "", fmt.Errorf("expected u16 row load or local")
+}
+
+// Reject out-of-range shifts instead of relying on PTX and host
+// languages to agree on them.
 func (r *reduction) word(k *kernel, e ir.Expr) (string, error) {
-	if e.Type().Kind != ir.TypeU32 {
+	if e == nil || e.Type().Kind != ir.TypeU32 {
 		return "", fmt.Errorf("expected u32 word")
 	}
 	switch x := e.(type) {
+	case *ir.Cast:
+		return r.halfWord(k, x.Src)
 	case *ir.LocalGet:
-		if reg := r.words[x.LocalID]; reg != "" {
+		if reg := r.words[x.LocalID]; reg != "" && k.fn.LocalByID(x.LocalID).Type.Kind == ir.TypeU32 {
 			return reg, nil
 		}
 	case *ir.IndexGet:
 		return r.load(k, x, "")
 	case *ir.Binary:
 		amount, ok := x.Right.(*ir.ConstInt)
-		if !ok || amount.Val > math.MaxUint32 || x.Op == ">>" && amount.Val >= 32 {
+		if !ok || !amount.Ty.IsInteger() || amount.Val > math.MaxUint32 || (x.Op == ">>" || x.Op == "<<") && amount.Val >= 32 {
 			return "", fmt.Errorf("expected constant u32 mask or shift below 32")
 		}
-		op := map[string]string{"&": "and.b32", ">>": "shr.u32"}[x.Op]
+		op := map[string]string{"&": "and.b32", ">>": "shr.u32", "<<": "shl.b32"}[x.Op]
 		if op != "" {
 			src, err := r.word(k, x.Left)
 			if err != nil {

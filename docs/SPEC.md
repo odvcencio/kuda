@@ -537,12 +537,19 @@ index `row * x.len + j` for matrices. A grouped scale can use the flat
 index divided by a constant power of two, for example `scales[i / 8]`.
 Supply `ceil(rows * columns / 8)` scales in that case. Each input must use
 just one indexing pattern. Read-only inputs can be `f32` values, flat
-`@repr(c)` records of `f32` fields, or `u32` words. To unpack a word, use
-constant masks and right shifts, for example `((q >> 4u32) & 15u32) as f32`.
+`@repr(c)` records of `f32` fields, `u32` words or `u16` elements. Widen
+each `u16` with `as u32` before arithmetic. To unpack a `u32`, use constant
+masks or constant shifts from 0 through 31, for example
+`((q >> 4u32) & 15u32) as f32`. To load a BF16 weight stored in `w: []u16`,
+use `math.f32_from_bits((w[i] as u32) << 16u32)`. This places the bits in
+the high half of an `f32` and clears the low half. Each load reads just
+two bytes, including the last weight in an odd-width row.
+
 The column count is in elements of the vector slice, including whole
-records. Align records with a stride divisible by 16 to 16 bytes for
-vector loads. Other buffers require four-byte alignment. All offsets and
-the product of both dimensions and the largest stride must fit in 64 bits.
+records. Align `u16` buffers to two bytes and records with a stride divisible
+by 16 to 16 bytes for vector loads. Other buffers require four-byte alignment.
+All offsets and the product of both dimensions and the largest stride must
+fit in 64 bits.
 
 `--ptx-groups=N` adds `mv_grouped`. Omit the flag for the single entry.
 Use a capacity from 1 through 32. The entire argument must fit in 4096

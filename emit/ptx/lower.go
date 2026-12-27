@@ -109,7 +109,7 @@ func (k *kernel) value(expr ir.Expr) (string, error) {
 			return k.unary("neg", x.Operand)
 		}
 	case *ir.Cast:
-		if k.row != nil && x.Src.Type().Kind == ir.TypeU32 {
+		if k.row != nil && x.Src != nil && x.Src.Type().Kind == ir.TypeU32 {
 			src, err := k.row.word(k, x.Src)
 			if err != nil {
 				return "", err
@@ -124,6 +124,15 @@ func (k *kernel) value(expr ir.Expr) (string, error) {
 			// The frontend uses an explicit bit pattern for negative zero.
 			if c, ok := x.Arg.(*ir.ConstInt); ok && c.Ty.Kind == ir.TypeU32 && c.Val <= math.MaxUint32 {
 				return fmt.Sprintf("0f%08X", c.Val), nil
+			}
+			if k.row != nil {
+				bits, err := k.row.word(k, x.Arg)
+				if err != nil {
+					return "", err
+				}
+				dst := k.temp()
+				k.line("mov.b32 %s, %s;", dst, bits)
+				return dst, nil
 			}
 		case "f32_sqrt":
 			return k.unary("sqrt.rn", x.Arg)

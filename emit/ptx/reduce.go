@@ -88,10 +88,13 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 		if p.ID == r.dst {
 			continue
 		}
-		input := &rowInput{packed: t.Elem.Kind == ir.TypeU32}
-		if input.packed {
+		input := &rowInput{kind: t.Elem.Kind}
+		switch input.kind {
+		case ir.TypeU16:
+			input.stride = 2
+		case ir.TypeU32:
 			input.stride = 4
-		} else {
+		default:
 			var err error
 			input.buffer, err = layout(mod, t)
 			if err != nil {
@@ -168,6 +171,8 @@ func (r *reduction) reduceBody(k *kernel, body []ir.Stmt) error {
 		switch k.fn.LocalByID(id).Type.Kind {
 		case ir.TypeUsize:
 			r.indices[id], err = r.index(s.Val)
+		case ir.TypeU16:
+			r.words[id], err = r.halfWord(k, s.Val)
 		case ir.TypeU32:
 			r.words[id], err = r.word(k, s.Val)
 		case ir.TypeF32:
