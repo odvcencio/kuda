@@ -283,7 +283,7 @@ func cmdBuild(args []string) error {
 	inFile := pos[0]
 	// A source path selects its enclosing package, including sibling files,
 	// local imports, lock checks and manifest capabilities. Standalone files
-	// outside modules still use the single-source frontend.
+	// outside modules exclude sibling files.
 	if filepath.Ext(inFile) == ".kd" {
 		if info, err := os.Stat(inFile); err == nil && !info.IsDir() {
 			if _, _, found := pkg.FindModuleRoot(inFile); found {
@@ -503,7 +503,7 @@ func cmdBuild(args []string) error {
 		}
 		return err
 	case ir.TargetGoPkg:
-		mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetGoPkg)
+		mod, diags, err := pkg.CompileGoPkgFile(inFile, src)
 		if err != nil {
 			if len(diags) > 0 {
 				return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
