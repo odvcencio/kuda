@@ -48,6 +48,21 @@ func (g *compiler) invoke(x *ir.Call, out int) {
 	case "str::eq", "str::starts_with", "str::contains", "str::index_of":
 		require(2)
 		g.searchString(x, out)
+	case "str::len":
+		require(1)
+		_, n, _ := g.bounds(args[0])
+		g.reload(a, n)
+		g.store(a, fp, out, g.width(x.Ty))
+	case "str::split_line", "str::slice":
+		if x.FuncName == "str::split_line" {
+			require(2)
+		} else {
+			require(3)
+		}
+		g.stringView(args, out)
+	case "str::parse_i64":
+		require(1)
+		g.parseI64(x, out)
 	case "arena::alloc", "Arena.alloc", "&mut Arena.alloc", "Arena.buf", "&mut Arena.buf",
 		"arena::alloc_zeroed", "Arena.alloc_zeroed", "&mut Arena.alloc_zeroed",
 		"arena::alloc_bytes", "Arena.alloc_bytes", "&mut Arena.alloc_bytes":
@@ -59,6 +74,34 @@ func (g *compiler) invoke(x *ir.Call, out int) {
 		g.load(a, a, 16, 8, false)
 		g.sub(a, b)
 		g.store(a, fp, out, g.width(x.Ty))
+	case "os::argc":
+		require(0)
+		g.argument(nil, out)
+	case "os::argv":
+		require(1)
+		g.argument(args[0], out)
+	case "os::exit":
+		require(1)
+		g.value(args[0])
+		g.exit()
+	case "fs::exists":
+		require(1)
+		g.fileCall = x.FuncName
+		g.exists(g.tempValue(args[0]), out)
+	case "fs::read_file", "fs::write_file":
+		require(2)
+		g.fileCall = x.FuncName
+		g.wholeFile(x, out)
+	case "disk::set_write_budget":
+		require(1)
+		g.value(args[0])
+		g.address(b, g.diskState())
+		g.store(a, b, 0, 8)
+	case "disk::bytes_written":
+		require(0)
+		g.address(b, g.diskState())
+		g.load(a, b, 8, 8, false)
+		g.store(a, fp, out, 8)
 	case "io::write_stdout":
 		g.didIO = true
 		switch len(args) {

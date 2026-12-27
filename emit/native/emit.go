@@ -36,6 +36,8 @@ type compiler struct {
 	enums             map[string]*ir.EnumDef
 	functions         map[string]*routine
 	globals           map[int]*label
+	args              *label
+	disk              *label
 	trap              label
 	writes            [2]label
 	decimal           [2]label
@@ -50,6 +52,7 @@ type compiler struct {
 	loopFacts         []ir.LoopFact
 	cleaning          bool
 	didIO             bool
+	fileCall          string
 }
 
 // Emit compiles a checked module containing a main function. Unsupported
@@ -98,6 +101,7 @@ func Emit(mod *ir.Module, target Target) (result *Result, err error) {
 		g.fail("unsupported main return type %s", main.fn.Ret)
 	}
 	g.start()
+	g.arguments()
 	for _, v := range g.mod.Globals {
 		g.global(v)
 	}
@@ -109,6 +113,13 @@ func Emit(mod *ir.Module, target Target) (result *Result, err error) {
 		g.load(a, sp, 0, 4, true)
 	case ir.TypeResult:
 		g.load(a, sp, 0, g.size(g.errorType(main.fn.Ret)), false)
+		if elem := main.fn.Ret.Elem; elem != nil && elem.IsInteger() {
+			exit := new(label)
+			g.test(a)
+			g.branch(notEqual, exit)
+			g.load(a, sp, g.valueOffset(main.fn.Ret), g.width(*elem), elem.IsSigned())
+			g.mark(exit)
+		}
 	default:
 		g.imm(a, 0)
 	}
@@ -120,7 +131,10 @@ func Emit(mod *ir.Module, target Target) (result *Result, err error) {
 		codeSize := len(g.code) - start
 		info := &receipt.Functions[i]
 		info.Codegen = &ir.CodegenReceipt{FrameBytes: round(g.peak, 16) + 16, CodeBytes: codeSize, SpillSlots: (g.peak - g.base + 7) / 8, Loops: g.loopFacts}
-		if g.didIO {
+		if g.fileCall != "" {
+			info.Effects.MayBlock = true
+			info.Effects.Syscall = &ir.FactSite{Callee: g.fileCall, Reason: "native filesystem access"}
+		} else if g.didIO {
 			info.Effects.MayBlock = true
 			info.Effects.Syscall = &ir.FactSite{Callee: "stdio", Reason: "native standard stream"}
 		}
@@ -303,6 +317,7 @@ func (g *compiler) transfer(out, in, n int) {
 func (g *compiler) function(fn *routine) {
 	g.fn, g.pos = fn, fn.fn.Pos
 	g.stack, g.peak, g.didIO = 0, 0, false
+	g.fileCall = ""
 	g.loopFacts = nil
 	g.end = new(label)
 	g.locals = make(map[int]int)

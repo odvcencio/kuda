@@ -105,7 +105,7 @@ func main() -> i32 {
     // 2. Parse real examples/kdgrep/kuda.toml.
     let km: []u8 = str.as_bytes(%q);
     let ksum: ManifestSummary = pkg_parse_manifest(km);
-    if !ksum.ok || ksum.target_count != 1 { return 4; }
+    if !ksum.ok || ksum.target_count != 2 { return 4; }
     // Restore demo_app slabs for ceiling checks.
     let _rsum: ManifestSummary = pkg_parse_manifest(m);
 

@@ -7,11 +7,15 @@ sha256sum -c SHA256SUMS
 ./bin/kuda version
 ./bin/kuda run --target=native examples/hello_cell.kd
 ./bin/kuda run --target=native --no-cache examples/workspace_demo
+./bin/kuda run --target=native examples/wc_script.kd -- README.md
+./bin/kuda run --target=native --no-cache examples/kdgrep -- revision BUILD
 ```
 
 The first program prints `HELLO_KUDA_TIER1_CELL` and `15069632`. The second
 uses sibling files, generics, derived JSON serialization and an embedded
-standard library import. Add the absolute path of `bin` to your `PATH` to run
+standard library import. The last two programs count lines and bytes and
+find the exact compiler revision in the distribution. Arguments after
+`--` go to the program. Add the absolute path of `bin` to your `PATH` to run
 `kuda` from another directory. You can also copy the single compiler executable.
 
 ## Cross-compile from one compiler
@@ -45,6 +49,26 @@ digest, wire layouts and per-function code and stack measurements. A
 cross-build writes `SHA256SUMS` alongside the executables. Use
 `--proof-opt` to record proven check eliminations. The usual manifest
 capability checks and `build --locked` checks apply to projects.
+
+## Read arguments and files
+
+Use `os.argc()` and `os.argv(i)` for command-line arguments. The first
+argument is the program name. Windows converts its wide command line to
+UTF-8. An out-of-range index returns an empty string. A successful
+`main() -> !i32` supplies the process exit code. A failure returns its
+error code.
+
+`fs.read_file` reads a file into a caller-owned arena. A regular file
+larger than the available aligned space returns error 12. Both sample
+tools reserve 64 KiB. Use `str.split_line` for a borrowed line without
+the CR or LF terminator. `fs.exists`, `fs.read_file` and `fs.write_file`
+accept paths of 1 to 4,095 bytes without embedded NULs. The host may
+impose a shorter limit. Windows expects UTF-8 paths.
+
+Set a process-wide write limit with `disk.set_write_budget`. Zero disables
+the limit. A write that exceeds the remaining budget returns error 28
+before opening the file, preserving its contents. `disk.bytes_written()`
+counts actual bytes written across calls, including partial writes.
 
 ## Choose a backend
 

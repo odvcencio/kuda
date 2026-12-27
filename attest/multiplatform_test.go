@@ -28,7 +28,9 @@ func buildCrossSample(t *testing.T, goos, goarch string) []byte {
 	if goos == "windows" {
 		outPath += ".exe"
 	}
-	cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w -buildid=", "-o", outPath, ".")
+	// This synthetic module has no repository. Never stamp an unrelated
+	// ancestor of the system temp directory onto the cross-audit fixture.
+	cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -buildid=", "-o", outPath, ".")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOWORK=off", "CGO_ENABLED=0", "GOOS="+goos, "GOARCH="+goarch)
 	if out, err := cmd.CombinedOutput(); err != nil {

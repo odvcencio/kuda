@@ -201,7 +201,7 @@ int main(void) {
 
   %s km = mk_slice(KDGREP_TOML, %du);
   ManifestSummary ksum = pkg_parse_manifest(km);
-  if (!ksum.ok || ksum.target_count != 1u) return 4;
+  if (!ksum.ok || ksum.target_count != 2u) return 4;
   (void)pkg_parse_manifest(m);
 
   if (pkg_check_ceiling(0u, 0ULL) != 0u) return 5;
