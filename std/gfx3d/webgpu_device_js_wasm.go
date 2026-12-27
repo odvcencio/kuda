@@ -11,6 +11,7 @@ import (
 type browserGPU struct {
 	device, context, queue, upload js.Value
 	storageAlignment               uint32
+	surfaceViewFormat              string
 }
 
 type webResource struct {
@@ -127,7 +128,11 @@ func (d *browserGPU) AcquireSurfaceView() (ReplayResource, error) {
 	if err != nil {
 		return nil, err
 	}
-	return webCreate(tex, "createView", map[string]any{})
+	view := map[string]any{}
+	if d.surfaceViewFormat != "" {
+		view["format"] = d.surfaceViewFormat
+	}
+	return webCreate(tex, "createView", view)
 }
 
 func (d *browserGPU) Queue() ReplayQueue { return d }

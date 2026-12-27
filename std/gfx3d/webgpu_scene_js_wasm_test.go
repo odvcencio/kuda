@@ -11,6 +11,79 @@ import (
 	"github.com/odvcencio/kuda/std/gfx3d"
 )
 
+func TestBrowserWGPUSceneSurfaceFormats(t *testing.T) {
+	for _, tc := range []struct {
+		format     uint32
+		base, view string
+	}{
+		{gfx3d.GpuFormatRGBA8, "rgba8unorm", ""},
+		{gfx3d.GpuFormatBGRA8, "bgra8unorm", ""},
+		{gfx3d.GpuFormatRGBA8SRGB, "rgba8unorm", "rgba8unorm-srgb"},
+		{gfx3d.GpuFormatBGRA8SRGB, "bgra8unorm", "bgra8unorm-srgb"},
+	} {
+		target := tc.view
+		if target == "" {
+			target = tc.base
+		}
+		t.Run(target, func(t *testing.T) {
+			s := scene3d.BuildDefaultDemoScene()
+			s.ClearColor = [4]float32{.125, .25, .5, .75}
+			caps := gfx3d.ReplayCapabilities{SurfaceWidth: 16, SurfaceHeight: 16, SurfaceFormat: tc.format}
+			plan, err := scene3d.BuildBrowserPlanV2(s, caps, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			device, ctx, calls := gfx3d.BrowserTestDevice(t)
+			p, err := gfx3d.NewBrowserWGPUPlayer(device, ctx, tc.format, plan.Manifest, gfx3d.DeviceLimits{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			cfg := calls["configure"][0][0]
+			views := cfg.Get("viewFormats")
+			if cfg.Get("format").String() != tc.base || !cfg.Get("alphaMode").IsUndefined() {
+				t.Fatal("changed native canvas format or alpha mode")
+			}
+			if tc.view == "" {
+				if !views.IsUndefined() {
+					t.Fatal("extra views enabled on a default canvas")
+				}
+			} else if views.IsUndefined() || views.Length() != 1 || views.Index(0).String() != tc.view {
+				t.Fatal("missing compatible sRGB view format")
+			}
+			for i := range 2 {
+				if i == 1 {
+					if err := p.Reset(2); err != nil {
+						t.Fatal(err)
+					}
+				}
+				frame, err := plan.Frame(uint64(i+1), uint32(i+1))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := p.Replay(frame); err != nil {
+					t.Fatal(err)
+				}
+				// Depth view is created at setup, then the current canvas view.
+				view := calls["createView"][2*i+1][0].Get("format")
+				if (tc.view == "" && !view.IsUndefined()) || (tc.view != "" && view.String() != tc.view) {
+					t.Fatalf("unexpected surface view %v", view)
+				}
+				desc := calls["createRenderPipeline"][i][0].Get("fragment").Get("targets").Index(0)
+				if desc.Get("format").String() != target || desc.Get("blend").Get("color").Get("srcFactor").String() != "src-alpha" {
+					t.Fatal("incorrect color attachment or blend mode")
+				}
+				clear := calls["beginRenderPass"][i][0].Get("colorAttachments").Index(0).Get("clearValue")
+				for j, v := range s.ClearColor {
+					if clear.Index(j).Float() != float64(v) {
+						t.Fatal("altered linear clear value")
+					}
+				}
+			}
+		})
+	}
+}
+
 // Exercise the production scene producer and browser player together. Only
 // the device and canvas are replaced with the recording WebGPU objects.
 func TestBrowserWGPUSceneIndexed(t *testing.T) {
