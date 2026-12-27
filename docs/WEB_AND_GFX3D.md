@@ -613,6 +613,15 @@ visibility and instance count. You can still update vertices beyond the
 active prefix. Changing the count alone needs no upload, and the selected
 count survives an epoch reset. Indexed meshes reject this setter.
 
+For an indexed mesh, use `plan.SetActiveIndexCount(id, n)` instead.
+The default draws the full index list. For a panel with six indices,
+choose 3 to draw the first triangle, 0 to hide both, or 6 to restore them.
+The count applies to every instance and survives an epoch reset. Changing
+it alone uploads nothing. The full vertex and index buffers stay bound
+when drawing, so a short prefix may still reference the last vertex.
+The setter rejects non-indexed objects, incomplete triangles and counts
+outside the original list without changing the previous selection.
+
 #### Animate a mesh with joint matrices
 
 Give each bind-pose vertex up to four joints. For the four-vertex
