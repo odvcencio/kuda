@@ -1795,10 +1795,21 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 		defer func() { borrows.record(e, ty, expected) }()
 		switch e.Kind {
 		case ExprInt:
-			if v, ok := parseCheckIntLit(e.Text); ok && expected != "" {
-				if t := primitive(expected); t.IsNumeric() && !t.IsUnit() {
-					checkIntLitRange(emit, e.Line, e.Col, v, false, t.String())
-					return t.String()
+			if lo, hi, suf, ok := parseCheckIntLit128(e.Text); ok {
+				if suf != "" {
+					checkIntLitRange128(emit, e.Line, e.Col, lo, hi, false, suf)
+					return suf
+				}
+				if expected != "" {
+					if t := primitive(expected); t.IsNumeric() && !t.IsUnit() {
+						checkIntLitRange128(emit, e.Line, e.Col, lo, hi, false, t.String())
+						return t.String()
+					}
+				}
+				if hi != 0 {
+					emit("KD2401", e.Line, e.Col, fmt.Sprintf("integer literal %s exceeds 64-bit default range", e.Text),
+						"add an explicit `u128` or `i128` suffix or contextual type annotation")
+					return "u128"
 				}
 			}
 			return intLiteralType(e.Text)
@@ -2290,6 +2301,49 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 					return "vec16u8"
 				case "timeout":
 					return "Duration"
+				case "mul_hi":
+					if len(e.Args) != 2 {
+						emit("KD2402", e.Line, e.Col, fmt.Sprintf("mul_hi expects 2 arguments, got %d", len(e.Args)),
+							"call mul_hi(a, b) with two matching integer arguments")
+						return ""
+					}
+					if lt := eval(e.Args[0], expected); lt != "" {
+						rt := eval(e.Args[1], lt)
+						if lt != rt && rt != "" {
+							emit("KD2402", e.Line, e.Col, fmt.Sprintf("mul_hi operands must have identical types, got %s and %s", lt, rt), "")
+						}
+						return lt
+					}
+					return ""
+				case "mul_wide":
+					if len(e.Args) != 2 {
+						emit("KD2402", e.Line, e.Col, fmt.Sprintf("mul_wide expects 2 arguments, got %d", len(e.Args)),
+							"call mul_wide(a, b) with two u64 or two i64 arguments")
+						return ""
+					}
+					aExp := ""
+					if expected == "u128" {
+						aExp = "u64"
+					} else if expected == "i128" {
+						aExp = "i64"
+					}
+					lt := eval(e.Args[0], aExp)
+					rt := eval(e.Args[1], lt)
+					if lt != rt && lt != "" && rt != "" {
+						emit("KD2402", e.Line, e.Col, fmt.Sprintf("mul_wide operands must have identical types, got %s and %s", lt, rt), "")
+						return ""
+					}
+					switch lt {
+					case "u64":
+						return "u128"
+					case "i64":
+						return "i128"
+					default:
+						if lt != "" {
+							emit("KD2402", e.Line, e.Col, fmt.Sprintf("mul_wide only supports u64 and i64 operands, got %s", lt), "")
+						}
+						return ""
+					}
 				default:
 					return "void"
 				}
@@ -2502,11 +2556,18 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 				}
 				return ""
 			case "-":
-				if e.Left != nil && e.Left.Kind == ExprInt && expected != "" {
-					if v, ok := parseCheckIntLit(e.Left.Text); ok {
-						if t := primitive(expected); t.IsInteger() && !t.IsUnit() {
-							checkIntLitRange(emit, e.Line, e.Col, v, true, t.String())
-							return t.String()
+				if e.Left != nil && e.Left.Kind == ExprInt {
+					if lo, hi, suf, ok := parseCheckIntLit128(e.Left.Text); ok {
+						if suf != "" {
+							if t := primitive(suf); t.IsSigned() && !t.IsUnit() {
+								checkIntLitRange128(emit, e.Line, e.Col, lo, hi, true, t.String())
+								return t.String()
+							}
+						} else if expected != "" {
+							if t := primitive(expected); t.IsInteger() && !t.IsUnit() {
+								checkIntLitRange128(emit, e.Line, e.Col, lo, hi, true, t.String())
+								return t.String()
+							}
 						}
 					}
 				}

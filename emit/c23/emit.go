@@ -150,6 +150,38 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 	e.capTable = collectCapTable(workMod)
 	e.collectCompoundTypes()
 	feat := e.scanRuntimeFeatures()
+	for _, s := range workMod.Structs {
+		for _, f := range s.Fields {
+			if f.Type.Is128Bit() {
+				feat.needWideInt = true
+			}
+		}
+	}
+	for _, c := range workMod.Consts {
+		if c.Type.Is128Bit() {
+			feat.needWideInt = true
+		}
+	}
+	for _, g := range workMod.Globals {
+		if g.Type.Is128Bit() {
+			feat.needWideInt = true
+		}
+	}
+	for _, fn := range workMod.Funcs {
+		if fn.Ret.Is128Bit() {
+			feat.needWideInt = true
+		}
+		for _, p := range fn.Params {
+			if p.Type.Is128Bit() {
+				feat.needWideInt = true
+			}
+		}
+		for _, l := range fn.Locals {
+			if l.Type.Is128Bit() {
+				feat.needWideInt = true
+			}
+		}
+	}
 	e.feat = feat
 	if feat.needStrOps {
 		e.registerType(ir.OptionalOf(ir.TyI64))
@@ -367,6 +399,10 @@ func (e *emitter) typeKey(t ir.Type) string {
 		return "u32"
 	case ir.TypeU64, ir.TypeU64LE, ir.TypeU64BE:
 		return "u64"
+	case ir.TypeU128:
+		return "u128"
+	case ir.TypeI128:
+		return "i128"
 	case ir.TypeUsize:
 		return "usize"
 	case ir.TypeI8:
@@ -497,6 +533,10 @@ func (e *emitter) cType(t ir.Type) string {
 		return "uint32_t"
 	case ir.TypeU64, ir.TypeU64LE, ir.TypeU64BE:
 		return "uint64_t"
+	case ir.TypeU128:
+		return "kd_u128"
+	case ir.TypeI128:
+		return "kd_i128"
 	case ir.TypeUsize:
 		return "size_t"
 	case ir.TypeI8:
@@ -765,6 +805,9 @@ func (e *emitter) scanExprForTypes(ex ir.Expr) {
 	case *ir.MathBinary:
 		e.scanExprForTypes(x.A)
 		e.scanExprForTypes(x.B)
+	case *ir.MulHigh:
+		e.scanExprForTypes(x.Left)
+		e.scanExprForTypes(x.Right)
 	case *ir.Call:
 		for _, a := range x.Args {
 			e.scanExprForTypes(a)
@@ -867,7 +910,16 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 		if ex == nil {
 			return
 		}
+		if ex.Type().Is128Bit() {
+			feat.needWideInt = true
+		}
 		switch x := ex.(type) {
+		case *ir.ConstInt128:
+			feat.needWideInt = true
+		case *ir.MulHigh:
+			feat.needWideInt = true
+			scanExpr(x.Left)
+			scanExpr(x.Right)
 		case *ir.Unary:
 			scanExpr(x.Operand)
 		case *ir.Binary:
@@ -1559,6 +1611,8 @@ func (e *emitter) emitConstsAndGlobals(b *strings.Builder) {
 				name, escapeCString(c.ValStr), len(c.ValStr))
 		case c.Type.IsFloat():
 			fmt.Fprintf(b, "[[maybe_unused]] static const %s %s = %s;\n", e.cType(c.Type), name, formatCFloat(c.ValF64, c.Type.Kind == ir.TypeF32))
+		case c.Type.Is128Bit():
+			fmt.Fprintf(b, "[[maybe_unused]] static const %s %s = { %dULL, %dULL };\n", e.cType(c.Type), name, c.ValU64, c.ValU64Hi)
 		case c.Type.IsSigned():
 			fmt.Fprintf(b, "[[maybe_unused]] static const %s %s = %dLL;\n", e.cType(c.Type), name, c.ValI64)
 		default:
@@ -1582,6 +1636,8 @@ func (e *emitter) emitConstsAndGlobals(b *strings.Builder) {
 				val = "true"
 			}
 			fmt.Fprintf(b, "static bool %s = %s;\n", name, val)
+		case g.Type.Is128Bit():
+			fmt.Fprintf(b, "static %s = { %dULL, %dULL };\n", e.cDecl(g.Type, name), g.InitU64, g.InitU64Hi)
 		case g.Type.IsInteger() || g.Type.IsUnit():
 			fmt.Fprintf(b, "static %s = (%s)%dULL;\n", e.cDecl(g.Type, name), e.cType(g.Type), g.InitU64)
 		default:
@@ -1883,6 +1939,8 @@ func (e *emitter) zeroValue(t ir.Type) string {
 	switch t.Kind {
 	case ir.TypeBool:
 		return "false"
+	case ir.TypeU128, ir.TypeI128:
+		return "{0}"
 	case ir.TypeF32:
 		return "0.0f"
 	case ir.TypeF64:
@@ -2635,6 +2693,8 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 			return fmt.Sprintf("(%s)(%dLL)", e.cType(x.Ty), sv), nil
 		}
 		return fmt.Sprintf("(%s)(%dULL)", e.cType(x.Ty), x.Val), nil
+	case *ir.ConstInt128:
+		return fmt.Sprintf("((%s){ %dULL, %dULL })", e.cType(x.Ty), x.Bits.Lo, x.Bits.Hi), nil
 
 	case *ir.ConstFloat:
 		return formatCFloat(x.Val, x.Ty.Kind == ir.TypeF32), nil
@@ -2676,6 +2736,12 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		}
 		switch x.Op {
 		case "-":
+			if x.Ty.Is128Bit() {
+				if x.Ty.IsSigned() {
+					return fmt.Sprintf("kd_u128_as_i128(kd_u128_neg(kd_i128_bits(%s)))", opd), nil
+				}
+				return fmt.Sprintf("kd_u128_neg(%s)", opd), nil
+			}
 			if x.Ty.IsInteger() && x.Ty.IsSigned() {
 				uType := unsignedTwin(x.Ty)
 				return fmt.Sprintf("(%s)(0u - (%s)(%s))", e.cType(x.Ty), uType, opd), nil
@@ -2684,6 +2750,12 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		case "!":
 			return fmt.Sprintf("(!(%s))", opd), nil
 		case "~":
+			if x.Ty.Is128Bit() {
+				if x.Ty.IsSigned() {
+					return fmt.Sprintf("kd_u128_as_i128(kd_u128_not(kd_i128_bits(%s)))", opd), nil
+				}
+				return fmt.Sprintf("kd_u128_not(%s)", opd), nil
+			}
 			return fmt.Sprintf("(%s)(~(%s))", e.cType(x.Ty), opd), nil
 		case "*":
 			return fmt.Sprintf("(*(%s))", opd), nil
@@ -2729,6 +2801,9 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 			}
 		}
 		// UB-free signed/narrow integer wrapping arithmetic, masked shifts, and checked div/mod.
+		if x.Ty.Is128Bit() || lt.Is128Bit() || rt.Is128Bit() {
+			return emitC23Binary128(x.Op, x.Ty, lt, rt, l, r), nil
+		}
 		if x.Ty.IsInteger() {
 			switch x.Op {
 			case "+", "-", "*":
@@ -2775,6 +2850,9 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 			if coerced != src {
 				return coerced, nil
 			}
+		}
+		if x.DstTy.Is128Bit() || x.Src.Type().Is128Bit() {
+			return emitC23Cast128(x.Src.Type(), x.DstTy, src), nil
 		}
 		return fmt.Sprintf("((%s)(%s))", e.cType(x.DstTy), src), nil
 
@@ -3164,6 +3242,25 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		default:
 			return "", fmt.Errorf("emit/c23: unsupported MathBinary %q", x.Op)
 		}
+	case *ir.MulHigh:
+		a, err := e.emitExpr(x.Left)
+		if err != nil {
+			return "", err
+		}
+		bExpr, err := e.emitExpr(x.Right)
+		if err != nil {
+			return "", err
+		}
+		if x.Ty.Is128Bit() {
+			if x.Ty.IsSigned() {
+				return fmt.Sprintf("kd_i128_mul_hi(%s, %s)", a, bExpr), nil
+			}
+			return fmt.Sprintf("kd_u128_mul_hi(%s, %s)", a, bExpr), nil
+		}
+		if x.Ty.IsSigned() {
+			return fmt.Sprintf("(%s)kd_i64_mul_hi((int64_t)(%s), (int64_t)(%s))", e.cType(x.Ty), a, bExpr), nil
+		}
+		return fmt.Sprintf("(%s)kd_u64_mul_hi((uint64_t)(%s), (uint64_t)(%s))", e.cType(x.Ty), a, bExpr), nil
 
 	case *ir.Call:
 		return e.emitCall(x)
@@ -4477,6 +4574,10 @@ func memLoadFunc(k ir.TypeKind) string {
 		return "kd_load_u32le"
 	case ir.TypeU64, ir.TypeU64LE, ir.TypeBytes:
 		return "kd_load_u64le"
+	case ir.TypeU128:
+		return "kd_load_u128le"
+	case ir.TypeI128:
+		return "kd_load_i128le"
 	case ir.TypeI16, ir.TypeI16LE:
 		return "kd_load_i16le"
 	case ir.TypeI32, ir.TypeI32LE:
@@ -4512,6 +4613,10 @@ func memStoreFunc(k ir.TypeKind) string {
 		return "kd_store_u32le"
 	case ir.TypeU64, ir.TypeU64LE, ir.TypeBytes:
 		return "kd_store_u64le"
+	case ir.TypeU128:
+		return "kd_store_u128le"
+	case ir.TypeI128:
+		return "kd_store_i128le"
 	case ir.TypeI16, ir.TypeI16LE:
 		return "kd_store_i16le"
 	case ir.TypeI32, ir.TypeI32LE:

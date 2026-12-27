@@ -542,6 +542,8 @@ func exprHasConcurrency(ex ir.Expr) bool {
 		return exprHasConcurrency(x.Arg)
 	case *ir.MathBinary:
 		return exprHasConcurrency(x.A) || exprHasConcurrency(x.B)
+	case *ir.MulHigh:
+		return exprHasConcurrency(x.Left) || exprHasConcurrency(x.Right)
 	case *ir.Call:
 		for _, a := range x.Args {
 			if exprHasConcurrency(a) {

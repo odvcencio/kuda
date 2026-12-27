@@ -48,6 +48,8 @@ func init() {
 
 	// Register all concrete ir.Expr implementations.
 	gob.Register(&ir.ConstInt{})
+	gob.Register(&ir.ConstInt128{})
+	gob.Register(&ir.MulHigh{})
 	gob.Register(&ir.ConstFloat{})
 	gob.Register(&ir.ConstBool{})
 	gob.Register(&ir.ConstStr{})
@@ -106,8 +108,8 @@ func CacheKey(sourceHashes map[string]string, manifestHash string, target ir.Tar
 		compilerVersion = CompilerVersion
 	}
 	h := sha256.New()
-	// v4 adds TypeTuple, TupleLit, and TupleGet.
-	fmt.Fprintf(h, "kuda.buildcache.v4|ver=%s|target=%s|ptr=%d|manifest=%s\n",
+	// v4 adds TypeTuple, TupleLit, and TupleGet; v5 adds 128-bit integer MIR nodes.
+	fmt.Fprintf(h, "kuda.buildcache.v5|ver=%s|target=%s|ptr=%d|manifest=%s\n",
 		compilerVersion, target.String(), ptrSize, manifestHash)
 	keys := make([]string, 0, len(sourceHashes))
 	for k := range sourceHashes {

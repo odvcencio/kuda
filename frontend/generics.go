@@ -1679,7 +1679,7 @@ func cloneExprSubst(e Expr, subst map[string]*TypeRef) Expr {
 	case *ScopedIdentExpr:
 		return &ScopedIdentExpr{Pos: x.Pos, Scope: x.Scope, Name: x.Name}
 	case *IntLitExpr:
-		return &IntLitExpr{Pos: x.Pos, Raw: x.Raw, Val: x.Val, Suffix: x.Suffix}
+		return &IntLitExpr{Pos: x.Pos, Raw: x.Raw, Val: x.Val, Hi: x.Hi, Suffix: x.Suffix}
 	case *FloatLitExpr:
 		return &FloatLitExpr{Pos: x.Pos, Raw: x.Raw, Val: x.Val, Suffix: x.Suffix}
 	case *UnitLitExpr:

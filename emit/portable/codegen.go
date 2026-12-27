@@ -11,6 +11,7 @@ import (
 	"github.com/odvcencio/kuda/emit/internal/gocleanup"
 	"github.com/odvcencio/kuda/emit/internal/goliteral"
 	"github.com/odvcencio/kuda/emit/internal/goview"
+	"github.com/odvcencio/kuda/emit/internal/gowide"
 	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
 )
@@ -41,6 +42,8 @@ type features struct {
 	bytes      bool
 	strconv    bool
 	math       bool
+	mathBits   bool
+	wideInt    bool
 	binary     bool
 	sync       bool
 	time       bool
@@ -150,7 +153,22 @@ func (cg *codegen) collectReachable() {
 			return
 		}
 		scanType(e.Type())
+		if e.Type().Is128Bit() {
+			cg.feat.wideInt = true
+			cg.feat.math = true
+			cg.feat.mathBits = true
+		}
 		switch ex := e.(type) {
+		case *ir.ConstInt128:
+			cg.feat.wideInt = true
+			cg.feat.math = true
+			cg.feat.mathBits = true
+		case *ir.MulHigh:
+			cg.feat.wideInt = true
+			cg.feat.math = true
+			cg.feat.mathBits = true
+			scanExpr(ex.Left)
+			scanExpr(ex.Right)
 		case *ir.ConstFloat:
 			if goliteral.NeedsBits(ex.Val, ex.Ty.Kind) {
 				cg.feat.math = true
@@ -582,6 +600,10 @@ func (cg *codegen) goType(t ir.Type) string {
 		return "uint32"
 	case ir.TypeU64, ir.TypeU64LE, ir.TypeU64BE, ir.TypeBytes:
 		return "uint64"
+	case ir.TypeU128:
+		return "kdU128"
+	case ir.TypeI128:
+		return "kdI128"
 	case ir.TypeUsize:
 		return "uint64"
 	case ir.TypeI8:
@@ -671,6 +693,11 @@ func (cg *codegen) resErrGoType(t ir.Type) string {
 
 func (cg *codegen) emit() (string, error) {
 	cg.collectReachable()
+	if gowide.ModuleNeedsWideInt(cg.mod) {
+		cg.feat.wideInt = true
+		cg.feat.math = true
+		cg.feat.mathBits = true
+	}
 
 	// Ensure main() exit wrapper has os imported when needed.
 	if mf, ok := cg.funcs["main"]; ok {
@@ -712,6 +739,7 @@ func (cg *codegen) emitImports(b *strings.Builder) {
 	add(cg.feat.fmt, "fmt")
 	add(cg.feat.io, "io")
 	add(cg.feat.math, "math")
+	add(cg.feat.mathBits, "math/bits")
 	add(cg.feat.os, "os")
 	add(cg.feat.runtimePkg, "runtime")
 	add(cg.feat.strconv, "strconv")
@@ -732,6 +760,10 @@ func (cg *codegen) emitImports(b *strings.Builder) {
 }
 
 func (cg *codegen) emitRuntime(b *strings.Builder) {
+	if cg.feat.wideInt {
+		b.WriteString(gowide.RuntimeSource)
+		b.WriteByte('\n')
+	}
 	if cg.feat.simd {
 		b.WriteString(`type kdVec4f [4]float32
 type kdVec4i [4]int32
@@ -2235,6 +2267,8 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 			return fmt.Sprintf("%s(%d)", fe.cg.goType(x.Ty), x.Val), nil
 		}
 		return fe.cg.integerLiteral(x.Ty, x.Val), nil
+	case *ir.ConstInt128:
+		return fmt.Sprintf("%s{Lo: 0x%x, Hi: 0x%x}", fe.cg.goType(x.Ty), x.Bits.Lo, x.Bits.Hi), nil
 	case *ir.ConstFloat:
 		return goliteral.FloatExpr(x.Val, x.Ty.EffectiveKind()), nil
 	case *ir.ConstBool:
@@ -2260,6 +2294,9 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 		opd, err := fe.emitExpr(x.Operand, depth)
 		if err != nil {
 			return "", err
+		}
+		if x.Ty.Is128Bit() && (x.Op == "-" || x.Op == "~") {
+			return gowide.EmitUnary(x.Op, x.Ty, opd), nil
 		}
 		switch x.Op {
 		case "~":
@@ -2478,6 +2515,16 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 		return fe.emitMathUnary(x, depth)
 	case *ir.MathBinary:
 		return fe.emitMathBinary(x, depth)
+	case *ir.MulHigh:
+		l, err := fe.emitExpr(x.Left, depth)
+		if err != nil {
+			return "", err
+		}
+		r, err := fe.emitExpr(x.Right, depth)
+		if err != nil {
+			return "", err
+		}
+		return gowide.EmitMulHigh(x.Ty, l, r), nil
 	case *ir.ChanMake:
 		capVal, err := fe.emitExpr(x.Cap, depth)
 		if err != nil {
@@ -2554,6 +2601,9 @@ func (fe *fnEmit) emitShortCircuitWithTry(x *ir.Binary, depth int) (string, erro
 }
 
 func (fe *fnEmit) emitBinary(op string, lty, rty ir.Type, l, r string, outTy ir.Type) string {
+	if outTy.Is128Bit() || lty.Is128Bit() || rty.Is128Bit() {
+		return gowide.EmitBinary(op, outTy, lty, rty, l, r)
+	}
 	// Optional comparison with null/nil.
 	if lty.Kind == ir.TypeOptional && (op == "==" || op == "!=") && r == "nil" {
 		if op == "==" {
@@ -2596,6 +2646,9 @@ func (fe *fnEmit) emitBinary(op string, lty, rty ir.Type, l, r string, outTy ir.
 
 func (fe *fnEmit) emitCast(dst ir.Type, from ir.Expr, expr string) string {
 	src := fe.effType(from)
+	if dst.Is128Bit() || src.Is128Bit() {
+		return gowide.EmitCast(src, dst, expr)
+	}
 	if dst.Equal(src) {
 		return expr
 	}

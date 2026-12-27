@@ -172,6 +172,10 @@ const (
 	TypeStruct   // named struct
 	TypeEnum     // unboxed tagged enum
 	TypeTuple    // anonymous aligned tuple (T0, T1, ...)
+
+	// Appended 128-bit native-endian integers (preserve existing numeric identities above)
+	TypeI128
+	TypeU128
 )
 
 // Type represents a resolved static type in Kuda's Typed MIR.
@@ -202,6 +206,8 @@ var (
 	TyI16   = Type{Kind: TypeI16, Name: "i16"}
 	TyI32   = Type{Kind: TypeI32, Name: "i32"}
 	TyI64   = Type{Kind: TypeI64, Name: "i64"}
+	TyI128  = Type{Kind: TypeI128, Name: "i128"}
+	TyU128  = Type{Kind: TypeU128, Name: "u128"}
 	TyIsize = Type{Kind: TypeIsize, Name: "isize"}
 
 	TyF32 = Type{Kind: TypeF32, Name: "f32"}
@@ -316,6 +322,8 @@ func LookupPrimitive(name string) (Type, bool) {
 		return TyU32, true
 	case "u64":
 		return TyU64, true
+	case "u128":
+		return TyU128, true
 	case "usize":
 		return TyUsize, true
 	case "i8":
@@ -326,6 +334,8 @@ func LookupPrimitive(name string) (Type, bool) {
 		return TyI32, true
 	case "i64":
 		return TyI64, true
+	case "i128":
+		return TyI128, true
 	case "isize":
 		return TyIsize, true
 	case "f32":
@@ -468,6 +478,8 @@ func (k TypeKind) String() string {
 		return "u32"
 	case TypeU64:
 		return "u64"
+	case TypeU128:
+		return "u128"
 	case TypeUsize:
 		return "usize"
 	case TypeI8:
@@ -478,6 +490,8 @@ func (k TypeKind) String() string {
 		return "i32"
 	case TypeI64:
 		return "i64"
+	case TypeI128:
+		return "i128"
 	case TypeIsize:
 		return "isize"
 	case TypeF32:
@@ -589,8 +603,8 @@ func (t Type) IsByteArray() bool {
 
 func (t Type) IsInteger() bool {
 	switch t.EffectiveKind() {
-	case TypeU8, TypeU16, TypeU32, TypeU64, TypeUsize,
-		TypeI8, TypeI16, TypeI32, TypeI64, TypeIsize:
+	case TypeU8, TypeU16, TypeU32, TypeU64, TypeU128, TypeUsize,
+		TypeI8, TypeI16, TypeI32, TypeI64, TypeI128, TypeIsize:
 		return true
 	default:
 		return false
@@ -599,7 +613,7 @@ func (t Type) IsInteger() bool {
 
 func (t Type) IsSigned() bool {
 	switch t.EffectiveKind() {
-	case TypeI8, TypeI16, TypeI32, TypeI64, TypeIsize:
+	case TypeI8, TypeI16, TypeI32, TypeI64, TypeI128, TypeIsize:
 		return true
 	default:
 		return false
@@ -621,6 +635,15 @@ func (t Type) IsNumeric() bool {
 func (t Type) Is64Bit() bool {
 	switch t.EffectiveKind() {
 	case TypeU64, TypeI64, TypeF64:
+		return true
+	default:
+		return false
+	}
+}
+
+func (t Type) Is128Bit() bool {
+	switch t.EffectiveKind() {
+	case TypeU128, TypeI128:
 		return true
 	default:
 		return false
@@ -729,6 +752,8 @@ func TypeSizeAlign(t Type, ptrSize uint32, structs map[string]*StructDef, enums 
 	case TypeU64, TypeI64, TypeF64, TypeU64LE, TypeI64LE, TypeU64BE, TypeI64BE,
 		TypeDuration, TypeBytes, TypeMoney:
 		return 8, 8, true
+	case TypeI128, TypeU128:
+		return 16, 8, true
 	case TypeUsize, TypeIsize, TypePtr, TypeRef, TypeChan, TypeAny:
 		return ptrSize, ptrSize, true
 	case TypeSlice, TypeStr:

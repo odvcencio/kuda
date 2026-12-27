@@ -9,6 +9,7 @@ import (
 	"github.com/odvcencio/kuda/emit/internal/gocleanup"
 	"github.com/odvcencio/kuda/emit/internal/goliteral"
 	"github.com/odvcencio/kuda/emit/internal/goview"
+	"github.com/odvcencio/kuda/emit/internal/gowide"
 	"github.com/odvcencio/kuda/emit/internal/parfor"
 	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
@@ -101,6 +102,8 @@ const (
 				if !goliteral.NeedsBits(c.ValF64, c.Type.Kind) {
 					fmt.Fprintf(&b, "\t%s %s = %s\n", cName, goTypeString(c.Type, ctx), goliteral.Float(c.ValF64, c.Type.Kind))
 				}
+			case c.Type.Is128Bit():
+				// Emitted as var below because Go const cannot hold struct literals.
 			case c.Type.IsSigned():
 				fmt.Fprintf(&b, "\t%s %s = %d\n", cName, goTypeString(c.Type, ctx), c.ValI64)
 			default:
@@ -115,6 +118,9 @@ const (
 	for _, c := range ctx.mod.Consts {
 		if c.Type.IsFloat() && goliteral.NeedsBits(c.ValF64, c.Type.Kind) {
 			fmt.Fprintf(&b, "var %s = %s\n", ExportGoName(c.Name), goliteral.Float(c.ValF64, c.Type.Kind))
+		}
+		if c.Type.Is128Bit() {
+			fmt.Fprintf(&b, "var %s = %s{Lo: 0x%x, Hi: 0x%x}\n", ExportGoName(c.Name), goTypeString(c.Type, ctx), c.ValU64, c.ValU64Hi)
 		}
 	}
 
@@ -338,6 +344,10 @@ func goTypeString(t ir.Type, ctx *emitContext) string {
 		return "uint64"
 	case ir.TypeI64, ir.TypeI64LE, ir.TypeI64BE, ir.TypeDuration, ir.TypeMoney:
 		return "int64"
+	case ir.TypeU128:
+		return "kdU128"
+	case ir.TypeI128:
+		return "kdI128"
 	case ir.TypeUsize:
 		return "uintptr"
 	case ir.TypeIsize:
@@ -440,7 +450,8 @@ func renderPureGoMIRFile(ctx *emitContext) string {
 	useCancel := moduleUsesCancelOps(ctx)
 	useDisk := moduleUsesDiskOps(ctx)
 	useTime := moduleUsesTimePkg(ctx)
-	if useMoney {
+	useWideInt := gowide.ModuleNeedsWideInt(ctx.mod)
+	if useMoney || useWideInt {
 		imports = append(imports, `"math/bits"`)
 	}
 	if useStr {
@@ -504,6 +515,9 @@ func renderPureGoMIRFile(ctx *emitContext) string {
 	}
 	if useDisk {
 		b.WriteString(pureGoDiskBudgetHelper)
+	}
+	if useWideInt {
+		b.WriteString(gowide.RuntimeSource)
 	}
 
 	// Built-in 4x8-lane IEEE-754 tree-reduced float32 dot product matching `__kd_dot32_tree_f32` bit-for-bit:
@@ -1149,6 +1163,9 @@ func renderGoMemStoreSlice(kind ir.TypeKind, sl, v string) string {
 		return fmt.Sprintf("binary.LittleEndian.PutUint32(%s, uint32(%s))", sl, v)
 	case ir.TypeU64, ir.TypeU64LE, ir.TypeI64, ir.TypeI64LE:
 		return fmt.Sprintf("binary.LittleEndian.PutUint64(%s, uint64(%s))", sl, v)
+	case ir.TypeU128, ir.TypeI128:
+		return fmt.Sprintf("func(b []byte, x %s) { binary.LittleEndian.PutUint64(b[0:8], x.Lo); binary.LittleEndian.PutUint64(b[8:16], x.Hi) }(%s, %s)",
+			map[ir.TypeKind]string{ir.TypeU128: "kdU128", ir.TypeI128: "kdI128"}[kind], sl, v)
 	case ir.TypeU16BE, ir.TypeI16BE:
 		return fmt.Sprintf("binary.BigEndian.PutUint16(%s, uint16(%s))", sl, v)
 	case ir.TypeU32BE, ir.TypeI32BE:
@@ -1285,6 +1302,8 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 			return fmt.Sprintf("%s(%d)", goT, signedConstValue(ex.Ty, ex.Val))
 		}
 		return fmt.Sprintf("%s(0x%x)", goT, ex.Val)
+	case *ir.ConstInt128:
+		return fmt.Sprintf("%s{Lo: 0x%x, Hi: 0x%x}", goTypeString(ex.Ty, sc.ctx), ex.Bits.Lo, ex.Bits.Hi)
 
 	case *ir.ConstFloat:
 		return goliteral.FloatExpr(ex.Val, ex.Ty.EffectiveKind())
@@ -1323,6 +1342,9 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 		return "0"
 
 	case *ir.Unary:
+		if ex.Ty.Is128Bit() && (ex.Op == "-" || ex.Op == "~") {
+			return gowide.EmitUnary(ex.Op, ex.Ty, renderGoExpr(ex.Operand, sc))
+		}
 		switch ex.Op {
 		case "~":
 			return fmt.Sprintf("(^%s)", renderGoExpr(ex.Operand, sc))
@@ -1353,6 +1375,9 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 		}
 		l := renderGoExpr(ex.Left, sc)
 		r := renderGoExpr(ex.Right, sc)
+		if ex.Ty.Is128Bit() || ex.Left.Type().Is128Bit() || ex.Right.Type().Is128Bit() {
+			return gowide.EmitBinary(ex.Op, ex.Ty, ex.Left.Type(), ex.Right.Type(), l, r)
+		}
 		switch ex.Op {
 		case "&&", "||":
 			return fmt.Sprintf("(%s %s %s)", renderGoCond(ex.Left, sc), ex.Op, renderGoCond(ex.Right, sc))
@@ -1387,6 +1412,9 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 		}
 
 	case *ir.Cast:
+		if ex.DstTy.Is128Bit() || ex.Src.Type().Is128Bit() {
+			return gowide.EmitCast(ex.Src.Type(), ex.DstTy, renderGoExpr(ex.Src, sc))
+		}
 		return fmt.Sprintf("%s(%s)", goTypeString(ex.DstTy, sc.ctx), renderGoExpr(ex.Src, sc))
 
 	case *ir.FieldGet:
@@ -1555,6 +1583,8 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 			return fmt.Sprintf("func() %s { x, y := %s, %s; if x > y { return x }; return y }()",
 				goTypeString(ex.Ty, sc.ctx), a, b)
 		}
+	case *ir.MulHigh:
+		return gowide.EmitMulHigh(ex.Ty, renderGoExpr(ex.Left, sc), renderGoExpr(ex.Right, sc))
 
 	case *ir.ChanMake:
 		chanGo := goTypeString(ex.Ty, sc.ctx)
@@ -1592,6 +1622,10 @@ func renderGoMemLoad(kind ir.TypeKind, ty ir.Type, sl string, sc *goFuncScope) s
 		return fmt.Sprintf("binary.LittleEndian.Uint64(%s)", sl)
 	case ir.TypeI64, ir.TypeI64LE:
 		return fmt.Sprintf("int64(binary.LittleEndian.Uint64(%s))", sl)
+	case ir.TypeU128:
+		return fmt.Sprintf("func(b []byte) kdU128 { return kdU128{Lo: binary.LittleEndian.Uint64(b[0:8]), Hi: binary.LittleEndian.Uint64(b[8:16])} }(%s)", sl)
+	case ir.TypeI128:
+		return fmt.Sprintf("func(b []byte) kdI128 { return kdI128{Lo: binary.LittleEndian.Uint64(b[0:8]), Hi: binary.LittleEndian.Uint64(b[8:16])} }(%s)", sl)
 	case ir.TypeU16BE:
 		return fmt.Sprintf("binary.BigEndian.Uint16(%s)", sl)
 	case ir.TypeI16BE:

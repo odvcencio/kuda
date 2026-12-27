@@ -553,8 +553,8 @@ func Grammar() *gg.Grammar {
 
 	g.Define("primitive_type", gg.Choice(
 		gg.Str("void"), gg.Str("bool"),
-		gg.Str("u8"), gg.Str("u16"), gg.Str("u32"), gg.Str("u64"), gg.Str("usize"),
-		gg.Str("i8"), gg.Str("i16"), gg.Str("i32"), gg.Str("i64"), gg.Str("isize"),
+		gg.Str("u8"), gg.Str("u16"), gg.Str("u32"), gg.Str("u64"), gg.Str("u128"), gg.Str("usize"),
+		gg.Str("i8"), gg.Str("i16"), gg.Str("i32"), gg.Str("i64"), gg.Str("i128"), gg.Str("isize"),
 		gg.Str("f32"), gg.Str("f64"),
 		gg.Str("u16le"), gg.Str("u32le"), gg.Str("u64le"),
 		gg.Str("i16le"), gg.Str("i32le"), gg.Str("i64le"),
@@ -1230,8 +1230,8 @@ func Grammar() *gg.Grammar {
 			gg.Pat(`[0-9][0-9_]*`),
 		),
 		gg.Optional(gg.Choice(
-			gg.Str("u8"), gg.Str("u16"), gg.Str("u32"), gg.Str("u64"), gg.Str("usize"),
-			gg.Str("i8"), gg.Str("i16"), gg.Str("i32"), gg.Str("i64"), gg.Str("isize"),
+			gg.Str("u8"), gg.Str("u16"), gg.Str("u32"), gg.Str("u64"), gg.Str("u128"), gg.Str("usize"),
+			gg.Str("i8"), gg.Str("i16"), gg.Str("i32"), gg.Str("i64"), gg.Str("i128"), gg.Str("isize"),
 		)),
 	)))
 

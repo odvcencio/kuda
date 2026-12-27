@@ -76,6 +76,7 @@ func EmitArtifact(rawMod *ir.Module, opts ...Options) (*Artifact, error) {
 	}
 
 	mod := rawMod.DCE(ir.TargetWasm32, opt.OnlyExports...)
+	mod = lowerWideIntModule(mod)
 
 	layout, err := ir.LayoutForTarget(mod, 4)
 	if err != nil {

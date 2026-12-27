@@ -858,6 +858,9 @@ func (sc *fsScanner) scanExpr(ex ir.Expr, pos ir.Pos) {
 	case *ir.MathBinary:
 		sc.scanExpr(x.A, pos)
 		sc.scanExpr(x.B, pos)
+	case *ir.MulHigh:
+		sc.scanExpr(x.Left, pos)
+		sc.scanExpr(x.Right, pos)
 	case *ir.Call:
 		for _, a := range x.Args {
 			sc.scanExpr(a, pos)
@@ -914,6 +917,8 @@ func isNonZeroConst(ex ir.Expr) bool {
 	switch c := ex.(type) {
 	case *ir.ConstInt:
 		return c.Val != 0
+	case *ir.ConstInt128:
+		return !c.Bits.IsZero()
 	case *ir.ConstFloat:
 		return c.Val != 0
 	default:

@@ -188,6 +188,8 @@ func canLowerExprToC23Visited(e ir.Expr, ctx *emitContext, visiting map[string]b
 		return canLowerExprToC23Visited(ex.Arg, ctx, visiting)
 	case *ir.MathBinary:
 		return canLowerExprToC23Visited(ex.A, ctx, visiting) && canLowerExprToC23Visited(ex.B, ctx, visiting)
+	case *ir.ConstInt128, *ir.MulHigh:
+		return false
 	case *ir.Call:
 		if isBuiltinC23Intrinsic(ex.FuncName) {
 			for _, a := range ex.Args {

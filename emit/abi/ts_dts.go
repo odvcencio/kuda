@@ -74,7 +74,7 @@ func tsType(t ir.Type) string {
 		return "void"
 	case ir.TypeBool:
 		return "boolean"
-	case ir.TypeU64, ir.TypeI64, ir.TypeU64LE, ir.TypeI64LE, ir.TypeU64BE, ir.TypeI64BE,
+	case ir.TypeU64, ir.TypeI64, ir.TypeU128, ir.TypeI128, ir.TypeU64LE, ir.TypeI64LE, ir.TypeU64BE, ir.TypeI64BE,
 		ir.TypeDuration, ir.TypeBytes, ir.TypeMoney, ir.TypeResult:
 		return "bigint"
 	case ir.TypeStr:

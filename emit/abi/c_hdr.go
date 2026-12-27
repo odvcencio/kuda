@@ -20,6 +20,18 @@ func emitCHeader(ctx *layoutCtx) []byte {
 		b.WriteString("KD_ABI_ASSERT(sizeof(kd_slice_u8) == 16, \"kd_slice_u8 size mismatch\");\n")
 		b.WriteString("KD_ABI_ASSERT(sizeof(kd_str) == 16, \"kd_str size mismatch\");\n\n")
 	}
+	if moduleNeedsWideIntTypes(ctx) {
+		b.WriteString("typedef struct kd_u128 { uint64_t lo; uint64_t hi; } kd_u128;\n")
+		b.WriteString("typedef struct kd_i128 { uint64_t lo; uint64_t hi; } kd_i128;\n")
+		b.WriteString("KD_ABI_ASSERT(sizeof(kd_u128) == 16, \"kd_u128 size mismatch\");\n")
+		b.WriteString("KD_ABI_ASSERT(KD_ABI_ALIGNOF(kd_u128) == 8, \"kd_u128 align mismatch\");\n")
+		b.WriteString("KD_ABI_ASSERT(offsetof(kd_u128, lo) == 0, \"kd_u128.lo offset mismatch\");\n")
+		b.WriteString("KD_ABI_ASSERT(offsetof(kd_u128, hi) == 8, \"kd_u128.hi offset mismatch\");\n")
+		b.WriteString("KD_ABI_ASSERT(sizeof(kd_i128) == 16, \"kd_i128 size mismatch\");\n")
+		b.WriteString("KD_ABI_ASSERT(KD_ABI_ALIGNOF(kd_i128) == 8, \"kd_i128 align mismatch\");\n")
+		b.WriteString("KD_ABI_ASSERT(offsetof(kd_i128, lo) == 0, \"kd_i128.lo offset mismatch\");\n")
+		b.WriteString("KD_ABI_ASSERT(offsetof(kd_i128, hi) == 8, \"kd_i128.hi offset mismatch\");\n\n")
+	}
 
 	// Enums with exact repr width.
 	for _, ed := range ctx.enums {
@@ -145,6 +157,33 @@ func moduleNeedsSliceTypes(ctx *layoutCtx) bool {
 	return false
 }
 
+func moduleNeedsWideIntTypes(ctx *layoutCtx) bool {
+	check := func(t ir.Type) bool {
+		for t.Kind == ir.TypeArray && t.Elem != nil {
+			t = *t.Elem
+		}
+		return t.Kind == ir.TypeI128 || t.Kind == ir.TypeU128
+	}
+	for _, sd := range ctx.structs {
+		for _, fl := range sd.Fields {
+			if check(fl.Type) {
+				return true
+			}
+		}
+	}
+	for _, fn := range ctx.funcs {
+		if check(fn.Ret) {
+			return true
+		}
+		for _, p := range fn.Params {
+			if check(p.Type) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func cTypeKind(k ir.TypeKind) string {
 	switch k {
 	case ir.TypeBool:
@@ -165,6 +204,10 @@ func cTypeKind(k ir.TypeKind) string {
 		return "uint64_t"
 	case ir.TypeI64, ir.TypeI64LE, ir.TypeI64BE, ir.TypeDuration, ir.TypeBytes, ir.TypeMoney:
 		return "int64_t"
+	case ir.TypeU128:
+		return "kd_u128"
+	case ir.TypeI128:
+		return "kd_i128"
 	case ir.TypeUsize:
 		return "size_t"
 	case ir.TypeIsize:

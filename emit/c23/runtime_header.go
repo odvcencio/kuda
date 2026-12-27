@@ -24,6 +24,7 @@ type runtimeFeatures struct {
 	needAtomics   bool
 	needMmap      bool
 	needBudget    bool
+	needWideInt   bool
 }
 
 // emitRuntimePreamble writes the hermetic, zero-heap-allocation C23 runtime header
@@ -466,6 +467,9 @@ func emitRuntimePreamble(b *strings.Builder, mod *ir.Module, needSandbox, needCo
 	}
 	if feat.needOSIO {
 		emitOSIORuntime(b)
+	}
+	if feat.needWideInt {
+		emitWideIntRuntime(b)
 	}
 
 	if needSandbox {

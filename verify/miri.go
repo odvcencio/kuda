@@ -39,6 +39,7 @@ type MiriValue struct {
 	Kind      MiriValueKind
 	Int       int64
 	Uint      uint64
+	Hi        uint64 // high 64-bit limb for i128/u128 values
 	Float     float64
 	Bool      bool
 	Str       string
@@ -884,6 +885,11 @@ func (vm *miriVM) evalExpr(fr *miriFrame, e ir.Expr, pos ir.Pos) (MiriValue, boo
 			return MiriValue{Kind: MiriInt, Int: int64(x.Val), Ty: x.Ty}, true
 		}
 		return MiriValue{Kind: MiriUint, Uint: x.Val, Ty: x.Ty}, true
+	case *ir.ConstInt128:
+		if x.Ty.IsSigned() {
+			return MiriValue{Kind: MiriInt, Int: int64(x.Bits.Lo), Uint: x.Bits.Lo, Hi: x.Bits.Hi, Ty: x.Ty}, true
+		}
+		return MiriValue{Kind: MiriUint, Uint: x.Bits.Lo, Int: int64(x.Bits.Lo), Hi: x.Bits.Hi, Ty: x.Ty}, true
 	case *ir.ConstFloat:
 		return miriFloat(x.Val, x.Ty), true
 	case *ir.ConstBool:
@@ -1178,6 +1184,33 @@ func (vm *miriVM) evalExpr(fr *miriFrame, e ir.Expr, pos ir.Pos) (MiriValue, boo
 			return MiriValue{}, false
 		}
 		return vm.mathValue(fn.Name, pos, x.Op, x.Ty, a, b)
+	case *ir.MulHigh:
+		a, ok := vm.evalExpr(fr, x.Left, pos)
+		if !ok || !vm.checkInitialized(fn.Name, pos, a, "mul_hi lhs") {
+			return MiriValue{}, false
+		}
+		b, ok := vm.evalExpr(fr, x.Right, pos)
+		if !ok || !vm.checkInitialized(fn.Name, pos, b, "mul_hi rhs") {
+			return MiriValue{}, false
+		}
+		if x.Ty.Is128Bit() {
+			au, bu := asUint128(a), asUint128(b)
+			var res ir.Uint128
+			if x.Ty.IsSigned() {
+				res = au.MulHighS(bu)
+				return MiriValue{Kind: MiriInt, Int: int64(res.Lo), Uint: res.Lo, Hi: res.Hi, Ty: x.Ty}, true
+			}
+			res = au.MulHighU(bu)
+			return MiriValue{Kind: MiriUint, Uint: res.Lo, Int: int64(res.Lo), Hi: res.Hi, Ty: x.Ty}, true
+		}
+		if x.Ty.IsSigned() {
+			au, bu := ir.Uint128FromInt64(asInt64(a)), ir.Uint128FromInt64(asInt64(b))
+			prod := au.Mul(bu)
+			return MiriValue{Kind: MiriInt, Int: int64(prod.Hi), Uint: prod.Hi, Ty: x.Ty}, true
+		}
+		au, bu := ir.Uint128{Lo: uint64(asInt64(a))}, ir.Uint128{Lo: uint64(asInt64(b))}
+		prod := au.Mul(bu)
+		return MiriValue{Kind: MiriUint, Uint: prod.Hi, Int: int64(prod.Hi), Ty: x.Ty}, true
 	case *ir.Cast:
 		src, ok := vm.evalExpr(fr, x.Src, pos)
 		if !ok || !vm.checkInitialized(fn.Name, pos, src, "cast operand") {
@@ -1189,6 +1222,23 @@ func (vm *miriVM) evalExpr(fr *miriFrame, e ir.Expr, pos ir.Pos) (MiriValue, boo
 				return MiriValue{}, false
 			}
 			return MiriValue{Kind: MiriEnum, Discrim: d, Int: d, EnumName: x.DstTy.Name, Ty: x.DstTy}, true
+		}
+		if src.Kind == MiriFloat && x.DstTy.Is128Bit() {
+			var u ir.Uint128
+			var ok bool
+			if x.DstTy.IsSigned() {
+				u, ok = ir.FloatToInt128(src.Float)
+			} else {
+				u, ok = ir.FloatToUint128(src.Float)
+			}
+			if !ok {
+				vm.fail(DiagMIRIUB, "float_to_int_overflow", fn.Name, pos, "float-to-128-bit conversion out of range or non-finite")
+				return MiriValue{}, false
+			}
+			if x.DstTy.IsSigned() {
+				return MiriValue{Kind: MiriInt, Int: int64(u.Lo), Uint: u.Lo, Hi: u.Hi, Ty: x.DstTy}, true
+			}
+			return MiriValue{Kind: MiriUint, Uint: u.Lo, Int: int64(u.Lo), Hi: u.Hi, Ty: x.DstTy}, true
 		}
 		return castMiriValue(src, x.DstTy), true
 	case *ir.Unary:
@@ -1300,6 +1350,18 @@ func (vm *miriVM) evalExpr(fr *miriFrame, e ir.Expr, pos ir.Pos) (MiriValue, boo
 			if opV.Kind == MiriFloat {
 				return miriFloat(-opV.Float, x.Ty), true
 			}
+			if x.Ty.Is128Bit() {
+				u := asUint128(opV)
+				if vm.cfg.StrictOverflow && isSignedType(x.Ty) && u.Eq(ir.MinInt128) {
+					vm.fail(DiagMIRIUB, "signed_overflow", fn.Name, pos, "signed negation overflow on i128 MIN")
+					return MiriValue{}, false
+				}
+				n := u.Neg()
+				if isSignedType(x.Ty) {
+					return MiriValue{Kind: MiriInt, Int: int64(n.Lo), Uint: n.Lo, Hi: n.Hi, Ty: x.Ty}, true
+				}
+				return MiriValue{Kind: MiriUint, Uint: n.Lo, Int: int64(n.Lo), Hi: n.Hi, Ty: x.Ty}, true
+			}
 			v := asInt64(opV)
 			if vm.cfg.StrictOverflow && isSignedType(x.Ty) && v == minSigned(x.Ty) {
 				vm.fail(DiagMIRIUB, "signed_overflow", fn.Name, pos, "signed negation overflow on %d", v)
@@ -1307,10 +1369,17 @@ func (vm *miriVM) evalExpr(fr *miriFrame, e ir.Expr, pos ir.Pos) (MiriValue, boo
 			}
 			return castMiriValue(MiriValue{Kind: MiriInt, Int: -v}, x.Ty), true
 		case "~":
+			if x.Ty.Is128Bit() {
+				n := asUint128(opV).Not()
+				if isSignedType(x.Ty) {
+					return MiriValue{Kind: MiriInt, Int: int64(n.Lo), Uint: n.Lo, Hi: n.Hi, Ty: x.Ty}, true
+				}
+				return MiriValue{Kind: MiriUint, Uint: n.Lo, Int: int64(n.Lo), Hi: n.Hi, Ty: x.Ty}, true
+			}
 			v := ^asInt64(opV)
 			return castMiriValue(MiriValue{Kind: MiriInt, Int: v, Ty: x.Ty}, x.Ty), true
 		case "!":
-			return MiriValue{Kind: MiriBool, Bool: !opV.Bool && opV.Int == 0 && opV.Uint == 0, Ty: ir.TyBool}, true
+			return MiriValue{Kind: MiriBool, Bool: !opV.Bool && opV.Int == 0 && opV.Uint == 0 && opV.Hi == 0, Ty: ir.TyBool}, true
 		}
 		vm.fail(DiagMIRIUB, "unsupported_unary", fn.Name, pos, "unsupported unary op %q", x.Op)
 		return MiriValue{}, false
@@ -1369,6 +1438,9 @@ func (vm *miriVM) evalExpr(fr *miriFrame, e ir.Expr, pos ir.Pos) (MiriValue, boo
 func (vm *miriVM) evalBinary(fnName string, pos ir.Pos, op string, ty ir.Type, l, r MiriValue) (MiriValue, bool) {
 	if l.Kind == MiriFloat || r.Kind == MiriFloat {
 		return vm.floatBinary(fnName, pos, op, ty, l, r)
+	}
+	if ty.Is128Bit() || l.Ty.Is128Bit() || r.Ty.Is128Bit() {
+		return vm.evalBinary128(fnName, pos, op, ty, l, r)
 	}
 
 	lv, rv := asInt64(l), asInt64(r)
@@ -1710,10 +1782,37 @@ func (vm *miriVM) evalCall(fr *miriFrame, c *ir.Call, pos ir.Pos) (MiriValue, bo
 
 func castMiriValue(v MiriValue, dst ir.Type) MiriValue {
 	if dst.IsFloat() {
+		if v.Ty.Is128Bit() {
+			u := asUint128(v)
+			if v.Ty.IsSigned() {
+				return miriFloat(u.Int128ToFloat(dst), dst)
+			}
+			return miriFloat(u.Uint128ToFloat(dst), dst)
+		}
 		return miriFloat(numericFloat(v, dst), dst)
 	}
 	if dst.Kind == ir.TypeBool {
-		return MiriValue{Kind: MiriBool, Ty: dst, Bool: asInt64(v) != 0 || v.Float != 0}
+		return MiriValue{Kind: MiriBool, Ty: dst, Bool: asInt64(v) != 0 || v.Hi != 0 || v.Float != 0}
+	}
+	if dst.Is128Bit() {
+		var u ir.Uint128
+		if v.Kind == MiriFloat {
+			var ok bool
+			if dst.IsSigned() {
+				u, ok = ir.FloatToInt128(v.Float)
+			} else {
+				u, ok = ir.FloatToUint128(v.Float)
+			}
+			if !ok {
+				u = ir.Uint128{}
+			}
+		} else {
+			u = asUint128(v)
+		}
+		if dst.IsSigned() {
+			return MiriValue{Kind: MiriInt, Int: int64(u.Lo), Uint: u.Lo, Hi: u.Hi, Ty: dst}
+		}
+		return MiriValue{Kind: MiriUint, Uint: u.Lo, Int: int64(u.Lo), Hi: u.Hi, Ty: dst}
 	}
 	if v.Kind == MiriFloat && dst.IsInteger() {
 		if dst.IsUnsigned() {
@@ -1747,6 +1846,139 @@ func castMiriValue(v MiriValue, dst ir.Type) MiriValue {
 	}
 }
 
+func asUint128(v MiriValue) ir.Uint128 {
+	if v.Ty.Is128Bit() {
+		if v.Kind == MiriUint {
+			return ir.Uint128{Lo: v.Uint, Hi: v.Hi}
+		}
+		return ir.Uint128{Lo: uint64(v.Int), Hi: v.Hi}
+	}
+	if v.Ty.IsSigned() {
+		return ir.Uint128FromInt64(asInt64(v))
+	}
+	return ir.Uint128{Lo: uint64(asInt64(v))}
+}
+
+func (vm *miriVM) evalBinary128(fnName string, pos ir.Pos, op string, ty ir.Type, l, r MiriValue) (MiriValue, bool) {
+	signed := ty.IsSigned()
+	if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+		signed = l.Ty.IsSigned() || r.Ty.IsSigned()
+		if l.Ty.IsUnsigned() || r.Ty.IsUnsigned() {
+			signed = false
+		}
+	}
+	lu, ru := asUint128(l), asUint128(r)
+	mk := func(u ir.Uint128) MiriValue {
+		if ty.IsSigned() {
+			return MiriValue{Kind: MiriInt, Int: int64(u.Lo), Uint: u.Lo, Hi: u.Hi, Ty: ty}
+		}
+		return MiriValue{Kind: MiriUint, Uint: u.Lo, Int: int64(u.Lo), Hi: u.Hi, Ty: ty}
+	}
+	switch op {
+	case "+":
+		res := lu.Add(ru)
+		if vm.cfg.StrictOverflow && signed && lu.IsNeg() == ru.IsNeg() && res.IsNeg() != lu.IsNeg() {
+			vm.fail(DiagMIRIUB, "signed_overflow", fnName, pos, "signed i128 addition overflow")
+			return MiriValue{}, false
+		}
+		return mk(res), true
+	case "-":
+		res := lu.Sub(ru)
+		if vm.cfg.StrictOverflow && signed && lu.IsNeg() != ru.IsNeg() && res.IsNeg() != lu.IsNeg() {
+			vm.fail(DiagMIRIUB, "signed_overflow", fnName, pos, "signed i128 subtraction overflow")
+			return MiriValue{}, false
+		}
+		return mk(res), true
+	case "*":
+		res := lu.Mul(ru)
+		if vm.cfg.StrictOverflow && signed {
+			hi := lu.MulHighS(ru)
+			signFill := uint64(0)
+			if res.IsNeg() {
+				signFill = ^uint64(0)
+			}
+			if hi.Lo != signFill || hi.Hi != signFill {
+				vm.fail(DiagMIRIUB, "signed_overflow", fnName, pos, "signed i128 multiplication overflow")
+				return MiriValue{}, false
+			}
+		}
+		return mk(res), true
+	case "/":
+		if ru.IsZero() {
+			vm.fail(DiagMIRIUB, "div_zero", fnName, pos, "division by zero")
+			return MiriValue{}, false
+		}
+		if signed {
+			q, _, _, ov := lu.DivModS(ru)
+			if ov {
+				vm.fail(DiagMIRIUB, "signed_overflow", fnName, pos, "signed i128 division overflow: MIN / -1")
+				return MiriValue{}, false
+			}
+			return mk(q), true
+		}
+		q, _, _ := lu.DivModU(ru)
+		return mk(q), true
+	case "%":
+		if ru.IsZero() {
+			vm.fail(DiagMIRIUB, "div_zero", fnName, pos, "modulo by zero")
+			return MiriValue{}, false
+		}
+		if signed {
+			_, rem, _, ov := lu.DivModS(ru)
+			if ov {
+				return mk(ir.Uint128{}), true
+			}
+			return mk(rem), true
+		}
+		_, rem, _ := lu.DivModU(ru)
+		return mk(rem), true
+	case "<<", ">>":
+		if ru.Hi != 0 || ru.Lo >= 128 {
+			vm.fail(DiagMIRIUB, "shift_overflow", fnName, pos, "shift count out of range [0, 128)")
+			return MiriValue{}, false
+		}
+		if op == "<<" {
+			return mk(lu.Shl(uint(ru.Lo))), true
+		}
+		if signed {
+			return mk(lu.ShrS(uint(ru.Lo))), true
+		}
+		return mk(lu.ShrU(uint(ru.Lo))), true
+	case "&":
+		return mk(lu.And(ru)), true
+	case "|":
+		return mk(lu.Or(ru)), true
+	case "^":
+		return mk(lu.Xor(ru)), true
+	case "==":
+		return MiriValue{Kind: MiriBool, Bool: lu.Eq(ru), Ty: ir.TyBool}, true
+	case "!=":
+		return MiriValue{Kind: MiriBool, Bool: !lu.Eq(ru), Ty: ir.TyBool}, true
+	case "<":
+		if signed {
+			return MiriValue{Kind: MiriBool, Bool: lu.CmpS(ru) < 0, Ty: ir.TyBool}, true
+		}
+		return MiriValue{Kind: MiriBool, Bool: lu.CmpU(ru) < 0, Ty: ir.TyBool}, true
+	case "<=":
+		if signed {
+			return MiriValue{Kind: MiriBool, Bool: lu.CmpS(ru) <= 0, Ty: ir.TyBool}, true
+		}
+		return MiriValue{Kind: MiriBool, Bool: lu.CmpU(ru) <= 0, Ty: ir.TyBool}, true
+	case ">":
+		if signed {
+			return MiriValue{Kind: MiriBool, Bool: lu.CmpS(ru) > 0, Ty: ir.TyBool}, true
+		}
+		return MiriValue{Kind: MiriBool, Bool: lu.CmpU(ru) > 0, Ty: ir.TyBool}, true
+	case ">=":
+		if signed {
+			return MiriValue{Kind: MiriBool, Bool: lu.CmpS(ru) >= 0, Ty: ir.TyBool}, true
+		}
+		return MiriValue{Kind: MiriBool, Bool: lu.CmpU(ru) >= 0, Ty: ir.TyBool}, true
+	}
+	vm.fail(DiagMIRIUB, "unsupported_binary", fnName, pos, "unsupported binary operation %q on 128-bit integer", op)
+	return MiriValue{}, false
+}
+
 func asInt64(v MiriValue) int64 {
 	switch v.Kind {
 	case MiriInt:
@@ -1777,6 +2009,8 @@ func typeBitWidth(t ir.Type) int {
 		return 16
 	case ir.TypeI32, ir.TypeU32, ir.TypeI32LE, ir.TypeU32LE, ir.TypeI32BE, ir.TypeU32BE:
 		return 32
+	case ir.TypeI128, ir.TypeU128:
+		return 128
 	default:
 		return 64
 	}

@@ -379,7 +379,7 @@ func (s *rtScan) exprs(live int64, es ...ir.Expr) {
 	walk := func(args ...ir.Expr) { s.exprs(live, args...) }
 	for _, e := range es {
 		switch v := e.(type) {
-		case nil, *ir.ConstInt, *ir.ConstBool, *ir.ConstFloat, *ir.ConstStr, *ir.ConstBytes, *ir.ConstNull, *ir.LocalGet, *ir.GlobalGet:
+		case nil, *ir.ConstInt, *ir.ConstInt128, *ir.ConstBool, *ir.ConstFloat, *ir.ConstStr, *ir.ConstBytes, *ir.ConstNull, *ir.LocalGet, *ir.GlobalGet:
 		case *ir.Call:
 			walk(v.Args...)
 			s.call(v, live)
@@ -423,6 +423,8 @@ func (s *rtScan) exprs(live int64, es ...ir.Expr) {
 			walk(v.Arg)
 		case *ir.MathBinary:
 			walk(v.A, v.B)
+		case *ir.MulHigh:
+			walk(v.Left, v.Right)
 		case *ir.SimdOp:
 			walk(v.Args...)
 		case *ir.ChanMake:

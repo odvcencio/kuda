@@ -1599,7 +1599,7 @@ func arrayLiteralType(e *ExprHIR, hint, first string) string {
 }
 
 func intLiteralType(lit string) string {
-	for _, suf := range []string{"usize", "isize", "u64", "u32", "u16", "u8", "i64", "i32", "i16", "i8"} {
+	for _, suf := range []string{"usize", "isize", "u128", "i128", "u64", "u32", "u16", "u8", "i64", "i32", "i16", "i8"} {
 		if strings.HasSuffix(lit, suf) {
 			return suf
 		}
@@ -1768,7 +1768,7 @@ func isBuiltinType(t string) bool {
 func isBuiltinFunc(name string) bool {
 	switch name {
 	case "println", "print", "eprintln", "eprint", "assert", "assert_eq", "clunk", "some", "len", "min", "max",
-		"money_mul_bps", "vec4f", "vec4i", "vec16u8", "timeout":
+		"money_mul_bps", "vec4f", "vec4i", "vec16u8", "timeout", "mul_hi", "mul_wide":
 		return true
 	}
 	return false

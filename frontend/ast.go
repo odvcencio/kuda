@@ -697,8 +697,9 @@ func (e *DotEnumExpr) ExprPos() ir.Pos { return e.Pos }
 type IntLitExpr struct {
 	Pos    ir.Pos
 	Raw    string
-	Val    uint64
-	Suffix string // optional "u32", "i64", etc.
+	Val    uint64 // low 64-bit limb
+	Hi     uint64 // high 64-bit limb for 128-bit literals
+	Suffix string // optional "u32", "i64", "i128", "u128", etc.
 }
 
 func (e *IntLitExpr) ExprPos() ir.Pos { return e.Pos }

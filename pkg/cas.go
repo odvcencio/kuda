@@ -423,6 +423,9 @@ func collectFuncDeps(fn *ir.Func) (callees, structs, enums []string) {
 		case *ir.MathBinary:
 			scanExpr(x.A)
 			scanExpr(x.B)
+		case *ir.MulHigh:
+			scanExpr(x.Left)
+			scanExpr(x.Right)
 		case *ir.ChanMake:
 			scanExpr(x.Cap)
 		case *ir.RecvExpr:
@@ -761,6 +764,14 @@ func casHashExpr(b *strings.Builder, e ir.Expr) {
 	switch x := e.(type) {
 	case *ir.ConstInt:
 		fmt.Fprintf(b, "I(%s:%d)", x.Ty, x.Val)
+	case *ir.ConstInt128:
+		fmt.Fprintf(b, "I128(%s:%d:%d)", x.Ty, x.Bits.Lo, x.Bits.Hi)
+	case *ir.MulHigh:
+		b.WriteString("MH(")
+		casHashExpr(b, x.Left)
+		b.WriteByte(',')
+		casHashExpr(b, x.Right)
+		fmt.Fprintf(b, ":%s)", x.Ty)
 	case *ir.ConstFloat:
 		fmt.Fprintf(b, "F(%s:%x)", x.Ty, math.Float64bits(x.Val))
 	case *ir.ConstBool:

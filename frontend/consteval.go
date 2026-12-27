@@ -25,6 +25,7 @@ const (
 type constVal struct {
 	kind constValKind
 	i64  int64
+	hi   uint64 // high 64-bit limb for 128-bit integer constants
 	f64  float64
 	b    bool
 	s    string
@@ -43,6 +44,13 @@ func (v constVal) coerceFloat(ty ir.Type) constVal {
 		case constFloat:
 			return floatValue(ty, v.f64)
 		case constInt:
+			if v.ty.Is128Bit() {
+				u := ir.Uint128{Lo: uint64(v.i64), Hi: v.hi}
+				if v.ty.IsSigned() {
+					return floatValue(ty, u.Int128ToFloat(ty))
+				}
+				return floatValue(ty, u.Uint128ToFloat(ty))
+			}
 			return floatValue(ty, ir.FloatFromInt(uint64(v.i64), v.ty.IsSigned(), ty))
 		}
 	}
@@ -78,7 +86,7 @@ func (c *checker) evalConstAs(e Expr, want ir.Type, depth int) (constVal, bool) 
 				ty = t
 			}
 		}
-		return constVal{kind: constInt, i64: int64(x.Val), ty: ty}, true
+		return constVal{kind: constInt, i64: int64(x.Val), hi: x.Hi, ty: ty}, true
 
 	case *FloatLitExpr:
 		ty := ir.TyF64
@@ -112,7 +120,7 @@ func (c *checker) evalConstAs(e Expr, want ir.Type, depth int) (constVal, bool) 
 			case cd.Type.Kind == ir.TypeStr:
 				return constVal{kind: constStr, s: cd.ValStr, ty: ir.TyStr}, true
 			default:
-				return constVal{kind: constInt, i64: cd.ValI64, ty: cd.Type}, true
+				return constVal{kind: constInt, i64: cd.ValI64, hi: cd.ValI64Hi, ty: cd.Type}, true
 			}
 		}
 		return constVal{}, false
@@ -125,6 +133,10 @@ func (c *checker) evalConstAs(e Expr, want ir.Type, depth int) (constVal, bool) 
 		switch x.Op {
 		case "-":
 			if v.kind == constInt {
+				if v.ty.Is128Bit() {
+					n := ir.Uint128{Lo: uint64(v.i64), Hi: v.hi}.Neg()
+					return constVal{kind: constInt, i64: int64(n.Lo), hi: n.Hi, ty: v.ty}, true
+				}
 				return constVal{kind: constInt, i64: -v.i64, ty: v.ty}, true
 			}
 			if v.kind == constFloat {
@@ -132,6 +144,10 @@ func (c *checker) evalConstAs(e Expr, want ir.Type, depth int) (constVal, bool) 
 			}
 		case "~":
 			if v.kind == constInt && !v.ty.IsUnit() {
+				if v.ty.Is128Bit() {
+					n := ir.Uint128{Lo: uint64(v.i64), Hi: v.hi}.Not()
+					return constVal{kind: constInt, i64: int64(n.Lo), hi: n.Hi, ty: v.ty}, true
+				}
 				return constVal{kind: constInt, i64: ^v.i64, ty: v.ty}, true
 			}
 		case "!":
@@ -359,6 +375,100 @@ func evalConstBinary(op string, l, r constVal) (constVal, bool) {
 	}
 	if ty.Kind == ir.TypeInvalid {
 		ty = ir.TyI64
+	}
+	if ty.Is128Bit() || l.ty.Is128Bit() || r.ty.Is128Bit() {
+		lu := ir.Uint128{Lo: uint64(l.i64), Hi: l.hi}
+		ru := ir.Uint128{Lo: uint64(r.i64), Hi: r.hi}
+		if !l.ty.Is128Bit() && l.ty.IsSigned() && l.i64 < 0 {
+			lu.Hi = ^uint64(0)
+		}
+		if !r.ty.Is128Bit() && r.ty.IsSigned() && r.i64 < 0 {
+			ru.Hi = ^uint64(0)
+		}
+		res128 := func(u ir.Uint128) (constVal, bool) {
+			return constVal{kind: constInt, i64: int64(u.Lo), hi: u.Hi, ty: ty}, true
+		}
+		switch op {
+		case "+":
+			return res128(lu.Add(ru))
+		case "-":
+			return res128(lu.Sub(ru))
+		case "*":
+			return res128(lu.Mul(ru))
+		case "/":
+			if ty.IsUnsigned() {
+				q, _, ok := lu.DivModU(ru)
+				if !ok {
+					return constVal{}, false
+				}
+				return res128(q)
+			}
+			q, _, dz, ov := lu.DivModS(ru)
+			if dz || ov {
+				return constVal{}, false
+			}
+			return res128(q)
+		case "%":
+			if ty.IsUnsigned() {
+				_, rem, ok := lu.DivModU(ru)
+				if !ok {
+					return constVal{}, false
+				}
+				return res128(rem)
+			}
+			_, rem, dz, ov := lu.DivModS(ru)
+			if dz {
+				return constVal{}, false
+			}
+			if ov {
+				return res128(ir.Uint128{})
+			}
+			return res128(rem)
+		case "&":
+			return res128(lu.And(ru))
+		case "|":
+			return res128(lu.Or(ru))
+		case "^":
+			return res128(lu.Xor(ru))
+		case "<<":
+			if ru.Hi != 0 || ru.Lo >= 128 {
+				return constVal{}, false
+			}
+			return res128(lu.Shl(uint(ru.Lo)))
+		case ">>":
+			if ru.Hi != 0 || ru.Lo >= 128 {
+				return constVal{}, false
+			}
+			if ty.IsSigned() {
+				return res128(lu.ShrS(uint(ru.Lo)))
+			}
+			return res128(lu.ShrU(uint(ru.Lo)))
+		case "==":
+			return constVal{kind: constBool, b: lu.Eq(ru), ty: ir.TyBool}, true
+		case "!=":
+			return constVal{kind: constBool, b: !lu.Eq(ru), ty: ir.TyBool}, true
+		case "<":
+			if ty.IsSigned() {
+				return constVal{kind: constBool, b: lu.CmpS(ru) < 0, ty: ir.TyBool}, true
+			}
+			return constVal{kind: constBool, b: lu.CmpU(ru) < 0, ty: ir.TyBool}, true
+		case "<=":
+			if ty.IsSigned() {
+				return constVal{kind: constBool, b: lu.CmpS(ru) <= 0, ty: ir.TyBool}, true
+			}
+			return constVal{kind: constBool, b: lu.CmpU(ru) <= 0, ty: ir.TyBool}, true
+		case ">":
+			if ty.IsSigned() {
+				return constVal{kind: constBool, b: lu.CmpS(ru) > 0, ty: ir.TyBool}, true
+			}
+			return constVal{kind: constBool, b: lu.CmpU(ru) > 0, ty: ir.TyBool}, true
+		case ">=":
+			if ty.IsSigned() {
+				return constVal{kind: constBool, b: lu.CmpS(ru) >= 0, ty: ir.TyBool}, true
+			}
+			return constVal{kind: constBool, b: lu.CmpU(ru) >= 0, ty: ir.TyBool}, true
+		}
+		return constVal{}, false
 	}
 	switch op {
 	case "+":
