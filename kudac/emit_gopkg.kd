@@ -1,0 +1,557 @@
+pkg kudac
+
+var kgp_buf: [524288]u8 = null;
+var g_kgp_len: u32 = 0u32;
+var kgp_failed: bool = false;
+var kgp_digits: [20]u8 = null;
+
+pub fn gopkg_len() -> u32 { return g_kgp_len; }
+pub fn gopkg_overflow() -> bool { return kgp_failed; }
+pub fn gopkg_byte(i: u32) -> u8 {
+    if i >= g_kgp_len { return 0u8; }
+    return kgp_buf[i];
+}
+
+fn kgp_b(b: u8) {
+    if g_kgp_len >= 524288u32 { kgp_failed = true; return; }
+    kgp_buf[g_kgp_len] = b;
+    g_kgp_len = g_kgp_len + 1u32;
+}
+
+fn kgp_str(s: str) {
+    let mut i: usize = 0usize;
+    while i < s.len {
+        kgp_b(s[i]);
+        i = i + 1usize;
+    }
+}
+
+fn kgp_num(v: u64) {
+    let mut x: u64 = v;
+    let mut n: u32 = 0u32;
+    while n == 0u32 || x != 0u64 {
+        kgp_digits[n] = (48u64 + x % 10u64) as u8;
+        x = x / 10u64;
+        n = n + 1u32;
+    }
+    while n > 0u32 {
+        n = n - 1u32;
+        kgp_b(kgp_digits[n]);
+    }
+}
+
+fn kgp_id(prefix: str, i: u32) {
+    kgp_str(prefix);
+    kgp_num(i as u64);
+}
+
+fn kgp_signed(v: i64) {
+    if v == IR_I64_MIN { kgp_str("-9223372036854775808"); return; }
+    if v < 0i64 {
+        kgp_b(45u8);
+        kgp_num((0i64 - v) as u64);
+    } else { kgp_num(v as u64); }
+}
+
+fn kgp_reserved(off: u32, n: u32) -> bool {
+    let words: str = "_ break default func interface select case defer go map struct chan else goto package switch const fallthrough if range type continue for import return var bool int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 float32 float64 true false nil len init ";
+    let mut i: usize = 0usize;
+    let mut start: usize = 0usize;
+    while i < words.len {
+        if words[i] == 32u8 {
+            if i - start == (n as usize) {
+                let mut j: u32 = 0u32;
+                while j < n && mir_name_byte(off + j) == words[start + (j as usize)] {
+                    j = j + 1u32;
+                }
+                if j == n { return true; }
+            }
+            start = i + 1usize;
+        }
+        i = i + 1usize;
+    }
+    return false;
+}
+
+fn kgp_name(off: u32, n: u32, prefix: str, id: u32) {
+    if n == 0u32 { kgp_id(prefix, id); return; }
+    if kgp_reserved(off, n) { kgp_str("kd_kw_"); }
+    kgp_ident(off, n);
+}
+
+fn kgp_ident(off: u32, n: u32) {
+    let mut i: u32 = 0u32;
+    while i < n {
+        let b: u8 = mir_name_byte(off + i);
+        if b >= 48u8 && b <= 57u8 {
+            if i == 0u32 { kgp_b(95u8); }
+            kgp_b(b);
+        } else if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+            kgp_b(b);
+        } else { kgp_b(95u8); }
+        i = i + 1u32;
+    }
+}
+
+// Go puts functions and named types in the same namespace. Reserve the
+// generated local and global names too, since locals can hide callees.
+fn kgp_numbered(off: u32, n: u32) -> bool {
+    if n < 2u32 { return false; }
+    let b: u8 = mir_name_byte(off);
+    if b != 108u8 && b != 103u8 { return false; }
+    let mut i: u32 = 1u32;
+    while i < n {
+        let c: u8 = mir_name_byte(off + i);
+        if c < 48u8 || c > 57u8 { return false; }
+        i = i + 1u32;
+    }
+    return true;
+}
+
+fn kgp_same(off: u32, n: u32, other: u32, count: u32) -> bool {
+    if n != count || n == 0u32 { return false; }
+    let mut i: u32 = 0u32;
+    while i < n {
+        if mir_name_byte(off + i) != mir_name_byte(other + i) { return false; }
+        i = i + 1u32;
+    }
+    return true;
+}
+
+fn kgp_has_type(off: u32, n: u32, enums: bool) -> bool {
+    let mut i: u32 = 0u32;
+    while i < mir_struct_count() {
+        if kgp_same(off, n, mir_struct_name_off(i), mir_struct_name_len(i)) { return true; }
+        i = i + 1u32;
+    }
+    i = 0u32;
+    while enums && i < mir_enum_count() {
+        if kgp_same(off, n, mir_enum_name_off(i), mir_enum_name_len(i)) { return true; }
+        i = i + 1u32;
+    }
+    return false;
+}
+
+fn kgp_field(i: u32) {
+    kgp_name(mir_field_name_off(i), mir_field_name_len(i), "f", i);
+}
+
+fn kgp_ty(t: u32, depth: u32) {
+    if depth >= 32u32 { kgp_failed = true; return; }
+    let k: u32 = mir_ty_kind(t);
+    let id: u32 = mir_ty_elem(t);
+    if k == IR_TY_STRUCT {
+        if kgp_numbered(mir_struct_name_off(id), mir_struct_name_len(id)) { kgp_str("kd_st_"); }
+        kgp_name(mir_struct_name_off(id), mir_struct_name_len(id), "st", id);
+    } else if k == IR_TY_ENUM {
+        let off: u32 = mir_enum_name_off(id);
+        let n: u32 = mir_enum_name_len(id);
+        if kgp_numbered(off, n) || kgp_has_type(off, n, false) { kgp_str("kd_en_"); }
+        kgp_name(mir_enum_name_off(id), mir_enum_name_len(id), "en", id);
+    } else if k == IR_TY_ARRAY || k == IR_TY_SLICE {
+        kgp_b(91u8);
+        if k == IR_TY_ARRAY { kgp_num(mir_ty_len(t) as u64); }
+        kgp_b(93u8);
+        kgp_ty(id, depth + 1u32);
+    } else if k == IR_TY_BOOL { kgp_str("bool"); }
+    else if k == IR_TY_I8 { kgp_str("int8"); }
+    else if k == IR_TY_U8 { kgp_str("uint8"); }
+    else if k == IR_TY_I16 { kgp_str("int16"); }
+    else if k == IR_TY_U16 { kgp_str("uint16"); }
+    else if k == IR_TY_I32 { kgp_str("int32"); }
+    else if k == IR_TY_U32 { kgp_str("uint32"); }
+    else if k == IR_TY_I64 { kgp_str("int64"); }
+    else if k == IR_TY_U64 { kgp_str("uint64"); }
+    else if k == IR_TY_F32 { kgp_str("float32"); }
+    else if k == IR_TY_F64 { kgp_str("float64"); }
+    else { kgp_str("int64"); }
+}
+
+fn kgp_emit_op(op: u32) {
+    if op == IR_OP_LAND { kgp_str(" && "); return; }
+    if op == IR_OP_LOR { kgp_str(" || "); return; }
+    if op == IR_OP_ADD {
+        kgp_str(" + ");
+    } else if op == IR_OP_SUB {
+        kgp_str(" - ");
+    } else if op == IR_OP_MUL {
+        kgp_str(" * ");
+    } else if op == IR_OP_DIV {
+        kgp_str(" / ");
+    } else if op == IR_OP_MOD {
+        kgp_str(" % ");
+    } else if op == IR_OP_AND {
+        kgp_str(" & ");
+    } else if op == IR_OP_OR {
+        kgp_str(" | ");
+    } else if op == IR_OP_XOR {
+        kgp_str(" ^ ");
+    } else if op == IR_OP_SHL {
+        kgp_str(" << ");
+    } else if op == IR_OP_SHR {
+        kgp_str(" >> ");
+    } else if op == IR_OP_EQ {
+        kgp_str(" == ");
+    } else if op == IR_OP_NE {
+        kgp_str(" != ");
+    } else if op == IR_OP_LT {
+        kgp_str(" < ");
+    } else if op == IR_OP_LE {
+        kgp_str(" <= ");
+    } else if op == IR_OP_GT {
+        kgp_str(" > ");
+    } else if op == IR_OP_GE {
+        kgp_str(" >= ");
+    }
+}
+
+fn kgp_is_main(off: u32, n: u32) -> bool {
+    return n == 4u32 && mir_name_byte(off) == 109u8 && mir_name_byte(off + 1u32) == 97u8 &&
+        mir_name_byte(off + 2u32) == 105u8 && mir_name_byte(off + 3u32) == 110u8;
+}
+
+fn kgp_fn(fi: u32) {
+    let off: u32 = mir_fn_name_off(fi);
+    let n: u32 = mir_fn_name_len(fi);
+    if kgp_is_main(mir_pkg_name_off(), mir_pkg_name_len()) && kgp_is_main(off, n) {
+        kgp_id("kd_main_", fi);
+        return;
+    }
+    if kgp_numbered(off, n) || kgp_has_type(off, n, true) { kgp_str("kd_fn_"); }
+    kgp_name(off, n, "fn", fi);
+}
+
+fn kgp_number(t: u32, v: i64, exp: i32) {
+    if t == IR_TY_BOOL {
+        if v == 0i64 { kgp_str("false"); } else { kgp_str("true"); }
+    } else if mir_ty_float(t) {
+        kgp_signed(v);
+        kgp_b(101u8);
+        kgp_signed(exp as i64);
+    } else if mir_ty_repr(t) == IR_TY_U64 {
+        kgp_num(v as u64);
+    } else { kgp_signed(ir_narrow(t, v)); }
+}
+
+fn kgp_zero(t: u32) {
+    if mir_ty_aggregate(t) {
+        kgp_ty(t, 0u32);
+        kgp_str("{}");
+    } else if mir_ty_kind(t) == IR_TY_SLICE { kgp_str("nil"); }
+    else if t == IR_TY_BOOL { kgp_str("false"); }
+    else { kgp_str("0"); }
+}
+
+fn kgp_addressable(e: u32, depth: u32) -> bool {
+    if depth >= 32u32 { return false; }
+    let k: u32 = mir_ex_kind(e);
+    if k == IR_EXPR_LOCAL || k == IR_EXPR_GLOBAL { return true; }
+    if k == IR_EXPR_FIELD || k == IR_EXPR_INDEX {
+        let base: u32 = mir_ex_lhs(e);
+        if mir_ty_kind(mir_ex_ty(base)) == IR_TY_SLICE { return true; }
+        return kgp_addressable(base, depth + 1u32);
+    }
+    return false;
+}
+
+fn kgp_value(e: u32, t: u32, depth: u32) {
+    if depth >= 32u32 { kgp_failed = true; return; }
+    let actual: u32 = mir_ex_ty(e);
+    if mir_ex_kind(e) == IR_EXPR_NONE { kgp_zero(t); return; }
+    if t == actual || t == IR_NONE {
+        kgp_expr(e, depth);
+    } else if mir_ty_kind(t) == IR_TY_SLICE && mir_ty_kind(actual) == IR_TY_ARRAY {
+        if kgp_addressable(e, 0u32) {
+            kgp_expr(e, depth);
+            kgp_str("[:]");
+        } else {
+            kgp_str("func(a ");
+            kgp_ty(actual, 0u32);
+            kgp_str(") ");
+            kgp_ty(t, 0u32);
+            kgp_str(" { return a[:] }(");
+            kgp_expr(e, depth);
+            kgp_b(41u8);
+        }
+    } else if t == IR_TY_BOOL {
+        kgp_b(40u8);
+        kgp_expr(e, depth);
+        kgp_str(" != 0)");
+    } else if actual == IR_TY_BOOL {
+        kgp_str("func(b bool) ");
+        kgp_ty(t, 0u32);
+        kgp_str(" { if b { return 1 }; return 0 }(");
+        kgp_expr(e, depth);
+        kgp_b(41u8);
+    } else {
+        kgp_ty(t, 0u32);
+        kgp_b(40u8);
+        kgp_expr(e, depth);
+        kgp_b(41u8);
+    }
+}
+
+fn kgp_expr(e: u32, depth: u32) {
+    if depth >= 32u32 || e >= mir_ex_count() || kgp_failed { kgp_failed = true; return; }
+    let k: u32 = mir_ex_kind(e);
+    let t: u32 = mir_ex_ty(e);
+    let l: u32 = mir_ex_lhs(e);
+    let r: u32 = mir_ex_rhs(e);
+    let op: u32 = mir_ex_op(e);
+    let d: u32 = depth + 1u32;
+    if k == IR_EXPR_INT || k == IR_EXPR_FLOAT {
+        // Indexing makes this a typed runtime value. Go constant expressions
+        // otherwise reject wrapping arithmetic and narrowing conversions.
+        kgp_str("([1]");
+        kgp_ty(t, 0u32);
+        kgp_b(123u8);
+        kgp_number(t, mir_ex_ival(e), op as i32);
+        kgp_str("}[0])");
+    } else if k == IR_EXPR_BOOL {
+        kgp_number(IR_TY_BOOL, mir_ex_ival(e), 0i32);
+    } else if k == IR_EXPR_ZERO {
+        kgp_b(40u8);
+        kgp_ty(t, 0u32);
+        kgp_b(40u8);
+        kgp_zero(t);
+        kgp_str("))");
+    } else if k == IR_EXPR_LOCAL { kgp_id("l", l); }
+    else if k == IR_EXPR_GLOBAL { kgp_id("g", l); }
+    else if k == IR_EXPR_FIELD {
+        kgp_expr(l, d);
+        kgp_b(46u8);
+        kgp_field(op);
+    } else if k == IR_EXPR_INDEX {
+        kgp_expr(l, d);
+        kgp_str("[int(");
+        kgp_expr(r, d);
+        kgp_str(")]");
+    } else if k == IR_EXPR_LEN {
+        kgp_str("uint64(len(");
+        kgp_expr(l, d);
+        kgp_str("))");
+    } else if k == IR_EXPR_CAST {
+        kgp_value(l, t, d);
+    } else if k == IR_EXPR_UNOP {
+        kgp_b(40u8);
+        if op == IR_UOP_NEG { kgp_b(45u8); }
+        if op == IR_UOP_NOT { kgp_b(33u8); }
+        if op == IR_UOP_BITNOT { kgp_b(94u8); }
+        kgp_value(l, t, d);
+        kgp_b(41u8);
+    } else if k == IR_EXPR_BINOP {
+        let mut common: u32 = t;
+        if op >= IR_OP_EQ && op <= IR_OP_GE { common = mir_ex_ty(l); }
+        kgp_b(40u8);
+        kgp_value(l, common, d);
+        kgp_emit_op(op);
+        if op == IR_OP_SHL || op == IR_OP_SHR {
+            kgp_str("(uint64(");
+            kgp_expr(r, d);
+            if mir_ty_size(t) == 8u32 { kgp_str(") & 63)"); }
+            else { kgp_str(") & 31)"); }
+        } else { kgp_value(r, common, d); }
+        kgp_b(41u8);
+    } else if k == IR_EXPR_CALL {
+        kgp_fn(op);
+        kgp_b(40u8);
+        let mut i: u32 = 0u32;
+        while i < mir_ex_arg_count(e) {
+            if i > 0u32 { kgp_str(", "); }
+            kgp_value(mir_ex_arg(e, i), mir_loc_ty(mir_fn_param(op, i)), d);
+            i = i + 1u32;
+        }
+        kgp_b(41u8);
+    } else { kgp_zero(t); }
+}
+
+fn kgp_indent(depth: u32) {
+    let mut i: u32 = 0u32;
+    while i <= depth { kgp_b(9u8); i = i + 1u32; }
+}
+
+fn kgp_assign(k: u32, dst: u32, e: u32) {
+    let mut t: u32 = IR_NONE;
+    if k == IR_STMT_LET || k == IR_STMT_SET {
+        kgp_id("l", dst);
+        t = mir_loc_ty(dst);
+    } else if k == IR_STMT_GLOBAL_SET {
+        kgp_id("g", dst);
+        t = mir_glob_ty(dst);
+    } else {
+        kgp_expr(dst, 0u32);
+        t = mir_ex_ty(dst);
+    }
+    kgp_str(" = ");
+    kgp_value(e, t, 0u32);
+}
+
+fn kgp_block(head: u32, ret: u32, depth: u32) {
+    if depth >= 32u32 { kgp_failed = true; return; }
+    let mut s: u32 = head;
+    let mut guard: u32 = 0u32;
+    while s < mir_st_count() && guard < IR_MAX_STMTS && !kgp_failed {
+        guard = guard + 1u32;
+        let k: u32 = mir_st_kind(s);
+        let e: u32 = mir_st_expr(s);
+        if k != IR_STMT_NOP { kgp_indent(depth); }
+        if k == IR_STMT_BREAK { kgp_str("break"); }
+        else if k == IR_STMT_CONTINUE { kgp_str("continue"); }
+        else if k == IR_STMT_LET || k == IR_STMT_SET || k == IR_STMT_GLOBAL_SET ||
+                k == IR_STMT_FIELD_SET || k == IR_STMT_INDEX_SET || k == IR_STMT_MEMCPY {
+            kgp_assign(k, mir_st_target(s), e);
+        } else if k == IR_STMT_IF || k == IR_STMT_WHILE {
+            if k == IR_STMT_IF { kgp_str("if "); } else { kgp_str("for "); }
+            kgp_value(e, IR_TY_BOOL, 0u32);
+            kgp_str(" {\n");
+            kgp_block(mir_st_then(s), ret, depth + 1u32);
+            if k == IR_STMT_IF && mir_st_else(s) < mir_st_count() {
+                kgp_indent(depth);
+                kgp_str("} else {\n");
+                kgp_block(mir_st_else(s), ret, depth + 1u32);
+            }
+            kgp_indent(depth);
+            kgp_b(125u8);
+        } else if k == IR_STMT_RETURN {
+            if ret == IR_TY_VOID && e < mir_ex_count() {
+                if mir_ex_ty(e) != IR_TY_VOID { kgp_str("_ = "); }
+                kgp_expr(e, 0u32);
+                kgp_b(10u8);
+                kgp_indent(depth);
+            }
+            kgp_str("return");
+            if ret != IR_TY_VOID {
+                kgp_b(32u8);
+                kgp_value(e, ret, 0u32);
+            }
+        } else if k == IR_STMT_CALL || k == IR_STMT_EXPR {
+            if mir_ex_ty(e) != IR_TY_VOID { kgp_str("_ = "); }
+            kgp_expr(e, 0u32);
+        }
+        if k != IR_STMT_NOP { kgp_b(10u8); }
+        s = mir_st_next(s);
+    }
+}
+
+fn kgp_function(fi: u32) {
+    let ret: u32 = mir_fn_ret_ty(fi);
+    kgp_str("func ");
+    kgp_fn(fi);
+    kgp_b(40u8);
+    let mut i: u32 = 0u32;
+    while i < mir_fn_param_count(fi) {
+        if i != 0u32 { kgp_str(", "); }
+        let li: u32 = mir_fn_param(fi, i);
+        kgp_id("l", li);
+        kgp_b(32u8);
+        kgp_ty(mir_loc_ty(li), 0u32);
+        i = i + 1u32;
+    }
+    kgp_b(41u8);
+    if ret != IR_TY_VOID { kgp_b(32u8); kgp_ty(ret, 0u32); }
+    kgp_str(" {\n");
+    i = 0u32;
+    while i < mir_loc_count() {
+        if mir_loc_fn(i) == fi && mir_loc_is_param(i) == 0u8 {
+            kgp_id("\tvar l", i);
+            kgp_b(32u8);
+            kgp_ty(mir_loc_ty(i), 0u32);
+            kgp_id("\n\t_ = l", i);
+            kgp_b(10u8);
+        }
+        i = i + 1u32;
+    }
+    let head: u32 = mir_fn_stmt_head(fi);
+    kgp_block(head, ret, 0u32);
+    if ret != IR_TY_VOID && mir_st_kind(ir_tail_of(head)) != IR_STMT_RETURN {
+        kgp_str("\treturn ");
+        kgp_zero(ret);
+        kgp_b(10u8);
+    }
+    kgp_str("}\n\n");
+}
+
+fn kgp_enum(i: u32) {
+    let t: u32 = mir_enum_ty(i);
+    kgp_str("type ");
+    kgp_ty(t, 0u32);
+    kgp_b(32u8);
+    kgp_ty(mir_enum_repr(i), 0u32);
+    kgp_str("\nconst (\n");
+    let mut j: u32 = mir_enum_variant_start(i);
+    let end: u32 = j + mir_enum_variant_count(i);
+    while j < end {
+        kgp_b(9u8);
+        kgp_ty(t, 0u32);
+        kgp_b(95u8);
+        if mir_variant_name_len(j) == 0u32 { kgp_id("v", j); }
+        else { kgp_ident(mir_variant_name_off(j), mir_variant_name_len(j)); }
+        kgp_b(32u8);
+        kgp_ty(t, 0u32);
+        kgp_str(" = ");
+        kgp_number(t, mir_variant_value(j), 0i32);
+        kgp_b(10u8);
+        j = j + 1u32;
+    }
+    kgp_str(")\n\n");
+}
+
+fn kgp_struct(i: u32) {
+    kgp_str("type ");
+    kgp_ty(mir_struct_ty(i), 0u32);
+    kgp_str(" struct {\n");
+    let mut j: u32 = mir_struct_field_start(i);
+    let end: u32 = j + mir_struct_field_count(i);
+    while j < end {
+        kgp_b(9u8);
+        kgp_field(j);
+        kgp_b(32u8);
+        kgp_ty(mir_field_ty(j), 0u32);
+        kgp_b(10u8);
+        j = j + 1u32;
+    }
+    kgp_str("}\n\n");
+}
+
+pub fn gopkg_emit_module() -> u32 {
+    g_kgp_len = 0u32;
+    kgp_failed = false;
+    kgp_str("// Code generated by pure-Kuda kudac/emit_gopkg.kd; DO NOT EDIT.\npackage ");
+    if mir_pkg_name_len() == 0u32 { kgp_str("kudagen"); }
+    else { kgp_name(mir_pkg_name_off(), mir_pkg_name_len(), "pkg", 0u32); }
+    kgp_str("\n\n");
+    let mut i: u32 = 0u32;
+    while i < mir_enum_count() { kgp_enum(i); i = i + 1u32; }
+    i = 0u32;
+    while i < mir_struct_count() { kgp_struct(i); i = i + 1u32; }
+    i = 0u32;
+    while i < mir_glob_count() {
+        let t: u32 = mir_glob_ty(i);
+        kgp_id("var g", i);
+        kgp_b(32u8);
+        kgp_ty(t, 0u32);
+        kgp_str(" = ");
+        if mir_ty_aggregate(t) || mir_ty_kind(t) == IR_TY_SLICE { kgp_zero(t); }
+        else { kgp_number(t, mir_glob_value(i), mir_glob_exp(i)); }
+        kgp_b(10u8);
+        i = i + 1u32;
+    }
+    i = 0u32;
+    let mut entry: u32 = IR_NONE;
+    while i < mir_fn_count() && !kgp_failed {
+        kgp_function(i);
+        if kgp_is_main(mir_fn_name_off(i), mir_fn_name_len(i)) { entry = i; }
+        i = i + 1u32;
+    }
+    if kgp_is_main(mir_pkg_name_off(), mir_pkg_name_len()) {
+        kgp_str("func main() {\n");
+        if entry != IR_NONE && mir_fn_param_count(entry) == 0u32 {
+            kgp_b(9u8);
+            kgp_fn(entry);
+            kgp_str("()\n");
+        }
+        kgp_str("}\n");
+    }
+    if kgp_failed { g_kgp_len = 0u32; }
+    return g_kgp_len;
+}

@@ -1,11 +1,10 @@
-// Pure-Kuda zero-allocation ISO C23 backend reading kudac/ir.kd SoA MIR tables directly.
-// Zero heap allocations (allocates: null), zero syscalls, zero memfs (KD7003).
 pkg kudac
 
-const KC23_CAP: u32 = 65536u32;
+const KC23_CAP: u32 = 1048576u32;
 
-var kc23_buf: [65536]u8 = null;
+var kc23_buf: [1048576]u8 = null;
 var kc23_digits: [24]u8 = null;
+var kc23_overflow: bool = false;
 var g_kc23_len: u32 = 0u32;
 
 pub fn c23_len() -> u32 {
@@ -23,7 +22,7 @@ fn kc23_b(v: u8) {
     if g_kc23_len < KC23_CAP {
         kc23_buf[g_kc23_len] = v;
         g_kc23_len = g_kc23_len + 1u32;
-    }
+    } else { kc23_overflow = true; }
 }
 
 fn kc23_str(s: str) {
@@ -73,11 +72,28 @@ fn kc23_indent(lvl: u32) {
     }
 }
 
-fn kc23_emit_type(ty: u32) {
+fn kc23_emit_type(t: u32) {
+    let ty: u32 = mir_ty_repr(t);
+    if ty == IR_TY_STRUCT {
+        kc23_str("st");
+        kc23_u64(ir_ty_elem[t] as u64);
+        return;
+    }
+    if ty == IR_TY_ARRAY || ty == IR_TY_SLICE {
+        kc23_str("seq");
+        kc23_u64(t as u64);
+        return;
+    }
     if ty == IR_TY_VOID {
         kc23_str("void");
     } else if ty == IR_TY_BOOL {
         kc23_str("bool");
+    } else if ty == IR_TY_I8 {
+        kc23_str("int8_t");
+    } else if ty == IR_TY_I16 {
+        kc23_str("int16_t");
+    } else if ty == IR_TY_U16 {
+        kc23_str("uint16_t");
     } else if ty == IR_TY_I32 {
         kc23_str("int32_t");
     } else if ty == IR_TY_I64 {
@@ -90,14 +106,16 @@ fn kc23_emit_type(ty: u32) {
         kc23_str("uint8_t");
     } else if ty == IR_TY_F64 {
         kc23_str("double");
-    } else if ty == IR_TY_SLICE {
-        kc23_str("const int64_t *");
+    } else if ty == IR_TY_F32 {
+        kc23_str("float");
     } else {
         kc23_str("int64_t");
     }
 }
 
 fn kc23_emit_op(op: u32) {
+    if op == IR_OP_LAND { kc23_str(" && "); return; }
+    if op == IR_OP_LOR { kc23_str(" || "); return; }
     if op == IR_OP_ADD {
         kc23_str(" + ");
     } else if op == IR_OP_SUB {
@@ -133,89 +151,155 @@ fn kc23_emit_op(op: u32) {
     }
 }
 
+var kc23_done: [512]u8 = null;
+
+fn kc23_definition(t: u32, depth: u32) {
+    if depth >= 32u32 || t >= g_ir_ty_count || kc23_done[t] != 0u8 { return; }
+    kc23_done[t] = 1u8;
+    let k: u32 = ir_ty_kind[t];
+    let id: u32 = ir_ty_elem[t];
+    if k == IR_TY_STRUCT {
+        let start: u32 = ir_struct_field_start[id];
+        let end: u32 = start + ir_struct_field_count[id];
+        let mut i: u32 = start;
+        while i < end {
+            kc23_definition(ir_field_ty[i], depth + 1u32);
+            i = i + 1u32;
+        }
+        kc23_str("typedef struct ");
+        kc23_emit_type(t);
+        kc23_str(" {\n");
+        if start == end { kc23_str("  uint8_t pad;\n"); }
+        i = start;
+        while i < end {
+            kc23_str("  ");
+            kc23_emit_type(ir_field_ty[i]);
+            kc23_str(" f");
+            kc23_u64(i as u64);
+            kc23_str(";\n");
+            i = i + 1u32;
+        }
+    } else if k == IR_TY_ARRAY || k == IR_TY_SLICE {
+        kc23_definition(id, depth + 1u32);
+        kc23_str("typedef struct { ");
+        kc23_emit_type(id);
+        if k == IR_TY_ARRAY {
+            kc23_str(" data[");
+            kc23_u64(ir_ty_len[t] as u64);
+            kc23_str("]; ");
+        } else {
+            kc23_str(" *data; uint64_t len; ");
+        }
+    } else { return; }
+    kc23_str("} ");
+    kc23_emit_type(t);
+    kc23_str(";\n");
+}
+
+fn kc23_literal(t: u32, v: i64, exp: i32) {
+    kc23_str("((");
+    kc23_emit_type(t);
+    kc23_str(")");
+    if mir_ty_float(t) {
+        kc23_i64(v);
+        kc23_str("e");
+        kc23_i64(exp as i64);
+    } else { kc23_i64(v); }
+    kc23_b(41u8);
+}
+
+fn kc23_value(ex: u32, t: u32, depth: u32) {
+    if depth >= 32u32 { kc23_b(48u8); return; }
+    let actual: u32 = mir_ex_ty(ex);
+    if mir_ty_kind(t) == IR_TY_SLICE && mir_ty_kind(actual) == IR_TY_ARRAY {
+        kc23_b(40u8);
+        kc23_emit_type(t);
+        kc23_str("){");
+        kc23_emit_expr(ex, depth);
+        kc23_str(".data, ");
+        kc23_u64(ir_ty_len[actual] as u64);
+        kc23_b(125u8);
+    } else { kc23_emit_expr(ex, depth); }
+}
+
 fn kc23_emit_expr(idx: u32, depth: u32) {
-    if idx == IR_NONE || idx >= g_ir_ex_count || depth >= 32u32 {
-        kc23_b(48u8);
-        return;
-    }
+    if idx >= g_ir_ex_count || depth >= 32u32 { kc23_b(48u8); return; }
     let k: u32 = ir_ex_kind[idx];
-    if k == IR_EXPR_INT {
+    let t: u32 = ir_ex_ty[idx];
+    let l: u32 = ir_ex_lhs[idx];
+    let r: u32 = ir_ex_rhs[idx];
+    let op: u32 = ir_ex_op[idx];
+    let d: u32 = depth + 1u32;
+    if k == IR_EXPR_INT || k == IR_EXPR_FLOAT {
+        kc23_literal(t, ir_ex_ival[idx], op as i32);
+    } else if k == IR_EXPR_ZERO {
+        kc23_str("(");
+        kc23_emit_type(t);
+        kc23_str("){0}");
+    } else if k == IR_EXPR_BOOL {
+        if ir_ex_ival[idx] != 0i64 { kc23_str("true"); }
+        else { kc23_str("false"); }
+    } else if k == IR_EXPR_LOCAL || k == IR_EXPR_GLOBAL {
+        if k == IR_EXPR_LOCAL { kc23_b(108u8); } else { kc23_b(103u8); }
+        kc23_u64(l as u64);
+    } else if k == IR_EXPR_FIELD || k == IR_EXPR_LEN {
+        kc23_emit_expr(l, d);
+        if k == IR_EXPR_FIELD { kc23_str(".f"); kc23_u64(op as u64); }
+        else { kc23_str(".len"); }
+    } else if k == IR_EXPR_CAST || k == IR_EXPR_UNOP || k == IR_EXPR_BINOP {
         kc23_str("((");
-        kc23_emit_type(ir_ex_ty[idx]);
-        kc23_str(")");
-        kc23_i64(ir_ex_ival[idx]);
-        kc23_str(")");
-        return;
-    }
-    if k == IR_EXPR_BOOL {
-        if ir_ex_ival[idx] != 0i64 {
-            kc23_str("true");
-        } else {
-            kc23_str("false");
+        kc23_emit_type(t);
+        kc23_str(")(");
+        if k == IR_EXPR_UNOP {
+            if op == IR_UOP_NEG {
+                if mir_ty_float(t) { kc23_b(45u8); }
+                else if mir_ty_size(t) == 8u32 { kc23_str("0ULL - "); }
+                else { kc23_str("0U - "); }
+            }
+            if op == IR_UOP_NOT { kc23_b(33u8); }
+            if op == IR_UOP_BITNOT { kc23_b(126u8); }
         }
-        return;
-    }
-    if k == IR_EXPR_LOCAL {
-        kc23_b(108u8); // 'l'
-        kc23_u64(ir_ex_lhs[idx] as u64);
-        return;
-    }
-    if k == IR_EXPR_UNOP {
-        let op: u32 = ir_ex_op[idx];
-        kc23_b(40u8);
-        if op == IR_UOP_NEG {
-            kc23_b(45u8);
-        } else if op == IR_UOP_NOT {
-            kc23_b(33u8);
-        } else if op == IR_UOP_BITNOT {
-            kc23_b(126u8);
+        if k == IR_EXPR_BINOP && !mir_ty_float(t) && (op == IR_OP_ADD || op == IR_OP_SUB || op == IR_OP_MUL || op == IR_OP_SHL) {
+            if mir_ty_size(t) == 8u32 { kc23_str("(uint64_t)"); }
+            else { kc23_str("(uint32_t)"); }
         }
-        kc23_emit_expr(ir_ex_lhs[idx], depth + 1u32);
-        kc23_b(41u8);
-        return;
-    }
-    if k == IR_EXPR_BINOP {
-        kc23_b(40u8);
-        kc23_emit_expr(ir_ex_lhs[idx], depth + 1u32);
-        kc23_emit_op(ir_ex_op[idx]);
-        kc23_emit_expr(ir_ex_rhs[idx], depth + 1u32);
-        kc23_b(41u8);
-        return;
-    }
-    if k == IR_EXPR_CALL {
-        let callee: u32 = ir_ex_op[idx];
+        kc23_emit_expr(l, d);
+        if k == IR_EXPR_BINOP {
+            kc23_emit_op(op);
+            if op == IR_OP_SHL || op == IR_OP_SHR { kc23_str("((uint32_t)"); }
+            kc23_emit_expr(r, d);
+            if op == IR_OP_SHL || op == IR_OP_SHR {
+                if mir_ty_size(t) == 8u32 { kc23_str(" & 63u)"); }
+                else { kc23_str(" & 31u)"); }
+            }
+        }
+        kc23_str("))");
+    } else if k == IR_EXPR_CALL {
         kc23_str("fn");
-        kc23_u64(callee as u64);
+        kc23_u64(op as u64);
         kc23_b(40u8);
-        let pcnt: u32 = ir_fn_param_count[callee];
-        if pcnt >= 1u32 && ir_ex_lhs[idx] != IR_NONE {
-            kc23_emit_expr(ir_ex_lhs[idx], depth + 1u32);
-        }
-        if pcnt >= 2u32 && ir_ex_rhs[idx] != IR_NONE {
-            kc23_str(", ");
-            kc23_emit_expr(ir_ex_rhs[idx], depth + 1u32);
+        let mut i: u32 = 0u32;
+        while i < mir_ex_arg_count(idx) {
+            if i != 0u32 { kc23_str(", "); }
+            let arg: u32 = mir_ex_arg(idx, i);
+            kc23_value(arg, mir_loc_ty(mir_fn_param(op, i)), d);
+            i = i + 1u32;
         }
         kc23_b(41u8);
-        return;
-    }
-    if k == IR_EXPR_INDEX {
-        if ir_ex_check_elided[idx] != 0u8 {
-            kc23_emit_expr(ir_ex_lhs[idx], depth + 1u32);
-            kc23_b(91u8);
-            kc23_emit_expr(ir_ex_rhs[idx], depth + 1u32);
-            kc23_b(93u8);
-        } else {
-            kc23_str("((");
-            kc23_emit_expr(ir_ex_rhs[idx], depth + 1u32);
-            kc23_str(" >= 0) ? ");
-            kc23_emit_expr(ir_ex_lhs[idx], depth + 1u32);
-            kc23_b(91u8);
-            kc23_emit_expr(ir_ex_rhs[idx], depth + 1u32);
-            kc23_str("] : 0)");
+    } else if k == IR_EXPR_INDEX {
+        let base: u32 = mir_ex_ty(l);
+        kc23_emit_expr(l, d);
+        kc23_str(".data[");
+        if ir_ex_check_elided[idx] == 0u8 { kc23_str("kd_index((uint64_t)"); }
+        kc23_emit_expr(r, d);
+        if ir_ex_check_elided[idx] == 0u8 {
+            kc23_str(", ");
+            if mir_ty_kind(base) == IR_TY_ARRAY { kc23_u64(ir_ty_len[base] as u64); }
+            else { kc23_emit_expr(l, d); kc23_str(".len"); }
+            kc23_b(41u8);
         }
-        return;
-    }
-    kc23_b(48u8);
+        kc23_b(93u8);
+    } else { kc23_b(48u8); }
 }
 
 fn kc23_emit_block(head: u32, lvl: u32, depth: u32) {
@@ -227,12 +311,22 @@ fn kc23_emit_block(head: u32, lvl: u32, depth: u32) {
     while cur < g_ir_st_count && guard < IR_MAX_STMTS {
         guard = guard + 1u32;
         let k: u32 = ir_st_kind[cur];
-        if k == IR_STMT_LET || k == IR_STMT_SET {
+        if k == IR_STMT_BREAK || k == IR_STMT_CONTINUE {
             kc23_indent(lvl);
-            kc23_b(108u8);
-            kc23_u64(ir_st_target[cur] as u64);
+            if k == IR_STMT_BREAK { kc23_str("break;\n"); }
+            else { kc23_str("continue;\n"); }
+        } else if k == IR_STMT_LET || k == IR_STMT_SET || k == IR_STMT_GLOBAL_SET || k == IR_STMT_FIELD_SET || k == IR_STMT_INDEX_SET || k == IR_STMT_MEMCPY {
+            kc23_indent(lvl);
+            if k == IR_STMT_FIELD_SET || k == IR_STMT_INDEX_SET || k == IR_STMT_MEMCPY {
+                kc23_emit_expr(ir_st_target[cur], 0u32);
+            } else {
+                if k == IR_STMT_GLOBAL_SET { kc23_b(103u8); } else { kc23_b(108u8); }
+                kc23_u64(ir_st_target[cur] as u64);
+            }
             kc23_str(" = ");
-            kc23_emit_expr(ir_st_expr[cur], 0u32);
+            if k == IR_STMT_LET || k == IR_STMT_SET {
+                kc23_value(ir_st_expr[cur], mir_loc_ty(ir_st_target[cur]), 0u32);
+            } else { kc23_emit_expr(ir_st_expr[cur], 0u32); }
             kc23_str(";\n");
         } else if k == IR_STMT_IF {
             kc23_indent(lvl);
@@ -266,6 +360,7 @@ fn kc23_emit_block(head: u32, lvl: u32, depth: u32) {
             }
         } else if k == IR_STMT_CALL || k == IR_STMT_EXPR {
             kc23_indent(lvl);
+            kc23_str("(void)");
             kc23_emit_expr(ir_st_expr[cur], 0u32);
             kc23_str(";\n");
         }
@@ -302,9 +397,38 @@ fn kc23_emit_sig(fi: u32) {
 // Returns total byte length inside kc23_buf.
 pub fn c23_emit_module() -> u32 {
     g_kc23_len = 0u32;
+    kc23_overflow = false;
     kc23_str("/* Generated by pure-Kuda kudac/emit_c23.kd */\n");
     kc23_str("#include <stdint.h>\n#include <stdbool.h>\n\n");
 
+    let mut i: u32 = 0u32;
+    while i < g_ir_ty_count { kc23_done[i] = 0u8; i = i + 1u32; }
+    i = 0u32;
+    while i < g_ir_loc_count {
+        if ir_loc_ty[i] == IR_TY_SLICE { kc23_definition(IR_TY_SLICE, 0u32); }
+        i = i + 1u32;
+    }
+    i = 16u32;
+    while i < g_ir_ty_count { kc23_definition(i, 0u32); i = i + 1u32; }
+    i = 0u32;
+    while i < g_ir_ex_count {
+        if ir_ex_kind[i] == IR_EXPR_INDEX && ir_ex_check_elided[i] == 0u8 {
+            kc23_str("static inline __attribute__((unused)) uint64_t kd_index(uint64_t i, uint64_t n) { if (i >= n) __builtin_trap(); return i; }\n");
+            break;
+        }
+        i = i + 1u32;
+    }
+    i = 0u32;
+    while i < g_ir_glob_count {
+        kc23_str("static __attribute__((unused)) ");
+        kc23_emit_type(ir_glob_ty[i]);
+        kc23_str(" g");
+        kc23_u64(i as u64);
+        kc23_str(" = ");
+        kc23_literal(ir_glob_ty[i], ir_glob_value[i], ir_glob_exp[i]);
+        kc23_str(";\n");
+        i = i + 1u32;
+    }
     let mut fi: u32 = 0u32;
     while fi < g_ir_fn_count {
         kc23_emit_sig(fi);
@@ -325,13 +449,22 @@ pub fn c23_emit_module() -> u32 {
                 kc23_emit_type(ir_loc_ty[li]);
                 kc23_str(" l");
                 kc23_u64(li as u64);
-                kc23_str(" = 0;\n");
+                kc23_str(" = {0};\n");
+            }
+            if ir_loc_fn[li] == fi {
+                kc23_str("  (void)l");
+                kc23_u64(li as u64);
+                kc23_str(";\n");
             }
             li = li + 1u32;
         }
         kc23_emit_block(ir_fn_stmt_head[fi], 1u32, 0u32);
+        if ir_fn_ret_ty[fi] != IR_TY_VOID && mir_stmt_kind(ir_tail_of(ir_fn_stmt_head[fi])) != IR_STMT_RETURN {
+            kc23_str("  __builtin_unreachable();\n");
+        }
         kc23_str("}\n\n");
         fi = fi + 1u32;
     }
+    if kc23_overflow { g_kc23_len = 0u32; }
     return g_kc23_len;
 }

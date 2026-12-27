@@ -1,23 +1,21 @@
-// Pure-Kuda zero-allocation freestanding zero-import WebAssembly 1.0 backend.
-// Reads the exact same kudac/ir.kd SoA MIR tables as emit_c23.kd.
-// Zero heap allocations (allocates: null), zero syscalls, zero memfs (KD7003).
 pkg kudac
 
-const KW_OUT_CAP: u32 = 65536u32;
-const KW_SEC_CAP: u32 = 32768u32;
-const KW_CODE_CAP: u32 = 16384u32;
+const KW_OUT_CAP: u32 = 524288u32;
+const KW_SEC_CAP: u32 = 393216u32;
+const KW_CODE_CAP: u32 = 262144u32;
 
 const KW_I32: u8 = 127u8;  // 0x7F
 const KW_I64: u8 = 126u8;  // 0x7E
 const KW_VOID: u8 = 64u8;  // 0x40
 
-var kw_out: [65536]u8 = null;
+var kw_failed: bool = false;
+var kw_out: [524288]u8 = null;
 var g_kw_out_len: u32 = 0u32;
 
-var kw_sec: [32768]u8 = null;
+var kw_sec: [393216]u8 = null;
 var g_kw_sec_len: u32 = 0u32;
 
-var kw_code: [16384]u8 = null;
+var kw_code: [262144]u8 = null;
 var g_kw_code_len: u32 = 0u32;
 
 var kw_loc_map: [2048]u32 = null;
@@ -38,21 +36,21 @@ fn kw_o(b: u8) {
     if g_kw_out_len < KW_OUT_CAP {
         kw_out[g_kw_out_len] = b;
         g_kw_out_len = g_kw_out_len + 1u32;
-    }
+    } else { kw_failed = true; }
 }
 
 fn kw_s(b: u8) {
     if g_kw_sec_len < KW_SEC_CAP {
         kw_sec[g_kw_sec_len] = b;
         g_kw_sec_len = g_kw_sec_len + 1u32;
-    }
+    } else { kw_failed = true; }
 }
 
 fn kw_c(b: u8) {
     if g_kw_code_len < KW_CODE_CAP {
         kw_code[g_kw_code_len] = b;
         g_kw_code_len = g_kw_code_len + 1u32;
-    }
+    } else { kw_failed = true; }
 }
 
 fn kw_uleb_o(v_in: u64) {
@@ -104,7 +102,8 @@ fn kw_sleb_c(v_in: i64) {
     let mut v: i64 = v_in;
     while true {
         let mut b: u8 = (v & 127i64) as u8;
-        v = v >> 7i64;
+        if v < 0i64 { v = ~((~v) >> 7i64); }
+        else { v = v >> 7i64; }
         let done_pos: bool = v == 0i64 && (b & 64u8) == 0u8;
         let done_neg: bool = v == -1i64 && (b & 64u8) != 0u8;
         if done_pos || done_neg {
@@ -127,22 +126,28 @@ fn kw_flush_sec(sec_id: u8) {
     g_kw_sec_len = 0u32;
 }
 
-fn kw_val_type(ty: u32) -> u8 {
-    if ty == IR_TY_I64 || ty == IR_TY_U64 {
-        return KW_I64;
-    }
-    return KW_I32;
-}
+const KW_F32: u8 = 125u8;
+const KW_F64: u8 = 124u8;
+var kw_frame: u32 = 0u32;
+var kw_sret: u32 = 0u32;
+var kw_ret: u32 = 0u32;
+var kw_scratch: u32 = 0u32;
+var kw_offset: [2048]u32 = null;
+var kw_memory: bool = false;
 
-fn kw_is_i64_ty(ty: u32) -> bool {
-    return ty == IR_TY_I64 || ty == IR_TY_U64;
+fn kw_val_type(ty: u32) -> u8 {
+    let r: u32 = mir_ty_repr(ty);
+    if r == IR_TY_I64 || r == IR_TY_U64 { return KW_I64; }
+    if r == IR_TY_F32 { return KW_F32; }
+    if r == IR_TY_F64 { return KW_F64; }
+    return KW_I32;
 }
 
 fn kw_emit_fn_name_s(fi: u32) {
     let mut x: u32 = fi;
     let mut n: u32 = 0u32;
     if x == 0u32 {
-        kw_digits[0] = 48u8;
+        kw_digits[0u32] = 48u8;
         n = 1u32;
     } else {
         while x > 0u32 {
@@ -160,7 +165,24 @@ fn kw_emit_fn_name_s(fi: u32) {
     }
 }
 
-fn kw_emit_binop(op: u32, is64: bool) {
+fn kw_emit_binop(op: u32, t: u32) {
+    let vt: u8 = kw_val_type(t);
+    if mir_ty_float(t) {
+        let mut delta: u8 = 0u8;
+        if vt == KW_F64 { delta = 14u8; }
+        if op <= IR_OP_DIV { kw_c(145u8 + (op as u8) + delta); return; }
+        if vt == KW_F64 { delta = 6u8; }
+        if op == IR_OP_EQ { kw_c(91u8 + delta); }
+        if op == IR_OP_NE { kw_c(92u8 + delta); }
+        if op == IR_OP_LT { kw_c(93u8 + delta); }
+        if op == IR_OP_GT { kw_c(94u8 + delta); }
+        if op == IR_OP_LE { kw_c(95u8 + delta); }
+        if op == IR_OP_GE { kw_c(96u8 + delta); }
+        return;
+    }
+    let mut u: u8 = 1u8;
+    if mir_ty_signed(t) { u = 0u8; }
+    let is64: bool = vt == KW_I64;
     if is64 {
         if op == IR_OP_ADD {
             kw_c(124u8); // 0x7C i64.add
@@ -169,9 +191,9 @@ fn kw_emit_binop(op: u32, is64: bool) {
         } else if op == IR_OP_MUL {
             kw_c(126u8); // 0x7E i64.mul
         } else if op == IR_OP_DIV {
-            kw_c(127u8); // 0x7F i64.div_s
+            kw_c(127u8 + u);
         } else if op == IR_OP_MOD {
-            kw_c(129u8); // 0x81 i64.rem_s
+            kw_c(129u8 + u);
         } else if op == IR_OP_AND {
             kw_c(131u8); // 0x83 i64.and
         } else if op == IR_OP_OR {
@@ -181,19 +203,19 @@ fn kw_emit_binop(op: u32, is64: bool) {
         } else if op == IR_OP_SHL {
             kw_c(134u8); // 0x86 i64.shl
         } else if op == IR_OP_SHR {
-            kw_c(135u8); // 0x87 i64.shr_s
+            kw_c(135u8 + u);
         } else if op == IR_OP_EQ {
             kw_c(81u8); // 0x51 i64.eq
         } else if op == IR_OP_NE {
             kw_c(82u8); // 0x52 i64.ne
         } else if op == IR_OP_LT {
-            kw_c(83u8); // 0x53 i64.lt_s
+            kw_c(83u8 + u);
         } else if op == IR_OP_GT {
-            kw_c(85u8); // 0x55 i64.gt_s
+            kw_c(85u8 + u);
         } else if op == IR_OP_LE {
-            kw_c(87u8); // 0x57 i64.le_s
+            kw_c(87u8 + u);
         } else if op == IR_OP_GE {
-            kw_c(89u8); // 0x59 i64.ge_s
+            kw_c(89u8 + u);
         }
         return;
     }
@@ -204,9 +226,9 @@ fn kw_emit_binop(op: u32, is64: bool) {
     } else if op == IR_OP_MUL {
         kw_c(108u8); // 0x6C i32.mul
     } else if op == IR_OP_DIV {
-        kw_c(109u8); // 0x6D i32.div_s
+        kw_c(109u8 + u);
     } else if op == IR_OP_MOD {
-        kw_c(111u8); // 0x6F i32.rem_s
+        kw_c(111u8 + u);
     } else if op == IR_OP_AND {
         kw_c(113u8); // 0x71 i32.and
     } else if op == IR_OP_OR {
@@ -216,288 +238,556 @@ fn kw_emit_binop(op: u32, is64: bool) {
     } else if op == IR_OP_SHL {
         kw_c(116u8); // 0x74 i32.shl
     } else if op == IR_OP_SHR {
-        kw_c(117u8); // 0x75 i32.shr_s
+        kw_c(117u8 + u);
     } else if op == IR_OP_EQ {
         kw_c(70u8); // 0x46 i32.eq
     } else if op == IR_OP_NE {
         kw_c(71u8); // 0x47 i32.ne
     } else if op == IR_OP_LT {
-        kw_c(72u8); // 0x48 i32.lt_s
+        kw_c(72u8 + u);
     } else if op == IR_OP_GT {
-        kw_c(74u8); // 0x4A i32.gt_s
+        kw_c(74u8 + u);
     } else if op == IR_OP_LE {
-        kw_c(76u8); // 0x4C i32.le_s
+        kw_c(76u8 + u);
     } else if op == IR_OP_GE {
-        kw_c(78u8); // 0x4E i32.ge_s
+        kw_c(78u8 + u);
     }
 }
 
-fn kw_emit_expr(idx: u32, depth: u32) {
-    if idx == IR_NONE || idx >= g_ir_ex_count || depth >= 32u32 {
-        kw_c(65u8);
-        kw_c(0u8);
-        return;
-    }
-    let k: u32 = ir_ex_kind[idx];
-    let ty: u32 = ir_ex_ty[idx];
-    if k == IR_EXPR_INT {
-        if kw_is_i64_ty(ty) {
-            kw_c(66u8); // 0x42 i64.const
-            kw_sleb_c(ir_ex_ival[idx]);
-        } else {
-            kw_c(65u8); // 0x41 i32.const
-            kw_sleb_c(ir_ex_ival[idx]);
-        }
-        return;
-    }
-    if k == IR_EXPR_BOOL {
-        kw_c(65u8);
-        if ir_ex_ival[idx] != 0i64 {
-            kw_c(1u8);
-        } else {
-            kw_c(0u8);
-        }
-        return;
-    }
-    if k == IR_EXPR_LOCAL {
-        kw_c(32u8); // 0x20 local.get
-        kw_uleb_c(kw_loc_map[ir_ex_lhs[idx]] as u64);
-        return;
-    }
-    if k == IR_EXPR_UNOP {
-        let op: u32 = ir_ex_op[idx];
-        let is64: bool = kw_is_i64_ty(ty);
-        if op == IR_UOP_NEG {
-            if is64 {
-                kw_c(66u8);
-                kw_c(0u8);
-                kw_emit_expr(ir_ex_lhs[idx], depth + 1u32);
-                kw_c(125u8);
-            } else {
-                kw_c(65u8);
-                kw_c(0u8);
-                kw_emit_expr(ir_ex_lhs[idx], depth + 1u32);
-                kw_c(107u8);
-            }
-        } else if op == IR_UOP_NOT {
-            kw_emit_expr(ir_ex_lhs[idx], depth + 1u32);
-            kw_c(69u8); // 0x45 i32.eqz
-        } else if op == IR_UOP_BITNOT {
-            kw_emit_expr(ir_ex_lhs[idx], depth + 1u32);
-            if is64 {
-                kw_c(66u8);
-                kw_c(127u8); // sleb -1
-                kw_c(133u8); // i64.xor
-            } else {
-                kw_c(65u8);
-                kw_c(127u8); // sleb -1
-                kw_c(115u8); // i32.xor
-            }
-        }
-        return;
-    }
-    if k == IR_EXPR_BINOP {
-        let lhs: u32 = ir_ex_lhs[idx];
-        let rhs: u32 = ir_ex_rhs[idx];
-        let op: u32 = ir_ex_op[idx];
-        let mut is64: bool = kw_is_i64_ty(ty);
-        if op >= IR_OP_EQ && op <= IR_OP_GE && lhs < g_ir_ex_count {
-            is64 = kw_is_i64_ty(ir_ex_ty[lhs]);
-        }
-        kw_emit_expr(lhs, depth + 1u32);
-        kw_emit_expr(rhs, depth + 1u32);
-        kw_emit_binop(op, is64);
-        return;
-    }
-    if k == IR_EXPR_CALL {
-        let callee: u32 = ir_ex_op[idx];
-        let pcnt: u32 = ir_fn_param_count[callee];
-        if pcnt >= 1u32 && ir_ex_lhs[idx] != IR_NONE {
-            kw_emit_expr(ir_ex_lhs[idx], depth + 1u32);
-        }
-        if pcnt >= 2u32 && ir_ex_rhs[idx] != IR_NONE {
-            kw_emit_expr(ir_ex_rhs[idx], depth + 1u32);
-        }
-        kw_c(16u8); // 0x10 call
-        kw_uleb_c(callee as u64);
-        return;
-    }
-    // Defensive default for unsupported ops
+fn kw_ins(op: u8, arg: u32) {
+    kw_c(op);
+    kw_uleb_c(arg as u64);
+}
+
+fn kw_i32(v: u32) {
     kw_c(65u8);
+    kw_sleb_c((v as i32) as i64);
+}
+
+// Normalize a decimal significand with guard bits, then round to nearest even.
+fn kw_float_bits(v: i64, exp: i32, wide: bool) -> u64 {
+    let mut x: u64 = v as u64;
+    let mut sign: u64 = 0u64;
+    let mut bits: u64 = 23u64;
+    let mut bias: i32 = 127i32;
+    if wide { bits = 52u64; bias = 1023i32; }
+    if v < 0i64 {
+        x = 0u64 - x;
+        sign = 2147483648u64;
+        if wide { sign = sign << 32u64; }
+    }
+    if x == 0u64 || exp < -400i32 { return sign; }
+    let mut power: i32 = 59i32 + bias;
+    let mut scale: i32 = exp;
+    while x >= (1u64 << 60u64) { x = x >> 1u64; power = power + 1i32; }
+    while x < (1u64 << 59u64) { x = x << 1u64; power = power - 1i32; }
+    while scale > 0i32 && power <= bias * 2i32 {
+        x = x * 10u64;
+        while x >= (1u64 << 60u64) { x = x >> 1u64; power = power + 1i32; }
+        scale = scale - 1i32;
+    }
+    while scale < 0i32 {
+        x = (x << 3u64) / 10u64;
+        power = power - 3i32;
+        if x < (1u64 << 59u64) { x = x << 1u64; power = power - 1i32; }
+        scale = scale + 1i32;
+    }
+    if power > bias * 2i32 { return sign | (((bias * 2i32 + 1i32) as u64) << bits); }
+    let mut shift: u64 = 59u64 - bits;
+    if power < 1i32 { shift = shift + ((1i32 - power) as u64); power = 1i32; }
+    if shift >= 64u64 { return sign; }
+    let half: u64 = 1u64 << (shift - 1u64);
+    let rounded: u64 = (x + half - 1u64 + ((x >> shift) & 1u64)) >> shift;
+    return sign | ((((power - 1i32) as u64) << bits) + rounded);
+}
+
+fn kw_const(t: u32, v: i64, exp: i32) {
+    let vt: u8 = kw_val_type(t);
+    if vt == KW_I32 { kw_i32(ir_narrow(t, v) as u32); }
+    else if vt == KW_I64 { kw_c(66u8); kw_sleb_c(v); }
+    else {
+        let mut bits: u64 = kw_float_bits(v, exp, vt == KW_F64);
+        if vt == KW_F64 { kw_c(68u8); } else { kw_c(67u8); }
+        let mut i: u32 = 0u32;
+        while i < mir_ty_size(t) {
+            kw_c((bits & 255u64) as u8);
+            bits = bits >> 8u64;
+            i = i + 1u32;
+        }
+    }
+}
+
+fn kw_narrow(t: u32) {
+    let r: u32 = mir_ty_repr(t);
+    if r == IR_TY_U8 { kw_i32(255u32); kw_c(113u8); }
+    if r == IR_TY_U16 { kw_i32(65535u32); kw_c(113u8); }
+    if r == IR_TY_I8 { kw_c(192u8); }
+    if r == IR_TY_I16 { kw_c(193u8); }
+}
+
+fn kw_convert(src: u32, dst: u32) {
+    if src == dst { return; }
+    let a: u8 = kw_val_type(src);
+    let b: u8 = kw_val_type(dst);
+    if dst == IR_TY_BOOL {
+        if a == KW_I64 { kw_c(80u8); kw_c(69u8); }
+        else if a == KW_I32 { kw_c(69u8); kw_c(69u8); }
+        else { kw_const(src, 0i64, 0i32); kw_emit_binop(IR_OP_NE, src); }
+        return;
+    }
+    if a != b {
+        let mut u: u8 = 0u8;
+        if mir_ty_float(src) {
+            if !mir_ty_signed(dst) { u = 1u8; }
+            if a == KW_F64 { u = u + 2u8; }
+            if b == KW_I32 { kw_c(168u8 + u); }
+            else if b == KW_I64 { kw_c(174u8 + u); }
+            else if b == KW_F32 { kw_c(182u8); }
+            else { kw_c(187u8); }
+        } else {
+            if !mir_ty_signed(src) { u = 1u8; }
+            if b == KW_I64 { kw_c(172u8 + u); }
+            else if b == KW_I32 { kw_c(167u8); }
+            else {
+                if a == KW_I64 { u = u + 2u8; }
+                if b == KW_F32 { kw_c(178u8 + u); }
+                else { kw_c(183u8 + u); }
+            }
+        }
+    }
+    kw_narrow(dst);
+}
+
+fn kw_as(ex: u32, t: u32, depth: u32) {
+    if depth >= 32u32 || ex >= g_ir_ex_count { kw_const(t, 0i64, 0i32); return; }
+    kw_emit_expr(ex, depth);
+    kw_convert(ir_ex_ty[ex], t);
+}
+
+fn kw_access(t: u32, write: bool) {
+    let mut op: u8 = 40u8;
+    let mut align: u8 = 2u8;
+    let vt: u8 = kw_val_type(t);
+    if vt == KW_I64 { op = 41u8; align = 3u8; }
+    if vt == KW_F32 { op = 42u8; }
+    if vt == KW_F64 { op = 43u8; align = 3u8; }
+    if write { op = op + 14u8; }
+    if mir_ty_size(t) == 1u32 {
+        align = 0u8;
+        if write { op = 58u8; }
+        else if mir_ty_signed(t) { op = 44u8; }
+        else { op = 45u8; }
+    } else if mir_ty_size(t) == 2u32 {
+        align = 1u8;
+        if write { op = 59u8; }
+        else if mir_ty_signed(t) { op = 46u8; }
+        else { op = 47u8; }
+    }
+    kw_c(op);
+    kw_c(align);
     kw_c(0u8);
 }
 
-fn kw_emit_block(head: u32, depth: u32) {
-    if depth >= 32u32 {
-        return;
+fn kw_length(obj: u32) {
+    let t: u32 = mir_ex_ty(obj);
+    if mir_ty_kind(t) == IR_TY_ARRAY { kw_i32(ir_ty_len[t]); }
+    else { kw_ins(32u8, kw_loc_map[ir_ex_lhs[obj]] + 1u32); }
+}
+
+// Keep the full unsigned index until the bounds check has succeeded.
+fn kw_address(ex: u32, depth: u32) {
+    if depth >= 32u32 { kw_i32(0u32); return; }
+    let obj: u32 = ir_ex_lhs[ex];
+    if ir_ex_kind[ex] == IR_EXPR_LOCAL { kw_ins(32u8, kw_loc_map[obj]); return; }
+    kw_emit_expr(obj, depth + 1u32);
+    if ir_ex_kind[ex] == IR_EXPR_FIELD {
+        kw_i32(ir_field_offset[ir_ex_op[ex]]);
+    } else {
+        let ix: u32 = ir_ex_rhs[ex];
+        if ir_ex_check_elided[ex] == 0u8 {
+            kw_as(ix, IR_TY_U64, depth + 1u32);
+            kw_ins(34u8, kw_scratch);
+            kw_length(obj);
+            kw_c(173u8);
+            kw_c(90u8);
+            kw_c(4u8); kw_c(KW_VOID); kw_c(0u8); kw_c(11u8);
+            kw_ins(32u8, kw_scratch);
+            kw_c(167u8);
+        } else { kw_as(ix, IR_TY_U32, depth + 1u32); }
+        kw_i32(mir_ty_size(ir_ex_ty[ex]));
+        kw_c(108u8);
     }
+    kw_c(106u8);
+}
+
+fn kw_call(ex: u32, out_slot: u32, depth: u32) {
+    if depth >= 32u32 { return; }
+    let fi: u32 = ir_ex_op[ex];
+    let mut i: u32 = 0u32;
+    while i < mir_ex_arg_count(ex) {
+        let arg: u32 = mir_ex_arg(ex, i);
+        let t: u32 = mir_loc_ty(mir_fn_param(fi, i));
+        kw_as(arg, t, depth + 1u32);
+        if mir_ty_kind(t) == IR_TY_SLICE { kw_length(arg); }
+        i = i + 1u32;
+    }
+    if out_slot != IR_NONE { kw_ins(32u8, out_slot); }
+    kw_ins(16u8, fi);
+}
+
+fn kw_emit_expr(ex: u32, depth: u32) {
+    if depth >= 32u32 || ex >= g_ir_ex_count { kw_i32(0u32); return; }
+    let k: u32 = ir_ex_kind[ex];
+    let t: u32 = ir_ex_ty[ex];
+    let l: u32 = ir_ex_lhs[ex];
+    let r: u32 = ir_ex_rhs[ex];
+    let op: u32 = ir_ex_op[ex];
+    let d: u32 = depth + 1u32;
+    if k == IR_EXPR_INT || k == IR_EXPR_BOOL || k == IR_EXPR_FLOAT {
+        kw_const(t, ir_ex_ival[ex], op as i32);
+    } else if k == IR_EXPR_LOCAL {
+        kw_ins(32u8, kw_loc_map[l]);
+    } else if k == IR_EXPR_GLOBAL {
+        kw_ins(35u8, l);
+    } else if k == IR_EXPR_LEN {
+        kw_length(l);
+        kw_c(173u8);
+    } else if k == IR_EXPR_CAST {
+        kw_as(l, t, d);
+    } else if k == IR_EXPR_FIELD || k == IR_EXPR_INDEX {
+        kw_address(ex, depth);
+        if !mir_ty_aggregate(t) { kw_access(t, false); }
+    } else if k == IR_EXPR_UNOP {
+        if op == IR_UOP_NOT { kw_as(l, IR_TY_BOOL, d); kw_c(69u8); }
+        else if op == IR_UOP_NEG && mir_ty_float(t) {
+            kw_emit_expr(l, d);
+            if kw_val_type(t) == KW_F32 { kw_c(140u8); } else { kw_c(154u8); }
+        } else {
+            if op == IR_UOP_NEG { kw_const(t, 0i64, 0i32); }
+            kw_as(l, t, d);
+            if op == IR_UOP_NEG { kw_emit_binop(IR_OP_SUB, t); }
+            else { kw_const(t, -1i64, 0i32); kw_emit_binop(IR_OP_XOR, t); }
+        }
+    } else if k == IR_EXPR_BINOP {
+        if op == IR_OP_LAND || op == IR_OP_LOR {
+            kw_as(l, IR_TY_BOOL, d);
+            kw_c(4u8); kw_c(KW_I32);
+            if op == IR_OP_LAND { kw_as(r, IR_TY_BOOL, d); } else { kw_i32(1u32); }
+            kw_c(5u8);
+            if op == IR_OP_LOR { kw_as(r, IR_TY_BOOL, d); } else { kw_i32(0u32); }
+            kw_c(11u8);
+        } else {
+            let mut operand: u32 = t;
+            if op >= IR_OP_EQ { operand = mir_ex_ty(l); }
+            kw_as(l, operand, d);
+            kw_as(r, operand, d);
+            kw_emit_binop(op, operand);
+        }
+    } else if k == IR_EXPR_CALL {
+        kw_call(ex, IR_NONE, depth);
+    } else { kw_i32(0u32); }
+    if k == IR_EXPR_BINOP || k == IR_EXPR_UNOP { kw_narrow(t); }
+}
+
+fn kw_copy(size: u32) {
+    kw_i32(size);
+    kw_c(252u8); kw_c(10u8); kw_c(0u8); kw_c(0u8);
+}
+
+fn kw_store_value(t: u32, ex: u32) {
+    if mir_ty_aggregate(t) {
+        if mir_expr_kind(ex) == IR_EXPR_ZERO {
+            kw_i32(0u32); kw_i32(mir_ty_size(t));
+            kw_c(252u8); kw_c(11u8); kw_c(0u8);
+        } else {
+            kw_emit_expr(ex, 0u32);
+            kw_copy(mir_ty_size(t));
+        }
+    } else {
+        kw_as(ex, t, 0u32);
+        kw_access(t, true);
+    }
+}
+
+fn kw_restore() {
+    if kw_frame != 0u32 {
+        kw_ins(35u8, g_ir_glob_count);
+        kw_i32(kw_frame);
+        kw_c(106u8);
+        kw_ins(36u8, g_ir_glob_count);
+    }
+}
+
+// loop_depth counts intervening if labels, reset at the innermost loop.
+fn kw_emit_block(head: u32, depth: u32, loop_depth: u32) {
+    if depth >= 32u32 { return; }
     let mut cur: u32 = head;
     let mut guard: u32 = 0u32;
     while cur < g_ir_st_count && guard < IR_MAX_STMTS {
         guard = guard + 1u32;
         let k: u32 = ir_st_kind[cur];
+        let ex: u32 = ir_st_expr[cur];
+        let dst: u32 = ir_st_target[cur];
         if k == IR_STMT_LET || k == IR_STMT_SET {
-            kw_emit_expr(ir_st_expr[cur], 0u32);
-            kw_c(33u8); // 0x21 local.set
-            kw_uleb_c(kw_loc_map[ir_st_target[cur]] as u64);
-        } else if k == IR_STMT_IF {
-            kw_emit_expr(ir_st_expr[cur], 0u32);
-            kw_c(4u8); // 0x04 if
-            kw_c(KW_VOID);
-            kw_emit_block(ir_st_then[cur], depth + 1u32);
-            if ir_st_else[cur] < g_ir_st_count {
-                kw_c(5u8); // 0x05 else
-                kw_emit_block(ir_st_else[cur], depth + 1u32);
-            }
-            kw_c(11u8); // 0x0B end
-        } else if k == IR_STMT_WHILE {
-            kw_c(2u8); // 0x02 block
-            kw_c(KW_VOID);
-            kw_c(3u8); // 0x03 loop
-            kw_c(KW_VOID);
-            kw_emit_expr(ir_st_expr[cur], 0u32);
-            kw_c(69u8); // 0x45 i32.eqz
-            kw_c(13u8); // 0x0D br_if 1
-            kw_c(1u8);
-            kw_emit_block(ir_st_then[cur], depth + 1u32);
-            kw_c(12u8); // 0x0C br 0
-            kw_c(0u8);
-            kw_c(11u8); // end loop
-            kw_c(11u8); // end block
-        } else if k == IR_STMT_RETURN {
-            if ir_st_expr[cur] < g_ir_ex_count {
-                kw_emit_expr(ir_st_expr[cur], 0u32);
-            }
-            kw_c(15u8); // 0x0F return
-        } else if k == IR_STMT_CALL || k == IR_STMT_EXPR {
-            let ex: u32 = ir_st_expr[cur];
-            if ex < g_ir_ex_count {
-                kw_emit_expr(ex, 0u32);
-                if ir_ex_ty[ex] != IR_TY_VOID {
-                    kw_c(26u8); // 0x1A drop
+            let t: u32 = ir_loc_ty[dst];
+            let slot: u32 = kw_loc_map[dst];
+            if mir_ty_aggregate(t) {
+                if mir_expr_kind(ex) == IR_EXPR_CALL {
+                    kw_call(ex, slot, 0u32);
+                } else {
+                    kw_ins(32u8, slot);
+                    kw_store_value(t, ex);
+                }
+            } else {
+                kw_as(ex, t, 0u32);
+                kw_ins(33u8, slot);
+                if mir_ty_kind(t) == IR_TY_SLICE {
+                    kw_length(ex);
+                    kw_ins(33u8, slot + 1u32);
                 }
             }
+        } else if k == IR_STMT_GLOBAL_SET {
+            kw_as(ex, ir_glob_ty[dst], 0u32);
+            kw_ins(36u8, dst);
+        } else if k == IR_STMT_FIELD_SET || k == IR_STMT_INDEX_SET || k == IR_STMT_MEMCPY {
+            kw_address(dst, 0u32);
+            kw_store_value(ir_ex_ty[dst], ex);
+        } else if k == IR_STMT_IF {
+            kw_as(ex, IR_TY_BOOL, 0u32);
+            kw_c(4u8); kw_c(KW_VOID);
+            kw_emit_block(ir_st_then[cur], depth + 1u32, loop_depth + 1u32);
+            if ir_st_else[cur] < g_ir_st_count {
+                kw_c(5u8);
+                kw_emit_block(ir_st_else[cur], depth + 1u32, loop_depth + 1u32);
+            }
+            kw_c(11u8);
+        } else if k == IR_STMT_WHILE {
+            kw_c(2u8); kw_c(KW_VOID);
+            kw_c(3u8); kw_c(KW_VOID);
+            kw_as(ex, IR_TY_BOOL, 0u32);
+            kw_c(69u8); kw_ins(13u8, 1u32);
+            kw_emit_block(ir_st_then[cur], depth + 1u32, 0u32);
+            kw_ins(12u8, 0u32);
+            kw_c(11u8); kw_c(11u8);
+        } else if k == IR_STMT_BREAK {
+            kw_ins(12u8, loop_depth + 1u32);
+        } else if k == IR_STMT_CONTINUE {
+            kw_ins(12u8, loop_depth);
+        } else if k == IR_STMT_RETURN {
+            if mir_ty_aggregate(kw_ret) {
+                kw_ins(32u8, kw_sret);
+                kw_store_value(kw_ret, ex);
+            } else if kw_ret != IR_TY_VOID { kw_as(ex, kw_ret, 0u32); }
+            kw_restore();
+            kw_c(15u8);
+        } else if k == IR_STMT_CALL || k == IR_STMT_EXPR {
+            kw_emit_expr(ex, 0u32);
+            if mir_ex_ty(ex) != IR_TY_VOID { kw_c(26u8); }
         }
         cur = ir_st_next[cur];
     }
 }
 
-// Emits a valid freestanding, zero-import WebAssembly 1.0 binary for the current kudac/ir.kd module.
-// Exports every function as "fn0", "fn1", ... Returns total byte length inside kw_out.
+fn kw_slots(t: u32) -> u32 {
+    if mir_ty_kind(t) == IR_TY_SLICE { return 2u32; }
+    return 1u32;
+}
+
+fn kw_signature(fi: u32) {
+    let ret: u32 = ir_fn_ret_ty[fi];
+    let mut count: u32 = 0u32;
+    let mut i: u32 = 0u32;
+    while i < g_ir_loc_count {
+        if ir_loc_fn[i] == fi && ir_loc_is_param[i] != 0u8 {
+            count = count + kw_slots(ir_loc_ty[i]);
+        }
+        i = i + 1u32;
+    }
+    if mir_ty_aggregate(ret) { count = count + 1u32; }
+    kw_s(96u8);
+    kw_uleb_s(count as u64);
+    i = 0u32;
+    while i < g_ir_loc_count {
+        if ir_loc_fn[i] == fi && ir_loc_is_param[i] != 0u8 {
+            kw_s(kw_val_type(ir_loc_ty[i]));
+            if kw_slots(ir_loc_ty[i]) == 2u32 { kw_s(KW_I32); }
+        }
+        i = i + 1u32;
+    }
+    if mir_ty_aggregate(ret) { kw_s(KW_I32); kw_s(0u8); }
+    else if ret == IR_TY_VOID { kw_s(0u8); }
+    else { kw_s(1u8); kw_s(kw_val_type(ret)); }
+}
+
+fn kw_frame_addr(i: u32) {
+    kw_ins(35u8, g_ir_glob_count);
+    kw_i32(kw_offset[i]);
+    kw_c(106u8);
+}
+
+fn kw_body(fi: u32) {
+    g_kw_code_len = 0u32;
+    kw_frame = 0u32;
+    kw_ret = ir_fn_ret_ty[fi];
+    let mut slot: u32 = 0u32;
+    let mut groups: u32 = 0u32;
+    let mut i: u32 = 0u32;
+    let mut checked: bool = false;
+    while i < g_ir_loc_count {
+        if ir_loc_fn[i] == fi {
+            let t: u32 = ir_loc_ty[i];
+            if ir_loc_is_param[i] != 0u8 {
+                kw_loc_map[i] = slot;
+                slot = slot + kw_slots(t);
+            } else { groups = groups + 1u32; }
+            if mir_ty_aggregate(t) {
+                kw_offset[i] = kw_frame;
+                if mir_ty_size(t) > 65536u32 - kw_frame { kw_failed = true; return; }
+                kw_frame = kw_frame + ((mir_ty_size(t) + 15u32) & 4294967280u32);
+                checked = true;
+            }
+            if mir_ty_kind(t) == IR_TY_SLICE { checked = true; }
+        }
+        i = i + 1u32;
+    }
+    kw_sret = slot;
+    if mir_ty_aggregate(kw_ret) { slot = slot + 1u32; }
+    if checked { groups = groups + 1u32; }
+    kw_uleb_c(groups as u64);
+    i = 0u32;
+    while i < g_ir_loc_count {
+        if ir_loc_fn[i] == fi && ir_loc_is_param[i] == 0u8 {
+            let t: u32 = ir_loc_ty[i];
+            kw_loc_map[i] = slot;
+            slot = slot + kw_slots(t);
+            kw_uleb_c(kw_slots(t) as u64);
+            kw_c(kw_val_type(t));
+        }
+        i = i + 1u32;
+    }
+    kw_scratch = slot;
+    if checked { kw_c(1u8); kw_c(KW_I64); }
+    if kw_frame != 0u32 {
+        // Guard subtraction before changing SP. Nested calls use disjoint frames.
+        kw_ins(35u8, g_ir_glob_count);
+        kw_i32(kw_frame);
+        kw_c(73u8);
+        kw_c(4u8); kw_c(KW_VOID); kw_c(0u8); kw_c(11u8);
+        kw_ins(35u8, g_ir_glob_count);
+        kw_i32(kw_frame);
+        kw_c(107u8);
+        kw_ins(36u8, g_ir_glob_count);
+        i = 0u32;
+        while i < g_ir_loc_count {
+            if ir_loc_fn[i] == fi && mir_ty_aggregate(ir_loc_ty[i]) {
+                if ir_loc_is_param[i] != 0u8 {
+                    kw_frame_addr(i);
+                    kw_ins(32u8, kw_loc_map[i]);
+                    kw_copy(mir_ty_size(ir_loc_ty[i]));
+                }
+                kw_frame_addr(i);
+                kw_ins(33u8, kw_loc_map[i]);
+            }
+            i = i + 1u32;
+        }
+    }
+    i = 0u32;
+    while i < g_ir_loc_count {
+        let t: u32 = ir_loc_ty[i];
+        if ir_loc_fn[i] == fi && ir_loc_is_param[i] != 0u8 && mir_ty_size(t) < 4u32 && !mir_ty_aggregate(t) {
+            kw_ins(32u8, kw_loc_map[i]);
+            if mir_ty_repr(t) == IR_TY_BOOL { kw_c(69u8); kw_c(69u8); }
+            else { kw_narrow(t); }
+            kw_ins(33u8, kw_loc_map[i]);
+        }
+        i = i + 1u32;
+    }
+    kw_emit_block(ir_fn_stmt_head[fi], 0u32, 0u32);
+    kw_restore();
+    if kw_ret != IR_TY_VOID { kw_c(0u8); }
+    kw_c(11u8);
+}
+
+fn kw_flush_code() {
+    let mut i: u32 = 0u32;
+    while i < g_kw_code_len { kw_s(kw_code[i]); i = i + 1u32; }
+    g_kw_code_len = 0u32;
+}
+
+fn kw_storage() {
+    let mut count: u32 = g_ir_glob_count;
+    if kw_memory {
+        kw_s(1u8); kw_s(0u8); kw_s(1u8);
+        kw_flush_sec(5u8);
+        count = count + 1u32;
+    }
+    if count == 0u32 { return; }
+    kw_uleb_s(count as u64);
+    let mut i: u32 = 0u32;
+    while i < count {
+        if i == g_ir_glob_count { kw_s(KW_I32); }
+        else { kw_s(kw_val_type(ir_glob_ty[i])); }
+        kw_s(1u8);
+        if i == g_ir_glob_count { kw_i32(65536u32); }
+        else { kw_const(ir_glob_ty[i], ir_glob_value[i], ir_glob_exp[i]); }
+        kw_flush_code();
+        kw_s(11u8);
+        i = i + 1u32;
+    }
+    kw_flush_sec(6u8);
+}
+
 pub fn wasm_emit_module() -> u32 {
     g_kw_out_len = 0u32;
+    kw_failed = false;
     g_kw_sec_len = 0u32;
-
-    // Magic ("\0asm") + version 1
-    kw_o(0u8);
-    kw_o(97u8);
-    kw_o(115u8);
-    kw_o(109u8);
-    kw_o(1u8);
-    kw_o(0u8);
-    kw_o(0u8);
-    kw_o(0u8);
-
-    // Section 1: Type (one func type entry per function)
+    g_kw_code_len = 0u32;
+    kw_memory = false;
+    let mut i: u32 = 0u32;
+    while i < g_ir_loc_count {
+        if mir_ty_aggregate(ir_loc_ty[i]) || mir_ty_kind(ir_loc_ty[i]) == IR_TY_SLICE { kw_memory = true; }
+        i = i + 1u32;
+    }
+    kw_o(0u8); kw_o(97u8); kw_o(115u8); kw_o(109u8);
+    kw_o(1u8); kw_o(0u8); kw_o(0u8); kw_o(0u8);
     kw_uleb_s(g_ir_fn_count as u64);
-    let mut fi: u32 = 0u32;
-    while fi < g_ir_fn_count {
-        kw_s(96u8); // 0x60 func
-        let mut pcnt: u32 = 0u32;
-        let mut li: u32 = 0u32;
-        while li < g_ir_loc_count {
-            if ir_loc_fn[li] == fi && ir_loc_is_param[li] != 0u8 {
-                pcnt = pcnt + 1u32;
-            }
-            li = li + 1u32;
-        }
-        kw_uleb_s(pcnt as u64);
-        li = 0u32;
-        while li < g_ir_loc_count {
-            if ir_loc_fn[li] == fi && ir_loc_is_param[li] != 0u8 {
-                kw_s(kw_val_type(ir_loc_ty[li]));
-            }
-            li = li + 1u32;
-        }
-        if ir_fn_ret_ty[fi] == IR_TY_VOID {
-            kw_s(0u8);
-        } else {
-            kw_s(1u8);
-            kw_s(kw_val_type(ir_fn_ret_ty[fi]));
-        }
-        fi = fi + 1u32;
+    i = 0u32;
+    while i < g_ir_fn_count {
+        if mir_ty_aggregate(ir_fn_ret_ty[i]) { kw_memory = true; }
+        kw_signature(i);
+        i = i + 1u32;
     }
     kw_flush_sec(1u8);
-
-    // Section 3: Function
     kw_uleb_s(g_ir_fn_count as u64);
-    fi = 0u32;
-    while fi < g_ir_fn_count {
-        kw_uleb_s(fi as u64);
-        fi = fi + 1u32;
-    }
+    i = 0u32;
+    while i < g_ir_fn_count { kw_uleb_s(i as u64); i = i + 1u32; }
     kw_flush_sec(3u8);
-
-    // Section 7: Export ("fn0", "fn1", ...)
-    kw_uleb_s(g_ir_fn_count as u64);
-    fi = 0u32;
-    while fi < g_ir_fn_count {
-        kw_emit_fn_name_s(fi);
-        kw_s(0u8); // func export
-        kw_uleb_s(fi as u64);
-        fi = fi + 1u32;
+    kw_storage();
+    let mut exports: u32 = g_ir_fn_count;
+    if kw_memory { exports = exports + 1u32; }
+    kw_uleb_s(exports as u64);
+    i = 0u32;
+    while i < g_ir_fn_count {
+        kw_emit_fn_name_s(i);
+        kw_s(0u8);
+        kw_uleb_s(i as u64);
+        i = i + 1u32;
+    }
+    if kw_memory {
+        kw_s(6u8);
+        kw_s(109u8); kw_s(101u8); kw_s(109u8); kw_s(111u8); kw_s(114u8); kw_s(121u8);
+        kw_s(2u8); kw_s(0u8);
     }
     kw_flush_sec(7u8);
-
-    // Section 10: Code (zero imports -> func index == fi!)
     kw_uleb_s(g_ir_fn_count as u64);
-    fi = 0u32;
-    while fi < g_ir_fn_count {
-        g_kw_code_len = 0u32;
-        // Assign dense local indices: params first, then non-param locals.
-        let mut slot: u32 = 0u32;
-        let mut li: u32 = 0u32;
-        while li < g_ir_loc_count {
-            if ir_loc_fn[li] == fi && ir_loc_is_param[li] != 0u8 {
-                kw_loc_map[li] = slot;
-                slot = slot + 1u32;
-            }
-            li = li + 1u32;
-        }
-        let mut lcnt: u32 = 0u32;
-        li = 0u32;
-        while li < g_ir_loc_count {
-            if ir_loc_fn[li] == fi && ir_loc_is_param[li] == 0u8 {
-                kw_loc_map[li] = slot;
-                slot = slot + 1u32;
-                lcnt = lcnt + 1u32;
-            }
-            li = li + 1u32;
-        }
-        // Emit non-param locals (1 local per group).
-        kw_uleb_c(lcnt as u64);
-        li = 0u32;
-        while li < g_ir_loc_count {
-            if ir_loc_fn[li] == fi && ir_loc_is_param[li] == 0u8 {
-                kw_uleb_c(1u64);
-                kw_c(kw_val_type(ir_loc_ty[li]));
-            }
-            li = li + 1u32;
-        }
-        kw_emit_block(ir_fn_stmt_head[fi], 0u32);
-        if ir_fn_ret_ty[fi] != IR_TY_VOID {
-            kw_c(0u8); // unreachable fallback after explicit returns
-        }
-        kw_c(11u8); // end function
-
+    i = 0u32;
+    while i < g_ir_fn_count {
+        kw_body(i);
         kw_uleb_s(g_kw_code_len as u64);
-        let mut bi: u32 = 0u32;
-        while bi < g_kw_code_len {
-            kw_s(kw_code[bi]);
-            bi = bi + 1u32;
-        }
-        fi = fi + 1u32;
+        kw_flush_code();
+        i = i + 1u32;
     }
     kw_flush_sec(10u8);
+    if kw_failed { g_kw_out_len = 0u32; }
     return g_kw_out_len;
 }
