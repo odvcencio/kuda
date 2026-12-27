@@ -201,10 +201,6 @@ func runScriptSourceWithRuntime(ctx context.Context, displayName string, rawSrc 
 			return 1, terr
 		}
 		defer os.RemoveAll(tmpDir)
-		srcDir := filepath.Join(tmpDir, "src")
-		if merr := os.MkdirAll(srcDir, 0o755); merr != nil {
-			return 1, merr
-		}
 		pkgName := defaultStem(displayName)
 		if displayName == "<stdin>" || pkgName == "" {
 			pkgName = "main"
@@ -214,7 +210,7 @@ func runScriptSourceWithRuntime(ctx context.Context, displayName string, rawSrc 
 		if werr := os.WriteFile(mPath, []byte(manifest), 0o600); werr != nil {
 			return 1, werr
 		}
-		if werr := os.WriteFile(filepath.Join(srcDir, "main.kd"), canonical, 0o600); werr != nil {
+		if werr := os.WriteFile(filepath.Join(tmpDir, "main.kd"), canonical, 0o600); werr != nil {
 			return 1, werr
 		}
 		mod, _, err = pkg.CompileProject(mPath, pkg.Options{

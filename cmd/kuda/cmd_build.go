@@ -25,22 +25,44 @@ import (
 	"github.com/odvcencio/kuda/verify"
 )
 
+func dirHasKDFiles(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, de := range entries {
+		if !de.IsDir() && strings.HasSuffix(de.Name(), ".kd") {
+			return true
+		}
+	}
+	return false
+}
+
 func isKudaProject(path string) bool {
 	info, err := os.Stat(path)
 	if err != nil {
 		return false
 	}
-	if info.IsDir() {
-		_, err := os.Stat(filepath.Join(path, pkg.DefaultManifestFile))
-		return err == nil
+	if !info.IsDir() {
+		return filepath.Base(path) == pkg.DefaultManifestFile
 	}
-	return filepath.Base(path) == pkg.DefaultManifestFile
+	if _, err := os.Stat(filepath.Join(path, pkg.DefaultManifestFile)); err == nil {
+		return true
+	}
+	if _, _, found := pkg.FindModuleRoot(path); found && dirHasKDFiles(path) {
+		return true
+	}
+	return false
 }
 
 func defaultProjectTarget(path string) ir.Target {
 	mPath := path
 	if info, err := os.Stat(path); err == nil && info.IsDir() {
-		mPath = filepath.Join(path, pkg.DefaultManifestFile)
+		if _, foundPath, ok := pkg.FindModuleRoot(path); ok {
+			mPath = foundPath
+		} else {
+			mPath = filepath.Join(path, pkg.DefaultManifestFile)
+		}
 	}
 	m, err := pkg.LoadManifest(mPath)
 	if err == nil && len(m.Targets) > 0 {
@@ -341,6 +363,9 @@ func cmdBuild(args []string) error {
 			fmt.Println(note)
 		}
 		stem := proj.Manifest.Package.Name
+		if proj.EntryPackage != "" && proj.EntryPackage != proj.Manifest.Package.Name && proj.EntryDir != "" {
+			stem = filepath.Base(proj.EntryDir)
+		}
 		switch target {
 		case ir.TargetC23:
 			if useMultiPlatform {

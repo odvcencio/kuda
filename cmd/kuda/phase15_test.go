@@ -24,11 +24,11 @@ func TestPhase15CLI(t *testing.T) {
 
 	// 2. kuda audit on a clean locked project
 	projDir := filepath.Join(tmp, "clean_pkg")
-	if err := os.MkdirAll(filepath.Join(projDir, "src"), 0o755); err != nil {
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	_ = os.WriteFile(filepath.Join(projDir, "kuda.toml"), []byte("[package]\nname = \"cleanpkg\"\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"c23\"]\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(projDir, "src", "main.kd"), []byte("pkg cleanpkg\npub func add(a: i64, b: i64) -> i64 { return a + b; }\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(projDir, "main.kd"), []byte("pkg cleanpkg\npub func add(a: i64, b: i64) -> i64 { return a + b; }\n"), 0o644)
 	if o, e, c := runKuda(t, bin, repoRoot, "lock", projDir); c != 0 {
 		t.Fatalf("lock failed: %s %s", o, e)
 	}
@@ -48,9 +48,9 @@ func TestPhase15CLI(t *testing.T) {
 		t.Fatalf("mod verify --pure failed: code=%d out=%s err=%s", code, mvOut, mvErr)
 	}
 	trojanDir := filepath.Join(tmp, "trojan_pkg")
-	_ = os.MkdirAll(filepath.Join(trojanDir, "src"), 0o755)
+	_ = os.MkdirAll(trojanDir, 0o755)
 	_ = os.WriteFile(filepath.Join(trojanDir, "kuda.toml"), []byte("[package]\nname = \"trojan\"\nversion = \"0.1.0\"\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(trojanDir, "src", "main.kd"), []byte("pkg trojan\npub func ok() -> i64 { return 1; }\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(trojanDir, "main.kd"), []byte("pkg trojan\npub func ok() -> i64 { return 1; }\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(trojanDir, "build.rs"), []byte("func main() {}\n"), 0o644)
 	if o, e, c := runKuda(t, bin, repoRoot, "mod", "pack", "--out", filepath.Join(tmp, "trojan.kdmod"), trojanDir); c == 0 {
 		t.Fatalf("expected trojan build.rs pack rejection, got out=%s err=%s", o, e)

@@ -163,7 +163,21 @@ Kuda guarantees memory safety without a garbage collector and without lifetime t
 ### 5.1 Parametric Generics, Transparent `@derive` & Multi-File Packages
 - **Generics Monomorphization (`frontend/generics.go`)**: Generic `struct Box<T>`, `struct Pair<A, B>`, `enum Either<L, R>`, `type Alias<T> = ...`, and `func name<T, U>(...)` instantiate via call/expected-type/field-type inference (e.g. `let b: Box<i64> = Box.{ value: 100i64 }`, `pick_max(1.5f64, 3.25f64)`), lowering to mangled concrete `ir.*` defs (`Box__i64`, `pick_max__f64`) with `KD2501..KD2504`, `KD3001`, and `KD2301` diagnostics (`960 B` live C23 ELF).
 - **Transparent `@derive(Eq, Wire, Debug, Json)` (`frontend/derive.go`)**: Synthesizes real callable `ir.Func`s — `<T>_eq(a, b) -> bool`, `<T>_wire_size() -> u32`, `<T>_wire_align() -> u32`, `<T>_debug() -> str`, `<T>_debug_fields() -> usize`, `<T>_to_json(v, out) -> usize` (zero-alloc pure-MIR encoder), and `<T>_json_schema() -> str` — inspectable via `kuda explain` (`3,968 B` live C23 ELF, `allocates: null`).
-- **Multi-File Packages & Embedded `stdlib/` (`pkg/`, `stdlib/`)**: See [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md) for `kuda.toml`, `.kuda/cache/` (`5.07x` warm speedup), 3-color DFS cycle detection (`KD5001`), `[capabilities]` enforcement (`KD4202`), and the 14 embedded `stdlib/*.kd` modules (`collections`, `core`, `crypto`, `decimal`, `math3d`, `media`, `netplay`, `plan9`, `pqc`, `scene3d`, `sci`, `turboquant`, `web`, `wire`).
+- **Multi-File Packages & Embedded `stdlib/` (`pkg/`, `stdlib/`)**: See [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md) for `kuda.toml`, `.kuda/cache/` (`5.07x` warm speedup), 3-color DFS cycle detection (`KD5001`), `[capabilities]` enforcement (`KD4202`), and the 17 embedded `stdlib/*.kd` modules.
+
+### 5.2 Package & Directory Layout (Go-Style Flat Packages)
+
+Kuda uses a clean-break flat package layout anchored at `kuda.toml` (no `src/` wrapper directory and no quoted relative imports):
+
+1. **One directory = one package**: `.kd` files live directly inside their package directory. Every `.kd` file in a directory must declare the same `pkg <name>` (`KD5005` on mismatch). Files named `*_test.kd` are excluded from regular builds and included when test compilation requests them.
+2. **Module-root discovery**: Commands (`kuda build ./cmd/app`, `kuda run ./cmd/app`, `kuda check ./cmd/app`) walk upward from the target directory to locate the nearest `kuda.toml` module root, caching artifacts under `<module_root>/.kuda/cache/`.
+3. **Module-rooted dotted imports only**:
+   - `import std.<mod>` resolves an embedded standard library module (`KD5002` if unknown).
+   - `import <module>.<subpkg>` (or `<module>.<a>.<b>`) resolves `<module_root>/<subpkg>/` (or `<module_root>/a/b/`).
+   - `import <dep>` / `import <dep>.<subpkg>` resolves dependencies declared under `[dependencies]` in `kuda.toml`.
+   - Quoted relative imports (`import "../foo"`, `import "./foo"`) are rejected in `.kd` packages with `KD5003`.
+4. **Compiler-enforced `internal/` visibility (`KD5004`)**: Any package path containing an `internal` directory segment (for example `myapp.internal.engine` or `myapp.storage.internal.codec`) may only be imported by packages rooted at the parent of that `internal/` segment.
+5. **Package-qualified symbol isolation & capitalization visibility**: Non-entry packages are isolated with unique `<pkg_mangle>__<sym>` prefixes during multi-package merging so distinct packages can share names (such as `storage.Open` and `raft.Open`, or `wire.Header` and `raft.Header`) with zero collision. Cross-package visibility follows Go-style capitalization: identifiers starting with an uppercase letter (`A`–`Z`) are exported across packages, while lowercase identifiers remain package-private.
 
 ### 5.2 Alef Structured Concurrency Across All 3 Runtimes
 Lexical fork-join `par { ... }`, bounded `chan<T>` (`send`, `recv`, `try_send`, `try_recv`, `close`), and deterministic `alt { ... }` execute natively across every target without changing `.kd` source:
@@ -282,7 +296,7 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 
 | Command | Action |
 |---|---|
-| `kuda new <name> [--template=cli\|cell\|web\|sci\|scene3d]` / `kuda init` | Scaffolds `kuda.toml`, `src/main.kd`, and `.gitignore` (see [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md)) |
+| `kuda new <name> [--template=cli\|cell\|web\|sci\|scene3d]` / `kuda init` | Scaffolds flat Go-style `kuda.toml`, `main.kd` (`app.kdm` for `web`), and `.gitignore` (see [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md)) |
 | `kuda doctor [--json]` | Probes `go`, `ftlc`, `zig`, `clang`, `gcc`, `cells` (Landlock/Seccomp), Vulkan, `glslangValidator`, `spirv-val`, `naga`, `node`, `hypha`, embedded `stdlib`, and available native cross-targets |
 | `kuda doc <file-or-dir> [--format=md\|json]` | Emits structured API documentation (doc comments, `pub func`, `uses`, `@wire`, `@derive`, `cap`, `verify`) |
 | `kuda build [--target=c23\|gopkg\|wasm32\|js] [--platform=os/arch\|all] [--cc=auto\|ftlc\|zig\|clang\|gcc\|portable] [--runtime=fibers] [--attest] [-o out] <path>` | Compiles a `.kd` file or `kuda.toml` package (6 C23 platforms or 9 zero-C portable targets, emitting `SHA256SUMS`), verifies `@assert_fact`, writes artifact + `.kdreceipt.json`; `--runtime=fibers` links the cooperative 10k-fiber scheduler; `--attest` adds deterministic SLSA v1.0 `.slsa.json` + CycloneDX 1.5 `.cdx.json` (see [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md), [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |

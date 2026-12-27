@@ -15,10 +15,10 @@ func createTestWorkspace(t *testing.T) (wsRoot, utilSrcPath, appDir string) {
 	wsRoot = t.TempDir()
 	utilDir := filepath.Join(wsRoot, "libs", "util")
 	appDir = filepath.Join(wsRoot, "apps", "main")
-	if err := os.MkdirAll(filepath.Join(utilDir, "src"), 0o755); err != nil {
+	if err := os.MkdirAll(utilDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(appDir, "src"), 0o755); err != nil {
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -30,7 +30,7 @@ members = ["apps/main", "libs/util"]
 name = "util"
 version = "0.2.0"
 `)
-	utilSrcPath = filepath.Join(utilDir, "src", "util.kd")
+	utilSrcPath = filepath.Join(utilDir, "util.kd")
 	writeFile(t, utilSrcPath, `pkg util
 import std.core
 
@@ -49,7 +49,7 @@ util = { path = "../../libs/util" }
 [targets]
 enabled = ["c23"]
 `)
-	writeFile(t, filepath.Join(appDir, "src", "main.kd"), `pkg app_main
+	writeFile(t, filepath.Join(appDir, "main.kd"), `pkg app_main
 import std.core
 import std.turboquant
 import util

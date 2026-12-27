@@ -131,8 +131,12 @@ func cmdCheck(args []string) (int, error) {
 			optNote = fmt.Sprintf(" mir_opt=passes:%d,folded:%d,pruned:%d,stmts:%d,funcs:%d,copies:%d",
 				st.Passes, st.FoldedExprs, st.PrunedBranches, st.EliminatedStmts, st.EliminatedFuncs, st.PropagatedCopies)
 		}
+		pkgLabel := proj.Manifest.Package.Name
+		if proj.EntryPackage != "" {
+			pkgLabel = proj.EntryPackage
+		}
 		fmt.Printf("check %s: pkg=%s target=%s pkgs=%d funcs=%d diags=0 merkle=%s cache_hit=%v%s (%.2f ms)\n",
-			target, proj.Manifest.Package.Name, defTarget, len(proj.Order), len(mod.Funcs),
+			target, pkgLabel, defTarget, len(proj.Order), len(mod.Funcs),
 			shortHash(mod.BodyDigest), proj.CacheHit, optNote,
 			float64(time.Since(t0).Microseconds())/1000.0)
 		return 0, nil
@@ -584,10 +588,6 @@ func collectLCFiles(target string) ([]string, error) {
 func findProjectKDMFiles(root string) ([]string, int) {
 	var kdmFiles []string
 	kdCount := 0
-	srcDir := filepath.Join(root, "src")
-	if info, err := os.Stat(srcDir); err == nil && info.IsDir() {
-		root = srcDir
-	}
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil

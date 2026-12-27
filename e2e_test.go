@@ -968,10 +968,10 @@ func TestE2E_Phase5DoctorNewWorkspaceDoc(t *testing.T) {
 
 	// 3. examples/workspace_demo copied into temp dir (keeps repo free of .kuda/)
 	wdDir := filepath.Join(tmp, "workspace_demo")
-	if err := os.MkdirAll(filepath.Join(wdDir, "src"), 0o755); err != nil {
+	if err := os.MkdirAll(wdDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, rel := range []string{"kuda.toml", "src/math.kd", "src/main.kd"} {
+	for _, rel := range []string{"kuda.toml", "math.kd", "main.kd"} {
 		b, err := os.ReadFile(filepath.Join("examples/workspace_demo", rel))
 		if err != nil {
 			t.Fatal(err)
@@ -991,13 +991,13 @@ func TestE2E_Phase5DoctorNewWorkspaceDoc(t *testing.T) {
 	}
 
 	// 4. kuda doc (md & json)
-	docMD, _, _ := runLC(t, "doc", "examples/workspace_demo/src/math.kd")
+	docMD, _, _ := runLC(t, "doc", "examples/workspace_demo/math.kd")
 	for _, want := range []string{"Holder<T>", "Reading", "pick_max<T>", "@derive(Eq, Debug, Wire, Json)"} {
 		if !strings.Contains(docMD, want) {
 			t.Fatalf("kuda doc md missing %q:\n%s", want, docMD)
 		}
 	}
-	docJSONOut, _, _ := runLC(t, "doc", "--format=json", "examples/workspace_demo/src/math.kd")
+	docJSONOut, _, _ := runLC(t, "doc", "--format=json", "examples/workspace_demo/math.kd")
 	if !strings.Contains(docJSONOut, `"package": "workspace_demo"`) {
 		t.Fatalf("unexpected kuda doc json:\n%s", docJSONOut)
 	}
@@ -1632,16 +1632,16 @@ func TestE2E_Phase8VerifiableKDMCheckout(t *testing.T) {
 		}
 	}
 
-	// 5. Diagnostic catalog covers all 102 emitted KDxxxx codes across the repo (incl. KD4401, KD6009, KD6010)
-	for _, code := range []string{"KD2701", "KD2702", "KD2703", "KD2801", "KD3006", "KD3007", "KD3101", "KD3201", "KD4301", "KD4305", "KD4401", "KD5010", "KD5011", "KD6007", "KD6008", "KD6009", "KD6010", "KD7001", "KD7002", "KD7003", "KD7004", "KD8001", "KD8004"} {
+	// 5. Diagnostic catalog covers all 104 emitted KDxxxx codes across the repo (incl. KD4401, KD5004, KD5005, KD6009, KD6010)
+	for _, code := range []string{"KD2701", "KD2702", "KD2703", "KD2801", "KD3006", "KD3007", "KD3101", "KD3201", "KD4301", "KD4305", "KD4401", "KD5004", "KD5005", "KD5010", "KD5011", "KD6007", "KD6008", "KD6009", "KD6010", "KD7001", "KD7002", "KD7003", "KD7004", "KD8001", "KD8004"} {
 		dOut, _, _ := runLC(t, "explain-error", code)
 		if !strings.Contains(dOut, code) {
 			t.Fatalf("explain-error %s missing code:\n%s", code, dOut)
 		}
 	}
 	allOut, _, _ := runLC(t, "explain-error", "--all")
-	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 102 {
-		t.Fatalf("expected 102 documented KDxxxx codes, got %d", got)
+	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 104 {
+		t.Fatalf("expected 104 documented KDxxxx codes, got %d", got)
 	}
 }
 
@@ -1684,7 +1684,7 @@ func TestE2E_Phase9DogfoodKdgrepAndDevServer(t *testing.T) {
 	if !strings.Contains(chkOut, "diags=0") {
 		t.Fatalf("web template check failed:\n%s", chkOut)
 	}
-	kdmEntry := filepath.Join(webProj, "src", "app.kdm")
+	kdmEntry := filepath.Join(webProj, "app.kdm")
 	verOut, _, _ := runLC(t, "verify", kdmEntry)
 	if !strings.Contains(verOut, "verified=true") || !strings.Contains(verOut, "lean_cst_valid=true") {
 		t.Fatalf("web template verify failed:\n%s", verOut)
@@ -2012,7 +2012,7 @@ func TestE2E_Phase13EosTurboQuantAndFSM(t *testing.T) {
 		}
 	}
 
-	// 3. Diagnostic catalog covers all 102 KDxxxx codes (`102/102`)
+	// 3. Diagnostic catalog covers all 104 KDxxxx codes (`104/104`)
 	for _, code := range []string{"KD2701", "KD2702", "KD2703"} {
 		dOut, _, _ := runLC(t, "explain-error", code)
 		if !strings.Contains(dOut, code) {
@@ -2024,7 +2024,7 @@ func TestE2E_Phase13EosTurboQuantAndFSM(t *testing.T) {
 	if err := json.Unmarshal([]byte(allJSON), &entries); err != nil {
 		t.Fatalf("unmarshal explain-error --all --json: %v", err)
 	}
-	if len(entries) != 102 {
-		t.Fatalf("expected 102 KDxxxx JSON entries, got %d", len(entries))
+	if len(entries) != 104 {
+		t.Fatalf("expected 104 KDxxxx JSON entries, got %d", len(entries))
 	}
 }

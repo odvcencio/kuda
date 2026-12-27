@@ -303,12 +303,11 @@ pub func main() -> i32 {
 	}
 
 	manifestPath := filepath.Join(dir, pkg.DefaultManifestFile)
-	srcDir := filepath.Join(dir, "src")
 	mainName := "main.kd"
 	if tmpl == "web" {
 		mainName = "app.kdm"
 	}
-	mainPath := filepath.Join(srcDir, mainName)
+	mainPath := filepath.Join(dir, mainName)
 	gitignorePath := filepath.Join(dir, ".gitignore")
 
 	if !force {
@@ -319,7 +318,7 @@ pub func main() -> i32 {
 		}
 	}
 
-	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	if err := os.WriteFile(manifestPath, manifest.Format(), 0o644); err != nil {

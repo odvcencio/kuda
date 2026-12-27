@@ -52,7 +52,7 @@ func TestK8sEmitCLI(t *testing.T) {
 
 	// 2. Networked CellPool service (`--runtime cells --cellpool --port 8080 --json`) + kuda.lock digest.
 	netDir := filepath.Join(tmp, "net_svc")
-	if err := os.MkdirAll(filepath.Join(netDir, "src"), 0o755); err != nil {
+	if err := os.MkdirAll(netDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(netDir, "kuda.toml"), []byte("[package]\nname = \"netapp\"\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"c23\"]\n"), 0o644); err != nil {
@@ -65,7 +65,7 @@ pub func serve() -> i32 uses /net/http:rw {
     return 0;
 }
 `
-	if err := os.WriteFile(filepath.Join(netDir, "src", "main.kd"), []byte(netSrc), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(netDir, "main.kd"), []byte(netSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if o, e, c := runKuda(t, bin, repoRoot, "lock", netDir); c != 0 {

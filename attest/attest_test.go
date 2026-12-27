@@ -538,11 +538,11 @@ func TestSLSAProvenanceAndCycloneDXSBOM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mainKD, err := os.ReadFile(repoPath("examples/workspace_demo/src/main.kd"))
+	mainKD, err := os.ReadFile(repoPath("examples/workspace_demo/main.kd"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	mathKD, err := os.ReadFile(repoPath("examples/workspace_demo/src/math.kd"))
+	mathKD, err := os.ReadFile(repoPath("examples/workspace_demo/math.kd"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -578,8 +578,8 @@ func TestSLSAProvenanceAndCycloneDXSBOM(t *testing.T) {
 		ModuleName:      proj.Manifest.Package.Name,
 		ModuleVersion:   proj.Manifest.Package.Version,
 		Sources: []attest.SourceFile{
-			{Path: "src/math.kd", Content: mathKD},
-			{Path: "src/main.kd", Content: mainKD},
+			{Path: "math.kd", Content: mathKD},
+			{Path: "main.kd", Content: mainKD},
 		},
 		ManifestPath:  "kuda.toml",
 		ManifestBytes: manifestBytes,

@@ -96,7 +96,7 @@ pub func pure_algo() -> i64 {
 
 	// 5. kuda lock + --locked + 1-byte tamper failure (KD5010)
 	projDir := filepath.Join(tmp, "lockproj")
-	if err := os.MkdirAll(filepath.Join(projDir, "src"), 0o755); err != nil {
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	manifest := `[package]
@@ -109,7 +109,7 @@ enabled = ["c23"]
 	if err := os.WriteFile(filepath.Join(projDir, "kuda.toml"), []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	mainKD := filepath.Join(projDir, "src", "main.kd")
+	mainKD := filepath.Join(projDir, "main.kd")
 	if err := os.WriteFile(mainKD, []byte("pkg lockproj\npub func add(a: i64, b: i64) -> i64 { return a + b; }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -131,16 +131,16 @@ enabled = ["c23"]
 
 	// 6. [workspace] multi-member build & check
 	wsDir := filepath.Join(tmp, "ws")
-	for _, d := range []string{"libs/util/src", "apps/cli/src"} {
+	for _, d := range []string{"libs/util", "apps/cli"} {
 		if err := os.MkdirAll(filepath.Join(wsDir, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	_ = os.WriteFile(filepath.Join(wsDir, "kuda.toml"), []byte("[workspace]\nmembers = [\"libs/util\", \"apps/cli\"]\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(wsDir, "libs/util/kuda.toml"), []byte("[package]\nname = \"util\"\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"c23\"]\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(wsDir, "libs/util/src/lib.kd"), []byte("pkg util\npub func double(x: i64) -> i64 { return x + x; }\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "libs/util/lib.kd"), []byte("pkg util\npub func double(x: i64) -> i64 { return x + x; }\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(wsDir, "apps/cli/kuda.toml"), []byte("[package]\nname = \"cli\"\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"c23\"]\n\n[dependencies]\nutil = { path = \"../../libs/util\" }\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(wsDir, "apps/cli/src/main.kd"), []byte("pkg cli\nimport util\npub func run(x: i64) -> i64 { return util.double(x); }\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "apps/cli/main.kd"), []byte("pkg cli\nimport util\npub func run(x: i64) -> i64 { return util.double(x); }\n"), 0o644)
 	wChkOut, wChkErr, code := runKuda(t, bin, repoRoot, "check", wsDir)
 	if code != 0 || !strings.Contains(wChkOut, "members=2") || !strings.Contains(wChkOut, "[util cli]") {
 		t.Fatalf("workspace check failed: code=%d out=%s err=%s", code, wChkOut, wChkErr)

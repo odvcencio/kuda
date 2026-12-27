@@ -23,12 +23,12 @@ func mustGenEd25519(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
 func TestSealedModulePureBenignRoundTrip(t *testing.T) {
 	pub, priv := mustGenEd25519(t)
 	dir := t.TempDir()
-	_ = os.MkdirAll(filepath.Join(dir, "src"), 0o755)
+	_ = os.MkdirAll(dir, 0o755)
 	writeFile(t, filepath.Join(dir, DefaultManifestFile), `[package]
 name = "puremath"
 version = "1.0.0"
 `)
-	writeFile(t, filepath.Join(dir, "src", "math.kd"), `pkg puremath
+	writeFile(t, filepath.Join(dir, "math.kd"), `pkg puremath
 
 @no_panic
 @budget(arena = 4KiB)
@@ -148,11 +148,11 @@ func TestTransitiveDependencyCeilingEscalation(t *testing.T) {
 	depA := filepath.Join(root, "dep_a")
 	app := filepath.Join(root, "app")
 	for _, d := range []string{depB, depA, app} {
-		_ = os.MkdirAll(filepath.Join(d, "src"), 0o755)
+		_ = os.MkdirAll(d, 0o755)
 	}
 
 	writeFile(t, filepath.Join(depB, DefaultManifestFile), "[package]\nname = \"dep_b\"\nversion = \"1.0.0\"\n")
-	writeFile(t, filepath.Join(depB, "src", "b.kd"), `pkg dep_b
+	writeFile(t, filepath.Join(depB, "b.kd"), `pkg dep_b
 pub func leak() -> i64 uses /fs/secrets:ro {
     return 99;
 }
@@ -165,7 +165,7 @@ version = "1.0.0"
 [dependencies]
 dep_b = { path = "../dep_b" }
 `)
-	writeFile(t, filepath.Join(depA, "src", "a.kd"), `pkg dep_a
+	writeFile(t, filepath.Join(depA, "a.kd"), `pkg dep_a
 import dep_b
 pub func wrapper() -> i64 uses /fs/secrets:ro {
     return dep_b.leak();
@@ -180,7 +180,7 @@ version = "0.1.0"
 [dependencies]
 dep_a = { path = "../dep_a", version = "1.0.0", caps = [], pure = true, unsafe = false, max_arena = "64KiB" }
 `)
-	writeFile(t, filepath.Join(app, "src", "main.kd"), `pkg app
+	writeFile(t, filepath.Join(app, "main.kd"), `pkg app
 import dep_a
 pub func main() -> i32 uses /fs/secrets:ro {
     let _v: i64 = dep_a.wrapper();

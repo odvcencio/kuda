@@ -90,12 +90,12 @@ func TestHybridSigSealedModuleEndToEnd(t *testing.T) {
 	pub := kp.PublicKey()
 
 	dir := t.TempDir()
-	_ = os.MkdirAll(filepath.Join(dir, "src"), 0o755)
+	_ = os.MkdirAll(dir, 0o755)
 	writeFile(t, filepath.Join(dir, DefaultManifestFile), `[package]
 name = "hybrid_pure"
 version = "1.0.0"
 `)
-	writeFile(t, filepath.Join(dir, "src", "lib.kd"), `pkg hybrid_pure
+	writeFile(t, filepath.Join(dir, "lib.kd"), `pkg hybrid_pure
 
 @no_panic
 pub func mix_u64(a: u64, b: u64) -> u64 {
@@ -135,7 +135,7 @@ pub func mix_u64(a: u64, b: u64) -> u64 {
 	for k, v := range bundle.Files {
 		tampered.Files[k] = append([]byte(nil), v...)
 	}
-	tampered.Files["src/lib.kd"] = []byte(strings.Replace(string(bundle.Files["src/lib.kd"]), "17", "18", 1))
+	tampered.Files["lib.kd"] = []byte(strings.Replace(string(bundle.Files["lib.kd"]), "17", "18", 1))
 	if v, err := VerifySealedModuleHybrid(&tampered, pub, hsig, policy); err == nil || v.ProvenBenign {
 		t.Fatalf("expected source tamper on .kdmod to fail, got v=%+v err=%v", v, err)
 	}

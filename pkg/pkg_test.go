@@ -82,10 +82,10 @@ func TestMultiFileProjectStdlibDepsCacheAndC23Run(t *testing.T) {
 	root := t.TempDir()
 	mathDir := filepath.Join(root, "mathlib")
 	appDir := filepath.Join(root, "app")
-	if err := os.MkdirAll(filepath.Join(mathDir, "src"), 0o755); err != nil {
+	if err := os.MkdirAll(mathDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(appDir, "src"), 0o755); err != nil {
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -93,7 +93,7 @@ func TestMultiFileProjectStdlibDepsCacheAndC23Run(t *testing.T) {
 name = "mathlib"
 version = "0.1.0"
 `)
-	writeFile(t, filepath.Join(mathDir, "src", "ops.kd"), `pkg mathlib
+	writeFile(t, filepath.Join(mathDir, "ops.kd"), `pkg mathlib
 
 pub func double_i64(x: i64) -> i64 {
     return x * 2;
@@ -114,7 +114,7 @@ allow = ["/clock:ro"]
 [targets]
 enabled = ["c23"]
 `)
-	helpersPath := filepath.Join(appDir, "src", "helpers.kd")
+	helpersPath := filepath.Join(appDir, "helpers.kd")
 	writeFile(t, helpersPath, `pkg app
 import std.core
 import std.wire
@@ -126,15 +126,16 @@ pub func compute_score(x: i64) -> i64 {
 }
 
 pub func check_gsxm() -> bool {
-    let hdr: GsxmHeader = GsxmHeader.{ opcode: 3, request_id: 1, payload_size: 16, status: 0, flags: 1 };
+    let hdr: wire.GsxmHeader = wire.GsxmHeader.{ opcode: 3, request_id: 1, payload_size: 16, status: 0, flags: 1 };
     return wire.gsxm_header_valid(hdr);
 }
 `)
-	writeFile(t, filepath.Join(appDir, "src", "main.kd"), `pkg app
+	writeFile(t, filepath.Join(appDir, "main.kd"), `pkg app
+import std.wire
 
 pub func main() -> i32 uses /clock:ro {
     let s: i64 = compute_score(21);
-    if s == 42 && check_gsxm() && @sizeof(GsxmHeader) == 24 {
+    if s == 42 && check_gsxm() && @sizeof(wire.GsxmHeader) == 24 {
         println("MULTIFILE_PKG_OK");
         return 0;
     }

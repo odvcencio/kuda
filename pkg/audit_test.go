@@ -15,10 +15,10 @@ func createCapFirewallFixture(t *testing.T) (appDir, depSrcPath string) {
 	root := t.TempDir()
 	depDir := filepath.Join(root, "dep")
 	appDir = filepath.Join(root, "app")
-	if err := os.MkdirAll(filepath.Join(depDir, "src"), 0o755); err != nil {
+	if err := os.MkdirAll(depDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(appDir, "src"), 0o755); err != nil {
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -26,7 +26,7 @@ func createCapFirewallFixture(t *testing.T) (appDir, depSrcPath string) {
 name = "dep"
 version = "1.2.3"
 `)
-	depSrcPath = filepath.Join(depDir, "src", "dep.kd")
+	depSrcPath = filepath.Join(depDir, "dep.kd")
 	writeFile(t, depSrcPath, `pkg dep
 
 @shareable
@@ -49,11 +49,11 @@ version = "0.1.0"
 [dependencies]
 dep = { path = "../dep" }
 `)
-	writeFile(t, filepath.Join(appDir, "src", "main.kd"), `pkg app
+	writeFile(t, filepath.Join(appDir, "main.kd"), `pkg app
 import dep
 
 pub func main() -> i32 uses /fs/data:rw {
-    let tok: Token = Token.{ id: 7 };
+    let tok: dep.Token = dep.Token.{ id: 7 };
     let v: i64 = dep.read_cfg("/fs/data/cfg");
     if tok.id == 7 && v == 42 {
         return 0;
