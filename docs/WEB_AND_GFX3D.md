@@ -512,8 +512,8 @@ padding. For a PNG, decode to tightly packed `image.NRGBA` pixels first.
 Both dimensions must be between 1 and 8192. The first frame must fit
 the KGPU v2 limits including geometry, commands and all distinct images.
 
-UV (0, 0) samples the top left. The single mip level uses linear filtering
-and clamp-to-edge addressing. The `rgba8unorm-srgb` view decodes RGB to
+UV (0, 0) samples the top left. By default, the plan samples one level with
+linear filtering and clamp-to-edge addressing. The `rgba8unorm-srgb` view decodes RGB to
 linear light and leaves alpha linear. The shader multiplies sampled color
 by the material and optional instance tint before lighting. Each alpha
 factor applies once. The pass keeps its existing depth writes and draw order.
@@ -523,6 +523,40 @@ from `BaseColorTextures` use white in a mixed pass. An empty map keeps the
 original shader and bindings. The plan copies the pixels at construction.
 Visibility, material and row changes reuse the uploaded images. Rebuild
 the plan and player to replace an image.
+
+#### Supply base color mipmaps
+
+For a surface that recedes into the distance, supply successively smaller
+copies of its texture to `BuildBrowserPlanV2WithMipmaps`. Pass the same
+pointer used in `BaseColorTextures` as the key. The base image is level 0,
+so the slice begins at level 1. A 7 × 3 image has two smaller levels.
+
+```go
+base := &scene3d.RGBA8Texture{Width: 7, Height: 3, Pixels: rgba7x3}
+opts := scene3d.BrowserPlanOptionsV2{
+    BaseColorTextures: map[scene3d.ObjectID]*scene3d.RGBA8Texture{
+        panel: base, wall: base,
+    },
+}
+plan, err := scene3d.BuildBrowserPlanV2WithMipmaps(s, caps, opts,
+    map[*scene3d.RGBA8Texture][]scene3d.RGBA8Texture{
+        base: {
+            {Width: 3, Height: 1, Pixels: rgba3x1},
+            {Width: 1, Height: 1, Pixels: rgba1x1},
+        },
+    })
+if err != nil {
+    return err
+}
+```
+
+Halve each dimension independently, round down and keep at least one
+texel per axis. You can stop early. The plan copies each supplied level
+using the same packed sRGB and straight-alpha format as the base. It
+uploads each level once per epoch and blends linearly within and between
+levels. Omit a key for a single-level image. Kuda generates no extra levels.
+All uploads, including their commands and alignment, share the setup
+frame budget with the meshes.
 
 #### Describe an indexed, instanced mesh
 

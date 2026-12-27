@@ -22,6 +22,7 @@ type BrowserPlanV2 struct {
 	surface                         gfx3d.ReplayCapabilities
 	ranges                          []meshRangeV2
 	textures                        []RGBA8Texture
+	mipmaps                         map[int][]RGBA8Texture // additional levels by snapshot texture index
 	vertices, indices, shader       []byte
 	instances                       []byte
 	instanceStride                  int // floats per row in slot 1, zero for ordinary scenes
@@ -60,6 +61,15 @@ type BrowserPlanOptionsV2 struct {
 // BuildBrowserPlanV2WithOptions snapshots geometry, instances and base color
 // textures. Omit a texture to use the material color without modulation.
 func BuildBrowserPlanV2WithOptions(s *Scene, surface gfx3d.ReplayCapabilities, options BrowserPlanOptionsV2) (*BrowserPlanV2, error) {
+	return BuildBrowserPlanV2WithMipmaps(s, surface, options, nil)
+}
+
+// BuildBrowserPlanV2WithMipmaps snapshots additional base color levels.
+// Each key must be a pointer in options.BaseColorTextures. Its slice starts
+// at level 1. Halve each axis independently, rounding down to at least one
+// texel. Stop at or before 1x1. The sampler blends adjacent levels linearly.
+// An omitted or empty slice keeps only the original image.
+func BuildBrowserPlanV2WithMipmaps(s *Scene, surface gfx3d.ReplayCapabilities, options BrowserPlanOptionsV2, mipmaps map[*RGBA8Texture][]RGBA8Texture) (*BrowserPlanV2, error) {
 	if s == nil {
 		return nil, fmt.Errorf("scene3d: nil scene")
 	}
@@ -114,7 +124,7 @@ func BuildBrowserPlanV2WithOptions(s *Scene, surface gfx3d.ReplayCapabilities, o
 	}
 	artifact := bundle.Artifacts[gfx3d.TargetWGSL]
 	p.shader = []byte(artifact.Source)
-	if err := p.snapshotTextures(options.BaseColorTextures); err != nil {
+	if err := p.snapshotTextures(options.BaseColorTextures, mipmaps); err != nil {
 		return nil, err
 	}
 
