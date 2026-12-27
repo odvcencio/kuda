@@ -78,6 +78,55 @@ func equal_text(actual: str, expected: str) -> bool {
 }
 
 @target(c23, wasm32)
+func CheckArena() -> u32 {
+    var a: [2]u32
+    var d: Deque<u32>
+    DequeInit(&mut d, a[0..2])
+    if DequePushFront(&mut d, 1u32) != ArenaErr.Ok { return 2u32 }
+    if DequePushBack(&mut d, 2u32) != ArenaErr.Ok { return 3u32 }
+    if DequePushBack(&mut d, 3u32) != ArenaErr.Full { return 4u32 }
+    if DequePopBack(&mut d).value != 2u32 { return 5u32 }
+    if DequePopFront(&mut d).value != 1u32 { return 6u32 }
+    if DequePopFront(&mut d).err != ArenaErr.NotFound { return 7u32 }
+    var slots: [1]SlabSlot<u32>
+    var s: Slab<u32>
+    if SlabInit(&mut s, slots[0..1]) != ArenaErr.Ok { return 8u32 }
+    let old = SlabInsert(&mut s, 4u32)
+    if SlabInsert(&mut s, 6u32).generation != 0u32 { return 9u32 }
+    if SlabRemove(&mut s, old) != ArenaErr.Ok { return 10u32 }
+    let fresh = SlabInsert(&mut s, 5u32)
+    if fresh.index != old.index || SlabHas(&s, old) { return 11u32 }
+    if SlabRemove(&mut s, old) != ArenaErr.NotFound || SlabGet(&s, old).err != ArenaErr.NotFound { return 12u32 }
+    if SlabGet(&s, fresh).value != 5u32 { return 13u32 }
+    if SlabRemove(&mut s, fresh) != ArenaErr.Ok { return 22u32 }
+    slots[0].generation = 4294967295u32
+    let finalID = SlabInsert(&mut s, 7u32)
+    if finalID.generation != 4294967295u32 || SlabRemove(&mut s, finalID) != ArenaErr.Ok { return 23u32 }
+    if SlabInsert(&mut s, 8u32).generation != 0u32 || SlabHas(&s, finalID) { return 24u32 }
+    var storage: [4]u8
+    var arena = ArenaInit(storage[0..4])
+    var v: SmallVec<u32>
+    SmallVecInit(&mut v)
+    for i in 0..4 {
+        if SmallVecPush(&mut v, &mut arena, i as u32) != ArenaErr.Ok { return 14u32 }
+    }
+    if ArenaUsed(&arena) != 0 || SmallVecPush(&mut v, &mut arena, 9u32) != ArenaErr.Ok { return 15u32 }
+    if SmallVecPush(&mut v, &mut arena, 10u32) != ArenaErr.OutOfMemory || v.count != 5 { return 16u32 }
+    if SmallVecGet(&v, &arena, 3).value != 3u32 || SmallVecGet(&v, &arena, 4).value != 9u32 { return 17u32 }
+    var data: [9]i64
+    var h: Heap<i64>
+    HeapInit(&mut h, data[0..9])
+    for i in 0..9 {
+        if HeapPush(&mut h, ((i * 7) % 9) as i64) != ArenaErr.Ok { return 18u32 }
+    }
+    if HeapPush(&mut h, 9i64) != ArenaErr.Full { return 19u32 }
+    for i in 0..9 {
+        if HeapPop(&mut h).value != ((8 - i) as i64) { return 20u32 }
+    }
+    if HeapPop(&mut h).err != ArenaErr.NotFound { return 21u32 }
+    return 1u32
+}
+
 func VerifyArena(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
     var a = ArenaInit(buf)
     if ArenaUsed(&a) != 0 || ArenaRemaining(&a) != ro.len { return 1u32 }
@@ -162,6 +211,8 @@ func VerifyArena(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
     if TestingAllocatorAlloc(&mut t, ro.len).err != ArenaErr.OutOfMemory { return 910u32 }
     if TestingAllocatorAllocCount(&t) != 2 || TestingAllocatorFreeCount(&t) != 2 { return 911u32 }
     if TestingAllocatorAssertNoLeaks(&t) != ArenaErr.Ok || TestingAllocatorLiveBytes(&t) != 0 { return 912u32 }
+    let extra = CheckArena()
+    if extra != 1u32 { return extra }
     return 1005u32
 }
 `
@@ -173,16 +224,21 @@ func TestArenaCollections(t *testing.T) {
 }
 
 func TestArenaCollectionsImport(t *testing.T) {
+	// Compile the same driver with every library reference qualified.
+	names := regexp.MustCompile(`\b(Heap\w*|Slab\w*|SmallVec\w*|Deque\w*|Arena\w*|Vec\w*|StringBuf\w*|TestingAllocator\w*)\b`)
+	driver := names.ReplaceAllString(arenaDriver(), "arena_collections.$1")
+	driver = strings.ReplaceAll(driver, "var a =", "var a: arena_collections.Arena =")
+	src := "pkg demo\nimport std.arena_collections\n" + driver
+	checkCollectionImport(t, src)
+}
+
+func checkCollectionImport(t *testing.T, src string) {
+	t.Helper()
 	d := t.TempDir()
 	manifest := filepath.Join(d, "kuda.toml")
 	if err := os.WriteFile(manifest, []byte("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	// Compile the same driver with every library reference qualified.
-	names := regexp.MustCompile(`\b(Arena\w*|Vec\w*|StringBuf\w*|TestingAllocator\w*)\b`)
-	driver := names.ReplaceAllString(arenaDriver(), "arena_collections.$1")
-	driver = strings.ReplaceAll(driver, "var a =", "var a: arena_collections.Arena =")
-	src := "pkg demo\nimport std.arena_collections\n" + driver
 	if err := os.WriteFile(filepath.Join(d, "main.kd"), []byte(src), 0600); err != nil {
 		t.Fatal(err)
 	}

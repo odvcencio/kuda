@@ -662,7 +662,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(corpus)-start != map[string]int{"stdlib": 21, "examples": 16}[root] {
+		if len(corpus)-start != map[string]int{"stdlib": 22, "examples": 16}[root] {
 			t.Fatalf("incomplete %s corpus", root)
 		}
 		t.Logf("%s %d files", root, len(corpus)-start)
@@ -814,7 +814,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			goFailures = append(goFailures, name)
 		}
 	}
-	if checkFailed != 1 || lintFailed != 2 || warnings != 4 || verifyFailed != 10 || canonical != 10 || exact != len(corpus) {
+	if checkFailed != 1 || lintFailed != 2 || warnings != 4 || verifyFailed != 10 || canonical != 11 || exact != len(corpus) {
 		t.Fatalf("unexpected corpus results: check=%d lint=%d warnings=%d verify=%d canonical=%d exact=%d", checkFailed, lintFailed, warnings, verifyFailed, canonical, exact)
 	}
 	t.Logf("agreement check %d/%d, strict lint %d/%d, verify %d/%d (1 Go f64 guard diff: rasterize_distance; both rejected %d, %d, %d files, %d KD7010)", len(corpus), len(corpus), len(corpus), len(corpus), len(corpus)-1, len(corpus), checkFailed, lintFailed, verifyFailed, warnings)

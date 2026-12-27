@@ -419,3 +419,184 @@ func MapU64Del(m: &mut MapU64, key: u64) -> bool {
     }
     return false
 }
+
+// Table* operates on Map<K,V>. Map* remains the legacy HashMap64 API.
+// Keys must support equality and conversion to u64 (integer keys).
+// State 0 terminates a probe, 1 is live, 2 is a reusable tombstone.
+struct MapSlot<K, V> {
+    key: K,
+    state: u8,
+    value: V,
+}
+
+struct Map<K, V> {
+    slots: []mut MapSlot<K, V>,
+    count: usize,
+    tombstones: usize,
+}
+
+func TableInit<K, V>(m: &mut Map<K, V>, mut slots: []mut MapSlot<K, V>) {
+    m.slots = slots
+    m.count = 0
+    m.tombstones = 0
+    for i in 0..slots.len {
+        slots[i].state = 0u8
+    }
+}
+
+// Keep looking past the first hole so an update never duplicates a key.
+func table_probe<K, V>(m: &Map<K, V>, key: K) -> usize {
+    let n = m.slots.len
+    if n == 0 {
+        return n
+    }
+    let bits = key as u64
+    var i = ((bits ^ (bits >> 32)) as usize) % n
+    var hole = n
+    for step in 0..n {
+        if m.slots[i].state == 0u8 {
+            if hole < n {
+                return hole
+            }
+            return i
+        }
+        if m.slots[i].state == 1u8 {
+            if m.slots[i].key == key {
+                return i
+            }
+        } else if hole == n {
+            hole = i
+        }
+        i = i + 1
+        if i == n {
+            i = 0
+        }
+    }
+    return hole
+}
+
+// Return the live slot index or slots.len. Read m.slots[i].value on hit.
+func TableFind<K, V>(m: &Map<K, V>, key: K) -> usize {
+    let i = table_probe(m, key)
+    if i < m.slots.len && m.slots[i].state == 1u8 {
+        return i
+    }
+    return m.slots.len
+}
+
+// A missing key returns a slot with state zero.
+func TableGet<K, V>(m: &Map<K, V>, key: K) -> MapSlot<K, V> {
+    let i = TableFind(m, key)
+    if i == m.slots.len {
+        return MapSlot.{ state: 0u8 }
+    }
+    return m.slots[i]
+}
+
+func table_write<K, V>(m: &mut Map<K, V>, i: usize, key: K, value: V) {
+    if m.slots[i].state == 2u8 {
+        m.tombstones = m.tombstones - 1
+    }
+    if m.slots[i].state != 1u8 {
+        m.count = m.count + 1
+    }
+    m.slots[i].key = key
+    m.slots[i].value = value
+    m.slots[i].state = 1u8
+}
+
+func TablePut<K, V>(m: &mut Map<K, V>, key: K, value: V) -> bool {
+    let i = table_probe(m, key)
+    if i == m.slots.len {
+        return false
+    }
+    table_write(m, i, key, value)
+    return true
+}
+
+func TableDelete<K, V>(m: &mut Map<K, V>, key: K) -> bool {
+    let i = TableFind(m, key)
+    if i == m.slots.len {
+        return false
+    }
+    table_remove(m, i)
+    return true
+}
+
+func table_remove<K, V>(m: &mut Map<K, V>, i: usize) {
+    m.slots[i].state = 2u8
+    m.count = m.count - 1
+    m.tombstones = m.tombstones + 1
+}
+
+struct Set<T> {
+    table: Map<T, u8>,
+}
+
+func SetInit<T>(s: &mut Set<T>, mut slots: []mut MapSlot<T, u8>) {
+    TableInit(&mut s.table, slots)
+}
+
+func SetInsert<T>(s: &mut Set<T>, key: T) -> bool {
+    return TablePut(&mut s.table, key, 1u8)
+}
+
+func SetHas<T>(s: &Set<T>, key: T) -> bool {
+    return TableFind(&s.table, key) < s.table.slots.len
+}
+
+func SetDelete<T>(s: &mut Set<T>, key: T) -> bool {
+    return TableDelete(&mut s.table, key)
+}
+
+// Iterate positions 0..table.count with OrderedMapAt. Updates keep their
+// position. Deleting shifts the remaining indices, reinsertion appends.
+struct OrderedMap<K, V> {
+    table: Map<K, V>,
+    order: []mut usize,
+}
+
+func OrderedMapInit<K, V>(m: &mut OrderedMap<K, V>, mut slots: []mut MapSlot<K, V>, mut order: []mut usize) -> bool {
+    if order.len < slots.len {
+        return false
+    }
+    TableInit(&mut m.table, slots)
+    m.order = order
+    return true
+}
+
+func OrderedMapPut<K, V>(m: &mut OrderedMap<K, V>, key: K, value: V) -> bool {
+    let i = table_probe(&m.table, key)
+    if i == m.table.slots.len {
+        return false
+    }
+    if m.table.slots[i].state != 1u8 {
+        m.order[m.table.count] = i
+    }
+    table_write(&mut m.table, i, key, value)
+    return true
+}
+
+func OrderedMapAt<K, V>(m: &OrderedMap<K, V>, pos: usize) -> MapSlot<K, V> {
+    if pos >= m.table.count {
+        return MapSlot.{ state: 0u8 }
+    }
+    return m.table.slots[m.order[pos]]
+}
+
+func OrderedMapDelete<K, V>(m: &mut OrderedMap<K, V>, key: K) -> bool {
+    let i = TableFind(&m.table, key)
+    if i == m.table.slots.len {
+        return false
+    }
+    var pos: usize = 0
+    while m.order[pos] != i {
+        pos = pos + 1
+    }
+    while pos + 1 < m.table.count {
+        m.order[pos] = m.order[pos + 1]
+        pos = pos + 1
+    }
+    table_remove(&mut m.table, i)
+    return true
+}
