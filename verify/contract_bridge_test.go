@@ -301,3 +301,35 @@ func TestContractBridgeProveElidedFailsClosedKD2505(t *testing.T) {
 		t.Fatalf("expected KD2505 overflow error, got %T: %v", err, err)
 	}
 }
+
+func TestProofOptClippedViewBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		elide      bool
+	}{
+		{"past_clipped_end", "var a: [2]i32\nlet b = a[1..9]\nreturn b[1]", false},
+		{"inside_clipped_end", "var a: [2]i32\nlet b = a[1..9]\nreturn b[0]", true},
+		{"nested_parent", "var a: [5]i32\nlet b = a[2..4]\nlet c = b[1..99]\nreturn c[1]", false},
+		{"reversed", "var a: [3]i32\nlet b = a[2..1]\nreturn b[0]", false},
+		{"past_parent", "var a: [3]i32\nlet b = a[4..9]\nreturn b[0]", false},
+		{"unknown_parent", "let b = data[0..9]\nreturn b[0]", false},
+		{"unknown_offset", "let b = data[i..i+2]\nreturn b[1]", false},
+		{"omitted_end", "var a: [4]i32\nlet b = a[1..]\nlet c = b[1..]\nreturn c[1]", true},
+		{"guarded_parent", "guard data.len >= 4 else { return 0 }\nlet b = data[1..]\nreturn b[2]", true},
+		{"store_clipped", "var a: [2]i32\nvar b = a[1..9]\nb[1] = 10\nreturn 0", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, ptrSize := range []uint32{4, 8} {
+				src := "pkg proof\nfunc read(data: []i32, i: usize) -> i32 {\n" + tc.body + "\n}\n"
+				m := compileBridgeFixture(t, src, ptrSize)
+				result, err := verify.OptimizeWithContractProofs(m)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if (result.Stats.ProvenBounds != 0) != tc.elide {
+					t.Fatalf("ptrSize=%d: want elide=%v, got %+v", ptrSize, tc.elide, result.Stats)
+				}
+			}
+		})
+	}
+}

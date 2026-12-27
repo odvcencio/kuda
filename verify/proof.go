@@ -1795,6 +1795,9 @@ func (fc *funcDischarger) checkIndexBounds(st *abstractState, pos ir.Pos, base, 
 
 func (fc *funcDischarger) checkSubsliceBounds(st *abstractState, pos ir.Pos, base, loExpr, hiExpr ir.Expr) {
 	lenExpr := fc.sliceOrArrayLenExpr(base)
+	if hiExpr == nil {
+		hiExpr = lenExpr
+	}
 	c1 := fc.proveCond(st, &ir.Binary{Op: ">=", Left: loExpr, Right: &ir.ConstInt{Ty: ir.TyI64, Val: 0}, Ty: ir.TyBool})
 	c2 := fc.proveCond(st, &ir.Binary{Op: "<=", Left: loExpr, Right: hiExpr, Ty: ir.TyBool})
 	c3 := fc.proveCond(st, &ir.Binary{Op: "<=", Left: hiExpr, Right: lenExpr, Ty: ir.TyBool})
@@ -2275,16 +2278,16 @@ func (fc *funcDischarger) evalAbstract(st *abstractState, e ir.Expr) (Interval, 
 		return unknownInterval(), affineExpr{}, lenIv
 
 	case *ir.SliceSub:
-		loIv, loAf, _ := fc.evalAbstract(st, ex.Start)
-		hiIv, hiAf, _ := fc.evalAbstract(st, ex.End)
-		if subIv, ok := subIntervals(hiIv, loIv); ok && subIv.Lo >= 0 {
-			return unknownInterval(), affineExpr{}, subIv
+		n, _, _ := fc.evalAbstract(st, fc.sliceOrArrayLenExpr(ex.Slice))
+		lo, _, _ := fc.evalAbstract(st, ex.Start)
+		if ex.Start == nil {
+			lo = constInterval(0)
 		}
-		diffAf := addAffine(hiAf, loAf, true)
-		if diffAf.valid && diffAf.varA == -1 && diffAf.varB == -1 && diffAf.c >= 0 {
-			return unknownInterval(), affineExpr{}, constInterval(diffAf.c)
+		hi := n
+		if !ex.UsesBaseLength() {
+			hi, _, _ = fc.evalAbstract(st, ex.End)
 		}
-		return unknownInterval(), affineExpr{}, unknownInterval()
+		return unknownInterval(), affineExpr{}, clippedLength(lo, hi, n)
 
 	case *ir.ArrayLit:
 		return unknownInterval(), affineExpr{}, constInterval(int64(len(ex.Elems)))

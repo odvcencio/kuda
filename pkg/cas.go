@@ -213,7 +213,7 @@ func (s *FuncCASStore) Prune(maxEntries int) (int, error) {
 // cache key for fn, incorporating its signature, body MIR hash, target, and flags.
 func FuncCASKey(fn *ir.Func, target, flags string) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "kuda.funccas.v1|ver=%s|target=%s|flags=%s\n", CompilerVersion, target, flags)
+	fmt.Fprintf(h, "kuda.funccas.v2|ver=%s|target=%s|flags=%s\n", CompilerVersion, target, flags)
 	if fn == nil {
 		h.Write([]byte("nil\n"))
 		return hex.EncodeToString(h.Sum(nil))

@@ -766,7 +766,7 @@ func (e *SliceLen) Type() Type { return TyUsize }
 type SliceSub struct {
 	Slice Expr
 	Start Expr
-	End   Expr
+	End   Expr // nil takes the length of the already evaluated base
 	Ty    Type
 }
 
@@ -777,12 +777,10 @@ func (e *SliceSub) Type() Type {
 	return e.Ty
 }
 
-// UsesBaseLength recognizes a missing upper bound. The frontend shares
-// the base expression with SliceLen in a[lo..]. A separately written
-// expression such as get()[lo..get().len] still makes two calls.
+// UsesBaseLength recognizes an omitted upper bound even after serialization
+// or expression rewriting. An explicit get()[lo..get().len] makes two calls.
 func (e *SliceSub) UsesBaseLength() bool {
-	length, ok := e.End.(*SliceLen)
-	return e.End == nil || ok && length.Slice == e.Slice
+	return e.End == nil
 }
 
 // SliceBounds limits a half-open range to the current view. A reversed
