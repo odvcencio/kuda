@@ -1522,6 +1522,38 @@ func (cg *codegen) emitGlobals(b *strings.Builder) {
 	b.WriteString(")\n\n")
 }
 
+// Locals and globals use the same width and signedness. MIR stores
+// the two's complement bits in a uint64 even for negative constants.
+func (cg *codegen) integerLiteral(t ir.Type, v uint64) string {
+	if t.IsSigned() {
+		var sv int64
+		switch t.EffectiveKind() {
+		case ir.TypeI8:
+			sv = int64(int8(v))
+		case ir.TypeI16:
+			sv = int64(int16(v))
+		case ir.TypeI32:
+			sv = int64(int32(v))
+		default:
+			sv = int64(v)
+		}
+		return fmt.Sprintf("%s(%d)", cg.goType(t), sv)
+	}
+	if t.IsInteger() {
+		uv := v
+		switch t.EffectiveKind() {
+		case ir.TypeU8:
+			uv = uint64(uint8(v))
+		case ir.TypeU16:
+			uv = uint64(uint16(v))
+		case ir.TypeU32:
+			uv = uint64(uint32(v))
+		}
+		return fmt.Sprintf("%s(%d)", cg.goType(t), uv)
+	}
+	return fmt.Sprintf("%d", v)
+}
+
 func (cg *codegen) globalInit(g *ir.Global) string {
 	switch {
 	case g.InitNull:
@@ -1538,7 +1570,7 @@ func (cg *codegen) globalInit(g *ir.Global) string {
 	case g.Type.IsFloat():
 		return formatFloat(g.InitF64, g.Type.Kind)
 	case g.Type.IsInteger() && g.InitU64 != 0:
-		return fmt.Sprintf("%s(%d)", cg.goType(g.Type), g.InitU64)
+		return cg.integerLiteral(g.Type, g.InitU64)
 	default:
 		return ""
 	}
@@ -2159,33 +2191,7 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 		if x.Ty.Kind == ir.TypeEnum {
 			return fmt.Sprintf("%s(%d)", fe.cg.goType(x.Ty), x.Val), nil
 		}
-		if x.Ty.IsSigned() {
-			var sv int64
-			switch x.Ty.EffectiveKind() {
-			case ir.TypeI8:
-				sv = int64(int8(x.Val))
-			case ir.TypeI16:
-				sv = int64(int16(x.Val))
-			case ir.TypeI32:
-				sv = int64(int32(x.Val))
-			default:
-				sv = int64(x.Val)
-			}
-			return fmt.Sprintf("%s(%d)", fe.cg.goType(x.Ty), sv), nil
-		}
-		if x.Ty.IsInteger() {
-			uv := x.Val
-			switch x.Ty.EffectiveKind() {
-			case ir.TypeU8:
-				uv = uint64(uint8(x.Val))
-			case ir.TypeU16:
-				uv = uint64(uint16(x.Val))
-			case ir.TypeU32:
-				uv = uint64(uint32(x.Val))
-			}
-			return fmt.Sprintf("%s(%d)", fe.cg.goType(x.Ty), uv), nil
-		}
-		return fmt.Sprintf("%d", x.Val), nil
+		return fe.cg.integerLiteral(x.Ty, x.Val), nil
 	case *ir.ConstFloat:
 		return formatFloat(x.Val, x.Ty.Kind), nil
 	case *ir.ConstBool:

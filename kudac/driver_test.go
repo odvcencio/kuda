@@ -230,6 +230,16 @@ func main() ! { let _n = fs.create_executable("unsafe", "data".bytes())? }
 	for _, target := range []string{"wasm32", "gopkg"} {
 		run(1, "numeric kernel", "build", "--target="+target, "text.kd", "probe.wasm")
 	}
+	write("borrowed.kd", "pkg bad\nstruct Box { items: []i32 }\nvar boxes: [2]Box\nfunc main() -> i32 { return 0 }\n")
+	write("oversize.kd", "pkg bad\nvar cells: [131072]u64\nvar count: u8\nfunc main() -> i32 { return 0 }\n")
+	for _, opts := range [][]string{{"--target=wasm32"}, {"--target=native", "--platform=" + host.String()}} {
+		build := append([]string{"build"}, opts...)
+		run(1, "numeric kernel", append(build, "borrowed.kd", "invalid.out")...)
+		run(1, "emission failed", append(build, "oversize.kd", "invalid.out")...)
+		if _, err := os.Stat(filepath.Join(dir, "invalid.out")); !os.IsNotExist(err) {
+			t.Fatalf("invalid global storage left an output for %v", opts)
+		}
+	}
 	if saved, err := os.ReadFile(filepath.Join(dir, "probe.wasm")); err != nil || !bytes.Equal(saved, wasm) {
 		t.Fatal("rejected target overwrote a previous output")
 	}

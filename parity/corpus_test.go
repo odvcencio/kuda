@@ -22,6 +22,10 @@ func (p program) source() string {
 }
 
 func corpus(t *testing.T) []program {
+	return append(kernelCorpus(), fullCompilerCorpus(t)...)
+}
+
+func fullCompilerCorpus(t *testing.T) []program {
 	core, ok := stdlib.Source("core")
 	if !ok {
 		t.Fatal("missing std.core")
