@@ -683,7 +683,11 @@ func (v *gpuValidation) render(data, depth []uint32) error {
 	for i := 0; i < len(data); i += 8 {
 		a := data[i : i+8]
 		f, err := v.attachment(a[0], v.samples)
-		if err != nil || !isColorFormat(f) || a[2] > 1 || a[3] > 1 {
+		// Standalone frames cannot know the host surface format. Only an
+		// explicitly declared, single-sample surface may defer this check.
+		// Replay supplies the actual format and verifies the pipeline match.
+		directSurface := v.standalone && v.surface != 0 && a[0] == v.surface && v.samples == 1
+		if err != nil || (!directSurface && !isColorFormat(f)) || a[2] > 1 || a[3] > 1 {
 			return fmt.Errorf("invalid color attachment")
 		}
 		if a[1] != 0 {
