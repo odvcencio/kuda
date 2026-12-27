@@ -1792,22 +1792,13 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			}
 		}
 		if loc.Type.Kind == ir.TypeArray {
-			// Copy array value cleanly.
-			if al, ok := s.Val.(*ir.ArrayLit); ok {
-				if loc.Type.Elem != nil && loc.Type.Elem.Kind == ir.TypeArray {
-					e.tmpSeq++
-					av := fmt.Sprintf("_kd_av_%d", e.tmpSeq)
-					fmt.Fprintf(b, "%s{ const %s = %s; memcpy(%s, %s, sizeof(%s)); }\n",
-						ind, e.cDecl(loc.Type, av), valStr, locName, av, locName)
-					return nil
-				}
-				for idx, el := range al.Elems {
-					elStr, eerr := e.emitExpr(el)
-					if eerr != nil {
-						return eerr
-					}
-					fmt.Fprintf(b, "%s%s[%d] = %s;\n", ind, locName, idx, elStr)
-				}
+			// Evaluate full array literal into a temp first so self-referential
+			// swaps like `a = [a[1], a[0]]` never clobber unread elements.
+			if _, ok := s.Val.(*ir.ArrayLit); ok {
+				e.tmpSeq++
+				av := fmt.Sprintf("_kd_av_%d", e.tmpSeq)
+				fmt.Fprintf(b, "%s{ const %s = %s; memcpy(%s, %s, sizeof(%s)); }\n",
+					ind, e.cDecl(loc.Type, av), valStr, locName, av, locName)
 				return nil
 			}
 			if cb, ok := s.Val.(*ir.ConstBytes); ok {
@@ -1869,33 +1860,14 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			target := fmt.Sprintf("(%s)%s%s", baseStr, op, fldName)
 			switch v := s.Val.(type) {
 			case *ir.ArrayLit:
-				if fieldTy.Elem != nil && fieldTy.Elem.Kind == ir.TypeArray {
-					alStr, aerr := e.emitExpr(v)
-					if aerr != nil {
-						return aerr
-					}
-					e.tmpSeq++
-					av := fmt.Sprintf("_kd_av_%d", e.tmpSeq)
-					fmt.Fprintf(b, "%s{ const %s = %s; memcpy(%s, %s, sizeof(%s)); }\n",
-						ind, e.cDecl(fieldTy, av), alStr, target, av, target)
-					return nil
+				alStr, aerr := e.emitExpr(v)
+				if aerr != nil {
+					return aerr
 				}
 				e.tmpSeq++
-				bfp := fmt.Sprintf("_kd_bfp_%d", e.tmpSeq)
-				basePtrTy := e.cType(baseTy) + " *"
-				baseAddr := fmt.Sprintf("&(%s)", baseStr)
-				if op == "->" {
-					baseAddr = baseStr
-				}
-				fmt.Fprintf(b, "%s{ %s %s = (%s);\n", ind, basePtrTy, bfp, baseAddr)
-				for idx, el := range v.Elems {
-					elStr, eerr := e.emitExpr(el)
-					if eerr != nil {
-						return eerr
-					}
-					fmt.Fprintf(b, "%s  %s->%s[%d] = %s;\n", ind, bfp, fldName, idx, elStr)
-				}
-				fmt.Fprintf(b, "%s}\n", ind)
+				av := fmt.Sprintf("_kd_av_%d", e.tmpSeq)
+				fmt.Fprintf(b, "%s{ const %s = %s; memcpy(%s, %s, sizeof(%s)); }\n",
+					ind, e.cDecl(fieldTy, av), alStr, target, av, target)
 				return nil
 			case *ir.ConstBytes:
 				fmt.Fprintf(b, "%s{ const uint8_t _kd_cb[] = %s; memcpy(%s, _kd_cb, sizeof(%s) < sizeof(_kd_cb) ? sizeof(%s) : sizeof(_kd_cb)); }\n",
@@ -1944,11 +1916,27 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		if err != nil {
 			return err
 		}
-		if s.Base.Type().Kind == ir.TypeSlice {
-			fmt.Fprintf(b, "%s(%s).ptr[(size_t)(%s)] = %s;\n", ind, baseStr, idxStr, valStr)
-		} else {
-			fmt.Fprintf(b, "%s(%s)[(size_t)(%s)] = %s;\n", ind, baseStr, idxStr, valStr)
+		baseTy := s.Base.Type()
+		if baseTy.Kind == ir.TypeSlice {
+			if s.CheckElided {
+				fmt.Fprintf(b, "%s(%s).ptr[(size_t)(%s)] = %s;\n", ind, baseStr, idxStr, valStr)
+			} else {
+				e.tmpSeq++
+				sbVar := fmt.Sprintf("_kd_sb_%d", e.tmpSeq)
+				siVar := fmt.Sprintf("_kd_si_%d", e.tmpSeq)
+				fmt.Fprintf(b, "%s{ %s %s = (%s); size_t %s = (size_t)(%s); if (%s >= %s.len) kd_trap(2); %s.ptr[%s] = %s; }\n",
+					ind, e.cType(baseTy), sbVar, baseStr, siVar, idxStr, siVar, sbVar, sbVar, siVar, valStr)
+			}
+			return nil
 		}
+		if baseTy.Kind == ir.TypeArray && !s.CheckElided && !isStaticConstInBounds(baseTy, s.Index) {
+			e.tmpSeq++
+			aiVar := fmt.Sprintf("_kd_ai_%d", e.tmpSeq)
+			fmt.Fprintf(b, "%s{ size_t %s = (size_t)(%s); if (%s >= %du) kd_trap(2); (%s)[%s] = %s; }\n",
+				ind, aiVar, idxStr, aiVar, baseTy.ArrayLen, baseStr, aiVar, valStr)
+			return nil
+		}
+		fmt.Fprintf(b, "%s(%s)[(size_t)(%s)] = %s;\n", ind, baseStr, idxStr, valStr)
 		return nil
 
 	case *ir.MemStore:
@@ -2188,8 +2176,16 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 	case *ir.ArenaBlock:
 		e.tmpSeq++
 		bufName := fmt.Sprintf("_kd_abuf_%d", e.tmpSeq)
+		const maxStaticArenaBytes = uint64(4 * 1024 * 1024)
 		capBytes := uint64(4096)
-		if ci, ok := s.Capacity.(*ir.ConstInt); ok && ci.Val > 0 && ci.Val <= 262144 {
+		if s.Capacity != nil {
+			ci, ok := s.Capacity.(*ir.ConstInt)
+			if !ok {
+				return fmt.Errorf("emit/c23: arena %q capacity must be a positive constant <= %d bytes (got %T)", s.Name, maxStaticArenaBytes, s.Capacity)
+			}
+			if ci.Val == 0 || ci.Val > maxStaticArenaBytes {
+				return fmt.Errorf("emit/c23: arena %q capacity %d out of supported range [1..%d]", s.Name, ci.Val, maxStaticArenaBytes)
+			}
 			capBytes = ci.Val
 		}
 		fmt.Fprintf(b, "%s{\n", ind)
@@ -2418,13 +2414,25 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 					neg, l, r, l, r, l), nil
 			}
 		}
-		// UB-free signed integer wrapping arithmetic and masked shifts.
+		// UB-free signed/narrow integer wrapping arithmetic, masked shifts, and checked div/mod.
 		if x.Ty.IsInteger() {
 			switch x.Op {
 			case "+", "-", "*":
+				if isNarrowIntType(x.Ty) {
+					return fmt.Sprintf("(%s)((uint32_t)(%s) %s (uint32_t)(%s))", e.cType(x.Ty), l, x.Op, r), nil
+				}
 				if x.Ty.IsSigned() {
 					uT := unsignedTwin(x.Ty)
 					return fmt.Sprintf("(%s)((%s)(%s) %s (%s)(%s))", e.cType(x.Ty), uT, l, x.Op, uT, r), nil
+				}
+			case "/", "%":
+				if !x.CheckElided && !isNonZeroConstIntExpr(x.Right) {
+					e.tmpSeq++
+					dlVar := fmt.Sprintf("_kd_dl_%d", e.tmpSeq)
+					drVar := fmt.Sprintf("_kd_dr_%d", e.tmpSeq)
+					ct := e.cType(x.Ty)
+					return fmt.Sprintf("({ %s %s = (%s); %s %s = (%s); if (%s == 0) kd_trap(3); (%s)(%s %s %s); })",
+						ct, dlVar, l, ct, drVar, r, drVar, ct, dlVar, x.Op, drVar), nil
 				}
 			case "<<", ">>":
 				mask := uint32(31)
@@ -2500,8 +2508,22 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if x.Base.Type().Kind == ir.TypeSlice || x.Base.Type().Kind == ir.TypeStr {
-			return fmt.Sprintf("((%s).ptr[(size_t)(%s)])", base, idx), nil
+		baseTy := x.Base.Type()
+		if baseTy.Kind == ir.TypeSlice || baseTy.Kind == ir.TypeStr {
+			if x.CheckElided {
+				return fmt.Sprintf("((%s).ptr[(size_t)(%s)])", base, idx), nil
+			}
+			e.tmpSeq++
+			sbVar := fmt.Sprintf("_kd_sb_%d", e.tmpSeq)
+			siVar := fmt.Sprintf("_kd_si_%d", e.tmpSeq)
+			return fmt.Sprintf("(*({ %s %s = (%s); size_t %s = (size_t)(%s); if (%s >= %s.len) kd_trap(2); &%s.ptr[%s]; }))",
+				e.cType(baseTy), sbVar, base, siVar, idx, siVar, sbVar, sbVar, siVar), nil
+		}
+		if baseTy.Kind == ir.TypeArray && !x.CheckElided && !isStaticConstInBounds(baseTy, x.Index) {
+			e.tmpSeq++
+			aiVar := fmt.Sprintf("_kd_ai_%d", e.tmpSeq)
+			return fmt.Sprintf("(*({ size_t %s = (size_t)(%s); if (%s >= %du) kd_trap(2); &(%s)[%s]; }))",
+				aiVar, idx, aiVar, baseTy.ArrayLen, base, aiVar), nil
 		}
 		return fmt.Sprintf("((%s)[(size_t)(%s)])", base, idx), nil
 
@@ -2832,6 +2854,28 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 	default:
 		return "", fmt.Errorf("emit/c23: unsupported expression %T", ex)
 	}
+}
+
+func isNarrowIntType(t ir.Type) bool {
+	switch t.Kind {
+	case ir.TypeI8, ir.TypeI16, ir.TypeU8, ir.TypeU16:
+		return true
+	default:
+		return false
+	}
+}
+
+func isStaticConstInBounds(arrTy ir.Type, idx ir.Expr) bool {
+	if arrTy.Kind != ir.TypeArray {
+		return false
+	}
+	ci, ok := idx.(*ir.ConstInt)
+	return ok && ci.Val < uint64(arrTy.ArrayLen)
+}
+
+func isNonZeroConstIntExpr(ex ir.Expr) bool {
+	ci, ok := ex.(*ir.ConstInt)
+	return ok && ci.Val != 0
 }
 
 func isArrayInitLiteral(ex ir.Expr) bool {

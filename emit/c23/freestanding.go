@@ -233,10 +233,11 @@ func emitFreestandingPreamble(b *strings.Builder, opts FreestandingOptions, feat
 	// Configurable freestanding panic trap hook.
 	if strings.TrimSpace(opts.PanicHook) != "" {
 		fmt.Fprintf(b, "extern void %s(uint32_t code);\n", sanitizeCIdent(opts.PanicHook))
-		fmt.Fprintf(b, "[[maybe_unused]] static inline void kd_panic_trap(uint32_t code) { %s(code); __builtin_trap(); }\n\n", sanitizeCIdent(opts.PanicHook))
+		fmt.Fprintf(b, "[[maybe_unused]] static inline void kd_panic_trap(uint32_t code) { %s(code); __builtin_trap(); }\n", sanitizeCIdent(opts.PanicHook))
 	} else {
-		b.WriteString("[[maybe_unused]] static inline void kd_panic_trap(uint32_t code) { (void)code; __builtin_trap(); }\n\n")
+		b.WriteString("[[maybe_unused]] static inline void kd_panic_trap(uint32_t code) { (void)code; __builtin_trap(); }\n")
 	}
+	b.WriteString("[[maybe_unused]] static inline void kd_trap(int code) { kd_panic_trap((uint32_t)code); }\n\n")
 
 	b.WriteString("enum {\n    KD_FID_NONE = 0xFFFFFFFFu,\n    KD_IDX_NONE = 0xFFFFFFFFu,\n};\n\n")
 	b.WriteString("typedef uint32_t kd_fid_t;\n")
@@ -260,8 +261,10 @@ func emitFreestandingPreamble(b *strings.Builder, opts FreestandingOptions, feat
 	b.WriteString("    if (!a || !a->base) return NULL;\n")
 	b.WriteString("    if (align == 0) align = 16;\n")
 	b.WriteString("    size_t rem = a->off % align;\n")
-	b.WriteString("    size_t aligned = rem == 0 ? a->off : a->off + (align - rem);\n")
-	b.WriteString("    if (aligned < a->off || size > a->cap - aligned) return NULL;\n")
+	b.WriteString("    size_t pad = rem == 0 ? 0 : (align - rem);\n")
+	b.WriteString("    if (pad > a->cap || a->off > a->cap - pad) return NULL;\n")
+	b.WriteString("    size_t aligned = a->off + pad;\n")
+	b.WriteString("    if (size > a->cap - aligned) return NULL;\n")
 	b.WriteString("    uint8_t *p = a->base + aligned;\n")
 	b.WriteString("    a->off = aligned + size;\n")
 	b.WriteString("    return p;\n")

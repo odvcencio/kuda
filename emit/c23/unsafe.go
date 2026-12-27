@@ -35,12 +35,37 @@ func EmitErrorUnionC23(spec ErrorUnionCSpec) (string, error) {
 	if okTy == "" {
 		okTy = "int64_t"
 	}
+	var maxTag uint32
+	seenTags := make(map[uint32]string, len(spec.Variants))
+	for _, v := range spec.Variants {
+		if v.Tag == 0 {
+			return "", fmt.Errorf("emit/c23: error variant %q uses reserved Ok tag 0", v.Name)
+		}
+		if prev, dup := seenTags[v.Tag]; dup {
+			return "", fmt.Errorf("emit/c23: duplicate error tag %d for variants %q and %q", v.Tag, prev, v.Name)
+		}
+		seenTags[v.Tag] = v.Name
+		if v.Tag > maxTag {
+			maxTag = v.Tag
+		}
+	}
 	tagTy := strings.TrimSpace(spec.TagCType)
 	if tagTy == "" {
-		if len(spec.Variants) > 255 {
+		if maxTag > 255 || len(spec.Variants) > 255 {
 			tagTy = "uint32_t"
 		} else {
 			tagTy = "uint8_t"
+		}
+	} else {
+		switch tagTy {
+		case "uint8_t":
+			if maxTag > 255 {
+				return "", fmt.Errorf("emit/c23: error tag %d overflows explicit uint8_t tag type", maxTag)
+			}
+		case "uint16_t":
+			if maxTag > 65535 {
+				return "", fmt.Errorf("emit/c23: error tag %d overflows explicit uint16_t tag type", maxTag)
+			}
 		}
 	}
 
