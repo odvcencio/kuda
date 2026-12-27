@@ -1906,8 +1906,18 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			}
 			return ""
 		case ExprIndex:
-			ot := unwrapRefPtr(eval(e.Left, ""))
+			ot := strings.TrimSpace(eval(e.Left, ""))
+			for _, pfx := range []string{"&mut ", "&"} {
+				ot = strings.TrimPrefix(ot, pfx)
+			}
+			ot = strings.TrimSpace(ot)
 			_ = eval(e.Right, "usize")
+			if strings.HasPrefix(ot, "*mut ") {
+				return strings.TrimSpace(strings.TrimPrefix(ot, "*mut "))
+			}
+			if strings.HasPrefix(ot, "*") {
+				return strings.TrimSpace(strings.TrimPrefix(ot, "*"))
+			}
 			if strings.HasPrefix(ot, "[]mut ") {
 				return strings.TrimPrefix(ot, "[]mut ")
 			}
@@ -1928,7 +1938,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			if ot == "vec4i" {
 				return "i32"
 			}
-			if ot != "" && ot != "any" && !strings.HasPrefix(ot, "*") {
+			if ot != "" && ot != "any" {
 				emit("KD2004", e.Line, e.Col, fmt.Sprintf("cannot index value of type %s", ot), "")
 			}
 			return ""
