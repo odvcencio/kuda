@@ -14,7 +14,7 @@ func (k *kernel) wordTemp() string {
 }
 
 // Elementwise transfers preserve all 32 bits, including packed weights and
-// device counters. Only bit operations without overflow checks are accepted.
+// device counters. Unsigned add, subtract and low multiply wrap modulo 2^32.
 func (k *kernel) wordValue(e ir.Expr) (string, error) {
 	if e == nil || e.Type().Kind != ir.TypeU32 {
 		return "", fmt.Errorf("expected a u32 expression, got %T", e)
@@ -41,7 +41,10 @@ func (k *kernel) wordValue(e ir.Expr) (string, error) {
 		k.line("ld.global.u32 %s, %s;", dst, addr)
 		return dst, nil
 	case *ir.Binary:
-		op := map[string]string{"&": "and", "|": "or", "^": "xor"}[x.Op]
+		op := map[string]string{
+			"&": "and.b32", "|": "or.b32", "^": "xor.b32",
+			"+": "add.u32", "-": "sub.u32", "*": "mul.lo.u32",
+		}[x.Op]
 		if op == "" {
 			return "", fmt.Errorf("unsupported u32 operator %q", x.Op)
 		}
@@ -54,7 +57,7 @@ func (k *kernel) wordValue(e ir.Expr) (string, error) {
 			return "", err
 		}
 		dst := k.wordTemp()
-		k.line("%s.b32 %s, %s, %s;", op, dst, a, b)
+		k.line("%s %s, %s, %s;", op, dst, a, b)
 		return dst, nil
 	}
 	return "", fmt.Errorf("unsupported u32 expression %T", e)
