@@ -7,7 +7,6 @@
   "module"
   "import"
   "as"
-  "pub"
   "func"
   "extern"
   "uses"
@@ -72,5 +71,6 @@
 (unit_literal) @number
 (bool_literal) @boolean
 (null_literal) @constant.builtin
+(multiline_string_literal) @string
 (string_literal) @string
 (byte_string_literal) @string

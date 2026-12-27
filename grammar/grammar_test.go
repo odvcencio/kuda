@@ -53,13 +53,13 @@ import std.wire
 import sys.plan9.{self, Fid, OpenMode}
 import "native/net" as net
 
-pub const MAGIC: u32 = 0x4d585347;
+const MAGIC: u32 = 0x4d585347;
 var active_count: u32 = 0;
 var auto_inferred = 1;
 var zero_buf: [64]u8;
 
 /* Multi-line block comment */
-pub cap ClockTree at "/clock" {
+cap ClockTree at "/clock" {
     file "mono": ro Duration,
     file "wall": ro u64,
     dir "buf": rw []u8,
@@ -67,18 +67,18 @@ pub cap ClockTree at "/clock" {
 
 @wire(size = 24, align = 4)
 @derive(Eq, Debug, Wire)
-pub struct GsxmHeader {
-    pub magic: u32le = 0x4d585347,
-    pub version: u16le = 1,
-    pub opcode: u16le,
-    pub request_id: u32le,
-    pub payload_size: u32le,
-    pub status: i32le,
-    pub flags: u32le,
+struct GsxmHeader {
+    magic: u32le = 0x4d585347,
+    version: u16le = 1,
+    opcode: u16le,
+    request_id: u32le,
+    payload_size: u32le,
+    status: i32le,
+    flags: u32le,
 }
 
 @repr(c)
-pub struct VecBlock {
+struct VecBlock {
     pos: vec4f,
     xf: mat4f,
     buf: [4]u32,
@@ -86,7 +86,7 @@ pub struct VecBlock {
 
 @repr(u8)
 @derive(Eq, Debug)
-pub enum PatchKind : u8 {
+enum PatchKind : u8 {
     SetText(0),
     SetAttr(1),
     Remove = 2,
@@ -98,7 +98,7 @@ extern "c" func puts(s: str) -> i32 uses /fs/stdout:wo;
 
 @target(c23, gopkg, wasm32, js)
 @assert_fact(allocates == none)
-pub func process(
+func process(
     data: []u8,
     mut out: []mut f32,
     budget: Duration,
@@ -212,37 +212,37 @@ func TestGrammarParsesSystemsSyntax(t *testing.T) {
 	const src = `
 pkg systems.demo
 
-pub trait Eq {
+trait Eq {
     func eq(self: &Self, other: &Self) -> bool;
 }
 
-pub trait Display: Eq {
+trait Display: Eq {
     func show(self: &Self) -> str {
         return "item";
     }
 }
 
-pub linear struct Conn {
+linear struct Conn {
     fd: Fid,
 }
 
-pub linear enum Handle {
+linear enum Handle {
     Open(Fid),
     Closed,
 }
 
 @wire(size = 2, align = 1)
 @bitorder(lsb)
-pub struct Flags {
+struct Flags {
     @bits(4)
-    pub version: u8,
+    version: u8,
     @bits(4)
-    pub kind: u8,
+    kind: u8,
     @bits(8)
-    pub tag: u8,
+    tag: u8,
 }
 
-pub struct Mat<T, const R: usize, const C: usize> {
+struct Mat<T, const R: usize, const C: usize> {
     data: [R]T,
 }
 
@@ -261,29 +261,29 @@ impl Conn {
 }
 
 @shareable
-pub struct Packet {
+struct Packet {
     seq: u64,
 }
 
 @unit(m/s)
-pub const MAX_SPEED: f64 = 30.0;
+const MAX_SPEED: f64 = 30.0;
 
 @unit("kg*m/s^2")
-pub const MAX_FORCE: f64 = 100.0;
+const MAX_FORCE: f64 = 100.0;
 
 @no_panic
 @prove_elided
 @atomic_step
 @budget(steps = 1000, stack = 4KiB, alloc = 0B)
-pub func sort<T: Ord + Eq>(xs: []mut T) -> i64 ! (IoErr | ParseErr) {
+func sort<T: Ord + Eq>(xs: []mut T) -> i64 ! (IoErr | ParseErr) {
     return 0;
 }
 
-pub func validate_view(f: &Flags, buf: []u8) -> &Flags ! WireErr uses /unsafe/raw:ro {
+func validate_view(f: &Flags, buf: []u8) -> &Flags ! WireErr uses /unsafe/raw:ro {
     return f;
 }
 
-pub func dot<const N: usize>(m: Mat<f32, 2, 3>) -> Mat<f32, 2, 3> {
+func dot<const N: usize>(m: Mat<f32, 2, 3>) -> Mat<f32, 2, 3> {
     return m;
 }
 `
@@ -308,12 +308,12 @@ var nodes: [4096]u32;
 var active: u32 = 0;
 
 @soa
-pub struct Particle {
-    pub x: f32,
-    pub y: f32,
+struct Particle {
+    x: f32,
+    y: f32,
 }
 
-pub enum Tag : u32 {
+enum Tag : u32 {
     Fn = 1,
     Ok,
     Pending,
@@ -323,7 +323,7 @@ func accept(t: Tag) -> Tag {
     return t;
 }
 
-pub func run(items: []u8, opt: ?u32, cond: bool, other: bool) -> u32 {
+func run(items: []u8, opt: ?u32, cond: bool, other: bool) -> u32 {
     let local_zero: [64]u8;
     var local_buf: [64]u8;
     var count = 0;
@@ -385,29 +385,29 @@ import std.io as io
 import std.wire
 import sys.plan9.{self, Fid}
 
-pub struct Task {
+struct Task {
     status: Status
     cost: u32
     label: str = "init"
     retries: u32
 }
 
-pub enum Status {
+enum Status {
     Pending
     Running(u32)
     Failed = 9
     Done { code: u32 }
 }
 
-pub trait Runner {
+trait Runner {
     func step(self: &mut Self) !;
 }
 
-pub func main() ! uses /fs:ro {
+func main() ! uses /fs:ro {
     return;
 }
 
-pub func run_all() ! {
+func run_all() ! {
     return;
 }
 `
@@ -431,11 +431,27 @@ func TestGrammarRejectsLegacySyntax(t *testing.T) {
 	}{
 		{
 			name: "fn_keyword_rejected",
-			src:  "pkg app.demo\npub fn main() { return; }\n",
+			src:  "pkg app.demo\nfn main() { return; }\n",
 		},
 		{
 			name: "extern_fn_keyword_rejected",
 			src:  "pkg app.demo\nextern \"c\" fn puts(s: str) -> i32;\n",
+		},
+		{
+			name: "pub_func_rejected",
+			src:  "pkg app.demo\npub func main() { return; }\n",
+		},
+		{
+			name: "pub_struct_rejected",
+			src:  "pkg app.demo\npub struct S { x: i32 }\n",
+		},
+		{
+			name: "pub_field_rejected",
+			src:  "pkg app.demo\nstruct S { pub x: i32 }\n",
+		},
+		{
+			name: "pub_impl_method_rejected",
+			src:  "pkg app.demo\nstruct S { x: i32 }\nimpl S { pub func f(self: &S) -> i32 { return self.x; } }\n",
 		},
 		{
 			name: "double_colon_pkg_rejected",
@@ -459,7 +475,11 @@ func TestGrammarRejectsLegacySyntax(t *testing.T) {
 		},
 		{
 			name: "ret_type_and_fallible_bang_rejected",
-			src:  "pkg bad.demo\npub func main() -> i32 ! { return 0; }\n",
+			src:  "pkg bad.demo\nfunc main() -> i32 ! { return 0; }\n",
+		},
+		{
+			name: "single_line_triple_quote_rejected",
+			src:  "pkg bad.demo\nfunc main() { let s = \"\"\"hello\"\"\"; }\n",
 		},
 	}
 	for _, tc := range cases {
@@ -512,18 +532,18 @@ func main() ! uses /fs:ro, /io/stdout:wo {
 			src: `
 pkg app.shape
 
-pub enum Shape {
+enum Shape {
     Circle { radius: f32 }
     Rect(f32, f32)
     Point
 }
 
-pub enum Option<T> {
+enum Option<T> {
     Some(T)
     None
 }
 
-pub func area(s: Shape, opt: Option<i32>) -> f32 {
+func area(s: Shape, opt: Option<i32>) -> f32 {
     let bonus = match opt {
         Option.Some(v) => v,
         .None => 0,
@@ -542,15 +562,15 @@ pub func area(s: Shape, opt: Option<i32>) -> f32 {
 pkg sim.world
 
 @soa
-pub struct Body {
-    pub x: f32
-    pub y: f32
+struct Body {
+    x: f32
+    y: f32
 }
 
 var bodies: [1024]Body;
 var seed = 42;
 
-pub func init(fallback: ?f32) -> Body {
+func init(fallback: ?f32) -> Body {
     let zero_body: Body;
     var local_bodies: [8]Body;
     let v = fallback ?? 1.0f32;
@@ -580,5 +600,115 @@ pub func init(fallback: ?f32) -> Body {
 				t.Fatalf("%s CST contains error/missing nodes:\n%s", tc.name, root.SExpr(lang))
 			}
 		})
+	}
+}
+
+func TestGrammarParsesWave23GroupedDeclsAndMultilineStrings(t *testing.T) {
+	lang, err := Language()
+	if err != nil {
+		t.Fatalf("Language() failed: %v", err)
+	}
+	const src = `
+pkg wave23.demo
+
+import (
+    std.crypto
+    std.json as j
+    std.text.{trim, split}
+    "local/helper" as h
+)
+
+const (
+    MAX_ITEMS: usize = 64;
+    DEFAULT_PORT = 8080;
+)
+
+var (
+    global_buf: [64]u8;
+    global_count: i64 = 0;
+    global_name = "kuda";
+)
+
+func Demo() -> str {
+    let empty: str = "";
+    let (
+        a: i64 = 1;
+        b = 2;
+        zero_let: [8]u8;
+    )
+    var (
+        c: i64;
+        d: i64 = 4;
+        e = "ok";
+    )
+    let doc = """
+line with "hi" inside
+and two quotes "" still open
+and escaped \"\"\" quotes
+""";
+    let empty_ml = """
+""";
+    let _ = a + b + c + d;
+    let _ = zero_let[0];
+    let _ = empty;
+    let _ = e;
+    let _ = empty_ml;
+    return doc;
+}
+`
+	root, w, err := walk.ParseFromBlob(LanguageName, Blob(), []byte(src))
+	if err != nil {
+		t.Fatalf("ParseFromBlob failed: %v", err)
+	}
+	if root == nil || w == nil {
+		t.Fatalf("expected non-nil root and walker")
+	}
+	if root.HasError() || root.HasErrorOrMissing() {
+		t.Fatalf("Wave 23 CST contains error/missing nodes:\n%s", root.SExpr(lang))
+	}
+
+	// Verify empty "" still lexes as string_literal and """\n...\n""" as multiline_string_literal.
+	sexpr := root.SExpr(lang)
+	hasStringLit := false
+	hasMultilineLit := false
+	var walkNodes func(n *gts.Node)
+	walkNodes = func(n *gts.Node) {
+		if n == nil {
+			return
+		}
+		switch w.Type(n) {
+		case "string_literal":
+			if w.Text(n) == `""` {
+				hasStringLit = true
+			}
+		case "multiline_string_literal":
+			hasMultilineLit = true
+		}
+		for i := 0; i < n.ChildCount(); i++ {
+			walkNodes(n.Child(i))
+		}
+	}
+	walkNodes(root)
+	if !hasStringLit {
+		t.Fatalf("expected empty \"\" to lex as string_literal:\n%s", sexpr)
+	}
+	if !hasMultilineLit {
+		t.Fatalf("expected triple-quoted string to lex as multiline_string_literal:\n%s", sexpr)
+	}
+
+	// Verify empty grouped declarations also parse cleanly.
+	const emptyGroups = `
+pkg wave23.empty
+import ()
+const ()
+var ()
+func F() {
+    let ()
+    var ()
+}
+`
+	eroot, _, eerr := walk.ParseFromBlob(LanguageName, Blob(), []byte(emptyGroups))
+	if eerr != nil || eroot == nil || eroot.HasError() || eroot.HasErrorOrMissing() {
+		t.Fatalf("empty grouped decls failed: err=%v sexpr=%s", eerr, eroot.SExpr(lang))
 	}
 }
