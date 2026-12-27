@@ -8,11 +8,19 @@ import (
 	"github.com/odvcencio/kuda/ir"
 )
 
-// One thread owns a row in source order. @fastmath allows a warp to
-// split the columns and combine partial sums in a different order.
+// One thread owns a row in source order. @fastmath also allows the
+// columns to be divided across a warp or an entire block.
+type rowSchedule uint8
+
+const (
+	orderedRow rowSchedule = iota
+	warpRow
+	blockRow
+)
+
 type reduction struct {
 	mapArguments
-	ordered                   bool
+	schedule                  rowSchedule
 	finish                    string
 	row, col, bound, sum, dst int
 	maxStride                 uint32
@@ -30,9 +38,9 @@ func localID(expr ir.Expr) int {
 	return -1
 }
 
-func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.ForRange, end *ir.SliceLen, ordered bool) error {
+func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.ForRange, end *ir.SliceLen, schedule rowSchedule) error {
 	badShape := fmt.Errorf("expected row sum: initialize to zero, loop over columns, then store the result")
-	if !ordered {
+	if schedule != orderedRow {
 		badShape = fmt.Errorf("attribute @fastmath: %w", badShape)
 	}
 	if len(outer.Body) != 3 {
@@ -49,8 +57,9 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 	if !isZero || zero.Val != 0 || !isLength || zero.Ty.Kind != ir.TypeUsize || k.fn.LocalByID(inner.ItemID).Type.Kind != ir.TypeUsize {
 		return fmt.Errorf("expected usize column range 0..slice.len")
 	}
-	r := &reduction{ordered: ordered,
-		row: outer.ItemID, col: inner.ItemID, bound: localID(length.Slice), sum: init.LocalID, dst: localID(end.Slice),
+	r := &reduction{
+		schedule: schedule,
+		row:      outer.ItemID, col: inner.ItemID, bound: localID(length.Slice), sum: init.LocalID, dst: localID(end.Slice),
 		inputs: map[int]*rowInput{}, indices: map[int]rowIndex{}, words: map[int]string{},
 	}
 	k.row, k.grouped = r, r
@@ -201,9 +210,12 @@ func (r *reduction) prepareResult(k *kernel, store *ir.IndexSet) error {
 
 func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
 	r.writeParameters(out, groups)
-	out.WriteString(`)
-.reqntid 128, 1, 1
-{
+	threads := 128
+	if r.schedule == blockRow {
+		threads = 256
+	}
+	fmt.Fprintf(out, ")\n.reqntid %d, 1, 1\n", threads)
+	out.WriteString(`{
     .reg .pred %p;
     .reg .b32 %thread, %lane, %warp, %block, %row, %rows, %j, %cols, %left, %extra;
     .reg .b64 %row64, %wide, %flat, %start, %offset, %dst;
@@ -215,6 +227,11 @@ func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
 	}
 	if r.regs > 0 {
 		fmt.Fprintf(out, "    .reg .b32 %%u<%d>;\n", r.regs)
+	}
+	if r.schedule == blockRow {
+		out.WriteString(`    .reg .b64 %scratch, %partial, %source;
+    .shared .align 4 .b8 kd_sums[32];
+`)
 	}
 	// A grouped launch uses grid.y for independent jobs. Ignore any
 	// excess planes before they can read a descriptor or touch memory.
@@ -239,24 +256,8 @@ func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
 		}
 		return fmt.Sprintf("%%task+%d", a.offset)
 	}
-	// Keep the grid index wide until the row check. Reject dimensions
-	// that could overflow a byte offset even with a legal flat index.
-	out.WriteString(`    mov.u32 %block, %ctaid.x;
-    mov.u32 %thread, %tid.x;
-`)
-	if r.ordered {
-		out.WriteString(`    mul.wide.u32 %row64, %block, 128;
-    cvt.u64.u32 %wide, %thread;
-`)
-	} else {
-		out.WriteString(`    shr.u32 %warp, %thread, 5;
-    and.b32 %lane, %thread, 31;
-    mul.wide.u32 %row64, %block, 4;
-    cvt.u64.u32 %wide, %warp;
-`)
-	}
-	fmt.Fprintf(out, `    add.u64 %%row64, %%row64, %%wide;
-    ld.param.u32 %%rows, [%s];
+	r.writeRowIndex(out)
+	fmt.Fprintf(out, `    ld.param.u32 %%rows, [%s];
     cvt.u64.u32 %%wide, %%rows;
     setp.ge.u64 %%p, %%row64, %%wide;
     @%%p bra kd_end;
@@ -273,55 +274,32 @@ func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
 	out.WriteString(`    mul.wide.u32 %start, %row, %cols;
     mov.f32 %sum, 0f00000000;
 `)
-	if r.ordered {
+	switch r.schedule {
+	case blockRow:
+		out.WriteString(`    mov.u64 %scratch, kd_sums;
+    mad.wide.u32 %partial, %warp, 4, %scratch;
+    mad.wide.u32 %source, %lane, 4, %scratch;
+    mov.u32 %j, %thread;
+`)
+	case orderedRow:
 		out.WriteString("    mov.u32 %j, 0;\n")
-	} else {
+	case warpRow:
 		out.WriteString("    mov.u32 %j, %lane;\n")
 	}
 	out.WriteString(`    setp.ge.u32 %p, %j, %cols;
     @%p bra kd_reduce;
 kd_col:
 `)
-	column := `    cvt.u64.u32 %wide, %j;
-    add.u64 %flat, %start, %wide;
-` + k.body.String()
-	// Dense packed dot products have enough independent arithmetic to
-	// overlap a second set of loads. Preserve the original per-lane order.
-	// Check distance before every increment, even near MaxUint32.
-	if r.ordered {
-		out.WriteString(column)
-		// The last valid index is at most MaxUint32-1.
-		out.WriteString(`    add.u32 %j, %j, 1;
-    setp.lt.u32 %p, %j, %cols;
-    @%p bra kd_col;
-`)
-	} else if r.fields >= 4 {
-		out.WriteString(`    sub.u32 %left, %cols, %j;
-    setp.le.u32 %p, %left, 32;
-    @%p bra kd_tail;
-`)
-		out.WriteString(column)
-		out.WriteString("    add.u32 %j, %j, 32;\n")
-		out.WriteString(column)
-		out.WriteString(`    setp.le.u32 %p, %left, 64;
-    @%p bra kd_reduce;
-    add.u32 %j, %j, 32;
-    bra kd_col;
-kd_tail:
-`)
-		out.WriteString(column)
-	} else {
-		out.WriteString(column)
-		out.WriteString(`    sub.u32 %left, %cols, %j;
-    setp.le.u32 %p, %left, 32;
-    @%p bra kd_reduce;
-    add.u32 %j, %j, 32;
-    bra kd_col;
-`)
-	}
+	r.writeColumns(k, out)
 	// All lanes must participate even when the row is empty.
 	out.WriteString("kd_reduce:\n")
-	if !r.ordered {
+	switch r.schedule {
+	case blockRow:
+		writeBlockSum(out)
+		out.WriteString(`    setp.ne.u32 %p, %thread, 0;
+    @%p bra kd_end;
+`)
+	case warpRow:
 		writeWarpSum(out)
 		out.WriteString(`    setp.ne.u32 %p, %lane, 0;
     @%p bra kd_end;
@@ -338,5 +316,77 @@ func writeWarpSum(out *strings.Builder) {
 	for d := 16; d > 0; d >>= 1 {
 		fmt.Fprintf(out, "    shfl.sync.down.b32 %%other, %%sum, %d, 31, 0xffffffff;\n", d)
 		out.WriteString("    add.rn.f32 %sum, %sum, %other;\n")
+	}
+}
+
+func (r *reduction) writeRowIndex(out *strings.Builder) {
+	// Keep the grid index wide until the row check. Reject dimensions
+	// that could overflow a byte offset even with a legal flat index.
+	out.WriteString(`    mov.u32 %block, %ctaid.x;
+    mov.u32 %thread, %tid.x;
+`)
+	switch r.schedule {
+	case blockRow:
+		// All exits before the block sum must be uniform across the CTA.
+		out.WriteString(`    shr.u32 %warp, %thread, 5;
+    and.b32 %lane, %thread, 31;
+    cvt.u64.u32 %row64, %block;
+`)
+	case orderedRow:
+		out.WriteString(`    mul.wide.u32 %row64, %block, 128;
+    cvt.u64.u32 %wide, %thread;
+    add.u64 %row64, %row64, %wide;
+`)
+	case warpRow:
+		out.WriteString(`    shr.u32 %warp, %thread, 5;
+    and.b32 %lane, %thread, 31;
+    mul.wide.u32 %row64, %block, 4;
+    cvt.u64.u32 %wide, %warp;
+    add.u64 %row64, %row64, %wide;
+`)
+	}
+}
+
+func (r *reduction) writeColumns(k *kernel, out *strings.Builder) {
+	column := `    cvt.u64.u32 %wide, %j;
+    add.u64 %flat, %start, %wide;
+` + k.body.String()
+	// Dense packed dot products have enough independent arithmetic to
+	// overlap a second set of loads. Preserve the original per-lane order.
+	// Check distance before every increment, even near MaxUint32.
+	if r.schedule == orderedRow {
+		out.WriteString(column)
+		// The last valid index is at most MaxUint32-1.
+		out.WriteString(`    add.u32 %j, %j, 1;
+    setp.lt.u32 %p, %j, %cols;
+    @%p bra kd_col;
+`)
+	} else if r.schedule == warpRow && r.fields >= 4 {
+		out.WriteString(`    sub.u32 %left, %cols, %j;
+    setp.le.u32 %p, %left, 32;
+    @%p bra kd_tail;
+`)
+		out.WriteString(column)
+		out.WriteString("    add.u32 %j, %j, 32;\n")
+		out.WriteString(column)
+		out.WriteString(`    setp.le.u32 %p, %left, 64;
+    @%p bra kd_reduce;
+    add.u32 %j, %j, 32;
+    bra kd_col;
+kd_tail:
+`)
+		out.WriteString(column)
+	} else {
+		out.WriteString(column)
+		step := 32
+		if r.schedule == blockRow {
+			step = 256
+		}
+		fmt.Fprintf(out, `    sub.u32 %%left, %%cols, %%j;
+    setp.le.u32 %%p, %%left, %d;
+    @%%p bra kd_reduce;
+    add.u32 %%j, %%j, %d;
+    bra kd_col;
+`, step, step)
 	}
 }

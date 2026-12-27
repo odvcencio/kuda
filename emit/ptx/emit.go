@@ -29,8 +29,9 @@ func EmitWithGroups(mod *ir.Module, target string, groups int) (string, error) {
 // Options selects additional PTX launch layouts. The zero value emits
 // only the ordinary entry point for each exported kernel.
 type Options struct {
-	Groups int  // number of descriptors for _grouped entries, or zero
-	Rows   bool // also emit _rows entries for block reductions with a map
+	Groups    int  // number of descriptors for _grouped entries, or zero
+	Rows      bool // also emit _rows entries for block reductions with a map
+	BlockRows bool // also emit 256-thread _block entries for @fastmath row sums
 }
 
 // EmitWithOptions preserves the ordinary entry points and checks all
@@ -77,6 +78,18 @@ func EmitWithOptions(mod *ir.Module, target string, opt Options) (string, error)
 		if groups > 0 {
 			if err := extra("_grouped", k.grouped, groups); err != nil {
 				return "", err
+			}
+		}
+		if row, ok := k.grouped.(*reduction); opt.BlockRows && ok && row.schedule == warpRow {
+			block := *row
+			block.schedule = blockRow
+			if err := extra("_block", &block, 0); err != nil {
+				return "", err
+			}
+			if groups > 0 {
+				if err := extra("_block_grouped", &block, groups); err != nil {
+					return "", err
+				}
 			}
 		}
 		if block, ok := k.grouped.(*blockMap); opt.Rows && ok {
@@ -194,11 +207,11 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 		if len(body) > 1 {
 			return k.emitBlock(mod, out, body[:len(body)-1], loop, end)
 		}
-		return k.emitReduction(mod, out, loop, end, false)
+		return k.emitReduction(mod, out, loop, end, warpRow)
 	}
 	if len(loop.Body) == 3 {
 		if _, ok := loop.Body[1].(*ir.ForRange); ok {
-			return k.emitReduction(mod, out, loop, end, true)
+			return k.emitReduction(mod, out, loop, end, orderedRow)
 		}
 	}
 	plan := &elementMap{}

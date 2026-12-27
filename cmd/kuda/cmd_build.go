@@ -244,6 +244,7 @@ func cmdBuild(args []string) error {
 	receiptPath := fs.String("receipt", "", "optional .kdreceipt.json output path")
 	debug := debugFlag(fs)
 	optLevel := fs.String("opt", "", "C23 optimization level (default -O3, -O0 with --debug)")
+	ptxBlockRows := fs.Bool("ptx-block-rows", false, "also emit a 256-thread block per @fastmath PTX row sum")
 	ptxRows := fs.Bool("ptx-rows", false, "also emit row-batched PTX entries for block reductions with a map")
 	ptxGroups := fs.Int("ptx-groups", 0, "also emit grouped PTX kernels for up to N jobs (1..32)")
 	march := fs.String("march", "", "target microarchitecture (e.g. native, haswell, sm_80)")
@@ -281,7 +282,10 @@ func cmdBuild(args []string) error {
 	if *ptxRows && target != ir.TargetPTX {
 		return fmt.Errorf("--ptx-rows requires --target=ptx")
 	}
-	ptxOpt := ptx.Options{Groups: *ptxGroups, Rows: *ptxRows}
+	if *ptxBlockRows && target != ir.TargetPTX {
+		return fmt.Errorf("--ptx-block-rows requires --target=ptx")
+	}
+	ptxOpt := ptx.Options{Groups: *ptxGroups, Rows: *ptxRows, BlockRows: *ptxBlockRows}
 	if *ptxGroups != 0 && target != ir.TargetPTX {
 		return fmt.Errorf("--ptx-groups requires --target=ptx")
 	}

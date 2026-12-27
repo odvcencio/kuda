@@ -335,3 +335,75 @@ func TestRejectInvalidRowParameterIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestBlockRowReductions(t *testing.T) {
+	src := strings.Replace(product, "y[row] = sum", "y[row] = y[row] + sum", 1) + packed
+	mod := compile(t, src)
+	for _, optimize := range []bool{false, true} {
+		if optimize {
+			ir.OptimizeModule(mod, ir.OptOptions{})
+		}
+		for _, groups := range []int{0, 5} {
+			code, err := ptx.EmitWithOptions(mod, "sm_75", ptx.Options{BlockRows: true, Groups: groups})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ordinary, err := ptx.EmitWithGroups(mod, "sm_75", groups)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(ordinary, "_block(") {
+				t.Fatal("unexpected default block variant")
+			}
+			expected := 2
+			if groups != 0 {
+				expected = 4
+			}
+			count := 0
+			for _, entry := range strings.Split(code, ".visible .entry ")[1:] {
+				name := strings.SplitN(entry, "(", 2)[0]
+				if !strings.Contains(name, "_block") {
+					if !strings.Contains(ordinary, strings.TrimSpace(entry)) {
+						t.Fatalf("changed %s", name)
+					}
+					continue
+				}
+				count++
+				parts := []string{".reqntid 256, 1, 1", "kd_sums[32]", "%ctaid.z", "%ctaid.y", "cvt.u64.u32 %row64, %block", "setp.ge.u64 %p, %row64", "setp.gt.u64 %p, %wide", "mov.u32 %j, %thread;", "@%p bra kd_reduce;", "kd_col:", "add.rn.f32 %sum, %sum,", "setp.le.u32 %p, %left, 256", "add.u32 %j, %j, 256", "kd_reduce:", "st.shared.f32", "bar.sync 0;", "ld.shared.f32", "bar.sync 0;", "setp.ne.u32 %p, %thread, 0;", "@%p bra kd_end;", "st.global.f32"}
+				tail := entry
+				for _, part := range parts {
+					_, rest, ok := strings.Cut(tail, part)
+					if !ok {
+						t.Fatalf("%s missing or misplaced %s", name, part)
+					}
+					tail = rest
+				}
+				if strings.Count(entry, "shfl.sync.down") != 10 || strings.Count(entry, "st.global.f32") != 1 {
+					t.Fatalf("%s has wrong sum tree or store count", name)
+				}
+				if strings.HasSuffix(name, "_grouped") && (!strings.Contains(entry, "%extra, 5;") || strings.Index(entry, "ld.param.") < strings.Index(entry, "%extra, 5;")) {
+					t.Fatal("missing grouped bounds check")
+				}
+			}
+			if count != expected {
+				t.Fatalf("generated %d extra entries want %d", count, expected)
+			}
+			assemble(t, "sm_75", code)
+		}
+	}
+}
+
+func TestBlockRowNames(t *testing.T) {
+	opt := ptx.Options{BlockRows: true, Rows: true, Groups: 2}
+	strict := compile(t, strings.Replace(product, "@fastmath", "", 1))
+	code, err := ptx.EmitWithOptions(strict, "sm_80", opt)
+	if err != nil || strings.Contains(code, "_block") || strings.Contains(code, "shfl.sync") {
+		t.Fatalf("reassociated a strict sum: %v", err)
+	}
+	for _, name := range []string{"dot_block", "dot_block_grouped"} {
+		src := product + strings.Replace(packed, `@export("packed")`, `@export("`+name+`")`, 1)
+		if code, err := ptx.EmitWithOptions(compile(t, src), "sm_80", opt); err == nil || !strings.Contains(err.Error(), "duplicate") || code != "" {
+			t.Fatalf("collision with %s: %v", name, err)
+		}
+	}
+}

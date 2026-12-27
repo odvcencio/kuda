@@ -476,11 +476,19 @@ the addition order, so the compiler requires `@fastmath`. The products
 and additions still round separately. A serial CPU sum can differ in its
 last bits. Build the same source with `--target=gopkg --purego` to compare.
 
+For a small number of wide rows, try `--ptx-block-rows`. This option
+adds `mv_block` alongside `mv` for each `@fastmath` row sum. Launch one
+block per row with exactly 256 threads. Thread `i` visits columns
+`i, i + 256, ...`. Each of the eight warps sums its partials as above.
+The first warp sums those eight results and 24 zeros in the same tree.
+Thread zero writes the result. This order can differ from the warp
+version. The arguments are identical, so callers can measure both.
+
 Omit `@fastmath` to visit the columns of each row in source order. One
 thread computes a whole row. Launch `ceil(rows / 128)` blocks of 128
 threads. This order matters when large positive and negative terms cancel.
 
-Both variants accept `f32` parameters and an expression in the final
+All three variants accept `f32` parameters and an expression in the final
 store. For example, this kernel adds a scaled product to an existing
 output. It reads the original output after the loop, even for zero columns.
 
@@ -533,6 +541,8 @@ bytes. To launch several independent products together, follow these steps.
    `grid.y = numberOfJobs` and `grid.z = 1`. Every block has exactly
    128 threads along x. Each job can have different
    dimensions. Launch at most `N` jobs. Skip an empty batch.
+   With `--ptx-block-rows`, `mv_block_grouped` takes the same array.
+   Set `grid.x = maxRows` and use 256 threads per block for this entry.
 4. Keep every output disjoint from all other buffers across the batch.
    Read-only inputs may be shared. Keep device storage live through stream
    completion. The driver cannot check the supplied allocation sizes.
