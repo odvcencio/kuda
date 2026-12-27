@@ -35,6 +35,130 @@ func corpus(t *testing.T) []program {
 		t.Fatal("missing std.text")
 	}
 	return []program{
+		{"scope_for", "i64", `var trace:i64
+func visit(n:i64)->i64 {
+    defer { trace = trace * 10 + 8 }
+    for i in 0..n {
+        defer { trace = trace * 10 + (i as i64) + 1 }
+        if i == 0 {
+            defer { trace = trace * 10 + 4 }
+            continue
+        }
+        if i == 1 {
+            defer { trace = trace * 10 + 5 }
+            break
+        }
+        trace = 9
+    }
+    return trace
+}`, `    let snapshot = visit(x)
+    return trace * 10000 + snapshot`, 415284152},
+		{"scope_while", "i64", `var history:i64`, `    var i:i64 = 0
+    while i < x {
+        i = i + 1
+        defer { history = history * 10 + 7 }
+        for j in 0..3 {
+            defer { history = history * 10 + (j as i64) + 1 }
+            if j == 0 { continue }
+            break
+        }
+        if i == 1 { continue }
+        break
+    }
+    return history`, 127127},
+		{"scope_error", "i64", `var history:i64
+func visit(n:i64) -> !i64 {
+    defer { history = history * 10 + 1 }
+    errdefer { history = history * 10 + 2 }
+    if n > 0 {
+        defer { history = history * 10 + 3 }
+        errdefer { history = history * 10 + 4 }
+        return history + n
+    }
+    errdefer { history = history * 10 + 5 }
+    fail 9
+}`, `    let good = visit(x)
+    let bad = visit(-x)
+    return history * 100 + (good ?? -1) * 10 + (bad.err as i64)`, 3152139},
+		{"lazy_default", "i64", `var hits:i64
+func lookup(n:i64) -> ?i64 {
+    hits = hits * 10 + 1
+    if n > 0 { return some(n) }
+    return none
+}
+func other() -> i64 {
+    hits = hits * 10 + 2
+    return 6
+}`, `    let a = lookup(x).unwrap_or(other())
+    let b = lookup(-x).unwrap_or(other())
+    return hits * 100 + a * 10 + b`, 11236},
+		{"scope_exit", "i64", `var visits:i64
+func last(n:i64) -> i64 {
+    for i in 0..n {
+        defer { visits = visits * 10 + (i as i64) + 1 }
+        if i == 0 { continue }
+        return visits
+    }
+    return -1
+}`, `    let at = last(x)
+    return visits * 10 + at`, 121},
+		{"scope_nested", "i64", `var log:i64`, `    if true {
+        defer { log = log * 10 + 1 }
+        log = x
+    }
+    log = log * 10 + 5
+    return log`, 315},
+		{"scope_match", "i64", `var history:i64`, `    for i in 0..x {
+        defer { history = history * 10 + 8 }
+        match i {
+            0 => { defer { history = history * 10 + 3 }
+                   continue },
+            1 => { defer { history = history * 10 + 5 }
+                   break },
+            _ => { history = 4 },
+        }
+        history = 6
+    }
+    return history`, 3858},
+		{"scope_parallel", "i64", "", `    var data:[4]i64
+    par for i in 0..4 {
+        defer { data[i] = (i as i64) + x - 2 }
+        if i == 1 { continue }
+        data[i] = 0
+    }
+    return data[0]*1000 + data[1]*100 + data[2]*10 + data[3]`, 1234},
+		{"scope_guard", "i64", `var history:i64
+var reads:i64
+func pick(i:i64)->i64 { reads=reads+1
+    return i }`, `    for i in 0..x {
+        defer { history = history * 10 + 7 }
+        match pick(i) {
+            0 if x == 2 => { history = 9 },
+            0 => { defer { history = history * 10 + 1 }
+                   continue },
+            1 if x > 2 => { defer { history = history * 10 + 2 }
+                   break },
+            _ => { history = 4 },
+        }
+    }
+    return history*10 + reads`, 17272},
+		{"scope_read", "i64", `var reads:i64
+enum Item { Some(i64), None }
+func fetch(i:i64) -> Item { reads=reads+1
+    return Item.Some(i+reads) }`, `    let got = match fetch(x) { .Some(n) => n, .None => 0, }
+    return got*10+reads`, 41},
+		{"scope_worker", "i64", "", `    var data:[40]i64
+    par for i in 0..40 {
+        if i%2 == 0 {
+            defer { data[i] = (i as i64) + x }
+            continue
+        }
+        defer { data[i] = (i as i64) - 1 }
+    }
+    var total:i64
+    for n in data { total = total + n }
+    return total`, 820},
+
 		{"methods_table", "i64", string(collections), `    var slots: [3]MapSlot<str, i64>
     var order: [3]usize
     var m: OrderedMap<str, i64>

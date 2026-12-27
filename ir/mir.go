@@ -1422,43 +1422,72 @@ func ScopedBlock(pos Pos, body []Stmt) []Stmt {
 
 // HasDefer reports whether this function scope registers any cleanup.
 func HasDefer(stmts []Stmt) bool {
-	for _, st := range stmts {
-		switch s := st.(type) {
-		case *Defer:
+	return anyInScope(stmts, true, func(st Stmt) bool { _, ok := st.(*Defer); return ok })
+}
+
+// HasResources reports whether a worker or function enters a lexical arena
+// or namespace. Some backends need to register their release as a cleanup.
+func HasResources(stmts []Stmt) bool {
+	return anyInScope(stmts, true, func(st Stmt) bool {
+		switch st.(type) {
+		case *ArenaBlock, *RforkBlock:
 			return true
+		}
+		return false
+	})
+}
+
+// BreaksLoop detects an exit targeting the surrounding loop. A nested
+// loop takes ownership of its own break statements. A match does not.
+func BreaksLoop(stmts []Stmt) bool {
+	return anyInScope(stmts, false, func(st Stmt) bool { _, ok := st.(*Break); return ok })
+}
+
+// Workers start a separate cleanup stack. A loop owns any break in its body.
+func anyInScope(stmts []Stmt, loops bool, test func(Stmt) bool) bool {
+	visit := func(body []Stmt) bool { return anyInScope(body, loops, test) }
+	for _, st := range stmts {
+		if test(st) {
+			return true
+		}
+		switch s := st.(type) {
 		case *If:
-			if HasDefer(s.Then) || HasDefer(s.Else) {
+			if visit(s.Then) || visit(s.Else) {
+				return true
+			}
+		case *Defer:
+			if loops && visit(s.Body) {
 				return true
 			}
 		case *While:
-			if HasDefer(s.Body) {
+			if loops && visit(s.Body) {
 				return true
 			}
 		case *ForRange:
-			if HasDefer(s.Body) {
+			if loops && visit(s.Body) {
 				return true
 			}
 		case *Switch:
 			for _, arm := range s.Cases {
-				if HasDefer(arm.Body) {
+				if visit(arm.Body) {
 					return true
 				}
 			}
-			if HasDefer(s.Default) {
+			if visit(s.Default) {
 				return true
 			}
 		case *AltBlock:
 			for _, arm := range s.Arms {
-				if HasDefer(arm.Body) {
+				if visit(arm.Body) {
 					return true
 				}
 			}
 		case *RforkBlock:
-			if HasDefer(s.Body) {
+			if visit(s.Body) {
 				return true
 			}
 		case *ArenaBlock:
-			if HasDefer(s.Body) {
+			if visit(s.Body) {
 				return true
 			}
 		}

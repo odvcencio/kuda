@@ -503,7 +503,7 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 					chosen = fo.optBlock(s.Else, env)
 				}
 				out = append(out, ScopedBlock(s.Pos, chosen)...)
-				if blockAlwaysTerminates(chosen) {
+				if BlockExits(chosen) {
 					if rem := len(stmts) - i - 1; rem > 0 {
 						fo.stats.EliminatedStmts += rem
 					}
@@ -578,7 +578,7 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 				fo.stats.PrunedBranches++
 				chosenOpt := fo.optBlock(chosen, env)
 				out = append(out, ScopedBlock(s.Pos, chosenOpt)...)
-				if blockAlwaysTerminates(chosenOpt) {
+				if BlockExits(chosenOpt) {
 					if rem := len(stmts) - i - 1; rem > 0 {
 						fo.stats.EliminatedStmts += rem
 					}
@@ -1284,18 +1284,6 @@ func emptyForRange(s *ForRange) bool {
 		return lu > ru
 	}
 	return lu >= ru
-}
-
-func blockAlwaysTerminates(stmts []Stmt) bool {
-	if len(stmts) == 0 {
-		return false
-	}
-	switch stmts[len(stmts)-1].(type) {
-	case *Return, *Fail, *Break, *Continue:
-		return true
-	default:
-		return false
-	}
 }
 
 func isPureExpr(e Expr) bool {

@@ -105,6 +105,15 @@ for_stmt        = [ "par" ] "for" [ ident "," ] ident "in" expr block ;
 
 In a fallible function, use `errdefer cleanup()` or `errdefer { cleanup() }` for cleanup on error. Each block runs its active cleanup handlers in reverse registration order. On `fail`, a failed `?`, or a returned result with a nonzero error tag, both `defer` and `errdefer` run. On success or normal block exit, only `defer` runs. Leaving a block removes its handlers. An infallible function rejects `errdefer` with `KD3205`.
 
+Each loop iteration has its own cleanup scope. `continue` runs the active
+`defer` handlers for that iteration, including any nested blocks it leaves.
+`break` does the same before leaving the innermost loop. Neither exit runs
+`errdefer` or drains the surrounding function's cleanup handlers. A return
+expression is evaluated before its cleanup handlers run.
+
+`match` evaluates its input once, even when a guard fails or an arm binds
+payload fields. A `break` inside an arm exits the enclosing loop.
+
 ### 2.3 Operator Precedence (Lowest `1` to Highest `13`)
 
 | Prec | Category | Operators | Associativity |

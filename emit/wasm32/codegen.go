@@ -107,6 +107,7 @@ const (
 )
 
 type scopeFrame struct {
+	loop          bool
 	defers        []*ir.Defer
 	hasSavedArena bool
 	savedArenaLoc uint32
@@ -290,6 +291,23 @@ func (c *fnCompiler) pushScope(hasArena bool, savedLoc uint32) {
 func (c *fnCompiler) popScopeEmitCleanup() error {
 	top := c.scopes[len(c.scopes)-1]
 	c.scopes = c.scopes[:len(c.scopes)-1]
+	return c.emitScopeCleanup(top)
+}
+
+func (c *fnCompiler) emitLoopCleanup() error {
+	for i := len(c.scopes) - 1; i >= 0; i-- {
+		scope := c.scopes[i]
+		if err := c.emitScopeCleanup(scope); err != nil {
+			return err
+		}
+		if scope.loop {
+			return nil
+		}
+	}
+	return fmt.Errorf("loop exit outside loop")
+}
+
+func (c *fnCompiler) emitScopeCleanup(top scopeFrame) error {
 	for i := len(top.defers) - 1; i >= 0; i-- {
 		if top.defers[i].ErrOnly {
 			continue
@@ -562,7 +580,7 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 		c.code.WriteByte(0x0D) // br_if break
 		writeULEB(&c.code, uint64(c.depthTo(bIdx)))
 
-		c.pushScope(false, 0)
+		c.scopes = append(c.scopes, scopeFrame{loop: true})
 		for _, bs := range s.Body {
 			if err := c.emitStmt(bs); err != nil {
 				return err
@@ -583,9 +601,15 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 	case *ir.Switch:
 		return c.emitSwitch(s)
 	case *ir.Break:
+		if err := c.emitLoopCleanup(); err != nil {
+			return err
+		}
 		c.code.WriteByte(0x0C)
 		writeULEB(&c.code, uint64(c.nearestLabel(lblLoopBreak)))
 	case *ir.Continue:
+		if err := c.emitLoopCleanup(); err != nil {
+			return err
+		}
 		c.code.WriteByte(0x0C)
 		writeULEB(&c.code, uint64(c.nearestLabel(lblLoopCont)))
 	case *ir.Defer:
@@ -892,7 +916,7 @@ func (c *fnCompiler) emitForRange(s *ir.ForRange) error {
 	// Inner block serves as continue target so `continue` still increments ItemID!
 	c.code.Write([]byte{0x02, valVoid})
 	c.pushLabel(lblLoopCont)
-	c.pushScope(false, 0)
+	c.scopes = append(c.scopes, scopeFrame{loop: true})
 	for _, bs := range s.Body {
 		if err := c.emitStmt(bs); err != nil {
 			return err

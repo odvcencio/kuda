@@ -837,16 +837,25 @@ func (l *lowerer) lowerMatchStmt(fc *fnLowerCtx, me *MatchExpr, targetLocalID in
 	if scrut.Type().Kind == ir.TypeEnum {
 		ed = l.cf.Enums[enumName]
 	}
-	tagScrut := scrut
-	if ed != nil && ed.HasPayload {
-		tagScrut = &ir.TagOf{Val: scrut, Ty: ir.Type{Kind: ed.Repr}}
-	}
 	hasGuard := false
 	for _, arm := range me.Arms {
 		if arm.Guard != nil {
 			hasGuard = true
 			break
 		}
+	}
+	// Bind a computed scrutinee once. A guard can inspect the tag
+	// several times and payload bindings also need the original value.
+	if hasGuard || (ed != nil && ed.HasPayload) {
+		if _, local := scrut.(*ir.LocalGet); !local {
+			id := fc.allocLocal("$match_input", scrut.Type(), false)
+			fc.preStmts = append(fc.preStmts, &ir.LocalSet{Pos: me.Pos, LocalID: id, Val: scrut})
+			scrut = &ir.LocalGet{LocalID: id, Ty: scrut.Type()}
+		}
+	}
+	tagScrut := scrut
+	if ed != nil && ed.HasPayload {
+		tagScrut = &ir.TagOf{Val: scrut, Ty: ir.Type{Kind: ed.Repr}}
 	}
 	if hasGuard {
 		return l.lowerGuardedMatchStmt(fc, me, scrut, tagScrut, ed, enumName, targetLocalID)
@@ -870,7 +879,21 @@ func (l *lowerer) lowerMatchStmt(fc *fnLowerCtx, me *MatchExpr, targetLocalID in
 			sw.Cases = append(sw.Cases, ir.SwitchCase{TagValues: tags, Body: body})
 		}
 	}
-	return []ir.Stmt{sw}
+	if !ir.BreaksLoop([]ir.Stmt{sw}) {
+		return []ir.Stmt{sw}
+	}
+	// Native switch statements in several target languages capture
+	// break. Use the same tag comparisons as guarded matches here.
+	id := fc.allocLocal("$match_tag", tagScrut.Type(), false)
+	get := &ir.LocalGet{LocalID: id, Ty: tagScrut.Type()}
+	arms := sw.Default
+	for i := len(sw.Cases) - 1; i >= 0; i-- {
+		arm := sw.Cases[i]
+		if len(arm.TagValues) != 0 {
+			arms = []ir.Stmt{&ir.If{Pos: me.Pos, Cond: matchTagCondition(get, arm.TagValues), Then: arm.Body, Else: arms}}
+		}
+	}
+	return append([]ir.Stmt{&ir.LocalSet{Pos: me.Pos, LocalID: id, Val: tagScrut}}, arms...)
 }
 
 func (l *lowerer) extractMatchBindings(fc *fnLowerCtx, arm MatchArm, scrut ir.Expr, ed *ir.EnumDef) []ir.Stmt {
@@ -948,7 +971,9 @@ func (l *lowerer) lowerGuardedMatchStmt(fc *fnLowerCtx, me *MatchExpr, scrut, ta
 		fc.pushScope()
 		bindings := l.extractMatchBindings(fc, arm, scrut, ed)
 		armBody := l.lowerMatchArmBody(fc, arm, targetLocalID)
-		armBody = append(armBody, &ir.LocalSet{Pos: arm.Pos, LocalID: doneID, Val: &ir.ConstBool{Val: true}})
+		if !ir.BlockExits(armBody) {
+			armBody = append(armBody, &ir.LocalSet{Pos: arm.Pos, LocalID: doneID, Val: &ir.ConstBool{Val: true}})
+		}
 		var inner []ir.Stmt
 		inner = append(inner, bindings...)
 		if arm.Guard != nil {
@@ -970,20 +995,7 @@ func (l *lowerer) lowerGuardedMatchStmt(fc *fnLowerCtx, me *MatchExpr, scrut, ta
 		cond := ir.Expr(&ir.Unary{Op: "!", Operand: &ir.LocalGet{LocalID: doneID, Ty: ir.TyBool}, Ty: ir.TyBool})
 		tags, isDefault := l.patternTags(arm.Pattern, enumName)
 		if !isDefault && len(tags) > 0 {
-			var tagCond ir.Expr
-			for _, tv := range tags {
-				eq := &ir.Binary{
-					Op:    "==",
-					Left:  tagScrut,
-					Right: &ir.ConstInt{Ty: tagScrut.Type(), Val: uint64(tv)},
-					Ty:    ir.TyBool,
-				}
-				if tagCond == nil {
-					tagCond = eq
-				} else {
-					tagCond = &ir.Binary{Op: "||", Left: tagCond, Right: eq, Ty: ir.TyBool}
-				}
-			}
+			tagCond := matchTagCondition(tagScrut, tags)
 			cond = &ir.Binary{Op: "&&", Left: cond, Right: tagCond, Ty: ir.TyBool}
 		}
 		stmts = append(stmts, &ir.If{
@@ -993,6 +1005,24 @@ func (l *lowerer) lowerGuardedMatchStmt(fc *fnLowerCtx, me *MatchExpr, scrut, ta
 		})
 	}
 	return stmts
+}
+
+func matchTagCondition(tagScrut ir.Expr, tags []int64) ir.Expr {
+	var tagCond ir.Expr
+	for _, tv := range tags {
+		eq := &ir.Binary{
+			Op:    "==",
+			Left:  tagScrut,
+			Right: &ir.ConstInt{Ty: tagScrut.Type(), Val: uint64(tv)},
+			Ty:    ir.TyBool,
+		}
+		if tagCond == nil {
+			tagCond = eq
+		} else {
+			tagCond = &ir.Binary{Op: "||", Left: tagCond, Right: eq, Ty: ir.TyBool}
+		}
+	}
+	return tagCond
 }
 
 func (l *lowerer) patternTags(pat MatchPattern, enumOverride string) ([]int64, bool) {
