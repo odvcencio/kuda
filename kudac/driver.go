@@ -23,7 +23,11 @@ func DriverSource(root fs.FS, grammar []byte) ([]byte, error) {
 	}
 	var out bytes.Buffer
 	out.WriteString("pkg kudac\n")
-	for _, name := range []string{"gtsv3", "ast", "sema", "ir", "lower", "emit_c23", "emit_wasm32", "emit_gopkg", "pkg", "lint", "fmt", "verify", "cli_main"} {
+	for _, name := range []string{
+		"gtsv3", "ast", "sema", "ir", "lower", "emit_c23", "emit_wasm32", "emit_gopkg", "pkg",
+		"native_image", "native_machine", "native_number", "emit_native",
+		"lint", "fmt", "verify", "cli_main",
+	} {
 		data, err := fs.ReadFile(root, name+".kd")
 		if err != nil {
 			return nil, fmt.Errorf("kudac: %w", err)

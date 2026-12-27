@@ -1,0 +1,309 @@
+pkg kudac
+
+// Direct instruction writer. Internal calls keep the same convention on
+// both CPUs. A (rax/x0) is the result, B (rcx/x1) the next operand, and
+// r12/x19 points at the entry frame. Arguments occupy 16-byte stack slots.
+func kn_byte(x: u8) {
+    if kn_pc >= KN_LIMIT { kn_failed = true; return; }
+    ir_out_buf[kn_pc] = x
+    kn_pc = kn_pc + 1
+}
+
+func kn_word(x: u32) {
+    if kn_pc > KN_LIMIT - 4 { kn_failed = true; return; }
+    kn_put(kn_pc, x)
+    kn_pc = kn_pc + 4
+}
+
+func kn_x2(a: u8, b: u8) { kn_byte(a); kn_byte(b); }
+func kn_x3(a: u8, b: u8, c: u8) { kn_x2(a, b); kn_byte(c); }
+
+func kn_imm(reg: u32, v: u64) {
+    if kn_arm {
+        var op: u32 = 0xd2800000u32
+        for i in 0..4 {
+            let bits = ((v >> ((i as u64) * 16)) & 65535u64) as u32
+            if bits != 0 || (v == 0 && i == 0) {
+                kn_word(op | ((i as u32) << 21) | (bits << 5) | reg)
+                op = 0xf2800000u32
+            }
+        }
+    } else {
+        if v > 4294967295u64 { kn_byte(0x48) }
+        kn_byte(0xb8u8 + (reg as u8))
+        kn_word(v as u32)
+        if v > 4294967295u64 { kn_word((v >> 32) as u32) }
+    }
+}
+
+func kn_push() {
+    if kn_arm { kn_word(0xf81f0fe0u32); } // str x0,[sp,#-16]!
+    else { kn_x2(0x50, 0x50); }
+}
+
+func kn_pop_b() {
+    if kn_arm { kn_word(0xf84107e1u32); }
+    else { kn_x2(0x59, 0x59); }
+}
+
+// Move the result to B and restore the saved left operand into A.
+func kn_pair() {
+    if kn_arm { kn_word(0xaa0003e1u32); kn_word(0xf84107e0u32); }
+    else { kn_x3(0x48, 0x89, 0xc1); kn_x2(0x58, 0x58); }
+}
+
+func kn_add() {
+    if kn_arm { kn_word(0x8b010000u32); }
+    else { kn_x3(0x48, 0x01, 0xc8); }
+}
+
+func kn_mul() {
+    if kn_arm { kn_word(0x9b017c00u32); }
+    else { kn_x3(0x48, 0x0f, 0xaf); kn_byte(0xc1); }
+}
+
+func kn_add_offset(n: u32) {
+    if n == 0 { return }
+    if kn_arm && n < 4096 { kn_word(0x91000000u32 | (n << 10)); }
+    else if !kn_arm { kn_x2(0x48, 0x05); kn_word(n); }
+    else { kn_imm(1, n as u64); kn_add(); }
+}
+
+func kn_load(size: u32, signed: bool) {
+    if kn_arm {
+        var op: u32 = 0xf9400000u32
+        if size == 1 { op = 0x39400000u32 }
+        if size == 2 { op = 0x79400000u32 }
+        if size == 4 { op = 0xb9400000u32 }
+        if signed && size < 8 { op = op + 0x00400000u32 }
+        kn_word(op)
+    } else if size == 8 { kn_x3(0x48, 0x8b, 0x00); }
+    else if size == 4 && signed { kn_x3(0x48, 0x63, 0x00); }
+    else if size == 4 { kn_x2(0x8b, 0x00); }
+    else {
+        var op: u8 = 0xb6
+        if size == 2 { op = op + 1 }
+        if signed { op = op + 8; kn_byte(0x48); }
+        kn_x3(0x0f, op, 0x00)
+    }
+}
+
+func kn_store(size: u32) {
+    if kn_arm {
+        if size == 1 { kn_word(0x39000020u32); }
+        else if size == 2 { kn_word(0x79000020u32); }
+        else if size == 4 { kn_word(0xb9000020u32); }
+        else { kn_word(0xf9000020u32); }
+    } else if size == 1 { kn_x2(0x88, 0x01); }
+    else if size == 2 { kn_x3(0x66, 0x89, 0x01); }
+    else if size == 4 { kn_x2(0x89, 0x01); }
+    else { kn_x3(0x48, 0x89, 0x01); }
+}
+
+// Touch each page as the stack expands. A large local must encounter the
+// guard page before it can reach any memory on the other side of it.
+func kn_reserve(size: u32) {
+    var n = size
+    while n >= 4096 && !kn_failed {
+        if kn_arm {
+            kn_word(0xd14007ffu32)
+            kn_word(0xf90003ffu32)
+        } else {
+            kn_x3(0x48, 0x81, 0xec)
+            kn_word(4096)
+            kn_x3(0xc6, 0x04, 0x24)
+            kn_byte(0)
+        }
+        n = n - 4096
+    }
+    if n == 0 { return }
+    if kn_arm { kn_word(0xd10003ffu32 | (n << 10)); }
+    else { kn_x3(0x48, 0x81, 0xec); kn_word(n); }
+}
+
+func kn_drop(n: u32) {
+    if n == 0 { return }
+    if kn_arm { kn_word(0x910003ffu32 | (n << 10)); }
+    else { kn_x3(0x48, 0x81, 0xc4); kn_word(n); }
+}
+
+func kn_enter(frame: u32) {
+    if kn_arm {
+        kn_word(0xa9bf7bfdu32) // stp x29,x30,[sp,#-16]!
+        kn_word(0x910003fdu32)
+    } else {
+        kn_byte(0x55)
+        kn_x3(0x48, 0x89, 0xe5)
+    }
+    kn_reserve(frame)
+}
+
+func kn_return() {
+    if kn_arm {
+        kn_word(0x910003bfu32)
+        kn_word(0xa8c17bfdu32)
+        kn_word(0xd65f03c0u32)
+    } else { kn_x2(0xc9, 0xc3); }
+}
+
+func kn_frame_addr(offset: i32) {
+    if !kn_arm {
+        kn_x3(0x48, 0x8d, 0x85)
+        kn_word(offset as u32)
+    } else if offset >= 0 && offset < 4096 {
+        kn_word(0x910003a0u32 | ((offset as u32) << 10))
+    } else if offset <= 0 && offset > -4096 {
+        kn_word(0xd10003a0u32 | (((-offset) as u32) << 10))
+    } else {
+        kn_imm(0, offset as u64)
+        kn_word(0x8b0003a0u32)
+    }
+}
+
+func kn_global_addr(idx: u32) {
+    if idx >= g_ir_glob_count { kn_failed = true; return; }
+    if kn_arm { kn_word(0x91000260u32 | (idx << 13)); }
+    else { kn_x3(0x49, 0x8d, 0x84); kn_byte(0x24); kn_word(idx * 8); }
+}
+
+func kn_trap() {
+    if kn_arm { kn_word(0xd4200000u32); }
+    else { kn_x2(0x0f, 0x0b); }
+}
+
+// Function labels occupy [0, g_ir_fn_count). Record forward and backward
+// branches alike so an unresolved target can never become a fall-through.
+const KN_JUMP: u32 = 0
+const KN_CALL: u32 = 1
+const KN_ZERO: u32 = 2
+const KN_NONZERO: u32 = 3
+var kn_positions: [32768]u32
+var kn_labels: u32
+var kn_refs: u32
+var kn_fix_pos: [32768]u32
+var kn_fix_label: [32768]u32
+var kn_fix_kind: [32768]u32
+
+func kn_new_label() -> u32 {
+    if kn_labels >= 32768 { kn_failed = true; return 0; }
+    let id = kn_labels
+    kn_labels = id + 1
+    kn_positions[id] = IR_NONE
+    return id
+}
+
+func kn_mark(id: u32) {
+    if id >= kn_labels || kn_positions[id] != IR_NONE { kn_failed = true; return; }
+    kn_positions[id] = kn_pc
+}
+
+func kn_branch(kind: u32, id: u32) {
+    if id >= kn_labels || kn_refs >= 32768 { kn_failed = true; return; }
+    if !kn_arm {
+        if kind == KN_CALL { kn_byte(0xe8); }
+        else if kind == KN_JUMP { kn_byte(0xe9); }
+        else {
+            kn_x3(0x48, 0x85, 0xc0)
+            if kind == KN_ZERO { kn_x2(0x0f, 0x84); }
+            else { kn_x2(0x0f, 0x85); }
+        }
+    }
+    kn_fix_pos[kn_refs] = kn_pc
+    kn_fix_label[kn_refs] = id
+    kn_fix_kind[kn_refs] = kind
+    kn_refs = kn_refs + 1
+    kn_word(0)
+}
+
+func kn_link() {
+    if kn_failed { return }
+    for i in 0..kn_refs {
+        let site = kn_fix_pos[i]
+        let target = kn_positions[kn_fix_label[i]]
+        if target == IR_NONE || target >= kn_pc { kn_failed = true; return; }
+        let delta = target - site
+        if !kn_arm { kn_put(site, delta - 4); }
+        else {
+            let kind = kn_fix_kind[i]
+            let d = (delta >> 2) & 0x03ffffffu32
+            if (delta & 3) != 0 { kn_failed = true; return; }
+            if kind == KN_JUMP { kn_put(site, 0x14000000u32 | d); }
+            else if kind == KN_CALL { kn_put(site, 0x94000000u32 | d); }
+            else {
+                var op: u32 = 0xb4000000u32
+                if kind == KN_NONZERO { op = 0xb5000000u32 }
+                // Every emitted image is shorter than the signed 19-bit
+                // conditional displacement range in instruction words.
+                kn_put(site, op | ((d & 0x7ffff) << 5))
+            }
+        }
+    }
+}
+
+func kn_start_program() {
+    if !kn_arm { kn_x3(0x48, 0x83, 0xe4); kn_byte(0xf0); }
+    if g_ir_glob_count > 0 {
+        kn_reserve(kn_round(g_ir_glob_count * 8, 16))
+        if kn_arm { kn_word(0x910003f3u32); }
+        else { kn_x3(0x49, 0x89, 0xe4); }
+    }
+}
+
+func kn_finish_program() {
+    if kn_os == KN_WINDOWS {
+        if kn_arm {
+            kn_exit_ref = kn_pc
+            kn_word(0) // adr x16, ExitProcess@IAT
+            kn_word(0xf9400210u32)
+            kn_word(0xd63f0200u32)
+        } else {
+            kn_x2(0x89, 0xc1)
+            kn_x3(0x48, 0x83, 0xec)
+            kn_byte(32)
+            kn_x2(0xff, 0x15)
+            kn_exit_ref = kn_pc
+            kn_word(0)
+        }
+    } else if kn_arm {
+        if kn_os == KN_DARWIN {
+            kn_word(0xd2800030u32)
+            kn_word(0xd4001001u32)
+        } else {
+            if kn_os == KN_FREEBSD { kn_word(0xd2800028u32); }
+            else { kn_word(0xd2800ba8u32); }
+            kn_word(0xd4000001u32)
+        }
+    } else {
+        kn_x2(0x89, 0xc7)
+        if kn_os == KN_LINUX { kn_imm(0, 60); }
+        else if kn_os == KN_DARWIN { kn_imm(0, 0x02000001); }
+        else { kn_imm(0, 1); }
+        kn_x2(0x0f, 0x05)
+    }
+    kn_trap()
+}
+
+// Copy a value from A to B or clear the destination. MIR aggregate
+// assignment uses a complete value. Slice parameters point at distinct
+// descriptors in the caller, and the payload stays borrowed.
+func kn_copy(size: u32, clear: bool) {
+    if size == 0 { return }
+    if kn_arm {
+        kn_imm(2, size as u64)
+        if clear {
+            kn_word(0x3800143fu32)
+            kn_word(0xf1000442u32)
+            kn_word(0x54ffffc1u32)
+        } else {
+            kn_word(0x38401403u32)
+            kn_word(0x38001423u32)
+            kn_word(0xf1000442u32)
+            kn_word(0x54ffffa1u32)
+        }
+    } else {
+        kn_x3(0x48, 0x89, 0xcf)
+        kn_imm(1, size as u64)
+        if clear { kn_x2(0x31, 0xc0); kn_x2(0xf3, 0xaa); }
+        else { kn_x3(0x48, 0x89, 0xc6); kn_x2(0xf3, 0xa4); }
+    }
+}

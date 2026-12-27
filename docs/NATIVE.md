@@ -95,12 +95,35 @@ alias for C23 should specify `c23` to keep the previous behavior.
 `ptx` emitters remain individually selectable. Their execution environments
 and dependency requirements differ.
 
-## Rebuild the Kuda-written compiler
+## Use the Kuda-written compiler
 
 The distribution includes two static Linux executables. Use `bin/kuda`
 for full builds. It contains the Go implementation, including the direct
 machine code backend. The smaller `bin/kudac` is written in Kuda and
 compiled by that backend. It contains its grammar and can run by itself.
+
+The following example builds a program that sums four samples through a
+slice. It exits with status zero if the result is correct. Use
+`--platform=linux/arm64` to run the example on an ARM64 Linux machine.
+
+```sh
+./bin/kudac build --target=native --platform=linux/amd64 examples/native_kernel/main.kd ./sum
+./sum
+```
+
+Always choose a platform for a native build with `kudac`. It supports
+the same eight OS and CPU pairs listed above. It creates the output
+exclusively. Choose a fresh path for each build. The compiler emits
+instructions, links calls and writes ELF, Mach-O or PE directly. The
+macOS output includes an ad-hoc signature.
+
+This path supports single-file numeric programs with a parameterless
+`func main()` or `func main() -> i32`. They can use scalar globals, calls,
+recursion, loops, arrays, slices and records. Use the full `kuda` CLI for
+projects, standard streams, files, fallible functions and attestations.
+An unsupported target or operation returns an error.
+
+### Rebuild the Kuda-written compiler
 
 ```sh
 ./bin/kudac check --json examples/hello_cell.kd
@@ -136,7 +159,6 @@ and `pkg`. Its backends accept a subset of the single files that pass
 loops, local arrays and records. The WebAssembly backend exports linear
 memory as `memory` when needed. A slice parameter takes two i32 values
 for the byte offset and element count. This backend rejects slice returns.
-Use `kuda build --target=native` to produce a standalone executable.
 
 ## Reproduce a Linux release
 
