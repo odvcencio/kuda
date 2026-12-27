@@ -120,8 +120,8 @@ func TestKudaBoardFullStackEndToEnd(t *testing.T) {
 		t.Logf("SSR %s -> 200 OK (%d B, %v, verify=%s)", tc.path, len(body), elapsed, resp.Header.Get("X-Kuda-Verify"))
 	}
 
-	// 2. Progressive CSRF action guardrail on create_task.
-	badResp, err := http.PostForm(ts.URL+"/_kuda/action/create_task", url.Values{"title": {"x"}})
+	// 2. Progressive CSRF action guardrail on CreateTask.
+	badResp, err := http.PostForm(ts.URL+"/_kuda/action/CreateTask", url.Values{"title": {"x"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestKudaBoardFullStackEndToEnd(t *testing.T) {
 	if sid == nil || tokMatch == nil {
 		t.Fatalf("missing session cookie or CSRF token on /")
 	}
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/_kuda/action/create_task",
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/_kuda/action/CreateTask",
 		strings.NewReader(url.Values{"_kd_csrf": {string(tokMatch[1])}, "title": {"Ship board"}, "weight": {"4"}}.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(sid)
@@ -152,7 +152,7 @@ func TestKudaBoardFullStackEndToEnd(t *testing.T) {
 	}
 	okResp.Body.Close()
 	if okResp.StatusCode != http.StatusOK {
-		t.Fatalf("valid CSRF POST create_task expected 200, got %d", okResp.StatusCode)
+		t.Fatalf("valid CSRF POST CreateTask expected 200, got %d", okResp.StatusCode)
 	}
 
 	// 3. Fetch compiled freestanding WASM32 islands and enforce < 4 KB raw / < 2 KB gz budgets.
@@ -181,7 +181,7 @@ func TestKudaBoardFullStackEndToEnd(t *testing.T) {
 	}
 
 	// 4. Execute BoardControls.wasm live in Node: Backlog(0) -> Active(1) -> Review(2) -> Done(3),
-	//    verifying model.kd priority_score updates inside batched GSXM patch frames!
+	//    verifying model.kd PriorityScore updates inside batched GSXM patch frames!
 	node := findNodeBin(t)
 	wasmFile := filepath.Join(t.TempDir(), "BoardControls.wasm")
 	if err := os.WriteFile(wasmFile, bcWasm, 0o644); err != nil {
@@ -254,7 +254,7 @@ const imports = {
 			t.Fatalf("unexpected FSM seq: got %v want %v", got.Seq, wantSeq)
 		}
 	}
-	// Check live derived priority scores computed by model.priority_score(status, 3):
+	// Check live derived priority scores computed by model.PriorityScore(status, 3):
 	// status=1 -> 65, status=2 -> 85, status=1 -> 65, status=2 -> 85, status=3 -> 0.
 	wantPr := []string{"65", "85", "65", "85", "0"}
 	for i, wp := range wantPr {

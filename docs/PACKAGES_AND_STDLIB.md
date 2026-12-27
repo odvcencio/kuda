@@ -77,7 +77,7 @@ kuda run examples/workspace_demo
 # Probe live host toolchain health (go, ftlc, cells, Vulkan, glslangValidator, spirv-val, naga, node, hypha, stdlib):
 kuda doctor --json
 
-# Generate structured API docs (doc comments, pub fn signatures, uses rows, @wire layouts, @derive, cap, verify):
+# Generate structured API docs (doc comments, exported func signatures, uses rows, @wire layouts, @derive, cap, verify):
 kuda doc examples/workspace_demo --format=md
 kuda doc examples/workspace_demo --format=json
 ```

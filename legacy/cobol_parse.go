@@ -539,7 +539,7 @@ func parseCOBOLDataDivision(unit *COBOLUnit, progNode *gts.Node, src []byte, lan
 			addHazard("UNSIGN", "pic_unsigned_sign_strip", RiskLow, line, endLine, name,
 				picRaw,
 				fmt.Sprintf("Unsigned numeric PIC %s strips negative sign (stores magnitude) on COBOL assignment", picRaw),
-				"Use decimal.store_pic with signed=false to match GnuCOBOL/IBM unsigned magnitude semantics", true)
+				"Use decimal.StorePic with signed=false to match GnuCOBOL/IBM unsigned magnitude semantics", true)
 		}
 		if !pic.IsNumeric {
 			addHazard("ALPHA", "fixed_width_padding", RiskLow, line, endLine, name,
@@ -775,7 +775,7 @@ func parseOneCOBOLStmt(nodes []*gts.Node, idx int, src []byte, lang *gts.Languag
 			addHazard("SIZE", "on_size_error", RiskMedium, line, endLine, target,
 				"ON SIZE ERROR",
 				fmt.Sprintf("COMPUTE %s branches on overflow/div-by-zero via ON SIZE ERROR (leaving target unmodified on error)", target),
-				"Use checked decimal.store_pic returning explicit size_err bool; only mutate target when !size_err", true)
+				"Use checked decimal.StorePic returning explicit size_err bool; only mutate target when !size_err", true)
 		} else {
 			addHazard("SIZE", "unchecked_overflow", RiskMedium, line, endLine, target,
 				"COMPUTE without ON SIZE ERROR",

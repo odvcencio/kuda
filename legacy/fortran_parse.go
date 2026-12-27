@@ -268,7 +268,7 @@ func ParseFortran(filename string, src []byte) (*FortranUnit, error) {
 					Symbol:         modName,
 					Construct:      fmt.Sprintf("MODULE %s", modName),
 					Description:    fmt.Sprintf("Fortran 90/95 MODULE %s encapsulates %d procedure(s)", modName, len(procNodes)),
-					Mitigation:     "Map MODULE namespace directly to Kuda `pkg` with explicit exported `pub func` items",
+					Mitigation:     "Map MODULE namespace directly to Kuda `pkg` with explicit exported PascalCase `func` items",
 					AutoVerifiable: true,
 				}}, pu.Hazards...)
 			}

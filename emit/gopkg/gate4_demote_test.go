@@ -20,18 +20,21 @@ func TestPerFunctionABIGate4DemotionPreservesSiblingAsmKernels(t *testing.T) {
 	const src = `
 pkg gate4mix
 
-pub func mix_step(a: i64, b: i64) -> i64 {
+@export("mix_step")
+func mix_step(a: i64, b: i64) -> i64 {
     return ((a ^ b) * 31i64) + (a >> 3i64);
 }
 
-pub func safe_ratio(a: i64, b: i64) -> i64 {
+@export("safe_ratio")
+func safe_ratio(a: i64, b: i64) -> i64 {
     if b == 0i64 {
         return 0i64;
     }
     return a / b;
 }
 
-pub func heavy_cfg(buf: []i64, n: i64, seed: i64) -> i64 {
+@export("heavy_cfg")
+func heavy_cfg(buf: []i64, n: i64, seed: i64) -> i64 {
     var r0: i64 = seed + 1i64;
     var r1: i64 = seed + 2i64;
     var r2: i64 = seed + 3i64;

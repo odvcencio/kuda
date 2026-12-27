@@ -13,7 +13,7 @@ import (
 func TestNetAndDurableFSAll22SignaturesAndIRNames(t *testing.T) {
 	const src = `pkg net_fs_ok
 
-pub func exercise_net(addr: str) ! uses /net/tcp:rw {
+func exercise_net(addr: str) ! uses /net/tcp:rw {
     let lfd: i32 = net.listen(addr)?
     let port: u16 = net.local_port(lfd)?
     let cfd: i32 = net.accept(lfd)?
@@ -31,7 +31,7 @@ pub func exercise_net(addr: str) ! uses /net/tcp:rw {
     net.close(lfd)
 }
 
-pub func exercise_net_ro(fd: i32) ! uses /net/tcp:ro {
+func exercise_net_ro(fd: i32) ! uses /net/tcp:ro {
     var buf: [16]u8
     let _p: u16 = net.local_port(fd)?
     let _n1: usize = net.read(fd, buf[0..16])?
@@ -39,18 +39,18 @@ pub func exercise_net_ro(fd: i32) ! uses /net/tcp:ro {
     net.close(fd)
 }
 
-pub func exercise_net_wo(fd: i32) ! uses /net/tcp:wo {
+func exercise_net_wo(fd: i32) ! uses /net/tcp:wo {
     let _p: u16 = net.local_port(fd)?
     let _w: usize = net.write(fd, b"ok")?
     net.close(fd)
 }
 
-pub func exercise_net_stat(fd: i32) ! uses /net/tcp:stat {
+func exercise_net_stat(fd: i32) ! uses /net/tcp:stat {
     let _p: u16 = net.local_port(fd)?
     net.close(fd)
 }
 
-pub func exercise_fs_rw(dir: str, p1: str, p2: str) ! uses /fs:rw {
+func exercise_fs_rw(dir: str, p1: str, p2: str) ! uses /fs:rw {
     fs.mkdir_all(dir)?
     let afd: i32 = fs.open_append(p1)?
     let rfd: i32 = fs.open_rw(p1)?
@@ -69,7 +69,7 @@ pub func exercise_fs_rw(dir: str, p1: str, p2: str) ! uses /fs:rw {
     fs.close(afd)
 }
 
-pub func exercise_fs_ro(path: str) ! uses /fs:ro {
+func exercise_fs_ro(path: str) ! uses /fs:ro {
     let fd: i32 = fs.open_ro(path)?
     var buf: [16]u8
     let _n: usize = fs.pread(fd, 0, buf[0..16])?
@@ -163,29 +163,29 @@ func TestNetAndDurableFSCapabilityFailClosedParity(t *testing.T) {
 		name string
 		src  string
 	}{
-		{"net_listen_no_cap", "pkg n\npub func f() ! {\n    let _fd = net.listen(\"127.0.0.1:0\")?\n}\n"},
-		{"net_listen_ro_denied", "pkg n\npub func f() ! uses /net/tcp:ro {\n    let _fd = net.listen(\"127.0.0.1:0\")?\n}\n"},
-		{"net_accept_wo_denied", "pkg n\npub func f(fd: i32) ! uses /net/tcp:wo {\n    let _c = net.accept(fd)?\n}\n"},
-		{"net_accept_timeout_ro_denied", "pkg n\npub func f(fd: i32) ! uses /net/tcp:ro {\n    let _c = net.accept_timeout(fd, 5)?\n}\n"},
-		{"net_dial_ro_denied", "pkg n\npub func f() ! uses /net/tcp:ro {\n    let _c = net.dial(\"127.0.0.1:9\")?\n}\n"},
-		{"net_read_wo_denied", "pkg n\npub func f(fd: i32) ! uses /net/tcp:wo {\n    var b: [8]u8\n    let _n = net.read(fd, b[0..8])?\n}\n"},
-		{"net_read_timeout_stat_denied", "pkg n\npub func f(fd: i32) ! uses /net/tcp:stat {\n    var b: [8]u8\n    let _n = net.read_timeout(fd, b[0..8], 5)?\n}\n"},
-		{"net_write_ro_denied", "pkg n\npub func f(fd: i32) ! uses /net/tcp:ro {\n    let _n = net.write(fd, b\"x\")?\n}\n"},
-		{"net_local_port_no_cap", "pkg n\npub func f(fd: i32) ! {\n    let _p = net.local_port(fd)?\n}\n"},
-		{"net_close_no_cap", "pkg n\npub func f(fd: i32) {\n    net.close(fd)\n}\n"},
-		{"fs_open_append_ro_denied", "pkg f\npub func f() ! uses /fs:ro {\n    let _fd = fs.open_append(\"/tmp/a\")?\n}\n"},
-		{"fs_open_rw_wo_denied", "pkg f\npub func f() ! uses /fs:wo {\n    let _fd = fs.open_rw(\"/tmp/a\")?\n}\n"},
-		{"fs_open_ro_no_cap", "pkg f\npub func f() ! {\n    let _fd = fs.open_ro(\"/tmp/a\")?\n}\n"},
-		{"fs_pread_stat_denied", "pkg f\npub func f(fd: i32) ! uses /fs:stat {\n    var b: [8]u8\n    let _n = fs.pread(fd, 0, b[0..8])?\n}\n"},
-		{"fs_pwrite_ro_denied", "pkg f\npub func f(fd: i32) ! uses /fs:ro {\n    let _n = fs.pwrite(fd, 0, b\"x\")?\n}\n"},
-		{"fs_append_wo_denied", "pkg f\npub func f(fd: i32) ! uses /fs:wo {\n    let _n = fs.append(fd, b\"x\")?\n}\n"},
-		{"fs_fsync_ro_denied", "pkg f\npub func f(fd: i32) ! uses /fs:ro {\n    fs.fsync(fd)?\n}\n"},
-		{"fs_fsize_no_cap", "pkg f\npub func f(fd: i32) ! {\n    let _sz = fs.fsize(fd)?\n}\n"},
-		{"fs_truncate_ro_denied", "pkg f\npub func f(fd: i32) ! uses /fs:ro {\n    fs.truncate(fd, 0)?\n}\n"},
-		{"fs_rename_ro_denied", "pkg f\npub func f() ! uses /fs:ro {\n    fs.rename(\"/tmp/a\", \"/tmp/b\")?\n}\n"},
-		{"fs_sync_dir_ro_denied", "pkg f\npub func f() ! uses /fs:ro {\n    fs.sync_dir(\"/tmp\")?\n}\n"},
-		{"fs_mkdir_all_ro_denied", "pkg f\npub func f() ! uses /fs:ro {\n    fs.mkdir_all(\"/tmp/d\")?\n}\n"},
-		{"fs_close_no_cap", "pkg f\npub func f(fd: i32) {\n    fs.close(fd)\n}\n"},
+		{"net_listen_no_cap", "pkg n\nfunc F() ! {\n    let _fd = net.listen(\"127.0.0.1:0\")?\n}\n"},
+		{"net_listen_ro_denied", "pkg n\nfunc F() ! uses /net/tcp:ro {\n    let _fd = net.listen(\"127.0.0.1:0\")?\n}\n"},
+		{"net_accept_wo_denied", "pkg n\nfunc F(fd: i32) ! uses /net/tcp:wo {\n    let _c = net.accept(fd)?\n}\n"},
+		{"net_accept_timeout_ro_denied", "pkg n\nfunc F(fd: i32) ! uses /net/tcp:ro {\n    let _c = net.accept_timeout(fd, 5)?\n}\n"},
+		{"net_dial_ro_denied", "pkg n\nfunc F() ! uses /net/tcp:ro {\n    let _c = net.dial(\"127.0.0.1:9\")?\n}\n"},
+		{"net_read_wo_denied", "pkg n\nfunc F(fd: i32) ! uses /net/tcp:wo {\n    var b: [8]u8\n    let _n = net.read(fd, b[0..8])?\n}\n"},
+		{"net_read_timeout_stat_denied", "pkg n\nfunc F(fd: i32) ! uses /net/tcp:stat {\n    var b: [8]u8\n    let _n = net.read_timeout(fd, b[0..8], 5)?\n}\n"},
+		{"net_write_ro_denied", "pkg n\nfunc F(fd: i32) ! uses /net/tcp:ro {\n    let _n = net.write(fd, b\"x\")?\n}\n"},
+		{"net_local_port_no_cap", "pkg n\nfunc F(fd: i32) ! {\n    let _p = net.local_port(fd)?\n}\n"},
+		{"net_close_no_cap", "pkg n\nfunc F(fd: i32) {\n    net.close(fd)\n}\n"},
+		{"fs_open_append_ro_denied", "pkg f\nfunc F() ! uses /fs:ro {\n    let _fd = fs.open_append(\"/tmp/a\")?\n}\n"},
+		{"fs_open_rw_wo_denied", "pkg f\nfunc F() ! uses /fs:wo {\n    let _fd = fs.open_rw(\"/tmp/a\")?\n}\n"},
+		{"fs_open_ro_no_cap", "pkg f\nfunc F() ! {\n    let _fd = fs.open_ro(\"/tmp/a\")?\n}\n"},
+		{"fs_pread_stat_denied", "pkg f\nfunc F(fd: i32) ! uses /fs:stat {\n    var b: [8]u8\n    let _n = fs.pread(fd, 0, b[0..8])?\n}\n"},
+		{"fs_pwrite_ro_denied", "pkg f\nfunc F(fd: i32) ! uses /fs:ro {\n    let _n = fs.pwrite(fd, 0, b\"x\")?\n}\n"},
+		{"fs_append_wo_denied", "pkg f\nfunc F(fd: i32) ! uses /fs:wo {\n    let _n = fs.append(fd, b\"x\")?\n}\n"},
+		{"fs_fsync_ro_denied", "pkg f\nfunc F(fd: i32) ! uses /fs:ro {\n    fs.fsync(fd)?\n}\n"},
+		{"fs_fsize_no_cap", "pkg f\nfunc F(fd: i32) ! {\n    let _sz = fs.fsize(fd)?\n}\n"},
+		{"fs_truncate_ro_denied", "pkg f\nfunc F(fd: i32) ! uses /fs:ro {\n    fs.truncate(fd, 0)?\n}\n"},
+		{"fs_rename_ro_denied", "pkg f\nfunc F() ! uses /fs:ro {\n    fs.rename(\"/tmp/a\", \"/tmp/b\")?\n}\n"},
+		{"fs_sync_dir_ro_denied", "pkg f\nfunc F() ! uses /fs:ro {\n    fs.sync_dir(\"/tmp\")?\n}\n"},
+		{"fs_mkdir_all_ro_denied", "pkg f\nfunc F() ! uses /fs:ro {\n    fs.mkdir_all(\"/tmp/d\")?\n}\n"},
+		{"fs_close_no_cap", "pkg f\nfunc F(fd: i32) {\n    fs.close(fd)\n}\n"},
 	}
 
 	for _, tc := range cases {
@@ -221,7 +221,7 @@ func TestV010Gap3SoundnessRegressions(t *testing.T) {
 	// 1. KD2002 enforced on undefined free call even when file has imports.
 	const srcUndef = `pkg u
 import std.math as _
-pub func main() -> i32 {
+func main() -> i32 {
     return does_not_exist(1)
 }
 `
@@ -231,7 +231,7 @@ pub func main() -> i32 {
 	// Named item import `import foo.{allowed}` permits `allowed` without KD2002.
 	const srcNamedImp = `pkg u
 import foo.{allowed}
-pub func main() -> i32 {
+func main() -> i32 {
     let _x = allowed(1)
     return 0
 }
@@ -245,7 +245,7 @@ pub func main() -> i32 {
 	// 2. Host* fallback allowed only on TargetJS / TargetWasm32 (never C23 / GoPkg).
 	const srcHost = `pkg h
 import dom
-pub func run() uses /dom:rw {
+func run() uses /dom:rw {
     let _e = dom.query("#app")
     let _v = _e.textContent
 }
@@ -274,7 +274,7 @@ pub func run() uses /dom:rw {
 	// 3. Inner block shadowing in check/ must not leak mutScope or soaVars to outer statements.
 	const srcShadow = `pkg s
 @soa struct Pt { x: u32, y: u32 }
-pub func f(flag: bool) -> i32 {
+func f(flag: bool) -> i32 {
     let x: i32 = 1
     var pts: [2]Pt
     if flag {

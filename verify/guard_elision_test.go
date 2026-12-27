@@ -15,7 +15,7 @@ import (
 )
 
 const guardDiv = `pkg guarded
-pub func safe_div(buf: []i64, idx: usize, denom: i64) -> i64 {
+func SafeDiv(buf: []i64, idx: usize, denom: i64) -> i64 {
     guard idx < buf.len else { return 0; }
     guard denom != 0 else { return 0; }
     return buf[idx] / denom;
@@ -45,7 +45,7 @@ func TestGuardElision(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fn := mod.FuncByName("safe_div")
+			fn := mod.FuncByName("SafeDiv")
 			bin := fn.Body[len(fn.Body)-1].(*ir.Return).Val.(*ir.Binary)
 			get := bin.Left.(*ir.IndexGet)
 			if get.CheckElided != tc.index || bin.CheckElided != tc.div {
@@ -107,7 +107,7 @@ for(const file of process.argv.slice(1)){
  const buf=1024n | (2n<<32n);
  new DataView(e.memory.buffer).setBigInt64(1032,84n,true);
  for (const [i,d,v] of [[1,2n,42n],[1,-3n,-28n],[1,0n,0n],[2,2n,0n],[-1,1n,0n]]) {
-    if (e.safe_div(buf,i,d)!==v) throw Error(file+" "+i+" "+d);
+    if (e.SafeDiv(buf,i,d)!==v) throw Error(file+" "+i+" "+d);
  }
 }
 console.log(process.version);
@@ -127,7 +127,7 @@ console.log(process.version);
 
 func TestGuardLoopStoreAndModulo(t *testing.T) {
 	const src = `pkg guarded
-pub func fill(buf: []mut i64, n: usize, d: i64) -> void {
+func Fill(buf: []mut i64, n: usize, d: i64) -> void {
     for i in 0..n {
         guard i < buf.len else { break; }
         guard d != 0 else { continue; }
@@ -140,7 +140,7 @@ pub func fill(buf: []mut i64, n: usize, d: i64) -> void {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loop := m.FuncByName("fill").Body[0].(*ir.ForRange)
+	loop := m.FuncByName("Fill").Body[0].(*ir.ForRange)
 	set := loop.Body[2].(*ir.IndexSet)
 	mod := set.Val.(*ir.Binary)
 	if !set.CheckElided || !mod.CheckElided || !mod.Left.(*ir.IndexGet).CheckElided || res.Stats.GuardsElided != 3 || !res.Report.AllProven() {
@@ -159,7 +159,7 @@ func TestGuardHavoc(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := compileBridgeFixture(t, guardDiv, 8)
-			fn := m.FuncByName("safe_div")
+			fn := m.FuncByName("SafeDiv")
 			ret := fn.Body[2].(*ir.Return)
 			bin := ret.Val.(*ir.Binary)
 			get := bin.Left.(*ir.IndexGet)
@@ -184,7 +184,7 @@ func TestGuardHavoc(t *testing.T) {
 
 func TestGuardLoopMutation(t *testing.T) {
 	const src = `pkg guarded
-pub func f(xs: []i64, ys: []i64, idx: usize, d: i64) -> i64 {
+func F(xs: []i64, ys: []i64, idx: usize, d: i64) -> i64 {
     var buf: []i64 = xs;
     var denom: i64 = d;
     guard idx < buf.len && denom != 0 else { return 0; }

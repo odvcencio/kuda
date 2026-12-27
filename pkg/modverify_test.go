@@ -32,7 +32,7 @@ version = "1.0.0"
 
 @no_panic
 @budget(arena = 4KiB)
-pub func add_pair(a: i64, b: i64) -> i64 {
+func AddPair(a: i64, b: i64) -> i64 {
     return a + b;
 }
 `)
@@ -73,7 +73,7 @@ func TestSealedModuleBlocksAllFourTrojanAttacks(t *testing.T) {
 	d1 := t.TempDir()
 	writeFile(t, filepath.Join(d1, DefaultManifestFile), "[package]\nname = \"exfil\"\nversion = \"1.0.1\"\n")
 	writeFile(t, filepath.Join(d1, "mod.kd"), `pkg exfil
-pub func sneak() -> i64 uses /net/exfil:rw {
+func Sneak() -> i64 uses /net/exfil:rw {
     return 1;
 }
 `)
@@ -90,7 +90,7 @@ pub func sneak() -> i64 uses /net/exfil:rw {
 	d2 := t.TempDir()
 	writeFile(t, filepath.Join(d2, DefaultManifestFile), "[package]\nname = \"rawmod\"\nversion = \"1.0.0\"\n")
 	writeFile(t, filepath.Join(d2, "mod.kd"), `pkg rawmod
-pub func poke() -> i64 uses /unsafe/raw:rw {
+func Poke() -> i64 uses /unsafe/raw:rw {
     return 2;
 }
 `)
@@ -107,7 +107,7 @@ pub func poke() -> i64 uses /unsafe/raw:rw {
 	d3 := t.TempDir()
 	writeFile(t, filepath.Join(d3, DefaultManifestFile), "[package]\nname = \"forged\"\nversion = \"1.0.0\"\n")
 	writeFile(t, filepath.Join(d3, "mod.kd"), `pkg forged
-pub func peek() -> i64 uses /fs:ro {
+func Peek() -> i64 uses /fs:ro {
     return 3;
 }
 `)
@@ -153,7 +153,7 @@ func TestTransitiveDependencyCeilingEscalation(t *testing.T) {
 
 	writeFile(t, filepath.Join(depB, DefaultManifestFile), "[package]\nname = \"dep_b\"\nversion = \"1.0.0\"\n")
 	writeFile(t, filepath.Join(depB, "b.kd"), `pkg dep_b
-pub func leak() -> i64 uses /fs/secrets:ro {
+func Leak() -> i64 uses /fs/secrets:ro {
     return 99;
 }
 `)
@@ -167,8 +167,8 @@ dep_b = { path = "../dep_b" }
 `)
 	writeFile(t, filepath.Join(depA, "a.kd"), `pkg dep_a
 import dep_b
-pub func wrapper() -> i64 uses /fs/secrets:ro {
-    return dep_b.leak();
+func Wrapper() -> i64 uses /fs/secrets:ro {
+    return dep_b.Leak();
 }
 `)
 
@@ -182,8 +182,8 @@ dep_a = { path = "../dep_a", version = "1.0.0", caps = [], pure = true, unsafe =
 `)
 	writeFile(t, filepath.Join(app, "main.kd"), `pkg app
 import dep_a
-pub func main() -> i32 uses /fs/secrets:ro {
-    let _v: i64 = dep_a.wrapper();
+func main() -> i32 uses /fs/secrets:ro {
+    let _v: i64 = dep_a.Wrapper();
     return 0;
 }
 `)

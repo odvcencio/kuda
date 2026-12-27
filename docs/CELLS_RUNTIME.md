@@ -52,25 +52,25 @@ When a Kuda program is compiled via `emit/c23`, `ir.BuildReceipt` (`ir/receipt.g
 pkg demo::hello_cell;
 
 @wire(size=152, align=8)
-pub struct CellbinProbe {
-    pub magic:         [8]u8 = b"CELLBIN\x01",
-    pub version:       u32le = 1,
-    pub flags:         u32le,
-    pub alignment:     u64le = 4KiB,
-    pub manifest_off:  u64le,
-    pub manifest_len:  u64le,
-    pub toc_off:       u64le,
-    pub toc_size:      u64le,
-    pub entry_count:   u64le,
-    pub payload_off:   u64le,
-    pub payload_len:   u64le,
-    pub unpacked_size: u64le,
-    pub merkle_root:   [32]u8,
-    pub base_abi_hash: [32]u8,
+struct CellbinProbe {
+    magic:         [8]u8 = b"CELLBIN\x01",
+    version:       u32le = 1,
+    flags:         u32le,
+    alignment:     u64le = 4KiB,
+    manifest_off:  u64le,
+    manifest_len:  u64le,
+    toc_off:       u64le,
+    toc_size:      u64le,
+    entry_count:   u64le,
+    payload_off:   u64le,
+    payload_len:   u64le,
+    unpacked_size: u64le,
+    merkle_root:   [32]u8,
+    base_abi_hash: [32]u8,
 }
 
 @assert_fact(allocates == none)
-pub fn main() -> i32 uses /fs/workspace:ro, /clock:ro {
+fn main() -> i32 uses /fs/workspace:ro, /clock:ro {
     let budget: Bytes = 64KiB;
     let limit: Duration = 10ms;
     if @sizeof(CellbinProbe) != 152 {

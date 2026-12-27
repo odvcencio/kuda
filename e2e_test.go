@@ -992,7 +992,7 @@ func TestE2E_Phase5DoctorNewWorkspaceDoc(t *testing.T) {
 
 	// 4. kuda doc (md & json)
 	docMD, _, _ := runLC(t, "doc", "examples/workspace_demo/math.kd")
-	for _, want := range []string{"Holder<T>", "Reading", "pick_max<T>", "@derive(Eq, Debug, Wire, Json)"} {
+	for _, want := range []string{"Holder<T>", "Reading", "PickMax<T>", "@derive(Eq, Debug, Wire, Json)"} {
 		if !strings.Contains(docMD, want) {
 			t.Fatalf("kuda doc md missing %q:\n%s", want, docMD)
 		}
@@ -1053,7 +1053,7 @@ policy clean_credit {
 	const alefSrc = `
 pkg alef_e2e
 
-pub func main() -> i32 {
+func main() -> i32 {
     let ch: chan<i64> = chan<i64>(8);
     var sum: i64 = 0;
 
@@ -1259,7 +1259,7 @@ func TestE2E_MCPStdioServer(t *testing.T) {
 		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
 		"params": map[string]any{
 			"name":      "kuda_check",
-			"arguments": map[string]any{"source": "pkg ok\npub func add(a: i32, b: i32) -> i32 { return a + b; }\n"},
+			"arguments": map[string]any{"source": "pkg ok\nfunc Add(a: i32, b: i32) -> i32 { return a + b; }\n"},
 		},
 	})
 	checkResp := recv()
@@ -1301,7 +1301,7 @@ func TestE2E_MCPStdioServer(t *testing.T) {
 func TestE2E_LSP317StdioInitializeHoverFormat(t *testing.T) {
 	tmp := t.TempDir()
 	kdPath := filepath.Join(tmp, "sample.kd")
-	src := "pkg demo\n\n/// Adds two integers.\npub func add(a: i32, b: i32) -> i32 {\nreturn a+b;\n}\n"
+	src := "pkg demo\n\n/// Adds two integers.\nfunc Add(a: i32, b: i32) -> i32 {\nreturn a+b;\n}\n"
 	if err := os.WriteFile(kdPath, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1405,11 +1405,11 @@ func TestE2E_LSP317StdioInitializeHoverFormat(t *testing.T) {
 		"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
 		"params": map[string]any{
 			"textDocument": map[string]any{"uri": uri},
-			"position":     map[string]any{"line": 3, "character": 8},
+			"position":     map[string]any{"line": 3, "character": 6},
 		},
 	})
 	hoverResp := recvID(2)
-	if hoverResp["result"] == nil || !strings.Contains(fmt.Sprint(hoverResp["result"]), "add") {
+	if hoverResp["result"] == nil || !strings.Contains(fmt.Sprint(hoverResp["result"]), "Add") {
 		t.Fatalf("unexpected LSP hover response: %+v", hoverResp)
 	}
 
@@ -1486,7 +1486,7 @@ func TestE2E_Phase7PrimitivesShowcaseAndKDM(t *testing.T) {
 
 @requires(lo <= hi)
 @ensures("result >= lo && result <= hi")
-pub func clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+func ClampI64(x: i64, lo: i64, hi: i64) -> i64 {
     if x < lo {
         return lo;
     }
@@ -1496,7 +1496,7 @@ pub func clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
     return x;
 }
 
-pub func scoped_read() -> i32 uses /etc/cfg:ctl {
+func ScopedRead() -> i32 uses /etc/cfg:ctl {
     rfork(1) {
         mount("memfs:/v1", "/etc/cfg", 0);
         let f: Fid = p9.open("/etc/cfg/app", 0);
@@ -1516,7 +1516,7 @@ pub func scoped_read() -> i32 uses /etc/cfg:ctl {
 	escPath := filepath.Join(tmp, "rfork_esc.kd")
 	const escSrc = `pkg rfork_esc
 
-pub func bad_mount() -> i32 uses /etc/cfg:ro {
+func BadMount() -> i32 uses /etc/cfg:ro {
     rfork(1) {
         mount("memfs:/v1", "/etc/cfg", 0);
     }

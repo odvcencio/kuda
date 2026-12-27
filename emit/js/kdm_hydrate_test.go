@@ -46,7 +46,7 @@ func TestKDMHydratorBudgetsAuditAndLiveCheckoutWasmInNode(t *testing.T) {
 	// 2. Compile REAL Checkout .kdm @island to freestanding WASM32 binary.
 	const checkoutKDM = `package shop;
 
-@island pub component Checkout() uses /dom/checkout:rw {
+@island component Checkout() uses /dom/checkout:rw {
   signal step: i64 = 0;
   signal items: i64 = 1;
   signal locked: bool = false;

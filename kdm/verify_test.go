@@ -15,7 +15,7 @@ import (
 
 const verifiedCheckoutKDM = `package shop
 
-@island pub component Checkout() uses /dom/checkout:rw {
+@island component Checkout() uses /dom/checkout:rw {
   signal step: i64 = 0
   signal items: i64 = 1
   signal locked: bool = false
@@ -300,7 +300,7 @@ func TestVerifyCatchesEmptyCartCheckoutSafetyBug(t *testing.T) {
 func TestVerifyCatchesStuckSpinnerLivenessBug(t *testing.T) {
 	// Remove on_ok and on_err exits out of Paying(1) -> stuck spinner violates @eventually!
 	src := `package shop
-@island pub component StuckSpinner() uses /dom/spinner:rw {
+@island component StuckSpinner() uses /dom/spinner:rw {
   signal step: i64 = 0
   signal tick: i64 = 0
   signal locked: bool = false
@@ -350,7 +350,7 @@ func TestVerifyCatchesStuckSpinnerLivenessBug(t *testing.T) {
 func TestVerifyCatchesDeadEndStuckSpinner(t *testing.T) {
 	// Zero exiting edges out of Paying(1) (deadlock/stutter stuck spinner).
 	src := `package shop
-@island pub component DeadEndSpinner() uses /dom/spinner:rw {
+@island component DeadEndSpinner() uses /dom/spinner:rw {
   signal step: i64 = 0
   @invariant(step >= 0 && step <= 1)
   @eventually(step == 0)
@@ -439,14 +439,14 @@ func TestVerifyCatchesEnsuresOldPostconditionBug(t *testing.T) {
 func TestWave21GuardVarFallibleAndNoSemicolons(t *testing.T) {
 	src := `package app.ui
 
-pub @action func save(name: str) ! uses /fs/notes:rw {
+@action func Save(name: str) ! uses /fs/notes:rw {
   guard name != "" else {
     return
   }
   fs.write_file("/fs/notes/latest", name)
 }
 
-@island pub component Guarded() uses /dom/guarded:rw {
+@island component Guarded() uses /dom/guarded:rw {
   signal step: i64 = 0
   @invariant(step >= 0 && step <= 1)
 
@@ -488,7 +488,7 @@ pub @action func save(name: str) ! uses /fs/notes:rw {
 	out := string(f1)
 	for _, want := range []string{
 		"package app.ui",
-		"pub @action func save(name: str) ! uses /fs/notes:rw {",
+		"@action func Save(name: str) ! uses /fs/notes:rw {",
 		"var next: i64\n",
 		"let delta: i64 = 1\n",
 		"guard step == 0 else {",

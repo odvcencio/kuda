@@ -40,7 +40,7 @@ func live_private(x: u32) -> u32 {
 }
 
 @requires(n > 0)
-pub func guarded_compute(n: i64) -> i64 uses /clock:ro {
+func GuardedCompute(n: i64) -> i64 uses /clock:ro {
     let k: i64 = (2 + 3) * 4
     var acc: i64 = live_private(n as u32) as i64
     if true {
@@ -60,7 +60,7 @@ pub func guarded_compute(n: i64) -> i64 uses /clock:ro {
 	m1 := compileSample(t, src, 8)
 	m2 := compileSample(t, src, 8)
 
-	origFn := m1.FuncByName("guarded_compute")
+	origFn := m1.FuncByName("GuardedCompute")
 	origUses := append([]ir.UsesRow(nil), origFn.Uses...)
 	origAttrs := append([]string(nil), origFn.Attrs...)
 
@@ -80,7 +80,7 @@ pub func guarded_compute(n: i64) -> i64 uses /clock:ro {
 		t.Fatal("live_private must be retained")
 	}
 
-	optFn := m1.FuncByName("guarded_compute")
+	optFn := m1.FuncByName("GuardedCompute")
 	if len(optFn.Uses) != len(origUses) || optFn.Uses[0] != origUses[0] {
 		t.Fatalf("Uses capability row mutated: got=%v want=%v", optFn.Uses, origUses)
 	}
@@ -125,7 +125,7 @@ func live_scale(x: u32) -> u32 {
 }
 
 @target(c23, wasm32)
-pub func compute(n: i32) -> i32 {
+func Compute(n: i32) -> i32 {
     let base: i32 = 10 + (2 * 3)
     var acc: i32 = live_scale(n as u32) as i32
     if true {
@@ -147,10 +147,10 @@ pub func compute(n: i32) -> i32 {
 }
 
 @target(c23)
-pub func main() -> i32 {
-    let a: i32 = compute(7)
-    let b: i32 = compute(0)
-    let c: i32 = compute(42)
+func main() -> i32 {
+    let a: i32 = Compute(7)
+    let b: i32 = Compute(0)
+    let c: i32 = Compute(42)
     if a == 72 && b == 16 && c == 352 {
         return 0
     }
@@ -190,7 +190,7 @@ const fs = require("fs");
 const a = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2]))).exports;
 const b = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[3]))).exports;
 for (const n of [-5, 0, 1, 7, 42, 1000]) {
-  if (a.compute(n) !== b.compute(n)) throw new Error("mismatch at " + n + ": " + a.compute(n) + " != " + b.compute(n));
+  if (a.Compute(n) !== b.Compute(n)) throw new Error("mismatch at " + n + ": " + a.Compute(n) + " != " + b.Compute(n));
 }
 console.log("WASM_DIFF_OK");
 `

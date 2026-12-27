@@ -134,7 +134,7 @@ func getPrompt(name string, args map[string]string) (string, []PromptMessage, er
 						Type: "text",
 						Text: fmt.Sprintf(
 							"Build a Kuda Markup (.kdm) page for: %s (interactive=%s)\n"+
-								"1. Keep static shells zero-JS using `pub component`, `<Slot />`, and `<Link href=\"...\" prefetch=\"hover\" transition>`.\n"+
+								"1. Keep static shells zero-JS using `component`, `<Slot />`, and `<Link href=\"...\" prefetch=\"hover\" transition>`.\n"+
 								"2. Co-locate hash-scoped CSS inside `<style>` (no raw `@import`, `javascript:`, or `expression(`; pass KD6005).\n"+
 								"3. Use typed `@click={handler}` / `@input={handler}` / `@submit={handler}` bindings — NEVER raw `onclick=\"...\"` (KD6001) or `<script>` tags (KD6002).\n"+
 								"4. For interactive state (when interactive=\"true\"), declare `@island component Name(...) uses /dom/<id>:rw { signal ..., derived ..., func ... }` with explicit `key={...}` on `@for` loops (KD6004).\n"+

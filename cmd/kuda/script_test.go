@@ -28,7 +28,7 @@ func TestScriptShebangArgsStdinAndCache(t *testing.T) {
 	scriptPath := filepath.Join(tmp, "hello.kd")
 	scriptSrc := `#!/usr/bin/env -S kuda run
 
-pub func main() -> i32 uses /io/stdout:wo {
+func main() -> i32 uses /io/stdout:wo {
     let arg: str = if os.argc() > 1 { os.argv(1) } else { "none" };
     arena scratch(4KiB) {
         let data: []u8 = io.read_stdin(scratch);
@@ -111,7 +111,7 @@ pub func main() -> i32 uses /io/stdout:wo {
 	cmdStdin := exec.Command(bin, "run", "--no-cache", "-")
 	cmdStdin.Dir = repoRoot
 	cmdStdin.Env = env
-	cmdStdin.Stdin = strings.NewReader("pub func main() -> i32 uses /io/stdout:wo { println(\"FROM_STDIN\"); return 0; }\n")
+	cmdStdin.Stdin = strings.NewReader("func main() -> i32 uses /io/stdout:wo { println(\"FROM_STDIN\"); return 0; }\n")
 	var outS, errS bytes.Buffer
 	cmdStdin.Stdout = &outS
 	cmdStdin.Stderr = &errS
@@ -243,7 +243,7 @@ func TestRuntimeFibersCLIAndCacheSeparation(t *testing.T) {
 	prog := filepath.Join(tmp, "fib_cli.kd")
 	src := `pkg fibcli
 
-pub func main() -> i32 {
+func main() -> i32 {
     let ch: chan<i64> = chan<i64>(4);
     par {
         ch <- 20;

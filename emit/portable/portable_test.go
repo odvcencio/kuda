@@ -21,11 +21,11 @@ import (
 const sampleProgram = `
 pkg portable_demo
 
-pub func add_scaled(a: i64, b: i64) -> i64 {
+func AddScaled(a: i64, b: i64) -> i64 {
     return a * 3 + b;
 }
 
-pub func main() -> i32 uses /env:ro {
+func main() -> i32 uses /env:ro {
     let argc: usize = os.argc();
     var greeting: str = "kuda-portable";
     if argc > 1 {
@@ -33,8 +33,8 @@ pub func main() -> i32 uses /env:ro {
     }
     let ch: chan<i64> = chan<i64>(2);
     par {
-        { ch <- add_scaled(10, 5); }
-        { ch <- add_scaled(2, 1); }
+        { ch <- AddScaled(10, 5); }
+        { ch <- AddScaled(2, 1); }
     }
     let r1: i64 = <-ch;
     let r2: i64 = <-ch;
@@ -49,14 +49,14 @@ const richFeaturesProgram = `
 pkg portable_rich
 
 @wire(size=12, align=1)
-pub struct FrameHdr {
-    pub magic: u32be,
-    pub version: u16le,
-    pub flags: u16le,
-    pub length: u32le,
+struct FrameHdr {
+    magic: u32be,
+    version: u16le,
+    flags: u16le,
+    length: u32le,
 }
 
-pub enum Mode : u8 {
+enum Mode : u8 {
     Idle = 0,
     Active = 1,
 }
@@ -69,7 +69,7 @@ func sum_slice(xs: []i64) -> i64 {
     return acc;
 }
 
-pub func check_all(path: str) -> !i32 uses /fs:rw, /clock:ro, /rand:ro, /env:ro {
+func CheckAll(path: str) -> !i32 uses /fs:rw, /clock:ro, /rand:ro, /env:ro {
     let hdr: FrameHdr = FrameHdr.{ magic: 0x4b554441, version: 1, flags: 3, length: 42 };
     let mode: Mode = Mode.Active;
     let arr: [4]i64 = [2, 4, 6, 8];
@@ -117,9 +117,9 @@ pub func check_all(path: str) -> !i32 uses /fs:rw, /clock:ro, /rand:ro, /env:ro 
     return 0;
 }
 
-pub func main() -> i32 uses /fs:rw, /clock:ro, /rand:ro, /env:ro {
+func main() -> i32 uses /fs:rw, /clock:ro, /rand:ro, /env:ro {
     let target: str = os.argv(1);
-    let res: !i32 = check_all(target);
+    let res: !i32 = CheckAll(target);
     if res.err != 0 {
         eprintln("err={}", res.err);
         return res.err;
@@ -452,7 +452,7 @@ func try_capped_write(path: str) -> !usize uses /fs:wo {
     return fs.write_file(path, str.as_bytes("0123456789abcdef0123"));
 }
 
-pub func main() -> i32 uses /fs:rw, /clock:ro, /env:ro {
+func main() -> i32 uses /fs:rw, /clock:ro, /env:ro {
     var counter: i64 = 0;
     let tok: u64 = cancel.token();
     par {

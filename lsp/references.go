@@ -277,8 +277,11 @@ func isLocalDeclNameNode(n *gts.Node, w *walk.Walker) bool {
 		return false
 	}
 	switch w.Type(p) {
-	case "param", "let_stmt", "var_stmt", "arena_stmt":
+	case "param", "arena_stmt":
 		return w.Field(p, "name") == n
+	case "var_spec":
+		pp := p.Parent()
+		return pp != nil && (w.Type(pp) == "let_stmt" || w.Type(pp) == "var_stmt") && w.Field(p, "name") == n
 	case "for_stmt":
 		return w.Field(p, "item") == n
 	case "alt_arm":
@@ -293,8 +296,14 @@ func isTopLevelDeclNameNode(n *gts.Node, w *walk.Walker) bool {
 		return false
 	}
 	switch w.Type(p) {
-	case "fn_decl", "extern_decl", "struct_decl", "enum_decl", "cap_decl", "const_decl", "global_decl", "type_alias_decl":
+	case "fn_decl", "extern_decl", "struct_decl", "enum_decl", "cap_decl", "type_alias_decl":
 		return w.Field(p, "name") == n
+	case "const_spec":
+		pp := p.Parent()
+		return pp != nil && w.Type(pp) == "const_decl" && w.Field(p, "name") == n
+	case "var_spec":
+		pp := p.Parent()
+		return pp != nil && w.Type(pp) == "global_decl" && w.Field(p, "name") == n
 	}
 	return false
 }

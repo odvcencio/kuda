@@ -13,6 +13,14 @@ const (
 	asiBraceNonStmt
 )
 
+type asiParenKind uint8
+
+const (
+	asiParenExpr asiParenKind = iota
+	asiParenDeclGroup
+	asiParenImportGroup
+)
+
 type asiBraceFrame struct {
 	kind           asiBraceKind
 	semiAfterClose bool
@@ -42,13 +50,14 @@ func InsertSemicolons(src []byte) []byte {
 	}
 
 	type tok struct {
-		text   string
-		start  int
-		end    int
-		line   int
-		isID   bool
-		isLit  bool
-		isPunc bool
+		text    string
+		start   int
+		end     int
+		line    int
+		endLine int
+		isID    bool
+		isLit   bool
+		isPunc  bool
 	}
 
 	// Tokenize preserving exact byte offsets and line numbers (comments skipped).
@@ -113,7 +122,39 @@ func InsertSemicolons(src []byte) []byte {
 					break
 				}
 			}
-			toks = append(toks, tok{text: string(src[start:i]), start: start, end: i, line: startLine, isLit: true})
+			toks = append(toks, tok{text: string(src[start:i]), start: start, end: i, line: startLine, endLine: line, isLit: true})
+			continue
+		}
+		// Multi-line string literal `"""\n...\n"""`
+		if b == '"' && i+2 < n && src[i+1] == '"' && src[i+2] == '"' &&
+			i+3 < n && (src[i+3] == '\n' || (src[i+3] == '\r' && i+4 < n && src[i+4] == '\n')) {
+			start := i
+			startLine := line
+			i += 3
+			if src[i] == '\r' {
+				i++
+			}
+			i++
+			line++
+			for i < n {
+				c := src[i]
+				if c == '\\' && i+1 < n {
+					if src[i+1] == '\n' {
+						line++
+					}
+					i += 2
+					continue
+				}
+				if c == '"' && i+2 < n && src[i+1] == '"' && src[i+2] == '"' {
+					i += 3
+					break
+				}
+				if c == '\n' {
+					line++
+				}
+				i++
+			}
+			toks = append(toks, tok{text: string(src[start:i]), start: start, end: i, line: startLine, endLine: line, isLit: true})
 			continue
 		}
 		// String literal `"..."`
@@ -138,7 +179,7 @@ func InsertSemicolons(src []byte) []byte {
 					break
 				}
 			}
-			toks = append(toks, tok{text: string(src[start:i]), start: start, end: i, line: startLine, isLit: true})
+			toks = append(toks, tok{text: string(src[start:i]), start: start, end: i, line: startLine, endLine: line, isLit: true})
 			continue
 		}
 		// Char literal `'...'`
@@ -160,7 +201,7 @@ func InsertSemicolons(src []byte) []byte {
 					break
 				}
 			}
-			toks = append(toks, tok{text: string(src[start:i]), start: start, end: i, line: startLine, isLit: true})
+			toks = append(toks, tok{text: string(src[start:i]), start: start, end: i, line: startLine, endLine: line, isLit: true})
 			continue
 		}
 		// Dollar money literal `$2.50`
@@ -170,7 +211,7 @@ func InsertSemicolons(src []byte) []byte {
 			for i < n && (isASIDigit(src[i]) || src[i] == '.' || src[i] == '_') {
 				i++
 			}
-			toks = append(toks, tok{text: string(src[start:i]), start: start, end: i, line: line, isLit: true})
+			toks = append(toks, tok{text: string(src[start:i]), start: start, end: i, line: line, endLine: line, isLit: true})
 			continue
 		}
 		// Number / unit literal
@@ -189,7 +230,7 @@ func InsertSemicolons(src []byte) []byte {
 				}
 				break
 			}
-			toks = append(toks, tok{text: string(src[start:i]), start: start, end: i, line: line, isLit: true})
+			toks = append(toks, tok{text: string(src[start:i]), start: start, end: i, line: line, endLine: line, isLit: true})
 			continue
 		}
 		// Identifier / keyword
@@ -199,14 +240,14 @@ func InsertSemicolons(src []byte) []byte {
 			for i < n && isASIIdentPart(src[i]) {
 				i++
 			}
-			toks = append(toks, tok{text: string(src[start:i]), start: start, end: i, line: line, isID: true})
+			toks = append(toks, tok{text: string(src[start:i]), start: start, end: i, line: line, endLine: line, isID: true})
 			continue
 		}
 		// Multi-char operators & punctuation (longest first)
 		if i+3 <= n {
 			s3 := string(src[i : i+3])
 			if s3 == "<<=" || s3 == ">>=" || s3 == "..=" {
-				toks = append(toks, tok{text: s3, start: i, end: i + 3, line: line, isPunc: true})
+				toks = append(toks, tok{text: s3, start: i, end: i + 3, line: line, endLine: line, isPunc: true})
 				i += 3
 				continue
 			}
@@ -216,7 +257,7 @@ func InsertSemicolons(src []byte) []byte {
 			switch s2 {
 			case ".{", "??", "||", "&&", "==", "!=", "<=", ">=", "<<", ">>",
 				"+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "->", "=>", "<-", ":=", "..":
-				toks = append(toks, tok{text: s2, start: i, end: i + 2, line: line, isPunc: true})
+				toks = append(toks, tok{text: s2, start: i, end: i + 2, line: line, endLine: line, isPunc: true})
 				i += 2
 				continue
 			}
@@ -232,10 +273,10 @@ func InsertSemicolons(src []byte) []byte {
 				}
 				i += s2
 			}
-			toks = append(toks, tok{text: string(src[start:i]), start: start, end: i, line: line, isID: true})
+			toks = append(toks, tok{text: string(src[start:i]), start: start, end: i, line: line, endLine: line, isID: true})
 			continue
 		}
-		toks = append(toks, tok{text: string(src[i : i+size]), start: i, end: i + size, line: line, isPunc: true})
+		toks = append(toks, tok{text: string(src[i : i+size]), start: i, end: i + size, line: line, endLine: line, isPunc: true})
 		i += size
 	}
 
@@ -245,7 +286,7 @@ func InsertSemicolons(src []byte) []byte {
 
 	var inserts []int
 	braces := make([]asiBraceFrame, 0, 8)
-	parenDepth := 0
+	parenStack := make([]asiParenKind, 0, 8)
 	bracketDepth := 0
 	angleDepth := 0
 
@@ -280,14 +321,23 @@ func InsertSemicolons(src []byte) []byte {
 		return len(braces) > 0 && braces[len(braces)-1].allowTail
 	}
 
+	inDeclGroup := func() bool {
+		return len(parenStack) == 1 && parenStack[0] == asiParenDeclGroup
+	}
+	inImportGroup := func() bool {
+		return len(parenStack) == 1 && parenStack[0] == asiParenImportGroup
+	}
+	inTopOrDeclGroup := func() bool {
+		return len(parenStack) == 0 || inDeclGroup() || inImportGroup()
+	}
+
 	prevEndLine := func(idx int) int {
-		t := toks[idx]
-		return t.line + bytes.Count(src[t.start:t.end], []byte{'\n'})
+		return toks[idx].endLine
 	}
 
 	for idx, t := range toks {
-		// Track statement start keyword when at depth 0 of () and [].
-		if parenDepth == 0 && bracketDepth == 0 && inStmtContext() {
+		// Track statement start keyword when at depth 0 of () (or top-level of a decl group) and [].
+		if inTopOrDeclGroup() && bracketDepth == 0 && inStmtContext() {
 			st := curStmt()
 			if t.text == "@" && st.firstTok == "" && !st.inAttr {
 				st.inAttr = true
@@ -298,11 +348,11 @@ func InsertSemicolons(src []byte) []byte {
 				} else if t.text != "(" {
 					st.inAttr = false
 					st.attrSawName = false
-					if st.firstTok == "" && t.text != "pub" && t.text != "linear" && t.text != ";" {
+					if st.firstTok == "" && t.text != "linear" && t.text != ";" {
 						st.firstTok = t.text
 					}
 				}
-			} else if st.firstTok == "" && t.text != "pub" && t.text != "linear" && t.text != ";" {
+			} else if st.firstTok == "" && t.text != "linear" && t.text != ";" {
 				st.firstTok = t.text
 			}
 			if !st.inAttr {
@@ -347,10 +397,44 @@ func InsertSemicolons(src []byte) []byte {
 				closedGenericAngle = true
 			}
 		case "(":
-			parenDepth++
+			pk := asiParenExpr
+			if len(parenStack) == 0 && bracketDepth == 0 && inStmtContext() && idx > 0 {
+				switch toks[idx-1].text {
+				case "import":
+					pk = asiParenImportGroup
+				case "const", "var", "let":
+					pk = asiParenDeclGroup
+				}
+			}
+			parenStack = append(parenStack, pk)
+			if pk == asiParenDeclGroup || pk == asiParenImportGroup {
+				stmtStack = append(stmtStack, stmtTracker{})
+				continue
+			}
 		case ")":
-			if parenDepth > 0 {
-				parenDepth--
+			var popped asiParenKind
+			hasPopped := false
+			if len(parenStack) > 0 {
+				popped = parenStack[len(parenStack)-1]
+				hasPopped = true
+			}
+			if hasPopped && popped == asiParenDeclGroup && idx > 0 && bracketDepth == 0 && inStmtContext() && prevEndLine(idx-1) == t.line {
+				prev := toks[idx-1]
+				var prevPrev string
+				if idx > 1 {
+					prevPrev = toks[idx-2].text
+				}
+				if prev.text != "(" && prev.text != ";" && asiCanEndStmt(prev, prevPrev) {
+					inserts = append(inserts, prev.end)
+				}
+			}
+			if hasPopped {
+				parenStack = parenStack[:len(parenStack)-1]
+				if (popped == asiParenDeclGroup || popped == asiParenImportGroup) && len(stmtStack) > 1 {
+					stmtStack = stmtStack[:len(stmtStack)-1]
+					resetStmt()
+					continue
+				}
 			}
 		case "[":
 			bracketDepth++
@@ -360,14 +444,14 @@ func InsertSemicolons(src []byte) []byte {
 			}
 		case ".{":
 			st := curStmt()
-			semiAfter := inStmtContext() && parenDepth == 0 && bracketDepth == 0 && !isImportOrPkgStart(st.firstTok)
-			if st.firstTok == "import" {
+			semiAfter := inStmtContext() && inTopOrDeclGroup() && bracketDepth == 0 && !isImportOrPkgStart(st.firstTok) && !inImportGroup()
+			if st.firstTok == "import" || inImportGroup() {
 				semiAfter = false
 			}
 			braces = append(braces, asiBraceFrame{kind: asiBraceNonStmt, semiAfterClose: semiAfter})
 			stmtStack = append(stmtStack, stmtTracker{})
 		case "{":
-			if parenDepth == 0 && bracketDepth == 0 {
+			if inTopOrDeclGroup() && bracketDepth == 0 {
 				angleDepth = 0
 			}
 			st := curStmt()
@@ -402,7 +486,7 @@ func InsertSemicolons(src []byte) []byte {
 			braces = append(braces, frame)
 			stmtStack = append(stmtStack, stmtTracker{})
 		case "}":
-			if idx > 0 && parenDepth == 0 && bracketDepth == 0 && inStmtContext() && prevEndLine(idx-1) == t.line {
+			if idx > 0 && inTopOrDeclGroup() && bracketDepth == 0 && inStmtContext() && prevEndLine(idx-1) == t.line {
 				prev := toks[idx-1]
 				var prevPrev string
 				if idx > 1 {
@@ -413,7 +497,7 @@ func InsertSemicolons(src []byte) []byte {
 					inserts = append(inserts, prev.end)
 				}
 			}
-			if parenDepth == 0 && bracketDepth == 0 {
+			if inTopOrDeclGroup() && bracketDepth == 0 {
 				angleDepth = 0
 			}
 			var closed asiBraceFrame
@@ -423,20 +507,21 @@ func InsertSemicolons(src []byte) []byte {
 				stmtStack = stmtStack[:len(stmtStack)-1]
 			}
 			// Check whether to insert `;` right after this `}` at newline.
-			if idx+1 < len(toks) && toks[idx+1].line > prevEndLine(idx) && parenDepth == 0 && bracketDepth == 0 && inStmtContext() {
+			if idx+1 < len(toks) && toks[idx+1].line > prevEndLine(idx) && inTopOrDeclGroup() && bracketDepth == 0 && inStmtContext() {
 				next := toks[idx+1]
-				if closed.semiAfterClose && !asiIsContinuation(next.text) {
+				isCont := asiIsContinuation(next.text) && !(inDeclGroup() && next.text == ")")
+				if closed.semiAfterClose && !isCont {
 					inserts = append(inserts, t.end)
 					resetStmt()
 					continue
 				}
 			}
-			if !closed.semiAfterClose && parenDepth == 0 && bracketDepth == 0 && inStmtContext() {
+			if !closed.semiAfterClose && inTopOrDeclGroup() && bracketDepth == 0 && inStmtContext() {
 				resetStmt()
 			}
 			continue
 		case ";":
-			if parenDepth == 0 && bracketDepth == 0 {
+			if inTopOrDeclGroup() && bracketDepth == 0 {
 				angleDepth = 0
 				resetStmt()
 			}
@@ -451,7 +536,7 @@ func InsertSemicolons(src []byte) []byte {
 		if next.line <= prevEndLine(idx) {
 			continue
 		}
-		if parenDepth != 0 || bracketDepth != 0 || !inStmtContext() {
+		if !inTopOrDeclGroup() || bracketDepth != 0 || !inStmtContext() {
 			continue
 		}
 
@@ -464,8 +549,8 @@ func InsertSemicolons(src []byte) []byte {
 			}
 			continue
 		}
-		// Top-level `pkg` / `import` have optional `;` and never need ASI insertion.
-		if len(braces) == 0 && isImportOrPkgStart(st.firstTok) {
+		// Top-level `pkg` / `import` (and `import (...)` groups) have optional `;` and never need ASI insertion.
+		if (len(braces) == 0 && isImportOrPkgStart(st.firstTok)) || inImportGroup() {
 			resetStmt()
 			continue
 		}
@@ -480,7 +565,7 @@ func InsertSemicolons(src []byte) []byte {
 		}
 
 		// Do not insert `;` if the next line continues the current expression/statement.
-		if asiIsContinuation(next.text) {
+		if asiIsContinuation(next.text) && !(inDeclGroup() && next.text == ")") {
 			continue
 		}
 
@@ -541,13 +626,14 @@ func asiIsStmtStartKw(kw string) bool {
 }
 
 func asiCanEndStmt(t struct {
-	text   string
-	start  int
-	end    int
-	line   int
-	isID   bool
-	isLit  bool
-	isPunc bool
+	text    string
+	start   int
+	end     int
+	line    int
+	endLine int
+	isID    bool
+	isLit   bool
+	isPunc  bool
 }, prevText string) bool {
 	if t.isLit {
 		return true
@@ -565,7 +651,7 @@ func asiCanEndStmt(t struct {
 	switch t.text {
 	// Keywords that do NOT end statements (unless also a literal/value/return/break/continue).
 	case "let", "var", "const", "func", "extern", "type", "struct", "enum", "cap", "trait", "impl",
-		"pkg", "module", "import", "as", "pub", "linear", "if", "else", "match", "while", "for",
+		"pkg", "module", "import", "as", "linear", "if", "else", "match", "while", "for",
 		"par", "in", "guard", "arena", "rfork", "defer", "alt", "fail", "uses", "mut", "chan",
 		"verify", "test":
 		return false

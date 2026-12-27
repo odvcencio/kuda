@@ -867,19 +867,20 @@ pkg gosx.island_e2e
 
 @wire(size = 24, align = 4)
 @derive(Eq, Wire)
-pub struct GsxmHeader {
-    pub magic: u32le = 0x4d585347,
-    pub version: u16le = 1,
-    pub opcode: u16le,
-    pub request_id: u32le,
-    pub payload_size: u32le,
-    pub status: i32le,
-    pub flags: u32le,
+struct GsxmHeader {
+    magic: u32le = 0x4d585347,
+    version: u16le = 1,
+    opcode: u16le,
+    request_id: u32le,
+    payload_size: u32le,
+    status: i32le,
+    flags: u32le,
 }
 
 @assert_fact(allocates == false)
 @target(wasm32)
-pub func emit_island_frame(req_id: u32, scale: f32) -> !u32 uses /dom/island:rw {
+@export("emit_island_frame")
+func emit_island_frame(req_id: u32, scale: f32) -> !u32 uses /dom/island:rw {
     let fd: Fid = plan9.open("/dom/island/c0/patches", OpenMode.Write)?;
 
     arena frame(4KiB) {
@@ -902,7 +903,8 @@ pub func emit_island_frame(req_id: u32, scale: f32) -> !u32 uses /dom/island:rw 
 }
 
 @target(js)
-pub func host_only_helper(x: any) -> any {
+@export("host_only_helper")
+func host_only_helper(x: any) -> any {
     return x;
 }
 `
@@ -996,7 +998,7 @@ const assert = require("node:assert/strict");
 const b = fs.readFileSync(process.argv[1]);
 assert.equal(WebAssembly.validate(b), true);
 const inst = new WebAssembly.Instance(new WebAssembly.Module(b), {});
-const d = inst.exports.compose_normal_det(1, 0, 0, 0, 1, 0, 0, 0, 1);
+const d = inst.exports.ComposeNormalDet(1, 0, 0, 0, 1, 0, 0, 0, 1);
 assert.equal(d, 1);
 `, sceneWasm)
 		if vOut, err := valCmd.CombinedOutput(); err != nil {

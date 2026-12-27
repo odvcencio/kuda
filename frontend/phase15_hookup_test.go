@@ -18,11 +18,11 @@ func TestPhase15EndToEndHookupZeroAllocC23(t *testing.T) {
 	const src = `
 pkg phase15_hookup
 
-pub trait Scorable {
+trait Scorable {
     func score(self: &Self) -> i64;
 }
 
-pub trait Tag {
+trait Tag {
     func tag_id(self: &Self) -> i64;
 }
 
@@ -32,8 +32,8 @@ impl<T> Tag for T {
     }
 }
 
-pub struct Metric {
-    pub v: i64,
+struct Metric {
+    v: i64,
 }
 
 impl Scorable for Metric {
@@ -49,8 +49,8 @@ impl Tag for Metric {
     }
 }
 
-pub linear struct Guard {
-    pub id: i64,
+linear struct Guard {
+    id: i64,
 }
 
 func (self: &mut Guard) drop() {
@@ -60,28 +60,28 @@ func (self: &mut Guard) drop() {
 
 @wire(size = 4, align = 1)
 @bitorder(lsb)
-pub struct PktHdr {
+struct PktHdr {
     @bits(4)
-    pub ver: u8,
+    ver: u8,
     @bits(4)
-    pub kind: u8,
+    kind: u8,
     @bits(8)
-    pub flags: u8,
+    flags: u8,
     @bits(16)
-    pub payload_len: u16,
+    payload_len: u16,
 }
 
 @unit(m)
-pub const DIST: f64 = 100.0;
+const DIST: f64 = 100.0;
 
 @unit(s)
-pub const TIME: f64 = 10.0;
+const TIME: f64 = 10.0;
 
 @unit(m/s)
-pub const VEL: f64 = DIST / TIME;
+const VEL: f64 = DIST / TIME;
 
-pub enum ErrA { Fail }
-pub enum ErrB { Bad }
+enum ErrA { Fail }
+enum ErrB { Bad }
 
 func leaf_err() -> i64 ! ErrA {
     return 5;
@@ -92,24 +92,24 @@ func widened_err() -> i64 ! (ErrA | ErrB) {
     return x;
 }
 
-pub func eval_score<T: Scorable>(x: &T) -> i64 {
+func eval_score<T: Scorable>(x: &T) -> i64 {
     return x.score();
 }
 
-pub func eval_tag<T: Tag>(x: &T) -> i64 {
+func eval_tag<T: Tag>(x: &T) -> i64 {
     return x.tag_id();
 }
 
-pub func mat_elems<const R: usize, const C: usize>() -> usize {
+func mat_elems<const R: usize, const C: usize>() -> usize {
     return R * C;
 }
 
 @step(hz = 60, rollback = 8)
-pub func tick(state: i64) -> i64 {
+func tick(state: i64) -> i64 {
     return state + 1;
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     let m = Metric.{ v: 40i64 };
     let s = eval_score(&m);
     let tg = eval_tag(&m);
@@ -219,29 +219,29 @@ func TestScalarDerefStoreMutAndImmutableReject(t *testing.T) {
 	const src = `
 pkg deref_store_demo
 
-pub func bump_i64(p: &mut i64) {
+func BumpI64(p: &mut i64) {
     *p = *p + 10i64;
 }
 
-pub func add_u32(p: &mut u32, delta: u32) {
+func AddU32(p: &mut u32, delta: u32) {
     *p += delta;
 }
 
-pub func set_usize(p: &mut usize, v: usize) {
+func SetUsize(p: &mut usize, v: usize) {
     *p = v;
 }
 
-pub func run_all() -> i64 {
+func run_all() -> i64 {
     var a: i64 = 5i64;
     var b: u32 = 7u32;
     var c: usize = 0usize;
-    bump_i64(&mut a);
-    add_u32(&mut b, 3u32);
-    set_usize(&mut c, 17usize);
+    BumpI64(&mut a);
+    AddU32(&mut b, 3u32);
+    SetUsize(&mut c, 17usize);
     return a + (b as i64) + (c as i64);
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     let total: i64 = run_all();
     if total == 42 {
         println("DEREF_STORE_OK total={}", total);
@@ -255,7 +255,7 @@ pub func main() -> i32 {
 	if err != nil || len(diags) > 0 {
 		t.Fatalf("Compile failed: err=%v\n%s", err, RenderDiagnostics([]byte(src), diags))
 	}
-	for _, fnName := range []string{"bump_i64", "add_u32", "set_usize"} {
+	for _, fnName := range []string{"BumpI64", "AddU32", "SetUsize"} {
 		fn := mod.FuncByName(fnName)
 		if fn == nil || len(fn.Body) == 0 {
 			t.Fatalf("missing lowered body for %s", fnName)
@@ -294,7 +294,7 @@ pub func main() -> i32 {
 	// 3. Live WASM32 execution via Node (0 imports) proving lowered *ir.MemStore works on
 	// linear-memory &mut T parameters (note: taking &mut of a scalar local in wasm32 requires
 	// stack-slot spilling in emit/wasm32/codegen.go:1355, outside frontend/).
-	wmod, wdiags, werr := CompileForTarget("deref_store.kd", []byte(src), ir.TargetWasm32, "bump_i64", "add_u32", "set_usize")
+	wmod, wdiags, werr := CompileForTarget("deref_store.kd", []byte(src), ir.TargetWasm32, "BumpI64", "AddU32", "SetUsize")
 	if werr != nil || len(wdiags) > 0 {
 		t.Fatalf("CompileForTarget(wasm32) failed: err=%v\n%s", werr, RenderDiagnostics([]byte(src), wdiags))
 	}
@@ -315,9 +315,9 @@ const dv = new DataView(exp.memory.buffer);
 dv.setBigInt64(1024, 5n, true);
 dv.setUint32(1032, 7, true);
 dv.setUint32(1036, 0, true);
-exp.bump_i64(1024);
-exp.add_u32(1032, 3);
-exp.set_usize(1036, 17);
+exp.BumpI64(1024);
+exp.AddU32(1032, 3);
+exp.SetUsize(1036, 17);
 const a = Number(dv.getBigInt64(1024, true));
 const b = dv.getUint32(1032, true);
 const c = dv.getUint32(1036, true);
@@ -340,8 +340,8 @@ console.log("DEREF_WASM_OK=" + (a + b + c));`
 		name string
 		src  string
 	}{
-		{"imm_ref", "pkg bad_ref\npub func f(ro_ptr: &i64) { *ro_ptr = 1i64; }\n"},
-		{"imm_ptr", "pkg bad_ptr\npub func f(ro_ptr: *i64) { *ro_ptr = 1i64; }\n"},
+		{"imm_ref", "pkg bad_ref\nfunc f(ro_ptr: &i64) { *ro_ptr = 1i64; }\n"},
+		{"imm_ptr", "pkg bad_ptr\nfunc f(ro_ptr: *i64) { *ro_ptr = 1i64; }\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, bdiags, berr := Compile(tc.name+".kd", []byte(tc.src))

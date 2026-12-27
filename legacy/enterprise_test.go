@@ -298,7 +298,7 @@ END MODULE KudaMath
 
 	// 1. Emitted Kuda source (with std.sci ViewND + WHERE + negative/positive strided DO) parses with 0 errors!
 	assertValidKudaSyntax(t, "KudaMath", res.KudaSource)
-	if !strings.Contains(res.KudaSource, "sci.view1d_col_base1") {
+	if !strings.Contains(res.KudaSource, "sci.View1dColBase1") {
 		t.Fatalf("expected std.sci ViewND lowering in Kuda source:\n%s", res.KudaSource)
 	}
 

@@ -6,10 +6,19 @@ package frontend
 import (
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/odvcencio/gotreesitter/taproot/diag"
 	"github.com/odvcencio/kuda/ir"
 )
+
+// IsExportedName reports whether name is exported across packages using
+// Go-style capitalization (uppercase first Unicode letter).
+func IsExportedName(name string) bool {
+	r, _ := utf8.DecodeRuneInString(name)
+	return unicode.IsUpper(r)
+}
 
 // RenderDiagnostics renders one or more taproot/diag diagnostics against src.
 func RenderDiagnostics(src []byte, diags []diag.Diagnostic) string {

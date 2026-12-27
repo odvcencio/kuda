@@ -16,16 +16,16 @@ func TestGuardElisionNative(t *testing.T) {
 		t.Skip(err)
 	}
 	const src = `pkg guarded
-pub func safe_div(buf: []i64, idx: usize, denom: i64) -> i64 {
+func SafeDiv(buf: []i64, idx: usize, denom: i64) -> i64 {
     guard idx < buf.len else { return 0; }
     guard denom != 0 else { return 0; }
     return buf[idx] / denom;
 }
-pub func main() -> i32 {
+func main() -> i32 {
     let buf: [2]i64 = [3, 84];
-    if safe_div(buf, 1, 2) != 42 { return 1; }
-    if safe_div(buf, 2, 2) != 0 { return 2; }
-    if safe_div(buf, 0, 0) != 0 { return 3; }
+    if SafeDiv(buf, 1, 2) != 42 { return 1; }
+    if SafeDiv(buf, 2, 2) != 0 { return 2; }
+    if SafeDiv(buf, 0, 0) != 0 { return 3; }
     return 0;
 }
 `

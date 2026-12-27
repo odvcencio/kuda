@@ -98,7 +98,7 @@ func parse_bench_file(blob_raw: []u8, fpath: str, use_asi: bool, iters: u32) -> 
     return 0
 }
 
-pub func main() -> i32 uses /fs:ro, /clock:ro {
+func main() -> i32 uses /fs:ro, /clock:ro {
     if os.argc() < 3 {
         eprintln("usage: corpus_driver <blob> (lookup | <raw|asi> <iters> <file>...)")
         return 2

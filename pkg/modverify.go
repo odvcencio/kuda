@@ -349,7 +349,7 @@ func VerifyModule(bundle *SealedModule, pubKey ed25519.PublicKey, policy DepPoli
 			policyErrs = append(policyErrs, fmt.Sprintf("max_disk_write %d exceeds policy ceiling %d", actualCert.MaxDiskWrite, policy.MaxDiskWrite))
 		}
 		if policy.RequireNoPanic && !actualCert.HasNoPanic {
-			policyErrs = append(policyErrs, "module lacks @no_panic across all pub functions")
+			policyErrs = append(policyErrs, "module lacks @no_panic across all exported functions")
 		}
 	}
 

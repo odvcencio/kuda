@@ -212,80 +212,80 @@ func bytes_eq(a: []u8, b: []u8) -> bool {
 }
 
 @target(c23, wasm32)
-pub func verify_text(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
-    if index_of_byte(b"hello/world/test", 47u8) != 5 { return 101u32 }
-    if last_index_of_byte(b"hello/world/test", 47u8) != 11 { return 102u32 }
-    if index_of_byte(b"abc", 122u8) != -1 { return 103u32 }
-    if last_index_of_byte(b"", 97u8) != -1 { return 104u32 }
+func VerifyText(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
+    if IndexOfByte(b"hello/world/test", 47u8) != 5 { return 101u32 }
+    if LastIndexOfByte(b"hello/world/test", 47u8) != 11 { return 102u32 }
+    if IndexOfByte(b"abc", 122u8) != -1 { return 103u32 }
+    if LastIndexOfByte(b"", 97u8) != -1 { return 104u32 }
 
-    if index_of_sub(b"aaaaab", b"aaab") != 2 { return 110u32 }
-    if index_of_sub(b"abc", b"") != 0 { return 111u32 }
-    if index_of_sub(b"ab", b"abc") != -1 { return 112u32 }
-    if index_of_sub(b"hello world", b"xyz") != -1 { return 113u32 }
+    if IndexOfSub(b"aaaaab", b"aaab") != 2 { return 110u32 }
+    if IndexOfSub(b"abc", b"") != 0 { return 111u32 }
+    if IndexOfSub(b"ab", b"abc") != -1 { return 112u32 }
+    if IndexOfSub(b"hello world", b"xyz") != -1 { return 113u32 }
 
-    if !eq_ignore_ascii_case(b"KuDa-V0.9!", b"kuda-v0.9!") { return 120u32 }
-    if eq_ignore_ascii_case(b"abc", b"abd") { return 121u32 }
-    if eq_ignore_ascii_case(b"abc", b"abcd") { return 122u32 }
+    if !EqIgnoreAsciiCase(b"KuDa-V0.9!", b"kuda-v0.9!") { return 120u32 }
+    if EqIgnoreAsciiCase(b"abc", b"abd") { return 121u32 }
+    if EqIgnoreAsciiCase(b"abc", b"abcd") { return 122u32 }
 
-    if !bytes_eq(trim_ascii(b" \t\r\nhello world\n\t "), b"hello world") { return 130u32 }
-    if trim_ascii(b" \t\n ").len != 0 { return 131u32 }
-    if !bytes_eq(trim_prefix(b"std.text", b"std."), b"text") { return 132u32 }
-    if !bytes_eq(trim_prefix(b"std.text", b"foo."), b"std.text") { return 133u32 }
-    if !bytes_eq(trim_suffix(b"app.kd", b".kd"), b"app") { return 134u32 }
-    if !bytes_eq(trim_suffix(b"app.kd", b".go"), b"app.kd") { return 135u32 }
+    if !bytes_eq(TrimAscii(b" \t\r\nhello world\n\t "), b"hello world") { return 130u32 }
+    if TrimAscii(b" \t\n ").len != 0 { return 131u32 }
+    if !bytes_eq(TrimPrefix(b"std.text", b"std."), b"text") { return 132u32 }
+    if !bytes_eq(TrimPrefix(b"std.text", b"foo."), b"std.text") { return 133u32 }
+    if !bytes_eq(TrimSuffix(b"app.kd", b".kd"), b"app") { return 134u32 }
+    if !bytes_eq(TrimSuffix(b"app.kd", b".go"), b"app.kd") { return 135u32 }
 
     // Delimiter cursor skipping empty segments: ",,alpha,beta,,gamma,"
     let csv: []u8 = b",,alpha,beta,,gamma,"
-    let s1: SplitSpan = split_next(csv, 0, 44u8)
+    let s1: SplitSpan = SplitNext(csv, 0, 44u8)
     if !s1.ok || !bytes_eq(csv[s1.start..s1.end], b"alpha") { return 140u32 }
-    let s2: SplitSpan = split_next(csv, s1.next, 44u8)
+    let s2: SplitSpan = SplitNext(csv, s1.next, 44u8)
     if !s2.ok || !bytes_eq(csv[s2.start..s2.end], b"beta") { return 141u32 }
-    let s3: SplitSpan = split_next(csv, s2.next, 44u8)
+    let s3: SplitSpan = SplitNext(csv, s2.next, 44u8)
     if !s3.ok || !bytes_eq(csv[s3.start..s3.end], b"gamma") { return 142u32 }
-    let s4: SplitSpan = split_next(csv, s3.next, 44u8)
+    let s4: SplitSpan = SplitNext(csv, s3.next, 44u8)
     if s4.ok { return 143u32 }
 
     // Integer parsing edge cases + exact overflow rejection.
-    let pu0: ParseU64Result = parse_u64(b"0")
+    let pu0: ParseU64Result = ParseU64(b"0")
     if !pu0.ok || pu0.val != 0u64 { return 150u32 }
-    let pum: ParseU64Result = parse_u64(b"18446744073709551615")
+    let pum: ParseU64Result = ParseU64(b"18446744073709551615")
     if !pum.ok || pum.val != 18446744073709551615u64 { return 151u32 }
-    if parse_u64(b"18446744073709551616").ok { return 152u32 }
-    if parse_u64(b"").ok || parse_u64(b"12a").ok { return 153u32 }
+    if ParseU64(b"18446744073709551616").ok { return 152u32 }
+    if ParseU64(b"").ok || ParseU64(b"12a").ok { return 153u32 }
 
-    let pi0: ParseI64Result = parse_i64(b"0")
+    let pi0: ParseI64Result = ParseI64(b"0")
     if !pi0.ok || pi0.val != 0 { return 160u32 }
-    let pip: ParseI64Result = parse_i64(b"+42")
+    let pip: ParseI64Result = ParseI64(b"+42")
     if !pip.ok || pip.val != 42 { return 161u32 }
-    let pin: ParseI64Result = parse_i64(b"-9223372036854775808")
+    let pin: ParseI64Result = ParseI64(b"-9223372036854775808")
     let min_i64: i64 = (0 - 9223372036854775807) - 1
     if !pin.ok || pin.val != min_i64 { return 162u32 }
-    if parse_i64(b"9223372036854775808").ok { return 163u32 }
-    if parse_i64(b"-9223372036854775809").ok { return 164u32 }
-    if parse_i64(b"-").ok { return 165u32 }
+    if ParseI64(b"9223372036854775808").ok { return 163u32 }
+    if ParseI64(b"-9223372036854775809").ok { return 164u32 }
+    if ParseI64(b"-").ok { return 165u32 }
 
-    let ph: ParseU64Result = parse_hex_u64(b"0xdeadBEEF")
+    let ph: ParseU64Result = ParseHexU64(b"0xdeadBEEF")
     if !ph.ok || ph.val != 0xdeadbeefu64 { return 170u32 }
-    if parse_hex_u64(b"0x").ok || parse_hex_u64(b"10000000000000000").ok { return 171u32 }
-    let phm: ParseU64Result = parse_hex_u64(b"ffffffffffffffff")
+    if ParseHexU64(b"0x").ok || ParseHexU64(b"10000000000000000").ok { return 171u32 }
+    let phm: ParseU64Result = ParseHexU64(b"ffffffffffffffff")
     if !phm.ok || phm.val != 0xffffffffffffffffu64 { return 172u32 }
 
     // Formatting into caller []mut u8 buffer (incl. 0, i64 min, u64 max, overflow).
-    let nu0: usize = fmt_u64(0u64, buf)
+    let nu0: usize = FmtU64(0u64, buf)
     if nu0 != 1 || !bytes_eq(ro[0..nu0], b"0") { return 180u32 }
-    let num: usize = fmt_u64(18446744073709551615u64, buf)
+    let num: usize = FmtU64(18446744073709551615u64, buf)
     if !bytes_eq(ro[0..num], b"18446744073709551615") { return 181u32 }
-    let nim: usize = fmt_i64(min_i64, buf)
+    let nim: usize = FmtI64(min_i64, buf)
     if !bytes_eq(ro[0..nim], b"-9223372036854775808") { return 182u32 }
-    let nh: usize = fmt_hex_u64(0xdeadbeefu64, buf)
+    let nh: usize = FmtHexU64(0xdeadbeefu64, buf)
     if !bytes_eq(ro[0..nh], b"deadbeef") { return 183u32 }
-    if fmt_u64(12345u64, tiny) != 0 { return 184u32 }
-    if fmt_i64(-12345, tiny) != 0 { return 185u32 }
-    if fmt_hex_u64(0x10000u64, tiny) != 0 { return 186u32 }
+    if FmtU64(12345u64, tiny) != 0 { return 184u32 }
+    if FmtI64(-12345, tiny) != 0 { return 185u32 }
+    if FmtHexU64(0x10000u64, tiny) != 0 { return 186u32 }
     return 1001u32
 }
 `
-	runDualC23AndWasm32Buf(t, "std_text", "text", string(textSrc)+textDriver, "verify_text", 64, 1001, true)
+	runDualC23AndWasm32Buf(t, "std_text", "text", string(textSrc)+textDriver, "VerifyText", 64, 1001, true)
 
 	// 2. std.json
 	jsonSrc := checkStdlibSourceClean(t, "json")
@@ -303,29 +303,29 @@ func jbytes_eq(a: []u8, b: []u8) -> bool {
 }
 
 @target(c23, wasm32)
-pub func verify_json(mut out: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
-    var w: JsonBuf = json_init(256)
-    obj_begin(&mut w, out)
-    key(&mut w, out, b"nested")
-    obj_begin(&mut w, out)
-    key(&mut w, out, b"id")
-    i64_val(&mut w, out, 999)
-    obj_end(&mut w, out)
-    key(&mut w, out, b"msg")
-    str_val(&mut w, out, b"hi \"k\"\n\t\\\x01")
-    key(&mut w, out, b"arr")
-    arr_begin(&mut w, out)
-    i64_val(&mut w, out, -42)
-    bool_val(&mut w, out, true)
-    null_val(&mut w, out)
-    arr_end(&mut w, out)
-    key(&mut w, out, b"id")
-    i64_val(&mut w, out, -7)
-    key(&mut w, out, b"maxu")
-    u64_val(&mut w, out, 18446744073709551615u64)
-    key(&mut w, out, b"flag")
-    bool_val(&mut w, out, false)
-    obj_end(&mut w, out)
+func VerifyJson(mut out: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
+    var w: JsonBuf = JsonInit(256)
+    ObjBegin(&mut w, out)
+    Key(&mut w, out, b"nested")
+    ObjBegin(&mut w, out)
+    Key(&mut w, out, b"id")
+    I64Val(&mut w, out, 999)
+    ObjEnd(&mut w, out)
+    Key(&mut w, out, b"msg")
+    StrVal(&mut w, out, b"hi \"k\"\n\t\\\x01")
+    Key(&mut w, out, b"arr")
+    ArrBegin(&mut w, out)
+    I64Val(&mut w, out, -42)
+    BoolVal(&mut w, out, true)
+    NullVal(&mut w, out)
+    ArrEnd(&mut w, out)
+    Key(&mut w, out, b"id")
+    I64Val(&mut w, out, -7)
+    Key(&mut w, out, b"maxu")
+    U64Val(&mut w, out, 18446744073709551615u64)
+    Key(&mut w, out, b"flag")
+    BoolVal(&mut w, out, false)
+    ObjEnd(&mut w, out)
     if w.overflow || w.depth != 0u32 { return 201u32 }
 
     let doc: []u8 = ro[0..w.pos]
@@ -333,45 +333,45 @@ pub func verify_json(mut out: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
     if !jbytes_eq(doc, want) { return 202u32 }
 
     // Top-level find_field_value must skip nested decoy {"id":999} and return -7!
-    let id_sp: JsonSpan = find_field_value(doc, b"id")
+    let id_sp: JsonSpan = FindFieldValue(doc, b"id")
     if !id_sp.ok { return 210u32 }
-    let id_val: JsonI64 = scan_i64(doc[id_sp.start..id_sp.end], 0)
+    let id_val: JsonI64 = ScanI64(doc[id_sp.start..id_sp.end], 0)
     if !id_val.ok || id_val.val != -7 { return 211u32 }
 
-    let msg_sp: JsonSpan = find_field_value(doc, b"msg")
+    let msg_sp: JsonSpan = FindFieldValue(doc, b"msg")
     if !msg_sp.ok { return 212u32 }
-    let msg_str: JsonSpan = scan_string(doc, msg_sp.start)
+    let msg_str: JsonSpan = ScanString(doc, msg_sp.start)
     if !msg_str.ok || msg_str.end != msg_sp.end { return 213u32 }
 
-    let flag_sp: JsonSpan = find_field_value(doc, b"flag")
+    let flag_sp: JsonSpan = FindFieldValue(doc, b"flag")
     if !flag_sp.ok { return 214u32 }
-    let bv: JsonBool = scan_bool(doc, flag_sp.start)
+    let bv: JsonBool = ScanBool(doc, flag_sp.start)
     if !bv.ok || bv.val { return 215u32 }
 
-    let nest_sp: JsonSpan = find_field_value(doc, b"nested")
+    let nest_sp: JsonSpan = FindFieldValue(doc, b"nested")
     if !nest_sp.ok || !jbytes_eq(doc[nest_sp.start..nest_sp.end], b"{\"id\":999}") { return 216u32 }
-    if find_field_value(doc, b"missing").ok { return 217u32 }
+    if FindFieldValue(doc, b"missing").ok { return 217u32 }
 
     // Escaped key matching + deep skip_value + invalid syntax rejections.
     let esc_doc: []u8 = b"{ \"a\\nb\" : [1, {\"x\": \"}]\\\"\", \"y\": -1.25e+3}, true, null] }"
-    let ev: JsonSpan = find_field_value(esc_doc, b"a\nb")
-    if !ev.ok || skip_value(esc_doc, ev.start) != ev.end { return 220u32 }
-    if skip_value(b"[1, 2", 0) != 0 { return 221u32 }
-    if scan_i64(b"01", 0).ok || scan_i64(b"+5", 0).ok { return 222u32 }
-    if scan_string(b"\"bad\nstr\"", 0).ok || scan_string(b"\"\\q\"", 0).ok { return 223u32 }
+    let ev: JsonSpan = FindFieldValue(esc_doc, b"a\nb")
+    if !ev.ok || SkipValue(esc_doc, ev.start) != ev.end { return 220u32 }
+    if SkipValue(b"[1, 2", 0) != 0 { return 221u32 }
+    if ScanI64(b"01", 0).ok || ScanI64(b"+5", 0).ok { return 222u32 }
+    if ScanString(b"\"bad\nstr\"", 0).ok || ScanString(b"\"\\q\"", 0).ok { return 223u32 }
     let min_i64: i64 = (0 - 9223372036854775807) - 1
-    let jm: JsonI64 = scan_i64(b"-9223372036854775808", 0)
+    let jm: JsonI64 = ScanI64(b"-9223372036854775808", 0)
     if !jm.ok || jm.val != min_i64 { return 224u32 }
 
     // Overflow flag when writer cap is too small.
-    var tw: JsonBuf = json_init(4)
-    obj_begin(&mut tw, tiny)
-    key(&mut tw, tiny, b"hello")
+    var tw: JsonBuf = JsonInit(4)
+    ObjBegin(&mut tw, tiny)
+    Key(&mut tw, tiny, b"hello")
     if !tw.overflow { return 225u32 }
     return 1002u32
 }
 `
-	runDualC23AndWasm32Buf(t, "std_json", "json", string(jsonSrc)+jsonDriver, "verify_json", 256, 1002, true)
+	runDualC23AndWasm32Buf(t, "std_json", "json", string(jsonSrc)+jsonDriver, "VerifyJson", 256, 1002, true)
 
 	// 3. std.path
 	pathSrc := checkStdlibSourceClean(t, "path")
@@ -389,106 +389,106 @@ func pbytes_eq(a: []u8, b: []u8) -> bool {
 }
 
 @target(c23, wasm32)
-pub func verify_path(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
-    if !is_abs(b"/etc/hosts") || is_abs(b"etc/hosts") || is_abs(b"") { return 301u32 }
-    if !pbytes_eq(basename(b"/a/b/c.kd"), b"c.kd") { return 302u32 }
-    if !pbytes_eq(basename(b"/a/b/"), b"b") { return 303u32 }
-    if !pbytes_eq(basename(b"///"), b"/") { return 304u32 }
-    if !pbytes_eq(basename(b""), b".") { return 305u32 }
+func VerifyPath(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
+    if !IsAbs(b"/etc/hosts") || IsAbs(b"etc/hosts") || IsAbs(b"") { return 301u32 }
+    if !pbytes_eq(Basename(b"/a/b/c.kd"), b"c.kd") { return 302u32 }
+    if !pbytes_eq(Basename(b"/a/b/"), b"b") { return 303u32 }
+    if !pbytes_eq(Basename(b"///"), b"/") { return 304u32 }
+    if !pbytes_eq(Basename(b""), b".") { return 305u32 }
 
-    if !pbytes_eq(dirname(b"/a/b/c.kd"), b"/a/b") { return 310u32 }
-    if !pbytes_eq(dirname(b"/foo"), b"/") { return 311u32 }
-    if !pbytes_eq(dirname(b"foo"), b".") { return 312u32 }
-    if !pbytes_eq(dirname(b"/a/b/"), b"/a") { return 313u32 }
-    if !pbytes_eq(dirname(b""), b".") { return 314u32 }
+    if !pbytes_eq(Dirname(b"/a/b/c.kd"), b"/a/b") { return 310u32 }
+    if !pbytes_eq(Dirname(b"/foo"), b"/") { return 311u32 }
+    if !pbytes_eq(Dirname(b"foo"), b".") { return 312u32 }
+    if !pbytes_eq(Dirname(b"/a/b/"), b"/a") { return 313u32 }
+    if !pbytes_eq(Dirname(b""), b".") { return 314u32 }
 
-    if !pbytes_eq(ext(b"foo.tar.gz"), b".gz") { return 320u32 }
-    if ext(b".gitignore").len != 0 { return 321u32 }
-    if ext(b"/dir.d/file").len != 0 { return 322u32 }
-    if !pbytes_eq(stem(b"foo.tar.gz"), b"foo.tar") { return 323u32 }
-    if !pbytes_eq(stem(b".gitignore"), b".gitignore") { return 324u32 }
-    if !has_ext(b"src/main.kd", b".kd") || !has_ext(b"src/main.kd", b"kd") { return 325u32 }
-    if has_ext(b"src/main.kd", b".go") { return 326u32 }
+    if !pbytes_eq(Ext(b"foo.tar.gz"), b".gz") { return 320u32 }
+    if Ext(b".gitignore").len != 0 { return 321u32 }
+    if Ext(b"/dir.d/file").len != 0 { return 322u32 }
+    if !pbytes_eq(Stem(b"foo.tar.gz"), b"foo.tar") { return 323u32 }
+    if !pbytes_eq(Stem(b".gitignore"), b".gitignore") { return 324u32 }
+    if !HasExt(b"src/main.kd", b".kd") || !HasExt(b"src/main.kd", b"kd") { return 325u32 }
+    if HasExt(b"src/main.kd", b".go") { return 326u32 }
 
-    let j1: usize = join(b"a/b/", b"c.kd", buf)
+    let j1: usize = Join(b"a/b/", b"c.kd", buf)
     if !pbytes_eq(ro[0..j1], b"a/b/c.kd") { return 330u32 }
-    let j2: usize = join(b"/", b"fs", buf)
+    let j2: usize = Join(b"/", b"fs", buf)
     if !pbytes_eq(ro[0..j2], b"/fs") { return 331u32 }
-    let j3: usize = join(b"a/b", b"/abs", buf)
+    let j3: usize = Join(b"a/b", b"/abs", buf)
     if !pbytes_eq(ro[0..j3], b"/abs") { return 332u32 }
-    if join(b"abcdef", b"ghijkl", tiny) != 0 { return 333u32 }
+    if Join(b"abcdef", b"ghijkl", tiny) != 0 { return 333u32 }
 
-    let c1: usize = clean(b"/a/../../b//./c", buf)
+    let c1: usize = Clean(b"/a/../../b//./c", buf)
     if !pbytes_eq(ro[0..c1], b"/b/c") { return 340u32 }
-    let c2: usize = clean(b"a//b/./c/../d", buf)
+    let c2: usize = Clean(b"a//b/./c/../d", buf)
     if !pbytes_eq(ro[0..c2], b"a/b/d") { return 341u32 }
-    let c3: usize = clean(b"../a/../b", buf)
+    let c3: usize = Clean(b"../a/../b", buf)
     if !pbytes_eq(ro[0..c3], b"../b") { return 342u32 }
-    let c4: usize = clean(b"a/b/../..", buf)
+    let c4: usize = Clean(b"a/b/../..", buf)
     if !pbytes_eq(ro[0..c4], b".") { return 343u32 }
-    let c5: usize = clean(b"///", buf)
+    let c5: usize = Clean(b"///", buf)
     if !pbytes_eq(ro[0..c5], b"/") { return 344u32 }
 
-    if !is_safe_rel(b"src/main.kd") || !is_safe_rel(b"./a/b") || !is_safe_rel(b"a/../b") { return 350u32 }
-    if is_safe_rel(b"") || is_safe_rel(b"/etc/passwd") { return 351u32 }
-    if is_safe_rel(b"../secret") || is_safe_rel(b"a/../../secret") || is_safe_rel(b"..") { return 352u32 }
-    if is_safe_rel(b"a\\b") { return 353u32 }
+    if !IsSafeRel(b"src/main.kd") || !IsSafeRel(b"./a/b") || !IsSafeRel(b"a/../b") { return 350u32 }
+    if IsSafeRel(b"") || IsSafeRel(b"/etc/passwd") { return 351u32 }
+    if IsSafeRel(b"../secret") || IsSafeRel(b"a/../../secret") || IsSafeRel(b"..") { return 352u32 }
+    if IsSafeRel(b"a\\b") { return 353u32 }
     return 1003u32
 }
 `
-	runDualC23AndWasm32Buf(t, "std_path", "path", string(pathSrc)+pathDriver, "verify_path", 128, 1003, true)
+	runDualC23AndWasm32Buf(t, "std_path", "path", string(pathSrc)+pathDriver, "VerifyPath", 128, 1003, true)
 
 	// 4. Expanded std.collections (BitSet256 popcount/first_set + HashMap64 map_len + MapU64)
 	colSrc := checkStdlibSourceClean(t, "collections")
 	const colExpDriver = `
 @target(c23, wasm32)
-pub func verify_collections_v09() -> u32 {
+func VerifyCollectionsV09() -> u32 {
     var bs: BitSet256 = BitSet256.{}
-    bitset_init(&mut bs)
-    if bitset_first_set(&bs) != -1 || bitset_popcount(&bs) != 0u32 { return 401u32 }
-    bitset_set(&mut bs, 130u32)
-    if bitset_first_set(&bs) != 130 || bitset_popcount(&bs) != 1u32 { return 402u32 }
-    bitset_set(&mut bs, 5u32)
-    bitset_set(&mut bs, 255u32)
-    if bitset_first_set(&bs) != 5 || bitset_popcount(&bs) != 3u32 { return 403u32 }
-    bitset_clear(&mut bs, 5u32)
-    if bitset_first_set(&bs) != 130 || bitset_popcount(&bs) != 2u32 { return 404u32 }
+    BitsetInit(&mut bs)
+    if BitsetFirstSet(&bs) != -1 || BitsetPopcount(&bs) != 0u32 { return 401u32 }
+    BitsetSet(&mut bs, 130u32)
+    if BitsetFirstSet(&bs) != 130 || BitsetPopcount(&bs) != 1u32 { return 402u32 }
+    BitsetSet(&mut bs, 5u32)
+    BitsetSet(&mut bs, 255u32)
+    if BitsetFirstSet(&bs) != 5 || BitsetPopcount(&bs) != 3u32 { return 403u32 }
+    BitsetClear(&mut bs, 5u32)
+    if BitsetFirstSet(&bs) != 130 || BitsetPopcount(&bs) != 2u32 { return 404u32 }
 
     var hm: HashMap64 = HashMap64.{}
-    map_init(&mut hm)
-    if map_len(&hm) != 0u32 || !map_put(&mut hm, 7u64, 99) || map_len(&hm) != 1u32 { return 405u32 }
+    MapInit(&mut hm)
+    if MapLen(&hm) != 0u32 || !MapPut(&mut hm, 7u64, 99) || MapLen(&hm) != 1u32 { return 405u32 }
 
     // MapU64: 90 inserts (>70% load), updates, 45 deletions (tombstones), lookups, re-inserts.
     var mu: MapU64 = MapU64.{}
-    map_u64_init(&mut mu)
+    MapU64Init(&mut mu)
     for i in 0..90 {
         let k: u64 = (i as u64) * 2654435761u64 + 13u64
         let v: u64 = (i as u64) * 1000u64 + 7u64
-        if !map_u64_put(&mut mu, k, v) { return 410u32 }
+        if !MapU64Put(&mut mu, k, v) { return 410u32 }
     }
-    if map_u64_len(&mu) != 90u32 { return 411u32 }
+    if MapU64Len(&mu) != 90u32 { return 411u32 }
     let uk: u64 = 10u64 * 2654435761u64 + 13u64
-    if !map_u64_put(&mut mu, uk, 0xffffffffffffffffu64) || map_u64_len(&mu) != 90u32 { return 412u32 }
-    if map_u64_get(&mu, uk) != 0xffffffffffffffffu64 { return 413u32 }
+    if !MapU64Put(&mut mu, uk, 0xffffffffffffffffu64) || MapU64Len(&mu) != 90u32 { return 412u32 }
+    if MapU64Get(&mu, uk) != 0xffffffffffffffffu64 { return 413u32 }
 
     for i in 0..45 {
         let k: u64 = (i as u64) * 2654435761u64 + 13u64
-        if !map_u64_del(&mut mu, k) { return 420u32 }
+        if !MapU64Del(&mut mu, k) { return 420u32 }
     }
-    if map_u64_len(&mu) != 45u32 || map_u64_has(&mu, uk) || map_u64_del(&mut mu, uk) { return 421u32 }
+    if MapU64Len(&mu) != 45u32 || MapU64Has(&mu, uk) || MapU64Del(&mut mu, uk) { return 421u32 }
     for i in 45..90 {
         let k: u64 = (i as u64) * 2654435761u64 + 13u64
         let want: u64 = (i as u64) * 1000u64 + 7u64
-        if !map_u64_has(&mu, k) || map_u64_get(&mu, k) != want { return 422u32 }
+        if !MapU64Has(&mu, k) || MapU64Get(&mu, k) != want { return 422u32 }
     }
     // Re-insert into tombstones and verify exact value & length.
     for i in 0..10 {
         let k: u64 = (i as u64) * 2654435761u64 + 13u64
-        if !map_u64_put(&mut mu, k, (i as u64) + 777u64) { return 430u32 }
+        if !MapU64Put(&mut mu, k, (i as u64) + 777u64) { return 430u32 }
     }
-    if map_u64_len(&mu) != 55u32 || map_u64_get(&mu, 5u64 * 2654435761u64 + 13u64) != 782u64 { return 431u32 }
+    if MapU64Len(&mu) != 55u32 || MapU64Get(&mu, 5u64 * 2654435761u64 + 13u64) != 782u64 { return 431u32 }
     return 1004u32
 }
 `
-	runDualC23AndWasm32Buf(t, "std_collections", "collections", string(colSrc)+colExpDriver, "verify_collections_v09", 0, 1004, false)
+	runDualC23AndWasm32Buf(t, "std_collections", "collections", string(colSrc)+colExpDriver, "VerifyCollectionsV09", 0, 1004, false)
 }

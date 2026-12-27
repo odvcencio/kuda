@@ -20,7 +20,7 @@ type File struct {
 	Span       ir.Pos
 }
 
-// ActionDecl represents a progressive server action (`pub @action func name(...) uses ... { ... }`).
+// ActionDecl represents a progressive server action (`@action func Name(...) uses ... { ... }`).
 type ActionDecl struct {
 	Pub      bool
 	Name     string

@@ -210,7 +210,7 @@ func TestCSPHeadersNonceSRIAndRouterMiddleware(t *testing.T) {
 	src := `
 pkg sri_demo
 @target(wasm32)
-pub func ping() -> i32 { return 7; }
+func ping() -> i32 { return 7; }
 `
 	isl, err := IslandMount("cnt", "Counter", map[string]int{"n": 1}, IslandOptions{})
 	if err != nil {

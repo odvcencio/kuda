@@ -302,7 +302,7 @@ func emitOneFortranProcKuda(w *lineWriter, unit *FortranUnit, recordMap func(int
 		}
 	}
 
-	w.Writef("pub func %s(%s) -> %s {\n", sanitizeIdent(unit.Name), strings.Join(params, ", "), retType)
+	w.Writef("func %s(%s) -> %s {\n", sanitizeIdent(unit.Name), strings.Join(params, ", "), retType)
 
 	// Declare local scalar variables (non-parameter locals & function result, auto-zero-initialized).
 	for _, v := range unit.Vars {
@@ -403,7 +403,7 @@ func emitFortranStmtsKuda(w *lineWriter, unit *FortranUnit, stmts []FortranStmt,
 				w.Writef("%s    let _v_lo: i64 = %s\n", indent, loStr)
 				w.Writef("%s    let _v_hi: i64 = %s\n", indent, hiStr)
 				w.Writef("%s    let _v_len: i64 = _v_hi - _v_lo + 1\n", indent)
-				w.Writef("%s    let _out_view = sci.view1d_col_base1(%s, _v_lo, _v_len)\n", indent, tName)
+				w.Writef("%s    let _out_view = sci.View1dColBase1(%s, _v_lo, _v_len)\n", indent, tName)
 				w.Writef("%s    for _k in 0.._v_len {\n", indent)
 				w.Writef("%s        _out_view[_k as usize] = %s\n", indent, formatFortranArrayElemKuda(unit, s.Value, "_k"))
 				w.Writef("%s    }\n", indent)

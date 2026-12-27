@@ -61,7 +61,7 @@ func TestK8sEmitCLI(t *testing.T) {
 	netSrc := `pkg netapp
 
 @budget(arena = 64MiB, threads = 2)
-pub func serve() -> i32 uses /net/http:rw {
+func Serve() -> i32 uses /net/http:rw {
     return 0;
 }
 `
@@ -119,7 +119,7 @@ pub func serve() -> i32 uses /net/http:rw {
 	unsafeFile := filepath.Join(tmp, "unsafe_svc.kd")
 	unsafeSrc := `pkg unsafesvc
 
-pub func poke() -> i32 uses /unsafe/raw:rw {
+func Poke() -> i32 uses /unsafe/raw:rw {
     return 0;
 }
 `

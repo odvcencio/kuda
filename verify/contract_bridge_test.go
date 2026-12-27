@@ -37,7 +37,8 @@ func TestProofOptHotLoopSliceAndSafeDiv(t *testing.T) {
 pkg proof_opt_demo
 
 @target(c23, wasm32)
-pub func sum_slice_guarded(xs: []i32) -> i32 {
+@export("sum_slice_guarded")
+func sum_slice_guarded(xs: []i32) -> i32 {
     var acc: i32 = 0;
     for i in 0..xs.len {
         if i < xs.len {
@@ -51,7 +52,8 @@ pub func sum_slice_guarded(xs: []i32) -> i32 {
 
 @requires(d > 0)
 @target(c23, wasm32)
-pub func safe_div(x: i64, d: i64) -> i64 {
+@export("safe_div")
+func safe_div(x: i64, d: i64) -> i64 {
     return x / d;
 }
 
@@ -60,12 +62,13 @@ pub func safe_div(x: i64, d: i64) -> i64 {
 @requires(b >= 0)
 @requires(b <= 100)
 @target(c23, wasm32)
-pub func bounded_add(a: i32, b: i32) -> i32 {
+@export("bounded_add")
+func bounded_add(a: i32, b: i32) -> i32 {
     return a + b;
 }
 
 @target(c23)
-pub func main() -> i32 {
+func main() -> i32 {
     let arr: [4]i32 = [3, 7, 11, 19];
     let s: i32 = sum_slice_guarded(arr);
     let q: i64 = safe_div(84, 2);

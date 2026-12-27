@@ -72,8 +72,8 @@ func TestMerkleIncrementalCheckAndParallelAgents250Files(t *testing.T) {
 	}
 
 	// 2. Signature-changing 1-line edit (i32 -> i64 on cross-package fn0):
-	sigOld := []byte("pub func compute_02_fn0(seed: i32, delta: i32) -> i32")
-	sigNew := []byte("pub func compute_02_fn0(seed: i32, delta: i64) -> i32")
+	sigOld := []byte("func Compute_02_fn0(seed: i32, delta: i32) -> i32")
+	sigNew := []byte("func Compute_02_fn0(seed: i32, delta: i64) -> i32")
 	sigEdited := bytes.Replace(orig, sigOld, sigNew, 1)
 
 	fk2, err := root.Fork()
@@ -95,8 +95,8 @@ func TestMerkleIncrementalCheckAndParallelAgents250Files(t *testing.T) {
 	}
 
 	// 3. Plan 9 capability escalation edit (`uses /gpu:rw` -> `uses /gpu:rw, /secrets:ro`):
-	capOld := []byte("pub func compute_02_fn0(seed: i32, delta: i32) -> i32 uses /gpu:rw")
-	capNew := []byte("pub func compute_02_fn0(seed: i32, delta: i32) -> i32 uses /gpu:rw, /secrets:ro")
+	capOld := []byte("func Compute_02_fn0(seed: i32, delta: i32) -> i32 uses /gpu:rw")
+	capNew := []byte("func Compute_02_fn0(seed: i32, delta: i32) -> i32 uses /gpu:rw, /secrets:ro")
 	capEdited := bytes.Replace(orig, capOld, capNew, 1)
 
 	fk3, err := root.Fork()
@@ -167,16 +167,16 @@ func TestCheckPathAndWireSizeVerification(t *testing.T) {
 	kdSrc := `pkg demo
 
 @wire(size = 8, align = 4)
-pub struct Header {
-    pub magic: u32le
-    pub len: u32le
+struct Header {
+    magic: u32le
+    len: u32le
 }
 
 func helper(h: Header) {
     return h.magic + h.len
 }
 
-pub func validate(h: Header) -> u32le uses /fs:ro {
+func validate(h: Header) -> u32le uses /fs:ro {
     return helper(h)
 }
 
@@ -233,42 +233,42 @@ import std.core
 import std.decimal
 
 @derive(Eq, Debug)
-pub struct Holder<T> {
-    pub value: T
+struct Holder<T> {
+    value: T
 }
 
 type I64Holder = Holder<i64>
 
 @wire(size = 8, align = 4)
 @derive(Eq, Debug, Wire, Json)
-pub struct Sample {
-    pub a: u32le
-    pub b: i32le
+struct Sample {
+    a: u32le
+    b: i32le
 }
 
-pub func pick_max<T>(a: T, b: T) -> T {
+func pick_max<T>(a: T, b: T) -> T {
     if a > b {
         return a
     }
     return b
 }
 
-pub func unbox<T>(h: Holder<T>) -> T {
+func unbox<T>(h: Holder<T>) -> T {
     return h.value
 }
 
-pub func verify_all() -> i32 {
+func verify_all() -> i32 {
     let hi: i64 = pick_max(21i64, 42i64)
-    let clamped: i64 = core.clamp_i64(hi, 0, 100)
+    let clamped: i64 = core.ClampI64(hi, 0, 100)
     let h1: Holder<i64> = Holder.{ value: clamped }
     let h2: I64Holder = Holder.{ value: 42i64 }
     let same: bool = Holder__i64_eq(h1, h2)
     let inner: i64 = unbox(h1)
 
-    let d: decimal.Dec64 = decimal.dec64_from_cents(inner)
+    let d: decimal.Dec64 = decimal.Dec64FromCents(inner)
     let s: Sample = Sample.{ a: 1, b: 2 }
     let wsz: usize = SAMPLE_WIRE_SIZE
-    let ok_wire: bool = Sample_wire_size() == 8 && Sample_eq(s, s) && wsz == 8 && !decimal.dec64_is_negative(d)
+    let ok_wire: bool = Sample_wire_size() == 8 && Sample_eq(s, s) && wsz == 8 && !decimal.Dec64IsNegative(d)
 
     arena scratch(128B) {
         let buf: []mut u8 = scratch.alloc_zeroed(64)
@@ -297,7 +297,7 @@ pub func verify_all() -> i32 {
 	if err != nil {
 		t.Fatalf("InspectAt generic fn: %v", err)
 	}
-	if !strings.Contains(info.InferredSignature, "pub func pick_max<T>(a: T, b: T) -> T") {
+	if !strings.Contains(info.InferredSignature, "func pick_max<T>(a: T, b: T) -> T") {
 		t.Fatalf("expected generic signature in InspectAt, got %q", info.InferredSignature)
 	}
 
@@ -307,7 +307,7 @@ pub func verify_all() -> i32 {
 		t.Fatalf("Fork: %v", err)
 	}
 	defer fk.Close()
-	edited := bytes.Replace(src, []byte("core.clamp_i64(hi, 0, 100)"), []byte("core.clamp_i64(hi, 1, 99)"), 1)
+	edited := bytes.Replace(src, []byte("core.ClampI64(hi, 0, 100)"), []byte("core.ClampI64(hi, 1, 99)"), 1)
 	if err := fk.Put("main.kd", overlay.Document{Language: lang, Source: edited}); err != nil {
 		t.Fatalf("fk.Put: %v", err)
 	}
@@ -330,7 +330,7 @@ func TestPhase9AOSFSIOClockRandPrelude(t *testing.T) {
 	}
 	src := frontend.InsertSemicolons([]byte(`pkg cli_demo
 
-pub func main() ! uses /env:ro, /fs:rw, /clock:ro, /rand:ro, /io/stdin:ro {
+func main() ! uses /env:ro, /fs:rw, /clock:ro, /rand:ro, /io/stdin:ro {
     let argc: usize = os.argc()
     let prog: str = os.argv(0)
     let home: ?str = os.env("HOME")
@@ -385,7 +385,7 @@ func TestPhase11AConcurrencyAndBudgetPrelude(t *testing.T) {
 	src := frontend.InsertSemicolons([]byte(`pkg phase11_demo
 
 @budget(arena = 64KiB, threads = 4, disk_write = 1MiB)
-pub func run_worker(path: str) -> !i32 uses /fs:ro {
+func run_worker(path: str) -> !i32 uses /fs:ro {
     disk.set_write_budget(1MiB)
     var counter: i64 = 0
     let tok: u64 = cancel.token()
@@ -440,14 +440,14 @@ func TestPhase13AFSMHelpersAndDynamicStdlib(t *testing.T) {
 
 @fsm(initial = Idle, terminal = "Committed | Aborted")
 @transition("Idle -> Preparing", "Preparing -> Committed | Aborted", "Aborted -> Idle")
-pub enum TxState : u8 {
+enum TxState : u8 {
     Idle = 0
     Preparing = 1
     Committed = 2
     Aborted = 3
 }
 
-pub func run_tx() -> !i32 {
+func run_tx() -> !i32 {
     let s0: TxState = TxState_initial()
     let n: u32 = TxState_state_count()
     let can: bool = TxState_can_transition(s0, TxState.Preparing)
@@ -490,32 +490,32 @@ func TestPhase14AConstArrayReceiverMethodsAndAltTimeout(t *testing.T) {
 
 const N: usize = 4
 
-pub struct Point {
+struct Point {
     x: i64
     y: i64
 }
 
-pub struct Counter {
+struct Counter {
     val: i64
 }
 
-pub struct Buf {
+struct Buf {
     items: [N]i64
 }
 
-pub func (self: Point) manhattan() -> i64 {
+func (self: Point) manhattan() -> i64 {
     return self.x + self.y
 }
 
-pub func (self: &mut Counter) inc(delta: i64) -> void {
+func (self: &mut Counter) inc(delta: i64) -> void {
     self.val = self.val + delta
 }
 
-pub func (self: &Counter) get() -> i64 {
+func (self: &Counter) get() -> i64 {
     return self.val
 }
 
-pub func (self: &Buf) sum_items() -> i64 {
+func (self: &Buf) sum_items() -> i64 {
     var s: i64 = 0
     for i in 0..N {
         s = s + self.items[i]
@@ -523,7 +523,7 @@ pub func (self: &Buf) sum_items() -> i64 {
     return s
 }
 
-pub func test_timeout() -> i64 {
+func test_timeout() -> i64 {
     let ch: chan<i64> = chan<i64>(2)
     var out: i64 = 0
     alt {
@@ -537,7 +537,7 @@ pub func test_timeout() -> i64 {
     return out
 }
 
-pub func run_all() -> i32 {
+func run_all() -> i32 {
     let b: Buf = Buf.{ items: [1, 2, 3, 4] }
     let arr_sum: i64 = b.sum_items()
     var zeroed: [N]i64
@@ -614,35 +614,35 @@ func TestPhase15TraitsImplLinearErrorUnionAndConstGenerics(t *testing.T) {
 	}
 	src := frontend.InsertSemicolons([]byte(`pkg phase15_demo
 
-pub enum IoErr {
+enum IoErr {
     NotFound
 }
 
-pub enum ParseErr {
+enum ParseErr {
     BadSyntax
 }
 
 @shareable
-pub trait Scorable {
+trait Scorable {
     func score(self: &Self) -> i64
 }
 
 @unit("m/s")
 @no_panic
 @prove_elided
-pub func clamp_speed(v: i64) -> i64 {
+func clamp_speed(v: i64) -> i64 {
     guard v >= 0 else {
         return 0
     }
     return v
 }
 
-pub struct Mat<T, const R: usize, const C: usize> {
+struct Mat<T, const R: usize, const C: usize> {
     data: T
 }
 
 @shareable
-pub linear struct Handle {
+linear struct Handle {
     fd: i32
 }
 
@@ -653,13 +653,13 @@ impl Scorable for Handle {
     }
 }
 
-pub func open_and_score(h: Handle) -> i64 ! (IoErr | ParseErr) {
+func open_and_score(h: Handle) -> i64 ! (IoErr | ParseErr) {
     return h.score()
 }
 
 @atomic_step
 @step(hz = 60)
-pub func tick() -> void {
+func tick() -> void {
 }
 `))
 	root := overlay.New()

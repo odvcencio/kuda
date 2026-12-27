@@ -31,20 +31,23 @@ func set_flag(p: &mut bool, v: bool) {
 }
 
 @target(wasm32)
-pub func run() -> i64 {
+@export("run")
+func run() -> i64 {
     var a: i64 = 32;
     bump(&mut a);
     return a;
 }
 
 @target(wasm32)
-pub func run_param(mut x: i64) -> i64 {
+@export("run_param")
+func run_param(mut x: i64) -> i64 {
     bump(&mut x);
     return x;
 }
 
 @target(wasm32)
-pub func run_multi_and_sp_restore() -> i64 {
+@export("run_multi_and_sp_restore")
+func run_multi_and_sp_restore() -> i64 {
     var acc: u32 = 0u32;
     var flag: bool = false;
     for _i in 0..1000 {

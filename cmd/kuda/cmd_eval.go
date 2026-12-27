@@ -69,7 +69,7 @@ func cmdEval(args []string) (int, error) {
 	}
 
 	body := wrapEvalBody(snippet)
-	src := fmt.Sprintf("pkg main\n\npub func main() !%s {\n    %s\n}\n", usesClause, body)
+	src := fmt.Sprintf("pkg main\n\nfunc main() !%s {\n    %s\n}\n", usesClause, body)
 
 	prep := emitPrepOptions{
 		MIROpt:   *mirOpt && !*noMIROpt,

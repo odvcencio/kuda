@@ -378,7 +378,7 @@ func EmitArtifact(rawMod *ir.Module, opts ...Options) (*Artifact, error) {
 		writeSection(&out, 6, sec.Bytes())
 	}
 
-	// Section 7: Export ("memory", "__kd_arena_sp", "__kd_scratch_base", and exported/pub functions)
+	// Section 7: Export ("memory", "__kd_arena_sp", "__kd_scratch_base", and exported functions)
 	{
 		type expEntry struct {
 			name string

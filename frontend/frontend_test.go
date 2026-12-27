@@ -9,7 +9,7 @@ import (
 )
 
 func TestParseAndMultiSpanSyntaxDiag(t *testing.T) {
-	bad := []byte("pkg demo\npub func broken(x: u32) -> u32 {\n    let y = ;\n    return x;\n}\n")
+	bad := []byte("pkg demo\nfunc broken(x: u32) -> u32 {\n    let y = ;\n    return x;\n}\n")
 	_, diags, err := Parse("broken.kd", bad)
 	if err == nil || len(diags) == 0 {
 		t.Fatalf("expected syntax error diagnostics, got err=%v diags=%v", err, diags)
@@ -26,14 +26,14 @@ pkg wire_ok
 
 @wire(size = 24, align = 4)
 @derive(Eq, Debug, Wire)
-pub struct GsxmHeader {
-    pub magic: u32le = 0x4d585347,
-    pub version: u16le = 1,
-    pub opcode: u16le,
-    pub request_id: u32le,
-    pub payload_size: u32le,
-    pub status: i32le,
-    pub flags: u32le,
+struct GsxmHeader {
+    magic: u32le = 0x4d585347,
+    version: u16le = 1,
+    opcode: u16le,
+    request_id: u32le,
+    payload_size: u32le,
+    status: i32le,
+    flags: u32le,
 }
 `
 	mod, diags, err := Compile("gsxm.kd", []byte(good))
@@ -49,7 +49,7 @@ pub struct GsxmHeader {
 pkg wire_bad
 
 @wire(size = 20, align = 4)
-pub struct BadHeader {
+struct BadHeader {
     magic: u32le,
     flags: u32le,
 }
@@ -65,13 +65,13 @@ func TestExhaustiveEnumMatchChecking(t *testing.T) {
 pkg match_bad
 
 @repr(u8)
-pub enum Color {
+enum Color {
     Red(0),
     Green(1),
     Blue(2),
 }
 
-pub func to_code(c: Color) -> u32 {
+func to_code(c: Color) -> u32 {
     return match c {
         Color.Red => 1,
         Color.Green => 2,
@@ -90,13 +90,13 @@ pub func to_code(c: Color) -> u32 {
 pkg match_ok
 
 @repr(u8)
-pub enum Color {
+enum Color {
     Red(0),
     Green(1),
     Blue(2),
 }
 
-pub func to_code(c: Color) -> u32 {
+func to_code(c: Color) -> u32 {
     return match c {
         Color.Red | Color.Green => 1,
         Color.Blue => 2,
@@ -119,7 +119,7 @@ func helper_log() -> !void {
     defer plan9.clunk(fd);
 }
 
-pub func run_job() -> !void uses /fs/journal:rw, /clock:ro {
+func run_job() -> !void uses /fs/journal:rw, /clock:ro {
     helper_log()?;
 }
 `
@@ -141,7 +141,7 @@ func secret_reader() -> !void {
     defer plan9.clunk(fd);
 }
 
-pub func pure_endpoint() -> !void {
+func PureEndpoint() -> !void {
     secret_reader()?;
 }
 `
@@ -156,7 +156,7 @@ func TestThreeRuleMemorySafetyArenaEscapeAndLinearFid(t *testing.T) {
 	escapeAssign := `
 pkg mem_escape
 
-pub func bad_escape() -> void {
+func bad_escape() -> void {
     var leaked: []mut u8 = b"";
     arena scratch(4KiB) {
         let tmp = scratch.alloc(64);
@@ -173,7 +173,7 @@ pub func bad_escape() -> void {
 	escapeRet := `
 pkg mem_ret
 
-pub func bad_return() -> []mut u8 {
+func bad_return() -> []mut u8 {
     arena scratch(4KiB) {
         let tmp = scratch.alloc(64);
         return tmp;
@@ -189,7 +189,7 @@ pub func bad_return() -> []mut u8 {
 	fidLeak := `
 pkg fid_leak
 
-pub func leak() -> !void uses /fs:ro {
+func leak() -> !void uses /fs:ro {
     let fd: Fid = plan9.open("/fs/a", OpenMode.Read)?;
 }
 `
@@ -201,7 +201,7 @@ pub func leak() -> !void uses /fs:ro {
 	fidUseAfterMove := `
 pkg fid_uam
 
-pub func double_clunk() -> !void uses /fs:ro {
+func double_clunk() -> !void uses /fs:ro {
     let fd: Fid = plan9.open("/fs/a", OpenMode.Read)?;
     plan9.clunk(fd);
     plan9.clunk(fd);
@@ -216,7 +216,7 @@ pub func double_clunk() -> !void uses /fs:ro {
 	structBorrow := `
 pkg struct_ref
 
-pub struct BadHolder {
+struct BadHolder {
     x: &u32,
 }
 `
@@ -231,7 +231,7 @@ pkg alias_bad
 
 func swap(a: &mut u32, b: &mut u32) -> void {}
 
-pub func trigger() -> void {
+func trigger() -> void {
     var x: u32 = 1;
     swap(&mut x, &mut x);
 }
@@ -246,7 +246,7 @@ func TestPhysicalUnitTypeSafety(t *testing.T) {
 	good := `
 pkg units_ok
 
-pub func budget_ok(a: Duration, b: Bytes) -> u64 {
+func budget_ok(a: Duration, b: Bytes) -> u64 {
     let total_t: Duration = a + 10ms;
     let total_b: Bytes = b + 64KiB;
     let cost: Money = $1.50 + $2.25;
@@ -260,7 +260,7 @@ pub func budget_ok(a: Duration, b: Bytes) -> u64 {
 	badMix := `
 pkg units_bad
 
-pub func mix() -> Duration {
+func mix() -> Duration {
     let x = 10ms + 64KiB;
     return x;
 }
@@ -276,12 +276,12 @@ func TestLoweringMerkleDigestsAndTargetDCE(t *testing.T) {
 pkg digests
 
 @target(c23, gopkg)
-pub func add(a: u32, b: u32) -> u32 {
+func Add(a: u32, b: u32) -> u32 {
     return a + b;
 }
 
 @target(js)
-pub func dom_only(x: any) -> any {
+func DomOnly(x: any) -> any {
     return x;
 }
 `
@@ -308,20 +308,20 @@ pub func dom_only(x: any) -> any {
 		t.Fatalf("whitespace/comment edit mutated digests: (%s,%s) vs (%s,%s)",
 			m1.SigDigest, m1.BodyDigest, mWs.SigDigest, mWs.BodyDigest)
 	}
-	if m1.FuncByName("add").SigDigest != mBody.FuncByName("add").SigDigest {
+	if m1.FuncByName("Add").SigDigest != mBody.FuncByName("Add").SigDigest {
 		t.Fatalf("body-only edit mutated SigDigest")
 	}
-	if m1.FuncByName("add").BodyDigest == mBody.FuncByName("add").BodyDigest {
+	if m1.FuncByName("Add").BodyDigest == mBody.FuncByName("Add").BodyDigest {
 		t.Fatalf("body edit did not update BodyDigest")
 	}
 
 	c23Mod := m1.DCE(ir.TargetC23)
-	if len(c23Mod.Funcs) != 1 || c23Mod.Funcs[0].Name != "add" {
-		t.Fatalf("expected TargetC23 DCE to keep only add, got %+v", c23Mod.Funcs)
+	if len(c23Mod.Funcs) != 1 || c23Mod.Funcs[0].Name != "Add" {
+		t.Fatalf("expected TargetC23 DCE to keep only Add, got %+v", c23Mod.Funcs)
 	}
 	jsMod := m1.DCE(ir.TargetJS)
-	if len(jsMod.Funcs) != 1 || jsMod.Funcs[0].Name != "dom_only" {
-		t.Fatalf("expected TargetJS DCE to keep only dom_only, got %+v", jsMod.Funcs)
+	if len(jsMod.Funcs) != 1 || jsMod.Funcs[0].Name != "DomOnly" {
+		t.Fatalf("expected TargetJS DCE to keep only DomOnly, got %+v", jsMod.Funcs)
 	}
 }
 
@@ -331,16 +331,16 @@ pkg   demo.fmt
 import   std.wire as _
 @wire(size=24,align=4)
 @derive(Eq,Wire)
-pub struct GsxmHeader{
-pub magic:u32le=0x4d585347,
-pub version:u16le=1,
-pub opcode:u16le,
-pub request_id:u32le,
-pub payload_size:u32le,
-pub status:i32le,
-pub flags:u32le
+struct GsxmHeader{
+magic:u32le=0x4d585347,
+version:u16le=1,
+opcode:u16le,
+request_id:u32le,
+payload_size:u32le,
+status:i32le,
+flags:u32le
 }
-pub func check_hdr(h:&GsxmHeader)->bool uses /clock:ro{
+func check_hdr(h:&GsxmHeader)->bool uses /clock:ro{
 let t=clock.mono()?;
 return h.magic==0x4d585347;
 }

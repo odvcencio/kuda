@@ -95,7 +95,7 @@ version = "0.1.0"
 `)
 	writeFile(t, filepath.Join(mathDir, "ops.kd"), `pkg mathlib
 
-pub func double_i64(x: i64) -> i64 {
+func DoubleI64(x: i64) -> i64 {
     return x * 2;
 }
 `)
@@ -120,20 +120,20 @@ import std.core
 import std.wire
 import mathlib
 
-pub func compute_score(x: i64) -> i64 {
-    let doubled: i64 = mathlib.double_i64(x);
-    return core.clamp_i64(doubled, 0, 100);
+func compute_score(x: i64) -> i64 {
+    let doubled: i64 = mathlib.DoubleI64(x);
+    return core.ClampI64(doubled, 0, 100);
 }
 
-pub func check_gsxm() -> bool {
+func check_gsxm() -> bool {
     let hdr: wire.GsxmHeader = wire.GsxmHeader.{ opcode: 3, request_id: 1, payload_size: 16, status: 0, flags: 1 };
-    return wire.gsxm_header_valid(hdr);
+    return wire.GsxmHeaderValid(hdr);
 }
 `)
 	writeFile(t, filepath.Join(appDir, "main.kd"), `pkg app
 import std.wire
 
-pub func main() -> i32 uses /clock:ro {
+func main() -> i32 uses /clock:ro {
     let s: i64 = compute_score(21);
     if s == 42 && check_gsxm() && @sizeof(wire.GsxmHeader) == 24 {
         println("MULTIFILE_PKG_OK");
@@ -223,14 +223,14 @@ name = "alpha"
 [dependencies]
 beta = { path = "../beta" }
 `)
-	writeFile(t, filepath.Join(aDir, "a.kd"), "pkg alpha\nimport beta\npub func fa() -> i32 { return 1; }\n")
+	writeFile(t, filepath.Join(aDir, "a.kd"), "pkg alpha\nimport beta\nfunc Fa() -> i32 { return 1; }\n")
 
 	writeFile(t, filepath.Join(bDir, "kuda.toml"), `[package]
 name = "beta"
 [dependencies]
 alpha = { path = "../alpha" }
 `)
-	writeFile(t, filepath.Join(bDir, "b.kd"), "pkg beta\nimport alpha\npub func fb() -> i32 { return 2; }\n")
+	writeFile(t, filepath.Join(bDir, "b.kd"), "pkg beta\nimport alpha\nfunc Fb() -> i32 { return 2; }\n")
 
 	_, err := LoadProject(aDir)
 	if err == nil || !strings.Contains(err.Error(), "KD5001") {
@@ -247,7 +247,7 @@ name = "restricted"
 allow = ["/clock:ro"]
 `)
 	writeFile(t, filepath.Join(dir, "main.kd"), `pkg restricted
-pub func main() -> i32 uses /net/http:rw {
+func main() -> i32 uses /net/http:rw {
     return 0;
 }
 `)

@@ -82,10 +82,10 @@ func genKudaWireModule(idx int) string {
 	b.WriteString("import sys.plan9.{self, Fid, OpenMode};\n")
 	b.WriteString("import \"native/cells\" as cells;\n\n")
 
-	fmt.Fprintf(&b, "pub const MAGIC_%02d: u32 = 0x4d5853%02xu32;\n", idx, idx)
+	fmt.Fprintf(&b, "const MAGIC_%02d: u32 = 0x4d5853%02xu32;\n", idx, idx)
 	fmt.Fprintf(&b, "var global_frames_%02d: u64 = 0u64;\n\n", idx)
 
-	fmt.Fprintf(&b, "pub cap NetCap_%02d at \"/cap/net\" {\n", idx)
+	fmt.Fprintf(&b, "cap NetCap_%02d at \"/cap/net\" {\n", idx)
 	b.WriteString("    file \"allowlist\": ro str,\n")
 	b.WriteString("    file \"window\": rw Bytes,\n")
 	b.WriteString("    dir \"streams\": rw []u8,\n")
@@ -93,20 +93,20 @@ func genKudaWireModule(idx int) string {
 
 	fmt.Fprintf(&b, "@wire(size = 24, align = 4)\n")
 	fmt.Fprintf(&b, "@derive(Eq, Debug, Wire)\n")
-	fmt.Fprintf(&b, "pub struct GsxmHeader_%02d {\n", idx)
-	b.WriteString("    pub magic: u32le = 0x4d585347,\n")
-	b.WriteString("    pub version: u16le = 1,\n")
-	b.WriteString("    pub abi_version: u16le = 5,\n")
-	b.WriteString("    pub payload_len: u32le,\n")
-	b.WriteString("    pub seq_id: u64le,\n")
-	b.WriteString("    pub flags: u32le,\n")
+	fmt.Fprintf(&b, "struct GsxmHeader_%02d {\n", idx)
+	b.WriteString("    magic: u32le = 0x4d585347,\n")
+	b.WriteString("    version: u16le = 1,\n")
+	b.WriteString("    abi_version: u16le = 5,\n")
+	b.WriteString("    payload_len: u32le,\n")
+	b.WriteString("    seq_id: u64le,\n")
+	b.WriteString("    flags: u32le,\n")
 	b.WriteString("}\n\n")
 
 	b.WriteString("extern \"c\" func sys_write(fd: i32, ptr: *u8, len: usize) -> isize uses /fs/stdout:wo;\n\n")
 
 	fmt.Fprintf(&b, "@target(c23, gopkg, wasm32, js)\n")
 	fmt.Fprintf(&b, "@assert_fact(allocates == none)\n")
-	fmt.Fprintf(&b, "pub func decode_gsxm_%02d(raw: []u8, budget: Duration) -> !GsxmHeader_%02d uses /cap/net:ro, /clock:ro {\n", idx, idx)
+	fmt.Fprintf(&b, "func DecodeGsxm%02d(raw: []u8, budget: Duration) -> !GsxmHeader_%02d uses /cap/net:ro, /clock:ro {\n", idx, idx)
 	b.WriteString("    let tag = b\"CELLBIN\\x01\";\n")
 	b.WriteString("    let fee: Money = $1.25;\n")
 	b.WriteString("    let sz = @sizeof(GsxmHeader_03);\n")
@@ -131,7 +131,7 @@ func genKudaEnumMatchModule(idx int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "pkg sys.ninep.fcall_%02d\n\n", idx)
 	fmt.Fprintf(&b, "@repr(u8)\n")
-	fmt.Fprintf(&b, "pub enum Fcall_%02d<T> : u8 {\n", idx)
+	fmt.Fprintf(&b, "enum Fcall_%02d<T> : u8 {\n", idx)
 	b.WriteString("    Ping(0),\n")
 	b.WriteString("    Tversion(u32, str),\n")
 	b.WriteString("    Twalk { fid: u32, newfid: u32, names: []str },\n")
@@ -140,7 +140,7 @@ func genKudaEnumMatchModule(idx int) string {
 	b.WriteString("    Idle,\n")
 	b.WriteString("}\n\n")
 
-	fmt.Fprintf(&b, "pub func dispatch_%02d(msg: Fcall_%02d<[]u8>, limit: u32) -> u64 {\n", idx, idx)
+	fmt.Fprintf(&b, "func Dispatch%02d(msg: Fcall_%02d<[]u8>, limit: u32) -> u64 {\n", idx, idx)
 	b.WriteString("    let res: u64 = match msg {\n")
 	fmt.Fprintf(&b, "        Fcall_%02d.Tversion(msize, proto) if msize <= limit => {\n", idx)
 	b.WriteString("            let chosen = if msize < 4096u32 { 4096u32 } else { msize };\n")
@@ -167,7 +167,7 @@ func genKudaDeepExprModule(idx int) string {
 	fmt.Fprintf(&b, "/* Deep precedence & SIMD layout stress #%02d */\n", idx)
 	fmt.Fprintf(&b, "pkg sys.scene.math_%02d;\n\n", idx)
 	fmt.Fprintf(&b, "@repr(c)\n")
-	fmt.Fprintf(&b, "pub struct Transform_%02d {\n", idx)
+	fmt.Fprintf(&b, "struct Transform_%02d {\n", idx)
 	b.WriteString("    magic: u32,\n")
 	b.WriteString("    scale: f32,\n")
 	b.WriteString("    pos: vec4f,\n")
@@ -176,7 +176,7 @@ func genKudaDeepExprModule(idx int) string {
 
 	for k := 0; k < 3; k++ {
 		expr := genKudaNestedExpr(idx*7+k, 7+(k%3))
-		fmt.Fprintf(&b, "pub func eval_expr_%02d_%d(x: u32, flags: u32, buf: []u8, hdr: Transform_%02d) -> u32 {\n", idx, k, idx)
+		fmt.Fprintf(&b, "func EvalExpr%02d_%d(x: u32, flags: u32, buf: []u8, hdr: Transform_%02d) -> u32 {\n", idx, k, idx)
 		fmt.Fprintf(&b, "    let v: u32 = %s;\n", expr)
 		b.WriteString("    let ok: bool = (v & 1u32 == 0u32) && (x >= 4u32 && x <= 1024u32) || !(flags != 0u32);\n")
 		b.WriteString("    if ok {\n")
@@ -191,7 +191,7 @@ func genKudaDeepExprModule(idx int) string {
 func genKudaPlan9ArenaModule(idx int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "pkg sys.sandbox.cell_%02d;\n\n", idx)
-	fmt.Fprintf(&b, "pub func run_isolated_%02d(fd: Fid, limit: Bytes) -> !usize uses /fs/cell:rw, /clock:ro {\n", idx)
+	fmt.Fprintf(&b, "func RunIsolated%02d(fd: Fid, limit: Bytes) -> !usize uses /fs/cell:rw, /clock:ro {\n", idx)
 	b.WriteString("    arena scratch(64KiB) {\n")
 	b.WriteString("        defer {\n")
 	b.WriteString("            audit_done(fd);\n")
@@ -231,7 +231,7 @@ func genKudaPlan9ArenaModule(idx int) string {
 func genKudaConcurrencyModule(idx int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "pkg sys.csp.pool_%02d;\n\n", idx)
-	fmt.Fprintf(&b, "pub func fanout_%02d(count: u32) -> u32 {\n", idx)
+	fmt.Fprintf(&b, "func Fanout%02d(count: u32) -> u32 {\n", idx)
 	b.WriteString("    let req = chan<u32>(16);\n")
 	b.WriteString("    let ack = chan<u32>(16);\n")
 	b.WriteString("    par {\n")
@@ -269,15 +269,15 @@ func genKudaMegaModule() string {
 
 	for s := 0; s < 30; s++ {
 		fmt.Fprintf(&b, "@repr(c)\n")
-		fmt.Fprintf(&b, "pub struct MirBlock_%02d {\n", s)
-		b.WriteString("    pub id: u32,\n")
-		b.WriteString("    pub dom: u32,\n")
-		b.WriteString("    pub live_mask: u64,\n")
-		b.WriteString("    pub insts: []u32,\n")
+		fmt.Fprintf(&b, "struct MirBlock_%02d {\n", s)
+		b.WriteString("    id: u32,\n")
+		b.WriteString("    dom: u32,\n")
+		b.WriteString("    live_mask: u64,\n")
+		b.WriteString("    insts: []u32,\n")
 		b.WriteString("}\n\n")
 
 		fmt.Fprintf(&b, "@repr(u8)\n")
-		fmt.Fprintf(&b, "pub enum MirInst_%02d : u8 {\n", s)
+		fmt.Fprintf(&b, "enum MirInst_%02d : u8 {\n", s)
 		b.WriteString("    Const(i64),\n")
 		b.WriteString("    BinOp { lhs: u32, rhs: u32, op: u8 },\n")
 		b.WriteString("    Branch(u32, u32, u32),\n")
@@ -289,7 +289,7 @@ func genKudaMegaModule() string {
 		s := p % 30
 		expr := strings.ReplaceAll(genKudaNestedExpr(p+50, 5), "hdr.magic", "hdr.id")
 		fmt.Fprintf(&b, "@assert_fact(allocates == none)\n")
-		fmt.Fprintf(&b, "pub func fold_pass_%03d(mut blk: MirBlock_%02d, inst: MirInst_%02d, buf: []u8, out_ch: chan<u64>) -> u64 {\n", p, s, s)
+		fmt.Fprintf(&b, "func FoldPass%03d(mut blk: MirBlock_%02d, inst: MirInst_%02d, buf: []u8, out_ch: chan<u64>) -> u64 {\n", p, s, s)
 		b.WriteString("    arena pass_slab(32KiB) {\n")
 		fmt.Fprintf(&b, "        let x: u32 = blk.id + %du32;\n", p)
 		b.WriteString("        let flags: u32 = blk.dom;\n")

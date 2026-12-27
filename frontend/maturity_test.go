@@ -17,36 +17,36 @@ pkg maturity_demo
 
 const N: usize = 4;
 
-pub struct Point {
+struct Point {
     x: i64,
     y: i64,
 }
 
-pub struct Counter {
+struct Counter {
     val: i64,
 }
 
-pub struct Buf {
+struct Buf {
     items: [N]i64,
 }
 
-pub func (self: Point) manhattan() -> i64 {
+func (self: Point) manhattan() -> i64 {
     return self.x + self.y;
 }
 
-pub func (self: &Point) sum_with(bonus: i64) -> i64 {
+func (self: &Point) sum_with(bonus: i64) -> i64 {
     return self.x + self.y + bonus;
 }
 
-pub func (self: &mut Counter) inc(delta: i64) -> void {
+func (self: &mut Counter) inc(delta: i64) -> void {
     self.val = self.val + delta;
 }
 
-pub func (self: &Counter) get() -> i64 {
+func (self: &Counter) get() -> i64 {
     return self.val;
 }
 
-pub func (self: &Buf) sum_items() -> i64 {
+func (self: &Buf) sum_items() -> i64 {
     var s: i64 = 0;
     for i in 0..N {
         s = s + self.items[i];
@@ -54,7 +54,7 @@ pub func (self: &Buf) sum_items() -> i64 {
     return s;
 }
 
-pub func test_timeout() -> i64 {
+func test_timeout() -> i64 {
     let ch: chan<i64> = chan<i64>(2);
     var out: i64 = 0;
     alt {
@@ -68,7 +68,7 @@ pub func test_timeout() -> i64 {
     return out;
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     let b: Buf = Buf.{ items: [1, 2, 3, 4] };
     let arr_sum: i64 = b.sum_items();
     let xs: [N]i64 = [1, 2, 3, 4];
@@ -176,7 +176,7 @@ pub func main() -> i32 {
 func TestPhase14ANegativeConstArrayAndMutReceiver(t *testing.T) {
 	badArr := `
 pkg bad_arr
-pub func f(x: [MISSING]u8) -> u8 { return x[0]; }
+func f(x: [MISSING]u8) -> u8 { return x[0]; }
 `
 	_, diags, err := Compile("bad_arr.kd", []byte(badArr))
 	if err == nil || !hasDiagCode(diags, "KD2015") {
@@ -186,7 +186,7 @@ pub func f(x: [MISSING]u8) -> u8 { return x[0]; }
 	badZeroArr := `
 pkg bad_zero
 const Z: usize = 0;
-pub func f(x: [Z]u8) -> u8 { return x[0]; }
+func f(x: [Z]u8) -> u8 { return x[0]; }
 `
 	_, diags, err = Compile("bad_zero.kd", []byte(badZeroArr))
 	if err == nil || !hasDiagCode(diags, "KD2015") {
@@ -195,9 +195,9 @@ pub func f(x: [Z]u8) -> u8 { return x[0]; }
 
 	badMut := `
 pkg bad_mut
-pub struct Counter { val: i64 }
-pub func (self: &mut Counter) inc() -> void { self.val = self.val + 1; }
-pub func f() -> void {
+struct Counter { val: i64 }
+func (self: &mut Counter) inc() -> void { self.val = self.val + 1; }
+func f() -> void {
     let c: Counter = Counter.{ val: 0 };
     c.inc();
 }

@@ -39,7 +39,7 @@ func TestLinearTypesAllNegativesKD3101ToKD3106(t *testing.T) {
 			code: "KD3101",
 			src: `pkg lin1
 linear struct Token { id: u64 }
-pub func leak() -> void {
+func leak() -> void {
     let t: Token = Token.{ id: 1 };
 }
 `,
@@ -49,7 +49,7 @@ pub func leak() -> void {
 			code: "KD3101",
 			src: `pkg lin1b
 linear struct Token { id: u64 }
-pub func overwrite() -> u64 {
+func overwrite() -> u64 {
     var t: Token = Token.{ id: 1 };
     t = Token.{ id: 2 };
     return t.id;
@@ -62,7 +62,7 @@ pub func overwrite() -> u64 {
 			src: `pkg lin2
 linear struct Conn { id: u64 }
 func close_conn(c: Conn) -> void {}
-pub func twice(c: Conn) -> void {
+func twice(c: Conn) -> void {
     close_conn(c);
     close_conn(c);
 }
@@ -74,17 +74,17 @@ pub func twice(c: Conn) -> void {
 			src: `pkg lin3
 @fsm(initial = Idle, terminal = "Done")
 @transition("Idle -> Auth", "Auth -> Done")
-pub enum ConnState : u8 { Idle = 0, Auth = 1, Done = 2 }
+enum ConnState : u8 { Idle = 0, Auth = 1, Done = 2 }
 
 @typestate(ConnState)
 linear struct Conn { fd: i64 }
 
 @transition("Auth -> Done")
-pub func finish(c: Conn) -> Conn {
+func finish(c: Conn) -> Conn {
     return c;
 }
 
-pub func bad() -> void {
+func bad() -> void {
     let c: Conn = Conn.{ fd: 1 };
     let c2: Conn = finish(c);
     let _x: i64 = c2.fd;
@@ -97,12 +97,12 @@ pub func bad() -> void {
 			src: `pkg lin4
 @fsm(initial = Open, terminal = "Closed")
 @transition("Open -> Closed")
-pub enum PortState : u8 { Open = 0, Closed = 1 }
+enum PortState : u8 { Open = 0, Closed = 1 }
 
 @typestate(PortState)
 linear struct Port { id: i64 }
 
-pub func forget_close() -> void {
+func forget_close() -> void {
     let p: Port = Port.{ id: 7 };
 }
 `,
@@ -111,7 +111,7 @@ pub func forget_close() -> void {
 			name: "KD3105_alt_cancel_unsafe_outer_mutation",
 			code: "KD3105",
 			src: `pkg lin5
-pub func unsafe_alt(ch: chan<i64>) -> i64 {
+func unsafe_alt(ch: chan<i64>) -> i64 {
     var n: i64 = 0;
     alt {
         v := <-ch => { n = v; }
@@ -126,7 +126,7 @@ pub func unsafe_alt(ch: chan<i64>) -> i64 {
 			code: "KD3106",
 			src: `pkg lin6
 linear struct BadRes { id: i64 }
-pub func (self: &mut BadRes) drop() -> void {
+func (self: &mut BadRes) drop() -> void {
     arena tmp(1KiB) {}
     assert(self.id >= 0);
 }
@@ -149,26 +149,26 @@ func TestTypestateLinearHandleValidAndAltCancelSafe(t *testing.T) {
 	const src = `pkg ts_ok
 @fsm(initial = Open, terminal = "Closed")
 @transition("Open -> Closed")
-pub enum ConnState : u8 { Open = 0, Closed = 1 }
+enum ConnState : u8 { Open = 0, Closed = 1 }
 
 @typestate(ConnState)
 linear struct Conn { fd: i64 }
 
-pub func (self: &mut Conn) drop() -> void {}
+func (self: &mut Conn) drop() -> void {}
 
 @transition("Open -> Closed")
-pub func close_conn(c: Conn) -> Conn {
+func close_conn(c: Conn) -> Conn {
     return c;
 }
 
-pub func happy() -> void {
+func happy() -> void {
     let c: Conn = Conn.{ fd: 4 };
     let closed: Conn = close_conn(c);
     let _done: Conn = closed;
 }
 
 @atomic_step
-pub func safe_alt_atomic(ch: chan<i64>) -> i64 {
+func safe_alt_atomic(ch: chan<i64>) -> i64 {
     var n: i64 = 0;
     alt {
         v := <-ch => { n = v; }
@@ -177,7 +177,7 @@ pub func safe_alt_atomic(ch: chan<i64>) -> i64 {
     return n;
 }
 
-pub func safe_alt_defer(ch: chan<i64>) -> i64 {
+func safe_alt_defer(ch: chan<i64>) -> i64 {
     var n: i64 = 0;
     alt {
         v := <-ch => {
@@ -206,12 +206,12 @@ linear struct Resource {
     id: i64,
 }
 
-pub func (self: &mut Resource) drop() -> void {
+func (self: &mut Resource) drop() -> void {
     println("DROP {}", self.id);
     self.id = 0;
 }
 
-pub func run_early_return(flag: bool) -> i64 {
+func run_early_return(flag: bool) -> i64 {
     var a: Resource = Resource.{ id: 1 };
     var b: Resource = Resource.{ id: 2 };
     if flag {
@@ -221,7 +221,7 @@ pub func run_early_return(flag: bool) -> i64 {
     return a.id + b.id + c.id;
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     let r: i64 = run_early_return(true);
     println("RES={}", r);
     return 0;

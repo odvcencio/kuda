@@ -104,7 +104,10 @@ func LowerToKuda(prog *Program) (string, error) {
 			params = append(params, "mut buf: []mut i64")
 		}
 		fmt.Fprintf(&b, "@budget(steps = %d)\n", gas)
-		fmt.Fprintf(&b, "pub func %s(%s) -> i64%s {\n", fnName, strings.Join(params, ", "), usesClause)
+		if fnName != "main" && len(fnName) > 0 && fnName[0] >= 'a' && fnName[0] <= 'z' {
+			fmt.Fprintf(&b, "@export(%q)\n", fnName)
+		}
+		fmt.Fprintf(&b, "func %s(%s) -> i64%s {\n", fnName, strings.Join(params, ", "), usesClause)
 
 		constRegs := collectSingleDefConstRegs(fn)
 		usedRegs := collectReadRegs(fn, constRegs)

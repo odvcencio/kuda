@@ -164,9 +164,6 @@ func writeEnumExplain(b *strings.Builder, e *ir.EnumDef) {
 
 func writeFuncExplain(b *strings.Builder, sig *FnSig) {
 	vis := "func"
-	if sig.Pub {
-		vis = "pub func"
-	}
 	params := make([]string, len(sig.Params))
 	for i, p := range sig.Params {
 		params[i] = fmt.Sprintf("%s: %s", p.RawName, p.Type)

@@ -1092,7 +1092,7 @@ func (s *Server) definition(uri string, pos Position) (*Location, error) {
 	}
 	ident := w.Text(node)
 
-	// 1. Scoped or qualified identifier (`pkg_00.compute_fn0`, `core.clamp_i64`, or `Enum.Variant`) and struct field (`frame.seq`).
+	// 1. Scoped or qualified identifier (`pkg_00.compute_fn0`, `core.ClampI64`, or `Enum.Variant`) and struct field (`frame.seq`).
 	if parent := node.Parent(); parent != nil {
 		switch w.Type(parent) {
 		case "scoped_identifier":
@@ -1209,7 +1209,7 @@ func findLocalInFn(fnNode *gts.Node, ident string, limitByte uint32, w *walk.Wal
 						}
 					}
 				}
-			case "param", "let_stmt", "var_stmt", "arena_stmt":
+			case "param", "var_spec", "arena_stmt":
 				if nm := w.Field(n, "name"); nm != nil && w.Text(nm) == ident {
 					found = nm
 					if w.Type(n) == "arena_stmt" {
@@ -1266,7 +1266,7 @@ func findLocalBindingNode(fnNode *gts.Node, ident string, limitByte uint32, w *w
 						declTyp = ""
 					}
 				}
-			case "let_stmt", "var_stmt":
+			case "var_spec":
 				if nm := w.Field(n, "name"); nm != nil && w.Text(nm) == ident {
 					nameNode, initNode = nm, w.Field(n, "value")
 					if tp := w.Field(n, "type"); tp != nil {

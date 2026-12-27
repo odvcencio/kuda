@@ -23,7 +23,7 @@ type CompletionList struct {
 }
 
 var kudaKeywords = []string{
-	"pkg", "module", "import", "as", "pub", "func", "extern", "struct", "enum",
+	"pkg", "module", "import", "as", "func", "extern", "struct", "enum",
 	"trait", "impl", "for", "linear",
 	"cap", "at", "file", "dir", "const", "var", "type", "let", "mut",
 	"if", "else", "guard", "match", "while", "in", "return", "fail",
@@ -311,7 +311,7 @@ func (s *Server) completion(uri string, pos Position) (CompletionList, error) {
 		gts.Walk(fnNode, func(n *gts.Node, _ int) gts.WalkAction {
 			if n.StartByte() < byteOff {
 				switch w.Type(n) {
-				case "param", "let_stmt", "var_stmt", "arena_stmt":
+				case "param", "var_spec", "arena_stmt":
 					if nm := w.Field(n, "name"); nm != nil {
 						det := ""
 						if tp := w.Field(n, "type"); tp != nil {

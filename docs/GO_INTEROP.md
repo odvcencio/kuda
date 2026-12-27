@@ -29,20 +29,20 @@ pkg kernels::interop;
 
 @wire(size=24, align=4)
 @derive(Eq, Wire)
-pub struct GsxmHeader {
-    pub magic:        u32le = 0x4d58_5347,
-    pub version:      u16le = 1,
-    pub opcode:       u16le,
-    pub request_id:   u32le,
-    pub payload_size: u32le,
-    pub status:       i32le,
-    pub flags:        u32le,
+struct GsxmHeader {
+    magic:        u32le = 0x4d58_5347,
+    version:      u16le = 1,
+    opcode:       u16le,
+    request_id:   u32le,
+    payload_size: u32le,
+    status:       i32le,
+    flags:        u32le,
 }
 
 @target(gopkg, c23)
 @assert_fact(allocates == none)
 @assert_fact(vectorized == true)
-pub fn dot_f32(a: []f32, b: []f32, n: usize) -> f32 {
+fn dot_f32(a: []f32, b: []f32, n: usize) -> f32 {
     var sum: f32 = 0.0f32;
     for i in 0..n {
         sum += a[i] * b[i];

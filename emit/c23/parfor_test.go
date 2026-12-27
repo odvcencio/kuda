@@ -19,22 +19,22 @@ func TestParForChunkWorkers(t *testing.T) {
 	}
 	const src = `pkg chunks
 @budget(threads = 3)
-pub func fill(out: []mut i64, lo: i64, hi: i64, bias: i64) -> void {
+func Fill(out: []mut i64, lo: i64, hi: i64, bias: i64) -> void {
     par for i in lo..=hi {
         if i < 0 { continue; }
         let v: i64 = i * 7 + bias;
         out[i] = out[i] + v;
     }
 }
-pub func main() -> i32 {
+func main() -> i32 {
     var data: [10000]i64;
     let bias: i64 = 9;
     par for i in 0..10000 {
         data[i] = (i as i64) + bias;
     }
-    fill(data, -3, 9999, 11);
-    fill(data, 4, 3, 999);
-    fill(data, 0, 0, 5);
+    Fill(data, -3, 9999, 11);
+    Fill(data, 4, 3, 999);
+    Fill(data, 0, 0, 5);
     if data[0] != 25 { return 2; }
     for i in 1..10000 {
         if data[i] != (i as i64) * 8 + 20 { return 1; }

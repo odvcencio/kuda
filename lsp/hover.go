@@ -257,7 +257,7 @@ func (s *Server) hover(uri string, pos Position) (*Hover, error) {
 		}
 	}
 
-	// Scoped or qualified identifier (`core.clamp_i64`, `Enum.Variant`, `std.core`, `pkg_00.fn0`)
+	// Scoped or qualified identifier (`core.ClampI64`, `Enum.Variant`, `std.core`, `pkg_00.fn0`)
 	// and struct field or inherent method hover (`hdr.magic`, `b.sum_items()`).
 	if parent := node.Parent(); parent != nil {
 		pt := w.Type(parent)

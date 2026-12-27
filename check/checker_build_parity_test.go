@@ -85,123 +85,123 @@ func TestCheckerVsBuildParityNegativeFixtures(t *testing.T) {
 	}{
 		{
 			name: "unused_bare_import",
-			src:  "pkg p\nimport std.math\npub func main() -> i32 { return 0 }\n",
+			src:  "pkg p\nimport std.math\nfunc main() -> i32 { return 0 }\n",
 		},
 		{
 			name: "unused_alias_import",
-			src:  "pkg p\nimport std.math as m\npub func main() -> i32 { return 0 }\n",
+			src:  "pkg p\nimport std.math as m\nfunc main() -> i32 { return 0 }\n",
 		},
 		{
 			name: "unused_item_import",
-			src:  "pkg p\nimport std.crypto.{sha256}\npub func main() -> i32 { return 0 }\n",
+			src:  "pkg p\nimport std.crypto.{Sha256}\nfunc main() -> i32 { return 0 }\n",
 		},
 		{
 			name: "null_init_global_array",
-			src:  "pkg p\nvar buf: [4]u32 = null\npub func main() -> i32 { return 0 }\n",
+			src:  "pkg p\nvar buf: [4]u32 = null\nfunc main() -> i32 { return 0 }\n",
 		},
 		{
 			name: "null_init_local_array",
-			src:  "pkg p\npub func main() -> i32 {\n    var buf: [4]u32 = null\n    return 0\n}\n",
+			src:  "pkg p\nfunc main() -> i32 {\n    var buf: [4]u32 = null\n    return 0\n}\n",
 		},
 		{
 			name: "guard_non_diverging_else",
-			src:  "pkg p\npub func f(x: i32) -> i32 {\n    guard x > 0 else {\n        let _y: i32 = 1\n    }\n    return x\n}\n",
+			src:  "pkg p\nfunc f(x: i32) -> i32 {\n    guard x > 0 else {\n        let _y: i32 = 1\n    }\n    return x\n}\n",
 		},
 		{
 			name: "guard_partial_if_else",
-			src:  "pkg p\npub func f(x: i32) -> i32 {\n    guard x > 0 else {\n        if x < -10 {\n            return -1\n        }\n    }\n    return x\n}\n",
+			src:  "pkg p\nfunc f(x: i32) -> i32 {\n    guard x > 0 else {\n        if x < -10 {\n            return -1\n        }\n    }\n    return x\n}\n",
 		},
 		{
 			name: "u8_literal_overflow",
-			src:  "pkg p\npub func f() -> u8 {\n    let x: u8 = 300\n    return x\n}\n",
+			src:  "pkg p\nfunc f() -> u8 {\n    let x: u8 = 300\n    return x\n}\n",
 		},
 		{
 			name: "u8_literal_negative",
-			src:  "pkg p\npub func f() -> u8 {\n    let x: u8 = -1\n    return x\n}\n",
+			src:  "pkg p\nfunc f() -> u8 {\n    let x: u8 = -1\n    return x\n}\n",
 		},
 		{
 			name: "i8_literal_overflow",
-			src:  "pkg p\npub func f() -> i8 {\n    let x: i8 = 128\n    return x\n}\n",
+			src:  "pkg p\nfunc f() -> i8 {\n    let x: i8 = 128\n    return x\n}\n",
 		},
 		{
 			name: "i8_literal_underflow",
-			src:  "pkg p\npub func f() -> i8 {\n    let x: i8 = -129\n    return x\n}\n",
+			src:  "pkg p\nfunc f() -> i8 {\n    let x: i8 = -129\n    return x\n}\n",
 		},
 		{
 			name: "soa_element_addr",
-			src:  "pkg p\n@soa struct Pt { x: u32, y: u32 }\nvar pts: [4]Pt\npub func f() -> i32 {\n    let _p = &pts[0]\n    return 0\n}\n",
+			src:  "pkg p\n@soa struct Pt { x: u32, y: u32 }\nvar pts: [4]Pt\nfunc f() -> i32 {\n    let _p = &pts[0]\n    return 0\n}\n",
 		},
 		{
 			name: "soa_element_mut_addr",
-			src:  "pkg p\n@soa struct Pt { x: u32, y: u32 }\nvar pts: [4]Pt\npub func f() -> i32 {\n    let _p = &mut pts[0]\n    return 0\n}\n",
+			src:  "pkg p\n@soa struct Pt { x: u32, y: u32 }\nvar pts: [4]Pt\nfunc f() -> i32 {\n    let _p = &mut pts[0]\n    return 0\n}\n",
 		},
 		{
 			name: "par_for_outer_scalar_race",
-			src:  "pkg p\npub func f() -> i32 {\n    var total: i64 = 0\n    par for i in 0..4 {\n        total += i as i64\n    }\n    return total as i32\n}\n",
+			src:  "pkg p\nfunc f() -> i32 {\n    var total: i64 = 0\n    par for i in 0..4 {\n        total += i as i64\n    }\n    return total as i32\n}\n",
 		},
 		{
 			name: "par_for_outer_field_race",
-			src:  "pkg p\nstruct S { count: i64 }\npub func f() -> i32 {\n    var s: S = S.{ count: 0 }\n    par for _i in 0..4 {\n        s.count += 1\n    }\n    return s.count as i32\n}\n",
+			src:  "pkg p\nstruct S { count: i64 }\nfunc f() -> i32 {\n    var s: S = S.{ count: 0 }\n    par for _i in 0..4 {\n        s.count += 1\n    }\n    return s.count as i32\n}\n",
 		},
 		{
 			name: "par_for_outer_array_bad_index",
-			src:  "pkg p\npub func f() -> i32 {\n    var arr: [4]i64\n    par for i in 0..4 {\n        arr[0] = i as i64\n    }\n    return arr[0] as i32\n}\n",
+			src:  "pkg p\nfunc f() -> i32 {\n    var arr: [4]i64\n    par for i in 0..4 {\n        arr[0] = i as i64\n    }\n    return arr[0] as i32\n}\n",
 		},
 		{
 			name: "private_main_cap_bypass",
 			src:  "pkg p\nfunc main() ! uses /io/stdout:wo {\n    arena a(1KiB) {\n        let _d = fs.read_file(a, \"/etc/hostname\")?\n    }\n}\n",
 		},
 		{
-			name: "pub_fn_missing_fs_cap",
-			src:  "pkg p\npub func read_it() ! {\n    arena a(1KiB) {\n        let _d = fs.read_file(a, \"/etc/hostname\")?\n    }\n}\n",
+			name: "exported_fn_missing_fs_cap",
+			src:  "pkg p\nfunc ReadIt() ! {\n    arena a(1KiB) {\n        let _d = fs.read_file(a, \"/etc/hostname\")?\n    }\n}\n",
 		},
 		{
 			name: "unknown_struct_field_read",
-			src:  "pkg p\nstruct S { x: i32 }\npub func f(s: S) -> i32 {\n    return s.nope\n}\n",
+			src:  "pkg p\nstruct S { x: i32 }\nfunc f(s: S) -> i32 {\n    return s.nope\n}\n",
 		},
 		{
 			name: "unknown_struct_lit_field",
-			src:  "pkg p\nstruct S { x: i32 }\npub func f() -> S {\n    return S.{ nope: 1 }\n}\n",
+			src:  "pkg p\nstruct S { x: i32 }\nfunc f() -> S {\n    return S.{ nope: 1 }\n}\n",
 		},
 		{
 			name: "unknown_slice_field",
-			src:  "pkg p\npub func f(s: []u8) -> usize {\n    return s.nope\n}\n",
+			src:  "pkg p\nfunc f(s: []u8) -> usize {\n    return s.nope\n}\n",
 		},
 		{
 			name: "unknown_method_call",
-			src:  "pkg p\npub func f(x: i64) -> i64 {\n    return x.bogus()\n}\n",
+			src:  "pkg p\nfunc f(x: i64) -> i64 {\n    return x.bogus()\n}\n",
 		},
 		{
 			name: "wrong_arity_call",
-			src:  "pkg p\nfunc add(a: i32, b: i32) -> i32 { return a + b }\npub func f() -> i32 {\n    return add(1)\n}\n",
+			src:  "pkg p\nfunc add(a: i32, b: i32) -> i32 { return a + b }\nfunc f() -> i32 {\n    return add(1)\n}\n",
 		},
 		{
 			name: "immutable_let_reassign",
-			src:  "pkg p\npub func f() -> i32 {\n    let x: i32 = 1\n    x = 2\n    return x\n}\n",
+			src:  "pkg p\nfunc f() -> i32 {\n    let x: i32 = 1\n    x = 2\n    return x\n}\n",
 		},
 		{
 			name: "unknown_free_function",
-			src:  "pkg p\npub func f() -> i32 {\n    return does_not_exist(1)\n}\n",
+			src:  "pkg p\nfunc f() -> i32 {\n    return does_not_exist(1)\n}\n",
 		},
 		{
 			name: "unknown_struct_literal",
-			src:  "pkg p\npub func f() -> i32 {\n    let _s = MissingStruct.{ x: 1 }\n    return 0\n}\n",
+			src:  "pkg p\nfunc f() -> i32 {\n    let _s = MissingStruct.{ x: 1 }\n    return 0\n}\n",
 		},
 		{
 			name: "index_non_indexable",
-			src:  "pkg p\npub func f(x: i32) -> i32 {\n    return x[0]\n}\n",
+			src:  "pkg p\nfunc f(x: i32) -> i32 {\n    return x[0]\n}\n",
 		},
 		{
 			name: "recv_non_channel",
-			src:  "pkg p\npub func f(x: i32) -> i32 {\n    return <-x\n}\n",
+			src:  "pkg p\nfunc f(x: i32) -> i32 {\n    return <-x\n}\n",
 		},
 		{
 			name: "call_non_callable",
-			src:  "pkg p\npub func f(x: i32) -> i32 {\n    return x()\n}\n",
+			src:  "pkg p\nfunc f(x: i32) -> i32 {\n    return x()\n}\n",
 		},
 		{
 			name: "iterate_non_iterable",
-			src:  "pkg p\npub func f(x: i32) -> i32 {\n    for _item in x {\n        return 1\n    }\n    return 0\n}\n",
+			src:  "pkg p\nfunc f(x: i32) -> i32 {\n    for _item in x {\n        return 1\n    }\n    return 0\n}\n",
 		},
 	}
 

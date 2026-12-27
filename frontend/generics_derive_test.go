@@ -16,43 +16,43 @@ func TestGenericsMonomorphizationAndC23Execution(t *testing.T) {
 pkg gen_demo
 
 @derive(Eq, Debug)
-pub struct Box<T> {
-    pub value: T,
+struct Box<T> {
+    value: T,
 }
 
 @derive(Eq)
-pub struct Pair<A, B> {
-    pub first: A,
-    pub second: B,
+struct Pair<A, B> {
+    first: A,
+    second: B,
 }
 
-pub enum Either<L, R> {
+enum Either<L, R> {
     Left(L),
     Right(R),
 }
 
 type I64Box = Box<i64>;
 
-pub func pick_max<T>(a: T, b: T) -> T {
+func pick_max<T>(a: T, b: T) -> T {
     if a > b {
         return a;
     }
     return b;
 }
 
-pub func pick_max_plus<T>(a: T, b: T) -> T {
+func pick_max_plus<T>(a: T, b: T) -> T {
     return pick_max(a, b);
 }
 
-pub func unbox<T>(b: Box<T>) -> T {
+func unbox<T>(b: Box<T>) -> T {
     return b.value;
 }
 
-pub func wrap_pair<A, B>(a: A, b: B) -> Pair<B, A> {
+func wrap_pair<A, B>(a: A, b: B) -> Pair<B, A> {
     return Pair.{ first: b, second: a };
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     let m_i: i64 = pick_max(12i64, 42i64);
     let m_i2: i64 = pick_max_plus(7i64, 19i64);
     let m_f: f64 = pick_max(1.5f64, 3.25f64);
@@ -129,8 +129,8 @@ func TestGenericsErrorDiagnostics(t *testing.T) {
 	// 1. Conflicting inferred types for T (KD2502).
 	conflict := `
 pkg gen_err
-pub func same<T>(a: T, b: T) -> T { return a; }
-pub func f(x: i64, y: bool) -> i64 { return same(x, y); }
+func same<T>(a: T, b: T) -> T { return a; }
+func f(x: i64, y: bool) -> i64 { return same(x, y); }
 `
 	_, diags, err := Compile("conflict.kd", []byte(conflict))
 	if err == nil || !hasDiagCode(diags, "KD2502") {
@@ -140,8 +140,8 @@ pub func f(x: i64, y: bool) -> i64 { return same(x, y); }
 	// 2. Arity mismatch (KD2501).
 	arity := `
 pkg gen_arity
-pub struct Box<T> { pub val: T, }
-pub func f(b: Box<i64, bool>) -> i64 { return 0; }
+struct Box<T> { val: T, }
+func f(b: Box<i64, bool>) -> i64 { return 0; }
 `
 	_, diags, err = Compile("arity.kd", []byte(arity))
 	if err == nil || !hasDiagCode(diags, "KD2501") {
@@ -151,8 +151,8 @@ pub func f(b: Box<i64, bool>) -> i64 { return 0; }
 	// 3. Rule 2 still rejects second-class borrowed ref inside instantiated Box<&u32> (KD3001).
 	borrowInBox := `
 pkg gen_borrow
-pub struct Box<T> { pub val: T, }
-pub func f(b: Box<&u32>) -> u32 { return 0; }
+struct Box<T> { val: T, }
+func f(b: Box<&u32>) -> u32 { return 0; }
 `
 	_, diags, err = Compile("borrow.kd", []byte(borrowInBox))
 	if err == nil || !hasDiagCode(diags, "KD3001") {
@@ -162,8 +162,8 @@ pub func f(b: Box<&u32>) -> u32 { return 0; }
 	// 4. Exhaustive match check works on instantiated generic enum (KD2301).
 	nonExh := `
 pkg gen_match
-pub enum Either<L, R> { Left(L), Right(R), }
-pub func f(e: Either<i64, bool>) -> i64 {
+enum Either<L, R> { Left(L), Right(R), }
+func f(e: Either<i64, bool>) -> i64 {
     return match e {
         Either.Left(x) => 1,
     };
@@ -181,22 +181,22 @@ pkg derive_demo
 
 @wire(size = 16, align = 4)
 @derive(Eq, Wire, Debug, Json)
-pub struct Packet {
-    pub id: u32le,
-    pub temp: i32le,
-    pub ok: bool,
-    pub pad: [7]u8,
+struct Packet {
+    id: u32le,
+    temp: i32le,
+    ok: bool,
+    pad: [7]u8,
 }
 
 @repr(u8)
 @derive(Eq, Debug, Json)
-pub enum Status : u8 {
+enum Status : u8 {
     Idle(0),
     Active(1),
     Failed(2),
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     let p1: Packet = Packet.{ id: 42, temp: -7, ok: true, pad: [0, 0, 0, 0, 0, 0, 0] };
     let p2: Packet = Packet.{ id: 42, temp: -7, ok: true, pad: [0, 0, 0, 0, 0, 0, 0] };
     let p3: Packet = Packet.{ id: 99, temp: 12, ok: false, pad: [0, 0, 0, 0, 0, 0, 0] };

@@ -9,7 +9,7 @@ import (
 
 func TestMIRIParFor(t *testing.T) {
 	mod := compileBridgeFixture(t, `pkg loops
-pub func first(lo: i64, hi: i64) -> i64 {
+func First(lo: i64, hi: i64) -> i64 {
     par for i in lo..=hi {
         if i == 0 { continue; }
         if i == 2 { break; }
@@ -17,11 +17,11 @@ pub func first(lo: i64, hi: i64) -> i64 {
     }
     return 99;
 }
-pub func empty(lo: i64, hi: i64) -> i64 {
+func Empty(lo: i64, hi: i64) -> i64 {
     par for i in lo..hi { return i; }
     return 99;
 }
-pub func high(lo: u64, hi: u64) -> u64 {
+func High(lo: u64, hi: u64) -> u64 {
     par for i in lo..=hi {
         if i != hi { continue; }
         return i;
@@ -33,7 +33,7 @@ pub func high(lo: u64, hi: u64) -> u64 {
 		name         string
 		lo, hi, want int64
 	}{
-		{"first", 0, 1, 1}, {"first", -3, 0, -3}, {"first", 2, 5, 99}, {"first", 4, 3, 99}, {"empty", 1, 1, 99},
+		{"First", 0, 1, 1}, {"First", -3, 0, -3}, {"First", 2, 5, 99}, {"First", 4, 3, 99}, {"Empty", 1, 1, 99},
 	} {
 		args := []verify.MiriValue{{Kind: verify.MiriInt, Int: tc.lo}, {Kind: verify.MiriInt, Int: tc.hi}}
 		r, err := verify.EvalMIRI(mod, tc.name, args, verify.MiriConfig{MaxSteps: 50})
@@ -42,7 +42,7 @@ pub func high(lo: u64, hi: u64) -> u64 {
 		}
 	}
 	args := []verify.MiriValue{{Kind: verify.MiriUint, Uint: math.MaxInt64}, {Kind: verify.MiriUint, Uint: math.MaxInt64 + 1}}
-	r, err := verify.EvalMIRI(mod, "high", args, verify.MiriConfig{MaxSteps: 50})
+	r, err := verify.EvalMIRI(mod, "High", args, verify.MiriConfig{MaxSteps: 50})
 	if err != nil || !r.OK || r.Value.Uint != math.MaxInt64+1 {
 		t.Fatalf("%+v %v", r, err)
 	}
@@ -50,7 +50,7 @@ pub func high(lo: u64, hi: u64) -> u64 {
 
 func TestMIRIParForIndexedWrites(t *testing.T) {
 	m := compileBridgeFixture(t, `pkg loops
-pub func fill() -> i64 {
+func Fill() -> i64 {
     arena a(16KiB) {
         let buf: []mut u8 = arena.alloc_bytes(a, 10000);
         par for i in 0..10000 {
@@ -65,7 +65,7 @@ pub func fill() -> i64 {
 `, 8)
 	steps := 0
 	for range 2 {
-		r, err := verify.EvalMIRI(m, "fill", nil, verify.MiriConfig{})
+		r, err := verify.EvalMIRI(m, "Fill", nil, verify.MiriConfig{})
 		if err != nil || !r.OK || r.Value.Int != 0 || (steps != 0 && steps != r.Steps) {
 			t.Fatalf("%+v %v", r, err)
 		}

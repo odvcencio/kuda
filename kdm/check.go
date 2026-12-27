@@ -593,11 +593,11 @@ func checkFnCaps(fn *FnDecl, effective []ir.UsesRow, kdModules map[string]*KDMod
 				if kfn == nil {
 					add("KD6009", "error", x.Span,
 						fmt.Sprintf("module %q does not define function %q", km.Alias, calleeName),
-						fmt.Sprintf("Export a matching `pub func` from %s.", km.Path))
+						fmt.Sprintf("Export a matching capitalized `func` from %s.", km.Path))
 				} else if !kfn.Pub {
 					add("KD6009", "error", x.Span,
 						fmt.Sprintf("function %s is private in %q", calleeName, km.Alias),
-						fmt.Sprintf("Mark %s as `pub func` in %s.", kfn.Name, km.Path))
+						fmt.Sprintf("Capitalize %s in %s to export it.", kfn.Name, km.Path))
 				} else {
 					if len(x.Args) != len(kfn.Params) {
 						add("KD6009", "error", x.Span,

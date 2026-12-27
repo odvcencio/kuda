@@ -41,7 +41,7 @@ func TestAuditDetectsPhase15MemfsAndStrayHookScripts(t *testing.T) {
 	if err := os.MkdirAll(kudacDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(kudacDir, "bad.kd"), []byte("pkg kudac\npub func f() -> void {\n    memfs.open(\"/x\", 0);\n}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(kudacDir, "bad.kd"), []byte("pkg kudac\nfunc F() -> void {\n    memfs.open(\"/x\", 0);\n}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(tmp, "build.rs"), []byte("func main() {}\n"), 0o644); err != nil {
@@ -78,7 +78,7 @@ func TestAuditDetectsPhase15MemfsAndStrayHookScripts(t *testing.T) {
 func TestWave18WatchOutAndElseBranchFixes(t *testing.T) {
 	// 1. KD7004: combined mount + entry depth 4 must fail, and non-7-verb mode must fail.
 	badCap := `pkg cap4
-pub cap TooDeep at "/a/b" {
+cap TooDeep at "/a/b" {
     file "c/d": ro u32,
 }
 `
@@ -92,7 +92,7 @@ pub cap TooDeep at "/a/b" {
 
 	// 2. KD7001: constant path alias + FID alias + scene3d Go GPU loop.
 	aliasGPU := `pkg gpu_alias
-pub func loop_alias() -> i32 uses /gpu/buf:rw {
+func LoopAlias() -> i32 uses /gpu/buf:rw {
     let p: str = "/gpu/buf/0";
     let fd: Fid = plan9.open(p, 2);
     let fd2: Fid = fd;
@@ -116,7 +116,7 @@ pub func loop_alias() -> i32 uses /gpu/buf:rw {
 	if err := os.MkdirAll(s3d, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(s3d, "bad_gpu.go"), []byte("package scene3d\nfunc f() { for i := 0; i < 4; i++ { p9.Write(\"/gpu/buf/0\") } }\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(s3d, "bad_gpu.go"), []byte("package scene3d\nfunc F() { for i := 0; i < 4; i++ { p9.Write(\"/gpu/buf/0\") } }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	repS3D, err := AuditRepoArchitecture(tmpRepo)
@@ -165,7 +165,7 @@ pub func loop_alias() -> i32 uses /gpu/buf:rw {
 
 	// 4. KD7010: local read strictly inside else branch must NOT trigger unused-local.
 	elseUse := `pkg else_use
-pub func choose(flag: bool) -> i64 {
+func Choose(flag: bool) -> i64 {
     let fallback: i64 = 42;
     if flag {
         return 1;

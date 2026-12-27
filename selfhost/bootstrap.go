@@ -131,27 +131,27 @@ const RAW_BUF: Bytes = 1MiB + 512B;
 var trace_val: i64 = 0;
 
 @wire(size = 8, align = 4)
-pub struct PairPacket {
+struct PairPacket {
     id: u32 = 7,
     value: u32 = 0,
 }
 
-pub enum OpKind : i32 {
+enum OpKind : i32 {
     Fib = 1,
     Sum = 2,
 }
 
-pub func push_trace(d: i64) -> void {
+func push_trace(d: i64) -> void {
     trace_val = trace_val * 10 + d;
 }
 
 @requires(n > 0)
 @requires("d != 0")
-pub func checked_scale(n: i32, d: i32) -> i64 {
+func checked_scale(n: i32, d: i32) -> i64 {
     return ((n as i64) * 10) / (d as i64);
 }
 
-pub func test_defer(flag: i32) -> i64 {
+func test_defer(flag: i32) -> i64 {
     defer push_trace(1);
     defer push_trace(2);
     {
@@ -165,7 +165,7 @@ pub func test_defer(flag: i32) -> i64 {
     return 0;
 }
 
-pub func fib_iter(n: i32) -> i64 {
+func fib_iter(n: i32) -> i64 {
     var a: i64 = 0;
     var b: i64 = 1;
     for i in 0..n {
@@ -176,7 +176,7 @@ pub func fib_iter(n: i32) -> i64 {
     return a;
 }
 
-pub func eval_op(op: OpKind, n: i32) -> i64 {
+func eval_op(op: OpKind, n: i32) -> i64 {
     var out: i64 = 0;
     match op {
         OpKind.Fib => { out = fib_iter(n); }
@@ -189,7 +189,7 @@ pub func eval_op(op: OpKind, n: i32) -> i64 {
     return out;
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     var nums: [4]i64;
     nums[0] = eval_op(OpKind.Fib, 10);
     nums[1] = eval_op(OpKind.Fib, 15);
@@ -235,11 +235,11 @@ const defaultNovelExpectedStdout = "fib10=55 fib15=610 sum10=55 pkt=742 defer=93
 const defaultContractTrapProgram = `module contract_trap_test;
 
 @requires(n > 0)
-pub func positive_double(n: i32) -> i32 {
+func positive_double(n: i32) -> i32 {
     return n * 2;
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     return positive_double(0);
 }
 `
@@ -248,7 +248,7 @@ const defaultDogfoodProgram = `module kdgrep_fsm_dogfood;
 
 @fsm(initial = Idle, terminal = "Done | Failed")
 @transition("Idle -> Scanning", "Scanning -> Matched | Done | Failed", "Matched -> Scanning | Done")
-pub enum ScanState : u8 {
+enum ScanState : u8 {
     Idle = 0,
     Scanning = 1,
     Matched = 2,
@@ -256,7 +256,7 @@ pub enum ScanState : u8 {
     Failed = 4,
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     if os.argc() < 4 {
         eprintln("usage: kdgrep <pattern> <in_file> <out_file>");
         return 2;
@@ -629,9 +629,9 @@ func RunBootstrap(ctx context.Context, opts BootstrapOptions) (*BootstrapReport,
 			name string
 			src  string
 		}{
-			{"syntax", "pub func broken( -> i32 { return 1; }\n"},
-			{"undefined_ident", "pub func main() -> i32 { return missing_var; }\n"},
-			{"wire_size_mismatch", "@wire(size = 4, align = 4)\npub struct Bad { a: u32, b: u32 }\npub func main() -> i32 { return 0; }\n"},
+			{"syntax", "func broken( -> i32 { return 1; }\n"},
+			{"undefined_ident", "func main() -> i32 { return missing_var; }\n"},
+			{"wire_size_mismatch", "@wire(size = 4, align = 4)\nstruct Bad { a: u32, b: u32 }\nfunc main() -> i32 { return 0; }\n"},
 		}
 		allOK := true
 		for _, tc := range negCases {

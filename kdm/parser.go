@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/odvcencio/kuda/ir"
 )
@@ -162,31 +164,30 @@ func (p *parser) parseFile() *File {
 			}
 			continue
 		}
-		pub := false
 		island := false
 		action := false
 		if p.matchKeyword("pub") {
-			pub = true
+			p.errAt(posBefore, p.pos, "keyword 'pub' has been removed", "Export symbols by capitalizing their name (Go-style capitalization), e.g. `component Name` or `func Foo`.")
 			p.skipWSComments()
 		}
 		if p.matchKeyword("@action") {
 			action = true
 			p.skipWSComments()
-			if !pub && p.matchKeyword("pub") {
-				pub = true
+			if p.matchKeyword("pub") {
+				p.errAt(p.pos-3, p.pos, "keyword 'pub' has been removed", "Export actions by capitalizing their name, e.g. `@action func CreateOrder(...)`.")
 				p.skipWSComments()
 			}
 		} else if p.matchKeyword("@island") {
 			island = true
 			p.skipWSComments()
-			if !pub && p.matchKeyword("pub") {
-				pub = true
+			if p.matchKeyword("pub") {
+				p.errAt(p.pos-3, p.pos, "keyword 'pub' has been removed", "Export components by capitalizing their name, e.g. `@island component Name(...)`.")
 				p.skipWSComments()
 			}
 		}
 		if action {
 			if p.peekKeyword("func") {
-				fn := p.parseFnDecl(pub)
+				fn := p.parseFnDecl()
 				if fn != nil {
 					f.Actions = append(f.Actions, &ActionDecl{
 						Pub:      fn.Pub,
@@ -200,20 +201,20 @@ func (p *parser) parseFile() *File {
 					})
 				}
 			} else {
-				p.errAt(posBefore, p.pos, "expected 'func' after @action", "Declare server actions as `pub @action func create_order(...) uses /fs/orders:rw { ... }`.")
+				p.errAt(posBefore, p.pos, "expected 'func' after @action", "Declare server actions as `@action func CreateOrder(...) uses /fs/orders:rw { ... }`.")
 				p.skipToSync()
 			}
 			continue
 		}
 		if p.matchKeyword("component") {
-			comp := p.parseComponent(posBefore, pub, island)
+			comp := p.parseComponent(posBefore, island)
 			if comp != nil {
 				f.Components = append(f.Components, comp)
 			}
 			continue
 		}
-		if pub || island {
-			p.errAt(posBefore, p.pos, "expected 'component' after modifier", "Declare components as `pub component Name(...) { ... }` or `@island component Name(...) uses /dom/...:rw { ... }`.")
+		if island {
+			p.errAt(posBefore, p.pos, "expected 'component' after modifier", "Declare components as `component Name(...) { ... }` or `@island component Name(...) uses /dom/...:rw { ... }`.")
 			p.skipToSync()
 			continue
 		}
@@ -344,7 +345,7 @@ func (p *parser) parseUsesRows() []ir.UsesRow {
 	return rows
 }
 
-func (p *parser) parseComponent(start int, pub, island bool) *ComponentDecl {
+func (p *parser) parseComponent(start int, island bool) *ComponentDecl {
 	p.skipWSComments()
 	name, ok := p.readIdent()
 	if !ok {
@@ -353,7 +354,7 @@ func (p *parser) parseComponent(start int, pub, island bool) *ComponentDecl {
 		return nil
 	}
 	comp := &ComponentDecl{
-		Pub:    pub,
+		Pub:    isExportedKDMName(name),
 		Island: island,
 		Name:   name,
 	}
@@ -418,20 +419,19 @@ func (p *parser) parseComponent(start int, pub, island bool) *ComponentDecl {
 			(p.startsWith("@ensures") && !isIdentChar(byteAt(p.src, p.pos+len("@ensures")))) {
 			specs := p.parseContractSpecs()
 			p.skipWSComments()
-			pubFn := false
 			if p.matchKeyword("pub") {
-				pubFn = true
+				p.errAt(p.pos-3, p.pos, "keyword 'pub' has been removed", "Export functions by capitalizing their name (Go-style capitalization).")
 				p.skipWSComments()
 			}
 			if p.peekKeyword("func") {
-				if d := p.parseFnDecl(pubFn); d != nil {
+				if d := p.parseFnDecl(); d != nil {
 					d.Specs = append(specs, d.Specs...)
 					comp.Decls = append(comp.Decls, d)
 				}
 			} else if p.peekKeyword("fn") {
 				p.errAt(p.pos, p.pos+2, "legacy 'fn' keyword has been removed", "Use 'func' instead of 'fn'.")
 				p.matchKeyword("fn")
-				_ = p.parseFnDeclBody(p.pos-2, pubFn)
+				_ = p.parseFnDeclBody(p.pos - 2)
 			} else {
 				p.errAt(p.pos, p.pos, "expected 'func' after @requires/@ensures annotation", "Attach @requires(...) / @ensures(...) directly before a component `func` handler.")
 			}
@@ -439,22 +439,24 @@ func (p *parser) parseComponent(start int, pub, island bool) *ComponentDecl {
 		}
 		if p.peekKeyword("pub") && p.peekAfterKeyword("pub", "func") {
 			p.matchKeyword("pub")
+			p.errAt(p.pos-3, p.pos, "keyword 'pub' has been removed", "Export functions by capitalizing their name (Go-style capitalization).")
 			p.skipWSComments()
-			if d := p.parseFnDecl(true); d != nil {
+			if d := p.parseFnDecl(); d != nil {
 				comp.Decls = append(comp.Decls, d)
 			}
 			continue
 		}
 		if p.peekKeyword("pub") && p.peekAfterKeyword("pub", "fn") {
 			p.matchKeyword("pub")
+			p.errAt(p.pos-3, p.pos, "keyword 'pub' has been removed", "Export functions by capitalizing their name (Go-style capitalization).")
 			p.skipWSComments()
 			p.errAt(p.pos, p.pos+2, "legacy 'fn' keyword has been removed", "Use 'func' instead of 'fn'.")
 			p.matchKeyword("fn")
-			_ = p.parseFnDeclBody(p.pos-2, true)
+			_ = p.parseFnDeclBody(p.pos - 2)
 			continue
 		}
 		if p.peekKeyword("func") {
-			if d := p.parseFnDecl(false); d != nil {
+			if d := p.parseFnDecl(); d != nil {
 				comp.Decls = append(comp.Decls, d)
 			}
 			continue
@@ -462,7 +464,7 @@ func (p *parser) parseComponent(start int, pub, island bool) *ComponentDecl {
 		if p.peekKeyword("fn") {
 			p.errAt(p.pos, p.pos+2, "legacy 'fn' keyword has been removed", "Use 'func' instead of 'fn'.")
 			p.matchKeyword("fn")
-			_ = p.parseFnDeclBody(p.pos-2, false)
+			_ = p.parseFnDeclBody(p.pos - 2)
 			continue
 		}
 		if p.startsWith("<style") && isTagBoundary(p.src, p.pos+6) {
@@ -716,20 +718,28 @@ func (p *parser) parseContractSpecs() []ContractSpec {
 	return specs
 }
 
-func (p *parser) parseFnDecl(pub bool) *FnDecl {
-	start := p.pos
-	p.matchKeyword("func")
-	return p.parseFnDeclBody(start, pub)
+func isExportedKDMName(name string) bool {
+	if name == "" {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(name)
+	return unicode.IsUpper(r)
 }
 
-func (p *parser) parseFnDeclBody(start int, pub bool) *FnDecl {
+func (p *parser) parseFnDecl() *FnDecl {
+	start := p.pos
+	p.matchKeyword("func")
+	return p.parseFnDeclBody(start)
+}
+
+func (p *parser) parseFnDeclBody(start int) *FnDecl {
 	p.skipWSComments()
 	name, ok := p.readIdent()
 	if !ok {
 		p.errAt(p.pos, p.pos, "expected function name", "")
 		return nil
 	}
-	fn := &FnDecl{Pub: pub, Name: name}
+	fn := &FnDecl{Pub: isExportedKDMName(name), Name: name}
 	p.skipWSComments()
 	if p.peek() == '(' {
 		fn.Params = p.parseParams()

@@ -82,7 +82,7 @@ func TestAlefProducerConsumerChannelPipeline(t *testing.T) {
 	const src = `
 pkg alef_pipe
 
-pub func main() -> i32 {
+func main() -> i32 {
     let ch: chan<i64> = chan<i64>(4);
     var sum: i64 = 0;
 
@@ -134,21 +134,21 @@ func TestAlefFanOutFanInWorkersAndLargeCap(t *testing.T) {
 	const src = `
 pkg alef_fanin
 
-pub func worker_send(ch: chan<i64>, base: i64, count: i64) -> void {
+func WorkerSend(ch: chan<i64>, base: i64, count: i64) -> void {
     for i in 0..count {
         ch <- (base + (i as i64));
     }
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     let ch: chan<i64> = chan<i64>(128);
     var total: i64 = 0;
 
     par {
-        { worker_send(ch, 1, 100); }
-        { worker_send(ch, 101, 100); }
-        { worker_send(ch, 201, 100); }
-        { worker_send(ch, 301, 100); }
+        { WorkerSend(ch, 1, 100); }
+        { WorkerSend(ch, 101, 100); }
+        { WorkerSend(ch, 201, 100); }
+        { WorkerSend(ch, 301, 100); }
         {
             for k in 0..400 {
                 let v: i64 = <-ch;
@@ -187,7 +187,7 @@ func TestAlefAltSelectMultiChannelAndDefault(t *testing.T) {
 	const src = `
 pkg alef_alt
 
-pub func main() -> i32 {
+func main() -> i32 {
     let ch1: chan<i64> = chan<i64>(8);
     let ch2: chan<i64> = chan<i64>(8);
     var def_hits: i64 = 0;
@@ -261,7 +261,7 @@ func TestAlefAltSendArmAndNestedPar(t *testing.T) {
 	const src = `
 pkg alef_nested
 
-pub func main() -> i32 {
+func main() -> i32 {
     let ch: chan<i64> = chan<i64>(2);
     var nested_val: i64 = 0;
     var sent_ok: i64 = 0;

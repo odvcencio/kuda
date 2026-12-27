@@ -227,7 +227,7 @@ func EmitCOBOLKuda(unit *COBOLUnit, opts PortOptions) (string, []SourceMapping, 
 		startL := w.Line()
 		w.Writef("// COBOL 01 %s (source line %d, %d bytes on wire)\n", r.Name, r.Line, r.WireSize)
 		w.Writef("@wire(size = %d)\n", r.WireSize)
-		w.Writef("pub struct %s {\n", r.KudaStruct)
+		w.Writef("struct %s {\n", r.KudaStruct)
 		for _, fidx := range r.Fields {
 			f := unit.Fields[fidx]
 			if f.Redefines != "" {
@@ -239,7 +239,7 @@ func EmitCOBOLKuda(unit *COBOLUnit, opts PortOptions) (string, []SourceMapping, 
 				span *= f.Occurs
 			}
 			w.Writef("    // offset +%d (%d B): %s %s\n", f.Offset, span, f.PicRaw, f.Usage)
-			w.Writef("    pub %s: [%d]u8,\n", f.KudaName, span)
+			w.Writef("    %s: [%d]u8,\n", f.KudaName, span)
 			recordMap(f.Line, f.EndLine, fl, fl+1, "wire_field", f.Name)
 		}
 		w.Writef("}\n\n")
@@ -250,7 +250,7 @@ func EmitCOBOLKuda(unit *COBOLUnit, opts PortOptions) (string, []SourceMapping, 
 			ol := w.Line()
 			w.Writef("// COBOL REDEFINES overlay: %s overlays %s at +%d (%d B)\n", ov.Field, ov.Target, ov.Offset, ov.ByteSize)
 			w.Writef("@wire_overlay(base = \"%s\", offset = %d)\n", ov.Target, ov.Offset)
-			w.Writef("pub func view_%s(raw: []u8) -> []u8 {\n", sanitizeIdent(ov.Field))
+			w.Writef("func view_%s(raw: []u8) -> []u8 {\n", sanitizeIdent(ov.Field))
 			w.Writef("    return raw[%d..%d]\n", ov.Offset, ov.Offset+ov.ByteSize)
 			w.Writef("}\n\n")
 			recordMap(ov.SourceLine, ov.SourceLine, ol, w.Line()-1, "redefines_overlay", ov.Field)
@@ -259,17 +259,17 @@ func EmitCOBOLKuda(unit *COBOLUnit, opts PortOptions) (string, []SourceMapping, 
 
 	// 2. Emit strongly typed working-storage state struct using std.decimal.Dec128.
 	stateName := toPascalCase(unit.ProgramID) + "State"
-	w.Writef("pub struct %s {\n", stateName)
+	w.Writef("struct %s {\n", stateName)
 	for _, f := range unit.Fields {
 		if f.Redefines != "" {
 			continue
 		}
 		if f.IsNumeric {
 			if f.Occurs > 1 {
-				w.Writef("    pub %s: [%d]decimal.Dec128, // %s %s OCCURS %d (digits=%d, scale=%d, signed=%v)\n",
+				w.Writef("    %s: [%d]decimal.Dec128, // %s %s OCCURS %d (digits=%d, scale=%d, signed=%v)\n",
 					f.KudaName, f.Occurs, f.PicRaw, f.Usage, f.Occurs, f.Digits, f.Scale, f.Signed)
 			} else {
-				w.Writef("    pub %s: decimal.Dec128, // %s %s (digits=%d, scale=%d, signed=%v)\n",
+				w.Writef("    %s: decimal.Dec128, // %s %s (digits=%d, scale=%d, signed=%v)\n",
 					f.KudaName, f.PicRaw, f.Usage, f.Digits, f.Scale, f.Signed)
 			}
 		} else {
@@ -277,10 +277,10 @@ func EmitCOBOLKuda(unit *COBOLUnit, opts PortOptions) (string, []SourceMapping, 
 			if f.Occurs > 1 {
 				span *= f.Occurs
 			}
-			w.Writef("    pub %s: [%d]u8, // %s\n", f.KudaName, span, f.PicRaw)
+			w.Writef("    %s: [%d]u8, // %s\n", f.KudaName, span, f.PicRaw)
 		}
 	}
-	w.Writef("    pub size_error: bool,\n")
+	w.Writef("    size_error: bool,\n")
 	w.Writef("}\n\n")
 
 	// 3. Emit per-paragraph Kuda functions + main entrypoint.
@@ -288,7 +288,7 @@ func EmitCOBOLKuda(unit *COBOLUnit, opts PortOptions) (string, []SourceMapping, 
 		pl := w.Line()
 		w.Writef("// COBOL Paragraph %s (source line %d)\n", para.Name, para.Line)
 		w.Writef("@assert_fact(allocates == none)\n")
-		w.Writef("pub func para_%s(st: &mut %s) -> bool {\n", para.KudaName, stateName)
+		w.Writef("func para_%s(st: &mut %s) -> bool {\n", para.KudaName, stateName)
 		emitCOBOLStmtsKuda(w, unit, para.Stmts, "    ", recordMap)
 		w.Writef("    return st.size_error\n")
 		w.Writef("}\n\n")
@@ -296,7 +296,7 @@ func EmitCOBOLKuda(unit *COBOLUnit, opts PortOptions) (string, []SourceMapping, 
 	}
 
 	w.Writef("@assert_fact(allocates == none)\n")
-	w.Writef("pub func %s_run(st: &mut %s) -> bool {\n", sanitizeIdent(unit.ProgramID), stateName)
+	w.Writef("func %s_run(st: &mut %s) -> bool {\n", sanitizeIdent(unit.ProgramID), stateName)
 	if len(unit.Paragraphs) > 0 {
 		w.Writef("    return para_%s(st)\n", unit.Paragraphs[0].KudaName)
 	} else {
@@ -312,7 +312,7 @@ func formatCOBOLTargetKuda(unit *COBOLUnit, name string, idxExpr COBOLExpr) stri
 	if idxExpr == nil {
 		return "st." + dst
 	}
-	return fmt.Sprintf("st.%s[(decimal.to_i64(%s) - 1) as usize]", dst, formatCOBOLExprKuda(idxExpr))
+	return fmt.Sprintf("st.%s[(decimal.ToI64(%s) - 1) as usize]", dst, formatCOBOLExprKuda(idxExpr))
 }
 
 func emitCOBOLPerformRangeKuda(w *lineWriter, unit *COBOLUnit, startPara, thruPara, indent string) {
@@ -354,16 +354,16 @@ func emitCOBOLStmtsKuda(
 				target := formatCOBOLTargetKuda(unit, s.Dst, s.TargetIndex)
 				if s.TargetIndex != nil && f.Occurs > 1 {
 					w.Writef("%s{\n", indent)
-					w.Writef("%s    let _idx: i64 = decimal.to_i64(%s)\n", indent, formatCOBOLExprKuda(s.TargetIndex))
+					w.Writef("%s    let _idx: i64 = decimal.ToI64(%s)\n", indent, formatCOBOLExprKuda(s.TargetIndex))
 					w.Writef("%s    if _idx >= 1 && _idx <= %d {\n", indent, f.Occurs)
-					w.Writef("%s        st.%s[(_idx - 1) as usize] = decimal.store_pic(%s, %d, %d, %v, decimal.RoundTrunc, &mut st.size_error)\n",
+					w.Writef("%s        st.%s[(_idx - 1) as usize] = decimal.StorePic(%s, %d, %d, %v, decimal.RoundTrunc, &mut st.size_error)\n",
 						indent, sanitizeIdent(s.Dst), formatCOBOLExprKuda(s.Src), f.Digits, f.Scale, f.Signed)
 					w.Writef("%s    } else {\n", indent)
 					w.Writef("%s        st.size_error = true\n", indent)
 					w.Writef("%s    }\n", indent)
 					w.Writef("%s}\n", indent)
 				} else {
-					w.Writef("%s%s = decimal.store_pic(%s, %d, %d, %v, decimal.RoundTrunc, &mut st.size_error)\n",
+					w.Writef("%s%s = decimal.StorePic(%s, %d, %d, %v, decimal.RoundTrunc, &mut st.size_error)\n",
 						indent, target, formatCOBOLExprKuda(s.Src), f.Digits, f.Scale, f.Signed)
 				}
 			} else {
@@ -382,13 +382,13 @@ func emitCOBOLStmtsKuda(
 			w.Writef("%s{\n", indent)
 			w.Writef("%s    var _se: bool\n", indent)
 			if s.TargetIndex != nil && f != nil && f.Occurs > 1 {
-				w.Writef("%s    let _idx: i64 = decimal.to_i64(%s)\n", indent, formatCOBOLExprKuda(s.TargetIndex))
+				w.Writef("%s    let _idx: i64 = decimal.ToI64(%s)\n", indent, formatCOBOLExprKuda(s.TargetIndex))
 				w.Writef("%s    if _idx < 1 || _idx > %d {\n", indent, f.Occurs)
 				w.Writef("%s        _se = true\n", indent)
 				w.Writef("%s    }\n", indent)
 			}
 			w.Writef("%s    let _val: decimal.Dec128 = %s\n", indent, formatCOBOLExprKuda(s.Expr))
-			w.Writef("%s    let _res: decimal.Dec128 = decimal.store_pic(_val, %d, %d, %v, decimal.%s, &mut _se)\n",
+			w.Writef("%s    let _res: decimal.Dec128 = decimal.StorePic(_val, %d, %d, %v, decimal.%s, &mut _se)\n",
 				indent, digits, scale, signed, s.RoundMode)
 			w.Writef("%s    if _se {\n", indent)
 			w.Writef("%s        st.size_error = true\n", indent)
@@ -411,26 +411,26 @@ func emitCOBOLStmtsKuda(
 				digits, scale, signed = f.Digits, f.Scale, f.Signed
 			}
 			target := formatCOBOLTargetKuda(unit, s.Target, s.TargetIndex)
-			fnName := "add_checked"
+			fnName := "AddChecked"
 			switch s.Op {
 			case "SUBTRACT":
-				fnName = "sub_checked"
+				fnName = "SubChecked"
 			case "MULTIPLY":
-				fnName = "mul_checked"
+				fnName = "MulChecked"
 			case "DIVIDE":
-				fnName = "div_checked"
+				fnName = "DivChecked"
 			}
 			w.Writef("%s{\n", indent)
 			w.Writef("%s    var _se: bool\n", indent)
 			if s.TargetIndex != nil && f != nil && f.Occurs > 1 {
-				w.Writef("%s    let _idx: i64 = decimal.to_i64(%s)\n", indent, formatCOBOLExprKuda(s.TargetIndex))
+				w.Writef("%s    let _idx: i64 = decimal.ToI64(%s)\n", indent, formatCOBOLExprKuda(s.TargetIndex))
 				w.Writef("%s    if _idx < 1 || _idx > %d {\n", indent, f.Occurs)
 				w.Writef("%s        _se = true\n", indent)
 				w.Writef("%s    }\n", indent)
 			}
 			w.Writef("%s    let _raw: decimal.Dec128 = decimal.%s(%s, %s, %d, decimal.%s, &mut _se)\n",
 				indent, fnName, formatCOBOLExprKuda(s.LHS), formatCOBOLExprKuda(s.RHS), scale, s.RoundMode)
-			w.Writef("%s    let _res: decimal.Dec128 = decimal.store_pic(_raw, %d, %d, %v, decimal.%s, &mut _se)\n",
+			w.Writef("%s    let _res: decimal.Dec128 = decimal.StorePic(_raw, %d, %d, %v, decimal.%s, &mut _se)\n",
 				indent, digits, scale, signed, s.RoundMode)
 			w.Writef("%s    if _se {\n", indent)
 			w.Writef("%s        st.size_error = true\n", indent)
@@ -473,10 +473,10 @@ func emitCOBOLStmtsKuda(
 					} else if s.IsFalse {
 						parts = append(parts, fmt.Sprintf("!(%s)", formatCOBOLExprKuda(c.Value)))
 					} else if c.Thru != nil {
-						parts = append(parts, fmt.Sprintf("(decimal.cmp(_ev_subj, %s) >= 0 && decimal.cmp(_ev_subj, %s) <= 0)",
+						parts = append(parts, fmt.Sprintf("(decimal.Cmp(_ev_subj, %s) >= 0 && decimal.Cmp(_ev_subj, %s) <= 0)",
 							formatCOBOLExprKuda(c.Value), formatCOBOLExprKuda(c.Thru)))
 					} else {
-						parts = append(parts, fmt.Sprintf("(decimal.cmp(_ev_subj, %s) == 0)", formatCOBOLExprKuda(c.Value)))
+						parts = append(parts, fmt.Sprintf("(decimal.Cmp(_ev_subj, %s) == 0)", formatCOBOLExprKuda(c.Value)))
 					}
 				}
 				cond := "false"
@@ -509,7 +509,7 @@ func emitCOBOLStmtsKuda(
 				} else {
 					emitCOBOLStmtsKuda(w, unit, s.InlineBody, indent+"    ", recordMap)
 				}
-				w.Writef("%s    st.%s = decimal.add(st.%s, %s)\n", indent, v, v, formatCOBOLExprKuda(s.By))
+				w.Writef("%s    st.%s = decimal.Add(st.%s, %s)\n", indent, v, v, formatCOBOLExprKuda(s.By))
 				w.Writef("%s}\n", indent)
 			} else if s.Until != nil {
 				w.Writef("%swhile !(%s) {\n", indent, formatCOBOLExprKuda(s.Until))
@@ -520,7 +520,7 @@ func emitCOBOLStmtsKuda(
 				}
 				w.Writef("%s}\n", indent)
 			} else if s.Times != nil {
-				w.Writef("%sfor _iter in 0..decimal.to_i64(%s) {\n", indent, formatCOBOLExprKuda(s.Times))
+				w.Writef("%sfor _iter in 0..decimal.ToI64(%s) {\n", indent, formatCOBOLExprKuda(s.Times))
 				if s.TargetPara != "" {
 					emitCOBOLPerformRangeKuda(w, unit, s.TargetPara, s.ThruPara, indent+"    ")
 				} else {
@@ -539,23 +539,23 @@ func emitCOBOLStmtsKuda(
 
 func formatCOBOLExprKuda(e COBOLExpr) string {
 	if e == nil {
-		return "decimal.zero(0)"
+		return "decimal.Zero(0)"
 	}
 	switch ex := e.(type) {
 	case CobolLitNum:
-		return fmt.Sprintf("decimal.lit(%q)", ex.Raw)
+		return fmt.Sprintf("decimal.Lit(%q)", ex.Raw)
 	case CobolLitStr:
 		return fmt.Sprintf("%q", ex.Val)
 	case CobolVarRef:
 		return "st." + sanitizeIdent(ex.Name)
 	case CobolSubscript:
-		return fmt.Sprintf("st.%s[(decimal.to_i64(%s) - 1) as usize]", sanitizeIdent(ex.Name), formatCOBOLExprKuda(ex.Index))
+		return fmt.Sprintf("st.%s[(decimal.ToI64(%s) - 1) as usize]", sanitizeIdent(ex.Name), formatCOBOLExprKuda(ex.Index))
 	case CobolUnary:
 		if ex.Op == "NOT" {
 			return fmt.Sprintf("!(%s)", formatCOBOLExprKuda(ex.Expr))
 		}
 		if ex.Op == "-" {
-			return fmt.Sprintf("decimal.neg(%s)", formatCOBOLExprKuda(ex.Expr))
+			return fmt.Sprintf("decimal.Neg(%s)", formatCOBOLExprKuda(ex.Expr))
 		}
 		return formatCOBOLExprKuda(ex.Expr)
 	case CobolBinary:
@@ -563,32 +563,32 @@ func formatCOBOLExprKuda(e COBOLExpr) string {
 		r := formatCOBOLExprKuda(ex.Right)
 		switch ex.Op {
 		case "+":
-			return fmt.Sprintf("decimal.add(%s, %s)", l, r)
+			return fmt.Sprintf("decimal.Add(%s, %s)", l, r)
 		case "-":
-			return fmt.Sprintf("decimal.sub(%s, %s)", l, r)
+			return fmt.Sprintf("decimal.Sub(%s, %s)", l, r)
 		case "*":
-			return fmt.Sprintf("decimal.mul(%s, %s)", l, r)
+			return fmt.Sprintf("decimal.Mul(%s, %s)", l, r)
 		case "/":
-			return fmt.Sprintf("decimal.div(%s, %s)", l, r)
+			return fmt.Sprintf("decimal.Div(%s, %s)", l, r)
 		case "=":
-			return fmt.Sprintf("(decimal.cmp(%s, %s) == 0)", l, r)
+			return fmt.Sprintf("(decimal.Cmp(%s, %s) == 0)", l, r)
 		case "!=":
-			return fmt.Sprintf("(decimal.cmp(%s, %s) != 0)", l, r)
+			return fmt.Sprintf("(decimal.Cmp(%s, %s) != 0)", l, r)
 		case ">":
-			return fmt.Sprintf("(decimal.cmp(%s, %s) > 0)", l, r)
+			return fmt.Sprintf("(decimal.Cmp(%s, %s) > 0)", l, r)
 		case ">=":
-			return fmt.Sprintf("(decimal.cmp(%s, %s) >= 0)", l, r)
+			return fmt.Sprintf("(decimal.Cmp(%s, %s) >= 0)", l, r)
 		case "<":
-			return fmt.Sprintf("(decimal.cmp(%s, %s) < 0)", l, r)
+			return fmt.Sprintf("(decimal.Cmp(%s, %s) < 0)", l, r)
 		case "<=":
-			return fmt.Sprintf("(decimal.cmp(%s, %s) <= 0)", l, r)
+			return fmt.Sprintf("(decimal.Cmp(%s, %s) <= 0)", l, r)
 		case "AND":
 			return fmt.Sprintf("(%s && %s)", l, r)
 		case "OR":
 			return fmt.Sprintf("(%s || %s)", l, r)
 		}
 	}
-	return "decimal.zero(0)"
+	return "decimal.Zero(0)"
 }
 
 // ── COBOL -> Zero-Alloc C23 Emitter (ftlc -std=gnu23 -O3 --facts) ─────────────

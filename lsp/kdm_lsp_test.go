@@ -22,7 +22,7 @@ func TestKDMLSPDiagnosticsFormatSymbolsHoverAndCompletion(t *testing.T) {
 	badURI := "file:///workspace/bad.kdm"
 	badSrc := `package demo
 
-pub component UnsafeCard() {
+component UnsafeCard() {
   <div onclick="alert(1)"><img src="/logo.png" /></div>
 }
 `
@@ -65,7 +65,7 @@ pub component UnsafeCard() {
 	goodURI := "file:///workspace/counter.kdm"
 	goodSrc := `package demo
 
-@island pub component Counter(initial: i64) uses /dom/counter:rw {
+@island component Counter(initial: i64) uses /dom/counter:rw {
   signal count: i64 = initial
   derived doubled: i64 = count * 2
   func increment() {
@@ -165,7 +165,7 @@ pub component UnsafeCard() {
 	// Hover on Counter shows signature, @island stats, and Plan 9 uses.
 	var hv lsp.Hover
 	_ = json.Unmarshal(resps[3], &hv)
-	for _, want := range []string{"@island pub component Counter", "uses /dom/counter:rw", "signal(s)"} {
+	for _, want := range []string{"@island component Counter", "uses /dom/counter:rw", "signal(s)"} {
 		if !strings.Contains(hv.Contents.Value, want) {
 			t.Fatalf("Counter hover missing %q:\n%s", want, hv.Contents.Value)
 		}
@@ -224,7 +224,7 @@ pub component UnsafeCard() {
 func TestKDMLSPFormalVerificationLiveDiagnosticsAndHover(t *testing.T) {
 	const verifiedCheckout = `package shop
 
-@island pub component Checkout() uses /dom/checkout:rw {
+@island component Checkout() uses /dom/checkout:rw {
   signal step: i64 = 0
   signal items: i64 = 1
   signal locked: bool = false

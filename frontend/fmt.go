@@ -136,16 +136,14 @@ func (f *formatter) formatDecl(d Decl) {
 
 	case *ConstDecl:
 		f.formatAttrs(x.Attrs)
-		if x.Pub {
-			f.b.WriteString("pub ")
+		if x.TypeRef != nil {
+			fmt.Fprintf(&f.b, "const %s: %s = %s\n", x.Name, x.TypeRef.String(), formatExpr(x.Value))
+		} else {
+			fmt.Fprintf(&f.b, "const %s = %s\n", x.Name, formatExpr(x.Value))
 		}
-		fmt.Fprintf(&f.b, "const %s: %s = %s\n", x.Name, x.TypeRef.String(), formatExpr(x.Value))
 
 	case *GlobalDecl:
 		f.formatAttrs(x.Attrs)
-		if x.Pub {
-			f.b.WriteString("pub ")
-		}
 		if x.Value != nil {
 			fmt.Fprintf(&f.b, "var %s: %s = %s\n", x.Name, x.TypeRef.String(), formatExpr(x.Value))
 		} else {
@@ -154,17 +152,11 @@ func (f *formatter) formatDecl(d Decl) {
 
 	case *TypeAliasDecl:
 		f.formatAttrs(x.Attrs)
-		if x.Pub {
-			f.b.WriteString("pub ")
-		}
 		tp := formatTypeParams(x.TypeParams, x.TypeParamSpecs)
 		fmt.Fprintf(&f.b, "type %s%s = %s\n", x.Name, tp, x.TypeRef.String())
 
 	case *CapDecl:
 		f.formatAttrs(x.Attrs)
-		if x.Pub {
-			f.b.WriteString("pub ")
-		}
 		fmt.Fprintf(&f.b, "cap %s", x.Name)
 		if x.MountPath != "" {
 			fmt.Fprintf(&f.b, " at %q", x.MountPath)
@@ -180,9 +172,6 @@ func (f *formatter) formatDecl(d Decl) {
 
 	case *StructDecl:
 		f.formatAttrs(x.Attrs)
-		if x.Pub {
-			f.b.WriteString("pub ")
-		}
 		if x.IsLinear {
 			f.b.WriteString("linear ")
 		}
@@ -192,9 +181,6 @@ func (f *formatter) formatDecl(d Decl) {
 		for _, fld := range x.Fields {
 			f.formatAttrs(fld.Attrs)
 			f.writeIndent()
-			if fld.Pub {
-				f.b.WriteString("pub ")
-			}
 			fmt.Fprintf(&f.b, "%s: %s", fld.Name, fld.TypeRef.String())
 			if fld.Default != nil {
 				fmt.Fprintf(&f.b, " = %s", formatExpr(fld.Default))
@@ -206,9 +192,6 @@ func (f *formatter) formatDecl(d Decl) {
 
 	case *EnumDecl:
 		f.formatAttrs(x.Attrs)
-		if x.Pub {
-			f.b.WriteString("pub ")
-		}
 		if x.IsLinear {
 			f.b.WriteString("linear ")
 		}
@@ -248,9 +231,6 @@ func (f *formatter) formatDecl(d Decl) {
 
 	case *TraitDecl:
 		f.formatAttrs(x.Attrs)
-		if x.Pub {
-			f.b.WriteString("pub ")
-		}
 		tp := formatTypeParams(x.TypeParams, x.TypeParamSpecs)
 		fmt.Fprintf(&f.b, "trait %s%s", x.Name, tp)
 		if len(x.Bounds) > 0 {
@@ -266,9 +246,6 @@ func (f *formatter) formatDecl(d Decl) {
 
 	case *ImplDecl:
 		f.formatAttrs(x.Attrs)
-		if x.Pub {
-			f.b.WriteString("pub ")
-		}
 		tp := formatTypeParams(x.TypeParams, x.TypeParamSpecs)
 		if x.Trait != nil {
 			fmt.Fprintf(&f.b, "impl%s %s for %s {\n", tp, x.Trait.String(), x.Target.String())
@@ -284,9 +261,6 @@ func (f *formatter) formatDecl(d Decl) {
 
 	case *ExternDecl:
 		f.formatAttrs(x.Attrs)
-		if x.Pub {
-			f.b.WriteString("pub ")
-		}
 		fmt.Fprintf(&f.b, "extern %q func %s(%s)", x.ABI, x.Name, formatParams(x.Params))
 		if x.RetType != nil {
 			fmt.Fprintf(&f.b, " -> %s", x.RetType.String())
@@ -321,9 +295,6 @@ func (f *formatter) formatDecl(d Decl) {
 func (f *formatter) formatFnDecl(x *FnDecl) {
 	f.formatAttrs(x.Attrs)
 	f.writeIndent()
-	if x.Pub {
-		f.b.WriteString("pub ")
-	}
 	tp := formatTypeParams(x.TypeParams, x.TypeParamSpecs)
 	if x.Receiver != nil {
 		fmt.Fprintf(&f.b, "func (%s) %s%s(%s)", formatParams([]ParamDecl{*x.Receiver}), x.Name, tp, formatParams(x.Params))
@@ -598,6 +569,12 @@ func formatExpr(e Expr) string {
 	case *UnitLitExpr:
 		return x.Raw
 	case *StringLitExpr:
+		if strings.HasPrefix(x.Raw, `"""`) {
+			return x.Raw
+		}
+		if !x.IsBytes && strings.ContainsRune(x.Raw, '\n') {
+			return "\"\"\"\n" + x.Raw + "\n\"\"\""
+		}
 		return x.Raw
 	case *BoolLitExpr:
 		if x.Val {

@@ -70,7 +70,7 @@ func getStdlibCatalog(lang *gts.Language) *stdlibCatalog {
 			}
 			for _, d := range fi.Decls {
 				cat.symbols[d.ID] = d
-				if d.Kind != KindTest && d.Kind != KindVerify {
+				if d.Kind != KindTest && d.Kind != KindVerify && d.Pub {
 					exp[d.Name] = d.ID
 				}
 			}

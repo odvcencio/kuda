@@ -40,7 +40,7 @@ func TestComposeKDModuleAndChildComponentEndToEnd(t *testing.T) {
 
 @fsm(initial = Backlog, terminal = "Done")
 @transition("Backlog -> Active", "Active -> Review | Backlog", "Review -> Done | Active")
-pub enum Stage : u8 {
+enum Stage : u8 {
     Backlog = 0,
     Active = 1,
     Review = 2,
@@ -58,7 +58,7 @@ func helper_bonus(w: i64) -> i64 {
     return w * 10
 }
 
-pub func next_stage(cur: i64) -> i64 {
+func NextStage(cur: i64) -> i64 {
     let st: Stage = to_stage(cur)
     if cur == 0 && Stage_can_transition(st, Stage.Active) { return 1 }
     if cur == 1 && Stage_can_transition(st, Stage.Review) { return 2 }
@@ -66,7 +66,7 @@ pub func next_stage(cur: i64) -> i64 {
     return 3
 }
 
-pub func prev_stage(cur: i64) -> i64 {
+func PrevStage(cur: i64) -> i64 {
     let st: Stage = to_stage(cur)
     if cur == 2 && Stage_can_transition(st, Stage.Active) { return 1 }
     if cur == 1 && Stage_can_transition(st, Stage.Backlog) { return 0 }
@@ -74,7 +74,7 @@ pub func prev_stage(cur: i64) -> i64 {
     return cur
 }
 
-pub func score(status: i64, weight: i64) -> i64 {
+func Score(status: i64, weight: i64) -> i64 {
     return helper_bonus(weight) + status * 5
 }
 
@@ -85,7 +85,7 @@ func private_secret(x: i64) -> i64 {
 
 	writeComposeFile(t, dir, "components/task_card.kdm", `package app
 
-pub component TaskCard(title: str, status: str, priority: i64) {
+component TaskCard(title: str, status: str, priority: i64) {
   <style>
     .card { border: 1px solid #cbd5e1; padding: 0.75rem; }
   </style>
@@ -102,30 +102,30 @@ pub component TaskCard(title: str, status: str, priority: i64) {
 import "./model.kd"
 import "./components/task_card.kdm"
 
-pub component Page() {
+component Page() {
   <section>
-    <TaskCard title="Ship v0.9" status="Active" priority={model.score(1, 3)} />
+    <TaskCard title="Ship v0.9" status="Active" priority={model.Score(1, 3)} />
     <BoardWidget />
   </section>
 }
 
-@island pub component BoardWidget() uses /dom/boardwidget:rw {
+@island component BoardWidget() uses /dom/boardwidget:rw {
   signal stage: i64 = 0
   signal weight: i64 = 3
   signal reworks: i64 = 0
-  derived priority: i64 = model.score(stage, weight)
+  derived priority: i64 = model.Score(stage, weight)
   @invariant(stage >= 0 && stage <= 3)
   @invariant(weight >= 1 && weight <= 5)
   @invariant(reworks >= 0 && reworks <= 2)
   @eventually(stage == 3)
   @fair(advance)
   func advance() {
-    stage = model.next_stage(stage)
+    stage = model.NextStage(stage)
   }
   func rewind() {
     if (reworks < 2 && stage > 0 && stage < 3) {
       reworks = reworks + 1
-      stage = model.prev_stage(stage)
+      stage = model.PrevStage(stage)
     }
   }
 
@@ -267,14 +267,14 @@ const imports = {
 func TestComposeModuleBareAndStdlibImport(t *testing.T) {
 	dir := t.TempDir()
 	writeComposeFile(t, dir, "helpers.kd", `pkg app
-pub func triple(x: i64) -> i64 { return x * 3 }
+func Triple(x: i64) -> i64 { return x * 3 }
 `)
 	entry := writeComposeFile(t, dir, "page.kdm", `package app
 import helpers
 import std.decimal
 
-pub component View() {
-  <p>{helpers.triple(7)}</p>
+component View() {
+  <p>{helpers.Triple(7)}</p>
 }
 `)
 	prog, diags, err := kdm.CompileFile(entry)
@@ -297,13 +297,13 @@ func TestComposeFailClosedDiagnostics(t *testing.T) {
 	dir := t.TempDir()
 	outsideDir := t.TempDir()
 	outsideFile := writeComposeFile(t, outsideDir, "secret.kd", `pkg app
-pub func leak(x: i64) -> i64 { return x }
+func Leak(x: i64) -> i64 { return x }
 `)
 	if err := os.Symlink(outsideFile, filepath.Join(dir, "link.kd")); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
 	writeComposeFile(t, dir, "capmod.kd", `pkg app
-pub func read_secret(x: i64) -> i64 uses /fs/secret:ro {
+func ReadSecret(x: i64) -> i64 uses /fs/secret:ro {
     return x + 1
 }
 func hidden_fn(x: i64) -> i64 {
@@ -311,17 +311,17 @@ func hidden_fn(x: i64) -> i64 {
 }
 `)
 	writeComposeFile(t, dir, "card.kdm", `package app
-pub component Card(title: str, priority: i64) {
+component Card(title: str, priority: i64) {
   <div>{title}:{priority}</div>
 }
 `)
 	writeComposeFile(t, dir, "cyc_a.kdm", `package app
 import "./cyc_b.kdm"
-pub component CycA() { <CycB /> }
+component CycA() { <CycB /> }
 `)
 	writeComposeFile(t, dir, "cyc_b.kdm", `package app
 import "./cyc_a.kdm"
-pub component CycB() { <CycA /> }
+component CycB() { <CycA /> }
 `)
 
 	cases := []struct {
@@ -333,31 +333,31 @@ pub component CycB() { <CycA /> }
 		{
 			name: "missing_import",
 			root: dir,
-			src:  "package app\nimport \"./nope.kd\"\npub component P() { <p>ok</p> }\n",
+			src:  "package app\nimport \"./nope.kd\"\ncomponent P() { <p>ok</p> }\n",
 			want: "KD6009",
 		},
 		{
 			name: "root_escape_blocked",
 			root: dir,
-			src:  "package app\nimport \"../outside.kd\"\npub component P() { <p>ok</p> }\n",
+			src:  "package app\nimport \"../outside.kd\"\ncomponent P() { <p>ok</p> }\n",
 			want: "KD6009",
 		},
 		{
 			name: "symlink_escape_blocked",
 			root: dir,
-			src:  "package app\nimport \"./link.kd\"\npub component P() { <p>ok</p> }\n",
+			src:  "package app\nimport \"./link.kd\"\ncomponent P() { <p>ok</p> }\n",
 			want: "KD6009",
 		},
 		{
 			name: "symlink_module_escape_blocked",
 			root: dir,
-			src:  "package app\nimport link\npub component P() { <p>ok</p> }\n",
+			src:  "package app\nimport link\ncomponent P() { <p>ok</p> }\n",
 			want: "KD6009",
 		},
 		{
 			name: "missing_kd_func_ssr_rejected",
 			root: dir,
-			src:  "package app\nimport \"./capmod.kd\"\npub component P() { <p>{capmod.no_such_fn(1)}</p> }\n",
+			src:  "package app\nimport \"./capmod.kd\"\ncomponent P() { <p>{capmod.no_such_fn(1)}</p> }\n",
 			want: "KD6009",
 		},
 		{
@@ -365,7 +365,7 @@ pub component CycB() { <CycA /> }
 			root: dir,
 			src: `package app
 import "./capmod.kd"
-@island pub component P() uses /dom/p:rw {
+@island component P() uses /dom/p:rw {
   signal n: i64 = 0
   func bad() { n = capmod.no_such_fn(n) }
   <button type="button" @click={bad}>{n}</button>
@@ -376,37 +376,37 @@ import "./capmod.kd"
 		{
 			name: "cyclic_kdm_import",
 			root: dir,
-			src:  "package app\nimport \"./cyc_a.kdm\"\npub component P() { <CycA /> }\n",
+			src:  "package app\nimport \"./cyc_a.kdm\"\ncomponent P() { <CycA /> }\n",
 			want: "KD6009",
 		},
 		{
 			name: "private_kd_func_rejected",
 			root: dir,
-			src:  "package app\nimport \"./capmod.kd\"\npub component P() { <p>{capmod.hidden_fn(1)}</p> }\n",
+			src:  "package app\nimport \"./capmod.kd\"\ncomponent P() { <p>{capmod.hidden_fn(1)}</p> }\n",
 			want: "KD6009",
 		},
 		{
 			name: "wrong_prop_type_str_for_i64",
 			root: dir,
-			src:  "package app\nimport \"./card.kdm\"\npub component P() { <Card title=\"Hi\" priority=\"high\" /> }\n",
+			src:  "package app\nimport \"./card.kdm\"\ncomponent P() { <Card title=\"Hi\" priority=\"high\" /> }\n",
 			want: "KD6010",
 		},
 		{
 			name: "wrong_prop_type_i64_for_str",
 			root: dir,
-			src:  "package app\nimport \"./card.kdm\"\npub component P() { <Card title={42} priority={1} /> }\n",
+			src:  "package app\nimport \"./card.kdm\"\ncomponent P() { <Card title={42} priority={1} /> }\n",
 			want: "KD6010",
 		},
 		{
 			name: "unknown_prop_rejected",
 			root: dir,
-			src:  "package app\nimport \"./card.kdm\"\npub component P() { <Card title=\"Hi\" priority={1} bogus=\"x\" /> }\n",
+			src:  "package app\nimport \"./card.kdm\"\ncomponent P() { <Card title=\"Hi\" priority={1} bogus=\"x\" /> }\n",
 			want: "KD6010",
 		},
 		{
 			name: "missing_required_prop_rejected",
 			root: dir,
-			src:  "package app\nimport \"./card.kdm\"\npub component P() { <Card title=\"Hi\" /> }\n",
+			src:  "package app\nimport \"./card.kdm\"\ncomponent P() { <Card title=\"Hi\" /> }\n",
 			want: "KD6010",
 		},
 		{
@@ -414,9 +414,9 @@ import "./capmod.kd"
 			root: dir,
 			src: `package app
 import "./capmod.kd"
-@island pub component P() uses /dom/p:rw {
+@island component P() uses /dom/p:rw {
   signal n: i64 = 0
-  func go_read() { n = capmod.read_secret(n) }
+  func go_read() { n = capmod.ReadSecret(n) }
   <button type="button" @click={go_read}>{n}</button>
 }
 `,
@@ -453,22 +453,22 @@ func bump_tick() {
     g_defer_ticks += 1
 }
 
-pub func is_ok_tag(raw: []u8) -> bool {
+func IsOkTag(raw: []u8) -> bool {
     let sub = raw[1..3]
     return sub == b"OK"
 }
 
-pub func can_step(cur: i64) -> bool {
+func CanStep(cur: i64) -> bool {
     return cur >= 0 && cur < 3
 }
 
-pub func step_score(cur: i64, bonus: i64) -> i64 {
+func StepScore(cur: i64, bonus: i64) -> i64 {
     defer bump_tick()
     let p = Pair.{ lo: cur + 1, hi: bonus * 2 }
-    if !can_step(cur) {
+    if !CanStep(cur) {
         return p.lo
     }
-    if is_ok_tag(b"XOKZ") {
+    if IsOkTag(b"XOKZ") {
         return p.lo * 10 + p.hi + g_defer_ticks
     }
     return 0
@@ -479,20 +479,20 @@ pub func step_score(cur: i64, bonus: i64) -> i64 {
 
 import "./rich.kd"
 
-pub component RichPage() {
+component RichPage() {
   <RichWidget />
 }
 
-@island pub component RichWidget() uses /dom/richwidget:rw {
+@island component RichWidget() uses /dom/richwidget:rw {
   signal step: i64 = 0
   signal score: i64 = 0
   @invariant(step >= 0 && step <= 3)
   @invariant(score >= 0 && score <= 100)
   func advance() {
-    guard rich.can_step(step) else {
+    guard rich.CanStep(step) else {
       return
     }
-    score = rich.step_score(step, 5)
+    score = rich.StepScore(step, 5)
     step = step + 1
   }
 
@@ -529,11 +529,11 @@ pub component RichPage() {
 	if !vrep.Components[0].LeanCSTValid {
 		t.Fatalf("Lean 4 CST invalid: %s\n%s", vrep.Components[0].LeanCSTError, leanSrc)
 	}
-	if !strings.Contains(leanSrc, "axiom rich_can_step : Int -> Bool") {
-		t.Fatalf("expected typed Bool Lean axiom for rich.can_step, got:\n%s", leanSrc)
+	if !strings.Contains(leanSrc, "axiom rich_CanStep : Int -> Bool") {
+		t.Fatalf("expected typed Bool Lean axiom for rich.CanStep, got:\n%s", leanSrc)
 	}
-	if !strings.Contains(leanSrc, "axiom rich_step_score : Int -> Int -> Int") {
-		t.Fatalf("expected typed Int Lean axiom for rich.step_score, got:\n%s", leanSrc)
+	if !strings.Contains(leanSrc, "axiom rich_StepScore : Int -> Int -> Int") {
+		t.Fatalf("expected typed Int Lean axiom for rich.StepScore, got:\n%s", leanSrc)
 	}
 
 	// Execute single freestanding WASM32 island live in Node.

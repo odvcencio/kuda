@@ -75,7 +75,7 @@ func TestPhase14CLI(t *testing.T) {
 	// 3. kuda lint catches Watch-Out violation (KD7003 memfs in pure function)
 	badFile := filepath.Join(tmp, "bad_memfs.kd")
 	badSrc := `pkg bad_memfs
-pub func pure_algo() -> i64 {
+func PureAlgo() -> i64 {
     let _x: i64 = memfs.read_byte(0);
     return _x;
 }
@@ -110,7 +110,7 @@ enabled = ["c23"]
 		t.Fatal(err)
 	}
 	mainKD := filepath.Join(projDir, "main.kd")
-	if err := os.WriteFile(mainKD, []byte("pkg lockproj\npub func add(a: i64, b: i64) -> i64 { return a + b; }\n"), 0o644); err != nil {
+	if err := os.WriteFile(mainKD, []byte("pkg lockproj\nfunc Add(a: i64, b: i64) -> i64 { return a + b; }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	lkOut, lkErr, code := runKuda(t, bin, repoRoot, "lock", projDir)
@@ -121,7 +121,7 @@ enabled = ["c23"]
 	if code != 0 || !strings.Contains(chkOut, "diags=0") {
 		t.Fatalf("kuda check --locked failed: code=%d out=%s err=%s", code, chkOut, chkErr)
 	}
-	if err := os.WriteFile(mainKD, []byte("pkg lockproj\npub func add(a: i64, b: i64) -> i64 { return a + b + 1; }\n"), 0o644); err != nil {
+	if err := os.WriteFile(mainKD, []byte("pkg lockproj\nfunc Add(a: i64, b: i64) -> i64 { return a + b + 1; }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	tOut, tErr, code := runKuda(t, bin, repoRoot, "check", "--locked", projDir)
@@ -138,9 +138,9 @@ enabled = ["c23"]
 	}
 	_ = os.WriteFile(filepath.Join(wsDir, "kuda.toml"), []byte("[workspace]\nmembers = [\"libs/util\", \"apps/cli\"]\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(wsDir, "libs/util/kuda.toml"), []byte("[package]\nname = \"util\"\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"c23\"]\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(wsDir, "libs/util/lib.kd"), []byte("pkg util\npub func double(x: i64) -> i64 { return x + x; }\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "libs/util/lib.kd"), []byte("pkg util\nfunc Double(x: i64) -> i64 { return x + x; }\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(wsDir, "apps/cli/kuda.toml"), []byte("[package]\nname = \"cli\"\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"c23\"]\n\n[dependencies]\nutil = { path = \"../../libs/util\" }\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(wsDir, "apps/cli/main.kd"), []byte("pkg cli\nimport util\npub func run(x: i64) -> i64 { return util.double(x); }\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "apps/cli/main.kd"), []byte("pkg cli\nimport util\nfunc Run(x: i64) -> i64 { return util.Double(x); }\n"), 0o644)
 	wChkOut, wChkErr, code := runKuda(t, bin, repoRoot, "check", wsDir)
 	if code != 0 || !strings.Contains(wChkOut, "members=2") || !strings.Contains(wChkOut, "[util cli]") {
 		t.Fatalf("workspace check failed: code=%d out=%s err=%s", code, wChkOut, wChkErr)
@@ -154,7 +154,7 @@ enabled = ["c23"]
 	optSrc := filepath.Join(tmp, "opt_demo.kd")
 	_ = os.WriteFile(optSrc, []byte(`pkg opt_demo
 func dead_helper(x: i64) -> i64 { return x * 17 + 99; }
-pub func calc(x: i64) -> i64 {
+func Calc(x: i64) -> i64 {
     if false { return dead_helper(x); }
     let c: i64 = 2 + 3 * 4;
     return x + c;

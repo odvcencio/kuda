@@ -18,7 +18,7 @@ package demo;
 
 import "ui/tokens.kdm";
 
-pub component Layout(title: str) {
+component Layout(title: str) {
   <style>
     .shell { max-width: 960px; margin: 0 auto; padding: 1.5rem; }
     .nav { display: flex; gap: 1rem; }
@@ -36,7 +36,7 @@ pub component Layout(title: str) {
   </main>
 }
 
-pub component HomePage(title: str, user: str, admin: bool, items: any, status: any, initial: i64) {
+component HomePage(title: str, user: str, admin: bool, items: any, status: any, initial: i64) {
   <Layout title={title}>
     <span slot="actions" class="badge">Live</span>
     <CanvasBoard scene="hero" width="640" height="360" />
@@ -62,7 +62,7 @@ pub component HomePage(title: str, user: str, admin: bool, items: any, status: a
   </Layout>
 }
 
-@island pub component Counter(initial: i64) uses /dom/counter:rw {
+@island component Counter(initial: i64) uses /dom/counter:rw {
   signal count: i64 = initial;
   derived doubled: i64 = count * 2;
 
@@ -88,8 +88,8 @@ pub component HomePage(title: str, user: str, admin: bool, items: any, status: a
 
 | Construct | Behavior |
 |---|---|
-| `pub component Name(props...) [uses ...]` | Pure server-first component; compiles to pre-escaped static byte chunks + dynamic slots |
-| `@island pub component Name(props...) uses /dom/...:rw` | Interactive island; lowers `signal`, `derived`, and inline `fn` handlers to freestanding `wasm32` |
+| `component Name(props...) [uses ...]` | Pure server-first component; compiles to pre-escaped static byte chunks + dynamic slots |
+| `@island component Name(props...) uses /dom/...:rw` | Interactive island; lowers `signal`, `derived`, and inline `fn` handlers to freestanding `wasm32` |
 | `<Slot />` / `<Slot name="actions" />` | Default and named content projection (strips routing `slot="..."` attributes cleanly) |
 | `<Link href="/..." prefetch="hover\|viewport\|none" transition>` | Same-origin enhanced navigation with prefetch and `data-kd-view-transition` (`prefers-reduced-motion` aware) |
 | `<CanvasBoard scene="..." />` | Declarative slot for standalone `scene3d` / Selena GPU surfaces |
@@ -148,7 +148,7 @@ Every `@island component` in `.kdm` can embed declarative safety, postcondition,
 ```kdm
 package shop;
 
-@island pub component Checkout() uses /dom/checkout:rw {
+@island component Checkout() uses /dom/checkout:rw {
   signal step: i64 = 0;
   signal items: i64 = 1;
   signal locked: bool = false;
@@ -269,7 +269,7 @@ Exported API: `LoadRoutesDir(dir)`, `(*RouteTree).Match(urlPath)`, `(*RouteTree)
 
 ### 5.2 Progressive `@action` & `<Form>` with Built-In CSRF
 
-Top-level `pub @action fn create_order(item: str) uses /fs/orders:wo { ... }` declarations pass `KD6006` Plan 9 capability checks (including `fs::*` mode checking) and `FormatKDM`. `<Form action={create_order} method="post">` renders standard zero-JS-required HTML:
+Top-level `@action fn create_order(item: str) uses /fs/orders:wo { ... }` declarations pass `KD6006` Plan 9 capability checks (including `fs::*` mode checking) and `FormatKDM`. `<Form action={create_order} method="post">` renders standard zero-JS-required HTML:
 
 ```html
 <form method="post" action="/_kuda/action/create_order" data-kd-action="create_order">

@@ -9,7 +9,7 @@ import (
 
 func TestIslandInitialSignalProps(t *testing.T) {
 	prog, diags, err := kdm.Compile("counter.kdm", []byte(`package demo
-@island pub component Counter(secret: str, initial: i64, disabled: bool) uses /dom/counter:rw {
+@island component Counter(secret: str, initial: i64, disabled: bool) uses /dom/counter:rw {
   signal count: i64 = initial
   signal locked: bool = disabled
   <output>{count}</output>

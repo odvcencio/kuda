@@ -69,84 +69,84 @@ func TestStdlibMath3DC23AndWasm32BitExactParity(t *testing.T) {
 
 	// 2. Append pure scalar test wrappers to exercise all math3d functions cleanly across C23 and WASM32.
 	driverKD := string(math3dBytes) + `
-pub func test_quat_rot_x() -> f32 {
+func TestQuatRotX() -> f32 {
     // 90 deg rotation around Z: (0, 0, sin(45), cos(45)) applied to (1, 0, 0) => (0, 1, 0)
     let s: f32 = 0.70710678f32
-    let q: Quat = quat_norm(Quat.{ x: 0.0f32, y: 0.0f32, z: s, w: s })
-    let r: Vec3f = quat_rotate_vec3(q, Vec3f.{ x: 1.0f32, y: 0.0f32, z: 0.0f32 })
+    let q: Quat = QuatNorm(Quat.{ x: 0.0f32, y: 0.0f32, z: s, w: s })
+    let r: Vec3f = QuatRotateVec3(q, Vec3f.{ x: 1.0f32, y: 0.0f32, z: 0.0f32 })
     return r.x
 }
 
-pub func test_quat_rot_y() -> f32 {
+func TestQuatRotY() -> f32 {
     let s: f32 = 0.70710678f32
-    let q: Quat = quat_norm(Quat.{ x: 0.0f32, y: 0.0f32, z: s, w: s })
-    let r: Vec3f = quat_rotate_vec3(q, Vec3f.{ x: 1.0f32, y: 0.0f32, z: 0.0f32 })
+    let q: Quat = QuatNorm(Quat.{ x: 0.0f32, y: 0.0f32, z: s, w: s })
+    let r: Vec3f = QuatRotateVec3(q, Vec3f.{ x: 1.0f32, y: 0.0f32, z: 0.0f32 })
     return r.y
 }
 
-pub func test_mat4_trs_x() -> f32 {
-    let t: Mat4f = mat4_translate(10.0f32, 20.0f32, 30.0f32)
-    let sc: Mat4f = mat4_scale(2.0f32, 3.0f32, 4.0f32)
-    let m: Mat4f = mat4_mul(t, sc)
-    let p: Vec3f = mat4_transform_vec3(m, Vec3f.{ x: 1.0f32, y: 2.0f32, z: 3.0f32 })
+func TestMat4TrsX() -> f32 {
+    let t: Mat4f = Mat4Translate(10.0f32, 20.0f32, 30.0f32)
+    let sc: Mat4f = Mat4Scale(2.0f32, 3.0f32, 4.0f32)
+    let m: Mat4f = Mat4Mul(t, sc)
+    let p: Vec3f = Mat4TransformVec3(m, Vec3f.{ x: 1.0f32, y: 2.0f32, z: 3.0f32 })
     return p.x
 }
 
-pub func test_mat4_persp_m23() -> f32 {
-    let p: Mat4f = mat4_perspective(1.0f32, 1.7777778f32, 0.1f32, 100.0f32)
+func TestMat4PerspM23() -> f32 {
+    let p: Mat4f = Mat4Perspective(1.0f32, 1.7777778f32, 0.1f32, 100.0f32)
     return p.m23
 }
 
-pub func test_ray_hit() -> i32 {
+func TestRayHit() -> i32 {
     let box_v: AABB3f = AABB3f.{ min_x: -1.0f32, min_y: -1.0f32, min_z: -1.0f32, max_x: 1.0f32, max_y: 1.0f32, max_z: 1.0f32 }
-    let hit: bool = ray_aabb_hit(Vec3f.{ x: 0.0f32, y: 0.0f32, z: -5.0f32 }, Vec3f.{ x: 100000.0f32, y: 100000.0f32, z: 1.0f32 }, box_v)
+    let hit: bool = RayAabbHit(Vec3f.{ x: 0.0f32, y: 0.0f32, z: -5.0f32 }, Vec3f.{ x: 100000.0f32, y: 100000.0f32, z: 1.0f32 }, box_v)
     if hit { return 1; }
     return 0
 }
 
-pub func test_ray_miss() -> i32 {
+func TestRayMiss() -> i32 {
     let box_v: AABB3f = AABB3f.{ min_x: -1.0f32, min_y: -1.0f32, min_z: -1.0f32, max_x: 1.0f32, max_y: 1.0f32, max_z: 1.0f32 }
-    let hit: bool = ray_aabb_hit(Vec3f.{ x: 5.0f32, y: 5.0f32, z: -5.0f32 }, Vec3f.{ x: 100000.0f32, y: 100000.0f32, z: 1.0f32 }, box_v)
+    let hit: bool = RayAabbHit(Vec3f.{ x: 5.0f32, y: 5.0f32, z: -5.0f32 }, Vec3f.{ x: 100000.0f32, y: 100000.0f32, z: 1.0f32 }, box_v)
     if hit { return 1; }
     return 0
 }
 
-pub func test_spring_pos() -> f32 {
+func TestSpringPos() -> f32 {
     var pos: f32 = 0.0f32
     var vel: f32 = 0.0f32
     let dt: f32 = 0.016f32
     for _i in 0..60 {
-        let next: f32 = spring_step_f32(pos, vel, 10.0f32, 8.0f32, dt)
+        let next: f32 = SpringStepF32(pos, vel, 10.0f32, 8.0f32, dt)
         vel = (next - pos) / dt
         pos = next
     }
     return pos
 }
 
-pub func test_fx_dot() -> i64 {
-    return fx_vec3_dot(
+func TestFxDot() -> i64 {
+    return FxVec3Dot(
         Vec3Fx.{ x: 65536 * 2, y: 65536 * 3, z: 65536 * -4 },
         Vec3Fx.{ x: 65536 * 5, y: 65536 * -1, z: 65536 * 2 },
     )
 }
 
-pub func test_fx_dist2() -> i64 {
-    return fx_vec3_dist2(
+func TestFxDist2() -> i64 {
+    return FxVec3Dist2(
         Vec3Fx.{ x: 0, y: 0, z: 0 },
         Vec3Fx.{ x: 65536 * 3, y: 65536 * 4, z: 0 },
     )
 }
 
-pub func test_fx_sqrt_val(x: i64) -> i64 {
-    return fx_sqrt(x)
+func TestFxSqrtVal(x: i64) -> i64 {
+    return FxSqrt(x)
 }
 
-pub func test_fx_sin_val(a: i64) -> i64 {
-    return fx_sin(a)
+func TestFxSinVal(a: i64) -> i64 {
+    return FxSin(a)
 }
 
-pub func test_fx_cos_val(a: i64) -> i64 {
-    return fx_cos(a)
+func TestFxCosVal(a: i64) -> i64 {
+    return FxCos(a)
 }
 `
 	mod, diags, err := frontend.Compile("stdlib/math3d_test_wrap.kd", []byte(driverKD))
@@ -165,22 +165,22 @@ pub func test_fx_cos_val(a: i64) -> i64 {
 #include <stdio.h>
 int main(void) {
     printf("%.6f %.6f %.6f %.6f %d %d %.6f %ld %ld %ld %ld %ld %ld %ld %ld %ld\n",
-        (double)std_math3d_test_quat_rot_x(),
-        (double)std_math3d_test_quat_rot_y(),
-        (double)std_math3d_test_mat4_trs_x(),
-        (double)std_math3d_test_mat4_persp_m23(),
-        std_math3d_test_ray_hit(),
-        std_math3d_test_ray_miss(),
-        (double)std_math3d_test_spring_pos(),
-        (long)std_math3d_test_fx_dot(),
-        (long)std_math3d_test_fx_dist2(),
-        (long)std_math3d_test_fx_sqrt_val(65536LL * 2),
-        (long)std_math3d_test_fx_sqrt_val(65536LL * 9),
-        (long)std_math3d_test_fx_sin_val(0),
-        (long)std_math3d_test_fx_sin_val(102944),
-        (long)std_math3d_test_fx_cos_val(0),
-        (long)std_math3d_test_fx_sin_val(51472),
-        (long)std_math3d_test_fx_cos_val(51472));
+        (double)std_math3d_TestQuatRotX(),
+        (double)std_math3d_TestQuatRotY(),
+        (double)std_math3d_TestMat4TrsX(),
+        (double)std_math3d_TestMat4PerspM23(),
+        std_math3d_TestRayHit(),
+        std_math3d_TestRayMiss(),
+        (double)std_math3d_TestSpringPos(),
+        (long)std_math3d_TestFxDot(),
+        (long)std_math3d_TestFxDist2(),
+        (long)std_math3d_TestFxSqrtVal(65536LL * 2),
+        (long)std_math3d_TestFxSqrtVal(65536LL * 9),
+        (long)std_math3d_TestFxSinVal(0),
+        (long)std_math3d_TestFxSinVal(102944),
+        (long)std_math3d_TestFxCosVal(0),
+        (long)std_math3d_TestFxSinVal(51472),
+        (long)std_math3d_TestFxCosVal(51472));
     return 0;
 }
 `
@@ -232,22 +232,22 @@ const bytes = fs.readFileSync(process.argv[2]);
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const ex = instance.exports;
 console.log([
-  ex.test_quat_rot_x().toFixed(6),
-  ex.test_quat_rot_y().toFixed(6),
-  ex.test_mat4_trs_x().toFixed(6),
-  ex.test_mat4_persp_m23().toFixed(6),
-  ex.test_ray_hit(),
-  ex.test_ray_miss(),
-  ex.test_spring_pos().toFixed(6),
-  ex.test_fx_dot().toString(),
-  ex.test_fx_dist2().toString(),
-  ex.test_fx_sqrt_val(65536n * 2n).toString(),
-  ex.test_fx_sqrt_val(65536n * 9n).toString(),
-  ex.test_fx_sin_val(0n).toString(),
-  ex.test_fx_sin_val(102944n).toString(),
-  ex.test_fx_cos_val(0n).toString(),
-  ex.test_fx_sin_val(51472n).toString(),
-  ex.test_fx_cos_val(51472n).toString(),
+  ex.TestQuatRotX().toFixed(6),
+  ex.TestQuatRotY().toFixed(6),
+  ex.TestMat4TrsX().toFixed(6),
+  ex.TestMat4PerspM23().toFixed(6),
+  ex.TestRayHit(),
+  ex.TestRayMiss(),
+  ex.TestSpringPos().toFixed(6),
+  ex.TestFxDot().toString(),
+  ex.TestFxDist2().toString(),
+  ex.TestFxSqrtVal(65536n * 2n).toString(),
+  ex.TestFxSqrtVal(65536n * 9n).toString(),
+  ex.TestFxSinVal(0n).toString(),
+  ex.TestFxSinVal(102944n).toString(),
+  ex.TestFxCosVal(0n).toString(),
+  ex.TestFxSinVal(51472n).toString(),
+  ex.TestFxCosVal(51472n).toString(),
 ].join(" "));
 `
 	jp := filepath.Join(tmp, "run.mjs")

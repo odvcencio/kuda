@@ -26,11 +26,13 @@ func TestAlefConcurrencyAndAVX2MixedModule(t *testing.T) {
 pkg alef_mixed
 
 @assert_fact(allocates == none)
-pub func dot_product_f32(a: []f32, b: []f32) -> f32 {
+@export("dot_product_f32")
+func dot_product_f32(a: []f32, b: []f32) -> f32 {
     return simd.dot32_tree_f32(a, b);
 }
 
-pub func sum_par_chan(n: i64) -> i64 {
+@export("sum_par_chan")
+func sum_par_chan(n: i64) -> i64 {
     let ch1 = chan<i64>(16);
     let ch2 = chan<i64>(16);
     let out = chan<i64>(2);
@@ -60,7 +62,8 @@ pub func sum_par_chan(n: i64) -> i64 {
     return <-out;
 }
 
-pub func alt_select_value(pick: i64, x: i64, y: i64) -> i64 {
+@export("alt_select_value")
+func alt_select_value(pick: i64, x: i64, y: i64) -> i64 {
     let c1 = chan<i64>(1);
     let c2 = chan<i64>(1);
     if pick == 1 {
@@ -84,7 +87,8 @@ pub func alt_select_value(pick: i64, x: i64, y: i64) -> i64 {
     return res;
 }
 
-pub func nested_par_sum(n: i64) -> i64 {
+@export("nested_par_sum")
+func nested_par_sum(n: i64) -> i64 {
     let out = chan<i64>(2);
     par {
         {
@@ -227,7 +231,8 @@ func TestChanWithoutParOmitsSyncImport(t *testing.T) {
 	const src = `
 pkg chan_only
 
-pub func alt_only(x: i64) -> i64 {
+@export("alt_only")
+func alt_only(x: i64) -> i64 {
     let ch = chan<i64>(1);
     ch <- x;
     var r: i64 = 0;
@@ -269,12 +274,14 @@ func TestPhase11BAtomicsCancelTimeoutAndBudgetParity(t *testing.T) {
 	const src = `
 pkg phase11_conc
 
-pub func pure_add(a: i64, b: i64) -> i64 {
+@export("pure_add")
+func pure_add(a: i64, b: i64) -> i64 {
     return a + b;
 }
 
 @budget(threads = 2, disk_write = 1MiB)
-pub func par_atomics_and_cancel() -> i64 {
+@export("par_atomics_and_cancel")
+func par_atomics_and_cancel() -> i64 {
     var counter: i64 = 0;
     let tok: u64 = cancel.token();
     par {
@@ -297,11 +304,13 @@ pub func par_atomics_and_cancel() -> i64 {
     return -1;
 }
 
-pub func alt_timeout_stub() -> i64 {
+@export("alt_timeout_stub")
+func alt_timeout_stub() -> i64 {
     return 0;
 }
 
-pub func host_budget_info() -> u64 {
+@export("host_budget_info")
+func host_budget_info() -> u64 {
     disk.set_write_budget(64KiB);
     let cpus: usize = os.cpu_count();
     let rss: Bytes = mem.rss_bytes();

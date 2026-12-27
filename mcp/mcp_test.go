@@ -214,13 +214,13 @@ func TestMCPAllLiveToolCalls(t *testing.T) {
 	const sampleKD = `pkg mcp_demo
 
 @wire(size = 8, align = 4)
-pub struct Pair {
-    pub a: u32le,
-    pub b: u32le,
+struct Pair {
+    a: u32le,
+    b: u32le,
 }
 
 @target(wasm32)
-pub func add_pair(x: u32, y: u32) -> u32 {
+func add_pair(x: u32, y: u32) -> u32 {
     return x + y
 }
 
@@ -248,7 +248,7 @@ test "pair math" {
 	// 2. kuda_fmt
 	_, fmtRes := decodeToolJSON(t, callRPC(t, srv, 3, "tools/call", map[string]any{
 		"name":      "kuda_fmt",
-		"arguments": map[string]any{"source": "pkg  fmt_test\npub   func  hi()->u32{return 1;}\n"},
+		"arguments": map[string]any{"source": "pkg  fmt_test\nfunc  hi()->u32{return 1;}\n"},
 	}))
 	if fmtRes["ok"] != true || fmtRes["changed"] != true {
 		t.Fatalf("unexpected kuda_fmt result: %+v", fmtRes)
@@ -411,7 +411,7 @@ test "pair math" {
 
 	// 12. Kuda Markup (.kdm) tools: kuda_kdm_check (clean + KD6001), kuda_kdm_build (static 0 B + @island < 2 KiB), and kuda_fmt on .kdm.
 	const staticKDM = `package docs_page
-pub component Home() {
+component Home() {
   <main class="shell">
     <h1>Hello Kuda Markup</h1>
     <Link href="/about" prefetch="hover" transition>About</Link>
@@ -421,7 +421,7 @@ pub component Home() {
 }
 `
 	const badKDM = `package bad_page
-pub component Bad() {
+component Bad() {
   <button onclick="alert(1)">Boom</button>
 }
 `
@@ -476,15 +476,15 @@ pub component Bad() {
 	}
 	_, kdmFmt := decodeToolJSON(t, callRPC(t, srv, 204, "tools/call", map[string]any{
 		"name":      "kuda_fmt",
-		"arguments": map[string]any{"source": "package p\npub component C(){<div>hi</div>}\n", "filename": "c.kdm"},
+		"arguments": map[string]any{"source": "package p\ncomponent C(){<div>hi</div>}\n", "filename": "c.kdm"},
 	}))
-	if kdmFmt["ok"] != true || !strings.Contains(fmt.Sprint(kdmFmt["formatted"]), "pub component C()") {
+	if kdmFmt["ok"] != true || !strings.Contains(fmt.Sprint(kdmFmt["formatted"]), "component C()") {
 		t.Fatalf("unexpected kuda_fmt .kdm result: %+v", kdmFmt)
 	}
 
 	// 13. kuda_kdm_verify on clean verified Checkout (21 states, Lean CST valid, sha384- bound) and buggy empty-cart Checkout (KD6008 trace).
 	const verifiedCheckout = `package shop
-@island pub component Checkout() uses /dom/checkout:rw {
+@island component Checkout() uses /dom/checkout:rw {
   signal step: i64 = 0
   signal items: i64 = 1
   signal locked: bool = false
@@ -622,11 +622,11 @@ pipeline score(query: f16[128]) -> f32[64] {
 
 	// 15. kuda_lint: Watch-Outs KD7001/KD7003/KD7004 negative + clean, .kdm, path, and repo arch audit.
 	const badLintKD = `pkg bad_watchouts
-pub cap Wide at "/a/b/c/d" {
+cap Wide at "/a/b/c/d" {
     file "c1": ctl u32,
     file "c2": ctl u32,
 }
-pub func gpu_loop() -> i32 uses /gpu/buf:rw {
+func gpu_loop() -> i32 uses /gpu/buf:rw {
     let fd: Fid = plan9.open("/gpu/buf/0", 2)
     for i in 0..4 {
         plan9.write(fd, "px")
@@ -635,7 +635,7 @@ pub func gpu_loop() -> i32 uses /gpu/buf:rw {
     return 0
 }
 @grad
-pub func pure_memfs(x: f64) -> f64 {
+func pure_memfs(x: f64) -> f64 {
     let fd: Fid = memfs.open("/tmp/x", 0)
     p9.clunk(fd)
     return x
@@ -656,18 +656,18 @@ pub func pure_memfs(x: f64) -> f64 {
 	}
 
 	const cleanLintKD = `pkg clean_watchouts
-pub cap GpuSmall at "/gpu" {
+cap GpuSmall at "/gpu" {
     file "ctl": ctl u32,
     dir "buf": rw []u8,
 }
-pub func batch() -> i32 uses /gpu/buf:rw {
+func batch() -> i32 uses /gpu/buf:rw {
     let fd: Fid = plan9.open("/gpu/buf/0", 2)
     plan9.write(fd, "frame")
     plan9.clunk(fd)
     return 0
 }
 @grad
-pub func sq(x: f64) -> f64 {
+func sq(x: f64) -> f64 {
     return x * x
 }
 `
@@ -713,10 +713,10 @@ pub func sq(x: f64) -> f64 {
 	}
 
 	const miriSrc = `pkg miri_mcp
-pub func add_ok(a: i64, b: i64) -> i64 {
+func add_ok(a: i64, b: i64) -> i64 {
     return a + b
 }
-pub func div_bad(a: i64, b: i64) -> i64 {
+func div_bad(a: i64, b: i64) -> i64 {
     return a / b
 }
 `
@@ -737,11 +737,11 @@ pub func div_bad(a: i64, b: i64) -> i64 {
 
 	const abiSrc = `pkg abi_mcp
 @wire(size = 8, align = 4)
-pub struct Pair {
-    pub a: u32le,
-    pub b: u32le,
+struct Pair {
+    a: u32le,
+    b: u32le,
 }
-pub func sum_pair(p: Pair) -> u32 {
+func sum_pair(p: Pair) -> u32 {
     return (p.a as u32) + (p.b as u32)
 }
 `
@@ -755,7 +755,7 @@ pub func sum_pair(p: Pair) -> u32 {
 	}
 
 	const badFixSrc = `pkg fix_mcp
-pub func oops() -> i32 uses /fs:ro {
+func oops() -> i32 uses /fs:ro {
     let x: i32 = "wrong"
     return x
 }
@@ -771,7 +771,7 @@ pub func oops() -> i32 uses /fs:ro {
 
 	// 10b. kuda_k8s_emit (pure deny-all, networked CellPool, and KD4306 fail-closed /unsafe).
 	const pureK8sSrc = `pkg pure_svc
-pub func answer() -> i32 {
+func answer() -> i32 {
     return 42
 }
 `
@@ -797,7 +797,7 @@ pub func answer() -> i32 {
 
 	const netCellSrc = `pkg api_cell
 @budget(arena = 64MiB, threads = 2)
-pub func serve() -> i32 uses /net/tcp:rw {
+func serve() -> i32 uses /net/tcp:rw {
     return 0
 }
 `
@@ -820,7 +820,7 @@ pub func serve() -> i32 uses /net/tcp:rw {
 	}
 
 	const unsafeK8sSrc = `pkg unsafe_svc
-pub func peek(p: *i64) -> i64 uses /unsafe/raw:ro {
+func peek(p: *i64) -> i64 uses /unsafe/raw:ro {
     return *p
 }
 `

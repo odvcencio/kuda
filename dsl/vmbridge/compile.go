@@ -253,7 +253,7 @@ func VerifyParity(prog *Program, vectors []TestVector) (*ParityReport, error) {
 	if needEmptyBuf {
 		drv.WriteString("\nfunc vm_driver_empty_buf(mut s: []mut i64) -> []mut i64 { return s[0..0] }\n")
 	}
-	drv.WriteString("\n@target(c23)\npub func main() -> i32 {\n")
+	drv.WriteString("\n@target(c23)\nfunc main() -> i32 {\n")
 	for i, vec := range vectors {
 		fn := fnMap[vec.Func]
 		fnName := sanitizeIdent(vec.Func, "fn")

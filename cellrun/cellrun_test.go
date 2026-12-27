@@ -19,25 +19,25 @@ pkg hello_cell
 
 @wire(size = 24, align = 4)
 @derive(Eq, Debug, Wire)
-pub struct GsxmHeader {
-    pub magic: u32le = 0x4d585347,
-    pub version: u16le = 1,
-    pub opcode: u16le,
-    pub request_id: u32le,
-    pub payload_size: u32le,
-    pub status: i32le,
-    pub flags: u32le,
+struct GsxmHeader {
+    magic: u32le = 0x4d585347,
+    version: u16le = 1,
+    opcode: u16le,
+    request_id: u32le,
+    payload_size: u32le,
+    status: i32le,
+    flags: u32le,
 }
 
 @assert_fact(allocates == none)
-pub func verify_budget(budget_t: Duration, budget_b: Bytes) -> u64 {
+func verify_budget(budget_t: Duration, budget_b: Bytes) -> u64 {
     let total_t: Duration = budget_t + 10ms
     let total_b: Bytes = budget_b + 64KiB
     return total_t.as_u64() + total_b.as_u64()
 }
 
 @assert_fact(allocates == none)
-pub func main() -> i32 uses /fs/workspace:ro, /clock:ro {
+func main() -> i32 uses /fs/workspace:ro, /clock:ro {
     let hdr: GsxmHeader = GsxmHeader.{
         opcode: 3,
         request_id: 7,
@@ -245,7 +245,7 @@ extern "c" func socket(domain: i32, ty: i32, proto: i32) -> i32
 extern "c" func close(fd: i32) -> i32
 
 @assert_fact(allocates == none)
-pub func main() -> i32 uses /fs/workspace:ro {
+func main() -> i32 uses /fs/workspace:ro {
     let inet_fd: i32 = socket(2, 1, 0)
     let unix_fd: i32 = socket(1, 1, 0)
     if unix_fd >= 0 {

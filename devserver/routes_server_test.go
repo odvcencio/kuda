@@ -32,7 +32,7 @@ func TestDevServerMultiRouteCSRFAndRealBrowserBoot(t *testing.T) {
 
 	mustWrite("layout.kdm", `package site;
 
-pub component Layout() {
+component Layout() {
   <style>
     .shell { font-family: system-ui; color: #111827; background: #ffffff; }
   </style>
@@ -47,14 +47,14 @@ pub component Layout() {
 `)
 	mustWrite("index.kdm", `package site;
 
-pub @action func create_order(email: str) uses /fs/orders:wo {
+@action func CreateOrder(email: str) uses /fs/orders:wo {
   let _e: str = email
 }
 
-pub component Home() {
+component Home() {
   <section>
     <h1>Welcome</h1>
-    <Form action={create_order} method="post">
+    <Form action={CreateOrder} method="post">
       <label for="email">Email</label>
       <input id="email" name="email" type="email" />
       <button type="submit">Order</button>
@@ -69,13 +69,13 @@ pub component Home() {
 	mustWrite("checkout.kdm", string(checkoutSrc))
 	mustWrite("products/[id].kdm", `package site;
 
-pub component Product(id: str) {
+component Product(id: str) {
   <article><h1>Product {id}</h1></article>
 }
 `)
 	mustWrite("404.kdm", `package site;
 
-pub component NotFound() {
+component NotFound() {
   <section><h1>Missing Page</h1><Link href="/">Back</Link></section>
 }
 `)
@@ -86,7 +86,7 @@ pub component NotFound() {
 		DevMode:   true,
 		Verify:    true,
 		ActionHandlers: map[string]devserver.ActionHandler{
-			"create_order": func(_ context.Context, form url.Values) (int, string, error) {
+			"CreateOrder": func(_ context.Context, form url.Values) (int, string, error) {
 				handledEmail = form.Get("email")
 				return http.StatusOK, `{"status":"ordered","email":"` + handledEmail + `"}`, nil
 			},
@@ -131,8 +131,8 @@ pub component NotFound() {
 	}
 	csrfToken := m[1]
 
-	// 2. POST /_kuda/action/create_order without CSRF -> 403 Forbidden; unknown action -> 404.
-	noCSRFResp, err := http.PostForm(ts.URL+"/_kuda/action/create_order", url.Values{"email": {"a@example.com"}})
+	// 2. POST /_kuda/action/CreateOrder without CSRF -> 403 Forbidden; unknown action -> 404.
+	noCSRFResp, err := http.PostForm(ts.URL+"/_kuda/action/CreateOrder", url.Values{"email": {"a@example.com"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ pub component NotFound() {
 
 	// Valid CSRF POST with _kd_sid cookie -> 200 OK invoking custom ActionHandler.
 	formData := url.Values{"_kd_csrf": {csrfToken}, "email": {"buyer@example.com"}}
-	okReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/_kuda/action/create_order", strings.NewReader(formData.Encode()))
+	okReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/_kuda/action/CreateOrder", strings.NewReader(formData.Encode()))
 	okReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	okReq.AddCookie(sidCookie)
 	okResp, err := http.DefaultClient.Do(okReq)

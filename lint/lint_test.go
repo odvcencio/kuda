@@ -21,7 +21,7 @@ func hasCode(rep *Report, code string) bool {
 
 func TestKD7001CoarseGPUBoundary(t *testing.T) {
 	bad := `pkg gpu_bad
-pub func per_pixel() -> i32 uses /gpu/buf:rw {
+func PerPixel() -> i32 uses /gpu/buf:rw {
     let fd: Fid = plan9.open("/gpu/buf/0", 2);
     for i in 0..16 {
         plan9.write(fd, "px");
@@ -39,7 +39,7 @@ pub func per_pixel() -> i32 uses /gpu/buf:rw {
 	}
 
 	good := `pkg gpu_good
-pub func submit_batch() -> i32 uses /gpu/buf:rw {
+func SubmitBatch() -> i32 uses /gpu/buf:rw {
     let fd: Fid = plan9.open("/gpu/buf/0", 2);
     var sum: i64 = 0;
     for i in 0..16 {
@@ -62,7 +62,7 @@ pub func submit_batch() -> i32 uses /gpu/buf:rw {
 func TestKD7002CoarseKDMDOMPatches(t *testing.T) {
 	// Real Checkout .kdm emits exactly 1 fused GSXM p9_write per handler.
 	checkoutKDM := `package shop;
-@island pub component Checkout() uses /dom/checkout:rw {
+@island component Checkout() uses /dom/checkout:rw {
   signal count: i64 = 0;
   @invariant(count >= 0)
   func inc() { count = count + 1 }
@@ -130,7 +130,7 @@ func TestKD7002CoarseKDMDOMPatches(t *testing.T) {
 func TestKD7003NoMemfsInPureAlgo(t *testing.T) {
 	bad := `pkg pure_bad
 @grad
-pub func loss(x: f64) -> f64 {
+func Loss(x: f64) -> f64 {
     let fd: Fid = memfs.open("/scratch/tmp", 0);
     p9.clunk(fd);
     return x * x;
@@ -146,7 +146,7 @@ pub func loss(x: f64) -> f64 {
 
 	good := `pkg pure_good
 @grad
-pub func loss(x: f64) -> f64 {
+func Loss(x: f64) -> f64 {
     return x * x;
 }
 test "uses memfs cleanly" {
@@ -168,7 +168,7 @@ func TestKD7004MinimalCapSchema(t *testing.T) {
 	for i := 0; i < 18; i++ {
 		entries.WriteString("    file \"f" + string(rune('a'+(i%26))) + "\": ro u32,\n")
 	}
-	bad := "pkg cap_bad\npub cap TooBig at \"/a/b/c/d\" {\n" +
+	bad := "pkg cap_bad\ncap TooBig at \"/a/b/c/d\" {\n" +
 		"    file \"c1\": ctl u32,\n" +
 		"    file \"c2\": ctl u32,\n" +
 		entries.String() + "}\n"
@@ -187,7 +187,7 @@ func TestKD7004MinimalCapSchema(t *testing.T) {
 	}
 
 	good := `pkg cap_good
-pub cap SmallTree at "/gpu" {
+cap SmallTree at "/gpu" {
     file "ctl": ctl u32,
     dir "buf": rw []u8,
     file "submit": wo []u8,
@@ -205,7 +205,7 @@ pub cap SmallTree at "/gpu" {
 func TestQualityRulesKD7010ToKD7014(t *testing.T) {
 	src := `pkg quality_bad
 import std.turboquant
-pub func demo(path: str) -> i64 uses /fs:wo {
+func Demo(path: str) -> i64 uses /fs:wo {
     let unused_val: i64 = 42;
     let _ignored: i64 = 7;
     if false {
@@ -249,8 +249,8 @@ pub func demo(path: str) -> i64 uses /fs:wo {
 	clean := `pkg quality_good
 import std.turboquant
 @budget(disk_write = 1MiB)
-pub func demo(path: str, buf: []mut f32) -> i64 uses /fs:wo {
-    turboquant.fwht_inplace_f32(buf);
+func Demo(path: str, buf: []mut f32) -> i64 uses /fs:wo {
+    turboquant.FwhtInplaceF32(buf);
     let kept: i64 = 1;
     fs.write_file(path, "hi");
     return kept;
@@ -266,7 +266,7 @@ pub func demo(path: str, buf: []mut f32) -> i64 uses /fs:wo {
 
 	// KD7013 on .kdm: unverified island warns; verified island is clean.
 	unverifiedKDM := `package ui;
-@island pub component Counter() uses /dom/counter:rw {
+@island component Counter() uses /dom/counter:rw {
   signal count: i64 = 0;
   func inc() { count = count + 1 }
   <div><span>{count}</span><button type="button" @click={inc}>+</button></div>
@@ -280,7 +280,7 @@ pub func demo(path: str, buf: []mut f32) -> i64 uses /fs:wo {
 		t.Fatalf("expected KD7013 warning (non-fatal when Strict=false), got %+v", repKDM)
 	}
 	verifiedKDM := `package ui;
-@island pub component Counter() uses /dom/counter:rw {
+@island component Counter() uses /dom/counter:rw {
   signal count: i64 = 0;
   @invariant(count >= 0)
   func inc() { count = count + 1 }
@@ -298,10 +298,10 @@ pub func demo(path: str, buf: []mut f32) -> i64 uses /fs:wo {
 
 func TestLintPathDir(t *testing.T) {
 	tmp := t.TempDir()
-	if err := os.WriteFile(filepath.Join(tmp, "a.kd"), []byte("pkg a\npub func f() -> i64 { return 1; }\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, "a.kd"), []byte("pkg a\nfunc F() -> i64 { return 1; }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(tmp, "b.kdm"), []byte("package b;\npub component B() { <p>ok</p> }\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, "b.kdm"), []byte("package b;\ncomponent B() { <p>ok</p> }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	rep, err := LintPath(tmp, Options{Strict: true, CheckArchInvariants: true})

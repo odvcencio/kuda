@@ -164,7 +164,7 @@ struct Box {
     arr: [2]i64,
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     var a: [2]i64 = [1, 2];
     a = [a[1], a[0]];
     if a[0] != 2 || a[1] != 1 { return 1; }

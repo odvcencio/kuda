@@ -39,116 +39,116 @@ func TestStdlibCollectionsCheckLintC23AndWasm32(t *testing.T) {
 	// 3. Build a standalone combined driver exercising BitSet256, Ring64, Slab64 (ABA), and HashMap64.
 	const driver = `
 @target(c23, wasm32)
-pub func verify_all() -> i32 {
+func VerifyAll() -> i32 {
     // BitSet256: set bits across all 4 words, clear one, verify popcount and OOB safety.
     var bs: BitSet256 = BitSet256.{ words: [0u64, 0u64, 0u64, 0u64] }
-    bitset_init(&mut bs)
-    bitset_set(&mut bs, 0u32)
-    bitset_set(&mut bs, 63u32)
-    bitset_set(&mut bs, 64u32)
-    bitset_set(&mut bs, 129u32)
-    bitset_set(&mut bs, 255u32)
-    bitset_set(&mut bs, 999u32) // OOB ignored
-    if !bitset_has(&bs, 129u32) || bitset_count(&bs) != 5u32 {
+    BitsetInit(&mut bs)
+    BitsetSet(&mut bs, 0u32)
+    BitsetSet(&mut bs, 63u32)
+    BitsetSet(&mut bs, 64u32)
+    BitsetSet(&mut bs, 129u32)
+    BitsetSet(&mut bs, 255u32)
+    BitsetSet(&mut bs, 999u32) // OOB ignored
+    if !BitsetHas(&bs, 129u32) || BitsetCount(&bs) != 5u32 {
         return 10
     }
-    bitset_clear(&mut bs, 64u32)
-    if bitset_has(&bs, 64u32) || bitset_count(&bs) != 4u32 {
+    BitsetClear(&mut bs, 64u32)
+    if BitsetHas(&bs, 64u32) || BitsetCount(&bs) != 4u32 {
         return 11
     }
 
     // Ring64: push 64 (full), reject 65th, pop/wrap and verify FIFO order.
     var rg: Ring64 = Ring64.{}
-    ring_init(&mut rg)
+    RingInit(&mut rg)
     for i in 0..64 {
-        if !ring_push(&mut rg, (i as i64) * 3 + 1) {
+        if !RingPush(&mut rg, (i as i64) * 3 + 1) {
             return 20
         }
     }
-    if !ring_is_full(&rg) || ring_len(&rg) != 64u32 || ring_push(&mut rg, 999) {
+    if !RingIsFull(&rg) || RingLen(&rg) != 64u32 || RingPush(&mut rg, 999) {
         return 21
     }
-    let first: i64 = ring_pop(&mut rg)
-    let second: i64 = ring_pop(&mut rg)
-    if first != 1 || second != 4 || ring_len(&rg) != 62u32 {
+    let first: i64 = RingPop(&mut rg)
+    let second: i64 = RingPop(&mut rg)
+    if first != 1 || second != 4 || RingLen(&rg) != 62u32 {
         return 22
     }
-    if !ring_push(&mut rg, 7777) || ring_len(&rg) != 63u32 {
+    if !RingPush(&mut rg, 7777) || RingLen(&rg) != 63u32 {
         return 23
     }
     var last: i64 = 0
     for _k in 0..63 {
-        last = ring_pop(&mut rg)
+        last = RingPop(&mut rg)
     }
-    if last != 7777 || ring_len(&rg) != 0u32 {
+    if last != 7777 || RingLen(&rg) != 0u32 {
         return 24
     }
 
     // Slab64: allocate, free, reallocate same slot -> verify stale GenHandle rejected (ABA-safe!).
     var sl: Slab64 = Slab64.{}
-    slab_init(&mut sl)
-    let h1: GenHandle = slab_alloc(&mut sl, 1001)
-    let h2: GenHandle = slab_alloc(&mut sl, 2002)
-    if !slab_has(&sl, h1) || slab_get(&sl, h1) != 1001 || slab_get(&sl, h2) != 2002 {
+    SlabInit(&mut sl)
+    let h1: GenHandle = SlabAlloc(&mut sl, 1001)
+    let h2: GenHandle = SlabAlloc(&mut sl, 2002)
+    if !SlabHas(&sl, h1) || SlabGet(&sl, h1) != 1001 || SlabGet(&sl, h2) != 2002 {
         return 30
     }
-    if !slab_free(&mut sl, h1) {
+    if !SlabFree(&mut sl, h1) {
         return 31
     }
     // Double free and stale read must fail.
-    if slab_free(&mut sl, h1) || slab_has(&sl, h1) {
+    if SlabFree(&mut sl, h1) || SlabHas(&sl, h1) {
         return 32
     }
     // Reallocate reuses slot 0 with bumped generation; h1 MUST remain invalid!
-    let h3: GenHandle = slab_alloc(&mut sl, 3003)
+    let h3: GenHandle = SlabAlloc(&mut sl, 3003)
     if h3.idx != h1.idx || h3.gen == h1.gen {
         return 33
     }
-    if slab_has(&sl, h1) || !slab_has(&sl, h3) || slab_get(&sl, h3) != 3003 {
+    if SlabHas(&sl, h1) || !SlabHas(&sl, h3) || SlabGet(&sl, h3) != 3003 {
         return 34
     }
 
     // HashMap64: insert, overwrite, delete (tombstone), re-insert, probe-chain lookup.
     var hm: HashMap64 = HashMap64.{}
-    map_init(&mut hm)
+    MapInit(&mut hm)
     for i in 0..40 {
         let k: u64 = (i as u64) * 17u64 + 5u64
-        if !map_put(&mut hm, k, (i as i64) * 10) {
+        if !MapPut(&mut hm, k, (i as i64) * 10) {
             return 40
         }
     }
-    if hm.len != 40u32 || !map_put(&mut hm, 22u64, 999) || hm.len != 40u32 {
+    if hm.len != 40u32 || !MapPut(&mut hm, 22u64, 999) || hm.len != 40u32 {
         return 41
     }
-    if map_get(&hm, 22u64) != 999 {
+    if MapGet(&hm, 22u64) != 999 {
         return 42
     }
     // Delete half the keys to force tombstones, verify remaining keys stay reachable.
     for i in 0..20 {
         let k: u64 = (i as u64) * 17u64 + 5u64
-        if !map_del(&mut hm, k) {
+        if !MapDel(&mut hm, k) {
             return 43
         }
     }
-    if hm.len != 20u32 || map_has(&hm, 22u64) || map_del(&mut hm, 22u64) {
+    if hm.len != 20u32 || MapHas(&hm, 22u64) || MapDel(&mut hm, 22u64) {
         return 44
     }
     for i in 20..40 {
         let k: u64 = (i as u64) * 17u64 + 5u64
-        if !map_has(&hm, k) || map_get(&hm, k) != (i as i64) * 10 {
+        if !MapHas(&hm, k) || MapGet(&hm, k) != (i as i64) * 10 {
             return 45
         }
     }
     // Re-insert into tombstone and confirm no duplicate count.
-    if !map_put(&mut hm, 22u64, 555) || hm.len != 21u32 || map_get(&hm, 22u64) != 555 {
+    if !MapPut(&mut hm, 22u64, 555) || hm.len != 21u32 || MapGet(&hm, 22u64) != 555 {
         return 46
     }
     return 42
 }
 
 @target(c23)
-pub func main() -> i32 {
-    if verify_all() == 42 {
+func main() -> i32 {
+    if VerifyAll() == 42 {
         return 0
     }
     return 1
@@ -184,7 +184,7 @@ pub func main() -> i32 {
 	if err != nil {
 		t.Fatalf("combined WASM32 compile failed: %v\n%s", err, frontend.RenderDiagnostics([]byte(combined), wDiags))
 	}
-	wMod = wMod.DCE(ir.TargetWasm32, "verify_all")
+	wMod = wMod.DCE(ir.TargetWasm32, "VerifyAll")
 	wasmBytes, err := wasm32.Emit(wMod)
 	if err != nil {
 		t.Fatalf("wasm32.Emit failed: %v", err)
@@ -206,8 +206,8 @@ const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 const imports = WebAssembly.Module.imports(mod);
 if (imports.length !== 0) throw new Error("expected 0 host imports, got " + imports.length);
 const exp = new WebAssembly.Instance(mod).exports;
-const got = exp.verify_all();
-if (got !== 42) throw new Error("verify_all mismatch: got " + got + " want 42");
+const got = exp.VerifyAll();
+if (got !== 42) throw new Error("VerifyAll mismatch: got " + got + " want 42");
 console.log("COLLECTIONS_WASM_OK imports=0 result=" + got);
 `
 	tmp := t.TempDir()

@@ -16,7 +16,7 @@ pkg fsm_demo
 
 @fsm(initial = Idle, terminal = "Committed | Aborted")
 @transition("Idle -> Preparing", "Preparing -> Committed | Aborted", "Aborted -> Idle")
-pub enum TxState : u8 {
+enum TxState : u8 {
     Idle = 0,
     Preparing = 1,
     Committed = 2,
@@ -26,19 +26,19 @@ pub enum TxState : u8 {
 @fsm(initial = Closed, terminal = "Closed", allow_self = true)
 @transition("Closed -> Connecting", "Connecting -> Open | Closed")
 @transition("Open -> Closing | Closed", "Closing -> Closed")
-pub enum ConnState : u8 {
+enum ConnState : u8 {
     Closed = 0,
     Connecting = 1,
     Open = 2,
     Closing = 3,
 }
 
-pub func check_illegal_idle_to_committed() -> !TxState {
+func check_illegal_idle_to_committed() -> !TxState {
     let s0: TxState = TxState_initial();
     return TxState_transition(s0, TxState.Committed);
 }
 
-pub func run_fsm_checks() -> !i32 {
+func run_fsm_checks() -> !i32 {
     assert(TxState_state_count() == 4);
     assert(ConnState_state_count() == 4);
     let s0: TxState = TxState_initial();
@@ -73,7 +73,7 @@ pub func run_fsm_checks() -> !i32 {
     return 0;
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     let rc = run_fsm_checks();
     let bad = check_illegal_idle_to_committed();
     if bad.err == 1 && rc.err == 0 {
@@ -157,7 +157,7 @@ func TestPhase13AFSMDiagnosticsKD2701ToKD2703(t *testing.T) {
 			src: `pkg f1
 @fsm(initial = Ghost, terminal = "Done")
 @transition("Idle -> Done")
-pub enum S : u8 { Idle = 0, Done = 1 }`,
+enum S : u8 { Idle = 0, Done = 1 }`,
 		},
 		{
 			name: "unknown_transition_target",
@@ -165,7 +165,7 @@ pub enum S : u8 { Idle = 0, Done = 1 }`,
 			src: `pkg f2
 @fsm(initial = Idle, terminal = "Done")
 @transition("Idle -> Nowhere")
-pub enum S : u8 { Idle = 0, Done = 1 }`,
+enum S : u8 { Idle = 0, Done = 1 }`,
 		},
 		{
 			name: "malformed_edge_syntax",
@@ -173,7 +173,7 @@ pub enum S : u8 { Idle = 0, Done = 1 }`,
 			src: `pkg f3
 @fsm(initial = Idle, terminal = "Done")
 @transition("Idle => Done")
-pub enum S : u8 { Idle = 0, Done = 1 }`,
+enum S : u8 { Idle = 0, Done = 1 }`,
 		},
 		{
 			name: "duplicate_initial",
@@ -181,14 +181,14 @@ pub enum S : u8 { Idle = 0, Done = 1 }`,
 			src: `pkg f4
 @fsm(initial = Idle, initial = Done, terminal = "Done")
 @transition("Idle -> Done")
-pub enum S : u8 { Idle = 0, Done = 1 }`,
+enum S : u8 { Idle = 0, Done = 1 }`,
 		},
 		{
 			name: "transition_without_fsm",
 			code: "KD2701",
 			src: `pkg f5
 @transition("Idle -> Done")
-pub enum S : u8 { Idle = 0, Done = 1 }`,
+enum S : u8 { Idle = 0, Done = 1 }`,
 		},
 		{
 			name: "unreachable_state",
@@ -196,7 +196,7 @@ pub enum S : u8 { Idle = 0, Done = 1 }`,
 			src: `pkg f6
 @fsm(initial = Idle, terminal = "Done")
 @transition("Idle -> Done")
-pub enum S : u8 { Idle = 0, Orphan = 1, Done = 2 }`,
+enum S : u8 { Idle = 0, Orphan = 1, Done = 2 }`,
 		},
 		{
 			name: "non_terminal_dead_end_sink",
@@ -204,7 +204,7 @@ pub enum S : u8 { Idle = 0, Orphan = 1, Done = 2 }`,
 			src: `pkg f7
 @fsm(initial = Idle, terminal = "Done")
 @transition("Idle -> Stuck | Done")
-pub enum S : u8 { Idle = 0, Stuck = 1, Done = 2 }`,
+enum S : u8 { Idle = 0, Stuck = 1, Done = 2 }`,
 		},
 	}
 

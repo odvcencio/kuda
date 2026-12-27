@@ -66,20 +66,23 @@ func GenerateSyntheticWorkspace(numFiles int) *SyntheticProject {
 		enumName := fmt.Sprintf("State_%03d", fIdx)
 
 		fmt.Fprintf(&b, "@wire(size = 12, align = 4)\n")
-		fmt.Fprintf(&b, "pub struct %s {\n", structName)
-		fmt.Fprintf(&b, "    pub seq: i32le,\n")
-		fmt.Fprintf(&b, "    pub weight: i32le,\n")
-		fmt.Fprintf(&b, "    pub flags: u32le,\n")
+		fmt.Fprintf(&b, "struct %s {\n", structName)
+		fmt.Fprintf(&b, "    seq: i32le,\n")
+		fmt.Fprintf(&b, "    weight: i32le,\n")
+		fmt.Fprintf(&b, "    flags: u32le,\n")
 		fmt.Fprintf(&b, "}\n\n")
 
-		fmt.Fprintf(&b, "pub enum %s : u8 {\n", enumName)
+		fmt.Fprintf(&b, "enum %s : u8 {\n", enumName)
 		fmt.Fprintf(&b, "    Idle(0),\n")
 		fmt.Fprintf(&b, "    Busy(i32),\n")
 		fmt.Fprintf(&b, "    Done(i32),\n")
 		fmt.Fprintf(&b, "}\n\n")
 
 		for fnIdx := 0; fnIdx < 10; fnIdx++ {
-			fnName := fmt.Sprintf("compute_%02d_fn%d", subIdx, fnIdx)
+			fnName := fmt.Sprintf("Compute_%02d_fn%d", subIdx, fnIdx)
+			if fnIdx == 9 {
+				fnName = fmt.Sprintf("compute_%02d_fn%d", subIdx, fnIdx)
+			}
 			req := map[string]bool{capPrimary + ":rw": true}
 			if fnIdx%2 == 1 {
 				req[capSecondary+":ro"] = true
@@ -99,20 +102,20 @@ func GenerateSyntheticWorkspace(numFiles int) *SyntheticProject {
 			if fnIdx == 9 {
 				fmt.Fprintf(&b, "func %s(seed: i32, delta: i32) {\n", fnName)
 			} else {
-				fmt.Fprintf(&b, "pub func %s(seed: i32, delta: i32) -> i32 uses %s {\n", fnName, strings.Join(uList, ", "))
+				fmt.Fprintf(&b, "func %s(seed: i32, delta: i32) -> i32 uses %s {\n", fnName, strings.Join(uList, ", "))
 			}
 			fmt.Fprintf(&b, "    let budget: Duration = 10ms\n")
 			fmt.Fprintf(&b, "    let frame: %s = %s.{ seq: seed, weight: delta + %d, flags: 1 }\n", structName, structName, fnIdx+1)
 			fmt.Fprintf(&b, "    var acc: i32 = frame.seq + frame.weight\n")
 
 			if fnIdx > 0 && (fnIdx%3 == 0) && !callDep2 {
-				fmt.Fprintf(&b, "    let step: i32 = compute_%02d_fn0(acc, %d)\n", subIdx, fnIdx)
+				fmt.Fprintf(&b, "    let step: i32 = Compute_%02d_fn0(acc, %d)\n", subIdx, fnIdx)
 				fmt.Fprintf(&b, "    acc = acc + step\n")
 			} else if callDep1 && dep1*filesPerPkg+subIdx < fIdx {
-				fmt.Fprintf(&b, "    let up1: i32 = pkg_%02d.compute_%02d_fn0(acc, delta)\n", dep1, subIdx)
+				fmt.Fprintf(&b, "    let up1: i32 = pkg_%02d.Compute_%02d_fn0(acc, delta)\n", dep1, subIdx)
 				fmt.Fprintf(&b, "    acc = acc + up1\n")
 			} else if callDep2 && dep2*filesPerPkg+subIdx < fIdx {
-				fmt.Fprintf(&b, "    let up2: i32 = pkg_%02d.compute_%02d_fn0(acc, seed)\n", dep2, subIdx)
+				fmt.Fprintf(&b, "    let up2: i32 = pkg_%02d.Compute_%02d_fn0(acc, seed)\n", dep2, subIdx)
 				fmt.Fprintf(&b, "    acc = acc + up2\n")
 			} else {
 				fmt.Fprintf(&b, "    let st: %s = %s.Busy(acc)\n", enumName, enumName)
@@ -141,6 +144,11 @@ func GenerateSyntheticWorkspace(numFiles int) *SyntheticProject {
 			if tIdx == 3 {
 				nextFn = 9
 			}
+			targetPrefix := "Compute"
+			nextPrefix := "Compute"
+			if nextFn == 9 {
+				nextPrefix = "compute"
+			}
 			req := map[string]bool{capPrimary + ":rw": true, capSecondary + ":ro": true}
 			if hasDep1 {
 				req[caps[dep1%len(caps)]+":rw"] = true
@@ -150,8 +158,8 @@ func GenerateSyntheticWorkspace(numFiles int) *SyntheticProject {
 			}
 			uList := sortedBoolKeys(req)
 			fmt.Fprintf(&b, "%s \"%s_u%02d_suite_%d\" uses %s {\n", kw, pkgName, subIdx, tIdx, strings.Join(uList, ", "))
-			fmt.Fprintf(&b, "    let res: i32 = compute_%02d_fn%d(%d, %d)\n", subIdx, targetFn, tIdx+10, tIdx+3)
-			fmt.Fprintf(&b, "    let chk: i32 = compute_%02d_fn%d(res, 1)\n", subIdx, nextFn)
+			fmt.Fprintf(&b, "    let res: i32 = %s_%02d_fn%d(%d, %d)\n", targetPrefix, subIdx, targetFn, tIdx+10, tIdx+3)
+			fmt.Fprintf(&b, "    let chk: i32 = %s_%02d_fn%d(res, 1)\n", nextPrefix, subIdx, nextFn)
 			fmt.Fprintf(&b, "    let ok: bool = chk != -999999\n")
 			fmt.Fprintf(&b, "}\n\n")
 		}

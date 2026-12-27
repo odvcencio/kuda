@@ -254,9 +254,6 @@ func formatKDMComponentSig(comp *kdm.ComponentDecl) string {
 	if comp.Island {
 		b.WriteString("@island ")
 	}
-	if comp.Pub {
-		b.WriteString("pub ")
-	}
 	b.WriteString("component ")
 	b.WriteString(comp.Name)
 	b.WriteByte('(')
@@ -495,7 +492,7 @@ func kdmCompletion(doc *openDoc, pos Position) CompletionList {
 	} {
 		add(CompletionItem{Label: tag.label, Kind: 7, Detail: "built-in .kdm tag", InsertText: tag.insert})
 	}
-	for _, kw := range []string{"package", "import", "uses", "pub", "component", "signal", "derived", "func", "let", "var", "mut", "if", "else", "guard", "return"} {
+	for _, kw := range []string{"package", "import", "uses", "component", "signal", "derived", "func", "let", "var", "mut", "if", "else", "guard", "return"} {
 		add(CompletionItem{Label: kw, Kind: 14, Detail: "keyword"})
 	}
 	if doc.kdmFile != nil {

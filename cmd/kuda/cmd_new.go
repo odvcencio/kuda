@@ -129,12 +129,12 @@ pkg %s
 
 import std.core
 
-pub func compute_answer(x: i64) -> i64 {
-    return core.clamp_i64(x, 0, 100)
+func ComputeAnswer(x: i64) -> i64 {
+    return core.ClampI64(x, 0, 100)
 }
 
-pub func main() -> i32 {
-    let ans: i64 = compute_answer(42)
+func main() -> i32 {
+    let ans: i64 = ComputeAnswer(42)
     println(ans)
     if ans == 42 {
         return 0
@@ -151,18 +151,18 @@ pkg %s
 
 @wire(size = 24, align = 4)
 @derive(Eq, Wire)
-pub struct PacketHeader {
-    pub magic: u32le = 0x4b554441,
-    pub version: u16le = 1,
-    pub opcode: u16le,
-    pub seq: u32le,
-    pub payload_size: u32le,
-    pub status: i32le,
-    pub flags: u32le,
+struct PacketHeader {
+    magic: u32le = 0x4b554441,
+    version: u16le = 1,
+    opcode: u16le,
+    seq: u32le,
+    payload_size: u32le,
+    status: i32le,
+    flags: u32le,
 }
 
 @assert_fact(allocates == none)
-pub func main() -> i32 uses /fs/workspace:ro, /clock:ro {
+func main() -> i32 uses /fs/workspace:ro, /clock:ro {
     let hdr: PacketHeader = PacketHeader.{
         opcode: 1,
         seq: 1,
@@ -188,7 +188,7 @@ pub func main() -> i32 uses /fs/workspace:ro, /clock:ro {
 		manifest.Targets = []string{"wasm32", "js"}
 		mainSrc = fmt.Sprintf(`package %s;
 
-@island pub component Counter() uses /dom/counter:rw {
+@island component Counter() uses /dom/counter:rw {
   signal count: i64 = 0;
   signal locked: bool = false;
   derived doubled: i64 = count * 2;
@@ -235,7 +235,7 @@ pub func main() -> i32 uses /fs/workspace:ro, /clock:ro {
 pkg %s
 
 @assert_fact(allocates == none)
-pub func dot_f64(a: []f64, b: []f64) -> f64 {
+func DotF64(a: []f64, b: []f64) -> f64 {
     var n = a.len
     if b.len < n {
         n = b.len
@@ -247,7 +247,7 @@ pub func dot_f64(a: []f64, b: []f64) -> f64 {
     return acc
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     let a: [4]f64 = [1.0f64, 2.0f64, 3.0f64, 4.0f64]
     let b: [4]f64 = [2.0f64, 0.5f64, 1.0f64, 3.0f64]
     var acc: f64 = 0.0f64
@@ -270,26 +270,26 @@ pkg %s
 
 @wire(size = 32, align = 16)
 @derive(Eq, Wire)
-pub struct BVHNode {
-    pub min_x: f32,
-    pub min_y: f32,
-    pub min_z: f32,
-    pub left_or_first: u32le,
-    pub max_x: f32,
-    pub max_y: f32,
-    pub max_z: f32,
-    pub right_or_count: u32le,
+struct BVHNode {
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    left_or_first: u32le,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+    right_or_count: u32le,
 }
 
 @target(c23, wasm32)
 @assert_fact(allocates == none)
-pub func frustum_extent(scale: f32, bias: f32) -> u32 {
+func FrustumExtent(scale: f32, bias: f32) -> u32 {
     let v: vec4f = simd.fma(simd.splat(scale), simd.splat(2.0f32), simd.splat(bias))
     return v.x as u32
 }
 
-pub func main() -> i32 {
-    let e: u32 = frustum_extent(3.0f32, 1.0f32)
+func main() -> i32 {
+    let e: u32 = FrustumExtent(3.0f32, 1.0f32)
     println(e)
     if e == 7 && @sizeof(BVHNode) == 32 {
         return 0

@@ -23,7 +23,7 @@ func TestMNFibersCrossPlatformCompileAndAudit(t *testing.T) {
 
 	const src = `
 pkg mn_xplat
-pub func main() -> i32 {
+func main() -> i32 {
     let ch: chan<i64> = chan<i64>(4)
     var got: i64 = 0
     par {

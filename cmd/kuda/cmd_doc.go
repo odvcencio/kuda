@@ -164,7 +164,7 @@ func extractDocItem(file *frontend.File, d frontend.Decl) (docItem, bool) {
 	case *frontend.FnDecl:
 		vis := "func"
 		if x.Pub {
-			vis = "pub func"
+			vis = "func"
 		}
 		tp := ""
 		if len(x.TypeParams) > 0 {
@@ -209,7 +209,7 @@ func extractDocItem(file *frontend.File, d frontend.Decl) (docItem, bool) {
 		}
 		vis := "struct"
 		if x.Pub {
-			vis = "pub struct"
+			vis = "struct"
 		}
 		return docItem{
 			Kind:      "struct",
@@ -233,7 +233,7 @@ func extractDocItem(file *frontend.File, d frontend.Decl) (docItem, bool) {
 		}
 		vis := "enum"
 		if x.Pub {
-			vis = "pub enum"
+			vis = "enum"
 		}
 		repr := ""
 		if x.Repr != "" {
@@ -257,7 +257,7 @@ func extractDocItem(file *frontend.File, d frontend.Decl) (docItem, bool) {
 		}
 		vis := "cap"
 		if x.Pub {
-			vis = "pub cap"
+			vis = "cap"
 		}
 		at := ""
 		if x.MountPath != "" {
@@ -277,7 +277,7 @@ func extractDocItem(file *frontend.File, d frontend.Decl) (docItem, bool) {
 	case *frontend.ConstDecl:
 		vis := "const"
 		if x.Pub {
-			vis = "pub const"
+			vis = "const"
 		}
 		return docItem{
 			Kind:      "const",

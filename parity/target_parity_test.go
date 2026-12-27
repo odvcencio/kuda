@@ -106,7 +106,7 @@ func helper_add(x: i64, y: i64) -> i64 {
 }
 
 // 1. Signed/unsigned arithmetic, bitwise, logical vs arithmetic right shift, negative div/mod.
-pub func case_arith_bits_shifts(x: i64) -> i64 {
+func CaseArithBitsShifts(x: i64) -> i64 {
     let neg: i64 = -17 - x
     let q: i64 = neg / 5
     let r: i64 = neg % 5
@@ -119,7 +119,7 @@ pub func case_arith_bits_shifts(x: i64) -> i64 {
 }
 
 // 2. Structs, nested fields, and @soa struct column reads/writes.
-pub func case_structs_nested_soa(x: i64) -> i64 {
+func CaseStructsNestedSoa(x: i64) -> i64 {
     var o: Outer = Outer.{
         p: Pair.{ a: x, b: x + 7 },
         tag: 3u32,
@@ -139,7 +139,7 @@ pub func case_structs_nested_soa(x: i64) -> i64 {
 }
 
 // 3. Typed enum: u32, contextual .Variant, payload enum match, guards, and or-patterns.
-pub func case_enum_match_guards(x: i64) -> i64 {
+func CaseEnumMatchGuards(x: i64) -> i64 {
     let k: Kind = .Beta
     let base: i64 = (k as u32) as i64 + (Kind.Gamma as u32) as i64
     var sh: Shape = Shape.Rect(x + 2, 5)
@@ -162,7 +162,7 @@ pub func case_enum_match_guards(x: i64) -> i64 {
 }
 
 // 4. Loops: for b in slice, for i, b in slice, 0..n, 0..=n, while, break, continue.
-pub func case_loops_control(x: i64) -> i64 {
+func CaseLoopsControl(x: i64) -> i64 {
     let arr: [5]i64 = [2, 4, 6, 8, 10]
     let s: []i64 = arr[0..5]
     var sum1: i64 = 0
@@ -193,7 +193,7 @@ pub func case_loops_control(x: i64) -> i64 {
 }
 
 // 5. guard ... else, ?? coalescing (single-eval LHS, lazy RHS), Option/Result ?.
-pub func case_guard_coalesce_option_result(x: i64) -> i64 {
+func CaseGuardCoalesceOptionResult(x: i64) -> i64 {
     guard x >= 0 else {
         return -55
     }
@@ -209,7 +209,7 @@ pub func case_guard_coalesce_option_result(x: i64) -> i64 {
 }
 
 // 6. Slices, compact u32 indexing, sub-slicing, []u8 == []u8, b"..." byte literals.
-pub func case_slices_compact_eq(x: i64) -> i64 {
+func CaseSlicesCompactEq(x: i64) -> i64 {
     let lit: []u8 = b"kuda!"
     let same: []u8 = b"kuda!"
     let diff: []u8 = b"kudax"
@@ -227,7 +227,7 @@ pub func case_slices_compact_eq(x: i64) -> i64 {
 }
 
 // 7. Zero-alloc str dot methods (bytes, trim, contains, starts_with, ends_with, as_str).
-pub func case_str_dot_methods(x: i64) -> i64 {
+func CaseStrDotMethods(x: i64) -> i64 {
     let raw: str = "  kuda_v9  "
     let t: str = raw.trim()
     var score: i64 = (t.len as i64) * 100
@@ -260,14 +260,14 @@ func defer_helper(out: &mut i64, x: i64) -> i64 {
 }
 
 // 8. LIFO defer ordering on early return (observed through &mut out).
-pub func case_defer_lifo_early_return(x: i64) -> i64 {
+func CaseDeferLifoEarlyReturn(x: i64) -> i64 {
     var trace: i64 = 0
     let snap: i64 = defer_helper(&mut trace, x)
     return snap * 10000 + trace
 }
 
 // 9. Recursion, multi-function call chain, single-eval compound assignment.
-pub func case_recursion_multicall_compound(x: i64) -> i64 {
+func CaseRecursionMulticallCompound(x: i64) -> i64 {
     var arr: [4]i64 = [1, 2, 3, 4]
     var calls: i64 = 0
     arr[bump_idx(&mut calls, 2)] += 10
@@ -276,7 +276,7 @@ pub func case_recursion_multicall_compound(x: i64) -> i64 {
 }
 
 // 10. Auto-zero-init (scalars, structs, arrays) and consteval/@sizeof.
-pub func case_zero_init_consteval(x: i64) -> i64 {
+func CaseZeroInitConsteval(x: i64) -> i64 {
     var n: i64
     var p: Pair
     var arr: [6]i64
@@ -286,7 +286,7 @@ pub func case_zero_init_consteval(x: i64) -> i64 {
 }
 
 // 11. Narrowing/widening casts and unsigned wraparound.
-pub func case_casts_wrap(x: i64) -> i64 {
+func CaseCastsWrap(x: i64) -> i64 {
     let big: u64 = 0x123456789abcdef0u64 + (x as u64)
     let narrow_u8: u8 = big as u8
     let narrow_u16: u16 = (big >> 8u64) as u16
@@ -295,7 +295,7 @@ pub func case_casts_wrap(x: i64) -> i64 {
 }
 
 // 12. Value-returning if/else and short-circuit && / ||.
-pub func case_value_if_short_circuit(x: i64) -> i64 {
+func CaseValueIfShortCircuit(x: i64) -> i64 {
     let v: i64 = if x > 5 {
         x * 2
     } else {
@@ -315,33 +315,33 @@ pub func case_value_if_short_circuit(x: i64) -> i64 {
 }
 
 // 13. Trap parity: out-of-bounds slice index must fail closed on every target.
-pub func case_trap_oob_slice(idx: i64) -> i64 {
+func CaseTrapOobSlice(idx: i64) -> i64 {
     let arr: [4]i64 = [10, 20, 30, 40]
     let s: []i64 = arr[0..4]
     return s[idx]
 }
 
 // 14. Trap parity: integer div-by-zero must fail closed on every target.
-pub func case_trap_div_zero(d: i64) -> i64 {
+func CaseTrapDivZero(d: i64) -> i64 {
     return 100 / d
 }
 `
 
 var parityCases = []parityCase{
-	{name: "case_arith_bits_shifts", arg: 3, want: -3443},
-	{name: "case_structs_nested_soa", arg: 4, want: 109},
-	{name: "case_enum_match_guards", arg: 6, want: 12403},
-	{name: "case_loops_control", arg: 5, want: 10839},
-	{name: "case_guard_coalesce_option_result", arg: 4, want: 3178},
-	{name: "case_slices_compact_eq", arg: 2, want: 3327},
-	{name: "case_str_dot_methods", arg: 5, want: 827},
-	{name: "case_defer_lifo_early_return", arg: 1, want: 99321},
-	{name: "case_recursion_multicall_compound", arg: 7, want: 1052},
-	{name: "case_zero_init_consteval", arg: 9, want: 169},
-	{name: "case_casts_wrap", arg: 5, want: 48584},
-	{name: "case_value_if_short_circuit", arg: 3, want: 14},
-	{name: "case_trap_oob_slice", arg: 4, wantTrap: true},
-	{name: "case_trap_div_zero", arg: 0, wantTrap: true},
+	{name: "CaseArithBitsShifts", arg: 3, want: -3443},
+	{name: "CaseStructsNestedSoa", arg: 4, want: 109},
+	{name: "CaseEnumMatchGuards", arg: 6, want: 12403},
+	{name: "CaseLoopsControl", arg: 5, want: 10839},
+	{name: "CaseGuardCoalesceOptionResult", arg: 4, want: 3178},
+	{name: "CaseSlicesCompactEq", arg: 2, want: 3327},
+	{name: "CaseStrDotMethods", arg: 5, want: 827},
+	{name: "CaseDeferLifoEarlyReturn", arg: 1, want: 99321},
+	{name: "CaseRecursionMulticallCompound", arg: 7, want: 1052},
+	{name: "CaseZeroInitConsteval", arg: 9, want: 169},
+	{name: "CaseCastsWrap", arg: 5, want: 48584},
+	{name: "CaseValueIfShortCircuit", arg: 3, want: 14},
+	{name: "CaseTrapOobSlice", arg: 4, wantTrap: true},
+	{name: "CaseTrapDivZero", arg: 0, wantTrap: true},
 }
 
 type targetOutcome struct {

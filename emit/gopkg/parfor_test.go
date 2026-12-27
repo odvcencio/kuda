@@ -13,13 +13,15 @@ import (
 
 func TestParForGeneratedRace(t *testing.T) {
 	const src = `pkg chunks
-pub func init_data(out: []mut i64, bias: i64) -> void {
+@export("init_data")
+func init_data(out: []mut i64, bias: i64) -> void {
     par for i in 0..out.len {
         out[i] = (i as i64) + bias;
     }
 }
 @budget(threads = 3)
-pub func fill(out: []mut i64, lo: i64, hi: i64, bias: i64) -> void {
+@export("fill")
+func fill(out: []mut i64, lo: i64, hi: i64, bias: i64) -> void {
     par for i in lo..=hi {
         if i < 0 { continue; }
         let v: i64 = i * 7 + bias;

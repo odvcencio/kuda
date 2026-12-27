@@ -875,23 +875,25 @@ func TestFrontendCompileDualTargetIslandLCInNode(t *testing.T) {
 	const src = `pkg gosx_dual_island
 
 @wire(size = 24, align = 4)
-pub struct GsxmHeader {
-	pub magic: u32le = 0x4d585347,
-	pub version: u16le = 1,
-	pub opcode: u16le,
-	pub request_id: u32le,
-	pub payload_size: u32le,
-	pub status: i32le,
-	pub flags: u32le,
+struct GsxmHeader {
+	magic: u32le = 0x4d585347,
+	version: u16le = 1,
+	opcode: u16le,
+	request_id: u32le,
+	payload_size: u32le,
+	status: i32le,
+	flags: u32le,
 }
 
 @target(js)
-pub func format_route(base: str, slug: str) -> str {
+@export("format_route")
+func format_route(base: str, slug: str) -> str {
 	return base + "/" + slug;
 }
 
 @target(js)
-pub func compute_badge(n: u32) -> u32 {
+@export("compute_badge")
+func compute_badge(n: u32) -> u32 {
 	var acc: u32 = 0;
 	for i in 1..=n {
 		acc = acc + i;
@@ -900,7 +902,8 @@ pub func compute_badge(n: u32) -> u32 {
 }
 
 @target(wasm32)
-pub func island_mount() -> !void uses /dom:rw, /nav:ctl {
+@export("island_mount")
+func island_mount() -> !void uses /dom:rw, /nav:ctl {
 	let fd: Fid = plan9.open("/dom/island/counter", OpenMode.ReadWrite)?;
 	let _ = plan9.write(&fd, b"hello")?;
 	plan9.clunk(fd);

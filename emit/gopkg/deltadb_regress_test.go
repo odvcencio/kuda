@@ -22,14 +22,14 @@ pkg gopkg_regress
 
 @fsm(initial = Open, terminal = "Committed | Aborted")
 @transition("Open -> Prepared | Aborted", "Prepared -> Committed | Aborted")
-pub enum TxState : u8 { Open = 0, Prepared = 1, Committed = 2, Aborted = 3, }
+enum TxState : u8 { Open = 0, Prepared = 1, Committed = 2, Aborted = 3, }
 
 @fsm(initial = Closed, terminal = "Closed")
 @transition("Closed -> Ready | Closed", "Ready -> Query | Exec | Sync | Closed", "Query -> Sync | Error | Ready | Closed", "Exec -> Sync | Error | Ready | Closed", "Sync -> Ready | Closed", "Error -> Ready | Closed")
-pub enum PgState : u8 { Closed = 0, Ready = 1, Query = 2, Exec = 3, Sync = 4, Error = 5, }
+enum PgState : u8 { Closed = 0, Ready = 1, Query = 2, Exec = 3, Sync = 4, Error = 5, }
 
-pub struct FrameBuf {
-    pub data: [16]u8,
+struct FrameBuf {
+    data: [16]u8,
 }
 
 var g_buf: FrameBuf = FrameBuf.{};
@@ -39,19 +39,21 @@ var g_pi: f64 = 3.25;
 var g_flag: bool = true;
 var g_label: str = "delta";
 
-pub enum Event {
+enum Event {
     Stop,
     Tick(u32, i64),
 }
 
-pub func read_globals_check() -> i64 {
+@export("read_globals_check")
+func read_globals_check() -> i64 {
     if !g_flag || g_neg != -7 || g_big != 1311768467463790320 || g_pi != 3.25 || g_label != "delta" {
         return -1;
     }
     return (g_big as i64) + (g_neg as i64);
 }
 
-pub func make_and_tag_event(kind: u32, seq: u32, delta: i64) -> u32 {
+@export("make_and_tag_event")
+func make_and_tag_event(kind: u32, seq: u32, delta: i64) -> u32 {
     var e: Event = Event.Stop;
     if kind != 0u32 {
         e = Event.Tick(seq, delta);
@@ -66,30 +68,35 @@ func write_u32_tag(dst: []mut u8, tag: u32) {
     wire.put_u32le(dst, tag);
 }
 
-pub func write_and_read_frame(tag: u32) -> u32 {
+@export("write_and_read_frame")
+func write_and_read_frame(tag: u32) -> u32 {
     write_u32_tag(g_buf.data, tag);
     return wire.u32le(g_buf.data);
 }
 
-pub func catalog_count(oid: u32) -> u32 {
+@export("catalog_count")
+func catalog_count(oid: u32) -> u32 {
     if oid == 100u32 {
         return 4u32;
     }
     return 0u32;
 }
 
-pub func catalog_has_index(oid: u32) -> bool {
+@export("catalog_has_index")
+func catalog_has_index(oid: u32) -> bool {
     return catalog_count(oid) > 0u32;
 }
 
-pub func run_tx_cycle() -> !TxState {
+@export("run_tx_cycle")
+func run_tx_cycle() -> !TxState {
     var s: TxState = TxState_initial();
     s = TxState_transition(s, TxState.Prepared)?;
     s = TxState_transition(s, TxState.Committed)?;
     return s;
 }
 
-pub func run_pg_step() -> !PgState {
+@export("run_pg_step")
+func run_pg_step() -> !PgState {
     var s: PgState = PgState_initial();
     s = PgState_transition(s, PgState.Ready)?;
     s = PgState_transition(s, PgState.Query)?;

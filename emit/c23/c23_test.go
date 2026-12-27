@@ -556,7 +556,7 @@ func TestFTLCDiagnosticsMappedBackToKudaSpans(t *testing.T) {
 		t.Skipf("ftlc unavailable: %v", err)
 	}
 
-	lcSrc := []byte("module bad\n\npub func broken() -> i32 {\n    return undeclared_var\n}\n")
+	lcSrc := []byte("module bad\n\nfunc broken() -> i32 {\n    return undeclared_var\n}\n")
 	badC := "#line 4 \"bad.kd\"\nint main(void) { return undeclared_var; }\n"
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

@@ -61,17 +61,17 @@ pkg ledger::conservation;
 
 @wire(size=24, align=8)
 @derive(Eq, Wire)
-pub struct TransferWire {
-    pub seq:        u64le,
-    pub amount_cts: u64le,
-    pub fee_cts:    u64le,
+struct TransferWire {
+    seq:        u64le,
+    amount_cts: u64le,
+    fee_cts:    u64le,
 }
 
 @requires(balance >= total_debit)
 @requires(amount <= 1_000_000_000u64, fee <= 10_000_000u64)
 @ensures(result <= balance)
 @assert_fact(allocates == none)
-pub fn settle_transfer(balance: u64, amount: u64, fee: u64, total_debit: u64) -> u64 {
+fn settle_transfer(balance: u64, amount: u64, fee: u64, total_debit: u64) -> u64 {
     requires(total_debit == amount + fee);
     if @sizeof(TransferWire) != 24 {
         return balance;

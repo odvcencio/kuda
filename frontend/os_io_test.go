@@ -10,7 +10,7 @@ func TestPhase9AOSFSIOClockRandStrSliceAndPrintFmt(t *testing.T) {
 	src := `
 pkg cli_tool
 
-pub func cli_main() -> !i32 uses /env:ro, /fs:rw, /clock:ro, /rand:ro {
+func cli_main() -> !i32 uses /env:ro, /fs:rw, /clock:ro, /rand:ro {
     let argc: usize = os.argc();
     let prog: str = os.argv(0);
     let home: ?str = os.env("HOME");
@@ -40,11 +40,11 @@ pub func cli_main() -> !i32 uses /env:ro, /fs:rw, /clock:ro, /rand:ro {
     return 0;
 }
 
-pub func stat_only(path: str) -> bool uses /fs:stat {
+func stat_only(path: str) -> bool uses /fs:stat {
     return fs.exists(path);
 }
 
-pub func write_only(path: str, data: []u8) -> !usize uses /fs:wo {
+func write_only(path: str, data: []u8) -> !usize uses /fs:wo {
     return fs.write_file(path, data);
 }
 `
@@ -110,19 +110,19 @@ pub func write_only(path: str, data: []u8) -> !usize uses /fs:wo {
 			name: "os_env_missing_cap",
 			code: "KD4201",
 			src: `pkg n1
-pub func bad() -> ?str { return os.env("HOME"); }`,
+func Bad() -> ?str { return os.env("HOME"); }`,
 		},
 		{
 			name: "fs_write_under_ro",
 			code: "KD4201",
 			src: `pkg n2
-pub func bad(path: str, data: []u8) -> !usize uses /fs:ro { return fs.write_file(path, data); }`,
+func Bad(path: str, data: []u8) -> !usize uses /fs:ro { return fs.write_file(path, data); }`,
 		},
 		{
 			name: "fs_read_under_stat",
 			code: "KD4201",
 			src: `pkg n3
-pub func bad(path: str) -> !void uses /fs:stat {
+func Bad(path: str) -> !void uses /fs:stat {
     arena a(4KiB) {
         let _d: []u8 = fs.read_file(a, path)?;
     }
@@ -132,19 +132,19 @@ pub func bad(path: str) -> !void uses /fs:stat {
 			name: "rand_missing_cap",
 			code: "KD4201",
 			src: `pkg n4
-pub func bad() -> u64 { return rand.u64(); }`,
+func Bad() -> u64 { return rand.u64(); }`,
 		},
 		{
 			name: "clock_wall_missing_cap",
 			code: "KD4201",
 			src: `pkg n5
-pub func bad() -> i64 { return clock.wall_ns(); }`,
+func Bad() -> i64 { return clock.wall_ns(); }`,
 		},
 		{
 			name: "fs_read_arena_escape",
 			code: "KD3002",
 			src: `pkg n6
-pub func leak(path: str) -> ![]u8 uses /fs:ro {
+func leak(path: str) -> ![]u8 uses /fs:ro {
     arena a(4KiB) {
         let data: []u8 = fs.read_file(a, path)?;
         return data;
@@ -155,7 +155,7 @@ pub func leak(path: str) -> ![]u8 uses /fs:ro {
 			name: "io_stdin_arena_escape",
 			code: "KD3002",
 			src: `pkg n7
-pub func leak() -> []u8 {
+func leak() -> []u8 {
     arena a(4KiB) {
         let data: []u8 = io.read_stdin(a);
         return data;
@@ -166,7 +166,7 @@ pub func leak() -> []u8 {
 			name: "str_from_bytes_arena_escape",
 			code: "KD3002",
 			src: `pkg n8
-pub func leak(path: str) -> !str uses /fs:ro {
+func leak(path: str) -> !str uses /fs:ro {
     arena a(4KiB) {
         let data: []u8 = fs.read_file(a, path)?;
         let text: str = str.from_bytes(data);
@@ -178,7 +178,7 @@ pub func leak(path: str) -> !str uses /fs:ro {
 			name: "println_fmt_non_str_arg0",
 			code: "KD2015",
 			src: `pkg n9
-pub func bad(n: i64) -> void { println(n, n); }`,
+func bad(n: i64) -> void { println(n, n); }`,
 		},
 	}
 

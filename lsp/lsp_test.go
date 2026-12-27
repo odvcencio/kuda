@@ -141,10 +141,10 @@ func TestTurnkeyUTF16LSPAndAcidInspect(t *testing.T) {
 		t.Fatalf("expected 0 diagnostics after UTF-16 repair, got %+v", diagsFixed)
 	}
 
-	// Cross-package go-to-definition (`pkg_00.compute_02_fn0`):
+	// Cross-package go-to-definition (`pkg_00.Compute_02_fn0`):
 	callLine, callChar := -1, -1
 	for i, ln := range strings.Split(srcText, "\n") {
-		if pos := strings.Index(ln, "pkg_00.compute_02_fn0"); pos >= 0 {
+		if pos := strings.Index(ln, "pkg_00.Compute_02_fn0"); pos >= 0 {
 			callLine = i
 			callChar = pos + len("pkg_00.") + 3
 			break

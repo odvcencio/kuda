@@ -78,9 +78,6 @@ type formatError struct{ msg string }
 func (e *formatError) Error() string { return "kdm fmt: " + e.msg }
 
 func writeFmtAction(b *bytes.Buffer, act *ActionDecl) {
-	if act.Pub {
-		b.WriteString("pub ")
-	}
 	b.WriteString("@action func ")
 	b.WriteString(act.Name)
 	b.WriteByte('(')
@@ -120,9 +117,6 @@ func writeFmtAction(b *bytes.Buffer, act *ActionDecl) {
 func writeFmtComponent(b *bytes.Buffer, comp *ComponentDecl) {
 	if comp.Island {
 		b.WriteString("@island ")
-	}
-	if comp.Pub {
-		b.WriteString("pub ")
 	}
 	b.WriteString("component ")
 	b.WriteString(comp.Name)
@@ -222,9 +216,6 @@ func writeFmtDecl(b *bytes.Buffer, d IslandDecl, indent int) {
 			b.WriteString(")\n")
 		}
 		b.WriteString(ind)
-		if x.Pub {
-			b.WriteString("pub ")
-		}
 		b.WriteString("func ")
 		b.WriteString(x.Name)
 		b.WriteByte('(')

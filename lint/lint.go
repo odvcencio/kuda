@@ -681,7 +681,7 @@ func checkUnbudgetedDiskWrite(filename string, fn *frontend.FnDecl) []Finding {
 			File:     filename,
 			Line:     writePos.Pos.Line,
 			Col:      writePos.Pos.Col,
-			Message:  fmt.Sprintf("pub func %q calls fs.write_file without @budget(disk_write=...) or disk.set_write_budget", fn.Name),
+			Message:  fmt.Sprintf("exported func %q calls fs.write_file without @budget(disk_write=...) or disk.set_write_budget", fn.Name),
 			Hint:     "Add @budget(disk_write = <size>) on the function or call disk.set_write_budget(<size>) before writing.",
 		}}
 	}

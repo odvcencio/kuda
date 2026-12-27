@@ -56,12 +56,12 @@ func TestStudio3DNetplay(t *testing.T) {
 	}
 
 	// 4. Validate @step(hz=60, rollback=8) invariants via std/netplay.
-	audit, err := netplay.ValidateStepFunc(mod, "step_world_hash")
+	audit, err := netplay.ValidateStepFunc(mod, "StepWorldHash")
 	if err != nil {
 		t.Fatalf("ValidateStepFunc: %v", err)
 	}
 	if !audit.Valid || !audit.UsesEmpty || !audit.FlatState || !audit.NoPanic || audit.Hz != 60 || audit.RollbackFrames != 8 {
-		t.Fatalf("step_world_hash failed rollback audit: %+v", audit)
+		t.Fatalf("StepWorldHash failed rollback audit: %+v", audit)
 	}
 
 	// 5. Compile to native C23 (ftlc -O3 --facts, zero_alloc=true) and run 60-frame match!
@@ -79,8 +79,8 @@ func TestStudio3DNetplay(t *testing.T) {
 		}
 		t.Fatalf("pure studio_3d_netplay simulation unexpectedly pulled OS/FS/memfs runtime (%d lines): %v", len(hits), hits[:min(len(hits), 5)])
 	}
-	fnRun := cRes.FuncNames["run_match_60"]
-	fnQuery := cRes.FuncNames["sim_arena_query"]
+	fnRun := cRes.FuncNames["RunMatch60"]
+	fnQuery := cRes.FuncNames["SimArenaQuery"]
 	if fnRun == "" || fnQuery == "" {
 		t.Fatalf("missing emitted C23 symbols: %v", cRes.FuncNames)
 	}
@@ -161,11 +161,11 @@ const imps = WebAssembly.Module.imports(m);
 if (imps.length !== 0) throw new Error("expected 0 imports, got " + JSON.stringify(imps));
 const e = new WebAssembly.Instance(m, {}).exports;
 const seed = BigInt("0x4B5544415F334431");
-const h = BigInt.asUintN(64, e.run_match_60(seed));
-const px = Number(BigInt.asIntN(32, e.sim_arena_query(seed, 60, 1)));
-const py = Number(BigInt.asIntN(32, e.sim_arena_query(seed, 60, 2)));
-const pz = Number(BigInt.asIntN(32, e.sim_arena_query(seed, 60, 3)));
-const af = Number(BigInt.asUintN(32, e.sim_arena_query(seed, 60, 4)));
+const h = BigInt.asUintN(64, e.RunMatch60(seed));
+const px = Number(BigInt.asIntN(32, e.SimArenaQuery(seed, 60, 1)));
+const py = Number(BigInt.asIntN(32, e.SimArenaQuery(seed, 60, 2)));
+const pz = Number(BigInt.asIntN(32, e.SimArenaQuery(seed, 60, 3)));
+const af = Number(BigInt.asUintN(32, e.SimArenaQuery(seed, 60, 4)));
 console.log([h.toString(), px, py, pz, af].join(","));
 `
 	wOut, err := exec.Command(node, "-e", js, wp).CombinedOutput()

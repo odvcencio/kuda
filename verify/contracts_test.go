@@ -24,9 +24,9 @@ func mustParseContract(t *testing.T, kind verify.ContractKind, raw string) verif
 func buildSafeContractsModule() *ir.Module {
 	mod := ir.NewModule("safe_contracts")
 
-	// 1. abs_i64(x: i64) -> i64 with @requires("x >= -9223372036854775807") @ensures("result >= 0")
+	// 1. AbsI64(x: i64) -> i64 with @requires("x >= -9223372036854775807") @ensures("result >= 0")
 	fnAbs := &ir.Func{
-		Name: "abs_i64",
+		Name: "AbsI64",
 		Pub:  true,
 		Params: []ir.Local{
 			{ID: 0, Name: "x", RawName: "x", Type: ir.TyI64, IsParam: true},
@@ -56,9 +56,9 @@ func buildSafeContractsModule() *ir.Module {
 		},
 	}
 
-	// 2. abs_i32_wide(x: i32) -> i64 with NO precondition needed (@ensures("result >= 0")).
+	// 2. AbsI32Wide(x: i32) -> i64 with NO precondition needed (@ensures("result >= 0")).
 	fnAbsWide := &ir.Func{
-		Name: "abs_i32_wide",
+		Name: "AbsI32Wide",
 		Pub:  true,
 		Params: []ir.Local{
 			{ID: 0, Name: "x", RawName: "x", Type: ir.TyI32, IsParam: true},
@@ -95,9 +95,9 @@ func buildSafeContractsModule() *ir.Module {
 		},
 	}
 
-	// 3. clamp_i64(x, lo, hi) using mutable local joins (`if r < lo { r = lo }; if r > hi { r = hi }; return r`).
+	// 3. ClampI64(x, lo, hi) using mutable local joins (`if r < lo { r = lo }; if r > hi { r = hi }; return r`).
 	fnClamp := &ir.Func{
-		Name: "clamp_i64",
+		Name: "ClampI64",
 		Pub:  true,
 		Params: []ir.Local{
 			{ID: 0, Name: "x", RawName: "x", Type: ir.TyI64, IsParam: true},
@@ -136,9 +136,9 @@ func buildSafeContractsModule() *ir.Module {
 		},
 	}
 
-	// 4. safe_div(a, d) with @requires(d != 0) proving div_non_zero via nonzero tracking.
+	// 4. SafeDiv(a, d) with @requires(d != 0) proving div_non_zero via nonzero tracking.
 	fnSafeDiv := &ir.Func{
-		Name: "safe_div",
+		Name: "SafeDiv",
 		Pub:  true,
 		Params: []ir.Local{
 			{ID: 0, Name: "a", RawName: "a", Type: ir.TyI64, IsParam: true},
@@ -157,9 +157,9 @@ func buildSafeContractsModule() *ir.Module {
 		},
 	}
 
-	// 5. slice_at_req(s, i) with @requires("i >= 0 && i < len(s)") proving bounded slice indexing.
+	// 5. SliceAtReq(s, i) with @requires("i >= 0 && i < len(s)") proving bounded slice indexing.
 	fnSliceAt := &ir.Func{
-		Name: "slice_at_req",
+		Name: "SliceAtReq",
 		Pub:  true,
 		Params: []ir.Local{
 			{ID: 0, Name: "s", RawName: "s", Type: ir.TySliceU8, IsParam: true},
@@ -177,9 +177,9 @@ func buildSafeContractsModule() *ir.Module {
 		},
 	}
 
-	// 6. slice_sum_loop(s) with `for i in 0..len(s)` proving bounded indexing inside loop.
+	// 6. SliceSumLoop(s) with `for i in 0..len(s)` proving bounded indexing inside loop.
 	fnSliceLoop := &ir.Func{
-		Name: "slice_sum_loop",
+		Name: "SliceSumLoop",
 		Pub:  true,
 		Params: []ir.Local{
 			{ID: 0, Name: "s", RawName: "s", Type: ir.TySliceU8, IsParam: true},
@@ -232,14 +232,14 @@ pkg safe_contracts
 
 @requires("x >= -9223372036854775807")
 @ensures("result >= 0")
-pub func abs_i64(x: i64) -> i64 {
+func AbsI64(x: i64) -> i64 {
     let msg = "@ensures(\"ignored_in_string\")";
     if x < 0 { return -x; }
     return x;
 }
 
 @ensures("result >= 0")
-pub func abs_i32_wide(x: i32) -> i64 {
+func AbsI32Wide(x: i32) -> i64 {
     let w = x as i64;
     if w < 0 { return -w; }
     return w;
@@ -247,7 +247,7 @@ pub func abs_i32_wide(x: i32) -> i64 {
 
 @requires("lo <= hi")
 @ensures("result >= lo && result <= hi")
-pub func clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+func ClampI64(x: i64, lo: i64, hi: i64) -> i64 {
     var r = x;
     if r < lo { r = lo; }
     if r > hi { r = hi; }
@@ -255,16 +255,16 @@ pub func clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
 }
 
 @requires(d != 0)
-pub func safe_div(a: i64, d: i64) -> i64 {
+func SafeDiv(a: i64, d: i64) -> i64 {
     return a / d;
 }
 
 @requires("i >= 0 && i < len(s)")
-pub func slice_at_req(s: []u8, i: usize) -> u8 {
+func SliceAtReq(s: []u8, i: usize) -> u8 {
     return s[i];
 }
 
-pub func slice_sum_loop(s: []u8) -> u64 {
+func SliceSumLoop(s: []u8) -> u64 {
     var acc: u64 = 0;
     for i in 0..len(s) {
         acc = acc + s[i] as u64;
@@ -305,11 +305,11 @@ pub func slice_sum_loop(s: []u8) -> u64 {
 	}
 	for _, want := range []string{
 		"namespace Safe_contractsContracts",
-		"theorem abs_i64_ensures_1",
-		"theorem clamp_i64_ensures_1",
-		"theorem safe_div_div_nz_1",
+		"theorem AbsI64_ensures_1",
+		"theorem ClampI64_ensures_1",
+		"theorem SafeDiv_div_nz_1",
 		"exact h_d_nz",
-		"theorem slice_at_req_bounds_ok_1",
+		"theorem SliceAtReq_bounds_ok_1",
 		":= by omega",
 		"theorem namespace_attenuation_sound : True := by decide",
 		"end Safe_contractsContracts",
@@ -369,7 +369,7 @@ func TestContractsCounterexampleAndRuntimeGuard(t *testing.T) {
 		t.Fatalf("expected minimal witness x=0 -> result=-1, got %+v", ob.Counterexample)
 	}
 
-	// 2. Unguarded abs_i64 catches real two's-complement MinInt64 overflow!
+	// 2. Unguarded AbsI64 catches real two's-complement MinInt64 overflow!
 	fnAbsUnsafe := &ir.Func{
 		Name: "abs_i64_unguarded",
 		Params: []ir.Local{
@@ -406,7 +406,7 @@ func TestContractsCounterexampleAndRuntimeGuard(t *testing.T) {
 		t.Fatalf("CheckFuncContracts(abs_i64_unguarded): %v", err)
 	}
 	if absRep.Counterexamples == 0 {
-		t.Fatalf("expected MinInt64 overflow COUNTEREXAMPLE on unguarded abs_i64, got %+v", absRep)
+		t.Fatalf("expected MinInt64 overflow COUNTEREXAMPLE on unguarded AbsI64, got %+v", absRep)
 	}
 
 	// 3. Unguarded division & slice indexing emit concrete witnesses (`d=0`, `i>=len(s)`).

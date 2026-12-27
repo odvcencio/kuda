@@ -561,18 +561,19 @@ func TestFrontendCompileKudaSourceToGoPkg(t *testing.T) {
 pkg gopkg_kernel
 
 @wire(size = 24, align = 4)
-pub struct GsxmHeader {
-    pub magic: u32le = 0x4d585347,
-    pub version: u16le = 1,
-    pub opcode: u16le,
-    pub request_id: u32le,
-    pub payload_size: u32le,
-    pub status: i32le,
-    pub flags: u32le,
+struct GsxmHeader {
+    magic: u32le = 0x4d585347,
+    version: u16le = 1,
+    opcode: u16le,
+    request_id: u32le,
+    payload_size: u32le,
+    status: i32le,
+    flags: u32le,
 }
 
 @assert_fact(allocates == none)
-pub func check_gsxm_magic(buf: []u8) -> i32 {
+@export("check_gsxm_magic")
+func check_gsxm_magic(buf: []u8) -> i32 {
     if buf.len < 24 {
         return -1;
     }
@@ -586,7 +587,8 @@ pub func check_gsxm_magic(buf: []u8) -> i32 {
 
 @assert_fact(allocates == none)
 @assert_fact(vectorized == true)
-pub func saxpy_f32(out: []mut f32, x: []f32, y: []f32, alpha: f32) {
+@export("saxpy_f32")
+func saxpy_f32(out: []mut f32, x: []f32, y: []f32, alpha: f32) {
     var n = out.len;
     if x.len < n { n = x.len; }
     if y.len < n { n = y.len; }

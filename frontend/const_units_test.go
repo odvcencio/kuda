@@ -52,7 +52,7 @@ func matmul<T, const R: usize, const K: usize, const C: usize>(
     return a;
 }
 
-pub func run(a: Mat<f32, 2, 3>, b: Mat<f32, 3, 4>) -> Mat<f32, 2, 4> {
+func run(a: Mat<f32, 2, 3>, b: Mat<f32, 3, 4>) -> Mat<f32, 2, 4> {
     let out: Mat<f32, 2, 4> = matmul(a, b);
     return out;
 }
@@ -84,11 +84,11 @@ func matmul<T, const R: usize, const K: usize, const C: usize>(
     return a;
 }
 
-pub func bad_mul(a: Mat<f32, 2, 3>, b: Mat<f32, 4, 5>) -> Mat<f32, 2, 5> {
+func bad_mul(a: Mat<f32, 2, 3>, b: Mat<f32, 4, 5>) -> Mat<f32, 2, 5> {
     return matmul(a, b);
 }
 
-pub func bad_arity(a: Mat<f32, 2>) -> i64 {
+func bad_arity(a: Mat<f32, 2>) -> i64 {
     return 0;
 }
 `
@@ -160,22 +160,22 @@ type Area = f64;
 @unit(USD)
 type Dollars = f64;
 
-pub func speed(d: Meters, t: Seconds) -> Velocity {
+func speed(d: Meters, t: Seconds) -> Velocity {
     let v: Velocity = d / t;
     return v;
 }
 
-pub func force(mass: Kilograms, d: Meters, t: Seconds) -> Newton {
+func force(mass: Kilograms, d: Meters, t: Seconds) -> Newton {
     let f: Newton = mass * d / (t * t);
     return f;
 }
 
-pub func side(a: Area) -> Meters {
+func side(a: Area) -> Meters {
     let side_len: Meters = sqrt(a);
     return side_len;
 }
 
-pub func total_usd(a: Dollars, b: Dollars) -> Dollars {
+func total_usd(a: Dollars, b: Dollars) -> Dollars {
     return a + b;
 }
 `
@@ -201,7 +201,7 @@ type Dollars = f64;
 @unit(EUR)
 type Euros = f64;
 
-pub func mix_units(m: Meters, s: Seconds, u: Dollars, e: Euros, mo: Money, dur: Duration) -> f64 {
+func mix_units(m: Meters, s: Seconds, u: Dollars, e: Euros, mo: Money, dur: Duration) -> f64 {
     let bad1 = m + s;
     let bad2 = u + e;
     let bad3 = mo + dur;
@@ -226,7 +226,7 @@ pkg units_bad_trans
 @unit(m)
 type Meters = f64;
 
-pub func bad_fn(d: Meters) -> f64 {
+func bad_fn(d: Meters) -> f64 {
     let a = sin(d);
     let b = sqrt(d);
     return a + b;
@@ -255,7 +255,7 @@ enum PacketKind: u8 {
 
 @wire(size = 4)
 @bitorder(lsb)
-pub struct PacketHdr {
+struct PacketHdr {
     @bits(4) @magic(5) version: u8,
     @bits(4) kind: PacketKind,
     @bits(8) flags: u8,
@@ -264,7 +264,7 @@ pub struct PacketHdr {
 
 @wire(size = 2)
 @bitorder(msb)
-pub struct MsbHdr {
+struct MsbHdr {
     @bits(4) @magic(9) tag: u8,
     @bits(12) seq: u16,
 }
@@ -429,25 +429,25 @@ console.log("WIRE_WASM_OK");
 pkg wire_bad
 
 @wire
-pub struct OddBits {
+struct OddBits {
     @bits(4) a: u8,
     @bits(3) b: u8,
 }
 
 @wire(size = 8)
-pub struct SizeMismatch {
+struct SizeMismatch {
     @bits(8) a: u8,
     @bits(8) b: u8,
 }
 
 @wire(size = 1)
 @bitorder(mid)
-pub struct BadOrder {
+struct BadOrder {
     @bits(8) a: u8,
 }
 
 @wire(size = 2)
-pub struct TooWide {
+struct TooWide {
     @bits(12) a: u8,
     @bits(4) b: u8,
 }

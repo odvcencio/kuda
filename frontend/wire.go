@@ -211,7 +211,7 @@ func SynthesizeValidateViewMIR(st *StructDecl, layout *WireBitLayout) *ir.Func {
 	}
 	fn := &ir.Func{
 		Name:    name + "__validate_view",
-		Pub:     true,
+		Pub:     IsExportedName(name + "__validate_view"),
 		Targets: ir.TargetAll,
 		Params: []ir.Local{
 			{ID: 0, Name: "buf", RawName: "buf", Type: ir.TySliceU8, IsParam: true},

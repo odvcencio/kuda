@@ -50,7 +50,7 @@ func (self: &BigBuf) sum() -> i64 {
     return acc;
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     let xs: [N]i64 = [10, 20, 30, 40];
     let b: Buf = Buf.{ items: xs };
     let b2: Buf = Buf.{ items: b.items };
@@ -303,7 +303,7 @@ struct Holder {
     buf: [8]u8,
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     var buf: [64]u8;
     if buf[0] != 0u8 || buf[63] != 0u8 { return 1; }
     buf[0] = 42u8;

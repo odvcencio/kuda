@@ -20,10 +20,6 @@ func TestTurboQuantStdlibLiveExecutionAndZeroAlloc(t *testing.T) {
 	}
 
 	tmpDir := t.TempDir()
-	srcDir := filepath.Join(tmpDir, "src")
-	if err := os.MkdirAll(srcDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	manifestPath := filepath.Join(tmpDir, "kuda.toml")
 	manifest := `[package]
 name = "tq_exec"
@@ -39,10 +35,10 @@ enabled = ["c23"]
 	appSrc := `pkg tq_exec
 import std.turboquant
 
-pub func check_fwht_and_norm(mut v: []mut f32, ro: []f32) -> i32 {
-    let n0: f32 = turboquant.l2_norm_sq_f32(ro)
-    turboquant.fwht_inplace_f32(v)
-    let n1: f32 = turboquant.l2_norm_sq_f32(ro)
+func CheckFwhtAndNorm(mut v: []mut f32, ro: []f32) -> i32 {
+    let n0: f32 = turboquant.L2NormSqF32(ro)
+    turboquant.FwhtInplaceF32(v)
+    let n1: f32 = turboquant.L2NormSqF32(ro)
     // Parseval identity for unnormalized FWHT of length 8: ||H*x||^2 = 8 * ||x||^2
     let diff: f32 = n1 - 8.0f32 * n0
     if diff < -0.01f32 || diff > 0.01f32 {
@@ -51,34 +47,34 @@ pub func check_fwht_and_norm(mut v: []mut f32, ro: []f32) -> i32 {
     return 0
 }
 
-pub func check_pack2(idx: []u8, mut packed: []mut u8, packed_ro: []u8, mut out: []mut u8, out_ro: []u8) -> i32 {
-    let n: usize = turboquant.pack_2bit(idx, packed)
+func CheckPack2(idx: []u8, mut packed: []mut u8, packed_ro: []u8, mut out: []mut u8, out_ro: []u8) -> i32 {
+    let n: usize = turboquant.Pack2bit(idx, packed)
     if n != 2 { return 20; }
-    turboquant.unpack_2bit(packed_ro, out, idx.len)
+    turboquant.Unpack2bit(packed_ro, out, idx.len)
     for i in 0..idx.len {
         if out_ro[i] != (idx[i] & 3) { return 21; }
     }
     return 0
 }
 
-pub func check_pack3(idx: []u8, mut packed: []mut u8, packed_ro: []u8, mut out: []mut u8, out_ro: []u8) -> i32 {
-    let n: usize = turboquant.pack_3bit(idx, packed)
+func CheckPack3(idx: []u8, mut packed: []mut u8, packed_ro: []u8, mut out: []mut u8, out_ro: []u8) -> i32 {
+    let n: usize = turboquant.Pack3bit(idx, packed)
     if n != 3 { return 30; }
-    turboquant.unpack_3bit(packed_ro, out, idx.len)
+    turboquant.Unpack3bit(packed_ro, out, idx.len)
     for i in 0..idx.len {
         if out_ro[i] != (idx[i] & 7) { return 31; }
     }
     return 0
 }
 
-pub func check_pack4_and_adc(idx: []u8, mut packed: []mut u8, packed_ro: []u8, mut out: []mut u8, out_ro: []u8, lut: []f32) -> i32 {
-    let n: usize = turboquant.pack_4bit(idx, packed)
+func CheckPack4AndAdc(idx: []u8, mut packed: []mut u8, packed_ro: []u8, mut out: []mut u8, out_ro: []u8, lut: []f32) -> i32 {
+    let n: usize = turboquant.Pack4bit(idx, packed)
     if n != 4 { return 40; }
-    turboquant.unpack_4bit(packed_ro, out, idx.len)
+    turboquant.Unpack4bit(packed_ro, out, idx.len)
     for i in 0..idx.len {
         if out_ro[i] != (idx[i] & 15) { return 41; }
     }
-    let score: f32 = turboquant.adc_score_lut_4bit(packed_ro, lut, idx.len)
+    let score: f32 = turboquant.AdcScoreLut4bit(packed_ro, lut, idx.len)
     var want: f32 = 0.0f32
     for i in 0..idx.len {
         want = want + lut[i * 16 + ((idx[i] & 15) as usize)]
@@ -88,11 +84,11 @@ pub func check_pack4_and_adc(idx: []u8, mut packed: []mut u8, packed_ro: []u8, m
     return 0
 }
 
-pub func check_qjl_dot(a: []u64, b: []u64) -> i64 {
-    return turboquant.qjl_sign_dot_u64(a, b)
+func CheckQjlDot(a: []u64, b: []u64) -> i64 {
+    return turboquant.QjlSignDotU64(a, b)
 }
 `
-	if err := os.WriteFile(filepath.Join(srcDir, "main.kd"), []byte(appSrc), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpDir, "main.kd"), []byte(appSrc), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -109,32 +105,32 @@ pub func check_qjl_dot(a: []u64, b: []u64) -> i64 {
 #include <stdio.h>
 int main(void) {
     float v[8] = {1.0f, -2.0f, 3.0f, -4.0f, 0.5f, 1.5f, -0.25f, 2.25f};
-    int32_t rc = tq_exec_check_fwht_and_norm((kd_slice_mut_f32){v, 8}, (kd_slice_f32){v, 8});
+    int32_t rc = tq_exec_CheckFwhtAndNorm((kd_slice_mut_f32){v, 8}, (kd_slice_f32){v, 8});
     if (rc != 0) { printf("FAIL_FWHT=%d\n", rc); return rc; }
 
     uint8_t idx2[8] = {0, 1, 2, 3, 3, 2, 1, 0};
     uint8_t p2[2] = {0}, o2[8] = {0};
-    rc = tq_exec_check_pack2((kd_slice_u8){idx2, 8}, (kd_slice_mut_u8){p2, 2}, (kd_slice_u8){p2, 2}, (kd_slice_mut_u8){o2, 8}, (kd_slice_u8){o2, 8});
+    rc = tq_exec_CheckPack2((kd_slice_u8){idx2, 8}, (kd_slice_mut_u8){p2, 2}, (kd_slice_u8){p2, 2}, (kd_slice_mut_u8){o2, 8}, (kd_slice_u8){o2, 8});
     if (rc != 0) { printf("FAIL_PACK2=%d\n", rc); return rc; }
 
     uint8_t idx3[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     uint8_t p3[3] = {0}, o3[8] = {0};
-    rc = tq_exec_check_pack3((kd_slice_u8){idx3, 8}, (kd_slice_mut_u8){p3, 3}, (kd_slice_u8){p3, 3}, (kd_slice_mut_u8){o3, 8}, (kd_slice_u8){o3, 8});
+    rc = tq_exec_CheckPack3((kd_slice_u8){idx3, 8}, (kd_slice_mut_u8){p3, 3}, (kd_slice_u8){p3, 3}, (kd_slice_mut_u8){o3, 8}, (kd_slice_u8){o3, 8});
     if (rc != 0) { printf("FAIL_PACK3=%d\n", rc); return rc; }
 
     uint8_t idx4[8] = {0, 3, 7, 15, 12, 9, 5, 1};
     uint8_t p4[4] = {0}, o4[8] = {0};
     float lut[8 * 16];
     for (int i = 0; i < 8 * 16; ++i) lut[i] = (float)(i + 1) * 0.125f;
-    rc = tq_exec_check_pack4_and_adc((kd_slice_u8){idx4, 8}, (kd_slice_mut_u8){p4, 4}, (kd_slice_u8){p4, 4}, (kd_slice_mut_u8){o4, 8}, (kd_slice_u8){o4, 8}, (kd_slice_f32){lut, 8 * 16});
+    rc = tq_exec_CheckPack4AndAdc((kd_slice_u8){idx4, 8}, (kd_slice_mut_u8){p4, 4}, (kd_slice_u8){p4, 4}, (kd_slice_mut_u8){o4, 8}, (kd_slice_u8){o4, 8}, (kd_slice_f32){lut, 8 * 16});
     if (rc != 0) { printf("FAIL_PACK4_ADC=%d\n", rc); return rc; }
 
     uint64_t a[2] = {0xffffffffffffffffULL, 0xaaaaaaaaaaaaaaaaULL};
     uint64_t b[2] = {0xffffffffffffffffULL, 0x5555555555555555ULL};
-    int64_t dot = tq_exec_check_qjl_dot((kd_slice_u64){a, 2}, (kd_slice_u64){b, 2});
+    int64_t dot = tq_exec_CheckQjlDot((kd_slice_u64){a, 2}, (kd_slice_u64){b, 2});
     /* word 0: 64 matches (+64), word 1: 0 matches (-64) => total 0 */
     if (dot != 0) { printf("FAIL_QJL=%ld\n", (long)dot); return 50; }
-    dot = tq_exec_check_qjl_dot((kd_slice_u64){a, 2}, (kd_slice_u64){a, 2});
+    dot = tq_exec_CheckQjlDot((kd_slice_u64){a, 2}, (kd_slice_u64){a, 2});
     if (dot != 128) { printf("FAIL_QJL_SELF=%ld\n", (long)dot); return 51; }
 
     printf("TURBOQUANT_STDLIB_OK\n");

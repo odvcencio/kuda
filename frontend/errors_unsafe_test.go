@@ -22,16 +22,16 @@ func TestErrorUnionWideningAndExhaustiveMatch(t *testing.T) {
 enum ErrA { Fail }
 enum ErrB { Bad }
 
-pub func step_a() -> i64 ! ErrA {
+func step_a() -> i64 ! ErrA {
     return 42;
 }
 
-pub func widen_ab() -> i64 ! (ErrB | ErrA | ErrA) {
+func widen_ab() -> i64 ! (ErrB | ErrA | ErrA) {
     let v = step_a()?;
     return v;
 }
 
-pub func handle_all() -> i64 {
+func handle_all() -> i64 {
     let _ignored = step_a();
     let r = widen_ab();
     return match r {
@@ -72,8 +72,8 @@ pub func handle_all() -> i64 {
 			src: `pkg errs
 enum ErrA { Fail }
 enum ErrB { Bad }
-pub func f() -> i64 ! (ErrA | ErrB) { return 0; }
-pub func g() -> i64 {
+func f() -> i64 ! (ErrA | ErrB) { return 0; }
+func g() -> i64 {
     let r = f();
     return match r {
         Result.Ok(v) => v,
@@ -89,8 +89,8 @@ pub func g() -> i64 {
 enum ErrA { Fail }
 enum ErrB { Bad }
 enum ErrC { Timeout }
-pub func leaf() -> i64 ! ErrC { return 0; }
-pub func caller() -> i64 ! (ErrA | ErrB) {
+func leaf() -> i64 ! ErrC { return 0; }
+func caller() -> i64 ! (ErrA | ErrB) {
     let x = leaf()?;
     return x;
 }
@@ -101,8 +101,8 @@ pub func caller() -> i64 ! (ErrA | ErrB) {
 			code: "KD3203",
 			src: `pkg errs
 enum ErrA { Fail }
-pub func leaf() -> i64 ! ErrA { return 0; }
-pub func caller() -> i64 {
+func leaf() -> i64 ! ErrA { return 0; }
+func caller() -> i64 {
     leaf();
     return 1;
 }
@@ -131,24 +131,24 @@ func TestUnsafeLatticeAndTransitivePropagation(t *testing.T) {
 
 extern "C" func c_ext_ping(x: i32) -> i32;
 
-pub func read_ptr(p: *i64) -> i64 uses /unsafe/raw:ro {
+func read_ptr(p: *i64) -> i64 uses /unsafe/raw:ro {
     return *p;
 }
 
-pub func call_ffi() -> i32 uses /unsafe/ffi:ctl {
+func call_ffi() -> i32 uses /unsafe/ffi:ctl {
     return c_ext_ping(7);
 }
 
-pub func mmio_rw(addr: u64, val: u32) -> u32 uses /unsafe/mmio:rw {
+func mmio_rw(addr: u64, val: u32) -> u32 uses /unsafe/mmio:rw {
     volatile_store(addr, val);
     return volatile_load(addr);
 }
 
-pub func barrier() uses /unsafe/asm:ctl {
+func barrier() uses /unsafe/asm:ctl {
     asm.barrier();
 }
 
-pub func god_mode(p: *i64, addr: u64) -> i64 uses /unsafe:ctl {
+func god_mode(p: *i64, addr: u64) -> i64 uses /unsafe:ctl {
     let _x = c_ext_ping(1);
     volatile_store(addr, 2);
     asm.barrier();
@@ -156,11 +156,11 @@ pub func god_mode(p: *i64, addr: u64) -> i64 uses /unsafe:ctl {
 }
 
 @audited_unsafe
-pub func safe_peek(p: *i64) -> i64 uses /unsafe/raw:ro {
+func safe_peek(p: *i64) -> i64 uses /unsafe/raw:ro {
     return *p;
 }
 
-pub func pure_caller(p: *i64) -> i64 {
+func pure_caller(p: *i64) -> i64 {
     return safe_peek(p);
 }
 `
@@ -182,7 +182,7 @@ pub func pure_caller(p: *i64) -> i64 {
 			name: "KD4301_raw_deref",
 			code: "KD4301",
 			src: `pkg u
-pub func load(p: *i64) -> i64 {
+func load(p: *i64) -> i64 {
     return *p;
 }
 `,
@@ -191,7 +191,7 @@ pub func load(p: *i64) -> i64 {
 			name: "KD4301_raw_ro_write_denied",
 			code: "KD4301",
 			src: `pkg u
-pub func store(p: *mut i64, v: i64) uses /unsafe/raw:ro {
+func store(p: *mut i64, v: i64) uses /unsafe/raw:ro {
     *p = v;
 }
 `,
@@ -200,10 +200,10 @@ pub func store(p: *mut i64, v: i64) uses /unsafe/raw:ro {
 			name: "KD4301_transitive_pure_caller",
 			code: "KD4301",
 			src: `pkg u
-pub func inner(p: *i64) -> i64 uses /unsafe/raw:ro {
+func inner(p: *i64) -> i64 uses /unsafe/raw:ro {
     return *p;
 }
-pub func outer(p: *i64) -> i64 {
+func outer(p: *i64) -> i64 {
     return inner(p);
 }
 `,
@@ -213,7 +213,7 @@ pub func outer(p: *i64) -> i64 {
 			code: "KD4302",
 			src: `pkg u
 extern "C" func puts(s: str) -> i32;
-pub func hi() {
+func hi() {
     puts("hi");
 }
 `,
@@ -223,7 +223,7 @@ pub func hi() {
 			code: "KD4302",
 			src: `pkg u
 extern "C" func puts(s: str) -> i32;
-pub func hi() uses /unsafe:ro {
+func hi() uses /unsafe:ro {
     puts("hi");
 }
 `,
@@ -232,7 +232,7 @@ pub func hi() uses /unsafe:ro {
 			name: "KD4303_volatile_without_mmio",
 			code: "KD4303",
 			src: `pkg u
-pub func peek(addr: u64) -> u32 {
+func peek(addr: u64) -> u32 {
     return volatile_load(addr);
 }
 `,
@@ -241,7 +241,7 @@ pub func peek(addr: u64) -> u32 {
 			name: "KD4304_asm_without_asm_cap",
 			code: "KD4304",
 			src: `pkg u
-pub func fence() {
+func fence() {
     asm.barrier();
 }
 `,

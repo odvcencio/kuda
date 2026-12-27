@@ -442,23 +442,24 @@ func TestBuildAppBundleAndNodeExecution(t *testing.T) {
 	nodeBin := findNode(t)
 	const src = `pkg gosx_web_app
 
-pub const GSXM_ABI_VERSION: u32 = 5;
+const GSXM_ABI_VERSION: u32 = 5;
 var counter_state: i32 = 0;
 
 @wire(size = 24, align = 4)
-pub struct GsxmHeader {
-    pub magic: u32le = 0x4d585347,
-    pub version: u16le = 1,
-    pub opcode: u16le,
-    pub request_id: u32le,
-    pub payload_size: u32le,
-    pub status: i32le,
-    pub flags: u32le,
+struct GsxmHeader {
+    magic: u32le = 0x4d585347,
+    version: u16le = 1,
+    opcode: u16le,
+    request_id: u32le,
+    payload_size: u32le,
+    status: i32le,
+    flags: u32le,
 }
 
 @target(wasm32)
+@export("counter_handshake")
 @assert_fact(allocates == none)
-pub func counter_handshake(req_id: u32) -> !u32 uses /dom/island:rw {
+func counter_handshake(req_id: u32) -> !u32 uses /dom/island:rw {
     let fd: Fid = plan9.open("/dom/island/counter/patches", 2)?;
     arena frame(1KiB) {
         let hdr = GsxmHeader.{
@@ -475,8 +476,9 @@ pub func counter_handshake(req_id: u32) -> !u32 uses /dom/island:rw {
 }
 
 @target(wasm32)
+@export("counter_step")
 @assert_fact(allocates == none)
-pub func counter_step(req_id: u32, delta: i32) -> !i32 uses /dom/island:rw, /nav:ctl {
+func counter_step(req_id: u32, delta: i32) -> !i32 uses /dom/island:rw, /nav:ctl {
     counter_state = counter_state + delta;
     let fd: Fid = plan9.open("/dom/island/counter/patches", 2)?;
     arena frame(4KiB) {
@@ -494,15 +496,17 @@ pub func counter_step(req_id: u32, delta: i32) -> !i32 uses /dom/island:rw, /nav
 }
 
 @target(wasm32)
+@export("simd_gain_step")
 @assert_fact(allocates == none)
-pub func simd_gain_step(scale: f32) -> u32 {
+func simd_gain_step(scale: f32) -> u32 {
     let v: vec4f = simd.fma(simd.splat(scale), simd.splat(2.0f32), simd.splat(1.0f32));
     let lane0: f32 = v.x;
     return lane0 as u32;
 }
 
 @target(js)
-pub func format_nav_route(base: str, slug: str) -> str {
+@export("format_nav_route")
+func format_nav_route(base: str, slug: str) -> str {
     return base + "/" + slug;
 }
 `

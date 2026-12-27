@@ -227,7 +227,7 @@ func TestAuditRealKudaArtifacts(t *testing.T) {
 	freeSrc := []byte(`
 pkg pure_wasm
 @target(wasm32)
-pub func add_mul(a: i32, b: i32) -> i32 {
+func add_mul(a: i32, b: i32) -> i32 {
     return (a + b) * 3
 }
 `)

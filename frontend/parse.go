@@ -171,14 +171,26 @@ func (p *parser) parseSourceFile(root *gts.Node) *File {
 				f.PkgPos = p.pos(c)
 			}
 		case "import_decl":
-			imp := p.parseImport(c)
-			f.Imports = append(f.Imports, imp)
-			f.Decls = append(f.Decls, imp)
+			for _, imp := range p.parseImportDecl(c) {
+				f.Imports = append(f.Imports, imp)
+				f.Decls = append(f.Decls, imp)
+			}
 		case "annotated_item":
 			p.parseAnnotatedItem(f, c)
 		}
 	}
 	return f
+}
+
+func (p *parser) parseImportDecl(n *gts.Node) []*ImportDecl {
+	var out []*ImportDecl
+	for i := 0; i < n.ChildCount(); i++ {
+		c := n.Child(i)
+		if p.w.Type(c) == "import_spec" {
+			out = append(out, p.parseImport(c))
+		}
+	}
+	return out
 }
 
 func (p *parser) parseImport(n *gts.Node) *ImportDecl {
@@ -220,44 +232,80 @@ func (p *parser) parseAnnotatedItem(f *File, n *gts.Node) {
 			attrs = append(attrs, p.parseAttribute(c))
 		}
 	}
-	pub := p.w.Field(n, "visibility") != nil
 	decl := p.w.Field(n, "decl")
 	if decl == nil {
 		return
 	}
 	switch p.w.Type(decl) {
 	case "const_decl":
-		d := &ConstDecl{
-			Pos:     p.pos(n),
-			EndPos:  p.endPos(n),
-			Attrs:   attrs,
-			Pub:     pub,
-			Name:    p.w.Text(p.w.Field(decl, "name")),
-			TypeRef: p.parseTypeRef(p.w.Field(decl, "type")),
-			Value:   p.parseExpr(p.w.Field(decl, "value")),
+		var specs []*gts.Node
+		for i := 0; i < decl.ChildCount(); i++ {
+			sc := decl.Child(i)
+			if p.w.Type(sc) == "const_spec" {
+				specs = append(specs, sc)
+			}
 		}
-		f.Consts = append(f.Consts, d)
-		f.Decls = append(f.Decls, d)
+		for i, sc := range specs {
+			name := p.w.Text(p.w.Field(sc, "name"))
+			pos := p.pos(sc)
+			endPos := p.endPos(sc)
+			if len(specs) == 1 {
+				pos = p.pos(n)
+				endPos = p.endPos(n)
+			} else if i == 0 {
+				pos = p.pos(n)
+			}
+			d := &ConstDecl{
+				Pos:     pos,
+				EndPos:  endPos,
+				Attrs:   attrs,
+				Pub:     IsExportedName(name),
+				Name:    name,
+				TypeRef: p.parseTypeRef(p.w.Field(sc, "type")),
+				Value:   p.parseExpr(p.w.Field(sc, "value")),
+			}
+			f.Consts = append(f.Consts, d)
+			f.Decls = append(f.Decls, d)
+		}
 	case "global_decl":
-		d := &GlobalDecl{
-			Pos:     p.pos(n),
-			EndPos:  p.endPos(n),
-			Attrs:   attrs,
-			Pub:     pub,
-			Name:    p.w.Text(p.w.Field(decl, "name")),
-			TypeRef: p.parseTypeRef(p.w.Field(decl, "type")),
-			Value:   p.parseExpr(p.w.Field(decl, "value")),
+		var specs []*gts.Node
+		for i := 0; i < decl.ChildCount(); i++ {
+			sc := decl.Child(i)
+			if p.w.Type(sc) == "var_spec" {
+				specs = append(specs, sc)
+			}
 		}
-		f.Globals = append(f.Globals, d)
-		f.Decls = append(f.Decls, d)
+		for i, sc := range specs {
+			name := p.w.Text(p.w.Field(sc, "name"))
+			pos := p.pos(sc)
+			endPos := p.endPos(sc)
+			if len(specs) == 1 {
+				pos = p.pos(n)
+				endPos = p.endPos(n)
+			} else if i == 0 {
+				pos = p.pos(n)
+			}
+			d := &GlobalDecl{
+				Pos:     pos,
+				EndPos:  endPos,
+				Attrs:   attrs,
+				Pub:     IsExportedName(name),
+				Name:    name,
+				TypeRef: p.parseTypeRef(p.w.Field(sc, "type")),
+				Value:   p.parseExpr(p.w.Field(sc, "value")),
+			}
+			f.Globals = append(f.Globals, d)
+			f.Decls = append(f.Decls, d)
+		}
 	case "type_alias_decl":
 		tpNames, tpSpecs := p.parseTypeParams(p.w.Field(decl, "type_params"))
+		name := p.w.Text(p.w.Field(decl, "name"))
 		d := &TypeAliasDecl{
 			Pos:            p.pos(n),
 			EndPos:         p.endPos(n),
 			Attrs:          attrs,
-			Pub:            pub,
-			Name:           p.w.Text(p.w.Field(decl, "name")),
+			Pub:            IsExportedName(name),
+			Name:           name,
 			TypeParams:     tpNames,
 			TypeParamSpecs: tpSpecs,
 			TypeRef:        p.parseTypeRef(p.w.Field(decl, "type")),
@@ -265,39 +313,39 @@ func (p *parser) parseAnnotatedItem(f *File, n *gts.Node) {
 		f.Aliases = append(f.Aliases, d)
 		f.Decls = append(f.Decls, d)
 	case "cap_decl":
-		d := p.parseCapDecl(n, decl, attrs, pub)
+		d := p.parseCapDecl(n, decl, attrs)
 		f.Caps = append(f.Caps, d)
 		f.Decls = append(f.Decls, d)
 	case "struct_decl":
-		d := p.parseStructDecl(n, decl, attrs, pub)
+		d := p.parseStructDecl(n, decl, attrs)
 		f.Structs = append(f.Structs, d)
 		f.Decls = append(f.Decls, d)
 	case "enum_decl":
-		d := p.parseEnumDecl(n, decl, attrs, pub)
+		d := p.parseEnumDecl(n, decl, attrs)
 		f.Enums = append(f.Enums, d)
 		f.Decls = append(f.Decls, d)
 	case "trait_decl":
-		d := p.parseTraitDecl(n, decl, attrs, pub)
+		d := p.parseTraitDecl(n, decl, attrs)
 		f.Traits = append(f.Traits, d)
 		f.Decls = append(f.Decls, d)
 	case "impl_decl":
-		d := p.parseImplDecl(n, decl, attrs, pub)
+		d := p.parseImplDecl(n, decl, attrs)
 		f.Impls = append(f.Impls, d)
 		f.Decls = append(f.Decls, d)
 	case "extern_decl":
-		d := p.parseExternDecl(n, decl, attrs, pub)
+		d := p.parseExternDecl(n, decl, attrs)
 		f.Externs = append(f.Externs, d)
 		f.Decls = append(f.Decls, d)
 	case "fn_decl":
-		d := p.parseFnDecl(n, decl, attrs, pub)
+		d := p.parseFnDecl(n, decl, attrs)
 		f.Funcs = append(f.Funcs, d)
 		f.Decls = append(f.Decls, d)
 	case "verify_decl":
-		d := p.parseVerifyDecl(n, decl, attrs, pub, false)
+		d := p.parseVerifyDecl(n, decl, attrs, false)
 		f.Verifies = append(f.Verifies, d)
 		f.Decls = append(f.Decls, d)
 	case "test_decl":
-		d := p.parseVerifyDecl(n, decl, attrs, pub, true)
+		d := p.parseVerifyDecl(n, decl, attrs, true)
 		f.Verifies = append(f.Verifies, d)
 		f.Decls = append(f.Decls, d)
 	}
@@ -399,13 +447,14 @@ func (p *parser) parseTypeParams(n *gts.Node) ([]string, []TypeParam) {
 	return names, specs
 }
 
-func (p *parser) parseCapDecl(outer, n *gts.Node, attrs []Attr, pub bool) *CapDecl {
+func (p *parser) parseCapDecl(outer, n *gts.Node, attrs []Attr) *CapDecl {
+	name := p.w.Text(p.w.Field(n, "name"))
 	d := &CapDecl{
 		Pos:    p.pos(outer),
 		EndPos: p.endPos(outer),
 		Attrs:  attrs,
-		Pub:    pub,
-		Name:   p.w.Text(p.w.Field(n, "name")),
+		Pub:    IsExportedName(name),
+		Name:   name,
 	}
 	if mp := p.w.Field(n, "mount_path"); mp != nil {
 		d.MountPath = unquoteString(p.w.Text(mp))
@@ -434,15 +483,16 @@ func (p *parser) parseCapDecl(outer, n *gts.Node, attrs []Attr, pub bool) *CapDe
 	return d
 }
 
-func (p *parser) parseStructDecl(outer, n *gts.Node, attrs []Attr, pub bool) *StructDecl {
+func (p *parser) parseStructDecl(outer, n *gts.Node, attrs []Attr) *StructDecl {
 	tpNames, tpSpecs := p.parseTypeParams(p.w.Field(n, "type_params"))
+	name := p.w.Text(p.w.Field(n, "name"))
 	d := &StructDecl{
 		Pos:            p.pos(outer),
 		EndPos:         p.endPos(outer),
 		Attrs:          attrs,
-		Pub:            pub,
+		Pub:            IsExportedName(name),
 		IsLinear:       p.w.Field(n, "linear") != nil,
-		Name:           p.w.Text(p.w.Field(n, "name")),
+		Name:           name,
 		TypeParams:     tpNames,
 		TypeParamSpecs: tpSpecs,
 	}
@@ -456,10 +506,11 @@ func (p *parser) parseStructDecl(outer, n *gts.Node, attrs []Attr, pub bool) *St
 }
 
 func (p *parser) parseFieldDecl(n *gts.Node) FieldDecl {
+	name := p.w.Text(p.w.Field(n, "name"))
 	fd := FieldDecl{
 		Pos:     p.pos(n),
-		Pub:     p.w.Field(n, "visibility") != nil,
-		Name:    p.w.Text(p.w.Field(n, "name")),
+		Pub:     IsExportedName(name),
+		Name:    name,
 		TypeRef: p.parseTypeRef(p.w.Field(n, "type")),
 	}
 	for i := 0; i < n.ChildCount(); i++ {
@@ -474,15 +525,16 @@ func (p *parser) parseFieldDecl(n *gts.Node) FieldDecl {
 	return fd
 }
 
-func (p *parser) parseEnumDecl(outer, n *gts.Node, attrs []Attr, pub bool) *EnumDecl {
+func (p *parser) parseEnumDecl(outer, n *gts.Node, attrs []Attr) *EnumDecl {
 	tpNames, tpSpecs := p.parseTypeParams(p.w.Field(n, "type_params"))
+	name := p.w.Text(p.w.Field(n, "name"))
 	d := &EnumDecl{
 		Pos:            p.pos(outer),
 		EndPos:         p.endPos(outer),
 		Attrs:          attrs,
-		Pub:            pub,
+		Pub:            IsExportedName(name),
 		IsLinear:       p.w.Field(n, "linear") != nil,
-		Name:           p.w.Text(p.w.Field(n, "name")),
+		Name:           name,
 		TypeParams:     tpNames,
 		TypeParamSpecs: tpSpecs,
 	}
@@ -498,16 +550,17 @@ func (p *parser) parseEnumDecl(outer, n *gts.Node, attrs []Attr, pub bool) *Enum
 	return d
 }
 
-func (p *parser) parseTraitDecl(outer, n *gts.Node, attrs []Attr, pub bool) *TraitDecl {
+func (p *parser) parseTraitDecl(outer, n *gts.Node, attrs []Attr) *TraitDecl {
 	nameNode := p.w.Field(n, "name")
 	tpNode := p.w.Field(n, "type_params")
 	tpNames, tpSpecs := p.parseTypeParams(tpNode)
+	name := p.w.Text(nameNode)
 	d := &TraitDecl{
 		Pos:            p.pos(outer),
 		EndPos:         p.endPos(outer),
 		Attrs:          attrs,
-		Pub:            pub,
-		Name:           p.w.Text(nameNode),
+		Pub:            IsExportedName(name),
+		Name:           name,
 		TypeParams:     tpNames,
 		TypeParamSpecs: tpSpecs,
 	}
@@ -528,20 +581,19 @@ func (p *parser) parseTraitDecl(outer, n *gts.Node, attrs []Attr, pub bool) *Tra
 				}
 			}
 			if fnNode := p.w.Field(c, "decl"); fnNode != nil {
-				d.Methods = append(d.Methods, p.parseFnDecl(c, fnNode, mAttrs, false))
+				d.Methods = append(d.Methods, p.parseFnDecl(c, fnNode, mAttrs))
 			}
 		}
 	}
 	return d
 }
 
-func (p *parser) parseImplDecl(outer, n *gts.Node, attrs []Attr, pub bool) *ImplDecl {
+func (p *parser) parseImplDecl(outer, n *gts.Node, attrs []Attr) *ImplDecl {
 	tpNames, tpSpecs := p.parseTypeParams(p.w.Field(n, "type_params"))
 	d := &ImplDecl{
 		Pos:            p.pos(outer),
 		EndPos:         p.endPos(outer),
 		Attrs:          attrs,
-		Pub:            pub,
 		TypeParams:     tpNames,
 		TypeParamSpecs: tpSpecs,
 	}
@@ -553,6 +605,9 @@ func (p *parser) parseImplDecl(outer, n *gts.Node, attrs []Attr, pub bool) *Impl
 	} else {
 		d.Target = p.parseTypeRef(traitNode)
 	}
+	if d.Target != nil {
+		d.Pub = IsExportedName(d.Target.Name)
+	}
 	for i := 0; i < n.ChildCount(); i++ {
 		c := n.Child(i)
 		if p.w.Type(c) == "impl_method" {
@@ -563,9 +618,8 @@ func (p *parser) parseImplDecl(outer, n *gts.Node, attrs []Attr, pub bool) *Impl
 					mAttrs = append(mAttrs, p.parseAttribute(mc))
 				}
 			}
-			mPub := p.w.Field(c, "visibility") != nil
 			if fnNode := p.w.Field(c, "decl"); fnNode != nil {
-				d.Methods = append(d.Methods, p.parseFnDecl(c, fnNode, mAttrs, mPub))
+				d.Methods = append(d.Methods, p.parseFnDecl(c, fnNode, mAttrs))
 			}
 		}
 	}
@@ -636,14 +690,15 @@ func (p *parser) parseUses(n *gts.Node) []UsesDecl {
 	return out
 }
 
-func (p *parser) parseExternDecl(outer, n *gts.Node, attrs []Attr, pub bool) *ExternDecl {
+func (p *parser) parseExternDecl(outer, n *gts.Node, attrs []Attr) *ExternDecl {
+	name := p.w.Text(p.w.Field(n, "name"))
 	d := &ExternDecl{
 		Pos:     p.pos(outer),
 		EndPos:  p.endPos(outer),
 		Attrs:   attrs,
-		Pub:     pub,
+		Pub:     IsExportedName(name),
 		ABI:     "c",
-		Name:    p.w.Text(p.w.Field(n, "name")),
+		Name:    name,
 		Params:  p.parseParams(p.w.Field(n, "params")),
 		RetType: p.parseTypeRef(p.w.Field(n, "return_type")),
 		Uses:    p.parseUses(p.w.Field(n, "uses")),
@@ -654,14 +709,15 @@ func (p *parser) parseExternDecl(outer, n *gts.Node, attrs []Attr, pub bool) *Ex
 	return d
 }
 
-func (p *parser) parseFnDecl(outer, n *gts.Node, attrs []Attr, pub bool) *FnDecl {
+func (p *parser) parseFnDecl(outer, n *gts.Node, attrs []Attr) *FnDecl {
 	tpNames, tpSpecs := p.parseTypeParams(p.w.Field(n, "type_params"))
+	name := p.w.Text(p.w.Field(n, "name"))
 	d := &FnDecl{
 		Pos:            p.pos(outer),
 		EndPos:         p.endPos(outer),
 		Attrs:          attrs,
-		Pub:            pub,
-		Name:           p.w.Text(p.w.Field(n, "name")),
+		Pub:            IsExportedName(name),
+		Name:           name,
 		TypeParams:     tpNames,
 		TypeParamSpecs: tpSpecs,
 		Params:         p.parseParams(p.w.Field(n, "params")),
@@ -690,7 +746,7 @@ func (p *parser) parseFnDecl(outer, n *gts.Node, attrs []Attr, pub bool) *FnDecl
 	return d
 }
 
-func (p *parser) parseVerifyDecl(outer, n *gts.Node, attrs []Attr, pub, isTest bool) *VerifyDecl {
+func (p *parser) parseVerifyDecl(outer, n *gts.Node, attrs []Attr, isTest bool) *VerifyDecl {
 	nameNode := p.w.Field(n, "name")
 	name := p.w.Text(nameNode)
 	if p.w.Type(nameNode) == "string_literal" {
@@ -700,7 +756,7 @@ func (p *parser) parseVerifyDecl(outer, n *gts.Node, attrs []Attr, pub, isTest b
 		Pos:    p.pos(outer),
 		EndPos: p.endPos(outer),
 		Attrs:  attrs,
-		Pub:    pub,
+		Pub:    false,
 		IsTest: isTest,
 		Name:   name,
 		Params: p.parseParams(p.w.Field(n, "params")),
@@ -844,11 +900,42 @@ func (p *parser) parseBlock(n *gts.Node) *Block {
 			b.Tail = p.parseExpr(c)
 			continue
 		}
-		if st := p.parseStmt(c); st != nil {
-			b.Stmts = append(b.Stmts, st)
+		if sts := p.parseStmts(c); len(sts) > 0 {
+			b.Stmts = append(b.Stmts, sts...)
 		}
 	}
 	return b
+}
+
+func (p *parser) parseStmts(n *gts.Node) []Stmt {
+	if n == nil {
+		return nil
+	}
+	switch p.w.Type(n) {
+	case "let_stmt", "var_stmt":
+		isVar := p.w.Type(n) == "var_stmt"
+		var out []Stmt
+		for i := 0; i < n.ChildCount(); i++ {
+			sc := n.Child(i)
+			if p.w.Type(sc) != "var_spec" {
+				continue
+			}
+			out = append(out, &LetStmt{
+				Pos:     p.pos(sc),
+				Mutable: isVar,
+				IsVar:   isVar,
+				Name:    p.w.Text(p.w.Field(sc, "name")),
+				TypeRef: p.parseTypeRef(p.w.Field(sc, "type")),
+				Value:   p.parseExpr(p.w.Field(sc, "value")),
+			})
+		}
+		return out
+	default:
+		if st := p.parseStmt(n); st != nil {
+			return []Stmt{st}
+		}
+		return nil
+	}
 }
 
 func (p *parser) parseStmt(n *gts.Node) Stmt {
@@ -856,23 +943,11 @@ func (p *parser) parseStmt(n *gts.Node) Stmt {
 		return nil
 	}
 	switch p.w.Type(n) {
-	case "let_stmt":
-		return &LetStmt{
-			Pos:     p.pos(n),
-			Mutable: false,
-			Name:    p.w.Text(p.w.Field(n, "name")),
-			TypeRef: p.parseTypeRef(p.w.Field(n, "type")),
-			Value:   p.parseExpr(p.w.Field(n, "value")),
+	case "let_stmt", "var_stmt":
+		if sts := p.parseStmts(n); len(sts) > 0 {
+			return sts[0]
 		}
-	case "var_stmt":
-		return &LetStmt{
-			Pos:     p.pos(n),
-			Mutable: true,
-			IsVar:   true,
-			Name:    p.w.Text(p.w.Field(n, "name")),
-			TypeRef: p.parseTypeRef(p.w.Field(n, "type")),
-			Value:   p.parseExpr(p.w.Field(n, "value")),
-		}
+		return nil
 	case "return_stmt":
 		return &ReturnStmt{
 			Pos:   p.pos(n),
@@ -1156,6 +1231,9 @@ func (p *parser) parseExpr(n *gts.Node) Expr {
 			p.addErr(n, "KD1003", fmt.Sprintf("invalid physical unit literal %q", raw), "use e.g. 10ms, 64KiB, $2.50")
 		}
 		return &UnitLitExpr{Pos: p.pos(n), Raw: raw, Val: val, Ty: ty}
+	case "multiline_string_literal":
+		raw := p.w.Text(n)
+		return &StringLitExpr{Pos: p.pos(n), Raw: raw, Val: p.unquoteMultilineString(n, raw), IsBytes: false}
 	case "string_literal":
 		raw := p.w.Text(n)
 		return &StringLitExpr{Pos: p.pos(n), Raw: raw, Val: unquoteString(raw), IsBytes: false}
@@ -1346,11 +1424,69 @@ func parseFloatLiteral(raw string) (float64, string) {
 	return v, suf
 }
 
+func isHorizWS(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != ' ' && s[i] != '\t' {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *parser) unquoteMultilineString(n *gts.Node, raw string) string {
+	if len(raw) < 6 || !strings.HasPrefix(raw, `"""`) || !strings.HasSuffix(raw, `"""`) {
+		return raw
+	}
+	inner := raw[3 : len(raw)-3]
+	if strings.HasPrefix(inner, "\r\n") {
+		inner = inner[2:]
+	} else if strings.HasPrefix(inner, "\n") {
+		inner = inner[1:]
+	}
+	lastNL := strings.LastIndexByte(inner, '\n')
+	if lastNL < 0 {
+		if !isHorizWS(inner) {
+			p.addErr(n, "KD1001", "closing `\"\"\"` of multi-line string literal must be on its own line",
+				"move closing `\"\"\"` onto a new line with matching indentation")
+		}
+		return ""
+	}
+	prefix := inner[lastNL+1:]
+	if !isHorizWS(prefix) {
+		p.addErr(n, "KD1001", "closing `\"\"\"` of multi-line string literal must be on its own line",
+			"move closing `\"\"\"` onto a new line with matching indentation")
+		return unescapeStringBody(strings.ReplaceAll(inner, "\r\n", "\n"))
+	}
+	body := strings.TrimSuffix(inner[:lastNL], "\r")
+	if body == "" {
+		return ""
+	}
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
+		if isHorizWS(line) {
+			lines[i] = ""
+			continue
+		}
+		if !strings.HasPrefix(line, prefix) {
+			p.addErr(n, "KD1001", fmt.Sprintf("insufficient indentation on line %d of multi-line string literal", i+1),
+				"indent every non-empty line at least as far as the closing `\"\"\"`")
+			lines[i] = line
+			continue
+		}
+		lines[i] = line[len(prefix):]
+	}
+	return unescapeStringBody(strings.Join(lines, "\n"))
+}
+
 func unquoteString(raw string) string {
 	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
 		return raw
 	}
-	s := raw[1 : len(raw)-1]
+	return unescapeStringBody(raw[1 : len(raw)-1])
+}
+
+func unescapeStringBody(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
 		if s[i] == '\\' && i+1 < len(s) {

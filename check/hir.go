@@ -13,6 +13,7 @@ import (
 
 	gts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/taproot/walk"
+	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -205,10 +206,6 @@ func (d *DeclHIR) ExportName() string {
 }
 
 func (d *DeclHIR) FormatSignature() string {
-	vis := ""
-	if d.Pub {
-		vis = "pub "
-	}
 	lin := ""
 	if d.IsLinear {
 		lin = "linear "
@@ -223,7 +220,7 @@ func (d *DeclHIR) FormatSignature() string {
 		for i, f := range d.Fields {
 			ps[i] = f.Name + ": " + f.Type
 		}
-		return vis + lin + "struct " + d.Name + tp + " { " + strings.Join(ps, ", ") + " }"
+		return lin + "struct " + d.Name + tp + " { " + strings.Join(ps, ", ") + " }"
 	case KindEnum:
 		ps := make([]string, len(d.Variants))
 		for i, v := range d.Variants {
@@ -233,18 +230,21 @@ func (d *DeclHIR) FormatSignature() string {
 				ps[i] = v.Name
 			}
 		}
-		return vis + lin + "enum " + d.Name + tp + " { " + strings.Join(ps, ", ") + " }"
+		return lin + "enum " + d.Name + tp + " { " + strings.Join(ps, ", ") + " }"
 	case KindTrait:
-		return vis + "trait " + d.Name + tp
+		return "trait " + d.Name + tp
 	case KindImpl:
 		if d.TargetType != "" && d.TargetType != d.TraitName {
 			return "impl" + tp + " " + d.TraitName + " for " + d.TargetType
 		}
 		return "impl" + tp + " " + d.TraitName
 	case KindCap:
-		return vis + "cap " + d.Name
+		return "cap " + d.Name
 	case KindConst, KindGlobal, KindAlias:
-		return vis + string(d.Kind) + " " + d.Name + tp + ": " + d.ExplicitRet
+		if d.ExplicitRet != "" {
+			return string(d.Kind) + " " + d.Name + tp + ": " + d.ExplicitRet
+		}
+		return string(d.Kind) + " " + d.Name + tp
 	case KindTest, KindVerify:
 		s := string(d.Kind) + " " + d.Name
 		if us := d.UsesStrings(); len(us) > 0 {
@@ -271,7 +271,7 @@ func (d *DeclHIR) FormatSignature() string {
 		if d.Receiver != nil {
 			recv = "(" + d.Receiver.Name + ": " + d.Receiver.Type + ") "
 		}
-		s := vis + kw + recv + d.Name + tp + "(" + strings.Join(ps, ", ") + ") -> " + ret
+		s := kw + recv + d.Name + tp + "(" + strings.Join(ps, ", ") + ") -> " + ret
 		if us := d.UsesStrings(); len(us) > 0 {
 			s += " uses " + strings.Join(us, ", ")
 		}
@@ -426,7 +426,7 @@ func LowerFile(file string, lang *gts.Language, src []byte, root *gts.Node, base
 				fi.Package = strings.TrimSpace(w.Text(n))
 			}
 		case "import_decl":
-			fi.Imports = append(fi.Imports, parseImportDecl(c, w))
+			fi.Imports = append(fi.Imports, parseImportDecl(c, w)...)
 		}
 	}
 	canReuse := base != nil && !fi.HasSyntax && !base.HasSyntax &&
@@ -443,6 +443,41 @@ func LowerFile(file string, lang *gts.Language, src []byte, root *gts.Node, base
 		}
 		kind, ok := nodeDeclKind(w.Type(declNode))
 		if !ok {
+			continue
+		}
+		if kind == KindConst || kind == KindGlobal {
+			specType := "const_spec"
+			if kind == KindGlobal {
+				specType = "var_spec"
+			}
+			for j := 0; j < declNode.NamedChildCount(); j++ {
+				sc := declNode.NamedChild(j)
+				if w.Type(sc) != specType {
+					continue
+				}
+				nn := w.Field(sc, "name")
+				if nn == nil {
+					continue
+				}
+				name := strings.TrimSpace(w.Text(nn))
+				key := string(kind) + ":" + name
+				if canReuse && !touchesAnyRange(sc.StartByte(), sc.EndByte(), changedRanges) {
+					if old, exists := base.DeclByKey[key]; exists {
+						cp := *old
+						cp.StartByte, cp.EndByte = sc.StartByte(), sc.EndByte()
+						cp.NameByte, cp.NameEndB = nn.StartByte(), nn.EndByte()
+						cp.StartLine, _ = w.Pos(sc)
+						cp.EndLine = int(sc.EndPoint().Row) + 1
+						cp.NameLine, cp.NameCol = w.Pos(nn)
+						fi.Decls = append(fi.Decls, &cp)
+						fi.DeclByKey[key] = &cp
+						continue
+					}
+				}
+				d := lowerAnnotatedItem(file, fi.Package, kind, name, nn, item, sc, w)
+				fi.Decls = append(fi.Decls, d)
+				fi.DeclByKey[key] = d
+			}
 			continue
 		}
 		nn := w.Field(declNode, "name")
@@ -514,33 +549,41 @@ func LowerFile(file string, lang *gts.Language, src []byte, root *gts.Node, base
 	return fi
 }
 
-func parseImportDecl(c *gts.Node, w *walk.Walker) ImportSpec {
-	var sp ImportSpec
-	sp.Line, sp.Col = w.Pos(c)
-	if p := w.Field(c, "path"); p != nil {
-		raw := strings.Trim(strings.TrimSpace(w.Text(p)), `"`)
-		sp.RawPath = raw
-		if idx := strings.Index(raw, ".{"); idx > 0 {
-			inner := strings.TrimSuffix(strings.TrimPrefix(raw[idx+1:], "{"), "}")
-			for _, item := range strings.Split(inner, ",") {
-				item = strings.TrimSpace(item)
-				if item != "" {
-					sp.Items = append(sp.Items, item)
+func parseImportDecl(c *gts.Node, w *walk.Walker) []ImportSpec {
+	var out []ImportSpec
+	for i := 0; i < c.NamedChildCount(); i++ {
+		sc := c.NamedChild(i)
+		if w.Type(sc) != "import_spec" {
+			continue
+		}
+		var sp ImportSpec
+		sp.Line, sp.Col = w.Pos(sc)
+		if p := w.Field(sc, "path"); p != nil {
+			raw := strings.Trim(strings.TrimSpace(w.Text(p)), `"`)
+			sp.RawPath = raw
+			if idx := strings.Index(raw, ".{"); idx > 0 {
+				inner := strings.TrimSuffix(strings.TrimPrefix(raw[idx+1:], "{"), "}")
+				for _, item := range strings.Split(inner, ",") {
+					item = strings.TrimSpace(item)
+					if item != "" {
+						sp.Items = append(sp.Items, item)
+					}
 				}
+				raw = raw[:idx]
 			}
-			raw = raw[:idx]
+			sp.Pkg = raw
+			parts := strings.FieldsFunc(raw, func(r rune) bool { return r == '.' || r == '/' })
+			if len(parts) > 0 {
+				sp.Alias = parts[len(parts)-1]
+			}
 		}
-		sp.Pkg = raw
-		parts := strings.FieldsFunc(raw, func(r rune) bool { return r == '.' || r == '/' })
-		if len(parts) > 0 {
-			sp.Alias = parts[len(parts)-1]
+		if al := w.Field(sc, "alias"); al != nil {
+			sp.Alias = strings.TrimSpace(w.Text(al))
+			sp.ExplicitAlias = true
 		}
+		out = append(out, sp)
 	}
-	if al := w.Field(c, "alias"); al != nil {
-		sp.Alias = strings.TrimSpace(w.Text(al))
-		sp.ExplicitAlias = true
-	}
-	return sp
+	return out
 }
 
 func importsEqual(a, b []ImportSpec) bool {
@@ -614,9 +657,13 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 	}
 	sLine, _ := w.Pos(item)
 	nLine, nCol := w.Pos(nn)
+	isPub := kind != KindTest && kind != KindVerify && frontend.IsExportedName(name)
+	if kind == KindImpl {
+		isPub = false
+	}
 	d := &DeclHIR{
 		ID: id, File: file, Package: pkg, Kind: kind, Name: name,
-		Pub:       hasPubVisibility(item, w),
+		Pub:       isPub,
 		StartByte: item.StartByte(), EndByte: item.EndByte(),
 		NameByte: nn.StartByte(), NameEndB: nn.EndByte(),
 		StartLine: sLine, EndLine: int(item.EndPoint().Row) + 1,
@@ -901,18 +948,6 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 	return d
 }
 
-func hasPubVisibility(item *gts.Node, w *walk.Walker) bool {
-	if v := w.Field(item, "visibility"); v != nil {
-		return true
-	}
-	for i := 0; i < item.ChildCount(); i++ {
-		if c := item.Child(i); !c.IsNamed() && w.Text(c) == "pub" {
-			return true
-		}
-	}
-	return false
-}
-
 func extractUsesClause(file string, uc *gts.Node, w *walk.Walker) []ir.UsesRow {
 	var rows []ir.UsesRow
 	for i := 0; i < uc.NamedChildCount(); i++ {
@@ -951,8 +986,8 @@ func lowerBlock(b *gts.Node, w *walk.Walker, types map[string]struct{}, calls ma
 		if c == tailNode {
 			continue
 		}
-		if s := lowerStmt(c, w, types, calls, uses); s != nil {
-			stmts = append(stmts, s)
+		if sts := lowerStmts(c, w, types, calls, uses); len(sts) > 0 {
+			stmts = append(stmts, sts...)
 		}
 	}
 	var tail *ExprHIR
@@ -960,6 +995,44 @@ func lowerBlock(b *gts.Node, w *walk.Walker, types map[string]struct{}, calls ma
 		tail = lowerExpr(tailNode, w, types, calls, uses)
 	}
 	return stmts, tail
+}
+
+func lowerStmts(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map[CallRef]struct{}, uses *[]ir.UsesRow) []*StmtHIR {
+	if n == nil {
+		return nil
+	}
+	switch w.Type(n) {
+	case "let_stmt", "var_stmt":
+		isMut := w.Type(n) == "var_stmt"
+		var out []*StmtHIR
+		for i := 0; i < n.NamedChildCount(); i++ {
+			sc := n.NamedChild(i)
+			if w.Type(sc) != "var_spec" {
+				continue
+			}
+			line, col := w.Pos(sc)
+			s := &StmtHIR{
+				Kind:    StmtLet,
+				Mutable: isMut,
+				StartB:  sc.StartByte(),
+				Line:    line,
+				Col:     col,
+				Name:    w.Text(w.Field(sc, "name")),
+			}
+			if tp := w.Field(sc, "type"); tp != nil {
+				s.Type = cleanTypeText(w.Text(tp))
+				recordCustomTypes(s.Type, types)
+			}
+			s.Expr = lowerExpr(w.Field(sc, "value"), w, types, calls, uses)
+			out = append(out, s)
+		}
+		return out
+	default:
+		if s := lowerStmt(n, w, types, calls, uses); s != nil {
+			return []*StmtHIR{s}
+		}
+		return nil
+	}
 }
 
 func lowerStmt(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map[CallRef]struct{}, uses *[]ir.UsesRow) *StmtHIR {
@@ -970,14 +1043,10 @@ func lowerStmt(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 	s := &StmtHIR{StartB: n.StartByte(), Line: line, Col: col}
 	switch w.Type(n) {
 	case "let_stmt", "var_stmt":
-		s.Kind = StmtLet
-		s.Mutable = w.Type(n) == "var_stmt" || w.Field(n, "mutable") != nil
-		s.Name = w.Text(w.Field(n, "name"))
-		if tp := w.Field(n, "type"); tp != nil {
-			s.Type = cleanTypeText(w.Text(tp))
-			recordCustomTypes(s.Type, types)
+		if sts := lowerStmts(n, w, types, calls, uses); len(sts) > 0 {
+			return sts[0]
 		}
-		s.Expr = lowerExpr(w.Field(n, "value"), w, types, calls, uses)
+		return nil
 	case "assign_stmt":
 		s.Kind = StmtAssign
 		s.Target = lowerExpr(w.Field(n, "target"), w, types, calls, uses)
@@ -1103,7 +1172,7 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 		e.Kind, e.Text = ExprUnit, w.Text(n)
 	case "bool_literal":
 		e.Kind, e.Text = ExprBool, w.Text(n)
-	case "string_literal":
+	case "string_literal", "multiline_string_literal":
 		e.Kind, e.Text = ExprStr, w.Text(n)
 	case "byte_string_literal", "bytes_expr":
 		e.Kind, e.Text = ExprBytes, w.Text(n)

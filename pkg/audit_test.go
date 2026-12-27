@@ -30,13 +30,13 @@ version = "1.2.3"
 	writeFile(t, depSrcPath, `pkg dep
 
 @shareable
-pub struct Token {
-    pub id: u64,
+struct Token {
+    id: u64,
 }
 
 @no_panic
 @budget(arena = 16KiB, threads = 2, disk_write = 1KiB)
-pub func read_cfg(path: str) -> i64 uses /fs/data:rw {
+func ReadCfg(path: str) -> i64 uses /fs/data:rw {
     let _p: str = path;
     return 42;
 }
@@ -52,9 +52,9 @@ dep = { path = "../dep" }
 	writeFile(t, filepath.Join(appDir, "main.kd"), `pkg app
 import dep
 
-pub func main() -> i32 uses /fs/data:rw {
+func main() -> i32 uses /fs/data:rw {
     let tok: dep.Token = dep.Token.{ id: 7 };
-    let v: i64 = dep.read_cfg("/fs/data/cfg");
+    let v: i64 = dep.ReadCfg("/fs/data/cfg");
     if tok.id == 7 && v == 42 {
         return 0;
     }

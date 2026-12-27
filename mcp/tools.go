@@ -83,7 +83,7 @@ func (s *Server) registerTools() {
 	)
 	s.addTool("kuda_kdm_build",
 		"Compile a Kuda Markup (.kdm) file or inline source into zero-VDOM SSR HTML, scoped CSS, Nonce CSP header, and freestanding WASM32 @island bundles (0 B client JS/WASM on static pages).",
-		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"component":{"type":"string","description":"Root component to render via RenderPage (defaults to first pub/declared component)"},"title":{"type":"string"},"out_dir":{"type":"string","description":"Optional directory to write index.html, scoped.css, and island .wasm artifacts"}}}`,
+		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"component":{"type":"string","description":"Root component to render via RenderPage (defaults to first exported/declared component)"},"title":{"type":"string"},"out_dir":{"type":"string","description":"Optional directory to write index.html, scoped.css, and island .wasm artifacts"}}}`,
 		s.toolKDMBuild,
 	)
 	s.addTool("kuda_kdm_verify",
@@ -1416,7 +1416,7 @@ func fallbackDiagDoc(code string) (map[string]string, bool) {
 	case strings.HasPrefix(code, "KD3"):
 		return map[string]string{"code": code, "category": "memory-safety", "summary": "3-rule zero-GC memory safety violation (borrow, arena escape, linear Fid leak/move, or &mut alias).", "remediation": "Ensure linear Fids are consumed exactly once and arena slices do not escape their block."}, true
 	case strings.HasPrefix(code, "KD4"):
-		return map[string]string{"code": code, "category": "capabilities", "summary": "Plan 9 namespace capability violation: callee requires a capability not subsumed by caller uses.", "remediation": "Declare a subsuming `uses /path:mode` row on the enclosing pub func or narrow the callee."}, true
+		return map[string]string{"code": code, "category": "capabilities", "summary": "Plan 9 namespace capability violation: callee requires a capability not subsumed by caller uses.", "remediation": "Declare a subsuming `uses /path:mode` row on the enclosing exported func or narrow the callee."}, true
 	case strings.HasPrefix(code, "KD5"):
 		return map[string]string{"code": code, "category": "packages", "summary": "Package manifest, import resolution, or dependency cycle error.", "remediation": "Check kuda.toml dependencies and break circular imports."}, true
 	case code == "KD6000":

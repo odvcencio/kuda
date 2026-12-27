@@ -126,7 +126,8 @@ func TestAlefConcurrencyParChanAltFromKDInNode(t *testing.T) {
 	const src = `pkg alef_js_demo
 
 @target(js)
-pub func producer_consumer_sum() -> i64 {
+@export("producer_consumer_sum")
+func producer_consumer_sum() -> i64 {
     let ch = chan<i64>(2);
     var total: i64 = 0;
     par {
@@ -148,7 +149,8 @@ pub func producer_consumer_sum() -> i64 {
 }
 
 @target(js)
-pub func rendezvous_unbuffered() -> i64 {
+@export("rendezvous_unbuffered")
+func rendezvous_unbuffered() -> i64 {
     let ch = chan<i64>(0);
     var out: i64 = 0;
     par {
@@ -166,7 +168,8 @@ pub func rendezvous_unbuffered() -> i64 {
 }
 
 @target(js)
-pub func alt_select_and_default() -> i64 {
+@export("alt_select_and_default")
+func alt_select_and_default() -> i64 {
     let c1 = chan<i64>(1);
     let c2 = chan<i64>(1);
     var acc: i64 = 0;
@@ -209,7 +212,8 @@ pub func alt_select_and_default() -> i64 {
 }
 
 @target(js)
-pub func alt_send_arm() -> i64 {
+@export("alt_send_arm")
+func alt_send_arm() -> i64 {
     let ch = chan<i64>(0);
     var g1: i64 = 0;
     var g2: i64 = 0;
@@ -230,7 +234,8 @@ pub func alt_send_arm() -> i64 {
 }
 
 @target(js)
-pub func transitive_async_caller() -> i64 {
+@export("transitive_async_caller")
+func transitive_async_caller() -> i64 {
     return producer_consumer_sum() + rendezvous_unbuffered();
 }
 `

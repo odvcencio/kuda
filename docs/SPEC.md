@@ -2,7 +2,7 @@
 
 > **Identity**: **Kuda** (`δ&` — *Delta Andromedae* in the M31 constellation), built with the `kuda` CLI over `.kd` source files — honoring Bell Labs / Lucent Technologies' Plan 9, Phil Winterbottom's **Alef** & **`acid`**, Inferno's **Limbo**, and Ken Thompson's **`8c`/`8a`** (see [`WHY_KUDA.md`](WHY_KUDA.md)).
 
-This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `24,522 B` GTSV3 blob, `1,073` states, `286` symbols, `GLR=0`, `0` external scanner tokens; clean-break Swift/Go `v0.8.0` surface with Go-style ASI), static type and Plan 9 capability system (`frontend/`, `ir/types.go`, `ir/mir.go`), build receipts (`ir/receipt.go`), scientific & legacy libraries (`std/sci/`, `std/decimal/`, `legacy/`), `.kdm` markup ([`KUDA_MARKUP.md`](KUDA_MARKUP.md)), permanent boundary invariants ([`ARCHITECTURE_INVARIANTS.md`](ARCHITECTURE_INVARIANTS.md), `KD7001`–`KD7004`), and four compilation targets (`c23`, `gopkg`, `wasm32`, `js`). External module dependencies resolve directly from published releases (`github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0`).
+This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `24,885 B` GTSV3 blob, `1,084` states, `292` symbols, `GLR=0`, `0` external scanner tokens; clean-break Swift/Go `v0.10.0` surface with Go-style capitalization visibility, Swift `"""..."""` multi-line strings, Go grouped `import/const/var/let (...)`, and Go-style ASI), static type and Plan 9 capability system (`frontend/`, `ir/types.go`, `ir/mir.go`), build receipts (`ir/receipt.go`), scientific & legacy libraries (`std/sci/`, `std/decimal/`, `legacy/`), `.kdm` markup ([`KUDA_MARKUP.md`](KUDA_MARKUP.md)), permanent boundary invariants ([`ARCHITECTURE_INVARIANTS.md`](ARCHITECTURE_INVARIANTS.md), `KD7001`–`KD7004`), and four compilation targets (`c23`, `gopkg`, `wasm32`, `js`). External module dependencies resolve directly from published releases (`github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0`).
 
 ---
 
@@ -26,8 +26,8 @@ This document is the authoritative specification for the `.kd` surface grammar (
   - `Duration` (`i64` nanoseconds): `ns`, `us`, `ms`, `s`, `m`, `h` (e.g. `500ns`, `10ms`, `250ms`).
   - `Bytes` (`u64` exact bytes): binary `KiB`, `MiB`, `GiB` (`1024`-base), decimal `KB`, `MB`, `GB` (`1000`-base), and `B` (e.g. `4KiB`, `64KiB`, `32MiB`, `26KB`).
   - `Money` (`i64` micro-USD, `$1.00 == 1_000_000`, zero IEEE-754 drift): e.g. `$2.00`, `$0.000500`.
-- **String, Byte, Interpolation & Struct Literals / Intrinsics**:
-  - UTF-8 `"..."` (`str`) with compile-time zero-alloc `{expr}` interpolation inside `println`/`eprintln` (`println("{path}: {lines} lines, {data.len} bytes")`; `{{`/`}}` escapes braces), plus byte literals `b"CELLBIN\x01"` / `@bytes("...")`.
+- **String, Multi-Line String, Byte, Interpolation & Struct Literals / Intrinsics**:
+  - UTF-8 `"..."` (`str`) and Swift-style `"""\n...\n"""` multi-line string literals (closing-quote dedent, embedded `"`/`""` allowed, blank lines preserved) with compile-time zero-alloc `{expr}` interpolation inside `println`/`eprintln` (`println("{path}: {lines} lines, {data.len} bytes")`; `{{`/`}}` escapes braces), plus byte literals `b"CELLBIN\x01"` / `@bytes("...")`.
   - Struct literals use unambiguous `GLR=0` `.{` syntax: `GsxmHeader.{ opcode: 3, request_id: req_id, payload_size: n }` and `pkg.Type.{ ... }`.
   - Enum variants use unified dot paths (`Status.Ready`) or contextual shorthand (`.Ready`) in both expressions and `match` patterns.
   - Layout & address intrinsics: `@sizeof(T)`, `@offsetof(T, field)`, and `@at(T, addr)`.
@@ -48,10 +48,11 @@ This document is the authoritative specification for the `.kd` surface grammar (
 ```ebnf
 source_file     = { pkg_decl | import_decl | annotated_item } ;
 pkg_decl        = ( "pkg" | "module" ) dot_path [ ";" ] ;
-import_decl     = "import" ( string_lit | import_dot_path ) [ "as" ident ] [ ";" ] ;
+import_decl     = "import" ( "(" { import_spec } ")" | import_spec ) [ ";" ] ;
+import_spec     = ( string_lit | import_dot_path ) [ "as" ident ] [ ";" ] ;
 import_dot_path = ident { "." ident } [ "." "{" ident { "," ident } [ "," ] "}" ] ;
 
-annotated_item  = { attribute } [ "pub" ]
+annotated_item  = { attribute }
                   ( fn_decl | struct_decl | enum_decl | cap_decl | const_decl
                   | global_decl | type_alias_decl | extern_decl | verify_decl | test_decl ) ;
 attribute       = "@" ident [ "(" [ attr_arg { "," attr_arg } [ "," ] ] ")" ] ;
@@ -66,7 +67,12 @@ cap_decl        = "cap" ident [ "at" string_lit ] "{" { cap_entry [ "," | ";" ] 
 cap_entry       = ( "file" | "dir" ) ( string_lit | ident ) ":" [ cap_mode ] type ;
 
 struct_decl     = [ "@soa" ] "struct" ident [ type_params ] "{" { field_decl [ "," ] } "}" ;
-field_decl      = { attribute } [ "pub" ] ident ":" type [ "=" non_block_expr ] ;
+field_decl      = { attribute } ident ":" type [ "=" non_block_expr ] ;
+
+const_decl      = "const" ( "(" { const_spec } ")" | const_spec ) [ ";" ] ;
+const_spec      = ident [ ":" type ] "=" expr [ ";" ] ;
+global_decl     = "var" ( "(" { var_spec } ")" | var_spec ) [ ";" ] ;
+var_spec        = ident ( ":" type [ "=" expr ] | "=" expr ) [ ";" ] ;
 
 enum_decl       = "enum" ident [ type_params ] [ ":" primitive_type ] "{" { enum_variant [ "," ] } "}" ;
 enum_variant    = { attribute } ident [ "(" int_lit ")" | "(" type_list ")" | "{" { field_decl [ "," ] } "}" | "=" non_block_expr ] ;
@@ -79,8 +85,8 @@ stmt            = let_stmt | var_stmt | guard_stmt | return_stmt | fail_stmt | d
                 | arena_stmt | rfork_stmt | mount_stmt | bind_stmt
                 | while_stmt | for_stmt | par_for_stmt | alt_stmt | break_stmt | continue_stmt
                 | if_expr | match_expr | par_expr | block | assign_stmt | send_stmt | expr_stmt ;
-let_stmt        = "let" ident ( ":" type [ "=" expr ] | "=" expr ) [ ";" ] ;
-var_stmt        = "var" ident ( ":" type [ "=" expr ] | "=" expr ) [ ";" ] ;
+let_stmt        = "let" ( "(" { var_spec } ")" | var_spec ) [ ";" ] ;
+var_stmt        = "var" ( "(" { var_spec } ")" | var_spec ) [ ";" ] ;
 guard_stmt      = "guard" expr "else" block ;
 for_stmt        = [ "par" ] "for" [ ident "," ] ident "in" expr block ;
 ```
@@ -138,7 +144,7 @@ $$\texttt{none} < \texttt{stat} < \{\texttt{ro}, \texttt{wo}\} < \texttt{rw} < \
 
 Path prefixes subsume strictly along `/` boundaries (`ir.CapPrefixSubsumes`): `/fs` authorizes `/fs/journal` and `/fs/journal/active.wal`, but never `/fs2` or `/net`.
 - Private functions (`func`) infer their `uses` row from transitive callees inside the module.
-- Exported functions (`pub func`) seal their `uses` row explicitly so `SigDigest` captures capability boundaries in `O(1)` during `gotreesitter/overlay` incremental `kuda check`.
+- Exported functions (uppercase initial letter, e.g. `EmitHeartbeat`, plus `main`) seal their `uses` row explicitly so `SigDigest` captures capability boundaries in `O(1)` during `gotreesitter/overlay` incremental `kuda check`.
 
 ### 4.2 Uniform Lowering Across Targets
 
@@ -244,7 +250,7 @@ Kuda `enum` declarations support declarative finite-state machines with zero gra
 ```kuda
 @fsm(initial = Idle, terminal = "Committed | Aborted")
 @transition("Idle -> Preparing", "Preparing -> Committed | Aborted", "Aborted -> Idle")
-pub enum TxState : u8 {
+enum TxState : u8 {
     Idle = 0,
     Preparing = 1,
     Committed = 2,
@@ -298,7 +304,7 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 |---|---|
 | `kuda new <name> [--template=cli\|cell\|web\|sci\|scene3d]` / `kuda init` | Scaffolds flat Go-style `kuda.toml`, `main.kd` (`app.kdm` for `web`), and `.gitignore` (see [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md)) |
 | `kuda doctor [--json]` | Probes `go`, `ftlc`, `zig`, `clang`, `gcc`, `cells` (Landlock/Seccomp), Vulkan, `glslangValidator`, `spirv-val`, `naga`, `node`, `hypha`, embedded `stdlib`, and available native cross-targets |
-| `kuda doc <file-or-dir> [--format=md\|json]` | Emits structured API documentation (doc comments, `pub func`, `uses`, `@wire`, `@derive`, `cap`, `verify`) |
+| `kuda doc <file-or-dir> [--format=md\|json]` | Emits structured API documentation (doc comments, exported capitalized `func`s, `uses`, `@wire`, `@derive`, `cap`, `verify`) |
 | `kuda build [--target=c23\|gopkg\|wasm32\|js] [--platform=os/arch\|all] [--cc=auto\|ftlc\|zig\|clang\|gcc\|portable] [--runtime=fibers] [--attest] [-o out] <path>` | Compiles a `.kd` file or `kuda.toml` package (6 C23 platforms or 9 zero-C portable targets, emitting `SHA256SUMS`), verifies `@assert_fact`, writes artifact + `.kdreceipt.json`; `--runtime=fibers` links the cooperative 10k-fiber scheduler; `--attest` adds deterministic SLSA v1.0 `.slsa.json` + CycloneDX 1.5 `.cdx.json` (see [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md), [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda verify-receipt <artifact> <file.slsa.json> [--sbom <file.cdx.json>] [--json]` | Offline SHA-256 SLSA v1.0 provenance verification, optional CycloneDX 1.5 SBOM check, and auto-detected hardening audit (`AuditBinaryAuto`: `ELF64`, `Mach-O 64`, `PE32+`, `WASM32`, or `JS`) |
 | `kuda run <path>` | Compiles native static ELF via `ftlc -O3` and executes immediately |
@@ -326,32 +332,40 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 #!/usr/bin/env -S kuda run
 pkg demo.tour
 
-import sys.plan9.{open, write, clunk}
-import std.testing.{memfs, simclock}
+import (
+    sys.plan9.{open, write, clunk}
+    std.testing.{memfs, simclock}
+    std.core
+)
+
+const (
+    QidWireSize = 13
+    BeatOpcode  = 1
+)
 
 @soa
-pub struct ParticleBatch {
-    pub x: f32
-    pub y: f32
-    pub vx: f32
-    pub vy: f32
+struct ParticleBatch {
+    x: f32
+    y: f32
+    vx: f32
+    vy: f32
 }
 
 @wire(size=13, align=1)
 @derive(Eq, Wire)
-pub struct P9Qid {
-    pub qtype:   u8
-    pub version: u32le = 1
-    pub path:    u64le
+struct P9Qid {
+    qtype:   u8
+    version: u32le = 1
+    path:    u64le
 }
 
-pub enum Opcode : u8 {
+enum Opcode : u8 {
     Handshake(1)
     Ping(2)
     Patches(3)
 }
 
-pub func opcode_is_mutation(op: Opcode) -> bool {
+func OpcodeIsMutation(op: Opcode) -> bool {
     match op {
         .Patches => true,
         .Handshake | .Ping => false,
@@ -359,19 +373,19 @@ pub func opcode_is_mutation(op: Opcode) -> bool {
 }
 
 @assert_fact(allocates == none)
-pub func emit_heartbeat(seq: u64) -> !usize uses /fs/wal:rw, /clock:ro {
-    guard @sizeof(P9Qid) == 13 else {
+func EmitHeartbeat(seq: u64) -> !usize uses /fs/wal:rw, /clock:ro {
+    guard @sizeof(P9Qid) == QidWireSize else {
         fail 22
     }
     arena scratch(16KiB) {
         let qid = P9Qid.{ qtype: 0x00, version: 1, path: seq as u64le }
-        var fd = open("/fs/wal/beat.bin", 1)?
+        var fd = open("/fs/wal/beat.bin", BeatOpcode)?
         defer clunk(fd)
         return write(&mut fd, scratch.bytes_of(qid), 0)
     }
 }
 
-pub func fanout_sum(ch_a: chan<u64>, ch_b: chan<u64>) -> u64 {
+func FanoutSum(ch_a: chan<u64>, ch_b: chan<u64>) -> u64 {
     var total: u64
     par {
         ch_a <- 21
@@ -385,7 +399,7 @@ pub func fanout_sum(ch_a: chan<u64>, ch_b: chan<u64>) -> u64 {
     return total
 }
 
-pub func count_newlines(s: str) -> u64 {
+func CountNewlines(s: str) -> u64 {
     let raw = s.bytes()
     var lines: u64
     for i, b in raw {
@@ -396,17 +410,23 @@ pub func count_newlines(s: str) -> u64 {
     return lines
 }
 
-pub func main() ! uses /fs:ro, /io/stdout:wo {
-    let fallback: ?i64 = str.parse_i64("42")
-    let n = fallback ?? 0
-    println("heartbeat seq={n}")
+func main() ! uses /fs:ro, /io/stdout:wo {
+    let (
+        fallback: ?i64 = str.parse_i64("42")
+        banner = """
+            kuda tour
+            status="ready"
+            """
+    )
+    let n = core.ClampI64(fallback ?? 0, 0, 100)
+    println("{banner} seq={n}")
 }
 
 verify "hermetic_wal_heartbeat" (seed: u64) {
     rfork(0) {
         mount(memfs.faulty(seed), "/fs/wal", 0)
         mount(simclock.virtual(10ms), "/clock", 0)
-        let n = emit_heartbeat(1)?
+        let n = EmitHeartbeat(1)?
         assert(n == 13)
     }
 }

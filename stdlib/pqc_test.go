@@ -44,35 +44,35 @@ func TestStdlibPQCFIPS202NTTConstantTimeAndIntervals(t *testing.T) {
 
 	// 2. Append scalar/slice harness functions testing SHA3-256, SHAKE256, ML-KEM NTT round-trip, CT ops, Intervals.
 	driverKD := string(pqcBytes) + `
-pub func test_ct() -> i32 {
-    if ct_select_u32(0xffffffff, 111, 222) != 111 { return 1; }
-    if ct_select_u32(0, 111, 222) != 222 { return 2; }
-    if ct_select_i16(-1, -17, 42) != -17 { return 3; }
-    if ct_lt_u32(3, 9) != 0xffffffff || ct_lt_u32(9, 3) != 0 || ct_lt_u32(5, 5) != 0 { return 4; }
-    if ct_eq_u64(0x1234, 0x1234) != 1 || ct_eq_u64(0x1234, 0x1235) != 0 { return 5; }
+func TestCt() -> i32 {
+    if CtSelectU32(0xffffffff, 111, 222) != 111 { return 1; }
+    if CtSelectU32(0, 111, 222) != 222 { return 2; }
+    if CtSelectI16(-1, -17, 42) != -17 { return 3; }
+    if CtLtU32(3, 9) != 0xffffffff || CtLtU32(9, 3) != 0 || CtLtU32(5, 5) != 0 { return 4; }
+    if CtEqU64(0x1234, 0x1234) != 1 || CtEqU64(0x1234, 0x1235) != 0 { return 5; }
     return 0
 }
 
-pub func test_barrett_mont() -> i32 {
-    if barrett_reduce(3329) != 0 { return 10; }
-    if barrett_reduce(3330) != 1 { return 11; }
-    if barrett_reduce(-1) != 3328 { return 12; }
-    if barrett_reduce(-3329) != 0 { return 13; }
-    // montgomery_reduce(a) * 2^16 == a (mod 3329)
-    let r: i32 = montgomery_reduce(1234567) as i32
+func TestBarrettMont() -> i32 {
+    if BarrettReduce(3329) != 0 { return 10; }
+    if BarrettReduce(3330) != 1 { return 11; }
+    if BarrettReduce(-1) != 3328 { return 12; }
+    if BarrettReduce(-3329) != 0 { return 13; }
+    // MontgomeryReduce(a) * 2^16 == a (mod 3329)
+    let r: i32 = MontgomeryReduce(1234567) as i32
     let check: i32 = ((r * 65536 - 1234567) % 3329 + 3329) % 3329
     if check != 0 { return 14; }
     return 0
 }
 
-pub func test_intervals() -> i32 {
+func TestIntervals() -> i32 {
     let a: IntervalF64 = IntervalF64.{ lo: 0.1, hi: 0.1 }
     let b: IntervalF64 = IntervalF64.{ lo: 0.2, hi: 0.2 }
-    let s: IntervalF64 = iv_f64_add(a, b)
-    if !iv_f64_contains(s, 0.3) { return 20; }
-    let p: IntervalF64 = iv_f64_mul(IntervalF64.{ lo: -2.0, hi: 3.0 }, IntervalF64.{ lo: -4.0, hi: 5.0 })
+    let s: IntervalF64 = IvF64Add(a, b)
+    if !IvF64Contains(s, 0.3) { return 20; }
+    let p: IntervalF64 = IvF64Mul(IntervalF64.{ lo: -2.0, hi: 3.0 }, IntervalF64.{ lo: -4.0, hi: 5.0 })
     if p.lo > -12.0 || p.hi < 15.0 { return 21; }
-    let d: IntervalI64 = iv_i64_sub(IntervalI64.{ lo: 10, hi: 20 }, IntervalI64.{ lo: 1, hi: 5 })
+    let d: IntervalI64 = IvI64Sub(IntervalI64.{ lo: 10, hi: 20 }, IntervalI64.{ lo: 1, hi: 5 })
     if d.lo != 5 || d.hi != 19 { return 22; }
     return 0
 }
@@ -101,11 +101,11 @@ static void print_hex(const uint8_t *b, int n) {
     for (int i = 0; i < n; ++i) printf("%02x", b[i]);
 }
 int main(void) {
-    int32_t rc = std_pqc_test_ct();
+    int32_t rc = std_pqc_TestCt();
     if (rc != 0) { printf("FAIL_CT=%d\n", rc); return rc; }
-    rc = std_pqc_test_barrett_mont();
+    rc = std_pqc_TestBarrettMont();
     if (rc != 0) { printf("FAIL_MOD=%d\n", rc); return rc; }
-    rc = std_pqc_test_intervals();
+    rc = std_pqc_TestIntervals();
     if (rc != 0) { printf("FAIL_IV=%d\n", rc); return rc; }
 
     uint64_t st[25] = {0};
@@ -113,13 +113,13 @@ int main(void) {
     uint8_t empty[1] = {0};
     uint8_t abc[3] = {'a', 'b', 'c'};
 
-    std_pqc_sha3_256_oneshot((kd_slice_u8){empty, 0}, (kd_slice_mut_u64){st, 25}, (kd_slice_u64){st, 25}, (kd_slice_mut_u8){out, 32});
+    std_pqc_Sha3256Oneshot((kd_slice_u8){empty, 0}, (kd_slice_mut_u64){st, 25}, (kd_slice_u64){st, 25}, (kd_slice_mut_u8){out, 32});
     print_hex(out, 32); printf(" ");
 
-    std_pqc_sha3_256_oneshot((kd_slice_u8){abc, 3}, (kd_slice_mut_u64){st, 25}, (kd_slice_u64){st, 25}, (kd_slice_mut_u8){out, 32});
+    std_pqc_Sha3256Oneshot((kd_slice_u8){abc, 3}, (kd_slice_mut_u64){st, 25}, (kd_slice_u64){st, 25}, (kd_slice_mut_u8){out, 32});
     print_hex(out, 32); printf(" ");
 
-    std_pqc_shake256_squeeze((kd_slice_u8){empty, 0}, (kd_slice_mut_u64){st, 25}, (kd_slice_u64){st, 25}, (kd_slice_mut_u8){out, 32}, 32);
+    std_pqc_Shake256Squeeze((kd_slice_u8){empty, 0}, (kd_slice_mut_u64){st, 25}, (kd_slice_u64){st, 25}, (kd_slice_mut_u8){out, 32}, 32);
     print_hex(out, 32); printf(" ");
 
     int16_t poly[256], orig[256];
@@ -127,8 +127,8 @@ int main(void) {
         poly[i] = (int16_t)((i * 97 + 13) % 3329);
         orig[i] = poly[i];
     }
-    std_pqc_ntt_256((kd_slice_mut_i16){poly, 256}, (kd_slice_i16){poly, 256});
-    std_pqc_inv_ntt_256((kd_slice_mut_i16){poly, 256}, (kd_slice_i16){poly, 256});
+    std_pqc_Ntt256((kd_slice_mut_i16){poly, 256}, (kd_slice_i16){poly, 256});
+    std_pqc_InvNtt256((kd_slice_mut_i16){poly, 256}, (kd_slice_i16){poly, 256});
     int ntt_ok = 1;
     for (int i = 0; i < 256; ++i) {
         if (poly[i] != orig[i]) {
@@ -136,7 +136,7 @@ int main(void) {
             return 30;
         }
     }
-    printf("NTT_OK=%d CT_EQ=%lu\n", ntt_ok, (unsigned long)std_pqc_ct_eq_bytes32((kd_slice_u8){out, 32}, (kd_slice_u8){out, 32}));
+    printf("NTT_OK=%d CT_EQ=%lu\n", ntt_ok, (unsigned long)std_pqc_CtEqBytes32((kd_slice_u8){out, 32}, (kd_slice_u8){out, 32}));
     return 0;
 }
 `
@@ -199,9 +199,9 @@ const mem = ex.memory;
 const sl = (ptr, len) => (BigInt(len) << 32n) | BigInt(ptr);
 const hex = (ptr, len) => Array.from(new Uint8Array(mem.buffer, ptr, len)).map(b => b.toString(16).padStart(2, "0")).join("");
 
-assert.equal(ex.test_ct(), 0);
-assert.equal(ex.test_barrett_mont(), 0);
-assert.equal(ex.test_intervals(), 0);
+assert.equal(ex.TestCt(), 0);
+assert.equal(ex.TestBarrettMont(), 0);
+assert.equal(ex.TestIntervals(), 0);
 
 const stPtr = 16384;
 const outPtr = 16384 + 256;
@@ -209,11 +209,11 @@ const abcPtr = 16384 + 512;
 const polyPtr = 16384 + 1024;
 new Uint8Array(mem.buffer, abcPtr, 3).set([97, 98, 99]);
 
-ex.sha3_256_oneshot(sl(abcPtr, 0), sl(stPtr, 25), sl(stPtr, 25), sl(outPtr, 32));
+ex.Sha3256Oneshot(sl(abcPtr, 0), sl(stPtr, 25), sl(stPtr, 25), sl(outPtr, 32));
 const h0 = hex(outPtr, 32);
-ex.sha3_256_oneshot(sl(abcPtr, 3), sl(stPtr, 25), sl(stPtr, 25), sl(outPtr, 32));
+ex.Sha3256Oneshot(sl(abcPtr, 3), sl(stPtr, 25), sl(stPtr, 25), sl(outPtr, 32));
 const h1 = hex(outPtr, 32);
-ex.shake256_squeeze(sl(abcPtr, 0), sl(stPtr, 25), sl(stPtr, 25), sl(outPtr, 32), 32);
+ex.Shake256Squeeze(sl(abcPtr, 0), sl(stPtr, 25), sl(stPtr, 25), sl(outPtr, 32), 32);
 const h2 = hex(outPtr, 32);
 
 const orig = new Int16Array(256);
@@ -222,13 +222,13 @@ for (let i = 0; i < 256; i++) {
   orig[i] = (i * 97 + 13) % 3329;
   pv[i] = orig[i];
 }
-ex.ntt_256(sl(polyPtr, 256), sl(polyPtr, 256));
-ex.inv_ntt_256(sl(polyPtr, 256), sl(polyPtr, 256));
+ex.Ntt256(sl(polyPtr, 256), sl(polyPtr, 256));
+ex.InvNtt256(sl(polyPtr, 256), sl(polyPtr, 256));
 const pv2 = new Int16Array(mem.buffer, polyPtr, 256);
 for (let i = 0; i < 256; i++) {
   assert.equal(pv2[i], orig[i], "NTT mismatch at " + i);
 }
-console.log([h0, h1, h2, "NTT_OK=1", "CT_EQ=" + ex.ct_eq_bytes32(sl(outPtr, 32), sl(outPtr, 32))].join(" "));
+console.log([h0, h1, h2, "NTT_OK=1", "CT_EQ=" + ex.CtEqBytes32(sl(outPtr, 32), sl(outPtr, 32))].join(" "));
 `
 	jp := filepath.Join(tmp, "run.mjs")
 	if err := os.WriteFile(jp, []byte(js), 0o600); err != nil {

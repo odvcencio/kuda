@@ -820,7 +820,7 @@ func extractContractsFromSource(src []byte) map[string]extractedContracts {
 				}
 				continue
 			}
-			if word != "pub" && word != "inline" && word != "export" && word != "extern" &&
+			if word != "inline" && word != "export" && word != "extern" &&
 				word != "while" && word != "for" && word != "async" {
 				if curFunc == "" {
 					pending = nil

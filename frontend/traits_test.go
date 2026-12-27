@@ -28,14 +28,14 @@ impl Scorable for i64 {
 	const src = `
 pkg trait_demo
 
-pub trait Scorable {
+trait Scorable {
     func score(self: &Self) -> i64;
     func bonus(self: &Self) -> i64 {
         return 1;
     }
 }
 
-pub trait Tag {
+trait Tag {
     func tag_id(self: &Self) -> i64;
 }
 
@@ -45,12 +45,12 @@ impl<T> Tag for T {
     }
 }
 
-pub struct Item {
-    pub val: i64,
+struct Item {
+    val: i64,
 }
 
-pub struct Vip {
-    pub val: i64,
+struct Vip {
+    val: i64,
 }
 
 impl Scorable for Item {
@@ -66,15 +66,15 @@ impl Tag for Vip {
     }
 }
 
-pub func score_of<T: Scorable>(x: &T) -> i64 {
+func score_of<T: Scorable>(x: &T) -> i64 {
     return x.score();
 }
 
-pub func tag_of<T: Tag>(x: &T) -> i64 {
+func tag_of<T: Tag>(x: &T) -> i64 {
     return x.tag_id();
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     let it = Item.{ val: 40i64 };
     let v = Vip.{ val: 7i64 };
     let n: i64 = 5i64;
@@ -175,7 +175,7 @@ pkg t2802
 trait Eq { func eq(self: &Self, other: &Self) -> bool; }
 struct Raw { v: u64 }
 func same<T: Eq>(a: &T, b: &T) -> bool { return a.eq(b); }
-pub func main() -> i32 {
+func main() -> i32 {
     let a = Raw.{ v: 1u64 };
     let b = Raw.{ v: 1u64 };
     let _ok = same(&a, &b);
@@ -289,7 +289,7 @@ trait Ord: Eq { func lt(self: &Self, other: &Self) -> bool; }
 struct Val { n: i64 }
 impl Ord for Val { func lt(self: &Val, other: &Val) -> bool { return self.n < other.n; } }
 func min_of<T: Ord>(a: &T, b: &T) -> bool { return a.lt(b); }
-pub func main() -> i32 {
+func main() -> i32 {
     let a = Val.{ n: 1i64 };
     let b = Val.{ n: 2i64 };
     let _ok = min_of(&a, &b);

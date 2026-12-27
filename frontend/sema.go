@@ -579,7 +579,7 @@ func (c *checker) registerWireViewSigs() {
 		}
 		c.cf.FnSigs[fnName] = &FnSig{
 			Name:    fnName,
-			Pub:     true,
+			Pub:     IsExportedName(fnName),
 			Targets: ir.TargetAll,
 			Params: []ir.Local{
 				{ID: 0, Name: "buf", RawName: "buf", Type: ir.TySliceU8, IsParam: true},
@@ -1298,6 +1298,9 @@ func (c *checker) checkConstsAndGlobals() {
 			}
 			ty := c.resolveConstTypeRef(cd.TypeRef)
 			if cv, ok := c.evalConstExpr(cd.Value, 0); ok {
+				if cd.TypeRef == nil && cv.ty.Kind != ir.TypeInvalid {
+					ty = cv.ty
+				}
 				def := &ir.ConstDef{
 					Name: cd.Name,
 					Pub:  cd.Pub,
@@ -1330,9 +1333,20 @@ func (c *checker) checkConstsAndGlobals() {
 	}
 
 	for i, cd := range consts {
-		ty := c.resolveType(cd.TypeRef)
+		var ty ir.Type
+		if cd.TypeRef != nil {
+			ty = c.resolveType(cd.TypeRef)
+		} else if def, ok := c.cf.Consts[cd.Name]; ok && def.Type.Kind != ir.TypeInvalid {
+			ty = def.Type
+		}
 		valTy := c.checkExpr(cd.Value, nil, ty)
-		c.checkAssignable(cd.Pos, ty, valTy, "const "+cd.Name)
+		if cd.TypeRef == nil {
+			if ty.Kind == ir.TypeInvalid {
+				ty = valTy
+			}
+		} else {
+			c.checkAssignable(cd.Pos, ty, valTy, "const "+cd.Name)
+		}
 		def, ok := c.cf.Consts[cd.Name]
 		if !ok || !evaluated[i] {
 			def = &ir.ConstDef{
@@ -3278,8 +3292,8 @@ func (c *checker) checkAssignable(pos ir.Pos, want, got ir.Type, context string)
 }
 
 // checkCapabilities computes fixed-point inferred Plan 9 `uses` rows for private
-// functions and enforces strict capability subsumption on `pub func`, `main`,
-// and any function declaring an explicit `uses` clause.
+// functions and enforces strict capability subsumption on exported (uppercase) funcs,
+// `main`, and any function declaring an explicit `uses` clause.
 func (c *checker) checkCapabilities() {
 	isBoundary := make(map[string]bool, len(c.cf.FnSigs))
 	for _, fn := range c.cf.File.Funcs {
@@ -3328,7 +3342,7 @@ func (c *checker) checkCapabilities() {
 		}
 	}
 
-	// 3. Enforce explicit capability boundary on every `pub func`, `main`, or explicit `uses` func.
+	// 3. Enforce explicit capability boundary on every exported func, `main`, or explicit `uses` func.
 	for _, fn := range c.cf.File.Funcs {
 		if len(fn.TypeParams) > 0 {
 			continue

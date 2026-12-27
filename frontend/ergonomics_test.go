@@ -89,7 +89,7 @@ func try_opt(flag: bool) -> ?i64 {
     return none;
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     // 1. Zero-init var shorthand + @soa global columns.
     var local_buf: [4]u32;
     if local_buf[0] != 0 || g_counts[3] != 0 { return 1; }
@@ -275,7 +275,7 @@ func TestWave20ErgonomicsNegatives(t *testing.T) {
 		{
 			name: "guard_non_diverging",
 			src: `pkg g
-pub func f(x: i32) -> i32 {
+func f(x: i32) -> i32 {
     guard x > 0 else {
         let _y: i32 = 1;
     }
@@ -287,7 +287,7 @@ pub func f(x: i32) -> i32 {
 		{
 			name: "u8_literal_overflow",
 			src: `pkg o
-pub func f() -> u8 {
+func f() -> u8 {
     let x: u8 = 300;
     return x;
 }
@@ -300,7 +300,7 @@ pub func f() -> u8 {
 @soa
 struct Pt { x: u32, y: u32 }
 var pts: [4]Pt;
-pub func f() -> i32 {
+func f() -> i32 {
     let _p = &pts[0];
     return 0;
 }
@@ -311,7 +311,7 @@ pub func f() -> i32 {
 			name: "ambiguous_dot_variant",
 			src: `pkg d
 enum Color: u32 { Red = 1, Blue }
-pub func f() -> i32 {
+func f() -> i32 {
     let _x = .Red;
     return 0;
 }
@@ -321,7 +321,7 @@ pub func f() -> i32 {
 		{
 			name: "par_for_outer_scalar_race",
 			src: `pkg p
-pub func f() -> i32 {
+func f() -> i32 {
     var total: i64 = 0;
     par for i in 0..4 {
         total += i as i64;
@@ -334,7 +334,7 @@ pub func f() -> i32 {
 		{
 			name: "i8_literal_underflow",
 			src: `pkg o
-pub func f() -> i8 {
+func f() -> i8 {
     let x: i8 = -129;
     return x;
 }
@@ -344,7 +344,7 @@ pub func f() -> i8 {
 		{
 			name: "u8_literal_negative",
 			src: `pkg o
-pub func f() -> u8 {
+func f() -> u8 {
     let x: u8 = -1;
     return x;
 }
@@ -355,7 +355,7 @@ pub func f() -> u8 {
 			name: "par_for_outer_field_race",
 			src: `pkg p
 struct S { count: i64 }
-pub func f() -> i32 {
+func f() -> i32 {
     var s: S = S.{ count: 0 };
     par for _i in 0..4 {
         s.count += 1;
@@ -416,7 +416,7 @@ func classify(s: Status) -> i64 {
     return 0
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     let z: i64
     var arr: [4]u32
     if z != 0 || arr[3] != 0 {
@@ -495,10 +495,10 @@ pub func main() -> i32 {
 		src      string
 		wantKind ir.TypeKind
 	}{
-		{"#!/usr/bin/env -S kuda run\npkg m\npub func main() {\n    let x: i64\n    println(\"{x}\")\n}\n", ir.TypeVoid},
-		{"pkg m\npub func main() ! {\n    let x: i64\n    println(\"{x}\")\n}\n", ir.TypeResult},
-		{"pkg m\nstruct Holder<T> { v: T }\ntype I64Holder = Holder<i64>\ntype Nested = Holder<Holder<i64>>\npub func main() {\n    let h: I64Holder\n    let n: Nested\n    if h.v != 0 || n.v.v != 0 {\n        return\n    }\n}\n", ir.TypeVoid},
-		{"pkg m\n@soa struct Node {\n    kind: u32\n    val: i64\n}\nfunc one() -> i32 { return 1 }\nfunc wrap(n: Node) -> i64 { return n.val }\nfunc read_wrap() -> i64 {\n    return wrap(\n        Node.{ kind: 1, val: 2 }\n    )\n}\npub func main() {\n    var r: i64\n    let _x = one()\n    let _y = read_wrap()\n    let _z = r\n}\n", ir.TypeVoid},
+		{"#!/usr/bin/env -S kuda run\npkg m\nfunc main() {\n    let x: i64\n    println(\"{x}\")\n}\n", ir.TypeVoid},
+		{"pkg m\nfunc main() ! {\n    let x: i64\n    println(\"{x}\")\n}\n", ir.TypeResult},
+		{"pkg m\nstruct Holder<T> { v: T }\ntype I64Holder = Holder<i64>\ntype Nested = Holder<Holder<i64>>\nfunc main() {\n    let h: I64Holder\n    let n: Nested\n    if h.v != 0 || n.v.v != 0 {\n        return\n    }\n}\n", ir.TypeVoid},
+		{"pkg m\n@soa struct Node {\n    kind: u32\n    val: i64\n}\nfunc one() -> i32 { return 1 }\nfunc wrap(n: Node) -> i64 { return n.val }\nfunc read_wrap() -> i64 {\n    return wrap(\n        Node.{ kind: 1, val: 2 }\n    )\n}\nfunc main() {\n    var r: i64\n    let _x = one()\n    let _y = read_wrap()\n    let _z = r\n}\n", ir.TypeVoid},
 	} {
 		mf, mpd, merr := frontend.Parse("m.kd", []byte(sigCase.src))
 		if merr != nil || len(mpd) > 0 {
@@ -531,7 +531,7 @@ pub func main() -> i32 {
 		}
 	}
 	// Verify dotted match pattern marks imported package scope as used (no false KD2050).
-	const dotMatchImp = "pkg m\nimport foo.bar\npub func f(x: i32) -> i32 {\n    match x {\n        bar.Status.Ok => 1,\n        _ => 0,\n    }\n}\n"
+	const dotMatchImp = "pkg m\nimport foo.bar\nfunc f(x: i32) -> i32 {\n    match x {\n        bar.Status.Ok => 1,\n        _ => 0,\n    }\n}\n"
 	if dmf, dpd, derr := frontend.Parse("dm.kd", []byte(dotMatchImp)); derr != nil || len(dpd) > 0 {
 		t.Fatalf("Parse dotMatchImp failed: %v\n%s", derr, frontend.RenderDiagnostics([]byte(dotMatchImp), dpd))
 	} else if _, dcd := frontend.Check(dmf); len(dcd) > 0 {
@@ -548,11 +548,11 @@ pub func main() -> i32 {
 		src  string
 		code string
 	}{
-		{"unused_bare_import", "pkg u\nimport std.math\npub func main() -> i32 {\n    return 0\n}\n", "KD2050"},
-		{"unused_alias_import", "pkg u\nimport std.math as m\npub func main() -> i32 {\n    return 0\n}\n", "KD2050"},
-		{"unused_item_import", "pkg u\nimport std.crypto.{sha256}\npub func main() -> i32 {\n    return 0\n}\n", "KD2050"},
-		{"null_init_global_array", "pkg u\nvar buf: [4]u32 = null\npub func main() -> i32 {\n    return 0\n}\n", "KD2004"},
-		{"null_init_local_array", "pkg u\npub func main() -> i32 {\n    var buf: [4]u32 = null\n    return 0\n}\n", "KD2004"},
+		{"unused_bare_import", "pkg u\nimport std.math\nfunc main() -> i32 {\n    return 0\n}\n", "KD2050"},
+		{"unused_alias_import", "pkg u\nimport std.math as m\nfunc main() -> i32 {\n    return 0\n}\n", "KD2050"},
+		{"unused_item_import", "pkg u\nimport std.crypto.{sha256}\nfunc main() -> i32 {\n    return 0\n}\n", "KD2050"},
+		{"null_init_global_array", "pkg u\nvar buf: [4]u32 = null\nfunc main() -> i32 {\n    return 0\n}\n", "KD2004"},
+		{"null_init_local_array", "pkg u\nfunc main() -> i32 {\n    var buf: [4]u32 = null\n    return 0\n}\n", "KD2004"},
 		{"private_main_cap_bypass", "pkg u\nfunc main() ! uses /io/stdout:wo {\n    arena a(1KiB) {\n        let _d = fs.read_file(a, \"/etc/hostname\")?\n    }\n}\n", "KD4201"},
 	}
 	for _, tc := range negCases {

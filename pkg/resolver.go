@@ -7,8 +7,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/odvcencio/gotreesitter/taproot/diag"
 	"github.com/odvcencio/kuda/frontend"
@@ -768,14 +766,6 @@ func resolveImportDeclPkg(imp *frontend.ImportDecl, curManifest, rootManifest *M
 	return p
 }
 
-func isExportedSym(name string, hasPub bool) bool {
-	if hasPub {
-		return true
-	}
-	r, _ := utf8.DecodeRuneInString(name)
-	return unicode.IsUpper(r)
-}
-
 // mergeProjectASTs merges all resolved packages in topological dependency-first order
 // into one unified *frontend.File. Non-entry packages have their top-level symbols
 // isolated with unique `<pkg_mangle>__<sym>` prefixes so distinct packages can share
@@ -810,8 +800,7 @@ func mergeProjectASTs(proj *Project) (*frontend.File, error) {
 			if !isEntry {
 				mangled = prefix + "__" + name
 			}
-			// Drop `|| pub` once the repo-wide `pub` keyword removal lands atomically.
-			syms[name] = pkgSymInfo{mangled: mangled, isPub: isExportedSym(name, pub), isEnum: isEnum}
+			syms[name] = pkgSymInfo{mangled: mangled, isPub: frontend.IsExportedName(name), isEnum: isEnum}
 			if isEnum {
 				allEnums[mangled] = true
 			}

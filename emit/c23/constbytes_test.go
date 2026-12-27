@@ -36,7 +36,7 @@ func clobber_stack() -> u64 {
     return sum
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     let d = dot()
     let r = raw_nul_hex()
     let _ = clobber_stack()

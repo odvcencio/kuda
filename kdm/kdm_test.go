@@ -73,7 +73,7 @@ const fullAppKDM = `package demo
 
 import "ui/tokens.kdm"
 
-pub component Layout(title: str) {
+component Layout(title: str) {
   <style>
     .shell { max-width: 960px; margin: 0 auto; padding: 1.5rem; }
     .nav { display: flex; gap: 1rem; }
@@ -96,7 +96,7 @@ pub component Layout(title: str) {
   </main>
 }
 
-pub component HomePage(title: str, user: str, admin: bool, items: any, status: any, initial: i64) {
+component HomePage(title: str, user: str, admin: bool, items: any, status: any, initial: i64) {
   <Layout title={title}>
     <span slot="actions" class="badge">Live</span>
     <CanvasBoard scene="hero" width="640" height="360" />
@@ -128,7 +128,7 @@ pub component HomePage(title: str, user: str, admin: bool, items: any, status: a
   </Layout>
 }
 
-@island pub component Counter(initial: i64) uses /dom/counter:rw {
+@island component Counter(initial: i64) uses /dom/counter:rw {
   signal count: i64 = initial
   derived doubled: i64 = count * 2
 
@@ -160,7 +160,7 @@ pub component HomePage(title: str, user: str, admin: bool, items: any, status: a
 
 const pureStaticKDM = `package marketing
 
-pub component StaticLanding(heading: str) {
+component StaticLanding(heading: str) {
   <style>
     .hero { padding: 4rem 2rem; background: #0b1020; color: #f8fafc; }
     .cta { display: inline-block; padding: 0.75rem 1.25rem; }
@@ -335,7 +335,7 @@ func TestStaticPageEmitsZeroClientJSAndWasmBytes(t *testing.T) {
 
 func TestDynamicURLFailsClosedAtSSR(t *testing.T) {
 	src := `package u
-pub component LinkCard(url: str) {
+component LinkCard(url: str) {
   <a href={url}>Go</a>
 }
 `
@@ -540,7 +540,7 @@ func TestSecurityAndA11yDiagnostics(t *testing.T) {
 			name:     "KD6001_onclick",
 			wantCode: "KD6001",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <button onclick="alert(1)">Boom</button>
 }`,
 		},
@@ -548,7 +548,7 @@ pub component Bad() {
 			name:     "KD6001_onerror",
 			wantCode: "KD6001",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <img src="/x.png" alt="x" onerror="alert(1)" />
 }`,
 		},
@@ -556,7 +556,7 @@ pub component Bad() {
 			name:     "KD6002_script",
 			wantCode: "KD6002",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <div><script>alert(1)</script></div>
 }`,
 		},
@@ -564,7 +564,7 @@ pub component Bad() {
 			name:     "KD6002_object",
 			wantCode: "KD6002",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <object data="/x.swf"></object>
 }`,
 		},
@@ -572,7 +572,7 @@ pub component Bad() {
 			name:     "KD6002_iframe_srcdoc",
 			wantCode: "KD6002",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <iframe srcdoc="<script>alert(1)</script>"></iframe>
 }`,
 		},
@@ -580,7 +580,7 @@ pub component Bad() {
 			name:     "KD6003_javascript_href",
 			wantCode: "KD6003",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <a href="javascript:alert(1)">Click</a>
 }`,
 		},
@@ -588,7 +588,7 @@ pub component Bad() {
 			name:     "KD6003_obfuscated_tab_scheme",
 			wantCode: "KD6003",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <a href="java	script:alert(1)">Click</a>
 }`,
 		},
@@ -596,7 +596,7 @@ pub component Bad() {
 			name:     "KD6003_html_entity_scheme",
 			wantCode: "KD6003",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <a href="&#x6a;avascript:alert(1)">Click</a>
 }`,
 		},
@@ -604,7 +604,7 @@ pub component Bad() {
 			name:     "KD6003_data_html",
 			wantCode: "KD6003",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <a href="data:text/html,<script>alert(1)</script>">Click</a>
 }`,
 		},
@@ -612,7 +612,7 @@ pub component Bad() {
 			name:     "KD6004_img_missing_alt",
 			wantCode: "KD6004",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <img src="/logo.png" />
 }`,
 		},
@@ -620,7 +620,7 @@ pub component Bad() {
 			name:     "KD6004_button_missing_label",
 			wantCode: "KD6004",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <button type="button"></button>
 }`,
 		},
@@ -640,7 +640,7 @@ pub component Bad() {
 			name:     "KD6005_css_js_url",
 			wantCode: "KD6005",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <style>
     .x { background: url(javascript:alert(1)); }
   </style>
@@ -651,7 +651,7 @@ pub component Bad() {
 			name:     "KD6005_css_hex_escape_js",
 			wantCode: "KD6005",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <style>
     .x { background: url(\6a avascript:alert(1)); }
   </style>
@@ -662,7 +662,7 @@ pub component Bad() {
 			name:     "KD6005_css_import",
 			wantCode: "KD6005",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <style>
     @import "https://evil.example/a.css";
   </style>
@@ -673,7 +673,7 @@ pub component Bad() {
 			name:     "KD6005_css_expression",
 			wantCode: "KD6005",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <style>
     .x { width: expression(alert(1)); }
   </style>
@@ -684,7 +684,7 @@ pub component Bad() {
 			name:     "KD6005_css_unbalanced_brace",
 			wantCode: "KD6005",
 			src: `package s
-pub component Bad() {
+component Bad() {
   <style>
     .x { color: red;
   </style>
@@ -756,6 +756,31 @@ pub component Bad() {
 @island component Bad() uses /dom/bad:rw {
   func go() { nav::go("/next") }
   <button @click={go}>Next</button>
+}`,
+		},
+		{
+			name:     "KD6000_reject_legacy_pub_component",
+			wantCode: "KD6000",
+			src: `package s
+pub component Bad() {
+  <p>nope</p>
+}`,
+		},
+		{
+			name:     "KD6000_reject_legacy_pub_action",
+			wantCode: "KD6000",
+			src: `package s
+pub @action func Save() uses /fs/notes:rw {
+  return
+}`,
+		},
+		{
+			name:     "KD6000_reject_legacy_pub_func",
+			wantCode: "KD6000",
+			src: `package s
+@island component Bad() uses /dom/bad:rw {
+  pub func Inc() { return }
+  <button @click={Inc}>Inc</button>
 }`,
 		},
 	}

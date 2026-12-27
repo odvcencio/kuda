@@ -30,17 +30,17 @@ Instead of hand-maintaining TypeScript DOM bridges and `WebGPU` wrappers, GoSX b
 ```kuda
 pkg gosx::caps;
 
-pub cap NavTree at "/nav" {
+cap NavTree at "/nav" {
     file "ctl"      : ctl str;      // prefetch, navigate, view-transition control
     file "events"   : ro []u8;      // binary click / popstate / form-submit stream
 }
 
-pub cap DomTree at "/dom" {
+cap DomTree at "/dom" {
     file "patches"  : wo []u8;      // 24-byte GSXM (0x4d585347, v1, ABI 5) + PatchOp batch
     file "events"   : ro []u8;      // delegated listener event ring
 }
 
-pub cap GpuTree at "/gpu" {
+cap GpuTree at "/gpu" {
     file "buf"      : wo []u8;      // zero-copy WebAssembly.Memory -> GPUQueue.writeBuffer
     file "submit"   : wo []u8;      // binary compute/render pass command stream
     file "ctl"      : ctl str;      // pipeline / bind-group lifecycle
@@ -53,14 +53,14 @@ GoSX's `MailboxHeader` (`client/runtime/wasm/mailbox.go`) is declared **once** i
 ```kuda
 @wire(size=24, align=4)
 @derive(Eq, Wire)
-pub struct GsxmHeader {
-    pub magic:        u32le = 0x4d58_5347, // "GSXM"
-    pub version:      u16le = 1,           // MailboxVersion = 1
-    pub opcode:       u16le,               // 1=Handshake, 2=Ping, 3=Patches
-    pub request_id:   u32le,
-    pub payload_size: u32le,
-    pub status:       i32le = 0,
-    pub flags:        u32le = 1,           // MailboxFlagResponse
+struct GsxmHeader {
+    magic:        u32le = 0x4d58_5347, // "GSXM"
+    version:      u16le = 1,           // MailboxVersion = 1
+    opcode:       u16le,               // 1=Handshake, 2=Ping, 3=Patches
+    request_id:   u32le,
+    payload_size: u32le,
+    status:       i32le = 0,
+    flags:        u32le = 1,           // MailboxFlagResponse
 }
 ```
 

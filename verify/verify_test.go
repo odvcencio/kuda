@@ -561,11 +561,11 @@ func TestFrontendCompileToVerifyModuleEndToEnd(t *testing.T) {
 pkg journal.verify_demo;
 
 @wire(size=24, align=4)
-pub struct WalRec {
-    pub magic: u32le = 0x314c4157,
-    pub crc:   u32le,
-    pub seq:   u64le,
-    pub val:   u64le,
+struct WalRec {
+    magic: u32le = 0x314c4157,
+    crc:   u32le,
+    seq:   u64le,
+    val:   u64le,
 }
 
 verify "hermetic_wal_and_clock_source" {

@@ -158,7 +158,7 @@ func fmt_loopback_addr(port: u16, mut out: []mut u8) -> str {
     return out[0..i].as_str()
 }
 
-pub func main() -> i32 uses /net/tcp:rw {
+func main() -> i32 uses /net/tcp:rw {
     let lfd = net.listen("127.0.0.1:0")?
     let port = net.local_port(lfd)?
     var abuf: [32]u8

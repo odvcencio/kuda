@@ -47,7 +47,7 @@ In `std/gfx3d/`, `scene3d/`, and `std/sci/gpu_ml.go`, all per-frame work packs i
 ```kdm
 package demo;
 
-@island pub component Counter(initial: i64) uses /dom/counter:rw {
+@island component Counter(initial: i64) uses /dom/counter:rw {
   signal count: i64 = initial;
   derived doubled: i64 = count * 2;
 
@@ -126,7 +126,7 @@ Avoid >16 entries in a single `cap` declaration or nested paths deeper than thre
 | `KD7004` | Minimal 7-verb `cap` schemas (`<= 16` entries, `<= 3` path segments) |
 | `KD7010` | Unused local variable (ignoring `_`-prefixed names) |
 | `KD7011` | Dead constant branch (`if true`, `if false`, `while false`) |
-| `KD7012` | `fs::write_file` in `pub fn` without `@budget(disk_write=...)` or `disk::set_write_budget` |
+| `KD7012` | `fs::write_file` in `fn` without `@budget(disk_write=...)` or `disk::set_write_budget` |
 | `KD7013` | `.kdm` `@island` with `signal`s lacking `@invariant` or `@eventually` specs |
 | `KD7014` | Unused `import` declaration |
 

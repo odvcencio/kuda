@@ -20,14 +20,14 @@ import (
 const testGradKudaSource = `pkg grad_demo
 
 @grad
-pub func rosenbrock(x: f64, y: f64) -> f64 {
+func Rosenbrock(x: f64, y: f64) -> f64 {
     let t1: f64 = y - x * x;
     let t2: f64 = 1.0 - x;
     return 100.0 * t1 * t1 + t2 * t2;
 }
 
 @grad
-pub func logreg_loss(w: []f64, x: []f64, bias: f64, target: f64) -> f64 {
+func LogregLoss(w: []f64, x: []f64, bias: f64, target: f64) -> f64 {
     var z: f64 = bias;
     for i in 0..w.len {
         z = z + w[i] * x[i];
@@ -38,7 +38,7 @@ pub func logreg_loss(w: []f64, x: []f64, bias: f64, target: f64) -> f64 {
 }
 
 @grad
-pub func mlp2_scalar(x: f64, w1: f64, b1: f64, w2: f64, b2: f64, target: f64) -> f64 {
+func Mlp2Scalar(x: f64, w1: f64, b1: f64, w2: f64, b2: f64, target: f64) -> f64 {
     let h: f64 = math.tanh(w1 * x + b1);
     let pred: f64 = w2 * h + b2;
     let diff: f64 = pred - target;
@@ -46,7 +46,7 @@ pub func mlp2_scalar(x: f64, w1: f64, b1: f64, w2: f64, b2: f64, target: f64) ->
 }
 
 @grad
-pub func piecewise_loss(x: f64, y: f64) -> f64 {
+func PiecewiseLoss(x: f64, y: f64) -> f64 {
     let r: f64 = math.relu(x - 0.2);
     let a: f64 = math.abs(y + 0.3);
     if x > y {
@@ -57,7 +57,7 @@ pub func piecewise_loss(x: f64, y: f64) -> f64 {
 }
 
 @grad
-pub func unroll_tanh4(w: []f64, x: []f64, target: f64) -> f64 {
+func UnrollTanh4(w: []f64, x: []f64, target: f64) -> f64 {
     var h: f64 = 0.0;
     for i in 0..4 {
         h = math.tanh(h + w[i] * x[i]);
@@ -66,7 +66,7 @@ pub func unroll_tanh4(w: []f64, x: []f64, target: f64) -> f64 {
     return d * d;
 }
 
-pub func impure_clock_fn(x: f64) -> f64 uses /clock:ro {
+func impure_clock_fn(x: f64) -> f64 uses /clock:ro {
     let _ = clock.mono();
     return x * x;
 }
@@ -154,7 +154,7 @@ func TestGradMIRCompileTimeAutodiffC23AndWasm32(t *testing.T) {
 	}
 
 	// 2. Verify all 5 <fn>_grad functions are present out of the box and ExpandGradAttrs is idempotent.
-	want := []string{"rosenbrock_grad", "logreg_loss_grad", "mlp2_scalar_grad", "piecewise_loss_grad", "unroll_tanh4_grad"}
+	want := []string{"Rosenbrock_grad", "LogregLoss_grad", "Mlp2Scalar_grad", "PiecewiseLoss_grad", "UnrollTanh4_grad"}
 	for _, w := range want {
 		gfn := mod.FuncByName(w)
 		if gfn == nil || !gfn.IsPure() {
@@ -192,33 +192,33 @@ func TestGradMIRCompileTimeAutodiffC23AndWasm32(t *testing.T) {
 int main(void) {
     /* 1. Rosenbrock at (-1.2, 1.0) */
     double rdx[1] = {0}, rdy[1] = {0};
-    double rloss = rosenbrock_grad(-1.2, 1.0, (kd_slice_mut_f64){rdx, 1}, (kd_slice_mut_f64){rdy, 1});
+    double rloss = Rosenbrock_grad(-1.2, 1.0, (kd_slice_mut_f64){rdx, 1}, (kd_slice_mut_f64){rdy, 1});
 
     /* 2. Dynamic-length Logistic Regression (N=5) */
     double lw[5] = {0.3, -0.5, 0.2, 0.7, -0.4};
     double lx[5] = {1.1, -0.8, 0.6, 0.4, -0.9};
     double ldw[5] = {0}, ldx[5] = {0}, ldb[1] = {0}, ldt[1] = {0};
-    double lloss = logreg_loss_grad(
+    double lloss = LogregLoss_grad(
         (kd_slice_f64){lw, 5}, (kd_slice_f64){lx, 5}, 0.15, 1.0,
         (kd_slice_mut_f64){ldw, 5}, (kd_slice_mut_f64){ldx, 5},
         (kd_slice_mut_f64){ldb, 1}, (kd_slice_mut_f64){ldt, 1});
 
     /* 3. 2-layer scalar MLP with tanh */
     double mdx[1]={0}, mw1[1]={0}, mb1[1]={0}, mw2[1]={0}, mb2[1]={0}, mdt[1]={0};
-    double mloss = mlp2_scalar_grad(0.7, -0.4, 0.25, 0.9, -0.1, 0.5,
+    double mloss = Mlp2Scalar_grad(0.7, -0.4, 0.25, 0.9, -0.1, 0.5,
         (kd_slice_mut_f64){mdx,1}, (kd_slice_mut_f64){mw1,1}, (kd_slice_mut_f64){mb1,1},
         (kd_slice_mut_f64){mw2,1}, (kd_slice_mut_f64){mb2,1}, (kd_slice_mut_f64){mdt,1});
 
     /* 4. Piecewise if/else + relu + abs + sqrt + cos + exp (both branches!) */
     double pdx1[1]={0}, pdy1[1]={0}, pdx2[1]={0}, pdy2[1]={0};
-    double ploss1 = piecewise_loss_grad(0.8, -0.5, (kd_slice_mut_f64){pdx1,1}, (kd_slice_mut_f64){pdy1,1});
-    double ploss2 = piecewise_loss_grad(-0.4, 0.6, (kd_slice_mut_f64){pdx2,1}, (kd_slice_mut_f64){pdy2,1});
+    double ploss1 = PiecewiseLoss_grad(0.8, -0.5, (kd_slice_mut_f64){pdx1,1}, (kd_slice_mut_f64){pdy1,1});
+    double ploss2 = PiecewiseLoss_grad(-0.4, 0.6, (kd_slice_mut_f64){pdx2,1}, (kd_slice_mut_f64){pdy2,1});
 
     /* 5. Constant-unrolled 4-step nonlinear tanh recurrence */
     double uw[4] = {0.4, -0.6, 0.5, -0.3};
     double ux[4] = {0.8, 0.5, -0.7, 0.9};
     double udw[4] = {0}, udx[4] = {0}, udt[1] = {0};
-    double uloss = unroll_tanh4_grad(
+    double uloss = UnrollTanh4_grad(
         (kd_slice_f64){uw, 4}, (kd_slice_f64){ux, 4}, 0.25,
         (kd_slice_mut_f64){udw, 4}, (kd_slice_mut_f64){udx, 4}, (kd_slice_mut_f64){udt, 1});
 
@@ -328,27 +328,27 @@ const { instance } = await WebAssembly.instantiate(bytes, {});
 
   // 1. Rosenbrock
   const rdx = allocF64([0]), rdy = allocF64([0]);
-  const rloss = ex.rosenbrock_grad(-1.2, 1.0, rdx.slice, rdy.slice);
+  const rloss = ex.Rosenbrock_grad(-1.2, 1.0, rdx.slice, rdy.slice);
 
   // 2. LogReg
   const lw = allocF64([0.3, -0.5, 0.2, 0.7, -0.4]);
   const lx = allocF64([1.1, -0.8, 0.6, 0.4, -0.9]);
   const ldw = allocF64([0,0,0,0,0]), ldx = allocF64([0,0,0,0,0]), ldb = allocF64([0]), ldt = allocF64([0]);
-  const lloss = ex.logreg_loss_grad(lw.slice, lx.slice, 0.15, 1.0, ldw.slice, ldx.slice, ldb.slice, ldt.slice);
+  const lloss = ex.LogregLoss_grad(lw.slice, lx.slice, 0.15, 1.0, ldw.slice, ldx.slice, ldb.slice, ldt.slice);
 
   // 3. MLP2 scalar
   const mdx = allocF64([0]), mw1 = allocF64([0]), mb1 = allocF64([0]), mw2 = allocF64([0]), mb2 = allocF64([0]), mdt = allocF64([0]);
-  const mloss = ex.mlp2_scalar_grad(0.7, -0.4, 0.25, 0.9, -0.1, 0.5, mdx.slice, mw1.slice, mb1.slice, mw2.slice, mb2.slice, mdt.slice);
+  const mloss = ex.Mlp2Scalar_grad(0.7, -0.4, 0.25, 0.9, -0.1, 0.5, mdx.slice, mw1.slice, mb1.slice, mw2.slice, mb2.slice, mdt.slice);
 
   // 4. Piecewise
   const pdx1 = allocF64([0]), pdy1 = allocF64([0]), pdx2 = allocF64([0]), pdy2 = allocF64([0]);
-  const ploss1 = ex.piecewise_loss_grad(0.8, -0.5, pdx1.slice, pdy1.slice);
-  const ploss2 = ex.piecewise_loss_grad(-0.4, 0.6, pdx2.slice, pdy2.slice);
+  const ploss1 = ex.PiecewiseLoss_grad(0.8, -0.5, pdx1.slice, pdy1.slice);
+  const ploss2 = ex.PiecewiseLoss_grad(-0.4, 0.6, pdx2.slice, pdy2.slice);
 
   // 5. Unroll tanh4
   const uw = allocF64([0.4, -0.6, 0.5, -0.3]), ux = allocF64([0.8, 0.5, -0.7, 0.9]);
   const udw = allocF64([0,0,0,0]), udx = allocF64([0,0,0,0]), udt = allocF64([0]);
-  const uloss = ex.unroll_tanh4_grad(uw.slice, ux.slice, 0.25, udw.slice, udx.slice, udt.slice);
+  const uloss = ex.UnrollTanh4_grad(uw.slice, ux.slice, 0.25, udw.slice, udx.slice, udt.slice);
 
   console.log(JSON.stringify({
     rosen: [rloss, readF64(rdx)[0], readF64(rdy)[0]],
@@ -547,8 +547,8 @@ func TestGradMIRStandaloneExpandAndDifferentiate(t *testing.T) {
 	if err != nil || len(diags) > 0 {
 		t.Fatalf("frontend.Compile(plain) failed: err=%v diags=%v", err, diags)
 	}
-	want := []string{"rosenbrock_grad", "logreg_loss_grad", "mlp2_scalar_grad", "piecewise_loss_grad", "unroll_tanh4_grad"}
-	primals := []string{"rosenbrock", "logreg_loss", "mlp2_scalar", "piecewise_loss", "unroll_tanh4"}
+	want := []string{"Rosenbrock_grad", "LogregLoss_grad", "Mlp2Scalar_grad", "PiecewiseLoss_grad", "UnrollTanh4_grad"}
+	primals := []string{"Rosenbrock", "LogregLoss", "Mlp2Scalar", "PiecewiseLoss", "UnrollTanh4"}
 	for _, w := range want {
 		if mod.FuncByName(w) != nil {
 			t.Fatalf("expected plain compile to not synthesize %q", w)
@@ -556,11 +556,11 @@ func TestGradMIRStandaloneExpandAndDifferentiate(t *testing.T) {
 	}
 
 	// 1. Exercise DifferentiateFunc directly on a single unexpanded primal.
-	rGrad, err := DifferentiateFunc(mod, "rosenbrock")
+	rGrad, err := DifferentiateFunc(mod, "Rosenbrock")
 	if err != nil {
-		t.Fatalf("DifferentiateFunc(rosenbrock) failed: %v", err)
+		t.Fatalf("DifferentiateFunc(Rosenbrock) failed: %v", err)
 	}
-	if rGrad == nil || rGrad.Name != "rosenbrock_grad" || !rGrad.IsPure() {
+	if rGrad == nil || rGrad.Name != "Rosenbrock_grad" || !rGrad.IsPure() {
 		t.Fatalf("unexpected DifferentiateFunc result: %+v", rGrad)
 	}
 

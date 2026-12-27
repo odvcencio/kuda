@@ -56,7 +56,10 @@ func (s *Server) inlayHints(uri string, rng *Range) ([]InlayHint, error) {
 	hints := make([]InlayHint, 0, 16)
 	gts.Walk(doc.tree.RootNode(), func(n *gts.Node, _ int) gts.WalkAction {
 		switch w.Type(n) {
-		case "let_stmt", "var_stmt":
+		case "var_spec":
+			if p := n.Parent(); p == nil || (w.Type(p) != "let_stmt" && w.Type(p) != "var_stmt") {
+				return gts.WalkContinue
+			}
 			if w.Field(n, "type") != nil {
 				return gts.WalkContinue
 			}

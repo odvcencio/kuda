@@ -154,26 +154,26 @@ func TestDiagCatalogGoodExamplesParseCleanly(t *testing.T) {
 func TestPhase15ASTParseAndFormatRoundTrip(t *testing.T) {
 	const src = `pkg systems.syntax
 
-pub trait Eq {
+trait Eq {
     func eq(self: &Self, other: &Self) -> bool;
 }
 
-pub trait Display: Eq {
+trait Display: Eq {
     func show(self: &Self) -> str {
         return "ok";
     }
 }
 
-pub linear struct Conn {
+linear struct Conn {
     fd: Fid,
 }
 
-pub linear enum Handle {
+linear enum Handle {
     Open(Fid),
     Closed,
 }
 
-pub struct Mat<T, const R: usize, const C: usize> {
+struct Mat<T, const R: usize, const C: usize> {
     data: [R]T,
 }
 
@@ -193,28 +193,28 @@ impl Conn {
 
 @wire(size = 2, align = 1)
 @bitorder(lsb)
-pub struct HeaderFlags {
+struct HeaderFlags {
     @bits(4)
-    pub ver: u8,
+    ver: u8,
     @bits(4)
-    pub kind: u8,
+    kind: u8,
     @bits(8)
-    pub tag: u8,
+    tag: u8,
 }
 
 @unit(m/s)
-pub const MAX_VEL: f64 = 42.0;
+const MAX_VEL: f64 = 42.0;
 
 @shareable
 @no_panic
 @prove_elided
 @atomic_step
 @budget(steps = 1000, stack = 4KiB, alloc = 0B)
-pub func sort<T: Ord + Eq>(xs: []mut T) -> i64 ! (IoErr | ParseErr) {
+func sort<T: Ord + Eq>(xs: []mut T) -> i64 ! (IoErr | ParseErr) {
     return 0;
 }
 
-pub func wrap(m: Mat<f32, 2, 3>) -> Mat<f32, 2, 3> ! WireErr {
+func wrap(m: Mat<f32, 2, 3>) -> Mat<f32, 2, 3> ! WireErr {
     return m;
 }
 `

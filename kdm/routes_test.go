@@ -25,7 +25,7 @@ func TestMultiRouteSiteActionsCSRFHydrationAndVerifyAll(t *testing.T) {
 
 	mustWrite("layout.kdm", `package site
 
-pub component Layout() {
+component Layout() {
   <style>
     .shell { max-width: 960px; margin: 0 auto; }
   </style>
@@ -43,14 +43,14 @@ pub component Layout() {
 
 	mustWrite("index.kdm", `package site
 
-pub @action func create_order(sku: str, qty: i64) uses /fs/orders:rw {
+@action func CreateOrder(sku: str, qty: i64) uses /fs/orders:rw {
   fs.write_file("/fs/orders/latest", sku)
 }
 
-pub component Home() {
+component Home() {
   <section>
     <h1>Welcome</h1>
-    <Form action={create_order} method="post">
+    <Form action={CreateOrder} method="post">
       <label for="sku">SKU</label>
       <input id="sku" name="sku" type="text" />
       <button type="submit">Order</button>
@@ -61,7 +61,7 @@ pub component Home() {
 
 	mustWrite("about.kdm", `package site
 
-pub component About() {
+component About() {
   <article>
     <h1>About Kuda</h1>
   </article>
@@ -72,7 +72,7 @@ pub component About() {
 
 	mustWrite("products/[id].kdm", `package site
 
-pub component Product(id: str) {
+component Product(id: str) {
   <article class="product">
     <h1>Product {id}</h1>
   </article>
@@ -81,7 +81,7 @@ pub component Product(id: str) {
 
 	mustWrite("404.kdm", `package site
 
-pub component NotFound() {
+component NotFound() {
   <section>
     <h1>Not Found</h1>
   </section>
@@ -95,8 +95,8 @@ pub component NotFound() {
 	if len(tree.Routes) != 4 {
 		t.Fatalf("expected 4 routes (index, about, checkout, products/[id]), got %d", len(tree.Routes))
 	}
-	if _, ok := tree.Actions["create_order"]; !ok {
-		t.Fatalf("expected discovered @action create_order, got %+v", tree.Actions)
+	if _, ok := tree.Actions["CreateOrder"]; !ok {
+		t.Fatalf("expected discovered @action CreateOrder, got %+v", tree.Actions)
 	}
 	if len(tree.Assets["/assets/Checkout.wasm"]) != 1299 {
 		t.Fatalf("expected Checkout.wasm 1299 B, got %d B", len(tree.Assets["/assets/Checkout.wasm"]))
@@ -128,7 +128,7 @@ pub component NotFound() {
 	homeHTML := homeBuf.String()
 	for _, want := range []string{
 		`data-kd-persist="nav"`,
-		`<form method="post" action="/_kuda/action/create_order" data-kd-action="create_order"><input type="hidden" name="_kd_csrf" value="tok-abc-123">`,
+		`<form method="post" action="/_kuda/action/CreateOrder" data-kd-action="CreateOrder"><input type="hidden" name="_kd_csrf" value="tok-abc-123">`,
 		`<h1>Welcome</h1>`,
 		`data-kd-prefetch="hover" data-kd-view-transition`,
 	} {
@@ -202,11 +202,11 @@ pub component NotFound() {
 
 	// FormatKDM round-trips @action and <Form> idempotently.
 	actionSrc := `package site
-pub @action func create_order(sku: str) uses /fs/orders:rw {
+@action func CreateOrder(sku: str) uses /fs/orders:rw {
   fs.write_file("/fs/orders/latest", sku)
 }
-pub component Home() {
-  <Form action={create_order} method="post">
+component Home() {
+  <Form action={CreateOrder} method="post">
     <button type="submit">Order</button>
   </Form>
 }
@@ -219,7 +219,7 @@ pub component Home() {
 	if err != nil {
 		t.Fatalf("FormatKDM action pass 2: %v", err)
 	}
-	if !bytes.Equal(f1, f2) || !strings.Contains(string(f1), "pub @action func create_order(sku: str) uses /fs/orders:rw") {
+	if !bytes.Equal(f1, f2) || !strings.Contains(string(f1), "@action func CreateOrder(sku: str) uses /fs/orders:rw") {
 		t.Fatalf("FormatKDM action mismatch:\n%s\nvs\n%s", f1, f2)
 	}
 	if strings.Contains(string(f1), ";") {
@@ -232,10 +232,10 @@ pub component Home() {
 
 func TestActionMissingCapabilityRejected_KD6006(t *testing.T) {
 	src := `package site
-pub @action func bad_order(sku: str) {
+@action func BadOrder(sku: str) {
   fs.write_file("/fs/orders/latest", sku)
 }
-pub component Home() {
+component Home() {
   <Form action={bad_order} method="post">
     <button type="submit">Order</button>
   </Form>

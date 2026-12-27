@@ -35,7 +35,7 @@ const (
 	DefaultSeed   = 0x474F5358
 )
 
-// SceneFrameStats matches `@wire(size = 48, align = 16) pub struct SceneFrameStats` in scene3d.kd.
+// SceneFrameStats matches `@wire(size = 48, align = 16) struct SceneFrameStats` in scene3d.kd.
 type SceneFrameStats struct {
 	VisibleCount     uint32
 	PipelineSwitches uint32
@@ -45,7 +45,7 @@ type SceneFrameStats struct {
 	WorldMax         [4]float32
 }
 
-// BVHNode matches `@wire(size = 32, align = 16) pub struct BVHNode` in scene3d.kd & GoSX gpu-bvh-wgpu.ts.
+// BVHNode matches `@wire(size = 32, align = 16) struct BVHNode` in scene3d.kd & GoSX gpu-bvh-wgpu.ts.
 type BVHNode struct {
 	MinX  float32
 	MinY  float32
@@ -57,7 +57,7 @@ type BVHNode struct {
 	Meta1 float32
 }
 
-// DrawCmd matches `@wire(size = 16, align = 16) pub struct DrawCmd` in scene3d.kd.
+// DrawCmd matches `@wire(size = 16, align = 16) struct DrawCmd` in scene3d.kd.
 type DrawCmd struct {
 	InstanceID           uint32
 	UniformByteOffset    uint32
@@ -65,7 +65,7 @@ type DrawCmd struct {
 	BlendPass            uint32
 }
 
-// UniformSlab matches `@wire(size = 128, align = 16) pub struct UniformSlab` in scene3d.kd.
+// UniformSlab matches `@wire(size = 128, align = 16) struct UniformSlab` in scene3d.kd.
 type UniformSlab struct {
 	ModelMatrix    [16]float32
 	NormalMatrix   [12]float32

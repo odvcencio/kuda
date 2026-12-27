@@ -61,7 +61,7 @@ func TestFiberLangParChanAltParityWithPthread(t *testing.T) {
 	const src = `
 pkg fiber_parity
 
-pub func main() -> i32 {
+func main() -> i32 {
     let ch: chan<i64> = chan<i64>(16);
     let ch2: chan<i64> = chan<i64>(16);
     var def_hit: i64 = 0;
@@ -138,13 +138,13 @@ func TestFiberLangAltTimeoutAndNestedPar(t *testing.T) {
 	const src = `
 pkg fiber_timeout
 
-pub func worker_send(ch: chan<i64>, base: i64, count: i64) -> void {
+func WorkerSend(ch: chan<i64>, base: i64, count: i64) -> void {
     for i in 0..count {
         ch <- (base + (i as i64));
     }
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     let idle: chan<i64> = chan<i64>(16);
     let ch1: chan<i64> = chan<i64>(128);
     let ch2: chan<i64> = chan<i64>(16);
@@ -178,10 +178,10 @@ pub func main() -> i32 {
             let got: i64 = <-ch2;
             assert(got == 10);
         }
-        { worker_send(ch1, 1, 50); }
-        { worker_send(ch1, 51, 50); }
-        { worker_send(ch1, 101, 50); }
-        { worker_send(ch1, 151, 50); }
+        { WorkerSend(ch1, 1, 50); }
+        { WorkerSend(ch1, 51, 50); }
+        { WorkerSend(ch1, 101, 50); }
+        { WorkerSend(ch1, 151, 50); }
         {
             var got_n: i64 = 0;
             while got_n < 200 {
@@ -367,7 +367,7 @@ func TestFiberLangFailClosedDeadlockAndSpawnExhaustion(t *testing.T) {
 	// 1. Main-level blocking alt on open empty channel traps EDEADLK (35) instead of spinning forever.
 	const mainAltDeadlock = `
 pkg main_alt_deadlock
-pub func main() -> i32 {
+func main() -> i32 {
     let ch: chan<i64> = chan<i64>(4);
     alt {
         v := <-ch => { println(v); },
@@ -382,7 +382,7 @@ pub func main() -> i32 {
 	// 2. Top-level par deadlock traps EDEADLK (35) instead of returning partial state.
 	const parDeadlock = `
 pkg par_deadlock
-pub func main() -> i32 {
+func main() -> i32 {
     let c1: chan<i64> = chan<i64>(4);
     let c2: chan<i64> = chan<i64>(4);
     par {
@@ -401,7 +401,7 @@ pub func main() -> i32 {
 	exhaustOpts.MaxFibers = 1
 	const parExhaust = `
 pkg par_exhaust
-pub func main() -> i32 {
+func main() -> i32 {
     let c1: chan<i64> = chan<i64>(4);
     par {
         { let _a: i64 = <-c1; }

@@ -89,18 +89,18 @@ func eq_digest(d: &Sha256Digest, want: [32]u8) -> bool {
 }
 
 @target(c23, wasm32)
-pub func verify_crypto() -> u64 {
+func VerifyCrypto() -> u64 {
     // 1. NIST FIPS 180-4 SHA-256 vectors ("" / "abc" / 56-byte multi-block padding).
     var d0: Sha256Digest = Sha256Digest.{}
     let w0: [32]u8 = %s
-    sha256_oneshot(b"", &mut d0)
+    Sha256Oneshot(b"", &mut d0)
     if !eq_digest(&d0, w0) {
         return 10u64
     }
 
     var d1: Sha256Digest = Sha256Digest.{}
     let w1: [32]u8 = %s
-    sha256_oneshot(b"abc", &mut d1)
+    Sha256Oneshot(b"abc", &mut d1)
     if !eq_digest(&d1, w1) {
         return 11u64
     }
@@ -109,23 +109,23 @@ pub func verify_crypto() -> u64 {
     var st: Sha256State = Sha256State.{}
     var d2: Sha256Digest = Sha256Digest.{}
     let w2: [32]u8 = %s
-    sha256_init(&mut st)
-    sha256_update(&mut st, b"abcdbcdecdefdefgefghfghighijhijk")
-    sha256_update(&mut st, b"ijkljklmklmnlmnomnopnopq")
-    sha256_final(&mut st, &mut d2)
+    Sha256Init(&mut st)
+    Sha256Update(&mut st, b"abcdbcdecdefdefgefghfghighijhijk")
+    Sha256Update(&mut st, b"ijkljklmklmnlmnomnopnopq")
+    Sha256Final(&mut st, &mut d2)
     if !eq_digest(&d2, w2) {
         return 12u64
     }
 
     // 2. Castagnoli CRC-32C iSCSI vector ("123456789" == 0xe3069283).
-    let crc_full: u32 = crc32c_bytes(b"123456789")
-    let crc_split: u32 = crc32c_update(crc32c_bytes(b"1234"), b"56789")
+    let crc_full: u32 = Crc32cBytes(b"123456789")
+    let crc_split: u32 = Crc32cUpdate(Crc32cBytes(b"1234"), b"56789")
     if crc_full != 0xe3069283u32 || crc_split != 0xe3069283u32 {
         return 20u64
     }
 
     // 3. FNV-64a parity check.
-    let fh: u64 = fnv64a_bytes(b"kuda-crypto")
+    let fh: u64 = Fnv64aBytes(b"kuda-crypto")
     if fh != 0x%016xu64 {
         return 30u64
     }
@@ -134,30 +134,30 @@ pub func verify_crypto() -> u64 {
     let msg15: [15]u8 = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8]
     let k0: u64 = 0x0706050403020100u64
     let k1: u64 = 0x0f0e0d0c0b0a0908u64
-    let sip: u64 = siphash24_u64(k0, k1, msg15)
+    let sip: u64 = Siphash24U64(k0, k1, msg15)
     if sip != 0x%016xu64 {
         return 40u64
     }
 
     // 5. Hybrid Logical Clock monotonicity, 20-bit carry, and remote merge invariants.
-    let t0: u64 = hlc_pack(1000u64, 0u32)
-    let t1: u64 = hlc_tick(t0, 999u64) // clock skew backwards stays monotonic
-    let t2: u64 = hlc_tick(t1, 1000u64)
-    let t3: u64 = hlc_tick(t2, 1005u64) // wall advances -> resets logical to 0
+    let t0: u64 = HlcPack(1000u64, 0u32)
+    let t1: u64 = HlcTick(t0, 999u64) // clock skew backwards stays monotonic
+    let t2: u64 = HlcTick(t1, 1000u64)
+    let t3: u64 = HlcTick(t2, 1005u64) // wall advances -> resets logical to 0
     if !(t1 > t0 && t2 > t1 && t3 > t2) {
         return 50u64
     }
-    if hlc_phys_ms(t1) != 1000u64 || hlc_logical(t1) != 1u32 || hlc_logical(t3) != 0u32 {
+    if HlcPhysMs(t1) != 1000u64 || HlcLogical(t1) != 1u32 || HlcLogical(t3) != 0u32 {
         return 51u64
     }
-    let remote: u64 = hlc_pack(1005u64, 7u32)
-    let merged: u64 = hlc_merge(t3, remote, 1002u64)
-    if !(merged > t3 && merged > remote) || hlc_phys_ms(merged) != 1005u64 || hlc_logical(merged) != 8u32 {
+    let remote: u64 = HlcPack(1005u64, 7u32)
+    let merged: u64 = HlcMerge(t3, remote, 1002u64)
+    if !(merged > t3 && merged > remote) || HlcPhysMs(merged) != 1005u64 || HlcLogical(merged) != 8u32 {
         return 52u64
     }
-    let max_log: u64 = hlc_pack(2000u64, 0xfffffu32)
-    let carried: u64 = hlc_tick(max_log, 2000u64)
-    if !(carried > max_log) || hlc_phys_ms(carried) != 2001u64 || hlc_logical(carried) != 0u32 {
+    let max_log: u64 = HlcPack(2000u64, 0xfffffu32)
+    let carried: u64 = HlcTick(max_log, 2000u64)
+    if !(carried > max_log) || HlcPhysMs(carried) != 2001u64 || HlcLogical(carried) != 0u32 {
         return 53u64
     }
 
@@ -167,8 +167,8 @@ pub func verify_crypto() -> u64 {
     return acc
 }
 
-pub func main() -> i32 {
-    let r: u64 = verify_crypto()
+func main() -> i32 {
+    let r: u64 = VerifyCrypto()
     if r == 0u64 || r <= 60u64 {
         return r as i32
     }
@@ -214,7 +214,7 @@ pub func main() -> i32 {
 	if err != nil {
 		t.Fatalf("combined WASM32 compile failed: %v\n%s", err, frontend.RenderDiagnostics([]byte(combined), wDiags))
 	}
-	wMod = wMod.DCE(ir.TargetWasm32, "verify_crypto")
+	wMod = wMod.DCE(ir.TargetWasm32, "VerifyCrypto")
 	wasmBytes, err := wasm32.Emit(wMod)
 	if err != nil {
 		t.Fatalf("wasm32.Emit failed: %v", err)
@@ -244,8 +244,8 @@ const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 const imports = WebAssembly.Module.imports(mod);
 if (imports.length !== 0) throw new Error("expected 0 host imports, got " + imports.length + ": " + JSON.stringify(imports));
 const exp = new WebAssembly.Instance(mod).exports;
-const got = BigInt.asUintN(64, exp.verify_crypto());
-if (got <= 60n) throw new Error("verify_crypto failed with code " + got.toString());
+const got = BigInt.asUintN(64, exp.VerifyCrypto());
+if (got <= 60n) throw new Error("VerifyCrypto failed with code " + got.toString());
 console.log("CRYPTO_WASM_OK=" + got.toString());
 `
 	tmp := t.TempDir()

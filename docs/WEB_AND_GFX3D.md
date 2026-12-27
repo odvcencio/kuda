@@ -46,29 +46,29 @@ pkg demo::web3d;
 
 @wire(size=24, align=4)
 @derive(Eq, Wire)
-pub struct GsxmHeader {
-    pub magic:        u32le = 0x4d58_5347,
-    pub version:      u16le = 1,
-    pub opcode:       u16le,
-    pub request_id:   u32le,
-    pub payload_size: u32le,
-    pub status:       i32le,
-    pub flags:        u32le,
+struct GsxmHeader {
+    magic:        u32le = 0x4d58_5347,
+    version:      u16le = 1,
+    opcode:       u16le,
+    request_id:   u32le,
+    payload_size: u32le,
+    status:       i32le,
+    flags:        u32le,
 }
 
 @wire(size=128, align=16)
 @derive(Eq, Wire)
-pub struct UniformSlab {
-    pub model_view_proj: mat4f,
-    pub base_color:      vec4f,
-    pub pbr_params:      vec4f,
-    pub camera_pos:      vec4f,
-    pub time_flags:      vec4f,
+struct UniformSlab {
+    model_view_proj: mat4f,
+    base_color:      vec4f,
+    pbr_params:      vec4f,
+    camera_pos:      vec4f,
+    time_flags:      vec4f,
 }
 
 @target(wasm32, js)
 @assert_fact(allocates == none)
-pub fn step_frame(counter: u32, yaw: f32, dt: Duration) -> u32 uses /dom:wo, /gpu:wo {
+fn step_frame(counter: u32, yaw: f32, dt: Duration) -> u32 uses /dom:wo, /gpu:wo {
     let _hdr = GsxmHeader.{ opcode: 3, request_id: counter, payload_size: 0 };
     if @sizeof(UniformSlab) != 128 {
         return 0;
