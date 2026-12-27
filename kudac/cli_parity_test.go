@@ -662,8 +662,8 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(corpus)-start != map[string]int{"stdlib": 16, "examples": 16}[root] {
-			t.Fatalf("incomplete %s corpus", root)
+		if got, want := len(corpus)-start, map[string]int{"stdlib": 16, "examples": 17}[root]; got != want {
+			t.Fatalf("%s corpus has %d files, want %d", root, got, want)
 		}
 		t.Logf("%s %d files", root, len(corpus)-start)
 	}
@@ -797,6 +797,9 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 				reason = "unknown struct"
 			case "examples/gopkg_kernel.kd":
 				reason = "unsupported SimdOp"
+			case "examples/scene3d_wasm/main.kd":
+				// This probe builds one file without its package imports.
+				reason = "undeclared identifier 'scene3d__SceneBeginWire'"
 			case "examples/fsm_tx.kd", "examples/kdgrep/main.kd":
 				reason = "undeclared identifier"
 			}
