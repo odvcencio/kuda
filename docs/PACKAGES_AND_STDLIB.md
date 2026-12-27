@@ -246,6 +246,33 @@ toward the old target. A clear wrist at zero weight, negative weight or
 radius, nonfinite inputs, or an obstacle enclosing every reachable point
 returns two identities and `false`.
 
+To clear the whole elbow-to-wrist segment, use the **solved** world
+positions after the reach. Include the forearm thickness in the capsule
+radius. This example allows a positive turn of up to 0.7 radians around
+the shoulder-to-wrist axis.
+
+```go
+turn, angle, clear := gfx3d.SwivelOutsideCapsule(shoulder, elbow, wrist, wall, 0, .7)
+if clear && angle != 0 {
+    armWorld = turn.Mul(armWorld).Normalize()
+    forearmWorld = turn.Mul(forearmWorld).Normalize()
+}
+```
+
+These are world rotations. In a local joint hierarchy, apply the swivel
+once at the shoulder. The elbow inherits it. The wrist position and both
+bone lengths stay fixed. The upper arm has no collision constraint.
+
+Use ordered, inclusive bounds in [−π, π]. The search starts nearest zero
+and prefers the positive angle on ties. To keep a moving elbow on one side,
+restrict the interval using its previous swivel. Each step skips an arc
+where a point on the link stays inside the capsule, then checks the whole
+link again. Contact within one ten-billionth of the radius counts as clear.
+Invalid inputs, coincident joints, or failure to verify clearance in 48
+steps per direction return the identity, zero and `false`. A failure can
+mean the search reached its limit near tangency. A wrist inside the capsule
+must move before a swivel can help.
+
 Use `gfx3d.Quat64FromToLimited(from, to, maxAngle, weight)` to bound a
 joint's turn from its animated direction. Both directions must use the same
 coordinate space. The cap is in radians and applies before the weight.
