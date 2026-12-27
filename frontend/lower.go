@@ -250,6 +250,7 @@ func (fc *fnLowerCtx) allocLocal(rawName string, ty ir.Type, mut bool) int {
 func (l *lowerer) lowerFunc(sig *FnSig, body *Block) *ir.Func {
 	fn := &ir.Func{
 		StepKey:     sig.stepKey,
+		Spec:        sig.spec,
 		Name:        sig.Name,
 		ExportName:  sig.ExportName,
 		Pub:         sig.Pub,
@@ -2046,6 +2047,9 @@ func computeFuncSigDigest(fn *ir.Func) string {
 	for _, af := range fn.AssertFacts {
 		fmt.Fprintf(&b, "af:%s%s%s,", af.Field, af.Op, af.Value)
 	}
+	if fn.Spec != nil {
+		fmt.Fprintf(&b, "|spec=%s", fn.Spec.DigestKey())
+	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
@@ -2064,14 +2068,14 @@ func computeModuleDigests(mod *ir.Module) {
 	var sb, bb strings.Builder
 	fmt.Fprintf(&sb, "kuda.mod.sig.v1|%s|", mod.Package)
 	for _, s := range mod.Structs {
-		fmt.Fprintf(&sb, "S:%s:%s:%d:%d(", s.Name, s.Repr, s.Size, s.Align)
+		fmt.Fprintf(&sb, "S:%s:%s:%d:%d:%s(", s.Name, s.Repr, s.Size, s.Align, s.Spec.DigestKey())
 		for _, f := range s.Fields {
 			fmt.Fprintf(&sb, "%s:%s@%d,", f.Name, f.Type, f.Offset)
 		}
 		sb.WriteString(");")
 	}
 	for _, e := range mod.Enums {
-		fmt.Fprintf(&sb, "E:%s:%s:%d(", e.Name, e.Repr, e.Size)
+		fmt.Fprintf(&sb, "E:%s:%s:%d:%s(", e.Name, e.Repr, e.Size, e.Spec.DigestKey())
 		for _, v := range e.Variants {
 			fmt.Fprintf(&sb, "%s=%d,", v.Name, v.Discriminant)
 		}

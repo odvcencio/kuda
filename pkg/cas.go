@@ -573,7 +573,7 @@ func casFuncSigDigest(fn *ir.Func) string {
 		fmt.Fprintf(&b, "af:%s%s%s,", af.Field, af.Op, af.Value)
 	}
 	attrs := sortedCopy(fn.Attrs)
-	fmt.Fprintf(&b, "|attrs=%s|", strings.Join(attrs, ","))
+	fmt.Fprintf(&b, "|attrs=%s|spec=%s|", strings.Join(attrs, ","), fn.Spec.DigestKey())
 	return HashBytes([]byte(b.String()))
 }
 
@@ -590,7 +590,7 @@ func casFuncBodyDigest(fn *ir.Func) string {
 
 func casStructDigest(sd *ir.StructDef) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "struct:%s|repr=%s|size=%d|align=%d|", sd.Name, sd.Repr, sd.Size, sd.Align)
+	fmt.Fprintf(&b, "struct:%s|repr=%s|size=%d|align=%d|spec=%s|", sd.Name, sd.Repr, sd.Size, sd.Align, sd.Spec.DigestKey())
 	for _, f := range sd.Fields {
 		fmt.Fprintf(&b, "%s:%s@%d(%d)bits(%d:%d:%s),", f.Name, f.Type, f.Offset, f.Size, f.BitOffset, f.BitWidth, f.BitOrder)
 	}
@@ -599,7 +599,7 @@ func casStructDigest(sd *ir.StructDef) string {
 
 func casEnumDigest(ed *ir.EnumDef) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "enum:%s|repr=%s|size=%d|align=%d|payload=%t|", ed.Name, ed.Repr, ed.Size, ed.Align, ed.HasPayload)
+	fmt.Fprintf(&b, "enum:%s|repr=%s|size=%d|align=%d|payload=%t|spec=%s|", ed.Name, ed.Repr, ed.Size, ed.Align, ed.HasPayload, ed.Spec.DigestKey())
 	for _, v := range ed.Variants {
 		fmt.Fprintf(&b, "%s=%d(", v.Name, v.Discriminant)
 		for _, pt := range v.PayloadTypes {

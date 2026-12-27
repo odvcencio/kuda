@@ -8,11 +8,13 @@ import (
 	"github.com/odvcencio/kuda/ir"
 )
 
-// genericInstInfo tracks the template base name and concrete type arguments
+// genericInstInfo tracks the template base name and concrete type/const arguments
 // from which a monomorphized struct or enum was instantiated.
 type genericInstInfo struct {
-	base string
-	args []ir.Type
+	base    string
+	args    []ir.Type
+	argVals []resolvedGenericArg
+	spec    *ir.Specialization
 }
 
 // mangleType produces a deterministic, C-identifier-safe name segment for t.
@@ -166,15 +168,19 @@ func typeToTypeRef(t ir.Type, pos ir.Pos) *TypeRef {
 }
 
 func (c *checker) instantiateGenericStruct(name string, args []ir.Type, pos ir.Pos) ir.Type {
-	sd, ok := c.genericStructs[name]
-	if !ok {
+	return c.instantiateGenericStructArgs(name, resolvedFromTypes(args, pos), pos)
+}
+
+func (c *checker) instantiateGenericStructArgs(name string, args []resolvedGenericArg, pos ir.Pos) ir.Type {
+	sd := c.lookupGenericStruct(name, len(args))
+	if sd == nil {
 		return ir.StructType(name)
 	}
 	if len(args) != len(sd.TypeParams) {
 		c.errf(pos, "KD2501", "", "generic struct %s expects %d type argument(s), got %d", name, len(sd.TypeParams), len(args))
 		return ir.TyInvalid
 	}
-	mangled := mangleGenericName(name, args)
+	mangled := mangleGenericArgs(name, args)
 	if _, exists := c.cf.Structs[mangled]; exists {
 		return ir.StructType(mangled)
 	}
@@ -184,11 +190,26 @@ func (c *checker) instantiateGenericStruct(name string, args []ir.Type, pos ir.P
 	defer delete(c.instantiating, mangled)
 
 	subst := make(map[string]ir.Type, len(sd.TypeParams))
+	constSubst := make(map[string]int64)
 	for i, tp := range sd.TypeParams {
-		subst[tp] = args[i]
+		if args[i].isConst {
+			constSubst[tp] = args[i].constVal
+		} else {
+			subst[tp] = args[i].ty
+		}
 	}
 
-	repr, wireSize, wireAlign := c.parseStructRepr(sd)
+	keptAttrs := sd.Attrs
+	if len(constSubst) > 0 {
+		var rdiags []diag.Diagnostic
+		keptAttrs, rdiags = evalConstAttrRequires(sd.Attrs, constSubst, pos)
+		c.diags = append(c.diags, rdiags...)
+	}
+	sdClone := *sd
+	sdClone.Attrs = keptAttrs
+	spec := buildSpecialization(name, args, sd.TypeParamSpecs)
+
+	repr, wireSize, wireAlign := c.parseStructRepr(&sdClone)
 	def := &ir.StructDef{
 		Name:      mangled,
 		Pub:       sd.Pub,
@@ -196,14 +217,24 @@ func (c *checker) instantiateGenericStruct(name string, args []ir.Type, pos ir.P
 		Repr:      repr,
 		WireSize:  wireSize,
 		WireAlign: wireAlign,
-		Derives:   extractDerives(sd.Attrs),
+		Derives:   extractDerives(keptAttrs),
+		Spec:      spec,
 	}
 	c.cf.Structs[mangled] = def
 	c.cf.StructOrder = append(c.cf.StructOrder, def)
-	c.structMeta[mangled] = genericInstInfo{base: name, args: append([]ir.Type(nil), args...)}
+	c.structMeta[mangled] = genericInstInfo{
+		base:    name,
+		args:    typeArgsFromResolved(args),
+		argVals: append([]resolvedGenericArg(nil), args...),
+		spec:    spec,
+	}
 
 	prevEnv := c.typeParamEnv
+	prevConstEnv := c.constParamEnv
 	c.typeParamEnv = subst
+	if len(constSubst) > 0 {
+		c.constParamEnv = constSubst
+	}
 	seen := make(map[string]bool, len(sd.Fields))
 	for _, fd := range sd.Fields {
 		if seen[fd.Name] {
@@ -228,15 +259,24 @@ func (c *checker) instantiateGenericStruct(name string, args []ir.Type, pos ir.P
 		def.Fields = append(def.Fields, fl)
 	}
 	c.typeParamEnv = prevEnv
+	c.constParamEnv = prevConstEnv
 
 	if err := def.ComputeLayout(c.cf.PtrSize, c.cf.Structs, c.cf.Enums); err != nil {
-		c.errf(pos, "KD2201", "", "%v", err)
+		code := "KD2201"
+		if len(constSubst) > 0 && isLayoutOverflowErr(err) {
+			code = "KD2907"
+		}
+		c.errf(pos, code, "", "%v", err)
 	}
 	c.registerStructDeriveSigs(def)
 	return ir.StructType(mangled)
 }
 
 func (c *checker) instantiateGenericEnum(name string, args []ir.Type, pos ir.Pos) ir.Type {
+	return c.instantiateGenericEnumArgs(name, resolvedFromTypes(args, pos), pos)
+}
+
+func (c *checker) instantiateGenericEnumArgs(name string, args []resolvedGenericArg, pos ir.Pos) ir.Type {
 	ed, ok := c.genericEnums[name]
 	if !ok {
 		return ir.EnumType(name, ir.TypeU8)
@@ -245,7 +285,7 @@ func (c *checker) instantiateGenericEnum(name string, args []ir.Type, pos ir.Pos
 		c.errf(pos, "KD2501", "", "generic enum %s expects %d type argument(s), got %d", name, len(ed.TypeParams), len(args))
 		return ir.TyInvalid
 	}
-	mangled := mangleGenericName(name, args)
+	mangled := mangleGenericArgs(name, args)
 	if existing, exists := c.cf.Enums[mangled]; exists {
 		return ir.EnumType(mangled, existing.Repr)
 	}
@@ -254,13 +294,31 @@ func (c *checker) instantiateGenericEnum(name string, args []ir.Type, pos ir.Pos
 	}
 	defer delete(c.instantiating, mangled)
 
+	subst := make(map[string]ir.Type, len(ed.TypeParams))
+	constSubst := make(map[string]int64)
+	for i, tp := range ed.TypeParams {
+		if args[i].isConst {
+			constSubst[tp] = args[i].constVal
+		} else {
+			subst[tp] = args[i].ty
+		}
+	}
+
+	keptAttrs := ed.Attrs
+	if len(constSubst) > 0 {
+		var rdiags []diag.Diagnostic
+		keptAttrs, rdiags = evalConstAttrRequires(ed.Attrs, constSubst, pos)
+		c.diags = append(c.diags, rdiags...)
+	}
+	spec := buildSpecialization(name, args, ed.TypeParamSpecs)
+
 	repr := ir.TypeU8
 	if ed.Repr != "" {
 		if t, ok := ir.LookupPrimitive(ed.Repr); ok && t.IsInteger() {
 			repr = t.Kind
 		}
 	}
-	for _, a := range ed.Attrs {
+	for _, a := range keptAttrs {
 		if a.Name == "repr" && len(a.Args) > 0 {
 			if t, ok := ir.LookupPrimitive(a.Args[0].Value); ok && t.IsInteger() {
 				repr = t.Kind
@@ -273,19 +331,24 @@ func (c *checker) instantiateGenericEnum(name string, args []ir.Type, pos ir.Pos
 		Pub:     ed.Pub,
 		Pos:     ed.Pos,
 		Repr:    repr,
-		Derives: extractDerives(ed.Attrs),
+		Derives: extractDerives(keptAttrs),
+		Spec:    spec,
 	}
 	c.cf.Enums[mangled] = def
 	c.cf.EnumOrder = append(c.cf.EnumOrder, def)
-	c.enumMeta[mangled] = genericInstInfo{base: name, args: append([]ir.Type(nil), args...)}
-
-	subst := make(map[string]ir.Type, len(ed.TypeParams))
-	for i, tp := range ed.TypeParams {
-		subst[tp] = args[i]
+	c.enumMeta[mangled] = genericInstInfo{
+		base:    name,
+		args:    typeArgsFromResolved(args),
+		argVals: append([]resolvedGenericArg(nil), args...),
+		spec:    spec,
 	}
 
 	prevEnv := c.typeParamEnv
+	prevConstEnv := c.constParamEnv
 	c.typeParamEnv = subst
+	if len(constSubst) > 0 {
+		c.constParamEnv = constSubst
+	}
 	var nextDisc int64
 	for _, vd := range ed.Variants {
 		disc := nextDisc
@@ -317,15 +380,24 @@ func (c *checker) instantiateGenericEnum(name string, args []ir.Type, pos ir.Pos
 		def.Variants = append(def.Variants, v)
 	}
 	c.typeParamEnv = prevEnv
+	c.constParamEnv = prevConstEnv
 
 	if err := def.ComputeLayout(c.cf.PtrSize, c.cf.Structs, c.cf.Enums); err != nil {
-		c.errf(pos, "KD2203", "", "%v", err)
+		code := "KD2203"
+		if len(constSubst) > 0 && isLayoutOverflowErr(err) {
+			code = "KD2907"
+		}
+		c.errf(pos, code, "", "%v", err)
 	}
 	c.registerEnumDeriveSigs(def)
 	return ir.EnumType(mangled, def.Repr)
 }
 
 func (c *checker) instantiateGenericAlias(name string, args []ir.Type, pos ir.Pos) ir.Type {
+	return c.instantiateGenericAliasArgs(name, resolvedFromTypes(args, pos), pos)
+}
+
+func (c *checker) instantiateGenericAliasArgs(name string, args []resolvedGenericArg, pos ir.Pos) ir.Type {
 	ad, ok := c.genericAliases[name]
 	if !ok {
 		return ir.StructType(name)
@@ -334,25 +406,51 @@ func (c *checker) instantiateGenericAlias(name string, args []ir.Type, pos ir.Po
 		c.errf(pos, "KD2501", "", "generic type alias %s expects %d type argument(s), got %d", name, len(ad.TypeParams), len(args))
 		return ir.TyInvalid
 	}
-	mangled := mangleGenericName(name, args)
+	mangled := mangleGenericArgs(name, args)
 	if !c.beginGenericType(mangled, pos) {
 		return ir.TyInvalid
 	}
 	defer delete(c.instantiating, mangled)
 	subst := make(map[string]ir.Type, len(ad.TypeParams))
+	constSubst := make(map[string]int64)
 	for i, tp := range ad.TypeParams {
-		subst[tp] = args[i]
+		if args[i].isConst {
+			constSubst[tp] = args[i].constVal
+		} else {
+			subst[tp] = args[i].ty
+		}
+	}
+	if len(constSubst) > 0 {
+		_, rdiags := evalConstAttrRequires(ad.Attrs, constSubst, pos)
+		c.diags = append(c.diags, rdiags...)
 	}
 	prevEnv := c.typeParamEnv
+	prevConstEnv := c.constParamEnv
 	c.typeParamEnv = subst
+	if len(constSubst) > 0 {
+		c.constParamEnv = constSubst
+	}
 	res := c.resolveType(ad.TypeRef)
 	c.typeParamEnv = prevEnv
+	c.constParamEnv = prevConstEnv
 	return res
 }
 
 // unifyTypeRef infers bindings for typeParams by structurally unifying template pat
 // against concrete type actual. Conflicts are reported as KD2502.
 func (c *checker) unifyTypeRef(pat *TypeRef, actual ir.Type, paramSet map[string]bool, bindings map[string]ir.Type, pos ir.Pos) {
+	c.unifyTypeRefWithConsts(pat, actual, paramSet, nil, bindings, nil, pos)
+}
+
+func (c *checker) unifyTypeRefWithConsts(
+	pat *TypeRef,
+	actual ir.Type,
+	paramSet map[string]bool,
+	constParamSet map[string]bool,
+	bindings map[string]ir.Type,
+	constBindings map[string]int64,
+	pos ir.Pos,
+) {
 	if pat == nil || actual.Kind == ir.TypeInvalid || actual.Kind == ir.TypeAny {
 		return
 	}
@@ -361,8 +459,6 @@ func (c *checker) unifyTypeRef(pat *TypeRef, actual ir.Type, paramSet map[string
 		if paramSet[pat.Name] {
 			if prev, exists := bindings[pat.Name]; exists {
 				if !prev.Equal(actual) {
-					// Keep integer/float precision refinement if one side is default literal type?
-					// Only treat mismatched distinct types as conflict.
 					if prev.IsInteger() && actual.IsInteger() {
 						return
 					}
@@ -378,49 +474,84 @@ func (c *checker) unifyTypeRef(pat *TypeRef, actual ir.Type, paramSet map[string
 		}
 	case "slice":
 		if actual.Kind == ir.TypeSlice && actual.Elem != nil {
-			c.unifyTypeRef(pat.Elem, *actual.Elem, paramSet, bindings, pos)
+			c.unifyTypeRefWithConsts(pat.Elem, *actual.Elem, paramSet, constParamSet, bindings, constBindings, pos)
 		} else if actual.Kind == ir.TypeArray && actual.Elem != nil {
-			c.unifyTypeRef(pat.Elem, *actual.Elem, paramSet, bindings, pos)
+			c.unifyTypeRefWithConsts(pat.Elem, *actual.Elem, paramSet, constParamSet, bindings, constBindings, pos)
 		}
 	case "array":
 		if actual.Kind == ir.TypeArray && actual.Elem != nil {
-			c.unifyTypeRef(pat.Elem, *actual.Elem, paramSet, bindings, pos)
+			if pat.ArrayLenConst != "" && constParamSet[pat.ArrayLenConst] && constBindings != nil {
+				av := int64(actual.ArrayLen)
+				if prev, exists := constBindings[pat.ArrayLenConst]; exists && prev != av {
+					c.errf(pos, "KD2901", "ensure array lengths match for const parameter "+pat.ArrayLenConst,
+						"conflicting inferred values for const parameter %s: %d vs %d", pat.ArrayLenConst, prev, av)
+				} else {
+					constBindings[pat.ArrayLenConst] = av
+				}
+			}
+			c.unifyTypeRefWithConsts(pat.Elem, *actual.Elem, paramSet, constParamSet, bindings, constBindings, pos)
 		}
 	case "ptr":
 		if actual.Kind == ir.TypePtr && actual.Elem != nil {
-			c.unifyTypeRef(pat.Elem, *actual.Elem, paramSet, bindings, pos)
+			c.unifyTypeRefWithConsts(pat.Elem, *actual.Elem, paramSet, constParamSet, bindings, constBindings, pos)
 		}
 	case "ref":
 		if actual.Kind == ir.TypeRef && actual.Elem != nil {
-			c.unifyTypeRef(pat.Elem, *actual.Elem, paramSet, bindings, pos)
+			c.unifyTypeRefWithConsts(pat.Elem, *actual.Elem, paramSet, constParamSet, bindings, constBindings, pos)
 		}
 	case "opt":
 		if actual.Kind == ir.TypeOptional && actual.Elem != nil {
-			c.unifyTypeRef(pat.Elem, *actual.Elem, paramSet, bindings, pos)
+			c.unifyTypeRefWithConsts(pat.Elem, *actual.Elem, paramSet, constParamSet, bindings, constBindings, pos)
 		}
 	case "err":
 		if actual.Kind == ir.TypeResult && actual.Elem != nil {
-			c.unifyTypeRef(pat.Elem, *actual.Elem, paramSet, bindings, pos)
+			c.unifyTypeRefWithConsts(pat.Elem, *actual.Elem, paramSet, constParamSet, bindings, constBindings, pos)
 		}
 	case "chan":
 		if actual.Kind == ir.TypeChan && actual.Elem != nil {
-			c.unifyTypeRef(pat.Elem, *actual.Elem, paramSet, bindings, pos)
+			c.unifyTypeRefWithConsts(pat.Elem, *actual.Elem, paramSet, constParamSet, bindings, constBindings, pos)
 		}
 	case "generic":
 		if pat.Name == "Idx" && len(pat.Args) == 1 && actual.Kind == ir.TypeIdx && actual.Elem != nil {
-			c.unifyTypeRef(pat.Args[0], *actual.Elem, paramSet, bindings, pos)
+			c.unifyTypeRefWithConsts(pat.Args[0], *actual.Elem, paramSet, constParamSet, bindings, constBindings, pos)
 			return
 		}
 		if actual.Kind == ir.TypeStruct {
 			if info, ok := c.structMeta[actual.Name]; ok && info.base == pat.Name && len(info.args) == len(pat.Args) {
 				for i := range pat.Args {
-					c.unifyTypeRef(pat.Args[i], info.args[i], paramSet, bindings, pos)
+					if i < len(info.argVals) && info.argVals[i].isConst {
+						pa := pat.Args[i]
+						if pa != nil && (pa.Kind == "named" || pa.Kind == "prim") && constParamSet[pa.Name] && constBindings != nil {
+							av := info.argVals[i].constVal
+							if prev, exists := constBindings[pa.Name]; exists && prev != av {
+								c.errf(pos, "KD2901", "align const generic dimensions for "+pa.Name,
+									"conflicting inferred values for const parameter %s: %d vs %d", pa.Name, prev, av)
+							} else {
+								constBindings[pa.Name] = av
+							}
+						}
+						continue
+					}
+					c.unifyTypeRefWithConsts(pat.Args[i], info.args[i], paramSet, constParamSet, bindings, constBindings, pos)
 				}
 			}
 		} else if actual.Kind == ir.TypeEnum {
 			if info, ok := c.enumMeta[actual.Name]; ok && info.base == pat.Name && len(info.args) == len(pat.Args) {
 				for i := range pat.Args {
-					c.unifyTypeRef(pat.Args[i], info.args[i], paramSet, bindings, pos)
+					if i < len(info.argVals) && info.argVals[i].isConst {
+						pa := pat.Args[i]
+						if pa != nil && (pa.Kind == "named" || pa.Kind == "prim") && constParamSet[pa.Name] && constBindings != nil {
+							av := info.argVals[i].constVal
+							if prev, exists := constBindings[pa.Name]; exists && prev != av {
+								c.errf(pos, "KD2901", "align const generic dimensions for "+pa.Name,
+									"conflicting inferred values for const parameter %s: %d vs %d", pa.Name, prev, av)
+							} else {
+								constBindings[pa.Name] = av
+							}
+						}
+						continue
+					}
+					c.unifyTypeRefWithConsts(pat.Args[i], info.args[i], paramSet, constParamSet, bindings, constBindings, pos)
 				}
 			}
 		}
@@ -431,6 +562,10 @@ func (c *checker) unifyTypeRef(pat *TypeRef, actual ir.Type, paramSet map[string
 // arguments, registers its concrete FnSig, and queues its body for full
 // semantic + 3-rule memory checking.
 func (c *checker) instantiateGenericFn(baseName string, args []ir.Type, pos ir.Pos) (*FnSig, string) {
+	return c.instantiateGenericFnArgs(baseName, resolvedFromTypes(args, pos), pos)
+}
+
+func (c *checker) instantiateGenericFnArgs(baseName string, args []resolvedGenericArg, pos ir.Pos) (*FnSig, string) {
 	tmpl, ok := c.genericFuncs[baseName]
 	if !ok {
 		return nil, ""
@@ -439,50 +574,84 @@ func (c *checker) instantiateGenericFn(baseName string, args []ir.Type, pos ir.P
 		c.errf(pos, "KD2501", "", "generic function %s expects %d type argument(s), got %d", baseName, len(tmpl.TypeParams), len(args))
 		return nil, ""
 	}
-	return c.instantiateTemplate(tmpl, mangleGenericName(baseName, args), args, pos)
+	return c.instantiateTemplateArgs(tmpl, mangleGenericArgs(baseName, args), args, pos)
+}
+
+func (c *checker) instantiateTemplate(tmpl *FnDecl, mangled string, args []ir.Type, pos ir.Pos) (*FnSig, string) {
+	return c.instantiateTemplateArgs(tmpl, mangled, resolvedFromTypes(args, pos), pos)
 }
 
 // Both free functions and inherent methods use the same substitution,
 // worklist and recursion limits. Receiver methods supply self as parameter 0.
-func (c *checker) instantiateTemplate(tmpl *FnDecl, mangled string, args []ir.Type, pos ir.Pos) (*FnSig, string) {
+func (c *checker) instantiateTemplateArgs(tmpl *FnDecl, mangled string, args []resolvedGenericArg, pos ir.Pos) (*FnSig, string) {
 	if sig, exists := c.cf.FnSigs[mangled]; exists {
 		return sig, mangled
+	}
+	isConstFn := hasAnyConstArg(args) || hasConstParams(tmpl.TypeParamSpecs)
+	if isConstFn && !checkConstSpecLimit(c.constSpecCount, mangled, pos, &c.diags) {
+		return nil, ""
 	}
 	work := c.specializations()
 	if !work.reserve(mangled, pos, &c.diags) {
 		return nil, ""
 	}
+	if isConstFn {
+		c.constSpecCount++
+	}
 
 	subst := make(map[string]*TypeRef, len(tmpl.TypeParams))
 	irSubst := make(map[string]ir.Type, len(tmpl.TypeParams))
+	constSubst := make(map[string]int64)
 	for i, tp := range tmpl.TypeParams {
-		subst[tp] = typeToTypeRef(args[i], pos)
-		irSubst[tp] = args[i]
+		if args[i].isConst {
+			constSubst[tp] = args[i].constVal
+			raw := fmt.Sprintf("%d", args[i].constVal)
+			subst[tp] = &TypeRef{Pos: pos, Kind: "const_int", Name: raw, ConstVal: uint64(args[i].constVal), ArrayLen: uint32(args[i].constVal)}
+		} else {
+			subst[tp] = typeToTypeRef(args[i].ty, pos)
+			irSubst[tp] = args[i].ty
+		}
+	}
+
+	keptAttrs := append([]Attr(nil), tmpl.Attrs...)
+	if len(constSubst) > 0 {
+		var rdiags []diag.Diagnostic
+		keptAttrs, rdiags = evalConstAttrRequires(keptAttrs, constSubst, pos)
+		c.diags = append(c.diags, rdiags...)
+	}
+
+	var shadowed map[string]bool
+	for _, p := range tmpl.Params {
+		shadowed = markShadow(shadowed, p.Name)
 	}
 
 	cloned := &FnDecl{
 		Pos:     tmpl.Pos,
 		EndPos:  tmpl.EndPos,
-		Attrs:   append([]Attr(nil), tmpl.Attrs...),
+		Attrs:   keptAttrs,
 		Pub:     tmpl.Pub, // retain the source capability boundary. The concrete signature stays private.
 		Name:    mangled,
 		Params:  make([]ParamDecl, len(tmpl.Params)),
-		RetType: cloneTypeRefSubst(tmpl.RetType, subst),
+		RetType: cloneTypeRefSubstConst(tmpl.RetType, subst, constSubst),
 		Uses:    append([]UsesDecl(nil), tmpl.Uses...),
-		Body:    cloneBlockSubst(tmpl.Body, subst),
+		Body:    cloneBlockSubstConst(tmpl.Body, subst, constSubst, shadowed),
 	}
 	for i, p := range tmpl.Params {
 		cloned.Params[i] = ParamDecl{
 			Pos:     p.Pos,
 			Mutable: p.Mutable,
 			Name:    p.Name,
-			TypeRef: cloneTypeRefSubst(p.TypeRef, subst),
+			TypeRef: cloneTypeRefSubstConst(p.TypeRef, subst, constSubst),
 		}
 	}
 
 	targets, _, facts, attrNames := c.parseFnAttrs(cloned.Attrs, mangled)
 	prevEnv := c.typeParamEnv
+	prevConstEnv := c.constParamEnv
 	c.typeParamEnv = irSubst
+	if len(constSubst) > 0 {
+		c.constParamEnv = constSubst
+	}
 	params := make([]ir.Local, len(cloned.Params))
 	for i, p := range cloned.Params {
 		params[i] = ir.Local{
@@ -499,8 +668,10 @@ func (c *checker) instantiateTemplate(tmpl *FnDecl, mangled string, args []ir.Ty
 		ret = c.resolveType(cloned.RetType)
 	}
 	c.typeParamEnv = prevEnv
+	c.constParamEnv = prevConstEnv
 
 	sig := &FnSig{
+		spec:        buildSpecialization(tmpl.Name, args, tmpl.TypeParamSpecs),
 		Name:        mangled,
 		Pub:         false,
 		Targets:     targets,
@@ -517,6 +688,9 @@ func (c *checker) instantiateTemplate(tmpl *FnDecl, mangled string, args []ir.Ty
 		work.depth = work.levels[mangled]
 		defer func() { work.depth = parent }()
 		for _, tp := range tmpl.TypeParamSpecs {
+			if tp.IsConst {
+				continue
+			}
 			for _, bound := range tp.Bounds {
 				_, ds := m.env.CheckSatisfiesBound(bound, subst[tp.Name], pos)
 				c.diags = append(c.diags, ds...)
@@ -550,10 +724,16 @@ func (c *checker) tryResolveGenericCall(ex *CallExpr, id *IdentExpr, ctx *fnChec
 	}
 
 	paramSet := make(map[string]bool, len(tmpl.TypeParams))
-	for _, tp := range tmpl.TypeParams {
-		paramSet[tp] = true
+	constParamSet := make(map[string]bool)
+	for i, tp := range tmpl.TypeParams {
+		if i < len(tmpl.TypeParamSpecs) && tmpl.TypeParamSpecs[i].IsConst {
+			constParamSet[tp] = true
+		} else {
+			paramSet[tp] = true
+		}
 	}
 	bindings := make(map[string]ir.Type, len(tmpl.TypeParams))
+	constBindings := make(map[string]int64, len(constParamSet))
 
 	argTypes := make([]ir.Type, len(ex.Args))
 	maxDepth := 0
@@ -574,26 +754,40 @@ func (c *checker) tryResolveGenericCall(ex *CallExpr, id *IdentExpr, ctx *fnChec
 		if ad > maxDepth {
 			maxDepth = ad
 		}
-		c.unifyTypeRef(tmpl.Params[i].TypeRef, at, paramSet, bindings, arg.ExprPos())
+		c.unifyTypeRefWithConsts(tmpl.Params[i].TypeRef, at, paramSet, constParamSet, bindings, constBindings, arg.ExprPos())
 	}
 
-	// Fill any remaining type parameters from expected return type.
+	// Fill any remaining type or const parameters from expected return type.
 	if tmpl.RetType != nil && expected.Kind != ir.TypeInvalid && expected.Kind != ir.TypeAny {
-		c.unifyTypeRef(tmpl.RetType, expected, paramSet, bindings, ex.Pos)
+		c.unifyTypeRefWithConsts(tmpl.RetType, expected, paramSet, constParamSet, bindings, constBindings, ex.Pos)
 	}
 
-	args := make([]ir.Type, len(tmpl.TypeParams))
+	args := make([]resolvedGenericArg, len(tmpl.TypeParams))
 	for i, tp := range tmpl.TypeParams {
+		if constParamSet[tp] {
+			v, bound := constBindings[tp]
+			if !bound {
+				c.errf(ex.Pos, "KD2503", "add a type annotation on the binding or arguments",
+					"cannot infer const parameter %s for generic function %s", tp, tmpl.Name)
+				return ir.TyInvalid, 0, true
+			}
+			ct := ir.TyUsize
+			if i < len(tmpl.TypeParamSpecs) && tmpl.TypeParamSpecs[i].ConstType != nil {
+				ct = c.resolveType(tmpl.TypeParamSpecs[i].ConstType)
+			}
+			args[i] = resolvedGenericArg{isConst: true, ty: ct, constVal: v, pos: ex.Pos}
+			continue
+		}
 		t, bound := bindings[tp]
 		if !bound {
 			c.errf(ex.Pos, "KD2503", "add a type annotation on the binding or arguments",
 				"cannot infer type parameter %s for generic function %s", tp, tmpl.Name)
 			return ir.TyInvalid, 0, true
 		}
-		args[i] = t
+		args[i] = resolvedGenericArg{ty: t, pos: ex.Pos}
 	}
 
-	sig, mangled := c.instantiateGenericFn(tmpl.Name, args, ex.Pos)
+	sig, mangled := c.instantiateGenericFnArgs(tmpl.Name, args, ex.Pos)
 	if sig == nil {
 		return ir.TyInvalid, 0, true
 	}
@@ -663,6 +857,10 @@ func (c *checker) tryResolveGenericStructLit(ex *StructLitExpr, ctx *fnCheckCtx,
 // ── Deep AST cloning with type-parameter substitution ─────────────────────────
 
 func cloneTypeRefSubst(tr *TypeRef, subst map[string]*TypeRef) *TypeRef {
+	return cloneTypeRefSubstConst(tr, subst, nil)
+}
+
+func cloneTypeRefSubstConst(tr *TypeRef, subst map[string]*TypeRef, constSubst map[string]int64) *TypeRef {
 	if tr == nil {
 		return nil
 	}
@@ -678,15 +876,35 @@ func cloneTypeRefSubst(tr *TypeRef, subst map[string]*TypeRef) *TypeRef {
 	case "prim":
 		out := *tr
 		return &out
-	case "slice", "array", "ptr", "ref", "opt", "err", "chan":
+	case "array":
 		out := *tr
-		out.Elem = cloneTypeRefSubst(tr.Elem, subst)
+		if len(constSubst) > 0 {
+			if out.ArrayLenExpr != nil {
+				out.ArrayLenExpr = cloneDimExprSubst(out.ArrayLenExpr, constSubst)
+			} else if out.ArrayLenConst != "" {
+				if v, ok := constSubst[out.ArrayLenConst]; ok {
+					out.ArrayLenConst = ""
+					out.ArrayLen = uint32(v)
+				}
+			}
+		}
+		out.Elem = cloneTypeRefSubstConst(tr.Elem, subst, constSubst)
+		return &out
+	case "const_int":
+		out := *tr
+		if len(constSubst) > 0 && out.ConstExpr != nil {
+			out.ConstExpr = cloneDimExprSubst(out.ConstExpr, constSubst)
+		}
+		return &out
+	case "slice", "ptr", "ref", "opt", "err", "chan":
+		out := *tr
+		out.Elem = cloneTypeRefSubstConst(tr.Elem, subst, constSubst)
 		return &out
 	case "generic":
 		out := *tr
 		out.Args = make([]*TypeRef, len(tr.Args))
 		for i, a := range tr.Args {
-			out.Args[i] = cloneTypeRefSubst(a, subst)
+			out.Args[i] = cloneTypeRefSubstConst(a, subst, constSubst)
 		}
 		return &out
 	case "err_union":
@@ -694,16 +912,16 @@ func cloneTypeRefSubst(tr *TypeRef, subst map[string]*TypeRef) *TypeRef {
 		if tr.ErrUnion != nil {
 			eu := &ErrorUnionType{
 				Pos:      tr.ErrUnion.Pos,
-				OkType:   cloneTypeRefSubst(tr.ErrUnion.OkType, subst),
+				OkType:   cloneTypeRefSubstConst(tr.ErrUnion.OkType, subst, constSubst),
 				ErrTypes: make([]*TypeRef, len(tr.ErrUnion.ErrTypes)),
 			}
 			for i, et := range tr.ErrUnion.ErrTypes {
-				eu.ErrTypes[i] = cloneTypeRefSubst(et, subst)
+				eu.ErrTypes[i] = cloneTypeRefSubstConst(et, subst, constSubst)
 			}
 			out.ErrUnion = eu
 			out.Elem = eu.OkType
 		} else {
-			out.Elem = cloneTypeRefSubst(tr.Elem, subst)
+			out.Elem = cloneTypeRefSubstConst(tr.Elem, subst, constSubst)
 		}
 		return &out
 	default:
@@ -1538,21 +1756,33 @@ func filterOutAttr(attrs []Attr, name string) []Attr {
 }
 
 func cloneBlockSubst(b *Block, subst map[string]*TypeRef) *Block {
+	return cloneBlockSubstConst(b, subst, nil, nil)
+}
+
+func cloneBlockSubstConst(b *Block, subst map[string]*TypeRef, constSubst map[string]int64, shadowed map[string]bool) *Block {
 	if b == nil {
 		return nil
 	}
+	localShadow := cloneShadowMap(shadowed)
 	out := &Block{
 		Pos:   b.Pos,
 		Stmts: make([]Stmt, len(b.Stmts)),
-		Tail:  cloneExprSubst(b.Tail, subst),
 	}
 	for i, st := range b.Stmts {
-		out.Stmts[i] = cloneStmtSubst(st, subst)
+		out.Stmts[i] = cloneStmtSubstConst(st, subst, constSubst, localShadow)
+		if ls, ok := st.(*LetStmt); ok && len(constSubst) > 0 {
+			localShadow = markShadow(localShadow, ls.Name)
+		}
 	}
+	out.Tail = cloneExprSubstConst(b.Tail, subst, constSubst, localShadow)
 	return out
 }
 
 func cloneStmtSubst(st Stmt, subst map[string]*TypeRef) Stmt {
+	return cloneStmtSubstConst(st, subst, nil, nil)
+}
+
+func cloneStmtSubstConst(st Stmt, subst map[string]*TypeRef, constSubst map[string]int64, shadowed map[string]bool) Stmt {
 	if st == nil {
 		return nil
 	}
@@ -1563,89 +1793,104 @@ func cloneStmtSubst(st Stmt, subst map[string]*TypeRef) Stmt {
 			Mutable: s.Mutable,
 			IsVar:   s.IsVar,
 			Name:    s.Name,
-			TypeRef: cloneTypeRefSubst(s.TypeRef, subst),
-			Value:   cloneExprSubst(s.Value, subst),
+			TypeRef: cloneTypeRefSubstConst(s.TypeRef, subst, constSubst),
+			Value:   cloneExprSubstConst(s.Value, subst, constSubst, shadowed),
 		}
 	case *ReturnStmt:
-		return &ReturnStmt{Pos: s.Pos, Value: cloneExprSubst(s.Value, subst)}
+		return &ReturnStmt{Pos: s.Pos, Value: cloneExprSubstConst(s.Value, subst, constSubst, shadowed)}
 	case *FailStmt:
-		return &FailStmt{Pos: s.Pos, Value: cloneExprSubst(s.Value, subst)}
+		return &FailStmt{Pos: s.Pos, Value: cloneExprSubstConst(s.Value, subst, constSubst, shadowed)}
 	case *DeferStmt:
-		return &DeferStmt{Pos: s.Pos, ErrOnly: s.ErrOnly, Body: cloneBlockSubst(s.Body, subst), Expr: cloneExprSubst(s.Expr, subst)}
+		return &DeferStmt{Pos: s.Pos, ErrOnly: s.ErrOnly, Body: cloneBlockSubstConst(s.Body, subst, constSubst, shadowed), Expr: cloneExprSubstConst(s.Expr, subst, constSubst, shadowed)}
 	case *ArenaStmt:
-		return &ArenaStmt{Pos: s.Pos, Name: s.Name, Capacity: cloneExprSubst(s.Capacity, subst), Body: cloneBlockSubst(s.Body, subst)}
+		bodyShadow := markShadow(cloneShadowMap(shadowed), s.Name)
+		return &ArenaStmt{Pos: s.Pos, Name: s.Name, Capacity: cloneExprSubstConst(s.Capacity, subst, constSubst, shadowed), Body: cloneBlockSubstConst(s.Body, subst, constSubst, bodyShadow)}
 	case *RforkStmt:
-		return &RforkStmt{Pos: s.Pos, Flags: cloneExprSubst(s.Flags, subst), Body: cloneBlockSubst(s.Body, subst)}
+		return &RforkStmt{Pos: s.Pos, Flags: cloneExprSubstConst(s.Flags, subst, constSubst, shadowed), Body: cloneBlockSubstConst(s.Body, subst, constSubst, shadowed)}
 	case *MountStmt:
 		return &MountStmt{
 			Pos: s.Pos, IsBind: s.IsBind,
-			Source: cloneExprSubst(s.Source, subst),
-			Target: cloneExprSubst(s.Target, subst),
-			Flags:  cloneExprSubst(s.Flags, subst),
+			Source: cloneExprSubstConst(s.Source, subst, constSubst, shadowed),
+			Target: cloneExprSubstConst(s.Target, subst, constSubst, shadowed),
+			Flags:  cloneExprSubstConst(s.Flags, subst, constSubst, shadowed),
 		}
 	case *WhileStmt:
-		return &WhileStmt{Pos: s.Pos, Cond: cloneExprSubst(s.Cond, subst), Body: cloneBlockSubst(s.Body, subst)}
+		return &WhileStmt{Pos: s.Pos, Cond: cloneExprSubstConst(s.Cond, subst, constSubst, shadowed), Body: cloneBlockSubstConst(s.Body, subst, constSubst, shadowed)}
 	case *ForStmt:
 		// Preserve the optional index binding and scheduling flags.
 		loop := *s
-		loop.Start = cloneExprSubst(s.Start, subst)
-		loop.End = cloneExprSubst(s.End, subst)
-		loop.Iter = cloneExprSubst(s.Iter, subst)
-		loop.Body = cloneBlockSubst(s.Body, subst)
+		loop.Start = cloneExprSubstConst(s.Start, subst, constSubst, shadowed)
+		loop.End = cloneExprSubstConst(s.End, subst, constSubst, shadowed)
+		loop.Iter = cloneExprSubstConst(s.Iter, subst, constSubst, shadowed)
+		bodyShadow := cloneShadowMap(shadowed)
+		if len(constSubst) > 0 {
+			bodyShadow = markShadow(bodyShadow, s.Item)
+			bodyShadow = markShadow(bodyShadow, s.Index)
+		}
+		loop.Body = cloneBlockSubstConst(s.Body, subst, constSubst, bodyShadow)
 		return &loop
 	case *GuardStmt:
-		return &GuardStmt{Pos: s.Pos, Cond: cloneExprSubst(s.Cond, subst), Else: cloneBlockSubst(s.Else, subst)}
+		return &GuardStmt{Pos: s.Pos, Cond: cloneExprSubstConst(s.Cond, subst, constSubst, shadowed), Else: cloneBlockSubstConst(s.Else, subst, constSubst, shadowed)}
 	case *BreakStmt:
 		return &BreakStmt{Pos: s.Pos}
 	case *ContinueStmt:
 		return &ContinueStmt{Pos: s.Pos}
 	case *AssignStmt:
-		return &AssignStmt{Pos: s.Pos, Target: cloneExprSubst(s.Target, subst), Op: s.Op, Value: cloneExprSubst(s.Value, subst)}
+		return &AssignStmt{Pos: s.Pos, Target: cloneExprSubstConst(s.Target, subst, constSubst, shadowed), Op: s.Op, Value: cloneExprSubstConst(s.Value, subst, constSubst, shadowed)}
 	case *SendStmt:
-		return &SendStmt{Pos: s.Pos, Channel: cloneExprSubst(s.Channel, subst), Value: cloneExprSubst(s.Value, subst)}
+		return &SendStmt{Pos: s.Pos, Channel: cloneExprSubstConst(s.Channel, subst, constSubst, shadowed), Value: cloneExprSubstConst(s.Value, subst, constSubst, shadowed)}
 	case *AltStmt:
 		arms := make([]AltArm, len(s.Arms))
 		for i, a := range s.Arms {
+			armShadow := markShadow(cloneShadowMap(shadowed), a.Binding)
 			arms[i] = AltArm{
 				Pos: a.Pos, IsRecv: a.IsRecv, IsSend: a.IsSend, IsTimeout: a.IsTimeout, IsDefault: a.IsDefault,
-				Binding: a.Binding, Channel: cloneExprSubst(a.Channel, subst),
-				Value: cloneExprSubst(a.Value, subst), TimeoutDur: cloneExprSubst(a.TimeoutDur, subst),
-				Body: cloneBlockSubst(a.Body, subst),
+				Binding: a.Binding, Channel: cloneExprSubstConst(a.Channel, subst, constSubst, shadowed),
+				Value: cloneExprSubstConst(a.Value, subst, constSubst, shadowed), TimeoutDur: cloneExprSubstConst(a.TimeoutDur, subst, constSubst, shadowed),
+				Body: cloneBlockSubstConst(a.Body, subst, constSubst, armShadow),
 			}
 		}
 		return &AltStmt{Pos: s.Pos, Arms: arms}
 	case *IfExpr:
-		return cloneIfSubst(s, subst)
+		return cloneIfSubstConst(s, subst, constSubst, shadowed)
 	case *MatchExpr:
-		return cloneMatchSubst(s, subst)
+		return cloneMatchSubstConst(s, subst, constSubst, shadowed)
 	case *ParExpr:
-		return &ParExpr{Pos: s.Pos, Body: cloneBlockSubst(s.Body, subst)}
+		return &ParExpr{Pos: s.Pos, Body: cloneBlockSubstConst(s.Body, subst, constSubst, shadowed)}
 	case *Block:
-		return cloneBlockSubst(s, subst)
+		return cloneBlockSubstConst(s, subst, constSubst, shadowed)
 	case *ExprStmt:
-		return &ExprStmt{Pos: s.Pos, Expr: cloneExprSubst(s.Expr, subst)}
+		return &ExprStmt{Pos: s.Pos, Expr: cloneExprSubstConst(s.Expr, subst, constSubst, shadowed)}
 	default:
 		return st
 	}
 }
 
 func cloneIfSubst(ie *IfExpr, subst map[string]*TypeRef) *IfExpr {
+	return cloneIfSubstConst(ie, subst, nil, nil)
+}
+
+func cloneIfSubstConst(ie *IfExpr, subst map[string]*TypeRef, constSubst map[string]int64, shadowed map[string]bool) *IfExpr {
 	if ie == nil {
 		return nil
 	}
 	var el Stmt
 	if ie.Else != nil {
-		el = cloneStmtSubst(ie.Else, subst)
+		el = cloneStmtSubstConst(ie.Else, subst, constSubst, shadowed)
 	}
 	return &IfExpr{
 		Pos:  ie.Pos,
-		Cond: cloneExprSubst(ie.Cond, subst),
-		Then: cloneBlockSubst(ie.Then, subst),
+		Cond: cloneExprSubstConst(ie.Cond, subst, constSubst, shadowed),
+		Then: cloneBlockSubstConst(ie.Then, subst, constSubst, shadowed),
 		Else: el,
 	}
 }
 
 func cloneMatchSubst(me *MatchExpr, subst map[string]*TypeRef) *MatchExpr {
+	return cloneMatchSubstConst(me, subst, nil, nil)
+}
+
+func cloneMatchSubstConst(me *MatchExpr, subst map[string]*TypeRef, constSubst map[string]int64, shadowed map[string]bool) *MatchExpr {
 	if me == nil {
 		return nil
 	}
@@ -1654,24 +1899,33 @@ func cloneMatchSubst(me *MatchExpr, subst map[string]*TypeRef) *MatchExpr {
 		arms[i] = MatchArm{
 			Pos:     a.Pos,
 			Pattern: a.Pattern,
-			Guard:   cloneExprSubst(a.Guard, subst),
-			Block:   cloneBlockSubst(a.Block, subst),
-			Expr:    cloneExprSubst(a.Expr, subst),
+			Guard:   cloneExprSubstConst(a.Guard, subst, constSubst, shadowed),
+			Block:   cloneBlockSubstConst(a.Block, subst, constSubst, shadowed),
+			Expr:    cloneExprSubstConst(a.Expr, subst, constSubst, shadowed),
 		}
 	}
 	return &MatchExpr{
 		Pos:       me.Pos,
-		Scrutinee: cloneExprSubst(me.Scrutinee, subst),
+		Scrutinee: cloneExprSubstConst(me.Scrutinee, subst, constSubst, shadowed),
 		Arms:      arms,
 	}
 }
 
 func cloneExprSubst(e Expr, subst map[string]*TypeRef) Expr {
+	return cloneExprSubstConst(e, subst, nil, nil)
+}
+
+func cloneExprSubstConst(e Expr, subst map[string]*TypeRef, constSubst map[string]int64, shadowed map[string]bool) Expr {
 	if e == nil {
 		return nil
 	}
 	switch x := e.(type) {
 	case *IdentExpr:
+		if len(constSubst) > 0 && !shadowed[x.Name] {
+			if v, ok := constSubst[x.Name]; ok {
+				return intExprFromConst(v, x.Pos)
+			}
+		}
 		return &IdentExpr{Pos: x.Pos, Name: x.Name}
 	case *DotEnumExpr:
 		copy := *x
@@ -1691,54 +1945,54 @@ func cloneExprSubst(e Expr, subst map[string]*TypeRef) Expr {
 	case *NullLitExpr:
 		return &NullLitExpr{Pos: x.Pos, Raw: x.Raw}
 	case *UnaryExpr:
-		return &UnaryExpr{Pos: x.Pos, Op: x.Op, Operand: cloneExprSubst(x.Operand, subst)}
+		return &UnaryExpr{Pos: x.Pos, Op: x.Op, Operand: cloneExprSubstConst(x.Operand, subst, constSubst, shadowed)}
 	case *BinaryExpr:
-		return &BinaryExpr{Pos: x.Pos, Op: x.Op, Left: cloneExprSubst(x.Left, subst), Right: cloneExprSubst(x.Right, subst)}
+		return &BinaryExpr{Pos: x.Pos, Op: x.Op, Left: cloneExprSubstConst(x.Left, subst, constSubst, shadowed), Right: cloneExprSubstConst(x.Right, subst, constSubst, shadowed)}
 	case *CastExpr:
-		return &CastExpr{Pos: x.Pos, Value: cloneExprSubst(x.Value, subst), TypeRef: cloneTypeRefSubst(x.TypeRef, subst)}
+		return &CastExpr{Pos: x.Pos, Value: cloneExprSubstConst(x.Value, subst, constSubst, shadowed), TypeRef: cloneTypeRefSubstConst(x.TypeRef, subst, constSubst)}
 	case *CallExpr:
 		args := make([]Expr, len(x.Args))
 		for i, a := range x.Args {
-			args[i] = cloneExprSubst(a, subst)
+			args[i] = cloneExprSubstConst(a, subst, constSubst, shadowed)
 		}
-		return &CallExpr{Pos: x.Pos, Callee: cloneExprSubst(x.Callee, subst), Args: args}
+		return &CallExpr{Pos: x.Pos, Callee: cloneExprSubstConst(x.Callee, subst, constSubst, shadowed), Args: args}
 	case *FieldExpr:
-		return &FieldExpr{Pos: x.Pos, Target: cloneExprSubst(x.Target, subst), Field: x.Field}
+		return &FieldExpr{Pos: x.Pos, Target: cloneExprSubstConst(x.Target, subst, constSubst, shadowed), Field: x.Field}
 	case *IndexExpr:
-		return &IndexExpr{Pos: x.Pos, Target: cloneExprSubst(x.Target, subst), Index: cloneExprSubst(x.Index, subst)}
+		return &IndexExpr{Pos: x.Pos, Target: cloneExprSubstConst(x.Target, subst, constSubst, shadowed), Index: cloneExprSubstConst(x.Index, subst, constSubst, shadowed)}
 	case *SliceExpr:
-		return &SliceExpr{Pos: x.Pos, Target: cloneExprSubst(x.Target, subst), Start: cloneExprSubst(x.Start, subst), End: cloneExprSubst(x.End, subst)}
+		return &SliceExpr{Pos: x.Pos, Target: cloneExprSubstConst(x.Target, subst, constSubst, shadowed), Start: cloneExprSubstConst(x.Start, subst, constSubst, shadowed), End: cloneExprSubstConst(x.End, subst, constSubst, shadowed)}
 	case *TryExpr:
-		return &TryExpr{Pos: x.Pos, Operand: cloneExprSubst(x.Operand, subst)}
+		return &TryExpr{Pos: x.Pos, Operand: cloneExprSubstConst(x.Operand, subst, constSubst, shadowed)}
 	case *RecvExpr:
-		return &RecvExpr{Pos: x.Pos, Channel: cloneExprSubst(x.Channel, subst)}
+		return &RecvExpr{Pos: x.Pos, Channel: cloneExprSubstConst(x.Channel, subst, constSubst, shadowed)}
 	case *ChanExpr:
-		return &ChanExpr{Pos: x.Pos, ElemType: cloneTypeRefSubst(x.ElemType, subst), Capacity: cloneExprSubst(x.Capacity, subst)}
+		return &ChanExpr{Pos: x.Pos, ElemType: cloneTypeRefSubstConst(x.ElemType, subst, constSubst), Capacity: cloneExprSubstConst(x.Capacity, subst, constSubst, shadowed)}
 	case *StructLitExpr:
 		fields := make([]FieldInit, len(x.Fields))
 		for i, f := range x.Fields {
-			fields[i] = FieldInit{Pos: f.Pos, Name: f.Name, Value: cloneExprSubst(f.Value, subst)}
+			fields[i] = FieldInit{Pos: f.Pos, Name: f.Name, Value: cloneExprSubstConst(f.Value, subst, constSubst, shadowed)}
 		}
 		return &StructLitExpr{Pos: x.Pos, TypeName: x.TypeName, Fields: fields}
 	case *ArrayLitExpr:
 		elems := make([]Expr, len(x.Elems))
 		for i, el := range x.Elems {
-			elems[i] = cloneExprSubst(el, subst)
+			elems[i] = cloneExprSubstConst(el, subst, constSubst, shadowed)
 		}
 		return &ArrayLitExpr{Pos: x.Pos, Elems: elems}
 	case *ParenExpr:
-		return &ParenExpr{Pos: x.Pos, Inner: cloneExprSubst(x.Inner, subst)}
+		return &ParenExpr{Pos: x.Pos, Inner: cloneExprSubstConst(x.Inner, subst, constSubst, shadowed)}
 	case *IfExpr:
-		return cloneIfSubst(x, subst)
+		return cloneIfSubstConst(x, subst, constSubst, shadowed)
 	case *MatchExpr:
-		return cloneMatchSubst(x, subst)
+		return cloneMatchSubstConst(x, subst, constSubst, shadowed)
 	case *ParExpr:
-		return &ParExpr{Pos: x.Pos, Body: cloneBlockSubst(x.Body, subst)}
+		return &ParExpr{Pos: x.Pos, Body: cloneBlockSubstConst(x.Body, subst, constSubst, shadowed)}
 	case *IntrinsicExpr:
 		return &IntrinsicExpr{
 			Pos: x.Pos, Kind: x.Kind, TypeName: x.TypeName,
-			TypeRef: cloneTypeRefSubst(x.TypeRef, subst),
-			Field:   x.Field, Arg: cloneExprSubst(x.Arg, subst), StrVal: x.StrVal,
+			TypeRef: cloneTypeRefSubstConst(x.TypeRef, subst, constSubst),
+			Field:   x.Field, Arg: cloneExprSubstConst(x.Arg, subst, constSubst, shadowed), StrVal: x.StrVal,
 		}
 	default:
 		return e

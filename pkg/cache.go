@@ -90,6 +90,9 @@ func init() {
 	gob.Register(&ir.HostCallMethod{})
 	gob.Register(&ir.HostCallValue{})
 	gob.Register(&ir.JSIntrinsic{})
+	gob.Register(&ir.Specialization{})
+	gob.Register(ir.ConstArg{})
+	gob.Register(ir.Uint128{})
 }
 
 // BuildCache implements content-addressed `.kuda/cache/` storage for compiled ir.Modules.
@@ -112,8 +115,8 @@ func CacheKey(sourceHashes map[string]string, manifestHash string, target ir.Tar
 		compilerVersion = CompilerVersion
 	}
 	h := sha256.New()
-	// v4 adds TypeTuple, TupleLit, and TupleGet; v5 adds 128-bit integer MIR nodes.
-	fmt.Fprintf(h, "kuda.buildcache.v5|ver=%s|target=%s|ptr=%d|manifest=%s\n",
+	// v4 adds TypeTuple/TupleLit/TupleGet; v5 adds 128-bit integer MIR nodes; v6 adds Specialization metadata.
+	fmt.Fprintf(h, "kuda.buildcache.v6|ver=%s|target=%s|ptr=%d|manifest=%s\n",
 		compilerVersion, target.String(), ptrSize, manifestHash)
 	keys := make([]string, 0, len(sourceHashes))
 	for k := range sourceHashes {

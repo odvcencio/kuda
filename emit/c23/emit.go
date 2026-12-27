@@ -362,6 +362,9 @@ func sanitizeCIdent(s string) string {
 	if out[0] >= '0' && out[0] <= '9' {
 		out = "_" + out
 	}
+	if out == "inline" || out == "restrict" {
+		out += "_"
+	}
 	return out
 }
 
@@ -1379,7 +1382,7 @@ func (e *emitter) emitTypes(b *strings.Builder) {
 			fmt.Fprintf(b, "_Static_assert(sizeof(%s) == %d, \"%s @%s(size=%d)\");\n",
 				cname, s.Size, s.Name, s.Repr.String(), s.Size)
 			e.wireAsserts++
-			if s.Repr == ir.ReprWire || s.Repr == ir.ReprC || s.Repr == ir.ReprPacked {
+			if s.Repr == ir.ReprWire || s.Repr == ir.ReprC || s.Repr == ir.ReprPacked || s.Spec != nil {
 				for _, f := range s.Fields {
 					fmt.Fprintf(b, "_Static_assert(offsetof(%s, %s) == %d, \"%s.%s offset\");\n",
 						cname, sanitizeCIdent(f.Name), f.Offset, s.Name, f.Name)
@@ -2886,6 +2889,16 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 			if lt.Kind == ir.TypeSlice && rt.Kind == ir.TypeSlice {
 				return fmt.Sprintf("(%s((%s).len == (%s).len && kd_mem_eq((%s).ptr, (%s).ptr, (%s).len)))",
 					neg, l, r, l, r, l), nil
+			}
+			if lt.Kind == ir.TypeOptional && !isNicheOptional(lt) {
+				if _, ok := x.Right.(*ir.ConstNull); ok {
+					return fmt.Sprintf("(%s(!(%s).has_val))", neg, l), nil
+				}
+			}
+			if rt.Kind == ir.TypeOptional && !isNicheOptional(rt) {
+				if _, ok := x.Left.(*ir.ConstNull); ok {
+					return fmt.Sprintf("(%s(!(%s).has_val))", neg, r), nil
+				}
 			}
 		}
 		// UB-free signed/narrow integer wrapping arithmetic, masked shifts, and checked div/mod.

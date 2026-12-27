@@ -197,8 +197,19 @@ func (b *borrowCheck) record(e *ExprHIR, ty, expected string) {
 			v.Join(b.values[e.Right])
 		}
 	case ExprStructLit:
+		sd, _ := resolveTypeDecl(b.file, ty, b.resolve)
 		for _, f := range e.Fields {
 			field := b.values[f.Value]
+			if sd != nil {
+				for _, fd := range sd.Fields {
+					if fd.Name == f.Name {
+						if sh := b.shape(fd.Type); len(sh) > 0 {
+							field = field.As(sh)
+						}
+						break
+					}
+				}
+			}
 			if msg := v.Conflict(field); msg != "" {
 				b.emit("KD3002", f.Line, f.Col, msg, "use disjoint views for mutable fields")
 			}

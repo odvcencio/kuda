@@ -110,6 +110,7 @@ type MethodCallInfo struct {
 type FnSig struct {
 	stepKey     string
 	taskBudget  *ir.TaskBudget
+	spec        *ir.Specialization
 	Name        string
 	ExportName  string
 	Pub         bool
@@ -243,7 +244,8 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 			TraitEnv:         traitEnv,
 		},
 		diags:          preDiags,
-		genericStructs: make(map[string]*StructDecl),
+		genericStructs:         make(map[string]*StructDecl),
+		genericStructOverloads: make(map[string]*StructDecl),
 		genericEnums:   make(map[string]*EnumDecl),
 		genericAliases: make(map[string]*TypeAliasDecl),
 		traits:         traits,
@@ -305,6 +307,10 @@ func detectPhase15Features(file *File) phase15Features {
 			}
 		case "const_int":
 			ft.hasConstGenerics = true
+		case "array":
+			if tr.ArrayLenExpr != nil {
+				ft.hasConstGenerics = true
+			}
 		case "ptr":
 			ft.hasUnsafe = true
 		}
@@ -592,7 +598,8 @@ type checker struct {
 	shapes         map[string]BorrowShape
 	cf             *CheckedFile
 	diags          []diag.Diagnostic
-	genericStructs map[string]*StructDecl
+	genericStructs         map[string]*StructDecl
+	genericStructOverloads map[string]*StructDecl
 	genericEnums   map[string]*EnumDecl
 	genericAliases map[string]*TypeAliasDecl
 	traits         *traitMono
@@ -603,6 +610,8 @@ type checker struct {
 	instantiating  map[string]bool
 	work           specializationWork
 	typeParamEnv   map[string]ir.Type
+	constParamEnv  map[string]int64
+	constSpecCount int
 	monoQueue      []monoWorkItem
 }
 
@@ -689,11 +698,15 @@ func (c *checker) registerDeclarations() {
 
 	for _, sd := range f.Structs {
 		if len(sd.TypeParams) > 0 {
-			if _, dup := c.genericStructs[sd.Name]; dup {
+			akey := genericArityKey(sd.Name, len(sd.TypeParams))
+			if _, dup := c.genericStructOverloads[akey]; dup {
 				c.errf(sd.Pos, "KD2001", "", "duplicate generic struct %q", sd.Name)
 				continue
 			}
-			c.genericStructs[sd.Name] = sd
+			c.genericStructOverloads[akey] = sd
+			if _, exists := c.genericStructs[sd.Name]; !exists {
+				c.genericStructs[sd.Name] = sd
+			}
 			continue
 		}
 		if _, dup := c.cf.Structs[sd.Name]; dup {
@@ -1199,8 +1212,8 @@ func (c *checker) checkGenericName(t *TypeRef) {
 	switch {
 	case t.Name == "Idx" || t.Name == "chan":
 		want = 1
-	case c.genericStructs[t.Name] != nil:
-		want = len(c.genericStructs[t.Name].TypeParams)
+	case c.lookupGenericStruct(t.Name, len(t.Args)) != nil:
+		want = len(c.lookupGenericStruct(t.Name, len(t.Args)).TypeParams)
 	case c.genericEnums[t.Name] != nil:
 		want = len(c.genericEnums[t.Name].TypeParams)
 	case c.genericAliases[t.Name] != nil:
@@ -1281,14 +1294,29 @@ func (c *checker) resolveTypeInner(tr *TypeRef) ir.Type {
 		return ir.SliceOf(c.resolveType(tr.Elem), tr.Mutable)
 	case "array":
 		length := tr.ArrayLen
-		if tr.ArrayLenConst != "" {
-			cv, ok := c.evalConstExpr(&IdentExpr{Pos: tr.Pos, Name: tr.ArrayLenConst}, 0)
-			if !ok || cv.kind != constInt || cv.ty.IsUnit() || cv.i64 <= 0 || cv.i64 > 0xFFFFFFFF {
-				c.errf(tr.Pos, "KD2015", "define a positive integer const (e.g. `const N: usize = 64;`)",
-					"array length %q must be a positive compile-time integer constant", tr.ArrayLenConst)
+		if tr.ArrayLenExpr != nil {
+			n, ok := c.evalConstDimExpr(tr.ArrayLenExpr, tr.Pos)
+			if !ok {
 				return ir.TyInvalid
 			}
-			length = uint32(cv.i64)
+			length = n
+		} else if tr.ArrayLenConst != "" {
+			if cv, ok := c.constParamEnv[tr.ArrayLenConst]; ok {
+				if cv <= 0 || cv > 0xFFFFFFFF {
+					c.errf(tr.Pos, "KD2902", "specify a dimension in 1..4294967295",
+						"array length %q=%d out of valid range (1..4294967295)", tr.ArrayLenConst, cv)
+					return ir.TyInvalid
+				}
+				length = uint32(cv)
+			} else {
+				cv, ok := c.evalConstExpr(&IdentExpr{Pos: tr.Pos, Name: tr.ArrayLenConst}, 0)
+				if !ok || cv.kind != constInt || cv.ty.IsUnit() || cv.i64 <= 0 || cv.i64 > 0xFFFFFFFF {
+					c.errf(tr.Pos, "KD2015", "define a positive integer const (e.g. `const N: usize = 64;`)",
+						"array length %q must be a positive compile-time integer constant", tr.ArrayLenConst)
+					return ir.TyInvalid
+				}
+				length = uint32(cv.i64)
+			}
 		}
 		return ir.ArrayOf(c.resolveType(tr.Elem), length)
 	case "ptr":
@@ -1323,21 +1351,42 @@ func (c *checker) resolveTypeInner(tr *TypeRef) ir.Type {
 		if tr.Name == "chan" && len(tr.Args) == 1 {
 			return ir.ChanOf(c.resolveType(tr.Args[0]))
 		}
-		if _, isGS := c.genericStructs[tr.Name]; isGS {
+		if sd := c.lookupGenericStruct(tr.Name, len(tr.Args)); sd != nil {
+			if hasConstParams(sd.TypeParamSpecs) {
+				argVals, ok := c.resolveGenericArgs(tr.Args, sd.TypeParamSpecs, sd.TypeParams, tr.Pos)
+				if !ok {
+					return ir.TyInvalid
+				}
+				return c.instantiateGenericStructArgs(tr.Name, argVals, tr.Pos)
+			}
 			args := make([]ir.Type, len(tr.Args))
 			for i, a := range tr.Args {
 				args[i] = c.resolveType(a)
 			}
 			return c.instantiateGenericStruct(tr.Name, args, tr.Pos)
 		}
-		if _, isGE := c.genericEnums[tr.Name]; isGE {
+		if ed, isGE := c.genericEnums[tr.Name]; isGE {
+			if hasConstParams(ed.TypeParamSpecs) {
+				argVals, ok := c.resolveGenericArgs(tr.Args, ed.TypeParamSpecs, ed.TypeParams, tr.Pos)
+				if !ok {
+					return ir.TyInvalid
+				}
+				return c.instantiateGenericEnumArgs(tr.Name, argVals, tr.Pos)
+			}
 			args := make([]ir.Type, len(tr.Args))
 			for i, a := range tr.Args {
 				args[i] = c.resolveType(a)
 			}
 			return c.instantiateGenericEnum(tr.Name, args, tr.Pos)
 		}
-		if _, isGA := c.genericAliases[tr.Name]; isGA {
+		if ad, isGA := c.genericAliases[tr.Name]; isGA {
+			if hasConstParams(ad.TypeParamSpecs) {
+				argVals, ok := c.resolveGenericArgs(tr.Args, ad.TypeParamSpecs, ad.TypeParams, tr.Pos)
+				if !ok {
+					return ir.TyInvalid
+				}
+				return c.instantiateGenericAliasArgs(tr.Name, argVals, tr.Pos)
+			}
 			args := make([]ir.Type, len(tr.Args))
 			for i, a := range tr.Args {
 				args[i] = c.resolveType(a)
@@ -1373,11 +1422,15 @@ func (c *checker) computeLayouts() {
 			continue
 		}
 		sd := issue.Struct
+		code := "KD2201"
 		hint := ""
 		if sd.Repr == ir.ReprWire {
 			hint = fmt.Sprintf("adjust @wire(size = %d) or add explicit reserved padding bytes", sd.Size)
+		} else if sd.Spec != nil && len(sd.Spec.Consts) > 0 && isLayoutOverflowErr(issue.Err) {
+			code = "KD2907"
+			hint = "reduce the const generic capacity or element size so total byte size fits within target layout limits"
 		}
-		c.errf(sd.Pos, "KD2201", hint, "%v", issue.Err)
+		c.errf(sd.Pos, code, hint, "%v", issue.Err)
 	}
 }
 

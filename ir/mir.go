@@ -212,8 +212,9 @@ type Func struct {
 	Ret         Type         `json:"ret"`
 	Uses        []UsesRow    `json:"uses,omitempty"`
 	AssertFacts []AssertFact `json:"assert_facts,omitempty"`
-	Attrs       []string     `json:"attrs,omitempty"`
-	IsTest      bool         `json:"is_test,omitempty"`
+	Attrs       []string        `json:"attrs,omitempty"`
+	Spec        *Specialization `json:"spec,omitempty"`
+	IsTest      bool            `json:"is_test,omitempty"`
 	IsVerify    bool         `json:"is_verify,omitempty"`
 	Body        []Stmt       `json:"-"`
 	SigDigest   string       `json:"sig_digest,omitempty"`

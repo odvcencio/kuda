@@ -977,13 +977,21 @@ func computeWorkspaceMerkle(files map[string]*FileIndex) [32]byte {
 }
 
 func resolveTypeDecl(fi *FileIndex, t string, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) (*DeclHIR, bool) {
-	base, _ := splitGenericType(unwrapTypeModifiers(t))
+	base, args := splitGenericType(unwrapTypeModifiers(t))
 	if base == "" {
 		return nil, false
 	}
 	scope, name := "", base
 	if idx := strings.LastIndexByte(base, '.'); idx >= 0 {
 		scope, name = base[:idx], base[idx+1:]
+	}
+	if scope == "" && fi != nil && len(args) > 0 {
+		// Prefer exact generic arity match when a type is overloaded (e.g. Ring<T> vs Ring<T, N>).
+		for _, md := range fi.Decls {
+			if md != nil && md.Name == name && (md.Kind == KindStruct || md.Kind == KindEnum || md.Kind == KindAlias) && len(md.TypeParams) == len(args) {
+				return md, true
+			}
+		}
 	}
 	if d, ok := resolveScope(fi, scope, name); ok && (d.Kind == KindStruct || d.Kind == KindEnum || d.Kind == KindAlias) {
 		return d, true
@@ -1020,7 +1028,7 @@ func typeRefDiagnostic(t string, typeParams []string, fi *FileIndex, resolveScop
 	if base == "chan" || base == "Idx" {
 		return ""
 	}
-	decl, ok := resolveTypeDecl(fi, base, resolveScope)
+	decl, ok := resolveTypeDecl(fi, cur, resolveScope)
 	if !ok || len(args) == 0 && len(decl.TypeParams) != 0 {
 		return "KD2005"
 	}
@@ -1494,27 +1502,31 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 		return out
 	}
 
-	receiverParams := func(method *DeclHIR) []string {
+	receiverParams := func(method *DeclHIR) ([]string, *DeclHIR) {
 		typ := unwrapRefPtr(method.Receiver.Type)
 		owner, ok := resolveTypeDecl(fi, typ, resolveScope)
 		if !ok {
-			return nil
+			return nil, nil
 		}
 		_, args := splitGenericType(typ)
-		return frontend.ReceiverParameters(owner.TypeParams, args, method.TypeParams)
+		return frontend.ReceiverParameters(owner.TypeParams, args, method.TypeParams), owner
 	}
 	if d.Receiver != nil && d.Kind == KindFn {
-		if params := receiverParams(d); len(params) > 0 {
+		if params, owner := receiverParams(d); len(params) > 0 {
 			if src != nil {
 				other, ok := resolveScope(fi, "", d.ExportName())
-				if ok && other.Receiver != nil && (other.File != d.File || other.NameByte != d.NameByte) &&
-					len(receiverParams(other)) > 0 {
-					emit("KD2001", d.NameLine, d.NameCol, "duplicate method "+d.ExportName(), "")
-					return out
+				if ok && other.Receiver != nil && (other.File != d.File || other.NameByte != d.NameByte) {
+					if op, oOwner := receiverParams(other); len(op) > 0 && oOwner == owner {
+						emit("KD2001", d.NameLine, d.NameCol, "duplicate method "+d.ExportName(), "")
+						return out
+					}
 				}
 			}
 			copyDecl := *d
 			copyDecl.TypeParams = params
+			if len(copyDecl.ConstParams) == 0 && owner != nil && len(owner.ConstParams) > 0 {
+				copyDecl.ConstParams = owner.ConstParams
+			}
 			d = &copyDecl
 		} else if len(d.TypeParams) > 0 {
 			emit("KD2501", d.NameLine, d.NameCol, "method type parameters cannot be inferred from its receiver", "bind each receiver parameter in declaration order")

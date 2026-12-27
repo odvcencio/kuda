@@ -826,12 +826,16 @@ func (p *parser) parseTypeRef(n *gts.Node) *TypeRef {
 	case "array_type":
 		var length uint32
 		var lenConst string
+		var lenExpr Expr
 		if ln := p.w.Field(n, "length"); ln != nil {
-			if p.w.Type(ln) == "identifier" {
+			switch p.w.Type(ln) {
+			case "identifier":
 				lenConst = p.w.Text(ln)
-			} else {
+			case "int_literal":
 				v, _ := parseIntLiteral(p.w.Text(ln))
 				length = uint32(v)
+			default:
+				lenExpr = p.parseDimExpr(ln)
 			}
 		}
 		return &TypeRef{
@@ -839,6 +843,7 @@ func (p *parser) parseTypeRef(n *gts.Node) *TypeRef {
 			Kind:          "array",
 			ArrayLen:      length,
 			ArrayLenConst: lenConst,
+			ArrayLenExpr:  lenExpr,
 			Elem:          p.parseTypeRef(p.w.Field(n, "elem")),
 		}
 	case "pointer_type":
@@ -931,11 +936,50 @@ func (p *parser) parseTypeRef(n *gts.Node) *TypeRef {
 				})
 				continue
 			}
+			if p.w.Type(c) == "const_expr_arg" {
+				exprNode := p.w.Field(c, "expr")
+				dimExpr := p.parseDimExpr(exprNode)
+				tr.Args = append(tr.Args, &TypeRef{
+					Pos:       p.pos(c),
+					Kind:      "const_int",
+					Name:      p.w.Text(c),
+					ConstExpr: dimExpr,
+				})
+				continue
+			}
 			tr.Args = append(tr.Args, p.parseTypeRef(c))
 		}
 		return tr
 	default:
 		return &TypeRef{Pos: p.pos(n), Kind: "named", Name: p.w.Text(n)}
+	}
+}
+
+func (p *parser) parseDimExpr(n *gts.Node) Expr {
+	if n == nil {
+		return nil
+	}
+	switch p.w.Type(n) {
+	case "int_literal":
+		raw := p.w.Text(n)
+		v, suf := parseIntLiteral(raw)
+		return &IntLitExpr{Pos: p.pos(n), Raw: raw, Val: v, Suffix: suf}
+	case "identifier":
+		return &IdentExpr{Pos: p.pos(n), Name: p.w.Text(n)}
+	case "dim_paren_expr":
+		return &ParenExpr{Pos: p.pos(n), Inner: p.parseDimExpr(p.w.Field(n, "inner"))}
+	case "dim_sum_expr", "dim_prod_expr":
+		return &BinaryExpr{
+			Pos:   p.pos(n),
+			Op:    strings.TrimSpace(p.w.Text(p.w.Field(n, "op"))),
+			Left:  p.parseDimExpr(p.w.Field(n, "left")),
+			Right: p.parseDimExpr(p.w.Field(n, "right")),
+		}
+	default:
+		if n.NamedChildCount() == 1 {
+			return p.parseDimExpr(n.NamedChild(0))
+		}
+		return &IdentExpr{Pos: p.pos(n), Name: p.w.Text(n)}
 	}
 }
 
