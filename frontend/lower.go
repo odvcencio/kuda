@@ -64,6 +64,7 @@ func lowerWithTarget(cf *CheckedFile, target ir.Target) (*ir.Module, error) {
 	mod.SourceFile = cf.File.Filename
 	mod.Structs = append(mod.Structs, cf.StructOrder...)
 	mod.Enums = append(mod.Enums, cf.EnumOrder...)
+	mod.ErrorSets = append(mod.ErrorSets, cf.ErrorSetOrder...)
 	mod.Caps = append(mod.Caps, cf.CapOrder...)
 	mod.Consts = append(mod.Consts, cf.ConstOrder...)
 	mod.Globals = append(mod.Globals, cf.GlobalOrder...)
@@ -163,6 +164,7 @@ func lowerWithTarget(cf *CheckedFile, target ir.Target) (*ir.Module, error) {
 	if l.hostErr != nil {
 		return nil, l.hostErr
 	}
+	stripRealtimeTraces(mod)
 	return mod, nil
 }
 
@@ -208,6 +210,8 @@ type fnLowerCtx struct {
 	ensures    []ContractCheck
 	preStmts   []ir.Stmt
 	closures   map[string]*closureBinding
+	traceParam string
+	isRealtime bool
 }
 
 func (fc *fnLowerCtx) pushScope() {
@@ -266,6 +270,13 @@ func (l *lowerer) lowerFunc(sig *FnSig, body *Block) *ir.Func {
 		fn:     fn,
 		nextID: len(fn.Params),
 	}
+	for _, a := range sig.Attrs {
+		if a == "realtime" || a == "realtime()" {
+			fc.isRealtime = true
+		} else if strings.HasPrefix(a, "trace(") && strings.HasSuffix(a, ")") {
+			fc.traceParam = strings.TrimSuffix(strings.TrimPrefix(a, "trace("), ")")
+		}
+	}
 	fc.pushScope()
 	for _, p := range fn.Params {
 		fc.scopes[0][p.RawName] = p.ID
@@ -318,7 +329,7 @@ func (l *lowerer) lowerBlock(fc *fnLowerCtx, b *Block, implicitReturnTail bool) 
 			} else {
 				outer := fc.preStmts
 				fc.preStmts = nil
-				ev := l.lowerExpr(fc, b.Tail)
+				ev := l.wrapResultReturn(fc, l.lowerExpr(fc, b.Tail))
 				pre := fc.preStmts
 				fc.preStmts = outer
 				out = append(out, pre...)
@@ -590,13 +601,33 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 				sw := l.lowerMatchStmt(fc, me, resID)
 				return append(sw, l.lowerReturnWithEnsures(fc, s.Pos, &ir.LocalGet{LocalID: resID, Ty: fc.fn.Ret})...)
 			}
-			val := l.lowerExpr(fc, s.Value)
+			val := l.wrapResultReturn(fc, l.lowerExpr(fc, s.Value))
 			return l.lowerReturnWithEnsures(fc, s.Pos, val)
+		}
+		if ir.IsTypedErrorResult(fc.fn.Ret) {
+			return l.lowerReturnWithEnsures(fc, s.Pos, &ir.ResultMake{Ok: true, Member: 0, Ty: fc.fn.Ret})
 		}
 		return l.lowerReturnWithEnsures(fc, s.Pos, nil)
 
 	case *FailStmt:
-		return []ir.Stmt{&ir.Fail{Pos: s.Pos, Val: l.lowerExpr(fc, s.Value)}}
+		val := l.lowerExpr(fc, s.Value)
+		if ir.IsTypedErrorResult(fc.fn.Ret) {
+			memberTag := uint32(1)
+			if es := l.cf.ErrorSets[fc.fn.Ret.ErrType.Name]; es != nil {
+				vt := val.Type()
+				name := vt.String()
+				if vt.Kind == ir.TypeEnum || vt.Kind == ir.TypeStruct {
+					name = vt.Name
+				} else if vt.IsInteger() {
+					name = "Errno"
+				}
+				if tag, ok := es.MemberTag(name); ok {
+					memberTag = tag
+				}
+			}
+			return []ir.Stmt{&ir.Fail{Pos: s.Pos, Val: &ir.ResultMake{Ok: false, Member: memberTag, Value: val, Ty: fc.fn.Ret}}}
+		}
+		return []ir.Stmt{&ir.Fail{Pos: s.Pos, Val: val}}
 
 	case *DeferStmt:
 		var body []ir.Stmt
@@ -861,6 +892,9 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 
 func (l *lowerer) lowerMatchStmt(fc *fnLowerCtx, me *MatchExpr, targetLocalID int) []ir.Stmt {
 	scrut := l.lowerExpr(fc, me.Scrutinee)
+	if ir.IsTypedErrorResult(scrut.Type()) {
+		return l.lowerErrorResultMatchStmt(fc, me, scrut, targetLocalID)
+	}
 	enumName := scrut.Type().Name
 	if override, ok := l.cf.MatchEnumTypes[me]; ok {
 		enumName = override
@@ -1408,7 +1442,33 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 		}
 		return &ir.SliceSub{Slice: group[0], Start: start, End: end, Ty: ty}
 	case *TryExpr:
-		return fc.arrayValue(ex.Pos, &ir.TryExpr{Operand: l.lowerExpr(fc, ex.Operand), Ty: ty})
+		opExpr := ex.Operand
+		var traceText string
+		hasTrace := false
+		if ce, ok := opExpr.(*CallExpr); ok {
+			if fe, fok := ce.Callee.(*FieldExpr); fok && fe.Field == "context" && len(ce.Args) == 1 {
+				if lit, lok := ce.Args[0].(*StringLitExpr); lok {
+					opExpr = fe.Target
+					if !fc.isRealtime && fc.traceParam != "" {
+						traceText = lit.Val
+						hasTrace = true
+					}
+				}
+			}
+		}
+		op := l.lowerExpr(fc, opExpr)
+		tagMap := l.computeTagMap(op.Type(), fc.fn.Ret)
+		tr := &ir.TryExpr{Operand: op, Ty: ty, TagMap: tagMap}
+		if hasTrace {
+			if tid, ok := fc.lookup(fc.traceParam); ok {
+				off := l.mod.AddData([]byte(traceText))
+				tr.TraceBuf = &ir.LocalGet{LocalID: tid, Ty: ir.RefOf(ir.StructType("ErrorTrace"), true)}
+				tr.TraceTextOff = off
+				tr.TraceTextLen = uint32(len(traceText))
+				tr.TraceText = traceText
+			}
+		}
+		return fc.arrayValue(ex.Pos, tr)
 	case *RecvExpr:
 		return &ir.RecvExpr{Channel: l.lowerExpr(fc, ex.Channel), Ty: ty}
 	case *ChanExpr:
@@ -1420,6 +1480,23 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 		}
 		return &ir.ChanMake{Cap: capExpr, Ty: ty}
 	case *StructLitExpr:
+		if info, ok := l.cf.EnumStructLits[ex]; ok && info != nil {
+			byName := make(map[string]Expr, len(ex.Fields))
+			for _, f := range ex.Fields {
+				byName[f.Name] = f.Value
+			}
+			values := make([]Expr, len(info.Fields))
+			for i, fname := range info.Fields {
+				values[i] = byName[fname]
+			}
+			return &ir.MakeEnum{
+				EnumName: info.EnumName,
+				Variant:  info.Variant,
+				Tag:      info.Tag,
+				Payload:  l.operands(fc, ex.Pos, nil, values, nil),
+				Ty:       info.Ty,
+			}
+		}
 		sName := ex.TypeName
 		if override, ok := l.cf.StructLitTypes[ex]; ok {
 			sName = override
@@ -1543,6 +1620,53 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 	var obj ir.Expr
 	if fe, ok := ex.Callee.(*FieldExpr); ok {
 		obj = l.lowerExpr(fc, fe.Target)
+		if fe.Field == "context" && obj.Type().Kind == ir.TypeResult && len(ex.Args) == 1 {
+			if fc.isRealtime || fc.traceParam == "" {
+				return obj
+			}
+			if lit, lok := ex.Args[0].(*StringLitExpr); lok {
+				if tid, ok := fc.lookup(fc.traceParam); ok {
+					resID := fc.allocLocal("__ctx_res", obj.Type(), false)
+					fc.preStmts = append(fc.preStmts, &ir.LocalSet{Pos: ex.Pos, LocalID: resID, Val: obj})
+					resGet := &ir.LocalGet{LocalID: resID, Ty: obj.Type()}
+					var isErr ir.Expr
+					if ir.IsTypedErrorResult(obj.Type()) {
+						es := l.cf.ErrorSets[obj.Type().ErrType.Name]
+						tagTy := ir.TyU8
+						if es != nil {
+							tagTy = es.TagType()
+						}
+						isErr = &ir.Binary{
+							Op:    "!=",
+							Left:  &ir.ResultTag{Base: resGet, Ty: tagTy},
+							Right: &ir.ConstInt{Ty: tagTy, Val: 0},
+							Ty:    ir.TyBool,
+						}
+					} else {
+						isErr = &ir.Binary{
+							Op:    "!=",
+							Left:  &ir.FieldGet{Base: resGet, Field: "err", Ty: ir.TyI32},
+							Right: &ir.ConstInt{Ty: ir.TyI32, Val: 0},
+							Ty:    ir.TyBool,
+						}
+					}
+					off := l.mod.AddData([]byte(lit.Val))
+					fc.preStmts = append(fc.preStmts, &ir.If{
+						Pos:  ex.Pos,
+						Cond: isErr,
+						Then: []ir.Stmt{&ir.TraceAppend{
+							Pos:        ex.Pos,
+							Buffer:     &ir.LocalGet{LocalID: tid, Ty: ir.RefOf(ir.StructType("ErrorTrace"), true)},
+							TextOffset: off,
+							TextLen:    uint32(len(lit.Val)),
+							Text:       lit.Val,
+						}},
+					})
+					return resGet
+				}
+			}
+			return obj
+		}
 		if obj.Type().Kind == ir.TypeOptional && fe.Field == "unwrap_or" && len(ex.Args) == 1 {
 			fallback, pre := l.operand(fc, ex.Args[0])
 			if len(pre) != 0 {
@@ -2041,6 +2165,10 @@ func hashStmts(b *strings.Builder, stmts []ir.Stmt) {
 			b.WriteString("FAIL(")
 			hashExpr(b, s.Val)
 			b.WriteString(");")
+		case *ir.TraceAppend:
+			fmt.Fprintf(b, "TRACE(%d,%d,", s.TextOffset, s.TextLen)
+			hashExpr(b, s.Buffer)
+			b.WriteString(");")
 		case *ir.Defer:
 			b.WriteString("DEF{")
 			hashStmts(b, s.Body)
@@ -2245,8 +2373,709 @@ func hashExpr(b *strings.Builder, e ir.Expr) {
 	case *ir.TryExpr:
 		b.WriteString("TRY(")
 		hashExpr(b, x.Operand)
+		if len(x.TagMap) > 0 {
+			fmt.Fprintf(b, ",tm=%v", x.TagMap)
+		}
+		if x.TraceBuf != nil {
+			fmt.Fprintf(b, ",tb=%d:%d:", x.TraceTextOff, x.TraceTextLen)
+			hashExpr(b, x.TraceBuf)
+		}
+		b.WriteByte(')')
+	case *ir.ResultMake:
+		fmt.Fprintf(b, "RM(%v,%d,%s,", x.Ok, x.Member, x.Ty)
+		hashExpr(b, x.Value)
+		b.WriteByte(')')
+	case *ir.ResultTag:
+		fmt.Fprintf(b, "RT(%s,", x.Ty)
+		hashExpr(b, x.Base)
+		b.WriteByte(')')
+	case *ir.ResultPayload:
+		fmt.Fprintf(b, "RP(%d,%s,", x.Member, x.Ty)
+		hashExpr(b, x.Base)
 		b.WriteByte(')')
 	default:
 		fmt.Fprintf(b, "%T", e)
 	}
+}
+
+func (l *lowerer) computeTagMap(srcTy, dstTy ir.Type) []uint32 {
+	if !ir.IsTypedErrorResult(dstTy) {
+		return nil
+	}
+	dstES := l.cf.ErrorSets[dstTy.ErrType.Name]
+	if dstES == nil {
+		return nil
+	}
+	// Legacy !T errno -> typed error set with Errno member.
+	if srcTy.Kind == ir.TypeResult && !ir.IsTypedErrorResult(srcTy) {
+		if errnoTag, ok := dstES.MemberTag("Errno"); ok {
+			return []uint32{0, errnoTag}
+		}
+		return nil
+	}
+	if !ir.IsTypedErrorResult(srcTy) {
+		return nil
+	}
+	if srcTy.ErrType.Name == dstTy.ErrType.Name {
+		return nil
+	}
+	srcES := l.cf.ErrorSets[srcTy.ErrType.Name]
+	if srcES == nil {
+		return nil
+	}
+	tagMap := make([]uint32, len(srcES.Members)+1)
+	isIdentity := true
+	for i, m := range srcES.Members {
+		srcTag := srcES.Tags[i]
+		dstTag, ok := dstES.MemberTag(m.String())
+		if !ok {
+			dstTag, ok = dstES.MemberTag(m.Name)
+		}
+		if !ok {
+			dstTag = srcTag
+		}
+		if int(srcTag) < len(tagMap) {
+			tagMap[srcTag] = dstTag
+		}
+		if dstTag != srcTag {
+			isIdentity = false
+		}
+	}
+	if isIdentity {
+		return nil
+	}
+	return tagMap
+}
+
+func (l *lowerer) wrapResultReturn(fc *fnLowerCtx, val ir.Expr) ir.Expr {
+	if !ir.IsTypedErrorResult(fc.fn.Ret) {
+		return val
+	}
+	if val == nil {
+		return &ir.ResultMake{Ok: true, Member: 0, Ty: fc.fn.Ret}
+	}
+	if val.Type().Kind != ir.TypeResult {
+		if tr, ok := val.(*ir.TryExpr); ok {
+			if tr.Ty.Kind == ir.TypeVoid {
+				fc.preStmts = append(fc.preStmts, &ir.Eval{Expr: tr})
+				return &ir.ResultMake{Ok: true, Member: 0, Ty: fc.fn.Ret}
+			}
+			tid := fc.allocLocal("__try_ret", tr.Ty, false)
+			fc.preStmts = append(fc.preStmts, &ir.LocalSet{LocalID: tid, Val: tr})
+			val = &ir.LocalGet{LocalID: tid, Ty: tr.Ty}
+		}
+		return &ir.ResultMake{Ok: true, Member: 0, Value: val, Ty: fc.fn.Ret}
+	}
+	if val.Type().Equal(fc.fn.Ret) {
+		return val
+	}
+	tagMap := l.computeTagMap(val.Type(), fc.fn.Ret)
+	if len(tagMap) == 0 {
+		return val
+	}
+	srcID := fc.allocLocal("__ret_res", val.Type(), false)
+	dstID := fc.allocLocal("__ret_widen", fc.fn.Ret, true)
+	srcGet := &ir.LocalGet{LocalID: srcID, Ty: val.Type()}
+	fc.preStmts = append(fc.preStmts, &ir.LocalSet{LocalID: srcID, Val: val})
+	srcES := l.cf.ErrorSets[val.Type().ErrType.Name]
+	tagTy := ir.TyU8
+	if srcES != nil {
+		tagTy = srcES.TagType()
+	}
+	sw := &ir.Switch{
+		Scrutinee: &ir.ResultTag{Base: srcGet, Ty: tagTy},
+	}
+	okTy := ir.TyVoid
+	if val.Type().Elem != nil {
+		okTy = *val.Type().Elem
+	}
+	var okVal ir.Expr
+	if okTy.Kind != ir.TypeVoid {
+		okVal = &ir.ResultPayload{Base: srcGet, Member: 0, Ty: okTy}
+	}
+	sw.Cases = append(sw.Cases, ir.SwitchCase{
+		TagValues: []int64{0},
+		Body: []ir.Stmt{&ir.LocalSet{
+			LocalID: dstID,
+			Val:     &ir.ResultMake{Ok: true, Member: 0, Value: okVal, Ty: fc.fn.Ret},
+		}},
+	})
+	if srcES != nil {
+		for i, m := range srcES.Members {
+			srcTag := srcES.Tags[i]
+			dstTag := tagMap[srcTag]
+			sw.Cases = append(sw.Cases, ir.SwitchCase{
+				TagValues: []int64{int64(srcTag)},
+				Body: []ir.Stmt{&ir.LocalSet{
+					LocalID: dstID,
+					Val: &ir.ResultMake{
+						Ok:     false,
+						Member: dstTag,
+						Value:  &ir.ResultPayload{Base: srcGet, Member: srcTag, Ty: m},
+						Ty:     fc.fn.Ret,
+					},
+				}},
+			})
+		}
+	}
+	fc.preStmts = append(fc.preStmts, sw)
+	return &ir.LocalGet{LocalID: dstID, Ty: fc.fn.Ret}
+}
+
+func (l *lowerer) lowerErrorResultMatchStmt(fc *fnLowerCtx, me *MatchExpr, scrut ir.Expr, targetLocalID int) []ir.Stmt {
+	es := l.cf.ErrorSets[scrut.Type().ErrType.Name]
+	if es == nil {
+		return nil
+	}
+	if _, local := scrut.(*ir.LocalGet); !local {
+		id := fc.allocLocal("$match_res", scrut.Type(), false)
+		fc.preStmts = append(fc.preStmts, &ir.LocalSet{Pos: me.Pos, LocalID: id, Val: scrut})
+		scrut = &ir.LocalGet{LocalID: id, Ty: scrut.Type()}
+	}
+	tagTy := es.TagType()
+	tagExpr := &ir.ResultTag{Base: scrut, Ty: tagTy}
+	okTy := ir.TyVoid
+	if scrut.Type().Elem != nil {
+		okTy = *scrut.Type().Elem
+	}
+
+	hasGuard := false
+	for _, arm := range me.Arms {
+		if arm.Guard != nil {
+			hasGuard = true
+			break
+		}
+	}
+
+	// If any arm has a guard or breaks an enclosing loop, emit a clean top-to-bottom If chain
+	// so failing guards fall through to subsequent arms.
+	if hasGuard {
+		tagID := fc.allocLocal("$match_rtag", tagTy, false)
+		tagGet := &ir.LocalGet{LocalID: tagID, Ty: tagTy}
+		var chain []ir.Stmt
+		for i := len(me.Arms) - 1; i >= 0; i-- {
+			arm := me.Arms[i]
+			fc.pushScope()
+			cond, binds := l.buildErrorArmCondAndBinds(fc, arm, scrut, tagGet, es, okTy)
+			body := append(binds, l.lowerMatchArmBody(fc, arm, targetLocalID)...)
+			if arm.Guard != nil {
+				g := l.lowerExpr(fc, arm.Guard)
+				if cond == nil {
+					cond = g
+				} else {
+					cond = &ir.Binary{Op: "&&", Left: cond, Right: g, Ty: ir.TyBool}
+				}
+			}
+			fc.popScope()
+			if cond == nil {
+				chain = body
+			} else {
+				chain = []ir.Stmt{&ir.If{Pos: arm.Pos, Cond: cond, Then: body, Else: chain}}
+			}
+		}
+		return append([]ir.Stmt{&ir.LocalSet{Pos: me.Pos, LocalID: tagID, Val: tagExpr}}, chain...)
+	}
+
+	// Group unguarded arms by outer tag (0 = Ok, 1..N = error members).
+	var okBody []ir.Stmt
+	hasOk := false
+	type memberArmGroup struct {
+		tag      uint32
+		memberTy ir.Type
+		arms     []MatchArm
+	}
+	var memberOrder []uint32
+	memberGroups := make(map[uint32]*memberArmGroup)
+	var defaultBody []ir.Stmt
+	hasDefault := false
+
+	for _, arm := range me.Arms {
+		pat := arm.Pattern
+		switch pat.Kind {
+		case "wildcard":
+			fc.pushScope()
+			defaultBody = l.lowerMatchArmBody(fc, arm, targetLocalID)
+			fc.popScope()
+			hasDefault = true
+		case "ident":
+			if pat.Ident == "_" {
+				fc.pushScope()
+				defaultBody = l.lowerMatchArmBody(fc, arm, targetLocalID)
+				fc.popScope()
+				hasDefault = true
+			} else if tag, ok := es.MemberTag(pat.Ident); ok {
+				mt, _ := es.MemberByTag(tag)
+				if _, exists := memberGroups[tag]; !exists {
+					memberOrder = append(memberOrder, tag)
+					memberGroups[tag] = &memberArmGroup{tag: tag, memberTy: mt}
+				}
+				memberGroups[tag].arms = append(memberGroups[tag].arms, arm)
+			}
+		case "variant":
+			normEnum := strings.ReplaceAll(pat.EnumName, "::", ".")
+			if (normEnum == "Result" && pat.Variant == "Ok") || (normEnum == "" && pat.Variant == "Ok") {
+				fc.pushScope()
+				var body []ir.Stmt
+				if len(pat.Bindings) == 1 && pat.Bindings[0] != "_" && okTy.Kind != ir.TypeVoid {
+					bid := fc.allocLocal(pat.Bindings[0], okTy, false)
+					body = append(body, &ir.LocalSet{Pos: arm.Pos, LocalID: bid, Val: &ir.ResultPayload{Base: scrut, Member: 0, Ty: okTy}})
+				}
+				body = append(body, l.lowerMatchArmBody(fc, arm, targetLocalID)...)
+				fc.popScope()
+				okBody = body
+				hasOk = true
+			} else if (normEnum == "Result" && pat.Variant == "Err") || normEnum == "Err" || (normEnum == "" && pat.Variant == "Err") {
+				fc.pushScope()
+				var body []ir.Stmt
+				if len(pat.Bindings) == 1 && pat.Bindings[0] != "_" && len(es.Members) == 1 {
+					bid := fc.allocLocal(pat.Bindings[0], es.Members[0], false)
+					body = append(body, &ir.LocalSet{Pos: arm.Pos, LocalID: bid, Val: &ir.ResultPayload{Base: scrut, Member: es.Tags[0], Ty: es.Members[0]}})
+				}
+				body = append(body, l.lowerMatchArmBody(fc, arm, targetLocalID)...)
+				fc.popScope()
+				defaultBody = body
+				hasDefault = true
+			} else if tag, ok := es.MemberTag(normEnum); ok {
+				mt, _ := es.MemberByTag(tag)
+				if _, exists := memberGroups[tag]; !exists {
+					memberOrder = append(memberOrder, tag)
+					memberGroups[tag] = &memberArmGroup{tag: tag, memberTy: mt}
+				}
+				memberGroups[tag].arms = append(memberGroups[tag].arms, arm)
+			} else if normEnum == "" {
+				if tag, ok := es.MemberTag(pat.Variant); ok {
+					mt, _ := es.MemberByTag(tag)
+					if _, exists := memberGroups[tag]; !exists {
+						memberOrder = append(memberOrder, tag)
+						memberGroups[tag] = &memberArmGroup{tag: tag, memberTy: mt}
+					}
+					memberGroups[tag].arms = append(memberGroups[tag].arms, arm)
+				}
+			}
+		case "or":
+			for _, alt := range pat.Alts {
+				sub := arm
+				sub.Pattern = alt
+				normEnum := strings.ReplaceAll(alt.EnumName, "::", ".")
+				if (normEnum == "Result" && alt.Variant == "Ok") || (normEnum == "" && alt.Variant == "Ok") {
+					fc.pushScope()
+					okBody = l.lowerMatchArmBody(fc, sub, targetLocalID)
+					fc.popScope()
+					hasOk = true
+				} else if tag, ok := es.MemberTag(normEnum); ok {
+					mt, _ := es.MemberByTag(tag)
+					if _, exists := memberGroups[tag]; !exists {
+						memberOrder = append(memberOrder, tag)
+						memberGroups[tag] = &memberArmGroup{tag: tag, memberTy: mt}
+					}
+					memberGroups[tag].arms = append(memberGroups[tag].arms, sub)
+				}
+			}
+		}
+	}
+
+	sw := &ir.Switch{Pos: me.Pos, Scrutinee: tagExpr}
+	if hasOk {
+		sw.Cases = append(sw.Cases, ir.SwitchCase{TagValues: []int64{0}, Body: okBody})
+	}
+	for _, tag := range memberOrder {
+		grp := memberGroups[tag]
+		errVal := &ir.ResultPayload{Base: scrut, Member: tag, Ty: grp.memberTy}
+		if grp.memberTy.Kind == ir.TypeEnum {
+			ed := l.cf.Enums[grp.memberTy.Name]
+			if ed != nil {
+				errID := fc.allocLocal("$match_err", grp.memberTy, false)
+				errGet := &ir.LocalGet{LocalID: errID, Ty: grp.memberTy}
+				var inner ir.Expr = errGet
+				if ed.HasPayload {
+					inner = &ir.TagOf{Val: errGet, Ty: ir.Type{Kind: ed.Repr}}
+				}
+				innerSW := &ir.Switch{Pos: me.Pos, Scrutinee: inner}
+				for _, arm := range grp.arms {
+					fc.pushScope()
+					var abody []ir.Stmt
+					abody = append(abody, l.extractErrorEnumBindings(fc, arm, errGet, ed)...)
+					abody = append(abody, l.lowerMatchArmBody(fc, arm, targetLocalID)...)
+					fc.popScope()
+					if arm.Pattern.Kind == "variant" && arm.Pattern.Variant != "" {
+						if ev, ok := ed.ByName[arm.Pattern.Variant]; ok {
+							innerSW.Cases = append(innerSW.Cases, ir.SwitchCase{TagValues: []int64{ev.Discriminant}, Body: abody})
+							continue
+						}
+					}
+					innerSW.Default = abody
+				}
+				sw.Cases = append(sw.Cases, ir.SwitchCase{
+					TagValues: []int64{int64(tag)},
+					Body: []ir.Stmt{
+						&ir.LocalSet{Pos: me.Pos, LocalID: errID, Val: errVal},
+						innerSW,
+					},
+				})
+				continue
+			}
+		}
+		// Non-enum error member (e.g., Errno / i32 or struct error).
+		arm := grp.arms[0]
+		fc.pushScope()
+		var abody []ir.Stmt
+		if arm.Pattern.Kind == "variant" && len(arm.Pattern.Bindings) == 1 && arm.Pattern.Bindings[0] != "_" {
+			bid := fc.allocLocal(arm.Pattern.Bindings[0], grp.memberTy, false)
+			abody = append(abody, &ir.LocalSet{Pos: arm.Pos, LocalID: bid, Val: errVal})
+		}
+		abody = append(abody, l.lowerMatchArmBody(fc, arm, targetLocalID)...)
+		fc.popScope()
+		sw.Cases = append(sw.Cases, ir.SwitchCase{TagValues: []int64{int64(tag)}, Body: abody})
+	}
+	if hasDefault {
+		sw.Default = defaultBody
+	}
+	return []ir.Stmt{sw}
+}
+
+func (l *lowerer) buildErrorArmCondAndBinds(fc *fnLowerCtx, arm MatchArm, scrut, tagGet ir.Expr, es *ir.ErrorSetDef, okTy ir.Type) (ir.Expr, []ir.Stmt) {
+	pat := arm.Pattern
+	switch pat.Kind {
+	case "wildcard":
+		return nil, nil
+	case "ident":
+		if pat.Ident == "_" {
+			return nil, nil
+		}
+		if tag, ok := es.MemberTag(pat.Ident); ok {
+			return &ir.Binary{Op: "==", Left: tagGet, Right: &ir.ConstInt{Ty: tagGet.Type(), Val: uint64(tag)}, Ty: ir.TyBool}, nil
+		}
+		return nil, nil
+	case "variant":
+		normEnum := strings.ReplaceAll(pat.EnumName, "::", ".")
+		if (normEnum == "Result" && pat.Variant == "Ok") || (normEnum == "" && pat.Variant == "Ok") {
+			cond := &ir.Binary{Op: "==", Left: tagGet, Right: &ir.ConstInt{Ty: tagGet.Type(), Val: 0}, Ty: ir.TyBool}
+			var binds []ir.Stmt
+			if len(pat.Bindings) == 1 && pat.Bindings[0] != "_" && okTy.Kind != ir.TypeVoid {
+				bid := fc.allocLocal(pat.Bindings[0], okTy, false)
+				binds = append(binds, &ir.LocalSet{Pos: arm.Pos, LocalID: bid, Val: &ir.ResultPayload{Base: scrut, Member: 0, Ty: okTy}})
+			}
+			return cond, binds
+		}
+		if (normEnum == "Result" && pat.Variant == "Err") || normEnum == "Err" || (normEnum == "" && pat.Variant == "Err") {
+			cond := &ir.Binary{Op: "!=", Left: tagGet, Right: &ir.ConstInt{Ty: tagGet.Type(), Val: 0}, Ty: ir.TyBool}
+			var binds []ir.Stmt
+			if len(pat.Bindings) == 1 && pat.Bindings[0] != "_" && len(es.Members) == 1 {
+				bid := fc.allocLocal(pat.Bindings[0], es.Members[0], false)
+				binds = append(binds, &ir.LocalSet{Pos: arm.Pos, LocalID: bid, Val: &ir.ResultPayload{Base: scrut, Member: es.Tags[0], Ty: es.Members[0]}})
+			}
+			return cond, binds
+		}
+		if tag, ok := es.MemberTag(normEnum); ok {
+			mt, _ := es.MemberByTag(tag)
+			outerCond := &ir.Binary{Op: "==", Left: tagGet, Right: &ir.ConstInt{Ty: tagGet.Type(), Val: uint64(tag)}, Ty: ir.TyBool}
+			errVal := &ir.ResultPayload{Base: scrut, Member: tag, Ty: mt}
+			if ed := l.cf.Enums[normEnum]; ed != nil {
+				ev, vok := ed.ByName[pat.Variant]
+				if vok {
+					errID := fc.allocLocal("$match_err", mt, false)
+					errGet := &ir.LocalGet{LocalID: errID, Ty: mt}
+					var tagCmp ir.Expr = errGet
+					if ed.HasPayload {
+						tagCmp = &ir.TagOf{Val: errGet, Ty: ir.Type{Kind: ed.Repr}}
+					}
+					cond := &ir.Binary{
+						Op:    "&&",
+						Left:  outerCond,
+						Right: &ir.Binary{Op: "==", Left: tagCmp, Right: &ir.ConstInt{Ty: tagCmp.Type(), Val: uint64(ev.Discriminant)}, Ty: ir.TyBool},
+						Ty:    ir.TyBool,
+					}
+					binds := []ir.Stmt{&ir.LocalSet{Pos: arm.Pos, LocalID: errID, Val: errVal}}
+					binds = append(binds, l.extractErrorEnumBindings(fc, arm, errGet, ed)...)
+					return cond, binds
+				}
+			}
+			return outerCond, nil
+		}
+		if normEnum == "" {
+			if tag, ok := es.MemberTag(pat.Variant); ok {
+				mt, _ := es.MemberByTag(tag)
+				cond := &ir.Binary{Op: "==", Left: tagGet, Right: &ir.ConstInt{Ty: tagGet.Type(), Val: uint64(tag)}, Ty: ir.TyBool}
+				var binds []ir.Stmt
+				if len(pat.Bindings) == 1 && pat.Bindings[0] != "_" {
+					bid := fc.allocLocal(pat.Bindings[0], mt, false)
+					binds = append(binds, &ir.LocalSet{Pos: arm.Pos, LocalID: bid, Val: &ir.ResultPayload{Base: scrut, Member: tag, Ty: mt}})
+				}
+				return cond, binds
+			}
+		}
+	}
+	return nil, nil
+}
+
+func (l *lowerer) extractErrorEnumBindings(fc *fnLowerCtx, arm MatchArm, errGet ir.Expr, ed *ir.EnumDef) []ir.Stmt {
+	var body []ir.Stmt
+	if arm.Pattern.Kind != "variant" || len(arm.Pattern.Bindings) == 0 || ed == nil {
+		return nil
+	}
+	ev, ok := ed.ByName[arm.Pattern.Variant]
+	if !ok {
+		return nil
+	}
+	payOff := ed.PayloadOffset()
+	vName := sanitizeIdent(ev.Name)
+	for idx, bname := range arm.Pattern.Bindings {
+		if bname == "_" {
+			continue
+		}
+		var field ir.FieldLayout
+		var found bool
+		if arm.Pattern.Record {
+			for _, pf := range ev.PayloadFields {
+				if pf.Name == bname {
+					field = pf
+					found = true
+					break
+				}
+			}
+		} else {
+			field, found = ev.Binding(idx, bname)
+		}
+		if !found {
+			continue
+		}
+		bid := fc.allocLocal(bname, field.Type, false)
+		extract := &ir.FieldGet{
+			Base: &ir.FieldGet{
+				Base: &ir.FieldGet{
+					Base:   errGet,
+					Field:  "payload",
+					Offset: payOff,
+					Ty:     field.Type,
+				},
+				Field:  vName,
+				Offset: 0,
+				Ty:     field.Type,
+			},
+			Field:  sanitizeIdent(field.Name),
+			Offset: field.Offset,
+			Ty:     field.Type,
+		}
+		body = append(body, &ir.LocalSet{Pos: arm.Pos, LocalID: bid, Val: extract})
+	}
+	return body
+}
+
+// stripRealtimeTraces erases TraceAppend statements and TryExpr trace metadata
+// transitively from @realtime functions (specializing shared callees into __rt clones
+// when a non-realtime caller also calls them).
+func stripRealtimeTraces(mod *ir.Module) {
+	if mod == nil {
+		return
+	}
+	isRT := func(fn *ir.Func) bool {
+		for _, a := range fn.Attrs {
+			if a == "realtime" || a == "realtime()" {
+				return true
+			}
+		}
+		return false
+	}
+	byName := make(map[string]*ir.Func, len(mod.Funcs))
+	rtSet := make(map[string]bool)
+	for _, fn := range mod.Funcs {
+		if fn == nil {
+			continue
+		}
+		byName[fn.Name] = fn
+		if isRT(fn) {
+			rtSet[fn.Name] = true
+		}
+	}
+	if len(rtSet) == 0 {
+		return
+	}
+	// Strip directly inside every @realtime function.
+	for _, fn := range mod.Funcs {
+		if fn != nil && rtSet[fn.Name] {
+			fn.Body = stripTraceStmts(fn.Body)
+		}
+	}
+	// Ensure no callee reachable from @realtime retains trace ops.
+	// If a callee is called from @realtime and has trace ops, strip in place if not called by non-RT.
+	nonRTCalls := make(map[string]bool)
+	var collectCalls func([]ir.Stmt, map[string]bool)
+	var collectExprCalls func(ir.Expr, map[string]bool)
+	collectExprCalls = func(e ir.Expr, out map[string]bool) {
+		if e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *ir.Call:
+			if !x.IsExtern {
+				out[x.FuncName] = true
+			}
+			for _, a := range x.Args {
+				collectExprCalls(a, out)
+			}
+		case *ir.Unary:
+			collectExprCalls(x.Operand, out)
+		case *ir.Binary:
+			collectExprCalls(x.Left, out)
+			collectExprCalls(x.Right, out)
+		case *ir.Cast:
+			collectExprCalls(x.Src, out)
+		case *ir.TryExpr:
+			collectExprCalls(x.Operand, out)
+		case *ir.ResultMake:
+			collectExprCalls(x.Value, out)
+		case *ir.ResultTag:
+			collectExprCalls(x.Base, out)
+		case *ir.ResultPayload:
+			collectExprCalls(x.Base, out)
+		}
+	}
+	collectCalls = func(stmts []ir.Stmt, out map[string]bool) {
+		for _, st := range stmts {
+			switch s := st.(type) {
+			case *ir.LocalSet:
+				collectExprCalls(s.Val, out)
+			case *ir.Return:
+				collectExprCalls(s.Val, out)
+			case *ir.Fail:
+				collectExprCalls(s.Val, out)
+			case *ir.Eval:
+				collectExprCalls(s.Expr, out)
+			case *ir.If:
+				collectExprCalls(s.Cond, out)
+				collectCalls(s.Then, out)
+				collectCalls(s.Else, out)
+			case *ir.While:
+				collectExprCalls(s.Cond, out)
+				collectCalls(s.Body, out)
+			case *ir.ForRange:
+				collectCalls(s.Body, out)
+			case *ir.Switch:
+				collectExprCalls(s.Scrutinee, out)
+				for _, c := range s.Cases {
+					collectCalls(c.Body, out)
+				}
+				collectCalls(s.Default, out)
+			case *ir.Defer:
+				collectCalls(s.Body, out)
+			}
+		}
+	}
+	for _, fn := range mod.Funcs {
+		if fn != nil && !rtSet[fn.Name] {
+			collectCalls(fn.Body, nonRTCalls)
+		}
+	}
+	var queue []string
+	for name := range rtSet {
+		queue = append(queue, name)
+	}
+	visited := make(map[string]bool)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		fn := byName[cur]
+		if fn == nil {
+			continue
+		}
+		callees := make(map[string]bool)
+		collectCalls(fn.Body, callees)
+		for cname := range callees {
+			callee := byName[cname]
+			if callee == nil || rtSet[cname] {
+				continue
+			}
+			if !nonRTCalls[cname] {
+				callee.Body = stripTraceStmts(callee.Body)
+				rtSet[cname] = true
+				queue = append(queue, cname)
+			}
+		}
+	}
+}
+
+func stripTraceStmts(stmts []ir.Stmt) []ir.Stmt {
+	out := make([]ir.Stmt, 0, len(stmts))
+	for _, st := range stmts {
+		switch s := st.(type) {
+		case *ir.TraceAppend:
+			continue
+		case *ir.LocalSet:
+			s.Val = stripTraceExpr(s.Val)
+			out = append(out, s)
+		case *ir.Return:
+			s.Val = stripTraceExpr(s.Val)
+			out = append(out, s)
+		case *ir.Fail:
+			s.Val = stripTraceExpr(s.Val)
+			out = append(out, s)
+		case *ir.Eval:
+			s.Expr = stripTraceExpr(s.Expr)
+			out = append(out, s)
+		case *ir.If:
+			s.Cond = stripTraceExpr(s.Cond)
+			s.Then = stripTraceStmts(s.Then)
+			s.Else = stripTraceStmts(s.Else)
+			out = append(out, s)
+		case *ir.While:
+			s.Cond = stripTraceExpr(s.Cond)
+			s.Body = stripTraceStmts(s.Body)
+			out = append(out, s)
+		case *ir.ForRange:
+			s.Start = stripTraceExpr(s.Start)
+			s.End = stripTraceExpr(s.End)
+			s.Body = stripTraceStmts(s.Body)
+			out = append(out, s)
+		case *ir.Switch:
+			s.Scrutinee = stripTraceExpr(s.Scrutinee)
+			for i := range s.Cases {
+				s.Cases[i].Body = stripTraceStmts(s.Cases[i].Body)
+			}
+			s.Default = stripTraceStmts(s.Default)
+			out = append(out, s)
+		case *ir.Defer:
+			s.Body = stripTraceStmts(s.Body)
+			out = append(out, s)
+		default:
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+func stripTraceExpr(e ir.Expr) ir.Expr {
+	if e == nil {
+		return nil
+	}
+	switch x := e.(type) {
+	case *ir.TryExpr:
+		x.Operand = stripTraceExpr(x.Operand)
+		x.TraceBuf = nil
+		x.TraceTextOff = 0
+		x.TraceTextLen = 0
+		x.TraceText = ""
+		return x
+	case *ir.Unary:
+		x.Operand = stripTraceExpr(x.Operand)
+	case *ir.Binary:
+		x.Left = stripTraceExpr(x.Left)
+		x.Right = stripTraceExpr(x.Right)
+	case *ir.Cast:
+		x.Src = stripTraceExpr(x.Src)
+	case *ir.Call:
+		for i := range x.Args {
+			x.Args[i] = stripTraceExpr(x.Args[i])
+		}
+	case *ir.ResultMake:
+		x.Value = stripTraceExpr(x.Value)
+	case *ir.ResultTag:
+		x.Base = stripTraceExpr(x.Base)
+	case *ir.ResultPayload:
+		x.Base = stripTraceExpr(x.Base)
+	}
+	return e
 }

@@ -557,7 +557,11 @@ func formatPattern(p MatchPattern) string {
 			s = "." + p.Variant
 		}
 		if len(p.Bindings) > 0 {
-			s += "(" + strings.Join(p.Bindings, ", ") + ")"
+			if p.Record {
+				s += " { " + strings.Join(p.Bindings, ", ") + " }"
+			} else {
+				s += "(" + strings.Join(p.Bindings, ", ") + ")"
+			}
 		}
 		return s
 	default:

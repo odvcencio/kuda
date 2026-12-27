@@ -1322,7 +1322,13 @@ func (p *parser) parsePattern(n *gts.Node) MatchPattern {
 		}
 		for i := 0; i < n.ChildCount(); i++ {
 			c := n.Child(i)
-			if c == vNode || !c.IsNamed() {
+			if c == vNode {
+				continue
+			}
+			if !c.IsNamed() {
+				if p.w.Text(c) == "{" {
+					mp.Record = true
+				}
 				continue
 			}
 			if p.w.Type(c) == "identifier" {

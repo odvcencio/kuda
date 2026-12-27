@@ -261,12 +261,16 @@ func CompileModuleWithFuncCAS(
 	for _, ed := range mod.Enums {
 		enumDigest[ed.Name] = casEnumDigest(ed)
 	}
+	errSetDigest := make(map[string]string, len(mod.ErrorSets))
+	for _, es := range mod.ErrorSets {
+		errSetDigest[es.Name] = casErrorSetDigest(es)
+	}
 
 	out := make(map[string][]byte, len(funcs))
 	stats := CASCompileStats{TotalFuncs: len(funcs)}
 
 	for _, fn := range funcs {
-		key := moduleFuncCASKey(fn, target, flags, sigByName, structDigest, enumDigest)
+		key := moduleFuncCASKey(fn, target, flags, sigByName, structDigest, enumDigest, errSetDigest)
 		if store != nil {
 			if cached, ok := store.Get(key); ok {
 				out[fn.Name] = cached
@@ -296,7 +300,7 @@ func CompileModuleWithFuncCAS(
 func moduleFuncCASKey(
 	fn *ir.Func,
 	target, flags string,
-	sigByName, structDigest, enumDigest map[string]string,
+	sigByName, structDigest, enumDigest, errSetDigest map[string]string,
 ) string {
 	base := FuncCASKey(fn, target, flags)
 	callees, structs, enums := collectFuncDeps(fn)
@@ -316,6 +320,16 @@ func moduleFuncCASKey(
 	for _, e := range enums {
 		if dg, ok := enumDigest[e]; ok {
 			fmt.Fprintf(h, "enum:%s=%s\n", e, dg)
+		}
+	}
+	if len(errSetDigest) > 0 {
+		esKeys := make([]string, 0, len(errSetDigest))
+		for k := range errSetDigest {
+			esKeys = append(esKeys, k)
+		}
+		sort.Strings(esKeys)
+		for _, k := range esKeys {
+			fmt.Fprintf(h, "errset:%s=%s\n", k, errSetDigest[k])
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
@@ -432,6 +446,13 @@ func collectFuncDeps(fn *ir.Func) (callees, structs, enums []string) {
 			scanExpr(x.Channel)
 		case *ir.TryExpr:
 			scanExpr(x.Operand)
+			scanExpr(x.TraceBuf)
+		case *ir.ResultMake:
+			scanExpr(x.Value)
+		case *ir.ResultTag:
+			scanExpr(x.Base)
+		case *ir.ResultPayload:
+			scanExpr(x.Base)
 		case *ir.Call:
 			if !x.IsExtern && x.FuncName != "" && x.FuncName != fn.Name {
 				calleeSet[x.FuncName] = true
@@ -487,6 +508,8 @@ func collectFuncDeps(fn *ir.Func) (callees, structs, enums []string) {
 				scanExpr(s.Val)
 			case *ir.Fail:
 				scanExpr(s.Val)
+			case *ir.TraceAppend:
+				scanExpr(s.Buffer)
 			case *ir.Defer:
 				scanStmts(s.Body)
 			case *ir.ArenaBlock:
@@ -590,6 +613,19 @@ func casEnumDigest(ed *ir.EnumDef) string {
 	return HashBytes([]byte(b.String()))
 }
 
+func casErrorSetDigest(es *ir.ErrorSetDef) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "errset:%s|", es.Name)
+	for i, m := range es.Members {
+		var tag uint32 = uint32(i + 1)
+		if i < len(es.Tags) {
+			tag = es.Tags[i]
+		}
+		fmt.Fprintf(&b, "%d:%s,", tag, m)
+	}
+	return HashBytes([]byte(b.String()))
+}
+
 func casHashStmts(b *strings.Builder, stmts []ir.Stmt) {
 	for _, st := range stmts {
 		switch s := st.(type) {
@@ -689,6 +725,10 @@ func casHashStmts(b *strings.Builder, stmts []ir.Stmt) {
 		case *ir.Fail:
 			b.WriteString("FAIL(")
 			casHashExpr(b, s.Val)
+			b.WriteString(");")
+		case *ir.TraceAppend:
+			fmt.Fprintf(b, "TRACE(%d,%d,", s.TextOffset, s.TextLen)
+			casHashExpr(b, s.Buffer)
 			b.WriteString(");")
 		case *ir.Defer:
 			b.WriteString("DEF{")
@@ -916,6 +956,25 @@ func casHashExpr(b *strings.Builder, e ir.Expr) {
 	case *ir.TryExpr:
 		b.WriteString("TRY(")
 		casHashExpr(b, x.Operand)
+		if len(x.TagMap) > 0 {
+			fmt.Fprintf(b, ",tm=%v", x.TagMap)
+		}
+		if x.TraceBuf != nil {
+			fmt.Fprintf(b, ",tb=%d:%d:", x.TraceTextOff, x.TraceTextLen)
+			casHashExpr(b, x.TraceBuf)
+		}
+		b.WriteByte(')')
+	case *ir.ResultMake:
+		fmt.Fprintf(b, "RM(%v,%d,%s,", x.Ok, x.Member, x.Ty)
+		casHashExpr(b, x.Value)
+		b.WriteByte(')')
+	case *ir.ResultTag:
+		fmt.Fprintf(b, "RT(%s,", x.Ty)
+		casHashExpr(b, x.Base)
+		b.WriteByte(')')
+	case *ir.ResultPayload:
+		fmt.Fprintf(b, "RP(%d,%s,", x.Member, x.Ty)
+		casHashExpr(b, x.Base)
 		b.WriteByte(')')
 	case *ir.HostGetProp:
 		fmt.Fprintf(b, "HGP(%s,", x.Prop)

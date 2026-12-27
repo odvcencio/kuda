@@ -106,6 +106,16 @@ func SuggestFix(code, sourceLine string) *AutoFix {
 		patch = "guard partial op explicitly (e.g. `if b == 0 { return 0; }`) or return `T ! Err`"
 	case "KD3205":
 		patch = "use defer or declare a fallible return type"
+	case "KD3206":
+		patch = "remove the duplicate or unreachable error match arm"
+	case "KD3207":
+		patch = "add `@trace(trace)` and `trace: &mut ErrorTrace` to the enclosing function"
+	case "KD3208":
+		patch = "pass a static UTF-8 string literal (<= 65535 bytes) to `.context(...)`"
+	case "KD3209":
+		patch = "ensure `@realtime` specialization erases all `.context(...)` trace operations"
+	case "KD3210":
+		patch = "declare the error member in the return error set and pass valid payload fields"
 	case "KD3301":
 		patch = "add explicit parameter types, e.g. `|x: i32| x + 1`"
 	case "KD3302":
@@ -814,6 +824,56 @@ var diagCatalog = []DiagDoc{
 		BadExample:  "pkg app\nfunc cleanup() {}\nfunc run() { errdefer cleanup(); }\n",
 		GoodExample: "pkg app\nfunc cleanup() {}\nfunc main() ! { errdefer cleanup(); fail 1; }\n",
 		Remediation: "Use defer for unconditional cleanup or declare a fallible return type.",
+	},
+	{
+		Code:        "KD3206",
+		Category:    "errors",
+		Severity:    "error",
+		Title:       "Duplicate or unreachable error pattern",
+		Summary:     "A `match` over a typed error union contains an unguarded arm covering a success or error variant already matched by an earlier unguarded arm.",
+		BadExample:  "pkg app\nenum ErrA { Fail }\nfunc f() -> i64 ! ErrA { return 0; }\nfunc g() -> i64 {\n    let r = f();\n    return match r {\n        Result.Ok(v) => v,\n        ErrA.Fail => -1,\n        ErrA.Fail => -2,\n    };\n}\n",
+		GoodExample: "pkg app\nenum ErrA { Fail }\nfunc f() -> i64 ! ErrA { return 0; }\nfunc g() -> i64 {\n    let r = f();\n    return match r {\n        Result.Ok(v) => v,\n        ErrA.Fail => -1,\n    };\n}\n",
+		Remediation: "Remove or merge the duplicate error arm, or move any guarded arm before the unguarded catch-all arm.",
+	},
+	{
+		Code:        "KD3207",
+		Category:    "errors",
+		Severity:    "error",
+		Title:       "Missing, escaping, or aliased context buffer",
+		Summary:     "A `.context(...)` call requires an explicit caller-owned `@trace(trace)` binding referencing a `trace: &mut ErrorTrace` parameter that does not escape or alias another mutable borrow.",
+		BadExample:  "pkg app\nenum ErrA { Fail }\nfunc step() -> i64 ! ErrA { return 1; }\nfunc run() -> i64 ! ErrA { return step().context(\"step\")?; }\n",
+		GoodExample: "pkg app\nenum ErrA { Fail }\nfunc step() -> i64 ! ErrA { return 1; }\n@trace(trace)\nfunc run(trace: &mut ErrorTrace) -> i64 ! ErrA { return step().context(\"step\")?; }\n",
+		Remediation: "Add `@trace(trace)` and a `trace: &mut ErrorTrace` parameter, and avoid returning or aliasing the trace buffer.",
+	},
+	{
+		Code:        "KD3208",
+		Category:    "errors",
+		Severity:    "error",
+		Title:       "Nonliteral or oversized error context",
+		Summary:     "`.context(...)` accepts only a single static UTF-8 string literal of at most 65,535 bytes so error propagation stays zero-allocation.",
+		BadExample:  "pkg app\nenum ErrA { Fail }\nfunc step() -> i64 ! ErrA { return 1; }\n@trace(trace)\nfunc run(trace: &mut ErrorTrace, msg: str) -> i64 ! ErrA { return step().context(msg)?; }\n",
+		GoodExample: "pkg app\nenum ErrA { Fail }\nfunc step() -> i64 ! ErrA { return 1; }\n@trace(trace)\nfunc run(trace: &mut ErrorTrace) -> i64 ! ErrA { return step().context(\"step\")?; }\n",
+		Remediation: "Replace the dynamic argument with a static UTF-8 string literal no longer than 65,535 bytes.",
+	},
+	{
+		Code:        "KD3209",
+		Category:    "errors",
+		Severity:    "error",
+		Title:       "Trace operation survives @realtime specialization",
+		Summary:     "A `TraceAppend` or traced `TryExpr` survived lowering or specialization inside a `@realtime` function or its reachable call graph.",
+		BadExample:  "pkg app\nenum ErrA { Fail }\nfunc step() -> i64 ! ErrA { return 1; }\n@realtime\nfunc run() -> i64 ! ErrA { return step().context(\"step\")?; }\n",
+		GoodExample: "pkg app\nenum ErrA { Fail }\nfunc step() -> i64 ! ErrA { return 1; }\n@realtime\nfunc run() -> i64 ! ErrA { return step()?; }\n",
+		Remediation: "Ensure `@realtime` callers strip trace appends and trace-only literals transitively.",
+	},
+	{
+		Code:        "KD3210",
+		Category:    "errors",
+		Severity:    "error",
+		Title:       "Undeclared error member or malformed payload",
+		Summary:     "A `fail` statement constructed an error variant not declared in the enclosing function's return error set, omitted a required payload field, or supplied a wrong payload type.",
+		BadExample:  "pkg app\nenum ErrA { Bad { code: u32 } }\nenum ErrB { Other }\nfunc run() -> i64 ! ErrA { fail ErrB.Other; }\n",
+		GoodExample: "pkg app\nenum ErrA { Bad { code: u32 } }\nfunc run() -> i64 ! ErrA { fail ErrA.Bad.{code: 1}; }\n",
+		Remediation: "Widen the function's return error set to include the error type and supply matching payload fields.",
 	},
 	{
 		Code:        "KD3301",

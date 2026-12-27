@@ -52,6 +52,9 @@ func ComputeLayouts(ptrSize uint32, structs []*StructDef, enums []*EnumDef) (*La
 				}
 			}
 			if t.Kind == TypeResult && t.ErrType != nil {
+				if t.ErrType.Kind == TypeErrorSet {
+					return nil
+				}
 				return visit(*t.ErrType)
 			}
 			return nil

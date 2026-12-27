@@ -73,6 +73,38 @@ type moduleCtx struct {
 	dataBase       uint32
 	internData     func([]byte) uint32
 	wideResBase    uint32
+	typedResBase   uint32
+	typedResSlotSz uint32
+	errSets        map[string]*ir.ErrorSetDef
+}
+
+func (m *moduleCtx) errorSetFor(t ir.Type) *ir.ErrorSetDef {
+	if !ir.IsTypedErrorResult(t) {
+		return nil
+	}
+	if m.errSets == nil {
+		m.errSets = make(map[string]*ir.ErrorSetDef, len(m.mod.ErrorSets))
+		for _, es := range m.mod.ErrorSets {
+			m.errSets[es.Name] = es
+		}
+	}
+	return m.errSets[t.ErrType.Name]
+}
+
+func (m *moduleCtx) ensureTypedResultSlab(minSlot uint32) (base, slotSz uint32) {
+	if m.typedResBase != 0 && m.typedResSlotSz >= minSlot {
+		return m.typedResBase, m.typedResSlotSz
+	}
+	slotSz = ir.AlignUp(minSlot, 16)
+	if slotSz < 64 {
+		slotSz = 64
+	}
+	// Layout: [0..4]="KDTR", [4..8]=ring cursor, [16..16+32*slotSz]=32 aligned slots.
+	buf := make([]byte, 16+32*slotSz)
+	copy(buf[:4], "KDTR")
+	m.typedResBase = m.internData(buf)
+	m.typedResSlotSz = slotSz
+	return m.typedResBase, m.typedResSlotSz
 }
 
 func (m *moduleCtx) ensureWideResultSlab() uint32 {
@@ -666,6 +698,8 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 		}
 		c.code.WriteByte(0x0C)
 		writeULEB(&c.code, uint64(c.nearestLabel(lblLoopCont)))
+	case *ir.TraceAppend:
+		return c.emitTraceAppend(s.Buffer, s.Text)
 	case *ir.Defer:
 		sc := &c.scopes[len(c.scopes)-1]
 		sc.defers = append(sc.defers, s)
@@ -762,6 +796,19 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 		c.emitLocalGet(retTmp)
 		c.code.WriteByte(0x0F)
 	case *ir.Fail:
+		if ir.IsTypedErrorResult(c.fn.Ret) && s.Val != nil && ir.IsTypedErrorResult(s.Val.Type()) {
+			errTmp := c.allocTemp(valI64)
+			if err := c.emitExpr(s.Val); err != nil {
+				return err
+			}
+			c.emitLocalSet(errTmp)
+			if err := c.emitAllReturnCleanup(true, nil); err != nil {
+				return err
+			}
+			c.emitLocalGet(errTmp)
+			c.code.WriteByte(0x0F)
+			return nil
+		}
 		if isWideResultType(c.fn.Ret, c.mctx.enums) {
 			errI32 := c.allocTemp(valI32)
 			slotLoc := c.allocTemp(valI32)
@@ -1754,6 +1801,12 @@ func (c *fnCompiler) emitExpr(ex ir.Expr) error {
 		return c.emitMathBinary(v)
 	case *ir.TryExpr:
 		return c.emitTryExpr(v)
+	case *ir.ResultMake:
+		return c.emitResultMake(v)
+	case *ir.ResultTag:
+		return c.emitResultTag(v)
+	case *ir.ResultPayload:
+		return c.emitResultPayload(v)
 	case *ir.Call:
 		return c.emitCall(v)
 	default:
@@ -3294,8 +3347,11 @@ func (c *fnCompiler) emitMathBinary(v *ir.MathBinary) error {
 }
 
 func (c *fnCompiler) emitTryExpr(v *ir.TryExpr) error {
-	resTmp := c.allocTemp(valI64)
 	opTy := v.Operand.Type()
+	if ir.IsTypedErrorResult(opTy) || ir.IsTypedErrorResult(c.fn.Ret) {
+		return c.emitTypedTryExpr(v)
+	}
+	resTmp := c.allocTemp(valI64)
 	opWide := isWideResultType(opTy, c.mctx.enums) || (opTy.Elem == nil && isWideResultOk(v.Ty, c.mctx.enums))
 	callerWide := isWideResultType(c.fn.Ret, c.mctx.enums)
 	if opWide {
@@ -4085,6 +4141,15 @@ func usesImplicitStackAlloc(stmts []ir.Stmt, enums map[string]*ir.EnumDef) bool 
 			}
 		case *ir.TryExpr:
 			walkE(ex.Operand)
+			if ex.TraceBuf != nil {
+				walkE(ex.TraceBuf)
+			}
+		case *ir.ResultMake:
+			walkE(ex.Value)
+		case *ir.ResultTag:
+			walkE(ex.Base)
+		case *ir.ResultPayload:
+			walkE(ex.Base)
 		}
 	}
 
@@ -4136,6 +4201,8 @@ func usesImplicitStackAlloc(stmts []ir.Stmt, enums map[string]*ir.EnumDef) bool 
 				walkE(s.Val)
 			case *ir.Fail:
 				walkE(s.Val)
+			case *ir.TraceAppend:
+				walkE(s.Buffer)
 			case *ir.Defer:
 				walkS(s.Body)
 			case *ir.ArenaBlock:
@@ -4296,6 +4363,15 @@ func collectFrameSlots(fn *ir.Func, enums map[string]*ir.EnumDef, globals map[in
 			walkE(ex.Channel)
 		case *ir.TryExpr:
 			walkE(ex.Operand)
+			if ex.TraceBuf != nil {
+				walkE(ex.TraceBuf)
+			}
+		case *ir.ResultMake:
+			walkE(ex.Value)
+		case *ir.ResultTag:
+			walkE(ex.Base)
+		case *ir.ResultPayload:
+			walkE(ex.Base)
 		case *ir.HostGetProp:
 			walkE(ex.Obj)
 		case *ir.HostGetIndex:
@@ -4377,6 +4453,8 @@ func collectFrameSlots(fn *ir.Func, enums map[string]*ir.EnumDef, globals map[in
 				walkE(s.Val)
 			case *ir.Fail:
 				walkE(s.Val)
+			case *ir.TraceAppend:
+				walkE(s.Buffer)
 			case *ir.Defer:
 				walkS(s.Body)
 			case *ir.ArenaBlock:
@@ -4541,4 +4619,327 @@ func (c *fnCompiler) strictFloat(vt, opcode byte, unary bool) {
 		c.code.Write([]byte{eq, 0x71})
 	}
 	c.code.Write([]byte{0x1b, 0x0b})
+}
+
+func (c *fnCompiler) emitAllocTypedResultSlot(slotLoc, totalSize uint32) {
+	base, slotSz := c.mctx.ensureTypedResultSlab(totalSize)
+	ringBase := ir.AlignUp(base+16, 16)
+	curTmp := c.allocTemp(valI32)
+	c.emitI32Const(int32(base))
+	c.code.Write([]byte{0x28, 0x02, 0x04}) // i32.load offset=4 (cursor)
+	c.emitLocalTee(curTmp)
+	c.emitI32Const(int32(slotSz))
+	c.code.WriteByte(0x6C) // i32.mul
+	c.emitI32Const(int32(ringBase))
+	c.code.WriteByte(0x6A) // i32.add
+	c.emitLocalSet(slotLoc)
+	// Advance cursor mod 32.
+	c.emitI32Const(int32(base))
+	c.emitLocalGet(curTmp)
+	c.emitI32Const(1)
+	c.code.WriteByte(0x6A)
+	c.emitI32Const(31)
+	c.code.WriteByte(0x71)
+	c.code.Write([]byte{0x36, 0x02, 0x04}) // i32.store offset=4
+	// Zero-fill slot bytes deterministically (8-byte stores, then remainder).
+	var off uint32
+	for off+8 <= totalSize {
+		c.emitLocalGet(slotLoc)
+		c.emitI64Const(0)
+		c.code.Write([]byte{0x37, 0x03})
+		writeULEB(&c.code, uint64(off))
+		off += 8
+	}
+	for off+4 <= totalSize {
+		c.emitLocalGet(slotLoc)
+		c.emitI32Const(0)
+		c.code.Write([]byte{0x36, 0x02})
+		writeULEB(&c.code, uint64(off))
+		off += 4
+	}
+	for off < totalSize {
+		c.emitLocalGet(slotLoc)
+		c.emitI32Const(0)
+		c.code.Write([]byte{0x3A, 0x00})
+		writeULEB(&c.code, uint64(off))
+		off++
+	}
+}
+
+func (c *fnCompiler) typedResultLayout(resTy ir.Type) (es *ir.ErrorSetDef, tagSize, payloadOff, totalSize uint32) {
+	es = c.mctx.errorSetFor(resTy)
+	okTy := ir.TyVoid
+	if resTy.Elem != nil {
+		okTy = *resTy.Elem
+	}
+	tagSize, payloadOff, _, _, totalSize, _, ok := es.ComputeLayout(okTy, 4, c.mctx.structs, c.mctx.enums)
+	if !ok || totalSize < 8 {
+		tagSize, payloadOff, totalSize = 1, 8, 16
+	}
+	return es, tagSize, payloadOff, totalSize
+}
+
+func (c *fnCompiler) emitResultMake(v *ir.ResultMake) error {
+	_, tagSize, payloadOff, totalSize := c.typedResultLayout(v.Ty)
+	slotLoc := c.allocTemp(valI32)
+	c.emitAllocTypedResultSlot(slotLoc, totalSize)
+	tag := v.Member
+	if v.Ok {
+		tag = 0
+	}
+	c.emitLocalGet(slotLoc)
+	c.emitI32Const(int32(tag))
+	if tagSize == 4 {
+		c.code.Write([]byte{0x36, 0x02, 0x00}) // i32.store offset=0
+	} else {
+		c.code.Write([]byte{0x3A, 0x00, 0x00}) // i32.store8 offset=0
+	}
+	if v.Value != nil && v.Value.Type().Kind != ir.TypeVoid {
+		if err := c.emitTypedStore(v.Value.Type().Kind, &rawLocalAddrExpr{localID: slotLoc}, payloadOff, v.Value); err != nil {
+			return err
+		}
+	}
+	c.emitLocalGet(slotLoc)
+	c.code.WriteByte(0xAD) // i64.extend_i32_u
+	return nil
+}
+
+func (c *fnCompiler) emitResultTag(v *ir.ResultTag) error {
+	_, tagSize, _, _ := c.typedResultLayout(v.Base.Type())
+	if err := c.emitExpr(v.Base); err != nil {
+		return err
+	}
+	c.code.WriteByte(0xA7) // i32.wrap_i64
+	if tagSize == 4 {
+		c.code.Write([]byte{0x28, 0x02, 0x00}) // i32.load offset=0
+	} else {
+		c.code.Write([]byte{0x2D, 0x00, 0x00}) // i32.load8_u offset=0
+	}
+	return nil
+}
+
+func (c *fnCompiler) emitResultPayload(v *ir.ResultPayload) error {
+	_, _, payloadOff, _ := c.typedResultLayout(v.Base.Type())
+	if v.Ty.Kind == ir.TypeVoid {
+		return nil
+	}
+	ptrLoc := c.allocTemp(valI32)
+	if err := c.emitExpr(v.Base); err != nil {
+		return err
+	}
+	c.code.WriteByte(0xA7) // i32.wrap_i64
+	c.emitLocalSet(ptrLoc)
+	return c.emitTypedLoad(v.Ty.Kind, &rawLocalAddrExpr{localID: ptrLoc}, payloadOff, v.Ty)
+}
+
+func (c *fnCompiler) emitTraceAppend(buf ir.Expr, text string) error {
+	trPtr := c.allocTemp(valI32)
+	bytesPtr := c.allocTemp(valI32)
+	bytesLen := c.allocTemp(valI32)
+	usedLoc := c.allocTemp(valI32)
+	if err := c.emitExprAsI32(buf); err != nil {
+		return err
+	}
+	c.emitLocalTee(trPtr)
+	c.code.Write([]byte{0x28, 0x02, 0x00}) // bytes.ptr @ 0
+	c.emitLocalSet(bytesPtr)
+	c.emitLocalGet(trPtr)
+	c.code.Write([]byte{0x28, 0x02, 0x04}) // bytes.len @ 4
+	c.emitLocalSet(bytesLen)
+	c.emitLocalGet(trPtr)
+	c.code.Write([]byte{0x28, 0x02, 0x08}) // used @ 8
+	c.emitLocalSet(usedLoc)
+
+	need := int32(len(text) + 2)
+	// if used + need > bytesLen => truncated = 1
+	c.emitLocalGet(usedLoc)
+	c.emitI32Const(need)
+	c.code.WriteByte(0x6A) // i32.add
+	c.emitLocalGet(bytesLen)
+	c.code.WriteByte(0x4B) // i32.gt_u
+	c.code.Write([]byte{0x04, valVoid})
+	c.pushLabel(lblOther)
+	c.emitLocalGet(trPtr)
+	c.emitI32Const(1)
+	c.code.Write([]byte{0x3A, 0x00, 0x0C}) // truncated @ 12 = 1
+	c.code.WriteByte(0x05)                 // else
+	dst := c.allocTemp(valI32)
+	c.emitLocalGet(bytesPtr)
+	c.emitLocalGet(usedLoc)
+	c.code.WriteByte(0x6A)
+	c.emitLocalSet(dst)
+	c.emitLocalGet(dst)
+	c.emitI32Const(int32(len(text) & 0xff))
+	c.code.Write([]byte{0x3A, 0x00, 0x00})
+	c.emitLocalGet(dst)
+	c.emitI32Const(int32((len(text) >> 8) & 0xff))
+	c.code.Write([]byte{0x3A, 0x00, 0x01})
+	dataAddr := c.mctx.internData([]byte(text))
+	for i := 0; i < len(text); i++ {
+		c.emitLocalGet(dst)
+		c.emitI32Const(int32(text[i]))
+		c.code.Write([]byte{0x3A, 0x00})
+		writeULEB(&c.code, uint64(i+2))
+	}
+	_ = dataAddr
+	c.emitLocalGet(trPtr)
+	c.emitLocalGet(usedLoc)
+	c.emitI32Const(need)
+	c.code.WriteByte(0x6A)
+	c.code.Write([]byte{0x36, 0x02, 0x08}) // used @ 8 += need
+	c.popLabel()
+	c.code.WriteByte(0x0B)
+	return nil
+}
+
+func (c *fnCompiler) emitTypedTryExpr(v *ir.TryExpr) error {
+	opTy := v.Operand.Type()
+	isOpTyped := ir.IsTypedErrorResult(opTy)
+	if !isOpTyped {
+		// Legacy !T widened into typed error set with Errno member.
+		opWide := isWideResultType(opTy, c.mctx.enums) || (opTy.Elem == nil && isWideResultOk(v.Ty, c.mctx.enums))
+		resTmp := c.allocTemp(valI64)
+		ptrLoc := c.allocTemp(valI32)
+		errLoc := c.allocTemp(valI32)
+		if err := c.emitExpr(v.Operand); err != nil {
+			return err
+		}
+		if opWide {
+			c.code.WriteByte(0xA7) // i32.wrap_i64 (boxed slot pointer)
+			c.emitLocalTee(ptrLoc)
+			c.code.Write([]byte{0x28, 0x02, 0x08}) // i32.load offset=8 (err)
+		} else {
+			c.emitLocalTee(resTmp)
+			c.code.WriteByte(0xA7) // i32.wrap_i64 (err)
+		}
+		c.emitLocalTee(errLoc)
+		c.code.Write([]byte{0x04, valVoid})
+		c.pushLabel(lblOther)
+		if v.TraceBuf != nil {
+			if err := c.emitTraceAppend(v.TraceBuf, v.TraceText); err != nil {
+				return err
+			}
+		}
+		if err := c.emitAllReturnCleanup(true, nil); err != nil {
+			return err
+		}
+		if ir.IsTypedErrorResult(c.fn.Ret) && len(v.TagMap) > 1 {
+			_, dstTagSz, dstPayOff, dstTotalSz := c.typedResultLayout(c.fn.Ret)
+			dstSlot := c.allocTemp(valI32)
+			c.emitAllocTypedResultSlot(dstSlot, dstTotalSz)
+			c.emitLocalGet(dstSlot)
+			c.emitI32Const(int32(v.TagMap[1]))
+			if dstTagSz == 4 {
+				c.code.Write([]byte{0x36, 0x02, 0x00})
+			} else {
+				c.code.Write([]byte{0x3A, 0x00, 0x00})
+			}
+			c.emitLocalGet(dstSlot)
+			c.emitLocalGet(errLoc)
+			c.code.Write([]byte{0x36, 0x02})
+			writeULEB(&c.code, uint64(dstPayOff))
+			c.emitLocalGet(dstSlot)
+			c.code.WriteByte(0xAD)
+			c.code.WriteByte(0x0F)
+		} else {
+			c.emitLocalGet(errLoc)
+			c.code.WriteByte(0xAD)
+			c.code.WriteByte(0x0F)
+		}
+		c.popLabel()
+		c.code.WriteByte(0x0B)
+		if v.Ty.Kind == ir.TypeVoid {
+			return nil
+		}
+		if opWide {
+			c.emitLocalGet(ptrLoc)
+			if v.Ty.Kind == ir.TypeF64 {
+				c.code.Write([]byte{0x2B, 0x03, 0x00}) // f64.load offset=0
+			} else {
+				c.code.Write([]byte{0x29, 0x03, 0x00}) // i64.load offset=0
+			}
+			return nil
+		}
+		c.emitLocalGet(resTmp)
+		c.emitI64Const(32)
+		c.code.WriteByte(0x88)
+		c.code.WriteByte(0xA7)
+		if v.Ty.Kind == ir.TypeF32 {
+			c.code.WriteByte(0xBE)
+		}
+		return nil
+	}
+
+	_, srcTagSz, srcPayOff, _ := c.typedResultLayout(opTy)
+	srcPtr := c.allocTemp(valI32)
+	srcTag := c.allocTemp(valI32)
+	if err := c.emitExpr(v.Operand); err != nil {
+		return err
+	}
+	c.code.WriteByte(0xA7)
+	c.emitLocalTee(srcPtr)
+	if srcTagSz == 4 {
+		c.code.Write([]byte{0x28, 0x02, 0x00})
+	} else {
+		c.code.Write([]byte{0x2D, 0x00, 0x00})
+	}
+	c.emitLocalTee(srcTag)
+	c.code.Write([]byte{0x04, valVoid})
+	c.pushLabel(lblOther)
+	if v.TraceBuf != nil {
+		if err := c.emitTraceAppend(v.TraceBuf, v.TraceText); err != nil {
+			return err
+		}
+	}
+	if err := c.emitAllReturnCleanup(true, nil); err != nil {
+		return err
+	}
+	if ir.IsTypedErrorResult(c.fn.Ret) && len(v.TagMap) > 0 {
+		_, dstTagSz, dstPayOff, dstTotalSz := c.typedResultLayout(c.fn.Ret)
+		dstSlot := c.allocTemp(valI32)
+		c.emitAllocTypedResultSlot(dstSlot, dstTotalSz)
+		// Copy payload bytes verbatim from srcPtr+srcPayOff to dstSlot+dstPayOff.
+		copyLen := dstTotalSz - dstPayOff
+		for i := uint32(0); i < copyLen; i++ {
+			c.emitLocalGet(dstSlot)
+			c.emitLocalGet(srcPtr)
+			c.code.Write([]byte{0x2D, 0x00})
+			writeULEB(&c.code, uint64(srcPayOff+i))
+			c.code.Write([]byte{0x3A, 0x00})
+			writeULEB(&c.code, uint64(dstPayOff+i))
+		}
+		for sTag := 1; sTag < len(v.TagMap); sTag++ {
+			dTag := v.TagMap[sTag]
+			if dTag == 0 {
+				continue
+			}
+			c.emitLocalGet(srcTag)
+			c.emitI32Const(int32(sTag))
+			c.code.WriteByte(0x46) // i32.eq
+			c.code.Write([]byte{0x04, valVoid})
+			c.pushLabel(lblOther)
+			c.emitLocalGet(dstSlot)
+			c.emitI32Const(int32(dTag))
+			if dstTagSz == 4 {
+				c.code.Write([]byte{0x36, 0x02, 0x00})
+			} else {
+				c.code.Write([]byte{0x3A, 0x00, 0x00})
+			}
+			c.popLabel()
+			c.code.WriteByte(0x0B)
+		}
+		c.emitLocalGet(dstSlot)
+		c.code.WriteByte(0xAD)
+		c.code.WriteByte(0x0F)
+	} else {
+		c.emitLocalGet(srcPtr)
+		c.code.WriteByte(0xAD)
+		c.code.WriteByte(0x0F)
+	}
+	c.popLabel()
+	c.code.WriteByte(0x0B)
+	if v.Ty.Kind == ir.TypeVoid {
+		return nil
+	}
+	return c.emitTypedLoad(v.Ty.Kind, &rawLocalAddrExpr{localID: srcPtr}, srcPayOff, v.Ty)
 }

@@ -568,6 +568,15 @@ func (bc *bridgeCollector) walkExpr(cs *contractState, pos ir.Pos, e ir.Expr) {
 		bc.walkExpr(cs, pos, ex.Channel)
 	case *ir.TryExpr:
 		bc.walkExpr(cs, pos, ex.Operand)
+		if ex.TraceBuf != nil {
+			bc.walkExpr(cs, pos, ex.TraceBuf)
+		}
+	case *ir.ResultMake:
+		bc.walkExpr(cs, pos, ex.Value)
+	case *ir.ResultTag:
+		bc.walkExpr(cs, pos, ex.Base)
+	case *ir.ResultPayload:
+		bc.walkExpr(cs, pos, ex.Base)
 	case *ir.HostGetProp:
 		bc.walkExpr(cs, pos, ex.Obj)
 	case *ir.HostGetIndex:
@@ -744,6 +753,10 @@ func (bc *bridgeCollector) walkStmt(cs *contractState, st ir.Stmt) *contractStat
 	case *ir.Fail:
 		bc.walkExpr(cs, s.Pos, s.Val)
 		cs.st.unreachable = true
+		return cs
+
+	case *ir.TraceAppend:
+		bc.walkExpr(cs, s.Pos, s.Buffer)
 		return cs
 
 	case *ir.Defer:

@@ -36,6 +36,12 @@ func Required(fn *ir.Func) bool {
 
 // Begin creates one cleanup stack per function or worker.
 func Begin(b *strings.Builder, result bool) *Stack {
+	return BeginTyped(b, result, false)
+}
+
+// BeginTyped creates one cleanup stack, checking .Tag != 0 for typed error sets
+// and .Err != 0 for legacy errno results.
+func BeginTyped(b *strings.Builder, result, typedErr bool) *Stack {
 	b.WriteString(`
  var __kdDefers []func(bool)
  __kdDrain := func(base int, failed bool) {
@@ -49,7 +55,9 @@ func Begin(b *strings.Builder, result bool) *Stack {
  }
  var __kdFailed bool
 `)
-	if result {
+	if result && typedErr {
+		b.WriteString("defer func(){ __kdDrain(0, __kdFailed || __kdResult.Tag != 0) }()\n")
+	} else if result {
 		b.WriteString("defer func(){ __kdDrain(0, __kdFailed || __kdResult.Err != 0) }()\n")
 	} else {
 		b.WriteString("defer func(){ __kdDrain(0, __kdFailed) }()\n")

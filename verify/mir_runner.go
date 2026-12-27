@@ -238,6 +238,9 @@ type mirVal struct {
 	fs     *FaultyMemFs
 	clk    *VirtualClock
 	isFail bool // Result error payload
+	isRes  bool // typed error-set result
+	resTag uint32
+	resVal *mirVal
 }
 
 type ctrlFlow uint8
@@ -804,8 +807,18 @@ func (vm *mirVM) execBlock(stmts []ir.Stmt, locals map[int]mirVal, defers *[][]i
 			if err != nil || cf != cfNone {
 				return cf, v, err
 			}
+			if v.isRes {
+				return cfFail, v, nil
+			}
 			v.isFail = true
 			return cfFail, v, nil
+
+		case *ir.TraceAppend:
+			bv, cf, err := vm.evalExpr(s.Buffer, locals)
+			if err != nil || cf != cfNone {
+				return cf, bv, err
+			}
+			vm.applyTraceAppend(bv, s.Text)
 
 		case *ir.Defer:
 			*defers = append(*defers, s.Body)
@@ -1341,12 +1354,76 @@ func (vm *mirVM) evalExpr(e ir.Expr, locals map[int]mirVal) (mirVal, ctrlFlow, e
 		chV.ch.queue = chV.ch.queue[1:]
 		return msg, cfNone, nil
 
+	case *ir.ResultMake:
+		var val mirVal
+		if ex.Value != nil {
+			var cf ctrlFlow
+			var err error
+			val, cf, err = vm.evalExpr(ex.Value, locals)
+			if err != nil || cf != cfNone {
+				return val, cf, err
+			}
+		}
+		tag := ex.Member
+		if ex.Ok {
+			tag = 0
+		}
+		cp := val
+		return mirVal{kind: vkStruct, isRes: true, resTag: tag, resVal: &cp, isFail: tag != 0}, cfNone, nil
+
+	case *ir.ResultTag:
+		bv, cf, err := vm.evalExpr(ex.Base, locals)
+		if err != nil || cf != cfNone {
+			return bv, cf, err
+		}
+		return mirVal{kind: vkInt, u: uint64(bv.resTag)}, cfNone, nil
+
+	case *ir.ResultPayload:
+		bv, cf, err := vm.evalExpr(ex.Base, locals)
+		if err != nil || cf != cfNone {
+			return bv, cf, err
+		}
+		if bv.resVal != nil {
+			return *bv.resVal, cfNone, nil
+		}
+		return mirVal{}, cfNone, nil
+
 	case *ir.TryExpr:
 		v, cf, err := vm.evalExpr(ex.Operand, locals)
 		if err != nil || cf != cfNone {
 			return v, cf, err
 		}
+		if v.isRes {
+			if v.resTag != 0 {
+				if ex.TraceBuf != nil {
+					if bv, bcf, berr := vm.evalExpr(ex.TraceBuf, locals); berr == nil && bcf == cfNone {
+						vm.applyTraceAppend(bv, ex.TraceText)
+					}
+				}
+				dstTag := v.resTag
+				if int(v.resTag) < len(ex.TagMap) && ex.TagMap[v.resTag] != 0 {
+					dstTag = ex.TagMap[v.resTag]
+				}
+				v.resTag = dstTag
+				v.isFail = true
+				return v, cfFail, nil
+			}
+			if v.resVal != nil {
+				return *v.resVal, cfNone, nil
+			}
+			return mirVal{}, cfNone, nil
+		}
 		if v.isFail {
+			if ex.TraceBuf != nil {
+				if bv, bcf, berr := vm.evalExpr(ex.TraceBuf, locals); berr == nil && bcf == cfNone {
+					vm.applyTraceAppend(bv, ex.TraceText)
+				}
+			}
+			if len(ex.TagMap) > 1 && ex.TagMap[1] != 0 {
+				cp := v
+				cp.isFail = false
+				return mirVal{kind: vkStruct, isRes: true, resTag: ex.TagMap[1], resVal: &cp, isFail: true}, cfFail, nil
+			}
 			return v, cfFail, nil
 		}
 		return v, cfNone, nil
@@ -2375,4 +2452,37 @@ func (v mirVal) format() string {
 	default:
 		return fmt.Sprintf("val(kind=%d)", v.kind)
 	}
+}
+
+func (vm *mirVM) applyTraceAppend(bv mirVal, text string) {
+	if bv.fields == nil {
+		return
+	}
+	used := uint32(bv.fields["used"].u)
+	sl := bv.fields["bytes"]
+	need := uint64(len(text)) + 2
+	var avail uint64
+	if sl.inMem {
+		avail = uint64(sl.memLen)
+	} else {
+		avail = uint64(len(sl.bytes))
+	}
+	if uint64(used)+need > avail || len(text) > 65535 {
+		bv.fields["truncated"] = mirVal{kind: vkBool, b: true}
+		return
+	}
+	off := int(used)
+	if sl.inMem {
+		ptr := int(sl.memPtr) + off
+		if ptr+int(need) <= len(vm.mem) {
+			vm.mem[ptr] = byte(len(text) & 0xff)
+			vm.mem[ptr+1] = byte((len(text) >> 8) & 0xff)
+			copy(vm.mem[ptr+2:], text)
+		}
+	} else if off+int(need) <= len(sl.bytes) {
+		sl.bytes[off] = byte(len(text) & 0xff)
+		sl.bytes[off+1] = byte((len(text) >> 8) & 0xff)
+		copy(sl.bytes[off+2:], text)
+	}
+	bv.fields["used"] = mirVal{kind: vkInt, u: uint64(used + uint32(need))}
 }

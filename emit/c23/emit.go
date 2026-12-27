@@ -103,6 +103,7 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 		opts:         opts,
 		structsByNam: make(map[string]*ir.StructDef, len(workMod.Structs)),
 		enumsByNam:   make(map[string]*ir.EnumDef, len(workMod.Enums)),
+		errSetsByNam: make(map[string]*ir.ErrorSetDef, len(workMod.ErrorSets)),
 		funcsByNam:   make(map[string]*ir.Func, len(workMod.Funcs)),
 		externsByNam: make(map[string]*ir.ExternDecl, len(workMod.Externs)),
 		globalsByID:  make(map[int]*ir.Global, len(workMod.Globals)),
@@ -118,6 +119,9 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 	}
 	for _, ed := range workMod.Enums {
 		e.enumsByNam[ed.Name] = ed
+	}
+	for _, es := range workMod.ErrorSets {
+		e.errSetsByNam[es.Name] = es
 	}
 	for _, fn := range workMod.Funcs {
 		e.funcsByNam[fn.Name] = fn
@@ -228,6 +232,11 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 	// Emit remaining enum/struct-dependent slice, optional, result, and channel typedefs.
 	e.emitCompoundTypedefs(&b)
 
+	// Emit zero-alloc error trace helper only if the module uses TraceAppend / traced TryExpr.
+	if e.usesTrace {
+		e.emitTraceAppendHelper(&b)
+	}
+
 	// Emit Plan 9 capability schemas and module capability mount table.
 	e.emitCapTables(&b)
 
@@ -290,6 +299,8 @@ type emitter struct {
 	freestanding bool
 	structsByNam map[string]*ir.StructDef
 	enumsByNam   map[string]*ir.EnumDef
+	errSetsByNam map[string]*ir.ErrorSetDef
+	usesTrace    bool
 	funcsByNam   map[string]*ir.Func
 	externsByNam map[string]*ir.ExternDecl
 	globalsByID  map[int]*ir.Global
@@ -502,6 +513,8 @@ func (e *emitter) typeKey(t ir.Type) string {
 			parts[i] = e.typeKey(f)
 		}
 		return "tup_" + strings.Join(parts, "_")
+	case ir.TypeErrorSet:
+		return "es_" + sanitizeCIdent(strings.ReplaceAll(t.Name, "|", "__"))
 	default:
 		return "i32"
 	}
@@ -818,6 +831,17 @@ func (e *emitter) scanExprForTypes(ex ir.Expr) {
 		e.scanExprForTypes(x.Channel)
 	case *ir.TryExpr:
 		e.scanExprForTypes(x.Operand)
+		if x.TraceBuf != nil {
+			e.usesTrace = true
+			e.scanExprForTypes(x.TraceBuf)
+		}
+	case *ir.ResultMake:
+		e.registerType(x.Ty)
+		e.scanExprForTypes(x.Value)
+	case *ir.ResultTag:
+		e.scanExprForTypes(x.Base)
+	case *ir.ResultPayload:
+		e.scanExprForTypes(x.Base)
 	}
 }
 
@@ -866,6 +890,9 @@ func (e *emitter) scanStmtsForTypes(stmts []ir.Stmt) {
 			e.scanExprForTypes(s.Val)
 		case *ir.Fail:
 			e.scanExprForTypes(s.Val)
+		case *ir.TraceAppend:
+			e.usesTrace = true
+			e.scanExprForTypes(s.Buffer)
 		case *ir.Defer:
 			e.scanStmtsForTypes(s.Body)
 		case *ir.ArenaBlock:
@@ -1378,7 +1405,7 @@ func typeUsesUserDef(t ir.Type) bool {
 	case ir.TypeSlice, ir.TypeArray, ir.TypePtr, ir.TypeRef, ir.TypeOptional, ir.TypeIdx, ir.TypeChan:
 		return t.Elem != nil && typeUsesUserDef(*t.Elem)
 	case ir.TypeResult:
-		return (t.Elem != nil && typeUsesUserDef(*t.Elem)) || (t.ErrType != nil && typeUsesUserDef(*t.ErrType))
+		return (t.Elem != nil && typeUsesUserDef(*t.Elem)) || (t.ErrType != nil && (t.ErrType.Kind == ir.TypeErrorSet || typeUsesUserDef(*t.ErrType)))
 	case ir.TypeTuple:
 		for _, f := range t.Fields {
 			if typeUsesUserDef(f) {
@@ -1452,6 +1479,38 @@ func (e *emitter) emitOptTypedef(b *strings.Builder, k string, t ir.Type) {
 }
 
 func (e *emitter) emitResTypedef(b *strings.Builder, k string, t ir.Type) {
+	if ir.IsTypedErrorResult(t) {
+		es := e.errSetsByNam[t.ErrType.Name]
+		tagCT := "uint8_t"
+		if es != nil && len(es.Members) > 255 {
+			tagCT = "uint32_t"
+		}
+		fmt.Fprintf(b, "typedef struct {\n    %s tag;\n", tagCT)
+		hasFields := false
+		if t.Elem != nil && t.Elem.Kind != ir.TypeVoid {
+			hasFields = true
+		}
+		if es != nil && len(es.Members) > 0 {
+			hasFields = true
+		}
+		if hasFields {
+			b.WriteString("    union {\n")
+			if t.Elem != nil && t.Elem.Kind != ir.TypeVoid {
+				fmt.Fprintf(b, "        %s;\n", e.cDecl(*t.Elem, "ok"))
+			}
+			if es != nil {
+				for i, m := range es.Members {
+					tag := es.Tags[i]
+					if m.Kind != ir.TypeVoid {
+						fmt.Fprintf(b, "        %s;\n", e.cDecl(m, fmt.Sprintf("e%d", tag)))
+					}
+				}
+			}
+			b.WriteString("    } payload;\n")
+		}
+		fmt.Fprintf(b, "} kd_%s;\n", k)
+		return
+	}
 	errCT := "int32_t"
 	if t.ErrType != nil {
 		errCT = e.cType(*t.ErrType)
@@ -1924,7 +1983,13 @@ func (e *emitter) emitMainWrapper(b *strings.Builder) {
 		fmt.Fprintf(b, "    %s();\n    return 0;\n", cname)
 	case ir.TypeResult:
 		fmt.Fprintf(b, "    %s _rc = %s();\n", e.cType(mainFn.Ret), cname)
-		if mainFn.Ret.Elem != nil && mainFn.Ret.Elem.IsInteger() {
+		if ir.IsTypedErrorResult(mainFn.Ret) {
+			if mainFn.Ret.Elem != nil && mainFn.Ret.Elem.IsInteger() {
+				b.WriteString("    return _rc.tag != 0 ? (int)_rc.tag : (int)_rc.payload.ok;\n")
+			} else {
+				b.WriteString("    return _rc.tag != 0 ? (int)_rc.tag : 0;\n")
+			}
+		} else if mainFn.Ret.Elem != nil && mainFn.Ret.Elem.IsInteger() {
 			b.WriteString("    return _rc.err != 0 ? (int)_rc.err : (int)_rc.val;\n")
 		} else {
 			b.WriteString("    return _rc.err != 0 ? (int)_rc.err : 0;\n")
@@ -2448,7 +2513,11 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			}
 			e.emitChanCleanups(b, e.chanOrderFn, depth)
 			if e.curFunc != nil && e.curFunc.Ret.Kind == ir.TypeResult {
-				fmt.Fprintf(b, "%sreturn (%s){ .err = 0 };\n", ind, e.cType(e.curFunc.Ret))
+				if ir.IsTypedErrorResult(e.curFunc.Ret) {
+					fmt.Fprintf(b, "%sreturn (%s){ .tag = 0 };\n", ind, e.cType(e.curFunc.Ret))
+				} else {
+					fmt.Fprintf(b, "%sreturn (%s){ .err = 0 };\n", ind, e.cType(e.curFunc.Ret))
+				}
 			} else if e.curFunc != nil && e.funcCNames[e.curFunc.Name] == "main" {
 				fmt.Fprintf(b, "%sreturn 0;\n", ind)
 			} else {
@@ -2491,7 +2560,11 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			fmt.Fprintf(b, "%s%s = %s;\n", ind, e.cDecl(e.curFunc.Ret, tmp), retStr)
 			errorCond := ""
 			if s.Val.Type().Kind == ir.TypeResult {
-				errorCond = tmp + ".err != 0"
+				if ir.IsTypedErrorResult(s.Val.Type()) {
+					errorCond = tmp + ".tag != 0"
+				} else {
+					errorCond = tmp + ".err != 0"
+				}
 			}
 			if err := e.emitAllDefers(b, depth, errorCond); err != nil {
 				return err
@@ -2524,14 +2597,29 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			return nil
 		}
 		if e.curFunc != nil && e.curFunc.Ret.Kind == ir.TypeResult {
-			errCT := "int32_t"
-			if e.curFunc.Ret.ErrType != nil {
-				errCT = e.cType(*e.curFunc.Ret.ErrType)
+			if ir.IsTypedErrorResult(e.curFunc.Ret) && ir.IsTypedErrorResult(s.Val.Type()) {
+				fmt.Fprintf(b, "%sreturn %s;\n", ind, valStr)
+			} else {
+				errCT := "int32_t"
+				if e.curFunc.Ret.ErrType != nil {
+					errCT = e.cType(*e.curFunc.Ret.ErrType)
+				}
+				fmt.Fprintf(b, "%sreturn (%s){ .err = (%s)(%s) };\n", ind, e.cType(e.curFunc.Ret), errCT, valStr)
 			}
-			fmt.Fprintf(b, "%sreturn (%s){ .err = (%s)(%s) };\n", ind, e.cType(e.curFunc.Ret), errCT, valStr)
 		} else {
 			fmt.Fprintf(b, "%skd_trap((int)(%s));\n", ind, valStr)
 		}
+		return nil
+
+	case *ir.TraceAppend:
+		bufStr, err := e.emitExpr(s.Buffer)
+		if err != nil {
+			return err
+		}
+		if s.Buffer.Type().Kind != ir.TypeRef && s.Buffer.Type().Kind != ir.TypePtr {
+			bufStr = "&(" + bufStr + ")"
+		}
+		fmt.Fprintf(b, "%skd_trace_append((%s), (const uint8_t *)%s, (uint16_t)%d);\n", ind, bufStr, traceCStrLit(s.Text), s.TextLen)
 		return nil
 
 	case *ir.ArenaBlock:
@@ -3279,6 +3367,44 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		pfx := "kd_" + e.typeKey(x.Channel.Type())
 		return fmt.Sprintf("%s_recv(%s)", pfx, ch), nil
 
+	case *ir.ResultMake:
+		ct := e.cType(x.Ty)
+		if x.Ok {
+			if x.Value == nil || x.Value.Type().Kind == ir.TypeVoid {
+				return fmt.Sprintf("((%s){ .tag = 0 })", ct), nil
+			}
+			vStr, err := e.emitExpr(x.Value)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("((%s){ .tag = 0, .payload = { .ok = (%s) } })", ct, vStr), nil
+		}
+		if x.Value == nil || x.Value.Type().Kind == ir.TypeVoid {
+			return fmt.Sprintf("((%s){ .tag = %d })", ct, x.Member), nil
+		}
+		vStr, err := e.emitExpr(x.Value)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("((%s){ .tag = %d, .payload = { .e%d = (%s) } })", ct, x.Member, x.Member, vStr), nil
+
+	case *ir.ResultTag:
+		bStr, err := e.emitExpr(x.Base)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("((%s).tag)", bStr), nil
+
+	case *ir.ResultPayload:
+		bStr, err := e.emitExpr(x.Base)
+		if err != nil {
+			return "", err
+		}
+		if x.Member == 0 {
+			return fmt.Sprintf("((%s).payload.ok)", bStr), nil
+		}
+		return fmt.Sprintf("((%s).payload.e%d)", bStr, x.Member), nil
+
 	case *ir.TryExpr:
 		opd, err := e.emitExpr(x.Operand)
 		if err != nil {
@@ -3287,6 +3413,62 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		opTy := x.Operand.Type()
 		if opTy.Kind != ir.TypeResult {
 			return opd, nil
+		}
+		if ir.IsTypedErrorResult(opTy) || (e.curFunc != nil && ir.IsTypedErrorResult(e.curFunc.Ret)) {
+			var traceStmt string
+			if x.TraceBuf != nil {
+				tbStr, terr := e.emitExpr(x.TraceBuf)
+				if terr != nil {
+					return "", terr
+				}
+				if x.TraceBuf.Type().Kind != ir.TypeRef && x.TraceBuf.Type().Kind != ir.TypePtr {
+					tbStr = "&(" + tbStr + ")"
+				}
+				traceStmt = fmt.Sprintf("kd_trace_append((%s), (const uint8_t *)%s, (uint16_t)%d); ", tbStr, traceCStrLit(x.TraceText), x.TraceTextLen)
+			}
+			var cleanupStr string
+			if e.hasExitCleanup() {
+				var cleanup strings.Builder
+				if err := e.emitAllDefers(&cleanup, 1, "1"); err != nil {
+					return "", err
+				}
+				e.emitChanCleanups(&cleanup, e.chanOrderFn, 1)
+				cleanupStr = "\n" + cleanup.String()
+			}
+			var retErr string
+			if e.curFunc != nil && ir.IsTypedErrorResult(e.curFunc.Ret) {
+				retCT := e.cType(e.curFunc.Ret)
+				if !ir.IsTypedErrorResult(opTy) && len(x.TagMap) > 1 {
+					dstTag := x.TagMap[1]
+					retErr = fmt.Sprintf("return (%s){ .tag = %d, .payload = { .e%d = _kd_tr.err } };", retCT, dstTag, dstTag)
+				} else if len(x.TagMap) > 0 {
+					var sw strings.Builder
+					sw.WriteString("switch (_kd_tr.tag) { ")
+					for srcTag := 1; srcTag < len(x.TagMap); srcTag++ {
+						dstTag := x.TagMap[srcTag]
+						if dstTag == 0 {
+							continue
+						}
+						fmt.Fprintf(&sw, "case %d: return (%s){ .tag = %d, .payload = { .e%d = _kd_tr.payload.e%d } }; ", srcTag, retCT, dstTag, dstTag, srcTag)
+					}
+					fmt.Fprintf(&sw, "default: return (%s){ .tag = _kd_tr.tag }; }", retCT)
+					retErr = sw.String()
+				} else {
+					retErr = "return _kd_tr;"
+				}
+			} else {
+				retErr = "kd_trap((int)_kd_tr.tag);"
+			}
+			errCheck := "_kd_tr.tag != 0"
+			okExpr := "_kd_tr.payload.ok"
+			if !ir.IsTypedErrorResult(opTy) {
+				errCheck = "_kd_tr.err != 0"
+				okExpr = "_kd_tr.val"
+			}
+			if opTy.Elem == nil || opTy.Elem.Kind == ir.TypeVoid {
+				return fmt.Sprintf("({ %s _kd_tr = (%s); if (%s) { %s%s%s } })", e.cType(opTy), opd, errCheck, traceStmt, cleanupStr, retErr), nil
+			}
+			return fmt.Sprintf("({ %s _kd_tr = (%s); if (%s) { %s%s%s } %s; })", e.cType(opTy), opd, errCheck, traceStmt, cleanupStr, retErr, okExpr), nil
 		}
 		var retErr string
 		if e.curFunc != nil && e.curFunc.Ret.Kind == ir.TypeResult {
@@ -4753,4 +4935,48 @@ func strictArithmetic(t ir.Type, op, left, right string) string {
 		return fmt.Sprintf("({ %s kd_nan_x=(%s); kd_nan_x<0 ? %s : %s(kd_nan_x); })", ty, left, invalid, root)
 	}
 	return fmt.Sprintf("KD_IEEE_BINARY(%s, (%s), %s, (%s), %s)", ty, left, op, right, invalid)
+}
+
+func (e *emitter) emitTraceAppendHelper(b *strings.Builder) {
+	b.WriteString("static inline void kd_trace_append(kd_ErrorTrace *tr, const uint8_t *msg, uint16_t len) {\n")
+	b.WriteString("    uint32_t need = (uint32_t)len + 2u;\n")
+	b.WriteString("    if ((uint64_t)tr->used + need > (uint64_t)tr->bytes.len) {\n")
+	b.WriteString("        tr->truncated = true;\n")
+	b.WriteString("        return;\n")
+	b.WriteString("    }\n")
+	b.WriteString("    tr->bytes.ptr[tr->used] = (uint8_t)(len & 0xffu);\n")
+	b.WriteString("    tr->bytes.ptr[tr->used + 1u] = (uint8_t)((len >> 8) & 0xffu);\n")
+	b.WriteString("    for (uint16_t i = 0; i < len; i++) {\n")
+	b.WriteString("        tr->bytes.ptr[tr->used + 2u + i] = msg[i];\n")
+	b.WriteString("    }\n")
+	b.WriteString("    tr->used += need;\n")
+	b.WriteString("}\n")
+}
+
+func traceCStrLit(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '\\':
+			b.WriteString("\\\\")
+		case '"':
+			b.WriteString("\\\"")
+		case '\n':
+			b.WriteString("\\n")
+		case '\r':
+			b.WriteString("\\r")
+		case '\t':
+			b.WriteString("\\t")
+		default:
+			if c < 32 || c > 126 {
+				fmt.Fprintf(&b, "\\%03o", c)
+			} else {
+				b.WriteByte(c)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }

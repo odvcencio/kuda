@@ -49,6 +49,44 @@ func (l *ErrorUnionLayout) HasVariant(name string) bool {
 	return false
 }
 
+// VariantTag returns the canonical outer tag (1..N) for member name.
+func (l *ErrorUnionLayout) VariantTag(name string) (uint32, bool) {
+	if l == nil {
+		return 0, false
+	}
+	for _, v := range l.Variants {
+		if v.Name == name {
+			return v.Tag, true
+		}
+	}
+	return 0, false
+}
+
+// CanonicalKey returns the sorted pipe-joined key used as ir.TypeErrorSet.Name.
+func (l *ErrorUnionLayout) CanonicalKey() string {
+	if l == nil {
+		return ""
+	}
+	return strings.Join(l.VariantNames(), "|")
+}
+
+// ToErrorSetDef converts this layout into an ir.ErrorSetDef for Typed MIR.
+func (l *ErrorUnionLayout) ToErrorSetDef() *ir.ErrorSetDef {
+	if l == nil {
+		return nil
+	}
+	def := &ir.ErrorSetDef{
+		Name:    l.CanonicalKey(),
+		Members: make([]ir.Type, len(l.Variants)),
+		Tags:    make([]uint32, len(l.Variants)),
+	}
+	for i, v := range l.Variants {
+		def.Members[i] = v.IRType
+		def.Tags[i] = v.Tag
+	}
+	return def
+}
+
 // VariantNames returns the canonically sorted variant names.
 func (l *ErrorUnionLayout) VariantNames() []string {
 	if l == nil {
@@ -108,6 +146,7 @@ func CheckErrorUnions(file *File) (*ErrorUnionInfo, []diag.Diagnostic) {
 			info.Unions[layout.Key] = layout
 		}
 	}
+	ec.ensureErrorTraceStruct()
 
 	// Check each function body.
 	for _, fn := range allFns {
@@ -117,12 +156,31 @@ func CheckErrorUnions(file *File) (*ErrorUnionInfo, []diag.Diagnostic) {
 }
 
 type errUnionChecker struct {
-	file    *File
-	info    *ErrorUnionInfo
-	diags   []diag.Diagnostic
-	aliases map[string]*TypeRef
-	structs map[string]*ir.StructDef
-	enums   map[string]*ir.EnumDef
+	file        *File
+	info        *ErrorUnionInfo
+	diags       []diag.Diagnostic
+	aliases     map[string]*TypeRef
+	structs     map[string]*ir.StructDef
+	enums       map[string]*ir.EnumDef
+	traceParam  string
+	isRealtime  bool
+	isLegacyErr bool
+}
+
+func (ec *errUnionChecker) ensureErrorTraceStruct() {
+	if _, ok := ec.structs["ErrorTrace"]; ok {
+		return
+	}
+	sd := &ir.StructDef{
+		Name: "ErrorTrace",
+		Fields: []ir.FieldLayout{
+			{Name: "bytes", Type: ir.SliceOf(ir.TyU8, true)},
+			{Name: "used", Type: ir.TyU32},
+			{Name: "truncated", Type: ir.TyBool},
+		},
+	}
+	_ = sd.ComputeLayout(8, ec.structs, ec.enums)
+	ec.structs["ErrorTrace"] = sd
 }
 
 func (ec *errUnionChecker) errf(pos ir.Pos, code, hint, format string, args ...any) {
@@ -161,7 +219,7 @@ func (ec *errUnionChecker) indexTypes() {
 			}
 			for _, rf := range v.RecordFields {
 				def.HasPayload = true
-				ev.PayloadTypes = append(ev.PayloadTypes, ec.approxIRType(rf.TypeRef))
+				ev.PayloadFields = append(ev.PayloadFields, ir.FieldLayout{Name: rf.Name, Type: ec.approxIRType(rf.TypeRef)})
 			}
 			def.Variants = append(def.Variants, ev)
 		}
@@ -343,6 +401,36 @@ func (ec *errUnionChecker) checkFunc(fn *FnDecl) {
 	if fn.Body == nil {
 		return
 	}
+	prevTrace, prevRT, prevLegacy := ec.traceParam, ec.isRealtime, ec.isLegacyErr
+	ec.traceParam, ec.isRealtime, ec.isLegacyErr = "", false, false
+	defer func() {
+		ec.traceParam, ec.isRealtime, ec.isLegacyErr = prevTrace, prevRT, prevLegacy
+	}()
+	for _, a := range fn.Attrs {
+		if a.Name == "realtime" {
+			ec.isRealtime = true
+		}
+		if a.Name == "trace" && len(a.Args) == 1 && a.Args[0].Value != "" {
+			ec.traceParam = a.Args[0].Value
+		}
+	}
+	if fn.RetType != nil && fn.RetType.Kind == "err" {
+		ec.isLegacyErr = true
+	}
+	if ec.traceParam != "" {
+		foundParam := false
+		for _, p := range fn.Params {
+			if p.Name == ec.traceParam && p.TypeRef != nil && p.TypeRef.Kind == "ref" && p.TypeRef.Mutable && p.TypeRef.Elem != nil && p.TypeRef.Elem.Name == "ErrorTrace" {
+				foundParam = true
+				break
+			}
+		}
+		if !foundParam {
+			ec.errf(fn.Pos, "KD3207",
+				fmt.Sprintf("add parameter `%s: &mut ErrorTrace` to `%s`", ec.traceParam, fn.Name),
+				"@trace(%s) on `%s` requires a matching `&mut ErrorTrace` parameter", ec.traceParam, fn.Name)
+		}
+	}
 	callerUnion := ec.info.FuncUnions[fn.Name]
 	varTypes := make(map[string]*ErrorUnionLayout)
 	for _, p := range fn.Params {
@@ -362,10 +450,188 @@ func (ec *errUnionChecker) exprErrorUnion(e Expr, varTypes map[string]*ErrorUnio
 	case *ParenExpr:
 		return ec.exprErrorUnion(x.Inner, varTypes)
 	case *CallExpr:
+		if fe, ok := x.Callee.(*FieldExpr); ok && fe.Field == "context" {
+			return ec.exprErrorUnion(fe.Target, varTypes)
+		}
 		name := callExprName(x.Callee)
 		return ec.info.FuncUnions[name]
 	}
 	return nil
+}
+
+func (ec *errUnionChecker) isLegacyErrExpr(e Expr) bool {
+	switch x := e.(type) {
+	case *ParenExpr:
+		return ec.isLegacyErrExpr(x.Inner)
+	case *CallExpr:
+		if fe, ok := x.Callee.(*FieldExpr); ok && fe.Field == "context" {
+			return ec.isLegacyErrExpr(fe.Target)
+		}
+		name := callExprName(x.Callee)
+		for _, fn := range collectAllFileFuncs(ec.file) {
+			if fn.Name == name && fn.RetType != nil && fn.RetType.Kind == "err" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (ec *errUnionChecker) checkFailStmt(fnName string, callerUnion *ErrorUnionLayout, s *FailStmt) {
+	if callerUnion == nil || s.Value == nil {
+		return
+	}
+	switch v := s.Value.(type) {
+	case *IntLitExpr:
+		if !callerUnion.HasVariant("Errno") {
+			ec.errf(s.Pos, "KD3210",
+				fmt.Sprintf("add `Errno` to `%s`'s return error set or fail with a declared error variant", fnName),
+				"numeric `fail` requires `Errno` in `%s`'s error set `%s`", fnName, callerUnion.Key)
+		}
+	case *StructLitExpr:
+		enumName, variantName, ok := splitEnumVariantName(v.TypeName)
+		if !ok {
+			if !callerUnion.HasVariant(v.TypeName) {
+				ec.errf(s.Pos, "KD3210",
+					fmt.Sprintf("declare `%s` in `%s`'s return error set", v.TypeName, fnName),
+					"undeclared error member `%s` in `fail` inside `%s` (error set `%s`)", v.TypeName, fnName, callerUnion.Key)
+			}
+			return
+		}
+		if !callerUnion.HasVariant(enumName) {
+			ec.errf(s.Pos, "KD3210",
+				fmt.Sprintf("add `%s` to `%s`'s return error set", enumName, fnName),
+				"error type `%s` is not declared in `%s`'s error set `%s`", enumName, fnName, callerUnion.Key)
+			return
+		}
+		ed := ec.enums[enumName]
+		if ed == nil {
+			return
+		}
+		ev, vok := ed.ByName[variantName]
+		if !vok {
+			ec.errf(s.Pos, "KD3210",
+				fmt.Sprintf("use a valid variant of enum `%s`", enumName),
+				"unknown error variant `%s.%s`", enumName, variantName)
+			return
+		}
+		provided := make(map[string]bool, len(v.Fields))
+		for _, fi := range v.Fields {
+			if provided[fi.Name] {
+				ec.errf(fi.Pos, "KD3210",
+					fmt.Sprintf("remove duplicate field `%s`", fi.Name),
+					"duplicate field `%s` in `%s.%s` payload", fi.Name, enumName, variantName)
+			}
+			provided[fi.Name] = true
+			found := false
+			for _, pf := range ev.PayloadFields {
+				if pf.Name == fi.Name {
+					found = true
+					break
+				}
+			}
+			if !found {
+				ec.errf(fi.Pos, "KD3210",
+					fmt.Sprintf("check field names on `%s.%s`", enumName, variantName),
+					"unknown payload field `%s` on `%s.%s`", fi.Name, enumName, variantName)
+			}
+		}
+		for _, pf := range ev.PayloadFields {
+			if !provided[pf.Name] {
+				ec.errf(s.Pos, "KD3210",
+					fmt.Sprintf("supply field `%s` in `%s.%s.{...}`", pf.Name, enumName, variantName),
+					"missing required payload field `%s` on `%s.%s`", pf.Name, enumName, variantName)
+			}
+		}
+	case *FieldExpr:
+		enumName := callExprName(v.Target)
+		if enumName != "" {
+			if !callerUnion.HasVariant(enumName) {
+				ec.errf(s.Pos, "KD3210",
+					fmt.Sprintf("add `%s` to `%s`'s return error set", enumName, fnName),
+					"error type `%s` is not declared in `%s`'s error set `%s`", enumName, fnName, callerUnion.Key)
+				return
+			}
+			if ed := ec.enums[enumName]; ed != nil {
+				ev, vok := ed.ByName[v.Field]
+				if !vok {
+					ec.errf(s.Pos, "KD3210",
+						fmt.Sprintf("use a valid variant of enum `%s`", enumName),
+						"unknown error variant `%s.%s`", enumName, v.Field)
+				} else if len(ev.PayloadFields) > 0 || len(ev.PayloadTypes) > 0 {
+					ec.errf(s.Pos, "KD3210",
+						fmt.Sprintf("construct `%s.%s` with its payload fields", enumName, v.Field),
+						"error variant `%s.%s` requires payload fields", enumName, v.Field)
+				}
+			}
+		}
+	case *ScopedIdentExpr:
+		enumName := strings.ReplaceAll(v.Scope, "::", ".")
+		if !callerUnion.HasVariant(enumName) {
+			ec.errf(s.Pos, "KD3210",
+				fmt.Sprintf("add `%s` to `%s`'s return error set", enumName, fnName),
+				"error type `%s` is not declared in `%s`'s error set `%s`", enumName, fnName, callerUnion.Key)
+			return
+		}
+		if ed := ec.enums[enumName]; ed != nil {
+			ev, vok := ed.ByName[v.Name]
+			if !vok {
+				ec.errf(s.Pos, "KD3210",
+					fmt.Sprintf("use a valid variant of enum `%s`", enumName),
+					"unknown error variant `%s.%s`", enumName, v.Name)
+			} else if len(ev.PayloadFields) > 0 || len(ev.PayloadTypes) > 0 {
+				ec.errf(s.Pos, "KD3210",
+					fmt.Sprintf("construct `%s.%s` with its payload fields", enumName, v.Name),
+					"error variant `%s.%s` requires payload fields", enumName, v.Name)
+			}
+		}
+	case *CallExpr:
+		if sc, ok := v.Callee.(*ScopedIdentExpr); ok {
+			enumName := strings.ReplaceAll(sc.Scope, "::", ".")
+			if !callerUnion.HasVariant(enumName) {
+				ec.errf(s.Pos, "KD3210",
+					fmt.Sprintf("add `%s` to `%s`'s return error set", enumName, fnName),
+					"error type `%s` is not declared in `%s`'s error set `%s`", enumName, fnName, callerUnion.Key)
+				return
+			}
+			if ed := ec.enums[enumName]; ed != nil {
+				ev, vok := ed.ByName[sc.Name]
+				if !vok {
+					ec.errf(s.Pos, "KD3210",
+						fmt.Sprintf("use a valid variant of enum `%s`", enumName),
+						"unknown error variant `%s.%s`", enumName, sc.Name)
+				} else if len(v.Args) != len(ev.PayloadTypes) && len(v.Args) != len(ev.PayloadFields) {
+					ec.errf(s.Pos, "KD3210",
+						fmt.Sprintf("pass the expected payload arguments for `%s.%s`", enumName, sc.Name),
+						"malformed payload for `%s.%s`: got %d argument(s)", enumName, sc.Name, len(v.Args))
+				}
+			}
+		}
+	}
+}
+
+func splitEnumVariantName(full string) (enumName, variantName string, ok bool) {
+	norm := strings.ReplaceAll(full, "::", ".")
+	idx := strings.LastIndex(norm, ".")
+	if idx <= 0 || idx >= len(norm)-1 {
+		return "", "", false
+	}
+	return norm[:idx], norm[idx+1:], true
+}
+
+func (ec *errUnionChecker) exprRefsTraceParam(e Expr) bool {
+	if ec.traceParam == "" || e == nil {
+		return false
+	}
+	switch x := e.(type) {
+	case *IdentExpr:
+		return x.Name == ec.traceParam
+	case *UnaryExpr:
+		return ec.exprRefsTraceParam(x.Operand)
+	case *ParenExpr:
+		return ec.exprRefsTraceParam(x.Inner)
+	}
+	return false
 }
 
 func (ec *errUnionChecker) walkBlock(fnName string, callerUnion *ErrorUnionLayout, varTypes map[string]*ErrorUnionLayout, b *Block) {
@@ -392,8 +658,14 @@ func (ec *errUnionChecker) walkStmt(fnName string, callerUnion *ErrorUnionLayout
 		}
 		ec.walkExpr(fnName, callerUnion, varTypes, s.Value)
 	case *ReturnStmt:
+		if ec.exprRefsTraceParam(s.Value) {
+			ec.errf(s.Pos, "KD3207",
+				"do not return the caller-borrowed trace buffer",
+				"context buffer `%s` escapes via return", ec.traceParam)
+		}
 		ec.walkExpr(fnName, callerUnion, varTypes, s.Value)
 	case *FailStmt:
+		ec.checkFailStmt(fnName, callerUnion, s)
 		ec.walkExpr(fnName, callerUnion, varTypes, s.Value)
 	case *AssignStmt:
 		ec.walkExpr(fnName, callerUnion, varTypes, s.Target)
@@ -435,11 +707,15 @@ func (ec *errUnionChecker) walkStmt(fnName string, callerUnion *ErrorUnionLayout
 	case *ExprStmt:
 		// KD3203: flag discarded unhandled T ! E call result statements.
 		if call, ok := s.Expr.(*CallExpr); ok {
-			if l := ec.info.FuncUnions[callExprName(call.Callee)]; l != nil {
+			if l := ec.exprErrorUnion(call, varTypes); l != nil {
+				name := callExprName(call.Callee)
+				if fe, fok := call.Callee.(*FieldExpr); fok && fe.Field == "context" {
+					name = "context"
+				}
 				ec.errf(call.Pos, "KD3203",
 					"propagate with `?`, handle with `match`, or bind explicitly with `let _ = ...;`",
 					"discarded unhandled error union result `%s` from call to `%s`",
-					l.Key, callExprName(call.Callee))
+					l.Key, name)
 			}
 		}
 		ec.walkExpr(fnName, callerUnion, varTypes, s.Expr)
@@ -455,6 +731,12 @@ func (ec *errUnionChecker) walkExpr(fnName string, callerUnion *ErrorUnionLayout
 		ec.walkExpr(fnName, callerUnion, varTypes, x.Operand)
 		src := ec.exprErrorUnion(x.Operand, varTypes)
 		if src == nil {
+			if ec.isLegacyErrExpr(x.Operand) && callerUnion != nil && !callerUnion.HasVariant("Errno") {
+				ec.errf(x.Pos, "KD3202",
+					fmt.Sprintf("add `Errno` to `%s`'s return error union or handle the errno result", fnName),
+					"cannot propagate legacy `!T` errno result into `%s`'s error union `%s` without an `Errno` member",
+					fnName, callerUnion.Key)
+			}
 			return
 		}
 		var toNames []string
@@ -497,6 +779,38 @@ func (ec *errUnionChecker) walkExpr(fnName string, callerUnion *ErrorUnionLayout
 			ec.walkStmt(fnName, callerUnion, varTypes, x.Else)
 		}
 	case *CallExpr:
+		if fe, ok := x.Callee.(*FieldExpr); ok && fe.Field == "context" && (ec.exprErrorUnion(fe.Target, varTypes) != nil || ec.isLegacyErrExpr(fe.Target)) {
+			if len(x.Args) != 1 {
+				ec.errf(x.Pos, "KD3208",
+					"pass exactly one static UTF-8 string literal to `.context(...)`",
+					"`.context(...)` expects 1 literal argument, got %d", len(x.Args))
+			} else if lit, ok := x.Args[0].(*StringLitExpr); !ok {
+				ec.errf(x.Args[0].ExprPos(), "KD3208",
+					"replace with a static UTF-8 string literal of at most 65,535 bytes",
+					"`.context(...)` requires a static UTF-8 string literal")
+			} else if len(lit.Val) > 65535 {
+				ec.errf(lit.Pos, "KD3208",
+					"shorten the context literal to at most 65,535 bytes",
+					"`.context(...)` literal length %d exceeds 65,535 bytes", len(lit.Val))
+			}
+			if !ec.isRealtime && ec.traceParam == "" {
+				ec.errf(x.Pos, "KD3207",
+					"add `@trace(trace)` and `trace: &mut ErrorTrace` to the enclosing function",
+					"`.context(...)` requires an explicit `@trace(buf)` buffer binding in `%s`", fnName)
+			}
+		} else if ec.traceParam != "" {
+			traceCount := 0
+			for _, a := range x.Args {
+				if ec.exprRefsTraceParam(a) {
+					traceCount++
+				}
+			}
+			if traceCount > 1 {
+				ec.errf(x.Pos, "KD3207",
+					"pass the trace buffer at most once per call",
+					"aliased context buffer `%s` passed multiple times", ec.traceParam)
+			}
+		}
 		ec.walkExpr(fnName, callerUnion, varTypes, x.Callee)
 		for _, a := range x.Args {
 			ec.walkExpr(fnName, callerUnion, varTypes, a)
@@ -538,18 +852,55 @@ func (ec *errUnionChecker) checkMatch(fnName string, callerUnion *ErrorUnionLayo
 	ec.walkExpr(fnName, callerUnion, varTypes, m.Scrutinee)
 	eu := ec.exprErrorUnion(m.Scrutinee, varTypes)
 	if eu != nil {
-		covered := make(map[string]bool, len(eu.Variants))
+		okCovered := false
+		memberCovered := make(map[string]bool, len(eu.Variants))
+		variantCovered := make(map[string]map[string]bool, len(eu.Variants))
 		hasWildcard := false
+
+		checkAndMark := func(pat MatchPattern, pos ir.Pos) {
+			if hasWildcard {
+				ec.errf(pos, "KD3206",
+					"remove the unreachable arm or place it before the wildcard arm",
+					"unreachable match arm in error union `%s` after wildcard", eu.Key)
+				return
+			}
+			switch pat.Kind {
+			case "wildcard":
+				hasWildcard = true
+			case "or":
+				for _, alt := range pat.Alts {
+					ec.checkOrMarkErrorPattern(alt, pos, eu, &okCovered, memberCovered, variantCovered, &hasWildcard)
+				}
+			default:
+				ec.checkOrMarkErrorPattern(pat, pos, eu, &okCovered, memberCovered, variantCovered, &hasWildcard)
+			}
+		}
+
 		for _, arm := range m.Arms {
 			if arm.Guard != nil {
 				continue
 			}
-			markErrorPatternCoverage(arm.Pattern, eu, covered, &hasWildcard)
+			checkAndMark(arm.Pattern, arm.Pos)
 		}
 		if !hasWildcard {
 			var missing []string
+			if !okCovered {
+				// Preserve legacy compatibility only if NO Result.Ok arm was written AND every error variant was covered?
+				// Blueprint Section 4B explicitly mandates covering success AND every variant of every error member.
+				missing = append(missing, "Result.Ok")
+			}
 			for _, v := range eu.Variants {
-				if !covered[v.Name] {
+				if memberCovered[v.Name] {
+					continue
+				}
+				if ed := ec.enums[v.Name]; ed != nil && len(ed.Variants) > 0 {
+					vm := variantCovered[v.Name]
+					for _, ev := range ed.Variants {
+						if vm == nil || !vm[ev.Name] {
+							missing = append(missing, v.Name+"."+ev.Name)
+						}
+					}
+				} else {
 					missing = append(missing, v.Name)
 				}
 			}
@@ -568,31 +919,77 @@ func (ec *errUnionChecker) checkMatch(fnName string, callerUnion *ErrorUnionLayo
 	}
 }
 
-func markErrorPatternCoverage(pat MatchPattern, eu *ErrorUnionLayout, covered map[string]bool, hasWildcard *bool) {
+func (ec *errUnionChecker) checkOrMarkErrorPattern(
+	pat MatchPattern,
+	pos ir.Pos,
+	eu *ErrorUnionLayout,
+	okCovered *bool,
+	memberCovered map[string]bool,
+	variantCovered map[string]map[string]bool,
+	hasWildcard *bool,
+) {
+	dupErr := func(label string) {
+		ec.errf(pos, "KD3206",
+			fmt.Sprintf("remove duplicate match arm for `%s`", label),
+			"duplicate or unreachable error pattern `%s` in match over `%s`", label, eu.Key)
+	}
 	switch pat.Kind {
 	case "wildcard":
 		*hasWildcard = true
-	case "or":
-		for _, alt := range pat.Alts {
-			markErrorPatternCoverage(alt, eu, covered, hasWildcard)
-		}
 	case "variant":
-		if pat.Variant == "Err" || pat.EnumName == "Err" {
-			// Generic Err(e) covers all error variants.
-			if len(pat.Bindings) == 1 && eu.HasVariant(pat.Bindings[0]) {
-				covered[pat.Bindings[0]] = true
+		if (pat.EnumName == "Result" && pat.Variant == "Ok") || (pat.EnumName == "" && pat.Variant == "Ok") {
+			if *okCovered {
+				dupErr("Result.Ok")
 				return
 			}
+			*okCovered = true
+			return
+		}
+		if pat.Variant == "Err" || pat.EnumName == "Err" {
+			if len(pat.Bindings) == 1 && eu.HasVariant(pat.Bindings[0]) {
+				if memberCovered[pat.Bindings[0]] {
+					dupErr(pat.Bindings[0])
+					return
+				}
+				memberCovered[pat.Bindings[0]] = true
+				return
+			}
+			allAlready := true
 			for _, v := range eu.Variants {
-				covered[v.Name] = true
+				if !memberCovered[v.Name] {
+					allAlready = false
+				}
+				memberCovered[v.Name] = true
+			}
+			if allAlready && len(eu.Variants) > 0 {
+				dupErr("Err")
 			}
 			return
 		}
-		if eu.HasVariant(pat.EnumName) {
-			covered[pat.EnumName] = true
+		enumName := strings.ReplaceAll(pat.EnumName, "::", ".")
+		if eu.HasVariant(enumName) {
+			if memberCovered[enumName] {
+				dupErr(enumName + "." + pat.Variant)
+				return
+			}
+			vm := variantCovered[enumName]
+			if vm == nil {
+				vm = make(map[string]bool)
+				variantCovered[enumName] = vm
+			}
+			if vm[pat.Variant] {
+				dupErr(enumName + "." + pat.Variant)
+				return
+			}
+			vm[pat.Variant] = true
+			return
 		}
 		if eu.HasVariant(pat.Variant) {
-			covered[pat.Variant] = true
+			if memberCovered[pat.Variant] {
+				dupErr(pat.Variant)
+				return
+			}
+			memberCovered[pat.Variant] = true
 		}
 	case "ident":
 		if pat.Ident == "_" {
@@ -600,7 +997,11 @@ func markErrorPatternCoverage(pat MatchPattern, eu *ErrorUnionLayout, covered ma
 			return
 		}
 		if eu.HasVariant(pat.Ident) {
-			covered[pat.Ident] = true
+			if memberCovered[pat.Ident] {
+				dupErr(pat.Ident)
+				return
+			}
+			memberCovered[pat.Ident] = true
 		}
 	}
 }
@@ -687,6 +1088,8 @@ func lookupPrimIRType(name string) ir.Type {
 		return ir.TyBytes
 	case "Money":
 		return ir.TyMoney
+	case "Errno":
+		return ir.TyI32
 	default:
 		return ir.TyInvalid
 	}

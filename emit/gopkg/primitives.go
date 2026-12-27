@@ -14,23 +14,59 @@ type optTypeSpec struct {
 }
 
 type resTypeSpec struct {
-	goName string
-	elemGo string
-	isVoid bool
+	goName   string
+	elemGo   string
+	isVoid   bool
+	errSet   *ir.ErrorSetDef
+	tagGo    string
+	members  []string // Go types for Members[0..N-1]
+	tags     []uint32
 }
 
 func resTypeGoName(t ir.Type, ctx *emitContext) string {
-	if t.Elem == nil || t.Elem.Kind == ir.TypeVoid {
-		return "ResVoid"
+	base := "ResVoid"
+	if t.Elem != nil && t.Elem.Kind != ir.TypeVoid {
+		base = "Res" + strings.TrimPrefix(optTypeGoName(*t.Elem, ctx), "Opt")
 	}
-	return "Res" + strings.TrimPrefix(optTypeGoName(*t.Elem, ctx), "Opt")
+	if ir.IsTypedErrorResult(t) {
+		key := strings.NewReplacer("|", "_", ".", "_", ":", "_", "-", "_", " ", "").Replace(t.ErrType.Name)
+		return base + "Err" + ExportGoName(key)
+	}
+	return base
 }
 
 func collectResTypes(ctx *emitContext) []resTypeSpec {
 	seen := make(map[string]resTypeSpec)
+	errSetMap := make(map[string]*ir.ErrorSetDef, len(ctx.mod.ErrorSets))
+	for _, es := range ctx.mod.ErrorSets {
+		errSetMap[es.Name] = es
+	}
 	var visitType func(t ir.Type)
 	visitType = func(t ir.Type) {
 		if t.Kind == ir.TypeResult {
+			if ir.IsTypedErrorResult(t) {
+				isVoid := t.Elem == nil || t.Elem.Kind == ir.TypeVoid
+				var elemGo string
+				if !isVoid {
+					visitType(*t.Elem)
+					elemGo = goTypeString(*t.Elem, ctx)
+				}
+				es := errSetMap[t.ErrType.Name]
+				name := resTypeGoName(t, ctx)
+				spec := resTypeSpec{goName: name, elemGo: elemGo, isVoid: isVoid, errSet: es, tagGo: "uint8"}
+				if es != nil {
+					if len(es.Members) > 255 {
+						spec.tagGo = "uint32"
+					}
+					for i, m := range es.Members {
+						visitType(m)
+						spec.members = append(spec.members, goTypeString(m, ctx))
+						spec.tags = append(spec.tags, es.Tags[i])
+					}
+				}
+				seen[name] = spec
+				return
+			}
 			if t.Elem == nil || t.Elem.Kind == ir.TypeVoid {
 				seen["ResVoid"] = resTypeSpec{goName: "ResVoid", isVoid: true}
 				return

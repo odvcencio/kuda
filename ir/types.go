@@ -172,10 +172,10 @@ const (
 	TypeStruct   // named struct
 	TypeEnum     // unboxed tagged enum
 	TypeTuple    // anonymous aligned tuple (T0, T1, ...)
-
 	// Appended 128-bit native-endian integers (preserve existing numeric identities above)
 	TypeI128
 	TypeU128
+	TypeErrorSet // canonical sorted typed error set (appended to preserve TypeKind values)
 )
 
 // Type represents a resolved static type in Kuda's Typed MIR.
@@ -305,6 +305,120 @@ func TupleOf(fields ...Type) Type {
 	cp := make([]Type, len(fields))
 	copy(cp, fields)
 	return Type{Kind: TypeTuple, Fields: cp}
+}
+
+// ErrorSetDef describes a canonical sorted deduplicated error set in `T ! (A | B)`.
+// Outer tag 0 is reserved for Ok; tags 1..N correspond to sorted Members[0..N-1].
+type ErrorSetDef struct {
+	Name    string   `json:"name"`
+	Members []Type   `json:"members"`
+	Tags    []uint32 `json:"tags"`
+}
+
+// TagType returns the smallest unsigned tag type for this error set:
+// u8 for up to 255 error members, u32 thereafter.
+func (es *ErrorSetDef) TagType() Type {
+	if es != nil && len(es.Members) > 255 {
+		return TyU32
+	}
+	return TyU8
+}
+
+// TagSize returns the byte size of the outer tag (1 for <=255 members, 4 otherwise).
+func (es *ErrorSetDef) TagSize() uint32 {
+	if es != nil && len(es.Members) > 255 {
+		return 4
+	}
+	return 1
+}
+
+// MemberTag returns the outer tag (1..N) for the error member with canonical name.
+func (es *ErrorSetDef) MemberTag(name string) (uint32, bool) {
+	if es == nil {
+		return 0, false
+	}
+	for i, m := range es.Members {
+		if m.String() == name || m.Name == name {
+			if i < len(es.Tags) {
+				return es.Tags[i], true
+			}
+			return uint32(i + 1), true
+		}
+	}
+	return 0, false
+}
+
+// MemberByTag returns the error member type for outer tag (1..N).
+func (es *ErrorSetDef) MemberByTag(tag uint32) (Type, bool) {
+	if es == nil || tag == 0 {
+		return TyInvalid, false
+	}
+	for i, t := range es.Tags {
+		if t == tag && i < len(es.Members) {
+			return es.Members[i], true
+		}
+	}
+	if int(tag-1) < len(es.Members) {
+		return es.Members[tag-1], true
+	}
+	return TyInvalid, false
+}
+
+// HasMember reports whether name is a member of this error set.
+func (es *ErrorSetDef) HasMember(name string) bool {
+	_, ok := es.MemberTag(name)
+	return ok
+}
+
+// ComputeLayout computes the inline tagged union layout for Result(okTy, es)
+// using checked 32-bit arithmetic.
+func (es *ErrorSetDef) ComputeLayout(okTy Type, ptrSize uint32, structs map[string]*StructDef, enums map[string]*EnumDef) (tagSize, payloadOff, payloadSize, payloadAlign, totalSize, totalAlign uint32, ok bool) {
+	if ptrSize == 0 {
+		ptrSize = 8
+	}
+	tagSize = es.TagSize()
+	payloadAlign = 1
+	if okTy.Kind != TypeVoid && okTy.Kind != TypeInvalid {
+		os, oa, oOk := TypeSizeAlign(okTy, ptrSize, structs, enums)
+		if !oOk {
+			return 0, 0, 0, 0, 0, 0, false
+		}
+		if os > payloadSize {
+			payloadSize = os
+		}
+		if oa > payloadAlign {
+			payloadAlign = oa
+		}
+	}
+	if es != nil {
+		for _, m := range es.Members {
+			ms, ma, mOk := TypeSizeAlign(m, ptrSize, structs, enums)
+			if !mOk {
+				return 0, 0, 0, 0, 0, 0, false
+			}
+			if ms > payloadSize {
+				payloadSize = ms
+			}
+			if ma > payloadAlign {
+				payloadAlign = ma
+			}
+		}
+	}
+	totalAlign = maxU32(tagSize, payloadAlign)
+	payloadOff, end, fOk := layoutField(tagSize, payloadSize, payloadAlign)
+	if !fOk {
+		return 0, 0, 0, 0, 0, 0, false
+	}
+	totalSize = AlignUp(end, totalAlign)
+	if totalSize < end {
+		return 0, 0, 0, 0, 0, 0, false
+	}
+	return tagSize, payloadOff, payloadSize, payloadAlign, totalSize, totalAlign, true
+}
+
+// ErrorSetOf constructs a TypeErrorSet reference with its canonical key name.
+func ErrorSetOf(key string) Type {
+	return Type{Kind: TypeErrorSet, Name: key}
 }
 
 // LookupPrimitive resolves a primitive or built-in type name.
@@ -448,7 +562,7 @@ func (t Type) String() string {
 			return "chan<" + "invalid>"
 		}
 		return "chan<" + t.Elem.String() + ">"
-	case TypeStruct, TypeEnum:
+	case TypeStruct, TypeEnum, TypeErrorSet:
 		return t.Name
 	case TypeTuple:
 		parts := make([]string, len(t.Fields))
@@ -566,6 +680,8 @@ func (k TypeKind) String() string {
 		return "enum"
 	case TypeTuple:
 		return "tuple"
+	case TypeErrorSet:
+		return "error_set"
 	default:
 		return "invalid"
 	}
@@ -697,7 +813,7 @@ func (t Type) Equal(o Type) bool {
 		return false
 	}
 	switch t.Kind {
-	case TypeStruct, TypeEnum:
+	case TypeStruct, TypeEnum, TypeErrorSet:
 		return t.Name == o.Name
 	case TypeTuple:
 		if len(t.Fields) != len(o.Fields) {
@@ -833,6 +949,8 @@ func TypeSizeAlign(t Type, ptrSize uint32, structs map[string]*StructDef, enums 
 	case TypeTuple:
 		_, size, align, ok := TupleLayout(t, ptrSize, structs, enums)
 		return size, align, ok
+	case TypeErrorSet:
+		return 0, 0, false
 	default:
 		return 0, 0, false
 	}
@@ -875,6 +993,28 @@ func TupleLayout(t Type, ptrSize uint32, structs map[string]*StructDef, enums ma
 		return nil, 0, 0, false
 	}
 	return fields, total, maxAlign, true
+}
+
+// TypeSizeAlignWithErrorSets computes byte size and alignment including TypeErrorSet results.
+func TypeSizeAlignWithErrorSets(t Type, ptrSize uint32, structs map[string]*StructDef, enums map[string]*EnumDef, errSets map[string]*ErrorSetDef) (size, align uint32, ok bool) {
+	if t.Kind == TypeResult && t.ErrType != nil && t.ErrType.Kind == TypeErrorSet {
+		var es *ErrorSetDef
+		if errSets != nil {
+			es = errSets[t.ErrType.Name]
+		}
+		okTy := TyVoid
+		if t.Elem != nil {
+			okTy = *t.Elem
+		}
+		_, _, _, _, totalSize, totalAlign, lOk := es.ComputeLayout(okTy, ptrSize, structs, enums)
+		return totalSize, totalAlign, lOk
+	}
+	return TypeSizeAlign(t, ptrSize, structs, enums)
+}
+
+// IsTypedErrorResult reports whether t is a TypeResult backed by a TypeErrorSet.
+func IsTypedErrorResult(t Type) bool {
+	return t.Kind == TypeResult && t.ErrType != nil && t.ErrType.Kind == TypeErrorSet
 }
 
 // Check both the padding before a field and the full extent of the
