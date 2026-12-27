@@ -114,13 +114,13 @@ const (
 )
 
 type StmtHIR struct {
-	Kind           StmtKind
-	Mutable        bool
-	Name, Type, Op string
-	Expr, Target   *ExprHIR
-	Body, Else     []*StmtHIR
-	StartB         uint32
-	Line, Col      int
+	Kind                      StmtKind
+	Mutable                   bool
+	Name, IndexName, Type, Op string
+	Expr, Target              *ExprHIR
+	Body, Else                []*StmtHIR
+	StartB                    uint32
+	Line, Col                 int
 }
 
 type CallRef struct{ Scope, Name string }
@@ -256,9 +256,9 @@ func (d *DeclHIR) FormatSignature() string {
 		if ret == "" {
 			ret = "void"
 		}
-		kw := "fn "
+		kw := "func "
 		if d.Kind == KindExtern {
-			kw = "extern fn "
+			kw = "extern func "
 		}
 		recv := ""
 		if d.Receiver != nil {
@@ -274,7 +274,7 @@ func (d *DeclHIR) FormatSignature() string {
 
 func (d *DeclHIR) RecomputeSigDigest() {
 	h := sha256.New()
-	_, _ = io.WriteString(h, string(d.Kind)+"\x00"+d.Package+"::"+d.Name+"\x00")
+	_, _ = io.WriteString(h, string(d.Kind)+"\x00"+d.Package+"."+d.Name+"\x00")
 	if d.Pub {
 		_, _ = io.WriteString(h, "pub\x00")
 	}
@@ -380,7 +380,7 @@ func hashExpr(h io.Writer, e *ExprHIR) {
 		hashStmt(h, s)
 	}
 	for _, a := range e.Arms {
-		_, _ = io.WriteString(h, a.Enum+"::"+a.Variant+"("+a.Bind+")")
+		_, _ = io.WriteString(h, a.Enum+"."+a.Variant+"("+a.Bind+")")
 		hashExpr(h, a.Guard)
 		hashExpr(h, a.Value)
 		for _, s := range a.Body {
@@ -512,11 +512,11 @@ func parseImportDecl(c *gts.Node, w *walk.Walker) ImportSpec {
 	if p := w.Field(c, "path"); p != nil {
 		raw := strings.Trim(strings.TrimSpace(w.Text(p)), `"`)
 		sp.RawPath = raw
-		if idx := strings.Index(raw, "::{"); idx > 0 {
+		if idx := strings.Index(raw, ".{"); idx > 0 {
 			raw = raw[:idx]
 		}
 		sp.Pkg = raw
-		parts := strings.FieldsFunc(raw, func(r rune) bool { return r == ':' || r == '/' })
+		parts := strings.FieldsFunc(raw, func(r rune) bool { return r == '.' || r == '/' })
 		if len(parts) > 0 {
 			sp.Alias = parts[len(parts)-1]
 		}
@@ -579,15 +579,15 @@ func nodeDeclKind(typ string) (DeclKind, bool) {
 }
 
 func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, declNode *gts.Node, w *walk.Walker) *DeclHIR {
-	id := pkg + "::" + name
+	id := pkg + "." + name
 	if kind == KindTest || kind == KindVerify {
-		id = file + "::" + string(kind) + ":" + name
+		id = file + ":" + string(kind) + ":" + name
 	}
 	if rn := w.Field(declNode, "receiver"); rn != nil {
 		if rt := w.Field(rn, "type"); rt != nil {
 			recvTmp := &DeclHIR{Receiver: &MemberDef{Type: cleanTypeText(w.Text(rt))}}
 			if base := recvTmp.ReceiverBaseType(); base != "" {
-				id = pkg + "::" + base + "." + name
+				id = pkg + "." + base + "." + name
 			}
 		}
 	}
@@ -749,7 +749,7 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 				md.Receiver = &r
 				md.Params = md.Params[1:]
 			}
-			md.ID = pkg + "::trait:" + d.Name + "." + md.Name
+			md.ID = pkg + ".trait:" + d.Name + "." + md.Name
 			d.Methods = append(d.Methods, md)
 		}
 	case KindImpl:
@@ -785,7 +785,7 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 				md.Receiver = &MemberDef{Name: "self", Type: targetBase}
 			}
 			if targetBase != "" {
-				md.ID = pkg + "::" + targetBase + "." + md.Name
+				md.ID = pkg + "." + targetBase + "." + md.Name
 			}
 			d.Methods = append(d.Methods, md)
 		}
@@ -839,6 +839,9 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 			d.ExplicitRet = cleanTypeText(w.Text(rt))
 			d.InferredRet = d.ExplicitRet
 			recordCustomTypes(d.ExplicitRet, types)
+		} else if w.Field(declNode, "fallible") != nil {
+			d.ExplicitRet = "!void"
+			d.InferredRet = "!void"
 		}
 		if uc := w.Field(declNode, "uses"); uc != nil {
 			d.HasExplicitUses = true
@@ -870,7 +873,7 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 		d.RawCalls = append(d.RawCalls, cr)
 	}
 	sort.Slice(d.RawCalls, func(i, j int) bool {
-		return d.RawCalls[i].Scope+"::"+d.RawCalls[i].Name < d.RawCalls[j].Scope+"::"+d.RawCalls[j].Name
+		return d.RawCalls[i].Scope+"."+d.RawCalls[i].Name < d.RawCalls[j].Scope+"."+d.RawCalls[j].Name
 	})
 	d.RecomputeSigDigest()
 	d.RecomputeBodyDigest()
@@ -994,12 +997,28 @@ func lowerStmt(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 		s.Body, _ = lowerBlock(w.Field(n, "body"), w, types, calls, uses)
 	case "for_stmt":
 		s.Kind, s.Name = StmtFor, w.Text(w.Field(n, "item"))
+		if idxNode := w.Field(n, "index"); idxNode != nil {
+			s.IndexName = w.Text(idxNode)
+		}
 		s.Expr = lowerExpr(w.Field(n, "start"), w, types, calls, uses)
 		s.Target = lowerExpr(w.Field(n, "end"), w, types, calls, uses)
 		if s.Expr == nil {
 			s.Expr = lowerExpr(w.Field(n, "iter"), w, types, calls, uses)
 		}
 		s.Body, _ = lowerBlock(w.Field(n, "body"), w, types, calls, uses)
+	case "par_for_stmt":
+		return lowerStmt(w.Field(n, "loop"), w, types, calls, uses)
+	case "guard_stmt":
+		s.Kind = StmtExpr
+		alt, _ := lowerBlock(w.Field(n, "alternative"), w, types, calls, uses)
+		s.Expr = &ExprHIR{
+			Kind:   ExprIf,
+			Left:   lowerExpr(w.Field(n, "condition"), w, types, calls, uses),
+			Else:   alt,
+			StartB: n.StartByte(),
+			Line:   line,
+			Col:    col,
+		}
 	case "alt_stmt":
 		s.Kind = StmtAlt
 		for i := 0; i < n.NamedChildCount(); i++ {
@@ -1072,6 +1091,12 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 		e.Kind, e.Text = ExprNull, w.Text(n)
 	case "identifier":
 		e.Kind, e.Name = ExprIdent, w.Text(n)
+	case "dot_enum_expr":
+		e.Kind = ExprScopedIdent
+		e.Scope = ""
+		if vn := w.Field(n, "variant"); vn != nil {
+			e.Name = strings.TrimSpace(w.Text(vn))
+		}
 	case "scoped_identifier":
 		e.Kind = ExprScopedIdent
 		e.Scope = strings.TrimSpace(w.Text(w.Field(n, "scope")))
@@ -1108,10 +1133,14 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 					calls[CallRef{Scope: e.Scope, Name: e.Name}] = struct{}{}
 				}
 			case "field_expr":
-				// Method call on value/handle receiver (e.g. total_time.as_u64(), scratch.alloc_zeroed(64)).
+				// Dotted module/enum/builtin call OR method call on value/handle receiver.
 				e.Op = "."
-				e.Left = lowerExpr(w.Field(callee, "target"), w, types, calls, uses)
+				targetNode := w.Field(callee, "target")
+				e.Left = lowerExpr(targetNode, w, types, calls, uses)
 				e.Name = w.Text(w.Field(callee, "field"))
+				if sc, ok := exprDotChain(e.Left); ok && e.Name != "" && !isBuiltinScope(sc) {
+					calls[CallRef{Scope: sc, Name: e.Name}] = struct{}{}
+				}
 			default:
 				e.Op = "indirect"
 				e.Left = lowerExpr(callee, w, types, calls, uses)
@@ -1124,8 +1153,14 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 			}
 			e.Args = append(e.Args, lowerExpr(argNode, w, types, calls, uses))
 		}
-		// Detect `plan9::open("/fs/...", ...)` capability path literals!
-		if (e.Scope == "plan9" || strings.HasSuffix(e.Scope, "::plan9")) && e.Name == "open" && len(e.Args) > 0 && e.Args[0] != nil && e.Args[0].Kind == ExprStr {
+		// Detect `plan9.open("/fs/...", ...)` capability path literals!
+		callScope := e.Scope
+		if callScope == "" && e.Op == "." {
+			if sc, ok := exprDotChain(e.Left); ok {
+				callScope = sc
+			}
+		}
+		if (callScope == "plan9" || strings.HasSuffix(callScope, ".plan9")) && e.Name == "open" && len(e.Args) > 0 && e.Args[0] != nil && e.Args[0].Kind == ExprStr {
 			p := strings.Trim(e.Args[0].Text, `"`)
 			if strings.HasPrefix(p, "/") {
 				*uses = append(*uses, ir.UsesRow{Path: p, Mode: ir.CapRO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
@@ -1212,9 +1247,13 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 					arm.Wildcard = true
 				} else if w.Type(pat) == "variant_pattern" {
 					if v := w.Field(pat, "variant"); v != nil {
-						arm.Enum = strings.TrimSpace(w.Text(w.Field(v, "scope")))
-						arm.Variant = w.Text(w.Field(v, "name"))
-						recordCustomTypes(arm.Enum, types)
+						if w.Type(v) == "dot_enum_expr" {
+							arm.Variant = w.Text(w.Field(v, "variant"))
+						} else {
+							arm.Enum = strings.TrimSpace(w.Text(w.Field(v, "scope")))
+							arm.Variant = w.Text(w.Field(v, "name"))
+							recordCustomTypes(arm.Enum, types)
+						}
 					}
 					for j := 0; j < pat.NamedChildCount(); j++ {
 						if sub := pat.NamedChild(j); w.Type(sub) == "identifier" {
@@ -1531,7 +1570,35 @@ func isBuiltinScope(scope string) bool {
 		"str", "arena", "money", "opt", "os", "fs", "io", "rand", "atomic", "cancel", "mem", "disk":
 		return true
 	}
-	return strings.HasPrefix(scope, "std::") || strings.HasPrefix(scope, "sys::")
+	return strings.HasPrefix(scope, "std.") || strings.HasPrefix(scope, "sys.")
+}
+
+func exprDotChain(e *ExprHIR) (string, bool) {
+	if e == nil {
+		return "", false
+	}
+	switch e.Kind {
+	case ExprIdent:
+		if e.Name == "" {
+			return "", false
+		}
+		return e.Name, true
+	case ExprField:
+		left, ok := exprDotChain(e.Left)
+		if !ok || e.Name == "" {
+			return "", false
+		}
+		return left + "." + e.Name, true
+	default:
+		return "", false
+	}
+}
+
+func firstDotSegment(s string) string {
+	if idx := strings.IndexByte(s, '.'); idx >= 0 {
+		return s[:idx]
+	}
+	return s
 }
 
 func isNumericType(t string) bool {

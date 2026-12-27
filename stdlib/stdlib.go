@@ -2,7 +2,7 @@
 // (`collections`, `core`, `crypto`, `decimal`, `math3d`, `media`, `netplay`,
 // `plan9`, `pqc`, `scene3d`, `sci`, `turboquant`, `web`, `wire`).
 // Every embedded module parses with 0 CST errors under `grammar/kuda.bin`
-// and compiles cleanly when imported via `import std::<module>`.
+// and compiles cleanly when imported via `import std.<module>`.
 package stdlib
 
 import (
@@ -44,10 +44,10 @@ func FS() fs.FS {
 }
 
 // Source returns the raw `.kd` bytes for a stdlib module name.
-// It accepts `"core"`, `"std::core"`, or `"core.kd"`.
+// It accepts `"core"`, `"std.core"`, or `"core.kd"`.
 func Source(name string) ([]byte, bool) {
 	n := strings.TrimSpace(name)
-	n = strings.TrimPrefix(n, "std::")
+	n = strings.TrimPrefix(n, "std.")
 	n = strings.TrimSuffix(n, ".kd")
 	if n == "" || strings.ContainsAny(n, "/\\") {
 		return nil, false

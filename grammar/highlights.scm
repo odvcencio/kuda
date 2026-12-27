@@ -8,7 +8,7 @@
   "import"
   "as"
   "pub"
-  "fn"
+  "func"
   "extern"
   "uses"
   "cap"
@@ -55,8 +55,6 @@
 (fn_decl name: (identifier) @function)
 (extern_decl name: (identifier) @function)
 (call_expr callee: (identifier) @function.call)
-(call_expr callee: (scoped_identifier name: (identifier) @function.call))
-
 (attribute name: (identifier) @attribute)
 (cap_path) @string.special.path
 (cap_mode) @keyword.modifier
@@ -65,6 +63,7 @@
 (field_decl name: (identifier) @property)
 (field_expr field: (identifier) @property)
 (field_init name: (identifier) @property)
+(call_expr callee: (field_expr field: (identifier) @function.call))
 (enum_variant name: (identifier) @constant)
 (dot_enum_expr variant: (identifier) @constant)
 

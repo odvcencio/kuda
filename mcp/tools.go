@@ -67,7 +67,7 @@ func (s *Server) registerTools() {
 		s.toolAcidInspect,
 	)
 	s.addTool("kuda_verify",
-		"Run deterministic PBT, Plan 9 memfs::faulty + simclock crash-recovery tests, TLA+ liveness/export, and Lean 4 theorem export.",
+		"Run deterministic PBT, Plan 9 memfs.faulty + simclock crash-recovery tests, TLA+ liveness/export, and Lean 4 theorem export.",
 		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"include_tests":{"type":"boolean"},"filter":{"type":"string"},"seed":{"type":"integer"},"trials":{"type":"integer"},"replay_token":{"type":"string"},"emit_tla_dir":{"type":"string"},"emit_lean_dir":{"type":"string"}}}`,
 		s.toolVerify,
 	)
@@ -1400,7 +1400,7 @@ func (s *Server) toolDoctor(_ json.RawMessage) ToolCallResult {
 func fallbackDiagDoc(code string) (map[string]string, bool) {
 	switch {
 	case strings.HasPrefix(code, "KD1"):
-		return map[string]string{"code": code, "category": "syntax", "summary": "CST syntax error detected by grammar/kuda.bin.", "remediation": "Check delimiters, semicolons, and Type.{ ... } struct literal syntax."}, true
+		return map[string]string{"code": code, "category": "syntax", "summary": "CST syntax error detected by grammar/kuda.bin.", "remediation": "Check delimiters, newlines, and Type.{ ... } struct literal syntax."}, true
 	case strings.HasPrefix(code, "KD22"):
 		return map[string]string{"code": code, "category": "wire-layout", "summary": "@wire / @repr(c) exact size or alignment mismatch.", "remediation": "Adjust field widths, padding, or @wire(size=N, align=M) contract."}, true
 	case strings.HasPrefix(code, "KD23"):
@@ -1416,7 +1416,7 @@ func fallbackDiagDoc(code string) (map[string]string, bool) {
 	case strings.HasPrefix(code, "KD3"):
 		return map[string]string{"code": code, "category": "memory-safety", "summary": "3-rule zero-GC memory safety violation (borrow, arena escape, linear Fid leak/move, or &mut alias).", "remediation": "Ensure linear Fids are consumed exactly once and arena slices do not escape their block."}, true
 	case strings.HasPrefix(code, "KD4"):
-		return map[string]string{"code": code, "category": "capabilities", "summary": "Plan 9 namespace capability violation: callee requires a capability not subsumed by caller uses.", "remediation": "Declare a subsuming `uses /path:mode` row on the enclosing pub fn or narrow the callee."}, true
+		return map[string]string{"code": code, "category": "capabilities", "summary": "Plan 9 namespace capability violation: callee requires a capability not subsumed by caller uses.", "remediation": "Declare a subsuming `uses /path:mode` row on the enclosing pub func or narrow the callee."}, true
 	case strings.HasPrefix(code, "KD5"):
 		return map[string]string{"code": code, "category": "packages", "summary": "Package manifest, import resolution, or dependency cycle error.", "remediation": "Check kuda.toml dependencies and break circular imports."}, true
 	case code == "KD6000":

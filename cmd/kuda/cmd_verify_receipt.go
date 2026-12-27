@@ -110,8 +110,8 @@ func emitAttestationFilesWithMeta(artifactPath string, artifactBytes []byte, tar
 			if lp.IsStd {
 				if raw, ok := stdlib.Source(lp.Name); ok {
 					ev.StdlibModules = append(ev.StdlibModules, attest.SourceFile{
-						Path:    "std::" + lp.Name,
-						Name:    "std::" + lp.Name,
+						Path:    "std." + strings.TrimPrefix(strings.TrimPrefix(lp.Name, "std::"), "std."),
+						Name:    "std." + strings.TrimPrefix(strings.TrimPrefix(lp.Name, "std::"), "std."),
 						Content: raw,
 					})
 				}

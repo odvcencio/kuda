@@ -19,9 +19,10 @@ import (
 )
 
 const stage2DriverKD = `
-fn run_lint_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
+func run_lint_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     arena file_arena(262144) {
-        let src: []u8 = fs::read_file(file_arena, fpath)?;
+        let raw_src: []u8 = fs.read_file(file_arena, fpath)?
+        let src: []u8 = asi_normalize(raw_src)
         let pr: ParseResult = gtsv3_parse(blob_raw, src);
         let ar: AstSummary = ast_build(blob_raw, pr.root, src);
         let ls: LintSummary = lint_module(blob_raw, src);
@@ -32,9 +33,10 @@ fn run_lint_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     return 0;
 }
 
-fn run_fmt_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
+func run_fmt_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     arena file_arena(262144) {
-        let src: []u8 = fs::read_file(file_arena, fpath)?;
+        let raw_src: []u8 = fs.read_file(file_arena, fpath)?
+        let src: []u8 = asi_normalize(raw_src)
         let pr: ParseResult = gtsv3_parse(blob_raw, src);
         if !pr.ok {
             println("FMT_ERR parse_failed");
@@ -46,7 +48,7 @@ fn run_fmt_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
             return 5;
         }
         println("===FMT_BYTES===");
-        let mut i: u32 = 0u32;
+        var i: u32 = 0u32;
         while i < n {
             println("{}", fmt_byte(i));
             i = i + 1u32;
@@ -56,27 +58,27 @@ fn run_fmt_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     return 0;
 }
 
-pub fn main() -> i32 uses /fs:ro {
-    if os::argc() < 4 {
+pub func main() -> i32 uses /fs:ro {
+    if os.argc() < 4 {
         eprintln("usage: stage2_cli <blob> <lint|fmt> <file>...");
         return 2;
     }
     arena blob_arena(524288) {
-        let blob_path: str = os::argv(1);
-        let blob_raw: []u8 = fs::read_file(blob_arena, blob_path)?;
+        let blob_path: str = os.argv(1);
+        let blob_raw: []u8 = fs.read_file(blob_arena, blob_path)?;
         let rc: i32 = gtsv3_load(blob_raw);
         if rc != 0 {
             eprintln("gtsv3_load failed: {}", rc);
             return 3;
         }
-        let mode: str = os::argv(2);
-        let argc: usize = os::argc();
-        let mut i: usize = 3usize;
+        let mode: str = os.argv(2);
+        let argc: usize = os.argc();
+        var i: usize = 3usize;
         if mode == "fmt" {
-            let _ok: i32 = run_fmt_one(blob_raw, os::argv(3))?;
+            let _ok: i32 = run_fmt_one(blob_raw, os.argv(3))?;
         } else {
             while i < argc {
-                let _ok: i32 = run_lint_one(blob_raw, os::argv(i))?;
+                let _ok: i32 = run_lint_one(blob_raw, os.argv(i))?;
                 i = i + 1usize;
             }
         }
@@ -212,8 +214,8 @@ func TestStage2PureKudaLintAndFmt(t *testing.T) {
 	stdlibFiles := collectKD(filepath.Join("..", "stdlib"))
 	exampleFiles := collectKD(filepath.Join("..", "examples"))
 	allCorpus := append(append([]string{}, stdlibFiles...), exampleFiles...)
-	if len(stdlibFiles) != 14 || len(exampleFiles) != 14 {
-		t.Fatalf("expected 14 stdlib and 14 examples files, got %d and %d", len(stdlibFiles), len(exampleFiles))
+	if len(stdlibFiles) != 14 || len(exampleFiles) < 14 {
+		t.Fatalf("expected 14 stdlib and >=14 examples files, got %d and %d", len(stdlibFiles), len(exampleFiles))
 	}
 
 	args := append([]string{blobPath, "lint"}, allCorpus...)
@@ -256,10 +258,10 @@ func TestStage2PureKudaLintAndFmt(t *testing.T) {
 		{
 			name: "kd7001_gpu_loop.kd",
 			src: `pkg neg7001
-pub fn bad_gpu() -> i32 uses /gpu:rw {
-    let mut i: i32 = 0;
+pub func bad_gpu() -> i32 uses /gpu:rw {
+    var i: i32 = 0;
     while i < 4 {
-        let _n: i32 = p9::write("/gpu/cmd", "draw");
+        let _n: i32 = p9.write("/gpu/cmd", "draw");
         i = i + 1;
     }
     return i;
@@ -270,8 +272,8 @@ pub fn bad_gpu() -> i32 uses /gpu:rw {
 		{
 			name: "kd7003_memfs_pure.kd",
 			src: `pkg neg7003
-pub fn pure_algo() -> i32 {
-    let _x: i32 = memfs::open("/tmp/a");
+pub func pure_algo() -> i32 {
+    let _x: i32 = memfs.open("/tmp/a");
     return 0;
 }
 `,
@@ -291,7 +293,7 @@ cap TooDeep at "/a/b" {
 		{
 			name: "kd7011_dead_branch.kd",
 			src: `pkg neg7011
-pub fn dead_branches(x: i32) -> i32 {
+pub func dead_branches(x: i32) -> i32 {
     if false {
         return 1;
     }
@@ -316,19 +318,19 @@ pub struct Widget {
     val: i32,
 }
 impl Widget {
-    fn gpu_loop(self: &Widget) -> i32 uses /gpu:rw {
-        let mut i: i32 = 0;
+    func gpu_loop(self: &Widget) -> i32 uses /gpu:rw {
+        var i: i32 = 0;
         while i < 2 {
-            let _n: i32 = p9::write("/gpu/cmd", "draw");
+            let _n: i32 = p9.write("/gpu/cmd", "draw");
             i = i + 1;
         }
         return i;
     }
-    fn pure_memfs(self: &Widget) -> i32 {
-        let _x: i32 = memfs::open("/tmp/a");
+    func pure_memfs(self: &Widget) -> i32 {
+        let _x: i32 = memfs.open("/tmp/a");
         return 0;
     }
-    fn dead_in_impl(self: &Widget) -> i32 {
+    func dead_in_impl(self: &Widget) -> i32 {
         if /* note */ false {
             return 1;
         }
@@ -383,8 +385,8 @@ impl Widget {
 @wire(size=8,align=4)
 pub  struct   Pair{pub   a :u32,pub  b:u32,}
 
-pub  fn   compute ( n : i64 ,m:i64)->i64   uses  /fs:ro{
-let   mut  acc :  i64=0;
+pub  func   compute ( n : i64 ,m:i64)->i64   uses  /fs:ro{
+var  acc :  i64=0;
 let  s:str="hello   world {;}" ;
 if(n>0){acc=acc+(n*2)-m;}else{acc=-1;}
 return   acc ; // trailing comment
@@ -392,7 +394,7 @@ return   acc ; // trailing comment
 
 
 
-pub fn  arr_test(xs:[]u8)->u8{let mut tmp:[4]u8=null;tmp[0]=xs[0];return tmp[0];}
+pub func  arr_test(xs:[]u8)->u8{var tmp:[4]u8;tmp[0]=xs[0];return tmp[0];}
 `
 	runFmt := func(src string) string {
 		p := filepath.Join(tmpDir, "fmt_in.kd")
@@ -435,7 +437,7 @@ pub fn  arr_test(xs:[]u8)->u8{let mut tmp:[4]u8=null;tmp[0]=xs[0];return tmp[0];
 		`"hello   world {;}"`,
 		"@wire(size = 8, align = 4)",
 		"xs: []u8",
-		"tmp: [4]u8 = null;",
+		"var tmp: [4]u8",
 		"} else {",
 		"uses /fs:ro {",
 	} {

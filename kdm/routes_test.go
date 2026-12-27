@@ -23,7 +23,7 @@ func TestMultiRouteSiteActionsCSRFHydrationAndVerifyAll(t *testing.T) {
 		}
 	}
 
-	mustWrite("layout.kdm", `package site;
+	mustWrite("layout.kdm", `package site
 
 pub component Layout() {
   <style>
@@ -41,10 +41,10 @@ pub component Layout() {
 }
 `)
 
-	mustWrite("index.kdm", `package site;
+	mustWrite("index.kdm", `package site
 
-pub @action fn create_order(sku: str, qty: i64) uses /fs/orders:rw {
-  fs::write_file("/fs/orders/latest", sku);
+pub @action func create_order(sku: str, qty: i64) uses /fs/orders:rw {
+  fs.write_file("/fs/orders/latest", sku)
 }
 
 pub component Home() {
@@ -59,7 +59,7 @@ pub component Home() {
 }
 `)
 
-	mustWrite("about.kdm", `package site;
+	mustWrite("about.kdm", `package site
 
 pub component About() {
   <article>
@@ -70,7 +70,7 @@ pub component About() {
 
 	mustWrite("checkout.kdm", verifiedCheckoutKDM)
 
-	mustWrite("products/[id].kdm", `package site;
+	mustWrite("products/[id].kdm", `package site
 
 pub component Product(id: str) {
   <article class="product">
@@ -79,7 +79,7 @@ pub component Product(id: str) {
 }
 `)
 
-	mustWrite("404.kdm", `package site;
+	mustWrite("404.kdm", `package site
 
 pub component NotFound() {
   <section>
@@ -201,9 +201,9 @@ pub component NotFound() {
 	}
 
 	// FormatKDM round-trips @action and <Form> idempotently.
-	actionSrc := `package site;
-pub @action fn create_order(sku: str) uses /fs/orders:rw {
-  fs::write_file("/fs/orders/latest", sku);
+	actionSrc := `package site
+pub @action func create_order(sku: str) uses /fs/orders:rw {
+  fs.write_file("/fs/orders/latest", sku)
 }
 pub component Home() {
   <Form action={create_order} method="post">
@@ -219,8 +219,11 @@ pub component Home() {
 	if err != nil {
 		t.Fatalf("FormatKDM action pass 2: %v", err)
 	}
-	if !bytes.Equal(f1, f2) || !strings.Contains(string(f1), "pub @action fn create_order(sku: str) uses /fs/orders:rw") {
+	if !bytes.Equal(f1, f2) || !strings.Contains(string(f1), "pub @action func create_order(sku: str) uses /fs/orders:rw") {
 		t.Fatalf("FormatKDM action mismatch:\n%s\nvs\n%s", f1, f2)
+	}
+	if strings.Contains(string(f1), ";") {
+		t.Fatalf("FormatKDM emitted unexpected trailing semicolon:\n%s", f1)
 	}
 
 	t.Logf("Site verified: routes=%d actions=%d assets=%v checkout_states=%d checkout_wasm=%d B",
@@ -228,9 +231,9 @@ pub component Home() {
 }
 
 func TestActionMissingCapabilityRejected_KD6006(t *testing.T) {
-	src := `package site;
-pub @action fn bad_order(sku: str) {
-  fs::write_file("/fs/orders/latest", sku);
+	src := `package site
+pub @action func bad_order(sku: str) {
+  fs.write_file("/fs/orders/latest", sku)
 }
 pub component Home() {
   <Form action={bad_order} method="post">

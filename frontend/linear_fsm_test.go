@@ -39,7 +39,7 @@ func TestLinearTypesAllNegativesKD3101ToKD3106(t *testing.T) {
 			code: "KD3101",
 			src: `pkg lin1
 linear struct Token { id: u64 }
-pub fn leak() -> void {
+pub func leak() -> void {
     let t: Token = Token.{ id: 1 };
 }
 `,
@@ -49,8 +49,8 @@ pub fn leak() -> void {
 			code: "KD3101",
 			src: `pkg lin1b
 linear struct Token { id: u64 }
-pub fn overwrite() -> u64 {
-    let mut t: Token = Token.{ id: 1 };
+pub func overwrite() -> u64 {
+    var t: Token = Token.{ id: 1 };
     t = Token.{ id: 2 };
     return t.id;
 }
@@ -61,8 +61,8 @@ pub fn overwrite() -> u64 {
 			code: "KD3102",
 			src: `pkg lin2
 linear struct Conn { id: u64 }
-fn close_conn(c: Conn) -> void {}
-pub fn twice(c: Conn) -> void {
+func close_conn(c: Conn) -> void {}
+pub func twice(c: Conn) -> void {
     close_conn(c);
     close_conn(c);
 }
@@ -80,11 +80,11 @@ pub enum ConnState : u8 { Idle = 0, Auth = 1, Done = 2 }
 linear struct Conn { fd: i64 }
 
 @transition("Auth -> Done")
-pub fn finish(c: Conn) -> Conn {
+pub func finish(c: Conn) -> Conn {
     return c;
 }
 
-pub fn bad() -> void {
+pub func bad() -> void {
     let c: Conn = Conn.{ fd: 1 };
     let c2: Conn = finish(c);
     let _x: i64 = c2.fd;
@@ -102,7 +102,7 @@ pub enum PortState : u8 { Open = 0, Closed = 1 }
 @typestate(PortState)
 linear struct Port { id: i64 }
 
-pub fn forget_close() -> void {
+pub func forget_close() -> void {
     let p: Port = Port.{ id: 7 };
 }
 `,
@@ -111,8 +111,8 @@ pub fn forget_close() -> void {
 			name: "KD3105_alt_cancel_unsafe_outer_mutation",
 			code: "KD3105",
 			src: `pkg lin5
-pub fn unsafe_alt(ch: chan<i64>) -> i64 {
-    let mut n: i64 = 0;
+pub func unsafe_alt(ch: chan<i64>) -> i64 {
+    var n: i64 = 0;
     alt {
         v := <-ch => { n = v; }
         timeout(10ms) => { n = -1; }
@@ -126,7 +126,7 @@ pub fn unsafe_alt(ch: chan<i64>) -> i64 {
 			code: "KD3106",
 			src: `pkg lin6
 linear struct BadRes { id: i64 }
-pub fn (self: &mut BadRes) drop() -> void {
+pub func (self: &mut BadRes) drop() -> void {
     arena tmp(1KiB) {}
     assert(self.id >= 0);
 }
@@ -154,22 +154,22 @@ pub enum ConnState : u8 { Open = 0, Closed = 1 }
 @typestate(ConnState)
 linear struct Conn { fd: i64 }
 
-pub fn (self: &mut Conn) drop() -> void {}
+pub func (self: &mut Conn) drop() -> void {}
 
 @transition("Open -> Closed")
-pub fn close_conn(c: Conn) -> Conn {
+pub func close_conn(c: Conn) -> Conn {
     return c;
 }
 
-pub fn happy() -> void {
+pub func happy() -> void {
     let c: Conn = Conn.{ fd: 4 };
     let closed: Conn = close_conn(c);
     let _done: Conn = closed;
 }
 
 @atomic_step
-pub fn safe_alt_atomic(ch: chan<i64>) -> i64 {
-    let mut n: i64 = 0;
+pub func safe_alt_atomic(ch: chan<i64>) -> i64 {
+    var n: i64 = 0;
     alt {
         v := <-ch => { n = v; }
         timeout(10ms) => { n = -1; }
@@ -177,8 +177,8 @@ pub fn safe_alt_atomic(ch: chan<i64>) -> i64 {
     return n;
 }
 
-pub fn safe_alt_defer(ch: chan<i64>) -> i64 {
-    let mut n: i64 = 0;
+pub func safe_alt_defer(ch: chan<i64>) -> i64 {
+    var n: i64 = 0;
     alt {
         v := <-ch => {
             defer { n = 0; }
@@ -206,22 +206,22 @@ linear struct Resource {
     id: i64,
 }
 
-pub fn (self: &mut Resource) drop() -> void {
+pub func (self: &mut Resource) drop() -> void {
     println("DROP {}", self.id);
     self.id = 0;
 }
 
-pub fn run_early_return(flag: bool) -> i64 {
-    let mut a: Resource = Resource.{ id: 1 };
-    let mut b: Resource = Resource.{ id: 2 };
+pub func run_early_return(flag: bool) -> i64 {
+    var a: Resource = Resource.{ id: 1 };
+    var b: Resource = Resource.{ id: 2 };
     if flag {
         return a.id + b.id;
     }
-    let mut c: Resource = Resource.{ id: 3 };
+    var c: Resource = Resource.{ id: 3 };
     return a.id + b.id + c.id;
 }
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let r: i64 = run_early_return(true);
     println("RES={}", r);
     return 0;

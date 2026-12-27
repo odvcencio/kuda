@@ -232,14 +232,14 @@ pkg safe_contracts
 
 @requires("x >= -9223372036854775807")
 @ensures("result >= 0")
-pub fn abs_i64(x: i64) -> i64 {
+pub func abs_i64(x: i64) -> i64 {
     let msg = "@ensures(\"ignored_in_string\")";
     if x < 0 { return -x; }
     return x;
 }
 
 @ensures("result >= 0")
-pub fn abs_i32_wide(x: i32) -> i64 {
+pub func abs_i32_wide(x: i32) -> i64 {
     let w = x as i64;
     if w < 0 { return -w; }
     return w;
@@ -247,25 +247,25 @@ pub fn abs_i32_wide(x: i32) -> i64 {
 
 @requires("lo <= hi")
 @ensures("result >= lo && result <= hi")
-pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
-    let mut r = x;
+pub func clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    var r = x;
     if r < lo { r = lo; }
     if r > hi { r = hi; }
     return r;
 }
 
 @requires(d != 0)
-pub fn safe_div(a: i64, d: i64) -> i64 {
+pub func safe_div(a: i64, d: i64) -> i64 {
     return a / d;
 }
 
 @requires("i >= 0 && i < len(s)")
-pub fn slice_at_req(s: []u8, i: usize) -> u8 {
+pub func slice_at_req(s: []u8, i: usize) -> u8 {
     return s[i];
 }
 
-pub fn slice_sum_loop(s: []u8) -> u64 {
-    let mut acc: u64 = 0;
+pub func slice_sum_loop(s: []u8) -> u64 {
+    var acc: u64 = 0;
     for i in 0..len(s) {
         acc = acc + s[i] as u64;
     }

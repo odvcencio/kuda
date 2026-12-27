@@ -52,21 +52,21 @@ func TestKDMHydratorBudgetsAuditAndLiveCheckoutWasmInNode(t *testing.T) {
   signal locked: bool = false;
   derived total_cents: i64 = items * 1500;
 
-  fn add_item() {
-    items = items + 1;
+  func add_item() {
+    items = items + 1
   }
 
-  fn submit() {
+  func submit() {
     if (!locked && step == 0 && items > 0) {
-      locked = true;
-      step = 1;
+      locked = true
+      step = 1
     }
   }
 
-  fn on_ok() {
+  func on_ok() {
     if (step == 1) {
-      locked = false;
-      step = 2;
+      locked = false
+      step = 2
     }
   }
 

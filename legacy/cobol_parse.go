@@ -533,13 +533,13 @@ func parseCOBOLDataDivision(unit *COBOLUnit, progNode *gts.Node, src []byte, lan
 				fmt.Sprintf("%s COMP-3", picRaw),
 				fmt.Sprintf("Packed BCD field %s (%d digits, scale %d, %d wire bytes) requires exact nibble sign encoding (0xC/0xD/0xF)",
 					name, pic.Digits, pic.Scale, byteSize),
-				"Use std::decimal Dec128 + EncodeComp3/DecodeComp3 (zero float64 drift)", true)
+				"Use std.decimal Dec128 + EncodeComp3/DecodeComp3 (zero float64 drift)", true)
 		}
 		if pic.IsNumeric && !pic.Signed {
 			addHazard("UNSIGN", "pic_unsigned_sign_strip", RiskLow, line, endLine, name,
 				picRaw,
 				fmt.Sprintf("Unsigned numeric PIC %s strips negative sign (stores magnitude) on COBOL assignment", picRaw),
-				"Use decimal::store_pic with signed=false to match GnuCOBOL/IBM unsigned magnitude semantics", true)
+				"Use decimal.store_pic with signed=false to match GnuCOBOL/IBM unsigned magnitude semantics", true)
 		}
 		if !pic.IsNumeric {
 			addHazard("ALPHA", "fixed_width_padding", RiskLow, line, endLine, name,
@@ -769,13 +769,13 @@ func parseOneCOBOLStmt(nodes []*gts.Node, idx int, src []byte, lang *gts.Languag
 			addHazard("ROUND", "rounding_mode", RiskMedium, line, endLine, target,
 				"COMPUTE ... ROUNDED",
 				fmt.Sprintf("COMPUTE %s ROUNDED applies %s rounding (COBOL default without ROUNDED is truncation)", target, rmode),
-				fmt.Sprintf("Emit explicit std::decimal %s rounding mode in Kuda & C23", rmode), true)
+				fmt.Sprintf("Emit explicit std.decimal %s rounding mode in Kuda & C23", rmode), true)
 		}
 		if len(onErr) > 0 {
 			addHazard("SIZE", "on_size_error", RiskMedium, line, endLine, target,
 				"ON SIZE ERROR",
 				fmt.Sprintf("COMPUTE %s branches on overflow/div-by-zero via ON SIZE ERROR (leaving target unmodified on error)", target),
-				"Use checked decimal::store_pic returning explicit size_err bool; only mutate target when !size_err", true)
+				"Use checked decimal.store_pic returning explicit size_err bool; only mutate target when !size_err", true)
 		} else {
 			addHazard("SIZE", "unchecked_overflow", RiskMedium, line, endLine, target,
 				"COMPUTE without ON SIZE ERROR",
@@ -1163,7 +1163,7 @@ func parseCOBOLArithStmt(op string, nodes []*gts.Node, idx int, src []byte, lang
 		addHazard("DIV0", "division_by_zero", RiskHigh, line, stmt.EndLine, stmt.Target,
 			"DIVIDE without ON SIZE ERROR",
 			fmt.Sprintf("DIVIDE into %s lacks ON SIZE ERROR guard against zero divisor", stmt.Target),
-			"std::decimal Div returns ErrDivByZero explicitly instead of crashing or producing NaN", true)
+			"std.decimal Div returns ErrDivByZero explicitly instead of crashing or producing NaN", true)
 	}
 	return stmt, nextIdx
 }

@@ -23,10 +23,10 @@ type CompletionList struct {
 }
 
 var kudaKeywords = []string{
-	"pkg", "module", "import", "as", "pub", "fn", "extern", "struct", "enum",
+	"pkg", "module", "import", "as", "pub", "func", "extern", "struct", "enum",
 	"trait", "impl", "for", "linear",
 	"cap", "at", "file", "dir", "const", "var", "type", "let", "mut",
-	"if", "else", "match", "while", "in", "return", "fail",
+	"if", "else", "guard", "match", "while", "in", "return", "fail",
 	"break", "continue", "defer", "arena", "rfork", "mount", "bind",
 	"par", "alt", "chan", "uses", "verify", "test", "true", "false", "null", "none",
 }
@@ -176,13 +176,13 @@ func (s *Server) completion(uri string, pos Position) (CompletionList, error) {
 		}
 	}
 
-	// 4. Scoped completions after `::` (`std::`, `core::`, `Enum::`, `pkg::`, `simd::`).
-	if scIdx := strings.LastIndex(prefix, "::"); scIdx > 0 && !strings.ContainsAny(prefix[scIdx+2:], " \t(),;.") {
-		scope := extractTrailingPath(prefix[:scIdx])
+	// 4. Unified dot completions after `.` (`std.`, `core.`, `Enum.`, `pkg.`, `simd.`, struct fields, methods).
+	if dotIdx := strings.LastIndexByte(prefix, '.'); dotIdx > 0 && !strings.ContainsAny(prefix[dotIdx+1:], " \t(),;:") && prefix[dotIdx-1] != '.' {
+		scope := extractTrailingPath(prefix[:dotIdx])
 		cat := s.getStdlibLocked()
 		if scope == "std" {
 			for _, m := range cat.order {
-				add(CompletionItem{Label: m, Kind: 9, Detail: "std::" + m + " (embedded stdlib)"})
+				add(CompletionItem{Label: m, Kind: 9, Detail: "std." + m + " (embedded stdlib)"})
 			}
 			return CompletionList{Items: items}, nil
 		}
@@ -191,10 +191,10 @@ func (s *Server) completion(uri string, pos Position) (CompletionList, error) {
 				add(e)
 			}
 		}
-		// Check embedded stdlib module (by `std::core` or short alias `core`).
+		// Check embedded stdlib module (by `std.core` or short alias `core`).
 		stdPkg := scope
-		if !strings.HasPrefix(stdPkg, "std::") {
-			stdPkg = "std::" + scope
+		if !strings.HasPrefix(stdPkg, "std.") {
+			stdPkg = "std." + scope
 		}
 		if fi, ok := cat.files[stdPkg]; ok {
 			for _, d := range fi.Decls {
@@ -206,7 +206,7 @@ func (s *Server) completion(uri string, pos Position) (CompletionList, error) {
 		// Check workspace enum variants.
 		if ed := s.resolveFileTypeLocked(doc.path, scope); ed != nil && ed.Kind == check.KindEnum {
 			for _, v := range ed.Variants {
-				det := ed.Name + "::" + v.Name
+				det := ed.Name + "." + v.Name
 				if v.Type != "" {
 					det += "(" + v.Type + ")"
 				}
@@ -214,7 +214,7 @@ func (s *Server) completion(uri string, pos Position) (CompletionList, error) {
 			}
 		}
 		// Check workspace package exports.
-		if s.baseIdx != nil {
+		if s.baseIdx != nil && scope != "" {
 			pkgName := scope
 			if fi := s.fileIndexLocked(doc.path); fi != nil {
 				for _, im := range fi.Imports {
@@ -241,15 +241,10 @@ func (s *Server) completion(uri string, pos Position) (CompletionList, error) {
 				}
 			}
 		}
-		sort.Slice(items, func(i, j int) bool { return items[i].Label < items[j].Label })
-		return CompletionList{Items: items}, nil
-	}
-
-	// 5. Member completions after `.` (struct fields, `Arena` methods, `.len`, vector swizzles).
-	if dotIdx := strings.LastIndexByte(prefix, '.'); dotIdx > 0 && !strings.ContainsAny(prefix[dotIdx+1:], " \t(),;:") && (dotIdx == 0 || prefix[dotIdx-1] != '.') {
+		// Also check member completions (struct fields, methods, Arena, str/[]u8 dot methods, .len, vector swizzles).
 		recvExpr := extractTrailingIdent(prefix[:dotIdx])
-		cu := doc.offsetUTF16(pos)
-		byteOff := doc.byteForUTF16(cu)
+		cu := doc.treeOffsetUTF16(pos)
+		byteOff := doc.treeByteForUTF16(cu)
 		w := walk.NewWalker(s.lang, doc.tree.Source())
 		curNode := doc.tree.NamedDescendantForUTF16Range(cu, cu)
 		if curNode == nil && cu > 0 {
@@ -283,6 +278,16 @@ func (s *Server) completion(uri string, pos Position) (CompletionList, error) {
 			add(CompletionItem{Label: "alloc_zeroed", Kind: 2, Detail: "(n: usize) -> []mut u8"})
 			add(CompletionItem{Label: "buf", Kind: 2, Detail: "(n: usize) -> []mut u8"})
 		}
+		if recvClean == "str" {
+			add(CompletionItem{Label: "bytes", Kind: 2, Detail: "() -> []u8"})
+			add(CompletionItem{Label: "trim", Kind: 2, Detail: "() -> str"})
+			add(CompletionItem{Label: "contains", Kind: 2, Detail: "(sub: str) -> bool"})
+			add(CompletionItem{Label: "starts_with", Kind: 2, Detail: "(pre: str) -> bool"})
+			add(CompletionItem{Label: "ends_with", Kind: 2, Detail: "(suf: str) -> bool"})
+		}
+		if recvTy == "[]u8" || recvTy == "[]mut u8" {
+			add(CompletionItem{Label: "as_str", Kind: 2, Detail: "() -> str"})
+		}
 		if strings.HasPrefix(recvTy, "[]") || strings.HasPrefix(recvTy, "[") || recvClean == "str" {
 			add(CompletionItem{Label: "len", Kind: 5, Detail: "usize"})
 		}
@@ -293,14 +298,13 @@ func (s *Server) completion(uri string, pos Position) (CompletionList, error) {
 		}
 		add(CompletionItem{Label: "as_u64", Kind: 2, Detail: "() -> u64"})
 		add(CompletionItem{Label: "as_usize", Kind: 2, Detail: "() -> usize"})
-		add(CompletionItem{Label: "as_bytes", Kind: 2, Detail: "() -> []u8"})
 		sort.Slice(items, func(i, j int) bool { return items[i].Label < items[j].Label })
 		return CompletionList{Items: items}, nil
 	}
 
-	// 6. General scope completions: locals, same-file/workspace decls, std::* modules, builtins, keywords.
-	cu := doc.offsetUTF16(pos)
-	byteOff := doc.byteForUTF16(cu)
+	// 5. General scope completions: locals, same-file/workspace decls, std.* modules, builtins, keywords.
+	cu := doc.treeOffsetUTF16(pos)
+	byteOff := doc.treeByteForUTF16(cu)
 	w := walk.NewWalker(s.lang, doc.tree.Source())
 	curNode := doc.tree.NamedDescendantForUTF16Range(cu, cu)
 	if fnNode := curEnclosingDecl(curNode, w); fnNode != nil {
@@ -340,7 +344,7 @@ func (s *Server) completion(uri string, pos Position) (CompletionList, error) {
 	cat := s.getStdlibLocked()
 	add(CompletionItem{Label: "std", Kind: 9, Detail: "Kuda embedded standard library"})
 	for _, m := range cat.order {
-		add(CompletionItem{Label: "std::" + m, Kind: 9, Detail: "embedded stdlib module"})
+		add(CompletionItem{Label: "std." + m, Kind: 9, Detail: "embedded stdlib module"})
 	}
 	for _, bs := range builtinFuncSigs {
 		add(CompletionItem{Label: bs.name, Kind: 3, Detail: bs.doc})
@@ -368,10 +372,10 @@ func isCapPathPrefix(prefix string) bool {
 func extractTrailingPath(s string) string {
 	end := len(s)
 	start := end
-	for start > 0 && (isIdentChar(s[start-1]) || s[start-1] == ':') {
+	for start > 0 && (isIdentChar(s[start-1]) || s[start-1] == '.') {
 		start--
 	}
-	return strings.Trim(s[start:end], ":")
+	return strings.Trim(s[start:end], ".")
 }
 
 func extractTrailingIdent(s string) string {

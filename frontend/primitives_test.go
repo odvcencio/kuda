@@ -12,15 +12,15 @@ func TestGradBuiltinAutodiffLowering(t *testing.T) {
 pkg grad_prim
 
 @grad
-pub fn rosenbrock(x: f64, y: f64) -> f64 {
+pub func rosenbrock(x: f64, y: f64) -> f64 {
     let t1: f64 = y - x * x;
     let t2: f64 = 1.0 - x;
     return 100.0 * t1 * t1 + t2 * t2;
 }
 
 @grad
-pub fn neural_loss(w: []f64, x: []f64, b: f64, target: f64) -> f64 {
-    let mut z: f64 = b;
+pub func neural_loss(w: []f64, x: []f64, b: f64, target: f64) -> f64 {
+    var z: f64 = b;
     for i in 0..4 {
         z = z + w[i] * x[i];
     }
@@ -31,8 +31,8 @@ pub fn neural_loss(w: []f64, x: []f64, b: f64, target: f64) -> f64 {
 }
 
 @grad
-pub fn dynamic_dot_loss(w: []f64, x: []f64, b: f64) -> f64 {
-    let mut acc: f64 = b;
+pub func dynamic_dot_loss(w: []f64, x: []f64, b: f64) -> f64 {
+    var acc: f64 = b;
     for i in 0..w.len {
         acc = acc + w[i] * x[i];
     }
@@ -43,7 +43,7 @@ pub fn dynamic_dot_loss(w: []f64, x: []f64, b: f64) -> f64 {
     }
 }
 
-pub fn call_grad_directly(x: f64, y: f64, dx: []mut f64, dy: []mut f64) -> f64 {
+pub func call_grad_directly(x: f64, y: f64, dx: []mut f64, dy: []mut f64) -> f64 {
     return rosenbrock_grad(x, y, dx, dy);
 }
 `
@@ -103,8 +103,8 @@ pub fn call_grad_directly(x: f64, y: f64, dx: []mut f64, dy: []mut f64) -> f64 {
 	badImpure := `
 pkg grad_bad
 @grad
-pub fn impure(x: f64) -> f64 uses /clock:ro {
-    let _ = clock::mono();
+pub func impure(x: f64) -> f64 uses /clock:ro {
+    let _ = clock.mono();
     return x * x;
 }
 `
@@ -116,7 +116,7 @@ pub fn impure(x: f64) -> f64 uses /clock:ro {
 	badRet := `
 pkg grad_bad_ret
 @grad
-pub fn int_sq(x: i64) -> i64 { return x * x; }
+pub func int_sq(x: i64) -> i64 { return x * x; }
 `
 	_, diags, err = Compile("grad_bad_ret.kd", []byte(badRet))
 	if err == nil || !hasDiagCode(diags, "KD2602") {
@@ -130,14 +130,14 @@ pkg contracts_ok
 
 @requires(d != 0)
 @ensures("result >= 0 || n < 0 || d < 0")
-pub fn safe_div(n: i64, d: i64) -> i64 {
+pub func safe_div(n: i64, d: i64) -> i64 {
     return n / d;
 }
 
 @requires("lo <= hi")
 @ensures(result >= lo)
 @ensures(result <= hi)
-pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+pub func clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
     if x < lo {
         return lo;
     }
@@ -149,7 +149,7 @@ pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
 
 @requires(flag)
 @ensures("limit > 0")
-pub fn guarded_void(flag: bool, limit: i64) -> void {
+pub func guarded_void(flag: bool, limit: i64) -> void {
     if limit == 1 {
         return;
     }
@@ -206,22 +206,22 @@ pub fn guarded_void(flag: bool, limit: i64) -> void {
 	}{
 		{"result_in_requires", `pkg b
 @requires(result > 0)
-pub fn f(n: i64) -> i64 { return n; }`},
+pub func f(n: i64) -> i64 { return n; }`},
 		{"result_in_void_ensures", `pkg b
 @ensures(result > 0)
-pub fn f(n: i64) -> void {}`},
+pub func f(n: i64) -> void {}`},
 		{"unknown_ident", `pkg b
 @requires(missing_var > 0)
-pub fn f(n: i64) -> i64 { return n; }`},
+pub func f(n: i64) -> i64 { return n; }`},
 		{"non_bool_cond", `pkg b
 @requires("n + 1")
-pub fn f(n: i64) -> i64 { return n; }`},
+pub func f(n: i64) -> i64 { return n; }`},
 		{"syntax_error", `pkg b
 @requires("n >")
-pub fn f(n: i64) -> i64 { return n; }`},
+pub func f(n: i64) -> i64 { return n; }`},
 		{"empty_requires", `pkg b
 @requires()
-pub fn f(n: i64) -> i64 { return n; }`},
+pub func f(n: i64) -> i64 { return n; }`},
 	}
 	for _, tc := range badCases {
 		_, diags, err := Compile(tc.name+".kd", []byte(tc.src))
@@ -242,14 +242,14 @@ pub cap AppCfg at "/etc/app" {
     dir "items": ro u8,
 }
 
-pub fn read_cfg() -> str uses /etc/app:ro {
+pub func read_cfg() -> str uses /etc/app:ro {
     let fd: Fid = AppCfg_open_config();
-    defer plan9::clunk(fd);
+    defer plan9.clunk(fd);
     let _m: str = AppCfg_MOUNT;
     return AppCfg_config_PATH;
 }
 
-pub fn unused_check() -> str {
+pub func unused_check() -> str {
     return AppCfg_items_PATH;
 }
 `
@@ -297,9 +297,9 @@ cap AppCfg at "/etc/app" {
     file "state": rw u64,
 }
 
-pub fn escalate() -> void uses /etc/app:ro {
+pub func escalate() -> void uses /etc/app:ro {
     let fd: Fid = AppCfg_open_state();
-    plan9::clunk(fd);
+    plan9.clunk(fd);
 }
 `
 	_, diags, err = Compile("cap_synth_bad.kd", []byte(badRO))
@@ -315,9 +315,9 @@ cap AppCfg at "/etc/app" {
     file "state": rw u64,
 }
 
-pub fn escalate_const() -> !void uses /etc/app:ro {
-    let fd: Fid = plan9::open(AppCfg_state_PATH, OpenMode::Write)?;
-    plan9::clunk(fd);
+pub func escalate_const() -> !void uses /etc/app:ro {
+    let fd: Fid = plan9.open(AppCfg_state_PATH, OpenMode.Write)?;
+    plan9.clunk(fd);
 }
 `
 	_, diags, err = Compile("cap_synth_const_bad.kd", []byte(badPathConst))
@@ -333,7 +333,7 @@ cap AppCfg at "/etc/app" {
     file "config": ro str,
 }
 
-pub fn leak() -> void uses /etc/app:ro {
+pub func leak() -> void uses /etc/app:ro {
     let fd: Fid = AppCfg_open_config();
 }
 `
@@ -374,10 +374,10 @@ pub enum Flags {
     Mask = (1 << 3) | 2,
 }
 
-pub fn use_arena() -> usize {
+pub func use_arena() -> usize {
     arena a(64KiB * 2) {
-        let _b: []mut u8 = arena::alloc_bytes(a, 64);
-        return arena::remaining(a);
+        let _b: []mut u8 = arena.alloc_bytes(a, 64);
+        return arena.remaining(a);
     }
 }
 `
@@ -469,7 +469,7 @@ pub enum Either {
     Right(bool),
 }
 
-pub fn unit_math(d: Duration, b: Bytes, m: Money) -> i64 {
+pub func unit_math(d: Duration, b: Bytes, m: Money) -> i64 {
     let d2: Duration = d * 3i64;
     let d3: Duration = 2i64 * d;
     let d4: Duration = (d2 + d3) / 5i64;
@@ -481,11 +481,11 @@ pub fn unit_math(d: Duration, b: Bytes, m: Money) -> i64 {
     let m2: Money = (m * 10i64) / 5i64;
     let mr: i64 = m2 / $1.00;
     let fee: Money = money_mul_bps(m2, 250i64);
-    let fee2: Money = money::mul_bps(fee, 50i64);
+    let fee2: Money = money.mul_bps(fee, 50i64);
     return dr + (br as i64) + mr + fee2.as_i64();
 }
 
-pub fn opt_ops(x: ?i64) -> i64 {
+pub func opt_ops(x: ?i64) -> i64 {
     if x.is_none() {
         return x.unwrap_or(42i64);
     }
@@ -495,23 +495,23 @@ pub fn opt_ops(x: ?i64) -> i64 {
     return 0i64;
 }
 
-pub fn shape_area(s: Shape) -> f64 {
+pub func shape_area(s: Shape) -> f64 {
     return match s {
-        Shape::Circle(r) => 3.14 * r * r,
-        Shape::Rect(w, h) => w * h,
-        Shape::Tagged{ id, val } => (id as f64) + (val as f64),
+        Shape.Circle(r) => 3.14 * r * r,
+        Shape.Rect(w, h) => w * h,
+        Shape.Tagged{ id, val } => (id as f64) + (val as f64),
     };
 }
 
-pub fn either_val(e: Either) -> i64 {
+pub func either_val(e: Either) -> i64 {
     let out: i64 = match e {
-        Either::Left(v) => v,
-        Either::Right(_) => 0i64,
+        Either.Left(v) => v,
+        Either.Right(_) => 0i64,
     };
     return out;
 }
 
-pub fn vec_math(m: mat4f) -> f32 {
+pub func vec_math(m: mat4f) -> f32 {
     let a: vec4f = vec4f(1.0, 2.0, 3.0, 4.0);
     let b: vec4f = vec4f(2.0);
     let c: vec4f = (a + b) * (a - b) / b;
@@ -522,15 +522,15 @@ pub fn vec_math(m: mat4f) -> f32 {
     return d.x + d.y + d.z + d.w + (sum_i as f32);
 }
 
-pub fn str_and_arena(s: str) -> i64 {
-    let eq: bool = str::eq(s, "42");
-    let sw: bool = str::starts_with(s, "4");
-    let ct: bool = str::contains(s, "2");
-    let idx: i64 = str::index_of(s, "2");
-    let parsed: ?i64 = str::parse_i64(s);
+pub func str_and_arena(s: str) -> i64 {
+    let eq: bool = str.eq(s, "42");
+    let sw: bool = str.starts_with(s, "4");
+    let ct: bool = str.contains(s, "2");
+    let idx: i64 = str.index_of(s, "2");
+    let parsed: ?i64 = str.parse_i64(s);
     arena scratch(4KiB) {
-        let _buf: []mut u8 = arena::alloc_bytes(scratch, 128);
-        let rem: usize = arena::remaining(scratch);
+        let _buf: []mut u8 = arena.alloc_bytes(scratch, 128);
+        let rem: usize = arena.remaining(scratch);
         if eq && sw && ct && rem > 0 {
             return parsed.unwrap_or(idx);
         }
@@ -601,13 +601,13 @@ pub fn str_and_arena(s: str) -> i64 {
 	// Negative checks: unit mismatches rejected with KD2101.
 	badUnits := []string{
 		`pkg u1
-pub fn f(d: Duration, b: Bytes) -> Duration { return d + b; }`,
+pub func f(d: Duration, b: Bytes) -> Duration { return d + b; }`,
 		`pkg u2
-pub fn f(m: Money) -> Money { return m + 1i64; }`,
+pub func f(m: Money) -> Money { return m + 1i64; }`,
 		`pkg u3
-pub fn f(d: Duration) -> Duration { return d * d; }`,
+pub func f(d: Duration) -> Duration { return d * d; }`,
 		`pkg u4
-pub fn f(d: Duration) -> Money { return money_mul_bps(d, 100i64); }`,
+pub func f(d: Duration) -> Money { return money_mul_bps(d, 100i64); }`,
 	}
 	for i, bs := range badUnits {
 		_, diags, err := Compile("bad_unit.kd", []byte(bs))
@@ -619,9 +619,9 @@ pub fn f(d: Duration) -> Money { return money_mul_bps(d, 100i64); }`,
 	// Negative check: arena::alloc_bytes escape still triggers KD3002.
 	badEscape := `
 pkg esc
-pub fn leak() -> []mut u8 {
+pub func leak() -> []mut u8 {
     arena a(1KiB) {
-        let b: []mut u8 = arena::alloc_bytes(a, 16);
+        let b: []mut u8 = arena.alloc_bytes(a, 16);
         return b;
     }
 }
@@ -634,7 +634,7 @@ pub fn leak() -> []mut u8 {
 	// Negative check: unwrap_or fallback type mismatch -> KD2015.
 	badOpt := `
 pkg opt_bad
-pub fn f(x: ?i64) -> i64 { return x.unwrap_or(true); }
+pub func f(x: ?i64) -> i64 { return x.unwrap_or(true); }
 `
 	_, diags, err = Compile("opt_bad.kd", []byte(badOpt))
 	if err == nil || !hasDiagCode(diags, "KD2015") {

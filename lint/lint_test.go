@@ -21,12 +21,12 @@ func hasCode(rep *Report, code string) bool {
 
 func TestKD7001CoarseGPUBoundary(t *testing.T) {
 	bad := `pkg gpu_bad
-pub fn per_pixel() -> i32 uses /gpu/buf:rw {
-    let fd: Fid = plan9::open("/gpu/buf/0", 2);
+pub func per_pixel() -> i32 uses /gpu/buf:rw {
+    let fd: Fid = plan9.open("/gpu/buf/0", 2);
     for i in 0..16 {
-        plan9::write(fd, "px");
+        plan9.write(fd, "px");
     }
-    plan9::clunk(fd);
+    plan9.clunk(fd);
     return 0;
 }
 `
@@ -39,14 +39,14 @@ pub fn per_pixel() -> i32 uses /gpu/buf:rw {
 	}
 
 	good := `pkg gpu_good
-pub fn submit_batch() -> i32 uses /gpu/buf:rw {
-    let fd: Fid = plan9::open("/gpu/buf/0", 2);
-    let mut sum: i64 = 0;
+pub func submit_batch() -> i32 uses /gpu/buf:rw {
+    let fd: Fid = plan9.open("/gpu/buf/0", 2);
+    var sum: i64 = 0;
     for i in 0..16 {
         sum += i;
     }
-    plan9::write(fd, "batch");
-    plan9::clunk(fd);
+    plan9.write(fd, "batch");
+    plan9.clunk(fd);
     return 0;
 }
 `
@@ -65,7 +65,7 @@ func TestKD7002CoarseKDMDOMPatches(t *testing.T) {
 @island pub component Checkout() uses /dom/checkout:rw {
   signal count: i64 = 0;
   @invariant(count >= 0)
-  fn inc() { count = count + 1; }
+  func inc() { count = count + 1 }
   <div><span>{count}</span><button type="button" @click={inc}>+</button></div>
 }
 `
@@ -130,9 +130,9 @@ func TestKD7002CoarseKDMDOMPatches(t *testing.T) {
 func TestKD7003NoMemfsInPureAlgo(t *testing.T) {
 	bad := `pkg pure_bad
 @grad
-pub fn loss(x: f64) -> f64 {
-    let fd: Fid = memfs::open("/scratch/tmp", 0);
-    p9::clunk(fd);
+pub func loss(x: f64) -> f64 {
+    let fd: Fid = memfs.open("/scratch/tmp", 0);
+    p9.clunk(fd);
     return x * x;
 }
 `
@@ -146,7 +146,7 @@ pub fn loss(x: f64) -> f64 {
 
 	good := `pkg pure_good
 @grad
-pub fn loss(x: f64) -> f64 {
+pub func loss(x: f64) -> f64 {
     return x * x;
 }
 test "uses memfs cleanly" {
@@ -204,8 +204,8 @@ pub cap SmallTree at "/gpu" {
 
 func TestQualityRulesKD7010ToKD7014(t *testing.T) {
 	src := `pkg quality_bad
-import std::turboquant
-pub fn demo(path: str) -> i64 uses /fs:wo {
+import std.turboquant
+pub func demo(path: str) -> i64 uses /fs:wo {
     let unused_val: i64 = 42;
     let _ignored: i64 = 7;
     if false {
@@ -214,7 +214,7 @@ pub fn demo(path: str) -> i64 uses /fs:wo {
     while false {
         return 2;
     }
-    fs::write_file(path, "hi");
+    fs.write_file(path, "hi");
     return 0;
 }
 `
@@ -247,12 +247,12 @@ pub fn demo(path: str) -> i64 uses /fs:wo {
 
 	// Clean counterpart.
 	clean := `pkg quality_good
-import std::turboquant
+import std.turboquant
 @budget(disk_write = 1MiB)
-pub fn demo(path: str, buf: []mut f32) -> i64 uses /fs:wo {
-    turboquant::fwht_inplace_f32(buf);
+pub func demo(path: str, buf: []mut f32) -> i64 uses /fs:wo {
+    turboquant.fwht_inplace_f32(buf);
     let kept: i64 = 1;
-    fs::write_file(path, "hi");
+    fs.write_file(path, "hi");
     return kept;
 }
 `
@@ -268,7 +268,7 @@ pub fn demo(path: str, buf: []mut f32) -> i64 uses /fs:wo {
 	unverifiedKDM := `package ui;
 @island pub component Counter() uses /dom/counter:rw {
   signal count: i64 = 0;
-  fn inc() { count = count + 1; }
+  func inc() { count = count + 1 }
   <div><span>{count}</span><button type="button" @click={inc}>+</button></div>
 }
 `
@@ -283,7 +283,7 @@ pub fn demo(path: str, buf: []mut f32) -> i64 uses /fs:wo {
 @island pub component Counter() uses /dom/counter:rw {
   signal count: i64 = 0;
   @invariant(count >= 0)
-  fn inc() { count = count + 1; }
+  func inc() { count = count + 1 }
   <div><span>{count}</span><button type="button" @click={inc}>+</button></div>
 }
 `
@@ -298,7 +298,7 @@ pub fn demo(path: str, buf: []mut f32) -> i64 uses /fs:wo {
 
 func TestLintPathDir(t *testing.T) {
 	tmp := t.TempDir()
-	if err := os.WriteFile(filepath.Join(tmp, "a.kd"), []byte("pkg a\npub fn f() -> i64 { return 1; }\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, "a.kd"), []byte("pkg a\npub func f() -> i64 { return 1; }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(tmp, "b.kdm"), []byte("package b;\npub component B() { <p>ok</p> }\n"), 0o644); err != nil {

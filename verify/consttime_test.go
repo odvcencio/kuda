@@ -21,24 +21,24 @@ func TestConstantTimePositiveBitwiseAndAfterOpt(t *testing.T) {
 pkg ct_good
 
 @constant_time
-pub fn ct_select_u32(mask: u32, a: u32, b: u32) -> u32 {
+pub func ct_select_u32(mask: u32, a: u32, b: u32) -> u32 {
     let m: u32 = 0u32 - (mask & 1u32);
     return b ^ ((a ^ b) & m);
 }
 
 @constant_time
-pub fn ct_eq_bytes(a: []u8, b: []u8) -> bool {
+pub func ct_eq_bytes(a: []u8, b: []u8) -> bool {
     if a.len != b.len {
         return false;
     }
-    let mut diff: u8 = 0u8;
+    var diff: u8 = 0u8;
     for i in 0..a.len {
         diff = diff | (a[i] ^ b[i]);
     }
     return diff == 0u8;
 }
 
-pub fn non_secret_helper(x: i64, y: i64) -> i64 {
+pub func non_secret_helper(x: i64, y: i64) -> i64 {
     if x > y {
         return x / y;
     }
@@ -65,7 +65,7 @@ func TestConstantTimeDetectsAllSideChannelsKD4401(t *testing.T) {
 pkg ct_bad
 
 @constant_time
-pub fn leak_branch(secret_key: u32, a: u32, b: u32) -> u32 {
+pub func leak_branch(secret_key: u32, a: u32, b: u32) -> u32 {
     let derived: u32 = secret_key ^ 0x55u32;
     if derived != 0u32 {
         return a;
@@ -73,19 +73,19 @@ pub fn leak_branch(secret_key: u32, a: u32, b: u32) -> u32 {
     return b;
 }
 
-pub fn leak_sbox_index(sbox: []u8, secret_byte: u8) -> u8 {
+pub func leak_sbox_index(sbox: []u8, secret_byte: u8) -> u8 {
     let idx: usize = (secret_byte ^ 0x0fu8) as usize;
     return sbox[idx];
 }
 
-pub fn leak_div_mod(secret_val: i64, pub_div: i64) -> i64 {
+pub func leak_div_mod(secret_val: i64, pub_div: i64) -> i64 {
     let scaled: i64 = secret_val + 1;
     return scaled % pub_div;
 }
 
-pub fn leak_loop_cond(secret_rounds: i64) -> i64 {
-    let mut acc: i64 = 0;
-    let mut i: i64 = 0;
+pub func leak_loop_cond(secret_rounds: i64) -> i64 {
+    var acc: i64 = 0;
+    var i: i64 = 0;
     while i < secret_rounds {
         acc = acc + i;
         i = i + 1;
@@ -94,8 +94,8 @@ pub fn leak_loop_cond(secret_rounds: i64) -> i64 {
 }
 
 @constant_time
-pub fn leak_for_bound(n: usize) -> usize {
-    let mut acc: usize = 0;
+pub func leak_for_bound(n: usize) -> usize {
+    var acc: usize = 0;
     for i in 0..n {
         acc = acc + i;
     }

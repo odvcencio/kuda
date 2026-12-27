@@ -252,9 +252,10 @@ func sanitizeCIdent(s string) string {
 
 func (e *emitter) pkgPrefix() string {
 	if e.mod.Package == "" {
-		return "lc"
+		return "kd"
 	}
-	return sanitizeCIdent(strings.ReplaceAll(e.mod.Package, "::", "_"))
+	s := strings.ReplaceAll(strings.ReplaceAll(e.mod.Package, "::", "_"), ".", "_")
+	return sanitizeCIdent(s)
 }
 
 func (e *emitter) mangleFuncName(fn *ir.Func) string {
@@ -264,7 +265,7 @@ func (e *emitter) mangleFuncName(fn *ir.Func) string {
 	if fn.ExportName != "" && fn.ExportName != "main" {
 		return sanitizeCIdent(fn.ExportName)
 	}
-	base := sanitizeCIdent(strings.ReplaceAll(fn.Name, "::", "_"))
+	base := sanitizeCIdent(strings.ReplaceAll(strings.ReplaceAll(fn.Name, "::", "_"), ".", "_"))
 	return e.pkgPrefix() + "_" + base
 }
 

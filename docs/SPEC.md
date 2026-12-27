@@ -2,7 +2,7 @@
 
 > **Identity**: **Kuda** (`δ&` — *Delta Andromedae* in the M31 constellation), built with the `kuda` CLI over `.kd` source files — honoring Bell Labs / Lucent Technologies' Plan 9, Phil Winterbottom's **Alef** & **`acid`**, Inferno's **Limbo**, and Ken Thompson's **`8c`/`8a`** (see [`WHY_KUDA.md`](WHY_KUDA.md)).
 
-This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `23,539 B` GTSV3 blob, `1,034` states, `281` symbols, `GLR=0`, `0` external scanner tokens), static type and Plan 9 capability system (`frontend/`, `ir/types.go`, `ir/mir.go`), build receipts (`ir/receipt.go`), scientific & legacy libraries (`std/sci/`, `std/decimal/`, `legacy/`), `.kdm` markup ([`KUDA_MARKUP.md`](KUDA_MARKUP.md)), permanent boundary invariants ([`ARCHITECTURE_INVARIANTS.md`](ARCHITECTURE_INVARIANTS.md), `KD7001`–`KD7004`), and four compilation targets (`c23`, `gopkg`, `wasm32`, `js`). External module dependencies resolve directly from published releases (`github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0`).
+This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `24,522 B` GTSV3 blob, `1,073` states, `286` symbols, `GLR=0`, `0` external scanner tokens; clean-break Swift/Go `v0.8.0` surface with Go-style ASI), static type and Plan 9 capability system (`frontend/`, `ir/types.go`, `ir/mir.go`), build receipts (`ir/receipt.go`), scientific & legacy libraries (`std/sci/`, `std/decimal/`, `legacy/`), `.kdm` markup ([`KUDA_MARKUP.md`](KUDA_MARKUP.md)), permanent boundary invariants ([`ARCHITECTURE_INVARIANTS.md`](ARCHITECTURE_INVARIANTS.md), `KD7001`–`KD7004`), and four compilation targets (`c23`, `gopkg`, `wasm32`, `js`). External module dependencies resolve directly from published releases (`github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0`).
 
 ---
 
@@ -26,17 +26,30 @@ This document is the authoritative specification for the `.kd` surface grammar (
   - `Duration` (`i64` nanoseconds): `ns`, `us`, `ms`, `s`, `m`, `h` (e.g. `500ns`, `10ms`, `250ms`).
   - `Bytes` (`u64` exact bytes): binary `KiB`, `MiB`, `GiB` (`1024`-base), decimal `KB`, `MB`, `GB` (`1000`-base), and `B` (e.g. `4KiB`, `64KiB`, `32MiB`, `26KB`).
   - `Money` (`i64` micro-USD, `$1.00 == 1_000_000`, zero IEEE-754 drift): e.g. `$2.00`, `$0.000500`.
-- **String, Byte & Struct Literals / Intrinsics**:
-  - UTF-8 `"..."` (`str`), byte literals `b"CELLBIN\x01"` / `@bytes("...")`.
-  - Struct literals use unambiguous `GLR=0` `.{` syntax: `GsxmHeader.{ opcode: 3, request_id: req_id, payload_size: n }`.
+- **String, Byte, Interpolation & Struct Literals / Intrinsics**:
+  - UTF-8 `"..."` (`str`) with compile-time zero-alloc `{expr}` interpolation inside `println`/`eprintln` (`println("{path}: {lines} lines, {data.len} bytes")`; `{{`/`}}` escapes braces), plus byte literals `b"CELLBIN\x01"` / `@bytes("...")`.
+  - Struct literals use unambiguous `GLR=0` `.{` syntax: `GsxmHeader.{ opcode: 3, request_id: req_id, payload_size: n }` and `pkg.Type.{ ... }`.
+  - Enum variants use unified dot paths (`Status.Ready`) or contextual shorthand (`.Ready`) in both expressions and `match` patterns.
   - Layout & address intrinsics: `@sizeof(T)`, `@offsetof(T, field)`, and `@at(T, addr)`.
+- **Go-Style Automatic Semicolon Insertion (`frontend/asi.go`)**:
+  - Statements terminate cleanly on newlines when outside `()`/`[]` and non-statement brace blocks (`struct`, `enum`, `cap`, `match`, `alt`, `.{`). Multiline chained calls (`x\n  .trim()\n  .contains("a")`) and binary operators continue across lines without backslashes.
+  - Single-line statement blocks may still separate statements with `;`.
+- **Clean-Break Variable Declarations (`let` vs `var`)**:
+  - `let` declares an immutable binding; `var` declares a mutable binding (sole variable keywords).
+  - Both `let x: T` and `var x: T` auto-zero-initialize scalars, structs, and `[N]T` arrays (no `= 0` or `= null` boilerplate; `= null` on non-nullable arrays is rejected with `KD2004`). `mut` remains strictly for borrowed views (`&mut T`, `[]mut T`, `*mut T`) and mutable slice parameters (`mut xs: []mut i64`).
+- **Executable Scripting & Cooperative Fibers**:
+  - Shebang headers (`#!/usr/bin/env -S kuda run`) run `.kd` files directly via `kuda run` (see `examples/wc_script.kd`).
+  - `--runtime=fibers` selects the uncolored 10k-fiber cooperative scheduler on freestanding targets.
+- **Unused Import Hygiene (`KD2050`)**:
+  - Every `import` must be referenced in the file (or explicitly ignored with `_`), or the checker emits `KD2050`.
 
 ### 2.2 Canonical Grammar Summary (`grammar/grammar.go`)
 
 ```ebnf
 source_file     = { pkg_decl | import_decl | annotated_item } ;
-pkg_decl        = ( "pkg" | "module" ) path [ ";" ] ;
-import_decl     = "import" ( string_lit | import_path ) [ "as" ident ] [ ";" ] ;
+pkg_decl        = ( "pkg" | "module" ) dot_path [ ";" ] ;
+import_decl     = "import" ( string_lit | import_dot_path ) [ "as" ident ] [ ";" ] ;
+import_dot_path = ident { "." ident } [ "." "{" ident { "," ident } [ "," ] "}" ] ;
 
 annotated_item  = { attribute } [ "pub" ]
                   ( fn_decl | struct_decl | enum_decl | cap_decl | const_decl
@@ -45,14 +58,14 @@ attribute       = "@" ident [ "(" [ attr_arg { "," attr_arg } [ "," ] ] ")" ] ;
 attr_arg        = ident ( "=" | "==" | "!=" | "<=" | "<" | ">=" | ">" ) ( ident | literal | cap_path )
                 | ident | literal | cap_path ;
 
-fn_decl         = "fn" ident [ type_params ] param_list [ "->" type ] [ uses_clause ] ( block | ";" ) ;
+fn_decl         = "func" [ "(" param ")" ] ident [ type_params ] param_list [ "->" type | "!" ] [ uses_clause ] ( block | ";" ) ;
 uses_clause     = "uses" uses_entry { "," uses_entry } ;
 uses_entry      = cap_path [ ":" ( "ro" | "wo" | "rw" | "ctl" | "stat" | "none" ) ] ;
 
 cap_decl        = "cap" ident [ "at" string_lit ] "{" { cap_entry [ "," | ";" ] } "}" ;
 cap_entry       = ( "file" | "dir" ) ( string_lit | ident ) ":" [ cap_mode ] type ;
 
-struct_decl     = "struct" ident [ type_params ] "{" { field_decl [ "," ] } "}" ;
+struct_decl     = [ "@soa" ] "struct" ident [ type_params ] "{" { field_decl [ "," ] } "}" ;
 field_decl      = { attribute } [ "pub" ] ident ":" type [ "=" non_block_expr ] ;
 
 enum_decl       = "enum" ident [ type_params ] [ ":" primitive_type ] "{" { enum_variant [ "," ] } "}" ;
@@ -62,11 +75,17 @@ verify_decl     = "verify" ( string_lit | ident ) [ param_list ] [ uses_clause ]
 test_decl       = "test"   ( string_lit | ident ) [ uses_clause ] block ;
 
 block           = "{" { stmt } [ non_block_expr ] "}" ;
-stmt            = let_stmt | var_stmt | return_stmt | fail_stmt | defer_stmt
+stmt            = let_stmt | var_stmt | guard_stmt | return_stmt | fail_stmt | defer_stmt
                 | arena_stmt | rfork_stmt | mount_stmt | bind_stmt
-                | while_stmt | for_stmt | alt_stmt | break_stmt | continue_stmt
+                | while_stmt | for_stmt | par_for_stmt | alt_stmt | break_stmt | continue_stmt
                 | if_expr | match_expr | par_expr | block | assign_stmt | send_stmt | expr_stmt ;
+let_stmt        = "let" ident ( ":" type [ "=" expr ] | "=" expr ) [ ";" ] ;
+var_stmt        = "var" ident ( ":" type [ "=" expr ] | "=" expr ) [ ";" ] ;
+guard_stmt      = "guard" expr "else" block ;
+for_stmt        = [ "par" ] "for" [ ident "," ] ident "in" expr block ;
 ```
+
+`func` and unified `.` are the sole canonical forms (zero legacy aliases). `func main()` (void, exits `0`) and `func main() !` (`!void`, supports `?` propagation, exits `0`/`1`) are both supported. `@soa struct` enables Struct-of-Arrays memory layout for cache-friendly vector loops.
 
 ### 2.3 Operator Precedence (Lowest `1` to Highest `13`)
 
@@ -84,7 +103,7 @@ stmt            = let_stmt | var_stmt | return_stmt | fail_stmt | defer_stmt
 | `10` | Multiplicative | `*`, `/`, `%` | Left |
 | `11` | Explicit Cast | `expr as Type` | Left |
 | `12` | Prefix Unary / Receive | `-`, `!`, `~`, `*`, `&`, `&mut`, `<-ch` | Prefix |
-| `13` | Postfix Try / Call / Access | `expr?`, `f(...)`, `a[i]`, `a[lo..hi]`, `x.field` | Left |
+| `13` | Postfix Try / Call / Access | `expr?`, `expr ?? fallback`, `f(...)`, `a[i]`, `a[lo..hi]`, `x.field`, `T.{...}` | Left |
 
 ---
 
@@ -118,15 +137,15 @@ Access modes form a partial order (`ir.CapMode.Subsumes`):
 $$\texttt{none} < \texttt{stat} < \{\texttt{ro}, \texttt{wo}\} < \texttt{rw} < \texttt{ctl}$$
 
 Path prefixes subsume strictly along `/` boundaries (`ir.CapPrefixSubsumes`): `/fs` authorizes `/fs/journal` and `/fs/journal/active.wal`, but never `/fs2` or `/net`.
-- Private functions (`fn`) infer their `uses` row from transitive callees inside the module.
-- Exported functions (`pub fn`) seal their `uses` row explicitly so `SigDigest` captures capability boundaries in `O(1)` during `gotreesitter/overlay` incremental `kuda check`.
+- Private functions (`func`) infer their `uses` row from transitive callees inside the module.
+- Exported functions (`pub func`) seal their `uses` row explicitly so `SigDigest` captures capability boundaries in `O(1)` during `gotreesitter/overlay` incremental `kuda check`.
 
 ### 4.2 Uniform Lowering Across Targets
 
 | Construct | `c23` / `cellrun` (Linux OS) | `verify` (Hermetic Model Check) | `wasm32` + `js` (`gosx` Browser) |
 |---|---|---|---|
 | `rfork(flags) { ... }` | `clone3`/`unshare` (`CLONE_NEWUSER\|NEWNS\|NEWPID\|NEWNET`) + `pivot_root` | Lexical in-memory namespace table swap (`0` syscalls) | Scoped `Fid` capability table binding |
-| `mount(srv, "/path", flags);` | `AF_UNIX` / `AF_VSOCK` `9P2000.L` (`cap9p`) + `open_tree`/`move_mount` | Binds `memfs::faulty` or `simclock::virtual` struct directly | Registers `/dom`, `/nav`, `/gpu` handler slot in JS `Fid` slab |
+| `mount(srv, "/path", flags)` | `AF_UNIX` / `AF_VSOCK` `9P2000.L` (`cap9p`) + `open_tree`/`move_mount` | Binds `memfs.faulty` or `simclock.virtual` struct directly | Registers `/dom`, `/nav`, `/gpu` handler slot in JS `Fid` slab |
 | `uses` Sandbox Synthesis | Emits Landlock ABI 1–7 ruleset + `52`-insn Seccomp-BPF (`ir.SandboxReceipt`) | Enforces declared capability bounds on test actions | Dead-code-eliminates unused JS host capability glue |
 
 ---
@@ -135,16 +154,16 @@ Path prefixes subsume strictly along `/` boundaries (`ir.CapPrefixSubsumes`): `/
 
 Kuda guarantees memory safety without a garbage collector and without lifetime type variables via three local rules enforced in `frontend/sema.go`:
 
-1. **Values & Linear Handles (`Type.IsLinear`)**: Primitives, `simd128` vectors, units, `Idx<T>`, and plain structs are `Copy` values. `Fid`, `Arena`, and `chan<T>` are linear move-only resources that must be consumed (`clunk(fid)` or `defer clunk(fid);`) before scope exit.
+1. **Values & Linear Handles (`Type.IsLinear`)**: Primitives, `simd128` vectors, units, `Idx<T>`, and plain structs are `Copy` values. `Fid`, `Arena`, and `chan<T>` are linear move-only resources that must be consumed (`clunk(fid)` or `defer clunk(fid)`) before scope exit.
 2. **Lexical `arena` Region Depths & Second-Class Views (`Type.IsView`)**:
    - Every `arena scratch(64KiB) { ... }` block increments `Local.ArenaDepth` (`0` = function frame, `1..k` = nested arenas) and resets its bump watermark in `O(1)` on scope exit (including early `return` / `fail`).
    - Borrowed views (`&T`, `&mut T`, `[]T`, `[]mut T`, `str`) are **second-class**: they flow *downward* into function arguments and loops, cannot be stored in structs that outlive their `ArenaDepth`, and can be returned from a function only when derived from an input parameter (`Arena` or input slice). Long-lived cyclic/graph edges use 4-byte `Idx<T>` slab indices.
 3. **Call-Site Exclusivity (`&mut T`, `[]mut T`)**: Mutable borrows/slices cannot alias any other argument rooted at the same variable in a call. Every `[]mut T` lowers to `T * restrict` in C23, unlocking `ftlc -O3` SIMD loop vectorization.
 
 ### 5.1 Parametric Generics, Transparent `@derive` & Multi-File Packages
-- **Generics Monomorphization (`frontend/generics.go`)**: Generic `struct Box<T>`, `struct Pair<A, B>`, `enum Either<L, R>`, `type Alias<T> = ...`, and `fn name<T, U>(...)` instantiate via call/expected-type/field-type inference (e.g. `let b: Box<i64> = Box.{ value: 100i64 };`, `pick_max(1.5f64, 3.25f64)`), lowering to mangled concrete `ir.*` defs (`Box__i64`, `pick_max__f64`) with `KD2501..KD2504`, `KD3001`, and `KD2301` diagnostics (`960 B` live C23 ELF).
+- **Generics Monomorphization (`frontend/generics.go`)**: Generic `struct Box<T>`, `struct Pair<A, B>`, `enum Either<L, R>`, `type Alias<T> = ...`, and `func name<T, U>(...)` instantiate via call/expected-type/field-type inference (e.g. `let b: Box<i64> = Box.{ value: 100i64 }`, `pick_max(1.5f64, 3.25f64)`), lowering to mangled concrete `ir.*` defs (`Box__i64`, `pick_max__f64`) with `KD2501..KD2504`, `KD3001`, and `KD2301` diagnostics (`960 B` live C23 ELF).
 - **Transparent `@derive(Eq, Wire, Debug, Json)` (`frontend/derive.go`)**: Synthesizes real callable `ir.Func`s — `<T>_eq(a, b) -> bool`, `<T>_wire_size() -> u32`, `<T>_wire_align() -> u32`, `<T>_debug() -> str`, `<T>_debug_fields() -> usize`, `<T>_to_json(v, out) -> usize` (zero-alloc pure-MIR encoder), and `<T>_json_schema() -> str` — inspectable via `kuda explain` (`3,968 B` live C23 ELF, `allocates: null`).
-- **Multi-File Packages & Embedded `stdlib/` (`pkg/`, `stdlib/`)**: See [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md) for `kuda.toml`, `.kuda/cache/` (`5.07x` warm speedup), 3-color DFS cycle detection (`KD5001`), `[capabilities]` enforcement (`KD4202`), and the 7 embedded `stdlib/*.kd` modules (`core`, `decimal`, `plan9`, `scene3d`, `sci`, `web`, `wire`).
+- **Multi-File Packages & Embedded `stdlib/` (`pkg/`, `stdlib/`)**: See [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md) for `kuda.toml`, `.kuda/cache/` (`5.07x` warm speedup), 3-color DFS cycle detection (`KD5001`), `[capabilities]` enforcement (`KD4202`), and the 14 embedded `stdlib/*.kd` modules (`collections`, `core`, `crypto`, `decimal`, `math3d`, `media`, `netplay`, `plan9`, `pqc`, `scene3d`, `sci`, `turboquant`, `web`, `wire`).
 
 ### 5.2 Alef Structured Concurrency Across All 3 Runtimes
 Lexical fork-join `par { ... }`, bounded `chan<T>` (`send`, `recv`, `try_send`, `try_recv`, `close`), and deterministic `alt { ... }` execute natively across every target without changing `.kd` source:
@@ -156,19 +175,19 @@ Lexical fork-join `par { ... }`, bounded `chan<T>` (`send`, `recv`, `try_send`, 
 
 All six core language ergonomics lower cleanly onto existing `ir/` nodes with zero new grammar conflicts:
 
-- **First-Class Built-In `@grad` Autodiff (`frontend/grad_lower.go`)**: Functions annotated `@grad` automatically synthesize a pure, zero-alloc `<fn>_grad` companion directly inside `frontend.Lower` (appending `d_<param>: []mut T` gradient outputs for float scalar/slice params, `AssertFacts: [allocates == none]`, pure zero-libm `__kuda_ad_{exp,log,sin,cos,tanh,sigmoid,relu}_f{64,32}` + `ir.MathUnary` helpers; impure targets fail with `KD2602`). Supports `+ - * /`, unary `-`, `if`/`else`, constant-bound `for` (unrolled up to 256), and dynamic additive reductions.
+- **First-Class Built-In `@grad` Autodiff (`frontend/grad_lower.go`)**: Functions annotated `@grad` automatically synthesize a pure, zero-alloc `<name>_grad` companion directly inside `frontend.Lower` (appending `d_<param>: []mut T` gradient outputs for float scalar/slice params, `AssertFacts: [allocates == none]`, pure zero-libm `__kuda_ad_{exp,log,sin,cos,tanh,sigmoid,relu}_f{64,32}` + `ir.MathUnary` helpers; impure targets fail with `KD2602`). Supports `+ - * /`, unary `-`, `if`/`else`, constant-bound `for` (unrolled up to 256), and dynamic additive reductions.
 - **Design-by-Contract `@requires` / `@ensures` (`frontend/contracts.go`, `verify/contracts.go`)**: Accepts unquoted (`@requires(d != 0)`) or quoted compound expressions (`@requires("lo <= hi && x >= 0")`, `@ensures("result >= lo && result <= hi")`). Typechecks strictly (`KD2601`), lowers entry/exit assertions, and feeds `verify.CheckModuleContracts` + `verify.EmitContractLean` classifying obligations as `PROVEN_STATIC` (guard-elision eligible + Lean 4 theorem), `COUNTEREXAMPLE` (concrete minimal witness), or `RUNTIME_GUARD_REQUIRED`.
 - **Typed `cap` Schema Synthesis (`frontend/cap_synth.go`)**: `cap Name at "/path" { file|dir "entry": mode T }` synthesizes `Name_MOUNT`, `Name_<entry>_PATH`, and capability-annotated openers `Name_open_<entry>() -> Fid uses /path/<entry>:<mode>` checked by the Plan 9 `uses` lattice (`KD4201`) and linear `Fid` rules (`KD3003`).
 - **Compile-Time Constant Folding (`frontend/consteval.go`)**: Multi-pass fixed-point evaluation of arithmetic, bitwise, shift, comparison, logical, `@sizeof(T)`, `@offsetof(S, f)`, casts, `const` refs, and dimensional unit math (`5s + 250ms`, `64KiB * 4`, `$10.00 / $2.50`) in `const` defs, `arena` capacities, enum discriminants, and struct defaults.
 - **Physical Units, `?T` Optionals, Enum Payload `match`, SIMD & `str`/`arena` Intrinsics**:
   - Units: `Duration *|/ int`, `Duration / Duration -> i64`, `Bytes *|/ int`, `Bytes / Bytes -> u64`, `Money *|/ int`, `Money / Money -> i64`, `money_mul_bps(m, bps)` (overflow-safe 128-bit half-away-from-zero); unit mismatches fail with `KD2101`.
-  - Optionals: `opt.is_some()`, `opt.is_none()`, `opt.unwrap_or(fallback)` across tagged and niche representations (`emit/c23` and `emit/wasm32`).
-  - Enum payload `match` destructuring (`Shape::Circle(r) => ...`) in `let`, `return`, and tail expressions.
+  - Optionals: `opt.is_some()`, `opt.is_none()`, `opt.unwrap_or(fallback)`, and null-coalescing `opt ?? fallback` across tagged and niche representations (`emit/c23` and `emit/wasm32`).
+  - Enum payload `match` destructuring (`Shape.Circle(r) => ...` and `.Circle(r) => ...`) in `let`, `return`, and tail expressions.
   - Vectors: `vec4f`/`vec4i`/`vec16u8` constructors, infix `+ - * /`, `mat4f * vec4f`, `.x/.y/.z/.w` lanes, plus `clamp`, `hsum`, `lane0..3`, `fma`, `dot`, `cross`, `load`, `store`, `mat4_mul`.
-  - Intrinsics: `str::{len,eq,starts_with,contains,index_of,parse_i64}` (`-> ?i64`), `arena::alloc_bytes(a, n)` (`-> []mut u8`, preserves `ArenaDepth` -> `KD3002`), and `arena::remaining(a)`.
+  - Intrinsics & dot methods: `str.{len,eq,starts_with,contains,index_of,parse_i64}` (`-> ?i64`), zero-alloc `str`/`[]u8` dot methods (`s.bytes()`, `b.as_str()`, `s.trim()`, `s.contains(sub)`, `s.starts_with(pre)`, `s.ends_with(suf)`), `arena.alloc_bytes(a, n)` (`-> []mut u8`, preserves `ArenaDepth` -> `KD3002`), and `arena.remaining(a)`.
 - **Real Plan 9 Lexical Namespace Runtimes & Attenuation Prover**:
-  - `emit/c23` (`#ifdef KD_NEED_PLAN9_NS`, opt-in so `hello_cell.kd` stays **`1,280 B` / `zero_alloc=true`**): stack-snapshotted `kd_ns_t` (16 mounts) + static `kd_memfs_file_t` slab (32 files x 1,024 B), `rfork` unwind across normal exit / early `return` / `defer` / `fail`, `MREPL`/`MBEFORE`/`MAFTER` `bind` union resolution, and full `p9::{open,read,write,stat,clunk,walk,ctl}` mode enforcement (`11,840 B` `rfork` isolation ELF, `11,200 B` `bind` union ELF, `22,464 B` SIMD/str/arena/money ELF — all `zero_alloc=true`).
-  - `emit/wasm32`: opt-in balanced `p9.{rfork_enter,rfork_exit,mount,bind}` host imports (`305 B` test module, `0 B` delta on pure modules) and zero-import freestanding `simd128` (`0xFD`) + `str::*` + `arena::*` + `money_mul_bps` (`2,079 B` live Node PASS).
+  - `emit/c23` (`#ifdef KD_NEED_PLAN9_NS`, opt-in so `hello_cell.kd` stays **`1,280 B` / `zero_alloc=true`**): stack-snapshotted `kd_ns_t` (16 mounts) + static `kd_memfs_file_t` slab (32 files x 1,024 B), `rfork` unwind across normal exit / early `return` / `defer` / `fail`, `MREPL`/`MBEFORE`/`MAFTER` `bind` union resolution, and full `p9.{open,read,write,stat,clunk,walk,ctl}` mode enforcement (`11,840 B` `rfork` isolation ELF, `11,200 B` `bind` union ELF, `22,464 B` SIMD/str/arena/money ELF — all `zero_alloc=true`).
+  - `emit/wasm32`: opt-in balanced `p9.{rfork_enter,rfork_exit,mount,bind}` host imports (`305 B` test module, `0 B` delta on pure modules) and zero-import freestanding `simd128` (`0xFD`) + `str.*` + `arena.*` + `money_mul_bps` (`2,079 B` live Node PASS).
   - `verify.VerifyNamespaceAttenuation`: proves monotonic capability attenuation across `rfork`/`mount`/`bind` and callees, rejecting path/mode escalations with concrete witnesses.
 
 ### 5.4 Capability-Gated OS, Filesystem, CLI, Clock, CSPRNG & String-Slice Primitives (`frontend/`, `emit/c23/`, `check/`)
@@ -177,21 +196,21 @@ To build standalone real-world CLI tools (such as `examples/kdgrep/`) with **zer
 
 | Builtin | Signature | Required `uses` Row | Notes |
 |---|---|---|---|
-| `os::argc` / `os::argv` / `os::exit` | `() -> usize`, `(usize) -> str`, `(i32) -> void` | Pure | Bounds-safe `""` on OOB `argv` |
-| `os::env` | `(name: str) -> ?str` | `/env:ro` (`KD4201`) | 256 B stack buffer + `getenv`, `0` malloc |
-| `fs::exists` | `(path: str) -> bool` | `/fs:stat` (`KD4201`) | 4,096 B stack buffer + `access(F_OK)` |
-| `fs::read_file` | `(a: arena, path: str) -> ![]u8` | `/fs:ro` (`KD4201`) | Propagates `ArenaDepth` (`KD3002` on escape); `open`/`fstat`/`kd_arena_alloc`/`read` |
-| `fs::write_file` | `(path: str, data: []u8) -> !usize` | `/fs:wo` (`KD4201`) | Rejected under `/fs:ro`; full write loop + `close` |
-| `io::read_stdin` | `(a: arena) -> []u8` | Pure | Reads fd 0 into remaining bump arena capacity (`KD3002` on escape) |
-| `clock::mono_ns` / `clock::wall_ns` | `() -> Duration`, `() -> i64` | `/clock:ro` (`KD4201`) | `CLOCK_MONOTONIC` / `CLOCK_REALTIME` |
-| `rand::u64` | `() -> u64` | `/rand:ro` (`KD4201`) | Linux x86-64 `SYS_getrandom` with `/dev/urandom` fallback |
-| `str::slice` / `str::split_line` | `(s, start, end) -> str`, `(s, off) -> str` | Pure | Clamped zero-copy views (`\r\n`/`\n`/EOF) |
-| `str::from_bytes` / `str::as_bytes` | `([]u8) -> str`, `(str) -> []u8` | Pure | Zero-copy conversion preserving `ArenaDepth` |
-| `println` / `print` / `eprintln` / `eprint` | `("{}:{}: {}", args...)` | Pure | Multi-arg compile-time `{}` formatting (`{{`/`}}` escapes, `0` malloc) |
+| `os.argc` / `os.argv` / `os.exit` | `() -> usize`, `(usize) -> str`, `(i32) -> void` | Pure | Bounds-safe `""` on OOB `argv` |
+| `os.env` | `(name: str) -> ?str` | `/env:ro` (`KD4201`) | 256 B stack buffer + `getenv`, `0` malloc |
+| `fs.exists` | `(path: str) -> bool` | `/fs:stat` (`KD4201`) | 4,096 B stack buffer + `access(F_OK)` |
+| `fs.read_file` | `(a: arena, path: str) -> ![]u8` | `/fs:ro` (`KD4201`) | Propagates `ArenaDepth` (`KD3002` on escape); `open`/`fstat`/`kd_arena_alloc`/`read` |
+| `fs.write_file` | `(path: str, data: []u8) -> !usize` | `/fs:wo` (`KD4201`) | Rejected under `/fs:ro`; full write loop + `close` |
+| `io.read_stdin` | `(a: arena) -> []u8` | Pure | Reads fd 0 into remaining bump arena capacity (`KD3002` on escape) |
+| `clock.mono_ns` / `clock.wall_ns` | `() -> Duration`, `() -> i64` | `/clock:ro` (`KD4201`) | `CLOCK_MONOTONIC` / `CLOCK_REALTIME` |
+| `rand.u64` | `() -> u64` | `/rand:ro` (`KD4201`) | Linux x86-64 `SYS_getrandom` with `/dev/urandom` fallback |
+| `str.slice` / `str.split_line` | `(s, start, end) -> str`, `(s, off) -> str` | Pure | Clamped zero-copy views (`\r\n`/`\n`/EOF) |
+| `str.from_bytes` / `s.bytes()` | `([]u8) -> str`, `() -> []u8` | Pure | Zero-copy conversion preserving `ArenaDepth` (`b.as_str()` alias on `[]u8`) |
+| `println` / `print` / `eprintln` / `eprint` | `("{path}: {lines}", ...)` or `("{}", args...)` | Pure | Zero-alloc compile-time `{expr}` interpolation & `{}` formatting (`{{`/`}}` escapes, `0` malloc) |
 
-Verified in `emit/c23/os_io_test.go` (`17/17` `-race` PASS): **`11,712 B` static ELF**, `allocates: null`, `-O0 == -O3` (`61 B` stdout). `frontend/sema.go` also allows direct `Result` forwarding (`return fs::write_file(p, data);` inside `!usize`).
+Verified in `emit/c23/os_io_test.go` (`17/17` `-race` PASS): **`11,712 B` static ELF**, `allocates: null`, `-O0 == -O3` (`61 B` stdout). `frontend/sema.go` also allows direct `Result` forwarding (`return fs.write_file(p, data)` inside `!usize`).
 
-For Phase 10–11 multi-platform builds (`ftlc`, `zig cc`, `clang`, `gcc`, plus 9-target zero-C `emit/portable/`), `par` data-race freedom (`KD3007`), `@budget` (`KD3006` + fail-closed `err=28` disk caps), lock-free `atomic::*`, `cancel::*`, `alt` `timeout(dur)`, zero-copy `fs::mmap_ro`, `os::cpu_count()`, `mem::rss_bytes()`, and deadlock/budget verification (`verify/concurrency.go`), see [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md) and `examples/concurrent_pipeline.kd`.
+For multi-platform builds (`ftlc`, `zig cc`, `clang`, `gcc`, plus 9-target zero-C `emit/portable/`), `par` data-race freedom (`KD3007`), `@budget` (`KD3006` + fail-closed `err=28` disk caps), lock-free `atomic.*`, `cancel.*`, `alt` `timeout(dur)`, zero-copy `fs.mmap_ro`, `os.cpu_count()`, `mem.rss_bytes()`, and deadlock/budget verification (`verify/concurrency.go`), see [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md) and `examples/concurrent_pipeline.kd`.
 
 ### 5.5 First-Class State Machine Primitives (`@fsm`, `@transition`, `verify/fsm.go`)
 
@@ -223,20 +242,20 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 - **`std/sci/` (Zero-GC Strided Tensors, BLAS/Quantized Kernels, `@grad` MIR Autodiff & `/gpu` ML)**:
   - `ViewND`: Unified N-dimensional strided views supporting both **Row-Major (C/ML, 0-based)** and **Column-Major (Fortran/LAPACK, 1-based)** layouts with `O(1)` zero-copy `Transpose`, `Slice`, and `Broadcast`.
   - Native `ftlc -O3` AVX2 FMA + `CGO_ENABLED=0` Plan 9 `.s` kernels: cache-blocked `SGEMM`/`DGEMM`, `Q8_0` block-32 quantized LLM matrix-vector multiply, iterative Radix-2 `FFT`, Cholesky `LL^T` positive-definite solver, and splittable deterministic `Philox4x32-10` / `PCG64` RNGs.
-  - **Dual-Mode Autodiff & `@grad` MIR Transform (`std/sci/grad_mir.go`, `frontend/grad_lower.go`)**: Library `Dual<f64>` + Arena Reverse `Tape`, plus built-in `@grad` synthesis emitting zero-alloc `<fn>_grad` `ir.Func`s out of the box (`allocates: null` in `ftlc --facts`, **`5,965 B`** freestanding `wasm32`, `0` imports, `12` exports, `max_fd_err = 7.754e-09`, `max_native_vs_wasm_err = 2.842e-14`).
+  - **Dual-Mode Autodiff & `@grad` MIR Transform (`std/sci/grad_mir.go`, `frontend/grad_lower.go`)**: Library `Dual<f64>` + Arena Reverse `Tape`, plus built-in `@grad` synthesis emitting zero-alloc `<name>_grad` `ir.Func`s out of the box (`allocates: null` in `ftlc --facts`, **`5,965 B`** freestanding `wasm32`, `0` imports, `12` exports, `max_fd_err = 7.754e-09`, `max_native_vs_wasm_err = 2.842e-14`).
   - **Unified `/gpu` ML Compute (`std/sci/gpu_ml.go`)**: `Q8_0` MatVec & tiled `SGEMM` over `std/gfx3d`'s `FrameGraph` + `MockGPU` (WGSL `naga`, SPIR-V `spirv-val`, MSL, and Elio WebGL2 Gather).
 - **`std/decimal/` & `legacy/` (`kuda port cobol` / `kuda port fortran`)**:
   - `Dec128`: Exact scaled 128-bit decimal arithmetic with `RoundTrunc`, `RoundHalfUp`, and `RoundHalfEven`, explicit `OnSizeError` overflow checks, and IBM BCD `COMP-3` packed-decimal & zoned `DISPLAY`/EBCDIC `@wire` codecs.
   - Enterprise COBOL (`EVALUATE`, `PERFORM THRU`/`VARYING`/`TIMES`, `OCCURS` 1-based bounds, `ROUNDED ON SIZE ERROR`) & Fortran 90/95 (`MODULE`/`CONTAINS`, assumed-shape `DIMENSION(:)`, 1-based slices, strided `DO`, `WHERE`/`ELSEWHERE`) via standalone `gotreesitter/grammars/{cobol,fortran}`, emitting `.port-receipt.json` with `gotreesitter/grammars/lean`-validated Lean 4 conservation/bounds theorems and `1,050–1,200/1,200` differential oracle PASS.
 - **`dsl/arbiter/`**: Real `.arb` governed-outcomes DSL lowering to pure Kuda `ir.Module` (`2,688 B` native `7.68 ns/eval`, `3.368 ns/op` GoPkg `.s`, `1,212–2,261 B` `wasm32`, TLA+ quiescence & Lean 4 contradiction-freedom; see [`ARBITER_DSL.md`](ARBITER_DSL.md)).
-- **`selfhost/`**: `3,640`-LOC Kuda compiler written in Kuda (`compiler.kd`) reaching Stage 2 == Stage 3 cryptographic fixed point (`stage2.c == stage3.c` `218,201 B`, `stage2 == stage3` `101,312 B`, `65/65` zero-alloc; see [`SELF_HOSTING.md`](SELF_HOSTING.md)).
+- **`selfhost/`**: `5,005`-LOC Kuda compiler written in Kuda (`compiler.kd`) reaching Stage 2 == Stage 3 cryptographic fixed point (see [`SELF_HOSTING.md`](SELF_HOSTING.md)).
 
 ---
 
 ## 7. Multi-Target Toolchain & CLI (`cmd/kuda`)
 
 ```text
-.kd Source ──► grammar/kuda.bin (21.1 KiB, GLR=0, taproot/walk + overlay)
+.kd Source ──► grammar/kuda.bin (24.5 KiB, GLR=0, taproot/walk + overlay)
                  │
                  ▼
             frontend/ (sema + uses + @wire layout + 2-tier Sig/Body Merkle)
@@ -254,8 +273,8 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 |---|---|
 | `kuda new <name> [--template=cli\|cell\|web\|sci\|scene3d]` / `kuda init` | Scaffolds `kuda.toml`, `src/main.kd`, and `.gitignore` (see [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md)) |
 | `kuda doctor [--json]` | Probes `go`, `ftlc`, `zig`, `clang`, `gcc`, `cells` (Landlock/Seccomp), Vulkan, `glslangValidator`, `spirv-val`, `naga`, `node`, `hypha`, embedded `stdlib`, and available native cross-targets |
-| `kuda doc <file-or-dir> [--format=md\|json]` | Emits structured API documentation (doc comments, `pub fn`, `uses`, `@wire`, `@derive`, `cap`, `verify`) |
-| `kuda build [--target=c23\|gopkg\|wasm32\|js] [--platform=os/arch\|all] [--cc=auto\|ftlc\|zig\|clang\|gcc\|portable] [--attest] [-o out] <path>` | Compiles a `.kd` file or `kuda.toml` package (6 C23 platforms or 9 zero-C portable targets, emitting `SHA256SUMS`), verifies `@assert_fact`, writes artifact + `.kdreceipt.json`; `--attest` adds deterministic SLSA v1.0 `.slsa.json` + CycloneDX 1.5 `.cdx.json` (see [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md), [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda doc <file-or-dir> [--format=md\|json]` | Emits structured API documentation (doc comments, `pub func`, `uses`, `@wire`, `@derive`, `cap`, `verify`) |
+| `kuda build [--target=c23\|gopkg\|wasm32\|js] [--platform=os/arch\|all] [--cc=auto\|ftlc\|zig\|clang\|gcc\|portable] [--runtime=fibers] [--attest] [-o out] <path>` | Compiles a `.kd` file or `kuda.toml` package (6 C23 platforms or 9 zero-C portable targets, emitting `SHA256SUMS`), verifies `@assert_fact`, writes artifact + `.kdreceipt.json`; `--runtime=fibers` links the cooperative 10k-fiber scheduler; `--attest` adds deterministic SLSA v1.0 `.slsa.json` + CycloneDX 1.5 `.cdx.json` (see [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md), [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda verify-receipt <artifact> <file.slsa.json> [--sbom <file.cdx.json>] [--json]` | Offline SHA-256 SLSA v1.0 provenance verification, optional CycloneDX 1.5 SBOM check, and auto-detected hardening audit (`AuditBinaryAuto`: `ELF64`, `Mach-O 64`, `PE32+`, `WASM32`, or `JS`) |
 | `kuda run <path>` | Compiles native static ELF via `ftlc -O3` and executes immediately |
 | `kuda cell-run <file.kd>` | Compiles static ELF and executes inside hardened Tier-1 `cells` namespace/Landlock/Seccomp sandbox |
@@ -269,9 +288,9 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 | `kuda bootstrap [--json] [--keep-dir <dir>]` | Runs Stage 0->1->2->3 self-hosting cryptographic fixed-point check + novel `.kd` compile (see [`SELF_HOSTING.md`](SELF_HOSTING.md)) |
 | `kuda port cobol\|fortran <src>` | Generates idiomatic `.kd`, `.port-receipt.json` hazard map + Lean 4 conservation proofs, and differential oracle |
 | `kuda fmt <file.kd\|file.kdm>` / `kuda explain <file.kd>` | Zero-knob canonical formatter; transparent `@derive`, `@wire` byte-offset, and sandbox-policy expansion |
-| `kuda explain-error <KDxxxx>` (`--all`, `--json`) | Prints machine-readable `KDxxxx` diagnostic docs, valid good/bad examples, and remediation (**`64/64`** emitted codes incl. `KD2701`–`KD2703`, `KD3006`–`KD3007`, `KD5010`–`KD5011`, `KD6000`–`KD6008`, `KD7001`–`KD7004`, and `KD7010`–`KD7014`; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda explain-error <KDxxxx>` (`--all`, `--json`) | Prints machine-readable `KDxxxx` diagnostic docs, valid good/bad examples, and remediation (**`100`** emitted codes incl. `KD2050` unused import, `KD2701`–`KD2703`, `KD3006`–`KD3007`, `KD4401`, `KD5010`–`KD5011`, `KD6000`–`KD6008`, `KD7001`–`KD7004`, and `KD7010`–`KD7014`; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda lsp` / `kuda acid <file.kd:line>` | Blob-driven LSP 3.17 server (`.kd` + `.kdm` live `KD6007`/`KD6008` proof squiggles & hover, `editors/{vscode,neovim,zed}`) + `< 50 µs` Plan 9 `/acid` structural & capability query |
-| `kuda mcp [--workspace <dir>]` | Zero-dep MCP `2025-03-26` JSON-RPC 2.0 stdio server (newline & `Content-Length`, **17 tools** incl. `kuda_lint`, `kuda_kdm_verify` & `kuda_eos_verify`, **10 resources**, **4 prompts**; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda mcp [--workspace <dir>]` | Zero-dep MCP `2025-03-26` JSON-RPC 2.0 stdio server (newline & `Content-Length`, **22 tools** incl. `kuda_audit`, `kuda_miri`, `kuda_abi`, `kuda_fix`, `kuda_lint`, `kuda_kdm_verify`, `kuda_k8s_emit`, and `kuda_eos_verify`, **16 resources** incl. `14` `kuda://stdlib/*`, **4 prompts**; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda emit-c23-parser [-o dir]` | Emits standalone zero-alloc C23 batch CST parser from `kuda.bin` tables + runs parity check |
 
 ---
@@ -279,65 +298,91 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 ## 8. Canonical Language Tour (`GLR=0` Verified)
 
 ```kuda
-pkg demo::tour;
+#!/usr/bin/env -S kuda run
+pkg demo.tour
 
-import sys::plan9::{open, write, clunk};
-import std::testing::{memfs, simclock};
+import sys.plan9.{open, write, clunk}
+import std.testing.{memfs, simclock}
+
+@soa
+pub struct ParticleBatch {
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+}
 
 @wire(size=13, align=1)
 @derive(Eq, Wire)
 pub struct P9Qid {
-    pub qtype:   u8,
-    pub version: u32le = 1,
-    pub path:    u64le,
+    pub qtype:   u8
+    pub version: u32le = 1
+    pub path:    u64le
 }
 
 pub enum Opcode : u8 {
-    Handshake(1),
-    Ping(2),
-    Patches(3),
+    Handshake(1)
+    Ping(2)
+    Patches(3)
 }
 
-pub fn opcode_is_mutation(op: Opcode) -> bool {
+pub func opcode_is_mutation(op: Opcode) -> bool {
     match op {
-        Opcode::Patches => true,
-        Opcode::Handshake | Opcode::Ping => false,
+        .Patches => true,
+        .Handshake | .Ping => false,
     }
 }
 
 @assert_fact(allocates == none)
-pub fn emit_heartbeat(seq: u64) -> !usize uses /fs/wal:rw, /clock:ro {
-    if @sizeof(P9Qid) != 13 {
-        fail 22;
+pub func emit_heartbeat(seq: u64) -> !usize uses /fs/wal:rw, /clock:ro {
+    guard @sizeof(P9Qid) == 13 else {
+        fail 22
     }
     arena scratch(16KiB) {
-        let qid = P9Qid.{ qtype: 0x00, version: 1, path: seq as u64le };
-        let mut fd = open("/fs/wal/beat.bin", 1)?;
-        defer clunk(fd);
-        return write(&mut fd, scratch.bytes_of(qid), 0);
+        let qid = P9Qid.{ qtype: 0x00, version: 1, path: seq as u64le }
+        var fd = open("/fs/wal/beat.bin", 1)?
+        defer clunk(fd)
+        return write(&mut fd, scratch.bytes_of(qid), 0)
     }
 }
 
-pub fn fanout_sum(ch_a: chan<u64>, ch_b: chan<u64>) -> u64 {
-    var total: u64 = 0;
+pub func fanout_sum(ch_a: chan<u64>, ch_b: chan<u64>) -> u64 {
+    var total: u64
     par {
-        ch_a <- 21;
-        ch_b <- 21;
+        ch_a <- 21
+        ch_b <- 21
     }
     alt {
         v := <-ch_a => { total += v; },
         v := <-ch_b => { total += v; },
         _ => {},
     }
-    return total;
+    return total
+}
+
+pub func count_newlines(s: str) -> u64 {
+    let raw = s.bytes()
+    var lines: u64
+    for i, b in raw {
+        if b == 10 && i < raw.len {
+            lines += 1
+        }
+    }
+    return lines
+}
+
+pub func main() ! uses /fs:ro, /io/stdout:wo {
+    let fallback: ?i64 = str.parse_i64("42")
+    let n = fallback ?? 0
+    println("heartbeat seq={n}")
 }
 
 verify "hermetic_wal_heartbeat" (seed: u64) {
     rfork(0) {
-        mount(memfs::faulty(seed), "/fs/wal", 0);
-        mount(simclock::virtual(10ms), "/clock", 0);
-        let n = emit_heartbeat(1)?;
-        assert(n == 13);
+        mount(memfs.faulty(seed), "/fs/wal", 0)
+        mount(simclock.virtual(10ms), "/clock", 0)
+        let n = emit_heartbeat(1)?
+        assert(n == 13)
     }
 }
 ```

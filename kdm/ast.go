@@ -19,15 +19,16 @@ type File struct {
 	Span       ir.Pos
 }
 
-// ActionDecl represents a progressive server action (`pub @action fn name(...) uses ... { ... }`).
+// ActionDecl represents a progressive server action (`pub @action func name(...) uses ... { ... }`).
 type ActionDecl struct {
-	Pub     bool
-	Name    string
-	Params  []Param
-	RetType string
-	Uses    []ir.UsesRow
-	Body    []Stmt
-	Span    ir.Pos
+	Pub      bool
+	Name     string
+	Params   []Param
+	RetType  string
+	Fallible bool
+	Uses     []ir.UsesRow
+	Body     []Stmt
+	Span     ir.Pos
 }
 
 // ImportDecl represents an import statement in a .kdm file.
@@ -59,13 +60,13 @@ type Param struct {
 	Span     ir.Pos
 }
 
-// IslandDecl is a declaration inside a component body (signal, derived, or fn).
+// IslandDecl is a declaration inside a component body (signal, derived, or func).
 type IslandDecl interface {
 	islandDeclNode()
 	DeclSpan() ir.Pos
 }
 
-// SignalDecl declares reactive island state: `signal count: i64 = initial;`
+// SignalDecl declares reactive island state: `signal count: i64 = initial`
 type SignalDecl struct {
 	Name     string
 	TypeName string
@@ -76,7 +77,7 @@ type SignalDecl struct {
 func (*SignalDecl) islandDeclNode()  {}
 func (d *SignalDecl) DeclSpan() ir.Pos { return d.Span }
 
-// DerivedDecl declares a reactive derived binding: `derived doubled: i64 = count * 2;`
+// DerivedDecl declares a reactive derived binding: `derived doubled: i64 = count * 2`
 type DerivedDecl struct {
 	Name     string
 	TypeName string
@@ -123,26 +124,27 @@ func (d *FairDecl) DeclSpan() ir.Pos { return d.Span }
 
 // FnDecl declares an inline Kuda event handler or helper function inside an @island.
 type FnDecl struct {
-	Pub     bool
-	Name    string
-	Params  []Param
-	RetType string
-	Uses    []ir.UsesRow
-	Specs   []ContractSpec
-	Body    []Stmt
-	Span    ir.Pos
+	Pub      bool
+	Name     string
+	Params   []Param
+	RetType  string
+	Fallible bool
+	Uses     []ir.UsesRow
+	Specs    []ContractSpec
+	Body     []Stmt
+	Span     ir.Pos
 }
 
 func (*FnDecl) islandDeclNode()  {}
 func (d *FnDecl) DeclSpan() ir.Pos { return d.Span }
 
-// Stmt is a statement inside an inline Kuda fn handler.
+// Stmt is a statement inside an inline Kuda func handler.
 type Stmt interface {
 	stmtNode()
 	StmtSpan() ir.Pos
 }
 
-// LetStmt represents `let x: i64 = expr;`
+// LetStmt represents `let x: i64 = expr` or `var x: i64 = expr` (Mutable=true for var).
 type LetStmt struct {
 	Mutable  bool
 	Name     string
@@ -154,7 +156,17 @@ type LetStmt struct {
 func (*LetStmt) stmtNode()        {}
 func (s *LetStmt) StmtSpan() ir.Pos { return s.Span }
 
-// AssignStmt represents `target = expr;`
+// GuardStmt represents `guard cond else { ... }`.
+type GuardStmt struct {
+	Cond Expr
+	Else []Stmt
+	Span ir.Pos
+}
+
+func (*GuardStmt) stmtNode()        {}
+func (s *GuardStmt) StmtSpan() ir.Pos { return s.Span }
+
+// AssignStmt represents `target = expr`
 type AssignStmt struct {
 	Target string
 	Op     string // "=", "+=", "-=", "*=", "/="
@@ -165,7 +177,7 @@ type AssignStmt struct {
 func (*AssignStmt) stmtNode()        {}
 func (s *AssignStmt) StmtSpan() ir.Pos { return s.Span }
 
-// IfStmt represents `if (cond) { ... } else { ... }` inside an inline fn.
+// IfStmt represents `if (cond) { ... } else { ... }` inside an inline func.
 type IfStmt struct {
 	Cond Expr
 	Then []Stmt
@@ -176,7 +188,7 @@ type IfStmt struct {
 func (*IfStmt) stmtNode()        {}
 func (s *IfStmt) StmtSpan() ir.Pos { return s.Span }
 
-// ReturnStmt represents `return [expr];`
+// ReturnStmt represents `return [expr]`
 type ReturnStmt struct {
 	Val  Expr
 	Span ir.Pos
@@ -185,7 +197,7 @@ type ReturnStmt struct {
 func (*ReturnStmt) stmtNode()        {}
 func (s *ReturnStmt) StmtSpan() ir.Pos { return s.Span }
 
-// ExprStmt represents a standalone expression statement inside an inline fn.
+// ExprStmt represents a standalone expression statement inside an inline func.
 type ExprStmt struct {
 	Expr Expr
 	Span ir.Pos
@@ -195,13 +207,13 @@ func (*ExprStmt) stmtNode()        {}
 func (s *ExprStmt) StmtSpan() ir.Pos { return s.Span }
 
 // Expr is a pure expression used in interpolations, attributes, conditions,
-// signals, derived bindings, and inline Kuda fn handlers.
+// signals, derived bindings, and inline Kuda func handlers.
 type Expr interface {
 	exprNode()
 	ExprSpan() ir.Pos
 }
 
-// IdentExpr represents an identifier or module-qualified symbol (e.g. `plan9::open`).
+// IdentExpr represents an identifier (dotted module symbols like `plan9.open` parse as MemberExpr).
 type IdentExpr struct {
 	Name string
 	Span ir.Pos

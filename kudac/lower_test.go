@@ -18,9 +18,10 @@ import (
 )
 
 const lowerDriverKD = `
-fn run_pipeline(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
+func run_pipeline(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     arena file_arena(262144) {
-        let src: []u8 = fs::read_file(file_arena, fpath)?;
+        let raw_src: []u8 = fs.read_file(file_arena, fpath)?
+        let src: []u8 = asi_normalize(raw_src)
         let pr: ParseResult = gtsv3_parse(blob_raw, src);
         let ar: AstSummary = ast_build(blob_raw, pr.root, src);
         let sr: SemaSummary = sema_check(blob_raw, src);
@@ -42,20 +43,20 @@ fn run_pipeline(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     return 0;
 }
 
-pub fn main() -> i32 uses /fs:ro {
-    if os::argc() < 3 {
+pub func main() -> i32 uses /fs:ro {
+    if os.argc() < 3 {
         eprintln("usage: lower_driver <blob> <file>");
         return 2;
     }
     arena blob_arena(524288) {
-        let blob_path: str = os::argv(1);
-        let blob_raw: []u8 = fs::read_file(blob_arena, blob_path)?;
+        let blob_path: str = os.argv(1);
+        let blob_raw: []u8 = fs.read_file(blob_arena, blob_path)?;
         let rc: i32 = gtsv3_load(blob_raw);
         if rc != 0 {
             eprintln("gtsv3_load failed: {}", rc);
             return 3;
         }
-        let _ok: i32 = run_pipeline(blob_raw, os::argv(2))?;
+        let _ok: i32 = run_pipeline(blob_raw, os.argv(2))?;
     }
     return 0;
 }
@@ -63,7 +64,7 @@ pub fn main() -> i32 uses /fs:ro {
 
 const lowerSampleProgram = `pkg lower_demo
 
-fn helper(x: i64, y: i64) -> i64 {
+func helper(x: i64, y: i64) -> i64 {
     let folded: i64 = (2 + 3) * 4;
     let ident: i64 = x * 1 + 0;
     if false {
@@ -72,9 +73,9 @@ fn helper(x: i64, y: i64) -> i64 {
     return ident + y + folded;
 }
 
-pub fn compute(n: i64) -> i64 {
-    let mut acc: i64 = 0;
-    let mut i: i64 = 0;
+pub func compute(n: i64) -> i64 {
+    var acc: i64 = 0;
+    var i: i64 = 0;
     while i < n {
         let term: i64 = helper(i, 2);
         acc += term;
@@ -87,7 +88,7 @@ pub fn compute(n: i64) -> i64 {
     }
 }
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let out: i64 = compute(5);
     return out as i32;
 }

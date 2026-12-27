@@ -14,7 +14,7 @@ func (s *Server) listResources() []ResourceDef {
 	mods := stdlib.Modules()
 	out := make([]ResourceDef, 0, len(mods)+2)
 	for _, m := range mods {
-		name := strings.TrimPrefix(m, "std::")
+		name := strings.TrimPrefix(m, "std.")
 		out = append(out, ResourceDef{
 			URI:         "kuda://stdlib/" + name,
 			Name:        m,
@@ -45,7 +45,7 @@ func (s *Server) readResource(uri string) (ResourceContent, error) {
 		name := strings.TrimPrefix(uri, "kuda://stdlib/")
 		src, ok := stdlib.Source(name)
 		if !ok {
-			src, ok = stdlib.Source("std::" + name)
+			src, ok = stdlib.Source("std." + name)
 		}
 		if !ok {
 			return ResourceContent{}, fmt.Errorf("unknown stdlib resource %q", uri)
@@ -95,7 +95,7 @@ func (s *Server) readResource(uri string) (ResourceContent, error) {
 				"- **Plan 9 Capability Core**: `uses /path:mode` (`none < stat < ro, wo < rw < ctl`), `rfork`/`bind`/`mount`, linear `Fid` handles.\n" +
 				"- **3-Rule Zero-GC Memory**: non-escaping borrows, lexical bump `arena`, linear single-use `Fid` + no `&mut` aliasing.\n" +
 				"- **Targets**: `c23` (`ftlc -O3 --facts`), `gopkg` (`CGO_ENABLED=0` Plan 9 `.s` AVX2 + `-race` twin), `wasm32` (`+ simd128`), `js` (Micro-ES2022 + `/nav`, `/dom`, `/gpu` bridge).\n" +
-				"- **Verification**: `verify` PBT + `memfs::faulty`/`simclock` + TLA+ BFS/Tarjan-SCC + Lean 4 theorem export.\n",
+				"- **Verification**: `verify` PBT + `memfs.faulty`/`simclock` + TLA+ BFS/Tarjan-SCC + Lean 4 theorem export.\n",
 		}, nil
 
 	default:

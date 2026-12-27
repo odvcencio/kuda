@@ -25,5 +25,5 @@
   callee: (identifier) @name) @reference.call
 
 (call_expr
-  callee: (scoped_identifier
-    name: (identifier) @name)) @reference.call
+  callee: (field_expr
+    field: (identifier) @name)) @reference.call

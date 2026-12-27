@@ -162,9 +162,9 @@ func formatUsesList(uses []frontend.UsesDecl) []string {
 func extractDocItem(file *frontend.File, d frontend.Decl) (docItem, bool) {
 	switch x := d.(type) {
 	case *frontend.FnDecl:
-		vis := "fn"
+		vis := "func"
 		if x.Pub {
-			vis = "pub fn"
+			vis = "pub func"
 		}
 		tp := ""
 		if len(x.TypeParams) > 0 {

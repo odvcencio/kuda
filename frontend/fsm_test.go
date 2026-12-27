@@ -33,47 +33,47 @@ pub enum ConnState : u8 {
     Closing = 3,
 }
 
-pub fn check_illegal_idle_to_committed() -> !TxState {
+pub func check_illegal_idle_to_committed() -> !TxState {
     let s0: TxState = TxState_initial();
-    return TxState_transition(s0, TxState::Committed);
+    return TxState_transition(s0, TxState.Committed);
 }
 
-pub fn run_fsm_checks() -> !i32 {
+pub func run_fsm_checks() -> !i32 {
     assert(TxState_state_count() == 4);
     assert(ConnState_state_count() == 4);
     let s0: TxState = TxState_initial();
     assert(!TxState_is_terminal(s0));
-    assert(TxState_is_terminal(TxState::Committed));
-    assert(TxState_is_terminal(TxState::Aborted));
-    assert(!TxState_is_terminal(TxState::Preparing));
+    assert(TxState_is_terminal(TxState.Committed));
+    assert(TxState_is_terminal(TxState.Aborted));
+    assert(!TxState_is_terminal(TxState.Preparing));
 
-    assert(TxState_can_transition(s0, TxState::Preparing));
-    assert(!TxState_can_transition(s0, TxState::Committed));
-    assert(TxState_can_transition(TxState::Preparing, TxState::Committed));
-    assert(TxState_can_transition(TxState::Preparing, TxState::Aborted));
-    assert(TxState_can_transition(TxState::Aborted, TxState::Idle));
+    assert(TxState_can_transition(s0, TxState.Preparing));
+    assert(!TxState_can_transition(s0, TxState.Committed));
+    assert(TxState_can_transition(TxState.Preparing, TxState.Committed));
+    assert(TxState_can_transition(TxState.Preparing, TxState.Aborted));
+    assert(TxState_can_transition(TxState.Aborted, TxState.Idle));
 
-    let s1: TxState = TxState_transition(s0, TxState::Preparing)?;
-    let s2: TxState = TxState_transition(s1, TxState::Aborted)?;
-    let s3: TxState = TxState_transition(s2, TxState::Idle)?;
-    let s4: TxState = TxState_transition(s3, TxState::Preparing)?;
-    let s5: TxState = TxState_transition(s4, TxState::Committed)?;
+    let s1: TxState = TxState_transition(s0, TxState.Preparing)?;
+    let s2: TxState = TxState_transition(s1, TxState.Aborted)?;
+    let s3: TxState = TxState_transition(s2, TxState.Idle)?;
+    let s4: TxState = TxState_transition(s3, TxState.Preparing)?;
+    let s5: TxState = TxState_transition(s4, TxState.Committed)?;
     assert(TxState_is_terminal(s5));
 
     // ConnState has allow_self = true.
     let c0: ConnState = ConnState_initial();
     assert(ConnState_can_transition(c0, c0));
-    assert(ConnState_can_transition(ConnState::Open, ConnState::Open));
-    let c1: ConnState = ConnState_transition(c0, ConnState::Connecting)?;
-    let c2: ConnState = ConnState_transition(c1, ConnState::Open)?;
-    let c3: ConnState = ConnState_transition(c2, ConnState::Closing)?;
-    let c4: ConnState = ConnState_transition(c3, ConnState::Closed)?;
+    assert(ConnState_can_transition(ConnState.Open, ConnState.Open));
+    let c1: ConnState = ConnState_transition(c0, ConnState.Connecting)?;
+    let c2: ConnState = ConnState_transition(c1, ConnState.Open)?;
+    let c3: ConnState = ConnState_transition(c2, ConnState.Closing)?;
+    let c4: ConnState = ConnState_transition(c3, ConnState.Closed)?;
     assert(ConnState_is_terminal(c4));
 
     return 0;
 }
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let rc = run_fsm_checks();
     let bad = check_illegal_idle_to_committed();
     if bad.err == 1 && rc.err == 0 {

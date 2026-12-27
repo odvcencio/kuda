@@ -116,7 +116,7 @@ type ComponentPlan struct {
 	EventBindings  []EventBinding
 }
 
-// EventBinding maps a DOM event inside an @island to its Kuda handler fn.
+// EventBinding maps a DOM event inside an @island to its Kuda handler func.
 type EventBinding struct {
 	Event     string
 	Modifiers []string

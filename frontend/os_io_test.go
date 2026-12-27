@@ -10,24 +10,24 @@ func TestPhase9AOSFSIOClockRandStrSliceAndPrintFmt(t *testing.T) {
 	src := `
 pkg cli_tool
 
-pub fn cli_main() -> !i32 uses /env:ro, /fs:rw, /clock:ro, /rand:ro {
-    let argc: usize = os::argc();
-    let prog: str = os::argv(0);
-    let home: ?str = os::env("HOME");
+pub func cli_main() -> !i32 uses /env:ro, /fs:rw, /clock:ro, /rand:ro {
+    let argc: usize = os.argc();
+    let prog: str = os.argv(0);
+    let home: ?str = os.env("HOME");
     let home_val: str = home.unwrap_or("/");
-    let t0: Duration = clock::mono_ns();
-    let wall: i64 = clock::wall_ns();
-    let nonce: u64 = rand::u64();
+    let t0: Duration = clock.mono_ns();
+    let wall: i64 = clock.wall_ns();
+    let nonce: u64 = rand.u64();
 
-    if fs::exists(prog) {
+    if fs.exists(prog) {
         arena scratch(64KiB) {
-            let raw: []u8 = fs::read_file(scratch, prog)?;
-            let text: str = str::from_bytes(raw);
-            let first_line: str = str::split_line(text, 0);
-            let head: str = str::slice(first_line, 0, 8);
-            let back: []u8 = str::as_bytes(head);
-            let stdin_buf: []u8 = io::read_stdin(scratch);
-            let wrote: usize = fs::write_file("/tmp/out.txt", back)?;
+            let raw: []u8 = fs.read_file(scratch, prog)?;
+            let text: str = str.from_bytes(raw);
+            let first_line: str = str.split_line(text, 0);
+            let head: str = str.slice(first_line, 0, 8);
+            let back: []u8 = str.as_bytes(head);
+            let stdin_buf: []u8 = io.read_stdin(scratch);
+            let wrote: usize = fs.write_file("/tmp/out.txt", back)?;
             println("{}:{}: {}", prog, argc, head);
             print("{} {} {} {}", home_val, t0, wall, nonce);
             eprintln("{}: {}", wrote, stdin_buf.len);
@@ -35,17 +35,17 @@ pub fn cli_main() -> !i32 uses /env:ro, /fs:rw, /clock:ro, /rand:ro {
         }
     }
     if argc == 99 {
-        os::exit(2);
+        os.exit(2);
     }
     return 0;
 }
 
-pub fn stat_only(path: str) -> bool uses /fs:stat {
-    return fs::exists(path);
+pub func stat_only(path: str) -> bool uses /fs:stat {
+    return fs.exists(path);
 }
 
-pub fn write_only(path: str, data: []u8) -> !usize uses /fs:wo {
-    return fs::write_file(path, data);
+pub func write_only(path: str, data: []u8) -> !usize uses /fs:wo {
+    return fs.write_file(path, data);
 }
 `
 	mod, diags, err := Compile("cli_tool.kd", []byte(src))
@@ -110,21 +110,21 @@ pub fn write_only(path: str, data: []u8) -> !usize uses /fs:wo {
 			name: "os_env_missing_cap",
 			code: "KD4201",
 			src: `pkg n1
-pub fn bad() -> ?str { return os::env("HOME"); }`,
+pub func bad() -> ?str { return os.env("HOME"); }`,
 		},
 		{
 			name: "fs_write_under_ro",
 			code: "KD4201",
 			src: `pkg n2
-pub fn bad(path: str, data: []u8) -> !usize uses /fs:ro { return fs::write_file(path, data); }`,
+pub func bad(path: str, data: []u8) -> !usize uses /fs:ro { return fs.write_file(path, data); }`,
 		},
 		{
 			name: "fs_read_under_stat",
 			code: "KD4201",
 			src: `pkg n3
-pub fn bad(path: str) -> !void uses /fs:stat {
+pub func bad(path: str) -> !void uses /fs:stat {
     arena a(4KiB) {
-        let _d: []u8 = fs::read_file(a, path)?;
+        let _d: []u8 = fs.read_file(a, path)?;
     }
 }`,
 		},
@@ -132,21 +132,21 @@ pub fn bad(path: str) -> !void uses /fs:stat {
 			name: "rand_missing_cap",
 			code: "KD4201",
 			src: `pkg n4
-pub fn bad() -> u64 { return rand::u64(); }`,
+pub func bad() -> u64 { return rand.u64(); }`,
 		},
 		{
 			name: "clock_wall_missing_cap",
 			code: "KD4201",
 			src: `pkg n5
-pub fn bad() -> i64 { return clock::wall_ns(); }`,
+pub func bad() -> i64 { return clock.wall_ns(); }`,
 		},
 		{
 			name: "fs_read_arena_escape",
 			code: "KD3002",
 			src: `pkg n6
-pub fn leak(path: str) -> ![]u8 uses /fs:ro {
+pub func leak(path: str) -> ![]u8 uses /fs:ro {
     arena a(4KiB) {
-        let data: []u8 = fs::read_file(a, path)?;
+        let data: []u8 = fs.read_file(a, path)?;
         return data;
     }
 }`,
@@ -155,9 +155,9 @@ pub fn leak(path: str) -> ![]u8 uses /fs:ro {
 			name: "io_stdin_arena_escape",
 			code: "KD3002",
 			src: `pkg n7
-pub fn leak() -> []u8 {
+pub func leak() -> []u8 {
     arena a(4KiB) {
-        let data: []u8 = io::read_stdin(a);
+        let data: []u8 = io.read_stdin(a);
         return data;
     }
 }`,
@@ -166,11 +166,11 @@ pub fn leak() -> []u8 {
 			name: "str_from_bytes_arena_escape",
 			code: "KD3002",
 			src: `pkg n8
-pub fn leak(path: str) -> !str uses /fs:ro {
+pub func leak(path: str) -> !str uses /fs:ro {
     arena a(4KiB) {
-        let data: []u8 = fs::read_file(a, path)?;
-        let text: str = str::from_bytes(data);
-        return str::split_line(text, 0);
+        let data: []u8 = fs.read_file(a, path)?;
+        let text: str = str.from_bytes(data);
+        return str.split_line(text, 0);
     }
 }`,
 		},
@@ -178,7 +178,7 @@ pub fn leak(path: str) -> !str uses /fs:ro {
 			name: "println_fmt_non_str_arg0",
 			code: "KD2015",
 			src: `pkg n9
-pub fn bad(n: i64) -> void { println(n, n); }`,
+pub func bad(n: i64) -> void { println(n, n); }`,
 		},
 	}
 

@@ -82,9 +82,9 @@ func TestAlefProducerConsumerChannelPipeline(t *testing.T) {
 	const src = `
 pkg alef_pipe
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let ch: chan<i64> = chan<i64>(4);
-    let mut sum: i64 = 0;
+    var sum: i64 = 0;
 
     par {
         {
@@ -134,15 +134,15 @@ func TestAlefFanOutFanInWorkersAndLargeCap(t *testing.T) {
 	const src = `
 pkg alef_fanin
 
-pub fn worker_send(ch: chan<i64>, base: i64, count: i64) -> void {
+pub func worker_send(ch: chan<i64>, base: i64, count: i64) -> void {
     for i in 0..count {
         ch <- (base + (i as i64));
     }
 }
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let ch: chan<i64> = chan<i64>(128);
-    let mut total: i64 = 0;
+    var total: i64 = 0;
 
     par {
         { worker_send(ch, 1, 100); }
@@ -187,10 +187,10 @@ func TestAlefAltSelectMultiChannelAndDefault(t *testing.T) {
 	const src = `
 pkg alef_alt
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let ch1: chan<i64> = chan<i64>(8);
     let ch2: chan<i64> = chan<i64>(8);
-    let mut def_hits: i64 = 0;
+    var def_hits: i64 = 0;
 
     // 1. Default arm fires immediately when both channels are empty.
     alt {
@@ -200,7 +200,7 @@ pub fn main() -> i32 {
     }
 
     // 2. Blocking multi-channel alt receives all 60 values from 2 concurrent producers.
-    let mut total: i64 = 0;
+    var total: i64 = 0;
     par {
         {
             for i in 1..=30 {
@@ -213,7 +213,7 @@ pub fn main() -> i32 {
             }
         }
         {
-            let mut got: i64 = 0;
+            var got: i64 = 0;
             while got < 60 {
                 alt {
                     a := <-ch1 => {
@@ -261,10 +261,10 @@ func TestAlefAltSendArmAndNestedPar(t *testing.T) {
 	const src = `
 pkg alef_nested
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let ch: chan<i64> = chan<i64>(2);
-    let mut nested_val: i64 = 0;
-    let mut sent_ok: i64 = 0;
+    var nested_val: i64 = 0;
+    var sent_ok: i64 = 0;
 
     // Nested par writing to a local captured through two levels of par.
     par {

@@ -22,22 +22,22 @@ func TestErrorUnionWideningAndExhaustiveMatch(t *testing.T) {
 enum ErrA { Fail }
 enum ErrB { Bad }
 
-pub fn step_a() -> i64 ! ErrA {
+pub func step_a() -> i64 ! ErrA {
     return 42;
 }
 
-pub fn widen_ab() -> i64 ! (ErrB | ErrA | ErrA) {
+pub func widen_ab() -> i64 ! (ErrB | ErrA | ErrA) {
     let v = step_a()?;
     return v;
 }
 
-pub fn handle_all() -> i64 {
+pub func handle_all() -> i64 {
     let _ignored = step_a();
     let r = widen_ab();
     return match r {
-        Result::Ok(v) => v,
-        ErrA::Fail => -1,
-        ErrB::Bad => -2,
+        Result.Ok(v) => v,
+        ErrA.Fail => -1,
+        ErrB.Bad => -2,
     };
 }
 `
@@ -72,12 +72,12 @@ pub fn handle_all() -> i64 {
 			src: `pkg errs
 enum ErrA { Fail }
 enum ErrB { Bad }
-pub fn f() -> i64 ! (ErrA | ErrB) { return 0; }
-pub fn g() -> i64 {
+pub func f() -> i64 ! (ErrA | ErrB) { return 0; }
+pub func g() -> i64 {
     let r = f();
     return match r {
-        Result::Ok(v) => v,
-        ErrA::Fail => -1,
+        Result.Ok(v) => v,
+        ErrA.Fail => -1,
     };
 }
 `,
@@ -89,8 +89,8 @@ pub fn g() -> i64 {
 enum ErrA { Fail }
 enum ErrB { Bad }
 enum ErrC { Timeout }
-pub fn leaf() -> i64 ! ErrC { return 0; }
-pub fn caller() -> i64 ! (ErrA | ErrB) {
+pub func leaf() -> i64 ! ErrC { return 0; }
+pub func caller() -> i64 ! (ErrA | ErrB) {
     let x = leaf()?;
     return x;
 }
@@ -101,8 +101,8 @@ pub fn caller() -> i64 ! (ErrA | ErrB) {
 			code: "KD3203",
 			src: `pkg errs
 enum ErrA { Fail }
-pub fn leaf() -> i64 ! ErrA { return 0; }
-pub fn caller() -> i64 {
+pub func leaf() -> i64 ! ErrA { return 0; }
+pub func caller() -> i64 {
     leaf();
     return 1;
 }
@@ -129,38 +129,38 @@ func TestUnsafeLatticeAndTransitivePropagation(t *testing.T) {
 	// and @audited_unsafe safe wrapper allowing pure caller.
 	goodSrc := `pkg uok
 
-extern "C" fn c_ext_ping(x: i32) -> i32;
+extern "C" func c_ext_ping(x: i32) -> i32;
 
-pub fn read_ptr(p: *i64) -> i64 uses /unsafe/raw:ro {
+pub func read_ptr(p: *i64) -> i64 uses /unsafe/raw:ro {
     return *p;
 }
 
-pub fn call_ffi() -> i32 uses /unsafe/ffi:ctl {
+pub func call_ffi() -> i32 uses /unsafe/ffi:ctl {
     return c_ext_ping(7);
 }
 
-pub fn mmio_rw(addr: u64, val: u32) -> u32 uses /unsafe/mmio:rw {
+pub func mmio_rw(addr: u64, val: u32) -> u32 uses /unsafe/mmio:rw {
     volatile_store(addr, val);
     return volatile_load(addr);
 }
 
-pub fn barrier() uses /unsafe/asm:ctl {
-    asm::barrier();
+pub func barrier() uses /unsafe/asm:ctl {
+    asm.barrier();
 }
 
-pub fn god_mode(p: *i64, addr: u64) -> i64 uses /unsafe:ctl {
+pub func god_mode(p: *i64, addr: u64) -> i64 uses /unsafe:ctl {
     let _x = c_ext_ping(1);
     volatile_store(addr, 2);
-    asm::barrier();
+    asm.barrier();
     return *p;
 }
 
 @audited_unsafe
-pub fn safe_peek(p: *i64) -> i64 uses /unsafe/raw:ro {
+pub func safe_peek(p: *i64) -> i64 uses /unsafe/raw:ro {
     return *p;
 }
 
-pub fn pure_caller(p: *i64) -> i64 {
+pub func pure_caller(p: *i64) -> i64 {
     return safe_peek(p);
 }
 `
@@ -182,7 +182,7 @@ pub fn pure_caller(p: *i64) -> i64 {
 			name: "KD4301_raw_deref",
 			code: "KD4301",
 			src: `pkg u
-pub fn load(p: *i64) -> i64 {
+pub func load(p: *i64) -> i64 {
     return *p;
 }
 `,
@@ -191,7 +191,7 @@ pub fn load(p: *i64) -> i64 {
 			name: "KD4301_raw_ro_write_denied",
 			code: "KD4301",
 			src: `pkg u
-pub fn store(p: *mut i64, v: i64) uses /unsafe/raw:ro {
+pub func store(p: *mut i64, v: i64) uses /unsafe/raw:ro {
     *p = v;
 }
 `,
@@ -200,10 +200,10 @@ pub fn store(p: *mut i64, v: i64) uses /unsafe/raw:ro {
 			name: "KD4301_transitive_pure_caller",
 			code: "KD4301",
 			src: `pkg u
-pub fn inner(p: *i64) -> i64 uses /unsafe/raw:ro {
+pub func inner(p: *i64) -> i64 uses /unsafe/raw:ro {
     return *p;
 }
-pub fn outer(p: *i64) -> i64 {
+pub func outer(p: *i64) -> i64 {
     return inner(p);
 }
 `,
@@ -212,8 +212,8 @@ pub fn outer(p: *i64) -> i64 {
 			name: "KD4302_extern_c_without_ffi",
 			code: "KD4302",
 			src: `pkg u
-extern "C" fn puts(s: str) -> i32;
-pub fn hi() {
+extern "C" func puts(s: str) -> i32;
+pub func hi() {
     puts("hi");
 }
 `,
@@ -222,8 +222,8 @@ pub fn hi() {
 			name: "KD4302_unsafe_ro_cannot_call_ffi",
 			code: "KD4302",
 			src: `pkg u
-extern "C" fn puts(s: str) -> i32;
-pub fn hi() uses /unsafe:ro {
+extern "C" func puts(s: str) -> i32;
+pub func hi() uses /unsafe:ro {
     puts("hi");
 }
 `,
@@ -232,7 +232,7 @@ pub fn hi() uses /unsafe:ro {
 			name: "KD4303_volatile_without_mmio",
 			code: "KD4303",
 			src: `pkg u
-pub fn peek(addr: u64) -> u32 {
+pub func peek(addr: u64) -> u32 {
     return volatile_load(addr);
 }
 `,
@@ -241,8 +241,8 @@ pub fn peek(addr: u64) -> u32 {
 			name: "KD4304_asm_without_asm_cap",
 			code: "KD4304",
 			src: `pkg u
-pub fn fence() {
-    asm::barrier();
+pub func fence() {
+    asm.barrier();
 }
 `,
 		},

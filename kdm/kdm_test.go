@@ -69,9 +69,9 @@ func compareNodeSemver(a, b string) int {
 	return strings.Compare(a, b)
 }
 
-const fullAppKDM = `package demo;
+const fullAppKDM = `package demo
 
-import "ui/tokens.kdm";
+import "ui/tokens.kdm"
 
 pub component Layout(title: str) {
   <style>
@@ -129,19 +129,19 @@ pub component HomePage(title: str, user: str, admin: bool, items: any, status: a
 }
 
 @island pub component Counter(initial: i64) uses /dom/counter:rw {
-  signal count: i64 = initial;
-  derived doubled: i64 = count * 2;
+  signal count: i64 = initial
+  derived doubled: i64 = count * 2
 
-  fn increment() {
-    count = count + 1;
+  func increment() {
+    count = count + 1
   }
 
-  fn decrement() {
-    count = count - 1;
+  func decrement() {
+    count = count - 1
   }
 
-  fn reset() {
-    count = 0;
+  func reset() {
+    count = 0
   }
 
   <style>
@@ -158,7 +158,7 @@ pub component HomePage(title: str, user: str, admin: bool, items: any, status: a
 }
 `
 
-const pureStaticKDM = `package marketing;
+const pureStaticKDM = `package marketing
 
 pub component StaticLanding(heading: str) {
   <style>
@@ -334,7 +334,7 @@ func TestStaticPageEmitsZeroClientJSAndWasmBytes(t *testing.T) {
 }
 
 func TestDynamicURLFailsClosedAtSSR(t *testing.T) {
-	src := `package u;
+	src := `package u
 pub component LinkCard(url: str) {
   <a href={url}>Go</a>
 }
@@ -539,7 +539,7 @@ func TestSecurityAndA11yDiagnostics(t *testing.T) {
 		{
 			name:     "KD6001_onclick",
 			wantCode: "KD6001",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <button onclick="alert(1)">Boom</button>
 }`,
@@ -547,7 +547,7 @@ pub component Bad() {
 		{
 			name:     "KD6001_onerror",
 			wantCode: "KD6001",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <img src="/x.png" alt="x" onerror="alert(1)" />
 }`,
@@ -555,7 +555,7 @@ pub component Bad() {
 		{
 			name:     "KD6002_script",
 			wantCode: "KD6002",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <div><script>alert(1)</script></div>
 }`,
@@ -563,7 +563,7 @@ pub component Bad() {
 		{
 			name:     "KD6002_object",
 			wantCode: "KD6002",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <object data="/x.swf"></object>
 }`,
@@ -571,7 +571,7 @@ pub component Bad() {
 		{
 			name:     "KD6002_iframe_srcdoc",
 			wantCode: "KD6002",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <iframe srcdoc="<script>alert(1)</script>"></iframe>
 }`,
@@ -579,7 +579,7 @@ pub component Bad() {
 		{
 			name:     "KD6003_javascript_href",
 			wantCode: "KD6003",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <a href="javascript:alert(1)">Click</a>
 }`,
@@ -587,7 +587,7 @@ pub component Bad() {
 		{
 			name:     "KD6003_obfuscated_tab_scheme",
 			wantCode: "KD6003",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <a href="java	script:alert(1)">Click</a>
 }`,
@@ -595,7 +595,7 @@ pub component Bad() {
 		{
 			name:     "KD6003_html_entity_scheme",
 			wantCode: "KD6003",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <a href="&#x6a;avascript:alert(1)">Click</a>
 }`,
@@ -603,7 +603,7 @@ pub component Bad() {
 		{
 			name:     "KD6003_data_html",
 			wantCode: "KD6003",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <a href="data:text/html,<script>alert(1)</script>">Click</a>
 }`,
@@ -611,7 +611,7 @@ pub component Bad() {
 		{
 			name:     "KD6004_img_missing_alt",
 			wantCode: "KD6004",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <img src="/logo.png" />
 }`,
@@ -619,7 +619,7 @@ pub component Bad() {
 		{
 			name:     "KD6004_button_missing_label",
 			wantCode: "KD6004",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <button type="button"></button>
 }`,
@@ -627,7 +627,7 @@ pub component Bad() {
 		{
 			name:     "KD6004_island_for_missing_key",
 			wantCode: "KD6004",
-			src: `package s;
+			src: `package s
 @island component Bad(items: any) uses /dom/bad:rw {
   <ul>
     @for (item in items) {
@@ -639,7 +639,7 @@ pub component Bad() {
 		{
 			name:     "KD6005_css_js_url",
 			wantCode: "KD6005",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <style>
     .x { background: url(javascript:alert(1)); }
@@ -650,7 +650,7 @@ pub component Bad() {
 		{
 			name:     "KD6005_css_hex_escape_js",
 			wantCode: "KD6005",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <style>
     .x { background: url(\6a avascript:alert(1)); }
@@ -661,7 +661,7 @@ pub component Bad() {
 		{
 			name:     "KD6005_css_import",
 			wantCode: "KD6005",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <style>
     @import "https://evil.example/a.css";
@@ -672,7 +672,7 @@ pub component Bad() {
 		{
 			name:     "KD6005_css_expression",
 			wantCode: "KD6005",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <style>
     .x { width: expression(alert(1)); }
@@ -683,7 +683,7 @@ pub component Bad() {
 		{
 			name:     "KD6005_css_unbalanced_brace",
 			wantCode: "KD6005",
-			src: `package s;
+			src: `package s
 pub component Bad() {
   <style>
     .x { color: red;
@@ -694,29 +694,68 @@ pub component Bad() {
 		{
 			name:     "KD6006_island_missing_dom_uses",
 			wantCode: "KD6006",
-			src: `package s;
+			src: `package s
 @island component Bad() {
-  signal count: i64 = 0;
-  fn inc() { count = count + 1; }
+  signal count: i64 = 0
+  func inc() { count = count + 1 }
   <button @click={inc}>{count}</button>
 }`,
 		},
 		{
 			name:     "KD6006_handler_missing_nav_uses",
 			wantCode: "KD6006",
-			src: `package s;
+			src: `package s
 @island component Bad() uses /dom/bad:rw {
-  fn go() { nav::go("/next"); }
+  func go() { nav.go("/next") }
   <button @click={go}>Next</button>
 }`,
 		},
 		{
 			name:     "KD6006_handler_undeclared_plan9_open",
 			wantCode: "KD6006",
-			src: `package s;
+			src: `package s
 @island component Bad() uses /dom/bad:rw {
-  fn peek() { plan9::open("/net/tcp", 1); }
+  func peek() { plan9.open("/net/tcp", 1) }
   <button @click={peek}>Peek</button>
+}`,
+		},
+		{
+			name:     "KD6006_handler_missing_dom_uses",
+			wantCode: "KD6006",
+			src: `package s
+@island component Bad() {
+  func update() { dom.set_text("x", "y") }
+  <button @click={update}>Update</button>
+}`,
+		},
+		{
+			name:     "KD6000_reject_legacy_fn",
+			wantCode: "KD6000",
+			src: `package s
+@island component Bad() uses /dom/bad:rw {
+  fn inc() { return }
+  <button @click={inc}>Inc</button>
+}`,
+		},
+		{
+			name:     "KD6000_reject_legacy_let_mut",
+			wantCode: "KD6000",
+			src: `package s
+@island component Bad() uses /dom/bad:rw {
+  func inc() {
+    let mut x: i64 = 1
+    x = x + 1
+  }
+  <button @click={inc}>Inc</button>
+}`,
+		},
+		{
+			name:     "KD6000_reject_legacy_double_colon",
+			wantCode: "KD6000",
+			src: `package s
+@island component Bad() uses /dom/bad:rw {
+  func go() { nav::go("/next") }
+  <button @click={go}>Next</button>
 }`,
 		},
 	}

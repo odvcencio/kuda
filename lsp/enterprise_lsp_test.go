@@ -100,7 +100,7 @@ func TestEnterpriseLSP317AllCapabilitiesEndToEnd(t *testing.T) {
 
 	typesSrc := `pkg demo
 
-import std::core
+import std.core
 
 /// Wire-exact packet header for telemetry frames.
 @wire(size = 8, align = 4)
@@ -116,30 +116,30 @@ pub enum FrameKind : u8 {
 }
 
 /// Computes checksum with bounded clamping.
-pub fn compute_sum(hdr: PacketHdr, bias: i64) -> i64 uses /clock:ro {
-    let clamped = core::clamp_i64(bias, 0, 100);
-    return (hdr.length as i64) + clamped;
+pub func compute_sum(hdr: PacketHdr, bias: i64) -> i64 uses /clock:ro {
+    let clamped = core.clamp_i64(bias, 0, 100)
+    return (hdr.length as i64) + clamped
 }
 
-fn priv_helper(h: PacketHdr) -> i64 {
-    return compute_sum(h, 5i64);
+func priv_helper(h: PacketHdr) -> i64 {
+    return compute_sum(h, 5i64)
 }
 `
 	mainSrc := `pkg demo
 
-import std::core
+import std.core
 
-pub fn entry(h: PacketHdr) -> i32 uses /clock:ro {
-    let tag: str = "😀";
-    let res = compute_sum(h, 42i64);
-    let _k = FrameKind::Ping;
-    let _c = core::clamp_i64(res, 0, 999);
-    let _x = h.magic;
-    let _l = tag.len;
+pub func entry(h: PacketHdr) -> i32 uses /clock:ro {
+    let tag: str = "😀"
+    let res = compute_sum(h, 42i64)
+    let _k = FrameKind.Ping
+    let _c = core.clamp_i64(res, 0, 999)
+    let _x = h.magic
+    let _l = tag.len
     if res > 0 && _x == 1 && _l > 0 {
-        return 0;
+        return 0
     }
-    return 1;
+    return 1
 }
 `
 	root := overlay.New()
@@ -187,7 +187,7 @@ pub fn entry(h: PacketHdr) -> i32 uses /clock:ro {
 
 	// Open both files and exercise EVERY LSP 3.17 capability over Content-Length stdio framing.
 	badCapSrc := strings.Replace(mainSrc, "uses /clock:ro ", "", 1)
-	unfmtSrc := "pkg   fmt_demo\npub fn  f( x:i32 )->i32{return x;}\n"
+	unfmtSrc := "pkg   fmt_demo\npub func  f( x:i32 )->i32{return x;}\n"
 	unfmtURI := "file:///workspace/unfmt.kd"
 
 	client := newFramedClient(t, srv)
@@ -195,16 +195,16 @@ pub fn entry(h: PacketHdr) -> i32 uses /clock:ro {
 		{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}},
 		{"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": map[string]any{"textDocument": map[string]any{"uri": typesURI, "version": 1, "text": typesSrc}}},
 		{"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": map[string]any{"textDocument": map[string]any{"uri": mainURI, "version": 1, "text": mainSrc}}},
-		// Hover on PacketHdr (@wire + @derive + doc comment), compute_sum (uses + doc), core::clamp_i64 (stdlib).
+		// Hover on PacketHdr (@wire + @derive + doc comment), compute_sum (uses + doc), core.clamp_i64 (stdlib).
 		{"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": map[string]any{"textDocument": map[string]any{"uri": typesURI}, "position": findPos(typesSrc, "pub struct PacketHdr", len("pub struct ")+2)}},
 		{"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": map[string]any{"textDocument": map[string]any{"uri": mainURI}, "position": findPos(mainSrc, "compute_sum(h, 42i64)", 3)}},
-		{"jsonrpc": "2.0", "id": 4, "method": "textDocument/hover", "params": map[string]any{"textDocument": map[string]any{"uri": mainURI}, "position": findPos(mainSrc, "core::clamp_i64", len("core::")+2)}},
-		// Completions: `@`, `/`, `std::`, `core::`, `FrameKind::`, `h.`.
+		{"jsonrpc": "2.0", "id": 4, "method": "textDocument/hover", "params": map[string]any{"textDocument": map[string]any{"uri": mainURI}, "position": findPos(mainSrc, "core.clamp_i64", len("core.")+2)}},
+		// Completions: `@`, `/`, `std.`, `core.`, `FrameKind.`, `h.`.
 		{"jsonrpc": "2.0", "id": 5, "method": "textDocument/completion", "params": map[string]any{"textDocument": map[string]any{"uri": mainURI}, "position": lsp.Position{Line: 4, Character: 0}}},
 		// Cross-file references & prepareRename & rename on `compute_sum`.
-		{"jsonrpc": "2.0", "id": 6, "method": "textDocument/references", "params": map[string]any{"textDocument": map[string]any{"uri": typesURI}, "position": findPos(typesSrc, "pub fn compute_sum", len("pub fn ")+2), "context": map[string]any{"includeDeclaration": true}}},
-		{"jsonrpc": "2.0", "id": 7, "method": "textDocument/prepareRename", "params": map[string]any{"textDocument": map[string]any{"uri": typesURI}, "position": findPos(typesSrc, "pub fn compute_sum", len("pub fn ")+2)}},
-		{"jsonrpc": "2.0", "id": 8, "method": "textDocument/rename", "params": map[string]any{"textDocument": map[string]any{"uri": typesURI}, "position": findPos(typesSrc, "pub fn compute_sum", len("pub fn ")+2), "newName": "sum_packet"}},
+		{"jsonrpc": "2.0", "id": 6, "method": "textDocument/references", "params": map[string]any{"textDocument": map[string]any{"uri": typesURI}, "position": findPos(typesSrc, "pub func compute_sum", len("pub func ")+2), "context": map[string]any{"includeDeclaration": true}}},
+		{"jsonrpc": "2.0", "id": 7, "method": "textDocument/prepareRename", "params": map[string]any{"textDocument": map[string]any{"uri": typesURI}, "position": findPos(typesSrc, "pub func compute_sum", len("pub func ")+2)}},
+		{"jsonrpc": "2.0", "id": 8, "method": "textDocument/rename", "params": map[string]any{"textDocument": map[string]any{"uri": typesURI}, "position": findPos(typesSrc, "pub func compute_sum", len("pub func ")+2), "newName": "sum_packet"}},
 		// Semantic tokens, inlay hints, signature help, workspace/symbol.
 		{"jsonrpc": "2.0", "id": 9, "method": "textDocument/semanticTokens/full", "params": map[string]any{"textDocument": map[string]any{"uri": typesURI}}},
 		{"jsonrpc": "2.0", "id": 10, "method": "textDocument/inlayHint", "params": map[string]any{"textDocument": map[string]any{"uri": typesURI}}},
@@ -246,7 +246,7 @@ pub fn entry(h: PacketHdr) -> i32 uses /clock:ro {
 		}
 	}
 	if !strings.Contains(hFn.Contents.Value, "uses /clock:ro") || !strings.Contains(hFn.Contents.Value, "Computes checksum") {
-		t.Fatalf("fn hover missing uses/doc:\n%s", hFn.Contents.Value)
+		t.Fatalf("func hover missing uses/doc:\n%s", hFn.Contents.Value)
 	}
 	if !strings.Contains(hStd.Contents.Value, "clamp_i64") || !strings.Contains(hStd.Contents.Value, "stdlib/core.kd") {
 		t.Fatalf("stdlib hover missing clamp_i64:\n%s", hStd.Contents.Value)
@@ -302,13 +302,13 @@ pub fn entry(h: PacketHdr) -> i32 uses /clock:ro {
 	_ = json.Unmarshal(resps[12], &syms)
 	foundClamp := false
 	for _, s := range syms {
-		if s.Name == "clamp_i64" && s.ContainerName == "std::core" {
+		if s.Name == "clamp_i64" && s.ContainerName == "std.core" {
 			foundClamp = true
 			break
 		}
 	}
 	if !foundClamp {
-		t.Fatalf("workspace/symbol fuzzy query 'clmp' did not return std::core::clamp_i64: %+v", syms)
+		t.Fatalf("workspace/symbol fuzzy query 'clmp' did not return std.core.clamp_i64: %+v", syms)
 	}
 
 	// 8. Formatting check matches frontend.Format byte-for-byte.
@@ -360,10 +360,10 @@ pub fn entry(h: PacketHdr) -> i32 uses /clock:ro {
 	// Check local variable rename stays scoped, prepareRename rejects stdlib, rename rejects keywords.
 	badResps, _ := client.sendAll([]map[string]any{
 		{"jsonrpc": "2.0", "id": 1, "method": "textDocument/hover", "params": map[string]any{"textDocument": map[string]any{"uri": typesURI}, "position": findPos(typesSrc, "@wire(", 2)}},
-		{"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": map[string]any{"textDocument": map[string]any{"uri": mainURI}, "position": findPos(mainSrc, "FrameKind::Ping", len("FrameKind::")+1)}},
+		{"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": map[string]any{"textDocument": map[string]any{"uri": mainURI}, "position": findPos(mainSrc, "FrameKind.Ping", len("FrameKind.")+1)}},
 		{"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": map[string]any{"textDocument": map[string]any{"uri": mainURI}, "position": findPos(mainSrc, "h.magic", 3)}},
 		{"jsonrpc": "2.0", "id": 4, "method": "textDocument/hover", "params": map[string]any{"textDocument": map[string]any{"uri": typesURI}, "position": findPos(typesSrc, "let clamped =", 5)}},
-		{"jsonrpc": "2.0", "id": 5, "method": "textDocument/references", "params": map[string]any{"textDocument": map[string]any{"uri": typesURI}, "position": findPos(typesSrc, "pub fn compute_sum", len("pub fn ")+2), "context": map[string]any{"includeDeclaration": false}}},
+		{"jsonrpc": "2.0", "id": 5, "method": "textDocument/references", "params": map[string]any{"textDocument": map[string]any{"uri": typesURI}, "position": findPos(typesSrc, "pub func compute_sum", len("pub func ")+2), "context": map[string]any{"includeDeclaration": false}}},
 		// Local rename of `res` in main.kd must only touch main.kd.
 		{"jsonrpc": "2.0", "id": 6, "method": "textDocument/rename", "params": map[string]any{"textDocument": map[string]any{"uri": mainURI}, "position": findPos(mainSrc, "let res =", 5), "newName": "sum_val"}},
 	})
@@ -375,8 +375,8 @@ pub fn entry(h: PacketHdr) -> i32 uses /clock:ro {
 	if !strings.Contains(hAttr.Contents.Value, "@wire") {
 		t.Fatalf("attribute hover missing @wire: %+v", hAttr)
 	}
-	if !strings.Contains(hEnumV.Contents.Value, "FrameKind::Ping") {
-		t.Fatalf("enum variant hover missing FrameKind::Ping: %+v", hEnumV)
+	if !strings.Contains(hEnumV.Contents.Value, "FrameKind.Ping") {
+		t.Fatalf("enum variant hover missing FrameKind.Ping: %+v", hEnumV)
 	}
 	if !strings.Contains(hField.Contents.Value, "PacketHdr.magic: u32le") {
 		t.Fatalf("field hover missing PacketHdr.magic: %+v", hField)
@@ -399,7 +399,7 @@ pub fn entry(h: PacketHdr) -> i32 uses /clock:ro {
 	if resp, ok := srv.HandleJSONRPC([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":99,"method":"textDocument/rename","params":{"textDocument":{"uri":%q},"position":{"line":4,"character":7},"newName":"return"}}`, mainURI))); !ok || !strings.Contains(string(resp), `"error"`) {
 		t.Fatalf("expected error renaming to keyword, got %s", string(resp))
 	}
-	stdPos := findPos(mainSrc, "core::clamp_i64", len("core::")+2)
+	stdPos := findPos(mainSrc, "core.clamp_i64", len("core.")+2)
 	if resp, ok := srv.HandleJSONRPC([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":100,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":%q},"position":{"line":%d,"character":%d}}}`, mainURI, stdPos.Line, stdPos.Character))); !ok || !strings.Contains(string(resp), `"error"`) {
 		t.Fatalf("expected error prepareRenaming stdlib symbol, got %s", string(resp))
 	}
@@ -424,7 +424,7 @@ func TestEnterpriseLSPTriggerCompletionsAndUTF16(t *testing.T) {
 	lang, _ := grammar.Language()
 	validSrc := `pkg comp
 
-import std::core
+import std.core
 
 pub struct Item {
     pub value: i64,
@@ -435,9 +435,9 @@ pub enum State : u8 {
     Busy(1),
 }
 
-pub fn f(it: Item) -> i64 uses /clock:ro {
-    let e: str = "😀";
-    return it.value;
+pub func f(it: Item) -> i64 uses /clock:ro {
+    let e: str = "😀"
+    return it.value
 }
 `
 	uri := "file:///workspace/comp.kd"
@@ -496,9 +496,9 @@ pub fn f(it: Item) -> i64 uses /clock:ro {
 		want string
 	}{
 		{14, "    @", "wire"},
-		{14, "    let _p = std::", "core"},
-		{14, "    let _f = core::", "clamp_i64"},
-		{14, "    let _s = State::", "Idle"},
+		{14, "    let _p = std.", "core"},
+		{14, "    let _f = core.", "clamp_i64"},
+		{14, "    let _s = State.", "Idle"},
 		{14, "    let _v = it.", "value"},
 		{14, "    // uses /", "/gpu"},
 		{14, "    // uses /clock:", "rw"},
@@ -567,40 +567,40 @@ func TestPhase14ALSPConstArrayMethodsAndAltTimeout(t *testing.T) {
 	}
 	src := `pkg p14
 
-const N: usize = 4;
+const N: usize = 4
 
 pub struct Buf {
     items: [N]i64,
 }
 
 /// Sums all items in Buf.
-pub fn (self: &Buf) sum_items() -> i64 {
-    let mut s: i64 = 0;
+pub func (self: &Buf) sum_items() -> i64 {
+    var s: i64 = 0
     for i in 0..N {
-        s = s + self.items[i];
+        s = s + self.items[i]
     }
-    return s;
+    return s
 }
 
-pub fn (self: &mut Buf) set_first(v: i64) -> void {
-    self.items[0] = v;
+pub func (self: &mut Buf) set_first(v: i64) -> void {
+    self.items[0] = v
 }
 
-pub fn run() -> i64 {
-    let ch: chan<i64> = chan<i64>(2);
-    let mut b: Buf = Buf.{ items: [1, 2, 3, 4] };
-    b.set_first(9);
-    let total = b.sum_items();
-    let mut out: i64 = total;
+pub func run() -> i64 {
+    let ch: chan<i64> = chan<i64>(2)
+    var b: Buf = Buf.{ items: [1, 2, 3, 4] }
+    b.set_first(9)
+    let total = b.sum_items()
+    var out: i64 = total
     alt {
         v := <-ch => {
-            out = v;
+            out = v
         }
         timeout(15ms) => {
-            out = total;
+            out = total
         }
     }
-    return out;
+    return out
 }
 `
 	root := overlay.New()
@@ -704,7 +704,7 @@ pub fn run() -> i64 {
 	var hvMethod, hvConst lsp.Hover
 	_ = json.Unmarshal(resps[3], &hvMethod)
 	_ = json.Unmarshal(resps[4], &hvConst)
-	for _, want := range []string{"pub fn (self: &Buf) sum_items() -> i64", "Sums all items in Buf."} {
+	for _, want := range []string{"pub func (self: &Buf) sum_items() -> i64", "Sums all items in Buf."} {
 		if !strings.Contains(hvMethod.Contents.Value, want) {
 			t.Fatalf("method hover missing %q:\n%s", want, hvMethod.Contents.Value)
 		}
@@ -716,7 +716,7 @@ pub fn run() -> i64 {
 	// 4. Go-to-definition on b.sum_items() jumps to method declaration line.
 	var defLoc lsp.Location
 	_ = json.Unmarshal(resps[5], &defLoc)
-	wantLine := findPos("pub fn (self: &Buf) sum_items()", 0).Line
+	wantLine := findPos("pub func (self: &Buf) sum_items()", 0).Line
 	if defLoc.URI != uri || defLoc.Range.Start.Line != wantLine {
 		t.Fatalf("expected method definition at line %d, got %+v", wantLine, defLoc)
 	}
@@ -756,7 +756,7 @@ func TestPhase15LSPTraitsImplLinearSymbolsHoverAndCompletion(t *testing.T) {
 	src := `pkg p15
 
 pub trait Scorable {
-    fn score(self: &Self) -> i64;
+    func score(self: &Self) -> i64
 }
 
 pub linear struct Conn {
@@ -764,14 +764,14 @@ pub linear struct Conn {
 }
 
 impl Scorable for Conn {
-    fn score(self: &Conn) -> i64 {
-        return self.id;
+    func score(self: &Conn) -> i64 {
+        return self.id
     }
 }
 
-pub fn run(c: Conn) -> i64 {
-    let s = c.score();
-    return s;
+pub func run(c: Conn) -> i64 {
+    let s = c.score()
+    return s
 }
 `
 	root := overlay.New()
@@ -851,7 +851,7 @@ pub fn run(c: Conn) -> i64 {
 	var hvMethod, hvStruct lsp.Hover
 	_ = json.Unmarshal(resps[3], &hvMethod)
 	_ = json.Unmarshal(resps[4], &hvStruct)
-	if !strings.Contains(hvMethod.Contents.Value, "fn (self: &Conn) score() -> i64") {
+	if !strings.Contains(hvMethod.Contents.Value, "func (self: &Conn) score() -> i64") {
 		t.Fatalf("unexpected impl method hover:\n%s", hvMethod.Contents.Value)
 	}
 	if !strings.Contains(hvStruct.Contents.Value, "linear struct Conn") {

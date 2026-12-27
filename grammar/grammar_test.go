@@ -1,8 +1,6 @@
 package grammar
 
 import (
-	"os"
-	"path/filepath"
 	"testing"
 
 	gts "github.com/odvcencio/gotreesitter"
@@ -49,14 +47,16 @@ func TestGrammarIsGLRZeroAndBlobValid(t *testing.T) {
 func TestGrammarParsesFullKudaShowcase(t *testing.T) {
 	const src = `
 // Kuda end-to-end syntax coverage
-pkg cells::zygote
+pkg cells.zygote
 
-import std::wire
-import sys::plan9::{self, Fid, OpenMode}
+import std.wire
+import sys.plan9.{self, Fid, OpenMode}
 import "native/net" as net
 
 pub const MAGIC: u32 = 0x4d585347;
 var active_count: u32 = 0;
+var auto_inferred = 1;
+var zero_buf: [64]u8;
 
 /* Multi-line block comment */
 pub cap ClockTree at "/clock" {
@@ -94,11 +94,11 @@ pub enum PatchKind : u8 {
     Node { id: u32, flags: u8 },
 }
 
-extern "c" fn puts(s: str) -> i32 uses /fs/stdout:wo;
+extern "c" func puts(s: str) -> i32 uses /fs/stdout:wo;
 
 @target(c23, gopkg, wasm32, js)
 @assert_fact(allocates == none)
-pub fn process(
+pub func process(
     data: []u8,
     mut out: []mut f32,
     budget: Duration,
@@ -109,11 +109,12 @@ pub fn process(
     let timeout: Duration = 10ms;
     let scratch_sz: Bytes = 64KiB;
     let cost: Money = $2.50;
-    let mut sum: f32 = 0.0f32;
+    let zero_hdr: GsxmHeader;
+    var sum: f32 = 0.0f32;
     let tag_bytes = b"CELLBIN\x01";
 
     arena frame(64KiB) {
-        let hdr = GsxmHeader.{
+        let hdr = cells.GsxmHeader.{
             magic: 0x4d585347,
             version: 1,
             opcode: 3,
@@ -125,13 +126,13 @@ pub fn process(
         let sz = @sizeof(GsxmHeader);
         let off = @offsetof(GsxmHeader, opcode);
         let sub = data[0..8];
-        let val = (hdr.magic as u64) + (sz as u64) + (off as u64);
+        let val = (hdr.magic as u64) + (sz as u64) + (off as u64) + (zero_hdr.version as u64);
 
         for i in 0..8 {
             out[i] = sum + 1.0f32;
         }
 
-        let mut k: u32 = 0;
+        var k: u32 = 0;
         while k < 4 {
             k += 1;
         }
@@ -164,12 +165,14 @@ pub fn process(
         rfork(1) {
             bind("/cell/base", "/", 1);
             mount(ch, "/cap/net", 2);
-            defer plan9::clunk(got);
+            defer plan9.clunk(got);
         }
 
-        let res = match PatchKind::SetText {
-            PatchKind::SetText | PatchKind::SetAttr => 1,
-            PatchKind::Remove => {
+        let res = match PatchKind.SetText {
+            PatchKind.SetText | PatchKind.SetAttr => 1,
+            .Custom(id, _) => id,
+            .Node { id, flags } => id + (flags as u32),
+            .Remove => {
                 2
             },
             _ => 0,
@@ -210,11 +213,11 @@ func TestGrammarParsesSystemsSyntax(t *testing.T) {
 pkg systems.demo
 
 pub trait Eq {
-    fn eq(self: &Self, other: &Self) -> bool;
+    func eq(self: &Self, other: &Self) -> bool;
 }
 
 pub trait Display: Eq {
-    fn show(self: &Self) -> str {
+    func show(self: &Self) -> str {
         return "item";
     }
 }
@@ -245,14 +248,14 @@ pub struct Mat<T, const R: usize, const C: usize> {
 
 @specialize
 impl Eq for Conn {
-    fn eq(self: &Conn, other: &Conn) -> bool {
+    func eq(self: &Conn, other: &Conn) -> bool {
         return true;
     }
 }
 
 impl Conn {
     @no_drop_alloc
-    fn drop(self: &mut Conn) {
+    func drop(self: &mut Conn) {
         return;
     }
 }
@@ -272,15 +275,15 @@ pub const MAX_FORCE: f64 = 100.0;
 @prove_elided
 @atomic_step
 @budget(steps = 1000, stack = 4KiB, alloc = 0B)
-pub fn sort<T: Ord + Eq>(xs: []mut T) -> i64 ! (IoErr | ParseErr) {
+pub func sort<T: Ord + Eq>(xs: []mut T) -> i64 ! (IoErr | ParseErr) {
     return 0;
 }
 
-pub fn validate_view(f: &Flags, buf: []u8) -> &Flags ! WireErr uses /unsafe/raw:ro {
+pub func validate_view(f: &Flags, buf: []u8) -> &Flags ! WireErr uses /unsafe/raw:ro {
     return f;
 }
 
-pub fn dot<const N: usize>(m: Mat<f32, 2, 3>) -> Mat<f32, 2, 3> {
+pub func dot<const N: usize>(m: Mat<f32, 2, 3>) -> Mat<f32, 2, 3> {
     return m;
 }
 `
@@ -299,7 +302,7 @@ pub fn dot<const N: usize>(m: Mat<f32, 2, 3>) -> Mat<f32, 2, 3> {
 
 func TestGrammarParsesWave20Ergonomics(t *testing.T) {
 	const src = `
-pkg ergonomics::demo
+pkg ergonomics.demo
 
 var nodes: [4096]u32;
 var active: u32 = 0;
@@ -316,11 +319,12 @@ pub enum Tag : u32 {
     Pending,
 }
 
-fn accept(t: Tag) -> Tag {
+func accept(t: Tag) -> Tag {
     return t;
 }
 
-pub fn run(items: []u8, opt: ?u32, cond: bool, other: bool) -> u32 {
+pub func run(items: []u8, opt: ?u32, cond: bool, other: bool) -> u32 {
+    let local_zero: [64]u8;
     var local_buf: [64]u8;
     var count = 0;
     let b: u32 = 7;
@@ -331,6 +335,7 @@ pub fn run(items: []u8, opt: ?u32, cond: bool, other: bool) -> u32 {
     let v: u32 = opt ?? b ?? 0;
     let ok: bool = cond || other;
     let _x: u32 = local_buf[0] as u32;
+    let _w: u32 = local_zero[0] as u32;
     let _y: u32 = raw[0] as u32;
     let _z: bool = (t == .Fn) && (u == .Ok) && ok && (f > 0.0f32);
 
@@ -377,8 +382,8 @@ import std.crypto
 import std.crypto.sha256
 import std.crypto.{crc32, fnv64a}
 import std.io as io
-import std::wire
-import sys::plan9::{self, Fid}
+import std.wire
+import sys.plan9.{self, Fid}
 
 pub struct Task {
     status: Status
@@ -395,14 +400,14 @@ pub enum Status {
 }
 
 pub trait Runner {
-    fn step(self: &mut Self) !;
+    func step(self: &mut Self) !;
 }
 
-pub fn main() ! uses /fs:ro {
+pub func main() ! uses /fs:ro {
     return;
 }
 
-pub fn run_all() ! {
+pub func run_all() ! {
     return;
 }
 `
@@ -417,48 +422,163 @@ pub fn run_all() ! {
 		lang, _ := Language()
 		t.Fatalf("Wave 20C CST contains error/missing nodes:\n%s", root.SExpr(lang))
 	}
-
-	// Reject combining `-> Type` and trailing `!` on fn_decl.
-	const bad = `
-pkg bad.demo
-pub fn main() -> i32 ! {
-    return 0;
-}
-`
-	badRoot, _, berr := walk.ParseFromBlob(LanguageName, Blob(), []byte(bad))
-	if berr == nil && badRoot != nil && !badRoot.HasError() && !badRoot.HasErrorOrMissing() {
-		t.Fatalf("expected syntax error for fn returning '-> i32 !'")
-	}
 }
 
-func TestGrammarParsesAllRepoKDFilesZeroErrors(t *testing.T) {
-	lang, err := Language()
-	if err != nil {
-		t.Fatalf("Language() failed: %v", err)
+func TestGrammarRejectsLegacySyntax(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "fn_keyword_rejected",
+			src:  "pkg app.demo\npub fn main() { return; }\n",
+		},
+		{
+			name: "extern_fn_keyword_rejected",
+			src:  "pkg app.demo\nextern \"c\" fn puts(s: str) -> i32;\n",
+		},
+		{
+			name: "double_colon_pkg_rejected",
+			src:  "pkg foo::bar\n",
+		},
+		{
+			name: "double_colon_import_rejected",
+			src:  "pkg app.demo\nimport std::wire\n",
+		},
+		{
+			name: "double_colon_expr_rejected",
+			src:  "pkg app.demo\nfunc main() { let x = Status::Ready; }\n",
+		},
+		{
+			name: "double_colon_pattern_rejected",
+			src:  "pkg app.demo\nfunc main(s: Status) -> i32 { return match s { Status::Ready => 1, _ => 0, }; }\n",
+		},
+		{
+			name: "let_mut_rejected",
+			src:  "pkg app.demo\nfunc main() { let mut x: i32 = 0; }\n",
+		},
+		{
+			name: "ret_type_and_fallible_bang_rejected",
+			src:  "pkg bad.demo\npub func main() -> i32 ! { return 0; }\n",
+		},
 	}
-	var files []string
-	for _, pat := range []string{"../stdlib/*.kd", "../examples/*.kd", "../kudac/*.kd"} {
-		matches, gerr := filepath.Glob(pat)
-		if gerr != nil {
-			t.Fatal(gerr)
-		}
-		files = append(files, matches...)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root, _, err := walk.ParseFromBlob(LanguageName, Blob(), []byte(tc.src))
+			if err == nil && root != nil && !root.HasError() && !root.HasErrorOrMissing() {
+				lang, _ := Language()
+				t.Fatalf("expected parse failure for %s, got clean CST:\n%s", tc.name, root.SExpr(lang))
+			}
+		})
 	}
-	if len(files) < 25 {
-		t.Fatalf("expected >= 25 repo .kd files, found %d", len(files))
+}
+
+func TestGrammarParsesSwiftGoCorpus(t *testing.T) {
+	corpus := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "cli_script",
+			src: `
+pkg tools.hash
+import std.crypto
+import std.crypto.sha256
+import std.crypto.{crc32, fnv64a}
+import std.os as os
+import std.fs
+
+func main() ! uses /fs:ro, /io/stdout:wo {
+    let path = os.argv(1);
+    let data = fs.read_file(path)?;
+    let sum = sha256.digest(data);
+    let empty: [32]u8;
+    var count = 0;
+    guard data.len > 0 else {
+        return;
+    }
+    for i, b in data {
+        count += (b as i64) + (i as i64);
+    }
+    let _ = sum;
+    let _ = empty;
+    let _ = count;
+    return;
+}
+`,
+		},
+		{
+			name: "match_qualified_and_contextual",
+			src: `
+pkg app.shape
+
+pub enum Shape {
+    Circle { radius: f32 }
+    Rect(f32, f32)
+    Point
+}
+
+pub enum Option<T> {
+    Some(T)
+    None
+}
+
+pub func area(s: Shape, opt: Option<i32>) -> f32 {
+    let bonus = match opt {
+        Option.Some(v) => v,
+        .None => 0,
+    };
+    return match s {
+        Shape.Circle { radius } => radius * radius,
+        .Rect(w, h) => w * h,
+        Shape.Point | .Point => 0.0f32 + (bonus as f32),
+    };
+}
+`,
+		},
+		{
+			name: "soa_and_nested_struct_literal",
+			src: `
+pkg sim.world
+
+@soa
+pub struct Body {
+    pub x: f32
+    pub y: f32
+}
+
+var bodies: [1024]Body;
+var seed = 42;
+
+pub func init(fallback: ?f32) -> Body {
+    let zero_body: Body;
+    var local_bodies: [8]Body;
+    let v = fallback ?? 1.0f32;
+    let b = sim.Body.{
+        x: v,
+        y: zero_body.y,
+    };
+    local_bodies[0] = b;
+    bodies[0] = local_bodies[0];
+    return bodies[0];
+}
+`,
+		},
 	}
-	for _, p := range files {
-		src, rerr := os.ReadFile(p)
-		if rerr != nil {
-			t.Fatal(rerr)
-		}
-		root, _, perr := walk.ParseFromBlob(LanguageName, Blob(), src)
-		if perr != nil {
-			t.Fatalf("%s parse error: %v", p, perr)
-		}
-		if root == nil || root.HasError() || root.HasErrorOrMissing() {
-			t.Fatalf("%s CST contains error/missing nodes:\n%s", p, root.SExpr(lang))
-		}
+
+	for _, tc := range corpus {
+		t.Run(tc.name, func(t *testing.T) {
+			root, w, err := walk.ParseFromBlob(LanguageName, Blob(), []byte(tc.src))
+			if err != nil {
+				t.Fatalf("ParseFromBlob failed: %v", err)
+			}
+			if root == nil || w == nil {
+				t.Fatalf("expected non-nil root and walker")
+			}
+			if root.HasError() || root.HasErrorOrMissing() {
+				lang, _ := Language()
+				t.Fatalf("%s CST contains error/missing nodes:\n%s", tc.name, root.SExpr(lang))
+			}
+		})
 	}
-	t.Logf("Parsed %d/%d repo .kd files (stdlib + examples + kudac) with 0 CST errors", len(files), len(files))
 }

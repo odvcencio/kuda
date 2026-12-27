@@ -49,7 +49,7 @@ func ParseLanguage(s string) (Language, bool) {
 
 // PortOptions configures COBOL/Fortran lowering and receipt generation.
 type PortOptions struct {
-	// PackageName overrides the emitted Kuda `pkg` name (defaults to `legacy::<unit>`).
+	// PackageName overrides the emitted Kuda `pkg` name (defaults to `legacy.<unit>`).
 	PackageName string
 	// RoundedMode sets the default COBOL ROUNDED rounding mode (defaults to RoundHalfUp;
 	// set to RoundHalfEven for banker's rounding).
@@ -121,7 +121,7 @@ func sanitizeIdent(raw string) string {
 	}
 	// Avoid Kuda/C23 reserved keywords.
 	switch out {
-	case "type", "fn", "let", "mut", "var", "pub", "pkg", "module", "import",
+	case "type", "fn", "func", "let", "mut", "var", "pub", "pkg", "module", "import",
 		"struct", "enum", "match", "if", "else", "for", "while", "return",
 		"fail", "defer", "arena", "rfork", "mount", "bind", "par", "alt",
 		"chan", "cap", "const", "extern", "verify", "test", "in", "as",

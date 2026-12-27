@@ -458,8 +458,8 @@ pub struct GsxmHeader {
 
 @target(wasm32)
 @assert_fact(allocates == none)
-pub fn counter_handshake(req_id: u32) -> !u32 uses /dom/island:rw {
-    let fd: Fid = plan9::open("/dom/island/counter/patches", 2)?;
+pub func counter_handshake(req_id: u32) -> !u32 uses /dom/island:rw {
+    let fd: Fid = plan9.open("/dom/island/counter/patches", 2)?;
     arena frame(1KiB) {
         let hdr = GsxmHeader.{
             opcode: 1,
@@ -468,17 +468,17 @@ pub fn counter_handshake(req_id: u32) -> !u32 uses /dom/island:rw {
             status: 0,
             flags: 5,
         };
-        plan9::write(fd, hdr.as_bytes());
+        plan9.write(fd, hdr.as_bytes());
     }
-    defer plan9::clunk(fd);
+    defer plan9.clunk(fd);
     return GSXM_ABI_VERSION + @sizeof(GsxmHeader);
 }
 
 @target(wasm32)
 @assert_fact(allocates == none)
-pub fn counter_step(req_id: u32, delta: i32) -> !i32 uses /dom/island:rw, /nav:ctl {
+pub func counter_step(req_id: u32, delta: i32) -> !i32 uses /dom/island:rw, /nav:ctl {
     counter_state = counter_state + delta;
-    let fd: Fid = plan9::open("/dom/island/counter/patches", 2)?;
+    let fd: Fid = plan9.open("/dom/island/counter/patches", 2)?;
     arena frame(4KiB) {
         let hdr = GsxmHeader.{
             opcode: 3,
@@ -487,22 +487,22 @@ pub fn counter_step(req_id: u32, delta: i32) -> !i32 uses /dom/island:rw, /nav:c
             status: counter_state,
             flags: 5,
         };
-        plan9::write(fd, hdr.as_bytes());
+        plan9.write(fd, hdr.as_bytes());
     }
-    defer plan9::clunk(fd);
+    defer plan9.clunk(fd);
     return counter_state;
 }
 
 @target(wasm32)
 @assert_fact(allocates == none)
-pub fn simd_gain_step(scale: f32) -> u32 {
-    let v: vec4f = simd::fma(simd::splat(scale), simd::splat(2.0f32), simd::splat(1.0f32));
+pub func simd_gain_step(scale: f32) -> u32 {
+    let v: vec4f = simd.fma(simd.splat(scale), simd.splat(2.0f32), simd.splat(1.0f32));
     let lane0: f32 = v.x;
     return lane0 as u32;
 }
 
 @target(js)
-pub fn format_nav_route(base: str, slug: str) -> str {
+pub func format_nav_route(base: str, slug: str) -> str {
     return base + "/" + slug;
 }
 `

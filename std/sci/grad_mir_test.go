@@ -20,54 +20,54 @@ import (
 const testGradKudaSource = `pkg grad_demo
 
 @grad
-pub fn rosenbrock(x: f64, y: f64) -> f64 {
+pub func rosenbrock(x: f64, y: f64) -> f64 {
     let t1: f64 = y - x * x;
     let t2: f64 = 1.0 - x;
     return 100.0 * t1 * t1 + t2 * t2;
 }
 
 @grad
-pub fn logreg_loss(w: []f64, x: []f64, bias: f64, target: f64) -> f64 {
-    let mut z: f64 = bias;
+pub func logreg_loss(w: []f64, x: []f64, bias: f64, target: f64) -> f64 {
+    var z: f64 = bias;
     for i in 0..w.len {
         z = z + w[i] * x[i];
     }
-    let p: f64 = math::sigmoid(z);
-    let reg: f64 = math::sin(bias) * 0.25;
-    return 0.0 - (target * math::log(p) + (1.0 - target) * math::log(1.0 - p)) + reg;
+    let p: f64 = math.sigmoid(z);
+    let reg: f64 = math.sin(bias) * 0.25;
+    return 0.0 - (target * math.log(p) + (1.0 - target) * math.log(1.0 - p)) + reg;
 }
 
 @grad
-pub fn mlp2_scalar(x: f64, w1: f64, b1: f64, w2: f64, b2: f64, target: f64) -> f64 {
-    let h: f64 = math::tanh(w1 * x + b1);
+pub func mlp2_scalar(x: f64, w1: f64, b1: f64, w2: f64, b2: f64, target: f64) -> f64 {
+    let h: f64 = math.tanh(w1 * x + b1);
     let pred: f64 = w2 * h + b2;
     let diff: f64 = pred - target;
     return diff * diff;
 }
 
 @grad
-pub fn piecewise_loss(x: f64, y: f64) -> f64 {
-    let r: f64 = math::relu(x - 0.2);
-    let a: f64 = math::abs(y + 0.3);
+pub func piecewise_loss(x: f64, y: f64) -> f64 {
+    let r: f64 = math.relu(x - 0.2);
+    let a: f64 = math.abs(y + 0.3);
     if x > y {
-        return math::sqrt(r * r + 1.0) + a * 2.0;
+        return math.sqrt(r * r + 1.0) + a * 2.0;
     } else {
-        return math::cos(x) + math::exp(y * 0.5);
+        return math.cos(x) + math.exp(y * 0.5);
     }
 }
 
 @grad
-pub fn unroll_tanh4(w: []f64, x: []f64, target: f64) -> f64 {
-    let mut h: f64 = 0.0;
+pub func unroll_tanh4(w: []f64, x: []f64, target: f64) -> f64 {
+    var h: f64 = 0.0;
     for i in 0..4 {
-        h = math::tanh(h + w[i] * x[i]);
+        h = math.tanh(h + w[i] * x[i]);
     }
     let d: f64 = h - target;
     return d * d;
 }
 
-pub fn impure_clock_fn(x: f64) -> f64 uses /clock:ro {
-    let _ = clock::mono();
+pub func impure_clock_fn(x: f64) -> f64 uses /clock:ro {
+    let _ = clock.mono();
     return x * x;
 }
 `

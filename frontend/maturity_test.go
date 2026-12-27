@@ -30,33 +30,33 @@ pub struct Buf {
     items: [N]i64,
 }
 
-pub fn (self: Point) manhattan() -> i64 {
+pub func (self: Point) manhattan() -> i64 {
     return self.x + self.y;
 }
 
-pub fn (self: &Point) sum_with(bonus: i64) -> i64 {
+pub func (self: &Point) sum_with(bonus: i64) -> i64 {
     return self.x + self.y + bonus;
 }
 
-pub fn (self: &mut Counter) inc(delta: i64) -> void {
+pub func (self: &mut Counter) inc(delta: i64) -> void {
     self.val = self.val + delta;
 }
 
-pub fn (self: &Counter) get() -> i64 {
+pub func (self: &Counter) get() -> i64 {
     return self.val;
 }
 
-pub fn (self: &Buf) sum_items() -> i64 {
-    let mut s: i64 = 0;
+pub func (self: &Buf) sum_items() -> i64 {
+    var s: i64 = 0;
     for i in 0..N {
         s = s + self.items[i];
     }
     return s;
 }
 
-pub fn test_timeout() -> i64 {
+pub func test_timeout() -> i64 {
     let ch: chan<i64> = chan<i64>(2);
-    let mut out: i64 = 0;
+    var out: i64 = 0;
     alt {
         v := <-ch => {
             out = v;
@@ -68,7 +68,7 @@ pub fn test_timeout() -> i64 {
     return out;
 }
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let b: Buf = Buf.{ items: [1, 2, 3, 4] };
     let arr_sum: i64 = b.sum_items();
     let xs: [N]i64 = [1, 2, 3, 4];
@@ -78,7 +78,7 @@ pub fn main() -> i32 {
     let d1: i64 = p.manhattan();
     let d2: i64 = p.sum_with(5);
 
-    let mut c: Counter = Counter.{ val: 10 };
+    var c: Counter = Counter.{ val: 10 };
     c.inc(5);
     c.inc(7);
     let cv: i64 = c.get();
@@ -137,7 +137,7 @@ pub fn main() -> i32 {
 	if string(fmt1) != string(fmt2) {
 		t.Fatalf("Format not idempotent:\n--- pass1 ---\n%s\n--- pass2 ---\n%s", fmt1, fmt2)
 	}
-	for _, want := range []string{"[N]i64", "fn (self: &mut Counter) inc(delta: i64)", "timeout(15ms) =>"} {
+	for _, want := range []string{"[N]i64", "func (self: &mut Counter) inc(delta: i64)", "timeout(15ms) =>"} {
 		if !strings.Contains(string(fmt1), want) {
 			t.Fatalf("formatted source missing %q:\n%s", want, fmt1)
 		}
@@ -176,7 +176,7 @@ pub fn main() -> i32 {
 func TestPhase14ANegativeConstArrayAndMutReceiver(t *testing.T) {
 	badArr := `
 pkg bad_arr
-pub fn f(x: [MISSING]u8) -> u8 { return x[0]; }
+pub func f(x: [MISSING]u8) -> u8 { return x[0]; }
 `
 	_, diags, err := Compile("bad_arr.kd", []byte(badArr))
 	if err == nil || !hasDiagCode(diags, "KD2015") {
@@ -186,7 +186,7 @@ pub fn f(x: [MISSING]u8) -> u8 { return x[0]; }
 	badZeroArr := `
 pkg bad_zero
 const Z: usize = 0;
-pub fn f(x: [Z]u8) -> u8 { return x[0]; }
+pub func f(x: [Z]u8) -> u8 { return x[0]; }
 `
 	_, diags, err = Compile("bad_zero.kd", []byte(badZeroArr))
 	if err == nil || !hasDiagCode(diags, "KD2015") {
@@ -196,8 +196,8 @@ pub fn f(x: [Z]u8) -> u8 { return x[0]; }
 	badMut := `
 pkg bad_mut
 pub struct Counter { val: i64 }
-pub fn (self: &mut Counter) inc() -> void { self.val = self.val + 1; }
-pub fn f() -> void {
+pub func (self: &mut Counter) inc() -> void { self.val = self.val + 1; }
+pub func f() -> void {
     let c: Counter = Counter.{ val: 0 };
     c.inc();
 }

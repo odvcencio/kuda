@@ -39,119 +39,119 @@ func TestStdlibCollectionsCheckLintC23AndWasm32(t *testing.T) {
 	// 3. Build a standalone combined driver exercising BitSet256, Ring64, Slab64 (ABA), and HashMap64.
 	const driver = `
 @target(c23, wasm32)
-pub fn verify_all() -> i32 {
+pub func verify_all() -> i32 {
     // BitSet256: set bits across all 4 words, clear one, verify popcount and OOB safety.
-    let mut bs: BitSet256 = BitSet256.{ words: [0u64, 0u64, 0u64, 0u64] };
-    bitset_init(&mut bs);
-    bitset_set(&mut bs, 0u32);
-    bitset_set(&mut bs, 63u32);
-    bitset_set(&mut bs, 64u32);
-    bitset_set(&mut bs, 129u32);
-    bitset_set(&mut bs, 255u32);
-    bitset_set(&mut bs, 999u32); // OOB ignored
+    var bs: BitSet256 = BitSet256.{ words: [0u64, 0u64, 0u64, 0u64] }
+    bitset_init(&mut bs)
+    bitset_set(&mut bs, 0u32)
+    bitset_set(&mut bs, 63u32)
+    bitset_set(&mut bs, 64u32)
+    bitset_set(&mut bs, 129u32)
+    bitset_set(&mut bs, 255u32)
+    bitset_set(&mut bs, 999u32) // OOB ignored
     if !bitset_has(&bs, 129u32) || bitset_count(&bs) != 5u32 {
-        return 10;
+        return 10
     }
-    bitset_clear(&mut bs, 64u32);
+    bitset_clear(&mut bs, 64u32)
     if bitset_has(&bs, 64u32) || bitset_count(&bs) != 4u32 {
-        return 11;
+        return 11
     }
 
     // Ring64: push 64 (full), reject 65th, pop/wrap and verify FIFO order.
-    let mut rg: Ring64 = Ring64.{};
-    ring_init(&mut rg);
+    var rg: Ring64 = Ring64.{}
+    ring_init(&mut rg)
     for i in 0..64 {
         if !ring_push(&mut rg, (i as i64) * 3 + 1) {
-            return 20;
+            return 20
         }
     }
     if !ring_is_full(&rg) || ring_len(&rg) != 64u32 || ring_push(&mut rg, 999) {
-        return 21;
+        return 21
     }
-    let first: i64 = ring_pop(&mut rg);
-    let second: i64 = ring_pop(&mut rg);
+    let first: i64 = ring_pop(&mut rg)
+    let second: i64 = ring_pop(&mut rg)
     if first != 1 || second != 4 || ring_len(&rg) != 62u32 {
-        return 22;
+        return 22
     }
     if !ring_push(&mut rg, 7777) || ring_len(&rg) != 63u32 {
-        return 23;
+        return 23
     }
-    let mut last: i64 = 0;
+    var last: i64 = 0
     for _k in 0..63 {
-        last = ring_pop(&mut rg);
+        last = ring_pop(&mut rg)
     }
     if last != 7777 || ring_len(&rg) != 0u32 {
-        return 24;
+        return 24
     }
 
     // Slab64: allocate, free, reallocate same slot -> verify stale GenHandle rejected (ABA-safe!).
-    let mut sl: Slab64 = Slab64.{};
-    slab_init(&mut sl);
-    let h1: GenHandle = slab_alloc(&mut sl, 1001);
-    let h2: GenHandle = slab_alloc(&mut sl, 2002);
+    var sl: Slab64 = Slab64.{}
+    slab_init(&mut sl)
+    let h1: GenHandle = slab_alloc(&mut sl, 1001)
+    let h2: GenHandle = slab_alloc(&mut sl, 2002)
     if !slab_has(&sl, h1) || slab_get(&sl, h1) != 1001 || slab_get(&sl, h2) != 2002 {
-        return 30;
+        return 30
     }
     if !slab_free(&mut sl, h1) {
-        return 31;
+        return 31
     }
     // Double free and stale read must fail.
     if slab_free(&mut sl, h1) || slab_has(&sl, h1) {
-        return 32;
+        return 32
     }
     // Reallocate reuses slot 0 with bumped generation; h1 MUST remain invalid!
-    let h3: GenHandle = slab_alloc(&mut sl, 3003);
+    let h3: GenHandle = slab_alloc(&mut sl, 3003)
     if h3.idx != h1.idx || h3.gen == h1.gen {
-        return 33;
+        return 33
     }
     if slab_has(&sl, h1) || !slab_has(&sl, h3) || slab_get(&sl, h3) != 3003 {
-        return 34;
+        return 34
     }
 
     // HashMap64: insert, overwrite, delete (tombstone), re-insert, probe-chain lookup.
-    let mut hm: HashMap64 = HashMap64.{};
-    map_init(&mut hm);
+    var hm: HashMap64 = HashMap64.{}
+    map_init(&mut hm)
     for i in 0..40 {
-        let k: u64 = (i as u64) * 17u64 + 5u64;
+        let k: u64 = (i as u64) * 17u64 + 5u64
         if !map_put(&mut hm, k, (i as i64) * 10) {
-            return 40;
+            return 40
         }
     }
     if hm.len != 40u32 || !map_put(&mut hm, 22u64, 999) || hm.len != 40u32 {
-        return 41;
+        return 41
     }
     if map_get(&hm, 22u64) != 999 {
-        return 42;
+        return 42
     }
     // Delete half the keys to force tombstones, verify remaining keys stay reachable.
     for i in 0..20 {
-        let k: u64 = (i as u64) * 17u64 + 5u64;
+        let k: u64 = (i as u64) * 17u64 + 5u64
         if !map_del(&mut hm, k) {
-            return 43;
+            return 43
         }
     }
     if hm.len != 20u32 || map_has(&hm, 22u64) || map_del(&mut hm, 22u64) {
-        return 44;
+        return 44
     }
     for i in 20..40 {
-        let k: u64 = (i as u64) * 17u64 + 5u64;
+        let k: u64 = (i as u64) * 17u64 + 5u64
         if !map_has(&hm, k) || map_get(&hm, k) != (i as i64) * 10 {
-            return 45;
+            return 45
         }
     }
     // Re-insert into tombstone and confirm no duplicate count.
     if !map_put(&mut hm, 22u64, 555) || hm.len != 21u32 || map_get(&hm, 22u64) != 555 {
-        return 46;
+        return 46
     }
-    return 42;
+    return 42
 }
 
 @target(c23)
-pub fn main() -> i32 {
+pub func main() -> i32 {
     if verify_all() == 42 {
-        return 0;
+        return 0
     }
-    return 1;
+    return 1
 }
 `
 	combined := string(colBytes) + driver

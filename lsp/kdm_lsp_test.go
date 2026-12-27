@@ -20,7 +20,7 @@ func TestKDMLSPDiagnosticsFormatSymbolsHoverAndCompletion(t *testing.T) {
 	defer srv.Close()
 
 	badURI := "file:///workspace/bad.kdm"
-	badSrc := `package demo;
+	badSrc := `package demo
 
 pub component UnsafeCard() {
   <div onclick="alert(1)"><img src="/logo.png" /></div>
@@ -61,15 +61,15 @@ pub component UnsafeCard() {
 			gotKD6001, gotKD6004, gotCodeDesc, badNotifs)
 	}
 
-	// Clean interactive @island component with signal, derived, fn, scoped style, and unformatted spacing.
+	// Clean interactive @island component with signal, derived, func, scoped style, and unformatted spacing.
 	goodURI := "file:///workspace/counter.kdm"
-	goodSrc := `package demo;
+	goodSrc := `package demo
 
 @island pub component Counter(initial: i64) uses /dom/counter:rw {
-  signal count: i64 = initial;
-  derived doubled: i64 = count * 2;
-  fn increment() {
-    count += 1;
+  signal count: i64 = initial
+  derived doubled: i64 = count * 2
+  func increment() {
+    count += 1
   }
   <style>
     .btn { color: #111827; }
@@ -222,13 +222,13 @@ pub component UnsafeCard() {
 }
 
 func TestKDMLSPFormalVerificationLiveDiagnosticsAndHover(t *testing.T) {
-	const verifiedCheckout = `package shop;
+	const verifiedCheckout = `package shop
 
 @island pub component Checkout() uses /dom/checkout:rw {
-  signal step: i64 = 0;
-  signal items: i64 = 1;
-  signal locked: bool = false;
-  derived total_cents: i64 = items * 1500;
+  signal step: i64 = 0
+  signal items: i64 = 1
+  signal locked: bool = false
+  derived total_cents: i64 = items * 1500
 
   @invariant(step >= 0 && step <= 3)
   @invariant(items >= 0 && items <= 5)
@@ -240,49 +240,49 @@ func TestKDMLSPFormalVerificationLiveDiagnosticsAndHover(t *testing.T) {
 
   @requires(step == 0 && items < 5)
   @ensures(items == old(items) + 1)
-  fn add_item() {
-    items = items + 1;
+  func add_item() {
+    items = items + 1
   }
 
   @requires(step == 0 && items > 0)
   @ensures(items == old(items) - 1)
-  fn remove_item() {
-    items = items - 1;
+  func remove_item() {
+    items = items - 1
   }
 
-  fn submit() {
+  func submit() {
     if (!locked && step == 0 && items > 0) {
-      locked = true;
-      step = 1;
+      locked = true
+      step = 1
     }
   }
 
-  fn on_ok() {
+  func on_ok() {
     if (step == 1) {
-      locked = false;
-      step = 2;
+      locked = false
+      step = 2
     }
   }
 
-  fn on_err() {
+  func on_err() {
     if (step == 1) {
-      locked = false;
-      step = 3;
+      locked = false
+      step = 3
     }
   }
 
-  fn retry() {
+  func retry() {
     if (step == 3) {
-      locked = false;
-      step = 0;
+      locked = false
+      step = 0
     }
   }
 
-  fn reset() {
+  func reset() {
     if (step == 2) {
-      locked = false;
-      items = 1;
-      step = 0;
+      locked = false
+      items = 1
+      step = 0
     }
   }
 

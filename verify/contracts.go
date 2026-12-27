@@ -787,7 +787,7 @@ func extractContractsFromSource(src []byte) map[string]extractedContracts {
 				i++
 			}
 			word := s[wStart:i]
-			if word == "fn" {
+			if word == "func" || word == "fn" {
 				for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n') {
 					if s[i] == '\n' {
 						line++

@@ -21,6 +21,7 @@ import (
 	"github.com/odvcencio/gotreesitter/overlay"
 	"github.com/odvcencio/gotreesitter/taproot/walk"
 	"github.com/odvcencio/kuda/check"
+	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
 	"github.com/odvcencio/kuda/kdm"
 	"github.com/odvcencio/kuda/stdlib"
@@ -114,16 +115,18 @@ type rpcError struct {
 }
 
 type openDoc struct {
-	uri, path  string
-	version    int
-	units      []uint16
-	lineStarts []uint32
-	tree       *gts.Tree
-	isKDM      bool
-	src        []byte
-	kdmFile    *kdm.File
-	kdmDiags   []kdm.Diagnostic
-	kdmProofs  map[string]*kdm.ComponentProof
+	uri, path     string
+	version       int
+	units         []uint16
+	lineStarts    []uint32
+	asiUnits      []uint16
+	asiLineStarts []uint32
+	tree          *gts.Tree
+	isKDM         bool
+	src           []byte
+	kdmFile       *kdm.File
+	kdmDiags      []kdm.Diagnostic
+	kdmProofs     map[string]*kdm.ComponentProof
 }
 
 type stdlibCatalog struct {
@@ -550,12 +553,13 @@ func (s *Server) getStdlibLocked() *stdlibCatalog {
 			if !ok {
 				continue
 			}
-			tree, err := p.Parse(src)
+			asiSrc := frontend.InsertSemicolons(src)
+			tree, err := p.Parse(asiSrc)
 			if err != nil || tree == nil {
 				continue
 			}
 			path := "stdlib/" + m + ".kd"
-			fi := check.LowerFile(path, s.lang, src, tree.RootNode(), nil, nil)
+			fi := check.LowerFile(path, s.lang, asiSrc, tree.RootNode(), nil, nil)
 			tree.Release()
 			cat.files[fi.Package] = fi
 			cat.sources[path] = src
@@ -618,26 +622,48 @@ func buildLineStartsUTF16(units []uint16) []uint32 {
 }
 
 func (d *openDoc) offsetUTF16(pos Position) uint32 {
+	return offsetUTF16In(d.units, d.lineStarts, pos)
+}
+
+func (d *openDoc) treeOffsetUTF16(pos Position) uint32 {
+	if len(d.asiLineStarts) == 0 {
+		return d.offsetUTF16(pos)
+	}
+	return offsetUTF16In(d.asiUnits, d.asiLineStarts, pos)
+}
+
+func offsetUTF16In(units []uint16, lineStarts []uint32, pos Position) uint32 {
 	if pos.Line <= 0 && pos.Character <= 0 {
 		return 0
 	}
-	if pos.Line >= len(d.lineStarts) {
-		return uint32(len(d.units))
+	if pos.Line >= len(lineStarts) {
+		return uint32(len(units))
 	}
-	start, limit := int(d.lineStarts[pos.Line]), len(d.units)
-	if pos.Line+1 < len(d.lineStarts) {
-		limit = int(d.lineStarts[pos.Line+1])
+	start, limit := int(lineStarts[pos.Line]), len(units)
+	if pos.Line+1 < len(lineStarts) {
+		limit = int(lineStarts[pos.Line+1])
 	}
 	return uint32(min(limit, max(start, start+pos.Character)))
 }
 
 func (d *openDoc) byteForUTF16(cu uint32) uint32 {
-	limit := min(int(cu), len(d.units))
+	return byteForUTF16In(d.units, cu)
+}
+
+func (d *openDoc) treeByteForUTF16(cu uint32) uint32 {
+	if len(d.asiUnits) == 0 {
+		return d.byteForUTF16(cu)
+	}
+	return byteForUTF16In(d.asiUnits, cu)
+}
+
+func byteForUTF16In(units []uint16, cu uint32) uint32 {
+	limit := min(int(cu), len(units))
 	var byteOff uint32
 	for i := 0; i < limit; i++ {
-		u1 := d.units[i]
+		u1 := units[i]
 		if u1 >= 0xD800 && u1 <= 0xDBFF && i+1 < limit {
-			u2 := d.units[i+1]
+			u2 := units[i+1]
 			if u2 >= 0xDC00 && u2 <= 0xDFFF {
 				byteOff += 4
 				i++
@@ -726,14 +752,25 @@ func (s *Server) didOpen(uri string, version int, text string) error {
 		s.refreshKDMDocLocked(doc)
 		return nil
 	}
-	tree, err := s.pool.ParseUTF16(units)
+	rawSrc := []byte(text)
+	asiSrc := frontend.InsertSemicolons(rawSrc)
+	asiUnits := units
+	if !bytes.Equal(asiSrc, rawSrc) {
+		asiUnits = utf16.Encode([]rune(string(asiSrc)))
+	}
+	tree, err := s.pool.ParseUTF16(asiUnits)
 	if err != nil {
 		return err
 	}
 	if old, ok := s.openDocs[uri]; ok && old.tree != nil {
 		old.tree.Release()
 	}
-	doc := &openDoc{uri: uri, path: path, version: version, units: units, lineStarts: buildLineStartsUTF16(units), tree: tree}
+	doc := &openDoc{
+		uri: uri, path: path, version: version,
+		units: units, lineStarts: buildLineStartsUTF16(units),
+		asiUnits: asiUnits, asiLineStarts: buildLineStartsUTF16(asiUnits),
+		src: rawSrc, tree: tree,
+	}
 	s.openDocs[uri] = doc
 	return s.refreshWorkspaceAndPublishLocked(doc)
 }
@@ -763,12 +800,20 @@ func (s *Server) didChange(uri string, version int, changes []ContentChange) err
 				doc.units, doc.lineStarts, doc.src = ins, buildLineStartsUTF16(ins), []byte(ch.Text)
 				continue
 			}
-			newTree, err := s.pool.ParseUTF16(ins)
+			rawSrc := []byte(ch.Text)
+			asiSrc := frontend.InsertSemicolons(rawSrc)
+			asiUnits := ins
+			if !bytes.Equal(asiSrc, rawSrc) {
+				asiUnits = utf16.Encode([]rune(string(asiSrc)))
+			}
+			newTree, err := s.pool.ParseUTF16(asiUnits)
 			if err != nil {
 				return err
 			}
 			doc.tree.Release()
-			doc.units, doc.lineStarts, doc.tree = ins, buildLineStartsUTF16(ins), newTree
+			doc.units, doc.lineStarts = ins, buildLineStartsUTF16(ins)
+			doc.asiUnits, doc.asiLineStarts = asiUnits, buildLineStartsUTF16(asiUnits)
+			doc.src, doc.tree = rawSrc, newTree
 			continue
 		}
 		startCU := doc.offsetUTF16(ch.Range.Start)
@@ -784,12 +829,20 @@ func (s *Server) didChange(uri string, version int, changes []ContentChange) err
 			doc.src = []byte(string(utf16.Decode(newUnits)))
 			continue
 		}
+		rawSrc := []byte(string(utf16.Decode(newUnits)))
+		asiSrc := frontend.InsertSemicolons(rawSrc)
+		asiUnits := newUnits
+		noASI := bytes.Equal(asiSrc, rawSrc)
+		if !noASI {
+			asiUnits = utf16.Encode([]rune(string(asiSrc)))
+		}
 		var newTree *gts.Tree
 		var err error
-		if doc.tree.EditUTF16(gts.UTF16Edit{StartCodeUnit: startCU, OldEndCodeUnit: oldEndCU, NewEndCodeUnit: newEndCU}, newUnits) {
-			newTree, err = s.pool.ParseIncrementalUTF16(newUnits, doc.tree)
+		if noASI && len(doc.asiUnits) == len(doc.units) && bytes.Equal(doc.src, doc.tree.Source()) &&
+			doc.tree.EditUTF16(gts.UTF16Edit{StartCodeUnit: startCU, OldEndCodeUnit: oldEndCU, NewEndCodeUnit: newEndCU}, asiUnits) {
+			newTree, err = s.pool.ParseIncrementalUTF16(asiUnits, doc.tree)
 		} else {
-			newTree, err = s.pool.ParseUTF16(newUnits)
+			newTree, err = s.pool.ParseUTF16(asiUnits)
 		}
 		if err != nil {
 			return err
@@ -797,7 +850,9 @@ func (s *Server) didChange(uri string, version int, changes []ContentChange) err
 		if newTree != doc.tree {
 			doc.tree.Release()
 		}
-		doc.units, doc.lineStarts, doc.tree = newUnits, buildLineStartsUTF16(newUnits), newTree
+		doc.units, doc.lineStarts = newUnits, buildLineStartsUTF16(newUnits)
+		doc.asiUnits, doc.asiLineStarts = asiUnits, buildLineStartsUTF16(asiUnits)
+		doc.src, doc.tree = rawSrc, newTree
 	}
 	doc.version = version
 	if doc.isKDM {
@@ -818,7 +873,7 @@ func (s *Server) refreshWorkspaceAndPublishLocked(doc *openDoc) error {
 			if od.isKDM || od.tree == nil {
 				continue
 			}
-			if err := fork.Put(od.path, overlay.Document{Language: s.lang, Source: od.tree.Source()}); err != nil {
+			if err := fork.Put(od.path, overlay.Document{Language: s.lang, Source: od.src}); err != nil {
 				fork.Close()
 				return err
 			}
@@ -1004,7 +1059,7 @@ func convertOutlineSymbols(tree *gts.Tree, syms []gts.OutlineSymbol) []DocumentS
 }
 
 func identNodeAtUTF16(doc *openDoc, pos Position, w *walk.Walker) *gts.Node {
-	cu := doc.offsetUTF16(pos)
+	cu := doc.treeOffsetUTF16(pos)
 	node := doc.tree.NamedDescendantForUTF16Range(cu, cu)
 	if (node == nil || w.Type(node) != "identifier") && cu > 0 {
 		if prev := doc.tree.NamedDescendantForUTF16Range(cu-1, cu-1); prev != nil && w.Type(prev) == "identifier" {
@@ -1037,7 +1092,7 @@ func (s *Server) definition(uri string, pos Position) (*Location, error) {
 	}
 	ident := w.Text(node)
 
-	// 1. Scoped identifier (`pkg_00::compute_fn0`, `core::clamp_i64`, or `Enum::Variant`) and struct field (`frame.seq`).
+	// 1. Scoped or qualified identifier (`pkg_00.compute_fn0`, `core.clamp_i64`, or `Enum.Variant`) and struct field (`frame.seq`).
 	if parent := node.Parent(); parent != nil {
 		switch w.Type(parent) {
 		case "scoped_identifier":
@@ -1058,8 +1113,23 @@ func (s *Server) definition(uri string, pos Position) (*Location, error) {
 		case "field_expr":
 			tg, fld := w.Field(parent, "target"), w.Field(parent, "field")
 			if fld == node && tg != nil {
+				objName := strings.TrimSpace(w.Text(tg))
+				isLocalShadow := false
 				if w.Type(tg) == "identifier" {
-					objName := w.Text(tg)
+					if fnNode := curEnclosingDecl(node, w); fnNode != nil {
+						if defNode, _ := findLocalInFn(fnNode, objName, tg.StartByte(), w); defNode != nil {
+							isLocalShadow = true
+						}
+					}
+				}
+				if !isLocalShadow {
+					if ed := s.resolveFileTypeLocked(doc.path, objName); ed != nil && ed.Kind == check.KindEnum {
+						for _, v := range ed.Variants {
+							if v.Name == ident {
+								return s.fileByteSpanToLocationLocked(ed.File, v.Byte, v.Byte+uint32(len(v.Name)), v.Line), nil
+							}
+						}
+					}
 					if target := s.resolveScopeExportLocked(doc.path, objName, ident); target != nil {
 						return s.fileByteSpanToLocationLocked(target.File, target.NameByte, target.NameEndB, target.NameLine), nil
 					}
@@ -1239,8 +1309,8 @@ func (s *Server) fileSourceLocked(path string) ([]byte, bool) {
 		return src, ok
 	}
 	uri := pathToURI(path)
-	if od, ok := s.openDocs[uri]; ok && od.tree != nil {
-		return od.tree.Source(), true
+	if od, ok := s.openDocs[uri]; ok && len(od.src) > 0 {
+		return od.src, true
 	}
 	if s.liveFork != nil {
 		if src, ok := s.liveFork.Source(path); ok {
@@ -1319,7 +1389,7 @@ func (s *Server) lookupPkgExportLocked(pkg, name string) *check.DeclHIR {
 			}
 		}
 	}
-	if strings.HasPrefix(pkg, "std::") {
+	if strings.HasPrefix(pkg, "std.") {
 		cat := s.getStdlibLocked()
 		if m, ok := cat.exports[pkg]; ok {
 			if id, ok := m[name]; ok {
@@ -1351,8 +1421,8 @@ func (s *Server) resolveScopeExportLocked(path, scope, name string) *check.DeclH
 		if d := s.lookupPkgExportLocked(scope, name); d != nil {
 			return d
 		}
-		if !strings.HasPrefix(scope, "std::") {
-			if d := s.lookupPkgExportLocked("std::"+scope, name); d != nil {
+		if !strings.HasPrefix(scope, "std.") {
+			if d := s.lookupPkgExportLocked("std."+scope, name); d != nil {
 				return d
 			}
 		}
@@ -1369,8 +1439,8 @@ func (s *Server) resolveFileMethodLocked(path, recvType, methodName string) *che
 		return nil
 	}
 	scope, name := "", base
-	if idx := strings.LastIndex(base, "::"); idx >= 0 {
-		scope, name = base[:idx], base[idx+2:]
+	if idx := strings.LastIndexByte(base, '.'); idx >= 0 {
+		scope, name = base[:idx], base[idx+1:]
 	}
 	key := name + "." + methodName
 	if d := s.resolveScopeExportLocked(path, scope, key); d != nil && d.Receiver != nil {
@@ -1395,8 +1465,8 @@ func (s *Server) resolveFileTypeLocked(path, typeName string) *check.DeclHIR {
 		return nil
 	}
 	scope, name := "", base
-	if idx := strings.LastIndex(base, "::"); idx >= 0 {
-		scope, name = base[:idx], base[idx+2:]
+	if idx := strings.LastIndexByte(base, '.'); idx >= 0 {
+		scope, name = base[:idx], base[idx+1:]
 	}
 	if d := s.resolveScopeExportLocked(path, scope, name); d != nil {
 		return d
@@ -1452,7 +1522,8 @@ func (s *Server) fileByteSpanToLocationLocked(file string, startB, endB uint32, 
 		}
 	}
 	if src, ok := s.fileSourceLocked(file); ok {
-		return &Location{URI: uri, Range: Range{Start: byteOffsetToUTF16Pos(src, int(startB)), End: byteOffsetToUTF16Pos(src, int(endB))}}
+		asiSrc := frontend.InsertSemicolons(src)
+		return &Location{URI: uri, Range: Range{Start: byteOffsetToUTF16Pos(asiSrc, int(startB)), End: byteOffsetToUTF16Pos(asiSrc, int(endB))}}
 	}
 	return &Location{URI: uri, Range: Range{Start: Position{Line: max(0, fallbackLine1-1), Character: 0}, End: Position{Line: max(0, fallbackLine1-1), Character: 1}}}
 }

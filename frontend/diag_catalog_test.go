@@ -126,7 +126,7 @@ func TestDiagCatalogGoodExamplesParseCleanly(t *testing.T) {
 			}
 			continue
 		}
-		tree, perr := parser.Parse([]byte(doc.GoodExample))
+		tree, perr := parser.Parse(frontend.InsertSemicolons([]byte(doc.GoodExample)))
 		if perr != nil {
 			t.Fatalf("%s GoodExample parse error: %v\n%s", doc.Code, perr, doc.GoodExample)
 		}
@@ -152,14 +152,14 @@ func TestDiagCatalogGoodExamplesParseCleanly(t *testing.T) {
 }
 
 func TestPhase15ASTParseAndFormatRoundTrip(t *testing.T) {
-	const src = `pkg leapfrog::syntax
+	const src = `pkg systems.syntax
 
 pub trait Eq {
-    fn eq(self: &Self, other: &Self) -> bool;
+    func eq(self: &Self, other: &Self) -> bool;
 }
 
 pub trait Display: Eq {
-    fn show(self: &Self) -> str {
+    func show(self: &Self) -> str {
         return "ok";
     }
 }
@@ -179,14 +179,14 @@ pub struct Mat<T, const R: usize, const C: usize> {
 
 @specialize
 impl Eq for Conn {
-    fn eq(self: &Conn, other: &Conn) -> bool {
+    func eq(self: &Conn, other: &Conn) -> bool {
         return true;
     }
 }
 
 impl Conn {
     @no_drop_alloc
-    fn drop(self: &mut Conn) {
+    func drop(self: &mut Conn) {
         return;
     }
 }
@@ -210,11 +210,11 @@ pub const MAX_VEL: f64 = 42.0;
 @prove_elided
 @atomic_step
 @budget(steps = 1000, stack = 4KiB, alloc = 0B)
-pub fn sort<T: Ord + Eq>(xs: []mut T) -> i64 ! (IoErr | ParseErr) {
+pub func sort<T: Ord + Eq>(xs: []mut T) -> i64 ! (IoErr | ParseErr) {
     return 0;
 }
 
-pub fn wrap(m: Mat<f32, 2, 3>) -> Mat<f32, 2, 3> ! WireErr {
+pub func wrap(m: Mat<f32, 2, 3>) -> Mat<f32, 2, 3> ! WireErr {
     return m;
 }
 `
@@ -276,9 +276,9 @@ pub fn wrap(m: Mat<f32, 2, 3>) -> Mat<f32, 2, 3> ! WireErr {
 		t.Fatalf("Format is not idempotent!\n--- Pass 1 ---\n%s\n--- Pass 2 ---\n%s", formatted1, formatted2)
 	}
 
-	// Verify exact catalog count = 99 (98 Phase 15 codes + KD4401).
-	if got := len(frontend.AllDiagDocs()); got != 99 {
-		t.Fatalf("expected 99 diag catalog docs, got %d", got)
+	// Verify exact catalog count = 100 (98 prior codes + KD4401 + KD2050).
+	if got := len(frontend.AllDiagDocs()); got != 100 {
+		t.Fatalf("expected 100 diag catalog docs, got %d", got)
 	}
 	if fix := frontend.SuggestFix("kd4401", "if secret_cond != 0 {"); fix == nil || fix.Code != "KD4401" || !strings.Contains(fix.PatchPreview, "ct_select") {
 		t.Fatalf("unexpected SuggestFix(KD4401): %+v", fix)

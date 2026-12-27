@@ -47,8 +47,8 @@ pub component Layout() {
 `)
 	mustWrite("index.kdm", `package site;
 
-pub @action fn create_order(email: str) uses /fs/orders:wo {
-  let _e: str = email;
+pub @action func create_order(email: str) uses /fs/orders:wo {
+  let _e: str = email
 }
 
 pub component Home() {

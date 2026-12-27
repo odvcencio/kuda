@@ -121,7 +121,7 @@ func (s *Server) inlayHints(uri string, rng *Range) ([]InlayHint, error) {
 			if nm == nil || body == nil {
 				return gts.WalkContinue
 			}
-			d := declByKey["fn:"+w.Text(nm)]
+			d := declByKey[string(check.KindFn)+":"+w.Text(nm)]
 			if d == nil || len(d.EffUses) == 0 {
 				return gts.WalkContinue
 			}

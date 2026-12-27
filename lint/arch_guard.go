@@ -45,6 +45,12 @@ func callName(expr frontend.Expr) string {
 	switch c := expr.(type) {
 	case *frontend.ScopedIdentExpr:
 		return c.FullName()
+	case *frontend.FieldExpr:
+		base := callName(c.Target)
+		if base == "" {
+			return ""
+		}
+		return base + "." + c.Field
 	case *frontend.IdentExpr:
 		return c.Name
 	default:
@@ -67,11 +73,14 @@ func stringLitVal(expr frontend.Expr) (string, bool) {
 }
 
 func isP9Prefix(name string) bool {
-	return strings.HasPrefix(name, "p9::") || strings.HasPrefix(name, "plan9::")
+	return strings.HasPrefix(name, "p9.") || strings.HasPrefix(name, "plan9.") ||
+		strings.HasPrefix(name, "p9::") || strings.HasPrefix(name, "plan9::")
 }
 
 func isP9Open(name string) bool {
-	return name == "p9::open" || name == "plan9::open" || strings.Contains(name, "GpuTree_open_")
+	return name == "p9.open" || name == "plan9.open" ||
+		name == "p9::open" || name == "plan9::open" ||
+		strings.Contains(name, "GpuTree_open_")
 }
 
 func isGPUPath(path string) bool {
@@ -94,7 +103,7 @@ func unwrapCallExpr(e frontend.Expr) *frontend.CallExpr {
 	return nil
 }
 
-// checkCoarseGPUBoundary enforces Watch-Out #1 (KD7001): no p9::*/plan9::* I/O
+// checkCoarseGPUBoundary enforces Watch-Out #1 (KD7001): no p9.*/plan9.* I/O
 // targeting /gpu inside a for/while loop (following constant path and FID aliases).
 func checkCoarseGPUBoundary(filename, fnName string, root *frontend.Block) []Finding {
 	gpuFids := make(map[string]bool)
@@ -317,7 +326,7 @@ func checkNoMemfsInPureFn(filename string, fn *frontend.FnDecl) []Finding {
 	}
 	var out []Finding
 	walkKDCalls(fn.Body, func(call *frontend.CallExpr, nm string, _ int) {
-		if strings.HasPrefix(nm, "memfs::") || isP9Prefix(nm) {
+		if strings.HasPrefix(nm, "memfs.") || strings.HasPrefix(nm, "memfs::") || isP9Prefix(nm) {
 			out = append(out, Finding{
 				Code:     "KD7003",
 				Rule:     "no-memfs-in-pure-algo",
@@ -883,7 +892,7 @@ func auditGoAndSelfhostNoMemfs(repoRoot string) (*Report, error) {
 						continue
 					}
 					walkKDCalls(fn.Body, func(c *frontend.CallExpr, nm string, _ int) {
-						if strings.HasPrefix(nm, "memfs::") {
+						if strings.HasPrefix(nm, "memfs.") || strings.HasPrefix(nm, "memfs::") {
 							rep.add(Finding{
 								Code:     "KD7003",
 								Rule:     "no-memfs-in-pure-algo",

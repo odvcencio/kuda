@@ -15,7 +15,7 @@ func TestTraitsMonomorphizationSpecializeAndLiveC23(t *testing.T) {
 	const foreignImplSrc = `
 pkg ext_impls
 impl Scorable for i64 {
-    fn score(self: &i64) -> i64 {
+    func score(self: &i64) -> i64 {
         return *self * 2;
     }
 }
@@ -29,18 +29,18 @@ impl Scorable for i64 {
 pkg trait_demo
 
 pub trait Scorable {
-    fn score(self: &Self) -> i64;
-    fn bonus(self: &Self) -> i64 {
+    func score(self: &Self) -> i64;
+    func bonus(self: &Self) -> i64 {
         return 1;
     }
 }
 
 pub trait Tag {
-    fn tag_id(self: &Self) -> i64;
+    func tag_id(self: &Self) -> i64;
 }
 
 impl<T> Tag for T {
-    fn tag_id(self: &T) -> i64 {
+    func tag_id(self: &T) -> i64 {
         return 1;
     }
 }
@@ -54,27 +54,27 @@ pub struct Vip {
 }
 
 impl Scorable for Item {
-    fn score(self: &Item) -> i64 {
+    func score(self: &Item) -> i64 {
         return self.val + self.bonus();
     }
 }
 
 @specialize
 impl Tag for Vip {
-    fn tag_id(self: &Vip) -> i64 {
+    func tag_id(self: &Vip) -> i64 {
         return 99;
     }
 }
 
-pub fn score_of<T: Scorable>(x: &T) -> i64 {
+pub func score_of<T: Scorable>(x: &T) -> i64 {
     return x.score();
 }
 
-pub fn tag_of<T: Tag>(x: &T) -> i64 {
+pub func tag_of<T: Tag>(x: &T) -> i64 {
     return x.tag_id();
 }
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let it = Item.{ val: 40i64 };
     let v = Vip.{ val: 7i64 };
     let n: i64 = 5i64;
@@ -162,7 +162,7 @@ func TestTraitsDiagnosticsKD2801ToKD2806(t *testing.T) {
 			want: "KD2801",
 			src: `
 pkg t2801
-trait Eq { fn eq(self: &Self, other: &Self) -> bool; }
+trait Eq { func eq(self: &Self, other: &Self) -> bool; }
 struct Id { v: u64 }
 impl Eq for Id {}
 `,
@@ -172,10 +172,10 @@ impl Eq for Id {}
 			want: "KD2802",
 			src: `
 pkg t2802
-trait Eq { fn eq(self: &Self, other: &Self) -> bool; }
+trait Eq { func eq(self: &Self, other: &Self) -> bool; }
 struct Raw { v: u64 }
-fn same<T: Eq>(a: &T, b: &T) -> bool { return a.eq(b); }
-pub fn main() -> i32 {
+func same<T: Eq>(a: &T, b: &T) -> bool { return a.eq(b); }
+pub func main() -> i32 {
     let a = Raw.{ v: 1u64 };
     let b = Raw.{ v: 1u64 };
     let _ok = same(&a, &b);
@@ -188,10 +188,10 @@ pub fn main() -> i32 {
 			want: "KD2803",
 			src: `
 pkg t2803
-trait Show { fn show(self: &Self) -> str; }
+trait Show { func show(self: &Self) -> str; }
 struct Id { v: u64 }
-impl Show for Id { fn show(self: &Id) -> str { return "a"; } }
-impl Show for Id { fn show(self: &Id) -> str { return "b"; } }
+impl Show for Id { func show(self: &Id) -> str { return "a"; } }
+impl Show for Id { func show(self: &Id) -> str { return "b"; } }
 `,
 		},
 		{
@@ -199,12 +199,12 @@ impl Show for Id { fn show(self: &Id) -> str { return "b"; } }
 			want: "KD2804",
 			src: `
 pkg t2804
-trait Hash { fn hash(self: &Self) -> u64; }
+trait Hash { func hash(self: &Self) -> u64; }
 struct K { v: u64 }
 @specialize
-impl Hash for K { fn hash(self: &K) -> u64 { return self.v; } }
+impl Hash for K { func hash(self: &K) -> u64 { return self.v; } }
 @specialize
-impl Hash for K { fn hash(self: &K) -> u64 { return 0u64; } }
+impl Hash for K { func hash(self: &K) -> u64 { return 0u64; } }
 `,
 		},
 		{
@@ -212,9 +212,9 @@ impl Hash for K { fn hash(self: &K) -> u64 { return 0u64; } }
 			want: "KD2805",
 			src: `
 pkg t2805
-trait Score { fn score(self: &Self) -> i64; }
+trait Score { func score(self: &Self) -> i64; }
 struct Item { s: i64 }
-impl Score for Item { fn score(self: &Item) -> f64 { return 0.0; } }
+impl Score for Item { func score(self: &Item) -> f64 { return 0.0; } }
 `,
 		},
 		{
@@ -222,9 +222,9 @@ impl Score for Item { fn score(self: &Item) -> f64 { return 0.0; } }
 			want: "KD2805",
 			src: `
 pkg t2805_mut
-trait Score { fn score(self: &Self) -> i64; }
+trait Score { func score(self: &Self) -> i64; }
 struct Item { s: i64 }
-impl Score for Item { fn score(self: &mut Item) -> i64 { return self.s; } }
+impl Score for Item { func score(self: &mut Item) -> i64 { return self.s; } }
 `,
 		},
 		{
@@ -259,13 +259,13 @@ trait B: A {}
 func TestTraitsCrossPackageAmbiguousImportKD2803(t *testing.T) {
 	const baseSrc = `
 pkg base
-trait Show { fn show(self: &Self) -> str; }
+trait Show { func show(self: &Self) -> str; }
 struct Id { v: u64 }
-impl Show for Id { fn show(self: &Id) -> str { return "local"; } }
+impl Show for Id { func show(self: &Id) -> str { return "local"; } }
 `
 	const impSrc = `
 pkg ext
-impl Show for Id { fn show(self: &Id) -> str { return "ext"; } }
+impl Show for Id { func show(self: &Id) -> str { return "ext"; } }
 `
 	baseFile, _, err := Parse("base.kd", []byte(baseSrc))
 	if err != nil {
@@ -284,12 +284,12 @@ impl Show for Id { fn show(self: &Id) -> str { return "ext"; } }
 func TestTraitsSupertraitBoundCheckKD2802(t *testing.T) {
 	const src = `
 pkg super_demo
-trait Eq { fn eq(self: &Self, other: &Self) -> bool; }
-trait Ord: Eq { fn lt(self: &Self, other: &Self) -> bool; }
+trait Eq { func eq(self: &Self, other: &Self) -> bool; }
+trait Ord: Eq { func lt(self: &Self, other: &Self) -> bool; }
 struct Val { n: i64 }
-impl Ord for Val { fn lt(self: &Val, other: &Val) -> bool { return self.n < other.n; } }
-fn min_of<T: Ord>(a: &T, b: &T) -> bool { return a.lt(b); }
-pub fn main() -> i32 {
+impl Ord for Val { func lt(self: &Val, other: &Val) -> bool { return self.n < other.n; } }
+func min_of<T: Ord>(a: &T, b: &T) -> bool { return a.lt(b); }
+pub func main() -> i32 {
     let a = Val.{ n: 1i64 };
     let b = Val.{ n: 2i64 };
     let _ok = min_of(&a, &b);

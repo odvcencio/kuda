@@ -102,7 +102,7 @@ func writeStructExplain(b *strings.Builder, s *ir.StructDef) {
 	for _, drv := range s.Derives {
 		switch drv {
 		case "Eq":
-			fmt.Fprintf(b, "fn %s_eq(a: %s, b: %s) -> bool {\n    return ", s.Name, s.Name, s.Name)
+			fmt.Fprintf(b, "func %s_eq(a: %s, b: %s) -> bool {\n    return ", s.Name, s.Name, s.Name)
 			for i, f := range s.Fields {
 				if i > 0 {
 					b.WriteString(" && ")
@@ -115,19 +115,19 @@ func writeStructExplain(b *strings.Builder, s *ir.StructDef) {
 			b.WriteString(";\n}\n")
 		case "Wire":
 			fmt.Fprintf(b, "const %s_WIRE_SIZE: usize = %d;\n", strings.ToUpper(s.Name), s.Size)
-			fmt.Fprintf(b, "fn %s_wire_size() -> u32 { return %d; }\n", s.Name, s.Size)
-			fmt.Fprintf(b, "fn %s_wire_align() -> u32 { return %d; }\n", s.Name, s.Align)
-			fmt.Fprintf(b, "fn %s_view(raw: []u8) -> !&%s {\n", s.Name, s.Name)
+			fmt.Fprintf(b, "func %s_wire_size() -> u32 { return %d; }\n", s.Name, s.Size)
+			fmt.Fprintf(b, "func %s_wire_align() -> u32 { return %d; }\n", s.Name, s.Align)
+			fmt.Fprintf(b, "func %s_view(raw: []u8) -> !&%s {\n", s.Name, s.Name)
 			fmt.Fprintf(b, "    if raw.len < %d { fail 22; }\n", s.Size)
 			fmt.Fprintf(b, "    return @at(%s, raw.ptr as u32);\n}\n", s.Name)
 		case "Debug":
-			fmt.Fprintf(b, "fn %s_debug() -> str { return %q; }\n", s.Name, structDebugSummary(s))
-			fmt.Fprintf(b, "fn %s_debug_fields() -> usize { return %d; }\n", s.Name, len(s.Fields))
+			fmt.Fprintf(b, "func %s_debug() -> str { return %q; }\n", s.Name, structDebugSummary(s))
+			fmt.Fprintf(b, "func %s_debug_fields() -> usize { return %d; }\n", s.Name, len(s.Fields))
 		case "Json":
-			fmt.Fprintf(b, "fn %s_to_json(v: %s, out: []mut u8) -> usize { /* zero-alloc JSON encoder */ }\n", s.Name, s.Name)
-			fmt.Fprintf(b, "fn %s_json_schema() -> str { return %q; }\n", s.Name, structJSONSchema(s))
+			fmt.Fprintf(b, "func %s_to_json(v: %s, out: []mut u8) -> usize { /* zero-alloc JSON encoder */ }\n", s.Name, s.Name)
+			fmt.Fprintf(b, "func %s_json_schema() -> str { return %q; }\n", s.Name, structJSONSchema(s))
 		case "Arbitrary":
-			fmt.Fprintf(b, "fn %s_arbitrary(seed: u64) -> %s { /* deterministic PRNG generator (%d fields) */ }\n",
+			fmt.Fprintf(b, "func %s_arbitrary(seed: u64) -> %s { /* deterministic PRNG generator (%d fields) */ }\n",
 				s.Name, s.Name, len(s.Fields))
 		case "ArbiterFact":
 			fmt.Fprintf(b, "// ArbiterFact schema: %s (%d zero-reflection fields)\n", s.Name, len(s.Fields))
@@ -150,22 +150,22 @@ func writeEnumExplain(b *strings.Builder, e *ir.EnumDef) {
 		for _, drv := range e.Derives {
 			switch drv {
 			case "Eq":
-				fmt.Fprintf(b, "fn %s_eq(a: %s, b: %s) -> bool { return (a as %s) == (b as %s); }\n",
+				fmt.Fprintf(b, "func %s_eq(a: %s, b: %s) -> bool { return (a as %s) == (b as %s); }\n",
 					e.Name, e.Name, e.Name, e.Repr, e.Repr)
 			case "Debug":
-				fmt.Fprintf(b, "fn %s_debug(v: %s) -> str { /* returns variant label */ }\n", e.Name, e.Name)
-				fmt.Fprintf(b, "fn %s_debug_fields() -> usize { return %d; }\n", e.Name, len(e.Variants))
+				fmt.Fprintf(b, "func %s_debug(v: %s) -> str { /* returns variant label */ }\n", e.Name, e.Name)
+				fmt.Fprintf(b, "func %s_debug_fields() -> usize { return %d; }\n", e.Name, len(e.Variants))
 			case "Json":
-				fmt.Fprintf(b, "fn %s_to_json(v: %s, out: []mut u8) -> usize { /* zero-alloc enum JSON encoder */ }\n", e.Name, e.Name)
+				fmt.Fprintf(b, "func %s_to_json(v: %s, out: []mut u8) -> usize { /* zero-alloc enum JSON encoder */ }\n", e.Name, e.Name)
 			}
 		}
 	}
 }
 
 func writeFuncExplain(b *strings.Builder, sig *FnSig) {
-	vis := "fn"
+	vis := "func"
 	if sig.Pub {
-		vis = "pub fn"
+		vis = "pub func"
 	}
 	params := make([]string, len(sig.Params))
 	for i, p := range sig.Params {

@@ -45,14 +45,14 @@ struct Mat<T, const R: usize, const C: usize> {
     data: [R]T,
 }
 
-fn matmul<T, const R: usize, const K: usize, const C: usize>(
+func matmul<T, const R: usize, const K: usize, const C: usize>(
     a: Mat<T, R, K>,
     b: Mat<T, K, C>,
 ) -> Mat<T, R, C> {
     return a;
 }
 
-pub fn run(a: Mat<f32, 2, 3>, b: Mat<f32, 3, 4>) -> Mat<f32, 2, 4> {
+pub func run(a: Mat<f32, 2, 3>, b: Mat<f32, 3, 4>) -> Mat<f32, 2, 4> {
     let out: Mat<f32, 2, 4> = matmul(a, b);
     return out;
 }
@@ -77,18 +77,18 @@ struct Mat<T, const R: usize, const C: usize> {
     data: [R]T,
 }
 
-fn matmul<T, const R: usize, const K: usize, const C: usize>(
+func matmul<T, const R: usize, const K: usize, const C: usize>(
     a: Mat<T, R, K>,
     b: Mat<T, K, C>,
 ) -> Mat<T, R, C> {
     return a;
 }
 
-pub fn bad_mul(a: Mat<f32, 2, 3>, b: Mat<f32, 4, 5>) -> Mat<f32, 2, 5> {
+pub func bad_mul(a: Mat<f32, 2, 3>, b: Mat<f32, 4, 5>) -> Mat<f32, 2, 5> {
     return matmul(a, b);
 }
 
-pub fn bad_arity(a: Mat<f32, 2>) -> i64 {
+pub func bad_arity(a: Mat<f32, 2>) -> i64 {
     return 0;
 }
 `
@@ -160,22 +160,22 @@ type Area = f64;
 @unit(USD)
 type Dollars = f64;
 
-pub fn speed(d: Meters, t: Seconds) -> Velocity {
+pub func speed(d: Meters, t: Seconds) -> Velocity {
     let v: Velocity = d / t;
     return v;
 }
 
-pub fn force(mass: Kilograms, d: Meters, t: Seconds) -> Newton {
+pub func force(mass: Kilograms, d: Meters, t: Seconds) -> Newton {
     let f: Newton = mass * d / (t * t);
     return f;
 }
 
-pub fn side(a: Area) -> Meters {
+pub func side(a: Area) -> Meters {
     let side_len: Meters = sqrt(a);
     return side_len;
 }
 
-pub fn total_usd(a: Dollars, b: Dollars) -> Dollars {
+pub func total_usd(a: Dollars, b: Dollars) -> Dollars {
     return a + b;
 }
 `
@@ -201,7 +201,7 @@ type Dollars = f64;
 @unit(EUR)
 type Euros = f64;
 
-pub fn mix_units(m: Meters, s: Seconds, u: Dollars, e: Euros, mo: Money, dur: Duration) -> f64 {
+pub func mix_units(m: Meters, s: Seconds, u: Dollars, e: Euros, mo: Money, dur: Duration) -> f64 {
     let bad1 = m + s;
     let bad2 = u + e;
     let bad3 = mo + dur;
@@ -226,7 +226,7 @@ pkg units_bad_trans
 @unit(m)
 type Meters = f64;
 
-pub fn bad_fn(d: Meters) -> f64 {
+pub func bad_fn(d: Meters) -> f64 {
     let a = sin(d);
     let b = sqrt(d);
     return a + b;
@@ -383,9 +383,9 @@ pub struct MsbHdr {
 const fs = require("fs");
 const exp = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2]))).exports;
 const mem = new Uint8Array(exp.memory.buffer);
-const call = (fn, bytes) => {
+const call = (func, bytes) => {
   mem.set(bytes, 1024);
-  return fn(BigInt(1024) | (BigInt(bytes.length) << 32n));
+  return func(BigInt(1024) | (BigInt(bytes.length) << 32n));
 };
 const checks = [
   ["lsb valid", call(exp.PacketHdr__validate_view, [0x25, 0x01, 0x34, 0x12]), 0],

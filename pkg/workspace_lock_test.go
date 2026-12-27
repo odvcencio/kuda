@@ -32,10 +32,10 @@ version = "0.2.0"
 `)
 	utilSrcPath = filepath.Join(utilDir, "src", "util.kd")
 	writeFile(t, utilSrcPath, `pkg util
-import std::core
+import std.core
 
-pub fn boost(x: i64) -> i64 {
-    return core::clamp_i64(x + 10, 0, 100);
+pub func boost(x: i64) -> i64 {
+    return core.clamp_i64(x + 10, 0, 100);
 }
 `)
 
@@ -50,14 +50,14 @@ util = { path = "../../libs/util" }
 enabled = ["c23"]
 `)
 	writeFile(t, filepath.Join(appDir, "src", "main.kd"), `pkg app_main
-import std::core
-import std::turboquant
+import std.core
+import std.turboquant
 import util
 
-pub fn main() -> i32 {
-    let b: i64 = util::boost(32);
-    let c: i64 = core::clamp_i64(b, 0, 50);
-    let q: i32 = turboquant::tq_quantize_q4_scalar(0.25);
+pub func main() -> i32 {
+    let b: i64 = util.boost(32);
+    let c: i64 = core.clamp_i64(b, 0, 50);
+    let q: i32 = turboquant.tq_quantize_q4_scalar(0.25);
     if c == 42 && q >= 0 {
         return 0;
     }
@@ -127,9 +127,9 @@ func TestWorkspaceRejectsDuplicatesAndCycles(t *testing.T) {
 members = ["a", "b"]
 `)
 	writeFile(t, filepath.Join(dupRoot, "a", DefaultManifestFile), "[package]\nname = \"same\"\n")
-	writeFile(t, filepath.Join(dupRoot, "a", "a.kd"), "pkg same\npub fn f() -> i32 { return 1; }\n")
+	writeFile(t, filepath.Join(dupRoot, "a", "a.kd"), "pkg same\npub func f() -> i32 { return 1; }\n")
 	writeFile(t, filepath.Join(dupRoot, "b", DefaultManifestFile), "[package]\nname = \"same\"\n")
-	writeFile(t, filepath.Join(dupRoot, "b", "b.kd"), "pkg same\npub fn g() -> i32 { return 2; }\n")
+	writeFile(t, filepath.Join(dupRoot, "b", "b.kd"), "pkg same\npub func g() -> i32 { return 2; }\n")
 	if _, err := LoadWorkspace(dupRoot); err == nil || !strings.Contains(err.Error(), "KD5011") {
 		t.Fatalf("expected KD5011 duplicate member error, got %v", err)
 	}
@@ -146,13 +146,13 @@ name = "m1"
 [dependencies]
 m2 = { path = "../m2" }
 `)
-	writeFile(t, filepath.Join(cycRoot, "m1", "m1.kd"), "pkg m1\npub fn f() -> i32 { return 1; }\n")
+	writeFile(t, filepath.Join(cycRoot, "m1", "m1.kd"), "pkg m1\npub func f() -> i32 { return 1; }\n")
 	writeFile(t, filepath.Join(cycRoot, "m2", DefaultManifestFile), `[package]
 name = "m2"
 [dependencies]
 m1 = { path = "../m1" }
 `)
-	writeFile(t, filepath.Join(cycRoot, "m2", "m2.kd"), "pkg m2\npub fn g() -> i32 { return 2; }\n")
+	writeFile(t, filepath.Join(cycRoot, "m2", "m2.kd"), "pkg m2\npub func g() -> i32 { return 2; }\n")
 	if _, err := LoadWorkspace(cycRoot); err == nil || !strings.Contains(err.Error(), "KD5001") {
 		t.Fatalf("expected KD5001 workspace cycle error, got %v", err)
 	}

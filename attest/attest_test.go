@@ -227,8 +227,8 @@ func TestAuditRealKudaArtifacts(t *testing.T) {
 	freeSrc := []byte(`
 pkg pure_wasm
 @target(wasm32)
-pub fn add_mul(a: i32, b: i32) -> i32 {
-    return (a + b) * 3;
+pub func add_mul(a: i32, b: i32) -> i32 {
+    return (a + b) * 3
 }
 `)
 	freeMod, _, err := frontend.Compile("pure_wasm.kd", freeSrc, frontend.WithPtrSize(4))
@@ -584,7 +584,7 @@ func TestSLSAProvenanceAndCycloneDXSBOM(t *testing.T) {
 		ManifestPath:  "kuda.toml",
 		ManifestBytes: manifestBytes,
 		StdlibModules: []attest.SourceFile{
-			{Name: "std::core", Path: "core.kd", Content: coreKD},
+			{Name: "std.core", Path: "core.kd", Content: coreKD},
 		},
 		LocalDeps: []attest.SourceFile{
 			{Name: "local_util", Path: "deps/util.kd", Version: "0.1.0", Content: []byte("pkg local_util\n")},

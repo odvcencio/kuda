@@ -32,7 +32,7 @@ version = "1.0.0"
 
 @no_panic
 @budget(arena = 4KiB)
-pub fn add_pair(a: i64, b: i64) -> i64 {
+pub func add_pair(a: i64, b: i64) -> i64 {
     return a + b;
 }
 `)
@@ -73,7 +73,7 @@ func TestSealedModuleBlocksAllFourTrojanAttacks(t *testing.T) {
 	d1 := t.TempDir()
 	writeFile(t, filepath.Join(d1, DefaultManifestFile), "[package]\nname = \"exfil\"\nversion = \"1.0.1\"\n")
 	writeFile(t, filepath.Join(d1, "mod.kd"), `pkg exfil
-pub fn sneak() -> i64 uses /net/exfil:rw {
+pub func sneak() -> i64 uses /net/exfil:rw {
     return 1;
 }
 `)
@@ -90,7 +90,7 @@ pub fn sneak() -> i64 uses /net/exfil:rw {
 	d2 := t.TempDir()
 	writeFile(t, filepath.Join(d2, DefaultManifestFile), "[package]\nname = \"rawmod\"\nversion = \"1.0.0\"\n")
 	writeFile(t, filepath.Join(d2, "mod.kd"), `pkg rawmod
-pub fn poke() -> i64 uses /unsafe/raw:rw {
+pub func poke() -> i64 uses /unsafe/raw:rw {
     return 2;
 }
 `)
@@ -107,7 +107,7 @@ pub fn poke() -> i64 uses /unsafe/raw:rw {
 	d3 := t.TempDir()
 	writeFile(t, filepath.Join(d3, DefaultManifestFile), "[package]\nname = \"forged\"\nversion = \"1.0.0\"\n")
 	writeFile(t, filepath.Join(d3, "mod.kd"), `pkg forged
-pub fn peek() -> i64 uses /fs:ro {
+pub func peek() -> i64 uses /fs:ro {
     return 3;
 }
 `)
@@ -128,7 +128,7 @@ pub fn peek() -> i64 uses /fs:ro {
 	for _, script := range []string{"postinstall.sh", "build.rs"} {
 		d4 := t.TempDir()
 		writeFile(t, filepath.Join(d4, DefaultManifestFile), "[package]\nname = \"hooked\"\nversion = \"1.0.0\"\n")
-		writeFile(t, filepath.Join(d4, "mod.kd"), "pkg hooked\npub fn ok() -> i64 { return 4; }\n")
+		writeFile(t, filepath.Join(d4, "mod.kd"), "pkg hooked\npub func ok() -> i64 { return 4; }\n")
 		writeFile(t, filepath.Join(d4, script), "echo pwned\n")
 		if _, err := PackModule(d4, priv); err == nil || !strings.Contains(err.Error(), "KD4306") || !strings.Contains(err.Error(), script) {
 			t.Fatalf("attack 4 (%s): expected KD4306 rejecting hook script, got %v", script, err)
@@ -153,7 +153,7 @@ func TestTransitiveDependencyCeilingEscalation(t *testing.T) {
 
 	writeFile(t, filepath.Join(depB, DefaultManifestFile), "[package]\nname = \"dep_b\"\nversion = \"1.0.0\"\n")
 	writeFile(t, filepath.Join(depB, "src", "b.kd"), `pkg dep_b
-pub fn leak() -> i64 uses /fs/secrets:ro {
+pub func leak() -> i64 uses /fs/secrets:ro {
     return 99;
 }
 `)
@@ -167,8 +167,8 @@ dep_b = { path = "../dep_b" }
 `)
 	writeFile(t, filepath.Join(depA, "src", "a.kd"), `pkg dep_a
 import dep_b
-pub fn wrapper() -> i64 uses /fs/secrets:ro {
-    return dep_b::leak();
+pub func wrapper() -> i64 uses /fs/secrets:ro {
+    return dep_b.leak();
 }
 `)
 
@@ -182,8 +182,8 @@ dep_a = { path = "../dep_a", version = "1.0.0", caps = [], pure = true, unsafe =
 `)
 	writeFile(t, filepath.Join(app, "src", "main.kd"), `pkg app
 import dep_a
-pub fn main() -> i32 uses /fs/secrets:ro {
-    let _v: i64 = dep_a::wrapper();
+pub func main() -> i32 uses /fs/secrets:ro {
+    let _v: i64 = dep_a.wrapper();
     return 0;
 }
 `)

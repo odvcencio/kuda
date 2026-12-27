@@ -75,7 +75,7 @@ mathlib = { path = "../mathlib", version = "1.0.0", pure = true, caps = [] }
 storage = { path = "../storage", version = "1.2.0", caps = ["/fs:rw"] }
 lowlevel = { path = "../lowlevel", version = "0.3.0", caps = ["/unsafe/raw:rw"], unsafe = true }
 `
-	const srcPayload = "pkg demo_app\npub fn main() -> i32 { return 0; }\n"
+	const srcPayload = "pkg demo_app\npub func main() -> i32 { return 0; }\n"
 	wantSHA := sha256.Sum256([]byte(srcPayload))
 	var shaBytesLit strings.Builder
 	shaBytesLit.WriteString("[")
@@ -94,16 +94,16 @@ lowlevel = { path = "../lowlevel", version = "0.3.0", caps = ["/unsafe/raw:rw"],
 	}
 
 	driverKD := fmt.Sprintf(`
-pub fn main() -> i32 {
+pub func main() -> i32 {
     // 1. Parse rich kuda.toml manifest.
-    let m: []u8 = str::as_bytes(%q);
+    let m: []u8 = str.as_bytes(%q);
     let sum: ManifestSummary = pkg_parse_manifest(m);
     if !sum.ok || sum.err_code != PKG_OK { return 1; }
     if sum.member_count != 2 || sum.dep_count != 3 || sum.target_count != 2 { return 2; }
     if sum.caps_mask != (PKG_CAP_FS_RO | PKG_CAP_CLOCK_RO) { return 3; }
 
     // 2. Parse real examples/kdgrep/kuda.toml.
-    let km: []u8 = str::as_bytes(%q);
+    let km: []u8 = str.as_bytes(%q);
     let ksum: ManifestSummary = pkg_parse_manifest(km);
     if !ksum.ok || ksum.target_count != 1 { return 4; }
     // Restore demo_app slabs for ceiling checks.
@@ -145,11 +145,11 @@ pub fn main() -> i32 {
     if cyc.ok || cyc.err_code != PKG_ERR_CYCLE { return 22; }
 
     // 6. SHA-256 lockfile digest verification + 1-byte tamper detection (KD5010).
-    let payload: []u8 = str::as_bytes(%q);
+    let payload: []u8 = str.as_bytes(%q);
     let expected: [32]u8 = %s;
     if pkg_verify_sha256(payload, expected) != PKG_OK { return 23; }
     if pkg_sha_word(0) != %du32 { return 25; }
-    let tampered: []u8 = str::as_bytes(%q);
+    let tampered: []u8 = str.as_bytes(%q);
     if pkg_verify_sha256(tampered, expected) != PKG_ERR_TAMPER { return 24; }
 
     println("PKG_OK deps={} members={} topo={},{},{},{} cycle={} cap={} unsafe={} tamper={}",
@@ -158,7 +158,7 @@ pub fn main() -> i32 {
         cyc.err_code, PKG_ERR_CAP_ESC, PKG_ERR_UNSAFE, PKG_ERR_TAMPER);
     return 0;
 }
-`, sampleToml, string(kdgrepToml), srcPayload, shaBytesLit.String(), binary.BigEndian.Uint32(wantSHA[:4]), "pkg demo_app\npub fn main() -> i32 { return 1; }\n")
+`, sampleToml, string(kdgrepToml), srcPayload, shaBytesLit.String(), binary.BigEndian.Uint32(wantSHA[:4]), "pkg demo_app\npub func main() -> i32 { return 1; }\n")
 
 	// Note: driver uses println for human-readable assertion output, while pure pkg_* funcs keep syscall: null.
 	combined := string(srcKD) + "\n" + driverKD

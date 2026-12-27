@@ -197,9 +197,9 @@ func TestWindowsAndDarwinConcurrencyCrossCompile(t *testing.T) {
 	}
 	const src = `
 pkg conc_xplat
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let ch: chan<i64> = chan<i64>(4);
-    let mut got: i64 = 0;
+    var got: i64 = 0;
     par {
         { ch <- 42; }
         { got = <-ch; }

@@ -328,7 +328,7 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 			} else {
 				ty = ir.TyInvalid
 			}
-			val = &ir.ConstNull{Ty: ty}
+			val = zeroExprForType(ty)
 		} else {
 			val = l.lowerExpr(fc, s.Value)
 			ty = val.Type()
@@ -1405,12 +1405,43 @@ func (l *lowerer) lowerValueBlock(fc *fnLowerCtx, b *Block, targetLocalID int) [
 }
 
 func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Expr {
+	if ic, ok := l.cf.InterpCalls[ex]; ok {
+		off := l.mod.AddData([]byte(ic.Format))
+		args := make([]ir.Expr, 1+len(ic.Args))
+		args[0] = &ir.ConstStr{Val: ic.Format, DataOff: off}
+		for i, a := range ic.Args {
+			args[1+i] = l.lowerExpr(fc, a)
+		}
+		if id, ok := ex.Callee.(*IdentExpr); ok {
+			return &ir.Call{FuncName: id.Name, Args: args, Ty: ty}
+		}
+		if sc, ok := ex.Callee.(*ScopedIdentExpr); ok {
+			return &ir.Call{FuncName: sc.FullName(), Args: args, Ty: ty}
+		}
+	}
 	args := make([]ir.Expr, len(ex.Args))
 	for i, a := range ex.Args {
 		args[i] = l.lowerExpr(fc, a)
 	}
 	if fe, ok := ex.Callee.(*FieldExpr); ok {
 		obj := l.lowerExpr(fc, fe.Target)
+		if obj.Type().Kind == ir.TypeStr {
+			switch fe.Field {
+			case "bytes":
+				return &ir.Call{FuncName: "str::as_bytes", Args: []ir.Expr{obj}, Ty: ir.TySliceU8}
+			case "contains":
+				return &ir.Call{FuncName: "str::contains", Args: []ir.Expr{obj, args[0]}, Ty: ir.TyBool}
+			case "starts_with":
+				return &ir.Call{FuncName: "str::starts_with", Args: []ir.Expr{obj, args[0]}, Ty: ir.TyBool}
+			case "ends_with":
+				return l.lowerStrEndsWith(fc, ex.Pos, obj, args[0])
+			case "trim":
+				return l.lowerStrTrim(fc, ex.Pos, obj)
+			}
+		}
+		if obj.Type().Kind == ir.TypeSlice && obj.Type().Elem != nil && obj.Type().Elem.Kind == ir.TypeU8 && fe.Field == "as_str" {
+			return &ir.Call{FuncName: "str::from_bytes", Args: []ir.Expr{obj}, Ty: ir.TyStr}
+		}
 		switch fe.Field {
 		case "as_u64", "as_i64", "as_u32", "as_usize":
 			return &ir.Cast{Src: obj, DstTy: ty}
@@ -1510,6 +1541,122 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		return &ir.Call{FuncName: id.Name, IsExtern: isExt, Args: args, Ty: ty}
 	}
 	return &ir.HostCallValue{Callee: l.lowerExpr(fc, ex.Callee), Args: args, Ty: ty}
+}
+
+func (l *lowerer) lowerStrTrim(fc *fnLowerCtx, pos ir.Pos, obj ir.Expr) ir.Expr {
+	sID := fc.allocLocal("__tr_s", ir.TyStr, false)
+	loID := fc.allocLocal("__tr_lo", ir.TyUsize, true)
+	hiID := fc.allocLocal("__tr_hi", ir.TyUsize, true)
+	cID := fc.allocLocal("__tr_c", ir.TyU8, true)
+	sRef := &ir.LocalGet{LocalID: sID, Ty: ir.TyStr}
+	loRef := &ir.LocalGet{LocalID: loID, Ty: ir.TyUsize}
+	hiRef := &ir.LocalGet{LocalID: hiID, Ty: ir.TyUsize}
+	cRef := &ir.LocalGet{LocalID: cID, Ty: ir.TyU8}
+	isWS := func(ch ir.Expr) ir.Expr {
+		eq := func(v uint64) ir.Expr {
+			return &ir.Binary{Op: "==", Left: ch, Right: &ir.ConstInt{Ty: ir.TyU8, Val: v}, Ty: ir.TyBool}
+		}
+		return &ir.Binary{
+			Op:    "||",
+			Left:  &ir.Binary{Op: "||", Left: eq(' '), Right: eq('\t'), Ty: ir.TyBool},
+			Right: &ir.Binary{Op: "||", Left: eq('\r'), Right: eq('\n'), Ty: ir.TyBool},
+			Ty:    ir.TyBool,
+		}
+	}
+	fc.preStmts = append(fc.preStmts,
+		&ir.LocalSet{Pos: pos, LocalID: sID, Val: obj},
+		&ir.LocalSet{Pos: pos, LocalID: loID, Val: &ir.ConstInt{Ty: ir.TyUsize, Val: 0}},
+		&ir.LocalSet{Pos: pos, LocalID: hiID, Val: &ir.SliceLen{Slice: sRef}},
+		&ir.While{
+			Pos:  pos,
+			Cond: &ir.Binary{Op: "<", Left: loRef, Right: hiRef, Ty: ir.TyBool},
+			Body: []ir.Stmt{
+				&ir.LocalSet{Pos: pos, LocalID: cID, Val: &ir.IndexGet{Base: sRef, Index: loRef, Ty: ir.TyU8}},
+				&ir.If{
+					Pos:  pos,
+					Cond: isWS(cRef),
+					Then: []ir.Stmt{&ir.LocalSet{Pos: pos, LocalID: loID, Val: &ir.Binary{Op: "+", Left: loRef, Right: &ir.ConstInt{Ty: ir.TyUsize, Val: 1}, Ty: ir.TyUsize}}},
+					Else: []ir.Stmt{&ir.Break{Pos: pos}},
+				},
+			},
+		},
+		&ir.While{
+			Pos:  pos,
+			Cond: &ir.Binary{Op: ">", Left: hiRef, Right: loRef, Ty: ir.TyBool},
+			Body: []ir.Stmt{
+				&ir.LocalSet{Pos: pos, LocalID: cID, Val: &ir.IndexGet{Base: sRef, Index: &ir.Binary{Op: "-", Left: hiRef, Right: &ir.ConstInt{Ty: ir.TyUsize, Val: 1}, Ty: ir.TyUsize}, Ty: ir.TyU8}},
+				&ir.If{
+					Pos:  pos,
+					Cond: isWS(cRef),
+					Then: []ir.Stmt{&ir.LocalSet{Pos: pos, LocalID: hiID, Val: &ir.Binary{Op: "-", Left: hiRef, Right: &ir.ConstInt{Ty: ir.TyUsize, Val: 1}, Ty: ir.TyUsize}}},
+					Else: []ir.Stmt{&ir.Break{Pos: pos}},
+				},
+			},
+		},
+	)
+	return &ir.SliceSub{Slice: sRef, Start: loRef, End: hiRef, Ty: ir.TyStr}
+}
+
+func (l *lowerer) lowerStrEndsWith(fc *fnLowerCtx, pos ir.Pos, sObj, sufObj ir.Expr) ir.Expr {
+	sID := fc.allocLocal("__ew_s", ir.TyStr, false)
+	sufID := fc.allocLocal("__ew_suf", ir.TyStr, false)
+	okID := fc.allocLocal("__ew_ok", ir.TyBool, true)
+	offID := fc.allocLocal("__ew_off", ir.TyUsize, false)
+	iID := fc.allocLocal("__ew_i", ir.TyUsize, false)
+	sRef := &ir.LocalGet{LocalID: sID, Ty: ir.TyStr}
+	sufRef := &ir.LocalGet{LocalID: sufID, Ty: ir.TyStr}
+	offRef := &ir.LocalGet{LocalID: offID, Ty: ir.TyUsize}
+	iRef := &ir.LocalGet{LocalID: iID, Ty: ir.TyUsize}
+	fc.preStmts = append(fc.preStmts,
+		&ir.LocalSet{Pos: pos, LocalID: sID, Val: sObj},
+		&ir.LocalSet{Pos: pos, LocalID: sufID, Val: sufObj},
+		&ir.LocalSet{Pos: pos, LocalID: okID, Val: &ir.ConstBool{Val: false}},
+		&ir.If{
+			Pos:  pos,
+			Cond: &ir.Binary{Op: ">=", Left: &ir.SliceLen{Slice: sRef}, Right: &ir.SliceLen{Slice: sufRef}, Ty: ir.TyBool},
+			Then: []ir.Stmt{
+				&ir.LocalSet{Pos: pos, LocalID: offID, Val: &ir.Binary{Op: "-", Left: &ir.SliceLen{Slice: sRef}, Right: &ir.SliceLen{Slice: sufRef}, Ty: ir.TyUsize}},
+				&ir.LocalSet{Pos: pos, LocalID: okID, Val: &ir.ConstBool{Val: true}},
+				&ir.ForRange{
+					Pos:    pos,
+					ItemID: iID,
+					Start:  &ir.ConstInt{Ty: ir.TyUsize, Val: 0},
+					End:    &ir.SliceLen{Slice: sufRef},
+					Body: []ir.Stmt{
+						&ir.If{
+							Pos: pos,
+							Cond: &ir.Binary{
+								Op:    "!=",
+								Left:  &ir.IndexGet{Base: sRef, Index: &ir.Binary{Op: "+", Left: offRef, Right: iRef, Ty: ir.TyUsize}, Ty: ir.TyU8},
+								Right: &ir.IndexGet{Base: sufRef, Index: iRef, Ty: ir.TyU8},
+								Ty:    ir.TyBool,
+							},
+							Then: []ir.Stmt{
+								&ir.LocalSet{Pos: pos, LocalID: okID, Val: &ir.ConstBool{Val: false}},
+								&ir.Break{Pos: pos},
+							},
+						},
+					},
+				},
+			},
+		},
+	)
+	return &ir.LocalGet{LocalID: okID, Ty: ir.TyBool}
+}
+
+func zeroExprForType(ty ir.Type) ir.Expr {
+	switch {
+	case ty.IsInteger() || ty.IsUnit() || ty.Kind == ir.TypeEnum:
+		return &ir.ConstInt{Ty: ty, Val: 0}
+	case ty.IsFloat():
+		return &ir.ConstFloat{Ty: ty, Val: 0}
+	case ty.Kind == ir.TypeBool:
+		return &ir.ConstBool{Val: false}
+	case ty.Kind == ir.TypeStr:
+		return &ir.ConstStr{Val: ""}
+	default:
+		return &ir.ConstNull{Ty: ty}
+	}
 }
 
 func (l *lowerer) resolveTypeRef(tr *TypeRef) ir.Type {

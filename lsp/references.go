@@ -8,6 +8,7 @@ import (
 	gts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/taproot/walk"
 	"github.com/odvcencio/kuda/check"
+	"github.com/odvcencio/kuda/frontend"
 )
 
 type PrepareRenameResult struct {
@@ -40,15 +41,35 @@ func (s *Server) resolveTargetAtLocked(doc *openDoc, pos Position) (*resolvedTar
 	}
 	ident := w.Text(node)
 
-	// 1. Scoped identifier (`pkg::fn` or `Enum::Variant`).
-	if parent := node.Parent(); parent != nil && w.Type(parent) == "scoped_identifier" {
-		sc, nm := w.Field(parent, "scope"), w.Field(parent, "name")
-		if nm == node && sc != nil {
-			scopeStr := strings.TrimSpace(w.Text(sc))
-			if target := s.resolveScopeExportLocked(doc.path, scopeStr, ident); target != nil {
-				return &resolvedTarget{name: target.Name, decl: target}, node, nil
+	// 1. Scoped or qualified identifier (`pkg.func` or `Enum.Variant`).
+	if parent := node.Parent(); parent != nil {
+		pt := w.Type(parent)
+		if pt == "scoped_identifier" || pt == "field_expr" {
+			var sc, nm *gts.Node
+			if pt == "scoped_identifier" {
+				sc, nm = w.Field(parent, "scope"), w.Field(parent, "name")
+			} else {
+				sc, nm = w.Field(parent, "target"), w.Field(parent, "field")
 			}
-			return nil, node, nil
+			if nm == node && sc != nil {
+				scopeStr := strings.TrimSpace(w.Text(sc))
+				isLocalShadow := false
+				if pt == "field_expr" && w.Type(sc) == "identifier" {
+					if fnNode := curEnclosingDecl(node, w); fnNode != nil {
+						if defNode, _ := findLocalInFn(fnNode, scopeStr, sc.StartByte(), w); defNode != nil {
+							isLocalShadow = true
+						}
+					}
+				}
+				if !isLocalShadow {
+					if target := s.resolveScopeExportLocked(doc.path, scopeStr, ident); target != nil {
+						return &resolvedTarget{name: target.Name, decl: target}, node, nil
+					}
+				}
+				if pt == "scoped_identifier" {
+					return nil, node, nil
+				}
+			}
 		}
 	}
 
@@ -143,8 +164,10 @@ func (s *Server) collectReferencesLocked(target *resolvedTarget, includeDecl boo
 		release := false
 		if od, open := s.openDocs[uri]; open && od.tree != nil {
 			tree = od.tree
+			src = od.tree.Source()
 		} else {
 			var err error
+			src = frontend.InsertSemicolons(src)
 			tree, err = s.pool.Parse(src)
 			if err != nil || tree == nil {
 				continue
@@ -166,6 +189,35 @@ func (s *Server) collectReferencesLocked(target *resolvedTarget, includeDecl boo
 			if w.Type(n) != "identifier" || w.Text(n) != td.Name {
 				return gts.WalkContinue
 			}
+			parent := n.Parent()
+			if parent != nil {
+				pt := w.Type(parent)
+				if (pt == "scoped_identifier" && w.Field(parent, "name") == n) ||
+					(pt == "field_expr" && w.Field(parent, "field") == n) {
+					var scNode *gts.Node
+					if pt == "scoped_identifier" {
+						scNode = w.Field(parent, "scope")
+					} else {
+						scNode = w.Field(parent, "target")
+					}
+					if scNode == nil {
+						return gts.WalkContinue
+					}
+					sc := strings.TrimSpace(w.Text(scNode))
+					matched := sc == td.Package
+					for _, al := range pkgAliases {
+						if sc == al {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						return gts.WalkContinue
+					}
+					out = append(out, Location{URI: uri, Range: byteRangeToUTF16Range(src, tree, n.StartByte(), n.EndByte())})
+					return gts.WalkContinue
+				}
+			}
 			if isNonBindingRefParent(n, w) {
 				return gts.WalkContinue
 			}
@@ -178,22 +230,6 @@ func (s *Server) collectReferencesLocked(target *resolvedTarget, includeDecl boo
 			}
 			// Skip unrelated declarations of the same name.
 			if isTopLevelDeclNameNode(n, w) {
-				return gts.WalkContinue
-			}
-			parent := n.Parent()
-			if parent != nil && w.Type(parent) == "scoped_identifier" && w.Field(parent, "name") == n {
-				sc := strings.TrimSpace(w.Text(w.Field(parent, "scope")))
-				matched := sc == td.Package
-				for _, al := range pkgAliases {
-					if sc == al {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					return gts.WalkContinue
-				}
-				out = append(out, Location{URI: uri, Range: byteRangeToUTF16Range(src, tree, n.StartByte(), n.EndByte())})
 				return gts.WalkContinue
 			}
 			if !samePkg {
@@ -347,7 +383,7 @@ func (s *Server) workspaceSymbols(query string) []SymbolInformation {
 	for _, d := range s.allDeclsLocked(true) {
 		sc, ok := fuzzyScore(strings.ToLower(d.Name), q)
 		if !ok {
-			if fullSc, ok2 := fuzzyScore(strings.ToLower(d.Package+"::"+d.Name), q); ok2 {
+			if fullSc, ok2 := fuzzyScore(strings.ToLower(d.Package+"."+d.Name), q); ok2 {
 				sc = fullSc + 100
 			} else {
 				continue

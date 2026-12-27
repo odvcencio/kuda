@@ -44,56 +44,56 @@ pub enum Event {
     Tick(u32, i64),
 }
 
-pub fn read_globals_check() -> i64 {
+pub func read_globals_check() -> i64 {
     if !g_flag || g_neg != -7 || g_big != 1311768467463790320 || g_pi != 3.25 || g_label != "delta" {
         return -1;
     }
     return (g_big as i64) + (g_neg as i64);
 }
 
-pub fn make_and_tag_event(kind: u32, seq: u32, delta: i64) -> u32 {
-    let mut e: Event = Event::Stop;
+pub func make_and_tag_event(kind: u32, seq: u32, delta: i64) -> u32 {
+    var e: Event = Event.Stop;
     if kind != 0u32 {
-        e = Event::Tick(seq, delta);
+        e = Event.Tick(seq, delta);
     }
     match e {
-        Event::Stop => { return 0u32; }
-        Event::Tick(s, d) => { return s + (d as u32); }
+        Event.Stop => { return 0u32; }
+        Event.Tick(s, d) => { return s + (d as u32); }
     }
 }
 
-fn write_u32_tag(dst: []mut u8, tag: u32) {
-    wire::put_u32le(dst, tag);
+func write_u32_tag(dst: []mut u8, tag: u32) {
+    wire.put_u32le(dst, tag);
 }
 
-pub fn write_and_read_frame(tag: u32) -> u32 {
+pub func write_and_read_frame(tag: u32) -> u32 {
     write_u32_tag(g_buf.data, tag);
-    return wire::u32le(g_buf.data);
+    return wire.u32le(g_buf.data);
 }
 
-pub fn catalog_count(oid: u32) -> u32 {
+pub func catalog_count(oid: u32) -> u32 {
     if oid == 100u32 {
         return 4u32;
     }
     return 0u32;
 }
 
-pub fn catalog_has_index(oid: u32) -> bool {
+pub func catalog_has_index(oid: u32) -> bool {
     return catalog_count(oid) > 0u32;
 }
 
-pub fn run_tx_cycle() -> !TxState {
-    let mut s: TxState = TxState_initial();
-    s = TxState_transition(s, TxState::Prepared)?;
-    s = TxState_transition(s, TxState::Committed)?;
+pub func run_tx_cycle() -> !TxState {
+    var s: TxState = TxState_initial();
+    s = TxState_transition(s, TxState.Prepared)?;
+    s = TxState_transition(s, TxState.Committed)?;
     return s;
 }
 
-pub fn run_pg_step() -> !PgState {
-    let mut s: PgState = PgState_initial();
-    s = PgState_transition(s, PgState::Ready)?;
-    s = PgState_transition(s, PgState::Query)?;
-    s = PgState_transition(s, PgState::Sync)?;
+pub func run_pg_step() -> !PgState {
+    var s: PgState = PgState_initial();
+    s = PgState_transition(s, PgState.Ready)?;
+    s = PgState_transition(s, PgState.Query)?;
+    s = PgState_transition(s, PgState.Sync)?;
     return s;
 }
 `

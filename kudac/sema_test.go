@@ -19,15 +19,16 @@ import (
 )
 
 const semaDriverKD = `
-fn sema_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
+func sema_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     arena file_arena(262144) {
-        let src: []u8 = fs::read_file(file_arena, fpath)?;
+        let raw_src: []u8 = fs.read_file(file_arena, fpath)?
+        let src: []u8 = asi_normalize(raw_src)
         let s: SemaSummary = sema_check_from_src(blob_raw, src);
         println("OK={} SYMS={} ERR={} WARN={} FN={} WIRE={} FSM={} CAPS={} CALLS={} DUP={} CAPERR={} ATTR={} DIG={}",
             s.ok, s.sym_count, s.error_count, s.warning_count, s.fn_checked,
             s.wire_checked, s.fsm_checked, s.cap_entries, s.call_edges,
             s.dup_errors, s.cap_errors, s.attr_errors, s.digest);
-        let mut i: u32 = 0u32;
+        var i: u32 = 0u32;
         while i < sema_diag_count() {
             println("DIAG code={} byte={}", sema_diag_code_at(i), sema_diag_byte_at(i));
             i = i + 1u32;
@@ -36,22 +37,22 @@ fn sema_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     return 0;
 }
 
-pub fn main() -> i32 uses /fs:ro {
-    if os::argc() < 3 {
+pub func main() -> i32 uses /fs:ro {
+    if os.argc() < 3 {
         eprintln("usage: sema_driver <blob> <file>...");
         return 2;
     }
     arena blob_arena(524288) {
-        let blob_path: str = os::argv(1);
-        let blob_raw: []u8 = fs::read_file(blob_arena, blob_path)?;
+        let blob_path: str = os.argv(1);
+        let blob_raw: []u8 = fs.read_file(blob_arena, blob_path)?;
         let rc: i32 = gtsv3_load(blob_raw);
         if rc != 0 {
             eprintln("gtsv3_load failed: {}", rc);
             return 3;
         }
-        let mut fi: usize = 2usize;
-        while fi < os::argc() {
-            let fpath: str = os::argv(fi);
+        var fi: usize = 2usize;
+        while fi < os.argc() {
+            let fpath: str = os.argv(fi);
             let _ok: i32 = sema_one(blob_raw, fpath)?;
             fi = fi + 1usize;
         }
@@ -186,16 +187,16 @@ func TestSemaPureKuda(t *testing.T) {
 			name:     "dup_decl_kd2001.kd",
 			wantCode: "2001",
 			src: `pkg neg_dup
-pub fn alpha() -> i32 { return 1; }
-pub fn alpha() -> i32 { return 2; }
+pub func alpha() -> i32 { return 1; }
+pub func alpha() -> i32 { return 2; }
 `,
 		},
 		{
 			name:     "cap_missing_kd4201.kd",
 			wantCode: "4201",
 			src: `pkg neg_cap
-extern "c" fn write_log(fd: i32) -> i32 uses /fs/journal:wo;
-pub fn pure_caller() -> i32 {
+extern "c" func write_log(fd: i32) -> i32 uses /fs/journal:wo;
+pub func pure_caller() -> i32 {
     return write_log(1);
 }
 `,

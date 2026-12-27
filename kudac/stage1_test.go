@@ -35,42 +35,42 @@ enum Phase: i32 {
     Done = 2,
 }
 
-fn next_phase(p: Phase, go_next: bool) -> Phase {
+func next_phase(p: Phase, go_next: bool) -> Phase {
     return match p {
-        Phase::Idle => {
+        Phase.Idle => {
             if go_next {
-                return Phase::Running;
+                return Phase.Running;
             }
-            return Phase::Idle;
+            return Phase.Idle;
         },
-        Phase::Running => {
+        Phase.Running => {
             if go_next {
-                return Phase::Done;
+                return Phase.Done;
             }
-            return Phase::Running;
+            return Phase.Running;
         },
-        Phase::Done => Phase::Idle,
-        _ => Phase::Running,
+        Phase.Done => Phase.Idle,
+        _ => Phase.Running,
     };
 }
 
-fn make_point(x: i64, y: i64) -> Point {
+func make_point(x: i64, y: i64) -> Point {
     return Point.{ x: x, y: y };
 }
 
-fn shift_point(p: Point, dx: i64, dy: i64) -> Point {
-    let mut q: Point = p;
+func shift_point(p: Point, dx: i64, dy: i64) -> Point {
+    var q: Point = p;
     q.x += dx;
     q.y += dy;
     return q;
 }
 
-fn mix4(a: i64, b: i64, c: i64, d: i64) -> i64 {
+func mix4(a: i64, b: i64, c: i64, d: i64) -> i64 {
     return (a * FACTOR) + (b * 2) + c - d;
 }
 
-fn sum_bytes(buf: []u8) -> u64 {
-    let mut acc: u64 = 0u64;
+func sum_bytes(buf: []u8) -> u64 {
+    var acc: u64 = 0u64;
     let n: usize = buf.len;
     for i in 0..n {
         acc += buf[i] as u64;
@@ -78,25 +78,25 @@ fn sum_bytes(buf: []u8) -> u64 {
     return acc + (buf.len as u64);
 }
 
-fn defer_lifo_trace(seed: i64) -> i64 {
+func defer_lifo_trace(seed: i64) -> i64 {
     g_trace = seed;
     defer { g_trace = g_trace * 10 + 1; }
     defer { g_trace = g_trace * 10 + 2; }
     return g_trace + 7;
 }
 
-pub fn run_all(n: i64) -> i64 {
+pub func run_all(n: i64) -> i64 {
     let p0: Point = make_point(n, n + 2);
     let p1: Point = shift_point(p0, 4, -1);
 
-    let mut arr: [4]i64 = [1, 2, 3, 4];
+    var arr: [4]i64 = [1, 2, 3, 4];
     arr[2] = p1.x + p1.y;
-    let mut arr_sum: i64 = 0;
+    var arr_sum: i64 = 0;
     for i in 0..4 {
         arr_sum += arr[i];
     }
 
-    let mut incl: i64 = 0;
+    var incl: i64 = 0;
     for j in 1..=3 {
         incl += j * FACTOR;
     }
@@ -104,7 +104,7 @@ pub fn run_all(n: i64) -> i64 {
     let raw: [4]u8 = [10u8, 20u8, 30u8, 40u8];
     let byte_sum: u64 = sum_bytes(raw);
 
-    let st1: Phase = next_phase(Phase::Idle, true);
+    let st1: Phase = next_phase(Phase.Idle, true);
     let st2: Phase = next_phase(st1, true);
     let st3: Phase = next_phase(st2, false);
 
@@ -473,18 +473,18 @@ func TestRunAll(t *testing.T) {
 	// 5. Extra kudac-only syntax check covering len(arr), arr.len, len(buf), guarded match, and or-patterns.
 	extraSrc := `pkg stage1_extra
 enum Mode: i32 { A = 0, B = 1, C = 2 }
-fn step(m: Mode, flag: bool) -> Mode {
+func step(m: Mode, flag: bool) -> Mode {
     return match m {
-        Mode::A if flag => Mode::B,
-        Mode::B | Mode::C => Mode::C,
-        _ => Mode::A,
+        Mode.A if flag => Mode.B,
+        Mode.B | Mode.C => Mode.C,
+        _ => Mode.A,
     };
 }
-fn s_len(s: []u8) -> u64 { return len(s); }
-pub fn check(flag: bool) -> i64 {
+func s_len(s: []u8) -> u64 { return len(s); }
+pub func check(flag: bool) -> i64 {
     let a: [3]i64 = [2, 4, 6];
     let b: [2]u8 = [5u8, 6u8];
-    return (len(a) as i64) + (a.len as i64) + (s_len(b) as i64) + (step(Mode::A, flag) as i64) + (step(Mode::B, false) as i64);
+    return (len(a) as i64) + (a.len as i64) + (s_len(b) as i64) + (step(Mode.A, flag) as i64) + (step(Mode.B, false) as i64);
 }
 `
 	extraPath := filepath.Join(tmpDir, "stage1_extra.kd")

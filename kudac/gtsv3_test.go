@@ -401,9 +401,10 @@ func goCSTStats(lang *gts.Language, root *gts.Node) (vis, named uint32, digest u
 }
 
 const gtsv3DriverKD = `
-fn parse_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
+func parse_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     arena file_arena(262144) {
-        let src: []u8 = fs::read_file(file_arena, fpath)?;
+        let raw_src: []u8 = fs.read_file(file_arena, fpath)?
+        let src: []u8 = asi_normalize(raw_src)
         let res: ParseResult = gtsv3_parse(blob_raw, src);
         println("OK={} ROOT={} NODES={} VIS={} NAMED={} ERR={} DIGEST={}",
             res.ok, res.root_sym, res.node_count, res.visible_count,
@@ -412,29 +413,29 @@ fn parse_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     return 0;
 }
 
-pub fn main() -> i32 uses /fs:ro, /clock:ro {
-    if os::argc() < 3 {
+pub func main() -> i32 uses /fs:ro, /clock:ro {
+    if os.argc() < 3 {
         eprintln("usage: gtsv3_driver <blob> <file>...");
         return 2;
     }
     arena blob_arena(524288) {
-        let blob_path: str = os::argv(1);
-        let blob_raw: []u8 = fs::read_file(blob_arena, blob_path)?;
+        let blob_path: str = os.argv(1);
+        let blob_raw: []u8 = fs.read_file(blob_arena, blob_path)?;
         let rc: i32 = gtsv3_load(blob_raw);
         if rc != 0 {
             eprintln("gtsv3_load failed: {}", rc);
             return 3;
         }
-        let t0: Duration = clock::mono_ns();
-        let mut fi: usize = 2usize;
-        while fi < os::argc() {
-            let fpath: str = os::argv(fi);
+        let t0: Duration = clock.mono_ns();
+        var fi: usize = 2usize;
+        while fi < os.argc() {
+            let fpath: str = os.argv(fi);
             let _ok: i32 = parse_one(blob_raw, fpath)?;
             fi = fi + 1usize;
         }
-        let t1: Duration = clock::mono_ns();
+        let t1: Duration = clock.mono_ns();
         let elapsed_ns: i64 = (t1 as i64) - (t0 as i64);
-        println("BENCH files={} elapsed_ns={}", (os::argc() - 2usize), elapsed_ns);
+        println("BENCH files={} elapsed_ns={}", (os.argc() - 2usize), elapsed_ns);
     }
     return 0;
 }
@@ -584,7 +585,8 @@ func TestGTSV3PureKudaParityAndZeroAlloc(t *testing.T) {
 			t.Fatalf("read %s: %v", fpath, err)
 		}
 		totalBytes += int64(len(src))
-		root, _, perr := walk.ParseFromBlob(grammar.LanguageName, grammar.Blob(), src)
+		norm := frontend.InsertSemicolons(src)
+		root, _, perr := walk.ParseFromBlob(grammar.LanguageName, grammar.Blob(), norm)
 		if perr != nil || root == nil {
 			t.Fatalf("gotreesitter failed on %s: %v", fpath, perr)
 		}

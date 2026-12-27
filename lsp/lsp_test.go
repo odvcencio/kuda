@@ -80,7 +80,7 @@ func TestTurnkeyUTF16LSPAndAcidInspect(t *testing.T) {
 	lines := strings.Split(srcText, "\n")
 	budgetLine := -1
 	for i, ln := range lines {
-		if strings.Contains(ln, "let budget: Duration = 10ms;") {
+		if strings.Contains(ln, "let budget: Duration = 10ms") {
 			budgetLine = i
 			break
 		}
@@ -89,7 +89,7 @@ func TestTurnkeyUTF16LSPAndAcidInspect(t *testing.T) {
 		t.Fatal("missing budget line")
 	}
 	// Prefix `    let tag: str = "😀é"; ` = 20 ASCII + 2 CU (`😀`) + 1 CU (`é`) + 3 ASCII (`"; `) = 26 UTF-16 code units!
-	replacement := `    let tag: str = "😀é"; mount(1, "/secrets", 0); let budget: Duration = 10ms;`
+	replacement := `    let tag: str = "😀é"; mount(1, "/secrets", 0); let budget: Duration = 10ms`
 	chgMsg, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"method":  "textDocument/didChange",
@@ -141,12 +141,12 @@ func TestTurnkeyUTF16LSPAndAcidInspect(t *testing.T) {
 		t.Fatalf("expected 0 diagnostics after UTF-16 repair, got %+v", diagsFixed)
 	}
 
-	// Cross-package go-to-definition (`pkg_00::compute_02_fn0`):
+	// Cross-package go-to-definition (`pkg_00.compute_02_fn0`):
 	callLine, callChar := -1, -1
 	for i, ln := range strings.Split(srcText, "\n") {
-		if pos := strings.Index(ln, "pkg_00::compute_02_fn0"); pos >= 0 {
+		if pos := strings.Index(ln, "pkg_00.compute_02_fn0"); pos >= 0 {
 			callLine = i
-			callChar = pos + len("pkg_00::") + 3
+			callChar = pos + len("pkg_00.") + 3
 			break
 		}
 	}
@@ -170,7 +170,7 @@ func TestTurnkeyUTF16LSPAndAcidInspect(t *testing.T) {
 	// Plan 9 `acid/inspect` on private helper fn9 (< 1 ms):
 	fn9Line := 1
 	for i, ln := range strings.Split(srcText, "\n") {
-		if strings.Contains(ln, "fn compute_02_fn9(") {
+		if strings.Contains(ln, "func compute_02_fn9(") {
 			fn9Line = i + 2
 			break
 		}

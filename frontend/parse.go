@@ -16,7 +16,9 @@ import (
 // embedded `grammar/kuda.bin` blob, returning the AST File and any structured
 // `taproot/diag` syntax diagnostics.
 func Parse(filename string, src []byte) (*File, []diag.Diagnostic, error) {
-	root, w, parseErr := walk.ParseFromBlob(grammar.LanguageName, grammar.Blob(), src)
+	origSrc := src
+	asiSrc := InsertSemicolons(src)
+	root, w, parseErr := walk.ParseFromBlob(grammar.LanguageName, grammar.Blob(), asiSrc)
 	if root == nil || w == nil {
 		d := diag.Diagnostic{
 			Code:     "KD1000",
@@ -25,12 +27,12 @@ func Parse(filename string, src []byte) (*File, []diag.Diagnostic, error) {
 			Col:      1,
 			Message:  fmt.Sprintf("parse failed: %v", parseErr),
 		}
-		return nil, []diag.Diagnostic{d}, &DiagnosticError{Src: src, Diags: []diag.Diagnostic{d}}
+		return nil, []diag.Diagnostic{d}, &DiagnosticError{Src: origSrc, Diags: []diag.Diagnostic{d}}
 	}
 
 	p := &parser{
 		filename: filename,
-		src:      src,
+		src:      origSrc,
 		w:        w,
 	}
 
@@ -45,12 +47,12 @@ func Parse(filename string, src []byte) (*File, []diag.Diagnostic, error) {
 				Message:  parseErr.Error(),
 			})
 		}
-		return nil, p.diags, &DiagnosticError{Src: src, Diags: p.diags}
+		return nil, p.diags, &DiagnosticError{Src: origSrc, Diags: p.diags}
 	}
 
 	file := p.parseSourceFile(root)
 	if len(p.diags) > 0 {
-		return file, p.diags, &DiagnosticError{Src: src, Diags: p.diags}
+		return file, p.diags, &DiagnosticError{Src: origSrc, Diags: p.diags}
 	}
 	return file, nil, nil
 }
@@ -144,7 +146,7 @@ func (p *parser) collectSyntaxDiags(root *gts.Node) {
 					Line:     pos.Line,
 					Col:      pos.Col,
 					Message:  fmt.Sprintf("syntax error near %q", near),
-					Hint:     "Kuda statements end with ';' and struct literals use 'Type.{ ... }'",
+					Hint:     "use Swift/Go Kuda syntax (`func`, `.`, `let`/`var`, and `Type.{ ... }`)",
 				})
 			}
 		}
@@ -188,9 +190,9 @@ func (p *parser) parseImport(n *gts.Node) *ImportDecl {
 			imp.Path = unquoteString(p.w.Text(pathNode))
 		case "import_path":
 			raw := p.w.Text(pathNode)
-			if idx := strings.Index(raw, "::{"); idx >= 0 {
+			if idx := strings.Index(raw, ".{"); idx >= 0 {
 				imp.Path = strings.TrimSpace(raw[:idx])
-				inner := strings.TrimSuffix(strings.TrimPrefix(raw[idx+2:], "{"), "}")
+				inner := strings.TrimSuffix(strings.TrimPrefix(raw[idx+1:], "{"), "}")
 				for _, part := range strings.Split(inner, ",") {
 					part = strings.TrimSpace(part)
 					if part != "" {
@@ -674,6 +676,14 @@ func (p *parser) parseFnDecl(outer, n *gts.Node, attrs []Attr, pub bool) *FnDecl
 			TypeRef: p.parseTypeRef(p.w.Field(rn, "type")),
 		}
 	}
+	if p.w.Field(n, "fallible") != nil {
+		d.Fallible = true
+		d.RetType = &TypeRef{
+			Pos:  p.pos(n),
+			Kind: "err",
+			Elem: &TypeRef{Pos: p.pos(n), Kind: "prim", Name: "void"},
+		}
+	}
 	if body := p.w.Field(n, "body"); body != nil {
 		d.Body = p.parseBlock(body)
 	}
@@ -849,7 +859,7 @@ func (p *parser) parseStmt(n *gts.Node) Stmt {
 	case "let_stmt":
 		return &LetStmt{
 			Pos:     p.pos(n),
-			Mutable: p.w.Field(n, "mutable") != nil,
+			Mutable: false,
 			Name:    p.w.Text(p.w.Field(n, "name")),
 			TypeRef: p.parseTypeRef(p.w.Field(n, "type")),
 			Value:   p.parseExpr(p.w.Field(n, "value")),
@@ -1089,8 +1099,13 @@ func (p *parser) parsePattern(n *gts.Node) MatchPattern {
 		mp := MatchPattern{Pos: p.pos(n), Kind: "variant"}
 		vNode := p.w.Field(n, "variant")
 		if vNode != nil {
-			mp.EnumName = p.w.Text(p.w.Field(vNode, "scope"))
-			mp.Variant = p.w.Text(p.w.Field(vNode, "name"))
+			if p.w.Type(vNode) == "dot_enum_expr" {
+				mp.EnumName = ""
+				mp.Variant = p.w.Text(p.w.Field(vNode, "variant"))
+			} else {
+				mp.EnumName = p.w.Text(p.w.Field(vNode, "scope"))
+				mp.Variant = p.w.Text(p.w.Field(vNode, "name"))
+			}
 		}
 		for i := 0; i < n.ChildCount(); i++ {
 			c := n.Child(i)
@@ -1123,7 +1138,7 @@ func (p *parser) parseExpr(n *gts.Node) Expr {
 	case "scoped_identifier":
 		return &ScopedIdentExpr{
 			Pos:   p.pos(n),
-			Scope: p.w.Text(p.w.Field(n, "scope")),
+			Scope: strings.ReplaceAll(p.w.Text(p.w.Field(n, "scope")), ".", "::"),
 			Name:  p.w.Text(p.w.Field(n, "name")),
 		}
 	case "int_literal":

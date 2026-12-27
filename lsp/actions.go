@@ -47,7 +47,10 @@ func (s *Server) formatting(uri string) ([]TextEdit, error) {
 	if doc.isKDM {
 		return kdmFormat(doc)
 	}
-	src := doc.tree.Source()
+	src := doc.src
+	if len(src) == 0 {
+		src = doc.tree.Source()
+	}
 	formatted, err := frontend.Format(src)
 	if err != nil {
 		return nil, err
@@ -140,8 +143,8 @@ func (s *Server) codeAction(params CodeActionParams) ([]CodeAction, error) {
 					ident := rest[:end]
 					cat := s.getStdlibLocked()
 					for _, mod := range cat.order {
-						if exp := cat.exports["std::"+mod]; exp != nil && exp[ident] != "" {
-							pkgName := "std::" + mod
+						pkgName := "std." + mod
+						if exp := cat.exports[pkgName]; exp != nil && exp[ident] != "" {
 							if edit, ok := buildAddImportEdit(doc, src, s.lang, pkgName); ok {
 								title := fmt.Sprintf("Add import %s", pkgName)
 								if !seenTitles[title] {
@@ -162,7 +165,11 @@ func (s *Server) codeAction(params CodeActionParams) ([]CodeAction, error) {
 	}
 
 	// Offer canonical `kuda fmt` quick-fix whenever document differs from formatted output.
-	if formatted, err := frontend.Format(src); err == nil && !bytes.Equal(src, formatted) {
+	rawSrc := doc.src
+	if len(rawSrc) == 0 {
+		rawSrc = src
+	}
+	if formatted, err := frontend.Format(rawSrc); err == nil && !bytes.Equal(rawSrc, formatted) {
 		actions = append(actions, CodeAction{
 			Title: "Format document with kuda fmt",
 			Kind:  "source.formatDocument",
@@ -215,7 +222,7 @@ func ensureCapMode(spec, msg string) string {
 }
 
 func buildAddUsesEdit(doc *openDoc, src []byte, lang *gts.Language, pos Position, capSpec string) (TextEdit, string, bool) {
-	cu := doc.offsetUTF16(pos)
+	cu := doc.treeOffsetUTF16(pos)
 	node := doc.tree.NamedDescendantForUTF16Range(cu, cu)
 	if node == nil && cu > 0 {
 		node = doc.tree.NamedDescendantForUTF16Range(cu-1, cu-1)

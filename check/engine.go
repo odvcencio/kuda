@@ -1,6 +1,7 @@
 package check
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/odvcencio/gotreesitter/overlay"
 	"github.com/odvcencio/gotreesitter/taproot/diag"
 	"github.com/odvcencio/gotreesitter/taproot/walk"
+	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/stdlib"
@@ -53,11 +55,12 @@ func getStdlibCatalog(lang *gts.Language) *stdlibCatalog {
 			if !ok {
 				continue
 			}
-			tree, err := parser.Parse(src)
+			semiSrc := frontend.InsertSemicolons(src)
+			tree, err := parser.Parse(semiSrc)
 			if err != nil || tree == nil {
 				continue
 			}
-			fi := LowerFile("stdlib/"+m+".kd", lang, src, tree.RootNode(), nil, nil)
+			fi := LowerFile("stdlib/"+m+".kd", lang, semiSrc, tree.RootNode(), nil, nil)
 			tree.Release()
 			cat.files[fi.Package] = fi
 			exp := cat.exports[fi.Package]
@@ -129,7 +132,7 @@ type WorkspaceIndex struct {
 	Files                         map[string]*FileIndex
 	Symbols                       map[string]*DeclHIR
 	PkgExports                    map[string]map[string]string
-	ShortPkg                      map[string]string // trailing segment (e.g. "wire") -> full pkg ("std::wire")
+	ShortPkg                      map[string]string // trailing segment (e.g. "wire") -> full pkg ("std.wire")
 	Callees, RevCallers, RevTypes map[string][]string
 	DiagsByFile                   map[string][]FileDiag
 	TotalTests                    int
@@ -154,7 +157,7 @@ func LoadPath(targetPath string) (*overlay.Layer, *gts.Language, error) {
 			return nil, nil, err
 		}
 		name := filepath.ToSlash(filepath.Clean(targetPath))
-		if err := root.Put(name, overlay.Document{Language: lang, Source: raw}); err != nil {
+		if err := root.Put(name, overlay.Document{Language: lang, Source: frontend.InsertSemicolons(raw)}); err != nil {
 			root.Close()
 			return nil, nil, err
 		}
@@ -172,7 +175,7 @@ func LoadPath(targetPath string) (*overlay.Layer, *gts.Language, error) {
 		if rerr != nil {
 			rel = p
 		}
-		return root.Put(filepath.ToSlash(rel), overlay.Document{Language: lang, Source: raw})
+		return root.Put(filepath.ToSlash(rel), overlay.Document{Language: lang, Source: frontend.InsertSemicolons(raw)})
 	})
 	if err != nil {
 		root.Close()
@@ -246,10 +249,25 @@ func BuildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer) (*WorkspaceIn
 					return
 				}
 				src, _ := layer.Source(p)
-				fi := LowerFile(p, lang, src, tree.RootNode(), nil, nil)
+				parseSrc := src
+				rootNode := tree.RootNode()
+				var reparsed *gts.Tree
+				if rootNode.HasError() {
+					if semi := frontend.InsertSemicolons(src); !bytes.Equal(semi, src) {
+						if t2, err2 := gts.NewParser(lang).Parse(semi); err2 == nil && t2 != nil {
+							reparsed = t2
+							parseSrc = semi
+							rootNode = t2.RootNode()
+						}
+					}
+				}
+				fi := LowerFile(p, lang, parseSrc, rootNode, nil, nil)
 				var sd []FileDiag
 				if fi.HasSyntax {
-					sd = syntaxDiagnostics(p, lang, src, tree.RootNode())
+					sd = syntaxDiagnostics(p, lang, src, rootNode)
+				}
+				if reparsed != nil {
+					reparsed.Release()
 				}
 				units[i] = parsedUnit{fi: fi, sdiag: sd}
 			}
@@ -339,8 +357,8 @@ func BuildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer) (*WorkspaceIn
 }
 
 func shortPkgName(pkg string) string {
-	if idx := strings.LastIndex(pkg, "::"); idx >= 0 {
-		return pkg[idx+2:]
+	if idx := strings.LastIndexByte(pkg, '.'); idx >= 0 {
+		return pkg[idx+1:]
 	}
 	return pkg
 }
@@ -360,7 +378,7 @@ func (idx *WorkspaceIndex) lookupExport(pkg, name string) (*DeclHIR, bool) {
 			}
 		}
 	}
-	if strings.HasPrefix(pkg, "std::") {
+	if strings.HasPrefix(pkg, "std.") {
 		cat := getStdlibCatalog(idx.Lang)
 		if m, ok := cat.exports[pkg]; ok {
 			if id, ok := m[name]; ok {
@@ -502,10 +520,29 @@ func (idx *WorkspaceIndex) CheckFork(fork *overlay.Layer) (*CheckResult, error) 
 		}
 		rangesCount += len(ranges)
 
-		newFI := LowerFile(path, idx.Lang, src, tree.RootNode(), oldFI, ranges)
+		parseSrc := src
+		rootNode := tree.RootNode()
+		lowerBase := oldFI
+		lowerRanges := ranges
+		var reparsed *gts.Tree
+		if rootNode.HasError() {
+			if semi := frontend.InsertSemicolons(src); !bytes.Equal(semi, src) {
+				if t2, err2 := gts.NewParser(idx.Lang).Parse(semi); err2 == nil && t2 != nil {
+					reparsed = t2
+					parseSrc = semi
+					rootNode = t2.RootNode()
+					lowerBase = nil
+					lowerRanges = nil
+				}
+			}
+		}
+		newFI := LowerFile(path, idx.Lang, parseSrc, rootNode, lowerBase, lowerRanges)
 		modFiles[path] = newFI
 		if newFI.HasSyntax {
-			syntaxDiags[path] = syntaxDiagnostics(path, idx.Lang, src, tree.RootNode())
+			syntaxDiags[path] = syntaxDiagnostics(path, idx.Lang, src, rootNode)
+		}
+		if reparsed != nil {
+			reparsed.Release()
 		}
 		for _, d := range newFI.Decls {
 			if oldFI == nil || touchesAnyRange(d.StartByte, d.EndByte, ranges) || newFI.HasSyntax || oldFI.HasSyntax {
@@ -891,7 +928,7 @@ func (idx *WorkspaceIndex) InspectAt(file string, line int, live *CheckResult) (
 	}
 	declU, dirU, actU := fmtRows(enclosing.DeclaredUses), fmtRows(enclosing.DirectUses), fmtRows(enclosing.EffUses)
 	sig := enclosing.FormatSignature()
-	summary := fmt.Sprintf("acid %s:%d :: %s [%s/%s]\n  uses:     %v (declared=%v direct=%v)\n  graph:    %d callers, %d callees\n  tests:    %d/%d affected (%.2f%% skipped)",
+	summary := fmt.Sprintf("acid %s:%d: %s [%s/%s]\n  uses:     %v (declared=%v direct=%v)\n  graph:    %d callers, %d callees\n  tests:    %d/%d affected (%.2f%% skipped)",
 		file, line, sig, enclosing.SigHex(), enclosing.BodyHex(),
 		actU, declU, dirU, len(callers), len(callees), len(affected), idx.TotalTests, skipPct)
 
@@ -942,8 +979,8 @@ func resolveTypeDecl(fi *FileIndex, t string, resolveScope func(*FileIndex, stri
 		return nil, false
 	}
 	scope, name := "", base
-	if idx := strings.LastIndex(base, "::"); idx >= 0 {
-		scope, name = base[:idx], base[idx+2:]
+	if idx := strings.LastIndexByte(base, '.'); idx >= 0 {
+		scope, name = base[:idx], base[idx+1:]
 	}
 	if d, ok := resolveScope(fi, scope, name); ok && (d.Kind == KindStruct || d.Kind == KindEnum || d.Kind == KindAlias) {
 		return d, true
@@ -1007,8 +1044,8 @@ func expandTypeAlias(fi *FileIndex, t string, resolveScope func(*FileIndex, stri
 			break
 		}
 		scope, name := "", base
-		if idx := strings.LastIndex(base, "::"); idx >= 0 {
-			scope, name = base[:idx], base[idx+2:]
+		if idx := strings.LastIndexByte(base, '.'); idx >= 0 {
+			scope, name = base[:idx], base[idx+1:]
 		}
 		ad, ok := resolveScope(fi, scope, name)
 		if !ok || ad.Kind != KindAlias || ad.ExplicitRet == "" {
@@ -1501,7 +1538,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			gd, gok := resolveTypeDecl(fi, gBase, resolveScope)
 			if wok && gok && wd.ID == gd.ID {
 				sameBase = true
-			} else if (wok || gok) && (strings.Contains(wBase, "::") != strings.Contains(gBase, "::")) {
+			} else if (wok || gok) && (strings.Contains(wBase, ".") != strings.Contains(gBase, ".")) {
 				sameBase = true
 			}
 		}
@@ -1606,6 +1643,20 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			emit("KD2002", e.Line, e.Col, fmt.Sprintf("undefined identifier %q", e.Name), "declare variable with let")
 			return ""
 		case ExprScopedIdent:
+			if e.Scope == "" {
+				if expExp := expandTypeAlias(fi, unwrapResultOpt(expected), resolveScope); expExp != "" {
+					if ed, ok := resolveTypeDecl(fi, expExp, resolveScope); ok && ed.Kind == KindEnum {
+						for _, v := range ed.Variants {
+							if v.Name == e.Name {
+								return expected
+							}
+						}
+						emit("KD2003", e.Line, e.Col, fmt.Sprintf("enum %s has no variant %q", ed.Name, e.Name), "")
+						return expected
+					}
+				}
+				return expected
+			}
 			if ed, ok := resolveTypeDecl(fi, e.Scope, resolveScope); ok && ed.Kind == KindEnum {
 				for _, v := range ed.Variants {
 					if v.Name == e.Name {
@@ -1682,6 +1733,36 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			}
 			return sd.Name
 		case ExprField:
+			if chainScope, ok := exprDotChain(e.Left); ok {
+				if _, inLocal := scope[firstDotSegment(chainScope)]; !inLocal {
+					if ed, ok2 := resolveTypeDecl(fi, chainScope, resolveScope); ok2 && ed.Kind == KindEnum {
+						for _, v := range ed.Variants {
+							if v.Name == e.Name {
+								if expExp := expandTypeAlias(fi, unwrapResultOpt(expected), resolveScope); expExp != "" {
+									if eb, _ := splitGenericType(expExp); shortPkgName(eb) == ed.Name {
+										return expected
+									}
+								}
+								return ed.Name
+							}
+						}
+						emit("KD2003", e.Line, e.Col, fmt.Sprintf("enum %s has no variant %q", ed.Name, e.Name), "")
+						return ed.Name
+					}
+					if cd, ok2 := resolveScope(fi, chainScope, e.Name); ok2 && (cd.Kind == KindConst || cd.Kind == KindGlobal) {
+						return cd.ExplicitRet
+					}
+					if isDerivedWireSizeConst(fi, chainScope, e.Name, resolveScope) {
+						return "usize"
+					}
+					if isCapSynthesizedConst(fi, chainScope, e.Name) {
+						return "str"
+					}
+					if isImported(fi, chainScope) {
+						return ""
+					}
+				}
+			}
 			ot := expandTypeAlias(fi, unwrapRefPtr(eval(e.Left, "")), resolveScope)
 			if ot == "" {
 				return ""
@@ -1768,49 +1849,68 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		case ExprTry:
 			return unwrapResultOpt(eval(e.Left, ""))
 		case ExprCall:
-			// 1. Method call (`recv.method(args...)`) or indirect call:
+			// 1. Dotted module/enum/builtin call vs method call on value/handle receiver:
+			callScope := e.Scope
 			if e.Op == "." {
-				recvTy := unwrapRefPtr(eval(e.Left, ""))
-				recvBase, _ := splitGenericType(recvTy)
-				if recvBase != "" {
-					sc, nm := "", recvBase
-					if idx := strings.LastIndex(recvBase, "::"); idx >= 0 {
-						sc, nm = recvBase[:idx], recvBase[idx+2:]
+				isScoped := false
+				if chain, ok := exprDotChain(e.Left); ok {
+					if _, inLocal := scope[firstDotSegment(chain)]; !inLocal {
+						if ed, ok2 := resolveTypeDecl(fi, chain, resolveScope); ok2 && ed.Kind == KindEnum {
+							callScope, isScoped = chain, true
+						} else if _, ok2 := resolveScope(fi, chain, e.Name); ok2 {
+							callScope, isScoped = chain, true
+						} else if _, ok2 := resolveDerivedCall(fi, chain, e.Name, resolveScope); ok2 {
+							callScope, isScoped = chain, true
+						} else if _, ok2 := resolveGradOrCapCall(fi, chain, e.Name, resolveScope); ok2 {
+							callScope, isScoped = chain, true
+						} else if isBuiltinScope(chain) || isImported(fi, chain) {
+							callScope, isScoped = chain, true
+						}
 					}
-					if md, ok := resolveScope(fi, sc, nm+"."+e.Name); ok && md.Kind == KindFn && md.Receiver != nil {
-						if len(e.Args) != len(md.Params) {
-							emit("KD2006", e.Line, e.Col,
-								fmt.Sprintf("call to %s.%s expects %d args, got %d", nm, e.Name, len(md.Params), len(e.Args)),
-								"signature: "+md.FormatSignature())
+				}
+				if !isScoped {
+					recvTy := unwrapRefPtr(eval(e.Left, ""))
+					recvBase, _ := splitGenericType(recvTy)
+					if recvBase != "" {
+						sc, nm := "", recvBase
+						if idx := strings.LastIndexByte(recvBase, '.'); idx >= 0 {
+							sc, nm = recvBase[:idx], recvBase[idx+1:]
 						}
-						for i, arg := range e.Args {
-							want := ""
-							if i < len(md.Params) {
-								want = md.Params[i].Type
+						if md, ok := resolveScope(fi, sc, nm+"."+e.Name); ok && md.Kind == KindFn && md.Receiver != nil {
+							if len(e.Args) != len(md.Params) {
+								emit("KD2006", e.Line, e.Col,
+									fmt.Sprintf("call to %s.%s expects %d args, got %d", nm, e.Name, len(md.Params), len(e.Args)),
+									"signature: "+md.FormatSignature())
 							}
-							if got := eval(arg, want); want != "" && got != "" && !compat(want, got, arg) {
-								emit("KD2004", arg.Line, arg.Col, fmt.Sprintf("arg %d of %s.%s expects %s, got %s", i+1, nm, e.Name, want, got), "")
-							}
-						}
-						if enforceUses {
-							for _, req := range md.EffUses {
-								if !ir.UsesSubsumes(haveUses, req) {
-									emit("KD4201", e.Line, e.Col,
-										fmt.Sprintf("Plan 9 capability %q required by %s.%s is not authorized in %s (uses %v)", req.String(), nm, e.Name, d.Name, d.UsesStrings()),
-										fmt.Sprintf("add `uses %s` to %s", req.String(), d.Name))
+							for i, arg := range e.Args {
+								want := ""
+								if i < len(md.Params) {
+									want = md.Params[i].Type
+								}
+								if got := eval(arg, want); want != "" && got != "" && !compat(want, got, arg) {
+									emit("KD2004", arg.Line, arg.Col, fmt.Sprintf("arg %d of %s.%s expects %s, got %s", i+1, nm, e.Name, want, got), "")
 								}
 							}
+							if enforceUses {
+								for _, req := range md.EffUses {
+									if !ir.UsesSubsumes(haveUses, req) {
+										emit("KD4201", e.Line, e.Col,
+											fmt.Sprintf("Plan 9 capability %q required by %s.%s is not authorized in %s (uses %v)", req.String(), nm, e.Name, d.Name, d.UsesStrings()),
+											fmt.Sprintf("add `uses %s` to %s", req.String(), d.Name))
+									}
+								}
+							}
+							if md.ExplicitRet != "" {
+								return md.ExplicitRet
+							}
+							return md.InferredRet
 						}
-						if md.ExplicitRet != "" {
-							return md.ExplicitRet
-						}
-						return md.InferredRet
 					}
+					for _, arg := range e.Args {
+						_ = eval(arg, "")
+					}
+					return builtinMethodReturn(recvTy, e.Name, expected)
 				}
-				for _, arg := range e.Args {
-					_ = eval(arg, "")
-				}
-				return builtinMethodReturn(recvTy, e.Name, expected)
 			}
 			if e.Op == "indirect" {
 				_ = eval(e.Left, "")
@@ -1820,7 +1920,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				return "any"
 			}
 			// 2. Builtin prelude functions (`println`, `assert`, `len`, `some`, `clunk`, `money_mul_bps`, `vec4f`, ...)
-			if e.Scope == "" && isBuiltinFunc(e.Name) {
+			if callScope == "" && isBuiltinFunc(e.Name) {
 				var firstTy string
 				for i, arg := range e.Args {
 					t := eval(arg, "")
@@ -1852,9 +1952,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					return "void"
 				}
 			}
-			// 3. Enum::Variant(payload) constructor call:
-			if e.Scope != "" {
-				if ed, ok := resolveTypeDecl(fi, e.Scope, resolveScope); ok && ed.Kind == KindEnum {
+			// 3. Enum.Variant(payload) constructor call:
+			if callScope != "" {
+				if ed, ok := resolveTypeDecl(fi, callScope, resolveScope); ok && ed.Kind == KindEnum {
 					for _, arg := range e.Args {
 						_ = eval(arg, "")
 					}
@@ -1867,7 +1967,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 			}
 			// 4. Declared workspace or embedded stdlib function:
-			if callee, ok := resolveScope(fi, e.Scope, e.Name); ok && (callee.Kind == KindFn || callee.Kind == KindExtern) {
+			if callee, ok := resolveScope(fi, callScope, e.Name); ok && (callee.Kind == KindFn || callee.Kind == KindExtern) {
 				if len(e.Args) != len(callee.Params) {
 					emit("KD2006", e.Line, e.Col,
 						fmt.Sprintf("call to %s expects %d args, got %d", callee.Name, len(callee.Params), len(e.Args)),
@@ -1919,9 +2019,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				return calleeRet
 			}
 			// 5. Synthesized @derive(Eq, Wire, Debug, Json), @grad, and cap opener helpers:
-			dsig, ok := resolveDerivedCall(fi, e.Scope, e.Name, resolveScope)
+			dsig, ok := resolveDerivedCall(fi, callScope, e.Name, resolveScope)
 			if !ok {
-				dsig, ok = resolveGradOrCapCall(fi, e.Scope, e.Name, resolveScope)
+				dsig, ok = resolveGradOrCapCall(fi, callScope, e.Name, resolveScope)
 			}
 			if ok {
 				if dsig.optionalParam {
@@ -1953,18 +2053,18 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 				return dsig.ret
 			}
-			// 6. Builtin standard/system intrinsic scopes (`wire::u32le`, `simd::fma`, `plan9::open`, `memfs::*`, `verify::*`, ...):
-			if e.Scope != "" && isBuiltinScope(e.Scope) {
+			// 6. Builtin standard/system intrinsic scopes (`wire.u32le`, `simd.fma`, `plan9.open`, `memfs.*`, `verify.*`, ...):
+			if callScope != "" && isBuiltinScope(callScope) {
 				for _, arg := range e.Args {
 					_ = eval(arg, "")
 				}
-				return builtinScopedReturn(e.Scope, e.Name, expected)
+				return builtinScopedReturn(callScope, e.Name, expected)
 			}
-			if e.Scope != "" && !isImported(fi, e.Scope) && e.Scope != fi.Package {
-				emit("KD2005", e.Line, e.Col, fmt.Sprintf("package %q is not imported in %s", e.Scope, d.File), "add import "+e.Scope)
+			if callScope != "" && !isImported(fi, callScope) && callScope != fi.Package {
+				emit("KD2005", e.Line, e.Col, fmt.Sprintf("package %q is not imported in %s", callScope, d.File), "add import "+callScope)
 				return ""
 			}
-			emit("KD2002", e.Line, e.Col, fmt.Sprintf("undefined function %s", qualName(e.Scope, e.Name)), "")
+			emit("KD2002", e.Line, e.Col, fmt.Sprintf("undefined function %s", qualName(callScope, e.Name)), "")
 			return ""
 		case ExprUnary:
 			switch e.Op {
@@ -1991,6 +2091,18 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			}
 			return t
 		case ExprBinary:
+			if e.Op == "??" {
+				lt0 := eval(e.Left, "")
+				inner := strings.TrimSpace(strings.TrimPrefix(lt0, "?"))
+				rt0 := eval(e.Right, inner)
+				if inner != "" && inner != lt0 {
+					return inner
+				}
+				if rt0 != "" {
+					return rt0
+				}
+				return lt0
+			}
 			lt := eval(e.Left, expected)
 			rt := eval(e.Right, lt)
 			switch e.Op {
@@ -2121,6 +2233,19 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		for _, s := range stmts {
 			switch s.Kind {
 			case StmtLet:
+				if s.Expr == nil {
+					if s.Type != "" {
+						scope[s.Name] = s.Type
+					} else {
+						scope[s.Name] = "any"
+					}
+					continue
+				}
+				if s.Expr.Kind == ExprNull && strings.HasPrefix(s.Type, "[") && !strings.HasPrefix(s.Type, "[]") {
+					emit("KD2004", s.Line, s.Col, fmt.Sprintf("cannot initialize non-nullable array %s: %s with null", s.Name, s.Type), "omit initializer for auto-zero-init")
+					scope[s.Name] = s.Type
+					continue
+				}
 				got := eval(s.Expr, s.Type)
 				if s.Type != "" {
 					if got != "" && !compat(s.Type, got, s.Expr) {
@@ -2144,8 +2269,8 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				if s.Expr != nil {
 					got = eval(s.Expr, want)
 				}
-				if d.ExplicitRet != "" && d.ExplicitRet != "void" && got != "" && !compat(want, got, s.Expr) {
-					emit("KD2004", s.Line, s.Col, fmt.Sprintf("fn %s returns %s, got %s", d.Name, d.ExplicitRet, got), "")
+				if d.ExplicitRet != "" && unwrapResultOpt(d.ExplicitRet) != "void" && got != "" && !compat(want, got, s.Expr) {
+					emit("KD2004", s.Line, s.Col, fmt.Sprintf("func %s returns %s, got %s", d.Name, d.ExplicitRet, got), "")
 				}
 			case StmtFail:
 				_ = eval(s.Expr, "")
@@ -2186,7 +2311,23 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				checkStmts(s.Body)
 			case StmtFor:
 				itTy := ""
-				if s.Target != nil && s.Expr != nil && s.Expr.Kind == ExprInt {
+				if s.Target == nil {
+					iterTy := unwrapRefPtr(eval(s.Expr, ""))
+					switch {
+					case strings.HasPrefix(iterTy, "[]mut "):
+						itTy = strings.TrimSpace(strings.TrimPrefix(iterTy, "[]mut "))
+					case strings.HasPrefix(iterTy, "[]"):
+						itTy = strings.TrimSpace(strings.TrimPrefix(iterTy, "[]"))
+					case strings.HasPrefix(iterTy, "["):
+						if idx := strings.IndexByte(iterTy, ']'); idx >= 0 {
+							itTy = strings.TrimSpace(iterTy[idx+1:])
+						}
+					case iterTy == "str":
+						itTy = "u8"
+					default:
+						itTy = "any"
+					}
+				} else if s.Expr != nil && s.Expr.Kind == ExprInt {
 					endTy := eval(s.Target, "usize")
 					if endTy != "" && isNumericType(endTy) {
 						itTy = endTy
@@ -2194,12 +2335,14 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					_ = eval(s.Expr, itTy)
 				} else {
 					itTy = eval(s.Expr, "usize")
-					if s.Target != nil {
-						endTy := eval(s.Target, itTy)
-						if itTy == "" {
-							itTy = endTy
-						}
+					endTy := eval(s.Target, itTy)
+					if itTy == "" {
+						itTy = endTy
 					}
+				}
+				prevIdx, hadIdx := scope[s.IndexName]
+				if s.IndexName != "" {
+					scope[s.IndexName] = "usize"
 				}
 				prev, had := scope[s.Name]
 				if itTy == "" {
@@ -2211,6 +2354,13 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					scope[s.Name] = prev
 				} else {
 					delete(scope, s.Name)
+				}
+				if s.IndexName != "" {
+					if hadIdx {
+						scope[s.IndexName] = prevIdx
+					} else {
+						delete(scope, s.IndexName)
+					}
 				}
 			case StmtAlt:
 				switch s.Op {
@@ -2256,8 +2406,8 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 	if d.TailExpr != nil {
 		want := unwrapResultOpt(d.ExplicitRet)
 		got := eval(d.TailExpr, want)
-		if d.ExplicitRet != "" && d.ExplicitRet != "void" && got != "" && !compat(want, got, d.TailExpr) {
-			emit("KD2004", d.TailExpr.Line, d.TailExpr.Col, fmt.Sprintf("fn %s tail returns %s, got %s", d.Name, d.ExplicitRet, got), "")
+		if d.ExplicitRet != "" && unwrapResultOpt(d.ExplicitRet) != "void" && got != "" && !compat(want, got, d.TailExpr) {
+			emit("KD2004", d.TailExpr.Line, d.TailExpr.Col, fmt.Sprintf("func %s tail returns %s, got %s", d.Name, d.ExplicitRet, got), "")
 		}
 	}
 	return out
@@ -2276,7 +2426,7 @@ func qualName(scope, name string) string {
 	if scope == "" {
 		return name
 	}
-	return scope + "::" + name
+	return scope + "." + name
 }
 
 func fixedWirePrimitiveSize(t string) (uint32, bool) {
@@ -2309,6 +2459,23 @@ func fixedWirePrimitiveSize(t string) (uint32, bool) {
 
 func builtinMethodReturn(recvTy, method, expected string) string {
 	if strings.HasPrefix(recvTy, "?") {
+		if recvTy == "str" {
+			switch method {
+			case "bytes", "as_bytes":
+				return "[]u8"
+			case "trim":
+				return "str"
+			case "contains", "starts_with", "ends_with":
+				return "bool"
+			case "len":
+				return "usize"
+			}
+		}
+		if recvTy == "[]u8" || recvTy == "[]mut u8" {
+			if method == "as_str" {
+				return "str"
+			}
+		}
 		switch method {
 		case "is_some", "is_none":
 			return "bool"
@@ -2317,12 +2484,46 @@ func builtinMethodReturn(recvTy, method, expected string) string {
 		}
 	}
 	if recvTy == "Arena" {
+		if recvTy == "str" {
+			switch method {
+			case "bytes", "as_bytes":
+				return "[]u8"
+			case "trim":
+				return "str"
+			case "contains", "starts_with", "ends_with":
+				return "bool"
+			case "len":
+				return "usize"
+			}
+		}
+		if recvTy == "[]u8" || recvTy == "[]mut u8" {
+			if method == "as_str" {
+				return "str"
+			}
+		}
 		switch method {
 		case "alloc", "alloc_zeroed", "buf":
 			if expected != "" && expected != "void" {
 				return expected
 			}
 			return "[]mut u8"
+		}
+	}
+	if recvTy == "str" {
+		switch method {
+		case "bytes", "as_bytes":
+			return "[]u8"
+		case "trim":
+			return "str"
+		case "contains", "starts_with", "ends_with":
+			return "bool"
+		case "len":
+			return "usize"
+		}
+	}
+	if recvTy == "[]u8" || recvTy == "[]mut u8" {
+		if method == "as_str" {
+			return "str"
 		}
 	}
 	switch method {
@@ -2352,105 +2553,105 @@ func builtinMethodReturn(recvTy, method, expected string) string {
 }
 
 func builtinScopedReturn(scope, name, expected string) string {
-	switch scope + "::" + name {
-	case "wire::u16le", "wire::u16be":
+	switch scope + "." + name {
+	case "wire.u16le", "wire.u16be":
 		return "u16"
-	case "wire::u32le", "wire::u32be":
+	case "wire.u32le", "wire.u32be":
 		return "u32"
-	case "wire::u64le", "wire::u64be":
+	case "wire.u64le", "wire.u64be":
 		return "u64"
-	case "wire::i16le", "wire::i16be":
+	case "wire.i16le", "wire.i16be":
 		return "i16"
-	case "wire::i32le", "wire::i32be":
+	case "wire.i32le", "wire.i32be":
 		return "i32"
-	case "wire::i64le", "wire::i64be":
+	case "wire.i64le", "wire.i64be":
 		return "i64"
-	case "simd::dot", "simd::dot_f32", "simd::dot32_tree_f32", "simd::hsum", "simd::abs_f32", "simd::sqrt_f32", "simd::min_f32", "simd::max_f32":
+	case "simd.dot", "simd.dot_f32", "simd.dot32_tree_f32", "simd.hsum", "simd.abs_f32", "simd.sqrt_f32", "simd.min_f32", "simd.max_f32":
 		return "f32"
-	case "simd::fma", "simd::splat", "simd::add", "simd::sub", "simd::mul", "simd::div", "simd::min", "simd::max", "simd::clamp":
+	case "simd.fma", "simd.splat", "simd.add", "simd.sub", "simd.mul", "simd.div", "simd.min", "simd.max", "simd.clamp":
 		return "vec4f"
-	case "str::eq", "str::starts_with", "str::contains":
+	case "str.eq", "str.starts_with", "str.contains":
 		return "bool"
-	case "str::index_of":
+	case "str.index_of":
 		return "i64"
-	case "str::len":
+	case "str.len":
 		return "usize"
-	case "str::parse_i64":
+	case "str.parse_i64":
 		return "?i64"
-	case "str::slice", "str::split_line", "str::from_bytes":
+	case "str.slice", "str.split_line", "str.from_bytes":
 		return "str"
-	case "str::as_bytes":
+	case "str.as_bytes":
 		return "[]u8"
-	case "os::argc", "os::cpu_count":
+	case "os.argc", "os.cpu_count":
 		return "usize"
-	case "os::argv":
+	case "os.argv":
 		return "str"
-	case "os::env":
+	case "os.env":
 		return "?str"
-	case "os::exit":
+	case "os.exit":
 		return "void"
-	case "fs::read_file":
+	case "fs.read_file":
 		return "![]u8"
-	case "fs::write_file":
+	case "fs.write_file":
 		return "!usize"
-	case "fs::exists":
+	case "fs.exists":
 		return "bool"
-	case "fs::mmap_ro":
+	case "fs.mmap_ro":
 		return "![]u8"
-	case "fs::munmap":
+	case "fs.munmap":
 		return "void"
-	case "io::read_stdin":
+	case "io.read_stdin":
 		return "[]u8"
-	case "rand::u64":
+	case "rand.u64":
 		return "u64"
-	case "clock::mono_ns":
+	case "clock.mono_ns":
 		return "Duration"
-	case "clock::wall_ns":
+	case "clock.wall_ns":
 		return "i64"
-	case "atomic::load_i64", "atomic::add_i64", "atomic::sub_i64", "atomic::xchg_i64":
+	case "atomic.load_i64", "atomic.add_i64", "atomic.sub_i64", "atomic.xchg_i64":
 		return "i64"
-	case "atomic::cas_i64":
+	case "atomic.cas_i64":
 		return "bool"
-	case "atomic::store_i64", "atomic::fence":
+	case "atomic.store_i64", "atomic.fence":
 		return "void"
-	case "cancel::token":
+	case "cancel.token":
 		return "u64"
-	case "cancel::trigger":
+	case "cancel.trigger":
 		return "void"
-	case "cancel::is_cancelled":
+	case "cancel.is_cancelled":
 		return "bool"
-	case "mem::rss_bytes", "disk::bytes_written":
+	case "mem.rss_bytes", "disk.bytes_written":
 		return "Bytes"
-	case "disk::set_write_budget":
+	case "disk.set_write_budget":
 		return "void"
-	case "arena::remaining":
+	case "arena.remaining":
 		return "usize"
-	case "arena::alloc_bytes":
+	case "arena.alloc_bytes":
 		return "[]mut u8"
-	case "money::mul_bps":
+	case "money.mul_bps":
 		return "Money"
-	case "opt::is_some", "opt::is_none":
+	case "opt.is_some", "opt.is_none":
 		return "bool"
-	case "opt::unwrap_or":
+	case "opt.unwrap_or":
 		if expected != "" && expected != "void" {
 			return expected
 		}
 		return "any"
-	case "p9::open":
+	case "p9.open":
 		return "Fid"
-	case "p9::read", "p9::write":
+	case "p9.read", "p9.write":
 		return "i64"
-	case "p9::clunk":
+	case "p9.clunk":
 		return "void"
-	case "plan9::open", "sys::plan9::open":
+	case "plan9.open", "sys.plan9.open":
 		return "!Fid"
-	case "plan9::read_file", "sys::plan9::read_file":
+	case "plan9.read_file", "sys.plan9.read_file":
 		return "![]u8"
-	case "plan9::write_all", "sys::plan9::write_all", "plan9::read", "plan9::write":
+	case "plan9.write_all", "sys.plan9.write_all", "plan9.read", "plan9.write":
 		return "!usize"
-	case "plan9::ctl", "plan9::clunk", "sys::plan9::ctl", "sys::plan9::clunk":
+	case "plan9.ctl", "plan9.clunk", "sys.plan9.ctl", "sys.plan9.clunk":
 		return "void"
-	case "clock::mono", "sys::clock::mono", "sys::clock::mono_ns":
+	case "clock.mono", "sys.clock.mono", "sys.clock.mono_ns":
 		return "!Duration"
 	}
 	if expected != "" && expected != "void" {

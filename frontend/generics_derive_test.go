@@ -33,26 +33,26 @@ pub enum Either<L, R> {
 
 type I64Box = Box<i64>;
 
-pub fn pick_max<T>(a: T, b: T) -> T {
+pub func pick_max<T>(a: T, b: T) -> T {
     if a > b {
         return a;
     }
     return b;
 }
 
-pub fn pick_max_plus<T>(a: T, b: T) -> T {
+pub func pick_max_plus<T>(a: T, b: T) -> T {
     return pick_max(a, b);
 }
 
-pub fn unbox<T>(b: Box<T>) -> T {
+pub func unbox<T>(b: Box<T>) -> T {
     return b.value;
 }
 
-pub fn wrap_pair<A, B>(a: A, b: B) -> Pair<B, A> {
+pub func wrap_pair<A, B>(a: A, b: B) -> Pair<B, A> {
     return Pair.{ first: b, second: a };
 }
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let m_i: i64 = pick_max(12i64, 42i64);
     let m_i2: i64 = pick_max_plus(7i64, 19i64);
     let m_f: f64 = pick_max(1.5f64, 3.25f64);
@@ -64,13 +64,13 @@ pub fn main() -> i32 {
     let p: Pair<bool, i64> = wrap_pair(55i64, true);
     let eq_ok: bool = Box__i64_eq(b1, b2);
 
-    let e: Either<i64, bool> = Either::Left(11i64);
-    let mut ev: i64 = 0i64;
+    let e: Either<i64, bool> = Either.Left(11i64);
+    var ev: i64 = 0i64;
     match e {
-        Either::Left(x) => {
+        Either.Left(x) => {
             ev = 11i64;
         },
-        Either::Right(flag) => {
+        Either.Right(flag) => {
             ev = 0i64;
         },
     }
@@ -129,8 +129,8 @@ func TestGenericsErrorDiagnostics(t *testing.T) {
 	// 1. Conflicting inferred types for T (KD2502).
 	conflict := `
 pkg gen_err
-pub fn same<T>(a: T, b: T) -> T { return a; }
-pub fn f(x: i64, y: bool) -> i64 { return same(x, y); }
+pub func same<T>(a: T, b: T) -> T { return a; }
+pub func f(x: i64, y: bool) -> i64 { return same(x, y); }
 `
 	_, diags, err := Compile("conflict.kd", []byte(conflict))
 	if err == nil || !hasDiagCode(diags, "KD2502") {
@@ -141,7 +141,7 @@ pub fn f(x: i64, y: bool) -> i64 { return same(x, y); }
 	arity := `
 pkg gen_arity
 pub struct Box<T> { pub val: T, }
-pub fn f(b: Box<i64, bool>) -> i64 { return 0; }
+pub func f(b: Box<i64, bool>) -> i64 { return 0; }
 `
 	_, diags, err = Compile("arity.kd", []byte(arity))
 	if err == nil || !hasDiagCode(diags, "KD2501") {
@@ -152,7 +152,7 @@ pub fn f(b: Box<i64, bool>) -> i64 { return 0; }
 	borrowInBox := `
 pkg gen_borrow
 pub struct Box<T> { pub val: T, }
-pub fn f(b: Box<&u32>) -> u32 { return 0; }
+pub func f(b: Box<&u32>) -> u32 { return 0; }
 `
 	_, diags, err = Compile("borrow.kd", []byte(borrowInBox))
 	if err == nil || !hasDiagCode(diags, "KD3001") {
@@ -163,9 +163,9 @@ pub fn f(b: Box<&u32>) -> u32 { return 0; }
 	nonExh := `
 pkg gen_match
 pub enum Either<L, R> { Left(L), Right(R), }
-pub fn f(e: Either<i64, bool>) -> i64 {
+pub func f(e: Either<i64, bool>) -> i64 {
     return match e {
-        Either::Left(x) => 1,
+        Either.Left(x) => 1,
     };
 }
 `
@@ -196,7 +196,7 @@ pub enum Status : u8 {
     Failed(2),
 }
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let p1: Packet = Packet.{ id: 42, temp: -7, ok: true, pad: [0, 0, 0, 0, 0, 0, 0] };
     let p2: Packet = Packet.{ id: 42, temp: -7, ok: true, pad: [0, 0, 0, 0, 0, 0, 0] };
     let p3: Packet = Packet.{ id: 99, temp: 12, ok: false, pad: [0, 0, 0, 0, 0, 0, 0] };
@@ -210,7 +210,7 @@ pub fn main() -> i32 {
     if Packet_debug_fields() != 4 {
         return 3;
     }
-    if !Status_eq(Status::Active, Status::Active) || Status_eq(Status::Idle, Status::Failed) {
+    if !Status_eq(Status.Active, Status.Active) || Status_eq(Status.Idle, Status.Failed) {
         return 4;
     }
     if Status_debug_fields() != 3 {
@@ -218,7 +218,7 @@ pub fn main() -> i32 {
     }
 
     println(Packet_debug());
-    println(Status_debug(Status::Active));
+    println(Status_debug(Status.Active));
     println(Packet_json_schema());
 
     arena out_arena(256B) {
@@ -228,7 +228,7 @@ pub fn main() -> i32 {
         println(s);
 
         let ebuf: []mut u8 = out_arena.alloc_zeroed(32);
-        let en: usize = Status_to_json(Status::Active, ebuf);
+        let en: usize = Status_to_json(Status.Active, ebuf);
         let es: []u8 = ebuf[0..en];
         println(es);
     }

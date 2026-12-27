@@ -9,7 +9,7 @@ import (
 func FuzzParseCheckLowerFormat(f *testing.F) {
 	seeds := []string{
 		`pkg app
-pub fn main() -> i32 {
+pub func main() -> i32 {
     return 0;
 }
 `,
@@ -22,41 +22,41 @@ pub struct Packet {
     pub flags: u16le,
     pub seq: u64le,
 }
-pub fn header_ok(p: Packet) -> bool {
+pub func header_ok(p: Packet) -> bool {
     return p.version == 1;
 }
 `,
 		`pkg gen_demo
 pub struct Box<T> { pub value: T }
 pub enum Either<L, R> { Left(L), Right(R) }
-pub fn pick_max<T>(a: T, b: T) -> T {
+pub func pick_max<T>(a: T, b: T) -> T {
     if a > b { return a; }
     return b;
 }
-pub fn main() -> i64 {
+pub func main() -> i64 {
     let b: Box<i64> = Box.{ value: 7i64 };
-    let e: Either<i64, bool> = Either::Left(b.value);
+    let e: Either<i64, bool> = Either.Left(b.value);
     return match e {
-        Either::Left(v) => pick_max(v, 4i64),
-        Either::Right(_) => 0i64,
+        Either.Left(v) => pick_max(v, 4i64),
+        Either.Right(_) => 0i64,
     };
 }
 `,
 		`pkg cap_demo
 cap Fs { file log: rw []u8; }
-pub fn run() uses /fs:rw /clock:ro {
-    let now: Duration = clock::mono();
-    let fd: Fid = plan9::open("/fs/log", 4)?;
-    defer plan9::clunk(fd);
+pub func run() uses /fs:rw /clock:ro {
+    let now: Duration = clock.mono();
+    let fd: Fid = plan9.open("/fs/log", 4)?;
+    defer plan9.clunk(fd);
     arena scratch: 4KiB {
         let buf: []mut u8 = scratch.alloc(64);
-        plan9::write_all(fd, buf)?;
+        plan9.write_all(fd, buf)?;
     }
     let _ = now;
 }
 `,
 		`pkg conc_demo
-pub fn pipeline() -> i64 {
+pub func pipeline() -> i64 {
     let ch: chan<i64> = chan(8);
     let out: i64 = 0;
     par {
@@ -73,13 +73,13 @@ pub fn pipeline() -> i64 {
 		// Malformed / adversarial parser & sema edge fragments.
 		``,
 		`pkg`,
-		`fn ( { [ < > ] } ) ;;;`,
+		`func ( { [ < > ] } ) ;;;`,
 		`@wire(size = 99999999999999999999999999999, align = -1) struct S { x: u8 }`,
 		`struct Cycle { a: Cycle, b: [999999999999]u8 }`,
-		`fn f<T, T>(a: T, b: T) -> T { return a + b + "x" + 10ms + 4KiB + $1.23; }`,
+		`func f<T, T>(a: T, b: T) -> T { return a + b + "x" + 10ms + 4KiB + $1.23; }`,
 		`match 1 { A::B(x, y, z) => x, (((`,
 		`let x = "{{{{{"; let y = "\x00\xff\n\t";`,
-		`pub fn nested() { ` + "if true { " + "if true { " + "if true { " + "arena a: 1KiB { let b = a.alloc(4); return b; }" + " } } }",
+		`pub func nested() { ` + "if true { " + "if true { " + "if true { " + "arena a: 1KiB { let b = a.alloc(4); return b; }" + " } } }",
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))

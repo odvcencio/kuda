@@ -57,20 +57,20 @@ var builtinFuncSigs = []builtinSig{
 }
 
 var builtinScopedSigs = map[string]builtinSig{
-	"simd::fma":         {name: "simd::fma", params: []string{"a: vec4f", "b: vec4f", "c: vec4f"}, ret: "vec4f", doc: "Fused multiply-add (a * b + c) on 4-lane float32 SIMD vectors."},
-	"simd::dot_f32":     {name: "simd::dot_f32", params: []string{"a: vec4f", "b: vec4f"}, ret: "f32", doc: "4-lane float32 SIMD dot product."},
-	"simd::splat":       {name: "simd::splat", params: []string{"v: f32"}, ret: "vec4f", doc: "Broadcasts scalar f32 across all 4 SIMD lanes."},
-	"plan9::open":       {name: "plan9::open", params: []string{"path: str", "mode: u32"}, ret: "!Fid", doc: "Opens a Plan 9 capability path, returning a linear Fid handle."},
-	"plan9::read":       {name: "plan9::read", params: []string{"fid: &mut Fid", "buf: []mut u8", "offset: u64"}, ret: "!usize", doc: "Reads bytes from an open Plan 9 Fid."},
-	"plan9::read_file":  {name: "plan9::read_file", params: []string{"path: str", "out: []mut u8"}, ret: "![]u8", doc: "Reads an entire capability file into a caller-supplied buffer."},
-	"plan9::write":      {name: "plan9::write", params: []string{"fid: &mut Fid", "data: []u8", "offset: u64"}, ret: "!usize", doc: "Writes bytes to an open Plan 9 Fid."},
-	"plan9::write_all":  {name: "plan9::write_all", params: []string{"path: str", "data: []u8"}, ret: "!usize", doc: "Writes all bytes to a capability path."},
-	"plan9::ctl":        {name: "plan9::ctl", params: []string{"path: str", "cmd: str"}, ret: "void", doc: "Sends a Plan 9 control message."},
-	"plan9::clunk":      {name: "plan9::clunk", params: []string{"fid: Fid"}, ret: "void", doc: "Consumes and closes an open Plan 9 Fid."},
-	"clock::mono":       {name: "clock::mono", params: nil, ret: "!Duration", doc: "Reads the monotonic clock via /clock capability."},
-	"clock::mono_ns":    {name: "clock::mono_ns", params: nil, ret: "!Duration", doc: "Reads monotonic nanoseconds via /clock capability."},
-	"memfs::faulty":     {name: "memfs::faulty", params: []string{"seed: u64"}, ret: "MemFS", doc: "Constructs a deterministic fault-injecting in-memory 9P server."},
-	"simclock::virtual": {name: "simclock::virtual", params: []string{"step: Duration"}, ret: "SimClock", doc: "Constructs a deterministic virtual clock capability server."},
+	"simd.fma":         {name: "simd.fma", params: []string{"a: vec4f", "b: vec4f", "c: vec4f"}, ret: "vec4f", doc: "Fused multiply-add (a * b + c) on 4-lane float32 SIMD vectors."},
+	"simd.dot_f32":     {name: "simd.dot_f32", params: []string{"a: vec4f", "b: vec4f"}, ret: "f32", doc: "4-lane float32 SIMD dot product."},
+	"simd.splat":       {name: "simd.splat", params: []string{"v: f32"}, ret: "vec4f", doc: "Broadcasts scalar f32 across all 4 SIMD lanes."},
+	"plan9.open":       {name: "plan9.open", params: []string{"path: str", "mode: u32"}, ret: "!Fid", doc: "Opens a Plan 9 capability path, returning a linear Fid handle."},
+	"plan9.read":       {name: "plan9.read", params: []string{"fid: &mut Fid", "buf: []mut u8", "offset: u64"}, ret: "!usize", doc: "Reads bytes from an open Plan 9 Fid."},
+	"plan9.read_file":  {name: "plan9.read_file", params: []string{"path: str", "out: []mut u8"}, ret: "![]u8", doc: "Reads an entire capability file into a caller-supplied buffer."},
+	"plan9.write":      {name: "plan9.write", params: []string{"fid: &mut Fid", "data: []u8", "offset: u64"}, ret: "!usize", doc: "Writes bytes to an open Plan 9 Fid."},
+	"plan9.write_all":  {name: "plan9.write_all", params: []string{"path: str", "data: []u8"}, ret: "!usize", doc: "Writes all bytes to a capability path."},
+	"plan9.ctl":        {name: "plan9.ctl", params: []string{"path: str", "cmd: str"}, ret: "void", doc: "Sends a Plan 9 control message."},
+	"plan9.clunk":      {name: "plan9.clunk", params: []string{"fid: Fid"}, ret: "void", doc: "Consumes and closes an open Plan 9 Fid."},
+	"clock.mono":       {name: "clock.mono", params: nil, ret: "!Duration", doc: "Reads the monotonic clock via /clock capability."},
+	"clock.mono_ns":    {name: "clock.mono_ns", params: nil, ret: "!Duration", doc: "Reads monotonic nanoseconds via /clock capability."},
+	"memfs.faulty":     {name: "memfs.faulty", params: []string{"seed: u64"}, ret: "MemFS", doc: "Constructs a deterministic fault-injecting in-memory 9P server."},
+	"simclock.virtual": {name: "simclock.virtual", params: []string{"step: Duration"}, ret: "SimClock", doc: "Constructs a deterministic virtual clock capability server."},
 }
 
 var attrDocs = map[string]string{
@@ -78,7 +78,7 @@ var attrDocs = map[string]string{
 	"derive":       "`@derive(Eq, Debug, Wire, Json)` — Synthesizes zero-alloc pure-MIR helper functions for structs and enums.",
 	"repr":         "`@repr(c | packed | u8..u64)` — Controls C ABI alignment, packed layout, or explicit enum discriminant width.",
 	"target":       "`@target(c23 | gopkg | wasm32 | js)` — Restricts declaration emission to the listed target backends.",
-	"grad":         "`@grad` — Compile-time MIR reverse-mode automatic differentiation generating a zero-alloc `<fn>_grad` companion.",
+	"grad":         "`@grad` — Compile-time MIR reverse-mode automatic differentiation generating a zero-alloc `<func>_grad` companion.",
 	"assert_fact":  "`@assert_fact(allocates == none)` — Enforces static `ftlc --facts` machine-code guarantees at build time.",
 	"island":       "`@island` — Marks a GoSX/WebGPU island component emitted for browser `wasm32` + micro-ES2022.",
 	"unit":         "`@unit(\"m/s\")` — Dimensional unit annotation checked statically across arithmetic and assignments.",
@@ -88,7 +88,7 @@ var attrDocs = map[string]string{
 	"shareable":    "`@shareable` — Seals a type's thread-safety contract in `kuda.lock` (checked by `pkg.AuditCapabilities`).",
 	"prove_elided": "`@prove_elided` — Requires static bounds/div-zero/overflow proofs for every check in the function (`KD2505`).",
 	"atomic_step":  "`@atomic_step` — Marks a non-yielding cancellation-safe `alt` arm step (`KD3105`).",
-	"step":         "`@step(hz = N, rollback = fn)` — Fixed-rate step handler with deterministic rollback metadata.",
+	"step":         "`@step(hz = N, rollback = func)` — Fixed-rate step handler with deterministic rollback metadata.",
 	"specialize":   "`@specialize` — Marks a concrete `impl` specialization overriding a generic trait impl.",
 }
 
@@ -104,26 +104,26 @@ func derivedHelpersForDecl(d *check.DeclHIR) []derivedHelperInfo {
 	for _, drv := range d.Derives {
 		switch drv {
 		case "Eq":
-			out = append(out, derivedHelperInfo{name: d.Name + "_eq", sig: fmt.Sprintf("fn %s_eq(a: %s, b: %s) -> bool", d.Name, stName, stName)})
+			out = append(out, derivedHelperInfo{name: d.Name + "_eq", sig: fmt.Sprintf("func %s_eq(a: %s, b: %s) -> bool", d.Name, stName, stName)})
 		case "Wire":
 			if d.Kind == check.KindStruct {
 				out = append(out,
-					derivedHelperInfo{name: d.Name + "_wire_size", sig: fmt.Sprintf("fn %s_wire_size() -> u32", d.Name)},
-					derivedHelperInfo{name: d.Name + "_wire_align", sig: fmt.Sprintf("fn %s_wire_align() -> u32", d.Name)},
+					derivedHelperInfo{name: d.Name + "_wire_size", sig: fmt.Sprintf("func %s_wire_size() -> u32", d.Name)},
+					derivedHelperInfo{name: d.Name + "_wire_align", sig: fmt.Sprintf("func %s_wire_align() -> u32", d.Name)},
 					derivedHelperInfo{name: strings.ToUpper(d.Name) + "_WIRE_SIZE", sig: fmt.Sprintf("const %s_WIRE_SIZE: usize", strings.ToUpper(d.Name))},
 				)
 			}
 		case "Debug":
 			if d.Kind == check.KindEnum {
-				out = append(out, derivedHelperInfo{name: d.Name + "_debug", sig: fmt.Sprintf("fn %s_debug(v: %s) -> str", d.Name, stName)})
+				out = append(out, derivedHelperInfo{name: d.Name + "_debug", sig: fmt.Sprintf("func %s_debug(v: %s) -> str", d.Name, stName)})
 			} else {
-				out = append(out, derivedHelperInfo{name: d.Name + "_debug", sig: fmt.Sprintf("fn %s_debug() -> str", d.Name)})
+				out = append(out, derivedHelperInfo{name: d.Name + "_debug", sig: fmt.Sprintf("func %s_debug() -> str", d.Name)})
 			}
-			out = append(out, derivedHelperInfo{name: d.Name + "_debug_fields", sig: fmt.Sprintf("fn %s_debug_fields() -> usize", d.Name)})
+			out = append(out, derivedHelperInfo{name: d.Name + "_debug_fields", sig: fmt.Sprintf("func %s_debug_fields() -> usize", d.Name)})
 		case "Json":
-			out = append(out, derivedHelperInfo{name: d.Name + "_to_json", sig: fmt.Sprintf("fn %s_to_json(v: %s, out: []mut u8) -> usize", d.Name, stName)})
+			out = append(out, derivedHelperInfo{name: d.Name + "_to_json", sig: fmt.Sprintf("func %s_to_json(v: %s, out: []mut u8) -> usize", d.Name, stName)})
 			if d.Kind == check.KindStruct {
-				out = append(out, derivedHelperInfo{name: d.Name + "_json_schema", sig: fmt.Sprintf("fn %s_json_schema() -> str", d.Name)})
+				out = append(out, derivedHelperInfo{name: d.Name + "_json_schema", sig: fmt.Sprintf("func %s_json_schema() -> str", d.Name)})
 			}
 		}
 	}
@@ -257,48 +257,59 @@ func (s *Server) hover(uri string, pos Position) (*Hover, error) {
 		}
 	}
 
-	// Scoped identifier (`core::clamp_i64`, `Enum::Variant`, `std::core`, `pkg_00::fn0`).
-	if parent := node.Parent(); parent != nil && w.Type(parent) == "scoped_identifier" {
-		sc, nm := w.Field(parent, "scope"), w.Field(parent, "name")
-		if nm == node && sc != nil {
-			scopeStr := strings.TrimSpace(w.Text(sc))
-			if scopeStr == "std" {
-				cat := s.getStdlibLocked()
-				if fi, ok := cat.files["std::"+ident]; ok {
-					return makeHover(fmt.Sprintf("```kuda\nmodule std::%s\n```\n\nEmbedded Kuda standard library module (`%d` declarations).", ident, len(fi.Decls))), nil
-				}
+	// Scoped or qualified identifier (`core.clamp_i64`, `Enum.Variant`, `std.core`, `pkg_00.fn0`)
+	// and struct field or inherent method hover (`hdr.magic`, `b.sum_items()`).
+	if parent := node.Parent(); parent != nil {
+		pt := w.Type(parent)
+		if pt == "scoped_identifier" || pt == "field_expr" {
+			var sc, nm *gts.Node
+			if pt == "scoped_identifier" {
+				sc, nm = w.Field(parent, "scope"), w.Field(parent, "name")
+			} else {
+				sc, nm = w.Field(parent, "target"), w.Field(parent, "field")
 			}
-			if bs, ok := builtinScopedSigs[scopeStr+"::"+ident]; ok {
-				return makeHover(formatBuiltinHover(bs)), nil
-			}
-			if ed := s.resolveFileTypeLocked(doc.path, scopeStr); ed != nil && ed.Kind == check.KindEnum {
-				for _, v := range ed.Variants {
-					if v.Name == ident {
-						payload := ""
-						if v.Type != "" {
-							payload = "(" + v.Type + ")"
+			if nm == node && sc != nil {
+				scopeStr := strings.TrimSpace(w.Text(sc))
+				if pt == "field_expr" {
+					recvTy := s.inferExprTypeLocked(doc.path, curEnclosingDecl(node, w), sc, w)
+					if md := s.resolveFileMethodLocked(doc.path, recvTy, ident); md != nil {
+						return makeHover(s.formatDeclHoverLocked(md)), nil
+					}
+					if sd := s.resolveFileTypeLocked(doc.path, recvTy); sd != nil && sd.Kind == check.KindStruct {
+						for _, f := range sd.Fields {
+							if f.Name == ident {
+								return makeHover(fmt.Sprintf("```kuda\n%s.%s: %s\n```\n\nField of struct `%s` (`%s:%d`).", sd.Name, f.Name, f.Type, sd.Name, sd.File, f.Line)), nil
+							}
 						}
-						return makeHover(fmt.Sprintf("```kuda\n%s::%s%s\n```\n\nVariant of enum `%s` (`%s:%d`).", ed.Name, v.Name, payload, ed.Name, ed.File, v.Line)), nil
+					}
+					if recvTy == "str" || recvTy == "[]u8" || recvTy == "[]mut u8" {
+						if bs, ok := builtinDotMethodSig(recvTy, ident); ok {
+							return makeHover(formatBuiltinHover(bs)), nil
+						}
 					}
 				}
-			}
-			if target := s.resolveScopeExportLocked(doc.path, scopeStr, ident); target != nil {
-				return makeHover(s.formatDeclHoverLocked(target)), nil
-			}
-		}
-	}
-
-	// Struct field or inherent method hover (`hdr.magic`, `b.sum_items()`).
-	if parent := node.Parent(); parent != nil && w.Type(parent) == "field_expr" && w.Field(parent, "field") == node {
-		tg := w.Field(parent, "target")
-		recvTy := s.inferExprTypeLocked(doc.path, curEnclosingDecl(node, w), tg, w)
-		if md := s.resolveFileMethodLocked(doc.path, recvTy, ident); md != nil {
-			return makeHover(s.formatDeclHoverLocked(md)), nil
-		}
-		if sd := s.resolveFileTypeLocked(doc.path, recvTy); sd != nil && sd.Kind == check.KindStruct {
-			for _, f := range sd.Fields {
-				if f.Name == ident {
-					return makeHover(fmt.Sprintf("```kuda\n%s.%s: %s\n```\n\nField of struct `%s` (`%s:%d`).", sd.Name, f.Name, f.Type, sd.Name, sd.File, f.Line)), nil
+				if scopeStr == "std" {
+					cat := s.getStdlibLocked()
+					if fi, ok := cat.files["std."+ident]; ok {
+						return makeHover(fmt.Sprintf("```kuda\nmodule std.%s\n```\n\nEmbedded Kuda standard library module (`%d` declarations).", ident, len(fi.Decls))), nil
+					}
+				}
+				if bs, ok := builtinScopedSigs[scopeStr+"."+ident]; ok {
+					return makeHover(formatBuiltinHover(bs)), nil
+				}
+				if ed := s.resolveFileTypeLocked(doc.path, scopeStr); ed != nil && ed.Kind == check.KindEnum {
+					for _, v := range ed.Variants {
+						if v.Name == ident {
+							payload := ""
+							if v.Type != "" {
+								payload = "(" + v.Type + ")"
+							}
+							return makeHover(fmt.Sprintf("```kuda\n%s.%s%s\n```\n\nVariant of enum `%s` (`%s:%d`).", ed.Name, v.Name, payload, ed.Name, ed.File, v.Line)), nil
+						}
+					}
+				}
+				if target := s.resolveScopeExportLocked(doc.path, scopeStr, ident); target != nil {
+					return makeHover(s.formatDeclHoverLocked(target)), nil
 				}
 			}
 		}
@@ -365,7 +376,7 @@ func (s *Server) findDerivedHoverLocked(docPath, name string) string {
 			if len(d.TypeParams) > 0 && strings.HasPrefix(name, d.Name+"__") {
 				for _, suf := range []string{"_eq", "_to_json", "_debug", "_debug_fields", "_wire_size", "_wire_align", "_json_schema"} {
 					if strings.HasSuffix(name, suf) {
-						return fmt.Sprintf("```kuda\nfn %s(...)\n```\n\nMonomorphized helper synthesized by `@derive(%s)` on generic `%s` (`%s:%d`).", name, strings.Join(d.Derives, ", "), d.Name, d.File, d.StartLine)
+						return fmt.Sprintf("```kuda\nfunc %s(...)\n```\n\nMonomorphized helper synthesized by `@derive(%s)` on generic `%s` (`%s:%d`).", name, strings.Join(d.Derives, ", "), d.Name, d.File, d.StartLine)
 					}
 				}
 			}
@@ -385,7 +396,28 @@ func formatBuiltinHover(bs builtinSig) string {
 	if ret == "" {
 		ret = "void"
 	}
-	return fmt.Sprintf("```kuda\nfn %s(%s) -> %s\n```\n\n%s", bs.name, strings.Join(bs.params, ", "), ret, bs.doc)
+	return fmt.Sprintf("```kuda\nfunc %s(%s) -> %s\n```\n\n%s", bs.name, strings.Join(bs.params, ", "), ret, bs.doc)
+}
+
+func builtinDotMethodSig(recvTy, name string) (builtinSig, bool) {
+	if recvTy == "str" {
+		switch name {
+		case "bytes":
+			return builtinSig{name: "bytes", ret: "[]u8", doc: "Returns the UTF-8 byte slice view of a string (zero-alloc)."}, true
+		case "trim":
+			return builtinSig{name: "trim", ret: "str", doc: "Returns a slice with leading and trailing ASCII whitespace removed (zero-alloc)."}, true
+		case "contains":
+			return builtinSig{name: "contains", params: []string{"sub: str"}, ret: "bool", doc: "Reports whether sub occurs within the string."}, true
+		case "starts_with":
+			return builtinSig{name: "starts_with", params: []string{"pre: str"}, ret: "bool", doc: "Reports whether the string begins with pre."}, true
+		case "ends_with":
+			return builtinSig{name: "ends_with", params: []string{"suf: str"}, ret: "bool", doc: "Reports whether the string ends with suf."}, true
+		}
+	}
+	if (recvTy == "[]u8" || recvTy == "[]mut u8") && name == "as_str" {
+		return builtinSig{name: "as_str", ret: "str", doc: "Views a byte slice as a string (zero-alloc)."}, true
+	}
+	return builtinSig{}, false
 }
 
 func (s *Server) signatureHelp(uri string, pos Position) (*SignatureHelp, error) {
@@ -399,8 +431,8 @@ func (s *Server) signatureHelp(uri string, pos Position) (*SignatureHelp, error)
 		return nil, nil
 	}
 	src := doc.tree.Source()
-	cu := doc.offsetUTF16(pos)
-	byteOff := doc.byteForUTF16(cu)
+	cu := doc.treeOffsetUTF16(pos)
+	byteOff := doc.treeByteForUTF16(cu)
 	// Walk enclosing call_expr from the smallest node containing cursor.
 	node := doc.tree.NamedDescendantForUTF16Range(cu, cu)
 	if node == nil && cu > 0 {
@@ -466,6 +498,9 @@ doneCount:
 	case "scoped_identifier":
 		scope = strings.TrimSpace(w.Text(w.Field(calleeNode, "scope")))
 		name = w.Text(w.Field(calleeNode, "name"))
+	case "field_expr":
+		scope = strings.TrimSpace(w.Text(w.Field(calleeNode, "target")))
+		name = w.Text(w.Field(calleeNode, "field"))
 	default:
 		return nil, nil
 	}
@@ -474,7 +509,7 @@ doneCount:
 	var params []ParameterInformation
 	var docStr string
 	if scope != "" {
-		if bs, ok := builtinScopedSigs[scope+"::"+name]; ok {
+		if bs, ok := builtinScopedSigs[scope+"."+name]; ok {
 			sigLabel = fmt.Sprintf("%s(%s) -> %s", bs.name, strings.Join(bs.params, ", "), bs.ret)
 			docStr = bs.doc
 			for _, p := range bs.params {
@@ -609,9 +644,10 @@ func (s *Server) inferExprTypeLocked(docPath string, fnNode *gts.Node, e *gts.No
 			return d.ExplicitRet
 		}
 	case "field_expr":
-		ot := s.inferExprTypeLocked(docPath, fnNode, w.Field(e, "target"), w)
-		otClean := stripTypeModifiers(ot)
+		tg := w.Field(e, "target")
 		fld := w.Text(w.Field(e, "field"))
+		ot := s.inferExprTypeLocked(docPath, fnNode, tg, w)
+		otClean := stripTypeModifiers(ot)
 		if (strings.HasPrefix(ot, "[]") || strings.HasPrefix(ot, "[") || otClean == "str") && fld == "len" {
 			return "usize"
 		}
@@ -620,6 +656,15 @@ func (s *Server) inferExprTypeLocked(docPath string, fnNode *gts.Node, e *gts.No
 				if f.Name == fld {
 					return f.Type
 				}
+			}
+		}
+		if tg != nil {
+			sc := strings.TrimSpace(w.Text(tg))
+			if ed := s.resolveFileTypeLocked(docPath, sc); ed != nil && ed.Kind == check.KindEnum {
+				return ed.Name
+			}
+			if d := s.resolveScopeExportLocked(docPath, sc, fld); d != nil {
+				return d.ExplicitRet
 			}
 		}
 	case "slice_expr":
@@ -667,7 +712,7 @@ func (s *Server) inferExprTypeLocked(docPath string, fnNode *gts.Node, e *gts.No
 		case "scoped_identifier":
 			sc := strings.TrimSpace(w.Text(w.Field(callee, "scope")))
 			nm := w.Text(w.Field(callee, "name"))
-			if bs, ok := builtinScopedSigs[sc+"::"+nm]; ok {
+			if bs, ok := builtinScopedSigs[sc+"."+nm]; ok {
 				return bs.ret
 			}
 			if ed := s.resolveFileTypeLocked(docPath, sc); ed != nil && ed.Kind == check.KindEnum {
@@ -680,8 +725,9 @@ func (s *Server) inferExprTypeLocked(docPath string, fnNode *gts.Node, e *gts.No
 				return d.InferredRet
 			}
 		case "field_expr":
-			recvTy := stripTypeModifiers(s.inferExprTypeLocked(docPath, fnNode, w.Field(callee, "target"), w))
+			tg := w.Field(callee, "target")
 			mn := w.Text(w.Field(callee, "field"))
+			recvTy := stripTypeModifiers(s.inferExprTypeLocked(docPath, fnNode, tg, w))
 			if md := s.resolveFileMethodLocked(docPath, recvTy, mn); md != nil {
 				if md.ExplicitRet != "" {
 					return md.ExplicitRet
@@ -690,6 +736,9 @@ func (s *Server) inferExprTypeLocked(docPath string, fnNode *gts.Node, e *gts.No
 			}
 			if recvTy == "Arena" && (mn == "alloc" || mn == "alloc_zeroed" || mn == "buf") {
 				return "[]mut u8"
+			}
+			if bs, ok := builtinDotMethodSig(recvTy, mn); ok {
+				return bs.ret
 			}
 			switch mn {
 			case "as_u64":
@@ -706,8 +755,21 @@ func (s *Server) inferExprTypeLocked(docPath string, fnNode *gts.Node, e *gts.No
 				return "f32"
 			case "as_f64":
 				return "f64"
-			case "as_bytes":
-				return "[]u8"
+			}
+			if tg != nil {
+				sc := strings.TrimSpace(w.Text(tg))
+				if bs, ok := builtinScopedSigs[sc+"."+mn]; ok {
+					return bs.ret
+				}
+				if ed := s.resolveFileTypeLocked(docPath, sc); ed != nil && ed.Kind == check.KindEnum {
+					return ed.Name
+				}
+				if d := s.resolveScopeExportLocked(docPath, sc, mn); d != nil {
+					if d.ExplicitRet != "" {
+						return d.ExplicitRet
+					}
+					return d.InferredRet
+				}
 			}
 		}
 	}

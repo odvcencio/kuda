@@ -572,7 +572,7 @@ pub struct GsxmHeader {
 }
 
 @assert_fact(allocates == none)
-pub fn check_gsxm_magic(buf: []u8) -> i32 {
+pub func check_gsxm_magic(buf: []u8) -> i32 {
     if buf.len < 24 {
         return -1;
     }
@@ -586,8 +586,8 @@ pub fn check_gsxm_magic(buf: []u8) -> i32 {
 
 @assert_fact(allocates == none)
 @assert_fact(vectorized == true)
-pub fn saxpy_f32(out: []mut f32, x: []f32, y: []f32, alpha: f32) {
-    let mut n = out.len;
+pub func saxpy_f32(out: []mut f32, x: []f32, y: []f32, alpha: f32) {
+    var n = out.len;
     if x.len < n { n = x.len; }
     if y.len < n { n = y.len; }
     for i in 0..n {

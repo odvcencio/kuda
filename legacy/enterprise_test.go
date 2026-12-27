@@ -66,7 +66,7 @@ func TestPortCOBOLBankingEnterpriseAndLeanReceipt(t *testing.T) {
 	if !strings.Contains(res.KudaSource, "@wire(size = 45)") {
 		t.Fatalf("expected @wire(size = 45) for LEDGER-REC, got:\n%s", res.KudaSource)
 	}
-	if !strings.Contains(res.KudaSource, "para_step_debit(st);") || !strings.Contains(res.KudaSource, "para_step_credit(st);") {
+	if !strings.Contains(res.KudaSource, "para_step_debit(st)") || !strings.Contains(res.KudaSource, "para_step_credit(st)") {
 		t.Fatalf("expected PERFORM THRU to emit both para_step_debit and para_step_credit:\n%s", res.KudaSource)
 	}
 
@@ -296,10 +296,10 @@ END MODULE KudaMath
 		t.Fatalf("expected receipt.ModuleName=KUDAMATH, got %q", res.Receipt.ModuleName)
 	}
 
-	// 1. Emitted Kuda source (with std::sci ViewND + WHERE + negative/positive strided DO) parses with 0 errors!
+	// 1. Emitted Kuda source (with std.sci ViewND + WHERE + negative/positive strided DO) parses with 0 errors!
 	assertValidKudaSyntax(t, "KudaMath", res.KudaSource)
-	if !strings.Contains(res.KudaSource, "sci::view1d_col_base1") {
-		t.Fatalf("expected std::sci ViewND lowering in Kuda source:\n%s", res.KudaSource)
+	if !strings.Contains(res.KudaSource, "sci.view1d_col_base1") {
+		t.Fatalf("expected std.sci ViewND lowering in Kuda source:\n%s", res.KudaSource)
 	}
 
 	// 2. Verify Lean 4 receipt validity.
@@ -332,7 +332,7 @@ END MODULE KudaMath
 	if !sum.Passed || sum.FailedCases != 0 || sum.TotalCases < 1200 || !sum.FTLCZeroAlloc || !sum.LeanProofValid {
 		t.Fatalf("SCALE_SLICE oracle failed: %+v (first=%+v shrunk=%+v)", sum, sum.FirstFailure, sum.ShrunkCounterexample)
 	}
-	t.Logf("Fortran 90 MODULE KudaMath::SCALE_SLICE verified: %d/%d passed, max_abs_err=%.3e, allocates:null=%v, vec_loops=%d, lean_thms=%d",
+	t.Logf("Fortran 90 MODULE KudaMath.SCALE_SLICE verified: %d/%d passed, max_abs_err=%.3e, allocates:null=%v, vec_loops=%d, lean_thms=%d",
 		sum.TotalCases-sum.FailedCases, sum.TotalCases, sum.MaxAbsErr, sum.FTLCZeroAlloc, sum.FTLCVectorizedLoops, res.Receipt.LeanProof.TheoremCount)
 
 	// 5. Verify second procedure (SELF_MASK_FLIP with inline self-referencing WHERE) across 1,000+ cases too!

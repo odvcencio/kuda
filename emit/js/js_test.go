@@ -386,8 +386,8 @@ func buildHermeticTestWasm() []byte {
 	gsxmPay = appLP(gsxmPay, "0")  // path "0" (span at slot 11)
 	gsxmPay = appLP(gsxmPay, "")   // tag
 	gsxmPay = appLP(gsxmPay, "gsxm-42")
-	gsxmPay = appLP(gsxmPay, "")        // attr
-	gsxmPay = putWords(gsxmPay, 0)      // 0 children
+	gsxmPay = appLP(gsxmPay, "")   // attr
+	gsxmPay = putWords(gsxmPay, 0) // 0 children
 	var gsxmFrame []byte
 	gsxmFrame = putWords(gsxmFrame, 0x4d585347, 1|(3<<16), 9, uint32(len(gsxmPay)), 0, 1)
 	gsxmFrame = append(gsxmFrame, gsxmPay...)
@@ -530,7 +530,7 @@ func buildHermeticTestWasm() []byte {
 		b = i32c(b, addrGSXM)
 		b = i32c(b, int64(len(gsxmFrame)))
 		b = i32c(b, 0)
-		b = append(b, 0x10, 2, 0x21, 1) // call p9.write, set local 1
+		b = append(b, 0x10, 2, 0x21, 1)       // call p9.write, set local 1
 		b = append(b, 0x20, 0, 0x10, 3, 0x1a) // call p9.clunk(fid), drop
 		b = append(b, 0x20, 1, 0x0b)          // return n
 		bodies = append(bodies, b)
@@ -886,13 +886,13 @@ pub struct GsxmHeader {
 }
 
 @target(js)
-pub fn format_route(base: str, slug: str) -> str {
+pub func format_route(base: str, slug: str) -> str {
 	return base + "/" + slug;
 }
 
 @target(js)
-pub fn compute_badge(n: u32) -> u32 {
-	let mut acc: u32 = 0;
+pub func compute_badge(n: u32) -> u32 {
+	var acc: u32 = 0;
 	for i in 1..=n {
 		acc = acc + i;
 	}
@@ -900,10 +900,10 @@ pub fn compute_badge(n: u32) -> u32 {
 }
 
 @target(wasm32)
-pub fn island_mount() -> !void uses /dom:rw, /nav:ctl {
-	let fd: Fid = plan9::open("/dom/island/counter", OpenMode::ReadWrite)?;
-	let _ = plan9::write(&fd, b"hello")?;
-	plan9::clunk(fd);
+pub func island_mount() -> !void uses /dom:rw, /nav:ctl {
+	let fd: Fid = plan9.open("/dom/island/counter", OpenMode.ReadWrite)?;
+	let _ = plan9.write(&fd, b"hello")?;
+	plan9.clunk(fd);
 }
 `
 	mod, diags, err := frontend.Compile("gosx_dual_island.kd", []byte(src))

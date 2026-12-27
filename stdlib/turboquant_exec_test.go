@@ -37,59 +37,59 @@ enabled = ["c23"]
 	}
 
 	appSrc := `pkg tq_exec
-import std::turboquant
+import std.turboquant
 
-pub fn check_fwht_and_norm(mut v: []mut f32, ro: []f32) -> i32 {
-    let n0: f32 = turboquant::l2_norm_sq_f32(ro);
-    turboquant::fwht_inplace_f32(v);
-    let n1: f32 = turboquant::l2_norm_sq_f32(ro);
+pub func check_fwht_and_norm(mut v: []mut f32, ro: []f32) -> i32 {
+    let n0: f32 = turboquant.l2_norm_sq_f32(ro)
+    turboquant.fwht_inplace_f32(v)
+    let n1: f32 = turboquant.l2_norm_sq_f32(ro)
     // Parseval identity for unnormalized FWHT of length 8: ||H*x||^2 = 8 * ||x||^2
-    let diff: f32 = n1 - 8.0f32 * n0;
+    let diff: f32 = n1 - 8.0f32 * n0
     if diff < -0.01f32 || diff > 0.01f32 {
-        return 10;
+        return 10
     }
-    return 0;
+    return 0
 }
 
-pub fn check_pack2(idx: []u8, mut packed: []mut u8, packed_ro: []u8, mut out: []mut u8, out_ro: []u8) -> i32 {
-    let n: usize = turboquant::pack_2bit(idx, packed);
+pub func check_pack2(idx: []u8, mut packed: []mut u8, packed_ro: []u8, mut out: []mut u8, out_ro: []u8) -> i32 {
+    let n: usize = turboquant.pack_2bit(idx, packed)
     if n != 2 { return 20; }
-    turboquant::unpack_2bit(packed_ro, out, idx.len);
+    turboquant.unpack_2bit(packed_ro, out, idx.len)
     for i in 0..idx.len {
         if out_ro[i] != (idx[i] & 3) { return 21; }
     }
-    return 0;
+    return 0
 }
 
-pub fn check_pack3(idx: []u8, mut packed: []mut u8, packed_ro: []u8, mut out: []mut u8, out_ro: []u8) -> i32 {
-    let n: usize = turboquant::pack_3bit(idx, packed);
+pub func check_pack3(idx: []u8, mut packed: []mut u8, packed_ro: []u8, mut out: []mut u8, out_ro: []u8) -> i32 {
+    let n: usize = turboquant.pack_3bit(idx, packed)
     if n != 3 { return 30; }
-    turboquant::unpack_3bit(packed_ro, out, idx.len);
+    turboquant.unpack_3bit(packed_ro, out, idx.len)
     for i in 0..idx.len {
         if out_ro[i] != (idx[i] & 7) { return 31; }
     }
-    return 0;
+    return 0
 }
 
-pub fn check_pack4_and_adc(idx: []u8, mut packed: []mut u8, packed_ro: []u8, mut out: []mut u8, out_ro: []u8, lut: []f32) -> i32 {
-    let n: usize = turboquant::pack_4bit(idx, packed);
+pub func check_pack4_and_adc(idx: []u8, mut packed: []mut u8, packed_ro: []u8, mut out: []mut u8, out_ro: []u8, lut: []f32) -> i32 {
+    let n: usize = turboquant.pack_4bit(idx, packed)
     if n != 4 { return 40; }
-    turboquant::unpack_4bit(packed_ro, out, idx.len);
+    turboquant.unpack_4bit(packed_ro, out, idx.len)
     for i in 0..idx.len {
         if out_ro[i] != (idx[i] & 15) { return 41; }
     }
-    let score: f32 = turboquant::adc_score_lut_4bit(packed_ro, lut, idx.len);
-    let mut want: f32 = 0.0f32;
+    let score: f32 = turboquant.adc_score_lut_4bit(packed_ro, lut, idx.len)
+    var want: f32 = 0.0f32
     for i in 0..idx.len {
-        want = want + lut[i * 16 + ((idx[i] & 15) as usize)];
+        want = want + lut[i * 16 + ((idx[i] & 15) as usize)]
     }
-    let d: f32 = score - want;
+    let d: f32 = score - want
     if d < -0.001f32 || d > 0.001f32 { return 42; }
-    return 0;
+    return 0
 }
 
-pub fn check_qjl_dot(a: []u64, b: []u64) -> i64 {
-    return turboquant::qjl_sign_dot_u64(a, b);
+pub func check_qjl_dot(a: []u64, b: []u64) -> i64 {
+    return turboquant.qjl_sign_dot_u64(a, b)
 }
 `
 	if err := os.WriteFile(filepath.Join(srcDir, "main.kd"), []byte(appSrc), 0o600); err != nil {

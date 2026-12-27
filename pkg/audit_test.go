@@ -36,7 +36,7 @@ pub struct Token {
 
 @no_panic
 @budget(arena = 16KiB, threads = 2, disk_write = 1KiB)
-pub fn read_cfg(path: str) -> i64 uses /fs/data:rw {
+pub func read_cfg(path: str) -> i64 uses /fs/data:rw {
     let _p: str = path;
     return 42;
 }
@@ -52,9 +52,9 @@ dep = { path = "../dep" }
 	writeFile(t, filepath.Join(appDir, "src", "main.kd"), `pkg app
 import dep
 
-pub fn main() -> i32 uses /fs/data:rw {
+pub func main() -> i32 uses /fs/data:rw {
     let tok: Token = Token.{ id: 7 };
-    let v: i64 = dep::read_cfg("/fs/data/cfg");
+    let v: i64 = dep.read_cfg("/fs/data/cfg");
     if tok.id == 7 && v == 42 {
         return 0;
     }

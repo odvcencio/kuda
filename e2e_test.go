@@ -449,7 +449,7 @@ func TestE2E_VerifyCheckTestAcidLSPFmtExplain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("kuda lsp failed: %v\n%s", err, string(lspOut))
 	}
-	if !strings.Contains(string(lspOut), `"textDocumentSync":{"change":2,"openClose":true`) || !strings.Contains(string(lspOut), `hello_cell::verify_physical_budget`) {
+	if !strings.Contains(string(lspOut), `"textDocumentSync":{"change":2,"openClose":true`) || !strings.Contains(string(lspOut), `hello_cell.verify_physical_budget`) {
 		t.Fatalf("unexpected kuda lsp JSON-RPC response:\n%s", string(lspOut))
 	}
 }
@@ -1053,9 +1053,9 @@ policy clean_credit {
 	const alefSrc = `
 pkg alef_e2e
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let ch: chan<i64> = chan<i64>(8);
-    let mut sum: i64 = 0;
+    var sum: i64 = 0;
 
     par {
         {
@@ -1259,7 +1259,7 @@ func TestE2E_MCPStdioServer(t *testing.T) {
 		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
 		"params": map[string]any{
 			"name":      "kuda_check",
-			"arguments": map[string]any{"source": "pkg ok\npub fn add(a: i32, b: i32) -> i32 { return a + b; }\n"},
+			"arguments": map[string]any{"source": "pkg ok\npub func add(a: i32, b: i32) -> i32 { return a + b; }\n"},
 		},
 	})
 	checkResp := recv()
@@ -1301,7 +1301,7 @@ func TestE2E_MCPStdioServer(t *testing.T) {
 func TestE2E_LSP317StdioInitializeHoverFormat(t *testing.T) {
 	tmp := t.TempDir()
 	kdPath := filepath.Join(tmp, "sample.kd")
-	src := "pkg demo\n\n/// Adds two integers.\npub fn add(a: i32, b: i32) -> i32 {\nreturn a+b;\n}\n"
+	src := "pkg demo\n\n/// Adds two integers.\npub func add(a: i32, b: i32) -> i32 {\nreturn a+b;\n}\n"
 	if err := os.WriteFile(kdPath, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1486,7 +1486,7 @@ func TestE2E_Phase7PrimitivesShowcaseAndKDM(t *testing.T) {
 
 @requires(lo <= hi)
 @ensures("result >= lo && result <= hi")
-pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+pub func clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
     if x < lo {
         return lo;
     }
@@ -1496,11 +1496,11 @@ pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
     return x;
 }
 
-pub fn scoped_read() -> i32 uses /etc/cfg:ctl {
+pub func scoped_read() -> i32 uses /etc/cfg:ctl {
     rfork(1) {
         mount("memfs:/v1", "/etc/cfg", 0);
-        let f: Fid = p9::open("/etc/cfg/app", 0);
-        p9::clunk(f);
+        let f: Fid = p9.open("/etc/cfg/app", 0);
+        p9.clunk(f);
     }
     return 0;
 }
@@ -1516,7 +1516,7 @@ pub fn scoped_read() -> i32 uses /etc/cfg:ctl {
 	escPath := filepath.Join(tmp, "rfork_esc.kd")
 	const escSrc = `pkg rfork_esc
 
-pub fn bad_mount() -> i32 uses /etc/cfg:ro {
+pub func bad_mount() -> i32 uses /etc/cfg:ro {
     rfork(1) {
         mount("memfs:/v1", "/etc/cfg", 0);
     }
@@ -1640,8 +1640,8 @@ func TestE2E_Phase8VerifiableKDMCheckout(t *testing.T) {
 		}
 	}
 	allOut, _, _ := runLC(t, "explain-error", "--all")
-	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 99 {
-		t.Fatalf("expected 99 documented KDxxxx codes, got %d", got)
+	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 100 {
+		t.Fatalf("expected 100 documented KDxxxx codes, got %d", got)
 	}
 }
 
@@ -2024,7 +2024,7 @@ func TestE2E_Phase13EosTurboQuantAndFSM(t *testing.T) {
 	if err := json.Unmarshal([]byte(allJSON), &entries); err != nil {
 		t.Fatalf("unmarshal explain-error --all --json: %v", err)
 	}
-	if len(entries) != 99 {
-		t.Fatalf("expected 99 KDxxxx JSON entries, got %d", len(entries))
+	if len(entries) != 100 {
+		t.Fatalf("expected 100 KDxxxx JSON entries, got %d", len(entries))
 	}
 }

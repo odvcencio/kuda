@@ -220,13 +220,13 @@ pub struct Pair {
 }
 
 @target(wasm32)
-pub fn add_pair(x: u32, y: u32) -> u32 {
-    return x + y;
+pub func add_pair(x: u32, y: u32) -> u32 {
+    return x + y
 }
 
 test "pair math" {
-    let s = add_pair(2, 3);
-    assert(s == 5);
+    let s = add_pair(2, 3)
+    assert(s == 5)
 }
 `
 	// 1. kuda_check (clean & error)
@@ -239,7 +239,7 @@ test "pair math" {
 	}
 	_, badChk := decodeToolJSON(t, callRPC(t, srv, 2, "tools/call", map[string]any{
 		"name":      "kuda_check",
-		"arguments": map[string]any{"source": "pkg bad\npub fn f() -> u32 { let x = ; }\n"},
+		"arguments": map[string]any{"source": "pkg bad\npub func f() -> u32 { let x = }\n"},
 	}))
 	if badChk["clean"] != false {
 		t.Fatalf("expected failing kuda_check on syntax error, got %+v", badChk)
@@ -248,7 +248,7 @@ test "pair math" {
 	// 2. kuda_fmt
 	_, fmtRes := decodeToolJSON(t, callRPC(t, srv, 3, "tools/call", map[string]any{
 		"name":      "kuda_fmt",
-		"arguments": map[string]any{"source": "pkg  fmt_test\npub   fn  hi()->u32{return 1;}\n"},
+		"arguments": map[string]any{"source": "pkg  fmt_test\npub   func  hi()->u32{return 1;}\n"},
 	}))
 	if fmtRes["ok"] != true || fmtRes["changed"] != true {
 		t.Fatalf("unexpected kuda_fmt result: %+v", fmtRes)
@@ -268,7 +268,7 @@ test "pair math" {
 		"name":      "kuda_acid_inspect",
 		"arguments": map[string]any{"source": sampleKD, "filename": "demo.kd", "line": 10},
 	}))
-	if acidRes["symbol"] != "mcp_demo::add_pair" {
+	if acidRes["symbol"] != "mcp_demo.add_pair" {
 		t.Fatalf("unexpected kuda_acid_inspect result: %+v", acidRes)
 	}
 
@@ -410,7 +410,7 @@ test "pair math" {
 	}
 
 	// 12. Kuda Markup (.kdm) tools: kuda_kdm_check (clean + KD6001), kuda_kdm_build (static 0 B + @island < 2 KiB), and kuda_fmt on .kdm.
-	const staticKDM = `package docs_page;
+	const staticKDM = `package docs_page
 pub component Home() {
   <main class="shell">
     <h1>Hello Kuda Markup</h1>
@@ -420,17 +420,17 @@ pub component Home() {
   </main>
 }
 `
-	const badKDM = `package bad_page;
+	const badKDM = `package bad_page
 pub component Bad() {
   <button onclick="alert(1)">Boom</button>
 }
 `
-	const islandKDM = `package counter_app;
+	const islandKDM = `package counter_app
 @island component Counter(initial: i64) uses /dom/counter:rw {
-  signal count: i64 = initial;
-  derived doubled: i64 = count * 2;
-  fn inc() {
-    count = count + 1;
+  signal count: i64 = initial
+  derived doubled: i64 = count * 2
+  func inc() {
+    count = count + 1
   }
   <section class="counter">
     <p>{count}</p>
@@ -476,20 +476,20 @@ pub component Bad() {
 	}
 	_, kdmFmt := decodeToolJSON(t, callRPC(t, srv, 204, "tools/call", map[string]any{
 		"name":      "kuda_fmt",
-		"arguments": map[string]any{"source": "package p;\npub component C(){<div>hi</div>}\n", "filename": "c.kdm"},
+		"arguments": map[string]any{"source": "package p\npub component C(){<div>hi</div>}\n", "filename": "c.kdm"},
 	}))
 	if kdmFmt["ok"] != true || !strings.Contains(fmt.Sprint(kdmFmt["formatted"]), "pub component C()") {
 		t.Fatalf("unexpected kuda_fmt .kdm result: %+v", kdmFmt)
 	}
 
 	// 13. kuda_kdm_verify on clean verified Checkout (21 states, Lean CST valid, sha384- bound) and buggy empty-cart Checkout (KD6008 trace).
-	const verifiedCheckout = `package shop;
+	const verifiedCheckout = `package shop
 @island pub component Checkout() uses /dom/checkout:rw {
-  signal step: i64 = 0;
-  signal items: i64 = 1;
-  signal locked: bool = false;
-  derived total_cents: i64 = items * 1500;
-  derived can_submit: bool = step == 0 && items > 0 && !locked;
+  signal step: i64 = 0
+  signal items: i64 = 1
+  signal locked: bool = false
+  derived total_cents: i64 = items * 1500
+  derived can_submit: bool = step == 0 && items > 0 && !locked
 
   @invariant(step >= 0 && step <= 3)
   @invariant(items >= 0 && items <= 5)
@@ -501,15 +501,15 @@ pub component Bad() {
 
   @requires(step == 0 && items < 5)
   @ensures(items == old(items) + 1)
-  fn add_item() { items = items + 1; }
+  func add_item() { items = items + 1 }
   @requires(step == 0 && items > 0)
   @ensures(items == old(items) - 1)
-  fn remove_item() { items = items - 1; }
-  fn submit() { if (!locked && step == 0 && items > 0) { locked = true; step = 1; } }
-  fn on_ok() { if (step == 1) { locked = false; step = 2; } }
-  fn on_err() { if (step == 1) { locked = false; step = 3; } }
-  fn retry() { if (step == 3) { locked = false; step = 0; } }
-  fn reset() { if (step == 2) { locked = false; items = 1; step = 0; } }
+  func remove_item() { items = items - 1 }
+  func submit() { if (!locked && step == 0 && items > 0) { locked = true; step = 1 } }
+  func on_ok() { if (step == 1) { locked = false; step = 2 } }
+  func on_err() { if (step == 1) { locked = false; step = 3 } }
+  func retry() { if (step == 3) { locked = false; step = 0 } }
+  func reset() { if (step == 2) { locked = false; items = 1; step = 0 } }
 
   <div class="checkout">
     <output>{step}</output>
@@ -626,19 +626,19 @@ pub cap Wide at "/a/b/c/d" {
     file "c1": ctl u32,
     file "c2": ctl u32,
 }
-pub fn gpu_loop() -> i32 uses /gpu/buf:rw {
-    let fd: Fid = plan9::open("/gpu/buf/0", 2);
+pub func gpu_loop() -> i32 uses /gpu/buf:rw {
+    let fd: Fid = plan9.open("/gpu/buf/0", 2)
     for i in 0..4 {
-        plan9::write(fd, "px");
+        plan9.write(fd, "px")
     }
-    plan9::clunk(fd);
-    return 0;
+    plan9.clunk(fd)
+    return 0
 }
 @grad
-pub fn pure_memfs(x: f64) -> f64 {
-    let fd: Fid = memfs::open("/tmp/x", 0);
-    p9::clunk(fd);
-    return x;
+pub func pure_memfs(x: f64) -> f64 {
+    let fd: Fid = memfs.open("/tmp/x", 0)
+    p9.clunk(fd)
+    return x
 }
 `
 	tr, lintBad := decodeToolJSON(t, callRPC(t, srv, 230, "tools/call", map[string]any{
@@ -660,15 +660,15 @@ pub cap GpuSmall at "/gpu" {
     file "ctl": ctl u32,
     dir "buf": rw []u8,
 }
-pub fn batch() -> i32 uses /gpu/buf:rw {
-    let fd: Fid = plan9::open("/gpu/buf/0", 2);
-    plan9::write(fd, "frame");
-    plan9::clunk(fd);
-    return 0;
+pub func batch() -> i32 uses /gpu/buf:rw {
+    let fd: Fid = plan9.open("/gpu/buf/0", 2)
+    plan9.write(fd, "frame")
+    plan9.clunk(fd)
+    return 0
 }
 @grad
-pub fn sq(x: f64) -> f64 {
-    return x * x;
+pub func sq(x: f64) -> f64 {
+    return x * x
 }
 `
 	tr, lintClean := decodeToolJSON(t, callRPC(t, srv, 231, "tools/call", map[string]any{
@@ -713,11 +713,11 @@ pub fn sq(x: f64) -> f64 {
 	}
 
 	const miriSrc = `pkg miri_mcp
-pub fn add_ok(a: i64, b: i64) -> i64 {
-    return a + b;
+pub func add_ok(a: i64, b: i64) -> i64 {
+    return a + b
 }
-pub fn div_bad(a: i64, b: i64) -> i64 {
-    return a / b;
+pub func div_bad(a: i64, b: i64) -> i64 {
+    return a / b
 }
 `
 	tr, miriOK := decodeToolJSON(t, callRPC(t, plain, 241, "tools/call", map[string]any{
@@ -741,8 +741,8 @@ pub struct Pair {
     pub a: u32le,
     pub b: u32le,
 }
-pub fn sum_pair(p: Pair) -> u32 {
-    return (p.a as u32) + (p.b as u32);
+pub func sum_pair(p: Pair) -> u32 {
+    return (p.a as u32) + (p.b as u32)
 }
 `
 	tr, abiRes := decodeToolJSON(t, callRPC(t, plain, 243, "tools/call", map[string]any{
@@ -755,9 +755,9 @@ pub fn sum_pair(p: Pair) -> u32 {
 	}
 
 	const badFixSrc = `pkg fix_mcp
-pub fn oops() -> i32 uses /fs:ro {
-    let x: i32 = "wrong";
-    return x;
+pub func oops() -> i32 uses /fs:ro {
+    let x: i32 = "wrong"
+    return x
 }
 `
 	tr, fixRes := decodeToolJSON(t, callRPC(t, plain, 244, "tools/call", map[string]any{
@@ -771,8 +771,8 @@ pub fn oops() -> i32 uses /fs:ro {
 
 	// 10b. kuda_k8s_emit (pure deny-all, networked CellPool, and KD4306 fail-closed /unsafe).
 	const pureK8sSrc = `pkg pure_svc
-pub fn answer() -> i32 {
-    return 42;
+pub func answer() -> i32 {
+    return 42
 }
 `
 	tr, k8sPure1 := decodeToolJSON(t, callRPC(t, plain, 245, "tools/call", map[string]any{
@@ -797,8 +797,8 @@ pub fn answer() -> i32 {
 
 	const netCellSrc = `pkg api_cell
 @budget(arena = 64MiB, threads = 2)
-pub fn serve() -> i32 uses /net/tcp:rw {
-    return 0;
+pub func serve() -> i32 uses /net/tcp:rw {
+    return 0
 }
 `
 	tr, k8sCell := decodeToolJSON(t, callRPC(t, plain, 247, "tools/call", map[string]any{
@@ -820,8 +820,8 @@ pub fn serve() -> i32 uses /net/tcp:rw {
 	}
 
 	const unsafeK8sSrc = `pkg unsafe_svc
-pub fn peek(p: *i64) -> i64 uses /unsafe/raw:ro {
-    return *p;
+pub func peek(p: *i64) -> i64 uses /unsafe/raw:ro {
+    return *p
 }
 `
 	unsafeResp := callRPC(t, plain, 248, "tools/call", map[string]any{
@@ -850,7 +850,7 @@ pub fn peek(p: *i64) -> i64 uses /unsafe/raw:ro {
 			defer wg.Done()
 			r := callRPC(t, plain, 100+id, "tools/call", map[string]any{
 				"name":      "kuda_fmt",
-				"arguments": map[string]any{"source": "pkg p\npub fn f()->u32{return 1;}\n"},
+				"arguments": map[string]any{"source": "pkg p\npub func f()->u32{return 1;}\n"},
 			})
 			if r.Error != nil {
 				t.Errorf("concurrent kuda_fmt error: %+v", r.Error)

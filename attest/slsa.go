@@ -36,7 +36,7 @@ const (
 	DefaultCompilerVersion = "0.1.0"
 )
 
-// SourceFile records a hashed input unit (`.kd` source, `std::*` module, or local dependency).
+// SourceFile records a hashed input unit (`.kd` source, `std.*` module, or local dependency).
 type SourceFile struct {
 	Path    string `json:"path"`
 	Name    string `json:"name,omitempty"`
@@ -465,11 +465,11 @@ func GenerateProvenance(req BuildEvidence) (*Statement, []byte, error) {
 		})
 	}
 	for _, m := range ev.stdlib {
-		modID := strings.TrimPrefix(m.name, "std::")
+		modID := strings.TrimPrefix(m.name, "std.")
 		resolved = append(resolved, ResourceDescriptor{
 			URI:    "kuda-std:" + modID,
 			Digest: map[string]string{"sha256": m.sha256},
-			Name:   "std::" + modID,
+			Name:   "std." + modID,
 			Annotations: map[string]string{
 				"role": "stdlib",
 			},

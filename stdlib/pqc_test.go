@@ -44,37 +44,37 @@ func TestStdlibPQCFIPS202NTTConstantTimeAndIntervals(t *testing.T) {
 
 	// 2. Append scalar/slice harness functions testing SHA3-256, SHAKE256, ML-KEM NTT round-trip, CT ops, Intervals.
 	driverKD := string(pqcBytes) + `
-pub fn test_ct() -> i32 {
+pub func test_ct() -> i32 {
     if ct_select_u32(0xffffffff, 111, 222) != 111 { return 1; }
     if ct_select_u32(0, 111, 222) != 222 { return 2; }
     if ct_select_i16(-1, -17, 42) != -17 { return 3; }
     if ct_lt_u32(3, 9) != 0xffffffff || ct_lt_u32(9, 3) != 0 || ct_lt_u32(5, 5) != 0 { return 4; }
     if ct_eq_u64(0x1234, 0x1234) != 1 || ct_eq_u64(0x1234, 0x1235) != 0 { return 5; }
-    return 0;
+    return 0
 }
 
-pub fn test_barrett_mont() -> i32 {
+pub func test_barrett_mont() -> i32 {
     if barrett_reduce(3329) != 0 { return 10; }
     if barrett_reduce(3330) != 1 { return 11; }
     if barrett_reduce(-1) != 3328 { return 12; }
     if barrett_reduce(-3329) != 0 { return 13; }
     // montgomery_reduce(a) * 2^16 == a (mod 3329)
-    let r: i32 = montgomery_reduce(1234567) as i32;
-    let check: i32 = ((r * 65536 - 1234567) % 3329 + 3329) % 3329;
+    let r: i32 = montgomery_reduce(1234567) as i32
+    let check: i32 = ((r * 65536 - 1234567) % 3329 + 3329) % 3329
     if check != 0 { return 14; }
-    return 0;
+    return 0
 }
 
-pub fn test_intervals() -> i32 {
-    let a: IntervalF64 = IntervalF64.{ lo: 0.1, hi: 0.1 };
-    let b: IntervalF64 = IntervalF64.{ lo: 0.2, hi: 0.2 };
-    let s: IntervalF64 = iv_f64_add(a, b);
+pub func test_intervals() -> i32 {
+    let a: IntervalF64 = IntervalF64.{ lo: 0.1, hi: 0.1 }
+    let b: IntervalF64 = IntervalF64.{ lo: 0.2, hi: 0.2 }
+    let s: IntervalF64 = iv_f64_add(a, b)
     if !iv_f64_contains(s, 0.3) { return 20; }
-    let p: IntervalF64 = iv_f64_mul(IntervalF64.{ lo: -2.0, hi: 3.0 }, IntervalF64.{ lo: -4.0, hi: 5.0 });
+    let p: IntervalF64 = iv_f64_mul(IntervalF64.{ lo: -2.0, hi: 3.0 }, IntervalF64.{ lo: -4.0, hi: 5.0 })
     if p.lo > -12.0 || p.hi < 15.0 { return 21; }
-    let d: IntervalI64 = iv_i64_sub(IntervalI64.{ lo: 10, hi: 20 }, IntervalI64.{ lo: 1, hi: 5 });
+    let d: IntervalI64 = iv_i64_sub(IntervalI64.{ lo: 10, hi: 20 }, IntervalI64.{ lo: 1, hi: 5 })
     if d.lo != 5 || d.hi != 19 { return 22; }
-    return 0;
+    return 0
 }
 `
 	mod, diags, err := frontend.Compile("stdlib/pqc_test_wrap.kd", []byte(driverKD))

@@ -20,10 +20,11 @@ func Parse(filename string, src []byte) (*File, []Diagnostic) {
 }
 
 type parser struct {
-	filename string
-	src      string
-	pos      int
-	diags    []Diagnostic
+	filename   string
+	src        string
+	pos        int
+	parenDepth int
+	diags      []Diagnostic
 }
 
 func (p *parser) lineCol(off int) (int, int) {
@@ -125,9 +126,9 @@ func (p *parser) parseFile() *File {
 		posBefore := p.pos
 		if p.matchKeyword("package") || p.matchKeyword("pkg") {
 			p.skipWSComments()
-			name, ok := p.readIdent()
+			name, ok := p.readDottedIdent()
 			if !ok {
-				p.errAt(p.pos, p.pos, "expected package name", "Example: package app;")
+				p.errAt(p.pos, p.pos, "expected package name", "Example: pkg app")
 				p.skipToSync()
 				continue
 			}
@@ -184,21 +185,22 @@ func (p *parser) parseFile() *File {
 			}
 		}
 		if action {
-			if p.peekKeyword("fn") {
+			if p.peekKeyword("func") {
 				fn := p.parseFnDecl(pub)
 				if fn != nil {
 					f.Actions = append(f.Actions, &ActionDecl{
-						Pub:     fn.Pub,
-						Name:    fn.Name,
-						Params:  fn.Params,
-						RetType: fn.RetType,
-						Uses:    fn.Uses,
-						Body:    fn.Body,
-						Span:    p.span(posBefore, int(fn.Span.EndByte)),
+						Pub:      fn.Pub,
+						Name:     fn.Name,
+						Params:   fn.Params,
+						RetType:  fn.RetType,
+						Fallible: fn.Fallible,
+						Uses:     fn.Uses,
+						Body:     fn.Body,
+						Span:     p.span(posBefore, int(fn.Span.EndByte)),
 					})
 				}
 			} else {
-				p.errAt(posBefore, p.pos, "expected 'fn' after @action", "Declare server actions as `pub @action fn create_order(...) uses /fs/orders:rw { ... }`.")
+				p.errAt(posBefore, p.pos, "expected 'func' after @action", "Declare server actions as `pub @action func create_order(...) uses /fs/orders:rw { ... }`.")
 				p.skipToSync()
 			}
 			continue
@@ -215,7 +217,7 @@ func (p *parser) parseFile() *File {
 			p.skipToSync()
 			continue
 		}
-		p.errAt(p.pos, p.pos+1, fmt.Sprintf("unexpected token %q at top level", string(p.peek())), "Expected `package`, `import`, `uses`, `@action fn`, `component`, `@island component`, or `<style>`.")
+		p.errAt(p.pos, p.pos+1, fmt.Sprintf("unexpected token %q at top level", string(p.peek())), "Expected `package`, `import`, `uses`, `@action func`, `component`, `@island component`, or `<style>`.")
 		p.skipToSync()
 		if p.pos == posBefore {
 			p.pos++
@@ -238,7 +240,7 @@ func (p *parser) parseImport(start int) *ImportDecl {
 	} else {
 		alias, ok := p.readIdent()
 		if !ok {
-			p.errAt(p.pos, p.pos, "expected import path or alias", `Example: import "ui/card.kdm";`)
+			p.errAt(p.pos, p.pos, "expected import path or alias", `Example: import "ui/card.kdm"`)
 			p.skipToSync()
 			return nil
 		}
@@ -250,7 +252,7 @@ func (p *parser) parseImport(start int) *ImportDecl {
 		}
 		s, err := p.readString()
 		if err != nil {
-			p.errAt(p.pos, p.pos, err.Error(), `Example: import Card = "ui/card.kdm";`)
+			p.errAt(p.pos, p.pos, err.Error(), `Example: import Card = "ui/card.kdm"`)
 			p.skipToSync()
 			return nil
 		}
@@ -354,7 +356,7 @@ func (p *parser) parseComponent(start int, pub, island bool) *ComponentDecl {
 			p.pos++
 			break
 		}
-		// Inside component root, accept reactive decls, inline fn, <style>, and markup.
+		// Inside component root, accept reactive decls, inline func, <style>, and markup.
 		if p.peekKeyword("signal") {
 			if d := p.parseSignalDecl(); d != nil {
 				comp.Decls = append(comp.Decls, d)
@@ -394,17 +396,21 @@ func (p *parser) parseComponent(start int, pub, island bool) *ComponentDecl {
 				pubFn = true
 				p.skipWSComments()
 			}
-			if p.peekKeyword("fn") {
+			if p.peekKeyword("func") {
 				if d := p.parseFnDecl(pubFn); d != nil {
 					d.Specs = append(specs, d.Specs...)
 					comp.Decls = append(comp.Decls, d)
 				}
+			} else if p.peekKeyword("fn") {
+				p.errAt(p.pos, p.pos+2, "legacy 'fn' keyword has been removed", "Use 'func' instead of 'fn'.")
+				p.matchKeyword("fn")
+				_ = p.parseFnDeclBody(p.pos-2, pubFn)
 			} else {
-				p.errAt(p.pos, p.pos, "expected 'fn' after @requires/@ensures annotation", "Attach @requires(...) / @ensures(...) directly before a component `fn` handler.")
+				p.errAt(p.pos, p.pos, "expected 'func' after @requires/@ensures annotation", "Attach @requires(...) / @ensures(...) directly before a component `func` handler.")
 			}
 			continue
 		}
-		if p.peekKeyword("pub") && p.peekAfterKeyword("pub", "fn") {
+		if p.peekKeyword("pub") && p.peekAfterKeyword("pub", "func") {
 			p.matchKeyword("pub")
 			p.skipWSComments()
 			if d := p.parseFnDecl(true); d != nil {
@@ -412,10 +418,24 @@ func (p *parser) parseComponent(start int, pub, island bool) *ComponentDecl {
 			}
 			continue
 		}
-		if p.peekKeyword("fn") {
+		if p.peekKeyword("pub") && p.peekAfterKeyword("pub", "fn") {
+			p.matchKeyword("pub")
+			p.skipWSComments()
+			p.errAt(p.pos, p.pos+2, "legacy 'fn' keyword has been removed", "Use 'func' instead of 'fn'.")
+			p.matchKeyword("fn")
+			_ = p.parseFnDeclBody(p.pos-2, true)
+			continue
+		}
+		if p.peekKeyword("func") {
 			if d := p.parseFnDecl(false); d != nil {
 				comp.Decls = append(comp.Decls, d)
 			}
+			continue
+		}
+		if p.peekKeyword("fn") {
+			p.errAt(p.pos, p.pos+2, "legacy 'fn' keyword has been removed", "Use 'func' instead of 'fn'.")
+			p.matchKeyword("fn")
+			_ = p.parseFnDeclBody(p.pos-2, false)
 			continue
 		}
 		if p.startsWith("<style") && isTagBoundary(p.src, p.pos+6) {
@@ -537,7 +557,7 @@ func (p *parser) parseSignalDecl() *SignalDecl {
 	p.skipWSComments()
 	name, ok := p.readIdent()
 	if !ok {
-		p.errAt(p.pos, p.pos, "expected signal name", "Example: signal count: i64 = initial;")
+		p.errAt(p.pos, p.pos, "expected signal name", "Example: signal count: i64 = initial")
 		return nil
 	}
 	typeName := "i64"
@@ -566,7 +586,7 @@ func (p *parser) parseDerivedDecl() *DerivedDecl {
 	p.skipWSComments()
 	name, ok := p.readIdent()
 	if !ok {
-		p.errAt(p.pos, p.pos, "expected derived binding name", "Example: derived doubled: i64 = count * 2;")
+		p.errAt(p.pos, p.pos, "expected derived binding name", "Example: derived doubled: i64 = count * 2")
 		return nil
 	}
 	typeName := "i64"
@@ -671,7 +691,11 @@ func (p *parser) parseContractSpecs() []ContractSpec {
 
 func (p *parser) parseFnDecl(pub bool) *FnDecl {
 	start := p.pos
-	p.matchKeyword("fn")
+	p.matchKeyword("func")
+	return p.parseFnDeclBody(start, pub)
+}
+
+func (p *parser) parseFnDeclBody(start int, pub bool) *FnDecl {
 	p.skipWSComments()
 	name, ok := p.readIdent()
 	if !ok {
@@ -688,6 +712,9 @@ func (p *parser) parseFnDecl(pub bool) *FnDecl {
 		p.pos += 2
 		p.skipWSComments()
 		fn.RetType = p.readTypeName()
+	} else if p.peek() == '!' && !p.startsWith("!=") {
+		p.pos++
+		fn.Fallible = true
 	}
 	p.skipWSComments()
 	if p.matchKeyword("uses") {
@@ -695,7 +722,7 @@ func (p *parser) parseFnDecl(pub bool) *FnDecl {
 	}
 	p.skipWSComments()
 	if p.peek() != '{' {
-		p.errAt(p.pos, p.pos, fmt.Sprintf("expected '{' to start fn %s body", name), "")
+		p.errAt(p.pos, p.pos, fmt.Sprintf("expected '{' to start func %s body", name), "")
 		return fn
 	}
 	fn.Body = p.parseStmtBlock()
@@ -730,16 +757,22 @@ func (p *parser) parseStmtBlock() []Stmt {
 func (p *parser) parseStmt() Stmt {
 	p.skipWSComments()
 	start := p.pos
-	if p.matchKeyword("let") {
-		mut := false
+	isLet := p.matchKeyword("let")
+	isVar := !isLet && p.matchKeyword("var")
+	if isLet || isVar {
+		kw := "let"
+		if isVar {
+			kw = "var"
+		}
 		p.skipWSComments()
-		if p.matchKeyword("mut") {
-			mut = true
+		if isLet && p.peekKeyword("mut") {
+			p.errAt(p.pos, p.pos+3, "legacy 'let mut' has been removed", "Use 'var' instead of 'let mut'.")
+			p.matchKeyword("mut")
 			p.skipWSComments()
 		}
 		name, ok := p.readIdent()
 		if !ok {
-			p.errAt(p.pos, p.pos, "expected variable name after 'let'", "")
+			p.errAt(p.pos, p.pos, fmt.Sprintf("expected variable name after '%s'", kw), "")
 			return nil
 		}
 		ty := ""
@@ -750,16 +783,27 @@ func (p *parser) parseStmt() Stmt {
 			ty = p.readTypeName()
 		}
 		var init Expr
-		p.skipWSComments()
+		p.skipHorizWS()
 		if p.peek() == '=' {
 			p.pos++
 			init = p.parseExpr()
 		}
-		p.skipWSComments()
+		p.skipHorizWS()
 		if p.peek() == ';' {
 			p.pos++
 		}
-		return &LetStmt{Mutable: mut, Name: name, TypeName: ty, Init: init, Span: p.span(start, p.pos)}
+		return &LetStmt{Mutable: isVar, Name: name, TypeName: ty, Init: init, Span: p.span(start, p.pos)}
+	}
+	if p.matchKeyword("guard") {
+		p.skipWSComments()
+		cond := p.parseExpr()
+		p.skipWSComments()
+		if !p.matchKeyword("else") {
+			p.errAt(p.pos, p.pos, "expected 'else' after guard condition", "Example: guard x > 0 else { return }")
+		}
+		p.skipWSComments()
+		elseB := p.parseStmtBlock()
+		return &GuardStmt{Cond: cond, Else: elseB, Span: p.span(start, p.pos)}
 	}
 	if p.matchKeyword("if") {
 		p.skipWSComments()
@@ -788,19 +832,19 @@ func (p *parser) parseStmt() Stmt {
 		return &IfStmt{Cond: cond, Then: thenB, Else: elseB, Span: p.span(start, p.pos)}
 	}
 	if p.matchKeyword("return") {
-		p.skipWSComments()
+		p.skipHorizWS()
 		var val Expr
-		if p.peek() != ';' && p.peek() != '}' && !p.eof() {
+		if p.peek() != '\n' && p.peek() != ';' && p.peek() != '}' && !p.eof() && !p.startsWith("//") && !p.startsWith("/*") {
 			val = p.parseExpr()
 		}
-		p.skipWSComments()
+		p.skipHorizWS()
 		if p.peek() == ';' {
 			p.pos++
 		}
 		return &ReturnStmt{Val: val, Span: p.span(start, p.pos)}
 	}
 
-	// Check assignment `ident (= | += | -= | *= | /=) expr;`
+	// Check assignment `ident (= | += | -= | *= | /=) expr`
 	save := p.pos
 	if ident, ok := p.readIdent(); ok {
 		p.skipWSComments()
@@ -1308,11 +1352,15 @@ func (p *parser) parseParenExprOpt() Expr {
 	if p.peek() == '(' {
 		hasParen = true
 		p.pos++
+		p.parenDepth++
 	}
 	e := p.parseExpr()
 	p.skipWSComments()
-	if hasParen && p.peek() == ')' {
-		p.pos++
+	if hasParen {
+		p.parenDepth--
+		if p.peek() == ')' {
+			p.pos++
+		}
 	}
 	return e
 }
@@ -1345,7 +1393,11 @@ func (p *parser) parseBinExpr(minPrec int) Expr {
 		return nil
 	}
 	for {
-		p.skipWSComments()
+		if p.parenDepth > 0 {
+			p.skipWSComments()
+		} else {
+			p.skipHorizWS()
+		}
 		op, prec := p.peekBinOp()
 		if op == "" || prec < minPrec {
 			break
@@ -1417,7 +1469,12 @@ func (p *parser) parsePostfix() Expr {
 		return nil
 	}
 	for {
-		p.skipWSComments()
+		save := p.pos
+		if p.parenDepth > 0 {
+			p.skipWSComments()
+		} else {
+			p.skipHorizWS()
+		}
 		start := int(expr.ExprSpan().StartByte)
 		if p.peek() == '.' {
 			p.pos++
@@ -1431,8 +1488,10 @@ func (p *parser) parsePostfix() Expr {
 		}
 		if p.peek() == '[' {
 			p.pos++
+			p.parenDepth++
 			idx := p.parseExpr()
 			p.skipWSComments()
+			p.parenDepth--
 			if p.peek() == ']' {
 				p.pos++
 			}
@@ -1441,6 +1500,7 @@ func (p *parser) parsePostfix() Expr {
 		}
 		if p.peek() == '(' {
 			p.pos++
+			p.parenDepth++
 			var args []Expr
 			for {
 				p.skipWSComments()
@@ -1465,9 +1525,24 @@ func (p *parser) parsePostfix() Expr {
 				}
 				break
 			}
+			p.parenDepth--
 			expr = &CallExpr{Callee: expr, Args: args, Span: p.span(start, p.pos)}
 			continue
 		}
+		if p.parenDepth == 0 {
+			p.skipWSComments()
+			if p.peek() == '.' {
+				p.pos++
+				field, ok := p.readIdent()
+				if !ok {
+					p.errAt(p.pos, p.pos, "expected field name after '.'", "")
+					return expr
+				}
+				expr = &MemberExpr{Base: expr, Field: field, Span: p.span(start, p.pos)}
+				continue
+			}
+		}
+		p.pos = save
 		break
 	}
 	return expr
@@ -1482,8 +1557,10 @@ func (p *parser) parsePrimary() Expr {
 	c := p.peek()
 	if c == '(' {
 		p.pos++
+		p.parenDepth++
 		inner := p.parseExpr()
 		p.skipWSComments()
+		p.parenDepth--
 		if p.peek() == ')' {
 			p.pos++
 		}
@@ -1499,7 +1576,7 @@ func (p *parser) parsePrimary() Expr {
 	if isDigit(c) || (c == '-' && isDigit(byteAt(p.src, p.pos+1))) {
 		return p.parseNumber()
 	}
-	if ident, ok := p.readScopedIdent(); ok {
+	if ident, ok := p.readIdent(); ok {
 		if ident == "true" || ident == "false" {
 			return &BoolLitExpr{Val: ident == "true", Span: p.span(start, p.pos)}
 		}
@@ -1561,22 +1638,33 @@ func (p *parser) readIdent() (string, bool) {
 	return p.src[start:p.pos], true
 }
 
-func (p *parser) readScopedIdent() (string, bool) {
+func (p *parser) skipHorizWS() {
+	for p.pos < len(p.src) {
+		c := p.src[p.pos]
+		if c == ' ' || c == '\t' || c == '\r' {
+			p.pos++
+			continue
+		}
+		break
+	}
+}
+
+func (p *parser) readDottedIdent() (string, bool) {
 	first, ok := p.readIdent()
 	if !ok {
 		return "", false
 	}
 	var b strings.Builder
 	b.WriteString(first)
-	for p.startsWith("::") {
+	for p.peek() == '.' {
 		save := p.pos
-		p.pos += 2
+		p.pos++
 		next, ok2 := p.readIdent()
 		if !ok2 {
 			p.pos = save
 			break
 		}
-		b.WriteString("::")
+		b.WriteByte('.')
 		b.WriteString(next)
 	}
 	return b.String(), true

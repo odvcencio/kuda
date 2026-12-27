@@ -558,7 +558,7 @@ func TestVerifyModuleExecutesHermeticPlan9MIRAndShrinksFailures(t *testing.T) {
 
 func TestFrontendCompileToVerifyModuleEndToEnd(t *testing.T) {
 	const src = `
-pkg journal::verify_demo;
+pkg journal.verify_demo;
 
 @wire(size=24, align=4)
 pub struct WalRec {
@@ -570,32 +570,32 @@ pub struct WalRec {
 
 verify "hermetic_wal_and_clock_source" {
     rfork(1) {
-        let fs_srv = memfs::faulty();
-        let clk_srv = simclock::virtual(1s);
+        let fs_srv = memfs.faulty();
+        let clk_srv = simclock.virtual(1s);
         mount(fs_srv, "/fs/wal");
         mount(clk_srv, "/clock");
 
         clk_srv.advance(50ms);
         let now = clk_srv.now();
-        verify::invariant(now == 1050ms, "virtual clock must equal 1050ms");
+        verify.invariant(now == 1050ms, "virtual clock must equal 1050ms");
 
-        let fd = plan9::open("/fs/wal/active.log", 4)?;
-        plan9::write_all(fd, b"WAL1_OK!")?;
-        plan9::ctl(fd, 0);
-        plan9::clunk(fd);
+        let fd = plan9.open("/fs/wal/active.log", 4)?;
+        plan9.write_all(fd, b"WAL1_OK!")?;
+        plan9.ctl(fd, 0);
+        plan9.clunk(fd);
 
-        let dir_ctl = plan9::open("/fs/wal/ctl", 5)?;
-        plan9::ctl(dir_ctl, 1);
-        plan9::clunk(dir_ctl);
+        let dir_ctl = plan9.open("/fs/wal/ctl", 5)?;
+        plan9.ctl(dir_ctl, 1);
+        plan9.clunk(dir_ctl);
 
         fs_srv.simulate_power_cut();
-        let survived = plan9::read_file("/fs/wal/active.log")?;
-        verify::invariant(survived.len == 8, "fsynced WAL record + FsyncDir must survive power cut");
+        let survived = plan9.read_file("/fs/wal/active.log")?;
+        verify.invariant(survived.len == 8, "fsynced WAL record + FsyncDir must survive power cut");
     }
 }
 
 verify "shrunk_source_property" (n: u16) {
-    verify::invariant(n < 42, "n reached >= 42");
+    verify.invariant(n < 42, "n reached >= 42");
 }
 `
 	mod, diags, err := frontend.Compile("verify_demo.kd", []byte(src))
@@ -608,6 +608,9 @@ verify "shrunk_source_property" (n: u16) {
 	}
 	if rep.Passed != 1 || rep.Failed != 1 {
 		t.Fatalf("expected 1 passed & 1 failed from compiled .kd source, got:\n%s", rep.Format())
+	}
+	if rep.Reports[1].Witness == nil {
+		t.Fatalf("expected Witness on Reports[1], got:\n%s", rep.Format())
 	}
 	if got := rep.Reports[1].Witness.Draws; len(got) != 1 || got[0] != 42 {
 		t.Fatalf("expected compiled .kd property to shrink to [42], got %v", got)

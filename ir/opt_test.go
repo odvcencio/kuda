@@ -31,30 +31,30 @@ func TestOptimizeModuleDeterminismAndSafetyPreservation(t *testing.T) {
 	const src = `
 pkg opt_safety
 
-fn dead_private(x: i64) -> i64 {
-    return x * 999 + 12345;
+func dead_private(x: i64) -> i64 {
+    return x * 999 + 12345
 }
 
-fn live_private(x: u32) -> u32 {
-    return x * 8u32 + 0u32;
+func live_private(x: u32) -> u32 {
+    return x * 8u32 + 0u32
 }
 
 @requires(n > 0)
-pub fn guarded_compute(n: i64) -> i64 uses /clock:ro {
-    let k: i64 = (2 + 3) * 4;
-    let mut acc: i64 = live_private(n as u32) as i64;
+pub func guarded_compute(n: i64) -> i64 uses /clock:ro {
+    let k: i64 = (2 + 3) * 4
+    var acc: i64 = live_private(n as u32) as i64
     if true {
-        acc = acc + k;
+        acc = acc + k
     } else {
-        acc = dead_private(acc);
+        acc = dead_private(acc)
     }
     if false {
-        return -999;
+        return -999
     }
     for _i in 5..5 {
-        acc = acc + 10000;
+        acc = acc + 10000
     }
-    return acc;
+    return acc
 }
 `
 	m1 := compileSample(t, src, 8)
@@ -111,50 +111,50 @@ func TestOptimizeModuleDifferentialC23AndWasm32(t *testing.T) {
 	const src = `
 pkg opt_diff
 
-fn huge_dead_helper(x: i32) -> i32 {
-    let mut s: i32 = x;
+func huge_dead_helper(x: i32) -> i32 {
+    var s: i32 = x
     for i in 0..40 {
-        s = (s * 3 + (i as i32) * 7) ^ 0x5a5a;
+        s = (s * 3 + (i as i32) * 7) ^ 0x5a5a
     }
-    return s;
+    return s
 }
 
-fn live_scale(x: u32) -> u32 {
-    let k: u32 = (1u32 + 3u32) * 2u32;
-    return (x * k) + 0u32;
+func live_scale(x: u32) -> u32 {
+    let k: u32 = (1u32 + 3u32) * 2u32
+    return (x * k) + 0u32
 }
 
 @target(c23, wasm32)
-pub fn compute(n: i32) -> i32 {
-    let base: i32 = 10 + (2 * 3);
-    let mut acc: i32 = live_scale(n as u32) as i32;
+pub func compute(n: i32) -> i32 {
+    let base: i32 = 10 + (2 * 3)
+    var acc: i32 = live_scale(n as u32) as i32
     if true {
-        acc = acc + base;
+        acc = acc + base
     } else {
-        acc = huge_dead_helper(n);
+        acc = huge_dead_helper(n)
     }
     if false {
-        return huge_dead_helper(acc + 1);
+        return huge_dead_helper(acc + 1)
     }
     for _j in 9..4 {
-        acc = acc + 99999;
+        acc = acc + 99999
     }
-    let cond: bool = !(!true);
+    let cond: bool = !(!true)
     if cond && true {
-        return acc;
+        return acc
     }
-    return -1;
+    return -1
 }
 
 @target(c23)
-pub fn main() -> i32 {
-    let a: i32 = compute(7);
-    let b: i32 = compute(0);
-    let c: i32 = compute(42);
+pub func main() -> i32 {
+    let a: i32 = compute(7)
+    let b: i32 = compute(0)
+    let c: i32 = compute(42)
     if a == 72 && b == 16 && c == 352 {
-        return 0;
+        return 0
     }
-    return 1;
+    return 1
 }
 `
 	// 1. WASM32 size reduction + exact binary validity.

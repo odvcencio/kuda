@@ -38,7 +38,7 @@ pkg laws_demo
 @law("assoc", "combine(combine(a, b), c) == combine(a, combine(b, c))")
 @law("ident", "combine(zero(), a) == a")
 pub trait Monoid {
-    fn combine(self: &Self, other: &Self) -> i64;
+    func combine(self: &Self, other: &Self) -> i64;
 }
 
 pub struct Sum {
@@ -47,7 +47,7 @@ pub struct Sum {
 
 @law("comm", "combine(a, b) == combine(b, a)")
 impl Monoid for Sum {
-    fn combine(self: &Sum, other: &Sum) -> i64 {
+    func combine(self: &Sum, other: &Sum) -> i64 {
         return self.v + other.v;
     }
 }
@@ -82,12 +82,12 @@ func TestEquivKernelPositiveAndCounterexample(t *testing.T) {
 	const okSrc = `
 pkg equiv_ok
 
-pub fn mul7_ref(x: i64) -> i64 {
+pub func mul7_ref(x: i64) -> i64 {
     return x * 7i64;
 }
 
 @equiv_to(mul7_ref)
-pub fn mul7_fast(x: i64) -> i64 {
+pub func mul7_fast(x: i64) -> i64 {
     return (x << 3i64) - x;
 }
 `
@@ -121,12 +121,12 @@ pub fn mul7_fast(x: i64) -> i64 {
 	const badSrc = `
 pkg equiv_bad
 
-pub fn mul7_ref(x: i64) -> i64 {
+pub func mul7_ref(x: i64) -> i64 {
     return x * 7i64;
 }
 
 @equiv_to(mul7_ref)
-pub fn mul7_buggy(x: i64) -> i64 {
+pub func mul7_buggy(x: i64) -> i64 {
     if x == 17i64 {
         return 120i64;
     }

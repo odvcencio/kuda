@@ -19,9 +19,10 @@ import (
 )
 
 const astDriverKD = `
-fn ast_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
+func ast_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     arena file_arena(262144) {
-        let src: []u8 = fs::read_file(file_arena, fpath)?;
+        let raw_src: []u8 = fs.read_file(file_arena, fpath)?
+        let src: []u8 = asi_normalize(raw_src)
         let s: AstSummary = ast_build_from_src(blob_raw, src);
         println("OK={} DECL={} IMP={} FN={} ST={} EN={} TR={} IMPL={} CAP={} CONST={} VAR={} ALIAS={} EXT={} VER={} TST={} ATTR={} LIN={} FSM={} WIRE={} BITS={} SPEC={} RECV={} USES={} ERRU={} PKG={} DIG={}",
             s.ok, s.decl_count, s.import_count, s.fn_count, s.struct_count, s.enum_count,
@@ -29,8 +30,8 @@ fn ast_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
             s.alias_count, s.extern_count, s.verify_count, s.test_count, s.attr_count,
             s.linear_count, s.fsm_count, s.wire_count, s.bits_count, s.specialize_count,
             s.receiver_count, s.uses_count, s.err_union_count, s.has_pkg, s.digest);
-        let mut i: u32 = 0u32;
-        let mut kinds_h: u64 = 14695981039346656037u64;
+        var i: u32 = 0u32;
+        var kinds_h: u64 = 14695981039346656037u64;
         while i < s.decl_count {
             kinds_h = (kinds_h ^ (ast_decl_kind(i) as u64)) * 1099511628211u64;
             i = i + 1u32;
@@ -40,22 +41,22 @@ fn ast_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     return 0;
 }
 
-pub fn main() -> i32 uses /fs:ro, /clock:ro {
-    if os::argc() < 3 {
+pub func main() -> i32 uses /fs:ro, /clock:ro {
+    if os.argc() < 3 {
         eprintln("usage: ast_driver <blob> <file>...");
         return 2;
     }
     arena blob_arena(524288) {
-        let blob_path: str = os::argv(1);
-        let blob_raw: []u8 = fs::read_file(blob_arena, blob_path)?;
+        let blob_path: str = os.argv(1);
+        let blob_raw: []u8 = fs.read_file(blob_arena, blob_path)?;
         let rc: i32 = gtsv3_load(blob_raw);
         if rc != 0 {
             eprintln("gtsv3_load failed: {}", rc);
             return 3;
         }
-        let mut fi: usize = 2usize;
-        while fi < os::argc() {
-            let fpath: str = os::argv(fi);
+        var fi: usize = 2usize;
+        while fi < os.argc() {
+            let fpath: str = os.argv(fi);
             let _ok: i32 = ast_one(blob_raw, fpath)?;
             fi = fi + 1usize;
         }

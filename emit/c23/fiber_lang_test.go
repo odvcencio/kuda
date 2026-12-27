@@ -61,12 +61,12 @@ func TestFiberLangParChanAltParityWithPthread(t *testing.T) {
 	const src = `
 pkg fiber_parity
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let ch: chan<i64> = chan<i64>(16);
     let ch2: chan<i64> = chan<i64>(16);
-    let mut def_hit: i64 = 0;
-    let mut sum: i64 = 0;
-    let mut reply_sum: i64 = 0;
+    var def_hit: i64 = 0;
+    var sum: i64 = 0;
+    var reply_sum: i64 = 0;
 
     // 1. Default arm fires immediately on empty channel.
     alt {
@@ -137,20 +137,20 @@ func TestFiberLangAltTimeoutAndNestedPar(t *testing.T) {
 	const src = `
 pkg fiber_timeout
 
-pub fn worker_send(ch: chan<i64>, base: i64, count: i64) -> void {
+pub func worker_send(ch: chan<i64>, base: i64, count: i64) -> void {
     for i in 0..count {
         ch <- (base + (i as i64));
     }
 }
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let idle: chan<i64> = chan<i64>(16);
     let ch1: chan<i64> = chan<i64>(128);
     let ch2: chan<i64> = chan<i64>(16);
-    let mut timeout_hit: i64 = 0;
-    let mut nested_val: i64 = 0;
-    let mut sent_ok: i64 = 0;
-    let mut total: i64 = 0;
+    var timeout_hit: i64 = 0;
+    var nested_val: i64 = 0;
+    var sent_ok: i64 = 0;
+    var total: i64 = 0;
 
     // 1. Timeout fires cleanly on an idle channel (5ms).
     alt {
@@ -182,7 +182,7 @@ pub fn main() -> i32 {
         { worker_send(ch1, 101, 50); }
         { worker_send(ch1, 151, 50); }
         {
-            let mut got_n: i64 = 0;
+            var got_n: i64 = 0;
             while got_n < 200 {
                 alt {
                     a := <-ch1 => {
@@ -198,7 +198,7 @@ pub fn main() -> i32 {
     }
 
     // 3. Timeout-only alt inside fiber context waits cleanly.
-    let mut fiber_to: i64 = 0;
+    var fiber_to: i64 = 0;
     par {
         {
             alt {
@@ -366,7 +366,7 @@ func TestFiberLangFailClosedDeadlockAndSpawnExhaustion(t *testing.T) {
 	// 1. Main-level blocking alt on open empty channel traps EDEADLK (35) instead of spinning forever.
 	const mainAltDeadlock = `
 pkg main_alt_deadlock
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let ch: chan<i64> = chan<i64>(4);
     alt {
         v := <-ch => { println(v); },
@@ -381,7 +381,7 @@ pub fn main() -> i32 {
 	// 2. Top-level par deadlock traps EDEADLK (35) instead of returning partial state.
 	const parDeadlock = `
 pkg par_deadlock
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let c1: chan<i64> = chan<i64>(4);
     let c2: chan<i64> = chan<i64>(4);
     par {
@@ -400,7 +400,7 @@ pub fn main() -> i32 {
 	exhaustOpts.MaxFibers = 1
 	const parExhaust = `
 pkg par_exhaust
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let c1: chan<i64> = chan<i64>(4);
     par {
         { let _a: i64 = <-c1; }

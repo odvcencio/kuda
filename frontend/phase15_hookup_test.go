@@ -19,15 +19,15 @@ func TestPhase15EndToEndHookupZeroAllocC23(t *testing.T) {
 pkg phase15_hookup
 
 pub trait Scorable {
-    fn score(self: &Self) -> i64;
+    func score(self: &Self) -> i64;
 }
 
 pub trait Tag {
-    fn tag_id(self: &Self) -> i64;
+    func tag_id(self: &Self) -> i64;
 }
 
 impl<T> Tag for T {
-    fn tag_id(self: &T) -> i64 {
+    func tag_id(self: &T) -> i64 {
         return 1;
     }
 }
@@ -37,14 +37,14 @@ pub struct Metric {
 }
 
 impl Scorable for Metric {
-    fn score(self: &Metric) -> i64 {
+    func score(self: &Metric) -> i64 {
         return self.v + 2;
     }
 }
 
 @specialize
 impl Tag for Metric {
-    fn tag_id(self: &Metric) -> i64 {
+    func tag_id(self: &Metric) -> i64 {
         return 77;
     }
 }
@@ -53,7 +53,7 @@ pub linear struct Guard {
     pub id: i64,
 }
 
-fn (self: &mut Guard) drop() {
+func (self: &mut Guard) drop() {
     println("DROP {}", self.id);
     self.id = 0;
 }
@@ -83,33 +83,33 @@ pub const VEL: f64 = DIST / TIME;
 pub enum ErrA { Fail }
 pub enum ErrB { Bad }
 
-fn leaf_err() -> i64 ! ErrA {
+func leaf_err() -> i64 ! ErrA {
     return 5;
 }
 
-fn widened_err() -> i64 ! (ErrA | ErrB) {
+func widened_err() -> i64 ! (ErrA | ErrB) {
     let x = leaf_err()?;
     return x;
 }
 
-pub fn eval_score<T: Scorable>(x: &T) -> i64 {
+pub func eval_score<T: Scorable>(x: &T) -> i64 {
     return x.score();
 }
 
-pub fn eval_tag<T: Tag>(x: &T) -> i64 {
+pub func eval_tag<T: Tag>(x: &T) -> i64 {
     return x.tag_id();
 }
 
-pub fn mat_elems<const R: usize, const C: usize>() -> usize {
+pub func mat_elems<const R: usize, const C: usize>() -> usize {
     return R * C;
 }
 
 @step(hz = 60, rollback = 8)
-pub fn tick(state: i64) -> i64 {
+pub func tick(state: i64) -> i64 {
     return state + 1;
 }
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let m = Metric.{ v: 40i64 };
     let s = eval_score(&m);
     let tg = eval_tag(&m);
@@ -219,29 +219,29 @@ func TestScalarDerefStoreMutAndImmutableReject(t *testing.T) {
 	const src = `
 pkg deref_store_demo
 
-pub fn bump_i64(p: &mut i64) {
+pub func bump_i64(p: &mut i64) {
     *p = *p + 10i64;
 }
 
-pub fn add_u32(p: &mut u32, delta: u32) {
+pub func add_u32(p: &mut u32, delta: u32) {
     *p += delta;
 }
 
-pub fn set_usize(p: &mut usize, v: usize) {
+pub func set_usize(p: &mut usize, v: usize) {
     *p = v;
 }
 
-pub fn run_all() -> i64 {
-    let mut a: i64 = 5i64;
-    let mut b: u32 = 7u32;
-    let mut c: usize = 0usize;
+pub func run_all() -> i64 {
+    var a: i64 = 5i64;
+    var b: u32 = 7u32;
+    var c: usize = 0usize;
     bump_i64(&mut a);
     add_u32(&mut b, 3u32);
     set_usize(&mut c, 17usize);
     return a + (b as i64) + (c as i64);
 }
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let total: i64 = run_all();
     if total == 42 {
         println("DEREF_STORE_OK total={}", total);
@@ -340,8 +340,8 @@ console.log("DEREF_WASM_OK=" + (a + b + c));`
 		name string
 		src  string
 	}{
-		{"imm_ref", "pkg bad_ref\npub fn f(ro_ptr: &i64) { *ro_ptr = 1i64; }\n"},
-		{"imm_ptr", "pkg bad_ptr\npub fn f(ro_ptr: *i64) { *ro_ptr = 1i64; }\n"},
+		{"imm_ref", "pkg bad_ref\npub func f(ro_ptr: &i64) { *ro_ptr = 1i64; }\n"},
+		{"imm_ptr", "pkg bad_ptr\npub func f(ro_ptr: *i64) { *ro_ptr = 1i64; }\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, bdiags, berr := Compile(tc.name+".kd", []byte(tc.src))

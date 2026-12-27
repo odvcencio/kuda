@@ -15,7 +15,7 @@ import (
 )
 
 const emitDriverKD = `
-pub fn main() -> i32 {
+pub func main() -> i32 {
     mir_reset();
     let _ti: u32 = mir_add_type(IR_TY_I64, IR_NONE, 8u32);
     let _tb: u32 = mir_add_type(IR_TY_BOOL, IR_NONE, 1u32);
@@ -80,7 +80,7 @@ pub fn main() -> i32 {
     println("===OPT===");
     println("FOLD={} ALG={} PRUNED={} DROPPED={}", st.folded_exprs, st.algebraic_opts, st.pruned_branches, st.dropped_stmts);
     println("===C23_BYTES===");
-    let mut i: u32 = 0u32;
+    var i: u32 = 0u32;
     while i < clen {
         println("{}", c23_byte(i));
         i = i + 1u32;

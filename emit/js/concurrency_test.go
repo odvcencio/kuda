@@ -126,9 +126,9 @@ func TestAlefConcurrencyParChanAltFromKDInNode(t *testing.T) {
 	const src = `pkg alef_js_demo
 
 @target(js)
-pub fn producer_consumer_sum() -> i64 {
+pub func producer_consumer_sum() -> i64 {
     let ch = chan<i64>(2);
-    let mut total: i64 = 0;
+    var total: i64 = 0;
     par {
         {
             for i in 1..=10 {
@@ -136,7 +136,7 @@ pub fn producer_consumer_sum() -> i64 {
             }
         }
         {
-            let mut k: i64 = 0;
+            var k: i64 = 0;
             while k < 10 {
                 let v = <-ch;
                 total = total + v;
@@ -148,9 +148,9 @@ pub fn producer_consumer_sum() -> i64 {
 }
 
 @target(js)
-pub fn rendezvous_unbuffered() -> i64 {
+pub func rendezvous_unbuffered() -> i64 {
     let ch = chan<i64>(0);
-    let mut out: i64 = 0;
+    var out: i64 = 0;
     par {
         {
             ch <- 19;
@@ -166,10 +166,10 @@ pub fn rendezvous_unbuffered() -> i64 {
 }
 
 @target(js)
-pub fn alt_select_and_default() -> i64 {
+pub func alt_select_and_default() -> i64 {
     let c1 = chan<i64>(1);
     let c2 = chan<i64>(1);
-    let mut acc: i64 = 0;
+    var acc: i64 = 0;
 
     // 1. Both empty -> default arm fires immediately without hanging.
     alt {
@@ -209,10 +209,10 @@ pub fn alt_select_and_default() -> i64 {
 }
 
 @target(js)
-pub fn alt_send_arm() -> i64 {
+pub func alt_send_arm() -> i64 {
     let ch = chan<i64>(0);
-    let mut g1: i64 = 0;
-    let mut g2: i64 = 0;
+    var g1: i64 = 0;
+    var g2: i64 = 0;
     par {
         {
             alt {
@@ -230,7 +230,7 @@ pub fn alt_send_arm() -> i64 {
 }
 
 @target(js)
-pub fn transitive_async_caller() -> i64 {
+pub func transitive_async_caller() -> i64 {
     return producer_consumer_sum() + rendezvous_unbuffered();
 }
 `

@@ -42,7 +42,7 @@ func formatContractAttrArg(arg AttrArg) (string, bool) {
 }
 
 func parseContractExpr(filename, raw string) (Expr, error) {
-	wrapped := "pkg __contract\nfn __check() -> bool {\n    return (" + raw + ");\n}\n"
+	wrapped := "pkg __contract\nfunc __check() -> bool {\n    return (" + raw + ");\n}\n"
 	file, _, err := Parse(filename, []byte(wrapped))
 	if err != nil || file == nil || len(file.Funcs) == 0 || file.Funcs[0].Body == nil {
 		return nil, fmt.Errorf("invalid contract expression %q", raw)

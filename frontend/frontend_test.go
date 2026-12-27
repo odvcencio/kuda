@@ -9,7 +9,7 @@ import (
 )
 
 func TestParseAndMultiSpanSyntaxDiag(t *testing.T) {
-	bad := []byte("pkg demo\npub fn broken(x: u32) -> u32 {\n    let y = ;\n    return x;\n}\n")
+	bad := []byte("pkg demo\npub func broken(x: u32) -> u32 {\n    let y = ;\n    return x;\n}\n")
 	_, diags, err := Parse("broken.kd", bad)
 	if err == nil || len(diags) == 0 {
 		t.Fatalf("expected syntax error diagnostics, got err=%v diags=%v", err, diags)
@@ -71,10 +71,10 @@ pub enum Color {
     Blue(2),
 }
 
-pub fn to_code(c: Color) -> u32 {
+pub func to_code(c: Color) -> u32 {
     return match c {
-        Color::Red => 1,
-        Color::Green => 2,
+        Color.Red => 1,
+        Color.Green => 2,
     };
 }
 `
@@ -96,10 +96,10 @@ pub enum Color {
     Blue(2),
 }
 
-pub fn to_code(c: Color) -> u32 {
+pub func to_code(c: Color) -> u32 {
     return match c {
-        Color::Red | Color::Green => 1,
-        Color::Blue => 2,
+        Color.Red | Color.Green => 1,
+        Color.Blue => 2,
     };
 }
 `
@@ -113,13 +113,13 @@ func TestPlan9CapabilityCheckingAndPrivateInference(t *testing.T) {
 	okSrc := `
 pkg cap_ok
 
-fn helper_log() -> !void {
-    let t = clock::mono()?;
-    let fd = plan9::open("/fs/journal/wal", OpenMode::Append)?;
-    defer plan9::clunk(fd);
+func helper_log() -> !void {
+    let t = clock.mono()?;
+    let fd = plan9.open("/fs/journal/wal", OpenMode.Append)?;
+    defer plan9.clunk(fd);
 }
 
-pub fn run_job() -> !void uses /fs/journal:rw, /clock:ro {
+pub func run_job() -> !void uses /fs/journal:rw, /clock:ro {
     helper_log()?;
 }
 `
@@ -136,12 +136,12 @@ pub fn run_job() -> !void uses /fs/journal:rw, /clock:ro {
 	badSrc := `
 pkg cap_bad
 
-fn secret_reader() -> !void {
-    let fd = plan9::open("/secrets/api_key", OpenMode::Read)?;
-    defer plan9::clunk(fd);
+func secret_reader() -> !void {
+    let fd = plan9.open("/secrets/api_key", OpenMode.Read)?;
+    defer plan9.clunk(fd);
 }
 
-pub fn pure_endpoint() -> !void {
+pub func pure_endpoint() -> !void {
     secret_reader()?;
 }
 `
@@ -156,8 +156,8 @@ func TestThreeRuleMemorySafetyArenaEscapeAndLinearFid(t *testing.T) {
 	escapeAssign := `
 pkg mem_escape
 
-pub fn bad_escape() -> void {
-    let mut leaked: []mut u8 = b"";
+pub func bad_escape() -> void {
+    var leaked: []mut u8 = b"";
     arena scratch(4KiB) {
         let tmp = scratch.alloc(64);
         leaked = tmp;
@@ -173,7 +173,7 @@ pub fn bad_escape() -> void {
 	escapeRet := `
 pkg mem_ret
 
-pub fn bad_return() -> []mut u8 {
+pub func bad_return() -> []mut u8 {
     arena scratch(4KiB) {
         let tmp = scratch.alloc(64);
         return tmp;
@@ -189,8 +189,8 @@ pub fn bad_return() -> []mut u8 {
 	fidLeak := `
 pkg fid_leak
 
-pub fn leak() -> !void uses /fs:ro {
-    let fd: Fid = plan9::open("/fs/a", OpenMode::Read)?;
+pub func leak() -> !void uses /fs:ro {
+    let fd: Fid = plan9.open("/fs/a", OpenMode.Read)?;
 }
 `
 	_, diags, err = Compile("fid_leak.kd", []byte(fidLeak))
@@ -201,10 +201,10 @@ pub fn leak() -> !void uses /fs:ro {
 	fidUseAfterMove := `
 pkg fid_uam
 
-pub fn double_clunk() -> !void uses /fs:ro {
-    let fd: Fid = plan9::open("/fs/a", OpenMode::Read)?;
-    plan9::clunk(fd);
-    plan9::clunk(fd);
+pub func double_clunk() -> !void uses /fs:ro {
+    let fd: Fid = plan9.open("/fs/a", OpenMode.Read)?;
+    plan9.clunk(fd);
+    plan9.clunk(fd);
 }
 `
 	_, diags, err = Compile("fid_uam.kd", []byte(fidUseAfterMove))
@@ -229,10 +229,10 @@ pub struct BadHolder {
 	aliasBad := `
 pkg alias_bad
 
-fn swap(a: &mut u32, b: &mut u32) -> void {}
+func swap(a: &mut u32, b: &mut u32) -> void {}
 
-pub fn trigger() -> void {
-    let mut x: u32 = 1;
+pub func trigger() -> void {
+    var x: u32 = 1;
     swap(&mut x, &mut x);
 }
 `
@@ -246,7 +246,7 @@ func TestPhysicalUnitTypeSafety(t *testing.T) {
 	good := `
 pkg units_ok
 
-pub fn budget_ok(a: Duration, b: Bytes) -> u64 {
+pub func budget_ok(a: Duration, b: Bytes) -> u64 {
     let total_t: Duration = a + 10ms;
     let total_b: Bytes = b + 64KiB;
     let cost: Money = $1.50 + $2.25;
@@ -260,7 +260,7 @@ pub fn budget_ok(a: Duration, b: Bytes) -> u64 {
 	badMix := `
 pkg units_bad
 
-pub fn mix() -> Duration {
+pub func mix() -> Duration {
     let x = 10ms + 64KiB;
     return x;
 }
@@ -276,12 +276,12 @@ func TestLoweringMerkleDigestsAndTargetDCE(t *testing.T) {
 pkg digests
 
 @target(c23, gopkg)
-pub fn add(a: u32, b: u32) -> u32 {
+pub func add(a: u32, b: u32) -> u32 {
     return a + b;
 }
 
 @target(js)
-pub fn dom_only(x: any) -> any {
+pub func dom_only(x: any) -> any {
     return x;
 }
 `
@@ -327,8 +327,8 @@ pub fn dom_only(x: any) -> any {
 
 func TestCanonicalFormatterIdempotentAndExplain(t *testing.T) {
 	messy := `// header comment
-pkg   demo::fmt
-import   std::wire
+pkg   demo.fmt
+import   std.wire as _
 @wire(size=24,align=4)
 @derive(Eq,Wire)
 pub struct GsxmHeader{
@@ -340,8 +340,8 @@ pub payload_size:u32le,
 pub status:i32le,
 pub flags:u32le
 }
-pub fn check_hdr(h:&GsxmHeader)->bool uses /clock:ro{
-let t=clock::mono()?;
+pub func check_hdr(h:&GsxmHeader)->bool uses /clock:ro{
+let t=clock.mono()?;
 return h.magic==0x4d585347;
 }
 `

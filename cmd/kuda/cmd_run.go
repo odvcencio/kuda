@@ -195,7 +195,7 @@ func runScriptSourceWithRuntime(ctx context.Context, displayName string, rawSrc 
 
 	var mod *ir.Module
 	var err error
-	if strings.Contains(string(canonical), "import std::") {
+	if strings.Contains(string(canonical), "import std.") || strings.Contains(string(canonical), "import std::") {
 		tmpDir, terr := os.MkdirTemp("", "kuda-single-std-*")
 		if terr != nil {
 			return 1, terr

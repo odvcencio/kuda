@@ -95,7 +95,7 @@ version = "0.1.0"
 `)
 	writeFile(t, filepath.Join(mathDir, "src", "ops.kd"), `pkg mathlib
 
-pub fn double_i64(x: i64) -> i64 {
+pub func double_i64(x: i64) -> i64 {
     return x * 2;
 }
 `)
@@ -116,23 +116,23 @@ enabled = ["c23"]
 `)
 	helpersPath := filepath.Join(appDir, "src", "helpers.kd")
 	writeFile(t, helpersPath, `pkg app
-import std::core
-import std::wire
+import std.core
+import std.wire
 import mathlib
 
-pub fn compute_score(x: i64) -> i64 {
-    let doubled: i64 = mathlib::double_i64(x);
-    return core::clamp_i64(doubled, 0, 100);
+pub func compute_score(x: i64) -> i64 {
+    let doubled: i64 = mathlib.double_i64(x);
+    return core.clamp_i64(doubled, 0, 100);
 }
 
-pub fn check_gsxm() -> bool {
+pub func check_gsxm() -> bool {
     let hdr: GsxmHeader = GsxmHeader.{ opcode: 3, request_id: 1, payload_size: 16, status: 0, flags: 1 };
-    return wire::gsxm_header_valid(hdr);
+    return wire.gsxm_header_valid(hdr);
 }
 `)
 	writeFile(t, filepath.Join(appDir, "src", "main.kd"), `pkg app
 
-pub fn main() -> i32 uses /clock:ro {
+pub func main() -> i32 uses /clock:ro {
     let s: i64 = compute_score(21);
     if s == 42 && check_gsxm() && @sizeof(GsxmHeader) == 24 {
         println("MULTIFILE_PKG_OK");
@@ -222,14 +222,14 @@ name = "alpha"
 [dependencies]
 beta = { path = "../beta" }
 `)
-	writeFile(t, filepath.Join(aDir, "a.kd"), "pkg alpha\nimport beta\npub fn fa() -> i32 { return 1; }\n")
+	writeFile(t, filepath.Join(aDir, "a.kd"), "pkg alpha\nimport beta\npub func fa() -> i32 { return 1; }\n")
 
 	writeFile(t, filepath.Join(bDir, "kuda.toml"), `[package]
 name = "beta"
 [dependencies]
 alpha = { path = "../alpha" }
 `)
-	writeFile(t, filepath.Join(bDir, "b.kd"), "pkg beta\nimport alpha\npub fn fb() -> i32 { return 2; }\n")
+	writeFile(t, filepath.Join(bDir, "b.kd"), "pkg beta\nimport alpha\npub func fb() -> i32 { return 2; }\n")
 
 	_, err := LoadProject(aDir)
 	if err == nil || !strings.Contains(err.Error(), "KD5001") {
@@ -246,7 +246,7 @@ name = "restricted"
 allow = ["/clock:ro"]
 `)
 	writeFile(t, filepath.Join(dir, "main.kd"), `pkg restricted
-pub fn main() -> i32 uses /net/http:rw {
+pub func main() -> i32 uses /net/http:rw {
     return 0;
 }
 `)

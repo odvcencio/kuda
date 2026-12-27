@@ -863,7 +863,7 @@ func TestEndToEndKudaSourceToWasm32InNode(t *testing.T) {
 	node := findNode(t)
 
 	src := `
-pkg gosx::island_e2e
+pkg gosx.island_e2e
 
 @wire(size = 24, align = 4)
 @derive(Eq, Wire)
@@ -879,8 +879,8 @@ pub struct GsxmHeader {
 
 @assert_fact(allocates == false)
 @target(wasm32)
-pub fn emit_island_frame(req_id: u32, scale: f32) -> !u32 uses /dom/island:rw {
-    let fd: Fid = plan9::open("/dom/island/c0/patches", OpenMode::Write)?;
+pub func emit_island_frame(req_id: u32, scale: f32) -> !u32 uses /dom/island:rw {
+    let fd: Fid = plan9.open("/dom/island/c0/patches", OpenMode.Write)?;
 
     arena frame(4KiB) {
         let scratch = frame.alloc(64);
@@ -892,17 +892,17 @@ pub fn emit_island_frame(req_id: u32, scale: f32) -> !u32 uses /dom/island:rw {
             status: 0,
             flags: 1,
         };
-        plan9::write(fd, hdr.as_bytes());
+        plan9.write(fd, hdr.as_bytes());
     }
-    defer plan9::clunk(fd);
+    defer plan9.clunk(fd);
 
-    let v: vec4f = simd::fma(simd::splat(scale), simd::splat(2.0f32), simd::splat(1.0f32));
+    let v: vec4f = simd.fma(simd.splat(scale), simd.splat(2.0f32), simd.splat(1.0f32));
     let lane0: f32 = v.x;
     return (lane0 as u32) + @sizeof(GsxmHeader);
 }
 
 @target(js)
-pub fn host_only_helper(x: any) -> any {
+pub func host_only_helper(x: any) -> any {
     return x;
 }
 `

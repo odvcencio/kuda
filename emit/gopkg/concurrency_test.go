@@ -26,25 +26,25 @@ func TestAlefConcurrencyAndAVX2MixedModule(t *testing.T) {
 pkg alef_mixed
 
 @assert_fact(allocates == none)
-pub fn dot_product_f32(a: []f32, b: []f32) -> f32 {
-    return simd::dot32_tree_f32(a, b);
+pub func dot_product_f32(a: []f32, b: []f32) -> f32 {
+    return simd.dot32_tree_f32(a, b);
 }
 
-pub fn sum_par_chan(n: i64) -> i64 {
+pub func sum_par_chan(n: i64) -> i64 {
     let ch1 = chan<i64>(16);
     let ch2 = chan<i64>(16);
     let out = chan<i64>(2);
 
     par {
         {
-            let mut s1: i64 = 0;
+            var s1: i64 = 0;
             for i in 0..n {
                 s1 = s1 + (i as i64);
             }
             ch1 <- s1;
         }
         {
-            let mut s2: i64 = 0;
+            var s2: i64 = 0;
             for j in 0..n {
                 s2 = s2 + ((j as i64) * 2);
             }
@@ -60,7 +60,7 @@ pub fn sum_par_chan(n: i64) -> i64 {
     return <-out;
 }
 
-pub fn alt_select_value(pick: i64, x: i64, y: i64) -> i64 {
+pub func alt_select_value(pick: i64, x: i64, y: i64) -> i64 {
     let c1 = chan<i64>(1);
     let c2 = chan<i64>(1);
     if pick == 1 {
@@ -69,7 +69,7 @@ pub fn alt_select_value(pick: i64, x: i64, y: i64) -> i64 {
         c2 <- y;
     }
 
-    let mut res: i64 = 0;
+    var res: i64 = 0;
     alt {
         v1 := <-c1 => {
             res = v1 + 100;
@@ -84,7 +84,7 @@ pub fn alt_select_value(pick: i64, x: i64, y: i64) -> i64 {
     return res;
 }
 
-pub fn nested_par_sum(n: i64) -> i64 {
+pub func nested_par_sum(n: i64) -> i64 {
     let out = chan<i64>(2);
     par {
         {
@@ -227,10 +227,10 @@ func TestChanWithoutParOmitsSyncImport(t *testing.T) {
 	const src = `
 pkg chan_only
 
-pub fn alt_only(x: i64) -> i64 {
+pub func alt_only(x: i64) -> i64 {
     let ch = chan<i64>(1);
     ch <- x;
-    let mut r: i64 = 0;
+    var r: i64 = 0;
     alt {
         v := <-ch => { r = v + 1; }
         _ => { r = -1; }
@@ -269,43 +269,43 @@ func TestPhase11BAtomicsCancelTimeoutAndBudgetParity(t *testing.T) {
 	const src = `
 pkg phase11_conc
 
-pub fn pure_add(a: i64, b: i64) -> i64 {
+pub func pure_add(a: i64, b: i64) -> i64 {
     return a + b;
 }
 
 @budget(threads = 2, disk_write = 1MiB)
-pub fn par_atomics_and_cancel() -> i64 {
-    let mut counter: i64 = 0;
-    let tok: u64 = cancel::token();
+pub func par_atomics_and_cancel() -> i64 {
+    var counter: i64 = 0;
+    let tok: u64 = cancel.token();
     par {
         {
-            atomic::add_i64(&mut counter, 10);
-            atomic::add_i64(&mut counter, 5);
+            atomic.add_i64(&mut counter, 10);
+            atomic.add_i64(&mut counter, 5);
         }
         {
-            atomic::add_i64(&mut counter, 7);
-            cancel::trigger(tok);
+            atomic.add_i64(&mut counter, 7);
+            cancel.trigger(tok);
         }
     }
-    atomic::fence();
-    let prev_sub: i64 = atomic::sub_i64(&mut counter, 2);
-    let _swapped: i64 = atomic::xchg_i64(&mut counter, prev_sub);
-    let _ok: bool = atomic::cas_i64(&mut counter, 22, 42);
-    if cancel::is_cancelled(tok) {
-        return atomic::load_i64(&counter);
+    atomic.fence();
+    let prev_sub: i64 = atomic.sub_i64(&mut counter, 2);
+    let _swapped: i64 = atomic.xchg_i64(&mut counter, prev_sub);
+    let _ok: bool = atomic.cas_i64(&mut counter, 22, 42);
+    if cancel.is_cancelled(tok) {
+        return atomic.load_i64(&counter);
     }
     return -1;
 }
 
-pub fn alt_timeout_stub() -> i64 {
+pub func alt_timeout_stub() -> i64 {
     return 0;
 }
 
-pub fn host_budget_info() -> u64 {
-    disk::set_write_budget(64KiB);
-    let cpus: usize = os::cpu_count();
-    let rss: Bytes = mem::rss_bytes();
-    let written: Bytes = disk::bytes_written();
+pub func host_budget_info() -> u64 {
+    disk.set_write_budget(64KiB);
+    let cpus: usize = os.cpu_count();
+    let rss: Bytes = mem.rss_bytes();
+    let written: Bytes = disk.bytes_written();
     if cpus > 0 && rss.as_u64() > 0 && written.as_u64() == 0 {
         return cpus as u64;
     }

@@ -20,8 +20,8 @@ func TestAllStdlibModulesParseAndCompileClean(t *testing.T) {
 		if mods[i] != w {
 			t.Fatalf("Modules()[%d] = %q, want %q", i, mods[i], w)
 		}
-		// Verify lookup normalization ("core", "std::core", "core.kd").
-		for _, key := range []string{w, "std::" + w, w + ".kd"} {
+		// Verify lookup normalization ("core", "std.core", "core.kd").
+		for _, key := range []string{w, "std." + w, w + ".kd"} {
 			src, ok := Source(key)
 			if !ok || len(src) == 0 {
 				t.Fatalf("Source(%q) missing or empty", key)
@@ -29,8 +29,8 @@ func TestAllStdlibModulesParseAndCompileClean(t *testing.T) {
 		}
 
 		src, _ := Source(w)
-		// 1. Strict GLR=0 CST parse with 0 error/missing nodes.
-		root, _, err := walk.ParseFromBlob(grammar.LanguageName, grammar.Blob(), src)
+		// 1. Strict GLR=0 CST parse (with Go-style ASI) with 0 error/missing nodes.
+		root, _, err := walk.ParseFromBlob(grammar.LanguageName, grammar.Blob(), frontend.InsertSemicolons(src))
 		if err != nil {
 			t.Fatalf("stdlib %s failed CST parse: %v", w, err)
 		}
@@ -57,7 +57,7 @@ func TestAllStdlibModulesParseAndCompileClean(t *testing.T) {
 			t.Fatalf("stdlib %s failed lint: %+v", w, lintRep.Findings)
 		}
 		if w == "pqc" {
-			// 4. Constant-time side-channel check (KD4401) on std::pqc.
+			// 4. Constant-time side-channel check (KD4401) on std.pqc.
 			ctRep, ctErr := verify.VerifyConstantTime(mod)
 			if ctErr != nil {
 				t.Fatalf("stdlib pqc VerifyConstantTime error: %v", ctErr)
@@ -69,7 +69,7 @@ func TestAllStdlibModulesParseAndCompileClean(t *testing.T) {
 				t.Fatalf("stdlib pqc failed VerifyConstantTime: %+v", ctRep.Violations)
 			}
 		}
-		t.Logf("std::%-11s OK (%4dB, %d structs, %d enums, %d caps, %d funcs, lint=0)",
+		t.Logf("std.%-11s OK (%4dB, %d structs, %d enums, %d caps, %d funcs, lint=0)",
 			w, len(src), len(mod.Structs), len(mod.Enums), len(mod.Caps), len(mod.Funcs))
 	}
 }

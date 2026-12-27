@@ -16,39 +16,39 @@ func TestAddrTakenScalarLocalStackSpill(t *testing.T) {
 pkg addr_taken_wasm
 
 @target(wasm32)
-fn bump(p: &mut i64) {
+func bump(p: &mut i64) {
     *p = *p + 10;
 }
 
 @target(wasm32)
-fn bump_u32(p: &mut u32, delta: u32) {
+func bump_u32(p: &mut u32, delta: u32) {
     *p = *p + delta;
 }
 
 @target(wasm32)
-fn set_flag(p: &mut bool, v: bool) {
+func set_flag(p: &mut bool, v: bool) {
     *p = v;
 }
 
 @target(wasm32)
-pub fn run() -> i64 {
-    let mut a: i64 = 32;
+pub func run() -> i64 {
+    var a: i64 = 32;
     bump(&mut a);
     return a;
 }
 
 @target(wasm32)
-pub fn run_param(mut x: i64) -> i64 {
+pub func run_param(mut x: i64) -> i64 {
     bump(&mut x);
     return x;
 }
 
 @target(wasm32)
-pub fn run_multi_and_sp_restore() -> i64 {
-    let mut acc: u32 = 0u32;
-    let mut flag: bool = false;
+pub func run_multi_and_sp_restore() -> i64 {
+    var acc: u32 = 0u32;
+    var flag: bool = false;
     for _i in 0..1000 {
-        let mut tmp: i64 = 32;
+        var tmp: i64 = 32;
         bump(&mut tmp);
         if tmp != 42 {
             return -1;

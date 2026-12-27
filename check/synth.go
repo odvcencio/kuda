@@ -7,6 +7,7 @@ import (
 
 	gts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/overlay"
+	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
 )
 
@@ -96,36 +97,36 @@ func GenerateSyntheticWorkspace(numFiles int) *SyntheticProject {
 			// fnIdx == 9 is a module-private helper omitting explicit `-> i32` and `uses`
 			// so both return-type inference and Plan 9 capability inference are exercised!
 			if fnIdx == 9 {
-				fmt.Fprintf(&b, "fn %s(seed: i32, delta: i32) {\n", fnName)
+				fmt.Fprintf(&b, "func %s(seed: i32, delta: i32) {\n", fnName)
 			} else {
-				fmt.Fprintf(&b, "pub fn %s(seed: i32, delta: i32) -> i32 uses %s {\n", fnName, strings.Join(uList, ", "))
+				fmt.Fprintf(&b, "pub func %s(seed: i32, delta: i32) -> i32 uses %s {\n", fnName, strings.Join(uList, ", "))
 			}
-			fmt.Fprintf(&b, "    let budget: Duration = 10ms;\n")
-			fmt.Fprintf(&b, "    let frame: %s = %s.{ seq: seed, weight: delta + %d, flags: 1 };\n", structName, structName, fnIdx+1)
-			fmt.Fprintf(&b, "    let mut acc: i32 = frame.seq + frame.weight;\n")
+			fmt.Fprintf(&b, "    let budget: Duration = 10ms\n")
+			fmt.Fprintf(&b, "    let frame: %s = %s.{ seq: seed, weight: delta + %d, flags: 1 }\n", structName, structName, fnIdx+1)
+			fmt.Fprintf(&b, "    var acc: i32 = frame.seq + frame.weight\n")
 
 			if fnIdx > 0 && (fnIdx%3 == 0) {
-				fmt.Fprintf(&b, "    let step: i32 = compute_%02d_fn0(acc, %d);\n", subIdx, fnIdx)
-				fmt.Fprintf(&b, "    acc = acc + step;\n")
+				fmt.Fprintf(&b, "    let step: i32 = compute_%02d_fn0(acc, %d)\n", subIdx, fnIdx)
+				fmt.Fprintf(&b, "    acc = acc + step\n")
 			} else if callDep1 && dep1*filesPerPkg+subIdx < fIdx {
-				fmt.Fprintf(&b, "    let up1: i32 = pkg_%02d::compute_%02d_fn0(acc, delta);\n", dep1, subIdx)
-				fmt.Fprintf(&b, "    acc = acc + up1;\n")
+				fmt.Fprintf(&b, "    let up1: i32 = pkg_%02d.compute_%02d_fn0(acc, delta)\n", dep1, subIdx)
+				fmt.Fprintf(&b, "    acc = acc + up1\n")
 			} else if callDep2 && dep2*filesPerPkg+subIdx < fIdx {
-				fmt.Fprintf(&b, "    let up2: i32 = pkg_%02d::compute_%02d_fn0(acc, seed);\n", dep2, subIdx)
-				fmt.Fprintf(&b, "    acc = acc + up2;\n")
+				fmt.Fprintf(&b, "    let up2: i32 = pkg_%02d.compute_%02d_fn0(acc, seed)\n", dep2, subIdx)
+				fmt.Fprintf(&b, "    acc = acc + up2\n")
 			} else {
-				fmt.Fprintf(&b, "    let st: %s = %s::Busy(acc);\n", enumName, enumName)
+				fmt.Fprintf(&b, "    let st: %s = %s.Busy(acc)\n", enumName, enumName)
 				fmt.Fprintf(&b, "    let adj: i32 = match st {\n")
-				fmt.Fprintf(&b, "        %s::Busy(v) => v + %d,\n", enumName, fnIdx+3)
+				fmt.Fprintf(&b, "        %s.Busy(v) => v + %d,\n", enumName, fnIdx+3)
 				fmt.Fprintf(&b, "        _ => acc - 1,\n")
-				fmt.Fprintf(&b, "    };\n")
-				fmt.Fprintf(&b, "    acc = adj;\n")
+				fmt.Fprintf(&b, "    }\n")
+				fmt.Fprintf(&b, "    acc = adj\n")
 			}
 
 			fmt.Fprintf(&b, "    if budget == 10ms && acc > 0 {\n")
-			fmt.Fprintf(&b, "        return acc + %d;\n", fIdx%17+1)
+			fmt.Fprintf(&b, "        return acc + %d\n", fIdx%17+1)
 			fmt.Fprintf(&b, "    } else {\n")
-			fmt.Fprintf(&b, "        return seed - delta;\n")
+			fmt.Fprintf(&b, "        return seed - delta\n")
 			fmt.Fprintf(&b, "    }\n")
 			fmt.Fprintf(&b, "}\n\n")
 		}
@@ -149,9 +150,9 @@ func GenerateSyntheticWorkspace(numFiles int) *SyntheticProject {
 			}
 			uList := sortedBoolKeys(req)
 			fmt.Fprintf(&b, "%s \"%s_u%02d_suite_%d\" uses %s {\n", kw, pkgName, subIdx, tIdx, strings.Join(uList, ", "))
-			fmt.Fprintf(&b, "    let res: i32 = compute_%02d_fn%d(%d, %d);\n", subIdx, targetFn, tIdx+10, tIdx+3)
-			fmt.Fprintf(&b, "    let chk: i32 = compute_%02d_fn%d(res, 1);\n", subIdx, nextFn)
-			fmt.Fprintf(&b, "    let ok: bool = chk != -999999;\n")
+			fmt.Fprintf(&b, "    let res: i32 = compute_%02d_fn%d(%d, %d)\n", subIdx, targetFn, tIdx+10, tIdx+3)
+			fmt.Fprintf(&b, "    let chk: i32 = compute_%02d_fn%d(res, 1)\n", subIdx, nextFn)
+			fmt.Fprintf(&b, "    let ok: bool = chk != -999999\n")
 			fmt.Fprintf(&b, "}\n\n")
 		}
 
@@ -174,7 +175,7 @@ func PopulateOverlay(lang *gts.Language, proj *SyntheticProject) (*overlay.Layer
 	}
 	root := overlay.New()
 	for _, p := range proj.FileOrder {
-		if err := root.Put(p, overlay.Document{Language: lang, Source: proj.Files[p]}); err != nil {
+		if err := root.Put(p, overlay.Document{Language: lang, Source: frontend.InsertSemicolons(proj.Files[p])}); err != nil {
 			root.Close()
 			return nil, err
 		}

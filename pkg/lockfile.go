@@ -124,7 +124,7 @@ func GenerateLockfile(proj *Project) (*Lockfile, error) {
 
 func lockPackagePath(rootDir string, lp *LoadedPackage) string {
 	if lp.IsStd {
-		return "std://" + strings.TrimPrefix(lp.Name, "std::")
+		return "std://" + strings.TrimPrefix(strings.TrimPrefix(lp.Name, "std::"), "std.")
 	}
 	base := lp.RootDir
 	if base == "" {

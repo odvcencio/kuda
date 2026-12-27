@@ -164,12 +164,12 @@ struct Box {
     arr: [2]i64,
 }
 
-pub fn main() -> i32 {
-    let mut a: [2]i64 = [1, 2];
+pub func main() -> i32 {
+    var a: [2]i64 = [1, 2];
     a = [a[1], a[0]];
     if a[0] != 2 || a[1] != 1 { return 1; }
 
-    let mut b: Box = Box.{ arr: [10, 20] };
+    var b: Box = Box.{ arr: [10, 20] };
     b.arr = [b.arr[1], b.arr[0]];
     if b.arr[0] != 20 || b.arr[1] != 10 { return 2; }
 

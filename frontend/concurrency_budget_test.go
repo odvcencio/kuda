@@ -12,28 +12,28 @@ func TestPhase11AParDataRaceFreedomKD3007(t *testing.T) {
 	okSrc := `
 pkg par_ok
 
-pub fn safe_par(base: i64) -> i64 {
-    let mut a: i64 = 0;
-    let mut b: i64 = 0;
-    let mut counter: i64 = 0;
+pub func safe_par(base: i64) -> i64 {
+    var a: i64 = 0;
+    var b: i64 = 0;
+    var counter: i64 = 0;
     let ch: chan<i64> = chan<i64>(4);
     par {
         {
             a = base + 1;
-            atomic::add_i64(&mut counter, 1);
+            atomic.add_i64(&mut counter, 1);
             ch <- a;
         }
         {
             b = base + 2;
-            let _ok: bool = atomic::cas_i64(&mut counter, 0, 1);
+            let _ok: bool = atomic.cas_i64(&mut counter, 0, 1);
             let _v: i64 = <-ch;
         }
     }
     return a + b + counter;
 }
 
-pub fn shadow_safe() -> i64 {
-    let mut x: i64 = 10;
+pub func shadow_safe() -> i64 {
+    var x: i64 = 10;
     par {
         {
             let x: i64 = 1;
@@ -58,8 +58,8 @@ pub fn shadow_safe() -> i64 {
 		{
 			name: "write_write",
 			src: `pkg r1
-pub fn f() -> i64 {
-    let mut x: i64 = 0;
+pub func f() -> i64 {
+    var x: i64 = 0;
     par {
         { x = 1; }
         { x = 2; }
@@ -70,9 +70,9 @@ pub fn f() -> i64 {
 		{
 			name: "read_write",
 			src: `pkg r2
-pub fn f() -> i64 {
-    let mut x: i64 = 0;
-    let mut y: i64 = 0;
+pub func f() -> i64 {
+    var x: i64 = 0;
+    var y: i64 = 0;
     par {
         { x = 1; }
         { y = x + 1; }
@@ -83,10 +83,10 @@ pub fn f() -> i64 {
 		{
 			name: "mixed_atomic_plain_write",
 			src: `pkg r3
-pub fn f() -> i64 {
-    let mut x: i64 = 0;
+pub func f() -> i64 {
+    var x: i64 = 0;
     par {
-        { atomic::add_i64(&mut x, 1); }
+        { atomic.add_i64(&mut x, 1); }
         { x = 9; }
     }
     return x;
@@ -95,8 +95,8 @@ pub fn f() -> i64 {
 		{
 			name: "mutable_slice_race",
 			src: `pkg r4
-fn fill(b: []mut u8) -> void {}
-pub fn f(buf: []mut u8) -> void {
+func fill(b: []mut u8) -> void {}
+pub func f(buf: []mut u8) -> void {
     par {
         { fill(buf); }
         { fill(buf); }
@@ -118,19 +118,19 @@ func TestPhase11ABudgetEnforcementKD3006(t *testing.T) {
 pkg budget_ok
 
 @budget(arena = 64KiB, threads = 4, disk_write = 1MiB)
-pub fn bounded_work() -> usize {
+pub func bounded_work() -> usize {
     arena outer(32KiB) {
         arena inner(16KiB) {
-            let _x: []mut u8 = arena::alloc_bytes(inner, 64);
+            let _x: []mut u8 = arena.alloc_bytes(inner, 64);
         }
-        let _y: []mut u8 = arena::alloc_bytes(outer, 64);
+        let _y: []mut u8 = arena.alloc_bytes(outer, 64);
     }
     // Sequential sibling arena resets peak (max = 48KiB <= 64KiB).
     arena second(48KiB) {
-        let _z: []mut u8 = arena::alloc_bytes(second, 32);
+        let _z: []mut u8 = arena.alloc_bytes(second, 32);
     }
-    let mut a: i64 = 0;
-    let mut b: i64 = 0;
+    var a: i64 = 0;
+    var b: i64 = 0;
     par {
         { a = 1; }
         { b = 2; }
@@ -164,7 +164,7 @@ pub fn bounded_work() -> usize {
 			name: "nested_arena_overflow",
 			src: `pkg b1
 @budget(arena = 64KiB)
-pub fn over() -> void {
+pub func over() -> void {
     arena a(48KiB) {
         arena b(32KiB) {}
     }
@@ -174,7 +174,7 @@ pub fn over() -> void {
 			name: "single_arena_overflow",
 			src: `pkg b2
 @budget(arena = 16KiB)
-pub fn over() -> void {
+pub func over() -> void {
     arena a(32KiB) {}
 }`,
 		},
@@ -182,10 +182,10 @@ pub fn over() -> void {
 			name: "par_threads_overflow",
 			src: `pkg b3
 @budget(threads = 2)
-pub fn over() -> void {
-    let mut x: i64 = 0;
-    let mut y: i64 = 0;
-    let mut z: i64 = 0;
+pub func over() -> void {
+    var x: i64 = 0;
+    var y: i64 = 0;
+    var z: i64 = 0;
     par {
         { x = 1; }
         { y = 2; }
@@ -197,13 +197,13 @@ pub fn over() -> void {
 			name: "unknown_budget_key",
 			src: `pkg b4
 @budget(gpu = 64KiB)
-pub fn over() -> void {}`,
+pub func over() -> void {}`,
 		},
 		{
 			name: "zero_threads",
 			src: `pkg b5
 @budget(threads = 0)
-pub fn over() -> void {}`,
+pub func over() -> void {}`,
 		},
 	}
 
@@ -220,30 +220,30 @@ func TestPhase11AAtomicsCancelMmapMemDiskAndTimeout(t *testing.T) {
 pkg host_prims
 
 @budget(arena = 64KiB, threads = 2, disk_write = 1MiB)
-pub fn demo(path: str) -> !i64 uses /fs:ro {
-    let mut counter: i64 = 0;
-    atomic::store_i64(&mut counter, 5);
-    let _prev: i64 = atomic::add_i64(&mut counter, 3);
-    let _sub: i64 = atomic::sub_i64(&mut counter, 1);
-    let _swapped: i64 = atomic::xchg_i64(&mut counter, 10);
-    let _ok: bool = atomic::cas_i64(&mut counter, 10, 12);
-    atomic::fence();
-    let val: i64 = atomic::load_i64(&counter);
+pub func demo(path: str) -> !i64 uses /fs:ro {
+    var counter: i64 = 0;
+    atomic.store_i64(&mut counter, 5);
+    let _prev: i64 = atomic.add_i64(&mut counter, 3);
+    let _sub: i64 = atomic.sub_i64(&mut counter, 1);
+    let _swapped: i64 = atomic.xchg_i64(&mut counter, 10);
+    let _ok: bool = atomic.cas_i64(&mut counter, 10, 12);
+    atomic.fence();
+    let val: i64 = atomic.load_i64(&counter);
 
-    let tok: u64 = cancel::token();
-    let _c0: bool = cancel::is_cancelled(tok);
-    cancel::trigger(tok);
-    let _c1: bool = cancel::is_cancelled(tok);
+    let tok: u64 = cancel.token();
+    let _c0: bool = cancel.is_cancelled(tok);
+    cancel.trigger(tok);
+    let _c1: bool = cancel.is_cancelled(tok);
 
-    let _cpus: usize = os::cpu_count();
+    let _cpus: usize = os.cpu_count();
     let _d: Duration = timeout(50ms);
 
-    let view: []u8 = fs::mmap_ro(path)?;
-    fs::munmap(view);
+    let view: []u8 = fs.mmap_ro(path)?;
+    fs.munmap(view);
 
-    let _rss: Bytes = mem::rss_bytes();
-    disk::set_write_budget(1MiB);
-    let _written: Bytes = disk::bytes_written();
+    let _rss: Bytes = mem.rss_bytes();
+    disk.set_write_budget(1MiB);
+    let _written: Bytes = disk.bytes_written();
     return val;
 }
 `
@@ -286,7 +286,7 @@ pub fn demo(path: str) -> !i64 uses /fs:ro {
 	// Negative: fs::mmap_ro without /fs:ro -> KD4201.
 	badMmap := `
 pkg mmap_bad
-pub fn bad(path: str) -> ![]u8 { return fs::mmap_ro(path); }
+pub func bad(path: str) -> ![]u8 { return fs.mmap_ro(path); }
 `
 	_, diags, err = Compile("mmap_bad.kd", []byte(badMmap))
 	if err == nil || !hasDiagCode(diags, "KD4201") {
@@ -296,9 +296,9 @@ pub fn bad(path: str) -> ![]u8 { return fs::mmap_ro(path); }
 	// Negative: atomic::add_i64 with immutable &x -> KD2015.
 	badAtomic := `
 pkg atom_bad
-pub fn bad() -> i64 {
+pub func bad() -> i64 {
     let x: i64 = 1;
-    return atomic::add_i64(&x, 1);
+    return atomic.add_i64(&x, 1);
 }
 `
 	_, diags, err = Compile("atom_bad.kd", []byte(badAtomic))

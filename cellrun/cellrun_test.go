@@ -30,32 +30,32 @@ pub struct GsxmHeader {
 }
 
 @assert_fact(allocates == none)
-pub fn verify_budget(budget_t: Duration, budget_b: Bytes) -> u64 {
-    let total_t: Duration = budget_t + 10ms;
-    let total_b: Bytes = budget_b + 64KiB;
-    return total_t.as_u64() + total_b.as_u64();
+pub func verify_budget(budget_t: Duration, budget_b: Bytes) -> u64 {
+    let total_t: Duration = budget_t + 10ms
+    let total_b: Bytes = budget_b + 64KiB
+    return total_t.as_u64() + total_b.as_u64()
 }
 
 @assert_fact(allocates == none)
-pub fn main() -> i32 uses /fs/workspace:ro, /clock:ro {
+pub func main() -> i32 uses /fs/workspace:ro, /clock:ro {
     let hdr: GsxmHeader = GsxmHeader.{
         opcode: 3,
         request_id: 7,
         payload_size: 64,
         status: 0,
         flags: 1,
-    };
-    let score: u64 = verify_budget(5ms, 4KiB);
+    }
+    let score: u64 = verify_budget(5ms, 4KiB)
     arena scratch(4KiB) {
-        let buf = scratch.alloc_zeroed(64);
-        assert(buf.len == 64);
+        let buf = scratch.alloc_zeroed(64)
+        assert(buf.len == 64)
     }
-    println("HELLO_KUDA_TIER1_CELL");
-    println(score);
+    println("HELLO_KUDA_TIER1_CELL")
+    println(score)
     if hdr.magic == 0x4d585347 && hdr.version == 1 && @sizeof(GsxmHeader) == 24 {
-        return 0;
+        return 0
     }
-    return 1;
+    return 1
 }
 `
 
@@ -241,22 +241,22 @@ func TestTier1CellEnforcesRealKernelSeccomp(t *testing.T) {
 	const seccompProbeLC = `
 pkg seccomp_probe
 
-extern "c" fn socket(domain: i32, ty: i32, proto: i32) -> i32;
-extern "c" fn close(fd: i32) -> i32;
+extern "c" func socket(domain: i32, ty: i32, proto: i32) -> i32
+extern "c" func close(fd: i32) -> i32
 
 @assert_fact(allocates == none)
-pub fn main() -> i32 uses /fs/workspace:ro {
-    let inet_fd: i32 = socket(2, 1, 0);
-    let unix_fd: i32 = socket(1, 1, 0);
+pub func main() -> i32 uses /fs/workspace:ro {
+    let inet_fd: i32 = socket(2, 1, 0)
+    let unix_fd: i32 = socket(1, 1, 0)
     if unix_fd >= 0 {
-        close(unix_fd);
+        close(unix_fd)
     }
     if inet_fd < 0 && unix_fd >= 0 {
-        println("SECCOMP_ENFORCED_AF_INET_DENIED_AF_UNIX_OK");
-        return 0;
+        println("SECCOMP_ENFORCED_AF_INET_DENIED_AF_UNIX_OK")
+        return 0
     }
-    println("SECCOMP_UNEXPECTED");
-    return 2;
+    println("SECCOMP_UNEXPECTED")
+    return 2
 }
 `
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

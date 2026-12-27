@@ -47,43 +47,43 @@ func LowerToKuda(prog *Program) (string, error) {
 	fmt.Fprintf(&b, "pkg %s\n\n", pkgName)
 
 	if needDiv {
-		b.WriteString(`fn vm_safe_div(a: i64, b: i64) -> i64 {
-    let min_i64: i64 = (0 - 9223372036854775807) - 1;
+		b.WriteString(`func vm_safe_div(a: i64, b: i64) -> i64 {
+    let min_i64: i64 = (0 - 9223372036854775807) - 1
     if b == 0 || (a == min_i64 && b == -1) {
-        return 0;
+        return 0
     }
-    return a / b;
+    return a / b
 }
 
 `)
 	}
 	if needMod {
-		b.WriteString(`fn vm_safe_mod(a: i64, b: i64) -> i64 {
-    let min_i64: i64 = (0 - 9223372036854775807) - 1;
+		b.WriteString(`func vm_safe_mod(a: i64, b: i64) -> i64 {
+    let min_i64: i64 = (0 - 9223372036854775807) - 1
     if b == 0 || (a == min_i64 && b == -1) {
-        return 0;
+        return 0
     }
-    return a % b;
+    return a % b
 }
 
 `)
 	}
 	if needBufGet {
-		b.WriteString(`fn vm_buf_get(buf: []i64, idx: i64) -> i64 {
+		b.WriteString(`func vm_buf_get(buf: []i64, idx: i64) -> i64 {
     if idx < 0 || (idx as usize) >= buf.len {
-        return 0;
+        return 0
     }
-    return buf[idx as usize];
+    return buf[idx as usize]
 }
 
 `)
 	}
 	if needBufSet {
-		b.WriteString(`fn vm_buf_set(mut buf: []mut i64, idx: i64, val: i64) {
+		b.WriteString(`func vm_buf_set(mut buf: []mut i64, idx: i64, val: i64) {
     if idx < 0 || (idx as usize) >= buf.len {
-        return;
+        return
     }
-    buf[idx as usize] = val;
+    buf[idx as usize] = val
 }
 
 `)
@@ -104,16 +104,16 @@ func LowerToKuda(prog *Program) (string, error) {
 			params = append(params, "mut buf: []mut i64")
 		}
 		fmt.Fprintf(&b, "@budget(steps = %d)\n", gas)
-		fmt.Fprintf(&b, "pub fn %s(%s) -> i64%s {\n", fnName, strings.Join(params, ", "), usesClause)
+		fmt.Fprintf(&b, "pub func %s(%s) -> i64%s {\n", fnName, strings.Join(params, ", "), usesClause)
 
 		constRegs := collectSingleDefConstRegs(fn)
 		usedRegs := collectReadRegs(fn, constRegs)
 		blockLocalRegs := collectSingleBlockRegs(fn, usedRegs)
 		for r := 0; r < fn.NumRegs; r++ {
 			if r < fn.Params {
-				fmt.Fprintf(&b, "    let mut r%d: i64 = p%d;\n", r, r)
+				fmt.Fprintf(&b, "    var r%d: i64 = p%d\n", r, r)
 			} else if usedRegs[r] && blockLocalRegs[r] == -1 {
-				fmt.Fprintf(&b, "    let mut r%d: i64 = 0;\n", r)
+				fmt.Fprintf(&b, "    var r%d: i64\n", r)
 			}
 		}
 
@@ -121,22 +121,22 @@ func LowerToKuda(prog *Program) (string, error) {
 		if isStraightLine(fn) {
 			for r := 0; r < fn.NumRegs; r++ {
 				if r >= fn.Params && usedRegs[r] && blockLocalRegs[r] == fn.Blocks[0].ID {
-					fmt.Fprintf(&b, "    let mut r%d: i64 = 0;\n", r)
+					fmt.Fprintf(&b, "    var r%d: i64\n", r)
 				}
 			}
 			emitBlockOps(&b, fn.Blocks[0].Ops, fnMap, usedRegs, constRegs, fn.Params, "    ", false)
 			if !blockEndsRet(fn.Blocks[0].Ops) {
-				b.WriteString("    return 0;\n")
+				b.WriteString("    return 0\n")
 			}
 			b.WriteString("}\n\n")
 			continue
 		}
 
 		// Multi-block CFG lowered to a bounded-fuel structured dispatch loop.
-		fmt.Fprintf(&b, "    let mut pc: i64 = %d;\n", fn.Entry)
-		b.WriteString("    let mut fuel: i64 = 0;\n")
+		fmt.Fprintf(&b, "    var pc: i64 = %d\n", fn.Entry)
+		b.WriteString("    var fuel: i64\n")
 		fmt.Fprintf(&b, "    while pc >= 0 && fuel < %d {\n", gas)
-		b.WriteString("        fuel = fuel + 1;\n")
+		b.WriteString("        fuel = fuel + 1\n")
 		for bi, blk := range fn.Blocks {
 			kw := "if"
 			if bi > 0 {
@@ -145,18 +145,18 @@ func LowerToKuda(prog *Program) (string, error) {
 			fmt.Fprintf(&b, "        %s pc == %d {\n", kw, blk.ID)
 			for r := 0; r < fn.NumRegs; r++ {
 				if r >= fn.Params && usedRegs[r] && blockLocalRegs[r] == blk.ID {
-					fmt.Fprintf(&b, "            let mut r%d: i64 = 0;\n", r)
+					fmt.Fprintf(&b, "            var r%d: i64\n", r)
 				}
 			}
 			terminated := emitBlockOps(&b, blk.Ops, fnMap, usedRegs, constRegs, fn.Params, "            ", true)
 			if !terminated {
-				b.WriteString("            pc = -1;\n")
+				b.WriteString("            pc = -1\n")
 			}
 			b.WriteString("        }\n")
 		}
-		b.WriteString("        else {\n            pc = -1;\n        }\n")
+		b.WriteString("        else {\n            pc = -1\n        }\n")
 		b.WriteString("    }\n")
-		b.WriteString("    return 0;\n")
+		b.WriteString("    return 0\n")
 		b.WriteString("}\n\n")
 	}
 	return b.String(), nil
@@ -181,62 +181,62 @@ func emitBlockOps(b *strings.Builder, ops []Instr, fnMap map[string]*Func, readR
 			if !isLiveDst(ins.Dst) {
 				continue
 			}
-			fmt.Fprintf(b, "%sr%d = %s;\n", indent, ins.Dst, formatI64Lit(ins.Imm))
+			fmt.Fprintf(b, "%sr%d = %s\n", indent, ins.Dst, formatI64Lit(ins.Imm))
 		case OpLoad, OpStore:
 			if !isLiveDst(ins.Dst) {
 				continue
 			}
-			fmt.Fprintf(b, "%sr%d = %s;\n", indent, ins.Dst, regRef(ins.A))
+			fmt.Fprintf(b, "%sr%d = %s\n", indent, ins.Dst, regRef(ins.A))
 		case OpAdd:
 			if !isLiveDst(ins.Dst) {
 				continue
 			}
-			fmt.Fprintf(b, "%sr%d = (((%s as u64) + (%s as u64)) as i64);\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
+			fmt.Fprintf(b, "%sr%d = (((%s as u64) + (%s as u64)) as i64)\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
 		case OpSub:
 			if !isLiveDst(ins.Dst) {
 				continue
 			}
-			fmt.Fprintf(b, "%sr%d = (((%s as u64) - (%s as u64)) as i64);\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
+			fmt.Fprintf(b, "%sr%d = (((%s as u64) - (%s as u64)) as i64)\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
 		case OpMul:
 			if !isLiveDst(ins.Dst) {
 				continue
 			}
-			fmt.Fprintf(b, "%sr%d = (((%s as u64) * (%s as u64)) as i64);\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
+			fmt.Fprintf(b, "%sr%d = (((%s as u64) * (%s as u64)) as i64)\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
 		case OpDiv:
 			if !isLiveDst(ins.Dst) {
 				continue
 			}
-			fmt.Fprintf(b, "%sr%d = vm_safe_div(%s, %s);\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
+			fmt.Fprintf(b, "%sr%d = vm_safe_div(%s, %s)\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
 		case OpMod:
 			if !isLiveDst(ins.Dst) {
 				continue
 			}
-			fmt.Fprintf(b, "%sr%d = vm_safe_mod(%s, %s);\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
+			fmt.Fprintf(b, "%sr%d = vm_safe_mod(%s, %s)\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
 		case OpAnd:
 			if !isLiveDst(ins.Dst) {
 				continue
 			}
-			fmt.Fprintf(b, "%sr%d = %s & %s;\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
+			fmt.Fprintf(b, "%sr%d = %s & %s\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
 		case OpOr:
 			if !isLiveDst(ins.Dst) {
 				continue
 			}
-			fmt.Fprintf(b, "%sr%d = %s | %s;\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
+			fmt.Fprintf(b, "%sr%d = %s | %s\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
 		case OpXor:
 			if !isLiveDst(ins.Dst) {
 				continue
 			}
-			fmt.Fprintf(b, "%sr%d = %s ^ %s;\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
+			fmt.Fprintf(b, "%sr%d = %s ^ %s\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
 		case OpShl:
 			if !isLiveDst(ins.Dst) {
 				continue
 			}
-			fmt.Fprintf(b, "%sr%d = (((%s as u64) << ((%s & 63) as u64)) as i64);\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
+			fmt.Fprintf(b, "%sr%d = (((%s as u64) << ((%s & 63) as u64)) as i64)\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
 		case OpShr:
 			if !isLiveDst(ins.Dst) {
 				continue
 			}
-			fmt.Fprintf(b, "%sr%d = ((%s as u64) >> ((%s & 63) as u64)) as i64;\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
+			fmt.Fprintf(b, "%sr%d = ((%s as u64) >> ((%s & 63) as u64)) as i64\n", indent, ins.Dst, regRef(ins.A), regRef(ins.B))
 		case OpCmpEq:
 			if !isLiveDst(ins.Dst) {
 				continue
@@ -271,17 +271,18 @@ func emitBlockOps(b *strings.Builder, ops []Instr, fnMap map[string]*Func, readR
 			if !isLiveDst(ins.Dst) {
 				continue
 			}
-			fmt.Fprintf(b, "%sr%d = vm_buf_get(buf, %s);\n", indent, ins.Dst, regRef(ins.A))
+			fmt.Fprintf(b, "%sr%d = vm_buf_get(buf, %s)\n", indent, ins.Dst, regRef(ins.A))
 		case OpBufSet:
-			fmt.Fprintf(b, "%svm_buf_set(buf, %s, %s);\n", indent, regRef(ins.A), regRef(ins.B))
+			fmt.Fprintf(b, "%svm_buf_set(buf, %s, %s)\n", indent, regRef(ins.A), regRef(ins.B))
 		case OpJmp:
 			if inDispatch {
-				fmt.Fprintf(b, "%spc = %d;\n", indent, ins.Target)
+				fmt.Fprintf(b, "%spc = %d\n", indent, ins.Target)
 				return true
 			}
 		case OpBrIf:
 			if inDispatch {
-				fmt.Fprintf(b, "%sif %s != 0 { pc = %d; } else { pc = %d; }\n", indent, regRef(ins.A), ins.Target, ins.Else)
+				fmt.Fprintf(b, "%sif %s != 0 {\n%s    pc = %d\n%s} else {\n%s    pc = %d\n%s}\n",
+					indent, regRef(ins.A), indent, ins.Target, indent, indent, ins.Else, indent)
 				return true
 			}
 		case OpCall:
@@ -293,12 +294,12 @@ func emitBlockOps(b *strings.Builder, ops []Instr, fnMap map[string]*Func, readR
 				args = append(args, "buf")
 			}
 			if isLiveDst(ins.Dst) {
-				fmt.Fprintf(b, "%sr%d = %s(%s);\n", indent, ins.Dst, sanitizeIdent(ins.Callee, "fn"), strings.Join(args, ", "))
+				fmt.Fprintf(b, "%sr%d = %s(%s)\n", indent, ins.Dst, sanitizeIdent(ins.Callee, "fn"), strings.Join(args, ", "))
 			} else {
-				fmt.Fprintf(b, "%s%s(%s);\n", indent, sanitizeIdent(ins.Callee, "fn"), strings.Join(args, ", "))
+				fmt.Fprintf(b, "%s%s(%s)\n", indent, sanitizeIdent(ins.Callee, "fn"), strings.Join(args, ", "))
 			}
 		case OpRet:
-			fmt.Fprintf(b, "%sreturn %s;\n", indent, regRef(ins.A))
+			fmt.Fprintf(b, "%sreturn %s\n", indent, regRef(ins.A))
 			return true
 		}
 	}
@@ -306,7 +307,8 @@ func emitBlockOps(b *strings.Builder, ops []Instr, fnMap map[string]*Func, readR
 }
 
 func emitCmp(b *strings.Builder, indent string, ins Instr, lhs, rhs, op string) {
-	fmt.Fprintf(b, "%sif %s %s %s { r%d = 1; } else { r%d = 0; }\n", indent, lhs, op, rhs, ins.Dst, ins.Dst)
+	fmt.Fprintf(b, "%sif %s %s %s {\n%s    r%d = 1\n%s} else {\n%s    r%d = 0\n%s}\n",
+		indent, lhs, op, rhs, indent, ins.Dst, indent, indent, ins.Dst, indent)
 }
 
 func formatI64Lit(v int64) string {

@@ -14,14 +14,14 @@ func TestAudit18FrontendFixes(t *testing.T) {
 	// 1. Non-pointer *x dereference (read and write) rejected with KD2004; raw pointer named ref_* still triggers KD4301.
 	t.Run("non_pointer_deref_KD2004", func(t *testing.T) {
 		const readSrc = `pkg bad_deref_r
-pub fn f(x: i64) -> i64 { return *x; }
+pub func f(x: i64) -> i64 { return *x; }
 `
 		_, diags, err := Compile("bad_deref_r.kd", []byte(readSrc))
 		if err == nil || !hasDiagCode(diags, "KD2004") {
 			t.Fatalf("expected KD2004 on *i64 read, got err=%v diags=%+v", err, diags)
 		}
 		const writeSrc = `pkg bad_deref_w
-pub fn f(x: i64) { *x = 1i64; }
+pub func f(x: i64) { *x = 1i64; }
 `
 		_, diags, err = Compile("bad_deref_w.kd", []byte(writeSrc))
 		if err == nil || !hasDiagCode(diags, "KD2004") {
@@ -31,7 +31,7 @@ pub fn f(x: i64) { *x = 1i64; }
 
 	t.Run("raw_ptr_ref_prefix_still_KD4301", func(t *testing.T) {
 		const src = `pkg evil_ref_prefix
-pub fn f(ref_evil: *mut i64) {
+pub func f(ref_evil: *mut i64) {
     *ref_evil = 42i64;
 }
 `
@@ -47,10 +47,10 @@ pub fn f(ref_evil: *mut i64) {
 			name string
 			src  string
 		}{
-			{"direct_ref", "pkg esc1\npub fn f() -> &i64 { let x: i64 = 1i64; return &x; }\n"},
-			{"direct_mut_ref", "pkg esc2\npub fn f() -> &mut i64 { let mut x: i64 = 1i64; return &mut x; }\n"},
-			{"aliased_ref", "pkg esc3\npub fn f() -> &i64 { let x: i64 = 1i64; let r = &x; return r; }\n"},
-			{"param_slot_ref", "pkg esc4\npub fn f(x: i64) -> &i64 { return &x; }\n"},
+			{"direct_ref", "pkg esc1\npub func f() -> &i64 { let x: i64 = 1i64; return &x; }\n"},
+			{"direct_mut_ref", "pkg esc2\npub func f() -> &mut i64 { var x: i64 = 1i64; return &mut x; }\n"},
+			{"aliased_ref", "pkg esc3\npub func f() -> &i64 { let x: i64 = 1i64; let r = &x; return r; }\n"},
+			{"param_slot_ref", "pkg esc4\npub func f(x: i64) -> &i64 { return &x; }\n"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -66,8 +66,8 @@ pub fn f(ref_evil: *mut i64) {
 	t.Run("partial_move_and_loop_move", func(t *testing.T) {
 		const ifSrc = `pkg lin_branch
 linear struct Tok { id: i64 }
-fn consume(t: Tok) -> i64 { return t.id; }
-pub fn f(flag: bool) -> i64 {
+func consume(t: Tok) -> i64 { return t.id; }
+pub func f(flag: bool) -> i64 {
     let t = Tok.{ id: 1i64 };
     if flag {
         let _x = consume(t);
@@ -82,10 +82,10 @@ pub fn f(flag: bool) -> i64 {
 
 		const loopSrc = `pkg lin_loop
 linear struct Tok { id: i64 }
-fn consume(t: Tok) -> i64 { return t.id; }
-pub fn f(n: i64) -> i64 {
+func consume(t: Tok) -> i64 { return t.id; }
+pub func f(n: i64) -> i64 {
     let t = Tok.{ id: 1i64 };
-    let mut i: i64 = 0i64;
+    var i: i64 = 0i64;
     while i < n {
         let _x = consume(t);
         i = i + 1i64;
@@ -103,7 +103,7 @@ pub fn f(n: i64) -> i64 {
 	t.Run("budget_stack_alloc_steps", func(t *testing.T) {
 		const okSrc = `pkg b_ok
 @budget(arena = 64KiB, threads = 2, disk_write = 1MiB, stack = 4KiB, alloc = 0B, steps = 500)
-pub fn f(x: i64) -> i64 { return x + 1i64; }
+pub func f(x: i64) -> i64 { return x + 1i64; }
 `
 		cf, diags := Check(parseMustSucceed(t, "b_ok.kd", okSrc))
 		if len(diags) > 0 {
@@ -123,7 +123,7 @@ pub fn f(x: i64) -> i64 { return x + 1i64; }
 
 		const badKey = `pkg b_bad
 @budget(bogus = 12)
-pub fn f() {}
+pub func f() {}
 `
 		_, bdiags, berr := Compile("b_bad.kd", []byte(badKey))
 		if berr == nil || !hasDiagCode(bdiags, "KD3006") {
@@ -132,7 +132,7 @@ pub fn f() {}
 
 		const zeroSteps = `pkg b_zero
 @budget(steps = 0)
-pub fn f() {}
+pub func f() {}
 `
 		_, zdiags, zerr := Compile("b_zero.kd", []byte(zeroSteps))
 		if zerr == nil || !hasDiagCode(zdiags, "KD3006") {
@@ -149,37 +149,37 @@ pub enum Kind : u8 {
     Zero,
 }
 
-pub fn pick_if(cond: bool, a: i64, b: i64) -> i64 {
+pub func pick_if(cond: bool, a: i64, b: i64) -> i64 {
     return 10i64 + (if cond { a } else { b });
 }
 
-pub fn classify_guarded(k: Kind) -> i64 {
-    let mut out: i64 = 0i64;
+pub func classify_guarded(k: Kind) -> i64 {
+    var out: i64 = 0i64;
     match k {
-        Kind::Num(v) if v > 10i64 => { out = 100i64; },
-        Kind::Num(v) if v > 0i64 => { out = 50i64; },
-        Kind::Num(v) => { out = -1i64; },
-        Kind::Zero => { out = 0i64; },
+        Kind.Num(v) if v > 10i64 => { out = 100i64; },
+        Kind.Num(v) if v > 0i64 => { out = 50i64; },
+        Kind.Num(v) => { out = -1i64; },
+        Kind.Zero => { out = 0i64; },
     }
     return out;
 }
 
-pub fn inline_match_val(k: Kind) -> i64 {
+pub func inline_match_val(k: Kind) -> i64 {
     return 1i64 + (match k {
-        Kind::Num(v) => v,
-        Kind::Zero => 9i64,
+        Kind.Num(v) => v,
+        Kind.Zero => 9i64,
     });
 }
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let r1 = pick_if(true, 2i64, 5i64);
     let r2 = pick_if(false, 2i64, 5i64);
-    let g1 = classify_guarded(Kind::Num(20i64));
-    let g2 = classify_guarded(Kind::Num(5i64));
-    let g3 = classify_guarded(Kind::Num(-3i64));
-    let g4 = classify_guarded(Kind::Zero);
-    let m1 = inline_match_val(Kind::Num(6i64));
-    let m2 = inline_match_val(Kind::Zero);
+    let g1 = classify_guarded(Kind.Num(20i64));
+    let g2 = classify_guarded(Kind.Num(5i64));
+    let g3 = classify_guarded(Kind.Num(-3i64));
+    let g4 = classify_guarded(Kind.Zero);
+    let m1 = inline_match_val(Kind.Num(6i64));
+    let m2 = inline_match_val(Kind.Zero);
     if r1 == 12 && r2 == 15 && g1 == 100 && g2 == 50 && g3 == -1 && g4 == 0 && m1 == 7 && m2 == 10 {
         println("AUDIT18_OK");
         return 0;

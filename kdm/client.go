@@ -87,7 +87,7 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 	islandID := strings.ToLower(isl.Name)
 	patchPath := selectDOMPatchPath(isl.Uses, islandID)
 
-	mod := ir.NewModule(pkg + "::" + islandID)
+	mod := ir.NewModule(pkg + "." + islandID)
 	mod.MemoryPages = 2
 
 	// Map component params -> default initial values if constant.
@@ -485,7 +485,7 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 		exports = append(exports, "init")
 	}
 
-	// Lower each inline Kuda fn handler into an exported WASM32 function.
+	// Lower each inline Kuda func handler into an exported WASM32 function.
 	for _, fn := range isl.Fns {
 		fctx := &mirLowerCtx{
 			sigGlobals: sigGlobals,
@@ -612,6 +612,11 @@ func (c *mirLowerCtx) lowerStmts(stmts []Stmt, emitPatchOnReturn bool) []ir.Stmt
 				}
 				out = append(out, &ir.LocalSet{LocalID: li.id, Val: val})
 			}
+		case *GuardStmt:
+			out = append(out, &ir.If{
+				Cond: &ir.Unary{Op: "!", Operand: c.lowerExpr(x.Cond, 0), Ty: ir.TyBool},
+				Then: c.lowerStmts(x.Else, emitPatchOnReturn),
+			})
 		case *IfStmt:
 			out = append(out, &ir.If{
 				Cond: c.lowerExpr(x.Cond, 0),

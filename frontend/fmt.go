@@ -125,9 +125,9 @@ func (f *formatter) formatDecl(d Decl) {
 		if x.IsStr {
 			fmt.Fprintf(&f.b, "import %q", x.Path)
 		} else if len(x.Items) > 0 {
-			fmt.Fprintf(&f.b, "import %s::{%s}", x.Path, strings.Join(x.Items, ", "))
+			fmt.Fprintf(&f.b, "import %s.{%s}", strings.ReplaceAll(x.Path, "::", "."), strings.Join(x.Items, ", "))
 		} else {
-			fmt.Fprintf(&f.b, "import %s", x.Path)
+			fmt.Fprintf(&f.b, "import %s", strings.ReplaceAll(x.Path, "::", "."))
 		}
 		if x.Alias != "" {
 			fmt.Fprintf(&f.b, " as %s", x.Alias)
@@ -139,7 +139,7 @@ func (f *formatter) formatDecl(d Decl) {
 		if x.Pub {
 			f.b.WriteString("pub ")
 		}
-		fmt.Fprintf(&f.b, "const %s: %s = %s;\n", x.Name, x.TypeRef.String(), formatExpr(x.Value))
+		fmt.Fprintf(&f.b, "const %s: %s = %s\n", x.Name, x.TypeRef.String(), formatExpr(x.Value))
 
 	case *GlobalDecl:
 		f.formatAttrs(x.Attrs)
@@ -147,9 +147,9 @@ func (f *formatter) formatDecl(d Decl) {
 			f.b.WriteString("pub ")
 		}
 		if x.Value != nil {
-			fmt.Fprintf(&f.b, "var %s: %s = %s;\n", x.Name, x.TypeRef.String(), formatExpr(x.Value))
+			fmt.Fprintf(&f.b, "var %s: %s = %s\n", x.Name, x.TypeRef.String(), formatExpr(x.Value))
 		} else {
-			fmt.Fprintf(&f.b, "var %s: %s;\n", x.Name, x.TypeRef.String())
+			fmt.Fprintf(&f.b, "var %s: %s\n", x.Name, x.TypeRef.String())
 		}
 
 	case *TypeAliasDecl:
@@ -158,7 +158,7 @@ func (f *formatter) formatDecl(d Decl) {
 			f.b.WriteString("pub ")
 		}
 		tp := formatTypeParams(x.TypeParams, x.TypeParamSpecs)
-		fmt.Fprintf(&f.b, "type %s%s = %s;\n", x.Name, tp, x.TypeRef.String())
+		fmt.Fprintf(&f.b, "type %s%s = %s\n", x.Name, tp, x.TypeRef.String())
 
 	case *CapDecl:
 		f.formatAttrs(x.Attrs)
@@ -287,14 +287,14 @@ func (f *formatter) formatDecl(d Decl) {
 		if x.Pub {
 			f.b.WriteString("pub ")
 		}
-		fmt.Fprintf(&f.b, "extern %q fn %s(%s)", x.ABI, x.Name, formatParams(x.Params))
+		fmt.Fprintf(&f.b, "extern %q func %s(%s)", x.ABI, x.Name, formatParams(x.Params))
 		if x.RetType != nil {
 			fmt.Fprintf(&f.b, " -> %s", x.RetType.String())
 		}
 		if len(x.Uses) > 0 {
 			fmt.Fprintf(&f.b, " uses %s", formatUses(x.Uses))
 		}
-		f.b.WriteString(";\n")
+		f.b.WriteByte('\n')
 
 	case *FnDecl:
 		f.formatFnDecl(x)
@@ -326,18 +326,20 @@ func (f *formatter) formatFnDecl(x *FnDecl) {
 	}
 	tp := formatTypeParams(x.TypeParams, x.TypeParamSpecs)
 	if x.Receiver != nil {
-		fmt.Fprintf(&f.b, "fn (%s) %s%s(%s)", formatParams([]ParamDecl{*x.Receiver}), x.Name, tp, formatParams(x.Params))
+		fmt.Fprintf(&f.b, "func (%s) %s%s(%s)", formatParams([]ParamDecl{*x.Receiver}), x.Name, tp, formatParams(x.Params))
 	} else {
-		fmt.Fprintf(&f.b, "fn %s%s(%s)", x.Name, tp, formatParams(x.Params))
+		fmt.Fprintf(&f.b, "func %s%s(%s)", x.Name, tp, formatParams(x.Params))
 	}
-	if x.RetType != nil {
+	if x.Fallible {
+		f.b.WriteString(" !")
+	} else if x.RetType != nil {
 		fmt.Fprintf(&f.b, " -> %s", x.RetType.String())
 	}
 	if len(x.Uses) > 0 {
 		fmt.Fprintf(&f.b, " uses %s", formatUses(x.Uses))
 	}
 	if x.Body == nil {
-		f.b.WriteString(";\n")
+		f.b.WriteByte('\n')
 	} else {
 		f.b.WriteByte(' ')
 		f.formatBlock(x.Body)
@@ -393,10 +395,8 @@ func (f *formatter) formatStmt(st Stmt) {
 	f.writeIndent()
 	switch s := st.(type) {
 	case *LetStmt:
-		if s.IsVar {
+		if s.IsVar || s.Mutable {
 			f.b.WriteString("var ")
-		} else if s.Mutable {
-			f.b.WriteString("let mut ")
 		} else {
 			f.b.WriteString("let ")
 		}
@@ -405,27 +405,27 @@ func (f *formatter) formatStmt(st Stmt) {
 			fmt.Fprintf(&f.b, ": %s", s.TypeRef.String())
 		}
 		if s.Value != nil {
-			fmt.Fprintf(&f.b, " = %s;\n", formatExpr(s.Value))
+			fmt.Fprintf(&f.b, " = %s\n", formatExpr(s.Value))
 		} else {
-			f.b.WriteString(";\n")
+			f.b.WriteByte('\n')
 		}
 	case *AssignStmt:
-		fmt.Fprintf(&f.b, "%s %s %s;\n", formatExpr(s.Target), s.Op, formatExpr(s.Value))
+		fmt.Fprintf(&f.b, "%s %s %s\n", formatExpr(s.Target), s.Op, formatExpr(s.Value))
 	case *ReturnStmt:
 		if s.Value != nil {
-			fmt.Fprintf(&f.b, "return %s;\n", formatExpr(s.Value))
+			fmt.Fprintf(&f.b, "return %s\n", formatExpr(s.Value))
 		} else {
-			f.b.WriteString("return;\n")
+			f.b.WriteString("return\n")
 		}
 	case *FailStmt:
-		fmt.Fprintf(&f.b, "fail %s;\n", formatExpr(s.Value))
+		fmt.Fprintf(&f.b, "fail %s\n", formatExpr(s.Value))
 	case *DeferStmt:
 		if s.Body != nil {
 			f.b.WriteString("defer ")
 			f.formatBlock(s.Body)
 			f.b.WriteByte('\n')
 		} else {
-			fmt.Fprintf(&f.b, "defer %s;\n", formatExpr(s.Expr))
+			fmt.Fprintf(&f.b, "defer %s\n", formatExpr(s.Expr))
 		}
 	case *ArenaStmt:
 		fmt.Fprintf(&f.b, "arena %s(%s) ", s.Name, formatExpr(s.Capacity))
@@ -441,9 +441,9 @@ func (f *formatter) formatStmt(st Stmt) {
 			kw = "bind"
 		}
 		if s.Flags != nil {
-			fmt.Fprintf(&f.b, "%s(%s, %s, %s);\n", kw, formatExpr(s.Source), formatExpr(s.Target), formatExpr(s.Flags))
+			fmt.Fprintf(&f.b, "%s(%s, %s, %s)\n", kw, formatExpr(s.Source), formatExpr(s.Target), formatExpr(s.Flags))
 		} else {
-			fmt.Fprintf(&f.b, "%s(%s, %s);\n", kw, formatExpr(s.Source), formatExpr(s.Target))
+			fmt.Fprintf(&f.b, "%s(%s, %s)\n", kw, formatExpr(s.Source), formatExpr(s.Target))
 		}
 	case *WhileStmt:
 		fmt.Fprintf(&f.b, "while %s ", formatExpr(s.Cond))
@@ -471,11 +471,11 @@ func (f *formatter) formatStmt(st Stmt) {
 		f.formatBlock(s.Else)
 		f.b.WriteByte('\n')
 	case *BreakStmt:
-		f.b.WriteString("break;\n")
+		f.b.WriteString("break\n")
 	case *ContinueStmt:
-		f.b.WriteString("continue;\n")
+		f.b.WriteString("continue\n")
 	case *SendStmt:
-		fmt.Fprintf(&f.b, "%s <- %s;\n", formatExpr(s.Channel), formatExpr(s.Value))
+		fmt.Fprintf(&f.b, "%s <- %s\n", formatExpr(s.Channel), formatExpr(s.Value))
 	case *AltStmt:
 		f.b.WriteString("alt {\n")
 		f.indent++
@@ -510,7 +510,7 @@ func (f *formatter) formatStmt(st Stmt) {
 		f.formatBlock(s)
 		f.b.WriteByte('\n')
 	case *ExprStmt:
-		fmt.Fprintf(&f.b, "%s;\n", formatExpr(s.Expr))
+		fmt.Fprintf(&f.b, "%s\n", formatExpr(s.Expr))
 	}
 }
 
@@ -565,7 +565,12 @@ func formatPattern(p MatchPattern) string {
 		}
 		return strings.Join(parts, " | ")
 	case "variant":
-		s := p.EnumName + "::" + p.Variant
+		var s string
+		if p.EnumName != "" {
+			s = strings.ReplaceAll(p.EnumName, "::", ".") + "." + p.Variant
+		} else {
+			s = "." + p.Variant
+		}
 		if len(p.Bindings) > 0 {
 			s += "(" + strings.Join(p.Bindings, ", ") + ")"
 		}
@@ -583,7 +588,7 @@ func formatExpr(e Expr) string {
 	case *IdentExpr:
 		return x.Name
 	case *ScopedIdentExpr:
-		return x.Scope + "::" + x.Name
+		return strings.ReplaceAll(x.Scope, "::", ".") + "." + x.Name
 	case *DotEnumExpr:
 		return "." + x.Variant
 	case *IntLitExpr:

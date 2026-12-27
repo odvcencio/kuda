@@ -40,6 +40,7 @@ func CheckUnsafeLattice(file *File) []diag.Diagnostic {
 	if file == nil {
 		return nil
 	}
+	file = desugarDotScopes(file)
 	externC := make(map[string]bool)
 	for _, ex := range file.Externs {
 		if strings.EqualFold(ex.ABI, "c") || ex.ABI == "" {

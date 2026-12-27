@@ -319,9 +319,9 @@ func validUsesRow(u string) bool {
 
 func isReservedIdent(s string) bool {
 	switch s {
-	case "fn", "let", "mut", "pub", "if", "else", "while", "for", "in",
+	case "func", "fn", "let", "var", "mut", "pub", "if", "else", "guard", "while", "for", "in",
 		"return", "break", "continue", "match", "struct", "enum", "type",
-		"const", "pkg", "use", "uses", "as", "true", "false", "self", "mod",
+		"const", "pkg", "import", "use", "uses", "as", "true", "false", "self", "mod",
 		"extern", "impl", "trait", "unsafe", "async", "await", "loop",
 		"buf", "pc", "fuel", "main",
 		"vm_safe_div", "vm_safe_mod", "vm_buf_get", "vm_buf_set":

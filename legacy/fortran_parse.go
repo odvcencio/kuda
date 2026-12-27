@@ -268,7 +268,7 @@ func ParseFortran(filename string, src []byte) (*FortranUnit, error) {
 					Symbol:         modName,
 					Construct:      fmt.Sprintf("MODULE %s", modName),
 					Description:    fmt.Sprintf("Fortran 90/95 MODULE %s encapsulates %d procedure(s)", modName, len(procNodes)),
-					Mitigation:     "Map MODULE namespace directly to Kuda `pkg` with explicit exported `pub fn` items",
+					Mitigation:     "Map MODULE namespace directly to Kuda `pkg` with explicit exported `pub func` items",
 					AutoVerifiable: true,
 				}}, pu.Hazards...)
 			}
@@ -619,7 +619,7 @@ func parseFortranVarDecl(unit *FortranUnit, decl *gts.Node, src []byte, lang *gt
 				addHazard("SHAPE", "assumed_shape_array", RiskMedium, line, endLine, vName,
 					"DIMENSION(:)",
 					fmt.Sprintf("Array %s uses assumed-shape `:` dummy descriptor (runtime length carried in slice header)", vName),
-					"Lower to Kuda std::sci ViewND 1-based column-major view with explicit length parameter", true)
+					"Lower to Kuda std.sci ViewND 1-based column-major view with explicit length parameter", true)
 			} else if customBase {
 				addHazard("BASE", "custom_array_base", RiskHigh, line, endLine, vName,
 					formatDims(dims),
@@ -1059,7 +1059,7 @@ func detectFortranLoopHazards(unit *FortranUnit, stmts []FortranStmt, addHazard 
 				addHazard("SLICE", "array_slice_1based", RiskMedium, s.Line, s.Line, s.TargetName,
 					fmt.Sprintf("%s(lo:hi)", s.TargetName),
 					fmt.Sprintf("1-based Fortran array slice assignment into %s requires exact offset/length matching", s.TargetName),
-					"Lower to Kuda std::sci ViewND 1-based column-major slice with explicit length bounds", true)
+					"Lower to Kuda std.sci ViewND 1-based column-major slice with explicit length bounds", true)
 			}
 		case *FtnWhere:
 			addHazard("WHERE", "where_masked", RiskLow, s.Line, s.EndLine, "WHERE",

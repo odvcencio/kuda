@@ -18,55 +18,55 @@ func TestPhase7BPrimitivesGoPkgEndToEnd(t *testing.T) {
 pkg prim_gopkg
 
 @grad
-pub fn quad_loss(x: f64) -> f64 {
+pub func quad_loss(x: f64) -> f64 {
     return x * x + 3.0 * x + 1.0;
 }
 
 @requires(n > 0)
 @ensures(result > 0)
-pub fn positive_scale(n: i64) -> i64 {
+pub func positive_scale(n: i64) -> i64 {
     return n * 2;
 }
 
-pub fn vec4_math(a: f32, b: f32) -> f32 {
+pub func vec4_math(a: f32, b: f32) -> f32 {
     let v1: vec4f = vec4f(a, b, 1.0f32, 2.0f32);
     let v2: vec4f = vec4f(2.0f32, 3.0f32, 4.0f32, 5.0f32);
     let vsum: vec4f = v1 + v2;
     return vsum.x + vsum.y + vsum.z + vsum.w;
 }
 
-pub fn vec4i_sum(x: i32) -> i32 {
+pub func vec4i_sum(x: i32) -> i32 {
     let v: vec4i = vec4i(x, x + 1, x + 2, x + 3);
     let d: vec4i = v + vec4i(1, 1, 1, 1);
     return d.x + d.y + d.z + d.w;
 }
 
-pub fn str_ops(s: str) -> i64 {
-    let ok: bool = str::eq(s, "kuda-42") && str::starts_with(s, "kuda") && str::contains(s, "42");
+pub func str_ops(s: str) -> i64 {
+    let ok: bool = str.eq(s, "kuda-42") && str.starts_with(s, "kuda") && str.contains(s, "42");
     if !ok {
         return -1;
     }
-    return str::index_of(s, "42");
+    return str.index_of(s, "42");
 }
 
-pub fn parse_or_fallback(s: str, fb: i64) -> i64 {
-    let parsed: ?i64 = str::parse_i64(s);
+pub func parse_or_fallback(s: str, fb: i64) -> i64 {
+    let parsed: ?i64 = str.parse_i64(s);
     if parsed.is_some() {
         return parsed.unwrap_or(fb);
     }
     return fb;
 }
 
-pub fn fee_bps(amount: Money, bps: i64) -> i64 {
+pub func fee_bps(amount: Money, bps: i64) -> i64 {
     return money_mul_bps(amount, bps).as_i64();
 }
 
-pub fn arena_bytes_check() -> usize {
-    let mut rem: usize = 0;
+pub func arena_bytes_check() -> usize {
+    var rem: usize = 0;
     arena scratch(128B) {
-        let buf: []mut u8 = arena::alloc_bytes(scratch, 24);
+        let buf: []mut u8 = arena.alloc_bytes(scratch, 24);
         buf[0] = 0x5a;
-        rem = arena::remaining(scratch);
+        rem = arena.remaining(scratch);
     }
     return rem;
 }

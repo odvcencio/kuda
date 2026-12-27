@@ -21,15 +21,15 @@ import (
 const sampleProgram = `
 pkg portable_demo
 
-pub fn add_scaled(a: i64, b: i64) -> i64 {
+pub func add_scaled(a: i64, b: i64) -> i64 {
     return a * 3 + b;
 }
 
-pub fn main() -> i32 uses /env:ro {
-    let argc: usize = os::argc();
-    let mut greeting: str = "kuda-portable";
+pub func main() -> i32 uses /env:ro {
+    let argc: usize = os.argc();
+    var greeting: str = "kuda-portable";
     if argc > 1 {
-        greeting = os::argv(1);
+        greeting = os.argv(1);
     }
     let ch: chan<i64> = chan<i64>(2);
     par {
@@ -39,7 +39,7 @@ pub fn main() -> i32 uses /env:ro {
     let r1: i64 = <-ch;
     let r2: i64 = <-ch;
     let total: i64 = r1 + r2;
-    let matched: bool = str::contains(greeting, "port");
+    let matched: bool = str.contains(greeting, "port");
     println("greeting={} total={} matched={} argc={}", greeting, total, matched, argc);
     return 0;
 }
@@ -61,64 +61,64 @@ pub enum Mode : u8 {
     Active = 1,
 }
 
-fn sum_slice(xs: []i64) -> i64 {
-    let mut acc: i64 = 0;
+func sum_slice(xs: []i64) -> i64 {
+    var acc: i64 = 0;
     for i in 0..xs.len {
         acc = acc + xs[i];
     }
     return acc;
 }
 
-pub fn check_all(path: str) -> !i32 uses /fs:rw, /clock:ro, /rand:ro, /env:ro {
+pub func check_all(path: str) -> !i32 uses /fs:rw, /clock:ro, /rand:ro, /env:ro {
     let hdr: FrameHdr = FrameHdr.{ magic: 0x4b554441, version: 1, flags: 3, length: 42 };
-    let mode: Mode = Mode::Active;
+    let mode: Mode = Mode.Active;
     let arr: [4]i64 = [2, 4, 6, 8];
     let s1: i64 = sum_slice(arr);
     let s2: i64 = sum_slice(arr[1..3]);
     let s3: i64 = sum_slice(arr[2..99]);
     let fee: Money = money_mul_bps($1.00, 250);
-    let parsed: ?i64 = str::parse_i64("77");
+    let parsed: ?i64 = str.parse_i64("77");
     let pv: i64 = parsed.unwrap_or(0);
-    let missing: ?str = os::env("KUDA_PORTABLE_MISSING_VAR");
+    let missing: ?str = os.env("KUDA_PORTABLE_MISSING_VAR");
     let mv: str = missing.unwrap_or("fallback");
-    let t0: Duration = clock::mono_ns();
-    let wall: i64 = clock::wall_ns();
-    let r: u64 = rand::u64();
-    let mut written: usize = 0;
+    let t0: Duration = clock.mono_ns();
+    let wall: i64 = clock.wall_ns();
+    let r: u64 = rand.u64();
+    var written: usize = 0;
     arena scratch(4KiB) {
         let zbuf: []mut u8 = scratch.alloc_zeroed(16);
-        let rem: usize = arena::remaining(scratch);
+        let rem: usize = arena.remaining(scratch);
         let payload: str = "first\r\nsecond\n";
-        let nw: usize = fs::write_file(path, str::as_bytes(payload))?;
+        let nw: usize = fs.write_file(path, str.as_bytes(payload))?;
         written = nw;
-        let raw: []u8 = fs::read_file(scratch, path)?;
-        let txt: str = str::from_bytes(raw);
-        let line0: str = str::split_line(txt, 0);
-        let sub: str = str::slice(line0, 1, 4);
-        let ok: bool = fs::exists(path) && str::starts_with(line0, "fir") && str::eq(sub, "irs");
+        let raw: []u8 = fs.read_file(scratch, path)?;
+        let txt: str = str.from_bytes(raw);
+        let line0: str = str.split_line(txt, 0);
+        let sub: str = str.slice(line0, 1, 4);
+        let ok: bool = fs.exists(path) && str.starts_with(line0, "fir") && str.eq(sub, "irs");
         println("hdr={} mode={} sum={}/{}/{} fee={} pv={} mv={} nw={} rem={} zlen={} line0={} ok={} t={} w={} r={}",
             hdr.length, mode, s1, s2, s3, fee, pv, mv, written, rem, zbuf.len, line0, ok, t0.as_i64() >= 0, wall > 0, r != 0 || r == 0);
     }
     mount("memfs:/v1", "/virtual", 0);
-    let f1: Fid = p9::open("/virtual/note", 2);
-    let _w1: i64 = p9::write(f1, "outer");
-    p9::clunk(f1);
+    let f1: Fid = p9.open("/virtual/note", 2);
+    let _w1: i64 = p9.write(f1, "outer");
+    p9.clunk(f1);
     rfork(1) {
         mount("memfs:/v2", "/virtual", 0);
-        let f2: Fid = p9::open("/virtual/note", 2);
-        let _w2: i64 = p9::write(f2, "inner");
-        p9::clunk(f2);
+        let f2: Fid = p9.open("/virtual/note", 2);
+        let _w2: i64 = p9.write(f2, "inner");
+        p9.clunk(f2);
     }
-    let f3: Fid = p9::open("/virtual/note", 0);
-    let mut rbuf: [5]u8 = [0, 0, 0, 0, 0];
-    let nread: i64 = p9::read(f3, rbuf);
-    p9::clunk(f3);
-    println("p9={} n={}", str::from_bytes(rbuf), nread);
+    let f3: Fid = p9.open("/virtual/note", 0);
+    var rbuf: [5]u8 = [0, 0, 0, 0, 0];
+    let nread: i64 = p9.read(f3, rbuf);
+    p9.clunk(f3);
+    println("p9={} n={}", str.from_bytes(rbuf), nread);
     return 0;
 }
 
-pub fn main() -> i32 uses /fs:rw, /clock:ro, /rand:ro, /env:ro {
-    let target: str = os::argv(1);
+pub func main() -> i32 uses /fs:rw, /clock:ro, /rand:ro, /env:ro {
+    let target: str = os.argv(1);
     let res: !i32 = check_all(target);
     if res.err != 0 {
         eprintln("err={}", res.err);
@@ -448,57 +448,57 @@ const phase11Program = `
 pkg portable_p11
 
 @budget(arena = 16KiB, threads = 4, disk_write = 16)
-fn try_capped_write(path: str) -> !usize uses /fs:wo {
-    return fs::write_file(path, str::as_bytes("0123456789abcdef0123"));
+func try_capped_write(path: str) -> !usize uses /fs:wo {
+    return fs.write_file(path, str.as_bytes("0123456789abcdef0123"));
 }
 
-pub fn main() -> i32 uses /fs:rw, /clock:ro, /env:ro {
-    let mut counter: i64 = 0;
-    let tok: u64 = cancel::token();
+pub func main() -> i32 uses /fs:rw, /clock:ro, /env:ro {
+    var counter: i64 = 0;
+    let tok: u64 = cancel.token();
     par {
         {
             for _i in 0..1000 {
-                let _old: i64 = atomic::add_i64(&mut counter, 1);
+                let _old: i64 = atomic.add_i64(&mut counter, 1);
             }
         }
         {
             for _j in 0..1000 {
-                let _old: i64 = atomic::add_i64(&mut counter, 1);
+                let _old: i64 = atomic.add_i64(&mut counter, 1);
             }
         }
         {
-            cancel::trigger(tok);
+            cancel.trigger(tok);
         }
     }
-    atomic::fence();
-    let final_cnt: i64 = atomic::load_i64(&counter);
-    let _swapped: bool = atomic::cas_i64(&mut counter, 2000, 2001);
-    let after_cas: i64 = atomic::load_i64(&counter);
-    let cancelled: bool = cancel::is_cancelled(tok);
+    atomic.fence();
+    let final_cnt: i64 = atomic.load_i64(&counter);
+    let _swapped: bool = atomic.cas_i64(&mut counter, 2000, 2001);
+    let after_cas: i64 = atomic.load_i64(&counter);
+    let cancelled: bool = cancel.is_cancelled(tok);
 
     let ch: chan<i64> = chan<i64>(1);
-    let t0: Duration = clock::mono_ns();
-    let mut timed_out: bool = false;
+    let t0: Duration = clock.mono_ns();
+    var timed_out: bool = false;
     alt {
         _v := <-ch => { timed_out = false; },
         _t := <-timeout(15ms) => { timed_out = true; },
     }
-    let elapsed_ns: i64 = clock::mono_ns().as_i64() - t0.as_i64();
+    let elapsed_ns: i64 = clock.mono_ns().as_i64() - t0.as_i64();
 
-    let cpus: usize = os::cpu_count();
-    let rss: Bytes = mem::rss_bytes();
+    let cpus: usize = os.cpu_count();
+    let rss: Bytes = mem.rss_bytes();
 
-    let out_path: str = os::argv(1);
+    let out_path: str = os.argv(1);
     let capped_res: !usize = try_capped_write(out_path);
-    disk::set_write_budget(32B);
-    let w1: !usize = fs::write_file(out_path, str::as_bytes("01234567890123456789"));
-    let written1: Bytes = disk::bytes_written();
-    let w2: !usize = fs::write_file(out_path, str::as_bytes("01234567890123456789"));
-    let view_res: ![]u8 = fs::mmap_ro(out_path);
-    let mut view_len: usize = 0;
+    disk.set_write_budget(32B);
+    let w1: !usize = fs.write_file(out_path, str.as_bytes("01234567890123456789"));
+    let written1: Bytes = disk.bytes_written();
+    let w2: !usize = fs.write_file(out_path, str.as_bytes("01234567890123456789"));
+    let view_res: ![]u8 = fs.mmap_ro(out_path);
+    var view_len: usize = 0;
     if view_res.err == 0 {
         view_len = view_res.val.len;
-        fs::munmap(view_res.val);
+        fs.munmap(view_res.val);
     }
 
     println("cnt={} cas={} cancel={} timeout={} elapsed_ok={} cpus_ok={} rss_ok={} capped_err={} w1={} written={} w2_err={} view_len={}",

@@ -13,14 +13,14 @@ import (
 	"github.com/odvcencio/kuda/kdm"
 )
 
-const verifiedCheckoutKDM = `package shop;
+const verifiedCheckoutKDM = `package shop
 
 @island pub component Checkout() uses /dom/checkout:rw {
-  signal step: i64 = 0;
-  signal items: i64 = 1;
-  signal locked: bool = false;
-  derived total_cents: i64 = items * 1500;
-  derived can_submit: bool = step == 0 && items > 0 && !locked;
+  signal step: i64 = 0
+  signal items: i64 = 1
+  signal locked: bool = false
+  derived total_cents: i64 = items * 1500
+  derived can_submit: bool = step == 0 && items > 0 && !locked
 
   @invariant(step >= 0 && step <= 3)
   @invariant(items >= 0 && items <= 5)
@@ -32,49 +32,49 @@ const verifiedCheckoutKDM = `package shop;
 
   @requires(step == 0 && items < 5)
   @ensures(items == old(items) + 1)
-  fn add_item() {
-    items = items + 1;
+  func add_item() {
+    items = items + 1
   }
 
   @requires(step == 0 && items > 0)
   @ensures(items == old(items) - 1)
-  fn remove_item() {
-    items = items - 1;
+  func remove_item() {
+    items = items - 1
   }
 
-  fn submit() {
+  func submit() {
     if (!locked && step == 0 && items > 0) {
-      locked = true;
-      step = 1;
+      locked = true
+      step = 1
     }
   }
 
-  fn on_ok() {
+  func on_ok() {
     if (step == 1) {
-      locked = false;
-      step = 2;
+      locked = false
+      step = 2
     }
   }
 
-  fn on_err() {
+  func on_err() {
     if (step == 1) {
-      locked = false;
-      step = 3;
+      locked = false
+      step = 3
     }
   }
 
-  fn retry() {
+  func retry() {
     if (step == 3) {
-      locked = false;
-      step = 0;
+      locked = false
+      step = 0
     }
   }
 
-  fn reset() {
+  func reset() {
     if (step == 2) {
-      locked = false;
-      items = 1;
-      step = 0;
+      locked = false
+      items = 1
+      step = 0
     }
   }
 
@@ -299,26 +299,26 @@ func TestVerifyCatchesEmptyCartCheckoutSafetyBug(t *testing.T) {
 
 func TestVerifyCatchesStuckSpinnerLivenessBug(t *testing.T) {
 	// Remove on_ok and on_err exits out of Paying(1) -> stuck spinner violates @eventually!
-	src := `package shop;
+	src := `package shop
 @island pub component StuckSpinner() uses /dom/spinner:rw {
-  signal step: i64 = 0;
-  signal tick: i64 = 0;
-  signal locked: bool = false;
+  signal step: i64 = 0
+  signal tick: i64 = 0
+  signal locked: bool = false
 
   @invariant(step >= 0 && step <= 1)
   @invariant(tick >= 0 && tick <= 1)
   @eventually(step == 0)
 
-  fn submit() {
+  func submit() {
     if (step == 0) {
-      locked = true;
-      step = 1;
+      locked = true
+      step = 1
     }
   }
 
-  fn poll() {
+  func poll() {
     if (step == 1) {
-      tick = 1 - tick;
+      tick = 1 - tick
     }
   }
 
@@ -349,14 +349,14 @@ func TestVerifyCatchesStuckSpinnerLivenessBug(t *testing.T) {
 
 func TestVerifyCatchesDeadEndStuckSpinner(t *testing.T) {
 	// Zero exiting edges out of Paying(1) (deadlock/stutter stuck spinner).
-	src := `package shop;
+	src := `package shop
 @island pub component DeadEndSpinner() uses /dom/spinner:rw {
-  signal step: i64 = 0;
+  signal step: i64 = 0
   @invariant(step >= 0 && step <= 1)
   @eventually(step == 0)
-  fn submit() {
+  func submit() {
     if (step == 0) {
-      step = 1;
+      step = 1
     }
   }
   <output>{step}</output>
@@ -378,11 +378,11 @@ func TestVerifyCatchesDeadEndStuckSpinner(t *testing.T) {
 }
 
 func TestVerifyCatchesCyclicDerivedDAG_KD6007(t *testing.T) {
-	src := `package cyc;
+	src := `package cyc
 @island component Cyclic() uses /dom/cyc:rw {
-  signal x: i64 = 0;
-  derived a: i64 = b + 1;
-  derived b: i64 = a + 1;
+  signal x: i64 = 0
+  derived a: i64 = b + 1
+  derived b: i64 = a + 1
   <output>{a}</output>
 }
 `
@@ -392,6 +392,9 @@ func TestVerifyCatchesCyclicDerivedDAG_KD6007(t *testing.T) {
 	}
 	if !hasDiagCode(diags, "KD6007") {
 		t.Fatalf("expected KD6007, got:\n%s", kdm.RenderDiagnostics(diags))
+	}
+	if hasDiagCode(diags, "KD6000") {
+		t.Fatalf("unexpected parse error KD6000 alongside KD6007:\n%s", kdm.RenderDiagnostics(diags))
 	}
 	// Also verify direct VerifyFile reports KD6007.
 	file, _ := kdm.Parse("cyclic.kdm", []byte(src))
@@ -403,14 +406,14 @@ func TestVerifyCatchesCyclicDerivedDAG_KD6007(t *testing.T) {
 }
 
 func TestVerifyCatchesEnsuresOldPostconditionBug(t *testing.T) {
-	src := `package post;
+	src := `package post
 @island component BadInc() uses /dom/badinc:rw {
-  signal count: i64 = 0;
+  signal count: i64 = 0
   @invariant(count >= 0 && count <= 10)
   @requires(count < 8)
   @ensures(count == old(count) + 1)
-  fn inc() {
-    count = count + 2;
+  func inc() {
+    count = count + 2
   }
   <output>{count}</output>
 }
@@ -431,6 +434,72 @@ func TestVerifyCatchesEnsuresOldPostconditionBug(t *testing.T) {
 		t.Fatalf("expected KD6008, got %+v", cp.Diagnostics)
 	}
 	t.Logf("Caught @ensures violation: steps=%v msg=%s", cp.Counterexamples[0].Steps, cp.Counterexamples[0].Message)
+}
+
+func TestWave21GuardVarFallibleAndNoSemicolons(t *testing.T) {
+	src := `package app.ui
+
+pub @action func save(name: str) ! uses /fs/notes:rw {
+  guard name != "" else {
+    return
+  }
+  fs.write_file("/fs/notes/latest", name)
+}
+
+@island pub component Guarded() uses /dom/guarded:rw {
+  signal step: i64 = 0
+  @invariant(step >= 0 && step <= 1)
+
+  func advance() {
+    var next: i64
+    let delta: i64 = 1
+    guard step == 0 else {
+      return
+    }
+    next = step + delta
+    step = next
+  }
+
+  <output>{step}</output>
+}
+`
+	prog, diags, err := kdm.Compile("wave21.kdm", []byte(src))
+	if err != nil || kdm.HasErrors(diags) {
+		t.Fatalf("Compile wave21 failed: %v\n%s", err, kdm.RenderDiagnostics(diags))
+	}
+	if _, err := kdm.CompileBundle(prog); err != nil {
+		t.Fatalf("CompileBundle wave21 failed: %v", err)
+	}
+	rep := kdm.VerifyProgram(prog, []byte(src))
+	if !rep.Verified {
+		t.Fatalf("VerifyProgram wave21 failed:\n%s", kdm.RenderDiagnostics(rep.Diagnostics))
+	}
+	f1, err := kdm.FormatKDM([]byte(src))
+	if err != nil {
+		t.Fatalf("FormatKDM pass 1: %v", err)
+	}
+	f2, err := kdm.FormatKDM(f1)
+	if err != nil {
+		t.Fatalf("FormatKDM pass 2: %v", err)
+	}
+	if !bytes.Equal(f1, f2) {
+		t.Fatalf("FormatKDM not idempotent:\n%s\n---\n%s", f1, f2)
+	}
+	out := string(f1)
+	for _, want := range []string{
+		"package app.ui",
+		"pub @action func save(name: str) ! uses /fs/notes:rw {",
+		"var next: i64\n",
+		"let delta: i64 = 1\n",
+		"guard step == 0 else {",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("FormatKDM missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, ";") || strings.Contains(out, "let mut") || strings.Contains(out, "::") {
+		t.Fatalf("FormatKDM emitted legacy syntax or semicolon:\n%s", out)
+	}
 }
 
 func TestKdmDoesNotImportGrammarCatalog(t *testing.T) {

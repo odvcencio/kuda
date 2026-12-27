@@ -191,7 +191,7 @@ func NewArena() *SceneArena {
 // attaching `@assert_fact(allocates == none)` and `@assert_fact(vectorized == true)`
 // constraints verified against `ftlc --facts`.
 func BuildIRModule() (*ir.Module, error) {
-	mod := ir.NewModule("gosx::scene3d")
+	mod := ir.NewModule("gosx.scene3d")
 	mod.SourceFile = "bench/scene3d/scene3d.kd"
 	mod.MemoryPages = 192 // 12 MiB linear-memory frame arena
 

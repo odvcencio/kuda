@@ -30,9 +30,9 @@ struct BigBuf {
     items: [M]i64,
 }
 
-fn (self: &Buf) sum() -> i64 {
-    let mut acc: i64 = 0;
-    let mut i: usize = 0;
+func (self: &Buf) sum() -> i64 {
+    var acc: i64 = 0;
+    var i: usize = 0;
     while i < N {
         acc = acc + self.items[i];
         i = i + 1;
@@ -40,9 +40,9 @@ fn (self: &Buf) sum() -> i64 {
     return acc;
 }
 
-fn (self: &BigBuf) sum() -> i64 {
-    let mut acc: i64 = self.tag;
-    let mut i: usize = 0;
+func (self: &BigBuf) sum() -> i64 {
+    var acc: i64 = self.tag;
+    var i: usize = 0;
     while i < M {
         acc = acc + self.items[i];
         i = i + 1;
@@ -50,11 +50,11 @@ fn (self: &BigBuf) sum() -> i64 {
     return acc;
 }
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let xs: [N]i64 = [10, 20, 30, 40];
     let b: Buf = Buf.{ items: xs };
     let b2: Buf = Buf.{ items: b.items };
-    let mut c: Buf = Buf.{ items: [0, 0, 0, 0] };
+    var c: Buf = Buf.{ items: [0, 0, 0, 0] };
     c.items = xs;
     let s1: i64 = b.sum();
     let s2: i64 = b2.sum();
@@ -303,33 +303,33 @@ struct Holder {
     buf: [8]u8,
 }
 
-pub fn main() -> i32 {
-    let mut buf: [64]u8 = null;
+pub func main() -> i32 {
+    var buf: [64]u8;
     if buf[0] != 0u8 || buf[63] != 0u8 { return 1; }
     buf[0] = 42u8;
     buf[31] = 99u8;
     buf[63] = 7u8;
     if buf[0] != 42u8 || buf[31] != 99u8 || buf[63] != 7u8 { return 2; }
     buf = null;
-    let mut i: usize = 0;
+    var i: usize = 0;
     while i < 64 {
         if buf[i] != 0u8 { return 3; }
         i = i + 1;
     }
 
-    let mut pairs: [4]Pair = null;
+    var pairs: [4]Pair;
     pairs[2] = Pair.{ a: 11u32, b: 22u32 };
     if pairs[2].a != 11u32 || pairs[2].b != 22u32 || pairs[0].a != 0u32 { return 4; }
     pairs = null;
     if pairs[2].a != 0u32 || pairs[2].b != 0u32 { return 5; }
 
-    let mut mat: [2][3]u64 = null;
+    var mat: [2][3]u64;
     mat[1][2] = 123u64;
     if mat[1][2] != 123u64 || mat[0][0] != 0u64 { return 6; }
     mat = null;
     if mat[1][2] != 0u64 { return 7; }
 
-    let mut h: Holder = Holder.{ buf: null };
+    var h: Holder = Holder.{ buf: null };
     h.buf[3] = 55u8;
     if h.buf[3] != 55u8 || h.buf[0] != 0u8 { return 8; }
     h.buf = null;

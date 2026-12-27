@@ -69,7 +69,7 @@ func cmdEval(args []string) (int, error) {
 	}
 
 	body := wrapEvalBody(snippet)
-	src := fmt.Sprintf("pkg main\n\npub fn main() -> i32%s {\n    %s\n    return 0;\n}\n", usesClause, body)
+	src := fmt.Sprintf("pkg main\n\npub func main() !%s {\n    %s\n}\n", usesClause, body)
 
 	prep := emitPrepOptions{
 		MIROpt:   *mirOpt && !*noMIROpt,
@@ -83,12 +83,12 @@ func cmdEval(args []string) (int, error) {
 
 func isBareEvalExpr(snippet string) bool {
 	s := strings.TrimSpace(snippet)
-	if s == "" || strings.Contains(s, ";") {
+	if s == "" || strings.Contains(s, ";") || strings.Contains(s, "\n") {
 		return false
 	}
 	for _, pfx := range []string{
 		"let ", "var ", "if ", "if(", "for ", "while ", "while(",
-		"match ", "return ", "arena ", "arena(", "guard ", "defer ",
+		"match ", "return ", "return", "arena ", "arena(", "guard ", "defer ",
 		"println(", "print(", "eprintln(", "eprint(", "assert(",
 	} {
 		if strings.HasPrefix(s, pfx) {
@@ -100,7 +100,7 @@ func isBareEvalExpr(snippet string) bool {
 
 func wrapEvalBody(snippet string) string {
 	if isBareEvalExpr(snippet) {
-		return fmt.Sprintf("println(\"{}\", (%s));", snippet)
+		return fmt.Sprintf("println(\"{}\", (%s))", snippet)
 	}
 	return snippet
 }

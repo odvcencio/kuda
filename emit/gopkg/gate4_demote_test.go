@@ -20,34 +20,34 @@ func TestPerFunctionABIGate4DemotionPreservesSiblingAsmKernels(t *testing.T) {
 	const src = `
 pkg gate4mix
 
-pub fn mix_step(a: i64, b: i64) -> i64 {
+pub func mix_step(a: i64, b: i64) -> i64 {
     return ((a ^ b) * 31i64) + (a >> 3i64);
 }
 
-pub fn safe_ratio(a: i64, b: i64) -> i64 {
+pub func safe_ratio(a: i64, b: i64) -> i64 {
     if b == 0i64 {
         return 0i64;
     }
     return a / b;
 }
 
-pub fn heavy_cfg(buf: []i64, n: i64, seed: i64) -> i64 {
-    let mut r0: i64 = seed + 1i64;
-    let mut r1: i64 = seed + 2i64;
-    let mut r2: i64 = seed + 3i64;
-    let mut r3: i64 = seed + 4i64;
-    let mut r4: i64 = seed + 5i64;
-    let mut r5: i64 = seed + 6i64;
-    let mut r6: i64 = seed + 7i64;
-    let mut r7: i64 = seed + 8i64;
-    let mut r8: i64 = seed + 9i64;
-    let mut r9: i64 = seed + 10i64;
-    let mut r10: i64 = seed + 11i64;
-    let mut r11: i64 = seed + 12i64;
-    let mut r12: i64 = seed + 13i64;
-    let mut r13: i64 = seed + 14i64;
-    let mut pc: i64 = 0i64;
-    let mut fuel: i64 = n * 4i64;
+pub func heavy_cfg(buf: []i64, n: i64, seed: i64) -> i64 {
+    var r0: i64 = seed + 1i64;
+    var r1: i64 = seed + 2i64;
+    var r2: i64 = seed + 3i64;
+    var r3: i64 = seed + 4i64;
+    var r4: i64 = seed + 5i64;
+    var r5: i64 = seed + 6i64;
+    var r6: i64 = seed + 7i64;
+    var r7: i64 = seed + 8i64;
+    var r8: i64 = seed + 9i64;
+    var r9: i64 = seed + 10i64;
+    var r10: i64 = seed + 11i64;
+    var r11: i64 = seed + 12i64;
+    var r12: i64 = seed + 13i64;
+    var r13: i64 = seed + 14i64;
+    var pc: i64 = 0i64;
+    var fuel: i64 = n * 4i64;
     while fuel > 0i64 {
         fuel = fuel - 1i64;
         if pc == 0i64 {

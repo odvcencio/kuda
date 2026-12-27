@@ -18,9 +18,10 @@ import (
 )
 
 const stage2VerifyDriverKD = `
-fn run_verify_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
+func run_verify_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     arena file_arena(262144) {
-        let src: []u8 = fs::read_file(file_arena, fpath)?;
+        let raw_src: []u8 = fs.read_file(file_arena, fpath)?
+        let src: []u8 = asi_normalize(raw_src)
         let pr: ParseResult = gtsv3_parse(blob_raw, src);
         let ar: AstSummary = ast_build(blob_raw, pr.root, src);
         let ok: bool = verify_module(blob_raw, src);
@@ -32,23 +33,23 @@ fn run_verify_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     return 0;
 }
 
-pub fn main() -> i32 uses /fs:ro {
-    if os::argc() < 3 {
+pub func main() -> i32 uses /fs:ro {
+    if os.argc() < 3 {
         eprintln("usage: stage2_verify <blob> <file>...");
         return 2;
     }
     arena blob_arena(524288) {
-        let blob_path: str = os::argv(1);
-        let blob_raw: []u8 = fs::read_file(blob_arena, blob_path)?;
+        let blob_path: str = os.argv(1);
+        let blob_raw: []u8 = fs.read_file(blob_arena, blob_path)?;
         let rc: i32 = gtsv3_load(blob_raw);
         if rc != 0 {
             eprintln("gtsv3_load failed: {}", rc);
             return 3;
         }
-        let argc: usize = os::argc();
-        let mut i: usize = 2usize;
+        let argc: usize = os.argc();
+        var i: usize = 2usize;
         while i < argc {
-            let _ok: i32 = run_verify_one(blob_raw, os::argv(i))?;
+            let _ok: i32 = run_verify_one(blob_raw, os.argv(i))?;
             i = i + 1usize;
         }
     }
@@ -223,7 +224,7 @@ func TestStage2PureKudaVerify(t *testing.T) {
 			name: "kd4401_branch_div_tbl.kd",
 			src: `pkg neg4401
 @constant_time
-pub fn leaky(secret: usize, tbl: []u8) -> u8 {
+pub func leaky(secret: usize, tbl: []u8) -> u8 {
     let t: usize = secret ^ 1;
     if /* note */ t > 0 {
         return tbl[secret];
@@ -239,7 +240,7 @@ pub fn leaky(secret: usize, tbl: []u8) -> u8 {
 			name: "kd8003_no_panic.kd",
 			src: `pkg neg8003
 @no_panic
-pub fn risky(a: i32, b: i32) -> i32 {
+pub func risky(a: i32, b: i32) -> i32 {
     if b == 0 {
         panic("boom");
     }
@@ -255,8 +256,8 @@ pub fn risky(a: i32, b: i32) -> i32 {
 		{
 			name: "kd4301_p9_no_uses.kd",
 			src: `pkg neg4301
-pub fn unauth() -> i32 {
-    let _n: i32 = p9::write("/fs/a", "x");
+pub func unauth() -> i32 {
+    let _n: i32 = p9.write("/fs/a", "x");
     return 0;
 }
 `,
@@ -270,18 +271,18 @@ pub struct Box {
 }
 impl Box {
     @constant_time
-    fn bad_ct(self: &Box, s: i32) -> i32 {
+    func bad_ct(self: &Box, s: i32) -> i32 {
         if /* note */ s > 0 {
             return 1;
         }
         return 0;
     }
     @no_panic
-    fn bad_np(self: &Box, a: i32, d: i32) -> i32 {
+    func bad_np(self: &Box, a: i32, d: i32) -> i32 {
         return a / d;
     }
-    fn bad_cap(self: &Box) -> i32 {
-        let _n: i32 = plan9::write("/net/x", "y");
+    func bad_cap(self: &Box) -> i32 {
+        let _n: i32 = plan9.write("/net/x", "y");
         return 0;
     }
 }
@@ -299,13 +300,13 @@ pub struct SecretBuf {
     bytes: [8]u8,
 }
 @constant_time
-pub fn chain5(secret: i32) -> i32 {
-    let mut a: i32 = 0;
-    let mut b: i32 = 0;
-    let mut c: i32 = 0;
-    let mut d: i32 = 0;
-    let mut e: i32 = 0;
-    let mut i: i32 = 0;
+pub func chain5(secret: i32) -> i32 {
+    var a: i32 = 0;
+    var b: i32 = 0;
+    var c: i32 = 0;
+    var d: i32 = 0;
+    var e: i32 = 0;
+    var i: i32 = 0;
     while i < 6 {
         e = d;
         d = c;
@@ -320,7 +321,7 @@ pub fn chain5(secret: i32) -> i32 {
     return 0;
 }
 @constant_time
-pub fn alias_and_field_idx(s: SecretBuf, secret_arr: []u8) -> i32 {
+pub func alias_and_field_idx(s: SecretBuf, secret_arr: []u8) -> i32 {
     let copy = secret_arr;
     if copy[0] == 1 {
         return 1;

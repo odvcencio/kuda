@@ -18,9 +18,10 @@ import (
 )
 
 const kudacE2EDriverKD = `
-fn run_e2e(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
+func run_e2e(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     arena file_arena(262144) {
-        let src: []u8 = fs::read_file(file_arena, fpath)?;
+        let raw_src: []u8 = fs.read_file(file_arena, fpath)?
+        let src: []u8 = asi_normalize(raw_src)
         let pr: ParseResult = gtsv3_parse(blob_raw, src);
         let ar: AstSummary = ast_build(blob_raw, pr.root, src);
         let sr: SemaSummary = sema_check(blob_raw, src);
@@ -42,7 +43,7 @@ fn run_e2e(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
             (lr.first_body_digest != body_after), sig_after, body_after);
 
         println("===C23_BYTES===");
-        let mut i: u32 = 0u32;
+        var i: u32 = 0u32;
         while i < clen {
             println("{}", c23_byte(i));
             i = i + 1u32;
@@ -62,20 +63,20 @@ fn run_e2e(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     return 0;
 }
 
-pub fn main() -> i32 uses /fs:ro {
-    if os::argc() < 3 {
+pub func main() -> i32 uses /fs:ro {
+    if os.argc() < 3 {
         eprintln("usage: kudac_e2e <blob> <file>");
         return 2;
     }
     arena blob_arena(524288) {
-        let blob_path: str = os::argv(1);
-        let blob_raw: []u8 = fs::read_file(blob_arena, blob_path)?;
+        let blob_path: str = os.argv(1);
+        let blob_raw: []u8 = fs.read_file(blob_arena, blob_path)?;
         let rc: i32 = gtsv3_load(blob_raw);
         if rc != 0 {
             eprintln("gtsv3_load failed: {}", rc);
             return 3;
         }
-        let _ok: i32 = run_e2e(blob_raw, os::argv(2))?;
+        let _ok: i32 = run_e2e(blob_raw, os.argv(2))?;
     }
     return 0;
 }
@@ -83,7 +84,7 @@ pub fn main() -> i32 uses /fs:ro {
 
 const kudacE2ESampleProgram = `pkg e2e_demo
 
-fn helper(x: i64, y: i64) -> i64 {
+func helper(x: i64, y: i64) -> i64 {
     let folded: i64 = (2 + 3) * 4;
     let ident: i64 = x * 1 + 0;
     if false {
@@ -96,9 +97,9 @@ fn helper(x: i64, y: i64) -> i64 {
     }
 }
 
-pub fn compute(n: i64) -> i64 {
-    let mut acc: i64 = 0;
-    let mut i: i64 = 0;
+pub func compute(n: i64) -> i64 {
+    var acc: i64 = 0;
+    var i: i64 = 0;
     while i < n {
         let term: i64 = helper(i, 2);
         acc += term;
@@ -111,7 +112,7 @@ pub fn compute(n: i64) -> i64 {
     }
 }
 
-pub fn entry(n: i64) -> i64 {
+pub func entry(n: i64) -> i64 {
     return compute(n);
 }
 `

@@ -48,48 +48,48 @@ struct Counter {
 var g_nodes: [4]Node;
 var g_counts: [4]u32;
 
-fn shadow_len(g_nodes: []u8) -> usize {
+func shadow_len(g_nodes: []u8) -> usize {
     return g_nodes.len;
 }
 
-fn next_row(counter: &mut i64) -> usize {
+func next_row(counter: &mut i64) -> usize {
     *counter += 1;
     return 1;
 }
 
-fn get_ctr(p: &mut Counter, calls: &mut i64) -> &mut Counter {
+func get_ctr(p: &mut Counter, calls: &mut i64) -> &mut Counter {
     *calls += 1;
     return p;
 }
 
-fn sum_col(xs: []u32) -> u32 {
-    let mut acc: u32 = 0;
+func sum_col(xs: []u32) -> u32 {
+    var acc: u32 = 0;
     for x in xs {
         acc += x;
     }
     return acc;
 }
 
-fn check_kind(k: DeclKind) -> i64 {
+func check_kind(k: DeclKind) -> i64 {
     guard k == .Fn else {
         return -1;
     }
     return k as i64;
 }
 
-fn side_idx(counter: &mut i64) -> usize {
+func side_idx(counter: &mut i64) -> usize {
     *counter += 1;
     return 1;
 }
 
-fn try_opt(flag: bool) -> ?i64 {
+func try_opt(flag: bool) -> ?i64 {
     if flag {
         return some(40);
     }
     return none;
 }
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     // 1. Zero-init var shorthand + @soa global columns.
     var local_buf: [4]u32;
     if local_buf[0] != 0 || g_counts[3] != 0 { return 1; }
@@ -109,7 +109,7 @@ pub fn main() -> i32 {
 
     // 3. Indexed 'for i, b in b"abc"' + byte-slice equality.
     let raw: []u8 = b"abc";
-    let mut bsum: u32 = 0;
+    var bsum: u32 = 0;
     for i, b in raw {
         bsum += (b as u32) + (i as u32);
     }
@@ -120,7 +120,7 @@ pub fn main() -> i32 {
 
     // 4. Contextual untyped integer literals + range type inference + compact u8 index.
     let limit: u32 = 4;
-    let mut rsum: u32 = 0;
+    var rsum: u32 = 0;
     for i in 0..limit {
         if 0 <= i {
             rsum += i;
@@ -132,8 +132,8 @@ pub fn main() -> i32 {
     if local_buf[2] != 77 { return 10; }
 
     // 5. Single-eval compound assign.
-    let mut calls: i64 = 0;
-    let mut arr: [3]i64 = [5, 10, 15];
+    var calls: i64 = 0;
+    var arr: [3]i64 = [5, 10, 15];
     arr[side_idx(&mut calls)] += 25;
     if calls != 1 || arr[1] != 35 { return 11; }
 
@@ -156,22 +156,22 @@ pub fn main() -> i32 {
 
     // 9. #584 regressions: @soa param shadow, single-eval whole-struct read, i8=-128, single-eval field +=.
     if shadow_len(b"ab") != 2 { return 16; }
-    let mut sh_acc: usize = 0;
+    var sh_acc: usize = 0;
     for g_nodes in 0..2usize {
         sh_acc += g_nodes;
     }
     if sh_acc != 1 { return 21; }
-    let mut rcalls: i64 = 0;
+    var rcalls: i64 = 0;
     let nw: Node = g_nodes[next_row(&mut rcalls)];
     if rcalls != 1 || nw.kind != 20 || nw.val != 200 { return 17; }
     let min_i8: i8 = -128;
     if (min_i8 as i32) != -128 { return 18; }
-    let mut ctr: Counter = Counter.{ n: 10 };
-    let mut fcalls: i64 = 0;
+    var ctr: Counter = Counter.{ n: 10 };
+    var fcalls: i64 = 0;
     get_ctr(&mut ctr, &mut fcalls).n += 7;
     if fcalls != 1 || ctr.n != 17 { return 19; }
-    let mut ctrs: [3]Counter = [Counter.{ n: 1 }, Counter.{ n: 2 }, Counter.{ n: 3 }];
-    let mut ccalls: i64 = 0;
+    var ctrs: [3]Counter = [Counter.{ n: 1 }, Counter.{ n: 2 }, Counter.{ n: 3 }];
+    var ccalls: i64 = 0;
     ctrs[side_idx(&mut ccalls)].n += 5;
     if ccalls != 1 || ctrs[1].n != 7 { return 20; }
 
@@ -193,7 +193,7 @@ pub fn main() -> i32 {
 		t.Fatalf("Format failed: %v", err)
 	}
 	formatted := string(fmtBytes)
-	for _, want := range []string{"@soa", "var g_nodes: [4]Node;", "for i, b in raw", "guard k == .Fn else", "par for i in 0..4", "??"} {
+	for _, want := range []string{"@soa", "var g_nodes: [4]Node", "for i, b in raw", "guard k == .Fn else", "par for i in 0..4", "??"} {
 		if !strings.Contains(formatted, want) {
 			t.Fatalf("Format missing %q:\n%s", want, formatted)
 		}
@@ -275,7 +275,7 @@ func TestWave20ErgonomicsNegatives(t *testing.T) {
 		{
 			name: "guard_non_diverging",
 			src: `pkg g
-pub fn f(x: i32) -> i32 {
+pub func f(x: i32) -> i32 {
     guard x > 0 else {
         let _y: i32 = 1;
     }
@@ -287,7 +287,7 @@ pub fn f(x: i32) -> i32 {
 		{
 			name: "u8_literal_overflow",
 			src: `pkg o
-pub fn f() -> u8 {
+pub func f() -> u8 {
     let x: u8 = 300;
     return x;
 }
@@ -300,7 +300,7 @@ pub fn f() -> u8 {
 @soa
 struct Pt { x: u32, y: u32 }
 var pts: [4]Pt;
-pub fn f() -> i32 {
+pub func f() -> i32 {
     let _p = &pts[0];
     return 0;
 }
@@ -311,7 +311,7 @@ pub fn f() -> i32 {
 			name: "ambiguous_dot_variant",
 			src: `pkg d
 enum Color: u32 { Red = 1, Blue }
-pub fn f() -> i32 {
+pub func f() -> i32 {
     let _x = .Red;
     return 0;
 }
@@ -321,8 +321,8 @@ pub fn f() -> i32 {
 		{
 			name: "par_for_outer_scalar_race",
 			src: `pkg p
-pub fn f() -> i32 {
-    let mut total: i64 = 0;
+pub func f() -> i32 {
+    var total: i64 = 0;
     par for i in 0..4 {
         total += i as i64;
     }
@@ -334,7 +334,7 @@ pub fn f() -> i32 {
 		{
 			name: "i8_literal_underflow",
 			src: `pkg o
-pub fn f() -> i8 {
+pub func f() -> i8 {
     let x: i8 = -129;
     return x;
 }
@@ -344,7 +344,7 @@ pub fn f() -> i8 {
 		{
 			name: "u8_literal_negative",
 			src: `pkg o
-pub fn f() -> u8 {
+pub func f() -> u8 {
     let x: u8 = -1;
     return x;
 }
@@ -355,8 +355,8 @@ pub fn f() -> u8 {
 			name: "par_for_outer_field_race",
 			src: `pkg p
 struct S { count: i64 }
-pub fn f() -> i32 {
-    let mut s: S = S.{ count: 0 };
+pub func f() -> i32 {
+    var s: S = S.{ count: 0 };
     par for _i in 0..4 {
         s.count += 1;
     }
@@ -383,4 +383,228 @@ pub fn f() -> i32 {
 			}
 		})
 	}
+}
+
+func TestWave21SwiftGoSurfaceEndToEnd(t *testing.T) {
+	const src = `pkg swiftgo_demo
+
+import std.math as _
+
+enum Status: u32 {
+    Idle = 1
+    Ready
+    Done
+}
+
+struct Pair {
+    a: i64
+    b: i64
+}
+
+func classify(s: Status) -> i64 {
+    match s {
+        Status.Idle => {
+            return 10
+        },
+        .Ready => {
+            return 20
+        },
+        .Done => {
+            return 30
+        },
+    }
+    return 0
+}
+
+pub func main() -> i32 {
+    let z: i64
+    var arr: [4]u32
+    if z != 0 || arr[3] != 0 {
+        return 1
+    }
+    let p: Pair = Pair.{ a: 12, b: 30 }
+    let sum = p.a +
+        p.b
+    if sum != 42 {
+        return 2
+    }
+    if classify(.Ready) != 20 || classify(Status.Done) != 30 {
+        return 3
+    }
+    let raw: str = "  hello kuda  "
+    let trimmed: str = raw
+        .trim()
+    if !trimmed.starts_with("hello") {
+        return 4
+    }
+    if !trimmed.contains("kuda") {
+        return 5
+    }
+    if !trimmed.ends_with("kuda") {
+        return 6
+    }
+    if trimmed.ends_with("nope") {
+        return 7
+    }
+    let bs: []u8 = trimmed.bytes()
+    let back: str = bs.as_str()
+    if bs.len != 10 || !back.starts_with("hello") {
+        return 8
+    }
+    let st: Status = .Ready
+    println("W21_OK sum={sum} st={st as u32} trim={trimmed} esc={{ok}}")
+    return 0
+}
+`
+	file, pdiags, err := frontend.Parse("swiftgo_demo.kd", []byte(src))
+	if err != nil || len(pdiags) > 0 {
+		t.Fatalf("Parse failed: err=%v\n%s", err, frontend.RenderDiagnostics([]byte(src), pdiags))
+	}
+	fmt1, err := frontend.Format([]byte(src))
+	if err != nil {
+		t.Fatalf("Format 1 failed: %v", err)
+	}
+	fmt2, err := frontend.Format(fmt1)
+	if err != nil {
+		t.Fatalf("Format 2 failed: %v", err)
+	}
+	if string(fmt1) != string(fmt2) {
+		t.Fatalf("Format not idempotent:\n--- 1 ---\n%s\n--- 2 ---\n%s", fmt1, fmt2)
+	}
+	for _, forbidden := range []string{"\nfn ", " fn ", "::", "let mut", ";\n"} {
+		if strings.Contains(string(fmt1), forbidden) {
+			t.Fatalf("formatted Swift/Go output contains forbidden %q:\n%s", forbidden, fmt1)
+		}
+	}
+	if !strings.Contains(string(fmt1), `"{sum}"`) && !strings.Contains(string(fmt1), "sum={sum}") {
+		t.Fatalf("Format lost inline interpolation:\n%s", fmt1)
+	}
+
+	cf, cdiags := frontend.Check(file)
+	if len(cdiags) > 0 {
+		t.Fatalf("Check failed:\n%s", frontend.RenderDiagnostics([]byte(src), cdiags))
+	}
+	mod, err := frontend.Lower(cf)
+	if err != nil {
+		t.Fatalf("Lower failed: %v", err)
+	}
+
+	// Verify `func main() !` lowers to `!void`, bare `func main()` lowers to `void`,
+	// shebang scripts parse cleanly, and generic closing `>` / `>>` receive ASI `;`.
+	for _, sigCase := range []struct {
+		src      string
+		wantKind ir.TypeKind
+	}{
+		{"#!/usr/bin/env -S kuda run\npkg m\npub func main() {\n    let x: i64\n    println(\"{x}\")\n}\n", ir.TypeVoid},
+		{"pkg m\npub func main() ! {\n    let x: i64\n    println(\"{x}\")\n}\n", ir.TypeResult},
+		{"pkg m\nstruct Holder<T> { v: T }\ntype I64Holder = Holder<i64>\ntype Nested = Holder<Holder<i64>>\npub func main() {\n    let h: I64Holder\n    let n: Nested\n    if h.v != 0 || n.v.v != 0 {\n        return\n    }\n}\n", ir.TypeVoid},
+		{"pkg m\n@soa struct Node {\n    kind: u32\n    val: i64\n}\nfunc one() -> i32 { return 1 }\nfunc wrap(n: Node) -> i64 { return n.val }\nfunc read_wrap() -> i64 {\n    return wrap(\n        Node.{ kind: 1, val: 2 }\n    )\n}\npub func main() {\n    var r: i64\n    let _x = one()\n    let _y = read_wrap()\n    let _z = r\n}\n", ir.TypeVoid},
+	} {
+		mf, mpd, merr := frontend.Parse("m.kd", []byte(sigCase.src))
+		if merr != nil || len(mpd) > 0 {
+			t.Fatalf("Parse main shorthand failed: %v\n%s", merr, frontend.RenderDiagnostics([]byte(sigCase.src), mpd))
+		}
+		mcf, mcd := frontend.Check(mf)
+		if len(mcd) > 0 {
+			t.Fatalf("Check main shorthand failed:\n%s", frontend.RenderDiagnostics([]byte(sigCase.src), mcd))
+		}
+		mmod, merr := frontend.Lower(mcf)
+		if merr != nil {
+			t.Fatalf("Lower main shorthand failed: %v", merr)
+		}
+		mfn := mmod.FuncByName("main")
+		if mfn == nil || mfn.Ret.Kind != sigCase.wantKind {
+			t.Fatalf("main Ret=%v, want kind %v", mfn.Ret, sigCase.wantKind)
+		}
+		if strings.Contains(sigCase.src, "var r: i64") {
+			foundConstInt := false
+			for _, st := range mfn.Body {
+				if ls, ok := st.(*ir.LocalSet); ok {
+					if _, isCI := ls.Val.(*ir.ConstInt); isCI && ls.Val.Type().Kind == ir.TypeI64 {
+						foundConstInt = true
+					}
+				}
+			}
+			if !foundConstInt {
+				t.Fatalf("expected var r: i64 auto-zero-init to lower to *ir.ConstInt(i64)")
+			}
+		}
+	}
+	// Verify dotted match pattern marks imported package scope as used (no false KD2050).
+	const dotMatchImp = "pkg m\nimport foo.bar\npub func f(x: i32) -> i32 {\n    match x {\n        bar.Status.Ok => 1,\n        _ => 0,\n    }\n}\n"
+	if dmf, dpd, derr := frontend.Parse("dm.kd", []byte(dotMatchImp)); derr != nil || len(dpd) > 0 {
+		t.Fatalf("Parse dotMatchImp failed: %v\n%s", derr, frontend.RenderDiagnostics([]byte(dotMatchImp), dpd))
+	} else if _, dcd := frontend.Check(dmf); len(dcd) > 0 {
+		for _, d := range dcd {
+			if d.Code == "KD2050" {
+				t.Fatalf("unexpected false KD2050 on dotted match pattern import: %+v", d)
+			}
+		}
+	}
+
+	// Negative checks: unused imports (KD2050) and `= null` on `[N]T` (KD2004).
+	negCases := []struct {
+		name string
+		src  string
+		code string
+	}{
+		{"unused_bare_import", "pkg u\nimport std.math\npub func main() -> i32 {\n    return 0\n}\n", "KD2050"},
+		{"unused_alias_import", "pkg u\nimport std.math as m\npub func main() -> i32 {\n    return 0\n}\n", "KD2050"},
+		{"unused_item_import", "pkg u\nimport std.crypto.{sha256}\npub func main() -> i32 {\n    return 0\n}\n", "KD2050"},
+		{"null_init_global_array", "pkg u\nvar buf: [4]u32 = null\npub func main() -> i32 {\n    return 0\n}\n", "KD2004"},
+		{"null_init_local_array", "pkg u\npub func main() -> i32 {\n    var buf: [4]u32 = null\n    return 0\n}\n", "KD2004"},
+		{"private_main_cap_bypass", "pkg u\nfunc main() ! uses /io/stdout:wo {\n    arena a(1KiB) {\n        let _d = fs.read_file(a, \"/etc/hostname\")?\n    }\n}\n", "KD4201"},
+	}
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			nf, npd, nerr := frontend.Parse(tc.name+".kd", []byte(tc.src))
+			if nerr != nil || len(npd) > 0 {
+				t.Fatalf("Parse failed: %v\n%s", nerr, frontend.RenderDiagnostics([]byte(tc.src), npd))
+			}
+			_, ncd := frontend.Check(nf)
+			var got []diagLike
+			for _, d := range ncd {
+				got = append(got, diagLike{code: d.Code})
+			}
+			if !hasErgoDiagCode(got, tc.code) {
+				t.Fatalf("expected %s, got:\n%s", tc.code, frontend.RenderDiagnostics([]byte(tc.src), ncd))
+			}
+		})
+	}
+
+	if _, err := c23.FindFTLC(); err != nil {
+		t.Skipf("ftlc unavailable: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	outBin := filepath.Join(t.TempDir(), "swiftgo_demo")
+	res, err := c23.BuildNative(ctx, mod, c23.NativeBuildOptions{
+		Platform:   c23.Platform{OS: "linux", Arch: "amd64"},
+		Compiler:   c23.CompilerFTLC,
+		OutputPath: outBin,
+		EmitFacts:  true,
+		Static:     true,
+	})
+	if err != nil {
+		em, eerr := c23.Emit(mod, c23.DefaultOptions())
+		if eerr != nil {
+			t.Fatalf("BuildNative failed: %v (Emit: %v)", err, eerr)
+		}
+		t.Fatalf("BuildNative failed: %v\nC:\n%s", err, em.Source)
+	}
+	if !res.ZeroAlloc {
+		t.Fatalf("expected ZeroAlloc=true, facts=%s", string(res.FactsJSON))
+	}
+	cmd := exec.CommandContext(ctx, outBin)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("swiftgo_demo run failed: %v stdout=%q stderr=%q", err, outBuf.String(), errBuf.String())
+	}
+	const wantOut = "W21_OK sum=42 st=2 trim=hello kuda esc={ok}\n"
+	if outBuf.String() != wantOut {
+		t.Fatalf("stdout=%q, want %q", outBuf.String(), wantOut)
+	}
+	t.Logf("swiftgo_demo (ftlc): size=%d B zero_alloc=%v out=%q", res.SizeBytes, res.ZeroAlloc, strings.TrimSpace(outBuf.String()))
 }

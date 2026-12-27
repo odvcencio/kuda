@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	gts "github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
 	"github.com/odvcencio/kuda/std/decimal"
 )
@@ -21,7 +22,7 @@ func assertValidKudaSyntax(t *testing.T, label, kudaSrc string) {
 		t.Fatalf("grammar.Language() failed: %v", err)
 	}
 	p := gts.NewParser(lang)
-	tree, err := p.Parse([]byte(kudaSrc))
+	tree, err := p.Parse(frontend.InsertSemicolons([]byte(kudaSrc)))
 	if err != nil {
 		t.Fatalf("%s: Kuda parse error: %v", label, err)
 	}

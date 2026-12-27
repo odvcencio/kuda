@@ -251,9 +251,9 @@ func VerifyParity(prog *Program, vectors []TestVector) (*ParityReport, error) {
 		}
 	}
 	if needEmptyBuf {
-		drv.WriteString("\nfn vm_driver_empty_buf(mut s: []mut i64) -> []mut i64 { return s[0..0]; }\n")
+		drv.WriteString("\nfunc vm_driver_empty_buf(mut s: []mut i64) -> []mut i64 { return s[0..0] }\n")
 	}
-	drv.WriteString("\n@target(c23)\npub fn main() -> i32 {\n")
+	drv.WriteString("\n@target(c23)\npub func main() -> i32 {\n")
 	for i, vec := range vectors {
 		fn := fnMap[vec.Func]
 		fnName := sanitizeIdent(vec.Func, "fn")
@@ -263,24 +263,24 @@ func VerifyParity(prog *Program, vectors []TestVector) (*ParityReport, error) {
 		}
 		if fn.UsesBuf {
 			if len(vec.Buf) == 0 {
-				fmt.Fprintf(&drv, "    let mut b%d_back: [1]i64 = [0];\n    let mut b%d: []mut i64 = vm_driver_empty_buf(b%d_back);\n", i, i, i)
+				fmt.Fprintf(&drv, "    var b%d_back: [1]i64\n    var b%d: []mut i64 = vm_driver_empty_buf(b%d_back)\n", i, i, i)
 			} else {
 				var elems []string
 				for _, v := range vec.Buf {
 					elems = append(elems, formatI64Lit(v))
 				}
-				fmt.Fprintf(&drv, "    let mut b%d: [%d]i64 = [%s];\n", i, len(vec.Buf), strings.Join(elems, ", "))
+				fmt.Fprintf(&drv, "    var b%d: [%d]i64 = [%s]\n", i, len(vec.Buf), strings.Join(elems, ", "))
 			}
 			args = append(args, fmt.Sprintf("b%d", i))
 		}
-		fmt.Fprintf(&drv, "    if %s(%s) != %s { return %d; }\n", fnName, strings.Join(args, ", "), formatI64Lit(expected[i].val), i+1)
+		fmt.Fprintf(&drv, "    if %s(%s) != %s { return %d }\n", fnName, strings.Join(args, ", "), formatI64Lit(expected[i].val), i+1)
 		if fn.UsesBuf {
 			for bi, bv := range expected[i].buf {
-				fmt.Fprintf(&drv, "    if b%d[%d] != %s { return %d; }\n", i, bi, formatI64Lit(bv), 100+i)
+				fmt.Fprintf(&drv, "    if b%d[%d] != %s { return %d }\n", i, bi, formatI64Lit(bv), 100+i)
 			}
 		}
 	}
-	drv.WriteString("    return 0;\n}\n")
+	drv.WriteString("    return 0\n}\n")
 	cSrc := drv.String()
 	cMod, diags, err := frontend.Compile("vm_parity_c23.kd", []byte(cSrc))
 	if err != nil || len(diags) != 0 {

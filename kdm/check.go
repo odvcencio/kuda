@@ -183,7 +183,7 @@ func Check(file *File) []Diagnostic {
 			}
 		}
 
-		// Collect component signals, derived bindings, and inline fn handlers.
+		// Collect component signals, derived bindings, and inline func handlers.
 		signals := make(map[string]bool)
 		derived := make(map[string]bool)
 		derivedDecls := make(map[string]*DerivedDecl)
@@ -231,7 +231,7 @@ func Check(file *File) []Diagnostic {
 				if _, exists := fns[fd.Handler]; !exists {
 					add("KD6008", "error", fd.Span,
 						fmt.Sprintf("@fair(%s) references unknown handler in component %s", fd.Handler, comp.Name),
-						fmt.Sprintf("Define `fn %s() { ... }` inside %s.", fd.Handler, comp.Name))
+						fmt.Sprintf("Define `func %s() { ... }` inside %s.", fd.Handler, comp.Name))
 				}
 			}
 		}
@@ -239,7 +239,7 @@ func Check(file *File) []Diagnostic {
 			for _, sp := range fn.Specs {
 				if sp.Kind == "requires" && exprHasCall(sp.Expr, "old") {
 					add("KD6008", "error", sp.Span,
-						fmt.Sprintf("old(...) is only allowed in @ensures postconditions, not @requires on fn %s", fn.Name),
+						fmt.Sprintf("old(...) is only allowed in @ensures postconditions, not @requires on func %s", fn.Name),
 						"Reference the current signal name directly inside @requires(...).")
 				}
 			}
@@ -257,7 +257,7 @@ func Check(file *File) []Diagnostic {
 			}
 		}
 
-		// Validate inline fn handler capability usage (KD6006).
+		// Validate inline func handler capability usage (KD6006).
 		for _, fn := range fns {
 			fnUses := mergeUses(compUses, fn.Uses)
 			checkFnCaps(fn, fnUses, add)
@@ -398,20 +398,20 @@ func (c *checkCtx) checkElem(el *ElemNode) {
 					fmt.Sprintf("event binding @%s in @island %s lacks writable /dom capability in uses", a.Name, c.comp.Name),
 					fmt.Sprintf("Add `uses /dom/%s:rw` to component %s.", strings.ToLower(c.comp.Name), c.comp.Name))
 			}
-			// Check handler references known fn in island when simple identifier.
+			// Check handler references known func in island when simple identifier.
 			if c.comp.Island && a.ExprVal != nil {
 				if id, ok := a.ExprVal.(*IdentExpr); ok {
 					if _, exists := c.fns[id.Name]; !exists {
 						c.add("KD6006", "error", a.Span,
 							fmt.Sprintf("event binding @%s references unknown handler %q in @island %s", a.Name, id.Name, c.comp.Name),
-							fmt.Sprintf("Define `fn %s() { ... }` inside @island %s.", id.Name, c.comp.Name))
+							fmt.Sprintf("Define `func %s() { ... }` inside @island %s.", id.Name, c.comp.Name))
 					}
 				} else if call, ok := a.ExprVal.(*CallExpr); ok {
 					if id, ok2 := call.Callee.(*IdentExpr); ok2 {
 						if _, exists := c.fns[id.Name]; !exists {
 							c.add("KD6006", "error", a.Span,
 								fmt.Sprintf("event binding @%s references unknown handler %q in @island %s", a.Name, id.Name, c.comp.Name),
-								fmt.Sprintf("Define `fn %s(...) { ... }` inside @island %s.", id.Name, c.comp.Name))
+								fmt.Sprintf("Define `func %s(...) { ... }` inside @island %s.", id.Name, c.comp.Name))
 						}
 					}
 				}
@@ -505,6 +505,21 @@ func hasAccessibleContent(nodes []Node) bool {
 	return false
 }
 
+func exprCalleeName(e Expr) string {
+	switch x := e.(type) {
+	case *IdentExpr:
+		return x.Name
+	case *MemberExpr:
+		base := exprCalleeName(x.Base)
+		if base == "" {
+			return ""
+		}
+		return base + "." + x.Field
+	default:
+		return ""
+	}
+}
+
 func checkFnCaps(fn *FnDecl, effective []ir.UsesRow, add func(code, sev string, pos ir.Pos, msg, hint string)) {
 	var walkStmt func(s Stmt)
 	var walkExpr func(e Expr)
@@ -515,9 +530,9 @@ func checkFnCaps(fn *FnDecl, effective []ir.UsesRow, add func(code, sev string, 
 		}
 		switch x := e.(type) {
 		case *CallExpr:
-			if id, ok := x.Callee.(*IdentExpr); ok {
+			if calleeName := exprCalleeName(x.Callee); calleeName != "" {
 				switch {
-				case id.Name == "plan9::open" || id.Name == "sys::plan9::open":
+				case calleeName == "plan9.open" || calleeName == "sys.plan9.open":
 					if len(x.Args) > 0 {
 						if sl, ok2 := x.Args[0].(*StrLitExpr); ok2 {
 							needMode := ir.CapRO
@@ -537,35 +552,35 @@ func checkFnCaps(fn *FnDecl, effective []ir.UsesRow, add func(code, sev string, 
 							if !ir.UsesSubsumes(effective, need) {
 								add("KD6006", "error", x.Span,
 									fmt.Sprintf("handler %s opens capability %s without matching uses declaration", fn.Name, need),
-									fmt.Sprintf("Add `uses %s` to fn %s or its enclosing @island component.", need, fn.Name))
+									fmt.Sprintf("Add `uses %s` to func %s or its enclosing @island component.", need, fn.Name))
 							}
 						}
 					}
-				case strings.HasPrefix(id.Name, "dom::"):
+				case strings.HasPrefix(calleeName, "dom."):
 					if !hasCapPrefixAndMode(effective, "/dom", ir.CapWO) {
 						add("KD6006", "error", x.Span,
-							fmt.Sprintf("handler %s calls %s without declaring /dom write capability", fn.Name, id.Name),
-							fmt.Sprintf("Add `uses /dom:rw` (or `/dom/<name>:rw`) to fn %s or its @island.", fn.Name))
+							fmt.Sprintf("handler %s calls %s without declaring /dom write capability", fn.Name, calleeName),
+							fmt.Sprintf("Add `uses /dom:rw` (or `/dom/<name>:rw`) to func %s or its @island.", fn.Name))
 					}
-				case strings.HasPrefix(id.Name, "fs::"):
+				case strings.HasPrefix(calleeName, "fs."):
 					needMode := ir.CapRO
-					if id.Name == "fs::write_file" || id.Name == "fs::remove" || id.Name == "fs::mkdir" {
+					if calleeName == "fs.write_file" || calleeName == "fs.remove" || calleeName == "fs.mkdir" {
 						needMode = ir.CapWO
 					}
 					if !hasCapPrefixAndMode(effective, "/fs", needMode) {
 						add("KD6006", "error", x.Span,
-							fmt.Sprintf("handler %s calls %s without declaring /fs:%s capability", fn.Name, id.Name, needMode),
-							fmt.Sprintf("Add `uses /fs:%s` (or `/fs/<scope>:%s`) to fn %s or its enclosing declaration.", needMode, needMode, fn.Name))
+							fmt.Sprintf("handler %s calls %s without declaring /fs:%s capability", fn.Name, calleeName, needMode),
+							fmt.Sprintf("Add `uses /fs:%s` (or `/fs/<scope>:%s`) to func %s or its enclosing declaration.", needMode, needMode, fn.Name))
 					}
-				case strings.HasPrefix(id.Name, "nav::"):
+				case strings.HasPrefix(calleeName, "nav."):
 					needMode := ir.CapCtl
-					if id.Name == "nav::prefetch" {
+					if calleeName == "nav.prefetch" {
 						needMode = ir.CapRO
 					}
 					if !hasCapPrefixAndMode(effective, "/nav", needMode) {
 						add("KD6006", "error", x.Span,
-							fmt.Sprintf("handler %s calls %s without declaring /nav:%s capability", fn.Name, id.Name, needMode),
-							fmt.Sprintf("Add `uses /nav:%s` to fn %s or its @island.", needMode, fn.Name))
+							fmt.Sprintf("handler %s calls %s without declaring /nav:%s capability", fn.Name, calleeName, needMode),
+							fmt.Sprintf("Add `uses /nav:%s` to func %s or its @island.", needMode, fn.Name))
 					}
 				}
 			}
@@ -592,6 +607,11 @@ func checkFnCaps(fn *FnDecl, effective []ir.UsesRow, add func(code, sev string, 
 		switch x := s.(type) {
 		case *LetStmt:
 			walkExpr(x.Init)
+		case *GuardStmt:
+			walkExpr(x.Cond)
+			for _, el := range x.Else {
+				walkStmt(el)
+			}
 		case *AssignStmt:
 			walkExpr(x.Val)
 		case *IfStmt:

@@ -98,7 +98,7 @@ version = "1.0.0"
 	writeFile(t, filepath.Join(dir, "src", "lib.kd"), `pkg hybrid_pure
 
 @no_panic
-pub fn mix_u64(a: u64, b: u64) -> u64 {
+pub func mix_u64(a: u64, b: u64) -> u64 {
     return (a ^ b) + 17;
 }
 `)

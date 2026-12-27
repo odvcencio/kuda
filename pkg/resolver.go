@@ -291,7 +291,7 @@ func loadStdPackage(name string) (*LoadedPackage, error) {
 	if !ok {
 		return nil, fmt.Errorf("KD5002: unknown stdlib module %q (available: %s)", name, strings.Join(stdlib.Modules(), ", "))
 	}
-	short := strings.TrimPrefix(name, "std::")
+	short := strings.TrimPrefix(strings.TrimPrefix(name, "std::"), "std.")
 	fname := short + ".kd"
 	astFile, _, err := frontend.Parse(name+"/"+fname, src)
 	if err != nil {
@@ -401,13 +401,15 @@ func resolveImportTarget(
 		return "", "", false, nil, false, nil
 	}
 
-	// 1. Embedded stdlib: `import std::core`, `import std::plan9::{...}`, etc.
-	if strings.HasPrefix(p, "std::") {
-		mod := strings.TrimPrefix(p, "std::")
+	// 1. Embedded stdlib: `import std.core`, `import std.crypto.{...}`, etc.
+	if strings.HasPrefix(p, "std.") || strings.HasPrefix(p, "std::") {
+		mod := strings.TrimPrefix(strings.TrimPrefix(p, "std."), "std::")
 		if idx := strings.Index(mod, "::"); idx >= 0 {
 			mod = mod[:idx]
+		} else if idx := strings.IndexByte(mod, '.'); idx >= 0 {
+			mod = mod[:idx]
 		}
-		stdName := "std::" + mod
+		stdName := "std." + mod
 		if _, found := stdlib.Source(mod); found {
 			return stdName, "", true, nil, true, nil
 		}
@@ -434,6 +436,8 @@ func resolveImportTarget(
 	// 3. Explicit `[dependencies]` lookup (local manifest first, then root manifest).
 	rootName := p
 	if idx := strings.Index(rootName, "::"); idx >= 0 {
+		rootName = rootName[:idx]
+	} else if idx := strings.IndexByte(rootName, '.'); idx >= 0 {
 		rootName = rootName[:idx]
 	}
 	if curManifest != nil {
@@ -508,6 +512,8 @@ func mergeProjectASTs(proj *Project) (*frontend.File, error) {
 		pkgNames[lp.Name] = true
 		if strings.HasPrefix(lp.Name, "std::") {
 			pkgNames[strings.TrimPrefix(lp.Name, "std::")] = true
+		} else if strings.HasPrefix(lp.Name, "std.") {
+			pkgNames[strings.TrimPrefix(lp.Name, "std.")] = true
 		}
 		for _, af := range lp.ASTs {
 			for _, ed := range af.Enums {
@@ -543,6 +549,8 @@ func mergeProjectASTs(proj *Project) (*frontend.File, error) {
 				aliases[imp.Path] = true
 				if strings.HasPrefix(imp.Path, "std::") {
 					aliases[strings.TrimPrefix(imp.Path, "std::")] = true
+				} else if strings.HasPrefix(imp.Path, "std.") {
+					aliases[strings.TrimPrefix(imp.Path, "std.")] = true
 				}
 			}
 
@@ -576,8 +584,8 @@ func mergeProjectASTs(proj *Project) (*frontend.File, error) {
 func rewriteFileImports(f *frontend.File, aliases, enumNames, declaredSyms map[string]bool) {
 	isIntrinsicNS := func(s string) bool {
 		switch s {
-		case "sys::plan9", "sys::clock", "simd", "std::simd",
-			"io", "fmt", "gpu", "sys::gpu", "dom", "sys::dom", "net", "sys::net",
+		case "sys.plan9", "sys.clock", "sys::plan9", "sys::clock", "simd", "std.simd", "std::simd",
+			"io", "fmt", "gpu", "sys.gpu", "sys::gpu", "dom", "sys.dom", "sys::dom", "net", "sys.net", "sys::net",
 			"cells", "arena", "OpenMode":
 			return true
 		default:
@@ -608,6 +616,12 @@ func rewriteFileImports(f *frontend.File, aliases, enumNames, declaredSyms map[s
 			if idx := strings.LastIndex(tr.Name, "::"); idx >= 0 {
 				scope := tr.Name[:idx]
 				sym := tr.Name[idx+2:]
+				if shouldUnwrap(scope, sym) {
+					tr.Name = sym
+				}
+			} else if idx := strings.LastIndexByte(tr.Name, '.'); idx >= 0 {
+				scope := tr.Name[:idx]
+				sym := tr.Name[idx+1:]
 				if shouldUnwrap(scope, sym) {
 					tr.Name = sym
 				}
@@ -647,6 +661,9 @@ func rewriteFileImports(f *frontend.File, aliases, enumNames, declaredSyms map[s
 				x.Args[i] = rwExpr(a)
 			}
 		case *frontend.FieldExpr:
+			if ident, ok := x.Target.(*frontend.IdentExpr); ok && shouldUnwrap(ident.Name, x.Field) {
+				return &frontend.IdentExpr{Pos: x.Pos, Name: x.Field}
+			}
 			x.Target = rwExpr(x.Target)
 		case *frontend.IndexExpr:
 			x.Target = rwExpr(x.Target)
@@ -666,6 +683,10 @@ func rewriteFileImports(f *frontend.File, aliases, enumNames, declaredSyms map[s
 			if idx := strings.LastIndex(x.TypeName, "::"); idx >= 0 {
 				if shouldUnwrap(x.TypeName[:idx], x.TypeName[idx+2:]) {
 					x.TypeName = x.TypeName[idx+2:]
+				}
+			} else if idx := strings.LastIndexByte(x.TypeName, '.'); idx >= 0 {
+				if shouldUnwrap(x.TypeName[:idx], x.TypeName[idx+1:]) {
+					x.TypeName = x.TypeName[idx+1:]
 				}
 			}
 			for i := range x.Fields {

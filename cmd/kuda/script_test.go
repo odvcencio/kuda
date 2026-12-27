@@ -28,11 +28,11 @@ func TestScriptShebangArgsStdinAndCache(t *testing.T) {
 	scriptPath := filepath.Join(tmp, "hello.kd")
 	scriptSrc := `#!/usr/bin/env -S kuda run
 
-pub fn main() -> i32 uses /io/stdout:wo {
-    let arg: str = if os::argc() > 1 { os::argv(1) } else { "none" };
+pub func main() -> i32 uses /io/stdout:wo {
+    let arg: str = if os.argc() > 1 { os.argv(1) } else { "none" };
     arena scratch(4KiB) {
-        let data: []u8 = io::read_stdin(scratch);
-        let text: str = str::from_bytes(data);
+        let data: []u8 = io.read_stdin(scratch);
+        let text: str = str.from_bytes(data);
         println("arg={} stdin={} len={}", arg, text, data.len);
     }
     return 0;
@@ -111,7 +111,7 @@ pub fn main() -> i32 uses /io/stdout:wo {
 	cmdStdin := exec.Command(bin, "run", "--no-cache", "-")
 	cmdStdin.Dir = repoRoot
 	cmdStdin.Env = env
-	cmdStdin.Stdin = strings.NewReader("pub fn main() -> i32 uses /io/stdout:wo { println(\"FROM_STDIN\"); return 0; }\n")
+	cmdStdin.Stdin = strings.NewReader("pub func main() -> i32 uses /io/stdout:wo { println(\"FROM_STDIN\"); return 0; }\n")
 	var outS, errS bytes.Buffer
 	cmdStdin.Stdout = &outS
 	cmdStdin.Stderr = &errS
@@ -163,21 +163,21 @@ func TestEvalOneLinerAndCapFailClosed(t *testing.T) {
 		t.Fatalf("kuda -e '6 * 7' failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// Zero ambient FS authority: fs::read_file without --uses /fs:ro MUST fail closed.
-	out, errOut, code = runEnv("eval", `arena a(4KiB) { let _x = fs::read_file(a, "/etc/hostname"); }`)
+	// Zero ambient FS authority: fs.read_file without --uses /fs:ro MUST fail closed.
+	out, errOut, code = runEnv("eval", `arena a(4KiB) { let _x = fs.read_file(a, "/etc/hostname"); }`)
 	if code == 0 || (!strings.Contains(errOut, "KD4201") && !strings.Contains(errOut, "/fs")) {
-		t.Fatalf("expected fail-closed capability error for fs::read_file without --uses /fs:ro, got code=%d out=%q err=%q", code, out, errOut)
+		t.Fatalf("expected fail-closed capability error for fs.read_file without --uses /fs:ro, got code=%d out=%q err=%q", code, out, errOut)
 	}
 
 	// Explicitly granted --uses /fs:ro succeeds.
-	out, errOut, code = runEnv("eval", "--uses", "/fs:ro,/io/stdout:wo", `if fs::exists("/etc/hosts") { println("HOSTS_OK"); }`)
+	out, errOut, code = runEnv("eval", "--uses", "/fs:ro,/io/stdout:wo", `if fs.exists("/etc/hosts") { println("HOSTS_OK"); }`)
 	if code != 0 || strings.TrimSpace(out) != "HOSTS_OK" {
 		t.Fatalf("expected eval with --uses /fs:ro to succeed, got code=%d out=%q err=%q", code, out, errOut)
 	}
 
 	// Strictly reject --uses code injection, path traversal, invalid modes, and empty entries (exit 2).
 	for _, bad := range []string{
-		`/io/stdout:wo { println("INJECTED_VIA_USES"); return 0; } fn _dummy() -> i32`,
+		`/io/stdout:wo { println("INJECTED_VIA_USES"); return 0; } func _dummy() -> i32`,
 		`/fs/../etc:ro`,
 		`/fs:exec`,
 		`/io/stdout:wo,`,
@@ -243,7 +243,7 @@ func TestRuntimeFibersCLIAndCacheSeparation(t *testing.T) {
 	prog := filepath.Join(tmp, "fib_cli.kd")
 	src := `pkg fibcli
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     let ch: chan<i64> = chan<i64>(4);
     par {
         ch <- 20;

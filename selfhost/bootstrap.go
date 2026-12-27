@@ -100,17 +100,17 @@ type BootstrapReport struct {
 	Stage2Allocs       []string `json:"stage2_allocs,omitempty"`
 	Stage3Allocs       []string `json:"stage3_allocs,omitempty"`
 
-	NovelProgramOK       bool   `json:"novel_program_ok"`
-	NovelProgramOutput   string `json:"novel_program_output"`
-	NovelProgramBinBytes int    `json:"novel_program_bin_bytes"`
-	ContractTrapOK       bool   `json:"contract_trap_ok"`
-	ContractTrapStderr   string `json:"contract_trap_stderr,omitempty"`
-	DogfoodOK            bool   `json:"dogfood_ok"`
-	DogfoodBinBytes      int    `json:"dogfood_bin_bytes"`
-	DogfoodAllZeroAlloc  bool   `json:"dogfood_all_zero_alloc"`
-	DogfoodFuncCount     int    `json:"dogfood_func_count"`
-	DogfoodOutput        string `json:"dogfood_output,omitempty"`
-	DogfoodWrittenTag    string `json:"dogfood_written_tag,omitempty"`
+	NovelProgramOK       bool    `json:"novel_program_ok"`
+	NovelProgramOutput   string  `json:"novel_program_output"`
+	NovelProgramBinBytes int     `json:"novel_program_bin_bytes"`
+	ContractTrapOK       bool    `json:"contract_trap_ok"`
+	ContractTrapStderr   string  `json:"contract_trap_stderr,omitempty"`
+	DogfoodOK            bool    `json:"dogfood_ok"`
+	DogfoodBinBytes      int     `json:"dogfood_bin_bytes"`
+	DogfoodAllZeroAlloc  bool    `json:"dogfood_all_zero_alloc"`
+	DogfoodFuncCount     int     `json:"dogfood_func_count"`
+	DogfoodOutput        string  `json:"dogfood_output,omitempty"`
+	DogfoodWrittenTag    string  `json:"dogfood_written_tag,omitempty"`
 	DogfoodEmitMs        float64 `json:"dogfood_emit_ms"`
 	DogfoodCompileMs     float64 `json:"dogfood_compile_ms"`
 
@@ -141,17 +141,17 @@ pub enum OpKind : i32 {
     Sum = 2,
 }
 
-pub fn push_trace(d: i64) -> void {
+pub func push_trace(d: i64) -> void {
     trace_val = trace_val * 10 + d;
 }
 
 @requires(n > 0)
 @requires("d != 0")
-pub fn checked_scale(n: i32, d: i32) -> i64 {
+pub func checked_scale(n: i32, d: i32) -> i64 {
     return ((n as i64) * 10) / (d as i64);
 }
 
-pub fn test_defer(flag: i32) -> i64 {
+pub func test_defer(flag: i32) -> i64 {
     defer push_trace(1);
     defer push_trace(2);
     {
@@ -165,9 +165,9 @@ pub fn test_defer(flag: i32) -> i64 {
     return 0;
 }
 
-pub fn fib_iter(n: i32) -> i64 {
-    let mut a: i64 = 0;
-    let mut b: i64 = 1;
+pub func fib_iter(n: i32) -> i64 {
+    var a: i64 = 0;
+    var b: i64 = 1;
     for i in 0..n {
         let next = a + b;
         a = b;
@@ -176,11 +176,11 @@ pub fn fib_iter(n: i32) -> i64 {
     return a;
 }
 
-pub fn eval_op(op: OpKind, n: i32) -> i64 {
-    let mut out: i64 = 0;
+pub func eval_op(op: OpKind, n: i32) -> i64 {
+    var out: i64 = 0;
     match op {
-        OpKind::Fib => { out = fib_iter(n); }
-        OpKind::Sum => {
+        OpKind.Fib => { out = fib_iter(n); }
+        OpKind.Sum => {
             for i in 1..n {
                 out = out + (i as i64);
             }
@@ -189,17 +189,17 @@ pub fn eval_op(op: OpKind, n: i32) -> i64 {
     return out;
 }
 
-pub fn main() -> i32 {
-    var nums: [4]i64 = null;
-    nums[0] = eval_op(OpKind::Fib, 10);
-    nums[1] = eval_op(OpKind::Fib, 15);
-    nums[2] = eval_op(OpKind::Sum, 11);
+pub func main() -> i32 {
+    var nums: [4]i64;
+    nums[0] = eval_op(OpKind.Fib, 10);
+    nums[1] = eval_op(OpKind.Fib, 15);
+    nums[2] = eval_op(OpKind.Sum, 11);
     let pkt = PairPacket.{ value: 42u32 };
     nums[3] = (pkt.id as i64) * 100 + (pkt.value as i64);
 
     let dval = test_defer(1);
     let sval = checked_scale(10, 2);
-    let mut arena_ok: i64 = 0;
+    var arena_ok: i64 = 0;
     arena scratch(BASE_ARENA) {
         let b1 = scratch.alloc_zeroed(64);
         let b2 = scratch.alloc_bytes(32);
@@ -235,11 +235,11 @@ const defaultNovelExpectedStdout = "fib10=55 fib15=610 sum10=55 pkt=742 defer=93
 const defaultContractTrapProgram = `module contract_trap_test;
 
 @requires(n > 0)
-pub fn positive_double(n: i32) -> i32 {
+pub func positive_double(n: i32) -> i32 {
     return n * 2;
 }
 
-pub fn main() -> i32 {
+pub func main() -> i32 {
     return positive_double(0);
 }
 `
@@ -256,47 +256,47 @@ pub enum ScanState : u8 {
     Failed = 4,
 }
 
-pub fn main() -> i32 {
-    if os::argc() < 4 {
+pub func main() -> i32 {
+    if os.argc() < 4 {
         eprintln("usage: kdgrep <pattern> <in_file> <out_file>");
         return 2;
     }
-    let pattern: str = os::argv(1);
-    let in_path: str = os::argv(2);
-    let out_path: str = os::argv(3);
+    let pattern: str = os.argv(1);
+    let in_path: str = os.argv(2);
+    let out_path: str = os.argv(3);
 
-    if !fs::exists(in_path) {
+    if !fs.exists(in_path) {
         return 3;
     }
 
-    let mut st: ScanState = ScanState_initial();
+    var st: ScanState = ScanState_initial();
     assert(ScanState_state_count() == 5u32);
     assert(!ScanState_is_terminal(st));
-    assert(ScanState_can_transition(ScanState::Idle, ScanState::Scanning));
-    assert(!ScanState_can_transition(ScanState::Idle, ScanState::Matched));
-    let bad = ScanState_transition(ScanState::Idle, ScanState::Matched);
+    assert(ScanState_can_transition(ScanState.Idle, ScanState.Scanning));
+    assert(!ScanState_can_transition(ScanState.Idle, ScanState.Matched));
+    let bad = ScanState_transition(ScanState.Idle, ScanState.Matched);
     assert(bad.is_err());
 
-    st = ScanState_transition(st, ScanState::Scanning)?;
-    let mut matches: i64 = 0;
-    let mut lines: i64 = 0;
+    st = ScanState_transition(st, ScanState.Scanning)?;
+    var matches: i64 = 0;
+    var lines: i64 = 0;
 
     arena scratch(64KiB) {
-        let mut first_tag: str = "";
-        let raw: []u8 = fs::read_file(scratch, in_path)?;
-        let text: str = str::from_bytes(raw);
-        let mut off: usize = 0;
+        var first_tag: str = "";
+        let raw: []u8 = fs.read_file(scratch, in_path)?;
+        let text: str = str.from_bytes(raw);
+        var off: usize = 0;
         while off < text.len {
-            let line: str = str::split_line(text, off);
+            let line: str = str.split_line(text, off);
             lines += 1;
-            if str::contains(line, pattern) {
-                st = ScanState_transition(st, ScanState::Matched)?;
+            if str.contains(line, pattern) {
+                st = ScanState_transition(st, ScanState.Matched)?;
                 matches += 1;
                 if matches == 1 && line.len >= 5usize {
-                    first_tag = str::slice(line, 0, 5);
+                    first_tag = str.slice(line, 0, 5);
                 }
                 println("MATCH {}: {}", lines, line);
-                st = ScanState_transition(st, ScanState::Scanning)?;
+                st = ScanState_transition(st, ScanState.Scanning)?;
             }
             off = off + line.len;
             if off < text.len && text[off] == 13 {
@@ -306,11 +306,11 @@ pub fn main() -> i32 {
                 off = off + 1;
             }
         }
-        st = ScanState_transition(st, ScanState::Done)?;
+        st = ScanState_transition(st, ScanState.Done)?;
         assert(ScanState_is_terminal(st));
-        let wrote: usize = fs::write_file(out_path, str::as_bytes(first_tag))?;
+        let wrote: usize = fs.write_file(out_path, str.as_bytes(first_tag))?;
         assert(wrote == first_tag.len);
-        assert(fs::exists(out_path));
+        assert(fs.exists(out_path));
     }
 
     println("SUMMARY lines={} matches={} states={} terminal={}", lines, matches, ScanState_state_count(), ScanState_is_terminal(st));
@@ -629,9 +629,9 @@ func RunBootstrap(ctx context.Context, opts BootstrapOptions) (*BootstrapReport,
 			name string
 			src  string
 		}{
-			{"syntax", "pub fn broken( -> i32 { return 1; }\n"},
-			{"undefined_ident", "pub fn main() -> i32 { return missing_var; }\n"},
-			{"wire_size_mismatch", "@wire(size = 4, align = 4)\npub struct Bad { a: u32, b: u32 }\npub fn main() -> i32 { return 0; }\n"},
+			{"syntax", "pub func broken( -> i32 { return 1; }\n"},
+			{"undefined_ident", "pub func main() -> i32 { return missing_var; }\n"},
+			{"wire_size_mismatch", "@wire(size = 4, align = 4)\npub struct Bad { a: u32, b: u32 }\npub func main() -> i32 { return 0; }\n"},
 		}
 		allOK := true
 		for _, tc := range negCases {

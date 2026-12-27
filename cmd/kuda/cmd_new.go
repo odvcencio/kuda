@@ -45,14 +45,13 @@ func scaffoldScript(path string, force bool) error {
 	}
 	const src = `#!/usr/bin/env -S kuda run
 
-pub fn main() -> i32 uses /io/stdout:wo {
-    let argc: usize = os::argc();
+func main() ! uses /io/stdout:wo {
+    let argc: usize = os.argc()
     if argc > 1 {
-        println("hello, {}", os::argv(1));
+        println("hello, {os.argv(1)}")
     } else {
-        println("hello from kuda script");
+        println("hello from kuda script")
     }
-    return 0;
 }
 `
 	if err := os.WriteFile(path, []byte(src), 0o755); err != nil {
@@ -128,19 +127,19 @@ func scaffoldProject(dir, rawName, tmpl string, force bool) error {
 		mainSrc = fmt.Sprintf(`// %s — Kuda CLI project
 pkg %s
 
-import std::core
+import std.core
 
-pub fn compute_answer(x: i64) -> i64 {
-    return core::clamp_i64(x, 0, 100);
+pub func compute_answer(x: i64) -> i64 {
+    return core.clamp_i64(x, 0, 100)
 }
 
-pub fn main() -> i32 {
-    let ans: i64 = compute_answer(42);
-    println(ans);
+pub func main() -> i32 {
+    let ans: i64 = compute_answer(42)
+    println(ans)
     if ans == 42 {
-        return 0;
+        return 0
     }
-    return 1;
+    return 1
 }
 `, pkgName, pkgName)
 
@@ -163,24 +162,24 @@ pub struct PacketHeader {
 }
 
 @assert_fact(allocates == none)
-pub fn main() -> i32 uses /fs/workspace:ro, /clock:ro {
+pub func main() -> i32 uses /fs/workspace:ro, /clock:ro {
     let hdr: PacketHeader = PacketHeader.{
         opcode: 1,
         seq: 1,
         payload_size: 0,
         status: 0,
         flags: 0,
-    };
-    let budget: Bytes = 64KiB;
+    }
+    let budget: Bytes = 64KiB
     arena scratch(4KiB) {
-        let buf = scratch.alloc_zeroed(32);
-        assert(buf.len == 32);
+        let buf = scratch.alloc_zeroed(32)
+        assert(buf.len == 32)
     }
-    println("CELL_OK");
+    println("CELL_OK")
     if hdr.magic == 0x4b554441 && budget.as_u64() == 65536 && @sizeof(PacketHeader) == 24 {
-        return 0;
+        return 0
     }
-    return 1;
+    return 1
 }
 `, pkgName, pkgName)
 
@@ -200,19 +199,19 @@ pub fn main() -> i32 uses /fs/workspace:ro, /clock:ro {
 
   @requires(count < 10 && !locked)
   @ensures(count == old(count) + 1)
-  fn increment() {
-    count = count + 1;
+  func increment() {
+    count = count + 1
   }
 
   @requires(count > 0 && !locked)
   @ensures(count == old(count) - 1)
-  fn decrement() {
-    count = count - 1;
+  func decrement() {
+    count = count - 1
   }
 
-  fn reset() {
+  func reset() {
     if (!locked) {
-      count = 0;
+      count = 0
     }
   }
 
@@ -236,30 +235,30 @@ pub fn main() -> i32 uses /fs/workspace:ro, /clock:ro {
 pkg %s
 
 @assert_fact(allocates == none)
-pub fn dot_f64(a: []f64, b: []f64) -> f64 {
-    let mut n = a.len;
+pub func dot_f64(a: []f64, b: []f64) -> f64 {
+    var n = a.len
     if b.len < n {
-        n = b.len;
+        n = b.len
     }
-    let mut acc: f64 = 0.0f64;
+    var acc: f64 = 0.0f64
     for i in 0..n {
-        acc = acc + a[i] * b[i];
+        acc = acc + a[i] * b[i]
     }
-    return acc;
+    return acc
 }
 
-pub fn main() -> i32 {
-    let a: [4]f64 = [1.0f64, 2.0f64, 3.0f64, 4.0f64];
-    let b: [4]f64 = [2.0f64, 0.5f64, 1.0f64, 3.0f64];
-    let mut acc: f64 = 0.0f64;
+pub func main() -> i32 {
+    let a: [4]f64 = [1.0f64, 2.0f64, 3.0f64, 4.0f64]
+    let b: [4]f64 = [2.0f64, 0.5f64, 1.0f64, 3.0f64]
+    var acc: f64 = 0.0f64
     for i in 0..4 {
-        acc = acc + a[i] * b[i];
+        acc = acc + a[i] * b[i]
     }
-    println(acc);
+    println(acc)
     if acc > 17.9f64 && acc < 18.1f64 {
-        return 0;
+        return 0
     }
-    return 1;
+    return 1
 }
 `, pkgName, pkgName)
 
@@ -284,18 +283,18 @@ pub struct BVHNode {
 
 @target(c23, wasm32)
 @assert_fact(allocates == none)
-pub fn frustum_extent(scale: f32, bias: f32) -> u32 {
-    let v: vec4f = simd::fma(simd::splat(scale), simd::splat(2.0f32), simd::splat(bias));
-    return v.x as u32;
+pub func frustum_extent(scale: f32, bias: f32) -> u32 {
+    let v: vec4f = simd.fma(simd.splat(scale), simd.splat(2.0f32), simd.splat(bias))
+    return v.x as u32
 }
 
-pub fn main() -> i32 {
-    let e: u32 = frustum_extent(3.0f32, 1.0f32);
-    println(e);
+pub func main() -> i32 {
+    let e: u32 = frustum_extent(3.0f32, 1.0f32)
+    println(e)
     if e == 7 && @sizeof(BVHNode) == 32 {
-        return 0;
+        return 0
     }
-    return 1;
+    return 1
 }
 `, pkgName, pkgName)
 

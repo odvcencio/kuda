@@ -462,6 +462,7 @@ func isValidRFC1123Subdomain(s string) bool {
 func sanitizeK8sName(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	s = strings.ReplaceAll(s, "::", "-")
+	s = strings.ReplaceAll(s, ".", "-")
 	s = strings.ReplaceAll(s, "_", "-")
 	var b strings.Builder
 	prevDash := false

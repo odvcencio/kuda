@@ -665,9 +665,9 @@ func checkUnbudgetedDiskWrite(filename string, fn *frontend.FnDecl) []Finding {
 	var writePos *frontend.CallExpr
 	walkKDCalls(fn.Body, func(call *frontend.CallExpr, calleeName string, _ int) {
 		switch calleeName {
-		case "disk::set_write_budget":
+		case "disk.set_write_budget", "disk::set_write_budget":
 			hasSetBudget = true
-		case "fs::write_file":
+		case "fs.write_file", "fs::write_file":
 			if writePos == nil {
 				writePos = call
 			}
@@ -681,8 +681,8 @@ func checkUnbudgetedDiskWrite(filename string, fn *frontend.FnDecl) []Finding {
 			File:     filename,
 			Line:     writePos.Pos.Line,
 			Col:      writePos.Pos.Col,
-			Message:  fmt.Sprintf("pub fn %q calls fs::write_file without @budget(disk_write=...) or disk::set_write_budget", fn.Name),
-			Hint:     "Add @budget(disk_write = <size>) on the function or call disk::set_write_budget(<size>) before writing.",
+			Message:  fmt.Sprintf("pub func %q calls fs.write_file without @budget(disk_write=...) or disk.set_write_budget", fn.Name),
+			Hint:     "Add @budget(disk_write = <size>) on the function or call disk.set_write_budget(<size>) before writing.",
 		}}
 	}
 	return nil
@@ -717,6 +717,8 @@ func checkUnusedImports(filename string, file *frontend.File) []Finding {
 			p := strings.TrimSuffix(imp.Path, ".kd")
 			if idx := strings.LastIndex(p, "::"); idx >= 0 {
 				qual = p[idx+2:]
+			} else if idx := strings.LastIndexByte(p, '.'); idx >= 0 {
+				qual = p[idx+1:]
 			} else if idx := strings.LastIndex(p, "/"); idx >= 0 {
 				qual = p[idx+1:]
 			} else {
@@ -751,6 +753,8 @@ func collectUsedSymbols(file *frontend.File) map[string]bool {
 			used[tr.Name] = true
 			if idx := strings.Index(tr.Name, "::"); idx >= 0 {
 				used[tr.Name[:idx]] = true
+			} else if idx := strings.IndexByte(tr.Name, '.'); idx >= 0 {
+				used[tr.Name[:idx]] = true
 			}
 		}
 		walkType(tr.Elem)
@@ -767,6 +771,8 @@ func collectUsedSymbols(file *frontend.File) map[string]bool {
 		if p.EnumName != "" {
 			used[p.EnumName] = true
 			if idx := strings.Index(p.EnumName, "::"); idx >= 0 {
+				used[p.EnumName[:idx]] = true
+			} else if idx := strings.IndexByte(p.EnumName, '.'); idx >= 0 {
 				used[p.EnumName[:idx]] = true
 			}
 		}
@@ -853,9 +859,13 @@ func collectUsedSymbols(file *frontend.File) map[string]bool {
 			used[x.FullName()] = true
 			if idx := strings.Index(x.Scope, "::"); idx >= 0 {
 				used[x.Scope[:idx]] = true
+			} else if idx := strings.IndexByte(x.Scope, '.'); idx >= 0 {
+				used[x.Scope[:idx]] = true
 			}
 			if idx := strings.LastIndex(x.Scope, "::"); idx >= 0 {
 				used[x.Scope[idx+2:]] = true
+			} else if idx := strings.LastIndexByte(x.Scope, '.'); idx >= 0 {
+				used[x.Scope[idx+1:]] = true
 			}
 		case *frontend.UnaryExpr:
 			walkExpr(x.Operand)

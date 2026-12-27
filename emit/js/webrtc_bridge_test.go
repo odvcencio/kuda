@@ -67,9 +67,9 @@ func TestEmitWebRTCBridgeBudgetAuditAndLiveNodeLoopback(t *testing.T) {
 	stepKD := `
 pkg rtc_step_demo
 
-pub fn step_hash(h: u64, frame: u32, ax: i16, ay: i16, buttons: u16) -> u64 {
+pub func step_hash(h: u64, frame: u32, ax: i16, ay: i16, buttons: u16) -> u64 {
     let prime: u64 = 1099511628211;
-    let mut x: u64 = (h ^ (frame as u64)) * prime;
+    var x: u64 = (h ^ (frame as u64)) * prime;
     x = (x ^ ((buttons & 255) as u64)) * prime;
     x = (x ^ ((ax & 255) as u64)) * prime;
     x = (x ^ ((ay & 255) as u64)) * prime;

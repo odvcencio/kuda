@@ -15,7 +15,7 @@ func FormatKDM(src []byte) ([]byte, error) {
 	if file.Package != "" {
 		b.WriteString("package ")
 		b.WriteString(file.Package)
-		b.WriteString(";\n")
+		b.WriteByte('\n')
 	}
 	if len(file.Imports) > 0 {
 		if b.Len() > 0 {
@@ -28,7 +28,7 @@ func FormatKDM(src []byte) ([]byte, error) {
 				b.WriteString(" = ")
 			}
 			b.WriteString(quoteStr(imp.Path))
-			b.WriteString(";\n")
+			b.WriteByte('\n')
 		}
 	}
 	if len(file.Uses) > 0 {
@@ -42,7 +42,7 @@ func FormatKDM(src []byte) ([]byte, error) {
 			}
 			b.WriteString(u.String())
 		}
-		b.WriteString(";\n")
+		b.WriteByte('\n')
 	}
 	for _, act := range file.Actions {
 		if b.Len() > 0 {
@@ -73,7 +73,7 @@ func writeFmtAction(b *bytes.Buffer, act *ActionDecl) {
 	if act.Pub {
 		b.WriteString("pub ")
 	}
-	b.WriteString("@action fn ")
+	b.WriteString("@action func ")
 	b.WriteString(act.Name)
 	b.WriteByte('(')
 	for i, p := range act.Params {
@@ -90,6 +90,8 @@ func writeFmtAction(b *bytes.Buffer, act *ActionDecl) {
 	if act.RetType != "" {
 		b.WriteString(" -> ")
 		b.WriteString(act.RetType)
+	} else if act.Fallible {
+		b.WriteString(" !")
 	}
 	if len(act.Uses) > 0 {
 		b.WriteString(" uses ")
@@ -175,7 +177,7 @@ func writeFmtDecl(b *bytes.Buffer, d IslandDecl, indent int) {
 			b.WriteString(" = ")
 			b.WriteString(FormatExpr(x.Init))
 		}
-		b.WriteString(";\n")
+		b.WriteByte('\n')
 	case *DerivedDecl:
 		b.WriteString(ind)
 		b.WriteString("derived ")
@@ -186,7 +188,7 @@ func writeFmtDecl(b *bytes.Buffer, d IslandDecl, indent int) {
 		}
 		b.WriteString(" = ")
 		b.WriteString(FormatExpr(x.Expr))
-		b.WriteString(";\n")
+		b.WriteByte('\n')
 	case *InvariantDecl:
 		b.WriteString(ind)
 		b.WriteString("@invariant(")
@@ -215,7 +217,7 @@ func writeFmtDecl(b *bytes.Buffer, d IslandDecl, indent int) {
 		if x.Pub {
 			b.WriteString("pub ")
 		}
-		b.WriteString("fn ")
+		b.WriteString("func ")
 		b.WriteString(x.Name)
 		b.WriteByte('(')
 		for i, p := range x.Params {
@@ -232,6 +234,8 @@ func writeFmtDecl(b *bytes.Buffer, d IslandDecl, indent int) {
 		if x.RetType != "" {
 			b.WriteString(" -> ")
 			b.WriteString(x.RetType)
+		} else if x.Fallible {
+			b.WriteString(" !")
 		}
 		if len(x.Uses) > 0 {
 			b.WriteString(" uses ")
@@ -256,9 +260,10 @@ func writeFmtStmt(b *bytes.Buffer, st Stmt, indent int) {
 	switch x := st.(type) {
 	case *LetStmt:
 		b.WriteString(ind)
-		b.WriteString("let ")
 		if x.Mutable {
-			b.WriteString("mut ")
+			b.WriteString("var ")
+		} else {
+			b.WriteString("let ")
 		}
 		b.WriteString(x.Name)
 		if x.TypeName != "" {
@@ -269,7 +274,17 @@ func writeFmtStmt(b *bytes.Buffer, st Stmt, indent int) {
 			b.WriteString(" = ")
 			b.WriteString(FormatExpr(x.Init))
 		}
-		b.WriteString(";\n")
+		b.WriteByte('\n')
+	case *GuardStmt:
+		b.WriteString(ind)
+		b.WriteString("guard ")
+		b.WriteString(FormatExpr(x.Cond))
+		b.WriteString(" else {\n")
+		for _, s := range x.Else {
+			writeFmtStmt(b, s, indent+1)
+		}
+		b.WriteString(ind)
+		b.WriteString("}\n")
 	case *AssignStmt:
 		b.WriteString(ind)
 		b.WriteString(x.Target)
@@ -277,7 +292,7 @@ func writeFmtStmt(b *bytes.Buffer, st Stmt, indent int) {
 		b.WriteString(x.Op)
 		b.WriteByte(' ')
 		b.WriteString(FormatExpr(x.Val))
-		b.WriteString(";\n")
+		b.WriteByte('\n')
 	case *IfStmt:
 		b.WriteString(ind)
 		writeFmtIfStmt(b, x, indent)
@@ -289,11 +304,11 @@ func writeFmtStmt(b *bytes.Buffer, st Stmt, indent int) {
 			b.WriteByte(' ')
 			b.WriteString(FormatExpr(x.Val))
 		}
-		b.WriteString(";\n")
+		b.WriteByte('\n')
 	case *ExprStmt:
 		b.WriteString(ind)
 		b.WriteString(FormatExpr(x.Expr))
-		b.WriteString(";\n")
+		b.WriteByte('\n')
 	}
 }
 

@@ -1150,6 +1150,29 @@ func coerceGoExpr(e ir.Expr, dstTy ir.Type, sc *goFuncScope) string {
 	return raw
 }
 
+func renderGoZeroValue(t ir.Type, ctx *emitContext) string {
+	switch t.Kind {
+	case ir.TypeBool:
+		return "false"
+	case ir.TypeI8, ir.TypeI16, ir.TypeI32, ir.TypeI64, ir.TypeIsize,
+		ir.TypeU8, ir.TypeU16, ir.TypeU32, ir.TypeU64, ir.TypeUsize,
+		ir.TypeDuration, ir.TypeBytes, ir.TypeMoney, ir.TypeFid:
+		return "0"
+	case ir.TypeF32, ir.TypeF64:
+		return "0"
+	case ir.TypeStr:
+		return `""`
+	case ir.TypeStruct, ir.TypeArray, ir.TypeOptional, ir.TypeResult,
+		ir.TypeVec4f, ir.TypeVec4i, ir.TypeVec16u8, ir.TypeMat4f, ir.TypeEnum:
+		if ctx != nil {
+			return goTypeString(t, ctx) + "{}"
+		}
+		return "0"
+	default:
+		return "nil"
+	}
+}
+
 func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 	if e == nil {
 		return "0"
@@ -1185,7 +1208,7 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 		return fmt.Sprintf("[]byte{%s}", strings.Join(elems, ", "))
 
 	case *ir.ConstNull:
-		return "nil"
+		return renderGoZeroValue(ex.Ty, sc.ctx)
 
 	case *ir.LocalGet:
 		if v, ok := sc.localVars[ex.LocalID]; ok {

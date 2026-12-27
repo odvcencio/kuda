@@ -24,7 +24,7 @@ func TestKudaGrammarParsesScene3DSource(t *testing.T) {
 	if len(src) == 0 {
 		t.Fatal("empty embedded scene3d.kd")
 	}
-	root, w, err := walk.ParseFromBlob(grammar.LanguageName, grammar.Blob(), src)
+	root, w, err := walk.ParseFromBlob(grammar.LanguageName, grammar.Blob(), frontend.InsertSemicolons(src))
 	if err != nil {
 		t.Fatalf("walk.ParseFromBlob(scene3d.kd) failed: %v", err)
 	}

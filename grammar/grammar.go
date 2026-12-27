@@ -61,14 +61,14 @@ func Grammar() *gg.Grammar {
 		gg.Sym("annotated_item"),
 	))
 
-	// pkg foo.bar or pkg foo::bar (also accepts module foo.bar / module foo::bar)
+	// pkg foo.bar (also accepts module foo.bar)
 	g.Define("pkg_decl", gg.Seq(
 		gg.Choice(gg.Str("pkg"), gg.Str("module")),
-		gg.Field("name", gg.Sym("_module_path")),
+		gg.Field("name", gg.Sym("_path")),
 		gg.Optional(gg.Str(";")),
 	))
 
-	// import foo.bar, import foo.bar.{a, b}, import foo::bar, import foo::bar::{a, b}, import "path" as alias
+	// import foo.bar, import foo.bar.{a, b}, import "path" as alias
 	g.Define("import_decl", gg.Seq(
 		gg.Str("import"),
 		gg.Choice(
@@ -84,12 +84,9 @@ func Grammar() *gg.Grammar {
 		gg.Optional(gg.Sym("_import_tail")),
 	))
 
-	g.Define("_import_tail", gg.Seq(
-		gg.Choice(gg.Str("::"), gg.Str(".")),
-		gg.Choice(
-			gg.Seq(gg.Sym("identifier"), gg.Optional(gg.Sym("_import_tail"))),
-			gg.Seq(gg.Str("{"), commaSep1Trail("_import_names", gg.Sym("identifier")), gg.Str("}")),
-		),
+	g.Define("_import_tail", gg.Choice(
+		gg.Seq(gg.Str("."), gg.Sym("identifier"), gg.Optional(gg.Sym("_import_tail"))),
+		gg.Seq(gg.Str(".{"), commaSep1Trail("_import_names", gg.Sym("identifier")), gg.Str("}")),
 	))
 
 	// Factored attributes + optional pub for strictly GLR=0 top-level declarations
@@ -191,13 +188,21 @@ func Grammar() *gg.Grammar {
 		gg.Str(";"),
 	))
 
-	// var NAME: Type [= expr]; (module-level global; zero-init when initializer omitted)
+	// var NAME: Type [= expr]; | var NAME = expr; (module-level global; zero-init when initializer omitted)
 	g.Define("global_decl", gg.Seq(
 		gg.Str("var"),
 		gg.Field("name", gg.Sym("identifier")),
-		gg.Str(":"),
-		gg.Field("type", gg.Sym("_type")),
-		gg.Optional(gg.Seq(gg.Str("="), gg.Field("value", gg.Sym("_expr")))),
+		gg.Choice(
+			gg.Seq(
+				gg.Str(":"),
+				gg.Field("type", gg.Sym("_type")),
+				gg.Optional(gg.Seq(gg.Str("="), gg.Field("value", gg.Sym("_expr")))),
+			),
+			gg.Seq(
+				gg.Str("="),
+				gg.Field("value", gg.Sym("_expr")),
+			),
+		),
 		gg.Str(";"),
 	))
 
@@ -364,7 +369,7 @@ func Grammar() *gg.Grammar {
 	))
 
 	g.Define("fn_decl", gg.Seq(
-		gg.Str("fn"),
+		gg.Str("func"),
 		gg.Optional(gg.Seq(
 			gg.Str("("),
 			gg.Field("receiver", gg.Sym("param")),
@@ -387,7 +392,7 @@ func Grammar() *gg.Grammar {
 	g.Define("extern_decl", gg.Seq(
 		gg.Str("extern"),
 		gg.Optional(gg.Field("abi", gg.Sym("string_literal"))),
-		gg.Str("fn"),
+		gg.Str("func"),
 		gg.Field("name", gg.Sym("identifier")),
 		gg.Field("params", gg.Sym("param_list")),
 		gg.Optional(gg.Seq(gg.Str("->"), gg.Field("return_type", gg.Sym("_type")))),
@@ -560,11 +565,18 @@ func Grammar() *gg.Grammar {
 
 	g.Define("let_stmt", gg.Seq(
 		gg.Str("let"),
-		gg.Optional(gg.Field("mutable", gg.Str("mut"))),
 		gg.Field("name", gg.Sym("_var_ident")),
-		gg.Optional(gg.Seq(gg.Str(":"), gg.Field("type", gg.Sym("_type")))),
-		gg.Str("="),
-		gg.Field("value", gg.Sym("_expr")),
+		gg.Choice(
+			gg.Seq(
+				gg.Str(":"),
+				gg.Field("type", gg.Sym("_type")),
+				gg.Optional(gg.Seq(gg.Str("="), gg.Field("value", gg.Sym("_expr")))),
+			),
+			gg.Seq(
+				gg.Str("="),
+				gg.Field("value", gg.Sym("_expr")),
+			),
+		),
 		gg.Str(";"),
 	))
 
@@ -816,7 +828,10 @@ func Grammar() *gg.Grammar {
 	g.Define("wildcard_pattern", gg.Str("_"))
 
 	g.Define("variant_pattern", gg.Seq(
-		gg.Field("variant", gg.Sym("scoped_identifier")),
+		gg.Field("variant", gg.Choice(
+			gg.Sym("scoped_identifier"),
+			gg.Sym("dot_enum_expr"),
+		)),
 		gg.Optional(gg.Choice(
 			gg.Seq(gg.Str("("), commaSep1("_pat_tuple", gg.Sym("_single_pattern")), gg.Str(")")),
 			gg.Seq(gg.Str("{"), commaSep1("_pat_fields", gg.Sym("identifier")), gg.Str("}")),
@@ -920,7 +935,6 @@ func Grammar() *gg.Grammar {
 	// Primary expressions & built-in low-level intrinsics
 	g.Define("_primary_expr", gg.Choice(
 		gg.Sym("_var_ident"),
-		gg.Sym("scoped_identifier"),
 		gg.Sym("dot_enum_expr"),
 		gg.Sym("_literal"),
 		gg.Sym("chan_expr"),
@@ -949,12 +963,12 @@ func Grammar() *gg.Grammar {
 		gg.Str(")"),
 	))
 
-	g.Define("struct_literal", gg.Seq(
-		gg.Field("type", gg.Sym("_path")),
+	g.Define("struct_literal", gg.PrecLeft(14, gg.Seq(
+		gg.Field("type", gg.Sym("_non_block_expr")),
 		gg.Str(".{"),
 		commaSepTrail("_struct_inits", gg.Sym("field_init")),
 		gg.Str("}"),
-	))
+	)))
 
 	g.Define("field_init", gg.Seq(
 		gg.Field("name", gg.Sym("identifier")),
@@ -1006,19 +1020,7 @@ func Grammar() *gg.Grammar {
 		gg.Str(")"),
 	))
 
-	// Paths & Identifiers
-	g.Define("_module_path", gg.Choice(
-		gg.Sym("identifier"),
-		gg.Sym("scoped_identifier"),
-		gg.Sym("dotted_identifier"),
-	))
-
-	g.Define("dotted_identifier", gg.PrecLeft(15, gg.Seq(
-		gg.Field("scope", gg.Choice(gg.Sym("identifier"), gg.Sym("dotted_identifier"))),
-		gg.Str("."),
-		gg.Field("name", gg.Sym("identifier")),
-	)))
-
+	// Paths & Identifiers (unified dot-separated paths)
 	g.Define("_path", gg.Choice(
 		gg.Sym("identifier"),
 		gg.Sym("scoped_identifier"),
@@ -1026,7 +1028,7 @@ func Grammar() *gg.Grammar {
 
 	g.Define("scoped_identifier", gg.PrecLeft(15, gg.Seq(
 		gg.Field("scope", gg.Sym("_path")),
-		gg.Str("::"),
+		gg.Str("."),
 		gg.Field("name", gg.Sym("identifier")),
 	)))
 

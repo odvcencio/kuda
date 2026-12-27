@@ -199,8 +199,8 @@ var kdmDirectiveDocs = map[string]string{
 	"requires":   "`@requires(expr)` — Handler precondition contract verified before transitions execute.",
 	"ensures":    "`@ensures(expr)` — Handler postcondition contract supporting `old(signal)` pre-state references.",
 	"old":        "`old(signal)` — Pre-transition value of a reactive signal inside `@ensures(...)`.",
-	"signal":     "`signal name: Type = init;` — Reactive state inside an `@island` component.",
-	"derived":    "`derived name: Type = expr;` — Reactive derived binding inside an `@island` component.",
+	"signal":     "`signal name: Type = init` — Reactive state inside an `@island` component.",
+	"derived":    "`derived name: Type = expr` — Reactive derived binding inside an `@island` component.",
 }
 
 var kdmTagDocs = map[string]string{
@@ -313,7 +313,7 @@ func formatKDMComponentHover(doc *openDoc, comp *kdm.ComponentDecl) string {
 				nFn++
 			}
 		}
-		fmt.Fprintf(&b, "\n\n**@island**: `%d` signal(s), `%d` derived, `%d` fn handler(s)", nSig, nDer, nFn)
+		fmt.Fprintf(&b, "\n\n**@island**: `%d` signal(s), `%d` derived, `%d` func handler(s)", nSig, nDer, nFn)
 		if cp := doc.kdmProofs[comp.Name]; cp != nil {
 			if cp.Verified {
 				exhaustLabel := "bounded"
@@ -354,11 +354,11 @@ func kdmHover(doc *openDoc, pos Position) *Hover {
 				switch x := d.(type) {
 				case *kdm.SignalDecl:
 					if x.Name == word {
-						return makeH(fmt.Sprintf("```kdm\nsignal %s: %s = %s;\n```\n\nReactive signal in `@island %s` (`%s:%d`).", x.Name, x.TypeName, kdm.FormatExpr(x.Init), comp.Name, doc.path, x.Span.Line))
+						return makeH(fmt.Sprintf("```kdm\nsignal %s: %s = %s\n```\n\nReactive signal in `@island %s` (`%s:%d`).", x.Name, x.TypeName, kdm.FormatExpr(x.Init), comp.Name, doc.path, x.Span.Line))
 					}
 				case *kdm.DerivedDecl:
 					if x.Name == word {
-						return makeH(fmt.Sprintf("```kdm\nderived %s: %s = %s;\n```\n\nDerived reactive binding in `@island %s` (`%s:%d`).", x.Name, x.TypeName, kdm.FormatExpr(x.Expr), comp.Name, doc.path, x.Span.Line))
+						return makeH(fmt.Sprintf("```kdm\nderived %s: %s = %s\n```\n\nDerived reactive binding in `@island %s` (`%s:%d`).", x.Name, x.TypeName, kdm.FormatExpr(x.Expr), comp.Name, doc.path, x.Span.Line))
 					}
 				case *kdm.FnDecl:
 					if x.Name == word {
@@ -378,7 +378,7 @@ func kdmHover(doc *openDoc, pos Position) *Hover {
 							}
 							usesStr = " uses " + strings.Join(us, ", ")
 						}
-						return makeH(fmt.Sprintf("```kdm\nfn %s(%s) -> %s%s\n```\n\nHandler inside `%s` (`%s:%d`).", x.Name, strings.Join(ps, ", "), ret, usesStr, comp.Name, doc.path, x.Span.Line))
+						return makeH(fmt.Sprintf("```kdm\nfunc %s(%s) -> %s%s\n```\n\nHandler inside `%s` (`%s:%d`).", x.Name, strings.Join(ps, ", "), ret, usesStr, comp.Name, doc.path, x.Span.Line))
 					}
 				}
 			}
@@ -495,7 +495,7 @@ func kdmCompletion(doc *openDoc, pos Position) CompletionList {
 	} {
 		add(CompletionItem{Label: tag.label, Kind: 7, Detail: "built-in .kdm tag", InsertText: tag.insert})
 	}
-	for _, kw := range []string{"package", "import", "uses", "pub", "component", "signal", "derived", "fn", "let", "mut", "if", "else", "return"} {
+	for _, kw := range []string{"package", "import", "uses", "pub", "component", "signal", "derived", "func", "let", "var", "mut", "if", "else", "guard", "return"} {
 		add(CompletionItem{Label: kw, Kind: 14, Detail: "keyword"})
 	}
 	if doc.kdmFile != nil {
@@ -508,7 +508,7 @@ func kdmCompletion(doc *openDoc, pos Position) CompletionList {
 				case *kdm.DerivedDecl:
 					add(CompletionItem{Label: x.Name, Kind: 21, Detail: "derived: " + x.TypeName})
 				case *kdm.FnDecl:
-					add(CompletionItem{Label: x.Name, Kind: 3, Detail: "fn " + x.Name})
+					add(CompletionItem{Label: x.Name, Kind: 3, Detail: "func " + x.Name})
 				}
 			}
 		}

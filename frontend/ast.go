@@ -76,7 +76,7 @@ type ImportDecl struct {
 	EndPos ir.Pos
 	Path   string
 	IsStr  bool
-	Items  []string // non-empty for grouped imports `foo::{a, b}`
+	Items  []string // non-empty for grouped imports `foo.{a, b}`
 	Alias  string
 }
 
@@ -381,6 +381,7 @@ type FnDecl struct {
 	TypeParamSpecs []TypeParam
 	Params         []ParamDecl
 	RetType        *TypeRef
+	Fallible       bool // true for `func name() !` shorthand (`!void`)
 	Uses           []UsesDecl
 	Body           *Block // nil for forward declaration ending in `;`
 }
@@ -575,7 +576,7 @@ func (e *IdentExpr) ExprPos() ir.Pos { return e.Pos }
 
 type ScopedIdentExpr struct {
 	Pos   ir.Pos
-	Scope string // e.g. "PatchKind" or "sys::plan9"
+	Scope string // e.g. "PatchKind" or "sys::plan9" (internal `::` separator)
 	Name  string // e.g. "SetText" or "open"
 }
 

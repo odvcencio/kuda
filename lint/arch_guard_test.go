@@ -41,10 +41,10 @@ func TestAuditDetectsPhase15MemfsAndStrayHookScripts(t *testing.T) {
 	if err := os.MkdirAll(kudacDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(kudacDir, "bad.kd"), []byte("pkg kudac\npub fn f() -> void {\n    memfs::open(\"/x\", 0);\n}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(kudacDir, "bad.kd"), []byte("pkg kudac\npub func f() -> void {\n    memfs.open(\"/x\", 0);\n}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(tmp, "build.rs"), []byte("fn main() {}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, "build.rs"), []byte("func main() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(tmp, "postinstall.sh"), []byte("#!/bin/sh\n"), 0o644); err != nil {
@@ -92,14 +92,14 @@ pub cap TooDeep at "/a/b" {
 
 	// 2. KD7001: constant path alias + FID alias + scene3d Go GPU loop.
 	aliasGPU := `pkg gpu_alias
-pub fn loop_alias() -> i32 uses /gpu/buf:rw {
+pub func loop_alias() -> i32 uses /gpu/buf:rw {
     let p: str = "/gpu/buf/0";
-    let fd: Fid = plan9::open(p, 2);
+    let fd: Fid = plan9.open(p, 2);
     let fd2: Fid = fd;
     for i in 0..4 {
-        plan9::write(fd2, "px");
+        plan9.write(fd2, "px");
     }
-    plan9::clunk(fd);
+    plan9.clunk(fd);
     return 0;
 }
 `
@@ -165,7 +165,7 @@ pub fn loop_alias() -> i32 uses /gpu/buf:rw {
 
 	// 4. KD7010: local read strictly inside else branch must NOT trigger unused-local.
 	elseUse := `pkg else_use
-pub fn choose(flag: bool) -> i64 {
+pub func choose(flag: bool) -> i64 {
     let fallback: i64 = 42;
     if flag {
         return 1;

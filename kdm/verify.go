@@ -340,7 +340,7 @@ func VerifyComponent(pkg string, comp *ComponentDecl, srcSHA256 string, opts ...
 					proof.Diagnostics = append(proof.Diagnostics, Diagnostic{
 						Code:     "KD6008",
 						Severity: "error",
-						Message:  fmt.Sprintf("%s violated @ensures on fn %s: %s (trace: %s)", comp.Name, fn.Name, errEns.msg, strings.Join(steps, " -> ")),
+						Message:  fmt.Sprintf("%s violated @ensures on func %s: %s (trace: %s)", comp.Name, fn.Name, errEns.msg, strings.Join(steps, " -> ")),
 						Hint:     "Update the handler body or @ensures contract so the postcondition holds on every enabled call.",
 						Pos:      fn.Span,
 					})
@@ -598,6 +598,14 @@ func EmitComponentLean(comp *ComponentDecl) (string, error) {
 }
 
 func formatLeanTransition(stmts []Stmt, sigTypes map[string]string, baseVar string) string {
+	if len(stmts) > 1 {
+		if gs, ok := stmts[0].(*GuardStmt); ok {
+			cond := coerceLeanProp(gs.Cond, formatLeanExpr(gs.Cond, sigTypes), sigTypes)
+			thenStr := formatLeanTransition(stmts[1:], sigTypes, baseVar)
+			elseStr := formatLeanTransition(gs.Else, sigTypes, baseVar)
+			return fmt.Sprintf("if %s then %s else %s", cond, thenStr, elseStr)
+		}
+	}
 	if len(stmts) == 1 {
 		if ifs, ok := stmts[0].(*IfStmt); ok {
 			cond := coerceLeanProp(ifs.Cond, formatLeanExpr(ifs.Cond, sigTypes), sigTypes)
@@ -835,6 +843,13 @@ func (m *kdmStateModel) execStmts(stmts []Stmt, st *kdmState, locals map[string]
 		case *LetStmt:
 			env := m.envWithLocals(*st, locals)
 			locals[x.Name] = m.evalInt(x.Init, env, nil)
+		case *GuardStmt:
+			env := m.envWithLocals(*st, locals)
+			if !m.evalBool(x.Cond, env, nil) {
+				if m.execStmts(x.Else, st, locals) {
+					return true
+				}
+			}
 		case *AssignStmt:
 			env := m.envWithLocals(*st, locals)
 			rhs := m.evalInt(x.Val, env, nil)

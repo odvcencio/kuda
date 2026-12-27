@@ -52,6 +52,7 @@ type CheckedFile struct {
 	EnumLitTypes     map[*ScopedIdentExpr]string
 	DotEnumTypes     map[*DotEnumExpr]string
 	MatchEnumTypes   map[*MatchExpr]string
+	InterpCalls      map[*CallExpr]InterpCallInfo
 	ResolvedTypeRefs map[*TypeRef]ir.Type
 	Contracts        map[string]*FnContracts
 	Budgets          map[string]*FnBudget
@@ -117,8 +118,9 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 		}
 	}
 
-	origFile := file
-	feats := detectPhase15Features(origFile)
+	file = desugarDotScopes(file)
+	dotOrigFile := file
+	feats := detectPhase15Features(dotOrigFile)
 	var preDiags []diag.Diagnostic
 	var traitEnv *TraitEnv
 	var wireLayouts map[string]*WireBitLayout
@@ -126,14 +128,14 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 	var constGenEnv *ConstGenericEnv
 	var errUnionInfo *ErrorUnionInfo
 
-	// Run Phase 15 static analyses against the original AST before trait monomorphization
+	// Run Phase 15 static analyses against the dot-desugared AST before trait monomorphization
 	// rewrites declarations or drops Traits/Impls.
 	if feats.hasTraits {
 		var tdiags []diag.Diagnostic
-		traitEnv, tdiags = CheckAndResolveTraits(origFile)
+		traitEnv, tdiags = CheckAndResolveTraits(dotOrigFile)
 		preDiags = append(preDiags, tdiags...)
 		if len(tdiags) == 0 {
-			monoFile, mdiags := MonomorphizeWithTraits(origFile, traitEnv)
+			monoFile, mdiags := MonomorphizeWithTraits(dotOrigFile, traitEnv)
 			preDiags = append(preDiags, mdiags...)
 			if len(mdiags) == 0 && monoFile != nil {
 				file = monoFile
@@ -141,29 +143,29 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 		}
 	}
 	if feats.hasLinear {
-		preDiags = append(preDiags, CheckLinearAndCancelSafety(origFile)...)
+		preDiags = append(preDiags, CheckLinearAndCancelSafety(dotOrigFile)...)
 	}
 	if feats.hasErrUnion {
 		var ediags []diag.Diagnostic
-		errUnionInfo, ediags = CheckErrorUnions(origFile)
+		errUnionInfo, ediags = CheckErrorUnions(dotOrigFile)
 		preDiags = append(preDiags, ediags...)
 	}
 	if feats.hasUnsafe {
-		preDiags = append(preDiags, CheckUnsafeLattice(origFile)...)
+		preDiags = append(preDiags, CheckUnsafeLattice(dotOrigFile)...)
 	}
 	if feats.hasConstGenerics {
 		var cdiags []diag.Diagnostic
-		constGenEnv, cdiags = CheckConstGenerics(origFile)
+		constGenEnv, cdiags = CheckConstGenerics(dotOrigFile)
 		preDiags = append(preDiags, cdiags...)
 	}
 	if feats.hasUnits {
 		var udiags []diag.Diagnostic
-		unitEnv, udiags = CheckUnitDimensions(origFile)
+		unitEnv, udiags = CheckUnitDimensions(dotOrigFile)
 		preDiags = append(preDiags, udiags...)
 	}
 	if feats.hasWireBits {
 		var wdiags []diag.Diagnostic
-		wireLayouts, wdiags = CheckWireBitfields(origFile)
+		wireLayouts, wdiags = CheckWireBitfields(dotOrigFile)
 		preDiags = append(preDiags, wdiags...)
 	}
 	if hasSOADecls(file) {
@@ -190,6 +192,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 			EnumLitTypes:     make(map[*ScopedIdentExpr]string),
 			DotEnumTypes:     make(map[*DotEnumExpr]string),
 			MatchEnumTypes:   make(map[*MatchExpr]string),
+			InterpCalls:      make(map[*CallExpr]InterpCallInfo),
 			ResolvedTypeRefs: make(map[*TypeRef]ir.Type),
 			Contracts:        make(map[string]*FnContracts),
 			Budgets:          make(map[string]*FnBudget),
@@ -197,7 +200,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 			Methods:          make(map[string]*MethodInfo),
 			FnMethodNames:    make(map[*FnDecl]string),
 			MethodCalls:      make(map[*CallExpr]MethodCallInfo),
-			Phase15OrigFile:  origFile,
+			Phase15OrigFile:  dotOrigFile,
 			WireBitLayouts:   wireLayouts,
 			UnitEnv:          unitEnv,
 			ConstGenericEnv:  constGenEnv,
@@ -224,6 +227,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 	c.checkConstsAndGlobals()
 	c.checkFunctions()
 	c.checkCapabilities()
+	c.checkUnusedImports()
 
 	return c.cf, c.diags
 }
@@ -1140,9 +1144,10 @@ func (c *checker) resolveTypeInner(tr *TypeRef) ir.Type {
 		if ed, ok := c.cf.Enums[tr.Name]; ok {
 			return ir.EnumType(tr.Name, ed.Repr)
 		}
-		// Allow qualified names like std::Errno to fall back gracefully to named struct/i32.
-		if strings.Contains(tr.Name, "::") {
-			parts := strings.Split(tr.Name, "::")
+		// Allow qualified names like std.Errno to fall back gracefully to named struct/i32.
+		if strings.Contains(tr.Name, ".") || strings.Contains(tr.Name, "::") {
+			norm := strings.ReplaceAll(tr.Name, "::", ".")
+			parts := strings.Split(norm, ".")
 			last := parts[len(parts)-1]
 			if _, ok := c.cf.Structs[last]; ok {
 				return ir.StructType(last)
@@ -1150,7 +1155,7 @@ func (c *checker) resolveTypeInner(tr *TypeRef) ir.Type {
 			if ed, ok := c.cf.Enums[last]; ok {
 				return ir.EnumType(last, ed.Repr)
 			}
-			return ir.StructType(tr.Name)
+			return ir.StructType(strings.ReplaceAll(norm, ".", "::"))
 		}
 		if tr.Name == "Errno" {
 			return ir.TyI32
@@ -1395,6 +1400,10 @@ func (c *checker) checkConstsAndGlobals() {
 				g.InitStr = sl.Val
 				g.InitBytes = []byte(sl.Val)
 			} else if _, ok := gd.Value.(*NullLitExpr); ok {
+				if ty.Kind == ir.TypeArray {
+					c.errf(gd.Pos, "KD2004", "omit `= null`; arrays zero-initialize automatically with `var "+gd.Name+": "+gd.TypeRef.String()+"`",
+						"cannot assign null to non-nullable array %q (%s)", gd.Name, ty)
+				}
 				g.InitNull = true
 			}
 		}
@@ -1586,6 +1595,10 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 				valDepth = ctx.curArena
 			}
 		} else {
+			if _, isNull := s.Value.(*NullLitExpr); isNull && declared.Kind == ir.TypeArray {
+				c.errf(s.Pos, "KD2004", "omit `= null`; arrays zero-initialize automatically with `let "+s.Name+": "+s.TypeRef.String()+"` or `var "+s.Name+": "+s.TypeRef.String()+"`",
+					"cannot assign null to non-nullable array %q (%s)", s.Name, declared)
+			}
 			valTy, valDepth = c.checkExprWithDepth(s.Value, ctx, declared)
 			if s.TypeRef != nil {
 				c.checkAssignable(s.Pos, declared, valTy, "let "+s.Name)
@@ -1970,7 +1983,7 @@ func (c *checker) checkMatchExpr(ctx *fnCheckCtx, me *MatchExpr, expected ir.Typ
 		case "variant":
 			if enumDef != nil {
 				if pat.EnumName != "" && pat.EnumName != enumDef.Name && pat.EnumName != enumBase {
-					c.errf(pat.Pos, "KD2302", "", "match arm pattern %s::%s does not match scrutinee enum %s", pat.EnumName, pat.Variant, enumDef.Name)
+					c.errf(pat.Pos, "KD2302", "", "match arm pattern %s.%s does not match scrutinee enum %s", pat.EnumName, pat.Variant, enumDef.Name)
 				} else if v, ok := enumDef.ByName[pat.Variant]; !ok {
 					c.errf(pat.Pos, "KD2302", "", "unknown variant %q on enum %s", pat.Variant, enumDef.Name)
 				} else {
@@ -2407,7 +2420,10 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 			} else {
 				ty = ir.TyInvalid
 			}
-		} else if sd, ok := c.cf.Structs[ex.TypeName]; ok {
+		} else if sd, ok := c.lookupStructByMaybeQualified(ex.TypeName); ok {
+			if sd.Name != ex.TypeName {
+				c.cf.StructLitTypes[ex] = sd.Name
+			}
 			for _, fi := range ex.Fields {
 				if fl, fok := sd.ByName[fi.Name]; fok {
 					vt := c.checkExpr(fi.Value, ctx, fl.Type)
@@ -2605,7 +2621,37 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 			}
 			return ir.TySliceMutU8, arenaD
 		}
-		// Physical unit / numeric explicit conversion helpers.
+		// Physical unit / numeric explicit conversion helpers and zero-alloc str / []u8 dot methods.
+		if recvTy.Kind == ir.TypeStr {
+			switch fe.Field {
+			case "bytes":
+				if len(ex.Args) != 0 {
+					c.errf(ex.Pos, "KD2040", "", "str.bytes() expects 0 arguments, got %d", len(ex.Args))
+				}
+				return ir.TySliceU8, recvDepth
+			case "trim":
+				if len(ex.Args) != 0 {
+					c.errf(ex.Pos, "KD2040", "", "str.trim() expects 0 arguments, got %d", len(ex.Args))
+				}
+				return ir.TyStr, recvDepth
+			case "contains", "starts_with", "ends_with":
+				if len(ex.Args) != 1 {
+					c.errf(ex.Pos, "KD2040", "", "str.%s() expects 1 argument, got %d", fe.Field, len(ex.Args))
+				} else {
+					at := c.cf.ExprTypes[ex.Args[0]]
+					c.checkAssignable(ex.Args[0].ExprPos(), ir.TyStr, at, "argument 1 of str."+fe.Field)
+				}
+				return ir.TyBool, 0
+			}
+		}
+		if recvTy.Kind == ir.TypeSlice && recvTy.Elem != nil && recvTy.Elem.Kind == ir.TypeU8 {
+			if fe.Field == "as_str" {
+				if len(ex.Args) != 0 {
+					c.errf(ex.Pos, "KD2040", "", "[]u8.as_str() expects 0 arguments, got %d", len(ex.Args))
+				}
+				return ir.TyStr, recvDepth
+			}
+		}
 		switch fe.Field {
 		case "as_u64":
 			return ir.TyU64, 0
@@ -3134,11 +3180,21 @@ func (c *checker) checkAssignable(pos ir.Pos, want, got ir.Type, context string)
 }
 
 // checkCapabilities computes fixed-point inferred Plan 9 `uses` rows for private
-// functions and enforces strict capability subsumption on `pub fn` boundaries.
+// functions and enforces strict capability subsumption on `pub func`, `main`,
+// and any function declaring an explicit `uses` clause.
 func (c *checker) checkCapabilities() {
-	// 1. Seed private functions with their direct builtin capability calls.
+	isBoundary := make(map[string]bool, len(c.cf.FnSigs))
+	for _, fn := range c.cf.File.Funcs {
+		if sig := c.cf.FnSigs[c.fnSigName(fn)]; sig != nil {
+			if sig.Pub || sig.Name == "main" || len(fn.Uses) > 0 {
+				isBoundary[sig.Name] = true
+			}
+		}
+	}
+
+	// 1. Seed private functions (without explicit boundaries) with direct builtin capability calls.
 	for _, sig := range c.cf.FnSigs {
-		if sig.IsExtern || sig.Pub {
+		if sig.IsExtern || sig.Pub || isBoundary[sig.Name] {
 			continue
 		}
 		for _, dc := range sig.DirectCaps {
@@ -3154,7 +3210,7 @@ func (c *checker) checkCapabilities() {
 	for changed {
 		changed = false
 		for _, sig := range c.cf.FnSigs {
-			if sig.IsExtern || sig.Pub {
+			if sig.IsExtern || sig.Pub || isBoundary[sig.Name] {
 				continue
 			}
 			for _, cname := range sig.Callees {
@@ -3174,19 +3230,19 @@ func (c *checker) checkCapabilities() {
 		}
 	}
 
-	// 3. Enforce explicit capability boundary on every `pub fn`.
+	// 3. Enforce explicit capability boundary on every `pub func`, `main`, or explicit `uses` func.
 	for _, fn := range c.cf.File.Funcs {
 		if len(fn.TypeParams) > 0 {
 			continue
 		}
 		sig := c.cf.FnSigs[c.fnSigName(fn)]
-		if sig == nil || !sig.Pub {
+		if sig == nil || !isBoundary[sig.Name] {
 			continue
 		}
 		for _, dc := range sig.DirectCaps {
 			if !ir.UsesSubsumes(sig.Uses, dc) {
-				c.errf(dc.Pos, "KD4201", fmt.Sprintf("add `uses %s` to `pub fn %s`", dc.String(), sig.Name),
-					"capability violation in `pub fn %s`: requires %s which is not declared in `uses`", sig.Name, dc.String())
+				c.errf(dc.Pos, "KD4201", fmt.Sprintf("add `uses %s` to `func %s`", dc.String(), sig.Name),
+					"capability violation in `func %s`: requires %s which is not declared in `uses`", sig.Name, dc.String())
 			}
 		}
 		for _, cname := range sig.Callees {
@@ -3196,8 +3252,8 @@ func (c *checker) checkCapabilities() {
 			}
 			for _, need := range callee.Uses {
 				if !ir.UsesSubsumes(sig.Uses, need) {
-					c.errf(sig.Pos, "KD4201", fmt.Sprintf("add `uses %s` to `pub fn %s` or remove call to `%s`", need.String(), sig.Name, cname),
-						"capability violation in `pub fn %s`: calls `%s` which requires %s", sig.Name, cname, need.String())
+					c.errf(sig.Pos, "KD4201", fmt.Sprintf("add `uses %s` to `func %s` or remove call to `%s`", need.String(), sig.Name, cname),
+						"capability violation in `func %s`: calls `%s` which requires %s", sig.Name, cname, need.String())
 				}
 			}
 		}
@@ -3879,11 +3935,54 @@ func (c *checker) checkMoneyMulBps(ex *CallExpr, ctx *fnCheckCtx, name string) i
 	return ir.TyMoney
 }
 
+func (c *checker) lookupStructByMaybeQualified(name string) (*ir.StructDef, bool) {
+	if sd, ok := c.cf.Structs[name]; ok {
+		return sd, true
+	}
+	if idx := strings.LastIndexByte(name, '.'); idx >= 0 {
+		if sd, ok := c.cf.Structs[name[idx+1:]]; ok {
+			return sd, true
+		}
+	}
+	return nil, false
+}
+
 func (c *checker) checkPrintCall(ex *CallExpr, ctx *fnCheckCtx, name string) ir.Type {
 	if len(ex.Args) == 0 {
 		return ir.TyVoid
 	}
 	if len(ex.Args) == 1 {
+		if sl, ok := ex.Args[0].(*StringLitExpr); ok && !sl.IsBytes {
+			if fmtStr, iargs, okInterp, idiags := parseInterpolatedString(sl.Pos, sl.Val); okInterp || len(idiags) > 0 {
+				c.diags = append(c.diags, idiags...)
+				if okInterp {
+					// Desugar dotted scopes inside interpolated expressions using current file context.
+					synth := &File{
+						Imports: c.cf.File.Imports,
+						Enums:   c.cf.File.Enums,
+						Consts:  c.cf.File.Consts,
+						Globals: c.cf.File.Globals,
+					}
+					for i, a := range iargs {
+						wrap := *synth
+						wrap.Funcs = []*FnDecl{{Name: "_interp", Body: &Block{Stmts: []Stmt{&LetStmt{Name: "_v", Value: a}}}}}
+						dw := desugarDotScopes(&wrap)
+						if len(dw.Funcs) > 0 && dw.Funcs[0].Body != nil && len(dw.Funcs[0].Body.Stmts) > 0 {
+							if ls, ok := dw.Funcs[0].Body.Stmts[0].(*LetStmt); ok && ls.Value != nil {
+								iargs[i] = ls.Value
+							}
+						}
+						at := c.checkExpr(iargs[i], ctx, ir.TyInvalid)
+						if !isPrintableType(at) {
+							c.errf(sl.Pos, "KD2015", "pass a scalar, bool, str, []u8, or physical unit value",
+								"interpolated expression %d of %s is not printable: %s", i+1, name, at)
+						}
+					}
+					c.cf.InterpCalls[ex] = InterpCallInfo{Format: fmtStr, Args: iargs}
+					return ir.TyVoid
+				}
+			}
+		}
 		c.checkExpr(ex.Args[0], ctx, ir.TyInvalid)
 		return ir.TyVoid
 	}
