@@ -231,6 +231,8 @@ func emitFreestandingPreamble(b *strings.Builder, opts FreestandingOptions, feat
 	b.WriteString("}\n")
 	b.WriteString("#endif\n\n")
 
+	emitFloatBits(b)
+	b.WriteString("#define sqrt __builtin_sqrt\n#define sqrtf __builtin_sqrtf\n#define fabs __builtin_fabs\n#define fabsf __builtin_fabsf\n")
 	// Configurable freestanding panic trap hook.
 	if strings.TrimSpace(opts.PanicHook) != "" {
 		fmt.Fprintf(b, "extern void %s(uint32_t code);\n", sanitizeCIdent(opts.PanicHook))
@@ -411,7 +413,7 @@ func BuildFreestandingELF(ctx context.Context, mod *ir.Module, opts Freestanding
 	var args []string
 	switch kind {
 	case CompilerFTLC:
-		args = []string{"-std=gnu23", optFlag, "-Wall", "-Wextra", "-Werror"}
+		args = []string{"-std=gnu23", optFlag, "-ffp-contract=off", "-Wall", "-Wextra", "-Werror"}
 		if opts.EmitFacts {
 			args = append(args, "--facts="+factsPath)
 		}
@@ -419,7 +421,7 @@ func BuildFreestandingELF(ctx context.Context, mod *ir.Module, opts Freestanding
 	case CompilerGCC:
 		stdFlag := gccStdFlag(ctx, toolPath)
 		args = []string{
-			stdFlag, optFlag, "-Wall", "-Wextra", "-Werror",
+			stdFlag, optFlag, "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
 			"-ffreestanding", "-nostdlib", "-static",
 			"-fno-stack-protector", "-fno-asynchronous-unwind-tables",
 			"-fno-pie", "-no-pie",
@@ -428,7 +430,7 @@ func BuildFreestandingELF(ctx context.Context, mod *ir.Module, opts Freestanding
 		}
 	case CompilerClang:
 		args = []string{
-			"-std=gnu23", optFlag, "-Wall", "-Wextra", "-Werror",
+			"-std=gnu23", optFlag, "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
 			"-ffreestanding", "-nostdlib", "-static",
 			"-fno-stack-protector", "-fno-asynchronous-unwind-tables",
 			"-fno-pie",
@@ -442,7 +444,7 @@ func BuildFreestandingELF(ctx context.Context, mod *ir.Module, opts Freestanding
 		}
 		args = []string{
 			"cc", "-target", target,
-			"-std=gnu23", optFlag, "-Wall", "-Wextra", "-Werror",
+			"-std=gnu23", optFlag, "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
 			"-ffreestanding", "-nostdlib", "-static",
 			"-fno-stack-protector", "-fno-asynchronous-unwind-tables",
 			"-Wl,-e,_start", "-Wl,--build-id=none",

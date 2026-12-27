@@ -281,6 +281,11 @@ func (d *DeclHIR) FormatSignature() string {
 
 func (d *DeclHIR) RecomputeSigDigest() {
 	h := sha256.New()
+	for _, mode := range []string{"fastmath", "deterministic"} {
+		if declHasAttr(d, mode) {
+			_, _ = io.WriteString(h, mode+"\x00")
+		}
+	}
 	_, _ = io.WriteString(h, string(d.Kind)+"\x00"+d.Package+"."+d.Name+"\x00")
 	if d.Pub {
 		_, _ = io.WriteString(h, "pub\x00")

@@ -235,7 +235,7 @@ func BuildNative(ctx context.Context, mod *ir.Module, opts NativeBuildOptions) (
 	var args []string
 	switch kind {
 	case CompilerFTLC:
-		args = []string{"-std=gnu23", optFlag, "-Wall", "-Wextra", "-Werror"}
+		args = []string{"-std=gnu23", optFlag, "-ffp-contract=off", "-Wall", "-Wextra", "-Werror"}
 		if opts.EmitFacts {
 			args = append(args, "--facts="+factsPath)
 		}
@@ -246,7 +246,7 @@ func BuildNative(ctx context.Context, mod *ir.Module, opts NativeBuildOptions) (
 		if err != nil {
 			return nil, err
 		}
-		args = []string{"cc", "-target", target, "-std=gnu23", optFlag, "-Wall", "-Wextra", "-Werror"}
+		args = []string{"cc", "-target", target, "-std=gnu23", optFlag, "-ffp-contract=off", "-Wall", "-Wextra", "-Werror"}
 		if plat.OS == "linux" {
 			args = append(args, "-static")
 		}
@@ -269,7 +269,7 @@ func BuildNative(ctx context.Context, mod *ir.Module, opts NativeBuildOptions) (
 		}
 
 	case CompilerClang:
-		args = []string{"-std=gnu23", optFlag, "-Wall", "-Wextra", "-Werror"}
+		args = []string{"-std=gnu23", optFlag, "-ffp-contract=off", "-Wall", "-Wextra", "-Werror"}
 		if opts.Static && plat.OS == "linux" {
 			args = append(args, "-static")
 		}
@@ -285,7 +285,7 @@ func BuildNative(ctx context.Context, mod *ir.Module, opts NativeBuildOptions) (
 
 	case CompilerGCC:
 		stdFlag := gccStdFlag(ctx, toolPath)
-		args = []string{stdFlag, optFlag, "-Wall", "-Wextra", "-Werror"}
+		args = []string{stdFlag, optFlag, "-ffp-contract=off", "-Wall", "-Wextra", "-Werror"}
 		if opts.Static && plat.OS == "linux" {
 			args = append(args, "-static")
 		}

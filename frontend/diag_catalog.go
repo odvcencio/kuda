@@ -318,6 +318,11 @@ var diagCatalog = []DiagDoc{
 		GoodExample: "pkg app\nfunc inc(x: i32) -> i32 { return x + 1; }\nfunc main() -> i32 { return inc(1); }\n",
 		Remediation: "Match the number of call arguments to the function's parameter list.",
 	},
+	{Code: "KD2041", Category: "type", Severity: "error", Title: "Conflicting floating-point modes",
+		Summary:     "A deterministic function cannot enable fast math or call a function that enables it.",
+		BadExample:  "pkg app\n@fastmath func fast(x: f64) -> f64 { return x*x }\n@deterministic func f(x: f64) -> f64 { return fast(x) }\n",
+		GoodExample: "pkg app\n@deterministic func f(x: f64) -> f64 { return x*x }\n",
+		Remediation: "Remove @fastmath from the callee or use a deterministic implementation."},
 	{
 		Code:        "KD2101",
 		Category:    "units",

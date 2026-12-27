@@ -281,8 +281,7 @@ func emitRuntimePreamble(b *strings.Builder, mod *ir.Module, needSandbox, needCo
 	b.WriteString("}\n")
 	b.WriteString("[[maybe_unused]] static inline float kd_relu_f32(float x) { return x > 0.0f ? x : 0.0f; }\n")
 	b.WriteString("[[maybe_unused]] static inline double kd_relu_f64(double x) { return x > 0.0 ? x : 0.0; }\n")
-	b.WriteString("[[maybe_unused]] static inline uint32_t kd_f32_bits(float v) { uint32_t u; memcpy(&u, &v, 4); return u; }\n")
-	b.WriteString("[[maybe_unused]] static inline float kd_f32_from_bits(uint32_t u) { float v; memcpy(&v, &u, 4); return v; }\n\n")
+	emitFloatBits(b)
 
 	// Zero-allocation Linux x86-64 raw syscalls + portable fallbacks for I/O, clock, and exit.
 	b.WriteString("#if defined(__linux__) && defined(__x86_64__)\n")
@@ -1761,4 +1760,12 @@ func escapeCString(s string) string {
 	}
 	b.WriteByte('"')
 	return b.String()
+}
+
+func emitFloatBits(b *strings.Builder) {
+	b.WriteString(`[[maybe_unused]] static inline uint64_t kd_f64_bits(double v) { uint64_t u; __builtin_memcpy(&u,&v,8); return u; }
+[[maybe_unused]] static inline double kd_f64_from_bits(uint64_t u) { double v; __builtin_memcpy(&v,&u,8); return v; }
+`)
+	b.WriteString("[[maybe_unused]] static inline uint32_t kd_f32_bits(float v) { uint32_t u; __builtin_memcpy(&u, &v, 4); return u; }\n")
+	b.WriteString("[[maybe_unused]] static inline float kd_f32_from_bits(uint32_t u) { float v; __builtin_memcpy(&v, &u, 4); return v; }\n\n")
 }

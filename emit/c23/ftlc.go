@@ -195,7 +195,7 @@ func compileCSource(ctx context.Context, cSource string, mod *ir.Module, funcNam
 		werror = *opts.WarningsAsErrors
 	}
 
-	args := []string{"-std=gnu23", optLevel, "-Wall", "-Wextra"}
+	args := []string{"-std=gnu23", optLevel, "-ffp-contract=off", "-Wall", "-Wextra"}
 	if opts.Debug {
 		args = append(args, "-g")
 	}

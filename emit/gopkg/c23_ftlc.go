@@ -275,6 +275,8 @@ static inline float __kd_abs_f32(float x) {
 static inline double __kd_abs_f64(double x) {
     uint64_t u; __builtin_memcpy(&u, &x, 8); u &= 0x7fffffffffffffffULL; __builtin_memcpy(&x, &u, 8); return x;
 }
+static inline uint64_t __kd_f64_bits(double v) { uint64_t u; __builtin_memcpy(&u,&v,8); return u; }
+static inline double __kd_f64_from_bits(uint64_t u) { double v; __builtin_memcpy(&v,&u,8); return v; }
 static inline uint32_t __kd_f32_bits(float x) { uint32_t u; __builtin_memcpy(&u, &x, 4); return u; }
 static inline float __kd_f32_from_bits(uint32_t u) { float x; __builtin_memcpy(&x, &u, 4); return x; }
 
@@ -836,7 +838,7 @@ func renderCExpr(e ir.Expr, sc *cFuncScope) string {
 			if f32 == 0 && !math.Signbit(ex.Val) {
 				return "0.0f"
 			}
-			return strconv.FormatFloat(float64(f32), 'g', 9, 32) + "f"
+			return strconv.FormatFloat(float64(f32), 'e', 9, 32) + "f"
 		}
 		if ex.Val == 0 && !math.Signbit(ex.Val) {
 			return "0.0"
@@ -959,6 +961,8 @@ func renderCExpr(e ir.Expr, sc *cFuncScope) string {
 			return fmt.Sprintf("__builtin_sqrtf(%s)", a)
 		case "f64_sqrt":
 			return fmt.Sprintf("__builtin_sqrt(%s)", a)
+		case "f64_bits", "f64_from_bits":
+			return fmt.Sprintf("__kd_%s(%s)", ex.Op, a)
 		case "f32_bits":
 			return fmt.Sprintf("__kd_f32_bits(%s)", a)
 		case "f32_from_bits":
@@ -1144,7 +1148,7 @@ func compileAndExtractFTLC(ftlcPath, march string, ctx *emitContext) (map[string
 	}
 
 	cmd := exec.Command(ftlcPath,
-		"-std=gnu23", "-g", "-O3",
+		"-std=gnu23", "-g", "-O3", "-ffp-contract=off",
 		"-march="+march,
 		"--cache=off",
 		"--facts="+factsPath,

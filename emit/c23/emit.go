@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1606,14 +1607,28 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 
 	e.emitLineDirective(b, fn.Pos)
 
+	fast := slices.Contains(fn.Attrs, "fastmath")
+	if fast {
+		b.WriteString("#if defined(__GNUC__) && !defined(__clang__) && !defined(__FTLC__)\n__attribute__((optimize(\"fast-math\",\"fp-contract=fast\",\"tree-vectorize\")))\n#endif\n")
+	}
 	cname := e.funcCNames[fn.Name]
 	if cname == "main" {
 		if e.feat.needOSIO {
 			b.WriteString("int main(int argc, char **argv) {\n")
-			b.WriteString("    _kd_argc = argc;\n")
-			b.WriteString("    _kd_argv = argv;\n")
 		} else {
 			b.WriteString("int main(void) {\n")
+		}
+	} else {
+		fmt.Fprintf(b, "%s%s %s(%s) {\n", e.funcStorageClass(fn), e.cType(fn.Ret), cname, e.formatParams(fn.Params, true))
+	}
+	if fast {
+		b.WriteString("#ifdef __clang__\n#pragma clang fp reassociate(on) contract(fast)\n#endif\n")
+	} else if slices.Contains(fn.Attrs, "deterministic") {
+		b.WriteString("#ifdef __clang__\n#pragma clang fp reassociate(off) contract(off)\n#endif\n")
+	}
+	if cname == "main" {
+		if e.feat.needOSIO {
+			b.WriteString("    _kd_argc = argc;\n    _kd_argv = argv;\n")
 		}
 		if e.opts.Durable {
 			b.WriteString("    kd_j_init();\n")
@@ -1621,13 +1636,6 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 		if e.opts.AutoSeccompMain {
 			b.WriteString("    if (kd_install_synthesized_seccomp() != 0) return 125;\n")
 		}
-	} else {
-		fmt.Fprintf(b, "%s%s %s(%s) {\n",
-			e.funcStorageClass(fn),
-			e.cType(fn.Ret),
-			cname,
-			e.formatParams(fn.Params, true),
-		)
 	}
 
 	// Declare stack-backed channel slots and all non-param locals zero-initialized up front.
@@ -2914,6 +2922,8 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 			return fmt.Sprintf("sqrtf((float)(%s))", a), nil
 		case "f32_abs":
 			return fmt.Sprintf("fabsf((float)(%s))", a), nil
+		case "f64_bits", "f64_from_bits":
+			return fmt.Sprintf("kd_%s(%s)", x.Op, a), nil
 		case "f32_bits":
 			return fmt.Sprintf("kd_f32_bits((float)(%s))", a), nil
 		case "f32_from_bits":

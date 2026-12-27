@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1091,6 +1092,9 @@ func (c *checker) parseFnAttrs(attrs []Attr, fnName string) (ir.Target, string, 
 	if targets == 0 {
 		targets = ir.TargetAll
 	}
+	if slices.Contains(names, "fastmath") && slices.Contains(names, "deterministic") {
+		c.errf(attrs[0].Pos, "KD2041", "", "%s cannot be both @deterministic and @fastmath", fnName)
+	}
 	return targets, exportName, facts, names
 }
 
@@ -1559,6 +1563,13 @@ func (c *checker) checkFnBody(sig *FnSig, body *Block) {
 		sig.Callees = append(sig.Callees, callee)
 	}
 	sort.Strings(sig.Callees)
+	if slices.Contains(sig.Attrs, "deterministic") {
+		for _, name := range sig.Callees {
+			if other := c.cf.FnSigs[name]; other != nil && slices.Contains(other.Attrs, "fastmath") {
+				c.errf(sig.Pos, "KD2041", "", "@deterministic function %s cannot call @fastmath function %s", sig.Name, name)
+			}
+		}
+	}
 	sig.DirectCaps = ctx.directCaps
 }
 
@@ -2612,6 +2623,16 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 	// Method call syntax: target.method(args...)
 	if fe, ok := ex.Callee.(*FieldExpr); ok {
 		recvTy, recvDepth := c.checkExprWithDepth(fe.Target, ctx, ir.TyInvalid)
+		if sig, ok := ir.IntegerSignature(fe.Field, recvTy); ok {
+			if pair := ir.NumericPair(sig.Result.Name); pair != nil && c.cf.Structs[pair.Name] == nil {
+				if err := pair.ComputeLayout(c.cf.PtrSize, nil, nil); err != nil {
+					c.errf(ex.Pos, "KD2004", "", "%s", err)
+				}
+				c.cf.Structs[pair.Name] = pair
+				c.cf.StructOrder = append(c.cf.StructOrder, pair)
+			}
+			return c.numericArgs(ex, ctx, fe.Field, sig, 0), 0
+		}
 		// First-class ?T Optional ergonomics: is_some(), is_none(), unwrap_or(fallback).
 		if recvTy.Kind == ir.TypeOptional && recvTy.Elem != nil {
 			switch fe.Field {
@@ -3530,6 +3551,24 @@ func mathLiteral(e Expr) (literal, integer bool) {
 }
 
 func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) (ir.Type, int, bool) {
+	if sc.Scope == "math" {
+		if sig, ok := ir.MathSignature(sc.Name, ir.TyF64); ok {
+			start := 0
+			if !strings.HasPrefix(sc.Name, "f32_") && !strings.HasPrefix(sc.Name, "f64_") && len(ex.Args) > 0 {
+				if !expected.IsFloat() {
+					expected = ir.TyInvalid
+				}
+				t := c.checkExpr(ex.Args[0], ctx, expected)
+				if t.IsFloat() {
+					sig, _ = ir.MathSignature(sc.Name, t)
+				} else {
+					c.errf(ex.Pos, "KD2004", "", "math.%s expects f32 or f64, got %s", sc.Name, t)
+				}
+				start = 1
+			}
+			return c.numericArgs(ex, ctx, "math."+sc.Name, sig, start), 0, true
+		}
+	}
 	full := sc.FullName()
 	if arity := mathcall.Arity(sc.Scope, sc.Name); arity != 0 {
 		for _, imp := range c.cf.File.Imports {

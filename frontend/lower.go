@@ -156,6 +156,9 @@ func lowerWithTarget(cf *CheckedFile, target ir.Target) (*ir.Module, error) {
 		})
 	}
 
+	if err := l.linkNumeric(); err != nil {
+		return nil, err
+	}
 	computeModuleDigests(mod)
 	if l.hostErr != nil {
 		return nil, l.hostErr
@@ -175,6 +178,7 @@ func LowerForTarget(cf *CheckedFile, target ir.Target, onlyExports ...string) (*
 }
 
 type lowerer struct {
+	numeric map[string]string
 	cf      *CheckedFile
 	mod     *ir.Module
 	target  ir.Target
@@ -1150,7 +1154,16 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 		return l.lowerExpr(fc, ex.Inner)
 	case *UnaryExpr:
 		if ex.Op == "-" {
-			if il, ok := ex.Operand.(*IntLitExpr); ok && il.Suffix == "" && ty.IsInteger() && !ty.IsUnit() && ty.Kind != ir.TypeEnum {
+			// Go constants have no negative zero. Preserve the sign through
+			// constant folding and code generation with an explicit bit cast.
+			if lit, ok := ex.Operand.(*FloatLitExpr); ok && lit.Val == 0 && ty.IsFloat() {
+				bits, sign := ir.TyU64, uint64(1)<<63
+				if ty.Kind == ir.TypeF32 {
+					bits, sign = ir.TyU32, 1<<31
+				}
+				return &ir.MathUnary{Op: ty.String() + "_from_bits", Arg: &ir.ConstInt{Ty: bits, Val: sign}, Ty: ty}
+			}
+			if il, ok := ex.Operand.(*IntLitExpr); ok && (il.Suffix == "" || ty.IsSigned()) && ty.IsInteger() && !ty.IsUnit() && ty.Kind != ir.TypeEnum {
 				var v uint64
 				if il.Val == uint64(1)<<63 {
 					v = il.Val
@@ -1472,6 +1485,9 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 	}
 	if fe, ok := ex.Callee.(*FieldExpr); ok {
 		obj := l.lowerExpr(fc, fe.Target)
+		if _, ok := ir.IntegerSignature(fe.Field, obj.Type()); ok {
+			return l.numericCall(fe.Field, append([]ir.Expr{obj}, args...), ty)
+		}
 		if obj.Type().Kind == ir.TypeStr {
 			switch fe.Field {
 			case "bytes":
@@ -1522,6 +1538,17 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		return &ir.Call{FuncName: obj.Type().String() + "." + fe.Field, Args: append([]ir.Expr{obj}, args...), Ty: ty}
 	}
 	if sc, ok := ex.Callee.(*ScopedIdentExpr); ok {
+		if sc.Scope == "math" && len(args) > 0 {
+			if _, ok := ir.MathSignature(sc.Name, args[0].Type()); ok {
+				switch sc.Name {
+				case "f32_bits", "f64_bits", "f32_from_bits", "f64_from_bits":
+					return &ir.MathUnary{Op: sc.Name, Arg: args[0], Ty: ty}
+				case "sqrt", "abs":
+					return &ir.MathUnary{Op: ty.String() + "_" + sc.Name, Arg: args[0], Ty: ty}
+				}
+				return l.numericCall(sc.Name, args, ty)
+			}
+		}
 		if target, ok := l.cf.CallTargets[ex]; ok {
 			return &ir.Call{FuncName: target, IsExtern: true, Args: args, Ty: ty}
 		}
@@ -1762,6 +1789,11 @@ func computeFuncSigDigest(fn *ir.Func) string {
 	}
 	sort.Strings(uses)
 	fmt.Fprintf(&b, "|uses=%s|", strings.Join(uses, ","))
+	for _, attr := range fn.Attrs {
+		if attr == "fastmath" || attr == "deterministic" {
+			fmt.Fprintf(&b, "fp:%s|", attr)
+		}
+	}
 	for _, af := range fn.AssertFacts {
 		fmt.Fprintf(&b, "af:%s%s%s,", af.Field, af.Op, af.Value)
 	}
@@ -2047,6 +2079,10 @@ func hashExpr(b *strings.Builder, e ir.Expr) {
 			b.WriteByte(',')
 		}
 		b.WriteString("))")
+	case *ir.MathUnary:
+		fmt.Fprintf(b, "M(%s,", x.Op)
+		hashExpr(b, x.Arg)
+		b.WriteByte(')')
 	case *ir.Call:
 		fmt.Fprintf(b, "C(%s(", x.FuncName)
 		for _, a := range x.Args {

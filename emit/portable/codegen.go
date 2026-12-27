@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/format"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2449,6 +2450,10 @@ func (fe *fnEmit) emitBinary(op string, lty, rty ir.Type, l, r string, outTy ir.
 		l = fmt.Sprintf("%s(%s)", gt, l)
 		r = fmt.Sprintf("%s(%s)", gt, r)
 	}
+	// An explicit conversion forces rounding before a subsequent addition.
+	if outTy.IsFloat() && op == "*" && !slices.Contains(fe.fn.Attrs, "fastmath") {
+		return fmt.Sprintf("%s((%s) * (%s))", fe.cg.goType(outTy), l, r)
+	}
 	return fmt.Sprintf("((%s) %s (%s))", l, op, r)
 }
 
@@ -2679,6 +2684,10 @@ func (fe *fnEmit) emitMathUnary(x *ir.MathUnary, depth int) (string, error) {
 		return fmt.Sprintf("float32(math.Sqrt(float64(%s)))", a), nil
 	case "f32_abs":
 		return fmt.Sprintf("float32(math.Abs(float64(%s)))", a), nil
+	case "f64_bits":
+		return fmt.Sprintf("math.Float64bits(float64(%s))", a), nil
+	case "f64_from_bits":
+		return fmt.Sprintf("math.Float64frombits(uint64(%s))", a), nil
 	case "f32_bits":
 		return fmt.Sprintf("math.Float32bits(%s)", a), nil
 	case "f32_from_bits":

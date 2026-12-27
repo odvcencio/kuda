@@ -2,6 +2,7 @@ package gopkg
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -1320,6 +1321,9 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 			if ex.Ty.IsNumeric() && !ex.Right.Type().Equal(ex.Ty) {
 				r = coerceGoExpr(ex.Right, ex.Ty, sc)
 			}
+			if ex.Ty.IsFloat() && sc.fn != nil && slices.Contains(sc.fn.Attrs, "fastmath") {
+				return fmt.Sprintf("(%s %s %s)", l, ex.Op, r)
+			}
 			// Explicit float32(...) / float64(...) conversion prevents Go cmd/compile FMA contraction on arm64/riscv64!
 			if ex.Ty.Kind == ir.TypeF32 {
 				return fmt.Sprintf("float32(%s %s %s)", l, ex.Op, r)
@@ -1469,6 +1473,10 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 			return fmt.Sprintf("float32(math.Sqrt(float64(%s)))", a)
 		case "f64_sqrt":
 			return fmt.Sprintf("math.Sqrt(float64(%s))", a)
+		case "f64_bits":
+			return fmt.Sprintf("math.Float64bits(float64(%s))", a)
+		case "f64_from_bits":
+			return fmt.Sprintf("math.Float64frombits(uint64(%s))", a)
 		case "f32_bits":
 			return fmt.Sprintf("math.Float32bits(float32(%s))", a)
 		case "f32_from_bits":

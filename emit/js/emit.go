@@ -730,6 +730,12 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 			op = "!=="
 		}
 		raw := fmt.Sprintf("(%s %s %s)", l, op, r)
+		if v.Ty.Kind == ir.TypeU64 {
+			return "BigInt.asUintN(64," + raw + ")"
+		}
+		if v.Ty.Kind == ir.TypeI64 {
+			return "BigInt.asIntN(64," + raw + ")"
+		}
 		switch v.Ty.EffectiveKind() {
 		case ir.TypeF32:
 			return fmt.Sprintf("Math.fround%s", raw)
@@ -752,6 +758,9 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		}
 	case *ir.Cast:
 		inner := c.emitExpr(fn, locals, v.Src)
+		if v.Src.Type().Is64Bit() && v.Src.Type().IsInteger() && v.DstTy.IsInteger() && !v.DstTy.Is64Bit() {
+			inner = "BigInt.asUintN(32," + inner + ")"
+		}
 		switch v.DstTy.EffectiveKind() {
 		case ir.TypeU32, ir.TypeUsize:
 			return fmt.Sprintf("(Number(%s) >>> 0)", inner)
@@ -761,8 +770,18 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 			return fmt.Sprintf("(Number(%s) & 65535)", inner)
 		case ir.TypeU8:
 			return fmt.Sprintf("(Number(%s) & 255)", inner)
+		case ir.TypeI8:
+			return fmt.Sprintf("((Number(%s)<<24)>>24)", inner)
+		case ir.TypeI16:
+			return fmt.Sprintf("((Number(%s)<<16)>>16)", inner)
 		case ir.TypeU64, ir.TypeI64:
-			return fmt.Sprintf("BigInt(%s)", inner)
+			if v.Src.Type().IsFloat() {
+				inner = "Math.trunc(" + inner + ")"
+			}
+			if v.DstTy.IsSigned() {
+				return fmt.Sprintf("BigInt.asIntN(64,BigInt(%s))", inner)
+			}
+			return fmt.Sprintf("BigInt.asUintN(64,BigInt(%s))", inner)
 		case ir.TypeF32:
 			return fmt.Sprintf("Math.fround(Number(%s))", inner)
 		case ir.TypeF64:
@@ -827,6 +846,15 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 	case *ir.MathUnary:
 		a := c.emitExpr(fn, locals, v.Arg)
 		switch v.Op {
+		case "f32_bits", "f64_bits", "f32_from_bits", "f64_from_bits":
+			size, ft, it := "4", "Float32", "Uint32"
+			if strings.HasPrefix(v.Op, "f64") {
+				size, ft, it = "8", "Float64", "BigUint64"
+			}
+			if strings.Contains(v.Op, "from_bits") {
+				ft, it = it, ft
+			}
+			return fmt.Sprintf("((d,x)=>{d.set%s(0,x);return d.get%s(0)})(new DataView(new ArrayBuffer(%s)),%s)", ft, it, size, a)
 		case "f32_sqrt":
 			return fmt.Sprintf("Math.fround(Math.sqrt(%s))", a)
 		case "f64_sqrt":

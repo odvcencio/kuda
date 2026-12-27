@@ -1639,6 +1639,26 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		soaVars = savedSOA
 	}
 	var eval func(e *ExprHIR, expected string) string
+	if declHasAttr(d, "fastmath") && declHasAttr(d, "deterministic") {
+		emit("KD2041", d.NameLine, d.NameCol, "function cannot be both @deterministic and @fastmath", "")
+	}
+	numeric := func(e *ExprHIR, sig ir.NumericSignature, start int) string {
+		if len(e.Args) != len(sig.Args) {
+			emit("KD2040", e.Line, e.Col, fmt.Sprintf("%s expects %d arguments, got %d", e.Name, len(sig.Args), len(e.Args)), "")
+		}
+		for i := start; i < len(e.Args) && i < len(sig.Args); i++ {
+			want := sig.Args[i].String()
+			arg, hint := e.Args[i], want
+			if arg.Kind == ExprFloat && (strings.HasSuffix(arg.Text, "f32") || strings.HasSuffix(arg.Text, "f64")) ||
+				arg.Kind == ExprInt && strings.ContainsAny(arg.Text, "ui") {
+				hint = ""
+			}
+			if got := eval(arg, hint); got != "" && got != want {
+				emit("KD2004", e.Line, e.Col, fmt.Sprintf("%s expects %s, got %s", e.Name, want, got), "")
+			}
+		}
+		return sig.Result.String()
+	}
 
 	eval = func(e *ExprHIR, expected string) string {
 		if e == nil {
@@ -1834,6 +1854,15 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			if ot == "" {
 				return ""
 			}
+			if pair := ir.NumericPair(ot); pair != nil {
+				for _, field := range pair.Fields {
+					if e.Name == field.Name {
+						return field.Type.String()
+					}
+				}
+				emit("KD2030", e.Line, e.Col, "unknown numeric result field "+e.Name, "")
+				return ""
+			}
 			if ot == "any" {
 				return "any"
 			}
@@ -1979,6 +2008,11 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 				if !isScoped {
 					recvTy := unwrapRefPtr(eval(e.Left, ""))
+					if t, ok := ir.LookupPrimitive(recvTy); ok {
+						if sig, ok := ir.IntegerSignature(e.Name, t); ok {
+							return numeric(e, sig, 0)
+						}
+					}
 					recvBase, _ := splitGenericType(recvTy)
 					if recvBase != "" {
 						sc, nm := "", recvBase
@@ -1986,6 +2020,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 							sc, nm = recvBase[:idx], recvBase[idx+1:]
 						}
 						if md, ok := resolveScope(fi, sc, nm+"."+e.Name); ok && md.Kind == KindFn && md.Receiver != nil {
+							if declHasAttr(d, "deterministic") && declHasAttr(md, "fastmath") {
+								emit("KD2041", e.Line, e.Col, "@deterministic function cannot call @fastmath method "+e.Name, "")
+							}
 							if len(e.Args) != len(md.Params) {
 								emit("KD2006", e.Line, e.Col,
 									fmt.Sprintf("call to %s.%s expects %d args, got %d", nm, e.Name, len(md.Params), len(e.Args)),
@@ -2084,6 +2121,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			}
 			// 4. Declared workspace or embedded stdlib function:
 			if callee, ok := resolveScope(fi, callScope, e.Name); ok && (callee.Kind == KindFn || callee.Kind == KindExtern) {
+				if declHasAttr(d, "deterministic") && declHasAttr(callee, "fastmath") {
+					emit("KD2041", e.Line, e.Col, "@deterministic function cannot call @fastmath function "+e.Name, "")
+				}
 				if len(e.Args) != len(callee.Params) {
 					emit("KD2006", e.Line, e.Col,
 						fmt.Sprintf("call to %s expects %d args, got %d", callee.Name, len(callee.Params), len(e.Args)),
@@ -2209,6 +2249,25 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			}
 			// 6. Builtin standard/system intrinsic scopes (`wire.u32le`, `simd.fma`, `plan9.open`, `memfs.*`, `verify.*`, ...):
 			if callScope != "" && isBuiltinScope(callScope) {
+				if callScope == "math" {
+					if sig, ok := ir.MathSignature(e.Name, ir.TyF64); ok {
+						start := 0
+						if !strings.HasPrefix(e.Name, "f32_") && !strings.HasPrefix(e.Name, "f64_") && len(e.Args) > 0 {
+							if expected != "f32" && expected != "f64" {
+								expected = ""
+							}
+							got := eval(e.Args[0], expected)
+							t, _ := ir.LookupPrimitive(got)
+							if t.IsFloat() {
+								sig, _ = ir.MathSignature(e.Name, t)
+							} else if got != "" {
+								emit("KD2004", e.Line, e.Col, "math."+e.Name+" expects f32 or f64", "")
+							}
+							start = 1
+						}
+						return numeric(e, sig, start)
+					}
+				}
 				for _, arg := range e.Args {
 					_ = eval(arg, "")
 				}
