@@ -1120,6 +1120,9 @@ func lowerStmt(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 		s.Target = lowerExpr(w.Field(n, "end"), w, types, calls, uses)
 		if s.Expr == nil {
 			s.Expr = lowerExpr(w.Field(n, "iter"), w, types, calls, uses)
+			// As with a computed dotted call, resolve the receiver type
+			// before recording any dependency on an Items method.
+			calls[CallRef{Scope: ".", Name: "Items"}] = struct{}{}
 		}
 		s.Body, _ = lowerBlock(w.Field(n, "body"), w, types, calls, uses)
 	case "par_for_stmt":

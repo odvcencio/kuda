@@ -226,3 +226,14 @@ func (fc *fnLowerCtx) coalesce(pos ir.Pos, ty ir.Type, left, right ir.Expr, pre 
 	fc.preStmts = append(fc.preStmts, &ir.If{Pos: pos, Cond: cond, Then: []ir.Stmt{&ir.LocalSet{Pos: pos, LocalID: tmpR, Val: okVal}}, Else: elseStmts})
 	return &ir.LocalGet{LocalID: tmpR, Ty: resTy}
 }
+
+// Borrow an existing location directly. A computed receiver has no
+// address until it is evaluated once into storage in the current frame.
+func (fc *fnLowerCtx) borrow(pos ir.Pos, op string, v ir.Expr, t ir.Type) ir.Expr {
+	if !ir.Addressable(v) {
+		id := fc.allocLocal("$borrow", v.Type(), op == "&mut")
+		fc.preStmts = append(fc.preStmts, &ir.LocalSet{Pos: pos, LocalID: id, Val: v})
+		v = &ir.LocalGet{LocalID: id, Ty: v.Type()}
+	}
+	return &ir.Unary{Op: op, Operand: v, Ty: t}
+}

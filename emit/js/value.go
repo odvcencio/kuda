@@ -85,3 +85,61 @@ func (c *emitCtx) structLiteral(fn *ir.Func, locals map[int]string, lit *ir.Stru
 	}
 	return "({ " + strings.Join(fields, ", ") + " })"
 }
+
+// A scalar borrow names a storage location. Capture a computed base and
+// index once, including the bounds check at borrow time. Aggregate borrows
+// already have a stable object. Raw memory continues to use DataView.
+func scalarRef(t ir.Type) bool {
+	return t.Kind == ir.TypeRef && t.Elem != nil && (t.Elem.IsNumeric() || t.Elem.Kind == ir.TypeBool)
+}
+
+func (c *emitCtx) borrowScalar(fn *ir.Func, locals map[int]string, e ir.Expr, mutable bool) string {
+	ref := func(dst string) string {
+		if !mutable {
+			return "({get v(){return " + dst + "}})"
+		}
+		return "({get v(){return " + dst + "},set v($x){" + dst + "=$x}})"
+	}
+	switch x := e.(type) {
+	case *ir.LocalGet, *ir.GlobalGet:
+		return ref(c.emitExpr(fn, locals, e))
+	case *ir.FieldGet:
+		return "(($a)=>" + ref("$a."+x.Field) + ")(" + c.emitExpr(fn, locals, x.Base) + ")"
+	case *ir.IndexGet:
+		c.views.slices = true
+		return "(($a,$i)=>{$i=Number($i);$read($a,$i);if($a.$data){$i+=$a.$start;$a=$a.$data}return " + ref("$a[$i]") + "})(" + c.emitExpr(fn, locals, x.Base) + "," + c.emitExpr(fn, locals, x.Index) + ")"
+	case *ir.Unary:
+		if x.Op == "*" {
+			return c.emitExpr(fn, locals, x.Operand)
+		}
+	}
+	return "({v:" + c.emitExpr(fn, locals, e) + "})"
+}
+
+// An array view or field borrow outlives an assignment to its owner.
+// Move a detached source into the existing storage. Recurse only through
+// owned records and arrays, leaving slice and reference descriptors intact.
+func (c *emitCtx) assignValue(t ir.Type, dst, src string) string {
+	var body strings.Builder
+	switch t.Kind {
+	case ir.TypeStruct:
+		def := c.mod.StructByName(t.Name)
+		if def == nil {
+			return src
+		}
+		for _, f := range def.Fields {
+			d, s := "$d."+f.Name, "$s."+f.Name
+			fmt.Fprintf(&body, "%s=%s;", d, c.assignValue(f.Type, d, s))
+		}
+	case ir.TypeArray:
+		if t.Elem == nil {
+			return src
+		}
+		body.WriteString("for(let $i=0;$i<$s.length;$i++)$d[$i]=")
+		body.WriteString(c.assignValue(*t.Elem, "$d[$i]", "$s[$i]"))
+		body.WriteByte(';')
+	default:
+		return src
+	}
+	return "(($d,$s)=>{if(!$d)return $s;" + body.String() + "return $d})(" + dst + "," + src + ")"
+}

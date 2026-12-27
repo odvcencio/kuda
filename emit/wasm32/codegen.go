@@ -64,6 +64,7 @@ type moduleCtx struct {
 	enums          map[string]*ir.EnumDef
 	globalIdx      map[int]uint32
 	globalTypes    map[int]ir.Type
+	scalarGlobals  map[int]bool
 	arenaGlobalIdx uint32
 	funcIndices    map[string]uint32
 	fnRetTypes     map[string]ir.Type
@@ -129,13 +130,13 @@ type fnCompiler struct {
 	operandSlots  map[*ir.Unary]uint32
 }
 
-func compileFuncBody(mctx *moduleCtx, fn *ir.Func) ([]byte, []string, error) {
+func compileFuncBody(mctx *moduleCtx, fn *ir.Func, slots frameSlots) ([]byte, []string, error) {
 	c := &fnCompiler{
 		mctx: mctx,
 		fn:   fn,
 	}
 
-	addrTaken, copies, operands := collectFrameSlots(fn, mctx.enums)
+	addrTaken, copies, operands := slots.addrTaken, slots.copies, slots.operands
 	needArena := len(addrTaken)+len(copies)+len(operands) > 0 || usesImplicitStackAlloc(fn.Body, mctx.enums)
 
 	// Check if function allocates stack StructLit / ArrayLit / payload MakeEnum or spills
@@ -509,6 +510,9 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 			return fmt.Errorf("unresolved global ID %d", s.GlobalID)
 		}
 		t := c.mctx.globalTypes[s.GlobalID]
+		if c.mctx.scalarGlobals[s.GlobalID] {
+			return c.emitTypedStore(t.Kind, rawGlobalAddrExpr(gidx), 0, s.Val)
+		}
 		if valueInMemory(t, c.mctx.enums) {
 			// Keep the destination address stable across assignments.
 			addr := &ir.GlobalGet{GlobalID: s.GlobalID, Ty: t}
@@ -1510,6 +1514,10 @@ func (c *fnCompiler) emitIndexSet(s *ir.IndexSet) error {
 	return c.emitTypedStore(elemTy.Kind, addr, 0, s.Val)
 }
 
+type rawGlobalAddrExpr uint32
+
+func (rawGlobalAddrExpr) Type() ir.Type { return ir.TyU32 }
+
 type rawLocalAddrExpr struct {
 	localID uint32
 }
@@ -1518,6 +1526,9 @@ func (r *rawLocalAddrExpr) Type() ir.Type { return ir.TyU32 }
 
 func (c *fnCompiler) emitExpr(ex ir.Expr) error {
 	switch v := ex.(type) {
+	case rawGlobalAddrExpr:
+		c.emitGlobalGet(uint32(v))
+		return nil
 	case *rawLocalAddrExpr:
 		c.emitLocalGet(v.localID)
 		return nil
@@ -1614,6 +1625,10 @@ func (c *fnCompiler) emitExpr(ex ir.Expr) error {
 		if !ok {
 			return fmt.Errorf("unresolved global ID %d", v.GlobalID)
 		}
+		if c.mctx.scalarGlobals[v.GlobalID] {
+			t := c.mctx.globalTypes[v.GlobalID]
+			return c.emitTypedLoad(t.Kind, rawGlobalAddrExpr(gidx), 0, t)
+		}
 		c.emitGlobalGet(gidx)
 	case *ir.Unary:
 		return c.emitUnary(v)
@@ -1683,6 +1698,15 @@ func (c *fnCompiler) emitUnary(v *ir.Unary) error {
 	switch v.Op {
 	case "&", "&mut":
 		switch x := v.Operand.(type) {
+		case *ir.GlobalGet:
+			if c.mctx.scalarGlobals[x.GlobalID] {
+				idx, ok := c.mctx.globalIdx[x.GlobalID]
+				if !ok {
+					return fmt.Errorf("unresolved global ID %d", x.GlobalID)
+				}
+				c.emitGlobalGet(idx)
+				return nil
+			}
 		case *ir.LocalGet:
 			if slot, ok := c.addrTakenSlot[x.LocalID]; ok {
 				c.emitLocalGet(slot)
@@ -4070,7 +4094,13 @@ func valueInMemory(t ir.Type, enums map[string]*ir.EnumDef) bool {
 		t.Kind == ir.TypeEnum && enums[t.Name] != nil && enums[t.Name].HasPayload
 }
 
-func collectFrameSlots(fn *ir.Func, enums map[string]*ir.EnumDef) (map[int]bool, []int, []*ir.Unary) {
+type frameSlots struct {
+	addrTaken map[int]bool
+	copies    []int
+	operands  []*ir.Unary
+}
+
+func collectFrameSlots(fn *ir.Func, enums map[string]*ir.EnumDef, globals map[int]bool) frameSlots {
 	out := make(map[int]bool)
 	var copies []int
 	var operands []*ir.Unary
@@ -4097,6 +4127,12 @@ func collectFrameSlots(fn *ir.Func, enums map[string]*ir.EnumDef) (map[int]bool,
 					}
 				} else if isSpillableScalarLocal(ex.Operand.Type(), enums) {
 					switch x := ex.Operand.(type) {
+					case *ir.GlobalGet:
+						if x.Ty.IsNumeric() || x.Ty.Kind == ir.TypeBool {
+							globals[x.GlobalID] = true
+						} else {
+							operands = append(operands, ex)
+						}
 					case *ir.IndexGet, *ir.FieldGet:
 						// Addressable projections already have storage.
 					case *ir.Unary:
@@ -4286,7 +4322,7 @@ func collectFrameSlots(fn *ir.Func, enums map[string]*ir.EnumDef) (map[int]bool,
 	}
 
 	walkS(fn.Body)
-	return out, copies, operands
+	return frameSlots{out, copies, operands}
 }
 
 func (c *fnCompiler) emitLoadScalarFromSlot(slotLoc uint32, ty ir.Type) error {
