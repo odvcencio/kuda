@@ -88,7 +88,7 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 | Supply-Chain Attestation | `kuda build --attest` / `verify-receipt` | SLSA v1.0 (`*.slsa.json`) + CycloneDX 1.5 (`*.cdx.json`) + `AuditELF`/`AuditWASM`/`AuditJS`/`AuditGoPkg`; 1-byte tamper rejected |
 | LSP 3.17 + Editors | `lsp/`, `editors/{vscode,neovim,zed}` | All 12 core LSP 3.17 capabilities + `acid/inspect`, `highlights.scm` semantic tokens, UTF-16 & cross-file rename; `5/5` `-race` PASS |
 | MCP Server | `mcp/`, `kuda mcp` | MCP `2025-03-26` zero-dep stdio (newline + `Content-Length`), `12` tools, `9` resources, `3` prompts |
-| Diagnostic Catalog | `frontend/diag_catalog.go`, `kuda explain-error` | **`98/98` (`100%`)** emitted `KDxxxx` codes documented across `frontend`/`pkg`/`check`/`emit`/`kdm`/`lint`/`verify`; all `GoodExample` snippets verified |
+| Diagnostic Catalog | `frontend/diag_catalog.go`, `kuda explain-error` | **`99/99` (`100%`)** emitted `KDxxxx` codes documented across `frontend`/`pkg`/`check`/`emit`/`kdm`/`lint`/`verify` (incl. `KD4401`); all `GoodExample` snippets verified |
 | Crash-Resistance Fuzzing | `frontend/`, `pkg/`, `dsl/arbiter/` (`3s` each) | **`473,555` total execs, `0` panics/crashes** (`2,659` frontend, `309,377` manifest, `161,519` Arbiter) |
 
 ---
@@ -182,7 +182,19 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 
 ---
 
-## 11. Reproduction
+## 11. Unreleased — `kudac/` Pure-Kuda Compiler, PQC/Crypto/Math3D Stdlib, Hybrid Signatures & Constant-Time Verifier
+
+| Area | Artifact / Command | Verified Result |
+| :--- | :--- | :--- |
+| Multi-Module Pure-Kuda `kudac/` | `kudac/{gtsv3,ast,sema,ir,lower,pkg,emit_c23,emit_wasm32}.kd` | **`88,256 B` ELF**, **`60/60` zero-alloc**, **`47/47` pure passes zero-syscall**, `125/125` CST parity (`42.07 MB/s`), `25/25` AST parity (`674` decls), **`3-way bit-exact parity`** (`kudac->c23 == kudac->wasm32 == go_kuda`, `174 B` 0-import WASM / `718 B` C23) |
+| Post-Quantum & Crypto Stdlib (`14/14`) | `stdlib/{crypto,math3d,pqc}.kd` | `std::pqc` (`11,294 B`, `37` funcs): NIST FIPS 202 `SHA3-256`/`SHAKE256` exact, `256/256` ML-KEM NTT round-trip mod `3329`, `5,750 B` 0-import WASM, **`0` `KD4401` violations**, `zero_alloc=true`; `crypto` `11,763 B` & `math3d` `10,797 B` (`lint=0`, C23 == WASM32) |
+| Crypto-Agile Hybrid Signatures | `pkg/hybrid_sig.go` | `ed25519+wots-sha256` (RFC-8391 WOTS+ `w=16` `67` chains + 4-level Merkle); rejects forged ECC, forged WOTS+/Merkle (simulated Shor break), suite downgrade (`KD4306`), and 1-bit digest/source tampers |
+| Static Constant-Time Verifier | `verify/consttime.go`, `kuda verify --constant-time` | `KD4401` forward taint verifier (`secret_branch`, `secret_index`, `secret_div_mod`, `secret_loop_cond`) pre- & post-`ir.OptimizeModule`; **`99/99`** `KDxxxx` catalog + **`16`** MCP resources |
+| Compiler Dogfooding Fixes | `emit/c23/emit.go`, `frontend/{sema,lower}.go`, `emit/wasm32/codegen.go`, `check/{hir,engine}.go` | Local `[N]T = null` -> `= {0}`/`memset` across all 4 C compilers (`ftlc` `1,088 B` `zero_alloc=true`, `hello_cell.kd` still `1,280 B`); scalar `*ptr = val` -> `ir.MemStore` (`960 B` C23 / `180 B` WASM32, `KD3005` on immutable `&T`/`*T`); scalar `&mut` local shadow-stack spill in `wasm32` (`498 B`, `0` imports, `ADDR_TAKEN_WASM_OK`); `check` `&mut`/`&`/`*` unary typing (`stdlib/` `0` diags) |
+
+---
+
+## 12. Reproduction
 
 ```bash
 make build

@@ -5,6 +5,28 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Multi-Module Pure-Kuda Compiler (`kudac/`)**
+  - Implemented `gtsv3.kd`, `ast.kd`, `sema.kd`, `ir.kd`, `lower.kd`, `pkg.kd`, `emit_c23.kd`, and `emit_wasm32.kd` using pure in-memory SoA slabs (`0` `memfs`, `0` heap allocs).
+  - Full 7-module pipeline ELF (`88,256 B`, `60/60` zero-alloc, `47/47` pure passes zero-syscall) compiles raw `.kd` source end-to-end into native C23 (`718 B`) and 0-import WebAssembly (`174 B`) with bit-exact 3-way parity (`kudac->c23 == kudac->wasm32 == go_kuda`).
+  - Verified `125/125` CST parity (`42.07 MB/s`), `25/25` AST declaration parity (`674` decls), and `103+`-file `lint --arch` cleanliness (`KD7003`).
+- **Expanded Stdlib (`14/14`): `std::crypto`, `std::math3d`, and Constant-Time `std::pqc`**
+  - Added pure-Kuda `stdlib/crypto.kd` (`11,763 B`), `stdlib/math3d.kd` (`10,797 B`), and `stdlib/pqc.kd` (`11,294 B`: constant-time bitwise helpers, NIST FIPS 202 `SHA3-256`/`SHAKE256`, FIPS 203 ML-KEM 256-pt `ntt_256`/`inv_ntt_256` mod `3329`, outward-rounded `IntervalI64`/`IntervalF64`; `zero_alloc=true`, `5,750 B` 0-import WASM32, `0` `KD4401` violations).
+  - Now **14/14** embedded stdlib modules and **16** MCP resources (`14` stdlib + `2` core).
+- **Crypto-Agile Hybrid Signatures & Constant-Time Side-Channel Verifier (`pkg/hybrid_sig.go`, `verify/consttime.go`, `kuda verify --constant-time`)**
+  - Added `ed25519+wots-sha256` dual-signature support (Ed25519 + RFC-8391 WOTS+ `w=16` + 4-level Merkle auth path) integrated with `.kdmod` (`KD4306` downgrade rejection).
+  - Added static forward-taint `@constant_time` / `@secret` verifier emitting **`KD4401`** (`secret_branch`, `secret_index`, `secret_div_mod`, `secret_loop_cond`) pre- and post-`ir.OptimizeModule`; diagnostic catalog now **`99/99` (`100%`)** with `AutoFix`.
+
+### Fixed
+
+- `emit/c23`: local/global/field `[N]T = null` now emits ISO C23 `= {0}` / `memset(..., 0, sizeof(...))` across `ftlc`, `zig cc`, `clang`, and `gcc` (`examples/hello_cell.kd` unchanged at `1,280 B`).
+- `frontend`: scalar dereference assignment `*ptr = val` / `*ptr += val` now lowers to `ir.MemStore` on `&mut T` and rejects immutable `&T`/`*T` with `KD3005`.
+- `emit/wasm32`: linear-memory shadow-stack spill for address-taken scalar `&mut` locals (`0` host imports).
+- `check`: concatenated `&mut` tokens in `unary_expr` (`check/hir.go`) and added `&mut`/`&`/`*` typing in `ExprUnary` (`check/engine.go`), bringing `stdlib/` (`14/14` incl. `crypto.kd`) to `0` `check` diagnostics.
+
 ## [0.6.0] - 2026-12-26
 
 Systems, safety, and verification release: static `trait`s + `@specialize`, `linear` handles with deterministic LIFO `drop`, unboxed `T ! (A | B)` error unions, `const` generics, `@unit` SI algebra, `@wire @bits(N)` bitfields, `@step(hz, rollback)`, proof-guided MIR optimization (`--proof-opt`), capability-diff firewall (`kuda audit`) + Ed25519 `.kdmod` (`kuda mod`), deterministic simulation (`kuda test --sim`), MIR UB interpreter (`kuda miri`), `kuda fix`, zero-libc `--profile freestanding` + 10k-fiber scheduler, polyglot ABI (`--emit-abi=c,ts,py,lean`), function-level CAS (`pkg/cas.go`), and **3 new pure-Kuda stdlib modules** (`collections`, `netplay`, `media`).

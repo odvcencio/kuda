@@ -31,6 +31,7 @@ func cmdVerify(args []string) (int, error) {
 	emitTLA := fs.String("emit-tla", "", "export TLC-ready .tla + .cfg model files into dir")
 	emitLean := fs.String("emit-lean", "", "export Lean 4 .lean proof-obligation module into dir")
 	mermaidOut := fs.String("mermaid-out", "", "export @fsm Mermaid stateDiagram-v2 (.mmd) files into dir")
+	constantTime := fs.Bool("constant-time", false, "enforce constant-time taint verification (KD4401) pre- and post-optimization")
 	asJSON := fs.Bool("json", false, "print verification report as JSON")
 	inFile, _, err := parseInterspersed(fs, args)
 	if err != nil {
@@ -70,6 +71,16 @@ func cmdVerify(args []string) (int, error) {
 	concRep := verify.VerifyConcurrency(mod)
 	budgetRep := verify.VerifyResourceBudgets(mod)
 	fsmRep := verify.VerifyFSMs(mod)
+	var ctRep *verify.ConstTimeReport
+	var ctErr error
+	if *constantTime {
+		ctRep, ctErr = verify.VerifyConstantTimeAfterOpt(mod)
+	} else {
+		ctRep, ctErr = verify.VerifyConstantTime(mod)
+	}
+	if ctErr != nil {
+		return 1, ctErr
+	}
 	if fsmRep != nil && len(fsmRep.FSMs) > 0 {
 		specs, serr := verify.ParseFSMSpecs(mod)
 		if serr == nil {
@@ -120,16 +131,18 @@ func cmdVerify(args []string) (int, error) {
 	if *asJSON {
 		payload := struct {
 			*verify.ModuleReport
-			Contracts   *verify.ContractReport    `json:"contracts,omitempty"`
-			Concurrency *verify.ConcurrencyReport `json:"concurrency,omitempty"`
-			Budgets     *verify.BudgetReport      `json:"budgets,omitempty"`
-			FSMs        *verify.FSMReport         `json:"fsms,omitempty"`
+			Contracts    *verify.ContractReport    `json:"contracts,omitempty"`
+			Concurrency  *verify.ConcurrencyReport `json:"concurrency,omitempty"`
+			Budgets      *verify.BudgetReport      `json:"budgets,omitempty"`
+			FSMs         *verify.FSMReport         `json:"fsms,omitempty"`
+			ConstantTime *verify.ConstTimeReport   `json:"constant_time,omitempty"`
 		}{
 			ModuleReport: rep,
 			Contracts:    contractRep,
 			Concurrency:  concRep,
 			Budgets:      budgetRep,
 			FSMs:         fsmRep,
+			ConstantTime: ctRep,
 		}
 		raw, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
@@ -158,6 +171,13 @@ func cmdVerify(args []string) (int, error) {
 		if fsmRep != nil && (len(fsmRep.FSMs) > 0 || len(fsmRep.Errors) > 0) {
 			fmt.Print(fsmRep.Format())
 		}
+		if ctRep != nil && (*constantTime || ctRep.CheckedFuncs > 0 || !ctRep.Passed) {
+			fmt.Printf("constant-time: checked=%d passed=%v violations=%d\n",
+				ctRep.CheckedFuncs, ctRep.Passed, len(ctRep.Violations))
+			for _, v := range ctRep.Violations {
+				fmt.Fprintf(os.Stderr, "  %s [%s] %s: %s\n", v.Code, v.Kind, v.Func, v.Detail)
+			}
+		}
 		if len(rep.TLAFiles) > 0 {
 			fmt.Printf("  tla+:   %v\n", rep.TLAFiles)
 		}
@@ -169,13 +189,15 @@ func cmdVerify(args []string) (int, error) {
 	concOK := concRep == nil || concRep.DeadlockFree
 	budgetOK := budgetRep == nil || budgetRep.OK
 	fsmOK := fsmRep == nil || fsmRep.AllVerified
+	ctOK := ctRep == nil || ctRep.Passed
 	hasChecks := len(rep.Reports) > 0 ||
 		(contractRep != nil && (contractRep.Summary.TotalObligations > 0 || contractRep.Attenuation != nil)) ||
 		(concRep != nil && len(concRep.Functions) > 0) ||
 		(fsmRep != nil && len(fsmRep.FSMs) > 0) ||
+		(ctRep != nil && ctRep.CheckedFuncs > 0) ||
 		hasDeclaredBudget ||
 		(budgetRep != nil && len(budgetRep.Violations) > 0)
-	if rep.Failed > 0 || !contractsOK || !concOK || !budgetOK || !fsmOK || !hasChecks {
+	if rep.Failed > 0 || !contractsOK || !concOK || !budgetOK || !fsmOK || !ctOK || !hasChecks {
 		return 1, nil
 	}
 	return 0, nil

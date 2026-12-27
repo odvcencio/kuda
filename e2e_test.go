@@ -1632,16 +1632,16 @@ func TestE2E_Phase8VerifiableKDMCheckout(t *testing.T) {
 		}
 	}
 
-	// 5. Diagnostic catalog covers all 98 emitted KDxxxx codes across the repo
-	for _, code := range []string{"KD2701", "KD2702", "KD2703", "KD2801", "KD3006", "KD3007", "KD3101", "KD3201", "KD4301", "KD4305", "KD5010", "KD5011", "KD6007", "KD6008", "KD7001", "KD7002", "KD7003", "KD7004", "KD8001", "KD8004"} {
+	// 5. Diagnostic catalog covers all 99 emitted KDxxxx codes across the repo (incl. KD4401)
+	for _, code := range []string{"KD2701", "KD2702", "KD2703", "KD2801", "KD3006", "KD3007", "KD3101", "KD3201", "KD4301", "KD4305", "KD4401", "KD5010", "KD5011", "KD6007", "KD6008", "KD7001", "KD7002", "KD7003", "KD7004", "KD8001", "KD8004"} {
 		dOut, _, _ := runLC(t, "explain-error", code)
 		if !strings.Contains(dOut, code) {
 			t.Fatalf("explain-error %s missing code:\n%s", code, dOut)
 		}
 	}
 	allOut, _, _ := runLC(t, "explain-error", "--all")
-	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 98 {
-		t.Fatalf("expected 98 documented KDxxxx codes, got %d", got)
+	if got := len(strings.Split(strings.TrimSpace(allOut), "\n")); got != 99 {
+		t.Fatalf("expected 99 documented KDxxxx codes, got %d", got)
 	}
 }
 
@@ -2012,7 +2012,7 @@ func TestE2E_Phase13EosTurboQuantAndFSM(t *testing.T) {
 		}
 	}
 
-	// 3. Diagnostic catalog covers all 98 KDxxxx codes (`98/98`)
+	// 3. Diagnostic catalog covers all 99 KDxxxx codes (`99/99`)
 	for _, code := range []string{"KD2701", "KD2702", "KD2703"} {
 		dOut, _, _ := runLC(t, "explain-error", code)
 		if !strings.Contains(dOut, code) {
@@ -2024,7 +2024,7 @@ func TestE2E_Phase13EosTurboQuantAndFSM(t *testing.T) {
 	if err := json.Unmarshal([]byte(allJSON), &entries); err != nil {
 		t.Fatalf("unmarshal explain-error --all --json: %v", err)
 	}
-	if len(entries) != 98 {
-		t.Fatalf("expected 98 KDxxxx JSON entries, got %d", len(entries))
+	if len(entries) != 99 {
+		t.Fatalf("expected 99 KDxxxx JSON entries, got %d", len(entries))
 	}
 }
