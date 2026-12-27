@@ -63,6 +63,9 @@ func (k *kernel) value(expr ir.Expr) (string, error) {
 			return v, nil
 		}
 		return "", fmt.Errorf("uninitialized local %s", k.fn.LocalByID(x.LocalID).Name)
+	case *ir.ConstInt:
+		// Unsuffixed integers can take f32 from their assignment context.
+		return fmt.Sprintf("0f%08X", math.Float32bits(float32(x.Val))), nil
 	case *ir.ConstFloat:
 		return fmt.Sprintf("0f%08X", math.Float32bits(float32(x.Val))), nil
 	case *ir.IndexGet:
@@ -77,6 +80,11 @@ func (k *kernel) value(expr ir.Expr) (string, error) {
 		}
 	case *ir.MathUnary:
 		switch x.Op {
+		case "f32_from_bits":
+			// The frontend uses an explicit bit pattern for negative zero.
+			if c, ok := x.Arg.(*ir.ConstInt); ok && c.Ty.Kind == ir.TypeU32 && c.Val <= math.MaxUint32 {
+				return fmt.Sprintf("0f%08X", c.Val), nil
+			}
 		case "f32_sqrt":
 			return k.unary("sqrt.rn", x.Arg)
 		case "f32_abs":
@@ -121,6 +129,11 @@ func (k *kernel) store(base, index ir.Expr, field string, val ir.Expr) error {
 	src, err := k.value(val)
 	if err != nil {
 		return err
+	}
+	if src[0] != '%' {
+		reg := k.temp()
+		k.line("mov.f32 %s, %s;", reg, src)
+		src = reg
 	}
 	k.line("st.global.f32 %s, %s;", addr, src)
 	return nil
