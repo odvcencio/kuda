@@ -84,9 +84,9 @@ func TestRejectRowMapDependencies(t *testing.T) {
 	for _, tc := range []struct{ name, from, to string }{
 		{"wrong_stride", "j * out.len", "j * x.len"},
 		{"other_row", "out.len + row", "out.len + j"},
-		{"mixed_layout", "bias[row]", "x[row]"},
-		{"matrix_in_map", "bias[row]", "m[row]"},
-		{"column_state", "m[i]", "state[j].first"},
+		{"mixed_layout", "bias[row]", "bias[row] + x[row]"},
+		{"matrix_in_map", "bias[row]", "bias[row] + m[row]"},
+		{"column_state", "m[i]", "m[i] + state[j].first"},
 		{"across_rows", "bias[row]", "bias[row+1]"},
 		{"read_accumulator", "m[i]", "sum * m[i]"},
 		{"wrong_addend", "x[j], sum", "x[j], 0.0f32"},

@@ -632,6 +632,57 @@ bytes. To launch several independent products together, follow these steps.
    Read-only inputs may be shared. Keep device storage live through stream
    completion. The driver cannot check the supplied allocation sizes.
 
+#### Finding the first maximum in each row on CUDA
+
+Build `selectrows.kd` with
+`kuda build --target=ptx --ptx-split-rows -o selectrows.ptx selectrows.kd`.
+
+```kuda
+pkg selectrows
+
+@export("argmax")
+func argmax_rows(logits: []f32, ids: []mut u32) {
+    par for row in 0..ids.len {
+        let width = logits.len / ids.len
+        let start = row * width
+        var best: usize = 0
+        for j in 1..width {
+            if logits[start + j] > logits[start + best] {
+                best = j
+            }
+        }
+        ids[row] = best as u32
+    }
+}
+```
+
+Keep the strict comparison and the zero initial index. Ties, including
+signed zeros, keep the first occurrence. An initial NaN stays first.
+Later NaNs never win. A zero-width row returns zero without reading input.
+For zero rows, skip the launch.
+
+Pass a row-major `f32` matrix, a separate `u32` output per row, then the
+row and column counts as `u32`. The column count equals
+`floor(logits.len / ids.len)`. Any trailing elements are ignored. Use
+64-bit device pointers, allocate space for the full matrix and launch
+`argmax` with one block of 256 threads per row. With `--ptx-groups=N`,
+`argmax_grouped` takes N descriptors of 24 bytes in the same field order.
+Use grid Y to select a job and grid X for its rows.
+
+For a few wide rows, `--ptx-split-rows` adds two entries. Choose a `u32`
+part count from 1 through 256. Allocate two separate scratch buffers of
+`rows * parts` four-byte elements each, one for values and one for indices.
+Keep them disjoint from the input and output. Launch both kernels on the
+same stream with 256 threads per block and the same row and part counts.
+
+1. Launch `argmax_parts(logits, values, indices, rows, cols, parts)`
+   with grid `(rows, parts, 1)`.
+2. Launch `argmax_finish(values, indices, ids, rows, parts)` with grid
+   `(rows, 1, 1)`. Read the winning column indices from `ids`.
+
+The scratch contents are private to this pair. Grouped launches use the
+single-kernel form. Measure both forms for your matrix size and device.
+
 #### CUDA block reductions followed by a parallel loop
 
 Use one block to compute a sum and apply it to every element without
