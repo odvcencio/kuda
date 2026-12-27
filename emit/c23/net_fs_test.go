@@ -2,8 +2,13 @@ package c23_test
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -328,3 +333,274 @@ func TestFiberDefaultStackDurableFSNoCanaryTrap(t *testing.T) {
 	}
 	t.Logf("fiber default-stack durable fs.* OK: ELF=%d B exit=0 bytes=%d", rr.Build.BinarySize, len(got))
 }
+
+func TestNetFSFiberEpollHighConcurrencyAndThroughput(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux epoll")
+	}
+	if _, err := c23.FindFTLC(); err != nil {
+		t.Skip(err)
+	}
+	// Use the language emitter to select the runtime, then drive the same
+	// scheduler from C so the test can inspect waiters and stack canaries.
+	const src = `
+pkg netpoll
+func main() -> i32 uses /net/tcp:rw {
+    par {
+        { net.close(-1) }
+        { net.close(-1) }
+    }
+    return 0
+}
+`
+	mod, diags, err := frontend.Compile("netpoll.kd", []byte(src))
+	if err != nil {
+		t.Fatalf("%v\n%s", err, frontend.RenderDiagnostics([]byte(src), diags))
+	}
+	for _, workers := range []int{1, 4} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			opts := c23.DefaultOptions()
+			opts.UseFibers = true
+			opts.MaxFibers = 1024
+			opts.FiberWorkers = workers
+			opts.EmitMainWrapper = false
+			res, err := c23.Emit(mod, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if workers == 1 {
+				assertNoPthreadRuntime(t, res.Source)
+			}
+			pure := c23.EmitFiberRuntimeC23(c23.FiberBudget{WorkerThreads: workers})
+			for _, word := range []string{"epoll", "eventfd", "netpoll", "wake_efd"} {
+				if strings.Contains(pure, word) {
+					t.Fatalf("pure fibers include %q", word)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			b, err := c23.BuildCSource(ctx, res.Source+netPollHarness, c23.BuildOptions{
+				OutputPath: filepath.Join(t.TempDir(), "netpoll"), OptLevel: "-O3", NoCache: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			nulls := len(regexp.MustCompile(`"allocates"\s*:\s*null`).FindAll(b.FactsRaw, -1))
+			if !b.AllZeroAlloc || nulls == 0 || nulls != len(b.Facts) {
+				t.Fatalf("allocates: null for %d/%d functions", nulls, len(b.Facts))
+			}
+			t.Logf("allocates: null for %d/%d functions", nulls, len(b.Facts))
+			for _, transport := range []string{"socketpair", "tcp"} {
+				t.Run(transport, func(t *testing.T) {
+					out, err := exec.CommandContext(ctx, b.BinaryPath, transport).CombinedOutput()
+					if err != nil {
+						t.Fatalf("%v\n%s", err, out)
+					}
+					var ns [5]int64
+					if _, err := fmt.Sscan(string(out), &ns[0], &ns[1], &ns[2], &ns[3], &ns[4]); err != nil {
+						t.Fatalf("missing timing samples: %q", out)
+					}
+					sort.Slice(ns[:], func(i, j int) bool { return ns[i] < ns[j] })
+					rtt := float64(ns[2]) / 64e3
+					t.Logf("32 clients × 16 echoes, median of 5 × 64 round trips: RTT=%.2f µs %.0f ops/s", rtt, 1e6/rtt)
+					if rtt <= 0 || rtt >= 200 {
+						t.Fatalf("expected RTT below 200 µs, got %.2f µs", rtt)
+					}
+				})
+			}
+		})
+	}
+}
+
+const netPollHarness = `
+#include <stdio.h>
+_Static_assert(KD_NETPOLL_MAX_WAITERS >= 256, "netpoll capacity");
+static int listener, pairs[32][2], clients, rounds;
+static char address[32] = "127.0.0.1:";
+static kd_str_t addr;
+static int ok[32], served[32];
+static int64_t samples[5];
+static kd_fiber_chan_t start;
+static uint8_t tokens[32];
+
+static int send_message(int fd, uint8_t *buf) {
+    if (listener >= 0) return kd_net_write(fd, buf, 8).val == 8;
+    return write(fd, buf, 8) == 8;
+}
+
+static int receive(int fd, uint8_t *buf) {
+    size_t off = 0;
+    while (off < 8) {
+        kd_io_res_usize r = kd_net_read_timeout(fd, buf + off, 8 - off, 2000);
+        if (r.err || !r.val) return 0;
+        off += r.val;
+    }
+    return 1;
+}
+
+static void handler(kd_fiber_sched_t *s, void *arg) {
+    (void)s;
+    int i = (int)(intptr_t)arg, fd = pairs[i][1];
+    uint8_t buf[8];
+    for (int j = 0; j < rounds; ++j) {
+        if (!receive(fd, buf) || !send_message(fd, buf)) break;
+        ++served[i];
+    }
+    kd_net_close(fd);
+}
+
+static void accept_loop(kd_fiber_sched_t *s, void *arg) {
+    (void)arg;
+    for (int i = 0; i < clients; ++i) {
+        if (listener >= 0) {
+            kd_io_res_i32 a = kd_net_accept_timeout(listener, 2000);
+            if (a.err) return;
+            pairs[i][1] = a.val;
+        }
+        if (kd_fiber_spawn(s, handler, (void *)(intptr_t)i) < 0) return;
+    }
+    uint8_t go = 1;
+    for (int i = 0; i < clients; ++i) kd_fiber_chan_send(s, &start, &go);
+}
+
+static void client(kd_fiber_sched_t *s, void *arg) {
+    int i = (int)(intptr_t)arg;
+    int fd = listener >= 0 ? kd_net_dial(addr).val : pairs[i][0];
+    uint8_t go, buf[8];
+    if (fd < 0 || !kd_fiber_chan_recv(s, &start, &go)) return;
+    int64_t begin = 0;
+    for (int j = 0; j < rounds; ++j) {
+        uint8_t msg[8] = { 'P', 'I', 'N', 'G', (uint8_t)i, (uint8_t)(j >> 8), (uint8_t)j, 0 };
+        if (clients == 1 && j % 64 == 0) begin = kd_fiber_now_ns();
+        if (!send_message(fd, msg) || !receive(fd, buf) || memcmp(msg, buf, 8)) break;
+        if (clients == 1 && j % 64 == 63) samples[j / 64] = kd_fiber_now_ns() - begin;
+        ++ok[i];
+    }
+    kd_net_close(fd);
+}
+
+static int echo(kd_fiber_sched_t *s, int n, int count) {
+    clients = n;
+    rounds = count;
+    kd_fiber_chan_init(&start, tokens, 32, 1);
+    for (int i = 0; i < n; ++i) {
+        ok[i] = served[i] = 0;
+        if (listener < 0 && (socketpair(AF_UNIX, SOCK_STREAM, 0, pairs[i]) ||
+            kd_net_set_nonblock(pairs[i][0]) || kd_net_set_nonblock(pairs[i][1]))) return 1;
+        if (kd_fiber_spawn(s, client, (void *)(intptr_t)i) < 0) return 2;
+    }
+    if (kd_fiber_spawn(s, accept_loop, NULL) < 0) return 3;
+    uint32_t gen = s->net_generation;
+    kd_fiber_run(s);
+    if (s->active_count || s->stack_overflows || s->net_waiting || gen == s->net_generation) return 4;
+    kd_fiber_chan_destroy(&start);
+    for (int i = 0; i < n; ++i) {
+        if (ok[i] != count || served[i] != count) {
+            printf("client %d echoed %d, handler served %d\n", i, ok[i], served[i]);
+            return 5;
+        }
+    }
+    return 0;
+}
+
+static int shared[2], cancelled[KD_NETPOLL_MAX_WAITERS + 1], timed, mixed;
+static void reader(kd_fiber_sched_t *s, void *arg) {
+    (void)s;
+    cancelled[(intptr_t)arg] = kd_net_wait_fd(shared[0], POLLIN, -1);
+}
+
+static void closer(kd_fiber_sched_t *s, void *arg) {
+    (void)arg;
+    for (;;) {
+        KD_LOCK(s->park_mu);
+        uint32_t waiting = s->net_waiting;
+        KD_UNLOCK(s->park_mu);
+        if (waiting == KD_NETPOLL_MAX_WAITERS) break;
+        kd_fiber_yield(s);
+    }
+    /* The full table must still allow a writable descriptor through poll. */
+    if (kd_net_wait_fd(shared[0], POLLOUT, 100) != 0) return;
+    if (kd_fiber_spawn(s, reader, (void *)(intptr_t)KD_NETPOLL_MAX_WAITERS) < 0) return;
+    for (;;) {
+        KD_LOCK(s->park_mu);
+        bool overflow = s->fallback != NULL;
+        KD_UNLOCK(s->park_mu);
+        if (overflow) break;
+        kd_fiber_yield(s);
+    }
+    kd_net_close(shared[0]);
+    kd_net_close(shared[1]);
+    int fresh[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fresh)) return;
+    int64_t t0 = kd_fiber_now_ns();
+    int rc = kd_net_wait_fd(fresh[0], POLLIN, 5);
+    int64_t elapsed = kd_fiber_now_ns() - t0;
+    timed = rc == 110 && elapsed >= 5000000 && elapsed < 250000000;
+    kd_net_close(fresh[0]);
+    kd_net_close(fresh[1]);
+}
+
+static void writer(kd_fiber_sched_t *s, void *arg) {
+    (void)arg;
+    for (;;) {
+        KD_LOCK(s->park_mu);
+        bool parked = s->net_waiting && (s->worker_count == 1 || s->poller_sleeping);
+        KD_UNLOCK(s->park_mu);
+        if (parked) break;
+        kd_fiber_yield(s);
+    }
+    /* A new timer must interrupt an indefinite epoll_wait on another worker. */
+    kd_fiber_timeout(s, 1000000);
+    /* POLLOUT must leave the concurrent POLLIN armed. */
+    if (kd_net_wait_fd(shared[0], POLLOUT, 1000)) return;
+    KD_LOCK(s->park_mu);
+    mixed = s->net_waiting == 1;
+    KD_UNLOCK(s->park_mu);
+    if (write(shared[1], "x", 1) != 1) mixed = 0;
+}
+
+int main(int argc, char **argv) {
+    kd_fiber_sched_t *s = kd_fiber_default_sched();
+    if (s->epfd < 0 || argc != 2) return 10;
+    listener = -1;
+    if (argv[1][0] == 't') {
+        kd_str_t local = { (const uint8_t *)"127.0.0.1:0", 11 };
+        kd_io_res_i32 l = kd_net_listen(local);
+        if (l.err) { printf("listen errno=%d\n", l.err); return 11; }
+        listener = l.val;
+        unsigned port = kd_net_local_port(listener).val;
+        for (int i = 14; i >= 10; --i) {
+            address[i] = (char)('0' + port % 10);
+            port /= 10;
+        }
+        addr.ptr = (const uint8_t *)address;
+        addr.len = 15;
+    } else {
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, shared)) return 12;
+        for (int i = 0; i < KD_NETPOLL_MAX_WAITERS; ++i)
+            if (kd_fiber_spawn(s, reader, (void *)(intptr_t)i) < 0) return 13;
+        if (kd_fiber_spawn(s, closer, NULL) < 0) return 14;
+        kd_fiber_run(s);
+        if (!timed || s->active_count || s->net_waiting || s->stack_overflows) return 15;
+        if (s->fallback) return 16;
+        for (int i = 0; i <= KD_NETPOLL_MAX_WAITERS; ++i) if (cancelled[i] != EBADF) return 16;
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, shared)) return 17;
+        if (kd_fiber_spawn(s, reader, NULL) < 0 || kd_fiber_spawn(s, writer, NULL) < 0) return 18;
+        kd_fiber_run(s);
+        if (!mixed || cancelled[0] != 0 || s->active_count || s->net_waiting) return 19;
+        kd_net_close(shared[0]);
+        kd_net_close(shared[1]);
+    }
+    int rc = echo(s, 32, 16);
+    if (rc) return 20 + rc;
+    rc = echo(s, 1, 320);
+    if (rc) return 30 + rc;
+    kd_net_close(listener);
+    for (int i = 0; i < KD_NETPOLL_MAX_WAITERS; ++i)
+        if (s->waiters[i].state != KD_NETPOLL_FREE) return 40;
+    kd_fiber_shutdown(s);
+    if (s->epfd != -1 || s->wake_efd != -1) return 41;
+    for (int i = 0; i < 5; ++i) printf("%lld ", (long long)samples[i]);
+    return 0;
+}
+`

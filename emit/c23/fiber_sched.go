@@ -8,9 +8,10 @@ import (
 // FiberBudget configures the static zero-heap-allocation slab bounds for the
 // uncolored cooperative M:N fiber runtime (`@budget(threads = M, stack = K)`).
 type FiberBudget struct {
-	MaxFibers     int // Maximum concurrent live fiber slots in static slab (default 1024).
-	StackBytes    int // Fixed stack size per fiber in bytes, 16-byte aligned (default 4096).
-	WorkerThreads int // Worker count from `@budget(threads = M)` (default 1).
+	MaxFibers     int  // Maximum concurrent live fiber slots in static slab (default 1024).
+	StackBytes    int  // Fixed stack size per fiber in bytes, 16-byte aligned (default 4096).
+	WorkerThreads int  // Worker count from `@budget(threads = M)` (default 1).
+	NetPoll       bool // Include Linux socket waits for programs using net.*.
 }
 
 func normalizeFiberBudget(b FiberBudget) FiberBudget {
@@ -49,6 +50,9 @@ func EmitFiberRuntimeC23(budget FiberBudget) string {
 #include <unistd.h>
 #endif
 `)
+	if budget.NetPoll {
+		b.WriteString(fiberNetPollTypesC)
+	}
 	if multi {
 		b.WriteString(`#define KUDA_NEED_CONCURRENCY 1
 #include <pthread.h>
@@ -152,6 +156,16 @@ struct kd_fiber_sched {
 	} else {
 		b.WriteString("    int32_t ready_head, ready_tail;\n")
 	}
+	if budget.NetPoll {
+		b.WriteString(`#if defined(__linux__)
+    int epfd, wake_efd;
+    bool poller_sleeping;
+    uint32_t net_waiting, net_generation;
+    kd_netpoll_waiter_t waiters[KD_NETPOLL_MAX_WAITERS];
+    kd_netpoll_fallback_t *fallback;
+#endif
+`)
+	}
 	b.WriteString(`    uint8_t stacks[KD_FIBER_MAX_SLOTS][KD_FIBER_STACK_BYTES];
 };
 
@@ -236,8 +250,11 @@ static void kd_fiber_swap(kd_fiber_ctx_t *from, const kd_fiber_ctx_t *to) { (voi
 }
 
 `)
+	if budget.NetPoll {
+		b.WriteString(fiberNetPollInitC)
+	}
 	if multi {
-		b.WriteString(fiberStealingC)
+		emitFiberStealing(&b, budget.NetPoll)
 	} else {
 		b.WriteString(fiberSingleC)
 	}
@@ -282,6 +299,12 @@ static void kd_fiber_swap(kd_fiber_ctx_t *from, const kd_fiber_ctx_t *to) { (voi
 #endif
 `)
 	}
+	if budget.NetPoll {
+		b.WriteString(`#if defined(__linux__)
+    kd_netpoll_init(s);
+#endif
+`)
+	}
 	b.WriteString(`#if defined(__linux__) && defined(SYS_io_uring_setup) && defined(KD_ENABLE_IO_URING)
     uint8_t params[120] = {0};
     long fd = syscall(SYS_io_uring_setup, 64, params);
@@ -292,7 +315,11 @@ static void kd_fiber_swap(kd_fiber_ctx_t *from, const kd_fiber_ctx_t *to) { (voi
 [[maybe_unused]] static inline void kd_fiber_shutdown(kd_fiber_sched_t *s) {
     if (!s) return;
 #if defined(__linux__)
-    if (s->io_ring_fd >= 0) { close(s->io_ring_fd); s->io_ring_fd = -1; s->io_uring_active = 0; }
+`)
+	if budget.NetPoll {
+		b.WriteString("    kd_netpoll_shutdown(s);\n")
+	}
+	b.WriteString(`    if (s->io_ring_fd >= 0) { close(s->io_ring_fd); s->io_ring_fd = -1; s->io_uring_active = 0; }
 #endif
 `)
 	if multi {
@@ -394,7 +421,14 @@ static inline void kd_fiber_prepare_wait(kd_fiber_sched_t *s, int32_t id, int64_
     KD_LOCK(s->park_mu);
     s->slots[id].wake_ns = deadline;
     s->slots[id].state = deadline ? KD_FIBER_SLEEPING : KD_FIBER_WAIT_CHAN;
-    KD_UNLOCK(s->park_mu);
+`)
+	if budget.NetPoll && multi {
+		b.WriteString(`#if defined(__linux__)
+    if (deadline) kd_netpoll_notify(s);
+#endif
+`)
+	}
+	b.WriteString(`    KD_UNLOCK(s->park_mu);
 }
 
 [[maybe_unused]] static inline void kd_fiber_timeout(kd_fiber_sched_t *s, int64_t wait_ns) {
@@ -423,7 +457,11 @@ static inline bool kd_fiber_wake_id(kd_fiber_sched_t *s, int32_t id) {
     return true;
 }
 
-static inline int64_t kd_fiber_scan(kd_fiber_sched_t *s) {
+`)
+	if budget.NetPoll {
+		b.WriteString(fiberNetPollC)
+	}
+	b.WriteString(`static inline int64_t kd_fiber_scan(kd_fiber_sched_t *s) {
     int64_t now = kd_fiber_now_ns(), earliest = 0;
     for (uint32_t i = 0; i < KD_FIBER_MAX_SLOTS; ++i) {
         kd_fiber_t *f = &s->slots[i];
@@ -481,7 +519,15 @@ static inline void kd_fiber_dispatch(kd_fiber_worker_t *w, int32_t id) {
         ++s->yield_count;
         if (w->post_op == KD_POST_YIELD || prev == 2u) kd_fiber_push_ready(s, id);
     }
-}
+`)
+	if budget.NetPoll {
+		b.WriteString(`#if defined(__linux__)
+    if (s->net_waiting && !s->poller_sleeping && (s->yield_count + s->completed_count) % 32u == 0)
+        kd_netpoll_run(s, 0, false);
+#endif
+`)
+	}
+	b.WriteString(`}
 
 [[maybe_unused]] static inline uint32_t kd_fiber_overflows(kd_fiber_sched_t *s) {
     KD_LOCK(s->park_mu);
@@ -492,7 +538,7 @@ static inline void kd_fiber_dispatch(kd_fiber_worker_t *w, int32_t id) {
 
 `)
 	if multi {
-		b.WriteString(fiberWorkersC)
+		emitFiberWorkers(&b, budget.NetPoll)
 	} else {
 		b.WriteString(`[[maybe_unused]] static inline void kd_fiber_run(kd_fiber_sched_t *s) {
     kd_fiber_active_sched = s;
@@ -500,7 +546,17 @@ static inline void kd_fiber_dispatch(kd_fiber_worker_t *w, int32_t id) {
         if (s->ready_head < 0) {
             int64_t earliest = kd_fiber_scan(s);
             if (s->ready_head < 0) {
-                if (!earliest) break;
+`)
+		if budget.NetPoll {
+			b.WriteString(`#if defined(__linux__)
+                if (s->net_waiting) {
+                    kd_netpoll_run(s, earliest, true);
+                    continue;
+                }
+#endif
+`)
+		}
+		b.WriteString(`                if (!earliest) break;
                 kd_fiber_park_wait_ns(s, earliest - kd_fiber_now_ns());
                 continue;
             }
@@ -563,7 +619,8 @@ static inline void kd_fiber_push_ready(kd_fiber_sched_t *s, int32_t id) {
 }
 `
 
-const fiberStealingC = `static pthread_key_t kd_fiber_tls_key;
+func emitFiberStealing(b *strings.Builder, netPoll bool) {
+	b.WriteString(`static pthread_key_t kd_fiber_tls_key;
 static pthread_once_t kd_fiber_tls_once = PTHREAD_ONCE_INIT;
 static _Atomic int kd_fiber_tls_ready;
 static void kd_fiber_tls_init(void) {
@@ -591,7 +648,14 @@ static inline void kd_fiber_push_ready(kd_fiber_sched_t *s, int32_t id) {
     atomic_store(&w->deque[b % KD_FIBER_MAX_SLOTS], id);
     atomic_store(&w->bottom, b + 1);
     ++s->ready_count;
-    pthread_cond_signal(&s->park_cv);
+`)
+	if netPoll {
+		b.WriteString(`#if defined(__linux__)
+    kd_netpoll_notify(s);
+#endif
+`)
+	}
+	b.WriteString(`    pthread_cond_signal(&s->park_cv);
 }
 
 static inline int32_t kd_fiber_pop(kd_fiber_worker_t *w) {
@@ -615,9 +679,11 @@ static inline int32_t kd_fiber_steal(kd_fiber_worker_t *victim) {
     }
     return -1;
 }
-`
+`)
+}
 
-const fiberWorkersC = `static void *kd_fiber_worker_main(void *raw) {
+func emitFiberWorkers(b *strings.Builder, netPoll bool) {
+	b.WriteString(`static void *kd_fiber_worker_main(void *raw) {
     kd_fiber_worker_t *w = (kd_fiber_worker_t *)raw;
     kd_fiber_sched_t *s = w->sched;
     if (pthread_setspecific(kd_fiber_tls_key, w)) __builtin_trap();
@@ -643,8 +709,29 @@ const fiberWorkersC = `static void *kd_fiber_worker_main(void *raw) {
         }
         int64_t earliest = kd_fiber_scan(s);
         if (s->ready_count) continue;
-        if (!s->active_count || (!earliest && !s->busy_workers)) {
-            s->stop = 1;
+`)
+	if netPoll {
+		b.WriteString(`#if defined(__linux__)
+        if (s->net_waiting) {
+            if (s->poller_sleeping) pthread_cond_wait(&s->park_cv, &s->park_mu);
+            else {
+                kd_netpoll_run(s, earliest, true);
+                pthread_cond_broadcast(&s->park_cv);
+            }
+            continue;
+        }
+#endif
+`)
+	}
+	b.WriteString(`        if (!s->active_count || (!earliest && !s->busy_workers)) {
+`)
+	if netPoll {
+		b.WriteString(`#if defined(__linux__)
+            kd_netpoll_notify(s);
+#endif
+`)
+	}
+	b.WriteString(`            s->stop = 1;
             pthread_cond_broadcast(&s->park_cv);
             break;
         }
@@ -680,7 +767,8 @@ const fiberWorkersC = `static void *kd_fiber_worker_main(void *raw) {
     s->workers_used = 0;
     for (uint32_t i = 0; i < KD_FIBER_WORKER_THREADS; ++i) s->workers_used += s->workers[i].executed;
 }
-`
+`)
+}
 
 const fiberChannelsC = `
 /* Wait nodes live in the caller's arms on the parked stack. Their lifetime

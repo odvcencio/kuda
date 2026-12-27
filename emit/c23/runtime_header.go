@@ -479,6 +479,7 @@ func emitRuntimePreamble(b *strings.Builder, mod *ir.Module, needSandbox, needCo
 				MaxFibers:     opts.MaxFibers,
 				StackBytes:    stackBytes,
 				WorkerThreads: resolveFiberWorkers(mod, opts.FiberWorkers),
+				NetPoll:       feat.needNetIO,
 			})
 		} else {
 			emitConcurrencyRuntime(b)

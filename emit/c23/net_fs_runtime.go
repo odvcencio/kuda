@@ -239,8 +239,7 @@ func emitDurableFSRuntime(b *strings.Builder) {
 
 // emitNetIORuntime emits the opt-in, zero-heap-allocation, fiber-aware POSIX
 // TCP networking helpers gated behind `#ifdef KD_NEED_NET_IO`. Emitted after
-// `emitFiberConcurrencyRuntime` so cooperative `kd_fiber_timeout` waiting is
-// available whenever a socket call executes inside a Kuda M:N fiber.
+// `emitFiberConcurrencyRuntime` so socket waits can park the current fiber.
 func emitNetIORuntime(b *strings.Builder) {
 	emitIOResultTypes(b)
 	b.WriteString(`#define KD_NEED_NET_IO 1
@@ -313,33 +312,44 @@ func emitNetIORuntime(b *strings.Builder) {
     return 0;
 }
 
-/* Cooperatively yields inside M:N fibers (250us probe slice) so OS worker threads
-   never block on slow peers; falls back to blocking poll outside fibers. */
+/* Outside a fiber, poll may block. Inside a fiber, use a short timer only
+   when the scheduler cannot register this descriptor. */
 [[maybe_unused]] static inline int32_t kd_net_wait_fd(int fd, short events, int64_t timeout_ms) {
+    if (fd < 0) return EBADF;
     int64_t deadline_ns = 0;
     if (timeout_ms >= 0) {
-        deadline_ns = kd_net_now_ns() + timeout_ms * 1000000LL;
+        int64_t now = kd_net_now_ns();
+        deadline_ns = timeout_ms > (INT64_MAX - now) / 1000000LL ? INT64_MAX : now + timeout_ms * 1000000LL;
     }
 #ifdef KD_FIBER_RUNTIME_INCLUDED
     kd_fiber_worker_t *w = kd_fiber_get_worker();
-    if (w && w->sched && w->cur_id >= 0) {
+    if (timeout_ms != 0 && w && w->sched && w->cur_id >= 0) {
+        kd_fiber_sched_t *s = w->sched;
+#ifdef KD_FIBER_NETPOLL
+        uint32_t mask = 0;
+        if (events & POLLIN) mask |= EPOLLIN;
+        if (events & POLLOUT) mask |= EPOLLOUT;
+        kd_netpoll_fallback_t fallback;
+        int ready = kd_netpoll_wait(s, w->cur_id, fd, mask, deadline_ns, &fallback);
+        if (ready >= 0) return ready;
+#endif
         for (;;) {
             struct pollfd pfd = { .fd = fd, .events = events, .revents = 0 };
             int rc = poll(&pfd, 1, 0);
-            if (rc > 0) return 0;
-            if (rc < 0) {
-                if (errno == EINTR) continue;
-                return errno ? errno : 5;
-            }
+            int result = -1;
+            if (rc > 0) result = (pfd.revents & POLLNVAL) ? EBADF : 0;
+            else if (rc < 0 && errno != EINTR) result = errno ? errno : 5;
             int64_t step_ns = 250000LL;
-            if (timeout_ms >= 0) {
+            if (result < 0 && deadline_ns) {
                 int64_t rem_ns = deadline_ns - kd_net_now_ns();
-                if (rem_ns <= 0) return KD_NET_ETIMEDOUT;
+                if (rem_ns <= 0) result = KD_NET_ETIMEDOUT;
                 if (rem_ns < step_ns) step_ns = rem_ns;
             }
-            kd_fiber_timeout(w->sched, step_ns);
-            w = kd_fiber_get_worker();
-            if (!w || !w->sched || w->cur_id < 0) break;
+#ifdef KD_FIBER_NETPOLL
+            result = kd_netpoll_check_fallback(s, &fallback, result);
+#endif
+            if (result >= 0) return result;
+            kd_fiber_timeout(s, step_ns);
         }
     }
 #endif
@@ -347,13 +357,12 @@ func emitNetIORuntime(b *strings.Builder) {
         int wait_ms = -1;
         if (timeout_ms >= 0) {
             int64_t rem_ns = deadline_ns - kd_net_now_ns();
-            if (rem_ns <= 0) return KD_NET_ETIMEDOUT;
-            int64_t ms = (rem_ns + 999999LL) / 1000000LL;
+            int64_t ms = rem_ns <= 0 ? 0 : 1 + (rem_ns - 1) / 1000000LL;
             wait_ms = ms > (int64_t)0x7fffffff ? 0x7fffffff : (int)ms;
         }
         struct pollfd pfd = { .fd = fd, .events = events, .revents = 0 };
         int rc = poll(&pfd, 1, wait_ms);
-        if (rc > 0) return 0;
+        if (rc > 0) return (pfd.revents & POLLNVAL) ? EBADF : 0;
         if (rc == 0) return KD_NET_ETIMEDOUT;
         if (errno == EINTR) continue;
         return errno ? errno : 5;
@@ -517,7 +526,21 @@ func emitNetIORuntime(b *strings.Builder) {
 }
 
 [[maybe_unused]] static inline void kd_net_close(int32_t fd) {
-    if (fd >= 0) (void)close(fd);
+    if (fd < 0) return;
+#ifdef KD_FIBER_NETPOLL
+    kd_fiber_worker_t *w = kd_fiber_get_worker();
+    if (w && w->sched) {
+        kd_fiber_sched_t *s = w->sched;
+        KD_LOCK(s->park_mu);
+        kd_netpoll_cancel(s, fd);
+        for (kd_netpoll_fallback_t *f = s->fallback; f; f = f->next)
+            if (f->fd == fd) f->fd = -1;
+        (void)close(fd);
+        KD_UNLOCK(s->park_mu);
+        return;
+    }
+#endif
+    (void)close(fd);
 }
 #else
 [[maybe_unused]] static inline kd_io_res_i32 kd_net_listen(kd_str_t a) { (void)a; return (kd_io_res_i32){ .err = 95, .val = -1 }; }
