@@ -26,7 +26,67 @@ func corpus(t *testing.T) []program {
 	if !ok {
 		t.Fatal("missing std.core")
 	}
+	collections, ok := stdlib.Source("collections")
+	if !ok {
+		t.Fatal("missing std.collections")
+	}
+	text, ok := stdlib.Source("text")
+	if !ok {
+		t.Fatal("missing std.text")
+	}
 	return []program{
+		{"methods_table", "i64", string(collections), `    var slots: [3]MapSlot<str, i64>
+    var order: [3]usize
+    var m: OrderedMap<str, i64>
+    if !m.Init(slots[..], order[..]) { return 1 }
+    if !m.Put("costarring", x) || !m.Put("liquid", 0) || !m.Put("", 11) || m.Put("four", 4) { return 2 }
+    if !m.Delete("costarring") || m.Has("costarring") || !m.Has("liquid") { return 3 }
+    if (m.Get("liquid") ?? -1) != 0 || (m.Get("missing") ?? 7) != 7 { return 4 }
+    if !m.Put("liquid", x * 2) || m.Len() != 2 || !m.Put("costarring", 22) { return 5 }
+    if m.At(0).key != "liquid" || m.At(1).key != "" || m.At(2).key != "costarring" { return 6 }
+    if m.At(3).state != 0 || m.Len() != 3 { return 7 }
+    var keys: Set<str>
+    var keySlots: [2]MapSlot<str, u8>
+    keys.Init(keySlots[..])
+    if !keys.Insert("λ") || !keys.Insert("a\x00b") || keys.Insert("a") { return 8 }
+    if keys.Len() != 2 || keys.Has("a") || !keys.Has("a\x00b") || !keys.Delete("λ") { return 9 }
+    return m.At(0).value + m.At(1).value + m.At(2).value + (keys.Len() as i64)`, 40},
+		{"methods_list", "i64", string(collections), `    var data: [4]i64
+    var input: [3]i64 = [8, 11, 4]
+    var list = NewList(data[..])
+    if !list.Push(x) || !list.Extend(input[..]) || list.Push(5) || list.Extend(input[..]) { return 1 }
+    if (list.Remove(1) ?? 0) != 8 || (list.Remove(3) ?? 10) != 10 { return 2 }
+    if (list.SwapRemove(0) ?? 0) != x || list.Len() != 2 || list.Cap() != 4 { return 3 }
+    var sum: i64 = 0
+    for i, value in list.Items() { sum = sum + value * (i as i64 + 1) }
+    let writable = list.MutItems()
+    writable[0] = 20
+    if (list.Pop() ?? 0) != 11 || (list.Pop() ?? 0) != 20 || (list.Pop() ?? -1) != -1 { return 4 }
+    list.Push(4)
+    list.Clear()
+    if list.Len() != 0 || list.Items().len != 0 { return 5 }
+    return sum + data[0]`, 30},
+		{"methods_builder", "i64", string(text), `    var data: [32]u8
+    var b = NewStringBuilder(data[..])
+    if !b.Append("ab") || !b.AppendCodepoint(0x1f3b9) || !b.AppendByte(32) { return 1 }
+    if b.Len() != 7 || b.Remaining() != 25 || b.Cap() != 32 || b.String() != "ab🎹 " { return 2 }
+    if !b.AppendI64(-x) || !b.AppendByte(47) || !b.AppendU64(521) || !b.AppendHex(0xaf) { return 3 }
+    if b.String() != "ab🎹 -3/521af" || b.Bytes()[b.Len() - 1] != 102 { return 4 }
+    if b.AppendCodepoint(0xd800) || b.AppendCodepoint(0x110000) || b.Len() != 15 { return 5 }
+    b.Reset()
+    if !b.AppendI64(-9223372036854775808i64) || b.String() != "-9223372036854775808" { return 9 }
+    b.Reset()
+    if !b.AppendU64(0xffffffffffffffffu64) || b.String() != "18446744073709551615" { return 6 }
+    var tiny: [3]u8 = [88, 88, 88]
+    var s = NewStringBuilder(tiny[..])
+    if s.AppendI64(-123) || s.AppendCodepoint(0x1f3b9) || s.Len() != 0 || tiny[0] != 88 { return 7 }
+    if !s.Append("abc") || s.AppendByte(0) || s.Remaining() != 0 { return 8 }
+    return (b.Len() + s.Len()) as i64`, 23},
+		{"methods_price", "i64", string(text), `    var data: [16]u8
+    var b = NewStringBuilder(data[..])
+    if !b.AppendF64(0.125, 2) || !b.Append("/") || !b.AppendF64(-1.375, 2) { return 1 }
+    if b.String() != "0.12/-1.38" || b.AppendF64(9.125, 9) || b.AppendF64(math.f64_from_bits(0x7ff0000000000000u64), 1) { return 2 }
+    return x + (b.Len() as i64)`, 13},
 		{"array_len", "i64", `var a: [8]i64
 var calls: i64
 func row() -> usize {

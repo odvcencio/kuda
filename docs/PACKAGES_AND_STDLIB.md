@@ -51,6 +51,60 @@ Kuda imports use the final segment as the local name. For example, [`examples/fs
 
 Run `kuda doctor` to list both embedded libraries. The Go packages [`stdlib`](../stdlib/stdlib.go) and [`x`](../x/x.go) each expose `Modules()`, `Source(name)`, and `FS()`. For example, `x.Source` accepts `"slides"`, `"x.slides"`, and `"slides.kd"`.
 
+### Build a list, look up names and format a line
+
+Give each collection a buffer. This program looks up two notes, keeps
+their order and formats `61,67` in a reusable byte array.
+
+```kuda
+pkg notes
+
+import std.collections as c
+import std.text
+
+func main() -> i32 {
+    var slots: [4]c.MapSlot<str, i32>
+    var presets: c.Map<str, i32>
+    presets.Init(slots[..])
+    if !presets.Put("C♯", 61) || !presets.Put("G", 67) { return 1 }
+
+    var storage: [8]i32
+    var notes = c.NewList(storage[..])
+    if !notes.Push(presets.Get("C♯") ?? -1) { return 2 }
+    if !notes.Push(presets.Get("G") ?? -1) { return 3 }
+
+    var bytes: [32]u8
+    var line = text.NewStringBuilder(bytes[..])
+    for i, note in notes.Items() {
+        if i > 0 && !line.Append(",") { return 4 }
+        if !line.AppendI64(note as i64) { return 5 }
+    }
+    if line.String() != "61,67" { return 6 }
+    return 0
+}
+```
+
+- `Map<K, V>`, `OrderedMap<K, V>` and `Set<K>` accept integer and string
+  keys. `Get` returns `?V`, so a stored zero differs from a missing key.
+  Keep the bytes of a string key alive and unchanged while it is stored.
+  `Put` and `Insert` can update an existing key even when all slots are full.
+  Use `MapSlot<K, u8>` for a set. Give an ordered map a second buffer of
+  `usize` indices at least as long as the first. `At(i)` reads insertion
+  order and returns a slot with `state == 0` past the end.
+- `List<T>` starts empty. `Push` and `Extend` return false if the entire
+  addition cannot fit. `Pop`, `Remove` and `SwapRemove` return `?T`.
+  `Remove` preserves order. `SwapRemove` fills the gap with the last item.
+  `Items()` and `MutItems()` borrow the occupied part of the buffer.
+- `StringBuilder` appends strings, bytes, code points and numbers.
+  `AppendF64(value, precision)` uses fixed decimal places and rounds ties
+  to even. An append that fails leaves both the length and bytes unchanged.
+  `Bytes()` and `String()` borrow the current contents. Finish using each
+  view before calling `Reset()` and reusing the buffer.
+
+The same method syntax works on `Ring`, `Deque`, `Slab`, `Heap`, `Vec` and
+`SmallVec`. Arena-backed vectors take the arena explicitly, for example
+`v.Push(&mut arena, value)`. The existing function APIs remain available.
+
 ### Replaying simulations on Go hosts
 
 Use [`std/sci/detmath`](../std/sci/detmath) when a recorded simulation

@@ -111,8 +111,12 @@ func (b *borrowCheck) shape(t string) frontend.BorrowShape {
 				}
 			}
 			params := makeTypeParamSet(sd.TypeParams)
+			scope := typeScope(ty)
 			for _, f := range sd.Fields {
-				ft := substGenericType(f.Type, params, subst)
+				// Resolve nested storage in its defining package before
+				// substituting caller types, just as field access does.
+				ft := qualifyType(f.Type, params, b.file, scope, b.resolve)
+				ft = substGenericType(ft, params, subst)
 				s = append(s, b.shape(ft).In(f.Name)...)
 			}
 		}
