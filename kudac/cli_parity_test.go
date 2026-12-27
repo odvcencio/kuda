@@ -647,6 +647,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", meter, meter+".go").CombinedOutput(); err != nil {
 		t.Fatalf("build meter: %v %s", err, out)
 	}
+	const scene = "examples/scene3d_wasm/main.kd"
 	var corpus []string
 	for _, root := range []string{"stdlib", "examples"} {
 		start := len(corpus)
@@ -662,8 +663,9 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(corpus)-start != map[string]int{"stdlib": 16, "examples": 16}[root] {
-			t.Fatalf("incomplete %s corpus", root)
+		files := corpus[start:]
+		if len(files) != map[string]int{"stdlib": 16, "examples": 17}[root] || root == "examples" && !slices.Contains(files, scene) {
+			t.Fatalf("unexpected %s corpus: %v", root, files)
 		}
 		t.Logf("%s %d files", root, len(corpus)-start)
 	}
@@ -799,6 +801,18 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 				reason = "unsupported SimdOp"
 			case "examples/fsm_tx.kd", "examples/kdgrep/main.kd":
 				reason = "undeclared identifier"
+			case scene:
+				// Only the package build resolves x.scene3d. Exercise the documented
+				// C23 server separately from the measured single-file commands.
+				reason = "undeclared identifier 'scene3d__SceneBeginWire'"
+				project := g
+				project.stats = nil
+				server := filepath.Join(g.dir, "scene-server")
+				project.want(t, 0, "build", "--target=c23", "--no-cache", "-o", server, filepath.Dir(path)).codes(t)
+				snapshot := cliTool{bin: server, dir: g.dir}.want(t, 0).stdout
+				if len(snapshot) != 636 || !strings.HasPrefix(snapshot, "KSCN\x01\x00\x00\x00") {
+					t.Fatalf("%s: invalid KSCN v1 snapshot (%d bytes)", name, len(snapshot))
+				}
 			}
 			if !strings.Contains(r.stderr, reason) {
 				t.Fatalf("%s: %s", name, r.stderr)
