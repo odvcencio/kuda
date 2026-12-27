@@ -1099,6 +1099,15 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 
 	switch ex := e.(type) {
 	case *IntLitExpr:
+		// An unsuffixed integer can take a float type from its context.
+		// Give every backend a floating constant. For f32, round the
+		// integer directly before storing the result in the f64 field.
+		switch ty.Kind {
+		case ir.TypeF32:
+			return &ir.ConstFloat{Ty: ty, Val: float64(float32(ex.Val))}
+		case ir.TypeF64:
+			return &ir.ConstFloat{Ty: ty, Val: float64(ex.Val)}
+		}
 		return &ir.ConstInt{Ty: ty, Val: ex.Val}
 	case *FloatLitExpr:
 		return &ir.ConstFloat{Ty: ty, Val: ex.Val}

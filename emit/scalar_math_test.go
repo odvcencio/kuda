@@ -79,6 +79,12 @@ func main() -> i32 {
 func TestScalarExp2Targets(t *testing.T) {
 	const source = `pkg main
 func check(x: f32) -> i32 {
+    if math.f32_exp2_approx(3) != 8.0f32 { return 8 }
+    if math.f32_exp2_approx(-3) != 0.125f32 { return 9 }
+    if math.f64_bits(3) != math.f64_bits(3.0) { return 10 }
+    // Just above the midpoint between two f32 values. An intermediate
+    // rounding to f64 would lose the final bit and choose the lower one.
+    if math.f32_bits(9007199791611905) != 0x5a000001u32 { return 11 }
     if math.f32_exp2_approx(x) != 8.0f32 { return 1 }
     if math.f32_exp2_approx(-x) != 0.125f32 { return 2 }
     let y = math.f32_exp2_approx(-x / 2.0f32)
