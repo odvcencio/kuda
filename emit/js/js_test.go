@@ -956,3 +956,39 @@ assert.equal(typeof createCapBridge, "function");
 		t.Fatalf("dual-target .kd Node execution failed: %v\n%s\nJS:\n%s", err, string(out), jsStr)
 	}
 }
+
+func TestF32OverflowInNode(t *testing.T) {
+	const src = `pkg rounding
+@target(js)
+@export("positive")
+func positive() -> f32 { return 4.0e38f32 }
+@target(js)
+@export("negative")
+func negative() -> f32 { return -4.0e38f32 }
+@target(js)
+@export("subtract")
+func subtract() -> f32 { return 4.0e38f32 - 4.0e38f32 }
+`
+	mod, diags, err := frontend.Compile("rounding.kd", []byte(src))
+	if err != nil {
+		t.Fatalf("compile: %v (%+v)", err, diags)
+	}
+	node := findNode(t)
+	for _, optimize := range []bool{false, true} {
+		if optimize {
+			ir.OptimizeModule(mod, ir.OptOptions{})
+		}
+		code, err := Emit(mod, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const check = `
+if (positive() !== Infinity || negative() !== -Infinity || !Number.isNaN(subtract())) {
+    throw new Error("incorrect f32 overflow")
+}
+`
+		if out, err := exec.Command(node, "--input-type=module", "-e", string(code)+check).CombinedOutput(); err != nil {
+			t.Fatalf("optimized=%t: %v\n%s\n%s", optimize, err, out, code)
+		}
+	}
+}

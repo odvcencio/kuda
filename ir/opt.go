@@ -685,15 +685,6 @@ func (fo *funcOpt) optExpr(e Expr, env propEnv) Expr {
 		return nil
 	}
 	switch ex := e.(type) {
-	case *ConstFloat:
-		// The parser stores literals in float64. Round typed operands before
-		// comparisons, casts and arithmetic, just as the target does.
-		if ex.Ty.Kind == TypeF32 {
-			if v := float64(float32(ex.Val)); v != ex.Val && !math.IsNaN(v) {
-				return &ConstFloat{Ty: ex.Ty, Val: v}
-			}
-		}
-		return ex
 	case *LocalGet:
 		if repl, ok := env.vals[ex.LocalID]; ok && repl.Type().Equal(ex.Ty) {
 			fo.stats.PropagatedCopies++
@@ -892,6 +883,16 @@ func (fo *funcOpt) optExpr(e Expr, env propEnv) Expr {
 	}
 }
 
+// The parser stores literals in float64. Round typed operands before
+// folding arithmetic, comparisons and casts. Keep the original literal
+// for the target when rounding overflows f32 and we decline the fold.
+func foldFloatOperand(c *ConstFloat) float64 {
+	if c.Ty.Kind == TypeF32 {
+		return float64(float32(c.Val))
+	}
+	return c.Val
+}
+
 func foldBinaryConst(ex *Binary) (Expr, bool) {
 	// Boolean comparisons.
 	if lb, okL := ex.Left.(*ConstBool); okL {
@@ -908,7 +909,8 @@ func foldBinaryConst(ex *Binary) (Expr, bool) {
 	// Finite float folding.
 	if lf, okL := ex.Left.(*ConstFloat); okL {
 		if rf, okR := ex.Right.(*ConstFloat); okR {
-			if math.IsNaN(lf.Val) || math.IsInf(lf.Val, 0) || math.IsNaN(rf.Val) || math.IsInf(rf.Val, 0) {
+			left, right := foldFloatOperand(lf), foldFloatOperand(rf)
+			if math.IsNaN(left) || math.IsInf(left, 0) || math.IsNaN(right) || math.IsInf(right, 0) {
 				return nil, false
 			}
 			switch ex.Op {
@@ -916,16 +918,16 @@ func foldBinaryConst(ex *Binary) (Expr, bool) {
 				var res float64
 				switch ex.Op {
 				case "+":
-					res = lf.Val + rf.Val
+					res = left + right
 				case "-":
-					res = lf.Val - rf.Val
+					res = left - right
 				case "*":
-					res = lf.Val * rf.Val
+					res = left * right
 				case "/":
-					if rf.Val == 0 {
+					if right == 0 {
 						return nil, false
 					}
-					res = lf.Val / rf.Val
+					res = left / right
 				}
 				if ex.Ty.Kind == TypeF32 {
 					res = float64(float32(res))
@@ -937,17 +939,17 @@ func foldBinaryConst(ex *Binary) (Expr, bool) {
 			case "==", "!=", "<", "<=", ">", ">=":
 				switch ex.Op {
 				case "==":
-					return &ConstBool{Val: lf.Val == rf.Val}, true
+					return &ConstBool{Val: left == right}, true
 				case "!=":
-					return &ConstBool{Val: lf.Val != rf.Val}, true
+					return &ConstBool{Val: left != right}, true
 				case "<":
-					return &ConstBool{Val: lf.Val < rf.Val}, true
+					return &ConstBool{Val: left < right}, true
 				case "<=":
-					return &ConstBool{Val: lf.Val <= rf.Val}, true
+					return &ConstBool{Val: left <= right}, true
 				case ">":
-					return &ConstBool{Val: lf.Val > rf.Val}, true
+					return &ConstBool{Val: left > right}, true
 				case ">=":
-					return &ConstBool{Val: lf.Val >= rf.Val}, true
+					return &ConstBool{Val: left >= right}, true
 				}
 			}
 		}
@@ -1193,12 +1195,14 @@ func foldCastConst(ex *Cast) (Expr, bool) {
 			return &ConstInt{Ty: ex.DstTy, Val: v}, true
 		}
 	case *ConstFloat:
-		if ex.DstTy.IsFloat() && !math.IsNaN(src.Val) && !math.IsInf(src.Val, 0) {
-			f := src.Val
+		if ex.DstTy.IsFloat() {
+			f := foldFloatOperand(src)
 			if ex.DstTy.Kind == TypeF32 {
 				f = float64(float32(f))
 			}
-			return &ConstFloat{Ty: ex.DstTy, Val: f}, true
+			if !math.IsNaN(f) && !math.IsInf(f, 0) {
+				return &ConstFloat{Ty: ex.DstTy, Val: f}, true
+			}
 		}
 	}
 	return nil, false

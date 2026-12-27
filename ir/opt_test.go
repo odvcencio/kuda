@@ -554,12 +554,15 @@ func TestOptimizeRoundsF32Operands(t *testing.T) {
 func diff32() -> f32 { return 16777217.0f32 - 16777216.0f32 }
 func diff64() -> f64 { return 16777217.0f64 - 16777216.0f64 }
 func same() -> bool { return 16777217.0f32 == 16777216.0f32 }
+func widen() -> f64 { return 16777217.0f32 as f64 }
+func overflow() -> f32 { return 4.0e38f32 - 4.0e38f32 }
+func narrow() -> f32 { return 4.0e38f64 as f32 }
 `, 8)
 	ir.OptimizeModule(m, ir.OptOptions{})
 	for _, tc := range []struct {
 		name string
 		want float64
-	}{{"diff32", 0}, {"diff64", 1}} {
+	}{{"diff32", 0}, {"diff64", 1}, {"widen", 16777216}} {
 		got := m.FuncByName(tc.name).Body[0].(*ir.Return).Val
 		if c, ok := got.(*ir.ConstFloat); !ok || c.Val != tc.want {
 			t.Errorf("%s folded to %+v, want %g", tc.name, got, tc.want)
@@ -568,5 +571,13 @@ func same() -> bool { return 16777217.0f32 == 16777216.0f32 }
 	got := m.FuncByName("same").Body[0].(*ir.Return).Val
 	if c, ok := got.(*ir.ConstBool); !ok || !c.Val {
 		t.Errorf("comparison folded to %+v, want true", got)
+	}
+	val := m.FuncByName("overflow").Body[0].(*ir.Return).Val
+	if _, ok := val.(*ir.Binary); !ok {
+		t.Errorf("overflowing subtraction must remain a runtime operation, got %+v", val)
+	}
+	val = m.FuncByName("narrow").Body[0].(*ir.Return).Val
+	if _, ok := val.(*ir.Cast); !ok {
+		t.Errorf("overflowing cast must remain a runtime operation, got %+v", val)
 	}
 }
