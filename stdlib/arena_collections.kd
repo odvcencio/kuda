@@ -770,3 +770,239 @@ func TestingAllocatorAssertZeroAlloc(t: &TestingAllocator) -> ArenaErr {
     if t.allocations != 0 { return ArenaErr.UnexpectedAlloc }
     return ArenaErr.Ok
 }
+
+// Fixed caller storage. Failed pushes leave the queue unchanged.
+struct Ring<T> {
+    data: []mut T,
+    head: usize,
+    count: usize,
+}
+
+func RingInit<T>(r: &mut Ring<T>, mut data: []mut T) {
+    r.data = data
+    r.head = 0
+    r.count = 0
+}
+
+func RingPush<T>(r: &mut Ring<T>, x: T) -> ArenaErr {
+    if r.count == r.data.len {
+        return ArenaErr.Full
+    }
+    r.data[(r.head + r.count) % r.data.len] = x
+    r.count = r.count + 1
+    return ArenaErr.Ok
+}
+
+func RingPop<T>(r: &mut Ring<T>) -> VecResult<T> {
+    var x: T
+    if r.count == 0 {
+        return VecResult.{ value: x, err: ArenaErr.NotFound }
+    }
+    x = r.data[r.head]
+    r.head = (r.head + 1) % r.data.len
+    r.count = r.count - 1
+    return VecResult.{ value: x, err: ArenaErr.Ok }
+}
+
+struct Deque<T> {
+    ring: Ring<T>,
+}
+
+func DequeInit<T>(d: &mut Deque<T>, mut data: []mut T) {
+    RingInit(&mut d.ring, data)
+}
+
+func DequePushBack<T>(d: &mut Deque<T>, x: T) -> ArenaErr {
+    return RingPush(&mut d.ring, x)
+}
+
+func DequePopFront<T>(d: &mut Deque<T>) -> VecResult<T> {
+    return RingPop(&mut d.ring)
+}
+
+func DequePushFront<T>(d: &mut Deque<T>, x: T) -> ArenaErr {
+    if d.ring.count == d.ring.data.len {
+        return ArenaErr.Full
+    }
+    if d.ring.head == 0 {
+        d.ring.head = d.ring.data.len
+    }
+    d.ring.head = d.ring.head - 1
+    d.ring.data[d.ring.head] = x
+    d.ring.count = d.ring.count + 1
+    return ArenaErr.Ok
+}
+
+func DequePopBack<T>(d: &mut Deque<T>) -> VecResult<T> {
+    var x: T
+    if d.ring.count == 0 {
+        return VecResult.{ value: x, err: ArenaErr.NotFound }
+    }
+    d.ring.count = d.ring.count - 1
+    x = d.ring.data[(d.ring.head + d.ring.count) % d.ring.data.len]
+    return VecResult.{ value: x, err: ArenaErr.Ok }
+}
+
+// Handles belong to one slab lifetime. Generation zero denotes failure.
+// Retire exhausted slots permanently so a stale handle never revives.
+struct GenIdx<T> {
+    index: u32,
+    generation: u32,
+}
+
+struct SlabSlot<T> {
+    value: T,
+    generation: u32,
+    next: usize,
+    live: bool,
+}
+
+struct Slab<T> {
+    slots: []mut SlabSlot<T>,
+    free: usize,
+    count: usize,
+}
+
+func SlabInit<T>(s: &mut Slab<T>, mut slots: []mut SlabSlot<T>) -> ArenaErr {
+    if slots.len > (4294967295u32 as usize) {
+        return ArenaErr.InvalidArg
+    }
+    s.slots = slots
+    s.count = 0
+    s.free = 0
+    for i in 0..slots.len {
+        slots[i].generation = 1u32
+        slots[i].live = false
+        slots[i].next = i + 1
+    }
+    return ArenaErr.Ok
+}
+
+func SlabInsert<T>(s: &mut Slab<T>, x: T) -> GenIdx<T> {
+    let i = s.free
+    if i >= s.slots.len {
+        return GenIdx.{ generation: 0u32 }
+    }
+    s.free = s.slots[i].next
+    s.slots[i].live = true
+    s.slots[i].value = x
+    s.count = s.count + 1
+    return GenIdx.{ index: i as u32, generation: s.slots[i].generation }
+}
+
+func SlabHas<T>(s: &Slab<T>, id: GenIdx<T>) -> bool {
+    let i = id.index as usize
+    return i < s.slots.len && s.slots[i].live && s.slots[i].generation == id.generation
+}
+
+func SlabGet<T>(s: &Slab<T>, id: GenIdx<T>) -> VecResult<T> {
+    var x: T
+    if !SlabHas(s, id) {
+        return VecResult.{ value: x, err: ArenaErr.NotFound }
+    }
+    return VecResult.{ value: s.slots[id.index as usize].value, err: ArenaErr.Ok }
+}
+
+func SlabRemove<T>(s: &mut Slab<T>, id: GenIdx<T>) -> ArenaErr {
+    if !SlabHas(s, id) {
+        return ArenaErr.NotFound
+    }
+    let i = id.index as usize
+    s.slots[i].live = false
+    s.count = s.count - 1
+    if s.slots[i].generation < 4294967295u32 {
+        s.slots[i].generation = s.slots[i].generation + 1u32
+        s.slots[i].next = s.free
+        s.free = i
+    }
+    return ArenaErr.Ok
+}
+
+// Four inline values, then a growable arena vector for the tail only.
+struct SmallVec<T> {
+    local: [4]T,
+    count: usize,
+    tail: Vec<T>,
+}
+
+func SmallVecInit<T>(v: &mut SmallVec<T>) {
+    v.count = 0
+    VecInit(&mut v.tail)
+}
+
+func SmallVecPush<T>(v: &mut SmallVec<T>, a: &mut SlabArena, x: T) -> ArenaErr {
+    if v.count < 4 {
+        v.local[v.count] = x
+    } else {
+        let err = VecPush(&mut v.tail, a, x)
+        if err != ArenaErr.Ok {
+            return err
+        }
+    }
+    v.count = v.count + 1
+    return ArenaErr.Ok
+}
+
+func SmallVecGet<T>(v: &SmallVec<T>, a: &SlabArena, i: usize) -> VecResult<T> {
+    var x: T
+    if i >= v.count {
+        return VecResult.{ value: x, err: ArenaErr.InvalidArg }
+    }
+    if i < 4 {
+        return VecResult.{ value: v.local[i], err: ArenaErr.Ok }
+    }
+    return VecGet(&v.tail, a, i - 4)
+}
+
+// Fixed-capacity max heap for values supporting <.
+struct Heap<T> {
+    data: []mut T,
+    count: usize,
+}
+
+func HeapInit<T>(h: &mut Heap<T>, mut data: []mut T) {
+    h.data = data
+    h.count = 0
+}
+
+func HeapPush<T>(h: &mut Heap<T>, x: T) -> ArenaErr {
+    if h.count == h.data.len {
+        return ArenaErr.Full
+    }
+    var i = h.count
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if !(h.data[parent] < x) {
+            break
+        }
+        h.data[i] = h.data[parent]
+        i = parent
+    }
+    h.data[i] = x
+    h.count = h.count + 1
+    return ArenaErr.Ok
+}
+
+func HeapPop<T>(h: &mut Heap<T>) -> VecResult<T> {
+    var x: T
+    if h.count == 0 {
+        return VecResult.{ value: x, err: ArenaErr.NotFound }
+    }
+    x = h.data[0]
+    h.count = h.count - 1
+    let last = h.data[h.count]
+    var i: usize = 0
+    while i < h.count / 2 {
+        var child = i * 2 + 1
+        if child + 1 < h.count && h.data[child] < h.data[child + 1] {
+            child = child + 1
+        }
+        if !(last < h.data[child]) {
+            break
+        }
+        h.data[i] = h.data[child]
+        i = child
+    }
+    h.data[i] = last
+    return VecResult.{ value: x, err: ArenaErr.Ok }
+}

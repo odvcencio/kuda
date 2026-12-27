@@ -221,3 +221,31 @@ console.log("COLLECTIONS_WASM_OK imports=0 result=" + got);
 	}
 	t.Logf("WASM32 collections OK: size=%d B %s", len(wasmBytes), strings.TrimSpace(string(out)))
 }
+
+const genericCollectionsDriver = `
+func CheckTables() -> u32 {
+    var slots: [3]MapSlot<u32, i64>
+    var order: [3]usize
+    var m: OrderedMap<u32, i64>
+    if OrderedMapInit(&mut m, slots[0..3], order[0..2]) { return 1u32 }
+    if !OrderedMapInit(&mut m, slots[0..3], order[0..3]) { return 2u32 }
+    for i in 0..3 {
+        if !OrderedMapPut(&mut m, (i * 3 + 2) as u32, i as i64) { return 3u32 }
+    }
+    if OrderedMapPut(&mut m, 3u32, 7i64) { return 4u32 }
+    if !OrderedMapDelete(&mut m, 5u32) || OrderedMapDelete(&mut m, 5u32) { return 5u32 }
+    if !OrderedMapPut(&mut m, 8u32, -1i64) || m.table.count != 2 || m.table.tombstones != 1 { return 6u32 }
+    if !OrderedMapPut(&mut m, 5u32, 4i64) || m.table.tombstones != 0 { return 7u32 }
+    if OrderedMapAt(&m, 0).key != 2u32 || OrderedMapAt(&m, 1).value != -1i64 { return 8u32 }
+    if OrderedMapAt(&m, 2).key != 5u32 || OrderedMapAt(&m, 3).state != 0u8 { return 9u32 }
+    if TableGet(&m.table, 8u32).value != -1i64 || TableGet(&m.table, 11u32).state != 0u8 { return 13u32 }
+    var keys: [2]MapSlot<i64, u8>
+    var s: Set<i64>
+    SetInit(&mut s, keys[0..2])
+    if !SetInsert(&mut s, -1i64) || !SetInsert(&mut s, -1i64) || s.table.count != 1 { return 10u32 }
+    if !SetHas(&s, -1i64) || !SetDelete(&mut s, -1i64) || SetHas(&s, -1i64) { return 11u32 }
+    SetInit(&mut s, keys[0..0])
+    if SetInsert(&mut s, 0i64) || SetHas(&s, 0i64) { return 12u32 }
+    return 0u32
+}
+`
