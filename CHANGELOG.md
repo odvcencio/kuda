@@ -5,6 +5,51 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-26
+
+Pure Go capitalization visibility (removing the `pub` keyword completely), Swift `"""..."""` multi-line dedented strings, Go grouped `import`/`const`/`var`/`let (...)` declarations, Go-style flat packages with symlink-proof `internal/` enforcement, 22 capability-gated native fiber-aware `net.*` TCP sockets and durable `fs.*` FD primitives, exhaustive `.kdm` linking with typed Lean 4 axioms, **`33/33`** pure-Kuda `kudac` CLI Go oracle parity (including byte-exact `fmt`), zero-copy `gtsv3.kd` tables, reproducible zero-Go `stage0` source tarball distribution, and an expanded 8-language **`96/96`** `gotreesitter` comparison corpus.
+
+### Breaking Changes
+
+- **Removed `pub` Keyword — Pure Go Capitalization Visibility (`grammar/`, `frontend/`, `check/`, `pkg/`, `kdm/`, `kudac/`, `stdlib/`, `examples/`)**:
+  - Uppercase first letter (`unicode.IsUpper`) exports symbols across packages; lowercase stays package-private (`main` remains the executable entry and enforces explicit `uses`).
+  - `pub` is rejected as a parse error (`KD1001` in `.kd`, `KD6000` in `.kdm`).
+  - Mechanically renamed `215` exported `stdlib/*.kd` functions `snake_case -> PascalCase` (`0` collisions; lowercase struct fields and compiler-builtin dot-scopes unchanged; `@export("...")` preserves explicit lowercase C/WASM/JS ABI names).
+- **Go-Style Flat Package & Directory Layout (`pkg/`, `cmd/kuda/`, `examples/`)**:
+  - One directory equals one package with `*_test.kd` filtered from non-test builds and mixed `pkg` declarations rejected (**`KD5005`**).
+  - `FindModuleRoot` walks upward to the nearest `kuda.toml` so `kuda build`/`run`/`check ./cmd/<app>` work natively; module-rooted dotted imports only (quoted relative imports rejected with **`KD5003`**).
+  - Flattened `examples/kdgrep` and `examples/workspace_demo` (removed `src/` wrappers).
+
+### Added
+
+- **Swift Multi-Line Strings & Go Grouped Declarations (`grammar/`, `frontend/`, `kudac/`)**:
+  - Added Swift `"""..."""` multi-line string literals with closing-quote horizontal dedent, blank-line normalization, and `"{expr}"` interpolation.
+  - Added Go grouped `import ( ... )`, `const ( ... )` (typed or inferred), top-level `var ( ... )`, and local `let ( ... )` / `var ( ... )` with auto-zero-initialization (`grammar/kuda.bin`: `24,885 B`, `1,084` states, `292` symbols, `glr_conflicts=0`).
+- **Native Fiber-Aware `net.*` TCP & Durable `fs.*` FD Primitives (`frontend/`, `check/`, `lint/`, `emit/c23/`)**:
+  - Added 22 zero-allocation capability-gated primitives (`net.{listen,local_port,accept,accept_timeout,dial,read,read_timeout,write,close}` under `/net/tcp` and `fs.{open_append,open_rw,open_ro,pread,pwrite,append,fsync,fsize,truncate,rename,sync_dir,mkdir_all,close}` under `/fs`, `KD4201` enforced identically in `frontend` and `check`, `KD7012` disk-write warning on `fs.pwrite`/`fs.append`, strict tree-shaking keeps `hello_cell.kd` at exact **`1,280 B`**).
+  - Non-blocking sockets use `O_NONBLOCK`, `TCP_NODELAY`, `MSG_NOSIGNAL`/`SO_NOSIGPIPE`, monotonic deadlines, `EINTR` retry, and cooperative `250 µs` `kd_fiber_timeout` yields inside M:N fibers; durable paths reject empty, NUL-containing, or `>= 4096 B` strings (`EINVAL`).
+- **Symlink-Proof `internal/` Visibility & Symbol Isolation (`pkg/resolver.go`, `frontend/diag_catalog.go`)**:
+  - Compiler enforces `internal/` package visibility (**`KD5004`**) across canonical `EvalSymlinks` paths before visited-cache short-circuiting and blocks module-root symlink escapes (**`KD5003`**). Diagnostic catalog expanded to **`104/104`**.
+  - Non-entry packages receive `<pkg_mangle>__<sym>` symbol isolation so distinct packages exporting identical names (`storage.Open`, `raft.Open`, `Header`) link without collision.
+- **Reproducible Zero-Go `stage0` Source Tarball & 8-Language Corpus (`scripts/release_zero_go_tarball.sh`, `bootstrap/ddc/dist_test.go`, `kudac/gtsv3.kd`, `corpus/`)**:
+  - Deterministic POSIX `sh` packager (`LC_ALL=C TZ=UTC0`, `gzip -n`, no timestamps/symlinks/binaries) produces a **`211,023 B`** auditable tarball that passes **`9/9`** bit-exact 3-way Diverse Double-Compiling (`ftlc == gcc == clang`, `go` blocked on `PATH` exit `127`).
+  - Zero-copy `gtsv3.kd` reads dense and compressed parse rows directly from `blob: []u8` (**`-1,048,576 B` / `-1.0 MiB` `.bss`**), removing the `524K` flat-table cap and supporting real `c` (`1,088,734 B`, `2,015` states, `360` syms, `725,400` logical cells), `graphql`, and `json5` grammars alongside `json`, `ini`, `dot`, `csv`, and `kuda` (**`96/96`** exact CST/FNV-64a parity, zero root catalog import).
+
+### Fixed
+
+- **Pure-Kuda `kudac 0.10.0` Full Oracle Parity & Soundness (`kudac/`)**:
+  - Closed all Go-vs-native discrepancies across the 33-file corpus (`17` stdlib + `16` examples): **`0`** `check`, **`0`** strict `lint`, **`0`** `verify`, and **`0`** `fmt --check` disagreements with **`33/33` byte-identical `fmt`** (idempotent, formatter `.bss -8,192 B`).
+  - Closed parenthesized raw-pointer write bypass (`(*p) = 1`, `((*p)) = 1` under `/unsafe/raw:ro` -> `KD4301`), unsafe `&T` annotation promotion over raw pointers (`let q: &i64 = p; return *q` -> `KD4301`), `slice_bounds` probe for `p[0] = 1` on `[]mut u8`, `en >= st + 3` guard, and `g_sema_overflow` on `params >= 256`.
+  - Updated `kudac` native CLI (`275,520 B` ELF, `114.9x` smaller than `31.66 MB` Go `kuda`, `2,364 KiB` peak RSS, `145` pure funcs `allocates: null`), Stage-2 == Stage-3 fixed point (`178,880 B`, `132/132` zero-alloc), `doc.kd` + `test_runner.kd` (`17/17` stdlib, `263` items), `kudac_lsp` (`133,952 B`, `0.091 ms` RPC), and `kudac_mcp` (`171,776 B`, `0.071 ms` RPC).
+- **Composable `.kdm` Linker & Lean 4 Axioms (`kdm/{compose,client,verify}.go`)**:
+  - Replaced silent fallback in `kdImportLinker` with exhaustive handling of all `35/35` `ir.Expr` and `26/26` `ir.Stmt` nodes (fail-closed on unknown nodes), reset `DataOff = 0` on cloned `ConstStr`/`ConstBytes` for clean re-interning, fixed bare `guard ... else { return }` in `@island` handlers, and emitted typed Lean 4 axioms (`Bool`, `String`, `Unit`, `Int`).
+- **Soundness & Fiber Safety (`frontend/`, `check/`, `emit/c23/`)**:
+  - Enforced `KD2002` undefined free calls even when imports are present (allowing only explicitly imported items/builtins/host-interop), restricted `failNonHost` `Host*` emission strictly to `TargetJS`/`TargetWasm32` host-interop and `verify`/`test` blocks, saved/restored `scope`/`mutScope`/`soaVars` on inner block exit in `check/engine.go`, preserved `[]mut T` on mutable array slices (`var buf: [64]u8; buf[0..64]`), and moved `KD_FIBER_STACK_CANARY` checking into `kd_fiber_suspend` (plus `kd_fiber_tls_ready` release/acquire guard).
+
+### Changed
+
+- Bumped `kudaVersion` to `"0.10.0"` and `pkg.CompilerVersion` to `"kuda-0.10.0"`.
+
 ## [0.9.0] - 2026-12-26
 
 Semantic consistency and adoption release: zero silent compiler fallbacks with differential `kuda check` == `kuda build` parity, 98/98 7-lane cross-target behavioral parity (C23 `-O3`/`-O0`/`--proof-opt`, WASM32, GoPkg Plan 9 `.s` and pure-Go, and Typed MIR interpreter), expanded `17/17` embedded stdlib (`std.text`, `std.json`, `std.path`, `BitSet256`/`MapU64`), composable `.kdm` components with ordinary `.kd` imports, the first multi-route zero-`node_modules` Kuda-backed GoSX application (`examples/kuda_board/`), a 5-language `gotreesitter` comparison corpus, ARM64/Apple Silicon M:N work-stealing fiber portability, and native pure-Kuda `kudac` CLI, `doc`, `test_runner`, LSP 3.17, and MCP JSON-RPC servers.

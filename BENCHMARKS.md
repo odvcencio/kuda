@@ -223,7 +223,21 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 
 ---
 
-## 14. Reproduction
+## 14. `v0.10.0` — Pure Go Capitalization, Native `net`/`fs`, `33/33` CLI Parity, Zero-Go Tarball & 8-Language Corpus
+
+| Area | Artifact / Command | Verified Result |
+| :--- | :--- | :--- |
+| Grammar, Capitalization & Layout | `grammar/kuda.bin`, `pkg/resolver.go` | **`24,885 B`, `1,084` states, `292` symbols, `glr_conflicts=0`**; `215` `stdlib/*.kd` exports PascalCased (`0` collisions); **`104/104`** `KDxxxx` catalog (`KD5004`/`KD5005`); `hello_cell.kd` exact **`1,280 B`** |
+| Native Fiber `net.*` & Durable `fs.*` | `emit/c23/net_fs_runtime.go`, `frontend/net_fs_test.go` | `22` zero-alloc builtins (`23/23` `KD4201` parity): WAL + TCP **`14,720 B`** `zero_alloc=true`; concurrent M:N fiber TCP echo + timeout **`42,816 B`** `zero_alloc=true`; immediate `kd_fiber_suspend` canary trap PASS |
+| Exhaustive `.kdm` Linker & Lean 4 | `kdm/{compose,client,verify}.go` | **`35/35`** `ir.Expr` + **`26/26`** `ir.Stmt` exhaustive fail-closed; rich island **`1,283 B`** (`LeanCST=true`, `axiom rich_CanStep : Int -> Bool`); `Checkout.wasm` exact **`1,299 B`** |
+| Native `kudac 0.10.0` CLI Oracle Parity | `kudac/{cli_main.kd,cli_parity_test.go}` | **`33/33`** `check` / strict `lint` / `verify` / `fmt --check` agreement + **`33/33` byte-exact `fmt`** (`.bss -8,192 B`); **`275,520 B`** ELF vs Go **`31,657,288 B` (`114.9x` smaller)**; peak RSS **`2,364 KiB`** vs `33,308 KiB`; **`145`** pure funcs (`allocates: null`); `KD4301` paren/ref bypasses closed |
+| Stage-2 Fixed Point & LSP/MCP | `kudac/` | **`kudac2 == kudac3 == 178,880 B` (`132/132` zero-alloc)**; `kudac_lsp` **`133,952 B`** (`86` zero-alloc, `208` pre-inline, **`0.091 ms`** RPC); `kudac_mcp` **`171,776 B`** (`96` zero-alloc, `235` pre-inline, **`0.071 ms`** RPC); `doc`+`test_runner` `17/17` stdlib (`263` items) |
+| Zero-Go `stage0` Tarball & 3-Way DDC | `scripts/release_zero_go_tarball.sh`, `bootstrap/ddc/dist_test.go` | Reproducible **`211,023 B`** archive (`SHA-256 b2cd1b66...`), **`9/9`** bit-exact 3-way DDC (`ftlc == gcc == clang`, `go` blocked exit `127`, `PKG_OK`) |
+| Zero-Copy `gtsv3.kd` & 8-Language Corpus | `kudac/gtsv3.kd`, `corpus/` | **`-1,048,576 B` (`-1.0 MiB`) `.bss`**; `c` (`1,088,734 B`, `2,015` states, `360` syms, `725,400` cells); **`96/96`** exact CST/FNV-64a parity across `json`, `ini`, `dot`, `csv`, `json5`, `graphql`, `c`, `kuda` (`allocates: null`, `-race` ratios: `json 40.31x`, `ini 55.28x`, `dot 38.97x`, `csv 56.28x`, `json5 57.29x`, `graphql 46.56x`, `c 61.99x`, `kuda 19.38x`) |
+
+---
+
+## 15. Reproduction
 
 ```bash
 make build

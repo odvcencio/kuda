@@ -11,7 +11,8 @@ High-level milestone plan from `v0.5.0` through `v0.10.0+` toward `v1.0.0`. For 
 | `v0.7.0` | Stage-1 pure-Kuda `kudac` CLI (5-way parity), PQC/crypto/math3d stdlib (`14/14`), default-on safe MIR opt, soundness hardening | Shipped |
 | `v0.8.0` | Swift/Go clean-break syntax, default M:N work-stealing fibers, `par for` + `guard` elision, Stage-2 fixed point, 3-way Zero-Go DDC, cached scripting, `k8s emit`, `vmbridge` | Shipped |
 | `v0.9.0` | Semantic consistency & adoption: checker/build parity, target parity, everyday stdlib, composable `.kdm`, GoSX app, comparison corpus, native pure-Kuda CLI/LSP/MCP | Shipped |
-| `v0.10.0+` | Standalone zero-Go release distribution & retiring the Go host bootstrap toolchain | Planned |
+| `v0.10.0` | Pure Go capitalization (zero `pub`), Swift `"""..."""`, grouped decls, flat Go-style packages + `internal/`, fiber `net.*`/durable `fs.*`, `33/33` `kudac` parity, zero-Go tarball, 8-lang `96/96` corpus | Shipped |
+| `v0.11.0+` | Durable execution over capability boundaries, structured `par fold`, `@wire` attenuated task closures, and remaining native subcommands/installers | Planned |
 | `v1.0.0` | Stability guarantee — **held** until external users, battle-tested production workloads, and explicit maintainer sign-off | Gated |
 
 ## `v0.5.0` — Shipped Foundation
@@ -50,11 +51,18 @@ High-level milestone plan from `v0.5.0` through `v0.10.0+` toward `v1.0.0`. For 
 - **First multi-route Kuda-backed GoSX application**: Shipped `examples/kuda_board/` (`/`, `/tasks/[id]`, `/stats`, zero `node_modules`, Lean 4 + Tarjan SCC verified, `932 B`/`851 B` gz islands, `0.5–2.0 ms` SSR).
 - **Multi-language `gotreesitter` corpus, ARM64 M:N fibers & native pure-Kuda toolchain**: Shipped `corpus/` (`5` languages, `60/60` exact CST parity, `1.51×–2.31×` faster on non-Kuda grammars), `8/8` ARM64 BTI / Apple Silicon M1 fiber cross-compile audits, unified native `kudac` CLI (`258 KB`, `121.7×` smaller than Go `kuda`), `kudac/{doc,test_runner}.kd`, and zero-alloc `kudac_lsp` (`126.4 KB`) / `kudac_mcp` (`156.5 KB`). Remaining subcommands (`acid`, `dev`/`serve`, supply-chain attestation, and cross-OS native installers) move to `v0.10.0+`.
 
-## `v0.10.0+` — Standalone Zero-Go Distribution
+## `v0.10.0` — Shipped Pure Go Capitalization, Native `net`/`fs`, `33/33` CLI Parity & Zero-Go Distribution
 
-- Build directly on `v0.8.0`'s verified `stage0` 3-way Zero-Go DDC proof (`ftlc == gcc == clang`, `scripts/bootstrap_zero_go.sh` + `bootstrap/ddc/`) and Stage-2 multi-file fixed point (`kudac2 == kudac3`).
-- Ship standalone zero-Go release tarballs/installers and retire the Go host bootstrap toolchain once the full native `v0.9.0` CLI reaches parity across target platforms.
-- Continue shipping `v0.x.0` minor releases (`v0.8.0`, `v0.9.0`, `v0.10.0`, ...) as features and production readiness mature.
+- **Pure Go capitalization & syntax polish**: Removed `pub` completely (`unicode.IsUpper`, `215` `stdlib/*.kd` exports PascalCased, `KD1001`/`KD6000` reject `pub`), added Swift `"""..."""` multi-line dedented strings, and added Go grouped `import`/`const`/`var`/`let (...)` declarations (`grammar/kuda.bin = 24,885 B`, `1,084` states, `292` symbols, `glr_conflicts=0`).
+- **Go-style flat packages & symlink-proof `internal/`**: One directory equals one package, `FindModuleRoot` walk-up for `./cmd/<app>`, module-rooted dotted imports only (`KD5003`), mixed `pkg` rejection (`KD5005`), canonical `internal/` visibility (`KD5004`), and `<pkg_mangle>__<sym>` symbol isolation (`104/104` catalog).
+- **Native fiber-aware `net.*` & durable `fs.*`**: Added 22 zero-allocation capability-gated TCP socket and crash-safe FD storage primitives (`KD4201`, `KD7012`), cooperative `250 µs` fiber polling, and immediate `KD_FIBER_STACK_CANARY` checking in `kd_fiber_suspend` (`hello_cell.kd` unchanged at `1,280 B`).
+- **Exhaustive `.kdm` linker & typed Lean 4 axioms**: Handled all `35/35` `ir.Expr` and `26/26` `ir.Stmt` nodes fail-closed, fixed `DataOff = 0` re-interning and bare `guard` returns, and typed Lean 4 axioms (`Bool`, `String`, `Unit`, `Int`).
+- **`33/33` `kudac 0.10.0` parity, zero-Go tarball & 8-language corpus**: Achieved `0` `check`/`lint`/`verify`/`fmt --check` disagreements and `33/33` byte-exact `fmt`, closed `KD4301` paren/ref bypasses, eliminated the `1.0 MiB` `gtsv3.kd` table copy (`96/96` CST parity across 8 languages including `c`, `graphql`, `json5`), and shipped a deterministic zero-Go `stage0` tarball (`211,023 B`, `9/9` 3-way DDC `ftlc == gcc == clang`).
+
+## `v0.11.0+` — Planned Runtime & Distribution Milestones
+
+- Extend native pure-Kuda subcommands and cross-platform standalone installers toward retiring the Go host bootstrap toolchain.
+- Continue shipping `v0.x.0` minor releases as features and production readiness mature.
 
 ## `v1.0.0` — Held Stability Guarantee
 
