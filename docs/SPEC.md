@@ -256,6 +256,14 @@ lifetime applies through copies, slices, optionals and either side of
 a local byte array gives `KD3002`. To return formatted text, accept the
 buffer from the caller and return a view of the written prefix.
 
+An element stored through a mutable slice must live as long as its
+backing storage. For example, a collection backed by a caller's
+`[]mut str` can hold a string literal or a string from the caller.
+Storing a view of a local byte array there gives `KD3002`, even through
+a generic method or a record field. Iteration preserves the element's
+lifetime. Returning the element and returning a slice of the local
+array that holds it have separate lifetime checks.
+
 A global may hold a string literal or a string backed by a module-level
 byte array. A record containing only those strings and owned values may
 also be global. A function cannot retain a caller's string parameter in

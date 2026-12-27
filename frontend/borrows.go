@@ -14,7 +14,8 @@ type BorrowShape []struct {
 	Path      string
 	Mutable   bool
 	Reference bool
-	String    bool // String literals and zero values have no local backing array.
+	Contents  BorrowShape // Borrowed fields stored through a mutable slice or reference.
+	String    bool        // String literals and zero values have no local backing array.
 }
 
 func (s BorrowShape) In(field string) BorrowShape {
@@ -50,7 +51,11 @@ func (c *checker) borrowShape(t ir.Type) BorrowShape {
 	case ir.TypeStr:
 		return BorrowShape{{String: true}}
 	case ir.TypeRef, ir.TypeSlice:
-		return BorrowShape{{Mutable: t.Mutable, Reference: t.Kind == ir.TypeRef}}
+		s := BorrowShape{{Mutable: t.Mutable, Reference: t.Kind == ir.TypeRef}}
+		if t.Mutable && t.Elem != nil {
+			s[0].Contents = c.borrowShape(*t.Elem)
+		}
+		return s
 	case ir.TypeOptional, ir.TypeResult, ir.TypeArray:
 		if t.Elem != nil {
 			return c.borrowShape(*t.Elem)
@@ -198,7 +203,7 @@ func (v BorrowValue) As(shape BorrowShape) BorrowValue {
 	}
 	// Dereferencing a parameter can expose fields whose storage is known
 	// only to the caller. Give each field a stable path on that parameter.
-	if len(v.views) == 0 && shape.HasFields() {
+	if len(v.views) == 0 && (shape.HasFields() || len(shape) == 1 && shape[0].String) {
 		for _, p := range v.places {
 			if p.root.owner == nil {
 				for _, f := range shape {
@@ -306,6 +311,18 @@ func (v BorrowValue) Element(throughView bool) BorrowValue {
 		for _, p := range v.views {
 			if p.field == "" {
 				out.places = append(out.places, p)
+				// Writes through another alias update the backing array.
+				// Recover its contents at the time of the read.
+				if owner := p.root.owner; owner != nil {
+					for _, item := range owner.views {
+						if item.field == p.path || strings.HasPrefix(item.field, p.path+".") {
+							item.field = strings.TrimPrefix(item.field, p.path)
+							if !slices.Contains(out.views, item) {
+								out.views = append(out.views, item)
+							}
+						}
+					}
+				}
 			} else {
 				out.views = append(out.views, p)
 			}
@@ -322,6 +339,12 @@ func (v BorrowValue) ArrayElement() BorrowValue {
 		v.places[i].span = &interval{parent: p.span}
 	}
 	return v
+}
+
+// ArrayStorage borrows the array itself. A stored string can outlive
+// the array containing its descriptor without extending the array's life.
+func (v BorrowValue) ArrayStorage() BorrowValue {
+	return BorrowValue{places: v.places}
 }
 
 func (v BorrowValue) Slice(lo, hi BorrowValue, mutable bool) BorrowValue {
@@ -464,27 +487,48 @@ func CheckViewOutput(shape BorrowShape, args []BorrowValue, index int) string {
 		return ""
 	}
 	for _, dst := range args[index].views {
-		if dst.field != "" || !dst.mut {
+		if !dst.mut {
 			continue
 		}
-		var stored BorrowValue
-		for _, f := range shape {
-			for _, p := range sources.views {
-				if f.Reference != p.ref || f.Mutable && !p.mut {
-					continue
-				}
-				p.field, p.mut, p.text = f.Path, f.Mutable, f.String
-				p.span = &interval{parent: p.span}
-				stored.views = append(stored.views, p)
-			}
-		}
-		if stored.Escapes(dst.root.level) {
-			return "a mutable view parameter could retain a shorter-lived borrow"
-		}
-		if owner := dst.root.owner; owner != nil {
-			if msg := owner.Store(BorrowValue{places: []loan{dst}}, stored); msg != "" {
+		if dst.field == "" {
+			if msg := storeInputs(dst, shape, sources); msg != "" {
 				return msg
 			}
+		}
+		// An element can retain a string even when the descriptor itself
+		// never changes. Its owner can be older than the local receiver.
+		for _, f := range shape {
+			if f.Path == "" || !f.Mutable || len(f.Contents) == 0 {
+				continue
+			}
+			if f.Path == dst.field || dst.field == "" && dst.root.owner == nil {
+				if msg := storeInputs(dst, f.Contents, sources); msg != "" {
+					return msg
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func storeInputs(dst loan, shape BorrowShape, sources BorrowValue) string {
+	var stored BorrowValue
+	for _, f := range shape {
+		for _, p := range sources.views {
+			if f.Reference != p.ref || f.Mutable && !p.mut {
+				continue
+			}
+			p.field, p.mut, p.text = f.Path, f.Mutable, f.String
+			p.span = &interval{parent: p.span}
+			stored.views = append(stored.views, p)
+		}
+	}
+	if stored.Escapes(dst.root.level) {
+		return "a mutable view parameter could retain a shorter-lived borrow"
+	}
+	if owner := dst.root.owner; owner != nil {
+		if msg := owner.Store(BorrowValue{places: []loan{dst}}, stored); msg != "" {
+			return msg
 		}
 	}
 	return ""
@@ -569,7 +613,11 @@ func (c *checker) recordBorrow(ctx *fnCheckCtx, e Expr, ty, expected ir.Type) {
 		if ty.Kind == ir.TypeStr {
 			v = values[x.Target].StringSlice(values[x.Start], values[x.End])
 		} else {
-			v = values[x.Target].Slice(values[x.Start], values[x.End], ty.Mutable)
+			base := values[x.Target]
+			if c.cf.ExprTypes[x.Target].Kind == ir.TypeArray {
+				base = base.ArrayStorage()
+			}
+			v = base.Slice(values[x.Start], values[x.End], ty.Mutable)
 		}
 	case *TryExpr:
 		v = values[x.Operand]
@@ -612,7 +660,7 @@ func (c *checker) recordBorrow(ctx *fnCheckCtx, e Expr, ty, expected ir.Type) {
 		v = values[x.Body.Tail]
 	}
 	if expected.Kind == ir.TypeSlice && ty.Kind == ir.TypeArray {
-		v = v.As(c.borrowShape(expected))
+		v = v.ArrayStorage().As(c.borrowShape(expected))
 	}
 	if len(v.places) > 0 || len(v.views) > 0 || v.bound.known {
 		values[e] = v
