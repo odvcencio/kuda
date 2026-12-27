@@ -11,11 +11,21 @@ import (
 
 var entryName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// Emit lowers exported elementwise parallel loops to a CUDA driver module.
-// Parameters are device addresses (slices) and f32 scalars in declaration
-// order. The final u32 holds the shared length of all slices. The caller must
-// keep writable slices disjoint from the other arguments.
+// Emit lowers exported elementwise loops and @fastmath row reductions.
+// Pass arguments in declaration order and append the common u32 length
+// for elementwise kernels or u32 rows and columns for reductions. The
+// caller must keep writable slices disjoint from the other arguments.
 func Emit(mod *ir.Module, target string) (string, error) {
+	return EmitWithGroups(mod, target, 0)
+}
+
+// EmitWithGroups also emits a <name>_grouped entry for each reduction
+// when groups is positive. Its one by-value argument contains groups
+// consecutive records, each holding the regular arguments without padding.
+func EmitWithGroups(mod *ir.Module, target string, groups int) (string, error) {
+	if groups < 0 || groups > 32 {
+		return "", fmt.Errorf("ptx: --ptx-groups must be between 0 and 32")
+	}
 	header, err := Header(target)
 	if err != nil {
 		return "", err
@@ -35,6 +45,18 @@ func Emit(mod *ir.Module, target string) (string, error) {
 		k := &kernel{fn: fn, slices: map[int]buffer{}, values: map[int]string{}}
 		if err := k.emit(mod, &out); err != nil {
 			return "", fmt.Errorf("ptx: %s: %w", name, err)
+		}
+		if groups > 0 && k.row != nil {
+			grouped := name + "_grouped"
+			if seen[grouped] {
+				return "", fmt.Errorf("ptx: duplicate entry name %q", grouped)
+			}
+			seen[grouped] = true
+			if k.row.stride() > 4096/groups {
+				return "", fmt.Errorf("ptx: %s grouped parameters exceed 4096 bytes", name)
+			}
+			fmt.Fprintf(&out, "\n.visible .entry %s(\n", grouped)
+			k.row.writeKernel(k, &out, groups)
 		}
 	}
 	if len(seen) == 0 {
@@ -75,6 +97,7 @@ type kernel struct {
 	values         map[int]string
 	body           strings.Builder
 	floats, labels int
+	row            *reduction
 }
 
 func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
@@ -82,9 +105,14 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 	if fn.Ret.Kind != ir.TypeVoid || !fn.IsPure() || fn.Task != nil || len(fn.AssertFacts) > 0 {
 		return fmt.Errorf("expected a pure void function without tasks or facts")
 	}
+	var reduce, deterministic bool
 	for _, a := range fn.Attrs {
 		switch a {
-		case "export", "target", "deterministic":
+		case "export", "target":
+		case "fastmath":
+			reduce = true
+		case "deterministic":
+			deterministic = true
 		default:
 			return fmt.Errorf("unsupported attribute @%s", a)
 		}
@@ -104,11 +132,17 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 	}
 	start, ok1 := loop.Start.(*ir.ConstInt)
 	end, ok2 := loop.End.(*ir.SliceLen)
-	if !ok1 || start.Val != 0 || !ok2 {
-		return fmt.Errorf("expected range 0..slice.len")
+	if !ok1 || start.Val != 0 || !ok2 || start.Ty.Kind != ir.TypeUsize || fn.LocalByID(loop.ItemID).Type.Kind != ir.TypeUsize {
+		return fmt.Errorf("expected usize range 0..slice.len")
 	}
 	k.index = loop.ItemID
 	fmt.Fprintf(out, "\n.visible .entry %s(\n", fn.ExportName)
+	if reduce {
+		if deterministic {
+			return fmt.Errorf("row reductions cannot be @deterministic")
+		}
+		return k.emitReduction(mod, out, loop, end)
+	}
 	for _, p := range fn.Params {
 		if p.Type.Kind == ir.TypeF32 {
 			fmt.Fprintf(out, "    .param .f32 kd_arg%d,\n", p.ID)

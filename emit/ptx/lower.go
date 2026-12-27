@@ -44,6 +44,9 @@ func (k *kernel) address(base, index ir.Expr, field string, write bool) (string,
 }
 
 func (k *kernel) access(x *ir.IndexGet, field string) (string, error) {
+	if k.row != nil {
+		return k.row.load(k, x, field)
+	}
 	addr, err := k.address(x.Base, x.Index, field, false)
 	if err != nil {
 		return "", err
@@ -77,6 +80,16 @@ func (k *kernel) value(expr ir.Expr) (string, error) {
 	case *ir.Unary:
 		if x.Op == "-" {
 			return k.unary("neg", x.Operand)
+		}
+	case *ir.Cast:
+		if k.row != nil && x.Src.Type().Kind == ir.TypeU32 {
+			src, err := k.row.word(k, x.Src)
+			if err != nil {
+				return "", err
+			}
+			dst := k.temp()
+			k.line("cvt.rn.f32.u32 %s, %s;", dst, src)
+			return dst, nil
 		}
 	case *ir.MathUnary:
 		switch x.Op {
