@@ -109,7 +109,7 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 		if ty.Kind == ir.TypeVoid {
 			ty = ir.TyI64
 		}
-		initVal, _ := evalConstInt(s.Init, paramDefaults)
+		initVal := initialSignal(s, paramDefaults, isl.kdModules)
 		mod.Globals = append(mod.Globals, &ir.Global{
 			ID:      i,
 			Name:    s.Name,
@@ -346,8 +346,17 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 		if lc.err != nil {
 			return nil, lc.err
 		}
+		if b.match != nil {
+			var err error
+			valExpr, err = lc.matchText(b, valExpr)
+			if err != nil {
+				return nil, err
+			}
+		}
 		var textStmt ir.Stmt
-		if valExpr.Type().Kind == ir.TypeBool {
+		if valExpr.Type().Kind == ir.TypeStr {
+			textStmt = &ir.LocalSet{LocalID: 4, Val: &ir.Call{FuncName: "write_lp_str", Args: []ir.Expr{&ir.LocalGet{LocalID: 4, Ty: ir.TyU32}, valExpr}, Ty: ir.TyU32}}
+		} else if valExpr.Type().Kind == ir.TypeBool {
 			textStmt = &ir.If{
 				Cond: valExpr,
 				Then: []ir.Stmt{&ir.LocalSet{LocalID: 4, Val: &ir.Call{
@@ -466,22 +475,20 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 			}
 			initParams[i] = ir.Local{ID: i, Name: p.Name, Type: pty, IsParam: true}
 		}
+		initCtx := *lc
+		initCtx.locals = map[string]localInfo{}
+		for i, p := range initParams {
+			initCtx.locals[p.Name] = localInfo{id: i, ty: p.Type}
+		}
 		for i, s := range isl.Signals {
-			if id, ok := s.Init.(*IdentExpr); ok {
-				for pi, p := range isl.Params {
-					if p.Name == id.Name {
-						var val ir.Expr = &ir.LocalGet{LocalID: pi, Ty: initParams[pi].Type}
-						sty := sigTypes[s.Name]
-						if val.Type().Kind != sty.Kind {
-							val = &ir.Cast{Src: val, DstTy: sty}
-						}
-						initBody = append(initBody, &ir.GlobalSet{
-							GlobalID: i,
-							Val:      val,
-						})
-					}
-				}
+			if s.Init == nil {
+				continue
 			}
+			val := initCtx.lowerExpr(s.Init, 0)
+			if initCtx.err != nil {
+				return nil, initCtx.err
+			}
+			initBody = append(initBody, &ir.GlobalSet{GlobalID: i, Val: coerceIRType(val, sigTypes[s.Name])})
 		}
 		initBody = append(initBody, &ir.Eval{
 			Expr: &ir.Call{FuncName: "emit_patches", Args: []ir.Expr{&ir.ConstInt{Ty: ir.TyU32, Val: 0}}, Ty: ir.TyI32},
@@ -504,7 +511,11 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 	// Lower each inline Kuda func handler into an exported WASM32 function.
 	for _, fn := range isl.Fns {
 		retTy := primarySigTy
-		if fn.RetType != "" {
+		if fn.Fallible {
+			retTy = ir.ResultOf(ir.TyVoid, nil)
+		} else if strings.HasPrefix(fn.RetType, "!") {
+			retTy = ir.ResultOf(kdmTypeToIR(fn.RetType[1:]), nil)
+		} else if fn.RetType != "" {
 			retTy = kdmTypeToIR(fn.RetType)
 		} else if len(isl.Signals) == 0 {
 			retTy = ir.TyVoid
@@ -543,7 +554,12 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 					Expr: &ir.Call{FuncName: "emit_patches", Args: []ir.Expr{&ir.ConstInt{Ty: ir.TyU32, Val: 0}}, Ty: ir.TyI32},
 				})
 			}
-			if retTy.Kind != ir.TypeVoid && len(isl.Signals) > 0 {
+			if retTy.Kind == ir.TypeResult {
+				if retTy.Elem != nil && retTy.Elem.Kind != ir.TypeVoid {
+					return nil, fmt.Errorf("fallible handler %s needs a return value", fn.Name)
+				}
+				body = append(body, &ir.Return{})
+			} else if retTy.Kind != ir.TypeVoid && len(isl.Signals) > 0 {
 				body = append(body, &ir.Return{Val: &ir.GlobalGet{GlobalID: 0, Ty: primarySigTy}})
 			}
 		}
@@ -562,6 +578,17 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 		exports = append(exports, fn.Name)
 	}
 
+	for _, event := range isl.EventBindings {
+		if event.call == nil {
+			continue
+		}
+		thunk, err := lc.bindEvent(event, mod)
+		if err != nil {
+			return nil, err
+		}
+		mod.Funcs = append(mod.Funcs, thunk)
+		exports = append(exports, thunk.Name)
+	}
 	art, err := wasm32.EmitArtifact(mod, wOpts)
 	if err != nil {
 		return nil, err
@@ -610,8 +637,15 @@ func (c *mirLowerCtx) lowerStmts(stmts []Stmt, emitPatchOnReturn bool) []ir.Stmt
 	for _, st := range stmts {
 		switch x := st.(type) {
 		case *LetStmt:
+			var init ir.Expr
+			if x.Init != nil {
+				init = c.lowerExpr(x.Init, 0)
+			}
 			ty := ir.TyI64
-			if x.TypeName != "" {
+			if init != nil {
+				ty = init.Type()
+			}
+			if x.TypeName != "" && ty.Kind != ir.TypeStruct && ty.Kind != ir.TypeResult && ty.Kind != ir.TypeEnum {
 				ty = kdmTypeToIR(x.TypeName)
 			}
 			id := c.nextLocalID
@@ -619,7 +653,7 @@ func (c *mirLowerCtx) lowerStmts(stmts []Stmt, emitPatchOnReturn bool) []ir.Stmt
 			c.extraLocals = append(c.extraLocals, ir.Local{ID: id, Name: x.Name, Type: ty, Mutable: x.Mutable})
 			c.locals[x.Name] = localInfo{id: id, ty: ty}
 			if x.Init != nil {
-				out = append(out, &ir.LocalSet{LocalID: id, Val: coerceIRType(c.lowerExpr(x.Init, 0), ty)})
+				out = append(out, &ir.LocalSet{LocalID: id, Val: coerceIRType(init, ty)})
 			}
 		case *AssignStmt:
 			val := c.lowerExpr(x.Val, 0)
@@ -659,7 +693,13 @@ func (c *mirLowerCtx) lowerStmts(stmts []Stmt, emitPatchOnReturn bool) []ir.Stmt
 					Expr: &ir.Call{FuncName: "emit_patches", Args: []ir.Expr{&ir.ConstInt{Ty: ir.TyU32, Val: 0}}, Ty: ir.TyI32},
 				})
 			}
-			if x.Val != nil {
+			if c.retTy.Kind == ir.TypeResult {
+				var val ir.Expr
+				if x.Val != nil {
+					val = c.lowerExpr(x.Val, 0)
+				}
+				out = append(out, &ir.Return{Val: val})
+			} else if x.Val != nil {
 				out = append(out, &ir.Return{Val: coerceIRType(c.lowerExpr(x.Val, 0), c.retTy)})
 			} else if emitPatchOnReturn && c.retTy.Kind != ir.TypeVoid && c.primarySigTy.Kind != ir.TypeInvalid {
 				out = append(out, &ir.Return{Val: &ir.GlobalGet{GlobalID: 0, Ty: c.primarySigTy}})
@@ -680,6 +720,8 @@ func (c *mirLowerCtx) lowerExpr(e Expr, depth int) ir.Expr {
 	switch x := e.(type) {
 	case *IntLitExpr:
 		return &ir.ConstInt{Ty: ir.TyI64, Val: uint64(x.Val)}
+	case *FloatLitExpr:
+		return &ir.ConstFloat{Val: x.Val, Ty: ir.TyF64}
 	case *BoolLitExpr:
 		return &ir.ConstBool{Val: x.Val}
 	case *StrLitExpr:
@@ -703,6 +745,13 @@ func (c *mirLowerCtx) lowerExpr(e Expr, depth int) ir.Expr {
 		return &ir.ConstInt{Ty: ir.TyI64, Val: 0}
 	case *UnaryExpr:
 		op := c.lowerExpr(x.Operand, depth)
+		if x.Op == "?" {
+			if c.retTy.Kind != ir.TypeResult || op.Type().Kind != ir.TypeResult || op.Type().Elem == nil {
+				c.err = fmt.Errorf("invalid ? on %s", FormatExpr(x.Operand))
+				return &ir.ConstInt{Ty: ir.TyI64}
+			}
+			return &ir.TryExpr{Operand: op, Ty: *op.Type().Elem}
+		}
 		if x.Op == "-" {
 			return &ir.Binary{Op: "-", Left: &ir.ConstInt{Ty: ir.TyI64, Val: 0}, Right: op, Ty: ir.TyI64}
 		}
@@ -726,13 +775,19 @@ func (c *mirLowerCtx) lowerExpr(e Expr, depth int) ir.Expr {
 			r = coerceIRType(r, ir.TyI64)
 		}
 		return &ir.Binary{Op: x.Op, Left: l, Right: r, Ty: ty}
+	case *MemberExpr:
+		base := c.lowerExpr(x.Base, depth+1)
+		if ty, off, ok := fieldType(c.linker.islandMod, base.Type(), x.Field); ok {
+			return &ir.FieldGet{Base: base, Field: x.Field, Ty: ty, Offset: off}
+		}
+		c.err = fmt.Errorf("unknown field %q on %s", x.Field, base.Type().Name)
 	case *CallExpr:
 		if km, fn, matched := lookupKDModuleAlias(c.kdModules, x.Callee); matched && c.linker != nil {
 			if fn == nil {
 				c.err = fmt.Errorf("module %q does not define function %q", km.Alias, exprCalleeName(x.Callee))
 				return &ir.ConstInt{Ty: ir.TyI64, Val: 0}
 			}
-			if !fn.Pub {
+			if !visibleKD(km, fn, x.Callee) {
 				c.err = fmt.Errorf("cannot call private function %s.%s", km.Alias, fn.Name)
 				return &ir.ConstInt{Ty: ir.TyI64, Val: 0}
 			}
@@ -750,10 +805,7 @@ func (c *mirLowerCtx) lowerExpr(e Expr, depth int) ir.Expr {
 				args[i] = la
 			}
 			call := &ir.Call{FuncName: mangled, Args: args, Ty: srcFn.Ret}
-			if srcFn.Ret.Kind == ir.TypeBool {
-				return call
-			}
-			return coerceIRType(call, ir.TyI64)
+			return call
 		}
 	}
 	return &ir.ConstInt{Ty: ir.TyI64, Val: 0}

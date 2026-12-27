@@ -91,6 +91,7 @@ type MatchPlan struct {
 // IslandBinding maps one reactive signal/derived expression inside an @island
 // to its exact DOM patch path relative to the island's root element.
 type IslandBinding struct {
+	match *MatchNode
 	Index int
 	Expr  Expr
 	Path  string // slash-separated child index path ("" = island root element)
@@ -124,6 +125,7 @@ type EventBinding struct {
 	Modifiers []string
 	Handler   string
 	Path      string
+	call      *CallExpr
 }
 
 // ProgramStats summarizes static-chunk fusion and zero-JS properties.
@@ -446,7 +448,22 @@ func (fb *fuseBuilder) fuseNodes(nodes []Node) {
 					Body:     fb.fuseSub(arm.Body),
 				}
 			}
-			fb.emitSlot(Slot{Kind: SlotMatch, MatchPlan: mp})
+			if fb.isIsland && x.enum != nil && exprUsesAny(x.Expr, fb.reactiveNames) {
+				wrap := len(nodes) != 1 || len(fb.domPath) == 0
+				if wrap {
+					fb.domPath = append(fb.domPath, childIdx)
+					fmt.Fprintf(&fb.static, "<span data-kd-b=\"%d\">", fb.nextBindID)
+				}
+				fb.islandBindings = append(fb.islandBindings, IslandBinding{Index: fb.nextBindID, Expr: x.Expr, Path: fb.currentPath(), match: x})
+				fb.nextBindID++
+				fb.emitSlot(Slot{Kind: SlotMatch, MatchPlan: mp})
+				if wrap {
+					fb.static.WriteString("</span>")
+					fb.domPath = fb.domPath[:len(fb.domPath)-1]
+				}
+			} else {
+				fb.emitSlot(Slot{Kind: SlotMatch, MatchPlan: mp})
+			}
 			childIdx++
 		}
 	}
@@ -642,6 +659,10 @@ func (fb *fuseBuilder) fuseElem(el *ElemNode, childIdx *int) {
 		if a.IsEvent {
 			// Record event binding metadata as safe data attribute (zero inline JS!).
 			handler := FormatExpr(a.ExprVal)
+			call, _ := a.ExprVal.(*CallExpr)
+			if call != nil {
+				handler = fmt.Sprintf("__kd_event_%d", len(fb.eventBindings))
+			}
 			fb.static.WriteString(` data-kd-on-`)
 			fb.static.WriteString(strings.ToLower(a.Name))
 			fb.static.WriteString(`="`)
@@ -658,6 +679,7 @@ func (fb *fuseBuilder) fuseElem(el *ElemNode, childIdx *int) {
 				Event:     strings.ToLower(a.Name),
 				Modifiers: a.Modifiers,
 				Handler:   handler,
+				call:      call,
 				Path:      fb.currentPath(),
 			})
 			continue

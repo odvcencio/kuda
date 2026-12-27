@@ -274,15 +274,6 @@ func Check(file *File) []Diagnostic {
 			}
 		}
 
-		// Validate inline func handler capability usage (KD6006) and imported .kd calls (KD6009).
-		for _, fn := range fns {
-			fnUses := mergeUses(compUses, fn.Uses)
-			checkFnCaps(fn, fnUses, file.KDModules, add)
-		}
-		for _, dd := range derivedDecls {
-			checkExprKDCaps(dd.Name, dd.Expr, compUses, file.KDModules, add)
-		}
-
 		varTypes := make(map[string]string, len(comp.Params)+len(signals)+len(derived))
 		for _, p := range comp.Params {
 			varTypes[p.Name] = p.TypeName
@@ -296,6 +287,17 @@ func Check(file *File) []Diagnostic {
 			}
 		}
 
+		// Bind generics in source order before markup and capability checks.
+		for _, d := range comp.Decls {
+			switch x := d.(type) {
+			case *FnDecl:
+				checkFnCaps(x, mergeUses(compUses, x.Uses), file.KDModules, add, varTypes)
+			case *DerivedDecl:
+				checkExprKDCaps(x.Name, x.Expr, compUses, file.KDModules, add, varTypes)
+			case *SignalDecl:
+				checkExprKDCaps(x.Name, x.Init, compUses, file.KDModules, add, varTypes)
+			}
+		}
 		// Walk markup tree for KD6001..KD6010.
 		cctx := &checkCtx{
 			file:      file,
@@ -331,12 +333,12 @@ type checkCtx struct {
 func (c *checkCtx) checkNode(n Node) {
 	switch x := n.(type) {
 	case *ExprNode:
-		checkExprKDCaps(c.comp.Name, x.Expr, c.compUses, c.file.KDModules, c.add)
+		checkExprKDCaps(c.comp.Name, x.Expr, c.compUses, c.file.KDModules, c.add, c.varTypes)
 	case *ElemNode:
 		c.checkElem(x)
 	case *IfNode:
 		for _, br := range x.Branches {
-			checkExprKDCaps(c.comp.Name, br.Cond, c.compUses, c.file.KDModules, c.add)
+			checkExprKDCaps(c.comp.Name, br.Cond, c.compUses, c.file.KDModules, c.add, c.varTypes)
 			for _, child := range br.Body {
 				c.checkNode(child)
 			}
@@ -345,7 +347,7 @@ func (c *checkCtx) checkNode(n Node) {
 			c.checkNode(child)
 		}
 	case *ForNode:
-		checkExprKDCaps(c.comp.Name, x.Iter, c.compUses, c.file.KDModules, c.add)
+		checkExprKDCaps(c.comp.Name, x.Iter, c.compUses, c.file.KDModules, c.add, c.varTypes)
 		if x.Key == nil {
 			sev := "warning"
 			if c.comp.Island {
@@ -355,13 +357,14 @@ func (c *checkCtx) checkNode(n Node) {
 				fmt.Sprintf("@for loop over %q is missing key={...}", FormatExpr(x.Iter)),
 				"Add a stable unique key, e.g. `@for (item in items) key={item.id} { ... }`.")
 		} else {
-			checkExprKDCaps(c.comp.Name, x.Key, c.compUses, c.file.KDModules, c.add)
+			checkExprKDCaps(c.comp.Name, x.Key, c.compUses, c.file.KDModules, c.add, c.varTypes)
 		}
 		for _, child := range x.Body {
 			c.checkNode(child)
 		}
 	case *MatchNode:
-		checkExprKDCaps(c.comp.Name, x.Expr, c.compUses, c.file.KDModules, c.add)
+		checkExprKDCaps(c.comp.Name, x.Expr, c.compUses, c.file.KDModules, c.add, c.varTypes)
+		c.checkEnumMatch(x)
 		for _, arm := range x.Arms {
 			for _, child := range arm.Body {
 				c.checkNode(child)
@@ -442,6 +445,9 @@ func (c *checkCtx) checkElem(el *ElemNode) {
 					fmt.Sprintf("event binding @%s in @island %s lacks writable /dom capability in uses", a.Name, c.comp.Name),
 					fmt.Sprintf("Add `uses /dom/%s:rw` to component %s.", strings.ToLower(c.comp.Name), c.comp.Name))
 			}
+			if c.comp.Island {
+				c.checkEvent(a)
+			}
 			// Check handler references known func in island when simple identifier.
 			if c.comp.Island && a.ExprVal != nil {
 				if id, ok := a.ExprVal.(*IdentExpr); ok {
@@ -464,7 +470,7 @@ func (c *checkCtx) checkElem(el *ElemNode) {
 
 		// Validate inline expression props for .kd calls / capabilities (KD6006/KD6009).
 		if a.IsExpr && !a.IsEvent {
-			checkExprKDCaps(c.comp.Name, a.ExprVal, c.compUses, c.file.KDModules, c.add)
+			checkExprKDCaps(c.comp.Name, a.ExprVal, c.compUses, c.file.KDModules, c.add, c.varTypes)
 		}
 
 		// KD6003: Reject static dangerous URL schemes.
@@ -571,14 +577,24 @@ func exprCalleeName(e Expr) string {
 	}
 }
 
-func checkExprKDCaps(owner string, expr Expr, effective []ir.UsesRow, kdModules map[string]*KDModule, add func(code, sev string, pos ir.Pos, msg, hint string)) {
+func checkExprKDCaps(owner string, expr Expr, effective []ir.UsesRow, kdModules map[string]*KDModule, add func(code, sev string, pos ir.Pos, msg, hint string), scope ...map[string]string) {
 	if len(kdModules) == 0 || expr == nil {
 		return
 	}
-	checkFnCaps(&FnDecl{Name: owner, Body: []Stmt{&ExprStmt{Expr: expr}}}, effective, kdModules, add)
+	checkFnCaps(&FnDecl{Name: owner, Body: []Stmt{&ExprStmt{Expr: expr}}}, effective, kdModules, add, scope...)
 }
 
-func checkFnCaps(fn *FnDecl, effective []ir.UsesRow, kdModules map[string]*KDModule, add func(code, sev string, pos ir.Pos, msg, hint string)) {
+func checkFnCaps(fn *FnDecl, effective []ir.UsesRow, kdModules map[string]*KDModule, add func(code, sev string, pos ir.Pos, msg, hint string), scope ...map[string]string) {
+	types := map[string]string{}
+	for _, vars := range scope {
+		for n, ty := range vars {
+			types[n] = ty
+		}
+	}
+	for _, p := range fn.Params {
+		types[p.Name] = p.TypeName
+	}
+	ctx := checkCtx{file: &File{KDModules: kdModules}, varTypes: types}
 	var walkStmt func(s Stmt)
 	var walkExpr func(e Expr)
 
@@ -588,13 +604,25 @@ func checkFnCaps(fn *FnDecl, effective []ir.UsesRow, kdModules map[string]*KDMod
 		}
 		switch x := e.(type) {
 		case *CallExpr:
+			for _, arg := range x.Args {
+				walkExpr(arg)
+			}
 			if km, kfn, matched := lookupKDModuleAlias(kdModules, x.Callee); matched {
 				calleeName := exprCalleeName(x.Callee)
+				name := strings.TrimPrefix(calleeName, km.Alias+".")
+				if kfn == nil && km.generics[name] {
+					var err error
+					kfn, err = ctx.specialize(km, x, name)
+					if err != nil {
+						add("KD6009", "error", x.Span, err.Error(), "Supply values matching the generic parameter types.")
+						return
+					}
+				}
 				if kfn == nil {
 					add("KD6009", "error", x.Span,
 						fmt.Sprintf("module %q does not define function %q", km.Alias, calleeName),
 						fmt.Sprintf("Export a matching capitalized `func` from %s.", km.Path))
-				} else if !kfn.Pub {
+				} else if !visibleKD(km, kfn, x.Callee) {
 					add("KD6009", "error", x.Span,
 						fmt.Sprintf("function %s is private in %q", calleeName, km.Alias),
 						fmt.Sprintf("Capitalize %s in %s to export it.", kfn.Name, km.Path))
@@ -667,11 +695,17 @@ func checkFnCaps(fn *FnDecl, effective []ir.UsesRow, kdModules map[string]*KDMod
 				}
 			}
 			walkExpr(x.Callee)
-			for _, a := range x.Args {
-				walkExpr(a)
-			}
+
 		case *UnaryExpr:
 			walkExpr(x.Operand)
+			if x.Op == "?" {
+				ty := ctx.inferExprType(x.Operand)
+				if !fn.Fallible && !strings.HasPrefix(fn.RetType, "!") {
+					add("KD6009", "error", x.Span, "? requires a fallible function", "Declare the enclosing function with ! or -> !T.")
+				} else if !strings.HasPrefix(ty, "!") {
+					add("KD6009", "error", x.Span, "? requires a fallible value", "Apply ? to a function returning !T.")
+				}
+			}
 		case *BinaryExpr:
 			walkExpr(x.Left)
 			walkExpr(x.Right)
@@ -689,6 +723,10 @@ func checkFnCaps(fn *FnDecl, effective []ir.UsesRow, kdModules map[string]*KDMod
 		switch x := s.(type) {
 		case *LetStmt:
 			walkExpr(x.Init)
+			types[x.Name] = x.TypeName
+			if x.TypeName == "" {
+				types[x.Name] = ctx.inferExprType(x.Init)
+			}
 		case *GuardStmt:
 			walkExpr(x.Cond)
 			for _, el := range x.Else {
