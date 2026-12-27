@@ -488,7 +488,7 @@ Omit `@fastmath` to visit the columns of each row in source order. One
 thread computes a whole row. Launch `ceil(rows / 128)` blocks of 128
 threads. This order matters when large positive and negative terms cancel.
 
-Both variants accept `f32` parameters and an expression in the final
+All three variants accept `f32` parameters and an expression in the final
 store. For example, this kernel adds a scaled product to an existing
 output. It reads the original output after the loop, even for zero columns.
 
