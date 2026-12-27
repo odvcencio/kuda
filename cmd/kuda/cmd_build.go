@@ -245,6 +245,7 @@ func cmdBuild(args []string) error {
 	debug := debugFlag(fs)
 	optLevel := fs.String("opt", "", "C23 optimization level (default -O3, -O0 with --debug)")
 	ptxSplitRows := fs.Bool("ptx-split-rows", false, "also emit split PTX row argmax and fast column-major sums")
+	ptxIndexedRows := fs.Bool("ptx-indexed-rows", false, "select matrix banks from device indices for @fastmath PTX row sums")
 	ptxBatchRows := fs.Int("ptx-batch-rows", 0, "share a row of weights across N vectors per warp (2..8)")
 	ptxBlockRows := fs.Bool("ptx-block-rows", false, "also emit a 256-thread block per @fastmath PTX row sum")
 	ptxRows := fs.Bool("ptx-rows", false, "also emit row-batched PTX entries for block reductions with a map")
@@ -284,6 +285,9 @@ func cmdBuild(args []string) error {
 	if *ptxRows && target != ir.TargetPTX {
 		return fmt.Errorf("--ptx-rows requires --target=ptx")
 	}
+	if *ptxIndexedRows && target != ir.TargetPTX {
+		return fmt.Errorf("--ptx-indexed-rows requires --target=ptx")
+	}
 	if *ptxBatchRows != 0 && target != ir.TargetPTX {
 		return fmt.Errorf("--ptx-batch-rows requires --target=ptx")
 	}
@@ -293,7 +297,7 @@ func cmdBuild(args []string) error {
 	if *ptxSplitRows && target != ir.TargetPTX {
 		return fmt.Errorf("--ptx-split-rows requires --target=ptx")
 	}
-	ptxOpt := ptx.Options{Groups: *ptxGroups, Rows: *ptxRows, BlockRows: *ptxBlockRows, SplitRows: *ptxSplitRows, BatchRows: *ptxBatchRows}
+	ptxOpt := ptx.Options{Groups: *ptxGroups, Rows: *ptxRows, BlockRows: *ptxBlockRows, SplitRows: *ptxSplitRows, BatchRows: *ptxBatchRows, IndexedRows: *ptxIndexedRows}
 	if *ptxGroups != 0 && target != ir.TargetPTX {
 		return fmt.Errorf("--ptx-groups requires --target=ptx")
 	}

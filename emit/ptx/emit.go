@@ -29,11 +29,12 @@ func EmitWithGroups(mod *ir.Module, target string, groups int) (string, error) {
 // Options selects additional PTX launch layouts. The zero value emits
 // only the ordinary entry point for each exported kernel.
 type Options struct {
-	Groups    int  // number of descriptors for _grouped entries, or zero
-	Rows      bool // also emit _rows entries for block reductions with a map
-	BlockRows bool // also emit 256-thread _block entries for @fastmath row sums
-	BatchRows int  // number of vectors per warp for _batch entries, or zero
-	SplitRows bool // also split row argmax and fast column-major sums
+	Groups      int  // number of descriptors for _grouped entries, or zero
+	Rows        bool // also emit _rows entries for block reductions with a map
+	BlockRows   bool // also emit 256-thread _block entries for @fastmath row sums
+	IndexedRows bool // also select row-major matrices by device ID in _indexed entries
+	BatchRows   int  // number of vectors per warp for _batch entries, or zero
+	SplitRows   bool // also split row argmax and fast column-major sums
 }
 
 // EmitWithOptions preserves the ordinary entry points and checks all
@@ -111,6 +112,13 @@ func EmitWithOptions(mod *ir.Module, target string, opt Options) (string, error)
 			}
 			if err := extra("_finish", newColumnFinish(), 0); err != nil {
 				return "", err
+			}
+		}
+		if row, ok := k.grouped.(*reduction); opt.IndexedRows && ok {
+			if indexed := row.indexedRows(k); indexed != nil {
+				if err := extra("_indexed", indexed, 0); err != nil {
+					return "", err
+				}
 			}
 		}
 		if row, ok := k.grouped.(*reduction); opt.BatchRows != 0 && ok && row.batchBody != nil {
