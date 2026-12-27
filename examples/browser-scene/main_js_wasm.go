@@ -14,7 +14,7 @@ import (
 
 const size = 512
 
-func main() {
+func newCanvas() (js.Value, js.Value) {
 	doc := js.Global().Get("document")
 	status := doc.Call("createElement", "p")
 	status.Set("id", "scene-status")
@@ -25,6 +25,11 @@ func main() {
 	canvas.Set("height", size)
 	canvas.Call("setAttribute", "aria-label", "Amber and teal diamonds with a translucent diamond between them")
 	doc.Get("body").Call("replaceChildren", canvas, status)
+	return canvas, status
+}
+
+func main() {
+	canvas, status := newCanvas()
 	defer func() {
 		if problem := recover(); problem != nil {
 			status.Set("textContent", fmt.Sprint("Render failed: ", problem))
@@ -51,7 +56,10 @@ func render(canvas js.Value) error {
 	}
 	defer nextFrame() // Let the player's loss watcher detach before Go exits.
 	defer device.Call("destroy")
+	return draw(canvas, device, surface, format)
+}
 
+func draw(canvas, device, surface js.Value, format uint32) error {
 	s := scene3d.NewScene()
 	s.Camera.LookAt(gfx3d.Vec3f{Z: 2}, gfx3d.Vec3f{}, gfx3d.Vec3f{Y: 1})
 	s.Camera.FovY = math.Pi / 2

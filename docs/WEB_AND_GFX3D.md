@@ -393,8 +393,9 @@ so the browser can settle the adapter and device requests.
 
 `AcquireBrowserWGPU` requests a default device and returns its raw
 `GPUDevice`, the canvas's `GPUCanvasContext` and the preferred format
-(`gfx3d.GpuFormatBGRA8` or `gfx3d.GpuFormatRGBA8`). Use that format when
-building the sealed manifest. The player owns the canvas configuration
+(`gfx3d.GpuFormatBGRA8` or `gfx3d.GpuFormatRGBA8`). Use that format for
+direct unorm output or select its sRGB view before sealing the manifest.
+The player owns the canvas configuration
 until it closes. You own the device and must destroy it even if player
 creation fails. Acquisition returns an error if WebGPU is unavailable.
 
@@ -463,6 +464,32 @@ creating its imports. The bridge copies the bounded frame slab into Go and
 returns negative status codes on failure. A Go producer can pass the bytes
 from `GPUCommandEncoderV2.Finalize` directly to `Replay`.
 
+#### Display linear RGB on an sRGB canvas
+
+For linear shader output, including Scene3D after tone mapping, select an
+sRGB view after `AcquireBrowserWGPU`. Pass the same `format` to
+`ReplayCapabilities.SurfaceFormat` and `NewBrowserWGPUPlayer`.
+
+```go
+switch format {
+case gfx3d.GpuFormatBGRA8:
+    format = gfx3d.GpuFormatBGRA8SRGB
+case gfx3d.GpuFormatRGBA8:
+    format = gfx3d.GpuFormatRGBA8SRGB
+}
+```
+
+The player configures the [native canvas format and its matching view](https://www.w3.org/TR/webgpu/#canvas-configuration).
+WebGPU blends linear RGB and encodes it once for display. Keep shader RGB
+and clear values linear. A linear gray of 0.5 stores about 188 in an 8-bit
+sRGB channel, compared with 128 in the default unorm view. Alpha, canvas
+compositing mode and offscreen texture formats stay unchanged.
+
+To check both paths in a browser, build the example with
+`GOOS=js GOARCH=wasm go test -c -o test.wasm ./examples/browser-scene`
+and run it with the same loader. The test checks the clear color and glass
+over two backgrounds, then leaves the default image on screen.
+
 #### Keep indexed scene geometry on the GPU
 
 Use `scene3d.BuildBrowserPlanV2` to upload static meshes once and move them
@@ -509,7 +536,7 @@ func showPanel(device, canvas js.Value, format uint32, s *scene3d.Scene,
 ```
 
 Run the example in a Go goroutine and send one pose per presentation. Use
-`gfx3d.GpuFormatBGRA8` or `gfx3d.GpuFormatRGBA8` for this plan. It seals
+an RGBA8 or BGRA8 view in unorm or sRGB format for this plan. It seals
 the vertex, depth and blend settings and both dynamic uniform bindings.
 The single-sample pass uses a Depth24Plus attachment and straight-alpha
 blending with depth writes. By default it draws visible objects in scene order.

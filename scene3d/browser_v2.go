@@ -40,7 +40,9 @@ type BrowserPlanV2 struct {
 // optional index slice addresses the vertices of the object returned by AddMesh.
 // An absent key means consecutive triangles. Geometry and scene edits made by
 // the caller after this call never affect the snapshot. An instance stream
-// reserves as many rows as it has at build time.
+// reserves as many rows as it has at build time. SurfaceFormat selects an
+// RGBA8 or BGRA8 view. Use the corresponding sRGB format to encode linear
+// output and ClearColor for display.
 func BuildBrowserPlanV2(s *Scene, surface gfx3d.ReplayCapabilities, indices map[ObjectID][]int) (*BrowserPlanV2, error) {
 	return BuildBrowserPlanV2WithInstanceCapacity(s, surface, indices, nil)
 }
@@ -83,9 +85,9 @@ func BuildBrowserPlanV2WithMipmaps(s *Scene, surface gfx3d.ReplayCapabilities, o
 		return nil, fmt.Errorf("scene3d: invalid surface dimensions")
 	}
 	switch surface.SurfaceFormat {
-	case gfx3d.GpuFormatBGRA8, gfx3d.GpuFormatRGBA8:
+	case gfx3d.GpuFormatBGRA8, gfx3d.GpuFormatRGBA8, gfx3d.GpuFormatBGRA8SRGB, gfx3d.GpuFormatRGBA8SRGB:
 	default:
-		return nil, fmt.Errorf("scene3d: expected an RGBA8 or BGRA8 surface")
+		return nil, fmt.Errorf("scene3d: expected an RGBA8 or BGRA8 surface (unorm or sRGB)")
 	}
 	p := &BrowserPlanV2{surface: surface, Camera: s.Camera, ClearColor: s.ClearColor}
 	if err := p.snapshotMeshes(s, options.Indices, options.InstanceCapacity); err != nil {

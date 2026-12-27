@@ -24,14 +24,24 @@ type BrowserWGPUPlayer struct {
 	frame         []byte
 }
 
-// NewBrowserWGPUPlayer takes a GPUDevice and a GPUCanvasContext. The canvas
-// backing dimensions (in pixels) are sampled before every replay.
+// NewBrowserWGPUPlayer takes a GPUDevice, a GPUCanvasContext and the surface
+// view format sealed in the manifest. GpuFormatRGBA8SRGB and GpuFormatBGRA8SRGB
+// select an sRGB view of the corresponding unorm canvas for linear RGB output.
+// The canvas backing dimensions (in pixels) are sampled before every replay.
 // Pass DeviceLimits{} for defaults or customize a copy of DefaultDeviceLimits.
 func NewBrowserWGPUPlayer(device, context js.Value, format uint32, manifest *GraphManifest, limits DeviceLimits) (*BrowserWGPUPlayer, error) {
 	if !manifest.valid() {
 		return nil, errors.New("WebGPU requires a sealed manifest")
 	}
-	if format != GpuFormatRGBA8 && format != GpuFormatBGRA8 && format != GpuFormatRGBA16Float {
+	// WebGPU accepts sRGB only as an alternate view of a canvas texture.
+	canvasFormat := format
+	switch format {
+	case GpuFormatRGBA8, GpuFormatBGRA8, GpuFormatRGBA16Float:
+	case GpuFormatRGBA8SRGB:
+		canvasFormat = GpuFormatRGBA8
+	case GpuFormatBGRA8SRGB:
+		canvasFormat = GpuFormatBGRA8
+	default:
 		return nil, errors.New("unsupported WebGPU canvas format")
 	}
 	queue := webProperty(device, "queue")
@@ -71,7 +81,12 @@ func NewBrowserWGPUPlayer(device, context js.Value, format uint32, manifest *Gra
 		gpu: d, stopped: make(chan struct{}),
 		player: NewWGPUPlayer(d, d, manifest, limits, ReplayCapabilities{SurfaceFormat: format, DistinctCompareAlways: true}),
 	}
-	if err := webCommand(context, "configure", map[string]any{"device": device, "format": webFormats[format]}); err != nil {
+	config := map[string]any{"device": device, "format": webFormats[canvasFormat]}
+	if canvasFormat != format {
+		d.surfaceViewFormat = webFormats[format]
+		config["viewFormats"] = []any{d.surfaceViewFormat}
+	}
+	if err := webCommand(context, "configure", config); err != nil {
 		return nil, err
 	}
 	p.onError = js.FuncOf(func(_ js.Value, args []js.Value) any {

@@ -247,8 +247,8 @@ func TestBrowserPlanV2Bounds(t *testing.T) {
 	s := BuildDefaultDemoScene()
 	for _, bad := range []gfx3d.ReplayCapabilities{
 		{}, {SurfaceWidth: 1, SurfaceHeight: 1, SurfaceFormat: gfx3d.GpuFormatDepth24Plus},
-		{SurfaceWidth: 1, SurfaceHeight: 1, SurfaceFormat: gfx3d.GpuFormatBGRA8SRGB},
-		{SurfaceWidth: 1, SurfaceHeight: 1, SurfaceFormat: gfx3d.GpuFormatRGBA8SRGB},
+		{SurfaceWidth: 1, SurfaceHeight: 1, SurfaceFormat: gfx3d.GpuFormatR32Uint},
+		{SurfaceWidth: 1, SurfaceHeight: 1, SurfaceFormat: math.MaxUint32},
 		{SurfaceWidth: 1, SurfaceHeight: 1, SurfaceFormat: gfx3d.GpuFormatRGBA16Float},
 		{SurfaceWidth: math.MaxUint32, SurfaceHeight: math.MaxUint32, SurfaceFormat: caps.SurfaceFormat},
 	} {
@@ -259,6 +259,41 @@ func TestBrowserPlanV2Bounds(t *testing.T) {
 	s.Objects[0].Mesh.Vertices[0].Pos[1] = float32(math.NaN())
 	if _, err := BuildBrowserPlanV2(s, caps, nil); err == nil {
 		t.Fatal("non-finite position accepted")
+	}
+}
+
+func TestBrowserPlanV2SRGBSurface(t *testing.T) {
+	s := BuildDefaultDemoScene()
+	for _, formats := range [][2]uint32{
+		{gfx3d.GpuFormatBGRA8SRGB, gfx3d.GpuFormatBGRA8},
+		{gfx3d.GpuFormatRGBA8SRGB, gfx3d.GpuFormatRGBA8},
+	} {
+		caps := indexedTestSurface()
+		caps.SurfaceFormat = formats[0]
+		p, err := BuildBrowserPlanV2(s, caps, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame, err := p.Frame(1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The sealed target must match the render view, even when the
+		// underlying canvas has the same channel order and bit depth.
+		for _, format := range formats {
+			caps.SurfaceFormat = format
+			dev := &indexedDevice{t: t}
+			player := gfx3d.NewWGPUPlayer(dev, dev, p.Manifest, gfx3d.DefaultDeviceLimits(), caps)
+			_, err := player.Replay(frame)
+			player.Close()
+			if format == formats[0] {
+				if err != nil || dev.submits != 1 {
+					t.Fatalf("sRGB surface %d: %v, submissions %d", format, err, dev.submits)
+				}
+			} else if err == nil || dev.writes != 0 || dev.submits != 0 {
+				t.Fatal("linear surface accepted an sRGB pipeline")
+			}
+		}
 	}
 }
 
