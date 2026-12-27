@@ -10,7 +10,7 @@ High-level milestone plan from `v0.5.0` through `v0.10.0+` toward `v1.0.0`. For 
 | `v0.6.0` | Systems, safety, and verification (`traits`, `linear`, `T ! E`, `audit`, `.kdmod`, `miri`, `--sim`, `freestanding`, `netplay`, `media`, `collections`) | Shipped |
 | `v0.7.0` | Stage-1 pure-Kuda `kudac` CLI (5-way parity), PQC/crypto/math3d stdlib (`14/14`), default-on safe MIR opt, soundness hardening | Shipped |
 | `v0.8.0` | Swift/Go clean-break syntax, default M:N work-stealing fibers, `par for` + `guard` elision, Stage-2 fixed point, 3-way Zero-Go DDC, cached scripting, `k8s emit`, `vmbridge` | Shipped |
-| `v0.9.0` | Semantic consistency & adoption: checker/build parity, target parity, everyday stdlib, composable `.kdm`, GoSX app, comparison corpus, native pure-Kuda CLI | Planned |
+| `v0.9.0` | Semantic consistency & adoption: checker/build parity, target parity, everyday stdlib, composable `.kdm`, GoSX app, comparison corpus, native pure-Kuda CLI/LSP/MCP | Shipped |
 | `v0.10.0+` | Standalone zero-Go release distribution & retiring the Go host bootstrap toolchain | Planned |
 | `v1.0.0` | Stability guarantee — **held** until external users, battle-tested production workloads, and explicit maintainer sign-off | Gated |
 
@@ -41,14 +41,14 @@ High-level milestone plan from `v0.5.0` through `v0.10.0+` toward `v1.0.0`. For 
 - **Stage-2 Fixed Point & 3-Way Zero-Go DDC**: `kudac --unit` compiles all 7 core modules (`6,811` LOC) to `kudac2 == kudac3` (`174,912 B`, `129/129` zero-alloc, `8/8` SHA-256), pure-Kuda `kudac/{lint,fmt,verify}.kd`, and `bootstrap/ddc/` + `scripts/bootstrap_zero_go.sh` proving **9/9 bit-exact SHA-256** across `ftlc 0.4.23` (`562 ms`), `gcc 13.3.0` (`9.63 s`), and `clang 18.1.3` (`5.99 s`) with Go blocked on `PATH`.
 - **Scripting, K8s & VM Migration Kit**: `#!/usr/bin/env -S kuda run` (`0700` ELF cache `cold 15 ms -> warm 3.7 ms`), capability-validated `kuda eval`/`-e`, `kuda new --script`, `kuda k8s emit` (CLI + MCP tool #22), and `dsl/vmbridge/` (`1.14 ns/op` Plan 9 `.s`).
 
-## `v0.9.0` — Semantic Consistency & Adoption Release
+## `v0.9.0` — Shipped Semantic Consistency & Adoption Release
 
-- **Eliminate silent fallbacks & checker/build disagreements**: Replace silent fallback paths with explicit `KDxxxx` diagnostics and enforce differential parity so `kuda check` and `kuda build` agree on valid and invalid programs.
-- **Cross-target behavioral parity**: Establish a multi-target differential conformance suite covering native C23, freestanding WASM32, `CGO_ENABLED=0` Go packages (Plan 9 `.s` and pure-Go), and the Typed MIR interpreter, including trap semantics.
-- **Everyday stdlib ergonomics**: Expand zero-allocation collections (`BitSet256`, `MapU64`) and add embedded `std.text`, streaming `std.json`, and POSIX/Plan 9 `std.path` modules (`17` stdlib modules total).
-- **Composable `.kdm` components**: Support importing ordinary `.kd` modules and composing child `.kdm` components with typed prop checking and scoped CSS merging inside zero-VDOM WASM32 islands.
-- **First multi-route Kuda-backed GoSX application**: Ship `examples/kuda_board/` as a zero-`node_modules`, multi-route full-stack web application backed by pure-Kuda domain logic and verified `@fsm` state transitions.
-- **Multi-language `gotreesitter` comparison corpus & complete native CLI**: Establish a multi-language CST parity and throughput corpus beyond Kuda's own grammar, alongside the complete native pure-Kuda CLI (`check`, `lint`, `fmt`, `verify`, `doc`, `test`, `pkg`/`lock`/`audit`, `lsp`, `mcp`, `acid`, `dev`/`serve`, and supply-chain attestation) validated against the Go oracle on diagnostics, receipts, latency, and peak RSS across Linux, macOS, and Windows.
+- **Eliminate silent fallbacks & checker/build disagreements**: Eliminated 9 silent `ir.TyAny`/`Host*` fallbacks in `frontend/` and verified differential parity across `29/29` valid corpus files and `30/30` negative fixtures (`102/102` diagnostic docs, `151` arch-lint files clean).
+- **Cross-target behavioral parity**: Shipped `parity/target_parity_test.go` (`98/98` bit-exact across C23 `-O3`/`-O0`/`--proof-opt`, WASM32, GoPkg Plan 9 `.s`/pure-Go, and Typed MIR interpreter, including OOB/div-zero traps).
+- **Everyday stdlib ergonomics**: Added embedded `std.text`, streaming `std.json`, and traversal-safe `std.path`, plus expanded `std.collections` (`BitSet256`, `MapU64`) — `17/17` stdlib modules with C23 `allocates: null` == 0-import WASM32 parity.
+- **Composable `.kdm` components**: Enabled importing ordinary `.kd` modules and composing child `.kdm` components with typed prop checking (`KD6010`), scoped CSS merging, symlink-safe `RootDir` confinement, and `KD6006`/`KD6009` checks (`13/13` fail-closed tests).
+- **First multi-route Kuda-backed GoSX application**: Shipped `examples/kuda_board/` (`/`, `/tasks/[id]`, `/stats`, zero `node_modules`, Lean 4 + Tarjan SCC verified, `932 B`/`851 B` gz islands, `0.5–2.0 ms` SSR).
+- **Multi-language `gotreesitter` corpus, ARM64 M:N fibers & native pure-Kuda toolchain**: Shipped `corpus/` (`5` languages, `60/60` exact CST parity, `1.51×–2.31×` faster on non-Kuda grammars), `8/8` ARM64 BTI / Apple Silicon M1 fiber cross-compile audits, unified native `kudac` CLI (`258 KB`, `121.7×` smaller than Go `kuda`), `kudac/{doc,test_runner}.kd`, and zero-alloc `kudac_lsp` (`126.4 KB`) / `kudac_mcp` (`156.5 KB`). Remaining subcommands (`acid`, `dev`/`serve`, supply-chain attestation, and cross-OS native installers) move to `v0.10.0+`.
 
 ## `v0.10.0+` — Standalone Zero-Go Distribution
 

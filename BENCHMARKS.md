@@ -207,7 +207,23 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 
 ---
 
-## 13. Reproduction
+## 13. `v0.9.0` — Semantic Consistency, 7-Lane Target Parity, `std.{text,json,path}`, Composable `.kdm`, 5-Language Corpus & Native Toolchain
+
+| Area | Artifact / Command | Verified Result |
+| :--- | :--- | :--- |
+| Checker/Build Parity | `frontend/`, `check/checker_build_parity_test.go` | `9` silent `ir.TyAny`/`Host*` fallbacks removed; **`29/29`** valid corpus + **`30/30`** negative fixtures agree (`0` pass-throughs); **`102/102`** `KDxxxx` catalog; **`151`** arch-lint files clean |
+| 7-Lane Cross-Target Parity | `parity/target_parity_test.go` | **`98/98` bit-exact** (`14` cases incl. LIFO `defer` + OOB/div0 traps × `c23_o3_fibers_opt`, `c23_o0_unopt`, `c23_o3_proof_opt`, `wasm32_node`, `gopkg_asm`, `gopkg_purego`, `miri`) |
+| Everyday Pure-Kuda Stdlib (`17/17`) | `stdlib/{text,json,path,collections}.kd` | `ftlc -O3 --facts` (`allocates: null`) == live `0`-import WASM32: `std.text` `7,289 B`, `std.json` `10,329 B`, `std.path` `6,539 B`, `std.collections` `6,017 B` |
+| Composable `.kdm` & `examples/kuda_board/` | `kdm/`, `devserver/kuda_board_test.go` | `BoardWidget.wasm` **`1,380 B`**, `Checkout.wasm` **`1,299 B`**, `13/13` fail-closed diagnostics; `kuda_board` (`0` `node_modules`): **`BoardControls.wasm` `1,752 B` / `932 B` gz**, **`TaskFlow.wasm` `1,501 B` / `851 B` gz**, SSR `/` `1.55–2.01 ms`, `/tasks/42` `517–639 µs`, `/stats` `572–601 µs` (`0 <script>`) |
+| 5-Language `gotreesitter` Corpus | `corpus/corpus_test.go` (`kudac/gtsv3.kd`) | **`49,536 B` ELF `allocates: null`**, **`60/60`** exact CST/FNV-64a parity: `json` `12/12` (`30.29` vs `19.53 MB/s`, **`1.55x`**), `ini` `12/12` (`43.54` vs `18.85 MB/s`, **`2.31x`**), `dot` `12/12` (`23.64` vs `15.66 MB/s`, **`1.51x`**), `csv` `12/12` (`22.65` vs `13.21 MB/s`, **`1.71x`**), `kuda` `12/12` (`39.47` vs `41.99 MB/s`, **`0.94x`**) |
+| ARM64 & Apple Silicon M:N Fibers | `emit/c23/{fiber_sched,mn_fibers_cross_test}.go` | **`8/8`** `zig cc -Werror` cross-compile + `attest` audit (`w=1,4` × `{linux,darwin}/{amd64,arm64}`, `dt_needed=0` Linux); BTI & M1 disassembly clean; `hello_cell.kd` exact **`1,280 B`** |
+| Native Pure-Kuda `kudac` CLI | `kudac/{cli_main.kd,cli_parity_test.go}` | **`258,432 B` (`252.4 KiB`)** vs Go **`31,450,328 B` (`30,713.2 KiB`, `121.7x` smaller)**, `134` pure funcs (`33` corpus files): `check` **`1.23 ms / 2,524 KiB`** vs `9.01 ms / 36,772 KiB`; `lint` **`1.15 ms / 2,364 KiB`** vs `6.03 ms / 29,700 KiB`; `fmt` **`1.18 ms / 2,364 KiB`** vs `6.07 ms / 28,948 KiB`; `verify` **`1.16 ms / 2,364 KiB`** vs `8.87 ms / 35,268 KiB`; `build` *(C23 vs exe)* **`1.37 ms / 2,364 KiB`** vs `14.22 ms / 48,036 KiB` |
+| Native Pure-Kuda `doc` & `test_runner` | `kudac/{doc,test_runner}.kd` | **`112,960 B` ELF**, `57/57` zero-alloc; `17/17` stdlib docs (`263` `pub` items, exact Go AST parity); `9` discovered tests -> live zero-alloc harness (`6/1/2`) |
+| Native Pure-Kuda LSP & MCP Servers | `kudac/{lsp,mcp}.kd` | **`kudac_lsp`**: **`126,400 B` ELF**, `79` zero-alloc (`194/194` pure pre-inline), **`0.106–0.120 ms`** mean RPC (50 live calls); **`kudac_mcp`**: **`156,480 B` ELF**, `84` zero-alloc (`213/213` pure pre-inline), **`0.093–0.102 ms`** mean RPC (`5` tools, `std.pqc` `ct_checked=10 violations=0`) |
+
+---
+
+## 14. Reproduction
 
 ```bash
 make build

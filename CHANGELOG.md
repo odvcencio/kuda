@@ -5,6 +5,44 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-26
+
+Semantic consistency and adoption release: zero silent compiler fallbacks with differential `kuda check` == `kuda build` parity, 98/98 7-lane cross-target behavioral parity (C23 `-O3`/`-O0`/`--proof-opt`, WASM32, GoPkg Plan 9 `.s` and pure-Go, and Typed MIR interpreter), expanded `17/17` embedded stdlib (`std.text`, `std.json`, `std.path`, `BitSet256`/`MapU64`), composable `.kdm` components with ordinary `.kd` imports, the first multi-route zero-`node_modules` Kuda-backed GoSX application (`examples/kuda_board/`), a 5-language `gotreesitter` comparison corpus, ARM64/Apple Silicon M:N work-stealing fiber portability, and native pure-Kuda `kudac` CLI, `doc`, `test_runner`, LSP 3.17, and MCP JSON-RPC servers.
+
+### Added
+
+- **Checker/Build Parity & Zero Silent Fallbacks (`frontend/`, `check/`)**:
+  - Eliminated 9 silent `ir.TyAny`/`Host*` fallbacks across `frontend/sema.go` and `frontend/lower.go` (`failNonHost` restricts `Host*` emission strictly to host-interop contexts and `verify`/`test` simulation blocks such as `simclock`/`memfs`), adding `KD3005`, `KD2002`, `KD2004`, `KD2005`, and `KD2030` checks (diagnostic catalog now **`102/102`** with `KD6009` and `KD6010`).
+  - Added differential `check/checker_build_parity_test.go` proving **`29/29`** valid corpus files and **`30/30`** negative fixtures agree cleanly between `kuda check` and `frontend.Compile` (`KD4201`, `KD2050`, `[N]T = null`, non-diverging `guard`, literal overflow, `&soa[i]`, `par for` races, immutable reassignment, unknown fields/methods).
+- **7-Lane Cross-Target Behavioral Parity (`parity/`, `emit/{wasm32,gopkg}/`, `verify/miri.go`)**:
+  - Added `parity/target_parity_test.go` executing 14 semantic suites (including `defer` LIFO ordering and OOB/div-zero traps) across all 7 lanes (`c23_o3_fibers_opt`, `c23_o0_unopt`, `c23_o3_proof_opt`, `wasm32_node`, `gopkg_asm`, `gopkg_purego`, `miri`): **`98/98` bit-exact**.
+- **Everyday Pure-Kuda Stdlib (`stdlib/`, `14 -> 17` Modules)**:
+  - Added zero-allocation `stdlib/text.kd` (`std.text`), streaming RFC 8259 `stdlib/json.kd` (`std.json`), and traversal-safe POSIX/Plan 9 `stdlib/path.kd` (`std.path`), plus expanded `stdlib/collections.kd` with `bitset_popcount`, `bitset_first_set`, and 128-slot FNV-64a tombstone `MapU64`. All 4 pass `ftlc -O3 --facts` (`allocates: null`) and match live 0-import WASM32 bit-for-bit.
+- **Composable `.kdm` Components & `examples/kuda_board/` (`kdm/`, `devserver/`)**:
+  - Added `.kd` module and child `.kdm` component imports (`CompileFile`/`CompileWithOptions`), single-island WASM32 `.kd` linking, scoped CSS merging, typed prop checking (`KD6010`), symlink-safe `RootDir` confinement and missing/private `.kd` rejection (`KD6009`, `13/13` fail-closed tests), and `KD6006` capability propagation across SSR, `@island`, and `derived`.
+  - Added `examples/kuda_board/` (`/`, `/tasks/[id]`, `/stats`, `model.kd`, `components/task_card.kdm`, `layout.kdm`): zero `node_modules`, zero external CDNs, CSRF-protected mutations, `0.5–1.6 ms` SSR, Lean 4 + Tarjan SCC verified `@fsm` transitions, and freestanding islands **`BoardControls.wasm` (`1,752 B` / `932 B` gz)** and **`TaskFlow.wasm` (`1,501 B` / `851 B` gz)**.
+- **5-Language `gotreesitter` Comparison Corpus (`corpus/`)**:
+  - Added 48 real fixtures across `json`, `ini`, `dot`, and `csv` alongside 12 `examples/*.kd` files (**`60/60`** exact CST/FNV-64a parity, zero root `gotreesitter/grammars` catalog imports, `49,536 B` `allocates: null` `gtsv3.kd` ELF; `1.51x–2.31x` faster than Go on non-Kuda grammars, `0.94x–0.95x` on Kuda).
+- **Native Pure-Kuda Toolchain & ARM64/macOS M:N Fibers (`kudac/`, `emit/c23/`, `cmd/kuda/`)**:
+  - Added unified native `kudac/cli_main.kd` (`check`, `lint`, `fmt`, `verify`, `pkg`, `build`, `version`): **`258,432 B`** static ELF (**`121.7x` smaller** than `31.45 MB` Go `kuda`), `1.12–1.37 ms` mean latency, `2,364–2,524 KiB` peak RSS, validated across `33` corpus files (`17` stdlib + `16` examples).
+  - Added zero-alloc pure-Kuda `kudac/doc.kd` (`.bss 64.0 KiB`, `17/17` stdlib / `263` `pub` items, Markdown + JSON) and `kudac/test_runner.kd` (`.bss 54.3 KiB`, runnable harness generator with block-comment and interpolation safety).
+  - Added standalone zero-alloc pure-Kuda **`kudac/lsp.kd`** (LSP 3.17, `126,400 B` ELF, `0.106–0.120 ms` mean RPC, `194/194` pure lib funcs pre-inline) and **`kudac/mcp.kd`** (5 MCP tools, `156,480 B` ELF, `0.093–0.102 ms` mean RPC, `213/213` pure lib funcs pre-inline, `stdlib/pqc.kd` `ct_checked=10 violations=0`).
+  - Added ARM64 BTI / Apple Silicon M1 ABI hardening (`ret`, `str/ldr x28`, `_Static_assert`s) and `8/8` cross-compile + disassembly audit (`w=1,4` × `{linux,darwin}/{amd64,arm64}`) in `emit/c23/`.
+  - Added `default_runtime=fibers` and 3-way DDC compiler readiness checks to `kuda doctor` (`cmd/kuda/cmd_doctor.go`).
+
+### Fixed
+
+- **`emit/c23/emit.go` & `runtime_header.go`**: Changed `ConstBytes` (`b"..."`) emission from stack compound literal `(const uint8_t[])` to static-lifetime `(const uint8_t *)` with fixed 3-digit octal escaping (`\%03o`), preventing dangling slice returns and hex-escape merging.
+- **`emit/gopkg/{c23_ftlc,purego}.go`**: Added 3-color recursion cycle guard in `canLowerExprToC23`/`canLowerStmtListToC23`; fixed `TypeOptional` field mapping, offset-`0` pointer derefs, `some`, and `str::{as_bytes,from_bytes}`.
+- **`emit/wasm32/{codegen,primitives}.go`**: Fixed `emitSliceSub` `i64.extend_i32_u` on fixed arrays, `ConstNull` aggregate bump-alloc + zero-fill, `TypeOptional`/`TypeResult`/3-level payload enum `emitFieldGet`, and `str::{as_bytes,from_bytes}`.
+- **`verify/miri.go`**: Fixed casts, unary `~`, unsigned shifts/comparisons, `MiriStr` equality, short-circuit `&&`/`||`, lexical LIFO `defer` unwinding, `StructLit`/`ArrayLit`/`ConstBytes`/`ConstNull`, `MakeEnum`/`TagOf`, `SliceSub`, `TryExpr`/`Fail`, boxed scalar refs, and strict empty-slice bounds checks (`KD8001`/`KD8002` checks preserved).
+- **`kdm/hydration.go`**: Added positional scalar `data-kd-init` hydration serialization preserving `i64` values beyond `Number.MAX_SAFE_INTEGER` without leaking server-only props.
+
+### Changed
+
+- Bumped `kudaVersion` to `"0.9.0"` and `pkg.CompilerVersion` to `"kuda-0.9.0"`.
+- Architecture lint clean across **`151`** files (`errors=0 warnings=0`).
+
 ## [0.8.0] - 2026-12-26
 
 Clean-break Swift/Go surface syntax, zero-alloc M:N work-stealing cooperative fibers as the default concurrency runtime, multi-core/fiber `par for` and automatic `guard ... else` proof-guided check elision, true multi-file Stage-2 == Stage-3 self-hosted fixed point (`kudac2 == kudac3`), 3-way Zero-Go Diverse Double-Compiling (`ftlc == gcc == clang`), fast cached scripting (`kuda run` / `kuda eval` / `kuda new --script`), compiler-derived Kubernetes manifests (`kuda k8s emit`), and the reusable `dsl/vmbridge/` migration kit.
