@@ -9,12 +9,14 @@ import (
 
 // BrowserWGPUPlayer replays KGPU v2 synchronously on the browser event loop.
 // The caller owns the device. The player owns the canvas configuration until
-// Close. Submit one frame per presentation and do not call it concurrently.
+// Close. Submit one frame per presentation. Serialize player operations
+// except for WaitForSubmittedWork, which may remain pending independently.
 type BrowserWGPUPlayer struct {
 	player        *WGPUPlayer
 	gpu           *browserGPU
 	err           error
 	closed        bool
+	stopped       chan struct{} // closed once on the first terminal error or Close
 	onError       js.Func
 	cancelLoss    js.Value
 	bridge        js.Value
@@ -32,7 +34,8 @@ func NewBrowserWGPUPlayer(device, context js.Value, format uint32, manifest *Gra
 	if format != GpuFormatRGBA8 && format != GpuFormatBGRA8 && format != GpuFormatRGBA16Float {
 		return nil, errors.New("unsupported WebGPU canvas format")
 	}
-	if device.Type() != js.TypeObject || context.Type() != js.TypeObject || device.Get("queue").Type() != js.TypeObject ||
+	queue := webProperty(device, "queue")
+	if device.Type() != js.TypeObject || context.Type() != js.TypeObject || queue.Type() != js.TypeObject ||
 		device.Get("lost").Type() != js.TypeObject || device.Get("limits").Type() != js.TypeObject ||
 		context.Get("canvas").Type() != js.TypeObject || context.Get("getCurrentTexture").Type() != js.TypeFunction ||
 		context.Get("unconfigure").Type() != js.TypeFunction || device.Get("removeEventListener").Type() != js.TypeFunction {
@@ -63,8 +66,11 @@ func NewBrowserWGPUPlayer(device, context js.Value, format uint32, manifest *Gra
 	limits.MaxWorkgroupsY = min(limits.MaxWorkgroupsY, groups)
 	limits.MaxWorkgroupsZ = min(limits.MaxWorkgroupsZ, groups)
 
-	d := &browserGPU{device: device, queue: device.Get("queue"), context: context, storageAlignment: storage}
-	p := &BrowserWGPUPlayer{gpu: d, player: NewWGPUPlayer(d, d, manifest, limits, ReplayCapabilities{SurfaceFormat: format, DistinctCompareAlways: true})}
+	d := &browserGPU{device: device, queue: queue, context: context, storageAlignment: storage}
+	p := &BrowserWGPUPlayer{
+		gpu: d, stopped: make(chan struct{}),
+		player: NewWGPUPlayer(d, d, manifest, limits, ReplayCapabilities{SurfaceFormat: format, DistinctCompareAlways: true}),
+	}
 	if err := webCommand(context, "configure", map[string]any{"device": device, "format": webFormats[format]}); err != nil {
 		return nil, err
 	}
@@ -115,18 +121,25 @@ func webUint(v js.Value) uint32 {
 	return uint32(f)
 }
 
-// A GPUDevice can outlive many canvas sessions. Race its lost promise with
-// Close so that a live device never pins a Go callback after teardown.
-func (p *BrowserWGPUPlayer) watchLoss(lost js.Value) {
+// Attach Go callbacks only to the race. Calling cancel settles it even if
+// the original promise never completes, leaving only native JS handlers.
+func webCancelable(work js.Value) (race, cancel js.Value) {
 	promise := js.Global().Get("Promise")
 	executor := js.FuncOf(func(_ js.Value, args []js.Value) any {
 		if len(args) > 0 && args[0].Type() == js.TypeFunction {
-			p.cancelLoss = args[0]
+			cancel = args[0]
 		}
 		return nil
 	})
 	stopped := promise.New(executor)
 	executor.Release()
+	return promise.Call("race", []any{work, stopped}), cancel
+}
+
+// A GPUDevice can outlive many canvas sessions.
+func (p *BrowserWGPUPlayer) watchLoss(lost js.Value) {
+	race, cancel := webCancelable(lost)
+	p.cancelLoss = cancel
 	var done js.Func
 	done = js.FuncOf(func(_ js.Value, args []js.Value) any {
 		defer done.Release()
@@ -136,12 +149,13 @@ func (p *BrowserWGPUPlayer) watchLoss(lost js.Value) {
 		}
 		return nil
 	})
-	promise.Call("race", []any{lost, stopped}).Call("then", done, done)
+	race.Call("then", done, done)
 }
 
 func (p *BrowserWGPUPlayer) fail(err error) {
 	if p.err == nil && !p.closed {
 		p.err = err
+		close(p.stopped)
 		p.player.HandleDeviceLost()
 	}
 }
@@ -221,6 +235,9 @@ func (p *BrowserWGPUPlayer) Close() {
 		return
 	}
 	p.closed = true
+	if p.err == nil {
+		close(p.stopped)
+	}
 	p.player.Close()
 	if !p.bridge.IsUndefined() {
 		p.bridge.Delete("replay")
