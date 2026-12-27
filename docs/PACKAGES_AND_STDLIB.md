@@ -118,6 +118,33 @@ not have unit length. These rendering operations use native floating-point
 rounding and can differ across hosts. All these operations reuse value
 types and allocate no heap storage.
 
+### Reach a point with two bones
+
+Use `gfx3d.SolveTwoBone` for an arm or leg with fixed bone lengths.
+Supply the current joint positions and the goal in world space. This
+example brings the wrist halfway toward a handle while easing the elbow
+toward a pole.
+
+```go
+goal := gfx3d.TwoBoneTarget{
+    Target: handle, Weight: .5,
+    Pole: &[3]float64{0, 1, -1}, FadePole: true,
+}
+first, second, ok := gfx3d.SolveTwoBone(shoulder, elbow, wrist, goal)
+if ok {
+    armWorld = first.Mul(armWorld).Normalize()
+    forearmWorld = second.Mul(first).Mul(forearmWorld).Normalize()
+}
+```
+
+The solver blends the target before finding the joint angles. A nil pole
+keeps the current bend direction. It clamps unreachable goals to 1e-4
+world units inside the folded or straight limit. Zero weight, coincident
+adjacent joints or a blended target at the shoulder leave the pose
+unchanged and return `false`. Use `gfx3d.Quat64FromTo(from, to, weight)` for
+a single joint. Its weight selects a fraction of the angle between the
+two directions.
+
 ### Updating existing projects
 
 1. Change imports for the seven application modules to `x.<name>`. Calls using the short name stay the same.

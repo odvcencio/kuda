@@ -1,0 +1,65 @@
+// Based on GoSX motion/animgraph/endaim.go, Copyright (c) 2026 M31 Labs.
+// See ../sci/detmath/LICENSE-GOSX.
+
+package gfx3d
+
+import (
+	"math"
+
+	"github.com/odvcencio/kuda/std/sci/detmath"
+)
+
+// Quat64FromTo rotates from toward to along the shortest arc. Weight is
+// the fraction of the angle, clamped to [0,1]. Opposite directions choose
+// a stable perpendicular axis. Directions shorter than 1e-6, non-finite
+// inputs and nonpositive weights give the identity.
+func Quat64FromTo(from, to [3]float64, weight float64) Quat64 {
+	a, b := vec3d(from), vec3d(to)
+	la, lb := a.length(), b.length()
+	if !(la >= directionEpsilon && lb >= directionEpsilon && weight > 0) || math.IsInf(la+lb+weight, 1) {
+		return Quat64{W: 1}
+	}
+	a, b = a.div(la), b.div(lb)
+	axis := a.cross(b)
+	dot := a.dot(b)
+	sine := axis.length()
+	length := sine
+	if sine < 1e-9 {
+		if dot > 0 {
+			return Quat64{W: 1}
+		}
+		axis = vec3d{0, -a[2], a[1]}
+		if axis.length() < directionEpsilon {
+			axis = vec3d{a[2], 0, -a[0]}
+		}
+		length = axis.length()
+	}
+	half := .5 * min(weight, 1) * detmath.Atan2(sine, dot)
+	k := detmath.Sin(half) / length
+	return Quat64{X: axis[0] * k, Y: axis[1] * k, Z: axis[2] * k, W: detmath.Cos(half)}
+}
+
+const directionEpsilon = 1e-6
+
+// Round products before addition, matching the replay quaternion operations.
+type vec3d [3]float64
+
+func (v vec3d) dot(w vec3d) float64 {
+	return float64(v[0]*w[0]) + float64(v[1]*w[1]) + float64(v[2]*w[2])
+}
+
+func (v vec3d) cross(w vec3d) vec3d {
+	return vec3d{
+		float64(v[1]*w[2]) - float64(v[2]*w[1]),
+		float64(v[2]*w[0]) - float64(v[0]*w[2]),
+		float64(v[0]*w[1]) - float64(v[1]*w[0]),
+	}
+}
+
+func (v vec3d) length() float64     { return math.Sqrt(v.dot(v)) }
+func (v vec3d) div(d float64) vec3d { return vec3d{v[0] / d, v[1] / d, v[2] / d} }
+func (v vec3d) scale(s float64) vec3d {
+	return vec3d{float64(v[0] * s), float64(v[1] * s), float64(v[2] * s)}
+}
+func (v vec3d) add(w vec3d) vec3d { return vec3d{v[0] + w[0], v[1] + w[1], v[2] + w[2]} }
+func (v vec3d) sub(w vec3d) vec3d { return vec3d{v[0] - w[0], v[1] - w[1], v[2] - w[2]} }
