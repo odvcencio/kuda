@@ -29,7 +29,7 @@ func callsWithMethods(d *DeclHIR, fi *FileIndex, resolve memberResolver) []CallR
 				}
 			}
 			return target, ok
-		})
+		}, nil)
 		return calls
 	}
 	return d.RawCalls

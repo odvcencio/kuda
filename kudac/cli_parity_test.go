@@ -693,10 +693,14 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			t.Fatalf("%s: %+v", name, check)
 		}
 		if goCheck.status != 0 {
-			// The incremental checker reports missing constructors and calls.
-			// The compiler (used for verify and build) resolves named types.
+			if name != workspace {
+				t.Fatalf("%s: unexpected standalone check failure", name)
+			}
+			// Without the sibling file, the editor reports missing constructors
+			// and calls. Both compilers diagnose each unresolved annotation and
+			// constructor for the two Holder<i64> and two Reading bindings.
 			goCheck.codes(t, "KD2002", "KD2001", "KD2001", "KD2002", "KD2001", "KD2001", "KD2002", "KD2002", "KD2002")
-			nativeCheck.codes(t, "KD2005", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005")
+			nativeCheck.codes(t, "KD2005", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005")
 			checkFailed++
 		} else {
 			goCheck.codes(t)
@@ -728,7 +732,8 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		goVerify := g.run(t, "verify", "--json", path)
 		nativeVerify := n.want(t, goVerify.status, "verify", "--json", path)
 		if goCheck.status != 0 {
-			nativeVerify.codes(t, "KD2005", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005")
+			goVerify.codes(t, append([]string{"KD2002"}, check.Codes...)...)
+			nativeVerify.codes(t, check.Codes...)
 			if nativeVerify.report(t, "check").Stage != "sema" {
 				t.Fatalf("%s: missing semantic error", name)
 			}

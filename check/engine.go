@@ -345,7 +345,7 @@ func buildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer, module string
 				src, _ := layer.Source(p)
 				out := append([]FileDiag(nil), idx.DiagsByFile[p]...)
 				for _, d := range fi.Decls {
-					out = append(out, checkDecl(d, fi, src, idx.resolveScopeExport)...)
+					out = append(out, checkDecl(d, fi, src, idx.resolveScopeExport, nil)...)
 				}
 				out = append(out, checkUnusedImportsFile(fi, src)...)
 				fileDiags[i] = out
@@ -691,7 +691,7 @@ func (idx *WorkspaceIndex) CheckFork(fork *overlay.Layer) (*CheckResult, error) 
 			if recheckedByFile[d.File] == nil {
 				recheckedByFile[d.File] = make(map[string][]FileDiag)
 			}
-			recheckedByFile[d.File][id] = checkDecl(d, getFile(d.File), src, resolveScope)
+			recheckedByFile[d.File][id] = checkDecl(d, getFile(d.File), src, resolveScope, nil)
 		}
 	}
 
@@ -980,36 +980,43 @@ func resolveTypeDecl(fi *FileIndex, t string, resolveScope func(*FileIndex, stri
 	return nil, false
 }
 
-func isValidTypeRef(t string, typeParams []string, fi *FileIndex, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) bool {
+// Diagnose inner arguments before checking the arity of the outer type,
+// in the same order as frontend specialization.
+func typeRefDiagnostic(t string, typeParams []string, fi *FileIndex, resolveScope memberResolver) string {
 	if okTy, errTys, isU := splitErrorUnion(t); isU {
-		if !isValidTypeRef(okTy, typeParams, fi, resolveScope) {
-			return false
+		if code := typeRefDiagnostic(okTy, typeParams, fi, resolveScope); code != "" {
+			return code
 		}
 		for _, et := range errTys {
-			if !isValidTypeRef(et, typeParams, fi, resolveScope) {
-				return false
+			if code := typeRefDiagnostic(et, typeParams, fi, resolveScope); code != "" {
+				return code
 			}
 		}
-		return true
+		return ""
 	}
 	cur := unwrapTypeModifiers(t)
-	if cur == "" || cur == "Self" || isBuiltinType(cur) || slices.Contains(typeParams, cur) {
-		return true
+	if cur == "" || cur == "Self" || cur == "Errno" || isBuiltinType(cur) || slices.Contains(typeParams, cur) {
+		return ""
 	}
 	base, args := splitGenericType(cur)
 	for _, a := range args {
-		if isDigitsOrIdentConst(a) {
-			continue
-		}
-		if !isValidTypeRef(a, typeParams, fi, resolveScope) {
-			return false
+		if !isDigitsOrIdentConst(a) {
+			if code := typeRefDiagnostic(a, typeParams, fi, resolveScope); code != "" {
+				return code
+			}
 		}
 	}
-	if base == "chan" || base == "Idx" || isBuiltinType(base) || slices.Contains(typeParams, base) {
-		return true
+	if base == "chan" || base == "Idx" {
+		return ""
 	}
-	_, ok := resolveTypeDecl(fi, base, resolveScope)
-	return ok
+	decl, ok := resolveTypeDecl(fi, base, resolveScope)
+	if !ok || len(args) == 0 && len(decl.TypeParams) != 0 {
+		return "KD2005"
+	}
+	if len(args) != len(decl.TypeParams) {
+		return "KD2501"
+	}
+	return ""
 }
 
 func isDigitsOrIdentConst(s string) bool {
@@ -1403,7 +1410,7 @@ func syntaxDiagnostics(file string, lang *gts.Language, src []byte, root *gts.No
 	return []FileDiag{{File: file, Diag: d, Rendered: diag.Render(src, d)}}
 }
 
-func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) []FileDiag {
+func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolver, outer []string) []FileDiag {
 	var out []FileDiag
 	emit := func(code string, line, col int, msg, hint string) {
 		if src == nil { // dependency-only pass
@@ -1427,7 +1434,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				totalBits += sz * 8
 			} else {
 				allPrim = false
-				if !isValidTypeRef(f.Type, d.TypeParams, fi, resolveScope) {
+				if typeRefDiagnostic(f.Type, d.TypeParams, fi, resolveScope) != "" {
 					emit("KD2001", f.Line, f.Col, fmt.Sprintf("unknown field type %q in struct %s", f.Type, d.Name), "import or declare the type")
 				}
 			}
@@ -1451,7 +1458,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				continue
 			}
 			for _, part := range splitGenericArgs(m.Type) {
-				if !isValidTypeRef(part, d.TypeParams, fi, resolveScope) {
+				if typeRefDiagnostic(part, d.TypeParams, fi, resolveScope) != "" {
 					emit("KD2001", m.Line, m.Col, fmt.Sprintf("unknown type %q in %s %s", part, d.Kind, d.Name), "")
 				}
 			}
@@ -1471,7 +1478,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		return out
 	case KindImpl:
 		for _, m := range d.Methods {
-			out = append(out, checkDecl(m, fi, src, resolveScope)...)
+			out = append(out, checkDecl(m, fi, src, resolveScope, d.TypeParams)...)
 		}
 		return out
 	}
@@ -1487,11 +1494,44 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 	}
 	if d.Receiver != nil && d.Kind == KindFn {
 		if params := receiverParams(d); len(params) > 0 {
+			if src != nil {
+				other, ok := resolveScope(fi, "", d.ExportName())
+				if ok && other.Receiver != nil && (other.File != d.File || other.NameByte != d.NameByte) &&
+					len(receiverParams(other)) > 0 {
+					emit("KD2001", d.NameLine, d.NameCol, "duplicate method "+d.ExportName(), "")
+					return out
+				}
+			}
 			copyDecl := *d
 			copyDecl.TypeParams = params
 			d = &copyDecl
 		} else if len(d.TypeParams) > 0 {
 			emit("KD2501", d.NameLine, d.NameCol, "method type parameters cannot be inferred from its receiver", "bind each receiver parameter in declaration order")
+			return out
+		}
+	}
+	if d.Kind == KindFn {
+		bound := slices.Concat(outer, d.TypeParams)
+		checkName := func(typ string, line, col int) {
+			if typ == "&mut Bench" && slices.Contains(d.Attrs, "@bench") {
+				return
+			}
+			switch typeRefDiagnostic(typ, bound, fi, resolveScope) {
+			case "KD2501":
+				emit("KD2501", line, col, fmt.Sprintf("wrong number of arguments in %q", typ), "supply one argument per type parameter")
+			case "KD2005":
+				emit("KD2005", line, col, fmt.Sprintf("unknown type in %q", typ), "check type names and generic parameters")
+			}
+		}
+		if d.Receiver != nil {
+			checkName(d.Receiver.Type, d.Receiver.Line, d.Receiver.Col)
+		}
+		for _, p := range d.Params {
+			checkName(p.Type, p.Line, p.Col)
+		}
+		checkName(d.ExplicitRet, d.NameLine, d.NameCol)
+		if len(out) > 0 {
+			return out
 		}
 	}
 	primitive := func(name string) ir.Type {

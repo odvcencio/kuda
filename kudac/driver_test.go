@@ -95,6 +95,56 @@ func TestDirectCompiler(t *testing.T) {
 	run(1, "KD1001", "check", "--json", "bad.kd")
 	run(2, "invalid grammar", "check", "answer.kd", "kuda.gtsv3raw")
 	run(2, "missing input", "check", "missing.kd")
+	// Each signature goes through the editor, the full frontend and the
+	// independent Kuda-written checker in the release executable.
+	const box = "struct Box<T> { value: T }\n"
+	const pair = "struct Pair<K, V> { left: K, right: V }\n"
+	for _, tc := range []struct{ name, source, code string }{
+		{"method", box + "func (b: &Box<T>) Item() -> T { return b.value }", ""},
+		{"forward", "func (b: &Box<T>) Item() -> T { return b.value }\n" + box, ""},
+		{"explicit", box + "func (b: &Box<U>) Item<U>() -> U { return b.value }", ""},
+		{"concrete", box + "func (b: &Box<i32>) Item() -> i32 { return b.value }", ""},
+		{"nested", box + "func (b: &Box<[]u8>) Item() -> []u8 { return b.value }", ""},
+		{"enum", "enum Choice<T> { A(T), B }\nfunc (b: &Choice<T>) One(v: T) -> T { return v }", ""},
+		{"comment", pair + "func (b: &Pair<K, /* gap */ V>) Item() -> V { return b.right }", ""},
+		{"concrete arity", pair + "func (b: &Pair<i32>) Item() -> i32 { return 1 }", "KD2501"},
+		{"generic arity", pair + "func F<T>(b: Pair<T>) -> u32 { return 1u32 }", "KD2501"},
+		{"bare", box + "func F(b: Box) -> u32 { return 1u32 }", "KD2005"},
+		{"unknown template", "func F<T>(b: Mystery<T>) -> u32 { return 1u32 }", "KD2005"},
+		{"unknown owner", "func (b: &Mystery<i64>) Item() -> u32 { return 1u32 }", "KD2005"},
+		{"two owners", box + pair + "func (b: &Box<T>) Item() -> T { return b.value }\nfunc (p: &Pair<K,V>) Item() -> K { return p.left }", ""},
+		{"duplicate", box + "func (b: &Box<T>) Item() -> T { return b.value }\nfunc (m: &Box<U>) Item<U>() -> U { return m.value }", "KD2001"},
+		{"mismatch", box + "func (b: &Box<T>) Item<U>() -> U { return b.value }", "KD2501"},
+		{"repeated", pair + "func (b: &Pair<U,U>) Item<U,U>() -> U { return b.left }", "KD2501"},
+		{"unbound", box + "func (b: &Box<U>) Item() -> i32 { return 1 }", "KD2005"},
+		{"reversed", pair + "func (b: &Pair<V,K>) Item() -> V { return b.left }", "KD2005"},
+		{"arity", pair + "func (b: &Pair<K>) Item() -> K { return b.left }", "KD2005"},
+		{"nested name", box + "func (b: &Box<[]T>) Item() -> i32 { return 1 }", "KD2005"},
+		{"unknown result", box + "func (b: &Box<T>) Item() -> Mystery { return b.value }", "KD2005"},
+		{"unknown argument", "func Always<T>(x: T, data: []Mystery) -> T { return x }", "KD2005"},
+		{"concrete scope", box + "func (b: &Box<i32>) Item() -> T { return b.value }", "KD2005"},
+		{"scope", box + "func (b: &Box<T>) Item() -> T { return b.value }\nfunc Other(a:T) -> T { return a }", "KD2005"},
+	} {
+		source := "pkg methods\n" + tc.source + "\n"
+		write("method.kd", source)
+		idx, report, err := check.CheckPath(filepath.Join(dir, "method.kd"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx.Layer.Close()
+		_, ds, buildErr := frontend.Compile("method.kd", []byte(source))
+		if tc.code == "" {
+			if len(report.Diagnostics) != 0 || len(ds) != 0 || buildErr != nil {
+				t.Fatalf("%s: editor=%v frontend=%v err=%v", tc.name, report.Diagnostics, ds, buildErr)
+			}
+			run(0, `"ok":true`, "check", "--json", "method.kd")
+		} else {
+			if len(report.Diagnostics) == 0 || report.Diagnostics[0].Diag.Code != tc.code || len(ds) == 0 || ds[0].Code != tc.code {
+				t.Fatalf("%s: want %s, editor=%v frontend=%v err=%v", tc.name, tc.code, report.Diagnostics, ds, buildErr)
+			}
+			run(1, tc.code, "check", "--json", "method.kd")
+		}
+	}
 	for _, call := range []string{"fs.write_file", "fs.create_executable", "sys.fs.create_executable", "fs /*gap*/ . create_executable"} {
 		base := "pkg grant\nfunc save(p: str, b: []u8) -> !usize { return " + call + "(p, b) }\n" +
 			"func forward(p: str, b: []u8) -> !usize { return save(p, b) }\n"

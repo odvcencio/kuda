@@ -331,6 +331,13 @@ such as `Box<i64>` applies only to that type. Different types may use the
 same method name. The compiler selects trait implementations after it knows
 the concrete receiver type.
 
+The editor, the full compiler and the Kuda-written checker resolve names
+in a generic signature before the first call. A parameter belongs to its
+declaration. A separate function cannot use the `T` from `Box<T>`.
+An unknown type gives `KD2005`. Repeating an explicit receiver parameter
+or supplying the wrong number of type arguments gives `KD2501`.
+Declaring the same generic method twice on one owner gives `KD2001`.
+
 ### 5.2 Package & Directory Layout (Go-Style Flat Packages)
 
 Kuda uses a clean-break flat package layout anchored at `kuda.toml` (no `src/` wrapper directory and no quoted relative imports):

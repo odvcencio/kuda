@@ -33,6 +33,39 @@ func (cf *CheckedFile) isTemplate(fn *FnDecl) bool {
 	return len(fn.TypeParams) > 0 || cf.recvTemplates[fn]
 }
 
+// Check names in a template's signature even if no call instantiates it.
+// Leave layout, substitution and const arguments to specialization.
+func (c *checker) checkTemplateSignature(fn *FnDecl, params []string) {
+	var visit func(*TypeRef)
+	visit = func(t *TypeRef) {
+		if t == nil {
+			return
+		}
+		if t.Kind == "named" && t.Name != "Self" && !slices.Contains(params, t.Name) {
+			c.resolveTypeInner(t)
+		}
+		if t.ErrUnion != nil {
+			visit(t.ErrUnion.OkType)
+			for _, e := range t.ErrUnion.ErrTypes {
+				visit(e)
+			}
+			return
+		}
+		visit(t.Elem)
+		for _, arg := range t.Args {
+			visit(arg)
+		}
+		if t.Kind == "generic" {
+			c.checkGenericName(t)
+		}
+
+	}
+	for _, p := range fn.Params {
+		visit(p.TypeRef)
+	}
+	visit(fn.RetType)
+}
+
 // Keep templates out of the global function namespace. Two collection
 // types can both have a Get method, even if there is a free function Get.
 func (c *checker) registerReceiverTemplate(fn *FnDecl) bool {
@@ -60,6 +93,7 @@ func (c *checker) registerReceiverTemplate(fn *FnDecl) bool {
 		c.errf(fn.Pos, "KD2501", "bind each receiver parameter in declaration order", "method %s.%s has type parameters that cannot be inferred from its receiver", recv.Name, fn.Name)
 		return true
 	}
+	c.checkTemplateSignature(fn, params)
 	c.cf.recvTemplates[fn] = true
 	key := recv.Name + "." + fn.Name
 	if c.genericMethods[key] != nil {

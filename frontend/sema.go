@@ -869,6 +869,7 @@ func (c *checker) registerDeclarations() {
 			continue
 		}
 		if len(fn.TypeParams) > 0 {
+			c.checkTemplateSignature(fn, fn.TypeParams)
 			c.genericFuncs[fn.Name] = fn
 			continue
 		}
@@ -1163,6 +1164,32 @@ func (c *checker) resolveUses(decls []UsesDecl) []ir.UsesRow {
 	return out
 }
 
+// Check the template name and arity without constructing a layout
+// for unbound parameters. Qualified imports are resolved by the package pass.
+func (c *checker) checkGenericName(t *TypeRef) {
+	var want int
+	switch {
+	case t.Name == "Idx" || t.Name == "chan":
+		want = 1
+	case c.genericStructs[t.Name] != nil:
+		want = len(c.genericStructs[t.Name].TypeParams)
+	case c.genericEnums[t.Name] != nil:
+		want = len(c.genericEnums[t.Name].TypeParams)
+	case c.genericAliases[t.Name] != nil:
+		want = len(c.genericAliases[t.Name].TypeParams)
+	case strings.Contains(t.Name, ".") || strings.Contains(t.Name, "::"):
+		return
+	case c.cf.Structs[t.Name] != nil || c.cf.Enums[t.Name] != nil:
+		want = 0
+	default:
+		c.errf(t.Pos, "KD2005", "", "unknown generic type %q", t.Name)
+		return
+	}
+	if want != len(t.Args) {
+		c.errf(t.Pos, "KD2501", "", "generic type %s expects %d type argument(s), got %d", t.Name, want, len(t.Args))
+	}
+}
+
 func (c *checker) resolveType(tr *TypeRef) ir.Type {
 	if tr == nil {
 		return ir.TyVoid
@@ -1277,10 +1304,10 @@ func (c *checker) resolveTypeInner(tr *TypeRef) ir.Type {
 			}
 			return c.instantiateGenericAlias(tr.Name, args, tr.Pos)
 		}
-		if len(tr.Args) >= 1 {
-			// Generic named type (e.g. Slab<T>, Buf<T>, Own<T>): resolve element and treat as named struct.
-			_ = c.resolveType(tr.Args[0])
+		for _, arg := range tr.Args {
+			c.resolveType(arg)
 		}
+		c.checkGenericName(tr)
 		return ir.StructType(tr.String())
 	default:
 		return ir.TyInvalid

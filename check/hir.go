@@ -1620,6 +1620,30 @@ func unitLiteralType(lit string) string {
 }
 
 func cleanTypeText(s string) string {
+	// Type spans can include comments between a delimiter and a parameter.
+	if strings.Contains(s, "/") {
+		var plain strings.Builder
+		for len(s) > 0 {
+			i := strings.IndexByte(s, '/')
+			if i < 0 {
+				plain.WriteString(s)
+				break
+			}
+			plain.WriteString(s[:i])
+			switch {
+			case strings.HasPrefix(s[i:], "/*"):
+				_, s, _ = strings.Cut(s[i+2:], "*/")
+			case strings.HasPrefix(s[i:], "//"):
+				_, s, _ = strings.Cut(s[i+2:], "\n")
+			default:
+				plain.WriteByte('/')
+				s = s[i+1:]
+				continue
+			}
+			plain.WriteByte(' ')
+		}
+		s = plain.String()
+	}
 	return strings.Join(strings.Fields(s), " ")
 }
 
