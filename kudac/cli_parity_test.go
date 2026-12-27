@@ -721,27 +721,19 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		warnings += lint.Count
 
 		goVerify := g.run(t, "verify", "--json", path)
-		if name == "stdlib/textlayout.kd" && goVerify.status == 1 {
-			// Go verify's stablePredicate skips compound guards containing calls
-			// (rasterize_distance checks `!is_finite_f64(pixel_range) || pixel_range <= 0.0`),
-			// reporting a spurious div_non_zero witness; native verify stops on the unknown guard.
-			n.want(t, 0, "verify", "--json", path).codes(t)
-			verifyFailed++
+		nativeVerify := n.want(t, goVerify.status, "verify", "--json", path)
+		if goCheck.status != 0 {
+			nativeVerify.codes(t, "KD2005", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005")
+			if nativeVerify.report(t, "check").Stage != "sema" {
+				t.Fatalf("%s: missing semantic error", name)
+			}
 		} else {
-			nativeVerify := n.want(t, goVerify.status, "verify", "--json", path)
-			if goCheck.status != 0 {
-				nativeVerify.codes(t, "KD2005", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005")
-				if nativeVerify.report(t, "check").Stage != "sema" {
-					t.Fatalf("%s: missing semantic error", name)
-				}
-			} else {
-				nativeVerify.codes(t, cliCode.FindAllString(goVerify.stdout+goVerify.stderr, -1)...)
-				doc := nativeVerify.report(t, "verify")
-				compareContracts(t, name, doc, goVerify)
-			}
-			if goVerify.status != 0 {
-				verifyFailed++
-			}
+			nativeVerify.codes(t, cliCode.FindAllString(goVerify.stdout+goVerify.stderr, -1)...)
+			doc := nativeVerify.report(t, "verify")
+			compareContracts(t, name, doc, goVerify)
+		}
+		if goVerify.status != 0 {
+			verifyFailed++
 		}
 
 		formatted := func(tool cliTool) string {
@@ -814,10 +806,10 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			goFailures = append(goFailures, name)
 		}
 	}
-	if checkFailed != 1 || lintFailed != 2 || warnings != 4 || verifyFailed != 10 || canonical != 10 || exact != len(corpus) {
+	if checkFailed != 1 || lintFailed != 2 || warnings != 4 || verifyFailed != 9 || canonical != 10 || exact != len(corpus) {
 		t.Fatalf("unexpected corpus results: check=%d lint=%d warnings=%d verify=%d canonical=%d exact=%d", checkFailed, lintFailed, warnings, verifyFailed, canonical, exact)
 	}
-	t.Logf("agreement check %d/%d, strict lint %d/%d, verify %d/%d (1 Go f64 guard diff: rasterize_distance; both rejected %d, %d, %d files, %d KD7010)", len(corpus), len(corpus), len(corpus), len(corpus), len(corpus)-1, len(corpus), checkFailed, lintFailed, verifyFailed, warnings)
+	t.Logf("agreement on all %d files for check, strict lint and verify (both rejected %d, %d, %d files, %d KD7010)", len(corpus), checkFailed, lintFailed, verifyFailed, warnings)
 	t.Logf("fmt byte-exact %d/%d, idempotent on both passes, --check differences 0 (%d canonical)", exact, len(corpus), canonical)
 	t.Logf("native C23 objects %d, semantic errors %d, lowering failed %d", len(nativeEmit), checkFailed, len(lowerFailures))
 	t.Logf("Go linked %d, build failed %d", len(goLink), len(goFailures))

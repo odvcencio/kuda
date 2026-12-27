@@ -1860,8 +1860,7 @@ func stmtsAlwaysDiverge(stmts []ir.Stmt) bool {
 	return false
 }
 
-// A call later in a compound condition can invalidate an earlier comparison.
-// Restrict branch refinement and pruning to side-effect-free predicates.
+// Pruning a condition requires the entire predicate to be side-effect free.
 func stablePredicate(e ir.Expr) bool {
 	switch x := e.(type) {
 	case *ir.ConstBool, *ir.ConstInt, *ir.LocalGet:
@@ -1882,6 +1881,44 @@ func stablePredicate(e ir.Expr) bool {
 	return false
 }
 
+// Never assume the result of a call or discard its effects. A comparison
+// on a local float whose address never escapes survives even a later call.
+func (ca *contractAnalyzer) refineBranch(cs *contractState, cond ir.Expr, truth bool) {
+	if stablePredicate(cond) {
+		ca.refineCond(cs, cond, truth)
+		return
+	}
+	ca.refineFloatGuards(cs, cond, truth)
+}
+
+func (ca *contractAnalyzer) refineFloatGuards(cs *contractState, cond ir.Expr, truth bool) {
+	switch e := cond.(type) {
+	case *ir.Unary:
+		if e.Op == "!" {
+			ca.refineFloatGuards(cs, e.Operand, !truth)
+		}
+	case *ir.Binary:
+		// Only these short-circuit edges require both operands.
+		if (e.Op == "&&" && truth) || (e.Op == "||" && !truth) {
+			ca.refineFloatGuards(cs, e.Left, truth)
+			ca.refineFloatGuards(cs, e.Right, truth)
+			return
+		}
+		// Preserve only a nonzero fact. Integer interval bounds cannot
+		// describe fractional values or unordered comparisons with NaN.
+		op := e.Op
+		if !truth {
+			op = negateCmpOp(op)
+		}
+		if op != "!=" && op != "<" && op != ">" {
+			return
+		}
+		if id, ok := matchVarZeroCmp(e.Left, e.Right); ok && !ca.addrTaken[id] && ca.fn.LocalByID(id).Type.IsFloat() {
+			cs.nonZero[id] = true
+		}
+	}
+}
+
 type contractWalk func(*contractState, []ir.Stmt) *contractState
 
 // Walk both arms in MIR order so proof site numbers stay aligned, even
@@ -1889,12 +1926,9 @@ type contractWalk func(*contractState, []ir.Stmt) *contractState
 // guard p else ... lowers to if !p, so refining the false edge implies p.
 func (ca *contractAnalyzer) visitIf(cs *contractState, s *ir.If, walk contractWalk) *contractState {
 	cond := normalizeLenCall(s.Cond)
-	if !stablePredicate(cond) {
-		cond = nil
-	}
 	arm := func(body []ir.Stmt, truth bool) *contractState {
 		in := cs.clone()
-		ca.refineCond(in, cond, truth)
+		ca.refineBranch(in, cond, truth)
 		closeDiffs(in.st)
 		return walk(in, body)
 	}
@@ -1923,14 +1957,11 @@ func (ca *contractAnalyzer) loopEntry(cs *contractState, body []ir.Stmt) (*contr
 
 func (ca *contractAnalyzer) visitWhile(entry *contractState, s *ir.While, walk contractWalk) *contractState {
 	cond := normalizeLenCall(s.Cond)
-	if !stablePredicate(cond) {
-		cond = nil
-	}
 	guard := entry.clone()
-	ca.refineCond(guard, cond, true)
+	ca.refineBranch(guard, cond, true)
 	walk(guard, s.Body)
 	if !hasLoopBreak(s.Body) {
-		ca.refineCond(entry, cond, false)
+		ca.refineBranch(entry, cond, false)
 	}
 	return entry
 }
