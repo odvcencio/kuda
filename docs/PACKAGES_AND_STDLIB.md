@@ -51,6 +51,65 @@ Kuda imports use the final segment as the local name. For example, [`examples/fs
 
 Run `kuda doctor` to list both embedded libraries. The Go packages [`stdlib`](../stdlib/stdlib.go) and [`x`](../x/x.go) each expose `Modules()`, `Source(name)`, and `FS()`. For example, `x.Source` accepts `"slides"`, `"x.slides"`, and `"slides.kd"`.
 
+### Save and replay a fixed-step simulation in Go
+
+Import `github.com/odvcencio/kuda/std/netplay/replay`. Implement
+`Tick(map[string]replay.Input)`, `Snapshot() []byte` and `Restore([]byte)`.
+Take the recording from the live game and play it on a separate instance.
+
+```go
+func record(live replay.Simulation, ticks []map[string]replay.Input) ([]byte, error) {
+    r := replay.NewRecorder(live, replay.Config{Interval: 24, TickRate: 30})
+    r.Mark("Start")
+    for _, inputs := range ticks {
+        r.Record(inputs)
+        if err := r.Err(); err != nil {
+            return nil, err
+        }
+        live.Tick(inputs)
+    }
+    r.Mark("Finish")
+    if err := r.Err(); err != nil {
+        return nil, err
+    }
+    return r.Recording().Marshal(), nil
+}
+```
+
+Call `Record` just before each tick. It copies input bytes and sorts keys
+such as `"team0"` and `"team1"` before encoding. Read inputs by key or
+sort keys inside the simulation too. Include all state needed to continue
+the simulation in each snapshot.
+
+Read saved bytes with `rec, err := replay.Unmarshal(data)`, then create
+`p, err := replay.NewPlayer(review, rec)`. Check each error. The player
+starts at `rec.Start()`. Both that tick and `rec.End()` are visible.
+`p.Seek(tick)` uses the nearest preceding snapshot for a rewind or a jump
+across snapshot intervals. To check a simulation change against the entire
+input sequence, use `p.StepForward(n)` from the start. It runs inputs without
+loading later snapshots. Check the returned step count and `p.Err()`.
+Restore bytes and tick inputs are borrowed until the respective call returns.
+
+For a fixed-step cursor, load a `replay.Tape` with the frame count and
+`[]replay.TapeMark` in frame order. Subtract `rec.Start()` from absolute
+marker ticks to get frame indices. Call `Open` and then `Tick` once per
+fixed step. `Speed` defaults to half speed. `Jump(1)` and `Jump(-1)` pause
+at the next and previous marked frame. Seek the player to
+`rec.Start() + uint64(tape.Index())` only while the tape is active.
+
+The recorder discards old snapshots and their inputs when closed segments
+exceed `Config.MaxBytes` (default 64 MiB). It keeps the latest closed segment
+and the open one where hard limits allow. A v1 clip can hold up to 64 MiB
+uncompressed, 1,048,576 input ticks, 65,536 segments, 65,536 markers and
+256 participants per tick. Labels can hold 65,535 bytes. A recording failure
+sets `r.Err()` and makes `r.Recording()` return nil.
+
+The portable GoSX v1 format uses a little-endian header, snapshots, input
+streams, markers and an FNV-1a checksum. The checksum detects corruption.
+Bound decompression before calling `Unmarshal` and validate application
+payloads separately. Implement `RestoreSnapshot([]byte) error` to reject
+invalid snapshots without altering simulation state.
+
 ### Updating existing projects
 
 1. Change imports for the seven application modules to `x.<name>`. Calls using the short name stay the same.
