@@ -75,7 +75,9 @@ func TestRowShiftCountTypes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("count suffix %q: %v", suffix, err)
 		}
-		if !strings.Contains(code, "shl.b32") || !strings.Contains(code, "shr.u32") {
+		// A warp-index shift is independent of the packed payload.
+		_, payload, ok := strings.Cut(code, "shr.u32 %u")
+		if !strings.Contains(code, "shl.b32 %u") || !ok || !strings.HasSuffix(strings.SplitN(payload, "\n", 2)[0], ", 4;") {
 			t.Fatalf("missing shift for count suffix %q", suffix)
 		}
 	}

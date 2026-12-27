@@ -43,13 +43,12 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 	if schedule != orderedRow {
 		badShape = fmt.Errorf("attribute @fastmath: %w", badShape)
 	}
-	if len(outer.Body) != 3 {
+	if len(outer.Body) < 3 {
 		return badShape
 	}
 	init, a := outer.Body[0].(*ir.LocalSet)
 	inner, b := outer.Body[1].(*ir.ForRange)
-	store, c := outer.Body[2].(*ir.IndexSet)
-	if !a || !b || !c || inner.Parallel || inner.Inclusive || len(inner.Body) == 0 {
+	if !a || !b || inner.Parallel || inner.Inclusive || len(inner.Body) == 0 {
 		return badShape
 	}
 	zero, isZero := inner.Start.(*ir.ConstInt)
@@ -66,8 +65,7 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 	params := len(k.fn.Params)
 	if r.dst < 0 || r.dst >= params || r.bound < 0 || r.bound >= params || r.bound == r.dst ||
 		r.row < params || r.col < params || r.col == r.row || r.sum < params || r.sum == r.row || r.sum == r.col ||
-		k.fn.LocalByID(r.sum).Type.Kind != ir.TypeF32 ||
-		localID(store.Base) != r.dst || localID(store.Index) != r.row {
+		k.fn.LocalByID(r.sum).Type.Kind != ir.TypeF32 {
 		return badShape
 	}
 	if !positiveZero(init.Val) {
@@ -82,11 +80,14 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 			continue
 		}
 		r.addArg("u64", fmt.Sprintf("%%base%d", p.ID), 8)
-		if t.Kind != ir.TypeSlice || t.Elem == nil || t.Mutable != (p.ID == r.dst) || p.ID == r.dst && t.Elem.Kind != ir.TypeF32 {
-			return fmt.Errorf("expected f32 scalars, read-only input slices and one []mut f32 output")
+		if t.Kind != ir.TypeSlice || t.Elem == nil || p.ID == r.dst && (!t.Mutable || t.Elem.Kind != ir.TypeF32) {
+			return fmt.Errorf("expected f32 scalars, slices and a []mut f32 output")
 		}
 		if p.ID == r.dst {
 			continue
+		}
+		if t.Mutable && (t.Elem.Kind == ir.TypeU16 || t.Elem.Kind == ir.TypeU32) {
+			return fmt.Errorf("word inputs must be read-only")
 		}
 		input := &rowInput{kind: t.Elem.Kind}
 		switch input.kind {
@@ -112,17 +113,7 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 	if err := r.reduceBody(k, inner.Body); err != nil {
 		return err
 	}
-	// The ABI has just two dimension arguments. A slice therefore has
-	// exactly one inferred extent and cannot serve two different roles.
-	for _, p := range k.fn.Params {
-		if p.ID == r.dst || p.Type.Kind == ir.TypeF32 {
-			continue
-		}
-		if r.inputs[p.ID].index == (rowIndex{}) {
-			return fmt.Errorf("unused input %s", p.Name)
-		}
-	}
-	if err := r.prepareResult(k, store); err != nil {
+	if err := r.prepareResult(k, outer.Body[2:]); err != nil {
 		return err
 	}
 	r.writeKernel(k, out, 0)
@@ -142,6 +133,25 @@ func positiveZero(v ir.Expr) bool {
 // Leave the accumulator unbound until after the loop. Reading it in the
 // term or a temporary would create a loop dependency.
 func (k *kernel) accumulate(sum int, s *ir.LocalSet) error {
+	// Only explicit f32 math.fma has one rounding. The ordinary sum
+	// path still rounds the multiplication and addition separately.
+	if call, ok := s.Val.(*ir.Call); ok && call.NumericOp == "fma" {
+		if k.row == nil || k.row.schedule != orderedRow || s.LocalID != sum || call.IsExtern ||
+			call.FuncName != "__kd_num_f32_fma" || call.Ty.Kind != ir.TypeF32 || len(call.Args) != 3 ||
+			localID(call.Args[2]) != sum || call.Args[2].Type().Kind != ir.TypeF32 {
+			return fmt.Errorf("expected ordered sum = math.fma(a, b, sum)")
+		}
+		a, err := k.value(call.Args[0])
+		if err != nil {
+			return err
+		}
+		b, err := k.value(call.Args[1])
+		if err != nil {
+			return err
+		}
+		k.line("fma.rn.f32 %%sum, %s, %s, %%sum;", a, b)
+		return nil
+	}
 	add, ok := s.Val.(*ir.Binary)
 	if s.LocalID != sum || !ok || add.Op != "+" || localID(add.Left) != sum {
 		return fmt.Errorf("expected sum = sum + term")
@@ -187,26 +197,57 @@ func (r *reduction) reduceBody(k *kernel, body []ir.Stmt) error {
 	return nil
 }
 
-// Compile the final store in a fresh scope. The sum, scalar parameters
-// and this row's output are live. Column temporaries may never have run.
-func (r *reduction) prepareResult(k *kernel, store *ir.IndexSet) error {
-	if localID(store.Val) == r.sum && store.Val.Type().Kind == ir.TypeF32 {
-		r.finish = "    st.global.f32 [%dst], %sum;\n"
-		return nil
-	}
-	result := &kernel{
-		fn: k.fn, index: r.row, floats: k.floats,
+// Only the accumulator and scalar parameters cross the column loop.
+// The final map can use extra row-sized buffers. A matrix or column
+// vector cannot double as a row buffer because its extent is different.
+func (r *reduction) prepareResult(k *kernel, body []ir.Stmt) error {
+	result := &kernel{fn: k.fn, index: r.row, floats: k.floats,
 		slices: map[int]buffer{r.dst: {stride: 4, writable: true}},
 		values: map[int]string{r.sum: "%sum"},
 	}
 	for _, p := range k.fn.Params {
 		if p.Type.Kind == ir.TypeF32 {
 			result.values[p.ID] = k.values[p.ID]
+			continue
+		}
+		if p.ID == r.dst {
+			continue
+		}
+		b := r.inputs[p.ID]
+		if b.index.group != 0 {
+			continue
+		}
+		if p.ID == r.bound || b.kind == ir.TypeU16 || b.kind == ir.TypeU32 {
+			return fmt.Errorf("unused input %s", p.Name)
+		}
+		result.slices[p.ID] = b.buffer
+		result.line("mad.wide.u32 %%base%d, %%row, %d, %%base%d;", p.ID, b.stride, p.ID)
+	}
+	// Keep the simple store and its generated code unchanged.
+	if len(body) == 1 && len(result.slices) == 1 {
+		if store, ok := body[0].(*ir.IndexSet); ok && localID(store.Base) == r.dst && localID(store.Index) == r.row &&
+			localID(store.Val) == r.sum && store.Val.Type().Kind == ir.TypeF32 {
+			r.finish = "    st.global.f32 [%dst], %sum;\n"
+			return nil
 		}
 	}
+	written := false
+	for _, stmt := range body {
+		if store, ok := stmt.(*ir.IndexSet); ok && localID(store.Base) == r.dst && localID(store.Index) == r.row {
+			written = true
+		}
+	}
+	if !written {
+		return fmt.Errorf("expected a store to the current output row")
+	}
 	result.line("mov.b64 %%base%d, %%dst;", r.dst)
-	if err := result.store(store.Base, store.Index, "", store.Val); err != nil {
+	if err := result.stmts(body); err != nil {
 		return fmt.Errorf("row result: %w", err)
+	}
+	for _, p := range k.fn.Params {
+		if b, ok := result.slices[p.ID]; ok && !b.indexed {
+			return fmt.Errorf("unused input %s", p.Name)
+		}
 	}
 	r.finish = result.body.String()
 	k.floats = result.floats

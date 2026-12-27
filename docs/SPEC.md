@@ -527,14 +527,43 @@ func apply(weights: []f32, x: []f32, scale: f32, out: []mut f32) {
 }
 ```
 
-Pass each scalar by value in parameter order. The final expression can use
-the sum, `f32` parameters, literals and the current output element. It
-cannot refer to column temporaries or inputs from the inner loop.
+Pass each scalar by value in parameter order. After the inner loop, each
+row can also read and write extra buffers with one element per row. Use
+the row index directly on these buffers. They can contain `f32` values or
+flat `@repr(c)` records of `f32` fields. Column temporaries and buffers
+from the inner loop go out of scope. The final statements execute once
+per row, even for zero columns. Keep writable buffers disjoint from one
+another and from the inputs.
 
-The inner loop may define single-assignment locals before its final
-`sum = sum + term`. Use the column index for vector inputs and the flat
-index `row * x.len + j` for matrices. A grouped scale can use the flat
-index divided by a constant power of two, for example `scales[i / 8]`.
+For a column-major matrix, use `j * out.len + row`. For example, each
+column here contains one expert's output vector. The loop weights the
+experts in order and updates the previous value for the next call.
+
+```kuda
+pkg blend
+
+@export("blend")
+func blend(m: []f32, x: []f32, previous: []mut f32, out: []mut f32) {
+    par for row in 0..out.len {
+        var sum: f32 = 0.0f32
+        for j in 0..x.len {
+            sum = math.fma(m[j * out.len + row], x[j], sum)
+        }
+        out[row] = previous[row] + sum
+        previous[row] = sum
+    }
+}
+```
+
+With source-order rows, `sum = math.fma(a, b, sum)` rounds the product
+and addition together. Use `sum = sum + a * b` for two roundings. The
+latter form also works with `@fastmath`. The compiler rejects explicit
+fused accumulation under `@fastmath`.
+
+The inner loop may define single-assignment locals before the update.
+Use the column index for vector inputs and `row * x.len + j` for a
+row-major matrix. A grouped scale can use the row-major index divided
+by a constant power of two, for example `scales[i / 8]`.
 Supply `ceil(rows * columns / 8)` scales in that case. Each input must use
 just one indexing pattern. Read-only inputs can be `f32` values, flat
 `@repr(c)` records of `f32` fields, `u32` words or `u16` elements. Widen

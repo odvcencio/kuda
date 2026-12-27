@@ -8,12 +8,12 @@ import (
 	"github.com/odvcencio/kuda/ir"
 )
 
-// Each input is a column vector, a flat row-major matrix, or one value
+// Each input is a column vector, a flat matrix, or one value
 // per power-of-two group of matrix elements. One index per argument
 // makes both its required length and load reuse unambiguous.
 type rowIndex struct {
-	vector bool
-	group  uint32
+	vector, columnMajor bool
+	group               uint32
 }
 
 type rowInput struct {
@@ -33,27 +33,34 @@ func (r *reduction) index(e ir.Expr) (rowIndex, error) {
 		switch b.Op {
 		case "+":
 			mul, ok := b.Left.(*ir.Binary)
-			if ok && mul.Op == "*" && localID(mul.Left) == r.row && localID(b.Right) == r.col {
-				if length, ok := mul.Right.(*ir.SliceLen); ok && localID(length.Slice) == r.bound {
+			if ok && mul.Op == "*" && mul.Ty.Kind == ir.TypeUsize {
+				length, ok := mul.Right.(*ir.SliceLen)
+				if !ok {
+					break
+				}
+				if localID(mul.Left) == r.row && localID(length.Slice) == r.bound && localID(b.Right) == r.col {
 					return rowIndex{group: 1}, nil
+				}
+				if localID(mul.Left) == r.col && localID(length.Slice) == r.dst && localID(b.Right) == r.row {
+					return rowIndex{columnMajor: true, group: 1}, nil
 				}
 			}
 		case "/":
 			d, ok := b.Right.(*ir.ConstInt)
 			if ok && d.Val > 0 && d.Val <= math.MaxUint32 && d.Val&(d.Val-1) == 0 {
-				if base, err := r.index(b.Left); err == nil && !base.vector && base.group == 1 {
+				if base, err := r.index(b.Left); err == nil && !base.vector && !base.columnMajor && base.group == 1 {
 					return rowIndex{group: uint32(d.Val)}, nil
 				}
 			}
 		}
 	}
-	return rowIndex{}, fmt.Errorf("expected column or row * vector.len + column, optionally divided by a power of two")
+	return rowIndex{}, fmt.Errorf("expected column, row * vector.len + column, or column * output.len + row")
 }
 
 func (r *reduction) load(k *kernel, x *ir.IndexGet, field string) (string, error) {
 	id := localID(x.Base)
 	b := r.inputs[id]
-	if b == nil {
+	if b == nil || b.writable {
 		return "", fmt.Errorf("row loads require read-only slice parameters")
 	}
 	if x.Ty.Kind != b.kind {
@@ -73,7 +80,13 @@ func (r *reduction) load(k *kernel, x *ir.IndexGet, field string) (string, error
 			k.line("mad.wide.u32 %%addr%d, %%j, %d, %%base%d;", id, b.stride, id)
 		} else {
 			src := "%flat"
-			if idx.group > 1 {
+			if idx.columnMajor {
+				// The launch guard covers rows * columns * stride. Widen
+				// before multiplying so large matrices never wrap.
+				k.line("mul.wide.u32 %%offset, %%j, %%rows;")
+				k.line("add.u64 %%offset, %%offset, %%row64;")
+				src = "%offset"
+			} else if idx.group > 1 {
 				k.line("shr.u64 %%offset, %%flat, %d;", bits.TrailingZeros32(idx.group))
 				src = "%offset"
 			}

@@ -209,7 +209,7 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 		}
 		return k.emitReduction(mod, out, loop, end, warpRow)
 	}
-	if len(loop.Body) == 3 {
+	if len(loop.Body) >= 3 {
 		if _, ok := loop.Body[1].(*ir.ForRange); ok {
 			return k.emitReduction(mod, out, loop, end, orderedRow)
 		}
