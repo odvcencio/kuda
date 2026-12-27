@@ -412,6 +412,8 @@ func cliDiagnostics(t *testing.T, n, g cliTool) {
 		"pub func load(p: *i64) -> i64 {\n    return *p\n}",
 		"pub func load(p: *i64) -> i64 uses /fs:ro {\n    return *p\n}",
 		"pub func store(p: *mut i64) uses /unsafe/raw:ro {\n    *p = 1\n}",
+		"pub func store(p: *mut i64) uses /unsafe/raw:ro {\n    (*p) = 1\n}",
+		"pub func store(p: *mut i64) uses /unsafe/raw:ro {\n    ((*p)) = 1\n}",
 	} {
 		cliWrite(t, raw, []byte("pkg demo\n"+src+"\n"))
 		g.want(t, 1, "verify", "--json", raw).codes(t, "KD4301")
@@ -420,6 +422,13 @@ func cliDiagnostics(t *testing.T, n, g cliTool) {
 		if r.report(t, "verify").C4301 != 1 {
 			t.Fatal(r.stdout)
 		}
+	}
+	cliWrite(t, raw, []byte("pkg demo\npub func f(p: *i64) -> i64 {\n    let q: &i64 = p\n    return *q\n}\n"))
+	g.want(t, 1, "verify", "--json", raw).codes(t, "KD2015")
+	rRef := n.want(t, 1, "verify", "--json", raw)
+	rRef.codes(t, "KD4301")
+	if rRef.report(t, "verify").C4301 != 1 {
+		t.Fatalf("expected KD4301 on &T-annotated raw pointer load, got %s", rRef.stdout)
 	}
 	for _, src := range []string{
 		"pub func load(p: *i64) -> i64 uses /unsafe/raw:ro {\n    return *p\n}",
@@ -436,6 +445,7 @@ func cliDiagnostics(t *testing.T, n, g cliTool) {
 		np        int
 	}{
 		{"slice_bounds", "pub func load(p: []u8) -> u8 {\n    return p[0]\n}", 0},
+		{"slice_bounds", "pub func store(p: []mut u8) {\n    p[0] = 1\n}", 0},
 		{"div_non_zero", "@no_panic\npub func bad(a: i32, b: i32) -> i32 {\n    return a / b\n}", 1},
 		{"div_non_zero", "@no_panic\npub func bad(a: i32) -> i32 {\n    return a / 0\n}", 1},
 	} {
