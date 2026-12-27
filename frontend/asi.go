@@ -66,8 +66,8 @@ func InsertSemicolonsWithMap(src []byte) ([]byte, ASIMap) {
 		}
 		src = cp
 	}
-	// Single-line assertions can also end immediately before a closing brace.
-	if bytes.IndexByte(src, '\n') < 0 && !bytes.Contains(src, []byte("expect")) && !bytes.Contains(src, []byte("reject")) {
+	// A one-line block or declaration group may end without a newline.
+	if bytes.IndexAny(src, "\r\n})") < 0 {
 		return src, m
 	}
 
@@ -343,6 +343,14 @@ func InsertSemicolonsWithMap(src []byte) ([]byte, ASIMap) {
 		return len(braces) > 0 && braces[len(braces)-1].allowTail
 	}
 
+	// A final expression in a value block needs no terminator. Explicit
+	// statements still do, including a return of a record literal.
+	needsTerminator := func() bool {
+		st := curStmt()
+		return !topAllowTail() || st.sawNonStmtOp || asiIsStmtStartKw(st.firstTok) ||
+			st.firstTok == "expect" || st.firstTok == "reject"
+	}
+
 	inDeclGroup := func() bool {
 		return len(parenStack) == 1 && parenStack[0] == asiParenDeclGroup
 	}
@@ -518,8 +526,7 @@ func InsertSemicolonsWithMap(src []byte) ([]byte, ASIMap) {
 				if idx > 1 {
 					prevPrev = toks[idx-2].text
 				}
-				st := curStmt()
-				if prev.text != "}" && asiCanEndStmt(prev, prevPrev) && (asiIsStmtStartKw(st.firstTok) || st.sawNonStmtOp || !topAllowTail()) {
+				if prev.text != "}" && asiCanEndStmt(prev, prevPrev) && needsTerminator() {
 					inserts = append(inserts, prev.end)
 				}
 			}
@@ -532,12 +539,15 @@ func InsertSemicolonsWithMap(src []byte) ([]byte, ASIMap) {
 				braces = braces[:len(braces)-1]
 				stmtStack = stmtStack[:len(stmtStack)-1]
 			}
-			// Check whether to insert `;` right after this `}` at newline.
+			// A closing block can also terminate the final statement on the same line.
 			if idx+1 < len(toks) && inTopOrDeclGroup() && bracketDepth == 0 && inStmtContext() {
 				next := toks[idx+1]
 				isCont := asiIsContinuation(next.text) && !(inDeclGroup() && next.text == ")")
-				endsAssertion := next.text == "}" && (curStmt().firstTok == "expect" || curStmt().firstTok == "reject")
-				if closed.semiAfterClose && !isCont && (next.line > prevEndLine(idx) || endsAssertion) {
+				endsStmt := next.line > prevEndLine(idx)
+				if next.text == "}" {
+					endsStmt = needsTerminator()
+				}
+				if closed.semiAfterClose && !isCont && endsStmt {
 					inserts = append(inserts, t.end)
 					resetStmt()
 					continue
@@ -597,7 +607,7 @@ func InsertSemicolonsWithMap(src []byte) ([]byte, ASIMap) {
 		}
 
 		// Preserve implicit tail expressions inside value blocks (e.g. `let x = if c { a + 1 }`).
-		if next.text == "}" && topAllowTail() && !asiIsStmtStartKw(st.firstTok) && !st.sawNonStmtOp {
+		if next.text == "}" && !needsTerminator() {
 			continue
 		}
 

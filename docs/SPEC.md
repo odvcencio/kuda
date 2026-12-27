@@ -20,6 +20,13 @@ This document is the authoritative specification for the `.kd` surface grammar (
 ## 2. Lexical & `GLR=0` Surface Grammar (`grammar/`)
 
 ### 2.1 Lexical Elements
+
+The last statement in a block may end at its closing brace, including
+`func Note() -> Voice { return Voice.{note: 60} }`. In a value block,
+an expression without an explicit `return` can supply the result.
+`func Note() -> Voice { Voice.{note: 60} }` has the same result even
+if the closing brace is on the next line.
+
 - **Comments**: Line `// ...` and non-nested block `/* ... */` (preserved as visible `comment` nodes in the CST for `kuda fmt` and `taproot/lsp`).
 - **Integer Literals**: Decimal (`4096`, `16_384`), hexadecimal (`0x4d58_5347`), and binary (`0b1010_0101`), with optional scalar type suffixes (`u8..u64`, `usize`, `i8..i64`, `isize`). Floating-point literals (`1.5`, `1.0e-6f32`) accept optional `f32`/`f64` suffixes.
 - **Physical Unit Literals (`ir.TypeDuration`, `ir.TypeBytes`, `ir.TypeMoney`)**:
