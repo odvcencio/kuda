@@ -1361,12 +1361,12 @@ backend. A file with local typed declarations can match enum payloads.
 
 Generate the standalone browser module with
 `kuda build --target=js --browser-runtime -o dist/boot.js`. Load it from
-a module script with `data-kor-boot`. It instantiates one `/client.wasm` with
+a module script with `data-shimu-boot`. It instantiates one `/client.wasm` with
 zero imports. The application exports memory and two functions.
 
 | Export | Arguments | Result |
 | --- | --- | --- |
-| `kor_event` | mutable state, i32 event kind, input bytes, mutable output | GSXM byte count, or zero for no patch |
+| `shimu_event` | mutable state, i32 event kind, input bytes, mutable output | GSXM byte count, or zero for no patch |
 | `scene_frame` | mutable state, KSCN packet, mutable output | KGPU v2 byte count, or zero to skip |
 
 Each slice packs its pointer in the low 32 bits and byte count in the high
@@ -1378,9 +1378,9 @@ scene events carry KSCN. An empty packet requests a local transform update.
 
 A shared GSXM mailbox uses a `$name` island ID and the ordinary 24-byte
 header. Each operation begins its path with a subscriber element ID. The
-element must declare `data-kor-island` and a matching `data-kor-signal`.
+element must declare `data-shimu-island` and a matching `data-shimu-signal`.
 The runtime validates a mailbox before applying text, safe attribute or
 value changes. Partial navigations replace the title, marked metadata
-and main region. Mark an element with `data-kor-key` to retain it across
-compatible pages. `data-kor-native` leaves navigation or submission to the
-browser. Use `data-kor-prefetch` only for read-only, non-personal links.
+and main region. Mark an element with `data-shimu-key` to retain it across
+compatible pages. `data-shimu-native` leaves navigation or submission to the
+browser. Use `data-shimu-prefetch` only for read-only, non-personal links.
