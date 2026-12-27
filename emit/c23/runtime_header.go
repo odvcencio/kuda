@@ -470,9 +470,14 @@ func emitRuntimePreamble(b *strings.Builder, mod *ir.Module, needSandbox, needCo
 	}
 	if needConcurrency {
 		if opts.UseFibers {
+			stackBytes := opts.FiberStackBytes
+			if stackBytes <= 0 && (feat.needDurableFS || feat.needNetIO) {
+				// Durable fs.* and net.* helpers allocate 4 KiB path buffers on the C stack.
+				stackBytes = 32768
+			}
 			emitFiberConcurrencyRuntime(b, FiberBudget{
 				MaxFibers:     opts.MaxFibers,
-				StackBytes:    opts.FiberStackBytes,
+				StackBytes:    stackBytes,
 				WorkerThreads: resolveFiberWorkers(mod, opts.FiberWorkers),
 			})
 		} else {

@@ -1638,9 +1638,10 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 
 	case *AssignStmt:
 		// Check target binding & arena escape (Rule 2).
+		target := unwrapParens(s.Target)
 		tgtTy, tgtDepth := c.checkExprWithDepth(s.Target, ctx, ir.TyInvalid)
 		valTy, valDepth := c.checkExprWithDepth(s.Value, ctx, tgtTy)
-		if ue, ok := s.Target.(*UnaryExpr); ok && ue.Op == "*" {
+		if ue, ok := target.(*UnaryExpr); ok && ue.Op == "*" {
 			opTy, ok := c.cf.ExprTypes[ue.Operand]
 			if !ok {
 				opTy, _ = c.checkExprWithDepth(ue.Operand, ctx, ir.TyInvalid)
@@ -1655,7 +1656,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		} else {
 			c.checkBinaryOp(s.Pos, strings.TrimSuffix(s.Op, "="), tgtTy, valTy)
 		}
-		if id, ok := s.Target.(*IdentExpr); ok {
+		if id, ok := target.(*IdentExpr); ok {
 			if b := ctx.scope.lookup(id.Name); b != nil {
 				if !b.mutable {
 					c.errf(s.Pos, "KD3005", "declare `"+b.name+"` with `var` instead of `let` to allow reassignment",
@@ -2988,8 +2989,20 @@ func isLocalAddressEscape(e Expr, ctx *fnCheckCtx) bool {
 	return false
 }
 
+func unwrapParens(e Expr) Expr {
+	for {
+		pe, ok := e.(*ParenExpr)
+		if !ok {
+			return e
+		}
+		e = pe.Inner
+	}
+}
+
 func rootIdent(e Expr) string {
 	switch x := e.(type) {
+	case *ParenExpr:
+		return rootIdent(x.Inner)
 	case *IdentExpr:
 		return x.Name
 	case *FieldExpr:

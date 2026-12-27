@@ -2,6 +2,7 @@ package c23_test
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -258,4 +259,72 @@ int main(void) {
 		t.Fatalf("expected immediate trap on corrupted canary in kd_fiber_suspend, err=%v out=%q", runErr, out)
 	}
 	t.Logf("fiber suspend canary trap verified: err=%v", runErr)
+}
+
+func TestFiberDefaultStackDurableFSNoCanaryTrap(t *testing.T) {
+	if _, err := c23.FindFTLC(); err != nil {
+		t.Skipf("ftlc unavailable: %v", err)
+	}
+	tmpDir := t.TempDir()
+	tmpPath := filepath.Join(tmpDir, "wal.tmp")
+	finalPath := filepath.Join(tmpDir, "wal.bin")
+	payload := "delta-wal-ok"
+	mod := ir.NewModule("fiber_fs_default_stack")
+	mod.Funcs = []*ir.Func{
+		{
+			Name: "worker",
+			Uses: []ir.UsesRow{{Path: "/fs", Mode: ir.CapRW}},
+			Ret:  ir.TyI32,
+			Locals: []ir.Local{
+				{ID: 0, Name: "fd", Type: ir.TyI32, Mutable: true},
+				{ID: 1, Name: "r", Type: ir.Type{Kind: ir.TypeResult, Elem: &ir.TyI32}, Mutable: true},
+			},
+			Body: []ir.Stmt{
+				&ir.LocalSet{LocalID: 1, Val: &ir.Call{FuncName: "fs::open_append", Args: []ir.Expr{&ir.ConstStr{Val: tmpPath}}, Ty: ir.Type{Kind: ir.TypeResult, Elem: &ir.TyI32}}},
+				&ir.LocalSet{LocalID: 0, Val: &ir.FieldGet{Base: &ir.LocalGet{LocalID: 1, Ty: ir.Type{Kind: ir.TypeResult, Elem: &ir.TyI32}}, Field: "val", Ty: ir.TyI32}},
+				&ir.If{
+					Cond: &ir.Binary{Op: "<", Left: &ir.LocalGet{LocalID: 0, Ty: ir.TyI32}, Right: &ir.ConstInt{Ty: ir.TyI32, Val: 0}, Ty: ir.TyBool},
+					Then: []ir.Stmt{&ir.Return{Val: &ir.ConstInt{Ty: ir.TyI32, Val: 11}}},
+				},
+				&ir.Eval{Expr: &ir.Call{FuncName: "fs::append", Args: []ir.Expr{&ir.LocalGet{LocalID: 0, Ty: ir.TyI32}, &ir.ConstBytes{Val: []byte(payload)}}, Ty: ir.Type{Kind: ir.TypeResult, Elem: &ir.TyUsize}}},
+				&ir.Eval{Expr: &ir.Call{FuncName: "fs::fsync", Args: []ir.Expr{&ir.LocalGet{LocalID: 0, Ty: ir.TyI32}}, Ty: ir.Type{Kind: ir.TypeResult, Elem: &ir.TyVoid}}},
+				&ir.Eval{Expr: &ir.Call{FuncName: "fs::close", Args: []ir.Expr{&ir.LocalGet{LocalID: 0, Ty: ir.TyI32}}, Ty: ir.TyVoid}},
+				&ir.Eval{Expr: &ir.Call{FuncName: "fs::rename", Args: []ir.Expr{&ir.ConstStr{Val: tmpPath}, &ir.ConstStr{Val: finalPath}}, Ty: ir.Type{Kind: ir.TypeResult, Elem: &ir.TyVoid}}},
+				&ir.Eval{Expr: &ir.Call{FuncName: "fs::sync_dir", Args: []ir.Expr{&ir.ConstStr{Val: tmpDir}}, Ty: ir.Type{Kind: ir.TypeResult, Elem: &ir.TyVoid}}},
+				&ir.Return{Val: &ir.ConstInt{Ty: ir.TyI32, Val: 0}},
+			},
+		},
+		{
+			Name: "main",
+			Pub:  true,
+			Uses: []ir.UsesRow{{Path: "/fs", Mode: ir.CapRW}},
+			Ret:  ir.TyI32,
+			Body: []ir.Stmt{
+				&ir.ParBlock{Branches: [][]ir.Stmt{
+					{&ir.Eval{Expr: &ir.Call{FuncName: "worker", Ty: ir.TyI32}}},
+				}},
+				&ir.Return{Val: &ir.ConstInt{Ty: ir.TyI32, Val: 0}},
+			},
+		},
+	}
+	opts := c23.DefaultOptions()
+	opts.UseFibers = true
+	opts.FiberStackBytes = 0 // must auto-bump >= 32768 for needDurableFS
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rr, err := c23.Run(ctx, mod, c23.BuildOptions{
+		OutputPath:  filepath.Join(tmpDir, "fiber_fs_default_stack"),
+		EmitOptions: &opts,
+	})
+	if err != nil {
+		t.Fatalf("c23.Run(fiber_fs_default_stack): %v", err)
+	}
+	if rr.ExitCode != 0 {
+		t.Fatalf("expected exit 0 (no KD_FIBER_STACK_CANARY trap), got exit=%d stderr=%q", rr.ExitCode, rr.Stderr)
+	}
+	got, err := os.ReadFile(finalPath)
+	if err != nil || string(got) != payload {
+		t.Fatalf("unexpected durable file content: got=%q err=%v want=%q", string(got), err, payload)
+	}
+	t.Logf("fiber default-stack durable fs.* OK: ELF=%d B exit=0 bytes=%d", rr.Build.BinarySize, len(got))
 }

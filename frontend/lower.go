@@ -373,9 +373,10 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 		return []ir.Stmt{&ir.LocalSet{Pos: s.Pos, LocalID: id, Val: val}}
 
 	case *AssignStmt:
+		target := unwrapParens(s.Target)
 		if s.Op == "=" {
 			if me, ok := s.Value.(*MatchExpr); ok {
-				if tgt, ok := s.Target.(*IdentExpr); ok {
+				if tgt, ok := target.(*IdentExpr); ok {
 					if id, ok := fc.lookup(tgt.Name); ok {
 						return l.lowerMatchStmt(fc, me, id)
 					}
@@ -385,7 +386,7 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 		if s.Op != "=" {
 			op := strings.TrimSuffix(s.Op, "=")
 			// Single-evaluation compound assign for indexed and field targets (`arr[f()] += 1`, `s.n += 1`).
-			if ix, ok := s.Target.(*IndexExpr); ok {
+			if ix, ok := target.(*IndexExpr); ok {
 				base := l.lowerExpr(fc, ix.Target)
 				idx := widenUnsignedIndex(l.lowerExpr(fc, ix.Index))
 				var pre []ir.Stmt
@@ -422,7 +423,7 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 				}
 				return append(pre, &ir.IndexSet{Pos: s.Pos, Base: baseRef, Index: idxRef, Val: &ir.Binary{Op: op, Left: lhs, Right: rhs, Ty: elemTy}})
 			}
-			if fe, ok := s.Target.(*FieldExpr); ok {
+			if fe, ok := target.(*FieldExpr); ok {
 				var pre []ir.Stmt
 				var baseRef ir.Expr
 				if ix, ok := fe.Target.(*IndexExpr); ok {
@@ -487,7 +488,7 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 		}
 		rhs := l.lowerExpr(fc, s.Value)
 		if s.Op != "=" {
-			lhs := l.lowerExpr(fc, s.Target)
+			lhs := l.lowerExpr(fc, target)
 			rhs = &ir.Binary{
 				Op:    strings.TrimSuffix(s.Op, "="),
 				Left:  lhs,
@@ -495,7 +496,7 @@ func (l *lowerer) lowerStmtInner(fc *fnLowerCtx, st Stmt) []ir.Stmt {
 				Ty:    lhs.Type(),
 			}
 		}
-		switch tgt := s.Target.(type) {
+		switch tgt := target.(type) {
 		case *IdentExpr:
 			if id, ok := fc.lookup(tgt.Name); ok {
 				return []ir.Stmt{&ir.LocalSet{Pos: s.Pos, LocalID: id, Val: rhs}}

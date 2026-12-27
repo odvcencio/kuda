@@ -3399,6 +3399,10 @@ func (e *emitter) emitCall(x *ir.Call) (string, error) {
 			return "kd_install_synthesized_sandbox(kd_cap_table, kd_cap_table_len)", nil
 		}
 		return "kd_install_synthesized_sandbox(NULL, 0)", nil
+	case "str.len", "str::len":
+		if len(args) == 1 {
+			return fmt.Sprintf("((%s).len)", args[0]), nil
+		}
 	case "str.as_bytes", "str::as_bytes":
 		if len(args) == 1 {
 			return fmt.Sprintf("kd_str_as_bytes(%s)", args[0]), nil
