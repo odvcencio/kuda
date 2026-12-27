@@ -193,6 +193,8 @@ Commands:
                           Compile, formally verify (TLA+/Lean 4), or evaluate Arbiter DSL policies
   eos <verify|compile> <file.eos> [--vram-budget bytes] [--lean-out file] [--out-dir dir] [--json]
                           Verify (shapes, VRAM, Lean 4) or 6-target compile Eos inference pipelines (PTX/MSL/SPIR-V/WGSL/C23/GoPkg/WASM32)
+  bootstrap --emit-kudac [--source kudac/]
+                          Write the pure Kuda compiler and embedded grammar to standard output
   bootstrap [--json] [--keep-dir dir] [--skip-parser-parity]
                           Run Stage-1->2->3 self-hosting cryptographic fixed-point bootstrap
   fmt [-w] [--check] <file.kd|file.kdm>

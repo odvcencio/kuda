@@ -41,13 +41,10 @@ func cliRead(t *testing.T, path string) []byte {
 func buildNativeCLI(t *testing.T, dir string) string {
 	t.Helper()
 	// Keep the seven-unit seed and its entry point independent of this command.
-	var src strings.Builder
-	src.WriteString("pkg kudac\n")
-	for _, unit := range []string{"gtsv3", "ast", "sema", "ir", "lower", "emit_c23", "pkg", "lint", "fmt", "verify", "cli_main"} {
-		src.WriteString(strings.Replace(string(cliRead(t, unit+".kd")), "pkg kudac\n", "", 1))
-		src.WriteByte('\n')
+	combined, err := DriverSource(os.DirFS("."), nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	combined := []byte(src.String())
 	mod, diags, err := frontend.Compile("cli_main.kd", combined)
 	if err != nil || len(diags) != 0 {
 		t.Fatalf("compile: %v\n%s", err, frontend.RenderDiagnostics(combined, diags))
@@ -103,7 +100,7 @@ func buildNativeCLI(t *testing.T, dir string) string {
 			continue
 		}
 		switch strings.TrimPrefix(f.Name, "kudac_") {
-		case "main", "cli_run", "cli_usage", "cli_report", "cli_lint", "cli_verify", "cli_fmt", "cli_build", "cli_source", "cli_input", "cli_pkg", "cli_read_source", "cli_files", "cli_load_packages", "cli_locked":
+		case "main", "cli_run", "cli_loaded", "cli_usage", "cli_report", "cli_lint", "cli_verify", "cli_fmt", "cli_build", "cli_source", "cli_input", "cli_pkg", "cli_read_source", "cli_files", "cli_load_packages", "cli_locked":
 			continue
 		}
 		assertPurePassNoAmbientSyscalls(t, f.Name, f.Syscall, byName)
