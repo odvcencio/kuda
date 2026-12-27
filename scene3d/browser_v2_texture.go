@@ -23,26 +23,24 @@ func textureHandleV2(i int) uint32 { return baseColorSamplerV2 + 1 + 3*uint32(i)
 
 func uploadSizeV2(data []byte) uint64 { return (uint64(len(data)) + 15) &^ 15 }
 
-func textureBytesV2(id ObjectID, base *RGBA8Texture, levels []RGBA8Texture) (uint64, error) {
+func validateTextureV2(id ObjectID, base *RGBA8Texture, levels []RGBA8Texture) error {
 	// Bound each axis by WebGPU's default 2D limit before multiplying.
 	if base == nil || base.Width == 0 || base.Height == 0 || base.Width > 8192 || base.Height > 8192 ||
 		uint64(len(base.Pixels)) != 4*uint64(base.Width)*uint64(base.Height) {
-		return 0, fmt.Errorf("scene3d: invalid RGBA8 texture for object %d", id)
+		return fmt.Errorf("scene3d: invalid RGBA8 texture for object %d", id)
 	}
-	size := uploadSizeV2(base.Pixels)
 	w, h := base.Width, base.Height
 	for i, level := range levels {
 		if w == 1 && h == 1 {
-			return 0, fmt.Errorf("scene3d: object %d mip level %d follows 1x1", id, i+1)
+			return fmt.Errorf("scene3d: object %d mip level %d follows 1x1", id, i+1)
 		}
 		w, h = max(1, w/2), max(1, h/2)
 		n := 4 * uint64(w) * uint64(h)
 		if level.Width != w || level.Height != h || uint64(len(level.Pixels)) != n {
-			return 0, fmt.Errorf("scene3d: object %d mip level %d: got %dx%d and %d bytes, want %dx%d and %d bytes", id, i+1, level.Width, level.Height, len(level.Pixels), w, h, n)
+			return fmt.Errorf("scene3d: object %d mip level %d: got %dx%d and %d bytes, want %dx%d and %d bytes", id, i+1, level.Width, level.Height, len(level.Pixels), w, h, n)
 		}
-		size += uploadSizeV2(level.Pixels)
 	}
-	return size, nil
+	return nil
 }
 
 // Each image adds a texture, base upload, view and material group. The
@@ -53,6 +51,31 @@ func (p *BrowserPlanV2) textureRecordCount() uint64 {
 		n += uint64(len(levels))
 	}
 	return n
+}
+
+// Reserve 48 bytes per command, two aligned offsets per draw and two
+// attachments. Each pipeline has a frame group and its own material groups.
+// A group occupies 32 bytes for one binding or 80 for three aligned together.
+func (p *BrowserPlanV2) setupBytes(records uint64, overlayGroups int) uint64 {
+	size := 96 + 48*records + uint64(32*len(p.ranges)+64+32)
+	if overlayGroups != 0 {
+		size += 32
+	}
+	if len(p.textures) == 0 {
+		size += 32 * uint64(1+overlayGroups)
+	} else {
+		size += 80 * uint64(len(p.textures)+overlayGroups)
+	}
+	for _, data := range [][]byte{p.vertices, p.indices, p.instances, p.shader, p.uniforms, p.materials} {
+		size += uploadSizeV2(data)
+	}
+	for i, image := range p.textures {
+		size += uploadSizeV2(image.Pixels)
+		for _, level := range p.mipmaps[i] {
+			size += uploadSizeV2(level.Pixels)
+		}
+	}
+	return size
 }
 
 func (p *BrowserPlanV2) snapshotTextures(src map[ObjectID]*RGBA8Texture, mipmaps map[*RGBA8Texture][]RGBA8Texture) error {
@@ -69,7 +92,6 @@ func (p *BrowserPlanV2) snapshotTextures(src map[ObjectID]*RGBA8Texture, mipmaps
 	// mixed scene needs a white texel for untextured material colors.
 	white := RGBA8Texture{Width: 1, Height: 1, Pixels: []byte{255, 255, 255, 255}}
 	groups := make(map[*RGBA8Texture]uint32)
-	var pixels uint64
 	for i := range p.ranges {
 		tex, supplied := src[ObjectID(i)]
 		if !supplied {
@@ -78,11 +100,9 @@ func (p *BrowserPlanV2) snapshotTextures(src map[ObjectID]*RGBA8Texture, mipmaps
 		group, ok := groups[tex]
 		if !ok {
 			levels := mipmaps[tex]
-			size, err := textureBytesV2(ObjectID(i), tex, levels)
-			if err != nil {
+			if err := validateTextureV2(ObjectID(i), tex, levels); err != nil {
 				return err
 			}
-			pixels += size
 			index := len(p.textures)
 			if len(levels) != 0 {
 				if p.mipmaps == nil {
@@ -117,13 +137,7 @@ func (p *BrowserPlanV2) snapshotTextures(src map[ObjectID]*RGBA8Texture, mipmaps
 	if records > uint64(limits.MaxRecords) || textureHandleV2(len(p.textures))-(1<<16) > limits.MaxLiveResources {
 		return fmt.Errorf("scene3d: textures exceed GPU v2 resource or record limits")
 	}
-	// The largest command is 48 bytes. Include aligned uploads, two
-	// dynamic offsets per draw, the frame group and both attachments.
-	size := 96 + 48*records + pixels + uint64(32*len(p.ranges)+80*len(p.textures)+32+64)
-	for _, data := range [][]byte{p.vertices, p.indices, p.instances, p.shader, p.uniforms, p.materials} {
-		size += uploadSizeV2(data)
-	}
-	if size > uint64(limits.MaxFrameBytes) {
+	if p.setupBytes(records, 0) > uint64(limits.MaxFrameBytes) {
 		return fmt.Errorf("scene3d: textures exceed GPU v2 frame size")
 	}
 	for i := range p.textures {

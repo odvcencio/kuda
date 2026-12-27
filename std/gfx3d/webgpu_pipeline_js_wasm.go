@@ -104,9 +104,15 @@ func webRenderState(module js.Value, p PipelineDescriptor, desc map[string]any) 
 		desc["primitive"] = map[string]any{"cullMode": s.CullMode}
 	}
 	if p.DepthFormat != 0 {
-		desc["depthStencil"] = map[string]any{
+		depth := map[string]any{
 			"format": webFormats[p.DepthFormat], "depthWriteEnabled": s.DepthWrite, "depthCompare": webCompares[s.DepthCompare],
 		}
+		if b := s.DepthBias; b != (WebGPUDepthBias{}) {
+			depth["depthBias"] = b.Constant
+			depth["depthBiasSlopeScale"] = b.SlopeScale
+			depth["depthBiasClamp"] = b.Clamp
+		}
+		desc["depthStencil"] = depth
 	}
 	desc["multisample"] = map[string]any{"count": p.SampleCount}
 }
