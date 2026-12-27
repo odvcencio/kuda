@@ -1057,7 +1057,39 @@ func typeRefDiagnostic(t string, typeParams []string, fi *FileIndex, resolveScop
 	if cur == "" || cur == "Self" || cur == "Errno" || isBuiltinType(cur) || slices.Contains(typeParams, cur) {
 		return ""
 	}
+	if strings.HasPrefix(cur, "(") && strings.HasSuffix(cur, ")") {
+		parts := splitGenericArgs(cur[1 : len(cur)-1])
+		for _, p := range parts {
+			if code := typeRefDiagnostic(p, typeParams, fi, resolveScope); code != "" {
+				return code
+			}
+		}
+		return ""
+	}
 	base, args := splitGenericType(cur)
+	if base == "Grant" {
+		if len(args) == 2 {
+			schema := strings.TrimSpace(args[0])
+			iface := strings.TrimSpace(args[1])
+			schemaOK := slices.Contains(typeParams, schema)
+			if !schemaOK {
+				if sd, ok := resolveScope(fi, typeScope(schema), shortPkgName(schema)); ok && sd.Kind == KindCap {
+					schemaOK = true
+				}
+			}
+			ifaceOK := slices.Contains(typeParams, iface)
+			if !ifaceOK {
+				if id, ok := resolveScope(fi, typeScope(iface), shortPkgName(iface)); ok && id.Kind == KindCapability {
+					ifaceOK = true
+				}
+			}
+			if schemaOK && ifaceOK {
+				return ""
+			}
+			return "KD2005"
+		}
+		return "KD2501"
+	}
 	for _, a := range args {
 		if !isDigitsOrIdentConst(a) {
 			if code := typeRefDiagnostic(a, typeParams, fi, resolveScope); code != "" {
@@ -1065,7 +1097,7 @@ func typeRefDiagnostic(t string, typeParams []string, fi *FileIndex, resolveScop
 			}
 		}
 	}
-	if base == "chan" || base == "Idx" {
+	if base == "chan" || base == "Idx" || base == "Vec" || base == "Mask" || base == "Iter" {
 		return ""
 	}
 	decl, ok := resolveTypeDecl(fi, cur, resolveScope)
@@ -1391,12 +1423,22 @@ func resolveGradOrCapCall(fi *FileIndex, scope, name string, resolveScope func(*
 			}
 		}
 	}
-	// cap-synthesized typed opener: <Cap>_open_<entry>() -> Fid.
+	// cap-synthesized typed opener:
+	//   <Cap>_open_<entry>() -> Fid
+	//   <Cap>_open_<entry>_as_<Iface>() -> !Grant<Cap, Iface>
 	if idx := strings.Index(name, "_open_"); idx > 0 && idx+len("_open_") < len(name) {
-		capName, entryName := name[:idx], name[idx+len("_open_"):]
+		capName, rest := name[:idx], name[idx+len("_open_"):]
 		if cd, ok := resolveScope(fi, scope, capName); ok && cd.Kind == KindCap {
+			if asIdx := strings.Index(rest, "_as_"); asIdx > 0 && asIdx+len("_as_") < len(rest) {
+				entryName, ifaceName := rest[:asIdx], rest[asIdx+len("_as_"):]
+				for _, f := range cd.Fields {
+					if f.Name == entryName {
+						return derivedSig{ret: fmt.Sprintf("!Grant<%s, %s>", qualName(scope, capName), qualName(scope, ifaceName))}, true
+					}
+				}
+			}
 			for _, f := range cd.Fields {
-				if f.Name == entryName {
+				if f.Name == rest {
 					return derivedSig{ret: "Fid"}, true
 				}
 			}
@@ -1614,6 +1656,50 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 		g0 := expandTypeAlias(fi, unwrapResultOpt(got), resolveScope)
 		if w0 == g0 || w0 == "any" || g0 == "any" {
 			return true
+		}
+		if isSIMDVecCompat(w0, g0) {
+			return true
+		}
+		if strings.HasPrefix(w0, "(") && strings.HasSuffix(w0, ")") && strings.HasPrefix(g0, "(") && strings.HasSuffix(g0, ")") {
+			wp := splitGenericArgs(w0[1 : len(w0)-1])
+			gp := splitGenericArgs(g0[1 : len(g0)-1])
+			if len(wp) == len(gp) {
+				for i := range wp {
+					if !compat(wp[i], gp[i], nil) {
+						return false
+					}
+				}
+				return true
+			}
+		}
+		if wOk, wErrs, isWU := splitErrorUnion(want); isWU {
+			if compat(wOk, got, expr) {
+				return true
+			}
+			for _, we := range wErrs {
+				if compat(we, got, expr) {
+					return true
+				}
+			}
+			if _, gErrs, isGU := splitErrorUnion(got); isGU {
+				allSub := true
+				for _, ge := range gErrs {
+					found := false
+					for _, we := range wErrs {
+						if compat(we, ge, nil) {
+							found = true
+							break
+						}
+					}
+					if !found {
+						allSub = false
+						break
+					}
+				}
+				if allSub {
+					return true
+				}
+			}
 		}
 		if wt, ok := ir.LookupPrimitive(w0); ok {
 			if gt, ok := ir.LookupPrimitive(g0); ok {
@@ -1965,9 +2051,52 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 				return "usize"
 			}
 			return e.Scope
+		case ExprTuple:
+			var expElems []string
+			expClean := expandTypeAlias(fi, unwrapResultOpt(expected), resolveScope)
+			if strings.HasPrefix(expClean, "(") && strings.HasSuffix(expClean, ")") {
+				expElems = splitGenericArgs(expClean[1 : len(expClean)-1])
+			}
+			elemTys := make([]string, len(e.Args))
+			for i, arg := range e.Args {
+				hint := ""
+				if i < len(expElems) {
+					hint = expElems[i]
+				}
+				elemTys[i] = eval(arg, hint)
+				if elemTys[i] == "" {
+					elemTys[i] = "any"
+				}
+			}
+			return "(" + strings.Join(elemTys, ", ") + ")"
 		case ExprStructLit:
 			sd, ok := resolveTypeDecl(fi, e.Name, resolveScope)
 			if !ok || sd.Kind != KindStruct {
+				if dot := strings.LastIndexByte(e.Name, '.'); dot > 0 && dot+1 < len(e.Name) {
+					enumName, varName := e.Name[:dot], e.Name[dot+1:]
+					if ed, eok := resolveTypeDecl(fi, enumName, resolveScope); eok && ed.Kind == KindEnum {
+						for _, v := range ed.Variants {
+							if v.Name != varName {
+								continue
+							}
+							vTypes := splitGenericArgs(v.Type)
+							for _, f := range e.Fields {
+								for j, pn := range v.PayloadNames {
+									if pn == f.Name && j < len(vTypes) {
+										got := eval(f.Value, vTypes[j])
+										if got != "" && !compat(vTypes[j], got, f.Value) {
+											mismatch(vTypes[j], got, f.Line, f.Col, fmt.Sprintf("field %s.%s.%s expects %s, got %s", ed.Name, v.Name, f.Name, vTypes[j], got), "")
+										}
+									}
+								}
+							}
+							if expected != "" && shortPkgName(unwrapResultOpt(expected)) == ed.Name {
+								return expected
+							}
+							return enumName
+						}
+					}
+				}
 				emit("KD2001", e.Line, e.Col, fmt.Sprintf("unknown struct %q", e.Name), "")
 				return ""
 			}
@@ -2080,10 +2209,15 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 			if ot == "mat4f" && e.Name == "col" {
 				return "[4]vec4f"
 			}
-			if ot == "vec4f" || ot == "vec4i" {
+			if ot == "vec4f" || ot == "vec4i" || strings.HasPrefix(ot, "Vec<") {
 				if len(e.Name) == 1 && strings.ContainsAny(e.Name, "xyzwrgba") {
-					if ot == "vec4i" {
+					if ot == "vec4i" || strings.HasPrefix(ot, "Vec<i32") {
 						return "i32"
+					}
+					if strings.HasPrefix(ot, "Vec<") {
+						if _, args := splitGenericType(ot); len(args) >= 1 {
+							return args[0]
+						}
 					}
 					return "f32"
 				}
@@ -2123,6 +2257,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 				return ""
 			}
 			if ot != "any" && ot != "vec4f" && ot != "vec4i" && ot != "mat4f" &&
+				!strings.HasPrefix(ot, "Vec<") &&
 				!strings.HasPrefix(ot, "!") && !strings.HasPrefix(ot, "?") &&
 				!isImported(fi, ot) {
 				emit("KD2030", e.Line, e.Col, fmt.Sprintf("type %s has no field %q", ot, e.Name), "")
@@ -2329,6 +2464,19 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 						}
 						if receiverRoot(e.Left) == "" {
 							emit("KD3002", e.Line, e.Col, "cannot borrow a temporary array", "bind the array before calling as_bytes()")
+						}
+					}
+					if recvBase == "Grant" && len(recvArgs) == 2 {
+						ifaceName := strings.TrimSpace(recvArgs[1])
+						if ifaceDecl, ok := resolveTypeDecl(fi, ifaceName, resolveScope); ok && ifaceDecl.Kind == KindCapability {
+							for _, md := range ifaceDecl.Methods {
+								if md.Name == e.Name {
+									for _, arg := range e.Args {
+										_ = eval(arg, "")
+									}
+									return md.ExplicitRet
+								}
+							}
 						}
 					}
 					if ret, ok := lookupBuiltinMethodReturn(recvTy, e.Name, expected); ok {
@@ -2696,7 +2844,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 				}
 				return "bool"
 			default:
-				if (lt == "vec4f" || lt == "vec4i") && (rt == lt || rt == "f32" || rt == "i32" || (e.Right != nil && (e.Right.Kind == ExprInt || e.Right.Kind == ExprFloat))) {
+				if (lt == "vec4f" || lt == "vec4i" || strings.HasPrefix(lt, "Vec<")) && (rt == lt || isSIMDVecCompat(lt, rt) || rt == "f32" || rt == "i32" || (e.Right != nil && (e.Right.Kind == ExprInt || e.Right.Kind == ExprFloat))) {
 					return lt
 				}
 				if e.Left != nil && (e.Left.Kind == ExprInt || e.Left.Kind == ExprFloat) && isNumericType(rt) {
@@ -2848,7 +2996,10 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 					mismatch(want, got, s.Line, s.Col, fmt.Sprintf("cannot assign %s to %s", got, want), "")
 				}
 			case StmtReturn:
-				want := unwrapResultOpt(d.ExplicitRet)
+				want := d.ExplicitRet
+				if _, _, isU := splitErrorUnion(d.ExplicitRet); !isU {
+					want = unwrapResultOpt(d.ExplicitRet)
+				}
 				got := "void"
 				if s.Expr != nil {
 					got = eval(s.Expr, want)
@@ -3057,7 +3208,10 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 	}
 	checkStmts(d.Body)
 	if d.TailExpr != nil {
-		want := unwrapResultOpt(d.ExplicitRet)
+		want := d.ExplicitRet
+		if _, _, isU := splitErrorUnion(d.ExplicitRet); !isU {
+			want = unwrapResultOpt(d.ExplicitRet)
+		}
 		got := eval(d.TailExpr, want)
 		borrows.returned(d.TailExpr, want)
 		if d.ExplicitRet != "" && unwrapResultOpt(d.ExplicitRet) != "void" && got != "" && !compat(want, got, d.TailExpr) {

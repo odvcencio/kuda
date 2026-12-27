@@ -71,6 +71,7 @@ const (
 	ExprIf
 	ExprMatch
 	ExprBlock
+	ExprTuple
 )
 
 type FieldInitHIR struct {
@@ -898,6 +899,48 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 				}
 			}
 		}
+	case KindCapability:
+		for i := 0; i < declNode.NamedChildCount(); i++ {
+			cm := declNode.NamedChild(i)
+			if w.Type(cm) != "cap_method" {
+				continue
+			}
+			mn := w.Field(cm, "name")
+			if mn == nil {
+				continue
+			}
+			ml, mcol := w.Pos(mn)
+			md := &DeclHIR{
+				ID:       pkg + "." + name + "." + w.Text(mn),
+				File:     file,
+				Package:  pkg,
+				Kind:     KindFn,
+				Name:     strings.TrimSpace(w.Text(mn)),
+				NameByte: mn.StartByte(),
+				NameLine: ml,
+				NameCol:  mcol,
+			}
+			if pl := w.Field(cm, "params"); pl != nil {
+				for j := 0; j < pl.NamedChildCount(); j++ {
+					pc := pl.NamedChild(j)
+					if w.Type(pc) != "param" {
+						continue
+					}
+					pn, pt := w.Field(pc, "name"), w.Field(pc, "type")
+					if pn != nil && pt != nil {
+						ts := cleanTypeText(w.Text(pt))
+						recordCustomTypes(ts, types)
+						pl2, pcol := w.Pos(pn)
+						md.Params = append(md.Params, MemberDef{Name: w.Text(pn), Type: ts, Mutable: w.Field(pc, "mutable") != nil, Byte: pn.StartByte(), Line: pl2, Col: pcol})
+					}
+				}
+			}
+			if rt := w.Field(cm, "return_type"); rt != nil {
+				md.ExplicitRet = cleanTypeText(w.Text(rt))
+				recordCustomTypes(md.ExplicitRet, types)
+			}
+			d.Methods = append(d.Methods, md)
+		}
 	case KindConst, KindGlobal, KindAlias:
 		if tp := w.Field(declNode, "type"); tp != nil {
 			d.ExplicitRet = cleanTypeText(w.Text(tp))
@@ -1461,6 +1504,13 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 			recordCustomTypes(tName, types)
 			e.CastType = "*" + tName
 		}
+	case "tuple_expr":
+		e.Kind = ExprTuple
+		for i := 0; i < n.NamedChildCount(); i++ {
+			if child := n.NamedChild(i); w.Type(child) != "comment" {
+				e.Args = append(e.Args, lowerExpr(child, w, types, calls, uses))
+			}
+		}
 	case "array_literal":
 		e.Kind, e.Op = ExprBytes, "array"
 		for i := 0; i < n.NamedChildCount(); i++ {
@@ -1754,6 +1804,12 @@ func recordCustomTypes(t string, m map[string]struct{}) {
 			t = strings.TrimSpace(strings.TrimPrefix(t, pfx))
 		}
 	}
+	if strings.HasPrefix(t, "(") && strings.HasSuffix(t, ")") {
+		for _, elem := range splitGenericArgs(t[1 : len(t)-1]) {
+			recordCustomTypes(elem, m)
+		}
+		return
+	}
 	if strings.HasPrefix(t, "[") {
 		if idx := strings.IndexByte(t, ']'); idx >= 0 {
 			recordCustomTypes(t[idx+1:], m)
@@ -1791,7 +1847,7 @@ func isBuiltinFunc(name string) bool {
 func isBuiltinScope(scope string) bool {
 	switch scope {
 	case "wire", "simd", "memfs", "simclock", "verify", "plan9", "p9", "clock", "gpu", "dom", "net", "sci", "decimal", "math",
-		"str", "arena", "money", "opt", "os", "fs", "io", "rand", "atomic", "cancel", "mem", "disk", "log":
+		"str", "arena", "money", "opt", "os", "fs", "io", "rand", "atomic", "cancel", "mem", "disk", "log", "proc":
 		return true
 	}
 	return embedded.IsImport(scope) || strings.HasPrefix(scope, "sys.")
