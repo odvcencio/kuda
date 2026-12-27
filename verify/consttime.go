@@ -267,6 +267,14 @@ func ctBlockReadsAnyGlobal(stmts []ir.Stmt, taintedGlobals map[int]bool) bool {
 			}
 		case *ir.TupleGet:
 			walkE(ex.Base)
+		case *ir.CapAcquire:
+		case *ir.CapInvoke:
+			walkE(ex.Grant)
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *ir.CapDelegate:
+			walkE(ex.Grant)
 		case *ir.MakeEnum:
 			for _, p := range ex.Payload {
 				walkE(p)
@@ -410,6 +418,20 @@ func ctExprTainted(ms *ctModuleState, fnName string, e ir.Expr) bool {
 		return false
 	case *ir.TupleGet:
 		return ctExprTainted(ms, fnName, ex.Base)
+	case *ir.CapAcquire:
+		return false
+	case *ir.CapInvoke:
+		if ctExprTainted(ms, fnName, ex.Grant) {
+			return true
+		}
+		for _, a := range ex.Args {
+			if ctExprTainted(ms, fnName, a) {
+				return true
+			}
+		}
+		return false
+	case *ir.CapDelegate:
+		return ctExprTainted(ms, fnName, ex.Grant)
 	case *ir.MakeEnum:
 		for _, p := range ex.Payload {
 			if ctExprTainted(ms, fnName, p) {
@@ -552,6 +574,18 @@ func ctPropagateCallsInExpr(ms *ctModuleState, fnName string, e ir.Expr) bool {
 		}
 	case *ir.TupleGet:
 		return ctPropagateCallsInExpr(ms, fnName, ex.Base)
+	case *ir.CapAcquire:
+		return false
+	case *ir.CapInvoke:
+		c1 := ctPropagateCallsInExpr(ms, fnName, ex.Grant)
+		for _, a := range ex.Args {
+			if ctPropagateCallsInExpr(ms, fnName, a) {
+				c1 = true
+			}
+		}
+		return c1
+	case *ir.CapDelegate:
+		return ctPropagateCallsInExpr(ms, fnName, ex.Grant)
 	case *ir.MakeEnum:
 		for _, p := range ex.Payload {
 			if ctPropagateCallsInExpr(ms, fnName, p) {
@@ -856,6 +890,10 @@ func ctCheckBlock(ms *ctModuleState, fnName string, stmts []ir.Stmt, tainted map
 		case *ir.SendStmt:
 			ctCheckExpr(ms, fnName, s.Channel, out)
 			ctCheckExpr(ms, fnName, s.Val, out)
+		case *ir.CapRevoke:
+			ctCheckExpr(ms, fnName, s.Grant, out)
+		case *ir.CapClunk:
+			ctCheckExpr(ms, fnName, s.Grant, out)
 		case *ir.Eval:
 			ctCheckExpr(ms, fnName, s.Expr, out)
 		}
@@ -926,6 +964,14 @@ func ctCheckExpr(ms *ctModuleState, fnName string, e ir.Expr, out *[]ConstTimeVi
 		}
 	case *ir.TupleGet:
 		ctCheckExpr(ms, fnName, ex.Base, out)
+	case *ir.CapAcquire:
+	case *ir.CapInvoke:
+		ctCheckExpr(ms, fnName, ex.Grant, out)
+		for _, a := range ex.Args {
+			ctCheckExpr(ms, fnName, a, out)
+		}
+	case *ir.CapDelegate:
+		ctCheckExpr(ms, fnName, ex.Grant, out)
 	case *ir.MakeEnum:
 		for _, p := range ex.Payload {
 			ctCheckExpr(ms, fnName, p, out)

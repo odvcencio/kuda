@@ -15,6 +15,9 @@
 (cap_decl
   name: (identifier) @name) @definition.interface
 
+(capability_decl
+  name: (identifier) @name) @definition.interface
+
 (type_alias_decl
   name: (identifier) @name) @definition.type
 

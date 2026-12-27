@@ -130,6 +130,18 @@ func SuggestFix(code, sourceLine string) *AutoFix {
 		patch = "complete collection iteration before mutating the collection"
 	case "KD4201":
 		patch = "add minimal `uses /path:mode` clause to function signature"
+	case "KD4210":
+		patch = "use one of the 7 Plan 9 verbs (open/walk, read, write, ctl, stat, watch, clunk) with its canonical signature"
+	case "KD4211":
+		patch = "add `@entry(\"<entry>\")` matching a schema entry whose mode subsumes the interface"
+	case "KD4212":
+		patch = "attenuate delegation to an equal or descendant path, subsumed mode, and subset of verbs"
+	case "KD4213":
+		patch = "implement the required capability interface for the concrete schema"
+	case "KD4214":
+		patch = "clunk the revoked grant instead of invoking operations on it"
+	case "KD4215":
+		patch = "limit delegation depth to 8 and stay inside the parent namespace"
 	case "KD4301":
 		patch = "uses /unsafe/raw:rw"
 	case "KD4302":
@@ -984,6 +996,66 @@ var diagCatalog = []DiagDoc{
 		BadExample:  "pkg app\nfunc write_disk() uses /fs:rw {}\n",
 		GoodExample: "pkg app\nfunc read_clock() uses /clock:ro {}\n",
 		Remediation: "Grant the minimal required `/path:mode` under `[capabilities]` in `kuda.toml`, or downgrade the function's `uses` row.",
+	},
+	{
+		Code:        "KD4210",
+		Category:    "capability",
+		Severity:    "error",
+		Title:       "Unknown capability verb or invalid interface signature",
+		Summary:     "A `capability` interface declared a verb outside the 7 Plan 9 verbs or with a signature that does not match its canonical contract.",
+		BadExample:  "pkg app\ncapability Bad {\n    teleport(x: i32) -> !usize\n}\n",
+		GoodExample: "pkg app\ncapability ReadSamples {\n    read(dst: []mut u8) -> !usize\n}\n",
+		Remediation: "Use one of `open`, `walk`, `read`, `write`, `ctl`, `stat`, `watch`, or `clunk` with its checked signature.",
+	},
+	{
+		Code:        "KD4211",
+		Category:    "capability",
+		Severity:    "error",
+		Title:       "Missing, ambiguous, or incompatible capability schema binding",
+		Summary:     "An `impl Iface for Schema {}` binding referenced a missing entry, ambiguous duplicate binding, or an entry whose mode does not subsume the interface.",
+		BadExample:  "pkg app\ncapability WriteSamples { write(src: []u8) -> !usize }\ncap Samples at \"/samples\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl WriteSamples for Samples {}\n",
+		GoodExample: "pkg app\ncapability ReadSamples { read(dst: []mut u8) -> !usize }\ncap Samples at \"/samples\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl ReadSamples for Samples {}\n",
+		Remediation: "Bind to an existing schema entry with `@entry(\"name\")` whose access mode subsumes every method in the interface.",
+	},
+	{
+		Code:        "KD4212",
+		Category:    "capability",
+		Severity:    "error",
+		Title:       "Delegation widens path, mode, or verb authority",
+		Summary:     "A `delegate(&parent)` derivation attempted to widen the parent grant's path prefix, access mode, or verb bitmask.",
+		BadExample:  "pkg app\ncapability ReadSamples { read(dst: []mut u8) -> !usize }\ncapability WriteSamples { write(src: []u8) -> !usize }\ncap Samples at \"/samples\" { file \"pcm\": rw u8, }\n@entry(\"pcm\")\nimpl ReadSamples for Samples {}\n@entry(\"pcm\")\nimpl WriteSamples for Samples {}\n",
+		GoodExample: "pkg app\ncapability ReadSamples { read(dst: []mut u8) -> !usize }\ncap Samples at \"/samples\" { file \"pcm\": rw u8, }\n@entry(\"pcm\")\nimpl ReadSamples for Samples {}\n",
+		Remediation: "Delegate only to an equal or descendant path, a subsumed mode (e.g. `rw` to `ro`), and a subset of verbs.",
+	},
+	{
+		Code:        "KD4213",
+		Category:    "capability",
+		Severity:    "error",
+		Title:       "Capability constraint lacks a valid witness",
+		Summary:     "A generic function constrained by `C: ReadSamples` was instantiated with a schema that does not implement the required capability interface.",
+		BadExample:  "pkg app\ncapability ReadSamples { read(dst: []mut u8) -> !usize }\ncap Other at \"/other\" { file \"x\": ro u8, }\n",
+		GoodExample: "pkg app\ncapability ReadSamples { read(dst: []mut u8) -> !usize }\ncap Samples at \"/samples\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl ReadSamples for Samples {}\n",
+		Remediation: "Provide an `@entry(\"...\") impl Interface for Schema {}` binding for the schema.",
+	},
+	{
+		Code:        "KD4214",
+		Category:    "capability",
+		Severity:    "error",
+		Title:       "Statically known revoked grant use",
+		Summary:     "A capability operation was invoked on a `Grant` handle after `revoke(&g)` in the same control path.",
+		BadExample:  "pkg app\ncapability ReadSamples { read(dst: []mut u8) -> !usize }\ncap Samples at \"/samples\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl ReadSamples for Samples {}\n",
+		GoodExample: "pkg app\ncapability ReadSamples { read(dst: []mut u8) -> !usize }\ncap Samples at \"/samples\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl ReadSamples for Samples {}\n",
+		Remediation: "Call `clunk(g)` after revoking instead of invoking operations on the revoked handle.",
+	},
+	{
+		Code:        "KD4215",
+		Category:    "capability",
+		Severity:    "error",
+		Title:       "Invalid delegation depth or namespace escape",
+		Summary:     "A grant delegation chain exceeded the maximum depth of 8 or attempted to escape the parent namespace.",
+		BadExample:  "pkg app\ncapability ReadSamples { read(dst: []mut u8) -> !usize }\ncap Samples at \"/samples\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl ReadSamples for Samples {}\n",
+		GoodExample: "pkg app\ncapability ReadSamples { read(dst: []mut u8) -> !usize }\ncap Samples at \"/samples\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl ReadSamples for Samples {}\n",
+		Remediation: "Keep delegation depth at or below 8 and restrict paths inside the parent grant prefix.",
 	},
 	{
 		Code:        "KD4301",

@@ -839,6 +839,42 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 		}
 		c.emitLocalGet(errTmp)
 		c.code.WriteByte(0x0F)
+	case *ir.CapRevoke:
+		idx, ok := c.mctx.funcIndices["kd_grant_revoke"]
+		if !ok {
+			return fmt.Errorf("wasm32: missing kd_grant_revoke import")
+		}
+		gLoc := c.allocTemp(valI64)
+		if err := c.emitGrantExpr(s.Grant); err != nil {
+			return err
+		}
+		c.emitLocalSet(gLoc)
+		c.emitLocalGet(gLoc)
+		c.code.WriteByte(0xA7)
+		c.emitLocalGet(gLoc)
+		c.emitI64Const(32)
+		c.code.WriteByte(0x88)
+		c.code.WriteByte(0xA7)
+		c.code.WriteByte(0x10)
+		writeULEB(&c.code, uint64(idx))
+	case *ir.CapClunk:
+		idx, ok := c.mctx.funcIndices["kd_grant_clunk"]
+		if !ok {
+			return fmt.Errorf("wasm32: missing kd_grant_clunk import")
+		}
+		gLoc := c.allocTemp(valI64)
+		if err := c.emitGrantExpr(s.Grant); err != nil {
+			return err
+		}
+		c.emitLocalSet(gLoc)
+		c.emitLocalGet(gLoc)
+		c.code.WriteByte(0xA7)
+		c.emitLocalGet(gLoc)
+		c.emitI64Const(32)
+		c.code.WriteByte(0x88)
+		c.code.WriteByte(0xA7)
+		c.code.WriteByte(0x10)
+		writeULEB(&c.code, uint64(idx))
 	case *ir.Eval:
 		if err := c.emitExpr(s.Expr); err != nil {
 			return err
@@ -1323,6 +1359,15 @@ func (c *fnCompiler) maskNarrowInt(t ir.Type) {
 	}
 }
 
+func (c *fnCompiler) emitGrantExpr(e ir.Expr) error {
+	if u, ok := e.(*ir.Unary); ok && u.Op == "*" {
+		if inner, ok := u.Operand.(*ir.Unary); ok && (inner.Op == "&" || inner.Op == "&mut") {
+			return c.emitExpr(inner.Operand)
+		}
+	}
+	return c.emitExpr(e)
+}
+
 func (c *fnCompiler) emitTypedLoad(kind ir.TypeKind, addr ir.Expr, offset uint32, resTy ir.Type) error {
 	isBE := kind == ir.TypeU16BE || kind == ir.TypeI16BE ||
 		kind == ir.TypeU32BE || kind == ir.TypeI32BE ||
@@ -1378,7 +1423,7 @@ func (c *fnCompiler) emitTypedLoad(kind ir.TypeKind, addr ir.Expr, offset uint32
 		if isBE {
 			c.emitBswap32()
 		}
-	case ir.TypeU64, ir.TypeI64, ir.TypeDuration, ir.TypeBytes, ir.TypeMoney, ir.TypeSlice, ir.TypeStr:
+	case ir.TypeU64, ir.TypeI64, ir.TypeDuration, ir.TypeBytes, ir.TypeMoney, ir.TypeSlice, ir.TypeStr, ir.TypeGrant:
 		c.code.WriteByte(0x29) // i64.load
 		writeULEB(&c.code, 0)
 		writeULEB(&c.code, uint64(offset))
@@ -1490,7 +1535,7 @@ func (c *fnCompiler) emitTypedStore(kind ir.TypeKind, addr ir.Expr, offset uint3
 		c.code.WriteByte(0x36) // i32.store
 		writeULEB(&c.code, 0)
 		writeULEB(&c.code, uint64(offset))
-	case ir.TypeU64, ir.TypeI64, ir.TypeDuration, ir.TypeBytes, ir.TypeMoney, ir.TypeSlice, ir.TypeStr:
+	case ir.TypeU64, ir.TypeI64, ir.TypeDuration, ir.TypeBytes, ir.TypeMoney, ir.TypeSlice, ir.TypeStr, ir.TypeGrant:
 		if isBE {
 			c.emitBswap64()
 		}
@@ -1759,6 +1804,112 @@ func (c *fnCompiler) emitExpr(ex ir.Expr) error {
 		return c.emitTupleLit(v)
 	case *ir.TupleGet:
 		return c.emitTupleGet(v)
+	case *ir.CapAcquire:
+		idx, ok := c.mctx.funcIndices["kd_grant_acquire"]
+		if !ok {
+			return fmt.Errorf("wasm32: missing kd_grant_acquire import")
+		}
+		slotLoc := c.allocTemp(valI32)
+		c.emitAllocWideResultSlot(slotLoc)
+		errLoc := c.allocTemp(valI32)
+		c.emitI32Const(int32(v.BindingID))
+		c.emitLocalGet(slotLoc)
+		c.code.WriteByte(0x10)
+		writeULEB(&c.code, uint64(idx))
+		c.emitLocalSet(errLoc)
+		c.emitLocalGet(slotLoc)
+		c.emitLocalGet(errLoc)
+		c.code.Write([]byte{0x36, 0x02, 0x08}) // i32.store offset=8
+		c.emitLocalGet(slotLoc)
+		c.code.WriteByte(0xAD) // i64.extend_i32_u
+		return nil
+	case *ir.CapDelegate:
+		idx, ok := c.mctx.funcIndices["kd_grant_delegate"]
+		if !ok {
+			return fmt.Errorf("wasm32: missing kd_grant_delegate import")
+		}
+		gLoc := c.allocTemp(valI64)
+		if err := c.emitGrantExpr(v.Grant); err != nil {
+			return err
+		}
+		c.emitLocalSet(gLoc)
+		slotLoc := c.allocTemp(valI32)
+		c.emitAllocWideResultSlot(slotLoc)
+		errLoc := c.allocTemp(valI32)
+		c.emitLocalGet(gLoc)
+		c.code.WriteByte(0xA7) // i32.wrap_i64 (slot)
+		c.emitLocalGet(gLoc)
+		c.emitI64Const(32)
+		c.code.WriteByte(0x88) // i64.shr_u
+		c.code.WriteByte(0xA7) // i32.wrap_i64 (gen)
+		c.emitI32Const(int32(v.BindingID))
+		c.emitLocalGet(slotLoc)
+		c.code.WriteByte(0x10)
+		writeULEB(&c.code, uint64(idx))
+		c.emitLocalSet(errLoc)
+		c.emitLocalGet(slotLoc)
+		c.emitLocalGet(errLoc)
+		c.code.Write([]byte{0x36, 0x02, 0x08}) // i32.store offset=8
+		c.emitLocalGet(slotLoc)
+		c.code.WriteByte(0xAD) // i64.extend_i32_u
+		return nil
+	case *ir.CapInvoke:
+		idx, ok := c.mctx.funcIndices["kd_grant_invoke"]
+		if !ok {
+			return fmt.Errorf("wasm32: missing kd_grant_invoke import")
+		}
+		gLoc := c.allocTemp(valI64)
+		if err := c.emitGrantExpr(v.Grant); err != nil {
+			return err
+		}
+		c.emitLocalSet(gLoc)
+		ptrLoc := c.allocTemp(valI32)
+		lenLoc := c.allocTemp(valI32)
+		if len(v.Args) > 0 {
+			sLoc := c.allocTemp(valI64)
+			if err := c.emitExpr(v.Args[0]); err != nil {
+				return err
+			}
+			c.emitLocalSet(sLoc)
+			c.emitLocalGet(sLoc)
+			c.code.WriteByte(0xA7)
+			c.emitLocalSet(ptrLoc)
+			c.emitLocalGet(sLoc)
+			c.emitI64Const(32)
+			c.code.WriteByte(0x88)
+			c.code.WriteByte(0xA7)
+			c.emitLocalSet(lenLoc)
+		} else {
+			c.emitI32Const(0)
+			c.emitLocalSet(ptrLoc)
+			c.emitI32Const(0)
+			c.emitLocalSet(lenLoc)
+		}
+		outPtr := c.emitArenaBumpConst(4)
+		errLoc := c.allocTemp(valI32)
+		c.emitLocalGet(gLoc)
+		c.code.WriteByte(0xA7)
+		c.emitLocalGet(gLoc)
+		c.emitI64Const(32)
+		c.code.WriteByte(0x88)
+		c.code.WriteByte(0xA7)
+		c.emitI32Const(int32(v.VerbMask))
+		c.emitLocalGet(ptrLoc)
+		c.emitLocalGet(lenLoc)
+		c.emitLocalGet(outPtr)
+		c.code.WriteByte(0x10)
+		writeULEB(&c.code, uint64(idx))
+		c.emitLocalSet(errLoc)
+		// Pack Result<!usize>: low32 = err, high32 = val (u32)
+		c.emitLocalGet(outPtr)
+		c.code.Write([]byte{0x28, 0x02, 0x00}) // i32.load offset=0
+		c.code.WriteByte(0xAD)                 // i64.extend_i32_u
+		c.emitI64Const(32)
+		c.code.WriteByte(0x86) // i64.shl
+		c.emitLocalGet(errLoc)
+		c.code.WriteByte(0xAD) // i64.extend_i32_u
+		c.code.WriteByte(0x84) // i64.or
+		return nil
 	case *ir.ArrayLit:
 		return c.emitArrayLit(v)
 	case *ir.MakeEnum:
@@ -4094,7 +4245,7 @@ func usesImplicitStackAlloc(stmts []ir.Stmt, enums map[string]*ir.EnumDef) bool 
 			return
 		}
 		switch ex := e.(type) {
-		case *ir.StructLit, *ir.ArrayLit, *ir.TupleLit:
+		case *ir.StructLit, *ir.ArrayLit, *ir.TupleLit, *ir.CapAcquire, *ir.CapDelegate, *ir.CapInvoke:
 			found = true
 		case *ir.ConstNull:
 			t := ex.Type()
@@ -4235,6 +4386,10 @@ func usesImplicitStackAlloc(stmts []ir.Stmt, enums map[string]*ir.EnumDef) bool 
 			case *ir.ArenaBlock:
 				// Allocations inside an explicit ArenaBlock already restore $__kd_arena_sp!
 				walkE(s.Capacity)
+			case *ir.CapRevoke:
+				walkE(s.Grant)
+			case *ir.CapClunk:
+				walkE(s.Grant)
 			case *ir.Eval:
 				walkE(s.Expr)
 			}
@@ -4348,6 +4503,14 @@ func collectFrameSlots(fn *ir.Func, enums map[string]*ir.EnumDef, globals map[in
 			}
 		case *ir.TupleGet:
 			walkE(ex.Base)
+		case *ir.CapAcquire:
+		case *ir.CapInvoke:
+			walkE(ex.Grant)
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *ir.CapDelegate:
+			walkE(ex.Grant)
 		case *ir.MakeEnum:
 			for _, p := range ex.Payload {
 				walkE(p)
@@ -4516,6 +4679,10 @@ func collectFrameSlots(fn *ir.Func, enums map[string]*ir.EnumDef, globals map[in
 			case *ir.SendStmt:
 				walkE(s.Channel)
 				walkE(s.Val)
+			case *ir.CapRevoke:
+				walkE(s.Grant)
+			case *ir.CapClunk:
+				walkE(s.Grant)
 			case *ir.Eval:
 				walkE(s.Expr)
 			}
@@ -4549,7 +4716,7 @@ func (c *fnCompiler) emitLoadScalarFromSlot(slotLoc uint32, ty ir.Type) error {
 		c.code.WriteByte(0x28) // i32.load
 		writeULEB(&c.code, 0)
 		writeULEB(&c.code, 0)
-	case ir.TypeU64, ir.TypeI64, ir.TypeDuration, ir.TypeBytes, ir.TypeMoney, ir.TypeSlice, ir.TypeStr:
+	case ir.TypeU64, ir.TypeI64, ir.TypeDuration, ir.TypeBytes, ir.TypeMoney, ir.TypeSlice, ir.TypeStr, ir.TypeGrant:
 		c.code.WriteByte(0x29) // i64.load
 		writeULEB(&c.code, 0)
 		writeULEB(&c.code, 0)

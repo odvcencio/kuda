@@ -327,6 +327,10 @@ func (p *parser) parseAnnotatedItem(f *File, n *gts.Node) {
 		d := p.parseCapDecl(n, decl, attrs)
 		f.Caps = append(f.Caps, d)
 		f.Decls = append(f.Decls, d)
+	case "capability_decl":
+		d := p.parseCapabilityDecl(n, decl, attrs)
+		f.Capabilities = append(f.Capabilities, d)
+		f.Decls = append(f.Decls, d)
 	case "struct_decl":
 		d := p.parseStructDecl(n, decl, attrs)
 		f.Structs = append(f.Structs, d)
@@ -487,6 +491,30 @@ func (p *parser) parseTypeParams(n *gts.Node) ([]string, []TypeParam) {
 		}
 	}
 	return names, specs
+}
+
+func (p *parser) parseCapabilityDecl(outer, n *gts.Node, attrs []Attr) *CapabilityDecl {
+	name := p.w.Text(p.w.Field(n, "name"))
+	d := &CapabilityDecl{
+		Pos:    p.pos(outer),
+		EndPos: p.endPos(outer),
+		Attrs:  attrs,
+		Pub:    IsExportedName(name),
+		Name:   name,
+	}
+	for i := 0; i < n.ChildCount(); i++ {
+		c := n.Child(i)
+		if p.w.Type(c) != "cap_method" {
+			continue
+		}
+		d.Methods = append(d.Methods, CapabilityMethod{
+			Pos:    p.pos(c),
+			Name:   p.w.Text(p.w.Field(c, "name")),
+			Params: p.parseParams(p.w.Field(c, "params")),
+			Ret:    p.parseTypeRef(p.w.Field(c, "return_type")),
+		})
+	}
+	return d
 }
 
 func (p *parser) parseCapDecl(outer, n *gts.Node, attrs []Attr) *CapDecl {

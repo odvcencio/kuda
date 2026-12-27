@@ -72,6 +72,12 @@ type CheckedFile struct {
 	ClosureCalls     map[*CallExpr]*ClosureInfo
 	IterPipelines    map[*CallExpr]*iterPipelineInfo
 	IterPending      map[Expr]*iterPipelineInfo
+	CapIfaces        *capIfaceEnv
+	CapOpenerCalls   map[*CallExpr]uint32
+	CapDelegateCalls map[*CallExpr]uint32
+	CapInvokeCalls   map[*CallExpr]capInvokeInfo
+	CapRevokeCalls   map[*CallExpr]bool
+	CapClunkCalls    map[*CallExpr]bool
 	Phase15OrigFile  *File
 	WireBitLayouts   map[string]*WireBitLayout
 	UnitEnv          *UnitEnv
@@ -236,6 +242,11 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 			ClosureCalls:     make(map[*CallExpr]*ClosureInfo),
 			IterPipelines:    make(map[*CallExpr]*iterPipelineInfo),
 			IterPending:      make(map[Expr]*iterPipelineInfo),
+			CapOpenerCalls:   make(map[*CallExpr]uint32),
+			CapDelegateCalls: make(map[*CallExpr]uint32),
+			CapInvokeCalls:   make(map[*CallExpr]capInvokeInfo),
+			CapRevokeCalls:   make(map[*CallExpr]bool),
+			CapClunkCalls:    make(map[*CallExpr]bool),
 			Phase15OrigFile:  dotOrigFile,
 			WireBitLayouts:   wireLayouts,
 			UnitEnv:          unitEnv,
@@ -262,6 +273,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 	c.registerFSMSigs()
 	c.registerWireViewSigs()
 	c.registerCapSynthDecls()
+	c.checkAndRegisterCapInterfaces()
 	c.registerGradSigs()
 	c.checkConstsAndGlobals()
 	c.checkFunctions()
@@ -1353,6 +1365,9 @@ func (c *checker) resolveTypeInner(tr *TypeRef) ir.Type {
 				return c.resolveMaskTypeRef(tr)
 			}
 		}
+		if gt, ok := c.resolveGrantTypeRef(tr); ok {
+			return gt
+		}
 		if tr.Name == "Idx" && len(tr.Args) == 1 {
 			return ir.IdxOf(c.resolveType(tr.Args[0]))
 		}
@@ -1577,6 +1592,7 @@ type varBinding struct {
 	isIter       bool
 	iterConsumed bool
 	iterChain    *iterPipelineInfo
+	revoked      bool
 }
 
 type scope struct {
@@ -1754,9 +1770,14 @@ func (c *checker) checkFnBody(sig *FnSig, body *Block) {
 
 func (c *checker) checkLinearScopeExit(sc *scope) {
 	for _, b := range sc.order {
-		if b.ty.Kind == ir.TypeFid && !b.consumed && !b.deferred && !b.moved {
-			c.errf(b.pos, "KD3003", "call plan9::clunk("+b.name+") or add `defer plan9::clunk("+b.name+");` before scope exit",
-				"unconsumed linear Fid handle %q leaks at end of scope", b.name)
+		if (b.ty.Kind == ir.TypeFid || b.ty.Kind == ir.TypeGrant) && !b.consumed && !b.deferred && !b.moved {
+			if b.ty.Kind == ir.TypeGrant {
+				c.errf(b.pos, "KD3003", "call clunk("+b.name+") or add `defer clunk("+b.name+");` before scope exit",
+					"unconsumed linear Grant handle %q leaks at end of scope", b.name)
+			} else {
+				c.errf(b.pos, "KD3003", "call plan9::clunk("+b.name+") or add `defer plan9::clunk("+b.name+");` before scope exit",
+					"unconsumed linear Fid handle %q leaks at end of scope", b.name)
+			}
 		}
 	}
 }
@@ -2007,7 +2028,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 			if ce, ok := s.Expr.(*CallExpr); ok && !s.ErrOnly {
 				for _, arg := range ce.Args {
 					if id, ok := arg.(*IdentExpr); ok {
-						if b := ctx.scope.lookup(id.Name); b != nil && b.ty.Kind == ir.TypeFid {
+						if b := ctx.scope.lookup(id.Name); b != nil && (b.ty.Kind == ir.TypeFid || b.ty.Kind == ir.TypeGrant) {
 							b.deferred = true
 						}
 					}
@@ -3145,6 +3166,9 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 	if ty, depth, handled := c.checkIterCall(ex, ctx); handled {
 		return ty, depth
 	}
+	if ty, depth, handled := c.checkGrantCall(ex, ctx, expected); handled {
+		return ty, depth
+	}
 	for _, a := range ex.Args {
 		c.rejectEscapingClosure(ctx, a, "function call")
 	}
@@ -3496,7 +3520,7 @@ func (c *checker) consumeIfLinearMove(ctx *fnCheckCtx, e Expr) {
 		return
 	}
 	if id, ok := e.(*IdentExpr); ok {
-		if b := ctx.scope.lookup(id.Name); b != nil && b.ty.Kind == ir.TypeFid {
+		if b := ctx.scope.lookup(id.Name); b != nil && (b.ty.Kind == ir.TypeFid || b.ty.Kind == ir.TypeGrant) {
 			b.consumed = true
 			b.moved = true
 		}

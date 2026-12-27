@@ -486,7 +486,7 @@ func wasmValType(t ir.Type, enums map[string]*ir.EnumDef) (byte, error) {
 	case ir.TypeU64, ir.TypeI64,
 		ir.TypeU64LE, ir.TypeI64LE, ir.TypeU64BE, ir.TypeI64BE,
 		ir.TypeDuration, ir.TypeBytes, ir.TypeMoney,
-		ir.TypeSlice, ir.TypeStr, ir.TypeResult:
+		ir.TypeSlice, ir.TypeStr, ir.TypeResult, ir.TypeGrant:
 		return valI64, nil
 	case ir.TypeF32:
 		return valF32, nil
@@ -637,6 +637,50 @@ func synthesizeImplicitExterns(mod *ir.Module) []*ir.ExternDecl {
 			}
 		case *ir.TupleGet:
 			walkE(ex.Base)
+		case *ir.CapAcquire:
+			if !known["kd_grant_acquire"] {
+				known["kd_grant_acquire"] = true
+				out = append(out, &ir.ExternDecl{
+					Name: "kd_grant_acquire", ImportMod: "env", ImportName: "kd_grant_acquire",
+					Params: []ir.Local{{ID: 0, Name: "binding_id", Type: ir.TyU32}, {ID: 1, Name: "out_ptr", Type: ir.TyU32}},
+					Ret:    ir.TyI32,
+				})
+			}
+		case *ir.CapDelegate:
+			walkE(ex.Grant)
+			if !known["kd_grant_delegate"] {
+				known["kd_grant_delegate"] = true
+				out = append(out, &ir.ExternDecl{
+					Name: "kd_grant_delegate", ImportMod: "env", ImportName: "kd_grant_delegate",
+					Params: []ir.Local{
+						{ID: 0, Name: "slot", Type: ir.TyU32},
+						{ID: 1, Name: "gen", Type: ir.TyU32},
+						{ID: 2, Name: "binding_id", Type: ir.TyU32},
+						{ID: 3, Name: "out_ptr", Type: ir.TyU32},
+					},
+					Ret: ir.TyI32,
+				})
+			}
+		case *ir.CapInvoke:
+			walkE(ex.Grant)
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+			if !known["kd_grant_invoke"] {
+				known["kd_grant_invoke"] = true
+				out = append(out, &ir.ExternDecl{
+					Name: "kd_grant_invoke", ImportMod: "env", ImportName: "kd_grant_invoke",
+					Params: []ir.Local{
+						{ID: 0, Name: "slot", Type: ir.TyU32},
+						{ID: 1, Name: "gen", Type: ir.TyU32},
+						{ID: 2, Name: "verb", Type: ir.TyU32},
+						{ID: 3, Name: "ptr", Type: ir.TyU32},
+						{ID: 4, Name: "len", Type: ir.TyU32},
+						{ID: 5, Name: "out_ptr", Type: ir.TyU32},
+					},
+					Ret: ir.TyI32,
+				})
+			}
 		case *ir.MakeEnum:
 			for _, p := range ex.Payload {
 				walkE(p)
@@ -798,6 +842,26 @@ func synthesizeImplicitExterns(mod *ir.Module) []*ir.ExternDecl {
 				walkE(s.Buffer)
 			case *ir.Defer:
 				walkS(s.Body)
+			case *ir.CapRevoke:
+				walkE(s.Grant)
+				if !known["kd_grant_revoke"] {
+					known["kd_grant_revoke"] = true
+					out = append(out, &ir.ExternDecl{
+						Name: "kd_grant_revoke", ImportMod: "env", ImportName: "kd_grant_revoke",
+						Params: []ir.Local{{ID: 0, Name: "slot", Type: ir.TyU32}, {ID: 1, Name: "gen", Type: ir.TyU32}},
+						Ret:    ir.TyVoid,
+					})
+				}
+			case *ir.CapClunk:
+				walkE(s.Grant)
+				if !known["kd_grant_clunk"] {
+					known["kd_grant_clunk"] = true
+					out = append(out, &ir.ExternDecl{
+						Name: "kd_grant_clunk", ImportMod: "env", ImportName: "kd_grant_clunk",
+						Params: []ir.Local{{ID: 0, Name: "slot", Type: ir.TyU32}, {ID: 1, Name: "gen", Type: ir.TyU32}},
+						Ret:    ir.TyVoid,
+					})
+				}
 			case *ir.ArenaBlock:
 				walkE(s.Capacity)
 				walkS(s.Body)

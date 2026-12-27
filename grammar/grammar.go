@@ -114,6 +114,7 @@ func Grammar() *gg.Grammar {
 			gg.Sym("trait_decl"),
 			gg.Sym("impl_decl"),
 			gg.Sym("cap_decl"),
+			gg.Sym("capability_decl"),
 			gg.Sym("const_decl"),
 			gg.Sym("global_decl"),
 			gg.Sym("type_alias_decl"),
@@ -262,6 +263,30 @@ func Grammar() *gg.Grammar {
 		gg.Str("="),
 		gg.Field("type", gg.Sym("_type")),
 		gg.Str(";"),
+	))
+
+	// Plan 9 typed capability interface: capability ReadSamples { read(dst: []mut u8) -> !usize }
+	g.Define("capability_decl", gg.Seq(
+		gg.Str("capability"),
+		gg.Field("name", gg.Sym("identifier")),
+		gg.Str("{"),
+		gg.Optional(gg.Seq(
+			gg.Sym("_cap_methods"),
+			gg.Optional(gg.Str(";")),
+		)),
+		gg.Str("}"),
+	))
+
+	g.Define("_cap_methods", gg.Choice(
+		gg.Sym("cap_method"),
+		gg.Seq(gg.Sym("_cap_methods"), gg.Str(";"), gg.Sym("cap_method")),
+	))
+
+	g.Define("cap_method", gg.Seq(
+		gg.Field("name", gg.Sym("identifier")),
+		gg.Field("params", gg.Sym("param_list")),
+		gg.Str("->"),
+		gg.Field("return_type", gg.Sym("_type")),
 	))
 
 	// Plan 9 typed capability schema: cap ClockTree at "/clock" { file "mono": ro Duration, }

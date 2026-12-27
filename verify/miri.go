@@ -63,6 +63,8 @@ type MiriConfig struct {
 	StrictAliasing   bool
 	CheckEnumDiscrim bool
 	CopyResult       bool // copy nested values into a detached snapshot before releasing the VM
+	Namespace        *Namespace
+	Grants           *GrantTable
 }
 
 // MiriViolation describes one concrete UB or aliasing fault caught by MIRI.
@@ -140,6 +142,7 @@ type miriVM struct {
 	steps     int
 	viols     []MiriViolation
 	halted    bool
+	grants    *GrantTable
 }
 
 // EvalMIRI strictly interprets `fnName` inside `mod`, checking provenance,
@@ -173,6 +176,10 @@ func EvalMIRI(mod *ir.Module, fnName string, args []MiriValue, cfg MiriConfig) (
 		nextTag:   1,
 		nextGen:   1,
 		liveGens:  map[uint64]bool{0: true},
+		grants:    cfg.Grants,
+	}
+	if vm.grants == nil {
+		vm.grants = NewGrantTable(cfg.Namespace)
 	}
 	for _, sd := range mod.Structs {
 		vm.structs[sd.Name] = sd
@@ -453,7 +460,7 @@ func (vm *miriVM) zeroValue(ty ir.Type) MiriValue {
 		return MiriValue{Kind: MiriFloat, Float: 0, Ty: ty}
 	case ir.TypeStr:
 		return MiriValue{Kind: MiriStr, Str: "", Ty: ty}
-	case ir.TypeU8, ir.TypeU16, ir.TypeU32, ir.TypeU64, ir.TypeUsize:
+	case ir.TypeU8, ir.TypeU16, ir.TypeU32, ir.TypeU64, ir.TypeUsize, ir.TypeGrant:
 		return MiriValue{Kind: MiriUint, Uint: 0, Ty: ty}
 	case ir.TypeI8, ir.TypeI16, ir.TypeI32, ir.TypeI64, ir.TypeIsize, ir.TypeDuration, ir.TypeBytes, ir.TypeMoney:
 		return MiriValue{Kind: MiriInt, Int: 0, Ty: ty}
@@ -671,6 +678,16 @@ func (vm *miriVM) execBlock(fr *miriFrame, stmts []ir.Stmt) (MiriValue, miriFlow
 			}
 			a.initBytes[absIdx] = true
 
+		case *ir.CapRevoke:
+			gv, ok := vm.evalExpr(fr, st.Grant, st.Pos)
+			if ok {
+				vm.grants.Revoke(UnpackGrantHandle(gv.Uint))
+			}
+		case *ir.CapClunk:
+			gv, ok := vm.evalExpr(fr, st.Grant, st.Pos)
+			if ok {
+				vm.grants.Clunk(UnpackGrantHandle(gv.Uint))
+			}
 		case *ir.Eval:
 			if _, ok := vm.evalExpr(fr, st.Expr, st.Pos); !ok {
 				if fr.earlyRet != nil {
@@ -1009,6 +1026,69 @@ func (vm *miriVM) evalExpr(fr *miriFrame, e ir.Expr, pos ir.Pos) (MiriValue, boo
 			fields[key] = vm.storeSlot(MiriValue{}, ev)
 		}
 		return vm.newFieldAlloc(x.Ty, fields), true
+	case *ir.CapAcquire:
+		b := vm.mod.CapBindingByID(x.BindingID)
+		h, errno := vm.grants.Acquire(b)
+		if errno != ir.GrantErrnoOK {
+			return vm.newResultErr(MiriValue{Kind: MiriInt, Int: int64(errno), Ty: ir.TyI32}, x.Ty), true
+		}
+		var gTy ir.Type
+		if x.Ty.Elem != nil {
+			gTy = *x.Ty.Elem
+		}
+		return vm.newResultOk(MiriValue{Kind: MiriUint, Uint: h.Pack(), Ty: gTy}, x.Ty), true
+	case *ir.CapDelegate:
+		gv, ok := vm.evalExpr(fr, x.Grant, pos)
+		if !ok {
+			return MiriValue{}, false
+		}
+		b := vm.mod.CapBindingByID(x.BindingID)
+		h, errno := vm.grants.Delegate(UnpackGrantHandle(gv.Uint), b)
+		if errno != ir.GrantErrnoOK {
+			return vm.newResultErr(MiriValue{Kind: MiriInt, Int: int64(errno), Ty: ir.TyI32}, x.Ty), true
+		}
+		var gTy ir.Type
+		if x.Ty.Elem != nil {
+			gTy = *x.Ty.Elem
+		}
+		return vm.newResultOk(MiriValue{Kind: MiriUint, Uint: h.Pack(), Ty: gTy}, x.Ty), true
+	case *ir.CapInvoke:
+		gv, ok := vm.evalExpr(fr, x.Grant, pos)
+		if !ok {
+			return MiriValue{}, false
+		}
+		var buf []byte
+		var sliceAlloc *miriAlloc
+		var sliceOff int64
+		var sliceLen int64
+		if len(x.Args) > 0 {
+			av, aok := vm.evalExpr(fr, x.Args[0], pos)
+			if !aok {
+				return MiriValue{}, false
+			}
+			if a, ok := vm.allocs[av.AllocID]; ok && a != nil {
+				sliceAlloc = a
+				sliceOff = av.Offset
+				sliceLen = av.SliceLen
+				buf = make([]byte, sliceLen)
+				for i := int64(0); i < sliceLen && int(sliceOff+i) < len(a.data); i++ {
+					buf[i] = byte(a.data[sliceOff+i])
+				}
+			}
+		}
+		n, errno := vm.grants.Invoke(UnpackGrantHandle(gv.Uint), x.Verb, x.VerbMask, buf)
+		if errno != ir.GrantErrnoOK {
+			return vm.newResultErr(MiriValue{Kind: MiriInt, Int: int64(errno), Ty: ir.TyI32}, x.Ty), true
+		}
+		if sliceAlloc != nil && (x.Verb == "read" || x.Verb == "stat" || x.Verb == "watch") {
+			for i := 0; i < n && int(sliceOff+int64(i)) < len(sliceAlloc.data); i++ {
+				sliceAlloc.data[sliceOff+int64(i)] = int64(buf[i])
+				if int(sliceOff+int64(i)) < len(sliceAlloc.slots) {
+					sliceAlloc.slots[sliceOff+int64(i)] = MiriValue{Kind: MiriUint, Uint: uint64(buf[i]), Ty: ir.TyU8}
+				}
+			}
+		}
+		return vm.newResultOk(MiriValue{Kind: MiriUint, Uint: uint64(n), Ty: ir.TyUsize}, x.Ty), true
 	case *ir.TupleGet:
 		base, ok := vm.evalExpr(fr, x.Base, pos)
 		if !ok || !vm.checkInitialized(fn.Name, pos, base, "tuple base") {

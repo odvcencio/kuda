@@ -512,6 +512,19 @@ func exprHasConcurrency(ex ir.Expr) bool {
 		}
 	case *ir.TupleGet:
 		return exprHasConcurrency(x.Base)
+	case *ir.CapAcquire:
+		return false
+	case *ir.CapInvoke:
+		if exprHasConcurrency(x.Grant) {
+			return true
+		}
+		for _, a := range x.Args {
+			if exprHasConcurrency(a) {
+				return true
+			}
+		}
+	case *ir.CapDelegate:
+		return exprHasConcurrency(x.Grant)
 	case *ir.MakeEnum:
 		for _, p := range x.Payload {
 			if exprHasConcurrency(p) {

@@ -176,10 +176,10 @@ const (
 	TypeI128
 	TypeU128
 	TypeErrorSet // canonical sorted typed error set (appended to preserve TypeKind values)
-
 	// Appended portable SIMD types
-	TypeVec  // portable SIMD vector Vec<T, N>
-	TypeMask // portable SIMD mask Mask<N> (canonical 0x00 / 0xff bytes)
+	TypeVec   // portable SIMD vector Vec<T, N>
+	TypeMask  // portable SIMD mask Mask<N> (canonical 0x00 / 0xff bytes)
+	TypeGrant // linear 8-byte {slot: u32, generation: u32} capability grant handle
 )
 
 // Type represents a resolved static type in Kuda's Typed MIR.
@@ -425,6 +425,23 @@ func ErrorSetOf(key string) Type {
 	return Type{Kind: TypeErrorSet, Name: key}
 }
 
+// GrantOf constructs a linear typed capability grant handle Grant<schema, iface>.
+func GrantOf(schema, iface string) Type {
+	return Type{Kind: TypeGrant, Name: schema + ":" + iface}
+}
+
+// GrantSchema extracts the schema name from a TypeGrant.
+func GrantSchema(t Type) string {
+	s, _, _ := strings.Cut(t.Name, ":")
+	return s
+}
+
+// GrantInterface extracts the capability interface name from a TypeGrant.
+func GrantInterface(t Type) string {
+	_, i, _ := strings.Cut(t.Name, ":")
+	return i
+}
+
 // LookupPrimitive resolves a primitive or built-in type name.
 func LookupPrimitive(name string) (Type, bool) {
 	switch name {
@@ -575,6 +592,9 @@ func (t Type) String() string {
 		return fmt.Sprintf("Mask<%d>", t.ArrayLen)
 	case TypeStruct, TypeEnum, TypeErrorSet:
 		return t.Name
+	case TypeGrant:
+		s, i, _ := strings.Cut(t.Name, ":")
+		return "Grant<" + s + "," + i + ">"
 	case TypeTuple:
 		parts := make([]string, len(t.Fields))
 		for i, f := range t.Fields {
@@ -693,6 +713,8 @@ func (k TypeKind) String() string {
 		return "tuple"
 	case TypeErrorSet:
 		return "error_set"
+	case TypeGrant:
+		return "Grant"
 	default:
 		return "invalid"
 	}
@@ -809,7 +831,7 @@ func (t Type) IsSIMD() bool {
 
 // IsLinear reports whether t is a move-only linear resource handle (must be consumed).
 func (t Type) IsLinear() bool {
-	return t.Kind == TypeFid || t.Kind == TypeArena || t.Kind == TypeChan
+	return t.Kind == TypeFid || t.Kind == TypeArena || t.Kind == TypeChan || t.Kind == TypeGrant
 }
 
 // IsView reports whether t is a second-class borrowed view (&T, []T, str) that
@@ -824,7 +846,7 @@ func (t Type) Equal(o Type) bool {
 		return false
 	}
 	switch t.Kind {
-	case TypeStruct, TypeEnum, TypeErrorSet:
+	case TypeStruct, TypeEnum, TypeErrorSet, TypeGrant:
 		return t.Name == o.Name
 	case TypeTuple:
 		if len(t.Fields) != len(o.Fields) {
@@ -878,6 +900,9 @@ func TypeSizeAlign(t Type, ptrSize uint32, structs map[string]*StructDef, enums 
 		return 2, 2, true
 	case TypeU32, TypeI32, TypeF32, TypeU32LE, TypeI32LE, TypeU32BE, TypeI32BE, TypeFid, TypeIdx:
 		return 4, 4, true
+	case TypeGrant:
+		// Linear 8-byte { slot: u32, generation: u32 } handle on all targets.
+		return 8, 4, true
 	case TypeU64, TypeI64, TypeF64, TypeU64LE, TypeI64LE, TypeU64BE, TypeI64BE,
 		TypeDuration, TypeBytes, TypeMoney:
 		return 8, 8, true

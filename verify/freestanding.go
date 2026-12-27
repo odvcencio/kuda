@@ -782,6 +782,10 @@ func (sc *fsScanner) scanStmt(st ir.Stmt) fsScanState {
 	case *ir.SendStmt:
 		sc.scanExpr(s.Channel, s.Pos)
 		sc.scanExpr(s.Val, s.Pos)
+	case *ir.CapRevoke:
+		sc.scanExpr(s.Grant, s.Pos)
+	case *ir.CapClunk:
+		sc.scanExpr(s.Grant, s.Pos)
 	case *ir.Eval:
 		sc.scanExpr(s.Expr, s.Pos)
 	case *ir.HostSetProp:
@@ -830,6 +834,14 @@ func (sc *fsScanner) scanExpr(ex ir.Expr, pos ir.Pos) {
 		}
 	case *ir.TupleGet:
 		sc.scanExpr(x.Base, pos)
+	case *ir.CapAcquire:
+	case *ir.CapInvoke:
+		sc.scanExpr(x.Grant, pos)
+		for _, a := range x.Args {
+			sc.scanExpr(a, pos)
+		}
+	case *ir.CapDelegate:
+		sc.scanExpr(x.Grant, pos)
 	case *ir.MakeEnum:
 		for _, p := range x.Payload {
 			sc.scanExpr(p, pos)

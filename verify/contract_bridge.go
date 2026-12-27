@@ -518,6 +518,14 @@ func (bc *bridgeCollector) walkExpr(cs *contractState, pos ir.Pos, e ir.Expr) {
 		}
 	case *ir.TupleGet:
 		bc.walkExpr(cs, pos, ex.Base)
+	case *ir.CapAcquire:
+	case *ir.CapInvoke:
+		bc.walkExpr(cs, pos, ex.Grant)
+		for _, a := range ex.Args {
+			bc.walkExpr(cs, pos, a)
+		}
+	case *ir.CapDelegate:
+		bc.walkExpr(cs, pos, ex.Grant)
 	case *ir.MakeEnum:
 		for _, p := range ex.Payload {
 			bc.walkExpr(cs, pos, p)
@@ -801,6 +809,12 @@ func (bc *bridgeCollector) walkStmt(cs *contractState, st ir.Stmt) *contractStat
 	case *ir.SendStmt:
 		bc.walkExpr(cs, s.Pos, s.Channel)
 		bc.walkExpr(cs, s.Pos, s.Val)
+		return cs
+	case *ir.CapRevoke:
+		bc.walkExpr(cs, s.Pos, s.Grant)
+		return cs
+	case *ir.CapClunk:
+		bc.walkExpr(cs, s.Pos, s.Grant)
 		return cs
 
 	case *ir.Eval:

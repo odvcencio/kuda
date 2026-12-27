@@ -105,6 +105,14 @@ func collect(stmts []ir.Stmt, skip ir.Stmt, out, outer, addressed map[int]bool) 
 			}
 		case *ir.TupleGet:
 			walkE(x.Base)
+		case *ir.CapAcquire:
+		case *ir.CapInvoke:
+			walkE(x.Grant)
+			for _, a := range x.Args {
+				walkE(a)
+			}
+		case *ir.CapDelegate:
+			walkE(x.Grant)
 		case *ir.MakeEnum:
 			for _, p := range x.Payload {
 				walkE(p)

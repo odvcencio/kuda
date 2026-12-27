@@ -208,6 +208,17 @@ func (cg *codegen) collectReachable() {
 		case *ir.TupleGet:
 			cg.registerType(ex.Ty)
 			scanExpr(ex.Base)
+		case *ir.CapAcquire:
+			cg.registerType(ex.Ty)
+		case *ir.CapInvoke:
+			cg.registerType(ex.Ty)
+			scanExpr(ex.Grant)
+			for _, a := range ex.Args {
+				scanExpr(a)
+			}
+		case *ir.CapDelegate:
+			cg.registerType(ex.Ty)
+			scanExpr(ex.Grant)
 		case *ir.MakeEnum:
 			for _, p := range ex.Payload {
 				scanExpr(p)
@@ -381,6 +392,10 @@ func (cg *codegen) collectReachable() {
 			case *ir.SendStmt:
 				scanExpr(s.Channel)
 				scanExpr(s.Val)
+			case *ir.CapRevoke:
+				scanExpr(s.Grant)
+			case *ir.CapClunk:
+				scanExpr(s.Grant)
 			case *ir.Eval:
 				scanExpr(s.Expr)
 			}
@@ -597,6 +612,8 @@ func (cg *codegen) typeKey(t ir.Type) string {
 		return "idx"
 	case ir.TypeStruct, ir.TypeEnum:
 		return sanitizeIdent(t.Name)
+	case ir.TypeGrant:
+		return "grant"
 	case ir.TypeTuple:
 		parts := make([]string, len(t.Fields))
 		for i, ft := range t.Fields {
@@ -689,6 +706,8 @@ func (cg *codegen) goType(t ir.Type) string {
 		return "kdS_" + sanitizeIdent(t.Name)
 	case ir.TypeEnum:
 		return "kdE_" + sanitizeIdent(t.Name)
+	case ir.TypeGrant:
+		return "kdGrant"
 	case ir.TypeTuple:
 		var b strings.Builder
 		b.WriteString("struct { ")
@@ -787,6 +806,9 @@ func (cg *codegen) emitRuntime(b *strings.Builder) {
 	if cg.feat.wideInt {
 		b.WriteString(gowide.RuntimeSource)
 		b.WriteByte('\n')
+	}
+	if moduleUsesGrants(cg.mod) {
+		emitPortableGrantRuntime(b, cg.mod)
 	}
 	if cg.feat.simd {
 		b.WriteString(`type kdVec4f [4]float32
@@ -2261,6 +2283,20 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 		}
 		fe.indent(depth)
 		fmt.Fprintf(fe.b, "%s <- %s\n", ch, v)
+	case *ir.CapRevoke:
+		gv, err := fe.emitExpr(s.Grant, depth)
+		if err != nil {
+			return err
+		}
+		fe.indent(depth)
+		fmt.Fprintf(fe.b, "kdGrantRevoke(%s)\n", gv)
+	case *ir.CapClunk:
+		gv, err := fe.emitExpr(s.Grant, depth)
+		if err != nil {
+			return err
+		}
+		fe.indent(depth)
+		fmt.Fprintf(fe.b, "kdGrantClunk(%s)\n", gv)
 	case *ir.Eval:
 		v, err := fe.emitExpr(s.Expr, depth)
 		if err != nil {
@@ -2486,6 +2522,33 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 			return "", err
 		}
 		return fmt.Sprintf("(%s).F%d", base, x.Index), nil
+	case *ir.CapAcquire:
+		rt := fe.cg.goType(x.Ty)
+		return fmt.Sprintf("func() %s { _v, _e := kdGrantAcquire(%d); return %s{Val: _v, Err: _e} }()", rt, x.BindingID, rt), nil
+	case *ir.CapDelegate:
+		gv, err := fe.emitExpr(x.Grant, depth)
+		if err != nil {
+			return "", err
+		}
+		rt := fe.cg.goType(x.Ty)
+		return fmt.Sprintf("func() %s { _v, _e := kdGrantDelegate(%s, %d); return %s{Val: _v, Err: _e} }()", rt, gv, x.BindingID, rt), nil
+	case *ir.CapInvoke:
+		gv, err := fe.emitExpr(x.Grant, depth)
+		if err != nil {
+			return "", err
+		}
+		_, needMode, _ := ir.ParseCapVerb(x.Verb)
+		bufExpr := "nil"
+		if len(x.Args) > 0 {
+			bv, err := fe.emitExpr(x.Args[0], depth)
+			if err != nil {
+				return "", err
+			}
+			bufExpr = bv
+		}
+		rt := fe.cg.goType(x.Ty)
+		return fmt.Sprintf("func() %s { _v, _e := kdGrantInvoke(%s, %d, %d, %s); return %s{Val: _v, Err: _e} }()",
+			rt, gv, uint8(x.VerbMask), uint8(needMode), bufExpr, rt), nil
 	case *ir.StructLit:
 		sname := fe.cg.goType(x.Ty)
 		if sname == "" || sname == "any" {
@@ -3435,7 +3498,7 @@ func (cg *codegen) zeroVal(t ir.Type) string {
 		return `""`
 	case ir.TypeSlice, ir.TypeChan, ir.TypePtr, ir.TypeRef, ir.TypeArena, ir.TypeAny:
 		return "nil"
-	case ir.TypeOptional, ir.TypeResult, ir.TypeStruct, ir.TypeArray, ir.TypeTuple, ir.TypeVec4f, ir.TypeVec4i, ir.TypeVec16u8, ir.TypeMat4f:
+	case ir.TypeOptional, ir.TypeResult, ir.TypeStruct, ir.TypeArray, ir.TypeTuple, ir.TypeGrant, ir.TypeVec4f, ir.TypeVec4i, ir.TypeVec16u8, ir.TypeMat4f:
 		return cg.goType(t) + "{}"
 	case ir.TypeEnum:
 		if ed, ok := cg.enums[t.Name]; ok && ed.HasPayload {

@@ -11,6 +11,7 @@
   "extern"
   "uses"
   "cap"
+  "capability"
   "at"
   "file"
   "dir"
@@ -66,6 +67,8 @@
 (struct_decl name: (identifier) @type.definition)
 (enum_decl name: (identifier) @type.definition)
 (cap_decl name: (identifier) @type.definition)
+(capability_decl name: (identifier) @type.definition)
+(cap_method name: (identifier) @function.method)
 (type_alias_decl name: (identifier) @type.definition)
 
 (fn_decl name: (identifier) @function)

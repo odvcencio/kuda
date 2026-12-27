@@ -26,7 +26,8 @@ const (
 	KindEnum   DeclKind = "enum"
 	KindTrait  DeclKind = "trait"
 	KindImpl   DeclKind = "impl"
-	KindCap    DeclKind = "cap"
+	KindCap        DeclKind = "cap"
+	KindCapability DeclKind = "capability"
 	KindConst  DeclKind = "const"
 	KindGlobal DeclKind = "var"
 	KindAlias  DeclKind = "type"
@@ -245,6 +246,8 @@ func (d *DeclHIR) FormatSignature() string {
 		return "impl" + tp + " " + d.TraitName
 	case KindCap:
 		return "cap " + d.Name
+	case KindCapability:
+		return "capability " + d.Name
 	case KindConst, KindGlobal, KindAlias:
 		if d.ExplicitRet != "" {
 			return string(d.Kind) + " " + d.Name + tp + ": " + d.ExplicitRet
@@ -643,6 +646,8 @@ func nodeDeclKind(typ string) (DeclKind, bool) {
 		return KindImpl, true
 	case "cap_decl":
 		return KindCap, true
+	case "capability_decl":
+		return KindCapability, true
 	case "const_decl":
 		return KindConst, true
 	case "global_decl":

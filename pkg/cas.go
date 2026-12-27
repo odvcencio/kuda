@@ -454,6 +454,14 @@ func collectFuncDeps(fn *ir.Func) (callees, structs, enums []string) {
 			scanExpr(x.Base)
 		case *ir.ResultPayload:
 			scanExpr(x.Base)
+		case *ir.CapAcquire:
+		case *ir.CapInvoke:
+			scanExpr(x.Grant)
+			for _, a := range x.Args {
+				scanExpr(a)
+			}
+		case *ir.CapDelegate:
+			scanExpr(x.Grant)
 		case *ir.Call:
 			if !x.IsExtern && x.FuncName != "" && x.FuncName != fn.Name {
 				calleeSet[x.FuncName] = true
@@ -545,6 +553,10 @@ func collectFuncDeps(fn *ir.Func) (callees, structs, enums []string) {
 			case *ir.SendStmt:
 				scanExpr(s.Channel)
 				scanExpr(s.Val)
+			case *ir.CapRevoke:
+				scanExpr(s.Grant)
+			case *ir.CapClunk:
+				scanExpr(s.Grant)
 			case *ir.Eval:
 				scanExpr(s.Expr)
 			}
@@ -804,6 +816,14 @@ func casHashStmts(b *strings.Builder, stmts []ir.Stmt) {
 			b.WriteByte(',')
 			casHashExpr(b, s.Val)
 			b.WriteString(");")
+		case *ir.CapRevoke:
+			b.WriteString("CREV(")
+			casHashExpr(b, s.Grant)
+			b.WriteString(");")
+		case *ir.CapClunk:
+			b.WriteString("CCLK(")
+			casHashExpr(b, s.Grant)
+			b.WriteString(");")
 		case *ir.Eval:
 			b.WriteString("EV(")
 			casHashExpr(b, s.Expr)
@@ -892,6 +912,20 @@ func casHashExpr(b *strings.Builder, e ir.Expr) {
 		b.WriteString("TG(")
 		casHashExpr(b, x.Base)
 		fmt.Fprintf(b, ".%d@%d)", x.Index, x.Offset)
+	case *ir.CapAcquire:
+		fmt.Fprintf(b, "CACQ(%d,%s)", x.BindingID, x.Ty)
+	case *ir.CapInvoke:
+		fmt.Fprintf(b, "CINV(%s,%d,", x.Verb, x.VerbMask)
+		casHashExpr(b, x.Grant)
+		for _, a := range x.Args {
+			b.WriteByte(',')
+			casHashExpr(b, a)
+		}
+		b.WriteByte(')')
+	case *ir.CapDelegate:
+		fmt.Fprintf(b, "CDEL(%d,", x.BindingID)
+		casHashExpr(b, x.Grant)
+		b.WriteByte(')')
 	case *ir.MakeEnum:
 		fmt.Fprintf(b, "ME(%s::%s=%d(", x.EnumName, x.Variant, x.Tag)
 		for _, p := range x.Payload {

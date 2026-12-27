@@ -818,6 +818,30 @@ func (l *kdImportLinker) ensureFunc(alias, fnName string) (string, *ir.Func, err
 			cp := *x
 			cp.Base = base
 			return &cp, nil
+		case *ir.CapAcquire:
+			cp := *x
+			return &cp, nil
+		case *ir.CapDelegate:
+			g, err := remapExpr(x.Grant)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Grant = g
+			return &cp, nil
+		case *ir.CapInvoke:
+			g, err := remapExpr(x.Grant)
+			if err != nil {
+				return nil, err
+			}
+			args, err := remapExprs(x.Args)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Grant = g
+			cp.Args = args
+			return &cp, nil
 		case *ir.TagOf:
 			v, err := remapExpr(x.Val)
 			if err != nil {

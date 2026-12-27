@@ -222,6 +222,9 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 	if len(workMod.Data) > 0 {
 		e.emitRodata(&b)
 	}
+	if moduleUsesGrants(workMod) {
+		emitGrantRuntime(&b, workMod)
+	}
 
 	// Emit forward struct declarations + primitive-independent slice/opt/res typedefs
 	// so structs containing slice/opt/res fields (and slices of structs) compile in order.
@@ -459,6 +462,8 @@ func (e *emitter) typeKey(t ir.Type) string {
 		return ir.VecCTypeName(t)
 	case ir.TypeFid:
 		return "fid"
+	case ir.TypeGrant:
+		return "grant"
 	case ir.TypeArena:
 		return "arena"
 	case ir.TypeIdx:
@@ -597,6 +602,8 @@ func (e *emitter) cType(t ir.Type) string {
 		return ir.VecCTypeName(t)
 	case ir.TypeFid:
 		return "kd_fid_t"
+	case ir.TypeGrant:
+		return "kd_grant_t"
 	case ir.TypeArena:
 		return "kd_arena_t"
 	case ir.TypeIdx:
@@ -799,6 +806,17 @@ func (e *emitter) scanExprForTypes(ex ir.Expr) {
 	case *ir.TupleGet:
 		e.registerType(x.Ty)
 		e.scanExprForTypes(x.Base)
+	case *ir.CapAcquire:
+		e.registerType(x.Ty)
+	case *ir.CapInvoke:
+		e.registerType(x.Ty)
+		e.scanExprForTypes(x.Grant)
+		for _, a := range x.Args {
+			e.scanExprForTypes(a)
+		}
+	case *ir.CapDelegate:
+		e.registerType(x.Ty)
+		e.scanExprForTypes(x.Grant)
 	case *ir.MakeEnum:
 		for _, p := range x.Payload {
 			e.scanExprForTypes(p)
@@ -943,6 +961,10 @@ func (e *emitter) scanStmtsForTypes(stmts []ir.Stmt) {
 		case *ir.SendStmt:
 			e.scanExprForTypes(s.Channel)
 			e.scanExprForTypes(s.Val)
+		case *ir.CapRevoke:
+			e.scanExprForTypes(s.Grant)
+		case *ir.CapClunk:
+			e.scanExprForTypes(s.Grant)
 		case *ir.Eval:
 			e.scanExprForTypes(s.Expr)
 		}
@@ -994,6 +1016,14 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 			}
 		case *ir.TupleGet:
 			scanExpr(x.Base)
+		case *ir.CapAcquire:
+		case *ir.CapInvoke:
+			scanExpr(x.Grant)
+			for _, a := range x.Args {
+				scanExpr(a)
+			}
+		case *ir.CapDelegate:
+			scanExpr(x.Grant)
 		case *ir.MakeEnum:
 			for _, p := range x.Payload {
 				scanExpr(p)
@@ -2041,6 +2071,8 @@ func (e *emitter) zeroValue(t ir.Type) string {
 		return "0.0"
 	case ir.TypeFid:
 		return "KD_FID_NONE"
+	case ir.TypeGrant:
+		return "((kd_grant_t){0u, 0u})"
 	case ir.TypeIdx:
 		return "KD_IDX_NONE"
 	case ir.TypePtr, ir.TypeRef, ir.TypeAny, ir.TypeChan:
@@ -2781,6 +2813,22 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		fmt.Fprintf(b, "%s(void)%s_send(%s, %s);\n", ind, pfx, ch, val)
 		return nil
 
+	case *ir.CapRevoke:
+		gv, err := e.emitExpr(s.Grant)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(b, "%skd_grant_revoke(%s);\n", ind, gv)
+		return nil
+
+	case *ir.CapClunk:
+		gv, err := e.emitExpr(s.Grant)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(b, "%skd_grant_clunk(%s);\n", ind, gv)
+		return nil
+
 	case *ir.Eval:
 		if s.Expr == nil {
 			return nil
@@ -3086,6 +3134,40 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 			return "", err
 		}
 		return fmt.Sprintf("((%s).f%d)", baseStr, x.Index), nil
+
+	case *ir.CapAcquire:
+		e.tmpSeq++
+		tmp := fmt.Sprintf("_kd_ga_%d", e.tmpSeq)
+		return fmt.Sprintf("({ kd_res_grant_t %s = kd_grant_acquire(%du); (%s){ .err = %s.err, .val = %s.val }; })", tmp, x.BindingID, e.cType(x.Ty), tmp, tmp), nil
+
+	case *ir.CapDelegate:
+		gv, err := e.emitExpr(x.Grant)
+		if err != nil {
+			return "", err
+		}
+		e.tmpSeq++
+		tmp := fmt.Sprintf("_kd_gd_%d", e.tmpSeq)
+		return fmt.Sprintf("({ kd_res_grant_t %s = kd_grant_delegate(%s, %du); (%s){ .err = %s.err, .val = %s.val }; })", tmp, gv, x.BindingID, e.cType(x.Ty), tmp, tmp), nil
+
+	case *ir.CapInvoke:
+		gv, err := e.emitExpr(x.Grant)
+		if err != nil {
+			return "", err
+		}
+		_, needMode, _ := ir.ParseCapVerb(x.Verb)
+		ptrExpr, lenExpr := "NULL", "(size_t)0"
+		if len(x.Args) > 0 {
+			av, err := e.emitExpr(x.Args[0])
+			if err != nil {
+				return "", err
+			}
+			ptrExpr = fmt.Sprintf("(uint8_t *)(%s).ptr", av)
+			lenExpr = fmt.Sprintf("(%s).len", av)
+		}
+		e.tmpSeq++
+		tmp := fmt.Sprintf("_kd_gi_%d", e.tmpSeq)
+		return fmt.Sprintf("({ kd_res_grant_sz_t %s = kd_grant_invoke(%s, %du, %du, %s, %s); (%s){ .err = %s.err, .val = %s.val }; })",
+			tmp, gv, uint8(x.VerbMask), uint8(needMode), ptrExpr, lenExpr, e.cType(x.Ty), tmp, tmp), nil
 
 	case *ir.StructLit:
 		sd := e.structsByNam[x.StructName]

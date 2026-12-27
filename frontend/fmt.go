@@ -170,6 +170,25 @@ func (f *formatter) formatDecl(d Decl) {
 		f.indent--
 		f.b.WriteString("}\n")
 
+	case *CapabilityDecl:
+		f.formatAttrs(x.Attrs)
+		fmt.Fprintf(&f.b, "capability %s {\n", x.Name)
+		f.indent++
+		for i, m := range x.Methods {
+			f.writeIndent()
+			var ps []string
+			for _, p := range m.Params {
+				ps = append(ps, p.Name+": "+p.TypeRef.String())
+			}
+			semi := ";"
+			if i == len(x.Methods)-1 {
+				semi = ""
+			}
+			fmt.Fprintf(&f.b, "%s(%s) -> %s%s\n", m.Name, strings.Join(ps, ", "), m.Ret.String(), semi)
+		}
+		f.indent--
+		f.b.WriteString("}\n")
+
 	case *StructDecl:
 		f.formatAttrs(x.Attrs)
 		if x.IsLinear {
