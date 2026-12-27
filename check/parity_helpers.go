@@ -132,61 +132,6 @@ func checkStmtsDiverges(stmts []*StmtHIR) bool {
 	return false
 }
 
-func checkParForRacesHIR(fs *StmtHIR, outer map[string]string, emit func(string, int, int, string, string)) {
-	idxVar := fs.Name
-	if fs.IndexName != "" {
-		idxVar = fs.IndexName
-	}
-	local := map[string]bool{fs.Name: true}
-	if fs.IndexName != "" {
-		local[fs.IndexName] = true
-	}
-	var walk func(stmts []*StmtHIR)
-	walk = func(stmts []*StmtHIR) {
-		for _, s := range stmts {
-			switch s.Kind {
-			case StmtLet:
-				local[s.Name] = true
-			case StmtAssign:
-				tgt := s.Target
-				for tgt != nil && tgt.Kind == ExprField {
-					tgt = tgt.Left
-				}
-				if tgt == nil {
-					continue
-				}
-				if tgt.Kind == ExprIdent {
-					if _, isOuter := outer[tgt.Name]; isOuter && !local[tgt.Name] {
-						emit("KD3007", s.Line, s.Col,
-							fmt.Sprintf("data race in `par for`: plain write to captured outer variable %q", tgt.Name),
-							"use atomic.* or write to an index keyed by the loop variable")
-					}
-				} else if tgt.Kind == ExprIndex && tgt.Left != nil && tgt.Left.Kind == ExprIdent {
-					if _, isOuter := outer[tgt.Left.Name]; isOuter && !local[tgt.Left.Name] {
-						if tgt.Right == nil || tgt.Right.Kind != ExprIdent || tgt.Right.Name != idxVar {
-							emit("KD3007", s.Line, s.Col,
-								fmt.Sprintf("data race in `par for`: non-loop-keyed write to outer array %q", tgt.Left.Name),
-								"index outer arrays strictly by loop index `"+idxVar+"` inside `par for`")
-						}
-					}
-				}
-			case StmtGuard, StmtWhile, StmtFor, StmtArena, StmtRfork, StmtDefer, StmtPar:
-				walk(s.Body)
-			case StmtAlt:
-				for _, arm := range s.Body {
-					walk(arm.Body)
-				}
-			case StmtExpr:
-				if s.Expr != nil && s.Expr.Kind == ExprIf {
-					walk(s.Expr.Then)
-					walk(s.Expr.Else)
-				}
-			}
-		}
-	}
-	walk(fs.Body)
-}
-
 func lookupBuiltinMethodReturn(recvTy, method, expected string) (string, bool) {
 	if strings.HasPrefix(recvTy, "?") {
 		switch method {

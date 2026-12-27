@@ -2687,6 +2687,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 					}
 				}
 				want := eval(s.Target, "")
+				if borrows.parallel != nil {
+					borrows.checkParallelStore(s)
+				}
 				borrows.checkMutableByteIndex(s.Target)
 				got := eval(s.Expr, want)
 				borrows.store(s, want)
@@ -2758,6 +2761,10 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 				}
 			case StmtBreak, StmtContinue:
 			case StmtFor:
+				if s.IndexName != "" && s.IndexName == s.Name {
+					emit("KD2001", s.Line, s.Col, "duplicate loop binding "+s.Name, "give the index and element different names")
+					continue
+				}
 				itTy := ""
 				if s.Target == nil {
 					iterTy := unwrapRefPtr(eval(s.Expr, ""))
@@ -2791,8 +2798,11 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 						itTy = endTy
 					}
 				}
-				if s.IsPar {
-					checkParForRacesHIR(s, scope, emit)
+				mutItem, hadMutItem := mutScope[s.Name]
+				mutIndex, hadMutIndex := mutScope[s.IndexName]
+				mutScope[s.Name] = false
+				if s.IndexName != "" {
+					mutScope[s.IndexName] = false
 				}
 				prevIdx, hadIdx := scope[s.IndexName]
 				if s.IndexName != "" {
@@ -2812,14 +2822,33 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 				if s.IndexName != "" {
 					borrows.bindings[s.IndexName] = frontend.NewBorrowBinding(s.IndexName, borrows.level, frontend.BorrowValue{}, nil, false)
 				}
+				parent := borrows.parallel
+				if s.IsPar {
+					key := s.IndexName
+					if s.Target != nil {
+						key = s.Name
+					}
+					borrows.parallel = frontend.NewParallelLoop(parent, borrows.level, borrows.bindings[key])
+				}
 				checkInner(s.Body)
+				borrows.parallel = parent
 				leave()
 				if had {
 					scope[s.Name] = prev
 				} else {
 					delete(scope, s.Name)
 				}
+				if hadMutItem {
+					mutScope[s.Name] = mutItem
+				} else {
+					delete(mutScope, s.Name)
+				}
 				if s.IndexName != "" {
+					if hadMutIndex {
+						mutScope[s.IndexName] = mutIndex
+					} else {
+						delete(mutScope, s.IndexName)
+					}
 					if hadIdx {
 						scope[s.IndexName] = prevIdx
 					} else {
