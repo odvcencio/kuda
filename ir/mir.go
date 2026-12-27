@@ -13,7 +13,7 @@ const (
 )
 
 // CapMode represents a Plan 9 capability access mode in the mode lattice:
-// none < stat < ro, wo < rw < ctl.
+// none < stat < ro, wo < rw < ctl (and exec is orthogonal, subsumed only by exec or ctl).
 type CapMode uint8
 
 const (
@@ -23,6 +23,7 @@ const (
 	CapWO
 	CapRW
 	CapCtl
+	CapExec
 )
 
 func ParseCapMode(s string) (CapMode, bool) {
@@ -39,6 +40,8 @@ func ParseCapMode(s string) (CapMode, bool) {
 		return CapRW, true
 	case "ctl":
 		return CapCtl, true
+	case "exec":
+		return CapExec, true
 	default:
 		return CapNone, false
 	}
@@ -58,6 +61,8 @@ func (m CapMode) String() string {
 		return "rw"
 	case CapCtl:
 		return "ctl"
+	case CapExec:
+		return "exec"
 	default:
 		return "none"
 	}

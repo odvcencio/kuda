@@ -147,6 +147,10 @@ func EmitFreestandingC23(mod *ir.Module, opts FreestandingOptions) ([]byte, erro
 		b.WriteString("#define KD_NO_SOCKETS 1\n")
 		emitNetIORuntime(&b)
 	}
+	if feat.needProcExec {
+		b.WriteString("#define KD_NO_PROC 1\n")
+		emitProcExecRuntime(&b)
+	}
 
 	if len(workMod.Data) > 0 {
 		e.emitRodata(&b)

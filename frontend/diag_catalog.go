@@ -995,7 +995,7 @@ var diagCatalog = []DiagDoc{
 		Summary:     "A `cap` entry or `uses /path:mode` clause declared a mode outside the Plan 9 permission lattice.",
 		BadExample:  "pkg app\nfunc read_cfg() uses /fs:admin {}\n",
 		GoodExample: "pkg app\nfunc read_cfg() uses /fs:ro {}\n",
-		Remediation: "Use a valid capability mode from the lattice: `none`, `stat`, `ro`, `wo`, `rw`, or `ctl`.",
+		Remediation: "Use a valid capability mode from the lattice: `none`, `stat`, `ro`, `wo`, `rw`, `ctl`, or `exec`.",
 	},
 	{
 		Code:        "KD4201",

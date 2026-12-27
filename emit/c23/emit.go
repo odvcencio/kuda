@@ -207,7 +207,7 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 		switch {
 		case opts.FiberStackBytes <= 0:
 			opts.FiberStackBytes = minimum
-			if feat.needDurableFS || feat.needNetIO {
+			if feat.needDurableFS || feat.needNetIO || feat.needProcExec {
 				opts.FiberStackBytes = 32768
 			}
 		case feat.pathScratch > 0 && opts.FiberStackBytes < minimum:
@@ -1119,6 +1119,8 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 				x.FuncName == "net.accept_timeout", x.FuncName == "net.dial", x.FuncName == "net.read",
 				x.FuncName == "net.read_timeout", x.FuncName == "net.write", x.FuncName == "net.close":
 				feat.needNetIO = true
+			case procPrimitive(x.FuncName):
+				feat.needProcExec = true
 			case strings.HasPrefix(x.FuncName, "atomic::"),
 				strings.HasPrefix(x.FuncName, "cancel::"),
 				x.FuncName == "os::cpu_count", x.FuncName == "par::cpu_count", x.FuncName == "sys::cpu_count", x.FuncName == "cpu::count":
@@ -4381,6 +4383,10 @@ func (e *emitter) emitCallArgs(x *ir.Call, args []string) (string, error) {
 		"net.dial_timeout", "net.write_timeout", "net.shutdown", "net.peer_addr", "net.udp_bind",
 		"net.udp_send_to", "net.udp_recv_from", "net.poll", "rand.fill":
 		return e.emitNetPrimitive(x, args), nil
+	case "proc::run", "proc.run":
+		if e.feat.needProcExec && len(args) == 6 {
+			return e.emitProcRunCall(x, args), nil
+		}
 	case "net::close", "net.close":
 		if e.feat.needNetIO && len(args) == 1 {
 			return fmt.Sprintf("kd_net_close((int32_t)(%s))", args[0]), nil
