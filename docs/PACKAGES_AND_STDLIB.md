@@ -230,6 +230,46 @@ wrist limit passes to the forearm up to its own allowance. Weight zero keeps
 the animation, even outside the limits. Weight one applies the full correction.
 An invalid target or a direction shorter than 1e-6 leaves the animation alone.
 
+### Animate a spring tip
+
+Keep a `gfx3d.SpringTip` per swinging joint. After posing the parent, pass
+the joint position, animated rest direction and nearby spheres in world
+space. Use the returned position to turn the joint from its animated pose.
+
+```go
+p := gfx3d.SpringParams{
+    Length: .35, Stiffness: 5, Drag: .36, Radius: .03,
+    Force: [3]float64{0, -6.4, 0},
+}
+var spring gfx3d.SpringTip
+// Each simulation tick, after refreshing root, rest and jointWorld
+spheres := []gfx3d.SpringSphere{{Center: center, Radius: .12}}
+tip, ok := spring.Step(root, rest, p, spheres, 1.0/30)
+if ok {
+    dir := [3]float64{tip[0]-root[0], tip[1]-root[1], tip[2]-root[2]}
+    jointWorld = gfx3d.Quat64FromTo(rest, dir, 1).Mul(jointWorld).Normalize()
+}
+```
+
+Use a fixed step in seconds. Drag removes a fraction of the prior tip
+displacement per 1/60 second. Each step adds the animated unit direction
+times `Stiffness * Length * dt` and the world vector `Force * dt`, then
+restores the segment length. Copy the state to checkpoint a replay.
+Call `Reset` before teleporting or starting a new sequence.
+
+The first step and changes of length start with zero velocity. Positive
+stiffness biases that starting position by `Force / (1 + 60 * Stiffness)`
+before projection. A zero time step at a moved root also initializes there.
+At an unchanged root it previews contacts without changing the history.
+
+Pass nil for free motion or a short list of nearby spheres. Contacts
+constrain the tip only. The solver checks individual contact circles and
+their intersections, keeping the first equal-distance solution in list
+order. If the spheres leave no room, `Step` returns the unconstrained tip
+and `false`. Invalid inputs return the zero vector and `false`. Neither
+failure changes the state. Use finite inputs, length and rest magnitude
+at least 1e-6, drag in [0, 1] and nonnegative stiffness, time and radii.
+
 ### Updating existing projects
 
 1. Change imports for the seven application modules to `x.<name>`. Calls using the short name stay the same.
