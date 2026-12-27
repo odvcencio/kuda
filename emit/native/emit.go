@@ -25,9 +25,10 @@ type layout struct {
 	params []int
 }
 type routine struct {
-	fn    *ir.Func
-	entry label
-	block layout
+	fn      *ir.Func
+	entry   label
+	block   layout
+	extents map[int]objectExtent
 }
 type compiler struct {
 	*assembler

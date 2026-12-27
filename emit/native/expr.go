@@ -384,6 +384,9 @@ func (g *compiler) fieldAddr(base ir.Expr, name string) ir.Type {
 }
 
 func (g *compiler) bounds(base ir.Expr) (ptr, length int, elem ir.Type) {
+	if base.Type().Kind == ir.TypePtr {
+		return g.objectBounds(base)
+	}
 	t := g.place(base)
 	switch t.Kind {
 	case ir.TypeArray:
@@ -411,7 +414,7 @@ func (g *compiler) bounds(base ir.Expr) (ptr, length int, elem ir.Type) {
 func (g *compiler) indexAddr(base, index ir.Expr, elided bool) ir.Type {
 	ptr, n, el := g.bounds(base)
 	g.value(index)
-	if !elided {
+	if !elided || base.Type().Kind == ir.TypePtr {
 		g.reload(b, n)
 		g.cmp(a, b)
 		g.branch(aboveEq, &g.trap)
@@ -536,4 +539,94 @@ func (g *compiler) variant(v *ir.MakeEnum, out int) {
 		}
 		g.assign(arg, out+off, f.Type)
 	}
+}
+
+// A raw pointer carries no length in the ABI. Keep a compile-time extent
+// only for storage reached through a typed address and immutable copies.
+// Pointer casts may change the stride, never the byte extent or permissions.
+type objectExtent struct {
+	bytes   int
+	mutable bool
+}
+
+func (g *compiler) extent(x ir.Expr) (objectExtent, bool) {
+	switch v := x.(type) {
+	case *ir.LocalGet:
+		n, ok := g.fn.extents[v.LocalID]
+		return n, ok
+	case *ir.Unary:
+		if v.Op == "&" || v.Op == "&mut" {
+			n := objectExtent{bytes: g.size(v.Operand.Type()), mutable: v.Op == "&mut"}
+			if !g.provenPlace(v.Operand, n.mutable) {
+				return objectExtent{}, false
+			}
+			return n, true
+		}
+	case *ir.Cast:
+		if pointer(v.DstTy) && pointer(v.Src.Type()) {
+			n, ok := g.extent(v.Src)
+			n.mutable = n.mutable && v.DstTy.Mutable
+			return n, ok
+		}
+	}
+	return objectExtent{}, false
+}
+
+// Taking an address of a subobject must not manufacture storage. In
+// particular, a cast to *Wide followed by &p.tail is valid only when the
+// original allocation contains a complete Wide.
+func (g *compiler) provenPlace(x ir.Expr, write bool) bool {
+	switch v := x.(type) {
+	case *ir.FieldGet:
+		if pointer(v.Base.Type()) {
+			return g.provenPointee(v.Base, write)
+		}
+		return g.provenPlace(v.Base, write)
+	case *ir.IndexGet:
+		// indexAddr checks the actual index against the complete elements.
+		if pointer(v.Base.Type()) {
+			return g.provenPointee(v.Base, write)
+		}
+		return g.provenPlace(v.Base, write)
+	case *ir.Unary:
+		if v.Op == "*" {
+			return g.provenPointee(v.Operand, write)
+		}
+	}
+	return true
+}
+
+func (g *compiler) provenPointee(x ir.Expr, write bool) bool {
+	t := x.Type()
+	if t.Elem == nil || write && !t.Mutable {
+		return false
+	}
+	n, known := g.extent(x)
+	if !known {
+		return t.Kind == ir.TypeRef
+	}
+	return n.bytes >= g.size(*t.Elem) && (!write || n.mutable)
+}
+
+func (g *compiler) objectBounds(base ir.Expr) (ptr, length int, elem ir.Type) {
+	extent, ok := g.extent(base)
+	t := base.Type()
+	if !ok || t.Elem == nil {
+		g.fail("cannot prove storage extent for %s indexing, pass a slice with a length", t)
+	}
+	if t.Mutable && !extent.mutable {
+		g.fail("cannot make a mutable pointer to read-only storage")
+	}
+	elem = *t.Elem
+	stride := g.size(elem)
+	if stride == 0 {
+		g.fail("cannot index pointer to zero-sized %s", elem)
+	}
+	g.value(base)
+	g.test(a)
+	g.branch(equal, &g.trap)
+	ptr = g.save(a)
+	g.imm(a, uint64(extent.bytes/stride))
+	length = g.save(a)
+	return
 }

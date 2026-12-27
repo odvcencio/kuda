@@ -39,7 +39,16 @@ func (g *compiler) statement(s ir.Stmt) {
 	switch v := s.(type) {
 	case *ir.LocalSet:
 		off := g.local(v.LocalID)
-		t := g.fn.fn.LocalByID(v.LocalID).Type
+		local := g.fn.fn.LocalByID(v.LocalID)
+		t := local.Type
+		if pointer(t) && !local.Mutable && !local.IsParam {
+			if extent, ok := g.extent(v.Val); ok {
+				if g.fn.extents == nil {
+					g.fn.extents = make(map[int]objectExtent)
+				}
+				g.fn.extents[v.LocalID] = extent
+			}
+		}
 		if v.Val == nil {
 			g.zero(off, t)
 			return
@@ -64,6 +73,9 @@ func (g *compiler) statement(s ir.Stmt) {
 		t := g.fieldAddr(v.Base, v.Field)
 		g.storePlace(v.Val, t)
 	case *ir.IndexSet:
+		if bt := v.Base.Type(); bt.Kind == ir.TypePtr && !bt.Mutable {
+			g.fail("cannot write through read-only pointer %s", bt)
+		}
 		t := g.indexAddr(v.Base, v.Index, v.CheckElided)
 		g.storePlace(v.Val, t)
 	case *ir.MemStore:
