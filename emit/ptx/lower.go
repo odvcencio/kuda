@@ -57,6 +57,12 @@ func (k *kernel) address(base, index ir.Expr, field string, write bool) (string,
 }
 
 func (k *kernel) access(x *ir.IndexGet, field string) (string, error) {
+	if p, ok := k.grouped.(*topKPlan); ok {
+		if field != "" {
+			return "", fmt.Errorf("top-k requires a scalar f32 load")
+		}
+		return p.match.load(x, k.index)
+	}
 	if k.row != nil {
 		return k.row.load(k, x, field)
 	}

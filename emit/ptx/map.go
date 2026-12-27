@@ -69,8 +69,8 @@ func (a mapArg) name(i int) string {
 		return "kd_batch"
 	case "%cols":
 		return "kd_cols"
-	case "%n":
-		return "kd_n"
+	case "%n", "%k":
+		return "kd_" + a.reg[1:]
 	}
 	return fmt.Sprintf("kd_arg%d", i)
 }
