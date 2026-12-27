@@ -364,8 +364,10 @@ bits selected by a `u32` scalar. These operations preserve the requested
 bits through integer loads and stores. Unsigned addition, subtraction and
 multiplication wrap modulo 2³². For example, `counter[i] = counter[i] + 1u32`
 increments each word independently and takes `0xffffffffu32` to zero.
-Division, remainder, shifts and conversions between `u32` and `f32` are
-outside this elementwise subset.
+A left shift takes a constant `u32` count from 0 through 31. This includes
+shifts generated when the optimizer replaces multiplication by a power
+of two. Division, remainder, variable shifts, right shifts and conversions
+between `u32` and `f32` are outside this elementwise subset.
 
 The compiler rejects other indices, calls, unsupported attributes and
 nonlocal control flow. PTX builds cannot use `--attest`, `--profile` or `--emit-abi`.

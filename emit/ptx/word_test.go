@@ -136,12 +136,48 @@ func roll(input: []u32, stride: u32, pad: u32, output: []mut u32) {
 	}
 }
 
+func TestWordMultiplyByPowerOfTwo(t *testing.T) {
+	const src = `pkg multiply
+@export("scale")
+func scale(x: []u32, out: []mut u32) {
+    par for i in 0..out.len {
+        out[i] = PRODUCT
+    }
+}`
+	for _, tc := range []struct{ multiplier, shift string }{{"2u32", "1"}, {"0x80000000u32", "31"}} {
+		for _, product := range []string{"x[i] * " + tc.multiplier, tc.multiplier + " * x[i]"} {
+			mod := compile(t, strings.Replace(src, "PRODUCT", product, 1))
+			for _, optimized := range []bool{false, true} {
+				if optimized {
+					ir.OptimizeModule(mod, ir.OptOptions{})
+				}
+				code, err := ptx.EmitWithGroups(mod, "sm_75", 5)
+				if err != nil {
+					t.Fatalf("%s optimized=%t: %v", product, optimized, err)
+				}
+				for _, entry := range strings.Split(code, ".visible .entry ")[1:] {
+					if optimized {
+						_, tail, ok := strings.Cut(entry, "shl.b32 %word")
+						if !ok || !strings.HasSuffix(strings.SplitN(tail, "\n", 2)[0], ", "+tc.shift+";") {
+							t.Fatalf("expected shift %s for %s in %s", tc.shift, product, entry)
+						}
+					} else if !strings.Contains(entry, "mul.lo.u32 %word") {
+						t.Fatalf("expected multiply for %s in %s", product, entry)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestRejectUnsupportedWordMaps(t *testing.T) {
 	for _, c := range []struct{ from, to, want string }{
 		{"out[i] = x[i]", "out[i] = x[0]", "loop index"},
 		{"src[i] & mask", "src[i] % mask", "unsupported u32 operator"},
 		{"src[i] & mask", "src[i] / mask", "unsupported u32 operator"},
 		{"src[i] & mask", "src[i] >> mask", "unsupported u32 operator"},
+		{"src[i] & mask", "src[i] << mask", "constant u32 left shift"},
+		{"src[i] & mask", "src[i] << 32u32", "constant u32 left shift"},
 	} {
 		mod := compile(t, strings.Replace(wordMaps, c.from, c.to, 1))
 		if text, err := ptx.EmitWithGroups(mod, "sm_80", 4); err == nil || !strings.Contains(err.Error(), c.want) || text != "" {
