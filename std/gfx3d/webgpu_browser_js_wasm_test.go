@@ -4,7 +4,6 @@ import (
 	"errors"
 	"syscall/js"
 	"testing"
-	"time"
 )
 
 // Use JavaScript objects backed by Go methods under go_js_wasm_exec.
@@ -170,12 +169,12 @@ func TestBrowserWGPUDeviceLost(t *testing.T) {
 	_, err := p.Replay(meshFrame(t, m, 1, true, true, 1, 1))
 	gpuCheck(t, err)
 	s.lost.Invoke(map[string]any{"message": "lost"})
-	deadline := time.Now().Add(time.Second)
-	for p.Err() == nil && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if p.Err() == nil || s.count("destroy") != 5 || p.Reset(2) == nil {
-		t.Fatal("device loss did not invalidate the player")
+	// Err latches before the nested destroy callbacks finish. Wait for the
+	// loss promise reaction to return before checking its cleanup.
+	flushWebGPUPromises(t)
+	loss, destroys, reset := p.Err(), s.count("destroy"), p.Reset(2)
+	if loss == nil || loss.Error() != "WebGPU device lost: lost" || destroys != 5 || reset != loss {
+		t.Fatalf("device loss: err=%v destroys=%d reset=%v", loss, destroys, reset)
 	}
 }
 

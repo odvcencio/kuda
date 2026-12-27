@@ -189,6 +189,65 @@ func TestBrowserWGPUCallbackLifetime(t *testing.T) {
 	}
 }
 
+func TestBrowserWGPUReentrantTeardown(t *testing.T) {
+	for _, action := range []string{"close-during-loss", "reset-during-close", "error-during-reset"} {
+		t.Run(action, func(t *testing.T) {
+			s, p, m := browserMesh(t)
+			_, err := p.Replay(meshFrame(t, m, 1, true, true, 1, 1))
+			gpuCheck(t, err)
+			bridge := p.Bridge()
+			// Reenter through the first real buffer destruction. All the spy's
+			// buffers share this method, so forward every call and nest once.
+			buffer := s.args("setVertexBuffer")[1]
+			destroy := buffer.Get("destroy")
+			nested := false
+			var resetCode int
+			hook := js.FuncOf(func(this js.Value, _ []js.Value) any {
+				destroy.Call("call", this)
+				if !nested {
+					nested = true
+					switch action {
+					case "close-during-loss":
+						p.Close()
+					case "reset-during-close":
+						resetCode = bridge.Call("reset", 2).Int()
+					case "error-during-reset":
+						s.onError.Invoke(map[string]any{"error": map[string]any{"message": "interrupted"}})
+					}
+				}
+				return nil
+			})
+			defer hook.Release()
+			buffer.Set("destroy", hook)
+			switch action {
+			case "close-during-loss":
+				s.lost.Invoke(map[string]any{"message": "lost"})
+				flushWebGPUPromises(t)
+				if err := p.Err(); err == nil || err.Error() != "WebGPU device lost: lost" {
+					t.Errorf("lost first error: %v", err)
+				}
+			case "reset-during-close":
+				p.Close()
+				if resetCode != -5 {
+					t.Errorf("bridge reset during close returned %d, want -5", resetCode)
+				}
+			case "error-during-reset":
+				err := p.Reset(2)
+				if err == nil || err != p.Err() || err.Error() != "WebGPU uncaptured error: interrupted" {
+					t.Errorf("reset returned %v, terminal error %v", err, p.Err())
+				}
+			}
+			p.Close()
+			if !nested || s.count("destroy") != 5 || s.count("removeEventListener") != 1 || s.count("unconfigure") != 1 {
+				t.Errorf("nested=%t destroys=%d listener removals=%d unconfigures=%d", nested, s.count("destroy"), s.count("removeEventListener"), s.count("unconfigure"))
+			}
+			if !bridge.Get("replay").IsUndefined() || !bridge.Get("reset").IsUndefined() || p.Reset(3) == nil {
+				t.Error("closed player retained bridge methods or accepted a reset")
+			}
+		})
+	}
+}
+
 func TestBrowserWGPUCustomLimits(t *testing.T) {
 	s := fakeBrowserDevice(t)
 	m, err := meshManifest(meshPipeline())
