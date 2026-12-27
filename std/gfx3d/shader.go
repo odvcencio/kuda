@@ -34,6 +34,7 @@ const (
 	ModInstanceColor                                 // optional RGBA at location 7, requires ModInstancing
 	ModBaseColorTexture                              // WGSL material group 1: 2D view at binding 1, sampler at 2
 	ModSkinning                                      // WGSL frame group 0: vertex influences at 1, joint matrices at 2
+	ModFresnel                                       // WGSL two-sided Fresnel tint, opacity and optional glint
 )
 
 // ShaderType describes a uniform or storage field type with exact std140/std430/Metal sizing.
@@ -433,6 +434,13 @@ func CompileShader(prog ShaderProgram, targets ...ShaderTarget) (*ShaderBundle, 
 			return nil, err
 		}
 	}
+	if prog.Modules&ModFresnel != 0 {
+		var err error
+		prog.Uniforms, err = fresnelUniforms(prog.Uniforms, prog.Modules&ModSkinning != 0)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	layouts := make([]LayoutReport, 0, len(prog.Uniforms))
 	for _, u := range prog.Uniforms {
@@ -468,6 +476,9 @@ func CompileShader(prog ShaderProgram, targets ...ShaderTarget) (*ShaderBundle, 
 	if prog.Modules&ModSkinning != 0 {
 		mods = append(mods, "skinning")
 	}
+	if prog.Modules&ModFresnel != 0 {
+		mods = append(mods, "fresnel")
+	}
 
 	bundle := &ShaderBundle{
 		Name:        prog.Name,
@@ -481,6 +492,9 @@ func CompileShader(prog ShaderProgram, targets ...ShaderTarget) (*ShaderBundle, 
 	hasCinema := prog.Modules&ModCinema != 0
 
 	for _, tgt := range targets {
+		if prog.Modules&ModFresnel != 0 && tgt != TargetWGSL {
+			return nil, fmt.Errorf("Fresnel requires WGSL, got %q", tgt)
+		}
 		if prog.Modules&ModSkinning != 0 && tgt != TargetWGSL {
 			return nil, fmt.Errorf("skinning requires WGSL, got %q", tgt)
 		}
@@ -568,6 +582,10 @@ func emitWGSL(prog ShaderProgram, lighting, cinema, mrt bool) string {
 		fmt.Fprintf(&b, "@group(%d) @binding(%d) var<uniform> %s: %s;\n\n", u.Group, u.Binding, varName, u.Name)
 	}
 	textured := prog.Modules&ModBaseColorTexture != 0
+	fresnel := prog.Modules&ModFresnel != 0
+	if fresnel {
+		b.WriteString(fresnelUnitWGSL)
+	}
 	skinned := prog.Modules&ModSkinning != 0
 	if skinned {
 		b.WriteString(skinningBindingsWGSL)
@@ -606,6 +624,9 @@ struct VertexOutput {
 	if colored {
 		b.WriteString("  @location(2) instance_color: vec4<f32>,\n")
 	}
+	if fresnel {
+		b.WriteString("  @location(3) eye_vector: vec3<f32>,\n")
+	}
 	b.WriteString("};\n\n@vertex\n")
 	if skinned {
 		b.WriteString("fn vs_main(raw: VertexInput) -> VertexOutput {\n")
@@ -614,6 +635,8 @@ struct VertexOutput {
 		b.WriteString("fn vs_main(inp: VertexInput) -> VertexOutput {\n")
 	}
 	b.WriteString("  var out: VertexOutput;\n")
+	normal := "inp.normal"
+	position := "vec4<f32>(inp.position, 1.0)"
 	if instanced {
 		// The cofactor matrix is the inverse transpose up to the determinant.
 		// Normalization removes its magnitude, but mirrored axes need its sign.
@@ -627,16 +650,19 @@ struct VertexOutput {
   if (det != 0.0) {
     n = (cof * n) * sign(det);
   }
-  out.clip_pos = u_frameuniforms.model_matrix * instance_transform * vec4<f32>(inp.position, 1.0);
-  out.world_normal = normalize(u_frameuniforms.normal_matrix * n);
 `)
-		if colored {
-			b.WriteString("  out.instance_color = inp.instance_color;\n")
-		}
+		normal = "n"
+		position = "instance_transform * " + position
+	}
+	fmt.Fprintf(&b, "  out.clip_pos = u_frameuniforms.model_matrix * %s;\n", position)
+	if fresnel {
+		fmt.Fprintf(&b, "  out.world_normal = kd_unit(u_frameuniforms.normal_matrix * %s, vec3<f32>(0.0, 1.0, 0.0));\n", normal)
+		fmt.Fprintf(&b, "  out.eye_vector = u_frameuniforms.eye_position.xyz - (u_frameuniforms.world_matrix * %s).xyz;\n", position)
 	} else {
-		b.WriteString(`  out.clip_pos = u_frameuniforms.model_matrix * vec4<f32>(inp.position, 1.0);
-  out.world_normal = normalize(u_frameuniforms.normal_matrix * inp.normal);
-`)
+		fmt.Fprintf(&b, "  out.world_normal = normalize(u_frameuniforms.normal_matrix * %s);\n", normal)
+	}
+	if colored {
+		b.WriteString("  out.instance_color = inp.instance_color;\n")
 	}
 	b.WriteString(`  out.uv = inp.uv;
   return out;
@@ -678,6 +704,12 @@ fn kd_cinema_aces(c: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
 		b.WriteString("  let albedo = u_materialuniforms.base_color * textureSample(base_color_texture, base_color_sampler, inp.uv);\n")
 		base = "albedo"
 	}
+	litNormal, normalY := "normalize(inp.world_normal)", "inp.world_normal.y"
+	if fresnel {
+		fmt.Fprintf(&b, "  var surface_color = %s;\n", base)
+		b.WriteString(fresnelFragmentWGSL)
+		base, litNormal, normalY = "surface_color", "n_view", "n_view.y"
+	}
 	rgb, alpha := base+".rgb * tint", base+".a * u_frameuniforms.material_params.z"
 	if colored {
 		rgb += " * inp.instance_color.rgb"
@@ -685,9 +717,12 @@ fn kd_cinema_aces(c: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
 	}
 	fmt.Fprintf(&b, "  var rgb = %s;\n", rgb)
 	if lighting {
-		b.WriteString("  rgb = kd_eval_lighting(normalize(inp.world_normal), rgb, u_materialuniforms.roughness, u_materialuniforms.metalness);\n")
+		fmt.Fprintf(&b, "  rgb = kd_eval_lighting(%s, rgb, u_materialuniforms.roughness, u_materialuniforms.metalness);\n", litNormal)
 	} else {
-		b.WriteString("  rgb = rgb * (0.4 + 0.6 * max(inp.world_normal.y, 0.0));\n")
+		fmt.Fprintf(&b, "  rgb = rgb * (0.4 + 0.6 * max(%s, 0.0));\n", normalY)
+	}
+	if fresnel {
+		b.WriteString("  rgb = rgb + glint.rgb;\n")
 	}
 	b.WriteString("  rgb = rgb + u_materialuniforms.emissive.rgb * u_materialuniforms.emissive.a;\n")
 	if cinema {

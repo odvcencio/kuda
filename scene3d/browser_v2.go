@@ -22,6 +22,9 @@ type BrowserPlanV2 struct {
 	surface                         gfx3d.ReplayCapabilities
 	ranges                          []meshRangeV2
 	skins                           *skinStateV2
+	fresnel                         map[ObjectID]BrowserFresnelV2
+	fresnelStart, fresnelEnd        int // pending material byte interval
+	frameSize, materialSize         uint32
 	overlay                         *depthOverlayV2
 	textures                        []RGBA8Texture
 	mipmaps                         map[int][]RGBA8Texture // additional levels by snapshot texture index
@@ -60,6 +63,7 @@ type BrowserPlanOptionsV2 struct {
 	InstanceCapacity  map[ObjectID]int
 	BaseColorTextures map[ObjectID]*RGBA8Texture
 	Skins             map[ObjectID]BrowserSkinV2
+	Fresnel           map[ObjectID]BrowserFresnelV2 // automatically drawn as depth overlays
 	Overlay           BrowserDepthOverlayV2
 }
 
@@ -94,21 +98,25 @@ func BuildBrowserPlanV2WithMipmaps(s *Scene, surface gfx3d.ReplayCapabilities, o
 	p.uniforms = make([]byte, uniformStrideV2*len(p.ranges))
 	p.materials = make([]byte, len(p.uniforms))
 	prog := DefaultShaderProgram()
+	if len(options.Fresnel) != 0 {
+		if err := p.snapshotFresnel(options.Fresnel); err != nil {
+			return nil, err
+		}
+		prog.Modules |= gfx3d.ModFresnel
+	}
 	frameBindings := []gfx3d.WebGPUBinding{
 		{Binding: 0, Kind: gfx3d.GpuBindingUniform, Visibility: gfx3d.WebGPUVertex | gfx3d.WebGPUFragment, Dynamic: true},
 	}
-	sizes := []gfx3d.BindingSize{{Group: 0, Binding: 0, Size: 128}}
+	sizes := []gfx3d.BindingSize{{Group: 0, Binding: 0}}
 	if len(options.Skins) != 0 {
 		prog.Modules |= gfx3d.ModSkinning
 		frameBindings = append(frameBindings,
 			gfx3d.WebGPUBinding{Binding: 1, Kind: gfx3d.GpuBindingReadStorage, Visibility: gfx3d.WebGPUVertex},
 			gfx3d.WebGPUBinding{Binding: 2, Kind: gfx3d.GpuBindingReadStorage, Visibility: gfx3d.WebGPUVertex})
-		sizes[0].Size = gfx3d.SkinnedFrameSize
 		sizes = append(sizes,
 			gfx3d.BindingSize{Group: 0, Binding: 1, Size: influenceStrideV2},
 			gfx3d.BindingSize{Group: 0, Binding: 2, Size: jointStrideV2})
 	}
-	sizes = append(sizes, gfx3d.BindingSize{Group: 1, Binding: 0, Size: 64})
 	materialBindings := []gfx3d.WebGPUBinding{
 		{Binding: 0, Kind: gfx3d.GpuBindingUniform, Visibility: gfx3d.WebGPUFragment, Dynamic: true},
 	}
@@ -143,6 +151,12 @@ func BuildBrowserPlanV2WithMipmaps(s *Scene, surface gfx3d.ReplayCapabilities, o
 		return nil, err
 	}
 	artifact := bundle.Artifacts[gfx3d.TargetWGSL]
+	p.frameSize, p.materialSize = bundle.Layouts[0].Std140Size, bundle.Layouts[1].Std140Size
+	if p.frameSize > uniformStrideV2 || p.materialSize > uniformStrideV2 {
+		return nil, fmt.Errorf("scene3d: shader exceeds dynamic uniform stride")
+	}
+	sizes[0].Size = p.frameSize
+	sizes = append(sizes, gfx3d.BindingSize{Group: 1, Binding: 0, Size: p.materialSize})
 	p.shader = []byte(artifact.Source)
 	if err := p.snapshotTextures(options.BaseColorTextures, mipmaps); err != nil {
 		return nil, err
@@ -314,7 +328,7 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 		surface = p.nextSlot()
 		p.createResources(&e)
 		if p.overlay != nil {
-			p.overlay.createResources(&e, p.skins)
+			p.createOverlayResources(&e)
 		}
 	} else if p.verticesDirty || p.instanceStride != 0 {
 		for _, r := range p.ranges {
@@ -340,6 +354,12 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 			slab := p.state.buildFrameUniform(obj, vp)
 			slab.MaterialParams.Z = 1 // base_color already carries material opacity
 			copy(p.uniforms[i*uniformStrideV2:], uniformSlabToBytes(slab))
+			if _, ok := p.fresnel[obj.ID]; ok {
+				off := i*uniformStrideV2 + int(p.frameSize) - 80
+				if err := putFresnelFrame(p.uniforms[off:], p.state.Graph.Nodes[obj.NodeID].World, p.Camera.Eye); err != nil {
+					return nil, err
+				}
+			}
 		}
 		uploadV2(&e, uniformsV2, p.uniforms)
 	}
@@ -348,6 +368,9 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 			copy(p.materials[i*uniformStrideV2:], materialPBRToBytes(obj.Material.PBR))
 		}
 		uploadV2(&e, materialsV2, p.materials)
+	} else if p.fresnelEnd != 0 {
+		start, end := p.fresnelStart, p.fresnelEnd
+		e.Record(gfx3d.GpuOpWriteBuffer, materialsV2, uint32(start), e.Bulk(p.materials[start:end]), uint32(end-start))
 	}
 	e.Record(gfx3d.GpuResSurfaceView, surface)
 	color := [8]uint32{surface, 0, gfx3d.GpuLoadClear, gfx3d.GpuStoreStore}
@@ -416,6 +439,7 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 		p.verticesDirty = false
 	}
 	p.surfaceHandle, p.epoch, p.lastID = surface, epoch, frameID
+	p.fresnelEnd = 0
 	if p.skins != nil {
 		p.skins.commit()
 	}
@@ -444,12 +468,12 @@ func (p *BrowserPlanV2) createResources(e *gfx3d.GPUCommandEncoderV2) {
 	if p.skins != nil {
 		p.skins.createResources(e)
 	}
-	createFrameGroupV2(e, frameGroupV2, pipelineV2, p.skins)
+	p.createFrameGroup(e, frameGroupV2, pipelineV2)
 	e.Record(gfx3d.GpuResBuffer, materialsV2, uint32(len(p.materials)), gfx3d.GpuUsageUniform|gfx3d.GpuUsageCopyDst)
 	if len(p.textures) != 0 {
 		p.createTextureGroups(e)
 	} else {
-		entry := e.BulkWords(0, gfx3d.GpuBindingUniform, materialsV2, 0, 64, 1)
+		entry := e.BulkWords(0, gfx3d.GpuBindingUniform, materialsV2, 0, p.materialSize, 1)
 		e.Record(gfx3d.GpuResBindGroup, materialGroupV2, pipelineV2, 1, 1, entry)
 	}
 	e.Record(gfx3d.GpuResTexture, depthV2, p.surface.SurfaceWidth, p.surface.SurfaceHeight, 1, gfx3d.GpuFormatDepth24Plus, gfx3d.GpuTextureAttachment, 1, 1)

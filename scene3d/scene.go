@@ -148,7 +148,8 @@ func normalMat3Padded(m gfx3d.Mat4f) [12]float32 {
 		}
 	}
 	inv := float32(1.0 / float64(det))
-	// Inverse-transpose stored column-major with 16-byte column stride (std140/std430/Metal).
+	// Inverse transpose = cofactor matrix / determinant. Pack columns,
+	// including the sign of mirrored scales, at a 16-byte stride.
 	c10 := a02*a21 - a01*a22
 	c11 := a00*a22 - a02*a20
 	c12 := a01*a20 - a00*a21
@@ -156,9 +157,9 @@ func normalMat3Padded(m gfx3d.Mat4f) [12]float32 {
 	c21 := a02*a10 - a00*a12
 	c22 := a00*a11 - a01*a10
 	return [12]float32{
-		c00 * inv, c01 * inv, c02 * inv, 0,
-		c10 * inv, c11 * inv, c12 * inv, 0,
-		c20 * inv, c21 * inv, c22 * inv, 0,
+		c00 * inv, c10 * inv, c20 * inv, 0,
+		c01 * inv, c11 * inv, c21 * inv, 0,
+		c02 * inv, c12 * inv, c22 * inv, 0,
 	}
 }
 
