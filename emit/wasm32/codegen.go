@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/odvcencio/kuda/ir"
@@ -87,15 +88,16 @@ type scopeFrame struct {
 }
 
 type fnCompiler struct {
-	mctx        *moduleCtx
-	fn          *ir.Func
-	extraLocals []byte
-	code        bytes.Buffer
-	labels      []labelKind
-	scopes      []scopeFrame
-	arenasUsed  []string
-	fnSavedSP   uint32
-	hasFnArena  bool
+	mctx          *moduleCtx
+	fn            *ir.Func
+	extraLocals   []byte
+	code          bytes.Buffer
+	labels        []labelKind
+	scopes        []scopeFrame
+	arenasUsed    []string
+	fnSavedSP     uint32
+	hasFnArena    bool
+	addrTakenSlot map[int]uint32
 }
 
 func compileFuncBody(mctx *moduleCtx, fn *ir.Func) ([]byte, []string, error) {
@@ -104,13 +106,39 @@ func compileFuncBody(mctx *moduleCtx, fn *ir.Func) ([]byte, []string, error) {
 		fn:   fn,
 	}
 
-	// Check if function allocates stack StructLit / ArrayLit / payload MakeEnum outside an explicit ArenaBlock;
-	// if so (and the function does not return an arena-allocated aggregate pointer), save/restore $__kd_arena_sp!
-	if !returnsArenaAggregate(fn.Ret, mctx.enums) && usesImplicitStackAlloc(fn.Body, mctx.enums) {
+	addrTaken := collectAddrTakenScalarLocals(fn, mctx.enums)
+	needArena := len(addrTaken) > 0 || usesImplicitStackAlloc(fn.Body, mctx.enums)
+
+	// Check if function allocates stack StructLit / ArrayLit / payload MakeEnum or spills
+	// address-taken scalar locals outside an explicit ArenaBlock; if so (and the function
+	// does not return an arena-allocated aggregate pointer), save/restore $__kd_arena_sp!
+	if !returnsArenaAggregate(fn.Ret, mctx.enums) && needArena {
 		c.hasFnArena = true
 		c.fnSavedSP = c.allocTemp(valI32)
 		c.emitGlobalGet(mctx.arenaGlobalIdx)
 		c.emitLocalSet(c.fnSavedSP)
+	}
+
+	if len(addrTaken) > 0 {
+		ids := make([]int, 0, len(addrTaken))
+		for id := range addrTaken {
+			ids = append(ids, id)
+		}
+		sort.Ints(ids)
+		c.addrTakenSlot = make(map[int]uint32, len(ids))
+		for _, id := range ids {
+			slotLoc := c.emitArenaBumpConst(16)
+			c.addrTakenSlot[id] = slotLoc
+			loc := fn.LocalByID(id)
+			if loc.IsParam {
+				if err := c.emitStoreScalarToSlot(slotLoc, loc.Type, func() error {
+					c.emitLocalGet(uint32(id))
+					return nil
+				}); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
 	}
 
 	c.pushScope(false, 0)
@@ -346,6 +374,14 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 	switch s := st.(type) {
 	case *ir.LocalSet:
 		dstTy := c.fn.LocalByID(s.LocalID).Type
+		if slotLoc, spilled := c.addrTakenSlot[s.LocalID]; spilled {
+			if err := c.emitStoreScalarToSlot(slotLoc, dstTy, func() error {
+				return c.emitExprCoerced(s.Val, dstTy)
+			}); err != nil {
+				return err
+			}
+			return nil
+		}
 		if err := c.emitExprCoerced(s.Val, dstTy); err != nil {
 			return err
 		}
@@ -591,7 +627,18 @@ func (c *fnCompiler) emitForRange(s *ir.ForRange) error {
 	if err := c.emitExprCoerced(s.Start, itemTy); err != nil {
 		return err
 	}
-	c.emitLocalSet(uint32(s.ItemID))
+	if slotLoc, spilled := c.addrTakenSlot[s.ItemID]; spilled {
+		valTmp := c.allocTemp(vt)
+		c.emitLocalSet(valTmp)
+		if err := c.emitStoreScalarToSlot(slotLoc, itemTy, func() error {
+			c.emitLocalGet(valTmp)
+			return nil
+		}); err != nil {
+			return err
+		}
+	} else {
+		c.emitLocalSet(uint32(s.ItemID))
+	}
 
 	if err := c.emitExprCoerced(s.End, itemTy); err != nil {
 		return err
@@ -603,7 +650,13 @@ func (c *fnCompiler) emitForRange(s *ir.ForRange) error {
 	c.code.Write([]byte{0x03, valVoid}) // loop top
 	lIdx := c.pushLabel(lblOther)
 
-	c.emitLocalGet(uint32(s.ItemID))
+	if slotLoc, spilled := c.addrTakenSlot[s.ItemID]; spilled {
+		if err := c.emitLoadScalarFromSlot(slotLoc, itemTy); err != nil {
+			return err
+		}
+	} else {
+		c.emitLocalGet(uint32(s.ItemID))
+	}
 	c.emitLocalGet(endTmp)
 	if is64 {
 		if s.Inclusive {
@@ -653,15 +706,33 @@ func (c *fnCompiler) emitForRange(s *ir.ForRange) error {
 	c.code.WriteByte(0x0B) // end continue block
 
 	// ItemID = ItemID + 1
-	c.emitLocalGet(uint32(s.ItemID))
-	if is64 {
-		c.emitI64Const(1)
-		c.code.WriteByte(0x7C)
+	if slotLoc, spilled := c.addrTakenSlot[s.ItemID]; spilled {
+		if err := c.emitStoreScalarToSlot(slotLoc, itemTy, func() error {
+			if err := c.emitLoadScalarFromSlot(slotLoc, itemTy); err != nil {
+				return err
+			}
+			if is64 {
+				c.emitI64Const(1)
+				c.code.WriteByte(0x7C)
+			} else {
+				c.emitI32Const(1)
+				c.code.WriteByte(0x6A)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 	} else {
-		c.emitI32Const(1)
-		c.code.WriteByte(0x6A)
+		c.emitLocalGet(uint32(s.ItemID))
+		if is64 {
+			c.emitI64Const(1)
+			c.code.WriteByte(0x7C)
+		} else {
+			c.emitI32Const(1)
+			c.code.WriteByte(0x6A)
+		}
+		c.emitLocalSet(uint32(s.ItemID))
 	}
-	c.emitLocalSet(uint32(s.ItemID))
 
 	c.code.WriteByte(0x0C) // br loop top
 	writeULEB(&c.code, uint64(c.depthTo(lIdx)))
@@ -1279,6 +1350,9 @@ func (c *fnCompiler) emitExpr(ex ir.Expr) error {
 			c.emitI32Const(0)
 		}
 	case *ir.LocalGet:
+		if slotLoc, spilled := c.addrTakenSlot[v.LocalID]; spilled {
+			return c.emitLoadScalarFromSlot(slotLoc, c.fn.LocalByID(v.LocalID).Type)
+		}
 		c.emitLocalGet(uint32(v.LocalID))
 	case *ir.GlobalGet:
 		gidx, ok := c.mctx.globalIdx[v.GlobalID]
@@ -1353,6 +1427,12 @@ func (c *fnCompiler) emitExpr(ex ir.Expr) error {
 func (c *fnCompiler) emitUnary(v *ir.Unary) error {
 	switch v.Op {
 	case "&", "&mut":
+		if lg, ok := v.Operand.(*ir.LocalGet); ok {
+			if slotLoc, spilled := c.addrTakenSlot[lg.LocalID]; spilled {
+				c.emitLocalGet(slotLoc)
+				return nil
+			}
+		}
 		// Aggregates already live at their linear-memory address on wasm32.
 		return c.emitExpr(v.Operand)
 	case "*":
@@ -3301,4 +3381,303 @@ func usesImplicitStackAlloc(stmts []ir.Stmt, enums map[string]*ir.EnumDef) bool 
 	}
 	walkS(stmts)
 	return found
+}
+
+func isSpillableScalarLocal(t ir.Type, enums map[string]*ir.EnumDef) bool {
+	switch t.EffectiveKind() {
+	case ir.TypeBool,
+		ir.TypeU8, ir.TypeI8, ir.TypeU16, ir.TypeI16,
+		ir.TypeU32, ir.TypeI32, ir.TypeU64, ir.TypeI64,
+		ir.TypeUsize, ir.TypeIsize,
+		ir.TypeF32, ir.TypeF64,
+		ir.TypeDuration, ir.TypeBytes, ir.TypeMoney,
+		ir.TypeFid, ir.TypeIdx, ir.TypePtr, ir.TypeRef,
+		ir.TypeSlice, ir.TypeStr,
+		ir.TypeVec4f, ir.TypeVec4i, ir.TypeVec16u8:
+		return true
+	case ir.TypeEnum:
+		if enums != nil {
+			if ed := enums[t.Name]; ed != nil {
+				return !ed.HasPayload
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func collectAddrTakenScalarLocals(fn *ir.Func, enums map[string]*ir.EnumDef) map[int]bool {
+	out := make(map[int]bool)
+	var walkE func(ir.Expr)
+	var walkS func([]ir.Stmt)
+
+	walkE = func(e ir.Expr) {
+		if e == nil {
+			return
+		}
+		switch ex := e.(type) {
+		case *ir.Unary:
+			if ex.Op == "&" || ex.Op == "&mut" {
+				if lg, ok := ex.Operand.(*ir.LocalGet); ok {
+					if isSpillableScalarLocal(fn.LocalByID(lg.LocalID).Type, enums) {
+						out[lg.LocalID] = true
+					}
+				}
+			}
+			walkE(ex.Operand)
+		case *ir.Binary:
+			walkE(ex.Left)
+			walkE(ex.Right)
+		case *ir.Cast:
+			walkE(ex.Src)
+		case *ir.FieldGet:
+			walkE(ex.Base)
+		case *ir.IndexGet:
+			walkE(ex.Base)
+			walkE(ex.Index)
+		case *ir.StructLit:
+			for _, f := range ex.Fields {
+				walkE(f.Val)
+			}
+		case *ir.ArrayLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *ir.MakeEnum:
+			for _, p := range ex.Payload {
+				walkE(p)
+			}
+		case *ir.TagOf:
+			walkE(ex.Val)
+		case *ir.MemLoad:
+			walkE(ex.Addr)
+		case *ir.MemEq:
+			walkE(ex.A)
+			walkE(ex.B)
+			walkE(ex.Len)
+		case *ir.SliceMake:
+			walkE(ex.Ptr)
+			walkE(ex.Len)
+		case *ir.SlicePtr:
+			walkE(ex.Slice)
+		case *ir.SliceLen:
+			walkE(ex.Slice)
+		case *ir.SliceSub:
+			walkE(ex.Slice)
+			walkE(ex.Start)
+			walkE(ex.End)
+		case *ir.SimdOp:
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *ir.MathUnary:
+			walkE(ex.Arg)
+		case *ir.MathBinary:
+			walkE(ex.A)
+			walkE(ex.B)
+		case *ir.Call:
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *ir.ChanMake:
+			walkE(ex.Cap)
+		case *ir.RecvExpr:
+			walkE(ex.Channel)
+		case *ir.TryExpr:
+			walkE(ex.Operand)
+		case *ir.HostGetProp:
+			walkE(ex.Obj)
+		case *ir.HostGetIndex:
+			walkE(ex.Obj)
+			walkE(ex.Index)
+		case *ir.HostCallMethod:
+			walkE(ex.Obj)
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *ir.HostCallValue:
+			walkE(ex.Callee)
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *ir.JSIntrinsic:
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		}
+	}
+
+	walkS = func(ss []ir.Stmt) {
+		for _, st := range ss {
+			switch s := st.(type) {
+			case *ir.LocalSet:
+				walkE(s.Val)
+			case *ir.GlobalSet:
+				walkE(s.Val)
+			case *ir.FieldSet:
+				walkE(s.Base)
+				walkE(s.Val)
+			case *ir.IndexSet:
+				walkE(s.Base)
+				walkE(s.Index)
+				walkE(s.Val)
+			case *ir.MemStore:
+				walkE(s.Addr)
+				walkE(s.Val)
+			case *ir.MemCopy:
+				walkE(s.Dst)
+				walkE(s.Src)
+				walkE(s.Len)
+			case *ir.MemZero:
+				walkE(s.Dst)
+				walkE(s.Len)
+			case *ir.HostSetProp:
+				walkE(s.Val)
+			case *ir.HostSetIndex:
+				walkE(s.Index)
+				walkE(s.Val)
+			case *ir.If:
+				walkE(s.Cond)
+				walkS(s.Then)
+				walkS(s.Else)
+			case *ir.While:
+				walkE(s.Cond)
+				walkS(s.Body)
+			case *ir.ForRange:
+				walkE(s.Start)
+				walkE(s.End)
+				walkS(s.Body)
+			case *ir.Switch:
+				walkE(s.Scrutinee)
+				for _, cs := range s.Cases {
+					walkS(cs.Body)
+				}
+				walkS(s.Default)
+			case *ir.Return:
+				walkE(s.Val)
+			case *ir.Fail:
+				walkE(s.Val)
+			case *ir.Defer:
+				walkS(s.Body)
+			case *ir.ArenaBlock:
+				walkE(s.Capacity)
+				walkS(s.Body)
+			case *ir.RforkBlock:
+				walkE(s.Flags)
+				walkS(s.Body)
+			case *ir.MountStmt:
+				walkE(s.Source)
+				walkE(s.Target)
+				walkE(s.Flags)
+			case *ir.BindStmt:
+				walkE(s.Source)
+				walkE(s.Target)
+				walkE(s.Flags)
+			case *ir.ParBlock:
+				for _, br := range s.Branches {
+					walkS(br)
+				}
+			case *ir.AltBlock:
+				for _, arm := range s.Arms {
+					walkE(arm.Channel)
+					walkE(arm.SendVal)
+					walkS(arm.Body)
+				}
+			case *ir.SendStmt:
+				walkE(s.Channel)
+				walkE(s.Val)
+			case *ir.Eval:
+				walkE(s.Expr)
+			}
+		}
+	}
+
+	walkS(fn.Body)
+	return out
+}
+
+func (c *fnCompiler) emitLoadScalarFromSlot(slotLoc uint32, ty ir.Type) error {
+	c.emitLocalGet(slotLoc)
+	switch ty.EffectiveKind() {
+	case ir.TypeU8, ir.TypeBool:
+		c.code.WriteByte(0x2D) // i32.load8_u
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	case ir.TypeI8:
+		c.code.WriteByte(0x2C) // i32.load8_s
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	case ir.TypeU16:
+		c.code.WriteByte(0x2F) // i32.load16_u
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	case ir.TypeI16:
+		c.code.WriteByte(0x2E) // i32.load16_s
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	case ir.TypeU32, ir.TypeI32, ir.TypeUsize, ir.TypeIsize, ir.TypePtr, ir.TypeRef, ir.TypeFid, ir.TypeIdx, ir.TypeEnum:
+		c.code.WriteByte(0x28) // i32.load
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	case ir.TypeU64, ir.TypeI64, ir.TypeDuration, ir.TypeBytes, ir.TypeMoney, ir.TypeSlice, ir.TypeStr:
+		c.code.WriteByte(0x29) // i64.load
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	case ir.TypeF32:
+		c.code.WriteByte(0x2A) // f32.load
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	case ir.TypeF64:
+		c.code.WriteByte(0x2B) // f64.load
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	case ir.TypeVec4f, ir.TypeVec4i, ir.TypeVec16u8:
+		c.emitSIMD(simdV128Load)
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	default:
+		return fmt.Errorf("unsupported spilled local load type %s", ty)
+	}
+	return nil
+}
+
+func (c *fnCompiler) emitStoreScalarToSlot(slotLoc uint32, ty ir.Type, emitVal func() error) error {
+	c.emitLocalGet(slotLoc)
+	if err := emitVal(); err != nil {
+		return err
+	}
+	switch ty.EffectiveKind() {
+	case ir.TypeU8, ir.TypeI8, ir.TypeBool:
+		c.code.WriteByte(0x3A) // i32.store8
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	case ir.TypeU16, ir.TypeI16:
+		c.code.WriteByte(0x3B) // i32.store16
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	case ir.TypeU32, ir.TypeI32, ir.TypeUsize, ir.TypeIsize, ir.TypePtr, ir.TypeRef, ir.TypeFid, ir.TypeIdx, ir.TypeEnum:
+		c.code.WriteByte(0x36) // i32.store
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	case ir.TypeU64, ir.TypeI64, ir.TypeDuration, ir.TypeBytes, ir.TypeMoney, ir.TypeSlice, ir.TypeStr:
+		c.code.WriteByte(0x37) // i64.store
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	case ir.TypeF32:
+		c.code.WriteByte(0x38) // f32.store
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	case ir.TypeF64:
+		c.code.WriteByte(0x39) // f64.store
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	case ir.TypeVec4f, ir.TypeVec4i, ir.TypeVec16u8:
+		c.emitSIMD(simdV128Store)
+		writeULEB(&c.code, 0)
+		writeULEB(&c.code, 0)
+	default:
+		return fmt.Errorf("unsupported spilled local store type %s", ty)
+	}
+	return nil
 }

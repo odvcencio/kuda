@@ -1774,6 +1774,12 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			fmt.Fprintf(b, "%s%s = %s_init(&%s, %s, %s, %s);\n", ind, locName, pfx, slot.slotVar, extRing, extCap, capStr)
 			return nil
 		}
+		if loc.Type.Kind == ir.TypeArray {
+			if _, isNull := s.Val.(*ir.ConstNull); isNull {
+				fmt.Fprintf(b, "%smemset(%s, 0, sizeof(%s));\n", ind, locName, locName)
+				return nil
+			}
+		}
 		valStr, err := e.emitExpr(s.Val)
 		if err != nil {
 			return err
@@ -1819,6 +1825,13 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		g := e.globalsByID[s.GlobalID]
 		if g == nil {
 			return fmt.Errorf("emit/c23: unknown global id %d", s.GlobalID)
+		}
+		if g.Type.Kind == ir.TypeArray {
+			if _, isNull := s.Val.(*ir.ConstNull); isNull {
+				gname := e.globalCName(g)
+				fmt.Fprintf(b, "%smemset(%s, 0, sizeof(%s));\n", ind, gname, gname)
+				return nil
+			}
 		}
 		valStr, err := e.emitExpr(s.Val)
 		if err != nil {
@@ -1891,6 +1904,9 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			case *ir.ConstStr:
 				fmt.Fprintf(b, "%s{ const uint8_t _kd_cb[] = %s; memcpy(%s, _kd_cb, sizeof(%s) < sizeof(_kd_cb) ? sizeof(%s) : sizeof(_kd_cb)); }\n",
 					ind, formatByteInitList([]byte(v.Val)), target, target, target)
+				return nil
+			case *ir.ConstNull:
+				fmt.Fprintf(b, "%smemset(%s, 0, sizeof(%s));\n", ind, target, target)
 				return nil
 			default:
 				valStr, verr := e.emitExpr(s.Val)
@@ -2820,7 +2836,7 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 
 func isArrayInitLiteral(ex ir.Expr) bool {
 	switch ex.(type) {
-	case *ir.ConstBytes, *ir.ConstStr, *ir.ArrayLit:
+	case *ir.ConstBytes, *ir.ConstStr, *ir.ArrayLit, *ir.ConstNull:
 		return true
 	default:
 		return false
@@ -2851,6 +2867,9 @@ func isPureSimpleExpr(ex ir.Expr) bool {
 
 func (e *emitter) emitFieldInitValue(fl ir.FieldLayout, vExpr ir.Expr) (string, error) {
 	if fl.Type.Kind == ir.TypeArray {
+		if _, ok := vExpr.(*ir.ConstNull); ok {
+			return "{0}", nil
+		}
 		if cb, ok := vExpr.(*ir.ConstBytes); ok {
 			return formatByteInitList(cb.Val), nil
 		}

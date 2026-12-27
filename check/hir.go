@@ -1155,10 +1155,20 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 		e.Kind, e.Left = ExprTry, lowerExpr(w.Field(n, "operand"), w, types, calls, uses)
 	case "unary_expr":
 		e.Kind = ExprUnary
-		if op := w.Field(n, "operator"); op != nil {
-			e.Op = strings.TrimSpace(w.Text(op))
+		operand := w.Field(n, "operand")
+		var opBuf strings.Builder
+		for i := 0; i < n.ChildCount(); i++ {
+			c := n.Child(i)
+			if c == operand {
+				break
+			}
+			if w.Type(c) == "comment" {
+				continue
+			}
+			opBuf.WriteString(strings.TrimSpace(w.Text(c)))
 		}
-		e.Left = lowerExpr(w.Field(n, "operand"), w, types, calls, uses)
+		e.Op = opBuf.String()
+		e.Left = lowerExpr(operand, w, types, calls, uses)
 	case "recv_expr":
 		e.Kind, e.Op = ExprUnary, "<-"
 		e.Left = lowerExpr(w.Field(n, "channel"), w, types, calls, uses)

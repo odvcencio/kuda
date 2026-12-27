@@ -289,3 +289,116 @@ func TestFixedArrayStructLitNonPureAndNested(t *testing.T) {
 		t.Logf("nested linux/amd64 %-5s: size=%d B zero_alloc=%v", tc.kind, res.SizeBytes, res.ZeroAlloc)
 	}
 }
+
+func TestLocalFixedArrayNullZeroInitAllCompilers(t *testing.T) {
+	const src = `
+pkg array_null_zero_init
+
+struct Pair {
+    a: u32,
+    b: u32,
+}
+
+struct Holder {
+    buf: [8]u8,
+}
+
+pub fn main() -> i32 {
+    let mut buf: [64]u8 = null;
+    if buf[0] != 0u8 || buf[63] != 0u8 { return 1; }
+    buf[0] = 42u8;
+    buf[31] = 99u8;
+    buf[63] = 7u8;
+    if buf[0] != 42u8 || buf[31] != 99u8 || buf[63] != 7u8 { return 2; }
+    buf = null;
+    let mut i: usize = 0;
+    while i < 64 {
+        if buf[i] != 0u8 { return 3; }
+        i = i + 1;
+    }
+
+    let mut pairs: [4]Pair = null;
+    pairs[2] = Pair.{ a: 11u32, b: 22u32 };
+    if pairs[2].a != 11u32 || pairs[2].b != 22u32 || pairs[0].a != 0u32 { return 4; }
+    pairs = null;
+    if pairs[2].a != 0u32 || pairs[2].b != 0u32 { return 5; }
+
+    let mut mat: [2][3]u64 = null;
+    mat[1][2] = 123u64;
+    if mat[1][2] != 123u64 || mat[0][0] != 0u64 { return 6; }
+    mat = null;
+    if mat[1][2] != 0u64 { return 7; }
+
+    let mut h: Holder = Holder.{ buf: null };
+    h.buf[3] = 55u8;
+    if h.buf[3] != 55u8 || h.buf[0] != 0u8 { return 8; }
+    h.buf = null;
+    if h.buf[3] != 0u8 { return 9; }
+
+    println("ARR_NULL_OK");
+    return 0;
+}
+`
+	mod, diags, err := frontend.Compile("array_null_zero_init.kd", []byte(src))
+	if err != nil {
+		t.Fatalf("frontend.Compile failed: %v\n%s", err, frontend.RenderDiagnostics([]byte(src), diags))
+	}
+	emitted, err := c23.Emit(mod, c23.DefaultOptions())
+	if err != nil {
+		t.Fatalf("c23.Emit failed: %v", err)
+	}
+	if strings.Contains(emitted.Source, "NULL, sizeof(") {
+		t.Fatalf("unexpected memcpy with NULL in emitted C:\n%s", emitted.Source)
+	}
+	if !strings.Contains(emitted.Source, "memset(kd_v0_buf_0, 0, sizeof(kd_v0_buf_0));") {
+		t.Fatalf("expected memset zero-init for [64]u8 = null in emitted C:\n%s", emitted.Source)
+	}
+	if !strings.Contains(emitted.Source, ".buf = {0}") {
+		t.Fatalf("expected .buf = {0} for StructLit array = null in emitted C:\n%s", emitted.Source)
+	}
+
+	info := c23.DetectToolchains()
+	tmpDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	for _, tc := range []struct {
+		kind c23.CompilerKind
+		path string
+	}{
+		{c23.CompilerFTLC, info.FTLC},
+		{c23.CompilerZig, info.Zig},
+		{c23.CompilerClang, info.Clang},
+		{c23.CompilerGCC, info.GCC},
+	} {
+		if tc.path == "" {
+			continue
+		}
+		outPath := filepath.Join(tmpDir, "arr_null_"+string(tc.kind))
+		res, err := c23.BuildNative(ctx, mod, c23.NativeBuildOptions{
+			Platform:   c23.Platform{OS: "linux", Arch: "amd64"},
+			Compiler:   tc.kind,
+			OutputPath: outPath,
+			EmitFacts:  tc.kind == c23.CompilerFTLC,
+			Static:     tc.kind == c23.CompilerFTLC || tc.kind == c23.CompilerZig,
+		})
+		if err != nil {
+			t.Fatalf("BuildNative(%s) failed: %v\nemitted C:\n%s", tc.kind, err, emitted.Source)
+		}
+		if tc.kind == c23.CompilerFTLC && !res.ZeroAlloc {
+			t.Fatalf("ftlc expected ZeroAlloc=true, facts=%s", string(res.FactsJSON))
+		}
+		cmd := exec.CommandContext(ctx, outPath)
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("%s arr_null run failed: %v stdout=%q stderr=%q", tc.kind, err, outBuf.String(), errBuf.String())
+		}
+		if outBuf.String() != "ARR_NULL_OK\n" {
+			t.Fatalf("%s stdout=%q, want %q", tc.kind, outBuf.String(), "ARR_NULL_OK\n")
+		}
+		t.Logf("arr_null linux/amd64 %-5s: size=%d B zero_alloc=%v sha=%s",
+			tc.kind, res.SizeBytes, res.ZeroAlloc, res.SHA256[:12])
+	}
+}

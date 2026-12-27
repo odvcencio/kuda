@@ -1967,6 +1967,23 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			emit("KD2002", e.Line, e.Col, fmt.Sprintf("undefined function %s", qualName(e.Scope, e.Name)), "")
 			return ""
 		case ExprUnary:
+			switch e.Op {
+			case "&mut":
+				t := eval(e.Left, stripOneRefPtr(expected))
+				if t != "" {
+					return "&mut " + t
+				}
+				return ""
+			case "&":
+				t := eval(e.Left, stripOneRefPtr(expected))
+				if t != "" {
+					return "&" + t
+				}
+				return ""
+			case "*":
+				t := eval(e.Left, "")
+				return stripOneRefPtr(t)
+			}
 			t := eval(e.Left, expected)
 			if e.Op == "!" && t != "" && t != "bool" {
 				emit("KD2004", e.Line, e.Col, "operator ! requires bool, got "+t, "")
@@ -2487,4 +2504,14 @@ func unwrapRefPtr(t string) string {
 		t = strings.TrimPrefix(t, pfx)
 	}
 	return strings.TrimSpace(t)
+}
+
+func stripOneRefPtr(t string) string {
+	t = strings.TrimSpace(t)
+	for _, pfx := range []string{"&mut ", "&", "*mut ", "*"} {
+		if strings.HasPrefix(t, pfx) {
+			return strings.TrimSpace(strings.TrimPrefix(t, pfx))
+		}
+	}
+	return t
 }
