@@ -481,9 +481,11 @@ these extra entries.
 
 1. Pass the declared arguments, then two `u32` counts for rows and
    elements per row. Launch `grid = (rows, 1, 1)` with 256 threads per
-   block. Each block sees a single contiguous row of every slice.
-   Provide `rows * elementsPerRow` elements per slice, with byte sizes
-   and offsets that fit the allocation and a 64-bit device address.
+   block. Skip the launch when the grid would have zero rows.
+   Provide `rows * elementsPerRow` elements for each non-broadcast
+   slice. Each block sees one contiguous row. Byte sizes and offsets
+   must fit the allocation and a 64-bit device address. A job whose
+   row-major byte count overflows 64 bits writes nothing.
 2. For `normalize_rows_grouped` use one array of three descriptors.
    Each holds `x`, `width`, `y`, `eps`, rows and elements per row at byte
    offsets 0, 8, 16, 24, 28 and 32. The stride is 40 bytes. Use

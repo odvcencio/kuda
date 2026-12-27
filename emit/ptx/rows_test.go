@@ -62,6 +62,7 @@ func TestBlockRows(t *testing.T) {
 			}
 			for _, s := range []string{
 				"setp.ge.u32 %p, %row, %rows;\n    @%p bra kd_end;",
+				"mul.wide.u32 %byteOffset, %rows, %n;\n    setp.gt.u64 %p, %byteOffset, 4611686018427387903;\n    @%p bra kd_end;",
 				"mul.wide.u32 %rowStart, %row, %n;",
 				"mul.lo.u64 %byteOffset, %rowStart, 4;",
 				"mad.wide.u32 %arg1, %row, 8, %arg1;",
@@ -148,5 +149,15 @@ func TestBlockRowsDescriptorLimit(t *testing.T) {
 	}
 	if code, err := ptx.EmitWithOptions(mod, "sm_75", ptx.Options{Groups: 30, Rows: true}); err != nil || !strings.Contains(code, "kd_jobs[4080]") {
 		t.Fatalf("row descriptor limit: %v", err)
+	}
+}
+
+func TestBlockRowsChecksWidestRecord(t *testing.T) {
+	src := strings.Replace(rowShift, "x: []f32", "x: []Pair", 1)
+	src = strings.ReplaceAll(src, "x[j]", "x[j].b")
+	src = strings.ReplaceAll(src, "x[i]", "x[i].b")
+	code, err := ptx.EmitWithOptions(compile(t, src), "sm_75", ptx.Options{Rows: true, Groups: 2})
+	if err != nil || strings.Count(code, "setp.gt.u64 %p, %byteOffset, 2305843009213693951;") != 2 {
+		t.Fatalf("missing size guard for eight-byte records: %v", err)
 	}
 }

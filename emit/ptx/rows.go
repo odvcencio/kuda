@@ -2,6 +2,7 @@ package ptx
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -31,8 +32,18 @@ func (k *kernel) writeRowOffsets(out *strings.Builder) {
 	out.WriteString(`    mov.u32 %row, %ctaid.x;
     setp.ge.u32 %p, %row, %rows;
     @%p bra kd_end;
-    mul.wide.u32 %rowStart, %row, %n;
+    mul.wide.u32 %byteOffset, %rows, %n;
 `)
+	// A broadcast needs at most u32 rows of one u32-sized record.
+	// Check the wider row-major extent before multiplying by its stride.
+	var largest uint32 = 1
+	for _, b := range k.slices {
+		if !b.broadcast {
+			largest = max(largest, b.stride)
+		}
+	}
+	fmt.Fprintf(out, "    setp.gt.u64 %%p, %%byteOffset, %d;\n    @%%p bra kd_end;\n", uint64(math.MaxUint64)/uint64(largest))
+	out.WriteString("    mul.wide.u32 %rowStart, %row, %n;\n")
 	for _, p := range k.fn.Params {
 		b, ok := k.slices[p.ID]
 		if !ok {
