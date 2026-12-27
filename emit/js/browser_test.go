@@ -9,22 +9,53 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/odvcencio/kuda/attest"
 	"github.com/odvcencio/kuda/emit/js"
 	"github.com/odvcencio/kuda/std/gfx3d"
 	"github.com/odvcencio/kuda/std/web"
 )
 
-// Run the shipped ES module without npm, network access or a browser binary.
+// Run the shipped ES modules without npm, network access or a browser binary.
 func TestBrowserRuntime(t *testing.T) {
+	if matches, err := filepath.Glob("*.js"); err != nil || len(matches) != 0 {
+		t.Fatalf("expected zero hand-written .js files in emit/js, got %v (err=%v)", matches, err)
+	}
 	dir := t.TempDir()
-	runtime := js.BrowserRuntime()
-	for _, ban := range []string{"wasm_exec.js", "syscall/js", "new Function(", "innerHTML", "eval("} {
-		if bytes.Contains(runtime, []byte(ban)) {
-			t.Fatalf("unexpected runtime dependency %s", ban)
+	core := js.BrowserCoreRuntime()
+	gpu := js.BrowserGPURuntime()
+	coreGz, err := js.GzipBest(core)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpuGz, err := js.GzipBest(gpu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("boot.js (MIR core): raw=%d B gzip9=%d B; gpu.js (MIR KGPU v2): raw=%d B gzip9=%d B",
+		len(core), len(coreGz), len(gpu), len(gpuGz))
+	if len(core) > 8192 || len(coreGz) > 4096 {
+		t.Fatalf("boot.js exceeded budget: raw=%d B (max 8192) gzip9=%d B (max 4096)", len(core), len(coreGz))
+	}
+	for name, src := range map[string][]byte{"boot.js": core, "gpu.js": gpu} {
+		for _, ban := range []string{"wasm_exec.js", "syscall/js", "new Function(", "innerHTML", "eval(", "unused_browser_debug_banner", "unused_gpu_debug_banner"} {
+			if bytes.Contains(src, []byte(ban)) {
+				t.Fatalf("%s contains forbidden token %s", name, ban)
+			}
+		}
+		if audit, err := attest.AuditJS(string(src)); err != nil || !audit.OK {
+			t.Fatalf("%s failed AuditJS: ok=%v err=%v findings=%+v", name, audit != nil && audit.OK, err, audit)
 		}
 	}
-	if bytes.Count(runtime, []byte("function createGPUPlayer(")) != 1 {
-		t.Fatal("expected one shared KGPU decoder")
+	for _, ban := range []string{"function createGPUPlayer", "function decodeKGPU", "gpuCRC32C", "from\"", "from '"} {
+		if bytes.Contains(core, []byte(ban)) {
+			t.Fatalf("boot.js must not statically reference %s", ban)
+		}
+	}
+	if bytes.Count(gpu, []byte("function createGPUPlayer(")) != 1 {
+		t.Fatal("expected one shared KGPU decoder in gpu.js")
+	}
+	if !bytes.Contains(gpu, []byte("export function decodeKGPU(")) || !bytes.Contains(gpu, []byte("export function createGPUPlayer(")) {
+		t.Fatal("gpu.js must export decodeKGPU and createGPUPlayer")
 	}
 	packet, err := web.EncodePatchMailbox("$level", 9, []web.PatchOp{
 		{Kind: web.PatchSetText, Path: "level", Text: "4"},
@@ -37,19 +68,31 @@ func TestBrowserRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for path, data := range map[string][]byte{"runtime.mjs": runtime, "browser.mjs": []byte(browserProof), "signal.bin": packet, "bad.bin": dangerous} {
+	meshFrame, _, _, meshAsset := buildMeshV2Fixtures(t)
+	for path, data := range map[string][]byte{
+		"runtime.mjs": core,
+		"gpu.js":      gpu,
+		"browser.mjs": []byte(browserProof),
+		"lazy.mjs":    []byte(browserLazyProof),
+		"signal.bin":  packet,
+		"bad.bin":     dangerous,
+		"mesh.bin":    meshFrame,
+	} {
 		if err := os.WriteFile(filepath.Join(dir, path), data, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
+	_ = meshAsset
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip(err)
 	}
-	cmd := exec.CommandContext(t.Context(), node, "browser.mjs")
-	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("%v\n%s", err, out)
+	for _, script := range []string{"browser.mjs", "lazy.mjs"} {
+		cmd := exec.CommandContext(t.Context(), node, script)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v\n%s", script, err, out)
+		}
 	}
 }
 
@@ -156,7 +199,138 @@ assert(socket.closed && source.closed);
 assert.equal(calls.length,5);
 `
 
-func TestBrowserRuntimeMeshV2(t *testing.T) {
+const browserLazyProof = `
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import {applyGSXM,connectLive} from "./runtime.mjs";
+
+const packet = fs.readFileSync("signal.bin");
+const mesh = new Uint8Array(fs.readFileSync("mesh.bin"));
+const rgba = new Uint8Array(16).fill(0xaa);
+const asset = {id:25, width:2, height:2, rgba};
+
+// (a) Island-only page (data-kor-island, NO data-kor-scene): hydrates GSXM +
+// $signals and NEVER calls loadGPU / never imports gpu.js.
+let gpuLoads = 0, loadedURL = null;
+const makeIsland = () => ({children:[{}], getAttribute:()=>"$level", hasAttribute:k=>k==="data-kor-island"});
+const level = makeIsland(), scale = makeIsland();
+let sceneEl = null;
+const docA = {
+  getElementById: id => ({level, scale}[id]),
+  addEventListener() {},
+  querySelector: s => s.includes("data-kor-scene") ? sceneEl : null,
+  querySelectorAll: () => [],
+};
+const loc = new URL("https://local.test/");
+const winA = {
+  document: docA,
+  location: loc,
+  navigator: {gpu: {}},
+  history: {pushState() {}},
+  scrollTo() {},
+  addEventListener() {},
+};
+let wsSock;
+class MockWS {
+  constructor() { wsSock = this; this.readyState = 1; }
+  send() {}
+  close() {}
+}
+const bridgeA = {
+  event() {},
+  frame() { return mesh; },
+  resetGPU() {},
+};
+const loadGPU = async url => {
+  gpuLoads++;
+  loadedURL = url;
+  const mod = await import("./gpu.js");
+  return {
+    createGPUPlayer: cfg => mod.createGPUPlayer({...cfg, gpuDevice: mkDev(), gpuContext: mkCtx(), gpuFormat: "bgra8unorm"})
+  };
+};
+let submits = 0, draws = 0, indexed = 0;
+const pass = {setPipeline(){}, setVertexBuffer(){}, setIndexBuffer(){}, draw(){draws++;}, drawIndexed(){indexed++;}, end(){}};
+const mkDev = () => ({
+  createBuffer: d => ({...d, destroy(){}}),
+  createShaderModule: () => ({}),
+  createBindGroupLayout: () => ({}),
+  createPipelineLayout: () => ({}),
+  createTexture: d => ({...d, destroy(){}}),
+  createRenderPipeline: () => ({getBindGroupLayout:()=>({})}),
+  createCommandEncoder: () => ({beginRenderPass:()=>pass, finish:()=>"cmd"}),
+  queue: {writeTexture(){}, submit(){submits++;}},
+});
+const mkCtx = () => ({configure(){}, getCurrentTexture:()=>({createView:()=>({})})});
+
+assert.equal(applyGSXM(packet, docA), 9);
+assert.equal(level.textContent, "4");
+assert.equal(scale.children[0].textContent, "40");
+const mountA = connectLive({...winA, WebSocket: MockWS}, bridgeA, {loadGPU, gpuURL: "./gpu.js"});
+assert.equal(gpuLoads, 0, "island-only page must never load gpu.js");
+
+// (c) Soft-nav from island-only page to 3D page triggers lazy gpu.js import on arrival.
+sceneEl = {dataset: {korInit: "1"}, hidden: true};
+mountA();
+await new Promise(r => setTimeout(r, 30));
+assert.equal(gpuLoads, 1, "soft-nav to 3D page must lazy-load gpu.js once");
+assert.equal(loadedURL, "./gpu.js");
+// Navigating again must reuse the memoized module.
+sceneEl = null; mountA();
+sceneEl = {dataset: {korInit: "2"}, hidden: true}; mountA();
+await new Promise(r => setTimeout(r, 20));
+assert.equal(gpuLoads, 1, "gpu.js import must be memoized across navigations");
+
+// (b) Fresh 3D page (data-kor-scene): lazy-imports real ./gpu.js via default
+// URL resolution (no loadGPU hook) and replays KGPU v2 opaque/alpha mesh frame.
+const mod = await import("./gpu.js");
+let directLoads = 0;
+let sceneB = {dataset: {korInit: "3"}, hidden: true};
+const docB = {
+  addEventListener() {},
+  querySelector: s => {
+    if (s.includes("script[data-kor-boot]")) return {getAttribute: k => k === "data-kor-gpu" ? "./gpu.js" : null};
+    if (s.includes("data-kor-scene")) return sceneB;
+    return null;
+  },
+  querySelectorAll: () => [],
+};
+const winB = {document: docB, location: loc, navigator: {gpu: {}}, history: {pushState(){}}, scrollTo(){}, addEventListener(){}};
+connectLive(winB, bridgeA, {
+  loadGPU: async url => {
+    directLoads++;
+    assert.equal(url, "./gpu.js");
+    const m = await import(url);
+    assert.equal(typeof m.decodeKGPU, "function");
+    assert.equal(typeof m.createGPUPlayer, "function");
+    return m;
+  }
+});
+await new Promise(r => setTimeout(r, 20));
+assert.equal(directLoads, 1);
+const p = mod.createGPUPlayer({gpuDevice: mkDev(), gpuContext: mkCtx(), gpuFormat: "bgra8unorm"});
+assert.equal(p.replayWithTextureAsset(mesh, asset), mesh.length);
+assert.equal(submits, 1); assert.equal(indexed, 1); assert.equal(draws, 1);
+p.close();
+
+// Also exercise the default dynamic import("./gpu.js") path (no loadGPU hook).
+let defaultErr = null;
+const docC = {
+  addEventListener() {},
+  querySelector: s => {
+    if (s.includes("data-kor-scene")) return {dataset: {korInit: "4"}, hidden: true};
+    if (s.includes("data-kor-status")) return {set textContent(v) { defaultErr = v; }};
+    return null;
+  },
+  querySelectorAll: () => [],
+};
+connectLive({document: docC, location: loc, navigator: {gpu: {}}, history: {pushState(){}}, scrollTo(){}, addEventListener(){}}, bridgeA);
+await new Promise(r => setTimeout(r, 30));
+assert.equal(defaultErr, null, "default dynamic import('./gpu.js') must succeed");
+`
+
+func buildMeshV2Fixtures(t *testing.T) ([]byte, []byte, []byte, [32]byte) {
+	t.Helper()
 	var digest [32]byte
 	for i, w := range [8]uint32{
 		0x4c3dc176, 0x209a2866, 0x1939006a, 0x06cc0e7c,
@@ -275,9 +449,14 @@ func TestBrowserRuntimeMeshV2(t *testing.T) {
 	}
 	stampDigest(inlineFrame)
 
+	return frame, badProfile, inlineFrame, digest
+}
+
+func TestBrowserRuntimeMeshV2(t *testing.T) {
+	frame, badProfile, inlineFrame, _ := buildMeshV2Fixtures(t)
 	dir := t.TempDir()
 	for name, data := range map[string][]byte{
-		"runtime.mjs":   js.BrowserRuntime(),
+		"runtime.mjs":   js.BrowserGPURuntime(),
 		"mesh.bin":      frame,
 		"badprof.bin":   badProfile,
 		"inline.bin":    inlineFrame,

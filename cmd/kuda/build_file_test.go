@@ -141,6 +141,7 @@ func TestStandaloneWebSources(t *testing.T) {
 	}{
 		{"hero.kd", []string{"--emit-kd", input}, "func RenderHero("},
 		{"boot.js", []string{"--target=js", "--browser-runtime"}, "export function applyGSXM("},
+		{"gpu.js", []string{"--target=js", "--gpu-runtime"}, "export function createGPUPlayer("},
 	} {
 		file := filepath.Join(dir, "gen", tc.name)
 		if err := cmdBuild(append(tc.args, "-o", file)); err != nil {
@@ -151,7 +152,7 @@ func TestStandaloneWebSources(t *testing.T) {
 			t.Fatalf("%s missing %q: %v", tc.name, tc.want, err)
 		}
 	}
-	for _, args := range [][]string{{"--emit-kd", "-o", input, input}, {"--browser-runtime", "--target=js", input}, {"--browser-runtime", "--target=c23"}} {
+	for _, args := range [][]string{{"--emit-kd", "-o", input, input}, {"--browser-runtime", "--target=js", input}, {"--browser-runtime", "--target=c23"}, {"--browser-runtime", "--gpu-runtime", "--target=js"}, {"--gpu-runtime", "--target=c23"}} {
 		if err := cmdBuild(args); err == nil {
 			t.Fatalf("accepted conflicting build arguments %q", args)
 		}

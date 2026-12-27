@@ -55,10 +55,14 @@ func EmitScene3DBrowserBundle(mod *ir.Module, name string) (*Scene3DBrowserBundl
 	if !audit.OK || audit.Summary["import_count"] != 0 {
 		return nil, fmt.Errorf("scene requires freestanding wasm32 with zero imports: %v", audit.Findings)
 	}
+	gpuJS, err := emitGPUV2Core(false, false)
+	if err != nil {
+		return nil, err
+	}
 	return &Scene3DBrowserBundle{
 		Name: name, WASM: wasm,
 		HTML: []byte(strings.ReplaceAll(scenePage, "$scene", name)),
-		JS:   []byte(gpuV2JS + strings.ReplaceAll(sceneLoader, "$scene", name)),
+		JS:   append(gpuJS, strings.ReplaceAll(sceneLoader, "$scene", name)...),
 	}, nil
 }
 

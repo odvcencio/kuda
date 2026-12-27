@@ -304,6 +304,14 @@ func stmtsNeedAsync(stmts []ir.Stmt) bool {
 		switch ex := e.(type) {
 		case *ir.RecvExpr:
 			found = true
+		case *ir.JSIntrinsic:
+			if ex.Name == "js_async" {
+				found = true
+				return
+			}
+			for _, a := range ex.Args {
+				walkE(a)
+			}
 		case *ir.Unary:
 			walkE(ex.Operand)
 		case *ir.Binary:
@@ -356,10 +364,6 @@ func stmtsNeedAsync(stmts []ir.Stmt) bool {
 			}
 		case *ir.HostCallValue:
 			walkE(ex.Callee)
-			for _, a := range ex.Args {
-				walkE(a)
-			}
-		case *ir.JSIntrinsic:
 			for _, a := range ex.Args {
 				walkE(a)
 			}

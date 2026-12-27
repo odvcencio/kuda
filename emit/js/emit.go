@@ -163,7 +163,7 @@ func EmitWithReceipt(rawMod *ir.Module, opts Options) (*Bundle, error) {
 			fmt.Fprintf(&sb, "let %s = %s;\n", gName, ctx.formatGlobalInit(g))
 		}
 		for _, fn := range jsMod.Funcs {
-			if opts.IIFE && (fn.Name == "__init" || fn.ExportName == "__init") {
+			if fn.Name == "__init" || (opts.IIFE && fn.ExportName == "__init") {
 				initCall = ctx.emitInlinedInit(fn)
 				continue
 			}
@@ -1346,6 +1346,11 @@ func (c *emitCtx) emitJSIntrinsic(fn *ir.Func, locals map[int]string, v *ir.JSIn
 			return fmt.Sprintf("new FormData(%s, %s)", args[0], args[1])
 		}
 		return fmt.Sprintf("new FormData(%s)", args[0])
+	case "js_async":
+		if len(args) >= 1 {
+			return args[0]
+		}
+		return ""
 	case "js_import":
 		return fmt.Sprintf("import(%s)", args[0])
 	case "js_str_eq":

@@ -305,7 +305,8 @@ func cmdBuild(args []string) error {
 	pureGoOnly := fs.Bool("purego", false, "emit pure-Go only package for --target=gopkg")
 	minifyJS := fs.Bool("minify", true, "minify ES2022 output for --target=js")
 	wasmBridge := fs.Bool("wasm-bridge", true, "synthesize Plan 9 Fid /nav+/dom+/gpu WASM bridge for --target=js")
-	browserRuntime := fs.Bool("browser-runtime", false, "emit the standalone ES module for GSXM, KGPU, navigation and live streams")
+	browserRuntime := fs.Bool("browser-runtime", false, "emit the standalone core ES module for GSXM, navigation and live streams (lazy-loads GPU v2)")
+	gpuRuntime := fs.Bool("gpu-runtime", false, "emit the standalone KGPU v2 decoder and WebGPU player ES module")
 	emitKD := fs.Bool("emit-kd", false, "lower a .kdm file to caller-buffer Kuda SSR functions")
 	navLoader := fs.Bool("nav-loader", false, "emit standalone < 1.5 KB managed navigation loader for --target=js")
 	iifeJS := fs.Bool("iife", false, "wrap JS output in a classic-script IIFE")
@@ -360,13 +361,30 @@ func cmdBuild(args []string) error {
 	}
 
 	if *browserRuntime {
-		if len(pos) != 0 || target != ir.TargetJS || *emitKD || *navLoader {
+		if len(pos) != 0 || target != ir.TargetJS || *emitKD || *navLoader || *gpuRuntime {
 			return fmt.Errorf("--browser-runtime requires --target=js and no source")
 		}
 		if *outPath == "" {
 			*outPath = "boot.js"
 		}
-		return writeWebSource(*outPath, emitjs.BrowserRuntime())
+		data, err := emitjs.EmitBrowserCore(*minifyJS)
+		if err != nil {
+			return err
+		}
+		return writeWebSource(*outPath, data)
+	}
+	if *gpuRuntime {
+		if len(pos) != 0 || target != ir.TargetJS || *emitKD || *navLoader {
+			return fmt.Errorf("--gpu-runtime requires --target=js and no source")
+		}
+		if *outPath == "" {
+			*outPath = "gpu.js"
+		}
+		data, err := emitjs.EmitGPUV2(*minifyJS)
+		if err != nil {
+			return err
+		}
+		return writeWebSource(*outPath, data)
 	}
 	if *emitKD {
 		if len(pos) != 1 || filepath.Ext(pos[0]) != ".kdm" || filepath.Ext(*outPath) != ".kd" {

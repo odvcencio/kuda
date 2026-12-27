@@ -1,12 +1,27 @@
 package js
 
-import _ "embed"
+// BrowserCoreRuntime returns the minified standalone core browser ES module
+// (GSXM, WASM slice bridge, managed navigation, live WS/SSE, lazy GPU loader).
+func BrowserCoreRuntime() []byte {
+	b, err := EmitBrowserCore(true)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
 
-//go:embed browser.js
-var browserJS string
+// BrowserGPURuntime returns the minified standalone KGPU v2 decoder and WebGPU
+// player ES module, loaded lazily when a page contains [data-kor-scene].
+func BrowserGPURuntime() []byte {
+	b, err := EmitGPUV2(true)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
 
-// BrowserRuntime is a single dependency-free ES module. The player and the
-// standalone scene loader deliberately share the same KGPU decoder.
+// BrowserRuntime returns the minified standalone core browser ES module.
+// KGPU v2 is split into BrowserGPURuntime / EmitGPUV2 and lazy-loaded on demand.
 func BrowserRuntime() []byte {
-	return []byte(gpuV2JS + "\n" + browserJS)
+	return BrowserCoreRuntime()
 }
