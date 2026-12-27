@@ -10,6 +10,7 @@ import (
 // borrowCheck supplies resolved HIR types and lexical bindings to the same
 // range and lifetime checks as the compiler. Nothing is cached across forks.
 type borrowCheck struct {
+	parallel  *frontend.ParallelLoop
 	file      *FileIndex
 	resolve   func(*FileIndex, string, string) (*DeclHIR, bool)
 	emit      func(string, int, int, string, string)
@@ -392,4 +393,29 @@ func (b *borrowCheck) hasViewOutput(d *DeclHIR) bool {
 		}
 	}
 	return false
+}
+
+func (b *borrowCheck) checkParallelStore(s *StmtHIR) {
+	var indices []frontend.ParallelIndex
+	e := s.Target
+path:
+	for e != nil {
+		switch e.Kind {
+		case ExprField:
+			if strings.HasPrefix(b.types[e.Left], "&") {
+				break path
+			}
+		case ExprIndex:
+			indices = append(indices, frontend.ParallelIndex{Base: b.values[e.Left], Index: b.values[e.Right]})
+			if strings.HasPrefix(b.types[e.Left], "[]") {
+				break path
+			}
+		default:
+			break path
+		}
+		e = e.Left
+	}
+	if msg := b.parallel.CheckStore(b.values[s.Target], indices); msg != "" {
+		b.emit("KD3007", s.Line, s.Col, msg, frontend.ParallelStoreHint)
+	}
 }

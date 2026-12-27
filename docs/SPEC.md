@@ -375,6 +375,13 @@ Lexical fork-join `par { ... }`, bounded `chan<T>` (`send`, `recv`, `try_send`, 
 
 In C23 and generated Go packages, `par for i in lo..hi` splits the range into contiguous chunks and joins all workers before the next statement. Use `..=` to include the upper bound. Each iteration may write its own element, such as `out[i]`. Keep shared inputs read-only and avoid overlapping buffers. The frontend rejects direct writes to outer accumulators with `KD3007`.
 
+In `par for i, value in input`, use the position `i` to write a distinct
+output element. Two iterations may see the same `value`. Indexing shared
+output by that value can race. Shadowing `i` or using a slice shifted
+inside the loop also loses the disjointness proof. Both loop bindings
+are immutable and must have distinct names. Generic functions keep
+these rules and the same parallel scheduling request.
+
 The default limit is four workers. Set `@budget(threads = M)` on the function to change it. The emitters cap each pool at 64 workers and the number of iterations. C23 uses zero-alloc M:N work-stealing cooperative fibers by default (`--runtime=pthread` for explicit 1:1 OS pthread opt-in). Cooperative fibers also respect `MaxFibers`. C23 runs a single chunk or a failed launch inline. Go uses goroutines and a wait group. Loops with nonlocal exits run sequentially. MIRI always visits iterations in ascending order.
 
 #### CUDA kernels from `par for`

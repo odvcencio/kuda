@@ -329,3 +329,84 @@ func copyBoolMap(m map[string]bool) map[string]bool {
 	}
 	return out
 }
+
+// ParallelLoop tracks the binding that gives each worker a unique position.
+// The element of a collection can repeat. Only its ordinal or a range counter
+// can prove two iterations write different cells.
+type ParallelLoop struct {
+	parent *ParallelLoop
+	level  int
+	key    *borrowRoot
+}
+
+func NewParallelLoop(parent *ParallelLoop, level int, key *BorrowBinding) *ParallelLoop {
+	p := &ParallelLoop{parent: parent, level: level}
+	if key != nil {
+		p.key = key.bound.symbol
+	}
+	return p
+}
+
+// ParallelIndex represents one dimension of the array or slice being written.
+type ParallelIndex struct {
+	Base, Index BorrowValue
+}
+
+// CheckStore checks actual storage and binding identity, not source spellings.
+// A key that shadows a loop index has a different root. A fresh descriptor
+// inside the loop can shift a shared slice so that even v[i] aliases v[j].
+func (p *ParallelLoop) CheckStore(target BorrowValue, indices []ParallelIndex) string {
+	for ; p != nil; p = p.parent {
+		for _, dst := range target.places {
+			if dst.root.level < p.level && !p.disjoint(indices) {
+				return "parallel iterations may write the same location in " + dst.root.name
+			}
+		}
+	}
+	return ""
+}
+
+func (p *ParallelLoop) disjoint(indices []ParallelIndex) bool {
+	if p.key == nil || p.key.addressTaken {
+		return false
+	}
+	for _, proj := range indices {
+		if proj.Index.bound.symbol != p.key || len(proj.Base.places) != 1 {
+			continue
+		}
+		if proj.Base.places[0].root.level < p.level {
+			return true
+		}
+	}
+	return false
+}
+
+const ParallelStoreHint = "write to a local, use atomic operations, or index shared storage by the range counter or explicit iteration index"
+
+func (c *checker) checkParallelStore(ctx *fnCheckCtx, s *AssignStmt) {
+	var indices []ParallelIndex
+	e := s.Target
+path:
+	for {
+		switch x := unwrapParens(e).(type) {
+		case *FieldExpr:
+			if c.cf.ExprTypes[x.Target].Kind == ir.TypeRef {
+				break path
+			}
+			e = x.Target
+		case *IndexExpr:
+			indices = append(indices, ParallelIndex{Base: ctx.borrows[x.Target], Index: ctx.borrows[x.Index]})
+			// Following a view changes storage. An index into an array of
+			// slice descriptors proves nothing about their backing buffers.
+			if c.cf.ExprTypes[x.Target].Kind == ir.TypeSlice {
+				break path
+			}
+			e = x.Target
+		default:
+			break path
+		}
+	}
+	if msg := ctx.parallel.CheckStore(ctx.borrows[s.Target], indices); msg != "" {
+		c.errf(s.Pos, "KD3007", ParallelStoreHint, "%s", msg)
+	}
+}
