@@ -3,13 +3,13 @@ package portable
 import (
 	"fmt"
 	"go/format"
-	"math"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/odvcencio/kuda/emit/internal/gocleanup"
+	"github.com/odvcencio/kuda/emit/internal/goliteral"
 	"github.com/odvcencio/kuda/emit/internal/goview"
 	"github.com/odvcencio/kuda/ir"
 )
@@ -150,7 +150,7 @@ func (cg *codegen) collectReachable() {
 		scanType(e.Type())
 		switch ex := e.(type) {
 		case *ir.ConstFloat:
-			if math.IsNaN(ex.Val) || math.IsInf(ex.Val, 0) {
+			if goliteral.NeedsBits(ex.Val, ex.Ty.Kind) {
 				cg.feat.math = true
 			}
 		case *ir.GlobalGet:
@@ -359,6 +359,9 @@ func (cg *codegen) collectReachable() {
 
 	for _, g := range cg.mod.Globals {
 		if liveGlob[g.ID] {
+			if !g.InitNull && g.Type.IsFloat() && goliteral.NeedsBits(g.InitF64, g.Type.Kind) {
+				cg.feat.math = true
+			}
 			scanType(g.Type)
 			cg.liveGlobs = append(cg.liveGlobs, g)
 		}
@@ -1568,7 +1571,7 @@ func (cg *codegen) globalInit(g *ir.Global) string {
 		}
 		return "false"
 	case g.Type.IsFloat():
-		return formatFloat(g.InitF64, g.Type.Kind)
+		return goliteral.Float(g.InitF64, g.Type.Kind)
 	case g.Type.IsInteger() && g.InitU64 != 0:
 		return cg.integerLiteral(g.Type, g.InitU64)
 	default:
@@ -2193,7 +2196,7 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 		}
 		return fe.cg.integerLiteral(x.Ty, x.Val), nil
 	case *ir.ConstFloat:
-		return formatFloat(x.Val, x.Ty.Kind), nil
+		return goliteral.Float(x.Val, x.Ty.Kind), nil
 	case *ir.ConstBool:
 		if x.Val {
 			return "true", nil
@@ -3229,35 +3232,6 @@ func byteSliceLit(data []byte) string {
 		parts[i] = strconv.Itoa(int(b))
 	}
 	return "[]uint8{" + strings.Join(parts, ", ") + "}"
-}
-
-func formatFloat(v float64, kind ir.TypeKind) string {
-	if math.IsNaN(v) {
-		if kind == ir.TypeF32 {
-			return "float32(math.NaN())"
-		}
-		return "math.NaN()"
-	}
-	if math.IsInf(v, 1) {
-		if kind == ir.TypeF32 {
-			return "float32(math.Inf(1))"
-		}
-		return "math.Inf(1)"
-	}
-	if math.IsInf(v, -1) {
-		if kind == ir.TypeF32 {
-			return "float32(math.Inf(-1))"
-		}
-		return "math.Inf(-1)"
-	}
-	s := strconv.FormatFloat(v, 'g', -1, 64)
-	if !strings.ContainsAny(s, ".eE") {
-		s += ".0"
-	}
-	if kind == ir.TypeF32 {
-		return fmt.Sprintf("float32(%s)", s)
-	}
-	return s
 }
 
 func sanitizeIdent(s string) string {

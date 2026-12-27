@@ -84,6 +84,12 @@ Because Go's ThreadSanitizer (`-race`) cannot see memory loads/stores inside `.s
 
 #### Scalar math
 
+The Go package preserves the bits of a Kuda floating-point constant.
+Go constants cannot represent negative zero, infinity or a NaN payload.
+For those values the generator exports a variable initialized from the
+bits. Treat it as read-only. Kuda functions use the original value even
+if Go code assigns to the variable. Other finite constants stay constants.
+
 Use `math.hypot(x, y)` to compute a length without squaring large values first.
 For example, `func Radius(x: f64, y: f64) -> f64 { return math.hypot(x, y) }`
 exports `Radius` to Go.

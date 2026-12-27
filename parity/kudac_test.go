@@ -22,6 +22,46 @@ import (
 // matrices. Keep each probe self-contained, in pkg probe, returning i64.
 func kernelCorpus() []program {
 	return []program{
+		{"ieee_rounding", "i64", `pkg probe
+const Neg:f64 = -0.0
+var sign:f32 = -0.0f32
+`, `
+    if math.floor(-2.25) != -3.0 || math.ceil(-2.25) != -2.0 || math.trunc(-2.25) != -2.0 { return 1 }
+    if math.round_even(2.5) != 2.0 || math.round(2.5) != 3.0 || math.round(-2.5) != -3.0 { return 2 }
+    if math.f32_bits(math.trunc(-0.125f32)) != 0x80000000u32 { return 3 }
+    if math.f64_bits(math.min(-0.0, 0.0)) != 0x8000000000000000u64 { return 4 }
+    if math.f32_bits(math.max(-0.0f32, 0.0f32)) != 0u32 { return 5 }
+    if math.copysign(2.25, -0.0) != -2.25 { return 6 }
+    if math.round(math.f64_from_bits(0x3fdfffffffffffffu64)) != 0.0 { return 7 }
+    if math.round_even(-3.5f32) != -4.0f32 { return 8 }
+    if math.f64_bits(Neg) != 0x8000000000000000u64 { return 9 }
+    if math.f32_bits(sign) != 0x80000000u32 { return 10 }
+    if math.f32_bits(-(-0.0f32)) != 0u32 { return 11 }
+    if math.floor((x as f64)-0.25) != 2.0 { return 12 }
+    return 42
+`, 42},
+		{"ieee_select", "i64", `pkg probe
+var level:f64=9.25
+var visits:i32
+func change(n:i64) -> f64 {
+    visits=visits+1
+    level=0.5
+    return n as f64
+}
+`, `
+    let a=math.f64_from_bits(0x7ff8000000000042u64)
+    let b=math.f64_from_bits(0xfff8000000000009u64)
+    if math.f64_bits(math.min(a,b)) != 0x7ff8000000000042u64 { return 1 }
+    if math.f64_bits(math.max(1.0,b)) != 0xfff8000000000009u64 { return 2 }
+    let p=math.f32_from_bits(0x7fc00042u32)
+    let q=math.f32_from_bits(0xffc00009u32)
+    if math.f32_bits(math.max(q,p)) != 0xffc00009u32 { return 3 }
+    if math.f32_bits(math.min(-1.0f32,p)) != 0x7fc00042u32 { return 4 }
+    if math.f32_bits(math.copysign(q,1.0f32)) != 0x7fc00009u32 { return 5 }
+    let m=math.min(level,change(x))
+    if visits!=1 || m!=3.0 || level!=0.5 { return 6 }
+    return 42
+`, 42},
 		{"ordered_values", "i64", `pkg probe
 struct Pair {a:i64,b:i64}
 var cell:i64=9

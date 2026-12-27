@@ -159,6 +159,12 @@ loops, arrays, slices and records. Use the full `kuda` CLI for
 projects, standard streams, files, fallible functions and attestations.
 An unsupported target or operation returns an error.
 
+Use `math.round(x)` for ties away from zero and `math.round_even(x)` for
+ties to an even integer. For example, `math.round(-2.5)` returns `-3.0`
+and `math.round_even(-2.5)` returns `-2.0`. The Kuda-written compiler
+also emits `ceil`, `floor`, `trunc`, `min`, `max` and `copysign` directly
+for both `f32` and `f64`. The output needs no math library.
+
 Both native and WebAssembly programs can keep numeric state in global
 variables. For example, `var history: [4096]f32` starts with zeroes and
 keeps writes between calls. Global arrays and records own their data.
