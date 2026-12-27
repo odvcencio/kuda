@@ -12,23 +12,9 @@ import (
 // expression from the sum, and maps over the same slices. Keeping both
 // passes in one block avoids a temporary allocation and a second launch.
 type blockMap struct {
-	args                []blockArg
-	bytes               int
+	mapArguments
 	fold, finish, apply string
 }
-
-type blockArg struct {
-	kind, reg string
-	offset    int
-}
-
-func (b *blockMap) addArg(kind, reg string, align int) {
-	b.bytes = (b.bytes + align - 1) &^ (align - 1)
-	b.args = append(b.args, blockArg{kind, reg, b.bytes})
-	b.bytes += align
-}
-
-func (b *blockMap) stride() int { return (b.bytes + 7) &^ 7 }
 
 func (k *kernel) emitBlock(mod *ir.Module, out *strings.Builder, body []ir.Stmt, loop *ir.ForRange, end *ir.SliceLen) error {
 	init, a := body[0].(*ir.LocalSet)
@@ -44,20 +30,9 @@ func (k *kernel) emitBlock(mod *ir.Module, out *strings.Builder, body []ir.Stmt,
 		return fmt.Errorf("expected a private f32 sum and usize range 0..slice.len")
 	}
 	plan := &blockMap{}
-	for _, p := range k.fn.Params {
-		if p.Type.Kind == ir.TypeF32 {
-			k.values[p.ID] = k.temp()
-			plan.addArg("f32", k.values[p.ID], 4)
-			continue
-		}
-		buf, err := layout(mod, p.Type)
-		if err != nil {
-			return fmt.Errorf("%s: %w", p.Name, err)
-		}
-		k.slices[p.ID] = buf
-		plan.addArg("u64", fmt.Sprintf("%%arg%d", p.ID), 8)
+	if err := plan.prepare(k, mod, "arg"); err != nil {
+		return err
 	}
-	plan.addArg("u32", "%n", 4)
 	if k.slices[localID(length.Slice)].stride == 0 || k.slices[localID(end.Slice)].stride == 0 {
 		return fmt.Errorf("both bounds must be slice parameter lengths")
 	}
@@ -131,14 +106,7 @@ kd_broadcast:
 }
 
 func (b *blockMap) writeKernel(k *kernel, out *strings.Builder, groups int) {
-	if groups > 0 {
-		fmt.Fprintf(out, "    .param .align 8 .b8 kd_jobs[%d]\n", groups*b.stride())
-	} else {
-		for i, a := range b.args[:len(b.args)-1] {
-			fmt.Fprintf(out, "    .param .%s kd_arg%d,\n", a.kind, i)
-		}
-		out.WriteString("    .param .u32 kd_n\n")
-	}
+	b.writeParameters(out, groups)
 	out.WriteString(`)
 .reqntid 256, 1, 1
 {
@@ -164,21 +132,7 @@ func (b *blockMap) writeKernel(k *kernel, out *strings.Builder, groups int) {
     @%p bra kd_end;
     mov.u32 %job, %ctaid.y;
 `)
-	fmt.Fprintf(out, "    setp.ge.u32 %%p, %%job, %d;\n    @%%p bra kd_end;\n", max(1, groups))
-	if groups > 0 {
-		out.WriteString("    mov.u64 %jobs, kd_jobs;\n")
-		fmt.Fprintf(out, "    mad.wide.u32 %%task, %%job, %d, %%jobs;\n", b.stride())
-	}
-	for i, a := range b.args {
-		arg := fmt.Sprintf("kd_arg%d", i)
-		if i == n {
-			arg = "kd_n"
-		}
-		if groups > 0 {
-			arg = fmt.Sprintf("%%task+%d", a.offset)
-		}
-		fmt.Fprintf(out, "    ld.param.%s %s, [%s];\n", a.kind, a.reg, arg)
-	}
+	b.loadParameters(out, groups)
 	out.WriteString(`    setp.eq.u32 %p, %n, 0;
     @%p bra kd_end;
     mov.u32 %thread, %tid.x;

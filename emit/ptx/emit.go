@@ -19,7 +19,7 @@ func Emit(mod *ir.Module, target string) (string, error) {
 	return EmitWithGroups(mod, target, 0)
 }
 
-// EmitWithGroups also emits a <name>_grouped entry for each reduction
+// EmitWithGroups also emits a <name>_grouped entry for each kernel
 // when groups is positive. Its one by-value argument contains groups
 // records with naturally aligned arguments and an eight-byte stride alignment.
 func EmitWithGroups(mod *ir.Module, target string, groups int) (string, error) {
@@ -46,7 +46,7 @@ func EmitWithGroups(mod *ir.Module, target string, groups int) (string, error) {
 		if err := k.emit(mod, &out); err != nil {
 			return "", fmt.Errorf("ptx: %s: %w", name, err)
 		}
-		if groups > 0 && k.grouped != nil {
+		if groups > 0 {
 			grouped := name + "_grouped"
 			if seen[grouped] {
 				return "", fmt.Errorf("ptx: duplicate entry name %q", grouped)
@@ -152,21 +152,14 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 		}
 		return k.emitReduction(mod, out, loop, end)
 	}
+	plan := &elementMap{}
+	if err := plan.prepare(k, mod, "base"); err != nil {
+		return err
+	}
 	for _, p := range fn.Params {
-		if p.Type.Kind == ir.TypeF32 {
-			fmt.Fprintf(out, "    .param .f32 kd_arg%d,\n", p.ID)
-			k.values[p.ID] = k.temp()
-			k.line("ld.param.f32 %s, [kd_arg%d];", k.values[p.ID], p.ID)
-			continue
+		if b, ok := k.slices[p.ID]; ok {
+			k.line("mad.wide.u32 %%base%d, %%i, %d, %%base%d;", p.ID, b.stride, p.ID)
 		}
-		b, err := layout(mod, p.Type)
-		if err != nil {
-			return fmt.Errorf("%s: %w", p.Name, err)
-		}
-		k.slices[p.ID] = b
-		fmt.Fprintf(out, "    .param .u64 kd_arg%d,\n", p.ID)
-		k.line("ld.param.u64 %%base%d, [kd_arg%d];", p.ID, p.ID)
-		k.line("mad.wide.u32 %%base%d, %%i, %d, %%base%d;", p.ID, b.stride, p.ID)
 	}
 	param, ok := end.Slice.(*ir.LocalGet)
 	if !ok || k.slices[param.LocalID].stride == 0 {
@@ -175,33 +168,45 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 	if err := k.stmts(loop.Body); err != nil {
 		return err
 	}
-	out.WriteString("    .param .u32 kd_n\n)\n{\n")
-	fmt.Fprintf(out, "    .reg .b64 %%base<%d>;\n", len(fn.Params))
+	k.grouped = plan
+	plan.writeKernel(k, out, 0)
+	return nil
+}
+
+type elementMap struct{ mapArguments }
+
+func (b *elementMap) writeKernel(k *kernel, out *strings.Builder, groups int) {
+	b.writeParameters(out, groups)
+	out.WriteString(")\n{\n")
+	fmt.Fprintf(out, "    .reg .b64 %%base<%d>;\n", len(k.fn.Params))
 	if k.floats > 0 {
 		fmt.Fprintf(out, "    .reg .f32 %%f<%d>;\n", k.floats)
 	}
 	// Keep the index wide until the bounds check. Ignore extra rows and
 	// planes of a multidimensional launch to preserve single ownership.
 	out.WriteString(`    .reg .pred %p;
-    .reg .b32 %i, %n, %block, %threads, %lane, %extra;
+    .reg .b32 %i, %n, %block, %threads, %lane, %extra, %job;
     .reg .b64 %index, %wide, %limit;
-
-    mov.u32 %extra, %ctaid.y;
-    mov.u32 %lane, %ctaid.z;
-    or.b32 %extra, %extra, %lane;
+`)
+	if groups > 0 {
+		out.WriteString("    .reg .b64 %jobs, %task;\n")
+	}
+	out.WriteString(`    mov.u32 %extra, %ctaid.z;
     mov.u32 %lane, %tid.y;
     or.b32 %extra, %extra, %lane;
     mov.u32 %lane, %tid.z;
     or.b32 %extra, %extra, %lane;
     setp.ne.u32 %p, %extra, 0;
     @%p bra kd_end;
-    mov.u32 %block, %ctaid.x;
+    mov.u32 %job, %ctaid.y;
+`)
+	b.loadParameters(out, groups)
+	out.WriteString(`    mov.u32 %block, %ctaid.x;
     mov.u32 %threads, %ntid.x;
     mov.u32 %lane, %tid.x;
     mul.wide.u32 %index, %block, %threads;
     cvt.u64.u32 %wide, %lane;
     add.u64 %index, %index, %wide;
-    ld.param.u32 %n, [kd_n];
     cvt.u64.u32 %limit, %n;
     setp.ge.u64 %p, %index, %limit;
     @%p bra kd_end;
@@ -209,5 +214,4 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 `)
 	out.WriteString(k.body.String())
 	out.WriteString("kd_end:\n    ret;\n}\n")
-	return nil
 }

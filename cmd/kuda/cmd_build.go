@@ -244,7 +244,7 @@ func cmdBuild(args []string) error {
 	receiptPath := fs.String("receipt", "", "optional .kdreceipt.json output path")
 	debug := debugFlag(fs)
 	optLevel := fs.String("opt", "", "C23 optimization level (default -O3, -O0 with --debug)")
-	ptxGroups := fs.Int("ptx-groups", 0, "also emit grouped PTX row and block reductions for up to N jobs (1..32)")
+	ptxGroups := fs.Int("ptx-groups", 0, "also emit grouped PTX kernels for up to N jobs (1..32)")
 	march := fs.String("march", "", "target microarchitecture (e.g. native, haswell, sm_80)")
 	diffOpt := fs.Bool("diff-opt", false, "run ftlc --diff-opt (-O0 vs -O3) differential check for c23")
 	noCache := fs.Bool("no-cache", false, "disable .kuda/cache/ incremental build cache")

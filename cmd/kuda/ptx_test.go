@@ -154,6 +154,10 @@ func mv(w: []f32,x: []f32,y: []mut f32) {
         y[row] = sum
     }
 }
+@export("move_values")
+func move_values(x: []f32, y: []mut f32) {
+    par for i in 0..y.len { y[i] = x[i] }
+}
 `
 	if err := os.WriteFile(src, []byte(body), 0600); err != nil {
 		t.Fatal(err)
@@ -163,7 +167,8 @@ func mv(w: []f32,x: []f32,y: []mut f32) {
 			t.Fatal(err)
 		}
 		data, err := os.ReadFile(out)
-		if err != nil || !strings.Contains(string(data), ".entry mv(") || !strings.Contains(string(data), ".entry mv_grouped(") || !strings.Contains(string(data), "kd_jobs[128]") {
+		if err != nil || !strings.Contains(string(data), ".entry mv(") || !strings.Contains(string(data), ".entry mv_grouped(") || !strings.Contains(string(data), "kd_jobs[128]") ||
+			!strings.Contains(string(data), ".entry move_values_grouped(") || !strings.Contains(string(data), "kd_jobs[96]") {
 			t.Fatalf("missing grouped ABI: %v\n%s", err, data)
 		}
 	}
