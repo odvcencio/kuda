@@ -1343,11 +1343,6 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 		}
 		if ex.End != nil {
 			en = l.lowerExpr(fc, ex.End)
-		} else if base.Type().Kind == ir.TypeArray {
-			// A fixed array is an address on wasm32, not a packed slice.
-			en = &ir.ConstInt{Ty: ir.TyUsize, Val: uint64(base.Type().ArrayLen)}
-		} else {
-			en = &ir.SliceLen{Slice: base}
 		}
 		return &ir.SliceSub{Slice: base, Start: st, End: en, Ty: ty}
 	case *TryExpr:
@@ -1501,7 +1496,7 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 					fc.preStmts = append(fc.preStmts, &ir.LocalSet{Pos: ex.Pos, LocalID: id, Val: obj})
 					obj = &ir.LocalGet{LocalID: id, Ty: obj.Type()}
 				}
-				return &ir.SliceSub{Slice: obj, Start: args[0], End: &ir.SliceLen{Slice: obj}, Ty: ty}
+				return &ir.SliceSub{Slice: obj, Start: args[0], Ty: ty}
 			}
 		}
 		if _, ok := ir.IntegerSignature(fe.Field, obj.Type()); ok {

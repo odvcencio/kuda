@@ -103,7 +103,8 @@ func CacheKey(sourceHashes map[string]string, manifestHash string, target ir.Tar
 		compilerVersion = CompilerVersion
 	}
 	h := sha256.New()
-	fmt.Fprintf(h, "kuda.buildcache.v1|ver=%s|target=%s|ptr=%d|manifest=%s\n",
+	// v1 lost the distinction between omitted and explicit slice endpoints.
+	fmt.Fprintf(h, "kuda.buildcache.v2|ver=%s|target=%s|ptr=%d|manifest=%s\n",
 		compilerVersion, target.String(), ptrSize, manifestHash)
 	keys := make([]string, 0, len(sourceHashes))
 	for k := range sourceHashes {

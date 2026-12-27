@@ -245,8 +245,11 @@ A range expression `a[lo..hi]` borrows the existing storage. It includes
 `lo` and excludes `hi`. The endpoints are unsigned offsets. Each clips to
 the length of the current view. A reversed range is empty. For a four-element
 array, `a[2..99]` has two elements and `a[1..3][1..99]` has one. An omitted
-end uses the length of the base, which is evaluated once. A single index
-such as `a[4]` traps when it falls outside the view.
+end uses the length of the base, which is evaluated once. For example,
+`get()[1..]` calls `get` once and `get()[1..get().len]` calls it twice.
+A single index such as `a[4]` traps when it falls outside the view.
+With `--proof-opt`, the compiler uses the clipped length to prove an
+index safe, including when the parent is itself a slice.
 
 For a fixed array `a: [N]T`, `a.len` is `N` as a `usize`. An expression
 such as `rows[next()].len` calls `next()` once and checks the row index.
