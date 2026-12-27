@@ -213,6 +213,8 @@ func floatBody(op string, t ir.Type) string {
 	switch op {
 	case "f32_exp2_approx":
 		return exp2ApproxBody
+	case "f32_exp_approx":
+		return expApproxBody
 	case "copysign":
 		body = `return FROM((((BITS(x) as u64) & (SIGN - 1u64)) | ((BITS(y) as u64) & SIGN)) as WORD)`
 	case "min", "max":
@@ -273,11 +275,22 @@ const exp2ApproxBody = `
 if x != x { return x }
 if x >= 128.0f32 { return math.f32_from_bits(2139095040u32) }
 if x <= -150.0f32 { return 0.0f32 }
-var n = x as i32
-let delta = (x as f64) - (n as f64)
+let exponent = x as f64
+` + powerOfTwoBody
+
+const expApproxBody = `
+if x != x { return x }
+if x >= 89.0f32 { return math.f32_from_bits(2139095040u32) }
+if x <= -104.0f32 { return 0.0f32 }
+let exponent = (x as f64) * 1.4426950408889634
+` + powerOfTwoBody
+
+const powerOfTwoBody = `
+var n = exponent as i32
+let delta = exponent - (n as f64)
 if delta > 0.5 { n = n + 1i32 }
 if delta < -0.5 { n = n - 1i32 }
-let r = ((x as f64) - (n as f64)) * 0.6931471805599453
+let r = (exponent - (n as f64)) * 0.6931471805599453
 var p = 1.0 / 362880.0
 p = 1.0 / 40320.0 + r * p
 p = 1.0 / 5040.0 + r * p

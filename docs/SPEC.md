@@ -191,6 +191,14 @@ Writing an `f64` suffix first rounds the literal to `f64`.
 
 ### 3.3 Scalar math
 
+`math.f32_exp_approx(x)` estimates e raised to an `f32` exponent. For
+example, `math.f32_exp_approx(0.0f32)` returns `1.0f32`. The result is
+`f32`. Inputs of at least 89 return positive infinity and inputs at or
+below −104 return positive zero. NaNs propagate. In an `@fastmath` PTX
+reduction, the compiler splits the input into a power of two and a small
+remainder before calling `ex2.approx`. This keeps extra precision for
+large exponents and allows subnormal results.
+
 `math.f32_exp2_approx(x)` estimates two raised to an `f32` exponent and
 returns an `f32`. Use it for activations that allow small differences
 between targets. The portable implementation reduces the exponent to an

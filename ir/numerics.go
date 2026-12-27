@@ -49,7 +49,7 @@ func MathSignature(name string, t Type) (NumericSignature, bool) {
 	n := 1
 	out := t
 	switch name {
-	case "f32_exp2_approx":
+	case "f32_exp2_approx", "f32_exp_approx":
 		t, out = TyF32, TyF32
 	case "f32_bits":
 		t, out = TyF32, TyU32
