@@ -121,3 +121,28 @@ func TestScalarHelpersKeepCallSiteBounds(t *testing.T) {
 		}
 	}
 }
+
+// The CLI verifier rejects duplicate callees. Users of the emitter
+// can also pass a module directly from CompileForTarget.
+func TestScalarHelperRejectsAmbiguousBodies(t *testing.T) {
+	mod := compile(t, `pkg duplicate
+
+@target(js)
+func scale(x: f32) -> f32 {
+    return x + 1.0f32
+}
+@target(ptx)
+func scale(x: f32) -> f32 {
+    return x + 2.0f32
+}
+@export("apply_scale")
+func apply_scale(x: []f32, y: []mut f32) {
+    par for i in 0..y.len {
+        y[i] = scale(x[i])
+    }
+}`)
+	code, err := ptx.Emit(mod, "sm_75")
+	if err == nil || !strings.Contains(err.Error(), "ambiguous PTX helper") || code != "" {
+		t.Fatalf("duplicate scale: emitted %d bytes, err=%v", len(code), err)
+	}
+}

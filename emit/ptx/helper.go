@@ -13,7 +13,18 @@ func (k *kernel) scalarCall(call *ir.Call) (string, error) {
 	if k.mod == nil || k.row != nil || call.IsExtern || call.NumericOp != "" {
 		return "", fmt.Errorf("unsupported PTX call to %q", call.FuncName)
 	}
-	fn := k.mod.FuncByName(call.FuncName)
+	// A module passed directly to the emitter may not have run the
+	// CLI verifier. Never choose a body by declaration order.
+	var fn *ir.Func
+	for _, candidate := range k.mod.Funcs {
+		if candidate.Name != call.FuncName {
+			continue
+		}
+		if fn != nil {
+			return "", fmt.Errorf("ambiguous PTX helper %q", call.FuncName)
+		}
+		fn = candidate
+	}
 	if fn == nil || fn.ExportName != "" || !fn.IsPure() || fn.Task != nil || fn.IsTest || fn.IsVerify || len(fn.AssertFacts) != 0 ||
 		(fn.Targets != 0 && !fn.Targets.Has(ir.TargetPTX)) ||
 		fn.Ret.Kind != ir.TypeF32 || len(fn.Params) != len(call.Args) || len(fn.Body) == 0 {
