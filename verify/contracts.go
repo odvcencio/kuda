@@ -1270,6 +1270,14 @@ func collectAddrTakenLocals(fn *ir.Func) map[int]bool {
 			}
 		case *ir.TupleGet:
 			walkE(ex.Base)
+		case *ir.CapAcquire:
+		case *ir.CapInvoke:
+			walkE(ex.Grant)
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *ir.CapDelegate:
+			walkE(ex.Grant)
 		case *ir.MakeEnum:
 			for _, p := range ex.Payload {
 				walkE(p)
@@ -1372,6 +1380,10 @@ func collectAddrTakenLocals(fn *ir.Func) map[int]bool {
 			case *ir.SendStmt:
 				walkE(s.Channel)
 				walkE(s.Val)
+			case *ir.CapRevoke:
+				walkE(s.Grant)
+			case *ir.CapClunk:
+				walkE(s.Grant)
 			case *ir.Eval:
 				walkE(s.Expr)
 			}

@@ -53,7 +53,8 @@ type File struct {
 	PkgPos     ir.Pos
 	Comments   []Comment
 	Imports    []*ImportDecl
-	Caps       []*CapDecl
+	Caps         []*CapDecl
+	Capabilities []*CapabilityDecl
 	Consts     []*ConstDecl
 	Globals    []*GlobalDecl
 	Aliases    []*TypeAliasDecl
@@ -310,6 +311,25 @@ type CapEntryDecl struct {
 	Name    string
 	Mode    string
 	TypeRef *TypeRef
+}
+
+type CapabilityDecl struct {
+	Pos     ir.Pos
+	EndPos  ir.Pos
+	Attrs   []Attr
+	Pub     bool
+	Name    string
+	Methods []CapabilityMethod
+}
+
+func (d *CapabilityDecl) DeclPos() ir.Pos    { return d.Pos }
+func (d *CapabilityDecl) DeclEndPos() ir.Pos { return d.EndPos }
+
+type CapabilityMethod struct {
+	Pos    ir.Pos
+	Name   string
+	Params []ParamDecl
+	Ret    *TypeRef
 }
 
 type StructDecl struct {

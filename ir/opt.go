@@ -316,6 +316,10 @@ func (fo *funcOpt) scanStmts(stmts []Stmt, inConcurrentOrDefer bool) {
 		case *SendStmt:
 			fo.scanExpr(s.Channel)
 			fo.scanExpr(s.Val)
+		case *CapRevoke:
+			fo.scanExpr(s.Grant)
+		case *CapClunk:
+			fo.scanExpr(s.Grant)
 		case *Eval:
 			fo.scanExpr(s.Expr)
 		}
@@ -359,6 +363,14 @@ func (fo *funcOpt) scanExpr(e Expr) {
 		}
 	case *TupleGet:
 		fo.scanExpr(ex.Base)
+	case *CapAcquire:
+	case *CapInvoke:
+		fo.scanExpr(ex.Grant)
+		for _, a := range ex.Args {
+			fo.scanExpr(a)
+		}
+	case *CapDelegate:
+		fo.scanExpr(ex.Grant)
 	case *MakeEnum:
 		for _, p := range ex.Payload {
 			fo.scanExpr(p)
@@ -698,6 +710,12 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 			s.Channel = fo.optExpr(s.Channel, env)
 			s.Val = fo.optExpr(s.Val, env)
 			out = append(out, s)
+		case *CapRevoke:
+			s.Grant = fo.optExpr(s.Grant, env)
+			out = append(out, s)
+		case *CapClunk:
+			s.Grant = fo.optExpr(s.Grant, env)
+			out = append(out, s)
 
 		case *Eval:
 			s.Expr = fo.optExpr(s.Expr, env)
@@ -838,6 +856,17 @@ func (fo *funcOpt) optExpr(e Expr, env propEnv) Expr {
 		return ex
 	case *TupleGet:
 		ex.Base = fo.optExpr(ex.Base, env)
+		return ex
+	case *CapAcquire:
+		return ex
+	case *CapInvoke:
+		ex.Grant = fo.optExpr(ex.Grant, env)
+		for i := range ex.Args {
+			ex.Args[i] = fo.optExpr(ex.Args[i], env)
+		}
+		return ex
+	case *CapDelegate:
+		ex.Grant = fo.optExpr(ex.Grant, env)
 		return ex
 	case *MakeEnum:
 		for i := range ex.Payload {
@@ -1611,6 +1640,14 @@ func walkElisionSites(fn *Func, visit func(site, op string, node any)) {
 			}
 		case *TupleGet:
 			walkE(ex.Base)
+		case *CapAcquire:
+		case *CapInvoke:
+			walkE(ex.Grant)
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *CapDelegate:
+			walkE(ex.Grant)
 		case *MakeEnum:
 			for _, p := range ex.Payload {
 				walkE(p)
@@ -1774,6 +1811,10 @@ func walkElisionSites(fn *Func, visit func(site, op string, node any)) {
 			case *SendStmt:
 				walkE(s.Channel)
 				walkE(s.Val)
+			case *CapRevoke:
+				walkE(s.Grant)
+			case *CapClunk:
+				walkE(s.Grant)
 			case *Eval:
 				walkE(s.Expr)
 			}

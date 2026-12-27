@@ -254,10 +254,12 @@ type Module struct {
 	CodeDigest      string        `json:"code_digest,omitempty"`
 	Package         string        `json:"package"`
 	SourceFile      string        `json:"source_file,omitempty"`
-	Structs         []*StructDef   `json:"structs,omitempty"`
-	Enums           []*EnumDef     `json:"enums,omitempty"`
-	ErrorSets       []*ErrorSetDef `json:"error_sets,omitempty"`
-	Caps            []*CapDecl    `json:"caps,omitempty"`
+	Structs         []*StructDef    `json:"structs,omitempty"`
+	Enums           []*EnumDef      `json:"enums,omitempty"`
+	ErrorSets       []*ErrorSetDef  `json:"error_sets,omitempty"`
+	Caps            []*CapDecl      `json:"caps,omitempty"`
+	CapInterfaces   []*CapInterface `json:"cap_interfaces,omitempty"`
+	CapBindings     []*CapBinding   `json:"cap_bindings,omitempty"`
 	Consts          []*ConstDef   `json:"consts,omitempty"`
 	Globals         []*Global     `json:"globals,omitempty"`
 	Externs         []*ExternDecl `json:"externs,omitempty"`
@@ -1260,6 +1262,8 @@ func (m *Module) DCE(target Target, onlyExports ...string) *Module {
 		Enums:           m.Enums,
 		ErrorSets:       m.ErrorSets,
 		Caps:            m.Caps,
+		CapInterfaces:   m.CapInterfaces,
+		CapBindings:     m.CapBindings,
 		Consts:          m.Consts,
 		Verifies:        m.Verifies,
 		DataBase:        m.DataBase,

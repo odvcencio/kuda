@@ -425,6 +425,8 @@ func goTypeString(t ir.Type, ctx *emitContext) string {
 		return ExportGoName(t.Name)
 	case ir.TypeEnum:
 		return ExportGoName(t.Name)
+	case ir.TypeGrant:
+		return "KdGrant"
 	case ir.TypeTuple:
 		var b strings.Builder
 		b.WriteString("struct { ")
@@ -505,6 +507,9 @@ func renderPureGoMIRFile(ctx *emitContext) string {
 		fmt.Fprintf(&b, "\t%s\n", imp)
 	}
 	b.WriteString(")\n\n")
+	if moduleUsesGrants(ctx.mod) {
+		emitGoGrantRuntime(&b, ctx.mod)
+	}
 	b.WriteString("var (\n\t_ = bytes.Equal\n\t_ = binary.LittleEndian\n\t_ = math.Float32bits\n)\n\n")
 	if ctx.usesSincos {
 		b.WriteString(`func kdPureSincos64(x float64) (float64, float64) {
@@ -1000,6 +1005,10 @@ func renderGoBlock(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope, loop bo
 				}
 			}
 			fmt.Fprintf(b, "\t%s <- %s\n", renderGoExpr(s.Channel, sc), coerceGoExpr(s.Val, elemTy, sc))
+		case *ir.CapRevoke:
+			fmt.Fprintf(b, "\tkdGrantRevoke(%s)\n", renderGoExpr(s.Grant, sc))
+		case *ir.CapClunk:
+			fmt.Fprintf(b, "\tkdGrantClunk(%s)\n", renderGoExpr(s.Grant, sc))
 		case *ir.ParBlock:
 			if len(s.Branches) == 0 {
 				continue
@@ -1411,7 +1420,7 @@ func renderGoZeroValue(t ir.Type, ctx *emitContext) string {
 		return "0"
 	case ir.TypeStr:
 		return `""`
-	case ir.TypeStruct, ir.TypeArray, ir.TypeOptional, ir.TypeResult, ir.TypeTuple,
+	case ir.TypeStruct, ir.TypeArray, ir.TypeOptional, ir.TypeResult, ir.TypeTuple, ir.TypeGrant,
 		ir.TypeVec4f, ir.TypeVec4i, ir.TypeVec16u8, ir.TypeMat4f, ir.TypeEnum:
 		if ctx != nil {
 			return goTypeString(t, ctx) + "{}"
@@ -1613,6 +1622,24 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 
 	case *ir.TupleGet:
 		return fmt.Sprintf("(%s).F%d", renderGoExpr(ex.Base, sc), ex.Index)
+
+	case *ir.CapAcquire:
+		rt := goTypeString(ex.Ty, sc.ctx)
+		return fmt.Sprintf("func() %s { _v, _e := kdGrantAcquire(%d); return %s{Val: _v, Err: _e} }()", rt, ex.BindingID, rt)
+
+	case *ir.CapDelegate:
+		rt := goTypeString(ex.Ty, sc.ctx)
+		return fmt.Sprintf("func() %s { _v, _e := kdGrantDelegate(%s, %d); return %s{Val: _v, Err: _e} }()", rt, renderGoExpr(ex.Grant, sc), ex.BindingID, rt)
+
+	case *ir.CapInvoke:
+		rt := goTypeString(ex.Ty, sc.ctx)
+		_, needMode, _ := ir.ParseCapVerb(ex.Verb)
+		bufExpr := "nil"
+		if len(ex.Args) > 0 {
+			bufExpr = renderGoExpr(ex.Args[0], sc)
+		}
+		return fmt.Sprintf("func() %s { _v, _e := kdGrantInvoke(%s, %d, %d, %s); return %s{Val: _v, Err: _e} }()",
+			rt, renderGoExpr(ex.Grant, sc), uint8(ex.VerbMask), uint8(needMode), bufExpr, rt)
 
 	case *ir.StructLit:
 		if ex.Ty.Kind == ir.TypeVec4f {

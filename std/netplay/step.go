@@ -213,6 +213,14 @@ func scanStepBodyNoPanic(mod *ir.Module, stmts []ir.Stmt) string {
 			}
 		case *ir.TupleGet:
 			walkE(x.Base)
+		case *ir.CapAcquire:
+		case *ir.CapInvoke:
+			walkE(x.Grant)
+			for _, a := range x.Args {
+				walkE(a)
+			}
+		case *ir.CapDelegate:
+			walkE(x.Grant)
 		case *ir.Call:
 			if x.FuncName == "assert" || x.FuncName == "panic" || strings.Contains(x.FuncName, "alloc") {
 				reason = fmt.Sprintf("forbidden call %q", x.FuncName)

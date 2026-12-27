@@ -826,3 +826,33 @@ func scan_map(items: [](i32, i64)) -> i64 {
 		}
 	}
 }
+
+func TestGrammarParsesWave4CCapabilityInterfaces(t *testing.T) {
+	const src = `
+pkg wave4c.demo
+
+capability ReadSamples {
+    read(dst: []mut u8) -> !usize;
+    stat(dst: []mut u8) -> !usize
+}
+
+cap Samples at "/samples" {
+    file "pcm": rw u8,
+}
+
+@entry("pcm")
+impl ReadSamples for Samples {}
+
+func read_from<C: ReadSamples>(src: &C, dst: []mut u8) -> !usize {
+    return src.read(dst);
+}
+`
+	root, w, err := walk.ParseFromBlob(LanguageName, Blob(), []byte(src))
+	if err != nil {
+		t.Fatalf("ParseFromBlob failed: %v", err)
+	}
+	if root == nil || w == nil || root.HasError() || root.HasErrorOrMissing() {
+		lang, _ := Language()
+		t.Fatalf("Wave 4C CST contains error/missing nodes:\n%s", root.SExpr(lang))
+	}
+}

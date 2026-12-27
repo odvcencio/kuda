@@ -82,6 +82,8 @@ func (fc *fnLowerCtx) evaluation(e ir.Expr) evaluation {
 		return fc.evaluations(x.Elems)
 	case *ir.TupleGet:
 		return fc.evaluation(x.Base)
+	case *ir.CapAcquire, *ir.CapInvoke, *ir.CapDelegate:
+		return changes
 	case *ir.MakeEnum:
 		return fc.evaluations(x.Payload)
 	}

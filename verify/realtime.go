@@ -370,6 +370,10 @@ func (s *rtScan) block(stmts []ir.Stmt, live int64) {
 		case *ir.SendStmt:
 			s.n.effects[rtChannel] = true
 			expr(x.Channel, x.Val)
+		case *ir.CapRevoke:
+			expr(x.Grant)
+		case *ir.CapClunk:
+			expr(x.Grant)
 		case *ir.Eval:
 			expr(x.Expr)
 		default:
@@ -406,6 +410,12 @@ func (s *rtScan) exprs(live int64, es ...ir.Expr) {
 			walk(v.Elems...)
 		case *ir.TupleGet:
 			walk(v.Base)
+		case *ir.CapAcquire:
+		case *ir.CapInvoke:
+			walk(v.Grant)
+			walk(v.Args...)
+		case *ir.CapDelegate:
+			walk(v.Grant)
 		case *ir.MakeEnum:
 			walk(v.Payload...)
 		case *ir.TagOf:

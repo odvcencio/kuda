@@ -109,6 +109,9 @@ func EmitWithReceipt(rawMod *ir.Module, opts Options) (*Bundle, error) {
 	}
 
 	viewStart := sb.Len()
+	if moduleUsesGrants(jsMod) {
+		emitJSGrantRuntime(&sb, jsMod)
+	}
 	globalNames := computeGlobalNames(jsMod, opts.Minify && opts.IIFE)
 	fnNames := computeFuncNames(jsMod, opts.Minify && opts.IIFE, globalNames)
 
@@ -738,6 +741,10 @@ func (c *emitCtx) emitStmtsInner(sb *strings.Builder, fn *ir.Func, locals map[in
 			c.emitAltBlock(sb, fn, locals, s, indent)
 		case *ir.SendStmt:
 			fmt.Fprintf(sb, "%sawait %s.send(%s);\n", indent, c.emitExpr(fn, locals, s.Channel), c.coerceChanSend(fn, locals, s.Channel, s.Val))
+		case *ir.CapRevoke:
+			fmt.Fprintf(sb, "%s$kdGrantRevoke(%s);\n", indent, c.emitValue(fn, locals, s.Grant))
+		case *ir.CapClunk:
+			fmt.Fprintf(sb, "%s$kdGrantClunk(%s);\n", indent, c.emitValue(fn, locals, s.Grant))
 		case *ir.Eval:
 			fmt.Fprintf(sb, "%s%s;\n", indent, c.emitExpr(fn, locals, s.Expr))
 		}
@@ -980,6 +987,17 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		return "({ " + strings.Join(fields, ", ") + " })"
 	case *ir.TupleGet:
 		return fmt.Sprintf("(%s).f%d", c.emitValue(fn, locals, v.Base), v.Index)
+	case *ir.CapAcquire:
+		return fmt.Sprintf("$kdGrantAcquire(%d)", v.BindingID)
+	case *ir.CapDelegate:
+		return fmt.Sprintf("$kdGrantDelegate(%s, %d)", c.emitValue(fn, locals, v.Grant), v.BindingID)
+	case *ir.CapInvoke:
+		_, needMode, _ := ir.ParseCapVerb(v.Verb)
+		bufExpr := "null"
+		if len(v.Args) > 0 {
+			bufExpr = c.emitValue(fn, locals, v.Args[0])
+		}
+		return fmt.Sprintf("$kdGrantInvoke(%s, %d, %d, %s)", c.emitValue(fn, locals, v.Grant), uint8(v.VerbMask), uint8(needMode), bufExpr)
 	case *ir.ArrayLit:
 		elems := make([]string, len(v.Elems))
 		for i, el := range v.Elems {

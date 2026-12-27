@@ -105,6 +105,7 @@ func lowerWithTarget(cf *CheckedFile, target ir.Target) (*ir.Module, error) {
 	l.synthesizeDeriveFuncs()
 	l.synthesizeFSMFuncs()
 	l.synthesizeCapFuncs()
+	l.synthesizeCapInterfaces()
 	if err := l.synthesizeGradFuncs(); err != nil {
 		return nil, err
 	}
@@ -1654,6 +1655,9 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 	if res, ok := l.lowerIterPipeline(fc, ex); ok {
 		return res
 	}
+	if res, ok := l.lowerCapCall(fc, ex, ty); ok {
+		return res
+	}
 	if ic, ok := l.cf.InterpCalls[ex]; ok {
 		off := l.mod.AddData([]byte(ic.Format))
 		args := make([]ir.Expr, 1+len(ic.Args))
@@ -2287,6 +2291,14 @@ func hashStmts(b *strings.Builder, stmts []ir.Stmt) {
 			b.WriteString("<-")
 			hashExpr(b, s.Val)
 			b.WriteString(");")
+		case *ir.CapRevoke:
+			b.WriteString("CREV(")
+			hashExpr(b, s.Grant)
+			b.WriteString(");")
+		case *ir.CapClunk:
+			b.WriteString("CCLK(")
+			hashExpr(b, s.Grant)
+			b.WriteString(");")
 		case *ir.Break:
 			b.WriteString("BRK;")
 		case *ir.Continue:
@@ -2379,6 +2391,20 @@ func hashExpr(b *strings.Builder, e ir.Expr) {
 		b.WriteString("TG(")
 		hashExpr(b, x.Base)
 		fmt.Fprintf(b, ".%d@%d)", x.Index, x.Offset)
+	case *ir.CapAcquire:
+		fmt.Fprintf(b, "CACQ(%d)", x.BindingID)
+	case *ir.CapInvoke:
+		fmt.Fprintf(b, "CINV(%s,", x.Verb)
+		hashExpr(b, x.Grant)
+		for _, a := range x.Args {
+			b.WriteByte(',')
+			hashExpr(b, a)
+		}
+		b.WriteByte(')')
+	case *ir.CapDelegate:
+		fmt.Fprintf(b, "CDEL(%d,", x.BindingID)
+		hashExpr(b, x.Grant)
+		b.WriteByte(')')
 	case *ir.MakeEnum:
 		fmt.Fprintf(b, "ME(%s::%s=%d(", x.EnumName, x.Variant, x.Tag)
 		for _, p := range x.Payload {
