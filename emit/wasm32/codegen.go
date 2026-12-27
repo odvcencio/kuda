@@ -119,6 +119,7 @@ type fnCompiler struct {
 	mctx          *moduleCtx
 	fn            *ir.Func
 	extraLocals   []byte
+	floatTemp     [2][3]uint32
 	code          bytes.Buffer
 	labels        []labelKind
 	scopes        []scopeFrame
@@ -2005,56 +2006,42 @@ func (c *fnCompiler) emitBinary(b *ir.Binary) error {
 			return fmt.Errorf("unsupported vec16u8 op %s", b.Op)
 		}
 		return nil
-	case ir.TypeF32:
-		switch b.Op {
-		case "+":
-			c.code.WriteByte(0x92)
-		case "-":
-			c.code.WriteByte(0x93)
-		case "*":
-			c.code.WriteByte(0x94)
-		case "/":
-			c.code.WriteByte(0x95)
-		case "==":
-			c.code.WriteByte(0x5B)
-		case "!=":
-			c.code.WriteByte(0x5C)
-		case "<":
-			c.code.WriteByte(0x5D)
-		case ">":
-			c.code.WriteByte(0x5E)
-		case "<=":
-			c.code.WriteByte(0x5F)
-		case ">=":
-			c.code.WriteByte(0x60)
-		default:
-			return fmt.Errorf("unsupported f32 op %s", b.Op)
+	case ir.TypeF32, ir.TypeF64:
+		// The f64 arithmetic and comparison instructions follow their
+		// f32 counterparts in the same order, with different offsets.
+		vt, add, eq := byte(valF32), byte(0x92), byte(0x5b)
+		if lt.Kind == ir.TypeF64 {
+			vt, add, eq = valF64, 0xa0, 0x61
 		}
-		return nil
-	case ir.TypeF64:
+		var opcode byte
 		switch b.Op {
 		case "+":
-			c.code.WriteByte(0xA0)
+			opcode = add
 		case "-":
-			c.code.WriteByte(0xA1)
+			opcode = add + 1
 		case "*":
-			c.code.WriteByte(0xA2)
+			opcode = add + 2
 		case "/":
-			c.code.WriteByte(0xA3)
+			opcode = add + 3
 		case "==":
-			c.code.WriteByte(0x61)
+			opcode = eq
 		case "!=":
-			c.code.WriteByte(0x62)
+			opcode = eq + 1
 		case "<":
-			c.code.WriteByte(0x63)
+			opcode = eq + 2
 		case ">":
-			c.code.WriteByte(0x64)
+			opcode = eq + 3
 		case "<=":
-			c.code.WriteByte(0x65)
+			opcode = eq + 4
 		case ">=":
-			c.code.WriteByte(0x66)
+			opcode = eq + 5
 		default:
-			return fmt.Errorf("unsupported f64 op %s", b.Op)
+			return fmt.Errorf("unsupported %s op %s", lt, b.Op)
+		}
+		if mathcall.InvalidResult(c.fn, b) {
+			c.strictFloat(vt, opcode, false)
+		} else {
+			c.code.WriteByte(opcode)
 		}
 		return nil
 	}
@@ -3165,7 +3152,7 @@ func (c *fnCompiler) emitMathUnary(v *ir.MathUnary) error {
 	}
 	switch v.Op {
 	case "f32_sqrt":
-		c.code.WriteByte(0x91)
+		c.strictFloat(valF32, 0x91, true)
 	case "f32_abs":
 		c.code.WriteByte(0x8B)
 	case "f32_bits":
@@ -3173,7 +3160,7 @@ func (c *fnCompiler) emitMathUnary(v *ir.MathUnary) error {
 	case "f32_from_bits":
 		c.code.WriteByte(0xBE) // f32.reinterpret_i32
 	case "f64_sqrt":
-		c.code.WriteByte(0x9F)
+		c.strictFloat(valF64, 0x9F, true)
 	case "f64_abs":
 		c.code.WriteByte(0x99)
 	case "f64_bits":
@@ -4408,4 +4395,46 @@ func (c *fnCompiler) emitStoreScalarToSlot(slotLoc uint32, ty ir.Type, emitVal f
 		return fmt.Errorf("unsupported spilled local store type %s", ty)
 	}
 	return nil
+}
+
+// The operands are already on the stack. Reuse one set of locals per
+// precision across expressions, including nested arithmetic.
+func (c *fnCompiler) strictFloat(vt, opcode byte, unary bool) {
+	ix, eq := 0, byte(0x5b)
+	nan := []byte{0x43, 0, 0, 0xc0, 0xff}
+	if vt == valF64 {
+		ix, eq = 1, 0x61
+		nan = []byte{0x44, 0, 0, 0, 0, 0, 0, 0xf8, 0xff}
+	}
+	slots := &c.floatTemp[ix]
+	if slots[2] == 0 {
+		for i := range slots {
+			slots[i] = c.allocTemp(vt)
+		}
+	}
+	x, y, v := slots[0], slots[1], slots[2]
+	if !unary {
+		c.emitLocalSet(y)
+	}
+	c.emitLocalTee(x)
+	if !unary {
+		c.emitLocalGet(y)
+	}
+	c.code.WriteByte(opcode)
+	c.emitLocalTee(v)
+	c.emitLocalGet(v)
+	c.code.Write([]byte{eq, 0x04, vt})
+	c.emitLocalGet(v)
+	c.code.WriteByte(0x05)
+	c.code.Write(nan)
+	c.emitLocalGet(v)
+	c.emitLocalGet(x)
+	c.emitLocalGet(x)
+	c.code.WriteByte(eq)
+	if !unary {
+		c.emitLocalGet(y)
+		c.emitLocalGet(y)
+		c.code.Write([]byte{eq, 0x71})
+	}
+	c.code.Write([]byte{0x1b, 0x0b})
 }

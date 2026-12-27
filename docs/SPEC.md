@@ -201,6 +201,13 @@ These operations take floating-point arguments. An `f32` call returns
 integers and preserve integer precision. Floating-point bounds propagate
 NaNs and select negative zero for the minimum of opposite zeros.
 
+When scalar `+`, `-`, `*`, `/` or `sqrt` produces a NaN from inputs that
+are all numbers or infinities, strict arithmetic returns a negative quiet
+NaN. Its bits are `0xffc00000` for `f32` and `0xfff8000000000000` for
+`f64`. Examples include zero divided by zero and the square root of a
+negative number. Operations on existing NaNs may propagate their payload.
+Code marked `@fastmath` must not rely on this bit pattern.
+
 Hosted C23 uses the platform math library. Portable binaries and Go packages
 use Go math, and JavaScript uses `Math`. For the WebAssembly host interface,
 see [scalar math imports](WEB_AND_GFX3D.md#scalar-math-imports).

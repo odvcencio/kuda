@@ -1135,6 +1135,15 @@ func (e *emitter) emitRodata(b *strings.Builder) {
 // emitTypes emits all enums and structs in deterministic topological order with
 // `_Static_assert` proofs for `@wire`, `@repr(c)`, `@repr(packed)`, and tagged unions.
 func (e *emitter) emitTypes(b *strings.Builder) {
+	// FTLC emits SSE/AVX on x86-64. Those instructions already produce
+	// negative quiet NaNs for invalid operations. Keep that loop shape
+	// visible to its vectorizer. Other targets normalize invalid results.
+	b.WriteString("#if defined(__x86_64__) && defined(__FTLC__)\n")
+	b.WriteString("#define KD_IEEE_BINARY(T,X,OP,Y,N) (((T)(X)) OP ((T)(Y)))\n")
+	b.WriteString("#else\n")
+	b.WriteString("#define KD_IEEE_BINARY(T,X,OP,Y,N) ({ T kd_x=(X); T kd_y=(Y); T kd_v=kd_x OP kd_y; kd_v!=kd_v && kd_x==kd_x && kd_y==kd_y ? (N) : kd_v; })\n")
+	b.WriteString("#endif\n\n")
+
 	emittedEnum := make(map[string]bool, len(e.mod.Enums))
 	emittedStruct := make(map[string]bool, len(e.mod.Structs))
 
@@ -2567,6 +2576,9 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		}
 		lt := x.Left.Type()
 		rt := x.Right.Type()
+		if mathcall.InvalidResult(e.curFunc, x) {
+			return strictArithmetic(x.Ty, x.Op, l, r), nil
+		}
 		// Structural equality for str, slices, and fixed byte arrays.
 		if x.Op == "==" || x.Op == "!=" {
 			neg := ""
@@ -2968,7 +2980,7 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		}
 		switch x.Op {
 		case "f32_sqrt":
-			return fmt.Sprintf("sqrtf((float)(%s))", a), nil
+			return strictArithmetic(x.Ty, "sqrt", a, ""), nil
 		case "f32_abs":
 			return fmt.Sprintf("fabsf((float)(%s))", a), nil
 		case "f64_bits", "f64_from_bits":
@@ -2978,7 +2990,7 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		case "f32_from_bits":
 			return fmt.Sprintf("kd_f32_from_bits((uint32_t)(%s))", a), nil
 		case "f64_sqrt":
-			return fmt.Sprintf("sqrt((double)(%s))", a), nil
+			return strictArithmetic(x.Ty, "sqrt", a, ""), nil
 		case "f64_abs":
 			return fmt.Sprintf("fabs((double)(%s))", a), nil
 		default:
@@ -4107,6 +4119,9 @@ func (e *emitter) scalarMath(op string, ty ir.Type, args []string) (string, erro
 		return fmt.Sprintf("({ %s _a = (%s); %s _b = (%s); (%s) ? _a : _b; })",
 			e.cType(ty), args[0], e.cType(ty), args[1], test), nil
 	}
+	if op == "sqrt" {
+		return strictArithmetic(ty, op, args[0], ""), nil
+	}
 	if op == "abs" {
 		op = "fabs"
 	}
@@ -4471,4 +4486,16 @@ func vec4Swizzle(base, swiz string) (string, bool) {
 	}
 	return fmt.Sprintf("({ kd_vec4f _v = (%s); (kd_vec4f){ _v[%d], _v[%d], _v[%d], _v[%d] }; })",
 		base, lanes[0], lanes[1], lanes[2], lanes[3]), true
+}
+
+func strictArithmetic(t ir.Type, op, left, right string) string {
+	ty, bits, nan, root := "double", "uint64_t", "0xfff8000000000000ULL", "sqrt"
+	if t.Kind == ir.TypeF32 {
+		ty, bits, nan, root = "float", "uint32_t", "0xffc00000U", "sqrtf"
+	}
+	invalid := fmt.Sprintf("((union { %s u; %s f; }){.u=%s}).f", bits, ty, nan)
+	if op == "sqrt" {
+		return fmt.Sprintf("({ %s kd_nan_x=(%s); kd_nan_x<0 ? %s : %s(kd_nan_x); })", ty, left, invalid, root)
+	}
+	return fmt.Sprintf("KD_IEEE_BINARY(%s, (%s), %s, (%s), %s)", ty, left, op, right, invalid)
 }

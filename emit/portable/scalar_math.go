@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/odvcencio/kuda/emit/internal/goliteral"
 	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
 )
@@ -22,6 +23,9 @@ func (cg *codegen) emitScalarMath(x *ir.Call, args []string) (string, bool) {
 	op, needsMath := cg.scalarMath(x)
 	if op == "" {
 		return "", false
+	}
+	if op == "sqrt" {
+		return goliteral.Arithmetic(x.Ty, op, args[0], ""), true
 	}
 	if !needsMath {
 		ty := cg.goType(x.Ty)

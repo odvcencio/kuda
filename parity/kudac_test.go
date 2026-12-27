@@ -22,6 +22,26 @@ import (
 // matrices. Keep each probe self-contained, in pkg probe, returning i64.
 func kernelCorpus() []program {
 	return []program{
+		{"ieee_invalid", "i64", `pkg probe
+var count:i64
+func read(x:i64)->f64 {count=count+1; return (x-3) as f64}
+`, `
+    let z = (x - 3) as f64
+    let p = 1.0 / z
+    let n = math.f64_from_bits(0x7ff8000000000042u64)
+    let f = z as f32
+    if math.f64_bits(read(x)/read(x)) != 0xfff8000000000000u64 || count != 2 {return 1}
+    if math.f64_bits(p+(-p)) != 0xfff8000000000000u64 {return 2}
+    if math.f64_bits(p-p) != 0xfff8000000000000u64 {return 3}
+    if math.f64_bits(z*p) != 0xfff8000000000000u64 {return 4}
+    if math.f64_bits(math.sqrt(z-1.0)) != 0xfff8000000000000u64 {return 5}
+    if math.f64_bits(n + z) != 0x7ff8000000000042u64 {return 6}
+    if math.f64_bits(n / z) != 0x7ff8000000000042u64 {return 7}
+    if math.f32_bits(f/f) != 0xffc00000u32 {return 8}
+    if math.f32_bits(math.sqrt(f-2.0f32)) != 0xffc00000u32 {return 9}
+    return 42
+`, 42},
+
 		{"typed_bindings", "i64", `pkg probe
 const Rate:f64=44100
 const Half:f64=1/2

@@ -798,6 +798,9 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 	case *ir.Binary:
 		l := c.emitExpr(fn, locals, v.Left)
 		r := c.emitExpr(fn, locals, v.Right)
+		if mathcall.InvalidResult(fn, v) {
+			return strictArithmetic(v.Ty, v.Op, l, r)
+		}
 		if v.Left.Type().Kind == ir.TypeStr && v.Right.Type().Kind == ir.TypeStr {
 			switch v.Op {
 			case "==", "!=":
@@ -976,9 +979,9 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 			}
 			return fmt.Sprintf("((d,x)=>{d.set%s(0,x);return d.get%s(0)})(new DataView(new ArrayBuffer(%s)),%s)", ft, it, size, a)
 		case "f32_sqrt":
-			return fmt.Sprintf("Math.fround(Math.sqrt(%s))", a)
+			return strictArithmetic(v.Ty, "sqrt", a, "")
 		case "f64_sqrt":
-			return fmt.Sprintf("Math.sqrt(%s)", a)
+			return strictArithmetic(v.Ty, "sqrt", a, "")
 		case "f32_abs", "f64_abs":
 			return fmt.Sprintf("Math.abs(%s)", a)
 		default:
@@ -1018,6 +1021,9 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 				if arg.Type().Kind == ir.TypeF32 {
 					args[i] = "Math.fround(" + args[i] + ")"
 				}
+			}
+			if op == "sqrt" {
+				return strictArithmetic(v.Ty, op, args[0], "")
 			}
 			call := "Math." + op + "(" + strings.Join(args, ", ") + ")"
 			if v.Ty.Kind == ir.TypeF32 {
@@ -1838,4 +1844,19 @@ func countLocalRefsStmts(stmts []ir.Stmt, out map[int]int) {
 			walkE(s.Expr)
 		}
 	}
+}
+
+func strictArithmetic(t ir.Type, op, left, right string) string {
+	raw := "x" + op + "y"
+	params, args := "x,y", left+","+right
+	test := "z!==z&&x===x&&y===y"
+	if op == "sqrt" {
+		raw = "Math.sqrt(x)"
+		params, args = "x", left
+		test = "x<0"
+	}
+	if t.Kind == ir.TypeF32 {
+		raw = "Math.fround(" + raw + ")"
+	}
+	return fmt.Sprintf("((%s)=>{const z=%s;return %s ? -Number.NaN : z})(%s)", params, raw, test, args)
 }
