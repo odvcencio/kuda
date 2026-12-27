@@ -178,13 +178,9 @@ func (c *checker) instantiateGenericStruct(name string, args []ir.Type, pos ir.P
 	if _, exists := c.cf.Structs[mangled]; exists {
 		return ir.StructType(mangled)
 	}
-	// Cycle guard for recursive instantiations.
-	if c.instantiating[mangled] {
-		c.errf(pos, "KD2504", "break recursive value cycles using Idx<T> or *T",
-			"infinite generic struct instantiation cycle for %s", mangled)
+	if !c.beginGenericType(mangled, pos) {
 		return ir.TyInvalid
 	}
-	c.instantiating[mangled] = true
 	defer delete(c.instantiating, mangled)
 
 	subst := make(map[string]ir.Type, len(sd.TypeParams))
@@ -253,12 +249,9 @@ func (c *checker) instantiateGenericEnum(name string, args []ir.Type, pos ir.Pos
 	if existing, exists := c.cf.Enums[mangled]; exists {
 		return ir.EnumType(mangled, existing.Repr)
 	}
-	if c.instantiating[mangled] {
-		c.errf(pos, "KD2504", "break recursive enum cycles using Idx<T> or *T",
-			"infinite generic enum instantiation cycle for %s", mangled)
+	if !c.beginGenericType(mangled, pos) {
 		return ir.TyInvalid
 	}
-	c.instantiating[mangled] = true
 	defer delete(c.instantiating, mangled)
 
 	repr := ir.TypeU8
@@ -341,6 +334,11 @@ func (c *checker) instantiateGenericAlias(name string, args []ir.Type, pos ir.Po
 		c.errf(pos, "KD2501", "", "generic type alias %s expects %d type argument(s), got %d", name, len(ad.TypeParams), len(args))
 		return ir.TyInvalid
 	}
+	mangled := mangleGenericName(name, args)
+	if !c.beginGenericType(mangled, pos) {
+		return ir.TyInvalid
+	}
+	defer delete(c.instantiating, mangled)
 	subst := make(map[string]ir.Type, len(ad.TypeParams))
 	for i, tp := range ad.TypeParams {
 		subst[tp] = args[i]
@@ -450,9 +448,8 @@ func (c *checker) instantiateTemplate(tmpl *FnDecl, mangled string, args []ir.Ty
 	if sig, exists := c.cf.FnSigs[mangled]; exists {
 		return sig, mangled
 	}
-	if len(c.cf.MonoFuncs) > 256 {
-		c.errf(pos, "KD2504", "check for unbounded recursive generic instantiation",
-			"generic instantiation limit exceeded while instantiating %s", mangled)
+	work := c.specializations()
+	if !work.reserve(mangled, pos, &c.diags) {
 		return nil, ""
 	}
 
@@ -516,6 +513,9 @@ func (c *checker) instantiateTemplate(tmpl *FnDecl, mangled string, args []ir.Ty
 		EndPos:      cloned.EndPos,
 	}
 	if m := c.traits; m != nil && len(args) > 0 {
+		parent := work.depth
+		work.depth = work.levels[mangled]
+		defer func() { work.depth = parent }()
 		for _, tp := range tmpl.TypeParamSpecs {
 			for _, bound := range tp.Bounds {
 				_, ds := m.env.CheckSatisfiesBound(bound, subst[tp.Name], pos)
@@ -738,7 +738,7 @@ func prepareTraits(file *File, env *TraitEnv) (*File, *traitMono, []diag.Diagnos
 	m := &traitMono{
 		file:         file,
 		env:          env,
-		boundedFuncs: make(map[string]*FnDecl),
+		templates:    make(map[string]*FnDecl),
 		structFields: make(map[string]map[string]*TypeRef),
 		structDefs:   make(map[string]*StructDecl),
 		enumDefs:     make(map[string]*EnumDecl),
@@ -763,9 +763,10 @@ func prepareTraits(file *File, env *TraitEnv) (*File, *traitMono, []diag.Diagnos
 	for _, fn := range file.Funcs {
 		if fn.Receiver == nil {
 			m.fnRetTypes[fn.Name] = fn.RetType
-			if fnHasTraitBounds(fn) {
-				m.boundedFuncs[fn.Name] = fn
-			} else {
+			if len(fn.TypeParams) != 0 {
+				m.templates[fn.Name] = fn
+			}
+			if !fnHasTraitBounds(fn) {
 				m.emittedFn[fn.Name] = true
 			}
 		}
@@ -867,10 +868,13 @@ func prepareTraits(file *File, env *TraitEnv) (*File, *traitMono, []diag.Diagnos
 
 func (m *traitMono) drain() []*FnDecl {
 	var materialized []*FnDecl
+	parent := m.work.depth
+	defer func() { m.work.depth = parent }()
 	// Drain queued witness functions and monomorphized bounded generic functions until fixed point.
 	for len(m.queue) > 0 {
 		item := m.queue[0]
 		m.queue = m.queue[1:]
+		m.work.depth = m.work.levels[item.fn.Name]
 		if item.fn.Body != nil {
 			scope := m.scopeForFn(item.fn, nil)
 			item.fn.Body = m.rewriteBlock(item.fn.Body, scope, item.activeTrait)
@@ -906,13 +910,14 @@ type monoTraitItem struct {
 type traitMono struct {
 	file         *File
 	env          *TraitEnv
-	boundedFuncs map[string]*FnDecl
+	templates    map[string]*FnDecl
 	structFields map[string]map[string]*TypeRef
 	structDefs   map[string]*StructDecl
 	enumDefs     map[string]*EnumDecl
 	emittedFn    map[string]bool
 	witnessNames map[string]string // trait|targetKey|method -> fnName
 	monoFuncs    map[string]bool
+	work         specializationWork
 	varTypes     map[string]*TypeRef
 	fnRetTypes   map[string]*TypeRef
 	queue        []monoTraitItem
@@ -1012,6 +1017,9 @@ func (m *traitMono) ensureWitness(traitName string, target *TypeRef, methodName 
 	if m.emittedFn[fnName] {
 		fnName = sanitizeIdent(traitName) + "__" + fnName
 	}
+	if !m.work.reserve(fnName, pos, &m.diags) {
+		return "", nil, false
+	}
 	m.witnessNames[wkey] = fnName
 	m.emittedFn[fnName] = true
 
@@ -1069,13 +1077,6 @@ func (m *traitMono) ensureWitness(traitName string, target *TypeRef, methodName 
 }
 
 func (m *traitMono) instantiateBoundedFn(tmpl *FnDecl, typeArgs map[string]*TypeRef, pos ir.Pos) (string, *TypeRef, bool) {
-	if len(m.monoFuncs) > 256 {
-		m.diags = append(m.diags, makeTraitDiag(pos, "KD2504",
-			fmt.Sprintf("generic instantiation limit exceeded for %s", tmpl.Name),
-			"check for unbounded recursive bounded generic instantiation"))
-		return "", nil, false
-	}
-
 	// Verify all type params bound and satisfy declared trait bounds (KD2802/KD2803/KD2804).
 	mangleParts := make([]string, len(tmpl.TypeParamSpecs))
 	for i, tp := range tmpl.TypeParamSpecs {
@@ -1099,6 +1100,9 @@ func (m *traitMono) instantiateBoundedFn(tmpl *FnDecl, typeArgs map[string]*Type
 	ret := cloneTypeRefSubst(tmpl.RetType, typeArgs)
 	if m.monoFuncs[mangled] {
 		return mangled, ret, true
+	}
+	if !m.work.reserve(mangled, pos, &m.diags) {
+		return "", nil, false
 	}
 	m.monoFuncs[mangled] = true
 	m.emittedFn[mangled] = true
@@ -1231,6 +1235,23 @@ func (m *traitMono) rewriteStmt(st Stmt, scope map[string]*TypeRef, activeTrait 
 	return st
 }
 
+func (m *traitMono) callBindings(tmpl *FnDecl, args []Expr, scope map[string]*TypeRef) map[string]*TypeRef {
+	params := make(map[string]bool, len(tmpl.TypeParams))
+	for _, tp := range tmpl.TypeParams {
+		params[tp] = true
+	}
+	subst := make(map[string]*TypeRef, len(tmpl.TypeParams))
+	for i, a := range args {
+		if i >= len(tmpl.Params) {
+			break
+		}
+		if at := m.inferExprType(a, scope); at != nil {
+			unifyTypeRefPat(tmpl.Params[i].TypeRef, at, params, subst)
+		}
+	}
+	return subst
+}
+
 func (m *traitMono) rewriteExpr(e Expr, scope map[string]*TypeRef, activeTrait *TraitDef) Expr {
 	if e == nil {
 		return nil
@@ -1242,20 +1263,8 @@ func (m *traitMono) rewriteExpr(e Expr, scope map[string]*TypeRef, activeTrait *
 		}
 		// Case 1: bounded generic free call `sum_all(items)`.
 		if id, ok := x.Callee.(*IdentExpr); ok {
-			if tmpl, isBounded := m.boundedFuncs[id.Name]; isBounded {
-				tpSet := make(map[string]bool, len(tmpl.TypeParams))
-				for _, tp := range tmpl.TypeParams {
-					tpSet[tp] = true
-				}
-				subst := make(map[string]*TypeRef, len(tmpl.TypeParams))
-				for i, a := range x.Args {
-					if i >= len(tmpl.Params) {
-						break
-					}
-					if at := m.inferExprType(a, scope); at != nil {
-						unifyTypeRefPat(tmpl.Params[i].TypeRef, at, tpSet, subst)
-					}
-				}
+			if tmpl := m.templates[id.Name]; fnHasTraitBounds(tmpl) {
+				subst := m.callBindings(tmpl, x.Args, scope)
 				if mangled, _, ok := m.instantiateBoundedFn(tmpl, subst, x.Pos); ok {
 					x.Callee = &IdentExpr{Pos: id.Pos, Name: mangled}
 				}
@@ -1469,6 +1478,11 @@ func (m *traitMono) inferExprType(e Expr, scope map[string]*TypeRef) *TypeRef {
 	case *CallExpr:
 		if id, ok := x.Callee.(*IdentExpr); ok {
 			if rt, ok := m.fnRetTypes[id.Name]; ok {
+				// A nested free call can feed a trait-bound argument. Use
+				// the concrete result type of id(x) to select its witness.
+				if tmpl := m.templates[id.Name]; tmpl != nil {
+					return cloneTypeRefSubst(rt, m.callBindings(tmpl, x.Args, scope))
+				}
 				return rt
 			}
 		}

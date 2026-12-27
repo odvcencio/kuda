@@ -428,10 +428,10 @@ var diagCatalog = []DiagDoc{
 		Category:    "generics",
 		Severity:    "error",
 		Title:       "Recursive generic cycle or instantiation limit",
-		Summary:     "Monomorphizing a generic struct, enum, or function created an infinite value recursion or exceeded the compiler's instantiation depth limit.",
+		Summary:     "A generic type forms a cycle or a specialization exceeds the depth, symbol length, or per-package count limit.",
 		BadExample:  "pkg app\nstruct Node<T> { val: T, next: Node<T> }\n",
 		GoodExample: "pkg app\nstruct Node<T> { val: T, next: Idx<Node<T>> }\n",
-		Remediation: "Break recursive generic value cycles using 4-byte arena handles (`Idx<T>`) or raw pointers (`*T`), and ensure recursive generic functions terminate on concrete types.",
+		Remediation: "Break recursive value cycles using arena handles (`Idx<T>`) or pointers (`*T`). Check whether recursive calls grow their types or the package uses too many distinct specializations.",
 	},
 	{
 		Code:        "KD2505",

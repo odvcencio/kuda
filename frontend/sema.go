@@ -574,6 +574,7 @@ type checker struct {
 	structMeta     map[string]genericInstInfo
 	enumMeta       map[string]genericInstInfo
 	instantiating  map[string]bool
+	work           specializationWork
 	typeParamEnv   map[string]ir.Type
 	monoQueue      []monoWorkItem
 }
@@ -1557,11 +1558,14 @@ type fnCheckCtx struct {
 }
 
 func (c *checker) checkFunctions() {
+	work := c.specializations()
+	defer func() { work.depth = 0 }()
 	for _, fn := range c.cf.File.Funcs {
 		if c.cf.isTemplate(fn) {
 			continue
 		}
 		sig := c.cf.FnSigs[c.fnSigName(fn)]
+		work.depth = work.levels[fn.Name]
 		c.checkFnContracts(fn, sig)
 		if hasAttrName(fn.Attrs, "task") {
 			c.checkTaskBudget(fn, sig)
@@ -1573,6 +1577,7 @@ func (c *checker) checkFunctions() {
 		}
 		c.checkFnBody(sig, fn.Body)
 	}
+	work.depth = 0
 	for i, vd := range c.cf.File.Verifies {
 		prefix := "__verify_"
 		if vd.IsTest {
@@ -1586,6 +1591,7 @@ func (c *checker) checkFunctions() {
 	for len(c.monoQueue) > 0 {
 		item := c.monoQueue[0]
 		c.monoQueue = c.monoQueue[1:]
+		work.depth = work.levels[item.decl.Name]
 		// Fold and validate limits for each specialization before lowering.
 		// A bare "budget" marker carries no runtime ceiling.
 		c.checkFnBudget(item.decl, item.sig)

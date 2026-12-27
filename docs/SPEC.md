@@ -309,6 +309,20 @@ A struct and its copies may live only as long as every borrowed field. You can r
 - **Transparent `@derive(Eq, Wire, Debug, Json)` (`frontend/derive.go`)**: Synthesizes real callable `ir.Func`s — `<T>_eq(a, b) -> bool`, `<T>_wire_size() -> u32`, `<T>_wire_align() -> u32`, `<T>_debug() -> str`, `<T>_debug_fields() -> usize`, `<T>_to_json(v, out) -> usize` (zero-alloc pure-MIR encoder), and `<T>_json_schema() -> str` — inspectable via `kuda explain` (`3,968 B` live C23 ELF, `allocates: null`).
 - **Multi-File Packages and Embedded Modules**: See [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md) for `kuda.toml`, `.kuda/cache/` (`5.07x` warm speedup), 3-color DFS cycle detection (`KD5001`), `[capabilities]` enforcement (`KD4202`), and the 16 core `std.*` and 7 application `x.*` modules.
 
+#### Generic specialization limits
+
+Kuda reuses each concrete function, including recursive calls with the
+same argument types. Independent calls in a package can share helpers
+without increasing the nesting depth. A chain can introduce at most
+256 new specializations. This limit follows calls across generic functions,
+receiver methods and trait implementations.
+
+The compiler reports `KD2504` for cycles in generic aliases, for excessive
+depth and for generated names longer than 16 KiB. It also limits a compilation
+to 8,192 specialized functions and 8,192 specialized records and enums.
+If a type grows at every recursive call, move the varying part into a
+value such as a slice or an arena index.
+
 #### Methods on generic records and enums
 
 A method can use the type parameters of its receiver. For example, calling
