@@ -14,8 +14,8 @@ func TestReplayTokenRoundTripAndTamperRejection(t *testing.T) {
 	seed := uint64(0xdeadbeefcafebabe)
 	draws := []uint64{0, 1, 25, 535, 1 << 40, ^uint64(0)}
 	tok := EncodeReplayToken(seed, draws)
-	if !strings.HasPrefix(tok, "lcv1_") {
-		t.Fatalf("expected lcv1_ prefix, got %q", tok)
+	if !strings.HasPrefix(tok, "kdv1_") {
+		t.Fatalf("expected kdv1_ prefix, got %q", tok)
 	}
 
 	gotSeed, gotDraws, err := DecodeReplayToken(tok)
@@ -160,8 +160,8 @@ func TestWalCrashVerifyPassesWithFsyncDirAndShrinksMissingFsyncDirBug(t *testing
 // ── Finite-State BFS & Tarjan-SCC Liveness Model Tests ───────────────────────
 
 type mutexState struct {
-	p0 string // "idle", "wait", "crit"
-	p1 string
+	p0   string // "idle", "wait", "crit"
+	p1   string
 	turn int
 }
 
@@ -372,7 +372,7 @@ type symReplicaState [3]int
 
 type symReplicaModel struct{}
 
-func (symReplicaModel) Init() []symReplicaState { return []symReplicaState{{0, 0, 0}} }
+func (symReplicaModel) Init() []symReplicaState         { return []symReplicaState{{0, 0, 0}} }
 func (symReplicaModel) Actions(_ symReplicaState) []int { return []int{0, 1, 2} }
 func (symReplicaModel) Step(s symReplicaState, idx int) (symReplicaState, bool) {
 	if s[idx] >= 2 {

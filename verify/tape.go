@@ -13,15 +13,18 @@ import (
 	"strings"
 )
 
-const replayTokenPrefix = "lcv1_"
+const (
+	replayTokenPrefix       = "kdv1_"
+	legacyReplayTokenPrefix = "lcv1_"
+)
 
 var (
 	// ErrTapeRejected signals that a trial precondition (`Tape.Assume(false)`) rejected the draw stream.
 	ErrTapeRejected = errors.New("verify: tape trial rejected by precondition")
 	// ErrTapeExhausted signals that a fixed replay tape ran out of recorded choices.
 	ErrTapeExhausted = errors.New("verify: fixed replay tape exhausted")
-	// ErrBadReplayToken signals a malformed or checksum-mismatched `lcv1_` replay token.
-	ErrBadReplayToken = errors.New("verify: invalid lcv1_ replay token")
+	// ErrBadReplayToken signals a malformed or checksum-mismatched `kdv1_` replay token.
+	ErrBadReplayToken = errors.New("verify: invalid kdv1_ replay token")
 )
 
 // SplitMix64 advances state and returns a uniform 64-bit pseudo-random word.
@@ -62,7 +65,7 @@ type StepNote struct {
 func NewTape(seed uint64) *Tape {
 	st := seed
 	if st == 0 {
-		st = 0x4c5543454e545f56 // "KUDA_V"
+		st = 0x4b5544415f53494d // "KUDA_SIM"
 	}
 	return &Tape{
 		seed:     seed,
@@ -252,12 +255,12 @@ func (t *Tape) DrawASCII(maxLen int) string {
 	return string(buf)
 }
 
-// ReplayToken returns the deterministic `lcv1_` token for t's recorded draws.
+// ReplayToken returns the deterministic `kdv1_` token for t's recorded draws.
 func (t *Tape) ReplayToken() string {
 	return EncodeReplayToken(t.seed, t.draws)
 }
 
-// EncodeReplayToken serializes `(seed, draws)` into a compact URL-safe `lcv1_` token
+// EncodeReplayToken serializes `(seed, draws)` into a compact URL-safe `kdv1_` token
 // protected by an FNV-1a 32-bit integrity trailer.
 func EncodeReplayToken(seed uint64, draws []uint64) string {
 	buf := make([]byte, 0, 16+len(draws)*4)
@@ -283,13 +286,20 @@ func EncodeReplayToken(seed uint64, draws []uint64) string {
 	return replayTokenPrefix + base64.RawURLEncoding.EncodeToString(buf)
 }
 
-// DecodeReplayToken parses and validates an `lcv1_` replay token.
+// DecodeReplayToken parses and validates a `kdv1_` replay token (also accepting
+// legacy `lcv1_` tokens for backwards compatibility).
 func DecodeReplayToken(tok string) (seed uint64, draws []uint64, err error) {
 	s := strings.TrimSpace(tok)
-	if !strings.HasPrefix(s, replayTokenPrefix) {
+	var b64 string
+	switch {
+	case strings.HasPrefix(s, replayTokenPrefix):
+		b64 = strings.TrimPrefix(s, replayTokenPrefix)
+	case strings.HasPrefix(s, legacyReplayTokenPrefix):
+		b64 = strings.TrimPrefix(s, legacyReplayTokenPrefix)
+	default:
 		return 0, nil, fmt.Errorf("%w: missing %q prefix", ErrBadReplayToken, replayTokenPrefix)
 	}
-	raw, decErr := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(s, replayTokenPrefix))
+	raw, decErr := base64.RawURLEncoding.DecodeString(b64)
 	if decErr != nil || len(raw) < 13 {
 		return 0, nil, fmt.Errorf("%w: corrupt base64 payload", ErrBadReplayToken)
 	}
