@@ -420,3 +420,95 @@ func TestOptimizeModuleElisionHintsAndReceipt(t *testing.T) {
 		t.Fatalf("expected idempotent no-op second pass, got %+v", st2)
 	}
 }
+
+func TestOptimizeModuleAggregateCopyPropAndReceiptFailClosed(t *testing.T) {
+	// 1. Aggregate local copy `b = a; b.field = 1;` must NOT redirect writes to `a`.
+	ptTy := ir.StructType("Pair")
+	mod := ir.NewModule("agg_copyprop")
+	mod.Structs = append(mod.Structs, &ir.StructDef{
+		Name:   "Pair",
+		Repr:   ir.ReprC,
+		Size:   8,
+		Align:  4,
+		Fields: []ir.FieldLayout{{Name: "x", Type: ir.TyI32, Offset: 0, Size: 4, Align: 4}},
+		ByName: map[string]ir.FieldLayout{"x": {Name: "x", Type: ir.TyI32, Offset: 0, Size: 4, Align: 4}},
+	})
+	fs := &ir.FieldSet{
+		Base:  &ir.LocalGet{LocalID: 1, Ty: ptTy},
+		Field: "x",
+		Val:   &ir.ConstInt{Ty: ir.TyI32, Val: 1},
+	}
+	fn := &ir.Func{
+		Name: "copy_and_mutate",
+		Pub:  true,
+		Params: []ir.Local{
+			{ID: 0, Name: "a", RawName: "a", Type: ptTy, IsParam: true},
+		},
+		Locals: []ir.Local{
+			{ID: 1, Name: "b", RawName: "b", Type: ptTy, Mutable: true},
+		},
+		Ret: ir.TyI32,
+		Body: []ir.Stmt{
+			&ir.LocalSet{LocalID: 1, Val: &ir.LocalGet{LocalID: 0, Ty: ptTy}},
+			fs,
+			&ir.Return{Val: &ir.FieldGet{Base: &ir.LocalGet{LocalID: 0, Ty: ptTy}, Field: "x", Ty: ir.TyI32}},
+		},
+	}
+	mod.Funcs = append(mod.Funcs, fn)
+	_ = ir.OptimizeModule(mod)
+	baseLG, ok := fs.Base.(*ir.LocalGet)
+	if !ok || baseLG.LocalID != 1 {
+		t.Fatalf("FieldSet destination base was erroneously rewritten to %#v (want local 1)", fs.Base)
+	}
+
+	// 2. Scalar reverse-dependency invalidation: `y = x; x = 9; return y;` must NOT replace y with 9 or stale x.
+	depMod := ir.NewModule("rev_deps")
+	depFn := &ir.Func{
+		Name: "rev_dep",
+		Pub:  true,
+		Locals: []ir.Local{
+			{ID: 0, Name: "x", RawName: "x", Type: ir.TyI32, Mutable: true},
+			{ID: 1, Name: "y", RawName: "y", Type: ir.TyI32},
+		},
+		Ret: ir.TyI32,
+		Body: []ir.Stmt{
+			&ir.LocalSet{LocalID: 0, Val: &ir.ConstInt{Ty: ir.TyI32, Val: 5}},
+			&ir.LocalSet{LocalID: 1, Val: &ir.LocalGet{LocalID: 0, Ty: ir.TyI32}},
+			&ir.LocalSet{LocalID: 0, Val: &ir.ConstInt{Ty: ir.TyI32, Val: 9}},
+			&ir.Return{Val: &ir.LocalGet{LocalID: 1, Ty: ir.TyI32}},
+		},
+	}
+	depMod.Funcs = append(depMod.Funcs, depFn)
+	_ = ir.OptimizeModule(depMod)
+	if ret, ok := depFn.Body[len(depFn.Body)-1].(*ir.Return); ok {
+		if lg, isLG := ret.Val.(*ir.LocalGet); isLG && lg.LocalID == 0 {
+			t.Fatal("stale return local 1 was erroneously replaced with overwritten local 0")
+		}
+		if ci, isCI := ret.Val.(*ir.ConstInt); isCI && ci.Val != 5 {
+			t.Fatalf("expected preserved value 5, got %d", ci.Val)
+		}
+	}
+
+	// 3. VerifyAssertFacts must fail closed on missing function / unavailable codegen & loop telemetry.
+	factMod := ir.NewModule("facts_missing")
+	factMod.Funcs = []*ir.Func{
+		{
+			Name: "f_missing",
+			Pub:  true,
+			Ret:  ir.TyI32,
+			AssertFacts: []ir.AssertFact{
+				{Field: "code_bytes", Op: "<=", Value: "64"},
+				{Field: "spill_slots", Op: "<=", Value: "0"},
+				{Field: "vectorized", Op: "==", Value: "true"},
+			},
+		},
+	}
+	emptyRec := &ir.Receipt{Module: "facts_missing"}
+	if errs := emptyRec.VerifyAssertFacts(factMod); len(errs) != 3 {
+		t.Fatalf("expected 3 errors for missing function receipt, got %d: %v", len(errs), errs)
+	}
+	noCodegenRec := ir.BuildReceipt(factMod, "mir")
+	if errs := noCodegenRec.VerifyAssertFacts(factMod); len(errs) != 3 {
+		t.Fatalf("expected 3 errors for unavailable codegen/loop telemetry, got %d: %v", len(errs), errs)
+	}
+}

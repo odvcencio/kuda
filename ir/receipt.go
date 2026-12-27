@@ -307,7 +307,8 @@ func parseSyscallField(raw json.RawMessage) *FactSite {
 }
 
 // VerifyAssertFacts checks all `@assert_fact(...)` constraints declared on mod's
-// functions against the merged receipt r.
+// functions against the merged receipt r. Missing function entries or unavailable
+// codegen/loop telemetry fail closed instead of silently waiving assertions.
 func (r *Receipt) VerifyAssertFacts(mod *Module) []error {
 	byName := make(map[string]FuncReceipt, len(r.Functions))
 	for _, fr := range r.Functions {
@@ -320,6 +321,9 @@ func (r *Receipt) VerifyAssertFacts(mod *Module) []error {
 		}
 		fr, ok := byName[fn.Name]
 		if !ok {
+			for _, af := range fn.AssertFacts {
+				errs = append(errs, fmt.Errorf("%s: @assert_fact(%s %s %s) failed: function missing from receipt", fn.Name, af.Field, af.Op, af.Value))
+			}
 			continue
 		}
 		for _, af := range fn.AssertFacts {
@@ -329,33 +333,42 @@ func (r *Receipt) VerifyAssertFacts(mod *Module) []error {
 					errs = append(errs, fmt.Errorf("%s: @assert_fact(allocates == none) failed: allocates via %s", fn.Name, fr.Effects.Allocates.Callee))
 				}
 			case "code_bytes":
-				if fr.Codegen != nil {
-					if limit, err := strconv.Atoi(af.Value); err == nil {
-						if af.Op == "<=" && fr.Codegen.CodeBytes > limit {
-							errs = append(errs, fmt.Errorf("%s: @assert_fact(code_bytes <= %d) failed: got %d", fn.Name, limit, fr.Codegen.CodeBytes))
-						}
+				if fr.Codegen == nil {
+					errs = append(errs, fmt.Errorf("%s: @assert_fact(code_bytes %s %s) failed: codegen facts unavailable", fn.Name, af.Op, af.Value))
+					continue
+				}
+				if limit, err := strconv.Atoi(af.Value); err == nil {
+					if af.Op == "<=" && fr.Codegen.CodeBytes > limit {
+						errs = append(errs, fmt.Errorf("%s: @assert_fact(code_bytes <= %d) failed: got %d", fn.Name, limit, fr.Codegen.CodeBytes))
 					}
 				}
 			case "spill_slots":
-				if fr.Codegen != nil {
-					if limit, err := strconv.Atoi(af.Value); err == nil {
-						if fr.Codegen.SpillSlots > limit {
-							errs = append(errs, fmt.Errorf("%s: @assert_fact(spill_slots <= %d) failed: got %d", fn.Name, limit, fr.Codegen.SpillSlots))
-						}
+				if fr.Codegen == nil {
+					errs = append(errs, fmt.Errorf("%s: @assert_fact(spill_slots %s %s) failed: codegen facts unavailable", fn.Name, af.Op, af.Value))
+					continue
+				}
+				if limit, err := strconv.Atoi(af.Value); err == nil {
+					if fr.Codegen.SpillSlots > limit {
+						errs = append(errs, fmt.Errorf("%s: @assert_fact(spill_slots <= %d) failed: got %d", fn.Name, limit, fr.Codegen.SpillSlots))
 					}
 				}
 			case "vectorized":
-				if af.Value == "true" && fr.Codegen != nil {
-					anyVec := false
-					for _, l := range fr.Codegen.Loops {
-						if l.Vectorized {
-							anyVec = true
-							break
-						}
+				if af.Value != "true" {
+					continue
+				}
+				if fr.Codegen == nil || len(fr.Codegen.Loops) == 0 {
+					errs = append(errs, fmt.Errorf("%s: @assert_fact(vectorized == true) failed: loop telemetry unavailable", fn.Name))
+					continue
+				}
+				anyVec := false
+				for _, l := range fr.Codegen.Loops {
+					if l.Vectorized {
+						anyVec = true
+						break
 					}
-					if len(fr.Codegen.Loops) > 0 && !anyVec {
-						errs = append(errs, fmt.Errorf("%s: @assert_fact(vectorized == true) failed: no vectorized loops", fn.Name))
-					}
+				}
+				if !anyVec {
+					errs = append(errs, fmt.Errorf("%s: @assert_fact(vectorized == true) failed: no vectorized loops", fn.Name))
 				}
 			}
 		}

@@ -1132,9 +1132,222 @@ func (cs *contractState) isNonZero(fc *funcDischarger, e ir.Expr) (bool, string)
 		return true, "h_" + fc.localName(lg.LocalID) + "_nz"
 	}
 	if c, ok := e.(*ir.Cast); ok {
-		return cs.isNonZero(fc, c.Src)
+		if isValuePreservingIntCast(c.Src.Type(), c.DstTy) {
+			return cs.isNonZero(fc, c.Src)
+		}
+		return false, ""
 	}
 	return false, ""
+}
+
+func isValuePreservingIntCast(src, dst ir.Type) bool {
+	srcBits := intCastBits(src)
+	dstBits := intCastBits(dst)
+	if srcBits == 0 || dstBits == 0 {
+		return false
+	}
+	if dstBits < srcBits {
+		return false
+	}
+	if dstBits == srcBits {
+		return true // Same bit width is a bijection on Z/(2^N Z), so non-zero stays non-zero.
+	}
+	// Widening cast: always preserves non-zero values (including zero-extension & sign-extension).
+	return true
+}
+
+func intCastBits(t ir.Type) int {
+	switch t.EffectiveKind() {
+	case ir.TypeU8, ir.TypeI8:
+		return 8
+	case ir.TypeU16, ir.TypeI16:
+		return 16
+	case ir.TypeU32, ir.TypeI32:
+		return 32
+	case ir.TypeU64, ir.TypeI64:
+		return 64
+	default:
+		// Exclude platform-dependent usize/isize and non-integers conservatively.
+		return 0
+	}
+}
+
+func hasLoopBreak(stmts []ir.Stmt) bool {
+	for _, st := range stmts {
+		switch s := st.(type) {
+		case *ir.Break:
+			return true
+		case *ir.If:
+			if hasLoopBreak(s.Then) || hasLoopBreak(s.Else) {
+				return true
+			}
+		case *ir.Switch:
+			for _, c := range s.Cases {
+				if hasLoopBreak(c.Body) {
+					return true
+				}
+			}
+			if hasLoopBreak(s.Default) {
+				return true
+			}
+		case *ir.ArenaBlock:
+			if hasLoopBreak(s.Body) {
+				return true
+			}
+		case *ir.RforkBlock:
+			if hasLoopBreak(s.Body) {
+				return true
+			}
+		case *ir.Defer:
+			if hasLoopBreak(s.Body) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func collectAddrTakenLocals(fn *ir.Func) map[int]bool {
+	out := make(map[int]bool)
+	if fn == nil {
+		return out
+	}
+	var walkE func(ir.Expr)
+	var walkS func([]ir.Stmt)
+	walkE = func(e ir.Expr) {
+		if e == nil {
+			return
+		}
+		switch ex := e.(type) {
+		case *ir.Unary:
+			if ex.Op == "&" || ex.Op == "&mut" {
+				if lg, ok := ex.Operand.(*ir.LocalGet); ok {
+					out[lg.LocalID] = true
+				}
+			}
+			walkE(ex.Operand)
+		case *ir.Binary:
+			walkE(ex.Left)
+			walkE(ex.Right)
+		case *ir.Cast:
+			walkE(ex.Src)
+		case *ir.FieldGet:
+			walkE(ex.Base)
+		case *ir.IndexGet:
+			walkE(ex.Base)
+			walkE(ex.Index)
+		case *ir.StructLit:
+			for _, f := range ex.Fields {
+				walkE(f.Val)
+			}
+		case *ir.ArrayLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *ir.MakeEnum:
+			for _, p := range ex.Payload {
+				walkE(p)
+			}
+		case *ir.TagOf:
+			walkE(ex.Val)
+		case *ir.MemLoad:
+			walkE(ex.Addr)
+		case *ir.SliceMake:
+			walkE(ex.Ptr)
+			walkE(ex.Len)
+		case *ir.SlicePtr:
+			walkE(ex.Slice)
+		case *ir.SliceLen:
+			walkE(ex.Slice)
+		case *ir.SliceSub:
+			walkE(ex.Slice)
+			walkE(ex.Start)
+			walkE(ex.End)
+		case *ir.Call:
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *ir.TryExpr:
+			walkE(ex.Operand)
+		}
+	}
+	walkS = func(stmts []ir.Stmt) {
+		for _, st := range stmts {
+			switch s := st.(type) {
+			case *ir.LocalSet:
+				walkE(s.Val)
+			case *ir.GlobalSet:
+				walkE(s.Val)
+			case *ir.FieldSet:
+				walkE(s.Base)
+				walkE(s.Val)
+			case *ir.IndexSet:
+				walkE(s.Base)
+				walkE(s.Index)
+				walkE(s.Val)
+			case *ir.MemStore:
+				walkE(s.Addr)
+				walkE(s.Val)
+			case *ir.If:
+				walkE(s.Cond)
+				walkS(s.Then)
+				walkS(s.Else)
+			case *ir.While:
+				walkE(s.Cond)
+				walkS(s.Body)
+			case *ir.ForRange:
+				walkE(s.Start)
+				walkE(s.End)
+				walkS(s.Body)
+			case *ir.Switch:
+				walkE(s.Scrutinee)
+				for _, c := range s.Cases {
+					walkS(c.Body)
+				}
+				walkS(s.Default)
+			case *ir.Return:
+				walkE(s.Val)
+			case *ir.Fail:
+				walkE(s.Val)
+			case *ir.Defer:
+				walkS(s.Body)
+			case *ir.ArenaBlock:
+				walkE(s.Capacity)
+				walkS(s.Body)
+			case *ir.RforkBlock:
+				walkE(s.Flags)
+				walkS(s.Body)
+			case *ir.ParBlock:
+				for _, br := range s.Branches {
+					walkS(br)
+				}
+			case *ir.AltBlock:
+				for _, arm := range s.Arms {
+					walkE(arm.Channel)
+					walkE(arm.SendVal)
+					walkS(arm.Body)
+				}
+			case *ir.SendStmt:
+				walkE(s.Channel)
+				walkE(s.Val)
+			case *ir.Eval:
+				walkE(s.Expr)
+			}
+		}
+	}
+	walkS(fn.Body)
+	return out
+}
+
+func havocAddrTaken(cs *contractState, fn *ir.Func, addrTaken map[int]bool) {
+	for lid := range addrTaken {
+		cs.havocVar(lid)
+		loc := fn.LocalByID(lid)
+		if tiv := typeInterval(loc.Type); tiv.Known {
+			cs.st.setInterval(lid, tiv)
+		}
+		cs.st.affines[lid] = affineVar(lid)
+	}
 }
 
 // ── Contract Analyzer ─────────────────────────────────────────────────────────
@@ -1582,6 +1795,25 @@ func (ca *contractAnalyzer) analyzeStmt(cs *contractState, stmt ir.Stmt) *contra
 		closeDiffs(cs.st)
 		return cs
 
+	case *ir.MemStore:
+		ca.checkExprObligations(cs, s.Pos, s.Addr)
+		ca.checkExprObligations(cs, s.Pos, s.Val)
+		havocAddrTaken(cs, ca.fn, collectAddrTakenLocals(ca.fn))
+		return cs
+
+	case *ir.MemCopy:
+		ca.checkExprObligations(cs, s.Pos, s.Dst)
+		ca.checkExprObligations(cs, s.Pos, s.Src)
+		ca.checkExprObligations(cs, s.Pos, s.Len)
+		havocAddrTaken(cs, ca.fn, collectAddrTakenLocals(ca.fn))
+		return cs
+
+	case *ir.MemZero:
+		ca.checkExprObligations(cs, s.Pos, s.Dst)
+		ca.checkExprObligations(cs, s.Pos, s.Len)
+		havocAddrTaken(cs, ca.fn, collectAddrTakenLocals(ca.fn))
+		return cs
+
 	case *ir.IndexSet:
 		ca.checkExprObligations(cs, s.Pos, s.Base)
 		ca.checkExprObligations(cs, s.Pos, s.Index)
@@ -1733,7 +1965,9 @@ func (ca *contractAnalyzer) analyzeStmt(cs *contractState, stmt ir.Stmt) *contra
 		_ = ca.analyzeBlock(guard, s.Body)
 
 		exit := entry.clone()
-		ca.refineCond(exit, s.Cond, false)
+		if !hasLoopBreak(s.Body) {
+			ca.refineCond(exit, s.Cond, false)
+		}
 		return exit
 
 	case *ir.Return:
@@ -1882,6 +2116,12 @@ func (ca *contractAnalyzer) checkExprObligations(cs *contractState, pos ir.Pos, 
 	case *ir.Call:
 		for _, a := range ex.Args {
 			ca.checkExprObligations(cs, pos, a)
+		}
+		norm := normalizeContractName(ex.FuncName)
+		if norm != "sizeof" && norm != "@sizeof" && norm != "len" && norm != "assert" &&
+			norm != "requires" && norm != "ensures" && !strings.HasPrefix(norm, "verify::") {
+			// Mutating or unknown calls may overwrite any address-taken local via aliasing pointers.
+			havocAddrTaken(cs, ca.fn, collectAddrTakenLocals(ca.fn))
 		}
 	case *ir.HostGetIndex:
 		ca.checkExprObligations(cs, pos, ex.Obj)

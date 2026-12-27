@@ -104,10 +104,11 @@ func OptimizeWithContractProofs(mod *ir.Module, opts ...ir.OptOptions) (*ProofOp
 	}
 	if len(hints) > 0 {
 		merged := make(map[string]ir.ElisionProof, len(opt.ElisionHints)+len(hints))
-		for k, v := range hints {
+		for k, v := range opt.ElisionHints {
 			merged[k] = v
 		}
-		for k, v := range opt.ElisionHints {
+		// Verifier-derived proofs take strict precedence over caller hints.
+		for k, v := range hints {
 			merged[k] = v
 		}
 		opt.ElisionHints = merged
@@ -143,8 +144,9 @@ func parseProveElidedAttr(attrs []string) (requireElided, requireOverflow bool) 
 }
 
 type obligationLookupKey struct {
-	kind ContractKind
-	line int
+	kind    ContractKind
+	line    int
+	formula string
 }
 
 func indexObligationsByFunc(rep *ContractReport) map[string]map[obligationLookupKey][]ContractObligationResult {
@@ -152,7 +154,7 @@ func indexObligationsByFunc(rep *ContractReport) map[string]map[obligationLookup
 	for _, frep := range rep.Functions {
 		m := make(map[obligationLookupKey][]ContractObligationResult)
 		for _, ob := range frep.Obligations {
-			k := obligationLookupKey{kind: ob.Kind, line: ob.Pos.Line}
+			k := obligationLookupKey{kind: ob.Kind, line: ob.Pos.Line, formula: ob.Formula}
 			m[k] = append(m[k], ob)
 		}
 		out[frep.FuncName] = m
@@ -295,11 +297,11 @@ func (bc *bridgeCollector) entryState() *contractState {
 	return cs
 }
 
-func (bc *bridgeCollector) nextObligation(kind ContractKind, line int) (ContractObligationResult, bool) {
+func (bc *bridgeCollector) nextObligation(kind ContractKind, line int, formula string) (ContractObligationResult, bool) {
 	if bc.obs == nil {
 		return ContractObligationResult{}, false
 	}
-	k := obligationLookupKey{kind: kind, line: line}
+	k := obligationLookupKey{kind: kind, line: line, formula: formula}
 	list := bc.obs[k]
 	idx := bc.obCursor[k]
 	if idx >= len(list) {
@@ -319,12 +321,13 @@ func (bc *bridgeCollector) recordProof(site, op, method, leanHash string) {
 }
 
 func (bc *bridgeCollector) recordBounds(cs *contractState, pos ir.Pos, site string, base, idx ir.Expr) {
-	ob, hasOb := bc.nextObligation(ContractBounds, pos.Line)
+	lenExpr := bc.ca.fc.sliceOrArrayLenExpr(base)
+	formula := fmt.Sprintf("0 <= %s < %s", bc.ca.fc.formatExpr(idx), bc.ca.fc.formatExpr(lenExpr))
+	ob, hasOb := bc.nextObligation(ContractBounds, pos.Line, formula)
 	if cs.st.unreachable {
 		return
 	}
 	idxIv, idxAf, _ := bc.ca.fc.evalAbstract(cs.st, idx)
-	lenExpr := bc.ca.fc.sliceOrArrayLenExpr(base)
 	lenIv, lenAf, _ := bc.ca.fc.evalAbstract(cs.st, lenExpr)
 
 	nonNeg := idxIv.Known && idxIv.Lo >= 0
@@ -387,7 +390,8 @@ func (bc *bridgeCollector) recordBounds(cs *contractState, pos ir.Pos, site stri
 }
 
 func (bc *bridgeCollector) recordDivNZ(cs *contractState, pos ir.Pos, site string, divisor ir.Expr) {
-	ob, hasOb := bc.nextObligation(ContractDivZero, pos.Line)
+	formula := fmt.Sprintf("%s != 0", bc.ca.fc.formatExpr(divisor))
+	ob, hasOb := bc.nextObligation(ContractDivZero, pos.Line, formula)
 	if cs.st.unreachable {
 		return
 	}
@@ -538,6 +542,11 @@ func (bc *bridgeCollector) walkExpr(cs *contractState, pos ir.Pos, e ir.Expr) {
 		for _, a := range ex.Args {
 			bc.walkExpr(cs, pos, a)
 		}
+		norm := normalizeContractName(ex.FuncName)
+		if norm != "sizeof" && norm != "@sizeof" && norm != "len" && norm != "assert" &&
+			norm != "requires" && norm != "ensures" && !strings.HasPrefix(norm, "verify::") {
+			havocAddrTaken(cs, bc.fn, collectAddrTakenLocals(bc.fn))
+		}
 	case *ir.ChanMake:
 		bc.walkExpr(cs, pos, ex.Cap)
 	case *ir.RecvExpr:
@@ -625,17 +634,20 @@ func (bc *bridgeCollector) walkStmt(cs *contractState, st ir.Stmt) *contractStat
 	case *ir.MemStore:
 		bc.walkExpr(cs, s.Pos, s.Addr)
 		bc.walkExpr(cs, s.Pos, s.Val)
+		havocAddrTaken(cs, bc.fn, collectAddrTakenLocals(bc.fn))
 		return cs
 
 	case *ir.MemCopy:
 		bc.walkExpr(cs, s.Pos, s.Dst)
 		bc.walkExpr(cs, s.Pos, s.Src)
 		bc.walkExpr(cs, s.Pos, s.Len)
+		havocAddrTaken(cs, bc.fn, collectAddrTakenLocals(bc.fn))
 		return cs
 
 	case *ir.MemZero:
 		bc.walkExpr(cs, s.Pos, s.Dst)
 		bc.walkExpr(cs, s.Pos, s.Len)
+		havocAddrTaken(cs, bc.fn, collectAddrTakenLocals(bc.fn))
 		return cs
 
 	case *ir.HostSetProp:
@@ -728,7 +740,9 @@ func (bc *bridgeCollector) walkStmt(cs *contractState, st ir.Stmt) *contractStat
 		_ = bc.walkBlock(guard, s.Body)
 
 		exit := entry.clone()
-		bc.ca.refineCond(exit, s.Cond, false)
+		if !hasLoopBreak(s.Body) {
+			bc.ca.refineCond(exit, s.Cond, false)
+		}
 		return exit
 
 	case *ir.ForRange:

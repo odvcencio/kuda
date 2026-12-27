@@ -502,8 +502,37 @@ func (vm *miriVM) execBlock(fn *ir.Func, stmts []ir.Stmt, locals map[int]MiriVal
 				}
 			}
 
+		case *ir.MemStore:
+			addr, ok1 := vm.evalExpr(fn, st.Addr, locals, st.Pos)
+			val, ok2 := vm.evalExpr(fn, st.Val, locals, st.Pos)
+			if !ok1 || !ok2 {
+				return MiriValue{}, false
+			}
+			if !vm.checkInitialized(fn.Name, st.Pos, addr, "store address") ||
+				!vm.checkInitialized(fn.Name, st.Pos, val, "store value") {
+				return MiriValue{}, false
+			}
+			a, ok := vm.checkAllocAlive(fn.Name, st.Pos, addr)
+			if !ok {
+				return MiriValue{}, false
+			}
+			if !vm.checkBorrowAccess(fn.Name, st.Pos, a, addr.BorrowTag, true) {
+				return MiriValue{}, false
+			}
+			off := addr.Offset + int64(st.Offset)
+			if off < 0 || off >= a.size {
+				vm.fail(DiagMIRIUB, "oob", fn.Name, st.Pos, "memory store offset %d out of bounds [0, %d)", off, a.size)
+				return MiriValue{}, false
+			}
+			a.data[off] = asInt64(val)
+			a.initBytes[off] = true
+
 		case *ir.Defer:
 			// Simple inline execution on normal fallthrough isn't modeled as unwind here; skip safely.
+
+		default:
+			vm.fail(DiagMIRIUB, "unsupported_stmt", fn.Name, s.StmtPos(), "unsupported MIR statement %T", s)
+			return MiriValue{}, false
 		}
 	}
 	return MiriValue{Kind: MiriVoid}, false
@@ -643,7 +672,8 @@ func (vm *miriVM) evalExpr(fn *ir.Func, e ir.Expr, locals map[int]MiriValue, pos
 	case *ir.Call:
 		return vm.evalCall(fn, x, locals, pos)
 	}
-	return MiriValue{Kind: MiriVoid}, true
+	vm.fail(DiagMIRIUB, "unsupported_expr", fn.Name, pos, "unsupported MIR expression %T", e)
+	return MiriValue{}, false
 }
 
 func (vm *miriVM) evalBinary(fnName string, pos ir.Pos, op string, ty ir.Type, l, r MiriValue) (MiriValue, bool) {
@@ -838,7 +868,8 @@ func (vm *miriVM) evalCall(fn *ir.Func, c *ir.Call, locals map[int]MiriValue, po
 	if callee := vm.funcs[c.FuncName]; callee != nil && len(args) == len(callee.Params) {
 		return vm.callFunc(callee, args)
 	}
-	return MiriValue{Kind: MiriVoid}, true
+	vm.fail(DiagMIRIUB, "unsupported_call", fn.Name, pos, "unknown or unmodeled call %q", c.FuncName)
+	return MiriValue{}, false
 }
 
 func asInt64(v MiriValue) int64 {
@@ -920,9 +951,9 @@ func checkedSignedSub(a, b int64, t ir.Type) (int64, bool) {
 }
 
 func checkedSignedMul(a, b int64, t ir.Type) (int64, bool) {
-	hi, lo := bits.Mul64(uint64(a), uint64(b))
-	// Check exact 64-bit signed product via sign extension of lo matching hi.
-	_ = hi
+	if (a == -1 && b == math.MinInt64) || (b == -1 && a == math.MinInt64) {
+		return 0, false
+	}
 	prod := a * b
 	if a != 0 && prod/a != b {
 		return 0, false
@@ -930,6 +961,5 @@ func checkedSignedMul(a, b int64, t ir.Type) (int64, bool) {
 	if prod < minSigned(t) || prod > maxSigned(t) {
 		return 0, false
 	}
-	_ = lo
 	return prod, true
 }

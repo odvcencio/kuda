@@ -84,7 +84,7 @@ func OptimizeModule(mod *Module, opts ...OptOptions) OptStats {
 				continue
 			}
 			fopt := newFuncOpt(fn, &stats)
-			fn.Body = fopt.optBlock(fn.Body, make(propEnv))
+			fn.Body = fopt.optBlock(fn.Body, newPropEnv())
 		}
 
 		if opt.EnableDCE {
@@ -99,22 +99,97 @@ func OptimizeModule(mod *Module, opts ...OptOptions) OptStats {
 	return stats
 }
 
-type propEnv map[int]Expr
+type propEnv struct {
+	vals map[int]Expr
+	deps map[int]map[int]struct{} // srcLocalID -> set of dstLocalIDs aliased to LocalGet{srcLocalID}
+}
+
+func newPropEnv() propEnv {
+	return propEnv{
+		vals: make(map[int]Expr),
+		deps: make(map[int]map[int]struct{}),
+	}
+}
 
 func (e propEnv) clone() propEnv {
-	out := make(propEnv, len(e))
-	for k, v := range e {
-		out[k] = v
+	out := propEnv{
+		vals: make(map[int]Expr, len(e.vals)),
+		deps: make(map[int]map[int]struct{}, len(e.deps)),
+	}
+	for k, v := range e.vals {
+		out.vals[k] = v
+	}
+	for src, dsts := range e.deps {
+		cp := make(map[int]struct{}, len(dsts))
+		for d := range dsts {
+			cp[d] = struct{}{}
+		}
+		out.deps[src] = cp
 	}
 	return out
 }
 
-func (e propEnv) invalidateLocal(id int) {
-	delete(e, id)
-	for k, v := range e {
-		if lg, ok := v.(*LocalGet); ok && lg.LocalID == id {
-			delete(e, k)
+func (e propEnv) set(dst int, val Expr) {
+	if prev, ok := e.vals[dst]; ok {
+		if lg, ok2 := prev.(*LocalGet); ok2 {
+			if ds := e.deps[lg.LocalID]; ds != nil {
+				delete(ds, dst)
+				if len(ds) == 0 {
+					delete(e.deps, lg.LocalID)
+				}
+			}
 		}
+	}
+	e.vals[dst] = val
+	if lg, ok := val.(*LocalGet); ok {
+		ds := e.deps[lg.LocalID]
+		if ds == nil {
+			ds = make(map[int]struct{})
+			e.deps[lg.LocalID] = ds
+		}
+		ds[dst] = struct{}{}
+	}
+}
+
+func (e propEnv) clear() {
+	clear(e.vals)
+	clear(e.deps)
+}
+
+func (e propEnv) invalidateLocal(id int) {
+	if prev, ok := e.vals[id]; ok {
+		delete(e.vals, id)
+		if lg, ok2 := prev.(*LocalGet); ok2 {
+			if ds := e.deps[lg.LocalID]; ds != nil {
+				delete(ds, id)
+				if len(ds) == 0 {
+					delete(e.deps, lg.LocalID)
+				}
+			}
+		}
+	}
+	if ds := e.deps[id]; ds != nil {
+		for dst := range ds {
+			delete(e.vals, dst)
+		}
+		delete(e.deps, id)
+	}
+}
+
+func isCopyPropScalarType(t Type) bool {
+	switch t.EffectiveKind() {
+	case TypeBool,
+		TypeU8, TypeI8, TypeU16, TypeI16,
+		TypeU32, TypeI32, TypeU64, TypeI64,
+		TypeUsize, TypeIsize,
+		TypeF32, TypeF64,
+		TypeDuration, TypeBytes, TypeMoney,
+		TypeStr:
+		return true
+	default:
+		// Never copy-prop structs, arrays, slices, pointers, refs, enums, or vectors
+		// so aggregate mutations (e.g. `b = a; b.field = 1`) cannot redirect writes to `a`.
+		return false
 	}
 }
 
@@ -341,14 +416,14 @@ func (fo *funcOpt) canPropagate(id int, val Expr) bool {
 		return false
 	}
 	loc := fo.fn.LocalByID(id)
-	if !loc.Type.Equal(val.Type()) {
+	if !isCopyPropScalarType(loc.Type) || !loc.Type.Equal(val.Type()) {
 		return false
 	}
 	switch v := val.(type) {
 	case *ConstInt, *ConstFloat, *ConstBool, *ConstStr:
 		return true
 	case *LocalGet:
-		return !fo.addrTaken[v.LocalID] && !fo.nonProp[v.LocalID] && v.LocalID != id
+		return !fo.addrTaken[v.LocalID] && !fo.nonProp[v.LocalID] && v.LocalID != id && isCopyPropScalarType(v.Ty)
 	default:
 		return false
 	}
@@ -362,7 +437,7 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 			s.Val = fo.optExpr(s.Val, env)
 			env.invalidateLocal(s.LocalID)
 			if fo.canPropagate(s.LocalID, s.Val) {
-				env[s.LocalID] = cloneConstOrLocal(s.Val)
+				env.set(s.LocalID, cloneConstOrLocal(s.Val))
 			}
 			out = append(out, s)
 
@@ -371,12 +446,21 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 			out = append(out, s)
 
 		case *FieldSet:
-			s.Base = fo.optExpr(s.Base, env)
+			// Never rewrite write-destination base through copy propagation.
+			if lg, ok := s.Base.(*LocalGet); ok {
+				env.invalidateLocal(lg.LocalID)
+			} else {
+				s.Base = fo.optExpr(s.Base, env)
+			}
 			s.Val = fo.optExpr(s.Val, env)
 			out = append(out, s)
 
 		case *IndexSet:
-			s.Base = fo.optExpr(s.Base, env)
+			if lg, ok := s.Base.(*LocalGet); ok {
+				env.invalidateLocal(lg.LocalID)
+			} else {
+				s.Base = fo.optExpr(s.Base, env)
+			}
 			s.Index = fo.optExpr(s.Index, env)
 			s.Val = fo.optExpr(s.Val, env)
 			out = append(out, s)
@@ -431,7 +515,7 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 			s.Else = fo.optBlock(s.Else, env.clone())
 			out = append(out, s)
 			// Conservatively clear env after non-trivial branching.
-			env = make(propEnv)
+			env.clear()
 
 		case *While:
 			s.Cond = fo.optExpr(s.Cond, env)
@@ -441,9 +525,9 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 				continue
 			}
 			// Do not propagate outer linear-block copies through loop mutations.
-			s.Body = fo.optBlock(s.Body, make(propEnv))
+			s.Body = fo.optBlock(s.Body, newPropEnv())
 			out = append(out, s)
-			env = make(propEnv)
+			env.clear()
 
 		case *ForRange:
 			s.Start = fo.optExpr(s.Start, env)
@@ -453,9 +537,9 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 				fo.stats.EliminatedStmts += 1 + len(s.Body)
 				continue
 			}
-			s.Body = fo.optBlock(s.Body, make(propEnv))
+			s.Body = fo.optBlock(s.Body, newPropEnv())
 			out = append(out, s)
-			env = make(propEnv)
+			env.clear()
 
 		case *Switch:
 			s.Scrutinee = fo.optExpr(s.Scrutinee, env)
@@ -499,7 +583,7 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 			}
 			s.Default = fo.optBlock(s.Default, env.clone())
 			out = append(out, s)
-			env = make(propEnv)
+			env.clear()
 
 		case *Return:
 			s.Val = fo.optExpr(s.Val, env)
@@ -525,20 +609,20 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 			return out
 
 		case *Defer:
-			s.Body = fo.optBlock(s.Body, make(propEnv))
+			s.Body = fo.optBlock(s.Body, newPropEnv())
 			out = append(out, s)
 
 		case *ArenaBlock:
 			s.Capacity = fo.optExpr(s.Capacity, env)
 			s.Body = fo.optBlock(s.Body, env.clone())
 			out = append(out, s)
-			env = make(propEnv)
+			env.clear()
 
 		case *RforkBlock:
 			s.Flags = fo.optExpr(s.Flags, env)
 			s.Body = fo.optBlock(s.Body, env.clone())
 			out = append(out, s)
-			env = make(propEnv)
+			env.clear()
 
 		case *MountStmt:
 			s.Source = fo.optExpr(s.Source, env)
@@ -554,19 +638,19 @@ func (fo *funcOpt) optBlock(stmts []Stmt, env propEnv) []Stmt {
 
 		case *ParBlock:
 			for bi := range s.Branches {
-				s.Branches[bi] = fo.optBlock(s.Branches[bi], make(propEnv))
+				s.Branches[bi] = fo.optBlock(s.Branches[bi], newPropEnv())
 			}
 			out = append(out, s)
-			env = make(propEnv)
+			env.clear()
 
 		case *AltBlock:
 			for ai := range s.Arms {
 				s.Arms[ai].Channel = fo.optExpr(s.Arms[ai].Channel, env)
 				s.Arms[ai].SendVal = fo.optExpr(s.Arms[ai].SendVal, env)
-				s.Arms[ai].Body = fo.optBlock(s.Arms[ai].Body, make(propEnv))
+				s.Arms[ai].Body = fo.optBlock(s.Arms[ai].Body, newPropEnv())
 			}
 			out = append(out, s)
-			env = make(propEnv)
+			env.clear()
 
 		case *SendStmt:
 			s.Channel = fo.optExpr(s.Channel, env)
@@ -594,7 +678,7 @@ func (fo *funcOpt) optExpr(e Expr, env propEnv) Expr {
 	}
 	switch ex := e.(type) {
 	case *LocalGet:
-		if repl, ok := env[ex.LocalID]; ok && repl.Type().Equal(ex.Ty) {
+		if repl, ok := env.vals[ex.LocalID]; ok && repl.Type().Equal(ex.Ty) {
 			fo.stats.PropagatedCopies++
 			return cloneConstOrLocal(repl)
 		}
