@@ -158,6 +158,11 @@ or a non-finite value returns an error without changing the batch. Pass an
 empty slice to draw zero copies. Call `s.ResetInstances(id)` to restore the
 ordinary single mesh. The stream affects browser plans only.
 
+When upgrading Go callers, use keyed literals for `scene3d.Object` and
+`scene3d.BrowserPlan`. These structs gained fields for instance streams.
+For example, use `scene3d.Object{Name: "panel", Visible: true}` or let
+`Scene.AddMesh` register the object.
+
 When at least one visible mesh has a nonempty stream, the plan uses one
 instanced pipeline. Read `plan.InstanceStrideBytes` for the active layout.
 A transform-only pass uploads 64 bytes per copy. If any visible batch uses

@@ -171,6 +171,55 @@ func TestBrowserInstancesMixedDraws(t *testing.T) {
 	}
 }
 
+func TestBrowserInstancesMixedOpacity(t *testing.T) {
+	s := BuildDefaultDemoScene()
+	s.Objects = s.Objects[:3]
+	s.Objects[0].Material.PBR.BaseColor.W = .5
+	s.Objects[1].Material.PBR.BaseColor.W = .75
+	s.Objects[2].Material.PBR.BaseColor.W = .25
+	ordinary := instancePlan(t, s)
+	if err := s.SetInstanceTransforms(1, instanceRow(2, 1)[:16]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetInstances(2, instanceRow(-2, .5)); err != nil {
+		t.Fatal(err)
+	}
+	read := func(b []byte, offset int) float32 {
+		return math.Float32frombits(binary.LittleEndian.Uint32(b[offset:]))
+	}
+	check := func(p *BrowserPlan, stride int, want ...float32) {
+		t.Helper()
+		if p.InstanceStrideBytes != stride || p.DrawCalls != len(want) {
+			t.Fatalf("unexpected layout: stride %d, draws %d", p.InstanceStrideBytes, p.DrawCalls)
+		}
+		for i, opacity := range want {
+			frame := read(p.UniformBytes, i*BrowserUniformStride+120)
+			base := read(p.MaterialBytes, i*BrowserUniformStride+12)
+			tint := float32(1)
+			if stride == 80 {
+				tint = read(p.InstanceBytes, i*stride+76)
+			}
+			if frame*base*tint != opacity {
+				t.Errorf("draw %d: frame %g * material %g * tint %g, want %g", i, frame, base, tint, opacity)
+			}
+		}
+	}
+	check(instancePlan(t, s), 80, .5, .75, .125)
+	s.Objects[2].Visible = false
+	check(instancePlan(t, s), 64, .5, .75)
+	s.Objects[2].Visible = true
+	for _, id := range []ObjectID{1, 2} {
+		if err := s.ResetInstances(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reset := instancePlan(t, s)
+	if !bytes.Equal(reset.UniformBytes, ordinary.UniformBytes) || !bytes.Equal(reset.MaterialBytes, ordinary.MaterialBytes) ||
+		!bytes.Equal(reset.CommandStream, ordinary.CommandStream) || reset.ShaderBundleHash != ordinary.ShaderBundleHash {
+		t.Fatal("reset changed the ordinary pipeline or its packed records")
+	}
+}
+
 func TestBrowserInstancesShaders(t *testing.T) {
 	s := BuildDefaultDemoScene()
 	if err := s.SetInstances(0, instanceRow(2, .5)); err != nil {
@@ -244,13 +293,17 @@ import {createCapBridge} from "./bridge.mjs";
 const plan = JSON.parse(fs.readFileSync(0, "utf8"));
 const stride = plan.colored ? 80 : 64;
 const memory = new WebAssembly.Memory({initial: 2});
-const bytes = new Uint8Array(memory.buffer);
-const words = new Uint32Array(memory.buffer);
+let bytes = new Uint8Array(memory.buffer);
+let words = new Uint32Array(memory.buffer);
 const draws = [], writes = [], groups = [], slots = [];
 let submits = 0;
 const dev = {
   createTexture: () => ({createView: () => ({})}),
   createShaderModule: ({code}) => ({code}),
+  createComputePipeline({compute}) {
+    assert.equal(compute.entryPoint, "cs_main");
+    return {};
+  },
   createRenderPipeline({vertex, fragment}) {
     assert.equal(vertex.module.code, plan.shader);
     assert.equal(vertex.entryPoint, "vs_main");
@@ -303,6 +356,25 @@ bytes.set(Buffer.from(plan.shader),1024);
 assert.equal(open(20,[0,1]),1);
 assert.equal(open(17,[1024,Buffer.byteLength(plan.shader)]),2);
 assert.equal(open(18,plan.pipeline.slice(0,-1)),0);
+const checkEntries = () => {
+  for (const [name,slot] of [["vs_main",1],["fs_main",2],["cs_main",1]]) {
+    const d = name === "cs_main" ? [2,0,0,7] : plan.pipeline.slice();
+    const last = bytes.length - name.length;
+    bytes.set(Buffer.from(name),last);
+    for (const ptr of [last + 1,bytes.length,0xffffffff]) {
+      d[slot] = ptr;
+      assert.equal(open(18,d),0);
+    }
+    d[slot] = last;
+    assert.equal(open(18,d),3);
+    assert.equal(gpu.close(3),0);
+  }
+};
+checkEntries();
+memory.grow(1);
+bytes = new Uint8Array(memory.buffer);
+words = new Uint32Array(memory.buffer);
+checkEntries();
 assert.equal(open(18,plan.pipeline),3);
 for (const [i,b64] of plan.buffers.entries()) {
   const buf = Buffer.from(b64,"base64");

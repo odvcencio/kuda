@@ -146,10 +146,9 @@ func BuildBrowserPlan(s *Scene, width, height int) (*BrowserPlan, error) {
 
 		slab := s.buildFrameUniform(obj, vp)
 		if instanced {
-			if obj.instances.stride != 0 {
-				// The material already supplies base alpha. Do not square it.
-				slab.MaterialParams.Z = 1
-			}
+			// All draws in this pass use the same shader, including ordinary
+			// meshes with an identity row. The material supplies base alpha.
+			slab.MaterialParams.Z = 1
 			instances = obj.instances.appendTo(instances, stride)
 			offset := draw * BrowserUniformStride
 			copy(uniBytes[offset:], uniformSlabToBytes(slab))
