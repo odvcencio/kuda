@@ -33,3 +33,16 @@ func Float(v float64, kind ir.TypeKind) string {
 	}
 	return "float64(" + strconv.FormatFloat(v, 'g', -1, 64) + ")"
 }
+
+// FloatExpr forces an expression operand to have run-time floating-point
+// semantics. Go would otherwise fold -float32(0) to positive zero and
+// reject division by zero or overflow before executing the generated code.
+func FloatExpr(v float64, kind ir.TypeKind) string {
+	if NeedsBits(v, kind) {
+		return Float(v, kind)
+	}
+	if kind == ir.TypeF32 {
+		return "[1]float32{" + strconv.FormatFloat(float64(float32(v)), 'g', -1, 32) + "}[0]"
+	}
+	return "[1]float64{" + strconv.FormatFloat(v, 'g', -1, 64) + "}[0]"
+}

@@ -31,16 +31,48 @@ type constVal struct {
 	ty   ir.Type
 }
 
-// evalConstExpr folds constant expressions at compile time with full support for
-// arithmetic, bitwise, shift, unary, boolean, @sizeof(T)/sizeof(T), @offsetof(S,f),
-// casts, const identifier lookup, and dimensional physical unit arithmetic.
+func floatValue(ty ir.Type, value float64) constVal {
+	return constVal{kind: constFloat, ty: ty, f64: ir.RoundFloat(value, ty)}
+}
+
+// coerceFloat applies a declaration or cast after the expression has
+// been evaluated at its own precision.
+func (v constVal) coerceFloat(ty ir.Type) constVal {
+	if ty.IsFloat() {
+		switch v.kind {
+		case constFloat:
+			return floatValue(ty, v.f64)
+		case constInt:
+			return floatValue(ty, ir.FloatFromInt(uint64(v.i64), v.ty.IsSigned(), ty))
+		}
+	}
+	return v
+}
+
 func (c *checker) evalConstExpr(e Expr, depth int) (constVal, bool) {
+	return c.evalConstAs(e, ir.TyInvalid, depth)
+}
+
+// Before type checking a declaration the context gives unsuffixed
+// literals their type. Once available, the checked type is authoritative.
+func (c *checker) evalConstAs(e Expr, want ir.Type, depth int) (constVal, bool) {
+	if ty := c.cf.ExprTypes[e]; ty.Kind != ir.TypeInvalid && ty.Kind != ir.TypeAny {
+		want = ty
+	}
 	if e == nil || depth > maxConstEvalDepth {
 		return constVal{}, false
 	}
 	switch x := e.(type) {
 	case *IntLitExpr:
 		ty := ir.TyI64
+		if x.Suffix == "" {
+			if want.IsFloat() {
+				return floatValue(want, ir.FloatFromInt(x.Val, false, want)), true
+			}
+			if want.IsInteger() && !want.IsUnit() && want.Kind != ir.TypeEnum {
+				ty = want
+			}
+		}
 		if x.Suffix != "" {
 			if t, ok := ir.LookupPrimitive(x.Suffix); ok {
 				ty = t
@@ -50,10 +82,10 @@ func (c *checker) evalConstExpr(e Expr, depth int) (constVal, bool) {
 
 	case *FloatLitExpr:
 		ty := ir.TyF64
-		if x.Suffix == "f32" {
+		if x.Suffix == "f32" || x.Suffix == "" && want.Kind == ir.TypeF32 {
 			ty = ir.TyF32
 		}
-		return constVal{kind: constFloat, f64: x.Val, ty: ty}, true
+		return floatValue(ty, x.valueAt(ty)), true
 
 	case *UnitLitExpr:
 		return constVal{kind: constInt, i64: x.Val, ty: x.Ty}, true
@@ -68,7 +100,7 @@ func (c *checker) evalConstExpr(e Expr, depth int) (constVal, bool) {
 		return constVal{kind: constStr, s: x.Val, ty: ir.TyStr}, true
 
 	case *ParenExpr:
-		return c.evalConstExpr(x.Inner, depth+1)
+		return c.evalConstAs(x.Inner, want, depth+1)
 
 	case *IdentExpr:
 		if cd, ok := c.cf.Consts[x.Name]; ok {
@@ -86,7 +118,7 @@ func (c *checker) evalConstExpr(e Expr, depth int) (constVal, bool) {
 		return constVal{}, false
 
 	case *UnaryExpr:
-		v, ok := c.evalConstExpr(x.Operand, depth+1)
+		v, ok := c.evalConstAs(x.Operand, want, depth+1)
 		if !ok {
 			return constVal{}, false
 		}
@@ -110,8 +142,18 @@ func (c *checker) evalConstExpr(e Expr, depth int) (constVal, bool) {
 		return constVal{}, false
 
 	case *BinaryExpr:
-		l, lok := c.evalConstExpr(x.Left, depth+1)
-		r, rok := c.evalConstExpr(x.Right, depth+1)
+		if isCompareOp(x.Op) {
+			want = ir.TyInvalid
+		}
+		var l, r constVal
+		var lok, rok bool
+		if isUntypedIntLit(x.Left) && !isUntypedIntLit(x.Right) {
+			r, rok = c.evalConstAs(x.Right, want, depth+1)
+			l, lok = c.evalConstAs(x.Left, r.ty, depth+1)
+		} else {
+			l, lok = c.evalConstAs(x.Left, want, depth+1)
+			r, rok = c.evalConstAs(x.Right, l.ty, depth+1)
+		}
 		if !lok || !rok {
 			return constVal{}, false
 		}
@@ -128,11 +170,8 @@ func (c *checker) evalConstExpr(e Expr, depth int) (constVal, bool) {
 		}
 		switch {
 		case dst.IsFloat():
-			if v.kind == constFloat {
-				return constVal{kind: constFloat, f64: v.f64, ty: dst}, true
-			}
-			if v.kind == constInt {
-				return constVal{kind: constFloat, f64: float64(v.i64), ty: dst}, true
+			if v.kind == constInt || v.kind == constFloat {
+				return v.coerceFloat(dst), true
 			}
 		case dst.IsInteger() || dst.IsUnit():
 			if v.kind == constInt {
@@ -206,13 +245,13 @@ func evalConstBinary(op string, l, r constVal) (constVal, bool) {
 		}
 		lf := l.f64
 		if l.kind == constInt {
-			lf = float64(l.i64)
+			lf = l.coerceFloat(ir.TyF64).f64
 		} else if l.kind != constFloat {
 			return constVal{}, false
 		}
 		rf := r.f64
 		if r.kind == constInt {
-			rf = float64(r.i64)
+			rf = r.coerceFloat(ir.TyF64).f64
 		} else if r.kind != constFloat {
 			return constVal{}, false
 		}
@@ -222,16 +261,16 @@ func evalConstBinary(op string, l, r constVal) (constVal, bool) {
 		}
 		switch op {
 		case "+":
-			return constVal{kind: constFloat, f64: lf + rf, ty: ty}, true
+			return floatValue(ty, lf+rf), true
 		case "-":
-			return constVal{kind: constFloat, f64: lf - rf, ty: ty}, true
+			return floatValue(ty, lf-rf), true
 		case "*":
-			return constVal{kind: constFloat, f64: lf * rf, ty: ty}, true
+			return floatValue(ty, lf*rf), true
 		case "/":
 			if rf == 0 {
 				return constVal{}, false
 			}
-			return constVal{kind: constFloat, f64: lf / rf, ty: ty}, true
+			return floatValue(ty, lf/rf), true
 		case "==":
 			return constVal{kind: constBool, b: lf == rf, ty: ir.TyBool}, true
 		case "!=":

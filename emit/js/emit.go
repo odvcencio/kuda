@@ -5,6 +5,7 @@ package js
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -731,10 +732,7 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		}
 		return fmt.Sprintf("%d", uint32(v.Val))
 	case *ir.ConstFloat:
-		if v.Ty.Kind == ir.TypeF32 {
-			return fmt.Sprintf("Math.fround(%g)", v.Val)
-		}
-		return strconv.FormatFloat(v.Val, 'g', -1, 64)
+		return floatLiteral(v.Val, v.Ty.EffectiveKind())
 	case *ir.ConstBool:
 		if v.Val {
 			return "true"
@@ -1288,6 +1286,26 @@ func emitDataViewStore(k ir.TypeKind, addr, val string) string {
 	}
 }
 
+// Go's %g formats infinities as +Inf and -Inf, which are identifiers in JS.
+// Reconstruct NaNs from their bits so the sign and payload survive a bitcast.
+func floatLiteral(v float64, k ir.TypeKind) string {
+	switch {
+	case math.IsInf(v, 1):
+		return "(1/0)"
+	case math.IsInf(v, -1):
+		return "(-1/0)"
+	case math.IsNaN(v):
+		if k == ir.TypeF32 {
+			return fmt.Sprintf("((d)=>{d.setUint32(0,%d);return d.getFloat32(0)})(new DataView(new ArrayBuffer(4)))", math.Float32bits(float32(v)))
+		}
+		return fmt.Sprintf("((d)=>{d.setBigUint64(0,%dn);return d.getFloat64(0)})(new DataView(new ArrayBuffer(8)))", math.Float64bits(v))
+	case k == ir.TypeF32:
+		return fmt.Sprintf("Math.fround(%g)", v)
+	default:
+		return strconv.FormatFloat(v, 'g', -1, 64)
+	}
+}
+
 func (c *emitCtx) formatGlobalInit(g *ir.Global) string {
 	if g.Type.Kind == ir.TypeArray || g.Type.Kind == ir.TypeOptional || g.Type.Kind == ir.TypeStruct {
 		return c.zeroValueJS(g.Type)
@@ -1306,10 +1324,8 @@ func (c *emitCtx) formatGlobalInit(g *ir.Global) string {
 		return "false"
 	case ir.TypeStr:
 		return jsString(g.InitStr)
-	case ir.TypeF32:
-		return fmt.Sprintf("Math.fround(%g)", g.InitF64)
-	case ir.TypeF64:
-		return strconv.FormatFloat(g.InitF64, 'g', -1, 64)
+	case ir.TypeF32, ir.TypeF64:
+		return floatLiteral(g.InitF64, g.Type.EffectiveKind())
 	case ir.TypeI64:
 		return fmt.Sprintf("%dn", int64(g.InitU64))
 	case ir.TypeU64:

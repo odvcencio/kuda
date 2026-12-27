@@ -1342,51 +1342,36 @@ func (c *checker) computeLayouts() {
 	}
 }
 
+func foldedConstant(cd *ConstDecl, ty ir.Type, cv constVal) *ir.ConstDef {
+	cv = cv.coerceFloat(ty)
+	def := &ir.ConstDef{
+		Name: cd.Name,
+		Pub:  cd.Pub,
+		Type: ty,
+		Pos:  cd.Pos,
+	}
+	switch cv.kind {
+	case constInt:
+		def.ValI64 = cv.i64
+		def.ValU64 = uint64(cv.i64)
+	case constFloat:
+		def.ValF64 = cv.f64
+	case constBool:
+		if cv.b {
+			def.ValI64 = 1
+			def.ValU64 = 1
+		}
+	case constStr:
+		def.ValStr = cv.s
+		def.ValBytes = []byte(cv.s)
+	}
+
+	return def
+}
+
 func (c *checker) checkConstsAndGlobals() {
 	consts := c.cf.File.Consts
-	evaluated := make([]bool, len(consts))
-	// Multi-pass constant folding so chained const declarations resolve cleanly.
-	for pass := 0; pass < len(consts); pass++ {
-		progressed := false
-		for i, cd := range consts {
-			if evaluated[i] {
-				continue
-			}
-			ty := c.resolveConstTypeRef(cd.TypeRef)
-			if cv, ok := c.evalConstExpr(cd.Value, 0); ok {
-				if cd.TypeRef == nil && cv.ty.Kind != ir.TypeInvalid {
-					ty = cv.ty
-				}
-				def := &ir.ConstDef{
-					Name: cd.Name,
-					Pub:  cd.Pub,
-					Type: ty,
-					Pos:  cd.Pos,
-				}
-				switch cv.kind {
-				case constInt:
-					def.ValI64 = cv.i64
-					def.ValU64 = uint64(cv.i64)
-				case constFloat:
-					def.ValF64 = cv.f64
-				case constBool:
-					if cv.b {
-						def.ValI64 = 1
-						def.ValU64 = 1
-					}
-				case constStr:
-					def.ValStr = cv.s
-					def.ValBytes = []byte(cv.s)
-				}
-				c.cf.Consts[cd.Name] = def
-				evaluated[i] = true
-				progressed = true
-			}
-		}
-		if !progressed {
-			break
-		}
-	}
+	evaluated := c.preEvalConsts()
 
 	for i, cd := range consts {
 		var ty ir.Type
@@ -1405,31 +1390,13 @@ func (c *checker) checkConstsAndGlobals() {
 		}
 		def, ok := c.cf.Consts[cd.Name]
 		if !ok || !evaluated[i] {
-			def = &ir.ConstDef{
-				Name: cd.Name,
-				Pub:  cd.Pub,
-				Type: ty,
-				Pos:  cd.Pos,
-			}
-			if cv, ok2 := c.evalConstExpr(cd.Value, 0); ok2 {
-				switch cv.kind {
-				case constInt:
-					def.ValI64 = cv.i64
-					def.ValU64 = uint64(cv.i64)
-				case constFloat:
-					def.ValF64 = cv.f64
-				case constBool:
-					if cv.b {
-						def.ValI64 = 1
-						def.ValU64 = 1
-					}
-				case constStr:
-					def.ValStr = cv.s
-					def.ValBytes = []byte(cv.s)
+			cv, ok2 := c.evalConstAs(cd.Value, ty, 0)
+			def = foldedConstant(cd, ty, cv)
+			if !ok2 {
+				if sl, lit := cd.Value.(*StringLitExpr); lit {
+					def.ValStr = sl.Val
+					def.ValBytes = []byte(sl.Val)
 				}
-			} else if sl, ok2 := cd.Value.(*StringLitExpr); ok2 {
-				def.ValStr = sl.Val
-				def.ValBytes = []byte(sl.Val)
 			}
 			c.cf.Consts[cd.Name] = def
 		}
@@ -1455,7 +1422,8 @@ func (c *checker) checkConstsAndGlobals() {
 		} else {
 			valTy := c.checkExpr(gd.Value, nil, ty)
 			c.checkAssignable(gd.Pos, ty, valTy, "var "+gd.Name)
-			if cv, ok := c.evalConstExpr(gd.Value, 0); ok {
+			if cv, ok := c.evalConstAs(gd.Value, ty, 0); ok {
+				cv = cv.coerceFloat(ty)
 				switch cv.kind {
 				case constInt:
 					g.InitU64 = uint64(cv.i64)
@@ -3547,9 +3515,10 @@ func (c *checker) fnSigName(fn *FnDecl) string {
 	return fn.Name
 }
 
-func (c *checker) preEvalConsts() {
+func (c *checker) preEvalConsts() []bool {
 	consts := c.cf.File.Consts
 	evaluated := make([]bool, len(consts))
+	// Multi-pass constant folding so chained const declarations resolve cleanly.
 	for pass := 0; pass < len(consts); pass++ {
 		progressed := false
 		for i, cd := range consts {
@@ -3557,29 +3526,12 @@ func (c *checker) preEvalConsts() {
 				continue
 			}
 			ty := c.resolveConstTypeRef(cd.TypeRef)
-			if cv, ok := c.evalConstExpr(cd.Value, 0); ok {
-				def := &ir.ConstDef{
-					Name: cd.Name,
-					Pub:  cd.Pub,
-					Type: ty,
-					Pos:  cd.Pos,
+			if cv, ok := c.evalConstAs(cd.Value, ty, 0); ok {
+				if cd.TypeRef == nil && cv.ty.Kind != ir.TypeInvalid {
+					ty = cv.ty
 				}
-				switch cv.kind {
-				case constInt:
-					def.ValI64 = cv.i64
-					def.ValU64 = uint64(cv.i64)
-				case constFloat:
-					def.ValF64 = cv.f64
-				case constBool:
-					if cv.b {
-						def.ValI64 = 1
-						def.ValU64 = 1
-					}
-				case constStr:
-					def.ValStr = cv.s
-					def.ValBytes = []byte(cv.s)
-				}
-				c.cf.Consts[cd.Name] = def
+				c.cf.Consts[cd.Name] = foldedConstant(cd, ty, cv)
+
 				evaluated[i] = true
 				progressed = true
 			}
@@ -3588,6 +3540,8 @@ func (c *checker) preEvalConsts() {
 			break
 		}
 	}
+
+	return evaluated
 }
 
 func (c *checker) evalConstInt(e Expr) (int64, bool) {

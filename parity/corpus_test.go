@@ -39,6 +39,12 @@ func fullCompilerCorpus(t *testing.T) []program {
 		t.Fatal("missing std.text")
 	}
 	return []program{
+		{"typed_constants", "f64", `const Rate: f64 = 44100
+const Half: f64 = 1 / 2
+const Gain: f32 = 16777217.0`, `return Rate * Half + ((Gain - 16777216.0f32) as f64) + (x as f64)`, 0x40d5894000000000},
+		{"ratio", "i64", "", `let elapsed: Duration = 8ms * x
+    let budget: Bytes = 3KiB * 2
+    return 100 * (elapsed / 2ms) + (budget / 1KiB) as i64`, 1206},
 		{"ordered_borrow", "i64", `var calls:i64
 func mark(n:i64)->i64 {calls=calls+1;return n}
 func put(buf:[]mut i64,n:i64) {buf[0]=n}

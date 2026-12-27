@@ -887,10 +887,7 @@ func (fo *funcOpt) optExpr(e Expr, env propEnv) Expr {
 // folding arithmetic, comparisons and casts. Keep the original literal
 // for the target when rounding overflows f32 and we decline the fold.
 func foldFloatOperand(c *ConstFloat) float64 {
-	if c.Ty.Kind == TypeF32 {
-		return float64(float32(c.Val))
-	}
-	return c.Val
+	return RoundFloat(c.Val, c.Ty)
 }
 
 func foldBinaryConst(ex *Binary) (Expr, bool) {
@@ -1173,15 +1170,11 @@ func foldCastConst(ex *Cast) (Expr, bool) {
 			if !sOK {
 				return nil, false
 			}
-			var f float64
+			v := maskBits(src.Val, srcBits)
 			if src.Ty.IsSigned() {
-				f = float64(signExt(src.Val, srcBits))
-			} else {
-				f = float64(maskBits(src.Val, srcBits))
+				v = uint64(signExt(v, srcBits))
 			}
-			if ex.DstTy.Kind == TypeF32 {
-				f = float64(float32(f))
-			}
+			f := FloatFromInt(v, src.Ty.IsSigned(), ex.DstTy)
 			if !math.IsNaN(f) && !math.IsInf(f, 0) {
 				return &ConstFloat{Ty: ex.DstTy, Val: f}, true
 			}
