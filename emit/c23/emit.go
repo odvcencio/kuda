@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +18,10 @@ import (
 type Options struct {
 	// Durable records and replays external calls through a private KDJ1 journal.
 	Durable bool
+	// Debug preserves repeated statement locations and hides absolute source paths.
+	Debug bool
+	// SourceRoot is the optional base directory for #line file names.
+	SourceRoot string
 	// EmitLineDirectives emits `#line <line> "<file>"` directives mapping back to `.kd` source.
 	EmitLineDirectives bool
 	// EmitMainWrapper generates an `int main(void)` entrypoint when the module defines a `main` function.
@@ -65,6 +70,13 @@ type Result struct {
 func Emit(mod *ir.Module, opts Options) (*Result, error) {
 	if mod == nil {
 		return nil, fmt.Errorf("emit/c23: nil module")
+	}
+	if opts.SourceRoot != "" && !filepath.IsAbs(opts.SourceRoot) {
+		root, err := filepath.Abs(opts.SourceRoot)
+		if err != nil {
+			return nil, fmt.Errorf("emit/c23: resolve source root: %w", err)
+		}
+		opts.SourceRoot = root
 	}
 	workMod := mod
 	if opts.EnableDCE {
@@ -1067,7 +1079,21 @@ func (e *emitter) emitLineDirective(b *strings.Builder, pos ir.Pos) {
 	if file == "" {
 		file = e.pkgPrefix() + ".kd"
 	}
-	if file == e.lastFile && pos.Line == e.lastLine {
+	if e.opts.Debug || e.opts.SourceRoot != "" {
+		file = filepath.Clean(file)
+		if root := e.opts.SourceRoot; root != "" && filepath.IsAbs(file) {
+			if rel, err := filepath.Rel(root, file); err == nil && filepath.IsLocal(rel) {
+				file = rel
+			}
+		}
+		if filepath.IsAbs(file) {
+			file = filepath.Base(file)
+		}
+		file = filepath.ToSlash(file)
+	}
+	// Function bodies are buffered before their signatures. Even consecutive
+	// identical positions can refer to separate generated C lines.
+	if !e.opts.Debug && file == e.lastFile && pos.Line == e.lastLine {
 		return
 	}
 	e.lastFile = file

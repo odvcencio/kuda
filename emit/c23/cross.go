@@ -302,6 +302,9 @@ func BuildNative(ctx context.Context, mod *ir.Module, opts NativeBuildOptions) (
 		return nil, fmt.Errorf("emit/c23: unsupported compiler %q", kind)
 	}
 
+	if emitOpts.Debug {
+		args = append(args, "-g")
+	}
 	t0 := time.Now()
 	cmd := exec.CommandContext(ctx, toolPath, args...)
 	var outBuf, errBuf bytes.Buffer

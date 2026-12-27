@@ -64,7 +64,8 @@ type BuildOptions struct {
 	OutputPath        string
 	CSourcePath       string
 	ReceiptPath       string
-	OptLevel          string // defaults to "-O3"
+	Debug             bool   // emit DWARF with Kuda source locations
+	OptLevel          string // defaults to -O3, or -O0 with Debug
 	March             string // e.g. "native", "haswell"
 	WarningsAsErrors  *bool  // defaults to true when nil
 	NoCache           bool
@@ -121,6 +122,10 @@ func Build(ctx context.Context, mod *ir.Module, opts BuildOptions) (*BuildResult
 	emitOpts := DefaultOptions()
 	if opts.EmitOptions != nil {
 		emitOpts = *opts.EmitOptions
+	}
+	if opts.Debug {
+		emitOpts.Debug = true
+		emitOpts.EmitLineDirectives = true
 	}
 	emitted, err := Emit(mod, emitOpts)
 	if err != nil {
@@ -181,6 +186,9 @@ func compileCSource(ctx context.Context, cSource string, mod *ir.Module, funcNam
 	optLevel := strings.TrimSpace(opts.OptLevel)
 	if optLevel == "" {
 		optLevel = "-O3"
+		if opts.Debug {
+			optLevel = "-O0"
+		}
 	}
 	werror := true
 	if opts.WarningsAsErrors != nil {
@@ -188,6 +196,9 @@ func compileCSource(ctx context.Context, cSource string, mod *ir.Module, funcNam
 	}
 
 	args := []string{"-std=gnu23", optLevel, "-Wall", "-Wextra"}
+	if opts.Debug {
+		args = append(args, "-g")
+	}
 	if werror {
 		args = append(args, "-Werror")
 	}
