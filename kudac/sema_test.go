@@ -37,7 +37,7 @@ func sema_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     return 0;
 }
 
-pub func main() -> i32 uses /fs:ro {
+func main() -> i32 uses /fs:ro {
     if os.argc() < 3 {
         eprintln("usage: sema_driver <blob> <file>...");
         return 2;
@@ -187,8 +187,8 @@ func TestSemaPureKuda(t *testing.T) {
 			name:     "dup_decl_kd2001.kd",
 			wantCode: "2001",
 			src: `pkg neg_dup
-pub func alpha() -> i32 { return 1; }
-pub func alpha() -> i32 { return 2; }
+func alpha() -> i32 { return 1; }
+func alpha() -> i32 { return 2; }
 `,
 		},
 		{
@@ -196,7 +196,7 @@ pub func alpha() -> i32 { return 2; }
 			wantCode: "4201",
 			src: `pkg neg_cap
 extern "c" func write_log(fd: i32) -> i32 uses /fs/journal:wo;
-pub func pure_caller() -> i32 {
+func PureCaller() -> i32 {
     return write_log(1);
 }
 `,
@@ -206,7 +206,7 @@ pub func pure_caller() -> i32 {
 			wantCode: "2601",
 			src: `pkg neg_wire
 @wire
-pub struct BadWire {
+struct BadWire {
     x: u32,
 }
 `,
@@ -216,7 +216,7 @@ pub struct BadWire {
 			wantCode: "2701",
 			src: `pkg neg_fsm
 @fsm
-pub enum BadFsm : u8 {
+enum BadFsm : u8 {
     Idle = 0,
     Done = 1,
 }

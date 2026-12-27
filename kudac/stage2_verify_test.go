@@ -33,7 +33,7 @@ func run_verify_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     return 0;
 }
 
-pub func main() -> i32 uses /fs:ro {
+func main() -> i32 uses /fs:ro {
     if os.argc() < 3 {
         eprintln("usage: stage2_verify <blob> <file>...");
         return 2;
@@ -224,7 +224,7 @@ func TestStage2PureKudaVerify(t *testing.T) {
 			name: "kd4401_branch_div_tbl.kd",
 			src: `pkg neg4401
 @constant_time
-pub func leaky(secret: usize, tbl: []u8) -> u8 {
+func leaky(secret: usize, tbl: []u8) -> u8 {
     let t: usize = secret ^ 1;
     if /* note */ t > 0 {
         return tbl[secret];
@@ -240,7 +240,7 @@ pub func leaky(secret: usize, tbl: []u8) -> u8 {
 			name: "kd8003_no_panic.kd",
 			src: `pkg neg8003
 @no_panic
-pub func risky(a: i32, b: i32) -> i32 {
+func risky(a: i32, b: i32) -> i32 {
     if b == 0 {
         panic("boom");
     }
@@ -256,7 +256,7 @@ pub func risky(a: i32, b: i32) -> i32 {
 		{
 			name: "kd4301_p9_no_uses.kd",
 			src: `pkg neg4301
-pub func unauth() -> i32 {
+func unauth() -> i32 {
     let _n: i32 = p9.write("/fs/a", "x");
     return 0;
 }
@@ -266,7 +266,7 @@ pub func unauth() -> i32 {
 		{
 			name: "impl_verify.kd",
 			src: `pkg neg_impl_vf
-pub struct Box {
+struct Box {
     v: i32,
 }
 impl Box {
@@ -296,11 +296,11 @@ impl Box {
 		{
 			name: "kd4401_5hop_and_base_taint.kd",
 			src: `pkg neg4401_deep
-pub struct SecretBuf {
+struct SecretBuf {
     bytes: [8]u8,
 }
 @constant_time
-pub func chain5(secret: i32) -> i32 {
+func chain5(secret: i32) -> i32 {
     var a: i32 = 0;
     var b: i32 = 0;
     var c: i32 = 0;
@@ -321,7 +321,7 @@ pub func chain5(secret: i32) -> i32 {
     return 0;
 }
 @constant_time
-pub func alias_and_field_idx(s: SecretBuf, secret_arr: []u8) -> i32 {
+func alias_and_field_idx(s: SecretBuf, secret_arr: []u8) -> i32 {
     let copy = secret_arr;
     if copy[0] == 1 {
         return 1;

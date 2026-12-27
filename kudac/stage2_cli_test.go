@@ -58,7 +58,7 @@ func run_fmt_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     return 0;
 }
 
-pub func main() -> i32 uses /fs:ro {
+func main() -> i32 uses /fs:ro {
     if os.argc() < 4 {
         eprintln("usage: stage2_cli <blob> <lint|fmt> <file>...");
         return 2;
@@ -258,7 +258,7 @@ func TestStage2PureKudaLintAndFmt(t *testing.T) {
 		{
 			name: "kd7001_gpu_loop.kd",
 			src: `pkg neg7001
-pub func bad_gpu() -> i32 uses /gpu:rw {
+func bad_gpu() -> i32 uses /gpu:rw {
     var i: i32 = 0;
     while i < 4 {
         let _n: i32 = p9.write("/gpu/cmd", "draw");
@@ -272,7 +272,7 @@ pub func bad_gpu() -> i32 uses /gpu:rw {
 		{
 			name: "kd7003_memfs_pure.kd",
 			src: `pkg neg7003
-pub func pure_algo() -> i32 {
+func pure_algo() -> i32 {
     let _x: i32 = memfs.open("/tmp/a");
     return 0;
 }
@@ -293,7 +293,7 @@ cap TooDeep at "/a/b" {
 		{
 			name: "kd7011_dead_branch.kd",
 			src: `pkg neg7011
-pub func dead_branches(x: i32) -> i32 {
+func dead_branches(x: i32) -> i32 {
     if false {
         return 1;
     }
@@ -314,7 +314,7 @@ pub func dead_branches(x: i32) -> i32 {
 		{
 			name: "impl_methods_lint.kd",
 			src: `pkg neg_impl
-pub struct Widget {
+struct Widget {
     val: i32,
 }
 impl Widget {
@@ -383,9 +383,9 @@ impl Widget {
 	messySrc := `pkg   fmt_demo
 //   keep leading comment
 @wire(size=8,align=4)
-pub  struct   Pair{pub   a :u32,pub  b:u32,}
+struct   Pair{a :u32,b:u32,}
 
-pub  func   compute ( n : i64 ,m:i64)->i64   uses  /fs:ro{
+func   compute ( n : i64 ,m:i64)->i64   uses  /fs:ro{
 var  acc :  i64=0;
 let  s:str="hello   world {;}" ;
 if(n>0){acc=acc+(n*2)-m;}else{acc=-1;}
@@ -394,7 +394,7 @@ return   acc ; // trailing comment
 
 
 
-pub func  arr_test(xs:[]u8)->u8{var tmp:[4]u8;tmp[0]=xs[0];return tmp[0];}
+func  arr_test(xs:[]u8)->u8{var tmp:[4]u8;tmp[0]=xs[0];return tmp[0];}
 `
 	runFmt := func(src string) string {
 		p := filepath.Join(tmpDir, "fmt_in.kd")

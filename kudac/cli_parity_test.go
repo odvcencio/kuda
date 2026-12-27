@@ -360,7 +360,7 @@ func cliCommands(t *testing.T, n, g cliTool, ftlc string) {
 		}
 	}
 	in := filepath.Join(n.dir, "answer.kd")
-	cliWrite(t, in, []byte("pkg answer\npub func main() -> i32 {\n    return 6 * 7\n}\n"))
+	cliWrite(t, in, []byte("pkg answer\nfunc main() -> i32 {\n    return 6 * 7\n}\n"))
 	blob := filepath.Join(n.dir, "kuda.gtsv3raw")
 	other := n
 	other.dir = t.TempDir()
@@ -384,7 +384,7 @@ func cliCommands(t *testing.T, n, g cliTool, ftlc string) {
 	}
 	t.Log("both executables returned 42")
 	ugly := filepath.Join(n.dir, "ugly.kd")
-	cliWrite(t, ugly, []byte("pkg demo\npub func  main( ) -> i32 {\n return  0\n}\n"))
+	cliWrite(t, ugly, []byte("pkg demo\nfunc  main( ) -> i32 {\n return  0\n}\n"))
 	for _, tool := range []cliTool{n, g} {
 		tool.want(t, 1, "fmt", "--check", ugly)
 		formatted := tool.want(t, 0, "fmt", ugly).stdout
@@ -409,11 +409,11 @@ func cliCommands(t *testing.T, n, g cliTool, ftlc string) {
 func cliDiagnostics(t *testing.T, n, g cliTool) {
 	raw := filepath.Join(n.dir, "raw.kd")
 	for _, src := range []string{
-		"pub func load(p: *i64) -> i64 {\n    return *p\n}",
-		"pub func load(p: *i64) -> i64 uses /fs:ro {\n    return *p\n}",
-		"pub func store(p: *mut i64) uses /unsafe/raw:ro {\n    *p = 1\n}",
-		"pub func store(p: *mut i64) uses /unsafe/raw:ro {\n    (*p) = 1\n}",
-		"pub func store(p: *mut i64) uses /unsafe/raw:ro {\n    ((*p)) = 1\n}",
+		"func load(p: *i64) -> i64 {\n    return *p\n}",
+		"func load(p: *i64) -> i64 uses /fs:ro {\n    return *p\n}",
+		"func store(p: *mut i64) uses /unsafe/raw:ro {\n    *p = 1\n}",
+		"func store(p: *mut i64) uses /unsafe/raw:ro {\n    (*p) = 1\n}",
+		"func store(p: *mut i64) uses /unsafe/raw:ro {\n    ((*p)) = 1\n}",
 	} {
 		cliWrite(t, raw, []byte("pkg demo\n"+src+"\n"))
 		g.want(t, 1, "verify", "--json", raw).codes(t, "KD4301")
@@ -423,7 +423,7 @@ func cliDiagnostics(t *testing.T, n, g cliTool) {
 			t.Fatal(r.stdout)
 		}
 	}
-	cliWrite(t, raw, []byte("pkg demo\npub func f(p: *i64) -> i64 {\n    let q: &i64 = p\n    return *q\n}\n"))
+	cliWrite(t, raw, []byte("pkg demo\nfunc f(p: *i64) -> i64 {\n    let q: &i64 = p\n    return *q\n}\n"))
 	g.want(t, 1, "verify", "--json", raw).codes(t, "KD2015")
 	rRef := n.want(t, 1, "verify", "--json", raw)
 	rRef.codes(t, "KD4301")
@@ -431,9 +431,9 @@ func cliDiagnostics(t *testing.T, n, g cliTool) {
 		t.Fatalf("expected KD4301 on &T-annotated raw pointer load, got %s", rRef.stdout)
 	}
 	for _, src := range []string{
-		"pub func load(p: *i64) -> i64 uses /unsafe/raw:ro {\n    return *p\n}",
-		"pub func load(p: &i64) -> i64 {\n    return *p\n}",
-		"pub func load(p: []u8) -> u8 {\n    if p.len == 0 {\n        return 0\n    }\n    return p[0]\n}",
+		"func load(p: *i64) -> i64 uses /unsafe/raw:ro {\n    return *p\n}",
+		"func load(p: &i64) -> i64 {\n    return *p\n}",
+		"func load(p: []u8) -> u8 {\n    if p.len == 0 {\n        return 0\n    }\n    return p[0]\n}",
 	} {
 		cliWrite(t, raw, []byte("pkg demo\n"+src+"\n"))
 		g.want(t, 0, "verify", "--json", raw).codes(t)
@@ -444,10 +444,10 @@ func cliDiagnostics(t *testing.T, n, g cliTool) {
 		kind, src string
 		np        int
 	}{
-		{"slice_bounds", "pub func load(p: []u8) -> u8 {\n    return p[0]\n}", 0},
-		{"slice_bounds", "pub func store(p: []mut u8) {\n    p[0] = 1\n}", 0},
-		{"div_non_zero", "@no_panic\npub func bad(a: i32, b: i32) -> i32 {\n    return a / b\n}", 1},
-		{"div_non_zero", "@no_panic\npub func bad(a: i32) -> i32 {\n    return a / 0\n}", 1},
+		{"slice_bounds", "func load(p: []u8) -> u8 {\n    return p[0]\n}", 0},
+		{"slice_bounds", "func store(p: []mut u8) {\n    p[0] = 1\n}", 0},
+		{"div_non_zero", "@no_panic\nfunc bad(a: i32, b: i32) -> i32 {\n    return a / b\n}", 1},
+		{"div_non_zero", "@no_panic\nfunc bad(a: i32) -> i32 {\n    return a / 0\n}", 1},
 	} {
 		cliWrite(t, raw, []byte("pkg demo\n"+tc.src+"\n"))
 		oracle := g.want(t, 1, "verify", "--json", raw)
@@ -465,14 +465,15 @@ func cliDiagnostics(t *testing.T, n, g cliTool) {
 		cmd, code, src string
 		marks          []string
 	}{
-		{"check", "KD1001", "pub func broken( {", nil},
-		{"check", "KD4201", `pub func x() -> i32 uses /fs:ro {
+		{"check", "KD1001", "func broken( {", nil},
+		{"check", "KD1001", "pub func legacy_pub() -> i32 {\n    return 0\n}", nil},
+		{"check", "KD4201", `func X() -> i32 uses /fs:ro {
     return 1
 }
-pub func caller() -> i32 {
-    return x()
+func Caller() -> i32 {
+    return X()
 }`, nil},
-		{"lint", "KD7001", `pub func bad() -> i32 uses /gpu:rw {
+		{"lint", "KD7001", `func bad() -> i32 uses /gpu:rw {
     var i: i32 = 0
     while i < 4 {
         let _n: i32 = p9.write("/gpu/cmd", "draw")
@@ -480,7 +481,7 @@ pub func caller() -> i32 {
     }
     return i
 }`, []string{"p9.write"}},
-		{"lint", "KD7003", `pub func bad() -> i32 {
+		{"lint", "KD7003", `func bad() -> i32 {
     let _n: i32 = memfs.open("/tmp/a")
     return 0
 }`, []string{"memfs.open"}},
@@ -489,7 +490,7 @@ pub func caller() -> i32 {
     file "one": ctl u32,
     file "two": ctl u32,
 }`, []string{`"c/d"`, "cap TooDeep"}},
-		{"lint", "KD7010", `pub func unused() -> i32 {
+		{"lint", "KD7010", `func unused() -> i32 {
     var unread: i32
     unread = 1
     let _ignored = 2
@@ -500,20 +501,20 @@ pub func caller() -> i32 {
     }
     return 0
 }`, []string{"var unread"}},
-		{"lint", "KD7011", `pub func bad() -> i32 {
+		{"lint", "KD7011", `func bad() -> i32 {
     if false {
         return 1
     }
     return 0
 }`, []string{"false"}},
 		{"verify", "KD4401", `@constant_time
-pub func bad(secret: i32) -> i32 {
+func bad(secret: i32) -> i32 {
     if secret > 0 {
         return 1
     }
     return 0
 }`, nil},
-		{"verify", "KD4301", `pub func bad() -> i32 {
+		{"verify", "KD4301", `func bad() -> i32 {
     let _n: i32 = p9.write("/fs/a", "x")
     return 0
 }`, nil},
@@ -603,16 +604,16 @@ func cliPackages(t *testing.T, n, g cliTool) {
 		g.want(t, 0, append(args, path)...)
 	}
 	restricted := write("restricted/kuda.toml", "[package]\nname = \"restricted\"\n[capabilities]\nallow = [\"/fs:ro\"]\n")
-	write("restricted/main.kd", "pkg restricted\npub func f() -> i32 uses /net:rw {\n    return 1\n}\n")
+	write("restricted/main.kd", "pkg restricted\nfunc F() -> i32 uses /net:rw {\n    return 1\n}\n")
 	compare(restricted, "KD4202", false)
 	app := write("app/kuda.toml", `[package]
 name = "app"
 [dependencies]
 dep = { path = "../dep", caps = [] }
 `)
-	write("app/src/main.kd", "pkg app\nimport dep\npub func main() -> i32 {\n    return dep.value()\n}\n")
+	write("app/main.kd", "pkg app\nimport dep\nfunc main() -> i32 {\n    return dep.Value()\n}\n")
 	const depManifest = "[package]\nname = \"dep\"\n"
-	const depSource = "pkg dep\npub func value() -> i32 {\n    return 7\n}\n"
+	const depSource = "pkg dep\nfunc Value() -> i32 {\n    return 7\n}\n"
 	write("dep/kuda.toml", depManifest)
 	write("dep/lib.kd", depSource)
 	compare(app, "", false)
@@ -721,12 +722,13 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 
 		goVerify := g.run(t, "verify", "--json", path)
 		nativeVerify := n.want(t, goVerify.status, "verify", "--json", path)
-		nativeVerify.codes(t, cliCode.FindAllString(goVerify.stdout+goVerify.stderr, -1)...)
 		if goCheck.status != 0 {
+			nativeVerify.codes(t, "KD2005", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005")
 			if nativeVerify.report(t, "check").Stage != "sema" {
 				t.Fatalf("%s: missing semantic error", name)
 			}
 		} else {
+			nativeVerify.codes(t, cliCode.FindAllString(goVerify.stdout+goVerify.stderr, -1)...)
 			doc := nativeVerify.report(t, "verify")
 			compareContracts(t, name, doc, goVerify)
 		}
@@ -791,7 +793,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			reason := "no definition of 'main'"
 			switch name {
 			case workspace:
-				r.codes(t, "KD2005", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005")
+				r.codes(t, "KD2002", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005")
 				reason = "unknown struct"
 			case "examples/gopkg_kernel.kd":
 				reason = "unsupported SimdOp"

@@ -82,7 +82,7 @@ func run_test_discover(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     return 0i32
 }
 
-pub func main() -> i32 uses /fs:ro {
+func main() -> i32 uses /fs:ro {
     if os.argc() < 4 {
         eprintln("usage: stage2_doc_test <blob> <doc-md|doc-json|test> <file>")
         return 2i32
@@ -369,7 +369,7 @@ func TestStage2PureKudaDocAndTestRunner(t *testing.T) {
 		}
 		mBytes := decodeDecimalBytes(t, mStr, "===DOC_BYTES===", "===DOC_END===")
 		mdText := string(mBytes)
-		if !strings.HasPrefix(mdText, "# `") || (wantTotal > 0 && !strings.Contains(mdText, "## `pub ")) {
+		if !strings.HasPrefix(mdText, "# `") || (wantTotal > 0 && !strings.Contains(mdText, "## `")) {
 			t.Fatalf("doc-md missing headings on %s:\n%s", sf, mdText)
 		}
 		totalDocItems += len(jd.Items)
@@ -385,7 +385,7 @@ func TestStage2PureKudaDocAndTestRunner(t *testing.T) {
 // Reads config bytes safely.
 @budget(arena = 4096)
 @no_panic
-pub func read_cfg(path: str) -> i32 uses /fs:ro {
+func ReadCfg(path: str) -> i32 uses /fs:ro {
     return 0i32
 }
 
@@ -396,11 +396,11 @@ func hidden_helper() -> i32 {
 
 /// Wire packet header.
 @wire(size = 4, align = 1)
-pub struct PktHdr {
-    pub ver: u8,
+struct PktHdr {
+    ver: u8,
 }
 
-pub func sig_with_comment( // brace { uses fake
+func SigWithComment( // brace { uses fake
     x: i32,
 ) -> i32 {
     return x
@@ -416,7 +416,7 @@ pub func sig_with_comment( // brace { uses fake
 	fxJSON := decodeDecimalBytes(t, string(fxOut), "===DOC_BYTES===", "===DOC_END===")
 	var fxDoc jsonDoc
 	if err := json.Unmarshal(fxJSON, &fxDoc); err != nil || len(fxDoc.Items) != 3 {
-		t.Fatalf("expected 3 pub items on doc fixture, got %d (err=%v): %s", len(fxDoc.Items), err, string(fxJSON))
+		t.Fatalf("expected 3 exported items on doc fixture, got %d (err=%v): %s", len(fxDoc.Items), err, string(fxJSON))
 	}
 	if fxDoc.Items[0].Uses != "/fs:ro" || !strings.Contains(fxDoc.Items[0].Doc, "Reads config") || len(fxDoc.Items[0].Attrs) != 2 {
 		t.Fatalf("unexpected item[0] in doc fixture: %+v", fxDoc.Items[0])
@@ -424,7 +424,7 @@ pub func sig_with_comment( // brace { uses fake
 	if fxDoc.Items[1].Name != "PktHdr" || !strings.Contains(fxDoc.Items[1].Doc, "Wire packet header.") {
 		t.Fatalf("unexpected item[1] in doc fixture: %+v", fxDoc.Items[1])
 	}
-	if fxDoc.Items[2].Name != "sig_with_comment" || fxDoc.Items[2].Uses != "" ||
+	if fxDoc.Items[2].Name != "SigWithComment" || fxDoc.Items[2].Uses != "" ||
 		strings.Contains(fxDoc.Items[2].Signature, "brace") || !strings.Contains(fxDoc.Items[2].Signature, "-> i32") {
 		t.Fatalf("doc signature comment leaked/truncated item[2]: %+v", fxDoc.Items[2])
 	}
@@ -437,7 +437,7 @@ pub func sig_with_comment( // brace { uses fake
 	for k := 0; k < 30; k++ {
 		docOvfBuf.WriteString(longLine)
 	}
-	docOvfBuf.WriteString("pub func huge_doc() -> i32 {\n    return 0i32\n}\n")
+	docOvfBuf.WriteString("func HugeDoc() -> i32 {\n    return 0i32\n}\n")
 	if err := os.WriteFile(docOvfFix, []byte(docOvfBuf.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}

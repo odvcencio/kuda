@@ -41,7 +41,7 @@ func ast_one(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     return 0;
 }
 
-pub func main() -> i32 uses /fs:ro, /clock:ro {
+func main() -> i32 uses /fs:ro, /clock:ro {
     if os.argc() < 3 {
         eprintln("usage: ast_driver <blob> <file>...");
         return 2;

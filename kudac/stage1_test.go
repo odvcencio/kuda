@@ -85,7 +85,7 @@ func defer_lifo_trace(seed: i64) -> i64 {
     return g_trace + 7;
 }
 
-pub func run_all(n: i64) -> i64 {
+func run_all(n: i64) -> i64 {
     let p0: Point = make_point(n, n + 2);
     let p1: Point = shift_point(p0, 4, -1);
 
@@ -481,7 +481,7 @@ func step(m: Mode, flag: bool) -> Mode {
     };
 }
 func s_len(s: []u8) -> u64 { return len(s); }
-pub func check(flag: bool) -> i64 {
+func check(flag: bool) -> i64 {
     let a: [3]i64 = [2, 4, 6];
     let b: [2]u8 = [5u8, 6u8];
     return (len(a) as i64) + (a.len as i64) + (s_len(b) as i64) + (step(Mode.A, flag) as i64) + (step(Mode.B, false) as i64);

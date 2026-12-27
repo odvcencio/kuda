@@ -161,7 +161,11 @@ func buildServer(t *testing.T, name, transport string) string {
 	var audit strings.Builder
 	audit.WriteString("int main(void) {\n")
 	for _, f := range mod.Funcs {
-		if !f.Pub {
+		if !strings.HasPrefix(f.Name, "gtsv3_") && !strings.HasPrefix(f.Name, "ast_") &&
+			!strings.HasPrefix(f.Name, "sema_") && !strings.HasPrefix(f.Name, "lint_") &&
+			!strings.HasPrefix(f.Name, "fmt_") && !strings.HasPrefix(f.Name, "verify_") &&
+			!strings.HasPrefix(f.Name, "asi_") && !strings.HasPrefix(f.Name, "lsp_") &&
+			!strings.HasPrefix(f.Name, "mcp_") {
 			continue
 		}
 		args := make([]string, len(f.Params))
@@ -169,6 +173,10 @@ func buildServer(t *testing.T, name, transport string) string {
 			args[i] = "0"
 			if param.Type.Kind == ir.TypeSlice {
 				args[i] = "(kd_slice_u8){0}"
+			} else if param.Type.Kind == ir.TypeStr {
+				args[i] = "(kd_str_t){0}"
+			} else if param.Type.Kind == ir.TypeStruct {
+				args[i] = "(kd_" + param.Type.Name + "){0}"
 			}
 		}
 		fmt.Fprintf(&audit, "    %s(%s);\n", code.FuncNames[f.Name], strings.Join(args, ", "))
@@ -395,28 +403,28 @@ func (p *serverPipe) measure(method string, params any) {
 
 const serverSource = `pkg sample
 
-pub struct Pair {
-    pub x: i32,
+struct Pair {
+    x: i32,
 }
 
 @budget(threads = 2)
-pub func plus(x: i32) -> i32 uses /gpu:ro {
+func plus(x: i32) -> i32 uses /gpu:ro {
     return x + 1
 }
 
-pub func run() -> i32 uses /gpu:ro {
+func run() -> i32 uses /gpu:ro {
     return plus(7)
 }
 `
 
 const serverMessy = `pkg sample
-pub  func   sum( x:i32,y:i32 )->i32{
+func   sum( x:i32,y:i32 )->i32{
 return x+y
 }
 `
 
 const serverLintBad = `pkg sample
-pub func bad_gpu() -> i32 uses /gpu:rw {
+func bad_gpu() -> i32 uses /gpu:rw {
     var i: i32 = 0
     while i < 4 {
         let _n: i32 = p9.write("/gpu/cmd", "draw")
@@ -426,7 +434,7 @@ pub func bad_gpu() -> i32 uses /gpu:rw {
 }
 `
 
-const serverBroken = "pkg bad\npub func bad( -> i32 {\n"
+const serverBroken = "pkg bad\nfunc bad( -> i32 {\n"
 
 // The source fits the input slabs but the encoded outline exceeds 128 KiB.
 func largeOutline(n int) string {
@@ -510,14 +518,14 @@ func testLSP(t *testing.T, p *serverPipe) {
 	want := decodeServer[[]lsp.DocumentSymbol](t, decodeServer[serverResponse](t, res).Result)
 	t.Logf("document symbols: native=%v Go=%v", serverNames(got), serverNames(want))
 	if !slices.Equal(serverNames(got), serverNames(want)) || len(got) != 3 || got[0].Kind != 23 || got[1].Kind != 12 ||
-		got[1].SelectionRange != (lsp.Range{Start: lsp.Position{Line: 7, Character: 9}, End: lsp.Position{Line: 7, Character: 13}}) ||
+		got[1].SelectionRange != (lsp.Range{Start: lsp.Position{Line: 7, Character: 5}, End: lsp.Position{Line: 7, Character: 9}}) ||
 		got[1].Range.Start.Line != 6 || got[1].Range.End.Line != 9 {
 		t.Fatalf("outline %+v, oracle %+v", got, want)
 	}
-	for _, pos := range []lsp.Position{{Line: 7, Character: 10}, {Line: 12, Character: 12}} {
+	for _, pos := range []lsp.Position{{Line: 7, Character: 6}, {Line: 12, Character: 12}} {
 		b := p.call("textDocument/hover", rpcObject{"textDocument": doc, "position": pos})
 		h := decodeServer[struct{ Contents struct{ Kind, Value string } }](t, b)
-		if h.Contents.Kind != "markdown" || !strings.Contains(h.Contents.Value, "@budget(threads = 2)") || !strings.Contains(h.Contents.Value, "pub func plus(x: i32) -> i32 uses /gpu:ro") {
+		if h.Contents.Kind != "markdown" || !strings.Contains(h.Contents.Value, "@budget(threads = 2)") || !strings.Contains(h.Contents.Value, "func plus(x: i32) -> i32 uses /gpu:ro") {
 			t.Fatalf("hover at %v: %s", pos, b)
 		}
 	}
@@ -528,17 +536,17 @@ func testLSP(t *testing.T, p *serverPipe) {
 
 	// Decode both BMP and supplementary scalars and map the UTF-8 bytes
 	// before the name to UTF-16 columns. Keep the first document open.
-	p.send(p.wire(`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///\u00e9.kd","text":"pkg two\r\n/*\u03bb\ud83d\ude80*/ pub func mark() -> i32 {\r\n\treturn 2\r\n}\r\n"}}}`))
+	p.send(p.wire(`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///\u00e9.kd","text":"pkg two\r\n/*\u03bb\ud83d\ude80*/ func mark() -> i32 {\r\n\treturn 2\r\n}\r\n"}}}`))
 	other := p.read()
 	if other.Method != "textDocument/publishDiagnostics" || other.Params.URI != "file:///é.kd" || len(other.Params.Diagnostics) != 0 {
 		t.Fatalf("unicode open: %+v", other)
 	}
 	second := rpcObject{"textDocument": rpcObject{"uri": other.Params.URI}}
 	outline := decodeServer[[]lsp.DocumentSymbol](t, p.call(symbols, second))
-	if len(outline) != 1 || outline[0].SelectionRange.Start != (lsp.Position{Line: 1, Character: 17}) {
+	if len(outline) != 1 || outline[0].SelectionRange.Start != (lsp.Position{Line: 1, Character: 13}) {
 		t.Fatalf("unicode outline: %+v", outline)
 	}
-	second["position"] = lsp.Position{Line: 1, Character: 18}
+	second["position"] = lsp.Position{Line: 1, Character: 14}
 	if b := p.call("textDocument/hover", second); !strings.Contains(string(b), "func mark") {
 		t.Fatalf("unicode hover: %s", b)
 	}
@@ -572,7 +580,7 @@ func testLSP(t *testing.T, p *serverPipe) {
 	if b := p.call("textDocument/formatting", params); string(b) != "[]" {
 		t.Fatalf("bad source edits %s", b)
 	}
-	change(serverSource+"\npub struct Pair {\n    pub y: i32,\n}\n", "KD2001")
+	change(serverSource+"\nstruct Pair {\n    y: i32,\n}\n", "KD2001")
 	change(strings.Repeat(" ", 32769), "KD1000")
 	change(serverSource, "")
 	p.reject("Content-Length: 42949672960\r\n\r\n", -32700)
@@ -652,7 +660,7 @@ func testMCP(t *testing.T, p *serverPipe) {
 	if bad["parse_ok"] != false || bad["errors"] != float64(1) || len(bad["diagnostics"].([]any)) == 0 {
 		t.Fatal(bad)
 	}
-	duplicate := summary("kuda_check", serverSource+"\npub struct Pair {\n    pub x: i32,\n}\n", true)
+	duplicate := summary("kuda_check", serverSource+"\nstruct Pair {\n    x: i32,\n}\n", true)
 	if duplicate["parse_ok"] != true || duplicate["sema_ok"] != false || duplicate["diagnostics"].([]any)[0].(map[string]any)["code"] != "KD2001" {
 		t.Fatal(duplicate)
 	}
@@ -685,7 +693,7 @@ func testMCP(t *testing.T, p *serverPipe) {
 	}
 	negative := summary("kuda_verify", `pkg sample
 @constant_time
-pub func branch(secret: i32) -> i32 {
+func branch(secret: i32) -> i32 {
     if secret > 0 {
         return 1
     }

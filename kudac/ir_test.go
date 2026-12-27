@@ -14,7 +14,7 @@ import (
 )
 
 const irDriverKD = `
-pub func main() -> i32 {
+func main() -> i32 {
     mir_reset();
     let ty_i64: u32 = mir_add_type(IR_TY_I64, IR_NONE, 8u32);
     let ty_bool: u32 = mir_add_type(IR_TY_BOOL, IR_NONE, 1u32);

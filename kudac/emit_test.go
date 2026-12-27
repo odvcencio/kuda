@@ -15,7 +15,7 @@ import (
 )
 
 const emitDriverKD = `
-pub func main() -> i32 {
+func main() -> i32 {
     mir_reset();
     let _ti: u32 = mir_add_type(IR_TY_I64, IR_NONE, 8u32);
     let _tb: u32 = mir_add_type(IR_TY_BOOL, IR_NONE, 1u32);

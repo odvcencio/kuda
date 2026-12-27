@@ -150,8 +150,8 @@ mathlib = { path = "../mathlib", version = "1.0.0", pure = true, caps = [] }
 storage = { path = "../storage", version = "1.2.0", caps = ["/fs:rw"] }
 lowlevel = { path = "../lowlevel", version = "0.3.0", caps = ["/unsafe/raw:rw"], unsafe = true }
 `
-	const srcPayload = "pkg demo_app\npub func main() -> i32 { return 0; }\n"
-	const badPayload = "pkg demo_app\npub func main() -> i32 { return 1; }\n"
+	const srcPayload = "pkg demo_app\nfunc main() -> i32 { return 0; }\n"
+	const badPayload = "pkg demo_app\nfunc main() -> i32 { return 1; }\n"
 	wantSHA := sha256.Sum256([]byte(srcPayload))
 	wantWord0 := binary.BigEndian.Uint32(wantSHA[:4])
 	fnvH := fnv.New64a()

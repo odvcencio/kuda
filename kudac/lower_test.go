@@ -43,7 +43,7 @@ func run_pipeline(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
     return 0;
 }
 
-pub func main() -> i32 uses /fs:ro {
+func main() -> i32 uses /fs:ro {
     if os.argc() < 3 {
         eprintln("usage: lower_driver <blob> <file>");
         return 2;
@@ -73,7 +73,7 @@ func helper(x: i64, y: i64) -> i64 {
     return ident + y + folded;
 }
 
-pub func compute(n: i64) -> i64 {
+func compute(n: i64) -> i64 {
     var acc: i64 = 0;
     var i: i64 = 0;
     while i < n {
@@ -88,7 +88,7 @@ pub func compute(n: i64) -> i64 {
     }
 }
 
-pub func main() -> i32 {
+func main() -> i32 {
     let out: i64 = compute(5);
     return out as i32;
 }

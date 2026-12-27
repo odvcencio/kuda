@@ -75,7 +75,7 @@ mathlib = { path = "../mathlib", version = "1.0.0", pure = true, caps = [] }
 storage = { path = "../storage", version = "1.2.0", caps = ["/fs:rw"] }
 lowlevel = { path = "../lowlevel", version = "0.3.0", caps = ["/unsafe/raw:rw"], unsafe = true }
 `
-	const srcPayload = "pkg demo_app\npub func main() -> i32 { return 0; }\n"
+	const srcPayload = "pkg demo_app\nfunc main() -> i32 { return 0; }\n"
 	wantSHA := sha256.Sum256([]byte(srcPayload))
 	var shaBytesLit strings.Builder
 	shaBytesLit.WriteString("[")
@@ -94,7 +94,7 @@ lowlevel = { path = "../lowlevel", version = "0.3.0", caps = ["/unsafe/raw:rw"],
 	}
 
 	driverKD := fmt.Sprintf(`
-pub func main() -> i32 {
+func main() -> i32 {
     // 1. Parse rich kuda.toml manifest.
     let m: []u8 = str.as_bytes(%q);
     let sum: ManifestSummary = pkg_parse_manifest(m);
@@ -158,7 +158,7 @@ pub func main() -> i32 {
         cyc.err_code, PKG_ERR_CAP_ESC, PKG_ERR_UNSAFE, PKG_ERR_TAMPER);
     return 0;
 }
-`, sampleToml, string(kdgrepToml), srcPayload, shaBytesLit.String(), binary.BigEndian.Uint32(wantSHA[:4]), "pkg demo_app\npub func main() -> i32 { return 1; }\n")
+`, sampleToml, string(kdgrepToml), srcPayload, shaBytesLit.String(), binary.BigEndian.Uint32(wantSHA[:4]), "pkg demo_app\nfunc main() -> i32 { return 1; }\n")
 
 	// Note: driver uses println for human-readable assertion output, while pure pkg_* funcs keep syscall: null.
 	combined := string(srcKD) + "\n" + driverKD
