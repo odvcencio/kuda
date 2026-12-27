@@ -29,13 +29,13 @@ export function createWebRTCBridge(opts = {}) {
     return p;
   }
 
+  const toU8 = (d) => d instanceof Uint8Array ? d : d instanceof ArrayBuffer ? new Uint8Array(d) : ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : enc.encode(String(d));
+
   function wireDC(p, dc) {
     p.dc = dc;
     dc.binaryType = "arraybuffer";
     dc.onmessage = (ev) => {
-      const d = ev && ev.data;
-      const u8 = d instanceof Uint8Array ? d : d instanceof ArrayBuffer ? new Uint8Array(d) : enc.encode(String(d));
-      p.rxData.push(u8);
+      p.rxData.push(toU8(ev && ev.data));
       p.rx++;
     };
   }
@@ -74,12 +74,12 @@ export function createWebRTCBridge(opts = {}) {
     const p = h.p;
     if (h.file === "data") {
       if (!p.dc) return EAGAIN;
-      const u8 = data instanceof Uint8Array ? data : enc.encode(String(data));
+      const u8 = toU8(data);
       p.dc.send(u8);
       p.tx++;
       return u8.byteLength;
     }
-    const cmd = typeof data === "string" ? data : dec.decode(data);
+    const cmd = typeof data === "string" ? data : dec.decode(toU8(data));
     if (cmd === "mode unreliable") { p.mode = "unreliable"; return 0; }
     if (cmd === "mode ordered") { p.mode = "ordered"; return 0; }
     if (cmd === "connect") {

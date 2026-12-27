@@ -4,12 +4,22 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
 
 	"github.com/odvcencio/kuda/ir"
 )
+
+var (
+	errEvalDivZero = errors.New("div_zero")
+	errEvalRemZero = errors.New("rem_zero")
+)
+
+func isEvalTrap(err error) bool {
+	return errors.Is(err, errEvalDivZero) || errors.Is(err, errEvalRemZero)
+}
 
 // OptEquivCertificate attests that unoptimized and optimized Typed MIR modules
 // produced identical bit-exact results across deterministic seeded differential vectors.
@@ -79,6 +89,10 @@ func BuildOptEquivCert(unopt, opt *ir.Module, stats ir.OptStats, seed uint64) (*
 			continue
 		}
 		if _, ok := optByName[fn.Name]; !ok {
+			cert.Equivalent = false
+			if cert.FirstMismatch == "" {
+				cert.FirstMismatch = fmt.Sprintf("missing optimized export %s", fn.Name)
+			}
 			continue
 		}
 		unoptByName[fn.Name] = fn
@@ -99,11 +113,20 @@ func BuildOptEquivCert(unopt, opt *ir.Module, stats ir.OptStats, seed uint64) (*
 			args := genSeededArgs(uf.Params, v, rng)
 			rvU, errU := evalPureFunc(unopt, uf, args)
 			rvO, errO := evalPureFunc(opt, of, args)
-			if errU != nil || errO != nil {
+			if (errU != nil && !isEvalTrap(errU)) || (errO != nil && !isEvalTrap(errO)) {
 				return nil, fmt.Errorf("abi: opt-equiv eval %s vec %d failed (unopt=%v, opt=%v)", name, v, errU, errO)
 			}
-			su := encodeMirVal(rvU)
-			so := encodeMirVal(rvO)
+			var su, so string
+			if isEvalTrap(errU) {
+				su = "TRAP:" + errU.Error()
+			} else {
+				su = encodeMirVal(rvU)
+			}
+			if isEvalTrap(errO) {
+				so = "TRAP:" + errO.Error()
+			} else {
+				so = encodeMirVal(rvO)
+			}
 			fmt.Fprintf(hu, "%s#%d=%s\n", name, v, su)
 			fmt.Fprintf(ho, "%s#%d=%s\n", name, v, so)
 			cert.VectorsTested++
@@ -118,6 +141,12 @@ func BuildOptEquivCert(unopt, opt *ir.Module, stats ir.OptStats, seed uint64) (*
 	cert.OptDigest = hex.EncodeToString(ho.Sum(nil))
 	if cert.UnoptDigest != cert.OptDigest {
 		cert.Equivalent = false
+	}
+	if cert.VectorsTested == 0 {
+		cert.Equivalent = false
+		if cert.FirstMismatch == "" {
+			cert.FirstMismatch = "no eligible pure exported functions tested (vacuous certificate)"
+		}
 	}
 	return cert, nil
 }
@@ -662,7 +691,7 @@ func evalBinaryVal(op string, l, r mirVal, ty ir.Type) (mirVal, error) {
 		return mirVal{ty: ty, u64: maskToType(lu*ru, ty)}, nil
 	case "/":
 		if ru == 0 {
-			return mirVal{ty: ty, u64: 0}, nil
+			return mirVal{}, errEvalDivZero
 		}
 		if signed {
 			return mirVal{ty: ty, u64: maskToType(uint64(ls/rs), ty)}, nil
@@ -670,7 +699,7 @@ func evalBinaryVal(op string, l, r mirVal, ty ir.Type) (mirVal, error) {
 		return mirVal{ty: ty, u64: maskToType(lu/ru, ty)}, nil
 	case "%":
 		if ru == 0 {
-			return mirVal{ty: ty, u64: 0}, nil
+			return mirVal{}, errEvalRemZero
 		}
 		if signed {
 			return mirVal{ty: ty, u64: maskToType(uint64(ls%rs), ty)}, nil

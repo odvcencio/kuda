@@ -240,6 +240,60 @@ func TestBuildOptEquivCertAndTamperDetection(t *testing.T) {
 	if badCert.Equivalent || badCert.UnoptDigest == badCert.OptDigest || badCert.FirstMismatch == "" {
 		t.Fatalf("expected tampered cert to fail equivalence, got %+v", badCert)
 	}
+
+	// Empty module (0 eligible functions) must NEVER return vacuous Equivalent=true!
+	emptyMod := ir.NewModule("empty")
+	emptyCert, err := abi.BuildOptEquivCert(emptyMod, emptyMod, ir.OptStats{}, 0xC0FFEE)
+	if err != nil {
+		t.Fatalf("BuildOptEquivCert (empty): %v", err)
+	}
+	if emptyCert.Equivalent || emptyCert.VectorsTested != 0 || emptyCert.FirstMismatch == "" {
+		t.Fatalf("expected empty cert to reject vacuous equivalence, got %+v", emptyCert)
+	}
+
+	// Dropping an eligible export from opt must fail equivalence!
+	dropped := buildSampleModule()
+	dropped.Funcs = dropped.Funcs[:1]
+	droppedCert, err := abi.BuildOptEquivCert(unopt, dropped, ir.OptStats{}, 0xC0FFEE)
+	if err != nil {
+		t.Fatalf("BuildOptEquivCert (dropped): %v", err)
+	}
+	if droppedCert.Equivalent || !strings.Contains(droppedCert.FirstMismatch, "clamp_qty") {
+		t.Fatalf("expected dropped export to fail equivalence, got %+v", droppedCert)
+	}
+
+	// Division/modulo by zero must be modeled as a trap, not silently returning 0!
+	divMod := func(replaceWithZero bool) *ir.Module {
+		m := ir.NewModule("div_trap")
+		var body []ir.Stmt
+		if replaceWithZero {
+			body = []ir.Stmt{&ir.Return{Val: &ir.ConstInt{Ty: ir.TyI64, Val: 0}}}
+		} else {
+			body = []ir.Stmt{&ir.Return{Val: &ir.Binary{
+				Op:    "/",
+				Left:  &ir.LocalGet{LocalID: 0, Ty: ir.TyI64},
+				Right: &ir.ConstInt{Ty: ir.TyI64, Val: 0},
+				Ty:    ir.TyI64,
+			}}}
+		}
+		m.Funcs = append(m.Funcs, &ir.Func{
+			Name:       "div_by_zero",
+			ExportName: "div_by_zero",
+			Pub:        true,
+			Params:     []ir.Local{{ID: 0, Name: "x", Type: ir.TyI64, IsParam: true}},
+			Ret:        ir.TyI64,
+			Body:       body,
+		})
+		return m
+	}
+	trapEq, err := abi.BuildOptEquivCert(divMod(false), divMod(false), ir.OptStats{}, 1)
+	if err != nil || !trapEq.Equivalent {
+		t.Fatalf("expected matching div_zero traps to be equivalent, got cert=%+v err=%v", trapEq, err)
+	}
+	trapDiff, err := abi.BuildOptEquivCert(divMod(false), divMod(true), ir.OptStats{}, 1)
+	if err != nil || trapDiff.Equivalent || !strings.Contains(trapDiff.FirstMismatch, "TRAP:div_zero") {
+		t.Fatalf("expected div_zero trap vs 0 mismatch, got cert=%+v err=%v", trapDiff, err)
+	}
 }
 
 func TestEmitABIDepIsolation(t *testing.T) {

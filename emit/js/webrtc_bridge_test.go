@@ -178,6 +178,24 @@ if (!statsText.includes("tx=16") || !statsText.includes("rx=16") || !statsText.i
   throw new Error("unexpected stats: " + statsText);
 }
 
+// Verify ArrayBuffer, Int16Array, and subarray Uint8Array round-trip as raw bytes (never "[object ArrayBuffer]").
+const rawAB = new ArrayBuffer(4);
+new Uint8Array(rawAB).set([0xde, 0xad, 0xbe, 0xef]);
+if (b0.write(d0, rawAB) !== 4) throw new Error("expected ArrayBuffer byteLength 4");
+const rxAB = b1.read(d1);
+if (!(rxAB instanceof Uint8Array) || rxAB.byteLength !== 4 || rxAB[0] !== 0xde || rxAB[3] !== 0xef) {
+  throw new Error("ArrayBuffer corrupted on send: " + Array.from(rxAB || []));
+}
+const backing = new Uint8Array([0x00, 0x11, 0x22, 0x33, 0x44]);
+const subView = new DataView(backing.buffer, 1, 3);
+if (b0.write(d0, subView) !== 3) throw new Error("expected DataView byteLength 3");
+const rxSub = b1.read(d1);
+if (rxSub.byteLength !== 3 || rxSub[0] !== 0x11 || rxSub[2] !== 0x33) {
+  throw new Error("DataView view corrupted on send: " + Array.from(rxSub || []));
+}
+const ctlBuf = new TextEncoder().encode("mode ordered").buffer;
+if (b0.write(c0, ctlBuf) !== 0) throw new Error("expected ArrayBuffer ctl command to succeed");
+
 for (const fid of [s0, c0, d0]) b0.close(fid);
 for (const fid of [c1, d1]) b1.close(fid);
 if (b0.stats().activeHandles !== 0 || b1.stats().activeHandles !== 0) {

@@ -33,6 +33,34 @@ pub struct FrameBuf {
 }
 
 var g_buf: FrameBuf = FrameBuf.{};
+var g_neg: i32 = -7;
+var g_big: u64 = 1311768467463790320;
+var g_pi: f64 = 3.25;
+var g_flag: bool = true;
+var g_label: str = "delta";
+
+pub enum Event {
+    Stop,
+    Tick(u32, i64),
+}
+
+pub fn read_globals_check() -> i64 {
+    if !g_flag || g_neg != -7 || g_big != 1311768467463790320 || g_pi != 3.25 || g_label != "delta" {
+        return -1;
+    }
+    return (g_big as i64) + (g_neg as i64);
+}
+
+pub fn make_and_tag_event(kind: u32, seq: u32, delta: i64) -> u32 {
+    let mut e: Event = Event::Stop;
+    if kind != 0u32 {
+        e = Event::Tick(seq, delta);
+    }
+    match e {
+        Event::Stop => { return 0u32; }
+        Event::Tick(s, d) => { return s + (d as u32); }
+    }
+}
 
 fn write_u32_tag(dst: []mut u8, tag: u32) {
     wire::put_u32le(dst, tag);
@@ -105,6 +133,15 @@ func TestAllRegressions(t *testing.T) {
 	pg := RunPgStep()
 	if pg.Err != 0 || pg.Val != PgState(4) {
 		t.Fatalf("RunPgStep got %+v want {Val:4 Err:0}", pg)
+	}
+	if got := ReadGlobalsCheck(); got != 1311768467463790313 {
+		t.Fatalf("ReadGlobalsCheck got %d want 1311768467463790313", got)
+	}
+	if got := MakeAndTagEvent(0, 10, 5); got != 0 {
+		t.Fatalf("MakeAndTagEvent(Stop) got %d want 0", got)
+	}
+	if got := MakeAndTagEvent(1, 10, 5); got != 15 {
+		t.Fatalf("MakeAndTagEvent(Tick) got %d want 15", got)
 	}
 }
 `

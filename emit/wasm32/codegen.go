@@ -13,48 +13,48 @@ import (
 
 // WebAssembly simd128 sub-opcodes (following 0xFD prefix, ULEB128-encoded).
 const (
-	simdV128Load         uint64 = 0x00
-	simdV128Store        uint64 = 0x0B
-	simdV128Const        uint64 = 0x0C
-	simdI8x16Shuffle     uint64 = 0x0D
-	simdI8x16Splat       uint64 = 0x0F
-	simdI32x4Splat       uint64 = 0x11
-	simdF32x4Splat       uint64 = 0x13
-	simdI8x16ExtractU    uint64 = 0x16
-	simdI8x16Replace     uint64 = 0x17
-	simdI32x4Extract     uint64 = 0x1B
-	simdI32x4Replace     uint64 = 0x1C
-	simdF32x4Extract     uint64 = 0x1F
-	simdF32x4Replace     uint64 = 0x20
-	simdF32x4Eq          uint64 = 0x41
-	simdF32x4Ne          uint64 = 0x42
-	simdF32x4Lt          uint64 = 0x43
-	simdF32x4Gt          uint64 = 0x44
-	simdF32x4Le          uint64 = 0x45
-	simdF32x4Ge          uint64 = 0x46
-	simdV128Not          uint64 = 0x4D
-	simdV128And          uint64 = 0x4E
-	simdV128Or           uint64 = 0x50
-	simdV128Xor          uint64 = 0x51
-	simdV128AnyTrue      uint64 = 0x53
-	simdI8x16Add         uint64 = 0x6E
-	simdI8x16Sub         uint64 = 0x71
-	simdI32x4Abs         uint64 = 0xA0
-	simdI32x4Neg         uint64 = 0xA1
-	simdI32x4Add         uint64 = 0xAE
-	simdI32x4Sub         uint64 = 0xB1
-	simdI32x4Mul         uint64 = 0xB5
-	simdI32x4MinS        uint64 = 0xB6
-	simdI32x4MaxS        uint64 = 0xB8
-	simdF32x4Abs         uint64 = 0xE0
-	simdF32x4Neg         uint64 = 0xE1
-	simdF32x4Sqrt        uint64 = 0xE3
-	simdF32x4Add         uint64 = 0xE4
-	simdF32x4Sub         uint64 = 0xE5
-	simdF32x4Mul         uint64 = 0xE6
-	simdF32x4Div         uint64 = 0xE7
-	simdF32x4Min         uint64 = 0xE8
-	simdF32x4Max         uint64 = 0xE9
+	simdV128Load      uint64 = 0x00
+	simdV128Store     uint64 = 0x0B
+	simdV128Const     uint64 = 0x0C
+	simdI8x16Shuffle  uint64 = 0x0D
+	simdI8x16Splat    uint64 = 0x0F
+	simdI32x4Splat    uint64 = 0x11
+	simdF32x4Splat    uint64 = 0x13
+	simdI8x16ExtractU uint64 = 0x16
+	simdI8x16Replace  uint64 = 0x17
+	simdI32x4Extract  uint64 = 0x1B
+	simdI32x4Replace  uint64 = 0x1C
+	simdF32x4Extract  uint64 = 0x1F
+	simdF32x4Replace  uint64 = 0x20
+	simdF32x4Eq       uint64 = 0x41
+	simdF32x4Ne       uint64 = 0x42
+	simdF32x4Lt       uint64 = 0x43
+	simdF32x4Gt       uint64 = 0x44
+	simdF32x4Le       uint64 = 0x45
+	simdF32x4Ge       uint64 = 0x46
+	simdV128Not       uint64 = 0x4D
+	simdV128And       uint64 = 0x4E
+	simdV128Or        uint64 = 0x50
+	simdV128Xor       uint64 = 0x51
+	simdV128AnyTrue   uint64 = 0x53
+	simdI8x16Add      uint64 = 0x6E
+	simdI8x16Sub      uint64 = 0x71
+	simdI32x4Abs      uint64 = 0xA0
+	simdI32x4Neg      uint64 = 0xA1
+	simdI32x4Add      uint64 = 0xAE
+	simdI32x4Sub      uint64 = 0xB1
+	simdI32x4Mul      uint64 = 0xB5
+	simdI32x4MinS     uint64 = 0xB6
+	simdI32x4MaxS     uint64 = 0xB8
+	simdF32x4Abs      uint64 = 0xE0
+	simdF32x4Neg      uint64 = 0xE1
+	simdF32x4Sqrt     uint64 = 0xE3
+	simdF32x4Add      uint64 = 0xE4
+	simdF32x4Sub      uint64 = 0xE5
+	simdF32x4Mul      uint64 = 0xE6
+	simdF32x4Div      uint64 = 0xE7
+	simdF32x4Min      uint64 = 0xE8
+	simdF32x4Max      uint64 = 0xE9
 )
 
 type moduleCtx struct {
@@ -69,6 +69,31 @@ type moduleCtx struct {
 	fnParamTypes   map[string][]ir.Type
 	dataBase       uint32
 	internData     func([]byte) uint32
+	wideResBase    uint32
+}
+
+func (m *moduleCtx) ensureWideResultSlab() uint32 {
+	if m.wideResBase != 0 {
+		return m.wideResBase
+	}
+	// Unique 4-byte sentinel prevents internData from merging with any other literal.
+	// Layout: [0..4]="KDRW", [4..8]=ring cursor, [16..1048]=64 x 16-byte aligned slots {i64 val, i32 err, i32 pad}.
+	buf := make([]byte, 1048)
+	copy(buf[:4], "KDRW")
+	m.wideResBase = m.internData(buf)
+	return m.wideResBase
+}
+
+func isWideResultOk(okTy ir.Type, enums map[string]*ir.EnumDef) bool {
+	if okTy.Kind == ir.TypeVoid || okTy.Kind == ir.TypeInvalid {
+		return false
+	}
+	vt, err := wasmValType(okTy, enums)
+	return err == nil && (vt == valI64 || vt == valF64)
+}
+
+func isWideResultType(t ir.Type, enums map[string]*ir.EnumDef) bool {
+	return t.Kind == ir.TypeResult && t.Elem != nil && isWideResultOk(*t.Elem, enums)
 }
 
 type labelKind uint8
@@ -542,7 +567,20 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 				return err
 			}
 			if c.fn.Ret.Kind == ir.TypeResult {
-				c.emitI64Const(0) // Ok(void) => err=0, val=0
+				if isWideResultType(c.fn.Ret, c.mctx.enums) {
+					slotLoc := c.allocTemp(valI32)
+					c.emitAllocWideResultSlot(slotLoc)
+					c.emitLocalGet(slotLoc)
+					c.emitI64Const(0)
+					c.code.Write([]byte{0x37, 0x03, 0x00}) // i64.store offset=0
+					c.emitLocalGet(slotLoc)
+					c.emitI32Const(0)
+					c.code.Write([]byte{0x36, 0x02, 0x08}) // i32.store offset=8
+					c.emitLocalGet(slotLoc)
+					c.code.WriteByte(0xAD) // i64.extend_i32_u
+				} else {
+					c.emitI64Const(0) // Ok(void) => err=0, val=0
+				}
 			}
 			c.code.WriteByte(0x0F)
 			return nil
@@ -563,6 +601,23 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 		c.emitLocalGet(retTmp)
 		c.code.WriteByte(0x0F)
 	case *ir.Fail:
+		if isWideResultType(c.fn.Ret, c.mctx.enums) {
+			errI32 := c.allocTemp(valI32)
+			slotLoc := c.allocTemp(valI32)
+			if err := c.emitExprAsI32(s.Val); err != nil {
+				return err
+			}
+			c.emitLocalSet(errI32)
+			c.emitBoxWideResultErr(errI32, slotLoc)
+			errTmp := c.allocTemp(valI64)
+			c.emitLocalSet(errTmp)
+			if err := c.emitAllReturnCleanup(); err != nil {
+				return err
+			}
+			c.emitLocalGet(errTmp)
+			c.code.WriteByte(0x0F)
+			return nil
+		}
 		errTmp := c.allocTemp(valI64)
 		if err := c.emitExprAsI32(s.Val); err != nil {
 			return err
@@ -587,10 +642,79 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 	return nil
 }
 
+func (c *fnCompiler) emitAllocWideResultSlot(slotLoc uint32) {
+	base := c.mctx.ensureWideResultSlab()
+	ringBase := (base + 23) &^ 7
+	curTmp := c.allocTemp(valI32)
+	c.emitI32Const(int32(base))
+	c.code.Write([]byte{0x28, 0x02, 0x04}) // i32.load offset=4
+	c.emitLocalTee(curTmp)
+	c.emitI32Const(1008) // 64*16 - 16
+	c.code.WriteByte(0x71)
+	c.emitI32Const(int32(ringBase))
+	c.code.WriteByte(0x6A)
+	c.emitLocalSet(slotLoc)
+	c.emitI32Const(int32(base))
+	c.emitLocalGet(curTmp)
+	c.emitI32Const(16)
+	c.code.WriteByte(0x6A)
+	c.emitI32Const(1008)
+	c.code.WriteByte(0x71)
+	c.code.Write([]byte{0x36, 0x02, 0x04}) // i32.store offset=4
+}
+
+func (c *fnCompiler) emitBoxWideResultErr(errI32, slotLoc uint32) {
+	c.emitAllocWideResultSlot(slotLoc)
+	c.emitLocalGet(slotLoc)
+	c.emitI64Const(0)
+	c.code.Write([]byte{0x37, 0x03, 0x00}) // i64.store offset=0
+	c.emitLocalGet(slotLoc)
+	c.emitLocalGet(errI32)
+	c.code.Write([]byte{0x36, 0x02, 0x08}) // i32.store offset=8
+	c.emitLocalGet(slotLoc)
+	c.code.WriteByte(0xAD) // i64.extend_i32_u
+}
+
+func (c *fnCompiler) emitPackWideResultOk(val ir.Expr, okTy ir.Type, coerced bool) error {
+	vt, err := wasmValType(okTy, c.mctx.enums)
+	if err != nil {
+		return err
+	}
+	valTmp := c.allocTemp(vt)
+	if coerced {
+		if err := c.emitExprCoerced(val, okTy); err != nil {
+			return err
+		}
+	} else {
+		if err := c.emitExpr(val); err != nil {
+			return err
+		}
+	}
+	c.emitLocalSet(valTmp)
+	slotLoc := c.allocTemp(valI32)
+	c.emitAllocWideResultSlot(slotLoc)
+	c.emitLocalGet(slotLoc)
+	c.emitLocalGet(valTmp)
+	if vt == valF64 {
+		c.code.Write([]byte{0x39, 0x03, 0x00}) // f64.store offset=0
+	} else {
+		c.code.Write([]byte{0x37, 0x03, 0x00}) // i64.store offset=0
+	}
+	c.emitLocalGet(slotLoc)
+	c.emitI32Const(0)
+	c.code.Write([]byte{0x36, 0x02, 0x08}) // i32.store offset=8
+	c.emitLocalGet(slotLoc)
+	c.code.WriteByte(0xAD) // i64.extend_i32_u
+	return nil
+}
+
 func (c *fnCompiler) emitPackResultOk(val ir.Expr) error {
 	if val.Type().Kind == ir.TypeVoid {
 		c.emitI64Const(0)
 		return nil
+	}
+	if isWideResultOk(val.Type(), c.mctx.enums) {
+		return c.emitPackWideResultOk(val, val.Type(), false)
 	}
 	if err := c.emitExpr(val); err != nil {
 		return err
@@ -601,12 +725,6 @@ func (c *fnCompiler) emitPackResultOk(val ir.Expr) error {
 	}
 	if vt == valF32 {
 		c.code.WriteByte(0xBC) // i32.reinterpret_f32
-	}
-	if vt == valI64 {
-		// Already i64; mask to upper 32 bits
-		c.emitI64Const(32)
-		c.code.WriteByte(0x86) // i64.shl
-		return nil
 	}
 	c.code.WriteByte(0xAD) // i64.extend_i32_u
 	c.emitI64Const(32)
@@ -951,6 +1069,9 @@ func (c *fnCompiler) emitPackResultOkCoerced(val ir.Expr, okTy ir.Type) error {
 		c.emitI64Const(0)
 		return nil
 	}
+	if isWideResultOk(okTy, c.mctx.enums) {
+		return c.emitPackWideResultOk(val, okTy, true)
+	}
 	if err := c.emitExprCoerced(val, okTy); err != nil {
 		return err
 	}
@@ -960,11 +1081,6 @@ func (c *fnCompiler) emitPackResultOkCoerced(val ir.Expr, okTy ir.Type) error {
 	}
 	if vt == valF32 {
 		c.code.WriteByte(0xBC) // i32.reinterpret_f32
-	}
-	if vt == valI64 {
-		c.emitI64Const(32)
-		c.code.WriteByte(0x86)
-		return nil
 	}
 	c.code.WriteByte(0xAD)
 	c.emitI64Const(32)
@@ -1262,24 +1378,57 @@ func (c *fnCompiler) emitIndexSet(s *ir.IndexSet) error {
 
 	addrTmp := c.allocTemp(valI32)
 	if bt.Kind == ir.TypeSlice {
+		baseTmp := c.allocTemp(valI64)
+		ptrTmp := c.allocTemp(valI32)
+		idxTmp := c.allocTemp(valI32)
 		if err := c.emitExpr(s.Base); err != nil {
 			return err
 		}
+		c.emitLocalTee(baseTmp)
 		c.code.WriteByte(0xA7) // i32.wrap_i64 (ptr)
+		c.emitLocalSet(ptrTmp)
+		if err := c.emitExprAsI32(s.Index); err != nil {
+			return err
+		}
+		c.emitLocalTee(idxTmp)
+		if !s.CheckElided {
+			c.emitLocalGet(baseTmp)
+			c.emitI64Const(32)
+			c.code.WriteByte(0x88) // i64.shr_u (len)
+			c.code.WriteByte(0xA7) // i32.wrap_i64
+			c.code.WriteByte(0x4F) // i32.ge_u
+			c.code.Write([]byte{0x04, valVoid, 0x00, 0x0B})
+			c.emitLocalGet(idxTmp)
+		}
+		if elemSz > 1 {
+			c.emitI32Const(int32(elemSz))
+			c.code.WriteByte(0x6C) // i32.mul
+		}
+		c.emitLocalGet(ptrTmp)
+		c.code.WriteByte(0x6A) // i32.add
+		c.emitLocalSet(addrTmp)
 	} else {
 		if err := c.emitExprAsI32(s.Base); err != nil {
 			return err
 		}
+		idxTmp := c.allocTemp(valI32)
+		if err := c.emitExprAsI32(s.Index); err != nil {
+			return err
+		}
+		c.emitLocalTee(idxTmp)
+		if !s.CheckElided && bt.Kind == ir.TypeArray && bt.ArrayLen > 0 {
+			c.emitI32Const(int32(bt.ArrayLen))
+			c.code.WriteByte(0x4F) // i32.ge_u
+			c.code.Write([]byte{0x04, valVoid, 0x00, 0x0B})
+			c.emitLocalGet(idxTmp)
+		}
+		if elemSz > 1 {
+			c.emitI32Const(int32(elemSz))
+			c.code.WriteByte(0x6C) // i32.mul
+		}
+		c.code.WriteByte(0x6A) // i32.add
+		c.emitLocalSet(addrTmp)
 	}
-	if err := c.emitExprAsI32(s.Index); err != nil {
-		return err
-	}
-	if elemSz > 1 {
-		c.emitI32Const(int32(elemSz))
-		c.code.WriteByte(0x6C) // i32.mul
-	}
-	c.code.WriteByte(0x6A) // i32.add
-	c.emitLocalSet(addrTmp)
 
 	// Store at computed linear address
 	addrGet := &rawLocalAddrExpr{localID: addrTmp}
@@ -1553,6 +1702,58 @@ func (c *fnCompiler) emitBinary(b *ir.Binary) error {
 		return nil
 	}
 
+	// String value equality: compare length first, then bytes (never raw pointer equality).
+	if lt.Kind == ir.TypeStr && (b.Op == "==" || b.Op == "!=") {
+		lTmp := c.allocTemp(valI64)
+		rTmp := c.allocTemp(valI64)
+		lLen := c.allocTemp(valI32)
+		rLen := c.allocTemp(valI32)
+		lPtr := c.allocTemp(valI32)
+		rPtr := c.allocTemp(valI32)
+		if err := c.emitExprCoerced(b.Left, ir.TyStr); err != nil {
+			return err
+		}
+		c.emitLocalTee(lTmp)
+		c.code.WriteByte(0xA7)
+		c.emitLocalSet(lPtr)
+		c.emitLocalGet(lTmp)
+		c.emitI64Const(32)
+		c.code.WriteByte(0x88)
+		c.code.WriteByte(0xA7)
+		c.emitLocalSet(lLen)
+		if err := c.emitExprCoerced(b.Right, ir.TyStr); err != nil {
+			return err
+		}
+		c.emitLocalTee(rTmp)
+		c.code.WriteByte(0xA7)
+		c.emitLocalSet(rPtr)
+		c.emitLocalGet(rTmp)
+		c.emitI64Const(32)
+		c.code.WriteByte(0x88)
+		c.code.WriteByte(0xA7)
+		c.emitLocalSet(rLen)
+
+		c.emitLocalGet(lLen)
+		c.emitLocalGet(rLen)
+		c.code.WriteByte(0x46) // i32.eq
+		c.code.Write([]byte{0x04, valI32})
+		c.pushLabel(lblOther)
+		if err := c.emitMemEq(&ir.MemEq{
+			A:   &rawLocalAddrExpr{localID: lPtr},
+			B:   &rawLocalAddrExpr{localID: rPtr},
+			Len: &rawLocalAddrExpr{localID: lLen},
+		}); err != nil {
+			return err
+		}
+		c.code.Write([]byte{0x05, 0x41, 0x00}) // else i32.const 0
+		c.popLabel()
+		c.code.WriteByte(0x0B)
+		if b.Op == "!=" {
+			c.code.WriteByte(0x45) // i32.eqz
+		}
+		return nil
+	}
+
 	// Reconcile operand widths when an unsuffixed literal (i64/f64) meets a 32-bit operand (u32/usize/f32).
 	opTy := lt
 	rt := b.Right.Type()
@@ -1694,6 +1895,13 @@ func (c *fnCompiler) emitBinary(b *ir.Binary) error {
 
 	signed := lt.IsSigned()
 	if lt.Is64Bit() || lt.Kind == ir.TypeSlice || lt.Kind == ir.TypeStr {
+		if (b.Op == "/" || b.Op == "%") && !b.CheckElided {
+			rhsTmp := c.allocTemp(valI64)
+			c.emitLocalTee(rhsTmp)
+			c.code.WriteByte(0x50) // i64.eqz
+			c.code.Write([]byte{0x04, valVoid, 0x00, 0x0B})
+			c.emitLocalGet(rhsTmp)
+		}
 		switch b.Op {
 		case "+":
 			c.code.WriteByte(0x7C)
@@ -1761,6 +1969,13 @@ func (c *fnCompiler) emitBinary(b *ir.Binary) error {
 		return nil
 	}
 
+	if (b.Op == "/" || b.Op == "%") && !b.CheckElided {
+		rhsTmp := c.allocTemp(valI32)
+		c.emitLocalTee(rhsTmp)
+		c.code.WriteByte(0x45) // i32.eqz
+		c.code.Write([]byte{0x04, valVoid, 0x00, 0x0B})
+		c.emitLocalGet(rhsTmp)
+	}
 	switch b.Op {
 	case "+":
 		c.code.WriteByte(0x6A)
@@ -2024,24 +2239,57 @@ func (c *fnCompiler) emitIndexGet(v *ir.IndexGet) error {
 
 	addrTmp := c.allocTemp(valI32)
 	if bt.Kind == ir.TypeSlice || bt.Kind == ir.TypeStr {
+		baseTmp := c.allocTemp(valI64)
+		ptrTmp := c.allocTemp(valI32)
+		idxTmp := c.allocTemp(valI32)
 		if err := c.emitExpr(v.Base); err != nil {
 			return err
 		}
+		c.emitLocalTee(baseTmp)
 		c.code.WriteByte(0xA7) // ptr
+		c.emitLocalSet(ptrTmp)
+		if err := c.emitExprAsI32(v.Index); err != nil {
+			return err
+		}
+		c.emitLocalTee(idxTmp)
+		if !v.CheckElided {
+			c.emitLocalGet(baseTmp)
+			c.emitI64Const(32)
+			c.code.WriteByte(0x88) // i64.shr_u (len)
+			c.code.WriteByte(0xA7) // i32.wrap_i64
+			c.code.WriteByte(0x4F) // i32.ge_u
+			c.code.Write([]byte{0x04, valVoid, 0x00, 0x0B})
+			c.emitLocalGet(idxTmp)
+		}
+		if elemSz > 1 {
+			c.emitI32Const(int32(elemSz))
+			c.code.WriteByte(0x6C)
+		}
+		c.emitLocalGet(ptrTmp)
+		c.code.WriteByte(0x6A)
+		c.emitLocalSet(addrTmp)
 	} else {
 		if err := c.emitExprAsI32(v.Base); err != nil {
 			return err
 		}
+		idxTmp := c.allocTemp(valI32)
+		if err := c.emitExprAsI32(v.Index); err != nil {
+			return err
+		}
+		c.emitLocalTee(idxTmp)
+		if !v.CheckElided && bt.Kind == ir.TypeArray && bt.ArrayLen > 0 {
+			c.emitI32Const(int32(bt.ArrayLen))
+			c.code.WriteByte(0x4F) // i32.ge_u
+			c.code.Write([]byte{0x04, valVoid, 0x00, 0x0B})
+			c.emitLocalGet(idxTmp)
+		}
+		if elemSz > 1 {
+			c.emitI32Const(int32(elemSz))
+			c.code.WriteByte(0x6C)
+		}
+		c.code.WriteByte(0x6A)
+		c.emitLocalSet(addrTmp)
 	}
-	if err := c.emitExprAsI32(v.Index); err != nil {
-		return err
-	}
-	if elemSz > 1 {
-		c.emitI32Const(int32(elemSz))
-		c.code.WriteByte(0x6C)
-	}
-	c.code.WriteByte(0x6A)
-	c.emitLocalSet(addrTmp)
 
 	return c.emitTypedLoad(elemTy.Kind, &rawLocalAddrExpr{localID: addrTmp}, 0, v.Ty)
 }
@@ -2627,19 +2875,67 @@ func (c *fnCompiler) emitMathBinary(v *ir.MathBinary) error {
 
 func (c *fnCompiler) emitTryExpr(v *ir.TryExpr) error {
 	resTmp := c.allocTemp(valI64)
+	opTy := v.Operand.Type()
+	opWide := isWideResultType(opTy, c.mctx.enums) || (opTy.Elem == nil && isWideResultOk(v.Ty, c.mctx.enums))
+	callerWide := isWideResultType(c.fn.Ret, c.mctx.enums)
+	if opWide {
+		ptrLoc := c.allocTemp(valI32)
+		errLoc := c.allocTemp(valI32)
+		if err := c.emitExpr(v.Operand); err != nil {
+			return err
+		}
+		c.code.WriteByte(0xA7) // i32.wrap_i64 (boxed slot pointer)
+		c.emitLocalTee(ptrLoc)
+		c.code.Write([]byte{0x28, 0x02, 0x08}) // i32.load offset=8 (err)
+		c.emitLocalTee(errLoc)
+		c.code.Write([]byte{0x04, valVoid}) // if err != 0 -> propagate failure
+		c.pushLabel(lblOther)
+		if err := c.emitAllReturnCleanup(); err != nil {
+			return err
+		}
+		if callerWide {
+			c.emitLocalGet(ptrLoc)
+			c.code.WriteByte(0xAD) // i64.extend_i32_u
+		} else {
+			c.emitLocalGet(errLoc)
+			c.code.WriteByte(0xAD) // i64.extend_i32_u
+		}
+		c.code.WriteByte(0x0F) // return
+		c.popLabel()
+		c.code.WriteByte(0x0B)
+		if v.Ty.Kind == ir.TypeVoid {
+			return nil
+		}
+		c.emitLocalGet(ptrLoc)
+		if v.Ty.Kind == ir.TypeF64 {
+			c.code.Write([]byte{0x2B, 0x03, 0x00}) // f64.load offset=0
+		} else {
+			c.code.Write([]byte{0x29, 0x03, 0x00}) // i64.load offset=0
+		}
+		return nil
+	}
 	if err := c.emitExpr(v.Operand); err != nil {
 		return err
 	}
 	c.emitLocalTee(resTmp)
-	c.code.WriteByte(0xA7) // i32.wrap_i64 (low 32 bits = err)
+	c.code.WriteByte(0xA7)              // i32.wrap_i64 (low 32 bits = err)
 	c.code.Write([]byte{0x04, valVoid}) // if err != 0 -> propagate failure
 	c.pushLabel(lblOther)
 	if err := c.emitAllReturnCleanup(); err != nil {
 		return err
 	}
-	c.emitLocalGet(resTmp)
-	c.emitI64Const(0xFFFFFFFF)
-	c.code.WriteByte(0x83) // i64.and (keep only error code)
+	if callerWide {
+		errLoc := c.allocTemp(valI32)
+		slotLoc := c.allocTemp(valI32)
+		c.emitLocalGet(resTmp)
+		c.code.WriteByte(0xA7)
+		c.emitLocalSet(errLoc)
+		c.emitBoxWideResultErr(errLoc, slotLoc)
+	} else {
+		c.emitLocalGet(resTmp)
+		c.emitI64Const(0xFFFFFFFF)
+		c.code.WriteByte(0x83) // i64.and (keep only error code)
+	}
 	c.code.WriteByte(0x0F) // return
 	c.popLabel()
 	c.code.WriteByte(0x0B)
@@ -2831,7 +3127,7 @@ func (c *fnCompiler) emitCall(v *ir.Call) error {
 		if err := c.emitExprAsBoolI32(v.Args[0]); err != nil {
 			return err
 		}
-		c.code.WriteByte(0x45) // i32.eqz
+		c.code.WriteByte(0x45)                          // i32.eqz
 		c.code.Write([]byte{0x04, valVoid, 0x00, 0x0B}) // if (!cond) unreachable
 		if v.Ty.Kind != ir.TypeVoid {
 			c.emitI32Const(0)
@@ -3128,23 +3424,53 @@ func (c *fnCompiler) finishP9Return(retTy ir.Type, allowZero bool) error {
 		}
 		c.code.Write([]byte{0x04, valI64})
 		c.pushLabel(lblOther)
-		c.emitLocalGet(rcLoc)
-		c.code.WriteByte(0xAD) // i64.extend_i32_u
-		c.emitI64Const(32)
-		c.code.WriteByte(0x86) // (rc << 32) | 0
-		c.code.WriteByte(0x05) // else (rc <= 0 => Err(rc == 0 ? 2 : -rc))
-		c.emitLocalGet(rcLoc)
-		c.code.WriteByte(0x45) // rc == 0
-		c.code.Write([]byte{0x04, valI64})
-		c.pushLabel(lblOther)
-		c.emitI64Const(2) // ENOENT
-		c.code.WriteByte(0x05)
-		c.emitI32Const(0)
-		c.emitLocalGet(rcLoc)
-		c.code.WriteByte(0x6B) // -rc
-		c.code.WriteByte(0xAD) // i64.extend_i32_u
-		c.popLabel()
-		c.code.WriteByte(0x0B)
+		if isWideResultType(retTy, c.mctx.enums) {
+			slotLoc := c.allocTemp(valI32)
+			c.emitAllocWideResultSlot(slotLoc)
+			c.emitLocalGet(slotLoc)
+			c.emitLocalGet(rcLoc)
+			c.code.WriteByte(0xAC) // i64.extend_i32_s
+			c.code.Write([]byte{0x37, 0x03, 0x00})
+			c.emitLocalGet(slotLoc)
+			c.emitI32Const(0)
+			c.code.Write([]byte{0x36, 0x02, 0x08})
+			c.emitLocalGet(slotLoc)
+			c.code.WriteByte(0xAD)
+			c.code.WriteByte(0x05) // else
+			errLoc := c.allocTemp(valI32)
+			slotErr := c.allocTemp(valI32)
+			c.emitLocalGet(rcLoc)
+			c.code.WriteByte(0x45) // rc == 0
+			c.code.Write([]byte{0x04, valI32})
+			c.pushLabel(lblOther)
+			c.emitI32Const(2) // ENOENT
+			c.code.WriteByte(0x05)
+			c.emitI32Const(0)
+			c.emitLocalGet(rcLoc)
+			c.code.WriteByte(0x6B) // -rc
+			c.popLabel()
+			c.code.WriteByte(0x0B)
+			c.emitLocalSet(errLoc)
+			c.emitBoxWideResultErr(errLoc, slotErr)
+		} else {
+			c.emitLocalGet(rcLoc)
+			c.code.WriteByte(0xAD) // i64.extend_i32_u
+			c.emitI64Const(32)
+			c.code.WriteByte(0x86) // (rc << 32) | 0
+			c.code.WriteByte(0x05) // else (rc <= 0 => Err(rc == 0 ? 2 : -rc))
+			c.emitLocalGet(rcLoc)
+			c.code.WriteByte(0x45) // rc == 0
+			c.code.Write([]byte{0x04, valI64})
+			c.pushLabel(lblOther)
+			c.emitI64Const(2) // ENOENT
+			c.code.WriteByte(0x05)
+			c.emitI32Const(0)
+			c.emitLocalGet(rcLoc)
+			c.code.WriteByte(0x6B) // -rc
+			c.code.WriteByte(0xAD) // i64.extend_i32_u
+			c.popLabel()
+			c.code.WriteByte(0x0B)
+		}
 		c.popLabel()
 		c.code.WriteByte(0x0B)
 		return nil

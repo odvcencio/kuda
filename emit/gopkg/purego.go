@@ -566,7 +566,54 @@ func renderPureGoMIRFile(ctx *emitContext) string {
 	// Globals:
 	for _, g := range ctx.mod.Globals {
 		gName := fmt.Sprintf("lcGlob_%d_%s", g.ID, sanitizeGoIdent(g.Name, false))
-		fmt.Fprintf(&b, "var %s %s\n", gName, goTypeString(g.Type, ctx))
+		gTy := goTypeString(g.Type, ctx)
+		switch {
+		case g.InitNull:
+			fmt.Fprintf(&b, "var %s %s\n", gName, gTy)
+		case g.Type.Kind == ir.TypeStr && g.InitStr != "":
+			fmt.Fprintf(&b, "var %s %s = %s\n", gName, gTy, strconv.Quote(g.InitStr))
+		case g.Type.Kind == ir.TypeBytes && len(g.InitBytes) > 0:
+			var elems []string
+			for _, bt := range g.InitBytes {
+				elems = append(elems, fmt.Sprintf("0x%02x", bt))
+			}
+			fmt.Fprintf(&b, "var %s %s = []byte{%s}\n", gName, gTy, strings.Join(elems, ", "))
+		case g.Type.IsFloat() && g.InitF64 != 0:
+			bitSize := 64
+			if g.Type.Kind == ir.TypeF32 {
+				bitSize = 32
+			}
+			fmt.Fprintf(&b, "var %s %s = %s\n", gName, gTy, strconv.FormatFloat(g.InitF64, 'g', -1, bitSize))
+		case g.Type.Kind == ir.TypeBool && g.InitU64 != 0:
+			fmt.Fprintf(&b, "var %s %s = true\n", gName, gTy)
+		case (g.Type.IsInteger() || g.Type.IsUnit()) && g.InitU64 != 0:
+			if g.Type.IsSigned() {
+				var sv int64
+				switch g.Type.EffectiveKind() {
+				case ir.TypeI8:
+					sv = int64(int8(g.InitU64))
+				case ir.TypeI16, ir.TypeI16LE, ir.TypeI16BE:
+					sv = int64(int16(g.InitU64))
+				case ir.TypeI32, ir.TypeI32LE, ir.TypeI32BE:
+					sv = int64(int32(g.InitU64))
+				default:
+					sv = int64(g.InitU64)
+				}
+				fmt.Fprintf(&b, "var %s %s = %d\n", gName, gTy, sv)
+			} else {
+				fmt.Fprintf(&b, "var %s %s = %d\n", gName, gTy, g.InitU64)
+			}
+		case g.Type.Kind == ir.TypeEnum && g.InitU64 != 0:
+			if ed, ok := ctx.enums[g.Type.Name]; ok && !ed.HasPayload {
+				fmt.Fprintf(&b, "var %s %s = %s(%d)\n", gName, gTy, gTy, g.InitU64)
+			} else if ed, ok := ctx.enums[g.Type.Name]; ok && ed.HasPayload {
+				fmt.Fprintf(&b, "var %s %s = %s{Tag: %d}\n", gName, gTy, gTy, g.InitU64)
+			} else {
+				fmt.Fprintf(&b, "var %s %s\n", gName, gTy)
+			}
+		default:
+			fmt.Fprintf(&b, "var %s %s\n", gName, gTy)
+		}
 	}
 	if len(ctx.mod.Globals) > 0 {
 		b.WriteString("\n")
@@ -730,7 +777,13 @@ func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
 			b.WriteString("\t}\n")
 
 		case *ir.Switch:
-			fmt.Fprintf(b, "\tswitch %s {\n", renderGoExpr(s.Scrutinee, sc))
+			scrut := renderGoExpr(s.Scrutinee, sc)
+			if s.Scrutinee != nil && s.Scrutinee.Type().Kind == ir.TypeEnum {
+				if ed, ok := sc.ctx.enums[s.Scrutinee.Type().Name]; ok && ed.HasPayload {
+					scrut = fmt.Sprintf("(%s).Tag", scrut)
+				}
+			}
+			fmt.Fprintf(b, "\tswitch %s {\n", scrut)
 			for _, cs := range s.Cases {
 				var tags []string
 				for _, tv := range cs.TagValues {
@@ -930,6 +983,58 @@ func emitGoTryCheck(b *strings.Builder, tryEx *ir.TryExpr, sc *goFuncScope) stri
 }
 
 func resolveGoFieldAccess(base ir.Expr, field string, sc *goFuncScope) (string, ir.Type) {
+	// Payload enum match extraction lowered as FieldGet(FieldGet(FieldGet(enumVal, "payload"), variant), field).
+	if fgV, ok := base.(*ir.FieldGet); ok {
+		if fgP, ok2 := fgV.Base.(*ir.FieldGet); ok2 && fgP.Field == "payload" {
+			enumTy := fgP.Base.Type()
+			if (enumTy.Kind == ir.TypePtr || enumTy.Kind == ir.TypeRef) && enumTy.Elem != nil {
+				enumTy = *enumTy.Elem
+			}
+			if enumTy.Kind == ir.TypeEnum {
+				if ed, found := sc.ctx.enums[enumTy.Name]; found && ed.HasPayload {
+					v, hasV := ed.ByName[fgV.Field]
+					pTy := fgV.Ty
+					var pOff uint32
+					if hasV {
+						structDefs := make(map[string]*ir.StructDef, len(sc.ctx.structMap))
+						for k, sp := range sc.ctx.structMap {
+							if sp != nil {
+								structDefs[k] = sp.def
+							}
+						}
+						matched := false
+						for _, fl := range v.PayloadFields {
+							if fl.Name == field {
+								pOff = fl.Offset
+								if fl.Type.Kind != ir.TypeInvalid {
+									pTy = fl.Type
+								}
+								matched = true
+								break
+							}
+						}
+						if !matched && strings.HasPrefix(field, "f") {
+							if idx, err := strconv.Atoi(field[1:]); err == nil && idx >= 0 && idx < len(v.PayloadTypes) {
+								var cur uint32
+								for i := 0; i <= idx; i++ {
+									t := v.PayloadTypes[i]
+									sz, al, okSA := ir.TypeSizeAlign(t, 8, structDefs, sc.ctx.enums)
+									if !okSA {
+										sz, al = 8, 8
+									}
+									pOff = ir.AlignUp(cur, al)
+									cur = pOff + sz
+								}
+								pTy = v.PayloadTypes[idx]
+							}
+						}
+					}
+					sl := fmt.Sprintf("(%s).Payload[%d:]", renderGoExpr(fgP.Base, sc), pOff)
+					return renderGoMemLoad(pTy.Kind, pTy, sl, sc), pTy
+				}
+			}
+		}
+	}
 	bTy := base.Type()
 	innerTy := bTy
 	if (bTy.Kind == ir.TypePtr || bTy.Kind == ir.TypeRef) && bTy.Elem != nil {
@@ -970,8 +1075,10 @@ func renderGoByteSlice(addr ir.Expr, off uint32, sc *goFuncScope) string {
 }
 
 func renderGoMemStore(kind ir.TypeKind, addr ir.Expr, off uint32, val ir.Expr, sc *goFuncScope) string {
-	sl := renderGoByteSlice(addr, off, sc)
-	v := renderGoExpr(val, sc)
+	return renderGoMemStoreSlice(kind, renderGoByteSlice(addr, off, sc), renderGoExpr(val, sc))
+}
+
+func renderGoMemStoreSlice(kind ir.TypeKind, sl, v string) string {
 	switch kind {
 	case ir.TypeU8, ir.TypeI8:
 		return fmt.Sprintf("(%s)[0] = byte(%s)", sl, v)
@@ -991,6 +1098,8 @@ func renderGoMemStore(kind ir.TypeKind, addr ir.Expr, off uint32, val ir.Expr, s
 		return fmt.Sprintf("binary.BigEndian.PutUint64(%s, uint64(%s))", sl, v)
 	case ir.TypeF32:
 		return fmt.Sprintf("binary.LittleEndian.PutUint32(%s, math.Float32bits(float32(%s)))", sl, v)
+	case ir.TypeF64:
+		return fmt.Sprintf("binary.LittleEndian.PutUint64(%s, math.Float64bits(float64(%s)))", sl, v)
 	default:
 		return fmt.Sprintf("binary.LittleEndian.PutUint64(%s, uint64(%s))", sl, v)
 	}
@@ -1201,7 +1310,51 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 		return fmt.Sprintf("%s{%s}", goTypeString(ex.Ty, sc.ctx), strings.Join(els, ", "))
 
 	case *ir.MakeEnum:
-		return fmt.Sprintf("%s(%d)", goTypeString(ex.Ty, sc.ctx), ex.Tag)
+		goEnum := goTypeString(ex.Ty, sc.ctx)
+		if ed, ok := sc.ctx.enums[ex.EnumName]; ok && ed.HasPayload {
+			if len(ex.Payload) == 0 {
+				return fmt.Sprintf("%s{Tag: %d}", goEnum, ex.Tag)
+			}
+			var stmts []string
+			stmts = append(stmts, fmt.Sprintf("var _e %s; _e.Tag = %d", goEnum, ex.Tag))
+			v, hasV := ed.ByName[ex.Variant]
+			var off uint32
+			for i, p := range ex.Payload {
+				pTy := p.Type()
+				var pOff uint32 = off
+				if hasV && i < len(v.PayloadFields) {
+					pOff = v.PayloadFields[i].Offset
+					if v.PayloadFields[i].Type.Kind != ir.TypeInvalid {
+						pTy = v.PayloadFields[i].Type
+					}
+				} else if hasV && i < len(v.PayloadTypes) {
+					pTy = v.PayloadTypes[i]
+				}
+				structDefs := make(map[string]*ir.StructDef, len(sc.ctx.structMap))
+				for k, sp := range sc.ctx.structMap {
+					if sp != nil {
+						structDefs[k] = sp.def
+					}
+				}
+				sz, al, okSA := ir.TypeSizeAlign(pTy, 8, structDefs, sc.ctx.enums)
+				if !okSA {
+					sz, al = 8, 8
+				}
+				if !(hasV && i < len(v.PayloadFields)) {
+					pOff = ir.AlignUp(off, al)
+					off = pOff + sz
+				}
+				pe := coerceGoExpr(p, pTy, sc)
+				if pTy.Kind == ir.TypeBool {
+					stmts = append(stmts, fmt.Sprintf("if %s { _e.Payload[%d] = 1 }", pe, pOff))
+				} else {
+					stmts = append(stmts, renderGoMemStoreSlice(pTy.Kind, fmt.Sprintf("_e.Payload[%d:]", pOff), pe))
+				}
+			}
+			stmts = append(stmts, "return _e")
+			return fmt.Sprintf("func() %s { %s }()", goEnum, strings.Join(stmts, "; "))
+		}
+		return fmt.Sprintf("%s(%d)", goEnum, ex.Tag)
 
 	case *ir.TagOf:
 		if ed, ok := sc.ctx.enums[ex.Val.Type().Name]; ok && ed.HasPayload {
@@ -1308,6 +1461,8 @@ func renderGoMemLoad(kind ir.TypeKind, ty ir.Type, sl string, sc *goFuncScope) s
 		return fmt.Sprintf("int64(binary.BigEndian.Uint64(%s))", sl)
 	case ir.TypeF32:
 		return fmt.Sprintf("math.Float32frombits(binary.LittleEndian.Uint32(%s))", sl)
+	case ir.TypeF64:
+		return fmt.Sprintf("math.Float64frombits(binary.LittleEndian.Uint64(%s))", sl)
 	default:
 		return fmt.Sprintf("%s(binary.LittleEndian.Uint64(%s))", goTypeString(ty, sc.ctx), sl)
 	}
