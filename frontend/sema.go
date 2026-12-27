@@ -1911,7 +1911,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 
 	case *ForStmt:
 		if end, ok := s.End.(*FieldExpr); ok && ctx.sig != nil && benchField(ctx.sig.Params, ctx.sig.Attrs, end) == "N" {
-			if zero, ok := s.Start.(*IntLitExpr); ok && zero.Val == 0 && !s.Inclusive {
+			if zero, ok := s.Start.(*IntLitExpr); ok && zero.Val == 0 && !s.Inclusive && !s.IsPar {
 				ctx.benchLoops++
 			}
 		}

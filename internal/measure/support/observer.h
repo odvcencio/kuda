@@ -194,7 +194,27 @@ static void kd_begin(void) {
 // their allocations. The harness itself always runs serially.
 static uint64_t kd_start_time, kd_elapsed;
 static int kd_stopped;
+// The caller supplies the calibrated operation count. Never report a
+// batch that skipped, repeated or exited its measured loop early.
+enum { KD_SETUP, KD_RUNNING, KD_COMPLETE };
+static int kd_phase;
+static uint64_t kd_expected;
+static void kd_bench_require(int valid) {
+    if (!valid) {
+        fputs("invalid benchmark: run the full 0..b.N loop once between setup and teardown\n", stderr);
+        _Exit(124);
+    }
+}
+static inline void kd_bench_loop_begin(void) {
+    kd_bench_require(kd_phase==KD_SETUP);
+    kd_phase=KD_RUNNING;
+}
+static inline void kd_bench_loop_end(uint64_t completed) {
+    kd_bench_require(kd_phase==KD_RUNNING && completed==kd_expected);
+    kd_phase=KD_COMPLETE;
+}
 static void kd_bench_ResetTimer(void) {
+    kd_bench_require(kd_phase==KD_SETUP);
     atomic_store(&kd_nalloc,0);
     atomic_store(&kd_nbytes,0);
     atomic_store(&kd_peak,0);
@@ -205,6 +225,7 @@ static void kd_bench_ResetTimer(void) {
     kd_start_time=kd_tick();
 }
 static void kd_bench_StopTimer(void) {
+    kd_bench_require(kd_phase==KD_COMPLETE);
     if (!kd_stopped) {
         kd_elapsed=kd_tick()-kd_start_time;
         if (KD_MODE==KD_CPU) kd_stop_cpu=kd_cpu_tick();

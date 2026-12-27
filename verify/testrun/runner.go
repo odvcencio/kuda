@@ -108,8 +108,26 @@ func assertions(node any) []*f.AssertStmt {
 // CheckCompiledTests prevents an instrumented native run from silently
 // dropping assertions or executing cases skipped by the suite evaluator.
 func CheckCompiledTests(file *f.File, filter *regexp.Regexp) error {
-	if filter == nil && len(file.Suites)+len(file.Tables)+len(file.Properties) > 0 {
-		return fmt.Errorf("%s: suites, tables and properties require the default test runner, or select a compiled test with --filter", file.Filename)
+	if len(file.Suites)+len(file.Tables)+len(file.Properties) > 0 {
+		// A filter can select both a compiled test and cases implemented
+		// by the suite runner. Match expanded names, rows and stable IDs.
+		inventory := &testPackage{funcs: make(map[string]*f.FnDecl)}
+		for _, fn := range file.Funcs {
+			inventory.funcs[fn.Name] = fn
+		}
+		cases, _, err := expandDeclarations(file, inventory, 1, true)
+		if err != nil {
+			return err
+		}
+		for _, c := range cases {
+			name := c.Name
+			if c.RowName != "" {
+				name += "/" + c.RowName
+			}
+			if filter == nil || filter.MatchString(name) || filter.MatchString(c.Name) || filter.MatchString(c.ID) {
+				return fmt.Errorf("%s: %q requires the default test runner, or select a compiled test with --filter", file.Filename, name)
+			}
+		}
 	}
 	for _, d := range file.Verifies {
 		if !d.IsTest || (filter != nil && !filter.MatchString(d.Name)) {
@@ -220,6 +238,19 @@ func compileLegacy(pkg *testPackage, file *f.File, d *f.VerifyDecl) (*ir.Module,
 	return mod, nil, err
 }
 func expandFile(file *f.File, pkg *testPackage, seed uint64) ([]DiscoveredCase, []diag.Diagnostic, error) {
+	out, ds, err := expandDeclarations(file, pkg, seed, false)
+	if err != nil {
+		return nil, ds, err
+	}
+	if ds = checkOrigins(file, out); len(ds) > 0 {
+		return nil, ds, &f.DiagnosticError{Src: file.Src, Diags: ds}
+	}
+	return out, nil, nil
+}
+
+// The compiled runner checks ordinary test blocks in its own module and
+// only needs the suite, property and table inventory from this pass.
+func expandDeclarations(file *f.File, pkg *testPackage, seed uint64, inventoryOnly bool) ([]DiscoveredCase, []diag.Diagnostic, error) {
 	var out []DiscoveredCase
 	for _, decl := range file.Decls {
 		pos := decl.DeclPos()
@@ -249,6 +280,9 @@ func expandFile(file *f.File, pkg *testPackage, seed uint64) ([]DiscoveredCase, 
 			c.params = d.Params
 			cases = []DiscoveredCase{c}
 		case *f.VerifyDecl:
+			if inventoryOnly {
+				continue
+			}
 			kind := ir.KindVerify
 			if d.IsTest {
 				kind = ir.KindTest
@@ -271,10 +305,6 @@ func expandFile(file *f.File, pkg *testPackage, seed uint64) ([]DiscoveredCase, 
 			return nil, []diag.Diagnostic{{Code: strings.SplitN(err.Error(), ":", 2)[0], Severity: diag.SeverityError, Line: pos.Line, Col: pos.Col, Message: err.Error()}}, err
 		}
 		out = append(out, cases...)
-	}
-	ds := checkOrigins(file, out)
-	if len(ds) > 0 {
-		return nil, ds, &f.DiagnosticError{Src: file.Src, Diags: ds}
 	}
 	return out, nil, nil
 }

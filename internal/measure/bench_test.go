@@ -318,3 +318,46 @@ func TestBudgetDoesNotRegisterCallback(t *testing.T) {
 	m := build(t, "pkg app\n@performance(allocs = 0)\nfunc Render() {}\nbench \"process\" { Render() }\n")
 	selectOne(t, m, false, ".")
 }
+
+func TestCompiledGoTestEntry(t *testing.T) {
+	opt := native(t)
+	opt.Tests = true
+	opt.Target = "gopkg"
+	m := build(t, kernel)
+	runOne(t, m, "correct", opt)
+	if _, err := Run(t.Context(), m, selectOne(t, m, true, "fails"), opt); err == nil || !strings.Contains(err.Error(), "kuda: assertion failed") {
+		t.Fatalf("expected a real failed assertion, got %v", err)
+	}
+	// Promoting one entry for code generation must leave discovery intact.
+	selectOne(t, m, true, "correct")
+}
+
+func TestIncompleteMeasuredLoop(t *testing.T) {
+	o := native(t)
+	o.Iterations = 1000
+	for _, body := range []string{
+		"for i in 0..b.N { b.Consume(i)\nbreak }",
+		"for i in 0..b.N { if i==1 { return } }",
+		"if b.N==2 { for i in 0..b.N { b.Consume(i) } }",
+		"for j in 0..2 { for i in 0..b.N { b.Consume(i) } }",
+		"for i in 0..b.N { b.ResetTimer() }",
+		"b.StopTimer()\nfor i in 0..b.N { b.Consume(i) }",
+	} {
+		m := build(t, "pkg demo\nbench \"sample\" (b: &mut Bench) { "+body+" }\n")
+		if _, err := Run(t.Context(), m, selectOne(t, m, false, "sample"), o); err == nil || !strings.Contains(err.Error(), "invalid benchmark") {
+			t.Errorf("miscount for %s: %v", body, err)
+		}
+	}
+	// Inner loops can exit early as long as the outer loop is complete.
+	m := build(t, `pkg demo
+bench "complete" (b: &mut Bench) {
+    for i in 0..b.N {
+        for j in 0..3 { break }
+        b.Consume(i)
+    }
+}
+`)
+	if r := runOne(t, m, "complete", o); r.Iterations != 3000 {
+		t.Fatal(r)
+	}
+}

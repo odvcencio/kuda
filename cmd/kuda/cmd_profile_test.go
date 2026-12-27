@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -135,5 +136,29 @@ func TestPprofWebRequestsLoopbackPort(t *testing.T) {
 	t.Setenv("EXPECTED_PROFILE", name)
 	if err := cmdPprof([]string{"--web", name}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCompiledFilterChecksAllSelectedCases(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "suite_test.kd")
+	src := `pkg demo
+test "ok" { assert(true) }
+unit "active" { then "fails" { expect false } }
+table "fees" [{name:"low",n:1}] |row| { expect row.n==2 }
+property "bad" (x: u64) { expect x < 42 }
+`
+	if err := os.WriteFile(path, []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{path, dir} {
+		if _, err := compileMeasurement(p, "c23", false, true, regexp.MustCompile("^ok$")); err != nil {
+			t.Fatal(err)
+		}
+		for _, re := range []string{".*", "^ok$|fails$", "^ok$|^fees/low$", "^ok$|^bad$", "^ok$|^demo/table/fees/low$"} {
+			if _, err := compileMeasurement(p, "c23", false, true, regexp.MustCompile(re)); err == nil || !strings.Contains(err.Error(), "default test runner") {
+				t.Errorf("filter %q silently discarded tests or failed for another reason: %v", re, err)
+			}
+		}
 	}
 }

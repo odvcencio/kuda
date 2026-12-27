@@ -2196,12 +2196,23 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		// Hoist bound into a local before the loop so ftlc -O3 sees a counted loop for AVX2 vectorization!
 		fmt.Fprintf(b, "%sconst %s %s = (%s)(%s);\n", ind, itemCT, endVar, itemCT, endStr)
 		itemRef := e.localRef(item)
+		// Check the induction variable once on exit. A counter inside the
+		// timed loop would distort tight kernels and inhibit vectorization.
+		start, zero := s.Start.(*ir.ConstInt)
+		end, bound := s.End.(*ir.LocalGet)
+		measured := e.opts.Observe && !s.Inclusive && zero && start.Val == 0 && bound && end.LocalID == 0 && slices.Contains(e.curFunc.Attrs, "bench.context")
+		if measured {
+			fmt.Fprintf(b, "%skd_bench_loop_begin();\n", ind)
+		}
 		fmt.Fprintf(b, "%sfor (%s = (%s)(%s); %s %s %s; %s++) {\n",
 			ind, itemRef, itemCT, startStr, itemRef, cmp, endVar, itemRef)
 		if err := e.emitStmts(b, s.Body, depth+1); err != nil {
 			return err
 		}
 		fmt.Fprintf(b, "%s}\n", ind)
+		if measured {
+			fmt.Fprintf(b, "%skd_bench_loop_end(%s);\n", ind, itemRef)
+		}
 		return nil
 
 	case *ir.Switch:

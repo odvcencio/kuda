@@ -2,6 +2,8 @@
 // loop. A manual benchmark gets the calibrated count as its hidden parameter.
 static uint64_t kd_batch(uint64_t n) {
 #if KD_MANUAL
+    kd_phase=KD_SETUP;
+    kd_expected=n;
     kd_bench_ResetTimer();
     kd_bench_entry(n);
     if (!kd_stopped) kd_bench_StopTimer();

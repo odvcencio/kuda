@@ -25,6 +25,9 @@ func runPortable(ctx context.Context, m *ir.Module, c Case, opt Options, r *Resu
 	for i, f := range m.Funcs {
 		if f.Name == c.Function {
 			fn := *f
+			// Go package emission normally omits test and verifier bodies.
+			// Promote only the selected copy in this private runner.
+			fn.IsTest, fn.IsVerify = false, false
 			fn.ExportName = "KudaMeasurementEntry"
 			m.Funcs[i] = &fn
 		}
@@ -60,8 +63,21 @@ func runPortable(ctx context.Context, m *ir.Module, c Case, opt Options, r *Resu
 			}
 		}
 		compiler = runtime.Version() + " purego"
-		cmd = exec.CommandContext(ctx, "go", "run", ".")
-		cmd.Env = append(os.Environ(), "GOWORK=off", "CGO_ENABLED=0", "GOPROXY=off")
+		// Own the workload process. Canceling "go run" can leave its child
+		// running and holding the stderr pipe past the test deadline.
+		binary := filepath.Join(dir, "workload")
+		// This generated module has no VCS history. The parent of TMPDIR
+		// may belong to an unrelated checkout or a sandbox.
+		build := exec.CommandContext(ctx, "go", "build", "-buildvcs=false", "-o", binary, ".")
+		build.Dir = dir
+		build.Env = append(os.Environ(), "GOWORK=off", "CGO_ENABLED=0", "GOPROXY=off")
+		var diagnostics limitedBuffer
+		build.Stderr = &diagnostics
+		if err := build.Run(); err != nil {
+			return "", nil, fmt.Errorf("build Go workload: %w %s", err, diagnostics.String())
+		}
+		cmd = exec.CommandContext(ctx, binary)
+		cmd.Env = build.Env
 	}
 	cmd.Dir = dir
 	f, err := os.CreateTemp(dir, "results")
