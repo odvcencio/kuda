@@ -184,7 +184,46 @@ Kuda guarantees memory safety without a garbage collector and without lifetime t
 2. **Lexical `arena` Region Depths & Second-Class Views (`Type.IsView`)**:
    - Every `arena scratch(64KiB) { ... }` block increments `Local.ArenaDepth` (`0` = function frame, `1..k` = nested arenas) and resets its bump watermark in `O(1)` on scope exit (including early `return` / `fail`).
    - Borrowed views (`&T`, `&mut T`, `[]T`, `[]mut T`, `str`) are **second-class**: they flow *downward* into function arguments and loops, cannot be stored in structs that outlive their `ArenaDepth`, and can be returned from a function only when derived from an input parameter (`Arena` or input slice). Long-lived cyclic/graph edges use 4-byte `Idx<T>` slab indices.
-3. **Call-Site Exclusivity (`&mut T`, `[]mut T`)**: Mutable borrows/slices cannot alias any other argument rooted at the same variable in a call. Every `[]mut T` lowers to `T * restrict` in C23, unlocking `ftlc -O3` SIMD loop vectorization.
+3. **Exclusive access**. When a call borrows the same storage more than once and at least one borrow is mutable, the borrowed regions must be disjoint. This also applies to views carried in struct fields. C23 keeps the `T * restrict` pointer in each mutable slice.
+
+#### Splitting a mutable slice
+
+A range excludes its upper bound. The compiler accepts `process(buf[0..512], buf[512..1024])` and ranges with a shared index such as `process(buf[0..mid], buf[mid..n])`. The ranges can appear in either order. The following calls use the same split.
+
+```kuda
+pkg audio
+func process(left: []mut u8, right: []mut u8) {}
+func render(buf: []mut u8, mid: usize) {
+    process(buf[0..mid], buf[mid..buf.len])
+    let left = buf.split_at_mut_left(mid)
+    let right = buf.split_at_mut_right(mid)
+    process(left, right)
+}
+```
+
+The two methods take one integer index and return ordinary mutable slices. They also work on mutable fixed arrays. The left method selects `[0..mid]` and the right method selects `[mid..buf.len]`. Use the same unchanged index for both. A repeated buffer, overlapping ranges such as `[0..513]` and `[512..1024]`, or unrelated bounds such as `[a..b]` and `[c..d]` produce `KD3002`. Two read-only views may overlap.
+
+#### Grouping borrowed views
+
+A struct can group `[]T`, `[]mut T`, `&T`, and `&mut T` fields. Passing the struct copies the views. The referenced elements stay in their original storage.
+
+```kuda
+pkg audio
+struct DrumTables { exp: [][2]f64, steps: []f64 }
+struct DrumState { counters: []mut u32, phase: []mut f64 }
+func DrumHit(state: DrumState, tables: DrumTables) {
+    state.counters[0] = state.counters[0] + 1
+    state.phase[0] = state.phase[0] + tables.steps[0] * tables.exp[0][1]
+}
+func hit(tables: DrumTables) {
+    var counters: [1]u32
+    var phase: [1]f64
+    let state = DrumState.{ counters: counters[0..1], phase: phase[0..1] }
+    DrumHit(state, tables)
+}
+```
+
+A struct and its copies may live only as long as every borrowed field. You can return a view of caller-provided storage. Returning a view of a local array or local arena, placing a view struct in a global, or writing a shorter-lived view into an outer struct produces `KD3002`. The same check applies when a field is assigned after construction.
 
 ### 5.1 Parametric Generics, Transparent `@derive` & Multi-File Packages
 - **Generics Monomorphization (`frontend/generics.go`)**: Generic `struct Box<T>`, `struct Pair<A, B>`, `enum Either<L, R>`, `type Alias<T> = ...`, and `func name<T, U>(...)` instantiate via call/expected-type/field-type inference (e.g. `let b: Box<i64> = Box.{ value: 100i64 }`, `pick_max(1.5f64, 3.25f64)`), lowering to mangled concrete `ir.*` defs (`Box__i64`, `pick_max__f64`) with `KD2501..KD2504`, `KD3001`, and `KD2301` diagnostics (`960 B` live C23 ELF).

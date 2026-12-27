@@ -1,0 +1,291 @@
+package check
+
+import (
+	"maps"
+	"strings"
+
+	"github.com/odvcencio/kuda/frontend"
+)
+
+// borrowCheck supplies resolved HIR types and lexical bindings to the same
+// range and lifetime checks as the compiler. Nothing is cached across forks.
+type borrowCheck struct {
+	file     *FileIndex
+	resolve  func(*FileIndex, string, string) (*DeclHIR, bool)
+	emit     func(string, int, int, string, string)
+	shapes   map[string]frontend.BorrowShape
+	bindings map[string]*frontend.BorrowBinding
+	values   map[*ExprHIR]frontend.BorrowValue
+	types    map[*ExprHIR]string
+	level    int
+}
+
+func newBorrowCheck(fi *FileIndex, resolve func(*FileIndex, string, string) (*DeclHIR, bool), emit func(string, int, int, string, string)) *borrowCheck {
+	return &borrowCheck{
+		file: fi, resolve: resolve, emit: emit, level: 1,
+		shapes:   make(map[string]frontend.BorrowShape),
+		bindings: make(map[string]*frontend.BorrowBinding),
+		values:   make(map[*ExprHIR]frontend.BorrowValue),
+		types:    make(map[*ExprHIR]string),
+	}
+}
+
+func (b *borrowCheck) shape(t string) frontend.BorrowShape {
+	if s, ok := b.shapes[t]; ok {
+		return s
+	}
+	b.shapes[t] = nil
+	ty := expandTypeAlias(b.file, unwrapResultOpt(t), b.resolve)
+	var s frontend.BorrowShape
+	switch {
+	case strings.HasPrefix(ty, "[]"), strings.HasPrefix(ty, "&"):
+		s = frontend.BorrowShape{{Reference: strings.HasPrefix(ty, "&"), Mutable: strings.HasPrefix(ty, "[]mut ") || strings.HasPrefix(ty, "&mut ")}}
+	case fixedArrayElemType(ty) != "":
+		s = b.shape(fixedArrayElemType(ty))
+	case ty != "" && !isBuiltinType(ty):
+		if sd, ok := resolveTypeDecl(b.file, ty, b.resolve); ok && sd.Kind == KindStruct {
+			_, args := splitGenericType(ty)
+			subst := make(map[string]string)
+			for i, p := range sd.TypeParams {
+				if i < len(args) {
+					subst[p] = args[i]
+				}
+			}
+			params := makeTypeParamSet(sd.TypeParams)
+			for _, f := range sd.Fields {
+				ft := substGenericType(f.Type, params, subst)
+				s = append(s, b.shape(ft).In(f.Name)...)
+			}
+		}
+	}
+	b.shapes[t] = s
+	return s
+}
+
+func (b *borrowCheck) enter() func() {
+	outer := b.bindings
+	b.bindings = maps.Clone(outer)
+	b.level++
+	return func() { b.bindings = outer; b.level-- }
+}
+
+func (b *borrowCheck) record(e *ExprHIR, ty, expected string) {
+	b.types[e] = ty
+	left := b.values[e.Left]
+	var v frontend.BorrowValue
+	switch e.Kind {
+	case ExprIdent:
+		if binding := b.bindings[e.Name]; binding != nil {
+			v = binding.Read()
+		} else if d, ok := b.resolve(b.file, "", e.Name); ok && d.Kind == KindConst && d.ConstExpr != nil {
+			if n, ok := parseCheckIntLit(d.ConstExpr.Text); ok {
+				v = frontend.BorrowConstant(n)
+			}
+		}
+	case ExprInt:
+		if n, ok := parseCheckIntLit(e.Text); ok {
+			v = frontend.BorrowConstant(n)
+		}
+	case ExprField:
+		v = left.Field(e.Name, strings.HasPrefix(b.types[e.Left], "&"))
+	case ExprIndex:
+		v = left.Element(strings.HasPrefix(b.types[e.Left], "[]"))
+		if fixedArrayElemType(ty) != "" {
+			v = v.ArrayElement()
+		}
+	case ExprBytes:
+		if e.Op == "array" {
+			v = frontend.NewBorrowBinding("array literal", b.level, frontend.BorrowValue{}, nil, false).BorrowValue
+			for _, el := range e.Args {
+				v.Join(b.values[el])
+			}
+		}
+	case ExprSlice:
+		v = left.Slice(b.values[e.Right], b.values[e.Extra], strings.HasPrefix(ty, "[]mut "))
+	case ExprUnary:
+		switch e.Op {
+		case "&", "&mut":
+			v = left.Address(e.Op == "&mut")
+		case "*":
+			v = left.Element(true)
+		}
+	case ExprTry, ExprCast:
+		v = left.As(b.shape(ty))
+	case ExprStructLit:
+		for _, f := range e.Fields {
+			field := b.values[f.Value]
+			if msg := v.Conflict(field); msg != "" {
+				b.emit("KD3002", f.Line, f.Col, msg, "use disjoint views for mutable fields")
+			}
+			v.Join(field.In(f.Name))
+		}
+	case ExprCall:
+		switch {
+		case e.Name == "split_at_mut_left" && len(e.Args) == 1 && e.Op == ".":
+			v = left.Slice(frontend.BorrowConstant(0), b.values[e.Args[0]], true)
+		case e.Name == "split_at_mut_right" && len(e.Args) == 1 && e.Op == ".":
+			v = left.Slice(b.values[e.Args[0]], frontend.BorrowValue{}, true)
+		case e.Name == "alloc_bytes" && len(e.Args) > 0 && b.types[e.Args[0]] == "Arena":
+			v = b.values[e.Args[0]].Allocation(b.shape(ty))
+		case b.types[e.Left] == "Arena":
+			v = left.Allocation(b.shape(ty))
+		default:
+			var args []frontend.BorrowValue
+			if e.Op == "." && b.types[e.Left] != "" {
+				args = append(args, left)
+			}
+			for i, a := range e.Args {
+				arg := b.values[a]
+				if dst, ok := strings.CutPrefix(b.types[a], "&mut "); ok && b.shape(dst).HasFields() && b.outputOnly(e, i, 0) {
+					arg = arg.OutputOnly()
+				}
+				for _, prev := range args {
+					if code, msg := prev.CallConflict(arg, a.Kind == ExprUnary && strings.HasPrefix(b.types[a], "&")); msg != "" {
+						b.emit(code, a.Line, a.Col, msg, "pass disjoint fields or slices with a shared boundary")
+						break
+					}
+				}
+				args = append(args, arg)
+			}
+			for i, a := range e.Args {
+				if dst, ok := strings.CutPrefix(b.types[a], "&mut "); ok {
+					if msg := frontend.CheckViewOutput(b.shape(dst), args, len(args)-len(e.Args)+i); msg != "" {
+						b.emit("KD3002", e.Line, e.Col, msg, "keep the destination and its views in the same scope")
+					}
+				}
+			}
+			v = frontend.BorrowCallResult(b.shape(ty), args)
+		}
+	case ExprIf:
+		v.Join(b.values[e.Right])
+		v.Join(b.values[e.Extra])
+	case ExprMatch:
+		for _, arm := range e.Arms {
+			v.Join(b.values[arm.Value])
+		}
+	default:
+		return
+	}
+	if shape := b.shape(expected); len(shape) > 0 {
+		v = v.As(shape)
+	}
+	b.values[e] = v
+}
+
+func (b *borrowCheck) store(s *StmtHIR, ty string) {
+	root := s.Target
+	for root != nil && root.Kind != ExprIdent {
+		root = root.Left
+	}
+	if root == nil {
+		return
+	}
+	if binding := b.bindings[root.Name]; binding != nil {
+		if msg := binding.Store(b.values[s.Target], b.values[s.Expr].As(b.shape(ty))); msg != "" {
+			b.emit("KD3002", s.Line, s.Col, msg+" in assignment to "+root.Name, "keep views local and mutable fields disjoint")
+		}
+	}
+}
+
+func (b *borrowCheck) returned(e *ExprHIR, ty string) {
+	if e != nil && b.values[e].As(b.shape(ty)).Escapes(0) {
+		b.emit("KD3002", e.Line, e.Col, "cannot return a view of local storage", "return an owned value or borrow caller storage")
+	}
+}
+
+// Match the compiler's exception for initializers. Only direct field stores
+// and forwarding a field to another proven initializer can ignore old views.
+func (b *borrowCheck) outputOnly(call *ExprHIR, index, depth int) bool {
+	if call.Op != "" || call.Scope != "" || depth > 8 {
+		return false
+	}
+	fn, ok := b.resolve(b.file, "", call.Name)
+	if !ok || fn.Kind != KindFn || fn.TailExpr != nil || index >= len(fn.Params) {
+		return false
+	}
+	param := fn.Params[index].Name
+	directField := func(e *ExprHIR) bool {
+		return e != nil && e.Kind == ExprField && e.Left != nil && e.Left.Kind == ExprIdent && e.Left.Name == param
+	}
+	wrote := false
+	for _, s := range fn.Body {
+		if s.Kind == StmtAssign && s.Op == "=" && directField(s.Target) {
+			if usesParam(s.Expr, param) {
+				return false
+			}
+			wrote = true
+			continue
+		}
+		if c := s.Expr; s.Kind == StmtExpr && c != nil && c.Kind == ExprCall && c.Op == "" {
+			for i, a := range c.Args {
+				if a != nil && a.Kind == ExprUnary && a.Op == "&mut" && directField(a.Left) && b.outputOnly(c, i, depth+1) {
+					wrote = true
+					continue
+				}
+				if usesParam(a, param) {
+					return false
+				}
+			}
+			continue
+		}
+		if stmtUsesParam(s, param) {
+			return false
+		}
+	}
+	return wrote
+}
+
+func stmtUsesParam(s *StmtHIR, param string) bool {
+	for _, st := range s.Body {
+		if stmtUsesParam(st, param) {
+			return true
+		}
+	}
+	for _, st := range s.Else {
+		if stmtUsesParam(st, param) {
+			return true
+		}
+	}
+	return usesParam(s.Target, param) || usesParam(s.Expr, param)
+}
+
+func usesParam(e *ExprHIR, param string) bool {
+	if e == nil {
+		return false
+	}
+	if e.Kind == ExprIdent && e.Name == param || len(e.Arms) > 0 || usesParam(e.Left, param) || usesParam(e.Right, param) || usesParam(e.Extra, param) {
+		return true
+	}
+	for _, a := range e.Args {
+		if usesParam(a, param) {
+			return true
+		}
+	}
+	for _, f := range e.Fields {
+		if usesParam(f.Value, param) {
+			return true
+		}
+	}
+	for _, st := range e.Then {
+		if stmtUsesParam(st, param) {
+			return true
+		}
+	}
+	for _, st := range e.Else {
+		if stmtUsesParam(st, param) {
+			return true
+		}
+	}
+	return false
+}
+
+// A caller can depend on whether a function reads the previous contents of
+// an output struct. Ordinary body edits still only invalidate the edited decl.
+func (b *borrowCheck) hasViewOutput(d *DeclHIR) bool {
+	for _, p := range d.Params {
+		if dst, ok := strings.CutPrefix(p.Type, "&mut "); ok && b.shape(dst).HasFields() {
+			return true
+		}
+	}
+	return false
+}

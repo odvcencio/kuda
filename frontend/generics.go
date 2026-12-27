@@ -216,10 +216,6 @@ func (c *checker) instantiateGenericStruct(name string, args []ir.Type, pos ir.P
 		}
 		seen[fd.Name] = true
 		ft := c.resolveType(fd.TypeRef)
-		if ft.Kind == ir.TypeRef {
-			c.errf(fd.Pos, "KD3001", "use owned values, 4-byte Idx<T> slab indices, or pass &T as a function parameter instead",
-				"second-class borrowed reference %s cannot be stored in struct field %s.%s", ft, mangled, fd.Name)
-		}
 		fl := ir.FieldLayout{
 			Name: fd.Name,
 			Pub:  fd.Pub,
@@ -591,7 +587,7 @@ func (c *checker) tryResolveGenericCall(ex *CallExpr, id *IdentExpr, ctx *fnChec
 		}
 	}
 	retDepth := 0
-	if sig.Ret.IsView() {
+	if len(c.borrowShape(sig.Ret)) > 0 {
 		retDepth = maxDepth
 	}
 	return sig.Ret, retDepth, true

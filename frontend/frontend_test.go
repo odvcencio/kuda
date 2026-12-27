@@ -212,17 +212,17 @@ func double_clunk() -> !void uses /fs:ro {
 		t.Fatalf("expected KD3004 use-after-move Fid, got err=%v diags=%+v", err, diags)
 	}
 
-	// 4. Second-class borrowed ref inside struct forbidden (KD3001).
+	// 4. Borrowed reference inside an enum payload is still forbidden (KD3001).
 	structBorrow := `
 pkg struct_ref
 
-struct BadHolder {
-    x: &u32,
+enum BadHolder {
+    Item(&u32),
 }
 `
 	_, diags, err = Compile("struct_ref.kd", []byte(structBorrow))
 	if err == nil || !hasDiagCode(diags, "KD3001") {
-		t.Fatalf("expected KD3001 second-class ref in struct, got err=%v diags=%+v", err, diags)
+		t.Fatalf("expected KD3001 for a reference in an enum, got err=%v diags=%+v", err, diags)
 	}
 
 	// 5. Call-site &mut aliasing conflict (KD3005).

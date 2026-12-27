@@ -148,15 +148,15 @@ func f(b: Box<i64, bool>) -> i64 { return 0; }
 		t.Fatalf("expected KD2501 arity mismatch, got err=%v diags=%+v", err, diags)
 	}
 
-	// 3. Rule 2 still rejects second-class borrowed ref inside instantiated Box<&u32> (KD3001).
+	// 3. A generic struct cannot carry a reference to local storage out of the function.
 	borrowInBox := `
 pkg gen_borrow
 struct Box<T> { val: T, }
-func f(b: Box<&u32>) -> u32 { return 0; }
+func f() -> Box<&u32> { let x: u32 = 1; return Box.{ val: &x }; }
 `
 	_, diags, err = Compile("borrow.kd", []byte(borrowInBox))
-	if err == nil || !hasDiagCode(diags, "KD3001") {
-		t.Fatalf("expected KD3001 for Box<&u32>, got err=%v diags=%+v", err, diags)
+	if err == nil || !hasDiagCode(diags, "KD3002") {
+		t.Fatalf("expected KD3002 for escaping Box<&u32>, got err=%v diags=%+v", err, diags)
 	}
 
 	// 4. Exhaustive match check works on instantiated generic enum (KD2301).

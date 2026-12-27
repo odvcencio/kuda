@@ -657,6 +657,9 @@ func (idx *WorkspaceIndex) CheckFork(fork *overlay.Layer) (*CheckResult, error) 
 		} else if newD.BodyDigest != oldD.BodyDigest {
 			bodyOnly++
 			recheckSet[id], dirtyForTests[id] = struct{}{}, struct{}{}
+			if newBorrowCheck(getFile(newD.File), resolveScope, nil).hasViewOutput(newD) {
+				sigQueue = append(sigQueue, id)
+			}
 		}
 	}
 
@@ -673,7 +676,11 @@ func (idx *WorkspaceIndex) CheckFork(fork *overlay.Layer) (*CheckResult, error) 
 				continue
 			}
 			recheckSet[callerID] = struct{}{}
-			if cd, ok := getSym(callerID); ok && cd.Kind == KindFn && !cd.Pub && !cd.HasExplicitUses {
+			cd, ok := getSym(callerID)
+			if ok && newBorrowCheck(getFile(cd.File), resolveScope, nil).hasViewOutput(cd) {
+				sigQueue = append(sigQueue, callerID)
+			}
+			if ok && cd.Kind == KindFn && !cd.Pub && !cd.HasExplicitUses {
 				if eff := computeInferredUses(cd, getFile(cd.File), resolveScope); !usesEqual(eff, cd.EffUses) {
 					cp := *cd
 					cp.EffUses = eff
@@ -1473,6 +1480,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		}
 		return out
 	case KindGlobal:
+		if newBorrowCheck(fi, resolveScope, emit).shape(d.ExplicitRet).HasFields() {
+			emit("KD3002", d.NameLine, d.NameCol, "global "+d.Name+" cannot hold a struct with borrowed fields", "keep structs with borrowed fields local")
+		}
 		if d.ConstExpr != nil && d.ConstExpr.Kind == ExprNull && fixedArrayElemType(d.ExplicitRet) != "" {
 			emit("KD2004", d.NameLine, d.NameCol,
 				fmt.Sprintf("cannot initialize non-nullable array %s: %s with null", d.Name, d.ExplicitRet),
@@ -1596,11 +1606,13 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			}
 		}
 	}
+	borrows := newBorrowCheck(fi, resolveScope, emit)
 	mutScope := make(map[string]bool, len(d.Params)+4)
 	scope := make(map[string]string, len(d.Params)+len(d.ConstParams)+12)
 	if d.Receiver != nil {
 		scope[d.Receiver.Name] = d.Receiver.Type
 		mutScope[d.Receiver.Name] = true
+		borrows.bindings[d.Receiver.Name] = frontend.NewBorrowBinding(d.Receiver.Name, 1, frontend.BorrowValue{}, borrows.shape(d.Receiver.Type), true)
 	}
 	for _, cp := range d.ConstParams {
 		scope[cp.Name] = cp.Type
@@ -1608,6 +1620,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 	for _, p := range d.Params {
 		scope[p.Name] = p.Type
 		mutScope[p.Name] = true
+		borrows.bindings[p.Name] = frontend.NewBorrowBinding(p.Name, 1, frontend.BorrowValue{}, borrows.shape(p.Type), true)
 	}
 	// Module-level consts/globals in scope.
 	for _, md := range fi.Decls {
@@ -1615,12 +1628,15 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			scope[md.Name] = md.ExplicitRet
 			if md.Kind == KindGlobal {
 				mutScope[md.Name] = true
+				borrows.bindings[md.Name] = frontend.NewBorrowBinding(md.Name, 0, frontend.BorrowValue{}, borrows.shape(md.ExplicitRet), false)
 			}
 		}
 	}
 
 	var checkStmts func([]*StmtHIR)
-	checkInner := func(stmts []*StmtHIR) {
+	var eval func(e *ExprHIR, expected string) string
+	checkInnerValue := func(stmts []*StmtHIR, tail *ExprHIR, expected string) string {
+		defer borrows.enter()()
 		savedScope := make(map[string]string, len(scope))
 		for k, v := range scope {
 			savedScope[k] = v
@@ -1634,11 +1650,19 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			savedSOA[k] = v
 		}
 		checkStmts(stmts)
+		var ty string
+		if tail != nil {
+			ty = eval(tail, expected)
+			if borrows.values[tail].Escapes(borrows.level - 1) {
+				emit("KD3002", tail.Line, tail.Col, "tail expression borrows storage local to this block", "borrow storage from the enclosing scope")
+			}
+		}
 		scope = savedScope
 		mutScope = savedMut
 		soaVars = savedSOA
+		return ty
 	}
-	var eval func(e *ExprHIR, expected string) string
+	checkInner := func(stmts []*StmtHIR) { checkInnerValue(stmts, nil, "") }
 	if declHasAttr(d, "fastmath") && declHasAttr(d, "deterministic") {
 		emit("KD2041", d.NameLine, d.NameCol, "function cannot be both @deterministic and @fastmath", "")
 	}
@@ -1660,10 +1684,11 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		return sig.Result.String()
 	}
 
-	eval = func(e *ExprHIR, expected string) string {
+	eval = func(e *ExprHIR, expected string) (ty string) {
 		if e == nil {
 			return "void"
 		}
+		defer func() { borrows.record(e, ty, expected) }()
 		switch e.Kind {
 		case ExprInt:
 			if expected != "" && isNumericType(unwrapResultOpt(expected)) {
@@ -1980,6 +2005,12 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			if e.Extra != nil {
 				_ = eval(e.Extra, "usize")
 			}
+			if elem := fixedArrayElemType(ot); elem != "" {
+				if e.Left != nil && e.Left.Kind == ExprIdent && !mutScope[e.Left.Name] {
+					return "[]" + elem
+				}
+				return "[]mut " + elem
+			}
 			return ot
 		case ExprCast:
 			_ = eval(e.Left, "")
@@ -2008,6 +2039,27 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 				if !isScoped {
 					recvTy := unwrapRefPtr(eval(e.Left, ""))
+					if strings.HasPrefix(recvTy, "[") && (e.Name == "split_at_mut_left" || e.Name == "split_at_mut_right") {
+						if len(e.Args) != 1 {
+							emit("KD2040", e.Line, e.Col, e.Name+" expects one split index", "")
+						}
+						for _, a := range e.Args {
+							got := eval(a, "usize")
+							if t, _ := ir.LookupPrimitive(got); got != "" && !t.IsInteger() {
+								emit("KD2015", a.Line, a.Col, "expected an integer split index", "")
+							}
+						}
+						if elem := fixedArrayElemType(recvTy); elem != "" {
+							if e.Left.Kind == ExprIdent && !mutScope[e.Left.Name] {
+								emit("KD3005", e.Line, e.Col, "split requires a mutable array", "")
+							}
+							return "[]mut " + elem
+						}
+						if !strings.HasPrefix(recvTy, "[]mut ") {
+							emit("KD3005", e.Line, e.Col, "split requires a mutable slice", "")
+						}
+						return recvTy
+					}
 					if t, ok := ir.LookupPrimitive(recvTy); ok {
 						if sig, ok := ir.IntegerSignature(e.Name, t); ok {
 							return numeric(e, sig, 0)
@@ -2387,15 +2439,8 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			if got := eval(e.Left, "bool"); got != "" && got != "bool" {
 				emit("KD2004", e.Line, e.Col, "if condition requires bool, got "+got, "")
 			}
-			checkInner(e.Then)
-			t1 := ""
-			if e.Right != nil {
-				t1 = eval(e.Right, expected)
-			}
-			checkInner(e.Else)
-			if e.Extra != nil {
-				_ = eval(e.Extra, expected)
-			}
+			t1 := checkInnerValue(e.Then, e.Right, expected)
+			checkInnerValue(e.Else, e.Extra, expected)
 			return t1
 		case ExprMatch:
 			st := expandTypeAlias(fi, eval(e.Left, ""), resolveScope)
@@ -2445,11 +2490,8 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				if arm.Guard != nil {
 					_ = eval(arm.Guard, "bool")
 				}
-				checkInner(arm.Body)
-				if arm.Value != nil {
-					if t := eval(arm.Value, expected); resTy == "" {
-						resTy = t
-					}
+				if t := checkInnerValue(arm.Body, arm.Value, expected); resTy == "" {
+					resTy = t
 				}
 				for _, sv := range saved {
 					if sv.had {
@@ -2479,6 +2521,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					delete(soaVars, s.Name)
 				}
 				if s.Expr == nil {
+					borrows.bindings[s.Name] = frontend.NewBorrowBinding(s.Name, borrows.level, frontend.BorrowValue{}, borrows.shape(s.Type), false)
 					if s.Type != "" {
 						scope[s.Name] = s.Type
 					} else {
@@ -2502,6 +2545,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				} else {
 					scope[s.Name] = "any"
 				}
+				borrows.bindings[s.Name] = frontend.NewBorrowBinding(s.Name, borrows.level, borrows.values[s.Expr], borrows.shape(scope[s.Name]), false)
 			case StmtAssign:
 				if s.Target != nil && s.Target.Kind == ExprIdent {
 					if isM, exists := mutScope[s.Target.Name]; exists && !isM {
@@ -2512,6 +2556,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 				want := eval(s.Target, "")
 				got := eval(s.Expr, want)
+				borrows.store(s, want)
 				if want != "" && got != "" && !compat(want, got, s.Expr) {
 					emit("KD2004", s.Line, s.Col, fmt.Sprintf("cannot assign %s to %s", got, want), "")
 				}
@@ -2520,6 +2565,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				got := "void"
 				if s.Expr != nil {
 					got = eval(s.Expr, want)
+					borrows.returned(s.Expr, want)
 				}
 				if d.ExplicitRet != "" && unwrapResultOpt(d.ExplicitRet) != "void" && got != "" && !compat(want, got, s.Expr) {
 					emit("KD2004", s.Line, s.Col, fmt.Sprintf("func %s returns %s, got %s", d.Name, d.ExplicitRet, got), "")
@@ -2538,7 +2584,10 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				_ = eval(s.Expr, "Bytes")
 				prev, had := scope[s.Name]
 				scope[s.Name] = "Arena"
+				leave := borrows.enter()
+				borrows.bindings[s.Name] = frontend.NewBorrowBinding(s.Name, borrows.level, frontend.BorrowValue{}, frontend.BorrowShape{{}}, false)
 				checkInner(s.Body)
+				leave()
 				if had {
 					scope[s.Name] = prev
 				} else {
@@ -2621,7 +2670,13 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					itTy = "usize"
 				}
 				scope[s.Name] = itTy
+				leave := borrows.enter()
+				borrows.bindings[s.Name] = frontend.NewBorrowBinding(s.Name, borrows.level, frontend.BorrowValue{}, borrows.shape(itTy), false)
+				if s.IndexName != "" {
+					borrows.bindings[s.IndexName] = frontend.NewBorrowBinding(s.IndexName, borrows.level, frontend.BorrowValue{}, nil, false)
+				}
 				checkInner(s.Body)
+				leave()
 				if had {
 					scope[s.Name] = prev
 				} else {
@@ -2678,6 +2733,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 	if d.TailExpr != nil {
 		want := unwrapResultOpt(d.ExplicitRet)
 		got := eval(d.TailExpr, want)
+		borrows.returned(d.TailExpr, want)
 		if d.ExplicitRet != "" && unwrapResultOpt(d.ExplicitRet) != "void" && got != "" && !compat(want, got, d.TailExpr) {
 			emit("KD2004", d.TailExpr.Line, d.TailExpr.Col, fmt.Sprintf("func %s tail returns %s, got %s", d.Name, d.ExplicitRet, got), "")
 		}

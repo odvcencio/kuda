@@ -1485,6 +1485,20 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 	}
 	if fe, ok := ex.Callee.(*FieldExpr); ok {
 		obj := l.lowerExpr(fc, fe.Target)
+		if (obj.Type().Kind == ir.TypeSlice || obj.Type().Kind == ir.TypeArray) && len(args) == 1 {
+			switch fe.Field {
+			case "split_at_mut_left":
+				return &ir.SliceSub{Slice: obj, Start: &ir.ConstInt{Ty: ir.TyUsize}, End: args[0], Ty: ty}
+			case "split_at_mut_right":
+				// The length and pointer must come from the same evaluation.
+				if _, local := obj.(*ir.LocalGet); !local && obj.Type().Kind == ir.TypeSlice {
+					id := fc.allocLocal("__split", obj.Type(), false)
+					fc.preStmts = append(fc.preStmts, &ir.LocalSet{Pos: ex.Pos, LocalID: id, Val: obj})
+					obj = &ir.LocalGet{LocalID: id, Ty: obj.Type()}
+				}
+				return &ir.SliceSub{Slice: obj, Start: args[0], End: &ir.SliceLen{Slice: obj}, Ty: ty}
+			}
+		}
 		if _, ok := ir.IntegerSignature(fe.Field, obj.Type()); ok {
 			return l.numericCall(fe.Field, append([]ir.Expr{obj}, args...), ty)
 		}

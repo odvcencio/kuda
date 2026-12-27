@@ -554,6 +554,7 @@ type monoWorkItem struct {
 }
 
 type checker struct {
+	shapes         map[string]BorrowShape
 	cf             *CheckedFile
 	diags          []diag.Diagnostic
 	genericStructs map[string]*StructDecl
@@ -777,11 +778,6 @@ func (c *checker) registerDeclarations() {
 			}
 			seen[fd.Name] = true
 			ft := c.resolveType(fd.TypeRef)
-			// Rule 2 (3-rule zero-GC memory model): forbid storing raw borrowed refs (&T / &mut T) in structs.
-			if ft.Kind == ir.TypeRef {
-				c.errf(fd.Pos, "KD3001", "use owned values, 4-byte Idx<T> slab indices, or pass &T as a function parameter instead",
-					"second-class borrowed reference %s cannot be stored in struct field %s.%s", ft, sd.Name, fd.Name)
-			}
 			fl := ir.FieldLayout{
 				Name: fd.Name,
 				Pub:  fd.Pub,
@@ -1390,6 +1386,9 @@ func (c *checker) checkConstsAndGlobals() {
 
 	for id, gd := range c.cf.File.Globals {
 		ty := c.resolveType(gd.TypeRef)
+		if c.borrowShape(ty).HasFields() {
+			c.errf(gd.Pos, "KD3002", "keep structs with borrowed fields local", "global %q cannot hold a struct with borrowed fields", gd.Name)
+		}
 		targets, _, _, _ := c.parseFnAttrs(gd.Attrs, gd.Name)
 		g := &ir.Global{
 			ID:      id,
@@ -1444,13 +1443,14 @@ type varBinding struct {
 	arenaDepth int  // region depth where this variable's value originates (0 = fn root)
 	declDepth  int  // lexical arena depth where this variable was declared
 	isArena    bool // true for `arena name(...)` handle
-	isLocalRef bool // true for bindings holding `&local` / `&mut local`
+	borrow     *BorrowBinding
 	moved      bool
 	deferred   bool
 	consumed   bool
 }
 
 type scope struct {
+	level       int
 	parent      *scope
 	vars        map[string]*varBinding
 	order       []*varBinding
@@ -1460,7 +1460,12 @@ type scope struct {
 }
 
 func newScope(parent *scope, arenaDepth int, arenaName string) *scope {
+	level := 1
+	if parent != nil {
+		level = parent.level + 1
+	}
 	return &scope{
+		level:      level,
 		parent:     parent,
 		vars:       make(map[string]*varBinding),
 		arenaDepth: arenaDepth,
@@ -1487,6 +1492,8 @@ func (s *scope) hasMountedCap(need ir.UsesRow) bool {
 }
 
 type fnCheckCtx struct {
+	borrows      map[Expr]BorrowValue
+	globals      map[string]*BorrowBinding
 	sig          *FnSig
 	scope        *scope
 	curArena     int
@@ -1537,6 +1544,8 @@ func (c *checker) checkFnBody(sig *FnSig, body *Block) {
 	ctx := &fnCheckCtx{
 		sig:          sig,
 		scope:        root,
+		borrows:      make(map[Expr]BorrowValue),
+		globals:      make(map[string]*BorrowBinding),
 		curArena:     0,
 		nextArena:    0,
 		arenaNameMap: map[int]string{0: "function"},
@@ -1552,6 +1561,7 @@ func (c *checker) checkFnBody(sig *FnSig, body *Block) {
 			declDepth:  0,
 			isArena:    p.Type.Kind == ir.TypeArena || (p.Type.Kind == ir.TypeRef && p.Type.Elem != nil && p.Type.Elem.Kind == ir.TypeArena),
 		}
+		b.borrow = NewBorrowBinding(p.Name, root.level, BorrowValue{}, c.borrowShape(p.Type), true)
 		root.vars[p.Name] = b
 		root.order = append(root.order, b)
 	}
@@ -1599,6 +1609,17 @@ func (c *checker) checkBlock(ctx *fnCheckCtx, b *Block, expected ir.Type) ir.Typ
 	}
 	if b.Tail != nil {
 		ty, depth := c.checkExprWithDepth(b.Tail, ctx, expected)
+		level := prev.level
+		if prev.parent == nil {
+			level = 0
+		}
+		shape := c.borrowShape(expected)
+		if expected.Kind == ir.TypeInvalid {
+			shape = c.borrowShape(ty)
+		}
+		if ctx.borrows[b.Tail].As(shape).Escapes(level) {
+			c.errf(b.Tail.ExprPos(), "KD3002", "return an owned value or borrow caller storage", "tail expression borrows storage local to this block")
+		}
 		if depth > ctx.curArena {
 			c.errf(b.Tail.ExprPos(), "KD3002", "copy out plain values or allocate into an outer arena passed as &mut Arena",
 				"arena escape: tail expression references arena %q (depth %d) escaping outer depth %d",
@@ -1650,7 +1671,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 			pos:        s.Pos,
 			arenaDepth: valDepth,
 			declDepth:  ctx.curArena,
-			isLocalRef: s.Value != nil && isLocalAddressEscape(s.Value, ctx),
+			borrow:     NewBorrowBinding(s.Name, ctx.scope.level, ctx.borrows[s.Value], c.borrowShape(ty), false),
 		}
 		ctx.scope.vars[s.Name] = b
 		ctx.scope.order = append(ctx.scope.order, b)
@@ -1658,8 +1679,11 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 	case *AssignStmt:
 		// Check target binding & arena escape (Rule 2).
 		target := unwrapParens(s.Target)
-		tgtTy, tgtDepth := c.checkExprWithDepth(s.Target, ctx, ir.TyInvalid)
+		tgtTy := c.checkExpr(s.Target, ctx, ir.TyInvalid)
 		valTy, valDepth := c.checkExprWithDepth(s.Value, ctx, tgtTy)
+		if b := ctx.scope.lookup(rootIdent(s.Target)); b == nil || valDepth <= b.declDepth {
+			c.checkBorrowStore(ctx, s, tgtTy)
+		}
 		if ue, ok := target.(*UnaryExpr); ok && ue.Op == "*" {
 			opTy, ok := c.cf.ExprTypes[ue.Operand]
 			if !ok {
@@ -1694,7 +1718,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 				b.moved = false
 				b.consumed = false
 			}
-		} else if valDepth > tgtDepth && tgtDepth >= 0 && valDepth > 0 {
+		} else if valDepth > 0 {
 			// Storing into outer slice/struct target
 			if root := rootIdent(s.Target); root != "" {
 				if b := ctx.scope.lookup(root); b != nil && valDepth > b.declDepth {
@@ -1719,9 +1743,9 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 				c.checkAssignable(s.Pos, expected, valTy, "return value")
 			}
 			// Rule 2: returning the address of a stack local variable is forbidden.
-			if isLocalAddressEscape(s.Value, ctx) {
+			if valDepth == 0 && ctx.borrows[s.Value].As(c.borrowShape(expected)).Escapes(0) {
 				c.errf(s.Pos, "KD3002", "return an owned value by copy/move or write into a caller-provided &mut parameter",
-					"stack escape: cannot return reference to local variable")
+					"cannot return a view of local storage")
 			}
 			// Rule 2: returning a value tied to an internal `arena` block is forbidden.
 			if valDepth > 0 {
@@ -1791,6 +1815,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 			declDepth:  newDepth,
 			isArena:    true,
 		}
+		arenaBind.borrow = NewBorrowBinding(s.Name, sc.level, BorrowValue{}, BorrowShape{{}}, false)
 		sc.vars[s.Name] = arenaBind
 		sc.order = append(sc.order, arenaBind)
 
@@ -1993,7 +2018,7 @@ func (c *checker) checkIfExpr(ctx *fnCheckCtx, ie *IfExpr, expected ir.Type) ir.
 		case *Block:
 			c.checkBlock(ctx, el, expected)
 		case *IfExpr:
-			c.checkIfExpr(ctx, el, expected)
+			c.checkExpr(el, ctx, expected)
 		}
 	}
 	c.cf.ExprTypes[ie] = thenTy
@@ -2523,7 +2548,10 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 				if sd, ok := c.cf.Structs[resolvedName]; ok {
 					for _, fi := range ex.Fields {
 						if fl, fok := sd.ByName[fi.Name]; fok {
-							vt := c.checkExpr(fi.Value, ctx, fl.Type)
+							vt, fd := c.checkExprWithDepth(fi.Value, ctx, fl.Type)
+							if len(c.borrowShape(fl.Type)) > 0 {
+								depth = maxInt(depth, fd)
+							}
 							c.checkAssignable(fi.Pos, fl.Type, vt, sd.Name+"."+fi.Name)
 						} else {
 							c.errf(fi.Pos, "KD2030", "", "struct %s has no field %q", sd.Name, fi.Name)
@@ -2540,7 +2568,10 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 			}
 			for _, fi := range ex.Fields {
 				if fl, fok := sd.ByName[fi.Name]; fok {
-					vt := c.checkExpr(fi.Value, ctx, fl.Type)
+					vt, fd := c.checkExprWithDepth(fi.Value, ctx, fl.Type)
+					if len(c.borrowShape(fl.Type)) > 0 {
+						depth = maxInt(depth, fd)
+					}
 					c.checkAssignable(fi.Pos, fl.Type, vt, sd.Name+"."+fi.Name)
 				} else {
 					c.errf(fi.Pos, "KD2030", "", "struct %s has no field %q", sd.Name, fi.Name)
@@ -2613,16 +2644,36 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 	}
 
 	c.cf.ExprTypes[e] = ty
+	// Reading a scalar from an arena-backed view copies the value.
+	if ty.IsNumeric() || ty.Kind == ir.TypeBool {
+		depth = 0
+	}
+	if ctx != nil && ctx.borrows != nil {
+		c.recordBorrow(ctx, e, ty, expected)
+	}
 	return ty, depth
 }
 
 func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) (ir.Type, int) {
-	// Rule 3: Call-site &mut / []mut exclusivity check.
-	c.checkCallAliasExclusivity(ex, ctx)
-
 	// Method call syntax: target.method(args...)
 	if fe, ok := ex.Callee.(*FieldExpr); ok {
 		recvTy, recvDepth := c.checkExprWithDepth(fe.Target, ctx, ir.TyInvalid)
+		if (recvTy.Kind == ir.TypeSlice || recvTy.Kind == ir.TypeArray) && (fe.Field == "split_at_mut_left" || fe.Field == "split_at_mut_right") {
+			if len(ex.Args) != 1 {
+				c.errf(ex.Pos, "KD2040", "", "%s expects one split index", fe.Field)
+			}
+			for _, a := range ex.Args {
+				at := c.checkExpr(a, ctx, ir.TyUsize)
+				c.checkAssignable(a.ExprPos(), ir.TyUsize, at, "split index")
+			}
+			if recvTy.Kind == ir.TypeArray && recvTy.Elem != nil {
+				recvTy = ir.SliceOf(*recvTy.Elem, c.isMutArrayTarget(fe.Target, ctx))
+			}
+			if !recvTy.Mutable {
+				c.errf(ex.Pos, "KD3005", "use a mutable array or slice", "%s requires mutable storage", fe.Field)
+			}
+			return recvTy, recvDepth
+		}
 		if sig, ok := ir.IntegerSignature(fe.Field, recvTy); ok {
 			if pair := ir.NumericPair(sig.Result.Name); pair != nil && c.cf.Structs[pair.Name] == nil {
 				if err := pair.ComputeLayout(c.cf.PtrSize, nil, nil); err != nil {
@@ -2725,7 +2776,7 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 					}
 				}
 				retDepth := 0
-				if mi.Sig.Ret.IsView() {
+				if len(c.borrowShape(mi.Sig.Ret)) != 0 {
 					retDepth = maxDepth
 				}
 				return mi.Sig.Ret, retDepth
@@ -2887,7 +2938,7 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 				}
 			}
 			retDepth := 0
-			if sig.Ret.IsView() {
+			if len(c.borrowShape(sig.Ret)) != 0 {
 				retDepth = maxDepth
 			}
 			return sig.Ret, retDepth
@@ -2939,99 +2990,6 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 	return ir.TyAny, 0
 }
 
-func (c *checker) checkCallAliasExclusivity(ex *CallExpr, ctx *fnCheckCtx) {
-	if ctx == nil || len(ex.Args) < 2 {
-		return
-	}
-	type argAccess struct {
-		root    string
-		path    string
-		mutable bool
-		pos     ir.Pos
-	}
-	var accesses []argAccess
-	for _, arg := range ex.Args {
-		switch a := arg.(type) {
-		case *UnaryExpr:
-			if a.Op == "&mut" || a.Op == "&" {
-				if root, path := accessRootPath(a.Operand); root != "" {
-					accesses = append(accesses, argAccess{root: root, path: path, mutable: a.Op == "&mut", pos: a.Pos})
-				}
-			}
-		case *IdentExpr:
-			if b := ctx.scope.lookup(a.Name); b != nil && b.ty.Kind == ir.TypeSlice {
-				accesses = append(accesses, argAccess{root: a.Name, path: a.Name, mutable: b.ty.Mutable, pos: a.Pos})
-			}
-		}
-	}
-	for i := 0; i < len(accesses); i++ {
-		for j := i + 1; j < len(accesses); j++ {
-			a, b := accesses[i], accesses[j]
-			if !a.mutable && !b.mutable {
-				continue
-			}
-			if pathsOverlap(a.path, b.path) {
-				c.errf(b.pos, "KD3005", "split mutable borrows onto disjoint fields or use slice.split_mut(mid)",
-					"aliasing conflict: mutable borrow of %q overlaps with argument %q", b.path, a.path)
-			}
-		}
-	}
-}
-
-func accessRootPath(e Expr) (root, path string) {
-	switch x := e.(type) {
-	case *IdentExpr:
-		return x.Name, x.Name
-	case *FieldExpr:
-		r, p := accessRootPath(x.Target)
-		if r == "" {
-			return "", ""
-		}
-		return r, p + "." + x.Field
-	default:
-		return "", ""
-	}
-}
-
-func isLocalAddressEscape(e Expr, ctx *fnCheckCtx) bool {
-	if ctx == nil {
-		return false
-	}
-	for {
-		pe, ok := e.(*ParenExpr)
-		if !ok {
-			break
-		}
-		e = pe.Inner
-	}
-	if id, ok := e.(*IdentExpr); ok {
-		b := ctx.scope.lookup(id.Name)
-		return b != nil && b.isLocalRef
-	}
-	ue, ok := e.(*UnaryExpr)
-	if !ok || (ue.Op != "&" && ue.Op != "&mut") {
-		return false
-	}
-	cur := ue.Operand
-	for cur != nil {
-		switch x := cur.(type) {
-		case *ParenExpr:
-			cur = x.Inner
-		case *FieldExpr:
-			cur = x.Target
-		case *IndexExpr:
-			cur = x.Target
-		case *SliceExpr:
-			cur = x.Target
-		case *IdentExpr:
-			return ctx.scope.lookup(x.Name) != nil
-		default:
-			return false
-		}
-	}
-	return false
-}
-
 func unwrapParens(e Expr) Expr {
 	for {
 		pe, ok := e.(*ParenExpr)
@@ -3052,9 +3010,14 @@ func rootIdent(e Expr) string {
 		return rootIdent(x.Target)
 	case *IndexExpr:
 		return rootIdent(x.Target)
-	default:
-		return ""
+	case *UnaryExpr:
+		if x.Op == "*" {
+			return rootIdent(x.Operand)
+		}
+	case *SliceExpr:
+		return rootIdent(x.Target)
 	}
+	return ""
 }
 
 func pathsOverlap(a, b string) bool {
