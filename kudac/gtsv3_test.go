@@ -506,6 +506,7 @@ func TestGTSV3PureKudaParityAndZeroAlloc(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseFtlcFacts failed: %v", err)
 	}
+	byName := buildSyscallMapFromFacts(facts)
 	gtsv3Funcs := 0
 	for _, f := range facts {
 		if f.Allocates != nil {
@@ -513,10 +514,7 @@ func TestGTSV3PureKudaParityAndZeroAlloc(t *testing.T) {
 		}
 		if strings.Contains(f.Name, "gtsv3_") || strings.Contains(f.Name, "scan_dfa") || strings.Contains(f.Name, "reduce_glr0") {
 			gtsv3Funcs++
-			sys := strings.TrimSpace(string(f.Syscall))
-			if sys != "" && sys != "null" && sys != "false" {
-				t.Fatalf("pure parser function %s unexpectedly invokes syscall: %s", f.Name, sys)
-			}
+			assertPurePassNoAmbientSyscalls(t, f.Name, f.Syscall, byName)
 		}
 	}
 

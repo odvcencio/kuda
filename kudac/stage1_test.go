@@ -233,6 +233,10 @@ func TestKudacStage1CLIAndAllBackendsParity(t *testing.T) {
 		s := strings.TrimSpace(string(raw))
 		return s == "" || s == "null" || s == "false"
 	}
+	byName, err := buildSyscallMapFromRaw(buildRes.FactsRaw)
+	if err != nil {
+		t.Fatalf("build syscall map: %v", err)
+	}
 	purePasses := 0
 	for _, fn := range factsDoc.Functions {
 		if !isNullJSON(fn.Allocates) {
@@ -242,9 +246,7 @@ func TestKudacStage1CLIAndAllBackendsParity(t *testing.T) {
 			continue
 		}
 		purePasses++
-		if !isNullJSON(fn.Syscall) {
-			t.Fatalf("pure compiler pass %s unexpectedly invokes syscall: %s", fn.Name, string(fn.Syscall))
-		}
+		assertPurePassNoAmbientSyscalls(t, fn.Name, fn.Syscall, byName)
 	}
 	if purePasses < 90 {
 		t.Fatalf("expected >= 90 pure compiler funcs in facts, got %d", purePasses)

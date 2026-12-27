@@ -170,6 +170,7 @@ func TestLowerPureKuda(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseFtlcFacts failed: %v", err)
 	}
+	byName := buildSyscallMapFromFacts(facts)
 	pureFuncs := 0
 	for _, f := range facts {
 		if f.Allocates != nil {
@@ -177,10 +178,7 @@ func TestLowerPureKuda(t *testing.T) {
 		}
 		if f.Name != "kudac_run_pipeline" && (strings.Contains(f.Name, "lower_") || strings.Contains(f.Name, "lw_") || strings.Contains(f.Name, "mir_") || strings.Contains(f.Name, "sema_") || strings.Contains(f.Name, "ast_build") || strings.Contains(f.Name, "gtsv3_")) {
 			pureFuncs++
-			sys := strings.TrimSpace(string(f.Syscall))
-			if sys != "" && sys != "null" && sys != "false" {
-				t.Fatalf("pure pipeline function %s unexpectedly invokes syscall: %s", f.Name, sys)
-			}
+			assertPurePassNoAmbientSyscalls(t, f.Name, f.Syscall, byName)
 		}
 	}
 

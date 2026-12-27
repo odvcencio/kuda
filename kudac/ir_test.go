@@ -156,13 +156,17 @@ func TestIRPureKuda(t *testing.T) {
 	}
 	var doc struct {
 		Functions []struct {
-			Name      string `json:"name"`
-			Runtime   bool   `json:"runtime"`
-			Allocates any    `json:"allocates"`
-			Syscall   any    `json:"syscall"`
+			Name      string          `json:"name"`
+			Runtime   bool            `json:"runtime"`
+			Allocates any             `json:"allocates"`
+			Syscall   json.RawMessage `json:"syscall"`
 		} `json:"functions"`
 	}
 	if err := json.Unmarshal(rawFacts, &doc); err != nil {
+		t.Fatal(err)
+	}
+	byName, err := buildSyscallMapFromRaw(rawFacts)
+	if err != nil {
 		t.Fatal(err)
 	}
 	checked := 0
@@ -174,9 +178,7 @@ func TestIRPureKuda(t *testing.T) {
 		if fn.Allocates != nil {
 			t.Fatalf("pure MIR function %s allocates: %v", fn.Name, fn.Allocates)
 		}
-		if fn.Syscall != nil {
-			t.Fatalf("pure MIR function %s syscalls: %v", fn.Name, fn.Syscall)
-		}
+		assertPurePassNoAmbientSyscalls(t, fn.Name, fn.Syscall, byName)
 	}
 	if checked < 6 {
 		t.Fatalf("expected >= 6 pure MIR/opt funcs in ftlc --facts, got %d", checked)

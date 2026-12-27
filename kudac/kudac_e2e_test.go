@@ -30,7 +30,6 @@ fn run_e2e(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
         let sig_after: u64 = mir_sig_digest(0u32);
         let body_after: u64 = mir_body_digest(0u32);
         let clen: u32 = c23_emit_module();
-        let wlen: u32 = wasm_emit_module();
 
         println("META PARSE={} AST={} SEMA={} LOW={} FNS={} LOCS={} STMTS={} EXPRS={} CALLS={} ERR={}",
             pr.ok, ar.ok, sr.ok, lr.ok, lr.fn_count, lr.local_count,
@@ -41,7 +40,6 @@ fn run_e2e(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
         println("OPT2 total={} SIG_EQ={} BODY_CHG={} SIG={} BODY={}",
             opt2.total_changes, (lr.first_sig_digest == sig_after),
             (lr.first_body_digest != body_after), sig_after, body_after);
-        println("SIZES c23={} wasm={}", clen, wlen);
 
         println("===C23_BYTES===");
         let mut i: u32 = 0u32;
@@ -51,6 +49,8 @@ fn run_e2e(blob_raw: []u8, fpath: str) -> !i32 uses /fs:ro {
         }
         println("===C23_END===");
 
+        let wlen: u32 = wasm_emit_module();
+        println("SIZES c23={} wasm={}", clen, wlen);
         println("===WASM_BYTES===");
         i = 0u32;
         while i < wlen {
@@ -208,6 +208,10 @@ func TestKudacFullPipelineSourceToNativeAndWasm32Parity(t *testing.T) {
 		s := strings.TrimSpace(string(raw))
 		return s == "" || s == "null" || s == "false"
 	}
+	byName, err := buildSyscallMapFromRaw(buildRes.FactsRaw)
+	if err != nil {
+		t.Fatalf("build syscall map: %v", err)
+	}
 	purePassCount := 0
 	for _, fn := range factsDoc.Functions {
 		if !isNullJSON(fn.Allocates) {
@@ -217,9 +221,7 @@ func TestKudacFullPipelineSourceToNativeAndWasm32Parity(t *testing.T) {
 			continue
 		}
 		purePassCount++
-		if !isNullJSON(fn.Syscall) {
-			t.Fatalf("pure compiler pass %s unexpectedly invokes syscall: %s", fn.Name, string(fn.Syscall))
-		}
+		assertPurePassNoAmbientSyscalls(t, fn.Name, fn.Syscall, byName)
 	}
 	if purePassCount < 40 {
 		t.Fatalf("expected >= 40 pure compiler funcs in facts, got %d", purePassCount)

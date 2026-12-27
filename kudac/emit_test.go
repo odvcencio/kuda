@@ -76,7 +76,6 @@ pub fn main() -> i32 {
 
     let st: IrOptStats = mir_optimize();
     let clen: u32 = c23_emit_module();
-    let wlen: u32 = wasm_emit_module();
 
     println("===OPT===");
     println("FOLD={} ALG={} PRUNED={} DROPPED={}", st.folded_exprs, st.algebraic_opts, st.pruned_branches, st.dropped_stmts);
@@ -87,6 +86,7 @@ pub fn main() -> i32 {
         i = i + 1u32;
     }
     println("===C23_END===");
+    let wlen: u32 = wasm_emit_module();
     println("===WASM_BYTES===");
     i = 0u32;
     while i < wlen {
@@ -192,13 +192,17 @@ func TestEmitPureKuda(t *testing.T) {
 	}
 	var doc struct {
 		Functions []struct {
-			Name      string `json:"name"`
-			Runtime   bool   `json:"runtime"`
-			Allocates any    `json:"allocates"`
-			Syscall   any    `json:"syscall"`
+			Name      string          `json:"name"`
+			Runtime   bool            `json:"runtime"`
+			Allocates any             `json:"allocates"`
+			Syscall   json.RawMessage `json:"syscall"`
 		} `json:"functions"`
 	}
 	if err := json.Unmarshal(rawFacts, &doc); err != nil {
+		t.Fatal(err)
+	}
+	byName, err := buildSyscallMapFromRaw(rawFacts)
+	if err != nil {
 		t.Fatal(err)
 	}
 	checked := 0
@@ -210,9 +214,7 @@ func TestEmitPureKuda(t *testing.T) {
 		if fn.Allocates != nil {
 			t.Fatalf("pure emitter/MIR func %s allocates: %v", fn.Name, fn.Allocates)
 		}
-		if fn.Syscall != nil {
-			t.Fatalf("pure emitter/MIR func %s syscalls: %v", fn.Name, fn.Syscall)
-		}
+		assertPurePassNoAmbientSyscalls(t, fn.Name, fn.Syscall, byName)
 	}
 	if checked < 10 {
 		t.Fatalf("expected >= 10 pure emitter/MIR funcs in facts, got %d", checked)

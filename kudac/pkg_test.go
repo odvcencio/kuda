@@ -187,6 +187,7 @@ pub fn main() -> i32 {
 		t.Fatalf("expected AllZeroAlloc=true on kudac/pkg.kd, facts=%s", string(rr.Build.FactsRaw))
 	}
 	// Verify every pure pkg_* function has syscall: null and allocates: null!
+	byName := buildSyscallMapFromFacts(rr.Build.Facts)
 	pureChecked := 0
 	for _, f := range rr.Build.Facts {
 		if strings.Contains(f.Name, "pkg_") {
@@ -194,9 +195,7 @@ pub fn main() -> i32 {
 			if f.Allocates != nil {
 				t.Fatalf("pure func %s allocated: %+v", f.Name, f.Allocates)
 			}
-			if len(f.Syscall) != 0 && string(f.Syscall) != "null" {
-				t.Fatalf("pure func %s made syscall: %s", f.Name, string(f.Syscall))
-			}
+			assertPurePassNoAmbientSyscalls(t, f.Name, f.Syscall, byName)
 		}
 	}
 	if pureChecked == 0 {

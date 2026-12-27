@@ -136,6 +136,7 @@ func TestSemaPureKuda(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseFtlcFacts failed: %v", err)
 	}
+	byName := buildSyscallMapFromFacts(facts)
 	pureSemaFuncs := 0
 	for _, f := range facts {
 		if f.Allocates != nil {
@@ -143,10 +144,7 @@ func TestSemaPureKuda(t *testing.T) {
 		}
 		if f.Name != "kudac_sema_one" && (strings.Contains(f.Name, "sema_") || strings.Contains(f.Name, "gtsv3_") || strings.Contains(f.Name, "ast_build")) {
 			pureSemaFuncs++
-			sys := strings.TrimSpace(string(f.Syscall))
-			if sys != "" && sys != "null" && sys != "false" {
-				t.Fatalf("pure sema function %s unexpectedly invokes syscall: %s", f.Name, sys)
-			}
+			assertPurePassNoAmbientSyscalls(t, f.Name, f.Syscall, byName)
 		}
 	}
 

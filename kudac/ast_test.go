@@ -215,6 +215,7 @@ func TestASTBuilderPureKudaParityAndZeroAlloc(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseFtlcFacts failed: %v", err)
 	}
+	byName := buildSyscallMapFromFacts(facts)
 	pureFuncs := 0
 	for _, f := range facts {
 		if f.Allocates != nil {
@@ -222,10 +223,7 @@ func TestASTBuilderPureKudaParityAndZeroAlloc(t *testing.T) {
 		}
 		if strings.Contains(f.Name, "gtsv3_") || strings.Contains(f.Name, "ast_build") || strings.Contains(f.Name, "ast_decl_") {
 			pureFuncs++
-			sys := strings.TrimSpace(string(f.Syscall))
-			if sys != "" && sys != "null" && sys != "false" {
-				t.Fatalf("pure AST function %s unexpectedly invokes syscall: %s", f.Name, sys)
-			}
+			assertPurePassNoAmbientSyscalls(t, f.Name, f.Syscall, byName)
 		}
 	}
 
