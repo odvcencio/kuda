@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -3112,15 +3113,80 @@ func isBuiltinCall(name string) bool {
 		"wire::get_u16_le", "wire::get_u32_le", "wire::get_u64_le", "wire::get_f32_le",
 		"wire::get_u16_be", "wire::get_u32_be", "wire::get_u64_be",
 		"wire::put_u16_le", "wire::put_u32_le", "wire::put_u64_le", "wire::put_f32_le",
-		"wire::put_u16_be", "wire::put_u32_be", "wire::put_u64_be",
-		"math::sqrt", "math::abs", "math::min", "math::max":
+		"wire::put_u16_be", "wire::put_u32_be", "wire::put_u64_be":
 		return true
 	default:
 		return false
 	}
 }
 
+func (c *fnCompiler) emitScalarMath(op string, v *ir.Call) error {
+	host := hostMathSymbol(op)
+	dst := v.Ty
+	if host == "" && dst.IsFloat() {
+		// Share the native instructions with the typed math MIR nodes.
+		arg := func(i int) ir.Expr {
+			x := v.Args[i]
+			if x.Type().Kind != dst.Kind {
+				return &ir.Cast{Src: x, DstTy: dst}
+			}
+			return x
+		}
+		name := dst.Kind.String() + "_" + op
+		if len(v.Args) == 1 {
+			return c.emitMathUnary(&ir.MathUnary{Op: name, Arg: arg(0), Ty: dst})
+		}
+		return c.emitMathBinary(&ir.MathBinary{Op: name, A: arg(0), B: arg(1), Ty: dst})
+	}
+	if host != "" {
+		dst = ir.TyF64
+	}
+	for _, arg := range v.Args {
+		if err := c.emitExprCoerced(arg, dst); err != nil {
+			return err
+		}
+	}
+	if host != "" {
+		idx, ok := c.mctx.funcIndices[host]
+		if !ok {
+			return fmt.Errorf("missing Wasm math import %s", op)
+		}
+		c.code.WriteByte(0x10) // call
+		writeULEB(&c.code, uint64(idx))
+		if v.Ty.Kind == ir.TypeF32 {
+			c.code.WriteByte(0xB6) // f32.demote_f64
+		}
+		return nil
+	}
+	// Integer bounds use select. Keep both operands in locals so side
+	// effects run once, in source order, without converting to float.
+	vt, cmp := valI32, byte(0x48) // i32.lt_s
+	if dst.Is64Bit() {
+		vt, cmp = valI64, 0x53 // i64.lt_s
+	}
+	if !dst.IsSigned() {
+		cmp++ // lt_u
+	}
+	if op == "max" {
+		cmp += 2 // gt_s or gt_u
+	}
+	a, b := c.allocTemp(vt), c.allocTemp(vt)
+	c.emitLocalSet(b)
+	c.emitLocalTee(a)
+	c.emitLocalGet(b)
+	c.emitLocalGet(a)
+	c.emitLocalGet(b)
+	c.code.WriteByte(cmp)
+	c.code.WriteByte(0x1B) // select
+	return nil
+}
+
 func (c *fnCompiler) emitCall(v *ir.Call) error {
+	if _, resolved := c.mctx.funcIndices[v.FuncName]; !resolved {
+		if op := mathcall.Builtin(v); op != "" {
+			return c.emitScalarMath(op, v)
+		}
+	}
 	if handled, err := c.emitPrimitiveCall(v); handled || err != nil {
 		return err
 	}
@@ -3352,59 +3418,6 @@ func (c *fnCompiler) emitCall(v *ir.Call) error {
 		}
 		if v.Ty.Kind != ir.TypeVoid {
 			c.emitI32Const(0)
-		}
-		return nil
-	case "math::sqrt", "math::abs":
-		if len(v.Args) != 1 {
-			return fmt.Errorf("%s expects 1 arg", v.FuncName)
-		}
-		dstTy := v.Ty
-		if !dstTy.IsFloat() {
-			dstTy = ir.TyF32
-		}
-		if err := c.emitExprCoerced(v.Args[0], dstTy); err != nil {
-			return err
-		}
-		if dstTy.Kind == ir.TypeF64 {
-			if v.FuncName == "math::sqrt" {
-				c.code.WriteByte(0x9F)
-			} else {
-				c.code.WriteByte(0x99)
-			}
-		} else {
-			if v.FuncName == "math::sqrt" {
-				c.code.WriteByte(0x91)
-			} else {
-				c.code.WriteByte(0x8B)
-			}
-		}
-		return nil
-	case "math::min", "math::max":
-		if len(v.Args) != 2 {
-			return fmt.Errorf("%s expects 2 args", v.FuncName)
-		}
-		dstTy := v.Ty
-		if !dstTy.IsFloat() {
-			dstTy = ir.TyF32
-		}
-		if err := c.emitExprCoerced(v.Args[0], dstTy); err != nil {
-			return err
-		}
-		if err := c.emitExprCoerced(v.Args[1], dstTy); err != nil {
-			return err
-		}
-		if dstTy.Kind == ir.TypeF64 {
-			if v.FuncName == "math::min" {
-				c.code.WriteByte(0xA4)
-			} else {
-				c.code.WriteByte(0xA5)
-			}
-		} else {
-			if v.FuncName == "math::min" {
-				c.code.WriteByte(0x96)
-			} else {
-				c.code.WriteByte(0x97)
-			}
 		}
 		return nil
 	}

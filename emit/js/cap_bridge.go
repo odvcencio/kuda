@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/odvcencio/kuda/emit/wasm32"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -572,6 +573,15 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 	w("  };")
 
 	w("  const imports = {")
+	if wasmMod != nil {
+		if ops := wasm32.HostMathImports(wasmMod); len(ops) > 0 {
+			w("    %q: Object.freeze({", wasm32.HostMathModule)
+			for _, op := range ops {
+				w("      %s: Math.%s,", op, op)
+			}
+			w("    }),")
+		}
+	}
 	w("    p9: Object.freeze({ open: p9Open, write: p9Write, clunk: releaseFid, close: releaseFid }),")
 	if hasNav {
 		w("    p9_nav: Object.freeze({ open: navOpen, ctl: navCtl, close: releaseFid }),")
@@ -591,6 +601,9 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 			mName := ex.ImportMod
 			if mName == "" {
 				mName = "env"
+			}
+			if mName == wasm32.HostMathModule {
+				return "", nil, fmt.Errorf("emit/js: %q is reserved for scalar math imports", mName)
 			}
 			if mName == "p9" || mName == "p9_nav" || mName == "p9_dom" || mName == "p9_gpu" {
 				continue

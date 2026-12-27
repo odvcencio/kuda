@@ -79,7 +79,8 @@ func EmitFreestandingC23(mod *ir.Module, opts FreestandingOptions) ([]byte, erro
 	}
 
 	e := &emitter{
-		mod: workMod,
+		mod:          workMod,
+		freestanding: true,
 		opts: Options{
 			EmitLineDirectives: opts.EmitLineDirectives,
 			EmitMainWrapper:    false,

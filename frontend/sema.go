@@ -3458,60 +3458,64 @@ func (c *checker) evalConstInt(e Expr) (int64, bool) {
 	return cv.i64, true
 }
 
-// Untyped literals take their precision from the other operand, then the
-// surrounding expression, then f64. Explicit f64 inputs promote the result.
-func (c *checker) checkMathCall(name string, arity int, ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) ir.Type {
+func (c *checker) checkMathCall(scope, name string, arity int, ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) ir.Type {
 	if len(ex.Args) != arity {
 		c.errf(ex.Pos, "KD2040", "", "%s expects %d argument(s), got %d", name, arity, len(ex.Args))
 	}
 	result := ir.TyInvalid
+	allInts := true
 	for i, arg := range ex.Args {
-		if mathLiteral(arg) {
+		if literal, integer := mathLiteral(arg); literal {
+			allInts = allInts && integer
 			continue
 		}
 		t := c.checkExpr(arg, ctx, expected)
-		if !t.IsFloat() {
-			if t.Kind != ir.TypeInvalid {
-				c.errf(arg.ExprPos(), "KD2015", "", "argument %d of %s must be f32 or f64, got %s", i+1, name, t)
-			}
-			continue
-		}
-		if !result.IsFloat() || t.Kind == ir.TypeF64 {
-			result = t
+		var ok bool
+		result, ok = mathcall.Promote(scope, name, result, t)
+		if !ok && t.Kind != ir.TypeInvalid {
+			c.errf(arg.ExprPos(), "KD2015", "", "invalid type %s for argument %d of %s", t, i+1, name)
 		}
 	}
-	if !result.IsFloat() {
-		result = ir.TyF64
-		if expected.IsFloat() {
-			result = expected
-		}
+	if result.Kind == ir.TypeInvalid {
+		result = mathcall.LiteralType(scope, name, expected, allInts)
 	}
-	for _, arg := range ex.Args {
-		if mathLiteral(arg) {
-			c.checkExpr(arg, ctx, result)
+	for i, arg := range ex.Args {
+		if literal, _ := mathLiteral(arg); literal {
+			t := c.checkExpr(arg, ctx, result)
+			c.checkAssignable(arg.ExprPos(), result, t, fmt.Sprintf("argument %d of %s", i+1, name))
 		}
 	}
 	return result
 }
 
-func mathLiteral(e Expr) bool {
+func mathLiteral(e Expr) (literal, integer bool) {
 	switch a := e.(type) {
 	case *IntLitExpr:
-		return a.Suffix == ""
+		return a.Suffix == "", true
 	case *FloatLitExpr:
-		return a.Suffix == ""
+		return a.Suffix == "", false
 	case *UnaryExpr:
-		return a.Op == "-" && mathLiteral(a.Operand)
+		if a.Op == "-" {
+			return mathLiteral(a.Operand)
+		}
 	case *ParenExpr:
 		return mathLiteral(a.Inner)
 	}
-	return false
+	return false, false
 }
 
 func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) (ir.Type, int, bool) {
 	full := sc.FullName()
 	if arity := mathcall.Arity(sc.Scope, sc.Name); arity != 0 {
-		return c.checkMathCall(sc.Name, arity, ex, ctx, expected), 0, true
+		for _, imp := range c.cf.File.Imports {
+			if imp.Alias == sc.Scope {
+				// Standalone Compile leaves imports unresolved. Keep their
+				// real scope so the backend cannot mistake one for math.
+				c.cf.CallTargets[ex] = strings.ReplaceAll(imp.Path, ".", "::") + "::" + sc.Name
+				return ir.TyInvalid, 0, false
+			}
+		}
+		return c.checkMathCall(sc.Scope, sc.Name, arity, ex, ctx, expected), 0, true
 	}
 	switch full {
 	case "str::eq", "str::starts_with", "str::contains":
@@ -4328,6 +4332,12 @@ func (c *checker) checkDirectBuiltinCall(id *IdentExpr, ex *CallExpr, ctx *fnChe
 			}
 		}
 		return ir.TyUsize, 0, true
+	}
+	if arity := mathcall.Arity("", id.Name); arity != 0 {
+		if c.isImportedItem(id.Name) {
+			return ir.TyInvalid, 0, false
+		}
+		return c.checkMathCall("", id.Name, arity, ex, ctx, expected), 0, true
 	}
 	if normalizeGradMathName(id.Name) != "" {
 		retTy := ir.TyF64

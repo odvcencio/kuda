@@ -365,8 +365,9 @@ func sanitizeGoIdent(s string, exported bool) string {
 		runes[0] = unicode.ToLower(runes[0])
 	}
 	res := string(runes)
-	// A parameter named math would mask the generated math package import.
-	if strings.TrimRight(res, "_") == "math" {
+	// Keep parameters and locals from masking generated scalar math calls.
+	switch strings.TrimRight(res, "_") {
+	case "math", "min", "max":
 		return res + "_"
 	}
 	switch res {

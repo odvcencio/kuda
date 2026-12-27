@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -222,6 +223,9 @@ func (cg *codegen) collectReachable() {
 			scanExpr(ex.Obj)
 		case *ir.Call:
 			cg.noteCallFeature(ex.FuncName)
+			if op := cg.scalarMath(ex); op != "" && op != "min" && op != "max" {
+				cg.feat.math = true
+			}
 			if !ex.IsExtern {
 				enqueue(ex.FuncName)
 			}
@@ -2675,6 +2679,13 @@ func (fe *fnEmit) emitMathBinary(x *ir.MathBinary, depth int) (string, error) {
 	}
 }
 
+func (cg *codegen) scalarMath(x *ir.Call) string {
+	if cg.funcs[x.FuncName] != nil || cg.externs[x.FuncName] != nil {
+		return ""
+	}
+	return mathcall.Builtin(x)
+}
+
 func (fe *fnEmit) emitCall(x *ir.Call, depth int) (string, error) {
 	args := make([]string, len(x.Args))
 	for i, a := range x.Args {
@@ -2965,6 +2976,21 @@ func (fe *fnEmit) emitCall(x *ir.Call, depth int) (string, error) {
 			args[i] = fe.coerce(fn.Params[i].Type, x.Args[i].Type(), args[i], depth)
 		}
 		return fmt.Sprintf("kdFn_%s(%s)", sanitizeIdent(fn.Name), strings.Join(args, ", ")), nil
+	}
+	if op := fe.cg.scalarMath(x); op != "" {
+		ty := fe.cg.goType(x.Ty)
+		if op == "min" || op == "max" {
+			return fmt.Sprintf("%s(%s(%s), %s(%s))", op, ty, args[0], ty, args[1]), nil
+		}
+		for i, arg := range args {
+			args[i] = "float64(" + arg + ")"
+		}
+		fn := strings.ToUpper(op[:1]) + op[1:]
+		call := "math." + fn + "(" + strings.Join(args, ", ") + ")"
+		if x.Ty.Kind == ir.TypeF32 {
+			call = "float32(" + call + ")"
+		}
+		return call, nil
 	}
 
 	return fe.cg.zeroVal(x.Ty), nil

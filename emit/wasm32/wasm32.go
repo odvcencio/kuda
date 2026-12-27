@@ -11,6 +11,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -603,6 +604,30 @@ func cloneEnumDef(ed *ir.EnumDef) *ir.EnumDef {
 	return &cp
 }
 
+// HostMathModule supplies operations missing from the Wasm instruction set.
+// One f64 signature per operation serves both precisions, including mixed calls.
+const HostMathModule = "kuda:math"
+
+// HostMathImports returns the scalar host operations needed by a module
+// after target-specific dead-code elimination, in Wasm import order.
+func HostMathImports(mod *ir.Module) []string {
+	var ops []string
+	for _, ex := range synthesizeImplicitExterns(mod)[len(mod.Externs):] {
+		if ex.ImportMod == HostMathModule {
+			ops = append(ops, ex.ImportName)
+		}
+	}
+	return ops
+}
+
+func hostMathSymbol(op string) string {
+	switch op {
+	case "sin", "cos", "tan", "hypot":
+		return HostMathModule + "/" + op
+	}
+	return ""
+}
+
 func synthesizeImplicitExterns(mod *ir.Module) []*ir.ExternDecl {
 	out := make([]*ir.ExternDecl, 0, len(mod.Externs))
 	known := make(map[string]bool, len(mod.Externs)+len(mod.Funcs))
@@ -681,6 +706,20 @@ func synthesizeImplicitExterns(mod *ir.Module) []*ir.ExternDecl {
 				walkE(a)
 			}
 			if known[ex.FuncName] || isBuiltinCall(ex.FuncName) {
+				return
+			}
+			if op := mathcall.Builtin(ex); op != "" {
+				if sym := hostMathSymbol(op); sym != "" && !known[sym] {
+					known[sym] = true
+					params := make([]ir.Local, len(ex.Args))
+					for i := range params {
+						params[i] = ir.Local{ID: i, Type: ir.TyF64}
+					}
+					out = append(out, &ir.ExternDecl{
+						Name: sym, ImportMod: HostMathModule, ImportName: op,
+						Params: params, Ret: ir.TyF64,
+					})
+				}
 				return
 			}
 			if p9Sym, p9Name, p9Params, ok := implicitP9Import(ex.FuncName); ok {
