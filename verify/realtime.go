@@ -105,9 +105,9 @@ func VerifyRealtime(mod *ir.Module) (*RealtimeReport, error) {
 	checked := map[string]bool{}
 	for _, root := range roots {
 		type summary struct {
-			peak    int64
-			next    string
-			fs, net bool
+			peak              int64
+			next              string
+			fs, net, blocking bool
 		}
 		done := map[string]summary{}
 		active := map[string]bool{}
@@ -138,6 +138,7 @@ func VerifyRealtime(mod *ir.Module) (*RealtimeReport, error) {
 			sort.Strings(children)
 			for _, child := range children {
 				c := visit(child)
+				s.blocking = s.blocking || c.blocking
 				s.fs, s.net = s.fs || c.fs, s.net || c.net
 				peak := satAdd64(satAdd64(n.frame, n.edges[child]), c.peak)
 				if peak > s.peak && c.peak != 0 {
@@ -149,9 +150,15 @@ func VerifyRealtime(mod *ir.Module) (*RealtimeReport, error) {
 			for effect := range n.effects {
 				report(path, effect)
 			}
+			s.blocking = s.blocking || n.effects[rtBlock]
 			s.fs, s.net = s.fs || n.effects[rtFS], s.net || n.effects[rtNet]
 			for _, u := range n.fn.Uses {
 				switch rtCapability(u.Path) {
+				case rtBlock:
+					if !s.blocking {
+						report(path, rtBlock)
+						s.blocking = true
+					}
 				case rtFS:
 					if !s.fs {
 						report(path, rtFS)
@@ -188,6 +195,8 @@ func rtCapability(path string) string {
 	switch {
 	case path == "/fs" || strings.HasPrefix(path, "/fs/"):
 		return rtFS
+	case path == "/rand" || strings.HasPrefix(path, "/rand/"):
+		return rtBlock
 	case path == "/net" || strings.HasPrefix(path, "/net/"):
 		return rtNet
 	}
@@ -242,7 +251,7 @@ func (s *rtScan) call(c *ir.Call, live int64) {
 		reason = rtSpawn
 	case "runtime.init", "runtime.ensure_init", "__runtime_init", "__kuda_init", "pthread_once", "sync.once", "lazy.init":
 		reason = rtInit
-	case "sleep", "usleep", "nanosleep", "poll", "epoll_wait", "select", "wait", "syscall", "read", "write", "open", "fopen", "fread", "fwrite", "printf", "print", "println", "eprint", "eprintln", "timeout", "rand.u64", "mem.rss_bytes":
+	case "sleep", "usleep", "nanosleep", "poll", "epoll_wait", "select", "wait", "syscall", "read", "write", "open", "fopen", "fread", "fwrite", "printf", "print", "println", "eprint", "eprintln", "timeout", "rand.u64", "rand.fill", "sys.rand.fill", "mem.rss_bytes":
 		reason = rtBlock
 	case "accept", "connect", "recv", "send", "socket":
 		reason = rtNet

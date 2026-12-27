@@ -604,3 +604,90 @@ int main(int argc, char **argv) {
     return 0;
 }
 `
+
+func TestNetPrimitivesABI(t *testing.T) {
+	if _, err := c23.FindFTLC(); err != nil {
+		t.Skip(err)
+	}
+	const src = `pkg probe
+func main() -> i32 uses /net:rw, /rand:ro {
+    var buf: [32]u8
+    var peer: [64]u8
+    var fds: [2]i32
+    var events: [2]u16
+    var ready: [2]u16
+    let a = net.dial_timeout("[:::1]:80", 1)
+    let b = net.write_timeout(-1, b"abc", 1)
+    let c = net.shutdown(-1, 3)
+    let d = net.peer_addr(-1, peer[..])
+    let e = net.udp_bind("::1:0")
+    let f = net.udp_send_to(-1, "[::1]:80", b"hello")
+    let g = net.udp_recv_from(-1, buf[..], peer[..], 1)
+    let h = net.poll(fds[..], events[0..1], ready[..], 1)
+    let i = rand.fill(buf[..])
+    if a.err != 22 || b.err != 9 || c.err != 22 || d.err != 9 { return 1 }
+    if e.err != 22 || f.err != 9 || g.err != 9 || h.err != 22 { return 2 }
+    if i.err != 0 { return 3 }
+    fds[0] = -1
+    fds[1] = -1
+    let wait = net.poll(fds[..], events[..], ready[..], 1)
+    if wait.err != 0 || ready[0] != 0 || ready[1] != 0 { return 4 }
+    return 0
+}
+`
+	mod, diags, err := frontend.Compile("net_abi.kd", []byte(src))
+	if err != nil {
+		t.Fatal(frontend.RenderDiagnostics([]byte(src), diags))
+	}
+	run, err := c23.Run(t.Context(), mod, c23.BuildOptions{OutputPath: filepath.Join(t.TempDir(), "probe"), OptLevel: "-O3", NoCache: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.ExitCode != 0 || !run.Build.AllZeroAlloc {
+		t.Fatalf("exit=%d zero alloc=%v", run.ExitCode, run.Build.AllZeroAlloc)
+	}
+}
+
+// With one worker, a blocking poll would wake before the other branch
+// could increment the counter. Negative descriptors are ignored by poll.
+func TestNetPollYieldsWorker(t *testing.T) {
+	if _, err := c23.FindFTLC(); err != nil {
+		t.Skip(err)
+	}
+	const src = `pkg poll_fiber
+func wait() -> i32 uses /net:stat {
+    var fd: [2]i32
+    var ev: [2]u16
+    var ready: [2]u16
+    fd[0] = -1
+    fd[1] = -1
+    let r = net.poll(fd[..],ev[..],ready[..],25)
+    return r.err
+}
+func main() -> i32 uses /net:stat {
+    var count: i64 = 0
+    var a: i32 = 1
+    var b: i32 = 1
+    par {
+        {
+            atomic.add_i64(&mut count,1)
+            let err = wait()
+            if atomic.load_i64(&count) == 2 { a = err }
+        }
+        {
+            atomic.add_i64(&mut count,1)
+            let err = wait()
+            if atomic.load_i64(&count) == 2 { b = err }
+        }
+    }
+    return a+b
+}
+`
+	opts := c23.DefaultOptions()
+	opts.UseFibers = true
+	opts.FiberWorkers = 1
+	run := compileAndRunKDWithOpts(t, "poll_fiber.kd", src, opts)
+	if run.ExitCode != 0 || !run.Build.AllZeroAlloc {
+		t.Fatalf("exit=%d, zero alloc=%t", run.ExitCode, run.Build.AllZeroAlloc)
+	}
+}

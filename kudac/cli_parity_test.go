@@ -671,7 +671,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 	const workspace = "examples/workspace_demo/main.kd"
 	var checkFailed, lintFailed, warnings, verifyFailed, canonical, exact int
 	nativeEmit := []string{"stdlib/decimal.kd", "stdlib/math3d.kd", "stdlib/pqc.kd", "stdlib/sci.kd"}
-	goLink := []string{"examples/concurrent_pipeline.kd", "examples/hello_cell.kd", "examples/phase14_maturity.kd", "examples/primitives_showcase.kd", "examples/systems_showcase.kd", "examples/wc_script.kd"}
+	goLink := []string{workspace, "examples/workspace_demo/math.kd", "examples/kdgrep/main.kd", "examples/concurrent_pipeline.kd", "examples/hello_cell.kd", "examples/phase14_maturity.kd", "examples/primitives_showcase.kd", "examples/systems_showcase.kd", "examples/wc_script.kd"}
 	var lowerFailures, goFailures []string
 	n.stats = make(map[string]*cliMeasurement)
 	g.stats = make(map[string]*cliMeasurement)
@@ -792,12 +792,9 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			r := g.want(t, 1, args...)
 			reason := "no definition of 'main'"
 			switch name {
-			case workspace:
-				r.codes(t, "KD2002", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005")
-				reason = "unknown struct"
 			case "examples/gopkg_kernel.kd":
 				reason = "unsupported SimdOp"
-			case "examples/fsm_tx.kd", "examples/kdgrep/main.kd":
+			case "examples/fsm_tx.kd":
 				reason = "undeclared identifier"
 			}
 			if !strings.Contains(r.stderr, reason) {

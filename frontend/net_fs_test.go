@@ -10,7 +10,7 @@ import (
 	"github.com/odvcencio/kuda/ir"
 )
 
-func TestNetAndDurableFSAll22SignaturesAndIRNames(t *testing.T) {
+func TestNetAndDurableFSAllSignaturesAndIRNames(t *testing.T) {
 	const src = `pkg net_fs_ok
 
 func exercise_net(addr: str) ! uses /net/tcp:rw {
@@ -29,6 +29,23 @@ func exercise_net(addr: str) ! uses /net/tcp:rw {
     net.close(tfd)
     net.close(cfd)
     net.close(lfd)
+}
+
+func exercise_io(fd: i32, addr: str) ! uses /net:rw, /rand:ro {
+    var buf: [16]u8
+    var peer: [64]u8
+    var fds: [2]i32
+    var events: [2]u16
+    var ready: [2]u16
+    let _a: i32 = net.dial_timeout(addr, 10)?
+    let _b: usize = net.write_timeout(fd, b"abc", 10)?
+    let _c: i32 = net.shutdown(fd, 1)?
+    let _d: usize = net.peer_addr(fd, peer[..])?
+    let _e: i32 = net.udp_bind(addr)?
+    let _f: usize = net.udp_send_to(fd, addr, b"hello")?
+    let _g: usize = net.udp_recv_from(fd, buf[..], peer[..], 10)?
+    let _h: usize = net.poll(fds[..], events[..], ready[..], 10)?
+    let _i: usize = rand.fill(buf[..])?
 }
 
 func exercise_net_ro(fd: i32) ! uses /net/tcp:ro {
@@ -92,8 +109,10 @@ func exercise_fs_ro(path: str) ! uses /fs:ro {
 		t.Fatalf("check.CheckPath failed: err=%v diags=%+v", cerr, cres.Diagnostics)
 	}
 
-	// Confirm all 22 canonical IR builtin names are lowered with IsExtern == false.
+	// Confirm all canonical IR builtin names are lowered with IsExtern == false.
 	wantCalls := map[string]bool{
+		"net::dial_timeout": false, "net::write_timeout": false, "net::shutdown": false, "net::peer_addr": false,
+		"net::udp_bind": false, "net::udp_send_to": false, "net::udp_recv_from": false, "net::poll": false, "rand::fill": false,
 		"net::listen": false, "net::local_port": false, "net::accept": false, "net::accept_timeout": false,
 		"net::dial": false, "net::read": false, "net::read_timeout": false, "net::write": false, "net::close": false,
 		"fs::open_append": false, "fs::open_rw": false, "fs::open_ro": false, "fs::pread": false, "fs::pwrite": false,
@@ -163,6 +182,8 @@ func TestNetAndDurableFSCapabilityFailClosedParity(t *testing.T) {
 		name string
 		src  string
 	}{
+		{"rand_fill_no_cap", "pkg n\nfunc F() ! { var b: [8]u8; let _n = rand.fill(b[..])? }\n"},
+		{"udp_tcp_only", "pkg n\nfunc F() ! uses /net/tcp:rw { let _fd = net.udp_bind(\"[::1]:0\")? }\n"},
 		{"net_listen_no_cap", "pkg n\nfunc F() ! {\n    let _fd = net.listen(\"127.0.0.1:0\")?\n}\n"},
 		{"net_listen_ro_denied", "pkg n\nfunc F() ! uses /net/tcp:ro {\n    let _fd = net.listen(\"127.0.0.1:0\")?\n}\n"},
 		{"net_accept_wo_denied", "pkg n\nfunc F(fd: i32) ! uses /net/tcp:wo {\n    let _c = net.accept(fd)?\n}\n"},
@@ -308,5 +329,26 @@ func f(flag: bool) -> i32 {
 	}
 	if !sawKD3005 || !sawKD3001 {
 		t.Fatalf("expected both KD3005 (outer immutable x) and KD3001 (outer @soa pts) after inner block exit, got: %+v", cres.Diagnostics)
+	}
+}
+
+func TestNativeIORejectsWrongArguments(t *testing.T) {
+	for _, body := range []string{
+		"rand.fill(b\"read only\")", "net.peer_addr(0,b\"read only\")",
+		"net.udp_recv_from(0,buf[..],b\"read only\",0)", "net.poll(buf[..],ev[..],ev[..],0)",
+		"net.dial_timeout(\"[::1]:80\")", "net.write_timeout(1,b\"x\",false)",
+	} {
+		src := []byte("pkg bad\nfunc F() uses /rand:ro, /net:rw { var buf: [8]u8; var ev: [8]u16; let x = " + body + " }\n")
+		if _, ds, err := frontend.Compile("bad.kd", src); err == nil || !(hasDiagCode(ds, "KD2015") || hasDiagCode(ds, "KD2040")) {
+			t.Errorf("%s: %v", body, ds)
+		}
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "bad.kd"), src, 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, res, err := check.CheckPath(dir)
+		if err != nil || len(res.Diagnostics) == 0 {
+			t.Errorf("check accepted %s (%v)", body, err)
+		}
 	}
 }

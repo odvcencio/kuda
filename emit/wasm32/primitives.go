@@ -7,7 +7,24 @@ import (
 	"github.com/odvcencio/kuda/ir"
 )
 
+// Native descriptor operations have no ambient WASM host. Explicitly
+// declared imports still take precedence over these freestanding stubs.
+func isNativeIO(name string) bool {
+	switch name {
+	case "net::listen", "net::local_port", "net::accept", "net::accept_timeout",
+		"net::dial", "net::dial_timeout", "net::read", "net::read_timeout",
+		"net::write", "net::write_timeout", "net::shutdown", "net::peer_addr",
+		"net::udp_bind", "net::udp_send_to", "net::udp_recv_from", "net::poll",
+		"net::close", "rand::fill":
+		return true
+	}
+	return false
+}
+
 func isPrimitiveCall(name string) bool {
+	if isNativeIO(name) {
+		return true
+	}
 	if strings.HasSuffix(name, ".is_some") ||
 		strings.HasSuffix(name, ".is_none") ||
 		strings.HasSuffix(name, ".unwrap_or") {
@@ -70,6 +87,24 @@ func (c *fnCompiler) emitP9MountBind(sym string, src, dst, flags ir.Expr) error 
 
 func (c *fnCompiler) emitPrimitiveCall(v *ir.Call) (bool, error) {
 	name := v.FuncName
+	if _, resolved := c.mctx.funcIndices[name]; !resolved && isNativeIO(name) {
+		// Evaluate even unused arguments for their effects and traps.
+		for _, a := range v.Args {
+			if err := c.emitExpr(a); err != nil {
+				return true, err
+			}
+			c.code.WriteByte(0x1a) // drop
+		}
+		if name != "net::close" {
+			// Narrow result ABI: low word errno, high word value.
+			result := int64(95)
+			if v.Ty.Elem != nil && v.Ty.Elem.Kind == ir.TypeI32 {
+				result |= -1 << 32
+			}
+			c.emitI64Const(result)
+		}
+		return true, nil
+	}
 	switch {
 	case name == "none":
 		return true, c.emitExpr(&ir.ConstNull{Ty: v.Ty})
