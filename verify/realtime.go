@@ -199,6 +199,8 @@ func rtCapability(path string) string {
 		return rtBlock
 	case path == "/net" || strings.HasPrefix(path, "/net/"):
 		return rtNet
+	case path == "/proc" || strings.HasPrefix(path, "/proc/"):
+		return rtBlock
 	}
 	return ""
 }
@@ -251,7 +253,7 @@ func (s *rtScan) call(c *ir.Call, live int64) {
 		reason = rtSpawn
 	case "runtime.init", "runtime.ensure_init", "__runtime_init", "__kuda_init", "pthread_once", "sync.once", "lazy.init":
 		reason = rtInit
-	case "sleep", "usleep", "nanosleep", "poll", "epoll_wait", "select", "wait", "syscall", "read", "write", "open", "fopen", "fread", "fwrite", "printf", "print", "println", "eprint", "eprintln", "timeout", "rand.u64", "rand.fill", "sys.rand.fill", "mem.rss_bytes":
+	case "sleep", "usleep", "nanosleep", "poll", "epoll_wait", "select", "wait", "syscall", "read", "write", "open", "fopen", "fread", "fwrite", "printf", "print", "println", "eprint", "eprintln", "timeout", "rand.u64", "rand.fill", "sys.rand.fill", "mem.rss_bytes", "proc.run", "sys.proc.run":
 		reason = rtBlock
 	case "accept", "connect", "recv", "send", "socket":
 		reason = rtNet

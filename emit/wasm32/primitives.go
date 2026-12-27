@@ -15,7 +15,7 @@ func isNativeIO(name string) bool {
 		"net::dial", "net::dial_timeout", "net::read", "net::read_timeout",
 		"net::write", "net::write_timeout", "net::shutdown", "net::peer_addr",
 		"net::udp_bind", "net::udp_send_to", "net::udp_recv_from", "net::poll",
-		"net::close", "rand::fill":
+		"net::close", "rand::fill", "proc::run":
 		return true
 	}
 	return false

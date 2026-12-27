@@ -21,6 +21,7 @@ type runtimeFeatures struct {
 	pathScratch   int
 	needDurableFS bool
 	needNetIO     bool
+	needProcExec  bool
 	needAtomics   bool
 	needMmap      bool
 	needBudget    bool
@@ -493,6 +494,9 @@ func emitRuntimePreamble(b *strings.Builder, mod *ir.Module, needSandbox, needCo
 	}
 	if feat.needNetIO {
 		emitNetIORuntime(b)
+	}
+	if feat.needProcExec {
+		emitProcExecRuntime(b)
 	}
 }
 

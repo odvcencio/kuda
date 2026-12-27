@@ -3585,6 +3585,10 @@ func (c *checker) recordBuiltinCapabilityCall(sc *ScopedIdentExpr, args []Expr, 
 		row := NetCapability(sc.Name)
 		row.Pos = pos
 		req = &row
+	case "proc", "sys::proc":
+		row := ProcCapability(sc.Name)
+		row.Pos = pos
+		req = &row
 	}
 	if req != nil && !ctx.scope.hasMountedCap(*req) {
 		ctx.directCaps = append(ctx.directCaps, *req)

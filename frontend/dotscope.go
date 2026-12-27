@@ -16,7 +16,7 @@ var knownDotBuiltinScopes = map[string]bool{
 	"p9": true, "plan9": true, "str": true, "math": true, "simd": true,
 	"std": true, "sys": true, "par": true, "money": true, "wire": true,
 	"fmt": true, "opt": true, "raw": true, "ffi": true, "mmio": true,
-	"asm": true, "gpu": true, "dom": true, "net": true, "crypto": true,
+	"asm": true, "gpu": true, "dom": true, "net": true, "proc": true, "crypto": true,
 	"http": true, "json": true, "csv": true, "sql": true, "sync": true,
 	"time": true, "log": true, "bits": true, "codec": true, "hex": true,
 	"base64": true, "url": true, "utf8": true, "path": true, "buf": true,

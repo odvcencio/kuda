@@ -329,6 +329,7 @@ func Grammar() *gg.Grammar {
 		gg.Str("rw"),
 		gg.Str("ctl"),
 		gg.Str("stat"),
+		gg.Str("exec"),
 		gg.Str("none"),
 	))
 

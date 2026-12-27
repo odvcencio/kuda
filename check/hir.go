@@ -1329,6 +1329,10 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 				row := frontend.NetCapability(e.Name)
 				row.Inferred, row.Pos = true, ir.Pos{Line: line, Col: col}
 				*uses = append(*uses, row)
+			case "proc", "sys.proc":
+				row := frontend.ProcCapability(e.Name)
+				row.Inferred, row.Pos = true, ir.Pos{Line: line, Col: col}
+				*uses = append(*uses, row)
 			}
 		}
 	case "field_expr":

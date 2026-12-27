@@ -27,6 +27,14 @@ func NetCapability(name string) ir.UsesRow {
 	return ir.UsesRow{Path: path, Mode: mode}
 }
 
+// ProcCapability returns the minimal Plan 9 capability required by a proc.* builtin.
+func ProcCapability(name string) ir.UsesRow {
+	if name == "run" {
+		return ir.UsesRow{Path: "/proc", Mode: ir.CapExec}
+	}
+	return ir.UsesRow{Path: "/proc", Mode: ir.CapCtl}
+}
+
 var socketBuiltins = map[string]struct {
 	result ir.Type
 	params []ir.Type
@@ -48,6 +56,7 @@ var socketBuiltins = map[string]struct {
 	"net::udp_recv_from":  {ir.TyUsize, []ir.Type{ir.TyI32, ir.TySliceMutU8, ir.TySliceMutU8, ir.TyU32}},
 	"net::poll":           {ir.TyUsize, []ir.Type{ir.SliceOf(ir.TyI32, false), ir.SliceOf(ir.TyU16, false), ir.SliceOf(ir.TyU16, true), ir.TyU32}},
 	"rand::fill":          {ir.TyUsize, []ir.Type{ir.TySliceMutU8}},
+	"proc::run":           {ir.TyI32, []ir.Type{ir.TyStr, ir.SliceOf(ir.TyStr, false), ir.TySliceU8, ir.TySliceMutU8, ir.RefOf(ir.TyUsize, true), ir.TyI32}},
 }
 
 // NativeIOSignature exposes the same parameter and result spellings to the
