@@ -68,6 +68,10 @@ func cmdVerify(args []string) (int, error) {
 		return 1, cerr
 	}
 
+	rt, err := verify.VerifyRealtime(mod)
+	if err != nil {
+		return 1, err
+	}
 	concRep := verify.VerifyConcurrency(mod)
 	budgetRep := verify.VerifyResourceBudgets(mod)
 	fsmRep := verify.VerifyFSMs(mod)
@@ -131,13 +135,14 @@ func cmdVerify(args []string) (int, error) {
 	if *asJSON {
 		payload := struct {
 			*verify.ModuleReport
+			Realtime     *verify.RealtimeReport    `json:"realtime,omitempty"`
 			Contracts    *verify.ContractReport    `json:"contracts,omitempty"`
 			Concurrency  *verify.ConcurrencyReport `json:"concurrency,omitempty"`
 			Budgets      *verify.BudgetReport      `json:"budgets,omitempty"`
 			FSMs         *verify.FSMReport         `json:"fsms,omitempty"`
 			ConstantTime *verify.ConstTimeReport   `json:"constant_time,omitempty"`
 		}{
-			ModuleReport: rep,
+			ModuleReport: rep, Realtime: rt,
 			Contracts:    contractRep,
 			Concurrency:  concRep,
 			Budgets:      budgetRep,
@@ -151,6 +156,12 @@ func cmdVerify(args []string) (int, error) {
 		fmt.Println(string(raw))
 	} else {
 		fmt.Print(rep.Format())
+		if rt.CheckedFuncs > 0 {
+			fmt.Printf("realtime: checked=%d violations=%d\n", rt.CheckedFuncs, len(rt.Violations))
+			if !rt.Passed {
+				fmt.Println(rt.Format())
+			}
+		}
 		if rep.Ledger != nil {
 			fmt.Printf("  ledger: static_proven=%d unproven=%d states=%d lasso_violations=%d\n",
 				len(rep.Ledger.ProvenStatic), len(rep.Ledger.UnprovenObligations),
@@ -190,14 +201,14 @@ func cmdVerify(args []string) (int, error) {
 	budgetOK := budgetRep == nil || budgetRep.OK
 	fsmOK := fsmRep == nil || fsmRep.AllVerified
 	ctOK := ctRep == nil || ctRep.Passed
-	hasChecks := len(rep.Reports) > 0 ||
+	hasChecks := rt.CheckedFuncs > 0 || len(rep.Reports) > 0 ||
 		(contractRep != nil && (contractRep.Summary.TotalObligations > 0 || contractRep.Attenuation != nil)) ||
 		(concRep != nil && len(concRep.Functions) > 0) ||
 		(fsmRep != nil && len(fsmRep.FSMs) > 0) ||
 		(ctRep != nil && ctRep.CheckedFuncs > 0) ||
 		hasDeclaredBudget ||
 		(budgetRep != nil && len(budgetRep.Violations) > 0)
-	if rep.Failed > 0 || !contractsOK || !concOK || !budgetOK || !fsmOK || !ctOK || !hasChecks {
+	if !rt.Passed || rep.Failed > 0 || !contractsOK || !concOK || !budgetOK || !fsmOK || !ctOK || !hasChecks {
 		return 1, nil
 	}
 	return 0, nil

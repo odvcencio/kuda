@@ -347,8 +347,16 @@ func (p *parser) parseAnnotatedItem(f *File, n *gts.Node) {
 		d := p.parseExternDecl(n, decl, attrs)
 		f.Externs = append(f.Externs, d)
 		f.Decls = append(f.Decls, d)
-	case "fn_decl":
+	case "fn_decl", "bench_decl":
 		d := p.parseFnDecl(n, decl, attrs)
+		if p.w.Type(decl) == "bench_decl" {
+			d.BenchName = unquoteString(d.Name)
+			if d.BenchName == "" {
+				p.addErr(decl, "KD8208", "A benchmark needs a name", "Use a nonempty benchmark description.")
+			}
+			d.Name = fmt.Sprintf("__bench_%x", d.BenchName)
+			d.Pub = false
+		}
 		f.Funcs = append(f.Funcs, d)
 		f.Decls = append(f.Decls, d)
 	case "suite_decl":

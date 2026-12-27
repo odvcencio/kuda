@@ -383,6 +383,7 @@ func (d *ExternDecl) DeclPos() ir.Pos    { return d.Pos }
 func (d *ExternDecl) DeclEndPos() ir.Pos { return d.EndPos }
 
 type FnDecl struct {
+	BenchName      string // nonempty for a named benchmark (private harness entry)
 	Pos            ir.Pos
 	EndPos         ir.Pos
 	Attrs          []Attr

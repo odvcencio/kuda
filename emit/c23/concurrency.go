@@ -822,6 +822,9 @@ func (e *emitter) workerBody(stmts []ir.Stmt, refs, ptrs map[int]string, prefix 
 	e.captureMap, e.captureRawPtr, e.chanSlots, e.chanOrderFn = refs, ptrs, chByID, chOrder
 	e.deferStk, e.inParWorker, e.scopeRootStmts, e.altRRDecls = nil, true, stmts, nil
 	var body strings.Builder
+	if e.opts.Observe {
+		fmt.Fprintf(&body, "%sKD_OBSERVE(%d);\n", indentStr(depth), e.observe(e.curFunc.Pos))
+	}
 	err = e.emitStmts(&body, stmts, depth)
 	return body.String(), chOrder, e.altRRDecls, err
 }

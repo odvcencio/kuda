@@ -638,7 +638,7 @@ func nodeDeclKind(typ string) (DeclKind, bool) {
 		return KindAlias, true
 	case "extern_decl":
 		return KindExtern, true
-	case "fn_decl":
+	case "fn_decl", "bench_decl":
 		return KindFn, true
 	case "test_decl":
 		return KindTest, true
@@ -676,6 +676,9 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 		NameLine: nLine, NameCol: nCol,
 	}
 
+	if w.Type(declNode) == "bench_decl" {
+		d.Attrs = append(d.Attrs, "@bench")
+	}
 	// Extract attributes (@wire(size=N), @derive(...), @repr(...), @target(...))
 	for i := 0; i < item.NamedChildCount(); i++ {
 		ac := item.NamedChild(i)

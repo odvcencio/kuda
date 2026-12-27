@@ -14,6 +14,7 @@ import (
 
 func cmdMCP(args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	bench := fs.Bool("allow-benchmarks", false, "allow native benchmark execution in a trusted workspace")
 	workspace := fs.String("workspace", ".", "workspace directory for relative paths and kuda://spec")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -22,8 +23,8 @@ func cmdMCP(args []string) error {
 	srv := mcp.NewServer(mcp.Options{
 		Name:         "kuda",
 		Version:      pkg.CompilerVersion,
-		WorkspaceDir: *workspace,
-		FTLCPath:     ftlcPath,
+		WorkspaceDir: *workspace, AllowBenchmarks: *bench,
+		FTLCPath: ftlcPath,
 		DoctorFunc: func() (any, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()

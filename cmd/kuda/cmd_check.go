@@ -294,6 +294,8 @@ func writeJUnitFile(path, suiteName string, reports []verify.ProofReport, elapse
 
 func cmdTest(args []string) (int, error) {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	var perf measurementFlags
+	perf.flags(fs)
 	seed := fs.Uint64("seed", 1, "deterministic seed for test/verify blocks")
 	trials := fs.Int("trials", 32, "property trials per verify block")
 	filter := fs.String("filter", "", "regex filter for test/verify names")
@@ -325,6 +327,9 @@ func cmdTest(args []string) (int, error) {
 		if err != nil {
 			return 2, fmt.Errorf("invalid --filter regex %q: %w", *filter, err)
 		}
+	}
+	if perf.enabled(fs) {
+		return perf.run(fs, pos, filterRe, suite.Timeout, *locked, *asJSON, suite.ListOnly)
 	}
 	target := "."
 	if len(pos) > 0 {

@@ -105,6 +105,28 @@ func assertions(node any) []*f.AssertStmt {
 	return out
 }
 
+// CheckCompiledTests prevents an instrumented native run from silently
+// dropping assertions or executing cases skipped by the suite evaluator.
+func CheckCompiledTests(file *f.File, filter *regexp.Regexp) error {
+	if filter == nil && len(file.Suites)+len(file.Tables)+len(file.Properties) > 0 {
+		return fmt.Errorf("%s: suites, tables and properties require the default test runner, or select a compiled test with --filter", file.Filename)
+	}
+	for _, d := range file.Verifies {
+		if !d.IsTest || (filter != nil && !filter.MatchString(d.Name)) {
+			continue
+		}
+		if len(assertions(d.Body)) != 0 {
+			return fmt.Errorf("%s: test %q uses expect or reject, which require the default test runner", file.Filename, d.Name)
+		}
+		for _, a := range d.Attrs {
+			if a.Name == "skip" || a.Name == "slow" {
+				return fmt.Errorf("%s: test %q uses @%s, which requires the default test runner", file.Filename, d.Name, a.Name)
+			}
+		}
+	}
+	return nil
+}
+
 func checkOrigins(file *f.File, cases []DiscoveredCase) []diag.Diagnostic {
 	var expected []f.AssertionOrigin
 	var emitted []uint64

@@ -18,6 +18,12 @@ import (
 
 // Options configures deterministic C23 code emission.
 type Options struct {
+	// Observe enables private hooks supplied by the measurement harness only.
+	// Site IDs are 1-based indices into Result.Sites.
+	Observe bool
+	// FactEntry links a test or benchmark as the entrypoint of an
+	// uninstrumented FTLC receipt build. The resulting file is never run.
+	FactEntry string
 	// Durable records and replays external calls through a private KDJ1 journal.
 	Durable bool
 	// Debug preserves repeated statement locations and hides absolute source paths.
@@ -60,7 +66,13 @@ func DefaultOptions() Options {
 }
 
 // Result holds deterministic generated C23 source and emission metadata.
+type Site struct {
+	Function string
+	Pos      ir.Pos
+}
+
 type Result struct {
+	Sites        []Site
 	Source       string
 	SourceSHA256 string
 	CapTable     []ir.UsesRow
@@ -194,7 +206,20 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 	}
 
 	// Emit C `int main(void)` entrypoint wrapper if needed.
-	if opts.EmitMainWrapper {
+	if opts.FactEntry != "" {
+		fn := e.funcsByNam[opts.FactEntry]
+		if fn == nil || len(fn.Params) > 1 || (len(fn.Params) == 1 && fn.Params[0].Type != ir.TyUsize) {
+			return nil, fmt.Errorf("invalid measurement entrypoint %q", opts.FactEntry)
+		}
+		name := e.funcCNames[opts.FactEntry]
+		fmt.Fprintf(&b, "int main(void) { __typeof__(&%s) volatile entry = &%s; ", name, name)
+		if len(fn.Params) == 1 {
+			b.WriteString("volatile size_t n = 1; (void)entry(n);")
+		} else {
+			b.WriteString("(void)entry();")
+		}
+		b.WriteString(" return 0; }\n")
+	} else if opts.EmitMainWrapper {
 		e.emitMainWrapper(&b)
 	}
 	b.WriteString("#pragma GCC diagnostic pop\n")
@@ -202,6 +227,7 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 	src := b.String()
 	sum := sha256.Sum256([]byte(src))
 	return &Result{
+		Sites:        e.sites,
 		Source:       src,
 		SourceSHA256: hex.EncodeToString(sum[:]),
 		CapTable:     e.capTable,
@@ -211,6 +237,7 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 }
 
 type emitter struct {
+	sites        []Site
 	mod          *ir.Module
 	opts         Options
 	freestanding bool
@@ -1562,6 +1589,14 @@ func (e *emitter) emitFuncForwardDecls(b *strings.Builder) {
 	}
 }
 
+func (e *emitter) observe(pos ir.Pos) int {
+	if pos.File == "" {
+		pos.File = e.mod.SourceFile
+	}
+	e.sites = append(e.sites, Site{e.curFunc.Name, pos})
+	return len(e.sites)
+}
+
 func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 	e.curFunc = fn
 	e.deferStk = nil
@@ -1639,6 +1674,16 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 	}
 
 	// Declare stack-backed channel slots and all non-param locals zero-initialized up front.
+	if e.opts.Observe {
+		site := e.observe(fn.Pos)
+		fmt.Fprintf(b, "    KD_OBSERVE(%d);\n", site)
+		for _, attr := range fn.Attrs {
+			if attr == "realtime" || strings.HasPrefix(attr, "performance(") {
+				fmt.Fprintf(b, "    KD_TIMED(%d);\n", site)
+				break
+			}
+		}
+	}
 	e.emitChanSlotDecls(b, chOrder, 1)
 	for _, l := range fn.Locals {
 		if l.Type.Kind == ir.TypeVoid {
@@ -1851,6 +1896,9 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 	}
 	e.emitLineDirective(b, st.StmtPos())
 	ind := indentStr(depth)
+	if e.opts.Observe && st.StmtPos().Line > 0 {
+		fmt.Fprintf(b, "%sKD_LINE(%d);\n", ind, e.observe(st.StmtPos()))
+	}
 
 	switch s := st.(type) {
 	case *ir.LocalSet:
@@ -3396,6 +3444,17 @@ func (e *emitter) emitCallArgs(x *ir.Call, args []string) (string, error) {
 			return fmt.Sprintf("({ %s _kd_view = (%s); (kd_slice_u8){ .ptr = _kd_view.ptr, .len = _kd_view.len }; })",
 				e.cType(x.Args[0].Type()), args[0]), nil
 		}
+	case "bench::ResetTimer", "bench::StopTimer", "bench::Consume":
+		if e.opts.FactEntry != "" {
+			if x.FuncName == "bench::Consume" && len(args) == 1 {
+				return fmt.Sprintf("({ volatile __typeof__(%s) _kd_sink = (%s); (void)_kd_sink; })", args[0], args[0]), nil
+			}
+			return "((void)0)", nil
+		}
+		if !e.opts.Observe {
+			return "", fmt.Errorf("benchmark context requires kuda test --bench")
+		}
+		return "kd_bench_" + strings.TrimPrefix(x.FuncName, "bench::") + "(" + strings.Join(args, ",") + ")", nil
 	case "print", "fmt::print":
 		return e.emitPrintCall(1, false, x.Args, args), nil
 	case "println", "fmt::println", "io::println":
@@ -4352,7 +4411,7 @@ func isVoidBuiltinCall(ex ir.Expr) bool {
 		"os::exit", "atomic::store_i64", "atomic::fence", "cancel::trigger",
 		"fs::munmap", "disk::set_write_budget", "assert", "panic", "trap",
 		"arena::reset", "Arena.reset", "&mut Arena.reset",
-		"chan::close":
+		"chan::close", "bench::ResetTimer", "bench::StopTimer", "bench::Consume":
 		return true
 	default:
 		return strings.HasSuffix(c.FuncName, ".close")
