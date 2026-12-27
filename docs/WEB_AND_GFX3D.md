@@ -43,7 +43,16 @@ KSCN v1 packets contain the following little-endian `@wire` sections in order. F
 | `MaterialSync` | 32 | Object ID, linear RGBA, roughness, metallic, flags (bit 0 selects a non-indexed draw) |
 | `InstanceDelta` | 16 + rows | Object ID, first row, count, color flag, then 64-byte transforms or 80-byte transforms with RGBA |
 
-Start each positive epoch with a camera and a complete snapshot for object IDs 1 through N (up to 64 objects and 4,096 rows each). Send IDs in increasing order within each section. Frame IDs must increase across epochs. Later packets may omit unchanged records and overwrite a contiguous row range per object. To change counts or strides, increase the epoch and send a new snapshot.
+Start each positive epoch with a camera and a complete snapshot for object IDs 1 through N (up to 64 objects). Send IDs in increasing order within each section. Frame IDs must increase across epochs. Later packets may omit unchanged records and overwrite a contiguous row range per object. To change counts or strides, increase the epoch and send a new snapshot.
+
+The entire packet must fit in 1 MiB (1,048,576 bytes), including the header.
+A one-object snapshot uses 296 bytes before its rows. Call
+`scene3d.SceneMaxInstanceRows(0)` for the transform limit (16,379 rows) or
+`scene3d.SceneMaxInstanceRows(1)` for the RGBA limit (13,103 rows). Other
+flags return zero. Multiple objects share the same budget. Allow 180 bytes
+for the header and camera, then 116 bytes per object plus its row data.
+Each object needs at least one row. A delta can overwrite the last row
+but cannot extend the stream.
 
 `SceneInit` clears reusable state. Fresh WASM pages already start at zero. `SceneEncodeFrameV2` calls `SceneApplyWire` to validate and stage the update, writes a KGPU v2 frame, and commits state only after the frame fits. The built-in scene profile draws instanced triangles using pipelines 64 and 80, dynamic uniforms, a texture and a sampler. The 96-byte KGPU header includes the sealed graph digest and a CRC32C at offset 56. The replayer checks framing, padding and CRC before acquiring WebGPU, passes memory views to queue uploads, and reuses resources until reset or close.
 

@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/odvcencio/kuda/attest"
+	"github.com/odvcencio/kuda/check"
 	"github.com/odvcencio/kuda/emit/c23"
 	"github.com/odvcencio/kuda/emit/js"
 	"github.com/odvcencio/kuda/emit/wasm32"
@@ -24,13 +25,39 @@ import (
 	"github.com/odvcencio/kuda/std/gfx3d"
 )
 
-func sceneModule(t *testing.T, target ir.Target) *ir.Module {
+const sceneExample = "../examples/scene3d_wasm"
+
+func sceneTestProject(t *testing.T) string {
 	t.Helper()
-	opts := pkg.Options{Target: target, DisableCache: true, PtrSize: 8}
+	dir := t.TempDir()
+	for _, path := range []string{sceneExample + "/kuda.toml", sceneExample + "/main.kd", "testdata/capacity_test.kd.in"} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := strings.TrimSuffix(filepath.Base(path), ".in")
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idx, result, err := check.CheckPath(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Layer.Close()
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("scene test project: %v", result.Diagnostics)
+	}
+	return dir
+}
+
+func sceneModule(t *testing.T, dir string, target ir.Target) *ir.Module {
+	t.Helper()
+	opts := pkg.Options{Target: target, DisableCache: true, PtrSize: 8, IncludeTests: true}
 	if target == ir.TargetWasm32 {
 		opts.PtrSize = 4
 	}
-	m, _, err := pkg.CompileProject("../examples/scene3d_wasm", opts)
+	m, _, err := pkg.CompileProject(dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,16 +78,16 @@ func sceneModule(t *testing.T, target ir.Target) *ir.Module {
 }
 
 func TestScene3DWasmInterop(t *testing.T) {
-	client := sceneModule(t, ir.TargetWasm32)
+	project := sceneTestProject(t)
 	// Also compile the full module, including the SIMD helpers excluded from the bundle.
-	full, err := wasm32.Emit(client)
+	full, err := wasm32.Emit(sceneModule(t, project, ir.TargetWasm32))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if audit, err := attest.AuditWASM(full, nil); err != nil || !audit.OK || audit.Summary["import_count"] != 0 {
 		t.Fatalf("full module audit %+v %v", audit, err)
 	}
-	bundle, err := js.EmitScene3DBrowserBundle(client, "scene")
+	bundle, err := js.EmitScene3DBrowserBundle(sceneModule(t, sceneExample, ir.TargetWasm32), "scene")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +107,7 @@ func TestScene3DWasmInterop(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	c, err := c23.Emit(sceneModule(t, ir.TargetC23), c23.Options{EnableDCE: true})
+	c, err := c23.Emit(sceneModule(t, project, ir.TargetC23), c23.Options{EnableDCE: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +175,11 @@ func TestScene3DWasmInterop(t *testing.T) {
 		if err = os.WriteFile(path, bundle.WASM, 0600); err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.Command(node, "-e", sceneClient, path)
+		fullPath := filepath.Join(dir, "full.wasm")
+		if err = os.WriteFile(fullPath, full, 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(node, "-e", sceneClient, path, fullPath)
 		cmd.Stdin = bytes.NewReader(stream)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("client: %v\n%s", err, out)
@@ -162,6 +193,7 @@ func checkSceneStream(t *testing.T, stream []byte) {
 	le := binary.LittleEndian
 	d := &sceneDevice{t: t}
 	var player *gfx3d.WGPUPlayer
+	var profile *gfx3d.GraphManifest
 	for i, label := range []string{"setup", "delta", "reset"} {
 		if len(stream) < 48 {
 			t.Fatal("missing wire header")
@@ -202,6 +234,7 @@ func checkSceneStream(t *testing.T, stream []byte) {
 			}
 			checkReferenceEncoding(t, decoded, manifest, frame)
 			if i == 0 {
+				profile = manifest
 				player = gfx3d.NewWGPUPlayer(d, d, manifest, gfx3d.DefaultDeviceLimits(), gfx3d.ReplayCapabilities{SurfaceWidth: 1024, SurfaceHeight: 1024, SurfaceFormat: gfx3d.GpuFormatBGRA8})
 			}
 		}
@@ -219,8 +252,70 @@ func checkSceneStream(t *testing.T, stream []byte) {
 		t.Logf("%s wire=%d B KGPU=%d B epoch=%d draws=%d uploads=%d B", label, n, size, r.Epoch, r.Draws, r.UploadedBytes)
 	}
 	player.Close()
-	if len(stream) != 0 || d.live != 0 || d.groups != 4 {
-		t.Fatalf("trailing=%d live=%d groups=%d", len(stream), d.live, d.groups)
+	if d.live != 0 || d.groups != 4 {
+		t.Fatalf("live=%d groups=%d", d.live, d.groups)
+	}
+	checkCapacityStream(t, stream, profile)
+}
+
+func checkCapacityStream(t *testing.T, stream []byte, profile *gfx3d.GraphManifest) {
+	t.Helper()
+	le := binary.LittleEndian
+	d := &sceneDevice{t: t}
+	player := gfx3d.NewWGPUPlayer(d, d, profile, gfx3d.DefaultDeviceLimits(), gfx3d.ReplayCapabilities{SurfaceWidth: 1024, SurfaceHeight: 1024, SurfaceFormat: gfx3d.GpuFormatBGRA8})
+	for i, tc := range []struct {
+		stride uint32
+		rows   []uint32
+	}{
+		{80, []uint32{13103}},
+		{80, []uint32{4848, 122, 116, 19}},
+		{64, []uint32{16379}},
+		{80, []uint32{13079, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}},
+	} {
+		d.rows, d.sizes = tc.rows, nil
+		n := 48 + 132 + 116*len(tc.rows)
+		for _, count := range tc.rows {
+			n += int(tc.stride * count)
+		}
+		for step := range 2 {
+			if step == 1 {
+				n = 48 + 16 + int(tc.stride)
+			}
+			if len(stream) < n+96 || int(le.Uint32(stream[40:])) != n {
+				t.Fatalf("epoch %d step %d: expected %d wire bytes", i+1, step, n)
+			}
+			packet := stream[:n]
+			size := int(le.Uint32(stream[n+8:]))
+			if size < 96 || size > len(stream)-n {
+				t.Fatalf("bad KGPU frame size %d", size)
+			}
+			d.indexed, d.delta = 0, nil
+			receipt, err := player.Replay(stream[n : n+size])
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream = stream[n+size:]
+			if int(receipt.Epoch) != i+1 || int(receipt.Draws) != len(tc.rows) || d.indexed != len(tc.rows) || len(d.sizes) != len(tc.rows) {
+				t.Fatalf("unexpected replay %+v buffers %v", receipt, d.sizes)
+			}
+			// The scene profile shares ten resources and retains one buffer per object.
+			if want := 10 + len(tc.rows); d.live != want {
+				t.Fatalf("epoch %d retained %d resources, want %d", receipt.Epoch, d.live, want)
+			}
+			for j, count := range tc.rows {
+				if d.sizes[j] != count*tc.stride {
+					t.Fatalf("buffer %d size %d, want %d", j, d.sizes[j], count*tc.stride)
+				}
+			}
+			if step == 1 && (receipt.UploadedBytes != uint64(tc.stride) || d.offset != (tc.rows[0]-1)*tc.stride || !bytes.Equal(d.delta, packet[64:])) {
+				t.Fatalf("wrong last-row upload at %d (%d bytes)", d.offset, receipt.UploadedBytes)
+			}
+			t.Logf("epoch %d wire=%d KGPU=%d rows=%v stride=%d", receipt.Epoch, n, size, tc.rows, tc.stride)
+		}
+	}
+	player.Close()
+	if len(stream) != 0 || d.live != 0 {
+		t.Fatalf("trailing=%d live=%d", len(stream), d.live)
 	}
 }
 
@@ -299,6 +394,14 @@ int main(void) {
         if (!len) return 2;
         if (write(1,packet,n) != n || write(1,frame,len) != len) return 3;
     }
+    static uint8_t fresh[4096], input[1048576], output[2097152];
+    for (unsigned i = 0; i < 8; i++) {
+        uint32_t len = capacity_frame((kd_slice_mut_u8){fresh,sizeof fresh},
+            (kd_slice_mut_u8){input,sizeof input},(kd_slice_mut_u8){output,sizeof output},i);
+        if (!len) return 10+i;
+        uint32_t n = input[40] | input[41]<<8 | input[42]<<16 | (uint32_t)input[43]<<24;
+        if (write(1,input,n) != n || write(1,output,len) != len) return 20+i;
+    }
     return 0;
 }
 `
@@ -346,7 +449,29 @@ for (let i=0;i<3;i++) {
   assert.equal(x.scene_frame(state,wire,output),0,"duplicate ID");
   p += size;
 }
-assert.equal(p,src.length);
+// Run the Kuda producer and decoder in the full freestanding module, then
+// send the same native packets through the shipped scene_frame entry alone.
+const producer = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2]))).exports;
+for (const mod of [producer,x]) {
+  const base = mod.memory.grow(49)*65536, input = base+65536, output = input+1048576;
+  const bytes = new Uint8Array(mod.memory.buffer);
+  let cursor = p;
+  for (let i=0;i<8;i++) {
+    const n = src.readUInt32LE(cursor+40), size = src.readUInt32LE(cursor+n+8);
+    const packet = src.subarray(cursor,cursor+n), out = slice(output,2097152);
+    if (mod===producer) {
+      assert.equal(mod.capacity_frame(slice(base,4096),slice(input,1048576),out,i),size,"capacity case "+i);
+      assert.ok(packet.equals(bytes.subarray(input,input+n)),"different snapshot or delta "+i);
+    } else {
+      bytes.set(packet,input);
+      assert.equal(mod.scene_frame(slice(base,4096),slice(input,n),out),size,"bundle case "+i);
+    }
+    cursor += n;
+    assert.ok(src.subarray(cursor,cursor+size).equals(bytes.subarray(output,output+size)),"different large frame "+i);
+    cursor += size;
+  }
+  assert.equal(cursor,src.length);
+}
 `
 
 type sceneDevice struct {
@@ -355,13 +480,20 @@ type sceneDevice struct {
 	t                                      *testing.T
 	live, submits, indexed, direct, groups int
 	delta                                  []byte
+	rows, sizes                            []uint32
+	offset                                 uint32
 }
 
 type sceneObject struct{ device *sceneDevice }
 
-func (o *sceneObject) Destroy()                                                  { o.device.live--; o.device = nil }
-func (d *sceneDevice) create() (gfx3d.ReplayResource, error)                     { d.live++; return &sceneObject{d}, nil }
-func (d *sceneDevice) CreateBuffer(uint32, uint32) (gfx3d.ReplayResource, error) { return d.create() }
+func (o *sceneObject) Destroy()                              { o.device.live--; o.device = nil }
+func (d *sceneDevice) create() (gfx3d.ReplayResource, error) { d.live++; return &sceneObject{d}, nil }
+func (d *sceneDevice) CreateBuffer(size, usage uint32) (gfx3d.ReplayResource, error) {
+	if usage&gfx3d.GpuUsageVertex != 0 {
+		d.sizes = append(d.sizes, size)
+	}
+	return d.create()
+}
 func (d *sceneDevice) CreateTexture(uint32, uint32, uint32, uint32, uint32, uint32, uint32) (gfx3d.ReplayResource, error) {
 	return d.create()
 }
@@ -385,7 +517,8 @@ func (d *sceneDevice) CreateBindGroup(_ gfx3d.ReplayResource, _ uint32, b []gfx3
 }
 func (d *sceneDevice) Queue() gfx3d.ReplayQueue { return d }
 func (d *sceneDevice) WriteBuffer(_ gfx3d.ReplayResource, offset uint32, b []byte) error {
-	if offset == 80 {
+	if offset == 80 || d.rows != nil && offset != 0 {
+		d.offset = offset
 		d.delta = bytes.Clone(b)
 	}
 	return nil
@@ -400,7 +533,11 @@ func (d *sceneDevice) BeginRenderPass([]gfx3d.ReplayColor, *gfx3d.ReplayDepth, u
 }
 func (d *sceneDevice) SetPipeline(gfx3d.ReplayResource) error { return nil }
 func (d *sceneDevice) SetBindGroupDynamic(_ uint32, _ gfx3d.ReplayResource, offsets []uint32) error {
-	if len(offsets) != 1 || offsets[0] != uint32((d.indexed+d.direct)%2)*256 {
+	slot := (d.indexed + d.direct) % 2
+	if d.rows != nil {
+		slot = d.indexed
+	}
+	if len(offsets) != 1 || offsets[0] != uint32(slot)*256 {
 		d.t.Fatal("offsets", offsets)
 	}
 	return nil
@@ -412,7 +549,11 @@ func (d *sceneDevice) SetIndexBufferRange(gfx3d.ReplayResource, uint32, uint32, 
 	return nil
 }
 func (d *sceneDevice) DrawIndexed(n, count, _ uint32, _ int32, _ uint32) error {
-	if n != 3 || count != 2 {
+	want := uint32(2)
+	if d.rows != nil {
+		want = d.rows[d.indexed]
+	}
+	if n != 3 || count != want {
 		d.t.Fatal("indexed draw")
 	}
 	d.indexed++
