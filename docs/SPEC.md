@@ -20,6 +20,13 @@ This document is the authoritative specification for the `.kd` surface grammar (
 ## 2. Lexical & `GLR=0` Surface Grammar (`grammar/`)
 
 ### 2.1 Lexical Elements
+
+The last statement in a block may end at its closing brace, including
+`func Note() -> Voice { return Voice.{note: 60} }`. In a value block,
+an expression without an explicit `return` can supply the result.
+`func Note() -> Voice { Voice.{note: 60} }` has the same result even
+if the closing brace is on the next line.
+
 - **Comments**: Line `// ...` and non-nested block `/* ... */` (preserved as visible `comment` nodes in the CST for `kuda fmt` and `taproot/lsp`).
 - **Integer Literals**: Decimal (`4096`, `16_384`), hexadecimal (`0x4d58_5347`), and binary (`0b1010_0101`), with optional scalar type suffixes (`u8..u64`, `usize`, `i8..i64`, `isize`). Floating-point literals (`1.5`, `1.0e-6f32`) accept optional `f32`/`f64` suffixes.
 - **Physical Unit Literals (`ir.TypeDuration`, `ir.TypeBytes`, `ir.TypeMoney`)**:
@@ -256,6 +263,14 @@ lifetime applies through copies, slices, optionals and either side of
 a local byte array gives `KD3002`. To return formatted text, accept the
 buffer from the caller and return a view of the written prefix.
 
+An element stored through a mutable slice must live as long as its
+backing storage. For example, a collection backed by a caller's
+`[]mut str` can hold a string literal or a string from the caller.
+Storing a view of a local byte array there gives `KD3002`, even through
+a generic method or a record field. Iteration preserves the element's
+lifetime. Returning the element and returning a slice of the local
+array that holds it have separate lifetime checks.
+
 A global may hold a string literal or a string backed by a module-level
 byte array. A record containing only those strings and owned values may
 also be global. A function cannot retain a caller's string parameter in
@@ -359,6 +374,13 @@ Lexical fork-join `par { ... }`, bounded `chan<T>` (`send`, `recv`, `try_send`, 
 - **`emit/gopkg`**: Native Go `make(chan T, cap)`, `sync.WaitGroup` `par` (importing `sync` only when used), and `select` `alt`, keeping pure numeric leaves on `NOSPLIT` Plan 9 `.s` AVX2.
 
 In C23 and generated Go packages, `par for i in lo..hi` splits the range into contiguous chunks and joins all workers before the next statement. Use `..=` to include the upper bound. Each iteration may write its own element, such as `out[i]`. Keep shared inputs read-only and avoid overlapping buffers. The frontend rejects direct writes to outer accumulators with `KD3007`.
+
+In `par for i, value in input`, use the position `i` to write a distinct
+output element. Two iterations may see the same `value`. Indexing shared
+output by that value can race. Shadowing `i` or using a slice shifted
+inside the loop also loses the disjointness proof. Both loop bindings
+are immutable and must have distinct names. Generic functions keep
+these rules and the same parallel scheduling request.
 
 The default limit is four workers. Set `@budget(threads = M)` on the function to change it. The emitters cap each pool at 64 workers and the number of iterations. C23 uses zero-alloc M:N work-stealing cooperative fibers by default (`--runtime=pthread` for explicit 1:1 OS pthread opt-in). Cooperative fibers also respect `MaxFibers`. C23 runs a single chunk or a failed launch inline. Go uses goroutines and a wait group. Loops with nonlocal exits run sequentially. MIRI always visits iterations in ascending order.
 

@@ -536,7 +536,7 @@ func TestGTSV3PureKudaParityAndZeroAlloc(t *testing.T) {
 	}
 
 	// 5. Collect ALL examples/*.kd + stdlib/*.kd + selfhost/compiler.kd + 100-file DefaultKudaCorpus!
-	var files []string
+	files := []string{"testdata/brace_endings.kd"}
 	for _, pat := range []string{"../examples/*.kd", "../stdlib/*.kd", "../selfhost/compiler.kd"} {
 		m, gerr := filepath.Glob(pat)
 		if gerr != nil {

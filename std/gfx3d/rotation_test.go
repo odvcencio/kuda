@@ -133,6 +133,23 @@ func TestTransformRotationTracks(t *testing.T) {
 	}
 }
 
+func TestHalfRotationRounding(t *testing.T) {
+	// A sampled elbow. Fusing X² into rounded Y² yields 0x3fb3a635
+	// instead of the follower's original scalar on ARM64. Starting
+	// with rounded X² gives the same answer here with or without FMA.
+	q := Quat{
+		X: math.Float32frombits(0x3f697c9e), Y: math.Float32frombits(0x3d069707),
+		Z: math.Float32frombits(0xbd8587da), W: math.Float32frombits(0x3ece98d0),
+	}
+	for _, sign := range []float32{1, -1} {
+		tr := IdentityTransform()
+		tr.SetHalfRotation(Quat{X: q.X * sign, Y: q.Y * sign, Z: q.Z * sign, W: q.W * sign})
+		if got := math.Float32bits(tr.Rotation.W * sign); got != 0x3fb3a634 {
+			t.Fatalf("half rotation with sign %g: scalar bits %#x", sign, got)
+		}
+	}
+}
+
 func TestHalfRotationScale(t *testing.T) {
 	tr := IdentityTransform()
 	for _, scale := range []float32{math.SmallestNonzeroFloat32, 0x1p-75, 1, 0x1p60, math.MaxFloat32 / 4} {

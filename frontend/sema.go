@@ -1543,6 +1543,7 @@ func (s *scope) hasMountedCap(need ir.UsesRow) bool {
 }
 
 type fnCheckCtx struct {
+	parallel     *ParallelLoop
 	benchLoops   int
 	borrows      map[Expr]BorrowValue
 	globals      map[string]*BorrowBinding
@@ -1739,6 +1740,9 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		// Check target binding & arena escape (Rule 2).
 		target := unwrapParens(s.Target)
 		tgtTy := c.checkExpr(s.Target, ctx, ir.TyInvalid)
+		if ctx.parallel != nil {
+			c.checkParallelStore(ctx, s)
+		}
 		valTy, valDepth := c.checkExprWithDepth(s.Value, ctx, tgtTy)
 		if b := ctx.scope.lookup(rootIdent(s.Target)); b == nil || valDepth <= b.declDepth {
 			c.checkBorrowStore(ctx, s, tgtTy)
@@ -1933,6 +1937,10 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 			}
 		}
 		sc := newScope(ctx.scope, ctx.curArena, ctx.arenaNameMap[ctx.curArena])
+		if s.Index != "" && s.Index == s.Item {
+			c.errf(s.Pos, "KD2001", "give the index and element different names", "duplicate loop binding %s", s.Item)
+			return
+		}
 		var itemTy ir.Type = ir.TyUsize
 		if s.IsRange {
 			if isUntypedIntLit(s.Start) && !isUntypedIntLit(s.End) {
@@ -1972,6 +1980,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 				arenaDepth: ctx.curArena,
 				declDepth:  ctx.curArena,
 			}
+			ib.borrow = NewBorrowBinding(s.Index, sc.level, BorrowValue{}, nil, false)
 			sc.vars[s.Index] = ib
 			sc.order = append(sc.order, ib)
 		}
@@ -1982,10 +1991,22 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 			arenaDepth: ctx.curArena,
 			declDepth:  ctx.curArena,
 		}
+		var item BorrowValue
+		if !s.IsRange {
+			item = ctx.borrows[s.Iter].Element(c.cf.ExprTypes[s.Iter].Kind == ir.TypeSlice)
+		}
+		b.borrow = NewBorrowBinding(s.Item, sc.level, item, c.borrowShape(itemTy), false)
 		sc.vars[s.Item] = b
 		sc.order = append(sc.order, b)
+		parent := ctx.parallel
 		if s.IsPar {
-			c.checkParForRaces(s, ctx)
+			var key *BorrowBinding
+			if s.IsRange {
+				key = b.borrow
+			} else if s.Index != "" {
+				key = sc.vars[s.Index].borrow
+			}
+			ctx.parallel = NewParallelLoop(parent, sc.level, key)
 		}
 		if !s.IsRange {
 			it := c.cf.ExprTypes[s.Iter]
@@ -2002,6 +2023,7 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		}
 		c.checkLinearScopeExit(sc)
 		ctx.scope = prev
+		ctx.parallel = parent
 
 	case *GuardStmt:
 		ct := c.checkExpr(s.Cond, ctx, ir.TyBool)

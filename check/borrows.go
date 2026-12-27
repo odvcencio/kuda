@@ -10,6 +10,7 @@ import (
 // borrowCheck supplies resolved HIR types and lexical bindings to the same
 // range and lifetime checks as the compiler. Nothing is cached across forks.
 type borrowCheck struct {
+	parallel  *frontend.ParallelLoop
 	file      *FileIndex
 	resolve   func(*FileIndex, string, string) (*DeclHIR, bool)
 	emit      func(string, int, int, string, string)
@@ -95,6 +96,9 @@ func (b *borrowCheck) shape(t string) frontend.BorrowShape {
 		s = frontend.BorrowShape{{String: true}}
 	case strings.HasPrefix(ty, "[]"), strings.HasPrefix(ty, "&"):
 		s = frontend.BorrowShape{{Reference: strings.HasPrefix(ty, "&"), Mutable: strings.HasPrefix(ty, "[]mut ") || strings.HasPrefix(ty, "&mut ")}}
+		if s[0].Mutable {
+			s[0].Contents = b.shape(strings.TrimPrefix(strings.TrimPrefix(ty, "&mut "), "[]mut "))
+		}
 	case fixedArrayElemType(ty) != "":
 		s = b.shape(fixedArrayElemType(ty))
 	case ty != "" && !isBuiltinType(ty):
@@ -170,6 +174,9 @@ func (b *borrowCheck) record(e *ExprHIR, ty, expected string) {
 		if ty == "str" {
 			v = left.StringSlice(b.values[e.Right], b.values[e.Extra])
 		} else {
+			if fixedArrayElemType(b.types[e.Left]) != "" {
+				left = left.ArrayStorage()
+			}
 			v = left.Slice(b.values[e.Right], b.values[e.Extra], strings.HasPrefix(ty, "[]mut "))
 		}
 	case ExprUnary:
@@ -257,6 +264,9 @@ func (b *borrowCheck) record(e *ExprHIR, ty, expected string) {
 		}
 	default:
 		return
+	}
+	if strings.HasPrefix(expected, "[]") && fixedArrayElemType(ty) != "" {
+		v = v.ArrayStorage()
 	}
 	if shape := b.shape(expected); len(shape) > 0 {
 		v = v.As(shape)
@@ -383,4 +393,29 @@ func (b *borrowCheck) hasViewOutput(d *DeclHIR) bool {
 		}
 	}
 	return false
+}
+
+func (b *borrowCheck) checkParallelStore(s *StmtHIR) {
+	var indices []frontend.ParallelIndex
+	e := s.Target
+path:
+	for e != nil {
+		switch e.Kind {
+		case ExprField:
+			if strings.HasPrefix(b.types[e.Left], "&") {
+				break path
+			}
+		case ExprIndex:
+			indices = append(indices, frontend.ParallelIndex{Base: b.values[e.Left], Index: b.values[e.Right]})
+			if strings.HasPrefix(b.types[e.Left], "[]") {
+				break path
+			}
+		default:
+			break path
+		}
+		e = e.Left
+	}
+	if msg := b.parallel.CheckStore(b.values[s.Target], indices); msg != "" {
+		b.emit("KD3007", s.Line, s.Col, msg, frontend.ParallelStoreHint)
+	}
 }

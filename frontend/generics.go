@@ -1172,6 +1172,9 @@ func (m *traitMono) rewriteStmt(st Stmt, scope map[string]*TypeRef, activeTrait 
 		s.Source = m.rewriteExpr(s.Source, scope, activeTrait)
 		s.Target = m.rewriteExpr(s.Target, scope, activeTrait)
 		s.Flags = m.rewriteExpr(s.Flags, scope, activeTrait)
+	case *GuardStmt:
+		s.Cond = m.rewriteExpr(s.Cond, scope, activeTrait)
+		s.Else = m.rewriteBlock(s.Else, scope, activeTrait)
 	case *WhileStmt:
 		s.Cond = m.rewriteExpr(s.Cond, scope, activeTrait)
 		s.Body = m.rewriteBlock(s.Body, scope, activeTrait)
@@ -1179,9 +1182,12 @@ func (m *traitMono) rewriteStmt(st Stmt, scope map[string]*TypeRef, activeTrait 
 		s.Start = m.rewriteExpr(s.Start, scope, activeTrait)
 		s.End = m.rewriteExpr(s.End, scope, activeTrait)
 		s.Iter = m.rewriteExpr(s.Iter, scope, activeTrait)
-		loopScope := make(map[string]*TypeRef, len(scope)+1)
+		loopScope := make(map[string]*TypeRef, len(scope)+2)
 		for k, v := range scope {
 			loopScope[k] = v
+		}
+		if s.Index != "" {
+			loopScope[s.Index] = &TypeRef{Kind: "prim", Name: "usize"}
 		}
 		if s.IsRange {
 			loopScope[s.Item] = &TypeRef{Kind: "prim", Name: "i64"}
@@ -1566,13 +1572,15 @@ func cloneStmtSubst(st Stmt, subst map[string]*TypeRef) Stmt {
 	case *WhileStmt:
 		return &WhileStmt{Pos: s.Pos, Cond: cloneExprSubst(s.Cond, subst), Body: cloneBlockSubst(s.Body, subst)}
 	case *ForStmt:
-		return &ForStmt{
-			Pos: s.Pos, Item: s.Item, IsRange: s.IsRange, Inclusive: s.Inclusive,
-			Start: cloneExprSubst(s.Start, subst),
-			End:   cloneExprSubst(s.End, subst),
-			Iter:  cloneExprSubst(s.Iter, subst),
-			Body:  cloneBlockSubst(s.Body, subst),
-		}
+		// Preserve the optional index binding and scheduling flags.
+		loop := *s
+		loop.Start = cloneExprSubst(s.Start, subst)
+		loop.End = cloneExprSubst(s.End, subst)
+		loop.Iter = cloneExprSubst(s.Iter, subst)
+		loop.Body = cloneBlockSubst(s.Body, subst)
+		return &loop
+	case *GuardStmt:
+		return &GuardStmt{Pos: s.Pos, Cond: cloneExprSubst(s.Cond, subst), Else: cloneBlockSubst(s.Else, subst)}
 	case *BreakStmt:
 		return &BreakStmt{Pos: s.Pos}
 	case *ContinueStmt:
@@ -1651,6 +1659,9 @@ func cloneExprSubst(e Expr, subst map[string]*TypeRef) Expr {
 	switch x := e.(type) {
 	case *IdentExpr:
 		return &IdentExpr{Pos: x.Pos, Name: x.Name}
+	case *DotEnumExpr:
+		copy := *x
+		return &copy
 	case *ScopedIdentExpr:
 		return &ScopedIdentExpr{Pos: x.Pos, Scope: x.Scope, Name: x.Name}
 	case *IntLitExpr:

@@ -255,3 +255,29 @@ func TestSyntaxErrorWithoutCoverageDuplicate(t *testing.T) {
 		t.Fatalf("unexpected result: %v %v", f, ds)
 	}
 }
+
+func TestASIBraceEndings(t *testing.T) {
+	for _, tc := range []struct{ src, want string }{
+		{"return Voice.{note: 1} }", "return Voice.{note: 1}; }"},
+		{"return Track.{voice: Voice.{note: 1}} /* ok */ }", "return Track.{voice: Voice.{note: 1}}; /* ok */ }"},
+		{"return if b { Voice.{note: 1} } else { v } }", "return if b { Voice.{note: 1} } else { v }; }"},
+		{"var v = Voice.{note: 1} }", "var v = Voice.{note: 1}; }"},
+		{"v = Voice.{note: 1} }", "v = Voice.{note: 1}; }"},
+		{"Voice.{note: 1} }", "Voice.{note: 1} }"},
+		{"Voice.{note: 1}\r\n}", "Voice.{note: 1}\r\n}"},
+		{"return Voice.{note: 1}.note }", "return Voice.{note: 1}.note; }"},
+	} {
+		const prefix = "func f() -> Voice { "
+		src := []byte(prefix + tc.src)
+		got, positions := InsertSemicolonsWithMap(src)
+		if string(got) != prefix+tc.want {
+			t.Errorf("%q becomes %q, want %q", src, got, prefix+tc.want)
+		}
+		for _, off := range positions.InsertedOffsets {
+			a, b := positions.ProjectRange(uint32(off), uint32(off+1))
+			if a != b || got[off] != ';' || string(src[:a]) != string(got[:off]) {
+				t.Errorf("offset %d in %q projected to %d..%d", off, got, a, b)
+			}
+		}
+	}
+}

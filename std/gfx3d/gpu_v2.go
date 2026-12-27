@@ -191,6 +191,21 @@ func (e *GPUCommandEncoderV2) Reset() {
 	}
 }
 
+// ReserveBulk sizes reusable upload storage for a known batch, retaining
+// prior data. Reset keeps the capacity. The reservation is bounded by the
+// default frame budget and never changes a packet's size or device limits.
+func (e *GPUCommandEncoderV2) ReserveBulk(n uint32) error {
+	if n > DefaultDeviceLimits().MaxFrameBytes {
+		return fmt.Errorf("bulk reservation exceeds GPU frame budget")
+	}
+	if int(n) > cap(e.bulk) {
+		data := make([]byte, len(e.bulk), n)
+		copy(data, e.bulk)
+		e.bulk = data
+	}
+	return nil
+}
+
 func (e *GPUCommandEncoderV2) Bulk(data []byte) uint32 {
 	if len(data) == 0 || e.err != nil {
 		return 0
@@ -463,6 +478,7 @@ func mipSize(n, level uint32) uint32 { return max(1, n>>level) }
 
 type gpuResource struct {
 	op                  uint32
+	staged              bool
 	w, entries, parents []uint32
 	object              ReplayResource
 }
@@ -471,10 +487,11 @@ type handleTable struct {
 	live        map[uint32]*gpuResource
 	generations map[uint16]uint16
 	refs        map[uint32]int
+	uploaded    int // complete textures in manifest order in this epoch
 }
 
 func (t handleTable) shadow() handleTable {
-	s := handleTable{make(map[uint32]*gpuResource), make(map[uint16]uint16), make(map[uint32]int)}
+	s := handleTable{make(map[uint32]*gpuResource), make(map[uint16]uint16), make(map[uint32]int), t.uploaded}
 	for h, r := range t.live {
 		s.live[h] = r
 	}
@@ -657,7 +674,7 @@ func (v *gpuValidation) create(rec GPURecordV2, c, data []uint32) error {
 	if slot == 0 || gen == 0 || gen <= last || v.live[uint32(last)<<16|uint32(slot)] != nil || uint64(len(v.live)) >= uint64(v.limits.MaxLiveResources) {
 		return fmt.Errorf("invalid, live or stale handle %#x", h)
 	}
-	r := &gpuResource{op: rec.Opcode, w: w}
+	r := &gpuResource{op: rec.Opcode, w: w, staged: v.f.Passes == 0 && len(v.m.uploads) != 0}
 	c[0] = v.logical(h)
 	switch rec.Opcode {
 	case GpuResBuffer:
@@ -911,6 +928,11 @@ func (v *gpuValidation) work(op uint32, w, c []uint32) error {
 
 func (v *gpuValidation) command(r GPURecordV2, c, data, depth []uint32) error {
 	op, w := r.Opcode, r.Words
+	if v.uploaded != 0 && v.f.Passes != 0 && (op == GpuResRelease || op == GpuOpWriteTexture) {
+		if t := v.live[w[0]]; t != nil && t.staged {
+			return fmt.Errorf("staged textures are immutable until reset")
+		}
+	}
 	if op == GpuOpSubmit {
 		if v.pass != 0 || r.Offset != v.f.Records[len(v.f.Records)-1].Offset || v.edge != len(v.m.edges) || v.f.Flags&GpuFrameSurface != 0 && v.surface == 0 {
 			return fmt.Errorf("invalid submit")
@@ -1110,8 +1132,21 @@ func (v *gpuValidation) command(r GPURecordV2, c, data, depth []uint32) error {
 }
 
 func (v *gpuValidation) validate() error {
-	if len(v.m.passes) != int(v.f.Passes) {
+	if uint64(len(v.m.uploads)) > uint64(v.limits.MaxLiveResources) {
+		return fmt.Errorf("staged textures exceed resource limit")
+	}
+	if len(v.m.uploads) != 0 && v.f.Passes == 0 {
+		if err := v.validateTextureUploads(); err != nil {
+			return err
+		}
+		// No scheduled passes or barriers run in an upload submission.
+		v.edge = len(v.m.edges)
+	} else if len(v.m.passes) != int(v.f.Passes) {
 		return fmt.Errorf("graph pass count mismatch")
+	} else if len(v.m.uploads) != 0 {
+		if err := v.requireTextureUploads(); err != nil {
+			return err
+		}
 	}
 	v.created = make(map[uint32]*gpuResource)
 	v.edgeBuffers = make(map[string]uint32)
@@ -1144,8 +1179,9 @@ func (v *gpuValidation) validate() error {
 	return nil
 }
 
-// DecodeAndValidateGPUFrameV2 checks a self-contained frame. Replay also checks
-// session state and the host's surface dimensions and sampler capabilities.
+// DecodeAndValidateGPUFrameV2 checks a self-contained frame or a batch from a
+// staged manifest. It assumes declared textures are present for render frames.
+// Replay checks actual residency, batch order, surface and sampler capabilities.
 func DecodeAndValidateGPUFrameV2(frame []byte, m *GraphManifest, l DeviceLimits) (*DecodedGPUFrameV2, error) {
 	if l == (DeviceLimits{}) {
 		l = DefaultDeviceLimits()
