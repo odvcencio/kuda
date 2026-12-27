@@ -337,7 +337,7 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 			}
 		}
 		r := p.ranges[i]
-		if !p.state.Objects[i].Visible || r.vertexCount == 0 || r.instanceCount == 0 {
+		if !p.state.Objects[i].Visible || r.activeVertices == 0 || r.instanceCount == 0 {
 			continue
 		}
 		off := uint32(i) * uniformStrideV2
@@ -345,7 +345,7 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 		e.Record(gfx3d.GpuOpSetBindGroup, 1, r.materialGroup, 1, e.BulkWords(off))
 		e.Record(gfx3d.GpuOpSetVertexBuffer, 0, verticesV2, r.vertexOffset, r.vertexCount*32)
 		if r.indexCount == 0 {
-			e.Record(gfx3d.GpuOpDraw, r.vertexCount, uint32(r.instanceCount), 0, uint32(r.firstInstance))
+			e.Record(gfx3d.GpuOpDraw, r.activeVertices, uint32(r.instanceCount), 0, uint32(r.firstInstance))
 		} else {
 			e.Record(gfx3d.GpuOpSetIndexBuffer, indicesV2, r.indexFormat, r.indexOffset, r.indexBytes())
 			e.Record(gfx3d.GpuOpDrawIndexed, r.indexCount, uint32(r.instanceCount), 0, 0, uint32(r.firstInstance))
