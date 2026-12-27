@@ -289,8 +289,7 @@ pipeline := gfx3d.PipelineDescriptor{
   Existing graphs without this state retain their canonical bytes.
 - Omit `BindGroups` to infer static layouts from WGSL. Dynamic uniforms require
   explicit bindings in increasing binding order. Align offsets to the player's
-  uniform alignment, 256 bytes by default. Explicit texture bindings use sampled
-  2D floats and filtering samplers. Depth uploads and readbacks are unsupported.
+  uniform alignment, 256 bytes by default.
 - Create persistent buffers, textures and pipelines once. Include
   `GpuUsageCopyDst` on buffers that receive `GpuOpWriteBuffer`. Upload changes
   before the first pass. Bind vertex slots 0 and 1 and an index buffer, then
@@ -301,6 +300,48 @@ pipeline := gfx3d.PipelineDescriptor{
   the depth attachment and other size-dependent resources at the new canvas
   dimensions. Use a higher epoch and `GpuFrameResourceReset` to rebuild all
   persistent resources together.
+
+#### Bind a shadow map and environment
+
+Use keyed `WebGPUBinding` literals. If you used positional literals, name the
+original fields `Binding`, `Kind`, `Visibility` and `Dynamic` before upgrading.
+For example, add a depth view, a comparison sampler and an environment cube
+alongside the dynamic uniform in the mesh pipeline.
+
+```go
+pipeline.WebGPU.BindGroups = [][]gfx3d.WebGPUBinding{{
+    {Binding: 0, Kind: gfx3d.GpuBindingUniform, Visibility: gfx3d.WebGPUFragment, Dynamic: true},
+    {Binding: 1, Kind: gfx3d.GpuBindingView, Visibility: gfx3d.WebGPUFragment, SampleType: "depth"},
+    {Binding: 2, Kind: gfx3d.GpuBindingSampler, Visibility: gfx3d.WebGPUFragment, SamplerType: "comparison"},
+    {Binding: 3, Kind: gfx3d.GpuBindingView, Visibility: gfx3d.WebGPUFragment, ViewDimension: gfx3d.GpuViewCube},
+    {Binding: 4, Kind: gfx3d.GpuBindingSampler, Visibility: gfx3d.WebGPUFragment},
+}}
+```
+
+Create `GpuResTextureView` and `GpuResSampler` handles before `GpuResBindGroup`.
+Use zero offset, size and dynamic flag for views and samplers. The existing
+KGPU v2 command format stays the same.
+
+- Sampled views require `GpuTextureBinding` and one sample. Defaults are
+  `GpuView2D` and `"float"`. Choose `"depth"` for `GpuFormatDepth24Plus` or
+  `GpuFormatDepth32Float`, and `"uint"` for `GpuFormatR32Uint`. Depth uploads,
+  depth readbacks and sampling combined depth/stencil views are unsupported.
+- Set `ViewDimension` to match the view. `GpuView2DArray`, `GpuViewCube` and
+  `GpuViewCubeArray` are available for sampled textures. Cubes use six square
+  layers each.
+- The default sampler type is `"filtering"`. Use `"comparison"` with a compare
+  function such as `CompareLessEqual`. For a `"non-filtering"` sampler, choose
+  nearest magnification, minification and mipmap filters. This works with `"unfilterable-float"`.
+- For a writable view, leave `SampleType` empty. Set `StorageAccess` to
+  `"write-only"` and `StorageFormat` to `GpuFormatRGBA8`, `GpuFormatRGBA16Float`
+  or `GpuFormatR32Uint`. Use `GpuTextureStorage`, one sample and one mip in a
+  2D or 2D array view. Only fragment and compute stages can write.
+
+Setting any of the five new fields selects version 2 of the sealed `KWGP`
+manifest suffix for all pipelines. Existing layouts retain version 1. Graphs
+without WebGPU state still have no suffix. Kuda validates each resource
+against its declared binding before replay. The device checks how the shader
+uses textures and samplers together under the [WebGPU binding rules](https://www.w3.org/TR/webgpu/#dom-gpudevice-createbindgroup).
 
 A receipt confirms submission. Device loss or an uncaptured WebGPU validation
 error can arrive later. Check `player.Err()` when idle. The next replay also

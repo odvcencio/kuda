@@ -20,9 +20,26 @@ func (d *browserGPU) layout(p PipelineDescriptor) (any, error) {
 			entry := map[string]any{"binding": e.Binding, "visibility": e.Visibility}
 			switch e.Kind {
 			case GpuBindingView:
-				entry["texture"] = map[string]any{}
+				view := map[string]any{}
+				if e.ViewDimension != 0 {
+					view["viewDimension"] = [...]string{"", "2d", "2d-array", "cube", "cube-array"}[e.ViewDimension]
+				}
+				if e.StorageFormat != 0 {
+					view["format"] = webFormats[e.StorageFormat]
+					view["access"] = e.StorageAccess
+					entry["storageTexture"] = view
+				} else {
+					if e.SampleType != "" {
+						view["sampleType"] = e.SampleType
+					}
+					entry["texture"] = view
+				}
 			case GpuBindingSampler:
-				entry["sampler"] = map[string]any{}
+				sampler := map[string]any{}
+				if e.SamplerType != "" {
+					sampler["type"] = e.SamplerType
+				}
+				entry["sampler"] = sampler
 			default:
 				kind := [...]string{"", "uniform", "read-only-storage", "storage"}
 				entry["buffer"] = map[string]any{

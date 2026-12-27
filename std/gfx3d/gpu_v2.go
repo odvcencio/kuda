@@ -503,6 +503,43 @@ func (v *gpuValidation) buffer(h, usage, off, size, align uint32) bool {
 	return r != nil && r.w[2]&usage != 0 && size != 0 && off%align == 0 && inGPU(off, size, r.w[1])
 }
 
+// Match the sealed entry against the actual resource, including resources
+// retained from earlier frames. The KGPU view itself has no usage flags.
+func (e WebGPUBinding) acceptsView(view, texture []uint32) bool {
+	dim := e.ViewDimension
+	if dim == 0 {
+		dim = GpuView2D
+	}
+	format, usage := view[3], texture[5]
+	if view[2] != dim || texture[7] != 1 {
+		return false
+	}
+	if e.StorageFormat != 0 {
+		return usage&GpuTextureStorage != 0 && format == e.StorageFormat && view[5] == 1
+	}
+	// KGPU views select all aspects, so a combined depth/stencil view
+	// cannot act as a depth-only shader resource.
+	if usage&GpuTextureBinding == 0 || format == GpuFormatDepth24PlusStencil8 {
+		return false
+	}
+	switch e.SampleType {
+	case "uint":
+		return format == GpuFormatR32Uint
+	case "depth":
+		return isDepthFormat(format)
+	case "unfilterable-float":
+		return format != GpuFormatR32Uint
+	default:
+		return isColorFormat(format) && format != GpuFormatR32Uint
+	}
+}
+
+func (e WebGPUBinding) acceptsSampler(sampler []uint32) bool {
+	comparison := sampler[7] != CompareDisabled
+	return comparison == (e.SamplerType == "comparison") &&
+		(e.SamplerType != "non-filtering" || sampler[1]|sampler[2]|sampler[3] == 0)
+}
+
 func (v *gpuValidation) bindings(r *gpuResource, data []uint32) error {
 	w := r.w
 	pipe := v.resource(w[1], GpuResPipeline)
@@ -511,11 +548,12 @@ func (v *gpuValidation) bindings(r *gpuResource, data []uint32) error {
 	}
 	r.parents = []uint32{w[1]}
 	p := v.m.pipelines[pipe.w[3]]
+	var layout []WebGPUBinding
 	if p.WebGPU != nil && len(p.WebGPU.BindGroups) != 0 {
 		if uint64(w[2]) >= uint64(len(p.WebGPU.BindGroups)) {
 			return fmt.Errorf("unknown bind group")
 		}
-		layout := p.WebGPU.BindGroups[w[2]]
+		layout = p.WebGPU.BindGroups[w[2]]
 		if len(layout) != len(data)/6 {
 			return fmt.Errorf("bind group size mismatch")
 		}
@@ -553,13 +591,20 @@ func (v *gpuValidation) bindings(r *gpuResource, data []uint32) error {
 				return fmt.Errorf("range on view or sampler")
 			}
 			if b[1] == GpuBindingSampler {
-				if v.resource(h, GpuResSampler) == nil {
+				sampler := v.resource(h, GpuResSampler)
+				if sampler == nil {
 					return fmt.Errorf("missing sampler")
+				}
+				if layout != nil && !layout[i/6].acceptsSampler(sampler.w) {
+					return fmt.Errorf("sampler layout mismatch at group %d binding %d", w[2], b[0])
 				}
 			} else {
 				view := v.resource(h, GpuResTextureView)
 				if view == nil || v.live[view.w[1]].w[5]&(GpuTextureBinding|GpuTextureStorage) == 0 {
 					return fmt.Errorf("invalid texture binding")
+				}
+				if layout != nil && !layout[i/6].acceptsView(view.w, v.live[view.w[1]].w) {
+					return fmt.Errorf("texture layout mismatch at group %d binding %d", w[2], b[0])
 				}
 			}
 		default:
@@ -617,6 +662,9 @@ func (v *gpuValidation) create(rec GPURecordV2, c, data []uint32) error {
 			!validSamples(w[7]) || w[7] == 4 && (w[6] != 1 || w[3] != 1) {
 			return fmt.Errorf("invalid texture")
 		}
+		if v.m.webGPUVersion == 2 && w[5]&GpuTextureStorage != 0 && (w[7] != 1 || !webGPUStorageFormat(w[4])) {
+			return fmt.Errorf("unsupported WebGPU storage texture")
+		}
 	case GpuResTextureView:
 		t := v.resource(w[1], GpuResTexture)
 		if t == nil || w[3] != t.w[4] || w[5] == 0 || w[7] == 0 ||
@@ -634,6 +682,9 @@ func (v *gpuValidation) create(rec GPURecordV2, c, data []uint32) error {
 	case GpuResSampler:
 		if w[1] > 1 || w[2] > 1 || w[3] > 1 || w[4] > 2 || w[5] > 2 || w[6] > 2 || w[7] > CompareAlways || w[7] == CompareAlways && !v.caps.DistinctCompareAlways || w[8] > 16 {
 			return fmt.Errorf("unsupported sampler")
+		}
+		if v.m.webGPUVersion == 2 && w[8] > 1 && (w[1] != GpuFilterLinear || w[2] != GpuFilterLinear || w[3] != GpuFilterLinear) {
+			return fmt.Errorf("anisotropic sampling requires linear filters")
 		}
 	case GpuResSurfaceView:
 		if v.surface != 0 || v.f.Flags&GpuFrameSurface == 0 || !v.standalone && (v.caps.SurfaceWidth == 0 || v.caps.SurfaceHeight == 0 ||
