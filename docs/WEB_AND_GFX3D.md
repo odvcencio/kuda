@@ -73,7 +73,7 @@ Use `SceneBeginMeshWire` in place of `SceneBeginWire` and pass the sealed
 packet to `SceneEncodeMeshFrameV2` in your `scene_frame` export. Supply
 4 KiB of zeroed state per scene and keep the packet and output buffers
 separate. The loader already provides these buffers. Each packet, including
-all mesh and pixel data, must fit in 1 MiB.
+all mesh and inline pixel data, must fit in 1 MiB.
 
 1. Write the same camera, transforms, materials and instance sections as
    v1. Use one identity row for a mesh with no additional transforms.
@@ -100,6 +100,59 @@ metallic fields are reserved for lighting. Set material flags to
 `MeshOpaque` (0) for depth writes or `MeshAlpha` (1) for straight-alpha
 blending with depth testing and no depth writes. Opaque objects draw
 first. Assign translucent object IDs in back-to-front order.
+
+#### Supply a large RGBA8 atlas at replay
+
+The [atlas example](../x/testdata/scene3d_mesh/atlas.html) draws the same
+meshes using a 2048 × 4096 texture. Its 32 MiB of pixels stay outside the
+1,280-byte snapshot and the loader's 2 MiB frame buffer.
+
+```sh
+kuda web-build --scene3d x/testdata/scene3d_mesh -o dist/mesh
+kuda build --target=c23 --no-cache x/testdata/scene3d_mesh -o dist/mesh-server
+./dist/mesh-server atlas > dist/mesh/atlas.bin
+cp x/testdata/scene3d_mesh/atlas.html dist/mesh/
+```
+
+Serve `dist/mesh` on localhost and open `atlas.html`. The sample colors only
+rows 2047 and 2048, from column 511 through 1536 inclusive. This band covers
+the full range of texels sampled by linear filtering as the blue mesh spans
+U = 0.25 to 0.75 at V = 0.5. You should see a green square with a continuous
+blue border and two red-tinted triangles.
+
+For an external snapshot, replace the inline surface call with
+`ScenePutMeshSurfaceAsset(b, p, canvasWidth, canvasHeight, width, height, id)`.
+Use a nonzero `u32` ID and dimensions from 1 through 4096. Supply the same
+ID, dimensions and decoded pixels to the host. Each row contains exactly
+`4 * width` bytes in RGBA order with straight alpha. The sampler uses linear
+filtering and clamps to the edges of the `rgba8unorm` texture.
+
+```js
+const scene = await createScene({canvas});
+await scene.frame(snapshot, {id: 25, width: 2048, height: 4096, rgba});
+await scene.frame(delta);
+scene.close();
+```
+
+Keep `rgba` (a byte typed-array view) unchanged until the promise settles.
+The player borrows the view, including its byte offset, and retains the GPU
+texture until epoch replacement, loss or close. Supply the pixels once
+with each full asset snapshot. A missing or mismatched asset rejects the
+snapshot before retiring live resources. Retry with the correct asset.
+After device loss, close the scene, create one with a working device and
+send a fresh snapshot with its pixels.
+
+The raw JavaScript player exposes `replayWithTextureAsset(frame, asset)`.
+In Go, call `player.ReplayWithTextureAsset(frame, gfx3d.RGBA8Asset{ID: id,
+Width: w, Height: h, RGBA: pixels})`. Both take a KGPU frame. Keep using
+ordinary replay for deltas and inline frames. If you encode KGPU yourself,
+keep the snapshot frame available for retries before advancing the encoder.
+
+On the wire, bit 31 of `MeshSurface.atlas_width` selects a single
+little-endian asset ID in place of inline pixels. The sealed mesh profile
+uses KGPU v2 opcode `0x35` with four `u32` words for the newly created
+texture handle, asset ID, width and height. A snapshot may reference only
+one asset. The host validates its size and dimensions before submission.
 
 ## 1. The M31 Grand Unification & Crisp 3-Package Separation
 

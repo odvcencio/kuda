@@ -180,7 +180,24 @@ func (p *WGPUPlayer) Close() {
 	p.retireResources()
 }
 
+// RGBA8Asset is a tightly packed, row-major rgba8unorm atlas. ID must
+// match the nonzero asset ID in the mesh snapshot.
+type RGBA8Asset struct {
+	ID, Width, Height uint32
+	RGBA              []byte
+}
+
+// ReplayWithTextureAsset borrows pixels for one mesh snapshot. Resubmit
+// them with each replacement snapshot. Use Replay for ordinary deltas.
+func (p *WGPUPlayer) ReplayWithTextureAsset(frame []byte, asset RGBA8Asset) (FrameReceipt, error) {
+	return p.replay(frame, &asset)
+}
+
 func (p *WGPUPlayer) Replay(frame []byte) (FrameReceipt, error) {
+	return p.replay(frame, nil)
+}
+
+func (p *WGPUPlayer) replay(frame []byte, asset *RGBA8Asset) (FrameReceipt, error) {
 	var id uint64
 	if len(frame) >= 24 {
 		id = leGPU.Uint64(frame[16:])
@@ -189,7 +206,7 @@ func (p *WGPUPlayer) Replay(frame []byte) (FrameReceipt, error) {
 	if p.closed || p.lost || p.device == nil || p.limits.MinUniformBufferOffsetAlignment == 0 {
 		return fail("player unavailable")
 	}
-	f, err := decodeRecords(frame, p.manifest, p.limits)
+	f, err := decodeRecords(frame, p.manifest, p.limits, asset)
 	if err != nil {
 		var re *ReplayError
 		if errors.As(err, &re) {
@@ -201,6 +218,9 @@ func (p *WGPUPlayer) Replay(frame []byte) (FrameReceipt, error) {
 		return fail("frame ID did not increase")
 	}
 	change := p.hasEpoch && f.Epoch > p.epoch
+	if asset != nil && p.started && !change && !p.transition {
+		return fail("texture asset requires a new epoch")
+	}
 	reset := f.Flags&GpuFrameResourceReset != 0
 	if p.hasEpoch && f.Epoch < p.epoch || change && !reset || reset && !change && !p.transition {
 		return fail("invalid epoch transition")
@@ -327,7 +347,7 @@ func (x *replayRun) beginRender(r GPURecordV2) error {
 func (x *replayRun) execute(r GPURecordV2) error {
 	d, w, op := x.player.device, r.Words, r.Opcode
 	var queue ReplayQueue
-	if op == GpuOpWriteBuffer || op == GpuOpWriteTexture || op == GpuOpSubmit {
+	if op == GpuOpWriteBuffer || op == GpuOpWriteTexture || op == GpuOpWriteTextureAsset || op == GpuOpSubmit {
 		queue = d.Queue()
 		if queue == nil {
 			return fmt.Errorf("nil device queue")
@@ -340,6 +360,8 @@ func (x *replayRun) execute(r GPURecordV2) error {
 		return queue.WriteBuffer(x.get(w[0]), w[1], r.Data)
 	case GpuOpWriteTexture:
 		return queue.WriteTextureLevelLayer(x.get(w[0]), w[1], w[2], w[3], w[4], w[5], w[6], r.Data)
+	case GpuOpWriteTextureAsset:
+		return queue.WriteTextureLevelLayer(x.get(w[0]), 0, 0, w[2], w[3], 4*w[2], w[3], r.Data)
 	}
 	if op < 0x20 {
 		obj, err := x.create(r)
