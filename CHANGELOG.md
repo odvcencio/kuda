@@ -5,6 +5,48 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-27
+
+Major feature release delivering Waves 1–4 across the language, type system, optimizer, formal verifier, zero-GC web/browser runtime, PTX GPU compute, 3D/WebGPU stack, and self-hosted `kudac` compiler (144 first-parent commits, 300 total commits since `v0.10.2`).
+
+### Added
+
+- **Language & Type System (Waves 1–4)**:
+  - Native `i128` / `u128` integers plus `mul_hi` / `mul_wide` intrinsics across all 5 backends (`c23`, `wasm32`, `gopkg`, `portable`, `js`) and `emit/abi` (`#117`).
+  - Const generics `<T, N>` with arithmetic array dimensions (`[1+(N-1)/64]u64`), `{dim_sum}` generic arguments, canonical monomorphization (`ir.Specialization`), `@requires(...)` const bounds (`KD2906`), 32-bit layout overflow checks (`KD2907`), generic receiver methods, and zero-alloc `ArrayVec<T, N>`, `Ring<T, N>`, `BitSet<N>`, and `SmallVec<T, N>` (`#52`, `#87`, `#118`).
+  - Portable SIMD `Vec<T, N>` / `Mask<N>` types with ordered horizontal reductions, saturating/masked ops, `--simd` target selection, and scalar fallbacks (`#119`).
+  - Zero-allocation closures, composable fused iterators, and tuple destructuring (`let (a, b) = ...`, `for (k, v) in ...`) lowered cleanly before backends (`#115`).
+  - Rich typed error sets, named payload variants, `guard ... else`, `errdefer`, exhaustive matching, and caller-buffered zero-alloc `.context()` traces stripped under `@realtime` (`#116`).
+  - Disjoint mutable slice borrows (`split_at_mut`, `restrict`), scoped borrowed `view` structs, borrowed iteration, and owned fixed-array results (`#67`, `#104`, `#110`).
+  - Typed Plan 9 `capability` interfaces, `@entry(...)` bindings, and linear 8-byte generational `Grant` handles with strict attenuation (`rw` → `ro`), transitive revocation, and fail-closed missing adapters (`#121`).
+- **Verification, Math & Profiling**:
+  - Full `@deterministic` zero-libm `stdlib/math.kd` (93 functions).
+  - `@realtime` call-graph verifier wired into `build`/`verify`, plus `kuda profile`, `@performance`, and `pprof` support (`#10`, `#17`).
+  - `--explain`, deterministic `v2` receipts, independent `verify/fusion.go` loop-fusion verifier (`KD3401`/`KD8101`/`KD8102`), and saturating worker-local counters (`--instrument=counts`, `--profile-out`) (`#122`).
+  - Strict pre-/post-optimization interpreter parity (`#103`) and single-file project resolution across `build`/`check`/`run`/`verify` (`KOR-GAP-001`..`004`, `#114`).
+- **Pure-Kuda Web, Networking, Crypto & Zero-JS-File Browser Runtime**:
+  - Clean 16 `stdlib/` + 7 `x/` module split with `net.dial_timeout`/`write_timeout`/`shutdown`/`peer_addr`, UDP, `net.poll`, IPv6, and `rand.fill`.
+  - Constant-time `stdlib/crypto.kd` and `x/web.kd` (HTTP/1.1, WebSocket, SSE, CSRF/sessions/flash, weak ETag, scoped CSS, 24-byte GSXM shared `$`-signals).
+  - Pure-Kuda `.kdm` → `.kd` native SSR lowering (`--emit-kd`).
+  - Deleted all hand-written `.js` files from `emit/js/` (`git ls-files 'emit/js/*.js'` empty): generated minified `@target(js)` MIR split `boot.js` (`8,161 B` raw / `3,787 B` gz-9) + lazy-loaded `gpu.js` (`10,989 B` raw / `4,607 B` gz-9) (`#123`).
+- **GPU Compute (PTX), 3D/WebGPU & Self-Hosted `kudac`**:
+  - 20+ CUDA PTX kernel PRs (parallel loops, reductions, `bfloat16`, `argmax`, fast `exp2`/`exp`, warp `top-k`).
+  - Freestanding `x/scene3d.kd` KGPU v2 meshes, retained atlases, skinned models, rigid-body/IK geometry, and proven `slice_bounds` contracts (`#120`).
+  - Native `kudac` executable backends (`cmd_native.go`) and `33/33` CLI Go oracle parity.
+
+### Changed
+
+- Bumped `kudaVersion` to `"0.11.0"` and `pkg.CompilerVersion` to `"kuda-0.11.0"` (invalidating stale `.kuda/cache/` entries; `kuda.buildcache.v7`).
+- Updated `README.md` and `docs/SPEC.md` with verified `grammar/kuda.bin` (`30,880 B`, `1,295` states, `350` symbols, `glr_conflicts=0`), `155` `KDxxxx` diagnostic catalog count, and `ptx` target row.
+- **`v1.0.0` remains held** until real external users, battle-tested production applications, and explicit maintainer sign-off.
+
+### Verified Invariants
+
+- `grammar/kuda.bin`: `30,880 B`, `1,295` states, `350` symbols, `0` external tokens, `glr_conflicts=0`
+- `hello_cell.kd`: exact `1,280 B` (`zero_alloc=true`, `os_io=false`, `optional_runtimes=none`, `sha=fde4277400bf`)
+- Diagnostic catalog: `155` documented `KDxxxx` codes (covering `147` emitted codes)
+- Zero `pub` visibility keyword across all `.kd` sources
+
 ## [0.10.2] - 2026-12-26
 
 Zero-allocation Linux `epoll` + `eventfd` netpoller integrated into the default M:N fiber scheduler, replacing the `250 µs` timer polling loop for event-driven microsecond socket wakeup.
