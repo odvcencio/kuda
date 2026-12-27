@@ -984,6 +984,8 @@ func (vm *mirVM) execBlock(stmts []ir.Stmt, locals map[int]mirVal, defers *[][]i
 				return cf, val, err
 			}
 
+		case *ir.CounterAdd:
+			// Profiling counter (saturating u64) — does not alter program semantics.
 		case *ir.Eval:
 			v, cf, err := vm.evalExpr(s.Expr, locals)
 			if err != nil || cf != cfNone {

@@ -76,6 +76,7 @@ type moduleCtx struct {
 	typedResBase   uint32
 	typedResSlotSz uint32
 	errSets        map[string]*ir.ErrorSetDef
+	counterBase    uint32
 }
 
 func (m *moduleCtx) errorSetFor(t ir.Type) *ir.ErrorSetDef {
@@ -105,6 +106,22 @@ func (m *moduleCtx) ensureTypedResultSlab(minSlot uint32) (base, slotSz uint32) 
 	m.typedResBase = m.internData(buf)
 	m.typedResSlotSz = slotSz
 	return m.typedResBase, m.typedResSlotSz
+}
+
+func (m *moduleCtx) ensureCounterSlab() uint32 {
+	if m.counterBase != 0 {
+		return m.counterBase
+	}
+	n := 0
+	if m.mod.CounterTable != nil {
+		n = len(m.mod.CounterTable.Sites)
+	}
+	// Unique 8-byte sentinel prevents internData from merging with any other literal.
+	// Layout (8-byte aligned inside buffer): [0..8]="KDCNTR\x00\x00", [8..16]=overflow u64, [16..16+8*n]=counters.
+	buf := make([]byte, 7+16+n*8)
+	copy(buf[:6], "KDCNTR")
+	m.counterBase = m.internData(buf)
+	return m.counterBase
 }
 
 func (m *moduleCtx) ensureWideResultSlab() uint32 {
@@ -875,6 +892,41 @@ func (c *fnCompiler) emitStmt(st ir.Stmt) error {
 		c.code.WriteByte(0xA7)
 		c.code.WriteByte(0x10)
 		writeULEB(&c.code, uint64(idx))
+	case *ir.CounterAdd:
+		if c.mctx.mod.CounterTable != nil && len(c.mctx.mod.CounterTable.Sites) > 0 {
+			// Reserved interned linear-memory counter slab: [8..16]=overflow u64, [16+id*8]=counter u64.
+			slabBase := (c.mctx.ensureCounterSlab() + 7) &^ 7
+			ovfOff := slabBase + 8
+			off := slabBase + 16 + s.CounterID*8
+			addr := c.allocTemp(valI32)
+			cur := c.allocTemp(valI64)
+			c.emitI32Const(int32(off))
+			c.emitLocalSet(addr)
+			c.emitLocalGet(addr)
+			c.code.Write([]byte{0x29, 0x03, 0x00}) // i64.load align=8 offset=0
+			c.emitLocalSet(cur)
+			// Saturating add: if delta > (UINT64_MAX - cur) store UINT64_MAX and set overflow flag, else cur+delta.
+			c.emitI64Const(int64(s.Delta))
+			c.emitI64Const(-1)
+			c.emitLocalGet(cur)
+			c.code.WriteByte(0x7D) // i64.sub
+			c.code.WriteByte(0x55) // i64.gt_u
+			c.code.Write([]byte{0x04, valI64})
+			c.emitI32Const(int32(ovfOff))
+			c.emitI64Const(1)
+			c.code.Write([]byte{0x37, 0x03, 0x00}) // i64.store align=8 offset=0
+			c.emitI64Const(-1)
+			c.code.WriteByte(0x05)
+			c.emitLocalGet(cur)
+			c.emitI64Const(int64(s.Delta))
+			c.code.WriteByte(0x7C) // i64.add
+			c.code.WriteByte(0x0B)
+			sum := c.allocTemp(valI64)
+			c.emitLocalSet(sum)
+			c.emitLocalGet(addr)
+			c.emitLocalGet(sum)
+			c.code.Write([]byte{0x37, 0x03, 0x00}) // i64.store align=8 offset=0
+		}
 	case *ir.Eval:
 		if err := c.emitExpr(s.Expr); err != nil {
 			return err

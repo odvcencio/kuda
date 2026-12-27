@@ -130,14 +130,17 @@ func compileProjectTargetLocked(path string, target ir.Target, disableCache, loc
 }
 
 type emitPrepOptions struct {
-	MIROpt   bool
-	OptDCE   bool
-	ProofOpt bool
+	MIROpt     bool
+	OptDCE     bool
+	ProofOpt   bool
+	Instrument string
+	Explain    bool
 }
 
 type emitPrepResult struct {
 	ProofOpt  *verify.ProofOptResult
 	ConstTime *verify.ConstTimeReport
+	Fusion    *verify.FusionReport
 	Summary   string
 }
 
@@ -176,6 +179,12 @@ func prepareModuleForEmit(mod *ir.Module, opts emitPrepOptions) (emitPrepResult,
 	res.ConstTime = preCT
 
 	var parts []string
+	// Verify loop-fusion proofs before optimizer passes so pre-opt tampering is rejected.
+	preFus := verify.VerifyFusion(mod)
+	res.Fusion = preFus
+	if !preFus.Passed {
+		return res, fmt.Errorf("%s", preFus.Format())
+	}
 	if opts.ProofOpt {
 		pr, perr := verify.OptimizeWithContractProofs(mod, ir.OptOptions{EnableDCE: opts.OptDCE})
 		if perr != nil {
@@ -199,6 +208,20 @@ func prepareModuleForEmit(mod *ir.Module, opts emitPrepOptions) (emitPrepResult,
 			return res, formatConstTimeError(postCT)
 		}
 		res.ConstTime = postCT
+		postFus := verify.VerifyFusionPostOpt(mod)
+		res.Fusion = postFus
+		if !postFus.Passed {
+			return res, fmt.Errorf("%s", postFus.Format())
+		}
+	}
+	if res.Fusion != nil && res.Fusion.Checked > 0 {
+		parts = append(parts, fmt.Sprintf("fusion=checked:%d,ok", res.Fusion.Checked))
+	}
+	if opts.Instrument != "" && opts.Instrument != "none" {
+		if _, ierr := verify.InstrumentCounts(mod, opts.Instrument); ierr != nil {
+			return res, ierr
+		}
+		parts = append(parts, "instrument="+opts.Instrument)
 	}
 	if res.ConstTime != nil && res.ConstTime.CheckedFuncs > 0 {
 		parts = append(parts, fmt.Sprintf("ct=checked:%d,ok", res.ConstTime.CheckedFuncs))
@@ -272,6 +295,8 @@ func cmdBuild(args []string) error {
 	noMIROpt := fs.Bool("no-mir-opt", false, "disable default Typed MIR optimizer (ir.OptimizeModule) before emission")
 	optDCE := fs.Bool("opt-dce", false, "enable call-graph dead-function elimination with --mir-opt")
 	proofOpt := fs.Bool("proof-opt", false, "run proof-guided bounds/div0/overflow elision (verify.OptimizeWithContractProofs) and stamp receipt")
+	instrumentStr := fs.String("instrument", "", "optional profiling instrumentation mode: counts")
+	explainBuild := fs.Bool("explain", false, "emit pipeline optimization and fusion proof explanation")
 	profileStr := fs.String("profile", "", "optional build profile: freestanding (zero-libc ELF + stack/no-panic/WCET analysis)")
 	emitABIStr := fs.String("emit-abi", "", "emit sealed polyglot ABI headers (comma-separated: c,ts,py,lean)")
 	pkgName := fs.String("pkg", "", "Go package name override for --target=gopkg")
@@ -396,9 +421,11 @@ func cmdBuild(args []string) error {
 		return buildEmitABI(inFile, *outPath, *emitABIStr, *noCache, *locked)
 	}
 	prepOpts := emitPrepOptions{
-		MIROpt:   *mirOpt && !*noMIROpt,
-		OptDCE:   *optDCE,
-		ProofOpt: *proofOpt,
+		MIROpt:     *mirOpt && !*noMIROpt,
+		OptDCE:     *optDCE,
+		ProofOpt:   *proofOpt,
+		Instrument: *instrumentStr,
+		Explain:    *explainBuild,
 	}
 	if s := strings.ToLower(strings.TrimSpace(*profileStr)); s != "" {
 		if s != "freestanding" {
@@ -409,31 +436,53 @@ func cmdBuild(args []string) error {
 
 	t0 := time.Now()
 	var lastProofOpt *verify.ProofOptResult
+	var lastMod *ir.Module
 	applyPrep := func(mod *ir.Module) (string, error) {
 		pr, perr := prepareModuleForEmit(mod, prepOpts)
 		if perr != nil {
 			return "", perr
 		}
+		lastMod = mod
 		if pr.ProofOpt != nil {
 			lastProofOpt = pr.ProofOpt
+		}
+		if prepOpts.Explain && mod.SourceFile != "" {
+			if src, serr := os.ReadFile(mod.SourceFile); serr == nil {
+				if out, eerr := frontend.Explain(mod.SourceFile, src, 0); eerr == nil {
+					fmt.Fprint(os.Stderr, out)
+				}
+			}
 		}
 		return pr.Summary, nil
 	}
 	stampProofReceipt := func(recPath string) error {
-		if lastProofOpt == nil || recPath == "" {
+		if recPath == "" {
+			return nil
+		}
+		if lastProofOpt == nil && (lastMod == nil || len(lastMod.FusionProofs) == 0) {
 			return nil
 		}
 		raw, rerr := os.ReadFile(recPath)
-		if rerr != nil {
-			return writeReceiptFile(recPath, lastProofOpt.Receipt)
+		var rec *ir.Receipt
+		if rerr == nil {
+			rec, _ = ir.UnmarshalReceipt(raw)
 		}
-		rec, uerr := ir.UnmarshalReceipt(raw)
-		if uerr != nil || rec == nil {
-			return writeReceiptFile(recPath, lastProofOpt.Receipt)
+		if rec == nil && lastProofOpt != nil && lastProofOpt.Receipt != nil {
+			rec = lastProofOpt.Receipt
 		}
-		if lastProofOpt.Receipt != nil {
+		if rec == nil && lastMod != nil {
+			rec = ir.BuildReceipt(lastMod, target.String())
+		}
+		if rec == nil {
+			return nil
+		}
+		rec.Version = ir.ReceiptVersion
+		if lastProofOpt != nil && lastProofOpt.Receipt != nil {
 			rec.GuardsElided = lastProofOpt.Receipt.GuardsElided
 			rec.ProofElisions = lastProofOpt.Receipt.ProofElisions
+		}
+		if lastMod != nil && len(lastMod.FusionProofs) > 0 {
+			rec.FusionProofs = append([]ir.FusionProof(nil), lastMod.FusionProofs...)
 		}
 		return writeReceiptFile(recPath, rec)
 	}

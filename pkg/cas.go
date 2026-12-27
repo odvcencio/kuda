@@ -718,19 +718,27 @@ func casHashStmts(b *strings.Builder, stmts []ir.Stmt) {
 			casHashStmts(b, s.Else)
 			b.WriteString("};")
 		case *ir.While:
-			b.WriteString("WH(")
+			fmt.Fprintf(b, "WH(%s,", s.LoopID)
+			if s.VecPlan != nil {
+				fmt.Fprintf(b, "VP(%d,%d,%t,%s,%t),", s.VecPlan.Width, s.VecPlan.Lanes, s.VecPlan.Tail, s.VecPlan.RequiredFeatures, s.VecPlan.ScalarFallback)
+			}
 			casHashExpr(b, s.Cond)
 			b.WriteString("){")
 			casHashStmts(b, s.Body)
 			b.WriteString("};")
 		case *ir.ForRange:
-			fmt.Fprintf(b, "FR(%d,%t,", s.ItemID, s.Inclusive)
+			fmt.Fprintf(b, "FR(%s,%d,%t,", s.LoopID, s.ItemID, s.Inclusive)
+			if s.VecPlan != nil {
+				fmt.Fprintf(b, "VP(%d,%d,%t,%s,%t),", s.VecPlan.Width, s.VecPlan.Lanes, s.VecPlan.Tail, s.VecPlan.RequiredFeatures, s.VecPlan.ScalarFallback)
+			}
 			casHashExpr(b, s.Start)
 			b.WriteByte(',')
 			casHashExpr(b, s.End)
 			b.WriteString("){")
 			casHashStmts(b, s.Body)
 			b.WriteString("};")
+		case *ir.CounterAdd:
+			fmt.Fprintf(b, "CNT(%d,%d);", s.CounterID, s.Delta)
 		case *ir.Switch:
 			b.WriteString("SW(")
 			casHashExpr(b, s.Scrutinee)

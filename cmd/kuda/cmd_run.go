@@ -40,6 +40,7 @@ func cmdRun(args []string) (int, error) {
 	noMIROpt := fs.Bool("no-mir-opt", false, "disable default Typed MIR optimizer before running")
 	optDCE := fs.Bool("opt-dce", false, "enable call-graph dead-function elimination with --mir-opt")
 	proofOpt := fs.Bool("proof-opt", false, "run proof-guided optimization before running")
+	profileOut := fs.String("profile-out", "", "enable saturating execution counters and write JSON measurements after completion")
 	runtimeStr := fs.String("runtime", "fibers", "concurrency runtime: pthread or fibers")
 	inFile, progArgs, err := parseInterspersed(fs, args)
 	if err != nil {
@@ -99,6 +100,9 @@ func cmdRun(args []string) (int, error) {
 		if prof.kind != "" {
 			return prof.run(ctx, mod, proj, runtimeMode, progArgs)
 		}
+		if *profileOut != "" {
+			return runWithCounterProfile(mod, *profileOut)
+		}
 		extra := mod.SigDigest + "|" + mod.BodyDigest
 		return buildCacheAndExecModule(ctx, mod, nil, *optLevel, *march, runtimeMode, prep, extra, proj, *debug, *noCache, *diffOpt, progArgs, dr)
 	}
@@ -116,6 +120,16 @@ func cmdRun(args []string) (int, error) {
 		if err != nil {
 			return 1, fmt.Errorf("read %s: %w", inFile, err)
 		}
+	}
+	if *profileOut != "" {
+		mod, diags, cerr := frontend.Compile(displayName, rawSrc)
+		if cerr != nil {
+			return 1, fmt.Errorf("compile %s:\n%s", displayName, frontend.RenderDiagnostics(rawSrc, diags))
+		}
+		if _, perr := prepareModuleForEmit(mod, prep); perr != nil {
+			return 1, perr
+		}
+		return runWithCounterProfile(mod, *profileOut)
 	}
 	return runScriptSourceWithRuntime(ctx, displayName, rawSrc, *optLevel, *march, runtimeMode, prep, *debug, *noCache, *diffOpt, progArgs, dr, prof)
 }

@@ -60,16 +60,22 @@ func cmdFmt(args []string) error {
 func cmdExplain(args []string) error {
 	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
 	line := fs.Int("line", 0, "focus explanation on the declaration enclosing this 1-based line")
-	if err := fs.Parse(args); err != nil {
+	asJSON := fs.Bool("json", false, "emit machine-readable JSON explanation (including fusion proofs and capture layouts)")
+	inFile, _, err := parseInterspersed(fs, args)
+	if err != nil {
 		return err
 	}
-	if fs.NArg() < 1 {
-		return fmt.Errorf("missing input <file.kd>")
-	}
-	inFile := fs.Arg(0)
 	src, err := os.ReadFile(inFile)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", inFile, err)
+	}
+	if *asJSON {
+		out, err := frontend.ExplainJSON(inFile, src, *line)
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(out))
+		return nil
 	}
 	out, err := frontend.Explain(inFile, src, *line)
 	if err != nil {

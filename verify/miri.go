@@ -78,11 +78,13 @@ type MiriViolation struct {
 
 // MiriResult holds the final value, step count, and any UB violations found.
 type MiriResult struct {
-	OK         bool            `json:"ok"`
-	Value      MiriValue       `json:"value"`
-	Snapshot   *MiriSnapshot   `json:"snapshot,omitempty"`
-	Steps      int             `json:"steps"`
-	Violations []MiriViolation `json:"violations,omitempty"`
+	OK              bool            `json:"ok"`
+	Value           MiriValue       `json:"value"`
+	Snapshot        *MiriSnapshot   `json:"snapshot,omitempty"`
+	Steps           int             `json:"steps"`
+	Counters        []uint64        `json:"counters,omitempty"`
+	CounterOverflow bool            `json:"counter_overflow,omitempty"`
+	Violations      []MiriViolation `json:"violations,omitempty"`
 }
 
 // Format renders a compact diagnostic summary for MIRI results.
@@ -139,10 +141,12 @@ type miriVM struct {
 	nextTag   uint64
 	nextGen   uint64
 	liveGens  map[uint64]bool
-	steps     int
-	viols     []MiriViolation
-	halted    bool
-	grants    *GrantTable
+	steps           int
+	counters        []uint64
+	counterOverflow bool
+	viols           []MiriViolation
+	halted          bool
+	grants          *GrantTable
 }
 
 // EvalMIRI strictly interprets `fnName` inside `mod`, checking provenance,
@@ -181,6 +185,9 @@ func EvalMIRI(mod *ir.Module, fnName string, args []MiriValue, cfg MiriConfig) (
 	if vm.grants == nil {
 		vm.grants = NewGrantTable(cfg.Namespace)
 	}
+	if mod.CounterTable != nil && len(mod.CounterTable.Sites) > 0 {
+		vm.counters = make([]uint64, len(mod.CounterTable.Sites))
+	}
 	for _, sd := range mod.Structs {
 		vm.structs[sd.Name] = sd
 	}
@@ -211,11 +218,13 @@ func EvalMIRI(mod *ir.Module, fnName string, args []MiriValue, cfg MiriConfig) (
 		}
 	}
 	return &MiriResult{
-		Snapshot:   snapshot,
-		OK:         len(vm.viols) == 0,
-		Value:      val,
-		Steps:      vm.steps,
-		Violations: vm.viols,
+		Snapshot:        snapshot,
+		OK:              len(vm.viols) == 0,
+		Value:           val,
+		Steps:           vm.steps,
+		Counters:        vm.counters,
+		CounterOverflow: vm.counterOverflow,
+		Violations:      vm.viols,
 	}, nil
 }
 
@@ -687,6 +696,16 @@ func (vm *miriVM) execBlock(fr *miriFrame, stmts []ir.Stmt) (MiriValue, miriFlow
 			gv, ok := vm.evalExpr(fr, st.Grant, st.Pos)
 			if ok {
 				vm.grants.Clunk(UnpackGrantHandle(gv.Uint))
+			}
+		case *ir.CounterAdd:
+			if int(st.CounterID) < len(vm.counters) {
+				cur := vm.counters[st.CounterID]
+				if st.Delta > ^uint64(0)-cur {
+					vm.counters[st.CounterID] = ^uint64(0)
+					vm.counterOverflow = true
+				} else {
+					vm.counters[st.CounterID] = cur + st.Delta
+				}
 			}
 		case *ir.Eval:
 			if _, ok := vm.evalExpr(fr, st.Expr, st.Pos); !ok {

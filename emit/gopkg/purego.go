@@ -547,6 +547,12 @@ func renderPureGoMIRFile(ctx *emitContext) string {
 	if useWideInt {
 		b.WriteString(gowide.RuntimeSource)
 	}
+	if ctx.mod.CounterTable != nil && len(ctx.mod.CounterTable.Sites) > 0 {
+		fmt.Fprintf(&b, "var kdCounters [%d]uint64\nvar kdCounterOverflow bool\n", len(ctx.mod.CounterTable.Sites))
+		b.WriteString("func kdCounterAdd(id uint32, delta uint64) {\n")
+		b.WriteString("\tcur := kdCounters[id]\n")
+		b.WriteString("\tif delta > ^uint64(0)-cur { kdCounters[id] = ^uint64(0); kdCounterOverflow = true } else { kdCounters[id] = cur + delta }\n}\n\n")
+	}
 
 	// Built-in 4x8-lane IEEE-754 tree-reduced float32 dot product matching `__kd_dot32_tree_f32` bit-for-bit:
 	b.WriteString(`func lcPureSimdDot32TreeF32(a, b []float32) float32 {
@@ -1070,6 +1076,10 @@ func renderGoBlock(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope, loop bo
 				renderGoStmts(b, arm.Body, sc)
 			}
 			b.WriteString("\t}\n")
+		case *ir.CounterAdd:
+			if sc.ctx.mod.CounterTable != nil && len(sc.ctx.mod.CounterTable.Sites) > 0 {
+				fmt.Fprintf(b, "\tkdCounterAdd(%d, %d)\n", s.CounterID, s.Delta)
+			}
 		case *ir.Eval:
 			if sop, ok := s.Expr.(*ir.SimdOp); ok && sop.Op == "store" && isPortableGoPkgSimd(sop) {
 				b.WriteString("\t" + renderGoPortableSimdOp(sop, sc) + "\n")

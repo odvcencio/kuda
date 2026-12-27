@@ -810,6 +810,12 @@ func (cg *codegen) emitRuntime(b *strings.Builder) {
 	if moduleUsesGrants(cg.mod) {
 		emitPortableGrantRuntime(b, cg.mod)
 	}
+	if cg.mod.CounterTable != nil && len(cg.mod.CounterTable.Sites) > 0 {
+		fmt.Fprintf(b, "var kdCounters [%d]uint64\nvar kdCounterOverflow bool\n", len(cg.mod.CounterTable.Sites))
+		b.WriteString("func kdCounterAdd(id uint32, delta uint64) {\n")
+		b.WriteString("\tcur := kdCounters[id]\n")
+		b.WriteString("\tif delta > ^uint64(0)-cur { kdCounters[id] = ^uint64(0); kdCounterOverflow = true } else { kdCounters[id] = cur + delta }\n}\n\n")
+	}
 	if cg.feat.simd {
 		b.WriteString(`type kdVec4f [4]float32
 type kdVec4i [4]int32
@@ -2297,6 +2303,11 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 		}
 		fe.indent(depth)
 		fmt.Fprintf(fe.b, "kdGrantClunk(%s)\n", gv)
+	case *ir.CounterAdd:
+		if fe.cg.mod.CounterTable != nil && len(fe.cg.mod.CounterTable.Sites) > 0 {
+			fe.indent(depth)
+			fmt.Fprintf(fe.b, "kdCounterAdd(%d, %d)\n", s.CounterID, s.Delta)
+		}
 	case *ir.Eval:
 		v, err := fe.emitExpr(s.Expr, depth)
 		if err != nil {

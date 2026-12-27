@@ -246,6 +246,13 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 
 	// Emit module constants and globals.
 	e.emitConstsAndGlobals(&b)
+	if workMod.CounterTable != nil && len(workMod.CounterTable.Sites) > 0 {
+		fmt.Fprintf(&b, "static uint64_t kd_counters[%d];\nstatic uint8_t kd_counter_overflow = 0;\n", len(workMod.CounterTable.Sites))
+		b.WriteString("static inline void kd_counter_add(uint32_t id, uint64_t delta) {\n")
+		b.WriteString("    uint64_t cur = kd_counters[id];\n")
+		b.WriteString("    if (delta > UINT64_MAX - cur) { kd_counters[id] = UINT64_MAX; kd_counter_overflow = 1; }\n")
+		b.WriteString("    else { kd_counters[id] = cur + delta; }\n}\n\n")
+	}
 
 	// Emit extern C function prototypes.
 	e.emitExternDecls(&b)
@@ -1218,7 +1225,7 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 			case *ir.SendStmt:
 				scanExpr(s.Channel)
 				scanExpr(s.Val)
-			case *ir.Eval:
+	case *ir.Eval:
 				scanExpr(s.Expr)
 			}
 		}
@@ -2827,6 +2834,12 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			return err
 		}
 		fmt.Fprintf(b, "%skd_grant_clunk(%s);\n", ind, gv)
+		return nil
+
+	case *ir.CounterAdd:
+		if e.mod.CounterTable != nil && len(e.mod.CounterTable.Sites) > 0 {
+			fmt.Fprintf(b, "%skd_counter_add(%du, %dULL);\n", ind, s.CounterID, s.Delta)
+		}
 		return nil
 
 	case *ir.Eval:
