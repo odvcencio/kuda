@@ -11,7 +11,7 @@ func BrowserCoreRuntime() []byte {
 }
 
 // BrowserGPURuntime returns the minified standalone KGPU v2 decoder and WebGPU
-// player ES module, loaded lazily when a page contains [data-kor-scene].
+// player ES module, loaded lazily when a page contains [data-shimu-scene].
 func BrowserGPURuntime() []byte {
 	b, err := EmitGPUV2(true)
 	if err != nil {

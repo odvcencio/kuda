@@ -113,7 +113,7 @@ assert.equal(applyGSXM(packet,doc),9);
 assert.equal(level.textContent,"4");assert.equal(scale.children[0].textContent,"40");
 const memory=new WebAssembly.Memory({initial:1});
 const ptr=s=>Number(s&0xffffffffn);
-const bridge=createBridge({memory,kor_event(state,kind,data,out){
+const bridge=createBridge({memory,shimu_event(state,kind,data,out){
   assert.equal(ptr(state),65536);assert.equal(kind,2);
   assert.equal(Buffer.from(memory.buffer,ptr(data),Number(data>>32n)).toString(),"4,1");
   new Uint8Array(memory.buffer,ptr(out),packet.length).set(packet);
@@ -129,12 +129,12 @@ bridge.frame([0,0,0,0]);
 assert.deepEqual([...frame],[1,2,3,4]);
 assert.throws(()=>bridge.frame(new Uint8Array(60000)));
 const loc=new URL("https://local.test/");
-const anchor={href:"/studio",hasAttribute:()=>false,closest:s=>s==="[data-kor-native]"?null:anchor};
+const anchor={href:"/studio",hasAttribute:()=>false,closest:s=>s==="[data-shimu-native]"?null:anchor};
 assert.equal(managedLink(anchor,loc).pathname,"/studio");
 assert.equal(managedLink({...anchor,closest:()=>anchor},loc),undefined);
 anchor.href="https://external.test/a";assert.equal(managedLink(anchor,loc),undefined);anchor.href="/studio";
 let preserved, focused, selection, swaps=0;
-const active={dataset:{korKey:"edit"},localName:"input",type:"text",name:"title",isConnected:true,
+const active={dataset:{shimuKey:"edit"},localName:"input",type:"text",name:"title",isConnected:true,
   selectionStart:1,selectionEnd:3,focus(){focused=true},setSelectionRange(...s){selection=s}};
 const from={querySelectorAll:()=>[active],replaceWith(){swaps++}};
 const to={dataset:{path:"/studio"},querySelectorAll:()=>[{...active,replaceWith(el){preserved=el}}]};
@@ -149,13 +149,13 @@ const win={document:doc,location:loc,history:{pushState(){pushes++}},scrollTo(){
   DOMParser:class{parseFromString(){return next}},
   FormData:class extends URLSearchParams{constructor(){super("_kd_csrf=token&level=5")}},
   async fetch(url,opts){
-    assert.equal(opts.headers["X-Kor-Nav"],"1");
+    assert.equal(opts.headers["X-Shimu-Nav"],"1");
     if(opts.method==="POST"){
       posts++;assert.equal(opts.headers["X-CSRF-Token"],"token");
       assert.equal(opts.body.get("level"),"5");
-      return new Response("{}",{headers:{"X-Kor-Redirect":"/studio"}});
+      return new Response("{}",{headers:{"X-Shimu-Redirect":"/studio"}});
     }
-    pages++;return new Response("html",{headers:{"Content-Type":"text/html","X-Kor-Nav":"1"}});
+    pages++;return new Response("html",{headers:{"Content-Type":"text/html","X-Shimu-Nav":"1"}});
   }};
 const visit=navigation(win,()=>mounts++);
 handlers.pointerover({target:anchor});await new Promise(r=>setTimeout(r,140));
@@ -171,7 +171,7 @@ assert.equal(posts,1);
 
 // Live transports share a single WASM bridge. Late events from a disposed
 // canvas cannot mutate the next page.
-const calls=[],listeners={},stream={},canvas={dataset:{korInit:"5"}};
+const calls=[],listeners={},stream={},canvas={dataset:{shimuInit:"5"}};
 let socket,source,displayed=canvas;
 class Socket {
   constructor(url){socket=this;assert.equal(url.href,"wss://local.test/ws");this.readyState=1}
@@ -188,7 +188,7 @@ const liveDoc={addEventListener(name,f){(listeners[name]??=[]).push(f)},
 const mount=connectLive({...win,navigator:{},document:liveDoc,WebSocket:Socket,EventSource},
   {event:(kind,data)=>calls.push([kind,data]),resetGPU(){calls.push("reset")}});
 assert.equal(canvas.hidden,true);
-const button={dataset:{korEvent:"up"},closest:s=>s.includes("kor-event")?button:null};
+const button={dataset:{shimuEvent:"up"},closest:s=>s.includes("shimu-event")?button:null};
 for (const click of listeners.click) click({target:button});
 assert.equal(socket.sent,"up");
 socket.onmessage({data:"4,3"});
@@ -209,16 +209,16 @@ const mesh = new Uint8Array(fs.readFileSync("mesh.bin"));
 const rgba = new Uint8Array(16).fill(0xaa);
 const asset = {id:25, width:2, height:2, rgba};
 
-// (a) Island-only page (data-kor-island, NO data-kor-scene): hydrates GSXM +
+// (a) Island-only page (data-shimu-island, NO data-shimu-scene): hydrates GSXM +
 // $signals and NEVER calls loadGPU / never imports gpu.js.
 let gpuLoads = 0, loadedURL = null;
-const makeIsland = () => ({children:[{}], getAttribute:()=>"$level", hasAttribute:k=>k==="data-kor-island"});
+const makeIsland = () => ({children:[{}], getAttribute:()=>"$level", hasAttribute:k=>k==="data-shimu-island"});
 const level = makeIsland(), scale = makeIsland();
 let sceneEl = null;
 const docA = {
   getElementById: id => ({level, scale}[id]),
   addEventListener() {},
-  querySelector: s => s.includes("data-kor-scene") ? sceneEl : null,
+  querySelector: s => s.includes("data-shimu-scene") ? sceneEl : null,
   querySelectorAll: () => [],
 };
 const loc = new URL("https://local.test/");
@@ -270,27 +270,27 @@ const mountA = connectLive({...winA, WebSocket: MockWS}, bridgeA, {loadGPU, gpuU
 assert.equal(gpuLoads, 0, "island-only page must never load gpu.js");
 
 // (c) Soft-nav from island-only page to 3D page triggers lazy gpu.js import on arrival.
-sceneEl = {dataset: {korInit: "1"}, hidden: true};
+sceneEl = {dataset: {shimuInit: "1"}, hidden: true};
 mountA();
 await new Promise(r => setTimeout(r, 30));
 assert.equal(gpuLoads, 1, "soft-nav to 3D page must lazy-load gpu.js once");
 assert.equal(loadedURL, "./gpu.js");
 // Navigating again must reuse the memoized module.
 sceneEl = null; mountA();
-sceneEl = {dataset: {korInit: "2"}, hidden: true}; mountA();
+sceneEl = {dataset: {shimuInit: "2"}, hidden: true}; mountA();
 await new Promise(r => setTimeout(r, 20));
 assert.equal(gpuLoads, 1, "gpu.js import must be memoized across navigations");
 
-// (b) Fresh 3D page (data-kor-scene): lazy-imports real ./gpu.js via default
+// (b) Fresh 3D page (data-shimu-scene): lazy-imports real ./gpu.js via default
 // URL resolution (no loadGPU hook) and replays KGPU v2 opaque/alpha mesh frame.
 const mod = await import("./gpu.js");
 let directLoads = 0;
-let sceneB = {dataset: {korInit: "3"}, hidden: true};
+let sceneB = {dataset: {shimuInit: "3"}, hidden: true};
 const docB = {
   addEventListener() {},
   querySelector: s => {
-    if (s.includes("script[data-kor-boot]")) return {getAttribute: k => k === "data-kor-gpu" ? "./gpu.js" : null};
-    if (s.includes("data-kor-scene")) return sceneB;
+    if (s.includes("script[data-shimu-boot]")) return {getAttribute: k => k === "data-shimu-gpu" ? "./gpu.js" : null};
+    if (s.includes("data-shimu-scene")) return sceneB;
     return null;
   },
   querySelectorAll: () => [],
@@ -318,8 +318,8 @@ let defaultErr = null;
 const docC = {
   addEventListener() {},
   querySelector: s => {
-    if (s.includes("data-kor-scene")) return {dataset: {korInit: "4"}, hidden: true};
-    if (s.includes("data-kor-status")) return {set textContent(v) { defaultErr = v; }};
+    if (s.includes("data-shimu-scene")) return {dataset: {shimuInit: "4"}, hidden: true};
+    if (s.includes("data-shimu-status")) return {set textContent(v) { defaultErr = v; }};
     return null;
   },
   querySelectorAll: () => [],

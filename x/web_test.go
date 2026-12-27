@@ -172,7 +172,7 @@ func Proof() -> i32 {
     if !text.Equal(web.ReturnTarget(b"/a?b=1#here"),b"/a?b=1#here") {return 40}
     if !web.WantsJSON(b"Accept: text/plain, Application/JSON; q=0.5\r\n\r\n",0) || web.WantsJSON(b"Accept: application/json;q=0\r\n\r\n",0) {return 41}
     if web.WeakETag(b"sample",dst[..]) != 26 || !web.IfNoneMatch(dst[2..26],dst[0..26]) || !web.IfNoneMatch(b"\"a\", W/\"b\"",b"\"b\"") || web.IfNoneMatch(b"\"a\"",b"\"b\"") {return 42}
-    if !text.Equal(web.CacheControl(true,true),b"private, no-store") || web.NavHeaders(buf[..],0,true,b"/a") > 768 || text.IndexOfSub(buf[..],b"X-Kor-Redirect: /a\r\n") < 0 {return 43}
+    if !text.Equal(web.CacheControl(true,true),b"private, no-store") || web.NavHeaders(buf[..],0,true,b"/a") > 768 || text.IndexOfSub(buf[..],b"X-Shimu-Redirect: /a\r\n") < 0 {return 43}
     let flash = web.SignFlash(key,b"saved",20,buf[..])
     if flash > 768 || web.OpenFlash(key,buf[0..flash],19,dst[..]) != 5 || !text.Equal(dst[0..5],b"saved") || web.OpenFlash(key,buf[0..flash],20,dst[..]) != text.Bad() {return 44}
     buf[10] = buf[10] ^ 1u8
