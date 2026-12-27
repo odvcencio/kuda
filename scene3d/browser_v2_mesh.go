@@ -1,6 +1,7 @@
 package scene3d
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -13,6 +14,49 @@ type meshRangeV2 struct {
 	vertexOffset, vertexCount            uint32
 	indexOffset, indexCount, indexFormat uint32
 	instanceRangeV2
+	vertexDirtyStart, vertexDirtyEnd int // absolute byte interval, empty when end is zero
+}
+
+// UpdateVertices copies positions, normals and UVs into an existing mesh.
+// first is a local vertex index. Mesh size, indices and instance rows stay
+// fixed. Frame uploads one span per changed mesh, even when it is hidden.
+func (p *BrowserPlanV2) UpdateVertices(id ObjectID, first int, src []Vertex) error {
+	if p == nil || id < 0 || int(id) >= len(p.ranges) {
+		return fmt.Errorf("scene3d: invalid object id %d", id)
+	}
+	r := &p.ranges[id]
+	if first < 0 || first > int(r.vertexCount) || len(src) > int(r.vertexCount)-first {
+		return fmt.Errorf("scene3d: vertex write outside %d vertices on object %d", r.vertexCount, id)
+	}
+	// Validate the entire patch before writing any of it to the snapshot.
+	for i, v := range src {
+		for _, f := range [...]float32{v.Pos[0], v.Pos[1], v.Pos[2], v.Normal[0], v.Normal[1], v.Normal[2], v.UV[0], v.UV[1]} {
+			if math.Float32bits(f)&0x7f800000 == 0x7f800000 {
+				return fmt.Errorf("scene3d: object %d has a non-finite attribute at vertex %d", id, first+i)
+			}
+		}
+	}
+	var row [32]byte
+	for i, v := range src {
+		start := int(r.vertexOffset) + (first+i)*len(row)
+		end := start + len(row)
+		dst := p.vertices[start:end]
+		if p.surfaceHandle == 0 {
+			putVertex(dst, v) // setup always uploads the complete snapshot
+			continue
+		}
+		putVertex(row[:], v)
+		if bytes.Equal(dst, row[:]) {
+			continue
+		}
+		copy(dst, row[:])
+		if r.vertexDirtyEnd == 0 || start < r.vertexDirtyStart {
+			r.vertexDirtyStart = start
+		}
+		r.vertexDirtyEnd = max(r.vertexDirtyEnd, end)
+		p.verticesDirty = true
+	}
+	return nil
 }
 
 // snapshotMeshes packs local indices. Binding each draw's own vertex range
@@ -67,8 +111,7 @@ func (p *BrowserPlanV2) snapshotMeshes(s *Scene, indices map[ObjectID][]int, cap
 			return fmt.Errorf("scene3d: geometry exceeds GPU v2 frame size")
 		}
 		p.ranges[i] = r
-		// Copy values only. Neither the original vertex slices nor later scene
-		// changes are consulted when the plan renders its immutable geometry.
+		// The snapshot never retains the scene's vertex slices.
 		p.state.Objects[i] = Object{ID: obj.ID, NodeID: obj.NodeID, Material: obj.Material, Visible: obj.Visible}
 	}
 	if vertexSize == 0 {
@@ -78,16 +121,12 @@ func (p *BrowserPlanV2) snapshotMeshes(s *Scene, indices map[ObjectID][]int, cap
 	if err := p.snapshotInstances(s, capacity, remaining, uint64(limits.MaxRecords)-drawRecords); err != nil {
 		return err
 	}
-	p.vertices = make([]byte, 0, vertexSize)
+	p.vertices = make([]byte, vertexSize)
 	p.indices = make([]byte, indexSize)
 	for i, obj := range s.Objects {
-		data := verticesToBytes(obj.Mesh.Vertices)
-		for j := 0; j < len(data); j += 4 {
-			if binary.LittleEndian.Uint32(data[j:])&0x7f800000 == 0x7f800000 {
-				return fmt.Errorf("scene3d: object %d has a non-finite vertex attribute", i)
-			}
+		if err := p.UpdateVertices(obj.ID, 0, obj.Mesh.Vertices); err != nil {
+			return err
 		}
-		p.vertices = append(p.vertices, data...)
 		r := p.ranges[i]
 		dst := p.indices[r.indexOffset:]
 		for _, idx := range indices[obj.ID] {

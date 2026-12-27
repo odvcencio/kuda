@@ -10,9 +10,9 @@ import (
 
 const uniformStrideV2 = 256
 
-// BrowserPlanV2 owns one static geometry snapshot and one GPU replay session.
+// BrowserPlanV2 owns one fixed-topology snapshot and one GPU replay session.
 // Use its setters to animate the snapshot. Rebuild it and its player to change
-// geometry, the object list or the surface. A plan is not safe for concurrent use.
+// topology, the object list or the surface. A plan is not safe for concurrent use.
 type BrowserPlanV2 struct {
 	Manifest   *gfx3d.GraphManifest
 	Camera     Camera
@@ -26,6 +26,7 @@ type BrowserPlanV2 struct {
 	instanceStride                  int // floats per row in slot 1, zero for ordinary scenes
 	uniforms, materials             []byte
 	lastCamera                      Camera
+	verticesDirty                   bool
 	transformsDirty, materialsDirty bool
 	lastID                          uint64
 	epoch, surfaceHandle            uint32
@@ -230,8 +231,12 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 	var e gfx3d.GPUCommandEncoderV2
 	if setup {
 		p.createResources(&e)
-	} else if p.instanceStride != 0 {
+	} else if p.verticesDirty || p.instanceStride != 0 {
 		for _, r := range p.ranges {
+			if r.vertexDirtyEnd != 0 {
+				start, end := r.vertexDirtyStart, r.vertexDirtyEnd
+				e.Record(gfx3d.GpuOpWriteBuffer, verticesV2, uint32(start), e.Bulk(p.vertices[start:end]), uint32(end-start))
+			}
 			if r.dirtyEnd != 0 {
 				start, end := r.dirtyStart, r.dirtyEnd
 				e.Record(gfx3d.GpuOpWriteBuffer, instancesV2, uint32(start), e.Bulk(p.instances[start:end]), uint32(end-start))
@@ -287,13 +292,17 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 	}
 	e.Record(gfx3d.GpuOpEndPass)
 	e.Record(gfx3d.GpuOpSubmit)
+	// Count actual writes so static scenes need no per-mesh upload reservation.
+	limits := gfx3d.DefaultDeviceLimits()
+	if !setup && e.RecordCount() > limits.MaxRecords {
+		return nil, fmt.Errorf("scene3d: too many GPU v2 frame records")
+	}
 	// Record defers encoding errors to Finalize. Standalone validation only
 	// applies to full frames. Replay validates deltas against live resources.
 	frame, err := e.Finalize(p.Manifest, frameID, epoch, flags)
 	if err != nil {
 		return nil, err
 	}
-	limits := gfx3d.DefaultDeviceLimits()
 	if setup {
 		if _, err = gfx3d.DecodeAndValidateGPUFrameV2(frame, p.Manifest, limits); err != nil {
 			return nil, err
@@ -301,10 +310,12 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 	} else if len(frame) > int(limits.MaxFrameBytes) {
 		return nil, fmt.Errorf("scene3d: GPU v2 frame too large")
 	}
-	if p.instanceStride != 0 {
+	if p.verticesDirty || p.instanceStride != 0 {
 		for i := range p.ranges {
+			p.ranges[i].vertexDirtyEnd = 0
 			p.ranges[i].dirtyEnd = 0
 		}
+		p.verticesDirty = false
 	}
 	p.surfaceHandle, p.epoch, p.lastID = surface, epoch, frameID
 	p.lastCamera, p.transformsDirty, p.materialsDirty = p.Camera, false, false
