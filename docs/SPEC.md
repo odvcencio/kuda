@@ -235,7 +235,7 @@ A struct and its copies may live only as long as every borrowed field. You can r
 Kuda uses a clean-break flat package layout anchored at `kuda.toml` (no `src/` wrapper directory and no quoted relative imports):
 
 1. **One directory = one package**: `.kd` files live directly inside their package directory. Every `.kd` file in a directory must declare the same `pkg <name>` (`KD5005` on mismatch). Files named `*_test.kd` are excluded from regular builds and included when test compilation requests them.
-2. **Module-root discovery**: Commands (`kuda build ./cmd/app`, `kuda run ./cmd/app`, `kuda check ./cmd/app`) walk upward from the target directory to locate the nearest `kuda.toml` module root, caching artifacts under `<module_root>/.kuda/cache/`.
+2. **Module-root discovery**: A `kuda build` source path inside a module selects its enclosing package. The build includes sibling sources and resolves the same import graph as a directory build on C23 and WASM32. A source path outside a module remains standalone. Commands (`kuda build ./cmd/app`, `kuda run ./cmd/app`, `kuda check ./cmd/app`) walk upward from the target directory to locate the nearest `kuda.toml` module root, caching artifacts under `<module_root>/.kuda/cache/`.
 3. **Module-rooted dotted imports only**:
    - `import std.<mod>` resolves an embedded standard library module (`KD5002` if unknown).
    - `import <module>.<subpkg>` (or `<module>.<a>.<b>`) resolves `<module_root>/<subpkg>/` (or `<module_root>/a/b/`).
@@ -290,13 +290,35 @@ To build standalone real-world CLI tools (such as `examples/kdgrep/`) with **zer
 | `net.listen` / `net.dial` / `net.accept` / `net.accept_timeout` | `(str) -> !i32`, `(i32) -> !i32`, `(i32, u32) -> !i32` | `/net/tcp:rw` (`KD4201`) | Non-blocking, fiber-aware cooperative TCP sockets (`TCP_NODELAY`, `O_NONBLOCK`) |
 | `net.read` / `net.read_timeout` | `(i32, []mut u8) -> !usize`, `(i32, []mut u8, u32) -> !usize` | `/net/tcp:ro` (`KD4201`) | Cooperative `POLLIN` wait; `Ok(0)` on EOF, `Err(110)` on timeout |
 | `net.write` | `(i32, []u8) -> !usize` | `/net/tcp:wo` (`KD4201`) | Full write-all loop with `MSG_NOSIGNAL` / `SO_NOSIGPIPE` |
+| `net.dial_timeout` | `(str, u32) -> !i32` | `/net/tcp:rw` | Nonblocking connect with a millisecond timeout |
+| `net.write_timeout` | `(i32, []u8, u32) -> !usize` | `/net/tcp:wo` | The deadline covers the entire write. A timeout can follow a partial send. |
+| `net.shutdown` | `(i32, i32) -> !i32` | `/net/tcp:rw` | Stop reads (0), writes (1), or both (2). The caller still owns the descriptor. |
+| `net.peer_addr` | `(i32, []mut u8) -> !usize` | `/net/tcp:stat` | Returns the address length in bytes, excluding the optional NUL. |
+| `net.udp_bind` | `(str) -> !i32` | `/net/udp:rw` | Nonblocking datagram socket |
+| `net.udp_send_to` | `(i32, str, []u8) -> !usize` | `/net/udp:wo` | Send one datagram |
+| `net.udp_recv_from` | `(i32, []mut u8, []mut u8, u32) -> !usize` | `/net/udp:ro` | Returns payload bytes copied. The second buffer receives a NUL-terminated sender address. |
+| `net.poll` | `([]i32, []u16, []mut u16, u32) -> !usize` | `/net:stat` | POSIX event masks, up to 256 descriptors per call. Returns a ready count or zero on timeout. |
 | `net.local_port` / `net.close` | `(i32) -> !u16`, `(i32) -> void` | `/net/tcp:stat` (any `/net/tcp` cap) | `getsockname` host-order port and safe FD close |
 | `io.read_stdin` | `(a: arena) -> []u8` | Pure | Reads fd 0 into remaining bump arena capacity (`KD3002` on escape) |
 | `clock.mono_ns` / `clock.wall_ns` | `() -> Duration`, `() -> i64` | `/clock:ro` (`KD4201`) | `CLOCK_MONOTONIC` / `CLOCK_REALTIME` |
+| `rand.fill` | `([]mut u8) -> !usize` | `/rand:ro` | Fill the entire destination from the OS random source. Discard the buffer on error. |
 | `rand.u64` | `() -> u64` | `/rand:ro` (`KD4201`) | Linux x86-64 `SYS_getrandom` with `/dev/urandom` fallback |
 | `str.slice` / `str.split_line` | `(s, start, end) -> str`, `(s, off) -> str` | Pure | Clamped zero-copy views (`\r\n`/`\n`/EOF) |
 | `str.from_bytes` / `s.bytes()` | `([]u8) -> str`, `() -> []u8` | Pure | Zero-copy conversion preserving `ArenaDepth` (`b.as_str()` alias on `[]u8`) |
 | `println` / `print` / `eprintln` / `eprint` | `("{path}: {lines}", ...)` or `("{}", args...)` | Pure | Zero-alloc compile-time `{expr}` interpolation & `{}` formatting (`{{`/`}}` escapes, `0` malloc) |
+
+Socket addresses use numeric IPv4 or bracketed IPv6 with a decimal port, such as `127.0.0.1:80` or `[::1]:80`. Bind port zero to request an ephemeral port. Use a 64-byte address buffer and pass only the returned bytes back to a dial or send call. Timeouts use milliseconds. Socket operations and `rand.fill` are forbidden in realtime functions. Freestanding C23 and WASM32 return error 95 for these operations without a host implementation.
+
+For `net.poll`, supply one event mask per descriptor and room for at least that many outputs. On Linux, use 1 for readable and 4 for writable. The output can also contain error or hangup bits. A fiber yields between readiness checks. Other fibers must keep the polled descriptors open until the wait returns.
+
+### Byte buffers and web protocols
+
+- `std.text` writers return the next byte offset or `text.Bad()` on failure. Discard partial output on failure. Standard Base64 uses padding. Base64url omits padding. `UrlDecode` preserves literal plus signs and `FormDecode` treats them as spaces.
+- `std.crypto` exposes streaming and one-shot SHA-1 for the WebSocket handshake. Use `HmacSha256` for authentication. `ConstTimeEq` treats lengths as public and visits every byte of equal-length inputs.
+- `x.web.Parse` returns a message with offsets into the supplied HTTP/1.1 bytes. State 0 needs more input, 1 consumes `used` bytes and −1 signals an error. Pass true for a response to HEAD. Call `ParseEOF` on connection close. `Unchunk` accepts the body starting at `body`. `Status`, `Security`, `Cookie`, `Body` and `Chunk` compose responses in caller-owned storage.
+- `WsEncode` and `WsDecode` handle complete unfragmented frames. Clients supply a fresh four-byte mask from `rand.fill` for each frame. Servers pass an empty mask and require masked input. `SseNext` uses a cursor over a growing buffer. Keep the input and output storage across calls.
+- `GsxmBegin` writes a 24-byte version 1 mailbox header followed by the island name and patch count. Add patches with `GsxmAppend` and submit the batch once. Read with `GsxmOpen` and `GsxmNext` until the latter returns 0. Reject −1.
+- `SignSession` and `SignCsrf` take a key of at least 32 bytes, a 16-byte session ID and an exclusive expiry in UTC Unix seconds. Each produces a 76-byte token. `OpenSession` verifies the signature and expiry. `VerifyCsrf` also checks the session ID. The tokens authenticate their contents without encrypting them.
 
 Verified in `emit/c23/os_io_test.go` (`17/17` `-race` PASS): **`11,712 B` static ELF**, `allocates: null`, `-O0 == -O3` (`61 B` stdout). `frontend/sema.go` also allows direct `Result` forwarding (`return fs.write_file(p, data)` inside `!usize`).
 

@@ -244,7 +244,7 @@ func emitNetIORuntime(b *strings.Builder) {
 	emitIOResultTypes(b)
 	b.WriteString(`#define KD_NEED_NET_IO 1
 #ifdef KD_NEED_NET_IO
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(KD_NO_SOCKETS)
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -279,39 +279,7 @@ func emitNetIORuntime(b *strings.Builder) {
 #endif
 }
 
-[[maybe_unused]] static inline int32_t kd_net_parse_ipv4_addr(kd_str_t addr, struct sockaddr_in *out) {
-    if (!addr.ptr || addr.len == 0 || addr.len >= 64u || !out) return 22;
-    char buf[64];
-    int colon = -1;
-    for (size_t i = 0; i < addr.len; ++i) {
-        if (addr.ptr[i] == 0) return 22;
-        if (addr.ptr[i] == ':') {
-            if (colon >= 0) return 22;
-            colon = (int)i;
-        }
-        buf[i] = (char)addr.ptr[i];
-    }
-    buf[addr.len] = '\0';
-    if (colon < 0 || (size_t)(colon + 1) >= addr.len) return 22;
-    uint32_t port = 0;
-    for (size_t i = (size_t)(colon + 1); i < addr.len; ++i) {
-        unsigned char c = (unsigned char)buf[i];
-        if (c < '0' || c > '9') return 22;
-        port = port * 10u + (uint32_t)(c - '0');
-        if (port > 65535u) return 22;
-    }
-    memset(out, 0, sizeof(*out));
-    out->sin_family = AF_INET;
-    out->sin_port = htons((uint16_t)port);
-    if (colon == 0) {
-        out->sin_addr.s_addr = htonl(INADDR_ANY);
-        return 0;
-    }
-    buf[colon] = '\0';
-    if (inet_pton(AF_INET, buf, &out->sin_addr) != 1) return 22;
-    return 0;
-}
-
+` + netAddressRuntime + `
 /* Outside a fiber, poll may block. Inside a fiber, use a short timer only
    when the scheduler cannot register this descriptor. */
 [[maybe_unused]] static inline int32_t kd_net_wait_fd(int fd, short events, int64_t timeout_ms) {
@@ -369,25 +337,25 @@ func emitNetIORuntime(b *strings.Builder) {
     }
 }
 
-[[maybe_unused]] static inline kd_io_res_i32 kd_net_listen(kd_str_t addr) {
-    struct sockaddr_in sa;
-    int32_t perr = kd_net_parse_ipv4_addr(addr, &sa);
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_bind(kd_str_t addr, int type) {
+    kd_net_addr sa;
+    int32_t perr = kd_net_parse_addr(addr, &sa);
     if (perr != 0) return (kd_io_res_i32){ .err = perr, .val = -1 };
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(sa.sa.sa_family, type, 0);
     if (fd < 0) return (kd_io_res_i32){ .err = errno ? errno : 5, .val = -1 };
     int one = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one));
+    if (type == SOCK_STREAM) (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one));
 #ifdef SO_NOSIGPIPE
     (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
 #endif
     int32_t nerr = kd_net_set_nonblock(fd);
     if (nerr != 0) { (void)close(fd); return (kd_io_res_i32){ .err = nerr, .val = -1 }; }
-    if (bind(fd, (const struct sockaddr *)&sa, (socklen_t)sizeof(sa)) != 0) {
+    if (bind(fd, &sa.sa, kd_net_addrlen(&sa)) != 0) {
         int e = errno ? errno : 5;
         (void)close(fd);
         return (kd_io_res_i32){ .err = e, .val = -1 };
     }
-    if (listen(fd, 128) != 0) {
+    if (type == SOCK_STREAM && listen(fd, 128) != 0) {
         int e = errno ? errno : 5;
         (void)close(fd);
         return (kd_io_res_i32){ .err = e, .val = -1 };
@@ -395,14 +363,22 @@ func emitNetIORuntime(b *strings.Builder) {
     return (kd_io_res_i32){ .err = 0, .val = (int32_t)fd };
 }
 
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_listen(kd_str_t addr) {
+    return kd_net_bind(addr, SOCK_STREAM);
+}
+
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_udp_bind(kd_str_t addr) {
+    return kd_net_bind(addr, SOCK_DGRAM);
+}
+
 [[maybe_unused]] static inline kd_io_res_u16 kd_net_local_port(int32_t fd) {
     if (fd < 0) return (kd_io_res_u16){ .err = 9, .val = 0 };
-    struct sockaddr_in sa;
+    kd_net_addr sa;
     socklen_t slen = (socklen_t)sizeof(sa);
     if (getsockname(fd, (struct sockaddr *)&sa, &slen) != 0) {
         return (kd_io_res_u16){ .err = errno ? errno : 5, .val = 0 };
     }
-    return (kd_io_res_u16){ .err = 0, .val = ntohs(sa.sin_port) };
+    return (kd_io_res_u16){ .err = 0, .val = ntohs(sa.sa.sa_family == AF_INET6 ? sa.v6.sin6_port : sa.v4.sin_port) };
 }
 
 [[maybe_unused]] static inline kd_io_res_i32 kd_net_accept_impl(int32_t lfd, int64_t timeout_ms) {
@@ -440,23 +416,23 @@ func emitNetIORuntime(b *strings.Builder) {
     return kd_net_accept_impl(lfd, (int64_t)timeout_ms);
 }
 
-[[maybe_unused]] static inline kd_io_res_i32 kd_net_dial(kd_str_t addr) {
-    struct sockaddr_in sa;
-    int32_t perr = kd_net_parse_ipv4_addr(addr, &sa);
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_dial_timeout(kd_str_t addr, uint32_t timeout_ms) {
+    kd_net_addr sa;
+    int32_t perr = kd_net_parse_addr(addr, &sa);
     if (perr != 0) return (kd_io_res_i32){ .err = perr, .val = -1 };
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(sa.sa.sa_family, SOCK_STREAM, 0);
     if (fd < 0) return (kd_io_res_i32){ .err = errno ? errno : 5, .val = -1 };
     int32_t nerr = kd_net_set_nonblock(fd);
     if (nerr != 0) { (void)close(fd); return (kd_io_res_i32){ .err = nerr, .val = -1 }; }
     kd_net_set_nodelay(fd);
-    int rc = connect(fd, (const struct sockaddr *)&sa, (socklen_t)sizeof(sa));
+    int rc = connect(fd, &sa.sa, kd_net_addrlen(&sa));
     if (rc == 0) return (kd_io_res_i32){ .err = 0, .val = (int32_t)fd };
     if (errno != EINPROGRESS) {
         int e = errno ? errno : 5;
         (void)close(fd);
         return (kd_io_res_i32){ .err = e, .val = -1 };
     }
-    int32_t werr = kd_net_wait_fd(fd, POLLOUT, 5000);
+    int32_t werr = kd_net_wait_fd(fd, POLLOUT, timeout_ms);
     if (werr != 0) { (void)close(fd); return (kd_io_res_i32){ .err = werr, .val = -1 }; }
     int so_err = 0;
     socklen_t slen = (socklen_t)sizeof(so_err);
@@ -467,6 +443,10 @@ func emitNetIORuntime(b *strings.Builder) {
     }
     if (so_err != 0) { (void)close(fd); return (kd_io_res_i32){ .err = (int32_t)so_err, .val = -1 }; }
     return (kd_io_res_i32){ .err = 0, .val = (int32_t)fd };
+}
+
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_dial(kd_str_t addr) {
+    return kd_net_dial_timeout(addr, 5000);
 }
 
 [[maybe_unused]] static inline kd_io_res_usize kd_net_read_impl(int32_t fd, uint8_t *buf, size_t len, int64_t timeout_ms) {
@@ -501,10 +481,11 @@ func emitNetIORuntime(b *strings.Builder) {
     return kd_net_read_impl(fd, buf, len, (int64_t)timeout_ms);
 }
 
-[[maybe_unused]] static inline kd_io_res_usize kd_net_write(int32_t fd, const uint8_t *data, size_t len) {
+[[maybe_unused]] static inline kd_io_res_usize kd_net_write_impl(int32_t fd, const uint8_t *data, size_t len, int64_t ms) {
     if (fd < 0) return (kd_io_res_usize){ .err = 9, .val = 0 };
     if (len == 0) return (kd_io_res_usize){ .err = 0, .val = 0 };
     if (!data) return (kd_io_res_usize){ .err = 22, .val = 0 };
+    int64_t deadline = ms < 0 ? 0 : kd_net_now_ns() + ms*1000000LL;
     int sflags = 0;
 #ifdef MSG_NOSIGNAL
     sflags |= MSG_NOSIGNAL;
@@ -516,7 +497,9 @@ func emitNetIORuntime(b *strings.Builder) {
         if (n == 0) return (kd_io_res_usize){ .err = 32, .val = off }; /* EPIPE */
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            int32_t werr = kd_net_wait_fd(fd, POLLOUT, -1);
+            int64_t rem = deadline-kd_net_now_ns();
+            if (ms >= 0 && rem <= 0) return (kd_io_res_usize){ .err = KD_NET_ETIMEDOUT, .val = off };
+            int32_t werr = kd_net_wait_fd(fd, POLLOUT, ms < 0 ? -1 : (rem+999999)/1000000);
             if (werr != 0) return (kd_io_res_usize){ .err = werr, .val = off };
             continue;
         }
@@ -525,6 +508,15 @@ func emitNetIORuntime(b *strings.Builder) {
     return (kd_io_res_usize){ .err = 0, .val = off };
 }
 
+[[maybe_unused]] static inline kd_io_res_usize kd_net_write(int32_t fd, const uint8_t *data, size_t len) {
+    return kd_net_write_impl(fd, data, len, -1);
+}
+
+[[maybe_unused]] static inline kd_io_res_usize kd_net_write_timeout(int32_t fd, const uint8_t *data, size_t len, uint32_t ms) {
+    return kd_net_write_impl(fd, data, len, ms);
+}
+
+` + netExtraRuntime + `
 [[maybe_unused]] static inline void kd_net_close(int32_t fd) {
     if (fd < 0) return;
 #ifdef KD_FIBER_NETPOLL
@@ -543,6 +535,15 @@ func emitNetIORuntime(b *strings.Builder) {
     (void)close(fd);
 }
 #else
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_udp_bind(kd_str_t addr) { (void)addr; return (kd_io_res_i32){ .err = 95, .val = -1 }; }
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_dial_timeout(kd_str_t addr, uint32_t timeout_ms) { (void)addr; (void)timeout_ms; return (kd_io_res_i32){ .err = 95, .val = -1 }; }
+[[maybe_unused]] static inline kd_io_res_usize kd_net_write_timeout(int32_t fd, const uint8_t *data, size_t len, uint32_t ms) { (void)fd; (void)data; (void)len; (void)ms; return (kd_io_res_usize){ .err = 95, .val = 0 }; }
+[[maybe_unused]] static inline kd_io_res_i32 kd_net_shutdown(int32_t fd, int32_t how) { (void)fd; (void)how; return (kd_io_res_i32){ .err = 95, .val = -1 }; }
+[[maybe_unused]] static inline kd_io_res_usize kd_net_peer_addr(int32_t fd, uint8_t *dst, size_t cap) { (void)fd; (void)dst; (void)cap; return (kd_io_res_usize){ .err = 95, .val = 0 }; }
+[[maybe_unused]] static inline kd_io_res_usize kd_net_udp_send_to(int32_t fd, kd_str_t addr, const uint8_t *data, size_t len) { (void)fd; (void)addr; (void)data; (void)len; return (kd_io_res_usize){ .err = 95, .val = 0 }; }
+[[maybe_unused]] static inline kd_io_res_usize kd_net_udp_recv_from(int32_t fd, uint8_t *buf, size_t len, uint8_t *dst, size_t cap, uint32_t ms) { (void)fd; (void)buf; (void)len; (void)dst; (void)cap; (void)ms; return (kd_io_res_usize){ .err = 95, .val = 0 }; }
+[[maybe_unused]] static inline kd_io_res_usize kd_net_poll(const int32_t *fds, size_t n, const uint16_t *events, size_t ne, uint16_t *out, size_t no, uint32_t ms) { (void)fds; (void)n; (void)events; (void)ne; (void)out; (void)no; (void)ms; return (kd_io_res_usize){ .err = 95, .val = 0 }; }
+[[maybe_unused]] static inline kd_io_res_usize kd_rand_fill(uint8_t *dst, size_t len) { (void)dst; (void)len; return (kd_io_res_usize){ .err = 95, .val = 0 }; }
 [[maybe_unused]] static inline kd_io_res_i32 kd_net_listen(kd_str_t a) { (void)a; return (kd_io_res_i32){ .err = 95, .val = -1 }; }
 [[maybe_unused]] static inline kd_io_res_u16 kd_net_local_port(int32_t f) { (void)f; return (kd_io_res_u16){ .err = 95, .val = 0 }; }
 [[maybe_unused]] static inline kd_io_res_i32 kd_net_accept(int32_t f) { (void)f; return (kd_io_res_i32){ .err = 95, .val = -1 }; }

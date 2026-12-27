@@ -3091,18 +3091,9 @@ func (c *checker) recordBuiltinCapabilityCall(sc *ScopedIdentExpr, args []Expr, 
 	case "dom", "sys::dom":
 		req = &ir.UsesRow{Path: "/dom", Mode: ir.CapRW, Pos: pos}
 	case "net", "sys::net":
-		switch sc.Name {
-		case "read", "read_timeout":
-			req = &ir.UsesRow{Path: "/net/tcp", Mode: ir.CapRO, Pos: pos}
-		case "write":
-			req = &ir.UsesRow{Path: "/net/tcp", Mode: ir.CapWO, Pos: pos}
-		case "close", "local_port":
-			req = &ir.UsesRow{Path: "/net/tcp", Mode: ir.CapStat, Pos: pos}
-		case "listen", "accept", "accept_timeout", "dial":
-			req = &ir.UsesRow{Path: "/net/tcp", Mode: ir.CapRW, Pos: pos}
-		default:
-			req = &ir.UsesRow{Path: "/net", Mode: ir.CapRW, Pos: pos}
-		}
+		row := NetCapability(sc.Name)
+		row.Pos = pos
+		req = &row
 	}
 	if req != nil && !ctx.scope.hasMountedCap(*req) {
 		ctx.directCaps = append(ctx.directCaps, *req)
@@ -3550,6 +3541,21 @@ func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx 
 		}
 	}
 	full := sc.FullName()
+	if sig, ok := socketBuiltins[full]; ok {
+		if len(ex.Args) != len(sig.params) {
+			c.errf(ex.Pos, "KD2040", "", "%s expects %d arguments, got %d", full, len(sig.params), len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			if i >= len(sig.params) {
+				c.checkExpr(a, ctx, ir.TyInvalid)
+				continue
+			}
+			want := sig.params[i]
+			got := c.checkExpr(a, ctx, want)
+			c.checkAssignable(a.ExprPos(), want, got, fmt.Sprintf("argument %d of %s", i+1, full))
+		}
+		return ir.ResultOf(sig.result, nil), 0, true
+	}
 	switch full {
 	case "str::eq", "str::starts_with", "str::contains":
 		if len(ex.Args) != 2 {
@@ -3985,108 +3991,6 @@ func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx 
 		}
 		return ir.TyBytes, 0, true
 
-	// Native capability-gated TCP sockets (`net.*`).
-	case "net::listen", "net::dial":
-		if len(ex.Args) != 1 {
-			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (addr: str), got %d", full, len(ex.Args))
-		}
-		for i, a := range ex.Args {
-			at := c.checkExpr(a, ctx, ir.TyStr)
-			if i == 0 {
-				c.checkAssignable(a.ExprPos(), ir.TyStr, at, "argument 1 of "+full)
-			}
-		}
-		return ir.ResultOf(ir.TyI32, nil), 0, true
-	case "net::local_port":
-		if len(ex.Args) != 1 {
-			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (fd: i32), got %d", full, len(ex.Args))
-		}
-		for i, a := range ex.Args {
-			at := c.checkExpr(a, ctx, ir.TyI32)
-			if i == 0 {
-				c.checkAssignable(a.ExprPos(), ir.TyI32, at, "argument 1 of "+full)
-			}
-		}
-		return ir.ResultOf(ir.TyU16, nil), 0, true
-	case "net::accept":
-		if len(ex.Args) != 1 {
-			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (listen_fd: i32), got %d", full, len(ex.Args))
-		}
-		for i, a := range ex.Args {
-			at := c.checkExpr(a, ctx, ir.TyI32)
-			if i == 0 {
-				c.checkAssignable(a.ExprPos(), ir.TyI32, at, "argument 1 of "+full)
-			}
-		}
-		return ir.ResultOf(ir.TyI32, nil), 0, true
-	case "net::accept_timeout":
-		if len(ex.Args) != 2 {
-			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (listen_fd: i32, timeout_ms: u32), got %d", full, len(ex.Args))
-		}
-		if len(ex.Args) >= 1 {
-			at := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
-			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, at, "argument 1 of "+full)
-		}
-		if len(ex.Args) >= 2 {
-			tt := c.checkExpr(ex.Args[1], ctx, ir.TyU32)
-			c.checkAssignable(ex.Args[1].ExprPos(), ir.TyU32, tt, "argument 2 of "+full)
-		}
-		for i := 2; i < len(ex.Args); i++ {
-			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
-		}
-		return ir.ResultOf(ir.TyI32, nil), 0, true
-	case "net::read":
-		if len(ex.Args) != 2 {
-			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (fd: i32, buf: []mut u8), got %d", full, len(ex.Args))
-		}
-		if len(ex.Args) >= 1 {
-			ft := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
-			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
-		}
-		if len(ex.Args) >= 2 {
-			bt := c.checkExpr(ex.Args[1], ctx, ir.TySliceMutU8)
-			c.checkAssignable(ex.Args[1].ExprPos(), ir.TySliceMutU8, bt, "argument 2 of "+full)
-		}
-		for i := 2; i < len(ex.Args); i++ {
-			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
-		}
-		return ir.ResultOf(ir.TyUsize, nil), 0, true
-	case "net::read_timeout":
-		if len(ex.Args) != 3 {
-			c.errf(ex.Pos, "KD2040", "", "%s expects 3 arguments (fd: i32, buf: []mut u8, timeout_ms: u32), got %d", full, len(ex.Args))
-		}
-		if len(ex.Args) >= 1 {
-			ft := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
-			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
-		}
-		if len(ex.Args) >= 2 {
-			bt := c.checkExpr(ex.Args[1], ctx, ir.TySliceMutU8)
-			c.checkAssignable(ex.Args[1].ExprPos(), ir.TySliceMutU8, bt, "argument 2 of "+full)
-		}
-		if len(ex.Args) >= 3 {
-			tt := c.checkExpr(ex.Args[2], ctx, ir.TyU32)
-			c.checkAssignable(ex.Args[2].ExprPos(), ir.TyU32, tt, "argument 3 of "+full)
-		}
-		for i := 3; i < len(ex.Args); i++ {
-			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
-		}
-		return ir.ResultOf(ir.TyUsize, nil), 0, true
-	case "net::write":
-		if len(ex.Args) != 2 {
-			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (fd: i32, data: []u8), got %d", full, len(ex.Args))
-		}
-		if len(ex.Args) >= 1 {
-			ft := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
-			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
-		}
-		if len(ex.Args) >= 2 {
-			dt := c.checkExpr(ex.Args[1], ctx, ir.TySliceU8)
-			c.checkAssignable(ex.Args[1].ExprPos(), ir.TySliceU8, dt, "argument 2 of "+full)
-		}
-		for i := 2; i < len(ex.Args); i++ {
-			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
-		}
-		return ir.ResultOf(ir.TyUsize, nil), 0, true
 	case "net::close", "fs::close":
 		if len(ex.Args) != 1 {
 			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (fd: i32), got %d", full, len(ex.Args))

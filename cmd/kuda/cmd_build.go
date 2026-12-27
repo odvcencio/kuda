@@ -273,6 +273,16 @@ func cmdBuild(args []string) error {
 		return fmt.Errorf("missing input <file.kd|dir|kuda.toml>")
 	}
 	inFile := pos[0]
+	// A source path selects its enclosing package, including sibling files,
+	// local imports, lock checks and manifest capabilities. Standalone files
+	// outside modules still use the single-source frontend.
+	if filepath.Ext(inFile) == ".kd" {
+		if info, err := os.Stat(inFile); err == nil && !info.IsDir() {
+			if _, _, found := pkg.FindModuleRoot(inFile); found {
+				inFile = filepath.Dir(inFile)
+			}
+		}
+	}
 
 	if strings.TrimSpace(*emitABIStr) != "" {
 		return buildEmitABI(inFile, *outPath, *emitABIStr, *noCache, *locked)

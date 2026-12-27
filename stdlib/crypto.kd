@@ -402,3 +402,148 @@ func HlcMerge(local: u64, remote: u64, now_ms: u64) -> u64 {
     }
     return HlcPack(max_p, 0u32)
 }
+
+// Lengths are public. Visit every byte of equal-length inputs.
+@constant_time
+func ConstTimeEq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    var diff: u8 = 0
+    for i in 0..a.len { diff = diff | (a[i] ^ b[i]) }
+    return diff == 0
+}
+
+// SHA-1 for legacy protocol interoperability (RFC 6455).
+struct Sha1Digest { bytes: [20]u8 }
+struct Sha1State {
+    h: [5]u32,
+    buf: [64]u8,
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+func Sha1Init(st: &mut Sha1State) {
+    st.h[0] = 0x67452301u32
+    st.h[1] = 0xefcdab89u32
+    st.h[2] = 0x98badcfeu32
+    st.h[3] = 0x10325476u32
+    st.h[4] = 0xc3d2e1f0u32
+    st.buf_len = 0
+    st.total_bytes = 0
+}
+
+func sha1_compress(st: &mut Sha1State) {
+    var w: [80]u32
+    for i in 0..16 {
+        let p = i*4
+        w[i] = ((st.buf[p] as u32) << 24u32) | ((st.buf[p+1] as u32) << 16u32) | ((st.buf[p+2] as u32) << 8u32) | (st.buf[p+3] as u32)
+    }
+    for i in 16..80 {
+        w[i] = rotr32(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 31)
+    }
+    var a = st.h[0]
+    var b = st.h[1]
+    var c = st.h[2]
+    var d = st.h[3]
+    var e = st.h[4]
+    for i in 0..80 {
+        var f = b ^ c ^ d
+        var k = 0xca62c1d6u32
+        if i < 20 {
+            f = (b & c) | ((~b) & d)
+            k = 0x5a827999u32
+        } else if i < 40 {
+            k = 0x6ed9eba1u32
+        } else if i < 60 {
+            f = (b & c) | (b & d) | (c & d)
+            k = 0x8f1bbcdcu32
+        }
+        let t = rotr32(a,27) + f + e + k + w[i]
+        e = d
+        d = c
+        c = rotr32(b,2)
+        b = a
+        a = t
+    }
+    st.h[0] = st.h[0] + a
+    st.h[1] = st.h[1] + b
+    st.h[2] = st.h[2] + c
+    st.h[3] = st.h[3] + d
+    st.h[4] = st.h[4] + e
+}
+
+func Sha1Update(st: &mut Sha1State, data: []u8) {
+    st.total_bytes = st.total_bytes + (data.len as u64)
+    for i in 0..data.len {
+        st.buf[st.buf_len] = data[i]
+        st.buf_len = st.buf_len + 1
+        if st.buf_len == 64 {
+            sha1_compress(st)
+            st.buf_len = 0
+        }
+    }
+}
+
+func Sha1Final(st: &mut Sha1State, out: &mut Sha1Digest) {
+    let bits = st.total_bytes << 3u64
+    st.buf[st.buf_len] = 128
+    st.buf_len = st.buf_len + 1
+    if st.buf_len > 56 {
+        for i in st.buf_len..64 { st.buf[i] = 0 }
+        sha1_compress(st)
+        st.buf_len = 0
+    }
+    for i in st.buf_len..56 { st.buf[i] = 0 }
+    for i in 0..8 { st.buf[56+i] = (bits >> (((7-i)*8) as u64)) as u8 }
+    sha1_compress(st)
+    for i in 0..20 {
+        out.bytes[i] = (st.h[i/4] >> (((3-i%4)*8) as u32)) as u8
+    }
+}
+
+func Sha1Oneshot(data: []u8, out: &mut Sha1Digest) {
+    var st: Sha1State
+    Sha1Init(&mut st)
+    Sha1Update(&mut st,data)
+    Sha1Final(&mut st,out)
+}
+
+// RFC 2104. Reuse the block for the inner and outer key pads.
+func HmacSha256(key: []u8, msg: []u8, out: &mut Sha256Digest) {
+    var block: [64]u8
+    var digest: Sha256Digest
+    var st: Sha256State
+    for i in 0..64 { block[i] = 0 }
+    if key.len > 64 {
+        Sha256Oneshot(key,&mut digest)
+        for i in 0..32 { block[i] = digest.bytes[i] }
+    } else {
+        for i in 0..key.len { block[i] = key[i] }
+    }
+    for i in 0..64 { block[i] = block[i] ^ 0x36u8 }
+    Sha256Init(&mut st)
+    Sha256Update(&mut st,block[..])
+    Sha256Update(&mut st,msg)
+    Sha256Final(&mut st,&mut digest)
+    for i in 0..64 { block[i] = block[i] ^ 0x6au8 }
+    Sha256Init(&mut st)
+    Sha256Update(&mut st,block[..])
+    Sha256Update(&mut st,digest.bytes[..])
+    Sha256Final(&mut st,out)
+}
+
+// Buffer forms let callers write a digest directly into a wire record.
+func Sha1Into(data: []u8, mut out: []mut u8) -> bool {
+    if out.len < 20 { return false }
+    var digest: Sha1Digest
+    Sha1Oneshot(data,&mut digest)
+    for i in 0..20 { out[i] = digest.bytes[i] }
+    return true
+}
+
+func HmacSha256Into(key: []u8, msg: []u8, mut out: []mut u8) -> bool {
+    if out.len < 32 { return false }
+    var mac: Sha256Digest
+    HmacSha256(key,msg,&mut mac)
+    for i in 0..32 { out[i] = mac.bytes[i] }
+    return true
+}

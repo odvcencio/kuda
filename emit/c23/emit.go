@@ -889,7 +889,7 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 				x.FuncName == "fs.rename", x.FuncName == "fs.sync_dir", x.FuncName == "fs.mkdir_all",
 				x.FuncName == "fs.close":
 				feat.needDurableFS = true
-			case x.FuncName == "net::listen", x.FuncName == "net::local_port", x.FuncName == "net::accept",
+			case netPrimitive(x.FuncName), x.FuncName == "net::listen", x.FuncName == "net::local_port", x.FuncName == "net::accept",
 				x.FuncName == "net::accept_timeout", x.FuncName == "net::dial", x.FuncName == "net::read",
 				x.FuncName == "net::read_timeout", x.FuncName == "net::write", x.FuncName == "net::close",
 				x.FuncName == "net.listen", x.FuncName == "net.local_port", x.FuncName == "net.accept",
@@ -3717,6 +3717,11 @@ func (e *emitter) emitCallArgs(x *ir.Call, args []string) (string, error) {
 			return e.wrapIOResVal(x.Ty, "kd_io_res_usize",
 				e.emitIOBufCall("kd_net_write", []string{fmt.Sprintf("(int32_t)(%s)", args[0])}, x.Args[1].Type(), args[1], false)), nil
 		}
+	case "net::dial_timeout", "net::write_timeout", "net::shutdown", "net::peer_addr", "net::udp_bind",
+		"net::udp_send_to", "net::udp_recv_from", "net::poll", "rand::fill",
+		"net.dial_timeout", "net.write_timeout", "net.shutdown", "net.peer_addr", "net.udp_bind",
+		"net.udp_send_to", "net.udp_recv_from", "net.poll", "rand.fill":
+		return e.emitNetPrimitive(x, args), nil
 	case "net::close", "net.close":
 		if e.feat.needNetIO && len(args) == 1 {
 			return fmt.Sprintf("kd_net_close((int32_t)(%s))", args[0]), nil

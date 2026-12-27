@@ -131,7 +131,7 @@ func EmitFreestandingC23(mod *ir.Module, opts FreestandingOptions) ([]byte, erro
 		return nil, fmt.Errorf("emit/c23: freestanding profile forbids pthread concurrency; use fiber_sched.go")
 	}
 	feat := e.scanRuntimeFeatures()
-	if feat.needOSIO || feat.needDurableFS || feat.needNetIO || feat.needMmap || feat.needBudget || feat.needPlan9NS {
+	if feat.needOSIO || feat.needDurableFS || feat.needMmap || feat.needBudget || feat.needPlan9NS {
 		return nil, fmt.Errorf("emit/c23: freestanding profile forbids host OS/IO, mmap, budget, or Plan 9 host runtime")
 	}
 
@@ -143,6 +143,10 @@ func EmitFreestandingC23(mod *ir.Module, opts FreestandingOptions) ([]byte, erro
 
 	var b strings.Builder
 	emitFreestandingPreamble(&b, opts, feat)
+	if feat.needNetIO {
+		b.WriteString("#define KD_NO_SOCKETS 1\n")
+		emitNetIORuntime(&b)
+	}
 
 	if len(workMod.Data) > 0 {
 		e.emitRodata(&b)
