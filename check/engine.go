@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/odvcencio/kuda/internal/embedded"
 	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
+	"github.com/odvcencio/kuda/pkg"
 )
 
 type stdlibCatalog struct {
@@ -68,7 +70,7 @@ func getStdlibCatalog(lang *gts.Language) *stdlibCatalog {
 			for _, d := range fi.Decls {
 				cat.symbols[d.ID] = d
 				if d.Kind != KindTest && d.Kind != KindVerify && d.Pub {
-					exp[d.Name] = d.ID
+					exp[d.ExportName()] = d.ID
 				}
 			}
 		}
@@ -124,6 +126,7 @@ type InspectInfo struct {
 // workspace backed by gotreesitter/overlay. Multiple goroutines (e.g. 8 speculative
 // coding agents) can call CheckFork concurrently on sibling overlay.Fork() views.
 type WorkspaceIndex struct {
+	module                        string
 	Lang                          *gts.Language
 	Layer                         *overlay.Layer
 	Files                         map[string]*FileIndex
@@ -184,11 +187,20 @@ func LoadPath(targetPath string) (*overlay.Layer, *gts.Language, error) {
 // CheckPath loads targetPath (.kd file or workspace directory) into an overlay.Layer
 // and builds the complete two-level Merkle WorkspaceIndex. Caller owns idx.Layer.Close().
 func CheckPath(targetPath string) (*WorkspaceIndex, *CheckResult, error) {
+	var module string
+	if info, err := os.Stat(targetPath); err == nil && info.IsDir() {
+		manifest, err := pkg.LoadManifest(filepath.Join(targetPath, pkg.DefaultManifestFile))
+		if err == nil {
+			module = manifest.Package.Name
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, nil, err
+		}
+	}
 	layer, lang, err := LoadPath(targetPath)
 	if err != nil {
 		return nil, nil, err
 	}
-	idx, res, err := BuildWorkspaceIndex(lang, layer)
+	idx, res, err := buildWorkspaceIndex(lang, layer, module)
 	if err != nil {
 		layer.Close()
 		return nil, nil, err
@@ -197,6 +209,10 @@ func CheckPath(targetPath string) (*WorkspaceIndex, *CheckResult, error) {
 }
 
 func BuildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer) (*WorkspaceIndex, *CheckResult, error) {
+	return buildWorkspaceIndex(lang, layer, "")
+}
+
+func buildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer, module string) (*WorkspaceIndex, *CheckResult, error) {
 	if lang == nil {
 		var err error
 		lang, err = grammar.Language()
@@ -206,7 +222,8 @@ func BuildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer) (*WorkspaceIn
 	}
 	names := layer.Names()
 	idx := &WorkspaceIndex{
-		Lang: lang, Layer: layer,
+		module: module,
+		Lang:   lang, Layer: layer,
 		Files:       make(map[string]*FileIndex, len(names)),
 		Symbols:     make(map[string]*DeclHIR, len(names)*16),
 		PkgExports:  make(map[string]map[string]string, 32),
@@ -258,7 +275,7 @@ func BuildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer) (*WorkspaceIn
 						}
 					}
 				}
-				fi := LowerFile(p, lang, parseSrc, rootNode, nil, nil)
+				fi := lowerFileInModule(p, lang, parseSrc, rootNode, nil, nil, module)
 				var sd []FileDiag
 				if fi.HasSyntax {
 					sd = syntaxDiagnostics(p, lang, src, rootNode)
@@ -410,7 +427,7 @@ func (idx *WorkspaceIndex) rebuildEdgesAndInferUses() {
 	for _, fi := range idx.Files {
 		for _, d := range fi.Decls {
 			var callees []string
-			for _, cr := range d.RawCalls {
+			for _, cr := range callsWithMethods(d, fi, idx.resolveScopeExport) {
 				if target, ok := idx.resolveScopeExport(fi, cr.Scope, cr.Name); ok && (target.Kind == KindFn || target.Kind == KindExtern) {
 					callees = append(callees, target.ID)
 					addEdge(revC, target.ID, d.ID)
@@ -534,7 +551,7 @@ func (idx *WorkspaceIndex) CheckFork(fork *overlay.Layer) (*CheckResult, error) 
 				}
 			}
 		}
-		newFI := LowerFile(path, idx.Lang, parseSrc, rootNode, lowerBase, lowerRanges)
+		newFI := lowerFileInModule(path, idx.Lang, parseSrc, rootNode, lowerBase, lowerRanges, idx.module)
 		modFiles[path] = newFI
 		if newFI.HasSyntax {
 			syntaxDiags[path] = syntaxDiagnostics(path, idx.Lang, src, rootNode)
@@ -794,7 +811,7 @@ func (idx *WorkspaceIndex) CheckFork(fork *overlay.Layer) (*CheckResult, error) 
 
 func computeInferredUses(d *DeclHIR, fi *FileIndex, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) []ir.UsesRow {
 	eff := d.DirectUses
-	for _, cr := range d.RawCalls {
+	for _, cr := range callsWithMethods(d, fi, resolveScope) {
 		if callee, ok := resolveScope(fi, cr.Scope, cr.Name); ok {
 			eff = mergeUses(eff, callee.EffUses)
 		}
@@ -806,7 +823,7 @@ func (idx *WorkspaceIndex) selectAffectedTests(dirty map[string]struct{}, overla
 	extraRev := make(map[string][]string)
 	for _, fi := range modFiles {
 		for _, d := range fi.Decls {
-			for _, cr := range d.RawCalls {
+			for _, cr := range callsWithMethods(d, fi, resolveScope) {
 				if target, ok := resolveScope(fi, cr.Scope, cr.Name); ok {
 					extraRev[target.ID] = append(extraRev[target.ID], d.ID)
 				}
@@ -853,7 +870,7 @@ func (idx *WorkspaceIndex) AffectedTestsLive(symID string, live *CheckResult) []
 	}
 	getExp := func(pkg, name string) (*DeclHIR, bool) {
 		for _, d := range live.OverlaySyms {
-			if (d.Package == pkg || shortPkgName(d.Package) == pkg) && d.Name == name && d.Kind != KindTest && d.Kind != KindVerify {
+			if (d.Package == pkg || shortPkgName(d.Package) == pkg) && d.ExportName() == name && d.Kind != KindTest && d.Kind != KindVerify {
 				return d, true
 			}
 		}
@@ -905,7 +922,7 @@ func (idx *WorkspaceIndex) InspectAt(file string, line int, live *CheckResult) (
 	getExp := func(pkg, name string) (*DeclHIR, bool) {
 		if live != nil {
 			for _, d := range live.OverlaySyms {
-				if (d.Package == pkg || shortPkgName(d.Package) == pkg) && d.Name == name && d.Kind != KindTest && d.Kind != KindVerify {
+				if (d.Package == pkg || shortPkgName(d.Package) == pkg) && d.ExportName() == name && d.Kind != KindTest && d.Kind != KindVerify {
 					return d, true
 				}
 			}
@@ -914,8 +931,11 @@ func (idx *WorkspaceIndex) InspectAt(file string, line int, live *CheckResult) (
 	}
 
 	var callees, callers []string
-	for _, cr := range enclosing.RawCalls {
-		if target, ok := resolveScopeWith(fi, cr.Scope, cr.Name, getExp); ok {
+	resolveScope := func(fi *FileIndex, scope, name string) (*DeclHIR, bool) {
+		return resolveScopeWith(fi, scope, name, getExp)
+	}
+	for _, cr := range callsWithMethods(enclosing, fi, resolveScope) {
+		if target, ok := resolveScope(fi, cr.Scope, cr.Name); ok {
 			callees = append(callees, target.ID)
 		}
 	}
@@ -1427,6 +1447,9 @@ func syntaxDiagnostics(file string, lang *gts.Language, src []byte, root *gts.No
 func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileIndex, string, string) (*DeclHIR, bool)) []FileDiag {
 	var out []FileDiag
 	emit := func(code string, line, col int, msg, hint string) {
+		if src == nil { // dependency-only pass
+			return
+		}
 		dg := diag.Diagnostic{Code: code, Severity: diag.SeverityError, Line: line, Col: col, Message: msg, Hint: hint}
 		out = append(out, FileDiag{File: d.File, DeclID: d.ID, Diag: dg, Rendered: diag.Render(src, dg)})
 	}
@@ -1494,6 +1517,24 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		return out
 	}
 
+	receiverParams := func(method *DeclHIR) []string {
+		typ := unwrapRefPtr(method.Receiver.Type)
+		owner, ok := resolveTypeDecl(fi, typ, resolveScope)
+		if !ok {
+			return nil
+		}
+		_, args := splitGenericType(typ)
+		return frontend.ReceiverParameters(owner.TypeParams, args, method.TypeParams)
+	}
+	if d.Receiver != nil && d.Kind == KindFn {
+		if params := receiverParams(d); len(params) > 0 {
+			copyDecl := *d
+			copyDecl.TypeParams = params
+			d = &copyDecl
+		} else if len(d.TypeParams) > 0 {
+			emit("KD2501", d.NameLine, d.NameCol, "method type parameters cannot be inferred from its receiver", "bind each receiver parameter in declaration order")
+		}
+	}
 	primitive := func(name string) ir.Type {
 		t, _ := ir.LookupPrimitive(expandTypeAlias(fi, unwrapResultOpt(name), resolveScope))
 		return t
@@ -1621,7 +1662,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 	scope := make(map[string]string, len(d.Params)+len(d.ConstParams)+12)
 	if d.Receiver != nil {
 		scope[d.Receiver.Name] = d.Receiver.Type
-		mutScope[d.Receiver.Name] = true
+		mutScope[d.Receiver.Name] = mutableMember(*d.Receiver)
 		borrows.bindings[d.Receiver.Name] = frontend.NewBorrowBinding(d.Receiver.Name, 1, frontend.BorrowValue{}, borrows.shape(d.Receiver.Type), true)
 	}
 	for _, cp := range d.ConstParams {
@@ -1629,7 +1670,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 	}
 	for _, p := range d.Params {
 		scope[p.Name] = p.Type
-		mutScope[p.Name] = true
+		mutScope[p.Name] = mutableMember(p)
 		borrows.bindings[p.Name] = frontend.NewBorrowBinding(p.Name, 1, frontend.BorrowValue{}, borrows.shape(p.Type), true)
 	}
 	// Module-level consts/globals in scope.
@@ -1977,10 +2018,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 				for _, f := range sd.Fields {
 					if f.Name == e.Name {
-						if tpSet != nil {
-							return substGenericType(f.Type, tpSet, tpBindings)
-						}
-						return f.Type
+						sc := typeScope(ot)
+						ft := qualifyType(f.Type, tpSet, fi, sc, resolveScope)
+						return substGenericType(ft, tpSet, tpBindings)
 					}
 				}
 				emit("KD2003", e.Line, e.Col, fmt.Sprintf("struct %s has no field %q", sd.Name, e.Name), "")
@@ -2077,7 +2117,8 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					}
 				}
 				if !isScoped {
-					recvTy := unwrapRefPtr(eval(e.Left, ""))
+					rawRecvTy := expandTypeAlias(fi, eval(e.Left, ""), resolveScope)
+					recvTy := unwrapRefPtr(rawRecvTy)
 					if strings.HasPrefix(recvTy, "[") && (e.Name == "split_at_mut_left" || e.Name == "split_at_mut_right") {
 						if len(e.Args) != 1 {
 							emit("KD2040", e.Line, e.Col, e.Name+" expects one split index", "")
@@ -2104,28 +2145,63 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 							return numeric(e, sig, 0)
 						}
 					}
-					recvBase, _ := splitGenericType(recvTy)
+					recvBase, recvArgs := splitGenericType(recvTy)
 					if recvBase != "" {
-						sc, nm := "", recvBase
-						if idx := strings.LastIndexByte(recvBase, '.'); idx >= 0 {
-							sc, nm = recvBase[:idx], recvBase[idx+1:]
-						}
+						sc, nm := typeScope(recvTy), shortPkgName(recvBase)
 						if md, ok := resolveScope(fi, sc, nm+"."+e.Name); ok && md.Kind == KindFn && md.Receiver != nil {
+							_, args := splitGenericType(unwrapRefPtr(md.Receiver.Type))
+							var names []string
+							if owner, ok := resolveScope(fi, sc, nm); ok {
+								names = frontend.ReceiverParameters(owner.TypeParams, args, md.TypeParams)
+							}
+							if len(names) == 0 && len(args) != 0 {
+								// A concrete specialization such as Box<i64> cannot
+								// supply a method to every instantiation of Box.
+								for j, arg := range args {
+									want := expandTypeAlias(fi, qualifyType(arg, nil, fi, sc, resolveScope), resolveScope)
+									if len(recvArgs) != len(args) || expandTypeAlias(fi, recvArgs[j], resolveScope) != want {
+										emit("KD2030", e.Line, e.Col, fmt.Sprintf("type %s has no method %q", recvTy, e.Name), "")
+										return ""
+									}
+								}
+							}
+							if strings.HasPrefix(md.Receiver.Type, "&mut ") {
+								isRef := rawRecvTy != recvTy
+								root := receiverRoot(e.Left)
+								if isRef && !strings.HasPrefix(rawRecvTy, "&mut ") && !strings.HasPrefix(rawRecvTy, "*mut ") ||
+									!isRef && root != "" && !mutScope[root] {
+									emit("KD2015", e.Line, e.Col, "method "+e.Name+" requires a mutable receiver", "use var or a mutable reference")
+								}
+							}
+							tpSet := makeTypeParamSet(names)
+							bindings := make(map[string]string, len(names))
+							if len(names) == len(recvArgs) {
+								for j, name := range names {
+									bindings[name] = recvArgs[j]
+								}
+							}
+							subst := func(t string) string {
+								return substGenericType(qualifyType(t, tpSet, fi, sc, resolveScope), tpSet, bindings)
+							}
 							if declHasAttr(d, "deterministic") && declHasAttr(md, "fastmath") {
 								emit("KD2041", e.Line, e.Col, "@deterministic function cannot call @fastmath method "+e.Name, "")
 							}
 							if len(e.Args) != len(md.Params) {
-								emit("KD2006", e.Line, e.Col,
+								emit("KD2040", e.Line, e.Col,
 									fmt.Sprintf("call to %s.%s expects %d args, got %d", nm, e.Name, len(md.Params), len(e.Args)),
 									"signature: "+md.FormatSignature())
 							}
 							for i, arg := range e.Args {
 								want := ""
 								if i < len(md.Params) {
-									want = md.Params[i].Type
+									want = subst(md.Params[i].Type)
 								}
 								if got := eval(arg, want); want != "" && got != "" && !compat(want, got, arg) {
-									mismatch(want, got, arg.Line, arg.Col, fmt.Sprintf("arg %d of %s.%s expects %s, got %s", i+1, nm, e.Name, want, got), "")
+									code := "KD2015"
+									if primitive(want).IsUnit() || primitive(got).IsUnit() {
+										code = "KD2101"
+									}
+									emit(code, arg.Line, arg.Col, fmt.Sprintf("arg %d of %s.%s expects %s, got %s", i+1, nm, e.Name, want, got), "")
 								}
 							}
 							if enforceUses {
@@ -2138,9 +2214,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 								}
 							}
 							if md.ExplicitRet != "" {
-								return md.ExplicitRet
+								return subst(md.ExplicitRet)
 							}
-							return md.InferredRet
+							return subst(md.InferredRet)
 						}
 					}
 					for _, arg := range e.Args {
@@ -2150,11 +2226,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 						if len(e.Args) != 0 {
 							emit("KD2040", e.Line, e.Col, fmt.Sprintf("%s.as_bytes() expects 0 arguments, got %d", recvTy, len(e.Args)), "")
 						}
-						root := e.Left
-						for root != nil && (root.Kind == ExprField || root.Kind == ExprIndex || root.Kind == ExprSlice || root.Kind == ExprUnary && root.Op == "*") {
-							root = root.Left
-						}
-						if root == nil || root.Kind != ExprIdent {
+						if receiverRoot(e.Left) == "" {
 							emit("KD3002", e.Line, e.Col, "cannot borrow a temporary array", "bind the array before calling as_bytes()")
 						}
 					}
@@ -2230,21 +2302,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 				// The signature is written in the callee's namespace. Resolve
 				// exported nominal types there before checking caller expressions.
-				qualify := func(t string) string {
-					if callScope == "" || callee.Package == fi.Package {
-						return t
-					}
-					base := unwrapTypeModifiers(t)
-					if base == "" || strings.ContainsAny(base, ".<") || !strings.HasSuffix(t, base) {
-						return t
-					}
-					if decl, ok := resolveScope(fi, callScope, base); ok && (decl.Kind == KindStruct || decl.Kind == KindEnum) {
-						return strings.TrimSuffix(t, base) + callScope + "." + base
-					}
-					return t
-				}
-				calleeRet = qualify(calleeRet)
 				tpSet := makeTypeParamSet(callee.TypeParams)
+				qualify := func(t string) string { return qualifyType(t, tpSet, fi, callScope, resolveScope) }
+				calleeRet = qualify(calleeRet)
 				var tpBindings map[string]string
 				if len(tpSet) > 0 {
 					tpBindings = make(map[string]string, len(tpSet))

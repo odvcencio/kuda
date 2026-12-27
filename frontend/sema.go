@@ -61,6 +61,7 @@ type CheckedFile struct {
 	Budgets          map[string]*FnBudget
 	FSMs             map[string]*FSMSpec
 	Methods          map[string]*MethodInfo
+	recvTemplates    map[*FnDecl]bool
 	FnMethodNames    map[*FnDecl]string
 	MethodCalls      map[*CallExpr]MethodCallInfo
 	Phase15OrigFile  *File
@@ -128,6 +129,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 	feats := detectPhase15Features(dotOrigFile)
 	var preDiags []diag.Diagnostic
 	var traitEnv *TraitEnv
+	var traits *traitMono
 	var wireLayouts map[string]*WireBitLayout
 	var unitEnv *UnitEnv
 	var constGenEnv *ConstGenericEnv
@@ -140,10 +142,11 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 		traitEnv, tdiags = CheckAndResolveTraits(dotOrigFile)
 		preDiags = append(preDiags, tdiags...)
 		if len(tdiags) == 0 {
-			monoFile, mdiags := MonomorphizeWithTraits(dotOrigFile, traitEnv)
+			monoFile, work, mdiags := prepareTraits(dotOrigFile, traitEnv)
 			preDiags = append(preDiags, mdiags...)
 			if len(mdiags) == 0 && monoFile != nil {
 				file = monoFile
+				traits = work
 			}
 		}
 	}
@@ -203,6 +206,7 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 			Budgets:          make(map[string]*FnBudget),
 			FSMs:             make(map[string]*FSMSpec),
 			Methods:          make(map[string]*MethodInfo),
+			recvTemplates:    make(map[*FnDecl]bool),
 			FnMethodNames:    make(map[*FnDecl]string),
 			MethodCalls:      make(map[*CallExpr]MethodCallInfo),
 			Phase15OrigFile:  dotOrigFile,
@@ -216,6 +220,8 @@ func Check(file *File, opts ...CheckOption) (*CheckedFile, []diag.Diagnostic) {
 		genericStructs: make(map[string]*StructDecl),
 		genericEnums:   make(map[string]*EnumDecl),
 		genericAliases: make(map[string]*TypeAliasDecl),
+		traits:         traits,
+		genericMethods: make(map[string]*FnDecl),
 		genericFuncs:   make(map[string]*FnDecl),
 		structMeta:     make(map[string]genericInstInfo),
 		enumMeta:       make(map[string]genericInstInfo),
@@ -561,6 +567,8 @@ type checker struct {
 	genericStructs map[string]*StructDecl
 	genericEnums   map[string]*EnumDecl
 	genericAliases map[string]*TypeAliasDecl
+	traits         *traitMono
+	genericMethods map[string]*FnDecl
 	genericFuncs   map[string]*FnDecl
 	structMeta     map[string]genericInstInfo
 	enumMeta       map[string]genericInstInfo
@@ -856,6 +864,9 @@ func (c *checker) registerDeclarations() {
 	}
 
 	for _, fn := range f.Funcs {
+		if c.registerReceiverTemplate(fn) {
+			continue
+		}
 		if len(fn.TypeParams) > 0 {
 			c.genericFuncs[fn.Name] = fn
 			continue
@@ -1517,7 +1528,7 @@ type fnCheckCtx struct {
 
 func (c *checker) checkFunctions() {
 	for _, fn := range c.cf.File.Funcs {
-		if len(fn.TypeParams) > 0 {
+		if c.cf.isTemplate(fn) {
 			continue
 		}
 		sig := c.cf.FnSigs[c.fnSigName(fn)]
@@ -1548,6 +1559,7 @@ func (c *checker) checkFunctions() {
 		// Fold and validate limits for each specialization before lowering.
 		// A bare "budget" marker carries no runtime ceiling.
 		c.checkFnBudget(item.decl, item.sig)
+		c.checkFnContracts(item.decl, item.sig)
 		if item.decl.Body != nil {
 			c.checkFnBody(item.sig, item.decl.Body)
 		}
@@ -2797,7 +2809,7 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 			baseTy = *baseTy.Elem
 		}
 		if (baseTy.Kind == ir.TypeStruct || baseTy.Kind == ir.TypeEnum) && baseTy.Name != "" {
-			if mi, ok := c.cf.Methods[baseTy.Name+"."+fe.Field]; ok {
+			if mi := c.receiverMethod(baseTy, fe.Field, ex.Pos); mi != nil {
 				if ctx != nil {
 					ctx.callees[mi.FnName] = true
 				}
@@ -2817,7 +2829,7 @@ func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type)
 					} else {
 						if root := rootIdent(fe.Target); root != "" && ctx != nil {
 							if b := ctx.scope.lookup(root); b != nil && !b.mutable {
-								c.errf(ex.Pos, "KD2015", "declare the receiver binding with `let mut` or `var`",
+								c.errf(ex.Pos, "KD2015", "declare the receiver binding with `var`",
 									"cannot call &mut method %s.%s on immutable binding %q", baseTy.Name, fe.Field, root)
 							}
 						}
@@ -3372,10 +3384,14 @@ func (c *checker) checkAssignable(pos ir.Pos, want, got ir.Type, context string)
 // functions and enforces strict capability subsumption on exported (uppercase) funcs,
 // `main`, and any function declaring an explicit `uses` clause.
 func (c *checker) checkCapabilities() {
+	concrete := slices.Concat(c.cf.File.Funcs, c.cf.MonoFuncs)
 	isBoundary := make(map[string]bool, len(c.cf.FnSigs))
-	for _, fn := range c.cf.File.Funcs {
+	for _, fn := range concrete {
+		if c.cf.isTemplate(fn) {
+			continue
+		}
 		if sig := c.cf.FnSigs[c.fnSigName(fn)]; sig != nil {
-			if sig.Pub || sig.Name == "main" || len(fn.Uses) > 0 || sig.taskBudget != nil {
+			if fn.Pub || sig.Pub || sig.Name == "main" || len(fn.Uses) > 0 || sig.taskBudget != nil {
 				isBoundary[sig.Name] = true
 			}
 		}
@@ -3420,8 +3436,8 @@ func (c *checker) checkCapabilities() {
 	}
 
 	// 3. Enforce explicit capability boundary on every exported func, `main`, or explicit `uses` func.
-	for _, fn := range c.cf.File.Funcs {
-		if len(fn.TypeParams) > 0 {
+	for _, fn := range concrete {
+		if c.cf.isTemplate(fn) {
 			continue
 		}
 		sig := c.cf.FnSigs[c.fnSigName(fn)]
@@ -3454,7 +3470,7 @@ func (c *checker) checkCapabilities() {
 
 	// 4. Reject private @grad functions that inferred Plan 9 capabilities.
 	for _, fn := range c.cf.File.Funcs {
-		if len(fn.TypeParams) > 0 || !hasGradAttr(fn.Attrs) {
+		if c.cf.isTemplate(fn) || !hasGradAttr(fn.Attrs) {
 			continue
 		}
 		sig := c.cf.FnSigs[c.fnSigName(fn)]

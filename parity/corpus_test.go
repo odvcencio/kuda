@@ -27,6 +27,61 @@ func corpus(t *testing.T) []program {
 		t.Fatal("missing std.core")
 	}
 	return []program{
+		{"receiver_methods", "i64", `struct Box<T> { item: T, }
+func (self: &Box<T>) value() -> T { return self.item }
+func (self: &mut Box<T>) set(x: T) { self.item = x }
+func (self: &mut Box<T>) replace(x: T) -> T {
+    let before = self.value()
+    self.set(x)
+    return before
+}
+struct Pair<A, B> { left: A, right: B, }
+func (self: Pair<A,B>) value() -> B { return self.right }
+enum Slot<T> { Absent, Present(T) }
+func (self: Slot<T>) fallback(x: T) -> T {
+    return match self { .Present(item) => item, .Absent => x, }
+}
+func value<T>(x:T) -> T { return x }`, `    var a: Box<i64>
+    var b: Box<u8>
+    a.set(x)
+    b.set(7u8)
+    let old = a.replace(x * 10)
+    var p: Pair<bool,u8>
+    p.right = b.value()
+    let s: Slot<i64> = .Present(a.value())
+    return old + value(p.value()) as i64 + s.fallback(-1)`, 40},
+		{"receiver_storage", "i64", `struct Box<T> { item:T, }
+func (self: &mut Box<T>) set(x:T) { self.item = x }
+func (self: &Box<T>) value() -> T { return self.item }
+struct Shelf { pad:u32, boxes:[2]Box<i64>, }`, `    var s: Shelf
+    s.boxes[1].set(x)
+    let old = s.boxes[1]
+    s.boxes[1].set(7)
+    var cp = s.boxes[1]
+    cp.set(2)
+    return s.boxes[0].value() + old.value()*100 + s.boxes[1].value()*10 + cp.value()`, 372},
+		{"receiver_address", "i64", `struct Shelf {pad: u32, item:i64, more:[2]i64, }
+func read(p: &i64) -> i64 {return *p}`, `    var s: Shelf
+    s.item = x
+    s.more[1] = x + 8
+    return read(&s.item) + read(&s.more[1])`, 14},
+		{"receiver_nested", "i64", `struct Row {items:[2]i64, }
+struct Table {row:Row, }
+func (self: &mut Table) set(x:i64) {self.row.items[1] = x}
+func local(t:Table) -> i64 { var c = t; c.set(71); return c.row.items[1] }`, `    var a:Table
+    a.set(x)
+    var b = a
+    b.set(7)
+    return local(b) + b.row.items[1]*10 + a.row.items[1]*100`, 441},
+		{"trait_specialization", "i64", `trait Weight { func weight(self: &Self) -> i64; }
+impl<T> Weight for T { func weight(self: &T) -> i64 { return 2 } }
+@specialize
+impl Weight for u32 { func weight(self: &u32) -> i64 { return 39 } }
+struct Item<T> { data:T, }
+func (self: &Item<T>) measure() -> i64 {return self.data.weight()}
+func measure<T>(value: T) -> i64 { return value.weight() }`, `    var a: Item<i64>
+    var b: Item<u32>
+    return a.measure() + b.measure() + measure(x) + measure(x as u32)`, 82},
 		{"record_payload", "i64", `enum Message { Move { id: u32, count: i64 }, Done }
 func read(v: Message) -> i64 {
     return match v { .Move{count,id} => count + (id as i64), .Done => 0, };

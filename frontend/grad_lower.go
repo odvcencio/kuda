@@ -34,7 +34,7 @@ func sigHasGradAttr(attrs []string) bool {
 // with full static type checking.
 func (c *checker) registerGradSigs() {
 	for _, fn := range c.cf.File.Funcs {
-		if len(fn.TypeParams) > 0 || !hasGradAttr(fn.Attrs) {
+		if c.cf.isTemplate(fn) || !hasGradAttr(fn.Attrs) {
 			continue
 		}
 		sig := c.cf.FnSigs[fn.Name]
