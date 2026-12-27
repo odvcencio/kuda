@@ -204,14 +204,14 @@ func TestSixTargetCompileAndLiveValidators(t *testing.T) {
 		t.Fatalf("CompileAll failed: %v", err)
 	}
 
-	// Target 1: CUDA PTX (sm_120, zero `.local` spills, warp shfl reduction).
-	for _, needle := range []string{".version 8.5", ".target sm_120", "shfl.sync.down.b32", "fma.rn.f32", "eos_q8_matvec"} {
+	// Target 1: CUDA PTX (sm_120, warp shuffle reduction).
+	for _, needle := range []string{".version 8.7", ".target sm_120", "shfl.sync.down.b32", "fma.rn.f32", "eos_q8_matvec"} {
 		if !strings.Contains(bundle.PTX, needle) {
 			t.Fatalf("CUDA PTX missing %q", needle)
 		}
 	}
 	if strings.Contains(bundle.PTX, ".local") {
-		t.Fatalf("expected zero register spills (.local) in PTX kernel")
+		t.Fatalf("unexpected explicit local memory in PTX kernel")
 	}
 
 	// Target 2: Apple Silicon Metal 4 MSL (UMA buffer layout lock).
