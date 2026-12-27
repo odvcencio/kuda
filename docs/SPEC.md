@@ -397,6 +397,53 @@ bytes. To launch several independent products together, follow these steps.
    Read-only inputs may be shared. Keep device storage live through stream
    completion. The driver cannot check the supplied allocation sizes.
 
+#### CUDA block reductions followed by a parallel loop
+
+Use one block to compute a sum and apply it to every element without
+writing the sum to device memory between launches. For example, build
+this normalization function with `kuda build --target=ptx --ptx-groups=3 -o norm.ptx norm.kd`.
+
+```kuda
+pkg blocks
+@fastmath
+@export("normalize")
+func normalize(x: []f32, width: f32, y: []mut f32, eps: f32) {
+    var sum: f32 = 0.0f32
+    for j in 0..x.len {
+        let square = x[j] * x[j]
+        sum = sum + square
+    }
+    let mean = sum / width + eps
+    var scale: f32 = 0.0f32
+    if mean > 0.0f32 {
+        scale = 1.0f32 / math.sqrt(mean)
+    }
+    par for i in 0..y.len {
+        y[i] = x[i] * scale
+    }
+}
+```
+
+Initialize one `f32` sum to positive zero. The first loop may read only
+its current element, define private scalar values and end with
+`sum = sum + term`. Between loops, use only scalar expressions and
+conditionals. The last loop follows the elementwise rules above.
+`@fastmath` allows a parallel sum in a different order from the source.
+All lanes participate, even for slices shorter than a warp.
+
+1. For `normalize` use one block of 256 threads along x. Pass the
+   elementwise arguments in source order, followed by the common `u32`
+   element count. In this example `width` is that same count as an `f32`.
+2. For `normalize_grouped` pass the full descriptor array by value. Use
+   `grid = (1, numberOfJobs, 1)` with one block of 256 threads per job.
+   Align each pointer to eight bytes, each scalar and count to four bytes,
+   and round each descriptor size up to a multiple of eight. Here the
+   fields are `x`, `width`, `y`, `eps` and the element count at offsets
+   0, 8, 16, 24 and 28. Each descriptor occupies 32 bytes.
+3. Observe the same capacity, allocation and disjointness rules as for
+   grouped row reductions. Different jobs can have different lengths.
+   A zero-length job writes nothing.
+
 ### 5.3 Deep Core Primitives (`frontend/`, `emit/c23/`, `emit/wasm32/`, `verify/`)
 
 All six core language ergonomics lower cleanly onto existing `ir/` nodes with zero new grammar conflicts:
