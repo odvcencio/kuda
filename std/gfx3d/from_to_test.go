@@ -17,9 +17,13 @@ func TestQuat64FromToLimited(t *testing.T) {
 	checkPoint(t, jointTurn(Quat64FromToLimited(x, x.scale(-1), math.Pi/2, 2), x), y.scale(-1))
 	checkPoint(t, jointTurn(Quat64FromToLimited(z, z.scale(-1), math.Pi/2, 1), z), x.scale(-1))
 	// Even a nearly opposite target retains the side of approach.
-	for _, sign := range []float64{-1, 1} {
-		q := Quat64FromToLimited(x, vec3d{-1, sign * 1e-7}, math.Pi/2, 1)
-		checkPoint(t, jointTurn(q, x), y.scale(sign))
+	for _, offset := range []float64{1e-7, -1e-7, 1e-12, -1e-12} {
+		q := Quat64FromToLimited(x, vec3d{-1, offset}, math.Pi/2, 1)
+		checkPoint(t, jointTurn(q, x), y.scale(math.Copysign(1, offset)))
+	}
+	for _, scale := range []float64{1e160, math.MaxFloat64} {
+		q := Quat64FromToLimited(x.scale(scale), y.scale(scale), math.Pi/4, .5)
+		checkPoint(t, jointTurn(q, x), vec3d{math.Cos(math.Pi / 8), math.Sin(math.Pi / 8)})
 	}
 	for _, limit := range []float64{math.Pi, 2 * math.Pi, math.MaxFloat64} {
 		if got, want := Quat64FromToLimited(z, x, limit, .7), Quat64FromTo(z, x, .7); got != want {
