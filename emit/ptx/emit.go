@@ -11,9 +11,9 @@ import (
 
 var entryName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// Emit lowers exported elementwise loops and @fastmath row reductions.
+// Emit lowers exported elementwise loops and @fastmath reductions.
 // Pass arguments in declaration order and append the common u32 length
-// for elementwise kernels or u32 rows and columns for reductions. The
+// for elementwise and block kernels or u32 rows and columns for row sums. The
 // caller must keep writable slices disjoint from the other arguments.
 func Emit(mod *ir.Module, target string) (string, error) {
 	return EmitWithGroups(mod, target, 0)
@@ -21,7 +21,7 @@ func Emit(mod *ir.Module, target string) (string, error) {
 
 // EmitWithGroups also emits a <name>_grouped entry for each reduction
 // when groups is positive. Its one by-value argument contains groups
-// consecutive records, each holding the regular arguments without padding.
+// records with naturally aligned arguments and an eight-byte stride alignment.
 func EmitWithGroups(mod *ir.Module, target string, groups int) (string, error) {
 	if groups < 0 || groups > 32 {
 		return "", fmt.Errorf("ptx: --ptx-groups must be between 0 and 32")
@@ -46,17 +46,17 @@ func EmitWithGroups(mod *ir.Module, target string, groups int) (string, error) {
 		if err := k.emit(mod, &out); err != nil {
 			return "", fmt.Errorf("ptx: %s: %w", name, err)
 		}
-		if groups > 0 && k.row != nil {
+		if groups > 0 && k.grouped != nil {
 			grouped := name + "_grouped"
 			if seen[grouped] {
 				return "", fmt.Errorf("ptx: duplicate entry name %q", grouped)
 			}
 			seen[grouped] = true
-			if k.row.stride() > 4096/groups {
+			if k.grouped.stride() > 4096/groups {
 				return "", fmt.Errorf("ptx: %s grouped parameters exceed 4096 bytes", name)
 			}
 			fmt.Fprintf(&out, "\n.visible .entry %s(\n", grouped)
-			k.row.writeKernel(k, &out, groups)
+			k.grouped.writeKernel(k, &out, groups)
 		}
 	}
 	if len(seen) == 0 {
@@ -90,7 +90,13 @@ func layout(mod *ir.Module, t ir.Type) (buffer, error) {
 	return buffer{stride: s.Size, record: s, writable: t.Mutable}, nil
 }
 
+type groupedKernel interface {
+	stride() int
+	writeKernel(k *kernel, out *strings.Builder, groups int)
+}
+
 type kernel struct {
+	grouped        groupedKernel
 	fn             *ir.Func
 	index          int
 	slices         map[int]buffer
@@ -118,15 +124,15 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 		}
 	}
 	body := fn.Body
-	if len(body) == 2 {
-		if ret, ok := body[1].(*ir.Return); ok && ret.Val == nil {
-			body = body[:1]
+	if len(body) > 1 {
+		if ret, ok := body[len(body)-1].(*ir.Return); ok && ret.Val == nil {
+			body = body[:len(body)-1]
 		}
 	}
-	if len(body) != 1 {
+	if len(body) != 1 && !(reduce && len(body) >= 3) {
 		return fmt.Errorf("expected one par for loop")
 	}
-	loop, ok := body[0].(*ir.ForRange)
+	loop, ok := body[len(body)-1].(*ir.ForRange)
 	if !ok || !loop.Parallel || loop.Inclusive || parfor.Analyze(fn, loop).Serial {
 		return fmt.Errorf("expected an independent half-open par for loop")
 	}
@@ -139,7 +145,10 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 	fmt.Fprintf(out, "\n.visible .entry %s(\n", fn.ExportName)
 	if reduce {
 		if deterministic {
-			return fmt.Errorf("row reductions cannot be @deterministic")
+			return fmt.Errorf("reductions cannot be @deterministic")
+		}
+		if len(body) > 1 {
+			return k.emitBlock(mod, out, body[:len(body)-1], loop, end)
 		}
 		return k.emitReduction(mod, out, loop, end)
 	}

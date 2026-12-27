@@ -48,7 +48,7 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 		row: outer.ItemID, col: inner.ItemID, bound: localID(length.Slice), sum: init.LocalID, dst: localID(end.Slice),
 		inputs: map[int]*rowInput{}, indices: map[int]rowIndex{}, words: map[int]string{},
 	}
-	k.row = r
+	k.row, k.grouped = r, r
 	params := len(k.fn.Params)
 	if r.dst < 0 || r.dst >= params || r.bound < 0 || r.bound >= params || r.bound == r.dst ||
 		r.row < params || r.col < params || r.col == r.row || r.sum < params || r.sum == r.row || r.sum == r.col ||
@@ -56,16 +56,7 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 		localID(store.Base) != r.dst || localID(store.Index) != r.row || localID(store.Val) != r.sum {
 		return badShape
 	}
-	switch z := init.Val.(type) {
-	case *ir.ConstFloat:
-		if z.Val != 0 || math.Signbit(z.Val) {
-			return badShape
-		}
-	case *ir.ConstInt:
-		if z.Val != 0 {
-			return badShape
-		}
-	default:
+	if !positiveZero(init.Val) {
 		return badShape
 	}
 	r.maxStride = 4
@@ -107,6 +98,31 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 	return nil
 }
 
+func positiveZero(v ir.Expr) bool {
+	switch z := v.(type) {
+	case *ir.ConstFloat:
+		return z.Val == 0 && !math.Signbit(z.Val)
+	case *ir.ConstInt:
+		return z.Val == 0
+	}
+	return false
+}
+
+// Leave the accumulator unbound until after the loop. Reading it in the
+// term or a temporary would create a loop dependency.
+func (k *kernel) accumulate(sum int, s *ir.LocalSet) error {
+	add, ok := s.Val.(*ir.Binary)
+	if s.LocalID != sum || !ok || add.Op != "+" || localID(add.Left) != sum {
+		return fmt.Errorf("expected sum = sum + term")
+	}
+	term, err := k.value(add.Right)
+	if err != nil {
+		return err
+	}
+	k.line("add.rn.f32 %%sum, %%sum, %s;", term)
+	return nil
+}
+
 func (r *reduction) reduceBody(k *kernel, body []ir.Stmt) error {
 	for i, stmt := range body {
 		s, ok := stmt.(*ir.LocalSet)
@@ -115,18 +131,7 @@ func (r *reduction) reduceBody(k *kernel, body []ir.Stmt) error {
 		}
 		id := s.LocalID
 		if i == len(body)-1 {
-			add, ok := s.Val.(*ir.Binary)
-			if id != r.sum || !ok || add.Op != "+" || localID(add.Left) != r.sum {
-				return fmt.Errorf("expected sum = sum + term")
-			}
-			// Don't bind the accumulator in values. Reading it in the
-			// term (or in any local) would create a loop dependency.
-			term, err := k.value(add.Right)
-			if err != nil {
-				return err
-			}
-			k.line("add.rn.f32 %%sum, %%sum, %s;", term)
-			continue
+			return k.accumulate(r.sum, s)
 		}
 		if id < len(k.fn.Params) || id == r.sum || id == r.row || id == r.col || k.values[id] != "" || r.words[id] != "" || r.indices[id] != (rowIndex{}) {
 			return fmt.Errorf("row loop only accepts single-assignment temporaries")
@@ -260,10 +265,7 @@ kd_tail:
 	}
 	// All lanes must participate even when the row is empty.
 	out.WriteString("kd_reduce:\n")
-	for d := 16; d > 0; d >>= 1 {
-		fmt.Fprintf(out, "    shfl.sync.down.b32 %%other, %%sum, %d, 31, 0xffffffff;\n", d)
-		out.WriteString("    add.rn.f32 %sum, %sum, %other;\n")
-	}
+	writeWarpSum(out)
 	out.WriteString(`    setp.ne.u32 %p, %lane, 0;
     @%p bra kd_end;
     st.global.f32 [%dst], %sum;
@@ -271,4 +273,11 @@ kd_end:
     ret;
 }
 `)
+}
+
+func writeWarpSum(out *strings.Builder) {
+	for d := 16; d > 0; d >>= 1 {
+		fmt.Fprintf(out, "    shfl.sync.down.b32 %%other, %%sum, %d, 31, 0xffffffff;\n", d)
+		out.WriteString("    add.rn.f32 %sum, %sum, %other;\n")
+	}
 }
