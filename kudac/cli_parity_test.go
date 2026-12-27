@@ -554,9 +554,9 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 	}
 	// Every exception is pinned to a specific file and failure mode.
 	const workspace = "examples/workspace_demo/src/main.kd"
-	contracts := []string{"stdlib/crypto.kd", "stdlib/math3d.kd", "stdlib/media.kd", "stdlib/sci.kd"}
+	contracts := []string{"stdlib/crypto.kd", "stdlib/json.kd", "stdlib/math3d.kd", "stdlib/media.kd", "stdlib/path.kd", "stdlib/sci.kd", "stdlib/text.kd"}
 	unused := map[string]int{"examples/gosx_island.kd": 1, "examples/web_3d_app.kd": 3}
-	goCanonical := []string{"examples/gopkg_kernel.kd", "examples/kdgrep/src/main.kd", "examples/workspace_demo/src/math.kd", "stdlib/collections.kd", "stdlib/core.kd", "stdlib/turboquant.kd"}
+	goCanonical := []string{"examples/gopkg_kernel.kd", "examples/kdgrep/src/main.kd", "examples/kuda_board/model.kd", "examples/workspace_demo/src/math.kd", "stdlib/collections.kd", "stdlib/core.kd", "stdlib/path.kd", "stdlib/text.kd", "stdlib/turboquant.kd"}
 	nativeEmit := []string{"stdlib/decimal.kd", "stdlib/math3d.kd", "stdlib/media.kd", "stdlib/pqc.kd", "stdlib/sci.kd", "stdlib/turboquant.kd", "stdlib/web.kd"}
 	goLink := []string{"examples/concurrent_pipeline.kd", "examples/hello_cell.kd", "examples/phase14_maturity.kd", "examples/primitives_showcase.kd", "examples/systems_showcase.kd", "examples/wc_script.kd"}
 	var fmtDelta, lowerFailures, goFailures []string
@@ -586,7 +586,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		n.want(t, 0, "verify", "--json", path).report(t, "verify")
 		switch {
 		case name == workspace:
-			g.want(t, 1, "verify", "--json", path).codes(t, "KD2015", "KD2015", "KD2005", "KD2005")
+			g.want(t, 1, "verify", "--json", path).codes(t, "KD2005", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005")
 		case slices.Contains(contracts, name):
 			r := g.want(t, 1, "verify", "--json", path)
 			r.codes(t)
@@ -644,8 +644,8 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			reason := "no definition of 'main'"
 			switch name {
 			case workspace:
-				r.codes(t, "KD2015", "KD2015", "KD2005", "KD2005")
-				reason = "type mismatch"
+				r.codes(t, "KD2005", "KD2005", "KD2005", "KD2005", "KD2005", "KD2005")
+				reason = "unknown struct"
 			case "examples/gopkg_kernel.kd":
 				reason = "unsupported SimdOp"
 			case "examples/fsm_tx.kd", "examples/kdgrep/src/main.kd":
