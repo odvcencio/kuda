@@ -122,6 +122,91 @@ Mirroring `elio/graph/` and `cells`'s sealed format discipline:
 
 ---
 
+### 3.5 Replay KGPU v2 on browser WebGPU from Go
+
+Build the Go host with `GOOS=js GOARCH=wasm`. Serve it from HTTPS or localhost.
+In the browser, check `navigator.gpu`, await `requestAdapter()` and then
+`adapter.requestDevice()`. Handle a null adapter or rejected promise before
+starting the render loop. In Go, return from JavaScript callbacks while waiting
+for a promise so the browser can deliver its result.
+
+Use the same color format in the manifest and canvas configuration. For example,
+map `navigator.gpu.getPreferredCanvasFormat()` to `gfx3d.GpuFormatBGRA8` for
+`bgra8unorm` or `gfx3d.GpuFormatRGBA8` for `rgba8unorm`. Set the canvas backing
+width and height in pixels. Given a GPUDevice, the canvas, the format and a
+sealed manifest, the Go adapter configures the canvas and owns its configuration
+until the player closes.
+
+```go
+ctx := canvas.Call("getContext", "webgpu")
+player, err := gfx3d.NewBrowserWGPUPlayer(device, ctx, format, manifest, gfx3d.DeviceLimits{})
+if err != nil {
+    return err
+}
+defer player.Close() // Keep this owner alive for the whole render loop.
+for frame := range frames {
+    if _, err := player.Replay(frame); err != nil {
+        return err
+    }
+}
+```
+
+Produce one frame per presentation. If a Kuda Wasm module uses the generated
+`/gpu` capability bridge, pass `player.Bridge()` as `cfg.gpuPlayer` before
+creating its imports. The bridge copies the bounded frame slab into Go and
+returns negative status codes on failure. A Go producer can pass the bytes
+from `GPUCommandEncoderV2.Finalize` directly to `Replay`.
+
+#### Describe an indexed, instanced mesh
+
+Seal the WGSL bytes with `ApprovedShaderArtifact` and include the pipeline in
+`ManifestOptions.Pipelines` when calling `CompiledGraph.BuildManifest`. This
+example uses a position stream, a per-instance translation, and a 16-byte
+fragment uniform. The shader must declare the matching locations and bindings.
+
+```go
+pipeline := gfx3d.PipelineDescriptor{
+    ID: 2, SampleCount: 1, VertexEntry: "vs", FragmentEntry: "fs",
+    VertexStrides: []uint32{12, 8}, ColorFormats: []uint32{format},
+    DepthFormat: gfx3d.GpuFormatDepth24Plus,
+    MinBindingSizes: []gfx3d.BindingSize{{Group: 0, Binding: 0, Size: 16}},
+    WebGPU: &gfx3d.WebGPUState{
+        VertexBuffers: []gfx3d.WebGPUVertexLayout{
+            {Attributes: []gfx3d.WebGPUVertexAttribute{{Location: 0, Format: "float32x3"}}},
+            {Instance: true, Attributes: []gfx3d.WebGPUVertexAttribute{{Location: 1, Format: "float32x2"}}},
+        },
+        BindGroups: [][]gfx3d.WebGPUBinding{{
+            {Binding: 0, Kind: gfx3d.GpuBindingUniform, Visibility: gfx3d.WebGPUFragment, Dynamic: true},
+        }},
+        DepthCompare: gfx3d.CompareLess, DepthWrite: true,
+        Blend: []string{"alpha"}, CullMode: "back",
+    },
+}
+```
+
+- Vertex slots require explicit attributes. A stride alone cannot specify their
+  types or locations. The optional `WebGPU` state is part of the graph digest.
+  Existing graphs without this state retain their canonical bytes.
+- Omit `BindGroups` to infer static layouts from WGSL. Dynamic uniforms require
+  explicit bindings in increasing binding order. Align offsets to the player's
+  uniform alignment, 256 bytes by default. Explicit texture bindings use sampled
+  2D floats and filtering samplers. Depth uploads and readbacks are unsupported.
+- Create persistent buffers, textures and pipelines once. Include
+  `GpuUsageCopyDst` on buffers that receive `GpuOpWriteBuffer`. Upload changes
+  before the first pass. Bind vertex slots 0 and 1 and an index buffer, then
+  encode `GpuOpDrawIndexed` with the index count, instance count, first index,
+  signed base vertex and first instance.
+- Set `GpuFrameSurface` and allocate a fresh `GpuResSurfaceView` handle each
+  frame. A reused slot requires an increased generation. On resize, recreate
+  the depth attachment and other size-dependent resources at the new canvas
+  dimensions. Use a higher epoch and `GpuFrameResourceReset` to rebuild all
+  persistent resources together.
+
+A receipt confirms submission. Device loss or an uncaptured WebGPU validation
+error can arrive later. Check `player.Err()` when idle. The next replay also
+returns that terminal error. Close the player, obtain a working device and
+rebuild the session. The host remains responsible for destroying its device.
+
 ## 4. See Also
 - [`KUDA_MARKUP.md`](KUDA_MARKUP.md) — `.kdm` Kuda Markup (zero-VDOM JSX successor, `4.839 ns/op` SSR, `906 B` `Counter` / `1,277 B` verified `Checkout` WASM32, `KD6000`–`KD6008`, `kuda dev`/`kuda serve`).
 - [`SPEC.md`](SPEC.md) — Core `.kd` language grammar, types, Plan 9 capabilities, and CLI.

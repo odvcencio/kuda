@@ -317,6 +317,7 @@ type PipelineDescriptor struct {
 	VertexStrides, ColorFormats              []uint32
 	DepthFormat                              uint32
 	MinBindingSizes                          []BindingSize
+	WebGPU                                   *WebGPUState
 }
 
 type ManifestOptions struct {
@@ -350,6 +351,7 @@ func (p PipelineDescriptor) clone() PipelineDescriptor {
 	p.VertexStrides = append([]uint32(nil), p.VertexStrides...)
 	p.ColorFormats = append([]uint32(nil), p.ColorFormats...)
 	p.MinBindingSizes = append([]BindingSize(nil), p.MinBindingSizes...)
+	p.WebGPU = p.WebGPU.clone()
 	return p
 }
 
@@ -450,6 +452,7 @@ func (cg *CompiledGraph) BuildManifest(opts ManifestOptions) (*GraphManifest, er
 	pipes := append([]PipelineDescriptor(nil), opts.Pipelines...)
 	sort.Slice(pipes, func(i, j int) bool { return pipes[i].ID < pipes[j].ID })
 	count(len(pipes))
+	var extended []uint32
 	for _, p := range pipes {
 		if _, ok := m.pipelines[p.ID]; ok || p.Kind > 1 || !validSamples(p.SampleCount) || p.Kind == 1 && p.SampleCount != 1 {
 			return nil, fmt.Errorf("invalid pipeline %d", p.ID)
@@ -495,7 +498,24 @@ func (cg *CompiledGraph) BuildManifest(opts ManifestOptions) (*GraphManifest, er
 			put(v.Binding)
 			put(v.Size)
 		}
+		if p.WebGPU != nil {
+			if err := p.validateWebGPU(); err != nil {
+				return nil, fmt.Errorf("pipeline %d: %w", p.ID, err)
+			}
+			extended = append(extended, p.ID)
+		}
 		m.pipelines[p.ID] = p
+	}
+	// No extension bytes on existing graphs. The versioned suffix follows
+	// the same sorted pipeline order as the original KGFG records.
+	if len(extended) != 0 {
+		b = append(b, "KWGP"...)
+		put(1)
+		count(len(extended))
+		for _, id := range extended {
+			put(id)
+			m.pipelines[id].WebGPU.seal(put, str)
+		}
 	}
 	m.canonical = b
 	m.Digest = sha256.Sum256(b)
