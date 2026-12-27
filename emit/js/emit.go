@@ -521,7 +521,8 @@ func (c *emitCtx) emitStmtsInner(sb *strings.Builder, fn *ir.Func, locals map[in
 		case *ir.FieldSet:
 			fmt.Fprintf(sb, "%s%s.%s = %s;\n", indent, c.emitExpr(fn, locals, s.Base), s.Field, c.emitExpr(fn, locals, s.Val))
 		case *ir.IndexSet:
-			fmt.Fprintf(sb, "%s%s[%s] = %s;\n", indent, c.emitExpr(fn, locals, s.Base), c.emitExpr(fn, locals, s.Index), c.emitExpr(fn, locals, s.Val))
+			val := arrayStoreValue(s.Base.Type().Elem, s.Val)
+			fmt.Fprintf(sb, "%s%s[%s] = %s;\n", indent, c.emitExpr(fn, locals, s.Base), c.emitExpr(fn, locals, s.Index), c.emitExpr(fn, locals, val))
 		case *ir.MemStore:
 			addr := c.addrExpr(fn, locals, s.Addr, s.Offset)
 			val := c.emitExpr(fn, locals, s.Val)
@@ -649,6 +650,20 @@ func (c *emitCtx) emitStmtsInner(sb *strings.Builder, fn *ir.Func, locals map[in
 	}
 }
 
+func arrayStoreValue(elem *ir.Type, val ir.Expr) ir.Expr {
+	if elem == nil || !elem.IsInteger() || !elem.Is64Bit() || !val.Type().IsInteger() || val.Type().Is64Bit() {
+		return val
+	}
+	// In i + x, the loop index can give the expression type usize even
+	// when x is i64. Compute in BigInt before the store to keep all bits.
+	if bin, ok := val.(*ir.Binary); ok && (bin.Left.Type().Is64Bit() || bin.Right.Type().Is64Bit()) {
+		wide := *bin
+		wide.Ty = *elem
+		return &wide
+	}
+	return &ir.Cast{Src: val, DstTy: *elem}
+}
+
 func (c *emitCtx) addrExpr(fn *ir.Func, locals map[int]string, base ir.Expr, off uint32) string {
 	b := c.emitExpr(fn, locals, base)
 	if off == 0 {
@@ -698,6 +713,9 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		}
 		return "new Uint8Array([" + strings.Join(parts, ",") + "])"
 	case *ir.ConstNull:
+		if v.Ty.Kind == ir.TypeArray {
+			return zeroValueJS(v.Ty)
+		}
 		return "null"
 	case *ir.LocalGet:
 		if nm, ok := locals[v.LocalID]; ok && nm != "" {
@@ -723,6 +741,14 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 	case *ir.Binary:
 		l := c.emitExpr(fn, locals, v.Left)
 		r := c.emitExpr(fn, locals, v.Right)
+		if v.Ty.IsInteger() && v.Ty.Is64Bit() {
+			if t := v.Left.Type(); t.IsInteger() && !t.Is64Bit() {
+				l = "BigInt(" + l + ")"
+			}
+			if t := v.Right.Type(); t.IsInteger() && !t.Is64Bit() {
+				r = "BigInt(" + r + ")"
+			}
+		}
 		op := v.Op
 		if op == "==" {
 			op = "==="
@@ -790,6 +816,12 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 			return inner
 		}
 	case *ir.FieldGet:
+		if obj, index := c.enumPayloadIndex(v); obj != nil {
+			return fmt.Sprintf("%s.$p[%d]", c.emitExpr(fn, locals, obj), index)
+		}
+		if v.Base.Type().Kind == ir.TypeOptional && v.Field == "has_val" {
+			return fmt.Sprintf("(%s !== null)", c.emitExpr(fn, locals, v.Base))
+		}
 		if v.Base.Type().Kind == ir.TypeResult && v.Field == "err" {
 			return fmt.Sprintf("(%s.err ?? 0)", c.emitExpr(fn, locals, v.Base))
 		}
@@ -902,6 +934,27 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		}
 		if !v.IsExtern && c.mod.FuncByName(v.FuncName) == nil {
 			switch v.FuncName {
+			case "some":
+				if len(args) == 1 && v.Ty.Kind == ir.TypeOptional {
+					// Only none is null, even when the wrapped value is null.
+					return "({val: " + args[0] + "})"
+				}
+			case "none", "opt::none":
+				if v.Ty.Kind == ir.TypeOptional {
+					return "null"
+				}
+			case "opt::is_some", "is_some":
+				if len(args) == 1 {
+					return "(" + args[0] + " !== null)"
+				}
+			case "opt::is_none", "is_none":
+				if len(args) == 1 {
+					return "(" + args[0] + " === null)"
+				}
+			case "opt::unwrap_or", "unwrap_or":
+				if len(args) == 2 {
+					return fmt.Sprintf("(%s ?? {val: %s}).val", args[0], args[1])
+				}
 			case "assert":
 				if len(args) >= 1 {
 					return fmt.Sprintf("((__c)=>{if(!__c)throw new Error(\"assert failed\")})(%s)", args[0])
@@ -962,6 +1015,33 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 	default:
 		return "0"
 	}
+}
+
+// Match bindings use value.payload.Variant.field. The JS enum keeps the
+// active variant's fields in declaration order in $p.
+func (c *emitCtx) enumPayloadIndex(x *ir.FieldGet) (ir.Expr, int) {
+	variant, ok := x.Base.(*ir.FieldGet)
+	if !ok {
+		return nil, 0
+	}
+	payload, ok := variant.Base.(*ir.FieldGet)
+	if !ok || payload.Field != "payload" || payload.Base.Type().Kind != ir.TypeEnum {
+		return nil, 0
+	}
+	ed := c.mod.EnumByName(payload.Base.Type().Name)
+	if ed == nil {
+		return nil, 0
+	}
+	v := ed.ByName[variant.Field]
+	for i, field := range v.PayloadFields {
+		if field.Name == x.Field {
+			return payload.Base, i
+		}
+	}
+	if n, err := strconv.Atoi(strings.TrimPrefix(x.Field, "f")); err == nil && n >= 0 && n < len(v.PayloadTypes) {
+		return payload.Base, n
+	}
+	return nil, 0
 }
 
 func (c *emitCtx) emitSimdOp(fn *ir.Func, locals map[int]string, v *ir.SimdOp) string {
@@ -1129,6 +1209,9 @@ func emitDataViewStore(k ir.TypeKind, addr, val string) string {
 }
 
 func formatGlobalInit(g *ir.Global) string {
+	if g.Type.Kind == ir.TypeArray || g.Type.Kind == ir.TypeOptional {
+		return zeroValueJS(g.Type)
+	}
 	if g.InitNull {
 		return "null"
 	}
@@ -1158,13 +1241,22 @@ func formatGlobalInit(g *ir.Global) string {
 	}
 }
 
+// Allocate aggregates at the declaration's assignment, including on each
+// iteration of a loop. Nested arrays need independent elements.
+func zeroValueJS(t ir.Type) string {
+	if t.Kind == ir.TypeArray && t.Elem != nil {
+		return fmt.Sprintf("Array.from({length: %d}, () => %s)", t.ArrayLen, zeroValueJS(*t.Elem))
+	}
+	return defaultValJS(t)
+}
+
 func defaultValJS(t ir.Type) string {
 	switch t.EffectiveKind() {
 	case ir.TypeBool:
 		return "false"
 	case ir.TypeStr:
 		return `""`
-	case ir.TypeAny:
+	case ir.TypeAny, ir.TypeOptional:
 		return "null"
 	case ir.TypeU64, ir.TypeI64:
 		return "0n"

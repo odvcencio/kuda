@@ -2091,6 +2091,28 @@ func (fe *fnEmit) emitMemStore(kind ir.TypeKind, addr string, off uint32, val st
 	}
 }
 
+// Match bindings read value.payload.Variant.field. Go stores each variant's
+// fields directly on the enum, with numbered slots for tuple variants.
+func (cg *codegen) enumPayloadField(x *ir.FieldGet) (ir.Expr, string) {
+	variant, ok := x.Base.(*ir.FieldGet)
+	if !ok {
+		return nil, ""
+	}
+	payload, ok := variant.Base.(*ir.FieldGet)
+	if !ok || payload.Field != "payload" || payload.Base.Type().Kind != ir.TypeEnum {
+		return nil, ""
+	}
+	ed := cg.enums[payload.Base.Type().Name]
+	if ed == nil || !ed.HasPayload {
+		return nil, ""
+	}
+	name := sanitizeIdent(variant.Field)
+	if len(ed.ByName[variant.Field].PayloadFields) != 0 {
+		return payload.Base, fmt.Sprintf("F_%s_%s", name, sanitizeIdent(x.Field))
+	}
+	return payload.Base, fmt.Sprintf("P_%s_%s", name, strings.TrimPrefix(x.Field, "f"))
+}
+
 func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 	if e == nil {
 		return "", nil
@@ -2148,7 +2170,8 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 	case *ir.ConstBytes:
 		return byteSliceLit(x.Val), nil
 	case *ir.ConstNull:
-		if x.Ty.Kind == ir.TypeOptional || x.Ty.Kind == ir.TypeResult || x.Ty.Kind == ir.TypeStruct || x.Ty.Kind == ir.TypeEnum {
+		switch x.Ty.Kind {
+		case ir.TypeArray, ir.TypeOptional, ir.TypeResult, ir.TypeStruct, ir.TypeEnum:
 			return fe.cg.zeroVal(x.Ty), nil
 		}
 		return "nil", nil
@@ -2198,6 +2221,13 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 		}
 		return fe.emitCast(x.DstTy, x.Src.Type(), src, depth), nil
 	case *ir.FieldGet:
+		if obj, field := fe.cg.enumPayloadField(x); obj != nil {
+			base, err := fe.emitExpr(obj, depth)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("(%s).%s", base, field), nil
+		}
 		base, err := fe.emitExpr(x.Base, depth)
 		if err != nil {
 			return "", err
@@ -2209,10 +2239,13 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 		if bt.Kind == ir.TypeVec4f || bt.Kind == ir.TypeVec4i {
 			return fmt.Sprintf("%s[%d]", base, vecLaneIndex(x.Field)), nil
 		}
-		if bt.Kind == ir.TypeResult && (x.Field == "val" || x.Field == "err") {
-			if x.Field == "val" {
-				return fmt.Sprintf("(%s).Val", base), nil
-			}
+		if bt.Kind == ir.TypeOptional && x.Field == "has_val" {
+			return fmt.Sprintf("(%s).HasVal", base), nil
+		}
+		if (bt.Kind == ir.TypeOptional || bt.Kind == ir.TypeResult) && x.Field == "val" {
+			return fmt.Sprintf("(%s).Val", base), nil
+		}
+		if bt.Kind == ir.TypeResult && x.Field == "err" {
 			errExpr := fmt.Sprintf("(%s).Err", base)
 			errGo := fe.cg.resErrGoType(bt)
 			if gt := fe.cg.goType(x.Ty); gt != "" && gt != "any" && gt != errGo {
@@ -2274,12 +2307,17 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 			return fmt.Sprintf("%s(%d)", ename, x.Tag), nil
 		}
 		parts := []string{fmt.Sprintf("Tag: %d", x.Tag)}
+		variant := ed.ByName[x.Variant]
 		for i, p := range x.Payload {
 			pv, err := fe.emitExpr(p, depth)
 			if err != nil {
 				return "", err
 			}
-			parts = append(parts, fmt.Sprintf("P_%s_%d: %s", sanitizeIdent(x.Variant), i, pv))
+			field := fmt.Sprintf("P_%s_%d", sanitizeIdent(x.Variant), i)
+			if i < len(variant.PayloadFields) {
+				field = fmt.Sprintf("F_%s_%s", sanitizeIdent(x.Variant), sanitizeIdent(variant.PayloadFields[i].Name))
+			}
+			parts = append(parts, field+": "+pv)
 		}
 		return fmt.Sprintf("%s{%s}", ename, strings.Join(parts, ", ")), nil
 	case *ir.TagOf:
@@ -2725,6 +2763,30 @@ func (fe *fnEmit) emitMathBinary(x *ir.MathBinary, depth int) (string, error) {
 }
 
 func (fe *fnEmit) emitCall(x *ir.Call, depth int) (string, error) {
+	if len(x.Args) == 2 && x.Args[0].Type().Kind == ir.TypeOptional &&
+		(x.FuncName == "opt::unwrap_or" || x.FuncName == "unwrap_or" || strings.HasSuffix(x.FuncName, ".unwrap_or")) {
+		// Evaluate the receiver once and keep any fallback statements inside
+		// the branch, including calls that can return early.
+		opt, err := fe.emitExpr(x.Args[0], depth)
+		if err != nil {
+			return "", err
+		}
+		tmp := fe.cg.nextTmp()
+		fe.indent(depth)
+		fmt.Fprintf(fe.b, "%s := %s\n", tmp, opt)
+		fe.indent(depth)
+		fmt.Fprintf(fe.b, "if !%s.HasVal {\n", tmp)
+		fallback, err := fe.emitExpr(x.Args[1], depth+1)
+		if err != nil {
+			return "", err
+		}
+		fallback = fe.coerce(x.Ty, fe.effType(x.Args[1]), fallback, depth+1)
+		fe.indent(depth + 1)
+		fmt.Fprintf(fe.b, "%s.Val = %s\n", tmp, fallback)
+		fe.indent(depth)
+		fe.b.WriteString("}\n")
+		return tmp + ".Val", nil
+	}
 	args := make([]string, len(x.Args))
 	for i, a := range x.Args {
 		av, err := fe.emitExpr(a, depth)
@@ -2876,13 +2938,6 @@ func (fe *fnEmit) emitCall(x *ir.Call, depth int) (string, error) {
 		return fmt.Sprintf("(%s).HasVal", args[0]), nil
 	case "opt::is_none", "is_none":
 		return fmt.Sprintf("(!(%s).HasVal)", args[0]), nil
-	case "opt::unwrap_or", "unwrap_or":
-		tmp := fe.cg.nextTmp()
-		fe.indent(depth)
-		fmt.Fprintf(fe.b, "%s := %s\n", tmp, args[1])
-		fe.indent(depth)
-		fmt.Fprintf(fe.b, "if (%s).HasVal { %s = (%s).Val }\n", args[0], tmp, args[0])
-		return tmp, nil
 	case "some":
 		if x.Ty.Kind == ir.TypeOptional {
 			return fmt.Sprintf("%s{HasVal: true, Val: %s}", fe.cg.goType(x.Ty), args[0]), nil
@@ -2996,13 +3051,6 @@ func (fe *fnEmit) emitCall(x *ir.Call, depth int) (string, error) {
 			return fmt.Sprintf("(%s).HasVal", args[0]), nil
 		case strings.HasSuffix(x.FuncName, ".is_none"):
 			return fmt.Sprintf("(!(%s).HasVal)", args[0]), nil
-		case strings.HasSuffix(x.FuncName, ".unwrap_or") && len(args) == 2:
-			tmp := fe.cg.nextTmp()
-			fe.indent(depth)
-			fmt.Fprintf(fe.b, "%s := %s\n", tmp, args[1])
-			fe.indent(depth)
-			fmt.Fprintf(fe.b, "if (%s).HasVal { %s = (%s).Val }\n", args[0], tmp, args[0])
-			return tmp, nil
 		}
 	}
 	if len(args) >= 1 && x.Args[0].Type().Kind == ir.TypeChan && strings.HasSuffix(x.FuncName, ".close") {
