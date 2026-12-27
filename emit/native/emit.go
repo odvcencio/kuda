@@ -339,9 +339,20 @@ func (g *compiler) function(fn *routine) {
 		g.locals[p.ID] = g.slot(p.Type)
 	}
 	g.clear(-g.stack, g.stack-start)
+	limit, scoped := ir.DiskWriteBudget(fn.fn.Attrs)
+	var previous int
+	if scoped {
+		previous = g.pushDiskLimit(limit)
+	}
 	g.base = g.stack
 	g.block(fn.fn.Body)
 	g.mark(g.end)
+	if scoped {
+		// All exits, including fail and ?, reach this point after user defers.
+		g.address(d, g.diskState())
+		g.reload(a, previous)
+		g.store(a, d, 16, 8)
+	}
 	if n := g.size(fn.fn.Ret); n > 0 {
 		g.reload(dst, g.incoming)
 		g.lea(src, fp, g.result)

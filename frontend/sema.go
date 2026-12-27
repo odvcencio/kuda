@@ -1545,6 +1545,9 @@ func (c *checker) checkFunctions() {
 	for len(c.monoQueue) > 0 {
 		item := c.monoQueue[0]
 		c.monoQueue = c.monoQueue[1:]
+		// Fold and validate limits for each specialization before lowering.
+		// A bare "budget" marker carries no runtime ceiling.
+		c.checkFnBudget(item.decl, item.sig)
 		if item.decl.Body != nil {
 			c.checkFnBody(item.sig, item.decl.Body)
 		}

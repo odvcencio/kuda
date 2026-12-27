@@ -49,7 +49,8 @@ type Options struct {
 	FiberWorkers int
 	// MaxFibers overrides the static fiber slab capacity when UseFibers is true (default 1024).
 	MaxFibers int
-	// FiberStackBytes overrides the fixed per-fiber stack size in bytes when UseFibers is true (default 4096).
+	// FiberStackBytes overrides the per-fiber stack size. A zero value
+	// selects 4 KiB for compute, 8 KiB for paths or 32 KiB for durable or network I/O.
 	FiberStackBytes int
 	// SourceFile overrides mod.SourceFile for `#line` directives when set.
 	SourceFile string
@@ -162,6 +163,19 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 
 	needSandbox := opts.FreestandingSandbox || opts.AutoSeccompMain || len(e.capTable) > 0 || feat.needPlan9NS
 	needConcurrency := e.hasConcurrency()
+	if needConcurrency && opts.UseFibers {
+		// A path buffer alone would consume a compute fiber's entire stack.
+		minimum := 4096 + feat.pathScratch
+		switch {
+		case opts.FiberStackBytes <= 0:
+			opts.FiberStackBytes = minimum
+			if feat.needDurableFS || feat.needNetIO {
+				opts.FiberStackBytes = 32768
+			}
+		case feat.pathScratch > 0 && opts.FiberStackBytes < minimum:
+			return nil, fmt.Errorf("emit/c23: file paths require a fiber stack of at least %d bytes", minimum)
+		}
+	}
 
 	var b strings.Builder
 	emitRuntimePreamble(&b, workMod, needSandbox, needConcurrency, feat, opts)
@@ -277,10 +291,10 @@ type emitter struct {
 }
 
 type deferEntry struct {
-	errOnly           bool
-	stmts             []ir.Stmt
-	restoreNS         string
-	restoreDiskBudget string
+	errOnly         bool
+	stmts           []ir.Stmt
+	restoreNS       string
+	leaveDiskBudget string
 }
 
 func sanitizeCIdent(s string) string {
@@ -901,8 +915,10 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 				x.FuncName == "str.index_of", x.FuncName == "str.parse_i64",
 				x.FuncName == "str.slice", x.FuncName == "str.split_line", x.FuncName == "str.from_bytes":
 				feat.needStrOps = true
+			case x.FuncName == "fs::exists", x.FuncName == "fs::read_file", x.FuncName == "fs::write_file":
+				feat.needOSIO = true
+				feat.pathScratch = max(feat.pathScratch, 4096)
 			case x.FuncName == "os::argc", x.FuncName == "os::argv", x.FuncName == "os::env", x.FuncName == "os::exit",
-				x.FuncName == "fs::exists", x.FuncName == "fs::read_file", x.FuncName == "fs::write_file",
 				x.FuncName == "io::read_stdin", x.FuncName == "clock::wall_ns", x.FuncName == "rand::u64":
 				feat.needOSIO = true
 			case x.FuncName == "fs::open_append", x.FuncName == "fs::open_rw", x.FuncName == "fs::open_ro",
@@ -916,6 +932,13 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 				x.FuncName == "fs.rename", x.FuncName == "fs.sync_dir", x.FuncName == "fs.mkdir_all",
 				x.FuncName == "fs.close":
 				feat.needDurableFS = true
+				switch x.FuncName {
+				case "fs::rename", "fs.rename":
+					feat.pathScratch = 8192
+				case "fs::open_append", "fs::open_rw", "fs::open_ro", "fs::sync_dir", "fs::mkdir_all",
+					"fs.open_append", "fs.open_rw", "fs.open_ro", "fs.sync_dir", "fs.mkdir_all":
+					feat.pathScratch = max(feat.pathScratch, 4096)
+				}
 			case netPrimitive(x.FuncName), x.FuncName == "net::listen", x.FuncName == "net::local_port", x.FuncName == "net::accept",
 				x.FuncName == "net::accept_timeout", x.FuncName == "net::dial", x.FuncName == "net::read",
 				x.FuncName == "net::read_timeout", x.FuncName == "net::write", x.FuncName == "net::close",
@@ -929,6 +952,9 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 				feat.needAtomics = true
 			case x.FuncName == "fs::mmap_ro", x.FuncName == "fs::munmap":
 				feat.needMmap = true
+				if x.FuncName == "fs::mmap_ro" {
+					feat.pathScratch = max(feat.pathScratch, 4096)
+				}
 			case x.FuncName == "mem::rss_bytes", x.FuncName == "disk::set_write_budget", x.FuncName == "disk::bytes_written":
 				feat.needBudget = true
 			case x.FuncName == "arena::alloc_bytes", x.FuncName == "arena::remaining",
@@ -1028,49 +1054,12 @@ func (e *emitter) scanRuntimeFeatures() runtimeFeatures {
 	}
 
 	for _, fn := range e.mod.Funcs {
-		if _, ok := parseDiskWriteBudget(fn.Attrs); ok {
+		if _, ok := ir.DiskWriteBudget(fn.Attrs); ok {
 			feat.needBudget = true
 		}
 		scanStmts(fn.Body)
 	}
 	return feat
-}
-
-func parseDiskWriteBudget(attrs []string) (uint64, bool) {
-	for _, raw := range attrs {
-		s := strings.TrimSpace(raw)
-		if !strings.HasPrefix(s, "budget(") || !strings.HasSuffix(s, ")") {
-			continue
-		}
-		inner := s[len("budget(") : len(s)-1]
-		for _, part := range strings.Split(inner, ",") {
-			k, v, ok := strings.Cut(part, "=")
-			if !ok || strings.TrimSpace(k) != "disk_write" {
-				continue
-			}
-			valStr := strings.ReplaceAll(strings.TrimSpace(v), "_", "")
-			mult := uint64(1)
-			for _, suf := range []struct {
-				s string
-				m uint64
-			}{
-				{"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10},
-				{"GB", 1_000_000_000}, {"MB", 1_000_000}, {"KB", 1_000},
-				{"B", 1},
-			} {
-				if strings.HasSuffix(valStr, suf.s) {
-					valStr = strings.TrimSpace(strings.TrimSuffix(valStr, suf.s))
-					mult = suf.m
-					break
-				}
-			}
-			n, err := strconv.ParseUint(valStr, 10, 64)
-			if err == nil && n > 0 {
-				return n * mult, true
-			}
-		}
-	}
-	return 0, false
 }
 
 func collectCapTable(mod *ir.Module) []ir.UsesRow {
@@ -1615,17 +1604,9 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 	e.chanOrderFn = chOrder
 	e.chanSlots = chByID
 
-	var budgetSaveVar string
-	var budgetLimit uint64
-	hasDiskBudget := false
-	if e.feat.needBudget {
-		if lim, ok := parseDiskWriteBudget(fn.Attrs); ok {
-			e.tmpSeq++
-			budgetSaveVar = fmt.Sprintf("_kd_prev_db_%d", e.tmpSeq)
-			budgetLimit = lim
-			hasDiskBudget = true
-			e.deferStk = append(e.deferStk, deferEntry{restoreDiskBudget: budgetSaveVar})
-		}
+	budgetLimit, hasDiskBudget := ir.DiskWriteBudget(fn.Attrs)
+	if hasDiskBudget {
+		e.deferStk = append(e.deferStk, deferEntry{leaveDiskBudget: fmt.Sprintf("_kd_disk_scope_%d", budgetLimit)})
 	}
 
 	var bodyBuf strings.Builder
@@ -1695,8 +1676,7 @@ func (e *emitter) emitFunc(b *strings.Builder, fn *ir.Func) error {
 		fmt.Fprintf(b, "    %s\n", decl)
 	}
 	if hasDiskBudget {
-		fmt.Fprintf(b, "    const uint64_t %s = kd_disk_get_write_budget();\n", budgetSaveVar)
-		fmt.Fprintf(b, "    kd_disk_set_write_budget(%dULL);\n", budgetLimit)
+		fmt.Fprintf(b, "    atomic_fetch_add_explicit(&_kd_disk_scope_%d, 1ULL, memory_order_seq_cst);\n", budgetLimit)
 	}
 
 	b.WriteString(bodyBuf.String())
@@ -1851,8 +1831,8 @@ func (e *emitter) emitStmts(b *strings.Builder, stmts []ir.Stmt, depth int) erro
 			}
 			if ent.restoreNS != "" {
 				fmt.Fprintf(b, "%s_kd_ns_cur = %s;\n", indentStr(depth), ent.restoreNS)
-			} else if ent.restoreDiskBudget != "" {
-				fmt.Fprintf(b, "%skd_disk_set_write_budget(%s);\n", indentStr(depth), ent.restoreDiskBudget)
+			} else if ent.leaveDiskBudget != "" {
+				fmt.Fprintf(b, "%satomic_fetch_sub_explicit(&%s, 1ULL, memory_order_seq_cst);\n", indentStr(depth), ent.leaveDiskBudget)
 			} else if err := e.emitStmts(b, ent.stmts, depth); err != nil {
 				return err
 			}
@@ -1862,13 +1842,8 @@ func (e *emitter) emitStmts(b *strings.Builder, stmts []ir.Stmt, depth int) erro
 	return nil
 }
 
-func (e *emitter) hasErrDefer() bool {
-	for _, d := range e.deferStk {
-		if d.errOnly {
-			return true
-		}
-	}
-	return false
+func (e *emitter) hasExitCleanup() bool {
+	return len(e.deferStk) != 0 || len(e.chanOrderFn) != 0
 }
 
 // errorCond is empty for success, "1" for failure, or a saved result tag test.
@@ -1888,8 +1863,8 @@ func (e *emitter) emitAllDefers(b *strings.Builder, depth int, errorCond string)
 			fmt.Fprintf(b, "%s_kd_ns_cur = %s;\n", indentStr(depth), ent.restoreNS)
 			continue
 		}
-		if ent.restoreDiskBudget != "" {
-			fmt.Fprintf(b, "%skd_disk_set_write_budget(%s);\n", indentStr(depth), ent.restoreDiskBudget)
+		if ent.leaveDiskBudget != "" {
+			fmt.Fprintf(b, "%satomic_fetch_sub_explicit(&%s, 1ULL, memory_order_seq_cst);\n", indentStr(depth), ent.leaveDiskBudget)
 			continue
 		}
 		e.deferStk = nil
@@ -2335,7 +2310,7 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 				retStr = e.coerceToType(e.curFunc.Ret, s.Val.Type(), valStr)
 			}
 		}
-		if len(e.deferStk) > 0 || len(e.chanOrderFn) > 0 {
+		if e.hasExitCleanup() {
 			e.tmpSeq++
 			tmp := fmt.Sprintf("_kd_ret_%d", e.tmpSeq)
 			fmt.Fprintf(b, "%s%s = %s;\n", ind, e.cDecl(e.curFunc.Ret, tmp), retStr)
@@ -2359,10 +2334,10 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			return err
 		}
 		// Freeze the error before a cleanup can change its source.
-		if e.hasErrDefer() {
+		if e.hasExitCleanup() {
 			e.tmpSeq++
 			tmp := fmt.Sprintf("_kd_fail_%d", e.tmpSeq)
-			fmt.Fprintf(b, "%sconst int32_t %s = (int32_t)(%s);\n", ind, tmp, valStr)
+			fmt.Fprintf(b, "%sconst %s %s = (%s);\n", ind, e.cType(s.Val.Type()), tmp, valStr)
 			valStr = tmp
 		}
 		if err := e.emitAllDefers(b, depth, "1"); err != nil {
@@ -3067,11 +3042,12 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		} else {
 			retErr = "kd_trap((int)_kd_tr.err);"
 		}
-		if e.hasErrDefer() {
+		if e.hasExitCleanup() {
 			var cleanup strings.Builder
 			if err := e.emitAllDefers(&cleanup, 1, "1"); err != nil {
 				return "", err
 			}
+			e.emitChanCleanups(&cleanup, e.chanOrderFn, 1)
 			retErr = "\n" + cleanup.String() + retErr
 		}
 		if opTy.Elem == nil || opTy.Elem.Kind == ir.TypeVoid {

@@ -90,7 +90,23 @@ Reproducible across separate temp dirs (`sha256=a334ec84a6b4a5d98fc6221e2ebebcd5
 | `alt` `timeout(dur)` arm | Pure | `pthread_cond_timedwait` / `SleepConditionVariableSRW` (`6,464 B` ELF, **`15.09 ms`** on `15 ms` deadline) | `<-time.After(time.Duration(dur))` |
 | `fs::mmap_ro(path) -> ![]u8`, `fs::munmap(view)` | `/fs:ro` (`KD4201`) | `#ifdef KD_NEED_MMAP` (`mmap(PROT_READ, MAP_PRIVATE)` + `MADV_SEQUENTIAL` / `MapViewOfFile`, **`36 KiB` RSS**) | Portable `os.ReadFile` view (zero `syscall`) |
 | `mem::rss_bytes() -> Bytes` | Pure | `/proc/self/statm` / `getrusage` / `GetProcessMemoryInfo` | `runtime.ReadMemStats().Sys` |
-| `disk::set_write_budget(limit)`, `disk::bytes_written()` | Pure | `#ifdef KD_NEED_BUDGET`: fail-closed `kd_fs_write_file` returns **`err=28` (`ENOSPC`)** before touching disk (`6,848 B` ELF) | CAS-reserved atomic counter (`err=28`) |
+| `disk::set_write_budget(limit)`, `disk::bytes_written()` | Pure | `#ifdef KD_NEED_BUDGET`: fail-closed `kd_fs_write_file` returns **`err=28` (`ENOSPC`)** before touching disk | CAS-reserved atomic counter (`err=28`) |
+
+The native, C23 and portable backends enforce the smallest active
+`@budget(disk_write = ...)` ceiling through nested calls and deferred
+cleanup. A zero-byte ceiling rejects nonempty writes. The explicit
+`disk.set_write_budget(0B)` call clears only the separate process limit.
+C23 and portable workers share the byte counter and active ceilings.
+Overlapping calls keep each ceiling active until its last caller exits.
+Write reservations count toward the limit while I/O is in progress.
+On failure the runtime releases the unwritten portion. This includes
+`fs.write_file` and the C23 descriptor operations `fs.append` and `fs.pwrite`.
+
+C23 compute fibers default to 4 KiB of stack. A module that passes paths
+to ordinary file or mapping helpers reserves 8 KiB per fiber to fit the
+4 KiB path buffer. Durable filesystem and network modules default to
+32 KiB per fiber. The emitter rejects explicit stack sizes that cannot
+fit the required path buffers plus the base 4 KiB.
 
 Note: `examples/concurrent_pipeline.kd` showcases `@budget`, `par` + `atomic::add_i64` + `cancel::token`, `os::cpu_count()`, `fs::mmap_ro` + `defer fs::munmap`, `mem::rss_bytes()`, and `disk::set_write_budget`.
 

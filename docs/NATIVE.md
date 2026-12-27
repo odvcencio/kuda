@@ -65,10 +65,16 @@ the CR or LF terminator. `fs.exists`, `fs.read_file` and `fs.write_file`
 accept paths of 1 to 4,095 bytes without embedded NULs. The host may
 impose a shorter limit. Windows expects UTF-8 paths.
 
-Set a process-wide write limit with `disk.set_write_budget`. Zero disables
-the limit. A write that exceeds the remaining budget returns error 28
-before opening the file, preserving its contents. `disk.bytes_written()`
-counts actual bytes written across calls, including partial writes.
+Use `@budget(disk_write = 4KiB)` to cap writes during a call, including
+nested calls and deferred cleanup. The strictest active ceiling applies.
+`@budget(disk_write = 0B)` denies every nonempty write.
+
+`disk.set_write_budget` sets a separate process-wide limit. Passing
+`0B` clears that limit and leaves function ceilings in effect.
+`disk.bytes_written()` counts actual bytes written across calls, including
+partial writes. Entering a function or changing a limit keeps the count.
+A write that exceeds the remaining budget returns error 28 before opening
+the file, preserving its contents.
 
 ## Choose a backend
 
