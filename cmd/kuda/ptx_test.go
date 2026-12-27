@@ -229,3 +229,42 @@ func center(x: []f32, bias: []f32, out: []mut f32, width: f32) {
 		}
 	}
 }
+
+func TestBuildPTXArgmax(t *testing.T) {
+	dir := t.TempDir()
+	src, out := filepath.Join(dir, "selectrows.kd"), filepath.Join(dir, "selectrows.ptx")
+	const body = `pkg selectrows
+
+@export("argmax")
+func argmax_rows(logits: []f32, ids: []mut u32) {
+    par for row in 0..ids.len {
+        let width = logits.len / ids.len
+        let start = row * width
+        var best: usize = 0
+        for j in 1..width {
+            if logits[start + j] > logits[start + best] {
+                best = j
+            }
+        }
+        ids[row] = best as u32
+    }
+}
+`
+	if err := os.WriteFile(src, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"--target=ptx", "--ptx-split-rows"}, {"--target=ptx", "--ptx-split-rows", "--no-mir-opt", "--ptx-groups=2"}} {
+		if err := cmdBuild(append(args, "-o", out, src)); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(out)
+		if err != nil || !strings.Contains(string(data), ".entry argmax_parts(") || !strings.Contains(string(data), ".entry argmax_finish(") {
+			t.Fatalf("missing split argmax: %v", err)
+		}
+	}
+	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-split-rows"}, {"--target=c23", "--ptx-split-rows"}} {
+		if err := cmdBuild(append(args, "-o", out, src)); err == nil || !strings.Contains(err.Error(), "ptx-split-rows") {
+			t.Fatalf("accepted %v: %v", args, err)
+		}
+	}
+}

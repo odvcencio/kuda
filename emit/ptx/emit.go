@@ -11,9 +11,9 @@ import (
 
 var entryName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// Emit lowers exported elementwise loops, row sums and block reductions.
+// Emit lowers exported elementwise loops, row reductions and block reductions.
 // Pass arguments in declaration order and append the common u32 length
-// for elementwise and block kernels or u32 rows and columns for row sums. The
+// for elementwise and block kernels or u32 rows and columns for row reductions. The
 // caller must keep writable slices disjoint from the other arguments.
 func Emit(mod *ir.Module, target string) (string, error) {
 	return EmitWithGroups(mod, target, 0)
@@ -32,6 +32,7 @@ type Options struct {
 	Groups    int  // number of descriptors for _grouped entries, or zero
 	Rows      bool // also emit _rows entries for block reductions with a map
 	BlockRows bool // also emit 256-thread _block entries for @fastmath row sums
+	SplitRows bool // also emit _parts and _finish entries for row argmax
 }
 
 // EmitWithOptions preserves the ordinary entry points and checks all
@@ -77,6 +78,14 @@ func EmitWithOptions(mod *ir.Module, target string, opt Options) (string, error)
 		}
 		if groups > 0 {
 			if err := extra("_grouped", k.grouped, groups); err != nil {
+				return "", err
+			}
+		}
+		if _, ok := k.grouped.(*argmaxPlan); opt.SplitRows && ok {
+			if err := extra("_parts", newArgmaxPlan(argmaxParts), 0); err != nil {
+				return "", err
+			}
+			if err := extra("_finish", newArgmaxPlan(argmaxFinish), 0); err != nil {
 				return "", err
 			}
 		}
@@ -208,6 +217,12 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 			return k.emitBlock(mod, out, body[:len(body)-1], loop, end)
 		}
 		return k.emitReduction(mod, out, loop, end, warpRow)
+	}
+	if matchArgmax(fn, loop, end) {
+		plan := newArgmaxPlan(argmaxWhole)
+		k.grouped = plan
+		plan.writeKernel(k, out, 0)
+		return nil
 	}
 	if len(loop.Body) >= 3 {
 		if _, ok := loop.Body[1].(*ir.ForRange); ok {
