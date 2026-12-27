@@ -34,21 +34,45 @@ const (
 
 // Binary /gpu resource & pass stream opcodes.
 const (
+	GpuStreamV1        = 1
+	GpuStreamV2        = 2
+	GpuCtlNegotiateABI = 1
+	GpuCtlSubmitFrame  = 2
+	GpuCtlResetEpoch   = 3
+	GpuMagicV2         = 0x5550474B // KGPU, little-endian
+	GpuHeaderBytesV2   = 96
+
 	GpuResBuffer      = 0x10
 	GpuResShader      = 0x11
 	GpuResPipeline    = 0x12
 	GpuResBindGroup   = 0x13
 	GpuResTextureView = 0x14
+	GpuResTexture     = 0x15
+	GpuResSampler     = 0x16
+	GpuResRelease     = 0x17
+	GpuResSurfaceView = 0x18
 
-	GpuOpBeginRenderPass  = 0x20
-	GpuOpSetPipeline      = 0x21
-	GpuOpSetBindGroup     = 0x22
-	GpuOpSetVertexBuffer  = 0x23
-	GpuOpDraw             = 0x24
-	GpuOpEndPass          = 0x25
-	GpuOpBeginComputePass = 0x26
-	GpuOpDispatch         = 0x27
-	GpuOpSubmit           = 0x28
+	GpuOpBeginRenderPass     = 0x20
+	GpuOpSetPipeline         = 0x21
+	GpuOpSetBindGroup        = 0x22
+	GpuOpSetVertexBuffer     = 0x23
+	GpuOpDraw                = 0x24
+	GpuOpEndPass             = 0x25
+	GpuOpBeginComputePass    = 0x26
+	GpuOpDispatch            = 0x27
+	GpuOpSubmit              = 0x28
+	GpuOpSetIndexBuffer      = 0x29
+	GpuOpDrawIndexed         = 0x2A
+	GpuOpDrawIndirect        = 0x2B
+	GpuOpDrawIndexedIndirect = 0x2C
+	GpuOpSetViewport         = 0x2D
+	GpuOpSetScissor          = 0x2E
+	GpuOpDispatchIndirect    = 0x2F
+	GpuOpWriteBuffer         = 0x30
+	GpuOpWriteTexture        = 0x31
+	GpuOpBarrier             = 0x32
+	GpuOpCopyTextureToBuffer = 0x33
+	GpuOpSetStencilReference = 0x34
 )
 
 // CollectCapabilities determines the minimal Plan 9 browser capability mask required
@@ -481,12 +505,57 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 		w("    }")
 		w("  };")
 
+		w(`  const gpuPlayer = cfg.gpuPlayer || null;
+  const gpuMagicV2 = 0x%X, gpuHeaderBytesV2 = %d;
+  let gpuCrcTable;
+  const gpuCRC32C = (bytes) => {
+    if (!gpuCrcTable) {
+      gpuCrcTable = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let j = 0; j < 8; j++) c = (c >>> 1) ^ ((c & 1) ? 0x82F63B78 : 0);
+        gpuCrcTable[i] = c;
+      }
+    }
+    let crc = -1;
+    for (let i = 0; i < bytes.length; i++) {
+      const b = i >= 56 && i < 60 ? 0 : bytes[i];
+      crc = (crc >>> 8) ^ gpuCrcTable[(crc ^ b) & 255];
+    }
+    return ~crc >>> 0;
+  };
+  const validateGpuV2Header = (bytes) => {
+    const n = bytes.byteLength;
+    if (n < gpuHeaderBytesV2 || (n & 15) !== 0) return false;
+    const h = new DataView(bytes.buffer, bytes.byteOffset, n);
+    const word = (offset) => h.getUint32(offset, true);
+    const bulkOffset = word(40);
+    const commandEnd = gpuHeaderBytesV2 + word(36);
+    return word(0) === gpuMagicV2 && h.getUint16(4, true) === %d &&
+      h.getUint16(6, true) === gpuHeaderBytesV2 && word(8) === n &&
+      (word(12) & ~7) === 0 && word(60) === 0 && word(32) === gpuHeaderBytesV2 &&
+      bulkOffset === Math.ceil(commandEnd / 16) * 16 && bulkOffset + word(44) === n &&
+      word(56) === gpuCRC32C(bytes);
+  };`, GpuMagicV2, GpuHeaderBytesV2, GpuStreamV2)
+
 		w("  const gpuWrite = (targetFd, dataPtr, dataLen, dstOff = 0) => {")
 		w("    sync();")
 		w("    const target = fids[targetFd]; if (!target) return -1;")
 		w("    const k = kinds[targetFd];")
+		w(`    if (!modeSubsumes(fidModes[targetFd] || 0, 3)) { deniedCaps++; return -13; }
+    if (!u8 || (dataPtr >>> 0) !== dataPtr || (dataLen >>> 0) !== dataLen ||
+        dataPtr + dataLen > u8.byteLength) return -14;
+    if (k === 7 || (k === 2 && dataLen >= 4 && dv.getUint32(dataPtr, true) === gpuMagicV2)) {
+      const view = u8.subarray(dataPtr, dataPtr + dataLen);
+      if (!validateGpuV2Header(view)) return -22;
+      if (!gpuPlayer) return -95;
+      try {
+        const result = gpuPlayer.replay(view, { memory: mem, ptr: dataPtr, len: dataLen });
+        return typeof result === "number" && result < 0 ? result : dataLen;
+      } catch { return -5; }
+    }`)
 		w("    if (k === 3) { gpuDev.queue.writeBuffer(target, Number(dstOff), rawBuf, dataPtr, dataLen); return dataLen; }")
-		w("    if (k !== 2) return -1;")
+		w("    if (k !== 2 || !gpuDev) return -1;")
 		w("    let wIdx = dataPtr >>> 2, wEnd = (dataPtr + dataLen) >>> 2, count = 0;")
 		w("    while (wIdx < wEnd) {")
 		w("      const w0 = u32[wIdx];")
@@ -507,7 +576,19 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 		w("    return count;")
 		w("  };")
 
-		w("  const gpuCtl = (_fd, cmd) => { if (cmd === 2 && gpuEnc && gpuDev) { gpuDev.queue.submit([gpuEnc.finish()]); gpuEnc = null; return 1; } return 0; };")
+		w(`  const gpuCtl = (fd, cmd, arg = 0) => {
+    if (cmd === %d) return gpuPlayer ? %d : %d;
+    if (cmd === %d && gpuEnc && gpuDev) {
+      gpuDev.queue.submit([gpuEnc.finish()]);
+      gpuEnc = null;
+      return 1;
+    }
+    if (cmd === %d) {
+      if (!gpuPlayer?.reset) return -95;
+      try { gpuPlayer.reset(arg >>> 0); return 0; } catch { return -5; }
+    }
+    return 0;
+  };`, GpuCtlNegotiateABI, GpuStreamV2, GpuStreamV1, GpuCtlSubmitFrame, GpuCtlResetEpoch)
 		w("  const gpuClose = (fd) => { const o = fids[fd]; if (!o) return -1; o.destroy?.(); return releaseFid(fd); };")
 	}
 
@@ -534,7 +615,8 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 	w("    if (!checkCap(p, req)) return -13;")
 	if hasGPU {
 		w(`    if (p.startsWith("/gpu/buf/")) { const bi = +p.slice(9); return hasOwn.call(gpuBufs, bi) ? allocFid(gpuBufs[bi], 3, req) : -2; }`)
-		w(`    if (p === "/gpu" || p === "/gpu/cmd") return allocFid(gpuDev, 2, req);`)
+		w(`    if (p === "/gpu" || p === "/gpu/cmd") return allocFid(gpuDev || { path: p }, 2, req);`)
+		w(`    if (p === "/gpu/submit") return allocFid({ path: p }, 7, req);`)
 	}
 	if hasDOM {
 		w(`    if (p.startsWith("/dom/island/")) return allocFid({ islandPath: p }, 6, req);`)
@@ -553,7 +635,7 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 	w("    if (!modeSubsumes(fidModes[fid] || 0, 3)) { deniedCaps++; return -13; }")
 	w("    const k = kinds[fid];")
 	if hasGPU {
-		w("    if (k === 2 || k === 3) return gpuWrite(fid, ptr, len, off);")
+		w("    if (k === 2 || k === 3 || k === 7) return gpuWrite(fid, ptr, len, off);")
 	}
 	if hasDOM {
 		w("    if (k === 1 || k === 6) return domWrite(fid, ptr, len);")
