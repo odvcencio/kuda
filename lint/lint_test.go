@@ -204,7 +204,7 @@ cap SmallTree at "/gpu" {
 
 func TestQualityRulesKD7010ToKD7014(t *testing.T) {
 	src := `pkg quality_bad
-import std.turboquant
+import x.turboquant
 func Demo(path: str) -> i64 uses /fs:wo {
     let unused_val: i64 = 42;
     let _ignored: i64 = 7;
@@ -247,7 +247,7 @@ func Demo(path: str) -> i64 uses /fs:wo {
 
 	// Clean counterpart.
 	clean := `pkg quality_good
-import std.turboquant
+import x.turboquant
 @budget(disk_write = 1MiB)
 func Demo(path: str, buf: []mut f32) -> i64 uses /fs:wo {
     turboquant.FwhtInplaceF32(buf);

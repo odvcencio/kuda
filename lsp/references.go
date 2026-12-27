@@ -304,8 +304,8 @@ func (s *Server) prepareRename(uri string, pos Position) (*PrepareRenameResult, 
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", uri)
 	}
-	if strings.HasPrefix(doc.path, "stdlib/") || strings.HasPrefix(uri, "kuda://stdlib/") {
-		return nil, fmt.Errorf("cannot rename embedded stdlib symbols")
+	if isEmbeddedPath(doc.path) || isEmbeddedPath(strings.TrimPrefix(uri, "kuda://")) {
+		return nil, fmt.Errorf("cannot rename embedded module symbols")
 	}
 	if doc.isKDM {
 		return nil, fmt.Errorf("rename not yet supported for .kdm documents")
@@ -317,8 +317,8 @@ func (s *Server) prepareRename(uri string, pos Position) (*PrepareRenameResult, 
 	if target == nil || node == nil {
 		return nil, fmt.Errorf("symbol cannot be renamed")
 	}
-	if target.decl != nil && strings.HasPrefix(target.decl.File, "stdlib/") {
-		return nil, fmt.Errorf("cannot rename embedded stdlib symbol %q", target.name)
+	if target.decl != nil && isEmbeddedPath(target.decl.File) {
+		return nil, fmt.Errorf("cannot rename embedded module symbol %q", target.name)
 	}
 	r := byteRangeToUTF16Range(doc.tree.Source(), doc.tree, node.StartByte(), node.EndByte())
 	return &PrepareRenameResult{Range: r, Placeholder: target.name}, nil
@@ -334,8 +334,8 @@ func (s *Server) rename(uri string, pos Position, newName string) (*WorkspaceEdi
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", uri)
 	}
-	if strings.HasPrefix(doc.path, "stdlib/") || strings.HasPrefix(uri, "kuda://stdlib/") {
-		return nil, fmt.Errorf("cannot rename embedded stdlib symbols")
+	if isEmbeddedPath(doc.path) || isEmbeddedPath(strings.TrimPrefix(uri, "kuda://")) {
+		return nil, fmt.Errorf("cannot rename embedded module symbols")
 	}
 	if doc.isKDM {
 		return nil, fmt.Errorf("rename not yet supported for .kdm documents")
@@ -347,8 +347,8 @@ func (s *Server) rename(uri string, pos Position, newName string) (*WorkspaceEdi
 	if target == nil {
 		return nil, fmt.Errorf("symbol cannot be renamed")
 	}
-	if target.decl != nil && strings.HasPrefix(target.decl.File, "stdlib/") {
-		return nil, fmt.Errorf("cannot rename embedded stdlib symbol %q", target.name)
+	if target.decl != nil && isEmbeddedPath(target.decl.File) {
+		return nil, fmt.Errorf("cannot rename embedded module symbol %q", target.name)
 	}
 	locs := s.collectReferencesLocked(target, true)
 	if s.renameConflictLocked(target, newName, locs) {

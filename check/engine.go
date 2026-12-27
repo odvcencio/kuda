@@ -19,9 +19,9 @@ import (
 	"github.com/odvcencio/gotreesitter/taproot/walk"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
+	"github.com/odvcencio/kuda/internal/embedded"
 	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
-	"github.com/odvcencio/kuda/stdlib"
 )
 
 type stdlibCatalog struct {
@@ -51,17 +51,13 @@ func getStdlibCatalog(lang *gts.Language) *stdlibCatalog {
 			}
 		}
 		parser := gts.NewParser(lang)
-		for _, m := range stdlib.Modules() {
-			src, ok := stdlib.Source(m)
-			if !ok {
-				continue
-			}
+		for path, src := range embedded.All {
 			semiSrc := frontend.InsertSemicolons(src)
 			tree, err := parser.Parse(semiSrc)
 			if err != nil || tree == nil {
 				continue
 			}
-			fi := LowerFile("stdlib/"+m+".kd", lang, semiSrc, tree.RootNode(), nil, nil)
+			fi := LowerFile(path, lang, semiSrc, tree.RootNode(), nil, nil)
 			tree.Release()
 			cat.files[fi.Package] = fi
 			exp := cat.exports[fi.Package]
@@ -380,7 +376,7 @@ func (idx *WorkspaceIndex) lookupExport(pkg, name string) (*DeclHIR, bool) {
 			}
 		}
 	}
-	if strings.HasPrefix(pkg, "std.") {
+	if embedded.IsImport(pkg) {
 		cat := getStdlibCatalog(idx.Lang)
 		if m, ok := cat.exports[pkg]; ok {
 			if id, ok := m[name]; ok {

@@ -51,7 +51,7 @@ enabled = ["c23"]
 `)
 	writeFile(t, filepath.Join(appDir, "main.kd"), `pkg app_main
 import std.core
-import std.turboquant
+import x.turboquant
 import util
 
 func main() -> i32 {
@@ -181,6 +181,11 @@ func TestLockfileRoundTripDeterminismAndTamperFailure(t *testing.T) {
 	}
 	fmt1 := lock1.Format()
 	fmt2 := lock2.Format()
+	for _, path := range []string{"std://core", "x://turboquant"} {
+		if !bytes.Contains(fmt1, []byte(`path = "`+path+`"`)) {
+			t.Fatalf("missing embedded path %s in lockfile:\n%s", path, fmt1)
+		}
+	}
 	if !bytes.Equal(fmt1, fmt2) {
 		t.Fatalf("lockfile Format() not deterministic")
 	}

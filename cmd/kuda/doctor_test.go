@@ -67,6 +67,12 @@ func TestDoctorJSONAndTextReportsRuntimeAndDDC(t *testing.T) {
 		t.Fatalf("default_runtime = %q, want %q", rep.DefaultRuntime, wantRuntime)
 	}
 
+	for name, want := range map[string]string{"stdlib": "16 modules", "x": "7 modules"} {
+		if check, ok := findCheck(rep, name); !ok || !check.OK || check.Version != want {
+			t.Fatalf("expected %s with %s, got %+v", name, want, check)
+		}
+	}
+
 	rtCheck, ok := findCheck(rep, "runtime")
 	if !ok || !rtCheck.OK || rtCheck.Version != wantRuntime {
 		t.Fatalf("unexpected runtime check: %+v (ok=%v)", rtCheck, ok)

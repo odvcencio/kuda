@@ -17,6 +17,7 @@ import (
 	"github.com/odvcencio/kuda/cellrun"
 	"github.com/odvcencio/kuda/emit/c23"
 	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/internal/embedded"
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/pkg"
 )
@@ -193,6 +194,23 @@ func scriptCacheKey(canonical []byte, optLevel, march, runtimeMode string, prep 
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// Inspect the import declarations so grouped and aliased imports work too.
+func hasEmbeddedImport(name string, src []byte) bool {
+	if !strings.Contains(string(src), "import") {
+		return false
+	}
+	file, _, err := frontend.Parse(name, src)
+	if err != nil {
+		return false
+	}
+	for _, imp := range file.Imports {
+		if embedded.IsImport(imp.Path) {
+			return true
+		}
+	}
+	return false
+}
+
 func runScriptSource(ctx context.Context, displayName string, rawSrc []byte, optLevel, march string, prep emitPrepOptions, noCache, diffOpt bool, progArgs []string) (int, error) {
 	return runScriptSourceWithRuntime(ctx, displayName, rawSrc, optLevel, march, "fibers", prep, false, noCache, diffOpt, progArgs, nil)
 }
@@ -217,7 +235,7 @@ func runScriptSourceWithRuntime(ctx context.Context, displayName string, rawSrc 
 
 	var mod *ir.Module
 	var err error
-	if strings.Contains(string(canonical), "import std.") || strings.Contains(string(canonical), "import std::") {
+	if hasEmbeddedImport(displayName, canonical) {
 		tmpDir, terr := os.MkdirTemp("", "kuda-single-std-*")
 		if terr != nil {
 			return 1, terr

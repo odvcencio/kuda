@@ -180,26 +180,18 @@ func (s *Server) completion(uri string, pos Position) (CompletionList, error) {
 	if dotIdx := strings.LastIndexByte(prefix, '.'); dotIdx > 0 && !strings.ContainsAny(prefix[dotIdx+1:], " \t(),;:") && prefix[dotIdx-1] != '.' {
 		scope := extractTrailingPath(prefix[:dotIdx])
 		cat := s.getStdlibLocked()
-		if scope == "std" {
-			for _, m := range cat.order {
-				add(CompletionItem{Label: m, Kind: 9, Detail: "std." + m + " (embedded stdlib)"})
-			}
-			return CompletionList{Items: items}, nil
-		}
 		if entries, ok := builtinScopeEntries[scope]; ok {
 			for _, e := range entries {
 				add(e)
 			}
 		}
-		// Check embedded stdlib module (by `std.core` or short alias `core`).
-		stdPkg := scope
-		if !strings.HasPrefix(stdPkg, "std.") {
-			stdPkg = "std." + scope
-		}
-		if fi, ok := cat.files[stdPkg]; ok {
-			for _, d := range fi.Decls {
-				if d.Kind != check.KindTest && d.Kind != check.KindVerify {
-					add(CompletionItem{Label: d.Name, Kind: declCompletionKind(d.Kind), Detail: d.FormatSignature()})
+		// Accept both qualified module names and short aliases.
+		for _, pkg := range []string{scope, "std." + scope, "x." + scope} {
+			if fi := cat.files[pkg]; fi != nil {
+				for _, d := range fi.Decls {
+					if d.Kind != check.KindTest && d.Kind != check.KindVerify {
+						add(CompletionItem{Label: d.Name, Kind: declCompletionKind(d.Kind), Detail: d.FormatSignature()})
+					}
 				}
 			}
 		}
@@ -260,6 +252,15 @@ func (s *Server) completion(uri string, pos Position) (CompletionList, error) {
 				}
 			}
 		}
+		// Avoid suggesting application modules for a local variable named x.
+		if scope == "std" || (scope == "x" && recvTy == "") {
+			for _, pkg := range cat.order {
+				if name, ok := strings.CutPrefix(pkg, scope+"."); ok {
+					add(CompletionItem{Label: name, Kind: 9, Detail: pkg + " (embedded module)"})
+				}
+			}
+			return CompletionList{Items: items}, nil
+		}
 		recvClean := stripTypeModifiers(recvTy)
 		if sd := s.resolveFileTypeLocked(doc.path, recvClean); sd != nil && sd.Kind == check.KindStruct {
 			for _, f := range sd.Fields {
@@ -302,7 +303,7 @@ func (s *Server) completion(uri string, pos Position) (CompletionList, error) {
 		return CompletionList{Items: items}, nil
 	}
 
-	// 5. General scope completions: locals, same-file/workspace decls, std.* modules, builtins, keywords.
+	// 5. General scope completions: locals, same-file/workspace decls, embedded modules, builtins, keywords.
 	cu := doc.treeOffsetUTF16(pos)
 	byteOff := doc.treeByteForUTF16(cu)
 	w := walk.NewWalker(s.lang, doc.tree.Source())
@@ -343,8 +344,9 @@ func (s *Server) completion(uri string, pos Position) (CompletionList, error) {
 	}
 	cat := s.getStdlibLocked()
 	add(CompletionItem{Label: "std", Kind: 9, Detail: "Kuda embedded standard library"})
+	add(CompletionItem{Label: "x", Kind: 9, Detail: "Kuda embedded application modules"})
 	for _, m := range cat.order {
-		add(CompletionItem{Label: "std." + m, Kind: 9, Detail: "embedded stdlib module"})
+		add(CompletionItem{Label: m, Kind: 9, Detail: "embedded Kuda module"})
 	}
 	for _, bs := range builtinFuncSigs {
 		add(CompletionItem{Label: bs.name, Kind: 3, Detail: bs.doc})

@@ -1,4 +1,4 @@
-package stdlib_test
+package x_test
 
 import (
 	"encoding/json"
@@ -11,7 +11,7 @@ import (
 	"github.com/odvcencio/kuda/emit/c23"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/ir"
-	"github.com/odvcencio/kuda/stdlib"
+	"github.com/odvcencio/kuda/x"
 )
 
 const textlayoutTestDriver = `
@@ -406,9 +406,9 @@ func TestStdlibTextlayoutEndToEndZeroAlloc(t *testing.T) {
 	if ferr != nil {
 		t.Fatalf("ftlc required: %v", ferr)
 	}
-	src, ok := stdlib.Source("textlayout")
+	src, ok := x.Source("textlayout")
 	if !ok {
-		t.Fatal("stdlib.Source(textlayout) missing")
+		t.Fatal("x.Source(textlayout) missing")
 	}
 	fullSrc := string(src) + textlayoutTestDriver
 	mod, diags, err := frontend.Compile("textlayout_e2e.kd", []byte(fullSrc))
@@ -525,5 +525,5 @@ int main(void) {
 	if got := strings.TrimSpace(string(out)); got != "4242" {
 		t.Fatalf("got %s, want 4242", got)
 	}
-	t.Logf("std.textlayout e2e PASS: rc=4242 | %d/%d Kuda funcs allocates: null (all %d checked funcs zero-alloc)", len(cRes.FuncNames), len(cRes.FuncNames), len(checked))
+	t.Logf("x.textlayout e2e PASS: rc=4242 | %d/%d Kuda funcs allocates: null (all %d checked funcs zero-alloc)", len(cRes.FuncNames), len(cRes.FuncNames), len(checked))
 }

@@ -228,7 +228,7 @@ A struct and its copies may live only as long as every borrowed field. You can r
 ### 5.1 Parametric Generics, Transparent `@derive` & Multi-File Packages
 - **Generics Monomorphization (`frontend/generics.go`)**: Generic `struct Box<T>`, `struct Pair<A, B>`, `enum Either<L, R>`, `type Alias<T> = ...`, and `func name<T, U>(...)` instantiate via call/expected-type/field-type inference (e.g. `let b: Box<i64> = Box.{ value: 100i64 }`, `pick_max(1.5f64, 3.25f64)`), lowering to mangled concrete `ir.*` defs (`Box__i64`, `pick_max__f64`) with `KD2501..KD2504`, `KD3001`, and `KD2301` diagnostics (`960 B` live C23 ELF).
 - **Transparent `@derive(Eq, Wire, Debug, Json)` (`frontend/derive.go`)**: Synthesizes real callable `ir.Func`s — `<T>_eq(a, b) -> bool`, `<T>_wire_size() -> u32`, `<T>_wire_align() -> u32`, `<T>_debug() -> str`, `<T>_debug_fields() -> usize`, `<T>_to_json(v, out) -> usize` (zero-alloc pure-MIR encoder), and `<T>_json_schema() -> str` — inspectable via `kuda explain` (`3,968 B` live C23 ELF, `allocates: null`).
-- **Multi-File Packages & Embedded `stdlib/` (`pkg/`, `stdlib/`)**: See [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md) for `kuda.toml`, `.kuda/cache/` (`5.07x` warm speedup), 3-color DFS cycle detection (`KD5001`), `[capabilities]` enforcement (`KD4202`), and the 17 embedded `stdlib/*.kd` modules.
+- **Multi-File Packages and Embedded Modules**: See [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md) for `kuda.toml`, `.kuda/cache/` (`5.07x` warm speedup), 3-color DFS cycle detection (`KD5001`), `[capabilities]` enforcement (`KD4202`), and the 16 core `std.*` and 7 application `x.*` modules.
 
 ### 5.2 Package & Directory Layout (Go-Style Flat Packages)
 
@@ -321,7 +321,7 @@ enum TxState : u8 {
 - **Zero-Alloc Synthesized Helpers (`frontend/`, `check/`)**: `<E>_initial() -> <E>`, `<E>_state_count() -> u32`, `<E>_is_terminal(s: <E>) -> bool`, `<E>_can_transition(from, to) -> bool`, and `<E>_transition(from, to) -> !<E>` (`Fail(1)` / `EPERM` on illegal edge). Live C23 `TxState` + `ConnState` test: **`896 B` static ELF**, **`allocates: null`**.
 - **Canonical Metadata & Formal Verification (`verify/fsm.go`)**: Encodes `fsm(initial=...;terminal=...;edges=...)` on `ir.EnumDef.Derives`. `VerifyFSM`/`VerifyFSMs` checks BFS reachability, dead-end freedom, non-absorbing terminals, Tarjan-SCC livelock trap detection (`TrapSCCs`), and `ExploreModel` + `CheckLiveness` (`FairnessStrong`), exporting TLC-ready `.tla`/`.cfg` (`EmitFSMTLA`), CST-validated Lean 4 `.lean` (`EmitFSMLean`, `0` errors), and Mermaid `stateDiagram-v2` (`EmitFSMMermaid`).
 
-For Eos-over-Kuda (`dsl/eos/`, `19/19` real `.eos` corpus, 6 unified targets) and TurboQuant (`std/turboquant` + `stdlib/turboquant.kd`), see [`EOS_AND_TURBOQUANT.md`](EOS_AND_TURBOQUANT.md) and `examples/{fsm_tx.kd,score.eos}`.
+For Eos-over-Kuda (`dsl/eos/`, `19/19` real `.eos` corpus, 6 unified targets) and TurboQuant (`std/turboquant` + `x/turboquant.kd`), see [`EOS_AND_TURBOQUANT.md`](EOS_AND_TURBOQUANT.md) and `examples/{fsm_tx.kd,score.eos}`.
 
 ---
 
@@ -362,7 +362,7 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 | Command | Action |
 |---|---|
 | `kuda new <name> [--template=cli\|cell\|web\|sci\|scene3d]` / `kuda init` | Scaffolds flat Go-style `kuda.toml`, `main.kd` (`app.kdm` for `web`), and `.gitignore` (see [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md)) |
-| `kuda doctor [--json]` | Probes `go`, `ftlc`, `zig`, `clang`, `gcc`, `cells` (Landlock/Seccomp), Vulkan, `glslangValidator`, `spirv-val`, `naga`, `node`, `hypha`, embedded `stdlib`, and available native cross-targets |
+| `kuda doctor [--json]` | Probes `go`, `ftlc`, `zig`, `clang`, `gcc`, `cells` (Landlock/Seccomp), Vulkan, `glslangValidator`, `spirv-val`, `naga`, `node`, `hypha`, embedded `stdlib` and `x`, and available native cross-targets |
 | `kuda doc <file-or-dir> [--format=md\|json]` | Emits structured API documentation (doc comments, exported capitalized `func`s, `uses`, `@wire`, `@derive`, `cap`, `verify`) |
 | `kuda build [--target=c23\|gopkg\|wasm32\|js] [--platform=os/arch\|all] [--cc=auto\|ftlc\|zig\|clang\|gcc\|portable] [--runtime=fibers] [--attest] [-o out] <path>` | Compiles a `.kd` file or `kuda.toml` package (6 C23 platforms or 9 zero-C portable targets, emitting `SHA256SUMS`), verifies `@assert_fact`, writes artifact + `.kdreceipt.json`; `--runtime=fibers` links the cooperative 10k-fiber scheduler; `--attest` adds deterministic SLSA v1.0 `.slsa.json` + CycloneDX 1.5 `.cdx.json` (see [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md), [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda verify-receipt <artifact> <file.slsa.json> [--sbom <file.cdx.json>] [--json]` | Offline SHA-256 SLSA v1.0 provenance verification, optional CycloneDX 1.5 SBOM check, and auto-detected hardening audit (`AuditBinaryAuto`: `ELF64`, `Mach-O 64`, `PE32+`, `WASM32`, or `JS`) |
@@ -380,7 +380,7 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 | `kuda fmt <file.kd\|file.kdm>` / `kuda explain <file.kd>` | Zero-knob canonical formatter; transparent `@derive`, `@wire` byte-offset, and sandbox-policy expansion |
 | `kuda explain-error <KDxxxx>` (`--all`, `--json`) | Prints machine-readable `KDxxxx` diagnostic docs, valid good/bad examples, and remediation (**`100`** emitted codes incl. `KD2050` unused import, `KD2701`–`KD2703`, `KD3006`–`KD3007`, `KD4401`, `KD5010`–`KD5011`, `KD6000`–`KD6008`, `KD7001`–`KD7004`, and `KD7010`–`KD7014`; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda lsp` / `kuda acid <file.kd:line>` | Blob-driven LSP 3.17 server (`.kd` + `.kdm` live `KD6007`/`KD6008` proof squiggles & hover, `editors/{vscode,neovim,zed}`) + `< 50 µs` Plan 9 `/acid` structural & capability query |
-| `kuda mcp [--workspace <dir>]` | Zero-dep MCP `2025-03-26` JSON-RPC 2.0 stdio server (newline & `Content-Length`, **22 tools** incl. `kuda_audit`, `kuda_miri`, `kuda_abi`, `kuda_fix`, `kuda_lint`, `kuda_kdm_verify`, `kuda_k8s_emit`, and `kuda_eos_verify`, **16 resources** incl. `14` `kuda://stdlib/*`, **4 prompts**; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda mcp [--workspace <dir>]` | Zero-dep MCP `2025-03-26` JSON-RPC 2.0 stdio server (newline & `Content-Length`, **22 tools** incl. `kuda_audit`, `kuda_miri`, `kuda_abi`, `kuda_fix`, `kuda_lint`, `kuda_kdm_verify`, `kuda_k8s_emit`, and `kuda_eos_verify`, **25 resources** including `16` `kuda://stdlib/*` and `7` `kuda://x/*`, **4 prompts**; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda emit-c23-parser [-o dir]` | Emits standalone zero-alloc C23 batch CST parser from `kuda.bin` tables + runs parity check |
 
 ---

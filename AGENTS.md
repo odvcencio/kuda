@@ -10,10 +10,11 @@ This guide is for human contributors and coding agents modifying `github.com/odv
 | `ir/` | Frozen Typed MIR (`types.go`, `mir.go`, `receipt.go`, pure optimizer `opt.go`) |
 | `frontend/` | Lex/parse, `sema`, generics, `@derive`, `@grad`, `@requires`/`@ensures`, `cap` synthesis, `consteval`, `@fsm` (`KD2701`–`KD2703`), `par` race (`KD3007`), `@budget` (`KD3006`), `diag_catalog.go` (`64/64`), fuzzers |
 | `pkg/` | `kuda.toml` manifest, workspaces, `kuda.lock`, import DAG (`KD5001`), `[capabilities]` (`KD4202`), `.kuda/cache/` |
-| `stdlib/` | Embedded pure-Kuda `.kd` modules (`core`, `decimal`, `plan9`, `scene3d`, `sci`, `turboquant`, `web`, `wire`) |
+| `stdlib/` | 16 core embedded Kuda modules imported as `std.*` |
+| `x/` | 7 embedded application modules imported as `x.*` (`media`, `netplay`, `scene3d`, `slides`, `textlayout`, `turboquant`, `web`) |
 | `emit/` | Backends: `c23/` (`ftlc`/`zig`/`clang`/`gcc`), `portable/` (9 zero-C targets), `gopkg/` (`CGO_ENABLED=0` Plan 9 `.s` + `-race` twin), `wasm32/` (`0xFD` `simd128`), `js/` (`cap_bridge`, `nav_loader`, `kdm_hydrate`), `c23parser/` |
 | `kdm/` & `devserver/` | Zero-VDOM `.kdm` markup, file-based router, `@action` CSRF, formal verifier (`KD6007`/`KD6008`), live HTTP/SSE server |
-| `std/` & `scene3d/` | Go stdlib packages (`std/web`, `std/gfx3d`, `std/sci`, `std/decimal`, `std/turboquant`) and standalone native/browser `scene3d` (`0` `std/web` imports) |
+| `std/` & `scene3d/` | Go host, GPU, and compiler runtime libraries (`decimal`, `gfx3d`, `netplay`, `sci`, `task`, `turboquant`, `web`) and standalone native/browser `scene3d` (`0` `std/web` imports) |
 | `dsl/` & `legacy/` | `dsl/arbiter/` (`.arb`), `dsl/eos/` (`.eos`), `legacy/` (COBOL/Fortran + Lean 4 receipts) |
 | `verify/` & `lint/` | Abstract contracts, `rfork` attenuation, deadlock/budget prover, FSM prover, TLA+/Lean 4/Mermaid exports, architectural watch-out linter (`KD7001`–`KD7014`) |
 | `attest/` & `cellrun/` | SLSA v1.0, CycloneDX 1.5 SBOM, `AuditBinaryAuto` (ELF64/Mach-O 64/PE32+/WASM32/JS/GoPkg), Tier-1 `cells v0.5.0` runner |
@@ -51,7 +52,9 @@ GOWORK=off CGO_ENABLED=0 go vet ./...
 GOWORK=off CGO_ENABLED=1 go vet ./...
 GOWORK=off go test -race -count=1 ./...
 GOWORK=off go run ./cmd/kuda doctor
-GOWORK=off go run ./cmd/kuda check stdlib examples
+GOWORK=off go run ./cmd/kuda check stdlib
+GOWORK=off go run ./cmd/kuda check x
+GOWORK=off go run ./cmd/kuda check examples
 GOWORK=off go run ./cmd/kuda bootstrap --json
 ```
 

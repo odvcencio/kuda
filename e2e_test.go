@@ -1991,7 +1991,7 @@ func TestE2E_Phase13EosTurboQuantAndFSM(t *testing.T) {
 	requireFTLC(t)
 	tmp := t.TempDir()
 
-	// 1. `@fsm` + `std::turboquant` showcase (`examples/fsm_tx.kd`)
+	// 1. `@fsm` + `x.turboquant` showcase (`examples/fsm_tx.kd`)
 	chkOut, _, _ := runLC(t, "check", "examples/fsm_tx.kd")
 	if !strings.Contains(chkOut, "diags=0") {
 		t.Fatalf("fsm_tx check failed:\n%s", chkOut)

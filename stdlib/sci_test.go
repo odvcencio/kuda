@@ -217,7 +217,6 @@ func TestSciFTLC(t *testing.T) {
 	}{
 		{"naive", 0}, {"Kahan", 2}, {"Neumaier", 2}, {"Neumaier single", 1},
 		{"variance", 4}, {"stddev", 2}, {"quantile", 2.5}, {"median", 3.5}, {"input preserved", 7},
-		{"clamp", 2}, {"sign", -1}, {"saturate", 1}, {"remap", 15}, {"fract", 0.75},
 		{"cross", 1}, {"distance", 5}, {"normalize", 0.6},
 	} {
 		check(tc.name, tc.want, 0)
@@ -282,11 +281,6 @@ int main(int argc, char **argv) {
     emit(std_sci_QuantileF64(IN(unsorted,4),0.25,OUT(dst,13)));
     emit(std_sci_MedianF64(IN(unsorted,4),OUT(dst,13)));
     emit(unsorted[0]);
-    emit(std_sci_ClampF32(5,1,2));
-    emit(std_sci_SignF32(-7));
-    emit(std_sci_SaturateF32(2));
-    emit(std_sci_RemapF32(3,2,4,10,20));
-    emit(std_sci_FractF32(-1.25));
     kd_Vec3 cross=std_sci_Cross3((kd_Vec3){1,0,0},(kd_Vec3){0,1,0});
     emit(cross.z);
     emit(std_sci_Distance3((kd_Vec3){1,2,3},(kd_Vec3){1,5,7}));

@@ -120,7 +120,7 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 		}
 	}
 
-	// Verify all 8 embedded kuda://stdlib/* resources are listed (incl. turboquant).
+	// Verify both embedded libraries are listed and readable.
 	var resResp RPCResponse
 	if err := json.Unmarshal([]byte(lines[3]), &resResp); err != nil {
 		t.Fatal(err)
@@ -132,22 +132,21 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 	if err := json.Unmarshal(resBytes, &resList); err != nil {
 		t.Fatal(err)
 	}
-	var stdlibURIs []string
-	hasTurboQuant := false
+	var core, extensions int
 	for _, r := range resList.Resources {
-		if strings.HasPrefix(r.URI, "kuda://stdlib/") {
-			stdlibURIs = append(stdlibURIs, r.URI)
-			if r.URI == "kuda://stdlib/turboquant" {
-				hasTurboQuant = true
-			}
+		switch {
+		case strings.HasPrefix(r.URI, "kuda://stdlib/"):
+			core++
+		case strings.HasPrefix(r.URI, "kuda://x/"):
+			extensions++
 		}
 	}
-	if len(stdlibURIs) < 8 || !hasTurboQuant {
-		t.Fatalf("expected >=8 kuda://stdlib/* resources incl. turboquant, got %d: %v", len(stdlibURIs), stdlibURIs)
+	if core != 16 || extensions != 7 {
+		t.Fatalf("expected 16 stdlib and 7 x resources, got %d and %d", core, extensions)
 	}
-	tqRes := callRPC(t, srv, 19, "resources/read", map[string]string{"uri": "kuda://stdlib/turboquant"})
-	if tqRes.Error != nil || !strings.Contains(string(mustMarshal(tqRes.Result)), "turboquant") {
-		t.Fatalf("kuda://stdlib/turboquant read failed: %+v", tqRes)
+	tqRes := callRPC(t, srv, 19, "resources/read", map[string]string{"uri": "kuda://x/turboquant"})
+	if tqRes.Error != nil || !strings.Contains(string(mustMarshal(tqRes.Result)), "pkg x.turboquant") {
+		t.Fatalf("kuda://x/turboquant read failed: %+v", tqRes)
 	}
 
 	// 2. Content-Length framing session.

@@ -207,7 +207,7 @@ test "header_sum" uses /fs:ro {
 }
 
 func TestExamplesAndBenchScene3DCheckWithZeroDiagnostics(t *testing.T) {
-	for _, rel := range []string{"../examples", "../stdlib", "../bench/scene3d/scene3d.kd"} {
+	for _, rel := range []string{"../examples", "../stdlib", "../x", "../bench/scene3d/scene3d.kd"} {
 		if _, err := os.Stat(rel); err != nil {
 			continue
 		}

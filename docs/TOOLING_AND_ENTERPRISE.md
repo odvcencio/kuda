@@ -14,7 +14,7 @@ Launch the Language Server Protocol 3.17 server over `Content-Length`-framed std
 kuda lsp
 ```
 
-`lsp/` is driven directly by the embedded `23,539 B` `GLR=0` `grammar/kuda.bin` blob, `gotreesitter/overlay` incremental trees, `check.BuildWorkspaceIndex`, `grammar/highlights.scm`, and a lazily initialized embedded `stdlib` catalog (`std::{core,decimal,plan9,scene3d,sci,web,wire}`).
+`lsp/` uses the embedded `grammar/kuda.bin` grammar, `gotreesitter/overlay` incremental trees, `check.BuildWorkspaceIndex`, and `grammar/highlights.scm`. It loads the [embedded `std.*` and `x.*` modules](PACKAGES_AND_STDLIB.md) on demand.
 
 ### 1.1 Advertised Capabilities (`initialize`)
 
@@ -22,15 +22,15 @@ kuda lsp
 |---|---|
 | `textDocumentSync` | Incremental UTF-16 edits (`change: 2`) over live overlay documents |
 | `publishDiagnostics` | Live `KDxxxx` diagnostics carrying `codeDescription.href` pointing to `https://github.com/odvcencio/kuda/blob/main/docs/SPEC.md#<KDcode>` |
-| `hoverProvider` | Markdown hover showing declaration signature, `@wire(size, align)` byte layout, Plan 9 `uses` rows, `@derive(...)` synthesized helpers, and doc comments (local, workspace, and `std::*`) |
-| `completionProvider` | Trigger chars `.`, `:`, `@`, `/` — context-aware suggestions for keywords, `std::*` modules and exports, locals/params, struct fields after `.`, enum variants after `::`, `@attributes` (`@wire`, `@derive`, `@target`, `@grad`, `@assert_fact`, `@island`), and Plan 9 capability paths (`/fs`, `/net`, `/gpu`, `/dom`, `/nav`, `/clock`, `/rand`, `/env`) |
-| `definitionProvider` | Go-to-definition across open overlays, indexed workspace files, and embedded `std::*` modules |
+| `hoverProvider` | Markdown hover showing declaration signature, `@wire(size, align)` byte layout, Plan 9 `uses` rows, `@derive(...)` synthesized helpers, and doc comments (local, workspace, and embedded modules) |
+| `completionProvider` | Trigger chars `.`, `:`, `@`, `/` — context-aware suggestions for keywords, `std.*` and `x.*` modules and exports, locals/params, struct fields after `.`, enum variants after `::`, `@attributes` (`@wire`, `@derive`, `@target`, `@grad`, `@assert_fact`, `@island`), and Plan 9 capability paths (`/fs`, `/net`, `/gpu`, `/dom`, `/nav`, `/clock`, `/rand`, `/env`) |
+| `definitionProvider` | Go-to-definition across open overlays, indexed workspace files, and embedded `std.*` and `x.*` modules |
 | `referencesProvider` | Workspace-wide symbol references respecting local lexical scope |
-| `renameProvider` (`prepareProvider: true`) | Atomic `WorkspaceEdit` rename across open overlays and indexed workspace files; rejects keywords and immutable embedded `stdlib` symbols |
+| `renameProvider` (`prepareProvider: true`) | Atomic `WorkspaceEdit` rename across open overlays and indexed workspace files; rejects keywords and immutable embedded symbols |
 | `documentSymbolProvider` | Hierarchical file declarations |
-| `workspaceSymbolProvider` | Fuzzy query across workspace declarations and embedded `stdlib` |
+| `workspaceSymbolProvider` | Fuzzy query across workspace declarations and embedded modules |
 | `documentFormattingProvider` | Canonical zero-config formatting via `frontend.Format` |
-| `codeActionProvider` | Preferred `quickfix` edits (e.g., adding missing Plan 9 `uses /path:mode` on `KD4xxx`, missing imports on `KD2005`, stdlib imports on `KD2002`) plus `source.formatDocument` |
+| `codeActionProvider` | Preferred `quickfix` edits (e.g., adding missing Plan 9 `uses /path:mode` on `KD4xxx`, missing imports on `KD2005`, embedded imports on `KD2002`) plus `source.formatDocument` |
 | `signatureHelpProvider` | Trigger chars `(`, `,` — function parameter list and active parameter index |
 | `inlayHintProvider` | Inferred local variable types, `@wire` byte sizes, and `uses` capability summaries |
 | `semanticTokensProvider` | Full LSP 3.17 5-int delta-encoded tokens (18 token types, 5 modifiers) driven by `grammar/highlights.scm` |
@@ -88,12 +88,13 @@ Optional `DoctorFunc`, `DiagLookupFunc`, and `AllDiagsFunc` hooks let `cmd/kuda`
 | `kuda_arb_compile` | Compile `.arb` policies to native C23, GoPkg, or freestanding WASM32 |
 | `kuda_port_legacy` | Port COBOL or Fortran source via `legacy/` returning `.kd`, optional differential oracle summary, and Lean 4 `.port-receipt.json` |
 | `kuda_explain_error` | Look up structured remediation and valid/invalid examples for a `KDxxxx` diagnostic |
-| `kuda_doctor` | Probe local toolchain availability (`ftlc`, `go`, `cells`, GPU tools, `node`, embedded `stdlib`) |
+| `kuda_doctor` | Probe local toolchain availability (`ftlc`, `go`, `cells`, GPU tools, `node`, embedded `stdlib` and `x`) |
 
-### 2.3 10 Resources & 4 Prompts
+### 2.3 25 Resources & 4 Prompts
 
 - **Resources (`resources/list`, `resources/read`)**:
-  - `kuda://stdlib/{core,decimal,plan9,scene3d,sci,turboquant,web,wire}` (**8** embedded stdlib modules served live from `stdlib.Source`)
+  - `kuda://stdlib/<name>` for 16 core modules, such as `kuda://stdlib/core`
+  - `kuda://x/<name>` for 7 application modules, such as `kuda://x/turboquant`
   - `kuda://diagnostics` (machine-readable `KDxxxx` JSON catalog)
   - `kuda://spec` (`docs/SPEC.md` when inside the workspace, or embedded summary)
 - **Prompts (`prompts/list`, `prompts/get`)**:
@@ -128,14 +129,14 @@ kuda verify-receipt <artifact> <file.slsa.json> [--sbom <file.cdx.json>] [--json
 - `subject`: emitted artifact name and exact `sha256` digest
 - `predicate.buildDefinition.buildType`: `https://github.com/odvcencio/kuda/build/v1`
 - `predicate.runDetails.builder.id`: `https://github.com/odvcencio/kuda/builder/v1` (default)
-- Sorted `resolvedDependencies`: every `.kd` source file SHA-256, `kuda.toml` SHA-256, embedded `stdlib` module digests, target, and compiler version
+- Sorted `resolvedDependencies`: every `.kd` source file SHA-256, `kuda.toml` SHA-256, embedded `std.*` and `x.*` module digests, target, and compiler version
 - Kuda extension block: declared Plan 9 `uses` capability closure, `@wire` contract count, and `ftlc --facts` summary (`zero_alloc`, `simd_loops`, `syscall_free`)
 
 `VerifyProvenance(artifactBytes, slsaJSON []byte) (*VerifyResult, error)` performs strict offline JSON decoding (rejecting trailing garbage), validates statement and predicate types, and verifies exact artifact SHA-256 equality in constant time (rejecting 1-byte tampers cleanly).
 
 ### 3.2 CycloneDX 1.5 Minimal SBOM (`attest/sbom.go`)
 
-`GenerateSBOM(req BuildEvidence) (*CycloneDXBOM, []byte, error)` emits deterministic CycloneDX `1.5` JSON (`bomFormat: "CycloneDX"`) with an RFC 4122 v5 hash-derived `urn:uuid:` serial number covering the main artifact, `.kd` source units, `kuda.toml`, imported `std::*` modules, local dependencies, and target runtime (`zero-dep static C23`, `CGO_ENABLED=0 GoPkg`, `freestanding wasm32`, or `strict ESM js`) with SHA-256 digests. `ValidateSBOM(sbomJSON)` checks structural validity offline.
+`GenerateSBOM(req BuildEvidence) (*CycloneDXBOM, []byte, error)` emits deterministic CycloneDX `1.5` JSON (`bomFormat: "CycloneDX"`) with an RFC 4122 v5 hash-derived `urn:uuid:` serial number covering the main artifact, `.kd` source units, `kuda.toml`, imported `std.*` and `x.*` modules, local dependencies, and target runtime (`zero-dep static C23`, `CGO_ENABLED=0 GoPkg`, `freestanding wasm32`, or `strict ESM js`) with SHA-256 digests. `ValidateSBOM(sbomJSON)` checks structural validity offline.
 
 ### 3.3 Emitted Artifact Hardening Auditor (`attest/audit.go`)
 

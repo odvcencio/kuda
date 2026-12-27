@@ -497,6 +497,8 @@ func f(it: Item) -> i64 uses /clock:ro {
 	}{
 		{14, "    @", "wire"},
 		{14, "    let _p = std.", "core"},
+		{14, "import x.", "slides"},
+		{14, "    let _f = slides.", "Clamp01"},
 		{14, "    let _f = core.", "ClampI64"},
 		{14, "    let _s = State.", "Idle"},
 		{14, "    let _v = it.", "value"},

@@ -142,8 +142,7 @@ func (s *Server) codeAction(params CodeActionParams) ([]CodeAction, error) {
 				if end := strings.IndexByte(rest, '"'); end > 0 {
 					ident := rest[:end]
 					cat := s.getStdlibLocked()
-					for _, mod := range cat.order {
-						pkgName := "std." + mod
+					for _, pkgName := range cat.order {
 						if exp := cat.exports[pkgName]; exp != nil && exp[ident] != "" {
 							if edit, ok := buildAddImportEdit(doc, src, s.lang, pkgName); ok {
 								title := fmt.Sprintf("Add import %s", pkgName)

@@ -9,7 +9,6 @@ import (
 
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/pkg"
-	"github.com/odvcencio/kuda/stdlib"
 )
 
 // Exercise the same contract for all five specializations and a sixth
@@ -219,16 +218,26 @@ func VerifyArena(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
 }
 
 func TestArenaCollections(t *testing.T) {
-	src, _ := stdlib.Source("arena_collections")
-	runDualC23AndWasm32Buf(t, "std_arena_collections", "arena_collections", string(src)+arenaDriver(), "VerifyArena", 4096, 1005, true)
+	// Reach both sets of helpers from one entry point so FTLC retains
+	// allocation facts for every function in the merged module.
+	src := checkStdlibSourceClean(t, "collections")
+	const driver = `
+func VerifyCollections(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
+    let fixed = VerifyCollectionsV09()
+    if fixed != 1004u32 { return fixed }
+    return VerifyArena(buf, ro, tiny)
+}
+`
+	source := string(src) + genericCollectionsDriver + fixedCollectionsDriver + arenaDriver() + driver
+	runDualC23AndWasm32Buf(t, "std_collections", "collections", source, "VerifyCollections", 4096, 1005, true)
 }
 
 func TestArenaCollectionsImport(t *testing.T) {
 	// Compile the same driver with every library reference qualified.
 	names := regexp.MustCompile(`\b(Heap\w*|Slab\w*|SmallVec\w*|Deque\w*|Arena\w*|Vec\w*|StringBuf\w*|TestingAllocator\w*)\b`)
-	driver := names.ReplaceAllString(arenaDriver(), "arena_collections.$1")
-	driver = strings.ReplaceAll(driver, "var a =", "var a: arena_collections.Arena =")
-	src := "pkg demo\nimport std.arena_collections\n" + driver
+	driver := names.ReplaceAllString(arenaDriver(), "collections.$1")
+	driver = strings.ReplaceAll(driver, "var a =", "var a: collections.Arena =")
+	src := "pkg demo\nimport std.collections\n" + driver
 	checkCollectionImport(t, src)
 }
 

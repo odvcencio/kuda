@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/internal/embedded"
 	"github.com/odvcencio/kuda/ir"
-	"github.com/odvcencio/kuda/stdlib"
 	"github.com/odvcencio/kuda/verify"
 )
 
@@ -276,10 +276,10 @@ func (rs *resolveState) locateImport(baseDir string, imp ImportDecl) (resolved, 
 		return "", "", nil, fmt.Errorf("invalid NUL byte in import path")
 	}
 	if imp.IsModule {
-		if strings.HasPrefix(imp.Path, "std.") {
-			raw, ok := stdlib.Source(imp.Path)
+		if embedded.IsImport(imp.Path) {
+			raw, ok := embedded.Source(imp.Path)
 			if !ok {
-				return "", "", nil, fmt.Errorf("unknown stdlib module %s", imp.Path)
+				return "", "", nil, fmt.Errorf("unknown embedded module %s", imp.Path)
 			}
 			return imp.Path, "kd", raw, nil
 		}

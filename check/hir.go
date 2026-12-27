@@ -14,6 +14,7 @@ import (
 	gts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/taproot/walk"
 	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/internal/embedded"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -1710,7 +1711,7 @@ func isBuiltinScope(scope string) bool {
 		"str", "arena", "money", "opt", "os", "fs", "io", "rand", "atomic", "cancel", "mem", "disk":
 		return true
 	}
-	return strings.HasPrefix(scope, "std.") || strings.HasPrefix(scope, "sys.")
+	return embedded.IsImport(scope) || strings.HasPrefix(scope, "sys.")
 }
 
 func exprDotChain(e *ExprHIR) (string, bool) {

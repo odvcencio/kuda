@@ -272,6 +272,7 @@ func Triple(x: i64) -> i64 { return x * 3 }
 	entry := writeComposeFile(t, dir, "page.kdm", `package app
 import helpers
 import std.decimal
+import x.slides
 
 component View() {
   <p>{helpers.Triple(7)}</p>
@@ -290,6 +291,9 @@ component View() {
 	}
 	if _, ok := prog.KDModules["decimal"]; !ok {
 		t.Fatalf("expected std.decimal loaded")
+	}
+	if _, ok := prog.KDModules["slides"]; !ok {
+		t.Fatal("expected x.slides loaded")
 	}
 }
 

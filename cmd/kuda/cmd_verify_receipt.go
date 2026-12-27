@@ -13,9 +13,9 @@ import (
 
 	"github.com/odvcencio/kuda/attest"
 	"github.com/odvcencio/kuda/emit/c23"
+	"github.com/odvcencio/kuda/internal/embedded"
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/pkg"
-	"github.com/odvcencio/kuda/stdlib"
 )
 
 func buildFactsSummary(receipt *ir.Receipt, forceZeroAlloc bool) attest.FactsSummary {
@@ -108,10 +108,10 @@ func emitAttestationFilesWithMeta(artifactPath string, artifactBytes []byte, tar
 		}
 		for _, lp := range proj.Packages {
 			if lp.IsStd {
-				if raw, ok := stdlib.Source(lp.Name); ok {
+				if raw, ok := embedded.Source(lp.Name); ok {
 					ev.StdlibModules = append(ev.StdlibModules, attest.SourceFile{
-						Path:    "std." + strings.TrimPrefix(strings.TrimPrefix(lp.Name, "std::"), "std."),
-						Name:    "std." + strings.TrimPrefix(strings.TrimPrefix(lp.Name, "std::"), "std."),
+						Path:    lp.Name,
+						Name:    lp.Name,
 						Content: raw,
 					})
 				}

@@ -8,20 +8,23 @@ import (
 	"strings"
 
 	"github.com/odvcencio/kuda/stdlib"
+	"github.com/odvcencio/kuda/x"
 )
 
 func (s *Server) listResources() []ResourceDef {
-	mods := stdlib.Modules()
-	out := make([]ResourceDef, 0, len(mods)+2)
-	for _, m := range mods {
-		name := strings.TrimPrefix(m, "std.")
-		out = append(out, ResourceDef{
-			URI:         "kuda://stdlib/" + name,
-			Name:        m,
-			Description: fmt.Sprintf("Embedded Kuda standard library module %s", m),
-			MimeType:    "text/x-kuda",
-		})
+	var out []ResourceDef
+	addModules := func(dir string, modules []string) {
+		for _, name := range modules {
+			out = append(out, ResourceDef{
+				URI:         "kuda://" + dir + "/" + name,
+				Name:        name,
+				Description: "Embedded Kuda module " + name,
+				MimeType:    "text/x-kuda",
+			})
+		}
 	}
+	addModules("stdlib", stdlib.Modules())
+	addModules("x", x.Modules())
 	out = append(out,
 		ResourceDef{
 			URI:         "kuda://diagnostics",
@@ -41,14 +44,15 @@ func (s *Server) listResources() []ResourceDef {
 
 func (s *Server) readResource(uri string) (ResourceContent, error) {
 	switch {
-	case strings.HasPrefix(uri, "kuda://stdlib/"):
-		name := strings.TrimPrefix(uri, "kuda://stdlib/")
-		src, ok := stdlib.Source(name)
-		if !ok {
-			src, ok = stdlib.Source("std." + name)
+	case strings.HasPrefix(uri, "kuda://stdlib/"), strings.HasPrefix(uri, "kuda://x/"):
+		dir, name, _ := strings.Cut(strings.TrimPrefix(uri, "kuda://"), "/")
+		source := stdlib.Source
+		if dir == "x" {
+			source = x.Source
 		}
+		src, ok := source(name)
 		if !ok {
-			return ResourceContent{}, fmt.Errorf("unknown stdlib resource %q", uri)
+			return ResourceContent{}, fmt.Errorf("unknown embedded resource %q", uri)
 		}
 		return ResourceContent{
 			URI:      uri,

@@ -10,8 +10,10 @@ import (
 
 	"github.com/odvcencio/gotreesitter/taproot/diag"
 	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/internal/embedded"
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/stdlib"
+	"github.com/odvcencio/kuda/x"
 )
 
 // Options configures package/project compilation and caching.
@@ -33,7 +35,7 @@ type Options struct {
 	AllowCapDiff map[string]bool
 }
 
-// LoadedPackage represents a single resolved package (entry, local subpackage/dep, or stdlib module).
+// LoadedPackage represents a single resolved package (entry, local subpackage/dep, or embedded module).
 type LoadedPackage struct {
 	Name           string
 	DeclaredPkg    string
@@ -41,7 +43,7 @@ type LoadedPackage struct {
 	RootDir        string
 	Dir            string
 	ManifestSHA256 string
-	IsStd          bool
+	IsStd          bool // Embedded std.* or x.* module
 	Files          []string
 	Sources        map[string][]byte
 	ASTs           []*frontend.File
@@ -141,7 +143,7 @@ func packageNameForDir(modRoot, pkgDir string, modManifest *Manifest) string {
 }
 
 // LoadProject loads a `kuda.toml` project or Go-style flat package directory, resolves
-// all `std.*`, module-rooted, and `[dependencies]` imports, parses `.kd` files directly
+// all `std.*`, `x.*`, module-rooted, and `[dependencies]` imports, parses `.kd` files directly
 // in each package directory (skipping `*_test.kd`), enforces `internal/` visibility
 // (`KD5004`) and single-package-per-directory (`KD5005`), and checks for cycles (`KD5001`).
 func LoadProject(dirOrManifest string) (*Project, error) {
@@ -199,7 +201,9 @@ func loadProjectWithTests(dirOrManifest string, includeTests bool) (*Project, er
 
 		var lp *LoadedPackage
 		var err error
-		if isStd {
+		if isStd && strings.HasPrefix(name, "x.") {
+			lp, err = loadXPackage(name)
+		} else if isStd {
 			lp, err = loadStdPackage(name)
 		} else {
 			lp, err = loadDiskPackage(name, dir, m, withTests)
@@ -369,24 +373,38 @@ func loadStdPackage(name string) (*LoadedPackage, error) {
 	if !ok {
 		return nil, fmt.Errorf("KD5002: unknown stdlib module %q (available: %s)", name, strings.Join(stdlib.Modules(), ", "))
 	}
-	short := strings.TrimPrefix(strings.TrimPrefix(name, "std::"), "std.")
+	return loadEmbeddedPackage(name, "std", src)
+}
+
+func loadXPackage(name string) (*LoadedPackage, error) {
+	src, ok := x.Source(name)
+	if !ok {
+		return nil, fmt.Errorf("KD5002: unknown x module %q (available: %s)", name, strings.Join(x.Modules(), ", "))
+	}
+	return loadEmbeddedPackage(name, "x", src)
+}
+
+func loadEmbeddedPackage(name, namespace string, src []byte) (*LoadedPackage, error) {
+	short := strings.TrimPrefix(name, namespace+".")
+	dir := namespace + "://" + short
 	fname := short + ".kd"
 	astFile, _, err := frontend.Parse(name+"/"+fname, src)
 	if err != nil {
-		return nil, fmt.Errorf("parse stdlib module %s: %w", name, err)
+		return nil, fmt.Errorf("parse embedded module %s: %w", name, err)
 	}
+	hash := HashBytes(src)
 	return &LoadedPackage{
 		Name:           name,
 		DeclaredPkg:    astFile.Package,
 		Version:        CompilerVersion,
-		RootDir:        "std://" + short,
-		Dir:            "std://" + short,
-		ManifestSHA256: HashBytes(src),
+		RootDir:        dir,
+		Dir:            dir,
+		ManifestSHA256: hash,
 		IsStd:          true,
 		Files:          []string{fname},
 		Sources:        map[string][]byte{fname: src},
 		ASTs:           []*frontend.File{astFile},
-		Hash:           HashBytes(src),
+		Hash:           hash,
 	}, nil
 }
 
@@ -567,20 +585,13 @@ func resolveImportTarget(
 	}
 	pNorm := strings.ReplaceAll(p, "::", ".")
 
-	// 1. Embedded stdlib: `import std.core`, `import std.crypto.{...}`, etc.
-	if strings.HasPrefix(pNorm, "std.") {
-		mod := strings.TrimPrefix(pNorm, "std.")
-		if idx := strings.IndexByte(mod, '.'); idx >= 0 {
-			mod = mod[:idx]
-		}
-		if mod == "simd" {
+	// 1. Embedded imports take precedence over disk packages.
+	if embedded.IsImport(pNorm) {
+		name := resolveImportDeclPkg(imp, curManifest, rootManifest)
+		if name == "std.simd" {
 			return "", "", "", "", false, nil, false, nil
 		}
-		stdName := "std." + mod
-		if _, found := stdlib.Source(mod); found {
-			return stdName, "", "", stdName, true, nil, true, nil
-		}
-		return "", "", "", "", false, nil, false, fmt.Errorf("KD5002: unknown stdlib module %q imported by %s", p, curPkg)
+		return name, "", "", name, true, nil, true, nil
 	}
 
 	// 2. Reject quoted relative imports (`import "../foo"` / `import "./foo"`).
@@ -756,12 +767,9 @@ func importAliasForDecl(imp *frontend.ImportDecl) string {
 // resolveImportDeclPkg maps a file's ImportDecl to its loaded Package.Name in proj.
 func resolveImportDeclPkg(imp *frontend.ImportDecl, curManifest, rootManifest *Manifest) string {
 	p := strings.ReplaceAll(strings.TrimSpace(imp.Path), "::", ".")
-	if strings.HasPrefix(p, "std.") {
-		mod := strings.TrimPrefix(p, "std.")
-		if idx := strings.IndexByte(mod, '.'); idx >= 0 {
-			mod = mod[:idx]
-		}
-		return "std." + mod
+	if ns, rest, ok := strings.Cut(p, "."); ok && (ns == "std" || ns == "x") {
+		mod, _, _ := strings.Cut(rest, ".")
+		return ns + "." + mod
 	}
 	return p
 }

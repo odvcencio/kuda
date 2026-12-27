@@ -288,10 +288,10 @@ func (s *Server) hover(uri string, pos Position) (*Hover, error) {
 						}
 					}
 				}
-				if scopeStr == "std" {
+				if scopeStr == "std" || scopeStr == "x" {
 					cat := s.getStdlibLocked()
-					if fi, ok := cat.files["std."+ident]; ok {
-						return makeHover(fmt.Sprintf("```kuda\nmodule std.%s\n```\n\nEmbedded Kuda standard library module (`%d` declarations).", ident, len(fi.Decls))), nil
+					if fi, ok := cat.files[scopeStr+"."+ident]; ok {
+						return makeHover(fmt.Sprintf("```kuda\nmodule %s\n```\n\nEmbedded Kuda module (`%d` declarations).", fi.Package, len(fi.Decls))), nil
 					}
 				}
 				if bs, ok := builtinScopedSigs[scopeStr+"."+ident]; ok {

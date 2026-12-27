@@ -129,7 +129,7 @@ Commands:
                           Scaffold a kuda.toml project or executable #!/usr/bin/env -S kuda run script
   init [--template=cli|cell|web|sci|scene3d]
                           Initialize a kuda.toml project in the current directory
-  doctor [--json]         Probe live toolchain health (go, ftlc, zig, clang, gcc, cells, Vulkan, naga, node, hypha, stdlib)
+  doctor [--json]         Probe live toolchain health (go, ftlc, zig, clang, gcc, cells, Vulkan, naga, node, hypha, stdlib, x)
   doc [--format=md|json] <file|dir>
                           Render structured API docs from .kd source files
   build [--target=c23|gopkg|wasm32|js] [--platform=os/arch,...|all] [--cc=auto|ftlc|zig|clang|gcc|portable] [--profile=freestanding] [--emit-abi=c,ts,py,lean] [--no-mir-opt] [--opt-dce] [--proof-opt] [--locked] [--attest] [-o out] <file.kd|dir|kuda.toml>

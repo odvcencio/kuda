@@ -1,4 +1,4 @@
-package stdlib_test
+package x_test
 
 import (
 	"encoding/json"
@@ -12,11 +12,11 @@ import (
 	"github.com/odvcencio/kuda/emit/c23"
 	"github.com/odvcencio/kuda/emit/wasm32"
 	"github.com/odvcencio/kuda/frontend"
-	"github.com/odvcencio/kuda/stdlib"
+	"github.com/odvcencio/kuda/x"
 )
 
 func TestSlidesBackends(t *testing.T) {
-	src, _ := stdlib.Source("slides")
+	src, _ := x.Source("slides")
 	tmp := t.TempDir()
 	write := func(name string, b []byte) string {
 		p := filepath.Join(tmp, name)
@@ -42,30 +42,30 @@ func TestSlidesBackends(t *testing.T) {
 	exports := regexp.MustCompile("(?m)^func ([A-Z][A-Za-z0-9]+)").FindAllSubmatch(src, -1)
 	// Also run unmodified output below. For per-export facts suppress
 	// inlining at the function declarations so the linker keeps each body.
-	named := regexp.MustCompile(`(?m)^([^\n(){};=]*[ *])(std_slides_[a-zA-Z]\w*\()`).ReplaceAllString(c.Source, "${1}__attribute__((noinline)) ${2}")
+	named := regexp.MustCompile(`(?m)^([^\n(){};=]*[ *])(x_slides_[a-zA-Z]\w*\()`).ReplaceAllString(c.Source, "${1}__attribute__((noinline)) ${2}")
 	const driver = `
 #define CHECK(x) do { if (!(x)) return __LINE__ % 250 + 1; } while (0)
 int main(void) {
- CHECK(std_slides_Clamp01(-1)==0 && std_slides_Clamp01(2)==1);
- CHECK(std_slides_FrameToMs(30,24)==1250 && std_slides_MsToFrame(1250,24)==30);
- CHECK(std_slides_BeatToMs(2.5,120)==1250 && std_slides_MsToBeat(1250,120)==2.5);
- CHECK(std_slides_CueProgress(75,25,100)==0.5 && std_slides_CueProgress(25,25,0)==1);
- CHECK(std_slides_EaseLinear(.5)==.5 && std_slides_EaseInCubic(.5)==.125);
- CHECK(std_slides_EaseOutCubic(.5)==.875 && std_slides_EaseInOutCubic(.5)==.5);
- double y=std_slides_EaseCubicBezier(.5,.42,0,.58,1);
- CHECK(y>.499999 && y<.500001 && std_slides_EaseSteps(.74,4)==.5);
- CHECK(std_slides_SpringDamped(.25,12,4)>1 && std_slides_BeatPulse(.5)==.125);
- CHECK(std_slides_TransitionWeight(1,.5)==.875 && std_slides_KineticOpacity(4,.4)==0);
- CHECK(std_slides_KineticOffsetY(5,.5)==.35 && std_slides_KineticScale(6,.7)>1);
- CHECK(std_slides_KineticBlur(0,.5)==5);
- CHECK(std_slides_MixPcm16Clamped(32000,1000)==32767 && std_slides_MixPcm16Clamped(-32000,-1000)==-32767);
+ CHECK(x_slides_Clamp01(-1)==0 && x_slides_Clamp01(2)==1);
+ CHECK(x_slides_FrameToMs(30,24)==1250 && x_slides_MsToFrame(1250,24)==30);
+ CHECK(x_slides_BeatToMs(2.5,120)==1250 && x_slides_MsToBeat(1250,120)==2.5);
+ CHECK(x_slides_CueProgress(75,25,100)==0.5 && x_slides_CueProgress(25,25,0)==1);
+ CHECK(x_slides_EaseLinear(.5)==.5 && x_slides_EaseInCubic(.5)==.125);
+ CHECK(x_slides_EaseOutCubic(.5)==.875 && x_slides_EaseInOutCubic(.5)==.5);
+ double y=x_slides_EaseCubicBezier(.5,.42,0,.58,1);
+ CHECK(y>.499999 && y<.500001 && x_slides_EaseSteps(.74,4)==.5);
+ CHECK(x_slides_SpringDamped(.25,12,4)>1 && x_slides_BeatPulse(.5)==.125);
+ CHECK(x_slides_TransitionWeight(1,.5)==.875 && x_slides_KineticOpacity(4,.4)==0);
+ CHECK(x_slides_KineticOffsetY(5,.5)==.35 && x_slides_KineticScale(6,.7)>1);
+ CHECK(x_slides_KineticBlur(0,.5)==5);
+ CHECK(x_slides_MixPcm16Clamped(32000,1000)==32767 && x_slides_MixPcm16Clamped(-32000,-1000)==-32767);
  int16_t buf[1235];
  int expected[5]={-2898,112,1862,6255,839};
  for(int k=0;k<5;k++){
-    std_slides_FillAudioCueBuf(k,48000,(kd_slice_mut_i16){buf,1235});
+    x_slides_FillAudioCueBuf(k,48000,(kd_slice_mut_i16){buf,1235});
     CHECK(buf[0]==0 && buf[1234]==expected[k]);
-    for(int j=0;j<1235;j++) CHECK(buf[j]==std_slides_SynthAudioCueSample(k,j,48000));
-    CHECK(std_slides_SynthAudioCueSample(k,144000,48000)==0);
+    for(int j=0;j<1235;j++) CHECK(buf[j]==x_slides_SynthAudioCueSample(k,j,48000));
+    CHECK(x_slides_SynthAudioCueSample(k,144000,48000)==0);
  }
  return 0;
 }
@@ -98,7 +98,7 @@ int main(void) {
 	}
 
 	for _, m := range exports {
-		if !seen["std_slides_"+string(m[1])] {
+		if !seen["x_slides_"+string(m[1])] {
 			t.Errorf("missing allocates: null for %s", m[1])
 		}
 	}
@@ -107,7 +107,7 @@ int main(void) {
 	}
 	count := 0
 	for name := range seen {
-		if strings.HasPrefix(name, "std_slides_") {
+		if strings.HasPrefix(name, "x_slides_") {
 			count++
 		}
 	}
@@ -126,7 +126,11 @@ int main(void) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run(findNode(t), "-e", `
+	node := os.Getenv("KUDA_NODE")
+	if node == "" {
+		node = "node"
+	}
+	run(node, "-e", `
  const mod=new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
  if(WebAssembly.Module.imports(mod).length) throw Error("unexpected imports");
  const x=new WebAssembly.Instance(mod).exports;

@@ -19,6 +19,7 @@ import (
 	"github.com/odvcencio/cells/seccomp"
 	"github.com/odvcencio/kuda/emit/c23"
 	"github.com/odvcencio/kuda/stdlib"
+	"github.com/odvcencio/kuda/x"
 )
 
 type doctorCheck struct {
@@ -150,14 +151,11 @@ func collectDoctorReport(ctx context.Context) doctorReport {
 	})
 	checks = append(checks, probeDDCDoctor(tc))
 
-	// 9. Embedded stdlib .kd modules
-	mods := stdlib.Modules()
-	checks = append(checks, doctorCheck{
-		Name:    "stdlib",
-		OK:      len(mods) > 0,
-		Version: fmt.Sprintf("%d modules", len(mods)),
-		Detail:  strings.Join(mods, ", "),
-	})
+	// 9. Verify both embedded Kuda libraries.
+	checks = append(checks,
+		probeEmbeddedLibrary("stdlib", stdlib.Modules(), stdlib.Source),
+		probeEmbeddedLibrary("x", x.Modules(), x.Source),
+	)
 
 	return doctorReport{
 		KudaVersion:    kudaVersion,
@@ -166,6 +164,23 @@ func collectDoctorReport(ctx context.Context) doctorReport {
 		DefaultRuntime: defaultRuntime,
 		Checks:         checks,
 	}
+}
+
+func probeEmbeddedLibrary(name string, modules []string, source func(string) ([]byte, bool)) doctorCheck {
+	check := doctorCheck{
+		Name:    name,
+		OK:      len(modules) > 0,
+		Version: fmt.Sprintf("%d modules", len(modules)),
+		Detail:  strings.Join(modules, ", "),
+	}
+	for _, module := range modules {
+		if src, ok := source(module); !ok || len(src) == 0 {
+			check.OK = false
+			check.Detail = "missing source for " + module
+			break
+		}
+	}
+	return check
 }
 
 func runOneLine(ctx context.Context, bin string, args ...string) string {

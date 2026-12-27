@@ -32,7 +32,7 @@ func runBuildOnSingleFile(name, src string) (bool, string) {
 }
 
 func TestCheckerVsBuildParityValidCorpus(t *testing.T) {
-	globs := []string{"../stdlib/*.kd", "../examples/*.kd"}
+	globs := []string{"../stdlib/*.kd", "../x/*.kd", "../examples/*.kd"}
 	checked := 0
 	for _, pat := range globs {
 		files, err := filepath.Glob(pat)

@@ -121,6 +121,22 @@ func main() -> i32 uses /io/stdout:wo {
 	if outS.String() != "FROM_STDIN\n" {
 		t.Fatalf("kuda run - stdout=%q, want FROM_STDIN\\n", outS.String())
 	}
+
+	// A grouped import of only x.* modules must enter the package resolver.
+	embedded := exec.Command(bin, "run", "--no-cache", "-")
+	embedded.Dir = repoRoot
+	embedded.Env = env
+	embedded.Stdin = strings.NewReader(`import (
+    x.web
+)
+func main() -> i32 {
+    if web.HttpStatusOk(200) { return 0 }
+    return 1
+}
+`)
+	if out, err := embedded.CombinedOutput(); err != nil {
+		t.Fatalf("run script importing x.web: %v\n%s", err, out)
+	}
 }
 
 func TestEvalOneLinerAndCapFailClosed(t *testing.T) {

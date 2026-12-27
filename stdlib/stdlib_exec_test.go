@@ -65,6 +65,7 @@ enabled = ["c23"]
 import std.core
 import std.wire
 import std.decimal
+import std.math
 import std.sci
 
 func test_core() -> i32 {
@@ -117,7 +118,7 @@ func test_decimal() -> i32 {
 }
 
 func test_sci() -> i32 {
-    if sci.LerpF64(10.0, 20.0, 0.25) != 12.5 { return 60; }
+    if math.LerpF64(10.0, 20.0, 0.25) != 12.5 { return 60; }
     if sci.SmoothstepF64(0.0, 1.0, -0.5) != 0.0 { return 61; }
     if sci.SmoothstepF64(0.0, 1.0, 0.5) != 0.5 { return 62; }
     if sci.SmoothstepF64(0.0, 1.0, 1.5) != 1.0 { return 63; }

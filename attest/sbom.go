@@ -74,7 +74,7 @@ type BOMDependency struct {
 
 // GenerateSBOM creates a valid, byte-for-byte deterministic CycloneDX 1.5 JSON
 // SBOM covering the main artifact, project `.kd` sources, `kuda.toml`, imported
-// `std.*` modules, local dependencies, and target runtime.
+// embedded modules, local dependencies, and target runtime.
 func GenerateSBOM(req BuildEvidence) (*CycloneDXBOM, []byte, error) {
 	ev, err := normalizeEvidence(req)
 	if err != nil {
@@ -153,12 +153,12 @@ func GenerateSBOM(req BuildEvidence) (*CycloneDXBOM, []byte, error) {
 		childRefs = append(childRefs, ref)
 	}
 	for _, m := range ev.stdlib {
-		modID := strings.TrimPrefix(m.name, "std.")
-		ref := "std:" + modID
+		namespace, modID := embeddedModuleName(m.name)
+		ref := namespace + ":" + modID
 		components = append(components, BOMComponent{
 			Type:    "library",
 			BOMRef:  ref,
-			Group:   "std",
+			Group:   namespace,
 			Name:    modID,
 			Version: ev.compilerVersion,
 			Hashes:  []BOMHash{{Alg: "SHA-256", Content: m.sha256}},

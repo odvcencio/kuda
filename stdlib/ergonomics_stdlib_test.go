@@ -50,7 +50,7 @@ func runDualC23AndWasm32Buf(t *testing.T, pkgPrefix, name, source, entry string,
 	}
 	// An allocation assertion keeps the function out of line so ftlc
 	// reports its own facts even when all call sites could be inlined.
-	if name == "arena_collections" || name == "sort" || name == "collections" {
+	if name == "sort" || name == "collections" {
 		for _, fn := range cMod.Funcs {
 			fn.AssertFacts = append(fn.AssertFacts, ir.AssertFact{Field: "allocates", Value: "none"})
 		}
@@ -110,7 +110,7 @@ func runDualC23AndWasm32Buf(t *testing.T, pkgPrefix, name, source, entry string,
 		}
 		checked[fn.Name] = true
 	}
-	if name == "arena_collections" || name == "sort" || name == "collections" {
+	if name == "sort" || name == "collections" {
 		for _, sym := range cRes.FuncNames {
 			if !checked[sym] {
 				t.Fatalf("missing allocation facts for %s (%d checked)", sym, len(checked))
@@ -212,9 +212,9 @@ func checkStdlibSourceClean(t *testing.T, modName string) []byte {
 	return src
 }
 
-func TestStdlibTextJsonPathAndCollectionsErgonomics(t *testing.T) {
-	if got := len(stdlib.Modules()); got != 24 {
-		t.Fatalf("len(stdlib.Modules()) = %d, want 24 (%v)", got, stdlib.Modules())
+func TestStdlibTextJsonPathErgonomics(t *testing.T) {
+	if got := len(stdlib.Modules()); got != 16 {
+		t.Fatalf("len(stdlib.Modules()) = %d, want 16 (%v)", got, stdlib.Modules())
 	}
 
 	// 1. std.text
@@ -458,10 +458,9 @@ func VerifyPath(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
 }
 `
 	runDualC23AndWasm32Buf(t, "std_path", "path", string(pathSrc)+pathDriver, "VerifyPath", 128, 1003, true)
+}
 
-	// 4. Expanded std.collections (BitSet256 popcount/first_set + HashMap64 map_len + MapU64)
-	colSrc := checkStdlibSourceClean(t, "collections")
-	const colExpDriver = `
+const fixedCollectionsDriver = `
 @target(c23, wasm32)
 func VerifyCollectionsV09() -> u32 {
     let tables = CheckTables()
@@ -483,12 +482,12 @@ func VerifyCollectionsV09() -> u32 {
     if !MapHas(&hm, 7u64) || MapGet(&hm, 7u64) != 99 || !MapDel(&mut hm, 7u64) { return 406u32 }
     if !BitsetHas(&bs, 130u32) || BitsetCount(&bs) != 2u32 { return 407u32 }
     var ring: Ring64
-    RingInit(&mut ring)
-    if RingIsFull(&ring) || !RingPush(&mut ring, 7) || RingLen(&ring) != 1u32 || RingPop(&mut ring) != 7 { return 408u32 }
+    Ring64Init(&mut ring)
+    if RingIsFull(&ring) || !Ring64Push(&mut ring, 7) || RingLen(&ring) != 1u32 || Ring64Pop(&mut ring) != 7 { return 408u32 }
     var slab: Slab64
-    SlabInit(&mut slab)
+    Slab64Init(&mut slab)
     let h = SlabAlloc(&mut slab, 9)
-    if !SlabHas(&slab, h) || SlabGet(&slab, h) != 9 || !SlabFree(&mut slab, h) { return 409u32 }
+    if !Slab64Has(&slab, h) || Slab64Get(&slab, h) != 9 || !SlabFree(&mut slab, h) { return 409u32 }
 
     // MapU64: 90 inserts (>70% load), updates, 45 deletions (tombstones), lookups, re-inserts.
     var mu: MapU64 = MapU64.{}
@@ -522,5 +521,3 @@ func VerifyCollectionsV09() -> u32 {
     return 1004u32
 }
 `
-	runDualC23AndWasm32Buf(t, "std_collections", "collections", string(colSrc)+genericCollectionsDriver+colExpDriver, "VerifyCollectionsV09", 0, 1004, false)
-}

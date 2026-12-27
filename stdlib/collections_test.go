@@ -59,26 +59,26 @@ func VerifyAll() -> i32 {
 
     // Ring64: push 64 (full), reject 65th, pop/wrap and verify FIFO order.
     var rg: Ring64 = Ring64.{}
-    RingInit(&mut rg)
+    Ring64Init(&mut rg)
     for i in 0..64 {
-        if !RingPush(&mut rg, (i as i64) * 3 + 1) {
+        if !Ring64Push(&mut rg, (i as i64) * 3 + 1) {
             return 20
         }
     }
-    if !RingIsFull(&rg) || RingLen(&rg) != 64u32 || RingPush(&mut rg, 999) {
+    if !RingIsFull(&rg) || RingLen(&rg) != 64u32 || Ring64Push(&mut rg, 999) {
         return 21
     }
-    let first: i64 = RingPop(&mut rg)
-    let second: i64 = RingPop(&mut rg)
+    let first: i64 = Ring64Pop(&mut rg)
+    let second: i64 = Ring64Pop(&mut rg)
     if first != 1 || second != 4 || RingLen(&rg) != 62u32 {
         return 22
     }
-    if !RingPush(&mut rg, 7777) || RingLen(&rg) != 63u32 {
+    if !Ring64Push(&mut rg, 7777) || RingLen(&rg) != 63u32 {
         return 23
     }
     var last: i64 = 0
     for _k in 0..63 {
-        last = RingPop(&mut rg)
+        last = Ring64Pop(&mut rg)
     }
     if last != 7777 || RingLen(&rg) != 0u32 {
         return 24
@@ -86,17 +86,17 @@ func VerifyAll() -> i32 {
 
     // Slab64: allocate, free, reallocate same slot -> verify stale GenHandle rejected (ABA-safe!).
     var sl: Slab64 = Slab64.{}
-    SlabInit(&mut sl)
+    Slab64Init(&mut sl)
     let h1: GenHandle = SlabAlloc(&mut sl, 1001)
     let h2: GenHandle = SlabAlloc(&mut sl, 2002)
-    if !SlabHas(&sl, h1) || SlabGet(&sl, h1) != 1001 || SlabGet(&sl, h2) != 2002 {
+    if !Slab64Has(&sl, h1) || Slab64Get(&sl, h1) != 1001 || Slab64Get(&sl, h2) != 2002 {
         return 30
     }
     if !SlabFree(&mut sl, h1) {
         return 31
     }
     // Double free and stale read must fail.
-    if SlabFree(&mut sl, h1) || SlabHas(&sl, h1) {
+    if SlabFree(&mut sl, h1) || Slab64Has(&sl, h1) {
         return 32
     }
     // Reallocate reuses slot 0 with bumped generation; h1 MUST remain invalid!
@@ -104,7 +104,7 @@ func VerifyAll() -> i32 {
     if h3.idx != h1.idx || h3.gen == h1.gen {
         return 33
     }
-    if SlabHas(&sl, h1) || !SlabHas(&sl, h3) || SlabGet(&sl, h3) != 3003 {
+    if Slab64Has(&sl, h1) || !Slab64Has(&sl, h3) || Slab64Get(&sl, h3) != 3003 {
         return 34
     }
 

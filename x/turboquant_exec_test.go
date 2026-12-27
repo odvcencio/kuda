@@ -1,4 +1,4 @@
-package stdlib_test
+package x_test
 
 import (
 	"bytes"
@@ -14,8 +14,8 @@ import (
 )
 
 func TestTurboQuantStdlibLiveExecutionAndZeroAlloc(t *testing.T) {
-	ftlc := findFTLC()
-	if ftlc == "" {
+	ftlc, err := c23.FindFTLC()
+	if err != nil {
 		t.Skip("ftlc not found")
 	}
 
@@ -33,7 +33,7 @@ enabled = ["c23"]
 	}
 
 	appSrc := `pkg tq_exec
-import std.turboquant
+import x.turboquant
 
 func CheckFwhtAndNorm(mut v: []mut f32, ro: []f32) -> i32 {
     let n0: f32 = turboquant.L2NormSqF32(ro)

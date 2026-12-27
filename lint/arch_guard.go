@@ -658,9 +658,9 @@ func CheckIslandModuleDOMPatches(filename string, art *kdm.IslandArtifact) []Fin
 func AuditRepoArchitecture(repoRoot string) (*Report, error) {
 	rep := newReport()
 
-	// 1. Audit examples/ and stdlib/ (.kd files for KD7001/KD7003/KD7004;
+	// 1. Audit examples/, stdlib/, and x/ (.kd files for KD7001/KD7003/KD7004;
 	//    .kdm files for KD7002).
-	for _, sub := range []string{"examples", "stdlib"} {
+	for _, sub := range []string{"examples", "stdlib", "x"} {
 		dir := filepath.Join(repoRoot, sub)
 		if _, err := os.Stat(dir); err != nil {
 			continue
@@ -775,10 +775,6 @@ func auditGoAndSelfhostNoMemfs(repoRoot string) (*Report, error) {
 		"std/netplay/step.go",
 		"std/netplay/rollback.go",
 		"std/netplay/packet.go",
-		"std/media/bitstream.go",
-		"std/media/containers.go",
-		"std/media/audio.go",
-		"std/media/video.go",
 	}
 	fset := token.NewFileSet()
 	scanGoFile := func(relDir, fullPath, baseName string) error {

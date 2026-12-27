@@ -1,4 +1,4 @@
-# Eos-over-Kuda (`dsl/eos/`) & TurboQuant (`std/turboquant`, `stdlib/turboquant.kd`)
+# Eos-over-Kuda (`dsl/eos/`) & TurboQuant (`std/turboquant`, `x/turboquant.kd`)
 
 Kuda (`δ&`) unifies **Eos** (`.eos` inference-first GPU tensor/MoE/quantization DSL) and **TurboQuant** (`arXiv 2504.19874` optimal vector/KV-cache quantization) directly on one zero-GC IR — compiling across CUDA PTX, Apple Silicon Metal 4, Vulkan 1.3 SPIR-V, WebGPU WGSL, Elio WebGL2 Gather, `ftlc -O3` native CPU, `CGO_ENABLED=0` GoPkg Plan 9 `.s` AVX2, and freestanding browser WASM32.
 
@@ -39,9 +39,9 @@ Exported Go API (`github.com/odvcencio/kuda/dsl/eos`): `Parse`, `ParseString`, `
 
 ---
 
-## 2. TurboQuant (`std/turboquant` & `stdlib/turboquant.kd`)
+## 2. TurboQuant (`std/turboquant` & `x/turboquant.kd`)
 
-Kuda implements **TurboQuant** (`arXiv 2504.19874`) both as a zero-dependency Go library (`github.com/odvcencio/kuda/std/turboquant`) and as an embedded pure-Kuda standard-library module (`import std::turboquant`, `stdlib/turboquant.kd`):
+In Kuda, use `import x.turboquant`. The Go library remains at `github.com/odvcencio/kuda/std/turboquant`.
 
 ### 2.1 Library Architecture (`std/turboquant/`)
 
@@ -65,8 +65,8 @@ Kuda implements **TurboQuant** (`arXiv 2504.19874`) both as a zero-dependency Go
 | `BenchmarkIPScorePrepared128_3Bit-4` | **`128.2 ns/op`** | **`0 B/op`** | **`0 allocs/op`** |
 | `BenchmarkKVCacheAttention64x128-4` | `97,360 ns/op` | `2 B/op` | **`0 allocs/op`** |
 
-### 2.3 Embedded Pure-Kuda Module (`stdlib/turboquant.kd`, `4,976 B`, `11` funcs)
+### 2.3 Embedded Kuda module (`x/turboquant.kd`)
 
-Exposes `l2_norm_sq_f32`, `fwht_inplace_f32`, `pack_2bit`/`unpack_2bit`, `pack_3bit`/`unpack_3bit`, `pack_4bit`/`unpack_4bit`, `qjl_sign_dot_u64`, and `adc_score_lut_4bit`. Live compiled execution via `pkg` + `emit/c23` -> `ftlc -std=gnu23 -O3 -Wall -Wextra -Werror --facts`: **`zero_alloc=true`, `elf=4,544 B`**.
+The module exports `L2NormSqF32`, `FwhtInplaceF32`, `Pack2bit`, `Unpack2bit`, `Pack3bit`, `Unpack3bit`, `Pack4bit`, `Unpack4bit`, `QjlSignDotU64`, and `AdcScoreLut4bit`. The [execution test](../x/turboquant_exec_test.go) checks their results and verifies zero allocations with `ftlc --facts`.
 
 See [`SPEC.md`](SPEC.md), [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md), and [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md).

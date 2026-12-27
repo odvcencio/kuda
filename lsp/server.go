@@ -23,8 +23,9 @@ import (
 	"github.com/odvcencio/kuda/check"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
+	"github.com/odvcencio/kuda/internal/embedded"
 	"github.com/odvcencio/kuda/kdm"
-	"github.com/odvcencio/kuda/stdlib"
+	"github.com/odvcencio/kuda/x"
 )
 
 const diagDocsBaseURL = "https://github.com/odvcencio/kuda/blob/main/docs/SPEC.md#"
@@ -560,22 +561,16 @@ func (s *Server) getStdlibLocked() *stdlibCatalog {
 			exports: make(map[string]map[string]string, 8),
 		}
 		p := gts.NewParser(s.lang)
-		mods := stdlib.Modules()
-		cat.order = append([]string(nil), mods...)
-		for _, m := range mods {
-			src, ok := stdlib.Source(m)
-			if !ok {
-				continue
-			}
+		for path, src := range embedded.All {
 			asiSrc := frontend.InsertSemicolons(src)
 			tree, err := p.Parse(asiSrc)
 			if err != nil || tree == nil {
 				continue
 			}
-			path := "stdlib/" + m + ".kd"
 			fi := check.LowerFile(path, s.lang, asiSrc, tree.RootNode(), nil, nil)
 			tree.Release()
 			cat.files[fi.Package] = fi
+			cat.order = append(cat.order, fi.Package)
 			cat.sources[path] = src
 			exp := cat.exports[fi.Package]
 			if exp == nil {
@@ -615,11 +610,20 @@ func (s *Server) resolveWorkspacePathLocked(uri string) string {
 	return strings.TrimPrefix(p, "/")
 }
 
+func isEmbeddedPath(path string) bool {
+	// Leave unrelated workspace files under x/ editable.
+	if file, ok := strings.CutPrefix(path, "x/"); ok {
+		name, kd := strings.CutSuffix(file, ".kd")
+		return kd && slices.Contains(x.Modules(), name)
+	}
+	return strings.HasPrefix(path, "stdlib/")
+}
+
 func pathToURI(path string) string {
 	if strings.HasPrefix(path, "file://") || strings.HasPrefix(path, "kuda://") {
 		return path
 	}
-	if strings.HasPrefix(path, "stdlib/") {
+	if isEmbeddedPath(path) {
 		return "kuda://" + path
 	}
 	return "file:///workspace/" + strings.TrimPrefix(filepath.ToSlash(path), "/")
@@ -1305,7 +1309,7 @@ func (s *Server) uriLocked(path string) string {
 }
 
 func (s *Server) fileSourceLocked(path string) ([]byte, bool) {
-	if strings.HasPrefix(path, "stdlib/") {
+	if isEmbeddedPath(path) {
 		src, ok := s.getStdlibLocked().sources[path]
 		return src, ok
 	}
@@ -1343,7 +1347,7 @@ func (s *Server) workspacePathsLocked() []string {
 }
 
 func (s *Server) fileIndexLocked(path string) *check.FileIndex {
-	if strings.HasPrefix(path, "stdlib/") {
+	if isEmbeddedPath(path) {
 		cat := s.getStdlibLocked()
 		for _, fi := range cat.files {
 			if fi.Path == path {
@@ -1403,7 +1407,7 @@ func (s *Server) lookupPkgExportLocked(pkg, name string) *check.DeclHIR {
 			}
 		}
 	}
-	if strings.HasPrefix(pkg, "std.") {
+	if embedded.IsImport(pkg) {
 		cat := s.getStdlibLocked()
 		if m, ok := cat.exports[pkg]; ok {
 			if id, ok := m[name]; ok {
@@ -1442,9 +1446,11 @@ func (s *Server) resolveScopeExportLocked(path, scope, name string) *check.DeclH
 		if d := s.lookupPkgExportLocked(scope, name); d != nil {
 			return d
 		}
-		if !strings.HasPrefix(scope, "std.") {
-			if d := s.lookupPkgExportLocked("std."+scope, name); d != nil {
-				return d
+		if !strings.Contains(scope, ".") {
+			for _, prefix := range []string{"std.", "x."} {
+				if d := s.lookupPkgExportLocked(prefix+scope, name); d != nil {
+					return d
+				}
 			}
 		}
 	}
