@@ -23,7 +23,9 @@ type reduction struct {
 	schedule                  rowSchedule
 	finish                    string
 	columns                   []ir.Stmt // splittable column-major sum
-	packable                  bool      // all field offsets repeat within eight rows
+	batchBody                 []ir.Stmt // direct row-major matrix-vector sum
+	decoded                   map[decodedField]string
+	packable                  bool // all field offsets repeat within eight rows
 	packed                    bool
 	lane                      int
 	row, col, bound, sum, dst int
@@ -239,8 +241,11 @@ func (r *reduction) prepareResult(k *kernel, body, columns []ir.Stmt) error {
 			if r.schedule == warpRow {
 				for _, input := range r.inputs {
 					if input.index.columnMajor {
-						r.columns = columns
+						r.columns, r.batchBody = columns, nil
 						break
+					}
+					if !input.index.vector {
+						r.batchBody = columns
 					}
 				}
 			}

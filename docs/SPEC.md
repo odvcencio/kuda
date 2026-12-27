@@ -559,6 +559,20 @@ The first warp sums those eight results and 24 zeros in the same tree.
 Thread zero writes the result. This order can differ from the warp
 version. The arguments are identical, so callers can measure both.
 
+To share matrix reads across several vectors, build with
+`--ptx-batch-rows=4`. This adds `mv_batch` for a plain `@fastmath` row sum
+with a row-major matrix and a direct store of the sum. The width can be
+2 through 8. Each warp computes one row for up to that many vectors,
+with the same rounding and reduction order as `mv`. Scalar parameters and
+all matrix inputs are shared. Every input indexed by the column alone is
+now a contiguous `[batch][columns]` buffer. The output is `[batch][rows]`.
+
+Pass the usual arguments followed by a `u32` batch count. With width 4,
+launch `(ceil(rows / 4), ceil(batch / 4), 1)` blocks of 128 threads. A
+partial last group reads and writes only the remaining vectors. Skip
+empty batches and zero rows. The grouped and block variants keep their
+original arguments and do not use the batch count.
+
 Omit `@fastmath` to visit the columns of each row in source order. One
 thread computes a whole row. Launch `ceil(rows / 128)` blocks of 128
 threads. This order matters when large positive and negative terms cancel.

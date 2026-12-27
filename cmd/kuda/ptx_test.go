@@ -179,6 +179,18 @@ func move_values(x: []f32, y: []mut f32) {
 	if err != nil || !strings.Contains(string(data), ".entry mv_block(") || !strings.Contains(string(data), ".entry mv_block_grouped(") || strings.Contains(string(data), ".entry move_values_block(") {
 		t.Fatalf("block sums: %v", err)
 	}
+	if err := cmdBuild([]string{"--target=ptx", "--ptx-batch-rows=4", "-o", out, src}); err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(out)
+	if err != nil || !strings.Contains(string(data), ".entry mv_batch(") || strings.Contains(string(data), ".entry move_values_batch(") {
+		t.Fatalf("batched sums: %v", err)
+	}
+	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-batch-rows=2"}, {"--target=c23", "--ptx-batch-rows=2"}, {"--target=ptx", "--ptx-batch-rows=9"}} {
+		if err := cmdBuild(append(args, "-o", out, src)); err == nil || !strings.Contains(err.Error(), "ptx-batch-rows") {
+			t.Fatalf("accepted %v: %v", args, err)
+		}
+	}
 	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-block-rows"}, {"--target=c23", "--ptx-block-rows"}} {
 		if err := cmdBuild(append(args, "-o", out, src)); err == nil || !strings.Contains(err.Error(), "ptx-block-rows") {
 			t.Fatalf("accepted %v: %v", args, err)

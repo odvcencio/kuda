@@ -33,15 +33,14 @@ func (r *reduction) canPackColumns() bool {
 	return true
 }
 
-// Lower eight copies of the already validated column expression.
-// Locals belong to one lane. The input caches and their registers
-// survive across lanes, so each distinct input is loaded just once.
-func (r *reduction) packColumns(k *kernel) (*columnParts, error) {
+// Keep register numbers and cached loads across copies of a term. Each
+// expansion owns its local values. Scalar parameters keep the register
+// numbers assigned by the ordinary row entry.
+func (r *reduction) newRepeatedLoop(k *kernel) *kernel {
 	v := &reduction{
 		mapArguments: r.mapArguments, schedule: r.schedule, maxStride: r.maxStride,
 		row: r.row, col: r.col, bound: r.bound, sum: r.sum, dst: r.dst,
 		inputs: map[int]*rowInput{}, indices: map[int]rowIndex{}, words: map[int]string{},
-		packed: true,
 	}
 	for id, in := range r.inputs {
 		v.inputs[id] = &rowInput{buffer: in.buffer, kind: in.kind}
@@ -52,20 +51,37 @@ func (r *reduction) packColumns(k *kernel) (*columnParts, error) {
 			body.values[p.ID] = body.temp()
 		}
 	}
+
+	return body
+}
+
+func (v *reduction) repeatTerm(body *kernel, columns []ir.Stmt, lane int) error {
+	clear(v.words)
+	clear(v.indices)
+	for id := range body.values {
+		if id >= len(body.fn.Params) {
+			delete(body.values, id)
+		}
+	}
+	body.line("mov.f32 %%sum, %%acc%d;", lane)
+	if err := v.reduceBody(body, columns); err != nil {
+		return err
+	}
+	body.line("mov.f32 %%acc%d, %%sum;", lane)
+
+	return nil
+}
+
+// Lower eight copies of the already validated column expression.
+func (r *reduction) packColumns(k *kernel) (*columnParts, error) {
+	body := r.newRepeatedLoop(k)
+	v := body.row
+	v.packed = true
 	for lane := range 8 {
 		v.lane = lane
-		clear(v.words)
-		clear(v.indices)
-		for id := range body.values {
-			if id >= len(k.fn.Params) {
-				delete(body.values, id)
-			}
-		}
-		body.line("mov.f32 %%sum, %%acc%d;", lane)
-		if err := v.reduceBody(body, r.columns); err != nil {
+		if err := v.repeatTerm(body, r.columns, lane); err != nil {
 			return nil, err
 		}
-		body.line("mov.f32 %%acc%d, %%sum;", lane)
 	}
 	return &columnParts{reduction: v, loop: body}, nil
 }
