@@ -141,24 +141,26 @@ type stdlibCatalog struct {
 }
 
 type Server struct {
-	mu               sync.Mutex
-	snapshotSeq      uint64
-	tokenSeq         uint64
-	tokenCache       []tokenEntry
-	hints            InlayHintConfig
-	trustedWorkspace bool
-	lang             *gts.Language
-	pool             *gts.ParserPool
-	highlighter      *gts.Highlighter
-	outliner         *gts.Outliner
-	tagger           *gts.Tagger
-	baseIdx          *check.WorkspaceIndex
-	liveFork         *overlay.Layer
-	liveRes          *check.CheckResult
-	openDocs         map[string]*openDoc
-	notify           func(method string, params any)
-	stdlibOnce       sync.Once
-	stdlibCat        *stdlibCatalog
+	mu                           sync.Mutex
+	snapshotSeq                  uint64
+	tokenSeq                     uint64
+	tokenCache                   []tokenEntry
+	hints                        InlayHintConfig
+	trustedWorkspace             bool
+	profileSnapshot, profilePath string
+	profileHints                 []InlayHint
+	lang                         *gts.Language
+	pool                         *gts.ParserPool
+	highlighter                  *gts.Highlighter
+	outliner                     *gts.Outliner
+	tagger                       *gts.Tagger
+	baseIdx                      *check.WorkspaceIndex
+	liveFork                     *overlay.Layer
+	liveRes                      *check.CheckResult
+	openDocs                     map[string]*openDoc
+	notify                       func(method string, params any)
+	stdlibOnce                   sync.Once
+	stdlibCat                    *stdlibCatalog
 }
 
 // NewServer constructs a Kuda LSP 3.17 + Plan 9 /acid server using the embedded

@@ -65,6 +65,8 @@ kuda dev examples/fullstack_kdm
 
 ## CLI Subcommands
 
+[Run a benchmark and inspect a Kuda source profile](docs/PROFILING.md) with `kuda test --bench` and `kuda pprof`.
+
 ```bash
 make build                                                   # builds dist/kuda (CGO_ENABLED=0)
 ./dist/kuda doctor                                           # probe go, ftlc, cells, Vulkan, naga, node, hypha, stdlib

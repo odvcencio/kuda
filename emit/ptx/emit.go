@@ -1,0 +1,170 @@
+package ptx
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/odvcencio/kuda/emit/internal/parfor"
+	"github.com/odvcencio/kuda/ir"
+)
+
+var entryName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// Emit lowers exported elementwise parallel loops to a CUDA driver module.
+// Parameters are device addresses (slices) and f32 scalars in declaration
+// order. The final u32 holds the shared length of all slices. The caller must
+// keep writable slices disjoint from the other arguments.
+func Emit(mod *ir.Module, target string) (string, error) {
+	header, err := Header(target)
+	if err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	out.WriteString(header)
+	seen := make(map[string]bool)
+	for _, fn := range mod.Funcs {
+		name := fn.ExportName
+		if name == "" || fn.Targets != 0 && !fn.Targets.Has(ir.TargetPTX) {
+			continue
+		}
+		if !entryName.MatchString(name) || seen[name] {
+			return "", fmt.Errorf("ptx: invalid or duplicate entry name %q", name)
+		}
+		seen[name] = true
+		k := &kernel{fn: fn, slices: map[int]buffer{}, values: map[int]string{}}
+		if err := k.emit(mod, &out); err != nil {
+			return "", fmt.Errorf("ptx: %s: %w", name, err)
+		}
+	}
+	if len(seen) == 0 {
+		return "", fmt.Errorf("ptx: no @export kernels")
+	}
+	return out.String(), nil
+}
+
+type buffer struct {
+	stride   uint32
+	record   *ir.StructDef
+	writable bool
+}
+
+func layout(mod *ir.Module, t ir.Type) (buffer, error) {
+	if t.Kind != ir.TypeSlice || t.Elem == nil {
+		return buffer{}, fmt.Errorf("expected f32 or slice, got %s", t)
+	}
+	if t.Elem.Kind == ir.TypeF32 {
+		return buffer{stride: 4, writable: t.Mutable}, nil
+	}
+	s := mod.StructByName(t.Elem.Name)
+	if t.Elem.Kind != ir.TypeStruct || s == nil || s.Repr != ir.ReprC || len(s.Fields) == 0 || s.Align != 4 || s.Size != 4*uint32(len(s.Fields)) {
+		return buffer{}, fmt.Errorf("expected a slice of f32 or flat @repr(c) f32 records, got %s", t)
+	}
+	for i, f := range s.Fields {
+		if f.Type.Kind != ir.TypeF32 || f.Offset != uint32(i)*4 || f.Size != 4 || f.BitWidth != 0 {
+			return buffer{}, fmt.Errorf("unsupported field %s.%s", s.Name, f.Name)
+		}
+	}
+	return buffer{stride: s.Size, record: s, writable: t.Mutable}, nil
+}
+
+type kernel struct {
+	fn             *ir.Func
+	index          int
+	slices         map[int]buffer
+	values         map[int]string
+	body           strings.Builder
+	floats, labels int
+}
+
+func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
+	fn := k.fn
+	if fn.Ret.Kind != ir.TypeVoid || !fn.IsPure() || fn.Task != nil || len(fn.AssertFacts) > 0 {
+		return fmt.Errorf("expected a pure void function without tasks or facts")
+	}
+	for _, a := range fn.Attrs {
+		switch a {
+		case "export", "target", "deterministic":
+		default:
+			return fmt.Errorf("unsupported attribute @%s", a)
+		}
+	}
+	body := fn.Body
+	if len(body) == 2 {
+		if ret, ok := body[1].(*ir.Return); ok && ret.Val == nil {
+			body = body[:1]
+		}
+	}
+	if len(body) != 1 {
+		return fmt.Errorf("expected one par for loop")
+	}
+	loop, ok := body[0].(*ir.ForRange)
+	if !ok || !loop.Parallel || loop.Inclusive || parfor.Analyze(fn, loop).Serial {
+		return fmt.Errorf("expected an independent half-open par for loop")
+	}
+	start, ok1 := loop.Start.(*ir.ConstInt)
+	end, ok2 := loop.End.(*ir.SliceLen)
+	if !ok1 || start.Val != 0 || !ok2 {
+		return fmt.Errorf("expected range 0..slice.len")
+	}
+	k.index = loop.ItemID
+	fmt.Fprintf(out, "\n.visible .entry %s(\n", fn.ExportName)
+	for _, p := range fn.Params {
+		if p.Type.Kind == ir.TypeF32 {
+			fmt.Fprintf(out, "    .param .f32 kd_arg%d,\n", p.ID)
+			k.values[p.ID] = k.temp()
+			k.line("ld.param.f32 %s, [kd_arg%d];", k.values[p.ID], p.ID)
+			continue
+		}
+		b, err := layout(mod, p.Type)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p.Name, err)
+		}
+		k.slices[p.ID] = b
+		fmt.Fprintf(out, "    .param .u64 kd_arg%d,\n", p.ID)
+		k.line("ld.param.u64 %%base%d, [kd_arg%d];", p.ID, p.ID)
+		k.line("mad.wide.u32 %%base%d, %%i, %d, %%base%d;", p.ID, b.stride, p.ID)
+	}
+	param, ok := end.Slice.(*ir.LocalGet)
+	if !ok || k.slices[param.LocalID].stride == 0 {
+		return fmt.Errorf("loop bound must be a slice parameter length")
+	}
+	if err := k.stmts(loop.Body); err != nil {
+		return err
+	}
+	out.WriteString("    .param .u32 kd_n\n)\n{\n")
+	fmt.Fprintf(out, "    .reg .b64 %%base<%d>;\n", len(fn.Params))
+	if k.floats > 0 {
+		fmt.Fprintf(out, "    .reg .f32 %%f<%d>;\n", k.floats)
+	}
+	// Keep the index wide until the bounds check. Ignore extra rows and
+	// planes of a multidimensional launch to preserve single ownership.
+	out.WriteString(`    .reg .pred %p;
+    .reg .b32 %i, %n, %block, %threads, %lane, %extra;
+    .reg .b64 %index, %wide, %limit;
+
+    mov.u32 %extra, %ctaid.y;
+    mov.u32 %lane, %ctaid.z;
+    or.b32 %extra, %extra, %lane;
+    mov.u32 %lane, %tid.y;
+    or.b32 %extra, %extra, %lane;
+    mov.u32 %lane, %tid.z;
+    or.b32 %extra, %extra, %lane;
+    setp.ne.u32 %p, %extra, 0;
+    @%p bra kd_end;
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %threads, %ntid.x;
+    mov.u32 %lane, %tid.x;
+    mul.wide.u32 %index, %block, %threads;
+    cvt.u64.u32 %wide, %lane;
+    add.u64 %index, %index, %wide;
+    ld.param.u32 %n, [kd_n];
+    cvt.u64.u32 %limit, %n;
+    setp.ge.u64 %p, %index, %limit;
+    @%p bra kd_end;
+    cvt.u32.u64 %i, %index;
+`)
+	out.WriteString(k.body.String())
+	out.WriteString("kd_end:\n    ret;\n}\n")
+	return nil
+}

@@ -43,7 +43,16 @@ KSCN v1 packets contain the following little-endian `@wire` sections in order. F
 | `MaterialSync` | 32 | Object ID, linear RGBA, roughness, metallic, flags (bit 0 selects a non-indexed draw) |
 | `InstanceDelta` | 16 + rows | Object ID, first row, count, color flag, then 64-byte transforms or 80-byte transforms with RGBA |
 
-Start each positive epoch with a camera and a complete snapshot for object IDs 1 through N (up to 64 objects and 4,096 rows each). Send IDs in increasing order within each section. Frame IDs must increase across epochs. Later packets may omit unchanged records and overwrite a contiguous row range per object. To change counts or strides, increase the epoch and send a new snapshot.
+Start each positive epoch with a camera and a complete snapshot for object IDs 1 through N (up to 64 objects). Send IDs in increasing order within each section. Frame IDs must increase across epochs. Later packets may omit unchanged records and overwrite a contiguous row range per object. To change counts or strides, increase the epoch and send a new snapshot.
+
+The entire packet must fit in 1 MiB (1,048,576 bytes), including the header.
+A one-object snapshot uses 296 bytes before its rows. Call
+`scene3d.SceneMaxInstanceRows(0)` for the transform limit (16,379 rows) or
+`scene3d.SceneMaxInstanceRows(1)` for the RGBA limit (13,103 rows). Other
+flags return zero. Multiple objects share the same budget. Allow 180 bytes
+for the header and camera, then 116 bytes per object plus its row data.
+Each object needs at least one row. A delta can overwrite the last row
+but cannot extend the stream.
 
 `SceneInit` clears reusable state. Fresh WASM pages already start at zero. `SceneEncodeFrameV2` calls `SceneApplyWire` to validate and stage the update, writes a KGPU v2 frame, and commits state only after the frame fits. The built-in scene profile draws instanced triangles using pipelines 64 and 80, dynamic uniforms, a texture and a sampler. The 96-byte KGPU header includes the sealed graph digest and a CRC32C at offset 56. The replayer checks framing, padding and CRC before acquiring WebGPU, passes memory views to queue uploads, and reuses resources until reset or close.
 
@@ -257,20 +266,33 @@ uniform records and single vertex slot.
 ### 3.6 Replay KGPU v2 on browser WebGPU from Go
 
 Build the Go host with `GOOS=js GOARCH=wasm`. Serve it from HTTPS or localhost.
-In the browser, check `navigator.gpu`, await `requestAdapter()` and then
-`adapter.requestDevice()`. Handle a null adapter or rejected promise before
-starting the render loop. In Go, return from JavaScript callbacks while waiting
-for a promise so the browser can deliver its result.
+Set the canvas backing width and height in pixels. Run this loop in a Go
+goroutine. If you start it from a `syscall/js` callback, return immediately
+so the browser can settle the adapter and device requests.
 
-Use the same color format in the manifest and canvas configuration. For example,
-map `navigator.gpu.getPreferredCanvasFormat()` to `gfx3d.GpuFormatBGRA8` for
-`bgra8unorm` or `gfx3d.GpuFormatRGBA8` for `rgba8unorm`. Set the canvas backing
-width and height in pixels. Given a GPUDevice, the canvas, the format and a
-sealed manifest, the Go adapter configures the canvas and owns its configuration
-until the player closes.
+`AcquireBrowserWGPU` requests a default device and returns its raw
+`GPUDevice`, the canvas's `GPUCanvasContext` and the preferred format
+(`gfx3d.GpuFormatBGRA8` or `gfx3d.GpuFormatRGBA8`). Use that format when
+building the sealed manifest. The player owns the canvas configuration
+until it closes. You own the device and must destroy it even if player
+creation fails. Acquisition returns an error if WebGPU is unavailable.
+
+To try the [Scene3D example](../examples/browser-scene/main_js_wasm.go), run
+`GOOS=js GOARCH=wasm go build -o test.wasm ./examples/browser-scene` from the
+repository root. In a separate web root, place `test.wasm` beside Go's official
+`misc/wasm/wasm_exec.html` in `misc/wasm/`. Copy `lib/wasm/wasm_exec.js` from
+the Go toolchain that built the example to `lib/wasm/` under that same root.
+Serve the root on localhost, open `/misc/wasm/wasm_exec.html` and select **Run**.
+You'll see amber and teal diamonds overlapping a translucent center diamond
+and the message **Rendered 3 frames**.
 
 ```go
-ctx := canvas.Call("getContext", "webgpu")
+device, ctx, format, err := gfx3d.AcquireBrowserWGPU(canvas)
+if err != nil {
+    return err
+}
+defer device.Call("destroy")
+// Build the manifest for format before creating the player.
 limits := gfx3d.DefaultDeviceLimits()
 limits.MaxFrameBytes = 16 << 20 // Optional 16 MiB frame budget.
 player, err := gfx3d.NewBrowserWGPUPlayer(device, ctx, format, manifest, limits)
@@ -357,7 +379,28 @@ effect. Use `plan.Camera`, `SetTransform`, `SetMaterial` and `SetVisible` to
 change the snapshot. Each frame batches pending transforms and propagates
 them to descendants once. Camera and transform changes upload frame uniforms.
 Material changes also upload materials. Visibility changes need only commands.
-Rebuild the plan and player for a new mesh, object list or canvas size.
+Rebuild the plan and player for new mesh topology, an object list change
+or a different canvas size.
+
+For a moving cloth edge, keep the triangles and update the vertices before
+`Frame`. The panel below uses local vertex indices 1 and 2.
+
+```go
+vertices := s.Objects[panel].Mesh.Vertices
+edge := [2]scene3d.Vertex{vertices[1], vertices[2]}
+edge[0].Pos[2] += .05
+edge[1].Pos[2] += .08
+if err := plan.UpdateVertices(panel, 1, edge[:]); err != nil {
+    return err
+}
+```
+
+The plan copies complete 32-byte vertices (position, normal and UV).
+You can reuse the input immediately. Out-of-range writes and non-finite
+values leave the snapshot unchanged. Each frame uploads one span per
+edited mesh, from the first changed vertex to the last, even for a hidden
+mesh or an empty instance stream. Identical vertices need no upload.
+Indices and instance rows stay in place.
 
 To draw many copies of the same indexed panel, declare its instance stream
 before building the plan. This example starts empty, reserves 100 copies
@@ -399,6 +442,44 @@ Submit each frame in order to one player. Keep frame IDs increasing across
 epochs. For a retryable submission failure, retry the same bytes. To restore
 all resources on the same player, increase the epoch passed to `plan.Frame`.
 After device loss, rebuild both the player and plan with a working device.
+
+#### Share a base color texture across meshes
+
+Pass decoded pixels to `BuildBrowserPlanV2WithOptions`. For example, an
+indexed panel and an ordinary wall can share a 64 × 8 palette strip.
+Point both object IDs at the same texture to upload it once per epoch.
+
+```go
+palette := &scene3d.RGBA8Texture{Width: 64, Height: 8, Pixels: rgba}
+plan, err := scene3d.BuildBrowserPlanV2WithOptions(s, caps, scene3d.BrowserPlanOptionsV2{
+    Indices: map[scene3d.ObjectID][]int{panel: {0, 1, 2, 0, 2, 3}},
+    BaseColorTextures: map[scene3d.ObjectID]*scene3d.RGBA8Texture{
+        panel: palette,
+        wall:  palette,
+    },
+})
+if err != nil {
+    return err
+}
+```
+
+Each row starts at the left edge and rows run from top to bottom. Supply
+exactly `4 * Width * Height` bytes of straight-alpha RGBA, without row
+padding. For a PNG, decode to tightly packed `image.NRGBA` pixels first.
+Both dimensions must be between 1 and 8192. The first frame must fit
+the KGPU v2 limits including geometry, commands and all distinct images.
+
+UV (0, 0) samples the top left. The single mip level uses linear filtering
+and clamp-to-edge addressing. The `rgba8unorm-srgb` view decodes RGB to
+linear light and leaves alpha linear. The shader multiplies sampled color
+by the material and optional instance tint before lighting. Each alpha
+factor applies once. The pass keeps its existing depth writes and draw order.
+
+Use `InstanceCapacity` in the same options to reserve rows. Objects omitted
+from `BaseColorTextures` use white in a mixed pass. An empty map keeps the
+original shader and bindings. The plan copies the pixels at construction.
+Visibility, material and row changes reuse the uploaded images. Rebuild
+the plan and player to replace an image.
 
 #### Describe an indexed, instanced mesh
 

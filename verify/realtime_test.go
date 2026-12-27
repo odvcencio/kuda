@@ -65,6 +65,8 @@ func TestRealtimeEffects(t *testing.T) {
 		{"heap", rtTestCall("heap::alloc"), rtHeap},
 		{"lock", rtTestCall("pthread_mutex_lock"), rtLock},
 		{"network", rtTestCall("net::dial"), rtNet},
+		{"poll", rtTestCall("net::poll"), rtNet},
+		{"entropy", rtTestCall("rand::fill"), rtBlock},
 		{"syscall", rtTestCall("syscall"), rtBlock},
 		{"init", rtTestCall("runtime.init"), rtInit},
 		{"unknown", rtTestCall("some_plugin"), "unverified callee: some_plugin"},

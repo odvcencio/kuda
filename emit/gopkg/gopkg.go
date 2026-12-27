@@ -428,6 +428,8 @@ type emitContext struct {
 	funcs     []*funcPlan
 	funcMap   map[string]*funcPlan
 	exported  []*funcPlan
+
+	usesSincos bool
 }
 
 func (c *emitContext) asmEligibleFuncs() []*funcPlan {

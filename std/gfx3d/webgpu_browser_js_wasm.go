@@ -167,7 +167,11 @@ func (p *BrowserWGPUPlayer) Reset(epoch uint32) error {
 	if p.err != nil {
 		return p.err
 	}
-	return p.player.Reset(epoch)
+	err := p.player.Reset(epoch)
+	if p.err != nil {
+		return p.err // a terminal event interrupted resource destruction
+	}
+	return err
 }
 
 // Bridge returns the cfg.gpuPlayer object for the generated /gpu capability

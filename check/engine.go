@@ -2195,6 +2195,22 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				if calleeRet == "" {
 					calleeRet = callee.InferredRet
 				}
+				// The signature is written in the callee's namespace. Resolve
+				// exported nominal types there before checking caller expressions.
+				qualify := func(t string) string {
+					if callScope == "" || callee.Package == fi.Package {
+						return t
+					}
+					base := unwrapTypeModifiers(t)
+					if base == "" || strings.ContainsAny(base, ".<") || !strings.HasSuffix(t, base) {
+						return t
+					}
+					if decl, ok := resolveScope(fi, callScope, base); ok && (decl.Kind == KindStruct || decl.Kind == KindEnum) {
+						return strings.TrimSuffix(t, base) + callScope + "." + base
+					}
+					return t
+				}
+				calleeRet = qualify(calleeRet)
 				tpSet := makeTypeParamSet(callee.TypeParams)
 				var tpBindings map[string]string
 				if len(tpSet) > 0 {
@@ -2206,7 +2222,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				for i, arg := range e.Args {
 					rawWant := ""
 					if i < len(callee.Params) {
-						rawWant = callee.Params[i].Type
+						rawWant = qualify(callee.Params[i].Type)
 					}
 					want := substGenericType(rawWant, tpSet, tpBindings)
 					evalHint := want
@@ -2238,6 +2254,9 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			}
 			// 5. Synthesized @derive(Eq, Wire, Debug, Json), @grad, and cap opener helpers:
 			dsig, ok := resolveDerivedCall(fi, callScope, e.Name, resolveScope)
+			if !ok && (callScope == "net" || callScope == "rand") {
+				dsig.params, dsig.ret, ok = frontend.NativeIOSignature(callScope, e.Name)
+			}
 			if !ok {
 				dsig, ok = resolveGradOrCapCall(fi, callScope, e.Name, resolveScope)
 			}

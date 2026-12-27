@@ -638,7 +638,7 @@ func nodeDeclKind(typ string) (DeclKind, bool) {
 		return KindAlias, true
 	case "extern_decl":
 		return KindExtern, true
-	case "fn_decl":
+	case "fn_decl", "bench_decl":
 		return KindFn, true
 	case "test_decl":
 		return KindTest, true
@@ -676,6 +676,9 @@ func lowerAnnotatedItem(file, pkg string, kind DeclKind, name string, nn, item, 
 		NameLine: nLine, NameCol: nCol,
 	}
 
+	if w.Type(declNode) == "bench_decl" {
+		d.Attrs = append(d.Attrs, "@bench")
+	}
 	// Extract attributes (@wire(size=N), @derive(...), @repr(...), @target(...))
 	for i := 0; i < item.NamedChildCount(); i++ {
 		ac := item.NamedChild(i)
@@ -1293,18 +1296,9 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 			case "dom", "sys.dom":
 				*uses = append(*uses, ir.UsesRow{Path: "/dom", Mode: ir.CapRW, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
 			case "net", "sys.net":
-				switch e.Name {
-				case "read", "read_timeout":
-					*uses = append(*uses, ir.UsesRow{Path: "/net/tcp", Mode: ir.CapRO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
-				case "write":
-					*uses = append(*uses, ir.UsesRow{Path: "/net/tcp", Mode: ir.CapWO, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
-				case "close", "local_port":
-					*uses = append(*uses, ir.UsesRow{Path: "/net/tcp", Mode: ir.CapStat, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
-				case "listen", "accept", "accept_timeout", "dial":
-					*uses = append(*uses, ir.UsesRow{Path: "/net/tcp", Mode: ir.CapRW, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
-				default:
-					*uses = append(*uses, ir.UsesRow{Path: "/net", Mode: ir.CapRW, Inferred: true, Pos: ir.Pos{Line: line, Col: col}})
-				}
+				row := frontend.NetCapability(e.Name)
+				row.Inferred, row.Pos = true, ir.Pos{Line: line, Col: col}
+				*uses = append(*uses, row)
 			}
 		}
 	case "field_expr":

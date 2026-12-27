@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/odvcencio/gotreesitter/taproot/diag"
 	"github.com/odvcencio/kuda/internal/mathcall"
@@ -875,6 +876,17 @@ func (c *checker) registerDeclarations() {
 			c.cf.FnMethodNames[fn] = sigName
 		}
 		targets, exportName, facts, attrNames := c.parseFnAttrs(fn.Attrs, sigName)
+		manual := fn.BenchName != "" && len(fn.Params) > 0
+		if fn.BenchName != "" {
+			attrNames = append(attrNames, "bench", "bench.name="+fn.BenchName)
+			if manual {
+				if len(fn.Params) != 1 || fn.Params[0].TypeRef.String() != "&mut Bench" {
+					c.errf(fn.Pos, "KD2040", "use (b: &mut Bench) or omit parameters", "invalid benchmark parameter")
+				}
+				attrNames = append(attrNames, "bench.context")
+			}
+		}
+
 		var params []ir.Local
 		if fn.Receiver != nil {
 			params = append(params, ir.Local{
@@ -887,11 +899,15 @@ func (c *checker) registerDeclarations() {
 			})
 		}
 		for _, p := range fn.Params {
+			paramType := ir.TyUsize
+			if !manual {
+				paramType = c.resolveType(p.TypeRef)
+			}
 			params = append(params, ir.Local{
 				ID:      len(params),
 				Name:    p.Name,
 				RawName: p.Name,
-				Type:    c.resolveType(p.TypeRef),
+				Type:    paramType,
 				IsParam: true,
 				Mutable: p.Mutable,
 			})
@@ -1021,7 +1037,30 @@ func (c *checker) parseFnAttrs(attrs []Attr, fnName string) (ir.Target, string, 
 			if len(a.Args) == 0 {
 				names = append(names, a.Name)
 			}
-		case "step":
+		case "step", "performance":
+			if a.Name == "performance" {
+				seen := map[string]bool{}
+				if len(a.Args) == 0 {
+					c.errf(a.Pos, "KD2040", "use @performance(p99 = 2ms, allocs = 0)", "empty performance budget")
+				}
+				for _, arg := range a.Args {
+					bad := seen[arg.Key] || arg.Op != "="
+					switch arg.Key {
+					case "p99":
+						d, err := time.ParseDuration(arg.Value)
+						bad = bad || err != nil || d <= 0
+					case "allocs":
+						_, err := strconv.ParseUint(arg.Value, 10, 64)
+						bad = bad || err != nil
+					default:
+						bad = true
+					}
+					if bad {
+						c.errf(arg.Pos, "KD2040", "use p99 = 2ms or allocs = 0", "invalid or duplicate @performance argument %s", arg.Key)
+					}
+					seen[arg.Key] = true
+				}
+			}
 			var parts []string
 			for _, arg := range a.Args {
 				if arg.Key != "" {
@@ -1031,9 +1070,9 @@ func (c *checker) parseFnAttrs(attrs []Attr, fnName string) (ir.Target, string, 
 				}
 			}
 			if len(parts) > 0 {
-				names = append(names, fmt.Sprintf("step(%s)", strings.Join(parts, ",")))
+				names = append(names, fmt.Sprintf("%s(%s)", a.Name, strings.Join(parts, ",")))
 			} else {
-				names = append(names, "step")
+				names = append(names, a.Name)
 			}
 		case "law", "equiv_to":
 			var parts []string
@@ -1060,7 +1099,7 @@ func (c *checker) parseFnAttrs(attrs []Attr, fnName string) (ir.Target, string, 
 				if t, ok := ir.ParseTarget(arg.Value); ok {
 					targets |= t
 				} else {
-					c.errf(arg.Pos, "KD2010", "valid targets: c23, gopkg, wasm32, js, all", "unknown @target %q", arg.Value)
+					c.errf(arg.Pos, "KD2010", "valid targets: c23, gopkg, wasm32, js, ptx, all", "unknown @target %q", arg.Value)
 				}
 			}
 		case "export":
@@ -1492,6 +1531,7 @@ func (s *scope) hasMountedCap(need ir.UsesRow) bool {
 }
 
 type fnCheckCtx struct {
+	benchLoops   int
 	borrows      map[Expr]BorrowValue
 	globals      map[string]*BorrowBinding
 	sig          *FnSig
@@ -1567,6 +1607,9 @@ func (c *checker) checkFnBody(sig *FnSig, body *Block) {
 	}
 
 	c.checkBlock(ctx, body, sig.Ret)
+	if slices.Contains(sig.Attrs, "bench.context") && ctx.benchLoops != 1 {
+		c.errf(sig.Pos, "KD2040", "loop over the calibrated iteration count or omit the benchmark parameter", "explicit benchmark needs exactly one 0..%s.N loop", sig.Params[0].Name)
+	}
 	c.checkLinearScopeExit(root)
 
 	for callee := range ctx.callees {
@@ -1867,6 +1910,11 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		c.checkBlock(ctx, s.Body, ir.TyVoid)
 
 	case *ForStmt:
+		if end, ok := s.End.(*FieldExpr); ok && ctx.sig != nil && benchField(ctx.sig.Params, ctx.sig.Attrs, end) == "N" {
+			if zero, ok := s.Start.(*IntLitExpr); ok && zero.Val == 0 && !s.Inclusive && !s.IsPar {
+				ctx.benchLoops++
+			}
+		}
 		sc := newScope(ctx.scope, ctx.curArena, ctx.arenaNameMap[ctx.curArena])
 		var itemTy ir.Type = ir.TyUsize
 		if s.IsRange {
@@ -2377,6 +2425,10 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 		ty = c.resolveType(ex.TypeRef)
 
 	case *FieldExpr:
+		if ctx != nil && ctx.sig != nil && benchField(ctx.sig.Params, ctx.sig.Attrs, ex) == "N" {
+			ty = ir.TyUsize
+			break
+		}
 		baseTy, baseDepth := c.checkExprWithDepth(ex.Target, ctx, ir.TyInvalid)
 		depth = baseDepth
 		if (baseTy.Kind == ir.TypeRef || baseTy.Kind == ir.TypePtr) && baseTy.Elem != nil {
@@ -2655,7 +2707,39 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 	return ty, depth
 }
 
+// The benchmark handle exists only in a harness. Its sole ABI argument is
+// the calibrated iteration count. Timer and consume operations lower to
+// private intrinsics, so ordinary user types named Bench remain untouched.
+func benchField(params []ir.Local, attrs []string, fe *FieldExpr) string {
+	id, ok := fe.Target.(*IdentExpr)
+	if ok && len(params) == 1 && params[0].Name == id.Name && slices.Contains(attrs, "bench.context") {
+		return fe.Field
+	}
+	return ""
+}
+
 func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) (ir.Type, int) {
+	if fe, ok := ex.Callee.(*FieldExpr); ok && ctx != nil && ctx.sig != nil {
+		if op := benchField(ctx.sig.Params, ctx.sig.Attrs, fe); op != "" {
+			n := 0
+			switch op {
+			case "ResetTimer", "StopTimer":
+			case "Consume":
+				n = 1
+			default:
+				c.errf(ex.Pos, "KD2040", "use ResetTimer, StopTimer or Consume", "unknown Bench method %s", op)
+			}
+			if len(ex.Args) != n {
+				c.errf(ex.Pos, "KD2040", "", "Bench.%s expects %d arguments", op, n)
+			}
+			for _, a := range ex.Args {
+				if c.checkExpr(a, ctx, ir.TyInvalid).Kind == ir.TypeVoid {
+					c.errf(ex.Pos, "KD2040", "", "Bench.Consume expects a value")
+				}
+			}
+			return ir.TyVoid, 0
+		}
+	}
 	// Method call syntax: target.method(args...)
 	if fe, ok := ex.Callee.(*FieldExpr); ok {
 		recvTy, recvDepth := c.checkExprWithDepth(fe.Target, ctx, ir.TyInvalid)
@@ -3092,18 +3176,9 @@ func (c *checker) recordBuiltinCapabilityCall(sc *ScopedIdentExpr, args []Expr, 
 	case "dom", "sys::dom":
 		req = &ir.UsesRow{Path: "/dom", Mode: ir.CapRW, Pos: pos}
 	case "net", "sys::net":
-		switch sc.Name {
-		case "read", "read_timeout":
-			req = &ir.UsesRow{Path: "/net/tcp", Mode: ir.CapRO, Pos: pos}
-		case "write":
-			req = &ir.UsesRow{Path: "/net/tcp", Mode: ir.CapWO, Pos: pos}
-		case "close", "local_port":
-			req = &ir.UsesRow{Path: "/net/tcp", Mode: ir.CapStat, Pos: pos}
-		case "listen", "accept", "accept_timeout", "dial":
-			req = &ir.UsesRow{Path: "/net/tcp", Mode: ir.CapRW, Pos: pos}
-		default:
-			req = &ir.UsesRow{Path: "/net", Mode: ir.CapRW, Pos: pos}
-		}
+		row := NetCapability(sc.Name)
+		row.Pos = pos
+		req = &row
 	}
 	if req != nil && !ctx.scope.hasMountedCap(*req) {
 		ctx.directCaps = append(ctx.directCaps, *req)
@@ -3551,6 +3626,21 @@ func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx 
 		}
 	}
 	full := sc.FullName()
+	if sig, ok := socketBuiltins[full]; ok {
+		if len(ex.Args) != len(sig.params) {
+			c.errf(ex.Pos, "KD2040", "", "%s expects %d arguments, got %d", full, len(sig.params), len(ex.Args))
+		}
+		for i, a := range ex.Args {
+			if i >= len(sig.params) {
+				c.checkExpr(a, ctx, ir.TyInvalid)
+				continue
+			}
+			want := sig.params[i]
+			got := c.checkExpr(a, ctx, want)
+			c.checkAssignable(a.ExprPos(), want, got, fmt.Sprintf("argument %d of %s", i+1, full))
+		}
+		return ir.ResultOf(sig.result, nil), 0, true
+	}
 	switch full {
 	case "str::eq", "str::starts_with", "str::contains":
 		if len(ex.Args) != 2 {
@@ -3986,108 +4076,6 @@ func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx 
 		}
 		return ir.TyBytes, 0, true
 
-	// Native capability-gated TCP sockets (`net.*`).
-	case "net::listen", "net::dial":
-		if len(ex.Args) != 1 {
-			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (addr: str), got %d", full, len(ex.Args))
-		}
-		for i, a := range ex.Args {
-			at := c.checkExpr(a, ctx, ir.TyStr)
-			if i == 0 {
-				c.checkAssignable(a.ExprPos(), ir.TyStr, at, "argument 1 of "+full)
-			}
-		}
-		return ir.ResultOf(ir.TyI32, nil), 0, true
-	case "net::local_port":
-		if len(ex.Args) != 1 {
-			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (fd: i32), got %d", full, len(ex.Args))
-		}
-		for i, a := range ex.Args {
-			at := c.checkExpr(a, ctx, ir.TyI32)
-			if i == 0 {
-				c.checkAssignable(a.ExprPos(), ir.TyI32, at, "argument 1 of "+full)
-			}
-		}
-		return ir.ResultOf(ir.TyU16, nil), 0, true
-	case "net::accept":
-		if len(ex.Args) != 1 {
-			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (listen_fd: i32), got %d", full, len(ex.Args))
-		}
-		for i, a := range ex.Args {
-			at := c.checkExpr(a, ctx, ir.TyI32)
-			if i == 0 {
-				c.checkAssignable(a.ExprPos(), ir.TyI32, at, "argument 1 of "+full)
-			}
-		}
-		return ir.ResultOf(ir.TyI32, nil), 0, true
-	case "net::accept_timeout":
-		if len(ex.Args) != 2 {
-			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (listen_fd: i32, timeout_ms: u32), got %d", full, len(ex.Args))
-		}
-		if len(ex.Args) >= 1 {
-			at := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
-			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, at, "argument 1 of "+full)
-		}
-		if len(ex.Args) >= 2 {
-			tt := c.checkExpr(ex.Args[1], ctx, ir.TyU32)
-			c.checkAssignable(ex.Args[1].ExprPos(), ir.TyU32, tt, "argument 2 of "+full)
-		}
-		for i := 2; i < len(ex.Args); i++ {
-			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
-		}
-		return ir.ResultOf(ir.TyI32, nil), 0, true
-	case "net::read":
-		if len(ex.Args) != 2 {
-			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (fd: i32, buf: []mut u8), got %d", full, len(ex.Args))
-		}
-		if len(ex.Args) >= 1 {
-			ft := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
-			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
-		}
-		if len(ex.Args) >= 2 {
-			bt := c.checkExpr(ex.Args[1], ctx, ir.TySliceMutU8)
-			c.checkAssignable(ex.Args[1].ExprPos(), ir.TySliceMutU8, bt, "argument 2 of "+full)
-		}
-		for i := 2; i < len(ex.Args); i++ {
-			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
-		}
-		return ir.ResultOf(ir.TyUsize, nil), 0, true
-	case "net::read_timeout":
-		if len(ex.Args) != 3 {
-			c.errf(ex.Pos, "KD2040", "", "%s expects 3 arguments (fd: i32, buf: []mut u8, timeout_ms: u32), got %d", full, len(ex.Args))
-		}
-		if len(ex.Args) >= 1 {
-			ft := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
-			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
-		}
-		if len(ex.Args) >= 2 {
-			bt := c.checkExpr(ex.Args[1], ctx, ir.TySliceMutU8)
-			c.checkAssignable(ex.Args[1].ExprPos(), ir.TySliceMutU8, bt, "argument 2 of "+full)
-		}
-		if len(ex.Args) >= 3 {
-			tt := c.checkExpr(ex.Args[2], ctx, ir.TyU32)
-			c.checkAssignable(ex.Args[2].ExprPos(), ir.TyU32, tt, "argument 3 of "+full)
-		}
-		for i := 3; i < len(ex.Args); i++ {
-			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
-		}
-		return ir.ResultOf(ir.TyUsize, nil), 0, true
-	case "net::write":
-		if len(ex.Args) != 2 {
-			c.errf(ex.Pos, "KD2040", "", "%s expects 2 arguments (fd: i32, data: []u8), got %d", full, len(ex.Args))
-		}
-		if len(ex.Args) >= 1 {
-			ft := c.checkExpr(ex.Args[0], ctx, ir.TyI32)
-			c.checkAssignable(ex.Args[0].ExprPos(), ir.TyI32, ft, "argument 1 of "+full)
-		}
-		if len(ex.Args) >= 2 {
-			dt := c.checkExpr(ex.Args[1], ctx, ir.TySliceU8)
-			c.checkAssignable(ex.Args[1].ExprPos(), ir.TySliceU8, dt, "argument 2 of "+full)
-		}
-		for i := 2; i < len(ex.Args); i++ {
-			c.checkExpr(ex.Args[i], ctx, ir.TyInvalid)
-		}
-		return ir.ResultOf(ir.TyUsize, nil), 0, true
 	case "net::close", "fs::close":
 		if len(ex.Args) != 1 {
 			c.errf(ex.Pos, "KD2040", "", "%s expects 1 argument (fd: i32), got %d", full, len(ex.Args))

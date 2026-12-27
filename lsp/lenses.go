@@ -1,19 +1,23 @@
 package lsp
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/odvcencio/kuda/check"
 	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/internal/measure"
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/verify"
 )
 
-var testCommands = []string{"kuda.test.run", "kuda.test.sim", "kuda.test.verify", "kuda.test.bench"}
+var testCommands = []string{"kuda.test.run", "kuda.test.sim", "kuda.test.verify", "kuda.test.bench", "kuda.test.profile"}
 
 type CodeLens struct {
 	Range   Range   `json:"range"`
@@ -68,14 +72,14 @@ func lensModes(d *check.DeclHIR) []string {
 		modes = append(modes, "sim")
 	}
 	if hasAttr(d, "@bench") || strings.HasPrefix(strings.Trim(d.Name, "\""), "bench_") {
-		modes = append(modes, "bench")
+		modes = append(modes, "bench", "profile")
 	}
 	return modes
 }
 
 func (s *Server) lensesLocked(path string) []CodeLens {
 	out := []CodeLens{}
-	titles := map[string]string{"run": "Run Test", "verify": "Verify", "sim": "Sim", "bench": "Bench"}
+	titles := map[string]string{"run": "Run Test", "verify": "Verify", "sim": "Sim", "bench": "Bench", "profile": "Profile CPU"}
 	if fi := s.fileIndexLocked(path); fi != nil {
 		for _, d := range fi.Decls {
 			for _, mode := range lensModes(d) {
@@ -137,9 +141,6 @@ func (s *Server) executeCommand(raw json.RawMessage) (any, *rpcError) {
 		return map[string]any{"status": status, "elapsedMs": time.Since(start).Milliseconds(), "passed": passed, "failed": failed, "summary": summary, "reports": reports}, nil
 	}
 	fail := func(err any) (any, *rpcError) { return result("failed", fmt.Sprint(err), 0, 1, []any{}) }
-	if a.Mode == "bench" {
-		return result("unsupported", "Benchmark runner unavailable", 0, 0, []any{})
-	}
 	file, diags, err := frontend.Parse(d.File, src)
 	if err != nil {
 		return fail(err)
@@ -156,6 +157,36 @@ func (s *Server) executeCommand(raw json.RawMessage) (any, *rpcError) {
 		return fail(err)
 	}
 	name := d.Name
+	if decoded, e := strconv.Unquote(name); e == nil {
+		name = decoded
+	}
+	if a.Mode == "bench" || a.Mode == "profile" {
+		cases, err := measure.Discover(mod, false, regexp.MustCompile("^"+regexp.QuoteMeta(name)+"$"))
+		if err != nil {
+			return fail(err)
+		}
+		if len(cases) != 1 {
+			return fail("benchmark declaration unavailable")
+		}
+		options := measure.Options{Target: "c23", Count: 3, Duration: 50 * time.Millisecond, Timeout: 15 * time.Second}
+		if a.Mode == "profile" {
+			options.Profile = "cpu"
+		}
+		rep, err := measure.Run(context.Background(), mod, cases, options)
+		if err != nil {
+			return fail(err)
+		}
+		r := rep.Benchmarks[0]
+		summary := fmt.Sprintf("%s: %.2f ns/op", name, r.Median)
+		if p := r.Profile; p != nil {
+			summary += "\n" + p.Summary()
+			s.setProfileHints(a, src, p)
+		}
+		if len(r.Failures) > 0 {
+			return result("failed", summary+"\n"+strings.Join(r.Failures, ", "), 0, 1, rep.Benchmarks)
+		}
+		return result("passed", summary, 1, 0, rep.Benchmarks)
+	}
 	if d.Kind != check.KindFn {
 		// Restrict execution to one exact entry even for overlapping test names.
 		others := map[string]bool{}
@@ -195,4 +226,30 @@ func (s *Server) executeCommand(raw json.RawMessage) (any, *rpcError) {
 		status = "failed"
 	}
 	return result(status, r.Format(), r.Passed, r.Failed, r.Reports)
+}
+
+// Pin CPU shares to the exact snapshot measured by the trusted command.
+func (s *Server) setProfileHints(a TestArgument, src []byte, p *measure.Profile) {
+	counts := map[int]int64{}
+	for _, h := range p.Hotspots {
+		if h.Line > 0 {
+			counts[h.Line] += h.Count
+		}
+	}
+	var hints []InlayHint
+	offset := 0
+	for i, line := range strings.Split(string(src), "\n") {
+		offset += len(line)
+		if n := counts[i+1]; n != 0 {
+			hints = append(hints, InlayHint{Position: byteOffsetToUTF16Pos(src, offset), Label: fmt.Sprintf("%.1f%% CPU", 100*float64(n)/float64(p.Samples)), PaddingLeft: true})
+		}
+		offset++
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if a.SnapshotID == s.snapshotIDLocked() && s.trustedWorkspace {
+		s.profileHints = hints
+		s.profileSnapshot = a.SnapshotID
+		s.profilePath = a.File
+	}
 }

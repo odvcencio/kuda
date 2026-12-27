@@ -2,7 +2,7 @@
 
 > **Identity**: **Kuda** (`δ&` — *Delta Andromedae* in the M31 constellation), built with the `kuda` CLI over `.kd` source files — honoring Bell Labs / Lucent Technologies' Plan 9, Phil Winterbottom's **Alef** & **`acid`**, Inferno's **Limbo**, and Ken Thompson's **`8c`/`8a`** (see [`WHY_KUDA.md`](WHY_KUDA.md)).
 
-This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `24,885 B` GTSV3 blob, `1,084` states, `292` symbols, `GLR=0`, `0` external scanner tokens; clean-break Swift/Go `v0.10.0` surface with Go-style capitalization visibility, Swift `"""..."""` multi-line strings, Go grouped `import/const/var/let (...)`, and Go-style ASI), static type and Plan 9 capability system (`frontend/`, `ir/types.go`, `ir/mir.go`), build receipts (`ir/receipt.go`), scientific & legacy libraries (`std/sci/`, `std/decimal/`, `legacy/`), `.kdm` markup ([`KUDA_MARKUP.md`](KUDA_MARKUP.md)), permanent boundary invariants ([`ARCHITECTURE_INVARIANTS.md`](ARCHITECTURE_INVARIANTS.md), `KD7001`–`KD7004`), and four compilation targets (`c23`, `gopkg`, `wasm32`, `js`). External module dependencies resolve directly from published releases (`github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0`).
+This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `28,007 B` GTSV3 blob, `1,205` states, `328` symbols, `GLR=0`, `0` external scanner tokens; clean-break Swift/Go `v0.10.0` surface with Go-style capitalization visibility, Swift `"""..."""` multi-line strings, Go grouped `import/const/var/let (...)`, and Go-style ASI), static type and Plan 9 capability system (`frontend/`, `ir/types.go`, `ir/mir.go`), build receipts (`ir/receipt.go`), scientific & legacy libraries (`std/sci/`, `std/decimal/`, `legacy/`), `.kdm` markup ([`KUDA_MARKUP.md`](KUDA_MARKUP.md)), permanent boundary invariants ([`ARCHITECTURE_INVARIANTS.md`](ARCHITECTURE_INVARIANTS.md), `KD7001`–`KD7004`), and four compilation targets (`c23`, `gopkg`, `wasm32`, `js`). External module dependencies resolve directly from published releases (`github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0`).
 
 ---
 
@@ -54,7 +54,7 @@ import_dot_path = ident { "." ident } [ "." "{" ident { "," ident } [ "," ] "}" 
 
 annotated_item  = { attribute }
                   ( fn_decl | struct_decl | enum_decl | cap_decl | const_decl
-                  | global_decl | type_alias_decl | extern_decl | verify_decl | test_decl ) ;
+                  | global_decl | type_alias_decl | extern_decl | verify_decl | test_decl | bench_decl ) ;
 attribute       = "@" ident [ "(" [ attr_arg { "," attr_arg } [ "," ] ] ")" ] ;
 attr_arg        = ident ( "=" | "==" | "!=" | "<=" | "<" | ">=" | ">" ) ( ident | literal | cap_path )
                 | ident | literal | cap_path ;
@@ -79,6 +79,7 @@ enum_variant    = { attribute } ident [ "(" int_lit ")" | "(" type_list ")" | "{
 
 verify_decl     = "verify" ( string_lit | ident ) [ param_list ] [ uses_clause ] block ;
 test_decl       = "test"   ( string_lit | ident ) [ uses_clause ] block ;
+bench_decl      = "bench" string_lit [ "(" ident ":" "&" "mut" "Bench" ")" ] [ uses_clause ] block ;
 
 block           = "{" { stmt } [ non_block_expr ] "}" ;
 stmt            = let_stmt | var_stmt | guard_stmt | return_stmt | fail_stmt | defer_stmt | errdefer_stmt
@@ -235,7 +236,7 @@ A struct and its copies may live only as long as every borrowed field. You can r
 Kuda uses a clean-break flat package layout anchored at `kuda.toml` (no `src/` wrapper directory and no quoted relative imports):
 
 1. **One directory = one package**: `.kd` files live directly inside their package directory. Every `.kd` file in a directory must declare the same `pkg <name>` (`KD5005` on mismatch). Files named `*_test.kd` are excluded from regular builds and included when test compilation requests them.
-2. **Module-root discovery**: Commands (`kuda build ./cmd/app`, `kuda run ./cmd/app`, `kuda check ./cmd/app`) walk upward from the target directory to locate the nearest `kuda.toml` module root, caching artifacts under `<module_root>/.kuda/cache/`.
+2. **Module-root discovery**: A `kuda build` source path inside a module selects its enclosing package. The build includes sibling sources and resolves the same import graph as a directory build on C23 and WASM32. A source path outside a module remains standalone. Commands (`kuda build ./cmd/app`, `kuda run ./cmd/app`, `kuda check ./cmd/app`) walk upward from the target directory to locate the nearest `kuda.toml` module root, caching artifacts under `<module_root>/.kuda/cache/`.
 3. **Module-rooted dotted imports only**:
    - `import std.<mod>` resolves an embedded standard library module (`KD5002` if unknown).
    - `import <module>.<subpkg>` (or `<module>.<a>.<b>`) resolves `<module_root>/<subpkg>/` (or `<module_root>/a/b/`).
@@ -253,6 +254,54 @@ Lexical fork-join `par { ... }`, bounded `chan<T>` (`send`, `recv`, `try_send`, 
 In C23 and generated Go packages, `par for i in lo..hi` splits the range into contiguous chunks and joins all workers before the next statement. Use `..=` to include the upper bound. Each iteration may write its own element, such as `out[i]`. Keep shared inputs read-only and avoid overlapping buffers. The frontend rejects direct writes to outer accumulators with `KD3007`.
 
 The default limit is four workers. Set `@budget(threads = M)` on the function to change it. The emitters cap each pool at 64 workers and the number of iterations. C23 uses zero-alloc M:N work-stealing cooperative fibers by default (`--runtime=pthread` for explicit 1:1 OS pthread opt-in). Cooperative fibers also respect `MaxFibers`. C23 runs a single chunk or a failed launch inline. Go uses goroutines and a wait group. Loops with nonlocal exits run sequentially. MIRI always visits iterations in ascending order.
+
+#### CUDA kernels from `par for`
+
+Save this as `axpy.kd` and run `kuda build --target=ptx --march=sm_80 -o axpy.ptx axpy.kd`.
+The compiler emits PTX and a `.kdreceipt.json` file in pure Go. To check the
+module with the NVIDIA toolkit, run `ptxas -arch=sm_80 axpy.ptx -o axpy.cubin`.
+
+```kuda
+pkg ops
+
+@export("axpy")
+func axpy(x: []f32, y: []mut f32, scale: f32) {
+    par for i in 0..y.len {
+        y[i] = x[i] * scale + y[i]
+    }
+}
+```
+
+Load `axpy.ptx` with the CUDA driver and look up `axpy`. Pass the device
+addresses of `x` and `y`, the `f32` scale, then a `u32` element count `n`.
+For `n > 0`, use a one-dimensional grid of `ceil(n / 256)` blocks of 256 threads.
+Skip an empty launch. Other block widths work too. The driver copies argument
+values from the pointers in the launch parameter array.
+
+The same source can produce a CPU reference with
+`kuda build --target=gopkg --purego -o ops axpy.kd`. Use `@target(ptx)` to
+restrict an export to PTX. The default CUDA target is `sm_80`. Choose `sm_75`
+for Turing or set `--march` to another supported CUDA architecture.
+
+The PTX target accepts pure, void `@export` functions with one parallel
+loop from zero to a slice length. Each thread owns one index. It can read or
+write that index on any slice, use local `f32` variables, compare them in
+`if` statements, and evaluate `+`, `-`, `*`, `/`, `math.sqrt` and `math.abs`.
+Floating-point operations use separate round-to-nearest instructions.
+The compiler rejects other indices, calls, unsupported attributes and
+nonlocal control flow. PTX builds cannot use `--attest`, `--profile` or `--emit-abi`.
+
+The caller must satisfy the launch contract for every entry.
+
+1. Pass each parameter in declaration order. A slice is one 64-bit device
+   address. A scalar is one `f32`. Append the common `u32` slice length once.
+2. Give every slice the same number of elements. Each element is an `f32`
+   or a flat `@repr(c)` record of `f32` fields in declaration order. A record
+   counts as one element. Use the receipt to check field offsets.
+3. Provide four-byte-aligned, live device buffers. A writable slice must
+   be disjoint from every other argument. Keep the buffers alive through
+   stream completion. The generated kernel checks the index against `n`.
+   It cannot check allocation sizes or aliasing through the driver ABI.
 
 ### 5.3 Deep Core Primitives (`frontend/`, `emit/c23/`, `emit/wasm32/`, `verify/`)
 
@@ -290,13 +339,35 @@ To build standalone real-world CLI tools (such as `examples/kdgrep/`) with **zer
 | `net.listen` / `net.dial` / `net.accept` / `net.accept_timeout` | `(str) -> !i32`, `(i32) -> !i32`, `(i32, u32) -> !i32` | `/net/tcp:rw` (`KD4201`) | Non-blocking, fiber-aware cooperative TCP sockets (`TCP_NODELAY`, `O_NONBLOCK`) |
 | `net.read` / `net.read_timeout` | `(i32, []mut u8) -> !usize`, `(i32, []mut u8, u32) -> !usize` | `/net/tcp:ro` (`KD4201`) | Cooperative `POLLIN` wait; `Ok(0)` on EOF, `Err(110)` on timeout |
 | `net.write` | `(i32, []u8) -> !usize` | `/net/tcp:wo` (`KD4201`) | Full write-all loop with `MSG_NOSIGNAL` / `SO_NOSIGPIPE` |
+| `net.dial_timeout` | `(str, u32) -> !i32` | `/net/tcp:rw` | Nonblocking connect with a millisecond timeout |
+| `net.write_timeout` | `(i32, []u8, u32) -> !usize` | `/net/tcp:wo` | The deadline covers the entire write. A timeout can follow a partial send. |
+| `net.shutdown` | `(i32, i32) -> !i32` | `/net/tcp:rw` | Stop reads (0), writes (1), or both (2). The caller still owns the descriptor. |
+| `net.peer_addr` | `(i32, []mut u8) -> !usize` | `/net/tcp:stat` | Returns the address length in bytes, excluding the optional NUL. |
+| `net.udp_bind` | `(str) -> !i32` | `/net/udp:rw` | Nonblocking datagram socket |
+| `net.udp_send_to` | `(i32, str, []u8) -> !usize` | `/net/udp:wo` | Send one datagram |
+| `net.udp_recv_from` | `(i32, []mut u8, []mut u8, u32) -> !usize` | `/net/udp:ro` | Returns payload bytes copied. The second buffer receives a NUL-terminated sender address. |
+| `net.poll` | `([]i32, []u16, []mut u16, u32) -> !usize` | `/net:stat` | POSIX event masks, up to 256 descriptors per call. Returns a ready count or zero on timeout. |
 | `net.local_port` / `net.close` | `(i32) -> !u16`, `(i32) -> void` | `/net/tcp:stat` (any `/net/tcp` cap) | `getsockname` host-order port and safe FD close |
 | `io.read_stdin` | `(a: arena) -> []u8` | Pure | Reads fd 0 into remaining bump arena capacity (`KD3002` on escape) |
 | `clock.mono_ns` / `clock.wall_ns` | `() -> Duration`, `() -> i64` | `/clock:ro` (`KD4201`) | `CLOCK_MONOTONIC` / `CLOCK_REALTIME` |
+| `rand.fill` | `([]mut u8) -> !usize` | `/rand:ro` | Fill the entire destination from the OS random source. Discard the buffer on error. |
 | `rand.u64` | `() -> u64` | `/rand:ro` (`KD4201`) | Linux x86-64 `SYS_getrandom` with `/dev/urandom` fallback |
 | `str.slice` / `str.split_line` | `(s, start, end) -> str`, `(s, off) -> str` | Pure | Clamped zero-copy views (`\r\n`/`\n`/EOF) |
 | `str.from_bytes` / `s.bytes()` | `([]u8) -> str`, `() -> []u8` | Pure | Zero-copy conversion preserving `ArenaDepth` (`b.as_str()` alias on `[]u8`) |
 | `println` / `print` / `eprintln` / `eprint` | `("{path}: {lines}", ...)` or `("{}", args...)` | Pure | Zero-alloc compile-time `{expr}` interpolation & `{}` formatting (`{{`/`}}` escapes, `0` malloc) |
+
+Socket addresses use numeric IPv4 or bracketed IPv6 with a decimal port, such as `127.0.0.1:80` or `[::1]:80`. Bind port zero to request an ephemeral port. Use a 64-byte address buffer and pass only the returned bytes back to a dial or send call. Timeouts use milliseconds. Socket operations and `rand.fill` are forbidden in realtime functions. Freestanding C23 and WASM32 return error 95 for these operations without a host implementation.
+
+For `net.poll`, supply one event mask per descriptor and room for at least that many outputs. On Linux, use 1 for readable and 4 for writable. The output can also contain error or hangup bits. A fiber yields between readiness checks. Other fibers must keep the polled descriptors open until the wait returns.
+
+### Byte buffers and web protocols
+
+- `std.text` writers return the next byte offset or `text.Bad()` on failure. Discard partial output on failure. Standard Base64 uses padding. Base64url omits padding. `UrlDecode` preserves literal plus signs and `FormDecode` treats them as spaces.
+- `std.crypto` exposes streaming and one-shot SHA-1 for the WebSocket handshake. Use `HmacSha256` for authentication. `ConstTimeEq` treats lengths as public and visits every byte of equal-length inputs.
+- `x.web.Parse` returns a message with offsets into the supplied HTTP/1.1 bytes. State 0 needs more input, 1 consumes `used` bytes and −1 signals an error. Pass true for a response to HEAD. Call `ParseEOF` on connection close. `Unchunk` accepts the body starting at `body`. `Status`, `Security`, `Cookie`, `Body` and `Chunk` compose responses in caller-owned storage.
+- `WsEncode` and `WsDecode` handle complete unfragmented frames. Clients supply a fresh four-byte mask from `rand.fill` for each frame. Servers pass an empty mask and require masked input. `SseNext` uses a cursor over a growing buffer. Keep the input and output storage across calls.
+- `GsxmBegin` writes a 24-byte version 1 mailbox header followed by the island name and patch count. Add patches with `GsxmAppend` and submit the batch once. Read with `GsxmOpen` and `GsxmNext` until the latter returns 0. Reject −1.
+- `SignSession` and `SignCsrf` take a key of at least 32 bytes, a 16-byte session ID and an exclusive expiry in UTC Unix seconds. Each produces a 76-byte token. `OpenSession` verifies the signature and expiry. `VerifyCsrf` also checks the session ID. The tokens authenticate their contents without encrypting them.
 
 Verified in `emit/c23/os_io_test.go` (`17/17` `-race` PASS): **`11,712 B` static ELF**, `allocates: null`, `-O0 == -O3` (`61 B` stdout). `frontend/sema.go` also allows direct `Result` forwarding (`return fs.write_file(p, data)` inside `!usize`).
 
@@ -343,6 +414,8 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 ---
 
 ## 7. Multi-Target Toolchain & CLI (`cmd/kuda`)
+
+[Testing and profiling](PROFILING.md) covers named benchmarks, `@bench`, `@performance`, `@realtime`, coverage, CPU profiles, allocation counters and regression checks. A named benchmark is a private entry. Its optional `&mut Bench` handle supplies the calibrated iteration count `N` and the methods `ResetTimer()`, `StopTimer()` and `Consume(value)`.
 
 ```text
 .kd Source ──► grammar/kuda.bin (24.5 KiB, GLR=0, taproot/walk + overlay)
