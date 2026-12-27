@@ -918,6 +918,7 @@ type EnumVariant struct {
 	PayloadFields []FieldLayout `json:"payload_fields,omitempty"` // record variant
 	PayloadSize   uint32        `json:"payload_size,omitempty"`
 	PayloadAlign  uint32        `json:"payload_align,omitempty"`
+	tupleFields   []FieldLayout
 }
 
 // EnumDef represents an unboxed tagged union or C-like enum.
@@ -957,12 +958,14 @@ func (e *EnumDef) ComputeLayout(ptrSize uint32, structs map[string]*StructDef, e
 			e.HasPayload = true
 			var off uint32
 			var va uint32 = 1
-			for _, pt := range v.PayloadTypes {
+			v.tupleFields = make([]FieldLayout, len(v.PayloadTypes))
+			for j, pt := range v.PayloadTypes {
 				ps, pa, pok := TypeSizeAlign(pt, ptrSize, structs, enums)
 				if !pok {
-					return fmt.Errorf("enum %s::%s: cannot compute layout of payload %s", e.Name, v.Name, pt)
+					return fmt.Errorf("enum %s.%s: cannot compute layout of payload %s", e.Name, v.Name, pt)
 				}
 				off = AlignUp(off, pa)
+				v.tupleFields[j] = FieldLayout{Name: fmt.Sprintf("f%d", j), Type: pt, Offset: off, Size: ps, Align: pa}
 				off += ps
 				if pa > va {
 					va = pa
@@ -978,7 +981,7 @@ func (e *EnumDef) ComputeLayout(ptrSize uint32, structs map[string]*StructDef, e
 				pf := &v.PayloadFields[j]
 				ps, pa, pok := TypeSizeAlign(pf.Type, ptrSize, structs, enums)
 				if !pok {
-					return fmt.Errorf("enum %s::%s.%s: cannot compute layout of %s", e.Name, v.Name, pf.Name, pf.Type)
+					return fmt.Errorf("enum %s.%s.%s: cannot compute layout of %s", e.Name, v.Name, pf.Name, pf.Type)
 				}
 				off = AlignUp(off, pa)
 				pf.Offset = off
@@ -1007,7 +1010,7 @@ func (e *EnumDef) ComputeLayout(ptrSize uint32, structs map[string]*StructDef, e
 		return nil
 	}
 	e.Align = maxU32(tagA, maxPayAlign)
-	payOff := AlignUp(tagS, maxPayAlign)
+	payOff := e.PayloadOffset()
 	e.Size = AlignUp(payOff+maxPaySize, e.Align)
 	return nil
 }

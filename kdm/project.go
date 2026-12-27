@@ -235,34 +235,23 @@ func (c *mirLowerCtx) matchText(binding IslandBinding, subject ir.Expr) (ir.Expr
 	local := &ir.LocalGet{LocalID: 0, Ty: subject.Type()}
 	sw := &ir.Switch{Scrutinee: &ir.TagOf{Val: local, Ty: ir.Type{Kind: ed.Repr}}}
 	fn.Body = []ir.Stmt{&ir.LocalSet{LocalID: 0, Val: subject}, sw}
-	structs := map[string]*ir.StructDef{}
-	enums := map[string]*ir.EnumDef{}
-	for _, def := range mod.Structs {
-		structs[def.Name] = def
-	}
-	for _, def := range mod.Enums {
-		enums[def.Name] = def
-	}
 	for _, arm := range node.Arms {
 		variant := ed.ByName[arm.Variant]
 		sub := *c
 		sub.locals = map[string]localInfo{}
 		var body []ir.Stmt
-		var offset uint32
+		fields := variant.Members()
 		for i, name := range arm.BindVars {
-			t := variant.PayloadTypes[i]
-			size, align, ok := ir.TypeSizeAlign(t, 4, structs, enums)
-			if !ok {
+			if i >= len(fields) {
 				return nil, fmt.Errorf("unknown match payload layout for %s", name)
 			}
-			offset = ir.AlignUp(offset, align)
-			union := &ir.FieldGet{Base: local, Field: "payload", Offset: ir.AlignUp(ed.TagSize, variant.PayloadAlign), Ty: t}
+			t, offset := fields[i].Type, fields[i].Offset
+			union := &ir.FieldGet{Base: local, Field: "payload", Offset: ed.PayloadOffset(), Ty: t}
 			data := &ir.FieldGet{Base: union, Field: variant.Name, Ty: t}
 			id := len(fn.Locals)
 			fn.Locals = append(fn.Locals, ir.Local{ID: id, Name: name, Type: t})
 			sub.locals[name] = localInfo{id: id, ty: t}
 			body = append(body, &ir.LocalSet{LocalID: id, Val: &ir.FieldGet{Base: data, Field: fmt.Sprintf("f%d", i), Offset: offset, Ty: t}})
-			offset += size
 		}
 		var val ir.Expr
 		if len(arm.Body) == 1 {

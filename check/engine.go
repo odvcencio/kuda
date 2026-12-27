@@ -1694,6 +1694,55 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		return sig.Result.String()
 	}
 
+	variant := func(e *ExprHIR, ed *DeclHIR, expected string) string {
+		if ed == nil || ed.Kind != KindEnum {
+			emit("KD2004", e.Line, e.Col, "cannot infer enum type for contextual variant ."+e.Name, "add a type annotation or qualify the variant")
+			return ""
+		}
+		result := ed.Name
+		var params map[string]bool
+		var bindings map[string]string
+		base, args := splitGenericType(expandTypeAlias(fi, unwrapResultOpt(expected), resolveScope))
+		if shortPkgName(base) == ed.Name {
+			result = expected
+			if len(args) > 0 && len(args) == len(ed.TypeParams) {
+				params = makeTypeParamSet(ed.TypeParams)
+				bindings = make(map[string]string, len(args))
+				for i, p := range ed.TypeParams {
+					bindings[p] = args[i]
+				}
+			}
+		}
+		for _, v := range ed.Variants {
+			if v.Name != e.Name {
+				continue
+			}
+			fields := splitGenericArgs(v.Type)
+			if len(e.Args) != len(fields) {
+				emit("KD2040", e.Line, e.Col, fmt.Sprintf("%s.%s expects %d arguments, got %d", ed.Name, v.Name, len(fields), len(e.Args)), "")
+			}
+			for i, arg := range e.Args {
+				var want string
+				if i < len(fields) {
+					want = fields[i]
+					if params != nil {
+						want = substGenericType(want, params, bindings)
+					}
+				}
+				got := eval(arg, want)
+				if want != "" && got != "" && !compat(want, got, arg) {
+					code := "KD2015"
+					if primitive(want).IsUnit() || primitive(got).IsUnit() {
+						code = "KD2101"
+					}
+					emit(code, arg.Line, arg.Col, fmt.Sprintf("%s.%s expects %s, got %s", ed.Name, v.Name, want, got), "")
+				}
+			}
+			return result
+		}
+		emit("KD2302", e.Line, e.Col, fmt.Sprintf("unknown variant %s.%s", ed.Name, e.Name), "")
+		return result
+	}
 	eval = func(e *ExprHIR, expected string) (ty string) {
 		if e == nil {
 			return "void"
@@ -1771,32 +1820,11 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			return ""
 		case ExprScopedIdent:
 			if e.Scope == "" {
-				if expExp := expandTypeAlias(fi, unwrapResultOpt(expected), resolveScope); expExp != "" {
-					if ed, ok := resolveTypeDecl(fi, expExp, resolveScope); ok && ed.Kind == KindEnum {
-						for _, v := range ed.Variants {
-							if v.Name == e.Name {
-								return expected
-							}
-						}
-						emit("KD2003", e.Line, e.Col, fmt.Sprintf("enum %s has no variant %q", ed.Name, e.Name), "")
-						return expected
-					}
-				}
-				return expected
+				ed, _ := resolveTypeDecl(fi, expandTypeAlias(fi, unwrapResultOpt(expected), resolveScope), resolveScope)
+				return variant(e, ed, expected)
 			}
 			if ed, ok := resolveTypeDecl(fi, e.Scope, resolveScope); ok && ed.Kind == KindEnum {
-				for _, v := range ed.Variants {
-					if v.Name == e.Name {
-						if expExp := expandTypeAlias(fi, unwrapResultOpt(expected), resolveScope); expExp != "" {
-							if eb, _ := splitGenericType(expExp); shortPkgName(eb) == ed.Name {
-								return expected
-							}
-						}
-						return ed.Name
-					}
-				}
-				emit("KD2003", e.Line, e.Col, fmt.Sprintf("enum %s has no variant %q", ed.Name, e.Name), "")
-				return ed.Name
+				return variant(e, ed, expected)
 			}
 			if cd, ok := resolveScope(fi, e.Scope, e.Name); ok {
 				return cd.ExplicitRet
@@ -1863,18 +1891,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			if chainScope, ok := exprDotChain(e.Left); ok {
 				if _, inLocal := scope[firstDotSegment(chainScope)]; !inLocal {
 					if ed, ok2 := resolveTypeDecl(fi, chainScope, resolveScope); ok2 && ed.Kind == KindEnum {
-						for _, v := range ed.Variants {
-							if v.Name == e.Name {
-								if expExp := expandTypeAlias(fi, unwrapResultOpt(expected), resolveScope); expExp != "" {
-									if eb, _ := splitGenericType(expExp); shortPkgName(eb) == ed.Name {
-										return expected
-									}
-								}
-								return ed.Name
-							}
-						}
-						emit("KD2003", e.Line, e.Col, fmt.Sprintf("enum %s has no variant %q", ed.Name, e.Name), "")
-						return ed.Name
+						return variant(e, ed, expected)
 					}
 					if cd, ok2 := resolveScope(fi, chainScope, e.Name); ok2 && (cd.Kind == KindConst || cd.Kind == KindGlobal) {
 						return cd.ExplicitRet
@@ -2036,6 +2053,10 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		case ExprTry:
 			return unwrapResultOpt(eval(e.Left, ""))
 		case ExprCall:
+			if e.Op == "variant" {
+				ed, _ := resolveTypeDecl(fi, expandTypeAlias(fi, unwrapResultOpt(expected), resolveScope), resolveScope)
+				return variant(e, ed, expected)
+			}
 			// 1. Dotted module/enum/builtin call vs method call on value/handle receiver:
 			callScope := e.Scope
 			if e.Op == "." {
@@ -2190,15 +2211,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			// 3. Enum.Variant(payload) constructor call:
 			if callScope != "" {
 				if ed, ok := resolveTypeDecl(fi, callScope, resolveScope); ok && ed.Kind == KindEnum {
-					for _, arg := range e.Args {
-						_ = eval(arg, "")
-					}
-					if expExp := expandTypeAlias(fi, unwrapResultOpt(expected), resolveScope); expExp != "" {
-						if eb, _ := splitGenericType(expExp); shortPkgName(eb) == ed.Name {
-							return expected
-						}
-					}
-					return ed.Name
+					return variant(e, ed, expected)
 				}
 			}
 			// 4. Declared workspace or embedded stdlib function:
@@ -2518,11 +2531,22 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				var saved []savedLocal
 				if len(binds) > 0 && ed != nil && ed.Kind == KindEnum {
 					for _, v := range ed.Variants {
-						if v.Name == arm.Variant && v.Type != "" {
+						if v.Name == arm.Variant {
 							payloads := splitGenericArgs(v.Type)
+							if len(binds) > len(payloads) {
+								emit("KD2040", arm.Line, arm.Col, "too many bindings for "+ed.Name+"."+v.Name, "")
+								break
+							}
 							for i, bname := range binds {
-								if i >= len(payloads) {
-									break
+								if bname == "_" {
+									continue
+								}
+								if len(v.PayloadNames) != 0 {
+									i = slices.Index(v.PayloadNames, bname)
+									if i < 0 {
+										emit("KD2302", arm.Line, arm.Col, "unknown field "+bname+" in "+ed.Name+"."+v.Name, "")
+										continue
+									}
 								}
 								pt := payloads[i]
 								if enumTPSet != nil {

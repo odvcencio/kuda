@@ -308,7 +308,11 @@ func (g *compiler) addr(x ir.Expr) {
 				if en == nil {
 					g.fail("unknown enum %s", t)
 				}
-				off := uint64(ir.AlignUp(en.TagSize, en.Align)) + uint64(variant.Offset) + uint64(v.Offset)
+				field, ok := en.Member(variant.Field, v.Field)
+				if !ok {
+					g.fail("unknown field %s.%s.%s", t, variant.Field, v.Field)
+				}
+				off := uint64(en.PayloadOffset()) + uint64(field.Offset)
 				if off+uint64(g.size(v.Ty)) > uint64(g.size(t)) {
 					g.fail("invalid payload field %s.%s", t, v.Field)
 				}
@@ -502,23 +506,16 @@ func (g *compiler) variant(v *ir.MakeEnum, out int) {
 	if !ok {
 		g.fail("unknown variant %s", v.Variant)
 	}
-	offset := int(ir.AlignUp(en.TagSize, en.Align))
+	members := desc.Members()
+	if len(v.Payload) != len(members) {
+		g.fail("wrong number of fields for %s", v.Variant)
+	}
 	for i, arg := range v.Payload {
-		var t ir.Type
-		switch {
-		case i < len(desc.PayloadTypes):
-			t = desc.PayloadTypes[i]
-		case i < len(desc.PayloadFields):
-			t = desc.PayloadFields[i].Type
-		default:
-			g.fail("unexpected payload for %s", v.Variant)
-		}
-		size, al := g.alignSize(t)
-		offset = round(offset, al)
-		if offset+size > int(en.Size) {
+		f := members[i]
+		off := int(en.PayloadOffset()) + int(f.Offset)
+		if off+int(f.Size) > int(en.Size) {
 			g.fail("invalid layout for %s", v.Variant)
 		}
-		g.assign(arg, out+offset, t)
-		offset += size
+		g.assign(arg, out+off, f.Type)
 	}
 }

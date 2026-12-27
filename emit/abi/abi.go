@@ -126,47 +126,10 @@ func buildLayoutCtx(mod *ir.Module) (*layoutCtx, error) {
 	if pkg == "" {
 		pkg = "kuda_module"
 	}
-	eMap := make(map[string]*ir.EnumDef, len(mod.Enums))
-	enums := make([]*ir.EnumDef, 0, len(mod.Enums))
-	for _, ed := range mod.Enums {
-		if ed == nil {
-			continue
-		}
-		cp := cloneEnumDef(ed)
-		if err := cp.ComputeLayout(8, nil, nil); err != nil {
-			return nil, fmt.Errorf("abi: enum %s: %w", cp.Name, err)
-		}
-		eMap[cp.Name] = cp
-		enums = append(enums, cp)
+	layout, err := ir.LayoutForTarget(mod, 8)
+	if err != nil {
+		return nil, fmt.Errorf("abi: %w", err)
 	}
-
-	sMap := make(map[string]*ir.StructDef, len(mod.Structs))
-	structs := make([]*ir.StructDef, 0, len(mod.Structs))
-	for _, sd := range mod.Structs {
-		if sd == nil {
-			continue
-		}
-		cp := cloneStructDef(sd)
-		sMap[cp.Name] = cp
-		structs = append(structs, cp)
-	}
-
-	// Two layout passes resolve nested struct/payload-enum references cleanly.
-	for pass := 0; pass < 2; pass++ {
-		for _, sd := range structs {
-			if err := sd.ComputeLayout(8, sMap, eMap); err != nil && pass == 1 {
-				return nil, fmt.Errorf("abi: struct %s: %w", sd.Name, err)
-			}
-		}
-		for _, ed := range enums {
-			if ed.HasPayload {
-				if err := ed.ComputeLayout(8, sMap, eMap); err != nil && pass == 1 {
-					return nil, fmt.Errorf("abi: enum %s: %w", ed.Name, err)
-				}
-			}
-		}
-	}
-
 	funcs := make([]*ir.Func, 0, len(mod.Funcs))
 	for _, fn := range mod.Funcs {
 		if fn == nil || fn.IsTest || fn.IsVerify {
@@ -179,10 +142,10 @@ func buildLayoutCtx(mod *ir.Module) (*layoutCtx, error) {
 
 	return &layoutCtx{
 		pkg:     pkg,
-		structs: structs,
-		enums:   enums,
-		sMap:    sMap,
-		eMap:    eMap,
+		structs: layout.Structs,
+		enums:   layout.Enums,
+		sMap:    layout.StructByName,
+		eMap:    layout.EnumByName,
 		funcs:   funcs,
 	}, nil
 }
@@ -214,45 +177,4 @@ func sanitizeIdent(s string) string {
 		return "kuda_abi"
 	}
 	return out
-}
-
-func cloneStructDef(sd *ir.StructDef) *ir.StructDef {
-	cp := *sd
-	cp.ByName = nil
-	if len(sd.Fields) > 0 {
-		cp.Fields = make([]ir.FieldLayout, len(sd.Fields))
-		for i, f := range sd.Fields {
-			fc := f
-			if len(f.DefaultBytes) > 0 {
-				fc.DefaultBytes = append([]byte(nil), f.DefaultBytes...)
-			}
-			cp.Fields[i] = fc
-		}
-	}
-	if len(sd.Derives) > 0 {
-		cp.Derives = append([]string(nil), sd.Derives...)
-	}
-	return &cp
-}
-
-func cloneEnumDef(ed *ir.EnumDef) *ir.EnumDef {
-	cp := *ed
-	cp.ByName = nil
-	if len(ed.Variants) > 0 {
-		cp.Variants = make([]ir.EnumVariant, len(ed.Variants))
-		for i, v := range ed.Variants {
-			vc := v
-			if len(v.PayloadTypes) > 0 {
-				vc.PayloadTypes = append([]ir.Type(nil), v.PayloadTypes...)
-			}
-			if len(v.PayloadFields) > 0 {
-				vc.PayloadFields = append([]ir.FieldLayout(nil), v.PayloadFields...)
-			}
-			cp.Variants[i] = vc
-		}
-	}
-	if len(ed.Derives) > 0 {
-		cp.Derives = append([]string(nil), ed.Derives...)
-	}
-	return &cp
 }

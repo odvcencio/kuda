@@ -27,6 +27,30 @@ func corpus(t *testing.T) []program {
 		t.Fatal("missing std.core")
 	}
 	return []program{
+		{"record_payload", "i64", `enum Message { Move { id: u32, count: i64 }, Done }
+func read(v: Message) -> i64 {
+    return match v { .Move{count,id} => count + (id as i64), .Done => 0, };
+}`, `let a: Message = .Move(7, x)
+ return read(a)`, 10},
+		{"nested_payload", "i64", `enum Leaf { Empty, Tiny(u8), Wide(i64) }
+enum Tree { None, One(Leaf), Pair(i64,Leaf) }
+func count(v: Leaf) -> i64 {
+    return match v { .Empty => 0, .Tiny(n) => n as i64, .Wide(n) => n, };
+}
+func sum(v: Tree) -> i64 {
+    return match v { .None => 0, .One(l) => count(l), .Pair(n,l) => n + count(l), };
+}`, `let v: Tree = .Pair(x, .Tiny(9))
+ return sum(v) + sum(.One(.Wide(92)))`, 104},
+		{"generic_payload", "i64", `enum Either<L,R> { Left(L), Right(R) }
+func read(v: Either<u8,i64>) -> i64 {
+    return match v { .Left(n)=> n as i64, .Right(n)=>n, };
+}`, `let left: Either<u8,i64> = .Left(7)
+ return read(left) + read(.Right(x))`, 10},
+		{"mixed_payload", "i64", `enum Mixed { Empty, Tiny(u8), Wide(i64), Pair(u8,u32) }
+func sample(v: Mixed) -> i64 {
+    return match v { .Empty => 0, .Tiny(n) => n as i64, .Wide(n) => n, .Pair(a,b) => (a as i64)+(b as i64), };
+}`, `let v: Mixed = .Pair(7, 12345)
+ return sample(.Tiny(35)) + sample(v) + sample(.Wide(x))`, 12390},
 		{"signed", "i64", "", `let n = -x - 14
  return (n / 5) * 100 + (n % 5) * 10 + (n >> 2)`, ^uint64(324)},
 		{"negative_literal", "i64", "", `return -17`, ^uint64(16)},

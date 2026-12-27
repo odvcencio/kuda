@@ -142,7 +142,7 @@ func TestEmitABIPolyglotAllTargetsAndDeterminism(t *testing.T) {
 	if err := os.WriteFile(hPath, []byte(hSrc), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"_Static_assert(sizeof(PacketHdr) == 16", "_Static_assert(offsetof(PacketHdr, order_id) == 8", "_Static_assert(sizeof(TradeTick) == 24", "extern int64_t compute_fee("} {
+	for _, want := range []string{"KD_ABI_ASSERT(sizeof(PacketHdr) == 16", "KD_ABI_ASSERT(offsetof(PacketHdr, order_id) == 8", "KD_ABI_ASSERT(sizeof(TradeTick) == 24", "extern int64_t compute_fee("} {
 		if !strings.Contains(hSrc, want) {
 			t.Fatalf("C header missing %q:\n%s", want, hSrc)
 		}

@@ -77,34 +77,11 @@ func EmitArtifact(rawMod *ir.Module, opts ...Options) (*Artifact, error) {
 
 	mod := rawMod.DCE(ir.TargetWasm32, opt.OnlyExports...)
 
-	// Build deep-copied struct and enum lookup tables with ptrSize=4 layouts
-	// computed unconditionally so EmitArtifact never mutates shared caller memory
-	// and remains 100% concurrency-safe under -race across multi-target builds.
-	structs := make(map[string]*ir.StructDef, len(mod.Structs))
-	enums := make(map[string]*ir.EnumDef, len(mod.Enums))
-	for _, ed := range mod.Enums {
-		cp := cloneEnumDef(ed)
-		_ = cp.ComputeLayout(4, nil, nil)
-		enums[cp.Name] = cp
+	layout, err := ir.LayoutForTarget(mod, 4)
+	if err != nil {
+		return nil, fmt.Errorf("wasm32: %w", err)
 	}
-	// Pre-populate struct copies, then run two layout passes to resolve nested structs.
-	structOrder := make([]*ir.StructDef, 0, len(mod.Structs))
-	for _, sd := range mod.Structs {
-		cp := cloneStructDef(sd)
-		structs[cp.Name] = cp
-		structOrder = append(structOrder, cp)
-	}
-	for pass := 0; pass < 2; pass++ {
-		for _, cp := range structOrder {
-			_ = cp.ComputeLayout(4, structs, enums)
-		}
-		for _, ed := range mod.Enums {
-			if ed.HasPayload {
-				_ = enums[ed.Name].ComputeLayout(4, structs, enums)
-			}
-		}
-	}
-
+	structs, enums := layout.StructByName, layout.EnumByName
 	dataBase := mod.DataBase
 	if dataBase == 0 {
 		dataBase = ir.DefaultDataBase
@@ -561,47 +538,6 @@ func writeSLEB(out *bytes.Buffer, v int64) {
 			break
 		}
 	}
-}
-
-func cloneStructDef(sd *ir.StructDef) *ir.StructDef {
-	cp := *sd
-	cp.ByName = nil
-	if len(sd.Fields) > 0 {
-		cp.Fields = make([]ir.FieldLayout, len(sd.Fields))
-		for i, f := range sd.Fields {
-			fc := f
-			if len(f.DefaultBytes) > 0 {
-				fc.DefaultBytes = append([]byte(nil), f.DefaultBytes...)
-			}
-			cp.Fields[i] = fc
-		}
-	}
-	if len(sd.Derives) > 0 {
-		cp.Derives = append([]string(nil), sd.Derives...)
-	}
-	return &cp
-}
-
-func cloneEnumDef(ed *ir.EnumDef) *ir.EnumDef {
-	cp := *ed
-	cp.ByName = nil
-	if len(ed.Variants) > 0 {
-		cp.Variants = make([]ir.EnumVariant, len(ed.Variants))
-		for i, v := range ed.Variants {
-			vc := v
-			if len(v.PayloadTypes) > 0 {
-				vc.PayloadTypes = append([]ir.Type(nil), v.PayloadTypes...)
-			}
-			if len(v.PayloadFields) > 0 {
-				vc.PayloadFields = append([]ir.FieldLayout(nil), v.PayloadFields...)
-			}
-			cp.Variants[i] = vc
-		}
-	}
-	if len(ed.Derives) > 0 {
-		cp.Derives = append([]string(nil), ed.Derives...)
-	}
-	return &cp
 }
 
 // HostMathModule supplies operations missing from the Wasm instruction set.
