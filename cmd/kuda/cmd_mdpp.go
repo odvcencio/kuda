@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"github.com/odvcencio/kuda/frontend"
-	"m31labs.dev/mdpp"
+	"github.com/odvcencio/kuda/internal/mdppdoc"
 )
 
 func cmdMDPP(args []string) (int, error) {
@@ -92,7 +92,7 @@ func cmdMDPPRender(args []string) error {
 	if err != nil {
 		return err
 	}
-	out, err := frontend.RenderMDPP(src, frontend.MDPPRenderOptions{
+	out, err := mdppdoc.Render(src, frontend.MDPPRenderOptions{
 		HeadingIDs:       *headingIDs,
 		UniqueHeadingIDs: *uniqueHeadingIDs,
 		HighlightCode:    true,
@@ -122,7 +122,7 @@ func cmdMDPPFmt(args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	formatted, err := frontend.FormatMDPP(src)
+	formatted, err := mdppdoc.Format(src)
 	if err != nil {
 		return 1, err
 	}
@@ -156,7 +156,7 @@ func cmdMDPPLint(args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	diags, err := frontend.LintMDPP(src)
+	diags, err := mdppdoc.Lint(src)
 	if err != nil {
 		return 1, err
 	}
@@ -191,31 +191,7 @@ func cmdMDPPParse(args []string) error {
 	if err != nil {
 		return err
 	}
-	doc, err := mdpp.Parse(src)
-	if err != nil {
-		return err
-	}
-	type nodeJSON struct {
-		Type     string            `json:"type"`
-		Attrs    map[string]string `json:"attrs,omitempty"`
-		Literal  string            `json:"literal,omitempty"`
-		Line     int               `json:"line,omitempty"`
-		Children []nodeJSON        `json:"children,omitempty"`
-	}
-	var convert func(*mdpp.Node) nodeJSON
-	convert = func(n *mdpp.Node) nodeJSON {
-		out := nodeJSON{
-			Type:    n.Type.String(),
-			Attrs:   n.Attrs,
-			Literal: n.Literal,
-			Line:    n.Range.StartLine,
-		}
-		for _, ch := range n.Children {
-			out.Children = append(out.Children, convert(ch))
-		}
-		return out
-	}
-	raw, err := json.MarshalIndent(convert(doc.Root), "", "  ")
+	raw, err := mdppdoc.ParseJSON(src)
 	if err != nil {
 		return err
 	}
@@ -233,7 +209,7 @@ func cmdMDPPCheckExamples(args []string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		fences, err := frontend.ExtractMDPPKudaFences(raw)
+		fences, err := mdppdoc.ExtractKudaFences(raw)
 		if err != nil {
 			return 1, err
 		}

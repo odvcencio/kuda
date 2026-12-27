@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/internal/mdppdoc"
 )
 
 type docItem struct {
@@ -86,7 +87,7 @@ func cmdDoc(args []string) error {
 		return nil
 	case "mdpp":
 		md := renderDocsMDPP(docs)
-		formatted, ferr := frontend.FormatMDPP([]byte(md))
+		formatted, ferr := mdppdoc.Format([]byte(md))
 		if ferr != nil {
 			return ferr
 		}
@@ -94,7 +95,7 @@ func cmdDoc(args []string) error {
 		return err
 	case "html":
 		md := renderDocsMDPP(docs)
-		rendered, rerr := frontend.RenderMDPP([]byte(md), frontend.MDPPRenderOptions{
+		rendered, rerr := mdppdoc.Render([]byte(md), frontend.MDPPRenderOptions{
 			HeadingIDs:    true,
 			HighlightCode: true,
 		})

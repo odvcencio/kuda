@@ -1,4 +1,4 @@
-package frontend_test
+package mdppdoc_test
 
 import (
 	"context"
@@ -8,19 +8,30 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/odvcencio/gotreesitter/taproot/diag"
 	"github.com/odvcencio/kuda/emit/c23"
 	"github.com/odvcencio/kuda/emit/wasm32"
 	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/internal/mdppdoc"
 )
+
+func hasDiagCode(diags []diag.Diagnostic, code string) bool {
+	for _, d := range diags {
+		if d.Code == code {
+			return true
+		}
+	}
+	return false
+}
 
 func TestMDPPRenderExtractLintFormat(t *testing.T) {
 	const md = "# Kuda Intro\n\nSome **bold** text.\n\n```kuda\npkg demo\nfunc main() -> i32 { return 0 }\n```\n\n```kuda no_check\nnot valid kuda (\n```\n\n```go\npackage main\nfunc main() {}\n```\n"
-	htmlOut, err := frontend.RenderMDPP([]byte(md), frontend.MDPPRenderOptions{
+	htmlOut, err := mdppdoc.Render([]byte(md), frontend.MDPPRenderOptions{
 		HeadingIDs:    true,
 		HighlightCode: true,
 	})
 	if err != nil {
-		t.Fatalf("RenderMDPP: %v", err)
+		t.Fatalf("mdppdoc.Render: %v", err)
 	}
 	if !strings.Contains(htmlOut, `id="kuda-intro"`) {
 		t.Fatalf("missing heading id in output:\n%s", htmlOut)
@@ -33,37 +44,37 @@ func TestMDPPRenderExtractLintFormat(t *testing.T) {
 	}
 
 	// Slides mode.
-	slidesOut, err := frontend.RenderMDPP([]byte("# Slide 1\n\n---\n\n# Slide 2\n"), frontend.MDPPRenderOptions{
+	slidesOut, err := mdppdoc.Render([]byte("# Slide 1\n\n---\n\n# Slide 2\n"), frontend.MDPPRenderOptions{
 		Slides:        true,
 		HeadingIDs:    true,
 		HighlightCode: true,
 	})
 	if err != nil {
-		t.Fatalf("RenderMDPP(slides): %v", err)
+		t.Fatalf("mdppdoc.Render(slides): %v", err)
 	}
 	if !strings.Contains(slidesOut, "Slide 1") || !strings.Contains(slidesOut, "Slide 2") {
 		t.Fatalf("expected both slides in output:\n%s", slidesOut)
 	}
 
-	// ExtractMDPPKudaFences skips no_check and non-kuda fences.
-	fences, err := frontend.ExtractMDPPKudaFences([]byte(md))
+	// ExtractKudaFences skips no_check and non-kuda fences.
+	fences, err := mdppdoc.ExtractKudaFences([]byte(md))
 	if err != nil {
-		t.Fatalf("ExtractMDPPKudaFences: %v", err)
+		t.Fatalf("ExtractKudaFences: %v", err)
 	}
 	if len(fences) != 1 || fences[0].Language != "kuda" || !strings.Contains(fences[0].Source, "func main()") {
 		t.Fatalf("unexpected fences: %+v", fences)
 	}
 
 	// Format & Lint.
-	formatted, err := frontend.FormatMDPP([]byte("# Title\n\nHello   world.\n"))
+	formatted, err := mdppdoc.Format([]byte("# Title\n\nHello   world.\n"))
 	if err != nil {
-		t.Fatalf("FormatMDPP: %v", err)
+		t.Fatalf("Format: %v", err)
 	}
 	if !strings.Contains(string(formatted), "# Title") {
 		t.Fatalf("unexpected formatted output: %q", string(formatted))
 	}
-	if _, err := frontend.LintMDPP([]byte("# Title\n\nHello world.\n")); err != nil {
-		t.Fatalf("LintMDPP: %v", err)
+	if _, err := mdppdoc.Lint([]byte("# Title\n\nHello world.\n")); err != nil {
+		t.Fatalf("Lint: %v", err)
 	}
 
 	// Path traversal and missing file rejection.
