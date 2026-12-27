@@ -666,7 +666,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			t.Fatal(err)
 		}
 		files := corpus[start:]
-		if len(files) != map[string]int{"stdlib": 16, "examples": 17}[root] || root == "examples" && !slices.Contains(files, scene) {
+		if len(files) != map[string]int{"stdlib": 16, "examples": 18}[root] || root == "examples" && !slices.Contains(files, scene) {
 			t.Fatalf("unexpected %s corpus: %v", root, files)
 		}
 		t.Logf("%s %d files", root, len(corpus)-start)
@@ -674,8 +674,9 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 	// Build targets differ. Keep the C object and linked binary gates independent.
 	const workspace = "examples/workspace_demo/main.kd"
 	var checkFailed, lintFailed, warnings, verifyFailed, canonical, exact int
-	nativeEmit := []string{"stdlib/decimal.kd", "stdlib/math3d.kd", "stdlib/pqc.kd", "stdlib/sci.kd"}
-	goLink := []string{workspace, "examples/workspace_demo/math.kd", "examples/kdgrep/main.kd", "examples/concurrent_pipeline.kd", "examples/hello_cell.kd", "examples/phase14_maturity.kd", "examples/primitives_showcase.kd", scene, "examples/systems_showcase.kd", "examples/wc_script.kd"}
+	const kernel = "examples/native_kernel/main.kd"
+	nativeEmit := []string{kernel, "stdlib/decimal.kd", "stdlib/math3d.kd", "stdlib/pqc.kd", "stdlib/sci.kd"}
+	goLink := []string{workspace, kernel, "examples/workspace_demo/math.kd", "examples/kdgrep/main.kd", "examples/concurrent_pipeline.kd", "examples/hello_cell.kd", "examples/phase14_maturity.kd", "examples/primitives_showcase.kd", scene, "examples/systems_showcase.kd", "examples/wc_script.kd"}
 	var lowerFailures, goFailures []string
 	n.stats = make(map[string]*cliMeasurement)
 	g.stats = make(map[string]*cliMeasurement)
@@ -816,7 +817,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			goFailures = append(goFailures, name)
 		}
 	}
-	if checkFailed != 1 || lintFailed != 2 || warnings != 4 || verifyFailed != 8 || canonical != 8 || exact != len(corpus) {
+	if checkFailed != 1 || lintFailed != 2 || warnings != 4 || verifyFailed != 8 || canonical != 9 || exact != len(corpus) {
 		t.Fatalf("unexpected corpus results: check=%d lint=%d warnings=%d verify=%d canonical=%d exact=%d", checkFailed, lintFailed, warnings, verifyFailed, canonical, exact)
 	}
 	t.Logf("agreement on all %d files for check, strict lint and verify (both rejected %d, %d, %d files, %d KD7010)", len(corpus), checkFailed, lintFailed, verifyFailed, warnings)

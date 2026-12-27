@@ -1,0 +1,343 @@
+pkg kudac
+
+// The two instruction writers share MIR traversal, layouts, short circuit
+// rules, a stack calling convention, and the same forward-reference table.
+var kn_offsets: [4096]i32
+var kn_frame: u32
+var kn_function: u32
+var kn_ret: u32
+
+func kn_block_value(t: u32) -> bool {
+    return mir_ty_aggregate(t) || mir_ty_kind(t) == IR_TY_SLICE
+}
+
+func kn_slot(size: u32) -> i32 {
+    if size == 0 || size > KN_LIMIT - kn_frame { kn_failed = true; return 0; }
+    kn_frame = kn_frame + kn_round(size, 16)
+    return -(kn_frame as i32)
+}
+
+func kn_local(id: u32) {
+    if id >= g_ir_loc_count || mir_loc_fn(id) != kn_function { kn_failed = true; return; }
+    kn_frame_addr(kn_offsets[id])
+    if ir_loc_is_param[id] != 0 && kn_block_value(ir_loc_ty[id]) {
+        kn_load(8, false)
+    }
+}
+
+// B holds the base, or the address of a slice descriptor. Check the full
+// unsigned index in A before applying the stride. A negative index also
+// fails this unsigned comparison.
+func kn_element(base: u32, size: u32, check: bool) {
+    let slice = mir_ty_kind(base) == IR_TY_SLICE
+    if !slice && mir_ty_kind(base) != IR_TY_ARRAY { kn_failed = true; return; }
+    if size == 0 || size > KN_LIMIT { kn_failed = true; return; }
+    if kn_arm {
+        if check {
+            if slice { kn_word(0xf9400422u32); }
+            else { kn_imm(2, ir_ty_len[base] as u64); }
+            kn_word(0xeb02001fu32)
+            kn_word(0x54000043u32)
+            kn_trap()
+        }
+        if slice { kn_word(0xf9400021u32); }
+        if size != 1 {
+            kn_imm(2, size as u64)
+            kn_word(0x9b027c00u32)
+        }
+    } else {
+        if check {
+            if slice { kn_x3(0x48, 0x3b, 0x41); kn_byte(8); }
+            else { kn_x2(0x48, 0x3d); kn_word(ir_ty_len[base]); }
+            kn_x2(0x72, 2)
+            kn_trap()
+        }
+        if slice { kn_x3(0x48, 0x8b, 0x09); }
+        if size != 1 { kn_x3(0x48, 0x69, 0xc0); kn_word(size); }
+    }
+    kn_add()
+}
+
+func kn_address(ex: u32, depth: u32) {
+    if kn_failed || ex >= g_ir_ex_count || depth >= 64 { kn_failed = true; return; }
+    let kind = ir_ex_kind[ex]
+    let obj = ir_ex_lhs[ex]
+    if kind == IR_EXPR_LOCAL { kn_local(obj); }
+    else if kind == IR_EXPR_GLOBAL { kn_global_addr(obj); }
+    else if kind == IR_EXPR_FIELD {
+        let field = ir_ex_op[ex]
+        if field >= g_ir_field_count || mir_ty_kind(mir_ex_ty(obj)) != IR_TY_STRUCT {
+            kn_failed = true
+            return
+        }
+        kn_expr(obj, depth + 1)
+        kn_add_offset(ir_field_offset[field])
+    } else if kind == IR_EXPR_INDEX {
+        kn_expr(obj, depth + 1)
+        kn_push()
+        kn_as(ir_ex_rhs[ex], IR_TY_U64, depth + 1)
+        kn_pop_b()
+        kn_element(mir_ex_ty(obj), mir_ty_size(ir_ex_ty[ex]), ir_ex_check_elided[ex] == 0)
+    } else { kn_failed = true; }
+}
+
+func kn_as(ex: u32, t: u32, depth: u32) {
+    if ex >= g_ir_ex_count || t >= g_ir_ty_count { kn_failed = true; return; }
+    let src = mir_ex_ty(ex)
+    if kn_block_value(src) || kn_block_value(t) || src == IR_TY_VOID || t == IR_TY_VOID {
+        kn_failed = true
+        return
+    }
+    kn_expr(ex, depth)
+    kn_cast(src, t)
+}
+
+// A holds the destination address. Save it while computing the right
+// side. A fixed array coerces to a borrowed slice only at a typed use.
+func kn_assign(t: u32, ex: u32, depth: u32) {
+    if ex >= g_ir_ex_count || depth >= 64 || kn_failed { kn_failed = true; return; }
+    let src = mir_ex_ty(ex)
+    kn_push()
+    if !kn_block_value(t) {
+        kn_as(ex, t, depth)
+        kn_pop_b()
+        kn_store(mir_ty_size(t))
+    } else if ir_ex_kind[ex] == IR_EXPR_ZERO {
+        kn_pop_b()
+        kn_copy(mir_ty_size(t), true)
+    } else if mir_ty_kind(t) == IR_TY_SLICE && mir_ty_kind(src) == IR_TY_ARRAY && mir_ty_elem(t) == mir_ty_elem(src) {
+        kn_expr(ex, depth)
+        kn_pop_b()
+        kn_store(8)
+        kn_imm(0, ir_ty_len[src] as u64)
+        if kn_arm { kn_word(0xf9000420u32); }
+        else { kn_x3(0x48, 0x89, 0x41); kn_byte(8); }
+    } else if src == t {
+        kn_expr(ex, depth)
+        kn_pop_b()
+        kn_copy(mir_ty_size(t), false)
+    } else { kn_failed = true; }
+}
+
+// Take a snapshot of each aggregate as the argument is evaluated. A
+// slice copy retains the borrowed payload but owns its two-word header.
+func kn_call(ex: u32, depth: u32) {
+    let id = ir_ex_op[ex]
+    let argc = mir_ex_arg_count(ex)
+    if id >= g_ir_fn_count || argc != mir_fn_param_count(id) || argc > IR_MAX_ARGS_PER_CALL {
+        kn_failed = true
+        return
+    }
+    for i in 0..argc {
+        let arg = mir_ex_arg(ex, i as u32)
+        let ty = mir_loc_ty(mir_fn_param(id, i as u32))
+        if kn_block_value(ty) {
+            let slot = kn_slot(mir_ty_size(ty))
+            kn_frame_addr(slot)
+            kn_assign(ty, arg, depth + 1)
+            kn_frame_addr(slot)
+        } else { kn_as(arg, ty, depth + 1); }
+        kn_push()
+    }
+    let ret = mir_fn_ret_ty(id)
+    var count = argc
+    var result: i32 = 0
+    if mir_ty_aggregate(ret) {
+        result = kn_slot(mir_ty_size(ret))
+        kn_frame_addr(result)
+        kn_push()
+        count = count + 1
+    }
+    kn_branch(KN_CALL, id)
+    kn_drop(count * 16)
+    if mir_ty_aggregate(ret) { kn_frame_addr(result); }
+}
+
+func kn_expr(ex: u32, depth: u32) {
+    if kn_failed || ex >= g_ir_ex_count || depth >= 64 { kn_failed = true; return; }
+    let k = ir_ex_kind[ex]
+    let t = ir_ex_ty[ex]
+    let op = ir_ex_op[ex]
+    let l = ir_ex_lhs[ex]
+    let r = ir_ex_rhs[ex]
+    let d = depth + 1
+    if k == IR_EXPR_INT || k == IR_EXPR_BOOL || k == IR_EXPR_FLOAT {
+        kn_const(t, ir_ex_ival[ex], op as i32)
+    } else if k == IR_EXPR_LOCAL || k == IR_EXPR_GLOBAL || k == IR_EXPR_FIELD || k == IR_EXPR_INDEX {
+        kn_address(ex, depth)
+        if !kn_block_value(t) { kn_load(mir_ty_size(t), mir_ty_signed(t)); }
+    } else if k == IR_EXPR_ZERO {
+        if kn_block_value(t) {
+            let slot = kn_slot(mir_ty_size(t))
+            kn_frame_addr(slot)
+            kn_assign(t, ex, d)
+            kn_frame_addr(slot)
+        } else { kn_imm(0, 0); }
+    } else if k == IR_EXPR_LEN {
+        let obj = mir_ex_ty(l)
+        kn_expr(l, d)
+        if mir_ty_kind(obj) == IR_TY_ARRAY { kn_imm(0, ir_ty_len[obj] as u64); }
+        else if mir_ty_kind(obj) == IR_TY_SLICE { kn_add_offset(8); kn_load(8, false); }
+        else { kn_failed = true; }
+    } else if k == IR_EXPR_CAST {
+        kn_as(l, t, d)
+    } else if k == IR_EXPR_UNOP {
+        if op >= 188 && op <= 191 { kn_expr(l, d); }
+        else { kn_as(l, t, d); kn_unary(op, t); }
+    } else if k == IR_EXPR_BINOP {
+        if op == IR_OP_LAND || op == IR_OP_LOR {
+            let done = kn_new_label()
+            kn_as(l, IR_TY_BOOL, d)
+            if op == IR_OP_LAND { kn_branch(KN_ZERO, done); }
+            else { kn_branch(KN_NONZERO, done); }
+            kn_as(r, IR_TY_BOOL, d)
+            kn_mark(done)
+        } else {
+            var operand = t
+            if op >= IR_OP_EQ && op <= IR_OP_GE { operand = mir_ex_ty(l) }
+            kn_as(l, operand, d)
+            kn_push()
+            kn_as(r, operand, d)
+            kn_pair()
+            if mir_ty_float(operand) { kn_float_op(op, operand); }
+            else { kn_int_op(op, operand); }
+        }
+    } else if k == IR_EXPR_CALL { kn_call(ex, d); }
+    else { kn_failed = true; }
+}
+
+func kn_block(head: u32, depth: u32, stop: u32, again: u32) {
+    if depth >= 64 { kn_failed = true; return; }
+    var cur = head
+    var count: u32 = 0
+    while cur < g_ir_st_count && !kn_failed {
+        count = count + 1
+        if count > IR_MAX_STMTS { kn_failed = true; return; }
+        let k = ir_st_kind[cur]
+        let ex = ir_st_expr[cur]
+        let dst = ir_st_target[cur]
+        if k == IR_STMT_LET || k == IR_STMT_SET {
+            kn_local(dst)
+            kn_assign(mir_loc_ty(dst), ex, 0)
+        } else if k == IR_STMT_GLOBAL_SET {
+            kn_global_addr(dst)
+            kn_assign(mir_glob_ty(dst), ex, 0)
+        } else if k == IR_STMT_FIELD_SET || k == IR_STMT_INDEX_SET || k == IR_STMT_MEMCPY {
+            kn_address(dst, 0)
+            kn_assign(mir_ex_ty(dst), ex, 0)
+        } else if k == IR_STMT_IF {
+            let other = kn_new_label()
+            kn_as(ex, IR_TY_BOOL, 0)
+            kn_branch(KN_ZERO, other)
+            kn_block(ir_st_then[cur], depth + 1, stop, again)
+            if ir_st_else[cur] < g_ir_st_count {
+                let done = kn_new_label()
+                kn_branch(KN_JUMP, done)
+                kn_mark(other)
+                kn_block(ir_st_else[cur], depth + 1, stop, again)
+                kn_mark(done)
+            } else { kn_mark(other); }
+        } else if k == IR_STMT_WHILE {
+            let start = kn_new_label()
+            let done = kn_new_label()
+            kn_mark(start)
+            kn_as(ex, IR_TY_BOOL, 0)
+            kn_branch(KN_ZERO, done)
+            kn_block(ir_st_then[cur], depth + 1, done, start)
+            kn_branch(KN_JUMP, start)
+            kn_mark(done)
+        } else if k == IR_STMT_BREAK { kn_branch(KN_JUMP, stop); }
+        else if k == IR_STMT_CONTINUE { kn_branch(KN_JUMP, again); }
+        else if k == IR_STMT_RETURN {
+            if mir_ty_aggregate(kn_ret) {
+                kn_frame_addr(16)
+                kn_load(8, false)
+                kn_assign(kn_ret, ex, 0)
+            } else if kn_ret != IR_TY_VOID { kn_as(ex, kn_ret, 0); }
+            else if ex < g_ir_ex_count { kn_expr(ex, 0); }
+            kn_return()
+        } else if k == IR_STMT_CALL || k == IR_STMT_EXPR {
+            kn_expr(ex, 0)
+        } else if k != IR_STMT_NOP { kn_failed = true; }
+        cur = ir_st_next[cur]
+    }
+}
+
+// Lay out ordinary storage up front. Lowering a call may add a temporary
+// for a copied parameter or a returned aggregate. Emit the prologue last
+// so the final frame size is known without a second lowering pass.
+func kn_function_body(fi: u32) {
+    kn_frame = 0
+    kn_function = fi
+    kn_ret = mir_fn_ret_ty(fi)
+    if mir_ty_kind(kn_ret) == IR_TY_SLICE { kn_failed = true; return; }
+    var argc = mir_fn_param_count(fi)
+    if argc > IR_MAX_ARGS_PER_CALL { kn_failed = true; return; }
+    var result: u32 = 0
+    if mir_ty_aggregate(kn_ret) { result = 1 }
+    var loc = ir_fn_loc_head[fi] as u32
+    while loc != 65535 && !kn_failed {
+        if loc >= g_ir_loc_count { kn_failed = true; return; }
+        if ir_loc_is_param[loc] != 0 {
+            if argc == 0 { kn_failed = true; return; }
+            kn_offsets[loc] = ((argc + result) * 16) as i32
+            argc = argc - 1
+        } else { kn_offsets[loc] = kn_slot(mir_ty_size(ir_loc_ty[loc])); }
+        loc = ir_loc_next[loc] as u32
+    }
+    if argc != 0 { kn_failed = true; return; }
+    let body = kn_new_label()
+    kn_mark(body)
+    kn_block(ir_fn_stmt_head[fi], 0, IR_NONE, IR_NONE)
+    if kn_ret == IR_TY_VOID { kn_return(); }
+    else { kn_trap(); }
+    kn_mark(fi)
+    kn_enter(kn_frame)
+    kn_branch(KN_JUMP, body)
+}
+
+func kn_find_entry() -> u32 {
+    var entry = IR_NONE
+    for i in 0..g_ir_fn_count {
+        let id = i as u32
+        let off = mir_fn_name_off(id)
+        let size = mir_fn_name_len(id)
+        if off > mir_name_len() || size > mir_name_len() - off { return IR_NONE }
+        if size == 4 && ir_name_pool[off..off+size].as_str() == "main" {
+            if entry != IR_NONE || mir_fn_param_count(id) != 0 { return IR_NONE }
+            let ret = mir_fn_ret_ty(id)
+            if ret != IR_TY_I32 && ret != IR_TY_VOID { return IR_NONE }
+            entry = id
+        }
+    }
+    return entry
+}
+
+func native_emit_module() -> u32 {
+    let entry = kn_find_entry()
+    if entry == IR_NONE { return 0 }
+    kn_begin()
+    kn_refs = 0
+    kn_labels = 0
+    for i in 0..g_ir_fn_count { let _id = kn_new_label() }
+    kn_start_program()
+    for i in 0..g_ir_glob_count {
+        let idx = i as u32
+        let ty = mir_glob_ty(idx)
+        if kn_block_value(ty) { return 0 }
+        kn_global_addr(idx)
+        kn_push()
+        kn_const(ty, mir_glob_value(idx), mir_glob_exp(idx))
+        kn_pop_b()
+        kn_store(mir_ty_size(ty))
+    }
+    kn_branch(KN_CALL, entry)
+    if mir_fn_ret_ty(entry) == IR_TY_VOID { kn_imm(0, 0); }
+    kn_finish_program()
+    for i in 0..g_ir_fn_count {
+        kn_function_body(i as u32)
+        if kn_failed { return 0 }
+    }
+    kn_link()
+    return kn_image()
+}

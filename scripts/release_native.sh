@@ -58,7 +58,7 @@ for arch in "$host" "$other"; do
     git archive "$revision" -- 'stdlib/*.kd' 'x/*.kd' 'kudac/*.kd' grammar/kuda.bin |
         tar -xf - -C "$root/share/kuda"
     kuda bootstrap --emit-kudac --source "$root/share/kuda/kudac" | cmp "$work/driver.kd" -
-    git archive "$revision" -- examples/hello_cell.kd examples/wc_script.kd \
+    git archive "$revision" -- examples/hello_cell.kd examples/wc_script.kd examples/native_kernel/main.kd \
         examples/kdgrep/main.kd examples/kdgrep/kuda.toml \
         'examples/workspace_demo/*.kd' examples/workspace_demo/kuda.toml |
         tar -xf - -C "$root"
@@ -92,6 +92,17 @@ for arch in "$host" "$other"; do
         printf '\x00asm\x01\x00\x00\x00' | cmp -n 8 - "$work/check/answer.wasm"
         kudac build --target=gopkg "$work/check/answer.kd" "$work/check/answer.go"
         grep -Fx 'package answer' "$work/check/answer.go"
+        # The Kuda-written compiler must build runnable programs directly.
+        # Check the unpacked driver before using the full CLI to rebuild it.
+        kudac targets | grep -Fx native
+        for cpu in amd64 arm64; do
+            app="$work/check/pure-$cpu"
+            kudac build --target=native --platform="linux/$cpu" examples/native_kernel/main.kd "$app"
+            test -x "$app" || die "non-executable kudac output for $cpu"
+            readelf -lhWd "$app" >"$work/kernel-headers"
+            if grep -Eq 'INTERP|NEEDED' "$work/kernel-headers"; then die "$cpu program needs a shared library"; fi
+        done
+        env -i PATH="" "$work/check/pure-$host"
         kuda bootstrap --emit-kudac --source share/kuda/kudac |
             kuda build --target=native -o "$work/check/kudac" -
         cmp bin/kudac "$work/check/kudac"

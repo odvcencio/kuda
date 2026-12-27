@@ -1,0 +1,316 @@
+pkg kudac
+
+// Build static images directly in the shared MIR output buffer. The text
+// begins at kn_start. All internal code positions are file offsets.
+const KN_LINUX: u32 = 1
+const KN_FREEBSD: u32 = 2
+const KN_WINDOWS: u32 = 3
+const KN_DARWIN: u32 = 4
+const KN_LIMIT: u32 = 1048576
+var kn_os: u32
+var kn_arm: bool
+var kn_failed: bool
+var kn_start: u32
+var kn_pc: u32
+var kn_exit_ref: u32
+
+func kn_platform(target: str) -> bool {
+    kn_arm = target.ends_with("/arm64")
+    if target == "linux/amd64" || target == "linux/arm64" { kn_os = KN_LINUX }
+    else if target == "freebsd/amd64" || target == "freebsd/arm64" { kn_os = KN_FREEBSD }
+    else if target == "windows/amd64" || target == "windows/arm64" { kn_os = KN_WINDOWS }
+    else if target == "darwin/amd64" || target == "darwin/arm64" { kn_os = KN_DARWIN }
+    else { return false }
+    return true
+}
+
+func kn_round(n: u32, multiple: u32) -> u32 {
+    return (n + multiple - 1) & (0u32 - multiple)
+}
+
+func kn_clear(start: u32, end: u32) {
+    if start > end || end > KN_LIMIT { kn_failed = true; return; }
+    var i = start
+    while i < end { ir_out_buf[i] = 0u8; i = i + 1; }
+}
+
+func kn_text(off: u32, s: str) {
+    if off > KN_LIMIT || s.len > ((KN_LIMIT - off) as usize) { kn_failed = true; return; }
+    for i, b in s { ir_out_buf[off + (i as u32)] = b }
+}
+
+func kn_put16(off: u32, v: u32) {
+    if off > KN_LIMIT - 2 { kn_failed = true; return; }
+    ir_out_buf[off] = v as u8
+    ir_out_buf[off + 1] = (v >> 8) as u8
+}
+
+func kn_put(off: u32, v: u32) {
+    if off > KN_LIMIT - 4 { kn_failed = true; return; }
+    ir_out_buf[off] = v as u8
+    ir_out_buf[off + 1] = (v >> 8) as u8
+    ir_out_buf[off + 2] = (v >> 16) as u8
+    ir_out_buf[off + 3] = (v >> 24) as u8
+}
+
+func kn_big(off: u32, v: u32) {
+    if off > KN_LIMIT - 4 { kn_failed = true; return; }
+    ir_out_buf[off] = (v >> 24) as u8
+    ir_out_buf[off + 1] = (v >> 16) as u8
+    ir_out_buf[off + 2] = (v >> 8) as u8
+    ir_out_buf[off + 3] = v as u8
+}
+
+func kn_put64(off: u32, v: u64) {
+    kn_put(off, v as u32)
+    kn_put(off + 4, (v >> 32) as u32)
+}
+
+func kn_begin() {
+    kn_start = 176
+    if kn_os == KN_WINDOWS { kn_start = 512 }
+    if kn_os == KN_DARWIN { kn_start = 1024 }
+    kn_pc = kn_start
+    kn_failed = false
+    kn_clear(0, kn_start)
+}
+
+func kn_elf() -> u32 {
+    // ELF64 ET_EXEC. A single read-only load segment and a non-executable
+    // stack suffice because writable globals live in the entry frame.
+    let base: u32 = 0x400000
+    kn_text(0, "\x7fELF\x02\x01\x01")
+    if kn_os == KN_FREEBSD { ir_out_buf[7] = 9u8 }
+    kn_put16(16, 2)
+    var machine: u32 = 62
+    var page: u32 = 4096
+    if kn_arm { machine = 183; page = 65536; }
+    kn_put16(18, machine)
+    kn_put(20, 1)
+    kn_put(24, base + kn_start)
+    kn_put(32, 64)
+    kn_put16(52, 64)
+    kn_put16(54, 56)
+    kn_put16(56, 2)
+    kn_put16(58, 64)
+    kn_put(64, 1)
+    kn_put(68, 5)
+    kn_put(80, base)
+    kn_put(88, base)
+    kn_put(96, kn_pc)
+    kn_put(104, kn_pc)
+    kn_put(112, page)
+    kn_put(120, 0x6474e551)
+    kn_put(124, 6)
+    kn_put(168, 16)
+    return kn_pc
+}
+
+func kn_pe() -> u32 {
+    let code = kn_round(kn_pc - kn_start, 512)
+    let data = kn_start + code
+    let rva = 4096u32 + kn_round(code, 4096)
+    if data > KN_LIMIT - 512 { return 0 }
+    kn_clear(kn_pc, data + 512)
+    kn_text(0, "MZ")
+    kn_put(60, 128)
+    kn_text(128, "PE")
+    if kn_arm { kn_put16(132, 0xaa64); } else { kn_put16(132, 0x8664); }
+    kn_put16(134, 2)
+    kn_put16(148, 240)
+    kn_put16(150, 0x22)
+    let op: u32 = 152
+    kn_put16(op, 0x20b)
+    ir_out_buf[op + 2] = 14u8
+    kn_put(op + 4, code)
+    kn_put(op + 8, 512)
+    kn_put(op + 16, 4096)
+    kn_put(op + 20, 4096)
+    kn_put64(op + 24, 0x140000000u64)
+    kn_put(op + 32, 4096)
+    kn_put(op + 36, 512)
+    kn_put16(op + 40, 6)
+    kn_put16(op + 48, 6)
+    kn_put(op + 56, rva + 4096)
+    kn_put(op + 60, 512)
+    kn_put16(op + 68, 3)
+    kn_put16(op + 70, 0x8160)
+    kn_put(op + 72, 16777216)
+    kn_put(op + 80, 16777216)
+    kn_put(op + 88, 1048576)
+    kn_put(op + 96, 4096)
+    kn_put(op + 108, 16)
+    kn_put(op + 120, rva)
+    kn_put(op + 124, 40)
+    kn_put(op + 152, rva + 100)
+    kn_put(op + 156, 12)
+    kn_put(op + 208, rva + 56)
+    kn_put(op + 212, 16)
+    let seg = op + 240
+    kn_text(seg, ".text")
+    kn_put(seg + 8, kn_pc - kn_start)
+    kn_put(seg + 12, 4096)
+    kn_put(seg + 16, code)
+    kn_put(seg + 20, kn_start)
+    kn_put(seg + 36, 0x60000020u32)
+    kn_text(seg + 40, ".idata")
+    kn_put(seg + 48, 512)
+    kn_put(seg + 52, rva)
+    kn_put(seg + 56, 512)
+    kn_put(seg + 60, data)
+    kn_put(seg + 76, 0xc0000040u32)
+    // The only external call is ExitProcess. The import table, lookup
+    // table and one empty relocation block occupy 112 bytes in .idata.
+    kn_put(data, rva + 40)
+    kn_put(data + 12, rva + 72)
+    kn_put(data + 16, rva + 56)
+    kn_put(data + 40, rva + 86)
+    kn_put(data + 56, rva + 86)
+    kn_text(data + 72, "KERNEL32.dll")
+    kn_text(data + 88, "ExitProcess")
+    kn_put(data + 100, 4096)
+    kn_put(data + 104, 12)
+    let delta = (rva + 56) - (4096u32 + kn_exit_ref - kn_start)
+    if kn_arm {
+        if delta >= 1048576 { return 0 }
+        kn_put(kn_exit_ref, 0x10000010u32 | ((delta & 3) << 29) | ((delta >> 2) << 5))
+    } else {
+        kn_put(kn_exit_ref, delta - 4)
+    }
+    return data + 512
+}
+
+var kn_next_cmd: u32
+var kn_cmd_count: u32
+
+func kn_cmd(tag: u32, n: u32) -> u32 {
+    let pos = kn_next_cmd
+    let size = kn_round(n, 8)
+    kn_next_cmd = pos + size
+    kn_cmd_count = kn_cmd_count + 1
+    if kn_next_cmd > kn_start { kn_failed = true; return 0; }
+    kn_put(pos, tag)
+    kn_put(pos + 4, size)
+    return pos
+}
+
+func kn_segment(name: str, addr: u64, mem: u64, off: u32, size: u32, prot: u32, code: bool) {
+    var bytes: u32 = 72
+    if code { bytes = 152 }
+    let cmd = kn_cmd(0x19, bytes)
+    kn_text(cmd + 8, name)
+    kn_put64(cmd + 24, addr)
+    kn_put64(cmd + 32, mem)
+    kn_put(cmd + 40, off)
+    kn_put(cmd + 48, size)
+    kn_put(cmd + 56, prot)
+    kn_put(cmd + 60, prot)
+    if code {
+        kn_put(cmd + 64, 1)
+        let sec = cmd + 72
+        kn_text(sec, "__text")
+        kn_text(sec + 16, name)
+        kn_put64(sec + 32, addr + (kn_start as u64))
+        kn_put(sec + 40, kn_pc - kn_start)
+        kn_put(sec + 48, kn_start)
+        kn_put(sec + 52, 4)
+        kn_put(sec + 64, 0x80000400u32)
+    }
+}
+
+// Use the package verifier's SHA-256 implementation for the linker UUID
+// and the CodeDirectory page digests. The UUID uses only the first 16 bytes.
+func kn_digest(start: u32, end: u32, out: u32, words: u32) {
+    pkg_sha256_compute(ir_out_buf[start..end])
+    for i in 0..words {
+        kn_big(out + (i as u32) * 4, pkg_sha_word(i as u32))
+    }
+}
+
+func kn_mach() -> u32 {
+    let base: u64 = 0x100000000u64
+    var page: u32 = 4096
+    var cpu: u32 = 0x01000007
+    var sub: u32 = 3
+    if kn_arm { page = 16384; cpu = 0x0100000c; sub = 0; }
+    let text = kn_round(kn_pc, page)
+    let sig = text + 16
+    let pages = (sig + 4095) / 4096
+    let size = 120u32 + pages * 32
+    let end = sig + size
+    if end > KN_LIMIT { return 0 }
+    kn_clear(kn_pc, end)
+    kn_put(0, 0xfeedfacfu32)
+    kn_put(4, cpu)
+    kn_put(8, sub)
+    kn_put(12, 2)
+    kn_put(24, 0x200085)
+    kn_next_cmd = 32
+    kn_cmd_count = 0
+    kn_segment("__PAGEZERO", 0, base, 0, 0, 0, false)
+    kn_segment("__TEXT", base, text as u64, 0, text, 5, true)
+    kn_segment("__LINKEDIT", base + (text as u64), kn_round(end - text, page) as u64, text, end - text, 1, false)
+    let _dyld = kn_cmd(0x80000022u32, 48)
+    let sym = kn_cmd(2, 24)
+    kn_put(sym + 8, text)
+    kn_put(sym + 16, text)
+    kn_put(sym + 20, 16)
+    let _dysym = kn_cmd(0xb, 80)
+    let dyld = kn_cmd(0xe, 26)
+    kn_put(dyld + 8, 12)
+    kn_text(dyld + 12, "/usr/lib/dyld")
+    let ver = kn_cmd(0x32, 24)
+    kn_put(ver + 8, 1)
+    kn_put(ver + 12, 0xb0000)
+    kn_put(ver + 16, 0xb0000)
+    let entry = kn_cmd(0x80000028u32, 24)
+    kn_put(entry + 8, kn_start)
+    kn_put(entry + 16, 16777216)
+    let lib = kn_cmd(0xc, 51)
+    kn_put(lib + 8, 24)
+    kn_put(lib + 16, 65536)
+    kn_put(lib + 20, 65536)
+    kn_text(lib + 24, "/usr/lib/libSystem.B.dylib")
+    let uuid = kn_cmd(0x1b, 24)
+    kn_digest(kn_start, kn_pc, uuid + 8, 4)
+    let sign = kn_cmd(0x1d, 16)
+    kn_put(sign + 8, sig)
+    kn_put(sign + 12, size)
+    kn_put(16, kn_cmd_count)
+    kn_put(20, kn_next_cmd - 32)
+    // One ad-hoc signature slot, followed by one SHA-256 per 4 KiB page.
+    kn_big(sig, 0xfade0cc0u32)
+    kn_big(sig + 4, size)
+    kn_big(sig + 8, 1)
+    kn_big(sig + 16, 20)
+    let cd = sig + 20
+    kn_big(cd, 0xfade0c02u32)
+    kn_big(cd + 4, size - 20)
+    kn_big(cd + 8, 0x20400)
+    kn_big(cd + 12, 0x20002)
+    kn_big(cd + 16, 100)
+    kn_big(cd + 20, 88)
+    kn_big(cd + 28, pages)
+    kn_big(cd + 32, sig)
+    kn_big(cd + 36, 0x2002000c)
+    kn_big(cd + 76, text)
+    kn_big(cd + 84, 1)
+    kn_text(cd + 88, "kuda.native")
+    for i in 0..pages {
+        let first = (i as u32) * 4096
+        var last = first + 4096
+        if last > sig { last = sig }
+        kn_digest(first, last, cd + 100 + (i as u32) * 32, 8)
+    }
+    return end
+}
+
+func kn_image() -> u32 {
+    if kn_failed { return 0 }
+    var n: u32 = 0
+    if kn_os == KN_WINDOWS { n = kn_pe(); }
+    else if kn_os == KN_DARWIN { n = kn_mach(); }
+    else { n = kn_elf(); }
+    if kn_failed { return 0 }
+    return n
+}
