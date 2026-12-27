@@ -259,7 +259,7 @@ func TestRuntimeFibersCLIAndCacheSeparation(t *testing.T) {
 	prog := filepath.Join(tmp, "fib_cli.kd")
 	src := `pkg fibcli
 
-func main() -> i32 {
+func main() -> i32 uses /io/stdout:wo {
     let ch: chan<i64> = chan<i64>(4);
     par {
         ch <- 20;
