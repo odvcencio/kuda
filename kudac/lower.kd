@@ -12,6 +12,10 @@ pub struct LowerSummary {
     pub ok: bool,
 }
 
+var lw_s_slice_expr: u32 = 0u32;
+var lw_s_arena_stmt: u32 = 0u32;
+var lw_s_try_expr: u32 = 0u32;
+var lw_s_error_type: u32 = 0u32;
 var lw_s_comment: u32 = 0u32;
 var lw_s_let_stmt: u32 = 0u32;
 var lw_s_var_stmt: u32 = 0u32;
@@ -49,6 +53,10 @@ var lw_s_float_literal: u32 = 0u32;
 var lw_s_null_literal: u32 = 0u32;
 
 fn lw_init_syms(blob: []u8) {
+    lw_s_slice_expr = ast_find_sym(blob, "slice_expr");
+    lw_s_arena_stmt = ast_find_sym(blob, "arena_stmt");
+    lw_s_try_expr = ast_find_sym(blob, "try_expr");
+    lw_s_error_type = ast_find_sym(blob, "error_type");
     lw_s_comment = ast_find_sym(blob, "comment");
     lw_s_let_stmt = ast_find_sym(blob, "let_stmt");
     lw_s_var_stmt = ast_find_sym(blob, "var_stmt");
@@ -146,9 +154,9 @@ var lw_pos: [131072]u32 = null;
 var g_lw_errs: u32 = 0u32;
 var g_lw_total_calls: u32 = 0u32;
 var lw_fi: u32 = 0u32;
-var lw_fn_dynamic: [256]u8 = null;
-var lw_body: [256]u32 = null;
-var lw_scope: [2048]u32 = null;
+var lw_fn_dynamic: [512]u8 = null;
+var lw_body: [512]u32 = null;
+var lw_scope: [4096]u32 = null;
 var lw_scope_n: u32 = 0u32;
 var lw_head: [64]u32 = null;
 var lw_tail: [64]u32 = null;
@@ -165,7 +173,7 @@ var lw_defer_stack: u32 = 4294967295u32;
 var lw_defer_top: u32 = 4294967295u32;
 var lw_exit: [4096]u32 = null;
 var lw_exit_count: u32 = 0u32;
-var lw_args: [256]u32 = null;
+var lw_args: [512]u32 = null;
 
 fn lw_error() {
     g_lw_errs = g_lw_errs + 1u32;
@@ -250,7 +258,7 @@ fn lw_after(src: []u8, n: u32, word: str) -> u32 {
 
 fn lw_save(src: []u8, st: u32, size: u32) -> u32 {
     let base: u32 = g_ir_name_len;
-    if size > 16384u32 - base || ((st + size) as usize) > src.len { return lw_bad(); }
+    if size > 32768u32 - base || ((st + size) as usize) > src.len { return lw_bad(); }
     let mut i: u32 = 0u32;
     while i < size {
         ir_name_pool[base + i] = src[(st + i) as usize];
@@ -396,11 +404,8 @@ fn lw_array_size(elem: u32, count: u32) -> u32 {
 }
 
 fn lw_sequence(kind: u32, elem: u32, count: u32) -> u32 {
-    let mut t: u32 = 16u32;
-    while t < g_ir_ty_count {
-        if ir_ty_kind[t] == kind && ir_ty_elem[t] == elem && ir_ty_len[t] == count { return t; }
-        t = t + 1u32;
-    }
+    let mut t: u32 = ir_find_sequence(kind, elem, count);
+    if t != IR_NONE { return t; }
     t = mir_add_type(kind, elem, 0u32);
     if t == IR_NONE { lw_error(); return IR_TY_I64; }
     ir_ty_len[t] = count;
@@ -566,7 +571,21 @@ fn lw_ident(h: u64) -> u32 {
     return lw_bad();
 }
 
-fn lw_call(src: []u8, n: u32, depth: u32) -> u32 {
+fn lw_intrinsic(src: []u8, name: u32) -> u32 {
+    if lw_eq(src, name, "os::argc") { return IR_CALL_ARGC; }
+    if lw_eq(src, name, "os::argv") { return IR_CALL_ARGV; }
+    if lw_eq(src, name, "fs::read_file") { return IR_CALL_READ; }
+    if lw_eq(src, name, "fs::write_file") { return IR_CALL_WRITE; }
+    if lw_eq(src, name, "println") { return IR_CALL_PRINT; }
+    if lw_eq(src, name, "eprintln") { return IR_CALL_ERROR; }
+    return IR_NONE;
+}
+
+fn lw_bytes() -> u32 {
+    return lw_sequence(IR_TY_SLICE, IR_TY_U8, 0u32);
+}
+
+fn lw_call(src: []u8, n: u32, depth: u32, propagate: bool) -> u32 {
     if depth >= 32u32 { return lw_bad(); }
     let name: u32 = lw_first[n];
     let mut ch: u32 = lw_next[lw_next[name]];
@@ -588,16 +607,43 @@ fn lw_call(src: []u8, n: u32, depth: u32) -> u32 {
     let h: u64 = lw_hash(src, name);
     let mut fi: u32 = 0u32;
     while fi < g_ir_fn_count && ir_fn_name_hash[fi] != h { fi = fi + 1u32; }
-    if fi >= g_ir_fn_count { return lw_bad(); }
-    let base: u32 = depth * 8u32;
+    let mut ret: u32 = IR_TY_VOID;
+    let mut arity: u32 = 0u32;
+    let mut fallible: bool = false;
+    if fi < g_ir_fn_count {
+        arity = ir_fn_param_count[fi];
+        ret = ir_fn_ret_ty[fi];
+        fallible = ir_fn_fallible[fi] != 0u8;
+    } else {
+        if !lw_units || g_ir_entry >= g_ir_fn_count { return lw_bad(); }
+        if ir_fn_owner[lw_fi] != ir_fn_owner[g_ir_entry] { return lw_bad(); }
+        fi = lw_intrinsic(src, name);
+        if fi == IR_NONE {
+            // Optional emitters return zero bytes on failure. The core CLI
+            // uses the same error path when their modules are absent.
+            if ch == lw_last[n] && (lw_eq(src, name, "wasm_emit_module") ||
+                lw_eq(src, name, "abi_emit_header") || lw_eq(src, name, "gopkg_emit_module")) {
+                return mir_expr_int(IR_TY_U32, 0i64);
+            }
+            return lw_bad();
+        }
+        if fi == IR_CALL_ARGC { ret = IR_TY_U64; }
+        if fi == IR_CALL_ARGV { ret = lw_str_type(); arity = 1u32; }
+        if fi == IR_CALL_READ { ret = lw_bytes(); arity = 2u32; fallible = true; }
+        if fi == IR_CALL_WRITE { ret = IR_TY_U64; arity = 2u32; fallible = true; }
+    }
+    if fallible != propagate { return lw_bad(); }
+    let base: u32 = depth * IR_MAX_ARGS_PER_CALL;
     let mut count: u32 = 0u32;
     while ch != 0u32 && ch != lw_last[n] {
         if !lw_eq(src, ch, ",") {
-            if count >= 8u32 { return lw_bad(); }
-            let pt: u32 = mir_loc_ty(mir_fn_param(fi, count));
+            if count >= IR_MAX_ARGS_PER_CALL { return lw_bad(); }
+            let mut pt: u32 = IR_NONE;
+            if fi < g_ir_fn_count { pt = mir_loc_ty(mir_fn_param(fi, count)); }
             let arg: u32 = lw_expr(src, ch, pt, depth + 1u32);
+            if pt == IR_NONE { pt = mir_ex_ty(arg); }
             let mut val: u32 = lw_cast(arg, pt);
-            if lw_next[ch] != lw_last[n] && mir_ty_kind(pt) != IR_TY_SLICE && mir_expr_kind(val) != IR_EXPR_INT && mir_expr_kind(val) != IR_EXPR_BOOL {
+            if fi < g_ir_fn_count && lw_next[ch] != lw_last[n] && mir_ty_kind(pt) != IR_TY_SLICE && mir_expr_kind(val) != IR_EXPR_INT && mir_expr_kind(val) != IR_EXPR_BOOL {
                 val = lw_temp(pt, val);
             }
             lw_args[base + count] = val;
@@ -605,7 +651,9 @@ fn lw_call(src: []u8, n: u32, depth: u32) -> u32 {
         }
         ch = lw_next[ch];
     }
-    if count != ir_fn_param_count[fi] { return lw_bad(); }
+    if fi == IR_CALL_PRINT || fi == IR_CALL_ERROR {
+        if count == 0u32 || mir_expr_kind(lw_args[base]) != IR_EXPR_STR { return lw_bad(); }
+    } else if count != arity { return lw_bad(); }
     let start: u32 = mir_call_arg_count();
     let mut i: u32 = 0u32;
     while i < count {
@@ -613,8 +661,13 @@ fn lw_call(src: []u8, n: u32, depth: u32) -> u32 {
         i = i + 1u32;
     }
     g_lw_total_calls = g_lw_total_calls + 1u32;
-    let ret: u32 = ir_fn_ret_ty[fi];
     let call: u32 = mir_expr_call_n(ret, fi, start, count);
+    if propagate {
+        if ir_fn_ret_ty[lw_fi] != IR_TY_I32 { return lw_bad(); }
+        let value: u32 = lw_temp(ret, IR_NONE);
+        lw_simple(IR_STMT_TRY, mir_expr_lhs(value), call);
+        return value;
+    }
     if ret == IR_TY_VOID { return call; }
     return lw_temp(ret, call);
 }
@@ -748,7 +801,22 @@ fn lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
         if op >= IR_OP_EQ { t = IR_TY_BOOL; }
         return mir_expr_binop(t, op, left, right);
     }
-    if sym == lw_s_call_expr { return lw_call(src, n, depth); }
+    if sym == lw_s_call_expr { return lw_call(src, n, depth, false); }
+    if lw_units && sym == lw_s_try_expr && (cst_sym[a] as u32) == lw_s_call_expr {
+        return lw_call(src, a, d, true);
+    }
+    if lw_units && sym == lw_s_slice_expr {
+        let obj: u32 = lw_expr(src, a, IR_NONE, d);
+        let t: u32 = mir_ex_ty(obj);
+        let start: u32 = lw_next[b];
+        let end: u32 = lw_after(src, n, "..");
+        if mir_ty_kind(t) != IR_TY_ARRAY || mir_ty_elem(t) != IR_TY_U8 || end == z { return lw_bad(); }
+        let lo: u32 = lw_expr(src, start, IR_TY_U64, d);
+        let hi: u32 = lw_expr(src, end, IR_TY_U64, d);
+        let ex: u32 = mir_expr_node(IR_EXPR_SLICE, lw_bytes(), obj, lo);
+        if ex != IR_NONE { ir_ex_rhs[ex] = hi; }
+        return ex;
+    }
     if sym == lw_s_field_expr {
         let obj: u32 = lw_expr(src, a, IR_NONE, d);
         let obj_ty: u32 = mir_ex_ty(obj);
@@ -978,6 +1046,14 @@ fn lw_stmt(src: []u8, n: u32, dst: u32, depth: u32) {
         if t == IR_NONE { t = mir_ex_ty(v); }
         let id: u32 = lw_local(src, name, t, 0u8);
         lw_simple(IR_STMT_LET, id, lw_cast(v, t));
+    } else if lw_units && sym == lw_s_arena_stmt {
+        let saved: u32 = lw_scope_n;
+        let capacity: u32 = lw_eval(src, lw_after(src, n, "("), IR_TY_U64);
+        if mir_expr_ival(capacity) <= 0i64 { lw_error(); return; }
+        let id: u32 = lw_local(src, b, lw_bytes(), 0u8);
+        lw_simple(IR_STMT_ARENA, id, capacity);
+        lw_block(src, lw_last[n], IR_NONE, d);
+        lw_scope_n = saved;
     } else if sym == lw_s_assign_stmt {
         let place: u32 = lw_expr(src, a, IR_NONE, d);
         let t: u32 = mir_ex_ty(place);
@@ -1058,16 +1134,51 @@ fn lw_block(src: []u8, n: u32, dst: u32, depth: u32) {
     lw_scope_n = saved;
 }
 
+// Function and value names are separate namespaces. A global and a
+// function may share a name, but each definition has exactly one owner.
+fn lw_declared(kind: u32, h: u64) -> bool {
+    let mut i: u32 = 0u32;
+    if kind == AST_DECL_FN {
+        while i < g_ir_fn_count {
+            if ir_fn_name_hash[i] == h { return true; }
+            i = i + 1u32;
+        }
+    } else if kind == AST_DECL_STRUCT || kind == AST_DECL_ENUM {
+        while i < g_ir_struct_count {
+            if ir_struct_name_hash[i] == h { return true; }
+            i = i + 1u32;
+        }
+        i = 0u32;
+        while i < g_ir_en_count {
+            if ir_en_name_hash[i] == h { return true; }
+            i = i + 1u32;
+        }
+    } else {
+        while i < g_ir_glob_count {
+            if ir_glob_name_hash[i] == h { return true; }
+            i = i + 1u32;
+        }
+        i = 0u32;
+        while i < g_ir_const_count {
+            if ir_const_name_hash[i] == h { return true; }
+            i = i + 1u32;
+        }
+    }
+    return false;
+}
+
 fn lw_register_type(src: []u8, di: u32) {
     let n: u32 = ast_cst_node[di];
     let name: u32 = lw_child(n, g_sym_identifier);
+    let h: u64 = lw_hash(src, name);
+    if lw_units && lw_declared(ast_kind[di], h) { lw_error(); return; }
     if ast_kind[di] == AST_DECL_STRUCT {
         let i: u32 = g_ir_struct_count;
         if i >= 64u32 { lw_error(); return; }
         ir_struct_ty[i] = mir_add_type(IR_TY_STRUCT, i, 0u32);
         ir_struct_name_off[i] = lw_save_name(src, name);
         ir_struct_name_len[i] = cst_size[name];
-        ir_struct_name_hash[i] = lw_hash(src, name);
+        ir_struct_name_hash[i] = h;
         ir_struct_flags[i] = ast_flags[di];
         g_ir_struct_count = i + 1u32;
     } else {
@@ -1078,7 +1189,7 @@ fn lw_register_type(src: []u8, di: u32) {
         ir_en_ty[i] = mir_add_type(IR_TY_ENUM, i, mir_ty_size(repr));
         ir_en_name_off[i] = lw_save_name(src, name);
         ir_en_name_len[i] = cst_size[name];
-        ir_en_name_hash[i] = lw_hash(src, name);
+        ir_en_name_hash[i] = h;
         ir_en_flags[i] = ast_flags[di];
         ir_en_repr[i] = repr;
         ir_en_variant_count[i] = 0u32;
@@ -1139,6 +1250,8 @@ fn lw_fields(src: []u8, n: u32, id: u32) {
 
 fn lw_binding(src: []u8, n: u32, kind: u32) {
     let name: u32 = lw_child(n, g_sym_identifier);
+    let h: u64 = lw_hash(src, name);
+    if lw_units && lw_declared(kind, h) { lw_error(); return; }
     let t: u32 = lw_type(src, lw_after(src, n, ":"), 0u32);
     let init_node: u32 = lw_after(src, n, "=");
     let mut e: u32 = IR_NONE;
@@ -1153,23 +1266,23 @@ fn lw_binding(src: []u8, n: u32, kind: u32) {
     if mir_expr_kind(e) == IR_EXPR_FLOAT { exp = mir_expr_op(e) as i32; }
     if kind == AST_DECL_CONST {
         let i: u32 = g_ir_const_count;
-        if i >= 256u32 { lw_error(); return; }
+        if i >= IR_MAX_CONSTS { lw_error(); return; }
         ir_const_ty[i] = t;
         ir_const_value[i] = v;
         ir_const_exp[i] = exp;
         ir_const_name_off[i] = lw_save_name(src, name);
         ir_const_name_len[i] = cst_size[name];
-        ir_const_name_hash[i] = lw_hash(src, name);
+        ir_const_name_hash[i] = h;
         g_ir_const_count = i + 1u32;
     } else {
         let i: u32 = g_ir_glob_count;
-        if i >= 128u32 { lw_error(); return; }
+        if i >= IR_MAX_GLOBALS { lw_error(); return; }
         ir_glob_ty[i] = t;
         ir_glob_value[i] = v;
         ir_glob_exp[i] = exp;
         ir_glob_name_off[i] = lw_save_name(src, name);
         ir_glob_name_len[i] = cst_size[name];
-        ir_glob_name_hash[i] = lw_hash(src, name);
+        ir_glob_name_hash[i] = h;
         g_ir_glob_count = i + 1u32;
     }
 }
@@ -1177,13 +1290,26 @@ fn lw_binding(src: []u8, n: u32, kind: u32) {
 fn lw_signature(src: []u8, di: u32) {
     let n: u32 = ast_cst_node[di];
     let name: u32 = lw_child(n, g_sym_identifier);
-    let mut ret: u32 = lw_type(src, lw_after(src, n, "->"), 0u32);
+    let h: u64 = lw_hash(src, name);
+    if lw_units && lw_declared(AST_DECL_FN, h) { lw_error(); return; }
+    let mut result_node: u32 = lw_after(src, n, "->");
+    let fallible: bool = result_node != 0u32 && (cst_sym[result_node] as u32) == lw_s_error_type;
+    if fallible { result_node = lw_last[result_node]; }
+    let mut ret: u32 = lw_type(src, result_node, 0u32);
+    if fallible && (!lw_units || ret != IR_TY_I32) { lw_error(); return; }
     if ret == IR_NONE { ret = IR_TY_VOID; }
-    let si: u32 = sema_decl_sym[di];
     let mut mask: u64 = 0u64;
-    if si != AST_SYM_NONE { mask = sema_sym_uses_mask[si]; }
-    lw_fi = mir_add_func(lw_hash(src, name), ret, 0u32, mask, ast_flags[di]);
+    if !lw_units {
+        let si: u32 = sema_decl_sym[di];
+        if si != AST_SYM_NONE { mask = sema_sym_uses_mask[si]; }
+    }
+    lw_fi = mir_add_func(h, ret, 0u32, mask, ast_flags[di]);
     if lw_fi == IR_NONE { lw_error(); return; }
+    if fallible { ir_fn_fallible[lw_fi] = 1u8; }
+    if lw_units && lw_eq(src, name, "main") {
+        g_ir_entry = lw_fi;
+        let _bytes: u32 = lw_bytes();
+    }
     ir_fn_name_off[lw_fi] = lw_save_name(src, name);
     ir_fn_name_len[lw_fi] = cst_size[name];
     lw_fn_dynamic[lw_fi] = lw_repeated[di];
@@ -1197,28 +1323,46 @@ fn lw_signature(src: []u8, di: u32) {
         }
         ch = lw_next[ch];
     }
+    if lw_units && lw_scope_n > IR_MAX_ARGS_PER_CALL { lw_error(); }
     ir_fn_param_count[lw_fi] = lw_scope_n;
 }
 
-pub fn lower_module(blob: []u8, src: []u8) -> LowerSummary {
+var lw_units: bool = false;
+var g_saved_param_locs: u32 = 0u32;
+var lw_saved_names: u32 = 0u32;
+var lw_saved_str_ty: u32 = 4294967295u32;
+var lw_param_tail: [512]u16 = null;
+
+pub fn lower_units_reset() {
     mir_reset();
-    lw_init_syms(blob);
+    lw_units = true;
     g_lw_errs = 0u32;
     g_lw_total_calls = 0u32;
+    g_saved_param_locs = 0u32;
+}
+
+pub fn lower_register_unit_decls(blob: []u8, src: []u8, unit: u32) -> bool {
+    lw_init_syms(blob);
     lw_scope_n = 0u32;
     lw_level = 0u32;
     lw_head[0u32] = IR_NONE;
     lw_tail[0u32] = IR_NONE;
-    g_ir_pkg_len = g_ast_pkg_end - g_ast_pkg_start;
-    let _pkg: u32 = lw_save(src, g_ast_pkg_start, g_ir_pkg_len);
+    if unit == 0u32 {
+        g_ir_pkg_len = g_ast_pkg_end - g_ast_pkg_start;
+        let _pkg: u32 = lw_save(src, g_ast_pkg_start, g_ir_pkg_len);
+    }
+    let mut ei: u32 = g_ir_en_count;
+    let mut si: u32 = g_ir_struct_count;
+    let mut gi: u32 = g_ir_glob_count;
+    let mut fi: u32 = g_ir_fn_count;
     let mut di: u32 = 0u32;
     while di < g_ast_decl_count {
         lw_index_tree(di);
         if ast_kind[di] == AST_DECL_STRUCT || ast_kind[di] == AST_DECL_ENUM { lw_register_type(src, di); }
+        if g_lw_errs != 0u32 { return false; }
         di = di + 1u32;
     }
     di = 0u32;
-    let mut ei: u32 = 0u32;
     while di < g_ast_decl_count {
         let kind: u32 = ast_kind[di];
         if kind == AST_DECL_ENUM && ei < g_ir_en_count {
@@ -1229,7 +1373,6 @@ pub fn lower_module(blob: []u8, src: []u8) -> LowerSummary {
         di = di + 1u32;
     }
     di = 0u32;
-    let mut si: u32 = 0u32;
     while di < g_ast_decl_count {
         if ast_kind[di] == AST_DECL_STRUCT && si < g_ir_struct_count {
             lw_fields(src, ast_cst_node[di], si);
@@ -1240,8 +1383,65 @@ pub fn lower_module(blob: []u8, src: []u8) -> LowerSummary {
     }
     let mut t: u32 = 16u32;
     while t < g_ir_ty_count { lw_layout(t, 0u32); t = t + 1u32; }
+    while gi < g_ir_glob_count {
+        ir_glob_owner[gi] = unit as u8;
+        gi = gi + 1u32;
+    }
+    while fi < g_ir_fn_count {
+        ir_fn_owner[fi] = unit as u8;
+        lw_param_tail[fi] = ir_fn_loc_tail[fi];
+        fi = fi + 1u32;
+    }
+    g_saved_param_locs = g_ir_loc_count;
+    lw_saved_names = g_ir_name_len;
+    lw_saved_str_ty = g_ir_str_ty;
+    g_ir_decl_types = g_ir_ty_count;
+    return g_lw_errs == 0u32;
+}
+
+// The CST belongs to the most recent parse. Rebuild body references in
+// declaration order and detach any locals from the previous body pass.
+pub fn lower_unit_bodies(blob: []u8, src: []u8, unit: u32) -> bool {
+    lw_init_syms(blob);
+    g_ir_st_count = 0u32;
+    g_ir_ex_count = 0u32;
+    g_ir_arg_count = 0u32;
+    g_ir_str_len = 0u32;
+    g_ir_loc_count = g_saved_param_locs;
+    g_ir_name_len = lw_saved_names;
+    g_ir_ty_count = g_ir_decl_types;
+    g_ir_str_ty = lw_saved_str_ty;
+    g_lw_total_calls = 0u32;
+    let mut fi: u32 = 0u32;
+    let mut di: u32 = 0u32;
+    while fi < g_ir_fn_count {
+        ir_fn_stmt_head[fi] = IR_NONE;
+        let tail: u16 = lw_param_tail[fi];
+        ir_fn_loc_tail[fi] = tail;
+        if tail == IR_LOC_NONE_U16 { ir_fn_loc_head[fi] = tail; }
+        else { ir_loc_next[tail as u32] = IR_LOC_NONE_U16; }
+        if (ir_fn_owner[fi] as u32) == unit {
+            while di < g_ast_decl_count && ast_kind[di] != AST_DECL_FN { di = di + 1u32; }
+            if di >= g_ast_decl_count { return false; }
+            lw_index_tree(di);
+            let n: u32 = ast_cst_node[di];
+            if lw_hash(src, lw_child(n, g_sym_identifier)) != ir_fn_name_hash[fi] { return false; }
+            lw_body[fi] = lw_child(n, g_sym_block);
+            di = di + 1u32;
+        }
+        fi = fi + 1u32;
+    }
+    lw_lower_bodies(src, unit);
+    return g_lw_errs == 0u32;
+}
+
+fn lw_lower_bodies(src: []u8, unit: u32) {
     lw_fi = 0u32;
     while lw_fi < g_ir_fn_count {
+        if (ir_fn_owner[lw_fi] as u32) != unit {
+            lw_fi = lw_fi + 1u32;
+            continue;
+        }
         lw_scope_n = 0u32;
         lw_defer_n = 0u32;
         lw_step = IR_NONE;
@@ -1267,6 +1467,12 @@ pub fn lower_module(blob: []u8, src: []u8) -> LowerSummary {
         lw_fi = lw_fi + 1u32;
     }
     if g_ir_ex_count >= IR_MAX_EXPRS || g_ir_st_count >= IR_MAX_STMTS { lw_error(); }
+}
+
+pub fn lower_module(blob: []u8, src: []u8) -> LowerSummary {
+    lower_units_reset();
+    lw_units = false;
+    if lower_register_unit_decls(blob, src, 0u32) { lw_lower_bodies(src, 0u32); }
     return LowerSummary.{
         first_sig_digest: mir_sig_digest(0u32),
         first_body_digest: mir_body_digest(0u32),
