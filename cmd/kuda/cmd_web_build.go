@@ -45,6 +45,7 @@ type webBuildShaderReceipt struct {
 
 func cmdWebBuild(args []string) error {
 	fs := flag.NewFlagSet("web-build", flag.ContinueOnError)
+	scene := fs.Bool("scene3d", false, "build a freestanding scene_frame WebGPU bundle")
 	outDir := fs.String("o", "", "output bundle directory")
 	title := fs.String("title", "Kuda (δ&) Web + 3D App", "SSR HTML page title")
 	shaderName := fs.String("shader-name", "scene", "shader program identifier")
@@ -61,6 +62,34 @@ func cmdWebBuild(args []string) error {
 	}
 	if len(rest) > 0 {
 		return fmt.Errorf("unexpected extra argument %q", rest[0])
+	}
+
+	if *scene {
+		if filepath.Ext(inFile) == ".kdm" || *verifyBuild {
+			return fmt.Errorf("--scene3d requires a Kuda scene module, --verify is for .kdm")
+		}
+		// Resolve embedded imports when the entry file belongs to a package.
+		if filepath.Ext(inFile) == ".kd" && isKudaProject(filepath.Dir(inFile)) {
+			if _, err := os.Stat(inFile); err != nil {
+				return err
+			}
+			inFile = filepath.Dir(inFile)
+		}
+		mod, name, err := loadCompileSingleOrProject(inFile, ir.TargetWasm32, true, false)
+		if err != nil {
+			return err
+		}
+		if _, err := prepareModuleForEmit(mod, emitPrepOptions{}); err != nil {
+			return err
+		}
+		bundle, err := emitjs.EmitScene3DBrowserBundle(mod, name)
+		if err != nil {
+			return err
+		}
+		if *outDir == "" {
+			*outDir = name + "_web"
+		}
+		return bundle.WriteDir(*outDir)
 	}
 
 	src, err := os.ReadFile(inFile)

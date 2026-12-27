@@ -14,6 +14,8 @@ import (
 
 	"github.com/odvcencio/kuda/attest"
 	"github.com/odvcencio/kuda/emit/js"
+	"github.com/odvcencio/kuda/ir"
+	"github.com/odvcencio/kuda/pkg"
 	"github.com/odvcencio/kuda/std/gfx3d"
 )
 
@@ -269,4 +271,200 @@ for (const [player,code] of [[null,-95],[{},-5],[{replay(){throw Error();}},-5],
   assert.equal(api.p9.write(open(api.p9,"/gpu"),ptr,frame.length),code);
   assert.equal(api.p9.write(fd,ptr,80),-22);
 }
+`
+
+func TestScene3DBrowserBundle(t *testing.T) {
+	mod, _, err := pkg.CompileProject("../../examples/scene3d_wasm", pkg.Options{Target: ir.TargetWasm32, PtrSize: 4, DisableCache: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.EmitScene3DBrowserBundle(mod, "../bad"); err == nil {
+		t.Fatal("unsafe asset path")
+	}
+	b, err := js.EmitScene3DBrowserBundle(mod, "scene")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err = b.WriteDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 3 {
+		t.Fatalf("bundle: %v %v", files, err)
+	}
+	for _, name := range []string{"index.html", "scene.js", "scene.wasm"} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, forbidden := range []string{"wasm_exec.js", "syscall/js", "node_modules", "new Go(", "gojs", "TypeScript", "runtime.wasm"} {
+			if bytes.Contains(data, []byte(forbidden)) {
+				t.Errorf("%s contains %q", name, forbidden)
+			}
+		}
+	}
+	if !bytes.Contains(b.HTML, []byte("<canvas")) || !bytes.Contains(b.HTML, []byte("./scene.js")) || !bytes.Contains(b.JS, []byte("./scene.wasm")) || bytes.Count(b.JS, []byte("scene_frame(")) != 1 {
+		t.Fatal("scene entry or asset paths")
+	}
+	if audit, err := attest.AuditJS(string(b.JS)); err != nil || !audit.OK {
+		t.Fatalf("bundle audit: %+v %v", audit, err)
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("recording WebGPU test requires node")
+	}
+	bridge, err := js.EmitCapBridge(nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, "bridge.mjs"), bridge, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(node, "--input-type=module")
+	cmd.Dir = dir
+	cmd.Stdin = bytes.NewReader(bytes.Join([][]byte{b.JS, []byte(sceneBrowserTest)}, []byte("\n")))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("recording device: %v\n%s", err, out)
+	} else {
+		t.Log(string(out))
+	}
+}
+
+const sceneBrowserTest = `
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {createCapBridge} from "./bridge.mjs";
+
+const wasm = readFileSync("scene.wasm");
+const {instance:{exports:x}} = await WebAssembly.instantiate(wasm);
+const slice = (p,n) => BigInt(p)|(BigInt(n)<<32n);
+const ptr = 16384, bytes = new Uint8Array(x.memory.buffer);
+const n = x.scene_frame(slice(8192,4096),0n,slice(ptr,8192));
+const setup = bytes.slice(ptr,ptr+n);
+const deltaLen = x.scene_frame(slice(8192,4096),0n,slice(ptr,8192));
+const delta = bytes.slice(ptr,ptr+deltaLen);
+const reset = setup.slice(), header = new DataView(reset.buffer);
+header.setUint32(12,5,true);
+header.setUint32(16,3,true);
+header.setUint32(24,2,true);
+header.setUint32(56,gpuCRC32C(reset),true);
+
+let acquisitions=0, submits=0, created=0, destroyed=0, draws=0, indexed=0, groups=0, textures=0, surfaces=0;
+let backing=x.memory.buffer, teardown, onError, lose;
+const errors=[], offsets=[], strides=[], writes=[];
+function resource(props={}) {
+  created++;
+  let dead=false;
+  return {...props,destroy(){assert.equal(dead,false,"double destroy");dead=true;destroyed++;teardown?.();}};
+}
+const pass = {
+  setPipeline(p){assert.ok(p);},
+  setBindGroup(group,bg,dynamic){assert.equal(group,0);assert.ok(bg);offsets.push(...dynamic);},
+  setIndexBuffer(buf,fmt,off,len){assert.equal(fmt,"uint16");assert.equal(len,8);},
+  setVertexBuffer(slot,buf,off,size){assert.equal(slot,0);assert.equal(size,buf.size);},
+  draw(...args){assert.deepEqual(args,[3,1,0,0]);draws++;},
+  drawIndexed(...args){assert.deepEqual(args,[3,2,0,0,0]);indexed++;},
+  end(){}
+};
+const device = {
+  lost:new Promise(resolve=>{lose=resolve;}),
+  addEventListener(name,cb){assert.equal(name,"uncapturederror");onError=cb;},
+  createBuffer(desc){return resource(desc);},
+  createTexture(desc){assert.equal(desc.format,"rgba8unorm");return resource({createView:()=>({view:true})});},
+  createSampler(desc){assert.equal(desc.magFilter,"linear");return {sampler:true};},
+  createShaderModule({code}){assert.ok(code.includes("@vertex"));return {};},
+  createBindGroupLayout({entries}){assert.equal(entries[0].buffer.hasDynamicOffset,true);return {};},
+  createPipelineLayout({bindGroupLayouts}){assert.equal(bindGroupLayouts.length,1);return {};},
+  createRenderPipeline({vertex,fragment}){
+    const [v]=vertex.buffers;
+    assert.equal(v.stepMode,"instance");
+    assert.equal(v.attributes.length,v.arrayStride/16);
+    assert.equal(fragment.targets[0].format,"bgra8unorm");
+    strides.push(v.arrayStride);
+    return {getBindGroupLayout:()=>({})};
+  },
+  createBindGroup({entries}){
+    groups++;
+    assert.equal(entries[0].resource.size,240);
+    assert.ok(entries[1].resource.view && entries[2].resource.sampler);
+    return {};
+  },
+  createCommandEncoder(){return {
+    beginRenderPass({colorAttachments}){assert.ok(colorAttachments[0].view.surface);return pass;},
+    finish(){return "commands";}
+  };},
+  queue:{
+    writeBuffer(buf,off,data){assert.equal(data.buffer,backing);writes.push([off,data.length]);},
+    writeTexture(dest,data,layout,extent){
+      assert.equal(data.buffer,backing);assert.deepEqual([...data],[255,255,255,255]);
+      assert.deepEqual(extent,[1,1,1]);assert.equal(layout.bytesPerRow,4);textures++;
+    },
+    submit(commands){assert.deepEqual(commands,["commands"]);submits++;}
+  },
+  destroy(){}
+};
+const canvas = {getContext(kind){
+  assert.equal(kind,"webgpu");
+  return {configure(desc){assert.equal(desc.device,device);},
+          getCurrentTexture(){surfaces++;return {createView:()=>({surface:true})};}};
+}};
+Object.defineProperty(globalThis,"navigator",{value:{gpu:{async requestAdapter(){
+  acquisitions++;return {async requestDevice(){return device;}};
+}}},configurable:true});
+
+const bridge=createCapBridge({memory:x.memory,canvas,onGPUError:e=>errors.push(e)});
+const {p9}=bridge.imports;
+bytes.set(new TextEncoder().encode("/gpu/submit"));
+const fd=p9.open(0,11,1);
+function send(data){bytes.set(data,ptr);return p9.write(fd,ptr,data.length);}
+const corrupt=setup.slice();corrupt[100]^=1;
+assert.equal(send(corrupt),-22);
+const badSpan=setup.slice(), badHeader=new DataView(badSpan.buffer);
+badHeader.setUint32(112,96,true);
+badHeader.setUint32(56,gpuCRC32C(badSpan),true);
+assert.equal(send(badSpan),-22);
+assert.equal(acquisitions,0);
+assert.equal(send(setup),-11);
+await bridge.gpuPlayer.ready;
+assert.equal(send(setup),n);
+assert.equal(acquisitions,1);
+assert.equal(send(setup),-22);
+writes.length=0;
+assert.equal(send(delta),delta.length);
+assert.deepEqual(writes,[[80,80]]);
+assert.equal(created,5);
+assert.equal(send(reset),n);
+assert.equal(destroyed,5);
+assert.deepEqual(strides,[64,80,64,80]);
+assert.deepEqual(offsets,[0,256,0,256,0,256]);
+assert.deepEqual([submits,draws,indexed,groups,textures,surfaces],[3,3,3,4,2,3]);
+teardown=()=>bridge.gpuPlayer.close();
+bridge.gpuPlayer.close();
+bridge.gpuPlayer.close();
+assert.equal(destroyed,created);
+teardown=null;
+assert.deepEqual(errors,[]);
+
+// Drive the actual static loader, including initial asynchronous acquisition.
+const scene=await createScene({wasm,canvas,onGPUError:e=>errors.push(e)});
+backing=scene.memory.buffer;
+assert.equal(await scene.frame(),n);
+assert.equal(await scene.frame(),delta.length);
+assert.equal(submits,5);
+assert.deepEqual(errors,[]);
+onError({error:"uncaptured"});
+assert.deepEqual(errors,["uncaptured"]);
+assert.equal(destroyed,created);
+scene.close();
+const player=createGPUPlayer({gpuDevice:device,canvas,onGPUError:e=>errors.push(e)});
+backing=x.memory.buffer;
+bytes.set(setup,ptr);
+assert.equal(player.replay(bytes.subarray(ptr,ptr+n)),n);
+lose("lost");
+await Promise.resolve();
+assert.deepEqual(errors,["uncaptured","lost"]);
+assert.equal(destroyed,created);
+assert.equal(player.replay(delta),-5);
+console.log("WebGPU mock: CRC, bulk spans, setup, delta, reset, dynamic offsets, both draws, zero-copy uploads, reentrant close, uncaptured error and loss passed");
 `

@@ -1,6 +1,7 @@
 package js
 
 import (
+	_ "embed"
 	"fmt"
 	"strconv"
 	"strings"
@@ -8,6 +9,9 @@ import (
 	"github.com/odvcencio/kuda/emit/wasm32"
 	"github.com/odvcencio/kuda/ir"
 )
+
+//go:embed gpu_v2.js
+var gpuV2JS string
 
 // CapMask identifies which Plan 9 browser capability trees are active in a module.
 type CapMask uint8
@@ -175,6 +179,9 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 		expPrefix = ""
 	}
 
+	if hasGPU {
+		w("%s", gpuV2JS)
+	}
 	w("%sfunction createCapBridge(cfg = {}) {", expPrefix)
 	w("  const doc = cfg.doc || globalThis.document;")
 	w(`  const td = new TextDecoder("utf-8", { ignoreBOM: true });`)
@@ -538,38 +545,8 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 		w("    }")
 		w("  };")
 
-		w(`  const gpuPlayer = cfg.gpuPlayer || null;
-  const gpuMagicV2 = 0x%X, gpuHeaderBytesV2 = %d;
-  let gpuCrcTable;
-  const gpuCRC32C = (bytes) => {
-    if (!gpuCrcTable) {
-      gpuCrcTable = new Uint32Array(256);
-      for (let i = 0; i < 256; i++) {
-        let c = i;
-        for (let j = 0; j < 8; j++) c = (c >>> 1) ^ ((c & 1) ? 0x82F63B78 : 0);
-        gpuCrcTable[i] = c;
-      }
-    }
-    let crc = -1;
-    for (let i = 0; i < bytes.length; i++) {
-      const b = i >= 56 && i < 60 ? 0 : bytes[i];
-      crc = (crc >>> 8) ^ gpuCrcTable[(crc ^ b) & 255];
-    }
-    return ~crc >>> 0;
-  };
-  const validateGpuV2Header = (bytes) => {
-    const n = bytes.byteLength;
-    if (n < gpuHeaderBytesV2 || (n & 15) !== 0) return false;
-    const h = new DataView(bytes.buffer, bytes.byteOffset, n);
-    const word = (offset) => h.getUint32(offset, true);
-    const bulkOffset = word(40);
-    const commandEnd = gpuHeaderBytesV2 + word(36);
-    return word(0) === gpuMagicV2 && h.getUint16(4, true) === %d &&
-      h.getUint16(6, true) === gpuHeaderBytesV2 && word(8) === n &&
-      (word(12) & ~7) === 0 && word(60) === 0 && word(32) === gpuHeaderBytesV2 &&
-      bulkOffset === Math.ceil(commandEnd / 16) * 16 && bulkOffset + word(44) === n &&
-      word(56) === gpuCRC32C(bytes);
-  };`, GpuMagicV2, GpuHeaderBytesV2, GpuStreamV2)
+		w("  const builtinGPU = cfg.gpuPlayer === undefined;")
+		w("  const gpuPlayer = builtinGPU ? createGPUPlayer(cfg) : cfg.gpuPlayer;")
 
 		w("  const gpuWrite = (targetFd, dataPtr, dataLen, dstOff = 0) => {")
 		w("    sync();")
@@ -580,7 +557,7 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
         dataPtr + dataLen > u8.byteLength) return -14;
     if (k === 7 || (k === 2 && dataLen >= 4 && dv.getUint32(dataPtr, true) === gpuMagicV2)) {
       const view = u8.subarray(dataPtr, dataPtr + dataLen);
-      if (!validateGpuV2Header(view)) return -22;
+      if (!builtinGPU && !validateGpuV2Header(view)) return -22;
       if (!gpuPlayer) return -95;
       try {
         const result = gpuPlayer.replay(view, { memory: mem, ptr: dataPtr, len: dataLen });
@@ -625,7 +602,7 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
     }
     return 0;
   };`, GpuCtlNegotiateABI, GpuStreamV2, GpuStreamV1, GpuCtlSubmitFrame, GpuCtlResetEpoch)
-		w("  const gpuClose = (fd) => { const o = fids[fd]; if (!o) return -1; o.destroy?.(); return releaseFid(fd); };")
+		w("  const gpuClose = (fd) => { const o = fids[fd]; if (!o) return -1; const result = releaseFid(fd); o.destroy?.(); return result; };")
 	}
 
 	if hasNav {
@@ -772,7 +749,8 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 		w("    preserveMorph: (root, fn) => { const st = captureMorph(root); const r = fn(); restoreMorph(st, root); return r; },")
 	}
 	if hasGPU {
-		w("    mountGPU: (dev, bufs) => { gpuDev = dev; if (bufs) gpuBufs = bufs; return allocFid(dev, 2, 4); },")
+		w("    gpuPlayer,")
+		w("    mountGPU: (dev, bufs) => { if (builtinGPU) gpuPlayer.mount(dev); gpuDev = dev; if (bufs) gpuBufs = bufs; return allocFid(dev, 2, 4); },")
 	}
 	w("    get: (fd) => (fd > 0 && fd < fids.length ? fids[fd] : null),")
 	w("    stats: () => Object.freeze({ slabSize: fids.length, freeCount: free.length, activeHandles: active, blockedSinks, deniedCaps }),")

@@ -3390,6 +3390,12 @@ func (e *emitter) emitCall(x *ir.Call) (string, error) {
 func (e *emitter) emitCallArgs(x *ir.Call, args []string) (string, error) {
 	// Built-in zero-alloc runtime intrinsics (matching frontend/showcase names).
 	switch x.FuncName {
+	case "[]mut u8.as_bytes", "[]u8.as_bytes":
+		// Borrow a read-only byte view, evaluating the slice expression once.
+		if len(args) == 1 {
+			return fmt.Sprintf("({ %s _kd_view = (%s); (kd_slice_u8){ .ptr = _kd_view.ptr, .len = _kd_view.len }; })",
+				e.cType(x.Args[0].Type()), args[0]), nil
+		}
 	case "print", "fmt::print":
 		return e.emitPrintCall(1, false, x.Args, args), nil
 	case "println", "fmt::println", "io::println":

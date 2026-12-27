@@ -136,6 +136,8 @@ Commands:
                           Compile Kuda source, project, or [workspace] (incl. zero-libc freestanding, polyglot ABI, proof-guided elision, 6-platform C23, & 9-target portable Go)
   verify-receipt <artifact|gopkg-dir> <file.slsa.json> [--sbom file.cdx.json] [--allow-import ...] [--json]
                           Verify SLSA v1.0 provenance, optional CycloneDX 1.5 SBOM, and ELF64/Mach-O 64/PE32+/WASM/JS/GoPkg hardening
+  web-build --scene3d [-o dir] <project|file.kd>
+                          Emit a freestanding scene_frame WASM, ES module and canvas page
   web-build [-o dir] [--verify] <file.kd|file.kdm>
                           Emit std/web + std/gfx3d or .kdm Kuda Markup bundle (--verify gates on formal proofs)
   dev [--addr 127.0.0.1:8080] [--no-verify] [--entry Name] <file.kdm|dir>

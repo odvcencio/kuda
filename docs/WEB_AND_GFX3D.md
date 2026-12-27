@@ -10,6 +10,45 @@ Kuda (`δ&` — *Delta Andromedae*) replaces the separate GoSX web framework, Ti
 
 ---
 
+## Serve a pure Kuda WebGPU scene
+
+Build the [example scene](../examples/scene3d_wasm/main.kd) with the Kuda CLI.
+
+```sh
+kuda web-build --scene3d examples/scene3d_wasm -o dist/scene
+```
+
+Serve `dist/scene` as static files over HTTPS or localhost. Open `index.html` in a WebGPU browser. The page loads `scene3d_wasm.js` and `scene3d_wasm.wasm`. The build uses Kuda's wasm32 emitter. The browser runs a freestanding module with zero host imports and a plain ES module. Neither step needs Node, TypeScript, a bundler, or a Go browser runtime.
+
+For a custom build, pass a checked wasm32 module and asset name to `emit/js.EmitScene3DBrowserBundle`, then call `WriteDir`. The entry point is `@export("scene_frame")` with parameters `(mut state: []mut u8, packet: []u8, mut frame: []mut u8)` and a `u32` byte count. The loader reserves disjoint regions for 4 KiB of state, up to 1 MiB of input and 2 MiB of output. It calls the export once per frame. A zero count signals rejection.
+
+### Send scene updates from C23 to wasm32
+
+The same example builds a native program that writes a 636-byte snapshot to standard output.
+
+```sh
+kuda build --target=c23 examples/scene3d_wasm -o dist/server
+./dist/server > dist/scene/snapshot.bin
+```
+
+Both targets import [`x.scene3d`](../x/scene3d.kd). On the server, use `SceneBeginWire`, the four `ScenePut*` helpers and `SceneSealWire`. Send the returned byte range directly. In a custom page, call `await scene.frame(packet)` with a binary message after `const scene = await createScene({canvas})`. Await each frame before submitting another and call `scene.close()` on teardown. The standalone page calls `frame()` with no packet to run the example's local Kuda update loop.
+
+KSCN v1 packets contain the following little-endian `@wire` sections in order. Float values are IEEE-754 binary32 words. Matrices are column-major.
+
+| Record | Bytes | Contents |
+| --- | ---: | --- |
+| `SceneSyncHeader` | 48 | KSCN, version, 64-bit frame ID, epoch, object count, four section counts, total bytes, CRC32C with bytes 44–47 zeroed |
+| `CameraSync` | 132 | View and projection matrices, flags (bit 0 flips Y) |
+| `TransformSync` | 68 | Object ID and model matrix |
+| `MaterialSync` | 32 | Object ID, linear RGBA, roughness, metallic, flags (bit 0 selects a non-indexed draw) |
+| `InstanceDelta` | 16 + rows | Object ID, first row, count, color flag, then 64-byte transforms or 80-byte transforms with RGBA |
+
+Start each positive epoch with a camera and a complete snapshot for object IDs 1 through N (up to 64 objects and 4,096 rows each). Send IDs in increasing order within each section. Frame IDs must increase across epochs. Later packets may omit unchanged records and overwrite a contiguous row range per object. To change counts or strides, increase the epoch and send a new snapshot.
+
+`SceneInit` clears reusable state. Fresh WASM pages already start at zero. `SceneEncodeFrameV2` calls `SceneApplyWire` to validate and stage the update, writes a KGPU v2 frame, and commits state only after the frame fits. The built-in scene profile draws instanced triangles using pipelines 64 and 80, dynamic uniforms, a texture and a sampler. The 96-byte KGPU header includes the sealed graph digest and a CRC32C at offset 56. The replayer checks framing, padding and CRC before acquiring WebGPU, passes memory views to queue uploads, and reuses resources until reset or close.
+
+The `/gpu/submit` capability uses the same replayer when `gpuPlayer` is omitted. Supply `gpuDevice` for synchronous initialization. Otherwise the first valid write returns `-11` while the adapter starts. Await `bridge.gpuPlayer.ready` and retry the same bytes. The standalone loader handles startup automatically.
+
 ## 1. The M31 Grand Unification & Crisp 3-Package Separation
 
 | Package / Legacy Stack | Role & Dependency Boundary | Wire / Target Lowerings |
