@@ -1099,7 +1099,7 @@ func (c *checker) parseFnAttrs(attrs []Attr, fnName string) (ir.Target, string, 
 				if t, ok := ir.ParseTarget(arg.Value); ok {
 					targets |= t
 				} else {
-					c.errf(arg.Pos, "KD2010", "valid targets: c23, gopkg, wasm32, js, all", "unknown @target %q", arg.Value)
+					c.errf(arg.Pos, "KD2010", "valid targets: c23, gopkg, wasm32, js, ptx, all", "unknown @target %q", arg.Value)
 				}
 			}
 		case "export":
