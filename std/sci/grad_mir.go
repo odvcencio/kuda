@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -284,15 +285,14 @@ func ExpandGradAttrs(mod *ir.Module, opts ...GradOptions) ([]string, error) {
 // ── Internal Reverse-Mode Symbolic Builder ────────────────────────────────────
 
 type adNode struct {
-	id         int
-	ty         ir.Type
-	valID      int // >= 0 if stored in a primal ir.Local; -1 for inline constants
-	adjID      int // >= 0 if backed by an adjoint ir.Local; -1 for constants
-	constVal   float64
-	isConst    bool
-	isParam    bool
-	paramID    int
-	loopAdjID  int // >= 0 if adjoint comes from a persistent loop-carried adjoint local
+	id        int
+	ty        ir.Type
+	valID     int // >= 0 if stored in a primal ir.Local; -1 for inline constants
+	adjID     int // >= 0 if backed by an adjoint ir.Local; -1 for constants
+	constVal  ir.Expr
+	isParam   bool
+	paramID   int
+	loopAdjID int // >= 0 if adjoint comes from a persistent loop-carried adjoint local
 }
 
 type adFrame struct {
@@ -350,10 +350,10 @@ func (g *gradBuilder) newLocal(prefix string, ty ir.Type, mut bool) int {
 	return id
 }
 
-func (g *gradBuilder) newConstNode(ty ir.Type, val float64) int {
+func (g *gradBuilder) newConstNode(val ir.Expr) int {
 	id := len(g.nodes)
 	g.nodes = append(g.nodes, adNode{
-		id: id, ty: ty, valID: -1, adjID: -1, constVal: val, isConst: true, paramID: -1, loopAdjID: -1,
+		id: id, ty: val.Type(), valID: -1, adjID: -1, constVal: val, paramID: -1, loopAdjID: -1,
 	})
 	return id
 }
@@ -401,15 +401,15 @@ func (g *gradBuilder) newAliasNode(valID, adjID int, ty ir.Type) int {
 
 func (g *gradBuilder) nodeValExpr(nid int) ir.Expr {
 	nd := g.nodes[nid]
-	if nd.isConst {
-		return floatConst(nd.ty, nd.constVal)
+	if nd.constVal != nil {
+		return nd.constVal
 	}
 	return localGet(nd.valID, nd.ty)
 }
 
 func (g *gradBuilder) addGradStmt(dstNID int, delta ir.Expr) []ir.Stmt {
 	nd := g.nodes[dstNID]
-	if nd.isConst || nd.adjID < 0 {
+	if nd.adjID < 0 {
 		return nil
 	}
 	return []ir.Stmt{
@@ -423,7 +423,7 @@ func (g *gradBuilder) addGradStmt(dstNID int, delta ir.Expr) []ir.Stmt {
 
 func (g *gradBuilder) subGradStmt(dstNID int, delta ir.Expr) []ir.Stmt {
 	nd := g.nodes[dstNID]
-	if nd.isConst || nd.adjID < 0 {
+	if nd.adjID < 0 {
 		return nil
 	}
 	return []ir.Stmt{
@@ -894,14 +894,11 @@ func (g *gradBuilder) emitDiffExpr(e ir.Expr, frame *adFrame, expected ir.Type) 
 		if ty.Kind != ir.TypeF64 && ty.Kind != ir.TypeF32 {
 			ty = ir.TyF64
 		}
-		return g.newConstNode(ty, x.Val), nil
+		return g.newConstNode(floatConst(ty, x.Val)), nil
 
 	case *ir.ConstInt:
-		ty := expected
-		if ty.Kind != ir.TypeF64 && ty.Kind != ir.TypeF32 {
-			ty = ir.TyF64
-		}
-		return g.newConstNode(ty, float64(x.Val)), nil
+		ty := resolveFloatType(x.Ty, expected)
+		return g.newConstNode(floatConst(ty, float64(x.Val))), nil
 
 	case *ir.LocalGet:
 		if nid, ok := g.varEnv[x.LocalID]; ok {
@@ -1028,12 +1025,18 @@ func (g *gradBuilder) emitDiffExpr(e ir.Expr, frame *adFrame, expected ir.Type) 
 		return g.emitCastNode(sn, dstTy, frame), nil
 
 	case *ir.MathUnary:
-		ty := resolveFloatType(x.Ty, expected)
-		an, err := g.emitDiffExpr(x.Arg, frame, ty)
+		op, err := mathcall.GradUnary(x)
 		if err != nil {
 			return -1, err
 		}
-		return g.emitElementaryUnary(x.Op, an, frame)
+		if op == "from_bits" {
+			return g.newConstNode(x), nil
+		}
+		an, err := g.emitDiffExpr(x.Arg, frame, x.Ty)
+		if err != nil {
+			return -1, err
+		}
+		return g.emitElementaryUnary(op, an, frame)
 
 	case *ir.MathBinary:
 		ty := resolveFloatType(x.Ty, expected)
@@ -1045,7 +1048,7 @@ func (g *gradBuilder) emitDiffExpr(e ir.Expr, frame *adFrame, expected ir.Type) 
 		if err != nil {
 			return -1, err
 		}
-		return g.emitElementaryBinary(x.Op, ln, rn, frame)
+		return g.emitElementaryBinary(x.Op, "", ln, rn, frame)
 
 	case *ir.Call:
 		ty := resolveFloatType(x.Ty, expected)
@@ -1061,6 +1064,10 @@ func (g *gradBuilder) emitDiffExpr(e ir.Expr, frame *adFrame, expected ir.Type) 
 		}
 		if len(x.Args) == 2 {
 			op := normalizeMathName(x.FuncName)
+			helper := ""
+			if bound := mathcall.GradBound(x); bound != "" {
+				op, helper = bound, x.FuncName
+			}
 			if op == "min" || op == "max" {
 				ln, err := g.emitDiffExpr(x.Args[0], frame, ty)
 				if err != nil {
@@ -1070,7 +1077,9 @@ func (g *gradBuilder) emitDiffExpr(e ir.Expr, frame *adFrame, expected ir.Type) 
 				if err != nil {
 					return -1, err
 				}
-				return g.emitElementaryBinary(op, ln, rn, frame)
+				ln = g.emitCastNode(ln, ty, frame)
+				rn = g.emitCastNode(rn, ty, frame)
+				return g.emitElementaryBinary(op, helper, ln, rn, frame)
 			}
 		}
 		return -1, fmt.Errorf("unsupported call %q in @grad (supported: exp, log, sin, cos, tanh, sigmoid, relu, sqrt, abs, min, max)", x.FuncName)
@@ -1203,19 +1212,18 @@ func (g *gradBuilder) emitElementaryUnary(op string, an int, frame *adFrame) (in
 	}
 }
 
-func (g *gradBuilder) emitElementaryBinary(op string, ln, rn int, frame *adFrame) (int, error) {
+func (g *gradBuilder) emitElementaryBinary(op, helper string, ln, rn int, frame *adFrame) (int, error) {
 	op = strings.TrimPrefix(strings.TrimPrefix(op, "f64_"), "f32_")
+	if op != "min" && op != "max" {
+		return -1, fmt.Errorf("unsupported binary math op %q in @grad", op)
+	}
 	ty := g.nodes[ln].ty
 	if g.nodes[rn].ty.Kind != ty.Kind {
 		rn = g.emitCastNode(rn, ty, frame)
 	}
 	lVal := g.nodeValExpr(ln)
 	rVal := g.nodeValExpr(rn)
-	mop := "f64_" + op
-	if ty.Kind == ir.TypeF32 {
-		mop = "f32_" + op
-	}
-	nid := g.newValueNode(frame, ty, &ir.MathBinary{Op: mop, A: lVal, B: rVal, Ty: ty})
+	nid := g.newValueNode(frame, ty, mathcall.GradBoundValue(op, helper, lVal, rVal))
 	gn := localGet(g.nodes[nid].adjID, ty)
 	cmp := "<="
 	if op == "max" {
@@ -1347,7 +1355,9 @@ func (g *gradBuilder) emitNonDiffExpr(e ir.Expr) (ir.Expr, error) {
 			}
 			return &ir.MathBinary{Op: mop, A: args[0], B: args[1], Ty: ty}, nil
 		}
-		return &ir.Call{FuncName: x.FuncName, IsExtern: x.IsExtern, Args: args, Ty: x.Ty}, nil
+		call := *x
+		call.Args = args
+		return &call, nil
 	default:
 		return nil, fmt.Errorf("unsupported non-diff expression %T", e)
 	}
@@ -1478,6 +1488,11 @@ func (g *gradBuilder) rewritePrimalMathCalls(primal *ir.Func) {
 		switch x := e.(type) {
 		case *ir.Unary:
 			x.Operand = rwExpr(x.Operand)
+		case *ir.MathUnary:
+			x.Arg = rwExpr(x.Arg)
+		case *ir.MathBinary:
+			x.A = rwExpr(x.A)
+			x.B = rwExpr(x.B)
 		case *ir.Binary:
 			x.Left = rwExpr(x.Left)
 			x.Right = rwExpr(x.Right)

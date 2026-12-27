@@ -47,7 +47,7 @@ func (l *lowerer) numericCall(op string, args []ir.Expr, result ir.Type) ir.Expr
 			l.numeric[name] = fmt.Sprintf("struct %s { %s: %s, %s: %s }\n", pair.Name, pair.Fields[0].Name, pair.Fields[0].Type, pair.Fields[1].Name, pair.Fields[1].Type) + l.numeric[name]
 		}
 	}
-	return &ir.Call{FuncName: name, Args: args, Ty: result}
+	return &ir.Call{FuncName: name, Args: args, Ty: result, NumericOp: op}
 }
 
 func (l *lowerer) linkNumeric() error {

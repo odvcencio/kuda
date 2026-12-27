@@ -807,6 +807,9 @@ type Call struct {
 	IsExtern bool
 	Args     []Expr
 	Ty       Type
+	// NumericOp identifies calls synthesized by numeric lowering for
+	// in-memory transforms. A user-defined function can share their spelling.
+	NumericOp string `json:"-"`
 }
 
 func (e *Call) Type() Type { return e.Ty }
