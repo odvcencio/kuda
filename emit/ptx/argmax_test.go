@@ -122,6 +122,20 @@ func TestRejectBadArgmaxMIR(t *testing.T) {
 		"inclusive":        func(_ *ir.Func, loop *ir.ForRange) { loop.Body[3].(*ir.ForRange).Inclusive = true },
 		"unknown_slot":     func(_ *ir.Func, loop *ir.ForRange) { loop.Body[2].(*ir.LocalSet).LocalID = 500 },
 		"wrong_input_type": func(fn *ir.Func, _ *ir.ForRange) { fn.Params[0].Type = ir.SliceOf(ir.TyU32, false) },
+		"wrong_bound_ref": func(_ *ir.Func, loop *ir.ForRange) {
+			loop.End.(*ir.SliceLen).Slice.(*ir.LocalGet).Ty = ir.SliceOf(ir.TyU32, false)
+		},
+		"wrong_width_ref": func(_ *ir.Func, loop *ir.ForRange) {
+			div := loop.Body[0].(*ir.LocalSet).Val.(*ir.Binary)
+			div.Left.(*ir.SliceLen).Slice.(*ir.LocalGet).Ty = ir.SliceOf(ir.TyF32, true)
+		},
+		"wrong_read_ref": func(_ *ir.Func, loop *ir.ForRange) {
+			cond := loop.Body[3].(*ir.ForRange).Body[0].(*ir.If).Cond.(*ir.Binary)
+			cond.Right.(*ir.IndexGet).Base.(*ir.LocalGet).Ty = ir.SliceOf(ir.TyU32, false)
+		},
+		"wrong_store_ref": func(_ *ir.Func, loop *ir.ForRange) {
+			loop.Body[4].(*ir.IndexSet).Base.(*ir.LocalGet).Ty = ir.TyU32
+		},
 		"wrong_index_type": func(fn *ir.Func, loop *ir.ForRange) {
 			fn.Locals[loop.Body[1].(*ir.LocalSet).LocalID-len(fn.Params)].Type = ir.TyF32
 		},

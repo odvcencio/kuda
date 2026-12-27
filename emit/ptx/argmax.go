@@ -11,8 +11,14 @@ import (
 // the width from the input and output lengths fixes both row boundaries:
 // a caller cannot supply a data-dependent stride or an initial candidate.
 func matchArgmax(fn *ir.Func, outer *ir.ForRange, end *ir.SliceLen) bool {
+	// Emit also accepts MIR directly. A parameter reference must agree
+	// with both the argument's position and its declared slice type.
+	param := func(expr ir.Expr, id int) bool {
+		ref, ok := expr.(*ir.LocalGet)
+		return ok && ref != nil && ref.LocalID == id && ref.Ty.Equal(fn.Params[id].Type)
+	}
 	if len(fn.Params) != 2 || !fn.Params[0].Type.Equal(ir.SliceOf(ir.TyF32, false)) ||
-		!fn.Params[1].Type.Equal(ir.SliceOf(ir.TyU32, true)) || localID(end.Slice) != 1 || len(outer.Body) != 5 {
+		!fn.Params[1].Type.Equal(ir.SliceOf(ir.TyU32, true)) || !param(end.Slice, 1) || len(outer.Body) != 5 {
 		return false
 	}
 	width, a := outer.Body[0].(*ir.LocalSet)
@@ -32,7 +38,7 @@ func matchArgmax(fn *ir.Func, outer *ir.ForRange, end *ir.SliceLen) bool {
 	}
 	size := func(expr ir.Expr, id int) bool {
 		n, ok := expr.(*ir.SliceLen)
-		return ok && localID(n.Slice) == id
+		return ok && param(n.Slice, id)
 	}
 	index := func(expr ir.Expr, id int) bool {
 		return localID(expr) == id && expr.Type().Kind == ir.TypeUsize
@@ -58,7 +64,7 @@ func matchArgmax(fn *ir.Func, outer *ir.ForRange, end *ir.SliceLen) bool {
 	}
 	load := func(expr ir.Expr, id int) bool {
 		read, ok := expr.(*ir.IndexGet)
-		if !ok || read.Ty.Kind != ir.TypeF32 || localID(read.Base) != 0 {
+		if !ok || read.Ty.Kind != ir.TypeF32 || !param(read.Base, 0) {
 			return false
 		}
 		off, ok := read.Index.(*ir.Binary)
@@ -74,7 +80,7 @@ func matchArgmax(fn *ir.Func, outer *ir.ForRange, end *ir.SliceLen) bool {
 	}
 	cast, ok := store.Val.(*ir.Cast)
 	return ok && cast.DstTy.Kind == ir.TypeU32 && index(cast.Src, best.LocalID) &&
-		localID(store.Base) == 1 && index(store.Index, outer.ItemID)
+		param(store.Base, 1) && index(store.Index, outer.ItemID)
 }
 
 type argmaxStage uint8
