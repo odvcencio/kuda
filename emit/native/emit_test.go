@@ -57,6 +57,40 @@ func run(t *testing.T, text, in, out string, code int) {
 }
 
 func TestNative(t *testing.T) {
+	t.Run("nan_bits", func(t *testing.T) {
+		run(t, `pkg nan_bits
+func check(a: f64, b: f32, zero: f32) {
+    assert(math.f64_bits(a + 1.0) == 0x7ff800000000002au64)
+    assert(math.f32_bits(b * 2.0f32) == 0xffc00078u32)
+    assert(math.f32_bits(zero / zero) == 0xffc00000u32)
+    assert(math.f64_bits(math.sqrt(-1.0)) == 0xfff8000000000000u64)
+}
+func main() {
+    check(math.f64_from_bits(0x7ff800000000002au64),math.f32_from_bits(0xffc00078u32),0.0f32)
+}
+`, "", "", 0)
+	})
+	t.Run("byte_search", func(t *testing.T) {
+		run(t, `pkg byte_search
+func main() {
+    assert(str.index_of("aaab", "aab") == 1)
+    assert(str.index_of("text","") == 0)
+    assert(str.index_of("","x") == -1)
+    assert(!"a".starts_with("ab"))
+    assert("foo".starts_with(""))
+    assert(!"abc".contains("x"))
+}
+`, "", "", 0)
+	})
+	t.Run("mixed_payload_alignment", func(t *testing.T) {
+		run(t, `pkg enums
+enum Mixed { Tiny(u8), Wide(i64), Empty }
+func sample(m: Mixed) -> i64 {
+    return match m { .Tiny(v) => v as i64, .Wide(n) => n, .Empty => 0, }
+}
+func main() { println("{} {}",sample(Mixed.Tiny(17)),sample(Mixed.Wide(128))) }
+`, "", "17 128\n", 0)
+	})
 	t.Run("enum", func(t *testing.T) {
 		run(t, `pkg geometry
 enum Shape { Circle(i64), Rect(u8,i64), }

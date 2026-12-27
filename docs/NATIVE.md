@@ -51,9 +51,10 @@ capability checks and `build --locked` checks apply to projects.
 The direct backend is experimental. It supports single-threaded programs
 with integer and floating-point arithmetic, function calls, branches,
 loops, arrays, slices, records, enum matches, borrowing, bounded arenas,
-error propagation, cleanup and standard stream I/O. The compiler reports
-unsupported operations. For example, programs using channels, parallel
-workers, durable tasks, arbitrary external calls or the full Plan 9 service
+error propagation, cleanup and standard stream I/O. A checked `par for`
+runs as one contiguous chunk on one worker. The receipt records this
+schedule. The compiler reports unsupported operations. For example,
+programs using channels, durable tasks, arbitrary external calls or the full Plan 9 service
 runtime currently need a different target. Direct builds never retry with
 a different compiler. Test executables on the target operating system before
 deploying them.

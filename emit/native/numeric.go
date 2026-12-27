@@ -157,6 +157,14 @@ func (g *compiler) binary(x *ir.Binary) {
 }
 
 func (g *compiler) same(l, r ir.Expr) {
+	if nicheID(l.Type()) && r.Type().IsInteger() {
+		p := g.tempValue(l)
+		g.value(r)
+		g.load(b, fp, p, 4, false)
+		g.cmp(a, b)
+		g.flag(equal)
+		return
+	}
 	if l.Type().Kind == ir.TypeEnum && r.Type().Equal(l.Type()) {
 		en := g.enums[l.Type().Name]
 		if en == nil || en.HasPayload {
@@ -281,10 +289,8 @@ func (g *compiler) floatBinary(op string, t ir.Type) {
 		g.fail("unsupported floating operation %q", op)
 	}
 	if g.arm {
-		if wide {
-			arm |= 1 << 22
-		}
-		g.word(arm)
+		g.armFloatResult(arm, wide, false)
+		return
 	} else {
 		g.fpPrefix(wide)
 		g.bytes(0x0f, x86, 0xc1)
@@ -292,9 +298,36 @@ func (g *compiler) floatBinary(op string, t ir.Type) {
 	g.fromFP(wide)
 }
 
+// AArch64 and amd64 choose different sign bits for an invalid floating
+// operation on non-NaN inputs. Kuda's binary parity contract uses the
+// negative quiet NaN. Keep an input NaN's sign and payload untouched.
+func (g *compiler) armFloatResult(op uint32, wide, unary bool) {
+	var size uint32
+	if wide {
+		size = 1 << 22
+	}
+	cmp := uint32(0x1e212000) // fcmp s0,s1
+	if unary {
+		cmp = 0x1e202000 // fcmp s0,s0
+	}
+	g.word(cmp | size)
+	g.word(op | size)         // floating arithmetic preserves NZCV
+	g.word(0x1e207400 | size) // fccmp s0,s0,#0,vc
+	g.fromFP(wide)
+	if wide {
+		g.word(0xb241000f) // orr x15,x0,#(1<<63)
+	} else {
+		g.word(0x3201000f) // orr w15,w0,#(1<<31)
+	}
+	g.word(0x9a8061e0) // csel x0,x15,x0,vs
+}
+
 func (g *compiler) floatUnary(op string, t ir.Type) {
 	wide := t.Kind == ir.TypeF64
 	switch strings.TrimPrefix(strings.TrimPrefix(op, "f64_"), "f32_") {
+	case "bits", "from_bits":
+		// Floats travel as IEEE bit patterns in the internal ABI.
+		return
 	case "abs":
 		mask := uint64(math.MaxInt32)
 		if wide {
@@ -305,11 +338,8 @@ func (g *compiler) floatUnary(op string, t ir.Type) {
 	case "sqrt":
 		g.toFP(wide, false)
 		if g.arm {
-			if wide {
-				g.word(0x1e61c000)
-			} else {
-				g.word(0x1e21c000)
-			}
+			g.armFloatResult(0x1e21c000, wide, true)
+			return
 		} else {
 			g.fpPrefix(wide)
 			g.bytes(0x0f, 0x51, 0xc0)

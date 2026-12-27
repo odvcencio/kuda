@@ -41,7 +41,7 @@ func (g *compiler) statement(s ir.Stmt) {
 		off := g.local(v.LocalID)
 		t := g.fn.fn.LocalByID(v.LocalID).Type
 		if v.Val == nil {
-			g.clear(off, g.size(t))
+			g.zero(off, t)
 			return
 		}
 		if aggregate(t) {
@@ -110,7 +110,9 @@ func (g *compiler) statement(s ir.Stmt) {
 		g.mark(end)
 	case *ir.ForRange:
 		if v.Parallel {
-			g.fail("par for needs a scheduling runtime")
+			// A single worker executes the entire checked range. Both
+			// bounds are evaluated once and the join is synchronous.
+			g.loopFacts = append(g.loopFacts, ir.LoopFact{At: v.Pos.String(), Line: v.Pos.Line, How: "single-worker", Why: "native par for uses one contiguous chunk"})
 		}
 		g.forRange(v)
 	case *ir.Switch:

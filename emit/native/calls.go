@@ -45,6 +45,9 @@ func (g *compiler) invoke(x *ir.Call, out int) {
 	case "str::as_bytes", "str::from_bytes", "[]mut u8.as_bytes", "[]u8.as_bytes":
 		require(1)
 		g.put(args[0], out)
+	case "str::eq", "str::starts_with", "str::contains", "str::index_of":
+		require(2)
+		g.searchString(x, out)
 	case "arena::alloc", "Arena.alloc", "&mut Arena.alloc", "Arena.buf", "&mut Arena.buf",
 		"arena::alloc_zeroed", "Arena.alloc_zeroed", "&mut Arena.alloc_zeroed",
 		"arena::alloc_bytes", "Arena.alloc_bytes", "&mut Arena.alloc_bytes":
@@ -136,10 +139,36 @@ func (g *compiler) optionalLayout(t ir.Type) (off, width int) {
 		return round(1, align), 1
 	}
 }
+
+// Fid and Idx use all-ones as the absent value. Pointer-like options
+// use a null address, and the remaining layouts have a leading bool.
+func nicheID(t ir.Type) bool {
+	return t.Kind == ir.TypeOptional && t.Elem != nil && (t.Elem.Kind == ir.TypeFid || t.Elem.Kind == ir.TypeIdx)
+}
+func (g *compiler) zero(out int, t ir.Type) {
+	if nicheID(t) {
+		g.imm(a, 0xffffffff)
+		g.store(a, fp, out, 4)
+		return
+	}
+	g.clear(out, g.size(t))
+}
+func (g *compiler) present(x ir.Expr) int {
+	_, width := g.optionalLayout(x.Type())
+	p := g.tempValue(x)
+	g.load(a, fp, p, width, false)
+	if nicheID(x.Type()) {
+		g.imm(b, 0xffffffff)
+		g.cmp(a, b)
+	} else {
+		g.test(a)
+	}
+	return p
+}
 func (g *compiler) optional(x *ir.Call, out int) {
 	name := strings.TrimPrefix(x.FuncName, "opt::")
 	if name == "none" {
-		g.clear(out, g.size(x.Ty))
+		g.zero(out, x.Ty)
 		return
 	}
 	if len(x.Args) == 0 {
@@ -155,10 +184,8 @@ func (g *compiler) optional(x *ir.Call, out int) {
 		g.assign(x.Args[0], out+off, *x.Ty.Elem)
 		return
 	}
-	off, width := g.optionalLayout(x.Args[0].Type())
-	p := g.tempValue(x.Args[0])
-	g.load(a, fp, p, width, false)
-	g.test(a)
+	off, _ := g.optionalLayout(x.Args[0].Type())
+	p := g.present(x.Args[0])
 	switch name {
 	case "is_some":
 		g.flag(notEqual)

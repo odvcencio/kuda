@@ -47,6 +47,7 @@ type compiler struct {
 	end               *label
 	loops             []loop
 	deferred          []*ir.Defer
+	loopFacts         []ir.LoopFact
 	cleaning          bool
 	didIO             bool
 }
@@ -120,7 +121,7 @@ func Emit(mod *ir.Module, target Target) (result *Result, err error) {
 		g.function(g.functions[fn.Name])
 		codeSize := len(g.code) - start
 		info := &receipt.Functions[i]
-		info.Codegen = &ir.CodegenReceipt{FrameBytes: round(g.peak, 16) + 16, CodeBytes: codeSize, SpillSlots: (g.peak - g.base + 7) / 8}
+		info.Codegen = &ir.CodegenReceipt{FrameBytes: round(g.peak, 16) + 16, CodeBytes: codeSize, SpillSlots: (g.peak - g.base + 7) / 8, Loops: g.loopFacts}
 		if g.didIO {
 			info.Effects.MayBlock = true
 			info.Effects.Syscall = &ir.FactSite{Callee: "stdio", Reason: "native standard stream"}
@@ -304,6 +305,7 @@ func (g *compiler) transfer(out, in, n int) {
 func (g *compiler) function(fn *routine) {
 	g.fn, g.pos = fn, fn.fn.Pos
 	g.stack, g.peak, g.didIO = 0, 0, false
+	g.loopFacts = nil
 	g.end = new(label)
 	g.locals = make(map[int]int)
 	g.mark(&fn.entry)

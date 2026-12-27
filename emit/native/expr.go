@@ -27,7 +27,7 @@ func (g *compiler) put(x ir.Expr, out int) {
 		g.propagate(v, out)
 		return
 	case *ir.ConstNull:
-		g.clear(out, n)
+		g.zero(out, t)
 		return
 	case *ir.ConstStr:
 		g.stringAt(out, v.Val)
@@ -65,7 +65,14 @@ func (g *compiler) put(x ir.Expr, out int) {
 	case *ir.Cast:
 		if aggregate(t) {
 			from := v.Src.Type()
-			if from.Kind == ir.TypeArray && t.Kind == ir.TypeSlice {
+			if t.Kind == ir.TypeEnum && from.IsInteger() && !aggregate(from) {
+				en := g.enums[t.Name]
+				if en == nil || en.HasPayload {
+					g.fail("cannot cast %s to %s", from, t)
+				}
+				g.value(v.Src)
+				g.store(a, fp, out, int(en.TagSize))
+			} else if from.Kind == ir.TypeArray && t.Kind == ir.TypeSlice {
 				g.addr(v.Src)
 				g.store(a, fp, out, 8)
 				g.imm(a, uint64(from.ArrayLen))
@@ -79,6 +86,12 @@ func (g *compiler) put(x ir.Expr, out int) {
 		}
 	}
 	if aggregate(t) {
+		if v, ok := x.(*ir.ConstInt); ok && t.Kind == ir.TypeEnum {
+			g.clear(out, n)
+			g.imm(a, v.Val)
+			g.store(a, fp, out, int(g.enums[t.Name].TagSize))
+			return
+		}
 		switch v := x.(type) {
 		case *ir.LocalGet, *ir.GlobalGet, *ir.IndexGet, *ir.FieldGet, *ir.Unary:
 			g.addr(x)
@@ -105,7 +118,7 @@ func (g *compiler) assign(x ir.Expr, out int, t ir.Type) {
 	}
 	if aggregate(t) || aggregate(x.Type()) {
 		if _, ok := x.(*ir.ConstNull); ok {
-			g.clear(out, g.size(t))
+			g.zero(out, t)
 			return
 		}
 		if x.Type().Kind == ir.TypeArray && t.Kind == ir.TypeSlice {
@@ -164,6 +177,16 @@ func (g *compiler) value(x ir.Expr) {
 		g.globalAddr(v.GlobalID)
 		g.scalar(a, 0, t)
 	case *ir.FieldGet, *ir.IndexGet:
+		if f, ok := v.(*ir.FieldGet); ok && f.Base.Type().Kind == ir.TypeArray && f.Field == "len" {
+			g.addr(f.Base)
+			g.imm(a, uint64(f.Base.Type().ArrayLen))
+			return
+		}
+		if f, ok := v.(*ir.FieldGet); ok && f.Base.Type().Kind == ir.TypeOptional && f.Field == "has_val" {
+			g.present(f.Base)
+			g.flag(notEqual)
+			return
+		}
 		g.addr(x)
 		g.scalar(a, 0, t)
 		if t.IsBigEndian() {
@@ -193,6 +216,7 @@ func (g *compiler) value(x ir.Expr) {
 		g.equalBytes()
 	case *ir.SliceLen:
 		if v.Slice.Type().Kind == ir.TypeArray {
+			g.addr(v.Slice)
 			g.imm(a, uint64(v.Slice.Type().ArrayLen))
 			return
 		}
@@ -207,6 +231,16 @@ func (g *compiler) value(x ir.Expr) {
 		off := g.tempValue(x)
 		g.scalar(fp, off, t)
 	case *ir.Cast:
+		if from := v.Src.Type(); from.Kind == ir.TypeEnum {
+			en := g.enums[from.Name]
+			if en == nil || en.HasPayload {
+				g.fail("cannot cast %s to %s", from, t)
+			}
+			repr := ir.Type{Kind: en.Repr}
+			g.value(&ir.TagOf{Val: v.Src, Ty: repr})
+			g.convert(repr, t)
+			return
+		}
 		g.value(v.Src)
 		g.convert(v.Src.Type(), t)
 	case *ir.Unary:
@@ -268,7 +302,13 @@ func (g *compiler) addr(x ir.Expr) {
 		if variant, ok := v.Base.(*ir.FieldGet); ok {
 			if payload, ok := variant.Base.(*ir.FieldGet); ok && payload.Field == "payload" && payload.Base.Type().Kind == ir.TypeEnum {
 				t := payload.Base.Type()
-				off := uint64(payload.Offset) + uint64(variant.Offset) + uint64(v.Offset)
+				// The tag is followed by a union. Its alignment comes
+				// from the widest variant, including on a narrow match.
+				en := g.enums[t.Name]
+				if en == nil {
+					g.fail("unknown enum %s", t)
+				}
+				off := uint64(ir.AlignUp(en.TagSize, en.Align)) + uint64(variant.Offset) + uint64(v.Offset)
 				if off+uint64(g.size(v.Ty)) > uint64(g.size(t)) {
 					g.fail("invalid payload field %s.%s", t, v.Field)
 				}
@@ -303,6 +343,16 @@ func (g *compiler) place(x ir.Expr) ir.Type {
 	return t
 }
 func (g *compiler) field(t ir.Type, name string) ir.FieldLayout {
+	if t.Kind == ir.TypeResult && name == "err" {
+		return ir.FieldLayout{Name: name, Type: g.errorType(t)}
+	}
+	if t.Kind == ir.TypeResult && name == "val" && t.Elem != nil {
+		return ir.FieldLayout{Name: name, Type: *t.Elem, Offset: uint32(g.valueOffset(t))}
+	}
+	if t.Kind == ir.TypeOptional && name == "val" && t.Elem != nil {
+		offset, _ := g.optionalLayout(t)
+		return ir.FieldLayout{Name: name, Type: *t.Elem, Offset: uint32(offset)}
+	}
 	if isSlice(t) && (name == "len" || name == "ptr") {
 		var off uint32
 		if name == "len" {
@@ -452,11 +502,7 @@ func (g *compiler) variant(v *ir.MakeEnum, out int) {
 	if !ok {
 		g.fail("unknown variant %s", v.Variant)
 	}
-	align := 1
-	for _, item := range en.Variants {
-		align = max(align, int(item.PayloadAlign))
-	}
-	offset := round(int(en.TagSize), align)
+	offset := int(ir.AlignUp(en.TagSize, en.Align))
 	for i, arg := range v.Payload {
 		var t ir.Type
 		switch {
