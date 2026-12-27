@@ -166,11 +166,14 @@ func TestRejectUnprovenColumnShifts(t *testing.T) {
 
 func TestPackedColumnMIRTypes(t *testing.T) {
 	for name, change := range map[string]func(*ir.Binary, *ir.Binary, *ir.Binary){
-		"group divisor": func(group, mod, mul *ir.Binary) { group.Right.(*ir.ConstInt).Ty = ir.TyU32 },
-		"group base":    func(group, mod, mul *ir.Binary) { group.Left.(*ir.LocalGet).Ty = ir.TyU32 },
-		"modulus":       func(group, mod, mul *ir.Binary) { mod.Right.(*ir.ConstInt).Ty = ir.TyU32 },
-		"field index":   func(group, mod, mul *ir.Binary) { mod.Left.(*ir.LocalGet).Ty = ir.TyU32 },
-		"multiplier":    func(group, mod, mul *ir.Binary) { mul.Right.(*ir.ConstInt).Ty = ir.TyUsize },
+		"group divisor": func(group, mod, mul *ir.Binary) { group.Right.(*ir.ConstInt).Ty = ir.TyF32 },
+		"narrow divisor": func(group, mod, mul *ir.Binary) {
+			group.Right = &ir.ConstInt{Ty: ir.TyU8, Val: 256}
+		},
+		"group base":  func(group, mod, mul *ir.Binary) { group.Left.(*ir.LocalGet).Ty = ir.TyU32 },
+		"modulus":     func(group, mod, mul *ir.Binary) { mod.Right.(*ir.ConstInt).Ty = ir.TyF32 },
+		"field index": func(group, mod, mul *ir.Binary) { mod.Left.(*ir.LocalGet).Ty = ir.TyU32 },
+		"multiplier":  func(group, mod, mul *ir.Binary) { mul.Right.(*ir.ConstInt).Ty = ir.TyF32 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			module := compile(t, transposeQ4)
@@ -199,5 +202,40 @@ func other(x: []mut u32) {
 	code, err := ptx.EmitWithOptions(mod, "sm_75", ptx.Options{SplitRows: true})
 	if err == nil || code != "" || !strings.Contains(err.Error(), "duplicate entry name") {
 		t.Fatalf("unexpected collision result: %v", err)
+	}
+}
+
+func TestColumnLiterals(t *testing.T) {
+	check := func(t *testing.T, src string) {
+		t.Helper()
+		mod := compile(t, src)
+		for _, opt := range []bool{false, true} {
+			if opt {
+				ir.OptimizeModule(mod, ir.OptOptions{})
+			}
+			if _, err := ptx.EmitWithOptions(mod, "sm_75", ptx.Options{SplitRows: true}); err != nil {
+				t.Fatalf("optimized=%v: %v", opt, err)
+			}
+		}
+	}
+	for _, suffix := range []string{"", "u8", "u16", "u32", "u64", "usize", "i32"} {
+		t.Run("index_"+suffix, func(t *testing.T) {
+			// A suffixed literal retains its own integer type. The matrix
+			// index and the result of the division are still usize.
+			check(t, product+strings.Replace(packed, "i / 8", "i / 8"+suffix, 1))
+			col := strings.Replace(transposeQ4, "i / 8", "i / 8"+suffix, 1)
+			check(t, strings.Replace(col, "i % 8", "i % 8"+suffix, 1))
+		})
+	}
+	for name, replacement := range map[string]string{
+		"masked_zero":  "q & 0u32",
+		"folded_zero":  "0u32",
+		"left_factor":  "4u32 * ((i % 8) as u32)",
+		"typed_factor": "((i % 8) as u32) * 4usize",
+		"left_mask":    "31u32 & q",
+	} {
+		t.Run(name, func(t *testing.T) {
+			check(t, strings.Replace(transposeQ4, "((i % 8) as u32) * 4u32", replacement, 1))
+		})
 	}
 }
