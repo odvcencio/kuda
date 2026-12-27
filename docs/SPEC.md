@@ -124,6 +124,22 @@ The same applies to the fallback in `value ?? fallback()` and
 from left to right. A `while` loop repeats its whole condition after
 each iteration, including after `continue`.
 
+A fixed array passes and returns by value. A function may change its own
+`mut` parameter without changing the caller's array. A return captures
+the elements before deferred code runs. You can index a call directly,
+as in `Rows(matrix)[1][2]`. You can also use a view of a temporary
+array within its scope, as in `let view = Pair()[1..]`. Returning a
+slice into a local or a temporary array is an error (`KD3002`).
+
+For an exported C23 function such as
+`@export("Rows") func Rows(mut m: [2][3]i32) -> [2][3]i32`, pass a
+two-dimensional C array. Store the result with
+`struct kd_return_Rows result = Rows(matrix);` and read
+`result.items[1][2]`. Python callers set the function's `ctypes`
+`restype` to the generated `kd_return_Rows` class. Each result owns its
+elements across later calls. Regenerate older bindings that declare a
+pointer result for fixed arrays and rebuild the caller and library together.
+
 Use `for item in collection` or `for index, item in collection` on a
 record or enum with a method such as `func (s: &Shelf<T>) Items() -> []T`.
 The receiver must be a shared reference. The method takes no additional

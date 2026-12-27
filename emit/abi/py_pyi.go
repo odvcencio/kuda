@@ -66,8 +66,14 @@ func emitPyPYI(ctx *layoutCtx) []byte {
 			params = append(params, fmt.Sprintf("%s: %s", pn, pyHintType(p.Type)))
 			cArgs = append(cArgs, pyCType(p.Type))
 		}
-		fmt.Fprintf(&b, "# ctypes: argtypes=[%s], restype=%s\n", strings.Join(cArgs, ", "), pyCType(fn.Ret))
-		fmt.Fprintf(&b, "def %s(%s) -> %s: ...\n", fname, strings.Join(params, ", "), pyHintType(fn.Ret))
+		restype, hint := pyCType(fn.Ret), pyHintType(fn.Ret)
+		if fn.Ret.Kind == ir.TypeArray {
+			name := "kd_return_" + fname
+			fmt.Fprintf(&b, "class %s(ctypes.Structure):\n    _fields_ = [(\"items\", %s)]\n    items: ctypes.Array\n\n", name, restype)
+			restype, hint = name, name
+		}
+		fmt.Fprintf(&b, "# ctypes: argtypes=[%s], restype=%s\n", strings.Join(cArgs, ", "), restype)
+		fmt.Fprintf(&b, "def %s(%s) -> %s: ...\n", fname, strings.Join(params, ", "), hint)
 	}
 	return []byte(b.String())
 }
@@ -138,6 +144,8 @@ func pyHintType(t ir.Type) string {
 		return "str"
 	case ir.TypeSlice:
 		return "bytes"
+	case ir.TypeArray:
+		return "ctypes.Array"
 	case ir.TypeStruct:
 		return sanitizeIdent(t.Name)
 	case ir.TypeOptional:

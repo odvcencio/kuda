@@ -189,6 +189,7 @@ func EmitArtifact(rawMod *ir.Module, opts ...Options) (*Artifact, error) {
 	// Compile function bodies first so any ConstStr/ConstBytes without DataOff
 	// are interned into dataSeg before computing memory/arena layout and Section 11.
 	mctx := &moduleCtx{
+		privateFrames:  privateFrames(mod),
 		mod:            mod,
 		structs:        structs,
 		enums:          enums,

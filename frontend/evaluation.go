@@ -105,6 +105,17 @@ func (fc *fnLowerCtx) snapshot(pos ir.Pos, v ir.Expr) ir.Expr {
 	return &ir.LocalGet{LocalID: id, Ty: v.Type()}
 }
 
+// Give a computed array a stable address. Subslice and implicit slice
+// conversions can keep using it after the original expression completes.
+func (fc *fnLowerCtx) arrayValue(pos ir.Pos, v ir.Expr) ir.Expr {
+	if fc == nil || v == nil || v.Type().Kind != ir.TypeArray || ir.Addressable(v) {
+		return v
+	}
+	id := fc.allocLocal("$array", v.Type(), false)
+	fc.preStmts = append(fc.preStmts, &ir.LocalSet{Pos: pos, LocalID: id, Val: v})
+	return &ir.LocalGet{LocalID: id, Ty: v.Type()}
+}
+
 // A borrowed array must keep its original backing storage. Save the
 // view for computed addresses. A named array has a stable address.
 func (fc *fnLowerCtx) beforeEffect(pos ir.Pos, v ir.Expr, want ir.Type) ir.Expr {

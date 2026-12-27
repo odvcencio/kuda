@@ -39,6 +39,58 @@ func fullCompilerCorpus(t *testing.T) []program {
 		t.Fatal("missing std.text")
 	}
 	return []program{
+		{"owned_field", "i64", `struct Clip {samples:[2]i64}
+func render(x:i64)->Clip {return Clip.{samples:[x,x+1]}}`, `
+    let first=render(x).samples[..]
+    let second=render(x+1).samples[1..]
+    return first[0]*10+first[1]+second[0]+x
+`, 42},
+		{"owned_labels", "i64", `struct Strip {level:i64, label:str}
+func strips(x:i64)->[2]Strip {
+    let rows:[2]Strip=[Strip.{level:x,label:"lead"},Strip.{level:x+1,label:"pad"}]
+    return rows
+}`, `
+    let rows=strips(x)
+    if rows[0].label!="lead" || rows[1].label!="pad" {return 1}
+    return rows[0].level*10+rows[1].level+(rows[0].label.len as i64)+(rows[1].label.len as i64)
+`, 41},
+		{"owned_return", "i64", `var seq:i64
+func pair(x:i64)->[2]i64 {
+    seq=seq+1
+    var out:[2]i64=[x,x+1]
+    defer {out[0]=91}
+    return out
+}
+func forward(x:i64)->[2]i64 {
+    return pair(x)
+}
+func change(mut rows:[2]i64)->i64 {rows[0]=9; return rows[0]}`, `
+    var rows=forward(x)
+    let old=change(rows)
+    if rows[0]!=x || old!=9 {return 1}
+    let view=forward(x+1)[1..]
+    let other=forward(20)
+    if seq!=3 || view[0]!=5 || other[1]!=21 {return 2}
+    return rows[0]*10+rows[1]+view[0]+seq
+`, 42},
+		{"owned_literal", "i64", `func literal(x:i64)->[2]i64 {return [x, x+1]}`, `
+    let a=literal(x)
+    let b=literal(x+1)
+    return a[0]*10 + b[0]+a[1]+literal(x)[1]
+`, 42},
+		{"owned_loop", "i64", `func block(x:i64)->[32]i64 {
+    var samples:[32]i64
+    samples[31]=x
+    return samples
+}`, `
+    var total:i64
+    for i in 0..1024 {
+        let samples=block(x)
+        total=total+samples[31]
+    }
+    return total
+`, 3072},
+
 		{"typed_constants", "f64", `const Rate: f64 = 44100
 const Half: f64 = 1 / 2
 const Gain: f32 = 16777217.0`, `return Rate * Half + ((Gain - 16777216.0f32) as f64) + (x as f64)`, 0x40d5894000000000},
