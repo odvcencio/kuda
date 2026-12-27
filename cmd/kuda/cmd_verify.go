@@ -229,7 +229,7 @@ func cmdVerifyKDM(args []string) (int, error) {
 	if err != nil {
 		return 1, fmt.Errorf("read %s: %w", inFile, err)
 	}
-	prog, diags, err := kdm.Compile(inFile, src)
+	prog, diags, err := kdm.CompileEntry(inFile, src, nil)
 	if err != nil {
 		if len(diags) > 0 {
 			return 1, fmt.Errorf("compile %s:\n%s", inFile, kdm.RenderDiagnostics(diags))

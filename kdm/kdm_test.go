@@ -174,8 +174,12 @@ component StaticLanding(heading: str) {
 }
 `
 
+func compileFullApp(filename string, src []byte) (*kdm.Program, []kdm.Diagnostic, error) {
+	return kdm.CompileEntry(filepath.Join("testdata", filename), src, nil)
+}
+
 func TestFullAppParseFormatCompileAndSSR(t *testing.T) {
-	prog, diags, err := kdm.Compile("app.kdm", []byte(fullAppKDM))
+	prog, diags, err := compileFullApp("app.kdm", []byte(fullAppKDM))
 	if err != nil {
 		t.Fatalf("Compile fullAppKDM failed: %v", err)
 	}
@@ -184,6 +188,9 @@ func TestFullAppParseFormatCompileAndSSR(t *testing.T) {
 	}
 	if prog.Stats.Components != 3 || prog.Stats.Islands != 1 {
 		t.Fatalf("unexpected stats: %+v", prog.Stats)
+	}
+	if !strings.Contains(prog.AllCSS, "#4f46e5") {
+		t.Fatal("missing imported token style")
 	}
 	if !prog.Stats.HasManagedNav || !prog.Stats.HasCanvas {
 		t.Fatalf("expected HasManagedNav and HasCanvas, got %+v", prog.Stats)
@@ -283,7 +290,7 @@ func TestFullAppParseFormatCompileAndSSR(t *testing.T) {
 	if !bytes.Equal(formatted1, formatted2) {
 		t.Fatalf("FormatKDM is not idempotent:\n--- pass1 ---\n%s\n--- pass2 ---\n%s", formatted1, formatted2)
 	}
-	if _, diags2, err2 := kdm.Compile("formatted.kdm", formatted1); err2 != nil || kdm.HasErrors(diags2) {
+	if _, diags2, err2 := compileFullApp("formatted.kdm", formatted1); err2 != nil || kdm.HasErrors(diags2) {
 		t.Fatalf("formatted output failed re-compile: %v", err2)
 	}
 
@@ -357,7 +364,7 @@ component LinkCard(url: str) {
 
 func TestIslandWasmExecutesLiveInNodeWithGSXMPatches(t *testing.T) {
 	node := findNode(t)
-	prog, diags, err := kdm.Compile("app.kdm", []byte(fullAppKDM))
+	prog, diags, err := compileFullApp("app.kdm", []byte(fullAppKDM))
 	if err != nil || kdm.HasErrors(diags) {
 		t.Fatalf("Compile failed: %v", err)
 	}

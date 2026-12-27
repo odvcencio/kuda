@@ -262,6 +262,16 @@ its contents. A slice retains its reference to the original storage.
 The interpreter checks a concrete execution. It cannot prove correctness for
 other inputs or explore all possible schedules.
 
+To inspect a returned record, enum, optional, result, array or slice,
+pass `verify.MiriConfig{CopyResult: true}` and check `res.OK` and
+`res.Snapshot != nil`. Read scalar values from `Value`, active payloads
+from `Fields` and the visible elements of an array or slice from `Items`.
+The snapshot owns the copied data. It contains no interpreter addresses
+or borrow tags. Copying consumes one step per value from the same
+`MaxSteps` budget as execution. A raw pointer, reference, invalid borrow
+or value nested more than 128 levels deep fails the copy. A failed copy
+leaves no partial snapshot. The default evaluation skips this work.
+
 For a new regression, add a case to `parity/corpus_test.go`. If both compilers
 accept the program, use `parity/kudac_test.go` instead. The latter cases also
 run through the Kuda-written compiler's native, WebAssembly, Go and C23

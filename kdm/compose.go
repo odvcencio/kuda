@@ -66,15 +66,34 @@ func CompileFile(path string) (*Program, []Diagnostic, error) {
 // checks safety/capabilities/props, scopes CSS, and fuses a .kdm unit into a
 // zero-VDOM *Program. When BaseDir is empty, behaves identically to Compile.
 func CompileWithOptions(filename string, src []byte, opts CompileOptions) (*Program, []Diagnostic, error) {
-	if opts.BaseDir == "" && opts.RootDir == "" {
-		return Compile(filename, src)
+	return compileWithOptions(filename, src, opts, nil)
+}
+
+func compileWithOptions(filename string, src []byte, opts CompileOptions, watch *SourceWatch) (*Program, []Diagnostic, error) {
+	file, diags := checkWithOptions(filename, src, opts, watch)
+	if HasErrors(diags) {
+		return nil, diags, fmt.Errorf("kdm: %s failed with %d diagnostic(s):\n%s",
+			filename, len(diags), RenderDiagnostics(diags))
 	}
+	return compileFile(file), diags, nil
+}
+
+func checkWithOptions(filename string, src []byte, opts CompileOptions, watch *SourceWatch) (*File, []Diagnostic) {
 	state := &resolveState{
-		rootDir:   cleanAbsOrEmpty(opts.RootDir),
-		kdCache:   make(map[string]*KDModule),
-		kdmCache:  make(map[string]*File),
-		inStack:   make(map[string]bool),
-		mergedKDM: make(map[string]bool),
+		rootDir:     cleanAbsOrEmpty(opts.RootDir),
+		baseDir:     cleanAbsOrEmpty(opts.BaseDir),
+		watch:       watch,
+		inputByPath: make(map[string]sourceInput),
+		kdCache:     make(map[string]*KDModule),
+		kdmCache:    make(map[string]*File),
+		inStack:     make(map[string]bool),
+		mergedKDM:   make(map[string]bool),
+	}
+	if state.baseDir == "" {
+		state.baseDir = state.rootDir
+	}
+	if watch != nil {
+		*watch = SourceWatch{root: state.rootDir, paths: make(map[string]string), files: make(map[string]sourceStamp)}
 	}
 	var startKey string
 	if opts.BaseDir != "" && filename != "" {
@@ -96,25 +115,32 @@ func CompileWithOptions(filename string, src []byte, opts CompileOptions) (*Prog
 		defer delete(state.inStack, startKey)
 	}
 	if !HasErrors(parseDiags) {
-		resDiags := state.resolveFileImports(file, opts.BaseDir)
+		resDiags := state.resolveFileImports(file, state.baseDir)
 		allDiags = append(allDiags, resDiags...)
 	}
 	checkDiags := Check(file)
 	allDiags = append(allDiags, checkDiags...)
-	if HasErrors(allDiags) {
-		return nil, allDiags, fmt.Errorf("kdm: %s failed with %d diagnostic(s):\n%s",
-			filename, len(allDiags), RenderDiagnostics(allDiags))
+	if file != nil && !HasErrors(allDiags) {
+		if len(file.Imports) > 0 {
+			file.entrySHA = sha256Hex(src)
+		}
+		for _, path := range state.order {
+			file.inputs = append(file.inputs, state.inputByPath[path])
+		}
 	}
-	prog := compileFile(file)
-	return prog, allDiags, nil
+	return file, allDiags
 }
 
 type resolveState struct {
-	rootDir   string
-	kdCache   map[string]*KDModule
-	kdmCache  map[string]*File
-	inStack   map[string]bool
-	mergedKDM map[string]bool
+	rootDir     string
+	baseDir     string
+	watch       *SourceWatch
+	order       []string
+	inputByPath map[string]sourceInput
+	kdCache     map[string]*KDModule
+	kdmCache    map[string]*File
+	inStack     map[string]bool
+	mergedKDM   map[string]bool
 }
 
 func cleanAbsOrEmpty(p string) string {
@@ -181,6 +207,8 @@ func (rs *resolveState) resolveFileImports(file *File, baseDir string) []Diagnos
 			addErr(imp.Span, fmt.Sprintf("cannot resolve import %q: %v", imp.Path, err), "Check that the imported .kd or .kdm file exists and stays within the project root.")
 			continue
 		}
+		// Keep an entry per import edge, including repeated aliases.
+		rs.order = append(rs.order, resolvedPath)
 		switch kind {
 		case "kd":
 			alias := imp.Alias
@@ -298,11 +326,13 @@ func (rs *resolveState) locateImport(baseDir string, imp ImportDecl) (resolved, 
 				if aerr != nil {
 					continue
 				}
-				if st, serr := os.Stat(abs); serr == nil && !st.IsDir() {
+				rs.watch.choice(abs, "")
+				if st, serr := os.Stat(abs); serr == nil && st.Mode().IsRegular() {
 					realAbs, ok := rs.withinRoot(abs)
 					if !ok {
 						return "", "", nil, fmt.Errorf("import %s escapes project root %s via symlink", imp.Path, rs.rootDir)
 					}
+					rs.watch.choice(abs, realAbs)
 					return realAbs, strings.TrimPrefix(ext, "."), nil, nil
 				}
 			}
@@ -310,6 +340,9 @@ func (rs *resolveState) locateImport(baseDir string, imp ImportDecl) (resolved, 
 		return "", "", nil, fmt.Errorf("module %s not found", imp.Path)
 	}
 
+	if baseDir == "" {
+		return "", "", nil, fmt.Errorf("local imports require a source directory")
+	}
 	if filepath.IsAbs(imp.Path) {
 		return "", "", nil, fmt.Errorf("absolute import paths are not allowed")
 	}
@@ -322,13 +355,15 @@ func (rs *resolveState) locateImport(baseDir string, imp ImportDecl) (resolved, 
 	if ext != ".kd" && ext != ".kdm" {
 		return "", "", nil, fmt.Errorf("unsupported import extension %q (expected .kd or .kdm)", ext)
 	}
-	if st, serr := os.Stat(abs); serr != nil || st.IsDir() {
+	rs.watch.choice(abs, "")
+	if st, serr := os.Stat(abs); serr != nil || !st.Mode().IsRegular() {
 		return "", "", nil, fmt.Errorf("file not found: %s", imp.Path)
 	}
 	realAbs, ok := rs.withinRoot(abs)
 	if !ok {
 		return "", "", nil, fmt.Errorf("import escapes project root %s", rs.rootDir)
 	}
+	rs.watch.choice(abs, realAbs)
 	return realAbs, strings.TrimPrefix(ext, "."), nil, nil
 }
 
@@ -336,13 +371,9 @@ func (rs *resolveState) loadKDModule(resolvedPath, alias string, stdSrc []byte) 
 	if cached, ok := rs.kdCache[resolvedPath]; ok {
 		return cached, nil, nil
 	}
-	src := stdSrc
-	var err error
-	if len(src) == 0 {
-		src, err = os.ReadFile(resolvedPath)
-		if err != nil {
-			return nil, nil, err
-		}
+	src, err := rs.loadSource(resolvedPath, stdSrc)
+	if err != nil {
+		return nil, nil, err
 	}
 	mod, fdiags, err := frontend.Compile(resolvedPath, src, frontend.WithPtrSize(4))
 	if err != nil {
@@ -398,7 +429,7 @@ func (rs *resolveState) loadKDMFile(absPath string) (*File, []Diagnostic, error)
 	if cached, ok := rs.kdmCache[absPath]; ok {
 		return cached, nil, nil
 	}
-	src, err := os.ReadFile(absPath)
+	src, err := rs.loadSource(absPath, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -468,9 +499,10 @@ func lookupKDCall(kdModules map[string]*KDModule, e Expr) (*KDModule, *ir.Func, 
 	return km, fn, matched && fn != nil
 }
 
-// evalKDCall executes an imported pure-Kuda .kd function via the MIRI interpreter,
-// falling back to a minimal step-bounded pure-MIR evaluator for enum/tag expressions
-// (ir.MakeEnum / ir.TagOf) not yet modeled in verify.EvalMIRI.
+const kdCallBudget = 100_000
+
+// Imported code runs under the same strict interpreter in SSR and the
+// state model. A violation must not retry through a weaker evaluator.
 func evalKDCall(kdModules map[string]*KDModule, callee Expr, args []Value) (Value, bool) {
 	km, fn, ok := lookupKDCall(kdModules, callee)
 	if !ok || fn == nil || !visibleKD(km, fn, callee) || len(args) != len(fn.Params) {
@@ -483,310 +515,11 @@ func evalKDCall(kdModules map[string]*KDModule, callee Expr, args []Value) (Valu
 	for i, a := range args {
 		margs[i] = valueToMiri(a, fn.Params[i].Type)
 	}
-	res, err := verify.EvalMIRI(km.Module, fn.Name, margs, verify.MiriConfig{MaxSteps: 100000})
-	if err == nil && res != nil && len(res.Violations) == 0 {
+	res, err := verify.EvalMIRI(km.Module, fn.Name, margs, verify.MiriConfig{MaxSteps: kdCallBudget})
+	if err == nil && res != nil && res.OK {
 		return miriToValue(res.Value, fn.Ret), true
 	}
-	if res != nil && len(res.Violations) > 0 {
-		onlyUnsupported := true
-		for _, v := range res.Violations {
-			if !strings.Contains(v.Message, "unsupported MIR expression") {
-				onlyUnsupported = false
-				break
-			}
-		}
-		if onlyUnsupported {
-			return evalKDMIRFunc(km, fn, args)
-		}
-	}
 	return NullVal(), false
-}
-
-func evalKDMIRFunc(km *KDModule, fn *ir.Func, args []Value) (Value, bool) {
-	steps := 0
-	const maxSteps = 100000
-	globals := make(map[int]int64, len(km.Module.Globals))
-	for _, g := range km.Module.Globals {
-		globals[g.ID] = int64(g.InitU64)
-	}
-	var callFn func(f *ir.Func, fargs []int64, depth int) (int64, bool, bool)
-	var evalExpr func(f *ir.Func, e ir.Expr, locals map[int]int64, depth int) (int64, bool)
-	var execStmts func(f *ir.Func, ss []ir.Stmt, locals map[int]int64, depth int) (int64, bool, bool)
-
-	evalExpr = func(f *ir.Func, e ir.Expr, locals map[int]int64, depth int) (int64, bool) {
-		if e == nil || depth > 32 {
-			return 0, false
-		}
-		steps++
-		if steps > maxSteps {
-			return 0, false
-		}
-		switch x := e.(type) {
-		case *ir.ConstInt:
-			return int64(x.Val), true
-		case *ir.ConstBool:
-			if x.Val {
-				return 1, true
-			}
-			return 0, true
-		case *ir.ConstNull:
-			return 0, true
-		case *ir.MakeEnum:
-			return x.Tag, true
-		case *ir.TagOf:
-			return evalExpr(f, x.Val, locals, depth)
-		case *ir.LocalGet:
-			return locals[x.LocalID], true
-		case *ir.GlobalGet:
-			return globals[x.GlobalID], true
-		case *ir.Cast:
-			return evalExpr(f, x.Src, locals, depth)
-		case *ir.Unary:
-			v, ok := evalExpr(f, x.Operand, locals, depth)
-			if !ok {
-				return 0, false
-			}
-			switch x.Op {
-			case "-":
-				return -v, true
-			case "~":
-				return ^v, true
-			case "!":
-				if v == 0 {
-					return 1, true
-				}
-				return 0, true
-			}
-			return 0, false
-		case *ir.Binary:
-			if x.Op == "&&" {
-				l, ok := evalExpr(f, x.Left, locals, depth)
-				if !ok || l == 0 {
-					return 0, ok
-				}
-				r, ok := evalExpr(f, x.Right, locals, depth)
-				if !ok || r == 0 {
-					return 0, ok
-				}
-				return 1, true
-			}
-			if x.Op == "||" {
-				l, ok := evalExpr(f, x.Left, locals, depth)
-				if !ok {
-					return 0, false
-				}
-				if l != 0 {
-					return 1, true
-				}
-				r, ok := evalExpr(f, x.Right, locals, depth)
-				if !ok || r == 0 {
-					return 0, ok
-				}
-				return 1, true
-			}
-			l, ok1 := evalExpr(f, x.Left, locals, depth)
-			r, ok2 := evalExpr(f, x.Right, locals, depth)
-			if !ok1 || !ok2 {
-				return 0, false
-			}
-			switch x.Op {
-			case "+":
-				return l + r, true
-			case "-":
-				return l - r, true
-			case "*":
-				return l * r, true
-			case "/":
-				if r == 0 {
-					return 0, false
-				}
-				return l / r, true
-			case "%":
-				if r == 0 {
-					return 0, false
-				}
-				return l % r, true
-			case "&":
-				return l & r, true
-			case "|":
-				return l | r, true
-			case "^":
-				return l ^ r, true
-			case "<<":
-				return l << uint(r&63), true
-			case ">>":
-				return l >> uint(r&63), true
-			case "==":
-				return b2i(l == r), true
-			case "!=":
-				return b2i(l != r), true
-			case "<":
-				return b2i(l < r), true
-			case "<=":
-				return b2i(l <= r), true
-			case ">":
-				return b2i(l > r), true
-			case ">=":
-				return b2i(l >= r), true
-			}
-			return 0, false
-		case *ir.Call:
-			if x.IsExtern {
-				return 0, false
-			}
-			callee, ok := km.Funcs[x.FuncName]
-			if !ok || callee == nil {
-				return 0, false
-			}
-			cargs := make([]int64, len(x.Args))
-			for i, a := range x.Args {
-				v, ok := evalExpr(f, a, locals, depth+1)
-				if !ok {
-					return 0, false
-				}
-				cargs[i] = v
-			}
-			rv, _, ok := callFn(callee, cargs, depth+1)
-			return rv, ok
-		}
-		return 0, false
-	}
-
-	execStmts = func(f *ir.Func, ss []ir.Stmt, locals map[int]int64, depth int) (int64, bool, bool) {
-		for _, s := range ss {
-			steps++
-			if steps > maxSteps {
-				return 0, false, false
-			}
-			switch x := s.(type) {
-			case *ir.LocalSet:
-				v, ok := evalExpr(f, x.Val, locals, depth)
-				if !ok {
-					return 0, false, false
-				}
-				locals[x.LocalID] = v
-			case *ir.GlobalSet:
-				v, ok := evalExpr(f, x.Val, locals, depth)
-				if !ok {
-					return 0, false, false
-				}
-				globals[x.GlobalID] = v
-			case *ir.If:
-				cond, ok := evalExpr(f, x.Cond, locals, depth)
-				if !ok {
-					return 0, false, false
-				}
-				branch := x.Else
-				if cond != 0 {
-					branch = x.Then
-				}
-				rv, ret, ok := execStmts(f, branch, locals, depth)
-				if !ok || ret {
-					return rv, ret, ok
-				}
-			case *ir.Switch:
-				sc, ok := evalExpr(f, x.Scrutinee, locals, depth)
-				if !ok {
-					return 0, false, false
-				}
-				matched := false
-				for _, cs := range x.Cases {
-					for _, tv := range cs.TagValues {
-						if sc == tv {
-							matched = true
-							rv, ret, ok := execStmts(f, cs.Body, locals, depth)
-							if !ok || ret {
-								return rv, ret, ok
-							}
-							break
-						}
-					}
-					if matched {
-						break
-					}
-				}
-				if !matched && len(x.Default) > 0 {
-					rv, ret, ok := execStmts(f, x.Default, locals, depth)
-					if !ok || ret {
-						return rv, ret, ok
-					}
-				}
-			case *ir.While:
-				for {
-					cond, ok := evalExpr(f, x.Cond, locals, depth)
-					if !ok {
-						return 0, false, false
-					}
-					if cond == 0 {
-						break
-					}
-					rv, ret, ok := execStmts(f, x.Body, locals, depth)
-					if !ok || ret {
-						return rv, ret, ok
-					}
-				}
-			case *ir.ForRange:
-				st, ok1 := evalExpr(f, x.Start, locals, depth)
-				en, ok2 := evalExpr(f, x.End, locals, depth)
-				if !ok1 || !ok2 {
-					return 0, false, false
-				}
-				if x.Inclusive {
-					en++
-				}
-				for i := st; i < en; i++ {
-					locals[x.ItemID] = i
-					rv, ret, ok := execStmts(f, x.Body, locals, depth)
-					if !ok || ret {
-						return rv, ret, ok
-					}
-				}
-			case *ir.Eval:
-				if _, ok := evalExpr(f, x.Expr, locals, depth); !ok {
-					return 0, false, false
-				}
-			case *ir.Return:
-				if x.Val == nil {
-					return 0, true, true
-				}
-				rv, ok := evalExpr(f, x.Val, locals, depth)
-				return rv, true, ok
-			}
-		}
-		return 0, false, true
-	}
-
-	callFn = func(f *ir.Func, fargs []int64, depth int) (int64, bool, bool) {
-		if depth > 32 {
-			return 0, false, false
-		}
-		locals := make(map[int]int64, len(f.Params)+len(f.Locals))
-		for i, p := range f.Params {
-			if i < len(fargs) {
-				locals[p.ID] = fargs[i]
-			}
-		}
-		return execStmts(f, f.Body, locals, depth)
-	}
-
-	initArgs := make([]int64, len(args))
-	for i, a := range args {
-		if a.Kind == ValBool {
-			if a.Bool {
-				initArgs[i] = 1
-			}
-		} else {
-			initArgs[i] = a.Int
-		}
-	}
-	rv, _, ok := callFn(fn, initArgs, 0)
-	if !ok {
-		return NullVal(), false
-	}
-	if fn.Ret.Kind == ir.TypeBool {
-		return BoolVal(rv != 0), true
-	}
-	return IntVal(rv), true
 }
 
 func valueToMiri(v Value, ty ir.Type) verify.MiriValue {

@@ -101,6 +101,68 @@ component HomePage(title: str, user: str, admin: bool, items: any, status: any, 
 
 ---
 
+### 1.2 Render records from a Kuda module
+
+Save this helper in `voices.kd`.
+
+```kuda
+pkg voices
+struct Strip { level:i64, label:str }
+func Strips(x:i64) -> [2]Strip {
+    let rows:[2]Strip = [Strip.{level:x,label:"<lead>"},Strip.{level:x+1,label:"pad"}]
+    return rows
+}
+func Sum(rows:[]Strip) -> i64 {
+    var total:i64
+    for row in rows { total += row.level }
+    return total
+}
+```
+
+Place this component beside the module.
+
+```kdm
+package app
+import "./voices.kd"
+
+component Preview() {
+    <section>
+        @for (row in voices.Strips(8)) key={row.level} {
+            <p>{row.label}</p><b>{row.level}</b>
+        }
+        <i>{voices.Sum(voices.Strips(8))}</i>
+    </section>
+}
+```
+
+The server renders two rows and a total of 17. It escapes `<lead>` as
+text. Each call runs once, even when you read several fields of its
+result. The two separate calls to `Strips` in this example each run.
+
+For server rendering, a list can supply a read-only slice or a fixed
+array of matching length. Records and enum payloads can nest inside
+lists. A returned slice exposes only its visible elements. Result
+values expose `err` and optional values expose `has_val`. Only a success
+or a present value carries `val`. A mutable slice or pointer cannot
+cross this boundary. See [the interpreter limits](VERIFICATION.md).
+
+Run `kuda web-build --verify -o site preview.kdm` to build the example.
+For a single file, `kuda check`, `kuda verify`, `kuda web-build` and
+the development server resolve local imports within the entry directory.
+The development server watches imported files and reloads when a missing
+helper returns. For routes that share helpers across directories, serve
+the site directory or use `CompileWithOptions` with a common `RootDir`.
+The in-memory `kdm.Compile` API accepts embedded modules. Use
+`kdm.CompileEntry` to resolve local imports in a supplied source buffer.
+Send a file path to the MCP tools for the same behavior.
+
+Verification covers imported islands. When a page imports modules, its
+`source_sha256` includes their relative names and contents in import
+order. A page with no imports keeps the SHA-256 of the original bytes.
+Use the same entry bytes for compilation and verification. A failed
+helper call stops rendering and prevents the verifier from certifying
+a transition that depends on that call.
+
 ## 2. Compile-Time Safety, Security, A11y & Verification Gates (`KD6000`–`KD6008`)
 
 `kdm.Check(file)` enforces structural browser safety before any HTML or WASM is emitted:

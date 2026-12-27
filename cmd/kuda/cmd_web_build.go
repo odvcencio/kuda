@@ -266,7 +266,7 @@ func cmdWebBuild(args []string) error {
 }
 
 func buildKDMWeb(inFile string, src []byte, outDir, title string, verifyBuild bool, t0 time.Time) error {
-	prog, diags, err := kdm.Compile(inFile, src)
+	prog, diags, err := kdm.CompileEntry(inFile, src, nil)
 	if err != nil {
 		if len(diags) > 0 {
 			return fmt.Errorf("compile %s:\n%s", inFile, kdm.RenderDiagnostics(diags))

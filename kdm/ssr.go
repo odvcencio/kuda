@@ -340,6 +340,7 @@ type envFrame struct {
 	parent    *envFrame
 	vars      Props
 	kdModules map[string]*KDModule
+	err       error
 }
 
 func (e *envFrame) lookupKDModules() map[string]*KDModule {
@@ -391,6 +392,9 @@ func makeScope(cp *ComponentPlan, props Props, kdModules ...map[string]*KDModule
 }
 
 func (c *ssrCtx) renderPlan(w io.Writer, cp *ComponentPlan, scope *envFrame) (int, error) {
+	if scope != nil && scope.err != nil {
+		return 0, scope.err
+	}
 	staticBytes := 0
 	for i, chunk := range cp.Chunks {
 		if len(chunk) > 0 {
@@ -408,6 +412,9 @@ func (c *ssrCtx) renderPlan(w io.Writer, cp *ComponentPlan, scope *envFrame) (in
 		if err != nil {
 			return staticBytes, err
 		}
+		if scope != nil && scope.err != nil {
+			return staticBytes, scope.err
+		}
 	}
 	return staticBytes, nil
 }
@@ -415,6 +422,9 @@ func (c *ssrCtx) renderPlan(w io.Writer, cp *ComponentPlan, scope *envFrame) (in
 // renderPlanWithKey stamps data-kd-key="..." onto the opening HTML tag of the
 // first chunk inside a keyed @for loop.
 func (c *ssrCtx) renderPlanWithKey(w io.Writer, cp *ComponentPlan, scope *envFrame, key string) (int, error) {
+	if scope.err != nil {
+		return 0, scope.err
+	}
 	stamped := false
 	staticBytes := 0
 	for i, chunk := range cp.Chunks {
@@ -458,6 +468,9 @@ func (c *ssrCtx) renderPlanWithKey(w io.Writer, cp *ComponentPlan, scope *envFra
 		staticBytes += sn
 		if err != nil {
 			return staticBytes, err
+		}
+		if scope.err != nil {
+			return staticBytes, scope.err
 		}
 	}
 	return staticBytes, nil
@@ -779,14 +792,20 @@ func evalExpr(e Expr, scope *envFrame) Value {
 			}
 		}
 	case *CallExpr:
-		if km := scope.lookupKDModules(); len(km) > 0 {
+		km := scope.lookupKDModules()
+		if _, fn, found := lookupKDCall(km, x.Callee); found {
 			args := make([]Value, len(x.Args))
 			for i, a := range x.Args {
 				args[i] = evalExpr(a, scope)
+				if scope.err != nil {
+					return NullVal()
+				}
 			}
 			if val, ok := evalKDCall(km, x.Callee, args); ok {
 				return val
 			}
+			scope.err = fmt.Errorf("kdm: cannot evaluate Kuda call %s at %s:%d", fn.Name, x.Span.File, x.Span.Line)
+			return NullVal()
 		}
 		if id, ok := x.Callee.(*IdentExpr); ok {
 			switch id.Name {

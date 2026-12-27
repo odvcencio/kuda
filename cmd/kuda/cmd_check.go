@@ -44,9 +44,7 @@ func cmdCheck(args []string) (int, error) {
 		if rerr != nil {
 			return 1, fmt.Errorf("read %s: %w", target, rerr)
 		}
-		file, pdiags := kdm.Parse(target, src)
-		cdiags := kdm.Check(file)
-		all := append(pdiags, cdiags...)
+		file, all := kdm.CheckEntry(target, src, "")
 		if len(all) > 0 {
 			fmt.Fprintln(os.Stderr, kdm.RenderDiagnostics(all))
 		}
@@ -102,9 +100,7 @@ func cmdCheck(args []string) (int, error) {
 				if rerr != nil {
 					return 1, fmt.Errorf("read %s: %w", kf, rerr)
 				}
-				file, pdiags := kdm.Parse(kf, src)
-				cdiags := kdm.Check(file)
-				all := append(pdiags, cdiags...)
+				file, all := kdm.CheckEntry(kf, src, projDir)
 				totalDiags += len(all)
 				totalComps += len(file.Components)
 				if len(all) > 0 {
@@ -154,9 +150,7 @@ func cmdCheck(args []string) (int, error) {
 				if rerr != nil {
 					return 1, fmt.Errorf("read %s: %w", kf, rerr)
 				}
-				file, pdiags := kdm.Parse(kf, src)
-				cdiags := kdm.Check(file)
-				all := append(pdiags, cdiags...)
+				file, all := kdm.CheckEntry(kf, src, target)
 				totalDiags += len(all)
 				totalComps += len(file.Components)
 				if len(all) > 0 {
@@ -434,9 +428,7 @@ func cmdTest(args []string) (int, error) {
 		if rerr != nil {
 			return 1, fmt.Errorf("read %s: %w", target, rerr)
 		}
-		file, pdiags := kdm.Parse(target, src)
-		cdiags := kdm.Check(file)
-		all := append(pdiags, cdiags...)
+		file, all := kdm.CheckEntry(target, src, "")
 		if len(all) > 0 {
 			fmt.Fprintln(os.Stderr, kdm.RenderDiagnostics(all))
 		}

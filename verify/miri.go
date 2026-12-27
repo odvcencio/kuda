@@ -61,6 +61,7 @@ type MiriConfig struct {
 	StrictOverflow   bool
 	StrictAliasing   bool
 	CheckEnumDiscrim bool
+	CopyResult       bool // copy nested values into a detached snapshot before releasing the VM
 }
 
 // MiriViolation describes one concrete UB or aliasing fault caught by MIRI.
@@ -76,6 +77,7 @@ type MiriViolation struct {
 type MiriResult struct {
 	OK         bool            `json:"ok"`
 	Value      MiriValue       `json:"value"`
+	Snapshot   *MiriSnapshot   `json:"snapshot,omitempty"`
 	Steps      int             `json:"steps"`
 	Violations []MiriViolation `json:"violations,omitempty"`
 }
@@ -193,8 +195,15 @@ func EvalMIRI(mod *ir.Module, fnName string, args []MiriValue, cfg MiriConfig) (
 		return nil, fmt.Errorf("verify: %s expects %d args, got %d", fnName, len(entry.Params), len(args))
 	}
 
-	val, _ := vm.callFunc(entry, args)
+	val, ok := vm.callFunc(entry, args)
+	var snapshot *MiriSnapshot
+	if cfg.CopyResult && ok && !vm.halted {
+		if data, copied := vm.snapshot(entry, val, 0, 0); copied {
+			snapshot = &data
+		}
+	}
 	return &MiriResult{
+		Snapshot:   snapshot,
 		OK:         len(vm.viols) == 0,
 		Value:      val,
 		Steps:      vm.steps,

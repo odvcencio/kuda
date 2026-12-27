@@ -19,6 +19,8 @@ type File struct {
 	Components []*ComponentDecl
 	Styles     []*StyleBlock
 	KDModules  map[string]*KDModule
+	inputs     []sourceInput
+	entrySHA   string
 	Span       ir.Pos
 }
 
