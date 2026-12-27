@@ -5,6 +5,23 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.1] - 2026-12-26
+
+Patch release fixing four compiler and runtime bugs surfaced while building the pure-Kuda zero-Go `DeltaDB v0.2.0` server.
+
+### Fixed
+
+- **Fiber stack auto-sizing for durable `fs.*` and `net.*` (`emit/c23/runtime_header.go`)**: Automatically raises the default `FiberStackBytes` from `4,096` to `32,768` when `opts.FiberStackBytes <= 0 && (needDurableFS || needNetIO)`, preventing `KD_FIBER_STACK_CANARY` traps (`exit 75`) during durable `fs.*` calls inside default M:N fibers while keeping pure fiber stacks at `4,096 B` and `hello_cell.kd` at exact `1,280 B`.
+- **Parenthesized lvalue assignment lowering (`frontend/lower.go`, `frontend/sema.go`)**: Added iterative `unwrapParens` across `AssignStmt` targets and `KD3005` immutability checks, fixing silent miscompilations for `(*x) = v`, `((*x)) += v`, `(s.f) = v`, `(arr[i]) = v`, `(arr[i]).f += v`, and `(x) = v` while continuing to reject immutable parenthesized targets with `KD3005`.
+- **`str.len(s)` lowering in C23 (`emit/c23/emit.go`)**: Added `case "str.len", "str::len":` emitting `((%s).len)` (zero helper overhead, zero allocations).
+- **Tail `callee()?` on `!void` functions (`emit/c23/emit.go`, `emit/wasm32/codegen.go`)**: Fixed C23 dropping the evaluated tail expression on `!void` returns (now evaluates `valStr` / `(void)(valStr)` and runs defers/channel cleanups before returning `{ .err = 0 }`), and fixed WASM32 to emit the expression, drop unused non-void values, and push `i64.const 0` (`Ok(void)`) instead of `unreachable` on implicit `!void` fallthrough.
+- **Cross-target regression tests (`emit/c23/net_fs_test.go`, `frontend/v0101_regressions_test.go`)**: Added `TestFiberDefaultStackDurableFSNoCanaryTrap`, `TestV0101ParenDerefAssignAndStrLenParity`, and `TestV0101TailTryVoidAndParenIndexField` across C23, WASM32, and GoPkg.
+
+### Changed
+
+- Bumped `kudaVersion` to `"0.10.1"` and `pkg.CompilerVersion` to `"kuda-0.10.1"`.
+- **`v1.0.0` remains held** until real external users, battle-tested production applications, and explicit maintainer sign-off.
+
 ## [0.10.0] - 2026-12-26
 
 Pure Go capitalization visibility (removing the `pub` keyword completely), Swift `"""..."""` multi-line dedented strings, Go grouped `import`/`const`/`var`/`let (...)` declarations, Go-style flat packages with symlink-proof `internal/` enforcement, 22 capability-gated native fiber-aware `net.*` TCP sockets and durable `fs.*` FD primitives, exhaustive `.kdm` linking with typed Lean 4 axioms, **`33/33`** pure-Kuda `kudac` CLI Go oracle parity (including byte-exact `fmt`), zero-copy `gtsv3.kd` tables, reproducible zero-Go `stage0` source tarball distribution, and an expanded 8-language **`96/96`** `gotreesitter` comparison corpus.

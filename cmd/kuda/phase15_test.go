@@ -16,9 +16,9 @@ func TestPhase15CLI(t *testing.T) {
 	}
 	tmp := t.TempDir()
 
-	// 1. kuda version == 0.10.0
+	// 1. kuda version == 0.10.1
 	vOut, vErr, code := runKuda(t, bin, repoRoot, "version")
-	if code != 0 || !strings.Contains(vOut, "kuda 0.10.0") {
+	if code != 0 || !strings.Contains(vOut, "kuda 0.10.1") {
 		t.Fatalf("version mismatch: code=%d out=%q err=%q", code, vOut, vErr)
 	}
 
