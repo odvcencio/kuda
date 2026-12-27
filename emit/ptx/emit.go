@@ -11,7 +11,7 @@ import (
 
 var entryName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// Emit lowers exported elementwise loops and @fastmath reductions.
+// Emit lowers exported elementwise loops, row sums and block reductions.
 // Pass arguments in declaration order and append the common u32 length
 // for elementwise and block kernels or u32 rows and columns for row sums. The
 // caller must keep writable slices disjoint from the other arguments.
@@ -187,7 +187,12 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 		if len(body) > 1 {
 			return k.emitBlock(mod, out, body[:len(body)-1], loop, end)
 		}
-		return k.emitReduction(mod, out, loop, end)
+		return k.emitReduction(mod, out, loop, end, false)
+	}
+	if len(loop.Body) == 3 {
+		if _, ok := loop.Body[1].(*ir.ForRange); ok {
+			return k.emitReduction(mod, out, loop, end, true)
+		}
 	}
 	plan := &elementMap{}
 	k.grouped = plan

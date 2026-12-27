@@ -8,10 +8,12 @@ import (
 	"github.com/odvcencio/kuda/ir"
 )
 
-// A warp owns one output row. @fastmath is required because the warp
-// tree changes addition order. Each lane still rounds each product and
-// sum separately, including intermediate expressions inside the loop.
+// One thread owns a row in source order. @fastmath allows a warp to
+// split the columns and combine partial sums in a different order.
 type reduction struct {
+	mapArguments
+	ordered                   bool
+	finish                    string
 	row, col, bound, sum, dst int
 	maxStride                 uint32
 	inputs                    map[int]*rowInput
@@ -28,8 +30,11 @@ func localID(expr ir.Expr) int {
 	return -1
 }
 
-func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.ForRange, end *ir.SliceLen) error {
-	badShape := fmt.Errorf("attribute @fastmath requires a row sum: initialize to zero, loop over columns, then store the sum")
+func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.ForRange, end *ir.SliceLen, ordered bool) error {
+	badShape := fmt.Errorf("expected row sum: initialize to zero, loop over columns, then store the result")
+	if !ordered {
+		badShape = fmt.Errorf("attribute @fastmath: %w", badShape)
+	}
 	if len(outer.Body) != 3 {
 		return badShape
 	}
@@ -44,7 +49,7 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 	if !isZero || zero.Val != 0 || !isLength || zero.Ty.Kind != ir.TypeUsize || k.fn.LocalByID(inner.ItemID).Type.Kind != ir.TypeUsize {
 		return fmt.Errorf("expected usize column range 0..slice.len")
 	}
-	r := &reduction{
+	r := &reduction{ordered: ordered,
 		row: outer.ItemID, col: inner.ItemID, bound: localID(length.Slice), sum: init.LocalID, dst: localID(end.Slice),
 		inputs: map[int]*rowInput{}, indices: map[int]rowIndex{}, words: map[int]string{},
 	}
@@ -53,7 +58,7 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 	if r.dst < 0 || r.dst >= params || r.bound < 0 || r.bound >= params || r.bound == r.dst ||
 		r.row < params || r.col < params || r.col == r.row || r.sum < params || r.sum == r.row || r.sum == r.col ||
 		k.fn.LocalByID(r.sum).Type.Kind != ir.TypeF32 ||
-		localID(store.Base) != r.dst || localID(store.Index) != r.row || localID(store.Val) != r.sum {
+		localID(store.Base) != r.dst || localID(store.Index) != r.row {
 		return badShape
 	}
 	if !positiveZero(init.Val) {
@@ -62,8 +67,14 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 	r.maxStride = 4
 	for _, p := range k.fn.Params {
 		t := p.Type
+		if t.Kind == ir.TypeF32 && p.ID != r.bound && p.ID != r.dst {
+			k.values[p.ID] = k.temp()
+			r.addArg("f32", k.values[p.ID], 4)
+			continue
+		}
+		r.addArg("u64", fmt.Sprintf("%%base%d", p.ID), 8)
 		if t.Kind != ir.TypeSlice || t.Elem == nil || t.Mutable != (p.ID == r.dst) || p.ID == r.dst && t.Elem.Kind != ir.TypeF32 {
-			return fmt.Errorf("expected read-only input slices and one []mut f32 output")
+			return fmt.Errorf("expected f32 scalars, read-only input slices and one []mut f32 output")
 		}
 		if p.ID == r.dst {
 			continue
@@ -81,18 +92,26 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 		r.maxStride = max(r.maxStride, input.stride)
 		r.inputs[p.ID] = input
 	}
+	r.addArg("u32", "%rows", 4)
+	r.addArg("u32", "%cols", 4)
+	if r.stride() > 4096 {
+		return fmt.Errorf("row parameters exceed 4096 bytes")
+	}
 	if err := r.reduceBody(k, inner.Body); err != nil {
 		return err
 	}
 	// The ABI has just two dimension arguments. A slice therefore has
 	// exactly one inferred extent and cannot serve two different roles.
 	for _, p := range k.fn.Params {
-		if p.ID == r.dst {
+		if p.ID == r.dst || p.Type.Kind == ir.TypeF32 {
 			continue
 		}
 		if r.inputs[p.ID].index == (rowIndex{}) {
 			return fmt.Errorf("unused input %s", p.Name)
 		}
+	}
+	if err := r.prepareResult(k, store); err != nil {
+		return err
 	}
 	r.writeKernel(k, out, 0)
 	return nil
@@ -154,18 +173,34 @@ func (r *reduction) reduceBody(k *kernel, body []ir.Stmt) error {
 	return nil
 }
 
-// Each descriptor has one u64 per input, the output, then two u32 counts.
-func (r *reduction) stride() int { return (len(r.inputs) + 2) * 8 }
+// Compile the final store in a fresh scope. The sum, scalar parameters
+// and this row's output are live. Column temporaries may never have run.
+func (r *reduction) prepareResult(k *kernel, store *ir.IndexSet) error {
+	if localID(store.Val) == r.sum && store.Val.Type().Kind == ir.TypeF32 {
+		r.finish = "    st.global.f32 [%dst], %sum;\n"
+		return nil
+	}
+	result := &kernel{
+		fn: k.fn, index: r.row, floats: k.floats,
+		slices: map[int]buffer{r.dst: {stride: 4, writable: true}},
+		values: map[int]string{r.sum: "%sum"},
+	}
+	for _, p := range k.fn.Params {
+		if p.Type.Kind == ir.TypeF32 {
+			result.values[p.ID] = k.values[p.ID]
+		}
+	}
+	result.line("mov.b64 %%base%d, %%dst;", r.dst)
+	if err := result.store(store.Base, store.Index, "", store.Val); err != nil {
+		return fmt.Errorf("row result: %w", err)
+	}
+	r.finish = result.body.String()
+	k.floats = result.floats
+	return nil
+}
 
 func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
-	if groups == 0 {
-		for _, p := range k.fn.Params {
-			fmt.Fprintf(out, "    .param .u64 kd_arg%d,\n", p.ID)
-		}
-		out.WriteString("    .param .u32 kd_rows,\n    .param .u32 kd_cols\n")
-	} else {
-		fmt.Fprintf(out, "    .param .align 8 .b8 kd_jobs[%d]\n", groups*r.stride())
-	}
+	r.writeParameters(out, groups)
 	out.WriteString(`)
 .reqntid 128, 1, 1
 {
@@ -197,21 +232,30 @@ func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
 		out.WriteString("    mov.u64 %jobs, kd_jobs;\n")
 		fmt.Fprintf(out, "    mad.wide.u32 %%task, %%extra, %d, %%jobs;\n", r.stride())
 	}
-	param := func(name string, offset int) string {
+	param := func(i int) string {
+		a := r.args[i]
 		if groups == 0 {
-			return name
+			return a.name(i)
 		}
-		return fmt.Sprintf("%%task+%d", offset)
+		return fmt.Sprintf("%%task+%d", a.offset)
 	}
 	// Keep the grid index wide until the row check. Reject dimensions
 	// that could overflow a byte offset even with a legal flat index.
-	fmt.Fprintf(out, `    mov.u32 %%block, %%ctaid.x;
-    mov.u32 %%thread, %%tid.x;
-    shr.u32 %%warp, %%thread, 5;
-    and.b32 %%lane, %%thread, 31;
-    mul.wide.u32 %%row64, %%block, 4;
-    cvt.u64.u32 %%wide, %%warp;
-    add.u64 %%row64, %%row64, %%wide;
+	out.WriteString(`    mov.u32 %block, %ctaid.x;
+    mov.u32 %thread, %tid.x;
+`)
+	if r.ordered {
+		out.WriteString(`    mul.wide.u32 %row64, %block, 128;
+    cvt.u64.u32 %wide, %thread;
+`)
+	} else {
+		out.WriteString(`    shr.u32 %warp, %thread, 5;
+    and.b32 %lane, %thread, 31;
+    mul.wide.u32 %row64, %block, 4;
+    cvt.u64.u32 %wide, %warp;
+`)
+	}
+	fmt.Fprintf(out, `    add.u64 %%row64, %%row64, %%wide;
     ld.param.u32 %%rows, [%s];
     cvt.u64.u32 %%wide, %%rows;
     setp.ge.u64 %%p, %%row64, %%wide;
@@ -219,17 +263,22 @@ func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
     cvt.u32.u64 %%row, %%row64;
     ld.param.u32 %%cols, [%s];
     mul.wide.u32 %%wide, %%rows, %%cols;
-`, param("kd_rows", r.stride()-8), param("kd_cols", r.stride()-4))
+`, param(len(k.fn.Params)), param(len(k.fn.Params)+1))
 	fmt.Fprintf(out, "    setp.gt.u64 %%p, %%wide, %d;\n    @%%p bra kd_end;\n", uint64(math.MaxUint64)/uint64(r.maxStride))
 	for _, p := range k.fn.Params {
-		arg := param(fmt.Sprintf("kd_arg%d", p.ID), p.ID*8)
-		fmt.Fprintf(out, "    ld.param.u64 %%base%d, [%s];\n", p.ID, arg)
+		a := r.args[p.ID]
+		fmt.Fprintf(out, "    ld.param.%s %s, [%s];\n", a.kind, a.reg, param(p.ID))
 	}
 	fmt.Fprintf(out, "    mad.wide.u32 %%dst, %%row, 4, %%base%d;\n", r.dst)
 	out.WriteString(`    mul.wide.u32 %start, %row, %cols;
     mov.f32 %sum, 0f00000000;
-    mov.u32 %j, %lane;
-    setp.ge.u32 %p, %j, %cols;
+`)
+	if r.ordered {
+		out.WriteString("    mov.u32 %j, 0;\n")
+	} else {
+		out.WriteString("    mov.u32 %j, %lane;\n")
+	}
+	out.WriteString(`    setp.ge.u32 %p, %j, %cols;
     @%p bra kd_reduce;
 kd_col:
 `)
@@ -239,7 +288,14 @@ kd_col:
 	// Dense packed dot products have enough independent arithmetic to
 	// overlap a second set of loads. Preserve the original per-lane order.
 	// Check distance before every increment, even near MaxUint32.
-	if r.fields >= 4 {
+	if r.ordered {
+		out.WriteString(column)
+		// The last valid index is at most MaxUint32-1.
+		out.WriteString(`    add.u32 %j, %j, 1;
+    setp.lt.u32 %p, %j, %cols;
+    @%p bra kd_col;
+`)
+	} else if r.fields >= 4 {
 		out.WriteString(`    sub.u32 %left, %cols, %j;
     setp.le.u32 %p, %left, 32;
     @%p bra kd_tail;
@@ -265,11 +321,14 @@ kd_tail:
 	}
 	// All lanes must participate even when the row is empty.
 	out.WriteString("kd_reduce:\n")
-	writeWarpSum(out)
-	out.WriteString(`    setp.ne.u32 %p, %lane, 0;
+	if !r.ordered {
+		writeWarpSum(out)
+		out.WriteString(`    setp.ne.u32 %p, %lane, 0;
     @%p bra kd_end;
-    st.global.f32 [%dst], %sum;
-kd_end:
+`)
+	}
+	out.WriteString(r.finish)
+	out.WriteString(`kd_end:
     ret;
 }
 `)
