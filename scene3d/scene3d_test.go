@@ -177,6 +177,12 @@ func TestBrowserWebGPUAndWebGL2ParityInNode(t *testing.T) {
 		t.Fatalf("unexpected uniform/material sizes: u=%d m=%d", len(plan.UniformBytes), len(plan.MaterialBytes))
 	}
 
+	validateBrowserShaders(t, plan)
+	testBrowserBridge(t, plan)
+}
+
+func validateBrowserShaders(t *testing.T, plan *BrowserPlan) {
+	t.Helper()
 	tmp := t.TempDir()
 	if naga, err := exec.LookPath("naga"); err == nil {
 		wp := filepath.Join(tmp, "scene.wgsl")
@@ -186,21 +192,23 @@ func TestBrowserWebGPUAndWebGL2ParityInNode(t *testing.T) {
 		}
 	}
 	if glslang, err := exec.LookPath("glslangValidator"); err == nil {
-		for _, tc := range []struct {
-			name, stage, src string
-		}{
-			{"es.vert", "vert", plan.GLSL300ESVertex},
-			{"es.frag", "frag", plan.GLSL300ESFragment},
-			{"gather.frag", "frag", plan.GatherShader},
-		} {
-			p := filepath.Join(tmp, tc.name)
-			_ = os.WriteFile(p, []byte(tc.src), 0o600)
-			if out, err := exec.Command(glslang, "-S", tc.stage, p).CombinedOutput(); err != nil {
-				t.Fatalf("glslangValidator rejected %s: %v\n%s", tc.name, err, string(out))
+		for name, src := range map[string]string{"es.vert": plan.GLSL300ESVertex, "es.frag": plan.GLSL300ESFragment, "gather.frag": plan.GatherShader} {
+			if err := os.WriteFile(filepath.Join(tmp, name), []byte(src), 0o600); err != nil {
+				t.Fatal(err)
 			}
 		}
+		if out, err := exec.Command(glslang, "-l", filepath.Join(tmp, "es.vert"), filepath.Join(tmp, "es.frag")).CombinedOutput(); err != nil {
+			t.Fatalf("glslangValidator rejected linked shaders: %v\n%s", err, out)
+		}
+		if out, err := exec.Command(glslang, "-S", "frag", filepath.Join(tmp, "gather.frag")).CombinedOutput(); err != nil {
+			t.Fatalf("glslangValidator rejected gather shader: %v\n%s", err, out)
+		}
 	}
+}
 
+func testBrowserBridge(t *testing.T, plan *BrowserPlan) {
+	t.Helper()
+	tmp := t.TempDir()
 	node := findNode()
 	if node == "" {
 		t.Skip("node unavailable")

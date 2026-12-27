@@ -13,21 +13,23 @@ import (
 // inside a browser over Plan 9 `/gpu` (WebGPU WGSL or WebGL2 GLSL 300 es + Elio gather),
 // zero-copy over freestanding wasm32+simd128 linear memory. Zero std/web imports.
 type BrowserPlan struct {
-	Width             int
-	Height            int
-	WGSL              string
-	GLSL300ESVertex   string
-	GLSL300ESFragment string
-	GatherShader      string
-	GatherBackend     string
-	ShaderBundleHash  string
-	FrameGraphDigest  string
-	VertexBytes       []byte
-	UniformBytes      []byte
-	MaterialBytes     []byte
-	CommandStream     []byte
-	DrawCalls         int
-	Triangles         int
+	Width               int
+	Height              int
+	WGSL                string
+	GLSL300ESVertex     string
+	GLSL300ESFragment   string
+	GatherShader        string
+	GatherBackend       string
+	ShaderBundleHash    string
+	FrameGraphDigest    string
+	VertexBytes         []byte
+	InstanceBytes       []byte // slot 1, empty for the ordinary single-buffer pipeline
+	InstanceStrideBytes int    // 0 for ordinary draws, 64 for transforms, 80 with RGBA
+	UniformBytes        []byte
+	MaterialBytes       []byte
+	CommandStream       []byte
+	DrawCalls           int
+	Triangles           int
 }
 
 // BuildBrowserPlan compiles shaders, validates Elio's WebGL2 gather lowering and
@@ -43,7 +45,35 @@ func BuildBrowserPlan(s *Scene, width, height int) (*BrowserPlan, error) {
 	s.Graph.UpdateWorldMatrices()
 	vp, _ := s.Camera.ViewProjection(float32(width) / float32(height))
 
-	bundle, err := gfx3d.CompileShader(DefaultShaderProgram(), gfx3d.TargetWGSL, gfx3d.TargetGLSL300ES)
+	// One pipeline per pass. Ordinary objects in a mixed pass get one
+	// identity transform and white tint. Hidden batches do not select it.
+	var rows, vertices, draws uint64
+	stride := 0
+	for i := range s.Objects {
+		obj := &s.Objects[i]
+		if count := obj.instanceCount(); count > 0 {
+			stride = max(stride, obj.instances.stride)
+			rows += uint64(count)
+			vertices += uint64(len(obj.Mesh.Vertices))
+			draws++
+		}
+	}
+	limit := min(uint64(math.MaxInt), uint64(math.MaxUint32))
+	instanceStrideBytes := stride * 4
+	instanced := stride != 0
+	if vertices > limit/32 || draws > limit/BrowserUniformStride || (instanced && rows > limit/uint64(instanceStrideBytes)) {
+		return nil, fmt.Errorf("scene3d: browser buffer exceeds /gpu address range")
+	}
+	prog := DefaultShaderProgram()
+	var instances []byte
+	if instanced {
+		prog.Modules |= gfx3d.ModInstancing
+		if stride == InstanceStrideFloats {
+			prog.Modules |= gfx3d.ModInstanceColor
+		}
+		instances = make([]byte, 0, rows*uint64(instanceStrideBytes))
+	}
+	bundle, err := gfx3d.CompileShader(prog, gfx3d.TargetWGSL, gfx3d.TargetGLSL300ES)
 	if err != nil {
 		return nil, err
 	}
@@ -67,10 +97,18 @@ func BuildBrowserPlan(s *Scene, width, height int) (*BrowserPlan, error) {
 	gl := gfx3d.LowerGatherKernel(tonemap)
 
 	fg := gfx3d.NewFrameGraph("scene3d_browser_frame")
-	_ = fg.AddBuffer(gfx3d.BufferDesc{Name: "scene_ubo", SizeBytes: 1 << 16})
+	reads := []string{"scene_ubo"}
+	uboSize := uint64(1 << 16)
+	if instanced {
+		uboSize = draws * BrowserUniformStride
+		_ = fg.AddBuffer(gfx3d.BufferDesc{Name: "instance_stream", SizeBytes: uint64(cap(instances)), External: true})
+		_ = fg.AddBuffer(gfx3d.BufferDesc{Name: "material_ubo", SizeBytes: uboSize, External: true})
+		reads = append(reads, "instance_stream", "material_ubo")
+	}
+	_ = fg.AddBuffer(gfx3d.BufferDesc{Name: "scene_ubo", SizeBytes: uboSize})
 	_ = fg.AddBuffer(gfx3d.BufferDesc{Name: "hdr_buf", SizeBytes: uint64(width * height * 8)})
 	_ = fg.AddBuffer(gfx3d.BufferDesc{Name: "backbuf", SizeBytes: uint64(width * height * 4), External: true})
-	_ = fg.AddPass(gfx3d.PassDesc{Name: "geometry", Kind: gfx3d.PassRender, Reads: []string{"scene_ubo"}, Writes: []string{"hdr_buf"}, Shader: wgsl.SHA256})
+	_ = fg.AddPass(gfx3d.PassDesc{Name: "geometry", Kind: gfx3d.PassRender, Reads: reads, Writes: []string{"hdr_buf"}, Shader: wgsl.SHA256})
 	_ = fg.AddPass(gfx3d.PassDesc{Name: "tonemap", Kind: gfx3d.PassCompute, Reads: []string{"hdr_buf"}, Writes: []string{"backbuf"}, Kernel: &tonemap})
 	cg, err := fg.Compile(true)
 	if err != nil {
@@ -79,50 +117,79 @@ func BuildBrowserPlan(s *Scene, width, height int) (*BrowserPlan, error) {
 
 	var vertBytes, uniBytes, matBytes []byte
 	var enc gfx3d.GPUCommandEncoder
-	// Reserve deterministic placeholder Fid slots (1=view, 2=pipeline, 3=bindGroup, 4=vertexBuf).
+	// Keep the original header and packed slabs for ordinary scenes.
 	enc.BeginRenderPass(1, 0, packRGBA8(s.ClearColor))
-	enc.SetPipeline(2)
-	enc.SetBindGroup(0, 3)
+	if !instanced {
+		enc.SetPipeline(2)
+		enc.SetBindGroup(0, 3)
+	} else {
+		// Fids in allocation order: view, shader, pipeline, vertex buffer,
+		// instance buffer, frame buffer, material buffer, then group pairs.
+		enc.SetPipeline(3)
+		uniBytes = make([]byte, uboSize)
+		matBytes = make([]byte, uboSize)
+	}
 
-	draws, tris := 0, 0
-	var firstVert uint32
+	var tris int
+	var draw uint32
 	for _, obj := range s.Objects {
-		if !obj.Visible || len(obj.Mesh.Vertices) == 0 {
+		count := obj.instanceCount()
+		if count == 0 {
 			continue
 		}
+		if obj.Mesh.TriangleCount() > (math.MaxInt-tris)/count {
+			return nil, fmt.Errorf("scene3d: browser triangle count overflow")
+		}
+		vertexOffset, instanceOffset := uint32(len(vertBytes)), uint32(len(instances))
 		vraw := verticesToBytes(obj.Mesh.Vertices)
 		vertBytes = append(vertBytes, vraw...)
 
 		slab := s.buildFrameUniform(obj, vp)
-		uniBytes = append(uniBytes, uniformSlabToBytes(slab)...)
-		matBytes = append(matBytes, materialPBRToBytes(obj.Material.PBR)...)
+		if instanced {
+			if obj.instances.stride != 0 {
+				// The material already supplies base alpha. Do not square it.
+				slab.MaterialParams.Z = 1
+			}
+			instances = obj.instances.appendTo(instances, stride)
+			offset := draw * BrowserUniformStride
+			copy(uniBytes[offset:], uniformSlabToBytes(slab))
+			copy(matBytes[offset:], materialPBRToBytes(obj.Material.PBR))
+			enc.SetBindGroup(0, 8+2*draw)
+			enc.SetBindGroup(1, 9+2*draw)
+		} else {
+			uniBytes = append(uniBytes, uniformSlabToBytes(slab)...)
+			matBytes = append(matBytes, materialPBRToBytes(obj.Material.PBR)...)
+		}
 
-		nVerts := uint32(len(obj.Mesh.Vertices))
-		enc.SetVertexBuffer(0, 4, firstVert*32, nVerts*32)
-		enc.Draw(nVerts, 1, 0, 0)
-		firstVert += nVerts
-		draws++
-		tris += obj.Mesh.TriangleCount()
+		enc.SetVertexBuffer(0, 4, vertexOffset, uint32(len(vraw)))
+		if instanced {
+			enc.SetVertexBuffer(1, 5, instanceOffset, uint32(count*instanceStrideBytes))
+		}
+		enc.Draw(uint32(len(obj.Mesh.Vertices)), uint32(count), 0, 0)
+		draw++
+		tris += obj.Mesh.TriangleCount() * count
 	}
 	enc.EndPass()
 	enc.Submit()
 
 	return &BrowserPlan{
-		Width:             width,
-		Height:            height,
-		WGSL:              wgsl.Source,
-		GLSL300ESVertex:   es.Vertex,
-		GLSL300ESFragment: es.Fragment,
-		GatherShader:      gl.FragmentShader,
-		GatherBackend:     gl.Backend,
-		ShaderBundleHash:  bundle.BundleHash,
-		FrameGraphDigest:  cg.SealedArtifactDigest,
-		VertexBytes:       vertBytes,
-		UniformBytes:      uniBytes,
-		MaterialBytes:     matBytes,
-		CommandStream:     enc.Bytes(),
-		DrawCalls:         draws,
-		Triangles:         tris,
+		Width:               width,
+		Height:              height,
+		WGSL:                wgsl.Source,
+		GLSL300ESVertex:     es.Vertex,
+		GLSL300ESFragment:   es.Fragment,
+		GatherShader:        gl.FragmentShader,
+		GatherBackend:       gl.Backend,
+		ShaderBundleHash:    bundle.BundleHash,
+		FrameGraphDigest:    cg.SealedArtifactDigest,
+		VertexBytes:         vertBytes,
+		InstanceBytes:       instances,
+		InstanceStrideBytes: instanceStrideBytes,
+		UniformBytes:        uniBytes,
+		MaterialBytes:       matBytes,
+		CommandStream:       enc.Bytes(),
+		DrawCalls:           int(draws),
+		Triangles:           tris,
 	}, nil
 }
 

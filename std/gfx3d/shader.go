@@ -28,8 +28,10 @@ func AllShaderTargets() []ShaderTarget {
 type ShaderModuleFlag uint32
 
 const (
-	ModLighting ShaderModuleFlag = 1 << iota // GGX PBR directional + hemisphere IBL lighting
-	ModCinema                                // ACES Filmic tonemapping + vignette / film grain
+	ModLighting      ShaderModuleFlag = 1 << iota // GGX PBR directional + hemisphere IBL lighting
+	ModCinema                                     // ACES Filmic tonemapping + vignette / film grain
+	ModInstancing                                 // browser instance transform at locations 3..6
+	ModInstanceColor                              // optional RGBA at location 7, requires ModInstancing
 )
 
 // ShaderType describes a uniform or storage field type with exact std140/std430/Metal sizing.
@@ -439,6 +441,15 @@ func CompileShader(prog ShaderProgram, targets ...ShaderTarget) (*ShaderBundle, 
 	if prog.Modules&ModCinema != 0 {
 		mods = append(mods, "cinema")
 	}
+	if prog.Modules&ModInstancing != 0 {
+		mods = append(mods, "instancing")
+	}
+	if prog.Modules&ModInstanceColor != 0 {
+		if prog.Modules&ModInstancing == 0 {
+			return nil, fmt.Errorf("instance color requires instancing")
+		}
+		mods = append(mods, "instance_color")
+	}
 
 	bundle := &ShaderBundle{
 		Name:        prog.Name,
@@ -452,6 +463,9 @@ func CompileShader(prog ShaderProgram, targets ...ShaderTarget) (*ShaderBundle, 
 	hasCinema := prog.Modules&ModCinema != 0
 
 	for _, tgt := range targets {
+		if prog.Modules&ModInstancing != 0 && tgt != TargetWGSL && tgt != TargetGLSL300ES {
+			return nil, fmt.Errorf("instancing requires WGSL or GLSL 300 es, got %q", tgt)
+		}
 		var art ShaderArtifact
 		art.Target = tgt
 		switch tgt {
@@ -533,20 +547,60 @@ func emitWGSL(prog ShaderProgram, lighting, cinema, mrt bool) string {
   @location(0) position: vec3<f32>,
   @location(1) normal: vec3<f32>,
   @location(2) uv: vec2<f32>,
-};
+`)
+	instanced := prog.Modules&ModInstancing != 0
+	colored := prog.Modules&ModInstanceColor != 0
+	if instanced {
+		b.WriteString(`  @location(3) col0: vec4<f32>,
+  @location(4) col1: vec4<f32>,
+  @location(5) col2: vec4<f32>,
+  @location(6) col3: vec4<f32>,
+`)
+	}
+	if colored {
+		b.WriteString("  @location(7) instance_color: vec4<f32>,\n")
+	}
+	b.WriteString(`};
 
 struct VertexOutput {
   @builtin(position) clip_pos: vec4<f32>,
   @location(0) world_normal: vec3<f32>,
   @location(1) uv: vec2<f32>,
-};
+`)
+	if colored {
+		b.WriteString("  @location(2) instance_color: vec4<f32>,\n")
+	}
+	b.WriteString(`};
 
 @vertex
 fn vs_main(inp: VertexInput) -> VertexOutput {
   var out: VertexOutput;
-  out.clip_pos = u_frameuniforms.model_matrix * vec4<f32>(inp.position, 1.0);
+`)
+	if instanced {
+		// The cofactor matrix is the inverse transpose up to the determinant.
+		// Normalization removes its magnitude, but mirrored axes need its sign.
+		b.WriteString(`  let instance_transform = mat4x4<f32>(inp.col0, inp.col1, inp.col2, inp.col3);
+  let x = inp.col0.xyz;
+  let y = inp.col1.xyz;
+  let z = inp.col2.xyz;
+  let cof = mat3x3<f32>(cross(y, z), cross(z, x), cross(x, y));
+  let det = dot(x, cof[0]);
+  var n = inp.normal;
+  if (det != 0.0) {
+    n = (cof * n) * sign(det);
+  }
+  out.clip_pos = u_frameuniforms.model_matrix * instance_transform * vec4<f32>(inp.position, 1.0);
+  out.world_normal = normalize(u_frameuniforms.normal_matrix * n);
+`)
+		if colored {
+			b.WriteString("  out.instance_color = inp.instance_color;\n")
+		}
+	} else {
+		b.WriteString(`  out.clip_pos = u_frameuniforms.model_matrix * vec4<f32>(inp.position, 1.0);
   out.world_normal = normalize(u_frameuniforms.normal_matrix * inp.normal);
-  out.uv = inp.uv;
+`)
+	}
+	b.WriteString(`  out.uv = inp.uv;
   return out;
 }
 `)
@@ -581,7 +635,11 @@ fn kd_cinema_aces(c: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
 		b.WriteString("\n@fragment\nfn fs_main(inp: VertexOutput) -> @location(0) vec4<f32> {\n")
 	}
 	fmt.Fprintf(&b, "  let tint = vec3<f32>(%.4f, %.4f, %.4f);\n", prog.TintColor.X, prog.TintColor.Y, prog.TintColor.Z)
-	b.WriteString("  var rgb = u_materialuniforms.base_color.rgb * tint;\n")
+	if colored {
+		b.WriteString("  var rgb = u_materialuniforms.base_color.rgb * tint * inp.instance_color.rgb;\n")
+	} else {
+		b.WriteString("  var rgb = u_materialuniforms.base_color.rgb * tint;\n")
+	}
 	if lighting {
 		b.WriteString("  rgb = kd_eval_lighting(normalize(inp.world_normal), rgb, u_materialuniforms.roughness, u_materialuniforms.metalness);\n")
 	} else {
@@ -591,7 +649,11 @@ fn kd_cinema_aces(c: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
 	if cinema {
 		b.WriteString("  rgb = kd_cinema_aces(rgb, inp.uv);\n")
 	}
-	b.WriteString("  let alpha = u_materialuniforms.base_color.a * u_frameuniforms.material_params.z;\n")
+	if colored {
+		b.WriteString("  let alpha = u_materialuniforms.base_color.a * u_frameuniforms.material_params.z * inp.instance_color.a;\n")
+	} else {
+		b.WriteString("  let alpha = u_materialuniforms.base_color.a * u_frameuniforms.material_params.z;\n")
+	}
 	if mrt {
 		b.WriteString("  var out: FragMRT;\n  out.color0 = vec4<f32>(rgb, alpha);\n  out.specular1 = vec4<f32>(vec3<f32>(u_materialuniforms.clearcoat), alpha);\n  return out;\n}\n")
 	} else {
@@ -643,11 +705,41 @@ layout(location = 0) out vec3 v_world_normal;
 layout(location = 1) out vec2 v_uv;
 `)
 	}
-	b.WriteString(`
+	if prog.Modules&ModInstancing != 0 {
+		b.WriteString(`layout(location = 3) in vec4 in_col0;
+layout(location = 4) in vec4 in_col1;
+layout(location = 5) in vec4 in_col2;
+layout(location = 6) in vec4 in_col3;
+`)
+		if prog.Modules&ModInstanceColor != 0 {
+			b.WriteString("layout(location = 7) in vec4 in_instance_color;\nout vec4 v_instance_color;\n")
+		}
+		b.WriteString(`
+void main() {
+  mat4 instance_transform = mat4(in_col0, in_col1, in_col2, in_col3);
+  vec3 x = in_col0.xyz;
+  vec3 y = in_col1.xyz;
+  vec3 z = in_col2.xyz;
+  mat3 cof = mat3(cross(y, z), cross(z, x), cross(x, y));
+  float det = dot(x, cof[0]);
+  vec3 n = in_normal;
+  if (det != 0.0) {
+    n = (cof * n) * sign(det);
+  }
+  gl_Position = u_frameuniforms.model_matrix * instance_transform * vec4(in_position, 1.0);
+  v_world_normal = normalize(u_frameuniforms.normal_matrix * n);
+`)
+		if prog.Modules&ModInstanceColor != 0 {
+			b.WriteString("  v_instance_color = in_instance_color;\n")
+		}
+	} else {
+		b.WriteString(`
 void main() {
   gl_Position = u_frameuniforms.model_matrix * vec4(in_position, 1.0);
   v_world_normal = normalize(u_frameuniforms.normal_matrix * in_normal);
-  v_uv = in_uv;
+`)
+	}
+	b.WriteString(`  v_uv = in_uv;
 }
 `)
 	return b.String()
@@ -667,6 +759,10 @@ func emitGLSLFragment(prog ShaderProgram, es, lighting, cinema, mrt bool) string
 	} else {
 		b.WriteString("layout(location = 0) in vec3 v_world_normal;\n")
 		b.WriteString("layout(location = 1) in vec2 v_uv;\n\n")
+	}
+	colored := prog.Modules&ModInstanceColor != 0
+	if colored {
+		b.WriteString("in vec4 v_instance_color;\n")
 	}
 	b.WriteString("layout(location = 0) out vec4 frag_color0;\n")
 	if mrt {
@@ -699,7 +795,11 @@ vec3 kd_cinema_aces(vec3 c, vec2 uv) {
 	}
 	b.WriteString("\nvoid main() {\n")
 	fmt.Fprintf(&b, "  vec3 tint = vec3(%.4f, %.4f, %.4f);\n", prog.TintColor.X, prog.TintColor.Y, prog.TintColor.Z)
-	b.WriteString("  vec3 rgb = u_materialuniforms.base_color.rgb * tint;\n")
+	if colored {
+		b.WriteString("  vec3 rgb = u_materialuniforms.base_color.rgb * tint * v_instance_color.rgb;\n")
+	} else {
+		b.WriteString("  vec3 rgb = u_materialuniforms.base_color.rgb * tint;\n")
+	}
 	if lighting {
 		b.WriteString("  rgb = kd_eval_lighting(normalize(v_world_normal), rgb, u_materialuniforms.roughness, u_materialuniforms.metalness);\n")
 	} else {
@@ -709,7 +809,11 @@ vec3 kd_cinema_aces(vec3 c, vec2 uv) {
 	if cinema {
 		b.WriteString("  rgb = kd_cinema_aces(rgb, v_uv);\n")
 	}
-	b.WriteString("  float alpha = u_materialuniforms.base_color.a * u_frameuniforms.material_params.z;\n")
+	if colored {
+		b.WriteString("  float alpha = u_materialuniforms.base_color.a * u_frameuniforms.material_params.z * v_instance_color.a;\n")
+	} else {
+		b.WriteString("  float alpha = u_materialuniforms.base_color.a * u_frameuniforms.material_params.z;\n")
+	}
 	b.WriteString("  frag_color0 = vec4(rgb, alpha);\n")
 	if mrt {
 		b.WriteString("  frag_specular1 = vec4(vec3(u_materialuniforms.clearcoat), alpha);\n")

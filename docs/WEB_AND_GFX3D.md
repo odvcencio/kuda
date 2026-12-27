@@ -122,6 +122,78 @@ Mirroring `elio/graph/` and `cells`'s sealed format discipline:
 
 ---
 
+### 3.5 Draw many copies of a mesh in one browser draw
+
+Call `Scene.SetInstances` with an object ID from `AddMesh`. Each row holds 20
+`float32` values. The first 16 form a column-major transform in object space.
+The last four multiply the material's linear red, green, blue and alpha values.
+For example, these two copies sit one unit to either side of the object's origin.
+
+```go
+rows := []float32{
+    1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  -1, 0, 0, 1,  1, 0, 0, 1,
+    1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,   1, 0, 0, 1,  0, 1, 0, 1,
+}
+if err := s.SetInstances(id, rows); err != nil {
+    return err
+}
+second := rows[scene3d.InstanceStrideFloats:]
+second[19] = 0.5
+if err := s.UpdateInstances(id, 1, second); err != nil {
+    return err
+}
+plan, err := scene3d.BuildBrowserPlan(s, 1280, 720)
+```
+
+For copies that use the object's material unchanged, call
+`s.SetInstanceTransforms(id, matrices)` and
+`s.UpdateInstanceTransforms(id, first, matrices)`. Each matrix has
+`scene3d.InstanceTransformStrideFloats` (16) values. Choose the method
+explicitly because 80 floats can represent either five transforms or four
+transforms with color.
+
+All four methods copy the input. An update replaces whole rows at a zero-based
+index and cannot change the count or layout. An invalid index, a partial row
+or a non-finite value returns an error without changing the batch. Pass an
+empty slice to draw zero copies. Call `s.ResetInstances(id)` to restore the
+ordinary single mesh. The stream affects browser plans only.
+
+When at least one visible mesh has a nonempty stream, the plan uses one
+instanced pipeline. Read `plan.InstanceStrideBytes` for the active layout.
+A transform-only pass uploads 64 bytes per copy. If any visible batch uses
+color, the pass uploads 80 bytes per copy and adds white RGBA to uncolored
+rows. Ordinary meshes in that pass get one identity matrix. Hidden objects,
+empty meshes and empty batches contribute no bytes or draws. `Triangles`
+counts all copies.
+
+| Vertex buffer slot | Step | Stride | Shader locations |
+|---|---|---|---|
+| 0, `VertexBytes` | vertex | 32 bytes | 0 position, 1 normal, 2 UV |
+| 1, `InstanceBytes` without color | instance | 64 bytes | 3–6 matrix columns, each four floats |
+| 1, `InstanceBytes` with color | instance | 80 bytes | 3–6 matrix columns, 7 RGBA, each four floats |
+
+For WebGL2, set the divisor to 1 for locations 3–6 and for location 7
+when the stride is 80 bytes. Use the buffer offsets in the plan and draw with
+`drawArraysInstanced`. Use straight alpha blending for the instanced pass.
+For a WebGPU pass with instances, use the following `/gpu` resource order.
+
+1. Open the target view, the WGSL shader and the render pipeline. Place
+   `vs_main` and `fs_main` in linear memory and pass their addresses to
+   `plan.PipelineDescriptor(shader, vsPtr, fsPtr, rgba8)`. Send the returned
+   words as a little-endian pipeline descriptor.
+2. Upload four buffers in order, one bulk write each. Use `VertexBytes`,
+   `InstanceBytes`, `UniformBytes` and `MaterialBytes`.
+3. Open the groups from `plan.BindGroupDescriptors(pipeline, frame, material)`
+   in order. Each draw uses a 128-byte frame record and a 64-byte material
+   record. Both buffers use a 256-byte stride for aligned binding offsets.
+4. Submit `CommandStream` once. Its placeholder file IDs assume a fresh
+   handle table, with IDs 1–7 for the view through the material buffer and
+   8 onward for the two groups per draw. Remap them if the host allocated
+   other IDs.
+
+If `InstanceBytes` is empty, the plan retains its original commands, packed
+uniform records and single vertex slot.
+
 ## 4. See Also
 - [`KUDA_MARKUP.md`](KUDA_MARKUP.md) — `.kdm` Kuda Markup (zero-VDOM JSX successor, `4.839 ns/op` SSR, `906 B` `Counter` / `1,277 B` verified `Checkout` WASM32, `KD6000`–`KD6008`, `kuda dev`/`kuda serve`).
 - [`SPEC.md`](SPEC.md) — Core `.kd` language grammar, types, Plan 9 capabilities, and CLI.
