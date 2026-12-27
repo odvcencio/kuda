@@ -1,0 +1,106 @@
+package parity
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/odvcencio/kuda/stdlib"
+)
+
+type program struct {
+	name, kind, defs, body string
+	bits                   uint64
+}
+
+func (p program) source() string {
+	prefix := p.defs
+	if !strings.Contains(prefix, "pkg ") {
+		prefix = "pkg sample\n" + prefix
+	}
+	return fmt.Sprintf("%s\n@export(\"Probe\")\nfunc Probe(x: i64) -> %s {\n%s\n}\n", prefix, p.kind, p.body)
+}
+
+func corpus(t *testing.T) []program {
+	core, ok := stdlib.Source("core")
+	if !ok {
+		t.Fatal("missing std.core")
+	}
+	return []program{
+		{"signed", "i64", "", `let n = -x - 14
+ return (n / 5) * 100 + (n % 5) * 10 + (n >> 2)`, ^uint64(324)},
+		{"negative_literal", "i64", "", `return -17`, ^uint64(16)},
+		{"minimum", "i64", "", `return (-1 - 9223372036854775807)`, 1 << 63},
+		{"unsigned", "i64", "", `let n = (1u64 << 63u64) + (x as u64)
+ return ((n >> 60u64) + n / 10u64 + n % 10u64) as i64`, 922337203685477590},
+		{"narrow", "i64", "", `let n = (x + 508) as u8
+ return (n as i8) as i64`, ^uint64(0)},
+		{"negative_zero", "f64", "", `return -((x - 3) as f64)`, 1 << 63},
+		{"positive_inf", "f64", "", `return 1.0 / ((x - 3) as f64)`, 0x7ff0000000000000},
+		{"negative_inf", "f64", "", `return -1.0 / ((x - 3) as f64)`, 0xfff0000000000000},
+		{"nan", "f64", "", `let zero = (x - 3) as f64
+ return zero / zero`, 0xfff8000000000000},
+		{"subnormal", "f64", "", `var v = (x - 2) as f64
+ for i in 0..1074 { v = v * 0.5 }
+ return v`, 1},
+		{"round_f32", "f32", "", `return (16777216 + x) as f32`, 0x4b800002},
+		{"truncate", "i64", "", `return (-(x as f64) - 0.75) as i64`, ^uint64(2)},
+		{"sqrt", "f64", "", `return sqrt((x + 1) as f64)`, 0x4000000000000000},
+		{"abs", "f64", "", `return abs(-(x as f64))`, 0x4008000000000000},
+		{"slice", "i64", "", `let a: [4]i64 = [1, x, 5, 9]
+ let s: []i64 = a[1..3]
+ return s[0] * 10 + s[1]`, 35},
+		{"struct", "i64", `struct Point { a: i64, b: i64 }`, `let p = Point.{ a: x, b: 7 }
+ return p.a + p.b`, 10},
+		{"columns", "i64", `@soa struct Row { a: i64, b: i64 }`, `var rows: [2]Row
+ rows[1].a = x
+ rows[0].b = 7
+ return rows[1].a + rows[0].b`, 10},
+		{"payload", "i64", `enum Shape { Rect(i64, i64), Empty }`, `let s = Shape.Rect(x, 5)
+ return match s { .Rect(w,h) => w*h, .Empty => 0, }`, 15},
+		{"optional", "i64", "", `let a: ?i64 = some(x)
+ let b: ?i64 = none
+ return (a ?? 1) + (b ?? 7)`, 10},
+		{"unwrap", "i64", "", `let a: ?i64 = some(x)
+ let b: ?i64 = none
+ return a.unwrap_or(1) + b.unwrap_or(7)`, 10},
+		{"result", "i64", `var trace: i64 = 0
+func leaf(n: i64) -> !i64 {
+ if n < 0 { fail 7 }
+ return n
+}
+func attempt(n: i64) -> !i64 {
+ errdefer { trace = trace + 1 }
+ let v = leaf(n)?
+ return v * 2
+}`, `let a = attempt(x)
+ let b = attempt(-x)
+ return (a ?? 0) + (b.err as i64) * 10 + trace * 100`, 176},
+		{"generic", "i64", `func twice<T>(v: T) -> T { return v + v }`, `return twice(x) + (twice(4u32) as i64)`, 14},
+		{"parallel", "i64", "", `var a: [4]i64
+ par for i in 0..4 { a[i] = i + x }
+ return a[0] + a[1] + a[2] + a[3]`, 18},
+		{"parallel_initialized", "i64", "", `var a: [4]i64 = [0, 0, 0, 0]
+ par for i in 0..4u32 { a[i] = (i as i64) + x }
+ return a[0] + a[1] + a[2] + a[3]`, 18},
+		{"enum", "i64", `enum Mode: u32 { Idle = 4, Active }`, `let mode: Mode = .Active
+ return (mode as u32) as i64`, 5},
+		{"subnormal_f32", "f32", "", `var v = (x - 2) as f32
+ for i in 0..149 { v = v * 0.5f32 }
+ return v`, 1},
+		{"wrap", "i64", "", `let n = (x as u64) + 0xffffffffffffffffu64
+ return (n >> 1u64) as i64`, 1},
+		{"bytes", "i64", "", `let a: [4]u8 = [0u8, 255u8, 128u8, 10u8]
+ var v: i64 = 0
+ for i in 0..4 { v = (v << 8) + (a[i] as i64) }
+ return v`, 0xff800a},
+		{"core", "i64", string(core), `return ClampI64(x, 5, 10) + AbsI64(-x)`, 8},
+	}
+}
+
+func (p program) width() int {
+	if p.kind == "f32" {
+		return 4
+	}
+	return 8
+}
