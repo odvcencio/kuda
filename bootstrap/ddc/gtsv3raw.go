@@ -23,9 +23,11 @@ func EncodeGTSV3Raw(lang *gts.Language) ([]byte, error) {
 		largeCount = len(lang.ParseTable)
 	}
 
-	// Build symbol metadata & extra nonterminals.
-	symMeta := make([]byte, symCount)
-	for i := 0; i < symCount && i < len(lang.SymbolMetadata); i++ {
+	// Alias IDs can follow the last parse-table column (e.g. C field names).
+	// Include them in the metadata and names without widening dense rows.
+	metaCount := max(symCount, len(lang.SymbolMetadata), len(lang.SymbolNames))
+	symMeta := make([]byte, metaCount)
+	for i := range lang.SymbolMetadata {
 		m := lang.SymbolMetadata[i]
 		var fl byte
 		if m.Visible {
@@ -273,9 +275,9 @@ func EncodeGTSV3Raw(lang *gts.Language) ([]byte, error) {
 	}
 
 	// Symbol name table.
-	symOffsBuf := make([]byte, symCount*8)
+	symOffsBuf := make([]byte, metaCount*8)
 	var symNamesBuf bytes.Buffer
-	for i := 0; i < symCount; i++ {
+	for i := 0; i < metaCount; i++ {
 		name := ""
 		if i < len(lang.SymbolNames) {
 			name = lang.SymbolNames[i]

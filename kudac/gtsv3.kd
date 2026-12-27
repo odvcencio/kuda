@@ -26,7 +26,6 @@ const GTSV3_NODE_KEYWORD: u32 = 8
 
 const GTSV3_MAX_STATES: u32 = 2048
 const GTSV3_MAX_SYMS: u32 = 512
-const GTSV3_FLAT_CAP: u32 = 524288
 const GTSV3_MAX_NODES: u32 = 131072
 const GTSV3_MAX_KIDS: u32 = 262144
 const GTSV3_MAX_STACK: u32 = 8192
@@ -81,7 +80,7 @@ var g_extra_nt_count: u32 = 0
 var g_reserved_count: u32 = 0
 var g_alias_slice_count: u32 = 0
 var g_alias_entry_count: u32 = 0
-var g_sym_names_bytes: u32 = 0
+var g_meta_count: u32 = 0
 
 // Section byte offsets within blob
 var g_off_sym_meta: u32 = 0
@@ -105,9 +104,6 @@ var g_off_alias_slices: u32 = 0
 var g_off_alias_entries: u32 = 0
 var g_off_sym_name_offs: u32 = 0
 var g_off_sym_names: u32 = 0
-
-// Flattened O(1) state x symbol action/goto table (populated once by gtsv3_load)
-var g_flat_tbl: [524288]u16
 
 // Static .bss CST slab (SoA layout, sentinel handle 0 = nil)
 // Narrowed fields: sym/parse_state <= 512/2048 fit in u16; 4 flag bits fit in u8.
@@ -216,7 +212,8 @@ func check_span(b: []u8, off: u32, length: u32) -> bool {
 // ── Binary GTSV3RAW Decoder ─────────────────────────────────────────────────
 pub func gtsv3_load(blob: []u8) -> i32 {
     g_loaded = 0u32
-    if blob.len < (GTSV3_MIN_BYTES as usize) {
+    // Section offsets and all byte cursors must fit in u32.
+    if blob.len < (GTSV3_MIN_BYTES as usize) || blob.len > 4294967295usize {
         return -1
     }
     // Magic "GTSV3RAW"
@@ -250,7 +247,7 @@ pub func gtsv3_load(blob: []u8) -> i32 {
     g_reserved_count = rd_u32_le(blob, 92u32)
     g_alias_slice_count = rd_u32_le(blob, 96u32)
     g_alias_entry_count = rd_u32_le(blob, 100u32)
-    g_sym_names_bytes = rd_u32_le(blob, 104u32)
+    let sym_names_bytes: u32 = rd_u32_le(blob, 104u32)
 
     if g_sym_count == 0u32 || g_sym_count > GTSV3_MAX_SYMS {
         return -4
@@ -258,8 +255,8 @@ pub func gtsv3_load(blob: []u8) -> i32 {
     if g_state_count == 0u32 || g_state_count > GTSV3_MAX_STATES {
         return -5
     }
-    if (g_state_count * g_sym_count) > GTSV3_FLAT_CAP {
-        return -6
+    if g_large_state_count > g_state_count {
+        return -9
     }
     if g_init_state >= g_state_count {
         return -7
@@ -305,84 +302,25 @@ pub func gtsv3_load(blob: []u8) -> i32 {
     if !check_span(blob, g_off_kw_ascii, l9) || l9 < (g_kw_state_count * 256u32) { return -9; }
     if !check_span(blob, g_off_act_entries, l10) || l10 < (g_act_entry_count * 8u32) { return -9; }
     if !check_span(blob, g_off_actions, l11) || l11 < (g_act_count * 12u32) { return -9; }
-    if !check_span(blob, g_off_large_tbl, l12) || l12 < (g_large_state_count * g_sym_count * 2u32) { return -9; }
-    if !check_span(blob, g_off_small_tbl, l13) || l13 < (g_small_tbl_len * 2u32) { return -9; }
-    if !check_span(blob, g_off_small_map, l14) || l14 < (g_small_map_len * 4u32) { return -9; }
+    if !check_span(blob, g_off_large_tbl, l12) || g_large_state_count > (l12 / 2u32) / g_sym_count { return -9; }
+    if !check_span(blob, g_off_small_tbl, l13) || g_small_tbl_len > l13 / 2u32 { return -9; }
+    if !check_span(blob, g_off_small_map, l14) || g_small_map_len > l14 / 4u32 { return -9; }
     if !check_span(blob, g_off_large_gotos, l15) || l15 < (g_large_goto_count * 12u32) { return -9; }
     if !check_span(blob, g_off_reserved, l16) || l16 < (g_reserved_count * 2u32) { return -9; }
     if !check_span(blob, g_off_alias_slices, l17) || l17 < (g_alias_slice_count * 8u32) { return -9; }
     if !check_span(blob, g_off_alias_entries, l18) || l18 < (g_alias_entry_count * 2u32) { return -9; }
-    if !check_span(blob, g_off_sym_name_offs, l19) || l19 < (g_sym_count * 8u32) { return -9; }
-    if !check_span(blob, g_off_sym_names, l20) || l20 < g_sym_names_bytes { return -9; }
+    if !check_span(blob, g_off_sym_name_offs, l19) || l0 > l19 / 8u32 { return -9; }
+    if !check_span(blob, g_off_sym_names, l20) || l20 < sym_names_bytes { return -9; }
 
-    // Flatten ParseTable + SmallParseTable into O(1) lookup matrix
-    let total: u32 = g_state_count * g_sym_count
-    var i: u32 = 0u32
-    while i < total {
-        g_flat_tbl[i as usize] = 0u16
-        i = i + 1u32
-    }
-
-    var s: u32 = 0u32
-    while s < g_large_state_count && s < g_state_count {
-        let row_dst: u32 = s * g_sym_count
-        let row_src: u32 = g_off_large_tbl + (row_dst * 2u32)
-        var sym: u32 = 0u32
-        while sym < g_sym_count {
-            g_flat_tbl[(row_dst + sym) as usize] = rd_u16_le(blob, row_src + (sym * 2u32)) as u16
-            sym = sym + 1u32
-        }
-        s = s + 1u32
-    }
-
-    var small_idx: u32 = 0u32
-    while small_idx < g_small_map_len {
-        let st: u32 = g_large_state_count + small_idx
-        if st >= g_state_count {
-            break
-        }
-        let tbl_off: u32 = rd_u32_le(blob, g_off_small_map + (small_idx * 4u32))
-        if tbl_off >= g_small_tbl_len {
-            small_idx = small_idx + 1u32
-            continue
-        }
-        let group_cnt: u32 = rd_u16_le(blob, g_off_small_tbl + (tbl_off * 2u32))
-        var pos: u32 = tbl_off + 1u32
-        var g: u32 = 0u32
-        while g < group_cnt {
-            if (pos + 1u32) >= g_small_tbl_len {
-                break
-            }
-            let val: u32 = rd_u16_le(blob, g_off_small_tbl + (pos * 2u32))
-            let cnt: u32 = rd_u16_le(blob, g_off_small_tbl + ((pos + 1u32) * 2u32))
-            pos = pos + 2u32
-            var j: u32 = 0u32
-            while j < cnt {
-                if pos >= g_small_tbl_len {
-                    break
-                }
-                let sym: u32 = rd_u16_le(blob, g_off_small_tbl + (pos * 2u32))
-                pos = pos + 1u32
-                if sym < g_sym_count {
-                    let cell: usize = ((st * g_sym_count) + sym) as usize
-                    if g_flat_tbl[cell] == 0u16 {
-                        g_flat_tbl[cell] = val as u16
-                    }
-                }
-                j = j + 1u32
-            }
-            g = g + 1u32
-        }
-        small_idx = small_idx + 1u32
-    }
-
+    // Alias symbols have metadata and names but no parse-table columns.
+    g_meta_count = l0
     g_loaded = 1u32
     return 0
 }
 
 // ── Table accessors ─────────────────────────────────────────────────────────
 func sym_meta(blob: []u8, sym: u32) -> u32 {
-    if sym >= g_sym_count {
+    if sym >= g_meta_count {
         return 0u32
     }
     return rd_u8(blob, g_off_sym_meta + sym)
@@ -418,15 +356,49 @@ func alias_at(blob: []u8, prod_id: u32, structural_idx: u32) -> u32 {
     return rd_u16_le(blob, g_off_alias_entries + ((astart + structural_idx) * 2u32))
 }
 
-func tbl_act_idx(state: u32, sym: u32) -> u32 {
+func tbl_act_idx(blob: []u8, state: u32, sym: u32) -> u32 {
     if state >= g_state_count || sym >= g_sym_count {
         return 0u32
     }
-    return g_flat_tbl[((state * g_sym_count) + sym) as usize] as u32
+    // The loader checked the full dense section and both compressed sections.
+    if state < g_large_state_count {
+        return rd_u16_le(blob, g_off_large_tbl + ((state * g_sym_count + sym) * 2u32))
+    }
+    let small_idx: u32 = state - g_large_state_count
+    if small_idx >= g_small_map_len {
+        return 0u32
+    }
+    let tbl_off: u32 = rd_u32_le(blob, g_off_small_map + small_idx * 4u32)
+    if tbl_off >= g_small_tbl_len {
+        return 0u32
+    }
+    // Small rows use u16 word offsets. The first nonzero action wins.
+    var groups: u32 = rd_u16_le(blob, g_off_small_tbl + tbl_off * 2u32)
+    var pos: u32 = tbl_off + 1u32
+    while groups > 0u32 {
+        if g_small_tbl_len - pos < 2u32 {
+            return 0u32
+        }
+        let val: u32 = rd_u16_le(blob, g_off_small_tbl + pos * 2u32)
+        let cnt: u32 = rd_u16_le(blob, g_off_small_tbl + (pos + 1u32) * 2u32)
+        pos = pos + 2u32
+        if cnt > g_small_tbl_len - pos {
+            return 0u32
+        }
+        let end_pos: u32 = pos + cnt
+        while pos < end_pos {
+            if rd_u16_le(blob, g_off_small_tbl + pos * 2u32) == sym && val != 0u32 {
+                return val
+            }
+            pos = pos + 1u32
+        }
+        groups = groups - 1u32
+    }
+    return 0u32
 }
 
-func has_actions(state: u32, sym: u32) -> bool {
-    return tbl_act_idx(state, sym) != 0u32
+func has_actions(blob: []u8, state: u32, sym: u32) -> bool {
+    return tbl_act_idx(blob, state, sym) != 0u32
 }
 
 func lookup_large_goto(blob: []u8, state: u32, sym: u32) -> u32 {
@@ -460,7 +432,7 @@ func next_state_goto(blob: []u8, state: u32, sym: u32) -> u32 {
         return 0u32
     }
     if sym < g_tok_count {
-        let idx: u32 = tbl_act_idx(state, sym)
+        let idx: u32 = tbl_act_idx(blob, state, sym)
         if idx < g_act_entry_count {
             let eoff: u32 = g_off_act_entries + (idx * 8u32)
             let astart: u32 = rd_u32_le(blob, eoff)
@@ -481,7 +453,7 @@ func next_state_goto(blob: []u8, state: u32, sym: u32) -> u32 {
     if wide != 0u32 {
         return wide
     }
-    let g: u32 = tbl_act_idx(state, sym)
+    let g: u32 = tbl_act_idx(blob, state, sym)
     if g == 0u32 && is_extra_nt(blob, sym) {
         return state
     }
@@ -1068,7 +1040,7 @@ func lex_for_state(blob: []u8, parse_state: u32, src: []u8) -> u32 {
                 let kw_ok: bool = scan_dfa(blob, true, src, 0u32, tok_st, false, false, false)
                 if kw_ok && (g_lx_sym != 0u32 || g_lx_bend) {
                     is_kw = true
-                    if g_lx_end == tok_en && (has_actions(parse_state, g_lx_sym) || is_reserved_word(blob, parse_state, g_lx_sym)) {
+                    if g_lx_end == tok_en && (has_actions(blob, parse_state, g_lx_sym) || is_reserved_word(blob, parse_state, g_lx_sym)) {
                         tok_sym = g_lx_sym
                     }
                 }
@@ -1103,7 +1075,7 @@ func lex_for_state(blob: []u8, parse_state: u32, src: []u8) -> u32 {
             let kw_ok: bool = scan_dfa(blob, true, src, 0u32, tok_st, false, false, false)
             if kw_ok && (g_lx_sym != 0u32 || g_lx_bend) {
                 is_kw = true
-                if g_lx_end == tok_en && (has_actions(parse_state, g_lx_sym) || is_reserved_word(blob, parse_state, g_lx_sym)) {
+                if g_lx_end == tok_en && (has_actions(blob, parse_state, g_lx_sym) || is_reserved_word(blob, parse_state, g_lx_sym)) {
                     tok_sym = g_lx_sym
                 }
             }
@@ -1280,7 +1252,7 @@ func fnv_u32(h: u64, v: u32) -> u64 {
 }
 
 func fnv_sym_name(blob: []u8, h: u64, sym: u32) -> u64 {
-    if sym >= g_sym_count {
+    if sym >= g_meta_count {
         return h
     }
     let noff: u32 = g_off_sym_name_offs + (sym * 8u32)
@@ -1447,7 +1419,7 @@ pub func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
 
         if g_cache_tok != 0u32 && g_cache_at == position {
             let lsym: u32 = cst_sym[g_cache_tok as usize] as u32
-            let cand_idx: u32 = tbl_act_idx(state, lsym)
+            let cand_idx: u32 = tbl_act_idx(blob, state, lsym)
             var cand_cnt: u32 = 0u32
             var cand_reus: bool = false
             if cand_idx < g_act_entry_count {
@@ -1475,7 +1447,7 @@ pub func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
                 } else {
                     la_sym = 0u32
                 }
-                act_idx = tbl_act_idx(state, la_sym)
+                act_idx = tbl_act_idx(blob, state, la_sym)
             }
 
             var astart: u32 = 0u32
@@ -1543,7 +1515,7 @@ pub func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
                     if lookahead == 0u32 {
                         needs_lex = true
                     } else {
-                        act_idx = tbl_act_idx(state, la_sym)
+                        act_idx = tbl_act_idx(blob, state, la_sym)
                     }
                     continue
                 }
@@ -1564,7 +1536,7 @@ pub func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
             // Keyword fallback to identifier (keyword_capture_token)
             if lookahead != 0u32 && ((cst_flags[lookahead as usize] as u32) & GTSV3_NODE_KEYWORD) != 0u32 &&
                la_sym != g_kw_capture_tok && !is_reserved_word(blob, state, la_sym) {
-                let kw_idx: u32 = tbl_act_idx(state, g_kw_capture_tok)
+                let kw_idx: u32 = tbl_act_idx(blob, state, g_kw_capture_tok)
                 if kw_idx < g_act_entry_count && rd_u16_le(blob, g_off_act_entries + (kw_idx * 8u32) + 4u32) > 0u32 {
                     lookahead = clone_leaf_sym(blob, lookahead, g_kw_capture_tok)
                     la_sym = g_kw_capture_tok

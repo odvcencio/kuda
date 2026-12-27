@@ -3,6 +3,7 @@ package corpus
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -15,10 +16,13 @@ import (
 	"time"
 
 	gts "github.com/odvcencio/gotreesitter"
+	gc "github.com/odvcencio/gotreesitter/grammars/c"
 	gcsv "github.com/odvcencio/gotreesitter/grammars/csv"
 	gdot "github.com/odvcencio/gotreesitter/grammars/dot"
+	ggraphql "github.com/odvcencio/gotreesitter/grammars/graphql"
 	gini "github.com/odvcencio/gotreesitter/grammars/ini"
 	gjson "github.com/odvcencio/gotreesitter/grammars/json"
+	gjson5 "github.com/odvcencio/gotreesitter/grammars/json5"
 	"github.com/odvcencio/kuda/bootstrap/ddc"
 	"github.com/odvcencio/kuda/emit/c23"
 	"github.com/odvcencio/kuda/frontend"
@@ -35,6 +39,39 @@ const (
 // It loads any GTSV3RAW grammar blob once and times pure in-memory parsing across
 // N repetitions of each corpus file (excluding disk read and println latency).
 const driverKD = `
+// Outside the timed loop, emit every visible node, including punctuation.
+// Depth in preorder captures the tree structure after folding hidden nodes.
+func trace_tree(blob: []u8, id: u32, start: u32, alias_sym: u32, depth: u32) -> void {
+    let idx: usize = id as usize
+    var sym: u32 = cst_sym[idx] as u32
+    var child_depth: u32 = depth
+    if alias_sym != 0u32 {
+        sym = alias_sym
+    }
+    if alias_sym != 0u32 || ((cst_flags[idx] as u32) & GTSV3_NODE_VISIBLE) != 0u32 {
+        let begin: u32 = start + cst_pad[idx]
+        eprintln("{} {} {} {}", depth, sym, begin, begin + cst_size[idx])
+        child_depth = depth + 1u32
+    }
+    var pos: u32 = start
+    var structural: u32 = 0u32
+    var i: u32 = 0u32
+    while i < cst_kids_len[idx] {
+        let child: u32 = gtsv3_node_child(id, i)
+        let ci: usize = child as usize
+        var child_alias: u32 = 0u32
+        if ((cst_flags[ci] as u32) & GTSV3_NODE_EXTRA) == 0u32 {
+            if cst_sym[ci] != 0u16 {
+                child_alias = alias_at(blob, cst_prod_id[idx], structural)
+            }
+            structural = structural + 1u32
+        }
+        trace_tree(blob, child, pos, child_alias, child_depth)
+        pos = pos + cst_pad[ci] + cst_size[ci]
+        i = i + 1u32
+    }
+}
+
 func parse_bench_file(blob_raw: []u8, fpath: str, use_asi: bool, iters: u32) -> !i32 uses /fs:ro, /clock:ro {
     arena file_arena(262144) {
         let raw_src: []u8 = fs.read_file(file_arena, fpath)?
@@ -51,6 +88,9 @@ func parse_bench_file(blob_raw: []u8, fpath: str, use_asi: bool, iters: u32) -> 
         }
         var t1: Duration = clock.mono_ns()
         var elapsed_ns: i64 = (t1 as i64) - (t0 as i64)
+        if res.ok {
+            trace_tree(blob_raw, res.root, 0u32, 0u32, 0u32)
+        }
         println("OK={} ROOT={} NODES={} VIS={} NAMED={} ERR={} DIGEST={} PARSE_NS={} BYTES={}",
             res.ok, res.root_sym, res.node_count, res.visible_count,
             res.named_count, res.error_count, res.digest, elapsed_ns, raw_src.len)
@@ -59,13 +99,29 @@ func parse_bench_file(blob_raw: []u8, fpath: str, use_asi: bool, iters: u32) -> 
 }
 
 pub func main() -> i32 uses /fs:ro, /clock:ro {
-    if os.argc() < 5 {
-        eprintln("usage: corpus_driver <blob> <raw|asi> <iters> <file>...")
+    if os.argc() < 3 {
+        eprintln("usage: corpus_driver <blob> (lookup | <raw|asi> <iters> <file>...)")
         return 2
     }
-    arena blob_arena(524288) {
+    arena blob_arena(4194304) {
         let blob_path: str = os.argv(1)
         let mode_s: str = os.argv(2)
+        let blob_raw: []u8 = fs.read_file(blob_arena, blob_path)?
+        let rc: i32 = gtsv3_load(blob_raw)
+        if rc != 0 {
+            eprintln("gtsv3_load failed: {}", rc)
+            return 3
+        }
+        if str.eq(mode_s, "lookup") {
+            var state: u32 = 0u32
+            while state <= g_state_count {
+                println("{} {} {}", tbl_act_idx(blob_raw, state, 0u32),
+                    tbl_act_idx(blob_raw, state, 1u32), tbl_act_idx(blob_raw, state, g_sym_count))
+                state = state + 1u32
+            }
+            return 0
+        }
+        if os.argc() < 5 { return 2 }
         let use_asi: bool = str.eq(mode_s, "asi")
         let iters_opt: ?i64 = str.parse_i64(os.argv(3))
         var iters: u32 = 1u32
@@ -74,12 +130,6 @@ pub func main() -> i32 uses /fs:ro, /clock:ro {
             if iv > 0 {
                 iters = iv as u32
             }
-        }
-        let blob_raw: []u8 = fs.read_file(blob_arena, blob_path)?
-        let rc: i32 = gtsv3_load(blob_raw)
-        if rc != 0 {
-            eprintln("gtsv3_load failed: {}", rc)
-            return 3
         }
         var fi: usize = 4usize
         while fi < os.argc() {
@@ -91,14 +141,6 @@ pub func main() -> i32 uses /fs:ro, /clock:ro {
     return 0
 }
 `
-
-type corpusLang struct {
-	name    string
-	load    func() *gts.Language
-	files   []string
-	useASI  bool
-	extGlob string
-}
 
 type parsedLine struct {
 	ok       bool
@@ -112,7 +154,7 @@ type parsedLine struct {
 	rawBytes int64
 }
 
-func goCSTStats(lang *gts.Language, root *gts.Node) (vis, named uint32, digest uint64) {
+func goCSTStats(lang *gts.Language, root *gts.Node, trace *bytes.Buffer) (vis, named uint32, digest uint64) {
 	fnvByte := func(h uint64, b byte) uint64 {
 		return (h ^ uint64(b)) * fnvPrime64
 	}
@@ -124,11 +166,12 @@ func goCSTStats(lang *gts.Language, root *gts.Node) (vis, named uint32, digest u
 		return h
 	}
 	h := fnvOffset64
-	var walk func(n *gts.Node)
-	walk = func(n *gts.Node) {
+	var walk func(n *gts.Node, depth int)
+	walk = func(n *gts.Node, depth int) {
 		if n == nil {
 			return
 		}
+		fmt.Fprintf(trace, "%d %d %d %d\n", depth, n.Symbol(), n.StartByte(), n.EndByte())
 		vis++
 		isNamed := n.IsNamed()
 		if isNamed {
@@ -144,13 +187,13 @@ func goCSTStats(lang *gts.Language, root *gts.Node) (vis, named uint32, digest u
 			h = fnvU32(h, n.EndByte())
 		}
 		for i := 0; i < n.ChildCount(); i++ {
-			walk(n.Child(i))
+			walk(n.Child(i), depth+1)
 		}
 		if isNamed {
 			h = fnvByte(h, ')')
 		}
 	}
-	walk(root)
+	walk(root, 0)
 	return vis, named, h
 }
 
@@ -221,7 +264,8 @@ func verifyPureParserFacts(t *testing.T, rawFacts []byte) int {
 	}
 	checked := 0
 	for _, f := range facts {
-		if strings.Contains(f.Name, "gtsv3_") || strings.Contains(f.Name, "scan_dfa") || strings.Contains(f.Name, "reduce_glr0") {
+		if strings.Contains(f.Name, "gtsv3_") || strings.Contains(f.Name, "scan_dfa") || strings.Contains(f.Name, "reduce_glr0") ||
+			strings.Contains(f.Name, "tbl_act_idx") || strings.Contains(f.Name, "has_actions") {
 			checked++
 			cur := byName[f.Name]
 			seen := make(map[string]bool)
@@ -247,6 +291,45 @@ func verifyPureParserFacts(t *testing.T, rawFacts []byte) int {
 		t.Fatalf("expected pure gtsv3_* functions in ftlc facts")
 	}
 	return checked
+}
+
+func checkTableLookup(t *testing.T, driver string) {
+	t.Helper()
+	// Dense row, repeated symbols, invalid offset, truncated list, missing map.
+	blob, err := ddc.EncodeGTSV3Raw(&gts.Language{
+		SymbolCount: 2, StateCount: 5, LargeStateCount: 1,
+		ParseTable:         [][]uint16{{4, 5}},
+		SmallParseTableMap: []uint32{0, ^uint32(0), 10},
+		SmallParseTable: []uint16{
+			3, 0, 1, 1, 7, 1, 1, 8, 1, 1,
+			1, 9, 2, 1,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "lookup.raw")
+	run := func(data []byte) (string, error) {
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.CommandContext(t.Context(), driver, path, "lookup").CombinedOutput()
+		return string(out), err
+	}
+	const want = "4 5 0\n0 7 0\n" + "0 0 0\n0 0 0\n0 0 0\n0 0 0\n"
+	if got, err := run(blob); err != nil || got != want {
+		t.Fatalf("lookup got %q, want %q (err=%v)", got, want, err)
+	}
+	// Counts whose byte sizes would wrap to zero in 32-bit arithmetic.
+	for _, tc := range []struct{ off, count uint32 }{
+		{28, 1 << 30}, {72, 1 << 31}, {76, 1 << 30},
+	} {
+		bad := bytes.Clone(blob)
+		binary.LittleEndian.PutUint32(bad[tc.off:], tc.count)
+		if got, err := run(bad); err == nil || !strings.Contains(got, "gtsv3_load failed: -9") {
+			t.Fatalf("bad section count at %d: %s (%v)", tc.off, got, err)
+		}
+	}
 }
 
 func TestMultiLanguageGotreesitterComparisonCorpus(t *testing.T) {
@@ -281,43 +364,21 @@ func TestMultiLanguageGotreesitterComparisonCorpus(t *testing.T) {
 		t.Fatalf("ftlc build failed: %v", err)
 	}
 	pureChecked := verifyPureParserFacts(t, buildRes.FactsRaw)
+	checkTableLookup(t, binPath)
 
-	languages := []corpusLang{
-		{
-			name:    "json",
-			load:    gjson.Language,
-			files:   collectFiles(t, filepath.Join("testdata", "json", "*.json")),
-			useASI:  false,
-			extGlob: "*.json",
-		},
-		{
-			name:    "ini",
-			load:    gini.Language,
-			files:   collectFiles(t, filepath.Join("testdata", "ini", "*.ini")),
-			useASI:  false,
-			extGlob: "*.ini",
-		},
-		{
-			name:    "dot",
-			load:    gdot.Language,
-			files:   collectFiles(t, filepath.Join("testdata", "dot", "*.dot")),
-			useASI:  false,
-			extGlob: "*.dot",
-		},
-		{
-			name:    "csv",
-			load:    gcsv.Language,
-			files:   collectFiles(t, filepath.Join("testdata", "csv", "*.csv")),
-			useASI:  false,
-			extGlob: "*.csv",
-		},
-		{
-			name:    "kuda",
-			load:    func() *gts.Language { return loadKudaLanguage(t) },
-			files:   collectFiles(t, filepath.Join("..", "examples", "*.kd")),
-			useASI:  true,
-			extGlob: "*.kd",
-		},
+	languages := []struct {
+		name    string
+		load    func() *gts.Language
+		pattern string
+	}{
+		{"json", gjson.Language, "testdata/json/*.json"},
+		{"ini", gini.Language, "testdata/ini/*.ini"},
+		{"dot", gdot.Language, "testdata/dot/*.dot"},
+		{"csv", gcsv.Language, "testdata/csv/*.csv"},
+		{"json5", gjson5.Language, "testdata/json5/*.json5"},
+		{"graphql", ggraphql.Language, "testdata/graphql/*.graphql"},
+		{"c", gc.Language, "testdata/c/*.c"},
+		{"kuda", func() *gts.Language { return loadKudaLanguage(t) }, "../examples/*.kd"},
 	}
 
 	const benchIters = 100
@@ -328,11 +389,15 @@ func TestMultiLanguageGotreesitterComparisonCorpus(t *testing.T) {
 		binBytes = binInfo.Size()
 	}
 	t.Logf("pure-Kuda gtsv3.kd verified zero-alloc & zero-syscall across %d parser funcs (ELF=%d B)", pureChecked, binBytes)
-	t.Logf("%-6s %5s %8s %9s %10s %10s %11s %11s %8s", "LANG", "FILES", "BYTES", "PARITY", "GO_MB/s", "KD_MB/s", "GO_files/s", "KD_files/s", "SPEEDUP")
+	t.Logf("%-6s %5s %8s %9s %10s %10s %11s %11s %8s", "LANG", "FILES", "BYTES", "PARITY", "GO_MiB/s", "KD_MiB/s", "GO_files/s", "KD_files/s", "SPEEDUP")
 
 	for _, lc := range languages {
+		files := collectFiles(t, lc.pattern)
+		if len(files) < 12 {
+			t.Fatalf("%s has only %d fixtures", lc.name, len(files))
+		}
 		if lc.name != "kuda" {
-			nonKudaFiles += len(lc.files)
+			nonKudaFiles += len(files)
 		}
 		lang := lc.load()
 		if lang.ExternalScanner != nil {
@@ -342,27 +407,39 @@ func TestMultiLanguageGotreesitterComparisonCorpus(t *testing.T) {
 		if err != nil {
 			t.Fatalf("EncodeGTSV3Raw(%s): %v", lc.name, err)
 		}
+		if lc.name == "c" && uint64(lang.StateCount)*uint64(lang.SymbolCount) <= 524288 {
+			t.Fatal("C grammar no longer exercises large tables")
+		}
 		blobPath := filepath.Join(tmpDir, lc.name+".gtsv3raw")
 		if err := os.WriteFile(blobPath, blob, 0o644); err != nil {
 			t.Fatalf("write blob %s: %v", blobPath, err)
 		}
 
 		mode := "raw"
-		if lc.useASI {
+		if lc.name == "kuda" {
 			mode = "asi"
 		}
-		args := append([]string{blobPath, mode, strconv.Itoa(benchIters)}, lc.files...)
-		cmd := exec.Command(binPath, args...)
+		args := append([]string{blobPath, mode, strconv.Itoa(benchIters)}, files...)
+		cmd := exec.CommandContext(t.Context(), binPath, args...)
 		var outBuf, errBuf bytes.Buffer
 		cmd.Stdout = &outBuf
 		cmd.Stderr = &errBuf
 		if err := cmd.Run(); err != nil {
-			t.Fatalf("corpus_driver(%s) failed: %v\nstderr=%s\nstdout=%s", lc.name, err, errBuf.String(), outBuf.String())
+			t.Fatalf("corpus_driver(%s) failed: %v\nstderr=%.500s\nstdout=%.500s", lc.name, err, errBuf.String(), outBuf.String())
 		}
 
+		if lc.name == "c" {
+			multi := 0
+			for _, entry := range lang.ParseActions {
+				if len(entry.Actions) > 1 {
+					multi++
+				}
+			}
+			t.Logf("C gtsv3_load=0 blob=%d B symbols=%d states=%d multi=%d", len(blob), lang.SymbolCount, lang.StateCount, multi)
+		}
 		lines := strings.Split(strings.TrimSpace(outBuf.String()), "\n")
-		if len(lines) != len(lc.files) {
-			t.Fatalf("%s: expected %d output lines, got %d:\n%s", lc.name, len(lc.files), len(lines), outBuf.String())
+		if len(lines) != len(files) {
+			t.Fatalf("%s: expected %d output lines, got %d:\n%s", lc.name, len(files), len(lines), outBuf.String())
 		}
 
 		parser := gts.NewParser(lang)
@@ -370,13 +447,13 @@ func TestMultiLanguageGotreesitterComparisonCorpus(t *testing.T) {
 		var goNS, kdNS int64
 		matched := 0
 
-		for i, fpath := range lc.files {
+		for i, fpath := range files {
 			src, err := os.ReadFile(fpath)
 			if err != nil {
 				t.Fatalf("read %s: %v", fpath, err)
 			}
 			parseSrc := src
-			if lc.useASI {
+			if lc.name == "kuda" {
 				parseSrc = frontend.InsertSemicolons(src)
 			}
 			// Warmup + timed Go gotreesitter parse.
@@ -385,7 +462,8 @@ func TestMultiLanguageGotreesitterComparisonCorpus(t *testing.T) {
 				t.Fatalf("gotreesitter.Parse(%s): %v", fpath, err)
 			}
 			root := tree.RootNode()
-			goVis, goNamed, goDigest := goCSTStats(lang, root)
+			var trace bytes.Buffer
+			goVis, goNamed, goDigest := goCSTStats(lang, root, &trace)
 			goErrs := uint32(0)
 			if root.HasError() {
 				goErrs = 1
@@ -422,19 +500,22 @@ func TestMultiLanguageGotreesitterComparisonCorpus(t *testing.T) {
 				t.Fatalf("%s[%s]: CST PARITY MISMATCH:\n  Go: vis=%d named=%d digest=%d\n  KD: vis=%d named=%d digest=%d",
 					lc.name, fpath, goVis, goNamed, goDigest, kd.vis, kd.named, kd.digest)
 			}
+			if got := errBuf.Next(trace.Len()); !bytes.Equal(got, trace.Bytes()) {
+				t.Fatalf("%s: visible node mismatch: got %.250s want %.250s", fpath, got, trace.Bytes())
+			}
 			matched++
 			totalBytes += int64(len(src))
 			kdNS += kd.parseNS
 		}
 
-		if goNS <= 0 {
-			goNS = 1
+		if errBuf.Len() != 0 {
+			t.Fatalf("unexpected extra trace: %.200s", errBuf.Bytes())
 		}
-		if kdNS <= 0 {
-			kdNS = 1
+		if goNS <= 0 || kdNS <= 0 {
+			t.Fatalf("%s invalid timings: Go=%d Kuda=%d", lc.name, goNS, kdNS)
 		}
 		totalIterBytes := float64(totalBytes * benchIters)
-		totalIterFiles := float64(len(lc.files) * benchIters)
+		totalIterFiles := float64(len(files) * benchIters)
 		goMBS := (totalIterBytes / (1024 * 1024)) / (float64(goNS) / 1e9)
 		kdMBS := (totalIterBytes / (1024 * 1024)) / (float64(kdNS) / 1e9)
 		goFPS := totalIterFiles / (float64(goNS) / 1e9)
@@ -442,10 +523,10 @@ func TestMultiLanguageGotreesitterComparisonCorpus(t *testing.T) {
 		speedup := float64(goNS) / float64(kdNS)
 
 		t.Logf("%-6s %5d %8d %4d/%-4d %10.2f %10.2f %11.0f %11.0f %7.2fx",
-			lc.name, len(lc.files), totalBytes, matched, len(lc.files), goMBS, kdMBS, goFPS, kdFPS, speedup)
+			lc.name, len(files), totalBytes, matched, len(files), goMBS, kdMBS, goFPS, kdFPS, speedup)
 	}
 
-	if nonKudaFiles < 40 {
-		t.Fatalf("expected >= 40 non-Kuda corpus files, got %d", nonKudaFiles)
+	if nonKudaFiles < 72 {
+		t.Fatalf("expected >= 72 non-Kuda corpus files, got %d", nonKudaFiles)
 	}
 }
