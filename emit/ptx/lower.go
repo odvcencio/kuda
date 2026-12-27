@@ -47,6 +47,9 @@ func (k *kernel) access(x *ir.IndexGet, field string) (string, error) {
 	if k.row != nil {
 		return k.row.load(k, x, field)
 	}
+	if k.slices[localID(x.Base)].word {
+		return "", fmt.Errorf("cannot load u32 as f32")
+	}
 	addr, err := k.address(x.Base, x.Index, field, false)
 	if err != nil {
 		return "", err
@@ -56,16 +59,26 @@ func (k *kernel) access(x *ir.IndexGet, field string) (string, error) {
 	return dst, nil
 }
 
+// Scalar registers of both kinds share the local map. Check the
+// declaration as well as the expression before choosing a PTX operand.
+func (k *kernel) localValue(x *ir.LocalGet) (string, error) {
+	local := k.fn.LocalByID(x.LocalID)
+	if x.Ty.Kind != local.Type.Kind {
+		return "", fmt.Errorf("local %s declared as %s, used as %s", local.Name, local.Type, x.Ty)
+	}
+	if v := k.values[x.LocalID]; v != "" {
+		return v, nil
+	}
+	return "", fmt.Errorf("uninitialized local %s", local.Name)
+}
+
 func (k *kernel) value(expr ir.Expr) (string, error) {
 	if expr == nil || expr.Type().Kind != ir.TypeF32 {
 		return "", fmt.Errorf("expected f32 expression, got %T", expr)
 	}
 	switch x := expr.(type) {
 	case *ir.LocalGet:
-		if v, ok := k.values[x.LocalID]; ok {
-			return v, nil
-		}
-		return "", fmt.Errorf("uninitialized local %s", k.fn.LocalByID(x.LocalID).Name)
+		return k.localValue(x)
 	case *ir.ConstInt:
 		// Unsuffixed integers can take f32 from their assignment context.
 		return fmt.Sprintf("0f%08X", math.Float32bits(float32(x.Val))), nil
@@ -144,6 +157,14 @@ func (k *kernel) store(base, index ir.Expr, field string, val ir.Expr) error {
 	if err != nil {
 		return err
 	}
+	if k.slices[localID(base)].word {
+		src, err := k.wordValue(val)
+		if err != nil {
+			return err
+		}
+		k.line("st.global.u32 %s, %s;", addr, src)
+		return nil
+	}
 	src, err := k.value(val)
 	if err != nil {
 		return err
@@ -162,19 +183,25 @@ func (k *kernel) stmts(body []ir.Stmt) error {
 		switch s := stmt.(type) {
 		case *ir.LocalSet:
 			local := k.fn.LocalByID(s.LocalID)
-			if s.LocalID < len(k.fn.Params) || s.LocalID == k.index || local.Type.Kind != ir.TypeF32 {
-				return fmt.Errorf("expected a private f32 local, got %s", local.Name)
+			if s.LocalID < len(k.fn.Params) || s.LocalID == k.index {
+				return fmt.Errorf("expected a private local, got %s", local.Name)
 			}
-			src, err := k.value(s.Val)
+			kind, temp, value := "f32", k.temp, k.value
+			if _, ok := k.grouped.(*elementMap); ok && local.Type.Kind == ir.TypeU32 {
+				kind, temp, value = "u32", k.wordTemp, k.wordValue
+			} else if local.Type.Kind != ir.TypeF32 {
+				return fmt.Errorf("unsupported local %s of type %s", local.Name, local.Type)
+			}
+			src, err := value(s.Val)
 			if err != nil {
 				return err
 			}
 			dst := k.values[s.LocalID]
 			if dst == "" {
-				dst = k.temp()
+				dst = temp()
 				k.values[s.LocalID] = dst
 			}
-			k.line("mov.f32 %s, %s;", dst, src)
+			k.line("mov.%s %s, %s;", kind, dst, src)
 		case *ir.IndexSet:
 			if err := k.store(s.Base, s.Index, "", s.Val); err != nil {
 				return err

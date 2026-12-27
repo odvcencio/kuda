@@ -29,17 +29,27 @@ func (b *mapArguments) addArg(kind, reg string, align int) {
 func (b *mapArguments) stride() int { return (b.bytes + 7) &^ 7 }
 
 func (b *mapArguments) prepare(k *kernel, mod *ir.Module, base string) error {
+	_, elementwise := k.grouped.(*elementMap)
 	for _, p := range k.fn.Params {
+		if elementwise && p.Type.Kind == ir.TypeU32 {
+			k.values[p.ID] = k.wordTemp()
+			b.addArg("u32", k.values[p.ID], 4)
+			continue
+		}
 		if p.Type.Kind == ir.TypeF32 {
 			k.values[p.ID] = k.temp()
 			b.addArg("f32", k.values[p.ID], 4)
 			continue
 		}
-		buf, err := layout(mod, p.Type)
-		if err != nil {
-			return fmt.Errorf("%s: %w", p.Name, err)
+		if elementwise && p.Type.Kind == ir.TypeSlice && p.Type.Elem != nil && p.Type.Elem.Kind == ir.TypeU32 {
+			k.slices[p.ID] = buffer{stride: 4, writable: p.Type.Mutable, word: true}
+		} else {
+			buf, err := layout(mod, p.Type)
+			if err != nil {
+				return fmt.Errorf("%s: %w", p.Name, err)
+			}
+			k.slices[p.ID] = buf
 		}
-		k.slices[p.ID] = buf
 		b.addArg("u64", fmt.Sprintf("%%%s%d", base, p.ID), 8)
 	}
 	b.addArg("u32", "%n", 4)
