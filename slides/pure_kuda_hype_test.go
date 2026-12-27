@@ -5,6 +5,7 @@ import (
 	"debug/elf"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -94,6 +95,11 @@ func compileStudio(t *testing.T, dir string, fibers bool) string {
 		}
 		src = append(src, b[len("pkg slides"):]...)
 	}
+	return compileSource(t, dir, src, fibers)
+}
+
+func compileSource(t *testing.T, dir string, src []byte, fibers bool) string {
+	t.Helper()
 	mod, ds, err := frontend.Compile("slides.kd", src)
 	if err != nil || len(ds) > 0 {
 		t.Fatal(err, frontend.RenderDiagnostics(src, ds))
@@ -139,7 +145,7 @@ func compileStudio(t *testing.T, dir string, fibers bool) string {
 			t.Errorf("missing facts for %s", m[1])
 		}
 	}
-	t.Logf("audited %d Kuda functions", len(functions))
+	t.Logf("audit allocates:null=%d including all %d Kuda functions", len(seen), len(functions))
 	return bin
 }
 
@@ -171,6 +177,27 @@ func TestPureKudaHype(t *testing.T) {
 	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
 		t.Skip("native FTLC ELF test")
 	}
+	const deck = "../examples/hype_video/deck.md"
+	t.Run("ParseDeck", func(t *testing.T) {
+		src := append(read(t, "deck.kd"), `
+func main() -> i32 uses /fs:ro {
+    let status = LoadDeck(os.argv(1))?
+    if status != 0 || DeckCount != 4 { return 1 }
+    let badge = Lines[Slides[3].first+1]
+    if badge.kind != 5 || badge.content != "kuda slides render deck.md --out hype.mp4" { return 2 }
+    if CueIndex(Slides[3],badge.motion.cue) != 1 { return 7 }
+    let first = Slides[2].first+1
+    for i in 0..3 {
+        if Lines[first+i].kind != 3 { return 3 }
+    }
+    if Lines[first].content != "Move the words." { return 4 }
+    if Lines[first+1].content != "Mix the sound." { return 5 }
+    if Lines[first+2].content != "Roll the video." { return 6 }
+    return 0
+}
+`...)
+		run(t, compileSource(t, t.TempDir(), src, false), deck)
+	})
 	for _, fibers := range []bool{true, false} {
 		name := "pthread"
 		if fibers {
@@ -179,7 +206,6 @@ func TestPureKudaHype(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			bin := compileStudio(t, dir, fibers)
-			deck := "../examples/hype_video/deck.md"
 			if !bytes.Contains(run(t, bin, "validate", deck), []byte("frames=168")) {
 				t.Fatal("invalid deck summary")
 			}
@@ -197,6 +223,8 @@ func TestPureKudaHype(t *testing.T) {
 					{"render", deck, "--out", avi, "--height", "63"}, {"render", deck, "--out", avi, "--width", "1282"},
 					{"render", deck, "--out", avi, "--fps", "0"}, {"render", deck, "--out", avi, "--fps", "1000"},
 					{"render", deck, "--out", avi, "--unknown", "1"},
+					{"render", deck, "--out", avi, "--font", bad},
+					{"render", deck, "--out", avi, "--mono-font", bad + "missing"},
 				} {
 					cmd := exec.Command(bin, args...)
 					if err := cmd.Run(); err == nil || cmd.ProcessState.ExitCode() <= 0 {
@@ -237,8 +265,15 @@ func TestPureKudaHype(t *testing.T) {
 				t.Fatal("missing stereo mix")
 			}
 			verifyAVI(t, avi, mix[44:], 30, 168)
-			probe(t, avi)
-			samples(t, avi)
+			probe(t, avi, 1280, 720, 30, 168)
+			samples(t, avi, 1280, 720, 30)
+			bitmap := filepath.Join(dir, "bitmap.avi")
+			start = time.Now()
+			summary = run(t, bin, "render", deck, "--audio", input, "--font", "none", "--fps", "15", "--width", "640", "--height", "360", "--out", bitmap)
+			elapsed = time.Since(start)
+			t.Logf("%s%s %.3f fps", summary, elapsed, 84/elapsed.Seconds())
+			probe(t, bitmap, 640, 360, 15, 84)
+			samples(t, bitmap, 640, 360, 15)
 		})
 	}
 }
@@ -277,7 +312,7 @@ func verifyAVI(t *testing.T, path string, pcm []byte, fps, frames int) {
 	}
 }
 
-func probe(t *testing.T, path string) {
+func probe(t *testing.T, path string, width, height, fps, frames int) {
 	out := run(t, tool(t, "ffprobe"), "-v", "error", "-show_entries", "stream=codec_name,width,height,avg_frame_rate,nb_frames,duration,sample_rate,channels", "-of", "json", path)
 	t.Log(string(out))
 	var data struct {
@@ -294,21 +329,20 @@ func probe(t *testing.T, path string) {
 		t.Fatal("invalid streams", err)
 	}
 	v, a := data.Streams[0], data.Streams[1]
-	if v.Codec != "mjpeg" || v.Width != 1280 || v.Height != 720 || v.Rate != "30/1" || v.Frames != "168" || v.Duration != "5.600000" || a.Codec != "pcm_s16le" || a.SampleRate != "48000" || a.Channels != 2 || a.Frames != "268800" {
+	if v.Codec != "mjpeg" || v.Width != width || v.Height != height || v.Rate != fmt.Sprintf("%d/1", fps) || v.Frames != fmt.Sprint(frames) || v.Duration != "5.600000" || a.Codec != "pcm_s16le" || a.SampleRate != "48000" || a.Channels != 2 || a.Frames != "268800" {
 		t.Fatal("unexpected streams")
 	}
 }
 
-func samples(t *testing.T, path string) {
-	const pixels = 1280 * 720
-	const size = 3 * pixels
-	raw := filepath.Join(filepath.Dir(path), "frames.rgb")
-	run(t, tool(t, "ffmpeg"), "-v", "error", "-xerror", "-i", path, "-vf", `select=eq(n\,10)+eq(n\,75)+eq(n\,145)`, "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", raw)
-	b := read(t, raw)
-	if len(b) != 3*size {
+func samples(t *testing.T, path string, width, height, fps int) {
+	pixels := width * height
+	size := 3 * pixels
+	numbers := []int{fps, 12 * fps / 5, 19 * fps / 5, 26 * fps / 5}
+	filter := fmt.Sprintf(`select=eq(n\,%d)+eq(n\,%d)+eq(n\,%d)+eq(n\,%d)`, numbers[0], numbers[1], numbers[2], numbers[3])
+	b := run(t, tool(t, "ffmpeg"), "-v", "error", "-xerror", "-i", path, "-vf", filter, "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+	if len(b) != len(numbers)*size {
 		t.Fatalf("decoded %d bytes", len(b))
 	}
-	numbers := []int{10, 75, 145}
 	for i, num := range numbers {
 		frame := b[i*size : (i+1)*size]
 		var sum, squares float64
@@ -317,8 +351,8 @@ func samples(t *testing.T, path string) {
 			sum += y
 			squares += y * y
 		}
-		mean := sum / pixels
-		variance := squares/pixels - mean*mean
+		mean := sum / float64(pixels)
+		variance := squares/float64(pixels) - mean*mean
 		t.Logf("frame %d mean=%.3f variance=%.3f", num, mean, variance)
 		if variance < 100 || mean < 5 || mean > 250 {
 			t.Fatal("flat image")
@@ -332,8 +366,8 @@ func samples(t *testing.T, path string) {
 				}
 				diff += d
 			}
-			t.Logf("frames %d/%d absolute RGB difference=%d mean=%.3f", numbers[j], num, diff, float64(diff)/size)
-			if diff < 5*size {
+			t.Logf("frames %d/%d absolute RGB difference=%d mean=%.3f", numbers[j], num, diff, float64(diff)/float64(size))
+			if diff < int64(5*size) {
 				t.Fatal("frames too similar")
 			}
 		}
