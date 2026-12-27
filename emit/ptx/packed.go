@@ -61,6 +61,13 @@ func (r *reduction) matchCentered(x *ir.Binary) (centeredField, bool) {
 	return centeredField{word, shift >= 16, uint32(c.Val) << pos, exponent, exponent + (uint32(zero.Val) << pos)}, true
 }
 
+// A repeated term may share a decoded field only when the source
+// register, mask, binary exponent and centering constant all match.
+type decodedField struct {
+	src                    string
+	mask, exponent, offset uint32
+}
+
 func (r *reduction) unpack(k *kernel, f centeredField) (string, error) {
 	src, err := r.word(k, f.word)
 	if err != nil {
@@ -76,11 +83,18 @@ func (r *reduction) unpack(k *kernel, f centeredField) (string, error) {
 		}
 		src = r.upper[src]
 	}
+	key := decodedField{src, f.mask, f.exponent, f.offset}
+	if value := r.decoded[key]; value != "" {
+		return value, nil
+	}
 	r.fields++
 	raw, tmp, dst := r.temp(), k.temp(), k.temp()
 	k.line("and.b32 %s, %s, %d;", raw, src, f.mask)
 	k.line("or.b32 %s, %s, 0x%08X;", raw, raw, f.exponent)
 	k.line("mov.b32 %s, %s;", tmp, raw)
 	k.line("sub.rn.f32 %s, %s, 0f%08X;", dst, tmp, f.offset)
+	if r.decoded != nil {
+		r.decoded[key] = dst
+	}
 	return dst, nil
 }

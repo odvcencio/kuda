@@ -60,6 +60,8 @@ func (a mapArg) name(i int) string {
 	switch a.reg {
 	case "%rows":
 		return "kd_rows"
+	case "%batch":
+		return "kd_batch"
 	case "%cols":
 		return "kd_cols"
 	case "%n":

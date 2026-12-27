@@ -32,6 +32,7 @@ type Options struct {
 	Groups    int  // number of descriptors for _grouped entries, or zero
 	Rows      bool // also emit _rows entries for block reductions with a map
 	BlockRows bool // also emit 256-thread _block entries for @fastmath row sums
+	BatchRows int  // number of vectors per warp for _batch entries, or zero
 	SplitRows bool // also split row argmax and fast column-major sums
 }
 
@@ -41,6 +42,9 @@ func EmitWithOptions(mod *ir.Module, target string, opt Options) (string, error)
 	groups := opt.Groups
 	if groups < 0 || groups > 32 {
 		return "", fmt.Errorf("ptx: --ptx-groups must be between 0 and 32")
+	}
+	if opt.BatchRows != 0 && (opt.BatchRows < 2 || opt.BatchRows > 8) {
+		return "", fmt.Errorf("ptx: --ptx-batch-rows must be zero or between 2 and 8")
 	}
 	header, err := Header(target)
 	if err != nil {
@@ -106,6 +110,15 @@ func EmitWithOptions(mod *ir.Module, target string, opt Options) (string, error)
 				}
 			}
 			if err := extra("_finish", newColumnFinish(), 0); err != nil {
+				return "", err
+			}
+		}
+		if row, ok := k.grouped.(*reduction); opt.BatchRows != 0 && ok && row.batchBody != nil {
+			batch, err := row.batchRows(k, opt.BatchRows)
+			if err != nil {
+				return "", fmt.Errorf("ptx: %s batched rows: %w", name, err)
+			}
+			if err := extra("_batch", batch, 0); err != nil {
 				return "", err
 			}
 		}
