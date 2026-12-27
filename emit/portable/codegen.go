@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/odvcencio/kuda/emit/internal/gocleanup"
+	"github.com/odvcencio/kuda/emit/internal/goview"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -1666,7 +1667,7 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 		if err != nil {
 			return err
 		}
-		v = fe.coerce(loc.Type, fe.effType(s.Val), v, depth)
+		v = fe.coerce(loc.Type, s.Val, v)
 		fe.indent(depth)
 		fmt.Fprintf(fe.b, "%s = %s\n", fe.localVar(s.LocalID), v)
 	case *ir.GlobalSet:
@@ -1676,7 +1677,7 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 			return err
 		}
 		if g != nil {
-			v = fe.coerce(g.Type, s.Val.Type(), v, depth)
+			v = fe.coerce(g.Type, s.Val, v)
 		}
 		fe.indent(depth)
 		fmt.Fprintf(fe.b, "kdG_%d = %s\n", s.GlobalID, v)
@@ -1691,7 +1692,7 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 		}
 		dstTy := fe.fieldType(s.Base.Type(), s.Field)
 		if dstTy.Kind != ir.TypeInvalid {
-			v = fe.coerce(dstTy, s.Val.Type(), v, depth)
+			v = fe.coerce(dstTy, s.Val, v)
 		}
 		fe.indent(depth)
 		bt := s.Base.Type()
@@ -1718,7 +1719,7 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 		}
 		bt := s.Base.Type()
 		if (bt.Kind == ir.TypeSlice || bt.Kind == ir.TypeArray) && bt.Elem != nil {
-			v = fe.coerce(*bt.Elem, s.Val.Type(), v, depth)
+			v = fe.coerce(*bt.Elem, s.Val, v)
 		}
 		fe.indent(depth)
 		fmt.Fprintf(fe.b, "%s[%s] = %s\n", base, idx, v)
@@ -1890,7 +1891,7 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 		if err != nil {
 			return err
 		}
-		v = fe.coerce(fe.fn.Ret, fe.effType(s.Val), v, depth)
+		v = fe.coerce(fe.fn.Ret, s.Val, v)
 		fe.indent(depth)
 		fmt.Fprintf(fe.b, "return %s\n", v)
 	case *ir.Fail:
@@ -1908,7 +1909,7 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 			fmt.Fprintf(fe.b, "return %s{Err: %s(%s)}\n", rt, errGo, v)
 		} else {
 			fe.indent(depth)
-			fmt.Fprintf(fe.b, "return %s\n", fe.coerce(fe.fn.Ret, s.Val.Type(), v, depth))
+			fmt.Fprintf(fe.b, "return %s\n", fe.coerce(fe.fn.Ret, s.Val, v))
 		}
 	case *ir.Defer:
 		if fe.cleanup != nil {
@@ -2077,7 +2078,7 @@ func (fe *fnEmit) emitStmt(st ir.Stmt, depth int) error {
 			return err
 		}
 		if s.Channel.Type().Kind == ir.TypeChan && s.Channel.Type().Elem != nil {
-			v = fe.coerce(*s.Channel.Type().Elem, s.Val.Type(), v, depth)
+			v = fe.coerce(*s.Channel.Type().Elem, s.Val, v)
 		}
 		fe.indent(depth)
 		fmt.Fprintf(fe.b, "%s <- %s\n", ch, v)
@@ -2221,7 +2222,7 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 			if x.Operand.Type().Kind == ir.TypeArena {
 				return opd, nil
 			}
-			if isAddressable(x.Operand) {
+			if goview.Addressable(x.Operand) {
 				return "&(" + opd + ")", nil
 			}
 			tmp := fe.cg.nextTmp()
@@ -2249,7 +2250,7 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return fe.emitCast(x.DstTy, x.Src.Type(), src, depth), nil
+		return fe.emitCast(x.DstTy, x.Src, src), nil
 	case *ir.FieldGet:
 		if obj, field := fe.cg.enumPayloadField(x); obj != nil {
 			base, err := fe.emitExpr(obj, depth)
@@ -2311,7 +2312,7 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 			}
 			if sd != nil {
 				if fl, ok := sd.ByName[f.Name]; ok {
-					fv = fe.coerce(fl.Type, f.Val.Type(), fv, depth)
+					fv = fe.coerce(fl.Type, f.Val, fv)
 				}
 			}
 			parts = append(parts, fmt.Sprintf("%s: %s", fieldIdent(f.Name), fv))
@@ -2325,7 +2326,7 @@ func (fe *fnEmit) emitExpr(e ir.Expr, depth int) (string, error) {
 				return "", err
 			}
 			if x.Ty.Elem != nil {
-				ev = fe.coerce(*x.Ty.Elem, el.Type(), ev, depth)
+				ev = fe.coerce(*x.Ty.Elem, el, ev)
 			}
 			elems[i] = ev
 		}
@@ -2525,12 +2526,13 @@ func (fe *fnEmit) emitBinary(op string, lty, rty ir.Type, l, r string, outTy ir.
 	return fmt.Sprintf("((%s) %s (%s))", l, op, r)
 }
 
-func (fe *fnEmit) emitCast(dst, src ir.Type, expr string, depth int) string {
+func (fe *fnEmit) emitCast(dst ir.Type, from ir.Expr, expr string) string {
+	src := fe.effType(from)
 	if dst.Equal(src) {
 		return expr
 	}
 	if dst.Kind == ir.TypeSlice && src.Kind == ir.TypeArray {
-		return fe.arrayToSlice(src, expr, depth)
+		return goview.Array(from, expr, fe.cg.goType)
 	}
 	if dst.Kind == ir.TypeSlice && dst.Elem != nil && dst.Elem.Kind == ir.TypeU8 && src.Kind == ir.TypeStr {
 		return fmt.Sprintf("[]uint8(%s)", expr)
@@ -2551,7 +2553,8 @@ func (fe *fnEmit) emitCast(dst, src ir.Type, expr string, depth int) string {
 	return fmt.Sprintf("%s(%s)", gt, expr)
 }
 
-func (fe *fnEmit) coerce(dst, src ir.Type, expr string, depth int) string {
+func (fe *fnEmit) coerce(dst ir.Type, from ir.Expr, expr string) string {
+	src := fe.effType(from)
 	if expr == "" || dst.Kind == ir.TypeInvalid || dst.Kind == ir.TypeVoid {
 		return expr
 	}
@@ -2561,20 +2564,20 @@ func (fe *fnEmit) coerce(dst, src ir.Type, expr string, depth int) string {
 			return ot + "{}"
 		}
 		if dst.Elem != nil {
-			expr = fe.coerce(*dst.Elem, src, expr, depth)
+			expr = fe.coerce(*dst.Elem, from, expr)
 		}
 		return fmt.Sprintf("%s{HasVal: true, Val: %s}", ot, expr)
 	}
 	if dst.Kind == ir.TypeResult && src.Kind != ir.TypeResult {
 		rt := fe.cg.goType(dst)
 		if dst.Elem != nil && dst.Elem.Kind != ir.TypeVoid {
-			expr = fe.coerce(*dst.Elem, src, expr, depth)
+			expr = fe.coerce(*dst.Elem, from, expr)
 			return fmt.Sprintf("%s{Val: %s, Err: 0}", rt, expr)
 		}
 		return fmt.Sprintf("%s{Err: 0}", rt)
 	}
 	if dst.Kind == ir.TypeSlice && src.Kind == ir.TypeArray {
-		return fe.arrayToSlice(src, expr, depth)
+		return goview.Array(from, expr, fe.cg.goType)
 	}
 	if dst.Kind == ir.TypeSlice && dst.Elem != nil && dst.Elem.Kind == ir.TypeU8 && src.Kind == ir.TypeStr {
 		return fmt.Sprintf("[]uint8(%s)", expr)
@@ -2591,57 +2594,23 @@ func (fe *fnEmit) coerce(dst, src ir.Type, expr string, depth int) string {
 	return expr
 }
 
-func (fe *fnEmit) arrayToSlice(arrTy ir.Type, expr string, depth int) string {
-	tmp := fe.cg.nextTmp()
-	fe.indent(depth)
-	fmt.Fprintf(fe.b, "%s := %s\n", tmp, expr)
-	return tmp + "[:]"
-}
-
 func (fe *fnEmit) emitSliceSub(x *ir.SliceSub, depth int) (string, error) {
 	base, err := fe.emitExpr(x.Slice, depth)
 	if err != nil {
 		return "", err
 	}
-	if x.IsFullByteArrayView() && isAddressable(x.Slice) {
-		// Slicing a temporary array would borrow a copy.
-		return "(" + base + ")[:]", nil
-	}
 	st, err := fe.emitExpr(x.Start, depth)
 	if err != nil {
 		return "", err
 	}
-	en, err := fe.emitExpr(x.End, depth)
-	if err != nil {
-		return "", err
+	var en string
+	if !x.UsesBaseLength() {
+		en, err = fe.emitExpr(x.End, depth)
+		if err != nil {
+			return "", err
+		}
 	}
-	srcExpr := base
-	srcTy := x.Slice.Type()
-	if (srcTy.Kind == ir.TypeRef || srcTy.Kind == ir.TypePtr) && srcTy.Elem != nil {
-		srcTy = *srcTy.Elem
-	}
-	if srcTy.Kind == ir.TypeArray {
-		srcExpr = fe.arrayToSlice(srcTy, base, depth)
-	}
-	tBase := fe.cg.nextTmp()
-	tSt := fe.cg.nextTmp()
-	tEn := fe.cg.nextTmp()
-	tLen := fe.cg.nextTmp()
-	fe.indent(depth)
-	fmt.Fprintf(fe.b, "%s := %s\n", tBase, srcExpr)
-	fe.indent(depth)
-	fmt.Fprintf(fe.b, "%s := uint64(%s)\n", tSt, st)
-	fe.indent(depth)
-	fmt.Fprintf(fe.b, "%s := uint64(%s)\n", tEn, en)
-	fe.indent(depth)
-	fmt.Fprintf(fe.b, "%s := uint64(len(%s))\n", tLen, tBase)
-	fe.indent(depth)
-	fmt.Fprintf(fe.b, "if %s > %s { %s = %s }\n", tSt, tLen, tSt, tLen)
-	fe.indent(depth)
-	fmt.Fprintf(fe.b, "if %s > %s { %s = %s }\n", tEn, tLen, tEn, tLen)
-	fe.indent(depth)
-	fmt.Fprintf(fe.b, "if %s > %s { %s = %s }\n", tSt, tEn, tSt, tEn)
-	return fmt.Sprintf("%s[%s:%s]", tBase, tSt, tEn), nil
+	return goview.Sub(x, base, st, en, fe.cg.goType), nil
 }
 
 func (fe *fnEmit) emitMemLoad(kind ir.TypeKind, addr string, off uint32, outTy ir.Type) string {
@@ -2814,7 +2783,7 @@ func (fe *fnEmit) emitCall(x *ir.Call, depth int) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		fallback = fe.coerce(x.Ty, fe.effType(x.Args[1]), fallback, depth+1)
+		fallback = fe.coerce(x.Ty, x.Args[1], fallback)
 		fe.indent(depth + 1)
 		fmt.Fprintf(fe.b, "%s.Val = %s\n", tmp, fallback)
 		fe.indent(depth)
@@ -2863,7 +2832,7 @@ func (fe *fnEmit) emitCall(x *ir.Call, depth int) (string, error) {
 		fmt.Fprintf(fe.b, "%s, %s := kdFSReadBytes(%s, %s)\n", td, te, args[0], args[1])
 		return fmt.Sprintf("%s{Val: %s, Err: %s}", rt, td, te), nil
 	case "fs::write_file", "fs::create_executable":
-		data := fe.coerce(ir.TySliceU8, x.Args[1].Type(), args[1], depth)
+		data := fe.coerce(ir.TySliceU8, x.Args[1], args[1])
 		rt := fe.cg.goType(x.Ty)
 		tn, te := fe.cg.nextTmp(), fe.cg.nextTmp()
 		fe.indent(depth)
@@ -2932,7 +2901,7 @@ func (fe *fnEmit) emitCall(x *ir.Call, depth int) (string, error) {
 	case "str::len", "str.len":
 		return fmt.Sprintf("uint64(len(%s))", args[0]), nil
 	case "str::from_bytes":
-		return fmt.Sprintf("string(%s)", fe.coerce(ir.TySliceU8, x.Args[0].Type(), args[0], depth)), nil
+		return fmt.Sprintf("string(%s)", fe.coerce(ir.TySliceU8, x.Args[0], args[0])), nil
 	case "str::as_bytes", "str.as_bytes":
 		return fmt.Sprintf("[]uint8(%s)", args[0]), nil
 	case "str::slice", "str.slice":
@@ -3024,7 +2993,7 @@ func (fe *fnEmit) emitCall(x *ir.Call, depth int) (string, error) {
 		}
 		return call, nil
 	case "p9::write", "plan9::write":
-		buf := fe.coerce(ir.TySliceU8, x.Args[1].Type(), args[1], depth)
+		buf := fe.coerce(ir.TySliceU8, x.Args[1], args[1])
 		if len(args) >= 3 {
 			buf = fmt.Sprintf("%s[:%s]", buf, args[2])
 		}
@@ -3093,7 +3062,7 @@ func (fe *fnEmit) emitCall(x *ir.Call, depth int) (string, error) {
 
 	if fn, ok := fe.cg.funcs[x.FuncName]; ok {
 		for i := 0; i < len(args) && i < len(fn.Params); i++ {
-			args[i] = fe.coerce(fn.Params[i].Type, x.Args[i].Type(), args[i], depth)
+			args[i] = fe.coerce(fn.Params[i].Type, x.Args[i], args[i])
 		}
 		return fmt.Sprintf("kdFn_%s(%s)", sanitizeIdent(fn.Name), strings.Join(args, ", ")), nil
 	}
@@ -3337,15 +3306,6 @@ func (cg *codegen) emitDiskReleaseAllSnippet() string {
 		return ""
 	}
 	return "\t\t\tkdDiskReleaseWrite(uint64(len(data)))\n"
-}
-
-func isAddressable(e ir.Expr) bool {
-	switch e.(type) {
-	case *ir.LocalGet, *ir.GlobalGet, *ir.IndexGet, *ir.FieldGet:
-		return true
-	default:
-		return false
-	}
 }
 
 func timeoutArmDurExpr(arm ir.AltArm) (ir.Expr, bool) {

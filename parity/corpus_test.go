@@ -27,6 +27,66 @@ func corpus(t *testing.T) []program {
 		t.Fatal("missing std.core")
 	}
 	return []program{
+		{"clipped_views", "i64", "", `    var data: [6]i64
+    data[4] = 8
+    let a = data[1..5]
+    let b = a[1..x+99]
+    let c = a[x..1]
+    let d = a[(4294967296+x)..]
+    return (b.len as i64) * 10 + b[2] + (c.len as i64) * 99 + (d.len as i64)`, 38},
+		{"implicit_view", "i64", `func add(mut data: []mut i64) {
+    data[1] = data[1]+12
+}`, `    var data: [2]i64
+    data[1] = x
+    add(data)
+    return data[1]`, 15},
+		{"view_evaluation", "i64", `var calls: i64
+func pick(data: []i64) -> []i64 {
+    calls = calls + 1
+    return data
+}`, `    var data: [4]i64
+    data[1] = x
+    let a = pick(data[..])[1..]
+    let b = pick(data[..])[1..pick(data[..]).len]
+    return calls*10 + a[0] + b[0]`, 36},
+		{"invalid_utf8", "i64", "", `    let s = "λ\x00🎹"
+    let u = s.bytes()[1..4].as_str()
+    let first = s.bytes()[1..2].as_str()
+    if u.len != 3 || !u.starts_with(first) { return 1 }
+    if str.index_of(u,first) != 0 || u.bytes()[1]!=0u8 {return 2}
+    return (u.bytes()[0] as i64) + x`, 190},
+		{"utf8_bytes", "i64", `func byte_sum(s: str) -> i64 {
+    var n:i64
+    for b in s { n = n + (b as i64) }
+    return n
+}`, `    let s = "Aλ🎹"
+    if s.len != 7 || s.bytes()[1] != 206u8 || s.bytes()[2] != 187u8 {return 1}
+    if !s.starts_with("Aλ") || !s.ends_with("🎹") || !s.contains("λ🎹") { return 2 }
+    if str.index_of(s,"🎹") != 3 || str.index_of(s,"B") != -1 {return 4}
+    if s.bytes()[1..3].as_str() != "λ" {return 5}
+    return byte_sum(s) + x`, 65 + 206 + 187 + 240 + 159 + 142 + 185 + 3},
+		{"borrowed_views", "i64", `func change(mut a: []mut i64) {
+    var b = a[1..4]
+    var c = b[1..]
+    c[0] = c[0] + 39
+    b[2] = 7
+}`, `    var data: [6]i64
+    data[3] = x
+    change(data[1..5])
+    return data[2] + data[3] * 10 + data[4]`, 427},
+		{"byte_keys", "i64", "", `    var data:[6]u8
+    data[1] = 65u8
+    data[3] = 66u8
+    let u = data[1..4].as_str()
+    if !u.starts_with("A") || !u.ends_with("B") || str.index_of(u, "B") != 2 { return 1 }
+    if u.len != 3 || u.bytes()[1] != 0u8 || u == "AB" { return 2 }
+    return (u.bytes()[2] as i64) + x`, 69},
+		{"parse_bytes", "i64", "", `    let min = str.parse_i64("-9223372036854775808") ?? 0
+    let max = str.parse_i64("+9223372036854775807") ?? 0
+    let a = str.parse_i64("9223372036854775808") ?? 22
+    let b = str.parse_i64("-9223372036854775809") ?? 18
+    return min + max + a + b + x`, 42},
+
 		{"receiver_methods", "i64", `struct Box<T> { item: T, }
 func (self: &Box<T>) value() -> T { return self.item }
 func (self: &mut Box<T>) set(x: T) { self.item = x }

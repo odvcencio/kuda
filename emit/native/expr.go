@@ -432,17 +432,35 @@ func (g *compiler) subslice(v *ir.SliceSub, out int) {
 		g.imm(a, 0)
 	}
 	lo := g.save(a)
-	if v.End != nil {
+	if !v.UsesBaseLength() {
 		g.value(v.End)
 	} else {
 		g.reload(a, n)
 	}
 	g.reload(b, n)
-	g.cmp(a, b)
-	g.branch(above, &g.trap)
-	g.reload(b, lo)
-	g.cmp(a, b)
-	g.branch(below, &g.trap)
+	if !v.IsFullArrayView() {
+		// Apply ir.SliceBounds before scaling either endpoint to bytes.
+		if !v.UsesBaseLength() {
+			ok := new(label)
+			g.cmp(a, b)
+			g.branch(belowEq, ok)
+			g.mov(a, b)
+			g.mark(ok)
+		}
+		g.reload(c, lo)
+		startOK, endOK := new(label), new(label)
+		g.cmp(c, b)
+		g.branch(belowEq, startOK)
+		g.mov(c, b)
+		g.mark(startOK)
+		g.mov(b, c)
+		g.cmp(a, b)
+		g.branch(aboveEq, endOK)
+		g.mov(a, b)
+		g.mark(endOK)
+	} else {
+		g.imm(b, 0)
+	}
 	g.sub(a, b)
 	g.store(a, fp, out+8, 8)
 	if stride := g.size(el); stride != 1 {

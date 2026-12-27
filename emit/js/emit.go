@@ -102,6 +102,7 @@ func EmitWithReceipt(rawMod *ir.Module, opts Options) (*Bundle, error) {
 		}
 	}
 
+	viewStart := sb.Len()
 	globalNames := computeGlobalNames(jsMod, opts.Minify && opts.IIFE)
 	fnNames := computeFuncNames(jsMod, opts.Minify && opts.IIFE, globalNames)
 
@@ -178,6 +179,9 @@ func EmitWithReceipt(rawMod *ir.Module, opts Options) (*Bundle, error) {
 	}
 
 	outStr := sb.String()
+	if views := ctx.views.runtime(); views != "" {
+		outStr = outStr[:viewStart] + views + outStr[viewStart:]
+	}
 	if opts.Minify {
 		outStr = MinifyES2022(outStr)
 	}
@@ -216,6 +220,7 @@ func EmitWithReceipt(rawMod *ir.Module, opts Options) (*Bundle, error) {
 }
 
 type emitCtx struct {
+	views       viewSupport
 	mod         *ir.Module
 	rawMod      *ir.Module
 	minify      bool
@@ -455,7 +460,8 @@ func (c *emitCtx) emitFunc(sb *strings.Builder, fn *ir.Func) {
 	}
 
 	exported := !c.iife && (fn.ExportName != "" || fn.Pub)
-	if exported && (fn.ExportName == "" || fn.ExportName == fn.Name) {
+	exportText := exported && fn.Ret.Kind == ir.TypeStr
+	if exported && !exportText && (fn.ExportName == "" || fn.ExportName == fn.Name) {
 		sb.WriteString("export ")
 	}
 	if c.asyncFns[fn.Name] {
@@ -481,12 +487,37 @@ func (c *emitCtx) emitFunc(sb *strings.Builder, fn *ir.Func) {
 	}
 	c.emitFunctionBody(sb, fn, locals, fn.Body, "  ")
 	sb.WriteString("}\n")
-	if exported && fn.ExportName != "" && fn.ExportName != fn.Name {
+	if exportText {
+		// Keep the internal entry returning borrowed bytes. The JS entry
+		// decodes valid text and preserves non-UTF-8 byte sequences.
+		c.views.text = true
+		name := fn.ExportName
+		if name == "" {
+			name = fnIdent
+		}
+		async, await := "", ""
+		if c.asyncFns[fn.Name] {
+			async, await = "async ", "await "
+		}
+		fmt.Fprintf(sb, "%sfunction $text_%s(...a){return $text(%s%s(...a))}\nexport { $text_%s as %s };\n", async, fnIdent, await, fnIdent, fnIdent, name)
+	} else if exported && fn.ExportName != "" && fn.ExportName != fn.Name {
 		fmt.Fprintf(sb, "export { %s as %s };\n", fnIdent, fn.ExportName)
 	}
 }
 
 func (c *emitCtx) emitFunctionBody(sb *strings.Builder, fn *ir.Func, locals map[int]string, stmts []ir.Stmt, indent string) {
+	var body strings.Builder
+	var cached bool
+	c.views.local = &cached
+	c.emitBody(&body, fn, locals, stmts, indent)
+	c.views.local = nil
+	if cached {
+		sb.WriteString(indent + "const $chars = $reader();\n")
+	}
+	sb.WriteString(body.String())
+}
+
+func (c *emitCtx) emitBody(sb *strings.Builder, fn *ir.Func, locals map[int]string, stmts []ir.Stmt, indent string) {
 	if fn.Ret.Kind != ir.TypeResult {
 		c.emitBlockStmts(sb, fn, locals, stmts, indent)
 		return
@@ -522,7 +553,12 @@ func (c *emitCtx) emitStmtsInner(sb *strings.Builder, fn *ir.Func, locals map[in
 			fmt.Fprintf(sb, "%s%s.%s = %s;\n", indent, c.emitExpr(fn, locals, s.Base), s.Field, c.emitValue(fn, locals, s.Val))
 		case *ir.IndexSet:
 			val := arrayStoreValue(s.Base.Type().Elem, s.Val)
-			fmt.Fprintf(sb, "%s%s[%s] = %s;\n", indent, c.emitExpr(fn, locals, s.Base), c.emitExpr(fn, locals, s.Index), c.emitValue(fn, locals, val))
+			if kind := s.Base.Type().Kind; kind == ir.TypeSlice || kind == ir.TypeArray && !s.CheckElided {
+				c.views.slices = true
+				fmt.Fprintf(sb, "%s$write(%s,%s,%s);\n", indent, c.emitExpr(fn, locals, s.Base), c.emitExpr(fn, locals, s.Index), c.emitValue(fn, locals, val))
+			} else {
+				fmt.Fprintf(sb, "%s%s[%s] = %s;\n", indent, c.emitExpr(fn, locals, s.Base), c.emitExpr(fn, locals, s.Index), c.emitValue(fn, locals, val))
+			}
 		case *ir.MemStore:
 			addr := c.addrExpr(fn, locals, s.Addr, s.Offset)
 			val := c.emitExpr(fn, locals, s.Val)
@@ -705,7 +741,7 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		}
 		return "false"
 	case *ir.ConstStr:
-		return strconv.Quote(v.Val)
+		return jsString(v.Val)
 	case *ir.ConstBytes:
 		var parts []string
 		for _, b := range v.Val {
@@ -741,6 +777,20 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 	case *ir.Binary:
 		l := c.emitExpr(fn, locals, v.Left)
 		r := c.emitExpr(fn, locals, v.Right)
+		if v.Left.Type().Kind == ir.TypeStr && v.Right.Type().Kind == ir.TypeStr {
+			switch v.Op {
+			case "==", "!=":
+				c.views.bytes, c.views.search = true, true
+				op := "==="
+				if v.Op == "!=" {
+					op = "!=="
+				}
+				return fmt.Sprintf("($find(%s,%s,2)%s0)", l, r, op)
+			case "+":
+				c.views.text = true
+				return fmt.Sprintf("($text(%s)+$text(%s))", l, r)
+			}
+		}
 		if v.Ty.IsInteger() && v.Ty.Is64Bit() {
 			if t := v.Left.Type(); t.IsInteger() && !t.Is64Bit() {
 				l = "BigInt(" + l + ")"
@@ -827,7 +877,16 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		}
 		return fmt.Sprintf("%s.%s", c.emitExpr(fn, locals, v.Base), v.Field)
 	case *ir.IndexGet:
-		return fmt.Sprintf("%s[%s]", c.emitExpr(fn, locals, v.Base), c.emitExpr(fn, locals, v.Index))
+		base, index := c.emitExpr(fn, locals, v.Base), c.emitExpr(fn, locals, v.Index)
+		kind := v.Base.Type().Kind
+		if kind == ir.TypeStr {
+			base = c.views.byteExpr(base)
+		}
+		if kind == ir.TypeSlice || kind == ir.TypeStr || kind == ir.TypeArray && !v.CheckElided {
+			c.views.slices = true
+			return fmt.Sprintf("$read(%s,%s)", base, index)
+		}
+		return fmt.Sprintf("%s[%s]", base, index)
 	case *ir.StructLit:
 		return c.structLiteral(fn, locals, v)
 	case *ir.ArrayLit:
@@ -863,15 +922,24 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		return fmt.Sprintf("(%s.ptr ?? %s.byteOffset ?? 0)", s, s)
 	case *ir.SliceLen:
 		s := c.emitExpr(fn, locals, v.Slice)
-		return fmt.Sprintf("(%s.len ?? %s.length ?? 0)", s, s)
+		if v.Slice.Type().Kind == ir.TypeStr {
+			return c.views.byteExpr(s) + ".length"
+		}
+		return "((v)=>v.len??v.length??0)(" + s + ")"
 	case *ir.SliceSub:
 		s := c.emitExpr(fn, locals, v.Slice)
-		if v.IsFullByteArrayView() {
+		if v.IsFullArrayView() {
 			return s // Array.slice would copy the backing bytes.
 		}
 		st := c.emitExpr(fn, locals, v.Start)
-		en := c.emitExpr(fn, locals, v.End)
-		return fmt.Sprintf("(%s.subarray ? %s.subarray(%s, %s) : %s.slice(%s, %s))", s, s, st, en, s, st, en)
+		c.views.slices = true
+		if v.Slice.Type().Kind == ir.TypeStr {
+			s = c.views.byteExpr(s)
+		}
+		if v.UsesBaseLength() {
+			return fmt.Sprintf("$view(%s,%s)", s, st)
+		}
+		return fmt.Sprintf("$view(%s,%s,%s)", s, st, c.emitExpr(fn, locals, v.End))
 	case *ir.SimdOp:
 		return c.emitSimdOp(fn, locals, v)
 	case *ir.MathUnary:
@@ -936,7 +1004,12 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 			}
 			return call
 		}
-		if !v.IsExtern && c.mod.FuncByName(v.FuncName) == nil {
+		if !v.IsExtern && target == nil {
+			if strings.HasPrefix(v.FuncName, "str::") {
+				if val := c.stringCall(v, args); val != "" {
+					return val
+				}
+			}
 			switch v.FuncName {
 			case "some":
 				if len(args) == 1 && v.Ty.Kind == ir.TypeOptional {
@@ -971,7 +1044,10 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 				return fmt.Sprintf("console.log(%s)", strings.Join(args, ", "))
 			case "len":
 				if len(args) == 1 {
-					return fmt.Sprintf("((%s).len ?? (%s).length ?? 0)", args[0], args[0])
+					if v.Args[0].Type().Kind == ir.TypeStr {
+						return c.views.byteExpr(args[0]) + ".length"
+					}
+					return "((v)=>v.len??v.length??0)(" + args[0] + ")"
 				}
 			case "close":
 				if len(args) == 1 {
@@ -1217,6 +1293,9 @@ func (c *emitCtx) formatGlobalInit(g *ir.Global) string {
 		return c.zeroValueJS(g.Type)
 	}
 	if g.InitNull {
+		if g.Type.IsNumeric() || g.Type.Kind == ir.TypeBool || g.Type.Kind == ir.TypeStr || g.Type.Kind == ir.TypeSlice || g.Type.Kind == ir.TypeEnum {
+			return c.zeroValueJS(g.Type)
+		}
 		return "null"
 	}
 	switch g.Type.EffectiveKind() {
@@ -1226,7 +1305,7 @@ func (c *emitCtx) formatGlobalInit(g *ir.Global) string {
 		}
 		return "false"
 	case ir.TypeStr:
-		return strconv.Quote(g.InitStr)
+		return jsString(g.InitStr)
 	case ir.TypeF32:
 		return fmt.Sprintf("Math.fround(%g)", g.InitF64)
 	case ir.TypeF64:

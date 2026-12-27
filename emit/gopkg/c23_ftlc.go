@@ -162,7 +162,11 @@ func canLowerExprToC23Visited(e ir.Expr, ctx *emitContext, visiting map[string]b
 	case *ir.SlicePtr:
 		return canLowerExprToC23Visited(ex.Slice, ctx, visiting)
 	case *ir.SliceSub:
-		return canLowerExprToC23Visited(ex.Slice, ctx, visiting) && canLowerExprToC23Visited(ex.Start, ctx, visiting) && canLowerExprToC23Visited(ex.End, ctx, visiting)
+		// The leaf ABI splits a slice into two independent expressions.
+		// A computed bound with effects must be evaluated just once.
+		_, local := ex.Slice.(*ir.LocalGet)
+		return local && ex.Slice.Type().Kind == ir.TypeSlice && repeatableBound(ex.Start) &&
+			(ex.UsesBaseLength() || repeatableBound(ex.End))
 	case *ir.SimdOp:
 		switch ex.Op {
 		case "dot", "dot_f32", "dot32_tree_f32", "abs_f32", "sqrt_f32", "min_f32", "max_f32", "splat":
@@ -215,6 +219,19 @@ func canLowerExprToC23Visited(e ir.Expr, ctx *emitContext, visiting map[string]b
 	}
 }
 
+func repeatableBound(e ir.Expr) bool {
+	switch x := e.(type) {
+	case *ir.LocalGet, *ir.ConstInt:
+		return true
+	case *ir.SliceLen:
+		_, local := x.Slice.(*ir.LocalGet)
+		return local && x.Slice.Type().Kind == ir.TypeSlice
+	case *ir.Cast:
+		return repeatableBound(x.Src)
+	}
+	return false
+}
+
 func isBuiltinC23Intrinsic(name string) bool {
 	switch normalizeIntrinsicName(name) {
 	case "u16le", "u32le", "u64le", "i16le", "i32le", "i64le",
@@ -247,6 +264,14 @@ func renderC23Module(ctx *emitContext) string {
 	b.WriteString("typedef float kd_v8f __attribute__((vector_size(32), aligned(4)));\n")
 	b.WriteString("typedef struct { float x, y, z, w; } kd_vec4f_t;\n")
 	b.WriteString("typedef struct { const void *ptr; size_t len; } kd_slice_t;\n\n")
+	b.WriteString(`static inline size_t __kd_view_offset(size_t n, uint64_t i) {
+    return i < n ? (size_t)i : n;
+}
+static inline size_t __kd_view_length(size_t n, uint64_t start, uint64_t end) {
+    size_t hi = __kd_view_offset(n, end);
+    return start < hi ? hi - (size_t)start : 0;
+}
+`)
 
 	// Freestanding unaligned endian load/store & AVX2 32-lane tree-reduced dot-product helpers:
 	b.WriteString(`static inline uint16_t __kd_rd_u16le(const uint8_t *p) { uint16_t v; __builtin_memcpy(&v, p, 2); return v; }
@@ -469,13 +494,17 @@ func (sc *cFuncScope) slicePtrLen(e ir.Expr) (ptrExpr, lenExpr string, ok bool) 
 			return pair[0], pair[1], true
 		}
 	case *ir.SliceSub:
-		p, _, pok := sc.slicePtrLen(ex.Slice)
+		p, n, pok := sc.slicePtrLen(ex.Slice)
 		if !pok {
 			return "", "", false
 		}
 		st := renderCExpr(ex.Start, sc)
-		en := renderCExpr(ex.End, sc)
-		return fmt.Sprintf("((%s) + (%s))", p, st), fmt.Sprintf("((size_t)(%s) - (size_t)(%s))", en, st), true
+		en := n
+		if !ex.UsesBaseLength() {
+			en = renderCExpr(ex.End, sc)
+		}
+		return fmt.Sprintf("(%s ? %s + __kd_view_offset(%s, %s) : %s)", n, p, n, st, p),
+			fmt.Sprintf("__kd_view_length(%s, %s, %s)", n, st, en), true
 	}
 	return "", "", false
 }
