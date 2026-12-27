@@ -2804,7 +2804,11 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 				}
 				scope[s.Name] = itTy
 				leave := borrows.enter()
-				borrows.bindings[s.Name] = frontend.NewBorrowBinding(s.Name, borrows.level, frontend.BorrowValue{}, borrows.shape(itTy), false)
+				var item frontend.BorrowValue
+				if s.Target == nil {
+					item = borrows.values[s.Expr].Element(strings.HasPrefix(borrows.types[s.Expr], "[]"))
+				}
+				borrows.bindings[s.Name] = frontend.NewBorrowBinding(s.Name, borrows.level, item, borrows.shape(itTy), false)
 				if s.IndexName != "" {
 					borrows.bindings[s.IndexName] = frontend.NewBorrowBinding(s.IndexName, borrows.level, frontend.BorrowValue{}, nil, false)
 				}

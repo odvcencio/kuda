@@ -16,10 +16,11 @@ func runCheckOnSingleFile(t *testing.T, name, src string) []check.FileDiag {
 	if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
-	_, res, err := check.CheckPath(dir)
+	idx, res, err := check.CheckPath(dir)
 	if err != nil {
 		t.Fatalf("check.CheckPath(%s) error: %v", name, err)
 	}
+	defer idx.Layer.Close()
 	return res.Diagnostics
 }
 

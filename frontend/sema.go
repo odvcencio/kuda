@@ -1982,6 +1982,10 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 			arenaDepth: ctx.curArena,
 			declDepth:  ctx.curArena,
 		}
+		if !s.IsRange {
+			value := ctx.borrows[s.Iter].Element(c.cf.ExprTypes[s.Iter].Kind == ir.TypeSlice)
+			b.borrow = NewBorrowBinding(s.Item, sc.level, value, c.borrowShape(itemTy), false)
+		}
 		sc.vars[s.Item] = b
 		sc.order = append(sc.order, b)
 		if s.IsPar {
