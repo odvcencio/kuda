@@ -102,3 +102,24 @@ func TestRejectUnsupportedWordMaps(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectMismatchedScalarRegisters(t *testing.T) {
+	// Emission is also callable directly on MIR. Mismatched scalar
+	// declarations must not change a bitwise store into a conversion.
+	const src = `pkg words
+@export("fill_values")
+func fill(dst: []mut u32, value: u32) {
+    par for i in 0..dst.len { dst[i] = value }
+}
+`
+	for _, tc := range []struct {
+		use  string
+		decl ir.Type
+	}{{"u32", ir.TyF32}, {"f32", ir.TyU32}} {
+		mod := compile(t, strings.ReplaceAll(src, "u32", tc.use))
+		mod.Funcs[0].Params[1].Type = tc.decl
+		if text, err := ptx.EmitWithGroups(mod, "sm_75", 5); err == nil || !strings.Contains(err.Error(), "declared as") || text != "" {
+			t.Fatalf("declared %s, used %s: %v", tc.decl, tc.use, err)
+		}
+	}
+}

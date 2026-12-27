@@ -59,16 +59,26 @@ func (k *kernel) access(x *ir.IndexGet, field string) (string, error) {
 	return dst, nil
 }
 
+// Scalar registers of both kinds share the local map. Check the
+// declaration as well as the expression before choosing a PTX operand.
+func (k *kernel) localValue(x *ir.LocalGet) (string, error) {
+	local := k.fn.LocalByID(x.LocalID)
+	if x.Ty.Kind != local.Type.Kind {
+		return "", fmt.Errorf("local %s declared as %s, used as %s", local.Name, local.Type, x.Ty)
+	}
+	if v := k.values[x.LocalID]; v != "" {
+		return v, nil
+	}
+	return "", fmt.Errorf("uninitialized local %s", local.Name)
+}
+
 func (k *kernel) value(expr ir.Expr) (string, error) {
 	if expr == nil || expr.Type().Kind != ir.TypeF32 {
 		return "", fmt.Errorf("expected f32 expression, got %T", expr)
 	}
 	switch x := expr.(type) {
 	case *ir.LocalGet:
-		if v, ok := k.values[x.LocalID]; ok {
-			return v, nil
-		}
-		return "", fmt.Errorf("uninitialized local %s", k.fn.LocalByID(x.LocalID).Name)
+		return k.localValue(x)
 	case *ir.ConstInt:
 		// Unsuffixed integers can take f32 from their assignment context.
 		return fmt.Sprintf("0f%08X", math.Float32bits(float32(x.Val))), nil

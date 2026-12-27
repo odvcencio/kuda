@@ -21,9 +21,7 @@ func (k *kernel) wordValue(e ir.Expr) (string, error) {
 	}
 	switch x := e.(type) {
 	case *ir.LocalGet:
-		if v := k.values[x.LocalID]; v != "" {
-			return v, nil
-		}
+		return k.localValue(x)
 	case *ir.ConstInt:
 		if x.Val > math.MaxUint32 {
 			return "", fmt.Errorf("u32 constant is out of range")
