@@ -13,7 +13,14 @@
 
 static uint64_t kd_tick(void) {
     struct timespec t;
-    if (clock_gettime(CLOCK_MONOTONIC, &t)) _Exit(123);
+    // Darwin's CLOCK_MONOTONIC rounds to microseconds. Short, fixed-size
+    // batches can otherwise finish in the same tick in every round.
+#if defined(__APPLE__) && defined(CLOCK_UPTIME_RAW)
+    const clockid_t clock = CLOCK_UPTIME_RAW;
+#else
+    const clockid_t clock = CLOCK_MONOTONIC;
+#endif
+    if (clock_gettime(clock, &t)) _Exit(123);
     return (uint64_t)t.tv_sec * 1000000000ULL + t.tv_nsec;
 }
 static _Atomic uint64_t kd_nalloc, kd_nbytes, kd_peak;
