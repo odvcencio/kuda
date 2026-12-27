@@ -24,6 +24,7 @@ type BrowserWGPUPlayer struct {
 
 // NewBrowserWGPUPlayer takes a GPUDevice and a GPUCanvasContext. The canvas
 // backing dimensions (in pixels) are sampled before every replay.
+// Pass DeviceLimits{} for defaults or customize a copy of DefaultDeviceLimits.
 func NewBrowserWGPUPlayer(device, context js.Value, format uint32, manifest *GraphManifest, limits DeviceLimits) (*BrowserWGPUPlayer, error) {
 	if !manifest.valid() {
 		return nil, errors.New("WebGPU requires a sealed manifest")
@@ -68,7 +69,9 @@ func NewBrowserWGPUPlayer(device, context js.Value, format uint32, manifest *Gra
 		return nil, err
 	}
 	p.onError = js.FuncOf(func(_ js.Value, args []js.Value) any {
-		p.fail(fmt.Errorf("WebGPU uncaptured error: %s", args[0].Get("error").Get("message")))
+		if !p.closed && p.err == nil {
+			p.fail(fmt.Errorf("WebGPU uncaptured error: %s", webErrorMessage(args, true)))
+		}
 		return nil
 	})
 	if err := webCommand(device, "addEventListener", "uncapturederror", p.onError); err != nil {
@@ -77,6 +80,28 @@ func NewBrowserWGPUPlayer(device, context js.Value, format uint32, manifest *Gra
 	}
 	p.watchLoss(device.Get("lost"))
 	return p, nil
+}
+
+// Error events wrap the error, while loss promises may resolve or reject
+// with any value. Reflect.get via webCall also catches a throwing getter.
+func webErrorMessage(args []js.Value, event bool) string {
+	const fallback = "no message"
+	if len(args) == 0 || args[0].Type() != js.TypeObject {
+		return fallback
+	}
+	v := args[0]
+	reflect := js.Global().Get("Reflect")
+	if event {
+		v, _ = webCall(reflect, "get", v, "error")
+		if v.Type() != js.TypeObject {
+			return fallback
+		}
+	}
+	message, _ := webCall(reflect, "get", v, "message")
+	if message.Type() != js.TypeString || message.String() == "" {
+		return fallback
+	}
+	return message.String()
 }
 
 func webUint(v js.Value) uint32 {
@@ -94,14 +119,20 @@ func webUint(v js.Value) uint32 {
 // Close so that a live device never pins a Go callback after teardown.
 func (p *BrowserWGPUPlayer) watchLoss(lost js.Value) {
 	promise := js.Global().Get("Promise")
-	executor := js.FuncOf(func(_ js.Value, args []js.Value) any { p.cancelLoss = args[0]; return nil })
+	executor := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		if len(args) > 0 && args[0].Type() == js.TypeFunction {
+			p.cancelLoss = args[0]
+		}
+		return nil
+	})
 	stopped := promise.New(executor)
 	executor.Release()
 	var done js.Func
 	done = js.FuncOf(func(_ js.Value, args []js.Value) any {
 		defer done.Release()
-		if !p.closed {
-			p.fail(fmt.Errorf("WebGPU device lost: %s", args[0].Get("message")))
+		p.cancelLoss = js.Undefined()
+		if !p.closed && p.err == nil {
+			p.fail(fmt.Errorf("WebGPU device lost: %s", webErrorMessage(args, false)))
 		}
 		return nil
 	})

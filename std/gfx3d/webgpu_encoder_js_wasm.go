@@ -20,7 +20,9 @@ func (e webEncoder) BeginRenderPass(colors []ReplayColor, depth *ReplayDepth, _ 
 	for i, c := range colors {
 		a := map[string]any{
 			"view": webValue(c.View), "loadOp": load[c.Load], "storeOp": store[c.Store],
-			"clearValue": []any{c.Clear[0], c.Clear[1], c.Clear[2], c.Clear[3]},
+		}
+		if c.Load == GpuLoadClear {
+			a["clearValue"] = []any{c.Clear[0], c.Clear[1], c.Clear[2], c.Clear[3]}
 		}
 		if c.Resolve != nil {
 			a["resolveTarget"] = webValue(c.Resolve)
@@ -33,13 +35,19 @@ func (e webEncoder) BeginRenderPass(colors []ReplayColor, depth *ReplayDepth, _ 
 		// corresponding aspect read only. WebGPU forbids load/store on those.
 		a := map[string]any{"view": webValue(depth.View)}
 		if depth.Aspects&5 == 1 {
-			a["depthLoadOp"], a["depthStoreOp"], a["depthClearValue"] = load[depth.DepthLoad], store[depth.DepthStore], depth.DepthClear
+			a["depthLoadOp"], a["depthStoreOp"] = load[depth.DepthLoad], store[depth.DepthStore]
+			if depth.DepthLoad == GpuLoadClear {
+				a["depthClearValue"] = depth.DepthClear
+			}
 		} else {
 			a["depthReadOnly"] = true
 		}
 		if depth.View.(*webResource).format == GpuFormatDepth24PlusStencil8 {
 			if depth.Aspects&10 == 2 {
-				a["stencilLoadOp"], a["stencilStoreOp"], a["stencilClearValue"] = load[depth.StencilLoad], store[depth.StencilStore], depth.StencilClear
+				a["stencilLoadOp"], a["stencilStoreOp"] = load[depth.StencilLoad], store[depth.StencilStore]
+				if depth.StencilLoad == GpuLoadClear {
+					a["stencilClearValue"] = depth.StencilClear
+				}
 			} else {
 				a["stencilReadOnly"] = true
 			}

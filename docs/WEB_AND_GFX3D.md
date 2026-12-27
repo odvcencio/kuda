@@ -232,7 +232,9 @@ until the player closes.
 
 ```go
 ctx := canvas.Call("getContext", "webgpu")
-player, err := gfx3d.NewBrowserWGPUPlayer(device, ctx, format, manifest, gfx3d.DeviceLimits{})
+limits := gfx3d.DefaultDeviceLimits()
+limits.MaxFrameBytes = 16 << 20 // Optional 16 MiB frame budget.
+player, err := gfx3d.NewBrowserWGPUPlayer(device, ctx, format, manifest, limits)
 if err != nil {
     return err
 }
@@ -243,6 +245,11 @@ for frame := range frames {
     }
 }
 ```
+
+Pass `gfx3d.DeviceLimits{}` to use all defaults. To change individual limits,
+start with `gfx3d.DefaultDeviceLimits()` as shown above. A partially filled
+struct can leave `MinUniformBufferOffsetAlignment` at zero, which the browser
+player rejects. The default alignment is 256 bytes.
 
 Produce one frame per presentation. If a Kuda Wasm module uses the generated
 `/gpu` capability bridge, pass `player.Bridge()` as `cfg.gpuPlayer` before

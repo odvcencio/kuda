@@ -164,7 +164,7 @@ func (d *browserGPU) WriteTextureLevelLayer(texture ReplayResource, mip, layer, 
 	if err != nil {
 		return err
 	}
-	return webCommand(d.queue, "writeTexture", textureCopy(texture, mip, layer), b,
+	return webCommand(d.queue, "writeTexture", textureCopy(texture, mip, layer), b.Call("subarray", 0, len(data)),
 		map[string]any{"bytesPerRow": rowBytes, "rowsPerImage": rows}, []any{width, height, 1})
 }
 
