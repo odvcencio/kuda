@@ -191,6 +191,15 @@ Writing an `f64` suffix first rounds the literal to `f64`.
 
 ### 3.3 Scalar math
 
+`math.f32_exp2_approx(x)` estimates two raised to an `f32` exponent and
+returns an `f32`. Use it for activations that allow small differences
+between targets. The portable implementation reduces the exponent to an
+integer and a fraction before evaluating a polynomial. In a PTX
+`@fastmath` reduction, call it directly to use `ex2.approx.f32`. For example,
+`math.f32_exp2_approx(3.0f32)` returns `8.0f32`. Inputs of at least 128
+return positive infinity and inputs at or below −150 return positive zero.
+NaNs propagate.
+
 Use `math.hypot(x, y)` for a two-dimensional length and `math.tan(angle)`
 for the tangent of an angle in radians. The `math` namespace also provides
 `abs`, `sqrt`, `sin`, `cos`, `min` and `max`. Those six functions have short

@@ -211,6 +211,8 @@ func floatBody(op string, t ir.Type) string {
 		"ONE", fmt.Sprintf("%du64", uint64(1)<<frac), "FRAC", fmt.Sprintf("%du64", frac), "BIAS", fmt.Sprintf("%di32", bias), "SHIFT", fmt.Sprintf("%du64", 62-frac))
 	var body string
 	switch op {
+	case "f32_exp2_approx":
+		return exp2ApproxBody
 	case "copysign":
 		body = `return FROM((((BITS(x) as u64) & (SIGN - 1u64)) | ((BITS(y) as u64) & SIGN)) as WORD)`
 	case "min", "max":
@@ -263,6 +265,31 @@ let base = FROM(((raw & SIGN) | whole) as WORD)
 	}
 	return replace.Replace(body)
 }
+
+// Reduce to |r| <= ln(2)/2. Nine Taylor terms after the constant
+// leave an absolute remainder below 1e-11 over this interval. Construct
+// the power of two in f64 so the final cast handles f32 subnormals.
+const exp2ApproxBody = `
+if x != x { return x }
+if x >= 128.0f32 { return math.f32_from_bits(2139095040u32) }
+if x <= -150.0f32 { return 0.0f32 }
+var n = x as i32
+let delta = (x as f64) - (n as f64)
+if delta > 0.5 { n = n + 1i32 }
+if delta < -0.5 { n = n - 1i32 }
+let r = ((x as f64) - (n as f64)) * 0.6931471805599453
+var p = 1.0 / 362880.0
+p = 1.0 / 40320.0 + r * p
+p = 1.0 / 5040.0 + r * p
+p = 1.0 / 720.0 + r * p
+p = 1.0 / 120.0 + r * p
+p = 1.0 / 24.0 + r * p
+p = 1.0 / 6.0 + r * p
+p = 0.5 + r * p
+p = 1.0 + r * p
+let scale = math.f64_from_bits(((n + 1023i32) as u64) << 52u64)
+return (scale * (1.0 + r * p)) as f32
+`
 
 // Keep the exact product in two words with the leading bit at position
 // 126. Alignment folds discarded bits into a sticky bit. Round just once,

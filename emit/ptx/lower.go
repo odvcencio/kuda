@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 
 	"github.com/odvcencio/kuda/ir"
 )
@@ -90,6 +91,12 @@ func (k *kernel) value(expr ir.Expr) (string, error) {
 	}
 	switch x := expr.(type) {
 	case *ir.Call:
+		if x.NumericOp == "f32_exp2_approx" {
+			if x.IsExtern || x.FuncName != "__kd_num_f32_f32_exp2_approx" || len(x.Args) != 1 || k.fn == nil || !slices.Contains(k.fn.Attrs, "fastmath") {
+				return "", fmt.Errorf("expected math.f32_exp2_approx(x) in an @fastmath kernel")
+			}
+			return k.unary("ex2.approx", x.Args[0])
+		}
 		return k.scalarCall(x)
 	case *ir.LocalGet:
 		return k.localValue(x)
