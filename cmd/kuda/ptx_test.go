@@ -74,3 +74,66 @@ func axpy(x: []f32,y: []mut f32,scale: f32) {
 		t.Fatalf("missing parallel race diagnostic: %v", err)
 	}
 }
+
+func TestBuildPTXOutputAliases(t *testing.T) {
+	t.Chdir(t.TempDir())
+	out := "kernel.ptx"
+	abs, err := filepath.Abs(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePTXOutput(out, abs, "ptx"); err == nil {
+		t.Fatal("accepted identical output paths")
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatal("created a conflicting output")
+	}
+	if err := os.WriteFile(out, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(out, "receipt.json"); err != nil {
+		t.Skipf("hard links not supported: %v", err)
+	}
+	if err := writePTXOutput(out, "receipt.json", "new"); err == nil {
+		t.Fatal("accepted hard-linked outputs")
+	}
+	if data, err := os.ReadFile(out); err != nil || string(data) != "old" {
+		t.Fatalf("modified original output: %q %v", data, err)
+	}
+}
+
+func TestBuildPTXLiterals(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "literal.kd")
+	out := filepath.Join(dir, "literal.ptx")
+	if err := os.WriteFile(src, []byte(`pkg ops
+@export("round_inputs")
+func round_inputs(x: []mut f32) {
+    par for i in 0..x.len {
+        x[i] = x[i] + (16777217.0f32 - 16777216.0f32)
+    }
+}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, opt := range []bool{false, true} {
+		args := []string{"--target=ptx", "-o", out, src}
+		if !opt {
+			args = append([]string{"--no-mir-opt"}, args...)
+		}
+		if err := cmdBuild(args); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "0f4B800000, 0f4B800000"
+		if opt {
+			want = "0f00000000"
+		}
+		if !strings.Contains(string(data), want) || strings.Contains(string(data), "0f3F800000") {
+			t.Fatalf("optimized=%v, expected rounding before subtraction:\\n%s", opt, data)
+		}
+	}
+}

@@ -548,3 +548,25 @@ func TestOptimizeModuleAggregateCopyPropAndReceiptFailClosed(t *testing.T) {
 		t.Fatalf("expected 3 errors for unavailable codegen/loop telemetry, got %d: %v", len(errs), errs)
 	}
 }
+
+func TestOptimizeRoundsF32Operands(t *testing.T) {
+	m := compileSample(t, `pkg rounding
+func diff32() -> f32 { return 16777217.0f32 - 16777216.0f32 }
+func diff64() -> f64 { return 16777217.0f64 - 16777216.0f64 }
+func same() -> bool { return 16777217.0f32 == 16777216.0f32 }
+`, 8)
+	ir.OptimizeModule(m, ir.OptOptions{})
+	for _, tc := range []struct {
+		name string
+		want float64
+	}{{"diff32", 0}, {"diff64", 1}} {
+		got := m.FuncByName(tc.name).Body[0].(*ir.Return).Val
+		if c, ok := got.(*ir.ConstFloat); !ok || c.Val != tc.want {
+			t.Errorf("%s folded to %+v, want %g", tc.name, got, tc.want)
+		}
+	}
+	got := m.FuncByName("same").Body[0].(*ir.Return).Val
+	if c, ok := got.(*ir.ConstBool); !ok || !c.Val {
+		t.Errorf("comparison folded to %+v, want true", got)
+	}
+}

@@ -42,6 +42,15 @@ func shift(x: []mut f32) {
     }
 }
 
+@export("fill_values")
+func fill(x: []mut f32, y: []mut f32, z: []mut f32) {
+    par for i in 0..x.len {
+        x[i] = 1
+        y[i] = -0.0f32
+        z[i] = 0
+    }
+}
+
 @target(gopkg)
 @export("host_only")
 func host() -> i32 { return 1 }
@@ -67,16 +76,24 @@ func TestParallelKernels(t *testing.T) {
 			if again, err := ptx.Emit(mod, target); err != nil || again != text {
 				t.Fatalf("non-deterministic emission: %v", err)
 			}
-			for _, part := range []string{".target " + target + "\n", ".entry advance(", ".entry offset_values(", ".param .f32 kd_arg3,\n    .param .u32 kd_n", "mul.wide.u32 %index", "setp.ge.u64 %p, %index, %limit", "mad.wide.u32 %base1, %i, 8, %base1", "[%base1+4]", "setp.neu.f32", "sqrt.rn.f32", "div.rn.f32", "mul.rn.f32", "add.rn.f32", "sub.rn.f32", "neg.f32", "st.global.f32"} {
+			for _, part := range []string{".target " + target + "\n", ".entry advance(", ".entry offset_values(", ".entry fill_values(", "0f80000000", "0f00000000", "0f3F800000", ".param .f32 kd_arg3,\n    .param .u32 kd_n", "mul.wide.u32 %index", "setp.ge.u64 %p, %index, %limit", "mad.wide.u32 %base1, %i, 8, %base1", "[%base1+4]", "setp.neu.f32", "sqrt.rn.f32", "div.rn.f32", "mul.rn.f32", "add.rn.f32", "sub.rn.f32", "neg.f32", "st.global.f32"} {
 				if !strings.Contains(text, part) {
 					t.Errorf("missing %q", part)
 				}
 			}
-			if strings.Contains(text, "host_only") || strings.Count(text, ".visible .entry ") != 2 {
+			if strings.Contains(text, "host_only") || strings.Count(text, ".visible .entry ") != 3 {
 				t.Fatal("wrong entry set")
 			}
-			if strings.Index(text, "@%p bra kd_end;") > strings.Index(text, "ld.global") {
-				t.Fatal("read before guard")
+			for _, entry := range strings.Split(text, ".visible .entry ")[1:] {
+				guard := strings.Index(entry, "setp.ge.u64 %p, %index, %limit;\n    @%p bra kd_end;")
+				if guard < 0 {
+					t.Fatal("missing length guard")
+				}
+				for _, op := range []string{"ld.global", "st.global"} {
+					if first := strings.Index(entry, op); first >= 0 && first < guard {
+						t.Fatalf("%s before length guard", op)
+					}
+				}
 			}
 			if assembler, err := exec.LookPath("ptxas"); err == nil {
 				dir := t.TempDir()

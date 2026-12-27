@@ -685,6 +685,15 @@ func (fo *funcOpt) optExpr(e Expr, env propEnv) Expr {
 		return nil
 	}
 	switch ex := e.(type) {
+	case *ConstFloat:
+		// The parser stores literals in float64. Round typed operands before
+		// comparisons, casts and arithmetic, just as the target does.
+		if ex.Ty.Kind == TypeF32 {
+			if v := float64(float32(ex.Val)); v != ex.Val && !math.IsNaN(v) {
+				return &ConstFloat{Ty: ex.Ty, Val: v}
+			}
+		}
+		return ex
 	case *LocalGet:
 		if repl, ok := env.vals[ex.LocalID]; ok && repl.Type().Equal(ex.Ty) {
 			fo.stats.PropagatedCopies++

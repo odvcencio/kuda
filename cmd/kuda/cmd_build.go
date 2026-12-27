@@ -780,6 +780,51 @@ func buildJSNavLoader(outPath, receiptPath string, minify, _ bool) error {
 	return nil
 }
 
+// Reject aliases before truncating either output. Opening the PTX first
+// lets SameFile also catch a receipt symlink to a previously absent file.
+func writePTXOutput(path, receipt, code string) (err error) {
+	dst, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	rec, err := filepath.Abs(receipt)
+	if err != nil {
+		return err
+	}
+	collision := fmt.Errorf("PTX output and receipt paths must differ")
+	if dst == rec {
+		return collision
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if e := f.Close(); err == nil {
+			err = e
+		}
+	}()
+	if other, e := os.Stat(receipt); e == nil {
+		info, e := f.Stat()
+		if e != nil {
+			return e
+		}
+		if os.SameFile(info, other) {
+			return collision
+		}
+	} else if !os.IsNotExist(e) {
+		return e
+	}
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	_, err = f.WriteString(code)
+	return err
+}
+
 func buildPTXModule(mod *ir.Module, outPath, receiptPath, stem, march string, proof *verify.ProofOptResult) error {
 	code, err := ptx.Emit(mod, march)
 	if err != nil {
@@ -791,13 +836,7 @@ func buildPTXModule(mod *ir.Module, outPath, receiptPath, stem, march string, pr
 	if receiptPath == "" {
 		receiptPath = outPath + ".kdreceipt.json"
 	}
-	if filepath.Clean(receiptPath) == filepath.Clean(outPath) {
-		return fmt.Errorf("PTX output and receipt paths must differ")
-	}
-	if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(outPath, []byte(code), 0644); err != nil {
+	if err := writePTXOutput(outPath, receiptPath, code); err != nil {
 		return err
 	}
 	receipt := ir.BuildReceipt(mod, "ptx")
