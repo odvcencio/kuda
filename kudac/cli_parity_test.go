@@ -553,10 +553,10 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		t.Logf("%s %d files", root, len(corpus)-start)
 	}
 	// Every exception is pinned to a specific file and failure mode.
-	const workspace = "examples/workspace_demo/src/main.kd"
+	const workspace = "examples/workspace_demo/main.kd"
 	contracts := []string{"stdlib/crypto.kd", "stdlib/json.kd", "stdlib/math3d.kd", "stdlib/media.kd", "stdlib/path.kd", "stdlib/sci.kd", "stdlib/text.kd"}
 	unused := map[string]int{"examples/gosx_island.kd": 1, "examples/web_3d_app.kd": 3}
-	goCanonical := []string{"examples/gopkg_kernel.kd", "examples/kdgrep/src/main.kd", "examples/kuda_board/model.kd", "examples/workspace_demo/src/math.kd", "stdlib/collections.kd", "stdlib/core.kd", "stdlib/path.kd", "stdlib/text.kd", "stdlib/turboquant.kd"}
+	goCanonical := []string{"examples/gopkg_kernel.kd", "examples/kdgrep/main.kd", "examples/kuda_board/model.kd", "examples/workspace_demo/math.kd", "stdlib/collections.kd", "stdlib/core.kd", "stdlib/path.kd", "stdlib/text.kd", "stdlib/turboquant.kd"}
 	nativeEmit := []string{"stdlib/decimal.kd", "stdlib/math3d.kd", "stdlib/media.kd", "stdlib/pqc.kd", "stdlib/sci.kd", "stdlib/turboquant.kd", "stdlib/web.kd"}
 	goLink := []string{"examples/concurrent_pipeline.kd", "examples/hello_cell.kd", "examples/phase14_maturity.kd", "examples/primitives_showcase.kd", "examples/systems_showcase.kd", "examples/wc_script.kd"}
 	var fmtDelta, lowerFailures, goFailures []string
@@ -648,7 +648,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 				reason = "unknown struct"
 			case "examples/gopkg_kernel.kd":
 				reason = "unsupported SimdOp"
-			case "examples/fsm_tx.kd", "examples/kdgrep/src/main.kd":
+			case "examples/fsm_tx.kd", "examples/kdgrep/main.kd":
 				reason = "undeclared identifier"
 			}
 			if !strings.Contains(r.stderr, reason) {

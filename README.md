@@ -64,7 +64,7 @@ make build                                                   # builds dist/kuda 
 ./dist/kuda init --template=cli                              # initialize kuda.toml in current directory
 ./dist/kuda check examples/kdgrep                            # check multi-file project (uses .kuda/cache/)
 ./dist/kuda run examples/workspace_demo                      # compile & execute multi-file project natively
-./dist/kuda doc examples/workspace_demo/src/math.kd          # render Markdown or --format=json API docs
+./dist/kuda doc examples/workspace_demo/math.kd              # render Markdown or --format=json API docs
 ./dist/kuda cell-run examples/hello_cell.kd --cap9p --diff-opt
 ./dist/kuda scene-render --backend=vulkan -o dist/out.ppm    # direct CGO_ENABLED=0 native Vulkan 1.3 render
 ./dist/kuda run examples/primitives_showcase.kd             # @grad, contracts, rfork/p9, SIMD, units, ?T, arena
