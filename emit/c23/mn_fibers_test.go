@@ -161,7 +161,7 @@ func TestDefaultRuntimeIsMNFibersAndHelloCellZeroRegression(t *testing.T) {
 		t.Fatal("default runtime must use adaptive fibers")
 	}
 	const src = `pkg mn_default
-func main() -> i32 {
+func main() -> i32 uses /io/stdout:wo {
     let ch: chan<i64> = chan<i64>(1);
     var answer: i64 = 0;
     par {

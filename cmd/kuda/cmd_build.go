@@ -135,6 +135,7 @@ type emitPrepOptions struct {
 	ProofOpt   bool
 	Instrument string
 	Explain    bool
+	Debug      bool
 }
 
 type emitPrepResult struct {
@@ -162,6 +163,7 @@ func prepareModuleForEmit(mod *ir.Module, opts emitPrepOptions) (emitPrepResult,
 	if mod == nil {
 		return res, fmt.Errorf("prepareModuleForEmit: nil module")
 	}
+	ir.ElideDebugPrints(mod, opts.Debug)
 	rt, err := verify.VerifyRealtime(mod)
 	if err != nil {
 		return res, err
@@ -421,7 +423,7 @@ func cmdBuild(args []string) error {
 			return fmt.Errorf("--target=native cannot use --cc=%s", *ccStr)
 		}
 		opts := nativeOptions{platform: *platformStr, output: *outPath, receipt: *receiptPath, attest: *emitAttest, noCache: *noCache, locked: *locked,
-			prep: emitPrepOptions{MIROpt: *mirOpt && !*noMIROpt, OptDCE: *optDCE, ProofOpt: *proofOpt}}
+			prep: emitPrepOptions{MIROpt: *mirOpt && !*noMIROpt, OptDCE: *optDCE, ProofOpt: *proofOpt, Debug: *debug}}
 		return buildNative(inFile, opts)
 	}
 	if target == ir.TargetPTX {
@@ -444,6 +446,7 @@ func cmdBuild(args []string) error {
 		ProofOpt:   *proofOpt,
 		Instrument: *instrumentStr,
 		Explain:    *explainBuild,
+		Debug:      *debug,
 	}
 	if s := strings.ToLower(strings.TrimSpace(*profileStr)); s != "" {
 		if s != "freestanding" {

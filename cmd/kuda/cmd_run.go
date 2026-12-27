@@ -54,7 +54,7 @@ func cmdRun(args []string) (int, error) {
 		if err := nativeFlags(fs); err != nil {
 			return 2, err
 		}
-		return runNative(packageInput(inFile), progArgs, nativeOptions{noCache: *noCache, prep: emitPrepOptions{MIROpt: *mirOpt && !*noMIROpt, OptDCE: *optDCE, ProofOpt: *proofOpt}})
+		return runNative(packageInput(inFile), progArgs, nativeOptions{noCache: *noCache, prep: emitPrepOptions{MIROpt: *mirOpt && !*noMIROpt, OptDCE: *optDCE, ProofOpt: *proofOpt, Debug: *debug}})
 	}
 	*optLevel = defaultOptLevel(*optLevel, *debug)
 	runtimeMode, err := parseC23RuntimeFlag(*runtimeStr)
@@ -83,6 +83,7 @@ func cmdRun(args []string) (int, error) {
 		MIROpt:   *mirOpt && !*noMIROpt,
 		OptDCE:   *optDCE,
 		ProofOpt: *proofOpt,
+		Debug:    *debug,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
