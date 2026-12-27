@@ -89,6 +89,33 @@ alias for C23 should specify `c23` to keep the previous behavior.
 `ptx` emitters remain individually selectable. Their execution environments
 and dependency requirements differ.
 
+## Rebuild the Kuda-written compiler
+
+The distribution includes two static Linux executables. Use `bin/kuda`
+for full builds. It contains the Go implementation, including the direct
+machine code backend. The smaller `bin/kudac` is written in Kuda and
+compiled by that backend. It contains its grammar and can run by itself.
+
+```sh
+./bin/kudac check --json examples/hello_cell.kd
+./bin/kudac fmt examples/hello_cell.kd
+./bin/kuda verify-receipt bin/kudac bin/kudac.slsa.json --sbom bin/kudac.cdx.json
+./bin/kuda bootstrap --emit-kudac --source share/kuda/kudac |
+    ./bin/kuda build --target=native -o ./rebuilt-kudac -
+cmp bin/kudac ./rebuilt-kudac
+```
+
+Omit `--source` to use the identical sources embedded in `bin/kuda`.
+The command sends one Kuda source file, including the grammar tables, to
+standard output. Use `--platform` on the build command to cross-compile it.
+The normal `kuda bootstrap --json` fixed-point test remains separate.
+
+`kudac` has its own version and a smaller language subset. It supports
+`check`, `lint`, `verify`, `fmt` and `pkg`. Its `build input.kd output.c`
+command emits C23 for a subset of checked files. Passing `kudac check`
+does not guarantee that this emitter can lower a program. Use
+`kuda build --target=native` to produce an executable without a C compiler.
+
 ## Reproduce a Linux release
 
 Run `make release` in a clean Git checkout on Linux with the Go version in
@@ -98,9 +125,8 @@ the downloaded archive against its matching `.tar.gz.sha256` file with
 `sha256sum -c` before extraction. Compare the digest with a trusted release
 source. A checksum alone does not authenticate the publisher.
 
-Each archive includes a static, revision-stamped compiler ELF, library and
-compiler sources in `share/kuda`, examples, the license, build information
-and a manifest of file hashes. The release compiler is built from the Go
-implementation of Kuda. The included pure Kuda `kudac` sources implement a
-separate bootstrap compiler. The static CLI uses the software renderer.
+Each archive includes both compiler executables, a native receipt and
+provenance for `kudac`, library and compiler sources in `share/kuda`,
+examples, the license, build information and a manifest of file hashes.
+The revision-stamped static CLI uses the software renderer.
 For native Vulkan on Linux amd64, build the regular CLI with `make build`.

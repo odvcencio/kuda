@@ -5,8 +5,13 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io/fs"
+	"os"
 	"time"
 
+	"github.com/odvcencio/kuda/bootstrap/ddc"
+	"github.com/odvcencio/kuda/grammar"
+	"github.com/odvcencio/kuda/kudac"
 	"github.com/odvcencio/kuda/selfhost"
 )
 
@@ -15,11 +20,21 @@ func cmdBootstrap(args []string) (int, error) {
 	asJSON := fs.Bool("json", false, "output BootstrapReport as JSON")
 	keepDir := fs.String("keep-dir", "", "optional directory to retain stage1/2/3 artifacts")
 	skipParity := fs.Bool("skip-parser-parity", false, "skip 100/100 emit/c23parser CST parity check")
-	srcPath := fs.String("source", "", "override embedded selfhost/compiler.kd path")
+	srcPath := fs.String("source", "", "override selfhost/compiler.kd, or the kudac source directory with --emit-kudac")
+	emit := fs.Bool("emit-kudac", false, "print the pure Kuda compiler source with its grammar for kuda build")
 	if err := fs.Parse(args); err != nil {
 		return 2, err
 	}
 
+	if *emit {
+		if *asJSON || *keepDir != "" || *skipParity || fs.NArg() != 0 {
+			return 2, fmt.Errorf("usage: kuda bootstrap --emit-kudac [--source kudac/]")
+		}
+		if err := emitKudac(*srcPath); err != nil {
+			return 1, err
+		}
+		return 0, nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
@@ -60,6 +75,32 @@ func cmdBootstrap(args []string) (int, error) {
 		return 1, nil
 	}
 	return 0, nil
+}
+
+func emitKudac(path string) error {
+	var units fs.FS
+	if path != "" {
+		dir, err := os.OpenRoot(path)
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		units = dir.FS()
+	}
+	lang, err := grammar.Language()
+	if err != nil {
+		return err
+	}
+	blob, err := ddc.EncodeGTSV3Raw(lang)
+	if err != nil {
+		return err
+	}
+	src, err := kudac.DriverSource(units, blob)
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(src)
+	return err
 }
 
 func shortHash(h string) string {

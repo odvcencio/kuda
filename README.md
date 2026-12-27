@@ -34,13 +34,16 @@ Kuda is a Plan 9-flavoured, zero-GC systems, web, 3D, scientific, and formal-ver
 
 ## Quickstart (Multi-Platform CLI + Concurrency + Full-Stack Live Web)
 
-The [Linux distribution](docs/NATIVE.md) includes a static compiler ELF
-for amd64 or arm64. From the unpacked archive, compile with no external
-toolchain installed.
+The [Linux distribution](docs/NATIVE.md) ships two static executables for
+amd64 or arm64. Use `kuda` for full builds and `kudac` for the smaller
+Kuda-written compiler. Rebuild `kudac` with the included CLI and no external
+toolchain.
 
 ```sh
 ./bin/kuda run --target=native examples/hello_cell.kd
 ./bin/kuda build --target=native --platform=all --attest -o apps/ examples/hello_cell.kd
+./bin/kuda bootstrap --emit-kudac | ./bin/kuda build --target=native -o ./rebuilt-kudac -
+cmp bin/kudac ./rebuilt-kudac
 ```
 
 Use the following commands for a source installation and the hosted targets.

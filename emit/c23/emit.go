@@ -1730,8 +1730,24 @@ func stmtsEndWithReturn(stmts []ir.Stmt) bool {
 	if len(stmts) == 0 {
 		return false
 	}
-	switch stmts[len(stmts)-1].(type) {
+	switch last := stmts[len(stmts)-1].(type) {
 	case *ir.Return, *ir.Fail:
+		return true
+	case *ir.ArenaBlock:
+		return stmtsEndWithReturn(last.Body)
+	case *ir.RforkBlock:
+		return stmtsEndWithReturn(last.Body)
+	case *ir.If:
+		return stmtsEndWithReturn(last.Then) && stmtsEndWithReturn(last.Else)
+	case *ir.Switch:
+		if !stmtsEndWithReturn(last.Default) {
+			return false
+		}
+		for _, c := range last.Cases {
+			if !stmtsEndWithReturn(c.Body) {
+				return false
+			}
+		}
 		return true
 	default:
 		return false
@@ -2396,7 +2412,9 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		if err := e.emitStmts(b, s.Body, depth+1); err != nil {
 			return err
 		}
-		fmt.Fprintf(b, "%s    kd_arena_reset(&%s);\n", ind, arenaVar)
+		if !stmtsEndWithReturn(s.Body) {
+			fmt.Fprintf(b, "%s    kd_arena_reset(&%s);\n", ind, arenaVar)
+		}
 		fmt.Fprintf(b, "%s}\n", ind)
 		return nil
 

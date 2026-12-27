@@ -21,7 +21,11 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/kuda-release.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$dest" "$work/check" "$work/out"
 export GOOS=linux GOAMD64=v1 GOARM64=v8.0
-for arch in amd64 arm64; do
+other=arm64
+if [[ $host == arm64 ]]; then other=amd64; fi
+host_cli="$work/kuda-v$version-linux-$host/bin/kuda"
+kuda() { env -i HOME="$work/check" TMPDIR="$work/check" PATH="" "$host_cli" "$@"; }
+for arch in "$host" "$other"; do
     name=kuda-v$version-linux-$arch
     root=$work/$name
     mkdir -p "$root/bin" "$root/share/kuda" "$root/examples"
@@ -34,11 +38,26 @@ for arch in amd64 arm64; do
         amd64) grep -q 'X86-64' "$work/headers" ;;
         arm64) grep -q 'AArch64' "$work/headers" ;;
     esac || die "wrong architecture for $arch"
+    # The full CLI builds the Kuda-written compiler directly for both CPUs.
+    # A single source stream fixes the attested input name to <stdin>.
+    if [[ $arch == "$host" ]]; then
+        kuda bootstrap --emit-kudac >"$work/driver.kd"
+    fi
+    driver="$root/bin/kudac"
+    kuda build --target=native --platform="linux/$arch" --attest -o "$driver" - <"$work/driver.kd"
+    kuda verify-receipt "$driver" "$driver.slsa.json" --sbom "$driver.cdx.json"
+    readelf -lhWd "$driver" >"$work/driver-headers"
+    if grep -Eq 'INTERP|NEEDED' "$work/driver-headers"; then die "$arch kudac needs a shared library"; fi
+    case $arch in
+        amd64) grep -q 'X86-64' "$work/driver-headers" ;;
+        arm64) grep -q 'AArch64' "$work/driver-headers" ;;
+    esac || die "wrong architecture for $arch kudac"
     printf 'version %s\nrevision %s\ntoolchain %s\n' "$version" "$revision" "$(go env GOVERSION)" >"$root/BUILD"
     cp LICENSE "$root/"
     cp docs/NATIVE.md "$root/README.md"
     git archive "$revision" -- 'stdlib/*.kd' 'x/*.kd' 'kudac/*.kd' grammar/kuda.bin |
         tar -xf - -C "$root/share/kuda"
+    kuda bootstrap --emit-kudac --source "$root/share/kuda/kudac" | cmp "$work/driver.kd" -
     git archive "$revision" -- examples/hello_cell.kd examples/wc_script.kd \
         examples/kdgrep/main.kd examples/kdgrep/kuda.toml \
         'examples/workspace_demo/*.kd' examples/workspace_demo/kuda.toml |
@@ -62,7 +81,15 @@ for arch in amd64 arm64; do
         sha256sum --quiet -c SHA256SUMS
         [[ $arch == "$host" ]] || exit 0
         # No source tree, system compiler, assembler, linker or language runtime.
-        kuda() { env -i HOME="$work/check" TMPDIR="$work/check" PATH="" "$PWD/bin/kuda" "$@"; }
+        host_cli="$PWD/bin/kuda"
+        kudac() { env -i HOME="$work/check" TMPDIR="$work/check" PATH="" "$PWD/bin/kudac" "$@"; }
+        kudac check --json examples/hello_cell.kd
+        printf 'pkg answer\nfunc main() -> i32 { return 6 * 7 }\n' >"$work/check/answer.kd"
+        kudac build "$work/check/answer.kd" "$work/check/answer.c"
+        test -s "$work/check/answer.c" || die "empty kudac output"
+        kuda bootstrap --emit-kudac --source share/kuda/kudac |
+            kuda build --target=native -o "$work/check/kudac" -
+        cmp bin/kudac "$work/check/kudac"
         kuda version | grep -Fx "revision $revision"
         kuda check examples/hello_cell.kd
         kuda build --target=native --platform=all --attest -o "$work/check/apps/" examples/hello_cell.kd
