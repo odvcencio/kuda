@@ -30,6 +30,7 @@ const (
 	GpuOpBarrier
 	GpuOpCopyTextureToBuffer
 	GpuOpSetStencilReference
+	GpuOpWriteTextureAsset // 0x35: texture handle, asset ID, width, height
 )
 const (
 	GpuUsageMapRead      = 1
@@ -144,7 +145,7 @@ func ComputeCommandDigest(graphDigest [32]byte, canonicalCommands []byte) [32]by
 var gpuWords = [...]uint8{
 	0x10: 4, 5, 5, 6, 9, 9, 10, 2, 2,
 	0x20: 6, 2, 5, 5, 5, 1, 2, 4, 1, 5, 6, 3, 3, 7, 5, 3,
-	0x30: 5, 10, 5, 10, 2,
+	0x30: 5, 10, 5, 10, 2, 5,
 }
 
 func recordSize(op uint32) (uint64, uint64, error) {
@@ -367,7 +368,11 @@ func (b bulkReader) read(r *GPURecordV2) error {
 	return err
 }
 
-func decodeRecords(frame []byte, m *GraphManifest, l DeviceLimits) (*DecodedGPUFrameV2, error) {
+// Only the sealed x.scene3d mesh profile can request host pixels. As with
+// inline uploads the replay receipt also commits to the actual bytes.
+const meshAssetProfile = "\x76\xc1\x3d\x4c\x66\x28\x9a\x20\x6a\x00\x39\x19\x7c\x0e\xcc\x06\x02\x47\x57\x3e\x46\xa4\x5f\xc9\x19\x40\x4b\x18\x5f\x16\x80\x45"
+
+func decodeRecords(frame []byte, m *GraphManifest, l DeviceLimits, asset *RGBA8Asset) (*DecodedGPUFrameV2, error) {
 	if len(frame) < 96 || len(frame)%16 != 0 || uint64(len(frame)) > uint64(l.MaxFrameBytes) {
 		return nil, fmt.Errorf("invalid frame length")
 	}
@@ -389,6 +394,7 @@ func decodeRecords(frame []byte, m *GraphManifest, l DeviceLimits) (*DecodedGPUF
 	f := &DecodedGPUFrameV2{FrameReceipt: FrameReceipt{FrameID: leGPU.Uint64(frame[16:]), Epoch: u(24), GraphDigest: m.Digest}, Flags: u(12)}
 	br := bulkReader{bulk, frame[bulk:], make([]bool, u(44)/16)}
 	var resources uint32
+	var bound bool
 	for pos := uint64(96); pos < end; {
 		if pos+8 > end || len(f.Records) >= int(u(28)) {
 			return nil, &ReplayError{f.FrameID, uint32(pos), 0, "truncated or excess record"}
@@ -403,6 +409,19 @@ func decodeRecords(frame []byte, m *GraphManifest, l DeviceLimits) (*DecodedGPUF
 		if err := br.read(&r); err != nil {
 			return nil, &ReplayError{f.FrameID, r.Offset, op, err.Error()}
 		}
+		if op == GpuOpWriteTextureAsset {
+			w := r.Words
+			if bound || asset == nil || asset.ID == 0 || w[1] != asset.ID || w[2] != asset.Width || w[3] != asset.Height ||
+				w[2] == 0 || w[2] > 4096 || w[3] == 0 || w[3] > 4096 || uint64(len(asset.RGBA)) != 4*uint64(w[2])*uint64(w[3]) ||
+				f.Flags&GpuFrameSurface == 0 || string(f.GraphDigest[:]) != meshAssetProfile {
+				return nil, &ReplayError{f.FrameID, r.Offset, op, "missing or invalid RGBA8 mesh asset"}
+			}
+			r.Data = asset.RGBA
+			bound = true
+		}
+		if asset != nil && op == GpuOpWriteTexture {
+			return nil, &ReplayError{f.FrameID, r.Offset, op, "unexpected asset for inline texture"}
+		}
 		if op < 0x20 && op != GpuResRelease {
 			resources++
 		}
@@ -411,6 +430,9 @@ func decodeRecords(frame []byte, m *GraphManifest, l DeviceLimits) (*DecodedGPUF
 		}
 		f.Records = append(f.Records, r)
 		pos += size
+	}
+	if asset != nil && !bound {
+		return nil, fmt.Errorf("unexpected RGBA8 asset")
 	}
 	for i, used := range br.used {
 		if !used && !zeroGPU(br.data[i*16:i*16+16]) {
@@ -911,7 +933,7 @@ func (v *gpuValidation) command(r GPURecordV2, c, data, depth []uint32) error {
 	if v.retiring {
 		return fmt.Errorf("command after retirement")
 	}
-	if op < 0x20 || op == GpuOpWriteTexture || op == GpuOpWriteBuffer {
+	if op < 0x20 || op == GpuOpWriteTexture || op == GpuOpWriteBuffer || op == GpuOpWriteTextureAsset {
 		if v.idle {
 			return fmt.Errorf("late resource or upload")
 		}
@@ -919,7 +941,14 @@ func (v *gpuValidation) command(r GPURecordV2, c, data, depth []uint32) error {
 			return v.create(r, c, data)
 		}
 		c[0] = v.logical(w[0])
-		if op == GpuOpWriteTexture {
+		if op == GpuOpWriteTextureAsset {
+			// Only a fresh, single-layer mesh atlas may receive the upload.
+			t := v.created[w[0]]
+			if t == nil || t.op != GpuResTexture || t.w[1] != w[2] || t.w[2] != w[3] || t.w[3] != 1 ||
+				t.w[4] != GpuFormatRGBA8 || t.w[5] != GpuTextureCopyDst|GpuTextureBinding || t.w[6] != 1 || t.w[7] != 1 {
+				return fmt.Errorf("invalid mesh atlas texture")
+			}
+		} else if op == GpuOpWriteTexture {
 			if err := v.transfer(w, false); err != nil {
 				return err
 			}
@@ -1082,7 +1111,7 @@ func (v *gpuValidation) validate() error {
 	for _, r := range v.f.Records {
 		c := append([]uint32(nil), r.Words...)
 		var data []uint32
-		upload := r.Opcode == GpuResShader || r.Opcode == GpuOpWriteBuffer || r.Opcode == GpuOpWriteTexture
+		upload := r.Opcode == GpuResShader || r.Opcode == GpuOpWriteBuffer || r.Opcode == GpuOpWriteTexture || r.Opcode == GpuOpWriteTextureAsset
 		if !upload {
 			data = gpuReadWords(r.Data)
 		}
@@ -1113,7 +1142,7 @@ func DecodeAndValidateGPUFrameV2(frame []byte, m *GraphManifest, l DeviceLimits)
 	if l == (DeviceLimits{}) {
 		l = DefaultDeviceLimits()
 	}
-	f, err := decodeRecords(frame, m, l)
+	f, err := decodeRecords(frame, m, l, nil)
 	if err != nil {
 		return nil, err
 	}

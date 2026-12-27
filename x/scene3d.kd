@@ -673,6 +673,9 @@ const MeshOpaque: u32 = 0
 const MeshAlpha: u32 = 1
 const MeshIndexUint16: u32 = 0
 const MeshIndexUint32: u32 = 1
+// Widths use at most 13 bits. With this flag the pixel section contains
+// one nonzero host asset ID instead of inline RGBA8.
+const meshAtlasAsset: u32 = 0x80000000
 
 @wire(size = 16, align = 4)
 @derive(Wire)
@@ -706,17 +709,33 @@ func atlasBytes(width: u32, height: u32, w: u32, h: u32) -> usize {
     return (4*w*h) as usize
 }
 
-func ScenePutMeshSurface(mut b: []mut u8, p: usize, width: u32, height: u32, w: u32, h: u32, rgba: []u8) -> usize {
-    let n = atlasBytes(width, height, w, h)
-    if p < @sizeof(SceneSyncHeader) || p > SceneMaxPacketBytes || p%4 != 0 || n == 0 || n != rgba.len { return 0; }
+func meshSurface(mut b: []mut u8, p: usize, width: u32, height: u32, w: u32, h: u32, n: usize) -> usize {
+    if p < @sizeof(SceneSyncHeader) || p > SceneMaxPacketBytes || p%4 != 0 { return 0; }
     let start = p+@sizeof(MeshSurface)
     if start+n > b.len || start+n > SceneMaxPacketBytes { return 0; }
     put(b, p, width)
     put(b, p+4, height)
     put(b, p+8, w)
     put(b, p+12, h)
+    return start
+}
+
+func ScenePutMeshSurface(mut b: []mut u8, p: usize, width: u32, height: u32, w: u32, h: u32, rgba: []u8) -> usize {
+    let n = atlasBytes(width, height, w, h)
+    if n == 0 || n != rgba.len { return 0; }
+    let start = meshSurface(b, p, width, height, w, h, n)
+    if start == 0 { return 0; }
     blit(b, start, rgba)
     return start+n
+}
+
+// Supply the matching RGBA8 bytes to the player on this snapshot only.
+func ScenePutMeshSurfaceAsset(mut b: []mut u8, p: usize, width: u32, height: u32, w: u32, h: u32, id: u32) -> usize {
+    if id == 0 || atlasBytes(width, height, w, h) == 0 { return 0; }
+    let start = meshSurface(b, p, width, height, w | meshAtlasAsset, h, 4)
+    if start == 0 { return 0; }
+    put(b, start, id)
+    return start+4
 }
 
 func validMesh(vertices: []u8, indices: []u8, format: u32) -> bool {
@@ -755,9 +774,16 @@ func ScenePutMesh(mut b: []mut u8, p: usize, obj: u32, vertices: []u8, format: u
 // frame storage belong to the caller and may be overwritten after submit.
 func stageMeshes(mut meta: []mut u8, packet: []u8, start: usize, objects: usize) -> bool {
     if start+@sizeof(MeshSurface) > packet.len { return false; }
-    let n = atlasBytes(word(packet, start), word(packet, start+4), word(packet, start+8), word(packet, start+12))
+    let encoded = word(packet, start+8)
+    let n = atlasBytes(word(packet, start), word(packet, start+4), encoded & 0x7fffffff, word(packet, start+12))
     if n == 0 { return false; }
-    var p = start+@sizeof(MeshSurface)+n
+    var p = start+@sizeof(MeshSurface)
+    if (encoded & meshAtlasAsset) != 0 {
+        if p+4 > packet.len || word(packet, p) == 0 { return false; }
+        p = p+4
+    } else {
+        p = p+n
+    }
     for i in 0..objects {
         if p+@sizeof(MeshSync) > packet.len { return false; }
         if word(packet, p) != (i as u32)+1 { return false; }
@@ -802,14 +828,20 @@ const meshIndexBase: u32 = 0x10091
 func meshResources(mut b: []mut u8, packet: []u8, start: usize, objects: usize, meta: []u8) {
     GpuResShader(b, shaderHandle, 1, SceneMeshShader())
     GpuResBuffer(b, uniformHandle, 256*(objects as u32), 72)
-    let w = word(packet, start+8)
+    let encoded = word(packet, start+8)
+    let w = encoded & 0x7fffffff
     let h = word(packet, start+12)
     let pixels = start+@sizeof(MeshSurface)
     var p = pixels+((w*h*4) as usize)
     GpuResTexture(b, textureHandle, w, h, 1, 6)
     GpuResTextureView(b, viewHandle, textureHandle, 1)
     GpuResSampler(b, samplerHandle, 1, 0)
-    GpuOpWriteTexture(b, textureHandle, w, h, 4*w, packet[pixels..p])
+    if (encoded & meshAtlasAsset) != 0 {
+        p = pixels+4
+        record(b, 0x35, 4, textureHandle, word(packet, pixels), w, h, 0)
+    } else {
+        GpuOpWriteTexture(b, textureHandle, w, h, 4*w, packet[pixels..p])
+    }
     GpuResTexture(b, depthHandle, word(packet, start), word(packet, start+4), 5, 16)
     GpuResTextureView(b, depthView, depthHandle, 5)
     for i in 0..4 {
@@ -890,6 +922,8 @@ func SceneEncodeMeshFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) 
         if !stageMeshes(state[3072..4096], packet, start, objects as usize) { return 0; }
         // Shared descriptors plus three buffers and two static uploads per mesh.
         commands = commands+528+120*(objects as usize)
+        // A 24-byte asset reference replaces a 48-byte inline write.
+        if (word(packet, start+8) & meshAtlasAsset) != 0 { commands = commands-24; }
         if word(old, 16) != 0 { flags = 5; }
     }
     if !GpuBeginFrameV2(b, commands, frameID(next), epoch, flags, SceneMeshDigest()) { return 0; }

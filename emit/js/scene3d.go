@@ -114,12 +114,13 @@ export async function createScene(cfg = {}) {
   // Reserve fresh pages above static data and the module's arena at startup.
   const base = memory.grow(49)*65536, input = base+65536, output = input+1048576;
   const slice = (p,n) => (BigInt(n)<<32n)|BigInt(p);
-  const state = slice(base,4096), frame = slice(output,2097152);
+  const state = slice(base,4096), staged = slice(base+4096,4096), frame = slice(output,2097152);
+  let header = new DataView(memory.buffer);
   const player = createGPUPlayer(cfg);
   let pending = false, closed = false;
   return {
     memory,
-    async frame(packet) {
+    async frame(packet,asset) {
       if (pending || closed) throw Error("scene busy or closed");
       pending = true;
       try {
@@ -127,10 +128,17 @@ export async function createScene(cfg = {}) {
         const len = src?.byteLength || 0;
         if (len>1048576) throw RangeError("scene packet too large");
         if (len) new Uint8Array(memory.buffer,input,len).set(src);
-        const n = scene_frame(state,slice(input,len),frame) >>> 0;
+        // A mesh snapshot can pass WASM validation before its external
+        // asset is checked. Commit the spare state bank only after replay.
+        if (header.buffer !== memory.buffer) header = new DataView(memory.buffer);
+        const stage = asset !== undefined || (len>=48 && src[4]===2 &&
+          header.getUint32(input+16,true)!==header.getUint32(base+16,true));
+        if (stage) new Uint8Array(memory.buffer).copyWithin(base+4096,base,base+4096);
+        const n = scene_frame(stage ? staged : state,slice(input,len),frame) >>> 0;
         if (!n || n>2097152) throw Error("invalid scene packet or frame");
-        const result = await player.replay(new Uint8Array(memory.buffer).subarray(output,output+n));
+        const result = await player.replayWithTextureAsset(new Uint8Array(memory.buffer).subarray(output,output+n),asset);
         if (result !== n) throw Error("KGPU replay failed ("+result+")");
+        if (stage) new Uint8Array(memory.buffer).copyWithin(base,base+4096,base+8192);
         return n;
       } finally { pending = false; }
     },

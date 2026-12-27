@@ -107,7 +107,7 @@ func TestSceneMeshInterop(t *testing.T) {
 	}
 	le := binary.LittleEndian
 	var packets [][]byte
-	for _, size := range []int{1284, 144, 1284, 144} {
+	for _, size := range []int{1284, 144, 1284, 144, 1280, 144, 1280, 144} {
 		if len(raw) < size || int(le.Uint32(raw[40:])) != size || le.Uint32(raw[4:]) != 2 {
 			t.Fatalf("expected %d bytes of KSCN v2, %d available", size, len(raw))
 		}
@@ -153,7 +153,8 @@ func TestSceneMeshInterop(t *testing.T) {
 	if len(out) != 0 {
 		t.Fatal("extra native frame data")
 	}
-	checkMeshFrames(t, dir, frames)
+	checkMeshFrames(t, dir, frames[:4])
+	checkMeshAssets(t, frames)
 	t.Run("browser", func(t *testing.T) {
 		node, err := exec.LookPath("node")
 		if err != nil {
@@ -219,7 +220,16 @@ func meshCases(packets [][]byte) []meshCase {
 	cases = append(cases, meshCase{"short replacement", reset, 1024, false},
 		meshCase{"old epoch still live", delta, capacity, true}, meshCase{"reset", reset, capacity, true})
 	bad("stale epoch", next, 16, 1)
-	return append(cases, meshCase{"new delta", next, capacity, true})
+	cases = append(cases, meshCase{"new delta", next, capacity, true})
+	bad("asset zero ID", packets[4], surface+16, 0)
+	bad("asset empty width", packets[4], surface+8, 0x80000000)
+	bad("asset width exceeds limit", packets[4], surface+8, 0x80001001)
+	bad("asset height exceeds limit", packets[4], surface+12, 4097)
+	bad("asset invalid mesh", packets[4], surface+20+4, 0)
+	for _, packet := range packets[4:] {
+		cases = append(cases, meshCase{"asset", packet, capacity, true})
+	}
+	return cases
 }
 
 func checkMeshFrames(t *testing.T, dir string, frames [][]byte) {
@@ -288,8 +298,12 @@ const meshServer = `
 int main(int argc, char **argv) {
     uint8_t state[4096] = {0}, packet[2048], frame[16384];
     if (argc == 1) {
-        for (unsigned i=0; i<4; i++) {
-            size_t n = mesh_packet((kd_slice_mut_u8){packet,sizeof packet},i+1,i/2+1,i%2==0);
+        kd_slice_mut_u8 buffer = {packet,sizeof packet};
+        if (mesh_asset_packet(buffer,1,1,0,4096,1) || mesh_asset_packet(buffer,1,1,2048,4097,1)
+            || mesh_asset_packet(buffer,1,1,2048,4096,0)) return 4;
+        for (unsigned i=0; i<8; i++) {
+            size_t n = i>=4 && i%2==0 ? mesh_asset_packet(buffer,i+1,i/2+1,2048,4096,i+21)
+                                     : mesh_packet(buffer,i+1,i/2+1,i%2==0);
             if (!n || write(1,packet,n) != n) return 1;
         }
         return 0;
@@ -316,7 +330,7 @@ const wasm = readFileSync("mesh.wasm"), trace = readFileSync("mesh.trace");
 const {instance:{exports:x}} = await WebAssembly.instantiate(wasm);
 const slice = (p,n) => BigInt(p)|(BigInt(n)<<32n);
 const base = x.memory.grow(1)*65536, input = base+4096, output = base+8192;
-const bytes = new Uint8Array(x.memory.buffer), packets = [], expected = [];
+const bytes = new Uint8Array(x.memory.buffer), packets = [], expected = [], encoded = [];
 for (let p=0; p<trace.length;) {
   const size = trace.readUInt32LE(p), capacity = trace.readUInt32LE(p+4), n = trace.readUInt32LE(p+8);
   const packet = trace.subarray(p+12,p+12+size);
@@ -328,11 +342,14 @@ for (let p=0; p<trace.length;) {
   if (n) {
     assert.ok(trace.subarray(p,p+n).equals(bytes.subarray(output,output+n)),"frame at "+p);
     packets.push(packet);
+    encoded.push(trace.subarray(p,p+n));
     expected.push(n);
   }
   p += n;
 }
-assert.equal(packets.length,4);
+assert.equal(packets.length,8);
+assert.ok(expected[4]<expected[0] && expected[4]===expected[6]);
+assert.equal(expected[5],expected[1]);
 
 // Exercise the shipped loader, pipeline builder and WebGPU replay path.
 const layouts=[], writes=[], draws=[], destroyed=[];
@@ -437,4 +454,99 @@ for(let i=0;i<4;i++){
 scene.close();
 assert.equal(submits,4);
 assert.equal(destroyed.length,24);assert.equal(new Set(destroyed).size,24);
+
+// The asset is deliberately a view of a larger host allocation. Only the
+// selected 32 MiB may reach the queue, with no staging in WASM memory.
+const backing = new Uint8Array(32*1024*1024+18), rgba = backing.subarray(9,-9);
+rgba[0]=17; rgba[rgba.length-1]=93;
+const asset = {id:25,width:2048,height:4096,rgba}, replacement = {...asset,id:27};
+const uploads=[], errors=[];
+let lose, devicesClosed=0;
+const recording = () => ({...device,
+  destroy(){ devicesClosed++; },
+  lost:new Promise(resolve=>{lose=resolve;}),
+  queue:{...device.queue,writeTexture(dst,data,layout,size){
+    assert.equal(dst.texture.format,"rgba8unorm");
+    assert.deepEqual(dst.texture.size,[2048,4096,1]);
+    assert.deepEqual(size,[2048,4096,1]);
+    assert.deepEqual(layout,{bytesPerRow:8192,rowsPerImage:4096});
+    assert.equal(data,rgba);
+    assert.equal(data.byteOffset,9);
+    assert.equal(data.byteLength,32*1024*1024);
+    assert.deepEqual([data[0],data.at(-1)],[17,93]);
+    uploads.push(dst.texture);
+  }}
+});
+const open = () => createScene({wasm,gpuDevice:recording(),gpuContext,onGPUError:e=>errors.push(e)});
+const adapter = {requestDevice:async()=>recording()};
+Object.defineProperty(globalThis,"navigator",{configurable:true,value:{gpu:{requestAdapter:async()=>adapter}}});
+const retained = await createScene({wasm,gpuContext,onGPUError:e=>errors.push(e)});
+const memorySize = retained.memory.buffer.byteLength;
+const reject = (packet,a) => assert.rejects(retained.frame(packet,a),/KGPU replay failed/);
+await reject(packets[0],asset);
+for(const bad of [undefined,{...asset,id:0},{...asset,id:27},{...asset,width:4096,height:2048},
+                  {...asset,rgba:rgba.subarray(1)},{...asset,rgba:backing},{...asset,rgba:null}]) {
+  await reject(packets[4],bad);
+}
+assert.equal(uploads.length,0);
+assert.equal(submits,4);
+assert.equal(await retained.frame(packets[4],asset),expected[4]);
+assert.equal(uploads.length,1);
+await reject(packets[6],asset);
+await reject(packets[5],asset);
+assert.ok(!destroyed.includes(uploads[0]));
+writes.length=0;
+assert.equal(await retained.frame(packets[5]),expected[5]);
+assert.deepEqual(writes,[[160,80,80]]);
+assert.equal(uploads.length,1);
+assert.equal(await retained.frame(packets[6],replacement),expected[6]);
+assert.equal(uploads.length,2);
+assert.ok(destroyed.includes(uploads[0]));
+assert.equal(retained.memory.buffer.byteLength,memorySize);
+lose("lost");
+await Promise.resolve();
+assert.deepEqual(errors,["lost"]);
+assert.ok(destroyed.includes(uploads[1]));
+await reject(packets[7]);
+retained.close();
+assert.equal(devicesClosed,1);
+
+// Device loss requires a new player and a full snapshot. Existing pixels
+// may be borrowed again without shipping them over either packet stream.
+const recovered = await open();
+assert.equal(await recovered.frame(packets[6],replacement),expected[6]);
+assert.equal(await recovered.frame(packets[7]),expected[7]);
+assert.equal(uploads.length,3);
+recovered.close();
+assert.equal(devicesClosed,1); // The caller owns the replacement device.
+assert.ok(destroyed.includes(uploads[2]));
+assert.equal(new Set(destroyed).size,destroyed.length);
+
+// Exercise the raw player with recomputed CRCs and no previous epoch.
+const player=createGPUPlayer({gpuDevice:recording(),gpuContext,onGPUError:e=>errors.push(e)});
+const snapshot=Uint8Array.from(encoded[4]), header=new DataView(snapshot.buffer);
+header.setUint32(12,1,true);
+const corrupt = (offset,value) => {
+  const bad=snapshot.slice(), dv=new DataView(bad.buffer);
+  dv.setUint32(offset,value,true);
+  dv.setUint32(56,gpuCRC32C(bad),true);
+  assert.equal(player.replayWithTextureAsset(bad,asset),-22);
+};
+corrupt(64,0);
+for(let p=96;p<96+header.getUint32(36,true);p+=header.getUint32(p+4,true)){
+  const op=header.getUint32(p,true);
+  if(op===21 && header.getUint32(p+24,true)===1) corrupt(p+12,1024);
+  if(op===53) {
+    corrupt(p+12,0);
+    corrupt(p+16,0xffffffff);
+    corrupt(p+20,0);
+  }
+}
+assert.equal(uploads.length,3);
+header.setUint32(56,gpuCRC32C(snapshot),true);
+assert.equal(player.replayWithTextureAsset(snapshot,asset),snapshot.length);
+player.close();
+assert.equal(uploads.length,4);
+assert.equal(devicesClosed,1);
+assert.ok(destroyed.includes(uploads[3]));
 `

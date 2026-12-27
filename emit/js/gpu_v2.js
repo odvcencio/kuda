@@ -32,7 +32,7 @@ const validateGpuV2Header = (bytes) => {
 
 // Inspect all records and spans before acquiring a device. Only copy small
 // descriptors. Shader and upload data remain views of the original frame.
-function decodeKGPU(bytes) {
+function decodeKGPU(bytes,asset) {
   if (!validateGpuV2Header(bytes)) throw Error("invalid KGPU header or CRC32C");
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const u = p => dv.getUint32(p, true);
@@ -52,11 +52,11 @@ function decodeKGPU(bytes) {
     return bytes.subarray(p,p+n);
   };
   const counts = {16:3,17:4,18:4,19:5,20:8,21:8,22:9,23:1,24:1,
-                  32:5,33:1,34:4,35:4,36:4,37:0,40:0,41:4,42:5,48:4,49:9};
+                  32:5,33:1,34:4,35:4,36:4,37:0,40:0,41:4,42:5,48:4,49:9,53:4};
   if (u(28)>65536 || u(48)>4096 || u(52)>65535) throw Error("KGPU limits");
   zero(end,bulk);
   const records = [];
-  let passes = 0, resources = 0, pass = false, surface = 0;
+  let passes = 0, resources = 0, pass = false, surface = 0, bound = false;
   for (let p = 96; p < end;) {
     const op = u(p), n = counts[op], size = Math.ceil((8+n*4)/8)*8;
     if (n === undefined || p+size>end || u(p+4)!==size || records.length>=u(28)) throw Error("invalid KGPU record");
@@ -69,7 +69,26 @@ function decodeKGPU(bytes) {
       surface = w[0];
     }
     if (op === 17 || op === 48) data = span(w[2],w[3]);
-    if (op === 49) data = span(w[7],w[8]);
+    if (op === 49) {
+      if (asset !== undefined) throw Error("unexpected asset for inline texture");
+      data = span(w[7],w[8]);
+    }
+    if (op === 53) {
+      // x.scene3d.SceneMeshDigest, as little-endian words. Only one
+      // newly created, tightly packed RGBA8 atlas is allowed per epoch.
+      const profile = [0x4c3dc176,0x209a2866,0x1939006a,0x06cc0e7c,
+                       0x3e574702,0xc95fa446,0x184b4019,0x4580165f];
+      const [handle,id,width,height] = w;
+      const tex = records.find(r=>r.op===21 && r.w[0]===handle)?.w;
+      data = asset?.rgba;
+      if (bound || !id || asset?.id!==id || asset.width!==width || asset.height!==height ||
+          !width || width>4096 || !height || height>4096 || !ArrayBuffer.isView(data) ||
+          data.BYTES_PER_ELEMENT!==1 || data.byteLength!==4*width*height ||
+          !(u(12)&1) || !profile.every((word,i)=>u(64+4*i)===word) ||
+          !tex || tex[1]!==width || tex[2]!==height || tex[3]!==1 || tex[4]!==1 ||
+          tex[5]!==6 || tex[6]!==1 || tex[7]!==1) throw Error("invalid RGBA8 mesh asset");
+      bound = true;
+    }
     if (op === 19) data = span(w[4],w[3]*24);
     if (op === 34) data = span(w[3],w[2]*4);
     if (op === 32) {
@@ -88,6 +107,7 @@ function decodeKGPU(bytes) {
     records.push({op,w,data,depth});
     p += size;
   }
+  if (asset !== undefined && !bound) throw Error("unexpected RGBA8 asset");
   if (records.length !== u(28) || records.at(-1)?.op !== 40 || passes !== u(48) ||
       resources !== u(52) || !!surface !== !!(u(12)&1)) throw Error("invalid KGPU counts");
   for (let i = 0; i < used.length; i++) if (!used[i]) zero(bulk+i*16,bulk+i*16+16);
@@ -226,6 +246,8 @@ function createGPUPlayer(cfg = {}) {
       case 48: device.queue.writeBuffer(get(h),a,data); break;
       case 49: device.queue.writeTexture({texture:get(h),mipLevel:a,origin:[0,0,b]},data,
                  {bytesPerRow:e,rowsPerImage:g},[c,d,1]); break;
+      case 53: device.queue.writeTexture({texture:get(h)},data,
+                 {bytesPerRow:4*b,rowsPerImage:c},[b,c,1]); break;
       case 32: {
         encoder ||= device.createCommandEncoder();
         const colorAttachments = [];
@@ -263,18 +285,19 @@ function createGPUPlayer(cfg = {}) {
     }
   }
 
-  function replay(bytes,meta) {
+  function replay(bytes,meta,asset) {
     if (closed || lost || busy) return -5;
     let frame;
-    try { frame = decodeKGPU(bytes); } catch { return -22; }
+    try { frame = decodeKGPU(bytes,asset); } catch { return -22; }
     const change = epoch !== undefined && frame.epoch > epoch;
+    if (asset !== undefined && last >= 0n && !change && !transition) return -22;
     if (frame.id <= last || frame.epoch < epoch || (change !== frame.reset && !transition)) return -22;
     if (!device) {
       ready ||= acquire().catch(error => { failed(error); throw error; });
       // Synchronous capability writers retry once ready. Never hold a borrowed
       // WASM view across an await on their behalf.
       if (meta) { ready.catch(()=>{}); return -11; }
-      return ready.then(()=>replay(bytes));
+      return ready.then(()=>replay(bytes,undefined,asset));
     }
     busy = true;
     try {
@@ -293,6 +316,7 @@ function createGPUPlayer(cfg = {}) {
   }
   return {
     replay,
+    replayWithTextureAsset(bytes,asset) { return replay(bytes,undefined,asset); },
     get ready() { return ready; },
     mount(dev) {
       if (closed || busy || ready || live.size) throw Error("GPU player in use");

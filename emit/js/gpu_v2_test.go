@@ -83,6 +83,7 @@ func TestGPUV2ConstantsMatchGfx3d(t *testing.T) {
 		{"GpuOpBarrier", js.GpuOpBarrier, gfx3d.GpuOpBarrier},
 		{"GpuOpCopyTextureToBuffer", js.GpuOpCopyTextureToBuffer, gfx3d.GpuOpCopyTextureToBuffer},
 		{"GpuOpSetStencilReference", js.GpuOpSetStencilReference, gfx3d.GpuOpSetStencilReference},
+		{"GpuOpWriteTextureAsset", js.GpuOpWriteTextureAsset, gfx3d.GpuOpWriteTextureAsset},
 	} {
 		if c.got != c.want {
 			t.Errorf("%s = %#x, gfx3d = %#x", c.name, c.got, c.want)

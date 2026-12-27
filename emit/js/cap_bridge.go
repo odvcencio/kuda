@@ -78,6 +78,7 @@ const (
 	GpuOpBarrier             = 0x32
 	GpuOpCopyTextureToBuffer = 0x33
 	GpuOpSetStencilReference = 0x34
+	GpuOpWriteTextureAsset   = 0x35
 )
 
 // CollectCapabilities determines the minimal Plan 9 browser capability mask required
