@@ -92,6 +92,77 @@ func compileProjectTargetLocked(path string, target ir.Target, disableCache, loc
 	return pkg.CompileProject(path, opts)
 }
 
+type emitPrepOptions struct {
+	MIROpt   bool
+	OptDCE   bool
+	ProofOpt bool
+}
+
+type emitPrepResult struct {
+	ProofOpt  *verify.ProofOptResult
+	ConstTime *verify.ConstTimeReport
+	Summary   string
+}
+
+func formatConstTimeError(rep *verify.ConstTimeReport) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "constant-time verification failed (%d violation(s)):", len(rep.Violations))
+	for _, v := range rep.Violations {
+		fmt.Fprintf(&b, "\n  %s [%s] %s: %s", v.Code, v.Kind, v.Func, v.Detail)
+	}
+	return fmt.Errorf("%s", b.String())
+}
+
+// prepareModuleForEmit applies the unified build/run optimization and safety pipeline:
+// pre-opt constant-time check (when any function is secret/constant-time annotated),
+// proof-guided optimization (--proof-opt) or default-on safe MIR optimization (ir.OptimizeModule),
+// and post-opt constant-time verification so optimization can never introduce KD4401 violations.
+func prepareModuleForEmit(mod *ir.Module, opts emitPrepOptions) (emitPrepResult, error) {
+	var res emitPrepResult
+	if mod == nil {
+		return res, fmt.Errorf("prepareModuleForEmit: nil module")
+	}
+	preCT, err := verify.VerifyConstantTime(mod)
+	if err != nil {
+		return res, err
+	}
+	if !preCT.Passed {
+		return res, formatConstTimeError(preCT)
+	}
+	res.ConstTime = preCT
+
+	var parts []string
+	if opts.ProofOpt {
+		pr, perr := verify.OptimizeWithContractProofs(mod, ir.OptOptions{EnableDCE: opts.OptDCE})
+		if perr != nil {
+			return res, fmt.Errorf("proof-opt failed: %w", perr)
+		}
+		res.ProofOpt = pr
+		parts = append(parts, fmt.Sprintf("proof_opt=elided:%d,pruned:%d,folded:%d,stmts:%d,funcs:%d",
+			len(pr.Hints), len(pr.PrunedGuards), pr.Stats.FoldedExprs, pr.Stats.EliminatedStmts, pr.Stats.EliminatedFuncs))
+	} else if opts.MIROpt {
+		st := ir.OptimizeModule(mod, ir.OptOptions{EnableDCE: opts.OptDCE})
+		parts = append(parts, fmt.Sprintf("mir_opt=passes:%d,folded:%d,pruned:%d,stmts:%d,funcs:%d,copies:%d",
+			st.Passes, st.FoldedExprs, st.PrunedBranches, st.EliminatedStmts, st.EliminatedFuncs, st.PropagatedCopies))
+	}
+
+	if opts.ProofOpt || opts.MIROpt {
+		postCT, perr := verify.VerifyConstantTime(mod)
+		if perr != nil {
+			return res, perr
+		}
+		if !postCT.Passed {
+			return res, formatConstTimeError(postCT)
+		}
+		res.ConstTime = postCT
+	}
+	if res.ConstTime != nil && res.ConstTime.CheckedFuncs > 0 {
+		parts = append(parts, fmt.Sprintf("ct=checked:%d,ok", res.ConstTime.CheckedFuncs))
+	}
+	res.Summary = strings.Join(parts, " ")
+	return res, nil
+}
+
 func cmdBuild(args []string) error {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	targetStr := fs.String("target", "c23", "compilation target: c23, gopkg, wasm32, js")
@@ -102,7 +173,8 @@ func cmdBuild(args []string) error {
 	diffOpt := fs.Bool("diff-opt", false, "run ftlc --diff-opt (-O0 vs -O3) differential check for c23")
 	noCache := fs.Bool("no-cache", false, "disable .kuda/cache/ incremental build cache")
 	locked := fs.Bool("locked", false, "fail closed unless kuda.lock matches all sources, manifests, and stdlib (KD5010)")
-	mirOpt := fs.Bool("mir-opt", false, "run pure deterministic Typed MIR optimizer (ir.OptimizeModule) before emission")
+	mirOpt := fs.Bool("mir-opt", true, "run pure deterministic Typed MIR optimizer (ir.OptimizeModule) before emission (default: true)")
+	noMIROpt := fs.Bool("no-mir-opt", false, "disable default Typed MIR optimizer (ir.OptimizeModule) before emission")
 	optDCE := fs.Bool("opt-dce", false, "enable call-graph dead-function elimination with --mir-opt")
 	proofOpt := fs.Bool("proof-opt", false, "run proof-guided bounds/div0/overflow elision (verify.OptimizeWithContractProofs) and stamp receipt")
 	profileStr := fs.String("profile", "", "optional build profile: freestanding (zero-libc ELF + stack/no-panic/WCET analysis)")
@@ -145,32 +217,29 @@ func cmdBuild(args []string) error {
 	if strings.TrimSpace(*emitABIStr) != "" {
 		return buildEmitABI(inFile, *outPath, *emitABIStr, *noCache, *locked)
 	}
+	prepOpts := emitPrepOptions{
+		MIROpt:   *mirOpt && !*noMIROpt,
+		OptDCE:   *optDCE,
+		ProofOpt: *proofOpt,
+	}
 	if s := strings.ToLower(strings.TrimSpace(*profileStr)); s != "" {
 		if s != "freestanding" {
 			return fmt.Errorf("unknown --profile=%q (expected freestanding)", *profileStr)
 		}
-		return buildFreestandingProfile(inFile, *outPath, *optLevel, *noCache, *locked, *proofOpt, *optDCE)
+		return buildFreestandingProfile(inFile, *outPath, *optLevel, *noCache, *locked, prepOpts)
 	}
 
 	t0 := time.Now()
 	var lastProofOpt *verify.ProofOptResult
-	applyMIROpt := func(mod *ir.Module) string {
-		if *proofOpt {
-			pr, perr := verify.OptimizeWithContractProofs(mod, ir.OptOptions{EnableDCE: *optDCE})
-			if perr != nil {
-				fmt.Fprintf(os.Stderr, "proof-opt failed: %v\n", perr)
-				return " proof_opt=ERROR:" + perr.Error()
-			}
-			lastProofOpt = pr
-			return fmt.Sprintf(" proof_opt=elided:%d,pruned:%d,folded:%d,stmts:%d,funcs:%d",
-				len(pr.Hints), len(pr.PrunedGuards), pr.Stats.FoldedExprs, pr.Stats.EliminatedStmts, pr.Stats.EliminatedFuncs)
+	applyPrep := func(mod *ir.Module) (string, error) {
+		pr, perr := prepareModuleForEmit(mod, prepOpts)
+		if perr != nil {
+			return "", perr
 		}
-		if !*mirOpt {
-			return ""
+		if pr.ProofOpt != nil {
+			lastProofOpt = pr.ProofOpt
 		}
-		st := ir.OptimizeModule(mod, ir.OptOptions{EnableDCE: *optDCE})
-		return fmt.Sprintf(" mir_opt=passes:%d,folded:%d,pruned:%d,stmts:%d,funcs:%d,copies:%d",
-			st.Passes, st.FoldedExprs, st.PrunedBranches, st.EliminatedStmts, st.EliminatedFuncs, st.PropagatedCopies)
+		return pr.Summary, nil
 	}
 	stampProofReceipt := func(recPath string) error {
 		if lastProofOpt == nil || recPath == "" {
@@ -210,8 +279,12 @@ func cmdBuild(args []string) error {
 		var hits []string
 		for _, name := range wsRes.Order {
 			mod := wsRes.Modules[name]
-			if *mirOpt {
-				optSummary.WriteString(" " + name + ":" + strings.TrimSpace(applyMIROpt(mod)))
+			note, perr := applyPrep(mod)
+			if perr != nil {
+				return fmt.Errorf("workspace member %s: %w", name, perr)
+			}
+			if note != "" {
+				optSummary.WriteString(" " + name + ":" + note)
 			}
 			if wsRes.CacheHits[name] {
 				hits = append(hits, name)
@@ -254,11 +327,12 @@ func cmdBuild(args []string) error {
 		if err != nil {
 			return err
 		}
-		if note := applyMIROpt(mod); note != "" {
-			if strings.Contains(note, "proof_opt=ERROR:") {
-				return fmt.Errorf("%s", strings.TrimSpace(note))
-			}
-			fmt.Println(strings.TrimSpace(note))
+		note, perr := applyPrep(mod)
+		if perr != nil {
+			return perr
+		}
+		if note != "" {
+			fmt.Println(note)
 		}
 		stem := proj.Manifest.Package.Name
 		switch target {
@@ -276,7 +350,7 @@ func cmdBuild(args []string) error {
 					}
 					rp = op + ".kdreceipt.json"
 				}
-				_ = stampProofReceipt(rp)
+				return stampProofReceipt(rp)
 			}
 			return err
 		case ir.TargetGoPkg:
@@ -297,96 +371,84 @@ func cmdBuild(args []string) error {
 
 	switch target {
 	case ir.TargetC23:
-		if useMultiPlatform {
-			mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetC23)
-			if err != nil {
-				if len(diags) > 0 {
-					return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
-				}
-				return err
-			}
-			if note := applyMIROpt(mod); note != "" {
-				if strings.Contains(note, "proof_opt=ERROR:") {
-					return fmt.Errorf("%s", strings.TrimSpace(note))
-				}
-				fmt.Println(strings.TrimSpace(note))
-			}
-			return buildMultiPlatformModule(mod, inFile, src, nil, *outPath, defaultStem(inFile), *platformStr, *ccStr, *optLevel, *emitAttest, t0)
-		}
-		if *mirOpt || *proofOpt {
-			mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetC23)
-			if err != nil {
-				if len(diags) > 0 {
-					return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
-				}
-				return err
-			}
-			if note := applyMIROpt(mod); note != "" {
-				if strings.Contains(note, "proof_opt=ERROR:") {
-					return fmt.Errorf("%s", strings.TrimSpace(note))
-				}
-				fmt.Println(strings.TrimSpace(note))
-			}
-			err = buildC23Module(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *optLevel, *march, *diffOpt, false, *emitAttest, t0)
-			if err == nil && lastProofOpt != nil {
-				rp := *receiptPath
-				if rp == "" {
-					op := *outPath
-					if op == "" {
-						op = defaultStem(inFile)
-					}
-					rp = op + ".kdreceipt.json"
-				}
-				_ = stampProofReceipt(rp)
+		mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetC23)
+		if err != nil {
+			if len(diags) > 0 {
+				return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
 			}
 			return err
 		}
-		return buildC23(inFile, src, *outPath, *receiptPath, *optLevel, *march, *diffOpt, *emitAttest, t0)
+		note, perr := applyPrep(mod)
+		if perr != nil {
+			return perr
+		}
+		if note != "" {
+			fmt.Println(note)
+		}
+		if useMultiPlatform {
+			return buildMultiPlatformModule(mod, inFile, src, nil, *outPath, defaultStem(inFile), *platformStr, *ccStr, *optLevel, *emitAttest, t0)
+		}
+		err = buildC23Module(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *optLevel, *march, *diffOpt, false, *emitAttest, t0)
+		if err == nil && lastProofOpt != nil {
+			rp := *receiptPath
+			if rp == "" {
+				op := *outPath
+				if op == "" {
+					op = defaultStem(inFile)
+				}
+				rp = op + ".kdreceipt.json"
+			}
+			return stampProofReceipt(rp)
+		}
+		return err
 	case ir.TargetGoPkg:
-		if *mirOpt {
-			mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetGoPkg)
-			if err != nil {
-				if len(diags) > 0 {
-					return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
-				}
-				return err
+		mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetGoPkg)
+		if err != nil {
+			if len(diags) > 0 {
+				return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
 			}
-			if note := applyMIROpt(mod); note != "" {
-				fmt.Println(strings.TrimSpace(note))
-			}
-			return buildGoPkgModule(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *pkgName, *modPath, *march, *emitParity, *pureGoOnly, *emitAttest, t0)
+			return err
 		}
-		return buildGoPkg(inFile, src, *outPath, *receiptPath, *pkgName, *modPath, *march, *emitParity, *pureGoOnly, *emitAttest, t0)
+		note, perr := applyPrep(mod)
+		if perr != nil {
+			return perr
+		}
+		if note != "" {
+			fmt.Println(note)
+		}
+		return buildGoPkgModule(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *pkgName, *modPath, *march, *emitParity, *pureGoOnly, *emitAttest, t0)
 	case ir.TargetJS:
-		if *mirOpt {
-			mod, diags, err := frontend.Compile(inFile, src)
-			if err != nil {
-				if len(diags) > 0 {
-					return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
-				}
-				return err
+		mod, diags, err := frontend.Compile(inFile, src)
+		if err != nil {
+			if len(diags) > 0 {
+				return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
 			}
-			if note := applyMIROpt(mod); note != "" {
-				fmt.Println(strings.TrimSpace(note))
-			}
-			return buildJSModule(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *minifyJS, *wasmBridge, *navLoader, *iifeJS, *emitAttest, t0)
+			return err
 		}
-		return buildJS(inFile, src, *outPath, *receiptPath, *minifyJS, *wasmBridge, *navLoader, *iifeJS, *emitAttest, t0)
+		note, perr := applyPrep(mod)
+		if perr != nil {
+			return perr
+		}
+		if note != "" {
+			fmt.Println(note)
+		}
+		return buildJSModule(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *minifyJS, *wasmBridge, *navLoader, *iifeJS, *emitAttest, t0)
 	case ir.TargetWasm32:
-		if *mirOpt {
-			mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetWasm32)
-			if err != nil {
-				if len(diags) > 0 {
-					return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
-				}
-				return err
+		mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetWasm32)
+		if err != nil {
+			if len(diags) > 0 {
+				return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
 			}
-			if note := applyMIROpt(mod); note != "" {
-				fmt.Println(strings.TrimSpace(note))
-			}
-			return buildWasm32Module(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *emitAttest, t0)
+			return err
 		}
-		return buildWasm32(inFile, src, *outPath, *receiptPath, *emitAttest, t0)
+		note, perr := applyPrep(mod)
+		if perr != nil {
+			return perr
+		}
+		if note != "" {
+			fmt.Println(note)
+		}
+		return buildWasm32Module(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *emitAttest, t0)
 	default:
 		return fmt.Errorf("unsupported target %s", target)
 	}
@@ -409,17 +471,6 @@ func writeReceiptFile(path string, r *ir.Receipt) error {
 		return fmt.Errorf("mkdir receipt dir: %w", err)
 	}
 	return os.WriteFile(path, raw, 0o644)
-}
-
-func buildC23(inFile string, src []byte, outPath, receiptPath, optLevel, march string, diffOpt, emitAttest bool, t0 time.Time) error {
-	mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetC23)
-	if err != nil {
-		if len(diags) > 0 {
-			return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
-		}
-		return err
-	}
-	return buildC23Module(mod, inFile, src, nil, outPath, receiptPath, defaultStem(inFile), optLevel, march, diffOpt, false, emitAttest, t0)
 }
 
 func buildC23Module(mod *ir.Module, inFile string, src []byte, proj *pkg.Project, outPath, receiptPath, stem, optLevel, march string, diffOpt, cacheHit, emitAttest bool, t0 time.Time) error {
@@ -458,6 +509,9 @@ func buildC23Module(mod *ir.Module, inFile string, src []byte, proj *pkg.Project
 		if derr != nil {
 			return fmt.Errorf("diff-opt failed: %w", derr)
 		}
+		if !dres.Agreed {
+			return fmt.Errorf("diff-opt mismatch:\n%s", dres.Output)
+		}
 		diffMsg = fmt.Sprintf(" diff_opt=%v", dres.Agreed)
 	}
 
@@ -484,17 +538,6 @@ func buildC23Module(mod *ir.Module, inFile string, src []byte, proj *pkg.Project
 	fmt.Printf("built %s (target=c23 size=%d B compile=%.2f ms %s receipt=%s%s%s%s)\n",
 		res.BinaryPath, res.BinarySize, float64(time.Since(t0).Microseconds())/1000.0, allocStatus, res.ReceiptPath, diffMsg, cacheMsg, attestMsg)
 	return nil
-}
-
-func buildGoPkg(inFile string, src []byte, outDir, receiptPath, pkgName, modPath, march string, emitParity, pureGoOnly, emitAttest bool, t0 time.Time) error {
-	mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetGoPkg)
-	if err != nil {
-		if len(diags) > 0 {
-			return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
-		}
-		return err
-	}
-	return buildGoPkgModule(mod, inFile, src, nil, outDir, receiptPath, defaultStem(inFile), pkgName, modPath, march, emitParity, pureGoOnly, emitAttest, t0)
 }
 
 func buildGoPkgModule(mod *ir.Module, inFile string, src []byte, proj *pkg.Project, outDir, receiptPath, stem, pkgName, modPath, march string, emitParity, pureGoOnly, emitAttest bool, t0 time.Time) error {
@@ -542,18 +585,6 @@ func buildGoPkgModule(mod *ir.Module, inFile string, src []byte, proj *pkg.Proje
 		res.OutDir, res.PackageName, len(res.Files), len(res.AsmKernels), res.TotalTextBytes, totalSize,
 		float64(time.Since(t0).Microseconds())/1000.0, receiptPath, attestMsg)
 	return nil
-}
-
-func buildJS(inFile string, src []byte, outPath, receiptPath string, minify, wasmBridge, navLoader, iife, emitAttest bool, t0 time.Time) error {
-	// Parse & lower full module so js.EmitWithReceipt sees wasm32 `uses` rows for dead-capability bridge synthesis.
-	mod, diags, err := frontend.Compile(inFile, src)
-	if err != nil {
-		if len(diags) > 0 {
-			return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
-		}
-		return err
-	}
-	return buildJSModule(mod, inFile, src, nil, outPath, receiptPath, defaultStem(inFile), minify, wasmBridge, navLoader, iife, emitAttest, t0)
 }
 
 func buildJSModule(mod *ir.Module, inFile string, src []byte, proj *pkg.Project, outPath, receiptPath, stem string, minify, wasmBridge, navLoader, iife, emitAttest bool, t0 time.Time) error {
@@ -625,17 +656,6 @@ func buildJSNavLoader(outPath, receiptPath string, minify, _ bool) error {
 		outPath, len(bundle.JS), len(bundle.Gzip),
 		float64(time.Since(t0).Microseconds())/1000.0, receiptPath)
 	return nil
-}
-
-func buildWasm32(inFile string, src []byte, outPath, receiptPath string, emitAttest bool, t0 time.Time) error {
-	mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetWasm32)
-	if err != nil {
-		if len(diags) > 0 {
-			return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
-		}
-		return err
-	}
-	return buildWasm32Module(mod, inFile, src, nil, outPath, receiptPath, defaultStem(inFile), emitAttest, t0)
 }
 
 func buildWasm32Module(mod *ir.Module, inFile string, src []byte, proj *pkg.Project, outPath, receiptPath, stem string, emitAttest bool, t0 time.Time) error {
@@ -985,16 +1005,14 @@ func buildEmitABI(inFile, outPath, emitABIStr string, noCache, locked bool) erro
 	return nil
 }
 
-func buildFreestandingProfile(inFile, outPath, optLevel string, noCache, locked, proofOpt, optDCE bool) error {
+func buildFreestandingProfile(inFile, outPath, optLevel string, noCache, locked bool, prepOpts emitPrepOptions) error {
 	t0 := time.Now()
 	mod, stem, err := loadCompileSingleOrProject(inFile, ir.TargetC23, noCache, locked)
 	if err != nil {
 		return err
 	}
-	if proofOpt {
-		if _, perr := verify.OptimizeWithContractProofs(mod, ir.OptOptions{EnableDCE: optDCE}); perr != nil {
-			return fmt.Errorf("proof-opt: %w", perr)
-		}
+	if _, perr := prepareModuleForEmit(mod, prepOpts); perr != nil {
+		return perr
 	}
 	frep, err := verify.AnalyzeFreestanding(mod)
 	if err != nil {

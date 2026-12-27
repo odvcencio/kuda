@@ -492,7 +492,7 @@ func cmdTest(args []string) (int, error) {
 	totalPassed := 0
 	totalFailed := 0
 	for _, projDir := range subProjects {
-		mod, _, cerr := compileProjectTargetLocked(projDir, defaultProjectTarget(projDir), true, *locked)
+		mod, _, cerr := compileProjectTargetLocked(projDir, defaultProjectTarget(projDir), *noCache, *locked)
 		if cerr != nil {
 			return 1, fmt.Errorf("compile project %s: %w", projDir, cerr)
 		}

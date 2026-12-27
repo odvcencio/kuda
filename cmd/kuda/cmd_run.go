@@ -22,6 +22,10 @@ func cmdRun(args []string) (int, error) {
 	march := fs.String("march", "", "target microarchitecture")
 	diffOpt := fs.Bool("diff-opt", false, "verify -O0 vs -O3 agreement before running")
 	noCache := fs.Bool("no-cache", false, "disable .kuda/cache/ incremental build cache")
+	mirOpt := fs.Bool("mir-opt", true, "run pure deterministic Typed MIR optimizer (ir.OptimizeModule) before running (default: true)")
+	noMIROpt := fs.Bool("no-mir-opt", false, "disable default Typed MIR optimizer before running")
+	optDCE := fs.Bool("opt-dce", false, "enable call-graph dead-function elimination with --mir-opt")
+	proofOpt := fs.Bool("proof-opt", false, "run proof-guided optimization before running")
 	inFile, progArgs, err := parseInterspersed(fs, args)
 	if err != nil {
 		return 2, err
@@ -79,6 +83,14 @@ func cmdRun(args []string) (int, error) {
 			}
 			mod = compiled
 		}
+	}
+
+	if _, perr := prepareModuleForEmit(mod, emitPrepOptions{
+		MIROpt:   *mirOpt && !*noMIROpt,
+		OptDCE:   *optDCE,
+		ProofOpt: *proofOpt,
+	}); perr != nil {
+		return 1, perr
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

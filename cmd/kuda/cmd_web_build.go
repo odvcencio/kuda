@@ -17,30 +17,30 @@ import (
 )
 
 type webBuildReceipt struct {
-	Schema       string                    `json:"schema"`
-	Module       string                    `json:"module"`
-	IslandSHA256 string                    `json:"island_sha256,omitempty"`
-	Capabilities []string                  `json:"capabilities,omitempty"`
-	WebSizes     web.ByteSummary           `json:"web_sizes"`
-	Shaders      webBuildShaderReceipt     `json:"shaders"`
-	WasmReceipt  *ir.Receipt               `json:"wasm_receipt,omitempty"`
-	JSReceipt    *ir.Receipt               `json:"js_receipt,omitempty"`
-	CompileMS    float64                   `json:"compile_ms"`
+	Schema       string                `json:"schema"`
+	Module       string                `json:"module"`
+	IslandSHA256 string                `json:"island_sha256,omitempty"`
+	Capabilities []string              `json:"capabilities,omitempty"`
+	WebSizes     web.ByteSummary       `json:"web_sizes"`
+	Shaders      webBuildShaderReceipt `json:"shaders"`
+	WasmReceipt  *ir.Receipt           `json:"wasm_receipt,omitempty"`
+	JSReceipt    *ir.Receipt           `json:"js_receipt,omitempty"`
+	CompileMS    float64               `json:"compile_ms"`
 }
 
 type webBuildShaderReceipt struct {
-	Name        string               `json:"name"`
-	BundleHash  string               `json:"bundle_hash"`
-	Modules     []string             `json:"modules,omitempty"`
-	SpecularMRT bool                 `json:"specular_mrt,omitempty"`
-	Layouts     []gfx3d.LayoutReport `json:"layouts"`
-	WGSLBytes   int                  `json:"wgsl_bytes"`
-	WGSLGzip    int                  `json:"wgsl_gzip"`
-	GLSLBytes   int                  `json:"glsl_bytes"`
-	GLSLGzip    int                  `json:"glsl_gzip"`
-	MSLBytes    int                  `json:"msl_bytes"`
-	MSLGzip     int                  `json:"msl_gzip"`
-	TargetHashes map[string]string   `json:"target_sha256"`
+	Name         string               `json:"name"`
+	BundleHash   string               `json:"bundle_hash"`
+	Modules      []string             `json:"modules,omitempty"`
+	SpecularMRT  bool                 `json:"specular_mrt,omitempty"`
+	Layouts      []gfx3d.LayoutReport `json:"layouts"`
+	WGSLBytes    int                  `json:"wgsl_bytes"`
+	WGSLGzip     int                  `json:"wgsl_gzip"`
+	GLSLBytes    int                  `json:"glsl_bytes"`
+	GLSLGzip     int                  `json:"glsl_gzip"`
+	MSLBytes     int                  `json:"msl_bytes"`
+	MSLGzip      int                  `json:"msl_gzip"`
+	TargetHashes map[string]string    `json:"target_sha256"`
 }
 
 func cmdWebBuild(args []string) error {

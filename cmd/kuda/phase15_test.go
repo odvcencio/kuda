@@ -16,9 +16,9 @@ func TestPhase15CLI(t *testing.T) {
 	}
 	tmp := t.TempDir()
 
-	// 1. kuda version == 0.6.0
+	// 1. kuda version == 0.7.0
 	vOut, vErr, code := runKuda(t, bin, repoRoot, "version")
-	if code != 0 || !strings.Contains(vOut, "kuda 0.6.0") {
+	if code != 0 || !strings.Contains(vOut, "kuda 0.7.0") {
 		t.Fatalf("version mismatch: code=%d out=%q err=%q", code, vOut, vErr)
 	}
 
@@ -134,5 +134,18 @@ func TestPhase15CLI(t *testing.T) {
 	}
 	if o, e, c := runKuda(t, bin, repoRoot, "run", "examples/systems_showcase.kd"); c != 0 || !strings.Contains(o, "SYSTEMS_SHOWCASE_OK") {
 		t.Fatalf("systems_showcase run failed: code=%d out=%s err=%s", c, o, e)
+	}
+
+	// 11. Default-on safe MIR opt + automatic fail-closed KD4401 gate on build & run
+	ctBad := filepath.Join(tmp, "ct_bad.kd")
+	_ = os.WriteFile(ctBad, []byte("pkg ctbad\n@constant_time\npub fn leaky(secret: u64) -> u64 {\n    if secret == 1 { return 7; }\n    return 9;\n}\npub fn main() -> i32 { return leaky(1) as i32; }\n"), 0o644)
+	if o, e, c := runKuda(t, bin, repoRoot, "build", "-o", filepath.Join(tmp, "ct_bad"), ctBad); c == 0 || !strings.Contains(e, "KD4401") {
+		t.Fatalf("expected kuda build KD4401 failure, got code=%d out=%s err=%s", c, o, e)
+	}
+	if o, e, c := runKuda(t, bin, repoRoot, "run", ctBad); c == 0 || !strings.Contains(e, "KD4401") {
+		t.Fatalf("expected kuda run KD4401 failure, got code=%d out=%s err=%s", c, o, e)
+	}
+	if o, e, c := runKuda(t, bin, repoRoot, "build", "-o", filepath.Join(tmp, "po_def"), poSrc); c != 0 || !strings.Contains(o, "mir_opt=") {
+		t.Fatalf("expected default-on mir_opt= on kuda build, got code=%d out=%s err=%s", c, o, e)
 	}
 }

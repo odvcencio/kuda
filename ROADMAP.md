@@ -8,7 +8,7 @@ High-level milestone plan from `v0.5.0` to `v1.0.0`. For the canonical language 
 | --- | --- | --- |
 | `v0.5.0` | Zero-GC core, multi-platform backends, verified `.kdm`, `scene3d`, Eos & TurboQuant, single-file self-hosting | Shipped |
 | `v0.6.0` | Systems, safety, and verification (`traits`, `linear`, `T ! E`, `audit`, `.kdmod`, `miri`, `--sim`, `freestanding`, `netplay`, `media`, `collections`) | Shipped |
-| `v0.7.0` | Multi-file full-language self-hosting compiler (`kudac`) | Next |
+| `v0.7.0` | Stage-1 pure-Kuda `kudac` CLI (5-way parity), PQC/crypto/math3d stdlib (`14/14`), default-on safe MIR opt, soundness hardening | Shipped |
 | `v0.8.0`–`v0.9.0` | Native pure-Kuda CLI, verifier, package manager, and servers | Planned |
 | `v1.0.0` | Zero-Go bootstrap from an auditable `stage0.c` seed & stability guarantee | Planned |
 
@@ -26,10 +26,11 @@ High-level milestone plan from `v0.5.0` to `v1.0.0`. For the canonical language 
 - **Verification, debugging & repair**: Deterministic simulation testing (`kuda test --sim`, `kdv1_` replay tokens, `KD8004`), Typed MIR UB interpreter (`kuda miri`, `KD8001`/`KD8002`), cancellation-safe `alt` checks (`KD3105`), loop-fuel WCET bounds (`KD8005`/`KD8006`), and structured `kuda fix` AutoFix guidance.
 - **Freestanding runtime, fibers, ABI, CAS & stdlib**: `--profile freestanding` zero-libc ELFs (`704 B` `ftlc` / `dt_needed=0`), uncolored budgeted M:N cooperative fibers (`10,000` fibers in `8,704 B` zero-alloc), sealed polyglot ABI headers (`--emit-abi=c,ts,py,lean`), function-level content-addressed caching (`pkg/cas.go`), and 3 new pure-Kuda stdlib modules (`collections`, `netplay` + WebRTC bridge, `media` + WebCodecs bridge) — **`11` embedded stdlib modules**, **`98/98` diagnostic docs**, **`21` MCP tools**.
 
-## `v0.7.0` — Multi-File Full-Language Self-Hosting (`kudac`)
+## `v0.7.0` — Shipped Stage-1 Pure-Kuda Compiler, PQC Stdlib & Soundness Hardening
 
-- Expand the self-hosted Kuda compiler beyond the single-file `selfhost/compiler.kd` subset to the full language: `kuda.toml` workspaces, module imports, `std::*`, generics, `trait`s, `linear`/typestate `@fsm`, `T ! E`, Alef `par`/`chan`/`alt`, `.kdm` markup, and Typed MIR optimization.
-- Gate every backend (`c23`, `wasm32`, `gopkg`, `portable`) on differential parity against the Go bootstrap compiler and cryptographic Stage-2 == Stage-3 fixed-point equality.
+- **Stage-1 Pure-Kuda Compiler (`kudac/`)**: Expanded from initial 7-module pipeline to a standalone CLI (`kudac/main.kd`, `emit_{c23,wasm32,abi,gopkg}.kd`) supporting `struct`s, `enum`/`@fsm`, guarded and or-pattern `match`, `for ..`/`..=`, `[N]T` arrays, `[]u8` slices, `len()`, LIFO `defer`, `const` folding, globals, O(F+L) local indexing, and `-2.23 MB` `.bss` compaction (`15.64 MB -> 13.41 MB`) with 5-way parity (`kudac->{c23,wasm32,gopkg} == go_kuda` plus `_Static_assert` C23 `.h`), `152/152` zero-alloc, and `133/133` pure passes zero ambient syscalls.
+- **Cryptography, Proofs & Local AI**: Added `std::crypto`, `std::math3d`, and `std::pqc` (`14/14` stdlib; `10/10` `@constant_time` core crypto funcs pass `KD4401`), crypto-agile `ed25519+wots-sha256` hybrid signatures (`pkg/hybrid_sig.go`), `@law` Lean 4 trait obligations + `@equiv_to` proof-carrying kernel verifier (`frontend/laws.go`), `PlacementStrictDevice` + `8/16/24 GiB` consumer-GPU KV budgets (`dsl/eos/`), `22 B` `TQ\x00\x01` wire header (`std/turboquant/wire_tq.go`), and 60-frame bit-exact Q16.16 3D rollback (`examples/studio_3d_netplay.kd`).
+- **Default-On Safe MIR Opt, Live `CheckElided` & Full-Stack Soundness**: Enabled safe `ir.OptimizeModule` + pre-/post-opt `KD4401` gating by default in `kuda build`/`run` (`--no-mir-opt` opt-out), fail-closed `--proof-opt` & `--diff-opt`, live `CheckElided` bounds/div-zero elision in C23 and WASM32, arena underflow/swap/mul-UB/error-tag fixes, frontend deref/escape/guard/linear/budget fixes, interprocedural constant-time & fail-closed MIRI/receipt checks, single-pass lockfile + proof-aware CAS keys, tightened `KD7001`–`KD7004` guards (`130` files clean), and `emit/gopkg` Plan 9 AVX2 fixes (31 kernels on real 2,315-LOC projects).
 
 ## `v0.8.0`–`v0.9.0` — Native Kuda Toolchain
 

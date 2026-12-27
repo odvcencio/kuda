@@ -194,7 +194,7 @@ pub component NotFound() {
 		{"/assets/boot.js", 0, "hydrateKDM", "text/javascript; charset=utf-8"},
 		{"/assets/hydrate.js", 0, "hydrateKDM", "text/javascript; charset=utf-8"},
 		{"/assets/bridge.js", 0, "createCapBridge", "text/javascript; charset=utf-8"},
-		{"/assets/Checkout.wasm", 1277, "", "application/wasm"},
+		{"/assets/Checkout.wasm", 1299, "", "application/wasm"},
 	} {
 		ar, err := http.Get(ts.URL + tc.path)
 		if err != nil {

@@ -105,8 +105,8 @@ func TestDevServerProductionVerifiedCheckout(t *testing.T) {
 	if got := wResp.Header.Get("X-Kuda-SRI"); got != wantSRI {
 		t.Fatalf("X-Kuda-SRI mismatch: %q != %q", got, wantSRI)
 	}
-	if len(wasmBytes) != 1277 {
-		t.Fatalf("expected Checkout.wasm = 1277 B, got %d B", len(wasmBytes))
+	if len(wasmBytes) != 1299 {
+		t.Fatalf("expected Checkout.wasm = 1299 B, got %d B", len(wasmBytes))
 	}
 
 	// ETag 304 check.

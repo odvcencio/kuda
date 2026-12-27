@@ -199,14 +199,14 @@ func digestGoPkgDir(dir string) ([]byte, map[string][]byte, error) {
 }
 
 type verifyReceiptReport struct {
-	OK           bool                  `json:"ok"`
-	Artifact     string                `json:"artifact"`
-	Target       string                `json:"target"`
-	Provenance   *attest.VerifyResult  `json:"provenance"`
-	SBOMValid    *bool                 `json:"sbom_valid,omitempty"`
-	SBOMError    string                `json:"sbom_error,omitempty"`
-	Audit        *attest.ArtifactAudit `json:"audit,omitempty"`
-	AuditError   string                `json:"audit_error,omitempty"`
+	OK         bool                  `json:"ok"`
+	Artifact   string                `json:"artifact"`
+	Target     string                `json:"target"`
+	Provenance *attest.VerifyResult  `json:"provenance"`
+	SBOMValid  *bool                 `json:"sbom_valid,omitempty"`
+	SBOMError  string                `json:"sbom_error,omitempty"`
+	Audit      *attest.ArtifactAudit `json:"audit,omitempty"`
+	AuditError string                `json:"audit_error,omitempty"`
 }
 
 func cmdVerifyReceipt(args []string) (int, error) {

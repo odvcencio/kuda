@@ -257,14 +257,18 @@ int main(void) {
 	}
 	var facts struct {
 		Functions []struct {
-			Name      string `json:"name"`
-			Runtime   bool   `json:"runtime"`
-			Allocates any    `json:"allocates"`
-			Syscall   any    `json:"syscall"`
+			Name      string          `json:"name"`
+			Runtime   bool            `json:"runtime"`
+			Allocates any             `json:"allocates"`
+			Syscall   json.RawMessage `json:"syscall"`
 		} `json:"functions"`
 	}
 	if err := json.Unmarshal(factsRaw, &facts); err != nil {
 		t.Fatal(err)
+	}
+	syscallByName := make(map[string]string, len(facts.Functions))
+	for _, fn := range facts.Functions {
+		syscallByName[fn.Name] = strings.TrimSpace(string(fn.Syscall))
 	}
 	gradFound := 0
 	for _, fn := range facts.Functions {
@@ -276,9 +280,7 @@ int main(void) {
 		}
 		if strings.HasSuffix(fn.Name, "_grad") {
 			gradFound++
-			if fn.Syscall != nil {
-				t.Fatalf("ftlc --facts found syscall in pure grad fn %s: %v", fn.Name, fn.Syscall)
-			}
+			assertPureGradNoAmbientSyscalls(t, fn.Name, fn.Syscall, syscallByName)
 		}
 	}
 	if gradFound < 5 {
@@ -367,11 +369,11 @@ const { instance } = await WebAssembly.instantiate(bytes, {});
 	}
 
 	type gradReport struct {
-		Rosen  [3]float64     `json:"rosen"`
+		Rosen  [3]float64      `json:"rosen"`
 		LogReg json.RawMessage `json:"logreg"`
-		MLP2   [7]float64     `json:"mlp2"`
-		PW1    [3]float64     `json:"pw1"`
-		PW2    [3]float64     `json:"pw2"`
+		MLP2   [7]float64      `json:"mlp2"`
+		PW1    [3]float64      `json:"pw1"`
+		PW2    [3]float64      `json:"pw2"`
 		Unroll json.RawMessage `json:"unroll"`
 	}
 	var natRep, wasmRep gradReport
@@ -591,4 +593,33 @@ func TestGradMIRStandaloneExpandAndDifferentiate(t *testing.T) {
 		}
 	}
 	t.Logf("Standalone MIR API verified: DifferentiateFunc + ExpandGradAttrs produced %v", expanded)
+}
+
+// assertPureGradNoAmbientSyscalls allows null/false or a transitive chain
+// ending solely in the memory-safety trap guard `kd_trap`. Any direct OS/FS/IO
+// syscall or non-kd_trap callee fails closed.
+func assertPureGradNoAmbientSyscalls(t *testing.T, fnName string, rawSyscall json.RawMessage, byName map[string]string) {
+	t.Helper()
+	cur := strings.TrimSpace(string(rawSyscall))
+	seen := make(map[string]bool)
+	for cur != "" && cur != "null" && cur != "false" {
+		var entry struct {
+			Callee string `json:"callee"`
+		}
+		if err := json.Unmarshal([]byte(cur), &entry); err != nil || entry.Callee == "" {
+			t.Fatalf("ftlc --facts found ambient syscall in pure grad fn %s: %s", fnName, cur)
+		}
+		if entry.Callee == "kd_trap" {
+			return
+		}
+		if seen[entry.Callee] {
+			t.Fatalf("ftlc --facts found cyclic syscall fact in pure grad fn %s at callee %s: %s", fnName, entry.Callee, cur)
+		}
+		seen[entry.Callee] = true
+		nxt, ok := byName[entry.Callee]
+		if !ok {
+			t.Fatalf("ftlc --facts found unresolved syscall callee %s in pure grad fn %s: %s", entry.Callee, fnName, cur)
+		}
+		cur = strings.TrimSpace(nxt)
+	}
 }

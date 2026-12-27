@@ -1729,7 +1729,7 @@ func TestE2E_Phase9DogfoodKdgrepAndDevServer(t *testing.T) {
 	}
 	wBytes, err := io.ReadAll(wResp.Body)
 	_ = wResp.Body.Close()
-	if err != nil || wResp.StatusCode != http.StatusOK || len(wBytes) != 1277 || !strings.HasPrefix(wResp.Header.Get("X-Kuda-SRI"), "sha384-") {
+	if err != nil || wResp.StatusCode != http.StatusOK || len(wBytes) != 1299 || !strings.HasPrefix(wResp.Header.Get("X-Kuda-SRI"), "sha384-") {
 		t.Fatalf("unexpected Checkout.wasm response: status=%d len=%d sri=%q", wResp.StatusCode, len(wBytes), wResp.Header.Get("X-Kuda-SRI"))
 	}
 
@@ -1919,8 +1919,8 @@ func TestE2E_Phase10To12MultiPlatformConcurrencyAndFullStackKDM(t *testing.T) {
 		if aResp.StatusCode != http.StatusOK || len(aBytes) == 0 || !strings.HasPrefix(aResp.Header.Get("X-Kuda-SRI"), "sha384-") {
 			t.Fatalf("unexpected asset %s: status=%d len=%d sri=%q", asset, aResp.StatusCode, len(aBytes), aResp.Header.Get("X-Kuda-SRI"))
 		}
-		if asset == "/assets/Checkout.wasm" && len(aBytes) != 1297 {
-			t.Fatalf("expected 1297 B Checkout.wasm, got %d", len(aBytes))
+		if asset == "/assets/Checkout.wasm" && len(aBytes) != 1319 {
+			t.Fatalf("expected 1319 B Checkout.wasm, got %d", len(aBytes))
 		}
 	}
 

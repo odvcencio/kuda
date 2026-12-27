@@ -5,27 +5,39 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-26
+
+Stage-1 pure-Kuda compiler CLI (`kudac/`), post-quantum/crypto/math3d stdlib (`14/14`), crypto-agile hybrid signatures, `@law`/`@equiv_to` proof-carrying math verification, consumer-GPU local AI budgets + `22 B` TQ wire header, 60-frame bit-exact 3D rollback showcase, default-on safe Typed MIR optimization with live `CheckElided` bounds/div-zero elision, and comprehensive compiler/verifier/backend soundness hardening.
 
 ### Added
 
-- **Multi-Module Pure-Kuda Compiler (`kudac/`)**
-  - Implemented `gtsv3.kd`, `ast.kd`, `sema.kd`, `ir.kd`, `lower.kd`, `pkg.kd`, `emit_c23.kd`, and `emit_wasm32.kd` using pure in-memory SoA slabs (`0` `memfs`, `0` heap allocs).
-  - Full 7-module pipeline ELF (`88,256 B`, `60/60` zero-alloc, `47/47` pure passes zero-syscall) compiles raw `.kd` source end-to-end into native C23 (`718 B`) and 0-import WebAssembly (`174 B`) with bit-exact 3-way parity (`kudac->c23 == kudac->wasm32 == go_kuda`).
-  - Verified `125/125` CST parity (`42.07 MB/s`), `25/25` AST declaration parity (`674` decls), and `103+`-file `lint --arch` cleanliness (`KD7003`).
+- **Stage-1 Pure-Kuda Compiler CLI (`kudac/`)**
+  - Implemented `gtsv3.kd`, `ast.kd`, `sema.kd`, `ir.kd`, `lower.kd`, `pkg.kd`, `emit_c23.kd`, `emit_wasm32.kd`, `emit_abi.kd`, `emit_gopkg.kd`, and single coarse `/fs:rw` CLI driver `main.kd` using pure in-memory SoA slabs (`0` `memfs`, `0` heap allocs).
+  - Supports `struct`s, `enum`/`@fsm`, guarded and or-pattern `match`, `for ..`/`..=`, `[N]T` arrays, `[]u8` slices, `len()`, LIFO `defer`, `const` folding, scalar globals, and up to 8-arg calls.
+  - Compiles to a `213,440 B` CLI ELF (with mandatory `kd_trap` safety guards), `152/152` zero-alloc, `133/133` pure passes zero ambient syscalls, `126/126` exact CST parity (`34.22 MB/s`), `26/26` AST parity (`695` decls), `26/26` sema + `4/4` negative checks, and 5-way parity (`kudac->c23=5,687 B == kudac->wasm32=1,252 B (0 imports) == kudac->gopkg=4,050 B == go_kuda` plus `_Static_assert` C23 `.h` `1,451 B`).
+  - Added O(F+L) intrusive per-function local indexing and compacted static `.bss` arrays from `15,635,120 B` to `13,405,872 B` (`-2,229,248 B`).
 - **Expanded Stdlib (`14/14`): `std::crypto`, `std::math3d`, and Constant-Time `std::pqc`**
-  - Added pure-Kuda `stdlib/crypto.kd` (`11,763 B`), `stdlib/math3d.kd` (`10,797 B`), and `stdlib/pqc.kd` (`11,442 B`: constant-time bitwise helpers, NIST FIPS 202 `SHA3-256`/`SHAKE256`, FIPS 203 ML-KEM 256-pt `ntt_256`/`inv_ntt_256` mod `3329`, outward-rounded `IntervalI64`/`IntervalF64`; `zero_alloc=true`, `5,750 B` 0-import WASM32; `10` `@constant_time` core crypto functions pass `kuda verify --constant-time` with `0` `KD4401` violations, with `montgomery_reduce` using `>> 16`).
+  - Added pure-Kuda `stdlib/crypto.kd` (`11,763 B`), `stdlib/math3d.kd` (`10,797 B`), and `stdlib/pqc.kd` (`11,442 B`: constant-time bitwise helpers, NIST FIPS 202 `SHA3-256`/`SHAKE256`, FIPS 203 ML-KEM 256-pt `ntt_256`/`inv_ntt_256` mod `3329`, outward-rounded `IntervalI64`/`IntervalF64`; `zero_alloc=true`, `5,750 B` 0-import WASM32; `10` `@constant_time` core crypto functions — `13` total checked interprocedurally incl. helpers — pass `kuda verify --constant-time` with `0` `KD4401` violations, with `montgomery_reduce` using `>> 16`).
   - Now **14/14** embedded stdlib modules and **16** MCP resources (`14` stdlib + `2` core).
-- **Crypto-Agile Hybrid Signatures & Constant-Time Side-Channel Verifier (`pkg/hybrid_sig.go`, `verify/consttime.go`, `kuda verify --constant-time`)**
-  - Added `ed25519+wots-sha256` dual-signature support (Ed25519 + RFC-8391 WOTS+ `w=16` + 4-level Merkle auth path) integrated with `.kdmod` (`KD4306` downgrade rejection).
-  - Added static forward-taint `@constant_time` / `@secret` verifier emitting **`KD4401`** (`secret_branch`, `secret_index`, `secret_div_mod`, `secret_loop_cond`) pre- and post-`ir.OptimizeModule`; diagnostic catalog now **`99/99` (`100%`)** with `AutoFix`.
+- **Crypto-Agile Hybrid Signatures, Constant-Time Verifier & Proof-Carrying Math**
+  - Added `ed25519+wots-sha256` dual-signature support (`pkg/hybrid_sig.go`: Ed25519 + RFC-8391 WOTS+ `w=16` + 4-level Merkle auth path, `KD4306` downgrade rejection).
+  - Added interprocedural/global/memory forward-taint `@constant_time` / `@secret` verifier (`verify/consttime.go`, `kuda verify --constant-time`) emitting **`KD4401`** (`secret_branch`, `secret_index`, `secret_div_mod`, `secret_loop_cond`) pre- and post-optimization; diagnostic catalog now **`99/99` (`100%`)** with `AutoFix`.
+  - Added `@law` Lean 4 trait obligation extraction and `@equiv_to` seeded differential kernel equivalence verification (`frontend/laws.go`).
+- **Consumer-GPU Local AI, `22 B` TQ Wire Header & 3D Rollback Showcase**
+  - Added `PlacementStrictDevice` vs `PlacementAllowHostFallback` and analytic `8/16/24 GiB` consumer-GPU KV budgets (`dsl/eos/{placement,vram_budget}.go`), plus exact zero-alloc `22 B` `TQ\x00\x01` wire header (`std/turboquant/wire_tq.go`).
+  - Added `examples/studio_3d_netplay.kd` + `scene3d/studio_netplay_test.go` proving 60-frame bit-exact Q16.16 3D rollback across native C23 and `1,737 B` 0-import WASM32 plus live `scene3d` Vulkan rendering.
+
+### Changed
+
+- **Unified Default-On Safe MIR Optimization (`cmd/kuda/`)**: `build` and `run` now share `prepareModuleForEmit` — running pre-/post-opt `KD4401` constant-time gating and safe `ir.OptimizeModule` by default (`--no-mir-opt` opt-out; `--opt-dce` stays opt-in), with fail-closed `--proof-opt` and `--diff-opt` enforcement. Bumped `kudaVersion` to `"0.7.0"` and `pkg.CompilerVersion` to `"kuda-0.7.0"`.
+- **Live `CheckElided` Consumption (`emit/c23`, `emit/wasm32`)**: Unproven slice indices and integer div/mod emit explicit trap guards (`kd_trap(2)`/`kd_trap(3)` in C23, `unreachable` in WASM32); proven `CheckElided` sites emit unchecked fast paths (`C23: 832 B -> 768 B`, `WASM32: 2,065 B -> 2,030 B`; `examples/hello_cell.kd` unchanged at `1,280 B`).
 
 ### Fixed
 
-- `emit/c23`: local/global/field `[N]T = null` now emits ISO C23 `= {0}` / `memset(..., 0, sizeof(...))` across `ftlc`, `zig cc`, `clang`, and `gcc` (`examples/hello_cell.kd` unchanged at `1,280 B`).
-- `frontend`: scalar dereference assignment `*ptr = val` / `*ptr += val` now lowers to `ir.MemStore` on `&mut T` and rejects immutable `&T`/`*T` with `KD3005`.
-- `emit/wasm32`: linear-memory shadow-stack spill for address-taken scalar `&mut` locals (`0` host imports).
-- `check`: concatenated `&mut` tokens in `unary_expr` (`check/hir.go`) and added `&mut`/`&`/`*` typing in `ExprUnary` (`check/engine.go`), bringing `stdlib/` (`14/14` incl. `crypto.kd`) to `0` `check` diagnostics.
+- **Frontend (`frontend/`)**: Rejected non-pointer `*x` derefs (`KD2004`) and removed `ref_*` raw-pointer bypass (`KD4301`); rejected returning `&local`/`&mut local` (`KD3002`); fixed inline `if`/`match` and guarded statement `match` lowering; prevented linear partial/loop move resurrection (`KD3101`/`KD3102`); accepted `stack`/`alloc`/`steps` `@budget` keys; fixed scalar `*ptr = val` -> `ir.MemStore`; reused cached `ExprTypes[ue.Operand]` in `sema.go`.
+- **Optimizer, Verifiers & Receipts (`ir/`, `verify/`)**: Restricted copy-prop strictly to immutable scalars with reverse-dependency invalidation; fixed unsound `div_non_zero` proofs (`while` `break`, narrowing casts, aliasing writes) and nested `a[b[i]]` obligation ordering; implemented fail-closed `MemStore` and unsupported op errors in `verify/miri.go`; made `ir.VerifyAssertFacts` fail closed on missing telemetry.
+- **Backends (`emit/{c23,wasm32,abi,js,gopkg}`, `scene3d/`)**: Guarded arena allocator alignment/size unsigned underflow (hosted + freestanding); raised constant stack arena cap to `4 MiB` (failing closed instead of shrinking); temp-buffered `[a[1], a[0]]` array swaps and widened narrow unsigned `*`/`+`/`-` ops; widened error-union tags beyond `uint8_t`; added `wasm32` scalar `&mut` shadow-stack spill, wide `!i64`/`!f64` `Result` slab, and content-based `str ==`/`!=`; made `emit/abi` `opt_cert` reject vacuous/dropped exports and model div/rem-by-zero traps; fixed `webrtc_bridge.js` binary `ArrayBuffer`/`Uint8Array` decoding (`3,090 B / 1,333 B gz`); fixed `emit/gopkg` void calls, `[N]T -> []T` coercion, `!T` `@fsm` wrappers, non-PIC switch demotion, global initializers, and payload enums (`31` AVX2 Plan 9 `.s` kernels on real 2,315-LOC projects); added `13` defensive Vulkan handle guards in `scene3d/vulkan_linux.go`.
+- **Packages, Check & Lints (`pkg/`, `lint/`, `check/`, `cmd/kuda/`)**: Deduplicated v2 lockfile generation in `VerifyLockfile`/`AuditCapabilities` and fixed `=` in source paths; hashed proof/elision/host metadata in `FuncCASKey`; tightened `KD7004` depth `<= 3` & modes, `KD7002` `p9::write`/branch-max/recursive DOM writes, `KD7001` `scene3d/` + aliases, and `else` block traversal (`130` files clean); fixed `check` `&mut`/`&`/`*` unary typing; respected persistent cache in `kuda test` sub-projects.
 
 ## [0.6.0] - 2026-12-26
 

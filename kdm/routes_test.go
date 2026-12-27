@@ -98,8 +98,8 @@ pub component NotFound() {
 	if _, ok := tree.Actions["create_order"]; !ok {
 		t.Fatalf("expected discovered @action create_order, got %+v", tree.Actions)
 	}
-	if len(tree.Assets["/assets/Checkout.wasm"]) != 1277 {
-		t.Fatalf("expected Checkout.wasm 1277 B, got %d B", len(tree.Assets["/assets/Checkout.wasm"]))
+	if len(tree.Assets["/assets/Checkout.wasm"]) != 1299 {
+		t.Fatalf("expected Checkout.wasm 1299 B, got %d B", len(tree.Assets["/assets/Checkout.wasm"]))
 	}
 
 	// Verify route matching across static, dynamic, and 404.
@@ -177,7 +177,7 @@ pub component NotFound() {
 	if strings.Contains(strings.ToLower(chkHTML), "onclick=") {
 		t.Fatalf("inline onclick= must never be emitted: %s", chkHTML)
 	}
-	if !chkRes.HasIslands || chkRes.ClientWasmBytes != 1277 {
+	if !chkRes.HasIslands || chkRes.ClientWasmBytes != 1299 {
 		t.Fatalf("unexpected checkout PageResult: %+v", chkRes)
 	}
 

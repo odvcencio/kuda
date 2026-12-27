@@ -51,9 +51,9 @@ func TestPhase14CLI(t *testing.T) {
 	}
 	tmp := t.TempDir()
 
-	// 1. kuda version == 0.6.0
+	// 1. kuda version == 0.7.0
 	vOut, vErr, code := runKuda(t, bin, repoRoot, "version")
-	if code != 0 || !strings.Contains(vOut, "kuda 0.6.0") {
+	if code != 0 || !strings.Contains(vOut, "kuda 0.7.0") {
 		t.Fatalf("version mismatch: code=%d out=%q err=%q", code, vOut, vErr)
 	}
 
@@ -63,9 +63,9 @@ func TestPhase14CLI(t *testing.T) {
 		t.Fatalf("lint --arch failed: code=%d out=%s err=%s", code, lOut, lErr)
 	}
 	var lRep struct {
-		FilesChecked int `json:"files_checked"`
-		Errors       int `json:"errors"`
-		Warnings     int `json:"warnings"`
+		FilesChecked int  `json:"files_checked"`
+		Errors       int  `json:"errors"`
+		Warnings     int  `json:"warnings"`
 		Passed       bool `json:"passed"`
 	}
 	if err := json.Unmarshal([]byte(lOut), &lRep); err != nil || !lRep.Passed || lRep.Errors != 0 || lRep.Warnings != 0 || lRep.FilesChecked == 0 {
@@ -162,7 +162,7 @@ pub fn calc(x: i64) -> i64 {
 `), 0o644)
 	unoptWasm := filepath.Join(tmp, "unopt.wasm")
 	optWasm := filepath.Join(tmp, "opt.wasm")
-	if _, e, c := runKuda(t, bin, repoRoot, "build", "--target=wasm32", "-o", unoptWasm, optSrc); c != 0 {
+	if _, e, c := runKuda(t, bin, repoRoot, "build", "--target=wasm32", "--no-mir-opt", "-o", unoptWasm, optSrc); c != 0 {
 		t.Fatalf("unopt wasm build failed: %s", e)
 	}
 	moOut, moErr, c := runKuda(t, bin, repoRoot, "build", "--target=wasm32", "--mir-opt", "--opt-dce", "-o", optWasm, optSrc)
