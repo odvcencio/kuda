@@ -765,3 +765,247 @@ func SetSignal(s: &mut Signal, value: i32) -> bool {
 func Derived(s: &Signal, scale: i32, offset: i32) -> i32 {
     return s.value*scale+offset
 }
+
+// Decode names as well as values. Ambiguous fields fail closed, including
+// duplicates whose names were spelled with different percent escapes.
+func FormField(body: []u8, name: []u8, mut out: []mut u8) -> usize {
+    var key: [128]u8
+    if name.len == 0 || name.len > 128 { return text.Bad() }
+    var found = text.Bad()
+    var p: usize = 0
+    while p < body.len {
+        let end = Find(body,p,38)
+        let eq = p+Find(body[p..end],0,61)
+        let n = text.FormDecode(body[p..eq],key[..])
+        if n > 128 { return text.Bad() }
+        if text.Equal(key[0..n],name) {
+            if found != text.Bad() { return text.Bad() }
+            var start = eq
+            if start < end { start = start+1 }
+            found = text.FormDecode(body[start..end],out)
+            if found > out.len || !text.ValidUTF8(out[0..found]) { return text.Bad() }
+        }
+        p = end+1
+    }
+    return found
+}
+
+// Validate the decoded form value without normalizing its query or fragment.
+func ReturnTarget(path: []u8) -> []u8 {
+    if path.len == 0 || path[0] != 47 || !text.ValidUTF8(path) { return b"/" }
+    var i: usize = 1
+    while i < path.len {
+        var c = path[i] as usize
+        if c == 37 {
+            if path.len-i < 3 { return b"/" }
+            let a = Digit(path[i+1])
+            let b = Digit(path[i+2])
+            if a > 15 || b > 15 { return b"/" }
+            c = 16*a+b
+            if c == 47 && i == 1 { return b"/" }
+            i = i+2
+        } else if c == 32 || (i == 1 && c == 47) { return b"/" }
+        if c < 32 || c == 127 || c == 92 { return b"/" }
+        i = i+1
+    }
+    return path
+}
+
+func WantsJSON(req: []u8, headers: usize) -> bool {
+    let accept = Header(req,headers,b"Accept")
+    var p: usize = 0
+    while p < accept.len {
+        let end = Find(accept,p,44)
+        let part = accept[p..end]
+        let sep = Find(part,0,59)
+        let mime = text.TrimAscii(part[0..sep])
+        if text.EqIgnoreCaseASCII(mime,b"application/json") || Ends(mime,b"+json") {
+            var ok = true
+            var at = sep+1
+            while at < part.len {
+                let stop = Find(part,at,59)
+                let arg: []u8 = text.TrimAscii(part[at..stop])
+                if arg.len >= 2 && text.LowerASCII(arg[0]) == 113 && arg[1] == 61 {
+                    ok = false
+                    for j in 2..arg.len { if arg[j] >= 49 && arg[j] <= 57 { ok = true } }
+                }
+                at = stop+1
+            }
+            if ok { return true }
+        }
+        p = end+1
+    }
+    return false
+}
+
+func WeakETag(body: []u8, mut out: []mut u8) -> usize {
+    var digest: [32]u8
+    crypto.Sha256Into(body,digest[..])
+    if out.len < 26 { return text.Bad() }
+    text.Put(out,0,b"W/\"")
+    if text.Base64UrlEncode(digest[0..16],out[3..25]) != 22 { return text.Bad() }
+    return text.Byte(out,25,34)
+}
+
+func opaqueTag(v: []u8) -> []u8 {
+    if v.len >= 2 && v[0] == 87 && v[1] == 47 { return v[2..v.len] }
+    return v
+}
+
+func IfNoneMatch(value: []u8, tag: []u8) -> bool {
+    if text.Equal(text.TrimAscii(value),b"*") { return true }
+    let target = opaqueTag(tag)
+    if target.len < 2 || target[0] != 34 || target[target.len-1] != 34 { return false }
+    var p: usize = 0
+    while p < value.len {
+        while p < value.len && (space(value[p]) || value[p] == 44) { p = p+1 }
+        if value.len-p >= 2 && value[p] == 87 && value[p+1] == 47 { p = p+2 }
+        if p >= value.len || value[p] != 34 { return false }
+        let end = Find(value,p+1,34)
+        if end == value.len { return false }
+        let same: bool = text.Equal(value[p..end+1],target)
+        p = end+1
+        while p < value.len && space(value[p]) { p = p+1 }
+        if p < value.len && value[p] != 44 { return false }
+        if same { return true }
+    }
+    return false
+}
+
+func CacheControl(personal: bool, immutable: bool) -> []u8 {
+    if personal { return b"private, no-store" }
+    if immutable { return b"public, max-age=31536000, immutable" }
+    return b"public, max-age=0, must-revalidate"
+}
+
+func NavHeaders(mut out: []mut u8, at: usize, partial: bool, target: []u8) -> usize {
+    var n = text.Put(out,at,b"Vary: X-Kor-Nav, Accept, Cookie\r\n")
+    if partial { n = text.Put(out,n,b"X-Kor-Nav: 1\r\n") }
+    if target.len == 0 { return n }
+    if partial { n = text.Put(out,n,b"X-Kor-Redirect: ") } else { n = text.Put(out,n,b"Location: ") }
+    n = text.Put(out,n,ReturnTarget(target))
+    return text.Put(out,n,b"\r\n")
+}
+
+// A flash value has its own MAC domain. Its UTF-8 payload is at most 128 bytes.
+func SignFlash(key: []u8, msg: []u8, expires: i64, mut out: []mut u8) -> usize {
+    if key.len < 32 || msg.len == 0 || msg.len > 128 || !text.ValidUTF8(msg) || expires <= 0 { return text.Bad() }
+    var raw: [169]u8
+    raw[0] = 3
+    for i in 0..8 { raw[1+i] = ((expires as u64) >> (((7-i)*8) as u64)) as u8 }
+    let n = text.Put(raw[..],9,msg)
+    crypto.HmacSha256Into(key,raw[0..n],raw[n..n+32])
+    return text.Base64UrlEncode(raw[0..n+32],out)
+}
+
+func OpenFlash(key: []u8, signed: []u8, now: i64, mut out: []mut u8) -> usize {
+    if key.len < 32 || signed.len > 226 || now < 0 { return text.Bad() }
+    var raw: [169]u8
+    let size = text.Base64UrlDecode(signed,raw[..])
+    if size < 42 || size > 169 || raw[0] != 3 { return text.Bad() }
+    let n = size-32
+    var mac: [32]u8
+    crypto.HmacSha256Into(key,raw[0..n],mac[..])
+    if !crypto.ConstTimeEq(raw[n..size],mac[..]) { return text.Bad() }
+    var expiry: u64 = 0
+    for i in 1..9 { expiry = (expiry << 8u64) | (raw[i] as u64) }
+    if !time.BeforeExpiry(now,expiry as i64) { return text.Bad() }
+    return text.Put(out,0,raw[9..n])
+}
+
+func identifier(name: []u8) -> bool {
+    if name.len == 0 || name.len > 64 { return false }
+    for i in 0..name.len {
+        let c = text.LowerASCII(name[i])
+        if (c < 97 || c > 122) && c != 45 && c != 95 && (i == 0 || c < 48 || c > 57) { return false }
+    }
+    return true
+}
+
+// Only simple dimensions, colors, identifiers and lists cross the dynamic
+// CSS boundary. Functions, escapes, comments and delimiters stay in static CSS.
+func CssValue(value: []u8) -> bool {
+    let trimmed: []u8 = text.TrimAscii(value)
+    if value.len == 0 || value.len > 256 || trimmed.len == 0 { return false }
+    for i in 0..value.len {
+        let c = text.LowerASCII(value[i])
+        if (c < 97 || c > 122) && (c < 48 || c > 57) && Find(b" #.,-%_",0,c) == 7 { return false }
+    }
+    return true
+}
+
+func CssRule(mut out: []mut u8, at: usize, scope: []u8, class: []u8, property: []u8, value: []u8) -> usize {
+    if !identifier(scope) || !identifier(property) || !CssValue(value) { return text.Bad() }
+    var n = text.Put(out,at,b"[data-kd-s=\"")
+    n = text.Put(out,n,scope)
+    n = text.Put(out,n,b"\"]")
+    if class.len != 0 {
+        if !identifier(class) { return text.Bad() }
+        n = text.Put(out,n,b" .")
+        n = text.Put(out,n,class)
+    }
+    n = text.Byte(out,n,123)
+    n = text.Put(out,n,property)
+    n = text.Byte(out,n,58)
+    n = text.Put(out,n,value)
+    return text.Byte(out,n,125)
+}
+
+func CssToken(mut out: []mut u8, at: usize, scope: []u8, name: []u8, value: []u8) -> usize {
+    var prop: [64]u8
+    if !identifier(name) || name.len > 62 { return text.Bad() }
+    text.Put(prop[..],0,b"--")
+    let n = text.Put(prop[..],2,name)
+    return CssRule(out,at,scope,b"",prop[0..n],value)
+}
+
+// A shared signal uses the ordinary GSXM envelope. Each dirty subscriber
+// gets one operation whose first path segment names its island.
+struct SharedSignal { value: i32, version: u32, subscribers: u32, dirty: u32 }
+
+func Publish(s: &mut SharedSignal, value: i32) -> u32 {
+    if s.version == 0 || s.value != value {
+        s.value = value
+        s.version = s.version+1
+        s.dirty = s.dirty | s.subscribers
+    }
+    return s.dirty
+}
+
+func SharedBegin(mut out: []mut u8, id: []u8, s: &SharedSignal) -> usize {
+    if id.len < 2 || id[0] != 36 || !identifier(id[1..id.len]) { return text.Bad() }
+    return GsxmBegin(out,id,s.version)
+}
+
+func SharedText(mut out: []mut u8, at: usize, s: &mut SharedSignal, bit: u32, path: []u8, value: []u8) -> usize {
+    if bit == 0 || (bit & (bit-1)) != 0 || (s.subscribers & bit) == 0 { return text.Bad() }
+    if (s.dirty & bit) == 0 { return at }
+    var children: [1]u32
+    let n = GsxmAppend(out,at,0,path,b"",value,b"",children[0..0])
+    if n != text.Bad() { s.dirty = s.dirty ^ bit }
+    return n
+}
+
+func Escaped(mut out: []mut u8, at: usize, value: []u8) -> usize {
+    if at > out.len { return text.Bad() }
+    let n = text.HtmlEscape(value,out[at..out.len])
+    if n == text.Bad() { return n }
+    return at+n
+}
+
+// Dynamic markup attributes are escaped separately after scheme validation.
+func SafeHref(value: []u8) -> bool {
+    if value.len >= 2 && value[0] == 47 && value[1] == 47 { return false }
+    var scheme = true
+    for i in 0..value.len {
+        let c = value[i]
+        if c <= 32 || c == 92 || c == 127 { return false }
+        if c == 47 || c == 63 || c == 35 { scheme = false }
+        if scheme && c == 58 {
+            let prefix = value[0..i]
+            if !text.EqIgnoreCaseASCII(prefix,b"https") && !text.EqIgnoreCaseASCII(prefix,b"http") && !text.EqIgnoreCaseASCII(prefix,b"mailto") && !text.EqIgnoreCaseASCII(prefix,b"tel") { return false }
+            scheme = false
+        }
+    }
+    return true
+}

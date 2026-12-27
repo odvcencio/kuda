@@ -1931,6 +1931,11 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 					return base + "<" + strings.Join(resolvedArgs, ", ") + ">"
 				}
 			}
+			// Keep the import qualifier on inferred struct literals. Later
+			// field lookups and reference arguments resolve in the caller.
+			if strings.Contains(retPrefix, ".") {
+				return retPrefix
+			}
 			return sd.Name
 		case ExprField:
 			if chainScope, ok := exprDotChain(e.Left); ok {

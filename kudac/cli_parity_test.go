@@ -318,7 +318,7 @@ func TestNativeKudacCLIOracleParity(t *testing.T) {
 	oracle := cliTool{bin: filepath.Join(dir, "kuda"), dir: dir}
 	build := exec.CommandContext(t.Context(), "go", "build", "-o", oracle.bin, "./cmd/kuda")
 	build.Dir = ".."
-	build.Env = append(os.Environ(), "GOWORK=off", "TMPDIR=/tmp")
+	build.Env = append(os.Environ(), "GOWORK=off", "TMPDIR="+dir)
 	// In a linked checkout an ancestor may have its own .git directory.
 	// Point VCS stamping at this worktree's gitfile and leave its index alone.
 	if info, err := os.Stat("../.git"); err == nil && info.Mode().IsRegular() {
@@ -686,8 +686,19 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			t.Fatal(err)
 		}
 		raw := string(cliRead(t, path))
-		goCheck := g.run(t, "check", path)
-		nativeCheck := n.want(t, goCheck.status, "check", "--json", path)
+		// kudac checks/verifies a single source, while kuda check/verify now links the enclosing
+		// project. Check the real project, then compare identical standalone
+		// bytes for both CLIs, retaining the missing-sibling diagnostic gate.
+		checkPath := path
+		if _, err := os.Stat(filepath.Join(filepath.Dir(path), "kuda.toml")); err == nil {
+			project := g
+			project.stats = nil
+			project.want(t, 0, "check", "--no-cache", path).codes(t)
+			checkPath = filepath.Join(g.dir, "standalone.kd")
+			cliWrite(t, checkPath, []byte(raw))
+		}
+		goCheck := g.run(t, "check", checkPath)
+		nativeCheck := n.want(t, goCheck.status, "check", "--json", checkPath)
 		check := nativeCheck.report(t, "check")
 		if check.Stage != "sema" || check.Decls == 0 {
 			t.Fatalf("%s: %+v", name, check)
@@ -729,8 +740,8 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		}
 		warnings += lint.Count
 
-		goVerify := g.run(t, "verify", "--json", path)
-		nativeVerify := n.want(t, goVerify.status, "verify", "--json", path)
+		goVerify := g.run(t, "verify", "--json", checkPath)
+		nativeVerify := n.want(t, goVerify.status, "verify", "--json", checkPath)
 		if goCheck.status != 0 {
 			goVerify.codes(t, append([]string{"KD2002"}, check.Codes...)...)
 			nativeVerify.codes(t, check.Codes...)

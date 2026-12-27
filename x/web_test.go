@@ -92,6 +92,10 @@ import std.text
 import x.web
 
 func Proof() -> i32 {
+    var probe: [3]u8
+    probe[2] = 42
+    let view = probe.as_bytes()
+    if view.len != 3 || view[2] != 42 {return 51}
     var buf: [768]u8
     var dst: [256]u8
     var sha: crypto.Sha1Digest
@@ -162,6 +166,28 @@ func Proof() -> i32 {
     var lines: web.SseCursor
     if web.SseNext(&mut lines,b"data:x\r",dst[..]) != 0 || web.SseNext(&mut lines,b"data:x\r\ndata:y\r\r",dst[..]) != 1 {return 35}
     if !text.Equal(dst[0..lines.length],b"x\ny") {return 36}
+    if web.FormField(b"x=0&%6Eame=a+b%2B",b"name",dst[..]) != 4 || !text.Equal(dst[0..4],b"a b+") {return 37}
+    if web.FormField(b"x=1&%78=2",b"x",dst[..]) != text.Bad() || web.FormField(b"x=%",b"x",dst[..]) != text.Bad() {return 38}
+    if web.ReturnTarget(b"//evil").len != 1 || web.ReturnTarget(b"/\\evil").len != 1 || web.ReturnTarget(b"javascript:x").len != 1 || web.ReturnTarget(b"/%0d").len != 1 || web.ReturnTarget(b"/a\n").len != 1 {return 39}
+    if !text.Equal(web.ReturnTarget(b"/a?b=1#here"),b"/a?b=1#here") {return 40}
+    if !web.WantsJSON(b"Accept: text/plain, Application/JSON; q=0.5\r\n\r\n",0) || web.WantsJSON(b"Accept: application/json;q=0\r\n\r\n",0) {return 41}
+    if web.WeakETag(b"sample",dst[..]) != 26 || !web.IfNoneMatch(dst[2..26],dst[0..26]) || !web.IfNoneMatch(b"\"a\", W/\"b\"",b"\"b\"") || web.IfNoneMatch(b"\"a\"",b"\"b\"") {return 42}
+    if !text.Equal(web.CacheControl(true,true),b"private, no-store") || web.NavHeaders(buf[..],0,true,b"/a") > 768 || text.IndexOfSub(buf[..],b"X-Kor-Redirect: /a\r\n") < 0 {return 43}
+    let flash = web.SignFlash(key,b"saved",20,buf[..])
+    if flash > 768 || web.OpenFlash(key,buf[0..flash],19,dst[..]) != 5 || !text.Equal(dst[0..5],b"saved") || web.OpenFlash(key,buf[0..flash],20,dst[..]) != text.Bad() {return 44}
+    buf[10] = buf[10] ^ 1u8
+    if web.OpenFlash(key,buf[0..flash],10,dst[..]) != text.Bad() {return 45}
+    if web.CssValue(b"</STYLE>") || web.CssValue(b"url(x)") || web.CssValue(b"red;}") || web.CssValue(b"u\\72l") {return 46}
+    let css = web.CssToken(buf[..],0,b"panel",b"ink",b"#def")
+    let endcss = web.CssRule(buf[..],css,b"panel",b"box",b"padding",b"4px 8px")
+    if endcss > 768 || text.IndexOfSub(buf[0..endcss],b"[data-kd-s=\"panel\"] .box{padding:4px 8px}") < 0 {return 47}
+    var s = web.SharedSignal.{subscribers: 3}
+    if web.Publish(&mut s,8) != 3 {return 48}
+    let start = web.SharedBegin(buf[..],b"$level",&s)
+    let first = web.SharedText(buf[..],start,&mut s,1,b"a",b"8")
+    if s.dirty != 2 {return 49}
+    let total = web.SharedText(buf[..],first,&mut s,2,b"b",b"16")
+    if total > 768 || web.Publish(&mut s,8) != 0 || !web.GsxmOpen(buf[0..total],&mut p) || p.remaining != 2 {return 50}
     return 0
 }
 func main() -> i32 {return Proof()}

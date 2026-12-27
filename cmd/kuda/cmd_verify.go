@@ -1,17 +1,83 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/kdm"
+	"github.com/odvcencio/kuda/pkg"
 	"github.com/odvcencio/kuda/verify"
 )
+
+func projectEntrySource(proj *pkg.Project) []byte {
+	if proj == nil {
+		return nil
+	}
+	lp := proj.PkgByName[proj.EntryPackage]
+	if lp == nil {
+		return nil
+	}
+	files := append([]string(nil), lp.Files...)
+	sort.Strings(files)
+	var b bytes.Buffer
+	for _, f := range files {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.Write(lp.Sources[f])
+	}
+	return b.Bytes()
+}
+
+func loadVerifyTarget(inFile string, includeTests bool) (*ir.Module, []byte, error) {
+	target := enclosingPackage(inFile)
+	if isKudaProject(target) {
+		var ptrSize uint32 = 8
+		if defaultProjectTarget(target) == ir.TargetWasm32 {
+			ptrSize = 4
+		}
+		withTests := includeTests || strings.HasSuffix(filepath.Base(inFile), "_test.kd")
+		opts := pkg.Options{
+			PtrSize:             ptrSize,
+			EnforceCapabilities: true,
+			IncludeTests:        withTests,
+		}
+		var (
+			mod  *ir.Module
+			proj *pkg.Project
+			err  error
+		)
+		if info, serr := os.Stat(target); serr == nil && info.IsDir() {
+			mod, proj, err = pkg.CompilePackage(target, opts)
+		} else {
+			mod, proj, err = pkg.CompileProject(target, opts)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		return mod, projectEntrySource(proj), nil
+	}
+	src, err := os.ReadFile(inFile)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read %s: %w", inFile, err)
+	}
+	mod, diags, err := frontend.Compile(inFile, src)
+	if err != nil {
+		if len(diags) > 0 {
+			return nil, nil, fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
+		}
+		return nil, nil, err
+	}
+	return mod, src, nil
+}
 
 func cmdVerify(args []string) (int, error) {
 	// Route .kdm files cleanly to the formal component verifier.
@@ -37,15 +103,8 @@ func cmdVerify(args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
-	src, err := os.ReadFile(inFile)
+	mod, src, err := loadVerifyTarget(inFile, *includeTests)
 	if err != nil {
-		return 1, fmt.Errorf("read %s: %w", inFile, err)
-	}
-	mod, diags, err := frontend.Compile(inFile, src)
-	if err != nil {
-		if len(diags) > 0 {
-			return 1, fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
-		}
 		return 1, err
 	}
 
