@@ -320,6 +320,42 @@ them to descendants once. Camera and transform changes upload frame uniforms.
 Material changes also upload materials. Visibility changes need only commands.
 Rebuild the plan and player for a new mesh, object list or canvas size.
 
+To draw many copies of the same indexed panel, declare its instance stream
+before building the plan. This example starts empty, reserves 100 copies
+and fills the active rows before the first frame.
+
+```go
+if err := s.SetInstanceTransforms(panel, nil); err != nil {
+    return err
+}
+plan, err := scene3d.BuildBrowserPlanV2WithInstanceCapacity(s, caps, indices,
+    map[scene3d.ObjectID]int{panel: 100})
+if err != nil {
+    return err
+}
+if err := plan.SetInstanceTransforms(panel, matrices); err != nil {
+    return err
+}
+// Move the first panel before a later frame.
+if err := plan.UpdateInstanceTransforms(panel, 0, movedMatrix); err != nil {
+    return err
+}
+```
+
+Use 16 column-major floats per transform. For a tint, use `SetInstances`
+and `UpdateInstances` with four more floats for linear RGBA. Material and
+instance alpha multiply once. The plan fixes each stream's input format
+and capacity at build time. Without an explicit reservation, the initial
+row count is the capacity. Rebuild to change the format or exceed that count.
+
+The single WebGPU pipeline uses 64-byte rows, or 80-byte rows if any
+reserved stream includes color, even when hidden. Untinted rows use white
+in a mixed pass. Ordinary meshes share one identity row. Hidden objects
+and empty streams issue no draw. A replacement can shrink to zero and
+grow again within capacity. An update only changes existing rows. Each
+frame uploads one span from the first changed row to the last per stream.
+Unchanged rows at either end and count-only edits require no write.
+
 Submit each frame in order to one player. Keep frame IDs increasing across
 epochs. For a retryable submission failure, retry the same bytes. To restore
 all resources on the same player, increase the epoch passed to `plan.Frame`.

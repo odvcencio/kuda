@@ -22,6 +22,8 @@ type BrowserPlanV2 struct {
 	surface                         gfx3d.ReplayCapabilities
 	ranges                          []meshRangeV2
 	vertices, indices, shader       []byte
+	instances                       []byte
+	instanceStride                  int // floats per row in slot 1, zero for ordinary scenes
 	uniforms, materials             []byte
 	lastCamera                      Camera
 	transformsDirty, materialsDirty bool
@@ -32,8 +34,16 @@ type BrowserPlanV2 struct {
 // BuildBrowserPlanV2 copies the scene into a WebGPU triangle-list plan. Each
 // optional index slice addresses the vertices of the object returned by AddMesh.
 // An absent key means consecutive triangles. Geometry and scene edits made by
-// the caller after this call never affect the snapshot.
+// the caller after this call never affect the snapshot. An instance stream
+// reserves as many rows as it has at build time.
 func BuildBrowserPlanV2(s *Scene, surface gfx3d.ReplayCapabilities, indices map[ObjectID][]int) (*BrowserPlanV2, error) {
+	return BuildBrowserPlanV2WithInstanceCapacity(s, surface, indices, nil)
+}
+
+// BuildBrowserPlanV2WithInstanceCapacity reserves additional room for streams
+// declared with Scene.SetInstances or Scene.SetInstanceTransforms. Each map
+// value is the maximum number of rows, including the initial ones.
+func BuildBrowserPlanV2WithInstanceCapacity(s *Scene, surface gfx3d.ReplayCapabilities, indices map[ObjectID][]int, capacity map[ObjectID]int) (*BrowserPlanV2, error) {
 	if s == nil {
 		return nil, fmt.Errorf("scene3d: nil scene")
 	}
@@ -47,12 +57,33 @@ func BuildBrowserPlanV2(s *Scene, surface gfx3d.ReplayCapabilities, indices map[
 		return nil, fmt.Errorf("scene3d: expected an RGBA8 or BGRA8 surface")
 	}
 	p := &BrowserPlanV2{surface: surface, Camera: s.Camera, ClearColor: s.ClearColor}
-	if err := p.snapshotMeshes(s, indices); err != nil {
+	if err := p.snapshotMeshes(s, indices, capacity); err != nil {
 		return nil, err
 	}
 	p.uniforms = make([]byte, uniformStrideV2*len(p.ranges))
 	p.materials = make([]byte, len(p.uniforms))
-	bundle, err := gfx3d.CompileShader(DefaultShaderProgram(), gfx3d.TargetWGSL)
+	prog := DefaultShaderProgram()
+	strides := []uint32{32}
+	layouts := []gfx3d.WebGPUVertexLayout{{Attributes: []gfx3d.WebGPUVertexAttribute{
+		{Location: 0, Offset: 0, Format: "float32x3"},
+		{Location: 1, Offset: 12, Format: "float32x3"},
+		{Location: 2, Offset: 24, Format: "float32x2"},
+	}}}
+	if p.instanceStride != 0 {
+		prog.Modules |= gfx3d.ModInstancing
+		if p.instanceStride == InstanceStrideFloats {
+			prog.Modules |= gfx3d.ModInstanceColor
+		}
+		strides = append(strides, uint32(p.instanceStride*4))
+		layout := gfx3d.WebGPUVertexLayout{Instance: true}
+		for i := range uint32(p.instanceStride / 4) {
+			layout.Attributes = append(layout.Attributes, gfx3d.WebGPUVertexAttribute{
+				Location: 3 + i, Offset: 16 * i, Format: "float32x4",
+			})
+		}
+		layouts = append(layouts, layout)
+	}
+	bundle, err := gfx3d.CompileShader(prog, gfx3d.TargetWGSL)
 	if err != nil {
 		return nil, err
 	}
@@ -64,6 +95,7 @@ func BuildBrowserPlanV2(s *Scene, surface gfx3d.ReplayCapabilities, indices map[
 	for _, b := range []gfx3d.BufferDesc{
 		{Name: "vertices", SizeBytes: uint64(len(p.vertices)), External: true},
 		{Name: "indices", SizeBytes: uint64(len(p.indices)), External: true},
+		{Name: "instances", SizeBytes: uint64(len(p.instances)), External: true},
 		{Name: "uniforms", SizeBytes: uint64(len(p.uniforms)), External: true},
 		{Name: "materials", SizeBytes: uint64(len(p.materials)), External: true},
 	} {
@@ -88,15 +120,11 @@ func BuildBrowserPlanV2(s *Scene, surface gfx3d.ReplayCapabilities, indices map[
 	p.Manifest, err = cg.BuildManifest(gfx3d.ManifestOptions{
 		Shaders: []gfx3d.ApprovedShaderArtifact{{ID: 1, SHA256: sha256.Sum256(p.shader)}},
 		Pipelines: []gfx3d.PipelineDescriptor{{
-			ID: 1, SampleCount: 1, VertexEntry: "vs_main", FragmentEntry: "fs_main", VertexStrides: []uint32{32},
+			ID: 1, SampleCount: 1, VertexEntry: "vs_main", FragmentEntry: "fs_main", VertexStrides: strides,
 			ColorFormats: []uint32{surface.SurfaceFormat}, DepthFormat: gfx3d.GpuFormatDepth24Plus,
 			MinBindingSizes: []gfx3d.BindingSize{{Group: 0, Binding: 0, Size: 128}, {Group: 1, Binding: 0, Size: 64}},
 			WebGPU: &gfx3d.WebGPUState{
-				VertexBuffers: []gfx3d.WebGPUVertexLayout{{Attributes: []gfx3d.WebGPUVertexAttribute{
-					{Location: 0, Offset: 0, Format: "float32x3"},
-					{Location: 1, Offset: 12, Format: "float32x3"},
-					{Location: 2, Offset: 24, Format: "float32x2"},
-				}}},
+				VertexBuffers: layouts,
 				BindGroups: [][]gfx3d.WebGPUBinding{
 					{{Binding: 0, Kind: gfx3d.GpuBindingUniform, Visibility: gfx3d.WebGPUVertex | gfx3d.WebGPUFragment, Dynamic: true}},
 					{{Binding: 0, Kind: gfx3d.GpuBindingUniform, Visibility: gfx3d.WebGPUFragment, Dynamic: true}},
@@ -160,6 +188,7 @@ const (
 	materialGroupV2
 	depthV2
 	depthViewV2
+	instancesV2
 	firstSurfaceV2
 )
 
@@ -201,6 +230,13 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 	var e gfx3d.GPUCommandEncoderV2
 	if setup {
 		p.createResources(&e)
+	} else if p.instanceStride != 0 {
+		for _, r := range p.ranges {
+			if r.dirtyEnd != 0 {
+				start, end := r.dirtyStart, r.dirtyEnd
+				e.Record(gfx3d.GpuOpWriteBuffer, instancesV2, uint32(start), e.Bulk(p.instances[start:end]), uint32(end-start))
+			}
+		}
 	}
 	if first || p.transformsDirty {
 		p.state.Graph.UpdateWorldMatrices()
@@ -231,8 +267,11 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 	depth := [8]uint32{depthViewV2, 1, gfx3d.GpuLoadClear, gfx3d.GpuStoreDiscard, math.Float32bits(1)}
 	e.Record(gfx3d.GpuOpBeginRenderPass, 1, 1, e.BulkWords(color[:]...), e.BulkWords(depth[:]...), 1)
 	e.Record(gfx3d.GpuOpSetPipeline, pipelineV2)
+	if p.instanceStride != 0 {
+		e.Record(gfx3d.GpuOpSetVertexBuffer, 1, instancesV2, 0, uint32(len(p.instances)))
+	}
 	for i, r := range p.ranges {
-		if !p.state.Objects[i].Visible || r.vertexCount == 0 {
+		if !p.state.Objects[i].Visible || r.vertexCount == 0 || r.instanceCount == 0 {
 			continue
 		}
 		off := uint32(i) * uniformStrideV2
@@ -240,10 +279,10 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 		e.Record(gfx3d.GpuOpSetBindGroup, 1, materialGroupV2, 1, e.BulkWords(off))
 		e.Record(gfx3d.GpuOpSetVertexBuffer, 0, verticesV2, r.vertexOffset, r.vertexCount*32)
 		if r.indexCount == 0 {
-			e.Record(gfx3d.GpuOpDraw, r.vertexCount, 1, 0, 0)
+			e.Record(gfx3d.GpuOpDraw, r.vertexCount, uint32(r.instanceCount), 0, uint32(r.firstInstance))
 		} else {
 			e.Record(gfx3d.GpuOpSetIndexBuffer, indicesV2, r.indexFormat, r.indexOffset, r.indexBytes())
-			e.Record(gfx3d.GpuOpDrawIndexed, r.indexCount, 1, 0, 0, 0)
+			e.Record(gfx3d.GpuOpDrawIndexed, r.indexCount, uint32(r.instanceCount), 0, 0, uint32(r.firstInstance))
 		}
 	}
 	e.Record(gfx3d.GpuOpEndPass)
@@ -254,9 +293,17 @@ func (p *BrowserPlanV2) Frame(frameID uint64, epoch uint32) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	limits := gfx3d.DefaultDeviceLimits()
 	if setup {
-		if _, err = gfx3d.DecodeAndValidateGPUFrameV2(frame, p.Manifest, gfx3d.DefaultDeviceLimits()); err != nil {
+		if _, err = gfx3d.DecodeAndValidateGPUFrameV2(frame, p.Manifest, limits); err != nil {
 			return nil, err
+		}
+	} else if len(frame) > int(limits.MaxFrameBytes) {
+		return nil, fmt.Errorf("scene3d: GPU v2 frame too large")
+	}
+	if p.instanceStride != 0 {
+		for i := range p.ranges {
+			p.ranges[i].dirtyEnd = 0
 		}
 	}
 	p.surfaceHandle, p.epoch, p.lastID = surface, epoch, frameID
@@ -274,6 +321,10 @@ func (p *BrowserPlanV2) createResources(e *gfx3d.GPUCommandEncoderV2) {
 	if len(p.indices) > 0 {
 		e.Record(gfx3d.GpuResBuffer, indicesV2, uint32(len(p.indices)), gfx3d.GpuUsageIndex|gfx3d.GpuUsageCopyDst)
 		uploadV2(e, indicesV2, p.indices)
+	}
+	if p.instanceStride != 0 {
+		e.Record(gfx3d.GpuResBuffer, instancesV2, uint32(len(p.instances)), gfx3d.GpuUsageVertex|gfx3d.GpuUsageCopyDst)
+		uploadV2(e, instancesV2, p.instances)
 	}
 	e.Record(gfx3d.GpuResShader, shaderV2, 1, e.Bulk(p.shader), uint32(len(p.shader)))
 	e.Record(gfx3d.GpuResPipeline, pipelineV2, 0, shaderV2, 1)
