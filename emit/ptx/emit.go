@@ -11,7 +11,8 @@ import (
 
 var entryName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// Emit lowers exported elementwise loops, row reductions and block reductions.
+// Emit lowers exported elementwise loops, row and block reductions, and
+// bounded top-k selections. Top-k appends u32 candidate and rank counts.
 // Pass arguments in declaration order and append the common u32 length
 // for elementwise and block kernels or u32 rows and columns for row reductions. The
 // caller must keep writable slices disjoint from the other arguments.
@@ -234,6 +235,11 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 	if len(body) > 1 {
 		if ret, ok := body[len(body)-1].(*ir.Return); ok && ret.Val == nil {
 			body = body[:len(body)-1]
+		}
+	}
+	if reduce && !deterministic {
+		if m := matchTopK(fn, body); m != nil {
+			return m.emit(k, out)
 		}
 	}
 	if len(body) != 1 && !(reduce && len(body) >= 3) {

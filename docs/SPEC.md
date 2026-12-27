@@ -909,6 +909,81 @@ same stream with 256 threads per block and the same row and part counts.
 The scratch contents are private to this pair. Grouped launches use the
 single-kernel form. Measure both forms for your matrix size and device.
 
+#### Rank a small vector on one CUDA warp
+
+Select up to 32 distinct indices by key and return a score for each.
+For example, build this router with
+`kuda build --target=ptx --march=sm_75 -o routes.ptx routes.kd`.
+
+```kuda
+pkg routes
+
+@fastmath
+@export("route")
+func route(x: []f32, bias: []f32, ids: []mut u32, weights: []mut f32, scale: f32) {
+    if x.len > 256 || ids.len > 32 || ids.len > x.len { return }
+    var total: f32 = 0.0f32
+    for t in 0..ids.len {
+        var best: usize = x.len
+        var bestKey: f32 = 0.0f32
+        var bestScore: f32 = 0.0f32
+        for j in 0..x.len {
+            var available = true
+            for u in 0..t {
+                if ids[u] == (j as u32) { available = false }
+            }
+            if available {
+                let score = 1.0f32 / (1.0f32 + math.f32_exp_approx(-x[j]))
+                let key = score + bias[j]
+                if best == x.len || key > bestKey {
+                    best = j
+                    bestKey = key
+                    bestScore = score
+                }
+            }
+        }
+        ids[t] = best as u32
+        weights[t] = bestScore
+        total = total + bestScore
+    }
+    for i in 0..ids.len {
+        weights[i] = weights[i] / (total + 1.0e-20f32) * scale
+    }
+}
+```
+
+Launch `route` with one block of 32 threads. Pass the four device
+pointers and `f32` scale in declaration order, then two `u32` counts
+for `x.len` and `ids.len`. Provide one bias per input and one weight per
+rank. A null bias pointer in the PTX launch supplies positive zeros.
+Give the portable function a slice of zeros for the same effect. Keep
+both output slices disjoint from each other and from the inputs.
+
+The guard is part of the pattern. Replace 256 with a positive integer
+through 256 to specialize the number of registers per lane. Out-of-range
+counts and zero ranks write nothing. With `--ptx-groups=N`, launch
+`route_grouped` with grid `(1,N,1)`. Each descriptor has the same
+fields at byte offsets 0, 8, 16, 24, 32, 36 and 40 and a 48-byte stride.
+
+Keep the serial loops and strict comparison as shown. A tie keeps
+the first remaining index. A NaN key wins only if that index is the
+first still available, just as in the serial scan. The score, key and
+final weight expressions may use supported scalar operations. The first
+two read only the current inputs, scale and optional maximum, and the
+key may use the score. The final expression can read the current weight,
+total and scale. Total accumulates the selected scores in rank order.
+
+For softmax scores, insert the following scan before `var total`, then
+use `let score = math.f32_exp_approx(x[j] - mx)`. Approximate math can
+change the ranking of close scores across targets.
+
+```kuda
+var mx: f32 = math.f32_from_bits(4286578688u32)
+for i in 0..x.len {
+    if x[i] > mx { mx = x[i] }
+}
+```
+
 #### CUDA block reductions followed by a parallel loop
 
 Use one block to compute a sum and apply it to every element without
