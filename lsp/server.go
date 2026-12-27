@@ -110,6 +110,7 @@ type rpcMessage struct {
 }
 
 type rpcError struct {
+	Data    any    `json:"data,omitempty"`
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 }
@@ -122,6 +123,7 @@ type openDoc struct {
 	asiUnits      []uint16
 	asiLineStarts []uint32
 	tree          *gts.Tree
+	index         *check.FileIndex
 	isKDM         bool
 	src           []byte
 	kdmFile       *kdm.File
@@ -138,19 +140,24 @@ type stdlibCatalog struct {
 }
 
 type Server struct {
-	mu          sync.Mutex
-	lang        *gts.Language
-	pool        *gts.ParserPool
-	highlighter *gts.Highlighter
-	outliner    *gts.Outliner
-	tagger      *gts.Tagger
-	baseIdx     *check.WorkspaceIndex
-	liveFork    *overlay.Layer
-	liveRes     *check.CheckResult
-	openDocs    map[string]*openDoc
-	notify      func(method string, params any)
-	stdlibOnce  sync.Once
-	stdlibCat   *stdlibCatalog
+	mu               sync.Mutex
+	snapshotSeq      uint64
+	tokenSeq         uint64
+	tokenCache       []tokenEntry
+	hints            InlayHintConfig
+	trustedWorkspace bool
+	lang             *gts.Language
+	pool             *gts.ParserPool
+	highlighter      *gts.Highlighter
+	outliner         *gts.Outliner
+	tagger           *gts.Tagger
+	baseIdx          *check.WorkspaceIndex
+	liveFork         *overlay.Layer
+	liveRes          *check.CheckResult
+	openDocs         map[string]*openDoc
+	notify           func(method string, params any)
+	stdlibOnce       sync.Once
+	stdlibCat        *stdlibCatalog
 }
 
 // NewServer constructs a Kuda LSP 3.17 + Plan 9 /acid server using the embedded
@@ -179,6 +186,7 @@ func NewFromBlob(name string, blob []byte, highlightsSCM, tagsSCM string, baseId
 		return nil, err
 	}
 	return &Server{
+		snapshotSeq: 1, hints: defaultHints,
 		lang: lang, pool: gts.NewParserPool(lang),
 		highlighter: hl, outliner: ol, tagger: tg,
 		baseIdx: baseIdx, openDocs: make(map[string]*openDoc), notify: notify,
@@ -277,45 +285,26 @@ func decodeRPC[T any](raw json.RawMessage) (T, *rpcError) {
 }
 
 func (s *Server) dispatch(method string, params json.RawMessage) (any, *rpcError) {
+	if !s.HasMethod(method) {
+		return nil, &rpcError{Code: -32601, Message: "unknown method: " + method}
+	}
 	switch method {
 	case "initialize":
+		var p struct {
+			Options json.RawMessage `json:"initializationOptions"`
+		}
+		var options struct {
+			Hints            json.RawMessage `json:"inlayHints"`
+			TrustedWorkspace bool            `json:"trustedWorkspace"`
+		}
+		if len(params) > 0 && json.Unmarshal(params, &p) != nil {
+			return nil, &rpcError{Code: -32602, Message: "invalid initialize params"}
+		}
+		s.SetTrustedWorkspace(json.Unmarshal(p.Options, &options) == nil && options.TrustedWorkspace)
+		s.configureHints(options.Hints)
 		return map[string]any{
-			"capabilities": map[string]any{
-				"textDocumentSync": map[string]any{
-					"openClose": true,
-					"change":    2, // Incremental UTF-16 sync
-					"save":      map[string]any{"includeText": false},
-				},
-				"hoverProvider": true,
-				"completionProvider": map[string]any{
-					"triggerCharacters": []string{".", ":", "@", "/"},
-					"resolveProvider":   false,
-				},
-				"definitionProvider":      true,
-				"referencesProvider":      true,
-				"documentSymbolProvider":  true,
-				"workspaceSymbolProvider": true,
-				"renameProvider": map[string]any{
-					"prepareProvider": true,
-				},
-				"documentFormattingProvider": true,
-				"codeActionProvider": map[string]any{
-					"codeActionKinds": []string{"quickfix", "source.formatDocument"},
-				},
-				"signatureHelpProvider": map[string]any{
-					"triggerCharacters": []string{"(", ","},
-				},
-				"inlayHintProvider": true,
-				"semanticTokensProvider": map[string]any{
-					"legend": map[string]any{
-						"tokenTypes":     semanticTokenTypes,
-						"tokenModifiers": semanticTokenModifiers,
-					},
-					"full": true,
-				},
-				"experimental": map[string]any{"acidInspect": true, "highlights": true},
-			},
-			"serverInfo": map[string]any{"name": "kuda-acid-lsp", "version": "0.2.0"},
+			"capabilities": s.InitializeCapabilities(),
+			"serverInfo":   map[string]any{"name": serverName, "version": serverVersion},
 		}, nil
 	case "initialized", "shutdown", "exit":
 		return map[string]any{}, nil
@@ -482,14 +471,39 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *rpcError
 			return nil, &rpcError{Code: -32603, Message: err.Error()}
 		}
 		return res, nil
-	case "textDocument/semanticTokens/full":
+	case "workspace/didChangeConfiguration":
+		var p struct {
+			Settings struct {
+				Kuda struct{ InlayHints json.RawMessage }
+			}
+		}
+		if json.Unmarshal(params, &p) != nil {
+			return nil, &rpcError{Code: -32602, Message: "invalid settings"}
+		}
+		s.configureHints(p.Settings.Kuda.InlayHints)
+		return nil, nil
+	case "workspace/executeCommand":
+		return s.executeCommand(params)
+	case "codeLens/resolve":
+		return decodeRPC[CodeLens](params)
+	case "textDocument/typeDefinition", "textDocument/implementation",
+		"textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls",
+		"textDocument/prepareTypeHierarchy", "typeHierarchy/supertypes", "typeHierarchy/subtypes",
+		"textDocument/foldingRange", "textDocument/selectionRange", "textDocument/documentHighlight",
+		"textDocument/documentLink", "textDocument/codeLens":
+		return s.navigation(method, params)
+	case "textDocument/semanticTokens/full", "textDocument/semanticTokens/full/delta":
 		p, rerr := decodeRPC[struct {
-			TextDocument docID `json:"textDocument"`
+			PreviousResultID string
+			TextDocument     docID `json:"textDocument"`
 		}](params)
 		if rerr != nil {
 			return nil, rerr
 		}
-		res, err := s.semanticTokensFull(p.TextDocument.URI)
+		if method == "textDocument/semanticTokens/full" {
+			p.PreviousResultID = ""
+		}
+		res, err := s.semanticTokens(p.TextDocument.URI, p.PreviousResultID)
 		if err != nil {
 			return nil, &rpcError{Code: -32603, Message: err.Error()}
 		}
@@ -633,7 +647,7 @@ func (d *openDoc) treeOffsetUTF16(pos Position) uint32 {
 }
 
 func offsetUTF16In(units []uint16, lineStarts []uint32, pos Position) uint32 {
-	if pos.Line <= 0 && pos.Character <= 0 {
+	if pos.Line < 0 || pos.Line == 0 && pos.Character <= 0 {
 		return 0
 	}
 	if pos.Line >= len(lineStarts) {
@@ -737,6 +751,7 @@ func isValidIdent(s string) bool {
 func (s *Server) didOpen(uri string, version int, text string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.snapshotSeq++
 	units := utf16.Encode([]rune(text))
 	path := s.resolveWorkspacePathLocked(uri)
 	if isKDMURI(uri) {
@@ -778,11 +793,22 @@ func (s *Server) didOpen(uri string, version int, text string) error {
 func (s *Server) didClose(uri string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.snapshotSeq++
 	if old, ok := s.openDocs[uri]; ok {
 		if old.tree != nil {
 			old.tree.Release()
 		}
 		delete(s.openDocs, uri)
+		if !old.isKDM && s.liveFork != nil {
+			s.liveFork.Close()
+			s.liveFork, s.liveRes = nil, nil
+			for _, od := range s.openDocs {
+				if !od.isKDM {
+					_ = s.refreshWorkspaceAndPublishLocked(od)
+					break
+				}
+			}
+		}
 	}
 }
 
@@ -793,6 +819,7 @@ func (s *Server) didChange(uri string, version int, changes []ContentChange) err
 	if !ok {
 		return fmt.Errorf("document not open: %s", uri)
 	}
+	s.snapshotSeq++
 	for _, ch := range changes {
 		ins := utf16.Encode([]rune(ch.Text))
 		if ch.Range == nil {
@@ -864,7 +891,9 @@ func (s *Server) didChange(uri string, version int, changes []ContentChange) err
 
 func (s *Server) refreshWorkspaceAndPublishLocked(doc *openDoc) error {
 	diags := []Diagnostic{}
-	if s.baseIdx != nil {
+	if s.baseIdx == nil {
+		doc.index = check.LowerFile(doc.path, s.lang, doc.tree.Source(), doc.tree.RootNode(), nil, nil)
+	} else {
 		fork, err := s.baseIdx.Layer.Fork()
 		if err != nil {
 			return err
@@ -986,33 +1015,21 @@ func (s *Server) documentSymbols(uri string) ([]DocumentSymbol, error) {
 			if d.Receiver != nil {
 				methodByLine[d.NameLine] = d
 			}
-			if d.Kind == check.KindTrait {
-				r := Range{
-					Start: Position{Line: max(0, d.StartLine-1), Character: 0},
-					End:   Position{Line: max(0, d.EndLine-1), Character: 0},
-				}
-				sel := Range{
-					Start: Position{Line: max(0, d.NameLine-1), Character: max(0, d.NameCol-1)},
-					End:   Position{Line: max(0, d.NameLine-1), Character: max(0, d.NameCol-1) + utf16Len(d.Name)},
-				}
-				var children []DocumentSymbol
+			switch d.Kind {
+			case check.KindTrait, check.KindImpl, check.KindTest, check.KindVerify:
+				item := s.hierarchyItem(d)
+				sym := DocumentSymbol{Name: d.Name, Kind: item.Kind, Range: item.Range, SelectionRange: item.SelectionRange}
 				for _, m := range d.Methods {
-					mr := Range{
-						Start: Position{Line: max(0, m.NameLine-1), Character: max(0, m.NameCol-1)},
-						End:   Position{Line: max(0, m.NameLine-1), Character: max(0, m.NameCol-1) + utf16Len(m.Name)},
+					mi := s.hierarchyItem(m)
+					child := DocumentSymbol{Name: m.Name, Detail: m.FormatSignature(), Kind: 6, Range: mi.Range, SelectionRange: mi.SelectionRange}
+					if d.Kind == check.KindImpl {
+						child.Detail = d.FormatSignature()
+						// Retain flat method entries for existing outline consumers.
+						syms = append(syms, child)
 					}
-					children = append(children, DocumentSymbol{Name: m.Name, Detail: m.FormatSignature(), Kind: 6, Range: mr, SelectionRange: mr})
+					sym.Children = append(sym.Children, child)
 				}
-				syms = append(syms, DocumentSymbol{Name: d.Name, Kind: 11, Range: r, SelectionRange: sel, Children: children})
-			}
-			if d.Kind == check.KindImpl {
-				for _, m := range d.Methods {
-					mr := Range{
-						Start: Position{Line: max(0, m.NameLine-1), Character: max(0, m.NameCol-1)},
-						End:   Position{Line: max(0, m.NameLine-1), Character: max(0, m.NameCol-1) + utf16Len(m.Name)},
-					}
-					syms = append(syms, DocumentSymbol{Name: m.Name, Detail: d.FormatSignature(), Kind: 6, Range: mr, SelectionRange: mr})
-				}
+				syms = append(syms, sym)
 			}
 		}
 		for i := range syms {
@@ -1190,51 +1207,26 @@ func curEnclosingDecl(n *gts.Node, w *walk.Walker) *gts.Node {
 }
 
 func findLocalInFn(fnNode *gts.Node, ident string, limitByte uint32, w *walk.Walker) (*gts.Node, string) {
-	if fnNode == nil {
-		return nil, ""
+	nm, _, ty := findLocalBindingNode(fnNode, ident, limitByte, w)
+	return nm, ty
+}
+
+func visibleAt(n *gts.Node, off uint32, w *walk.Walker) bool {
+	if n.StartByte() > off {
+		return false
 	}
-	var found *gts.Node
-	var typ string
-	gts.Walk(fnNode, func(n *gts.Node, _ int) gts.WalkAction {
-		if n.StartByte() <= limitByte {
-			switch w.Type(n) {
-			case "fn_decl":
-				if rc := w.Field(n, "receiver"); rc != nil {
-					if nm := w.Field(rc, "name"); nm != nil && w.Text(nm) == ident {
-						found = nm
-						if tp := w.Field(rc, "type"); tp != nil {
-							typ = cleanTypeText(w.Text(tp))
-						} else {
-							typ = ""
-						}
-					}
-				}
-			case "param", "var_spec", "arena_stmt":
-				if nm := w.Field(n, "name"); nm != nil && w.Text(nm) == ident {
-					found = nm
-					if w.Type(n) == "arena_stmt" {
-						typ = "Arena"
-					} else if tp := w.Field(n, "type"); tp != nil {
-						typ = cleanTypeText(w.Text(tp))
-					} else {
-						typ = ""
-					}
-				}
-			case "for_stmt":
-				if it := w.Field(n, "item"); it != nil && w.Text(it) == ident {
-					found = it
-					typ = ""
-				}
-			case "alt_arm":
-				if bd := w.Field(n, "binding"); bd != nil && w.Text(bd) == ident {
-					found = bd
-					typ = ""
-				}
-			}
+	if w.Type(n) == "var_spec" {
+		if v := w.Field(n, "value"); v != nil && off >= v.StartByte() && off < v.EndByte() {
+			return false
 		}
-		return gts.WalkContinue
-	})
-	return found, typ
+	}
+	for p := n; p != nil; p = p.Parent() {
+		switch w.Type(p) {
+		case "block", "for_stmt", "alt_arm", "arena_stmt", "fn_decl":
+			return off < p.EndByte()
+		}
+	}
+	return true
 }
 
 func findLocalBindingNode(fnNode *gts.Node, ident string, limitByte uint32, w *walk.Walker) (*gts.Node, *gts.Node, string) {
@@ -1244,7 +1236,7 @@ func findLocalBindingNode(fnNode *gts.Node, ident string, limitByte uint32, w *w
 	var nameNode, initNode *gts.Node
 	var declTyp string
 	gts.Walk(fnNode, func(n *gts.Node, _ int) gts.WalkAction {
-		if n.StartByte() <= limitByte {
+		if visibleAt(n, limitByte, w) {
 			switch w.Type(n) {
 			case "fn_decl":
 				if rc := w.Field(n, "receiver"); rc != nil {
@@ -1303,13 +1295,22 @@ func (s *Server) highlightCount(uri string) int {
 	return 0
 }
 
+func (s *Server) uriLocked(path string) string {
+	for uri, doc := range s.openDocs {
+		if doc.path == path {
+			return uri
+		}
+	}
+	return pathToURI(path)
+}
+
 func (s *Server) fileSourceLocked(path string) ([]byte, bool) {
 	if strings.HasPrefix(path, "stdlib/") {
 		src, ok := s.getStdlibLocked().sources[path]
 		return src, ok
 	}
-	uri := pathToURI(path)
-	if od, ok := s.openDocs[uri]; ok && len(od.src) > 0 {
+	uri := s.uriLocked(path)
+	if od, ok := s.openDocs[uri]; ok {
 		return od.src, true
 	}
 	if s.liveFork != nil {
@@ -1359,6 +1360,11 @@ func (s *Server) fileIndexLocked(path string) *check.FileIndex {
 	if s.baseIdx != nil {
 		return s.baseIdx.Files[path]
 	}
+	for _, od := range s.openDocs {
+		if od.path == path {
+			return od.index
+		}
+	}
 	return nil
 }
 
@@ -1371,20 +1377,28 @@ func (s *Server) lookupPkgExportLocked(pkg, name string) *check.DeclHIR {
 		}
 	}
 	if s.baseIdx != nil {
-		if m, ok := s.baseIdx.PkgExports[pkg]; ok {
-			if id, ok := m[name]; ok {
-				if s.liveRes != nil {
-					if ov, ok2 := s.liveRes.OverlaySyms[id]; ok2 {
-						return ov
-					}
-				}
-				return s.baseIdx.Symbols[id]
-			}
+		id := s.baseIdx.PkgExports[pkg][name]
+		if id == "" {
+			id = s.baseIdx.PkgExports[s.baseIdx.ShortPkg[pkg]][name]
 		}
-		if full, ok := s.baseIdx.ShortPkg[pkg]; ok {
-			if m, ok := s.baseIdx.PkgExports[full]; ok {
-				if id, ok := m[name]; ok {
-					return s.baseIdx.Symbols[id]
+		if d := s.baseIdx.Symbols[id]; d != nil {
+			if s.liveRes != nil {
+				if live := s.liveRes.OverlaySyms[id]; live != nil {
+					return live
+				}
+				if s.liveRes.ModFiles[d.File] != nil {
+					return nil
+				}
+			}
+			return d
+		}
+	} else {
+		for _, od := range s.openDocs {
+			if od.index != nil && od.index.Package == pkg {
+				for _, d := range od.index.Decls {
+					if d.ExportName() == name {
+						return d
+					}
 				}
 			}
 		}
@@ -1406,6 +1420,13 @@ func (s *Server) resolveScopeExportLocked(path, scope, name string) *check.DeclH
 		if scope == "" || scope == fi.Package {
 			if d := s.lookupPkgExportLocked(fi.Package, name); d != nil {
 				return d
+			}
+			if scope == "" {
+				for _, im := range fi.Imports {
+					if slices.Contains(im.Items, name) {
+						return s.lookupPkgExportLocked(im.Pkg, name)
+					}
+				}
 			}
 		} else {
 			for _, im := range fi.Imports {
@@ -1446,6 +1467,22 @@ func (s *Server) resolveFileMethodLocked(path, recvType, methodName string) *che
 	if d := s.resolveScopeExportLocked(path, scope, key); d != nil && d.Receiver != nil {
 		return d
 	}
+	if typ := s.resolveFileTypeLocked(path, base); typ != nil {
+		for _, d := range s.workspaceDeclsLocked() {
+			match := d.Kind == check.KindTrait && d.ID == typ.ID
+			if d.Kind == check.KindImpl {
+				recv := s.resolveFileTypeLocked(d.File, d.TargetType)
+				match = recv != nil && recv.ID == typ.ID
+			}
+			if match {
+				for _, m := range d.Methods {
+					if m.Name == methodName {
+						return m
+					}
+				}
+			}
+		}
+	}
 	if fi := s.fileIndexLocked(path); fi != nil && scope == "" {
 		for _, im := range fi.Imports {
 			if d := s.lookupPkgExportLocked(im.Pkg, key); d != nil && d.Receiver != nil {
@@ -1485,7 +1522,17 @@ func (s *Server) allDeclsLocked(includeStdlib bool) []*check.DeclHIR {
 	seen := make(map[string]*check.DeclHIR)
 	if s.baseIdx != nil {
 		for id, d := range s.baseIdx.Symbols {
-			seen[id] = d
+			if s.liveRes == nil || s.liveRes.ModFiles[d.File] == nil {
+				seen[id] = d
+			}
+		}
+	} else {
+		for _, od := range s.openDocs {
+			if od.index != nil {
+				for _, d := range od.index.Decls {
+					seen[d.ID] = d
+				}
+			}
 		}
 	}
 	if s.liveRes != nil {
@@ -1515,7 +1562,7 @@ func (s *Server) allDeclsLocked(includeStdlib bool) []*check.DeclHIR {
 }
 
 func (s *Server) fileByteSpanToLocationLocked(file string, startB, endB uint32, fallbackLine1 int) *Location {
-	uri := pathToURI(file)
+	uri := s.uriLocked(file)
 	if od, ok := s.openDocs[uri]; ok && od.tree != nil {
 		if ur, ok2 := od.tree.UTF16RangeForByteRange(startB, endB); ok2 {
 			return &Location{URI: uri, Range: ptRange(ur.StartPoint, ur.EndPoint)}

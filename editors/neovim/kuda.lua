@@ -13,12 +13,24 @@ vim.filetype.add({
 
 local root_markers = { "kuda.toml", ".git" }
 
+local function refresh_lenses(bufnr)
+  vim.lsp.codelens.refresh({ bufnr = bufnr })
+end
+
+-- Set vim.g.kuda_refresh_lenses = true to refresh labels on attach.
+local function on_attach(client, bufnr)
+  if vim.g.kuda_refresh_lenses and client.server_capabilities.codeLensProvider then
+    refresh_lenses(bufnr)
+  end
+end
+
 -- Neovim 0.11+ native vim.lsp.config API.
 if vim.lsp and vim.lsp.config and vim.lsp.enable then
   vim.lsp.config("kuda", {
     cmd = { "kuda", "lsp" },
     filetypes = { "kuda", "kdm" },
     root_markers = root_markers,
+    on_attach = on_attach,
     settings = {
       kuda = {
         inlayHints = { enable = true },
@@ -27,23 +39,22 @@ if vim.lsp and vim.lsp.config and vim.lsp.enable then
   })
   vim.lsp.enable("kuda")
 else
-  -- Neovim 0.10 / nvim-lspconfig fallback.
-  local ok_lsp, lspconfig = pcall(require, "lspconfig")
-  local ok_cfg, configs = pcall(require, "lspconfig.configs")
-  if ok_lsp and ok_cfg then
-    if not configs.kuda then
-      local util = require("lspconfig.util")
-      configs.kuda = {
-        default_config = {
-          cmd = { "kuda", "lsp" },
-          filetypes = { "kuda", "kdm" },
-          root_dir = util.root_pattern(unpack(root_markers)),
-          single_file_support = true,
-        },
-      }
-    end
-    lspconfig.kuda.setup({})
-  end
+  -- Neovim 0.10 can start a client directly on FileType.
+  vim.api.nvim_create_autocmd("FileType", {
+    group = vim.api.nvim_create_augroup("KudaLsp", { clear = true }),
+    pattern = { "kuda", "kdm" },
+    callback = function(event)
+      local root = vim.fs.root(event.buf, root_markers)
+        or vim.fs.dirname(vim.api.nvim_buf_get_name(event.buf))
+      vim.lsp.start({
+        name = "kuda",
+        cmd = { "kuda", "lsp" },
+        root_dir = root,
+        cmd_cwd = root,
+        on_attach = on_attach,
+      }, { bufnr = event.buf })
+    end,
+  })
 end
 
 -- Helper command: `:KudaAcid` calls Kuda's Plan 9 `acid/inspect` endpoint at cursor.
@@ -62,3 +73,21 @@ vim.api.nvim_create_user_command("KudaAcid", function()
     end
   end)
 end, { desc = "Inspect enclosing Kuda declaration via Plan 9 acid/inspect" })
+
+vim.api.nvim_create_user_command("KudaProbe", function()
+  if vim.fn.executable("kuda") == 0 then
+    vim.notify("Cannot find kuda on PATH", vim.log.levels.ERROR)
+    return
+  end
+  vim.system({ "kuda", "lsp", "--probe", "--client", "neovim" }, {
+    cwd = vim.fs.root(0, root_markers),
+    text = true,
+  }, vim.schedule_wrap(function(result)
+    local level = result.code == 0 and vim.log.levels.INFO or vim.log.levels.ERROR
+    vim.notify((result.stdout or "") .. (result.stderr or ""), level)
+  end))
+end, { desc = "Check Kuda language server capabilities" })
+
+vim.api.nvim_create_user_command("KudaLens", function()
+  refresh_lenses(vim.api.nvim_get_current_buf())
+end, { desc = "Refresh Kuda CodeLens labels" })

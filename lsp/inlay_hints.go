@@ -1,13 +1,64 @@
 package lsp
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 
 	gts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/taproot/walk"
 	"github.com/odvcencio/kuda/check"
+	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/verify"
 )
+
+type InlayHintConfig struct {
+	Types      bool `json:"types"`
+	Parameters bool `json:"parameters"`
+	Sizes      bool `json:"sizes"`
+	Uses       bool `json:"uses"`
+	AllocFacts bool `json:"allocFacts"`
+}
+
+var defaultHints = InlayHintConfig{true, true, true, true, true}
+
+func (s *Server) configureHints(raw json.RawMessage) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg := s.hints
+	if json.Unmarshal(raw, &cfg) == nil {
+		s.hints = cfg
+	}
+}
+
+// Only show facts the verifier can establish for this document version.
+func verifiedHints(doc *openDoc) map[string]*verify.FuncFreestandingInfo {
+	file, diags, err := frontend.Parse(doc.path, doc.src)
+	if err != nil || file == nil || len(diags) > 0 {
+		return nil
+	}
+	checked, diags := frontend.Check(file)
+	if checked == nil || len(diags) > 0 {
+		return nil
+	}
+	mod, err := frontend.Lower(checked)
+	if err != nil {
+		return nil
+	}
+	report, err := verify.AnalyzeFreestanding(mod)
+	if err != nil {
+		return nil
+	}
+	facts := make(map[string]*verify.FuncFreestandingInfo)
+	for _, info := range report.Functions {
+		facts[info.Name] = info
+	}
+	for _, v := range report.Violations {
+		delete(facts, v.Func)
+	}
+	return facts
+}
 
 type InlayHint struct {
 	Position     Position `json:"position"`
@@ -53,10 +104,38 @@ func (s *Server) inlayHints(uri string, rng *Range) ([]InlayHint, error) {
 		}
 	}
 
+	facts := sync.OnceValue(func() map[string]*verify.FuncFreestandingInfo { return verifiedHints(doc) })
 	hints := make([]InlayHint, 0, 16)
 	gts.Walk(doc.tree.RootNode(), func(n *gts.Node, _ int) gts.WalkAction {
 		switch w.Type(n) {
+		case "call_expr":
+			if !s.hints.Parameters {
+				break
+			}
+			target := s.calleeLocked(doc.path, n, w)
+			if target == nil {
+				break
+			}
+			j := 0
+			for i := 1; i < n.NamedChildCount() && j < len(target.Params); i++ {
+				arg := n.NamedChild(i)
+				if strings.Contains(w.Type(arg), "comment") || w.Type(arg) == "type_args" {
+					continue
+				}
+				name := target.Params[j].Name
+				j++
+				if name == "" || name == "_" || name == w.Text(arg) {
+					continue
+				}
+				p := doc.nodeRange(arg).Start
+				if inRange(p) {
+					hints = append(hints, InlayHint{Position: p, Label: name + ":", Kind: 2, PaddingRight: true})
+				}
+			}
 		case "var_spec":
+			if !s.hints.Types {
+				break
+			}
 			if p := n.Parent(); p == nil || (w.Type(p) != "let_stmt" && w.Type(p) != "var_stmt") {
 				return gts.WalkContinue
 			}
@@ -81,6 +160,9 @@ func (s *Server) inlayHints(uri string, rng *Range) ([]InlayHint, error) {
 				})
 			}
 		case "struct_decl":
+			if !s.hints.Sizes {
+				break
+			}
 			nm := w.Field(n, "name")
 			if nm == nil {
 				return gts.WalkContinue
@@ -116,16 +198,25 @@ func (s *Server) inlayHints(uri string, rng *Range) ([]InlayHint, error) {
 				}
 			}
 		case "fn_decl":
-			if w.Field(n, "uses") != nil {
-				return gts.WalkContinue
-			}
+
 			nm := w.Field(n, "name")
 			body := w.Field(n, "body")
 			if nm == nil || body == nil {
 				return gts.WalkContinue
 			}
 			d := declByKey[string(check.KindFn)+":"+w.Text(nm)]
-			if d == nil || len(d.EffUses) == 0 {
+			if d != nil && s.hints.AllocFacts && (hasAttr(d, "@no_alloc") || hasAttr(d, "@budget")) {
+				p := doc.nodeRange(nm).End
+				if info := facts()[d.Name]; info != nil && inRange(p) {
+					if hasAttr(d, "@no_alloc") && info.AllocBytes == 0 {
+						hints = append(hints, InlayHint{Position: p, Label: "@no_alloc", PaddingLeft: true})
+					}
+					if info.HasStackBudget {
+						hints = append(hints, InlayHint{Position: p, Label: fmt.Sprintf("stack ≤ %d B", info.StackBudgetBytes), PaddingLeft: true})
+					}
+				}
+			}
+			if !s.hints.Uses || w.Field(n, "uses") != nil || d == nil || len(d.EffUses) == 0 {
 				return gts.WalkContinue
 			}
 			posB := int(body.StartByte())

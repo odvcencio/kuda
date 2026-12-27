@@ -44,7 +44,8 @@ const (
 )
 
 type SemanticTokens struct {
-	Data []uint32 `json:"data"`
+	ResultID string   `json:"resultId"`
+	Data     []uint32 `json:"data"`
 }
 
 func captureToSemanticToken(capture string) (tokType uint32, mods uint32, ok bool) {
@@ -103,9 +104,62 @@ type absSemanticToken struct {
 	line, start, length, tokType, mods uint32
 }
 
-func (s *Server) semanticTokensFull(uri string) (*SemanticTokens, error) {
+func (s *Server) semanticTokens(uri, previous string) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	full, err := s.tokensLocked(uri)
+	if err != nil {
+		return nil, err
+	}
+	s.tokenSeq++
+	full.ResultID = fmt.Sprintf("st-%d", s.tokenSeq)
+	var result any = full
+	for _, entry := range s.tokenCache {
+		if entry.uri == uri && entry.ResultID == previous {
+			result = SemanticTokensDelta{full.ResultID, tokenEdits(entry.Data, full.Data)}
+			break
+		}
+	}
+	if len(s.tokenCache) == 32 {
+		copy(s.tokenCache, s.tokenCache[1:])
+		s.tokenCache = s.tokenCache[:31]
+	}
+	s.tokenCache = append(s.tokenCache, tokenEntry{uri, *full})
+	return result, nil
+}
+
+type tokenEntry struct {
+	uri string
+	SemanticTokens
+}
+
+type SemanticTokensDelta struct {
+	ResultID string               `json:"resultId"`
+	Edits    []SemanticTokensEdit `json:"edits"`
+}
+
+type SemanticTokensEdit struct {
+	Start       int      `json:"start"`
+	DeleteCount int      `json:"deleteCount"`
+	Data        []uint32 `json:"data"`
+}
+
+func tokenEdits(a, b []uint32) []SemanticTokensEdit {
+	i := 0
+	for i < len(a) && i < len(b) && a[i] == b[i] {
+		i++
+	}
+	if i == len(a) && i == len(b) {
+		return []SemanticTokensEdit{}
+	}
+	for len(a) > i && len(b) > i && a[len(a)-1] == b[len(b)-1] {
+		a = a[:len(a)-1]
+		b = b[:len(b)-1]
+	}
+	return []SemanticTokensEdit{{i, len(a) - i, b[i:]}}
+}
+
+func (s *Server) tokensLocked(uri string) (*SemanticTokens, error) {
 	doc, ok := s.openDocs[uri]
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", uri)

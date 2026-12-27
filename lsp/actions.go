@@ -27,7 +27,7 @@ type CodeAction struct {
 	Title       string         `json:"title"`
 	Kind        string         `json:"kind"`
 	Diagnostics []Diagnostic   `json:"diagnostics,omitempty"`
-	IsPreferred bool           `json:"isPreferred,omitempty"`
+	IsPreferred bool           `json:"isPreferred"`
 	Edit        *WorkspaceEdit `json:"edit,omitempty"`
 }
 
@@ -164,6 +164,7 @@ func (s *Server) codeAction(params CodeActionParams) ([]CodeAction, error) {
 		}
 	}
 
+	actions = append(actions, s.sourceActionsLocked(doc, params.Range, diags)...)
 	// Offer canonical `kuda fmt` quick-fix whenever document differs from formatted output.
 	rawSrc := doc.src
 	if len(rawSrc) == 0 {
@@ -281,4 +282,301 @@ func buildAddImportEdit(doc *openDoc, src []byte, lang *gts.Language, pkgName st
 	}
 	p := Position{Line: insertLine, Character: 0}
 	return TextEdit{Range: Range{Start: p, End: p}, NewText: "import " + pkgName + "\n"}, true
+}
+
+func insertAt(p Position, text string) TextEdit { return TextEdit{Range{p, p}, text} }
+
+func indentAt(doc *openDoc, p Position) string {
+	prefix := doc.linePrefixAtUTF16(p)
+	return prefix[:len(prefix)-len(strings.TrimLeft(prefix, " \t"))]
+}
+
+func (s *Server) sourceActionsLocked(doc *openDoc, r Range, diags []Diagnostic) []CodeAction {
+	var out []CodeAction
+	add := func(title, kind string, edits ...TextEdit) {
+		out = append(out, CodeAction{Title: title, Kind: kind, Edit: &WorkspaceEdit{Changes: map[string][]TextEdit{doc.uri: edits}}})
+	}
+	w := walk.NewWalker(s.lang, doc.tree.Source())
+	gts.Walk(doc.tree.RootNode(), func(n *gts.Node, _ int) gts.WalkAction {
+		switch w.Type(n) {
+		case "import_decl":
+			for _, dg := range diags {
+				if dg.Code == "KD2050" && containsRange(doc.nodeRange(n), Range{dg.Range.Start, dg.Range.Start}) {
+					if edit, ok := unusedImportEdit(doc, n, w, dg); ok {
+						add("Remove unused import", "quickfix", edit)
+					}
+				}
+			}
+		case "match_expr":
+			if containsRange(doc.nodeRange(n), r) {
+				if edit, ok := s.matchEdit(doc, n, w); ok {
+					add("Fill exhaustive match", "quickfix", edit)
+				}
+			}
+		case "let_stmt", "var_stmt":
+			if containsRange(doc.nodeRange(n), r) {
+				if edit, ok := clunkEdit(doc, n, w); ok {
+					add("Add defer plan9.clunk", "quickfix", edit)
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+	if r.Start == r.End || !containsRange(Range{End: doc.endPositionUTF16()}, r) {
+		return out
+	}
+	start, end := doc.treeOffsetUTF16(r.Start), doc.treeOffsetUTF16(r.End)
+	if start >= end {
+		return out
+	}
+	n := doc.tree.NamedDescendantForUTF16Range(start, end)
+	f := curEnclosingDecl(n, w)
+	if f == nil || w.Type(f) != "fn_decl" {
+		return out
+	}
+	text := string(doc.src[doc.byteForUTF16(doc.offsetUTF16(r.Start)):doc.byteForUTF16(doc.offsetUTF16(r.End))])
+	name := ""
+	for i := 1; ; i++ {
+		name = fmt.Sprintf("extracted_%d", i)
+		if !bytes.Contains(doc.src, []byte(name)) && s.resolveScopeExportLocked(doc.path, "", name) == nil {
+			break
+		}
+	}
+	if doc.nodeRange(n) == r && expressionNode(n, w) {
+		stmt := n
+		for stmt.Parent() != nil && w.Type(stmt.Parent()) != "block" && stmt != f {
+			stmt = stmt.Parent()
+		}
+		if stmt != f && stmt.Parent() != nil {
+			p := doc.nodeRange(stmt).Start
+			if p != r.Start {
+				add("Extract var", "refactor.extract", insertAt(p, "let "+name+" = "+text+"\n"+indentAt(doc, p)), TextEdit{r, name})
+			}
+		}
+	}
+	if edits := s.extractFunc(doc, w, f, n, r, name, text); edits != nil {
+		add("Extract func", "refactor.extract", edits...)
+	}
+	return out
+}
+
+func unusedImportEdit(doc *openDoc, n *gts.Node, w *walk.Walker, dg Diagnostic) (TextEdit, bool) {
+	r := doc.nodeRange(n)
+	spec := n.NamedChild(0)
+	if spec == nil {
+		return TextEdit{}, false
+	}
+	path := spec.NamedChild(0)
+	if path != nil && strings.Contains(w.Text(path), "{") {
+		var items []*gts.Node
+		for i := 0; i < path.NamedChildCount(); i++ {
+			c := path.NamedChild(i)
+			if w.Type(c) == "identifier" && strings.Contains(string(doc.tree.Source()[path.StartByte():c.StartByte()]), "{") {
+				items = append(items, c)
+			}
+		}
+		if len(items) > 1 {
+			for i, c := range items {
+				cr := doc.nodeRange(c)
+				if !containsRange(cr, Range{dg.Range.Start, dg.Range.Start}) && !strings.Contains(dg.Message, "\""+w.Text(c)+"\"") {
+					continue
+				}
+				if i+1 < len(items) {
+					cr.End = doc.nodeRange(items[i+1]).Start
+				} else {
+					cr.Start = doc.nodeRange(items[i-1]).End
+				}
+				span := doc.src[doc.byteForUTF16(doc.offsetUTF16(cr.Start)):doc.byteForUTF16(doc.offsetUTF16(cr.End))]
+				if bytes.Contains(span, []byte("/")) {
+					return TextEdit{}, false
+				}
+				return TextEdit{Range: cr}, true
+			}
+			return TextEdit{}, false
+		}
+	}
+	if r.Start.Line != r.End.Line {
+		return TextEdit{}, false
+	}
+	line := r.End.Line
+	end := doc.endPositionUTF16()
+	if line+1 < len(doc.lineStarts) {
+		end = Position{Line: line + 1}
+	}
+	tail := doc.src[doc.byteForUTF16(doc.offsetUTF16(r.End)):doc.byteForUTF16(doc.offsetUTF16(end))]
+	if len(bytes.TrimSpace(tail)) == 0 && strings.TrimSpace(doc.linePrefixAtUTF16(r.Start)) == "" {
+		r.Start.Character = 0
+		r.End = end
+	}
+	return TextEdit{Range: r}, true
+}
+
+func (s *Server) matchEdit(doc *openDoc, n *gts.Node, w *walk.Walker) (TextEdit, bool) {
+	subject := n.NamedChild(0)
+	if subject == nil || !strings.HasSuffix(w.Text(n), "}") {
+		return TextEdit{}, false
+	}
+	ty := s.inferExprTypeLocked(doc.path, curEnclosingDecl(n, w), subject, w)
+	d := s.resolveFileTypeLocked(doc.path, ty)
+	if d == nil || d.Kind != check.KindEnum {
+		return TextEdit{}, false
+	}
+	seen := map[string]bool{}
+	for i := 1; i < n.NamedChildCount(); i++ {
+		arm := n.NamedChild(i)
+		if w.Type(arm) != "match_arm" {
+			continue
+		}
+		pat := arm.NamedChild(0)
+		if pat == nil {
+			return TextEdit{}, false
+		}
+		key, _, _ := strings.Cut(w.Text(pat), "(")
+		if key == "_" {
+			return TextEdit{}, false
+		}
+		seen[key[strings.LastIndex(key, ".")+1:]] = true
+	}
+	pos := byteOffsetToUTF16Pos(doc.tree.Source(), int(n.EndByte()-1))
+	indent := indentAt(doc, pos)
+	var arms strings.Builder
+	for _, v := range d.Variants {
+		if seen[v.Name] {
+			continue
+		}
+		payload := ""
+		if v.Type != "" {
+			payload = "(_)"
+		}
+		fmt.Fprintf(&arms, "\n%s    %s.%s%s => {\n%s        // TODO\n%s    }", indent, d.Name, v.Name, payload, indent, indent)
+	}
+	if arms.Len() == 0 {
+		return TextEdit{}, false
+	}
+	return insertAt(pos, arms.String()+"\n"+indent), true
+}
+
+func clunkEdit(doc *openDoc, n *gts.Node, w *walk.Walker) (TextEdit, bool) {
+	spec := n.NamedChild(0)
+	block := n.Parent()
+	if spec == nil || block == nil || w.Type(block) != "block" {
+		return TextEdit{}, false
+	}
+	val, nm := w.Field(spec, "value"), w.Field(spec, "name")
+	if val == nil || nm == nil || w.Type(val) != "call_expr" || w.Text(nm) == "_" {
+		return TextEdit{}, false
+	}
+	callee := w.Text(w.Field(val, "callee"))
+	if callee != "plan9.open" && callee != "sys.plan9.open" {
+		return TextEdit{}, false
+	}
+	for i := 0; i < block.NamedChildCount(); i++ {
+		stmt := block.NamedChild(i)
+		if w.Type(stmt) != "defer_stmt" {
+			continue
+		}
+		call := stmt.NamedChild(0)
+		if call != nil && w.Type(call) == "call_expr" && call.NamedChildCount() == 2 && w.Text(call.NamedChild(1)) == w.Text(nm) {
+			switch w.Text(call.NamedChild(0)) {
+			case "clunk", "plan9.clunk", "sys.plan9.clunk":
+				return TextEdit{}, false
+			}
+		}
+	}
+	p := doc.nodeRange(n).End
+	return insertAt(p, "\n"+indentAt(doc, p)+"defer plan9.clunk("+w.Text(nm)+")"), true
+}
+
+func expressionNode(n *gts.Node, w *walk.Walker) bool {
+	t := w.Type(n)
+	if !(strings.HasSuffix(t, "_expr") || strings.HasSuffix(t, "_literal") || t == "identifier") {
+		return false
+	}
+	if isLocalDeclNameNode(n, w) || isNonBindingRefParent(n, w) {
+		return false
+	}
+	if p := n.Parent(); p != nil {
+		switch w.Type(p) {
+		case "assign_stmt", "call_expr":
+			return p.NamedChild(0) != n
+		case "type_identifier", "variant_pattern", "scoped_identifier":
+			return false
+		}
+	}
+	return true
+}
+
+// Only move complete statements with typed, read-only inputs and no escaping locals.
+func (s *Server) extractFunc(doc *openDoc, w *walk.Walker, f, n *gts.Node, r Range, name, text string) []TextEdit {
+	if w.Type(f.Parent()) != "annotated_item" || w.Field(f, "uses") != nil {
+		return nil
+	}
+	block := n
+	for block != nil && w.Type(block) != "block" {
+		block = block.Parent()
+	}
+	if block == nil {
+		return nil
+	}
+	var stmts []*gts.Node
+	for i := 0; i < block.NamedChildCount(); i++ {
+		stmt := block.NamedChild(i)
+		sr := doc.nodeRange(stmt)
+		if sr.Start.Line < r.Start.Line || sr.Start.Line > r.End.Line || !containsRange(r, Range{sr.Start, sr.Start}) || sr.Start == r.End {
+			continue
+		}
+		if !containsRange(r, sr) {
+			return nil
+		}
+		switch w.Type(stmt) {
+		case "let_stmt", "var_stmt", "expr_stmt", "call_expr":
+		default:
+			return nil
+		}
+		stmts = append(stmts, stmt)
+	}
+	if len(stmts) == 0 || doc.nodeRange(stmts[0]).Start != r.Start || doc.nodeRange(stmts[len(stmts)-1]).End != r.End {
+		return nil
+	}
+	var args, params []string
+	seen := map[string]bool{}
+	safe := true
+	for _, stmt := range stmts {
+		gts.Walk(stmt, func(c *gts.Node, _ int) gts.WalkAction {
+			switch w.Type(c) {
+			case "block", "try_expr", "return_stmt":
+				safe = false
+			case "identifier":
+				if isNonBindingRefParent(c, w) {
+					break
+				}
+				key := w.Text(c)
+				def, val, ty := findLocalBindingNode(f, key, c.StartByte(), w)
+				if def == nil || seen[key] {
+					break
+				}
+				seen[key] = true
+				if def.StartByte() >= stmts[0].StartByte() {
+					if bytes.Contains(doc.tree.Source()[stmts[len(stmts)-1].EndByte():f.EndByte()], []byte(key)) {
+						safe = false
+					}
+					break
+				}
+				if ty == "" && val != nil {
+					ty = s.inferExprTypeLocked(doc.path, f, val, w)
+				}
+				if ty == "" || ty == "any" || ty == "void" {
+					safe = false
+				}
+				args = append(args, key)
+				params = append(params, key+": "+ty)
+			}
+			return gts.WalkContinue
+		})
+	}
+	if !safe {
+		return nil
+	}
+	helper := "\n\nfunc " + name + "(" + strings.Join(params, ", ") + ") {\n    " + text + "\n}"
+	return []TextEdit{{r, name + "(" + strings.Join(args, ", ") + ")"}, insertAt(doc.nodeRange(f).End, helper)}
 }

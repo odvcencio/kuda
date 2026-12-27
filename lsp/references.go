@@ -2,13 +2,13 @@ package lsp
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
 	gts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/taproot/walk"
 	"github.com/odvcencio/kuda/check"
-	"github.com/odvcencio/kuda/frontend"
 )
 
 type PrepareRenameResult struct {
@@ -24,231 +24,203 @@ type SymbolInformation struct {
 }
 
 type resolvedTarget struct {
-	isLocal  bool
-	name     string
-	docURI   string
-	docPath  string
-	fnStartB uint32
-	fnEndB   uint32
-	decl     *check.DeclHIR
+	name, path string
+	binding    uint32
+	alias      bool
+	decl       *check.DeclHIR
 }
 
 func (s *Server) resolveTargetAtLocked(doc *openDoc, pos Position) (*resolvedTarget, *gts.Node, error) {
 	w := walk.NewWalker(s.lang, doc.tree.Source())
-	node := identNodeAtUTF16(doc, pos, w)
-	if node == nil {
+	n := identNodeAtUTF16(doc, pos, w)
+	// The enclosing declaration can supply an identifier outside the cursor.
+	if n == nil || !containsRange(doc.nodeRange(n), Range{pos, pos}) {
 		return nil, nil, nil
 	}
-	ident := w.Text(node)
+	return s.resolveNodeLocked(doc.path, n, w), n, nil
+}
 
-	// 1. Scoped or qualified identifier (`pkg.func` or `Enum.Variant`).
-	if parent := node.Parent(); parent != nil {
-		pt := w.Type(parent)
-		if pt == "scoped_identifier" || pt == "field_expr" {
-			var sc, nm *gts.Node
-			if pt == "scoped_identifier" {
-				sc, nm = w.Field(parent, "scope"), w.Field(parent, "name")
-			} else {
-				sc, nm = w.Field(parent, "target"), w.Field(parent, "field")
+func (s *Server) resolveNodeLocked(path string, n *gts.Node, w *walk.Walker) *resolvedTarget {
+	name := w.Text(n)
+	ref := func(d *check.DeclHIR) *resolvedTarget {
+		if d == nil {
+			return nil
+		}
+		return &resolvedTarget{name: name, path: d.File, decl: d}
+	}
+	p := n.Parent()
+	if p == nil {
+		return nil
+	}
+	fi := s.fileIndexLocked(path)
+	if fi == nil {
+		return nil
+	}
+	if (w.Type(p) == "field_expr" || w.Type(p) == "scoped_identifier") && p.NamedChild(1) == n {
+		sc := p.NamedChild(0)
+		if sc == nil {
+			return nil
+		}
+		f := curEnclosingDecl(n, w)
+		if binding, _ := findLocalInFn(f, w.Text(sc), sc.StartByte(), w); binding != nil || w.Type(sc) != "identifier" {
+			ty := s.inferExprTypeLocked(path, f, sc, w)
+			return ref(s.resolveFileMethodLocked(path, ty, name))
+		}
+		return ref(s.resolveScopeExportLocked(path, w.Text(sc), name))
+	}
+	if isNonBindingRefParent(n, w) {
+		return nil
+	}
+	for _, d := range fi.Decls {
+		if d.NameByte == n.StartByte() && d.Name == name {
+			return ref(d)
+		}
+		for _, m := range d.Methods {
+			if m.NameByte == n.StartByte() && m.Name == name {
+				return ref(m)
 			}
-			if nm == node && sc != nil {
-				scopeStr := strings.TrimSpace(w.Text(sc))
-				isLocalShadow := false
-				if pt == "field_expr" && w.Type(sc) == "identifier" {
-					if fnNode := curEnclosingDecl(node, w); fnNode != nil {
-						if defNode, _ := findLocalInFn(fnNode, scopeStr, sc.StartByte(), w); defNode != nil {
-							isLocalShadow = true
-						}
-					}
+		}
+	}
+	if f := curEnclosingDecl(n, w); f != nil && w.Type(p) != "type_identifier" {
+		if def, _ := findLocalInFn(f, name, n.StartByte(), w); def != nil {
+			return &resolvedTarget{name: name, path: path, binding: def.StartByte()}
+		}
+	}
+	for _, im := range fi.Imports {
+		if im.ExplicitAlias && im.Alias == name && (w.Type(p) == "import_spec" || w.Type(p) == "field_expr" || w.Type(p) == "scoped_identifier" || w.Type(p) == "type_identifier") {
+			return &resolvedTarget{name: name, path: path, alias: true}
+		}
+		if slices.Contains(im.Items, name) {
+			return ref(s.lookupPkgExportLocked(im.Pkg, name))
+		}
+	}
+	if w.Type(p) == "import_path" {
+		return nil
+	}
+	return ref(s.resolveScopeExportLocked(path, "", name))
+}
+
+func (s *Server) symbolID(t *resolvedTarget) string {
+	if owner := s.methodOwnerLocked(t.decl); owner != nil && owner.Kind == check.KindImpl {
+		if trait := s.resolveFileTypeLocked(owner.File, owner.TraitName); trait != nil {
+			for _, m := range trait.Methods {
+				if m.Name == t.name {
+					return m.ID
 				}
-				if !isLocalShadow {
-					if target := s.resolveScopeExportLocked(doc.path, scopeStr, ident); target != nil {
-						return &resolvedTarget{name: target.Name, decl: target}, node, nil
-					}
-				}
-				if pt == "scoped_identifier" {
-					return nil, node, nil
-				}
 			}
 		}
 	}
-
-	// 2. Skip struct field accesses when resolving standalone identifiers.
-	if parent := node.Parent(); parent != nil {
-		if (w.Type(parent) == "field_expr" && w.Field(parent, "field") == node) ||
-			(w.Type(parent) == "field_init" && w.Field(parent, "name") == node) {
-			return nil, node, nil
-		}
-	}
-
-	// 3. Direct top-level declaration name in this file.
-	if fi := s.fileIndexLocked(doc.path); fi != nil {
-		for _, d := range fi.Decls {
-			if d.Name == ident && node.StartByte() >= d.NameByte && node.EndByte() <= d.NameEndB {
-				return &resolvedTarget{name: d.Name, decl: d}, node, nil
-			}
-		}
-	}
-
-	// 4. Local binding inside the enclosing function/test/verify.
-	if fnNode := curEnclosingDecl(node, w); fnNode != nil {
-		if defNode, _ := findLocalInFn(fnNode, ident, node.StartByte(), w); defNode != nil {
-			return &resolvedTarget{
-				isLocal:  true,
-				name:     ident,
-				docURI:   doc.uri,
-				docPath:  doc.path,
-				fnStartB: fnNode.StartByte(),
-				fnEndB:   fnNode.EndByte(),
-			}, node, nil
-		}
-	}
-
-	// 5. Same-package or imported declaration.
-	if target := s.resolveScopeExportLocked(doc.path, "", ident); target != nil {
-		return &resolvedTarget{name: target.Name, decl: target}, node, nil
-	}
-	if fi := s.fileIndexLocked(doc.path); fi != nil {
-		for _, im := range fi.Imports {
-			if target := s.resolveScopeExportLocked(doc.path, im.Alias, ident); target != nil {
-				return &resolvedTarget{name: target.Name, decl: target}, node, nil
-			}
-		}
-	}
-	return nil, node, nil
+	return t.decl.ID
 }
 
 func (s *Server) collectReferencesLocked(target *resolvedTarget, includeDecl bool) []Location {
 	if target == nil {
 		return []Location{}
 	}
-	var out []Location
-	if target.isLocal {
-		od, ok := s.openDocs[target.docURI]
-		if !ok || od.tree == nil {
-			return []Location{}
-		}
-		src := od.tree.Source()
-		w := walk.NewWalker(s.lang, src)
-		root := od.tree.RootNode()
-		gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
-			if n.StartByte() < target.fnStartB || n.EndByte() > target.fnEndB {
-				return gts.WalkContinue
-			}
-			if w.Type(n) != "identifier" || w.Text(n) != target.name {
-				return gts.WalkContinue
-			}
-			if isNonBindingRefParent(n, w) {
-				return gts.WalkContinue
-			}
-			if !includeDecl && isLocalDeclNameNode(n, w) {
-				return gts.WalkContinue
-			}
-			out = append(out, Location{URI: od.uri, Range: byteRangeToUTF16Range(src, od.tree, n.StartByte(), n.EndByte())})
-			return gts.WalkContinue
-		})
+	paths := []string{target.path}
+	if target.decl != nil {
+		paths = s.workspacePathsLocked()
+	}
+	return s.referencesInLocked(target, includeDecl, paths)
+}
+
+func (s *Server) referencesInLocked(target *resolvedTarget, includeDecl bool, paths []string) []Location {
+	out := []Location{}
+	if target == nil {
 		return out
 	}
-
-	if target.decl == nil {
-		return []Location{}
+	key := ""
+	if target.decl != nil {
+		key = s.symbolID(target)
 	}
-	td := target.decl
-	for _, path := range s.workspacePathsLocked() {
-		src, ok := s.fileSourceLocked(path)
-		if !ok {
-			continue
-		}
-		uri := pathToURI(path)
-		var tree *gts.Tree
-		release := false
-		if od, open := s.openDocs[uri]; open && od.tree != nil {
-			tree = od.tree
-			src = od.tree.Source()
-		} else {
-			var err error
-			src = frontend.InsertSemicolons(src)
-			tree, err = s.pool.Parse(src)
-			if err != nil || tree == nil {
-				continue
-			}
-			release = true
-		}
-		fi := s.fileIndexLocked(path)
-		samePkg := fi != nil && fi.Package == td.Package
-		var pkgAliases []string
-		if fi != nil {
-			for _, im := range fi.Imports {
-				if im.Pkg == td.Package {
-					pkgAliases = append(pkgAliases, im.Alias, im.Pkg)
-				}
-			}
-		}
-		w := walk.NewWalker(s.lang, src)
-		gts.Walk(tree.RootNode(), func(n *gts.Node, _ int) gts.WalkAction {
-			if w.Type(n) != "identifier" || w.Text(n) != td.Name {
-				return gts.WalkContinue
-			}
-			parent := n.Parent()
-			if parent != nil {
-				pt := w.Type(parent)
-				if (pt == "scoped_identifier" && w.Field(parent, "name") == n) ||
-					(pt == "field_expr" && w.Field(parent, "field") == n) {
-					var scNode *gts.Node
-					if pt == "scoped_identifier" {
-						scNode = w.Field(parent, "scope")
-					} else {
-						scNode = w.Field(parent, "target")
-					}
-					if scNode == nil {
-						return gts.WalkContinue
-					}
-					sc := strings.TrimSpace(w.Text(scNode))
-					matched := sc == td.Package
-					for _, al := range pkgAliases {
-						if sc == al {
-							matched = true
-							break
-						}
-					}
-					if !matched {
-						return gts.WalkContinue
-					}
-					out = append(out, Location{URI: uri, Range: byteRangeToUTF16Range(src, tree, n.StartByte(), n.EndByte())})
+	for _, path := range paths {
+		s.withTreeLocked(path, func(tree *gts.Tree) {
+			w := walk.NewWalker(s.lang, tree.Source())
+			gts.Walk(tree.RootNode(), func(n *gts.Node, _ int) gts.WalkAction {
+				if w.Type(n) != "identifier" || w.Text(n) != target.name {
 					return gts.WalkContinue
 				}
-			}
-			if isNonBindingRefParent(n, w) {
-				return gts.WalkContinue
-			}
-			// Check declaration site.
-			if path == td.File && n.StartByte() >= td.NameByte && n.EndByte() <= td.NameEndB {
-				if includeDecl {
-					out = append(out, Location{URI: uri, Range: byteRangeToUTF16Range(src, tree, n.StartByte(), n.EndByte())})
-				}
-				return gts.WalkContinue
-			}
-			// Skip unrelated declarations of the same name.
-			if isTopLevelDeclNameNode(n, w) {
-				return gts.WalkContinue
-			}
-			if !samePkg {
-				return gts.WalkContinue
-			}
-			// Skip identifiers shadowed by a local binding inside the enclosing function.
-			if fnNode := curEnclosingDecl(n, w); fnNode != nil {
-				if defNode, _ := findLocalInFn(fnNode, td.Name, n.StartByte(), w); defNode != nil {
+				t := s.resolveNodeLocked(path, n, w)
+				if t == nil {
 					return gts.WalkContinue
 				}
-			}
-			out = append(out, Location{URI: uri, Range: byteRangeToUTF16Range(src, tree, n.StartByte(), n.EndByte())})
-			return gts.WalkContinue
+				decl := n.StartByte() == target.binding
+				if target.decl != nil {
+					if t.decl == nil || s.symbolID(t) != key {
+						return gts.WalkContinue
+					}
+					decl = t.decl.File == path && n.StartByte() == t.decl.NameByte
+				} else if *t != *target {
+					return gts.WalkContinue
+				} else if target.alias {
+					decl = w.Type(n.Parent()) == "import_spec"
+				}
+				if includeDecl || !decl {
+					out = append(out, Location{s.uriLocked(path), byteRangeToUTF16Range(tree.Source(), tree, n.StartByte(), n.EndByte())})
+				}
+				return gts.WalkContinue
+			})
 		})
-		if release {
-			tree.Release()
-		}
 	}
 	return out
+}
+
+func (s *Server) renameConflictLocked(target *resolvedTarget, name string, locs []Location) bool {
+	if name == target.name {
+		return false
+	}
+	fi := s.fileIndexLocked(target.path)
+	if fi == nil {
+		return true
+	}
+	owner := s.methodOwnerLocked(target.decl)
+	for _, d := range s.workspaceDeclsLocked() {
+		if d.Package == fi.Package && d.Name == name {
+			return true
+		}
+		if owner != nil {
+			for _, m := range d.Methods {
+				if m.Name == name && d.Package == fi.Package {
+					return true
+				}
+			}
+		}
+	}
+	byPath := map[string][]Range{}
+	for _, loc := range locs {
+		path := s.resolveWorkspacePathLocked(loc.URI)
+		byPath[path] = append(byPath[path], loc.Range)
+	}
+	for path, refs := range byPath {
+		if f := s.fileIndexLocked(path); f != nil {
+			for _, im := range f.Imports {
+				if im.Alias == name || slices.Contains(im.Items, name) {
+					return true
+				}
+			}
+		}
+		conflict := false
+		s.withTreeLocked(path, func(tree *gts.Tree) {
+			w := walk.NewWalker(s.lang, tree.Source())
+			gts.Walk(tree.RootNode(), func(n *gts.Node, _ int) gts.WalkAction {
+				if w.Type(n) == "identifier" && w.Text(n) == name && isLocalDeclNameNode(n, w) {
+					if f := curEnclosingDecl(n, w); f != nil {
+						r := byteRangeToUTF16Range(tree.Source(), tree, f.StartByte(), f.EndByte())
+						for _, ref := range refs {
+							if containsRange(r, ref) {
+								conflict = true
+							}
+						}
+					}
+				}
+				return gts.WalkContinue
+			})
+		})
+		if conflict {
+			return true
+		}
+	}
+	return false
 }
 
 func isNonBindingRefParent(n *gts.Node, w *walk.Walker) bool {
@@ -277,7 +249,7 @@ func isLocalDeclNameNode(n *gts.Node, w *walk.Walker) bool {
 		return false
 	}
 	switch w.Type(p) {
-	case "param", "arena_stmt":
+	case "param", "receiver", "arena_stmt":
 		return w.Field(p, "name") == n
 	case "var_spec":
 		pp := p.Parent()
@@ -332,6 +304,9 @@ func (s *Server) prepareRename(uri string, pos Position) (*PrepareRenameResult, 
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", uri)
 	}
+	if strings.HasPrefix(doc.path, "stdlib/") || strings.HasPrefix(uri, "kuda://stdlib/") {
+		return nil, fmt.Errorf("cannot rename embedded stdlib symbols")
+	}
 	if doc.isKDM {
 		return nil, fmt.Errorf("rename not yet supported for .kdm documents")
 	}
@@ -359,6 +334,9 @@ func (s *Server) rename(uri string, pos Position, newName string) (*WorkspaceEdi
 	if !ok {
 		return nil, fmt.Errorf("document not open: %s", uri)
 	}
+	if strings.HasPrefix(doc.path, "stdlib/") || strings.HasPrefix(uri, "kuda://stdlib/") {
+		return nil, fmt.Errorf("cannot rename embedded stdlib symbols")
+	}
 	if doc.isKDM {
 		return nil, fmt.Errorf("rename not yet supported for .kdm documents")
 	}
@@ -373,6 +351,9 @@ func (s *Server) rename(uri string, pos Position, newName string) (*WorkspaceEdi
 		return nil, fmt.Errorf("cannot rename embedded stdlib symbol %q", target.name)
 	}
 	locs := s.collectReferencesLocked(target, true)
+	if s.renameConflictLocked(target, newName, locs) {
+		return nil, fmt.Errorf("rename conflicts with existing binding %q", newName)
+	}
 	changes := make(map[string][]TextEdit)
 	for _, loc := range locs {
 		changes[loc.URI] = append(changes[loc.URI], TextEdit{Range: loc.Range, NewText: newName})
@@ -436,7 +417,9 @@ func declSymbolKind(k check.DeclKind) int {
 		return 23
 	case check.KindEnum:
 		return 10
-	case check.KindCap:
+	case check.KindImpl:
+		return 5
+	case check.KindTrait, check.KindCap:
 		return 11
 	case check.KindConst:
 		return 14

@@ -1,21 +1,40 @@
-# Kuda VS Code Extension
+# Kuda for VS Code
 
-Provides `.kd` syntax highlighting, language configuration, and configuration settings for the built-in Kuda LSP 3.17 server (`kuda lsp`).
+Open a `.kd` or `.kdm` file to start `kuda lsp`. The extension uses VS Code and Node built-ins. It needs no npm install, build step, or `node_modules` directory.
 
-## Local Setup
+## Install from the repository
 
-1. Ensure the `kuda` binary is on your `PATH`:
+1. Run `go install ./cmd/kuda` at the repository root. Put the Go binary directory on your PATH or set `kuda.lsp.command` to the executable path in VS Code user settings.
+2. Copy `editors/vscode` into your VS Code extensions directory, or run the following command from the repository root on macOS or Linux.
+
    ```sh
-   go install ./cmd/kuda
+   ln -s "$PWD/editors/vscode" "$HOME/.vscode/extensions/odvcencio.kuda-lang-0.1.0"
    ```
-2. Symlink or copy this directory into your VS Code extensions folder:
-   ```sh
-   ln -s "$PWD" "$HOME/.vscode/extensions/odvcencio.kuda-lang-0.1.0"
-   ```
-3. Restart VS Code or run **Developer: Reload Window**. Any LSP client pointed at `kuda lsp` automatically activates:
-   - Incremental UTF-16 sync & `publishDiagnostics` with `docs/SPEC.md#KDxxxx` links
-   - Hover (`@wire` layout, Plan 9 `uses`, `@derive` helpers, doc comments)
-   - Context-aware completion (`.`, `:`, `@`, `/`, `std::*`)
-   - Cross-file go-to-definition, references, prepareRename, rename, and `workspace/symbol`
-   - Semantic tokens (`grammar/highlights.scm`), inlay hints, signature help, formatting, and quick-fix code actions
-   - Custom `acid/inspect` introspection endpoint
+
+3. Reload the VS Code window and open a Kuda project. Run **Kuda: Probe Language Server** to see the capability report in the Kuda output channel. The equivalent terminal command is `kuda lsp --probe --client vscode --json`.
+
+Try hovering over `ClampI64` in a Kuda file.
+
+```kuda
+pkg demo
+
+import std.core
+
+func percent(value: i64) -> i64 {
+    return core.ClampI64(value, 0, 100)
+}
+```
+
+## Editor features
+
+- Read diagnostics, hover documentation, completions, signature help, and inlay hints. **Kuda: Inspect Declaration** shows details for the declaration at the cursor.
+- Jump to definitions, type definitions, implementations, and references. Browse document and workspace symbols, call and type hierarchies, document links, and matching highlights.
+- Preview renames, apply quick fixes and refactorings, format documents, fold regions, and expand selections. Semantic highlighting supports full and incremental updates.
+
+CodeLens shows commands above tests, simulations, verification blocks, and benchmarks. To run a command, trust the project in VS Code, set `kuda.workspace.trusted` to `true` for that workspace, and reload the window. The setting defaults to `false`. Click a label or use the command palette to choose a target. Benchmarks currently report that execution is unsupported. If a snapshot expires, use a refreshed label.
+
+## Settings
+
+The server runs in the first workspace folder. The default `kuda.lsp.command` is `kuda` and `kuda.lsp.args` defaults to `["lsp"]`. Reload the window after changing startup or trust settings.
+
+Set `kuda.inlayHints.enable` to `false` to hide all hints. Under `kuda.inlayHints`, toggle `types`, `parameters`, `sizes`, `uses`, and `allocFacts` individually. All five default to enabled.

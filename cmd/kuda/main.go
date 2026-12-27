@@ -83,7 +83,7 @@ func run(args []string) int {
 	case "verify-receipt":
 		exitCode, err = cmdVerifyReceipt(rest)
 	case "lsp":
-		err = cmdLSP(rest)
+		exitCode, err = cmdLSP(rest)
 	case "mcp":
 		err = cmdMCP(rest)
 	case "acid":
@@ -177,7 +177,8 @@ Commands:
                           Expand @derive, @wire layouts, uses rows, & sandbox policy
   explain-error [--all] [--json] <KDxxxx>
                           Show diagnostic catalog docs, bad/good examples, & remediation
-  lsp [--root dir]        Start LSP 3.17 UTF-16 JSON-RPC Language Server
+  lsp [--root dir] [--probe] [--json] [--client neovim|helix|vscode|zed] [--strict] [--client-capabilities file]
+                          Start the LSP server or probe its capabilities offline
   mcp [--workspace dir]   Start zero-dependency MCP 2025-03-26 stdio server
   acid <file.kd:line>     Inspect inferred signature, uses, Merkle digest, & callers
   emit-c23-parser [-o dir]

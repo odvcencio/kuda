@@ -611,24 +611,42 @@ func findProjectKDMFiles(root string) ([]string, int) {
 	return kdmFiles, kdCount
 }
 
-func cmdLSP(args []string) error {
+func cmdLSP(args []string) (int, error) {
 	fs := flag.NewFlagSet("lsp", flag.ContinueOnError)
 	root := fs.String("root", ".", "workspace directory to index")
+	probe := fs.Bool("probe", false, "report capabilities without starting the server")
+	asJSON := fs.Bool("json", false, "print the probe report as JSON")
+	var opts lsp.ProbeOptions
+	fs.StringVar(&opts.Client, "client", "", "client profile (neovim, helix, vscode, zed)")
+	fs.BoolVar(&opts.Strict, "strict", false, "fail if a required capability is unavailable")
+	fs.StringVar(&opts.ClientCapabilitiesPath, "client-capabilities", "", "client capabilities JSON file")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return 2, err
+	}
+	if fs.NArg() != 0 {
+		return 2, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	if *probe {
+		return runLSPProbe(*root, *asJSON, opts)
+	}
+	if *asJSON || opts.Strict || opts.Client != "" || opts.ClientCapabilitiesPath != "" {
+		return 2, fmt.Errorf("client and report flags require --probe")
 	}
 	idx, _, err := check.CheckPath(*root)
 	if err != nil {
-		return err
+		return 1, err
 	}
 	defer idx.Layer.Close()
 
 	srv, err := lsp.NewServer(idx, nil)
 	if err != nil {
-		return err
+		return 1, err
 	}
 	defer srv.Close()
-	return srv.ServeStream(os.Stdin, os.Stdout)
+	if err := srv.ServeStream(os.Stdin, os.Stdout); err != nil {
+		return 1, err
+	}
+	return 0, nil
 }
 
 func cmdAcid(args []string) error {
