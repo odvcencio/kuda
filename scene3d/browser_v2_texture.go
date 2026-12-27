@@ -53,6 +53,44 @@ func (p *BrowserPlanV2) textureRecordCount() uint64 {
 	return n
 }
 
+// Reserve setup and delta records for all draws, including hidden objects
+// and empty streams. Each extra pipeline has a separate set of groups.
+func (p *BrowserPlanV2) checkSetupLimits(feature string) error {
+	limits := gfx3d.DefaultDeviceLimits()
+	setup, delta := 19+p.textureRecordCount(), uint64(8)
+	if p.instanceStride != 0 {
+		setup += 3
+	}
+	if p.skins != nil {
+		setup += 4 // create and upload both storage buffers
+	}
+	groups := 0
+	if p.overlay != nil {
+		groups = len(p.overlay.views)
+		setup += uint64(3 + groups)
+		delta++
+	}
+	draws := uint64(4 * len(p.ranges))
+	for i, r := range p.ranges {
+		if r.indexCount != 0 {
+			draws++
+		}
+		if r.capacity != 0 {
+			delta++
+		}
+		if p.skins != nil && p.skins.ranges[i].end != 0 {
+			delta++
+		}
+	}
+	if draws+max(setup, delta) > uint64(limits.MaxRecords) || p.nextSlot()-(1<<16) > limits.MaxLiveResources {
+		return fmt.Errorf("scene3d: %s exceeds GPU v2 resource or record limits", feature)
+	}
+	if p.setupBytes(draws+setup, groups) > uint64(limits.MaxFrameBytes) {
+		return fmt.Errorf("scene3d: %s exceeds GPU v2 frame size", feature)
+	}
+	return nil
+}
+
 // Reserve 48 bytes per command, two aligned offsets per draw and two
 // attachments. Each pipeline has a frame group and its own material groups.
 // A group occupies 32 bytes for one binding or 80 for three aligned together.
@@ -60,6 +98,12 @@ func (p *BrowserPlanV2) setupBytes(records uint64, overlayGroups int) uint64 {
 	size := 96 + 48*records + uint64(32*len(p.ranges)+64+32)
 	if overlayGroups != 0 {
 		size += 32
+	}
+	if s := p.skins; s != nil {
+		size += s.storageBytes + 48 // frame group grows from 32 to 80
+		if overlayGroups != 0 {
+			size += 48
+		}
 	}
 	if len(p.textures) == 0 {
 		size += 32 * uint64(1+overlayGroups)
@@ -124,21 +168,8 @@ func (p *BrowserPlanV2) snapshotTextures(src map[ObjectID]*RGBA8Texture, mipmaps
 
 	// Reserve the full setup frame before copying any images. Count hidden
 	// and initially empty draws too.
-	limits := gfx3d.DefaultDeviceLimits()
-	records := uint64(19+4*len(p.ranges)) + p.textureRecordCount()
-	if p.instanceStride != 0 {
-		records += 3
-	}
-	for _, r := range p.ranges {
-		if r.indexCount != 0 {
-			records++
-		}
-	}
-	if records > uint64(limits.MaxRecords) || textureHandleV2(len(p.textures))-(1<<16) > limits.MaxLiveResources {
-		return fmt.Errorf("scene3d: textures exceed GPU v2 resource or record limits")
-	}
-	if p.setupBytes(records, 0) > uint64(limits.MaxFrameBytes) {
-		return fmt.Errorf("scene3d: textures exceed GPU v2 frame size")
+	if err := p.checkSetupLimits("texture setup"); err != nil {
+		return err
 	}
 	for i := range p.textures {
 		p.textures[i].Pixels = slices.Clone(p.textures[i].Pixels)

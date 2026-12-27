@@ -586,6 +586,53 @@ visibility and instance count. You can still update vertices beyond the
 active prefix. Changing the count alone needs no upload, and the selected
 count survives an epoch reset. Indexed meshes reject this setter.
 
+#### Animate a mesh with joint matrices
+
+Give each bind-pose vertex up to four joints. For the four-vertex
+panel above, pin the first edge to joint 0 and blend the opposite edge
+between two joints.
+
+```go
+fixed := scene3d.SkinVertex{Weights: [4]float32{1}}
+blend := scene3d.SkinVertex{Joints: [4]uint16{0, 1}, Weights: [4]float32{.25, .75}}
+pose := []gfx3d.Mat4f{gfx3d.IdentityMat4(), gfx3d.IdentityMat4()}
+plan, err := scene3d.BuildBrowserPlanV2WithOptions(s, caps, scene3d.BrowserPlanOptionsV2{
+    Indices: map[scene3d.ObjectID][]int{panel: {0, 1, 2, 0, 2, 3}},
+    Skins: map[scene3d.ObjectID]scene3d.BrowserSkinV2{
+        panel: {Influences: []scene3d.SkinVertex{fixed, fixed, blend, blend}, Palette: pose},
+    },
+})
+if err != nil {
+    return err
+}
+// Before a later Frame, move joint 1 up in mesh space.
+pose[1][13] = .25
+if err := plan.SetSkinPalette(panel, pose); err != nil {
+    return err
+}
+```
+
+Supply one influence row per mesh vertex in vertex order, even with
+indices. The plan normalizes finite, nonnegative weights. Zero-weight
+lanes ignore their joint indices. Four zero weights keep the vertex and
+normal in bind pose. A positive weight needs an index into that object's
+palette of 1 to 65,536 joints, subject to the frame byte budget.
+
+Compute each matrix as the joint's current mesh-space transform times
+its inverse bind matrix. Use finite, column-major matrices with last row
+`[0, 0, 0, 1]`. The WebGPU vertex shader blends matrices before instance
+and object transforms. It transforms normals by the inverse transpose of
+the blend's linear part, keeping the input normal for a singular blend.
+UVs stay unchanged. Instances of one object share a pose. Give separate
+poses separate object IDs. Ordinary meshes can share the same pass.
+
+Both calls copy their inputs. Update the whole palette at its original
+length. Invalid edits leave the pending pose intact. The plan uploads
+24 bytes per skinned vertex and 64 bytes per joint at setup and after
+an epoch reset. Later frames send only the span from the first changed
+joint to the last in each palette. Repeating a pose sends no joint data.
+`UpdateVertices` still edits the underlying bind mesh.
+
 #### Draw a screen-width trail
 
 `Camera.WriteRibbon` takes world-space points in head-first order. Reserve
