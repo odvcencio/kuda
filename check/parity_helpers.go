@@ -2,10 +2,10 @@ package check
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/odvcencio/gotreesitter/taproot/diag"
+	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -35,75 +35,81 @@ func fixedArrayElemType(t string) string {
 }
 
 func parseCheckIntLit(raw string) (uint64, bool) {
-	s := strings.ReplaceAll(strings.TrimSpace(raw), "_", "")
-	if s == "" {
-		return 0, false
-	}
-	base := 10
-	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
-		base = 16
-		s = s[2:]
-	} else if strings.HasPrefix(s, "0b") || strings.HasPrefix(s, "0B") {
-		base = 2
-		s = s[2:]
-	}
-	v, err := strconv.ParseUint(s, base, 64)
-	return v, err == nil
+	lo, hi, _, ok := frontend.ParseIntLiteral128(strings.TrimSpace(raw))
+	return lo, ok && hi == 0
+}
+
+func parseCheckIntLit128(raw string) (lo, hi uint64, suffix string, ok bool) {
+	return frontend.ParseIntLiteral128(strings.TrimSpace(raw))
 }
 
 func checkIntLitRange(emit func(string, int, int, string, string), line, col int, val uint64, neg bool, ty string) {
+	checkIntLitRange128(emit, line, col, val, 0, neg, ty)
+}
+
+func checkIntLitRange128(emit func(string, int, int, string, string), line, col int, lo, hi uint64, neg bool, ty string) {
+	code := "KD2004"
+	if ty == "i128" || ty == "u128" || hi != 0 {
+		code = "KD2401"
+	}
 	if neg {
 		switch ty {
-		case "u8", "u16", "u32", "u64", "usize":
-			if val > 0 {
-				emit("KD2004", line, col, fmt.Sprintf("integer literal -%d underflows unsigned type %s", val, ty),
+		case "u8", "u16", "u32", "u64", "u128", "usize":
+			if lo != 0 || hi != 0 {
+				emit(code, line, col, fmt.Sprintf("integer literal -%s underflows unsigned type %s", ir.Uint128{Lo: lo, Hi: hi}.FormatUint128(), ty),
 					"use a non-negative value or a signed integer type")
 			}
 			return
 		}
-		var maxAbs uint64
+		var maxAbs ir.Uint128
 		switch ty {
 		case "i8":
-			maxAbs = 128
+			maxAbs = ir.Uint128{Lo: 128}
 		case "i16":
-			maxAbs = 32768
+			maxAbs = ir.Uint128{Lo: 32768}
 		case "i32":
-			maxAbs = 0x80000000
+			maxAbs = ir.Uint128{Lo: 0x80000000}
 		case "i64", "isize":
-			maxAbs = 0x8000000000000000
+			maxAbs = ir.Uint128{Lo: 0x8000000000000000}
+		case "i128":
+			maxAbs = ir.MinInt128
 		default:
 			return
 		}
-		if val > maxAbs {
-			emit("KD2004", line, col, fmt.Sprintf("integer literal -%d overflows type %s", val, ty),
-				fmt.Sprintf("use a value in range -%d..=%d or a wider integer type", maxAbs, maxAbs-1))
+		if (ir.Uint128{Lo: lo, Hi: hi}).CmpU(maxAbs) > 0 {
+			emit(code, line, col, fmt.Sprintf("integer literal -%s overflows type %s", ir.Uint128{Lo: lo, Hi: hi}.FormatUint128(), ty),
+				fmt.Sprintf("use a value in range -%s..=%s or a wider integer type", maxAbs.FormatUint128(), maxAbs.Sub(ir.Uint128{Lo: 1}).FormatUint128()))
 		}
 		return
 	}
-	var maxVal uint64
+	var maxVal ir.Uint128
 	switch ty {
 	case "u8":
-		maxVal = 255
+		maxVal = ir.Uint128{Lo: 255}
 	case "u16":
-		maxVal = 65535
+		maxVal = ir.Uint128{Lo: 65535}
 	case "u32":
-		maxVal = 0xFFFFFFFF
+		maxVal = ir.Uint128{Lo: 0xFFFFFFFF}
 	case "u64", "usize":
+		maxVal = ir.Uint128{Lo: ^uint64(0)}
+	case "u128":
 		return
 	case "i8":
-		maxVal = 127
+		maxVal = ir.Uint128{Lo: 127}
 	case "i16":
-		maxVal = 32767
+		maxVal = ir.Uint128{Lo: 32767}
 	case "i32":
-		maxVal = 0x7FFFFFFF
+		maxVal = ir.Uint128{Lo: 0x7FFFFFFF}
 	case "i64", "isize":
-		maxVal = 0x7FFFFFFFFFFFFFFF
+		maxVal = ir.Uint128{Lo: 0x7FFFFFFFFFFFFFFF}
+	case "i128":
+		maxVal = ir.MaxInt128
 	default:
 		return
 	}
-	if val > maxVal {
-		emit("KD2004", line, col, fmt.Sprintf("integer literal %d overflows type %s", val, ty),
-			fmt.Sprintf("use a value in range 0..=%d or a wider integer type", maxVal))
+	if (ir.Uint128{Lo: lo, Hi: hi}).CmpU(maxVal) > 0 {
+		emit(code, line, col, fmt.Sprintf("integer literal %s overflows type %s", ir.Uint128{Lo: lo, Hi: hi}.FormatUint128(), ty),
+			fmt.Sprintf("use a value in range 0..=%s or a wider integer type", maxVal.FormatUint128()))
 	}
 }
 

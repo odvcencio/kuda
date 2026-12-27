@@ -222,6 +222,7 @@ type mirVal struct {
 	kind   valKind
 	b      bool
 	u      uint64
+	hi     uint64 // high 64-bit limb for i128/u128 values
 	f      float64
 	s      string
 	bytes  []byte
@@ -987,6 +988,8 @@ func (vm *mirVM) evalExpr(e ir.Expr, locals map[int]mirVal) (mirVal, ctrlFlow, e
 	switch ex := e.(type) {
 	case *ir.ConstInt:
 		return mirVal{kind: vkInt, u: ex.Val}, cfNone, nil
+	case *ir.ConstInt128:
+		return mirVal{kind: vkInt, u: ex.Bits.Lo, hi: ex.Bits.Hi}, cfNone, nil
 	case *ir.ConstFloat:
 		return mirVal{kind: vkFloat, f: ex.Val}, cfNone, nil
 	case *ir.ConstBool:
@@ -1014,8 +1017,15 @@ func (vm *mirVM) evalExpr(e ir.Expr, locals map[int]mirVal) (mirVal, ctrlFlow, e
 			if opd.kind == vkFloat {
 				return mirVal{kind: vkFloat, f: -opd.f}, cfNone, nil
 			}
+			if ex.Ty.Is128Bit() {
+				n := ir.Uint128{Lo: opd.u, Hi: opd.hi}.Neg()
+				return mirVal{kind: vkInt, u: n.Lo, hi: n.Hi}, cfNone, nil
+			}
 			return mirVal{kind: vkInt, u: uint64(-int64(opd.u))}, cfNone, nil
 		case "~":
+			if ex.Ty.Is128Bit() {
+				return mirVal{kind: vkInt, u: ^opd.u, hi: ^opd.hi}, cfNone, nil
+			}
 			return mirVal{kind: vkInt, u: ^opd.u}, cfNone, nil
 		default:
 			return opd, cfNone, nil
@@ -1061,10 +1071,40 @@ func (vm *mirVM) evalExpr(e ir.Expr, locals map[int]mirVal) (mirVal, ctrlFlow, e
 			if sv.kind == vkFloat {
 				return sv, cfNone, nil
 			}
-			if ex.Src.Type().IsSigned() {
-				return mirVal{kind: vkFloat, f: float64(int64(sv.u))}, cfNone, nil
+			if ex.Src.Type().Is128Bit() {
+				u := ir.Uint128{Lo: sv.u, Hi: sv.hi}
+				if ex.Src.Type().IsSigned() {
+					return mirVal{kind: vkFloat, f: u.Int128ToFloat(ex.DstTy)}, cfNone, nil
+				}
+				return mirVal{kind: vkFloat, f: u.Uint128ToFloat(ex.DstTy)}, cfNone, nil
 			}
-			return mirVal{kind: vkFloat, f: float64(sv.u)}, cfNone, nil
+			if ex.Src.Type().IsSigned() {
+				return mirVal{kind: vkFloat, f: ir.FloatFromInt(sv.u, true, ex.DstTy)}, cfNone, nil
+			}
+			return mirVal{kind: vkFloat, f: ir.FloatFromInt(sv.u, false, ex.DstTy)}, cfNone, nil
+		}
+		if ex.DstTy.Is128Bit() {
+			if sv.kind == vkFloat {
+				var u ir.Uint128
+				var ok bool
+				if ex.DstTy.IsSigned() {
+					u, ok = ir.FloatToInt128(sv.f)
+				} else {
+					u, ok = ir.FloatToUint128(sv.f)
+				}
+				if !ok {
+					return mirVal{}, cfNone, FailTagged("float_to_int_overflow", "float-to-128-bit conversion out of range or non-finite")
+				}
+				return mirVal{kind: vkInt, u: u.Lo, hi: u.Hi}, cfNone, nil
+			}
+			if ex.Src.Type().Is128Bit() {
+				return mirVal{kind: vkInt, u: sv.u, hi: sv.hi}, cfNone, nil
+			}
+			if ex.Src.Type().IsSigned() {
+				u := ir.Uint128FromInt64(int64(sv.u))
+				return mirVal{kind: vkInt, u: u.Lo, hi: u.Hi}, cfNone, nil
+			}
+			return mirVal{kind: vkInt, u: sv.u, hi: 0}, cfNone, nil
 		}
 		if sv.kind == vkFloat {
 			return mirVal{kind: vkInt, u: uint64(int64(sv.f))}, cfNone, nil
@@ -1344,6 +1384,31 @@ func (vm *mirVM) evalExpr(e ir.Expr, locals map[int]mirVal) (mirVal, ctrlFlow, e
 			return mirVal{kind: vkFloat, f: max(av.f, bv.f)}, cfNone, nil
 		}
 		return av, cfNone, nil
+	case *ir.MulHigh:
+		av, cf, err := vm.evalExpr(ex.Left, locals)
+		if err != nil || cf != cfNone {
+			return av, cf, err
+		}
+		bv, bcf, berr := vm.evalExpr(ex.Right, locals)
+		if berr != nil || bcf != cfNone {
+			return bv, bcf, berr
+		}
+		if ex.Ty.Is128Bit() {
+			au := ir.Uint128{Lo: av.u, Hi: av.hi}
+			bu := ir.Uint128{Lo: bv.u, Hi: bv.hi}
+			if ex.Ty.IsSigned() {
+				res := au.MulHighS(bu)
+				return mirVal{kind: vkInt, u: res.Lo, hi: res.Hi}, cfNone, nil
+			}
+			res := au.MulHighU(bu)
+			return mirVal{kind: vkInt, u: res.Lo, hi: res.Hi}, cfNone, nil
+		}
+		if ex.Ty.IsSigned() {
+			prod := ir.Uint128FromInt64(int64(av.u)).Mul(ir.Uint128FromInt64(int64(bv.u)))
+			return mirVal{kind: vkInt, u: prod.Hi}, cfNone, nil
+		}
+		prod := ir.Uint128{Lo: av.u}.Mul(ir.Uint128{Lo: bv.u})
+		return mirVal{kind: vkInt, u: prod.Hi}, cfNone, nil
 
 	case *ir.HostGetProp:
 		obj, cf, err := vm.evalExpr(ex.Obj, locals)
@@ -1918,6 +1983,12 @@ func (vm *mirVM) loadLinear(addr uint32, kind ir.TypeKind) (mirVal, error) {
 		}
 		return mirVal{kind: vkInt, u: uint64(v)}, nil
 	default:
+		if kind == ir.TypeI128 || kind == ir.TypeU128 {
+			if a < 0 || a+16 > len(vm.mem) {
+				return mirVal{}, FailTagged("mem_oob", "load128 out of bounds at 0x%x", addr)
+			}
+			return mirVal{kind: vkInt, u: binary.LittleEndian.Uint64(vm.mem[a : a+8]), hi: binary.LittleEndian.Uint64(vm.mem[a+8 : a+16])}, nil
+		}
 		if a < 0 || a+8 > len(vm.mem) {
 			return mirVal{}, FailTagged("mem_oob", "load64 out of bounds at 0x%x", addr)
 		}
@@ -1973,6 +2044,14 @@ func (vm *mirVM) storeLinear(addr uint32, kind ir.TypeKind, val mirVal) error {
 		}
 		binary.BigEndian.PutUint32(vm.mem[a:a+4], uint32(val.u))
 	default:
+		if kind == ir.TypeI128 || kind == ir.TypeU128 {
+			if a < 0 || a+16 > len(vm.mem) {
+				return FailTagged("mem_oob", "store128 out of bounds at 0x%x", addr)
+			}
+			binary.LittleEndian.PutUint64(vm.mem[a:a+8], val.u)
+			binary.LittleEndian.PutUint64(vm.mem[a+8:a+16], val.hi)
+			return nil
+		}
 		if a < 0 || a+8 > len(vm.mem) {
 			return FailTagged("mem_oob", "store64 out of bounds at 0x%x", addr)
 		}
@@ -2039,6 +2118,90 @@ func evalBinaryVal(op string, l, r mirVal, operandTy ir.Type) (mirVal, error) {
 		}
 	}
 	signed := operandTy.IsSigned()
+	if operandTy.Is128Bit() {
+		lu, ru := ir.Uint128{Lo: l.u, Hi: l.hi}, ir.Uint128{Lo: r.u, Hi: r.hi}
+		switch op {
+		case "+":
+			res := lu.Add(ru)
+			return mirVal{kind: vkInt, u: res.Lo, hi: res.Hi}, nil
+		case "-":
+			res := lu.Sub(ru)
+			return mirVal{kind: vkInt, u: res.Lo, hi: res.Hi}, nil
+		case "*":
+			res := lu.Mul(ru)
+			return mirVal{kind: vkInt, u: res.Lo, hi: res.Hi}, nil
+		case "/":
+			if ru.IsZero() {
+				return mirVal{}, FailTagged("div_by_zero", "integer division by zero")
+			}
+			if signed {
+				q, _, _, ov := lu.DivModS(ru)
+				if ov {
+					return mirVal{}, FailTagged("signed_overflow", "i128 MIN / -1 overflow")
+				}
+				return mirVal{kind: vkInt, u: q.Lo, hi: q.Hi}, nil
+			}
+			q, _, _ := lu.DivModU(ru)
+			return mirVal{kind: vkInt, u: q.Lo, hi: q.Hi}, nil
+		case "%":
+			if ru.IsZero() {
+				return mirVal{}, FailTagged("div_by_zero", "integer remainder by zero")
+			}
+			if signed {
+				_, rem, _, ov := lu.DivModS(ru)
+				if ov {
+					return mirVal{kind: vkInt}, nil
+				}
+				return mirVal{kind: vkInt, u: rem.Lo, hi: rem.Hi}, nil
+			}
+			_, rem, _ := lu.DivModU(ru)
+			return mirVal{kind: vkInt, u: rem.Lo, hi: rem.Hi}, nil
+		case "&":
+			return mirVal{kind: vkInt, u: l.u & r.u, hi: l.hi & r.hi}, nil
+		case "|":
+			return mirVal{kind: vkInt, u: l.u | r.u, hi: l.hi | r.hi}, nil
+		case "^":
+			return mirVal{kind: vkInt, u: l.u ^ r.u, hi: l.hi ^ r.hi}, nil
+		case "<<":
+			if ru.Hi != 0 || ru.Lo >= 128 {
+				return mirVal{}, FailTagged("shift_overflow", "i128/u128 shift count out of range [0, 128)")
+			}
+			res := lu.Shl(uint(ru.Lo))
+			return mirVal{kind: vkInt, u: res.Lo, hi: res.Hi}, nil
+		case ">>":
+			if ru.Hi != 0 || ru.Lo >= 128 {
+				return mirVal{}, FailTagged("shift_overflow", "i128/u128 shift count out of range [0, 128)")
+			}
+			var res ir.Uint128
+			if signed {
+				res = lu.ShrS(uint(ru.Lo))
+			} else {
+				res = lu.ShrU(uint(ru.Lo))
+			}
+			return mirVal{kind: vkInt, u: res.Lo, hi: res.Hi}, nil
+		case "<":
+			if signed {
+				return mirVal{kind: vkBool, b: lu.CmpS(ru) < 0}, nil
+			}
+			return mirVal{kind: vkBool, b: lu.CmpU(ru) < 0}, nil
+		case "<=":
+			if signed {
+				return mirVal{kind: vkBool, b: lu.CmpS(ru) <= 0}, nil
+			}
+			return mirVal{kind: vkBool, b: lu.CmpU(ru) <= 0}, nil
+		case ">":
+			if signed {
+				return mirVal{kind: vkBool, b: lu.CmpS(ru) > 0}, nil
+			}
+			return mirVal{kind: vkBool, b: lu.CmpU(ru) > 0}, nil
+		case ">=":
+			if signed {
+				return mirVal{kind: vkBool, b: lu.CmpS(ru) >= 0}, nil
+			}
+			return mirVal{kind: vkBool, b: lu.CmpU(ru) >= 0}, nil
+		}
+		return mirVal{}, FailTagged("bad_binop", "unsupported binary operator %q", op)
+	}
 	switch op {
 	case "+":
 		return maskIntWidth(l.u+r.u, operandTy), nil
@@ -2109,7 +2272,7 @@ func valsEqual(a, b mirVal) bool {
 	case vkBool:
 		return a.b == b.b
 	case vkInt:
-		return a.u == b.u
+		return a.u == b.u && a.hi == b.hi
 	case vkFloat:
 		return a.f == b.f
 	case vkStr:

@@ -14,6 +14,15 @@ func emitPyPYI(ctx *layoutCtx) []byte {
 	b.WriteString("import ctypes\n")
 	b.WriteString("from typing import Final\n\n")
 
+	if moduleNeedsWideIntTypes(ctx) {
+		b.WriteString("class kd_u128(ctypes.Structure):\n")
+		b.WriteString("    _fields_ = [(\"lo\", ctypes.c_uint64), (\"hi\", ctypes.c_uint64)]\n")
+		b.WriteString("    lo: int\n    hi: int\n\n")
+		b.WriteString("class kd_i128(ctypes.Structure):\n")
+		b.WriteString("    _fields_ = [(\"lo\", ctypes.c_uint64), (\"hi\", ctypes.c_uint64)]\n")
+		b.WriteString("    lo: int\n    hi: int\n\n")
+	}
+
 	for _, ed := range ctx.enums {
 		name := sanitizeIdent(ed.Name)
 		fmt.Fprintf(&b, "class %s:\n", name)
@@ -100,6 +109,10 @@ func pyCType(t ir.Type) string {
 		return "ctypes.c_uint64"
 	case ir.TypeI64, ir.TypeI64LE, ir.TypeI64BE, ir.TypeDuration, ir.TypeBytes, ir.TypeMoney:
 		return "ctypes.c_int64"
+	case ir.TypeU128:
+		return "kd_u128"
+	case ir.TypeI128:
+		return "kd_i128"
 	case ir.TypeUsize:
 		return "ctypes.c_size_t"
 	case ir.TypeIsize:

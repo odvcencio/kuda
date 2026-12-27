@@ -116,6 +116,8 @@ func (k *kernel) value(expr ir.Expr) (string, error) {
 		return k.scalarCall(x)
 	case *ir.LocalGet:
 		return k.localValue(x)
+	case *ir.ConstInt128, *ir.MulHigh:
+		return "", fmt.Errorf("ptx: unsupported wide integer expression %T", x)
 	case *ir.ConstInt:
 		// Unsuffixed integers can take f32 from their assignment context.
 		return fmt.Sprintf("0f%08X", math.Float32bits(float32(x.Val))), nil

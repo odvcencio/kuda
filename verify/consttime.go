@@ -351,7 +351,7 @@ func ctExprTainted(ms *ctModuleState, fnName string, e ir.Expr) bool {
 	}
 	tainted := ms.localTaint[fnName]
 	switch ex := e.(type) {
-	case *ir.ConstInt, *ir.ConstFloat, *ir.ConstBool, *ir.ConstStr, *ir.ConstBytes, *ir.ConstNull:
+	case *ir.ConstInt, *ir.ConstInt128, *ir.ConstFloat, *ir.ConstBool, *ir.ConstStr, *ir.ConstBytes, *ir.ConstNull:
 		return false
 	case *ir.LocalGet:
 		return tainted[ex.LocalID]
@@ -427,6 +427,8 @@ func ctExprTainted(ms *ctModuleState, fnName string, e ir.Expr) bool {
 		return ctExprTainted(ms, fnName, ex.Arg)
 	case *ir.MathBinary:
 		return ctExprTainted(ms, fnName, ex.A) || ctExprTainted(ms, fnName, ex.B)
+	case *ir.MulHigh:
+		return ctExprTainted(ms, fnName, ex.Left) || ctExprTainted(ms, fnName, ex.Right)
 	case *ir.Call:
 		if ms.retTaint[ex.FuncName] {
 			return true
@@ -931,6 +933,9 @@ func ctCheckExpr(ms *ctModuleState, fnName string, e ir.Expr, out *[]ConstTimeVi
 	case *ir.MathBinary:
 		ctCheckExpr(ms, fnName, ex.A, out)
 		ctCheckExpr(ms, fnName, ex.B, out)
+	case *ir.MulHigh:
+		ctCheckExpr(ms, fnName, ex.Left, out)
+		ctCheckExpr(ms, fnName, ex.Right, out)
 	case *ir.Call:
 		for _, a := range ex.Args {
 			ctCheckExpr(ms, fnName, a, out)

@@ -1119,7 +1119,13 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 
 	switch ex := e.(type) {
 	case *IntLitExpr:
+		if ty.Is128Bit() {
+			return &ir.ConstInt128{Ty: ty, Bits: ir.Uint128{Lo: ex.Val, Hi: ex.Hi}}
+		}
 		if ty.IsFloat() {
+			if ex.Hi != 0 {
+				return &ir.ConstFloat{Ty: ty, Val: ir.Uint128{Lo: ex.Val, Hi: ex.Hi}.Uint128ToFloat(ty)}
+			}
 			return &ir.ConstFloat{Ty: ty, Val: ir.FloatFromInt(ex.Val, false, ty)}
 		}
 		return &ir.ConstInt{Ty: ty, Val: ex.Val}
@@ -1148,6 +1154,9 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 			if cd.Type.Kind == ir.TypeStr {
 				off := l.mod.AddData([]byte(cd.ValStr))
 				return &ir.ConstStr{Val: cd.ValStr, DataOff: off}
+			}
+			if cd.Type.Is128Bit() {
+				return &ir.ConstInt128{Ty: cd.Type, Bits: ir.Uint128{Lo: cd.ValU64, Hi: cd.ValU64Hi}}
 			}
 			return &ir.ConstInt{Ty: cd.Type, Val: cd.ValU64}
 		}
@@ -1198,6 +1207,9 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 				return &ir.MathUnary{Op: ty.String() + "_from_bits", Arg: &ir.ConstInt{Ty: bits, Val: sign}, Ty: ty}
 			}
 			if il, ok := ex.Operand.(*IntLitExpr); ok && (il.Suffix == "" || ty.IsSigned()) && ty.IsInteger() && !ty.IsUnit() && ty.Kind != ir.TypeEnum {
+				if ty.Is128Bit() {
+					return &ir.ConstInt128{Ty: ty, Bits: ir.Uint128{Lo: il.Val, Hi: il.Hi}.Neg()}
+				}
 				var v uint64
 				if il.Val == uint64(1)<<63 {
 					v = il.Val
@@ -1717,6 +1729,21 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 			return &ir.Call{FuncName: "money_mul_bps", IsExtern: false, Args: args, Ty: ir.TyMoney}
 		case "timeout":
 			return &ir.Call{FuncName: "timeout", IsExtern: false, Args: args, Ty: ir.TyDuration}
+		case "mul_hi":
+			if len(args) == 2 {
+				return &ir.MulHigh{Left: args[0], Right: args[1], Ty: ty}
+			}
+		case "mul_wide":
+			if len(args) == 2 {
+				if ty.Kind == ir.TypeU128 || ty.Kind == ir.TypeI128 {
+					return &ir.Binary{
+						Op:    "*",
+						Left:  &ir.Cast{Src: args[0], DstTy: ty},
+						Right: &ir.Cast{Src: args[1], DstTy: ty},
+						Ty:    ty,
+					}
+				}
+			}
 		}
 		_, isExt := l.cf.Externs[id.Name]
 		return &ir.Call{FuncName: id.Name, IsExtern: isExt, Args: args, Ty: ty}
@@ -2086,6 +2113,14 @@ func hashExpr(b *strings.Builder, e ir.Expr) {
 	switch x := e.(type) {
 	case *ir.ConstInt:
 		fmt.Fprintf(b, "I(%s:%d)", x.Ty, x.Val)
+	case *ir.ConstInt128:
+		fmt.Fprintf(b, "I128(%s:%d:%d)", x.Ty, x.Bits.Lo, x.Bits.Hi)
+	case *ir.MulHigh:
+		b.WriteString("MH(")
+		hashExpr(b, x.Left)
+		b.WriteByte(',')
+		hashExpr(b, x.Right)
+		fmt.Fprintf(b, ":%s)", x.Ty)
 	case *ir.ConstFloat:
 		fmt.Fprintf(b, "F(%s:%g)", x.Ty, x.Val)
 	case *ir.ConstBool:

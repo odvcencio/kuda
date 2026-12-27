@@ -1356,8 +1356,11 @@ func (p *parser) parseExpr(n *gts.Node) Expr {
 		}
 	case "int_literal":
 		raw := p.w.Text(n)
-		v, suf := parseIntLiteral(raw)
-		return &IntLitExpr{Pos: p.pos(n), Raw: raw, Val: v, Suffix: suf}
+		lo, hi, suf, ok := ParseIntLiteral128(raw)
+		if !ok {
+			p.addErr(n, "KD2401", fmt.Sprintf("integer literal %q exceeds 128-bit range", raw), "use a literal that fits in u128")
+		}
+		return &IntLitExpr{Pos: p.pos(n), Raw: raw, Val: lo, Hi: hi, Suffix: suf}
 	case "float_literal":
 		raw := p.w.Text(n)
 		v, suf := parseFloatLiteral(raw)
@@ -1546,19 +1549,20 @@ func (p *parser) parseExpr(n *gts.Node) Expr {
 	}
 }
 
-func parseIntLiteral(raw string) (uint64, string) {
+// ParseIntLiteral128 parses a decimal, 0x-hex, or 0b-binary integer literal
+// (with optional underscores and integer type suffix) into little-endian
+// 128-bit limbs (lo, hi). Returns ok=false on overflow past 2^128-1 or invalid syntax.
+func ParseIntLiteral128(raw string) (lo, hi uint64, suffix string, ok bool) {
 	s := strings.ReplaceAll(raw, "_", "")
-	suffixes := []string{"usize", "isize", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8"}
-	suf := ""
+	suffixes := []string{"usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8"}
 	for _, candidate := range suffixes {
 		if strings.HasSuffix(s, candidate) && len(s) > len(candidate) {
-			// Guard against hex digits like 0x1i... (none of u/i are hex)
-			suf = candidate
+			suffix = candidate
 			s = strings.TrimSuffix(s, candidate)
 			break
 		}
 	}
-	base := 10
+	base := uint64(10)
 	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
 		base = 16
 		s = s[2:]
@@ -1566,8 +1570,69 @@ func parseIntLiteral(raw string) (uint64, string) {
 		base = 2
 		s = s[2:]
 	}
-	v, _ := strconv.ParseUint(s, base, 64)
-	return v, suf
+	if s == "" {
+		return 0, 0, suffix, false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		var d uint64
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint64(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint64(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint64(c-'A') + 10
+		default:
+			return 0, 0, suffix, false
+		}
+		if d >= base {
+			return 0, 0, suffix, false
+		}
+		// Multiply (hi, lo) by base and add d with 128-bit overflow check.
+		loMul := lo * base
+		hiCarry := uint64(0)
+		if base == 16 {
+			hiCarry = lo >> 60
+		} else if base == 2 {
+			hiCarry = lo >> 63
+		} else {
+			// Exact high word of lo * 10.
+			hiCarry = mulHi64(lo, base)
+		}
+		if hi > (^uint64(0))/base {
+			return 0, 0, suffix, false
+		}
+		newHi := hi*base + hiCarry
+		if newHi < hi*base {
+			return 0, 0, suffix, false
+		}
+		newLo := loMul + d
+		if newLo < loMul {
+			if newHi == ^uint64(0) {
+				return 0, 0, suffix, false
+			}
+			newHi++
+		}
+		lo = newLo
+		hi = newHi
+	}
+	return lo, hi, suffix, true
+}
+
+func mulHi64(a, b uint64) uint64 {
+	al, ah := a&0xffffffff, a>>32
+	bl, bh := b&0xffffffff, b>>32
+	mid := ah*bl + ((al * bl) >> 32)
+	return ah*bh + (mid >> 32) + (((mid & 0xffffffff) + al*bh) >> 32)
+}
+
+func parseIntLiteral(raw string) (uint64, string) {
+	lo, hi, suf, ok := ParseIntLiteral128(raw)
+	if !ok || hi != 0 {
+		return 0, suf
+	}
+	return lo, suf
 }
 
 func parseFloatLiteral(raw string) (float64, string) {

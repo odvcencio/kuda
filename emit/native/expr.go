@@ -166,7 +166,12 @@ func (g *compiler) value(x ir.Expr) {
 	if aggregate(t) {
 		g.fail("expected scalar, got %s (%T)", t, x)
 	}
+	if t.Is128Bit() {
+		g.fail("unsupported 128-bit integer type %s on native target", t)
+	}
 	switch v := x.(type) {
+	case *ir.ConstInt128, *ir.MulHigh:
+		g.fail("unsupported wide integer expression %T on native target", x)
 	case *ir.ConstInt:
 		if t.IsFloat() {
 			g.imm(a, floatBits(float64(v.Val), t))

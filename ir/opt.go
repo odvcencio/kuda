@@ -181,6 +181,7 @@ func isCopyPropScalarType(t Type) bool {
 	case TypeBool,
 		TypeU8, TypeI8, TypeU16, TypeI16,
 		TypeU32, TypeI32, TypeU64, TypeI64,
+		TypeU128, TypeI128,
 		TypeUsize, TypeIsize,
 		TypeF32, TypeF64,
 		TypeDuration, TypeBytes, TypeMoney,
@@ -385,6 +386,9 @@ func (fo *funcOpt) scanExpr(e Expr) {
 	case *MathBinary:
 		fo.scanExpr(ex.A)
 		fo.scanExpr(ex.B)
+	case *MulHigh:
+		fo.scanExpr(ex.Left)
+		fo.scanExpr(ex.Right)
 	case *Call:
 		for _, a := range ex.Args {
 			fo.scanExpr(a)
@@ -426,7 +430,7 @@ func (fo *funcOpt) canPropagate(id int, val Expr) bool {
 		return false
 	}
 	switch v := val.(type) {
-	case *ConstInt, *ConstFloat, *ConstBool, *ConstStr:
+	case *ConstInt, *ConstInt128, *ConstFloat, *ConstBool, *ConstStr:
 		return true
 	case *LocalGet:
 		return !fo.addrTaken[v.LocalID] && !fo.nonProp[v.LocalID] && v.LocalID != id && isCopyPropScalarType(v.Ty)
@@ -854,6 +858,25 @@ func (fo *funcOpt) optExpr(e Expr, env propEnv) Expr {
 		ex.A = fo.optExpr(ex.A, env)
 		ex.B = fo.optExpr(ex.B, env)
 		return ex
+	case *MulHigh:
+		ex.Left = fo.optExpr(ex.Left, env)
+		ex.Right = fo.optExpr(ex.Right, env)
+		if l, okL := ex.Left.(*ConstInt128); okL {
+			if r, okR := ex.Right.(*ConstInt128); okR {
+				if ex.Ty.IsSigned() {
+					return &ConstInt128{Ty: ex.Ty, Bits: l.Bits.MulHighS(r.Bits)}
+				}
+				return &ConstInt128{Ty: ex.Ty, Bits: l.Bits.MulHighU(r.Bits)}
+			}
+		}
+		if l, okL := ex.Left.(*ConstInt); okL {
+			if r, okR := ex.Right.(*ConstInt); okR && ex.Ty.EffectiveKind() == TypeU64 {
+				// 64-bit unsigned high multiply can fold via Uint128 too if needed; keep safe.
+				_ = l
+				_ = r
+			}
+		}
+		return ex
 	case *Call:
 		for i := range ex.Args {
 			ex.Args[i] = fo.optExpr(ex.Args[i], env)
@@ -1164,9 +1187,46 @@ func simplifyBinaryIdentity(ex *Binary) (Expr, bool) {
 
 func foldCastConst(ex *Cast) (Expr, bool) {
 	switch src := ex.Src.(type) {
+	case *ConstInt128:
+		if ex.DstTy.Kind == TypeBool {
+			return &ConstBool{Val: !src.Bits.IsZero()}, true
+		}
+		if ex.DstTy.Is128Bit() {
+			return &ConstInt128{Ty: ex.DstTy, Bits: src.Bits}, true
+		}
+		if bits, ok := constFoldWidth(ex.DstTy); ok {
+			return &ConstInt{Ty: ex.DstTy, Val: maskBits(src.Bits.Lo, bits)}, true
+		}
+		if ex.DstTy.IsFloat() {
+			var f float64
+			if src.Ty.IsSigned() {
+				f = src.Bits.Int128ToFloat(ex.DstTy)
+			} else {
+				f = src.Bits.Uint128ToFloat(ex.DstTy)
+			}
+			if !math.IsNaN(f) && !math.IsInf(f, 0) {
+				return &ConstFloat{Ty: ex.DstTy, Val: f}, true
+			}
+		}
 	case *ConstInt:
 		if ex.DstTy.Kind == TypeBool {
 			return &ConstBool{Val: src.Val != 0}, true
+		}
+		if ex.DstTy.Is128Bit() {
+			srcBits, sOK := constFoldWidth(src.Ty)
+			if !sOK {
+				return nil, false
+			}
+			v := maskBits(src.Val, srcBits)
+			var hi uint64
+			if src.Ty.IsSigned() {
+				sv := signExt(v, srcBits)
+				v = uint64(sv)
+				if sv < 0 {
+					hi = ^uint64(0)
+				}
+			}
+			return &ConstInt128{Ty: ex.DstTy, Bits: Uint128{Lo: v, Hi: hi}}, true
 		}
 		if bits, ok := constFoldWidth(ex.DstTy); ok {
 			srcBits, sOK := constFoldWidth(src.Ty)
@@ -1298,7 +1358,7 @@ func isPureExpr(e Expr) bool {
 		return true
 	}
 	switch ex := e.(type) {
-	case *ConstInt, *ConstFloat, *ConstBool, *ConstStr, *ConstBytes, *ConstNull, *LocalGet, *GlobalGet:
+	case *ConstInt, *ConstInt128, *ConstFloat, *ConstBool, *ConstStr, *ConstBytes, *ConstNull, *LocalGet, *GlobalGet:
 		return true
 	case *Unary:
 		if ex.Op == "*" {
@@ -1310,6 +1370,8 @@ func isPureExpr(e Expr) bool {
 			return false // May trap on div-by-zero or invoke UB on shift >= width.
 		}
 		return isPureExpr(ex.Left) && isPureExpr(ex.Right)
+	case *MulHigh:
+		return isPureExpr(ex.Left) && isPureExpr(ex.Right)
 	case *Cast:
 		return isPureExpr(ex.Src)
 	default:
@@ -1319,7 +1381,7 @@ func isPureExpr(e Expr) bool {
 
 func isTriviallyDeadEval(e Expr) bool {
 	switch e.(type) {
-	case *ConstInt, *ConstFloat, *ConstBool, *ConstStr, *ConstNull, *LocalGet:
+	case *ConstInt, *ConstInt128, *ConstFloat, *ConstBool, *ConstStr, *ConstNull, *LocalGet:
 		return true
 	default:
 		return false
@@ -1329,6 +1391,9 @@ func isTriviallyDeadEval(e Expr) bool {
 func cloneConstOrLocal(e Expr) Expr {
 	switch v := e.(type) {
 	case *ConstInt:
+		c := *v
+		return &c
+	case *ConstInt128:
 		c := *v
 		return &c
 	case *ConstFloat:
@@ -1541,6 +1606,9 @@ func walkElisionSites(fn *Func, visit func(site, op string, node any)) {
 		case *MathBinary:
 			walkE(ex.A)
 			walkE(ex.B)
+		case *MulHigh:
+			walkE(ex.Left)
+			walkE(ex.Right)
 		case *Call:
 			for _, a := range ex.Args {
 				walkE(a)

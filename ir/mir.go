@@ -140,7 +140,9 @@ type ConstDef struct {
 	Pub      bool    `json:"pub,omitempty"`
 	Type     Type    `json:"type"`
 	ValU64   uint64  `json:"val_u64,omitempty"`
+	ValU64Hi uint64  `json:"val_u64_hi,omitempty"`
 	ValI64   int64   `json:"val_i64,omitempty"`
+	ValI64Hi uint64  `json:"val_i64_hi,omitempty"`
 	ValF64   float64 `json:"val_f64,omitempty"`
 	ValStr   string  `json:"val_str,omitempty"`
 	ValBytes []byte  `json:"val_bytes,omitempty"`
@@ -155,6 +157,7 @@ type Global struct {
 	Type      Type    `json:"type"`
 	Targets   Target  `json:"targets"`
 	InitU64   uint64  `json:"init_u64,omitempty"`
+	InitU64Hi uint64  `json:"init_u64_hi,omitempty"`
 	InitF64   float64 `json:"init_f64,omitempty"`
 	InitStr   string  `json:"init_str,omitempty"`
 	InitBytes []byte  `json:"init_bytes,omitempty"`
@@ -578,6 +581,21 @@ type ConstInt struct {
 }
 
 func (e *ConstInt) Type() Type { return e.Ty }
+
+type ConstInt128 struct {
+	Ty   Type
+	Bits Uint128
+}
+
+func (e *ConstInt128) Type() Type { return e.Ty }
+
+type MulHigh struct {
+	Left  Expr
+	Right Expr
+	Ty    Type
+}
+
+func (e *MulHigh) Type() Type { return e.Ty }
 
 type ConstFloat struct {
 	Ty  Type
@@ -1031,6 +1049,9 @@ func (m *Module) DCE(target Target, onlyExports ...string) *Module {
 		case *MathBinary:
 			scanExpr(ex.A)
 			scanExpr(ex.B)
+		case *MulHigh:
+			scanExpr(ex.Left)
+			scanExpr(ex.Right)
 		case *Call:
 			if ex.IsExtern {
 				liveExt[ex.FuncName] = true
@@ -1266,6 +1287,9 @@ func (f *Func) DirectCallees() []string {
 		case *MathBinary:
 			walkE(ex.A)
 			walkE(ex.B)
+		case *MulHigh:
+			walkE(ex.Left)
+			walkE(ex.Right)
 		case *ChanMake:
 			walkE(ex.Cap)
 		case *RecvExpr:

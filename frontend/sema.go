@@ -1370,6 +1370,8 @@ func foldedConstant(cd *ConstDecl, ty ir.Type, cv constVal) *ir.ConstDef {
 	case constInt:
 		def.ValI64 = cv.i64
 		def.ValU64 = uint64(cv.i64)
+		def.ValI64Hi = cv.hi
+		def.ValU64Hi = cv.hi
 	case constFloat:
 		def.ValF64 = cv.f64
 	case constBool:
@@ -1412,6 +1414,9 @@ func (c *checker) checkConstsAndGlobals() {
 				if sl, lit := cd.Value.(*StringLitExpr); lit {
 					def.ValStr = sl.Val
 					def.ValBytes = []byte(sl.Val)
+				} else if be, okBE := cd.Value.(*BinaryExpr); okBE && (be.Op == "<<" || be.Op == ">>" || be.Op == "/" || be.Op == "%") {
+					c.errf(cd.Pos, "KD2902", "keep divisors non-zero and shifts in [0, bitwidth)",
+						"invalid constant %s expression %q", cd.Name, be.Op)
 				}
 			}
 			c.cf.Consts[cd.Name] = def
@@ -1443,6 +1448,7 @@ func (c *checker) checkConstsAndGlobals() {
 				switch cv.kind {
 				case constInt:
 					g.InitU64 = uint64(cv.i64)
+					g.InitU64Hi = cv.hi
 				case constFloat:
 					g.InitF64 = cv.f64
 				case constBool:
@@ -2316,14 +2322,19 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 		if ex.Suffix != "" {
 			if t, ok := ir.LookupPrimitive(ex.Suffix); ok {
 				ty = t
+				c.checkIntLitFits128(ex.Pos, ex.Val, ex.Hi, false, ty)
 				break
 			}
 		}
 		if expected.IsInteger() && !expected.IsUnit() && expected.Kind != ir.TypeEnum {
 			ty = expected
-			c.checkIntLitFits(ex.Pos, ex.Val, false, expected)
+			c.checkIntLitFits128(ex.Pos, ex.Val, ex.Hi, false, expected)
 		} else if expected.IsFloat() {
 			ty = expected
+		} else if ex.Hi != 0 {
+			c.errf(ex.Pos, "KD2401", "add an explicit `u128` or `i128` suffix or contextual type annotation",
+				"integer literal %s exceeds 64-bit default range", ex.Raw)
+			ty = ir.TyU128
 		} else {
 			ty = ir.TyI64
 		}
@@ -2427,10 +2438,17 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 
 	case *UnaryExpr:
 		if ex.Op == "-" {
-			if il, ok := ex.Operand.(*IntLitExpr); ok && il.Suffix == "" {
-				if expected.IsInteger() && !expected.IsUnit() && expected.Kind != ir.TypeEnum {
+			if il, ok := ex.Operand.(*IntLitExpr); ok {
+				if il.Suffix != "" {
+					if t, ok2 := ir.LookupPrimitive(il.Suffix); ok2 && t.IsInteger() && !t.IsUnit() && t.Kind != ir.TypeEnum {
+						ty = t
+						c.checkIntLitFits128(ex.Pos, il.Val, il.Hi, true, t)
+						c.cf.ExprTypes[ex.Operand] = ty
+						break
+					}
+				} else if expected.IsInteger() && !expected.IsUnit() && expected.Kind != ir.TypeEnum {
 					ty = expected
-					c.checkIntLitFits(ex.Pos, il.Val, true, expected)
+					c.checkIntLitFits128(ex.Pos, il.Val, il.Hi, true, expected)
 					c.cf.ExprTypes[ex.Operand] = ty
 					break
 				}
@@ -3303,58 +3321,72 @@ func isUntypedIntLit(e Expr) bool {
 }
 
 func (c *checker) checkIntLitFits(pos ir.Pos, val uint64, neg bool, ty ir.Type) {
+	c.checkIntLitFits128(pos, val, 0, neg, ty)
+}
+
+func (c *checker) checkIntLitFits128(pos ir.Pos, lo, hi uint64, neg bool, ty ir.Type) {
+	code := "KD2004"
+	if ty.Is128Bit() || hi != 0 {
+		code = "KD2401"
+	}
 	if neg {
 		switch ty.Kind {
-		case ir.TypeU8, ir.TypeU16, ir.TypeU32, ir.TypeU64, ir.TypeUsize:
-			if val > 0 {
-				c.errf(pos, "KD2004", "use a non-negative value or a signed integer type",
-					"integer literal -%d underflows unsigned type %s", val, ty)
+		case ir.TypeU8, ir.TypeU16, ir.TypeU32, ir.TypeU64, ir.TypeU128, ir.TypeUsize:
+			if lo != 0 || hi != 0 {
+				c.errf(pos, code, "use a non-negative value or a signed integer type",
+					"integer literal -%s underflows unsigned type %s", ir.Uint128{Lo: lo, Hi: hi}.FormatUint128(), ty)
 			}
 			return
 		}
-		var maxAbs uint64
+		var maxAbs ir.Uint128
 		switch ty.Kind {
 		case ir.TypeI8:
-			maxAbs = 128
+			maxAbs = ir.Uint128{Lo: 128}
 		case ir.TypeI16:
-			maxAbs = 32768
+			maxAbs = ir.Uint128{Lo: 32768}
 		case ir.TypeI32:
-			maxAbs = 0x80000000
+			maxAbs = ir.Uint128{Lo: 0x80000000}
 		case ir.TypeI64, ir.TypeIsize:
-			maxAbs = 0x8000000000000000
+			maxAbs = ir.Uint128{Lo: 0x8000000000000000}
+		case ir.TypeI128:
+			maxAbs = ir.MinInt128
 		default:
 			return
 		}
-		if val > maxAbs {
-			c.errf(pos, "KD2004", fmt.Sprintf("use a value in range -%d..=%d or a wider integer type", maxAbs, maxAbs-1),
-				"integer literal -%d overflows type %s", val, ty)
+		if (ir.Uint128{Lo: lo, Hi: hi}).CmpU(maxAbs) > 0 {
+			c.errf(pos, code, fmt.Sprintf("use a value in range -%s..=%s or a wider integer type", maxAbs.FormatUint128(), maxAbs.Sub(ir.Uint128{Lo: 1}).FormatUint128()),
+				"integer literal -%s overflows type %s", ir.Uint128{Lo: lo, Hi: hi}.FormatUint128(), ty)
 		}
 		return
 	}
-	var max uint64
+	var max ir.Uint128
 	switch ty.Kind {
 	case ir.TypeU8:
-		max = 255
+		max = ir.Uint128{Lo: 255}
 	case ir.TypeU16:
-		max = 65535
+		max = ir.Uint128{Lo: 65535}
 	case ir.TypeU32:
-		max = 0xFFFFFFFF
+		max = ir.Uint128{Lo: 0xFFFFFFFF}
 	case ir.TypeU64, ir.TypeUsize:
+		max = ir.Uint128{Lo: ^uint64(0)}
+	case ir.TypeU128:
 		return
 	case ir.TypeI8:
-		max = 127
+		max = ir.Uint128{Lo: 127}
 	case ir.TypeI16:
-		max = 32767
+		max = ir.Uint128{Lo: 32767}
 	case ir.TypeI32:
-		max = 0x7FFFFFFF
+		max = ir.Uint128{Lo: 0x7FFFFFFF}
 	case ir.TypeI64, ir.TypeIsize:
-		max = 0x7FFFFFFFFFFFFFFF
+		max = ir.Uint128{Lo: 0x7FFFFFFFFFFFFFFF}
+	case ir.TypeI128:
+		max = ir.MaxInt128
 	default:
 		return
 	}
-	if val > max {
-		c.errf(pos, "KD2004", fmt.Sprintf("use a value in range 0..=%d or a wider integer type", max),
-			"integer literal %d overflows type %s", val, ty)
+	if (ir.Uint128{Lo: lo, Hi: hi}).CmpU(max) > 0 {
+		c.errf(pos, code, fmt.Sprintf("use a value in range 0..=%s or a wider integer type", max.FormatUint128()),
+			"integer literal %s overflows type %s", ir.Uint128{Lo: lo, Hi: hi}.FormatUint128(), ty)
 	}
 }
 
@@ -4430,6 +4462,84 @@ func (c *checker) checkDirectBuiltinCall(id *IdentExpr, ex *CallExpr, ctx *fnChe
 			}
 		}
 		return ir.TyUsize, 0, true
+	case "mul_hi":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2402", "call mul_hi(a, b) with two matching integer arguments",
+				"mul_hi expects 2 arguments, got %d", len(ex.Args))
+			for _, a := range ex.Args {
+				c.checkExpr(a, ctx, ir.TyInvalid)
+			}
+			return ir.TyInvalid, 0, true
+		}
+		aExp := expected
+		if !aExp.IsInteger() || aExp.IsUnit() || aExp.Kind == ir.TypeEnum {
+			aExp = ir.TyInvalid
+		}
+		var lTy, rTy ir.Type
+		if isUntypedIntLit(ex.Args[0]) && !isUntypedIntLit(ex.Args[1]) {
+			rTy = c.checkExpr(ex.Args[1], ctx, aExp)
+			lTy = c.checkExpr(ex.Args[0], ctx, rTy)
+		} else {
+			lTy = c.checkExpr(ex.Args[0], ctx, aExp)
+			rExp := lTy
+			if rExp.Kind == ir.TypeInvalid || rExp.Kind == ir.TypeAny {
+				rExp = aExp
+			}
+			rTy = c.checkExpr(ex.Args[1], ctx, rExp)
+		}
+		if !lTy.IsInteger() || lTy.IsUnit() || lTy.Kind == ir.TypeEnum {
+			c.errf(ex.Args[0].ExprPos(), "KD2402", "pass two matching integer values to mul_hi",
+				"mul_hi requires integer operands, got %s", lTy)
+			return ir.TyInvalid, 0, true
+		}
+		if !lTy.Equal(rTy) {
+			c.errf(ex.Pos, "KD2402", "convert both operands to the same integer type",
+				"mul_hi operands must have identical types, got %s and %s", lTy, rTy)
+			return lTy, 0, true
+		}
+		return lTy, 0, true
+	case "mul_wide":
+		if len(ex.Args) != 2 {
+			c.errf(ex.Pos, "KD2402", "call mul_wide(a, b) with two u64 or two i64 arguments",
+				"mul_wide expects 2 arguments, got %d", len(ex.Args))
+			for _, a := range ex.Args {
+				c.checkExpr(a, ctx, ir.TyInvalid)
+			}
+			return ir.TyInvalid, 0, true
+		}
+		aExp := ir.TyInvalid
+		if expected.Kind == ir.TypeU128 {
+			aExp = ir.TyU64
+		} else if expected.Kind == ir.TypeI128 {
+			aExp = ir.TyI64
+		}
+		var lTy, rTy ir.Type
+		if isUntypedIntLit(ex.Args[0]) && !isUntypedIntLit(ex.Args[1]) {
+			rTy = c.checkExpr(ex.Args[1], ctx, aExp)
+			lTy = c.checkExpr(ex.Args[0], ctx, rTy)
+		} else {
+			lTy = c.checkExpr(ex.Args[0], ctx, aExp)
+			rExp := lTy
+			if rExp.Kind == ir.TypeInvalid || rExp.Kind == ir.TypeAny {
+				rExp = aExp
+			}
+			rTy = c.checkExpr(ex.Args[1], ctx, rExp)
+		}
+		if !lTy.Equal(rTy) {
+			c.errf(ex.Pos, "KD2402", "pass two u64 values or two i64 values to mul_wide",
+				"mul_wide operands must have identical types, got %s and %s", lTy, rTy)
+			return ir.TyInvalid, 0, true
+		}
+		switch lTy.Kind {
+		case ir.TypeU64:
+			return ir.TyU128, 0, true
+		case ir.TypeI64:
+			return ir.TyI128, 0, true
+		default:
+			c.errf(ex.Pos, "KD2402", "pass two u64 values (returns u128) or two i64 values (returns i128)",
+				"mul_wide only supports u64 and i64 operands, got %s", lTy)
+			return ir.TyInvalid, 0, true
+		}
 	}
 	if arity := mathcall.Arity("", id.Name); arity != 0 {
 		if c.isImportedItem(id.Name) {

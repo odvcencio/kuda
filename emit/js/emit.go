@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/odvcencio/kuda/emit/internal/gowide"
 	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
 )
@@ -70,6 +71,7 @@ func EmitWithReceipt(rawMod *ir.Module, opts Options) (*Bundle, error) {
 	needMem := usesLinearMem(jsMod)
 	needUTF8 := usesJSIntrinsic(jsMod, "js_decode_utf8") || needMem
 	needConc := usesConcurrency(jsMod)
+	needWideInt := gowide.ModuleNeedsWideInt(jsMod)
 	asyncFns := computeAsyncFuncs(jsMod)
 
 	if needUTF8 {
@@ -77,6 +79,9 @@ func EmitWithReceipt(rawMod *ir.Module, opts Options) (*Bundle, error) {
 	}
 	if needConc {
 		sb.WriteString(alefRuntimeJS)
+	}
+	if needWideInt {
+		sb.WriteString(wideIntRuntimeJS)
 	}
 	if needMem {
 		pages := jsMod.MemoryPages
@@ -229,6 +234,7 @@ type emitCtx struct {
 	globalNames map[int]string
 	fnNames     map[string]string
 	asyncFns    map[string]bool
+	wideSlot    int
 }
 
 func computeGlobalNames(mod *ir.Module, mangle bool) map[int]string {
@@ -748,6 +754,8 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 			return fmt.Sprintf("%d", int32(uint32(v.Val)))
 		}
 		return fmt.Sprintf("%d", uint32(v.Val))
+	case *ir.ConstInt128:
+		return c.jsWideLit(v.Bits)
 	case *ir.ConstFloat:
 		return floatLiteral(v.Val, v.Ty.EffectiveKind())
 	case *ir.ConstBool:
@@ -794,10 +802,21 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		if v.Op == "&" || v.Op == "&mut" || v.Op == "*" {
 			return inner
 		}
+		if v.Ty.Is128Bit() {
+			if v.Op == "-" {
+				return fmt.Sprintf("__kd_w_neg(%s,%s)", c.nextWideSlot(), inner)
+			}
+			if v.Op == "~" {
+				return fmt.Sprintf("__kd_w_not(%s,%s)", c.nextWideSlot(), inner)
+			}
+		}
 		return fmt.Sprintf("(%s%s)", v.Op, inner)
 	case *ir.Binary:
 		l := c.emitExpr(fn, locals, v.Left)
 		r := c.emitExpr(fn, locals, v.Right)
+		if v.Ty.Is128Bit() || v.Left.Type().Is128Bit() || v.Right.Type().Is128Bit() {
+			return c.emitJSWideBinary(v.Op, v.Ty, v.Left.Type(), v.Right.Type(), l, r)
+		}
 		if mathcall.InvalidResult(fn, v) {
 			return strictArithmetic(v.Ty, v.Op, l, r)
 		}
@@ -858,6 +877,9 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		}
 	case *ir.Cast:
 		inner := c.emitExpr(fn, locals, v.Src)
+		if v.DstTy.Is128Bit() || v.Src.Type().Is128Bit() {
+			return c.emitJSWideCast(v.Src.Type(), v.DstTy, inner)
+		}
 		if v.Src.Type().Is64Bit() && v.Src.Type().IsInteger() && v.DstTy.IsInteger() && !v.DstTy.Is64Bit() {
 			inner = "BigInt.asUintN(32," + inner + ")"
 		}
@@ -1002,6 +1024,8 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 			return fmt.Sprintf("Math.min(%s, %s)", a, b)
 		}
 		return fmt.Sprintf("Math.max(%s, %s)", a, b)
+	case *ir.MulHigh:
+		return c.emitJSWideMulHigh(v.Ty, c.emitExpr(fn, locals, v.Left), c.emitExpr(fn, locals, v.Right))
 	case *ir.ChanMake:
 		return fmt.Sprintf("new __KudaChan(%s)", c.emitExpr(fn, locals, v.Cap))
 	case *ir.RecvExpr:
@@ -1367,6 +1391,9 @@ func (c *emitCtx) formatGlobalInit(g *ir.Global) string {
 		return fmt.Sprintf("%dn", int64(g.InitU64))
 	case ir.TypeU64:
 		return fmt.Sprintf("%dn", g.InitU64)
+	case ir.TypeU128, ir.TypeI128:
+		return fmt.Sprintf("new Uint32Array([%d,%d,%d,%d])",
+			uint32(g.InitU64), uint32(g.InitU64>>32), uint32(g.InitU64Hi), uint32(g.InitU64Hi>>32))
 	case ir.TypeAny:
 		if g.InitStr != "" {
 			return g.InitStr
@@ -1436,6 +1463,8 @@ func defaultValJS(t ir.Type) string {
 		return "null"
 	case ir.TypeU64, ir.TypeI64:
 		return "0n"
+	case ir.TypeU128, ir.TypeI128:
+		return "new Uint32Array(4)"
 	default:
 		return "0"
 	}

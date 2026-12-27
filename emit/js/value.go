@@ -39,6 +39,8 @@ func (c *emitCtx) copyValue(t ir.Type, src string) string {
 			parts[i] = fmt.Sprintf("f%d: %s", i, c.copyValue(f, access))
 		}
 		return "({ " + strings.Join(parts, ", ") + " })"
+	case ir.TypeU128, ir.TypeI128:
+		return fmt.Sprintf("__kd_w_copy(new Uint32Array(4),%s)", src)
 	case ir.TypeStruct:
 		var nested []string
 		if def := c.mod.StructByName(t.Name); def != nil {
@@ -145,6 +147,8 @@ func (c *emitCtx) assignValue(t ir.Type, dst, src string) string {
 			s := fmt.Sprintf("$s.f%d", i)
 			fmt.Fprintf(&body, "%s=%s;", d, c.assignValue(f, d, s))
 		}
+	case ir.TypeU128, ir.TypeI128:
+		return fmt.Sprintf("(%s?__kd_w_copy(%s,%s):__kd_w_copy(new Uint32Array(4),%s))", dst, dst, src, src)
 	case ir.TypeStruct:
 		def := c.mod.StructByName(t.Name)
 		if def == nil {

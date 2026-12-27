@@ -550,6 +550,9 @@ func (bc *bridgeCollector) walkExpr(cs *contractState, pos ir.Pos, e ir.Expr) {
 	case *ir.MathBinary:
 		bc.walkExpr(cs, pos, ex.A)
 		bc.walkExpr(cs, pos, ex.B)
+	case *ir.MulHigh:
+		bc.walkExpr(cs, pos, ex.Left)
+		bc.walkExpr(cs, pos, ex.Right)
 	case *ir.Call:
 		for _, a := range ex.Args {
 			bc.walkExpr(cs, pos, a)
