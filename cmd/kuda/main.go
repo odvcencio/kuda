@@ -86,6 +86,8 @@ func run(args []string) int {
 		exitCode, err = cmdVerify(rest)
 	case "fmt":
 		err = cmdFmt(rest)
+	case "highlight":
+		err = cmdHighlight(rest)
 	case "explain":
 		err = cmdExplain(rest)
 	case "explain-error":
@@ -199,6 +201,8 @@ Commands:
                           Run Stage-1->2->3 self-hosting cryptographic fixed-point bootstrap
   fmt [-w] [--check] <file.kd|file.kdm>
                           Canonical zero-config source formatter for .kd and .kdm
+  highlight [--html|--json] [--grammar <kuda.bin>] [--query <highlights.scm>] [file.kd|-]
+                          Emit tree-sitter HTML or JSON syntax-highlight spans from kuda.bin
   explain [--line N] <file.kd>
                           Expand @derive, @wire layouts, uses rows, & sandbox policy
   explain-error [--all] [--json] <KDxxxx>
