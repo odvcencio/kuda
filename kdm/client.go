@@ -503,13 +503,21 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 
 	// Lower each inline Kuda func handler into an exported WASM32 function.
 	for _, fn := range isl.Fns {
+		retTy := primarySigTy
+		if fn.RetType != "" {
+			retTy = kdmTypeToIR(fn.RetType)
+		} else if len(isl.Signals) == 0 {
+			retTy = ir.TyVoid
+		}
 		fctx := &mirLowerCtx{
-			sigGlobals: sigGlobals,
-			sigTypes:   sigTypes,
-			derivedMap: derivedMap,
-			locals:     make(map[string]localInfo),
-			kdModules:  isl.kdModules,
-			linker:     lc.linker,
+			sigGlobals:   sigGlobals,
+			sigTypes:     sigTypes,
+			derivedMap:   derivedMap,
+			locals:       make(map[string]localInfo),
+			kdModules:    isl.kdModules,
+			linker:       lc.linker,
+			retTy:        retTy,
+			primarySigTy: primarySigTy,
 		}
 		var params []ir.Local
 		for i, p := range fn.Params {
@@ -521,12 +529,6 @@ func compileIslandArtifact(pkg string, isl *ComponentPlan, wOpts wasm32.Options)
 		body := fctx.lowerStmts(fn.Body, len(isl.Signals) > 0)
 		if fctx.err != nil {
 			return nil, fctx.err
-		}
-		retTy := primarySigTy
-		if fn.RetType != "" {
-			retTy = kdmTypeToIR(fn.RetType)
-		} else if len(isl.Signals) == 0 {
-			retTy = ir.TyVoid
 		}
 		// Ensure signal-mutating handlers emit binary GSXM patch frame and return primary signal.
 		hasExplicitReturn := len(body) > 0
@@ -590,15 +592,17 @@ type localInfo struct {
 }
 
 type mirLowerCtx struct {
-	sigGlobals  map[string]int
-	sigTypes    map[string]ir.Type
-	derivedMap  map[string]Expr
-	locals      map[string]localInfo
-	extraLocals []ir.Local
-	nextLocalID int
-	kdModules   map[string]*KDModule
-	linker      *kdImportLinker
-	err         error
+	sigGlobals   map[string]int
+	sigTypes     map[string]ir.Type
+	derivedMap   map[string]Expr
+	locals       map[string]localInfo
+	extraLocals  []ir.Local
+	nextLocalID  int
+	kdModules    map[string]*KDModule
+	linker       *kdImportLinker
+	retTy        ir.Type
+	primarySigTy ir.Type
+	err          error
 }
 
 func (c *mirLowerCtx) lowerStmts(stmts []Stmt, emitPatchOnReturn bool) []ir.Stmt {
@@ -656,7 +660,9 @@ func (c *mirLowerCtx) lowerStmts(stmts []Stmt, emitPatchOnReturn bool) []ir.Stmt
 				})
 			}
 			if x.Val != nil {
-				out = append(out, &ir.Return{Val: c.lowerExpr(x.Val, 0)})
+				out = append(out, &ir.Return{Val: coerceIRType(c.lowerExpr(x.Val, 0), c.retTy)})
+			} else if emitPatchOnReturn && c.retTy.Kind != ir.TypeVoid && c.primarySigTy.Kind != ir.TypeInvalid {
+				out = append(out, &ir.Return{Val: &ir.GlobalGet{GlobalID: 0, Ty: c.primarySigTy}})
 			} else {
 				out = append(out, &ir.Return{})
 			}

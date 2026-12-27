@@ -436,3 +436,171 @@ import "./capmod.kd"
 		})
 	}
 }
+
+func TestComposeExhaustiveLinkerAndLeanBoolAxioms(t *testing.T) {
+	dir := t.TempDir()
+
+	writeComposeFile(t, dir, "rich.kd", `pkg app
+
+struct Pair {
+    lo: i64
+    hi: i64
+}
+
+var g_defer_ticks: i64 = 0
+
+func bump_tick() {
+    g_defer_ticks += 1
+}
+
+pub func is_ok_tag(raw: []u8) -> bool {
+    let sub = raw[1..3]
+    return sub == b"OK"
+}
+
+pub func can_step(cur: i64) -> bool {
+    return cur >= 0 && cur < 3
+}
+
+pub func step_score(cur: i64, bonus: i64) -> i64 {
+    defer bump_tick()
+    let p = Pair.{ lo: cur + 1, hi: bonus * 2 }
+    if !can_step(cur) {
+        return p.lo
+    }
+    if is_ok_tag(b"XOKZ") {
+        return p.lo * 10 + p.hi + g_defer_ticks
+    }
+    return 0
+}
+`)
+
+	entryPath := writeComposeFile(t, dir, "rich.kdm", `package app
+
+import "./rich.kd"
+
+pub component RichPage() {
+  <RichWidget />
+}
+
+@island pub component RichWidget() uses /dom/richwidget:rw {
+  signal step: i64 = 0
+  signal score: i64 = 0
+  @invariant(step >= 0 && step <= 3)
+  @invariant(score >= 0 && score <= 100)
+  func advance() {
+    guard rich.can_step(step) else {
+      return
+    }
+    score = rich.step_score(step, 5)
+    step = step + 1
+  }
+
+  <div class="rich">
+    <span class="step">{step}</span>
+    <span class="score">{score}</span>
+    <button type="button" @click={advance}>Go</button>
+  </div>
+}
+`)
+
+	prog, diags, err := kdm.CompileFile(entryPath)
+	if err != nil {
+		t.Fatalf("CompileFile failed: %v\n%s", err, kdm.RenderDiagnostics(diags))
+	}
+	bundle, err := kdm.CompileBundle(prog)
+	if err != nil {
+		t.Fatalf("CompileBundle failed: %v", err)
+	}
+	if len(bundle.Islands) != 1 {
+		t.Fatalf("expected 1 island, got %d", len(bundle.Islands))
+	}
+	isl := bundle.Islands[0]
+
+	src, _ := os.ReadFile(entryPath)
+	vrep := kdm.VerifyProgram(prog, src, kdm.VerifyOptions{
+		ValidateLeanCST: true,
+		WasmArtifacts:   map[string]*kdm.IslandArtifact{isl.Name: isl},
+	})
+	if !vrep.Verified {
+		t.Fatalf("VerifyProgram failed:\n%s", kdm.RenderDiagnostics(vrep.Diagnostics))
+	}
+	leanSrc := vrep.Components[0].Lean
+	if !vrep.Components[0].LeanCSTValid {
+		t.Fatalf("Lean 4 CST invalid: %s\n%s", vrep.Components[0].LeanCSTError, leanSrc)
+	}
+	if !strings.Contains(leanSrc, "axiom rich_can_step : Int -> Bool") {
+		t.Fatalf("expected typed Bool Lean axiom for rich.can_step, got:\n%s", leanSrc)
+	}
+	if !strings.Contains(leanSrc, "axiom rich_step_score : Int -> Int -> Int") {
+		t.Fatalf("expected typed Int Lean axiom for rich.step_score, got:\n%s", leanSrc)
+	}
+
+	// Execute single freestanding WASM32 island live in Node.
+	node := findNode(t)
+	wasmPath := filepath.Join(t.TempDir(), "RichWidget.wasm")
+	if err := os.WriteFile(wasmPath, isl.Wasm, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	js := `
+const fs = require("node:fs");
+const wasm = fs.readFileSync(process.argv[1]);
+const dec = new TextDecoder();
+let mem, nextFid = 1;
+const frames = [];
+const imports = {
+  p9: {
+    open() { return nextFid++; },
+    write(fid, ptr, len) {
+      const buf = new Uint8Array(mem.buffer, ptr, len).slice();
+      const dv = new DataView(buf.buffer);
+      if (dv.getUint32(0, true) !== 0x4d585347) throw new Error("bad magic");
+      let p = 24;
+      const rs = () => { const n = dv.getUint32(p, true); p += 4; const s = dec.decode(buf.subarray(p, p+n)); p += n; return s; };
+      rs();
+      const cnt = dv.getUint32(p, true); p += 4;
+      const vals = [];
+      for (let i = 0; i < cnt; i++) { p += 1; rs(); rs(); vals.push(rs()); rs(); p += 4; }
+      frames.push(vals);
+      return len;
+    },
+    clunk() {}
+  }
+};
+(async () => {
+  const { instance } = await WebAssembly.instantiate(wasm, imports);
+  mem = instance.exports.memory;
+  const s1 = Number(instance.exports.advance());
+  const s2 = Number(instance.exports.advance());
+  const s3 = Number(instance.exports.advance());
+  const s4 = Number(instance.exports.advance()); // guarded: stays 3
+  console.log(JSON.stringify({ steps: [s1, s2, s3, s4], frames }));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+	outBytes, err := exec.Command(node, "-e", js, wasmPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node execution failed: %v\n%s", err, outBytes)
+	}
+	var parsed struct {
+		Steps  []int64    `json:"steps"`
+		Frames [][]string `json:"frames"`
+	}
+	if err := json.Unmarshal(outBytes, &parsed); err != nil {
+		t.Fatalf("decode node output %s: %v", outBytes, err)
+	}
+	wantSteps := []int64{1, 2, 3, 3}
+	for i, w := range wantSteps {
+		if i >= len(parsed.Steps) || parsed.Steps[i] != w {
+			t.Fatalf("unexpected steps: got %v want %v", parsed.Steps, wantSteps)
+		}
+	}
+	// step_score(cur, 5): cur=0 -> 1*10+10+0=20 (defer bumps g_defer_ticks to 1);
+	// cur=1 -> 2*10+10+1=31 (defer bumps to 2); cur=2 -> 3*10+10+2=42 (defer bumps to 3).
+	wantScores := []string{"20", "31", "42", "42"}
+	for i, ws := range wantScores {
+		if i >= len(parsed.Frames) || len(parsed.Frames[i]) < 2 || parsed.Frames[i][1] != ws {
+			t.Fatalf("frame %d score mismatch: got %+v want %q", i, parsed.Frames, ws)
+		}
+	}
+	t.Logf("Rich composed WASM32 island=%d B steps=%v scores=%v LeanCST=true", isl.WasmBytes, parsed.Steps, wantScores)
+}

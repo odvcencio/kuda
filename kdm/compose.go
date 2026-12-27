@@ -856,6 +856,34 @@ func (l *kdImportLinker) ensureFunc(alias, fnName string) (string, *ir.Func, err
 	l.inProgress[key] = true
 	defer delete(l.inProgress, key)
 
+	// Ensure imported module struct/enum definitions exist in islandMod (deduped by name).
+	if km.Module != nil {
+		if len(km.Module.Structs) > 0 {
+			seenS := make(map[string]bool, len(l.islandMod.Structs))
+			for _, sd := range l.islandMod.Structs {
+				seenS[sd.Name] = true
+			}
+			for _, sd := range km.Module.Structs {
+				if !seenS[sd.Name] {
+					seenS[sd.Name] = true
+					l.islandMod.Structs = append(l.islandMod.Structs, sd)
+				}
+			}
+		}
+		if len(km.Module.Enums) > 0 {
+			seenE := make(map[string]bool, len(l.islandMod.Enums))
+			for _, ed := range l.islandMod.Enums {
+				seenE[ed.Name] = true
+			}
+			for _, ed := range km.Module.Enums {
+				if !seenE[ed.Name] {
+					seenE[ed.Name] = true
+					l.islandMod.Enums = append(l.islandMod.Enums, ed)
+				}
+			}
+		}
+	}
+
 	// Collect and remap globals referenced by this function.
 	fnByName := km.Funcs
 	gRemap := make(map[int]int)
@@ -887,13 +915,36 @@ func (l *kdImportLinker) ensureFunc(alias, fnName string) (string, *ir.Func, err
 		return gid
 	}
 
+	remapExprs := func(es []ir.Expr) ([]ir.Expr, error) {
+		if len(es) == 0 {
+			return nil, nil
+		}
+		out := make([]ir.Expr, len(es))
+		for i, a := range es {
+			ra, err := remapExpr(a)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = ra
+		}
+		return out, nil
+	}
+
 	remapExpr = func(e ir.Expr) (ir.Expr, error) {
 		if e == nil {
 			return nil, nil
 		}
 		switch x := e.(type) {
-		case *ir.ConstInt, *ir.ConstFloat, *ir.ConstBool, *ir.ConstStr, *ir.ConstNull, *ir.LocalGet:
+		case *ir.ConstInt, *ir.ConstFloat, *ir.ConstBool, *ir.ConstNull, *ir.LocalGet:
 			return x, nil
+		case *ir.ConstStr:
+			cp := *x
+			cp.DataOff = 0
+			return &cp, nil
+		case *ir.ConstBytes:
+			cp := *x
+			cp.DataOff = 0
+			return &cp, nil
 		case *ir.GlobalGet:
 			cp := *x
 			cp.GlobalID = ensureGlobal(x.GlobalID)
@@ -931,13 +982,9 @@ func (l *kdImportLinker) ensureFunc(alias, fnName string) (string, *ir.Func, err
 			if x.IsExtern {
 				return nil, fmt.Errorf("imported function %s.%s calls extern %q (not supported inside pure WASM32 island)", alias, fnName, x.FuncName)
 			}
-			args := make([]ir.Expr, len(x.Args))
-			for i, a := range x.Args {
-				ra, err := remapExpr(a)
-				if err != nil {
-					return nil, err
-				}
-				args[i] = ra
+			args, err := remapExprs(x.Args)
+			if err != nil {
+				return nil, err
 			}
 			cp := *x
 			cp.Args = args
@@ -970,6 +1017,26 @@ func (l *kdImportLinker) ensureFunc(alias, fnName string) (string, *ir.Func, err
 			cp.Base = base
 			cp.Index = idx
 			return &cp, nil
+		case *ir.StructLit:
+			fields := make([]ir.StructLitField, len(x.Fields))
+			for i, f := range x.Fields {
+				rv, err := remapExpr(f.Val)
+				if err != nil {
+					return nil, err
+				}
+				fields[i] = ir.StructLitField{Name: f.Name, Val: rv}
+			}
+			cp := *x
+			cp.Fields = fields
+			return &cp, nil
+		case *ir.ArrayLit:
+			elems, err := remapExprs(x.Elems)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Elems = elems
+			return &cp, nil
 		case *ir.TagOf:
 			v, err := remapExpr(x.Val)
 			if err != nil {
@@ -979,13 +1046,9 @@ func (l *kdImportLinker) ensureFunc(alias, fnName string) (string, *ir.Func, err
 			cp.Val = v
 			return &cp, nil
 		case *ir.MakeEnum:
-			args := make([]ir.Expr, len(x.Payload))
-			for i, a := range x.Payload {
-				ra, err := remapExpr(a)
-				if err != nil {
-					return nil, err
-				}
-				args[i] = ra
+			args, err := remapExprs(x.Payload)
+			if err != nil {
+				return nil, err
 			}
 			cp := *x
 			cp.Payload = args
@@ -997,6 +1060,37 @@ func (l *kdImportLinker) ensureFunc(alias, fnName string) (string, *ir.Func, err
 			}
 			cp := *x
 			cp.Addr = addr
+			return &cp, nil
+		case *ir.MemEq:
+			a, err := remapExpr(x.A)
+			if err != nil {
+				return nil, err
+			}
+			b, err := remapExpr(x.B)
+			if err != nil {
+				return nil, err
+			}
+			ln, err := remapExpr(x.Len)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.A = a
+			cp.B = b
+			cp.Len = ln
+			return &cp, nil
+		case *ir.SliceMake:
+			ptr, err := remapExpr(x.Ptr)
+			if err != nil {
+				return nil, err
+			}
+			ln, err := remapExpr(x.Len)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Ptr = ptr
+			cp.Len = ln
 			return &cp, nil
 		case *ir.SlicePtr:
 			sl, err := remapExpr(x.Slice)
@@ -1014,8 +1108,134 @@ func (l *kdImportLinker) ensureFunc(alias, fnName string) (string, *ir.Func, err
 			cp := *x
 			cp.Slice = sl
 			return &cp, nil
+		case *ir.SliceSub:
+			sl, err := remapExpr(x.Slice)
+			if err != nil {
+				return nil, err
+			}
+			st, err := remapExpr(x.Start)
+			if err != nil {
+				return nil, err
+			}
+			en, err := remapExpr(x.End)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Slice = sl
+			cp.Start = st
+			cp.End = en
+			return &cp, nil
+		case *ir.SimdOp:
+			args, err := remapExprs(x.Args)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Args = args
+			return &cp, nil
+		case *ir.MathUnary:
+			arg, err := remapExpr(x.Arg)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Arg = arg
+			return &cp, nil
+		case *ir.MathBinary:
+			a, err := remapExpr(x.A)
+			if err != nil {
+				return nil, err
+			}
+			b, err := remapExpr(x.B)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.A = a
+			cp.B = b
+			return &cp, nil
+		case *ir.ChanMake:
+			c, err := remapExpr(x.Cap)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Cap = c
+			return &cp, nil
+		case *ir.RecvExpr:
+			ch, err := remapExpr(x.Channel)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Channel = ch
+			return &cp, nil
+		case *ir.TryExpr:
+			op, err := remapExpr(x.Operand)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Operand = op
+			return &cp, nil
+		case *ir.HostGetProp:
+			obj, err := remapExpr(x.Obj)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Obj = obj
+			return &cp, nil
+		case *ir.HostGetIndex:
+			obj, err := remapExpr(x.Obj)
+			if err != nil {
+				return nil, err
+			}
+			idx, err := remapExpr(x.Index)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Obj = obj
+			cp.Index = idx
+			return &cp, nil
+		case *ir.HostCallMethod:
+			obj, err := remapExpr(x.Obj)
+			if err != nil {
+				return nil, err
+			}
+			args, err := remapExprs(x.Args)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Obj = obj
+			cp.Args = args
+			return &cp, nil
+		case *ir.HostCallValue:
+			callee, err := remapExpr(x.Callee)
+			if err != nil {
+				return nil, err
+			}
+			args, err := remapExprs(x.Args)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Callee = callee
+			cp.Args = args
+			return &cp, nil
+		case *ir.JSIntrinsic:
+			args, err := remapExprs(x.Args)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Args = args
+			return &cp, nil
 		default:
-			return x, nil
+			return nil, fmt.Errorf("imported function %s.%s contains unsupported MIR expression %T", alias, fnName, e)
 		}
 	}
 
@@ -1050,6 +1270,37 @@ func (l *kdImportLinker) ensureFunc(alias, fnName string) (string, *ir.Func, err
 			cp.GlobalID = ensureGlobal(x.GlobalID)
 			cp.Val = v
 			return &cp, nil
+		case *ir.FieldSet:
+			base, err := remapExpr(x.Base)
+			if err != nil {
+				return nil, err
+			}
+			v, err := remapExpr(x.Val)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Base = base
+			cp.Val = v
+			return &cp, nil
+		case *ir.IndexSet:
+			base, err := remapExpr(x.Base)
+			if err != nil {
+				return nil, err
+			}
+			idx, err := remapExpr(x.Index)
+			if err != nil {
+				return nil, err
+			}
+			v, err := remapExpr(x.Val)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Base = base
+			cp.Index = idx
+			cp.Val = v
+			return &cp, nil
 		case *ir.MemStore:
 			addr, err := remapExpr(x.Addr)
 			if err != nil {
@@ -1061,6 +1312,58 @@ func (l *kdImportLinker) ensureFunc(alias, fnName string) (string, *ir.Func, err
 			}
 			cp := *x
 			cp.Addr = addr
+			cp.Val = v
+			return &cp, nil
+		case *ir.MemCopy:
+			dst, err := remapExpr(x.Dst)
+			if err != nil {
+				return nil, err
+			}
+			src, err := remapExpr(x.Src)
+			if err != nil {
+				return nil, err
+			}
+			ln, err := remapExpr(x.Len)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Dst = dst
+			cp.Src = src
+			cp.Len = ln
+			return &cp, nil
+		case *ir.MemZero:
+			dst, err := remapExpr(x.Dst)
+			if err != nil {
+				return nil, err
+			}
+			ln, err := remapExpr(x.Len)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Dst = dst
+			cp.Len = ln
+			return &cp, nil
+		case *ir.HostSetProp:
+			v, err := remapExpr(x.Val)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Val = v
+			return &cp, nil
+		case *ir.HostSetIndex:
+			idx, err := remapExpr(x.Index)
+			if err != nil {
+				return nil, err
+			}
+			v, err := remapExpr(x.Val)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Index = idx
 			cp.Val = v
 			return &cp, nil
 		case *ir.If:
@@ -1112,22 +1415,6 @@ func (l *kdImportLinker) ensureFunc(alias, fnName string) (string, *ir.Func, err
 			cp.End = en
 			cp.Body = body
 			return &cp, nil
-		case *ir.Return:
-			v, err := remapExpr(x.Val)
-			if err != nil {
-				return nil, err
-			}
-			cp := *x
-			cp.Val = v
-			return &cp, nil
-		case *ir.Eval:
-			v, err := remapExpr(x.Expr)
-			if err != nil {
-				return nil, err
-			}
-			cp := *x
-			cp.Expr = v
-			return &cp, nil
 		case *ir.Switch:
 			tag, err := remapExpr(x.Scrutinee)
 			if err != nil {
@@ -1150,41 +1437,153 @@ func (l *kdImportLinker) ensureFunc(alias, fnName string) (string, *ir.Func, err
 			cp.Cases = cases
 			cp.Default = def
 			return &cp, nil
-		case *ir.FieldSet:
-			base, err := remapExpr(x.Base)
-			if err != nil {
-				return nil, err
-			}
-			v, err := remapExpr(x.Val)
-			if err != nil {
-				return nil, err
-			}
-			cp := *x
-			cp.Base = base
-			cp.Val = v
-			return &cp, nil
-		case *ir.IndexSet:
-			base, err := remapExpr(x.Base)
-			if err != nil {
-				return nil, err
-			}
-			idx, err := remapExpr(x.Index)
-			if err != nil {
-				return nil, err
-			}
-			v, err := remapExpr(x.Val)
-			if err != nil {
-				return nil, err
-			}
-			cp := *x
-			cp.Base = base
-			cp.Index = idx
-			cp.Val = v
-			return &cp, nil
 		case *ir.Break, *ir.Continue:
 			return x, nil
+		case *ir.Return:
+			v, err := remapExpr(x.Val)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Val = v
+			return &cp, nil
+		case *ir.Fail:
+			v, err := remapExpr(x.Val)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Val = v
+			return &cp, nil
+		case *ir.Defer:
+			body, err := remapList(x.Body)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Body = body
+			return &cp, nil
+		case *ir.ArenaBlock:
+			capExpr, err := remapExpr(x.Capacity)
+			if err != nil {
+				return nil, err
+			}
+			body, err := remapList(x.Body)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Capacity = capExpr
+			cp.Body = body
+			return &cp, nil
+		case *ir.RforkBlock:
+			flags, err := remapExpr(x.Flags)
+			if err != nil {
+				return nil, err
+			}
+			body, err := remapList(x.Body)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Flags = flags
+			cp.Body = body
+			return &cp, nil
+		case *ir.MountStmt:
+			src, err := remapExpr(x.Source)
+			if err != nil {
+				return nil, err
+			}
+			tgt, err := remapExpr(x.Target)
+			if err != nil {
+				return nil, err
+			}
+			fl, err := remapExpr(x.Flags)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Source = src
+			cp.Target = tgt
+			cp.Flags = fl
+			return &cp, nil
+		case *ir.BindStmt:
+			src, err := remapExpr(x.Source)
+			if err != nil {
+				return nil, err
+			}
+			tgt, err := remapExpr(x.Target)
+			if err != nil {
+				return nil, err
+			}
+			fl, err := remapExpr(x.Flags)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Source = src
+			cp.Target = tgt
+			cp.Flags = fl
+			return &cp, nil
+		case *ir.ParBlock:
+			branches := make([][]ir.Stmt, len(x.Branches))
+			for i, br := range x.Branches {
+				rb, err := remapList(br)
+				if err != nil {
+					return nil, err
+				}
+				branches[i] = rb
+			}
+			cp := *x
+			cp.Branches = branches
+			return &cp, nil
+		case *ir.AltBlock:
+			arms := make([]ir.AltArm, len(x.Arms))
+			for i, a := range x.Arms {
+				ch, err := remapExpr(a.Channel)
+				if err != nil {
+					return nil, err
+				}
+				sv, err := remapExpr(a.SendVal)
+				if err != nil {
+					return nil, err
+				}
+				body, err := remapList(a.Body)
+				if err != nil {
+					return nil, err
+				}
+				ac := a
+				ac.Channel = ch
+				ac.SendVal = sv
+				ac.Body = body
+				arms[i] = ac
+			}
+			cp := *x
+			cp.Arms = arms
+			return &cp, nil
+		case *ir.SendStmt:
+			ch, err := remapExpr(x.Channel)
+			if err != nil {
+				return nil, err
+			}
+			v, err := remapExpr(x.Val)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Channel = ch
+			cp.Val = v
+			return &cp, nil
+		case *ir.Eval:
+			v, err := remapExpr(x.Expr)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Expr = v
+			return &cp, nil
 		default:
-			return x, nil
+			return nil, fmt.Errorf("imported function %s.%s contains unsupported MIR statement %T", alias, fnName, s)
 		}
 	}
 
