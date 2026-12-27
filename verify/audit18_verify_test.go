@@ -163,7 +163,15 @@ func TestAudit18MIRIMemStoreFailClosedAndMulOverflow(t *testing.T) {
 			Body: []ir.Stmt{&ir.SendStmt{}},
 		},
 		{
-			Name: "unsupported_expr",
+			Name: "unsupported_expr", Ret: ir.TyF64,
+			Body: []ir.Stmt{&ir.Return{Val: &ir.HostGetProp{Obj: &ir.ConstNull{Ty: ir.TyAny}, Prop: "missing", Ty: ir.TyF64}}},
+		},
+		{
+			Name: "unsupported_math", Ret: ir.TyF64,
+			Body: []ir.Stmt{&ir.Return{Val: &ir.MathUnary{Op: "f64_unknown", Arg: &ir.ConstFloat{Ty: ir.TyF64, Val: 4.0}, Ty: ir.TyF64}}},
+		},
+		{
+			Name: "sqrt",
 			Pub:  true,
 			Ret:  ir.TyF64,
 			Body: []ir.Stmt{&ir.Return{Val: &ir.MathUnary{Op: "f64_sqrt", Arg: &ir.ConstFloat{Ty: ir.TyF64, Val: 4.0}, Ty: ir.TyF64}}},
@@ -189,6 +197,10 @@ func TestAudit18MIRIMemStoreFailClosedAndMulOverflow(t *testing.T) {
 		},
 	}
 
+	root, err := verify.EvalMIRI(mod, "sqrt", nil, verify.MiriConfig{})
+	if err != nil || !root.OK || root.Value.Kind != verify.MiriFloat || root.Value.Float != 2 {
+		t.Fatalf("sqrt(4) failed: %+v %v", root, err)
+	}
 	okRes, err := verify.EvalMIRI(mod, "memstore_ok", nil, verify.MiriConfig{})
 	if err != nil || !okRes.OK || okRes.Value.Int != 42 {
 		t.Fatalf("memstore_ok failed: res=%+v err=%v", okRes, err)
@@ -200,6 +212,7 @@ func TestAudit18MIRIMemStoreFailClosedAndMulOverflow(t *testing.T) {
 		{"memstore_oob", "oob"},
 		{"unsupported_stmt", "unsupported_stmt"},
 		{"unsupported_expr", "unsupported_expr"},
+		{"unsupported_math", "unsupported_math"},
 		{"unknown_call", "unsupported_call"},
 		{"mul_neg_one_min", "signed_overflow"},
 	} {
