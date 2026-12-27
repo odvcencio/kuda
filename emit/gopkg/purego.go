@@ -7,6 +7,7 @@ import (
 
 	"github.com/odvcencio/kuda/emit/internal/gocleanup"
 	"github.com/odvcencio/kuda/emit/internal/parfor"
+	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -1543,6 +1544,22 @@ func renderGoMemLoad(kind ir.TypeKind, ty ir.Type, sl string, sc *goFuncScope) s
 }
 
 func renderGoCall(ex *ir.Call, sc *goFuncScope) string {
+	if name := mathcall.Builtin(ex); name != "" && sc.ctx.funcMap[ex.FuncName] == nil {
+		if name == "min" || name == "max" {
+			// Go's predeclared bounds preserve integers, signed zeros and
+			// NaNs, including NaN paired with an infinity.
+			return name + "(" + coerceGoExpr(ex.Args[0], ex.Ty, sc) + ", " + coerceGoExpr(ex.Args[1], ex.Ty, sc) + ")"
+		}
+		args := make([]string, len(ex.Args))
+		for i, arg := range ex.Args {
+			args[i] = coerceGoExpr(arg, ir.TyF64, sc)
+		}
+		call := "math." + ExportGoName(name) + "(" + strings.Join(args, ", ") + ")"
+		if ex.Ty.Kind == ir.TypeF32 {
+			return "float32(" + call + ")"
+		}
+		return call
+	}
 	switch normalizeGoIntrinsic(ex.FuncName) {
 	case "assert":
 		if len(ex.Args) == 1 {

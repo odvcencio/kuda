@@ -138,6 +138,22 @@ In a fallible function, use `errdefer cleanup()` or `errdefer { cleanup() }` for
 - **`@repr(c)` (`ir.ReprC`)**: Exact C23 ABI alignment and tail padding; emits `_Static_assert(sizeof(...) == ...)` in C23 and `const _ = uint(unsafe.Offsetof(...) - ...)` in `--target=gopkg`.
 - **`@repr(packed)` (`ir.ReprPacked`)**: 1-byte field alignment without padding.
 
+### 3.3 Scalar math
+
+Use `math.hypot(x, y)` for a two-dimensional length and `math.tan(angle)`
+for the tangent of an angle in radians. The `math` namespace also provides
+`abs`, `sqrt`, `sin`, `cos`, `min` and `max`. Those six functions have short
+names in the prelude. A local function with the same name takes precedence.
+
+These operations take floating-point arguments. An `f32` call returns
+`f32`. Mixing `f32` and `f64` returns `f64`. Bare `min` and `max` also accept
+integers and preserve integer precision. Floating-point bounds propagate
+NaNs and select negative zero for the minimum of opposite zeros.
+
+Hosted C23 uses the platform math library. Portable binaries and Go packages
+use Go math, and JavaScript uses `Math`. For the WebAssembly host interface,
+see [scalar math imports](WEB_AND_GFX3D.md#scalar-math-imports).
+
 ---
 
 ## 4. Plan 9 Capability Namespaces (`ir/mir.go`)

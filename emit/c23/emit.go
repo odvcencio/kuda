@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/odvcencio/kuda/emit/internal/parfor"
+	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -211,6 +212,7 @@ func Emit(mod *ir.Module, opts Options) (*Result, error) {
 type emitter struct {
 	mod          *ir.Module
 	opts         Options
+	freestanding bool
 	structsByNam map[string]*ir.StructDef
 	enumsByNam   map[string]*ir.EnumDef
 	funcsByNam   map[string]*ir.Func
@@ -3935,6 +3937,9 @@ func (e *emitter) emitCallArgs(x *ir.Call, args []string) (string, error) {
 		}
 	}
 
+	if op := mathcall.Builtin(x); op != "" && e.funcsByNam[x.FuncName] == nil && e.externsByNam[x.FuncName] == nil {
+		return e.scalarMath(op, x.Ty, args)
+	}
 	if x.IsExtern {
 		cname := sanitizeCIdent(x.FuncName)
 		if ex, ok := e.externsByNam[x.FuncName]; ok {
@@ -3997,6 +4002,40 @@ func (e *emitter) emitOptUnwrapOr(optTy ir.Type, arg, fallback string) string {
 	return fmt.Sprintf("({ %s _kd_o = (%s); _kd_o.has_val ? _kd_o.val : (%s); })", ct, arg, fallback)
 }
 
+func (e *emitter) scalarMath(op string, ty ir.Type, args []string) (string, error) {
+	if e.freestanding && ty.IsFloat() {
+		return "", fmt.Errorf("emit/c23: freestanding profile does not support math.%s, use hosted C23", op)
+	}
+	if op == "min" || op == "max" {
+		// Evaluate each argument once. Unlike fmin/fmax, Kuda propagates
+		// NaNs and distinguishes the sign of equal zero operands.
+		cmp := "<"
+		if op == "max" {
+			cmp = ">"
+		}
+		test := "_a " + cmp + " _b"
+		if ty.IsFloat() {
+			sign := "signbit(_a)"
+			if op == "max" {
+				sign = "signbit(_b)"
+			}
+			test += " || _a != _a || (_a == _b && " + sign + ")"
+		}
+		return fmt.Sprintf("({ %s _a = (%s); %s _b = (%s); (%s) ? _a : _b; })",
+			e.cType(ty), args[0], e.cType(ty), args[1], test), nil
+	}
+	if op == "abs" {
+		op = "fabs"
+	}
+	if ty.Kind == ir.TypeF32 {
+		op += "f"
+	}
+	for i, arg := range args {
+		args[i] = fmt.Sprintf("(%s)(%s)", e.cType(ty), arg)
+	}
+	return op + "(" + strings.Join(args, ", ") + ")", nil
+}
+
 func emitMathHelperCall(name string, ty ir.Type, args []string) (string, bool) {
 	if len(args) != 1 {
 		return "", false
@@ -4013,17 +4052,17 @@ func emitMathHelperCall(name string, ty ir.Type, args []string) (string, bool) {
 			return fmt.Sprintf("logf((float)(%s))", args[0]), true
 		}
 		return fmt.Sprintf("log((double)(%s))", args[0]), true
-	case "sin", "math::sin", "__kd_ad_sin", "__kd_ad_sin_f64", "__kd_ad_sin_f32":
+	case "__kd_ad_sin", "__kd_ad_sin_f64", "__kd_ad_sin_f32":
 		if isF32 {
 			return fmt.Sprintf("sinf((float)(%s))", args[0]), true
 		}
 		return fmt.Sprintf("sin((double)(%s))", args[0]), true
-	case "cos", "math::cos", "__kd_ad_cos", "__kd_ad_cos_f64", "__kd_ad_cos_f32":
+	case "__kd_ad_cos", "__kd_ad_cos_f64", "__kd_ad_cos_f32":
 		if isF32 {
 			return fmt.Sprintf("cosf((float)(%s))", args[0]), true
 		}
 		return fmt.Sprintf("cos((double)(%s))", args[0]), true
-	case "sqrt", "math::sqrt", "__kd_ad_sqrt", "__kd_ad_sqrt_f64", "__kd_ad_sqrt_f32":
+	case "__kd_ad_sqrt", "__kd_ad_sqrt_f64", "__kd_ad_sqrt_f32":
 		if isF32 {
 			return fmt.Sprintf("sqrtf((float)(%s))", args[0]), true
 		}

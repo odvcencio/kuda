@@ -82,6 +82,26 @@ Because Go's ThreadSanitizer (`-race`) cannot see memory loads/stores inside `.s
 - Running `CGO_ENABLED=0 go test -race ./...` compiles `kernel_generic.go`, giving **100% race-detector instrumentation** across every byte read and written inside the kernel (verified by `TestRaceDetectorInstrumentsKernelReads`).
 - Cross-compiling to **any** Go target works in `< 50 ms` with zero C compiler installed.
 
+#### Scalar math
+
+Use `math.hypot(x, y)` to compute a length without squaring large values first.
+For example, `func Radius(x: f64, y: f64) -> f64 { return math.hypot(x, y) }`
+exports `Radius` to Go.
+
+The Go package target supports `math.abs`, `math.sqrt`, `math.sin`, `math.cos`,
+`math.tan`, `math.min`, `math.max` and `math.hypot`. Angles are in radians.
+These functions take floating-point inputs. An `f64` operand promotes the
+result to `f64`. Untyped literals follow the other operand, so
+`math.min(0.5, x)` returns `f32` when `x` is `f32`.
+
+You can also call `abs`, `sqrt`, `sin`, `cos`, `min` and `max` without the
+`math.` prefix. Bare `min` and `max` also accept two integers of the same
+type and preserve their full precision. A function you declare takes
+precedence over a prelude function of the same name.
+
+With or without `--purego`, generated Go uses the built-in `min` and `max`
+for bounds and the `math` package for the other operations.
+
 ### 2.3 Zero-Copy `@wire` & `@repr(c)` Layout Proofs
 `types.go` emits bidirectional unsigned underflow constants verifying at Go compile time that Go's struct layout matches Kuda's `ir.StructDef` (`Size`, `Align`, and every `Field.Offset`) to the exact byte:
 

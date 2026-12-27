@@ -223,6 +223,9 @@ func (cg *codegen) collectReachable() {
 			scanExpr(ex.Obj)
 		case *ir.Call:
 			cg.noteCallFeature(ex.FuncName)
+			if _, needsMath := cg.scalarMath(ex); needsMath {
+				cg.feat.math = true
+			}
 			if !ex.IsExtern {
 				enqueue(ex.FuncName)
 			}
@@ -3002,6 +3005,9 @@ func (fe *fnEmit) emitCall(x *ir.Call, depth int) (string, error) {
 			args[i] = fe.coerce(fn.Params[i].Type, x.Args[i].Type(), args[i], depth)
 		}
 		return fmt.Sprintf("kdFn_%s(%s)", sanitizeIdent(fn.Name), strings.Join(args, ", ")), nil
+	}
+	if expr, ok := fe.cg.emitScalarMath(x, args); ok {
+		return expr, nil
 	}
 
 	return fe.cg.zeroVal(x.Ty), nil

@@ -1522,6 +1522,9 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		return &ir.Call{FuncName: obj.Type().String() + "." + fe.Field, Args: append([]ir.Expr{obj}, args...), Ty: ty}
 	}
 	if sc, ok := ex.Callee.(*ScopedIdentExpr); ok {
+		if target, ok := l.cf.CallTargets[ex]; ok {
+			return &ir.Call{FuncName: target, IsExtern: true, Args: args, Ty: ty}
+		}
 		enumName := sc.Scope
 		if override, ok := l.cf.EnumLitTypes[sc]; ok {
 			enumName = override

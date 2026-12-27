@@ -35,7 +35,23 @@ Kuda (`δ&` — *Delta Andromedae*) replaces the separate GoSX web framework, Ti
 - `BuildAppBundle` compiles a `.kd` island through `frontend.Compile` + `emit/wasm32` + `emit/js` into a zero-`node_modules`, zero-TinyGo `WebBundle` (`html=1,400 B / 782 B gz`, `wasm=820 B / 558 B gz`, `cap_bridge=14,894 B / 5,499 B gz`, `total=19,148 B / 7,932 B gz`):
   - **`nav_loader.min.js`**: **`2,034 B` raw / `1,093 B` `.gz`** (`>6x` smaller raw / `>3.5x` smaller gz than legacy GoSX's `13.1 KiB` / `3.8 KiB` gz). Strict same-origin `http`/`https` validation (rejecting `javascript:`, `java\tscript:`, `data:`, `//evil.example`, `\\evil.example`, cross-origin), bounded 64-entry `Map` prefetch cache (`hover`/`focus`/`viewport` via `IntersectionObserver`), and `document.startViewTransition` bypassed under `prefers-reduced-motion:reduce`.
   - **`host_cap_bridge.min.js` (`emit/js/cap_bridge.go`)**: Dead-capability-pruned, `Object.freeze`'d, prototype-pollution-immune ES2022 `u32` `Fid` handle slab enforcing runtime **sink guards** (blocking `on*`, `srcdoc`, dangerous tags/URLs/CSS — `blockedSinks >= 22` in live Node tests), **Plan 9 `allowedCaps` attenuation** (`-13` `-EACCES` on unauthorized path or write-on-`ro`, `deniedCaps >= 5`, `activeHandles === 0`), and GoSX morph preservation (`preserveMorph` keeping `data-kd-persist` nodes, focus, selection, and scroll).
-  - **`app.wasm`**: Freestanding `wasm32` (`+ simd128`), importing only referenced `p9.*` verbs (`0` WASI, `0` libc, `0` `wasm_exec.js`).
+  - **`app.wasm`** uses `wasm32` with `simd128`. Generated imports include only the referenced `p9.*` verbs and scalar math functions.
+
+#### Scalar math imports
+
+For `math.hypot(x, y)` or `math.tan(angle)`, use `instantiateWasm` from the
+generated JavaScript bridge. The bridge automatically binds the required
+functions from `Math` under the WebAssembly import module `kuda:math`.
+For a custom host, provide only the functions your module imports.
+
+| Name | WebAssembly signature |
+| --- | --- |
+| `sin`, `cos`, `tan` | `(f64) -> f64` |
+| `hypot` | `(f64, f64) -> f64` |
+
+Both precisions share these bindings. The caller rounds an `f32` result
+back to `f32`. Square root, absolute value, minimum and maximum use native
+WebAssembly instructions and require no host imports.
 
 ### 2.3 Plan 9 `/http`, `/dom`, `/nav` Router, Server Actions & WebMCP
 - Typed `GET`/`POST` routing with path parameters, Server-Sent Events (SSE), CSRF-verified progressive Server Actions, and an auto-generated **`/webmcp.json` manifest + JSON-RPC dispatcher** for autonomous browser agents.

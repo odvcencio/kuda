@@ -19,6 +19,7 @@ import (
 	"github.com/odvcencio/gotreesitter/taproot/walk"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
+	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/stdlib"
 )
@@ -2037,7 +2038,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				return ""
 			}
 			// 2. Builtin prelude functions (`println`, `assert`, `len`, `some`, `clunk`, `money_mul_bps`, `vec4f`, ...)
-			if callScope == "" && isBuiltinFunc(e.Name) {
+			if callScope == "" && isBuiltinFunc(e.Name) && mathcall.Arity("", e.Name) == 0 {
 				var firstTy string
 				for i, arg := range e.Args {
 					t := eval(arg, "")
@@ -2053,8 +2054,6 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 						return "?" + firstTy
 					}
 					return "any"
-				case "min", "max":
-					return firstTy
 				case "money_mul_bps":
 					return "Money"
 				case "vec4f":
@@ -2169,6 +2168,44 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					}
 				}
 				return dsig.ret
+			}
+			// Resolve declarations before prelude calls, including min and max.
+			if arity := mathcall.Arity(callScope, e.Name); arity != 0 && (callScope == "" || !isImported(fi, callScope)) {
+				if len(e.Args) != arity {
+					emit("KD2040", e.Line, e.Col, fmt.Sprintf("%s expects %d argument(s), got %d", e.Name, arity, len(e.Args)), "")
+				}
+				result := ir.TyInvalid
+				allInts := true
+				for i, arg := range e.Args {
+					if literal, integer := mathLiteral(arg); literal {
+						allInts = allInts && integer
+						continue
+					}
+					hint := ""
+					if arg.Kind == ExprCall {
+						hint = expected
+					}
+					got := expandTypeAlias(fi, eval(arg, hint), resolveScope)
+					t, _ := ir.LookupPrimitive(got)
+					var ok bool
+					result, ok = mathcall.Promote(callScope, e.Name, result, t)
+					if !ok && got != "" {
+						emit("KD2015", arg.Line, arg.Col, fmt.Sprintf("invalid type %s for argument %d of %s", got, i+1, e.Name), "")
+					}
+				}
+				if result.Kind == ir.TypeInvalid {
+					want, _ := ir.LookupPrimitive(expandTypeAlias(fi, expected, resolveScope))
+					result = mathcall.LiteralType(callScope, e.Name, want, allInts)
+				}
+				for i, arg := range e.Args {
+					if literal, _ := mathLiteral(arg); literal {
+						got := eval(arg, result.String())
+						if got != result.String() {
+							emit("KD2015", arg.Line, arg.Col, fmt.Sprintf("invalid type %s for argument %d of %s", got, i+1, e.Name), "")
+						}
+					}
+				}
+				return result.String()
 			}
 			// 6. Builtin standard/system intrinsic scopes (`wire.u32le`, `simd.fma`, `plan9.open`, `memfs.*`, `verify.*`, ...):
 			if callScope != "" && isBuiltinScope(callScope) {
@@ -2735,6 +2772,25 @@ func builtinMethodReturn(recvTy, method, expected string) string {
 		return expected
 	}
 	return "any"
+}
+
+// lowerExpr already unwraps each paren_expr when building the HIR.
+func mathLiteral(e *ExprHIR) (literal, integer bool) {
+	if e == nil {
+		return false, false
+	}
+	switch e.Kind {
+	case ExprInt:
+		_, ok := parseCheckIntLit(e.Text)
+		return ok, true
+	case ExprFloat:
+		return !strings.HasSuffix(e.Text, "f32") && !strings.HasSuffix(e.Text, "f64"), false
+	case ExprUnary:
+		if e.Op == "-" {
+			return mathLiteral(e.Left)
+		}
+	}
+	return false, false
 }
 
 func builtinScopedReturn(scope, name, expected string) string {

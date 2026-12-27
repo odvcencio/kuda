@@ -365,6 +365,11 @@ func sanitizeGoIdent(s string, exported bool) string {
 		runes[0] = unicode.ToLower(runes[0])
 	}
 	res := string(runes)
+	// Keep parameters and locals from masking generated scalar math calls.
+	switch strings.TrimRight(res, "_") {
+	case "math", "min", "max":
+		return res + "_"
+	}
 	switch res {
 	case "type", "func", "var", "const", "range", "map", "chan", "go", "select", "defer", "return", "switch", "case", "default", "break", "continue", "for", "if", "else", "struct", "interface", "package", "import", "fallthrough", "goto":
 		return res + "_"

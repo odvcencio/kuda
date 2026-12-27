@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -669,6 +670,9 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 			return "false"
 		}
 		if v.Ty.Is64Bit() {
+			if v.Ty.IsSigned() {
+				return fmt.Sprintf("%dn", int64(v.Val))
+			}
 			return fmt.Sprintf("%dn", v.Val)
 		}
 		if v.Ty.IsSigned() {
@@ -847,6 +851,26 @@ func (c *emitCtx) emitExpr(fn *ir.Func, locals map[int]string, ex ir.Expr) strin
 		args := make([]string, len(v.Args))
 		for i, a := range v.Args {
 			args[i] = c.emitExpr(fn, locals, a)
+		}
+		if op := mathcall.Builtin(v); op != "" && c.mod.FuncByName(v.FuncName) == nil && c.mod.ExternByName(v.FuncName) == nil {
+			if v.Ty.IsInteger() && v.Ty.Is64Bit() {
+				// Math.min and Math.max reject BigInt. Evaluate each operand once.
+				cmp := "<"
+				if op == "max" {
+					cmp = ">"
+				}
+				return fmt.Sprintf("((a,b)=>a%sb?a:b)(%s,%s)", cmp, args[0], args[1])
+			}
+			for i, arg := range v.Args {
+				if arg.Type().Kind == ir.TypeF32 {
+					args[i] = "Math.fround(" + args[i] + ")"
+				}
+			}
+			call := "Math." + op + "(" + strings.Join(args, ", ") + ")"
+			if v.Ty.Kind == ir.TypeF32 {
+				call = "Math.fround(" + call + ")"
+			}
+			return call
 		}
 		if !v.IsExtern && c.mod.FuncByName(v.FuncName) == nil {
 			switch v.FuncName {
@@ -1092,7 +1116,9 @@ func formatGlobalInit(g *ir.Global) string {
 		return fmt.Sprintf("Math.fround(%g)", g.InitF64)
 	case ir.TypeF64:
 		return strconv.FormatFloat(g.InitF64, 'g', -1, 64)
-	case ir.TypeU64, ir.TypeI64:
+	case ir.TypeI64:
+		return fmt.Sprintf("%dn", int64(g.InitU64))
+	case ir.TypeU64:
 		return fmt.Sprintf("%dn", g.InitU64)
 	case ir.TypeAny:
 		if g.InitStr != "" {
