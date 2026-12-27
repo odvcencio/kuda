@@ -1,0 +1,248 @@
+// Proleptic Gregorian UTC, years 0000..9999. Seconds exclude leap seconds.
+// A failed parse or out-of-range calculation returns ok=false. Formatters
+// leave short destinations untouched and return zero.
+pkg std.time
+
+struct CivilDate {
+    year: i64,
+    month: i64,
+    day: i64,
+}
+
+struct Instant {
+    seconds: i64,
+    nanos: i64,
+    ok: bool,
+}
+
+struct DurationResult {
+    nanos: i64,
+    ok: bool,
+}
+
+func IsLeapYear(y: i64) -> bool {
+    return y%4 == 0 && (y%100 != 0 || y%400 == 0)
+}
+
+func ValidDate(d: CivilDate) -> bool {
+    if d.year < 0 || d.year > 9999 || d.month < 1 || d.month > 12 || d.day < 1 { return false; }
+    var n: i64 = 31
+    if d.month == 2 {
+        n = 28
+        if IsLeapYear(d.year) { n = 29; }
+    } else if d.month == 4 || d.month == 6 || d.month == 9 || d.month == 11 {
+        n = 30
+    }
+    return d.day <= n
+}
+
+// Howard Hinnant's March-based 400-year era decomposition.
+// For valid dates day 0 is 1970-01-01. Invalid dates return -719529,
+// one day before the representable interval.
+func DaysFromCivil(d: CivilDate) -> i64 {
+    if !ValidDate(d) { return -719529; }
+    var y = d.year
+    var m = d.month - 3
+    if m < 0 {
+        y = y - 1
+        m = m + 12
+    }
+    var era = y / 400
+    if y < 0 { era = -1; }
+    let yr = y - era*400
+    let doy = (153i64*m+2)/5 + d.day - 1
+    return era*146097 + yr*365 + yr/4 - yr/100 + doy - 719468
+}
+
+func CivilFromDays(days: i64) -> CivilDate {
+    var date: CivilDate
+    CivilFromDaysInto(days,&mut date)
+    return date
+}
+
+// Reuse a single destination when iterating dates on a bounded arena.
+func CivilFromDaysInto(days: i64, date: &mut CivilDate) -> bool {
+    if days < -719528 || days > 2932896 { return false; }
+    let z = days + 719468
+    var era = z / 146097
+    if z < 0 { era = -1; }
+    let de = z - era*146097
+    let yr = (de - de/1460 + de/36524 - de/146096)/365
+    let doy = de - (yr*365 + yr/4 - yr/100)
+    let mp = (5i64*doy+2)/153
+    let day = doy - (153i64*mp+2)/5 + 1
+    var month = mp + 3
+    var year = yr + era*400
+    if month > 12 {
+        month = month - 12
+        year = year + 1
+    }
+    date.year = year
+    date.month = month
+    date.day = day
+    return true
+}
+
+func UnixUTC(seconds: i64, nanos: i64) -> Instant {
+    if seconds < -62167219200i64 || seconds > 253402300799i64 || nanos < 0 || nanos >= 1000000000 {
+        return Instant.{ ok: false }
+    }
+    return Instant.{ seconds: seconds, nanos: nanos, ok: true }
+}
+
+func valid_instant(t: Instant) -> bool {
+    return t.ok && t.seconds >= -62167219200i64 && t.seconds <= 253402300799i64 && t.nanos >= 0 && t.nanos < 1000000000
+}
+
+func AddDuration(t: Instant, nanos: i64) -> Instant {
+    if !valid_instant(t) { return Instant.{ ok: false }; }
+    var s = t.seconds + nanos/1000000000
+    var n = t.nanos + nanos%1000000000
+    if n < 0 {
+        n = n + 1000000000
+        s = s - 1
+    } else if n >= 1000000000 {
+        n = n - 1000000000
+        s = s + 1
+    }
+    return UnixUTC(s,n)
+}
+
+// a - b, checked before multiplying to preserve both i64 endpoints.
+func DurationBetween(a: Instant, b: Instant) -> DurationResult {
+    if !valid_instant(a) || !valid_instant(b) { return DurationResult.{ ok: false }; }
+    var s = a.seconds - b.seconds
+    var n = a.nanos - b.nanos
+    if s > 0 && n < 0 {
+        s = s - 1
+        n = n + 1000000000
+    } else if s < 0 && n > 0 {
+        s = s + 1
+        n = n - 1000000000
+    }
+    if s > 9223372036i64 || s < -9223372036i64 { return DurationResult.{ ok: false }; }
+    if s == 9223372036i64 && n > 854775807 { return DurationResult.{ ok: false }; }
+    if s == -9223372036i64 && n < -854775808 { return DurationResult.{ ok: false }; }
+    return DurationResult.{ nanos: s*1000000000+n, ok: true }
+}
+
+func digits(src: []u8, at: usize, count: usize) -> i64 {
+    var v: i64 = 0
+    for i in 0..count {
+        let b = src[at+i]
+        if b < 48 || b > 57 { return -1; }
+        v = v*10 + (b as i64) - 48
+    }
+    return v
+}
+
+func ParseISODate(src: []u8) -> CivilDate {
+    if src.len != 10 { return CivilDate.{ day: 0 }; }
+    if src[4] != 45 || src[7] != 45 { return CivilDate.{ day: 0 }; }
+    let d = CivilDate.{ year: digits(src,0,4), month: digits(src,5,2), day: digits(src,8,2) }
+    if !ValidDate(d) { return CivilDate.{ day: 0 }; }
+    return d
+}
+
+// Extended calendar timestamp, mandatory zone, up to nine fractional digits.
+func ParseRFC3339(src: []u8) -> Instant {
+    let bad = Instant.{ ok: false }
+    if src.len < 20 { return bad; }
+    let d = ParseISODate(src[0..10])
+    if d.day == 0 || (src[10] != 84 && src[10] != 116) || src[13] != 58 || src[16] != 58 { return bad; }
+    let h = digits(src,11,2)
+    let m = digits(src,14,2)
+    let s = digits(src,17,2)
+    if h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59 { return bad; }
+    var i: usize = 19
+    var ns: i64 = 0
+    if src[i] == 46 {
+        i = i + 1
+        var scale: i64 = 100000000
+        while i < src.len {
+            let b = src[i]
+            if b < 48 || b > 57 { break; }
+            if scale == 0 { return bad; }
+            ns = ns + ((b as i64)-48)*scale
+            scale = scale / 10
+            i = i + 1
+        }
+        if i == 20 || i == src.len { return bad; }
+    }
+    var offset: i64 = 0
+    if src[i] == 90 || src[i] == 122 {
+        if i+1 != src.len { return bad; }
+    } else {
+        if src.len-i != 6 { return bad; }
+        if (src[i] != 43 && src[i] != 45) || src[i+3] != 58 { return bad; }
+        let oh = digits(src,i+1,2)
+        let om = digits(src,i+4,2)
+        if oh < 0 || oh > 23 || om < 0 || om > 59 { return bad; }
+        offset = oh*3600 + om*60
+        if src[i] == 45 { offset = -offset; }
+    }
+    return UnixUTC(DaysFromCivil(d)*86400+h*3600+m*60+s-offset,ns)
+}
+
+func ParseISO8601(src: []u8) -> Instant {
+    if src.len == 10 {
+        let d = ParseISODate(src)
+        if d.day == 0 { return Instant.{ ok: false }; }
+        return UnixUTC(DaysFromCivil(d)*86400,0)
+    }
+    return ParseRFC3339(src)
+}
+
+func put_digits(mut dst: []mut u8, at: usize, count: usize, value: i64) {
+    var x = value
+    for i in 0..count {
+        dst[at+count-1-i] = (48i64+x%10) as u8
+        x = x/10
+    }
+}
+
+func FormatISODate(d: CivilDate, mut dst: []mut u8) -> usize {
+    if !ValidDate(d) || dst.len < 10 { return 0; }
+    put_digits(dst,0,4,d.year)
+    dst[4] = 45
+    put_digits(dst,5,2,d.month)
+    dst[7] = 45
+    put_digits(dst,8,2,d.day)
+    return 10
+}
+
+func FormatRFC3339(t: Instant, mut dst: []mut u8) -> usize {
+    if !valid_instant(t) { return 0; }
+    var day = t.seconds / 86400
+    var sec = t.seconds % 86400
+    if sec < 0 {
+        sec = sec + 86400
+        day = day - 1
+    }
+    var ns = t.nanos
+    var count: usize = 9
+    while count > 0 && ns%10 == 0 {
+        ns = ns/10
+        count = count - 1
+    }
+    var size: usize = 20
+    if count > 0 { size = size + count + 1; }
+    if dst.len < size { return 0; }
+    if FormatISODate(CivilFromDays(day),dst) == 0 { return 0; }
+    dst[10] = 84
+    put_digits(dst,11,2,sec/3600)
+    dst[13] = 58
+    put_digits(dst,14,2,sec/60%60)
+    dst[16] = 58
+    put_digits(dst,17,2,sec%60)
+    if count > 0 {
+        dst[19] = 46
+        put_digits(dst,20,count,ns)
+    }
+    dst[size-1] = 90
+    return size
+}
+
+func FormatISO8601(t: Instant, mut dst: []mut u8) -> usize {
+    return FormatRFC3339(t,dst)
+}
