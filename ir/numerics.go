@@ -2,6 +2,39 @@ package ir
 
 import "strings"
 
+// SameNumberFamily permits widening and narrowing inside a scalar family.
+// Unit values need an exact type match, even when the storage widths agree.
+func SameNumberFamily(a, b Type) bool {
+	return a.IsFloat() && b.IsFloat() || a.IsInteger() && b.IsInteger() && !a.IsUnit() && !b.IsUnit()
+}
+
+// UnitBinaryResult is the shared dimensional rule for the compiler and editor.
+// It returns TyInvalid for an unsupported operation or a pair of plain scalars.
+func UnitBinaryResult(op string, left, right Type) Type {
+	switch {
+	case left.IsUnit() && right.IsUnit():
+		if left.Kind != right.Kind {
+			return TyInvalid
+		}
+		switch op {
+		case "==", "!=", "<", "<=", ">", ">=":
+			return TyBool
+		case "+", "-":
+			return left
+		case "/":
+			if left.Kind == TypeBytes {
+				return TyU64
+			}
+			return TyI64
+		}
+	case left.IsUnit() && right.IsInteger() && (op == "*" || op == "/"):
+		return left
+	case right.IsUnit() && left.IsInteger() && op == "*":
+		return right
+	}
+	return TyInvalid
+}
+
 // NumericSignature describes a math call or an integer method (excluding self).
 type NumericSignature struct {
 	Args   []Type

@@ -1494,6 +1494,17 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		return out
 	}
 
+	primitive := func(name string) ir.Type {
+		t, _ := ir.LookupPrimitive(expandTypeAlias(fi, unwrapResultOpt(name), resolveScope))
+		return t
+	}
+	mismatch := func(want, got string, line, col int, msg, hint string) {
+		if primitive(want).IsUnit() || primitive(got).IsUnit() {
+			emit("KD2101", line, col, msg, "use matching physical units or an explicit conversion")
+			return
+		}
+		emit("KD2004", line, col, msg, hint)
+	}
 	var compat func(want, got string, expr *ExprHIR) bool
 	compat = func(want, got string, expr *ExprHIR) bool {
 		w0 := expandTypeAlias(fi, unwrapResultOpt(want), resolveScope)
@@ -1501,12 +1512,15 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		if w0 == g0 || w0 == "any" || g0 == "any" {
 			return true
 		}
-		if isNumericType(w0) && expr != nil && (expr.Kind == ExprInt || expr.Kind == ExprFloat) {
-			return true
-		}
-		if wt, ok1 := ir.LookupPrimitive(w0); ok1 {
-			if gt, ok2 := ir.LookupPrimitive(g0); ok2 && wt.EffectiveKind() == gt.EffectiveKind() && (wt.IsWireEndian() || gt.IsWireEndian()) {
-				return true
+		if wt, ok := ir.LookupPrimitive(w0); ok {
+			if gt, ok := ir.LookupPrimitive(g0); ok {
+				if wt.IsUnit() || gt.IsUnit() {
+					return false
+				}
+				if expr != nil && ir.SameNumberFamily(wt, gt) {
+					return true
+				}
+				return wt.EffectiveKind() == gt.EffectiveKind() && (wt.IsWireEndian() || gt.IsWireEndian())
 			}
 		}
 		// Mutable slice -> immutable slice ([]mut T -> []U), and fixed array -> immutable slice ([N]T -> []U).
@@ -1687,23 +1701,18 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		defer func() { borrows.record(e, ty, expected) }()
 		switch e.Kind {
 		case ExprInt:
-			if expected != "" && isNumericType(unwrapResultOpt(expected)) {
-				tgt := unwrapResultOpt(expected)
-				if !strings.HasSuffix(e.Text, "u8") && !strings.HasSuffix(e.Text, "u16") && !strings.HasSuffix(e.Text, "u32") &&
-					!strings.HasSuffix(e.Text, "u64") && !strings.HasSuffix(e.Text, "i8") && !strings.HasSuffix(e.Text, "i16") &&
-					!strings.HasSuffix(e.Text, "i32") && !strings.HasSuffix(e.Text, "i64") && !strings.HasSuffix(e.Text, "usize") && !strings.HasSuffix(e.Text, "isize") {
-					if v, ok := parseCheckIntLit(e.Text); ok {
-						checkIntLitRange(emit, e.Line, e.Col, v, false, tgt)
-					}
+			if v, ok := parseCheckIntLit(e.Text); ok && expected != "" {
+				if t := primitive(expected); t.IsNumeric() && !t.IsUnit() {
+					checkIntLitRange(emit, e.Line, e.Col, v, false, t.String())
+					return t.String()
 				}
-				return tgt
 			}
 			return intLiteralType(e.Text)
 		case ExprFloat:
-			if expected == "f32" || expected == "f64" {
-				return expected
-			}
 			if strings.HasSuffix(e.Text, "f32") {
+				return "f32"
+			}
+			if !strings.HasSuffix(e.Text, "f64") && primitive(expected).Kind == ir.TypeF32 {
 				return "f32"
 			}
 			return "f64"
@@ -1727,15 +1736,11 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			// sets the inferred type, but must not coerce the remaining inputs.
 			elemTy := hint
 			for _, elem := range e.Args {
-				argHint := hint
-				if literal, integer := mathLiteral(elem); integer && !literal {
-					argHint = "" // an integer suffix overrides the context
-				}
-				got := expandTypeAlias(fi, eval(elem, argHint), resolveScope)
+				got := expandTypeAlias(fi, eval(elem, hint), resolveScope)
 				if elemTy == "" {
 					elemTy = got
-				} else if got != "" && !compat(elemTy, got, nil) && !arrayNumberAssignable(elemTy, got) {
-					emit("KD2004", elem.Line, elem.Col, fmt.Sprintf("array element expects %s, got %s", elemTy, got), "")
+				} else if got != "" && !compat(elemTy, got, elem) {
+					mismatch(elemTy, got, elem.Line, elem.Col, fmt.Sprintf("array element expects %s, got %s", elemTy, got), "")
 				}
 			}
 			if fixed {
@@ -1838,7 +1843,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					ft = substGenericType(rawFT, tpSet, tpBindings)
 				}
 				if got != "" && !containsUnboundTypeParam(ft, tpSet) && !compat(ft, got, f.Value) {
-					emit("KD2004", f.Line, f.Col, fmt.Sprintf("field %s.%s expects %s, got %s", sd.Name, f.Name, ft, got), "")
+					mismatch(ft, got, f.Line, f.Col, fmt.Sprintf("field %s.%s expects %s, got %s", sd.Name, f.Name, ft, got), "")
 				}
 			}
 			if len(sd.TypeParams) > 0 {
@@ -2099,7 +2104,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 									want = md.Params[i].Type
 								}
 								if got := eval(arg, want); want != "" && got != "" && !compat(want, got, arg) {
-									emit("KD2004", arg.Line, arg.Col, fmt.Sprintf("arg %d of %s.%s expects %s, got %s", i+1, nm, e.Name, want, got), "")
+									mismatch(want, got, arg.Line, arg.Col, fmt.Sprintf("arg %d of %s.%s expects %s, got %s", i+1, nm, e.Name, want, got), "")
 								}
 							}
 							if enforceUses {
@@ -2250,7 +2255,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 						want = substGenericType(rawWant, tpSet, tpBindings)
 					}
 					if want != "" && got != "" && !containsUnboundTypeParam(want, tpSet) && !compat(want, got, arg) {
-						emit("KD2004", arg.Line, arg.Col, fmt.Sprintf("arg %d of %s expects %s, got %s", i+1, callee.Name, want, got), "")
+						mismatch(want, got, arg.Line, arg.Col, fmt.Sprintf("arg %d of %s expects %s, got %s", i+1, callee.Name, want, got), "")
 					}
 				}
 				if enforceUses {
@@ -2286,7 +2291,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 							want = dsig.params[0]
 						}
 						if got := eval(arg, want); want != "" && got != "" && !compat(want, got, arg) {
-							emit("KD2004", arg.Line, arg.Col, fmt.Sprintf("arg %d of %s expects %s, got %s", i+1, e.Name, want, got), "")
+							mismatch(want, got, arg.Line, arg.Col, fmt.Sprintf("arg %d of %s expects %s, got %s", i+1, e.Name, want, got), "")
 						}
 					}
 				} else {
@@ -2299,7 +2304,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 							want = dsig.params[i]
 						}
 						if got := eval(arg, want); want != "" && got != "" && !compat(want, got, arg) {
-							emit("KD2004", arg.Line, arg.Col, fmt.Sprintf("arg %d of %s expects %s, got %s", i+1, e.Name, want, got), "")
+							mismatch(want, got, arg.Line, arg.Col, fmt.Sprintf("arg %d of %s expects %s, got %s", i+1, e.Name, want, got), "")
 						}
 					}
 				}
@@ -2410,12 +2415,13 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				}
 				return ""
 			case "-":
-				if e.Left != nil && e.Left.Kind == ExprInt && expected != "" && isNumericType(unwrapResultOpt(expected)) {
-					tgt := unwrapResultOpt(expected)
+				if e.Left != nil && e.Left.Kind == ExprInt && expected != "" {
 					if v, ok := parseCheckIntLit(e.Left.Text); ok {
-						checkIntLitRange(emit, e.Line, e.Col, v, true, tgt)
+						if t := primitive(expected); t.IsInteger() && !t.IsUnit() {
+							checkIntLitRange(emit, e.Line, e.Col, v, true, t.String())
+							return t.String()
+						}
 					}
-					return tgt
 				}
 			}
 			t := eval(e.Left, expected)
@@ -2439,6 +2445,16 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 			}
 			lt := eval(e.Left, expected)
 			rt := eval(e.Right, lt)
+			if l, r := primitive(lt), primitive(rt); l.IsUnit() || r.IsUnit() {
+				if lt == "" || rt == "" || lt == "any" || rt == "any" {
+					return ""
+				}
+				if result := ir.UnitBinaryResult(e.Op, l, r); result.Kind != ir.TypeInvalid {
+					return result.String()
+				}
+				emit("KD2101", e.Line, e.Col, fmt.Sprintf("cannot combine %s with %s using %q", lt, rt, e.Op), "use matching physical units or scale by an integer")
+				return ""
+			}
 			switch e.Op {
 			case "&&", "||":
 				if (lt != "" && lt != "bool") || (rt != "" && rt != "bool") {
@@ -2447,30 +2463,15 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				return "bool"
 			case "==", "!=":
 				if lt != "" && rt != "" && !compat(lt, rt, e.Right) {
-					emit("KD2004", e.Line, e.Col, fmt.Sprintf("cannot compare %s %s %s", lt, e.Op, rt), "")
+					mismatch(lt, rt, e.Line, e.Col, fmt.Sprintf("cannot compare %s %s %s", lt, e.Op, rt), "")
 				}
 				return "bool"
 			case "<", "<=", ">", ">=":
 				if lt != "" && rt != "" && !compat(lt, rt, e.Right) {
-					emit("KD2004", e.Line, e.Col, fmt.Sprintf("ordered comparison %s requires matching types, got %s and %s", e.Op, lt, rt), "")
+					mismatch(lt, rt, e.Line, e.Col, fmt.Sprintf("ordered comparison %s requires matching types, got %s and %s", e.Op, lt, rt), "")
 				}
 				return "bool"
 			default:
-				if lt == "Duration" && rt == "Duration" && e.Op == "/" {
-					return "i64"
-				}
-				if lt == "Bytes" && rt == "Bytes" && e.Op == "/" {
-					return "u64"
-				}
-				if lt == "Money" && rt == "Money" && e.Op == "/" {
-					return "i64"
-				}
-				if (lt == "Duration" || lt == "Bytes" || lt == "Money") && (e.Op == "*" || e.Op == "/") && isNumericType(rt) {
-					return lt
-				}
-				if (rt == "Duration" || rt == "Bytes" || rt == "Money") && e.Op == "*" && isNumericType(lt) {
-					return rt
-				}
 				if (lt == "vec4f" || lt == "vec4i") && (rt == lt || rt == "f32" || rt == "i32" || (e.Right != nil && (e.Right.Kind == ExprInt || e.Right.Kind == ExprFloat))) {
 					return lt
 				}
@@ -2478,7 +2479,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					return rt
 				}
 				if lt != "" && rt != "" && !compat(lt, rt, e.Right) {
-					emit("KD2004", e.Line, e.Col, fmt.Sprintf("operator %s mismatch: %s vs %s", e.Op, lt, rt), "")
+					mismatch(lt, rt, e.Line, e.Col, fmt.Sprintf("operator %s mismatch: %s vs %s", e.Op, lt, rt), "")
 				}
 				return lt
 			}
@@ -2584,7 +2585,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				got := eval(s.Expr, s.Type)
 				if s.Type != "" {
 					if got != "" && !compat(s.Type, got, s.Expr) {
-						emit("KD2004", s.Line, s.Col, fmt.Sprintf("let %s: %s initialized with %s", s.Name, s.Type, got), "")
+						mismatch(s.Type, got, s.Line, s.Col, fmt.Sprintf("let %s: %s initialized with %s", s.Name, s.Type, got), "")
 					}
 					scope[s.Name] = s.Type
 				} else if got != "" {
@@ -2606,7 +2607,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 				got := eval(s.Expr, want)
 				borrows.store(s, want)
 				if want != "" && got != "" && !compat(want, got, s.Expr) {
-					emit("KD2004", s.Line, s.Col, fmt.Sprintf("cannot assign %s to %s", got, want), "")
+					mismatch(want, got, s.Line, s.Col, fmt.Sprintf("cannot assign %s to %s", got, want), "")
 				}
 			case StmtReturn:
 				want := unwrapResultOpt(d.ExplicitRet)
@@ -2616,7 +2617,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 					borrows.returned(s.Expr, want)
 				}
 				if d.ExplicitRet != "" && unwrapResultOpt(d.ExplicitRet) != "void" && got != "" && !compat(want, got, s.Expr) {
-					emit("KD2004", s.Line, s.Col, fmt.Sprintf("func %s returns %s, got %s", d.Name, d.ExplicitRet, got), "")
+					mismatch(want, got, s.Line, s.Col, fmt.Sprintf("func %s returns %s, got %s", d.Name, d.ExplicitRet, got), "")
 				}
 			case StmtFail:
 				_ = eval(s.Expr, "")
@@ -2783,7 +2784,7 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope func(*FileInd
 		got := eval(d.TailExpr, want)
 		borrows.returned(d.TailExpr, want)
 		if d.ExplicitRet != "" && unwrapResultOpt(d.ExplicitRet) != "void" && got != "" && !compat(want, got, d.TailExpr) {
-			emit("KD2004", d.TailExpr.Line, d.TailExpr.Col, fmt.Sprintf("func %s tail returns %s, got %s", d.Name, d.ExplicitRet, got), "")
+			mismatch(want, got, d.TailExpr.Line, d.TailExpr.Col, fmt.Sprintf("func %s tail returns %s, got %s", d.Name, d.ExplicitRet, got), "")
 		}
 	}
 	if enforceUses {
@@ -2935,14 +2936,6 @@ func builtinMethodReturn(recvTy, method, expected string) string {
 		return expected
 	}
 	return "any"
-}
-
-// The frontend permits mixed widths inside each numeric family. Physical
-// units require an exact match, already checked by compat.
-func arrayNumberAssignable(want, got string) bool {
-	w, _ := ir.LookupPrimitive(want)
-	g, _ := ir.LookupPrimitive(got)
-	return w.IsFloat() && g.IsFloat() || w.IsInteger() && g.IsInteger() && !w.IsUnit() && !g.IsUnit()
 }
 
 // lowerExpr already unwraps each paren_expr when building the HIR.

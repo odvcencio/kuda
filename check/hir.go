@@ -1567,9 +1567,6 @@ func arrayLiteralType(e *ExprHIR, hint, first string) string {
 			return ""
 		}
 		hint = first
-		if literal, integer := mathLiteral(e.Args[0]); literal && integer {
-			hint = "i64"
-		}
 	}
 	return "[" + strconv.Itoa(len(e.Args)) + "]" + hint
 }
@@ -1583,7 +1580,7 @@ func intLiteralType(lit string) string {
 	if lit == "usize" {
 		return "usize"
 	}
-	return "i32"
+	return "i64"
 }
 
 func unitLiteralType(lit string) string {
@@ -1765,7 +1762,7 @@ func firstDotSegment(s string) string {
 
 func isNumericType(t string) bool {
 	if ty, ok := ir.LookupPrimitive(t); ok {
-		return ty.IsNumeric()
+		return ty.IsNumeric() && !ty.IsUnit()
 	}
 	return false
 }
