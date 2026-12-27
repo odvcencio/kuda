@@ -6,11 +6,12 @@ import (
 	"github.com/odvcencio/gotreesitter/taproot/walk"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
+	"github.com/odvcencio/kuda/lint"
 )
 
 func TestAllStdlibModulesParseAndCompileClean(t *testing.T) {
 	mods := Modules()
-	want := []string{"core", "decimal", "plan9", "scene3d", "sci", "turboquant", "web", "wire"}
+	want := []string{"collections", "core", "decimal", "media", "netplay", "plan9", "scene3d", "sci", "turboquant", "web", "wire"}
 	if len(mods) != len(want) {
 		t.Fatalf("Modules() = %v, want %v", mods, want)
 	}
@@ -46,7 +47,15 @@ func TestAllStdlibModulesParseAndCompileClean(t *testing.T) {
 		if len(mod.Funcs) == 0 && len(mod.Structs) == 0 && len(mod.Enums) == 0 {
 			t.Fatalf("stdlib %s compiled to empty module", w)
 		}
-		t.Logf("std::%-8s OK (%4dB, %d structs, %d enums, %d caps, %d funcs)",
+		// 3. Architectural Watch-Out lint check (0 errors, 0 warnings).
+		lintRep, lerr := lint.LintKDSource("std/"+w+".kd", src, lint.Options{Strict: true, CheckArchInvariants: true})
+		if lerr != nil {
+			t.Fatalf("stdlib %s lint error: %v", w, lerr)
+		}
+		if !lintRep.Passed || lintRep.Errors != 0 || lintRep.Warnings != 0 {
+			t.Fatalf("stdlib %s failed lint: %+v", w, lintRep.Findings)
+		}
+		t.Logf("std::%-11s OK (%4dB, %d structs, %d enums, %d caps, %d funcs, lint=0)",
 			w, len(src), len(mod.Structs), len(mod.Enums), len(mod.Caps), len(mod.Funcs))
 	}
 }
