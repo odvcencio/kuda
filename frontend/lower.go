@@ -1538,19 +1538,28 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		return &ir.Call{FuncName: obj.Type().String() + "." + fe.Field, Args: append([]ir.Expr{obj}, args...), Ty: ty}
 	}
 	if sc, ok := ex.Callee.(*ScopedIdentExpr); ok {
+		if target, ok := l.cf.CallTargets[ex]; ok {
+			return &ir.Call{FuncName: target, IsExtern: true, Args: args, Ty: ty}
+		}
 		if sc.Scope == "math" && len(args) > 0 {
-			if _, ok := ir.MathSignature(sc.Name, args[0].Type()); ok {
+			if _, ok := ir.MathSignature(sc.Name, ty); ok {
 				switch sc.Name {
 				case "f32_bits", "f64_bits", "f32_from_bits", "f64_from_bits":
 					return &ir.MathUnary{Op: sc.Name, Arg: args[0], Ty: ty}
 				case "sqrt", "abs":
-					return &ir.MathUnary{Op: ty.String() + "_" + sc.Name, Arg: args[0], Ty: ty}
+					arg := args[0]
+					if arg.Type().IsFloat() && !arg.Type().Equal(ty) {
+						arg = &ir.Cast{Src: arg, DstTy: ty}
+					}
+					return &ir.MathUnary{Op: ty.String() + "_" + sc.Name, Arg: arg, Ty: ty}
+				}
+				for i, a := range args {
+					if a.Type().IsFloat() && ty.IsFloat() && !a.Type().Equal(ty) {
+						args[i] = &ir.Cast{Src: a, DstTy: ty}
+					}
 				}
 				return l.numericCall(sc.Name, args, ty)
 			}
-		}
-		if target, ok := l.cf.CallTargets[ex]; ok {
-			return &ir.Call{FuncName: target, IsExtern: true, Args: args, Ty: ty}
 		}
 		enumName := sc.Scope
 		if override, ok := l.cf.EnumLitTypes[sc]; ok {

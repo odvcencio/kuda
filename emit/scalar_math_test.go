@@ -66,11 +66,11 @@ func main() -> i32 {
 		t.Fatal(frontend.RenderDiagnostics([]byte(source), diags))
 	}
 	mod.FuncByName("main").Pub = true
-	if got := wasm32.HostMathImports(mod); !slices.Equal(got, []string{"hypot", "tan", "sin", "cos"}) {
+	if got := wasm32.HostMathImports(mod); !slices.Equal(got, []string{"tan", "sin", "cos"}) {
 		t.Errorf("Wasm scalar host bindings = %v", got)
 	}
-	if _, err := c23.EmitFreestandingC23(mod, c23.DefaultFreestandingOptions()); err == nil || !strings.Contains(err.Error(), "hypot") {
-		t.Errorf("expected freestanding C23 diagnostic naming hypot, got %v", err)
+	if _, err := c23.EmitFreestandingC23(mod, c23.DefaultFreestandingOptions()); err == nil || !strings.Contains(err.Error(), "tan") {
+		t.Errorf("expected freestanding C23 diagnostic naming tan, got %v", err)
 	}
 	run := func(t *testing.T, cmd *exec.Cmd) {
 		t.Helper()

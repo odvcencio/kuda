@@ -3551,7 +3551,24 @@ func mathLiteral(e Expr) (literal, integer bool) {
 }
 
 func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) (ir.Type, int, bool) {
+	if arity := mathcall.Arity(sc.Scope, sc.Name); arity != 0 {
+		for _, imp := range c.cf.File.Imports {
+			if imp.Alias == sc.Scope {
+				// Standalone Compile leaves imports unresolved. Keep their
+				// real scope so the backend cannot mistake one for math.
+				c.cf.CallTargets[ex] = strings.ReplaceAll(imp.Path, ".", "::") + "::" + sc.Name
+				return ir.TyInvalid, 0, false
+			}
+		}
+		return c.checkMathCall(sc.Scope, sc.Name, arity, ex, ctx, expected), 0, true
+	}
 	if sc.Scope == "math" {
+		for _, imp := range c.cf.File.Imports {
+			if imp.Alias == sc.Scope {
+				c.cf.CallTargets[ex] = strings.ReplaceAll(imp.Path, ".", "::") + "::" + sc.Name
+				return ir.TyInvalid, 0, false
+			}
+		}
 		if sig, ok := ir.MathSignature(sc.Name, ir.TyF64); ok {
 			start := 0
 			if !strings.HasPrefix(sc.Name, "f32_") && !strings.HasPrefix(sc.Name, "f64_") && len(ex.Args) > 0 {
@@ -3570,17 +3587,6 @@ func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx 
 		}
 	}
 	full := sc.FullName()
-	if arity := mathcall.Arity(sc.Scope, sc.Name); arity != 0 {
-		for _, imp := range c.cf.File.Imports {
-			if imp.Alias == sc.Scope {
-				// Standalone Compile leaves imports unresolved. Keep their
-				// real scope so the backend cannot mistake one for math.
-				c.cf.CallTargets[ex] = strings.ReplaceAll(imp.Path, ".", "::") + "::" + sc.Name
-				return ir.TyInvalid, 0, false
-			}
-		}
-		return c.checkMathCall(sc.Scope, sc.Name, arity, ex, ctx, expected), 0, true
-	}
 	switch full {
 	case "str::eq", "str::starts_with", "str::contains":
 		if len(ex.Args) != 2 {
