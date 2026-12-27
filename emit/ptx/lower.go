@@ -91,11 +91,21 @@ func (k *kernel) value(expr ir.Expr) (string, error) {
 	}
 	switch x := expr.(type) {
 	case *ir.Call:
-		if x.NumericOp == "f32_exp2_approx" {
-			if x.IsExtern || x.FuncName != "__kd_num_f32_f32_exp2_approx" || len(x.Args) != 1 || k.fn == nil || !slices.Contains(k.fn.Attrs, "fastmath") {
-				return "", fmt.Errorf("expected math.f32_exp2_approx(x) in an @fastmath kernel")
+		switch x.NumericOp {
+		case "f32_exp2_approx", "f32_exp_approx":
+			if x.IsExtern || x.FuncName != "__kd_num_f32_"+x.NumericOp || len(x.Args) != 1 || k.fn == nil || !slices.Contains(k.fn.Attrs, "fastmath") {
+				return "", fmt.Errorf("expected math.%s(x) in an @fastmath kernel", x.NumericOp)
 			}
-			return k.unary("ex2.approx", x.Args[0])
+			if x.NumericOp == "f32_exp2_approx" {
+				return k.unary("ex2.approx", x.Args[0])
+			}
+			src, err := k.value(x.Args[0])
+			if err != nil {
+				return "", err
+			}
+			dst := k.temp()
+			writeExp(&k.body, dst, src)
+			return dst, nil
 		}
 		return k.scalarCall(x)
 	case *ir.LocalGet:

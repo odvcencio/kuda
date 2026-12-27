@@ -32,6 +32,7 @@ func TestScalarMathGoPkg(t *testing.T) {
 	const source = `pkg scalar
 func Norm(x: f64, y: f64) -> f64 { return math.sqrt(x*x + y*y) }
 func FastPower(x: f32) -> f32 { return math.f32_exp2_approx(x) }
+func FastExp(x: f32) -> f32 { return math.f32_exp_approx(x) }
 func Root(x: f64) -> f64 { return sqrt(x) }
 func Limit(x: f64, y: f64) -> f64 { return math.max(math.abs(x), math.min(y, 2.0)) }
 func Radius(x: f64, y: f64) -> f64 { return math.hypot(x, y) }
@@ -64,17 +65,20 @@ import (
     "testing"
 )
 func TestFastPower(t *testing.T) {
-    check:=func(x float32) {
-        got,want:=FastPower(x),float32(math.Exp2(float64(x)))
+    compare:=func(op string,x,got,want float32) {
         a,b:=int64(math.Float32bits(got)),int64(math.Float32bits(want))
         if math.IsNaN(float64(want)) {
             if !math.IsNaN(float64(got)) { t.Fatal("lost NaN") }
         } else if a-b>1 || b-a>1 || (want==0 || math.IsInf(float64(want),0)) && a!=b {
-            t.Fatalf("exp2(%g) got %g, want %g",x,got,want)
+            t.Fatalf("%s(%g) got %g, want %g",op,x,got,want)
         }
     }
+    check:=func(x float32){
+        compare("exp2",x,FastPower(x),float32(math.Exp2(float64(x))))
+        compare("exp",x,FastExp(x),float32(math.Exp(float64(x))))
+    }
     for i:=-151*256;i<=129*256;i++{check(float32(i)/256)}
-    for _,x:=range []float32{float32(math.Inf(-1)),float32(math.Inf(1)),float32(math.NaN()),-150,-149,-126,0,127,128}{
+    for _,x:=range []float32{float32(math.Inf(-1)),float32(math.Inf(1)),float32(math.NaN()),-150,-149,-126,-150*math.Ln2,-149*math.Ln2,-126*math.Ln2,0,128*math.Ln2,127,128}{
         check(x)
         check(math.Nextafter32(x,0))
         check(math.Nextafter32(x,-200))
@@ -144,20 +148,22 @@ func runScalarMathGoPkg(t *testing.T, mod *ir.Module, driver string) {
 	}
 }
 
-func TestScalarMathGoPkgExp2Diagnostics(t *testing.T) {
-	for _, tc := range []struct{ args, code string }{
-		{"", "KD2040"},
-		{"1.0f32,1.0f32", "KD2040"},
-		{"x", "KD2004"},
-		{"true", "KD2004"},
-		{"1u32", "KD2004"},
-	} {
-		src := "pkg scalar\nfunc Bad(x: f64) -> f32 { return math.f32_exp2_approx(" + tc.args + ") }\n"
-		if d := checkScalarMath(t, src); len(d) != 1 || d[0].Diag.Code != tc.code {
-			t.Errorf("check %q: want %s, got %v", tc.args, tc.code, d)
-		}
-		if _, d, err := frontend.Compile("scalar.kd", []byte(src)); err == nil || len(d) != 1 || d[0].Code != tc.code {
-			t.Errorf("compile %q: want %s, got %v", tc.args, tc.code, d)
+func TestScalarMathGoPkgExpDiagnostics(t *testing.T) {
+	for _, op := range []string{"f32_exp2_approx", "f32_exp_approx"} {
+		for _, tc := range []struct{ args, code string }{
+			{"", "KD2040"},
+			{"1.0f32,1.0f32", "KD2040"},
+			{"x", "KD2004"},
+			{"true", "KD2004"},
+			{"1u32", "KD2004"},
+		} {
+			src := "pkg scalar\nfunc Bad(x: f64) -> f32 { return math." + op + "(" + tc.args + ") }\n"
+			if d := checkScalarMath(t, src); len(d) != 1 || d[0].Diag.Code != tc.code {
+				t.Errorf("check %q: want %s, got %v", tc.args, tc.code, d)
+			}
+			if _, d, err := frontend.Compile("scalar.kd", []byte(src)); err == nil || len(d) != 1 || d[0].Code != tc.code {
+				t.Errorf("compile %q: want %s, got %v", tc.args, tc.code, d)
+			}
 		}
 	}
 }
