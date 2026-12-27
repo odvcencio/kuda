@@ -145,6 +145,25 @@ unchanged and return `false`. Use `gfx3d.Quat64FromTo(from, to, weight)` for
 a single joint. Its weight selects a fraction of the angle between the
 two directions.
 
+### Turn a palm toward a surface
+
+After the reach, use `gfx3d.AimEnd` with the new world rotations of the
+hand and forearm. Supply the palm direction in hand space, the direction
+from elbow to wrist in forearm space and the target normal in world space.
+
+```go
+limits := gfx3d.EndAimLimits{MaxSwing: .9, MaxTwist: .3, ForearmTwist: .7}
+handLocal, spin := gfx3d.AimEnd(handWorld, forearmWorld, handRestLocal,
+    palm, elbowToWrist, normal, weight, limits)
+forearmLocal = forearmLocal.Mul(gfx3d.Quat64FromAxisAngle(elbowToWrist, spin))
+```
+
+Use unit quaternions. Apply both local rotations together to keep the wrist
+in place. The limits are radians from the local rest pose. Twist beyond the
+wrist limit passes to the forearm up to its own allowance. Weight zero keeps
+the animation, even outside the limits. Weight one applies the full correction.
+An invalid target or a direction shorter than 1e-6 leaves the animation alone.
+
 ### Updating existing projects
 
 1. Change imports for the seven application modules to `x.<name>`. Calls using the short name stay the same.
