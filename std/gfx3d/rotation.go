@@ -1,5 +1,6 @@
-// Binary64 rotations adapted from GoSX physics/math.go, Copyright (c) 2026
-// M31 Labs. See ../sci/detmath/LICENSE-GOSX.
+// Binary64 rotations adapted from GoSX physics/math.go and
+// motion/animgraph/{fk,endaim}.go, Copyright (c) 2026 M31 Labs.
+// See ../sci/detmath/LICENSE-GOSX.
 
 package gfx3d
 
@@ -35,11 +36,20 @@ func (q Quat64) Normalize() Quat64 {
 	if length <= rotationEpsilon {
 		return Quat64{0, 0, 0, 1}
 	}
+	return q.div(length)
+}
+
+func (q Quat64) div(length float64) Quat64 {
 	return Quat64{q.X / length, q.Y / length, q.Z / length, q.W / length}
 }
 
 func (q Quat64) dot(r Quat64) float64 {
 	return float64(q.X*r.X) + float64(q.Y*r.Y) + float64(q.Z*r.Z) + float64(q.W*r.W)
+}
+
+// Conjugate negates the vector part. For a unit rotation it is the inverse.
+func (q Quat64) Conjugate() Quat64 {
+	return Quat64{-q.X, -q.Y, -q.Z, q.W}
 }
 
 // Mul returns the Hamilton product q*r, applying r first. It leaves the
@@ -54,6 +64,34 @@ func (q Quat64) Mul(r Quat64) Quat64 {
 	}
 }
 
+// Nlerp blends joint rotations linearly in the closer hemisphere, then
+// normalizes. It normalizes both inputs first. For animation keys, lengths
+// strictly below 1e-12 give the identity. Values outside [0,1] extrapolate.
+func (q Quat64) Nlerp(to Quat64, t float64) Quat64 {
+	a, b := q.unitKey(), to.unitKey()
+	if a.dot(b) < 0 {
+		b = Quat64{-b.X, -b.Y, -b.Z, -b.W}
+	}
+	return a.lerp(b, t).unitKey()
+}
+
+func (q Quat64) unitKey() Quat64 {
+	length := math.Sqrt(q.dot(q))
+	if length < 1e-12 {
+		return Quat64{0, 0, 0, 1}
+	}
+	return q.div(length)
+}
+
+func (a Quat64) lerp(b Quat64, t float64) Quat64 {
+	return Quat64{
+		a.X + float64((b.X-a.X)*t),
+		a.Y + float64((b.Y-a.Y)*t),
+		a.Z + float64((b.Z-a.Z)*t),
+		a.W + float64((b.W-a.W)*t),
+	}
+}
+
 // Slerp takes the shortest arc between rotations. It normalizes both
 // inputs and the output. A dot product above .9995 after sign selection
 // uses linear interpolation. Values of t outside [0,1] extrapolate.
@@ -65,12 +103,7 @@ func (q Quat64) Slerp(to Quat64, t float64) Quat64 {
 		dot = -dot
 	}
 	if dot > .9995 {
-		return Quat64{
-			a.X + float64((b.X-a.X)*t),
-			a.Y + float64((b.Y-a.Y)*t),
-			a.Z + float64((b.Z-a.Z)*t),
-			a.W + float64((b.W-a.W)*t),
-		}.Normalize()
+		return a.lerp(b, t).Normalize()
 	}
 	angle := detmath.Acos(dot)
 	step := angle * t

@@ -37,6 +37,52 @@ func TestQuat64Replay(t *testing.T) {
 	}
 }
 
+// Independently evaluated with GoSX animgraph's quatConj and quatNlerp
+// at 56bc5cd144a8, including signed keys and extrapolated weights.
+func TestQuat64LayerReplay(t *testing.T) {
+	rng := rand.NewPCG(456, 3)
+	next := func() float64 { return float64(int64(rng.Uint64())) * 0x1p-63 }
+	h := sha256.New()
+	for i := range 1024 {
+		a := Quat64{next(), next(), next(), next()}
+		b := Quat64{next(), next(), next(), next()}
+		switch i % 32 {
+		case 0:
+			a = Quat64{}
+		case 1:
+			b = Quat64{X: 1e-12}
+		}
+		q := a.Conjugate().Nlerp(b, next())
+		for _, v := range [4]float64{q.X, q.Y, q.Z, q.W} {
+			var buf [8]byte
+			binary.LittleEndian.PutUint64(buf[:], math.Float64bits(v))
+			h.Write(buf[:])
+		}
+	}
+	if got := fmt.Sprintf("%x", h.Sum(nil)); got != "40ae74df43fac71646092d452f17235261b6159db593e848f87b968264afbb3d" {
+		t.Fatalf("blend digest %s", got)
+	}
+}
+
+func TestQuat64LayerBlend(t *testing.T) {
+	id := Quat64{W: 1}
+	if got := (Quat64{Y: 2, Z: -3, W: -4}).Conjugate(); got != (Quat64{Y: -2, Z: 3, W: -4}) || !math.Signbit(got.X) {
+		t.Fatalf("conjugate changed the length, scalar or zero sign: %v", got)
+	}
+	if (Quat64{}).Nlerp(Quat64{W: -2}, .5) != id ||
+		id.Nlerp(Quat64{Y: math.Nextafter(1e-12, 0)}, 1) != id ||
+		id.Nlerp(Quat64{Y: 1e-12}, 1) != (Quat64{Y: 1}) {
+		t.Fatal("incorrect handling of antipodes or short animation keys")
+	}
+	if got := id.Nlerp(Quat64{X: 3}, .25); got != (Quat64{X: .25, W: .75}).Normalize() {
+		t.Fatalf("expected a normalized linear blend, got %v", got)
+	}
+	key := Quat64{X: 3, W: 4}
+	if id.Nlerp(key, .25) != id.Nlerp(Quat64{X: -3, W: -4}, .25) {
+		t.Fatal("the key sign changed the blend")
+	}
+}
+
 func TestQuat64Composition(t *testing.T) {
 	id := Quat64{0, 0, 0, 1}
 	if (Quat64{}).Normalize() != id || Quat64FromAxisAngle([3]float64{1e-9}, 1) != id || id.Slerp(Quat64{0, 0, 0, -1}, .5) != id {
@@ -108,7 +154,7 @@ func TestRotationReuse(t *testing.T) {
 	tr := IdentityTransform()
 	if n := testing.AllocsPerRun(100, func() {
 		a := Quat64FromAxisAngle([3]float64{0, 1}, .4)
-		q := a.Slerp(Quat64{0, 0, 0, 1}, .25).Mul(a)
+		q := a.Slerp(Quat64{0, 0, 0, 1}, .25).Mul(a).Nlerp(a.Conjugate(), .5)
 		tr.SetRotationSlerp(a.Float32(), q.Float32(), .25)
 		tr.SetHalfRotation(tr.Rotation)
 	}); n != 0 {
