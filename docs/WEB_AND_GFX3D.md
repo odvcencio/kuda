@@ -77,6 +77,8 @@ all mesh and pixel data, must fit in 1 MiB.
 
 1. Write the same camera, transforms, materials and instance sections as
    v1. Use one identity row for a mesh with no additional transforms.
+   After all instance rows, optionally call `ScenePutMeshDrawCount` for
+   each object whose visible count changes, in increasing object ID order.
 2. On the first frame of each epoch, call `ScenePutMeshSurface` once.
    Pass canvas width and height in pixels, texture width and height, and
    tightly packed RGBA8 pixels shared by all meshes. The four dimensions
@@ -90,8 +92,31 @@ all mesh and pixel data, must fit in 1 MiB.
    `MeshIndexUint32` (1). The writer pads the index bytes to four-byte
    alignment. Indices start at zero within each mesh.
 4. Call `SceneSealWire`. Omit the surface and meshes from later packets.
-   To change geometry, atlas, canvas size, row counts or strides, increment
+   To change geometry, atlas, canvas size, row capacity or stride, increment
    the epoch and send a complete snapshot.
+
+#### Change how many instances draw
+
+A mesh draws all its rows at the start of each epoch unless the snapshot
+specifies a count. `ScenePutMeshDrawCount(b, p, obj, count)` draws the first
+`count` rows of that object, from zero through its snapshot capacity.
+Zero hides the mesh. The count persists until another update or a new
+epoch. You can still edit a hidden row with `ScenePutInstances` and show
+it later without uploading it again. A row write must contain at least
+one row and keep the original 64- or 80-byte stride.
+
+For example, in the [three-object fixture](../x/testdata/scene3d_mesh/main.kd),
+`DrawCount(b, id, epoch, 1, 0)` hides object 1. The helper calls
+`SceneBeginMeshWire(b, id, epoch, 3, 0, 0, 0, 0)`, appends the count and
+returns the packet length from `SceneSealWire`. Zero signals an error.
+
+This packet takes 56 bytes and uploads no rows. Each count adds two
+little-endian `u32` words, `0x80000000 | obj` and `count`. The header's
+`instances` field counts only row writes. An object may have both one
+row range and one count record in a packet. The encoder rejects duplicate
+or unordered counts and counts above the object's capacity. A rejected
+packet or short output buffer leaves the previous frame available for a
+retry with the same frame ID.
 
 The unlit, double-sided profile targets a single-sample `bgra8unorm` canvas.
 It samples the shared atlas at each vertex's interpolated UV and multiplies
