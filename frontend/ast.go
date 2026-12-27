@@ -47,23 +47,26 @@ func (e *DiagnosticError) Error() string {
 
 // File is the parsed AST of one Kuda (`.kd`) source file.
 type File struct {
-	Filename string
-	Src      []byte
-	Package  string
-	PkgPos   ir.Pos
-	Comments []Comment
-	Imports  []*ImportDecl
-	Caps     []*CapDecl
-	Consts   []*ConstDecl
-	Globals  []*GlobalDecl
-	Aliases  []*TypeAliasDecl
-	Structs  []*StructDecl
-	Enums    []*EnumDecl
-	Traits   []*TraitDecl
-	Impls    []*ImplDecl
-	Externs  []*ExternDecl
-	Funcs    []*FnDecl
-	Verifies []*VerifyDecl
+	Filename   string
+	Src        []byte
+	Package    string
+	PkgPos     ir.Pos
+	Comments   []Comment
+	Imports    []*ImportDecl
+	Caps       []*CapDecl
+	Consts     []*ConstDecl
+	Globals    []*GlobalDecl
+	Aliases    []*TypeAliasDecl
+	Structs    []*StructDecl
+	Enums      []*EnumDecl
+	Traits     []*TraitDecl
+	Impls      []*ImplDecl
+	Externs    []*ExternDecl
+	Funcs      []*FnDecl
+	Verifies   []*VerifyDecl
+	Suites     []*SuiteDecl
+	Tables     []*TableDecl
+	Properties []*PropertyDecl
 	// Decls preserves source declaration order for canonical formatting & explain.
 	Decls []Decl
 }
@@ -412,6 +415,82 @@ type VerifyDecl struct {
 
 func (d *VerifyDecl) DeclPos() ir.Pos    { return d.Pos }
 func (d *VerifyDecl) DeclEndPos() ir.Pos { return d.EndPos }
+
+type SuiteDecl struct {
+	Pos, EndPos ir.Pos
+	OriginID    uint64
+	Tier, Name  string
+	Attrs       []Attr
+	Uses        []UsesDecl
+	Hooks       []*HookDecl
+	Scenarios   []*ScenarioDecl
+	Stmts       []Stmt
+	Tail        Expr
+}
+
+func (d *SuiteDecl) DeclPos() ir.Pos    { return d.Pos }
+func (d *SuiteDecl) DeclEndPos() ir.Pos { return d.EndPos }
+
+type ScenarioDecl struct {
+	Pos, EndPos ir.Pos
+	OriginID    uint64
+	Kind, Name  string
+	Attrs       []Attr
+	Hooks       []*HookDecl
+	Scenarios   []*ScenarioDecl
+	Stmts       []Stmt
+	Tail        Expr
+}
+
+type HookDecl struct {
+	Pos, EndPos   ir.Pos
+	OriginID      uint64
+	Timing, Scope string
+	Body          *Block
+}
+
+type TableDecl struct {
+	Pos, EndPos ir.Pos
+	OriginID    uint64
+	Name        string
+	Attrs       []Attr
+	Rows        []TableRow
+	RowParam    string
+	Body        *Block
+}
+
+func (d *TableDecl) DeclPos() ir.Pos    { return d.Pos }
+func (d *TableDecl) DeclEndPos() ir.Pos { return d.EndPos }
+
+type TableRow struct {
+	Pos, EndPos ir.Pos
+	OriginID    uint64
+	Fields      []FieldInit
+}
+
+type PropertyDecl struct {
+	Pos, EndPos ir.Pos
+	OriginID    uint64
+	Name        string
+	Attrs       []Attr
+	Params      []ParamDecl
+	Uses        []UsesDecl
+	Body        *Block
+}
+
+func (d *PropertyDecl) DeclPos() ir.Pos    { return d.Pos }
+func (d *PropertyDecl) DeclEndPos() ir.Pos { return d.EndPos }
+
+type AssertStmt struct {
+	Pos, EndPos ir.Pos
+	OriginID    uint64
+	Negated     bool
+	Expr        Expr
+	Pattern     []FieldInit
+	Matcher     *CallExpr
+}
+
+func (s *AssertStmt) StmtPos() ir.Pos { return s.Pos }
 
 // ── Statements ────────────────────────────────────────────────────────────────
 

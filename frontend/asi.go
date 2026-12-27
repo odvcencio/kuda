@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"bytes"
+	"sort"
 	"unicode"
 	"unicode/utf8"
 )
@@ -32,9 +33,28 @@ type asiBraceFrame struct {
 // line numbers by inserting `;` immediately after the ending token of a line
 // (before trailing comments and the newline byte).
 func InsertSemicolons(src []byte) []byte {
-	if len(src) == 0 {
-		return src
-	}
+	out, _ := InsertSemicolonsWithMap(src)
+	return out
+}
+
+// ASIMap records synthetic byte offsets in the parser input.
+type ASIMap struct {
+	InsertedOffsets []int
+	ShebangLen      int
+}
+
+// ProjectOffset maps both edges of an inserted semicolon to one source offset.
+func (m ASIMap) ProjectOffset(off uint32) uint32 {
+	return off - uint32(sort.SearchInts(m.InsertedOffsets, int(off)))
+}
+
+func (m ASIMap) ProjectRange(start, end uint32) (uint32, uint32) {
+	return m.ProjectOffset(start), m.ProjectOffset(end)
+}
+
+// InsertSemicolonsWithMap also records how to recover original source ranges.
+func InsertSemicolonsWithMap(src []byte) ([]byte, ASIMap) {
+	var m ASIMap
 	// Neutralize leading `#!...` shebang on line 1 with spaces of identical byte length
 	// so line numbers and byte offsets remain 1-for-1 without emitting bogus comments.
 	if len(src) >= 2 && src[0] == '#' && src[1] == '!' {
@@ -42,11 +62,13 @@ func InsertSemicolons(src []byte) []byte {
 		copy(cp, src)
 		for k := 0; k < len(cp) && cp[k] != '\n'; k++ {
 			cp[k] = ' '
+			m.ShebangLen++
 		}
 		src = cp
 	}
-	if bytes.IndexByte(src, '\n') < 0 {
-		return src
+	// Single-line assertions can also end immediately before a closing brace.
+	if bytes.IndexByte(src, '\n') < 0 && !bytes.Contains(src, []byte("expect")) && !bytes.Contains(src, []byte("reject")) {
+		return src, m
 	}
 
 	type tok struct {
@@ -281,7 +303,7 @@ func InsertSemicolons(src []byte) []byte {
 	}
 
 	if len(toks) == 0 {
-		return src
+		return src, m
 	}
 
 	var inserts []int
@@ -456,7 +478,11 @@ func InsertSemicolons(src []byte) []byte {
 			}
 			st := curStmt()
 			frame := asiBraceFrame{kind: asiBraceStmt}
-			if len(braces) > 0 && braces[len(braces)-1].kind == asiBraceNonStmt {
+			assertion := st.firstTok == "expect" || st.firstTok == "reject"
+			if assertion && idx > 0 && toks[idx-1].text == "matches" {
+				frame.kind = asiBraceNonStmt
+				frame.semiAfterClose = true
+			} else if len(braces) > 0 && braces[len(braces)-1].kind == asiBraceNonStmt {
 				// Inside match/alt arm `=> { ... }`
 				frame.kind = asiBraceStmt
 				frame.semiAfterClose = false
@@ -467,11 +493,11 @@ func InsertSemicolons(src []byte) []byte {
 			} else if st.firstTok == "match" {
 				frame.kind = asiBraceNonStmt
 				frame.semiAfterClose = false
-			} else if st.nonStmtBrace && (st.firstTok == "let" || st.firstTok == "var" || st.firstTok == "const" || st.firstTok == "return" || st.firstTok == "fail" || st.sawAssign) {
+			} else if st.nonStmtBrace && (assertion || st.firstTok == "let" || st.firstTok == "var" || st.firstTok == "const" || st.firstTok == "return" || st.firstTok == "fail" || st.sawAssign) {
 				// `let x = match ... { ... }`
 				frame.kind = asiBraceNonStmt
 				frame.semiAfterClose = true
-			} else if st.firstTok == "let" || st.firstTok == "var" || st.firstTok == "const" || st.firstTok == "return" || st.firstTok == "fail" || st.sawAssign {
+			} else if assertion || st.firstTok == "let" || st.firstTok == "var" || st.firstTok == "const" || st.firstTok == "return" || st.firstTok == "fail" || st.sawAssign {
 				// Value block in `let x = if c { ... } else { ... }` or `let x = par { ... }`
 				frame.kind = asiBraceStmt
 				frame.semiAfterClose = true
@@ -507,10 +533,11 @@ func InsertSemicolons(src []byte) []byte {
 				stmtStack = stmtStack[:len(stmtStack)-1]
 			}
 			// Check whether to insert `;` right after this `}` at newline.
-			if idx+1 < len(toks) && toks[idx+1].line > prevEndLine(idx) && inTopOrDeclGroup() && bracketDepth == 0 && inStmtContext() {
+			if idx+1 < len(toks) && inTopOrDeclGroup() && bracketDepth == 0 && inStmtContext() {
 				next := toks[idx+1]
 				isCont := asiIsContinuation(next.text) && !(inDeclGroup() && next.text == ")")
-				if closed.semiAfterClose && !isCont {
+				endsAssertion := next.text == "}" && (curStmt().firstTok == "expect" || curStmt().firstTok == "reject")
+				if closed.semiAfterClose && !isCont && (next.line > prevEndLine(idx) || endsAssertion) {
 					inserts = append(inserts, t.end)
 					resetStmt()
 					continue
@@ -586,18 +613,20 @@ func InsertSemicolons(src []byte) []byte {
 	// Trailing statement at EOF without newline is handled only when lines exist;
 	// also handle final token if it needs `;` inside a file ending without `\n` (rare).
 	if len(inserts) == 0 {
-		return src
+		return src, m
 	}
 
 	out := make([]byte, 0, len(src)+len(inserts))
 	pos := 0
-	for _, off := range inserts {
+	for i, off := range inserts {
 		out = append(out, src[pos:off]...)
+		inserts[i] = len(out)
 		out = append(out, ';')
 		pos = off
 	}
 	out = append(out, src[pos:]...)
-	return out
+	m.InsertedOffsets = inserts
+	return out, m
 }
 
 func isImportOrPkgStart(kw string) bool {

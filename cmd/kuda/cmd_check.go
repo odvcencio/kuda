@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/odvcencio/kuda/lsp"
 	"github.com/odvcencio/kuda/pkg"
 	"github.com/odvcencio/kuda/verify"
+	"github.com/odvcencio/kuda/verify/testrun"
 )
 
 func cmdCheck(args []string) (int, error) {
@@ -302,6 +304,17 @@ func cmdTest(args []string) (int, error) {
 	simMode := fs.Bool("sim", false, "run deterministic simulation testing (verify.RunSimulation)")
 	simRuns := fs.Int("runs", 16, "number of simulation seeds/runs for --sim")
 	simFaults := fs.String("faults", "crash,drop,reorder,latency,skew", "comma-separated simulation fault classes for --sim")
+	var suite testrun.RunOptions
+	tier := fs.String("tier", "unit", "comma-separated test tiers (unit, integration, e2e)")
+	fs.Func("tag", "require a tag (repeatable)", func(tag string) error { suite.Tags = append(suite.Tags, tag); return nil })
+	fs.Func("exclude-tag", "exclude a tag (repeatable)", func(tag string) error { suite.ExcludeTags = append(suite.ExcludeTags, tag); return nil })
+	fs.BoolVar(&suite.Slow, "slow", false, "include slow cases")
+	fs.BoolVar(&suite.ListOnly, "list", false, "list selected cases without running them")
+	fs.IntVar(&suite.Jobs, "jobs", runtime.GOMAXPROCS(0), "maximum concurrent workers")
+	fs.DurationVar(&suite.Timeout, "timeout", 30*time.Second, "time limit per case")
+	fs.BoolVar(&suite.FailFast, "fail-fast", false, "stop scheduling after a failure")
+	fs.BoolVar(&suite.PropertyOnly, "property", false, "select property campaigns only")
+	fs.IntVar(&suite.Shrink, "shrink", 1000, "maximum shrink attempts")
 	pos, _, err := parseInterspersedMulti(fs, args)
 	if err != nil {
 		return 2, err
@@ -430,6 +443,59 @@ func cmdTest(args []string) (int, error) {
 			failed = 1
 		}
 		return finish(target, 0, failed, human)
+	}
+	// Keep ordinary files and projects without test files on the legacy path.
+	suite.Target = target
+	if filepath.Base(target) == pkg.DefaultManifestFile {
+		suite.Target = filepath.Dir(target)
+	}
+	useSuite := filepath.Base(target) == "..." || strings.HasSuffix(target, "_test.kd")
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "tier":
+			for _, name := range strings.Split(*tier, ",") {
+				suite.Tiers = append(suite.Tiers, ir.TestTier(strings.TrimSpace(name)))
+			}
+			useSuite = true
+		case "tag", "exclude-tag", "slow", "list", "jobs", "timeout", "fail-fast", "property", "shrink":
+			useSuite = true
+		}
+	})
+	if !useSuite {
+		if info, err := os.Stat(suite.Target); err == nil && info.IsDir() {
+			found, walkErr := testrun.HasTestFiles(suite.Target)
+			if walkErr != nil {
+				return 3, walkErr
+			}
+			useSuite = found
+		}
+	}
+	if useSuite {
+		if *locked {
+			root := suite.Target
+			if filepath.Base(root) == "..." || strings.HasSuffix(root, ".kd") {
+				root = filepath.Dir(root)
+			}
+			if isWorkspaceProject(root) {
+				_, err = pkg.CompileWorkspace(root, pkg.Options{Target: ir.TargetC23, PtrSize: 8, DisableCache: *noCache, EnforceCapabilities: true, Locked: true})
+			} else if isKudaProject(root) {
+				_, _, err = compileProjectTargetLocked(root, ir.TargetC23, *noCache, true)
+			}
+			if err != nil {
+				return 1, err
+			}
+		}
+		suite.Seed, suite.Trials, suite.Filter = *seed, *trials, filterRe
+		suite.JSON, suite.JUnitPath = *asJSON, *junitOut
+		report, code, runErr := testrun.RunSuite(suite)
+		if *asJSON {
+			if err := json.NewEncoder(os.Stdout).Encode(report); err != nil {
+				return 3, err
+			}
+		} else {
+			fmt.Print(testrun.FormatText(report))
+		}
+		return code, runErr
 	}
 	if isWorkspaceProject(target) {
 		wsRes, cerr := pkg.CompileWorkspace(target, pkg.Options{

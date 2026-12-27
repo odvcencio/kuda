@@ -120,6 +120,9 @@ func Grammar() *gg.Grammar {
 			gg.Sym("extern_decl"),
 			gg.Sym("verify_decl"),
 			gg.Sym("test_decl"),
+			gg.Sym("suite_decl"),
+			gg.Sym("table_decl"),
+			gg.Sym("property_decl"),
 		)),
 	))
 
@@ -447,15 +450,65 @@ func Grammar() *gg.Grammar {
 		gg.Field("name", gg.Choice(gg.Sym("string_literal"), gg.Sym("identifier"))),
 		gg.Optional(gg.Field("params", gg.Sym("param_list"))),
 		gg.Optional(gg.Field("uses", gg.Sym("uses_clause"))),
-		gg.Field("body", gg.Sym("block")),
+		gg.Field("body", gg.Sym("test_block")),
 	))
 
 	g.Define("test_decl", gg.Seq(
 		gg.Str("test"),
 		gg.Field("name", gg.Choice(gg.Sym("string_literal"), gg.Sym("identifier"))),
 		gg.Optional(gg.Field("uses", gg.Sym("uses_clause"))),
-		gg.Field("body", gg.Sym("block")),
+		gg.Field("body", gg.Sym("test_block")),
 	))
+
+	description := gg.Field("name", gg.Sym("string_literal"))
+	uses := gg.Optional(gg.Field("uses", gg.Sym("uses_clause")))
+	g.Define("suite_decl", gg.Seq(
+		gg.Field("tier", gg.Choice(gg.Str("unit"), gg.Str("integration"), gg.Str("e2e"))),
+		description, uses, gg.Field("body", gg.Sym("suite_body")),
+	))
+	g.Define("scenario_decl", gg.Seq(
+		gg.Optional(gg.Sym("_attr_list")),
+		gg.Field("kind", gg.Choice(gg.Str("given"), gg.Str("when"), gg.Str("then"))),
+		description, gg.Field("body", gg.Sym("suite_body")),
+	))
+	g.Define("hook_decl", gg.Seq(
+		gg.Field("timing", gg.Choice(gg.Str("before"), gg.Str("after"))),
+		gg.Field("scope", gg.Choice(gg.Str("each"), gg.Str("all"))),
+		gg.Field("body", gg.Sym("test_block")),
+	))
+	g.Define("table_decl", gg.Seq(
+		gg.Str("table"), description, gg.Str("["),
+		commaSepTrail("_table_rows", gg.Sym("table_row")), gg.Str("]"),
+		gg.Str("|"), gg.Field("row", gg.Sym("identifier")), gg.Str("|"),
+		gg.Field("body", gg.Sym("test_block")),
+	))
+	g.Define("property_decl", gg.Seq(
+		gg.Str("property"), description, gg.Field("params", gg.Sym("param_list")),
+		uses, gg.Field("body", gg.Sym("test_block")),
+	))
+
+	// Keep assertion heads out of ordinary function bodies.
+	g.Define("_test_member", gg.Choice(gg.Sym("_stmt"), gg.Sym("assertion_stmt")))
+	g.Define("_suite_member", gg.Choice(gg.Sym("_test_member"), gg.Sym("scenario_decl"), gg.Sym("hook_decl")))
+	for _, body := range []struct{ name, member string }{
+		{"test_block", "_test_member"}, {"suite_body", "_suite_member"},
+	} {
+		list := body.member + "_list"
+		g.Define(list, gg.Choice(gg.Sym(body.member), gg.Seq(gg.Sym(list), gg.Sym(body.member))))
+		g.Define(body.name, gg.Seq(gg.Str("{"), gg.Optional(gg.Sym(list)),
+			gg.Optional(gg.Field("tail", gg.Sym("_non_block_expr"))), gg.Str("}")))
+	}
+	// In test bodies, prefer an assertion when the operand starts with e.g. "(".
+	g.Define("assertion_stmt", gg.Prec(1, gg.Seq(
+		gg.Field("kind", gg.Choice(gg.Str("expect"), gg.Str("reject"))),
+		gg.Field("expr", gg.Sym("_expr")), gg.Optional(gg.Sym("assertion_tail")), gg.Str(";"),
+	)))
+	g.Define("assertion_tail", gg.Seq(gg.Str("matches"), gg.Choice(
+		gg.Field("pattern", gg.Sym("row_pattern")), gg.Field("matcher", gg.Sym("call_expr")),
+	)))
+	fields := commaSep1Trail("_row_fields", gg.Sym("field_init"))
+	g.Define("row_pattern", gg.Seq(gg.Str("{"), fields, gg.Str("}")))
+	g.Define("table_row", gg.Seq(gg.Str("{"), fields, gg.Str("}")))
 
 	// Types
 	g.Define("_type", gg.Choice(
@@ -1062,11 +1115,17 @@ func Grammar() *gg.Grammar {
 		gg.Field("name", gg.Sym("identifier")),
 	)))
 
-	// Contextual keyword compatibility: allow `guard` as a local variable name
-	// while supporting `guard <cond> else { ... }` under strict GLR=0.
+	// Statement heads can still start ordinary assignments and field accesses.
 	g.Define("_var_ident", gg.Choice(
 		gg.Sym("identifier"),
 		gg.Alias(gg.Str("guard"), "identifier", true),
+		gg.Alias(gg.Str("expect"), "identifier", true),
+		gg.Alias(gg.Str("reject"), "identifier", true),
+		gg.Alias(gg.Str("given"), "identifier", true),
+		gg.Alias(gg.Str("when"), "identifier", true),
+		gg.Alias(gg.Str("then"), "identifier", true),
+		gg.Alias(gg.Str("before"), "identifier", true),
+		gg.Alias(gg.Str("after"), "identifier", true),
 	))
 
 	g.Define("identifier", gg.Pat(`[A-Za-z_][A-Za-z0-9_]*`))

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/odvcencio/kuda/ir"
 )
 
 // VerdictKind classifies the outcome of a verification run.
@@ -382,4 +384,90 @@ func VerifyDifferential[In any, Out any](
 		}
 		return nil
 	})
+}
+
+// ShortLexShrink keeps only shorter or lexicographically smaller tapes that
+// reproduce the caller's failure. Attempts minus Accepts counts rejections.
+func ShortLexShrink(words []uint64, shrinkLimit int, reproduces func([]uint64) bool) ShrinkResult {
+	best := append([]uint64(nil), words...)
+	r := ShrinkResult{OriginalDraws: len(best)}
+	try := func(candidate []uint64) bool {
+		if r.Attempts >= shrinkLimit {
+			return false
+		}
+		r.Attempts++
+		if !reproduces(candidate) {
+			return false
+		}
+		r.Accepts++
+		best = candidate
+		return true
+	}
+	for r.Attempts < shrinkLimit {
+		before := r.Accepts
+		for n := len(best); n > 0 && r.Attempts < shrinkLimit; n /= 2 {
+			for i := 0; i+n <= len(best) && r.Attempts < shrinkLimit; {
+				candidate := append([]uint64(nil), best[:i]...)
+				if !try(append(candidate, best[i+n:]...)) {
+					i++
+				}
+			}
+		}
+		for i := 0; i < len(best) && r.Attempts < shrinkLimit; i++ {
+			reduce := func(v uint64) bool {
+				candidate := append([]uint64(nil), best...)
+				candidate[i] = v
+				return try(candidate)
+			}
+			if best[i] == 0 || reduce(0) {
+				continue
+			}
+			// Narrow integer draws discard high bits. Remove them before
+			// searching for a boundary in the remaining value.
+			for _, width := range []uint{8, 16, 32} {
+				if masked := best[i] & ((1 << width) - 1); masked > 0 && masked < best[i] && reduce(masked) {
+					break
+				}
+			}
+			lo := uint64(0)
+			for best[i]-lo > 1 && r.Attempts < shrinkLimit {
+				mid := lo + (best[i]-lo)/2
+				if !reduce(mid) {
+					lo = mid
+				}
+			}
+		}
+		if r.Accepts == before {
+			break
+		}
+	}
+	r.Draws = best
+	r.FinalDraws = len(best)
+	return r
+}
+
+// DrawInteger applies the same width and sign extension as the MIR interpreter.
+func DrawInteger(bits uint64, ty ir.Type) uint64 {
+	return maskIntWidth(bits, ty).u
+}
+
+// EvalNumeric evaluates a generated expression with the MIR interpreter's
+// arithmetic, comparison and overflow rules.
+func EvalNumeric(op string, left, right ir.ConstDef, ty ir.Type) (ir.ConstDef, error) {
+	v, err := evalBinaryVal(op, constToVal(&left), constToVal(&right), ty)
+	if err != nil {
+		return ir.ConstDef{}, err
+	}
+	switch v.kind {
+	case vkBool:
+		result := ir.ConstDef{Type: ir.TyBool}
+		if v.b {
+			result.ValU64 = 1
+		}
+		return result, nil
+	case vkFloat:
+		return ir.ConstDef{Type: ir.TyF64, ValF64: v.f}, nil
+	default:
+		return ir.ConstDef{Type: ty, ValU64: v.u, ValI64: int64(v.u)}, nil
+	}
 }

@@ -712,3 +712,32 @@ func F() {
 		t.Fatalf("empty grouped decls failed: err=%v sexpr=%s", eerr, eroot.SExpr(lang))
 	}
 }
+
+func TestTestingDeclarations(t *testing.T) {
+	for _, src := range []string{
+		`@fast unit "u" { before all {} after each {} @tag given "x" { when "y" { then "z" { expect x matches {ok: true,}; reject x matches Bad(); } } } }`,
+		`integration "i" uses /fs { let x = 1; expect x == 1; } e2e "e" {}`,
+		`table "t" [{x: 1,}, {x: 2},] |row| { expect row.x > 0; } table "empty" [] |r| {}`,
+		`property "p" (x: i64) uses /fs { reject x != x; }`,
+		`test "t" { expect true; } verify V { verify.invariant(true, "ok"); reject false; }`,
+		`test T { let expect = 1; let reject = 2; expect = reject; reject = expect; }`,
+		`unit "words" { let given = 1; given = when; after(); then(); }`,
+		`func expect(reject: i64) { let unit = 1; let table = 2; let expect = 3; expect(reject); reject = expect; }`,
+		`func f() { let given = when + then; let before = after + each + all; let matches = property + integration + e2e; }`,
+	} {
+		root, _, err := walk.ParseFromBlob(LanguageName, Blob(), []byte(src))
+		if err != nil || root == nil || root.HasErrorOrMissing() {
+			t.Errorf("rejected %s: %v", src, err)
+		}
+	}
+	for _, src := range []string{
+		`unit U {}`, `unit "u" { before {} }`, `unit "u" { given {} }`,
+		`table "t" [{x:}] |r| {}`, `table "t" [] {}`, `property "p" {}`,
+		`test T { expect x matches Bad; }`, `func f() { let x = {a: 1}; }`,
+	} {
+		root, _, err := walk.ParseFromBlob(LanguageName, Blob(), []byte(src))
+		if err == nil && root != nil && !root.HasErrorOrMissing() {
+			t.Errorf("accepted %s", src)
+		}
+	}
+}

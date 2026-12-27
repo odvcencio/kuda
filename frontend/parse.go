@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"fmt"
+	"hash/fnv"
 	"strconv"
 	"strings"
 
@@ -17,7 +18,7 @@ import (
 // `taproot/diag` syntax diagnostics.
 func Parse(filename string, src []byte) (*File, []diag.Diagnostic, error) {
 	origSrc := src
-	asiSrc := InsertSemicolons(src)
+	asiSrc, mapping := InsertSemicolonsWithMap(src)
 	root, w, parseErr := walk.ParseFromBlob(grammar.LanguageName, grammar.Blob(), asiSrc)
 	if root == nil || w == nil {
 		d := diag.Diagnostic{
@@ -33,6 +34,7 @@ func Parse(filename string, src []byte) (*File, []diag.Diagnostic, error) {
 	p := &parser{
 		filename: filename,
 		src:      origSrc,
+		mapping:  mapping,
 		w:        w,
 	}
 
@@ -50,6 +52,9 @@ func Parse(filename string, src []byte) (*File, []diag.Diagnostic, error) {
 		return nil, p.diags, &DiagnosticError{Src: origSrc, Diags: p.diags}
 	}
 
+	if ds := CheckSourceCoverage(src, mapping, root, w, nil); len(ds) > 0 {
+		return nil, ds, &DiagnosticError{Src: src, Diags: ds}
+	}
 	file := p.parseSourceFile(root)
 	if len(p.diags) > 0 {
 		return file, p.diags, &DiagnosticError{Src: origSrc, Diags: p.diags}
@@ -60,6 +65,7 @@ func Parse(filename string, src []byte) (*File, []diag.Diagnostic, error) {
 type parser struct {
 	filename string
 	src      []byte
+	mapping  ASIMap
 	w        *walk.Walker
 	diags    []diag.Diagnostic
 }
@@ -68,33 +74,33 @@ func (p *parser) pos(n *gts.Node) ir.Pos {
 	if n == nil {
 		return ir.Pos{File: p.filename, Line: 1, Col: 1}
 	}
-	sp := n.StartPoint()
-	ep := n.EndPoint()
-	return ir.Pos{
-		File:      p.filename,
-		Line:      int(sp.Row) + 1,
-		Col:       int(sp.Column) + 1,
-		EndLine:   int(ep.Row) + 1,
-		EndCol:    int(ep.Column) + 1,
-		StartByte: n.StartByte(),
-		EndByte:   n.EndByte(),
-	}
+	sp, ep := n.StartPoint(), n.EndPoint()
+	start, end := p.mapping.ProjectRange(n.StartByte(), n.EndByte())
+	return ir.Pos{File: p.filename, Line: int(sp.Row) + 1, Col: p.column(n.StartByte(), sp.Column),
+		EndLine: int(ep.Row) + 1, EndCol: p.column(n.EndByte(), ep.Column), StartByte: start, EndByte: end}
+}
+
+// ASI preserves line numbers but may shift later tokens on the same line.
+func (p *parser) column(off, col uint32) int {
+	return int(p.mapping.ProjectOffset(off)-p.mapping.ProjectOffset(off-col)) + 1
 }
 
 func (p *parser) endPos(n *gts.Node) ir.Pos {
 	if n == nil {
-		return ir.Pos{File: p.filename, Line: 1, Col: 1}
+		return p.pos(nil)
 	}
 	ep := n.EndPoint()
-	return ir.Pos{
-		File:      p.filename,
-		Line:      int(ep.Row) + 1,
-		Col:       int(ep.Column) + 1,
-		EndLine:   int(ep.Row) + 1,
-		EndCol:    int(ep.Column) + 1,
-		StartByte: n.EndByte(),
-		EndByte:   n.EndByte(),
-	}
+	off := p.mapping.ProjectOffset(n.EndByte())
+	col := p.column(n.EndByte(), ep.Column)
+	return ir.Pos{File: p.filename, Line: int(ep.Row) + 1, Col: col, EndLine: int(ep.Row) + 1, EndCol: col, StartByte: off, EndByte: off}
+}
+
+// Identify a node by its file, syntax kind and original byte range.
+func (p *parser) origin(n *gts.Node) uint64 {
+	start, end := p.mapping.ProjectRange(n.StartByte(), n.EndByte())
+	h := fnv.New64a()
+	fmt.Fprintf(h, "%s\x00%s:%d:%d", p.filename, p.w.Type(n), start, end)
+	return h.Sum64()
 }
 
 func (p *parser) addErr(n *gts.Node, code, msg, hint string) {
@@ -224,7 +230,7 @@ func (p *parser) parseImport(n *gts.Node) *ImportDecl {
 	return imp
 }
 
-func (p *parser) parseAnnotatedItem(f *File, n *gts.Node) {
+func (p *parser) attributes(n *gts.Node) []Attr {
 	var attrs []Attr
 	for i := 0; i < n.ChildCount(); i++ {
 		c := n.Child(i)
@@ -232,6 +238,11 @@ func (p *parser) parseAnnotatedItem(f *File, n *gts.Node) {
 			attrs = append(attrs, p.parseAttribute(c))
 		}
 	}
+	return attrs
+}
+
+func (p *parser) parseAnnotatedItem(f *File, n *gts.Node) {
+	attrs := p.attributes(n)
 	decl := p.w.Field(n, "decl")
 	if decl == nil {
 		return
@@ -339,6 +350,29 @@ func (p *parser) parseAnnotatedItem(f *File, n *gts.Node) {
 	case "fn_decl":
 		d := p.parseFnDecl(n, decl, attrs)
 		f.Funcs = append(f.Funcs, d)
+		f.Decls = append(f.Decls, d)
+	case "suite_decl":
+		d := &SuiteDecl{Pos: p.pos(n), EndPos: p.endPos(n), OriginID: p.origin(decl), Attrs: attrs,
+			Tier: p.fieldText(decl, "tier"), Name: unquoteString(p.fieldText(decl, "name")), Uses: p.parseUses(p.w.Field(decl, "uses"))}
+		d.Hooks, d.Scenarios, d.Stmts, d.Tail = p.parseSuiteBody(p.w.Field(decl, "body"))
+		f.Suites = append(f.Suites, d)
+		f.Decls = append(f.Decls, d)
+	case "table_decl":
+		d := &TableDecl{Pos: p.pos(n), EndPos: p.endPos(n), OriginID: p.origin(decl), Attrs: attrs,
+			Name: unquoteString(p.fieldText(decl, "name")), RowParam: p.fieldText(decl, "row"), Body: p.parseBlock(p.w.Field(decl, "body"))}
+		for i := 0; i < decl.ChildCount(); i++ {
+			c := decl.Child(i)
+			if p.w.Type(c) == "table_row" {
+				d.Rows = append(d.Rows, TableRow{Pos: p.pos(c), EndPos: p.endPos(c), OriginID: p.origin(c), Fields: p.parseFields(c)})
+			}
+		}
+		f.Tables = append(f.Tables, d)
+		f.Decls = append(f.Decls, d)
+	case "property_decl":
+		d := &PropertyDecl{Pos: p.pos(n), EndPos: p.endPos(n), OriginID: p.origin(decl), Attrs: attrs,
+			Name: unquoteString(p.fieldText(decl, "name")), Params: p.parseParams(p.w.Field(decl, "params")),
+			Uses: p.parseUses(p.w.Field(decl, "uses")), Body: p.parseBlock(p.w.Field(decl, "body"))}
+		f.Properties = append(f.Properties, d)
 		f.Decls = append(f.Decls, d)
 	case "verify_decl":
 		d := p.parseVerifyDecl(n, decl, attrs, false)
@@ -885,6 +919,52 @@ func (p *parser) parseTypeRef(n *gts.Node) *TypeRef {
 	}
 }
 
+func (p *parser) fieldText(n *gts.Node, field string) string {
+	return p.w.Text(p.w.Field(n, field))
+}
+
+func (p *parser) parseSuiteBody(n *gts.Node) (hooks []*HookDecl, scenarios []*ScenarioDecl, stmts []Stmt, tail Expr) {
+	tailNode := p.w.Field(n, "tail")
+	for i := 0; i < n.ChildCount(); i++ {
+		c := n.Child(i)
+		if !c.IsNamed() || p.w.Type(c) == "comment" {
+			continue
+		}
+		if c == tailNode {
+			tail = p.parseExpr(c)
+			continue
+		}
+		switch p.w.Type(c) {
+		case "hook_decl":
+			hooks = append(hooks, &HookDecl{Pos: p.pos(c), EndPos: p.endPos(c), OriginID: p.origin(c),
+				Timing: p.fieldText(c, "timing"), Scope: p.fieldText(c, "scope"), Body: p.parseBlock(p.w.Field(c, "body"))})
+		case "scenario_decl":
+			d := &ScenarioDecl{Pos: p.pos(c), EndPos: p.endPos(c), OriginID: p.origin(c), Attrs: p.attributes(c),
+				Kind: p.fieldText(c, "kind"), Name: unquoteString(p.fieldText(c, "name"))}
+			d.Hooks, d.Scenarios, d.Stmts, d.Tail = p.parseSuiteBody(p.w.Field(c, "body"))
+			scenarios = append(scenarios, d)
+		default:
+			ss := p.parseStmts(c)
+			if len(ss) == 0 {
+				p.addErr(c, "KD8208", "Unrecognized suite member", "Check the suite body.")
+			}
+			stmts = append(stmts, ss...)
+		}
+	}
+	return
+}
+
+func (p *parser) parseFields(n *gts.Node) []FieldInit {
+	var fields []FieldInit
+	for i := 0; i < n.ChildCount(); i++ {
+		c := n.Child(i)
+		if p.w.Type(c) == "field_init" {
+			fields = append(fields, FieldInit{Pos: p.pos(c), Name: p.fieldText(c, "name"), Value: p.parseExpr(p.w.Field(c, "value"))})
+		}
+	}
+	return fields
+}
+
 func (p *parser) parseBlock(n *gts.Node) *Block {
 	if n == nil {
 		return nil
@@ -948,6 +1028,17 @@ func (p *parser) parseStmt(n *gts.Node) Stmt {
 			return sts[0]
 		}
 		return nil
+	case "assertion_stmt":
+		a := &AssertStmt{Pos: p.pos(n), EndPos: p.endPos(n), OriginID: p.origin(n),
+			Negated: p.fieldText(n, "kind") == "reject", Expr: p.parseExpr(p.w.Field(n, "expr"))}
+		if tail := p.w.ChildByType(n, "assertion_tail"); tail != nil {
+			if pat := p.w.Field(tail, "pattern"); pat != nil {
+				a.Pattern = p.parseFields(pat)
+			} else {
+				a.Matcher = p.parseExpr(p.w.Field(tail, "matcher")).(*CallExpr)
+			}
+		}
+		return a
 	case "return_stmt":
 		return &ReturnStmt{
 			Pos:   p.pos(n),
@@ -1327,16 +1418,7 @@ func (p *parser) parseExpr(n *gts.Node) Expr {
 			Pos:      p.pos(n),
 			TypeName: p.w.Text(p.w.Field(n, "type")),
 		}
-		for i := 0; i < n.ChildCount(); i++ {
-			c := n.Child(i)
-			if p.w.Type(c) == "field_init" {
-				sl.Fields = append(sl.Fields, FieldInit{
-					Pos:   p.pos(c),
-					Name:  p.w.Text(p.w.Field(c, "name")),
-					Value: p.parseExpr(p.w.Field(c, "value")),
-				})
-			}
-		}
+		sl.Fields = p.parseFields(n)
 		return sl
 	case "array_literal":
 		al := &ArrayLitExpr{Pos: p.pos(n)}

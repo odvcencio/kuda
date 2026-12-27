@@ -42,6 +42,21 @@
   "chan"
   "verify"
   "test"
+  "unit"
+  "integration"
+  "e2e"
+  "table"
+  "property"
+  "before"
+  "after"
+  "each"
+  "all"
+  "given"
+  "when"
+  "then"
+  "expect"
+  "reject"
+  "matches"
 ] @keyword
 
 (primitive_type) @type.builtin

@@ -27,3 +27,15 @@
 (call_expr
   callee: (field_expr
     field: (identifier) @name)) @reference.call
+
+(suite_decl
+  name: (string_literal) @name) @definition.function
+
+(scenario_decl
+  name: (string_literal) @name) @definition.function
+
+(table_decl
+  name: (string_literal) @name) @definition.function
+
+(property_decl
+  name: (string_literal) @name) @definition.function
