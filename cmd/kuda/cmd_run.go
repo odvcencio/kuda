@@ -26,6 +26,7 @@ const scriptCacheSchema = "kuda-script-cache-v2"
 
 func cmdRun(args []string) (int, error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	targetName := fs.String("target", "c23", "execution backend: c23 or native")
 	var prof profileOutput
 	prof.flags(fs)
 	durable := fs.Bool("durable", false, "record effects for replay")
@@ -43,6 +44,16 @@ func cmdRun(args []string) (int, error) {
 	inFile, progArgs, err := parseInterspersed(fs, args)
 	if err != nil {
 		return 2, err
+	}
+	target, ok := ir.ParseTarget(*targetName)
+	if !ok || (target != ir.TargetC23 && target != ir.TargetNative) {
+		return 2, fmt.Errorf("run expects --target=c23 or --target=native")
+	}
+	if target == ir.TargetNative {
+		if err := nativeFlags(fs); err != nil {
+			return 2, err
+		}
+		return runNative(packageInput(inFile), progArgs, nativeOptions{noCache: *noCache, prep: emitPrepOptions{MIROpt: *mirOpt && !*noMIROpt, OptDCE: *optDCE, ProofOpt: *proofOpt}})
 	}
 	*optLevel = defaultOptLevel(*optLevel, *debug)
 	runtimeMode, err := parseC23RuntimeFlag(*runtimeStr)
@@ -244,46 +255,10 @@ func runScriptSourceWithRuntime(ctx context.Context, displayName string, rawSrc 
 		}
 	}
 
-	var mod *ir.Module
-	var err error
-	if hasEmbeddedImport(displayName, canonical) {
-		tmpDir, terr := os.MkdirTemp("", "kuda-single-std-*")
-		if terr != nil {
-			return 1, terr
-		}
-		defer os.RemoveAll(tmpDir)
-		pkgName := defaultStem(displayName)
-		if displayName == "<stdin>" || pkgName == "" {
-			pkgName = "main"
-		}
-		manifest := fmt.Sprintf("[package]\nname = %q\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"c23\"]\n", pkgName)
-		mPath := filepath.Join(tmpDir, pkg.DefaultManifestFile)
-		if werr := os.WriteFile(mPath, []byte(manifest), 0o600); werr != nil {
-			return 1, werr
-		}
-		if werr := os.WriteFile(filepath.Join(tmpDir, "main.kd"), canonical, 0o600); werr != nil {
-			return 1, werr
-		}
-		mod, _, err = pkg.CompileProject(mPath, pkg.Options{
-			Target:              ir.TargetC23,
-			PtrSize:             8,
-			DisableCache:        true,
-			EnforceCapabilities: true,
-		})
-		if err != nil {
-			return 1, err
-		}
-	} else {
-		compiled, rawDiags, cerr := frontend.CompileForTarget(displayName, canonical, ir.TargetC23)
-		if cerr != nil {
-			if len(rawDiags) > 0 {
-				return 1, fmt.Errorf("compile %s:\n%s", displayName, frontend.RenderDiagnostics(canonical, rawDiags))
-			}
-			return 1, cerr
-		}
-		mod = compiled
+	mod, err := compileScriptModule(displayName, canonical, ir.TargetC23)
+	if err != nil {
+		return 1, err
 	}
-
 	if _, perr := prepareModuleForEmit(mod, prep); perr != nil {
 		return 1, perr
 	}
@@ -291,6 +266,50 @@ func runScriptSourceWithRuntime(ctx context.Context, displayName string, rawSrc 
 		return prof.run(ctx, mod, nil, runtimeMode, progArgs)
 	}
 	return buildCacheAndExecModule(ctx, mod, canonical, optLevel, march, runtimeMode, prep, extra, nil, debug, noCache, diffOpt, progArgs, dr)
+}
+
+func compileScriptModule(displayName string, canonical []byte, target ir.Target) (*ir.Module, error) {
+	var mod *ir.Module
+	var err error
+	if hasEmbeddedImport(displayName, canonical) {
+		tmpDir, terr := os.MkdirTemp("", "kuda-single-std-*")
+		if terr != nil {
+			return nil, terr
+		}
+		defer os.RemoveAll(tmpDir)
+		pkgName := defaultStem(displayName)
+		if displayName == "<stdin>" || pkgName == "" {
+			pkgName = "main"
+		}
+		manifest := fmt.Sprintf("[package]\nname = %q\nversion = \"0.1.0\"\n\n[targets]\nenabled = [%q]\n", pkgName, target.String())
+		mPath := filepath.Join(tmpDir, pkg.DefaultManifestFile)
+		if werr := os.WriteFile(mPath, []byte(manifest), 0o600); werr != nil {
+			return nil, werr
+		}
+		if werr := os.WriteFile(filepath.Join(tmpDir, "main.kd"), canonical, 0o600); werr != nil {
+			return nil, werr
+		}
+		mod, _, err = pkg.CompileProject(mPath, pkg.Options{
+			Target:              target,
+			PtrSize:             8,
+			DisableCache:        true,
+			EnforceCapabilities: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		compiled, rawDiags, cerr := frontend.CompileForTarget(displayName, canonical, target)
+		if cerr != nil {
+			if len(rawDiags) > 0 {
+				return nil, fmt.Errorf("compile %s:\n%s", displayName, frontend.RenderDiagnostics(canonical, rawDiags))
+			}
+			return nil, cerr
+		}
+		mod = compiled
+	}
+
+	return mod, nil
 }
 
 func buildCacheAndExecModule(ctx context.Context, mod *ir.Module, canonical []byte, optLevel, march, runtimeMode string, prep emitPrepOptions, extra string, proj *pkg.Project, debug, noCache, diffOpt bool, progArgs []string, dr *durableRun) (int, error) {

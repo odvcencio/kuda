@@ -27,6 +27,8 @@ type Receipt struct {
 	CanopySchema  string               `json:"canopy_schema,omitempty"`
 	Module        string               `json:"module"`
 	Target        string               `json:"target"`
+	Platform      string               `json:"platform,omitempty"`
+	ImageSHA256   string               `json:"image_sha256,omitempty"`
 	Merkle        MerkleDigest         `json:"merkle"`
 	WireLayouts   []WireLayoutReceipt  `json:"wire_layouts,omitempty"`
 	Capabilities  []string             `json:"capabilities,omitempty"`

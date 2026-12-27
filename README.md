@@ -34,6 +34,17 @@ Kuda is a Plan 9-flavoured, zero-GC systems, web, 3D, scientific, and formal-ver
 
 ## Quickstart (Multi-Platform CLI + Concurrency + Full-Stack Live Web)
 
+The [Linux distribution](docs/NATIVE.md) includes a static compiler ELF
+for amd64 or arm64. From the unpacked archive, compile with no external
+toolchain installed.
+
+```sh
+./bin/kuda run --target=native examples/hello_cell.kd
+./bin/kuda build --target=native --platform=all --attest -o apps/ examples/hello_cell.kd
+```
+
+Use the following commands for a source installation and the hosted targets.
+
 ```bash
 go install github.com/odvcencio/kuda/cmd/kuda@latest
 
@@ -113,6 +124,10 @@ Flags are accepted before or after positional paths. Guest program arguments fol
 - Governance: [AGENTS.md](AGENTS.md), [ROADMAP.md](ROADMAP.md), [LICENSE](LICENSE), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md).
 
 ## Standalone Install
+
+Run `make release` from a clean Linux checkout to package the compiler,
+Kuda libraries and runnable examples. See [direct native builds](docs/NATIVE.md)
+for platform support, verification and current language coverage.
 
 Zero `replace` directives — both `github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0` resolve directly from GitHub:
 

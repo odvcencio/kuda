@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Build on Linux. Only the release builder needs Go and the archive tools.
+set -euo pipefail
+export LC_ALL=C TZ=UTC GOWORK=off CGO_ENABLED=0
+unset TAR_OPTIONS GZIP
+umask 022
+cd "$(dirname "$0")/.."
+die() { echo "kuda release: $*" >&2; exit 1; }
+[[ $# -le 1 ]] || die "usage: $0 [output-directory]"
+dest=${1:-dist}
+[[ -z $(git status --porcelain) ]] || die "commit the inputs before packaging a release"
+revision=$(git rev-parse --verify HEAD)
+epoch=$(git log -1 --format=%ct)
+version=$(sed -n 's/^const kudaVersion = "\([0-9.]*\)"$/\1/p' cmd/kuda/main.go)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "could not determine the Kuda version"
+[[ $(go env GOHOSTOS) == linux ]] || die "use a Linux release builder"
+host=$(go env GOHOSTARCH)
+case "$host" in amd64|arm64) ;; *) die "expected amd64 or arm64 builder" ;; esac
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/kuda-release.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+mkdir -p "$dest" "$work/check" "$work/out"
+export GOOS=linux GOAMD64=v1 GOARM64=v8.0
+for arch in amd64 arm64; do
+    name=kuda-v$version-linux-$arch
+    root=$work/$name
+    mkdir -p "$root/bin" "$root/share/kuda" "$root/examples"
+    compiler=$root/bin/kuda
+    GOARCH=$arch go build -mod=readonly -buildvcs=true -trimpath -tags=kuda_static \
+        -ldflags="-s -w -X main.releaseRevision=$revision" -o "$compiler" ./cmd/kuda
+    readelf -lhWd "$compiler" >"$work/headers"
+    if grep -Eq 'INTERP|NEEDED' "$work/headers"; then die "$arch compiler needs a shared library"; fi
+    case $arch in
+        amd64) grep -q 'X86-64' "$work/headers" ;;
+        arm64) grep -q 'AArch64' "$work/headers" ;;
+    esac || die "wrong architecture for $arch"
+    printf 'version %s\nrevision %s\ntoolchain %s\n' "$version" "$revision" "$(go env GOVERSION)" >"$root/BUILD"
+    cp LICENSE "$root/"
+    cp docs/NATIVE.md "$root/README.md"
+    git archive "$revision" -- 'stdlib/*.kd' 'x/*.kd' 'kudac/*.kd' grammar/kuda.bin |
+        tar -xf - -C "$root/share/kuda"
+    git archive "$revision" -- examples/hello_cell.kd 'examples/workspace_demo/*.kd' examples/workspace_demo/kuda.toml |
+        tar -xf - -C "$root"
+    (
+        cd "$root"
+        find . -type f -print0 | sort -z | xargs -0 sha256sum >"$work/manifest"
+        mv "$work/manifest" SHA256SUMS
+        sha256sum --quiet -c SHA256SUMS
+    )
+    tar --format=gnu --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
+        --mode='u+rwX,go+rX,go-w' -C "$work" -cf - "$name" | gzip -n -9 >"$work/out/$name.tar.gz"
+    (
+        cd "$work/out"
+        sha256sum "$name.tar.gz" >"$name.tar.gz.sha256"
+        sha256sum --quiet -c "$name.tar.gz.sha256"
+    )
+    tar -xzf "$work/out/$name.tar.gz" -C "$work/check"
+    (
+        cd "$work/check/$name"
+        sha256sum --quiet -c SHA256SUMS
+        [[ $arch == "$host" ]] || exit 0
+        # No source tree, system compiler, assembler, linker or language runtime.
+        kuda() { env -i HOME="$work/check" TMPDIR="$work/check" PATH="" "$PWD/bin/kuda" "$@"; }
+        kuda version | grep -Fx "revision $revision"
+        kuda check examples/hello_cell.kd
+        kuda build --target=native --platform=all --attest -o "$work/check/apps/" examples/hello_cell.kd
+        (cd "$work/check/apps" && sha256sum -c SHA256SUMS)
+        app=$work/check/apps/hello_cell-linux-$host
+        [[ $("$app") == $'HELLO_KUDA_TIER1_CELL\n15069632' ]] || die "native program returned unexpected output"
+        kuda verify-receipt "$app" "$app.slsa.json" --sbom "$app.cdx.json"
+        [[ $(kuda run --target=native --no-cache examples/workspace_demo) == $'WORKSPACE_DEMO_OK\n{"id":7,"value":42,"seq":1}' ]] || die "native package check failed"
+    )
+done
+[[ $(git rev-parse HEAD) == "$revision" && -z $(git status --porcelain) ]] || die "release inputs changed"
+mv -- "$work/out/"* "$dest/"
+printf 'Packaged Kuda %s (%s) for Linux amd64 and arm64 in %s\n' "$version" "$revision" "$dest"

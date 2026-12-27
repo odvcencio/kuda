@@ -1,0 +1,524 @@
+package native
+
+import (
+	"math"
+
+	"github.com/odvcencio/kuda/ir"
+)
+
+// Every aggregate is a value in its MIR layout. A temporary lives until
+// its parent expression is complete. Reuse scratch space across statements.
+func (g *compiler) tempValue(x ir.Expr) int {
+	off := g.slot(x.Type())
+	g.put(x, off)
+	return off
+}
+
+func (g *compiler) put(x ir.Expr, out int) {
+	mark := g.stack
+	defer func() { g.stack = mark }()
+	t := x.Type()
+	n := g.size(t)
+	switch v := x.(type) {
+	case *ir.Call:
+		g.invoke(v, out)
+		return
+	case *ir.TryExpr:
+		g.propagate(v, out)
+		return
+	case *ir.ConstNull:
+		g.zero(out, t)
+		return
+	case *ir.ConstStr:
+		g.stringAt(out, v.Val)
+		return
+	case *ir.ConstBytes:
+		g.stringAt(out, string(v.Val))
+		return
+	case *ir.StructLit:
+		g.record(v, out)
+		return
+	case *ir.MakeEnum:
+		g.variant(v, out)
+		return
+	case *ir.ArrayLit:
+		if t.Elem == nil || len(v.Elems) > int(t.ArrayLen) {
+			g.fail("invalid array literal")
+		}
+		stride := g.size(*t.Elem)
+		if len(v.Elems) < int(t.ArrayLen) {
+			g.clear(out, n)
+		}
+		for i, el := range v.Elems {
+			g.assign(el, out+i*stride, *t.Elem)
+		}
+		return
+	case *ir.SliceMake:
+		g.value(v.Ptr)
+		g.store(a, fp, out, 8)
+		g.value(v.Len)
+		g.store(a, fp, out+8, 8)
+		return
+	case *ir.SliceSub:
+		g.subslice(v, out)
+		return
+	case *ir.Cast:
+		if aggregate(t) {
+			from := v.Src.Type()
+			if t.Kind == ir.TypeEnum && from.IsInteger() && !aggregate(from) {
+				en := g.enums[t.Name]
+				if en == nil || en.HasPayload {
+					g.fail("cannot cast %s to %s", from, t)
+				}
+				g.value(v.Src)
+				g.store(a, fp, out, int(en.TagSize))
+			} else if from.Kind == ir.TypeArray && t.Kind == ir.TypeSlice {
+				g.addr(v.Src)
+				g.store(a, fp, out, 8)
+				g.imm(a, uint64(from.ArrayLen))
+				g.store(a, fp, out+8, 8)
+			} else if (isSlice(t) && isSlice(from)) || t.Equal(from) {
+				g.put(v.Src, out)
+			} else {
+				g.fail("unsupported conversion from %s to %s", from, t)
+			}
+			return
+		}
+	}
+	if aggregate(t) {
+		if v, ok := x.(*ir.ConstInt); ok && t.Kind == ir.TypeEnum {
+			g.clear(out, n)
+			g.imm(a, v.Val)
+			g.store(a, fp, out, int(g.enums[t.Name].TagSize))
+			return
+		}
+		switch v := x.(type) {
+		case *ir.LocalGet, *ir.GlobalGet, *ir.IndexGet, *ir.FieldGet, *ir.Unary:
+			g.addr(x)
+		case *ir.MemLoad:
+			g.value(v.Addr)
+			g.lea(a, a, int(v.Offset))
+		default:
+			g.fail("unsupported aggregate %T (%s)", x, t)
+		}
+		g.mov(src, a)
+		g.lea(dst, fp, out)
+		g.copyN(n)
+		return
+	}
+	g.value(x)
+	g.store(a, fp, out, g.width(t))
+}
+
+// assign accounts for the contextual type of literals and widened scalars.
+func (g *compiler) assign(x ir.Expr, out int, t ir.Type) {
+	if x.Type().Equal(t) {
+		g.put(x, out)
+		return
+	}
+	if aggregate(t) || aggregate(x.Type()) {
+		if _, ok := x.(*ir.ConstNull); ok {
+			g.zero(out, t)
+			return
+		}
+		if x.Type().Kind == ir.TypeArray && t.Kind == ir.TypeSlice {
+			g.put(&ir.Cast{Src: x, DstTy: t}, out)
+			return
+		}
+		if isSlice(x.Type()) && isSlice(t) {
+			g.put(x, out)
+			return
+		}
+		g.fail("cannot assign %s to %s", x.Type(), t)
+	}
+	g.value(x)
+	g.convert(x.Type(), t)
+	g.store(a, fp, out, g.width(t))
+}
+
+func (g *compiler) width(t ir.Type) int {
+	n := g.size(t)
+	if n != 1 && n != 2 && n != 4 && n != 8 {
+		g.fail("expected scalar, got %s", t)
+	}
+	return n
+}
+func (g *compiler) scalar(base reg, off int, t ir.Type) {
+	g.load(a, base, off, g.width(t), t.IsSigned())
+}
+func (g *compiler) value(x ir.Expr) {
+	mark := g.stack
+	defer func() { g.stack = mark }()
+	t := x.Type()
+	if aggregate(t) {
+		g.fail("expected scalar, got %s (%T)", t, x)
+	}
+	switch v := x.(type) {
+	case *ir.ConstInt:
+		if t.IsFloat() {
+			g.imm(a, floatBits(float64(v.Val), t))
+			return
+		}
+		g.imm(a, v.Val)
+		g.extend(g.width(t), t.IsSigned())
+	case *ir.ConstBool:
+		if v.Val {
+			g.imm(a, 1)
+		} else {
+			g.imm(a, 0)
+		}
+	case *ir.ConstFloat:
+		g.imm(a, floatBits(v.Val, t))
+	case *ir.ConstNull:
+		g.imm(a, 0)
+	case *ir.LocalGet:
+		g.scalar(fp, g.local(v.LocalID), t)
+	case *ir.GlobalGet:
+		g.globalAddr(v.GlobalID)
+		g.scalar(a, 0, t)
+	case *ir.FieldGet, *ir.IndexGet:
+		if f, ok := v.(*ir.FieldGet); ok && f.Base.Type().Kind == ir.TypeArray && f.Field == "len" {
+			g.addr(f.Base)
+			g.imm(a, uint64(f.Base.Type().ArrayLen))
+			return
+		}
+		if f, ok := v.(*ir.FieldGet); ok && f.Base.Type().Kind == ir.TypeOptional && f.Field == "has_val" {
+			g.present(f.Base)
+			g.flag(notEqual)
+			return
+		}
+		g.addr(x)
+		g.scalar(a, 0, t)
+		if t.IsBigEndian() {
+			g.reverse(g.width(t))
+			g.extend(g.width(t), t.IsSigned())
+		}
+	case *ir.TagOf:
+		ty := v.Val.Type()
+		en := g.enums[ty.Name]
+		if en == nil {
+			g.fail("unknown enum %s", ty)
+		}
+		g.addr(v.Val)
+		g.load(a, a, 0, int(en.TagSize), (ir.Type{Kind: en.Repr}).IsSigned())
+	case *ir.MemLoad:
+		g.value(v.Addr)
+		g.scalar(a, int(v.Offset), ir.Type{Kind: v.Kind})
+	case *ir.MemEq:
+		g.value(v.A)
+		p := g.save(a)
+		g.value(v.B)
+		q := g.save(a)
+		g.value(v.Len)
+		g.mov(c, a)
+		g.reload(src, p)
+		g.reload(dst, q)
+		g.equalBytes()
+	case *ir.SliceLen:
+		if v.Slice.Type().Kind == ir.TypeArray {
+			g.addr(v.Slice)
+			g.imm(a, uint64(v.Slice.Type().ArrayLen))
+			return
+		}
+		g.addr(v.Slice)
+		g.load(a, a, 8, 8, false)
+	case *ir.SlicePtr:
+		g.addr(v.Slice)
+		if v.Slice.Type().Kind != ir.TypeArray {
+			g.load(a, a, 0, 8, false)
+		}
+	case *ir.Call, *ir.TryExpr:
+		off := g.tempValue(x)
+		g.scalar(fp, off, t)
+	case *ir.Cast:
+		if from := v.Src.Type(); from.Kind == ir.TypeEnum {
+			en := g.enums[from.Name]
+			if en == nil || en.HasPayload {
+				g.fail("cannot cast %s to %s", from, t)
+			}
+			repr := ir.Type{Kind: en.Repr}
+			g.value(&ir.TagOf{Val: v.Src, Ty: repr})
+			g.convert(repr, t)
+			return
+		}
+		g.value(v.Src)
+		g.convert(v.Src.Type(), t)
+	case *ir.Unary:
+		switch v.Op {
+		case "&", "&mut":
+			g.addr(v.Operand)
+			return
+		case "*":
+			g.value(v.Operand)
+			g.scalar(a, 0, t)
+			return
+		}
+		g.value(v.Operand)
+		switch v.Op {
+		case "-":
+			if t.IsFloat() {
+				g.imm(b, 1<<uint(g.width(t)*8-1))
+				g.bitwise("^")
+			} else {
+				g.negate(a)
+			}
+		case "+":
+			return
+		case "!":
+			g.test(a)
+			g.flag(equal)
+		case "~":
+			g.imm(b, math.MaxUint64)
+			g.bitwise("^")
+		default:
+			g.fail("unsupported unary %q", v.Op)
+		}
+		g.extend(g.width(t), t.IsSigned())
+	case *ir.Binary:
+		g.binary(v)
+	case *ir.MathUnary:
+		g.value(v.Arg)
+		g.floatUnary(v.Op, v.Ty)
+	case *ir.MathBinary:
+		g.operands(v.A, v.B)
+		g.floatBinary(v.Op, v.Ty)
+	default:
+		g.fail("unsupported expression %T", x)
+	}
+}
+
+// addr returns a pointer into the original place for writes and borrows.
+// For a computed aggregate it materializes a temporary in the current scope.
+func (g *compiler) addr(x ir.Expr) {
+	switch v := x.(type) {
+	case *ir.LocalGet:
+		g.lea(a, fp, g.local(v.LocalID))
+	case *ir.GlobalGet:
+		g.globalAddr(v.GlobalID)
+	case *ir.FieldGet:
+		// Match bindings come from three MIR projections with offsets
+		// computed by the frontend. The two intermediate types are
+		// synthetic and have no record definitions of their own.
+		if variant, ok := v.Base.(*ir.FieldGet); ok {
+			if payload, ok := variant.Base.(*ir.FieldGet); ok && payload.Field == "payload" && payload.Base.Type().Kind == ir.TypeEnum {
+				t := payload.Base.Type()
+				// The tag is followed by a union. Its alignment comes
+				// from the widest variant, including on a narrow match.
+				en := g.enums[t.Name]
+				if en == nil {
+					g.fail("unknown enum %s", t)
+				}
+				off := uint64(ir.AlignUp(en.TagSize, en.Align)) + uint64(variant.Offset) + uint64(v.Offset)
+				if off+uint64(g.size(v.Ty)) > uint64(g.size(t)) {
+					g.fail("invalid payload field %s.%s", t, v.Field)
+				}
+				g.addr(payload.Base)
+				g.lea(a, a, int(off))
+				return
+			}
+		}
+		g.fieldAddr(v.Base, v.Field)
+	case *ir.IndexGet:
+		g.indexAddr(v.Base, v.Index, v.CheckElided)
+	case *ir.Unary:
+		if v.Op != "*" {
+			g.fail("cannot take address of unary %q", v.Op)
+		}
+		g.value(v.Operand)
+	default:
+		p := g.tempValue(x)
+		g.lea(a, fp, p)
+	}
+}
+
+func isSlice(t ir.Type) bool { return t.Kind == ir.TypeSlice || t.Kind == ir.TypeStr }
+func pointer(t ir.Type) bool { return t.Kind == ir.TypeRef || t.Kind == ir.TypePtr }
+func (g *compiler) place(x ir.Expr) ir.Type {
+	t := x.Type()
+	if pointer(t) && t.Elem != nil {
+		g.value(x)
+		return *t.Elem
+	}
+	g.addr(x)
+	return t
+}
+func (g *compiler) field(t ir.Type, name string) ir.FieldLayout {
+	if t.Kind == ir.TypeResult && name == "err" {
+		return ir.FieldLayout{Name: name, Type: g.errorType(t)}
+	}
+	if t.Kind == ir.TypeResult && name == "val" && t.Elem != nil {
+		return ir.FieldLayout{Name: name, Type: *t.Elem, Offset: uint32(g.valueOffset(t))}
+	}
+	if t.Kind == ir.TypeOptional && name == "val" && t.Elem != nil {
+		offset, _ := g.optionalLayout(t)
+		return ir.FieldLayout{Name: name, Type: *t.Elem, Offset: uint32(offset)}
+	}
+	if isSlice(t) && (name == "len" || name == "ptr") {
+		var off uint32
+		if name == "len" {
+			off = 8
+		}
+		return ir.FieldLayout{Name: name, Offset: off, Type: ir.TyUsize, Size: 8}
+	}
+	if s := g.structs[t.Name]; s != nil {
+		for _, fld := range s.Fields {
+			if fld.Name == name {
+				if fld.BitWidth != 0 {
+					g.fail("bitfield %s.%s", s.Name, name)
+				}
+				return fld
+			}
+		}
+	}
+	g.fail("unknown field %s.%s", t, name)
+	return ir.FieldLayout{}
+}
+func (g *compiler) fieldAddr(base ir.Expr, name string) ir.Type {
+	fld := g.field(g.place(base), name)
+	g.lea(a, a, int(fld.Offset))
+	return fld.Type
+}
+
+func (g *compiler) bounds(base ir.Expr) (ptr, length int, elem ir.Type) {
+	t := g.place(base)
+	switch t.Kind {
+	case ir.TypeArray:
+		if t.Elem == nil {
+			g.fail("invalid array")
+		}
+		elem = *t.Elem
+		ptr = g.save(a)
+		g.imm(a, uint64(t.ArrayLen))
+		length = g.save(a)
+	case ir.TypeSlice, ir.TypeStr:
+		elem = ir.TyU8
+		if t.Elem != nil {
+			elem = *t.Elem
+		}
+		g.load(b, a, 8, 8, false)
+		g.load(a, a, 0, 8, false)
+		ptr = g.save(a)
+		length = g.save(b)
+	default:
+		g.fail("expected a slice or array, got %s", t)
+	}
+	return
+}
+func (g *compiler) indexAddr(base, index ir.Expr, elided bool) ir.Type {
+	ptr, n, el := g.bounds(base)
+	g.value(index)
+	if !elided {
+		g.reload(b, n)
+		g.cmp(a, b)
+		g.branch(aboveEq, &g.trap)
+	}
+	if stride := g.size(el); stride != 1 {
+		g.imm(b, uint64(stride))
+		g.mul(a, b)
+	}
+	g.reload(b, ptr)
+	g.add(a, b)
+	return el
+}
+func (g *compiler) subslice(v *ir.SliceSub, out int) {
+	ptr, n, el := g.bounds(v.Slice)
+	if v.Start != nil {
+		g.value(v.Start)
+	} else {
+		g.imm(a, 0)
+	}
+	lo := g.save(a)
+	if v.End != nil {
+		g.value(v.End)
+	} else {
+		g.reload(a, n)
+	}
+	g.reload(b, n)
+	g.cmp(a, b)
+	g.branch(above, &g.trap)
+	g.reload(b, lo)
+	g.cmp(a, b)
+	g.branch(below, &g.trap)
+	g.sub(a, b)
+	g.store(a, fp, out+8, 8)
+	if stride := g.size(el); stride != 1 {
+		g.imm(a, uint64(stride))
+		g.mul(b, a)
+	}
+	g.reload(a, ptr)
+	g.add(a, b)
+	g.store(a, fp, out, 8)
+}
+
+func (g *compiler) record(v *ir.StructLit, out int) {
+	s := g.structs[v.StructName]
+	if s == nil {
+		g.fail("unknown record %s", v.StructName)
+	}
+	g.clear(out, int(s.Size))
+	for _, fld := range s.Fields {
+		if !fld.HasDefault {
+			continue
+		}
+		pos := out + int(fld.Offset)
+		if len(fld.DefaultBytes) > 0 {
+			if len(fld.DefaultBytes) > int(fld.Size) {
+				g.fail("invalid default for %s", fld.Name)
+			}
+			g.lea(dst, fp, pos)
+			g.address(src, g.literal(string(fld.DefaultBytes)))
+			g.copyN(len(fld.DefaultBytes))
+		} else if fld.DefaultU64 != 0 {
+			g.imm(a, fld.DefaultU64)
+			if fld.Type.IsBigEndian() {
+				g.reverse(g.width(fld.Type))
+			}
+			g.store(a, fp, pos, g.width(fld.Type))
+		}
+	}
+	for _, init := range v.Fields {
+		fld := g.field(v.Type(), init.Name)
+		off := out + int(fld.Offset)
+		g.assign(init.Val, off, fld.Type)
+		if fld.Type.IsBigEndian() {
+			g.scalar(fp, off, fld.Type)
+			g.reverse(g.width(fld.Type))
+			g.store(a, fp, off, g.width(fld.Type))
+		}
+	}
+}
+func (g *compiler) variant(v *ir.MakeEnum, out int) {
+	en := g.enums[v.EnumName]
+	if en == nil {
+		g.fail("unknown enum %s", v.EnumName)
+	}
+	g.clear(out, int(en.Size))
+	g.imm(a, uint64(v.Tag))
+	g.store(a, fp, out, int(en.TagSize))
+	if len(v.Payload) == 0 {
+		return
+	}
+	desc, ok := en.ByName[v.Variant]
+	if !ok {
+		g.fail("unknown variant %s", v.Variant)
+	}
+	offset := int(ir.AlignUp(en.TagSize, en.Align))
+	for i, arg := range v.Payload {
+		var t ir.Type
+		switch {
+		case i < len(desc.PayloadTypes):
+			t = desc.PayloadTypes[i]
+		case i < len(desc.PayloadFields):
+			t = desc.PayloadFields[i].Type
+		default:
+			g.fail("unexpected payload for %s", v.Variant)
+		}
+		size, al := g.alignSize(t)
+		offset = round(offset, al)
+		if offset+size > int(en.Size) {
+			g.fail("invalid layout for %s", v.Variant)
+		}
+		g.assign(arg, out+offset, t)
+		offset += size
+	}
+}

@@ -1,4 +1,4 @@
-.PHONY: all build install vet test test-race doctor bootstrap fuzz-smoke cell-run clean
+.PHONY: all build install release vet test test-race doctor bootstrap fuzz-smoke cell-run clean
 
 GOWORK := off
 CGO_ENABLED ?= 0
@@ -15,6 +15,9 @@ build:
 install: build
 	@mkdir -p $(dir $(INSTALL_BIN))
 	install -m 0755 $(KUDA_BIN) $(INSTALL_BIN)
+
+release:
+	bash ./scripts/release_native.sh
 
 vet:
 	GOWORK=$(GOWORK) CGO_ENABLED=0 go vet ./...
