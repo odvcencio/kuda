@@ -1,7 +1,6 @@
 package js
 
 import (
-	_ "embed"
 	"fmt"
 	"strconv"
 	"strings"
@@ -9,9 +8,6 @@ import (
 	"github.com/odvcencio/kuda/emit/wasm32"
 	"github.com/odvcencio/kuda/ir"
 )
-
-//go:embed gpu_v2.js
-var gpuV2JS string
 
 // CapMask identifies which Plan 9 browser capability trees are active in a module.
 type CapMask uint8
@@ -181,7 +177,11 @@ func synthesizeCapBridgeJS(rawMod *ir.Module, iife bool) (string, []string, erro
 	}
 
 	if hasGPU {
-		w("%s", gpuV2JS)
+		gpuJS, err := emitGPUV2Core(false, false)
+		if err != nil {
+			return "", nil, err
+		}
+		w("%s", gpuJS)
 	}
 	w("%sfunction createCapBridge(cfg = {}) {", expPrefix)
 	w("  const doc = cfg.doc || globalThis.document;")
