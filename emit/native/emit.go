@@ -38,6 +38,7 @@ type compiler struct {
 	globals           map[int]*label
 	args              *label
 	disk              *label
+	descriptors       *label
 	trap              label
 	writes            [2]label
 	decimal           [2]label

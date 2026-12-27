@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/odvcencio/kuda/emit/c23"
+	"github.com/odvcencio/kuda/emit/native"
 	"github.com/odvcencio/kuda/frontend"
+	"github.com/odvcencio/kuda/ir"
 )
 
 func tool(t *testing.T, name string) string {
@@ -173,13 +175,9 @@ func checkFacts(t *testing.T, bin string) map[string]bool {
 	return seen
 }
 
-func TestPureKudaHype(t *testing.T) {
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		t.Skip("native FTLC ELF test")
-	}
-	const deck = "../examples/hype_video/deck.md"
-	t.Run("ParseDeck", func(t *testing.T) {
-		src := append(read(t, "deck.kd"), `
+func deckProgram(t *testing.T) []byte {
+	t.Helper()
+	return append(read(t, "deck.kd"), `
 func main() -> i32 uses /fs:ro {
     var buf: [6]u8
     let md = "# Song"
@@ -202,6 +200,36 @@ func main() -> i32 uses /fs:ro {
     return 0
 }
 `...)
+}
+
+func TestNativeDeck(t *testing.T) {
+	src := deckProgram(t)
+	m, ds, err := frontend.CompileForTarget("deck.kd", src, ir.TargetNative)
+	if err != nil || len(ds) != 0 {
+		t.Fatal(err, frontend.RenderDiagnostics(src, ds))
+	}
+	target, err := native.ParseTarget("host")
+	if err != nil {
+		t.Skip(err)
+	}
+	image, err := native.Emit(m, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(t.TempDir(), "deck"+target.ExeSuffix())
+	if err := os.WriteFile(bin, image.Image, 0700); err != nil {
+		t.Fatal(err)
+	}
+	run(t, bin, "../examples/hype_video/deck.md")
+}
+
+func TestPureKudaHype(t *testing.T) {
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+		t.Skip("native FTLC ELF test")
+	}
+	const deck = "../examples/hype_video/deck.md"
+	t.Run("ParseDeck", func(t *testing.T) {
+		src := deckProgram(t)
 		run(t, compileSource(t, t.TempDir(), src, false), deck)
 	})
 	for _, fibers := range []bool{true, false} {

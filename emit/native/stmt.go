@@ -284,7 +284,8 @@ func (g *compiler) returnValue(x ir.Expr, failed bool) {
 }
 func (g *compiler) propagate(v *ir.TryExpr, out int) {
 	operand, ret := v.Operand.Type(), g.fn.fn.Ret
-	if g.cleaning || operand.Kind != ir.TypeResult || ret.Kind != ir.TypeResult || !g.errorType(operand).Equal(g.errorType(ret)) {
+	fallible := ret.Kind == ir.TypeResult
+	if g.cleaning || operand.Kind != ir.TypeResult || (fallible && !g.errorType(operand).Equal(g.errorType(ret))) {
 		g.fail("unsupported propagation from %s to %s", operand, ret)
 	}
 	p := g.tempValue(v.Operand)
@@ -293,9 +294,15 @@ func (g *compiler) propagate(v *ir.TryExpr, out int) {
 	success := new(label)
 	g.test(a)
 	g.branch(equal, success)
-	g.store(a, fp, g.result, width)
-	g.cleanup(0, true)
-	g.jump(g.end)
+	if fallible {
+		g.store(a, fp, g.result, width)
+		g.cleanup(0, true)
+		g.jump(g.end)
+	} else {
+		// A non-fallible caller runs its error cleanups before trapping.
+		g.cleanup(0, true)
+		g.jump(&g.trap)
+	}
 	g.mark(success)
 	if n := g.size(v.Type()); n != 0 {
 		g.transfer(out, p+g.valueOffset(operand), n)
