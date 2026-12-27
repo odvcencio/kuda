@@ -23,8 +23,6 @@
   "type"
   "let"
   "var"
-  "mut"
-  "linear"
   "if"
   "else"
   "guard"
@@ -68,6 +66,8 @@
 
 (primitive_type) @type.builtin
 (type_identifier) @type
+(generic_type base: (identifier) @type)
+(generic_type base: (scoped_identifier name: (identifier) @type))
 (type_param name: (identifier) @type.parameter)
 (struct_decl name: (identifier) @type.definition)
 (enum_decl name: (identifier) @type.definition)
@@ -84,8 +84,12 @@
 (impl_method decl: (fn_decl name: (identifier) @function.method))
 (cap_method name: (identifier) @function.method)
 (call_expr callee: (identifier) @function.call)
-(attribute name: (identifier) @attribute)
+(attribute "@" @attribute name: (identifier) @attribute)
 (cap_path) @string.special.path
+[
+  "mut"
+  "linear"
+] @keyword.modifier
 (cap_mode) @keyword.modifier
 
 (param name: (identifier) @variable.parameter)
@@ -95,7 +99,7 @@
 (field_init name: (identifier) @property)
 (call_expr callee: (field_expr field: (identifier) @function.call))
 (enum_variant name: (identifier) @constant)
-(dot_enum_expr variant: (identifier) @constant)
+(dot_enum_expr "." @constant variant: (identifier) @constant)
 
 (int_literal) @number
 (float_literal) @number.float

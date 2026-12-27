@@ -41,7 +41,7 @@ impl Read for Packet {
 }
 
 capability Runner {
-    func exec_cmd(cmd: str) -> i32
+    exec_cmd(cmd: str) -> !i32
 }
 
 @realtime
@@ -127,7 +127,8 @@ func TestHighlightsAndTagsCompileAndCaptureV0110(t *testing.T) {
 		{"comment", "/* block comment */"},
 		{"keyword", "pkg"},
 		{"keyword", "import"},
-		{"keyword", "linear"},
+		{"keyword.modifier", "linear"},
+		{"keyword.modifier", "mut"},
 		{"keyword", "trait"},
 		{"keyword", "impl"},
 		{"keyword", "capability"},
@@ -157,15 +158,15 @@ func TestHighlightsAndTagsCompileAndCaptureV0110(t *testing.T) {
 		{"function.method", "read"},
 		{"function.method", "exec_cmd"},
 		{"function.call", "sin"},
-		{"attribute", "wire"},
-		{"attribute", "realtime"},
-		{"attribute", "deterministic"},
+		{"attribute", "@wire"},
+		{"attribute", "@realtime"},
+		{"attribute", "@deterministic"},
 		{"string.special.path", "/proc"},
 		{"keyword.modifier", "exec"},
 		{"keyword.modifier", "ro"},
 		{"variable.parameter", "v"},
 		{"constant", "Idle"},
-		{"constant", "Active"},
+		{"constant", ".Active"},
 		{"boolean", "true"},
 		{"boolean", "false"},
 		{"constant.builtin", "none"},
