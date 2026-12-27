@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/odvcencio/gotreesitter/taproot/diag"
 	"github.com/odvcencio/kuda/internal/mathcall"
@@ -875,6 +876,17 @@ func (c *checker) registerDeclarations() {
 			c.cf.FnMethodNames[fn] = sigName
 		}
 		targets, exportName, facts, attrNames := c.parseFnAttrs(fn.Attrs, sigName)
+		manual := fn.BenchName != "" && len(fn.Params) > 0
+		if fn.BenchName != "" {
+			attrNames = append(attrNames, "bench", "bench.name="+fn.BenchName)
+			if manual {
+				if len(fn.Params) != 1 || fn.Params[0].TypeRef.String() != "&mut Bench" {
+					c.errf(fn.Pos, "KD2040", "use (b: &mut Bench) or omit parameters", "invalid benchmark parameter")
+				}
+				attrNames = append(attrNames, "bench.context")
+			}
+		}
+
 		var params []ir.Local
 		if fn.Receiver != nil {
 			params = append(params, ir.Local{
@@ -887,11 +899,15 @@ func (c *checker) registerDeclarations() {
 			})
 		}
 		for _, p := range fn.Params {
+			paramType := ir.TyUsize
+			if !manual {
+				paramType = c.resolveType(p.TypeRef)
+			}
 			params = append(params, ir.Local{
 				ID:      len(params),
 				Name:    p.Name,
 				RawName: p.Name,
-				Type:    c.resolveType(p.TypeRef),
+				Type:    paramType,
 				IsParam: true,
 				Mutable: p.Mutable,
 			})
@@ -1021,7 +1037,30 @@ func (c *checker) parseFnAttrs(attrs []Attr, fnName string) (ir.Target, string, 
 			if len(a.Args) == 0 {
 				names = append(names, a.Name)
 			}
-		case "step":
+		case "step", "performance":
+			if a.Name == "performance" {
+				seen := map[string]bool{}
+				if len(a.Args) == 0 {
+					c.errf(a.Pos, "KD2040", "use @performance(p99 = 2ms, allocs = 0)", "empty performance budget")
+				}
+				for _, arg := range a.Args {
+					bad := seen[arg.Key] || arg.Op != "="
+					switch arg.Key {
+					case "p99":
+						d, err := time.ParseDuration(arg.Value)
+						bad = bad || err != nil || d <= 0
+					case "allocs":
+						_, err := strconv.ParseUint(arg.Value, 10, 64)
+						bad = bad || err != nil
+					default:
+						bad = true
+					}
+					if bad {
+						c.errf(arg.Pos, "KD2040", "use p99 = 2ms or allocs = 0", "invalid or duplicate @performance argument %s", arg.Key)
+					}
+					seen[arg.Key] = true
+				}
+			}
 			var parts []string
 			for _, arg := range a.Args {
 				if arg.Key != "" {
@@ -1031,9 +1070,9 @@ func (c *checker) parseFnAttrs(attrs []Attr, fnName string) (ir.Target, string, 
 				}
 			}
 			if len(parts) > 0 {
-				names = append(names, fmt.Sprintf("step(%s)", strings.Join(parts, ",")))
+				names = append(names, fmt.Sprintf("%s(%s)", a.Name, strings.Join(parts, ",")))
 			} else {
-				names = append(names, "step")
+				names = append(names, a.Name)
 			}
 		case "law", "equiv_to":
 			var parts []string
@@ -1492,6 +1531,7 @@ func (s *scope) hasMountedCap(need ir.UsesRow) bool {
 }
 
 type fnCheckCtx struct {
+	benchLoops   int
 	borrows      map[Expr]BorrowValue
 	globals      map[string]*BorrowBinding
 	sig          *FnSig
@@ -1567,6 +1607,9 @@ func (c *checker) checkFnBody(sig *FnSig, body *Block) {
 	}
 
 	c.checkBlock(ctx, body, sig.Ret)
+	if slices.Contains(sig.Attrs, "bench.context") && ctx.benchLoops != 1 {
+		c.errf(sig.Pos, "KD2040", "loop over the calibrated iteration count or omit the benchmark parameter", "explicit benchmark needs exactly one 0..%s.N loop", sig.Params[0].Name)
+	}
 	c.checkLinearScopeExit(root)
 
 	for callee := range ctx.callees {
@@ -1867,6 +1910,11 @@ func (c *checker) checkStmt(ctx *fnCheckCtx, st Stmt) {
 		c.checkBlock(ctx, s.Body, ir.TyVoid)
 
 	case *ForStmt:
+		if end, ok := s.End.(*FieldExpr); ok && ctx.sig != nil && benchField(ctx.sig.Params, ctx.sig.Attrs, end) == "N" {
+			if zero, ok := s.Start.(*IntLitExpr); ok && zero.Val == 0 && !s.Inclusive && !s.IsPar {
+				ctx.benchLoops++
+			}
+		}
 		sc := newScope(ctx.scope, ctx.curArena, ctx.arenaNameMap[ctx.curArena])
 		var itemTy ir.Type = ir.TyUsize
 		if s.IsRange {
@@ -2377,6 +2425,10 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 		ty = c.resolveType(ex.TypeRef)
 
 	case *FieldExpr:
+		if ctx != nil && ctx.sig != nil && benchField(ctx.sig.Params, ctx.sig.Attrs, ex) == "N" {
+			ty = ir.TyUsize
+			break
+		}
 		baseTy, baseDepth := c.checkExprWithDepth(ex.Target, ctx, ir.TyInvalid)
 		depth = baseDepth
 		if (baseTy.Kind == ir.TypeRef || baseTy.Kind == ir.TypePtr) && baseTy.Elem != nil {
@@ -2654,7 +2706,39 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 	return ty, depth
 }
 
+// The benchmark handle exists only in a harness. Its sole ABI argument is
+// the calibrated iteration count. Timer and consume operations lower to
+// private intrinsics, so ordinary user types named Bench remain untouched.
+func benchField(params []ir.Local, attrs []string, fe *FieldExpr) string {
+	id, ok := fe.Target.(*IdentExpr)
+	if ok && len(params) == 1 && params[0].Name == id.Name && slices.Contains(attrs, "bench.context") {
+		return fe.Field
+	}
+	return ""
+}
+
 func (c *checker) checkCallExpr(ex *CallExpr, ctx *fnCheckCtx, expected ir.Type) (ir.Type, int) {
+	if fe, ok := ex.Callee.(*FieldExpr); ok && ctx != nil && ctx.sig != nil {
+		if op := benchField(ctx.sig.Params, ctx.sig.Attrs, fe); op != "" {
+			n := 0
+			switch op {
+			case "ResetTimer", "StopTimer":
+			case "Consume":
+				n = 1
+			default:
+				c.errf(ex.Pos, "KD2040", "use ResetTimer, StopTimer or Consume", "unknown Bench method %s", op)
+			}
+			if len(ex.Args) != n {
+				c.errf(ex.Pos, "KD2040", "", "Bench.%s expects %d arguments", op, n)
+			}
+			for _, a := range ex.Args {
+				if c.checkExpr(a, ctx, ir.TyInvalid).Kind == ir.TypeVoid {
+					c.errf(ex.Pos, "KD2040", "", "Bench.Consume expects a value")
+				}
+			}
+			return ir.TyVoid, 0
+		}
+	}
 	// Method call syntax: target.method(args...)
 	if fe, ok := ex.Callee.(*FieldExpr); ok {
 		recvTy, recvDepth := c.checkExprWithDepth(fe.Target, ctx, ir.TyInvalid)

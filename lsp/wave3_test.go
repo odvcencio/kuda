@@ -139,7 +139,7 @@ func bench_sum() {}
 `
 	s := waveServer(t, map[string]string{"test.kd": src})
 	lenses := s.lensesLocked("test.kd")
-	if len(lenses) != 5 {
+	if len(lenses) != 6 {
 		t.Fatal(lenses)
 	}
 	cmd := lenses[0].Command
@@ -148,7 +148,7 @@ func bench_sum() {}
 		t.Fatal(e)
 	}
 	s.SetTrustedWorkspace(true)
-	for i, want := range []string{"passed", "failed", "passed", "passed", "unsupported"} {
+	for i, want := range []string{"passed", "failed", "passed", "passed", "passed", "passed"} {
 		result := request(t, s, "workspace/executeCommand", lenses[i].Command).(map[string]any)
 		if result["status"] != want {
 			t.Errorf("lens %d: %+v", i, result)
@@ -279,7 +279,7 @@ func TestWaveDeltaAndProfiles(t *testing.T) {
 	s := waveServer(t, map[string]string{"demo.kd": "pkg demo\nfunc hello() {}\n"})
 	for _, profile := range []string{"neovim", "helix", "vscode", "zed"} {
 		report, err := s.Probe(ProbeOptions{Client: profile, WorkspaceReady: true})
-		if err != nil || !report.StrictOK || len(report.Commands) != 4 {
+		if err != nil || !report.StrictOK || len(report.Commands) != 5 {
 			t.Fatal(profile, err, report)
 		}
 		for _, p := range report.Providers {

@@ -2,7 +2,7 @@
 
 > **Identity**: **Kuda** (`δ&` — *Delta Andromedae* in the M31 constellation), built with the `kuda` CLI over `.kd` source files — honoring Bell Labs / Lucent Technologies' Plan 9, Phil Winterbottom's **Alef** & **`acid`**, Inferno's **Limbo**, and Ken Thompson's **`8c`/`8a`** (see [`WHY_KUDA.md`](WHY_KUDA.md)).
 
-This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `24,885 B` GTSV3 blob, `1,084` states, `292` symbols, `GLR=0`, `0` external scanner tokens; clean-break Swift/Go `v0.10.0` surface with Go-style capitalization visibility, Swift `"""..."""` multi-line strings, Go grouped `import/const/var/let (...)`, and Go-style ASI), static type and Plan 9 capability system (`frontend/`, `ir/types.go`, `ir/mir.go`), build receipts (`ir/receipt.go`), scientific & legacy libraries (`std/sci/`, `std/decimal/`, `legacy/`), `.kdm` markup ([`KUDA_MARKUP.md`](KUDA_MARKUP.md)), permanent boundary invariants ([`ARCHITECTURE_INVARIANTS.md`](ARCHITECTURE_INVARIANTS.md), `KD7001`–`KD7004`), and four compilation targets (`c23`, `gopkg`, `wasm32`, `js`). External module dependencies resolve directly from published releases (`github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0`).
+This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `28,007 B` GTSV3 blob, `1,205` states, `328` symbols, `GLR=0`, `0` external scanner tokens; clean-break Swift/Go `v0.10.0` surface with Go-style capitalization visibility, Swift `"""..."""` multi-line strings, Go grouped `import/const/var/let (...)`, and Go-style ASI), static type and Plan 9 capability system (`frontend/`, `ir/types.go`, `ir/mir.go`), build receipts (`ir/receipt.go`), scientific & legacy libraries (`std/sci/`, `std/decimal/`, `legacy/`), `.kdm` markup ([`KUDA_MARKUP.md`](KUDA_MARKUP.md)), permanent boundary invariants ([`ARCHITECTURE_INVARIANTS.md`](ARCHITECTURE_INVARIANTS.md), `KD7001`–`KD7004`), and four compilation targets (`c23`, `gopkg`, `wasm32`, `js`). External module dependencies resolve directly from published releases (`github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0`).
 
 ---
 
@@ -54,7 +54,7 @@ import_dot_path = ident { "." ident } [ "." "{" ident { "," ident } [ "," ] "}" 
 
 annotated_item  = { attribute }
                   ( fn_decl | struct_decl | enum_decl | cap_decl | const_decl
-                  | global_decl | type_alias_decl | extern_decl | verify_decl | test_decl ) ;
+                  | global_decl | type_alias_decl | extern_decl | verify_decl | test_decl | bench_decl ) ;
 attribute       = "@" ident [ "(" [ attr_arg { "," attr_arg } [ "," ] ] ")" ] ;
 attr_arg        = ident ( "=" | "==" | "!=" | "<=" | "<" | ">=" | ">" ) ( ident | literal | cap_path )
                 | ident | literal | cap_path ;
@@ -79,6 +79,7 @@ enum_variant    = { attribute } ident [ "(" int_lit ")" | "(" type_list ")" | "{
 
 verify_decl     = "verify" ( string_lit | ident ) [ param_list ] [ uses_clause ] block ;
 test_decl       = "test"   ( string_lit | ident ) [ uses_clause ] block ;
+bench_decl      = "bench" string_lit [ "(" ident ":" "&" "mut" "Bench" ")" ] [ uses_clause ] block ;
 
 block           = "{" { stmt } [ non_block_expr ] "}" ;
 stmt            = let_stmt | var_stmt | guard_stmt | return_stmt | fail_stmt | defer_stmt | errdefer_stmt
@@ -365,6 +366,8 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 ---
 
 ## 7. Multi-Target Toolchain & CLI (`cmd/kuda`)
+
+[Testing and profiling](PROFILING.md) covers named benchmarks, `@bench`, `@performance`, `@realtime`, coverage, CPU profiles, allocation counters and regression checks. A named benchmark is a private entry. Its optional `&mut Bench` handle supplies the calibrated iteration count `N` and the methods `ResetTimer()`, `StopTimer()` and `Consume(value)`.
 
 ```text
 .kd Source ──► grammar/kuda.bin (24.5 KiB, GLR=0, taproot/walk + overlay)

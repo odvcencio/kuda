@@ -11,6 +11,8 @@ import (
 
 // Options configures the Kuda MCP 2025-03-26 server.
 type Options struct {
+	// AllowBenchmarks explicitly trusts the workspace to execute native code.
+	AllowBenchmarks bool
 	// Name identifies this server in initialize responses (default "kuda-mcp").
 	Name string
 	// Version identifies this server revision (default "0.1.0").

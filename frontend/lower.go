@@ -1284,6 +1284,9 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 	case *CastExpr:
 		return &ir.Cast{Src: l.lowerExpr(fc, ex.Value), DstTy: ty}
 	case *FieldExpr:
+		if benchField(fc.fn.Params, fc.fn.Attrs, ex) == "N" {
+			return &ir.LocalGet{LocalID: 0, Ty: ir.TyUsize}
+		}
 		// Lower `@at(Struct, addr).field` directly to MemLoad.
 		if intr, ok := ex.Target.(*IntrinsicExpr); ok && intr.Kind == "at" {
 			if sd, ok := l.cf.Structs[intr.TypeName]; ok {
@@ -1487,6 +1490,9 @@ func (l *lowerer) lowerCallExpr(fc *fnLowerCtx, ex *CallExpr, ty ir.Type) ir.Exp
 		args[i] = l.lowerExpr(fc, a)
 	}
 	if fe, ok := ex.Callee.(*FieldExpr); ok {
+		if op := benchField(fc.fn.Params, fc.fn.Attrs, fe); op != "" {
+			return &ir.Call{FuncName: "bench::" + op, Args: args, Ty: ir.TyVoid}
+		}
 		obj := l.lowerExpr(fc, fe.Target)
 		if (obj.Type().Kind == ir.TypeSlice || obj.Type().Kind == ir.TypeArray) && len(args) == 1 {
 			switch fe.Field {

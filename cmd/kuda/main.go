@@ -74,6 +74,8 @@ func run(args []string) int {
 		exitCode, err = cmdMIRI(rest)
 	case "fix":
 		exitCode, err = cmdFix(rest)
+	case "pprof":
+		err = cmdPprof(rest)
 	case "test":
 		exitCode, err = cmdTest(rest)
 	case "verify":
@@ -169,6 +171,11 @@ Commands:
   miri [--fn name] [--max-steps N] [--json] <file.kd>
                           Interpret Typed MIR with strict overflow, aliasing & enum checks (KD8001/KD8002)
   fix [--json] <file.kd>  Emit structured AutoFix repair suggestions for compiler & lint diagnostics
+  test --bench REGEX [--bench-time 100ms|100x] [--count N] [--target c23|gopkg|wasm32] [--deadline 2ms] [--json]
+                          Compare medians with --compare baseline.json --max-regression 5
+  test [--cover|--race|--cpuprofile FILE|--memprofile FILE] [--filter regex] <file|dir|./...>
+  run [--cpuprofile FILE|--memprofile FILE|--profile KIND=FILE] <file|project> [-- args...]
+  pprof [--top|--web|--list REGEX] [--diff BASE] FILE
   test [--filter regex] [--sim] [--seed N] [--runs N] [--faults ...] [--junit file.xml] [--json] [--locked] <dir|file|kuda.toml>
                           Merkle reverse-DAG tests, deterministic simulation (KD8004), JUnit XML & JSON reports
   verify [--emit-tla dir] [--emit-lean dir] [--mermaid-out dir] <file.kd>

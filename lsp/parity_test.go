@@ -64,7 +64,7 @@ func TestProviderParity(t *testing.T) {
 				methods = append(methods, "textDocument/semanticTokens/range")
 			}
 		case "executeCommandProvider":
-			if !reflect.DeepEqual(group["commands"], report.Commands) || len(report.Commands) != 4 {
+			if !reflect.DeepEqual(group["commands"], report.Commands) || len(report.Commands) != 5 {
 				t.Fatal(group, report.Commands)
 			}
 			methods = append(methods, "workspace/executeCommand")
@@ -335,7 +335,7 @@ func bench_sum() {}
 	for _, trusted := range []bool{false, true} {
 		c := openParity(t, src, trusted)
 		lenses := rpcResult[[]CodeLens](c, "textDocument/codeLens", c.at(0, 0))
-		want := map[string]string{"kuda.test.run": "passed", "kuda.test.sim": "passed", "kuda.test.verify": "passed", "kuda.test.bench": "unsupported"}
+		want := map[string]string{"kuda.test.run": "passed", "kuda.test.sim": "passed", "kuda.test.verify": "passed", "kuda.test.bench": "passed", "kuda.test.profile": "passed"}
 		seen := map[string]bool{}
 		const run = "workspace/executeCommand"
 		for _, lens := range lenses {
@@ -394,6 +394,19 @@ func TestEditorDependencies(t *testing.T) {
 		t.Fatal(manifest["main"])
 	}
 	js := read("extension.js")
+	var contributions struct {
+		Contributes struct {
+			Commands []struct{ Command string }
+		}
+	}
+	if err := json.Unmarshal(read("package.json"), &contributions); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range testCommands {
+		if !slices.ContainsFunc(contributions.Contributes.Commands, func(c struct{ Command string }) bool { return c.Command == command }) || !bytes.Contains(js, []byte("'"+command+"'")) {
+			t.Errorf("VS Code does not expose %s", command)
+		}
+	}
 	allowed := regexp.MustCompile(`^\s*['"](vscode|child_process|fs|path)['"]\s*$`)
 	for _, m := range regexp.MustCompile(`\brequire\s*\(([^)]*)\)`).FindAllSubmatch(js, -1) {
 		if !allowed.Match(m[1]) {

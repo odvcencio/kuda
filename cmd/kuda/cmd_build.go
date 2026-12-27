@@ -144,6 +144,13 @@ func prepareModuleForEmit(mod *ir.Module, opts emitPrepOptions) (emitPrepResult,
 	if mod == nil {
 		return res, fmt.Errorf("prepareModuleForEmit: nil module")
 	}
+	rt, err := verify.VerifyRealtime(mod)
+	if err != nil {
+		return res, err
+	}
+	if !rt.Passed {
+		return res, fmt.Errorf("%s", rt.Format())
+	}
 	preCT, err := verify.VerifyConstantTime(mod)
 	if err != nil {
 		return res, err

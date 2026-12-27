@@ -401,7 +401,7 @@ async function activate(context) {
     const info = await request('acid/inspect', { ...doc(editor.document), line: editor.selection.active.line + 1 });
     show(info.acidSummary || info);
   });
-  for (const id of ['kuda.test.run', 'kuda.test.sim', 'kuda.test.verify', 'kuda.test.bench']) {
+  for (const id of ['kuda.test.run', 'kuda.test.sim', 'kuda.test.verify', 'kuda.test.bench', 'kuda.test.profile']) {
     register(id, async argument => {
       if (!trusted()) return v.window.showWarningMessage('Kuda tests require workspace trust and kuda.workspace.trusted.');
       if (!argument) {
@@ -416,7 +416,13 @@ async function activate(context) {
         argument = (await v.window.showQuickPick(choices))?.argument;
         if (!argument) return;
       }
-      show(await request('workspace/executeCommand', { command: id, arguments: [argument] }));
+      const report = await request('workspace/executeCommand', { command: id, arguments: [argument] });
+      if (id === 'kuda.test.profile') refresh.fire();
+      if (id === 'kuda.test.profile' || id === 'kuda.test.bench') {
+        show(report.status.toUpperCase() + ' ' + report.summary);
+      } else {
+        show(report);
+      }
     });
   }
 }
