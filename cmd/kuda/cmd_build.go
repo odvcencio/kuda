@@ -22,6 +22,7 @@ import (
 	"github.com/odvcencio/kuda/emit/wasm32"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/ir"
+	"github.com/odvcencio/kuda/kdm"
 	"github.com/odvcencio/kuda/pkg"
 	"github.com/odvcencio/kuda/verify"
 )
@@ -37,6 +38,19 @@ func dirHasKDFiles(dir string) bool {
 		}
 	}
 	return false
+}
+
+// Resolve siblings and local imports consistently for build, check and run.
+// Keep missing paths intact for diagnostics and preserve standalone scripts.
+func enclosingPackage(path string) string {
+	if filepath.Ext(path) == ".kd" {
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			if _, _, ok := pkg.FindModuleRoot(path); ok {
+				return filepath.Dir(path)
+			}
+		}
+	}
+	return path
 }
 
 func isKudaProject(path string) bool {
@@ -266,6 +280,8 @@ func cmdBuild(args []string) error {
 	pureGoOnly := fs.Bool("purego", false, "emit pure-Go only package for --target=gopkg")
 	minifyJS := fs.Bool("minify", true, "minify ES2022 output for --target=js")
 	wasmBridge := fs.Bool("wasm-bridge", true, "synthesize Plan 9 Fid /nav+/dom+/gpu WASM bridge for --target=js")
+	browserRuntime := fs.Bool("browser-runtime", false, "emit the standalone ES module for GSXM, KGPU, navigation and live streams")
+	emitKD := fs.Bool("emit-kd", false, "lower a .kdm file to caller-buffer Kuda SSR functions")
 	navLoader := fs.Bool("nav-loader", false, "emit standalone < 1.5 KB managed navigation loader for --target=js")
 	iifeJS := fs.Bool("iife", false, "wrap JS output in a classic-script IIFE")
 	emitAttest := fs.Bool("attest", false, "emit SLSA v1.0 provenance (.slsa.json) and CycloneDX 1.5 SBOM (.cdx.json)")
@@ -312,6 +328,30 @@ func cmdBuild(args []string) error {
 	}
 	if useMultiPlatform && target != ir.TargetC23 && target != ir.TargetNative {
 		return fmt.Errorf("--platform/--cc only apply to c23 or native builds (got --target=%s)", target)
+	}
+
+	if *browserRuntime {
+		if len(pos) != 0 || target != ir.TargetJS || *emitKD || *navLoader {
+			return fmt.Errorf("--browser-runtime requires --target=js and no source")
+		}
+		if *outPath == "" {
+			*outPath = "boot.js"
+		}
+		return writeWebSource(*outPath, emitjs.BrowserRuntime())
+	}
+	if *emitKD {
+		if len(pos) != 1 || filepath.Ext(pos[0]) != ".kdm" || filepath.Ext(*outPath) != ".kd" {
+			return fmt.Errorf("--emit-kd requires one .kdm source and -o <file.kd>")
+		}
+		data, err := os.ReadFile(pos[0])
+		if err != nil {
+			return err
+		}
+		source, err := kdm.EmitKD(pos[0], data)
+		if err != nil {
+			return err
+		}
+		return writeWebSource(*outPath, source)
 	}
 
 	// Allow standalone `kuda build --target=js --nav-loader -o nav_loader.min.js` without an input file.
@@ -792,6 +832,13 @@ func buildJSModule(mod *ir.Module, inFile string, src []byte, proj *pkg.Project,
 		outPath, len(bundle.JS), len(bundle.Gzip), bundle.Capabilities,
 		float64(time.Since(t0).Microseconds())/1000.0, receiptPath, attestMsg)
 	return nil
+}
+
+func writeWebSource(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0644)
 }
 
 func buildJSNavLoader(outPath, receiptPath string, minify, _ bool) error {

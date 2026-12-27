@@ -87,6 +87,7 @@ func cmdRun(args []string) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
+	inFile = enclosingPackage(inFile)
 	if isKudaProject(inFile) {
 		mod, proj, cerr := compileProjectTarget(inFile, ir.TargetC23, *noCache)
 		if cerr != nil {

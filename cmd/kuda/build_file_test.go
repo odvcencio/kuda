@@ -26,6 +26,19 @@ func TestBuildModuleSourceFile(t *testing.T) {
 		}
 	}
 	file := filepath.Join(root, "nested", "main.kd")
+	t.Run("check", func(t *testing.T) {
+		if status, err := cmdCheck([]string{"--no-cache", file}); err != nil || status != 0 {
+			t.Fatalf("check exit %d: %v", status, err)
+		}
+	})
+	t.Run("run", func(t *testing.T) {
+		if _, err := exec.LookPath("ftlc"); err != nil {
+			t.Skip(err)
+		}
+		if status, err := cmdRun([]string{"--no-cache", file}); err != nil || status != 0 {
+			t.Fatalf("run exit %d: %v", status, err)
+		}
+	})
 	for _, target := range []string{"c23", "wasm32"} {
 		t.Run(target, func(t *testing.T) {
 			if target == "c23" {
@@ -113,4 +126,34 @@ func main() -> i32 uses /net:rw, /rand:ro { return Verify() }
 			t.Fatalf("%v: %s", err, log)
 		}
 	})
+}
+
+func TestStandaloneWebSources(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "hero.kdm")
+	if err := os.WriteFile(input, []byte("package demo\ncomponent Hero(name: str) { <h1>{name}</h1> }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"hero.kd", []string{"--emit-kd", input}, "func RenderHero("},
+		{"boot.js", []string{"--target=js", "--browser-runtime"}, "export function applyGSXM("},
+	} {
+		file := filepath.Join(dir, "gen", tc.name)
+		if err := cmdBuild(append(tc.args, "-o", file)); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(file)
+		if err != nil || !bytes.Contains(data, []byte(tc.want)) {
+			t.Fatalf("%s missing %q: %v", tc.name, tc.want, err)
+		}
+	}
+	for _, args := range [][]string{{"--emit-kd", "-o", input, input}, {"--browser-runtime", "--target=js", input}, {"--browser-runtime", "--target=c23"}} {
+		if err := cmdBuild(args); err == nil {
+			t.Fatalf("accepted conflicting build arguments %q", args)
+		}
+	}
 }

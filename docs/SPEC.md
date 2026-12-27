@@ -1338,3 +1338,48 @@ verify "hermetic_wal_heartbeat" (seed: u64) {
     }
 }
 ```
+
+### Native component rendering and browser islands
+
+Inside a package with a `kuda.toml` manifest, `kuda build`, `kuda check` and
+`kuda run` resolve a `.kd` file in the context of its directory. This includes
+sibling files, local imports and manifest capability checks. A missing source
+path remains an error. A source outside a project keeps standalone behavior.
+
+Use `kuda build --emit-kd -o views.kd views.kdm` to compile a checked markup
+file to Kuda source. Each component becomes a `RenderName` function. Pass a
+mutable output slice, CSRF token bytes, trusted default slot markup and the
+declared props in source order. The result is the byte count or `text.Bad()`.
+Discard partial output on error. Interpolated strings and dynamic attributes
+are escaped. The default slot accepts already rendered markup. Pass untrusted
+text through an interpolation instead. `StylesForName()` returns the checked
+CSS for the whole source file, including nested components. Include it once
+per file. Provide concrete prop types, including typed slices for loops.
+The generated source uses `std.text` and `x.web` and compiles with the C23
+backend. A file with local typed declarations can match enum payloads.
+
+Generate the standalone browser module with
+`kuda build --target=js --browser-runtime -o dist/boot.js`. Load it from
+a module script with `data-kor-boot`. It instantiates one `/client.wasm` with
+zero imports. The application exports memory and two functions.
+
+| Export | Arguments | Result |
+| --- | --- | --- |
+| `kor_event` | mutable state, i32 event kind, input bytes, mutable output | GSXM byte count, or zero for no patch |
+| `scene_frame` | mutable state, KSCN packet, mutable output | KGPU v2 byte count, or zero to skip |
+
+Each slice packs its pointer in the low 32 bits and byte count in the high
+32 bits. The bridge reserves 8 KiB of shared state, 56 KiB of input, 64 KiB
+for patches and 128 KiB for frames. The first 2 KiB of state belongs to the
+scene encoder. Event kinds 0 through 3 represent mount, delegated control,
+WebSocket text and SSE presence. WebSocket binary messages and Base64 SSE
+scene events carry KSCN. An empty packet requests a local transform update.
+
+A shared GSXM mailbox uses a `$name` island ID and the ordinary 24-byte
+header. Each operation begins its path with a subscriber element ID. The
+element must declare `data-kor-island` and a matching `data-kor-signal`.
+The runtime validates a mailbox before applying text, safe attribute or
+value changes. Partial navigations replace the title, marked metadata
+and main region. Mark an element with `data-kor-key` to retain it across
+compatible pages. `data-kor-native` leaves navigation or submission to the
+browser. Use `data-kor-prefetch` only for read-only, non-personal links.

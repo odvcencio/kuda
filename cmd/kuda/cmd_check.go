@@ -35,7 +35,7 @@ func cmdCheck(args []string) (int, error) {
 	}
 	target := "."
 	if len(pos) > 0 {
-		target = pos[0]
+		target = enclosingPackage(pos[0])
 	}
 
 	t0 := time.Now()
