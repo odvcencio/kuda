@@ -76,6 +76,30 @@ func main() -> i32 {
 	testExecutableTargets(t, mod)
 }
 
+func TestScalarExp2Targets(t *testing.T) {
+	const source = `pkg main
+func check(x: f32) -> i32 {
+    if math.f32_exp2_approx(x) != 8.0f32 { return 1 }
+    if math.f32_exp2_approx(-x) != 0.125f32 { return 2 }
+    let y = math.f32_exp2_approx(-x / 2.0f32)
+    if y < 0.3535533f32 || y > 0.3535535f32 { return 3 }
+    if math.f32_bits(math.f32_exp2_approx(-149.0f32)) != 1u32 { return 4 }
+    if math.f32_bits(math.f32_exp2_approx(-150.0f32)) != 0u32 { return 5 }
+    if math.f32_bits(math.f32_exp2_approx(128.0f32)) != 2139095040u32 { return 6 }
+    let z = math.f32_exp2_approx(math.f32_from_bits(2143289344u32))
+    if z == z { return 7 }
+    return 0
+}
+func main() -> i32 { return check(3.0f32) }
+`
+	mod, diags, err := frontend.Compile("exp2.kd", []byte(source))
+	if err != nil {
+		t.Fatal(frontend.RenderDiagnostics([]byte(source), diags))
+	}
+	mod.FuncByName("main").Pub = true
+	testExecutableTargets(t, mod)
+}
+
 func testExecutableTargets(t *testing.T, mod *ir.Module) {
 	t.Helper()
 	run := func(t *testing.T, cmd *exec.Cmd) {
