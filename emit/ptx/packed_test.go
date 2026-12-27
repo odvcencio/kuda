@@ -15,13 +15,14 @@ func centeredExpr(mask, shift uint64, zero float64) *ir.Binary {
 }
 
 func TestCenteredFieldBits(t *testing.T) {
+	var r reduction
 	// Check every supported field value with set bits outside the mask.
 	// Bitwise equality also catches a negative zero for the midpoint.
 	for width := 1; width <= 16; width++ {
 		mask := uint32(1)<<width - 1
 		zero := float32((mask + 1) / 2)
 		for shift := 0; shift < 32; shift++ {
-			f, ok := matchCentered(centeredExpr(uint64(mask), uint64(shift), float64(zero)))
+			f, ok := r.matchCentered(centeredExpr(uint64(mask), uint64(shift), float64(zero)))
 			if ok != (shift%16+width <= 16) {
 				t.Fatalf("width %d shift %d matched %v", width, shift, ok)
 			}
@@ -41,7 +42,7 @@ func TestCenteredFieldBits(t *testing.T) {
 		}
 	}
 	for _, x := range []*ir.Binary{centeredExpr(15, 32, 8), centeredExpr(15, 0, 7.5), centeredExpr(13, 4, 7), centeredExpr(131071, 0, 65536), centeredExpr(0, 0, 0)} {
-		if _, ok := matchCentered(x); ok {
+		if _, ok := r.matchCentered(x); ok {
 			t.Fatalf("unexpected match for %+v", x)
 		}
 	}

@@ -141,7 +141,7 @@ func (k *kernel) value(expr ir.Expr) (string, error) {
 		}
 	case *ir.Binary:
 		if k.row != nil {
-			if f, ok := matchCentered(x); ok {
+			if f, ok := k.row.matchCentered(x); ok {
 				return k.row.unpack(k, f)
 			}
 		}

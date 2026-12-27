@@ -244,7 +244,7 @@ func cmdBuild(args []string) error {
 	receiptPath := fs.String("receipt", "", "optional .kdreceipt.json output path")
 	debug := debugFlag(fs)
 	optLevel := fs.String("opt", "", "C23 optimization level (default -O3, -O0 with --debug)")
-	ptxSplitRows := fs.Bool("ptx-split-rows", false, "also emit two-stage PTX row argmax for wide inputs")
+	ptxSplitRows := fs.Bool("ptx-split-rows", false, "also emit split PTX row argmax and fast column-major sums")
 	ptxBlockRows := fs.Bool("ptx-block-rows", false, "also emit a 256-thread block per @fastmath PTX row sum")
 	ptxRows := fs.Bool("ptx-rows", false, "also emit row-batched PTX entries for block reductions with a map")
 	ptxGroups := fs.Int("ptx-groups", 0, "also emit grouped PTX kernels for up to N jobs (1..32)")

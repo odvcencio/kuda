@@ -32,7 +32,7 @@ type Options struct {
 	Groups    int  // number of descriptors for _grouped entries, or zero
 	Rows      bool // also emit _rows entries for block reductions with a map
 	BlockRows bool // also emit 256-thread _block entries for @fastmath row sums
-	SplitRows bool // also emit _parts and _finish entries for row argmax
+	SplitRows bool // also split row argmax and fast column-major sums
 }
 
 // EmitWithOptions preserves the ordinary entry points and checks all
@@ -86,6 +86,23 @@ func EmitWithOptions(mod *ir.Module, target string, opt Options) (string, error)
 				return "", err
 			}
 			if err := extra("_finish", newArgmaxPlan(argmaxFinish), 0); err != nil {
+				return "", err
+			}
+		}
+		if row, ok := k.grouped.(*reduction); opt.SplitRows && ok && row.columns != nil {
+			if err := extra("_parts", &columnParts{row, k}, 0); err != nil {
+				return "", err
+			}
+			if row.canPackColumns() {
+				packed, err := row.packColumns(k)
+				if err != nil {
+					return "", fmt.Errorf("ptx: %s packed columns: %w", name, err)
+				}
+				if err := extra("_parts8", packed, 0); err != nil {
+					return "", err
+				}
+			}
+			if err := extra("_finish", newColumnFinish(), 0); err != nil {
 				return "", err
 			}
 		}

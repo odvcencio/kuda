@@ -22,6 +22,10 @@ type reduction struct {
 	mapArguments
 	schedule                  rowSchedule
 	finish                    string
+	columns                   []ir.Stmt // splittable column-major sum
+	packable                  bool      // all field offsets repeat within eight rows
+	packed                    bool
+	lane                      int
 	row, col, bound, sum, dst int
 	maxStride                 uint32
 	inputs                    map[int]*rowInput
@@ -29,6 +33,7 @@ type reduction struct {
 	words                     map[int]string
 	regs, fields              int
 	upper                     map[string]string
+	shiftMax                  map[string]shiftBound
 }
 
 func localID(expr ir.Expr) int {
@@ -58,6 +63,7 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 	}
 	r := &reduction{
 		schedule: schedule,
+		packable: true,
 		row:      outer.ItemID, col: inner.ItemID, bound: localID(length.Slice), sum: init.LocalID, dst: localID(end.Slice),
 		inputs: map[int]*rowInput{}, indices: map[int]rowIndex{}, words: map[int]string{},
 	}
@@ -113,7 +119,7 @@ func (k *kernel) emitReduction(mod *ir.Module, out *strings.Builder, outer *ir.F
 	if err := r.reduceBody(k, inner.Body); err != nil {
 		return err
 	}
-	if err := r.prepareResult(k, outer.Body[2:]); err != nil {
+	if err := r.prepareResult(k, outer.Body[2:], inner.Body); err != nil {
 		return err
 	}
 	r.writeKernel(k, out, 0)
@@ -200,7 +206,7 @@ func (r *reduction) reduceBody(k *kernel, body []ir.Stmt) error {
 // Only the accumulator and scalar parameters cross the column loop.
 // The final map can use extra row-sized buffers. A matrix or column
 // vector cannot double as a row buffer because its extent is different.
-func (r *reduction) prepareResult(k *kernel, body []ir.Stmt) error {
+func (r *reduction) prepareResult(k *kernel, body, columns []ir.Stmt) error {
 	result := &kernel{fn: k.fn, index: r.row, floats: k.floats,
 		slices: map[int]buffer{r.dst: {stride: 4, writable: true}},
 		values: map[int]string{r.sum: "%sum"},
@@ -228,6 +234,16 @@ func (r *reduction) prepareResult(k *kernel, body []ir.Stmt) error {
 		if store, ok := body[0].(*ir.IndexSet); ok && localID(store.Base) == r.dst && localID(store.Index) == r.row &&
 			localID(store.Val) == r.sum && store.Val.Type().Kind == ir.TypeF32 {
 			r.finish = "    st.global.f32 [%dst], %sum;\n"
+			// Reordering is permitted only for fast reductions. Partial
+			// outputs cannot carry extra stores or a result transform.
+			if r.schedule == warpRow {
+				for _, input := range r.inputs {
+					if input.index.columnMajor {
+						r.columns = columns
+						break
+					}
+				}
+			}
 			return nil
 		}
 	}
@@ -254,6 +270,21 @@ func (r *reduction) prepareResult(k *kernel, body []ir.Stmt) error {
 	return nil
 }
 
+func (r *reduction) writeBodyRegisters(k *kernel, out *strings.Builder) {
+	fmt.Fprintf(out, "    .reg .b64 %%base<%d>, %%addr<%d>;\n", len(k.fn.Params), len(k.fn.Params))
+	if k.floats > 0 {
+		fmt.Fprintf(out, "    .reg .f32 %%f<%d>;\n", k.floats)
+	}
+	if r.regs > 0 {
+		fmt.Fprintf(out, "    .reg .b32 %%u<%d>;\n", r.regs)
+	}
+}
+
+// %wide holds the product of rows and columns.
+func (r *reduction) writeSizeGuard(out *strings.Builder) {
+	fmt.Fprintf(out, "    setp.gt.u64 %%p, %%wide, %d;\n    @%%p bra kd_end;\n", uint64(math.MaxUint64)/uint64(r.maxStride))
+}
+
 func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
 	r.writeParameters(out, groups)
 	threads := 128
@@ -267,13 +298,7 @@ func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
     .reg .b64 %row64, %wide, %flat, %start, %offset, %dst;
     .reg .f32 %sum, %other;
 `)
-	fmt.Fprintf(out, "    .reg .b64 %%base<%d>, %%addr<%d>;\n", len(k.fn.Params), len(k.fn.Params))
-	if k.floats > 0 {
-		fmt.Fprintf(out, "    .reg .f32 %%f<%d>;\n", k.floats)
-	}
-	if r.regs > 0 {
-		fmt.Fprintf(out, "    .reg .b32 %%u<%d>;\n", r.regs)
-	}
+	r.writeBodyRegisters(k, out)
 	if r.schedule == blockRow {
 		out.WriteString(`    .reg .b64 %scratch, %partial, %source;
     .shared .align 4 .b8 kd_sums[32];
@@ -311,7 +336,7 @@ func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
     ld.param.u32 %%cols, [%s];
     mul.wide.u32 %%wide, %%rows, %%cols;
 `, param(len(k.fn.Params)), param(len(k.fn.Params)+1))
-	fmt.Fprintf(out, "    setp.gt.u64 %%p, %%wide, %d;\n    @%%p bra kd_end;\n", uint64(math.MaxUint64)/uint64(r.maxStride))
+	r.writeSizeGuard(out)
 	for _, p := range k.fn.Params {
 		a := r.args[p.ID]
 		fmt.Fprintf(out, "    ld.param.%s %s, [%s];\n", a.kind, a.reg, param(p.ID))

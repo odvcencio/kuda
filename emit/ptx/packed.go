@@ -18,7 +18,7 @@ type centeredField struct {
 	mask, exponent, offset uint32
 }
 
-func matchCentered(x *ir.Binary) (centeredField, bool) {
+func (r *reduction) matchCentered(x *ir.Binary) (centeredField, bool) {
 	if x.Op != "-" {
 		return centeredField{}, false
 	}
@@ -41,11 +41,17 @@ func matchCentered(x *ir.Binary) (centeredField, bool) {
 	word := and.Left
 	var shift uint32
 	if shr, ok := word.(*ir.Binary); ok && shr.Op == ">>" {
-		n, ok := shr.Right.(*ir.ConstInt)
-		if !ok || shr.Ty.Kind != ir.TypeU32 || n.Ty.Kind != ir.TypeU32 || n.Val >= 32 {
+		if shr.Ty.Kind != ir.TypeU32 || shr.Right == nil || shr.Right.Type().Kind != ir.TypeU32 {
 			return centeredField{}, false
 		}
-		word, shift = shr.Left, uint32(n.Val)
+		if n, ok := shr.Right.(*ir.ConstInt); ok && n.Val < 32 {
+			shift = uint32(n.Val)
+		} else if bound := r.shiftMax[r.words[localID(shr.Right)]]; bound.exact {
+			shift = bound.max
+		} else {
+			return centeredField{}, false
+		}
+		word = shr.Left
 	}
 	pos := shift % 16
 	if int(pos)+bits.Len32(uint32(c.Val)) > 16 {
