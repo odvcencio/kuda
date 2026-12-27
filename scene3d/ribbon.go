@@ -46,7 +46,7 @@ func (c Camera) WriteRibbon(dst []Vertex, points []gfx3d.Vec3f, viewportHeight u
 		return dot(right), dot(up), dot(forward)
 	}
 	n := 0
-	var bx, by, bz, lastX, lastY float64
+	var bx, by, bz, lastX, lastY, lastDX, lastDY float64
 	connected := false
 	for i, b := range points {
 		ax, ay, az := bx, by, bz
@@ -67,7 +67,10 @@ func (c Camera) WriteRibbon(dst []Vertex, points []gfx3d.Vec3f, viewportHeight u
 		if az != bz {
 			t0, t1 = (start-az)/(bz-az), (end-az)/(bz-az)
 		}
-		dx, dy := bx*az-ax*bz, by*az-ay*bz
+		// Round both products before subtracting. Fusing only one leaves
+		// a spurious tangent for points on the same viewing ray.
+		dx := float64(bx*az) - float64(ax*bz)
+		dy := float64(by*az) - float64(ay*bz)
 		length := math.Sqrt(dx*dx + dy*dy)
 		if length == 0 || t0 >= t1 {
 			continue
@@ -92,12 +95,15 @@ func (c Camera) WriteRibbon(dst []Vertex, points []gfx3d.Vec3f, viewportHeight u
 		}
 		// Share the bisector at bends. Split at reversals instead of
 		// stretching a join or twisting the triangles across the path.
-		cos := lastX*sx + lastY*sy
-		join = join && t0 == 0 && cos >= 0
+		// Classify the turn before normalizing. Dividing perpendicular
+		// tangents by different lengths can round their dot product below
+		// zero. Round both products independently to preserve cancellation.
+		join = join && t0 == 0 && float64(lastDX*dx)+float64(lastDY*dy) >= 0
 		x, y := sx, sy
 		if join {
 			// Project the miter onto each segment normal at unit length.
 			// Splitting turns beyond 90 degrees bounds its length by sqrt(2).
+			cos := max(0, lastX*sx+lastY*sy)
 			x, y = (sx+lastX)/(1+cos), (sy+lastY)/(1+cos)
 		}
 		l0, r0 := edges(t0, start, x, y)
@@ -108,7 +114,7 @@ func (c Camera) WriteRibbon(dst []Vertex, points []gfx3d.Vec3f, viewportHeight u
 		dst[n], dst[n+1], dst[n+2] = l0, r0, r1
 		dst[n+3], dst[n+4], dst[n+5] = l0, r1, l1
 		n += 6
-		lastX, lastY, connected = sx, sy, t1 == 1
+		lastX, lastY, lastDX, lastDY, connected = sx, sy, dx, dy, t1 == 1
 	}
 	clear(dst[n:])
 	return n, nil
