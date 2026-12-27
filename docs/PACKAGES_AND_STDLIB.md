@@ -199,6 +199,27 @@ unchanged and return `false`. Use `gfx3d.Quat64FromTo(from, to, weight)` for
 a single joint. Its weight selects a fraction of the angle between the
 two directions.
 
+Use `gfx3d.SolveTwoBoneOutsideCapsule` to keep the end joint clear of a
+moving obstacle. Build the capsule from the current world positions on the
+other body. Include room for the hand in the radius.
+
+```go
+wall := gfx3d.Capsule{Start: chest, End: neck, Radius: .22}
+first, second, ok := gfx3d.SolveTwoBoneOutsideCapsule(shoulder, elbow, wrist, goal, wall)
+```
+
+Apply both rotations in the same order as above. Clearance acts on the
+blended, reach-limited wrist position. It can slide along the reach sphere
+or change the bend to clear the obstacle. The elbow and links have no
+collision constraints. At the centerline the pole or animated bend chooses
+the side of the correction. Coincident capsule endpoints define a sphere.
+
+Zero radius gives the ordinary solve. At zero weight only a penetrating
+wrist moves, so a released hand can clear a moving surface without pulling
+toward the old target. A clear wrist at zero weight, negative weight or
+radius, nonfinite inputs, or an obstacle enclosing every reachable point
+returns two identities and `false`.
+
 Use `gfx3d.Quat64FromToLimited(from, to, maxAngle, weight)` to bound a
 joint's turn from its animated direction. Both directions must use the same
 coordinate space. The cap is in radians and applies before the weight.

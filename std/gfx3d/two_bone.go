@@ -27,8 +27,12 @@ type TwoBoneTarget struct {
 // just inside the folded and straight limits (1e-4 world units). Nonpositive
 // weights, degenerate chains and invalid inputs return two identities and false.
 func SolveTwoBone(root, mid, end [3]float64, goal TwoBoneTarget) (rootDelta, midDelta Quat64, ok bool) {
+	return solveTwoBone(root, mid, end, goal, nil)
+}
+
+func solveTwoBone(root, mid, end [3]float64, goal TwoBoneTarget, obstacle *reachCapsule) (rootDelta, midDelta Quat64, ok bool) {
 	id := Quat64{W: 1}
-	if !(goal.Weight > 0) || math.IsInf(goal.Weight, 0) {
+	if !(goal.Weight > 0 || obstacle != nil && goal.Weight == 0) || math.IsInf(goal.Weight, 0) {
 		return id, id, false
 	}
 	w := min(goal.Weight, 1)
@@ -42,6 +46,10 @@ func SolveTwoBone(root, mid, end [3]float64, goal TwoBoneTarget) (rootDelta, mid
 	}
 	reach := c.add(vec3d(goal.Target).sub(c).scale(w)).sub(a)
 	d := reach.length()
+	if obstacle != nil && d < directionEpsilon && !obstacle.clear(reach) {
+		// A folded end inside the obstacle still needs a way out.
+		reach, d = upper.scale(low/l1), low
+	}
 	if !(d >= directionEpsilon) || math.IsInf(d, 0) {
 		return id, id, false
 	}
@@ -53,7 +61,18 @@ func SolveTwoBone(root, mid, end [3]float64, goal TwoBoneTarget) (rootDelta, mid
 		if !(v.dot(v) < math.Inf(1)) {
 			return id, id, false
 		}
-	} else {
+	}
+	if obstacle != nil {
+		preferred := upper
+		if goal.Pole != nil && v.length() >= directionEpsilon {
+			preferred = v
+		}
+		u, d, ok = obstacle.resolve(u, d, low, high, preferred)
+		if !ok {
+			return id, id, false
+		}
+	}
+	if goal.Pole == nil {
 		v = upper
 		line := c.sub(a)
 		if length := line.length(); length > 0 {
