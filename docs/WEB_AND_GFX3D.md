@@ -820,8 +820,9 @@ if err != nil {
 Each row starts at the left edge and rows run from top to bottom. Supply
 exactly `4 * Width * Height` bytes of straight-alpha RGBA, without row
 padding. For a PNG, decode to tightly packed `image.NRGBA` pixels first.
-Both dimensions must be between 1 and 8192. The first frame must fit
-the KGPU v2 limits including geometry, commands and all distinct images.
+Both dimensions must be between 1 and 8192. By default, the first frame
+must fit the KGPU v2 limits including geometry, commands and all distinct
+images.
 
 UV (0, 0) samples the top left. By default, the plan samples one level with
 linear filtering and clamp-to-edge addressing. The `rgba8unorm-srgb` view decodes RGB to
@@ -866,8 +867,58 @@ texel per axis. You can stop early. The plan copies each supplied level
 using the same packed sRGB and straight-alpha format as the base. It
 uploads each level once per epoch and blends linearly within and between
 levels. Omit a key for a single-level image. Kuda generates no extra levels.
-All uploads, including their commands and alignment, share the setup
-frame budget with the meshes.
+
+#### Stage large texture sets before the first draw
+
+For example, a 2048 × 4096 texture with all 13 levels and 22 separate
+1024 × 1024 textures need about 131 MiB. Set a budget for the plan's
+pixel copies and call `PrepareTextures` once per epoch.
+
+```go
+opts.TextureStagingBytes = 160 << 20
+plan, err := scene3d.BuildBrowserPlanV2WithMipmaps(s, caps, opts, mipmaps)
+if err != nil {
+    return err
+}
+player, err := gfx3d.NewBrowserWGPUPlayer(device, ctx, format,
+    plan.Manifest, gfx3d.DeviceLimits{})
+if err != nil {
+    return err
+}
+defer player.Close()
+next, err := plan.PrepareTextures(1, epoch, player.Replay)
+if err != nil {
+    return err
+}
+frame, err := plan.Frame(next, epoch)
+if err != nil {
+    return err
+}
+_, err = player.Replay(frame)
+return err
+```
+
+The budget includes each distinct image, its supplied mipmaps and the
+white fallback texel if needed. Each complete image chain must fit a
+64 MiB packet with its commands and alignment. The first draw's geometry,
+bindings and other setup still have their own 64 MiB limit. Zero keeps
+the original single-frame setup.
+
+The plan sends the example images in three submissions on the same
+queue, without acquiring a surface or waiting for a display refresh.
+The first draw presents the complete scene. Later draws reuse the textures.
+Calling `PrepareTextures` for an already prepared epoch consumes no IDs.
+
+For a transient error, call `PrepareTextures` again with the returned ID,
+the same epoch and the same player's `Replay` method. Successful batches
+stay resident. To start over, increase the epoch and keep IDs increasing.
+The first successful batch in a new epoch retires the old resources.
+Close the player if you abandon a partial upload.
+
+At the graph level, `GraphManifest.WithTextureUploads` seals the ordered
+handles, dimensions and mip counts in a new manifest. Only that manifest
+accepts the corresponding pass-free upload packets. Replay checks every
+level and requires all declared images before executing a render pass.
 
 #### Describe an indexed, instanced mesh
 

@@ -340,6 +340,7 @@ type GraphManifest struct {
 	shaders       map[uint32][32]byte
 	pipelines     map[uint32]PipelineDescriptor
 	webGPUVersion uint32
+	uploads       []TextureUploadV2
 }
 
 func (m *GraphManifest) valid() bool {
@@ -547,6 +548,9 @@ func (cg *CompiledGraph) EncodeFrameV2(enc *GPUCommandEncoderV2, m *GraphManifes
 		opts.Pipelines = append(opts.Pipelines, p)
 	}
 	expected, err := cg.BuildManifest(opts)
+	if err == nil && len(m.uploads) != 0 {
+		expected, err = expected.WithTextureUploads(m.uploads)
+	}
 	if err != nil || expected.Digest != m.Digest {
 		return nil, fmt.Errorf("graph does not match manifest")
 	}
