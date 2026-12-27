@@ -216,7 +216,7 @@ func loadProjectWithTests(dirOrManifest string, includeTests bool) (*Project, er
 		var imports []string
 		for _, astFile := range lp.ASTs {
 			for _, imp := range astFile.Imports {
-				depName, depDir, depRoot, depStd, depManifest, ok, rerr := resolveImportTarget(imp, name, dir, modRoot, m, manifest, rootDir)
+				depName, depDir, depRoot, canonDepPkg, depStd, depManifest, ok, rerr := resolveImportTarget(imp, name, dir, modRoot, m, manifest, rootDir)
 				if rerr != nil {
 					return rerr
 				}
@@ -224,7 +224,17 @@ func loadProjectWithTests(dirOrManifest string, includeTests bool) (*Project, er
 					continue
 				}
 				if !depStd {
+					canonImporter := canonicalPkgName(modRoot, dir, m, name)
 					if ierr := checkInternalVisibility(name, depName); ierr != nil {
+						return ierr
+					}
+					if ierr := checkInternalVisibility(name, canonDepPkg); ierr != nil {
+						return ierr
+					}
+					if ierr := checkInternalVisibility(canonImporter, depName); ierr != nil {
+						return ierr
+					}
+					if ierr := checkInternalVisibility(canonImporter, canonDepPkg); ierr != nil {
 						return ierr
 					}
 				}
@@ -502,15 +512,60 @@ func isCompilerPseudoImport(p string) bool {
 	return false
 }
 
+func canonicalPkgName(modRoot, dir string, m *Manifest, fallback string) string {
+	if m == nil || modRoot == "" || dir == "" {
+		return fallback
+	}
+	realRoot, err := filepath.EvalSymlinks(modRoot)
+	if err != nil {
+		return fallback
+	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return fallback
+	}
+	rel, err := filepath.Rel(realRoot, realDir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fallback
+	}
+	if rel == "." || rel == "" {
+		return m.Package.Name
+	}
+	return m.Package.Name + "." + strings.ReplaceAll(filepath.ToSlash(rel), "/", ".")
+}
+
+func validateContainedDir(modRoot, targetDir string, m *Manifest, importPath, curPkg string) (realRoot, realTarget, canonicalPkg string, err error) {
+	realRoot, err = filepath.EvalSymlinks(modRoot)
+	if err != nil {
+		return "", "", "", fmt.Errorf("KD5003: resolve module root %s for import %q from %s: %w", modRoot, importPath, curPkg, err)
+	}
+	realTarget, err = filepath.EvalSymlinks(targetDir)
+	if err != nil {
+		return "", "", "", fmt.Errorf("KD5003: resolve imported package %q from %s at %s: %w", importPath, curPkg, targetDir, err)
+	}
+	rel, rerr := filepath.Rel(realRoot, realTarget)
+	if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", "", "", fmt.Errorf("KD5003: imported package %q from %s escapes module root %s via symlink", importPath, curPkg, modRoot)
+	}
+	if m != nil && m.Package.Name != "" {
+		if rel == "." || rel == "" {
+			canonicalPkg = m.Package.Name
+		} else {
+			canonicalPkg = m.Package.Name + "." + strings.ReplaceAll(filepath.ToSlash(rel), "/", ".")
+		}
+	}
+	return realRoot, realTarget, canonicalPkg, nil
+}
+
 func resolveImportTarget(
 	imp *frontend.ImportDecl,
 	curPkg, curDir, curModRoot string,
 	curManifest, rootManifest *Manifest,
 	rootDir string,
-) (depName, depDir, depRoot string, isStd bool, depManifest *Manifest, ok bool, err error) {
+) (depName, depDir, depRoot, canonDepPkg string, isStd bool, depManifest *Manifest, ok bool, err error) {
 	p := strings.TrimSpace(imp.Path)
 	if p == "" {
-		return "", "", "", false, nil, false, nil
+		return "", "", "", "", false, nil, false, nil
 	}
 	pNorm := strings.ReplaceAll(p, "::", ".")
 
@@ -521,13 +576,13 @@ func resolveImportTarget(
 			mod = mod[:idx]
 		}
 		if mod == "simd" {
-			return "", "", "", false, nil, false, nil
+			return "", "", "", "", false, nil, false, nil
 		}
 		stdName := "std." + mod
 		if _, found := stdlib.Source(mod); found {
-			return stdName, "", "", true, nil, true, nil
+			return stdName, "", "", stdName, true, nil, true, nil
 		}
-		return "", "", "", false, nil, false, fmt.Errorf("KD5002: unknown stdlib module %q imported by %s", p, curPkg)
+		return "", "", "", "", false, nil, false, fmt.Errorf("KD5002: unknown stdlib module %q imported by %s", p, curPkg)
 	}
 
 	// 2. Reject quoted relative imports (`import "../foo"` / `import "./foo"`).
@@ -536,7 +591,7 @@ func resolveImportTarget(
 		if rootManifest != nil && rootManifest.Package.Name != "" {
 			modExample = rootManifest.Package.Name
 		}
-		return "", "", "", false, nil, false, fmt.Errorf("KD5003: relative quoted import %q from %s is not supported; use module-rooted dotted imports (e.g. import %s.<pkg>)", p, curPkg, modExample)
+		return "", "", "", "", false, nil, false, fmt.Errorf("KD5003: relative quoted import %q from %s is not supported; use module-rooted dotted imports (e.g. import %s.<pkg>)", p, curPkg, modExample)
 	}
 
 	// 3. Explicit `[dependencies]` lookup (current module manifest first, then root manifest).
@@ -546,13 +601,13 @@ func resolveImportTarget(
 		rootName = pNorm[:idx]
 		subSegs = strings.Split(pNorm[idx+1:], ".")
 	}
-	lookupDep := func(m *Manifest, baseDir string) (string, string, *Manifest, bool, error) {
+	lookupDep := func(m *Manifest, baseDir string) (string, string, string, *Manifest, bool, error) {
 		if m == nil {
-			return "", "", nil, false, nil
+			return "", "", "", nil, false, nil
 		}
 		dep, found := m.Dependencies[rootName]
 		if !found || dep.Path == "" {
-			return "", "", nil, false, nil
+			return "", "", "", nil, false, nil
 		}
 		depModRoot := dep.Path
 		if !filepath.IsAbs(depModRoot) {
@@ -563,70 +618,85 @@ func resolveImportTarget(
 		}
 		dm, merr := maybeLoadManifest(depModRoot)
 		if merr != nil {
-			return "", "", nil, false, merr
+			return "", "", "", nil, false, merr
 		}
 		targetDir := depModRoot
 		if len(subSegs) > 0 {
 			targetDir = filepath.Join(append([]string{depModRoot}, subSegs...)...)
 		}
 		if info, serr := os.Stat(targetDir); serr != nil || !info.IsDir() {
-			return "", "", nil, false, fmt.Errorf("KD5003: imported package %q from %s not found at %s", p, curPkg, targetDir)
+			return "", "", "", nil, false, fmt.Errorf("KD5003: imported package %q from %s not found at %s", p, curPkg, targetDir)
 		}
-		return targetDir, depModRoot, dm, true, nil
+		realDepRoot, realTargetDir, canonPkg, verr := validateContainedDir(depModRoot, targetDir, dm, p, curPkg)
+		if verr != nil {
+			return "", "", "", nil, false, verr
+		}
+		if canonPkg == "" {
+			canonPkg = pNorm
+		}
+		return realTargetDir, realDepRoot, canonPkg, dm, true, nil
 	}
 
-	if targetDir, depModRoot, dm, found, derr := lookupDep(curManifest, curModRoot); derr != nil {
-		return "", "", "", false, nil, false, derr
+	if targetDir, depModRoot, canonPkg, dm, found, derr := lookupDep(curManifest, curModRoot); derr != nil {
+		return "", "", "", "", false, nil, false, derr
 	} else if found {
-		return pNorm, targetDir, depModRoot, false, dm, true, nil
+		return pNorm, targetDir, depModRoot, canonPkg, false, dm, true, nil
 	}
 	if rootManifest != nil && rootManifest != curManifest {
-		if targetDir, depModRoot, dm, found, derr := lookupDep(rootManifest, rootDir); derr != nil {
-			return "", "", "", false, nil, false, derr
+		if targetDir, depModRoot, canonPkg, dm, found, derr := lookupDep(rootManifest, rootDir); derr != nil {
+			return "", "", "", "", false, nil, false, derr
 		} else if found {
-			return pNorm, targetDir, depModRoot, false, dm, true, nil
+			return pNorm, targetDir, depModRoot, canonPkg, false, dm, true, nil
 		}
 	}
 
 	// 4. Module-rooted dotted import (`import <module>.<subpkg>...`).
-	checkModRoot := func(m *Manifest, mRoot string) (string, string, *Manifest, bool, error) {
+	checkModRoot := func(m *Manifest, mRoot string) (string, string, string, *Manifest, bool, error) {
 		if m == nil || m.Package.Name == "" {
-			return "", "", nil, false, nil
+			return "", "", "", nil, false, nil
 		}
 		mName := m.Package.Name
+		targetDir := ""
 		if pNorm == mName {
-			return mRoot, mRoot, m, true, nil
-		}
-		if strings.HasPrefix(pNorm, mName+".") {
+			targetDir = mRoot
+		} else if strings.HasPrefix(pNorm, mName+".") {
 			sub := strings.TrimPrefix(pNorm, mName+".")
-			targetDir := filepath.Join(append([]string{mRoot}, strings.Split(sub, ".")...)...)
+			targetDir = filepath.Join(append([]string{mRoot}, strings.Split(sub, ".")...)...)
 			if info, serr := os.Stat(targetDir); serr != nil || !info.IsDir() {
-				return "", "", nil, false, fmt.Errorf("KD5003: imported package %q from %s not found at %s", p, curPkg, targetDir)
+				return "", "", "", nil, false, fmt.Errorf("KD5003: imported package %q from %s not found at %s", p, curPkg, targetDir)
 			}
-			return targetDir, mRoot, m, true, nil
+		} else {
+			return "", "", "", nil, false, nil
 		}
-		return "", "", nil, false, nil
+		realRoot, realTargetDir, canonPkg, verr := validateContainedDir(mRoot, targetDir, m, p, curPkg)
+		if verr != nil {
+			return "", "", "", nil, false, verr
+		}
+		if canonPkg == "" {
+			canonPkg = pNorm
+		}
+		return realTargetDir, realRoot, canonPkg, m, true, nil
 	}
 
-	if targetDir, depModRoot, dm, found, merr := checkModRoot(curManifest, curModRoot); merr != nil {
-		return "", "", "", false, nil, false, merr
+	if targetDir, depModRoot, canonPkg, dm, found, merr := checkModRoot(curManifest, curModRoot); merr != nil {
+		return "", "", "", "", false, nil, false, merr
 	} else if found {
-		return pNorm, targetDir, depModRoot, false, dm, true, nil
+		return pNorm, targetDir, depModRoot, canonPkg, false, dm, true, nil
 	}
 	if rootManifest != nil && rootManifest != curManifest {
-		if targetDir, depModRoot, dm, found, merr := checkModRoot(rootManifest, rootDir); merr != nil {
-			return "", "", "", false, nil, false, merr
+		if targetDir, depModRoot, canonPkg, dm, found, merr := checkModRoot(rootManifest, rootDir); merr != nil {
+			return "", "", "", "", false, nil, false, merr
 		} else if found {
-			return pNorm, targetDir, depModRoot, false, dm, true, nil
+			return pNorm, targetDir, depModRoot, canonPkg, false, dm, true, nil
 		}
 	}
 
 	// 5. Built-in compiler pseudo-imports (e.g. `sys.plan9`, `sys.clock`).
 	if isCompilerPseudoImport(p) || isCompilerPseudoImport(pNorm) {
-		return "", "", "", false, nil, false, nil
+		return "", "", "", "", false, nil, false, nil
 	}
 
-	return "", "", "", false, nil, false, fmt.Errorf("KD5003: imported package %q from %s not found (use module-rooted dotted imports)", p, curPkg)
+	return "", "", "", "", false, nil, false, fmt.Errorf("KD5003: imported package %q from %s not found (use module-rooted dotted imports)", p, curPkg)
 }
 
 func maybeLoadManifest(dir string) (*Manifest, error) {

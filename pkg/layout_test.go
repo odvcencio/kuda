@@ -252,3 +252,40 @@ func TestMixedPkgKD5005RelativeImportKD5003AndCapitalizationVisibility(t *testin
 		t.Fatalf("expected capitalized cross-pkg symbol Exported() to succeed, got %v", err)
 	}
 }
+
+func TestSymlinkInternalBypassKD5004AndRootEscapeKD5003(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "mod")
+	outside := filepath.Join(base, "outside")
+	mkpkg(t, root, map[string]string{
+		DefaultManifestFile: "[package]\nname = \"myapp\"\nversion = \"0.1.0\"\n",
+	})
+	mkpkg(t, filepath.Join(root, "storage", "internal", "codec"), map[string]string{
+		"codec.kd": "pkg codec\n\nfunc Encode(x: i64) -> i64 {\n    return x * 2\n}\n",
+	})
+	mkpkg(t, outside, map[string]string{
+		"escape.kd": "pkg escape\n\nfunc Leak() -> i64 {\n    return 99\n}\n",
+	})
+
+	// 1. Symlink <root>/pubalias -> <root>/storage/internal/codec must still fail closed with KD5004.
+	if err := os.Symlink(filepath.Join(root, "storage", "internal", "codec"), filepath.Join(root, "pubalias")); err != nil {
+		t.Fatalf("symlink pubalias: %v", err)
+	}
+	mkpkg(t, filepath.Join(root, "raft"), map[string]string{
+		"raft.kd": "pkg raft\n\nimport myapp.pubalias\n\nfunc Bad(x: i64) -> i64 {\n    return pubalias.Encode(x)\n}\n",
+	})
+	if _, _, err := CompilePackage(filepath.Join(root, "raft"), Options{Target: ir.TargetC23, DisableCache: true}); err == nil || !strings.Contains(err.Error(), "KD5004") {
+		t.Fatalf("INTERNAL_SYMLINK_BYPASS: expected KD5004, got %v", err)
+	}
+
+	// 2. Symlink <root>/escape -> <outside> must fail closed with KD5003 (escapes module root).
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+	mkpkg(t, filepath.Join(root, "cmd", "esc"), map[string]string{
+		"main.kd": "pkg main\n\nimport myapp.escape\n\nfunc main() -> i32 {\n    let _v = escape.Leak()\n    return 0\n}\n",
+	})
+	if _, _, err := CompilePackage(filepath.Join(root, "cmd", "esc"), Options{Target: ir.TargetC23, DisableCache: true}); err == nil || !strings.Contains(err.Error(), "KD5003") {
+		t.Fatalf("ROOT_SYMLINK_ESCAPE: expected KD5003, got %v", err)
+	}
+}
