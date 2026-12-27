@@ -33,6 +33,7 @@ const (
 	ModInstancing                                    // browser instance transform at locations 3..6
 	ModInstanceColor                                 // optional RGBA at location 7, requires ModInstancing
 	ModBaseColorTexture                              // WGSL material group 1: 2D view at binding 1, sampler at 2
+	ModSkinning                                      // WGSL frame group 0: vertex influences at 1, joint matrices at 2
 )
 
 // ShaderType describes a uniform or storage field type with exact std140/std430/Metal sizing.
@@ -425,6 +426,13 @@ func CompileShader(prog ShaderProgram, targets ...ShaderTarget) (*ShaderBundle, 
 	if len(targets) == 0 {
 		targets = AllShaderTargets()
 	}
+	if prog.Modules&ModSkinning != 0 {
+		var err error
+		prog.Uniforms, err = skinningUniforms(prog.Uniforms)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	layouts := make([]LayoutReport, 0, len(prog.Uniforms))
 	for _, u := range prog.Uniforms {
@@ -457,6 +465,9 @@ func CompileShader(prog ShaderProgram, targets ...ShaderTarget) (*ShaderBundle, 
 	if prog.Modules&ModBaseColorTexture != 0 {
 		mods = append(mods, "base_color_texture")
 	}
+	if prog.Modules&ModSkinning != 0 {
+		mods = append(mods, "skinning")
+	}
 
 	bundle := &ShaderBundle{
 		Name:        prog.Name,
@@ -470,6 +481,9 @@ func CompileShader(prog ShaderProgram, targets ...ShaderTarget) (*ShaderBundle, 
 	hasCinema := prog.Modules&ModCinema != 0
 
 	for _, tgt := range targets {
+		if prog.Modules&ModSkinning != 0 && tgt != TargetWGSL {
+			return nil, fmt.Errorf("skinning requires WGSL, got %q", tgt)
+		}
 		if prog.Modules&ModBaseColorTexture != 0 && tgt != TargetWGSL {
 			return nil, fmt.Errorf("base color textures require WGSL, got %q", tgt)
 		}
@@ -554,6 +568,10 @@ func emitWGSL(prog ShaderProgram, lighting, cinema, mrt bool) string {
 		fmt.Fprintf(&b, "@group(%d) @binding(%d) var<uniform> %s: %s;\n\n", u.Group, u.Binding, varName, u.Name)
 	}
 	textured := prog.Modules&ModBaseColorTexture != 0
+	skinned := prog.Modules&ModSkinning != 0
+	if skinned {
+		b.WriteString(skinningBindingsWGSL)
+	}
 	if textured {
 		b.WriteString("@group(1) @binding(1) var base_color_texture: texture_2d<f32>;\n")
 		b.WriteString("@group(1) @binding(2) var base_color_sampler: sampler;\n\n")
@@ -565,6 +583,9 @@ func emitWGSL(prog ShaderProgram, lighting, cinema, mrt bool) string {
 `)
 	instanced := prog.Modules&ModInstancing != 0
 	colored := prog.Modules&ModInstanceColor != 0
+	if skinned {
+		b.WriteString("  @builtin(vertex_index) vertex_index: u32,\n")
+	}
 	if instanced {
 		b.WriteString(`  @location(3) col0: vec4<f32>,
   @location(4) col1: vec4<f32>,
@@ -585,12 +606,14 @@ struct VertexOutput {
 	if colored {
 		b.WriteString("  @location(2) instance_color: vec4<f32>,\n")
 	}
-	b.WriteString(`};
-
-@vertex
-fn vs_main(inp: VertexInput) -> VertexOutput {
-  var out: VertexOutput;
-`)
+	b.WriteString("};\n\n@vertex\n")
+	if skinned {
+		b.WriteString("fn vs_main(raw: VertexInput) -> VertexOutput {\n")
+		b.WriteString(skinningVertexWGSL)
+	} else {
+		b.WriteString("fn vs_main(inp: VertexInput) -> VertexOutput {\n")
+	}
+	b.WriteString("  var out: VertexOutput;\n")
 	if instanced {
 		// The cofactor matrix is the inverse transpose up to the determinant.
 		// Normalization removes its magnitude, but mirrored axes need its sign.
