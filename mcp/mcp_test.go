@@ -91,7 +91,7 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 		t.Fatalf("protocolVersion mismatch: %+v", initRes)
 	}
 
-	// Verify all 21 tools expose valid JSON Schema objects (incl. Phase 15 leapfrog tools).
+	// Verify all 21 tools expose valid JSON Schema objects.
 	var toolsResp RPCResponse
 	if err := json.Unmarshal([]byte(lines[2]), &toolsResp); err != nil {
 		t.Fatal(err)
@@ -703,7 +703,7 @@ pub fn sq(x: f64) -> f64 {
 		t.Fatalf("expected clean kuda_lint arch audit on repo root, got %+v (err=%v)", lintArch, tr.IsError)
 	}
 
-	// 10b. Phase 15 MCP leapfrog tools: kuda_audit, kuda_miri, kuda_abi, kuda_fix.
+	// 10b. Enterprise systems MCP tools: kuda_audit, kuda_miri, kuda_abi, kuda_fix.
 	tr, auditRes := decodeToolJSON(t, callRPC(t, srv, 240, "tools/call", map[string]any{
 		"name":      "kuda_audit",
 		"arguments": map[string]any{"path": "examples/workspace_demo"},

@@ -7,15 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.6.0] - 2026-12-26
 
-Systems, safety, and verification leapfrogs release: static `trait`s + `@specialize`, `linear` handles with deterministic LIFO `drop`, unboxed `T ! (A | B)` error unions, `const` generics, `@unit` SI algebra, `@wire @bits(N)` bitfields, `@step(hz, rollback)`, proof-guided MIR optimization (`--proof-opt`), capability-diff firewall (`kuda audit`) + Ed25519 `.kdmod` (`kuda mod`), deterministic simulation (`kuda test --sim`), MIR UB interpreter (`kuda miri`), `kuda fix`, zero-libc `--profile freestanding` + 10k-fiber scheduler, polyglot ABI (`--emit-abi=c,ts,py,lean`), function-level CAS (`pkg/cas.go`), and **3 new pure-Kuda stdlib modules** (`collections`, `netplay`, `media`).
+Systems, safety, and verification release: static `trait`s + `@specialize`, `linear` handles with deterministic LIFO `drop`, unboxed `T ! (A | B)` error unions, `const` generics, `@unit` SI algebra, `@wire @bits(N)` bitfields, `@step(hz, rollback)`, proof-guided MIR optimization (`--proof-opt`), capability-diff firewall (`kuda audit`) + Ed25519 `.kdmod` (`kuda mod`), deterministic simulation (`kuda test --sim`), MIR UB interpreter (`kuda miri`), `kuda fix`, zero-libc `--profile freestanding` + 10k-fiber scheduler, polyglot ABI (`--emit-abi=c,ts,py,lean`), function-level CAS (`pkg/cas.go`), and **3 new pure-Kuda stdlib modules** (`collections`, `netplay`, `media`).
 
 ### Added
 
-- **Types Without Lifetimes & Static Safety (`frontend/`, `ir/`, `check/`, `lsp/`, `examples/phase15_leapfrog.kd`)**
+- **Traits, Linear Ownership & Static Safety (`frontend/`, `ir/`, `check/`, `lsp/`, `examples/systems_showcase.kd`)**
   - Static `trait`s + bounded generics + coherent concrete `@specialize` without orphan rules.
   - `linear struct`/`enum` with idempotent deterministic LIFO `drop()`, typestate `@fsm` handles, and `alt` cancellation-safety checks (`KD3105`).
   - Unboxed typed error unions `T ! (A | B)` with `?` widening, `/unsafe:{raw,ffi,mmio,asm}` capability lattice, `const` generics, `@unit` SI dimensional algebra, `@wire @bits(N)` bitfields with synthesized `validate_view`, and `@step(hz, rollback)`.
-  - `examples/phase15_leapfrog.kd`: compiles to a **`1,408 B`** zero-alloc static ELF (`lint --strict`: `0/0`).
+  - `examples/systems_showcase.kd`: compiles to a **`1,408 B`** zero-alloc static ELF (`lint --strict`: `0/0`).
 - **Proof-Guided Optimization, Freestanding & 10k Cooperative Fibers (`verify/`, `emit/c23/`)**
   - `verify.OptimizeWithContractProofs` (`kuda build --proof-opt`) feeding static interval/contract proofs into `ir.OptimizeModule` and stamping `GuardsElided` / `ProofElisions` into `.kdreceipt.json`.
   - `--profile freestanding` (`verify.AnalyzeFreestanding` + `c23.BuildFreestandingELF`): zero-libc ELF (`ftlc` **`704 B` `zero_alloc=true`**, `gcc` `5,200 B`, `clang` `5,400 B`, `dt_needed=0`), transitive `@no_panic` + stack/WCET bounds (`KD3204`, `KD8003`, `KD8005`, `KD8006`).

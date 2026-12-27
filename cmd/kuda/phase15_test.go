@@ -125,14 +125,14 @@ func TestPhase15CLI(t *testing.T) {
 		t.Fatalf("test --sim failed: code=%d out=%s err=%s", code, simOut, simErr)
 	}
 
-	// 10. examples/phase15_leapfrog.kd (check + lint + run)
-	if o, e, c := runKuda(t, bin, repoRoot, "check", "examples/phase15_leapfrog.kd"); c != 0 || !strings.Contains(o, "diags=0") {
-		t.Fatalf("phase15_leapfrog check failed: code=%d out=%s err=%s", c, o, e)
+	// 10. examples/systems_showcase.kd (check + lint + run)
+	if o, e, c := runKuda(t, bin, repoRoot, "check", "examples/systems_showcase.kd"); c != 0 || !strings.Contains(o, "diags=0") {
+		t.Fatalf("systems_showcase check failed: code=%d out=%s err=%s", c, o, e)
 	}
-	if o, e, c := runKuda(t, bin, repoRoot, "lint", "--strict", "examples/phase15_leapfrog.kd"); c != 0 || !strings.Contains(o, "passed=true") {
-		t.Fatalf("phase15_leapfrog lint --strict failed: code=%d out=%s err=%s", c, o, e)
+	if o, e, c := runKuda(t, bin, repoRoot, "lint", "--strict", "examples/systems_showcase.kd"); c != 0 || !strings.Contains(o, "passed=true") {
+		t.Fatalf("systems_showcase lint --strict failed: code=%d out=%s err=%s", c, o, e)
 	}
-	if o, e, c := runKuda(t, bin, repoRoot, "run", "examples/phase15_leapfrog.kd"); c != 0 || !strings.Contains(o, "PHASE15_LEAPFROG_OK") {
-		t.Fatalf("phase15_leapfrog run failed: code=%d out=%s err=%s", c, o, e)
+	if o, e, c := runKuda(t, bin, repoRoot, "run", "examples/systems_showcase.kd"); c != 0 || !strings.Contains(o, "SYSTEMS_SHOWCASE_OK") {
+		t.Fatalf("systems_showcase run failed: code=%d out=%s err=%s", c, o, e)
 	}
 }

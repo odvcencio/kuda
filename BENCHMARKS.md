@@ -169,11 +169,11 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 
 ---
 
-## 10. `v0.6.0` Systems, Safety & Verification Leapfrogs
+## 10. `v0.6.0` Systems, Safety & Verification
 
 | Area | Artifact / Command | Verified Result |
 | :--- | :--- | :--- |
-| Combined Leapfrog Showcase | `examples/phase15_leapfrog.kd` | **`1,408 B` static ELF**, **`allocates: null`**, `lint --strict` `0/0`, `PHASE15_LEAPFROG_OK` + LIFO `DROP 2 / DROP 1` |
+| Systems Showcase | `examples/systems_showcase.kd` | **`1,408 B` static ELF**, **`allocates: null`**, `lint --strict` `0/0`, `SYSTEMS_SHOWCASE_OK` + LIFO `DROP 2 / DROP 1` |
 | Freestanding Zero-Libc & 10k Fibers | `emit/c23/{freestanding,fiber_sched}.go`, `verify/freestanding.go` | Freestanding ELF: `ftlc` **`704 B` `zero_alloc=true`**, `gcc` `5,200 B`, `clang` `5,400 B` (`dt_needed=0`); **10,000 cooperative fibers**: **`8,704 B` ELF `zero_alloc=true`**, `yields=1038335`, `overflows=0` |
 | Function-Level CAS | `pkg/cas.go` | 20-fn module: cold `3.35 ms` (`0/20`), warm `0.88 ms` (`20/20`), single-fn edit **`0.87 ms` (`19/20` hits)** |
 | Supply-Chain Firewall & `.kdmod` | `pkg/{audit,modverify}.go`, `kuda audit`, `kuda mod` | `kuda.lock` v2 capability/unsafe/budget/shareable firewall (`KD4305`/`KD4306`); Ed25519 `.kdmod` rejects `build.rs` trojans |

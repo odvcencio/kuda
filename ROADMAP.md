@@ -7,7 +7,7 @@ High-level milestone plan from `v0.5.0` to `v1.0.0`. For the canonical language 
 | Version | Focus | Status |
 | --- | --- | --- |
 | `v0.5.0` | Zero-GC core, multi-platform backends, verified `.kdm`, `scene3d`, Eos & TurboQuant, single-file self-hosting | Shipped |
-| `v0.6.0` | Systems, safety, and verification leapfrogs (`traits`, `linear`, `T ! E`, `audit`, `.kdmod`, `miri`, `--sim`, `freestanding`, `netplay`, `media`, `collections`) | Shipped |
+| `v0.6.0` | Systems, safety, and verification (`traits`, `linear`, `T ! E`, `audit`, `.kdmod`, `miri`, `--sim`, `freestanding`, `netplay`, `media`, `collections`) | Shipped |
 | `v0.7.0` | Multi-file full-language self-hosting compiler (`kudac`) | Next |
 | `v0.8.0`–`v0.9.0` | Native pure-Kuda CLI, verifier, package manager, and servers | Planned |
 | `v1.0.0` | Zero-Go bootstrap from an auditable `stage0.c` seed & stability guarantee | Planned |
@@ -18,7 +18,7 @@ High-level milestone plan from `v0.5.0` to `v1.0.0`. For the canonical language 
 - Pure Typed MIR optimizer (`ir/opt.go`), 6 native C23 targets (`ftlc`, `zig cc`, `clang`, `gcc`), 9 zero-C portable targets, dual-mode `CGO_ENABLED=0` `gopkg` AVX2, freestanding `wasm32+simd128`, and hardened ES2022 `Fid` bridges.
 - Formally verified zero-VDOM `.kdm` markup, multi-route `dev`/`serve`, standalone `scene3d` (Vulkan 1.3 / Metal / WebGPU), Eos-over-Kuda (6 targets) + TurboQuant, Arbiter DSL, SLSA v1.0 / CycloneDX 1.5 attestations, LSP 3.17, MCP server, `kuda lint`, `[workspace]` + `kuda.lock`, and a single-file Stage-3 self-hosted compiler (`selfhost/compiler.kd`).
 
-## `v0.6.0` — Shipped Systems & Verification Leapfrogs
+## `v0.6.0` — Shipped Systems, Safety & Verification
 
 - **Proof-guided optimization (`--proof-opt`)**: Static contract/interval proofs feed directly into Typed MIR bounds-, div0-, and overflow-check elimination, stamped into `.kdreceipt.json`.
 - **Supply-chain capability firewall (`kuda audit`, `kuda mod pack|verify`)**: `kuda.lock` v2 pins effective `uses`, `/unsafe:{raw,ffi,mmio,asm}`, `@budget`, and `@shareable` ceilings (`KD4305`/`KD4306`); Ed25519-signed build-script-free `.kdmod` archives reject `build.rs` and ambient init.

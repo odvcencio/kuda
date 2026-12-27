@@ -42,7 +42,7 @@ kuda build examples/kdgrep --cc=portable --platform=darwin/arm64,plan9/amd64,was
 kuda verify examples/concurrent_pipeline.kd && kuda run examples/concurrent_pipeline.kd
 kuda verify examples/fsm_tx.kd --mermaid-out dist/mmd && kuda run examples/fsm_tx.kd
 kuda run examples/phase14_maturity.kd                  # [CONST]T, &T/&mut T methods, alt timeout(15ms)
-kuda run examples/phase15_leapfrog.kd                  # traits, linear LIFO drop, T!E, const generics, @bits, @step
+kuda run examples/systems_showcase.kd                  # traits, linear LIFO drop, T!E, const generics, @bits, @step
 kuda lint --arch . && kuda audit examples/kdgrep       # Watch-Out guards + capability-diff firewall
 
 # Verify VRAM/Lean 4 proofs & 6-target compile an Eos inference pipeline (PTX/MSL/SPIR-V/WGSL/C23/GoPkg/WASM32)
