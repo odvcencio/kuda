@@ -400,6 +400,44 @@ epochs. For a retryable submission failure, retry the same bytes. To restore
 all resources on the same player, increase the epoch passed to `plan.Frame`.
 After device loss, rebuild both the player and plan with a working device.
 
+#### Share a base color texture across meshes
+
+Pass decoded pixels to `BuildBrowserPlanV2WithOptions`. For example, an
+indexed panel and an ordinary wall can share a 64 × 8 palette strip.
+Point both object IDs at the same texture to upload it once per epoch.
+
+```go
+palette := &scene3d.RGBA8Texture{Width: 64, Height: 8, Pixels: rgba}
+plan, err := scene3d.BuildBrowserPlanV2WithOptions(s, caps, scene3d.BrowserPlanOptionsV2{
+    Indices: map[scene3d.ObjectID][]int{panel: {0, 1, 2, 0, 2, 3}},
+    BaseColorTextures: map[scene3d.ObjectID]*scene3d.RGBA8Texture{
+        panel: palette,
+        wall:  palette,
+    },
+})
+if err != nil {
+    return err
+}
+```
+
+Each row starts at the left edge and rows run from top to bottom. Supply
+exactly `4 * Width * Height` bytes of straight-alpha RGBA, without row
+padding. For a PNG, decode to tightly packed `image.NRGBA` pixels first.
+Both dimensions must be between 1 and 8192. The first frame must fit
+the KGPU v2 limits including geometry, commands and all distinct images.
+
+UV (0, 0) samples the top left. The single mip level uses linear filtering
+and clamp-to-edge addressing. The `rgba8unorm-srgb` view decodes RGB to
+linear light and leaves alpha linear. The shader multiplies sampled color
+by the material and optional instance tint before lighting. Each alpha
+factor applies once. The pass keeps its existing depth writes and draw order.
+
+Use `InstanceCapacity` in the same options to reserve rows. Objects omitted
+from `BaseColorTextures` use white in a mixed pass. An empty map keeps the
+original shader and bindings. The plan copies the pixels at construction.
+Visibility, material and row changes reuse the uploaded images. Rebuild
+the plan and player to replace an image.
+
 #### Describe an indexed, instanced mesh
 
 Seal the WGSL bytes with `ApprovedShaderArtifact` and include the pipeline in

@@ -304,6 +304,21 @@ console.log("WASM_NATIVE_PARITY_OK raw=" + wasmBytes.byteLength + " vis=" + vis 
 	}
 }
 
+func TestBaseColorTextureRequiresFreeWGSLBindings(t *testing.T) {
+	prog := DefaultPBRShaderProgram("palette", ModBaseColorTexture, false)
+	for _, target := range []ShaderTarget{TargetGLSL300ES, TargetGLSL450, TargetMSL} {
+		if _, err := CompileShader(prog, target); err == nil {
+			t.Errorf("silently omitted base color texture on %s", target)
+		}
+	}
+	for _, binding := range []uint32{1, 2} {
+		prog.Uniforms[1].Binding = binding
+		if _, err := CompileShader(prog, TargetWGSL); err == nil {
+			t.Errorf("accepted uniform at reserved material binding %d", binding)
+		}
+	}
+}
+
 func TestShaderMultiTargetEmissionKeywordsLayoutAndRealValidators(t *testing.T) {
 	// 1. Reserved keyword collision gate rejects before emission.
 	for _, bad := range []string{"kernel", "sample", "layout", "match", "in", "out", "gl_Pos", "kd_x"} {
