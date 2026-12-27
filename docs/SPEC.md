@@ -580,8 +580,33 @@ now a contiguous `[batch][columns]` buffer. The output is `[batch][rows]`.
 Pass the usual arguments followed by a `u32` batch count. With width 4,
 launch `(ceil(rows / 4), ceil(batch / 4), 1)` blocks of 128 threads. A
 partial last group reads and writes only the remaining vectors. Skip
-empty batches and zero rows. The grouped and block variants keep their
+empty batches and zero rows. Split batches across launches if the grid's
+Y dimension would exceed the device limit. The grouped and block variants keep their
 original arguments and do not use the batch count.
+
+To choose matrices on the device, use `--ptx-indexed-rows`. For example,
+`mv_indexed` can run the same vector against matrices 7, 2 and 7 in
+that order. Pass the usual `mv` arguments, then the following arguments.
+
+1. A device pointer to the `u32` matrix IDs, one per output slot.
+2. The number of slots and the number of matrices in each bank, both `u32`.
+3. One `u32` byte stride per input slice in parameter order. Omit scalars
+   and the output. Use zero to broadcast an input across all slots.
+
+For a bank of eight tightly packed f32 matrices, pass IDs `[7, 2, 7]`,
+counts `3, 8` and strides `rows * columns * 4, 0`. To give each slot its
+own vector, change the last stride to `columns * 4`. The output contains
+`3 * rows` values in slot order. An ID selects the same bank position for
+all matrix inputs. A vector indexed by the column alone follows the slot.
+
+Launch `(ceil(rows / 4), slots, 1)` blocks of 128 threads. Each grid
+dimension must fit the device. Skip empty grids. A slot with an ID outside
+the bank leaves its output untouched. A nonzero stride must cover a full
+matrix or vector and preserve its load alignment. The kernel skips stores
+for invalid strides. Supply aligned base addresses and buffers large enough
+for all accessed data. The compiler adds this entry for `@fastmath` row sums
+with at least one matrix, only row-major matrix inputs and no separate
+row-sized buffers in the final map. Existing entry points keep their ABI.
 
 Omit `@fastmath` to visit the columns of each row in source order. One
 thread computes a whole row. Launch `ceil(rows / 128)` blocks of 128

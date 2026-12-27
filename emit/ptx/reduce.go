@@ -21,6 +21,7 @@ const (
 type reduction struct {
 	mapArguments
 	schedule                  rowSchedule
+	indexed                   bool
 	finish                    string
 	columns                   []ir.Stmt // splittable column-major sum
 	batchBody                 []ir.Stmt // direct row-major matrix-vector sum
@@ -309,6 +310,11 @@ func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
     .shared .align 4 .b8 kd_sums[32];
 `)
 	}
+	if r.indexed {
+		out.WriteString(`    .reg .b32 %slots, %banks, %selected, %pitch, %bits;
+    .reg .b64 %matrix_ids, %need;
+`)
+	}
 	// A grouped launch uses grid.y for independent jobs. Ignore any
 	// excess planes before they can read a descriptor or touch memory.
 	if groups > 0 {
@@ -320,7 +326,14 @@ func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
     @%p bra kd_end;
     mov.u32 %extra, %ctaid.y;
 `)
-	fmt.Fprintf(out, "    setp.ge.u32 %%p, %%extra, %d;\n    @%%p bra kd_end;\n", max(groups, 1))
+	if r.indexed {
+		out.WriteString(`    ld.param.u32 %slots, [kd_slots];
+    setp.ge.u32 %p, %extra, %slots;
+    @%p bra kd_end;
+`)
+	} else {
+		fmt.Fprintf(out, "    setp.ge.u32 %%p, %%extra, %d;\n    @%%p bra kd_end;\n", max(groups, 1))
+	}
 	if groups > 0 {
 		out.WriteString("    mov.u64 %jobs, kd_jobs;\n")
 		fmt.Fprintf(out, "    mad.wide.u32 %%task, %%extra, %d, %%jobs;\n", r.stride())
@@ -345,6 +358,9 @@ func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
 	for _, p := range k.fn.Params {
 		a := r.args[p.ID]
 		fmt.Fprintf(out, "    ld.param.%s %s, [%s];\n", a.kind, a.reg, param(p.ID))
+	}
+	if r.indexed {
+		r.writeIndexedInputs(k, out)
 	}
 	fmt.Fprintf(out, "    mad.wide.u32 %%dst, %%row, 4, %%base%d;\n", r.dst)
 	out.WriteString(`    mul.wide.u32 %start, %row, %cols;

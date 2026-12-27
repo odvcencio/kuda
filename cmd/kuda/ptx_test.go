@@ -191,6 +191,18 @@ func move_values(x: []f32, y: []mut f32) {
 			t.Fatalf("accepted %v: %v", args, err)
 		}
 	}
+	if err := cmdBuild([]string{"--target=ptx", "--ptx-indexed-rows", "-o", out, src}); err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(out)
+	if err != nil || !strings.Contains(string(data), ".entry mv_indexed(") || strings.Contains(string(data), ".entry move_values_indexed(") {
+		t.Fatalf("indexed sums: %v", err)
+	}
+	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-indexed-rows"}, {"--target=c23", "--ptx-indexed-rows"}} {
+		if err := cmdBuild(append(args, "-o", out, src)); err == nil || !strings.Contains(err.Error(), "ptx-indexed-rows") {
+			t.Fatalf("accepted %v: %v", args, err)
+		}
+	}
 	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-block-rows"}, {"--target=c23", "--ptx-block-rows"}} {
 		if err := cmdBuild(append(args, "-o", out, src)); err == nil || !strings.Contains(err.Error(), "ptx-block-rows") {
 			t.Fatalf("accepted %v: %v", args, err)

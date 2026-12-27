@@ -57,7 +57,12 @@ func (b *mapArguments) prepare(k *kernel, mod *ir.Module, base string) error {
 }
 
 func (a mapArg) name(i int) string {
+	if strings.HasPrefix(a.reg, "%pitch") {
+		return "kd_" + a.reg[1:]
+	}
 	switch a.reg {
+	case "%matrix_ids", "%slots", "%banks":
+		return "kd_" + a.reg[1:]
 	case "%rows":
 		return "kd_rows"
 	case "%batch":
