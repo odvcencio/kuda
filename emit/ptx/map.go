@@ -1,0 +1,77 @@
+package ptx
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/odvcencio/kuda/ir"
+)
+
+// Elementwise and block maps take a slice address or scalar for each
+// parameter and one trailing element count. A batch uses the same fields
+// in an array of naturally aligned, eight-byte padded descriptors.
+type mapArguments struct {
+	args  []mapArg
+	bytes int
+}
+
+type mapArg struct {
+	kind, reg string
+	offset    int
+}
+
+func (b *mapArguments) addArg(kind, reg string, align int) {
+	b.bytes = (b.bytes + align - 1) &^ (align - 1)
+	b.args = append(b.args, mapArg{kind, reg, b.bytes})
+	b.bytes += align
+}
+
+func (b *mapArguments) stride() int { return (b.bytes + 7) &^ 7 }
+
+func (b *mapArguments) prepare(k *kernel, mod *ir.Module, base string) error {
+	for _, p := range k.fn.Params {
+		if p.Type.Kind == ir.TypeF32 {
+			k.values[p.ID] = k.temp()
+			b.addArg("f32", k.values[p.ID], 4)
+			continue
+		}
+		buf, err := layout(mod, p.Type)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p.Name, err)
+		}
+		k.slices[p.ID] = buf
+		b.addArg("u64", fmt.Sprintf("%%%s%d", base, p.ID), 8)
+	}
+	b.addArg("u32", "%n", 4)
+	return nil
+}
+
+func (b *mapArguments) writeParameters(out *strings.Builder, groups int) {
+	if groups > 0 {
+		fmt.Fprintf(out, "    .param .align 8 .b8 kd_jobs[%d]\n", groups*b.stride())
+	} else {
+		for i, a := range b.args[:len(b.args)-1] {
+			fmt.Fprintf(out, "    .param .%s kd_arg%d,\n", a.kind, i)
+		}
+		out.WriteString("    .param .u32 kd_n\n")
+	}
+}
+
+// The caller sets %job from grid.y and rejects extra launch dimensions.
+func (b *mapArguments) loadParameters(out *strings.Builder, groups int) {
+	fmt.Fprintf(out, "    setp.ge.u32 %%p, %%job, %d;\n    @%%p bra kd_end;\n", max(1, groups))
+	if groups > 0 {
+		out.WriteString("    mov.u64 %jobs, kd_jobs;\n")
+		fmt.Fprintf(out, "    mad.wide.u32 %%task, %%job, %d, %%jobs;\n", b.stride())
+	}
+	for i, a := range b.args {
+		arg := fmt.Sprintf("kd_arg%d", i)
+		if i == len(b.args)-1 {
+			arg = "kd_n"
+		}
+		if groups > 0 {
+			arg = fmt.Sprintf("%%task+%d", a.offset)
+		}
+		fmt.Fprintf(out, "    ld.param.%s %s, [%s];\n", a.kind, a.reg, arg)
+	}
+}

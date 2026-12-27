@@ -334,6 +334,25 @@ The caller must satisfy the launch contract for every elementwise entry.
    stream completion. The generated kernel checks the index against `n`.
    It cannot check allocation sizes or aliasing through the driver ABI.
 
+To run several independent elementwise jobs in one launch, add
+`--ptx-groups=N` to the build command. This adds an entry named
+`axpy_grouped` alongside `axpy`. Each job may have its own length and
+scalar values. Choose a capacity `N` from 1 through 32. Adding the flag
+reserves the `_grouped` name for each kernel in the module.
+
+1. Arrange each job's arguments in declaration order, with eight-byte
+   alignment for addresses and four-byte alignment for scalars. Append
+   the `u32` length, then round the size up to a multiple of eight.
+   For `axpy`, the offsets of `x`, `y`, `scale` and `n` are 0, 8, 16 and 20.
+   Each descriptor occupies 24 bytes.
+2. Pass exactly `N` descriptors as one eight-byte-aligned argument by
+   value. The array may use up to 4096 bytes. Zero unused descriptors.
+3. Use `grid.x = ceil(maxLength / 256)`, `grid.y = numberOfJobs` and
+   `grid.z = 1` with blocks of 256 threads along x. Skip a batch with
+   no work. A job with zero length performs no memory accesses to slices.
+4. Keep writable buffers disjoint across jobs and arguments. Jobs can
+   share read-only inputs. Keep all device storage live through completion.
+
 #### CUDA row reductions and grouped launches
 
 Build this matrix-vector product with
