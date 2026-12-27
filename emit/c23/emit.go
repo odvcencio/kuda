@@ -2931,9 +2931,12 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		hi, err := e.emitExpr(x.End)
-		if err != nil {
-			return "", err
+		var hi string
+		if !x.UsesBaseLength() {
+			hi, err = e.emitExpr(x.End)
+			if err != nil {
+				return "", err
+			}
 		}
 		srcTy := x.Slice.Type()
 		dstTy := x.Type()
@@ -2953,13 +2956,27 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 			arrTy = *arrTy.Elem
 			isArr = true
 		}
+		// Evaluate the base before both bounds. Keep the original length
+		// for an omitted upper bound, even when the base is a call.
+		e.tmpSeq++
+		base := fmt.Sprintf("_kd_view_%d", e.tmpSeq)
+		init := fmt.Sprintf("%s %s = (%s)", e.cType(srcTy), base, s)
+		length := base + ".len"
+		ptr := fmt.Sprintf("(%s)(uintptr_t)%s.ptr", ptrCast, base)
 		if isArr {
-			arrLen := uint64(arrTy.ArrayLen)
-			return fmt.Sprintf("({ size_t _kd_lo = (size_t)(%s); size_t _kd_hi = (size_t)(%s); if (_kd_lo > %du) _kd_lo = %du; if (_kd_hi > %du) _kd_hi = %du; (%s){ .ptr = (%s)(%s) + _kd_lo, .len = _kd_hi >= _kd_lo ? _kd_hi - _kd_lo : 0u }; })",
-				lo, hi, arrLen, arrLen, arrLen, arrLen, e.cType(dstTy), ptrCast, s), nil
+			init = fmt.Sprintf("%s%s = (%s)(%s)", ptrCast, base, ptrCast, s)
+			length = fmt.Sprintf("%du", arrTy.ArrayLen)
+			ptr = base
 		}
-		return fmt.Sprintf("({ %s _kd_s = (%s); size_t _kd_lo = (size_t)(%s); size_t _kd_hi = (size_t)(%s); if (_kd_lo > _kd_s.len) _kd_lo = _kd_s.len; if (_kd_hi > _kd_s.len) _kd_hi = _kd_s.len; (%s){ .ptr = (%s)(uintptr_t)_kd_s.ptr + _kd_lo, .len = _kd_hi >= _kd_lo ? _kd_hi - _kd_lo : 0u }; })",
-			e.cType(srcTy), s, lo, hi, e.cType(dstTy), ptrCast), nil
+		if hi == "" {
+			hi = length
+		}
+		check := ""
+		if !x.IsFullArrayView() {
+			check = fmt.Sprintf("if (_kd_lo > %[1]s) _kd_lo = %[1]s; if (_kd_hi > %[1]s) _kd_hi = %[1]s; if (_kd_hi < _kd_lo) _kd_hi = _kd_lo; ", length)
+		}
+		return fmt.Sprintf("({ %s; uint64_t _kd_lo = (uint64_t)(%s); uint64_t _kd_hi = (uint64_t)(%s); %s(%s){ .ptr = _kd_lo ? %s + _kd_lo : %s, .len = _kd_hi - _kd_lo }; })",
+			init, lo, hi, check, e.cType(dstTy), ptr, ptr), nil
 
 	case *ir.SimdOp:
 		return e.emitSimdOp(x)

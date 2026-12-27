@@ -1217,15 +1217,17 @@ func (vm *mirVM) evalExpr(e ir.Expr, locals map[int]mirVal) (mirVal, ctrlFlow, e
 		if serr != nil || scf != cfNone {
 			return st, scf, serr
 		}
-		en, ecf, eerr := vm.evalExpr(ex.End, locals)
-		if eerr != nil || ecf != cfNone {
-			return en, ecf, eerr
-		}
-		lo, hi := int(st.u), int(en.u)
 		total := sl.sliceLen()
-		if lo < 0 || hi < lo || hi > total {
-			return mirVal{}, cfNone, FailTagged("bounds_check", "subslice [%d..%d] out of bounds (len=%d)", lo, hi, total)
+		end := uint64(total)
+		if !ex.UsesBaseLength() {
+			en, ecf, eerr := vm.evalExpr(ex.End, locals)
+			if eerr != nil || ecf != cfNone {
+				return en, ecf, eerr
+			}
+			end = en.u
 		}
+		start, end := ir.SliceBounds(st.u, end, uint64(total))
+		lo, hi := int(start), int(end)
 		if sl.kind == vkBytes {
 			if sl.inMem {
 				return mirVal{kind: vkBytes, inMem: true, memPtr: sl.memPtr + uint32(lo), memLen: uint32(hi - lo)}, cfNone, nil

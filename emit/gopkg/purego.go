@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/odvcencio/kuda/emit/internal/gocleanup"
+	"github.com/odvcencio/kuda/emit/internal/goview"
 	"github.com/odvcencio/kuda/emit/internal/parfor"
 	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
@@ -1188,7 +1189,7 @@ func coerceGoExpr(e ir.Expr, dstTy ir.Type, sc *goFuncScope) string {
 		return fmt.Sprintf("%s{Val: %s, Valid: true}", optGo, coerceGoExpr(e, *dstTy.Elem, sc))
 	}
 	if dstTy.Kind == ir.TypeSlice && e.Type().Kind == ir.TypeArray {
-		return fmt.Sprintf("(%s)[:]", raw)
+		return goview.Array(e, raw, func(t ir.Type) string { return goTypeString(t, sc.ctx) })
 	}
 	if dstTy.Kind == ir.TypeResult {
 		if e.Type().Kind == ir.TypeResult {
@@ -1498,7 +1499,12 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 		return fmt.Sprintf("uintptr(len(%s))", renderGoExpr(ex.Slice, sc))
 
 	case *ir.SliceSub:
-		return fmt.Sprintf("(%s)[%s:%s]", renderGoExpr(ex.Slice, sc), renderGoExpr(ex.Start, sc), renderGoExpr(ex.End, sc))
+		base, lo := renderGoExpr(ex.Slice, sc), renderGoExpr(ex.Start, sc)
+		var hi string
+		if !ex.UsesBaseLength() {
+			hi = renderGoExpr(ex.End, sc)
+		}
+		return goview.Sub(ex, base, lo, hi, func(t ir.Type) string { return goTypeString(t, sc.ctx) })
 
 	case *ir.SimdOp:
 		if s := renderGoSimdOp(ex, sc); s != "" {

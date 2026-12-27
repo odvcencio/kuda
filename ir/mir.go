@@ -777,13 +777,34 @@ func (e *SliceSub) Type() Type {
 	return e.Ty
 }
 
-// IsFullByteArrayView reports whether no offset or bounds adjustment is needed.
-func (e *SliceSub) IsFullByteArrayView() bool {
+// UsesBaseLength recognizes a missing upper bound. The frontend shares
+// the base expression with SliceLen in a[lo..]. A separately written
+// expression such as get()[lo..get().len] still makes two calls.
+func (e *SliceSub) UsesBaseLength() bool {
+	length, ok := e.End.(*SliceLen)
+	return e.End == nil || ok && length.Slice == e.Slice
+}
+
+// SliceBounds limits a half-open range to the current view. A reversed
+// range is empty. Endpoints use unsigned offsets, just like indexing.
+// Element access still requires a strict index < length check.
+func SliceBounds(lo, hi, length uint64) (uint64, uint64) {
+	lo = min(lo, length)
+	return lo, max(lo, min(hi, length))
+}
+
+// IsFullArrayView reports whether neither bound needs a runtime check.
+func (e *SliceSub) IsFullArrayView() bool {
 	array := e.Slice.Type()
 	lo, _ := e.Start.(*ConstInt)
 	hi, _ := e.End.(*ConstInt)
-	return array.IsByteArray() && e.Type().Equal(TySliceU8) &&
-		lo != nil && lo.Val == 0 && hi != nil && hi.Val == uint64(array.ArrayLen)
+	return array.Kind == TypeArray && lo != nil && lo.Val == 0 &&
+		(e.UsesBaseLength() || hi != nil && hi.Val == uint64(array.ArrayLen))
+}
+
+// IsFullByteArrayView reports whether no offset or bounds adjustment is needed.
+func (e *SliceSub) IsFullByteArrayView() bool {
+	return e.Slice.Type().IsByteArray() && e.Type().Equal(TySliceU8) && e.IsFullArrayView()
 }
 
 type SimdOp struct {

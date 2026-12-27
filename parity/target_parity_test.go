@@ -325,6 +325,32 @@ func CaseTrapOobSlice(idx: i64) -> i64 {
 func CaseTrapDivZero(d: i64) -> i64 {
     return 100 / d
 }
+
+// The upper bound applies to the current view, even when the backing
+// array has space. Validate the whole index before narrowing on wasm32.
+func CaseClipReslice(end: i64) -> i64 {
+    var data: [6]i64
+    let window = data[1..3]
+    let view = window[0..end]
+    return view.len as i64
+}
+
+func CaseTrapWideIndex(idx: i64) -> i64 {
+    var data: [4]i64
+    return data[idx]
+}
+
+func CaseClipWideEnd(end: i64) -> i64 {
+    var data: [4]i64
+    let view = data[1..end]
+    return view.len as i64
+}
+
+func CaseClipReversed(lo: i64) -> i64 {
+    var data: [4]i64
+    let view = data[lo..1]
+    return view.len as i64
+}
 `
 
 var parityCases = []parityCase{
@@ -342,6 +368,10 @@ var parityCases = []parityCase{
 	{name: "CaseValueIfShortCircuit", arg: 3, want: 14},
 	{name: "CaseTrapOobSlice", arg: 4, wantTrap: true},
 	{name: "CaseTrapDivZero", arg: 0, wantTrap: true},
+	{name: "CaseClipReslice", arg: 3, want: 2},
+	{name: "CaseTrapWideIndex", arg: 1<<32 + 1, wantTrap: true},
+	{name: "CaseClipWideEnd", arg: 1<<32 + 2, want: 3},
+	{name: "CaseClipReversed", arg: 2, want: 0},
 }
 
 type targetOutcome struct {

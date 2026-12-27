@@ -163,7 +163,15 @@ func (c *fnCompiler) emitPrimitiveCall(v *ir.Call) (bool, error) {
 		if len(v.Args) != 2 {
 			return true, fmt.Errorf("str::index_of expects (s, needle)")
 		}
-		return true, c.emitStrIndexOf(v.Args[0], v.Args[1])
+		if err := c.emitStrIndexOf(v.Args[0], v.Args[1]); err != nil {
+			return true, err
+		}
+		// The byte offset is computed in linear-memory units. Kuda returns
+		// i64, including the signed -1 sentinel for a missing match.
+		if v.Type().Kind == ir.TypeI64 {
+			c.code.WriteByte(0xAC) // i64.extend_i32_s
+		}
+		return true, nil
 
 	case name == "str::contains":
 		if len(v.Args) != 2 {

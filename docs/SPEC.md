@@ -234,6 +234,19 @@ The two methods take one integer index and return ordinary mutable slices. They 
 
 For a fixed byte array `a: [N]u8`, `a.as_bytes()` borrows all `N` bytes as a read-only `[]u8`. The view sees later writes to the array and cannot outlive it. Bind temporary arrays before taking a view. To write through a slice, take `a[..]` from a mutable array.
 
+A range expression `a[lo..hi]` borrows the existing storage. It includes
+`lo` and excludes `hi`. The endpoints are unsigned offsets. Each clips to
+the length of the current view. A reversed range is empty. For a four-element
+array, `a[2..99]` has two elements and `a[1..3][1..99]` has one. An omitted
+end uses the length of the base, which is evaluated once. A single index
+such as `a[4]` traps when it falls outside the view.
+
+Strings use UTF-8 byte offsets. For example, `"Aλ🎹".len` is 7 and
+`str.index_of("Aλ🎹", "🎹")` returns 3. A missing match returns `-1` as
+an `i64`. A byte view can split a multi-byte character. The JavaScript
+backend returns valid text as a string and undecodable bytes as a
+`Uint8Array` from a function that exports a `str`.
+
 #### Grouping borrowed views
 
 A struct can group `[]T`, `[]mut T`, `&T`, and `&mut T` fields. Passing the struct copies the views. The referenced elements stay in their original storage.

@@ -1033,19 +1033,29 @@ func (vm *miriVM) evalExpr(fr *miriFrame, e ir.Expr, pos ir.Pos) (MiriValue, boo
 		}
 		return MiriValue{Kind: MiriUint, Uint: uint64(ln), Int: ln, Ty: ir.TyUsize}, true
 	case *ir.SliceSub:
-		s, ok1 := vm.evalExpr(fr, x.Slice, pos)
-		stV, ok2 := vm.evalExpr(fr, x.Start, pos)
-		enV, ok3 := vm.evalExpr(fr, x.End, pos)
-		if !ok1 || !ok2 || !ok3 {
+		s, ok := vm.evalExpr(fr, x.Slice, pos)
+		if !ok {
 			return MiriValue{}, false
 		}
-		start, end := asInt64(stV), asInt64(enV)
+		stV, ok := vm.evalExpr(fr, x.Start, pos)
+		if !ok {
+			return MiriValue{}, false
+		}
+		length := s.SliceLen
 		if s.Kind == MiriStr {
-			ln := int64(len(s.Str))
-			if start < 0 || end < start || end > ln {
-				vm.fail(DiagMIRIUB, "oob", fn.Name, pos, "string slice [%d..%d] out of bounds [0, %d]", start, end, ln)
+			length = int64(len(s.Str))
+		}
+		end := length
+		if !x.UsesBaseLength() {
+			enV, ok := vm.evalExpr(fr, x.End, pos)
+			if !ok {
 				return MiriValue{}, false
 			}
+			end = asInt64(enV)
+		}
+		lo, hi := ir.SliceBounds(uint64(asInt64(stV)), uint64(end), uint64(length))
+		start, end := int64(lo), int64(hi)
+		if s.Kind == MiriStr {
 			return MiriValue{Kind: MiriStr, Str: s.Str[start:end], Ty: x.Ty}, true
 		}
 		if _, ok := vm.checkAllocAlive(fn.Name, pos, s); !ok {

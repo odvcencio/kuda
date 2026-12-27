@@ -2434,6 +2434,29 @@ func (c *fnCompiler) emitIndexGet(v *ir.IndexGet) error {
 	return c.emitTypedLoad(elemTy.Kind, addr, 0, v.Ty)
 }
 
+// A 64-bit subscript must fit before it is narrowed to a wasm32 offset.
+// Otherwise an out-of-range index such as 2^32 aliases the first element.
+func (c *fnCompiler) emitSubscript(index ir.Expr) error {
+	vt, err := wasmValType(index.Type(), c.mctx.enums)
+	if err != nil {
+		return err
+	}
+	if vt != valI64 {
+		return c.emitExprAsI32(index)
+	}
+	if err := c.emitExpr(index); err != nil {
+		return err
+	}
+	tmp := c.allocTemp(valI64)
+	c.emitLocalTee(tmp)
+	c.emitI64Const(0xffffffff)
+	c.code.WriteByte(0x56)                          // i64.gt_u
+	c.code.Write([]byte{0x04, valVoid, 0x00, 0x0B}) // if unreachable end
+	c.emitLocalGet(tmp)
+	c.code.WriteByte(0xA7) // i32.wrap_i64
+	return nil
+}
+
 // Loads, stores and borrows must evaluate the base and the subscript once
 // and apply the same bound and the same target-specific stride.
 func (c *fnCompiler) indexAddress(base, index ir.Expr, elemTy ir.Type, elided bool) (*rawLocalAddrExpr, error) {
@@ -2454,7 +2477,7 @@ func (c *fnCompiler) indexAddress(base, index ir.Expr, elemTy ir.Type, elided bo
 		c.emitLocalTee(baseTmp)
 		c.code.WriteByte(0xA7) // ptr
 		c.emitLocalSet(ptrTmp)
-		if err := c.emitExprAsI32(index); err != nil {
+		if err := c.emitSubscript(index); err != nil {
 			return nil, err
 		}
 		c.emitLocalTee(idxTmp)
@@ -2479,11 +2502,11 @@ func (c *fnCompiler) indexAddress(base, index ir.Expr, elemTy ir.Type, elided bo
 			return nil, err
 		}
 		idxTmp := c.allocTemp(valI32)
-		if err := c.emitExprAsI32(index); err != nil {
+		if err := c.emitSubscript(index); err != nil {
 			return nil, err
 		}
 		c.emitLocalTee(idxTmp)
-		if !elided && bt.Kind == ir.TypeArray && bt.ArrayLen > 0 {
+		if !elided && bt.Kind == ir.TypeArray {
 			c.emitI32Const(int32(bt.ArrayLen))
 			c.code.WriteByte(0x4F) // i32.ge_u
 			c.code.Write([]byte{0x04, valVoid, 0x00, 0x0B})
@@ -2617,6 +2640,34 @@ func (c *fnCompiler) emitTagOf(v *ir.TagOf) error {
 	return c.emitExpr(v.Val)
 }
 
+// A range endpoint saturates at length, while a single index must trap.
+// Select on the original integer width so 2^32+k does not become k.
+func (c *fnCompiler) emitRangeEnd(ex ir.Expr, length uint32) error {
+	vt, err := wasmValType(ex.Type(), c.mctx.enums)
+	if err != nil {
+		return err
+	}
+	if err := c.emitExpr(ex); err != nil {
+		return err
+	}
+	tmp := c.allocTemp(vt)
+	c.emitLocalTee(tmp)
+	if vt == valI64 {
+		c.code.WriteByte(0xA7)
+	} // candidate low word
+	c.emitLocalGet(length)
+	c.emitLocalGet(tmp)
+	c.emitLocalGet(length)
+	if vt == valI64 {
+		c.code.WriteByte(0xAD) // i64.extend_i32_u
+		c.code.WriteByte(0x58) // i64.le_u
+	} else {
+		c.code.WriteByte(0x4D) // i32.le_u
+	}
+	c.code.WriteByte(0x1B) // select
+	return nil
+}
+
 func (c *fnCompiler) emitSliceSub(v *ir.SliceSub) error {
 	st := v.Type()
 	var elemSz uint32 = 1
@@ -2637,13 +2688,35 @@ func (c *fnCompiler) emitSliceSub(v *ir.SliceSub) error {
 	}
 	c.emitLocalSet(slTmp)
 
-	if err := c.emitExprAsI32(v.Start); err != nil {
+	length := c.allocTemp(valI32)
+	if t := v.Slice.Type(); t.Kind == ir.TypeArray {
+		c.emitI32Const(int32(t.ArrayLen))
+	} else {
+		c.emitLocalGet(slTmp)
+		c.emitI64Const(32)
+		c.code.WriteByte(0x88) // i64.shr_u
+		c.code.WriteByte(0xA7) // i32.wrap_i64
+	}
+	c.emitLocalSet(length)
+	if v.IsFullArrayView() {
+		c.emitI32Const(0)
+	} else if err := c.emitRangeEnd(v.Start, length); err != nil {
 		return err
 	}
 	c.emitLocalSet(startTmp)
 
-	if err := c.emitExprAsI32(v.End); err != nil {
-		return err
+	if v.UsesBaseLength() || v.IsFullArrayView() {
+		c.emitLocalGet(length)
+	} else {
+		if err := c.emitRangeEnd(v.End, length); err != nil {
+			return err
+		}
+		c.emitLocalTee(endTmp)
+		c.emitLocalGet(startTmp)
+		c.emitLocalGet(endTmp)
+		c.emitLocalGet(startTmp)
+		c.code.WriteByte(0x4F) // i32.ge_u
+		c.code.WriteByte(0x1B) // max(end, start)
 	}
 	c.emitLocalSet(endTmp)
 
