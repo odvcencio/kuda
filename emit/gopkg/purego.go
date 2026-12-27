@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/odvcencio/kuda/emit/internal/gocleanup"
+	"github.com/odvcencio/kuda/emit/internal/goliteral"
 	"github.com/odvcencio/kuda/emit/internal/goview"
 	"github.com/odvcencio/kuda/emit/internal/parfor"
 	"github.com/odvcencio/kuda/internal/mathcall"
@@ -97,7 +98,9 @@ const (
 			case c.Type.Kind == ir.TypeStr:
 				fmt.Fprintf(&b, "\t%s = %q\n", cName, c.ValStr)
 			case c.Type.IsFloat():
-				fmt.Fprintf(&b, "\t%s %s = %s\n", cName, goTypeString(c.Type, ctx), strconv.FormatFloat(c.ValF64, 'g', 17, 64))
+				if !goliteral.NeedsBits(c.ValF64, c.Type.Kind) {
+					fmt.Fprintf(&b, "\t%s %s = %s\n", cName, goTypeString(c.Type, ctx), goliteral.Float(c.ValF64, c.Type.Kind))
+				}
 			case c.Type.IsSigned():
 				fmt.Fprintf(&b, "\t%s %s = %d\n", cName, goTypeString(c.Type, ctx), c.ValI64)
 			default:
@@ -105,6 +108,14 @@ const (
 			}
 		}
 		b.WriteString(")\n\n")
+	}
+
+	// Go cannot express signed zero or non-finite values as constants.
+	// Keep the precise exported value. Kuda reads remain inlined.
+	for _, c := range ctx.mod.Consts {
+		if c.Type.IsFloat() && goliteral.NeedsBits(c.ValF64, c.Type.Kind) {
+			fmt.Fprintf(&b, "var %s = %s\n", ExportGoName(c.Name), goliteral.Float(c.ValF64, c.Type.Kind))
+		}
 	}
 
 	// Enums:
@@ -565,12 +576,8 @@ func renderPureGoMIRFile(ctx *emitContext) string {
 				elems = append(elems, fmt.Sprintf("0x%02x", bt))
 			}
 			fmt.Fprintf(&b, "var %s %s = []byte{%s}\n", gName, gTy, strings.Join(elems, ", "))
-		case g.Type.IsFloat() && g.InitF64 != 0:
-			bitSize := 64
-			if g.Type.Kind == ir.TypeF32 {
-				bitSize = 32
-			}
-			fmt.Fprintf(&b, "var %s %s = %s\n", gName, gTy, strconv.FormatFloat(g.InitF64, 'g', -1, bitSize))
+		case g.Type.IsFloat():
+			fmt.Fprintf(&b, "var %s %s = %s\n", gName, gTy, goliteral.Float(g.InitF64, g.Type.Kind))
 		case g.Type.Kind == ir.TypeBool && g.InitU64 != 0:
 			fmt.Fprintf(&b, "var %s %s = true\n", gName, gTy)
 		case (g.Type.IsInteger() || g.Type.IsUnit()) && g.InitU64 != 0:
@@ -1272,10 +1279,7 @@ func renderGoExpr(e ir.Expr, sc *goFuncScope) string {
 		return fmt.Sprintf("%s(0x%x)", goT, ex.Val)
 
 	case *ir.ConstFloat:
-		if ex.Ty.Kind == ir.TypeF32 {
-			return fmt.Sprintf("float32(%s)", strconv.FormatFloat(float64(float32(ex.Val)), 'g', 9, 32))
-		}
-		return fmt.Sprintf("float64(%s)", strconv.FormatFloat(ex.Val, 'g', 17, 64))
+		return goliteral.Float(ex.Val, ex.Ty.Kind)
 
 	case *ir.ConstBool:
 		if ex.Val {

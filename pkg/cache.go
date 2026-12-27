@@ -5,6 +5,7 @@ import (
 	"encoding/gob"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -103,8 +104,8 @@ func CacheKey(sourceHashes map[string]string, manifestHash string, target ir.Tar
 		compilerVersion = CompilerVersion
 	}
 	h := sha256.New()
-	// v1 lost the distinction between omitted and explicit slice endpoints.
-	fmt.Fprintf(h, "kuda.buildcache.v2|ver=%s|target=%s|ptr=%d|manifest=%s\n",
+	// v2 erased the sign of zero in float fields.
+	fmt.Fprintf(h, "kuda.buildcache.v3|ver=%s|target=%s|ptr=%d|manifest=%s\n",
 		compilerVersion, target.String(), ptrSize, manifestHash)
 	keys := make([]string, 0, len(sourceHashes))
 	for k := range sourceHashes {
@@ -121,6 +122,40 @@ func (c *BuildCache) entryPath(key string) string {
 	return filepath.Join(c.Dir, key+".modcache")
 }
 
+// Gob skips zero-valued struct members, including negative zero. Carry
+// the exact bits of declaration values separately. Embedded expression
+// constants use ir.ConstFloat's own encoding.
+type cachedModule struct {
+	Module     *ir.Module
+	ConstBits  []uint64
+	GlobalBits []uint64
+}
+
+func cacheImage(m *ir.Module) cachedModule {
+	v := cachedModule{Module: m, ConstBits: make([]uint64, len(m.Consts)), GlobalBits: make([]uint64, len(m.Globals))}
+	for i, c := range m.Consts {
+		v.ConstBits[i] = math.Float64bits(c.ValF64)
+	}
+	for i, g := range m.Globals {
+		v.GlobalBits[i] = math.Float64bits(g.InitF64)
+	}
+	return v
+}
+
+func (v cachedModule) restore() (*ir.Module, bool) {
+	m := v.Module
+	if m == nil || len(v.ConstBits) != len(m.Consts) || len(v.GlobalBits) != len(m.Globals) {
+		return nil, false
+	}
+	for i, c := range m.Consts {
+		c.ValF64 = math.Float64frombits(v.ConstBits[i])
+	}
+	for i, g := range m.Globals {
+		g.InitF64 = math.Float64frombits(v.GlobalBits[i])
+	}
+	return m, true
+}
+
 // Get loads a cached *ir.Module by key. Returns (nil, false) on miss or corrupt entry.
 func (c *BuildCache) Get(key string) (*ir.Module, bool) {
 	if c == nil || c.Dir == "" {
@@ -132,11 +167,11 @@ func (c *BuildCache) Get(key string) (*ir.Module, bool) {
 	}
 	defer f.Close()
 
-	var mod ir.Module
+	var mod cachedModule
 	if err := gob.NewDecoder(f).Decode(&mod); err != nil {
 		return nil, false
 	}
-	return &mod, true
+	return mod.restore()
 }
 
 // Put atomically stores mod under key in the cache directory.
@@ -153,7 +188,7 @@ func (c *BuildCache) Put(key string, mod *ir.Module) error {
 	if err != nil {
 		return err
 	}
-	encErr := gob.NewEncoder(f).Encode(mod)
+	encErr := gob.NewEncoder(f).Encode(cacheImage(mod))
 	closeErr := f.Close()
 	if encErr != nil {
 		_ = os.Remove(tmp)
