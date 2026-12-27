@@ -468,8 +468,9 @@ func emitRuntimePreamble(b *strings.Builder, mod *ir.Module, needSandbox, needCo
 	if needConcurrency {
 		if opts.UseFibers {
 			emitFiberConcurrencyRuntime(b, FiberBudget{
-				MaxFibers:  opts.MaxFibers,
-				StackBytes: opts.FiberStackBytes,
+				MaxFibers:     opts.MaxFibers,
+				StackBytes:    opts.FiberStackBytes,
+				WorkerThreads: resolveFiberWorkers(mod, opts.FiberWorkers),
 			})
 		} else {
 			emitConcurrencyRuntime(b)

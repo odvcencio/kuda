@@ -248,6 +248,7 @@ func newBridgeCollector(
 		fc.contract.Dec128Digits = digits
 	}
 	ca := &contractAnalyzer{
+		addrTaken:  collectAddrTakenLocals(fn),
 		mod:        mod,
 		fn:         fn,
 		fc:         fc,
@@ -477,13 +478,18 @@ func (bc *bridgeCollector) walkExpr(cs *contractState, pos ir.Pos, e ir.Expr) {
 	switch ex := e.(type) {
 	case *ir.IndexGet:
 		site := bc.cnt.next("bounds")
-		bc.recordBounds(cs, pos, site, ex.Base, ex.Index)
 		bc.walkExpr(cs, pos, ex.Base)
 		bc.walkExpr(cs, pos, ex.Index)
+		bc.recordBounds(cs, pos, site, ex.Base, ex.Index)
 	case *ir.Binary:
 		if ex.Op == "/" || ex.Op == "%" {
+			// Reserve the pre-order MIR site but apply any operand alias
+			// effects before deciding whether the check is redundant.
 			site := bc.cnt.next("div_nz")
+			bc.walkExpr(cs, pos, ex.Left)
+			bc.walkExpr(cs, pos, ex.Right)
 			bc.recordDivNZ(cs, pos, site, ex.Right)
+			return
 		} else if ex.Op == "+" || ex.Op == "-" || ex.Op == "*" {
 			if bridgeFixedInt(ex.Ty) {
 				site := bc.cnt.next("overflow")
@@ -545,7 +551,7 @@ func (bc *bridgeCollector) walkExpr(cs *contractState, pos ir.Pos, e ir.Expr) {
 		norm := normalizeContractName(ex.FuncName)
 		if norm != "sizeof" && norm != "@sizeof" && norm != "len" && norm != "assert" &&
 			norm != "requires" && norm != "ensures" && !strings.HasPrefix(norm, "verify::") {
-			havocAddrTaken(cs, bc.fn, collectAddrTakenLocals(bc.fn))
+			havocAddrTaken(cs, bc.fn, bc.ca.addrTaken)
 		}
 	case *ir.ChanMake:
 		bc.walkExpr(cs, pos, ex.Cap)
@@ -587,32 +593,7 @@ func (bc *bridgeCollector) walkStmt(cs *contractState, st ir.Stmt) *contractStat
 	switch s := st.(type) {
 	case *ir.LocalSet:
 		bc.walkExpr(cs, s.Pos, s.Val)
-		iv, af, lenIv := bc.ca.fc.evalAbstract(cs.st, s.Val)
-		nz, _ := bc.ca.isExprNonZero(cs, s.Val)
-		cs.havocVar(s.LocalID)
-		if iv.Known {
-			cs.st.setInterval(s.LocalID, iv)
-		} else {
-			loc := bc.fn.LocalByID(s.LocalID)
-			if tiv := typeInterval(loc.Type); tiv.Known {
-				cs.st.setInterval(s.LocalID, tiv)
-			}
-		}
-		if af.valid {
-			cs.st.affines[s.LocalID] = af
-			bc.ca.fc.recordAffineDiffs(cs.st, s.LocalID, af)
-		} else {
-			cs.st.affines[s.LocalID] = affineVar(s.LocalID)
-		}
-		if nz {
-			cs.nonZero[s.LocalID] = true
-		}
-		if lenIv.Known {
-			cs.havocVar(cs.st.lenVar(s.LocalID))
-			cs.st.setInterval(cs.st.lenVar(s.LocalID), lenIv)
-		}
-		closeDiffs(cs.st)
-		return cs
+		return bc.ca.assignLocal(cs, s)
 
 	case *ir.GlobalSet:
 		bc.walkExpr(cs, s.Pos, s.Val)
@@ -621,6 +602,7 @@ func (bc *bridgeCollector) walkStmt(cs *contractState, st ir.Stmt) *contractStat
 	case *ir.FieldSet:
 		bc.walkExpr(cs, s.Pos, s.Base)
 		bc.walkExpr(cs, s.Pos, s.Val)
+		bc.ca.fieldWrite(cs, s)
 		return cs
 
 	case *ir.IndexSet:
@@ -629,25 +611,26 @@ func (bc *bridgeCollector) walkStmt(cs *contractState, st ir.Stmt) *contractStat
 		bc.walkExpr(cs, s.Pos, s.Val)
 		site := bc.cnt.next("bounds_set")
 		bc.recordBounds(cs, s.Pos, site, s.Base, s.Index)
+		havocAddrTaken(cs, bc.fn, bc.ca.addrTaken)
 		return cs
 
 	case *ir.MemStore:
 		bc.walkExpr(cs, s.Pos, s.Addr)
 		bc.walkExpr(cs, s.Pos, s.Val)
-		havocAddrTaken(cs, bc.fn, collectAddrTakenLocals(bc.fn))
+		havocAddrTaken(cs, bc.fn, bc.ca.addrTaken)
 		return cs
 
 	case *ir.MemCopy:
 		bc.walkExpr(cs, s.Pos, s.Dst)
 		bc.walkExpr(cs, s.Pos, s.Src)
 		bc.walkExpr(cs, s.Pos, s.Len)
-		havocAddrTaken(cs, bc.fn, collectAddrTakenLocals(bc.fn))
+		havocAddrTaken(cs, bc.fn, bc.ca.addrTaken)
 		return cs
 
 	case *ir.MemZero:
 		bc.walkExpr(cs, s.Pos, s.Dst)
 		bc.walkExpr(cs, s.Pos, s.Len)
-		havocAddrTaken(cs, bc.fn, collectAddrTakenLocals(bc.fn))
+		havocAddrTaken(cs, bc.fn, bc.ca.addrTaken)
 		return cs
 
 	case *ir.HostSetProp:
@@ -661,9 +644,9 @@ func (bc *bridgeCollector) walkStmt(cs *contractState, st ir.Stmt) *contractStat
 
 	case *ir.If:
 		site := bc.cnt.next("cond")
-		if !cs.st.unreachable {
+		normCond := normalizeLenCall(s.Cond)
+		if !cs.st.unreachable && stablePredicate(normCond) {
 			if _, isLit := s.Cond.(*ir.ConstBool); !isLit {
-				normCond := normalizeLenCall(s.Cond)
 				closeDiffs(cs.st)
 				if bc.ca.fc.proveCond(cs.st, normCond) {
 					op := "cond_guard"
@@ -711,104 +694,21 @@ func (bc *bridgeCollector) walkStmt(cs *contractState, st ir.Stmt) *contractStat
 			}
 		}
 		bc.walkExpr(cs, s.Pos, s.Cond)
-		normCond := normalizeLenCall(s.Cond)
-		thenCS := cs.clone()
-		bc.ca.refineCond(thenCS, normCond, true)
-		closeDiffs(thenCS.st)
-		thenOut := bc.walkBlock(thenCS, s.Then)
+		return bc.ca.visitIf(cs, s, bc.walkBlock)
 
-		elseCS := cs.clone()
-		bc.ca.refineCond(elseCS, normCond, false)
-		closeDiffs(elseCS.st)
-		elseOut := bc.walkBlock(elseCS, s.Else)
-		return thenOut.join(elseOut)
+	case *ir.Break, *ir.Continue:
+		cs.st.unreachable = true
+		return cs
 
 	case *ir.While:
-		mutated := collectMutatedLocals(s.Body)
-		entry := cs.clone()
-		for lid := range mutated {
-			entry.havocVar(lid)
-			loc := bc.fn.LocalByID(lid)
-			if tiv := typeInterval(loc.Type); tiv.Known {
-				entry.st.setInterval(lid, tiv)
-			}
-			entry.st.affines[lid] = affineVar(lid)
-		}
+		entry, _ := bc.ca.loopEntry(cs, s.Body)
 		bc.walkExpr(entry, s.Pos, s.Cond)
-		guard := entry.clone()
-		bc.ca.refineCond(guard, s.Cond, true)
-		_ = bc.walkBlock(guard, s.Body)
-
-		exit := entry.clone()
-		if !hasLoopBreak(s.Body) {
-			bc.ca.refineCond(exit, s.Cond, false)
-		}
-		return exit
+		return bc.ca.visitWhile(entry, s, bc.walkBlock)
 
 	case *ir.ForRange:
 		bc.walkExpr(cs, s.Pos, s.Start)
 		bc.walkExpr(cs, s.Pos, s.End)
-		startIv, startAf, _ := bc.ca.fc.evalAbstract(cs.st, normalizeLenCall(s.Start))
-		endIv, endAf, _ := bc.ca.fc.evalAbstract(cs.st, normalizeLenCall(s.End))
-
-		mutated := collectMutatedLocals(s.Body)
-		bodyCS := cs.clone()
-		for lid := range mutated {
-			if lid != s.ItemID {
-				bodyCS.havocVar(lid)
-				loc := bc.fn.LocalByID(lid)
-				if tiv := typeInterval(loc.Type); tiv.Known {
-					bodyCS.st.setInterval(lid, tiv)
-				}
-				bodyCS.st.affines[lid] = affineVar(lid)
-			}
-		}
-		bodyCS.havocVar(s.ItemID)
-		bodyCS.st.affines[s.ItemID] = affineVar(s.ItemID)
-		lo := int64(math.MinInt64)
-		hi := int64(math.MaxInt64)
-		hasLo, hasHi := false, false
-		if startIv.Known {
-			lo = startIv.Lo
-			hasLo = true
-		}
-		if endIv.Known {
-			if s.Inclusive {
-				hi = endIv.Hi
-			} else if endIv.Hi > math.MinInt64 {
-				hi = endIv.Hi - 1
-			}
-			hasHi = true
-		}
-		if hasLo && hasHi && lo <= hi {
-			bodyCS.st.setInterval(s.ItemID, rangeInterval(lo, hi))
-		} else if hasLo {
-			bodyCS.st.setInterval(s.ItemID, rangeInterval(lo, math.MaxInt64))
-		} else if hasHi {
-			bodyCS.st.setInterval(s.ItemID, rangeInterval(math.MinInt64, hi))
-		}
-		if startAf.valid && startAf.varA >= 0 && startAf.coeffA == 1 && startAf.varB == -1 {
-			bodyCS.st.addDiff(startAf.varA, s.ItemID, -startAf.c)
-		}
-		if endAf.valid && endAf.varA >= 0 && endAf.coeffA == 1 && endAf.varB == -1 {
-			delta := endAf.c - 1
-			if s.Inclusive {
-				delta = endAf.c
-			}
-			bodyCS.st.addDiff(s.ItemID, endAf.varA, delta)
-		}
-		_ = bc.walkBlock(bodyCS, s.Body)
-
-		after := cs.clone()
-		for lid := range mutated {
-			after.havocVar(lid)
-			loc := bc.fn.LocalByID(lid)
-			if tiv := typeInterval(loc.Type); tiv.Known {
-				after.st.setInterval(lid, tiv)
-			}
-			after.st.affines[lid] = affineVar(lid)
-		}
-		return after
+		return bc.ca.visitRange(cs, s, bc.walkBlock)
 
 	case *ir.Switch:
 		bc.walkExpr(cs, s.Pos, s.Scrutinee)
@@ -923,6 +823,12 @@ func bridgeFixedInt(t ir.Type) bool {
 
 func normalizeLenCall(e ir.Expr) ir.Expr {
 	switch ex := e.(type) {
+	case *ir.Unary:
+		if operand := normalizeLenCall(ex.Operand); operand != ex.Operand {
+			cp := *ex
+			cp.Operand = operand
+			return &cp
+		}
 	case *ir.Call:
 		if ex.FuncName == "len" && len(ex.Args) == 1 {
 			return &ir.SliceLen{Slice: ex.Args[0]}

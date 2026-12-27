@@ -101,9 +101,10 @@ pub func main() -> i32 {
     return 1;
 }
 `
-	pthreadOpts := c23.DefaultOptions()
 	fiberOpts := c23.DefaultOptions()
-	fiberOpts.UseFibers = true
+	pthreadOpts := c23.DefaultOptions()
+	pthreadOpts.UseFibers = false
+	fiberOpts.FiberWorkers = 1
 	fiberOpts.MaxFibers = 64
 	fiberOpts.FiberStackBytes = 8192
 
@@ -224,11 +225,13 @@ pub func main() -> i32 {
 }
 `
 	fiberOpts := c23.DefaultOptions()
-	fiberOpts.UseFibers = true
+	pthreadOpts := c23.DefaultOptions()
+	pthreadOpts.UseFibers = false
+	fiberOpts.FiberWorkers = 1
 	fiberOpts.MaxFibers = 64
 	fiberOpts.FiberStackBytes = 8192
 
-	rrPthread := compileAndRunKDWithOpts(t, "fiber_timeout.kd", src, c23.DefaultOptions())
+	rrPthread := compileAndRunKDWithOpts(t, "fiber_timeout.kd", src, pthreadOpts)
 	rrFiber := compileAndRunKDWithOpts(t, "fiber_timeout.kd", src, fiberOpts)
 
 	assertNoPthreadRuntime(t, rrFiber.Build.CSource)
@@ -259,9 +262,7 @@ func TestFiberLangSingleThreadedNoFiberRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("frontend.Compile(hello_cell.kd): %v\n%s", err, frontend.RenderDiagnostics(srcBytes, diags))
 	}
-	opts := c23.DefaultOptions()
-	opts.UseFibers = true
-	emitted, err := c23.Emit(mod, opts)
+	emitted, err := c23.Emit(mod, c23.DefaultOptions())
 	if err != nil {
 		t.Fatalf("Emit(hello_cell.kd, UseFibers=true): %v", err)
 	}

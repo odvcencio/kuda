@@ -1118,6 +1118,13 @@ func (cs *contractState) join(other *contractState) *contractState {
 func (cs *contractState) havocVar(v int) {
 	cs.st.havocVar(v)
 	delete(cs.nonZero, v)
+	// A slice assignment or alias write can replace its header even when
+	// the new length is unknown. Drop all relations to the old length.
+	if v >= 0 && v < cs.st.numLocals {
+		lv := cs.st.lenVar(v)
+		cs.st.havocVar(lv)
+		delete(cs.nonZero, lv)
+	}
 }
 
 func (cs *contractState) isNonZero(fc *funcDischarger, e ir.Expr) (bool, string) {
@@ -1288,6 +1295,13 @@ func collectAddrTakenLocals(fn *ir.Func) map[int]bool {
 			case *ir.MemStore:
 				walkE(s.Addr)
 				walkE(s.Val)
+			case *ir.MemCopy:
+				walkE(s.Dst)
+				walkE(s.Src)
+				walkE(s.Len)
+			case *ir.MemZero:
+				walkE(s.Dst)
+				walkE(s.Len)
 			case *ir.If:
 				walkE(s.Cond)
 				walkS(s.Then)
@@ -1353,6 +1367,7 @@ func havocAddrTaken(cs *contractState, fn *ir.Func, addrTaken map[int]bool) {
 // ── Contract Analyzer ─────────────────────────────────────────────────────────
 
 type contractAnalyzer struct {
+	addrTaken   map[int]bool
 	mod         *ir.Module
 	fn          *ir.Func
 	fc          *funcDischarger
@@ -1403,6 +1418,7 @@ func checkFuncContractsInternal(mod *ir.Module, fn *ir.Func, reqs, ensures, invs
 		Invariants: invs,
 	}
 	ca := &contractAnalyzer{
+		addrTaken:  collectAddrTakenLocals(fn),
 		mod:        mod,
 		fn:         fn,
 		fc:         fc,
@@ -1713,7 +1729,9 @@ func unwrapLocalID(e ir.Expr) (int, bool) {
 	case *ir.LocalGet:
 		return x.LocalID, true
 	case *ir.Cast:
-		return unwrapLocalID(x.Src)
+		if isValuePreservingIntCast(x.Src.Type(), x.DstTy) {
+			return unwrapLocalID(x.Src)
+		}
 	}
 	return -1, false
 }
@@ -1763,55 +1781,217 @@ func (ca *contractAnalyzer) analyzeBlock(cs *contractState, stmts []ir.Stmt) *co
 	return cur
 }
 
+func (ca *contractAnalyzer) assignLocal(cs *contractState, s *ir.LocalSet) *contractState {
+	iv, af, lenIv := ca.fc.evalAbstract(cs.st, s.Val)
+	nz, _ := cs.isNonZero(ca.fc, s.Val)
+	cs.havocVar(s.LocalID)
+	loc := ca.fn.LocalByID(s.LocalID)
+	tIv := typeInterval(loc.Type)
+	if merged, ok := iv.intersect(tIv); ok && merged.Known {
+		cs.st.setInterval(s.LocalID, merged)
+	} else if iv.Known {
+		cs.st.setInterval(s.LocalID, iv)
+	} else if tIv.Known {
+		cs.st.setInterval(s.LocalID, tIv)
+	}
+	// A self-update refers to the old slot. Reusing it as the new
+	// slot would assert an impossible relation such as i == i+1.
+	if af.valid && af.varA != s.LocalID && af.varB != s.LocalID {
+		cs.st.affines[s.LocalID] = af
+		ca.fc.recordAffineDiffs(cs.st, s.LocalID, af)
+	} else {
+		cs.st.affines[s.LocalID] = affineVar(s.LocalID)
+	}
+	if nz {
+		cs.nonZero[s.LocalID] = true
+	}
+	if lenIv.Known {
+		cs.st.setInterval(cs.st.lenVar(s.LocalID), lenIv)
+	}
+	closeDiffs(cs.st)
+	return cs
+}
+
+func (ca *contractAnalyzer) fieldWrite(cs *contractState, s *ir.FieldSet) {
+	if base, ok := s.Base.(*ir.LocalGet); ok && base.Type().Kind == ir.TypeSlice {
+		cs.havocVar(cs.st.lenVar(base.LocalID))
+	}
+	havocAddrTaken(cs, ca.fn, ca.addrTaken)
+}
+
+// stmtsAlwaysDiverge reports whether control can never reach the next
+// statement in this block. A break or continue exits the current iteration.
+func stmtsAlwaysDiverge(stmts []ir.Stmt) bool {
+	for _, st := range stmts {
+		switch s := st.(type) {
+		case *ir.Return, *ir.Fail, *ir.Break, *ir.Continue:
+			return true
+		case *ir.If:
+			if stmtsAlwaysDiverge(s.Then) && stmtsAlwaysDiverge(s.Else) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// A call later in a compound condition can invalidate an earlier comparison.
+// Restrict branch refinement and pruning to side-effect-free predicates.
+func stablePredicate(e ir.Expr) bool {
+	switch x := e.(type) {
+	case *ir.ConstBool, *ir.ConstInt, *ir.LocalGet:
+		return true
+	case *ir.Unary:
+		return stablePredicate(x.Operand)
+	case *ir.Binary:
+		return stablePredicate(x.Left) && stablePredicate(x.Right)
+	case *ir.Cast:
+		return stablePredicate(x.Src)
+	case *ir.SliceLen:
+		return stablePredicate(x.Slice)
+	case *ir.HostGetProp:
+		return (x.Prop == "len" || x.Prop == "length") && stablePredicate(x.Obj)
+	}
+	return false
+}
+
+type contractWalk func(*contractState, []ir.Stmt) *contractState
+
+// Walk both arms in MIR order so proof site numbers stay aligned, even
+// when only one arm can reach the following statement. In particular,
+// guard p else ... lowers to if !p, so refining the false edge implies p.
+func (ca *contractAnalyzer) visitIf(cs *contractState, s *ir.If, walk contractWalk) *contractState {
+	cond := normalizeLenCall(s.Cond)
+	if !stablePredicate(cond) {
+		cond = nil
+	}
+	arm := func(body []ir.Stmt, truth bool) *contractState {
+		in := cs.clone()
+		ca.refineCond(in, cond, truth)
+		closeDiffs(in.st)
+		return walk(in, body)
+	}
+	thenOut := arm(s.Then, true)
+	elseOut := arm(s.Else, false)
+	if stmtsAlwaysDiverge(s.Then) {
+		return elseOut
+	}
+	if stmtsAlwaysDiverge(s.Else) {
+		return thenOut
+	}
+	return thenOut.join(elseOut)
+}
+
+// Forget loop-carried writes before analyzing even the first statement.
+// An alias may have been written at the end of the previous iteration.
+func (ca *contractAnalyzer) loopEntry(cs *contractState, body []ir.Stmt) (*contractState, map[int]bool) {
+	mutated := collectMutatedLocals(body)
+	for id := range ca.addrTaken {
+		mutated[id] = true
+	}
+	entry := cs.clone()
+	havocAddrTaken(entry, ca.fn, mutated)
+	return entry, mutated
+}
+
+func (ca *contractAnalyzer) visitWhile(entry *contractState, s *ir.While, walk contractWalk) *contractState {
+	cond := normalizeLenCall(s.Cond)
+	if !stablePredicate(cond) {
+		cond = nil
+	}
+	guard := entry.clone()
+	ca.refineCond(guard, cond, true)
+	walk(guard, s.Body)
+	if !hasLoopBreak(s.Body) {
+		ca.refineCond(entry, cond, false)
+	}
+	return entry
+}
+
+func (ca *contractAnalyzer) visitRange(cs *contractState, s *ir.ForRange, walk contractWalk) *contractState {
+	startIv, startAf, _ := ca.fc.evalAbstract(cs.st, normalizeLenCall(s.Start))
+	endIv, endAf, _ := ca.fc.evalAbstract(cs.st, normalizeLenCall(s.End))
+	after, mutated := ca.loopEntry(cs, s.Body)
+	after.havocVar(s.ItemID)
+	bodyCS := after.clone()
+	// The range takes a snapshot. Only relate its item to a bound whose
+	// underlying local (including a slice length) survives every iteration.
+	stable := func(v int) bool {
+		if v >= cs.st.numLocals {
+			v -= cs.st.numLocals
+		}
+		return v >= 0 && v != s.ItemID && !mutated[v]
+	}
+	bodyCS.st.affines[s.ItemID] = affineVar(s.ItemID)
+	lo := int64(math.MinInt64)
+	hi := int64(math.MaxInt64)
+	hasLo, hasHi := false, false
+	if startIv.Known {
+		lo = startIv.Lo
+		hasLo = true
+	}
+	if endIv.Known {
+		if s.Inclusive {
+			hi = endIv.Hi
+		} else if endIv.Hi > math.MinInt64 {
+			hi = endIv.Hi - 1
+		}
+		hasHi = true
+	}
+	if hasLo && hasHi && lo <= hi {
+		bodyCS.st.setInterval(s.ItemID, rangeInterval(lo, hi))
+	} else if hasLo {
+		bodyCS.st.setInterval(s.ItemID, rangeInterval(lo, math.MaxInt64))
+	} else if hasHi {
+		bodyCS.st.setInterval(s.ItemID, rangeInterval(math.MinInt64, hi))
+	}
+	if startAf.valid && stable(startAf.varA) && startAf.coeffA == 1 && startAf.varB == -1 && startAf.c != math.MinInt64 {
+		bodyCS.st.addDiff(startAf.varA, s.ItemID, -startAf.c)
+	}
+	if endAf.valid && stable(endAf.varA) && endAf.coeffA == 1 && endAf.varB == -1 {
+		if s.Inclusive {
+			bodyCS.st.addDiff(s.ItemID, endAf.varA, endAf.c)
+		} else if endAf.c != math.MinInt64 {
+			bodyCS.st.addDiff(s.ItemID, endAf.varA, endAf.c-1)
+		}
+	}
+
+	walk(bodyCS, s.Body)
+	return after
+}
+
 func (ca *contractAnalyzer) analyzeStmt(cs *contractState, stmt ir.Stmt) *contractState {
 	switch s := stmt.(type) {
 	case *ir.LocalSet:
 		ca.checkExprObligations(cs, s.Pos, s.Val)
-		iv, af, lenIv := ca.fc.evalAbstract(cs.st, s.Val)
-		nz, _ := cs.isNonZero(ca.fc, s.Val)
-		cs.havocVar(s.LocalID)
-		loc := ca.fn.LocalByID(s.LocalID)
-		tIv := typeInterval(loc.Type)
-		if merged, ok := iv.intersect(tIv); ok && merged.Known {
-			cs.st.setInterval(s.LocalID, merged)
-		} else if iv.Known {
-			cs.st.setInterval(s.LocalID, iv)
-		} else if tIv.Known {
-			cs.st.setInterval(s.LocalID, tIv)
-		}
-		if af.valid {
-			cs.st.affines[s.LocalID] = af
-			ca.fc.recordAffineDiffs(cs.st, s.LocalID, af)
-		} else {
-			cs.st.affines[s.LocalID] = affineVar(s.LocalID)
-		}
-		if nz {
-			cs.nonZero[s.LocalID] = true
-		}
-		if lenIv.Known {
-			cs.havocVar(cs.st.lenVar(s.LocalID))
-			cs.st.setInterval(cs.st.lenVar(s.LocalID), lenIv)
-		}
-		closeDiffs(cs.st)
+		return ca.assignLocal(cs, s)
+
+	case *ir.GlobalSet:
+		ca.checkExprObligations(cs, s.Pos, s.Val)
+		return cs
+	case *ir.FieldSet:
+		ca.checkExprObligations(cs, s.Pos, s.Base)
+		ca.checkExprObligations(cs, s.Pos, s.Val)
+		ca.fieldWrite(cs, s)
 		return cs
 
 	case *ir.MemStore:
 		ca.checkExprObligations(cs, s.Pos, s.Addr)
 		ca.checkExprObligations(cs, s.Pos, s.Val)
-		havocAddrTaken(cs, ca.fn, collectAddrTakenLocals(ca.fn))
+		havocAddrTaken(cs, ca.fn, ca.addrTaken)
 		return cs
 
 	case *ir.MemCopy:
 		ca.checkExprObligations(cs, s.Pos, s.Dst)
 		ca.checkExprObligations(cs, s.Pos, s.Src)
 		ca.checkExprObligations(cs, s.Pos, s.Len)
-		havocAddrTaken(cs, ca.fn, collectAddrTakenLocals(ca.fn))
+		havocAddrTaken(cs, ca.fn, ca.addrTaken)
 		return cs
 
 	case *ir.MemZero:
 		ca.checkExprObligations(cs, s.Pos, s.Dst)
 		ca.checkExprObligations(cs, s.Pos, s.Len)
-		havocAddrTaken(cs, ca.fn, collectAddrTakenLocals(ca.fn))
+		havocAddrTaken(cs, ca.fn, ca.addrTaken)
 		return cs
 
 	case *ir.IndexSet:
@@ -1819,6 +1999,7 @@ func (ca *contractAnalyzer) analyzeStmt(cs *contractState, stmt ir.Stmt) *contra
 		ca.checkExprObligations(cs, s.Pos, s.Index)
 		ca.checkExprObligations(cs, s.Pos, s.Val)
 		ca.checkIndexBounds(cs, s.Pos, s.Base, s.Index)
+		havocAddrTaken(cs, ca.fn, ca.addrTaken)
 		return cs
 
 	case *ir.Eval:
@@ -1871,104 +2052,21 @@ func (ca *contractAnalyzer) analyzeStmt(cs *contractState, stmt ir.Stmt) *contra
 
 	case *ir.If:
 		ca.checkExprObligations(cs, s.Pos, s.Cond)
-		thenCS := cs.clone()
-		ca.refineCond(thenCS, s.Cond, true)
-		closeDiffs(thenCS.st)
-		thenOut := ca.analyzeBlock(thenCS, s.Then)
+		return ca.visitIf(cs, s, ca.analyzeBlock)
 
-		elseCS := cs.clone()
-		ca.refineCond(elseCS, s.Cond, false)
-		closeDiffs(elseCS.st)
-		elseOut := ca.analyzeBlock(elseCS, s.Else)
-
-		return thenOut.join(elseOut)
+	case *ir.Break, *ir.Continue:
+		cs.st.unreachable = true
+		return cs
 
 	case *ir.ForRange:
 		ca.checkExprObligations(cs, s.Pos, s.Start)
 		ca.checkExprObligations(cs, s.Pos, s.End)
-		startIv, startAf, _ := ca.fc.evalAbstract(cs.st, s.Start)
-		endIv, endAf, _ := ca.fc.evalAbstract(cs.st, s.End)
-
-		mutated := collectMutatedLocals(s.Body)
-		bodyCS := cs.clone()
-		for lid := range mutated {
-			if lid != s.ItemID {
-				bodyCS.havocVar(lid)
-				loc := ca.fn.LocalByID(lid)
-				if tiv := typeInterval(loc.Type); tiv.Known {
-					bodyCS.st.setInterval(lid, tiv)
-				}
-				bodyCS.st.affines[lid] = affineVar(lid)
-			}
-		}
-		bodyCS.havocVar(s.ItemID)
-		bodyCS.st.affines[s.ItemID] = affineVar(s.ItemID)
-		lo := int64(math.MinInt64)
-		hi := int64(math.MaxInt64)
-		hasLo, hasHi := false, false
-		if startIv.Known {
-			lo = startIv.Lo
-			hasLo = true
-		}
-		if endIv.Known {
-			if s.Inclusive {
-				hi = endIv.Hi
-			} else if endIv.Hi > math.MinInt64 {
-				hi = endIv.Hi - 1
-			}
-			hasHi = true
-		}
-		if hasLo && hasHi && lo <= hi {
-			bodyCS.st.setInterval(s.ItemID, rangeInterval(lo, hi))
-		} else if hasLo {
-			bodyCS.st.setInterval(s.ItemID, rangeInterval(lo, math.MaxInt64))
-		} else if hasHi {
-			bodyCS.st.setInterval(s.ItemID, rangeInterval(math.MinInt64, hi))
-		}
-		if startAf.valid && startAf.varA >= 0 && startAf.coeffA == 1 && startAf.varB == -1 {
-			bodyCS.st.addDiff(startAf.varA, s.ItemID, -startAf.c)
-		}
-		if endAf.valid && endAf.varA >= 0 && endAf.coeffA == 1 && endAf.varB == -1 {
-			delta := endAf.c - 1
-			if s.Inclusive {
-				delta = endAf.c
-			}
-			bodyCS.st.addDiff(s.ItemID, endAf.varA, delta)
-		}
-		_ = ca.analyzeBlock(bodyCS, s.Body)
-
-		after := cs.clone()
-		for lid := range mutated {
-			after.havocVar(lid)
-			loc := ca.fn.LocalByID(lid)
-			if tiv := typeInterval(loc.Type); tiv.Known {
-				after.st.setInterval(lid, tiv)
-			}
-			after.st.affines[lid] = affineVar(lid)
-		}
-		return after
+		return ca.visitRange(cs, s, ca.analyzeBlock)
 
 	case *ir.While:
-		mutated := collectMutatedLocals(s.Body)
-		entry := cs.clone()
-		for lid := range mutated {
-			entry.havocVar(lid)
-			loc := ca.fn.LocalByID(lid)
-			if tiv := typeInterval(loc.Type); tiv.Known {
-				entry.st.setInterval(lid, tiv)
-			}
-			entry.st.affines[lid] = affineVar(lid)
-		}
+		entry, _ := ca.loopEntry(cs, s.Body)
 		ca.checkExprObligations(entry, s.Pos, s.Cond)
-		guard := entry.clone()
-		ca.refineCond(guard, s.Cond, true)
-		_ = ca.analyzeBlock(guard, s.Body)
-
-		exit := entry.clone()
-		if !hasLoopBreak(s.Body) {
-			ca.refineCond(exit, s.Cond, false)
-		}
-		return exit
+		return ca.visitWhile(entry, s, ca.analyzeBlock)
 
 	case *ir.Return:
 		ca.hasReturn = true
@@ -2121,7 +2219,7 @@ func (ca *contractAnalyzer) checkExprObligations(cs *contractState, pos ir.Pos, 
 		if norm != "sizeof" && norm != "@sizeof" && norm != "len" && norm != "assert" &&
 			norm != "requires" && norm != "ensures" && !strings.HasPrefix(norm, "verify::") {
 			// Mutating or unknown calls may overwrite any address-taken local via aliasing pointers.
-			havocAddrTaken(cs, ca.fn, collectAddrTakenLocals(ca.fn))
+			havocAddrTaken(cs, ca.fn, ca.addrTaken)
 		}
 	case *ir.HostGetIndex:
 		ca.checkExprObligations(cs, pos, ex.Obj)

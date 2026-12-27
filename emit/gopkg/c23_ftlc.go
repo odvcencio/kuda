@@ -67,7 +67,8 @@ func canLowerStmtListToC23(stmts []ir.Stmt, ctx *emitContext) bool {
 				return false
 			}
 		case *ir.ForRange:
-			if !canLowerExprToC23(s.Start, ctx) || !canLowerExprToC23(s.End, ctx) || !canLowerStmtListToC23(s.Body, ctx) {
+			// Parallel loops need the Go scheduler, even on amd64.
+			if s.Parallel || !canLowerExprToC23(s.Start, ctx) || !canLowerExprToC23(s.End, ctx) || !canLowerStmtListToC23(s.Body, ctx) {
 				return false
 			}
 		case *ir.Switch:

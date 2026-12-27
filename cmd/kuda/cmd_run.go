@@ -21,7 +21,7 @@ import (
 	"github.com/odvcencio/kuda/pkg"
 )
 
-const scriptCacheSchema = "kuda-script-cache-v1"
+const scriptCacheSchema = "kuda-script-cache-v2"
 
 func cmdRun(args []string) (int, error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
@@ -33,7 +33,7 @@ func cmdRun(args []string) (int, error) {
 	noMIROpt := fs.Bool("no-mir-opt", false, "disable default Typed MIR optimizer before running")
 	optDCE := fs.Bool("opt-dce", false, "enable call-graph dead-function elimination with --mir-opt")
 	proofOpt := fs.Bool("proof-opt", false, "run proof-guided optimization before running")
-	runtimeStr := fs.String("runtime", "pthread", "concurrency runtime: pthread or fibers")
+	runtimeStr := fs.String("runtime", "fibers", "concurrency runtime: pthread or fibers")
 	inFile, progArgs, err := parseInterspersed(fs, args)
 	if err != nil {
 		return 2, err
@@ -176,7 +176,7 @@ func scriptCacheKey(canonical []byte, optLevel, march, runtimeMode string, prep 
 }
 
 func runScriptSource(ctx context.Context, displayName string, rawSrc []byte, optLevel, march string, prep emitPrepOptions, noCache, diffOpt bool, progArgs []string) (int, error) {
-	return runScriptSourceWithRuntime(ctx, displayName, rawSrc, optLevel, march, "pthread", prep, noCache, diffOpt, progArgs)
+	return runScriptSourceWithRuntime(ctx, displayName, rawSrc, optLevel, march, "fibers", prep, noCache, diffOpt, progArgs)
 }
 
 func runScriptSourceWithRuntime(ctx context.Context, displayName string, rawSrc []byte, optLevel, march, runtimeMode string, prep emitPrepOptions, noCache, diffOpt bool, progArgs []string) (int, error) {

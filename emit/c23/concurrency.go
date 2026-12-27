@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/odvcencio/kuda/emit/internal/parfor"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -224,7 +225,7 @@ func emitConcurrencyRuntime(b *strings.Builder) {
 }
 
 // emitFiberConcurrencyRuntime emits the zero-alloc cooperative M:N fiber runtime
-// (`par`, `alt`, bounded ring-buffer `chan<T>`) with zero `<pthread.h>` or `-lpthread`.
+// for structured fork/join, bounded channels and select.
 func emitFiberConcurrencyRuntime(b *strings.Builder, budget FiberBudget) {
 	b.WriteString("enum {\n")
 	fmt.Fprintf(b, "    KUDA_CHAN_DEFAULT_CAP = %du,\n", kudaChanDefaultCap)
@@ -234,26 +235,41 @@ func emitFiberConcurrencyRuntime(b *strings.Builder, budget FiberBudget) {
 	b.WriteString(EmitFiberRuntimeC23(budget))
 	b.WriteString("\n#define KD_FIBER_LANG_RUNTIME 1\n")
 	b.WriteString("static kd_fiber_sched_t kd_global_fiber_sched;\n")
-	b.WriteString("static bool kd_global_fiber_inited = false;\n")
-	b.WriteString("[[maybe_unused]] static inline kd_fiber_sched_t *kd_fiber_default_sched(void) {\n")
-	b.WriteString("    if (!kd_global_fiber_inited) {\n")
-	b.WriteString("        kd_fiber_init(&kd_global_fiber_sched);\n")
-	b.WriteString("        kd_global_fiber_inited = true;\n")
-	b.WriteString("    }\n")
-	b.WriteString("    return &kd_global_fiber_sched;\n")
-	b.WriteString("}\n")
-	b.WriteString("[[maybe_unused]] static inline void kd_fiber_join_group(kd_fiber_sched_t *s, const uint32_t *done_count, uint32_t want) {\n")
-	b.WriteString("    if (s->cur_id >= 0) {\n")
-	b.WriteString("        while (*done_count < want) {\n")
-	b.WriteString("            kd_fiber_yield(s);\n")
-	b.WriteString("        }\n")
-	b.WriteString("        return;\n")
-	b.WriteString("    }\n")
-	b.WriteString("    kd_fiber_run(s);\n")
-	b.WriteString("    if (*done_count < want) {\n")
-	b.WriteString("        kd_trap(35 /* EDEADLK */);\n")
-	b.WriteString("    }\n")
-	b.WriteString("}\n\n")
+	if budget.WorkerThreads > 1 {
+		b.WriteString(`static pthread_once_t kd_fiber_once = PTHREAD_ONCE_INIT;
+static void kd_fiber_global_init(void) { kd_fiber_init(&kd_global_fiber_sched); }
+[[maybe_unused]] static inline kd_fiber_sched_t *kd_fiber_default_sched(void) {
+    pthread_once(&kd_fiber_once, kd_fiber_global_init);
+`)
+	} else {
+		b.WriteString(`static bool kd_global_fiber_inited = false;
+[[maybe_unused]] static inline kd_fiber_sched_t *kd_fiber_default_sched(void) {
+    if (!kd_global_fiber_inited) {
+        kd_fiber_init(&kd_global_fiber_sched);
+        kd_global_fiber_inited = true;
+    }
+`)
+	}
+	b.WriteString(`    return &kd_global_fiber_sched;
+}
+
+[[maybe_unused]] static inline void kd_fiber_join_group(kd_fiber_sched_t *s, const kd_fiber_done_t *done_count, uint32_t want) {
+    int32_t id = kd_fiber_cur_id(s);
+    if (id < 0) {
+        kd_fiber_run(s);
+    } else if (kd_fiber_done_load(done_count) < want) {
+        KD_LOCK(s->park_mu);
+        kd_fiber_t *f = &s->slots[id];
+        f->join_count = done_count;
+        f->join_target = want;
+        f->state = KD_FIBER_JOIN;
+        KD_UNLOCK(s->park_mu);
+        kd_fiber_suspend(s, KD_POST_PARK);
+    }
+    if (kd_fiber_done_load(done_count) < want) kd_trap(35 /* EDEADLK */);
+}
+
+`)
 }
 
 // emitChanTypedef emits the typed zero-heap bounded channel wrapper for a `chan<T>`.
@@ -292,7 +308,7 @@ func (e *emitter) emitChanTypedef(b *strings.Builder, key string, t ir.Type) {
 		b.WriteString("    return obj;\n")
 		b.WriteString("}\n")
 
-		fmt.Fprintf(b, "[[maybe_unused]] static inline void %s_destroy(%s *obj) { (void)obj; }\n", pfx, objT)
+		fmt.Fprintf(b, "[[maybe_unused]] static inline void %s_destroy(%s *obj) { if (obj->ring) kd_fiber_chan_destroy(&obj->sync); }\n", pfx, objT)
 
 		fmt.Fprintf(b, "[[maybe_unused]] static inline void %s_close(%s ch) {\n", pfx, ptrT)
 		b.WriteString("    if (ch) kd_fiber_chan_close(kd_fiber_default_sched(), &ch->sync);\n")
@@ -400,24 +416,50 @@ func (e *emitter) hasConcurrency() bool {
 		}
 	}
 	for _, fn := range e.mod.Funcs {
-		if typeUsesChan(fn.Ret) {
-			return true
-		}
-		for _, p := range fn.Params {
-			if typeUsesChan(p.Type) {
-				return true
-			}
-		}
-		for _, l := range fn.Locals {
-			if typeUsesChan(l.Type) {
-				return true
-			}
-		}
-		if stmtsHaveConcurrency(fn.Body) {
+		if funcHasConcurrency(fn) {
 			return true
 		}
 	}
 	return false
+}
+
+func funcHasConcurrency(fn *ir.Func) bool {
+	if typeUsesChan(fn.Ret) {
+		return true
+	}
+	for _, p := range fn.Params {
+		if typeUsesChan(p.Type) {
+			return true
+		}
+	}
+	for _, l := range fn.Locals {
+		if typeUsesChan(l.Type) {
+			return true
+		}
+	}
+	return stmtsHaveConcurrency(fn.Body)
+}
+
+func resolveFiberWorkers(mod *ir.Module, requested int) int {
+	if requested != 0 {
+		return min(64, max(1, requested))
+	}
+	workers := 0
+	for _, fn := range mod.Funcs {
+		if !funcHasConcurrency(fn) {
+			continue
+		}
+		for _, attr := range fn.Attrs {
+			if strings.HasPrefix(strings.TrimPrefix(attr, "@"), "budget(") && strings.Contains(attr, "threads") {
+				workers = max(workers, parfor.Workers(fn))
+				break
+			}
+		}
+	}
+	if workers == 0 {
+		return 4
+	}
+	return workers
 }
 
 func typeUsesChan(t ir.Type) bool {
@@ -546,7 +588,7 @@ func stmtsHaveConcurrency(stmts []ir.Stmt) bool {
 				return true
 			}
 		case *ir.ForRange:
-			if exprHasConcurrency(s.Start) || exprHasConcurrency(s.End) || stmtsHaveConcurrency(s.Body) {
+			if s.Parallel || exprHasConcurrency(s.Start) || exprHasConcurrency(s.End) || stmtsHaveConcurrency(s.Body) {
 				return true
 			}
 		case *ir.Switch:
@@ -730,278 +772,6 @@ func (e *emitter) emitChanCleanups(b *strings.Builder, slots []chanSlotInfo, dep
 	}
 }
 
-// collectLocalIDs gathers all local variable IDs read, written, or bound in stmts.
-func collectLocalIDs(stmts []ir.Stmt, out map[int]bool) {
-	var walkE func(ir.Expr)
-	var walkS func([]ir.Stmt)
-	walkE = func(ex ir.Expr) {
-		if ex == nil {
-			return
-		}
-		switch x := ex.(type) {
-		case *ir.LocalGet:
-			out[x.LocalID] = true
-		case *ir.Unary:
-			walkE(x.Operand)
-		case *ir.Binary:
-			walkE(x.Left)
-			walkE(x.Right)
-		case *ir.Cast:
-			walkE(x.Src)
-		case *ir.FieldGet:
-			walkE(x.Base)
-		case *ir.IndexGet:
-			walkE(x.Base)
-			walkE(x.Index)
-		case *ir.StructLit:
-			for _, f := range x.Fields {
-				walkE(f.Val)
-			}
-		case *ir.ArrayLit:
-			for _, el := range x.Elems {
-				walkE(el)
-			}
-		case *ir.MakeEnum:
-			for _, p := range x.Payload {
-				walkE(p)
-			}
-		case *ir.TagOf:
-			walkE(x.Val)
-		case *ir.MemLoad:
-			walkE(x.Addr)
-		case *ir.MemEq:
-			walkE(x.A)
-			walkE(x.B)
-			walkE(x.Len)
-		case *ir.SliceMake:
-			walkE(x.Ptr)
-			walkE(x.Len)
-		case *ir.SlicePtr:
-			walkE(x.Slice)
-		case *ir.SliceLen:
-			walkE(x.Slice)
-		case *ir.SliceSub:
-			walkE(x.Slice)
-			walkE(x.Start)
-			walkE(x.End)
-		case *ir.SimdOp:
-			for _, a := range x.Args {
-				walkE(a)
-			}
-		case *ir.MathUnary:
-			walkE(x.Arg)
-		case *ir.MathBinary:
-			walkE(x.A)
-			walkE(x.B)
-		case *ir.Call:
-			for _, a := range x.Args {
-				walkE(a)
-			}
-		case *ir.ChanMake:
-			walkE(x.Cap)
-		case *ir.RecvExpr:
-			walkE(x.Channel)
-		case *ir.TryExpr:
-			walkE(x.Operand)
-		}
-	}
-	walkS = func(list []ir.Stmt) {
-		for _, st := range list {
-			switch s := st.(type) {
-			case *ir.LocalSet:
-				out[s.LocalID] = true
-				walkE(s.Val)
-			case *ir.GlobalSet:
-				walkE(s.Val)
-			case *ir.FieldSet:
-				walkE(s.Base)
-				walkE(s.Val)
-			case *ir.IndexSet:
-				walkE(s.Base)
-				walkE(s.Index)
-				walkE(s.Val)
-			case *ir.MemStore:
-				walkE(s.Addr)
-				walkE(s.Val)
-			case *ir.MemCopy:
-				walkE(s.Dst)
-				walkE(s.Src)
-				walkE(s.Len)
-			case *ir.MemZero:
-				walkE(s.Dst)
-				walkE(s.Len)
-			case *ir.If:
-				walkE(s.Cond)
-				walkS(s.Then)
-				walkS(s.Else)
-			case *ir.While:
-				walkE(s.Cond)
-				walkS(s.Body)
-			case *ir.ForRange:
-				out[s.ItemID] = true
-				walkE(s.Start)
-				walkE(s.End)
-				walkS(s.Body)
-			case *ir.Switch:
-				walkE(s.Scrutinee)
-				for _, c := range s.Cases {
-					walkS(c.Body)
-				}
-				walkS(s.Default)
-			case *ir.Return:
-				walkE(s.Val)
-			case *ir.Fail:
-				walkE(s.Val)
-			case *ir.Defer:
-				walkS(s.Body)
-			case *ir.ArenaBlock:
-				if s.LocalID >= 0 {
-					out[s.LocalID] = true
-				}
-				walkE(s.Capacity)
-				walkS(s.Body)
-			case *ir.RforkBlock:
-				walkE(s.Flags)
-				walkS(s.Body)
-			case *ir.MountStmt:
-				walkE(s.Source)
-				walkE(s.Target)
-				walkE(s.Flags)
-			case *ir.BindStmt:
-				walkE(s.Source)
-				walkE(s.Target)
-				walkE(s.Flags)
-			case *ir.ParBlock:
-				for _, br := range s.Branches {
-					walkS(br)
-				}
-			case *ir.AltBlock:
-				for _, arm := range s.Arms {
-					if arm.BindID >= 0 {
-						out[arm.BindID] = true
-					}
-					walkE(arm.Channel)
-					walkE(arm.SendVal)
-					walkS(arm.Body)
-				}
-			case *ir.SendStmt:
-				walkE(s.Channel)
-				walkE(s.Val)
-			case *ir.Eval:
-				walkE(s.Expr)
-			}
-		}
-	}
-	walkS(stmts)
-}
-
-// collectLocalIDsExcludingPar gathers all local IDs referenced in root skipping the given target ParBlock.
-func collectLocalIDsExcludingPar(root []ir.Stmt, target *ir.ParBlock, out map[int]bool) {
-	var walkE func(ir.Expr)
-	var walkS func([]ir.Stmt)
-	walkE = func(ex ir.Expr) {
-		if ex == nil {
-			return
-		}
-		tmp := map[int]bool{}
-		collectLocalIDs([]ir.Stmt{&ir.Eval{Expr: ex}}, tmp)
-		for id := range tmp {
-			out[id] = true
-		}
-	}
-	walkS = func(list []ir.Stmt) {
-		for _, st := range list {
-			if pb, ok := st.(*ir.ParBlock); ok && pb == target {
-				continue
-			}
-			switch s := st.(type) {
-			case *ir.LocalSet:
-				out[s.LocalID] = true
-				walkE(s.Val)
-			case *ir.GlobalSet:
-				walkE(s.Val)
-			case *ir.FieldSet:
-				walkE(s.Base)
-				walkE(s.Val)
-			case *ir.IndexSet:
-				walkE(s.Base)
-				walkE(s.Index)
-				walkE(s.Val)
-			case *ir.MemStore:
-				walkE(s.Addr)
-				walkE(s.Val)
-			case *ir.MemCopy:
-				walkE(s.Dst)
-				walkE(s.Src)
-				walkE(s.Len)
-			case *ir.MemZero:
-				walkE(s.Dst)
-				walkE(s.Len)
-			case *ir.If:
-				walkE(s.Cond)
-				walkS(s.Then)
-				walkS(s.Else)
-			case *ir.While:
-				walkE(s.Cond)
-				walkS(s.Body)
-			case *ir.ForRange:
-				out[s.ItemID] = true
-				walkE(s.Start)
-				walkE(s.End)
-				walkS(s.Body)
-			case *ir.Switch:
-				walkE(s.Scrutinee)
-				for _, c := range s.Cases {
-					walkS(c.Body)
-				}
-				walkS(s.Default)
-			case *ir.Return:
-				walkE(s.Val)
-			case *ir.Fail:
-				walkE(s.Val)
-			case *ir.Defer:
-				walkS(s.Body)
-			case *ir.ArenaBlock:
-				if s.LocalID >= 0 {
-					out[s.LocalID] = true
-				}
-				walkE(s.Capacity)
-				walkS(s.Body)
-			case *ir.RforkBlock:
-				walkE(s.Flags)
-				walkS(s.Body)
-			case *ir.MountStmt:
-				walkE(s.Source)
-				walkE(s.Target)
-				walkE(s.Flags)
-			case *ir.BindStmt:
-				walkE(s.Source)
-				walkE(s.Target)
-				walkE(s.Flags)
-			case *ir.ParBlock:
-				for _, br := range s.Branches {
-					walkS(br)
-				}
-			case *ir.AltBlock:
-				for _, arm := range s.Arms {
-					if arm.BindID >= 0 {
-						out[arm.BindID] = true
-					}
-					walkE(arm.Channel)
-					walkE(arm.SendVal)
-					walkS(arm.Body)
-				}
-			case *ir.SendStmt:
-				walkE(s.Channel)
-				walkE(s.Val)
-			case *ir.Eval:
-				walkE(s.Expr)
-			}
-		}
-	}
-	walkS(root)
-}
-
 func (e *emitter) ptrFieldDecl(t ir.Type, name string) string {
 	if t.Kind == ir.TypeArray && t.Elem != nil {
 		var dims strings.Builder
@@ -1037,6 +807,25 @@ func (e *emitter) localAddrExpr(l ir.Local) string {
 	return "&" + e.localCName(l)
 }
 
+// workerBody isolates lexical state while keeping nested helpers in declaration order.
+func (e *emitter) workerBody(stmts []ir.Stmt, refs, ptrs map[int]string, prefix string, depth int) (string, []chanSlotInfo, []string, error) {
+	captures, raw, slots, order := e.captureMap, e.captureRawPtr, e.chanSlots, e.chanOrderFn
+	stack, worker, root, alts := e.deferStk, e.inParWorker, e.scopeRootStmts, e.altRRDecls
+	defer func() {
+		e.captureMap, e.captureRawPtr, e.chanSlots, e.chanOrderFn = captures, raw, slots, order
+		e.deferStk, e.inParWorker, e.scopeRootStmts, e.altRRDecls = stack, worker, root, alts
+	}()
+	chOrder, chByID, err := e.collectLocalChanSlots(e.curFunc, stmts, prefix)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	e.captureMap, e.captureRawPtr, e.chanSlots, e.chanOrderFn = refs, ptrs, chByID, chOrder
+	e.deferStk, e.inParWorker, e.scopeRootStmts, e.altRRDecls = nil, true, stmts, nil
+	var body strings.Builder
+	err = e.emitStmts(&body, stmts, depth)
+	return body.String(), chOrder, e.altRRDecls, err
+}
+
 // emitParBlock lowers Alef structured fork-join `par { br0; br1; ... }` using
 // stack-allocated per-branch context structs and pthread_create + pthread_join.
 // All branches are strictly joined before leaving the lexical scope (zero heap
@@ -1063,12 +852,12 @@ func (e *emitter) emitParBlock(b *strings.Builder, s *ir.ParBlock, depth int) er
 		outsideSet[id] = true
 	}
 	// Walk enclosing scope body (function body or enclosing par worker body).
-	collectLocalIDsExcludingPar(e.scopeRootStmts, s, outsideSet)
+	parfor.Collect(e.scopeRootStmts, s, outsideSet)
 
 	branchUsed := make([]map[int]bool, n)
 	for i, br := range s.Branches {
 		u := make(map[int]bool)
-		collectLocalIDs(br, u)
+		parfor.Collect(br, nil, u)
 		branchUsed[i] = u
 	}
 
@@ -1077,8 +866,6 @@ func (e *emitter) emitParBlock(b *strings.Builder, s *ir.ParBlock, depth int) er
 		fnName    string
 		captured  []ir.Local
 		privLocal []ir.Local
-		chanOrder []chanSlotInfo
-		chanByID  map[int]chanSlotInfo
 	}
 	plans := make([]branchPlan, n)
 
@@ -1117,24 +904,6 @@ func (e *emitter) emitParBlock(b *strings.Builder, s *ir.ParBlock, depth int) er
 			}
 		}
 
-		// Emit hoisted context struct & worker function with isolated emitter state.
-		var innerAltDecls []string
-		savedCapture := e.captureMap
-		savedRawPtr := e.captureRawPtr
-		savedChanSlots := e.chanSlots
-		savedChanOrder := e.chanOrderFn
-		savedDefer := e.deferStk
-		savedInPar := e.inParWorker
-		savedRoot := e.scopeRootStmts
-		savedAltDecls := e.altRRDecls
-
-		chOrder, chByID, err := e.collectLocalChanSlots(e.curFunc, br, fmt.Sprintf("p%d_%d_", parID, i))
-		if err != nil {
-			return err
-		}
-		plan.chanOrder = chOrder
-		plan.chanByID = chByID
-
 		newCapture := make(map[int]string, len(plan.captured))
 		newRawPtr := make(map[int]string, len(plan.captured))
 		for _, loc := range plan.captured {
@@ -1143,44 +912,15 @@ func (e *emitter) emitParBlock(b *strings.Builder, s *ir.ParBlock, depth int) er
 			newRawPtr[loc.ID] = "_kd_ctx->" + fName
 		}
 
-		e.captureMap = newCapture
-		e.captureRawPtr = newRawPtr
-		e.chanSlots = chByID
-		e.chanOrderFn = chOrder
-		e.deferStk = nil
-		e.inParWorker = true
-		e.scopeRootStmts = br
-		e.altRRDecls = nil
-
-		var bodyBuf strings.Builder
-		if err := e.emitStmts(&bodyBuf, br, 1); err != nil {
-			e.captureMap = savedCapture
-			e.captureRawPtr = savedRawPtr
-			e.chanSlots = savedChanSlots
-			e.chanOrderFn = savedChanOrder
-			e.deferStk = savedDefer
-			e.inParWorker = savedInPar
-			e.scopeRootStmts = savedRoot
-			e.altRRDecls = savedAltDecls
+		body, channels, innerAltDecls, err := e.workerBody(br, newCapture, newRawPtr, fmt.Sprintf("p%d_%d_", parID, i), 1)
+		if err != nil {
 			return err
 		}
-		innerAltDecls = e.altRRDecls
-
-		// Restore enclosing state (NOTE: any nested par hoisted into e.hoistedDefs stays
-		// ahead of this worker function, preserving topological declaration order!).
-		e.captureMap = savedCapture
-		e.captureRawPtr = savedRawPtr
-		e.chanSlots = savedChanSlots
-		e.chanOrderFn = savedChanOrder
-		e.deferStk = savedDefer
-		e.inParWorker = savedInPar
-		e.scopeRootStmts = savedRoot
-		e.altRRDecls = savedAltDecls
 
 		// Append context struct and static worker function to e.hoistedDefs.
 		fmt.Fprintf(&e.hoistedDefs, "typedef struct {\n")
 		if e.opts.UseFibers {
-			e.hoistedDefs.WriteString("    uint32_t *_kd_par_done;\n")
+			e.hoistedDefs.WriteString("    kd_fiber_done_t *_kd_par_done;\n")
 		}
 		if len(plan.captured) == 0 && !e.opts.UseFibers {
 			e.hoistedDefs.WriteString("    uint8_t _unused;\n")
@@ -1196,7 +936,7 @@ func (e *emitter) emitParBlock(b *strings.Builder, s *ir.ParBlock, depth int) er
 			fmt.Fprintf(&e.hoistedDefs, "static void *%s(void *_kd_arg) {\n", plan.fnName)
 		}
 		fmt.Fprintf(&e.hoistedDefs, "    [[maybe_unused]] %s *_kd_ctx = (%s *)_kd_arg;\n", plan.ctxType, plan.ctxType)
-		e.emitChanSlotDecls(&e.hoistedDefs, plan.chanOrder, 1)
+		e.emitChanSlotDecls(&e.hoistedDefs, channels, 1)
 		for _, loc := range plan.privLocal {
 			fmt.Fprintf(&e.hoistedDefs, "    [[maybe_unused]] %s = %s;\n",
 				e.cDecl(loc.Type, e.localCName(loc)), e.zeroValue(loc.Type))
@@ -1204,11 +944,11 @@ func (e *emitter) emitParBlock(b *strings.Builder, s *ir.ParBlock, depth int) er
 		for _, decl := range innerAltDecls {
 			fmt.Fprintf(&e.hoistedDefs, "    %s\n", decl)
 		}
-		e.hoistedDefs.WriteString(bodyBuf.String())
+		e.hoistedDefs.WriteString(body)
 		if !stmtsEndWithReturn(br) {
-			e.emitChanCleanups(&e.hoistedDefs, plan.chanOrder, 1)
+			e.emitChanCleanups(&e.hoistedDefs, channels, 1)
 			if e.opts.UseFibers {
-				e.hoistedDefs.WriteString("    (*_kd_ctx->_kd_par_done)++;\n")
+				e.hoistedDefs.WriteString("    kd_fiber_atomic_inc_u32(_kd_ctx->_kd_par_done);\n")
 			} else {
 				e.hoistedDefs.WriteString("    return NULL;\n")
 			}
@@ -1221,7 +961,7 @@ func (e *emitter) emitParBlock(b *strings.Builder, s *ir.ParBlock, depth int) er
 	if e.opts.UseFibers {
 		fmt.Fprintf(b, "%s{ /* par structured fork-join on cooperative fibers (%d branches) */\n", ind, n)
 		fmt.Fprintf(b, "%s    kd_fiber_sched_t *_kd_fs_%d = kd_fiber_default_sched();\n", ind, parID)
-		fmt.Fprintf(b, "%s    uint32_t _kd_pdone_%d = 0u;\n", ind, parID)
+		fmt.Fprintf(b, "%s    kd_fiber_done_t _kd_pdone_%d = 0u;\n", ind, parID)
 		for i, plan := range plans {
 			ctxVar := fmt.Sprintf("_kd_pctx_%d_%d", parID, i)
 			inits := make([]string, 0, len(plan.captured)+1)
@@ -1239,7 +979,7 @@ func (e *emitter) emitParBlock(b *strings.Builder, s *ir.ParBlock, depth int) er
 		}
 		fmt.Fprintf(b, "%s    if (_kd_pfail_%d) { kd_trap(11 /* EAGAIN */); }\n", ind, parID)
 		fmt.Fprintf(b, "%s    kd_fiber_join_group(_kd_fs_%d, &_kd_pdone_%d, _kd_pspawned_%d);\n", ind, parID, parID, parID)
-		fmt.Fprintf(b, "%s    if (_kd_fs_%d->stack_overflows > 0u) { kd_trap(75 /* EOVERFLOW */); }\n", ind, parID)
+		fmt.Fprintf(b, "%s    if (kd_fiber_overflows(_kd_fs_%d) > 0u) { kd_trap(75 /* EOVERFLOW */); }\n", ind, parID)
 		fmt.Fprintf(b, "%s}\n", ind)
 		return nil
 	}
@@ -1480,7 +1220,7 @@ func (e *emitter) emitAltBlock(b *strings.Builder, s *ir.AltBlock, depth int) er
 }
 
 // emitFiberAltBlock lowers Alef `alt { ... }` onto `kd_fiber_alt` / `kd_fiber_timeout`
-// with deterministic round-robin arm rotation and zero `<pthread.h>` dependency.
+// with deterministic round-robin arm rotation across ready channels.
 func (e *emitter) emitFiberAltBlock(
 	b *strings.Builder,
 	altID int,
@@ -1503,7 +1243,7 @@ func (e *emitter) emitFiberAltBlock(
 			fmt.Fprintf(b, "%s{ /* alt timeout-only on cooperative fibers */\n", ind)
 			fmt.Fprintf(b, "%s    kd_fiber_sched_t *_kd_fs_%d = kd_fiber_default_sched();\n", ind, altID)
 			fmt.Fprintf(b, "%s    int64_t _kd_adur_%d = (int64_t)(%s);\n", ind, altID, durStr)
-			fmt.Fprintf(b, "%s    if (_kd_fs_%d->cur_id >= 0) { kd_fiber_timeout(_kd_fs_%d, _kd_adur_%d); }\n", ind, altID, altID, altID)
+			fmt.Fprintf(b, "%s    if (kd_fiber_cur_id(_kd_fs_%d) >= 0) { kd_fiber_timeout(_kd_fs_%d, _kd_adur_%d); }\n", ind, altID, altID, altID)
 			fmt.Fprintf(b, "%s    else { kd_fiber_park_wait_ns(_kd_fs_%d, _kd_adur_%d); }\n", ind, altID, altID)
 			if err := e.emitStmts(b, timeoutArm.Body, depth+1); err != nil {
 				return err

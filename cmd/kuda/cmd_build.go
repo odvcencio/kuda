@@ -190,7 +190,7 @@ func cmdBuild(args []string) error {
 	emitAttest := fs.Bool("attest", false, "emit SLSA v1.0 provenance (.slsa.json) and CycloneDX 1.5 SBOM (.cdx.json)")
 	platformStr := fs.String("platform", "", "native cross-compile target(s): os/arch[,os/arch...] or all")
 	ccStr := fs.String("cc", "", "native compiler backend: auto, ftlc, zig, clang, gcc, or portable")
-	runtimeStr := fs.String("runtime", "pthread", "concurrency runtime for c23 target: pthread or fibers")
+	runtimeStr := fs.String("runtime", "fibers", "concurrency runtime for c23 target: pthread or fibers")
 	pos, _, err := parseInterspersedMulti(fs, args)
 	if err != nil {
 		return err
@@ -482,7 +482,7 @@ func writeReceiptFile(path string, r *ir.Receipt) error {
 func parseC23RuntimeFlag(raw string) (string, error) {
 	mode := strings.ToLower(strings.TrimSpace(raw))
 	if mode == "" {
-		return "pthread", nil
+		return "fibers", nil
 	}
 	switch mode {
 	case "pthread", "fibers":

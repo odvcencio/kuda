@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/odvcencio/kuda/emit/internal/parfor"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -26,9 +27,11 @@ type Options struct {
 	// AutoSeccompMain installs the synthesized zero-alloc cBPF seccomp filter at the start of `main()`
 	// before executing user code (used by cellrun for defense-in-depth inside Tier-1 cells).
 	AutoSeccompMain bool
-	// UseFibers lowers `par`, `chan<T>`, and `alt` onto the zero-alloc M:N cooperative
-	// fiber scheduler (`EmitFiberRuntimeC23`) instead of `<pthread.h>`, avoiding `-lpthread`.
+	// UseFibers lowers `par for`, `par`, `chan<T>`, and `alt` onto the zero-alloc M:N cooperative
+	// fiber scheduler. Set it to false for one native thread per branch.
 	UseFibers bool
+	// FiberWorkers selects the worker count (0 uses thread budgets, 1 needs no pthreads).
+	FiberWorkers int
 	// MaxFibers overrides the static fiber slab capacity when UseFibers is true (default 1024).
 	MaxFibers int
 	// FiberStackBytes overrides the fixed per-fiber stack size in bytes when UseFibers is true (default 4096).
@@ -43,6 +46,7 @@ func DefaultOptions() Options {
 		EmitLineDirectives: true,
 		EmitMainWrapper:    true,
 		EnableDCE:          true,
+		UseFibers:          true,
 	}
 }
 
@@ -2036,6 +2040,11 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		if err != nil {
 			return err
 		}
+		if s.Parallel && !e.inParWorker {
+			if plan := parfor.Analyze(e.curFunc, s); !plan.Serial {
+				return e.emitParFor(b, s, plan, startStr, endStr, depth)
+			}
+		}
 		e.tmpSeq++
 		endVar := fmt.Sprintf("_kd_end_%d", e.tmpSeq)
 		itemCT := e.cType(item.Type)
@@ -2111,7 +2120,7 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 			}
 			e.emitChanCleanups(b, e.chanOrderFn, depth)
 			if e.opts.UseFibers {
-				fmt.Fprintf(b, "%s(*_kd_ctx->_kd_par_done)++;\n", ind)
+				fmt.Fprintf(b, "%skd_fiber_atomic_inc_u32(_kd_ctx->_kd_par_done);\n", ind)
 				fmt.Fprintf(b, "%sreturn;\n", ind)
 			} else {
 				fmt.Fprintf(b, "%sreturn NULL;\n", ind)

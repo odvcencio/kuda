@@ -1268,6 +1268,22 @@ func collectMutatedLocals(stmts []ir.Stmt) map[int]bool {
 			switch s := st.(type) {
 			case *ir.LocalSet:
 				out[s.LocalID] = true
+			case *ir.FieldSet:
+				if base, ok := s.Base.(*ir.LocalGet); ok {
+					out[base.LocalID] = true
+				}
+			case *ir.RforkBlock:
+				walk(s.Body)
+			case *ir.Defer:
+				walk(s.Body)
+			case *ir.ParBlock:
+				for _, br := range s.Branches {
+					walk(br)
+				}
+			case *ir.AltBlock:
+				for _, arm := range s.Arms {
+					walk(arm.Body)
+				}
 			case *ir.If:
 				walk(s.Then)
 				walk(s.Else)
@@ -1455,7 +1471,7 @@ func (fc *funcDischarger) analyzeWhile(st *abstractState, s *ir.While) *abstract
 		Formula:     fmt.Sprintf("while (%s) decreases (%s)", fc.formatExpr(s.Cond), measureStr),
 		Proven:      provenTerm,
 		Method:      "ranking_decrease",
-		Reason:       condReason(provenTerm, reason),
+		Reason:      condReason(provenTerm, reason),
 		LeanTheorem: sanitizeIdent(fc.fn.Name) + "_" + fc.parent.nextID("while_term"),
 		LeanBinders: leanBinders,
 		LeanProp:    leanProp,
