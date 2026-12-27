@@ -32,6 +32,7 @@ Every change must uphold these four boundary invariants (full rationale and Do/D
 
 ## 3. Hard Repository Rules
 
+- **Public docs in repo; internal design specs & plans in Hyphae only**: Keep `docs/SPEC.md` (canonical language specification), `ROADMAP.md` (high-level public milestone roadmap), and user/contributor operational guides in this repository. Keep all internal feature/design specs, ADRs, RFCs, engineering blueprints, and detailed phase plans exclusively in the Hyphae space (`hypha://m31labs/kuda`).
 - **Zero `replace` directives in `go.mod`**: Keep dependencies pinned to published module versions (`github.com/odvcencio/gotreesitter v1.0.0-rc.4`, `github.com/odvcencio/cells v0.5.0`).
 - **Zero root `gotreesitter/grammars` catalog imports**: Import only `gotreesitter`, `grammargen`, `overlay`, `taproot/walk`, `taproot/diag`, or standalone leaf grammars (`grammars/{cobol,fortran,lean}`).
 - **Zero `node_modules` and zero CGo**: Go packages stay `CGO_ENABLED=0`-clean; accelerate Go hot paths via `kuda build --target=gopkg`.

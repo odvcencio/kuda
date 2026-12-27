@@ -5,6 +5,29 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-26
+
+Systems, safety, and verification leapfrogs release: static `trait`s + `@specialize`, `linear` handles with deterministic LIFO `drop`, unboxed `T ! (A | B)` error unions, `const` generics, `@unit` SI algebra, `@wire @bits(N)` bitfields, `@step(hz, rollback)`, proof-guided MIR optimization (`--proof-opt`), capability-diff firewall (`kuda audit`) + Ed25519 `.kdmod` (`kuda mod`), deterministic simulation (`kuda test --sim`), MIR UB interpreter (`kuda miri`), `kuda fix`, zero-libc `--profile freestanding` + 10k-fiber scheduler, polyglot ABI (`--emit-abi=c,ts,py,lean`), function-level CAS (`pkg/cas.go`), and **3 new pure-Kuda stdlib modules** (`collections`, `netplay`, `media`).
+
+### Added
+
+- **Types Without Lifetimes & Static Safety (`frontend/`, `ir/`, `check/`, `lsp/`, `examples/phase15_leapfrog.kd`)**
+  - Static `trait`s + bounded generics + coherent concrete `@specialize` without orphan rules.
+  - `linear struct`/`enum` with idempotent deterministic LIFO `drop()`, typestate `@fsm` handles, and `alt` cancellation-safety checks (`KD3105`).
+  - Unboxed typed error unions `T ! (A | B)` with `?` widening, `/unsafe:{raw,ffi,mmio,asm}` capability lattice, `const` generics, `@unit` SI dimensional algebra, `@wire @bits(N)` bitfields with synthesized `validate_view`, and `@step(hz, rollback)`.
+  - `examples/phase15_leapfrog.kd`: compiles to a **`1,408 B`** zero-alloc static ELF (`lint --strict`: `0/0`).
+- **Proof-Guided Optimization, Freestanding & 10k Cooperative Fibers (`verify/`, `emit/c23/`)**
+  - `verify.OptimizeWithContractProofs` (`kuda build --proof-opt`) feeding static interval/contract proofs into `ir.OptimizeModule` and stamping `GuardsElided` / `ProofElisions` into `.kdreceipt.json`.
+  - `--profile freestanding` (`verify.AnalyzeFreestanding` + `c23.BuildFreestandingELF`): zero-libc ELF (`ftlc` **`704 B` `zero_alloc=true`**, `gcc` `5,200 B`, `clang` `5,400 B`, `dt_needed=0`), transitive `@no_panic` + stack/WCET bounds (`KD3204`, `KD8003`, `KD8005`, `KD8006`).
+  - Uncolored zero-alloc M:N cooperative fiber scheduler (`emit/c23/fiber_sched.go`): **10,000 fibers** in **`8,704 B`** static ELF (`zero_alloc=true`, `0` overflows).
+- **Supply-Chain Capability Firewall, `.kdmod` & Function-Level CAS (`pkg/`, `cmd/kuda/`)**
+  - `kuda.lock` v2 capability-diff firewall (`kuda audit`, `KD4305`/`KD4306`) pinning `uses`, `/unsafe`, `@budget`, and `@shareable`.
+  - Ed25519-signed, build-script-free `.kdmod` archives (`kuda mod pack|verify`), rejecting `build.rs` and ambient init.
+  - Function-level content-addressed cache (`pkg/cas.go`: `19/20` hits in `0.87 ms` on single-function edit).
+- **DST, MIRI, AutoFix, Polyglot ABI & New Stdlib (`verify/`, `emit/abi/`, `std/{netplay,media}/`, `stdlib/`, `emit/js/`)**
+  - `kuda test --sim` (unified clock/FS/net/NS/tape simulation, `kdv1_` replay tokens, `KD8004`), `kuda miri` (strict overflow/aliasing/enum UB interpreter, `KD8001`/`KD8002`), `kuda fix` (`AutoFix` + `LookupDiag`), and `kuda build --emit-abi=c,ts,py,lean`.
+  - **`11/11`** embedded pure-Kuda stdlib modules (adding `collections`, `netplay` + `3,055 B` WebRTC bridge, and `media` + `2,736 B` WebCodecs bridge; `AuditJS=0`), **`97`-file** `lint --arch` audit (`errors=0 warnings=0`), **`98/98`** `KDxxxx` catalog, and **`21`** MCP tools / **`13`** resources.
+
 ## [0.5.0] - 2026-12-26
 
 Phase 14 release delivering strictly `GLR=0` language maturity (`[CONST]T`, inherent receiver methods, native `alt timeout(dur)`), a pure deterministic Typed MIR optimizer (`ir/opt.go`), mechanical Watch-Out architectural guardrails (`lint/`, `kuda lint`, `AGENTS.md`), cryptographic `kuda.lock` + `[workspace]` builds, JUnit/JSON regex `kuda test`, upgraded `4,974`-LOC Stage-3 self-hosting compiling `@fsm` + OS/FS CLIs, and **`64/64` (100%)** diagnostic catalog coverage.

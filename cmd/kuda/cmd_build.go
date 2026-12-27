@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/odvcencio/kuda/attest"
+	"github.com/odvcencio/kuda/emit/abi"
 	"github.com/odvcencio/kuda/emit/c23"
 	"github.com/odvcencio/kuda/emit/gopkg"
 	emitjs "github.com/odvcencio/kuda/emit/js"
@@ -21,6 +22,7 @@ import (
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/pkg"
+	"github.com/odvcencio/kuda/verify"
 )
 
 func isKudaProject(path string) bool {
@@ -102,6 +104,9 @@ func cmdBuild(args []string) error {
 	locked := fs.Bool("locked", false, "fail closed unless kuda.lock matches all sources, manifests, and stdlib (KD5010)")
 	mirOpt := fs.Bool("mir-opt", false, "run pure deterministic Typed MIR optimizer (ir.OptimizeModule) before emission")
 	optDCE := fs.Bool("opt-dce", false, "enable call-graph dead-function elimination with --mir-opt")
+	proofOpt := fs.Bool("proof-opt", false, "run proof-guided bounds/div0/overflow elision (verify.OptimizeWithContractProofs) and stamp receipt")
+	profileStr := fs.String("profile", "", "optional build profile: freestanding (zero-libc ELF + stack/no-panic/WCET analysis)")
+	emitABIStr := fs.String("emit-abi", "", "emit sealed polyglot ABI headers (comma-separated: c,ts,py,lean)")
 	pkgName := fs.String("pkg", "", "Go package name override for --target=gopkg")
 	modPath := fs.String("module", "", "optional go.mod module path for --target=gopkg")
 	emitParity := fs.Bool("emit-parity-test", false, "emit 1,000-trial parity & -race tests for --target=gopkg")
@@ -137,14 +142,53 @@ func cmdBuild(args []string) error {
 	}
 	inFile := pos[0]
 
+	if strings.TrimSpace(*emitABIStr) != "" {
+		return buildEmitABI(inFile, *outPath, *emitABIStr, *noCache, *locked)
+	}
+	if s := strings.ToLower(strings.TrimSpace(*profileStr)); s != "" {
+		if s != "freestanding" {
+			return fmt.Errorf("unknown --profile=%q (expected freestanding)", *profileStr)
+		}
+		return buildFreestandingProfile(inFile, *outPath, *optLevel, *noCache, *locked, *proofOpt, *optDCE)
+	}
+
 	t0 := time.Now()
+	var lastProofOpt *verify.ProofOptResult
 	applyMIROpt := func(mod *ir.Module) string {
+		if *proofOpt {
+			pr, perr := verify.OptimizeWithContractProofs(mod, ir.OptOptions{EnableDCE: *optDCE})
+			if perr != nil {
+				fmt.Fprintf(os.Stderr, "proof-opt failed: %v\n", perr)
+				return " proof_opt=ERROR:" + perr.Error()
+			}
+			lastProofOpt = pr
+			return fmt.Sprintf(" proof_opt=elided:%d,pruned:%d,folded:%d,stmts:%d,funcs:%d",
+				len(pr.Hints), len(pr.PrunedGuards), pr.Stats.FoldedExprs, pr.Stats.EliminatedStmts, pr.Stats.EliminatedFuncs)
+		}
 		if !*mirOpt {
 			return ""
 		}
 		st := ir.OptimizeModule(mod, ir.OptOptions{EnableDCE: *optDCE})
 		return fmt.Sprintf(" mir_opt=passes:%d,folded:%d,pruned:%d,stmts:%d,funcs:%d,copies:%d",
 			st.Passes, st.FoldedExprs, st.PrunedBranches, st.EliminatedStmts, st.EliminatedFuncs, st.PropagatedCopies)
+	}
+	stampProofReceipt := func(recPath string) error {
+		if lastProofOpt == nil || recPath == "" {
+			return nil
+		}
+		raw, rerr := os.ReadFile(recPath)
+		if rerr != nil {
+			return writeReceiptFile(recPath, lastProofOpt.Receipt)
+		}
+		rec, uerr := ir.UnmarshalReceipt(raw)
+		if uerr != nil || rec == nil {
+			return writeReceiptFile(recPath, lastProofOpt.Receipt)
+		}
+		if lastProofOpt.Receipt != nil {
+			rec.GuardsElided = lastProofOpt.Receipt.GuardsElided
+			rec.ProofElisions = lastProofOpt.Receipt.ProofElisions
+		}
+		return writeReceiptFile(recPath, rec)
 	}
 
 	if isWorkspaceProject(inFile) {
@@ -211,6 +255,9 @@ func cmdBuild(args []string) error {
 			return err
 		}
 		if note := applyMIROpt(mod); note != "" {
+			if strings.Contains(note, "proof_opt=ERROR:") {
+				return fmt.Errorf("%s", strings.TrimSpace(note))
+			}
 			fmt.Println(strings.TrimSpace(note))
 		}
 		stem := proj.Manifest.Package.Name
@@ -219,7 +266,19 @@ func cmdBuild(args []string) error {
 			if useMultiPlatform {
 				return buildMultiPlatformModule(mod, inFile, nil, proj, *outPath, stem, *platformStr, *ccStr, *optLevel, *emitAttest, t0)
 			}
-			return buildC23Module(mod, inFile, nil, proj, *outPath, *receiptPath, stem, *optLevel, *march, *diffOpt, proj.CacheHit, *emitAttest, t0)
+			err = buildC23Module(mod, inFile, nil, proj, *outPath, *receiptPath, stem, *optLevel, *march, *diffOpt, proj.CacheHit, *emitAttest, t0)
+			if err == nil && lastProofOpt != nil {
+				rp := *receiptPath
+				if rp == "" {
+					op := *outPath
+					if op == "" {
+						op = stem
+					}
+					rp = op + ".kdreceipt.json"
+				}
+				_ = stampProofReceipt(rp)
+			}
+			return err
 		case ir.TargetGoPkg:
 			return buildGoPkgModule(mod, inFile, nil, proj, *outPath, *receiptPath, stem, *pkgName, *modPath, *march, *emitParity, *pureGoOnly, *emitAttest, t0)
 		case ir.TargetJS:
@@ -247,11 +306,14 @@ func cmdBuild(args []string) error {
 				return err
 			}
 			if note := applyMIROpt(mod); note != "" {
+				if strings.Contains(note, "proof_opt=ERROR:") {
+					return fmt.Errorf("%s", strings.TrimSpace(note))
+				}
 				fmt.Println(strings.TrimSpace(note))
 			}
 			return buildMultiPlatformModule(mod, inFile, src, nil, *outPath, defaultStem(inFile), *platformStr, *ccStr, *optLevel, *emitAttest, t0)
 		}
-		if *mirOpt {
+		if *mirOpt || *proofOpt {
 			mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetC23)
 			if err != nil {
 				if len(diags) > 0 {
@@ -260,9 +322,24 @@ func cmdBuild(args []string) error {
 				return err
 			}
 			if note := applyMIROpt(mod); note != "" {
+				if strings.Contains(note, "proof_opt=ERROR:") {
+					return fmt.Errorf("%s", strings.TrimSpace(note))
+				}
 				fmt.Println(strings.TrimSpace(note))
 			}
-			return buildC23Module(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *optLevel, *march, *diffOpt, false, *emitAttest, t0)
+			err = buildC23Module(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *optLevel, *march, *diffOpt, false, *emitAttest, t0)
+			if err == nil && lastProofOpt != nil {
+				rp := *receiptPath
+				if rp == "" {
+					op := *outPath
+					if op == "" {
+						op = defaultStem(inFile)
+					}
+					rp = op + ".kdreceipt.json"
+				}
+				_ = stampProofReceipt(rp)
+			}
+			return err
 		}
 		return buildC23(inFile, src, *outPath, *receiptPath, *optLevel, *march, *diffOpt, *emitAttest, t0)
 	case ir.TargetGoPkg:
@@ -835,5 +912,122 @@ func buildMultiPlatformModule(mod *ir.Module, inFile string, src []byte, proj *p
 		}
 		fmt.Printf("wrote %s (%d artifacts, total=%.2f ms)\n", sumsPath, len(sums), float64(time.Since(t0).Microseconds())/1000.0)
 	}
+	return nil
+}
+
+func loadCompileSingleOrProject(inFile string, target ir.Target, noCache, locked bool) (*ir.Module, string, error) {
+	if isKudaProject(inFile) {
+		mod, proj, err := compileProjectTargetLocked(inFile, target, noCache, locked)
+		if err != nil {
+			return nil, "", err
+		}
+		return mod, proj.Manifest.Package.Name, nil
+	}
+	src, err := os.ReadFile(inFile)
+	if err != nil {
+		return nil, "", fmt.Errorf("read %s: %w", inFile, err)
+	}
+	mod, diags, err := frontend.CompileForTarget(inFile, src, target)
+	if err != nil {
+		if len(diags) > 0 {
+			return nil, "", fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
+		}
+		return nil, "", err
+	}
+	return mod, defaultStem(inFile), nil
+}
+
+func buildEmitABI(inFile, outPath, emitABIStr string, noCache, locked bool) error {
+	mod, stem, err := loadCompileSingleOrProject(inFile, ir.TargetC23, noCache, locked)
+	if err != nil {
+		return err
+	}
+	var targets []abi.Target
+	for _, raw := range strings.Split(emitABIStr, ",") {
+		t := strings.ToLower(strings.TrimSpace(raw))
+		if t == "" {
+			continue
+		}
+		switch t {
+		case "c", "h":
+			targets = append(targets, abi.TargetC)
+		case "ts", "dts":
+			targets = append(targets, abi.TargetTS)
+		case "py", "pyi":
+			targets = append(targets, abi.TargetPy)
+		case "lean":
+			targets = append(targets, abi.TargetLean)
+		default:
+			return fmt.Errorf("unknown --emit-abi target %q (expected c, ts, py, lean)", t)
+		}
+	}
+	bundle, err := abi.Emit(mod, targets)
+	if err != nil {
+		return err
+	}
+	outDir := outPath
+	if outDir == "" {
+		outDir = stem + "_abi"
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return err
+	}
+	var names []string
+	for name, data := range bundle.Files {
+		if err := os.WriteFile(filepath.Join(outDir, name), data, 0o644); err != nil {
+			return err
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	fmt.Printf("emitted abi -> %s (files=%v wire_layouts=%d exported_funcs=%d)\n",
+		outDir, names, bundle.WireLayouts, bundle.ExportedFuncs)
+	return nil
+}
+
+func buildFreestandingProfile(inFile, outPath, optLevel string, noCache, locked, proofOpt, optDCE bool) error {
+	t0 := time.Now()
+	mod, stem, err := loadCompileSingleOrProject(inFile, ir.TargetC23, noCache, locked)
+	if err != nil {
+		return err
+	}
+	if proofOpt {
+		if _, perr := verify.OptimizeWithContractProofs(mod, ir.OptOptions{EnableDCE: optDCE}); perr != nil {
+			return fmt.Errorf("proof-opt: %w", perr)
+		}
+	}
+	frep, err := verify.AnalyzeFreestanding(mod)
+	if err != nil {
+		return err
+	}
+	if !frep.Passed {
+		return fmt.Errorf("freestanding check failed:\n%s", frep.Format())
+	}
+	dest := outPath
+	if dest == "" {
+		dest = stem
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	res, err := c23.BuildFreestandingELF(ctx, mod, c23.FreestandingBuildOptions{
+		OutputPath: dest,
+		OptLevel:   optLevel,
+		EmitFacts:  true,
+	})
+	if err != nil {
+		return err
+	}
+	binBytes, err := os.ReadFile(res.OutputPath)
+	if err != nil {
+		return err
+	}
+	audit, err := attest.AuditELF(binBytes)
+	if err != nil || !audit.OK {
+		return fmt.Errorf("freestanding ELF audit failed: err=%v audit=%+v", err, audit)
+	}
+	dtNeeded := audit.Summary["dt_needed_count"]
+	fmt.Printf("built freestanding %s (size=%d B dt_needed=%v zero_alloc=%v stack_peak=%d B no_panic=%v compile=%.2f ms)\n",
+		res.OutputPath, res.SizeBytes, dtNeeded, res.ZeroAlloc, frep.StackPeakBytes, frep.NoPanicProven,
+		float64(time.Since(t0).Microseconds())/1000.0)
 	return nil
 }

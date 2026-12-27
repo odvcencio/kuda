@@ -88,7 +88,7 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 | Supply-Chain Attestation | `kuda build --attest` / `verify-receipt` | SLSA v1.0 (`*.slsa.json`) + CycloneDX 1.5 (`*.cdx.json`) + `AuditELF`/`AuditWASM`/`AuditJS`/`AuditGoPkg`; 1-byte tamper rejected |
 | LSP 3.17 + Editors | `lsp/`, `editors/{vscode,neovim,zed}` | All 12 core LSP 3.17 capabilities + `acid/inspect`, `highlights.scm` semantic tokens, UTF-16 & cross-file rename; `5/5` `-race` PASS |
 | MCP Server | `mcp/`, `kuda mcp` | MCP `2025-03-26` zero-dep stdio (newline + `Content-Length`), `12` tools, `9` resources, `3` prompts |
-| Diagnostic Catalog | `frontend/diag_catalog.go`, `kuda explain-error` | **`64/64` (`100%`)** emitted `KDxxxx` codes documented across `frontend`/`pkg`/`check`/`emit`/`kdm`/`lint` (incl. `KD2701..KD2703`, `KD3006..KD3007`, `KD5010..KD5011`, `KD7001..KD7004`, `KD7010..KD7014`); all `GoodExample` snippets verified |
+| Diagnostic Catalog | `frontend/diag_catalog.go`, `kuda explain-error` | **`98/98` (`100%`)** emitted `KDxxxx` codes documented across `frontend`/`pkg`/`check`/`emit`/`kdm`/`lint`/`verify`; all `GoodExample` snippets verified |
 | Crash-Resistance Fuzzing | `frontend/`, `pkg/`, `dsl/arbiter/` (`3s` each) | **`473,555` total execs, `0` panics/crashes** (`2,659` frontend, `309,377` manifest, `161,519` Arbiter) |
 
 ---
@@ -169,7 +169,20 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 
 ---
 
-## 10. Reproduction
+## 10. `v0.6.0` Systems, Safety & Verification Leapfrogs
+
+| Area | Artifact / Command | Verified Result |
+| :--- | :--- | :--- |
+| Combined Leapfrog Showcase | `examples/phase15_leapfrog.kd` | **`1,408 B` static ELF**, **`allocates: null`**, `lint --strict` `0/0`, `PHASE15_LEAPFROG_OK` + LIFO `DROP 2 / DROP 1` |
+| Freestanding Zero-Libc & 10k Fibers | `emit/c23/{freestanding,fiber_sched}.go`, `verify/freestanding.go` | Freestanding ELF: `ftlc` **`704 B` `zero_alloc=true`**, `gcc` `5,200 B`, `clang` `5,400 B` (`dt_needed=0`); **10,000 cooperative fibers**: **`8,704 B` ELF `zero_alloc=true`**, `yields=1038335`, `overflows=0` |
+| Function-Level CAS | `pkg/cas.go` | 20-fn module: cold `3.35 ms` (`0/20`), warm `0.88 ms` (`20/20`), single-fn edit **`0.87 ms` (`19/20` hits)** |
+| Supply-Chain Firewall & `.kdmod` | `pkg/{audit,modverify}.go`, `kuda audit`, `kuda mod` | `kuda.lock` v2 capability/unsafe/budget/shareable firewall (`KD4305`/`KD4306`); Ed25519 `.kdmod` rejects `build.rs` trojans |
+| Pure-Kuda Stdlib Expansion (`11/11`) | `stdlib/{collections,netplay,media}.kd` | `collections` **`6,208 B` ELF `zero_alloc=true` / `4,120 B` WASM** (`0` imports); `netplay` **`624 B` WASM** + WebRTC bridge **`3,055 B / 1,307 B gz`** (`AuditJS=0`); `media` **`2,127 B` WASM** + WebCodecs bridge **`2,736 B / 1,016 B gz`** (`AuditJS=0`, LPC+Rice `4.59x` lossless, ADPCM `35.95 dB`, MDCT `1.29e-14`) |
+| Tooling, Audit & Catalog | `lint/`, `mcp/`, `frontend/diag_catalog.go` | `AuditRepoArchitecture`: **`97` files, `errors=0 warnings=0`**; **`98/98`** `KDxxxx` catalog; **`21`** MCP tools, **`13`** resources (`11` stdlib + `2` core) |
+
+---
+
+## 11. Reproduction
 
 ```bash
 make build

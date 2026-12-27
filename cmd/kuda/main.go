@@ -6,7 +6,7 @@ import (
 	"os"
 )
 
-const kudaVersion = "0.5.0"
+const kudaVersion = "0.6.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -58,6 +58,14 @@ func run(args []string) int {
 		exitCode, err = cmdLint(rest)
 	case "lock":
 		err = cmdLock(rest)
+	case "audit":
+		exitCode, err = cmdAudit(rest)
+	case "mod":
+		exitCode, err = cmdMod(rest)
+	case "miri":
+		exitCode, err = cmdMIRI(rest)
+	case "fix":
+		exitCode, err = cmdFix(rest)
 	case "test":
 		exitCode, err = cmdTest(rest)
 	case "verify":
@@ -116,8 +124,8 @@ Commands:
   doctor [--json]         Probe live toolchain health (go, ftlc, zig, clang, gcc, cells, Vulkan, naga, node, hypha, stdlib)
   doc [--format=md|json] <file|dir>
                           Render structured API docs from .kd source files
-  build [--target=c23|gopkg|wasm32|js] [--platform=os/arch,...|all] [--cc=auto|ftlc|zig|clang|gcc|portable] [--mir-opt] [--opt-dce] [--locked] [--attest] [-o out] <file.kd|dir|kuda.toml>
-                          Compile Kuda source, project, or [workspace] (incl. 6-platform native C23 & 9-target portable Go), emit SHA256SUMS + .kdreceipt.json + optional SLSA v1.0/CycloneDX SBOM
+  build [--target=c23|gopkg|wasm32|js] [--platform=os/arch,...|all] [--cc=auto|ftlc|zig|clang|gcc|portable] [--profile=freestanding] [--emit-abi=c,ts,py,lean] [--mir-opt] [--opt-dce] [--proof-opt] [--locked] [--attest] [-o out] <file.kd|dir|kuda.toml>
+                          Compile Kuda source, project, or [workspace] (incl. zero-libc freestanding, polyglot ABI, proof-guided elision, 6-platform C23, & 9-target portable Go)
   verify-receipt <artifact|gopkg-dir> <file.slsa.json> [--sbom file.cdx.json] [--allow-import ...] [--json]
                           Verify SLSA v1.0 provenance, optional CycloneDX 1.5 SBOM, and ELF64/Mach-O 64/PE32+/WASM/JS/GoPkg hardening
   web-build [-o dir] [--verify] <file.kd|file.kdm>
@@ -136,8 +144,15 @@ Commands:
   lint [--strict] [--arch] [--json] [path...]
                           Run code-quality lints (KD7010-KD7014) and mechanical Watch-Out architectural guards (KD7001-KD7004)
   lock [dir|kuda.toml]    Generate deterministic cryptographic kuda.lock across project, deps, and stdlib
-  test [--filter regex] [--junit file.xml] [--json] [--locked] <dir|file|kuda.toml>
-                          Merkle reverse-DAG test selection, hermetic execution, JUnit XML & JSON reports
+  audit [--strict] [--json] [dir]
+                          Verify capability-diff supply-chain firewall & dep ceilings (KD4305/KD4306)
+  mod <pack|verify> [--out file.kdmod] [--pure] [--allow-unsafe] [--pubkey hex] <dir|file.kdmod>
+                          Pack or verify Ed25519-signed build-script-free .kdmod modules
+  miri [--fn name] [--max-steps N] [--json] <file.kd>
+                          Interpret Typed MIR with strict overflow, aliasing & enum checks (KD8001/KD8002)
+  fix [--json] <file.kd>  Emit structured AutoFix repair suggestions for compiler & lint diagnostics
+  test [--filter regex] [--sim] [--seed N] [--runs N] [--faults ...] [--junit file.xml] [--json] [--locked] <dir|file|kuda.toml>
+                          Merkle reverse-DAG tests, deterministic simulation (KD8004), JUnit XML & JSON reports
   verify [--emit-tla dir] [--emit-lean dir] [--mermaid-out dir] <file.kd>
                           Deterministic PBT, static contracts, rfork attenuation, deadlock-freedom, resource budgets, @fsm verification, & TLA+/Lean 4/Mermaid export
   verify [--tla-out dir] [--lean-out dir] [--proof-out path] [--max-states N] [--json] <file.kdm>

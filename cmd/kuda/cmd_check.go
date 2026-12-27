@@ -295,6 +295,9 @@ func cmdTest(args []string) (int, error) {
 	locked := fs.Bool("locked", false, "fail closed unless kuda.lock matches all sources, manifests, and stdlib (KD5010)")
 	junitOut := fs.String("junit", "", "write JUnit XML test report to file")
 	asJSON := fs.Bool("json", false, "print structured JSON test report")
+	simMode := fs.Bool("sim", false, "run deterministic simulation testing (verify.RunSimulation)")
+	simRuns := fs.Int("runs", 16, "number of simulation seeds/runs for --sim")
+	simFaults := fs.String("faults", "crash,drop,reorder,latency,skew", "comma-separated simulation fault classes for --sim")
 	pos, _, err := parseInterspersedMulti(fs, args)
 	if err != nil {
 		return 2, err
@@ -312,6 +315,39 @@ func cmdTest(args []string) (int, error) {
 	}
 
 	t0 := time.Now()
+	if *simMode {
+		var faults []verify.SimFaultKind
+		for _, tok := range strings.Split(*simFaults, ",") {
+			if s := strings.ToLower(strings.TrimSpace(tok)); s != "" {
+				faults = append(faults, verify.SimFaultKind(s))
+			}
+		}
+		mod, _, cerr := loadCompileSingleOrProject(target, ir.TargetC23, *noCache, *locked)
+		if cerr != nil {
+			return 1, cerr
+		}
+		srep, serr := verify.RunSimulation(mod, verify.SimConfig{
+			Seed:   *seed,
+			Runs:   *simRuns,
+			Faults: faults,
+		})
+		if serr != nil {
+			return 1, serr
+		}
+		if *asJSON {
+			raw, merr := json.MarshalIndent(srep, "", "  ")
+			if merr != nil {
+				return 1, merr
+			}
+			fmt.Println(string(raw))
+		} else {
+			fmt.Println(srep.Format())
+		}
+		if !srep.Passed {
+			return 1, nil
+		}
+		return 0, nil
+	}
 	allReports := make([]verify.ProofReport, 0)
 	finish := func(suiteName string, passed, failed int, human string) (int, error) {
 		dur := time.Since(t0)
