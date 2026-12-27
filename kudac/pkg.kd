@@ -1,0 +1,857 @@
+// Pure-Kuda zero-allocation package manifest parser, dependency DAG cycle checker
+// & topological sorter, capability-ceiling firewall, and SHA-256/FNV-64a lockfile
+// tamper verifier.
+// Zero heap allocations, zero syscalls, zero memfs, zero external dependencies.
+pkg kudac
+
+const PKG_OK: u32 = 0;
+const PKG_ERR_PARSE: u32 = 5000;
+const PKG_ERR_CYCLE: u32 = 5001;
+const PKG_ERR_CAP_ESC: u32 = 4305;
+const PKG_ERR_UNSAFE: u32 = 4306;
+const PKG_ERR_TAMPER: u32 = 5010;
+const PKG_ERR_OVERFLOW: u32 = 5012;
+
+const PKG_MAX_DEPS: u32 = 128;
+const PKG_MAX_MEMBERS: u32 = 64;
+const PKG_MAX_NODES: u32 = 128;
+const PKG_MAX_EDGES: u32 = 1024;
+
+// Capability bitmask constants (hierarchical subsumption applied on normalize).
+const PKG_CAP_FS_RO: u64 = 1u64;
+const PKG_CAP_FS_RW: u64 = 2u64;
+const PKG_CAP_NET_RO: u64 = 4u64;
+const PKG_CAP_NET_RW: u64 = 8u64;
+const PKG_CAP_CLOCK_RO: u64 = 16u64;
+const PKG_CAP_RAND_RO: u64 = 32u64;
+const PKG_CAP_ENV_RO: u64 = 64u64;
+const PKG_CAP_IO_STDOUT_WO: u64 = 128u64;
+const PKG_CAP_IO_STDIN_RO: u64 = 256u64;
+const PKG_CAP_GPU_CTL: u64 = 512u64;
+const PKG_CAP_UNSAFE_RAW: u64 = 1024u64;
+const PKG_CAP_UNSAFE_FFI: u64 = 2048u64;
+const PKG_CAP_UNSAFE_MMIO: u64 = 4096u64;
+const PKG_CAP_UNSAFE_ASM: u64 = 8192u64;
+const PKG_CAP_UNSAFE_ALL: u64 = 15360u64;
+
+const PKG_DEP_HAS_CAPS: u32 = 1;
+const PKG_DEP_PURE: u32 = 2;
+const PKG_DEP_UNSAFE: u32 = 4;
+
+const PKG_SEC_NONE: u32 = 0;
+const PKG_SEC_PACKAGE: u32 = 1;
+const PKG_SEC_WORKSPACE: u32 = 2;
+const PKG_SEC_DEPS: u32 = 3;
+const PKG_SEC_CAPS: u32 = 4;
+const PKG_SEC_TARGETS: u32 = 5;
+
+const PKG_FNV_OFFSET: u64 = 14695981039346656037u64;
+const PKG_FNV_PRIME: u64 = 1099511628211u64;
+
+pub struct ManifestSummary {
+    pub ok: bool,
+    pub err_code: u32,
+    pub name_start: u32,
+    pub name_end: u32,
+    pub version_start: u32,
+    pub version_end: u32,
+    pub edition_start: u32,
+    pub edition_end: u32,
+    pub member_count: u32,
+    pub dep_count: u32,
+    pub target_count: u32,
+    pub caps_mask: u64,
+}
+
+pub struct TopoResult {
+    pub ok: bool,
+    pub err_code: u32,
+    pub node_count: u32,
+    pub sorted_count: u32,
+    pub cycle_node: u32,
+}
+
+// ── Static .bss SoA slabs (zero heap allocations) ──────────────────────────
+var g_pkg_ws_start: [64]u32 = null;
+var g_pkg_ws_end: [64]u32 = null;
+var g_pkg_ws_count: u32 = 0;
+
+var g_pkg_dep_name_start: [128]u32 = null;
+var g_pkg_dep_name_end: [128]u32 = null;
+var g_pkg_dep_path_start: [128]u32 = null;
+var g_pkg_dep_path_end: [128]u32 = null;
+var g_pkg_dep_ver_start: [128]u32 = null;
+var g_pkg_dep_ver_end: [128]u32 = null;
+var g_pkg_dep_caps_mask: [128]u64 = null;
+var g_pkg_dep_flags: [128]u32 = null;
+var g_pkg_dep_count: u32 = 0;
+
+// Dependency DAG adjacency list: edge (u -> v) means u depends on v (v before u).
+var g_pkg_dag_n: u32 = 0;
+var g_pkg_dag_edge_count: u32 = 0;
+var g_pkg_dag_head: [128]u32 = null;
+var g_pkg_dag_to: [1024]u32 = null;
+var g_pkg_dag_next: [1024]u32 = null;
+var g_pkg_dag_indeg: [128]u32 = null;
+var g_pkg_dag_emitted: [128]u32 = null;
+var g_pkg_dag_order: [128]u32 = null;
+
+// Scratch output registers (avoid pointer-deref stores, keep pure scalar IR).
+var g_pkg_qs: u32 = 0;
+var g_pkg_qe: u32 = 0;
+var g_pkg_cap_out: u64 = 0u64;
+
+// FIPS 180-4 SHA-256 working slabs (zero malloc)
+var g_pkg_sha_k: [64]u32 = null;
+var g_pkg_sha_k_ready: u32 = 0;
+var g_pkg_sha_h: [8]u32 = null;
+var g_pkg_sha_w: [64]u32 = null;
+var g_pkg_sha_block: [64]u8 = null;
+
+// ── Byte-slice helpers (strictly bounds-checked, zero copies) ─────────────
+fn pkg_is_space(b: u8) -> bool {
+    return b == 32u8 || b == 9u8;
+}
+
+fn pkg_is_ident_char(b: u8) -> bool {
+    if b >= 97u8 && b <= 122u8 { return true; }
+    if b >= 65u8 && b <= 90u8 { return true; }
+    if b >= 48u8 && b <= 57u8 { return true; }
+    return b == 95u8 || b == 45u8;
+}
+
+fn pkg_skip_ws(src: []u8, pos: u32, end: u32) -> u32 {
+    let mut i: u32 = pos;
+    while i < end && pkg_is_space(src[i]) {
+        i = i + 1;
+    }
+    return i;
+}
+
+fn pkg_trim_end(src: []u8, start: u32, end: u32) -> u32 {
+    let mut e: u32 = end;
+    while e > start && (pkg_is_space(src[e - 1]) || src[e - 1] == 13u8) {
+        e = e - 1;
+    }
+    return e;
+}
+
+fn pkg_strip_comment(src: []u8, start: u32, end: u32) -> u32 {
+    let mut i: u32 = start;
+    let mut in_str: bool = false;
+    while i < end {
+        let b: u8 = src[i];
+        if b == 34u8 {
+            if in_str && i > start && src[i - 1] == 92u8 {
+                i = i + 1;
+                continue;
+            }
+            in_str = !in_str;
+        } else if b == 35u8 && !in_str {
+            return i;
+        }
+        i = i + 1;
+    }
+    return end;
+}
+
+fn pkg_span_eq(src: []u8, start: u32, end: u32, lit: str) -> bool {
+    let n: usize = lit.len;
+    if (end - start) as usize != n {
+        return false;
+    }
+    let lb: []u8 = str::as_bytes(lit);
+    let mut i: usize = 0;
+    while i < n {
+        if src[start + (i as u32)] != lb[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pkg_read_quoted(src: []u8, pos: u32, end: u32) -> u32 {
+    let p: u32 = pkg_skip_ws(src, pos, end);
+    if p >= end || src[p] != 34u8 {
+        return 0;
+    }
+    let s: u32 = p + 1;
+    let mut i: u32 = s;
+    while i < end && src[i] != 34u8 {
+        i = i + 1;
+    }
+    if i >= end {
+        return 0;
+    }
+    g_pkg_qs = s;
+    g_pkg_qe = i;
+    return i + 1;
+}
+
+fn pkg_normalize_cap_mask(mask: u64) -> u64 {
+    let mut m: u64 = mask;
+    if (m & PKG_CAP_FS_RW) != 0u64 { m = m | PKG_CAP_FS_RO; }
+    if (m & PKG_CAP_NET_RW) != 0u64 { m = m | PKG_CAP_NET_RO; }
+    return m;
+}
+
+fn pkg_parse_cap_bit(src: []u8, start: u32, end: u32) -> u64 {
+    if pkg_span_eq(src, start, end, "/fs:ro") { return PKG_CAP_FS_RO; }
+    if pkg_span_eq(src, start, end, "/fs:rw") { return PKG_CAP_FS_RW | PKG_CAP_FS_RO; }
+    if pkg_span_eq(src, start, end, "/net:ro") { return PKG_CAP_NET_RO; }
+    if pkg_span_eq(src, start, end, "/net:rw") { return PKG_CAP_NET_RW | PKG_CAP_NET_RO; }
+    if pkg_span_eq(src, start, end, "/net/tcp:rw") { return PKG_CAP_NET_RW | PKG_CAP_NET_RO; }
+    if pkg_span_eq(src, start, end, "/net/tcp:ro") { return PKG_CAP_NET_RO; }
+    if pkg_span_eq(src, start, end, "/clock:ro") { return PKG_CAP_CLOCK_RO; }
+    if pkg_span_eq(src, start, end, "/rand:ro") { return PKG_CAP_RAND_RO; }
+    if pkg_span_eq(src, start, end, "/env:ro") { return PKG_CAP_ENV_RO; }
+    if pkg_span_eq(src, start, end, "/io/stdout:wo") { return PKG_CAP_IO_STDOUT_WO; }
+    if pkg_span_eq(src, start, end, "/io/stdin:ro") { return PKG_CAP_IO_STDIN_RO; }
+    if pkg_span_eq(src, start, end, "/gpu:ctl") { return PKG_CAP_GPU_CTL; }
+    if pkg_span_eq(src, start, end, "/unsafe") { return PKG_CAP_UNSAFE_ALL; }
+    if pkg_span_eq(src, start, end, "/unsafe:ctl") { return PKG_CAP_UNSAFE_ALL; }
+    if pkg_span_eq(src, start, end, "/unsafe/raw") { return PKG_CAP_UNSAFE_RAW; }
+    if pkg_span_eq(src, start, end, "/unsafe/raw:ro") { return PKG_CAP_UNSAFE_RAW; }
+    if pkg_span_eq(src, start, end, "/unsafe/raw:rw") { return PKG_CAP_UNSAFE_RAW; }
+    if pkg_span_eq(src, start, end, "/unsafe/ffi") { return PKG_CAP_UNSAFE_FFI; }
+    if pkg_span_eq(src, start, end, "/unsafe/ffi:ctl") { return PKG_CAP_UNSAFE_FFI; }
+    if pkg_span_eq(src, start, end, "/unsafe/mmio") { return PKG_CAP_UNSAFE_MMIO; }
+    if pkg_span_eq(src, start, end, "/unsafe/mmio:rw") { return PKG_CAP_UNSAFE_MMIO; }
+    if pkg_span_eq(src, start, end, "/unsafe/asm") { return PKG_CAP_UNSAFE_ASM; }
+    if pkg_span_eq(src, start, end, "/unsafe/asm:ctl") { return PKG_CAP_UNSAFE_ASM; }
+    return 0u64;
+}
+
+fn pkg_parse_caps_array(src: []u8, pos: u32, end: u32) -> u32 {
+    let mut i: u32 = pkg_skip_ws(src, pos, end);
+    if i >= end || src[i] != 91u8 {
+        return 0;
+    }
+    i = i + 1;
+    let mut mask: u64 = 0u64;
+    while i < end {
+        i = pkg_skip_ws(src, i, end);
+        if i >= end { return 0; }
+        if src[i] == 93u8 {
+            g_pkg_cap_out = pkg_normalize_cap_mask(mask);
+            return i + 1;
+        }
+        let next: u32 = pkg_read_quoted(src, i, end);
+        if next == 0 { return 0; }
+        mask = mask | pkg_parse_cap_bit(src, g_pkg_qs, g_pkg_qe);
+        i = pkg_skip_ws(src, next, end);
+        if i < end && src[i] == 44u8 {
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+fn pkg_parse_str_array_into_ws(src: []u8, pos: u32, end: u32) -> bool {
+    let mut i: u32 = pkg_skip_ws(src, pos, end);
+    if i >= end || src[i] != 91u8 {
+        return false;
+    }
+    i = i + 1;
+    while i < end {
+        i = pkg_skip_ws(src, i, end);
+        if i >= end { return false; }
+        if src[i] == 93u8 { return true; }
+        let next: u32 = pkg_read_quoted(src, i, end);
+        if next == 0 { return false; }
+        if g_pkg_ws_count < PKG_MAX_MEMBERS {
+            g_pkg_ws_start[g_pkg_ws_count] = g_pkg_qs;
+            g_pkg_ws_end[g_pkg_ws_count] = g_pkg_qe;
+            g_pkg_ws_count = g_pkg_ws_count + 1;
+        }
+        i = pkg_skip_ws(src, next, end);
+        if i < end && src[i] == 44u8 {
+            i = i + 1;
+        }
+    }
+    return false;
+}
+
+fn pkg_count_str_array(src: []u8, pos: u32, end: u32) -> u32 {
+    let mut i: u32 = pkg_skip_ws(src, pos, end);
+    if i >= end || src[i] != 91u8 { return 0; }
+    i = i + 1;
+    let mut cnt: u32 = 0;
+    while i < end {
+        i = pkg_skip_ws(src, i, end);
+        if i >= end { return cnt; }
+        if src[i] == 93u8 { return cnt; }
+        let next: u32 = pkg_read_quoted(src, i, end);
+        if next == 0 { return cnt; }
+        cnt = cnt + 1;
+        i = pkg_skip_ws(src, next, end);
+        if i < end && src[i] == 44u8 { i = i + 1; }
+    }
+    return cnt;
+}
+
+fn pkg_parse_dep_entry(src: []u8, ns: u32, ne: u32, vs: u32, ve: u32) -> u32 {
+    if g_pkg_dep_count >= PKG_MAX_DEPS {
+        return PKG_ERR_OVERFLOW;
+    }
+    let idx: u32 = g_pkg_dep_count;
+    g_pkg_dep_name_start[idx] = ns;
+    g_pkg_dep_name_end[idx] = ne;
+    g_pkg_dep_path_start[idx] = 0;
+    g_pkg_dep_path_end[idx] = 0;
+    g_pkg_dep_ver_start[idx] = 0;
+    g_pkg_dep_ver_end[idx] = 0;
+    g_pkg_dep_caps_mask[idx] = 0u64;
+    g_pkg_dep_flags[idx] = 0;
+
+    let p: u32 = pkg_skip_ws(src, vs, ve);
+    if p >= ve {
+        return PKG_ERR_PARSE;
+    }
+    // Simple shorthand: foo = "1.2.3"
+    if src[p] == 34u8 {
+        if pkg_read_quoted(src, p, ve) == 0 {
+            return PKG_ERR_PARSE;
+        }
+        g_pkg_dep_ver_start[idx] = g_pkg_qs;
+        g_pkg_dep_ver_end[idx] = g_pkg_qe;
+        g_pkg_dep_count = g_pkg_dep_count + 1;
+        return PKG_OK;
+    }
+    // Inline table: foo = { path = "../foo", version = "1.0", caps = [...], pure = true, unsafe = false }
+    if src[p] != 123u8 {
+        return PKG_ERR_PARSE;
+    }
+    let mut i: u32 = p + 1;
+    let mut caps: u64 = 0u64;
+    let mut flags: u32 = 0;
+    while i < ve {
+        i = pkg_skip_ws(src, i, ve);
+        if i >= ve { return PKG_ERR_PARSE; }
+        if src[i] == 125u8 {
+            g_pkg_dep_caps_mask[idx] = caps;
+            g_pkg_dep_flags[idx] = flags;
+            g_pkg_dep_count = g_pkg_dep_count + 1;
+            return PKG_OK;
+        }
+        let ks: u32 = i;
+        while i < ve && pkg_is_ident_char(src[i]) { i = i + 1; }
+        let ke: u32 = i;
+        i = pkg_skip_ws(src, i, ve);
+        if i >= ve || src[i] != 61u8 { return PKG_ERR_PARSE; }
+        i = pkg_skip_ws(src, i + 1, ve);
+        if pkg_span_eq(src, ks, ke, "path") {
+            let next: u32 = pkg_read_quoted(src, i, ve);
+            if next == 0 { return PKG_ERR_PARSE; }
+            g_pkg_dep_path_start[idx] = g_pkg_qs;
+            g_pkg_dep_path_end[idx] = g_pkg_qe;
+            i = next;
+        } else if pkg_span_eq(src, ks, ke, "version") {
+            let next: u32 = pkg_read_quoted(src, i, ve);
+            if next == 0 { return PKG_ERR_PARSE; }
+            g_pkg_dep_ver_start[idx] = g_pkg_qs;
+            g_pkg_dep_ver_end[idx] = g_pkg_qe;
+            i = next;
+        } else if pkg_span_eq(src, ks, ke, "caps") {
+            let next: u32 = pkg_parse_caps_array(src, i, ve);
+            if next == 0 { return PKG_ERR_PARSE; }
+            caps = caps | g_pkg_cap_out;
+            flags = flags | PKG_DEP_HAS_CAPS;
+            i = next;
+        } else if pkg_span_eq(src, ks, ke, "pure") {
+            let bs: u32 = i;
+            while i < ve && pkg_is_ident_char(src[i]) { i = i + 1; }
+            if pkg_span_eq(src, bs, i, "true") {
+                flags = flags | PKG_DEP_PURE;
+            } else if !pkg_span_eq(src, bs, i, "false") {
+                return PKG_ERR_PARSE;
+            }
+        } else if pkg_span_eq(src, ks, ke, "unsafe") {
+            let bs: u32 = i;
+            while i < ve && pkg_is_ident_char(src[i]) { i = i + 1; }
+            if pkg_span_eq(src, bs, i, "true") {
+                flags = flags | PKG_DEP_UNSAFE;
+            } else if !pkg_span_eq(src, bs, i, "false") {
+                return PKG_ERR_PARSE;
+            }
+        } else {
+            // Skip unknown string/bool/number value cleanly to next ',' or '}'.
+            if i < ve && src[i] == 34u8 {
+                let next: u32 = pkg_read_quoted(src, i, ve);
+                if next == 0 { return PKG_ERR_PARSE; }
+                i = next;
+            } else {
+                while i < ve && src[i] != 44u8 && src[i] != 125u8 { i = i + 1; }
+            }
+        }
+        i = pkg_skip_ws(src, i, ve);
+        if i < ve && src[i] == 44u8 {
+            i = i + 1;
+        }
+    }
+    return PKG_ERR_PARSE;
+}
+
+// Parses a `kuda.toml` manifest directly from `src` into static .bss slabs.
+pub fn pkg_parse_manifest(src: []u8) -> ManifestSummary {
+    let mut sum: ManifestSummary = ManifestSummary.{
+        ok: false,
+        err_code: PKG_OK,
+        name_start: 0,
+        name_end: 0,
+        version_start: 0,
+        version_end: 0,
+        edition_start: 0,
+        edition_end: 0,
+        member_count: 0,
+        dep_count: 0,
+        target_count: 0,
+        caps_mask: 0u64,
+    };
+    g_pkg_ws_count = 0;
+    g_pkg_dep_count = 0;
+
+    let total: u32 = src.len as u32;
+    let mut pos: u32 = 0;
+    let mut section: u32 = PKG_SEC_NONE;
+
+    while pos < total {
+        let line_start: u32 = pos;
+        while pos < total && src[pos] != 10u8 {
+            pos = pos + 1;
+        }
+        let raw_end: u32 = pos;
+        if pos < total && src[pos] == 10u8 {
+            pos = pos + 1;
+        }
+        let no_cmt: u32 = pkg_strip_comment(src, line_start, raw_end);
+        let ls: u32 = pkg_skip_ws(src, line_start, no_cmt);
+        let le: u32 = pkg_trim_end(src, ls, no_cmt);
+        if ls >= le {
+            continue;
+        }
+        // Section header `[...]`
+        if src[ls] == 91u8 {
+            if src[le - 1] != 93u8 {
+                sum.err_code = PKG_ERR_PARSE;
+                return sum;
+            }
+            let hs: u32 = pkg_skip_ws(src, ls + 1, le - 1);
+            let he: u32 = pkg_trim_end(src, hs, le - 1);
+            if pkg_span_eq(src, hs, he, "package") {
+                section = PKG_SEC_PACKAGE;
+            } else if pkg_span_eq(src, hs, he, "workspace") {
+                section = PKG_SEC_WORKSPACE;
+            } else if pkg_span_eq(src, hs, he, "dependencies") {
+                section = PKG_SEC_DEPS;
+            } else if pkg_span_eq(src, hs, he, "capabilities") {
+                section = PKG_SEC_CAPS;
+            } else if pkg_span_eq(src, hs, he, "targets") {
+                section = PKG_SEC_TARGETS;
+            } else {
+                section = PKG_SEC_NONE;
+            }
+            continue;
+        }
+        // Key = Value
+        let mut eq: u32 = ls;
+        while eq < le && src[eq] != 61u8 {
+            eq = eq + 1;
+        }
+        if eq >= le {
+            sum.err_code = PKG_ERR_PARSE;
+            return sum;
+        }
+        let ks: u32 = ls;
+        let ke: u32 = pkg_trim_end(src, ls, eq);
+        let vs: u32 = pkg_skip_ws(src, eq + 1, le);
+        let ve: u32 = pkg_trim_end(src, vs, le);
+
+        if section == PKG_SEC_PACKAGE {
+            if pkg_span_eq(src, ks, ke, "name") {
+                if pkg_read_quoted(src, vs, ve) == 0 {
+                    sum.err_code = PKG_ERR_PARSE;
+                    return sum;
+                }
+                sum.name_start = g_pkg_qs;
+                sum.name_end = g_pkg_qe;
+            } else if pkg_span_eq(src, ks, ke, "version") {
+                if pkg_read_quoted(src, vs, ve) == 0 {
+                    sum.err_code = PKG_ERR_PARSE;
+                    return sum;
+                }
+                sum.version_start = g_pkg_qs;
+                sum.version_end = g_pkg_qe;
+            } else if pkg_span_eq(src, ks, ke, "edition") {
+                if pkg_read_quoted(src, vs, ve) == 0 {
+                    sum.err_code = PKG_ERR_PARSE;
+                    return sum;
+                }
+                sum.edition_start = g_pkg_qs;
+                sum.edition_end = g_pkg_qe;
+            }
+        } else if section == PKG_SEC_WORKSPACE {
+            if pkg_span_eq(src, ks, ke, "members") {
+                if !pkg_parse_str_array_into_ws(src, vs, ve) {
+                    sum.err_code = PKG_ERR_PARSE;
+                    return sum;
+                }
+            }
+        } else if section == PKG_SEC_CAPS {
+            if pkg_span_eq(src, ks, ke, "allow") {
+                if pkg_parse_caps_array(src, vs, ve) == 0 {
+                    sum.err_code = PKG_ERR_PARSE;
+                    return sum;
+                }
+                sum.caps_mask = sum.caps_mask | g_pkg_cap_out;
+            }
+        } else if section == PKG_SEC_TARGETS {
+            if pkg_span_eq(src, ks, ke, "enabled") {
+                sum.target_count = pkg_count_str_array(src, vs, ve);
+            }
+        } else if section == PKG_SEC_DEPS {
+            let rc: u32 = pkg_parse_dep_entry(src, ks, ke, vs, ve);
+            if rc != PKG_OK {
+                sum.err_code = rc;
+                return sum;
+            }
+        }
+    }
+
+    sum.member_count = g_pkg_ws_count;
+    sum.dep_count = g_pkg_dep_count;
+    sum.ok = true;
+    return sum;
+}
+
+pub fn pkg_dep_name_start(idx: u32) -> u32 { return g_pkg_dep_name_start[idx]; }
+pub fn pkg_dep_name_end(idx: u32) -> u32 { return g_pkg_dep_name_end[idx]; }
+pub fn pkg_dep_path_start(idx: u32) -> u32 { return g_pkg_dep_path_start[idx]; }
+pub fn pkg_dep_path_end(idx: u32) -> u32 { return g_pkg_dep_path_end[idx]; }
+pub fn pkg_dep_ver_start(idx: u32) -> u32 { return g_pkg_dep_ver_start[idx]; }
+pub fn pkg_dep_ver_end(idx: u32) -> u32 { return g_pkg_dep_ver_end[idx]; }
+pub fn pkg_dep_caps(idx: u32) -> u64 { return g_pkg_dep_caps_mask[idx]; }
+pub fn pkg_dep_flags(idx: u32) -> u32 { return g_pkg_dep_flags[idx]; }
+pub fn pkg_ws_member_start(idx: u32) -> u32 { return g_pkg_ws_start[idx]; }
+pub fn pkg_ws_member_end(idx: u32) -> u32 { return g_pkg_ws_end[idx]; }
+
+// ── Deterministic Kahn Topological Sorter & Cycle Detector (KD5001) ───────
+pub fn pkg_dag_reset(node_count: u32) -> u32 {
+    if node_count > PKG_MAX_NODES {
+        return PKG_ERR_OVERFLOW;
+    }
+    g_pkg_dag_n = node_count;
+    g_pkg_dag_edge_count = 0;
+    let mut i: u32 = 0;
+    while i < node_count {
+        g_pkg_dag_head[i] = 4294967295u32;
+        g_pkg_dag_indeg[i] = 0;
+        g_pkg_dag_emitted[i] = 0;
+        g_pkg_dag_order[i] = 0;
+        i = i + 1;
+    }
+    return PKG_OK;
+}
+
+// Records "pkg_id depends on dep_id" so dep_id must be built before pkg_id.
+pub fn pkg_dag_add_dep(pkg_id: u32, dep_id: u32) -> u32 {
+    if pkg_id >= g_pkg_dag_n || dep_id >= g_pkg_dag_n {
+        return PKG_ERR_PARSE;
+    }
+    if g_pkg_dag_edge_count >= PKG_MAX_EDGES {
+        return PKG_ERR_OVERFLOW;
+    }
+    let e: u32 = g_pkg_dag_edge_count;
+    g_pkg_dag_to[e] = pkg_id;
+    g_pkg_dag_next[e] = g_pkg_dag_head[dep_id];
+    g_pkg_dag_head[dep_id] = e;
+    g_pkg_dag_indeg[pkg_id] = g_pkg_dag_indeg[pkg_id] + 1;
+    g_pkg_dag_edge_count = e + 1;
+    return PKG_OK;
+}
+
+pub fn pkg_dag_topo_sort() -> TopoResult {
+    let mut out_n: u32 = 0;
+    let mut done: bool = false;
+    while !done && out_n < g_pkg_dag_n {
+        let mut pick: u32 = 4294967295u32;
+        let mut i: u32 = 0;
+        while i < g_pkg_dag_n {
+            if g_pkg_dag_emitted[i] == 0 && g_pkg_dag_indeg[i] == 0 {
+                pick = i;
+                break;
+            }
+            i = i + 1;
+        }
+        if pick == 4294967295u32 {
+            done = true;
+        } else {
+            g_pkg_dag_emitted[pick] = 1;
+            g_pkg_dag_order[out_n] = pick;
+            out_n = out_n + 1;
+            let mut e: u32 = g_pkg_dag_head[pick];
+            while e != 4294967295u32 {
+                let target: u32 = g_pkg_dag_to[e];
+                if g_pkg_dag_indeg[target] > 0 {
+                    g_pkg_dag_indeg[target] = g_pkg_dag_indeg[target] - 1;
+                }
+                e = g_pkg_dag_next[e];
+            }
+        }
+    }
+    if out_n < g_pkg_dag_n {
+        let mut cyc: u32 = 0;
+        let mut j: u32 = 0;
+        while j < g_pkg_dag_n {
+            if g_pkg_dag_emitted[j] == 0 {
+                cyc = j;
+                break;
+            }
+            j = j + 1;
+        }
+        return TopoResult.{
+            ok: false,
+            err_code: PKG_ERR_CYCLE,
+            node_count: g_pkg_dag_n,
+            sorted_count: out_n,
+            cycle_node: cyc,
+        };
+    }
+    return TopoResult.{
+        ok: true,
+        err_code: PKG_OK,
+        node_count: g_pkg_dag_n,
+        sorted_count: out_n,
+        cycle_node: 0,
+    };
+}
+
+pub fn pkg_dag_sorted_at(idx: u32) -> u32 { return g_pkg_dag_order[idx]; }
+
+// ── Capability-Ceiling Firewall (KD4305 / KD4306) ─────────────────────────
+pub fn pkg_check_ceiling_masks(actual_uses: u64, allowed_caps: u64, allow_unsafe: bool, require_pure: bool) -> u32 {
+    let norm_actual: u64 = pkg_normalize_cap_mask(actual_uses);
+    let norm_allowed: u64 = pkg_normalize_cap_mask(allowed_caps);
+    if !allow_unsafe && (norm_actual & PKG_CAP_UNSAFE_ALL) != 0u64 {
+        return PKG_ERR_UNSAFE;
+    }
+    if require_pure && norm_actual != 0u64 {
+        return PKG_ERR_CAP_ESC;
+    }
+    if (norm_actual & (norm_allowed ^ 18446744073709551615u64)) != 0u64 {
+        return PKG_ERR_CAP_ESC;
+    }
+    return PKG_OK;
+}
+
+pub fn pkg_check_ceiling(dep_idx: u32, actual_uses: u64) -> u32 {
+    if dep_idx >= g_pkg_dep_count {
+        return PKG_ERR_PARSE;
+    }
+    let flags: u32 = g_pkg_dep_flags[dep_idx];
+    let allow_unsafe: bool = (flags & PKG_DEP_UNSAFE) != 0;
+    let require_pure: bool = (flags & PKG_DEP_PURE) != 0;
+    let has_caps: bool = (flags & PKG_DEP_HAS_CAPS) != 0;
+    let norm_actual: u64 = pkg_normalize_cap_mask(actual_uses);
+    if !allow_unsafe && (norm_actual & PKG_CAP_UNSAFE_ALL) != 0u64 {
+        return PKG_ERR_UNSAFE;
+    }
+    if require_pure && norm_actual != 0u64 {
+        return PKG_ERR_CAP_ESC;
+    }
+    if has_caps {
+        return pkg_check_ceiling_masks(norm_actual, g_pkg_dep_caps_mask[dep_idx], allow_unsafe, require_pure);
+    }
+    return PKG_OK;
+}
+
+// ── Pure-Kuda FNV-64a & FIPS 180-4 SHA-256 Lockfile Verifier (KD5010) ─────
+pub fn pkg_fnv64(src: []u8) -> u64 {
+    let mut h: u64 = PKG_FNV_OFFSET;
+    let n: usize = src.len;
+    let mut i: usize = 0;
+    while i < n {
+        h = (h ^ (src[i] as u64)) * PKG_FNV_PRIME;
+        i = i + 1;
+    }
+    return h;
+}
+
+pub fn pkg_verify_digest_fnv(src: []u8, expected: u64) -> u32 {
+    if pkg_fnv64(src) != expected {
+        return PKG_ERR_TAMPER;
+    }
+    return PKG_OK;
+}
+
+fn pkg_rotr32(x: u32, n: u32) -> u32 {
+    return (x >> n) | (x << (32u32 - n));
+}
+
+fn pkg_sha_init_k() {
+    if g_pkg_sha_k_ready != 0 {
+        return;
+    }
+    g_pkg_sha_k[0] = 0x428a2f98u32; g_pkg_sha_k[1] = 0x71374491u32;
+    g_pkg_sha_k[2] = 0xb5c0fbcfu32; g_pkg_sha_k[3] = 0xe9b5dba5u32;
+    g_pkg_sha_k[4] = 0x3956c25bu32; g_pkg_sha_k[5] = 0x59f111f1u32;
+    g_pkg_sha_k[6] = 0x923f82a4u32; g_pkg_sha_k[7] = 0xab1c5ed5u32;
+    g_pkg_sha_k[8] = 0xd807aa98u32; g_pkg_sha_k[9] = 0x12835b01u32;
+    g_pkg_sha_k[10] = 0x243185beu32; g_pkg_sha_k[11] = 0x550c7dc3u32;
+    g_pkg_sha_k[12] = 0x72be5d74u32; g_pkg_sha_k[13] = 0x80deb1feu32;
+    g_pkg_sha_k[14] = 0x9bdc06a7u32; g_pkg_sha_k[15] = 0xc19bf174u32;
+    g_pkg_sha_k[16] = 0xe49b69c1u32; g_pkg_sha_k[17] = 0xefbe4786u32;
+    g_pkg_sha_k[18] = 0x0fc19dc6u32; g_pkg_sha_k[19] = 0x240ca1ccu32;
+    g_pkg_sha_k[20] = 0x2de92c6fu32; g_pkg_sha_k[21] = 0x4a7484aau32;
+    g_pkg_sha_k[22] = 0x5cb0a9dcu32; g_pkg_sha_k[23] = 0x76f988dau32;
+    g_pkg_sha_k[24] = 0x983e5152u32; g_pkg_sha_k[25] = 0xa831c66du32;
+    g_pkg_sha_k[26] = 0xb00327c8u32; g_pkg_sha_k[27] = 0xbf597fc7u32;
+    g_pkg_sha_k[28] = 0xc6e00bf3u32; g_pkg_sha_k[29] = 0xd5a79147u32;
+    g_pkg_sha_k[30] = 0x06ca6351u32; g_pkg_sha_k[31] = 0x14292967u32;
+    g_pkg_sha_k[32] = 0x27b70a85u32; g_pkg_sha_k[33] = 0x2e1b2138u32;
+    g_pkg_sha_k[34] = 0x4d2c6dfcu32; g_pkg_sha_k[35] = 0x53380d13u32;
+    g_pkg_sha_k[36] = 0x650a7354u32; g_pkg_sha_k[37] = 0x766a0abbu32;
+    g_pkg_sha_k[38] = 0x81c2c92eu32; g_pkg_sha_k[39] = 0x92722c85u32;
+    g_pkg_sha_k[40] = 0xa2bfe8a1u32; g_pkg_sha_k[41] = 0xa81a664bu32;
+    g_pkg_sha_k[42] = 0xc24b8b70u32; g_pkg_sha_k[43] = 0xc76c51a3u32;
+    g_pkg_sha_k[44] = 0xd192e819u32; g_pkg_sha_k[45] = 0xd6990624u32;
+    g_pkg_sha_k[46] = 0xf40e3585u32; g_pkg_sha_k[47] = 0x106aa070u32;
+    g_pkg_sha_k[48] = 0x19a4c116u32; g_pkg_sha_k[49] = 0x1e376c08u32;
+    g_pkg_sha_k[50] = 0x2748774cu32; g_pkg_sha_k[51] = 0x34b0bcb5u32;
+    g_pkg_sha_k[52] = 0x391c0cb3u32; g_pkg_sha_k[53] = 0x4ed8aa4au32;
+    g_pkg_sha_k[54] = 0x5b9cca4fu32; g_pkg_sha_k[55] = 0x682e6ff3u32;
+    g_pkg_sha_k[56] = 0x748f82eeu32; g_pkg_sha_k[57] = 0x78a5636fu32;
+    g_pkg_sha_k[58] = 0x84c87814u32; g_pkg_sha_k[59] = 0x8cc70208u32;
+    g_pkg_sha_k[60] = 0x90befffau32; g_pkg_sha_k[61] = 0xa4506cebu32;
+    g_pkg_sha_k[62] = 0xbef9a3f7u32; g_pkg_sha_k[63] = 0xc67178f2u32;
+    g_pkg_sha_k_ready = 1;
+}
+
+fn pkg_sha_compress_block() {
+    let mut i: u32 = 0;
+    while i < 16 {
+        let j: u32 = i * 4;
+        g_pkg_sha_w[i] = ((g_pkg_sha_block[j] as u32) << 24u32) |
+            ((g_pkg_sha_block[j + 1] as u32) << 16u32) |
+            ((g_pkg_sha_block[j + 2] as u32) << 8u32) |
+            (g_pkg_sha_block[j + 3] as u32);
+        i = i + 1;
+    }
+    while i < 64 {
+        let w15: u32 = g_pkg_sha_w[i - 15];
+        let w2: u32 = g_pkg_sha_w[i - 2];
+        let s0: u32 = pkg_rotr32(w15, 7u32) ^ pkg_rotr32(w15, 18u32) ^ (w15 >> 3u32);
+        let s1: u32 = pkg_rotr32(w2, 17u32) ^ pkg_rotr32(w2, 19u32) ^ (w2 >> 10u32);
+        g_pkg_sha_w[i] = g_pkg_sha_w[i - 16] + s0 + g_pkg_sha_w[i - 7] + s1;
+        i = i + 1;
+    }
+    let mut a: u32 = g_pkg_sha_h[0];
+    let mut b: u32 = g_pkg_sha_h[1];
+    let mut c: u32 = g_pkg_sha_h[2];
+    let mut d: u32 = g_pkg_sha_h[3];
+    let mut e: u32 = g_pkg_sha_h[4];
+    let mut f: u32 = g_pkg_sha_h[5];
+    let mut g: u32 = g_pkg_sha_h[6];
+    let mut h: u32 = g_pkg_sha_h[7];
+    let mut r: u32 = 0;
+    while r < 64 {
+        let S1: u32 = pkg_rotr32(e, 6u32) ^ pkg_rotr32(e, 11u32) ^ pkg_rotr32(e, 25u32);
+        let ch: u32 = (e & f) ^ ((e ^ 0xffffffffu32) & g);
+        let temp1: u32 = h + S1 + ch + g_pkg_sha_k[r] + g_pkg_sha_w[r];
+        let S0: u32 = pkg_rotr32(a, 2u32) ^ pkg_rotr32(a, 13u32) ^ pkg_rotr32(a, 22u32);
+        let maj: u32 = (a & b) ^ (a & c) ^ (b & c);
+        let temp2: u32 = S0 + maj;
+        h = g;
+        g = f;
+        f = e;
+        e = d + temp1;
+        d = c;
+        c = b;
+        b = a;
+        a = temp1 + temp2;
+        r = r + 1;
+    }
+    g_pkg_sha_h[0] = g_pkg_sha_h[0] + a;
+    g_pkg_sha_h[1] = g_pkg_sha_h[1] + b;
+    g_pkg_sha_h[2] = g_pkg_sha_h[2] + c;
+    g_pkg_sha_h[3] = g_pkg_sha_h[3] + d;
+    g_pkg_sha_h[4] = g_pkg_sha_h[4] + e;
+    g_pkg_sha_h[5] = g_pkg_sha_h[5] + f;
+    g_pkg_sha_h[6] = g_pkg_sha_h[6] + g;
+    g_pkg_sha_h[7] = g_pkg_sha_h[7] + h;
+}
+
+pub fn pkg_sha256_compute(src: []u8) {
+    pkg_sha_init_k();
+    g_pkg_sha_h[0] = 0x6a09e667u32;
+    g_pkg_sha_h[1] = 0xbb67ae85u32;
+    g_pkg_sha_h[2] = 0x3c6ef372u32;
+    g_pkg_sha_h[3] = 0xa54ff53au32;
+    g_pkg_sha_h[4] = 0x510e527fu32;
+    g_pkg_sha_h[5] = 0x9b05688cu32;
+    g_pkg_sha_h[6] = 0x1f83d9abu32;
+    g_pkg_sha_h[7] = 0x5be0cd19u32;
+
+    let total: usize = src.len;
+    let mut off: usize = 0;
+    let mut bi: u32 = 0;
+    while off < total {
+        g_pkg_sha_block[bi] = src[off];
+        bi = bi + 1;
+        off = off + 1;
+        if bi == 64 {
+            pkg_sha_compress_block();
+            bi = 0;
+        }
+    }
+    g_pkg_sha_block[bi] = 0x80u8;
+    bi = bi + 1;
+    if bi > 56 {
+        while bi < 64 {
+            g_pkg_sha_block[bi] = 0u8;
+            bi = bi + 1;
+        }
+        pkg_sha_compress_block();
+        bi = 0;
+    }
+    while bi < 56 {
+        g_pkg_sha_block[bi] = 0u8;
+        bi = bi + 1;
+    }
+    let bit_len: u64 = (total as u64) * 8u64;
+    g_pkg_sha_block[56] = ((bit_len >> 56u64) & 255u64) as u8;
+    g_pkg_sha_block[57] = ((bit_len >> 48u64) & 255u64) as u8;
+    g_pkg_sha_block[58] = ((bit_len >> 40u64) & 255u64) as u8;
+    g_pkg_sha_block[59] = ((bit_len >> 32u64) & 255u64) as u8;
+    g_pkg_sha_block[60] = ((bit_len >> 24u64) & 255u64) as u8;
+    g_pkg_sha_block[61] = ((bit_len >> 16u64) & 255u64) as u8;
+    g_pkg_sha_block[62] = ((bit_len >> 8u64) & 255u64) as u8;
+    g_pkg_sha_block[63] = (bit_len & 255u64) as u8;
+    pkg_sha_compress_block();
+}
+
+pub fn pkg_sha_word(idx: u32) -> u32 { return g_pkg_sha_h[idx]; }
+
+// Constant-time SHA-256 verification against a 32-byte expected digest (returns KD5010 on mismatch).
+pub fn pkg_verify_sha256(src: []u8, expected32: []u8) -> u32 {
+    if expected32.len != 32 {
+        return PKG_ERR_TAMPER;
+    }
+    pkg_sha256_compute(src);
+    let mut diff: u32 = 0;
+    let mut i: u32 = 0;
+    while i < 8 {
+        let j: usize = (i * 4) as usize;
+        let ew: u32 = ((expected32[j] as u32) << 24u32) |
+            ((expected32[j + 1] as u32) << 16u32) |
+            ((expected32[j + 2] as u32) << 8u32) |
+            (expected32[j + 3] as u32);
+        diff = diff | (g_pkg_sha_h[i] ^ ew);
+        i = i + 1;
+    }
+    if diff != 0 {
+        return PKG_ERR_TAMPER;
+    }
+    return PKG_OK;
+}

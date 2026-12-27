@@ -1,0 +1,1100 @@
+// Pure-Kuda zero-allocation CST/AST -> Typed MIR lowerer.
+// Connects kudac/gtsv3.kd + kudac/ast.kd + kudac/sema.kd directly into kudac/ir.kd.
+// Zero heap allocations (allocates: null), zero syscalls, zero memfs (KD7003).
+pkg kudac
+
+const LW_MAX_LOCS: u32 = 128u32;
+const LW_MAX_FNS: u32 = 256u32;
+const LW_MAX_STK: u32 = 512u32;
+const LW_ARG_STK: u32 = 256u32;
+const LW_BLK_STK: u32 = 2048u32;
+const LW_NONE: u32 = 4294967295u32;
+
+pub struct LowerSummary {
+    pub first_sig_digest: u64,
+    pub first_body_digest: u64,
+    pub fn_count: u32,
+    pub local_count: u32,
+    pub stmt_count: u32,
+    pub expr_count: u32,
+    pub call_count: u32,
+    pub err_count: u32,
+    pub ok: bool,
+}
+
+// Per-function lowering symbol map (static .bss)
+var lw_fn_decl: [256]u32 = null;
+var lw_fn_idx: [256]u32 = null;
+var lw_fn_name_st: [256]u32 = null;
+var lw_fn_name_en: [256]u32 = null;
+var lw_fn_name_hash: [256]u64 = null;
+var lw_fn_ret_ty: [256]u32 = null;
+var g_lw_fn_count: u32 = 0u32;
+
+// Current-function local map
+var lw_loc_id: [128]u32 = null;
+var lw_loc_ty: [128]u32 = null;
+var lw_loc_hash: [128]u64 = null;
+var g_lw_loc_count: u32 = 0u32;
+
+// Counters
+var g_lw_total_locs: u32 = 0u32;
+var g_lw_total_stmts: u32 = 0u32;
+var g_lw_total_exprs: u32 = 0u32;
+var g_lw_total_calls: u32 = 0u32;
+var g_lw_errs: u32 = 0u32;
+
+// Flatten scratch stacks (static .bss; reentrant via saved base_sp)
+var g_lw_stk_nd: [512]u32 = null;
+var g_lw_stk_off: [512]u32 = null;
+var g_lw_arg_nd: [256]u32 = null;
+var g_lw_arg_off: [256]u32 = null;
+var g_lw_arg_sp: u32 = 0u32;
+var g_lw_blk_nd: [2048]u32 = null;
+var g_lw_blk_off: [2048]u32 = null;
+var g_lw_blk_sp: u32 = 0u32;
+var g_lw_unw_off: u32 = 0u32;
+
+// Cached grammar symbol IDs for lowering
+var g_lw_syms_ready: u32 = 0u32;
+var g_lsym_let_stmt: u32 = 4294967295u32;
+var g_lsym_var_stmt: u32 = 4294967295u32;
+var g_lsym_assign_stmt: u32 = 4294967295u32;
+var g_lsym_return_stmt: u32 = 4294967295u32;
+var g_lsym_while_stmt: u32 = 4294967295u32;
+var g_lsym_expr_stmt: u32 = 4294967295u32;
+var g_lsym_if_expr: u32 = 4294967295u32;
+var g_lsym_binary_expr: u32 = 4294967295u32;
+var g_lsym_unary_expr: u32 = 4294967295u32;
+var g_lsym_call_expr: u32 = 4294967295u32;
+var g_lsym_index_expr: u32 = 4294967295u32;
+var g_lsym_paren_expr: u32 = 4294967295u32;
+var g_lsym_cast_expr: u32 = 4294967295u32;
+var g_lsym_int_lit: u32 = 4294967295u32;
+var g_lsym_bool_lit: u32 = 4294967295u32;
+var g_lsym_prim_type: u32 = 4294967295u32;
+var g_lsym_param: u32 = 4294967295u32;
+var g_lsym_param_list: u32 = 4294967295u32;
+
+fn lw_init_syms(blob: []u8) -> void {
+    g_lsym_let_stmt = ast_find_sym(blob, "let_stmt");
+    g_lsym_var_stmt = ast_find_sym(blob, "var_stmt");
+    g_lsym_assign_stmt = ast_find_sym(blob, "assign_stmt");
+    g_lsym_return_stmt = ast_find_sym(blob, "return_stmt");
+    g_lsym_while_stmt = ast_find_sym(blob, "while_stmt");
+    g_lsym_expr_stmt = ast_find_sym(blob, "expr_stmt");
+    g_lsym_if_expr = ast_find_sym(blob, "if_expr");
+    g_lsym_binary_expr = ast_find_sym(blob, "binary_expr");
+    g_lsym_unary_expr = ast_find_sym(blob, "unary_expr");
+    g_lsym_call_expr = ast_find_sym(blob, "call_expr");
+    g_lsym_index_expr = ast_find_sym(blob, "index_expr");
+    g_lsym_paren_expr = ast_find_sym(blob, "paren_expr");
+    g_lsym_cast_expr = ast_find_sym(blob, "cast_expr");
+    g_lsym_int_lit = ast_find_sym(blob, "int_literal");
+    g_lsym_bool_lit = ast_find_sym(blob, "bool_literal");
+    g_lsym_prim_type = ast_find_sym(blob, "primitive_type");
+    g_lsym_param = ast_find_sym(blob, "param");
+    g_lsym_param_list = ast_find_sym(blob, "param_list");
+    g_lw_syms_ready = 1u32;
+}
+
+fn lw_hash_span(src: []u8, st: u32, en: u32) -> u64 {
+    let mut h: u64 = IR_FNV_OFFSET;
+    let mut i: u32 = st;
+    while i < en && (i as usize) < src.len {
+        h = (h ^ (src[i as usize] as u64)) * IR_FNV_PRIME;
+        i = i + 1u32;
+    }
+    return h;
+}
+
+fn lw_unwrap(nd: u32, off: u32) -> u32 {
+    let mut cur: u32 = nd;
+    let mut cur_off: u32 = off;
+    let mut guard: u32 = 0u32;
+    while cur < g_node_count && guard < 16u32 {
+        let ci: usize = cur as usize;
+        if (cst_flags[ci] & GTSV3_NODE_VISIBLE) != 0u32 || cst_kids_len[ci] == 0u32 {
+            break;
+        }
+        cur = cst_kids[cst_kids_start[ci] as usize];
+        guard = guard + 1u32;
+    }
+    g_lw_unw_off = cur_off;
+    return cur;
+}
+
+fn lw_map_type(src: []u8, st: u32, en: u32) -> u32 {
+    if ast_src_eq(src, st, en, "void") { return IR_TY_VOID; }
+    if ast_src_eq(src, st, en, "bool") { return IR_TY_BOOL; }
+    if ast_src_eq(src, st, en, "i32") { return IR_TY_I32; }
+    if ast_src_eq(src, st, en, "i64") { return IR_TY_I64; }
+    if ast_src_eq(src, st, en, "u32") { return IR_TY_U32; }
+    if ast_src_eq(src, st, en, "u64") || ast_src_eq(src, st, en, "usize") { return IR_TY_U64; }
+    if ast_src_eq(src, st, en, "u8") { return IR_TY_U8; }
+    if ast_src_eq(src, st, en, "f64") || ast_src_eq(src, st, en, "f32") { return IR_TY_F64; }
+    return IR_TY_I64;
+}
+
+fn lw_parse_int(src: []u8, st: u32, en: u32) -> i64 {
+    let mut i: u32 = st;
+    if i >= en || (en as usize) > src.len {
+        return 0i64;
+    }
+    let mut base: i64 = 10i64;
+    if (i + 1u32) < en && src[i as usize] == 48u8 {
+        let nxt: u8 = src[(i + 1u32) as usize];
+        if nxt == 120u8 || nxt == 88u8 {
+            base = 16i64;
+            i = i + 2u32;
+        } else if nxt == 98u8 || nxt == 66u8 {
+            base = 2i64;
+            i = i + 2u32;
+        }
+    }
+    let mut acc: i64 = 0i64;
+    while i < en {
+        let c: u8 = src[i as usize];
+        if c == 95u8 {
+            i = i + 1u32;
+            continue;
+        }
+        if base == 16i64 {
+            if c >= 48u8 && c <= 57u8 {
+                acc = (acc * 16i64) + ((c - 48u8) as i64);
+            } else if c >= 97u8 && c <= 102u8 {
+                acc = (acc * 16i64) + ((c - 87u8) as i64);
+            } else if c >= 65u8 && c <= 70u8 {
+                acc = (acc * 16i64) + ((c - 55u8) as i64);
+            } else {
+                break;
+            }
+        } else if base == 2i64 {
+            if c == 48u8 || c == 49u8 {
+                acc = (acc * 2i64) + ((c - 48u8) as i64);
+            } else {
+                break;
+            }
+        } else {
+            if c >= 48u8 && c <= 57u8 {
+                acc = (acc * 10i64) + ((c - 48u8) as i64);
+            } else {
+                break;
+            }
+        }
+        i = i + 1u32;
+    }
+    return acc;
+}
+
+fn lw_find_fn(name_hash: u64) -> u32 {
+    let mut i: u32 = 0u32;
+    while i < g_lw_fn_count {
+        if lw_fn_name_hash[i as usize] == name_hash {
+            return lw_fn_idx[i as usize];
+        }
+        i = i + 1u32;
+    }
+    return LW_NONE;
+}
+
+fn lw_find_fn_ret(fn_idx: u32) -> u32 {
+    let mut i: u32 = 0u32;
+    while i < g_lw_fn_count {
+        if lw_fn_idx[i as usize] == fn_idx {
+            return lw_fn_ret_ty[i as usize];
+        }
+        i = i + 1u32;
+    }
+    return IR_TY_I64;
+}
+
+fn lw_find_local(name_hash: u64) -> u32 {
+    let mut i: u32 = g_lw_loc_count;
+    while i > 0u32 {
+        i = i - 1u32;
+        if lw_loc_hash[i as usize] == name_hash {
+            return i;
+        }
+    }
+    return LW_NONE;
+}
+
+fn lw_reg_local(fn_idx: u32, ty: u32, is_param: u8, name_hash: u64) -> u32 {
+    if g_lw_loc_count >= LW_MAX_LOCS {
+        g_lw_errs = g_lw_errs + 1u32;
+        return IR_NONE;
+    }
+    let id: u32 = mir_add_local(fn_idx, ty, is_param, name_hash);
+    if id == IR_NONE {
+        g_lw_errs = g_lw_errs + 1u32;
+        return IR_NONE;
+    }
+    let slot: usize = g_lw_loc_count as usize;
+    lw_loc_id[slot] = id;
+    lw_loc_ty[slot] = ty;
+    lw_loc_hash[slot] = name_hash;
+    g_lw_loc_count = g_lw_loc_count + 1u32;
+    g_lw_total_locs = g_lw_total_locs + 1u32;
+    return id;
+}
+
+fn lw_bin_op(src: []u8, st: u32, en: u32) -> u32 {
+    if ast_src_eq(src, st, en, "+") { return IR_OP_ADD; }
+    if ast_src_eq(src, st, en, "-") { return IR_OP_SUB; }
+    if ast_src_eq(src, st, en, "*") { return IR_OP_MUL; }
+    if ast_src_eq(src, st, en, "/") { return IR_OP_DIV; }
+    if ast_src_eq(src, st, en, "%") { return IR_OP_MOD; }
+    if ast_src_eq(src, st, en, "&") || ast_src_eq(src, st, en, "&&") { return IR_OP_AND; }
+    if ast_src_eq(src, st, en, "|") || ast_src_eq(src, st, en, "||") { return IR_OP_OR; }
+    if ast_src_eq(src, st, en, "^") { return IR_OP_XOR; }
+    if ast_src_eq(src, st, en, "<<") { return IR_OP_SHL; }
+    if ast_src_eq(src, st, en, ">>") { return IR_OP_SHR; }
+    if ast_src_eq(src, st, en, "==") { return IR_OP_EQ; }
+    if ast_src_eq(src, st, en, "!=") { return IR_OP_NE; }
+    if ast_src_eq(src, st, en, "<") { return IR_OP_LT; }
+    if ast_src_eq(src, st, en, "<=") { return IR_OP_LE; }
+    if ast_src_eq(src, st, en, ">") { return IR_OP_GT; }
+    if ast_src_eq(src, st, en, ">=") { return IR_OP_GE; }
+    return 0u32;
+}
+
+fn lw_compound_op(src: []u8, st: u32, en: u32) -> u32 {
+    if ast_src_eq(src, st, en, "+=") { return IR_OP_ADD; }
+    if ast_src_eq(src, st, en, "-=") { return IR_OP_SUB; }
+    if ast_src_eq(src, st, en, "*=") { return IR_OP_MUL; }
+    if ast_src_eq(src, st, en, "/=") { return IR_OP_DIV; }
+    if ast_src_eq(src, st, en, "%=") { return IR_OP_MOD; }
+    if ast_src_eq(src, st, en, "&=") { return IR_OP_AND; }
+    if ast_src_eq(src, st, en, "|=") { return IR_OP_OR; }
+    if ast_src_eq(src, st, en, "^=") { return IR_OP_XOR; }
+    if ast_src_eq(src, st, en, "<<=") { return IR_OP_SHL; }
+    if ast_src_eq(src, st, en, ">>=") { return IR_OP_SHR; }
+    return 0u32;
+}
+
+fn lw_count_params(nd: u32) -> u32 {
+    let mut cnt: u32 = 0u32;
+    let mut sp: u32 = 1u32;
+    g_lw_stk_nd[0] = nd;
+    g_lw_stk_off[0] = 0u32;
+    while sp > 0u32 {
+        sp = sp - 1u32;
+        let cur: u32 = g_lw_stk_nd[sp as usize];
+        let ci: usize = cur as usize;
+        if cur != nd && cst_sym[ci] == g_lsym_param {
+            cnt = cnt + 1u32;
+            continue;
+        }
+        let kc: u32 = cst_kids_len[ci];
+        let ks: u32 = cst_kids_start[ci];
+        let mut i: u32 = 0u32;
+        while i < kc {
+            if sp < LW_MAX_STK {
+                g_lw_stk_nd[sp as usize] = cst_kids[(ks + i) as usize];
+                g_lw_stk_off[sp as usize] = 0u32;
+                sp = sp + 1u32;
+            }
+            i = i + 1u32;
+        }
+    }
+    return cnt;
+}
+
+fn lw_extract_fn_sig(src: []u8, fn_nd: u32, decl_st: u32) -> u32 {
+    let ni: usize = fn_nd as usize;
+    let kc: u32 = cst_kids_len[ni];
+    let ks: u32 = cst_kids_start[ni];
+    let mut off: u32 = decl_st;
+    let mut saw_arrow: bool = false;
+    let mut ret_ty: u32 = IR_TY_VOID;
+    let mut i: u32 = 0u32;
+    while i < kc {
+        let ch: u32 = cst_kids[(ks + i) as usize];
+        let ci: usize = ch as usize;
+        let cs: u32 = off + cst_pad[ci];
+        let ce: u32 = cs + cst_size[ci];
+        if ast_src_eq(src, cs, ce, "->") {
+            saw_arrow = true;
+        } else if saw_arrow && cst_sym[ci] == g_sym_block {
+            saw_arrow = false;
+        } else if saw_arrow {
+            let un: u32 = lw_unwrap(ch, off);
+            let ui: usize = un as usize;
+            let us: u32 = g_lw_unw_off + cst_pad[ui];
+            let ue: u32 = us + cst_size[ui];
+            ret_ty = lw_map_type(src, us, ue);
+            saw_arrow = false;
+        }
+        off = ce;
+        i = i + 1u32;
+    }
+    return ret_ty;
+}
+
+fn lw_lower_expr(src: []u8, nd: u32, off: u32, depth: u32) -> u32 {
+    if nd >= g_node_count || depth >= 32u32 {
+        return IR_NONE;
+    }
+    let cur: u32 = lw_unwrap(nd, off);
+    let coff: u32 = g_lw_unw_off;
+    let ci: usize = cur as usize;
+    let sym: u32 = cst_sym[ci];
+    let cs: u32 = coff + cst_pad[ci];
+    let ce: u32 = cs + cst_size[ci];
+
+    if sym == g_lsym_int_lit {
+        g_lw_total_exprs = g_lw_total_exprs + 1u32;
+        return mir_expr_int(IR_TY_I64, lw_parse_int(src, cs, ce));
+    }
+    if sym == g_lsym_bool_lit {
+        g_lw_total_exprs = g_lw_total_exprs + 1u32;
+        if ast_src_eq(src, cs, ce, "true") {
+            return mir_expr_bool(1u8);
+        }
+        return mir_expr_bool(0u8);
+    }
+    if sym == g_sym_identifier {
+        let h: u64 = lw_hash_span(src, cs, ce);
+        let slot: u32 = lw_find_local(h);
+        if slot != LW_NONE {
+            g_lw_total_exprs = g_lw_total_exprs + 1u32;
+            return mir_expr_local(lw_loc_ty[slot as usize], lw_loc_id[slot as usize]);
+        }
+        g_lw_errs = g_lw_errs + 1u32;
+        return IR_NONE;
+    }
+    if sym == g_lsym_cast_expr {
+        let kc: u32 = cst_kids_len[ci];
+        let ks: u32 = cst_kids_start[ci];
+        if kc > 0u32 {
+            return lw_lower_expr(src, cst_kids[ks as usize], coff, depth + 1u32);
+        }
+        return IR_NONE;
+    }
+    if sym == g_lsym_paren_expr {
+        let kc: u32 = cst_kids_len[ci];
+        let ks: u32 = cst_kids_start[ci];
+        let mut p_off: u32 = coff;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let chi: usize = ch as usize;
+            let chs: u32 = p_off + cst_pad[chi];
+            let che: u32 = chs + cst_size[chi];
+            if !ast_src_eq(src, chs, che, "(") && !ast_src_eq(src, chs, che, ")") {
+                return lw_lower_expr(src, ch, p_off, depth + 1u32);
+            }
+            p_off = che;
+            i = i + 1u32;
+        }
+        return IR_NONE;
+    }
+    if sym == g_lsym_unary_expr {
+        let kc: u32 = cst_kids_len[ci];
+        let ks: u32 = cst_kids_start[ci];
+        let mut p_off: u32 = coff;
+        let mut uop: u32 = 0u32;
+        let mut arg_nd: u32 = IR_NONE;
+        let mut arg_off: u32 = 0u32;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let chi: usize = ch as usize;
+            let chs: u32 = p_off + cst_pad[chi];
+            let che: u32 = chs + cst_size[chi];
+            if uop == 0u32 && ast_src_eq(src, chs, che, "-") {
+                uop = IR_UOP_NEG;
+            } else if uop == 0u32 && ast_src_eq(src, chs, che, "!") {
+                uop = IR_UOP_NOT;
+            } else if uop == 0u32 && ast_src_eq(src, chs, che, "~") {
+                uop = IR_UOP_BITNOT;
+            } else {
+                arg_nd = ch;
+                arg_off = p_off;
+            }
+            p_off = che;
+            i = i + 1u32;
+        }
+        let arg_ex: u32 = lw_lower_expr(src, arg_nd, arg_off, depth + 1u32);
+        if uop == 0u32 || arg_ex == IR_NONE {
+            return arg_ex;
+        }
+        let mut rty: u32 = ir_ex_ty[arg_ex];
+        if uop == IR_UOP_NOT {
+            rty = IR_TY_BOOL;
+        }
+        g_lw_total_exprs = g_lw_total_exprs + 1u32;
+        return mir_expr_unop(rty, uop, arg_ex);
+    }
+    if sym == g_lsym_binary_expr {
+        let kc: u32 = cst_kids_len[ci];
+        let ks: u32 = cst_kids_start[ci];
+        let mut p_off: u32 = coff;
+        let mut l_nd: u32 = IR_NONE;
+        let mut l_off: u32 = 0u32;
+        let mut op_code: u32 = 0u32;
+        let mut r_nd: u32 = IR_NONE;
+        let mut r_off: u32 = 0u32;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let chi: usize = ch as usize;
+            let chs: u32 = p_off + cst_pad[chi];
+            let che: u32 = chs + cst_size[chi];
+            if l_nd == IR_NONE {
+                l_nd = ch;
+                l_off = p_off;
+            } else if op_code == 0u32 {
+                op_code = lw_bin_op(src, chs, che);
+            } else if r_nd == IR_NONE {
+                r_nd = ch;
+                r_off = p_off;
+            }
+            p_off = che;
+            i = i + 1u32;
+        }
+        let lex: u32 = lw_lower_expr(src, l_nd, l_off, depth + 1u32);
+        let rex: u32 = lw_lower_expr(src, r_nd, r_off, depth + 1u32);
+        if lex == IR_NONE || rex == IR_NONE || op_code == 0u32 {
+            return IR_NONE;
+        }
+        let mut rty: u32 = ir_ex_ty[lex];
+        if op_code >= IR_OP_EQ && op_code <= IR_OP_GE {
+            rty = IR_TY_BOOL;
+        }
+        g_lw_total_exprs = g_lw_total_exprs + 1u32;
+        return mir_expr_binop(rty, op_code, lex, rex);
+    }
+    if sym == g_lsym_call_expr {
+        let kc: u32 = cst_kids_len[ci];
+        let ks: u32 = cst_kids_start[ci];
+        let mut p_off: u32 = coff;
+        let mut callee_fn: u32 = IR_NONE;
+        let mut arg0: u32 = IR_NONE;
+        let mut arg1: u32 = IR_NONE;
+        let mut got_callee: bool = false;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let chi: usize = ch as usize;
+            let chs: u32 = p_off + cst_pad[chi];
+            let che: u32 = chs + cst_size[chi];
+            if !got_callee {
+                got_callee = true;
+                let un: u32 = lw_unwrap(ch, p_off);
+                let ui: usize = un as usize;
+                let us: u32 = g_lw_unw_off + cst_pad[ui];
+                let ue: u32 = us + cst_size[ui];
+                if cst_sym[ui] == g_sym_identifier {
+                    callee_fn = lw_find_fn(lw_hash_span(src, us, ue));
+                }
+            } else if !ast_src_eq(src, chs, che, "(") && !ast_src_eq(src, chs, che, ")") && !ast_src_eq(src, chs, che, ",") {
+                // Flatten hidden `_call_args` list in left-to-right order
+                let a_base: u32 = g_lw_arg_sp;
+                if g_lw_arg_sp < LW_ARG_STK {
+                    g_lw_arg_nd[g_lw_arg_sp as usize] = ch;
+                    g_lw_arg_off[g_lw_arg_sp as usize] = p_off;
+                    g_lw_arg_sp = g_lw_arg_sp + 1u32;
+                } else {
+                    g_lw_errs = g_lw_errs + 1u32;
+                }
+                while g_lw_arg_sp > a_base {
+                    g_lw_arg_sp = g_lw_arg_sp - 1u32;
+                    let ac: u32 = g_lw_arg_nd[g_lw_arg_sp as usize];
+                    let ao: u32 = g_lw_arg_off[g_lw_arg_sp as usize];
+                    let aci: usize = ac as usize;
+                    let acs: u32 = ao + cst_pad[aci];
+                    let ace: u32 = acs + cst_size[aci];
+                    if ast_src_eq(src, acs, ace, ",") {
+                        continue;
+                    }
+                    if (cst_flags[aci] & GTSV3_NODE_VISIBLE) == 0u32 && cst_kids_len[aci] > 0u32 && cst_sym[aci] != g_lsym_int_lit && cst_sym[aci] != g_lsym_bool_lit {
+                        let akc: u32 = cst_kids_len[aci];
+                        let aks: u32 = cst_kids_start[aci];
+                        let mut aof: u32 = ao;
+                        let mut aj: u32 = 0u32;
+                        let abase: u32 = g_lw_arg_sp;
+                        while aj < akc {
+                            let ach: u32 = cst_kids[(aks + aj) as usize];
+                            let achi: usize = ach as usize;
+                            let ache: u32 = aof + cst_pad[achi] + cst_size[achi];
+                            if g_lw_arg_sp < LW_ARG_STK {
+                                g_lw_arg_nd[g_lw_arg_sp as usize] = ach;
+                                g_lw_arg_off[g_lw_arg_sp as usize] = aof;
+                                g_lw_arg_sp = g_lw_arg_sp + 1u32;
+                            } else {
+                                g_lw_errs = g_lw_errs + 1u32;
+                            }
+                            aof = ache;
+                            aj = aj + 1u32;
+                        }
+                        let mut al: u32 = abase;
+                        let mut ar: u32 = g_lw_arg_sp;
+                        while (al + 1u32) < ar {
+                            ar = ar - 1u32;
+                            let tn: u32 = g_lw_arg_nd[al as usize];
+                            let to: u32 = g_lw_arg_off[al as usize];
+                            g_lw_arg_nd[al as usize] = g_lw_arg_nd[ar as usize];
+                            g_lw_arg_off[al as usize] = g_lw_arg_off[ar as usize];
+                            g_lw_arg_nd[ar as usize] = tn;
+                            g_lw_arg_off[ar as usize] = to;
+                            al = al + 1u32;
+                        }
+                        continue;
+                    }
+                    let ax: u32 = lw_lower_expr(src, ac, ao, depth + 1u32);
+                    if arg0 == IR_NONE {
+                        arg0 = ax;
+                    } else if arg1 == IR_NONE {
+                        arg1 = ax;
+                    }
+                }
+            }
+            p_off = che;
+            i = i + 1u32;
+        }
+        g_lw_total_calls = g_lw_total_calls + 1u32;
+        g_lw_total_exprs = g_lw_total_exprs + 1u32;
+        let rty: u32 = lw_find_fn_ret(callee_fn);
+        return mir_expr_call(rty, callee_fn, arg0, arg1);
+    }
+    if sym == g_lsym_index_expr {
+        let kc: u32 = cst_kids_len[ci];
+        let ks: u32 = cst_kids_start[ci];
+        let mut p_off: u32 = coff;
+        let mut b_nd: u32 = IR_NONE;
+        let mut b_off: u32 = 0u32;
+        let mut ix_nd: u32 = IR_NONE;
+        let mut ix_off: u32 = 0u32;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let chi: usize = ch as usize;
+            let chs: u32 = p_off + cst_pad[chi];
+            let che: u32 = chs + cst_size[chi];
+            if ast_src_eq(src, chs, che, "[") || ast_src_eq(src, chs, che, "]") {
+                p_off = che;
+                i = i + 1u32;
+                continue;
+            }
+            if b_nd == IR_NONE {
+                b_nd = ch;
+                b_off = p_off;
+            } else if ix_nd == IR_NONE {
+                ix_nd = ch;
+                ix_off = p_off;
+            }
+            p_off = che;
+            i = i + 1u32;
+        }
+        let bex: u32 = lw_lower_expr(src, b_nd, b_off, depth + 1u32);
+        let iex: u32 = lw_lower_expr(src, ix_nd, ix_off, depth + 1u32);
+        g_lw_total_exprs = g_lw_total_exprs + 1u32;
+        return mir_expr_index(IR_TY_I64, bex, iex, 0u8);
+    }
+    return IR_NONE;
+}
+
+fn lw_lower_stmt_one(src: []u8, fn_idx: u32, nd: u32, off: u32, depth: u32) -> u32 {
+    if nd >= g_node_count || depth >= 32u32 {
+        return IR_NONE;
+    }
+    let cur: u32 = lw_unwrap(nd, off);
+    let coff: u32 = g_lw_unw_off;
+    let ci: usize = cur as usize;
+    let sym: u32 = cst_sym[ci];
+    let kc: u32 = cst_kids_len[ci];
+    let ks: u32 = cst_kids_start[ci];
+
+    if sym == g_lsym_let_stmt || sym == g_lsym_var_stmt {
+        let mut p_off: u32 = coff;
+        let mut name_st: u32 = 0u32;
+        let mut name_en: u32 = 0u32;
+        let mut ty_code: u32 = IR_TY_I64;
+        let mut saw_colon: bool = false;
+        let mut saw_eq: bool = false;
+        let mut val_nd: u32 = IR_NONE;
+        let mut val_off: u32 = 0u32;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let chi: usize = ch as usize;
+            let chs: u32 = p_off + cst_pad[chi];
+            let che: u32 = chs + cst_size[chi];
+            if ast_src_eq(src, chs, che, ":") {
+                saw_colon = true;
+            } else if ast_src_eq(src, chs, che, "=") {
+                saw_colon = false;
+                saw_eq = true;
+            } else if ast_src_eq(src, chs, che, ";") {
+                saw_eq = false;
+            } else if saw_colon {
+                let un: u32 = lw_unwrap(ch, p_off);
+                let ui: usize = un as usize;
+                ty_code = lw_map_type(src, g_lw_unw_off + cst_pad[ui], g_lw_unw_off + cst_pad[ui] + cst_size[ui]);
+                saw_colon = false;
+            } else if saw_eq && val_nd == IR_NONE {
+                val_nd = ch;
+                val_off = p_off;
+            } else if name_en == 0u32 && cst_sym[chi] == g_sym_identifier {
+                name_st = chs;
+                name_en = che;
+            }
+            p_off = che;
+            i = i + 1u32;
+        }
+        let vex: u32 = lw_lower_expr(src, val_nd, val_off, depth + 1u32);
+        if !saw_colon && ty_code == IR_TY_I64 && vex != IR_NONE && ir_ex_ty[vex] == IR_TY_BOOL {
+            ty_code = IR_TY_BOOL;
+        }
+        let lid: u32 = lw_reg_local(fn_idx, ty_code, 0u8, lw_hash_span(src, name_st, name_en));
+        g_lw_total_stmts = g_lw_total_stmts + 1u32;
+        return mir_stmt(IR_STMT_LET, lid, vex, IR_NONE, IR_NONE);
+    }
+    if sym == g_lsym_assign_stmt {
+        let mut p_off: u32 = coff;
+        let mut t_nd: u32 = IR_NONE;
+        let mut t_off: u32 = 0u32;
+        let mut op_comp: u32 = 0u32;
+        let mut saw_op: bool = false;
+        let mut v_nd: u32 = IR_NONE;
+        let mut v_off: u32 = 0u32;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let chi: usize = ch as usize;
+            let chs: u32 = p_off + cst_pad[chi];
+            let che: u32 = chs + cst_size[chi];
+            if t_nd == IR_NONE {
+                t_nd = ch;
+                t_off = p_off;
+            } else if !saw_op {
+                saw_op = true;
+                op_comp = lw_compound_op(src, chs, che);
+            } else if v_nd == IR_NONE && !ast_src_eq(src, chs, che, ";") {
+                v_nd = ch;
+                v_off = p_off;
+            }
+            p_off = che;
+            i = i + 1u32;
+        }
+        let mut slot: u32 = LW_NONE;
+        if t_nd < g_node_count {
+            let tun: u32 = lw_unwrap(t_nd, t_off);
+            if tun < g_node_count {
+                let tui: usize = tun as usize;
+                let ts: u32 = g_lw_unw_off + cst_pad[tui];
+                let te: u32 = ts + cst_size[tui];
+                slot = lw_find_local(lw_hash_span(src, ts, te));
+            }
+        }
+        let mut vex: u32 = lw_lower_expr(src, v_nd, v_off, depth + 1u32);
+        let mut lid: u32 = IR_NONE;
+        if slot != LW_NONE {
+            lid = lw_loc_id[slot as usize];
+            if op_comp != 0u32 && vex != IR_NONE {
+                let lhs_e: u32 = mir_expr_local(lw_loc_ty[slot as usize], lid);
+                vex = mir_expr_binop(lw_loc_ty[slot as usize], op_comp, lhs_e, vex);
+                g_lw_total_exprs = g_lw_total_exprs + 2u32;
+            }
+        }
+        g_lw_total_stmts = g_lw_total_stmts + 1u32;
+        return mir_stmt(IR_STMT_SET, lid, vex, IR_NONE, IR_NONE);
+    }
+    if sym == g_lsym_return_stmt {
+        let mut p_off: u32 = coff;
+        let mut vex: u32 = IR_NONE;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let chi: usize = ch as usize;
+            let chs: u32 = p_off + cst_pad[chi];
+            let che: u32 = chs + cst_size[chi];
+            if !ast_src_eq(src, chs, che, "return") && !ast_src_eq(src, chs, che, ";") {
+                vex = lw_lower_expr(src, ch, p_off, depth + 1u32);
+            }
+            p_off = che;
+            i = i + 1u32;
+        }
+        g_lw_total_stmts = g_lw_total_stmts + 1u32;
+        return mir_stmt(IR_STMT_RETURN, IR_NONE, vex, IR_NONE, IR_NONE);
+    }
+    if sym == g_lsym_if_expr {
+        let mut p_off: u32 = coff;
+        let mut c_nd: u32 = IR_NONE;
+        let mut c_off: u32 = 0u32;
+        let mut t_nd: u32 = IR_NONE;
+        let mut t_off: u32 = 0u32;
+        let mut e_nd: u32 = IR_NONE;
+        let mut e_off: u32 = 0u32;
+        let mut saw_else: bool = false;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let chi: usize = ch as usize;
+            let chs: u32 = p_off + cst_pad[chi];
+            let che: u32 = chs + cst_size[chi];
+            if ast_src_eq(src, chs, che, "if") && !saw_else {
+                p_off = che;
+                i = i + 1u32;
+                continue;
+            }
+            if ast_src_eq(src, chs, che, "else") {
+                saw_else = true;
+                p_off = che;
+                i = i + 1u32;
+                continue;
+            }
+            if c_nd == IR_NONE {
+                c_nd = ch;
+                c_off = p_off;
+            } else if t_nd == IR_NONE {
+                t_nd = ch;
+                t_off = p_off;
+            } else if saw_else && e_nd == IR_NONE {
+                e_nd = ch;
+                e_off = p_off;
+            }
+            p_off = che;
+            i = i + 1u32;
+        }
+        let cond_ex: u32 = lw_lower_expr(src, c_nd, c_off, depth + 1u32);
+        let then_hd: u32 = lw_lower_block(src, fn_idx, t_nd, t_off, depth + 1u32);
+        let mut else_hd: u32 = IR_NONE;
+        if e_nd != IR_NONE {
+            let eun: u32 = lw_unwrap(e_nd, e_off);
+            if cst_sym[eun as usize] == g_lsym_if_expr {
+                else_hd = lw_lower_stmt_one(src, fn_idx, eun, g_lw_unw_off, depth + 1u32);
+            } else {
+                else_hd = lw_lower_block(src, fn_idx, e_nd, e_off, depth + 1u32);
+            }
+        }
+        g_lw_total_stmts = g_lw_total_stmts + 1u32;
+        return mir_stmt(IR_STMT_IF, IR_NONE, cond_ex, then_hd, else_hd);
+    }
+    if sym == g_lsym_while_stmt {
+        let mut p_off: u32 = coff;
+        let mut c_nd: u32 = IR_NONE;
+        let mut c_off: u32 = 0u32;
+        let mut b_nd: u32 = IR_NONE;
+        let mut b_off: u32 = 0u32;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let chi: usize = ch as usize;
+            let chs: u32 = p_off + cst_pad[chi];
+            let che: u32 = chs + cst_size[chi];
+            if ast_src_eq(src, chs, che, "while") {
+                p_off = che;
+                i = i + 1u32;
+                continue;
+            }
+            if c_nd == IR_NONE {
+                c_nd = ch;
+                c_off = p_off;
+            } else if b_nd == IR_NONE {
+                b_nd = ch;
+                b_off = p_off;
+            }
+            p_off = che;
+            i = i + 1u32;
+        }
+        let cond_ex: u32 = lw_lower_expr(src, c_nd, c_off, depth + 1u32);
+        let body_hd: u32 = lw_lower_block(src, fn_idx, b_nd, b_off, depth + 1u32);
+        g_lw_total_stmts = g_lw_total_stmts + 1u32;
+        return mir_stmt(IR_STMT_WHILE, IR_NONE, cond_ex, body_hd, IR_NONE);
+    }
+    if sym == g_lsym_expr_stmt {
+        let mut p_off: u32 = coff;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let chi: usize = ch as usize;
+            let chs: u32 = p_off + cst_pad[chi];
+            let che: u32 = chs + cst_size[chi];
+            if !ast_src_eq(src, chs, che, ";") {
+                let vex: u32 = lw_lower_expr(src, ch, p_off, depth + 1u32);
+                let mut skind: u32 = IR_STMT_EXPR;
+                if vex != IR_NONE && ir_ex_kind[vex] == IR_EXPR_CALL {
+                    skind = IR_STMT_CALL;
+                }
+                g_lw_total_stmts = g_lw_total_stmts + 1u32;
+                return mir_stmt(skind, IR_NONE, vex, IR_NONE, IR_NONE);
+            }
+            p_off = che;
+            i = i + 1u32;
+        }
+        return IR_NONE;
+    }
+    if sym == g_sym_block {
+        return lw_lower_block(src, fn_idx, cur, coff, depth + 1u32);
+    }
+    let tex: u32 = lw_lower_expr(src, cur, coff, depth + 1u32);
+    if tex != IR_NONE {
+        g_lw_total_stmts = g_lw_total_stmts + 1u32;
+        return mir_stmt(IR_STMT_EXPR, IR_NONE, tex, IR_NONE, IR_NONE);
+    }
+    return IR_NONE;
+}
+
+fn lw_lower_block(src: []u8, fn_idx: u32, blk_nd: u32, blk_off: u32, depth: u32) -> u32 {
+    if blk_nd >= g_node_count || depth >= 32u32 {
+        return IR_NONE;
+    }
+    // Flatten hidden `_stmt_list` spine inside `block` in exact left-to-right order
+    let b_frame: u32 = g_lw_blk_sp;
+    if g_lw_blk_sp < LW_BLK_STK {
+        g_lw_blk_nd[g_lw_blk_sp as usize] = blk_nd;
+        g_lw_blk_off[g_lw_blk_sp as usize] = blk_off;
+        g_lw_blk_sp = g_lw_blk_sp + 1u32;
+    } else {
+        g_lw_errs = g_lw_errs + 1u32;
+        return IR_NONE;
+    }
+    let mut head: u32 = IR_NONE;
+    let mut tail: u32 = IR_NONE;
+
+    while g_lw_blk_sp > b_frame {
+        g_lw_blk_sp = g_lw_blk_sp - 1u32;
+        let cur: u32 = g_lw_blk_nd[g_lw_blk_sp as usize];
+        let coff: u32 = g_lw_blk_off[g_lw_blk_sp as usize];
+        let ci: usize = cur as usize;
+        let cs: u32 = coff + cst_pad[ci];
+        let ce: u32 = cs + cst_size[ci];
+        if ast_src_eq(src, cs, ce, "{") || ast_src_eq(src, cs, ce, "}") {
+            continue;
+        }
+        if cur != blk_nd && (cst_flags[ci] & GTSV3_NODE_VISIBLE) != 0u32 {
+            let st: u32 = lw_lower_stmt_one(src, fn_idx, cur, coff, depth + 1u32);
+            if st != IR_NONE {
+                if tail != IR_NONE {
+                    mir_link_stmt(tail, st);
+                }
+                if head == IR_NONE {
+                    head = st;
+                }
+                let mut walk_t: u32 = st;
+                while ir_st_next[walk_t] != IR_NONE {
+                    walk_t = ir_st_next[walk_t];
+                }
+                tail = walk_t;
+            }
+            continue;
+        }
+        let kc: u32 = cst_kids_len[ci];
+        let ks: u32 = cst_kids_start[ci];
+        let mut p_off: u32 = coff;
+        let base_sp: u32 = g_lw_blk_sp;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let chi: usize = ch as usize;
+            let che: u32 = p_off + cst_pad[chi] + cst_size[chi];
+            if g_lw_blk_sp < LW_BLK_STK {
+                g_lw_blk_nd[g_lw_blk_sp as usize] = ch;
+                g_lw_blk_off[g_lw_blk_sp as usize] = p_off;
+                g_lw_blk_sp = g_lw_blk_sp + 1u32;
+            } else {
+                g_lw_errs = g_lw_errs + 1u32;
+            }
+            p_off = che;
+            i = i + 1u32;
+        }
+        let mut l: u32 = base_sp;
+        let mut r: u32 = g_lw_blk_sp;
+        while (l + 1u32) < r {
+            r = r - 1u32;
+            let tn: u32 = g_lw_blk_nd[l as usize];
+            let to: u32 = g_lw_blk_off[l as usize];
+            g_lw_blk_nd[l as usize] = g_lw_blk_nd[r as usize];
+            g_lw_blk_off[l as usize] = g_lw_blk_off[r as usize];
+            g_lw_blk_nd[r as usize] = tn;
+            g_lw_blk_off[r as usize] = to;
+            l = l + 1u32;
+        }
+    }
+    return head;
+}
+
+fn lw_register_params(src: []u8, fn_idx: u32, pl_nd: u32, pl_off: u32) -> void {
+    g_lw_stk_nd[0] = pl_nd;
+    g_lw_stk_off[0] = pl_off;
+    let mut sp: u32 = 1u32;
+    while sp > 0u32 {
+        sp = sp - 1u32;
+        let cur: u32 = g_lw_stk_nd[sp as usize];
+        let coff: u32 = g_lw_stk_off[sp as usize];
+        let ci: usize = cur as usize;
+        if cst_sym[ci] == g_lsym_param {
+            let pkc: u32 = cst_kids_len[ci];
+            let pks: u32 = cst_kids_start[ci];
+            let mut p_off: u32 = coff;
+            let mut nst: u32 = 0u32;
+            let mut nen: u32 = 0u32;
+            let mut ty_code: u32 = IR_TY_I64;
+            let mut saw_colon: bool = false;
+            let mut j: u32 = 0u32;
+            while j < pkc {
+                let pch: u32 = cst_kids[(pks + j) as usize];
+                let pci: usize = pch as usize;
+                let pcs: u32 = p_off + cst_pad[pci];
+                let pce: u32 = pcs + cst_size[pci];
+                if ast_src_eq(src, pcs, pce, ":") {
+                    saw_colon = true;
+                } else if saw_colon {
+                    let un: u32 = lw_unwrap(pch, p_off);
+                    let ui: usize = un as usize;
+                    ty_code = lw_map_type(src, g_lw_unw_off + cst_pad[ui], g_lw_unw_off + cst_pad[ui] + cst_size[ui]);
+                    saw_colon = false;
+                } else if nen == 0u32 && cst_sym[pci] == g_sym_identifier {
+                    nst = pcs;
+                    nen = pce;
+                }
+                p_off = pce;
+                j = j + 1u32;
+            }
+            if nen > nst {
+                let _lid: u32 = lw_reg_local(fn_idx, ty_code, 1u8, lw_hash_span(src, nst, nen));
+            }
+            continue;
+        }
+        let kc: u32 = cst_kids_len[ci];
+        let ks: u32 = cst_kids_start[ci];
+        let mut off: u32 = coff;
+        let base_sp: u32 = sp;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let chi: usize = ch as usize;
+            let che: u32 = off + cst_pad[chi] + cst_size[chi];
+            if sp < LW_MAX_STK {
+                g_lw_stk_nd[sp as usize] = ch;
+                g_lw_stk_off[sp as usize] = off;
+                sp = sp + 1u32;
+            }
+            off = che;
+            i = i + 1u32;
+        }
+        let mut l: u32 = base_sp;
+        let mut r: u32 = sp;
+        while (l + 1u32) < r {
+            r = r - 1u32;
+            let tn: u32 = g_lw_stk_nd[l as usize];
+            let to: u32 = g_lw_stk_off[l as usize];
+            g_lw_stk_nd[l as usize] = g_lw_stk_nd[r as usize];
+            g_lw_stk_off[l as usize] = g_lw_stk_off[r as usize];
+            g_lw_stk_nd[r as usize] = tn;
+            g_lw_stk_off[r as usize] = to;
+            l = l + 1u32;
+        }
+    }
+}
+
+// ── Public Lowering Entrypoint (connects gtsv3+ast+sema -> ir.kd) ──────────
+pub fn lower_module(blob: []u8, src: []u8) -> LowerSummary {
+    if g_lw_syms_ready == 0u32 {
+        lw_init_syms(blob);
+    }
+    mir_reset();
+    g_lw_fn_count = 0u32;
+    g_lw_total_locs = 0u32;
+    g_lw_total_stmts = 0u32;
+    g_lw_total_exprs = 0u32;
+    g_lw_total_calls = 0u32;
+    g_lw_errs = 0u32;
+    g_lw_arg_sp = 0u32;
+    g_lw_blk_sp = 0u32;
+
+    // Pass 1: Pre-register all AST_DECL_FN signatures so forward calls resolve.
+    let mut di: u32 = 0u32;
+    while di < g_ast_decl_count {
+        let idx: usize = di as usize;
+        if ast_kind[idx] == AST_DECL_FN && g_lw_fn_count < LW_MAX_FNS {
+            let fn_nd: u32 = ast_cst_node[idx];
+            let decl_st: u32 = sema_compute_cst_decl_start(di);
+            let ret_ty: u32 = lw_extract_fn_sig(src, fn_nd, decl_st);
+            let mut pcnt: u32 = 0u32;
+            let fni: usize = fn_nd as usize;
+            let kc: u32 = cst_kids_len[fni];
+            let ks: u32 = cst_kids_start[fni];
+            let mut j: u32 = 0u32;
+            while j < kc {
+                let ch: u32 = cst_kids[(ks + j) as usize];
+                if cst_sym[ch as usize] == g_lsym_param_list {
+                    pcnt = lw_count_params(ch);
+                }
+                j = j + 1u32;
+            }
+            let nst: u32 = ast_name_start[idx];
+            let nen: u32 = ast_name_end[idx];
+            let nh: u64 = lw_hash_span(src, nst, nen);
+            let mut uses_m: u64 = 0u64;
+            let si: u32 = sema_decl_sym[idx];
+            if si != AST_SYM_NONE {
+                uses_m = sema_sym_uses_mask[si as usize];
+            }
+            let fid: u32 = mir_add_func(nh, ret_ty, pcnt, uses_m, ast_flags[idx]);
+            if fid != IR_NONE {
+                let slot: usize = g_lw_fn_count as usize;
+                lw_fn_decl[slot] = di;
+                lw_fn_idx[slot] = fid;
+                lw_fn_name_st[slot] = nst;
+                lw_fn_name_en[slot] = nen;
+                lw_fn_name_hash[slot] = nh;
+                lw_fn_ret_ty[slot] = ret_ty;
+                g_lw_fn_count = g_lw_fn_count + 1u32;
+            }
+        }
+        di = di + 1u32;
+    }
+
+    // Pass 2: Lower every function's params and body block into Typed MIR.
+    let mut fi: u32 = 0u32;
+    while fi < g_lw_fn_count {
+        let fslot: usize = fi as usize;
+        let d_idx: u32 = lw_fn_decl[fslot];
+        let fn_id: u32 = lw_fn_idx[fslot];
+        let fn_nd: u32 = ast_cst_node[d_idx as usize];
+        let decl_st: u32 = sema_compute_cst_decl_start(d_idx);
+        g_lw_loc_count = 0u32;
+
+        let fni: usize = fn_nd as usize;
+        let kc: u32 = cst_kids_len[fni];
+        let ks: u32 = cst_kids_start[fni];
+        let mut off: u32 = decl_st;
+        let mut j: u32 = 0u32;
+        while j < kc {
+            let ch: u32 = cst_kids[(ks + j) as usize];
+            let ci: usize = ch as usize;
+            let che: u32 = off + cst_pad[ci] + cst_size[ci];
+            if cst_sym[ci] == g_lsym_param_list {
+                lw_register_params(src, fn_id, ch, off);
+            } else if cst_sym[ci] == g_sym_block {
+                let body_hd: u32 = lw_lower_block(src, fn_id, ch, off, 0u32);
+                mir_set_func_body(fn_id, body_hd);
+            }
+            off = che;
+            j = j + 1u32;
+        }
+        fi = fi + 1u32;
+    }
+
+    let mut sig0: u64 = 0u64;
+    let mut body0: u64 = 0u64;
+    if g_lw_fn_count > 0u32 {
+        sig0 = mir_sig_digest(lw_fn_idx[0]);
+        body0 = mir_body_digest(lw_fn_idx[0]);
+    }
+    return LowerSummary.{
+        first_sig_digest: sig0,
+        first_body_digest: body0,
+        fn_count: g_lw_fn_count,
+        local_count: g_lw_total_locs,
+        stmt_count: g_lw_total_stmts,
+        expr_count: g_lw_total_exprs,
+        call_count: g_lw_total_calls,
+        err_count: g_lw_errs,
+        ok: g_lw_errs == 0u32,
+    };
+}

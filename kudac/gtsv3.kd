@@ -1,0 +1,1652 @@
+// Pure-Kuda zero-allocation GTSV3 GLR=0 table-driven lexer & LR(1) CST parser.
+// Decodes a flat little-endian GTSV3RAW table blob directly from []u8 with strict
+// bounds checks, builds a flat SoA CST node slab in static .bss memory, and
+// computes a deterministic FNV-64a structural + byte-span digest.
+// Zero heap allocations, zero syscalls, zero memfs, zero external dependencies.
+pkg kudac
+
+const GTSV3_HDR_BYTES: u32 = 112;
+const GTSV3_NUM_SECTIONS: u32 = 21;
+const GTSV3_DIR_OFF: u32 = 112;
+const GTSV3_MIN_BYTES: u32 = 280;
+
+const GTSV3_ACT_SHIFT: u32 = 1;
+const GTSV3_ACT_REDUCE: u32 = 2;
+const GTSV3_ACT_ACCEPT: u32 = 3;
+const GTSV3_ACT_RECOVER: u32 = 4;
+
+const GTSV3_LEX_SKIP: u32 = 1;
+const GTSV3_LEX_ACCEPT_EOF: u32 = 2;
+const GTSV3_LEX_ACCEPT_END: u32 = 4;
+
+const GTSV3_NODE_VISIBLE: u32 = 1;
+const GTSV3_NODE_NAMED: u32 = 2;
+const GTSV3_NODE_EXTRA: u32 = 4;
+const GTSV3_NODE_KEYWORD: u32 = 8;
+
+const GTSV3_MAX_STATES: u32 = 2048;
+const GTSV3_MAX_SYMS: u32 = 512;
+const GTSV3_FLAT_CAP: u32 = 524288;
+const GTSV3_MAX_NODES: u32 = 131072;
+const GTSV3_MAX_KIDS: u32 = 262144;
+const GTSV3_MAX_STACK: u32 = 8192;
+const GTSV3_MAX_SUBS: u32 = 256;
+const GTSV3_MAX_TRAV: u32 = 8192;
+
+const GTSV3_FNV_OFFSET: u64 = 14695981039346656037u64;
+const GTSV3_FNV_PRIME: u64 = 1099511628211u64;
+
+pub struct ParseResult {
+    pub ok: bool,
+    pub root: u32,
+    pub root_sym: u32,
+    pub node_count: u32,
+    pub visible_count: u32,
+    pub named_count: u32,
+    pub error_count: u32,
+    pub digest: u64,
+}
+
+pub struct LexToken {
+    pub sym: u32,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub ok: bool,
+    pub builtin_end: bool,
+    pub dropped_imm: bool,
+    pub is_skip: bool,
+}
+
+// ── Decoded GTSV3 header & section offsets (zero-copy into caller blob) ────
+var g_loaded: u32 = 0;
+var g_sym_count: u32 = 0;
+var g_tok_count: u32 = 0;
+var g_state_count: u32 = 0;
+var g_large_state_count: u32 = 0;
+var g_init_state: u32 = 0;
+var g_kw_capture_tok: u32 = 0;
+var g_max_rw_size: u32 = 0;
+var g_lex_mode_count: u32 = 0;
+var g_lex_state_count: u32 = 0;
+var g_lex_trans_count: u32 = 0;
+var g_kw_state_count: u32 = 0;
+var g_kw_trans_count: u32 = 0;
+var g_act_entry_count: u32 = 0;
+var g_act_count: u32 = 0;
+var g_small_tbl_len: u32 = 0;
+var g_small_map_len: u32 = 0;
+var g_large_goto_count: u32 = 0;
+var g_imm_tok_count: u32 = 0;
+var g_extra_nt_count: u32 = 0;
+var g_reserved_count: u32 = 0;
+var g_alias_slice_count: u32 = 0;
+var g_alias_entry_count: u32 = 0;
+var g_sym_names_bytes: u32 = 0;
+
+// Section byte offsets within blob
+var g_off_sym_meta: u32 = 0;
+var g_off_extra_nt: u32 = 0;
+var g_off_imm_tok: u32 = 0;
+var g_off_lex_modes: u32 = 0;
+var g_off_lex_states: u32 = 0;
+var g_off_lex_trans: u32 = 0;
+var g_off_lex_ascii: u32 = 0;
+var g_off_kw_states: u32 = 0;
+var g_off_kw_trans: u32 = 0;
+var g_off_kw_ascii: u32 = 0;
+var g_off_act_entries: u32 = 0;
+var g_off_actions: u32 = 0;
+var g_off_large_tbl: u32 = 0;
+var g_off_small_tbl: u32 = 0;
+var g_off_small_map: u32 = 0;
+var g_off_large_gotos: u32 = 0;
+var g_off_reserved: u32 = 0;
+var g_off_alias_slices: u32 = 0;
+var g_off_alias_entries: u32 = 0;
+var g_off_sym_name_offs: u32 = 0;
+var g_off_sym_names: u32 = 0;
+
+// Flattened O(1) state x symbol action/goto table (populated once by gtsv3_load)
+var g_flat_tbl: [524288]u16 = null;
+
+// Static .bss CST slab (SoA layout, sentinel handle 0 = nil)
+var cst_sym: [131072]u32 = null;
+var cst_pad: [131072]u32 = null;
+var cst_size: [131072]u32 = null;
+var cst_kids_start: [131072]u32 = null;
+var cst_kids_len: [131072]u32 = null;
+var cst_prod_id: [131072]u32 = null;
+var cst_flags: [131072]u32 = null;
+var cst_parse_state: [131072]u32 = null;
+var cst_vis_desc: [131072]u32 = null;
+var g_node_count: u32 = 1;
+
+var cst_kids: [262144]u32 = null;
+var g_kid_count: u32 = 0;
+
+// Deterministic GLR=0 LR(1) parser stack
+var stk_state: [8192]u32 = null;
+var stk_sub: [8192]u32 = null;
+var stk_pos: [8192]u32 = null;
+var stk_top: u32 = 0;
+
+// Scratch buffers for reduce/accept/DFS traversal
+var g_subs: [256]u32 = null;
+var g_spliced: [256]u32 = null;
+var g_trav_node: [8192]u32 = null;
+var g_trav_kind: [8192]u32 = null;
+var g_trav_alias: [8192]u32 = null;
+var g_trav_start: [8192]u32 = null;
+
+// Single-token lookahead cache
+var g_cache_tok: u32 = 0;
+var g_cache_at: u32 = 0;
+
+// UTF-8 decode output registers (zero heap alloc)
+var g_utf8_len: u32 = 1;
+
+// Lexer output registers (zero struct copies on hot loop)
+var g_lx_ok: bool = false;
+var g_lx_sym: u32 = 0;
+var g_lx_start: u32 = 0;
+var g_lx_end: u32 = 0;
+var g_lx_bend: bool = false;
+var g_lx_dropped: bool = false;
+var g_lx_skip: bool = false;
+
+// Last parse result counters
+var g_last_root: u32 = 0;
+var g_last_errors: u32 = 0;
+var g_last_visible: u32 = 0;
+var g_last_named: u32 = 0;
+var g_last_digest: u64 = 0;
+
+// ── Bounds-safe little-endian readers ───────────────────────────────────────
+fn rd_u8(b: []u8, off: u32) -> u32 {
+    if (off as usize) >= b.len {
+        return 0u32;
+    }
+    return b[off as usize] as u32;
+}
+
+fn rd_u16_le(b: []u8, off: u32) -> u32 {
+    if ((off as usize) + 2usize) > b.len {
+        return 0u32;
+    }
+    let b0: u32 = b[off as usize] as u32;
+    let b1: u32 = b[(off as usize) + 1usize] as u32;
+    return b0 | (b1 << 8);
+}
+
+fn rd_i16_le(b: []u8, off: u32) -> i32 {
+    let v: u32 = rd_u16_le(b, off);
+    if v >= 32768u32 {
+        return (v as i32) - 65536;
+    }
+    return v as i32;
+}
+
+fn rd_u32_le(b: []u8, off: u32) -> u32 {
+    if ((off as usize) + 4usize) > b.len {
+        return 0u32;
+    }
+    let b0: u32 = b[off as usize] as u32;
+    let b1: u32 = b[(off as usize) + 1usize] as u32;
+    let b2: u32 = b[(off as usize) + 2usize] as u32;
+    let b3: u32 = b[(off as usize) + 3usize] as u32;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn rd_i32_le(b: []u8, off: u32) -> i32 {
+    return rd_u32_le(b, off) as i32;
+}
+
+fn check_span(b: []u8, off: u32, length: u32) -> bool {
+    let blen: usize = b.len;
+    if (off as usize) > blen {
+        return false;
+    }
+    if (length as usize) > (blen - (off as usize)) {
+        return false;
+    }
+    return true;
+}
+
+// ── Binary GTSV3RAW Decoder ─────────────────────────────────────────────────
+pub fn gtsv3_load(blob: []u8) -> i32 {
+    g_loaded = 0u32;
+    if blob.len < (GTSV3_MIN_BYTES as usize) {
+        return -1;
+    }
+    // Magic "GTSV3RAW"
+    if blob[0] != 71u8 || blob[1] != 84u8 || blob[2] != 83u8 || blob[3] != 86u8 ||
+       blob[4] != 51u8 || blob[5] != 82u8 || blob[6] != 65u8 || blob[7] != 87u8 {
+        return -2;
+    }
+    let ver: u32 = rd_u32_le(blob, 8u32);
+    if ver != 1u32 {
+        return -3;
+    }
+    g_sym_count = rd_u32_le(blob, 16u32);
+    g_tok_count = rd_u32_le(blob, 20u32);
+    g_state_count = rd_u32_le(blob, 24u32);
+    g_large_state_count = rd_u32_le(blob, 28u32);
+    g_init_state = rd_u32_le(blob, 32u32);
+    g_kw_capture_tok = rd_u32_le(blob, 36u32);
+    g_max_rw_size = rd_u32_le(blob, 40u32);
+    g_lex_mode_count = rd_u32_le(blob, 44u32);
+    g_lex_state_count = rd_u32_le(blob, 48u32);
+    g_lex_trans_count = rd_u32_le(blob, 52u32);
+    g_kw_state_count = rd_u32_le(blob, 56u32);
+    g_kw_trans_count = rd_u32_le(blob, 60u32);
+    g_act_entry_count = rd_u32_le(blob, 64u32);
+    g_act_count = rd_u32_le(blob, 68u32);
+    g_small_tbl_len = rd_u32_le(blob, 72u32);
+    g_small_map_len = rd_u32_le(blob, 76u32);
+    g_large_goto_count = rd_u32_le(blob, 80u32);
+    g_imm_tok_count = rd_u32_le(blob, 84u32);
+    g_extra_nt_count = rd_u32_le(blob, 88u32);
+    g_reserved_count = rd_u32_le(blob, 92u32);
+    g_alias_slice_count = rd_u32_le(blob, 96u32);
+    g_alias_entry_count = rd_u32_le(blob, 100u32);
+    g_sym_names_bytes = rd_u32_le(blob, 104u32);
+
+    if g_sym_count == 0u32 || g_sym_count > GTSV3_MAX_SYMS {
+        return -4;
+    }
+    if g_state_count == 0u32 || g_state_count > GTSV3_MAX_STATES {
+        return -5;
+    }
+    if (g_state_count * g_sym_count) > GTSV3_FLAT_CAP {
+        return -6;
+    }
+    if g_init_state >= g_state_count {
+        return -7;
+    }
+
+    // Read 19 section (off, len) pairs at offset 112..264
+    let mut d: u32 = GTSV3_DIR_OFF;
+    g_off_sym_meta = rd_u32_le(blob, d); let l0: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_extra_nt = rd_u32_le(blob, d); let l1: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_imm_tok = rd_u32_le(blob, d); let l2: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_lex_modes = rd_u32_le(blob, d); let l3: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_lex_states = rd_u32_le(blob, d); let l4: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_lex_trans = rd_u32_le(blob, d); let l5: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_lex_ascii = rd_u32_le(blob, d); let l6: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_kw_states = rd_u32_le(blob, d); let l7: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_kw_trans = rd_u32_le(blob, d); let l8: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_kw_ascii = rd_u32_le(blob, d); let l9: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_act_entries = rd_u32_le(blob, d); let l10: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_actions = rd_u32_le(blob, d); let l11: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_large_tbl = rd_u32_le(blob, d); let l12: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_small_tbl = rd_u32_le(blob, d); let l13: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_small_map = rd_u32_le(blob, d); let l14: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_large_gotos = rd_u32_le(blob, d); let l15: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_reserved = rd_u32_le(blob, d); let l16: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_alias_slices = rd_u32_le(blob, d); let l17: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_alias_entries = rd_u32_le(blob, d); let l18: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    // Extra 2 sections: symbol name offsets & UTF-8 symbol name table
+    if !check_span(blob, d, 16u32) {
+        return -8;
+    }
+    g_off_sym_name_offs = rd_u32_le(blob, d); let l19: u32 = rd_u32_le(blob, d + 4u32); d = d + 8u32;
+    g_off_sym_names = rd_u32_le(blob, d); let l20: u32 = rd_u32_le(blob, d + 4u32);
+
+    if !check_span(blob, g_off_sym_meta, l0) || l0 < g_sym_count { return -9; }
+    if !check_span(blob, g_off_extra_nt, l1) || l1 < g_extra_nt_count { return -9; }
+    if !check_span(blob, g_off_imm_tok, l2) || l2 < g_imm_tok_count { return -9; }
+    if !check_span(blob, g_off_lex_modes, l3) || l3 < (g_lex_mode_count * 8u32) { return -9; }
+    if !check_span(blob, g_off_lex_states, l4) || l4 < (g_lex_state_count * 16u32) { return -9; }
+    if !check_span(blob, g_off_lex_trans, l5) || l5 < (g_lex_trans_count * 12u32) { return -9; }
+    if !check_span(blob, g_off_lex_ascii, l6) || l6 < (g_lex_state_count * 256u32) { return -9; }
+    if !check_span(blob, g_off_kw_states, l7) || l7 < (g_kw_state_count * 16u32) { return -9; }
+    if !check_span(blob, g_off_kw_trans, l8) || l8 < (g_kw_trans_count * 12u32) { return -9; }
+    if !check_span(blob, g_off_kw_ascii, l9) || l9 < (g_kw_state_count * 256u32) { return -9; }
+    if !check_span(blob, g_off_act_entries, l10) || l10 < (g_act_entry_count * 8u32) { return -9; }
+    if !check_span(blob, g_off_actions, l11) || l11 < (g_act_count * 12u32) { return -9; }
+    if !check_span(blob, g_off_large_tbl, l12) || l12 < (g_large_state_count * g_sym_count * 2u32) { return -9; }
+    if !check_span(blob, g_off_small_tbl, l13) || l13 < (g_small_tbl_len * 2u32) { return -9; }
+    if !check_span(blob, g_off_small_map, l14) || l14 < (g_small_map_len * 4u32) { return -9; }
+    if !check_span(blob, g_off_large_gotos, l15) || l15 < (g_large_goto_count * 12u32) { return -9; }
+    if !check_span(blob, g_off_reserved, l16) || l16 < (g_reserved_count * 2u32) { return -9; }
+    if !check_span(blob, g_off_alias_slices, l17) || l17 < (g_alias_slice_count * 8u32) { return -9; }
+    if !check_span(blob, g_off_alias_entries, l18) || l18 < (g_alias_entry_count * 2u32) { return -9; }
+    if !check_span(blob, g_off_sym_name_offs, l19) || l19 < (g_sym_count * 8u32) { return -9; }
+    if !check_span(blob, g_off_sym_names, l20) || l20 < g_sym_names_bytes { return -9; }
+
+    // Flatten ParseTable + SmallParseTable into O(1) lookup matrix
+    let total: u32 = g_state_count * g_sym_count;
+    let mut i: u32 = 0u32;
+    while i < total {
+        g_flat_tbl[i as usize] = 0u16;
+        i = i + 1u32;
+    }
+
+    let mut s: u32 = 0u32;
+    while s < g_large_state_count && s < g_state_count {
+        let row_dst: u32 = s * g_sym_count;
+        let row_src: u32 = g_off_large_tbl + (row_dst * 2u32);
+        let mut sym: u32 = 0u32;
+        while sym < g_sym_count {
+            g_flat_tbl[(row_dst + sym) as usize] = rd_u16_le(blob, row_src + (sym * 2u32)) as u16;
+            sym = sym + 1u32;
+        }
+        s = s + 1u32;
+    }
+
+    let mut small_idx: u32 = 0u32;
+    while small_idx < g_small_map_len {
+        let st: u32 = g_large_state_count + small_idx;
+        if st >= g_state_count {
+            break;
+        }
+        let tbl_off: u32 = rd_u32_le(blob, g_off_small_map + (small_idx * 4u32));
+        if tbl_off >= g_small_tbl_len {
+            small_idx = small_idx + 1u32;
+            continue;
+        }
+        let group_cnt: u32 = rd_u16_le(blob, g_off_small_tbl + (tbl_off * 2u32));
+        let mut pos: u32 = tbl_off + 1u32;
+        let mut g: u32 = 0u32;
+        while g < group_cnt {
+            if (pos + 1u32) >= g_small_tbl_len {
+                break;
+            }
+            let val: u32 = rd_u16_le(blob, g_off_small_tbl + (pos * 2u32));
+            let cnt: u32 = rd_u16_le(blob, g_off_small_tbl + ((pos + 1u32) * 2u32));
+            pos = pos + 2u32;
+            let mut j: u32 = 0u32;
+            while j < cnt {
+                if pos >= g_small_tbl_len {
+                    break;
+                }
+                let sym: u32 = rd_u16_le(blob, g_off_small_tbl + (pos * 2u32));
+                pos = pos + 1u32;
+                if sym < g_sym_count {
+                    let cell: usize = ((st * g_sym_count) + sym) as usize;
+                    if g_flat_tbl[cell] == 0u16 {
+                        g_flat_tbl[cell] = val as u16;
+                    }
+                }
+                j = j + 1u32;
+            }
+            g = g + 1u32;
+        }
+        small_idx = small_idx + 1u32;
+    }
+
+    g_loaded = 1u32;
+    return 0;
+}
+
+// ── Table accessors ─────────────────────────────────────────────────────────
+fn sym_meta(blob: []u8, sym: u32) -> u32 {
+    if sym >= g_sym_count {
+        return 0u32;
+    }
+    return rd_u8(blob, g_off_sym_meta + sym);
+}
+
+fn is_extra_nt(blob: []u8, sym: u32) -> bool {
+    if sym >= g_extra_nt_count {
+        return false;
+    }
+    return rd_u8(blob, g_off_extra_nt + sym) != 0u32;
+}
+
+fn is_imm_tok(blob: []u8, sym: u32) -> bool {
+    if sym >= g_imm_tok_count {
+        return false;
+    }
+    return rd_u8(blob, g_off_imm_tok + sym) != 0u32;
+}
+
+fn alias_at(blob: []u8, prod_id: u32, structural_idx: u32) -> u32 {
+    if prod_id >= g_alias_slice_count {
+        return 0u32;
+    }
+    let soff: u32 = g_off_alias_slices + (prod_id * 8u32);
+    let astart: u32 = rd_u32_le(blob, soff);
+    let alen: u32 = rd_u32_le(blob, soff + 4u32);
+    if structural_idx >= alen {
+        return 0u32;
+    }
+    if (astart + structural_idx) >= g_alias_entry_count {
+        return 0u32;
+    }
+    return rd_u16_le(blob, g_off_alias_entries + ((astart + structural_idx) * 2u32));
+}
+
+fn tbl_act_idx(state: u32, sym: u32) -> u32 {
+    if state >= g_state_count || sym >= g_sym_count {
+        return 0u32;
+    }
+    return g_flat_tbl[((state * g_sym_count) + sym) as usize] as u32;
+}
+
+fn has_actions(state: u32, sym: u32) -> bool {
+    return tbl_act_idx(state, sym) != 0u32;
+}
+
+fn lookup_large_goto(blob: []u8, state: u32, sym: u32) -> u32 {
+    if g_large_goto_count == 0u32 {
+        return 0u32;
+    }
+    let mut lo: u32 = 0u32;
+    let mut hi: u32 = g_large_goto_count;
+    while lo < hi {
+        let mid: u32 = lo + ((hi - lo) >> 1);
+        let moff: u32 = g_off_large_gotos + (mid * 12u32);
+        let ms: u32 = rd_u32_le(blob, moff);
+        let msym: u32 = rd_u16_le(blob, moff + 4u32);
+        if ms < state || (ms == state && msym < sym) {
+            lo = mid + 1u32;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < g_large_goto_count {
+        let loff: u32 = g_off_large_gotos + (lo * 12u32);
+        if rd_u32_le(blob, loff) == state && rd_u16_le(blob, loff + 4u32) == sym {
+            return rd_u32_le(blob, loff + 8u32);
+        }
+    }
+    return 0u32;
+}
+
+fn next_state_goto(blob: []u8, state: u32, sym: u32) -> u32 {
+    if sym >= 65534u32 {
+        return 0u32;
+    }
+    if sym < g_tok_count {
+        let idx: u32 = tbl_act_idx(state, sym);
+        if idx < g_act_entry_count {
+            let eoff: u32 = g_off_act_entries + (idx * 8u32);
+            let astart: u32 = rd_u32_le(blob, eoff);
+            let acnt: u32 = rd_u16_le(blob, eoff + 4u32);
+            if acnt > 0u32 {
+                let aoff: u32 = g_off_actions + ((astart + acnt - 1u32) * 12u32);
+                if rd_u8(blob, aoff) == GTSV3_ACT_SHIFT {
+                    if rd_u8(blob, aoff + 1u32) != 0u32 {
+                        return state;
+                    }
+                    return rd_u16_le(blob, aoff + 6u32);
+                }
+            }
+        }
+        return 0u32;
+    }
+    let wide: u32 = lookup_large_goto(blob, state, sym);
+    if wide != 0u32 {
+        return wide;
+    }
+    let g: u32 = tbl_act_idx(state, sym);
+    if g == 0u32 && is_extra_nt(blob, sym) {
+        return state;
+    }
+    return g;
+}
+
+fn is_reserved_word(blob: []u8, state: u32, sym: u32) -> bool {
+    if state >= g_lex_mode_count || g_max_rw_size == 0u32 {
+        return false;
+    }
+    let moff: u32 = g_off_lex_modes + (state * 8u32);
+    let set_id: u32 = rd_u16_le(blob, moff + 4u32);
+    if set_id == 0u32 {
+        return false;
+    }
+    let start: u32 = set_id * g_max_rw_size;
+    let mut i: u32 = 0u32;
+    while i < g_max_rw_size && (start + i) < g_reserved_count {
+        let w: u32 = rd_u16_le(blob, g_off_reserved + ((start + i) * 2u32));
+        if w == 0u32 {
+            break;
+        }
+        if w == sym {
+            return true;
+        }
+        i = i + 1u32;
+    }
+    return false;
+}
+
+// ── CST slab allocation (zero malloc) ───────────────────────────────────────
+fn reset_parser() -> void {
+    g_node_count = 1u32;
+    g_kid_count = 0u32;
+    stk_top = 0u32;
+    g_cache_tok = 0u32;
+    g_cache_at = 0u32;
+    g_last_root = 0u32;
+    g_last_errors = 0u32;
+    g_last_visible = 0u32;
+    g_last_named = 0u32;
+    g_last_digest = 0u64;
+}
+
+fn new_leaf(blob: []u8, sym: u32, pad: u32, size: u32, pstate: u32, is_kw: bool) -> u32 {
+    if g_node_count >= GTSV3_MAX_NODES {
+        return 0u32;
+    }
+    let id: u32 = g_node_count;
+    g_node_count = g_node_count + 1u32;
+    let m: u32 = sym_meta(blob, sym);
+    let mut fl: u32 = 0u32;
+    if (m & 1u32) != 0u32 { fl = fl | GTSV3_NODE_VISIBLE; }
+    if (m & 2u32) != 0u32 { fl = fl | GTSV3_NODE_NAMED; }
+    if is_kw { fl = fl | GTSV3_NODE_KEYWORD; }
+    let idx: usize = id as usize;
+    cst_sym[idx] = sym;
+    cst_pad[idx] = pad;
+    cst_size[idx] = size;
+    cst_kids_start[idx] = 0u32;
+    cst_kids_len[idx] = 0u32;
+    cst_prod_id[idx] = 0u32;
+    cst_flags[idx] = fl;
+    cst_parse_state[idx] = pstate;
+    cst_vis_desc[idx] = 0u32;
+    return id;
+}
+
+fn clone_leaf_extra(h: u32, extra: bool) -> u32 {
+    if h == 0u32 || !extra {
+        return h;
+    }
+    if (cst_flags[h as usize] & GTSV3_NODE_EXTRA) != 0u32 {
+        return h;
+    }
+    if g_node_count >= GTSV3_MAX_NODES {
+        return 0u32;
+    }
+    let id: u32 = g_node_count;
+    g_node_count = g_node_count + 1u32;
+    let si: usize = h as usize;
+    let di: usize = id as usize;
+    cst_sym[di] = cst_sym[si];
+    cst_pad[di] = cst_pad[si];
+    cst_size[di] = cst_size[si];
+    cst_kids_start[di] = cst_kids_start[si];
+    cst_kids_len[di] = cst_kids_len[si];
+    cst_prod_id[di] = cst_prod_id[si];
+    cst_flags[di] = cst_flags[si] | GTSV3_NODE_EXTRA;
+    cst_parse_state[di] = cst_parse_state[si];
+    cst_vis_desc[di] = cst_vis_desc[si];
+    return id;
+}
+
+fn clone_leaf_sym(blob: []u8, h: u32, sym: u32) -> u32 {
+    if h == 0u32 || g_node_count >= GTSV3_MAX_NODES {
+        return 0u32;
+    }
+    let id: u32 = g_node_count;
+    g_node_count = g_node_count + 1u32;
+    let si: usize = h as usize;
+    let di: usize = id as usize;
+    let m: u32 = sym_meta(blob, sym);
+    let mut fl: u32 = cst_flags[si] & (GTSV3_NODE_EXTRA | GTSV3_NODE_KEYWORD);
+    if (m & 1u32) != 0u32 { fl = fl | GTSV3_NODE_VISIBLE; }
+    if (m & 2u32) != 0u32 { fl = fl | GTSV3_NODE_NAMED; }
+    cst_sym[di] = sym;
+    cst_pad[di] = cst_pad[si];
+    cst_size[di] = cst_size[si];
+    cst_kids_start[di] = cst_kids_start[si];
+    cst_kids_len[di] = cst_kids_len[si];
+    cst_prod_id[di] = cst_prod_id[si];
+    cst_flags[di] = fl;
+    cst_parse_state[di] = cst_parse_state[si];
+    cst_vis_desc[di] = cst_vis_desc[si];
+    return id;
+}
+
+fn new_node_from_buf(blob: []u8, sym: u32, use_spliced: bool, count: u32, prod_id: u32, pstate: u32) -> u32 {
+    if g_node_count >= GTSV3_MAX_NODES || (g_kid_count + count) > GTSV3_MAX_KIDS {
+        return 0u32;
+    }
+    let id: u32 = g_node_count;
+    g_node_count = g_node_count + 1u32;
+    let kstart: u32 = g_kid_count;
+    let mut pad: u32 = 0u32;
+    let mut size: u32 = 0u32;
+    let mut vis_desc: u32 = 0u32;
+    let mut structural: u32 = 0u32;
+    let mut i: u32 = 0u32;
+    while i < count {
+        let mut child: u32 = 0u32;
+        if use_spliced {
+            child = g_spliced[i as usize];
+        } else {
+            child = g_subs[i as usize];
+        }
+        cst_kids[(kstart + i) as usize] = child;
+        let ci: usize = child as usize;
+        if i == 0u32 {
+            pad = cst_pad[ci];
+            size = cst_size[ci];
+        } else {
+            size = size + cst_pad[ci] + cst_size[ci];
+        }
+        if cst_kids_len[ci] > 0u32 {
+            vis_desc = vis_desc + cst_vis_desc[ci];
+        }
+        let cextra: bool = (cst_flags[ci] & GTSV3_NODE_EXTRA) != 0u32;
+        let mut al: u32 = 0u32;
+        if !cextra && cst_sym[ci] != 0u32 {
+            al = alias_at(blob, prod_id, structural);
+        }
+        if al != 0u32 || (cst_flags[ci] & GTSV3_NODE_VISIBLE) != 0u32 {
+            vis_desc = vis_desc + 1u32;
+        }
+        if !cextra {
+            structural = structural + 1u32;
+        }
+        i = i + 1u32;
+    }
+    g_kid_count = g_kid_count + count;
+    let m: u32 = sym_meta(blob, sym);
+    let mut fl: u32 = 0u32;
+    if (m & 1u32) != 0u32 { fl = fl | GTSV3_NODE_VISIBLE; }
+    if (m & 2u32) != 0u32 { fl = fl | GTSV3_NODE_NAMED; }
+    let idx: usize = id as usize;
+    cst_sym[idx] = sym;
+    cst_pad[idx] = pad;
+    cst_size[idx] = size;
+    cst_kids_start[idx] = kstart;
+    cst_kids_len[idx] = count;
+    cst_prod_id[idx] = prod_id;
+    cst_flags[idx] = fl;
+    cst_parse_state[idx] = pstate;
+    cst_vis_desc[idx] = vis_desc;
+    return id;
+}
+
+// ── UTF-8 Decoder & Table-Driven DFA Lexer ──────────────────────────────────
+fn decode_utf8(src: []u8, pos: u32) -> i32 {
+    let blen: u32 = src.len as u32;
+    if pos >= blen {
+        g_utf8_len = 0u32;
+        return -1;
+    }
+    let b0: u32 = src[pos as usize] as u32;
+    if b0 < 128u32 {
+        g_utf8_len = 1u32;
+        return b0 as i32;
+    }
+    if (b0 & 224u32) == 192u32 && (pos + 2u32) <= blen {
+        let b1: u32 = src[(pos + 1u32) as usize] as u32;
+        if (b1 & 192u32) == 128u32 {
+            let cp: u32 = ((b0 & 31u32) << 6) | (b1 & 63u32);
+            if cp >= 128u32 {
+                g_utf8_len = 2u32;
+                return cp as i32;
+            }
+        }
+    } else if (b0 & 240u32) == 224u32 && (pos + 3u32) <= blen {
+        let b1: u32 = src[(pos + 1u32) as usize] as u32;
+        let b2: u32 = src[(pos + 2u32) as usize] as u32;
+        if (b1 & 192u32) == 128u32 && (b2 & 192u32) == 128u32 {
+            let cp: u32 = ((b0 & 15u32) << 12) | ((b1 & 63u32) << 6) | (b2 & 63u32);
+            if cp >= 2048u32 && (cp < 55296u32 || cp > 57343u32) {
+                g_utf8_len = 3u32;
+                return cp as i32;
+            }
+        }
+    } else if (b0 & 248u32) == 240u32 && (pos + 4u32) <= blen {
+        let b1: u32 = src[(pos + 1u32) as usize] as u32;
+        let b2: u32 = src[(pos + 2u32) as usize] as u32;
+        let b3: u32 = src[(pos + 3u32) as usize] as u32;
+        if (b1 & 192u32) == 128u32 && (b2 & 192u32) == 128u32 && (b3 & 192u32) == 128u32 {
+            let cp: u32 = ((b0 & 7u32) << 18) | ((b1 & 63u32) << 12) | ((b2 & 63u32) << 6) | (b3 & 63u32);
+            if cp >= 65536u32 && cp <= 1114111u32 {
+                g_utf8_len = 4u32;
+                return cp as i32;
+            }
+        }
+    }
+    g_utf8_len = 1u32;
+    return -1;
+}
+
+fn scan_dfa(
+    blob: []u8,
+    is_kw: bool,
+    src: []u8,
+    start_state: u32,
+    start_pos: u32,
+    allow_bom: bool,
+    check_imm: bool,
+    disallow_imm: bool,
+) -> bool {
+    let mut states_off: u32 = g_off_lex_states;
+    let mut trans_off: u32 = g_off_lex_trans;
+    let mut ascii_off: u32 = g_off_lex_ascii;
+    let mut state_cnt: u32 = g_lex_state_count;
+    if is_kw {
+        states_off = g_off_kw_states;
+        trans_off = g_off_kw_trans;
+        ascii_off = g_off_kw_ascii;
+        state_cnt = g_kw_state_count;
+    }
+
+    g_lx_ok = false;
+    g_lx_sym = 0u32;
+    g_lx_start = 0u32;
+    g_lx_end = 0u32;
+    g_lx_bend = false;
+    g_lx_dropped = false;
+    g_lx_skip = false;
+
+    if state_cnt == 0u32 || start_state >= state_cnt {
+        return false;
+    }
+
+    let slen: u32 = src.len as u32;
+    let mut cur_state: i32 = start_state as i32;
+    let mut scan_pos: u32 = start_pos;
+    if allow_bom && start_pos == 0u32 && slen >= 3u32 && src[0] == 239u8 && src[1] == 187u8 && src[2] == 191u8 {
+        scan_pos = 3u32;
+    }
+    let mut token_start_pos: u32 = scan_pos;
+
+    let mut has_accept: bool = false;
+    let mut accept_pos: u32 = 0u32;
+    let mut accept_start_pos: u32 = 0u32;
+    let mut accept_sym: u32 = 0u32;
+    let mut accept_skip: bool = false;
+    let mut accept_end: bool = false;
+    let mut best_prio: i32 = 32767;
+    let mut dropped_imm: bool = false;
+    let mut eof_hops: u32 = 0u32;
+
+    while cur_state >= 0 && (cur_state as u32) < state_cnt {
+        let st_off: u32 = states_off + ((cur_state as u32) * 16u32);
+        let tr_start: u32 = rd_u32_le(blob, st_off);
+        let tr_len: u32 = rd_u16_le(blob, st_off + 4u32);
+        let acc_tok: u32 = rd_u16_le(blob, st_off + 6u32);
+        let acc_prio: i32 = rd_i16_le(blob, st_off + 8u32);
+        let def_state: i32 = rd_i16_le(blob, st_off + 10u32);
+        let eof_state: i32 = rd_i16_le(blob, st_off + 12u32);
+        let fl: u32 = rd_u8(blob, st_off + 14u32);
+
+        if acc_tok > 0u32 || (fl & (GTSV3_LEX_SKIP | GTSV3_LEX_ACCEPT_END)) != 0u32 ||
+           ((fl & GTSV3_LEX_ACCEPT_EOF) != 0u32 && scan_pos >= slen) {
+            let mut is_imm: bool = false;
+            if check_imm && acc_tok > 0u32 && is_imm_tok(blob, acc_tok) {
+                is_imm = true;
+            }
+            let wins: bool = !has_accept ||
+                (accept_pos == accept_start_pos && scan_pos > token_start_pos) ||
+                (acc_prio < best_prio) ||
+                (acc_prio == best_prio && scan_pos >= accept_pos);
+            if is_imm && (disallow_imm || token_start_pos > start_pos) {
+                if wins && token_start_pos > start_pos {
+                    dropped_imm = true;
+                }
+            } else if wins {
+                has_accept = true;
+                accept_pos = scan_pos;
+                accept_start_pos = token_start_pos;
+                accept_sym = acc_tok;
+                accept_skip = (fl & GTSV3_LEX_SKIP) != 0u32;
+                accept_end = (fl & GTSV3_LEX_ACCEPT_END) != 0u32;
+                best_prio = acc_prio;
+            }
+        }
+
+        if scan_pos >= slen {
+            if eof_hops > state_cnt {
+                break;
+            }
+            if eof_state >= 0 {
+                cur_state = eof_state;
+                eof_hops = eof_hops + 1u32;
+                if cur_state >= 0 && (cur_state as u32) < state_cnt {
+                    let tg_off: u32 = states_off + ((cur_state as u32) * 16u32);
+                    let tg_tok: u32 = rd_u16_le(blob, tg_off + 6u32);
+                    let tg_fl: u32 = rd_u8(blob, tg_off + 14u32);
+                    if tg_tok == 0u32 && (tg_fl & GTSV3_LEX_SKIP) == 0u32 {
+                        has_accept = true;
+                        accept_pos = scan_pos;
+                        accept_start_pos = token_start_pos;
+                        accept_sym = 0u32;
+                        accept_skip = false;
+                        accept_end = (tg_fl & GTSV3_LEX_ACCEPT_END) != 0u32;
+                        best_prio = rd_i16_le(blob, tg_off + 8u32);
+                    }
+                }
+                continue;
+            }
+            let mut nul_next: i32 = -1;
+            let mut ti: u32 = 0u32;
+            while ti < tr_len {
+                let toff: u32 = trans_off + ((tr_start + ti) * 12u32);
+                let lo: i32 = rd_i32_le(blob, toff);
+                let hi: i32 = rd_i32_le(blob, toff + 4u32);
+                if lo <= 0 && hi >= 0 {
+                    if rd_u8(blob, toff + 10u32) == 0u32 {
+                        nul_next = rd_u16_le(blob, toff + 8u32) as i32;
+                    }
+                    break;
+                }
+                ti = ti + 1u32;
+            }
+            if nul_next < 0 {
+                nul_next = def_state;
+            }
+            if nul_next < 0 {
+                break;
+            }
+            eof_hops = eof_hops + 1u32;
+            cur_state = nul_next;
+            continue;
+        }
+
+        eof_hops = 0u32;
+        let b0: u32 = src[scan_pos as usize] as u32;
+        let mut next_state: i32 = -1;
+        let mut skip_trans: bool = false;
+
+        if b0 < 128u32 {
+            let row_off: u32 = ascii_off + ((cur_state as u32) * 256u32);
+            let raw_v: u32 = rd_u16_le(blob, row_off + (b0 * 2u32));
+            if raw_v != 32767u32 {
+                next_state = (raw_v & 32767u32) as i32;
+                skip_trans = (raw_v & 32768u32) != 0u32;
+            }
+            if next_state < 0 && def_state >= 0 {
+                next_state = def_state;
+                skip_trans = false;
+            }
+            if next_state < 0 {
+                break;
+            }
+            scan_pos = scan_pos + 1u32;
+            // Self-loop ASCII run fast path
+            if next_state == cur_state && raw_v != 32767u32 &&
+               (!skip_trans || (acc_tok == 0u32 && (fl & (GTSV3_LEX_SKIP | GTSV3_LEX_ACCEPT_END)) == 0u32)) {
+                while scan_pos < slen {
+                    let nb: u32 = src[scan_pos as usize] as u32;
+                    if nb >= 128u32 || rd_u16_le(blob, row_off + (nb * 2u32)) != raw_v {
+                        break;
+                    }
+                    scan_pos = scan_pos + 1u32;
+                }
+            }
+        } else {
+            let cp: i32 = decode_utf8(src, scan_pos);
+            let mut ti: u32 = 0u32;
+            while ti < tr_len {
+                let toff: u32 = trans_off + ((tr_start + ti) * 12u32);
+                let lo: i32 = rd_i32_le(blob, toff);
+                let hi: i32 = rd_i32_le(blob, toff + 4u32);
+                if cp >= lo && cp <= hi {
+                    next_state = rd_u16_le(blob, toff + 8u32) as i32;
+                    skip_trans = rd_u8(blob, toff + 10u32) != 0u32;
+                    break;
+                }
+                ti = ti + 1u32;
+            }
+            if next_state < 0 && cp < 0 {
+                ti = 0u32;
+                while ti < tr_len {
+                    let toff: u32 = trans_off + ((tr_start + ti) * 12u32);
+                    if rd_i32_le(blob, toff + 4u32) >= 1114111 {
+                        next_state = rd_u16_le(blob, toff + 8u32) as i32;
+                        skip_trans = rd_u8(blob, toff + 10u32) != 0u32;
+                        break;
+                    }
+                    ti = ti + 1u32;
+                }
+            }
+            if next_state < 0 && def_state >= 0 {
+                next_state = def_state;
+                skip_trans = false;
+            }
+            if next_state < 0 {
+                break;
+            }
+            scan_pos = scan_pos + g_utf8_len;
+        }
+
+        if skip_trans {
+            token_start_pos = scan_pos;
+            if accept_skip {
+                has_accept = false;
+                accept_sym = 0u32;
+                accept_skip = false;
+                accept_end = false;
+            } else if has_accept {
+                accept_start_pos = accept_pos;
+            }
+        }
+        cur_state = next_state;
+    }
+
+    if !has_accept && eof_hops > 0u32 {
+        has_accept = true;
+        accept_pos = scan_pos;
+        accept_start_pos = token_start_pos;
+        accept_sym = 0u32;
+        accept_skip = true;
+        accept_end = false;
+    }
+    if !has_accept {
+        return false;
+    }
+    g_lx_ok = true;
+    g_lx_sym = accept_sym;
+    if accept_skip {
+        g_lx_sym = 0u32;
+    }
+    g_lx_start = accept_start_pos;
+    g_lx_end = accept_pos;
+    g_lx_bend = accept_end;
+    g_lx_dropped = dropped_imm;
+    g_lx_skip = accept_skip;
+    return true;
+}
+
+pub fn gtsv3_lex_next(blob: []u8, src: []u8, lex_state: u32, pos: u32) -> LexToken {
+    let ok: bool = scan_dfa(blob, false, src, lex_state, pos, true, true, false);
+    return LexToken.{
+        ok: ok,
+        sym: g_lx_sym,
+        start_byte: g_lx_start,
+        end_byte: g_lx_end,
+        builtin_end: g_lx_bend,
+        dropped_imm: g_lx_dropped,
+        is_skip: g_lx_skip,
+    };
+}
+
+fn follows_whitespace(src: []u8, pos: u32) -> bool {
+    if pos == 0u32 || (pos as usize) > src.len {
+        return false;
+    }
+    let ch: u32 = src[(pos - 1u32) as usize] as u32;
+    if ch != 32u32 && ch != 9u32 && ch != 10u32 && ch != 13u32 && ch != 11u32 && ch != 12u32 {
+        return false;
+    }
+    let mut n: i32 = (stk_top as i32) - 1;
+    while n > 0 {
+        let sub: u32 = stk_sub[n as usize];
+        if sub == 0u32 {
+            return false;
+        }
+        let si: usize = sub as usize;
+        if cst_size[si] > 0u32 {
+            return (cst_flags[si] & GTSV3_NODE_EXTRA) != 0u32;
+        }
+        if cst_pad[si] > 0u32 {
+            return false;
+        }
+        n = n - 1;
+    }
+    return false;
+}
+
+fn lex_for_state(blob: []u8, parse_state: u32, src: []u8) -> u32 {
+    if parse_state >= g_lex_mode_count || stk_top == 0u32 {
+        return 0u32;
+    }
+    let mut moff: u32 = g_off_lex_modes + (parse_state * 8u32);
+    let mut lex_state: u32 = rd_u16_le(blob, moff);
+    let mut after_ws: u32 = rd_u16_le(blob, moff + 2u32);
+    let mut no_la: bool = (rd_u16_le(blob, moff + 6u32) & 1u32) != 0u32;
+    if no_la {
+        return 0u32;
+    }
+
+    let slen: u32 = src.len as u32;
+    let start_pos: u32 = stk_pos[(stk_top - 1u32) as usize];
+    let mut pos: u32 = start_pos;
+    let mut error_mode: bool = parse_state == 0u32;
+
+    while true {
+        let followed_ws: bool = (after_ws != 0u32 || g_imm_tok_count > 0u32) &&
+            (pos > start_pos || follows_whitespace(src, pos));
+        let mut lex_idx: u32 = lex_state;
+        if after_ws != 0u32 && followed_ws {
+            lex_idx = after_ws;
+        }
+        let mut lexed: bool = scan_dfa(blob, false, src, lex_idx, pos, true, true, followed_ws);
+        let mut tok_sym: u32 = g_lx_sym;
+        let mut tok_st: u32 = g_lx_start;
+        let mut tok_en: u32 = g_lx_end;
+        let mut tok_bend: bool = g_lx_bend;
+        let tok_drop: bool = g_lx_dropped;
+
+        if after_ws != 0u32 && !followed_ws {
+            if lexed && (tok_st > pos || tok_drop) {
+                let aok: bool = scan_dfa(blob, false, src, after_ws, pos, true, true, followed_ws);
+                if tok_st > pos {
+                    if aok {
+                        tok_sym = g_lx_sym;
+                        tok_st = g_lx_start;
+                        tok_en = g_lx_end;
+                        tok_bend = g_lx_bend;
+                    } else {
+                        lexed = false;
+                    }
+                } else if aok && (g_lx_end > g_lx_start || g_lx_bend) {
+                    tok_sym = g_lx_sym;
+                    tok_st = g_lx_start;
+                    tok_en = g_lx_end;
+                    tok_bend = g_lx_bend;
+                }
+            } else if !lexed {
+                let aok: bool = scan_dfa(blob, false, src, after_ws, pos, true, true, followed_ws);
+                if aok && g_lx_start > pos {
+                    tok_sym = g_lx_sym;
+                    tok_st = g_lx_start;
+                    tok_en = g_lx_end;
+                    tok_bend = g_lx_bend;
+                    lexed = true;
+                }
+            }
+        }
+
+        if lexed && is_imm_tok(blob, tok_sym) && (tok_st > start_pos || followed_ws) {
+            lexed = false;
+        }
+        if !lexed && error_mode && pos >= slen {
+            lexed = true;
+            tok_sym = 0u32;
+            tok_st = pos;
+            tok_en = pos;
+            tok_bend = false;
+        }
+        if lexed && pos >= slen {
+            if tok_sym == 0u32 {
+                tok_st = pos;
+                tok_en = pos;
+                tok_bend = false;
+            }
+            let mut is_kw: bool = false;
+            if tok_sym == g_kw_capture_tok && tok_sym != 0u32 && g_kw_state_count > 0u32 {
+                let kw_ok: bool = scan_dfa(blob, true, src, 0u32, tok_st, false, false, false);
+                if kw_ok && (g_lx_sym != 0u32 || g_lx_bend) {
+                    is_kw = true;
+                    if g_lx_end == tok_en && (has_actions(parse_state, g_lx_sym) || is_reserved_word(blob, parse_state, g_lx_sym)) {
+                        tok_sym = g_lx_sym;
+                    }
+                }
+            }
+            return new_leaf(blob, tok_sym, tok_st - start_pos, tok_en - tok_st, parse_state, is_kw);
+        }
+        if !lexed {
+            if !error_mode {
+                error_mode = true;
+                moff = g_off_lex_modes;
+                lex_state = rd_u16_le(blob, moff);
+                after_ws = rd_u16_le(blob, moff + 2u32);
+                no_la = (rd_u16_le(blob, moff + 6u32) & 1u32) != 0u32;
+                pos = start_pos;
+                if no_la {
+                    return 0u32;
+                }
+                continue;
+            }
+            return 0u32;
+        }
+        if tok_sym == 0u32 && !tok_bend {
+            if tok_en <= pos {
+                return 0u32;
+            }
+            pos = tok_en;
+            continue;
+        }
+
+        let mut is_kw: bool = false;
+        if tok_sym == g_kw_capture_tok && tok_sym != 0u32 && g_kw_state_count > 0u32 {
+            let kw_ok: bool = scan_dfa(blob, true, src, 0u32, tok_st, false, false, false);
+            if kw_ok && (g_lx_sym != 0u32 || g_lx_bend) {
+                is_kw = true;
+                if g_lx_end == tok_en && (has_actions(parse_state, g_lx_sym) || is_reserved_word(blob, parse_state, g_lx_sym)) {
+                    tok_sym = g_lx_sym;
+                }
+            }
+        }
+        return new_leaf(blob, tok_sym, tok_st - start_pos, tok_en - tok_st, parse_state, is_kw);
+    }
+    return 0u32;
+}
+
+fn can_reuse_cached(blob: []u8, state: u32, leaf: u32, entry_cnt: u32, reusable: bool) -> bool {
+    let lf_state: u32 = cst_parse_state[leaf as usize];
+    if state >= g_lex_mode_count || lf_state >= g_lex_mode_count {
+        return false;
+    }
+    let cur_off: u32 = g_off_lex_modes + (state * 8u32);
+    let lf_off: u32 = g_off_lex_modes + (lf_state * 8u32);
+    if (rd_u16_le(blob, cur_off + 6u32) & 1u32) != 0u32 {
+        return false;
+    }
+    let modes_eq: bool = rd_u16_le(blob, cur_off) == rd_u16_le(blob, lf_off) &&
+        rd_u16_le(blob, cur_off + 2u32) == rd_u16_le(blob, lf_off + 2u32) &&
+        rd_u16_le(blob, cur_off + 4u32) == rd_u16_le(blob, lf_off + 4u32);
+    let is_kw: bool = (cst_flags[leaf as usize] & GTSV3_NODE_KEYWORD) != 0u32;
+    let lsym: u32 = cst_sym[leaf as usize];
+    if entry_cnt > 0u32 && modes_eq && (lsym != g_kw_capture_tok || (!is_kw && lf_state == state)) {
+        return true;
+    }
+    if cst_size[leaf as usize] == 0u32 && lsym != 0u32 {
+        return false;
+    }
+    return reusable;
+}
+
+fn stk_push(state: u32, sub: u32) -> bool {
+    if stk_top >= GTSV3_MAX_STACK {
+        return false;
+    }
+    let mut pos: u32 = 0u32;
+    if stk_top > 0u32 {
+        pos = stk_pos[(stk_top - 1u32) as usize];
+    }
+    if sub != 0u32 {
+        pos = pos + cst_pad[sub as usize] + cst_size[sub as usize];
+    }
+    let idx: usize = stk_top as usize;
+    stk_state[idx] = state;
+    stk_sub[idx] = sub;
+    stk_pos[idx] = pos;
+    stk_top = stk_top + 1u32;
+    return true;
+}
+
+fn reduce_glr0(blob: []u8, sym: u32, count: u32, prod_id: u32, end_of_nt_extra: bool) -> bool {
+    let mut n_subs: u32 = 0u32;
+    let mut non_extra: u32 = 0u32;
+    let mut idx: i32 = (stk_top as i32) - 1;
+    while non_extra < count {
+        if idx <= 0 {
+            return false;
+        }
+        let sub: u32 = stk_sub[idx as usize];
+        if sub == 0u32 || n_subs >= GTSV3_MAX_SUBS {
+            return false;
+        }
+        g_subs[n_subs as usize] = sub;
+        n_subs = n_subs + 1u32;
+        if (cst_flags[sub as usize] & GTSV3_NODE_EXTRA) == 0u32 {
+            non_extra = non_extra + 1u32;
+        }
+        idx = idx - 1;
+    }
+    // Reverse popped children into source order
+    let mut a: u32 = 0u32;
+    let mut b: u32 = n_subs;
+    while a + 1u32 < b {
+        b = b - 1u32;
+        let tmp: u32 = g_subs[a as usize];
+        g_subs[a as usize] = g_subs[b as usize];
+        g_subs[b as usize] = tmp;
+        a = a + 1u32;
+    }
+    // Separate trailing extras so they remain attached after the reduced parent
+    let mut child_len: u32 = n_subs;
+    while child_len > 0u32 && (cst_flags[g_subs[(child_len - 1u32) as usize] as usize] & GTSV3_NODE_EXTRA) != 0u32 {
+        child_len = child_len - 1u32;
+    }
+    let trailing_start: u32 = child_len;
+    let trailing_count: u32 = n_subs - child_len;
+
+    let new_top: u32 = (idx + 1) as u32;
+    let base_state: u32 = stk_state[idx as usize];
+    let nxt: u32 = next_state_goto(blob, base_state, sym);
+    let parent: u32 = new_node_from_buf(blob, sym, false, child_len, prod_id, base_state);
+    if parent == 0u32 {
+        return false;
+    }
+    if end_of_nt_extra && nxt == base_state {
+        cst_flags[parent as usize] = cst_flags[parent as usize] | GTSV3_NODE_EXTRA;
+    }
+    stk_top = new_top;
+    if !stk_push(nxt, parent) {
+        return false;
+    }
+    let mut t: u32 = 0u32;
+    while t < trailing_count {
+        if !stk_push(nxt, g_subs[(trailing_start + t) as usize]) {
+            return false;
+        }
+        t = t + 1u32;
+    }
+    return true;
+}
+
+fn accept_glr0(blob: []u8, lookahead: u32) -> u32 {
+    if lookahead != 0u32 && cst_sym[lookahead as usize] == 0u32 {
+        if !stk_push(1u32, lookahead) {
+            return 0u32;
+        }
+    }
+    // Collect stack subtrees bottom-to-top (skip sentinel slot 0)
+    let tcount: u32 = stk_top - 1u32;
+    if tcount == 0u32 || tcount > GTSV3_MAX_SUBS {
+        return 0u32;
+    }
+    let mut j: i32 = (tcount as i32) - 1;
+    while j >= 0 {
+        let tr: u32 = stk_sub[(j + 1) as usize];
+        if tr != 0u32 && cst_sym[tr as usize] != 0u32 && (cst_flags[tr as usize] & GTSV3_NODE_EXTRA) == 0u32 {
+            let ri: usize = tr as usize;
+            let rc: u32 = cst_kids_len[ri];
+            let rs: u32 = cst_kids_start[ri];
+            let total: u32 = (tcount - 1u32) + rc;
+            if total > GTSV3_MAX_SUBS {
+                return tr;
+            }
+            let mut k: u32 = 0u32;
+            let mut x: i32 = 0;
+            while x < j {
+                g_spliced[k as usize] = stk_sub[(x + 1) as usize];
+                k = k + 1u32;
+                x = x + 1;
+            }
+            let mut c: u32 = 0u32;
+            while c < rc {
+                g_spliced[k as usize] = cst_kids[(rs + c) as usize];
+                k = k + 1u32;
+                c = c + 1u32;
+            }
+            let mut y: u32 = (j as u32) + 1u32;
+            while y < tcount {
+                g_spliced[k as usize] = stk_sub[(y + 1u32) as usize];
+                k = k + 1u32;
+                y = y + 1u32;
+            }
+            return new_node_from_buf(blob, cst_sym[ri], true, k, cst_prod_id[ri], cst_parse_state[ri]);
+        }
+        j = j - 1;
+    }
+    return 0u32;
+}
+
+// ── FNV-64a structural + symbol-name + byte-span digest over visible CST ────
+fn fnv_byte(h: u64, b: u32) -> u64 {
+    return (h ^ (b as u64)) * GTSV3_FNV_PRIME;
+}
+
+fn fnv_u32(h: u64, v: u32) -> u64 {
+    let mut x: u64 = h;
+    x = fnv_byte(x, v & 255u32);
+    x = fnv_byte(x, (v >> 8) & 255u32);
+    x = fnv_byte(x, (v >> 16) & 255u32);
+    x = fnv_byte(x, (v >> 24) & 255u32);
+    return x;
+}
+
+fn fnv_sym_name(blob: []u8, h: u64, sym: u32) -> u64 {
+    if sym >= g_sym_count {
+        return h;
+    }
+    let noff: u32 = g_off_sym_name_offs + (sym * 8u32);
+    let soff: u32 = rd_u32_le(blob, noff);
+    let slen: u32 = rd_u32_le(blob, noff + 4u32);
+    let mut x: u64 = h;
+    let mut i: u32 = 0u32;
+    while i < slen {
+        x = fnv_byte(x, rd_u8(blob, g_off_sym_names + soff + i));
+        i = i + 1u32;
+    }
+    return x;
+}
+
+fn compute_cst_stats(blob: []u8, root: u32) -> void {
+    g_last_visible = 0u32;
+    g_last_named = 0u32;
+    g_last_digest = GTSV3_FNV_OFFSET;
+    if root == 0u32 {
+        return;
+    }
+    let mut sp: u32 = 0u32;
+    g_trav_node[0] = root;
+    g_trav_kind[0] = 0u32;
+    g_trav_alias[0] = 0u32;
+    g_trav_start[0] = 0u32;
+    sp = 1u32;
+
+    let mut h: u64 = GTSV3_FNV_OFFSET;
+    let mut vis: u32 = 0u32;
+    let mut named: u32 = 0u32;
+
+    while sp > 0u32 {
+        sp = sp - 1u32;
+        let nd: u32 = g_trav_node[sp as usize];
+        let kind: u32 = g_trav_kind[sp as usize];
+        let al: u32 = g_trav_alias[sp as usize];
+        let st_byte: u32 = g_trav_start[sp as usize];
+
+        if kind == 1u32 {
+            // Closing paren of a visible named node
+            h = fnv_byte(h, 41u32);
+            continue;
+        }
+
+        let ni: usize = nd as usize;
+        let mut eff_sym: u32 = cst_sym[ni];
+        if al != 0u32 {
+            eff_sym = al;
+        }
+        let m: u32 = sym_meta(blob, eff_sym);
+        let is_vis: bool = al != 0u32 || (cst_flags[ni] & GTSV3_NODE_VISIBLE) != 0u32;
+        let is_named: bool = (m & 2u32) != 0u32;
+        let node_start: u32 = st_byte + cst_pad[ni];
+        let node_end: u32 = node_start + cst_size[ni];
+
+        if is_vis {
+            vis = vis + 1u32;
+            if is_named {
+                named = named + 1u32;
+                h = fnv_byte(h, 40u32);
+                h = fnv_sym_name(blob, h, eff_sym);
+                h = fnv_byte(h, 64u32);
+                h = fnv_u32(h, node_start);
+                h = fnv_byte(h, 58u32);
+                h = fnv_u32(h, node_end);
+                if sp < GTSV3_MAX_TRAV {
+                    g_trav_node[sp as usize] = nd;
+                    g_trav_kind[sp as usize] = 1u32;
+                    g_trav_alias[sp as usize] = 0u32;
+                    g_trav_start[sp as usize] = 0u32;
+                    sp = sp + 1u32;
+                }
+            }
+        }
+
+        // Push children in reverse order so DFS visits left-to-right
+        let kc: u32 = cst_kids_len[ni];
+        let ks: u32 = cst_kids_start[ni];
+        let pid: u32 = cst_prod_id[ni];
+        if kc > 0u32 {
+            // First compute child start offsets and structural indices forward
+            let mut cur_off: u32 = st_byte;
+            let mut structural: u32 = 0u32;
+            let mut ci: u32 = 0u32;
+            while ci < kc {
+                let ch: u32 = cst_kids[(ks + ci) as usize];
+                let ch_i: usize = ch as usize;
+                let ch_extra: bool = (cst_flags[ch_i] & GTSV3_NODE_EXTRA) != 0u32;
+                let mut ch_al: u32 = 0u32;
+                if !ch_extra && cst_sym[ch_i] != 0u32 {
+                    ch_al = alias_at(blob, pid, structural);
+                }
+                if (sp + (kc - 1u32 - ci)) < GTSV3_MAX_TRAV {
+                    let dst: usize = (sp + (kc - 1u32 - ci)) as usize;
+                    g_trav_node[dst] = ch;
+                    g_trav_kind[dst] = 0u32;
+                    g_trav_alias[dst] = ch_al;
+                    g_trav_start[dst] = cur_off;
+                }
+                cur_off = cur_off + cst_pad[ch_i] + cst_size[ch_i];
+                if !ch_extra {
+                    structural = structural + 1u32;
+                }
+                ci = ci + 1u32;
+            }
+            if (sp + kc) <= GTSV3_MAX_TRAV {
+                sp = sp + kc;
+            }
+        }
+    }
+
+    g_last_visible = vis;
+    g_last_named = named;
+    g_last_digest = h;
+}
+
+// ── Public GLR=0 Batch Parse Entrypoint ─────────────────────────────────────
+pub fn gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
+    if g_loaded == 0u32 {
+        return ParseResult.{
+            ok: false,
+            root: 0u32,
+            root_sym: 0u32,
+            node_count: 0u32,
+            visible_count: 0u32,
+            named_count: 0u32,
+            error_count: 1u32,
+            digest: 0u64,
+        };
+    }
+
+    reset_parser();
+    if !stk_push(g_init_state, 0u32) {
+        return ParseResult.{
+            ok: false,
+            root: 0u32,
+            root_sym: 0u32,
+            node_count: 0u32,
+            visible_count: 0u32,
+            named_count: 0u32,
+            error_count: 1u32,
+            digest: 0u64,
+        };
+    }
+
+    let mut steps: u32 = 0u32;
+    let max_steps: u32 = ((src.len as u32) * 64u32) + 65536u32;
+    let mut finished: u32 = 0u32;
+    let mut errors: u32 = 0u32;
+
+    while finished == 0u32 && steps < max_steps {
+        steps = steps + 1u32;
+        if stk_top == 0u32 {
+            errors = errors + 1u32;
+            break;
+        }
+        let mut state: u32 = stk_state[(stk_top - 1u32) as usize];
+        let position: u32 = stk_pos[(stk_top - 1u32) as usize];
+
+        let mut lookahead: u32 = 0u32;
+        let mut la_sym: u32 = 0u32;
+        let mut act_idx: u32 = 0u32;
+
+        if g_cache_tok != 0u32 && g_cache_at == position {
+            let lsym: u32 = cst_sym[g_cache_tok as usize];
+            let cand_idx: u32 = tbl_act_idx(state, lsym);
+            let mut cand_cnt: u32 = 0u32;
+            let mut cand_reus: bool = false;
+            if cand_idx < g_act_entry_count {
+                let coff: u32 = g_off_act_entries + (cand_idx * 8u32);
+                cand_cnt = rd_u16_le(blob, coff + 4u32);
+                cand_reus = rd_u8(blob, coff + 6u32) != 0u32;
+            }
+            if can_reuse_cached(blob, state, g_cache_tok, cand_cnt, cand_reus) {
+                lookahead = g_cache_tok;
+                la_sym = lsym;
+                act_idx = cand_idx;
+            }
+        }
+
+        let mut needs_lex: bool = lookahead == 0u32;
+        let mut advanced: bool = false;
+        while !advanced {
+            if needs_lex {
+                needs_lex = false;
+                lookahead = lex_for_state(blob, state, src);
+                if lookahead != 0u32 {
+                    g_cache_tok = lookahead;
+                    g_cache_at = position;
+                    la_sym = cst_sym[lookahead as usize];
+                } else {
+                    la_sym = 0u32;
+                }
+                act_idx = tbl_act_idx(state, la_sym);
+            }
+
+            let mut astart: u32 = 0u32;
+            let mut acnt: u32 = 0u32;
+            if act_idx < g_act_entry_count {
+                let eoff: u32 = g_off_act_entries + (act_idx * 8u32);
+                astart = rd_u32_le(blob, eoff);
+                acnt = rd_u16_le(blob, eoff + 4u32);
+            }
+
+            // Pick GLR=0 deterministic action (handling repeat reduce+shift pair)
+            let mut chosen: i32 = -1;
+            if acnt == 1u32 {
+                chosen = 0;
+            } else if acnt == 2u32 {
+                let o0: u32 = g_off_actions + (astart * 12u32);
+                let o1: u32 = g_off_actions + ((astart + 1u32) * 12u32);
+                let t0: u32 = rd_u8(blob, o0);
+                let t1: u32 = rd_u8(blob, o1);
+                let rep0: bool = (rd_u8(blob, o0 + 3u32) & 1u32) != 0u32;
+                let rep1: bool = (rd_u8(blob, o1 + 3u32) & 1u32) != 0u32;
+                if t0 == GTSV3_ACT_REDUCE && t1 == GTSV3_ACT_SHIFT && rep1 {
+                    chosen = 0;
+                } else if t1 == GTSV3_ACT_REDUCE && t0 == GTSV3_ACT_SHIFT && rep0 {
+                    chosen = 1;
+                } else {
+                    chosen = 0;
+                }
+            } else if acnt > 2u32 {
+                chosen = 0;
+            }
+
+            if chosen >= 0 {
+                let aoff: u32 = g_off_actions + ((astart + (chosen as u32)) * 12u32);
+                let atype: u32 = rd_u8(blob, aoff);
+                let aextra: bool = rd_u8(blob, aoff + 1u32) != 0u32;
+                let achild: u32 = rd_u8(blob, aoff + 2u32);
+                let asym: u32 = rd_u16_le(blob, aoff + 4u32);
+                let astate: u32 = rd_u16_le(blob, aoff + 6u32);
+                let aprod: u32 = rd_u16_le(blob, aoff + 8u32);
+
+                if atype == GTSV3_ACT_SHIFT {
+                    let mut nxt: u32 = astate;
+                    if aextra {
+                        nxt = state;
+                    }
+                    let sh: u32 = clone_leaf_extra(lookahead, aextra);
+                    if !stk_push(nxt, sh) {
+                        errors = errors + 1u32;
+                        finished = 0u32;
+                        steps = max_steps;
+                    }
+                    advanced = true;
+                    continue;
+                }
+                if atype == GTSV3_ACT_REDUCE {
+                    let eont: bool = lookahead == 0u32 || aextra;
+                    if !reduce_glr0(blob, asym, achild, aprod, eont) {
+                        errors = errors + 1u32;
+                        steps = max_steps;
+                        advanced = true;
+                        continue;
+                    }
+                    state = stk_state[(stk_top - 1u32) as usize];
+                    if lookahead == 0u32 {
+                        needs_lex = true;
+                    } else {
+                        act_idx = tbl_act_idx(state, la_sym);
+                    }
+                    continue;
+                }
+                if atype == GTSV3_ACT_ACCEPT {
+                    finished = accept_glr0(blob, lookahead);
+                    if finished == 0u32 {
+                        errors = errors + 1u32;
+                    }
+                    advanced = true;
+                    continue;
+                }
+                errors = errors + 1u32;
+                steps = max_steps;
+                advanced = true;
+                continue;
+            }
+
+            // Keyword fallback to identifier (keyword_capture_token)
+            if lookahead != 0u32 && (cst_flags[lookahead as usize] & GTSV3_NODE_KEYWORD) != 0u32 &&
+               la_sym != g_kw_capture_tok && !is_reserved_word(blob, state, la_sym) {
+                let kw_idx: u32 = tbl_act_idx(state, g_kw_capture_tok);
+                if kw_idx < g_act_entry_count && rd_u16_le(blob, g_off_act_entries + (kw_idx * 8u32) + 4u32) > 0u32 {
+                    lookahead = clone_leaf_sym(blob, lookahead, g_kw_capture_tok);
+                    la_sym = g_kw_capture_tok;
+                    act_idx = kw_idx;
+                    continue;
+                }
+            }
+
+            errors = errors + 1u32;
+            steps = max_steps;
+            advanced = true;
+        }
+    }
+
+    if finished == 0u32 && errors == 0u32 {
+        errors = 1u32;
+    }
+
+    g_last_root = finished;
+    g_last_errors = errors;
+    compute_cst_stats(blob, finished);
+
+    let mut rsym: u32 = 0u32;
+    if finished != 0u32 {
+        rsym = cst_sym[finished as usize];
+    }
+    return ParseResult.{
+        ok: finished != 0u32 && errors == 0u32,
+        root: finished,
+        root_sym: rsym,
+        node_count: g_node_count - 1u32,
+        visible_count: g_last_visible,
+        named_count: g_last_named,
+        error_count: errors,
+        digest: g_last_digest,
+    };
+}
+
+// ── Accessors for downstream Stage 1 Kuda compiler passes ───────────────────
+pub fn gtsv3_node_sym(id: u32) -> u32 {
+    if id == 0u32 || id >= g_node_count {
+        return 0u32;
+    }
+    return cst_sym[id as usize];
+}
+
+pub fn gtsv3_node_child_count(id: u32) -> u32 {
+    if id == 0u32 || id >= g_node_count {
+        return 0u32;
+    }
+    return cst_kids_len[id as usize];
+}
+
+pub fn gtsv3_node_child(id: u32, idx: u32) -> u32 {
+    if id == 0u32 || id >= g_node_count || idx >= cst_kids_len[id as usize] {
+        return 0u32;
+    }
+    return cst_kids[(cst_kids_start[id as usize] + idx) as usize];
+}
+
+pub fn gtsv3_node_size(id: u32) -> u32 {
+    if id == 0u32 || id >= g_node_count {
+        return 0u32;
+    }
+    return cst_size[id as usize];
+}
+
+pub fn gtsv3_root() -> u32 {
+    return g_last_root;
+}
+
+pub fn gtsv3_digest() -> u64 {
+    return g_last_digest;
+}
+
+pub fn gtsv3_visible_count() -> u32 {
+    return g_last_visible;
+}
+
+pub fn gtsv3_named_count() -> u32 {
+    return g_last_named;
+}
+
+pub fn gtsv3_error_count() -> u32 {
+    return g_last_errors;
+}

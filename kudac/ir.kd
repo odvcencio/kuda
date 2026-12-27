@@ -1,0 +1,951 @@
+// Pure-Kuda zero-allocation Typed MIR SoA Arena + Pure Fixed-Point Optimizer + Merkle Digests.
+// Zero heap allocations (allocates: null), zero syscalls, zero memfs (KD7003).
+pkg kudac
+
+const IR_NONE: u32 = 4294967295u32;
+
+const IR_MAX_TYPES: u32 = 64u32;
+const IR_MAX_FUNCS: u32 = 256u32;
+const IR_MAX_LOCALS: u32 = 2048u32;
+const IR_MAX_STMTS: u32 = 4096u32;
+const IR_MAX_EXPRS: u32 = 8192u32;
+
+// Type kinds
+const IR_TY_VOID: u32 = 0u32;
+const IR_TY_BOOL: u32 = 1u32;
+const IR_TY_I32: u32 = 2u32;
+const IR_TY_I64: u32 = 3u32;
+const IR_TY_U32: u32 = 4u32;
+const IR_TY_U64: u32 = 5u32;
+const IR_TY_U8: u32 = 6u32;
+const IR_TY_F64: u32 = 7u32;
+const IR_TY_SLICE: u32 = 8u32;
+
+// Statement kinds
+const IR_STMT_NOP: u32 = 0u32;
+const IR_STMT_LET: u32 = 1u32;
+const IR_STMT_SET: u32 = 2u32;
+const IR_STMT_IF: u32 = 3u32;
+const IR_STMT_WHILE: u32 = 4u32;
+const IR_STMT_RETURN: u32 = 5u32;
+const IR_STMT_CALL: u32 = 6u32;
+const IR_STMT_EXPR: u32 = 7u32;
+
+// Expression kinds
+const IR_EXPR_NONE: u32 = 0u32;
+const IR_EXPR_INT: u32 = 1u32;
+const IR_EXPR_BOOL: u32 = 2u32;
+const IR_EXPR_LOCAL: u32 = 3u32;
+const IR_EXPR_BINOP: u32 = 4u32;
+const IR_EXPR_UNOP: u32 = 5u32;
+const IR_EXPR_CALL: u32 = 6u32;
+const IR_EXPR_INDEX: u32 = 7u32;
+
+// Binary ops
+const IR_OP_ADD: u32 = 1u32;
+const IR_OP_SUB: u32 = 2u32;
+const IR_OP_MUL: u32 = 3u32;
+const IR_OP_DIV: u32 = 4u32;
+const IR_OP_MOD: u32 = 5u32;
+const IR_OP_AND: u32 = 6u32;
+const IR_OP_OR: u32 = 7u32;
+const IR_OP_XOR: u32 = 8u32;
+const IR_OP_SHL: u32 = 9u32;
+const IR_OP_SHR: u32 = 10u32;
+const IR_OP_EQ: u32 = 11u32;
+const IR_OP_NE: u32 = 12u32;
+const IR_OP_LT: u32 = 13u32;
+const IR_OP_LE: u32 = 14u32;
+const IR_OP_GT: u32 = 15u32;
+const IR_OP_GE: u32 = 16u32;
+
+// Unary ops
+const IR_UOP_NEG: u32 = 1u32;
+const IR_UOP_NOT: u32 = 2u32;
+const IR_UOP_BITNOT: u32 = 3u32;
+
+const IR_FNV_OFFSET: u64 = 14695981039346656037u64;
+const IR_FNV_PRIME: u64 = 1099511628211u64;
+const IR_I64_MIN: i64 = -9223372036854775807i64 - 1i64;
+
+pub struct IrOptStats {
+    pub passes: u32,
+    pub folded_exprs: u32,
+    pub algebraic_opts: u32,
+    pub pruned_branches: u32,
+    pub dropped_stmts: u32,
+    pub total_changes: u32,
+}
+
+// IrType SoA table
+var ir_ty_kind: [64]u32 = null;
+var ir_ty_elem: [64]u32 = null;
+var ir_ty_size: [64]u32 = null;
+var g_ir_ty_count: u32 = 0u32;
+
+// IrFunc SoA table
+var ir_fn_name_hash: [256]u64 = null;
+var ir_fn_ret_ty: [256]u32 = null;
+var ir_fn_param_count: [256]u32 = null;
+var ir_fn_uses_mask: [256]u64 = null;
+var ir_fn_stmt_head: [256]u32 = null;
+var ir_fn_flags: [256]u32 = null;
+var g_ir_fn_count: u32 = 0u32;
+
+// IrLocal SoA table
+var ir_loc_fn: [2048]u32 = null;
+var ir_loc_ty: [2048]u32 = null;
+var ir_loc_is_param: [2048]u8 = null;
+var ir_loc_name_hash: [2048]u64 = null;
+var g_ir_loc_count: u32 = 0u32;
+
+// IrStmt SoA table (intrusive singly-linked lists via ir_st_next)
+var ir_st_kind: [4096]u32 = null;
+var ir_st_target: [4096]u32 = null;
+var ir_st_expr: [4096]u32 = null;
+var ir_st_then: [4096]u32 = null;
+var ir_st_else: [4096]u32 = null;
+var ir_st_next: [4096]u32 = null;
+var ir_st_flags: [4096]u32 = null;
+var g_ir_st_count: u32 = 0u32;
+
+// IrExpr SoA table
+var ir_ex_kind: [8192]u32 = null;
+var ir_ex_ty: [8192]u32 = null;
+var ir_ex_op: [8192]u32 = null;
+var ir_ex_ival: [8192]i64 = null;
+var ir_ex_lhs: [8192]u32 = null;
+var ir_ex_rhs: [8192]u32 = null;
+var ir_ex_check_elided: [8192]u8 = null;
+var g_ir_ex_count: u32 = 0u32;
+
+// Optimizer per-run counters (static .bss, zero heap alloc)
+var g_ir_opt_folded: u32 = 0u32;
+var g_ir_opt_algebraic: u32 = 0u32;
+var g_ir_opt_pruned: u32 = 0u32;
+var g_ir_opt_dropped: u32 = 0u32;
+
+pub fn mir_reset() {
+    g_ir_ty_count = 0u32;
+    g_ir_fn_count = 0u32;
+    g_ir_loc_count = 0u32;
+    g_ir_st_count = 0u32;
+    g_ir_ex_count = 0u32;
+    g_ir_opt_folded = 0u32;
+    g_ir_opt_algebraic = 0u32;
+    g_ir_opt_pruned = 0u32;
+    g_ir_opt_dropped = 0u32;
+}
+
+pub fn mir_add_type(kind: u32, elem: u32, size: u32) -> u32 {
+    if g_ir_ty_count >= IR_MAX_TYPES {
+        return IR_NONE;
+    }
+    let idx: u32 = g_ir_ty_count;
+    ir_ty_kind[idx] = kind;
+    ir_ty_elem[idx] = elem;
+    ir_ty_size[idx] = size;
+    g_ir_ty_count = idx + 1u32;
+    return idx;
+}
+
+pub fn mir_add_func(name_hash: u64, ret_ty: u32, param_count: u32, uses_mask: u64, flags: u32) -> u32 {
+    if g_ir_fn_count >= IR_MAX_FUNCS {
+        return IR_NONE;
+    }
+    let idx: u32 = g_ir_fn_count;
+    ir_fn_name_hash[idx] = name_hash;
+    ir_fn_ret_ty[idx] = ret_ty;
+    ir_fn_param_count[idx] = param_count;
+    ir_fn_uses_mask[idx] = uses_mask;
+    ir_fn_stmt_head[idx] = IR_NONE;
+    ir_fn_flags[idx] = flags;
+    g_ir_fn_count = idx + 1u32;
+    return idx;
+}
+
+pub fn mir_set_func_body(fn_idx: u32, head_stmt: u32) {
+    if fn_idx < g_ir_fn_count {
+        ir_fn_stmt_head[fn_idx] = head_stmt;
+    }
+}
+
+pub fn mir_add_local(fn_idx: u32, ty: u32, is_param: u8, name_hash: u64) -> u32 {
+    if g_ir_loc_count >= IR_MAX_LOCALS {
+        return IR_NONE;
+    }
+    let idx: u32 = g_ir_loc_count;
+    ir_loc_fn[idx] = fn_idx;
+    ir_loc_ty[idx] = ty;
+    ir_loc_is_param[idx] = is_param;
+    ir_loc_name_hash[idx] = name_hash;
+    g_ir_loc_count = idx + 1u32;
+    return idx;
+}
+
+pub fn mir_expr_int(ty: u32, val: i64) -> u32 {
+    if g_ir_ex_count >= IR_MAX_EXPRS {
+        return IR_NONE;
+    }
+    let idx: u32 = g_ir_ex_count;
+    ir_ex_kind[idx] = IR_EXPR_INT;
+    ir_ex_ty[idx] = ty;
+    ir_ex_op[idx] = 0u32;
+    ir_ex_ival[idx] = val;
+    ir_ex_lhs[idx] = IR_NONE;
+    ir_ex_rhs[idx] = IR_NONE;
+    ir_ex_check_elided[idx] = 0u8;
+    g_ir_ex_count = idx + 1u32;
+    return idx;
+}
+
+pub fn mir_expr_bool(val: u8) -> u32 {
+    if g_ir_ex_count >= IR_MAX_EXPRS {
+        return IR_NONE;
+    }
+    let idx: u32 = g_ir_ex_count;
+    ir_ex_kind[idx] = IR_EXPR_BOOL;
+    ir_ex_ty[idx] = IR_TY_BOOL;
+    ir_ex_op[idx] = 0u32;
+    if val != 0u8 {
+        ir_ex_ival[idx] = 1i64;
+    } else {
+        ir_ex_ival[idx] = 0i64;
+    }
+    ir_ex_lhs[idx] = IR_NONE;
+    ir_ex_rhs[idx] = IR_NONE;
+    ir_ex_check_elided[idx] = 0u8;
+    g_ir_ex_count = idx + 1u32;
+    return idx;
+}
+
+pub fn mir_expr_local(ty: u32, loc: u32) -> u32 {
+    if g_ir_ex_count >= IR_MAX_EXPRS {
+        return IR_NONE;
+    }
+    let idx: u32 = g_ir_ex_count;
+    ir_ex_kind[idx] = IR_EXPR_LOCAL;
+    ir_ex_ty[idx] = ty;
+    ir_ex_op[idx] = 0u32;
+    ir_ex_ival[idx] = 0i64;
+    ir_ex_lhs[idx] = loc;
+    ir_ex_rhs[idx] = IR_NONE;
+    ir_ex_check_elided[idx] = 0u8;
+    g_ir_ex_count = idx + 1u32;
+    return idx;
+}
+
+pub fn mir_expr_binop(ty: u32, op: u32, lhs: u32, rhs: u32) -> u32 {
+    if g_ir_ex_count >= IR_MAX_EXPRS {
+        return IR_NONE;
+    }
+    let idx: u32 = g_ir_ex_count;
+    ir_ex_kind[idx] = IR_EXPR_BINOP;
+    ir_ex_ty[idx] = ty;
+    ir_ex_op[idx] = op;
+    ir_ex_ival[idx] = 0i64;
+    ir_ex_lhs[idx] = lhs;
+    ir_ex_rhs[idx] = rhs;
+    ir_ex_check_elided[idx] = 0u8;
+    g_ir_ex_count = idx + 1u32;
+    return idx;
+}
+
+pub fn mir_expr_unop(ty: u32, op: u32, arg: u32) -> u32 {
+    if g_ir_ex_count >= IR_MAX_EXPRS {
+        return IR_NONE;
+    }
+    let idx: u32 = g_ir_ex_count;
+    ir_ex_kind[idx] = IR_EXPR_UNOP;
+    ir_ex_ty[idx] = ty;
+    ir_ex_op[idx] = op;
+    ir_ex_ival[idx] = 0i64;
+    ir_ex_lhs[idx] = arg;
+    ir_ex_rhs[idx] = IR_NONE;
+    ir_ex_check_elided[idx] = 0u8;
+    g_ir_ex_count = idx + 1u32;
+    return idx;
+}
+
+pub fn mir_expr_call(ty: u32, callee_fn: u32, arg0: u32, arg1: u32) -> u32 {
+    if g_ir_ex_count >= IR_MAX_EXPRS {
+        return IR_NONE;
+    }
+    let idx: u32 = g_ir_ex_count;
+    ir_ex_kind[idx] = IR_EXPR_CALL;
+    ir_ex_ty[idx] = ty;
+    ir_ex_op[idx] = callee_fn;
+    ir_ex_ival[idx] = 0i64;
+    ir_ex_lhs[idx] = arg0;
+    ir_ex_rhs[idx] = arg1;
+    ir_ex_check_elided[idx] = 0u8;
+    g_ir_ex_count = idx + 1u32;
+    return idx;
+}
+
+pub fn mir_expr_index(ty: u32, base: u32, index_expr: u32, check_elided: u8) -> u32 {
+    if g_ir_ex_count >= IR_MAX_EXPRS {
+        return IR_NONE;
+    }
+    let idx: u32 = g_ir_ex_count;
+    ir_ex_kind[idx] = IR_EXPR_INDEX;
+    ir_ex_ty[idx] = ty;
+    ir_ex_op[idx] = 0u32;
+    ir_ex_ival[idx] = 0i64;
+    ir_ex_lhs[idx] = base;
+    ir_ex_rhs[idx] = index_expr;
+    ir_ex_check_elided[idx] = check_elided;
+    g_ir_ex_count = idx + 1u32;
+    return idx;
+}
+
+pub fn mir_stmt(kind: u32, target: u32, expr: u32, then_head: u32, else_head: u32) -> u32 {
+    if g_ir_st_count >= IR_MAX_STMTS {
+        return IR_NONE;
+    }
+    let idx: u32 = g_ir_st_count;
+    ir_st_kind[idx] = kind;
+    ir_st_target[idx] = target;
+    ir_st_expr[idx] = expr;
+    ir_st_then[idx] = then_head;
+    ir_st_else[idx] = else_head;
+    ir_st_next[idx] = IR_NONE;
+    ir_st_flags[idx] = 0u32;
+    g_ir_st_count = idx + 1u32;
+    return idx;
+}
+
+pub fn mir_link_stmt(prev: u32, next: u32) {
+    if prev < g_ir_st_count {
+        ir_st_next[prev] = next;
+    }
+}
+
+pub fn mir_fn_body(fn_idx: u32) -> u32 {
+    if fn_idx >= g_ir_fn_count {
+        return IR_NONE;
+    }
+    return ir_fn_stmt_head[fn_idx];
+}
+
+pub fn mir_stmt_kind(idx: u32) -> u32 {
+    if idx >= g_ir_st_count {
+        return IR_STMT_NOP;
+    }
+    return ir_st_kind[idx];
+}
+
+pub fn mir_stmt_next(idx: u32) -> u32 {
+    if idx >= g_ir_st_count {
+        return IR_NONE;
+    }
+    return ir_st_next[idx];
+}
+
+pub fn mir_stmt_expr(idx: u32) -> u32 {
+    if idx >= g_ir_st_count {
+        return IR_NONE;
+    }
+    return ir_st_expr[idx];
+}
+
+pub fn mir_expr_kind(idx: u32) -> u32 {
+    if idx >= g_ir_ex_count {
+        return IR_EXPR_NONE;
+    }
+    return ir_ex_kind[idx];
+}
+
+pub fn mir_expr_ival(idx: u32) -> i64 {
+    if idx >= g_ir_ex_count {
+        return 0i64;
+    }
+    return ir_ex_ival[idx];
+}
+
+pub fn mir_expr_op(idx: u32) -> u32 {
+    if idx >= g_ir_ex_count {
+        return 0u32;
+    }
+    return ir_ex_op[idx];
+}
+
+pub fn mir_expr_lhs(idx: u32) -> u32 {
+    if idx >= g_ir_ex_count {
+        return IR_NONE;
+    }
+    return ir_ex_lhs[idx];
+}
+
+pub fn mir_expr_rhs(idx: u32) -> u32 {
+    if idx >= g_ir_ex_count {
+        return IR_NONE;
+    }
+    return ir_ex_rhs[idx];
+}
+
+pub fn mir_expr_check_elided(idx: u32) -> u8 {
+    if idx >= g_ir_ex_count {
+        return 0u8;
+    }
+    return ir_ex_check_elided[idx];
+}
+
+pub fn mir_set_check_elided(idx: u32, elided: u8) {
+    if idx < g_ir_ex_count {
+        ir_ex_check_elided[idx] = elided;
+    }
+}
+
+fn ir_fnv_u64(h: u64, v: u64) -> u64 {
+    let mut x: u64 = h;
+    x = (x ^ (v & 255u64)) * IR_FNV_PRIME;
+    x = (x ^ ((v >> 8u64) & 255u64)) * IR_FNV_PRIME;
+    x = (x ^ ((v >> 16u64) & 255u64)) * IR_FNV_PRIME;
+    x = (x ^ ((v >> 24u64) & 255u64)) * IR_FNV_PRIME;
+    x = (x ^ ((v >> 32u64) & 255u64)) * IR_FNV_PRIME;
+    x = (x ^ ((v >> 40u64) & 255u64)) * IR_FNV_PRIME;
+    x = (x ^ ((v >> 48u64) & 255u64)) * IR_FNV_PRIME;
+    x = (x ^ ((v >> 56u64) & 255u64)) * IR_FNV_PRIME;
+    return x;
+}
+
+// Returns shift k in [1, 62] if v is an exact positive power of two >= 2, else 0.
+fn ir_pow2_shift(v: i64) -> i64 {
+    if v < 2i64 {
+        return 0i64;
+    }
+    if (v & (v - 1i64)) != 0i64 {
+        return 0i64;
+    }
+    let mut k: i64 = 0i64;
+    let mut x: i64 = v;
+    while x > 1i64 {
+        x = x >> 1i64;
+        k = k + 1i64;
+    }
+    if k >= 1i64 && k <= 62i64 {
+        return k;
+    }
+    return 0i64;
+}
+
+fn ir_copy_expr_node(dst: u32, src: u32) {
+    ir_ex_kind[dst] = ir_ex_kind[src];
+    ir_ex_ty[dst] = ir_ex_ty[src];
+    ir_ex_op[dst] = ir_ex_op[src];
+    ir_ex_ival[dst] = ir_ex_ival[src];
+    ir_ex_lhs[dst] = ir_ex_lhs[src];
+    ir_ex_rhs[dst] = ir_ex_rhs[src];
+    ir_ex_check_elided[dst] = ir_ex_check_elided[src];
+}
+
+fn ir_fold_binop(op: u32, a: i64, b: i64, dst: u32) -> bool {
+    if op == IR_OP_ADD {
+        ir_ex_kind[dst] = IR_EXPR_INT;
+        ir_ex_ival[dst] = a + b;
+        return true;
+    }
+    if op == IR_OP_SUB {
+        ir_ex_kind[dst] = IR_EXPR_INT;
+        ir_ex_ival[dst] = a - b;
+        return true;
+    }
+    if op == IR_OP_MUL {
+        ir_ex_kind[dst] = IR_EXPR_INT;
+        ir_ex_ival[dst] = a * b;
+        return true;
+    }
+    if op == IR_OP_DIV {
+        if b == 0i64 || (a == IR_I64_MIN && b == -1i64) {
+            return false;
+        }
+        ir_ex_kind[dst] = IR_EXPR_INT;
+        ir_ex_ival[dst] = a / b;
+        return true;
+    }
+    if op == IR_OP_MOD {
+        if b == 0i64 || (a == IR_I64_MIN && b == -1i64) {
+            return false;
+        }
+        ir_ex_kind[dst] = IR_EXPR_INT;
+        ir_ex_ival[dst] = a % b;
+        return true;
+    }
+    if op == IR_OP_AND {
+        ir_ex_kind[dst] = IR_EXPR_INT;
+        ir_ex_ival[dst] = a & b;
+        return true;
+    }
+    if op == IR_OP_OR {
+        ir_ex_kind[dst] = IR_EXPR_INT;
+        ir_ex_ival[dst] = a | b;
+        return true;
+    }
+    if op == IR_OP_XOR {
+        ir_ex_kind[dst] = IR_EXPR_INT;
+        ir_ex_ival[dst] = a ^ b;
+        return true;
+    }
+    if op == IR_OP_SHL {
+        if b < 0i64 || b >= 64i64 {
+            return false;
+        }
+        ir_ex_kind[dst] = IR_EXPR_INT;
+        ir_ex_ival[dst] = a << b;
+        return true;
+    }
+    if op == IR_OP_SHR {
+        if b < 0i64 || b >= 64i64 {
+            return false;
+        }
+        ir_ex_kind[dst] = IR_EXPR_INT;
+        ir_ex_ival[dst] = a >> b;
+        return true;
+    }
+    if op == IR_OP_EQ {
+        ir_ex_kind[dst] = IR_EXPR_BOOL;
+        ir_ex_ty[dst] = IR_TY_BOOL;
+        if a == b {
+            ir_ex_ival[dst] = 1i64;
+        } else {
+            ir_ex_ival[dst] = 0i64;
+        }
+        return true;
+    }
+    if op == IR_OP_NE {
+        ir_ex_kind[dst] = IR_EXPR_BOOL;
+        ir_ex_ty[dst] = IR_TY_BOOL;
+        if a != b {
+            ir_ex_ival[dst] = 1i64;
+        } else {
+            ir_ex_ival[dst] = 0i64;
+        }
+        return true;
+    }
+    if op == IR_OP_LT {
+        ir_ex_kind[dst] = IR_EXPR_BOOL;
+        ir_ex_ty[dst] = IR_TY_BOOL;
+        if a < b {
+            ir_ex_ival[dst] = 1i64;
+        } else {
+            ir_ex_ival[dst] = 0i64;
+        }
+        return true;
+    }
+    if op == IR_OP_LE {
+        ir_ex_kind[dst] = IR_EXPR_BOOL;
+        ir_ex_ty[dst] = IR_TY_BOOL;
+        if a <= b {
+            ir_ex_ival[dst] = 1i64;
+        } else {
+            ir_ex_ival[dst] = 0i64;
+        }
+        return true;
+    }
+    if op == IR_OP_GT {
+        ir_ex_kind[dst] = IR_EXPR_BOOL;
+        ir_ex_ty[dst] = IR_TY_BOOL;
+        if a > b {
+            ir_ex_ival[dst] = 1i64;
+        } else {
+            ir_ex_ival[dst] = 0i64;
+        }
+        return true;
+    }
+    if op == IR_OP_GE {
+        ir_ex_kind[dst] = IR_EXPR_BOOL;
+        ir_ex_ty[dst] = IR_TY_BOOL;
+        if a >= b {
+            ir_ex_ival[dst] = 1i64;
+        } else {
+            ir_ex_ival[dst] = 0i64;
+        }
+        return true;
+    }
+    return false;
+}
+
+fn ir_opt_expr(idx: u32, depth: u32) -> u32 {
+    if idx == IR_NONE || idx >= g_ir_ex_count || depth >= 32u32 {
+        return idx;
+    }
+    let kind: u32 = ir_ex_kind[idx];
+    if kind == IR_EXPR_UNOP {
+        let a: u32 = ir_opt_expr(ir_ex_lhs[idx], depth + 1u32);
+        ir_ex_lhs[idx] = a;
+        if a < g_ir_ex_count {
+            let ak: u32 = ir_ex_kind[a];
+            let op: u32 = ir_ex_op[idx];
+            if op == IR_UOP_NEG && ak == IR_EXPR_INT {
+                ir_ex_kind[idx] = IR_EXPR_INT;
+                ir_ex_ival[idx] = 0i64 - ir_ex_ival[a];
+                ir_ex_lhs[idx] = IR_NONE;
+                g_ir_opt_folded = g_ir_opt_folded + 1u32;
+            } else if op == IR_UOP_BITNOT && ak == IR_EXPR_INT {
+                ir_ex_kind[idx] = IR_EXPR_INT;
+                ir_ex_ival[idx] = ~ir_ex_ival[a];
+                ir_ex_lhs[idx] = IR_NONE;
+                g_ir_opt_folded = g_ir_opt_folded + 1u32;
+            } else if op == IR_UOP_NOT && ak == IR_EXPR_BOOL {
+                ir_ex_kind[idx] = IR_EXPR_BOOL;
+                ir_ex_ty[idx] = IR_TY_BOOL;
+                if ir_ex_ival[a] == 0i64 {
+                    ir_ex_ival[idx] = 1i64;
+                } else {
+                    ir_ex_ival[idx] = 0i64;
+                }
+                ir_ex_lhs[idx] = IR_NONE;
+                g_ir_opt_folded = g_ir_opt_folded + 1u32;
+            }
+        }
+        return idx;
+    }
+    if kind == IR_EXPR_CALL || kind == IR_EXPR_INDEX {
+        let l: u32 = ir_opt_expr(ir_ex_lhs[idx], depth + 1u32);
+        let r: u32 = ir_opt_expr(ir_ex_rhs[idx], depth + 1u32);
+        ir_ex_lhs[idx] = l;
+        ir_ex_rhs[idx] = r;
+        return idx;
+    }
+    if kind != IR_EXPR_BINOP {
+        return idx;
+    }
+
+    let l: u32 = ir_opt_expr(ir_ex_lhs[idx], depth + 1u32);
+    let r: u32 = ir_opt_expr(ir_ex_rhs[idx], depth + 1u32);
+    ir_ex_lhs[idx] = l;
+    ir_ex_rhs[idx] = r;
+    if l >= g_ir_ex_count || r >= g_ir_ex_count {
+        return idx;
+    }
+    let op: u32 = ir_ex_op[idx];
+    let lk: u32 = ir_ex_kind[l];
+    let rk: u32 = ir_ex_kind[r];
+    let lv: i64 = ir_ex_ival[l];
+    let rv: i64 = ir_ex_ival[r];
+
+    // 1. Constant folding (both sides Int).
+    if lk == IR_EXPR_INT && rk == IR_EXPR_INT {
+        if ir_fold_binop(op, lv, rv, idx) {
+            ir_ex_op[idx] = 0u32;
+            ir_ex_lhs[idx] = IR_NONE;
+            ir_ex_rhs[idx] = IR_NONE;
+            g_ir_opt_folded = g_ir_opt_folded + 1u32;
+            return idx;
+        }
+        return idx;
+    }
+
+    // 2. Algebraic identities.
+    if op == IR_OP_ADD {
+        if rk == IR_EXPR_INT && rv == 0i64 {
+            ir_copy_expr_node(idx, l);
+            g_ir_opt_algebraic = g_ir_opt_algebraic + 1u32;
+            return idx;
+        }
+        if lk == IR_EXPR_INT && lv == 0i64 {
+            ir_copy_expr_node(idx, r);
+            g_ir_opt_algebraic = g_ir_opt_algebraic + 1u32;
+            return idx;
+        }
+    } else if op == IR_OP_SUB {
+        if rk == IR_EXPR_INT && rv == 0i64 {
+            ir_copy_expr_node(idx, l);
+            g_ir_opt_algebraic = g_ir_opt_algebraic + 1u32;
+            return idx;
+        }
+    } else if op == IR_OP_MUL {
+        if (rk == IR_EXPR_INT && rv == 0i64) || (lk == IR_EXPR_INT && lv == 0i64) {
+            ir_ex_kind[idx] = IR_EXPR_INT;
+            ir_ex_op[idx] = 0u32;
+            ir_ex_ival[idx] = 0i64;
+            ir_ex_lhs[idx] = IR_NONE;
+            ir_ex_rhs[idx] = IR_NONE;
+            g_ir_opt_algebraic = g_ir_opt_algebraic + 1u32;
+            return idx;
+        }
+        if rk == IR_EXPR_INT && rv == 1i64 {
+            ir_copy_expr_node(idx, l);
+            g_ir_opt_algebraic = g_ir_opt_algebraic + 1u32;
+            return idx;
+        }
+        if lk == IR_EXPR_INT && lv == 1i64 {
+            ir_copy_expr_node(idx, r);
+            g_ir_opt_algebraic = g_ir_opt_algebraic + 1u32;
+            return idx;
+        }
+        if rk == IR_EXPR_INT {
+            let sh: i64 = ir_pow2_shift(rv);
+            if sh > 0i64 {
+                ir_ex_op[idx] = IR_OP_SHL;
+                ir_ex_ival[r] = sh;
+                g_ir_opt_algebraic = g_ir_opt_algebraic + 1u32;
+                return idx;
+            }
+        }
+        if lk == IR_EXPR_INT {
+            let sh: i64 = ir_pow2_shift(lv);
+            if sh > 0i64 {
+                ir_ex_op[idx] = IR_OP_SHL;
+                ir_ex_lhs[idx] = r;
+                ir_ex_rhs[idx] = l;
+                ir_ex_ival[l] = sh;
+                g_ir_opt_algebraic = g_ir_opt_algebraic + 1u32;
+                return idx;
+            }
+        }
+    } else if op == IR_OP_DIV {
+        if rk == IR_EXPR_INT && rv == 1i64 {
+            ir_copy_expr_node(idx, l);
+            g_ir_opt_algebraic = g_ir_opt_algebraic + 1u32;
+            return idx;
+        }
+    } else if op == IR_OP_OR || op == IR_OP_XOR {
+        if rk == IR_EXPR_INT && rv == 0i64 {
+            ir_copy_expr_node(idx, l);
+            g_ir_opt_algebraic = g_ir_opt_algebraic + 1u32;
+            return idx;
+        }
+        if lk == IR_EXPR_INT && lv == 0i64 {
+            ir_copy_expr_node(idx, r);
+            g_ir_opt_algebraic = g_ir_opt_algebraic + 1u32;
+            return idx;
+        }
+    } else if op == IR_OP_AND {
+        if (rk == IR_EXPR_INT && rv == 0i64) || (lk == IR_EXPR_INT && lv == 0i64) {
+            ir_ex_kind[idx] = IR_EXPR_INT;
+            ir_ex_op[idx] = 0u32;
+            ir_ex_ival[idx] = 0i64;
+            ir_ex_lhs[idx] = IR_NONE;
+            ir_ex_rhs[idx] = IR_NONE;
+            g_ir_opt_algebraic = g_ir_opt_algebraic + 1u32;
+            return idx;
+        }
+    }
+    return idx;
+}
+
+fn ir_count_chain(head: u32) -> u32 {
+    let mut cur: u32 = head;
+    let mut n: u32 = 0u32;
+    let mut guard: u32 = 0u32;
+    while cur < g_ir_st_count && guard < IR_MAX_STMTS {
+        n = n + 1u32;
+        cur = ir_st_next[cur];
+        guard = guard + 1u32;
+    }
+    return n;
+}
+
+fn ir_tail_of(head: u32) -> u32 {
+    let mut cur: u32 = head;
+    let mut prev: u32 = IR_NONE;
+    let mut guard: u32 = 0u32;
+    while cur < g_ir_st_count && guard < IR_MAX_STMTS {
+        prev = cur;
+        cur = ir_st_next[cur];
+        guard = guard + 1u32;
+    }
+    return prev;
+}
+
+fn ir_opt_block(head: u32, depth: u32) -> u32 {
+    if head == IR_NONE || depth >= 32u32 {
+        return head;
+    }
+    let mut new_head: u32 = IR_NONE;
+    let mut new_tail: u32 = IR_NONE;
+    let mut cur: u32 = head;
+    let mut guard: u32 = 0u32;
+
+    while cur < g_ir_st_count && guard < IR_MAX_STMTS {
+        guard = guard + 1u32;
+        let nxt: u32 = ir_st_next[cur];
+        let kind: u32 = ir_st_kind[cur];
+
+        // Optimize attached expression.
+        if ir_st_expr[cur] < g_ir_ex_count {
+            let ex: u32 = ir_opt_expr(ir_st_expr[cur], 0u32);
+            ir_st_expr[cur] = ex;
+        }
+
+        // Dead branch pruning: if true / if false.
+        if kind == IR_STMT_IF {
+            let ex: u32 = ir_st_expr[cur];
+            if ex < g_ir_ex_count && ir_ex_kind[ex] == IR_EXPR_BOOL {
+                let cond_true: bool = ir_ex_ival[ex] != 0i64;
+                let mut kept: u32 = IR_NONE;
+                let mut dropped: u32 = IR_NONE;
+                if cond_true {
+                    kept = ir_st_then[cur];
+                    dropped = ir_st_else[cur];
+                } else {
+                    kept = ir_st_else[cur];
+                    dropped = ir_st_then[cur];
+                }
+                g_ir_opt_dropped = g_ir_opt_dropped + ir_count_chain(dropped);
+                g_ir_opt_pruned = g_ir_opt_pruned + 1u32;
+                let opt_kept: u32 = ir_opt_block(kept, depth + 1u32);
+                if opt_kept < g_ir_st_count {
+                    if new_tail < g_ir_st_count {
+                        ir_st_next[new_tail] = opt_kept;
+                    } else {
+                        new_head = opt_kept;
+                    }
+                    new_tail = ir_tail_of(opt_kept);
+                    // Terminate cleanly if spliced branch ended in Return.
+                    if new_tail < g_ir_st_count && ir_st_kind[new_tail] == IR_STMT_RETURN {
+                        g_ir_opt_dropped = g_ir_opt_dropped + ir_count_chain(nxt);
+                        ir_st_next[new_tail] = IR_NONE;
+                        return new_head;
+                    }
+                }
+                cur = nxt;
+                continue;
+            }
+            ir_st_then[cur] = ir_opt_block(ir_st_then[cur], depth + 1u32);
+            ir_st_else[cur] = ir_opt_block(ir_st_else[cur], depth + 1u32);
+        } else if kind == IR_STMT_WHILE {
+            let ex: u32 = ir_st_expr[cur];
+            if ex < g_ir_ex_count && ir_ex_kind[ex] == IR_EXPR_BOOL && ir_ex_ival[ex] == 0i64 {
+                g_ir_opt_pruned = g_ir_opt_pruned + 1u32;
+                g_ir_opt_dropped = g_ir_opt_dropped + ir_count_chain(ir_st_then[cur]);
+                cur = nxt;
+                continue;
+            }
+            ir_st_then[cur] = ir_opt_block(ir_st_then[cur], depth + 1u32);
+        }
+
+        // Keep cur in output list.
+        ir_st_next[cur] = IR_NONE;
+        if new_tail < g_ir_st_count {
+            ir_st_next[new_tail] = cur;
+        } else {
+            new_head = cur;
+        }
+        new_tail = cur;
+
+        // Drop unreachable statements immediately after Return.
+        if kind == IR_STMT_RETURN {
+            let dead: u32 = ir_count_chain(nxt);
+            if dead > 0u32 {
+                g_ir_opt_dropped = g_ir_opt_dropped + dead;
+            }
+            break;
+        }
+        cur = nxt;
+    }
+    return new_head;
+}
+
+pub fn mir_optimize() -> IrOptStats {
+    g_ir_opt_folded = 0u32;
+    g_ir_opt_algebraic = 0u32;
+    g_ir_opt_pruned = 0u32;
+    g_ir_opt_dropped = 0u32;
+
+    let mut passes: u32 = 0u32;
+    while passes < 8u32 {
+        let before: u32 = g_ir_opt_folded + g_ir_opt_algebraic + g_ir_opt_pruned + g_ir_opt_dropped;
+        passes = passes + 1u32;
+        let mut fi: u32 = 0u32;
+        while fi < g_ir_fn_count {
+            ir_fn_stmt_head[fi] = ir_opt_block(ir_fn_stmt_head[fi], 0u32);
+            fi = fi + 1u32;
+        }
+        let after: u32 = g_ir_opt_folded + g_ir_opt_algebraic + g_ir_opt_pruned + g_ir_opt_dropped;
+        if after == before {
+            break;
+        }
+    }
+
+    let total: u32 = g_ir_opt_folded + g_ir_opt_algebraic + g_ir_opt_pruned + g_ir_opt_dropped;
+    return IrOptStats.{
+        passes: passes,
+        folded_exprs: g_ir_opt_folded,
+        algebraic_opts: g_ir_opt_algebraic,
+        pruned_branches: g_ir_opt_pruned,
+        dropped_stmts: g_ir_opt_dropped,
+        total_changes: total,
+    };
+}
+
+// Tier 1 Merkle digest: function signature ONLY (strictly invariant across body edits).
+pub fn mir_sig_digest(fn_idx: u32) -> u64 {
+    if fn_idx >= g_ir_fn_count {
+        return 0u64;
+    }
+    let mut h: u64 = IR_FNV_OFFSET;
+    h = ir_fnv_u64(h, ir_fn_name_hash[fn_idx]);
+    h = ir_fnv_u64(h, ir_fn_ret_ty[fn_idx] as u64);
+    h = ir_fnv_u64(h, ir_fn_param_count[fn_idx] as u64);
+    h = ir_fnv_u64(h, ir_fn_uses_mask[fn_idx]);
+    h = ir_fnv_u64(h, ir_fn_flags[fn_idx] as u64);
+
+    let mut li: u32 = 0u32;
+    while li < g_ir_loc_count {
+        if ir_loc_fn[li] == fn_idx && ir_loc_is_param[li] != 0u8 {
+            h = ir_fnv_u64(h, ir_loc_ty[li] as u64);
+            h = ir_fnv_u64(h, ir_loc_name_hash[li]);
+        }
+        li = li + 1u32;
+    }
+    return h;
+}
+
+fn ir_hash_expr(h_in: u64, idx: u32, depth: u32) -> u64 {
+    let mut h: u64 = h_in;
+    if idx == IR_NONE || idx >= g_ir_ex_count || depth >= 32u32 {
+        return ir_fnv_u64(h, 4294967295u64);
+    }
+    let k: u32 = ir_ex_kind[idx];
+    h = ir_fnv_u64(h, k as u64);
+    h = ir_fnv_u64(h, ir_ex_ty[idx] as u64);
+    h = ir_fnv_u64(h, ir_ex_op[idx] as u64);
+    h = ir_fnv_u64(h, ir_ex_ival[idx] as u64);
+    h = ir_fnv_u64(h, ir_ex_check_elided[idx] as u64);
+    if k == IR_EXPR_LOCAL {
+        h = ir_fnv_u64(h, ir_ex_lhs[idx] as u64);
+    } else if k == IR_EXPR_UNOP {
+        h = ir_hash_expr(h, ir_ex_lhs[idx], depth + 1u32);
+    } else if k == IR_EXPR_BINOP || k == IR_EXPR_CALL || k == IR_EXPR_INDEX {
+        h = ir_hash_expr(h, ir_ex_lhs[idx], depth + 1u32);
+        h = ir_hash_expr(h, ir_ex_rhs[idx], depth + 1u32);
+    }
+    return h;
+}
+
+fn ir_hash_block(h_in: u64, head: u32, depth: u32) -> u64 {
+    let mut h: u64 = h_in;
+    if depth >= 32u32 {
+        return h;
+    }
+    let mut cur: u32 = head;
+    let mut guard: u32 = 0u32;
+    while cur < g_ir_st_count && guard < IR_MAX_STMTS {
+        guard = guard + 1u32;
+        h = ir_fnv_u64(h, ir_st_kind[cur] as u64);
+        h = ir_fnv_u64(h, ir_st_target[cur] as u64);
+        h = ir_fnv_u64(h, ir_st_flags[cur] as u64);
+        h = ir_hash_expr(h, ir_st_expr[cur], 0u32);
+        if ir_st_kind[cur] == IR_STMT_IF {
+            h = ir_hash_block(h, ir_st_then[cur], depth + 1u32);
+            h = ir_hash_block(h, ir_st_else[cur], depth + 1u32);
+        } else if ir_st_kind[cur] == IR_STMT_WHILE {
+            h = ir_hash_block(h, ir_st_then[cur], depth + 1u32);
+        }
+        cur = ir_st_next[cur];
+    }
+    return ir_fnv_u64(h, 4042322160u64);
+}
+
+// Tier 2 Merkle digest: complete structured body + proof-elision flags.
+pub fn mir_body_digest(fn_idx: u32) -> u64 {
+    if fn_idx >= g_ir_fn_count {
+        return 0u64;
+    }
+    let mut h: u64 = IR_FNV_OFFSET;
+    h = ir_fnv_u64(h, mir_sig_digest(fn_idx));
+    return ir_hash_block(h, ir_fn_stmt_head[fn_idx], 0u32);
+}

@@ -1,0 +1,878 @@
+// Pure-Kuda zero-allocation CST -> Flat SoA AST declaration builder.
+// Walks kudac/gtsv3.kd's static .bss CstNode slab directly with zero copies,
+// zero heap allocations, zero syscalls, and zero memfs.
+pkg kudac
+
+const AST_DECL_PKG: u32 = 1;
+const AST_DECL_IMPORT: u32 = 2;
+const AST_DECL_FN: u32 = 3;
+const AST_DECL_STRUCT: u32 = 4;
+const AST_DECL_ENUM: u32 = 5;
+const AST_DECL_TRAIT: u32 = 6;
+const AST_DECL_IMPL: u32 = 7;
+const AST_DECL_CAP: u32 = 8;
+const AST_DECL_CONST: u32 = 9;
+const AST_DECL_GLOBAL: u32 = 10;
+const AST_DECL_ALIAS: u32 = 11;
+const AST_DECL_EXTERN: u32 = 12;
+const AST_DECL_VERIFY: u32 = 13;
+const AST_DECL_TEST: u32 = 14;
+
+const AST_FLAG_PUB: u32 = 1;
+const AST_FLAG_LINEAR: u32 = 2;
+const AST_FLAG_RECEIVER: u32 = 4;
+const AST_FLAG_USES: u32 = 8;
+const AST_FLAG_ERR_UNION: u32 = 16;
+const AST_FLAG_WIRE: u32 = 32;
+const AST_FLAG_FSM: u32 = 64;
+const AST_FLAG_SPECIALIZE: u32 = 128;
+const AST_FLAG_BITS: u32 = 256;
+
+const AST_MAX_DECLS: u32 = 4096;
+const AST_MAX_ATTRS: u32 = 8192;
+const AST_SYM_NONE: u32 = 4294967295u32;
+
+pub struct AstSummary {
+    pub digest: u64,
+    pub decl_count: u32,
+    pub import_count: u32,
+    pub fn_count: u32,
+    pub struct_count: u32,
+    pub enum_count: u32,
+    pub trait_count: u32,
+    pub impl_count: u32,
+    pub cap_count: u32,
+    pub const_count: u32,
+    pub global_count: u32,
+    pub alias_count: u32,
+    pub extern_count: u32,
+    pub verify_count: u32,
+    pub test_count: u32,
+    pub attr_count: u32,
+    pub pub_count: u32,
+    pub linear_count: u32,
+    pub fsm_count: u32,
+    pub wire_count: u32,
+    pub bits_count: u32,
+    pub specialize_count: u32,
+    pub receiver_count: u32,
+    pub uses_count: u32,
+    pub err_union_count: u32,
+    pub has_pkg: bool,
+    pub ok: bool,
+}
+
+// Flat SoA AST declaration slab (static .bss, zero malloc)
+var ast_kind: [4096]u32 = null;
+var ast_flags: [4096]u32 = null;
+var ast_start: [4096]u32 = null;
+var ast_end: [4096]u32 = null;
+var ast_name_start: [4096]u32 = null;
+var ast_name_end: [4096]u32 = null;
+var ast_attr_start: [4096]u32 = null;
+var ast_attr_count: [4096]u32 = null;
+var ast_cst_node: [4096]u32 = null;
+var g_ast_decl_count: u32 = 0;
+
+// Flat SoA attribute slab
+var attr_name_start: [8192]u32 = null;
+var attr_name_end: [8192]u32 = null;
+var attr_start: [8192]u32 = null;
+var attr_end: [8192]u32 = null;
+var g_ast_attr_count: u32 = 0;
+
+// Package header metadata
+var g_ast_has_pkg: bool = false;
+var g_ast_pkg_start: u32 = 0;
+var g_ast_pkg_end: u32 = 0;
+
+// Cached symbol IDs resolved from the GTSV3RAW symbol table
+var g_ast_syms_ready: u32 = 0;
+var g_sym_pkg_decl: u32 = 4294967295u32;
+var g_sym_import_decl: u32 = 4294967295u32;
+var g_sym_annotated_item: u32 = 4294967295u32;
+var g_sym_attribute: u32 = 4294967295u32;
+var g_sym_fn_decl: u32 = 4294967295u32;
+var g_sym_struct_decl: u32 = 4294967295u32;
+var g_sym_enum_decl: u32 = 4294967295u32;
+var g_sym_trait_decl: u32 = 4294967295u32;
+var g_sym_impl_decl: u32 = 4294967295u32;
+var g_sym_cap_decl: u32 = 4294967295u32;
+var g_sym_const_decl: u32 = 4294967295u32;
+var g_sym_global_decl: u32 = 4294967295u32;
+var g_sym_type_alias_decl: u32 = 4294967295u32;
+var g_sym_extern_decl: u32 = 4294967295u32;
+var g_sym_verify_decl: u32 = 4294967295u32;
+var g_sym_test_decl: u32 = 4294967295u32;
+var g_sym_identifier: u32 = 4294967295u32;
+var g_sym_string_lit: u32 = 4294967295u32;
+var g_sym_import_path: u32 = 4294967295u32;
+var g_sym_param: u32 = 4294967295u32;
+var g_sym_param_list: u32 = 4294967295u32;
+var g_sym_uses_clause: u32 = 4294967295u32;
+var g_sym_err_union: u32 = 4294967295u32;
+var g_sym_block: u32 = 4294967295u32;
+var g_sym_field_decl: u32 = 4294967295u32;
+var g_sym_enum_variant: u32 = 4294967295u32;
+
+// Temporary output registers for name/span scanning
+var g_name_st: u32 = 0;
+var g_name_en: u32 = 0;
+
+// Iterative traversal stacks for flattening hidden grammar spine nodes
+var g_ast_stk_nd: [2048]u32 = null;
+var g_ast_stk_off: [2048]u32 = null;
+var g_top_stk_nd: [2048]u32 = null;
+var g_top_stk_off: [2048]u32 = null;
+var g_attr_stk_nd: [64]u32 = null;
+var g_attr_stk_off: [64]u32 = null;
+
+// ── Byte-span & symbol-table matching helpers ───────────────────────────────
+fn ast_sym_eq(blob: []u8, sym: u32, want: str) -> bool {
+    if sym >= g_sym_count {
+        return false;
+    }
+    let noff: u32 = g_off_sym_name_offs + (sym * 8u32);
+    let soff: u32 = rd_u32_le(blob, noff);
+    let slen: u32 = rd_u32_le(blob, noff + 4u32);
+    if (slen as usize) != want.len {
+        return false;
+    }
+    let mut i: usize = 0usize;
+    while i < want.len {
+        if rd_u8(blob, g_off_sym_names + soff + (i as u32)) != (want[i] as u32) {
+            return false;
+        }
+        i = i + 1usize;
+    }
+    return true;
+}
+
+fn ast_find_sym(blob: []u8, name: str) -> u32 {
+    let mut s: u32 = 0u32;
+    while s < g_sym_count {
+        if ast_sym_eq(blob, s, name) {
+            return s;
+        }
+        s = s + 1u32;
+    }
+    return AST_SYM_NONE;
+}
+
+fn ast_src_eq(src: []u8, st: u32, en: u32, want: str) -> bool {
+    if en < st || (en as usize) > src.len {
+        return false;
+    }
+    let ln: usize = (en - st) as usize;
+    if ln != want.len {
+        return false;
+    }
+    let mut i: usize = 0usize;
+    while i < ln {
+        if src[(st as usize) + i] != want[i] {
+            return false;
+        }
+        i = i + 1usize;
+    }
+    return true;
+}
+
+fn ast_init_syms(blob: []u8) -> void {
+    g_sym_pkg_decl = ast_find_sym(blob, "pkg_decl");
+    g_sym_import_decl = ast_find_sym(blob, "import_decl");
+    g_sym_annotated_item = ast_find_sym(blob, "annotated_item");
+    g_sym_attribute = ast_find_sym(blob, "attribute");
+    g_sym_fn_decl = ast_find_sym(blob, "fn_decl");
+    g_sym_struct_decl = ast_find_sym(blob, "struct_decl");
+    g_sym_enum_decl = ast_find_sym(blob, "enum_decl");
+    g_sym_trait_decl = ast_find_sym(blob, "trait_decl");
+    g_sym_impl_decl = ast_find_sym(blob, "impl_decl");
+    g_sym_cap_decl = ast_find_sym(blob, "cap_decl");
+    g_sym_const_decl = ast_find_sym(blob, "const_decl");
+    g_sym_global_decl = ast_find_sym(blob, "global_decl");
+    g_sym_type_alias_decl = ast_find_sym(blob, "type_alias_decl");
+    g_sym_extern_decl = ast_find_sym(blob, "extern_decl");
+    g_sym_verify_decl = ast_find_sym(blob, "verify_decl");
+    g_sym_test_decl = ast_find_sym(blob, "test_decl");
+    g_sym_identifier = ast_find_sym(blob, "identifier");
+    g_sym_string_lit = ast_find_sym(blob, "string_literal");
+    g_sym_import_path = ast_find_sym(blob, "import_path");
+    g_sym_param = ast_find_sym(blob, "param");
+    g_sym_param_list = ast_find_sym(blob, "param_list");
+    g_sym_uses_clause = ast_find_sym(blob, "uses_clause");
+    g_sym_err_union = ast_find_sym(blob, "error_union_type");
+    g_sym_block = ast_find_sym(blob, "block");
+    g_sym_field_decl = ast_find_sym(blob, "field_decl");
+    g_sym_enum_variant = ast_find_sym(blob, "enum_variant");
+    g_ast_syms_ready = 1u32;
+}
+
+fn ast_reset() -> void {
+    g_ast_decl_count = 0u32;
+    g_ast_attr_count = 0u32;
+    g_ast_has_pkg = false;
+    g_ast_pkg_start = 0u32;
+    g_ast_pkg_end = 0u32;
+    g_name_st = 0u32;
+    g_name_en = 0u32;
+}
+
+fn ast_record_attr(nd: u32, st_byte: u32) -> u32 {
+    if g_ast_attr_count >= AST_MAX_ATTRS {
+        return 0u32;
+    }
+    let ni: usize = nd as usize;
+    let ast_s: u32 = st_byte + cst_pad[ni];
+    let ast_e: u32 = ast_s + cst_size[ni];
+    let mut ns: u32 = ast_s;
+    let mut ne: u32 = ast_s;
+    let kc: u32 = cst_kids_len[ni];
+    let ks: u32 = cst_kids_start[ni];
+    let mut off: u32 = st_byte;
+    let mut i: u32 = 0u32;
+    while i < kc {
+        let ch: u32 = cst_kids[(ks + i) as usize];
+        let ci: usize = ch as usize;
+        let cs: u32 = off + cst_pad[ci];
+        let ce: u32 = cs + cst_size[ci];
+        if cst_sym[ci] == g_sym_identifier {
+            ns = cs;
+            ne = ce;
+            break;
+        }
+        off = ce;
+        i = i + 1u32;
+    }
+    let idx: usize = g_ast_attr_count as usize;
+    attr_name_start[idx] = ns;
+    attr_name_end[idx] = ne;
+    attr_start[idx] = ast_s;
+    attr_end[idx] = ast_e;
+    g_ast_attr_count = g_ast_attr_count + 1u32;
+    return 1u32;
+}
+
+fn ast_attr_flag_for(src: []u8, attr_idx: u32) -> u32 {
+    let ai: usize = attr_idx as usize;
+    let ns: u32 = attr_name_start[ai];
+    let ne: u32 = attr_name_end[ai];
+    if ast_src_eq(src, ns, ne, "wire") {
+        return AST_FLAG_WIRE;
+    }
+    if ast_src_eq(src, ns, ne, "fsm") {
+        return AST_FLAG_FSM;
+    }
+    if ast_src_eq(src, ns, ne, "specialize") {
+        return AST_FLAG_SPECIALIZE;
+    }
+    if ast_src_eq(src, ns, ne, "bits") {
+        return AST_FLAG_BITS;
+    }
+    return 0u32;
+}
+
+fn ast_is_decl_sym(sym: u32) -> u32 {
+    if sym == g_sym_fn_decl { return AST_DECL_FN; }
+    if sym == g_sym_struct_decl { return AST_DECL_STRUCT; }
+    if sym == g_sym_enum_decl { return AST_DECL_ENUM; }
+    if sym == g_sym_trait_decl { return AST_DECL_TRAIT; }
+    if sym == g_sym_impl_decl { return AST_DECL_IMPL; }
+    if sym == g_sym_cap_decl { return AST_DECL_CAP; }
+    if sym == g_sym_const_decl { return AST_DECL_CONST; }
+    if sym == g_sym_global_decl { return AST_DECL_GLOBAL; }
+    if sym == g_sym_type_alias_decl { return AST_DECL_ALIAS; }
+    if sym == g_sym_extern_decl { return AST_DECL_EXTERN; }
+    if sym == g_sym_verify_decl { return AST_DECL_VERIFY; }
+    if sym == g_sym_test_decl { return AST_DECL_TEST; }
+    return 0u32;
+}
+
+// Inspects a declaration node's direct children to extract name span and modifiers.
+fn ast_scan_decl_details(src: []u8, nd: u32, st_byte: u32, kind: u32) -> u32 {
+    let mut flags: u32 = 0u32;
+    let ni: usize = nd as usize;
+    g_name_st = st_byte + cst_pad[ni];
+    g_name_en = g_name_st;
+    let mut got_name: bool = false;
+    let mut saw_for: bool = false;
+    let mut i: u32 = 0u32;
+    let mut off: u32 = st_byte;
+    // Flatten hidden `_field_list` / `_variant_list` spines when scanning struct/enum decls
+    g_ast_stk_nd[0] = nd;
+    g_ast_stk_off[0] = st_byte;
+    let mut dsp: u32 = 1u32;
+    while dsp > 0u32 {
+        dsp = dsp - 1u32;
+        let cur: u32 = g_ast_stk_nd[dsp as usize];
+        let cur_off: u32 = g_ast_stk_off[dsp as usize];
+        let cni: usize = cur as usize;
+        let ccsym: u32 = cst_sym[cni];
+        let ccs: u32 = cur_off + cst_pad[cni];
+        let cce: u32 = ccs + cst_size[cni];
+        if cur != nd {
+            if kind == AST_DECL_STRUCT || kind == AST_DECL_ENUM {
+                if !got_name && ast_src_eq(src, ccs, cce, "linear") {
+                    flags = flags | AST_FLAG_LINEAR;
+                }
+                if !got_name && ccsym == g_sym_identifier {
+                    g_name_st = ccs;
+                    g_name_en = cce;
+                    got_name = true;
+                }
+                if kind == AST_DECL_STRUCT && ccsym == g_sym_field_decl {
+                    if ast_subtree_has_attr(src, cur, cur_off, "bits") {
+                        flags = flags | AST_FLAG_BITS;
+                    }
+                    continue;
+                }
+                if kind == AST_DECL_ENUM && ccsym == g_sym_enum_variant {
+                    if ast_subtree_has_attr(src, cur, cur_off, "fsm") {
+                        flags = flags | AST_FLAG_FSM;
+                    }
+                    continue;
+                }
+                if (cst_flags[cni] & GTSV3_NODE_VISIBLE) != 0u32 {
+                    continue;
+                }
+            } else if kind == AST_DECL_FN {
+                if ccsym == g_sym_param {
+                    flags = flags | AST_FLAG_RECEIVER;
+                }
+                if !got_name && ccsym == g_sym_identifier {
+                    g_name_st = ccs;
+                    g_name_en = cce;
+                    got_name = true;
+                }
+                if ccsym == g_sym_uses_clause {
+                    flags = flags | AST_FLAG_USES;
+                }
+                if ccsym == g_sym_err_union {
+                    flags = flags | AST_FLAG_ERR_UNION;
+                }
+                continue;
+            } else if kind == AST_DECL_EXTERN {
+                if !got_name && ccsym == g_sym_identifier {
+                    g_name_st = ccs;
+                    g_name_en = cce;
+                    got_name = true;
+                }
+                if ccsym == g_sym_uses_clause {
+                    flags = flags | AST_FLAG_USES;
+                }
+                if ccsym == g_sym_err_union {
+                    flags = flags | AST_FLAG_ERR_UNION;
+                }
+                continue;
+            } else if kind == AST_DECL_IMPL {
+                if ast_src_eq(src, ccs, cce, "for") {
+                    saw_for = true;
+                } else if ast_src_eq(src, ccs, cce, "{") {
+                    got_name = true;
+                } else if !got_name && (ccsym == g_sym_identifier || saw_for) {
+                    if ccsym == g_sym_identifier {
+                        g_name_st = ccs;
+                        g_name_en = cce;
+                    }
+                }
+                continue;
+            } else if kind == AST_DECL_VERIFY || kind == AST_DECL_TEST {
+                if !got_name && ccsym == g_sym_string_lit {
+                    if cce >= (ccs + 2u32) {
+                        g_name_st = ccs + 1u32;
+                        g_name_en = cce - 1u32;
+                    } else {
+                        g_name_st = ccs;
+                        g_name_en = cce;
+                    }
+                    got_name = true;
+                } else if !got_name && ccsym == g_sym_identifier {
+                    g_name_st = ccs;
+                    g_name_en = cce;
+                    got_name = true;
+                }
+                if ccsym == g_sym_uses_clause {
+                    flags = flags | AST_FLAG_USES;
+                }
+                continue;
+            } else if kind == AST_DECL_IMPORT {
+                if !got_name && ccsym == g_sym_string_lit {
+                    if cce >= (ccs + 2u32) {
+                        g_name_st = ccs + 1u32;
+                        g_name_en = cce - 1u32;
+                    } else {
+                        g_name_st = ccs;
+                        g_name_en = cce;
+                    }
+                    got_name = true;
+                } else if !got_name && ccsym == g_sym_import_path {
+                    g_name_st = ccs;
+                    g_name_en = cce;
+                    got_name = true;
+                }
+                continue;
+            } else if kind == AST_DECL_PKG {
+                if !got_name && !ast_src_eq(src, ccs, cce, "pkg") && !ast_src_eq(src, ccs, cce, "module") && !ast_src_eq(src, ccs, cce, ";") {
+                    g_name_st = ccs;
+                    g_name_en = cce;
+                    got_name = true;
+                }
+                continue;
+            } else {
+                if !got_name && ccsym == g_sym_identifier {
+                    g_name_st = ccs;
+                    g_name_en = cce;
+                    got_name = true;
+                }
+                continue;
+            }
+        }
+        let dkc: u32 = cst_kids_len[cni];
+        let dks: u32 = cst_kids_start[cni];
+        off = cur_off;
+        let base_dsp: u32 = dsp;
+        i = 0u32;
+        while i < dkc {
+            let ch: u32 = cst_kids[(dks + i) as usize];
+            let ci: usize = ch as usize;
+            let ce: u32 = off + cst_pad[ci] + cst_size[ci];
+            if dsp < 2048u32 {
+                g_ast_stk_nd[dsp as usize] = ch;
+                g_ast_stk_off[dsp as usize] = off;
+                dsp = dsp + 1u32;
+            }
+            off = ce;
+            i = i + 1u32;
+        }
+        let mut dl: u32 = base_dsp;
+        let mut dr: u32 = dsp;
+        while (dl + 1u32) < dr {
+            dr = dr - 1u32;
+            let tn: u32 = g_ast_stk_nd[dl as usize];
+            let to: u32 = g_ast_stk_off[dl as usize];
+            g_ast_stk_nd[dl as usize] = g_ast_stk_nd[dr as usize];
+            g_ast_stk_off[dl as usize] = g_ast_stk_off[dr as usize];
+            g_ast_stk_nd[dr as usize] = tn;
+            g_ast_stk_off[dr as usize] = to;
+            dl = dl + 1u32;
+        }
+    }
+    return flags;
+}
+
+fn ast_subtree_has_attr(src: []u8, nd: u32, st_byte: u32, want: str) -> bool {
+    g_attr_stk_nd[0] = nd;
+    g_attr_stk_off[0] = st_byte;
+    let mut sp: u32 = 1u32;
+    while sp > 0u32 {
+        sp = sp - 1u32;
+        let cur: u32 = g_attr_stk_nd[sp as usize];
+        let cur_off: u32 = g_attr_stk_off[sp as usize];
+        let ci0: usize = cur as usize;
+        if cst_sym[ci0] == g_sym_attribute {
+            let akc: u32 = cst_kids_len[ci0];
+            let aks: u32 = cst_kids_start[ci0];
+            let mut aoff: u32 = cur_off;
+            let mut j: u32 = 0u32;
+            while j < akc {
+                let ach: u32 = cst_kids[(aks + j) as usize];
+                let aci: usize = ach as usize;
+                let acs: u32 = aoff + cst_pad[aci];
+                let ace: u32 = acs + cst_size[aci];
+                if cst_sym[aci] == g_sym_identifier && ast_src_eq(src, acs, ace, want) {
+                    return true;
+                }
+                aoff = ace;
+                j = j + 1u32;
+            }
+            continue;
+        }
+        if cur != nd && (cst_flags[ci0] & GTSV3_NODE_VISIBLE) != 0u32 {
+            continue;
+        }
+        let kc: u32 = cst_kids_len[ci0];
+        let ks: u32 = cst_kids_start[ci0];
+        let mut off: u32 = cur_off;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let ci: usize = ch as usize;
+            let ce: u32 = off + cst_pad[ci] + cst_size[ci];
+            if sp < 64u32 {
+                g_attr_stk_nd[sp as usize] = ch;
+                g_attr_stk_off[sp as usize] = off;
+                sp = sp + 1u32;
+            }
+            off = ce;
+            i = i + 1u32;
+        }
+    }
+    return false;
+}
+
+fn ast_push_decl(kind: u32, flags: u32, st: u32, en: u32, nst: u32, nen: u32, a_start: u32, a_cnt: u32, cst_id: u32) -> void {
+    if g_ast_decl_count >= AST_MAX_DECLS {
+        return;
+    }
+    let idx: usize = g_ast_decl_count as usize;
+    ast_kind[idx] = kind;
+    ast_flags[idx] = flags;
+    ast_start[idx] = st;
+    ast_end[idx] = en;
+    ast_name_start[idx] = nst;
+    ast_name_end[idx] = nen;
+    ast_attr_start[idx] = a_start;
+    ast_attr_count[idx] = a_cnt;
+    ast_cst_node[idx] = cst_id;
+    g_ast_decl_count = g_ast_decl_count + 1u32;
+}
+
+fn ast_process_annotated(src: []u8, nd: u32, st_byte: u32) -> void {
+    let ni: usize = nd as usize;
+    let item_s: u32 = st_byte + cst_pad[ni];
+    let item_e: u32 = item_s + cst_size[ni];
+    let a_start: u32 = g_ast_attr_count;
+    let mut a_flags: u32 = 0u32;
+    let mut found_decl: u32 = 0u32;
+    let mut found_kind: u32 = 0u32;
+    let mut found_off: u32 = 0u32;
+
+    // Iteratively flatten hidden `_attr_list` spines inside `annotated_item` in exact left-to-right order
+    g_ast_stk_nd[0] = nd;
+    g_ast_stk_off[0] = st_byte;
+    let mut sp: u32 = 1u32;
+    while sp > 0u32 {
+        sp = sp - 1u32;
+        let cur: u32 = g_ast_stk_nd[sp as usize];
+        let cur_off: u32 = g_ast_stk_off[sp as usize];
+        let ci0: usize = cur as usize;
+        let csym0: u32 = cst_sym[ci0];
+        let cs0: u32 = cur_off + cst_pad[ci0];
+        let ce0: u32 = cs0 + cst_size[ci0];
+        if csym0 == g_sym_attribute {
+            let added: u32 = ast_record_attr(cur, cur_off);
+            if added > 0u32 {
+                a_flags = a_flags | ast_attr_flag_for(src, g_ast_attr_count - 1u32);
+            }
+            continue;
+        }
+        if ast_src_eq(src, cs0, ce0, "pub") {
+            a_flags = a_flags | AST_FLAG_PUB;
+            continue;
+        }
+        let dkind0: u32 = ast_is_decl_sym(csym0);
+        if dkind0 != 0u32 {
+            if found_decl == 0u32 {
+                found_decl = cur;
+                found_kind = dkind0;
+                found_off = cur_off;
+            }
+            continue;
+        }
+        let kc: u32 = cst_kids_len[ci0];
+        let ks: u32 = cst_kids_start[ci0];
+        let mut off: u32 = cur_off;
+        let base_sp: u32 = sp;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let ci: usize = ch as usize;
+            let ce: u32 = off + cst_pad[ci] + cst_size[ci];
+            if sp < 2048u32 {
+                g_ast_stk_nd[sp as usize] = ch;
+                g_ast_stk_off[sp as usize] = off;
+                sp = sp + 1u32;
+            }
+            off = ce;
+            i = i + 1u32;
+        }
+        let mut l: u32 = base_sp;
+        let mut r: u32 = sp;
+        while (l + 1u32) < r {
+            r = r - 1u32;
+            let tn: u32 = g_ast_stk_nd[l as usize];
+            let to: u32 = g_ast_stk_off[l as usize];
+            g_ast_stk_nd[l as usize] = g_ast_stk_nd[r as usize];
+            g_ast_stk_off[l as usize] = g_ast_stk_off[r as usize];
+            g_ast_stk_nd[r as usize] = tn;
+            g_ast_stk_off[r as usize] = to;
+            l = l + 1u32;
+        }
+    }
+    if found_decl != 0u32 {
+        let dflags: u32 = a_flags | ast_scan_decl_details(src, found_decl, found_off, found_kind);
+        let a_cnt: u32 = g_ast_attr_count - a_start;
+        ast_push_decl(found_kind, dflags, item_s, item_e, g_name_st, g_name_en, a_start, a_cnt, found_decl);
+    }
+}
+
+fn ast_fnv_byte(h: u64, b: u32) -> u64 {
+    return (h ^ (b as u64)) * GTSV3_FNV_PRIME;
+}
+
+fn ast_fnv_u32(h: u64, v: u32) -> u64 {
+    let mut x: u64 = h;
+    x = ast_fnv_byte(x, v & 255u32);
+    x = ast_fnv_byte(x, (v >> 8) & 255u32);
+    x = ast_fnv_byte(x, (v >> 16) & 255u32);
+    x = ast_fnv_byte(x, (v >> 24) & 255u32);
+    return x;
+}
+
+pub fn ast_build(blob: []u8, root: u32, src: []u8) -> AstSummary {
+    ast_reset();
+    if g_ast_syms_ready == 0u32 {
+        ast_init_syms(blob);
+    }
+    if root == 0u32 || root >= g_node_count {
+        return AstSummary.{
+            digest: GTSV3_FNV_OFFSET,
+            decl_count: 0u32,
+            import_count: 0u32,
+            fn_count: 0u32,
+            struct_count: 0u32,
+            enum_count: 0u32,
+            trait_count: 0u32,
+            impl_count: 0u32,
+            cap_count: 0u32,
+            const_count: 0u32,
+            global_count: 0u32,
+            alias_count: 0u32,
+            extern_count: 0u32,
+            verify_count: 0u32,
+            test_count: 0u32,
+            attr_count: 0u32,
+            pub_count: 0u32,
+            linear_count: 0u32,
+            fsm_count: 0u32,
+            wire_count: 0u32,
+            bits_count: 0u32,
+            specialize_count: 0u32,
+            receiver_count: 0u32,
+            uses_count: 0u32,
+            err_union_count: 0u32,
+            has_pkg: false,
+            ok: false,
+        };
+    }
+
+    // Iteratively flatten hidden `_top_items` spine under `source_file` in exact left-to-right order
+    g_top_stk_nd[0] = root;
+    g_top_stk_off[0] = 0u32;
+    let mut tsp: u32 = 1u32;
+    while tsp > 0u32 {
+        tsp = tsp - 1u32;
+        let cur: u32 = g_top_stk_nd[tsp as usize];
+        let cur_off: u32 = g_top_stk_off[tsp as usize];
+        let ri: usize = cur as usize;
+        let csym0: u32 = cst_sym[ri];
+        let cs0: u32 = cur_off + cst_pad[ri];
+        let ce0: u32 = cs0 + cst_size[ri];
+        if csym0 == g_sym_pkg_decl {
+            let _pf: u32 = ast_scan_decl_details(src, cur, cur_off, AST_DECL_PKG);
+            g_ast_has_pkg = true;
+            g_ast_pkg_start = g_name_st;
+            g_ast_pkg_end = g_name_en;
+            continue;
+        }
+        if csym0 == g_sym_import_decl {
+            let iflags: u32 = ast_scan_decl_details(src, cur, cur_off, AST_DECL_IMPORT);
+            ast_push_decl(AST_DECL_IMPORT, iflags, cs0, ce0, g_name_st, g_name_en, g_ast_attr_count, 0u32, cur);
+            continue;
+        }
+        if csym0 == g_sym_annotated_item {
+            ast_process_annotated(src, cur, cur_off);
+            continue;
+        }
+        if cur != root && (cst_flags[ri] & GTSV3_NODE_VISIBLE) != 0u32 {
+            continue;
+        }
+        let kc: u32 = cst_kids_len[ri];
+        let ks: u32 = cst_kids_start[ri];
+        let mut off: u32 = cur_off;
+        let base_sp: u32 = tsp;
+        let mut i: u32 = 0u32;
+        while i < kc {
+            let ch: u32 = cst_kids[(ks + i) as usize];
+            let ci: usize = ch as usize;
+            let ce: u32 = off + cst_pad[ci] + cst_size[ci];
+            if tsp < 2048u32 {
+                g_top_stk_nd[tsp as usize] = ch;
+                g_top_stk_off[tsp as usize] = off;
+                tsp = tsp + 1u32;
+            }
+            off = ce;
+            i = i + 1u32;
+        }
+        let mut l: u32 = base_sp;
+        let mut r: u32 = tsp;
+        while (l + 1u32) < r {
+            r = r - 1u32;
+            let tn: u32 = g_top_stk_nd[l as usize];
+            let to: u32 = g_top_stk_off[l as usize];
+            g_top_stk_nd[l as usize] = g_top_stk_nd[r as usize];
+            g_top_stk_off[l as usize] = g_top_stk_off[r as usize];
+            g_top_stk_nd[r as usize] = tn;
+            g_top_stk_off[r as usize] = to;
+            l = l + 1u32;
+        }
+    }
+
+    let mut h: u64 = GTSV3_FNV_OFFSET;
+    let mut imp_c: u32 = 0u32;
+    let mut fn_c: u32 = 0u32;
+    let mut st_c: u32 = 0u32;
+    let mut en_c: u32 = 0u32;
+    let mut tr_c: u32 = 0u32;
+    let mut im_c: u32 = 0u32;
+    let mut cap_c: u32 = 0u32;
+    let mut con_c: u32 = 0u32;
+    let mut glb_c: u32 = 0u32;
+    let mut al_c: u32 = 0u32;
+    let mut ext_c: u32 = 0u32;
+    let mut ver_c: u32 = 0u32;
+    let mut tst_c: u32 = 0u32;
+    let mut pub_c: u32 = 0u32;
+    let mut lin_c: u32 = 0u32;
+    let mut fsm_c: u32 = 0u32;
+    let mut wire_c: u32 = 0u32;
+    let mut bits_c: u32 = 0u32;
+    let mut spec_c: u32 = 0u32;
+    let mut recv_c: u32 = 0u32;
+    let mut uses_c: u32 = 0u32;
+    let mut erru_c: u32 = 0u32;
+
+    let mut di: u32 = 0u32;
+    while di < g_ast_decl_count {
+        let idx: usize = di as usize;
+        let k: u32 = ast_kind[idx];
+        let fl: u32 = ast_flags[idx];
+        h = ast_fnv_u32(h, k);
+        if (fl & AST_FLAG_PUB) != 0u32 { pub_c = pub_c + 1u32; }
+        if (fl & AST_FLAG_LINEAR) != 0u32 { lin_c = lin_c + 1u32; }
+        if (fl & AST_FLAG_FSM) != 0u32 { fsm_c = fsm_c + 1u32; }
+        if (fl & AST_FLAG_WIRE) != 0u32 { wire_c = wire_c + 1u32; }
+        if (fl & AST_FLAG_BITS) != 0u32 { bits_c = bits_c + 1u32; }
+        if (fl & AST_FLAG_SPECIALIZE) != 0u32 { spec_c = spec_c + 1u32; }
+        if (fl & AST_FLAG_RECEIVER) != 0u32 { recv_c = recv_c + 1u32; }
+        if (fl & AST_FLAG_USES) != 0u32 { uses_c = uses_c + 1u32; }
+        if (fl & AST_FLAG_ERR_UNION) != 0u32 { erru_c = erru_c + 1u32; }
+        if k == AST_DECL_IMPORT { imp_c = imp_c + 1u32; }
+        else if k == AST_DECL_FN { fn_c = fn_c + 1u32; }
+        else if k == AST_DECL_STRUCT { st_c = st_c + 1u32; }
+        else if k == AST_DECL_ENUM { en_c = en_c + 1u32; }
+        else if k == AST_DECL_TRAIT { tr_c = tr_c + 1u32; }
+        else if k == AST_DECL_IMPL { im_c = im_c + 1u32; }
+        else if k == AST_DECL_CAP { cap_c = cap_c + 1u32; }
+        else if k == AST_DECL_CONST { con_c = con_c + 1u32; }
+        else if k == AST_DECL_GLOBAL { glb_c = glb_c + 1u32; }
+        else if k == AST_DECL_ALIAS { al_c = al_c + 1u32; }
+        else if k == AST_DECL_EXTERN { ext_c = ext_c + 1u32; }
+        else if k == AST_DECL_VERIFY { ver_c = ver_c + 1u32; }
+        else if k == AST_DECL_TEST { tst_c = tst_c + 1u32; }
+        let mut ni_b: u32 = ast_name_start[idx];
+        let ni_end: u32 = ast_name_end[idx];
+        while ni_b < ni_end && (ni_b as usize) < src.len {
+            h = ast_fnv_byte(h, src[ni_b as usize] as u32);
+            ni_b = ni_b + 1u32;
+        }
+        di = di + 1u32;
+    }
+
+    return AstSummary.{
+        digest: h,
+        decl_count: g_ast_decl_count,
+        import_count: imp_c,
+        fn_count: fn_c,
+        struct_count: st_c,
+        enum_count: en_c,
+        trait_count: tr_c,
+        impl_count: im_c,
+        cap_count: cap_c,
+        const_count: con_c,
+        global_count: glb_c,
+        alias_count: al_c,
+        extern_count: ext_c,
+        verify_count: ver_c,
+        test_count: tst_c,
+        attr_count: g_ast_attr_count,
+        pub_count: pub_c,
+        linear_count: lin_c,
+        fsm_count: fsm_c,
+        wire_count: wire_c,
+        bits_count: bits_c,
+        specialize_count: spec_c,
+        receiver_count: recv_c,
+        uses_count: uses_c,
+        err_union_count: erru_c,
+        has_pkg: g_ast_has_pkg,
+        ok: true,
+    };
+}
+
+pub fn ast_build_from_src(blob: []u8, src: []u8) -> AstSummary {
+    let pr: ParseResult = gtsv3_parse(blob, src);
+    if !pr.ok {
+        return AstSummary.{
+            digest: 0u64,
+            decl_count: 0u32,
+            import_count: 0u32,
+            fn_count: 0u32,
+            struct_count: 0u32,
+            enum_count: 0u32,
+            trait_count: 0u32,
+            impl_count: 0u32,
+            cap_count: 0u32,
+            const_count: 0u32,
+            global_count: 0u32,
+            alias_count: 0u32,
+            extern_count: 0u32,
+            verify_count: 0u32,
+            test_count: 0u32,
+            attr_count: 0u32,
+            pub_count: 0u32,
+            linear_count: 0u32,
+            fsm_count: 0u32,
+            wire_count: 0u32,
+            bits_count: 0u32,
+            specialize_count: 0u32,
+            receiver_count: 0u32,
+            uses_count: 0u32,
+            err_union_count: 0u32,
+            has_pkg: false,
+            ok: false,
+        };
+    }
+    return ast_build(blob, pr.root, src);
+}
+
+// ── Accessors for downstream Stage 1 Kuda compiler passes ───────────────────
+pub fn ast_decl_count() -> u32 { return g_ast_decl_count; }
+pub fn ast_attr_count() -> u32 { return g_ast_attr_count; }
+pub fn ast_decl_kind(i: u32) -> u32 {
+    if i >= g_ast_decl_count { return 0u32; }
+    return ast_kind[i as usize];
+}
+pub fn ast_decl_flags(i: u32) -> u32 {
+    if i >= g_ast_decl_count { return 0u32; }
+    return ast_flags[i as usize];
+}
+pub fn ast_decl_start(i: u32) -> u32 {
+    if i >= g_ast_decl_count { return 0u32; }
+    return ast_start[i as usize];
+}
+pub fn ast_decl_end(i: u32) -> u32 {
+    if i >= g_ast_decl_count { return 0u32; }
+    return ast_end[i as usize];
+}
+pub fn ast_decl_name_start(i: u32) -> u32 {
+    if i >= g_ast_decl_count { return 0u32; }
+    return ast_name_start[i as usize];
+}
+pub fn ast_decl_name_end(i: u32) -> u32 {
+    if i >= g_ast_decl_count { return 0u32; }
+    return ast_name_end[i as usize];
+}
+pub fn ast_decl_cst(i: u32) -> u32 {
+    if i >= g_ast_decl_count { return 0u32; }
+    return ast_cst_node[i as usize];
+}
