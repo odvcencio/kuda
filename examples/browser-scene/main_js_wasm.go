@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"syscall/js"
@@ -44,7 +45,7 @@ func tile(x, z, r, g, b float32) []float32 {
 }
 
 func render(canvas js.Value) error {
-	device, context, format, err := gfx3d.AcquireBrowserWGPU(canvas)
+	device, surface, format, err := gfx3d.AcquireBrowserWGPU(canvas)
 	if err != nil {
 		return err
 	}
@@ -82,7 +83,7 @@ func render(canvas js.Value) error {
 	if err != nil {
 		return err
 	}
-	player, err := gfx3d.NewBrowserWGPUPlayer(device, context, format, plan.Manifest, gfx3d.DeviceLimits{})
+	player, err := gfx3d.NewBrowserWGPUPlayer(device, surface, format, plan.Manifest, gfx3d.DeviceLimits{})
 	if err != nil {
 		return err
 	}
@@ -111,7 +112,7 @@ func render(canvas js.Value) error {
 	// unconfigures the WebGPU canvas.
 	image := canvas.Call("cloneNode")
 	image.Call("getContext", "2d").Call("drawImage", canvas, 0, 0)
-	if err := waitForQueue(device.Get("queue")); err != nil {
+	if err := player.WaitForSubmittedWork(context.Background()); err != nil {
 		return err
 	}
 	nextFrame() // Allow uncaptured WebGPU errors to reach the player.
@@ -128,17 +129,4 @@ func nextFrame() {
 	defer callback.Release()
 	js.Global().Call("requestAnimationFrame", callback)
 	<-ready
-}
-
-func waitForQueue(queue js.Value) error {
-	done := make(chan error, 1)
-	ok := js.FuncOf(func(js.Value, []js.Value) any { done <- nil; return nil })
-	fail := js.FuncOf(func(_ js.Value, args []js.Value) any {
-		done <- fmt.Errorf("GPU queue: %s", js.Global().Get("String").Invoke(args[0]).String())
-		return nil
-	})
-	defer ok.Release()
-	defer fail.Release()
-	queue.Call("onSubmittedWorkDone").Call("then", ok, fail)
-	return <-done
 }

@@ -428,6 +428,30 @@ for frame := range frames {
 }
 ```
 
+`Replay` returns a receipt at submission. To wait for the GPU to finish
+all work on that queue up to a specific point, call
+`player.WaitForSubmittedWork(waitCtx)` after the last submission you need.
+For example, before releasing resources at the end of a capture, use
+
+```go
+waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+if err := player.WaitForSubmittedWork(waitCtx); err != nil {
+    return err
+}
+```
+
+Run the wait in a Go goroutine and return from any `syscall/js` callback
+so the browser can resolve `GPUQueue.onSubmittedWorkDone()`. The wait covers
+all users of the queue. Display presentation and validation events can
+arrive later. Check `player.Err()` for asynchronous errors. Keep submitting
+frames normally when you need no completion signal.
+
+Waits can overlap. Canceling one context ends that wait with `waitCtx.Err()`
+and leaves the submitted work and other waits alone. A rejected promise
+fails its own wait. Device loss, an uncaptured GPU error or `Close` interrupts
+all pending waits. Keep other player operations serialized.
+
 Pass `gfx3d.DeviceLimits{}` to use all defaults. To change individual limits,
 start with `gfx3d.DefaultDeviceLimits()` as shown above. A partially filled
 struct can leave `MinUniformBufferOffsetAlignment` at zero, which the browser
