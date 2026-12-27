@@ -13,9 +13,72 @@ type optTypeSpec struct {
 	elemGo string
 }
 
+type resTypeSpec struct {
+	goName string
+	elemGo string
+	isVoid bool
+}
+
+func resTypeGoName(t ir.Type, ctx *emitContext) string {
+	if t.Elem == nil || t.Elem.Kind == ir.TypeVoid {
+		return "ResVoid"
+	}
+	return "Res" + strings.TrimPrefix(optTypeGoName(*t.Elem, ctx), "Opt")
+}
+
+func collectResTypes(ctx *emitContext) []resTypeSpec {
+	seen := make(map[string]resTypeSpec)
+	var visitType func(t ir.Type)
+	visitType = func(t ir.Type) {
+		if t.Kind == ir.TypeResult {
+			if t.Elem == nil || t.Elem.Kind == ir.TypeVoid {
+				seen["ResVoid"] = resTypeSpec{goName: "ResVoid", isVoid: true}
+				return
+			}
+			visitType(*t.Elem)
+			name := resTypeGoName(t, ctx)
+			seen[name] = resTypeSpec{goName: name, elemGo: goTypeString(*t.Elem, ctx)}
+			return
+		}
+		if t.Elem != nil {
+			visitType(*t.Elem)
+		}
+	}
+	for _, s := range ctx.mod.Structs {
+		for _, f := range s.Fields {
+			visitType(f.Type)
+		}
+	}
+	for _, g := range ctx.mod.Globals {
+		visitType(g.Type)
+	}
+	for _, fn := range ctx.mod.Funcs {
+		visitType(fn.Ret)
+		for _, p := range fn.Params {
+			visitType(p.Type)
+		}
+		for _, l := range fn.Locals {
+			visitType(l.Type)
+		}
+		walkFuncExprs(fn.Body, func(e ir.Expr) {
+			visitType(e.Type())
+		})
+	}
+	out := make([]resTypeSpec, 0, len(seen))
+	for _, spec := range seen {
+		out = append(out, spec)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].goName < out[j].goName })
+	return out
+}
+
 func optTypeGoName(elem ir.Type, ctx *emitContext) string {
 	elemGo := goTypeString(elem, ctx)
 	var suffix string
+	if elem.Kind == ir.TypeEnum || elem.Kind == ir.TypeStruct {
+		suffix = ExportGoName(strings.NewReplacer("*", "Ptr", "[", "Arr", "]", "", " ", "").Replace(elemGo))
+		return "Opt" + suffix
+	}
 	switch elem.EffectiveKind() {
 	case ir.TypeBool:
 		suffix = "Bool"

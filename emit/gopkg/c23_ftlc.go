@@ -5,6 +5,7 @@ import (
 	"debug/elf"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -314,17 +315,23 @@ static inline float __kd_dot32_tree_f32(const float * restrict a, size_t alen, c
 		b.WriteString("\n")
 	}
 
-	// Forward declarations for private pure helpers (`static inline` so ftlc inlines them into leaf roots):
+	// Collect intra-module pure helpers including any exported functions invoked internally
+	// so ftlc inlines `kd_hlp_<name>` and keeps callers as 0-call leaf Plan 9 .s kernels.
+	calledFuncs := collectCalledC23Funcs(ctx)
+	emittedHelpers := make(map[string]bool)
+
+	// Forward declarations for private (and internally-called exported) pure helpers:
 	for _, fp := range ctx.funcs {
-		if fp.isExported || !fp.fn.IsPure() || !canLowerStmtListToC23(fp.fn.Body, ctx) {
+		if (fp.isExported && !calledFuncs[fp.fn.Name]) || !fp.fn.IsPure() || !canLowerStmtListToC23(fp.fn.Body, ctx) {
 			continue
 		}
+		emittedHelpers[fp.fn.Name] = true
 		fmt.Fprintf(&b, "static inline %s;\n", cHelperSignature(fp.fn, ctx))
 	}
 	b.WriteString("\n")
 
 	for _, fp := range ctx.funcs {
-		if fp.isExported || !fp.fn.IsPure() || !canLowerStmtListToC23(fp.fn.Body, ctx) {
+		if !emittedHelpers[fp.fn.Name] {
 			continue
 		}
 		renderCHelperFunc(&b, fp.fn, ctx)
@@ -687,19 +694,30 @@ func renderCStmts(b *strings.Builder, stmts []ir.Stmt, sc *cFuncScope, indent in
 			fmt.Fprintf(b, "%s}\n", pad)
 
 		case *ir.Switch:
-			fmt.Fprintf(b, "%sswitch (%s) {\n", pad, renderCExpr(s.Scrutinee, sc))
-			for _, cs := range s.Cases {
+			// Emit if/else-if instead of C switch so ftlc never emits non-PIC absolute jump tables inside .text.
+			swType := cScalarTypeName(s.Scrutinee.Type(), sc.ctx)
+			fmt.Fprintf(b, "%s{\n%s    %s __kd_sw = %s;\n", pad, pad, swType, renderCExpr(s.Scrutinee, sc))
+			for ci, cs := range s.Cases {
+				var conds []string
 				for _, tv := range cs.TagValues {
-					fmt.Fprintf(b, "%scase %d:\n", pad, tv)
+					conds = append(conds, fmt.Sprintf("__kd_sw == %d", tv))
 				}
-				fmt.Fprintf(b, "%s{\n", pad)
-				renderCStmts(b, cs.Body, sc, indent+1)
-				fmt.Fprintf(b, "%s    break;\n%s}\n", pad, pad)
+				kw := "if"
+				if ci > 0 {
+					kw = "else if"
+				}
+				fmt.Fprintf(b, "%s    %s (%s) {\n", pad, kw, strings.Join(conds, " || "))
+				renderCStmts(b, cs.Body, sc, indent+2)
+				fmt.Fprintf(b, "%s    }\n", pad)
 			}
 			if len(s.Default) > 0 {
-				fmt.Fprintf(b, "%sdefault: {\n", pad)
-				renderCStmts(b, s.Default, sc, indent+1)
-				fmt.Fprintf(b, "%s    break;\n%s}\n", pad, pad)
+				if len(s.Cases) > 0 {
+					fmt.Fprintf(b, "%s    else {\n", pad)
+					renderCStmts(b, s.Default, sc, indent+2)
+					fmt.Fprintf(b, "%s    }\n", pad)
+				} else {
+					renderCStmts(b, s.Default, sc, indent+1)
+				}
 			}
 			fmt.Fprintf(b, "%s}\n", pad)
 
@@ -1040,6 +1058,37 @@ func renderCCall(ex *ir.Call, sc *cFuncScope) string {
 	return fmt.Sprintf("kd_hlp_%s(%s)", sanitizeCIdent(ex.FuncName), strings.Join(args, ", "))
 }
 
+func collectCalledC23Funcs(ctx *emitContext) map[string]bool {
+	called := make(map[string]bool)
+	visited := make(map[string]bool)
+	var walkFn func(fn *ir.Func)
+	walkFn = func(fn *ir.Func) {
+		if fn == nil || visited[fn.Name] || !fn.IsPure() || !canLowerStmtListToC23(fn.Body, ctx) {
+			return
+		}
+		visited[fn.Name] = true
+		walkFuncExprs(fn.Body, func(e ir.Expr) {
+			c, ok := e.(*ir.Call)
+			if !ok || c.IsExtern || isBuiltinC23Intrinsic(c.FuncName) {
+				return
+			}
+			called[c.FuncName] = true
+			if callee := ctx.mod.FuncByName(c.FuncName); callee != nil {
+				walkFn(callee)
+			}
+		})
+	}
+	for _, fp := range ctx.asmEligibleFuncs() {
+		walkFn(fp.fn)
+	}
+	for _, fp := range ctx.funcs {
+		if !fp.isExported {
+			walkFn(fp.fn)
+		}
+	}
+	return called
+}
+
 // ── FTLC Compilation, ELF `.text` + `.rodata` Extraction, and 5 Go ABI Gates ─
 
 var (
@@ -1051,6 +1100,8 @@ var (
 	calleeSavedRegRe   = regexp.MustCompile(`\b(rbx|ebx|r12|r12d|r13|r13d|r15|r15d)\b`)
 	ripTargetCommentRe = regexp.MustCompile(`#\s*([0-9a-fA-F]+)`)
 )
+
+var errNonPICJumpTable = errors.New("non-PIC indirect jump table")
 
 func compileAndExtractFTLC(ftlcPath, march string, ctx *emitContext) (map[string]*extractedKernel, []ir.FtlcFact, string, error) {
 	tmpDir, err := os.MkdirTemp("", "kuda-emit-gopkg-*")
@@ -1175,6 +1226,11 @@ func compileAndExtractFTLC(ftlcPath, march string, ctx *emitContext) (map[string
 
 		ext, err := verifyDisasmAndPatchRodata(fp.goName, fp.cSymbol, sym.Value, rawCode, string(disOut), roAddr, roData)
 		if err != nil {
+			if errors.Is(err, errNonPICJumpTable) {
+				fp.asmEligible = false
+				fp.ineligibleWhy = err.Error()
+				continue
+			}
 			return nil, nil, "", err
 		}
 		ext.fact = normalizeFactPaths(fact)
@@ -1294,7 +1350,10 @@ func verifyDisasmAndPatchRodata(
 
 		disLines = append(disLines, fmt.Sprintf("%04x: %-28s %s", instAddr-fnAddr, strings.Join(hexFields, " "), instNoComment))
 
-		// Gate 2 & Gate 4: Forbid R14 (`g`), RBP (`BP`), CALL, and SYSCALL:
+		// Gate 2 & Gate 4: Forbid R14 (`g`), RBP (`BP`), CALL, SYSCALL, and non-PIC indirect jump tables:
+		if strings.HasPrefix(lowInst, "jmp") && strings.Contains(lowInst, "qword ptr") {
+			return nil, fmt.Errorf("gopkg ABI gate 2 (%s / %s): %w %q", goName, cSymbol, errNonPICJumpTable, instNoComment)
+		}
 		if bad := hardForbiddenAsmRe.FindString(lowInst); bad != "" {
 			return nil, fmt.Errorf("gopkg ABI gate failed (%s / %s): instruction %q touches forbidden register/op %q (R14=g, RBP=frame, CALL/SYSCALL)",
 				goName, cSymbol, instNoComment, bad)

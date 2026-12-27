@@ -72,6 +72,17 @@ const (
 		fmt.Fprintf(&b, "type %s struct {\n\tVal %s\n\tValid bool\n}\n\n", opt.goName, opt.elemGo)
 	}
 
+	// Zero-alloc result (!T) value wrapper structs when used:
+	for _, res := range collectResTypes(ctx) {
+		if res.isVoid {
+			fmt.Fprintf(&b, "// %s represents Kuda's fallible void result with zero heap allocation.\n", res.goName)
+			fmt.Fprintf(&b, "type %s struct {\n\tErr int32\n}\n\n", res.goName)
+		} else {
+			fmt.Fprintf(&b, "// %s represents Kuda's fallible %s result with zero heap allocation.\n", res.goName, res.elemGo)
+			fmt.Fprintf(&b, "type %s struct {\n\tVal %s\n\tErr int32\n}\n\n", res.goName, res.elemGo)
+		}
+	}
+
 	// Constants:
 	if len(ctx.mod.Consts) > 0 {
 		b.WriteString("const (\n")
@@ -318,6 +329,8 @@ func goTypeString(t ir.Type, ctx *emitContext) string {
 			return "OptAny"
 		}
 		return optTypeGoName(*t.Elem, ctx)
+	case ir.TypeResult:
+		return resTypeGoName(t, ctx)
 	case ir.TypeVec16u8:
 		return "[16]byte"
 	case ir.TypeMat4f:
@@ -363,6 +376,7 @@ type goFuncScope struct {
 	localVars map[int]string
 	arenas    map[int]arenaTrack
 	wgSeq     int
+	trySeq    int
 	arenaSeq  int
 }
 
@@ -612,8 +626,24 @@ func endsWithReturn(stmts []ir.Stmt) bool {
 	if len(stmts) == 0 {
 		return false
 	}
-	_, ok := stmts[len(stmts)-1].(*ir.Return)
-	return ok
+	switch last := stmts[len(stmts)-1].(type) {
+	case *ir.Return, *ir.Fail:
+		return true
+	case *ir.If:
+		return len(last.Else) > 0 && endsWithReturn(last.Then) && endsWithReturn(last.Else)
+	case *ir.Switch:
+		if len(last.Default) == 0 || !endsWithReturn(last.Default) {
+			return false
+		}
+		for _, cs := range last.Cases {
+			if !endsWithReturn(cs.Body) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
@@ -622,6 +652,13 @@ func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
 		case *ir.LocalSet:
 			v := sc.localVars[s.LocalID]
 			loc := sc.fn.LocalByID(s.LocalID)
+			if tryEx, ok := s.Val.(*ir.TryExpr); ok {
+				tmp := emitGoTryCheck(b, tryEx, sc)
+				if loc.Type.Kind != ir.TypeVoid {
+					fmt.Fprintf(b, "\t%s = %s.Val\n", v, tmp)
+				}
+				continue
+			}
 			fmt.Fprintf(b, "\t%s = %s\n", v, coerceGoExpr(s.Val, loc.Type, sc))
 
 		case *ir.GlobalSet:
@@ -640,6 +677,11 @@ func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
 
 		case *ir.FieldSet:
 			lhs, fTy := resolveGoFieldAccess(s.Base, s.Field, sc)
+			if tryEx, ok := s.Val.(*ir.TryExpr); ok {
+				tmp := emitGoTryCheck(b, tryEx, sc)
+				fmt.Fprintf(b, "\t%s = %s.Val\n", lhs, tmp)
+				continue
+			}
 			fmt.Fprintf(b, "\t%s = %s\n", lhs, coerceGoExpr(s.Val, fTy, sc))
 
 		case *ir.IndexSet:
@@ -709,9 +751,34 @@ func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
 			b.WriteString("\tcontinue\n")
 		case *ir.Return:
 			if s.Val == nil {
-				b.WriteString("\treturn\n")
+				if sc.fn.Ret.Kind == ir.TypeResult {
+					fmt.Fprintf(b, "\treturn %s{}\n", resTypeGoName(sc.fn.Ret, sc.ctx))
+				} else {
+					b.WriteString("\treturn\n")
+				}
+			} else if tryEx, ok := s.Val.(*ir.TryExpr); ok {
+				tmp := emitGoTryCheck(b, tryEx, sc)
+				if sc.fn.Ret.Kind == ir.TypeResult {
+					if sc.fn.Ret.Elem == nil || sc.fn.Ret.Elem.Kind == ir.TypeVoid {
+						fmt.Fprintf(b, "\treturn %s{}\n", resTypeGoName(sc.fn.Ret, sc.ctx))
+					} else {
+						fmt.Fprintf(b, "\treturn %s{Val: %s.Val}\n", resTypeGoName(sc.fn.Ret, sc.ctx), tmp)
+					}
+				} else {
+					fmt.Fprintf(b, "\treturn %s.Val\n", tmp)
+				}
 			} else {
 				fmt.Fprintf(b, "\treturn %s\n", coerceGoExpr(s.Val, sc.fn.Ret, sc))
+			}
+		case *ir.Fail:
+			if sc.fn.Ret.Kind == ir.TypeResult {
+				errCode := "int32(1)"
+				if s.Val != nil {
+					errCode = fmt.Sprintf("int32(%s)", renderGoExpr(s.Val, sc))
+				}
+				fmt.Fprintf(b, "\treturn %s{Err: %s}\n", resTypeGoName(sc.fn.Ret, sc.ctx), errCode)
+			} else {
+				b.WriteString("\tpanic(\"kuda: fail\")\n")
 			}
 		case *ir.Defer:
 			b.WriteString("\tdefer func() {\n")
@@ -834,9 +901,32 @@ func renderGoStmts(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope) {
 					}
 				}
 			}
+			if tryEx, ok := s.Expr.(*ir.TryExpr); ok {
+				_ = emitGoTryCheck(b, tryEx, sc)
+				continue
+			}
+			if call, ok := s.Expr.(*ir.Call); ok {
+				calleePlan := sc.ctx.funcMap[call.FuncName]
+				if call.Ty.Kind == ir.TypeVoid || (calleePlan != nil && calleePlan.fn.Ret.Kind == ir.TypeVoid) {
+					fmt.Fprintf(b, "\t%s\n", renderGoExpr(s.Expr, sc))
+					continue
+				}
+			}
 			fmt.Fprintf(b, "\t_ = %s\n", renderGoExpr(s.Expr, sc))
 		}
 	}
+}
+
+func emitGoTryCheck(b *strings.Builder, tryEx *ir.TryExpr, sc *goFuncScope) string {
+	tmp := fmt.Sprintf("__try_%d", sc.trySeq)
+	sc.trySeq++
+	fmt.Fprintf(b, "\t%s := %s\n", tmp, renderGoExpr(tryEx.Operand, sc))
+	if sc.fn.Ret.Kind == ir.TypeResult {
+		fmt.Fprintf(b, "\tif %s.Err != 0 {\n\t\treturn %s{Err: %s.Err}\n\t}\n", tmp, resTypeGoName(sc.fn.Ret, sc.ctx), tmp)
+	} else {
+		fmt.Fprintf(b, "\tif %s.Err != 0 {\n\t\tpanic(\"kuda: unhandled try error\")\n\t}\n", tmp)
+	}
+	return tmp
 }
 
 func resolveGoFieldAccess(base ir.Expr, field string, sc *goFuncScope) (string, ir.Type) {
@@ -870,6 +960,8 @@ func renderGoByteSlice(addr ir.Expr, off uint32, sc *goFuncScope) string {
 	base := renderGoExpr(addr, sc)
 	if addr.Type().Kind == ir.TypeStr {
 		base = fmt.Sprintf("[]byte(%s)", base)
+	} else if addr.Type().Kind == ir.TypeArray {
+		base = fmt.Sprintf("(%s)[:]", base)
 	}
 	if off == 0 {
 		return base
@@ -926,6 +1018,19 @@ func coerceGoExpr(e ir.Expr, dstTy ir.Type, sc *goFuncScope) string {
 			return raw
 		}
 		return fmt.Sprintf("%s{Val: %s, Valid: true}", optGo, coerceGoExpr(e, *dstTy.Elem, sc))
+	}
+	if dstTy.Kind == ir.TypeSlice && e.Type().Kind == ir.TypeArray {
+		return fmt.Sprintf("(%s)[:]", raw)
+	}
+	if dstTy.Kind == ir.TypeResult {
+		if e.Type().Kind == ir.TypeResult {
+			return raw
+		}
+		resGo := resTypeGoName(dstTy, sc.ctx)
+		if dstTy.Elem == nil || dstTy.Elem.Kind == ir.TypeVoid {
+			return resGo + "{}"
+		}
+		return fmt.Sprintf("%s{Val: %s}", resGo, coerceGoExpr(e, *dstTy.Elem, sc))
 	}
 	if e.Type().Equal(dstTy) {
 		return raw
