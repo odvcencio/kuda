@@ -1791,7 +1791,7 @@ func isBuiltinFunc(name string) bool {
 func isBuiltinScope(scope string) bool {
 	switch scope {
 	case "wire", "simd", "memfs", "simclock", "verify", "plan9", "p9", "clock", "gpu", "dom", "net", "sci", "decimal", "math",
-		"str", "arena", "money", "opt", "os", "fs", "io", "rand", "atomic", "cancel", "mem", "disk":
+		"str", "arena", "money", "opt", "os", "fs", "io", "rand", "atomic", "cancel", "mem", "disk", "log":
 		return true
 	}
 	return embedded.IsImport(scope) || strings.HasPrefix(scope, "sys.")

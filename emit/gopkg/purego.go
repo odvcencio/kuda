@@ -1088,6 +1088,9 @@ func renderGoBlock(b *strings.Builder, stmts []ir.Stmt, sc *goFuncScope, loop bo
 			if call, ok := s.Expr.(*ir.Call); ok {
 				n := normalizeGoIntrinsic(call.FuncName)
 				switch n {
+				case "log::debug", "log::info", "log::warn", "log::error":
+					// gopkg omits ambient stdio imports; keep log.* a zero-import no-op.
+					continue
 				case "assert":
 					if len(call.Args) == 1 {
 						fmt.Fprintf(b, "\tif !(%s) {\n\t\tpanic(\"kuda: assertion failed\")\n\t}\n", renderGoCond(call.Args[0], sc))
