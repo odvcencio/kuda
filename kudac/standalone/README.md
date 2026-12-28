@@ -572,12 +572,57 @@ program stopped with a memory fault or read other bytes. It also took
 `&n` for a `&mut` parameter, so that a function could change a value that
 its caller lent for reading.
 
-The rule covers arguments only. The native compiler does not yet refuse
-these three programs, which the Go-based compiler rejects:
+The same holds for slices: a `[]mut T` can stand for a `[]T`, and not the
+other way. See the next section.
 
-- a store through a `&T` parameter, such as `*p = n` or `b.n = 1`,
-- a store to an element of a `[]T` parameter,
-- `&mut x` where `x` is a `let`.
+### Stores through something held for reading only
+
+`check` and `build` refuse a program that changes a value which it holds for
+reading only. A program holds a value for reading only through a `&T`, a
+`[]T`, a `str`, a `let`, a parameter or a loop variable:
+
+| Program | Message |
+|---|---|
+| `*p = v`, `p.f = v` or `p.a[i] = v`, where `p` is a `&Box` | `KD3005 cannot assign through immutable &Box` |
+| `xs[i] = v` or `xs[i].f = v`, where `xs` is a `[]u8` | `KD3005 cannot mutate through immutable []u8` |
+| `x = v`, or `x.f = v` and `x[i] = v` for a struct or an array `x`, where `x` is a `let`, a parameter or a loop variable | `KD3005 cannot assign to immutable binding "x"` |
+| `&mut x`, `&mut x.f` or `&mut x[i]` for the same `x` | `KD3005 cannot take &mut of immutable binding "x"` |
+| `x` for a `[]mut u8`, where `x` is an array in a `let` | `KD3005 cannot take []mut u8 of immutable binding "x"` |
+| `xs as []mut u8`, where `xs` is a `[]u8` | `KD3005 cannot cast []u8 to []mut u8` |
+| `xs` for a `[]mut u8`, where `xs` is a `[]u8` | `KD2015 type mismatch: expected []mut u8, found []u8` |
+| `x.Grow()`, where `Grow` has a `&mut` receiver and `x` is a `let` | `KD2015 cannot call &mut method Box.Grow on immutable binding "x"` |
+| `atomic.add_i64(p, 1)`, where `p` is a `&i64` | `KD2015 type mismatch: expected &mut i64, found &i64` |
+
+`+=` and the other compound stores follow the same rules. To allow a store,
+declare the name with `var`, write `mut` before the name of the parameter, or
+give the parameter the type `&mut T` or `[]mut T`:
+
+```kuda
+func grow(b: &mut Box) { b.n = b.n + 1 }
+func fill(xs: []mut u8) { xs[0] = 9 }
+func next(mut n: usize) -> usize { n = n + 1; return n }
+```
+
+These programs stay valid:
+
+- `let p = &mut x` and `let s = a[0..4]`, where `x` and `a` are a `var`. The
+  name keeps its first value, and `*p = v` and `s[0] = v` change `x` and `a`.
+- `p = q` for a parameter of type `&mut T` or `[]mut T`.
+- `h.p.n = v`, where `h` is a `let` and its field `p` is a `&mut Box`.
+
+The rules have these limits:
+
+- They read the code that a build compiles. A mistake in a function that
+  `main` does not reach is not reported. See "What `check` compiles". The
+  language server does not report them either.
+- A cast to a raw pointer, such as `(&x) as *mut usize`, still gives write
+  access.
+- The Go-based compiler has only a part of these rules. It accepts a store to
+  a field or an element of a `let` or a parameter, and `&mut x` of a `let`.
+  Its `check` accepts every store through a `&T`, and a store to an element
+  of a `[]T` other than `[]u8`. Its `build` refuses `*p = v` with `KD3005`.
+  For `p.f = v` and `xs[i] = v` it has no rule, but it often stops with an
+  error from the C compiler, such as `assignment of read-only location`.
 
 ### Messages from a failed check at runtime
 
