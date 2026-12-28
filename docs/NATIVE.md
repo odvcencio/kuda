@@ -339,11 +339,13 @@ and 64-bit device pointers. Keep element offsets below 2³¹.
 
 - `kd_tq3_rotate` and `kd_tq3_swiglu_rotate` use 128 threads per 128
   columns, one grid row per vector. Pass input, output, a permutation,
-  two sign tables, width and round count. Each round uses a permutation
-  of 0–127 and 128 FP32 signs per table. The fused input has a gate row
+  two sign tables, width and a positive round count. Width must be a
+  positive multiple of 128. Each round uses 128 unsigned 32-bit indices
+  permuting 0–127 and 128 FP32 signs per table. The fused input has a gate row
   followed by its up row. The output has one FP32 row per vector.
 - `kd_tq3_pack` and `kd_tq3_swiglu_pack` have the same arguments. They
-  split each output into a nearest FP16 value and its FP16 residual.
+  require a 16-byte aligned output and split each element into a nearest
+  FP16 value and its FP16 residual.
   For each 16 columns, four lanes emit a 16-byte vector each. Lane
   `i` stores the two high pairs at `2*i` and `2*i+8` followed by both
   low pairs in that order. Only use these rows with the tensor kernels.
@@ -354,14 +356,17 @@ and 64-bit device pointers. Keep element offsets below 2³¹.
   route count. Each group writes disjoint route slots. Input indices
   select one vector per slot and default to the slot itself. Use the
   readout bank layout with compact flag 0 for FP32 or 1 for byte norms.
-  Align banks and inputs to 16 bytes and outputs to eight. Use 128 threads
+  Align banks, pitches and inputs to 16 bytes and outputs to eight.
+  Use complete eight-row tiles and 128 threads
   and a grid of `(rows/8, groups)` with 128–2048 columns in steps of 128.
 - `kd_tq3_tensor` uses those arguments with packed inputs and 64 rows
-  per block. `kd_tq3_tensor_staged` requires 512 columns and compact
+  per block. Both tensor kernels require complete 64-row tiles.
+  `kd_tq3_tensor_staged` requires 512 columns and compact
   norms. It stages the entire 64-row tile once for all of its routes.
 - `kd_tq3_batch_reduce` and `kd_tq3_prefill_reduce` take FP32 partials,
   the original-to-sorted slot map, FP32 weights in original order, output,
-  optional shared bias, width and positive route count per token. Use
+  optional shared-expert output, width and positive route count per token.
+  The shared expert supplies a full `[tokens][width]` FP32 array. Use
   one grid row per token and 32 threads per 128 columns. Align the vectors
   to 16 bytes and use a multiple of four columns. Batch reduction uses
   FMA. Prefill rounds each product before adding it.
