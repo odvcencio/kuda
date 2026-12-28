@@ -567,6 +567,69 @@ with `--seal supports linux/amd64 only`. `kuda run` and the single-file driver
 do not accept it. If a custom library manifest supplies a runtime whose
 system-call number is not a literal, the build stops and names the function.
 
+## Serve an editor or an agent
+
+`kuda lsp` answers language server requests and `kuda mcp` answers Model
+Context Protocol requests. Both read standard input and write standard
+output. They take no options, open no files and make no network calls.
+
+```sh
+request='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+printf 'Content-Length: %d\r\n\r\n%s' "${#request}" "$request" | ./bin/kuda lsp
+printf '%s\n' "$request" | ./bin/kuda mcp
+```
+
+| | `kuda lsp` | `kuda mcp` |
+|---|---|---|
+| Framing | `Content-Length` header | One JSON object per line |
+| Largest message | 65,536 bytes | 65,536 bytes |
+| Largest source | 32,768 bytes per document, 4 open documents | 49,152 bytes per call |
+| Largest reply | 130,912 bytes | 131,072 bytes |
+| Status 0 | `shutdown`, then `exit` | End of input |
+| Status 1 | `exit` without `shutdown`, or end of input without `exit` | |
+
+A message or a reply above its limit gives the JSON-RPC error `-32602`, and
+the server reads the next message normally. A document above its limit gets one
+`KD1000` diagnostic. To free a document slot, send `textDocument/didClose`.
+
+`kuda lsp` supports these methods. Any other request gets `-32601`, and any
+other notification is ignored.
+
+- `initialize`, `initialized`, `shutdown` and `exit`
+- `textDocument/didOpen` and `didChange`, which publish diagnostics from the
+  parser, `check` and `lint`, and `didClose`
+- `textDocument/hover`, which returns a declaration's signature
+- `textDocument/documentSymbol`
+- `textDocument/formatting`
+
+A change must carry the full text. The server announces this as
+`textDocumentSync: 1` and rejects a change that has a `range`. The extension
+in `editors/vscode` always sends ranges, so it needs the Go-based `kuda lsp`.
+
+The server checks each document alone. A file that uses a name or a type
+from a sibling file therefore gets `KD2002` or `KD2005`. Run `check` on the
+directory for the package result. Diagnostics give the code, the range and
+the same message text that `check` prints. The server
+reads every document as Kuda source, so a `.kdm` file gets `KD1001`.
+
+`kuda mcp` supports `initialize`, `tools/list` and `tools/call`, and has no
+resources or prompts. Each tool takes the text in `source`, not a path:
+
+| Tool | Result |
+|---|---|
+| `kuda_check` | Parse and check result with codes, byte offsets and lines |
+| `kuda_lint` | Lint findings and counts per rule |
+| `kuda_fmt` | Formatted source |
+| `kuda_verify` | Contract check counts and violations |
+| `kuda_symbols` | Declarations with kind, line and byte range |
+| `kuda_api` | Short help on a `topic`: `sugar`, `fmt`, `syntax`, `capabilities`, `errors` or `modules` |
+
+To test both servers, run the fixture suite against a compiler:
+
+```sh
+./bin/kuda run scripts/test_kudac_native_serve.kd -- ./bin/kuda
+```
+
 ## Resolve dependencies offline
 
 To use the DeltaDB client, declare the module in `kuda.toml`.
@@ -705,7 +768,8 @@ capability signatures, schema entries and direct local handle operations.
 It can flag a leak when distinct branches each close a handle. It does
 not track every alias or transfer across calls. It lacks complete
 workspace policy enforcement, complete borrow and race analysis, formal
-verification, diagnostic coverage and editor tools. Unsupported syntax
+verification and diagnostic coverage. Its editor and agent servers support
+fewer requests than the Go-based ones. Unsupported syntax
 can fail or compile differently. The full compiler's release checks still
 apply.
 

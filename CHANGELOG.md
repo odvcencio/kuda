@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A build without `--seal` produces the same bytes as before. See "Seal a program" in `kudac/standalone/README.md`.
 - `kuda test --fn Name` runs only the tests that reach the function `Name`. `kuda test --changed` runs only the tests whose code changed since they last passed, using digests in `.kuda/test-digests`.
 - `kuda lint --strict` in the self-hosted toolchain reports three one-spelling rules: `KD7015` (`x = x + y`), `KD7016` (`module` as the package clause) and `KD7017` (`{name}` in a string outside a print call). Plain `kuda lint` is unchanged.
+- The self-hosted `kuda` binary now serves `kuda lsp` and `kuda mcp` itself. Both use standard input and output, take no options and accept messages up to 65,536 bytes. See "Serve an editor or an agent" in `kudac/standalone/README.md`.
+  - `kuda lsp` publishes diagnostics and answers hover, document symbol and formatting requests. It holds 4 documents of up to 32,768 bytes each and needs full-text changes, so the VS Code extension still needs the Go-based server.
+  - `kuda mcp` offers `kuda_check`, `kuda_lint`, `kuda_fmt`, `kuda_verify`, `kuda_symbols` and `kuda_api`.
 
 ## [0.14.0] - 2026-12-27
 

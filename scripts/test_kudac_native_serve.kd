@@ -1,0 +1,267 @@
+#!/usr/bin/env -S kuda run
+
+// Supply the standalone compiler. Each case runs `kuda lsp` or `kuda mcp`
+// with an empty environment and compares every reply byte and the status.
+struct Text {
+    data: [262144]u8,
+    len: usize,
+}
+var request: Text
+var reply: Text
+var got: [262144]u8
+
+func (t: &mut Text) add(s: str) {
+    for i, c in s { t.data[t.len + i] = c }
+    t.len += s.len
+}
+func (t: &mut Text) fill(c: u8, n: usize) {
+    for i in 0..n { t.data[t.len + i] = c }
+    t.len += n
+}
+func (t: &mut Text) number(n: usize) {
+    var scale: usize = 1
+    while scale <= n / 10 { scale *= 10 }
+    while scale > 0 {
+        t.data[t.len] = (48 + n / scale % 10) as u8
+        t.len += 1
+        scale = scale / 10
+    }
+}
+func (t: &mut Text) line(body: str) {
+    t.add(body)
+    t.add("\n")
+}
+func (t: &mut Text) header(n: usize) {
+    t.add("Content-Length: ")
+    t.number(n)
+    t.add("\r\n\r\n")
+}
+// Append one framed language server message.
+func (t: &mut Text) frame(body: str) {
+    t.header(body.len)
+    t.add(body)
+}
+
+func j2(dst: []mut u8, a: str, b: str) -> str {
+    for i, c in a { dst[i] = c }
+    for i, c in b { dst[a.len + i] = c }
+    return str.from_bytes(dst[0..a.len + b.len])
+}
+
+func run(bin: str, args: []str, input: []u8, n: &mut usize) -> i32 uses /proc:exec {
+    let r = proc.run(bin, args, input, got, n, 20000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+
+// Compare one finished run with the reply buffer, then clear both buffers.
+func compare(name: str, rc: i32, n: usize, status: i32) -> bool uses /io/stderr:wo {
+    let output = got[0..n].as_str()
+    let want = reply.data[0..reply.len].as_str()
+    let same = rc == status && output == want
+    if !same { eprintln("FAIL {}: exit {} expected {}, output [{}] expected [{}]", name, rc, status, output, want) }
+    request.len = 0
+    reply.len = 0
+    return same
+}
+
+func serve(compiler: str, cmd: str, name: str, status: i32) -> bool uses /proc:exec, /io/stderr:wo {
+    let args: [4]str = ["-i", "PATH=", compiler, cmd]
+    var n: usize
+    let rc = run("/usr/bin/env", args, request.data[0..request.len], &mut n)
+    return compare(name, rc, n, status)
+}
+
+var hello: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"
+var lspHello: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentSymbolProvider\":true,\"hoverProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"kudac-lsp\",\"version\":\"0.9.0-dev\"}}}"
+var goodbye: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}"
+var lspGoodbye: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}"
+var leave: str = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"
+var tooLarge: str = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32602,\"message\":\"Invalid or oversized params\"}}"
+
+func finish() {
+    request.frame(goodbye)
+    request.frame(leave)
+    reply.frame(lspGoodbye)
+}
+
+func lspLifecycle(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
+    request.frame(hello)
+    request.frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    reply.frame(lspHello)
+    finish()
+    if !serve(compiler, "lsp", "initialize, shutdown and exit", 0) { return false }
+    // Ending the input is not an orderly exit, with or without a shutdown.
+    if !serve(compiler, "lsp", "empty input", 1) { return false }
+    request.frame(hello)
+    reply.frame(lspHello)
+    if !serve(compiler, "lsp", "end of input after initialize", 1) { return false }
+    request.frame(goodbye)
+    reply.frame(lspGoodbye)
+    if !serve(compiler, "lsp", "end of input after shutdown", 1) { return false }
+    request.header(hello.len)
+    request.add(hello[0..20].as_str())
+    if !serve(compiler, "lsp", "end of input inside a message", 1) { return false }
+    request.frame(leave)
+    request.frame(hello)
+    return serve(compiler, "lsp", "exit without shutdown", 1)
+}
+
+func lspDocument(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
+    // The second declaration is on line 3, counted from zero.
+    request.frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///p.kd\",\"text\":\"pkg p\\nstruct Pair { x: i32, }\\n\\nstruct Pair { y: i32, }\\n\"}}}")
+    reply.frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p.kd\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":3,\"character\":7},\"end\":{\"line\":3,\"character\":11}},\"source\":\"kudac\",\"severity\":1,\"code\":\"KD2001\",\"message\":\"Duplicate declaration\"}]}}")
+    request.frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///p.kd\"},\"contentChanges\":[{\"text\":\"pkg p\\nfunc sum(x: i32) -> i32 { return x }\\n\"}]}}")
+    reply.frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p.kd\",\"diagnostics\":[]}}")
+    request.frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///p.kd\"},\"position\":{\"line\":1,\"character\":6}}}")
+    reply.frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"func sum(x: i32) -> i32\"}}}")
+    request.frame("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///p.kd\"}}}")
+    reply.frame("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":[{\"name\":\"sum\",\"kind\":12,\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":36}},\"selectionRange\":{\"start\":{\"line\":1,\"character\":5},\"end\":{\"line\":1,\"character\":8}}}]}")
+    request.frame("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///p.kd\"}}}")
+    reply.frame("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":2,\"character\":0}},\"newText\":\"pkg p\\n\\nfunc sum(x: i32) -> i32 {\\n    return x\\n}\\n\"}]}")
+    request.frame("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/rename\"}")
+    reply.frame("{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+    finish()
+    return serve(compiler, "lsp", "document requests", 0)
+}
+
+// A request of n bytes with a member that no handler reads.
+func padded(n: usize) {
+    let head = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"unknown\",\"pad\":\""
+    request.add(head)
+    request.fill(120, n - head.len - 2)
+    request.add("\"}")
+}
+
+func lspLimits(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
+    request.header(65536)
+    padded(65536)
+    reply.frame("{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+    request.header(65537)
+    padded(65537)
+    reply.frame(tooLarge)
+    // The next message is still read from its first byte.
+    request.frame(hello)
+    reply.frame(lspHello)
+    request.add("Content-Length: x\r\n\r\n")
+    reply.frame("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
+    finish()
+    return serve(compiler, "lsp", "message size limit", 0)
+}
+
+func mcp(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
+    request.line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    reply.line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"kudac-mcp\",\"version\":\"0.9.0-dev\"},\"instructions\":\"Call kuda_api (topic='sugar','fmt','syntax','capabilities','errors','modules') for Kuda 0.13 idioms and formatter usage, and kuda_fmt to format .kd source.\"}}")
+    request.line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    request.line("\r")
+    request.line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\r")
+    reply.add("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[")
+    let tools: [5]str = ["kuda_check", "kuda_lint", "kuda_fmt", "kuda_verify", "kuda_symbols"]
+    for tool in tools {
+        reply.add("{\"name\":\"")
+        reply.add(tool)
+        reply.add("\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"}},\"required\":[\"source\"]}},")
+    }
+    reply.line("{\"name\":\"kuda_api\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"}}}}]}}")
+    request.line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"kuda_check\",\"arguments\":{\"source\":\"pkg p\\nfunc one() -> i32 {}\\n\"}}}")
+    reply.line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"ok\\\":false,\\\"parse_ok\\\":true,\\\"ast_ok\\\":true,\\\"sema_ok\\\":false,\\\"errors\\\":1,\\\"diagnostics\\\":[{\\\"code\\\":\\\"KD2016\\\",\\\"offset\\\":11,\\\"line\\\":2}]}\"}],\"isError\":true}}")
+    padded(65537)
+    request.add("\n")
+    reply.line(tooLarge)
+    // The end of the input also ends the last line.
+    request.add("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"kuda_fmt\",\"arguments\":{\"source\":\"pkg p\\nfunc one()->i32{return 1}\\n\"}}}")
+    reply.line("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pkg p\\n\\nfunc one() -> i32 {\\n    return 1\\n}\\n\"}],\"isError\":false}}")
+    return serve(compiler, "mcp", "requests until end of input", 0) && serve(compiler, "mcp", "empty input", 0)
+}
+
+func write(path: str, data: []u8) -> bool uses /fs:rw {
+    let res = fs.write_file(path, data)
+    return res.err == 0 && res.val == data.len
+}
+
+// The client sends one message and the start of a second one. It sends the
+// rest only after the first reply arrives, and then closes the pipe. A
+// server that waits for bytes beyond the current message never answers, and
+// `timeout` ends it with status 124.
+func live(compiler: str, tmp: str, cmd: str, split: usize) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    var ab: [1024]u8
+    var bb: [1024]u8
+    let first = j2(ab, tmp, "/first")
+    let rest = j2(bb, tmp, "/rest")
+    if !write(first, request.data[0..split]) || !write(rest, request.data[split..request.len]) { return false }
+    let client = "cd \"$1\" && rm -f pipe && mkfifo pipe && { cat first; IFS= read -r line; printf '%s\\n' \"$line\" >&2; cat rest; exec cat >&2; } <pipe | timeout 10 \"$2\" \"$3\" >pipe"
+    let args: [6]str = ["-c", client, "client", tmp, compiler, cmd]
+    var n: usize
+    let rc = run("/bin/sh", args, b"", &mut n)
+    return compare("replies on an open pipe", rc, n, 0)
+}
+
+func pipes(compiler: str, tmp: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    // Split the second message inside its header, then inside its body.
+    let cuts: [2]usize = [9, 30]
+    for cut in cuts {
+        request.frame(hello)
+        let split = request.len + cut
+        reply.frame(lspHello)
+        finish()
+        if !live(compiler, tmp, "lsp", split) { return false }
+    }
+    request.line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
+    reply.line("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+    let split = request.len + 12
+    request.line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")
+    reply.line("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+    return live(compiler, tmp, "mcp", split)
+}
+
+func options(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
+    let cmds: [2]str = ["lsp", "mcp"]
+    for cmd in cmds {
+        let args: [3]str = [cmd, "--root", "."]
+        reply.add("usage: kuda ")
+        reply.add(cmd)
+        reply.add(" (no options: requests on standard input, replies on standard output)\n")
+        var n: usize
+        let rc = run(compiler, args, b"", &mut n)
+        if !compare("unsupported option", rc, n, 2) { return false }
+    }
+    return true
+}
+
+func suite(tmp: str, compiler: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !lspLifecycle(compiler) { return false }
+    println("PASS lsp initialize, shutdown, exit and end of input")
+    if !lspDocument(compiler) { return false }
+    println("PASS lsp diagnostics, hover, symbols, formatting and unknown methods")
+    if !lspLimits(compiler) { return false }
+    println("PASS lsp messages at and above 65536 bytes and malformed headers")
+    if !mcp(compiler) { return false }
+    println("PASS mcp initialize, tools/list, tools/call, long lines and end of input")
+    if !pipes(compiler, tmp) { return false }
+    println("PASS replies on an open pipe and messages split across writes")
+    if !options(compiler) { return false }
+    println("PASS unsupported options")
+    return true
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_native_serve path-to-compiler")
+        return 2
+    }
+    let mk: [3]str = ["-d", "-t", "kudac-serve.XXXXXXXX"]
+    var name: [1024]u8
+    var n: usize
+    if run("/usr/bin/mktemp", mk, b"", &mut n) != 0 || n < 2 || n > 950 || got[n - 1] != 10 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    let tmp = j2(name, got[0..n - 1].as_str(), "")
+    let ok = suite(tmp, os.argv(1))
+    let cleanup: [3]str = ["-rf", "--", tmp]
+    if run("/bin/rm", cleanup, b"", &mut n) != 0 || !ok {
+        eprintln("FAIL native server suite")
+        return 1
+    }
+    return 0
+}
