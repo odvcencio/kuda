@@ -289,8 +289,9 @@ and results except where indicated. Bias pointers may be null.
 
 Use `kuda run scripts/ptx_readout.kd` for expert caching, routing,
 projection and readout on SM 7.5 or later. The module exports 18
-kernels. Pass device pointers before the 32-bit dimensions. Keep
-element counts within signed 32-bit range.
+kernels. Keep element counts within signed 32-bit range. Pass device
+pointers before the 32-bit dimensions except for the final control
+pointer in `kd_q4_decode_plan`.
 
 - `kd_expert_sum4` takes expert rows, coefficients, output, optional
   shared-expert bias, width and row count. Use 32 threads per block
