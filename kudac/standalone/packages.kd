@@ -5,6 +5,8 @@ import kudac
 var first: [256]usize
 var last: [256]usize
 var module: [256]usize
+var ownerNode: [256]u32
+var loadingNode: u32
 var library: [4194304]u8
 var tablePath: str
 var libSize: usize
@@ -33,10 +35,12 @@ func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
         npkg = npkg+1
         ns = npkg
         packages[ns] = pos-1
+        if !builtin { ownerNode[ns] = loadingNode }
     }
     module[unitCount] = ns
     trusted[unitCount] = builtin
     if !builtin && ns != 0 {
+        if ownerNode[ns] != loadingNode { problem("KD5011 conflicting package names") }
         for u in 1..unitCount {
             if trusted[u] && module[u] == ns { problem("cannot extend bundled package") }
         }
@@ -52,7 +56,7 @@ func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
 func loadSource(path: str) uses /fs:rw {
     let start = filled
     readSource(path)
-    if useManifest && !kudac.IncludeSource(path,storage[start..filled]) { problem("manifest input capacity") }
+    if useManifest && !checkingImports && !kudac.IncludeSource(path,storage[start..filled],loadingNode) { problem("manifest input capacity") }
     if filled-start >= 2 && storage[start] == 35 && storage[start+1] == 33 {
         let prefix = b"pkg main"
         var i = start
@@ -247,7 +251,7 @@ func runFile(file: str, runArgs: []str) -> i32 uses /fs:rw, /proc:exec, /io/stdo
     unpack("")
     baseDir = project(file)
     useManifest = fs.exists(join(baseDir,"/","kuda.toml"))
-    if useManifest { kudac.TrackLock(fs.exists(join(baseDir,"/","kuda.lock"))) }
+    if useManifest && kudac.PrepareBuild(baseDir,fs.exists(join(baseDir,"/","kuda.lock"))) != 0 { return 2 }
     if suffix(file,".kd") { loadSource(file) }
     else { directory(file) }
     resolve()
@@ -277,50 +281,134 @@ func runFile(file: str, runArgs: []str) -> i32 uses /fs:rw, /proc:exec, /io/stdo
     }
     return rc.val
 }
+func sourcePath(path: str) -> str {
+    var start: usize = 0
+    while start+1 < path.len && path[start] == 46 && path[start+1] == 47 { start = start+2 }
+    return str.slice(path,start,path.len)
+}
+func checkInternal(at: usize,base: str,sub: str,node: u32,from: u32) {
+    let file = sourcePath(unitName[tokens[at].unit])
+    var start: usize = 0
+    for i in 0..sub.len+1 {
+        if i < sub.len && sub[i] != 47 { continue }
+        if str.slice(sub,start,i) == "internal" {
+            let parentDir = sourcePath(join(base,"",str.slice(sub,0,start)))
+            if node != from || !file.starts_with(parentDir) {
+                errorAt(at,"KD5004 import outside internal package parent")
+            }
+        }
+        start = i+1
+    }
+}
+// An import maps to a manifest node and a package inside that module.
+// Reject collisions before binding a same-named package from another tree.
 func resolveImport(ns: usize) uses /fs:rw {
-    var pkgName = ""
+    let at = pos
+    let from = ownerNode[ns]
+    var node = from
+    var prefix = ""
     var name = ""
-    let start = written
+    var mapped = false
+    var path = ""
+    var sub = ""
     if tokens[pos].kind == 3 {
         let q = word()
         pos = pos+1
-        let qb = q.bytes()
-        if qb.len == 0 { errorAt(pos-1,"empty import path") }
-        appendText(baseDir)
-        appendByte(47)
-        appendText(q)
-        var lastSlash: usize = 0
-        for i in 0..qb.len {
-            if qb[i] == 47 { lastSlash = i+1 }
+        if !kudac.ValidImport(q) { errorAt(at,"KD5003 invalid import path") }
+        var start: usize = 0
+        for i in 0..q.len+1 {
+            if i == q.len || q[i] == 47 {
+                if start == 0 { prefix = str.slice(q,0,i) }
+                name = str.slice(q,start,i)
+                if useManifest && !trusted[tokens[at].unit] {
+                    let id = kudac.ImportNode(from,str.slice(q,0,i))
+                    if id > 0 {
+                        node = id-1
+                        mapped = true
+                        sub = str.slice(q,i,q.len)
+                    }
+                }
+                start = i+1
+            }
         }
-        if lastSlash > 0 { pkgName = qb[0..lastSlash-1].as_str() }
-        name = qb[lastSlash..qb.len].as_str()
+        if !mapped { sub = join("/","",q) }
     } else {
-        pkgName = ident()
-        appendText(baseDir)
-        name = pkgName
+        prefix = ident()
+        name = prefix
+        if useManifest && !trusted[tokens[at].unit] {
+            let id = kudac.ImportNode(from,prefix)
+            if id > 0 { node = id-1; mapped = true }
+        }
+        let start = written
         while take(".") {
             name = ident()
             appendByte(47)
             appendText(name)
         }
+        sub = spellings[start..written].as_str()
     }
     let saved = pos
+    let builtin = prefix == "std" || prefix == "x"
     var other = packageID(name)
-    if other == 0 {
+    if other == 0 && (builtin || !mapped) {
         unpack(name)
         pos = saved
         other = packageID(name)
     }
+    if builtin && (other == 0 || !trusted[tokens[packages[other]].unit]) {
+        errorAt(at,"KD5002 unavailable import")
+    }
+    if !builtin && (mapped || other == 0) {
+        if !mapped && sub == "" { errorAt(at,"KD5003 unavailable import") }
+        var base = baseDir
+        if useManifest {
+            base = kudac.ImportDir(node)
+            let srcDir = join(base,"/","src")
+            if fs.exists(srcDir) { base = srcDir }
+        }
+        checkInternal(at,base,sub,node,from)
+        path = join(base,"",sub)
+        if other != 0 && other != ns && !trusted[tokens[packages[other]].unit] {
+            let loaded = parent(unitName[tokens[packages[other]].unit])
+            if sourcePath(loaded) != sourcePath(path) { errorAt(at,"KD5011 conflicting package paths") }
+        }
+    }
     if other == 0 {
-        if name == pkgName || pkgName == "std" || pkgName == "x" { errorAt(pos-1,"unavailable import") }
-        directory(spellings[start..written].as_str())
+        if !fs.exists(path) { errorAt(at,"KD5003 imported package path not found") }
+        loadingNode = node
+        directory(path)
         pos = saved
         other = packageID(name)
-        if other == 0 { errorAt(pos-1,"import package mismatch") }
+        if other == 0 { errorAt(at,"KD5003 import package mismatch") }
     }
     if other == systemNS || other == netNS { problem("private runtime module") }
+    if !trusted[tokens[packages[other]].unit] && ownerNode[other] != node {
+        errorAt(at,"KD5011 ambiguous imported package")
+    }
     imports[ns*256+other] = true
+}
+
+// Stable Kahn traversal over the source graph, independent of manifest
+// dependencies. A cycle can exist entirely inside one module.
+func sourceOrder() {
+    var degree: [256]usize
+    var done: [256]bool
+    for i in 1..npkg+1 {
+        for j in 1..npkg+1 {
+            if imports[i*256+j] { degree[i] = degree[i]+1 }
+        }
+    }
+    for step in 0..npkg {
+        var next: usize = 0
+        for i in 1..npkg+1 {
+            if !done[i] && degree[i] == 0 { next = i; break }
+        }
+        if next == 0 { errorAt(packages[root],"KD5001 circular package imports") }
+        done[next] = true
+        for j in 1..npkg+1 {
+            if imports[j*256+next] { degree[j] = degree[j]-1 }
+        }
+    }
 }
 func resolve() uses /fs:rw {
     var u: usize = 1
@@ -338,9 +426,46 @@ func resolve() uses /fs:rw {
         first[u] = pos
         u = u+1
     }
+    sourceOrder()
 }
-func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+// Keep parse errors ahead of graph errors. Use the same native import
+// resolver as build, then check the original input slice without appending
+// dependency sources to the caller's scope.
+func checkDirectory(path: str,cmd: str,json: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    baseDir = project(path)
+    useManifest = fs.exists(join(baseDir,"/","kuda.toml"))
+    if useManifest {
+        let status = kudac.CheckManifest(baseDir,baseDir,json,false)
+        if status != 0 { return status }
+    }
+    checkingPackage = true
+    directory(path)
+    checkingPackage = false
+    let raw = storage[0..filled]
+    let files = checkFiles[0..checkCount]
+    let ends = checkEnds[0..checkCount]
+    let rc = kudac.CheckPackage("headers",raw,files,ends,json)
+    if rc != 0 { return rc }
+    if kudac.HasImports() {
+        checkingImports = true
+        importJson = json
+        embeddedLibrary()
+        unpack("")
+        var start: usize = 0
+        for i in 0..files.len {
+            registerUnit(files[i],start,ends[i],false)
+            start = ends[i]
+        }
+        resolve()
+        checkingImports = false
+    }
+    return kudac.CheckPackage(cmd,raw,files,ends,json)
+}
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro {
     arm64 = os.arm64()
+    if !kudac.ConfigureModules(os.env("KUDA_MOD_CACHE") ?? "",os.env("XDG_CACHE_HOME") ?? "",os.env("HOME") ?? "",os.env("KUDA_REPLACE") ?? "") {
+        problem("KD5012 module settings exceed capacity")
+    }
     let argc = os.argc()
     // The compiler always runs its own driver. An adjacent executable
     // cannot change the meaning of a build or intercept user arguments.
@@ -396,13 +521,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         }
         if !suffix(path,".kd") && !suffix(prev,".kd") && !path.starts_with("-") && (argc == 3 || (argc == 4 && (os.argv(2) == "--json" || os.argv(2) == "--no-cache")) || (argc == 5 && isJson)) {
             if suffix(path,".toml") { return kudac.CheckManifest(path,parent(path),isJson,true) }
-            if fs.exists(join(path,"/","kuda.toml")) {
-                let status = kudac.CheckManifest(path,path,isJson,false)
-                if status != 0 { return status }
-            }
-            checkingPackage = true
-            directory(path)
-            return kudac.CheckPackage(os.argv(1),storage[0..filled],checkFiles[0..checkCount],checkEnds[0..checkCount],isJson)
+            return checkDirectory(path,os.argv(1),isJson)
         }
     }
     if argc == 3 && os.argv(1) == "pkg" {
@@ -476,7 +595,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
     unpack("")
     baseDir = project(os.argv(source[0]))
     useManifest = fs.exists(join(baseDir,"/","kuda.toml"))
-    if useManifest { kudac.TrackLock(fs.exists(join(baseDir,"/","kuda.lock"))) }
+    if useManifest && kudac.PrepareBuild(baseDir,fs.exists(join(baseDir,"/","kuda.lock"))) != 0 { return 2 }
     for i in 0..n {
         let path = os.argv(source[i])
         if suffix(path,".kd") { loadSource(path) }

@@ -1,0 +1,170 @@
+pkg kudac
+
+// Use one graph for manifest validation and native source loading. Each
+// module is identified by its graph node. Names are resolved in the
+// importing module, never by searching unrelated directories.
+var cli_cache: CliSpan
+var cli_env_replace: CliSpan
+var cli_preparing: bool
+var cli_indexed: bool
+var cli_manifest_hash: [1024]u32
+var cli_dep_version: [1024]CliSpan
+var cli_dep_module: [1024]CliSpan
+var cli_module: [128]CliSpan
+var cli_expected_module: [128]CliSpan
+var cli_expected_version: [128]CliSpan
+var cli_root_keys: [128]CliSpan
+var cli_root_values: [128]CliSpan
+var cli_root_overrides: usize
+
+func ConfigureModules(cache: str,xdg: str,home: str,replacements: str) -> bool {
+    if cache != "" { cli_cache = cli_store(cache,"","") }
+    else if xdg != "" { cli_cache = cli_store(xdg,"/kuda/mod","") }
+    else if home != "" { cli_cache = cli_store(home,"/.cache/kuda/mod","") }
+    else { cli_cache = cli_store(".kuda/mod","","") }
+    cli_env_replace = cli_store(replacements,"","")
+    return cli_cache.size != 0 && (replacements == "" || cli_env_replace.size != 0)
+}
+
+func module_component(s: str,path: bool) -> bool {
+    var start: usize = 0
+    for i in 0..s.len+1 {
+        if i == s.len || s[i] == 47 {
+            if i == start || (!path && i != s.len) { return false }
+            let segment = str.slice(s,start,i)
+            if segment == "." || segment == ".." { return false }
+            start = i+1
+        } else if s[i] <= 32 || s[i] == 92 || s[i] == 64 || s[i] == 58 { return false }
+    }
+    return true
+}
+
+func module_override(src: []u8,alias: str,mod: str) -> str {
+    let pairs = cli_string(cli_env_replace)
+    var first: usize = 0
+    while first < pairs.len {
+        var end = first
+        while end < pairs.len && pairs[end] != 44 { end = end+1 }
+        var eq = first
+        while eq < end && pairs[eq] != 61 { eq = eq+1 }
+        if eq < end {
+            let key = fl_word(pairs,first,eq)
+            let value = fl_word(pairs,eq+1,end)
+            if value != "" && (key == alias || (mod != "" && key == mod)) { return value }
+        }
+        first = end+1
+    }
+    for i in 0..g_pkg_override_count {
+        let k = g_pkg_override_keys[i]
+        let key = src[k.st..k.en].as_str()
+        if key == alias || (mod != "" && key == mod) {
+            let v = g_pkg_override_paths[i]
+            return src[v.st..v.en].as_str()
+        }
+    }
+    for i in 0..cli_root_overrides {
+        let key = cli_string(cli_root_keys[i])
+        if key == alias || (mod != "" && key == mod) { return cli_string(cli_root_values[i]) }
+    }
+    return ""
+}
+
+func module_directory(src: []u8,id: u32,i: u32,edge: u32) -> u32 uses /fs:ro {
+    let alias = cli_string(cli_dep_name[edge])
+    var path = src[pkg_dep_path_start(i)..pkg_dep_path_end(i)].as_str()
+    let version = src[pkg_dep_ver_start(i)..pkg_dep_ver_end(i)].as_str()
+    var mod = ""
+    if g_pkg_dep_module[i] {
+        mod = path
+        if !module_component(mod,true) || !module_component(version,false) { return 5003 }
+        cli_dep_module[edge] = cli_store(mod,"","")
+        if cli_dep_module[edge].size == 0 { return PKG_ERR_OVERFLOW }
+    }
+    let replace = module_override(src,alias,mod)
+    if replace != "" { path = replace }
+    else if mod != "" {
+        // Offline resolution only. Never fall back to an unversioned
+        // source path when the requested cache entry is absent.
+        let suffix = cli_join(mod,"@",version)
+        if suffix == "" { return PKG_ERR_OVERFLOW }
+        let cache = cli_string(cli_cache)
+        for n in 0..2 {
+            var prefix = "/private/"
+            if n == 1 { prefix = "/" }
+            let dir = cli_join(cache,prefix,suffix)
+            let file = cli_join(dir,"/kuda.toml","")
+            if dir == "" || file == "" { return PKG_ERR_OVERFLOW }
+            if fs.exists(file) {
+                cli_dep_dir[edge] = cli_store(dir,"/","")
+                cli_dep_version[edge] = cli_store(version,"","")
+                if cli_dep_dir[edge].size == 0 || cli_dep_version[edge].size == 0 { return PKG_ERR_OVERFLOW }
+                return PKG_OK
+            }
+        }
+        return 5014
+    }
+    if path != "" {
+        var base = cli_string(cli_dirs[id])
+        if path[0] == 47 { base = "" }
+        cli_dep_dir[edge] = cli_store(base,path,"/")
+        if cli_dep_dir[edge].size == 0 { return PKG_ERR_OVERFLOW }
+    }
+    return PKG_OK
+}
+func module_version(s: str) -> str {
+    if s.len > 0 && s[0] == 118 { return str.slice(s,1,s.len) }
+    return s
+}
+
+func module_declaration(src: []u8,m: ManifestSummary,id: u32) -> u32 {
+    let mod = src[g_pkg_module_start..g_pkg_module_end].as_str()
+    cli_module[id] = cli_store(mod,"","")
+    if mod != "" && cli_module[id].size == 0 { return PKG_ERR_OVERFLOW }
+    if cli_expected_version[id].size != 0 {
+        let version = src[m.version_start..m.version_end].as_str()
+        if cli_string(cli_expected_module[id]) != mod || module_version(version) != module_version(cli_string(cli_expected_version[id])) { return 5014 }
+    }
+    if id == 0 {
+        for i in 0..g_pkg_override_count {
+            let key = g_pkg_override_keys[i]
+            let value = g_pkg_override_paths[i]
+            cli_root_keys[i] = cli_store(src[key.st..key.en].as_str(),"","")
+            cli_root_values[i] = cli_store(src[value.st..value.en].as_str(),"","")
+            if cli_root_keys[i].size == 0 || cli_root_values[i].size == 0 { return PKG_ERR_OVERFLOW }
+        }
+        cli_root_overrides = g_pkg_override_count
+    }
+    return PKG_OK
+}
+
+// The second pass checks exactly the manifests that selected the inputs.
+func module_unchanged(id: u32,raw: []u8) -> bool {
+    pkg_sha256_compute(raw)
+    for j in 0..8 {
+        let digest = pkg_sha_word(j as u32)
+        if cli_indexed && cli_manifest_hash[id*8+j] != digest { return false }
+        cli_manifest_hash[id*8+j] = digest
+    }
+    return true
+}
+func PrepareBuild(dir: str,locked: bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    cli_track_lock = locked
+    cli_preparing = true
+    let rc = InspectManifest(dir,dir,true)
+    cli_preparing = false
+    cli_indexed = rc == 0
+    return rc
+}
+func ImportNode(id: u32,alias: str) -> u32 {
+    if cli_string(cli_names[id]) == alias || cli_string(cli_module[id]) == alias { return id+1 }
+    for e in 0..cli_edges {
+        if cli_parent[e] != id { continue }
+        if cli_string(cli_dep_name[e]) == alias || cli_string(cli_dep_module[e]) == alias { return cli_dep[e]+1 }
+    }
+    return 0
+}
+func ImportDir(id: u32) -> str {
+    let dir = cli_string(cli_dirs[id])
+    return str.slice(dir,0,dir.len-1)
+}
+func ValidImport(s: str) -> bool { return module_component(s,true) }

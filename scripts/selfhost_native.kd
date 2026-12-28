@@ -206,6 +206,136 @@ func lockedCase(seed: str,name: str,source: str,policy: str,drift: bool,marker: 
     assert(fs.exists(exe) == (marker == ""))
 }
 
+// Exercise module selection using distinct return values. All children
+// get an empty PATH and a private cache populated by these fixtures.
+func importCase(seed: str,name: str,config: str,source: str,extra: str,want: i32,marker: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let dir = cat(output,cat("/modules/",name))
+    mkdir(dir)
+    let base = "[package]\nname=\"app\"\nversion=\"1.0.0\"\n"
+    save(cat(dir,"/kuda.toml"),cat(base,config).bytes())?
+    save(cat(dir,"/main.kd"),source.bytes())?
+    if extra != "" { save(cat(dir,"/more.kd"),extra.bytes())? }
+    let exe = cat(dir,"/program")
+    let cache = cat("KUDA_MOD_CACHE=",cat(output,"/modules/cache"))
+    var env = "KUDA_REPLACE="
+    if name == "env" { env = "KUDA_REPLACE=other=../unused,helper=../local" }
+    var args: [9]str = ["-i","PATH=",cache,env,seed,"build","-o",exe,dir]
+    var size: usize
+    let status = proc.run("/usr/bin/env",args,b"",captured,&mut size,12000)?
+    if marker != "" {
+        if status != 2 || fs.exists(exe) || !str.contains(captured[0..size].as_str(),marker) {
+            eprintln("build {} expected {}, got {} {}",name,marker,status,captured[0..size].as_str())
+            fail 22
+        }
+        return
+    }
+    if status != 0 { eprintln("{} build failed {}",name,captured[0..size].as_str()); fail 22 }
+    var runArgs: [3]str = ["-i","PATH=",exe]
+    let value = proc.run("/usr/bin/env",runArgs,b"",captured,&mut size,12000)?
+    assert(value == want)
+    for j in 0..3 {
+        args[5] = "pkg"
+        if j == 1 { args[5] = "check" }
+        if j == 2 { args[5] = "verify" }
+        args[6] = dir
+        let rc = proc.run("/usr/bin/env",args[0..7],b"",captured,&mut size,12000)?
+        if rc != 0 { eprintln("{} {} failed {}",name,args[5],captured[0..size].as_str()); fail 22 }
+    }
+}
+func lockEntry(name: str,dir: str,file: str) -> str uses /proc:exec, /io/stderr:wo {
+    var digest: [2]str = ["sha256sum",cat(dir,"/kuda.toml")]
+    run(digest)
+    let manifestHash = cat(captured[0..64].as_str(),"")
+    digest[1] = cat(dir,cat("/",file))
+    run(digest)
+    let fileHash = cat(captured[0..64].as_str(),"")
+    let a = cat("\n[[package]]\nname = \"",cat(name,"\"\nversion = \"1.0.0\"\nmanifest_sha256 = \""))
+    let b = cat(manifestHash,"\"\n[package.sources]\n\"")
+    return cat(cat(a,b),cat(file,cat("\" = \"",cat(fileHash,"\"\n"))))
+}
+
+func checkPinnedModule(seed: str,parent: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let app = cat(parent,"/pinned")
+    let dep = cat(parent,"/dep")
+    mkdir(app)
+    mkdir(dep)
+    save(cat(app,"/kuda.toml"),b"[package]\nname=\"app\"\nversion=\"1.0.0\"\n[dependencies]\ndep={path=\"../dep\"}\n")?
+    save(cat(dep,"/kuda.toml"),b"[package]\nname=\"dep\"\nversion=\"1.0.0\"\n")?
+    save(cat(app,"/main.kd"),b"pkg app\nimport dep\nfunc main() -> i32 { return dep.F() }\n")?
+    save(cat(dep,"/a.kd"),b"pkg dep\nfunc F() -> i32 { return 7 }\n")?
+    let rootRow = lockEntry("app",app,"main.kd")
+    let depRow = lockEntry("dep",dep,"a.kd")
+    save(cat(app,"/kuda.lock"),cat("version = 2",cat(rootRow,depRow)).bytes())?
+    for pass in 0..2 {
+        var exe = cat(app,"/good")
+        if pass == 1 {
+            save(cat(dep,"/b.kd"),b"pkg dep\nfunc Other() {}\n")?
+            exe = cat(app,"/bad")
+        }
+        for i in 0..4 {
+            var args: [4]str = ["pkg",app,"",""]
+            var count: usize = 2
+            if i == 1 { args[0] = "check" }
+            if i == 2 { args[0] = "verify" }
+            if i == 3 { args[0] = "build";args[1] = "-o";args[2] = exe;args[3] = app;count = 4 }
+            var size: usize
+            let rc = proc.run(seed,args[0..count],b"",captured,&mut size,12000)?
+            if pass == 0 { assert(rc == 0) }
+            else { assert(rc != 0 && str.contains(captured[0..size].as_str(),"KD5010")) }
+        }
+        assert(fs.exists(exe) == (pass == 0))
+    }
+}
+
+func checkModules(seed: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let parent = cat(output,"/modules")
+    mkdir(parent)
+    mkdir(cat(parent,"/cache"))
+    mkdir(cat(parent,"/cache/acme.test"))
+    let cache = cat(parent,"/cache/acme.test/lib@v1.0.0")
+    let local = cat(parent,"/local")
+    mkdir(cache)
+    mkdir(local)
+    let meta = b"[package]\nname=\"helper\"\nmodule=\"acme.test/lib\"\nversion=\"1.0.0\"\n"
+    save(cat(cache,"/kuda.toml"),meta)?
+    save(cat(local,"/kuda.toml"),meta)?
+    save(cat(cache,"/value.kd"),b"pkg helper\nfunc Value()->i32 { return 31 }\n")?
+    save(cat(local,"/value.kd"),b"pkg helper\nfunc Value()->i32 { return 17 }\n")?
+    let dep = "[dependencies]\nhelper = \"acme.test/lib@v1.0.0\"\n"
+    let src = "pkg app\nimport helper\nfunc main()->i32 { return helper.Value() }\n"
+    importCase(seed,"version",dep,src,"",31,"")?
+    importCase(seed,"env",dep,src,"",17,"")?
+    importCase(seed,"path","[dependencies]\nhelper = {path=\"../local\"}\n",src,"",17,"")?
+    importCase(seed,"replace",cat(dep,"[replace]\n\"acme.test/lib\" = \"../local\"\n"),src,"",17,"")?
+    importCase(seed,"miss","[dependencies]\nhelper = \"acme.test/lib@v2.0.0\"\n",src,"",0,"KD5014")?
+    let inline = "[dependencies]\nhelper = { module=\"acme.test/lib\",version=\"v1.0.0\" }\n"
+    importCase(seed,"inline",inline,src,"",31,"")?
+    importCase(seed,"unsafe-version","[dependencies]\nhelper = \"acme.test/lib@../bad\"\n",src,"",0,"KD5003")?
+    let lib = cat(parent,"/nested")
+    mkdir(lib)
+    save(cat(lib,"/kuda.toml"),b"[package]\nname=\"helper\"\n[dependencies]\nleaf = {path=\"../leaf\"}\n")?
+    save(cat(lib,"/helper.kd"),b"pkg helper\nimport leaf\nfunc Value()->i32 { return leaf.Answer()-1 }\n")?
+    let leaf = cat(parent,"/leaf")
+    mkdir(leaf)
+    mkdir(cat(leaf,"/src"))
+    save(cat(leaf,"/kuda.toml"),b"[package]\nname=\"leaf\"\n")?
+    save(cat(leaf,"/src/value.kd"),b"pkg leaf\nfunc Answer()->i32 { return 43 }\n")?
+    importCase(seed,"indirect","[dependencies]\nhelper = {path=\"../nested\"}\n",src,"",42,"")?
+    save(cat(leaf,"/src/effect.kd"),b"pkg leaf\nfunc Effect() uses /net:rw {}\n")?
+    importCase(seed,"ceiling","[dependencies]\nhelper = {path=\"../nested\",pure=true}\n",src,"",0,"KD4305")?
+    mkdir(cat(local,"/internal"))
+    mkdir(cat(local,"/internal/hidden"))
+    save(cat(local,"/internal/hidden/lib.kd"),b"pkg hidden\nfunc Value()->i32 { return 4 }\n")?
+    let hidden = "pkg app\nimport helper.internal.hidden\nfunc main()->i32 { return hidden.Value() }\n"
+    importCase(seed,"internal","[dependencies]\nhelper = {path=\"../local\"}\n",hidden,"",0,"KD5004")?
+    checkPinnedModule(seed,parent)?
+    importCase(seed,"mixed","","pkg app\nfunc main(){}","pkg other\nfunc f(){}",0,"KD5005")?
+    importCase(seed,"cycle","","pkg app\nimport app\nfunc main(){}","",0,"KD5001")?
+    importCase(seed,"embedded","","pkg app\nimport std.no_such_lib\nfunc main(){}","",0,"KD5002")?
+    importCase(seed,"absent","","pkg app\nimport app.unknown\nfunc main(){}","",0,"KD5003")?
+    importCase(seed,"relative","","pkg app\nimport \"../local\"\nfunc main(){}","",0,"KD5003")?
+}
+
 func checkLocked(seed: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
     let plain = "pkg app\nfunc main() {}\n"
     let rawUse = "pkg app\nfunc main() uses /unsafe/raw:rw {}\n"
@@ -820,6 +950,7 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     diagnostic(four,"verify","/exec-readable.kd","pkg p\nfunc main() uses /fs:exec { let ok = fs.exists(\"x\") }",1,"KD4201")?
     reject(four,"/proc-build.kd","pkg p\nfunc main() uses /proc:rw { var argv: [1]str; let result = proc.spawn(\"none\",argv) }","KD4201")?
     checkCosts(four)?
+    checkModules(four)?
     checkLocked(four)?
     profileChecks(four)?
     reject(four,"/private.kd","pkg test\nimport system\nfunc main() {}","private runtime module")?
