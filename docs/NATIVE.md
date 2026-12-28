@@ -196,6 +196,78 @@ They cannot contain a slice into a function's storage. The Kuda-written
 compiler reserves up to 1 MiB for globals in these targets, rounding each
 variable's size up to a multiple of eight bytes.
 
+### Use wide integers, tuples and iterators on Linux
+
+With `kudac build --target=native` on `linux/amd64` or `linux/arm64`, you
+can combine two arrays in a single loop. This program prints `43`. The
+shorter array ends the zip, and the filter keeps only `2 * 20 + 3`.
+
+```kuda
+pkg pairs
+func main() {
+    let xs: [3]i32 = [1,2,3]
+    let ys: [2]i32 = [10,20]
+    let k: i32 = 3
+    let n = xs.iter().zip(ys).map(|pair| {
+        let (x,y) = pair;
+        x * y + k
+    }).filter(|x| x > 20).sum()
+    println(n)
+}
+```
+
+The compiler inlines local closures and keeps captured variables on the
+stack. Closures cannot escape their scope. The iterator chain uses no heap
+storage. Use `enumerate()` after a filter to number only the items that
+pass. Functions can return tuples of up to 16 fields. Destructure a tuple
+with `let (x,y) = pair` or read individual fields with `pair.f0` and `pair.f1`.
+
+For typed failures, declare a return type such as `u8 ! Bad`. Use `fail`
+with a unit, tuple or record variant. The `?` operator preserves the
+payload when propagating into a wider error set such as `i64 ! (Bad | Other)`.
+Use `match` to handle `Result.Ok(v)` and individual error variants.
+
+`i128` and `u128` use two 64-bit words, including in arguments and return
+values. Use the `i128` or `u128` suffix on large literals. Ordinary addition,
+subtraction and multiplication wrap. The `saturating_*` methods clamp the
+result. Overflow in `checked_*`, division by zero and out-of-range
+floating-point conversions to wide integers exit with status 70.
+
+Portable vectors such as `Vec<f32,4>` and `Vec<i32,4>` use scalar operations.
+Choose a power of two from 2 to 64 lanes, with at most 64 bytes per vector.
+Reductions such as `simd.reduce_add(v)` visit lanes in increasing index
+order, preserving the rounding order for floating-point sums. Stores
+require writable storage. Use constant lane indices for `simd.shuffle`.
+An active lane outside a slice exits with status 70.
+
+### Use typed stream grants on Linux
+
+Bind a capability interface to a schema entry with `@entry`. The opener
+checks the caller's `uses` permissions during lowering. For example,
+`Streams_open_stdout_as_Writer()?` requires write access to `/io/stdout`.
+Use `let child: Grant<Streams, Writer> = delegate(&parent)?` to delegate
+access. The child cannot expand the path, mode or set of verbs.
+
+A grant for `/io/stdin` can read into a mutable byte slice. Grants for
+`/io/stdout` and `/io/stderr` can write byte slices. Each call returns the
+number of bytes transferred. Invoking an authorized operation without a
+stream adapter returns error 13. Delegation beyond eight levels also
+returns 13.
+
+Revoking or closing a parent invalidates descendants, even if another
+grant reuses its slot. Using a stale handle returns error 9. Call `clunk`
+on each handle, including revoked handles, to release its slot. Lowering
+rejects named handles that are neither moved nor closed. The table holds
+256 handles. Opening or delegating when full returns error 28.
+
+The Linux native build supplies the built-in types for these features.
+The standalone `kudac check` command does not supply them. Run
+`kuda run scripts/test_kudac_native_v011.kd` and
+`kuda run scripts/test_kudac_native_io.kd` from the repository root.
+Both suites passed on Linux AMD64 with an empty `PATH` for the native
+compiler and its programs. The feature suite also verified ARM64 ELF64
+output. ARM64 execution was skipped because QEMU was unavailable.
+
 ### Inspect a model directory
 
 Use the native compiler to list sections before loading a model.
