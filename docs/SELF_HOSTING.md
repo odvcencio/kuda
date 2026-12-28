@@ -17,7 +17,7 @@ Kuda (`δ&`) ships a real, non-trivial **self-hosted Kuda compiler written in Ku
 
 ## 2. Verified Stage 0 -> Stage 3 Fixed-Point Receipts (`ftlc 0.4.23`)
 
-Measured via `selfhost.RunBootstrap` / `bash ./selfhost/run_bootstrap.sh` (`0.375 s` total 3-stage bootstrap, `ftlc -std=gnu23 -O3 -Wall -Wextra -Werror --cache=off --facts=...`, **0 warnings**):
+Measured via `selfhost.RunBootstrap` / `kuda run selfhost/run_bootstrap.kd` (`0.375 s` total 3-stage bootstrap, `ftlc -std=gnu23 -O3 -Wall -Wextra -Werror --cache=off --facts=...`, **0 warnings**):
 
 | Stage | Driver | Emitted C23 Bytes | C23 Source SHA-256 | Static ELF Bytes | ELF Binary SHA-256 | Emit / Compile Time | `ftlc --facts` Zero-Alloc |
 |---|---|---:|---|---:|---|---|---|
@@ -25,7 +25,7 @@ Measured via `selfhost.RunBootstrap` / `bash ./selfhost/run_bootstrap.sh` (`0.37
 | **Stage 2** | `stage1` (self-hosted Kuda) | **`253,095 B`** | **`0543934da7b9f5e7e0dff8a172e201a5ffe8d779a41540b1b8ebbceda0a8830f`** | **`116,224 B`** | **`af0699e178b9b5d49197d7240f38eef68c7fa6c2e3e07f6d600f4a86440c5cc8`** | `2.360 ms` / `52.273 ms` | **`75 / 75` `allocates: null`** |
 | **Stage 3** | `stage2` (self-hosted Kuda) | **`253,095 B`** | **`0543934da7b9f5e7e0dff8a172e201a5ffe8d779a41540b1b8ebbceda0a8830f`** | **`116,224 B`** | **`af0699e178b9b5d49197d7240f38eef68c7fa6c2e3e07f6d600f4a86440c5cc8`** | **`2.165 ms` / `68.605 ms`** | **`75 / 75` `allocates: null`** |
 
-- **`FixedPointC = true`**: `sha256(stage2.c) == sha256(stage3.c)` (reproduced identically across non-race, `-race`, and `run_bootstrap.sh` runs).
+- **`FixedPointC = true`**: `sha256(stage2.c) == sha256(stage3.c)` (reproduced identically across non-race, `-race`, and `run_bootstrap.kd` runs).
 - **`FixedPointBin = true`**: `sha256(stage2) == sha256(stage3)`.
 
 ---

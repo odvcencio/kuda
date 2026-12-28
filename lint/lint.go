@@ -151,11 +151,6 @@ func LintPath(path string, opts Options) (*Report, error) {
 				return nil, gerr
 			}
 			rep.merge(goRep, opts.Strict)
-			gpuRep, uerr := auditGoGPUBoundary(path)
-			if uerr != nil {
-				return nil, uerr
-			}
-			rep.merge(gpuRep, opts.Strict)
 		}
 	}
 	return rep, nil

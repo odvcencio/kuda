@@ -1,6 +1,6 @@
 # GoSX `scene3d` 3-Kernel Suite on Kuda (`bench/scene3d`)
 
-**Reproducible Benchmark & Parity Script**: `bash bench/scene3d/run_scene_bench.sh`
+**Reproducible Benchmark & Parity Script**: `kuda run bench/scene3d/run_scene_bench.kd`
 **Go Test & Race Suite**: `GOWORK=off CGO_ENABLED=0 go test ./bench/scene3d -count=1` and `GOWORK=off go test -race ./bench/scene3d -count=1`
 **Host**: Intel Core Ultra 9 285 (x86-64 Linux, AVX2 + FMA), Go `1.25.1`, Node `v26.12.1` (V8 `14.6.202.34-node.40`), `ftlc 0.4.23 (x64-linux)`, `zig cc 0.15.2` (`wasm32-freestanding + simd128`).
 
