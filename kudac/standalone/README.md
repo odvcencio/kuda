@@ -1049,7 +1049,7 @@ and nothing says how long a function takes.
 | `stack_bytes_max` | Stack of the deepest chain of calls that starts at this function, with those 8 or 16 bytes for each call. `unbounded` if the chain can contain a recursive call. |
 | `calls` | Functions that this function calls directly, each counted once. A function that is expanded at the call is not called: its code, its checks and its stack count for the function that contains it. |
 | `expanded` | `true` if every call of the function was expanded, so the function has no code of its own. Its `code_bytes` and `frame_bytes` are 0 and its `address` is `null`. See "Small functions expanded at their calls". |
-| `allocates` | Whether the function, or one that it calls, takes memory from the kernel at run time. The runtime of this compiler never does, so this is always `false`. |
+| `allocates` | Whether the function, or one that it calls, takes memory from the kernel at run time (`mmap`/`brk`) or opens/uses an `arena`. |
 | `uses_arena` | Whether the function, or one that it calls, opens an `arena` or takes memory from one. Arenas live in memory that the program has from the start. |
 | `system_calls` | Linux system calls that the function can reach, directly or through a function that it calls, when no check fails. |
 | `failure_calls` | What a failed check adds: `writev` for the message and `exit_group` to stop. |
@@ -1829,8 +1829,8 @@ title; it has no command.
   `not in the program` at the end. A generic function that nothing calls has
   the title `generic · not used in this package`. One with several instances
   shows its largest instance.
-- `arena memory` stands in place of `no allocation` for a function that uses
-  an arena.
+- `allocates (arena)` stands in place of `no allocation` for a function that
+  uses an arena.
 - The server compiles the folder of the document if all files in it name the
   same package and at most one has a `main`. Otherwise it compiles the document
   alone, as in a folder of scripts.
@@ -2920,11 +2920,11 @@ tree first and use the result as the seed.
 The largest package of this repository is the checker library, the files with
 `kudac=` in `kudac/standalone/native.libs`. A build of the compiler embeds them
 without a check. `scripts/test_kudac_capacity.kd` runs `kuda check` on them, as
-one package. The folder `kudac` itself does not pass `kuda check kudac`,
-because it holds more than that library. `main.kd` is the entry point of
-another program, so `main` is declared twice (`KD2001`). The function
-`cli_builtin_grammar` comes from `kudac/standalone/runtime/grammar.kd`, so its
-three calls are undefined names (`KD2002`).
+one package. The folder `kudac` itself now holds a single entry point
+(`cli_main.kd`) and reads `cli_embedded_grammar` (populated at startup by
+`kudac/standalone/runtime/grammar.kd`'s `LoadEmbeddedGrammar`), so
+`kuda check kudac` exits 0. (The earlier Stage-1 entry point moved to
+`selfhost/kudac_stage1_main.kd`.)
 
 ## Typed errors
 
