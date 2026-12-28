@@ -101,6 +101,27 @@ after a guard that exits for a zero divisor. More complex proofs and
 indirect calls remain incomplete. The verifier retains the concrete
 counterexample when one exists.
 
+Use `check` to test a declaration or an expression and `verify` to test
+the same program for concrete counterexamples. For instance, a velocity
+computed from metres divided by seconds can have the correct unit and
+still fail verification for a zero time interval.
+
+The checker compares named trait implementations and method signatures,
+checks direct type bounds at calls and rejects recursive value layouts.
+It checks fixed-width wire sizes and packed bit counts when the field
+sizes are known. For generic arrays it substitutes literal lengths and
+checks simple numeric preconditions on the declared structure.
+
+The constant evaluator checks integer arithmetic through 64 bits for
+literal expressions and previously defined constants. The unit checker
+tracks products, ratios and integer exponents of named units on type
+aliases and constants. It checks square roots for even exponents. This
+analysis is incomplete for inferred types and indirect calls.
+
+Checks for raw pointers, volatile memory, foreign calls and assembly use
+separate permission rows. A read grant for `/unsafe/mmio` permits a
+volatile load. It cannot authorize a raw pointer dereference.
+
 The checker, verifier and package build share safety checks. KD3006
 compares literal arena capacities and nested parallel groups with the
 declared limits. KD3007 detects conflicting direct access to a captured

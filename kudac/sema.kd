@@ -596,13 +596,17 @@ func sema_check_row(src: []u8, caller: u32) -> u32 {
                     sema_work[back] = target
                     back = back + 1
                 } else if !check {
+                    fl_decl_privileges(src,caller,target,sema_call_byte[ei])
                     sema_sym_uses_mask[caller] = sema_sym_uses_mask[caller] | sema_sym_uses_mask[target]
                 } else {
                     let first = sema_sym_cap_start[target]
                     let limit = first + sema_sym_cap_count[target]
                     for ri in first..limit {
+                        let code = fl_cap_code(src[sema_cap_path_st[ri]..sema_cap_path_en[ri]].as_str())
+                        if code != 0 && fl_attr(src,sema_sym_decl[target],"audited_unsafe") != AST_SYM_NONE { continue }
                         if !sema_caller_allows(src, caller, sema_cap_path_st[ri], sema_cap_path_en[ri], sema_cap_mode[ri]) {
-                            sema_push_diag(SEMA_DIAG_CAP_VIOLATION, SEMA_SEV_ERROR, sema_call_byte[ei], sema_sym_decl[caller])
+                            if code != 0 { sema_push_diag(code,SEMA_SEV_ERROR,sema_call_byte[ei],sema_sym_decl[caller]) }
+                            else { sema_push_diag(SEMA_DIAG_CAP_VIOLATION, SEMA_SEV_ERROR, sema_call_byte[ei], sema_sym_decl[caller]) }
                             errors = errors + 1
                         }
                     }
@@ -983,6 +987,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
             }
         }
         sema_push_diag(SEMA_DIAG_UNKNOWN_TYPE, SEMA_SEV_ERROR, name.st, di)
+        if ast_kind[di] == AST_DECL_ENUM { sema_push_diag(2203,SEMA_SEV_ERROR,name.st,di) }
     }
     if walk_overflow {
         g_sema_overflow = true
@@ -1115,7 +1120,7 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
         si = si + 1u32
     }
 
-    if !g_sema_overflow { fl_no_panic(src) }
+    if !g_sema_overflow { fl_no_panic(src); fl_float_modes(src) }
 
     // Pass 4: Validate direct and transitive capability requirements.
     si = 0u32
@@ -1538,6 +1543,7 @@ func sema_check_call(src: []u8, di: u32) {
     let target = sema_sym_decl[callee]
     if n-1 != (sema_formals[target] as usize) {
         sema_push_diag(2006,SEMA_SEV_ERROR,name.st,di)
+        sema_push_diag(2040,SEMA_SEV_ERROR,name.st,di)
         return
     }
     // Reject repeated direct borrows when one requires exclusive access.
@@ -1843,7 +1849,9 @@ func sema_local_call(src: []u8, name: ChildSpan) -> bool {
 }
 
 func sema_builtin_call(s: str) -> bool {
-    return s == "print" || s == "println" || s == "eprint" || s == "eprintln" ||
+    return s == "volatile_load" || s == "volatile_store" || s == "asm" ||
+           s.starts_with("volatile_load_") || s.starts_with("volatile_store_") ||
+           s == "print" || s == "println" || s == "eprint" || s == "eprintln" ||
            s == "assert" || s == "panic" || s == "trap" || s == "some" ||
            s == "is_some" || s == "is_none" || s == "unwrap_or" || s == "len" ||
            s == "sizeof" || s == "clunk" || s == "delegate" || s == "revoke" ||
@@ -2264,6 +2272,7 @@ func sema_handle_call(src: []u8, di: u32, n: usize) {
 // A binding carries the type declaration (one-based) and current FSM state.
 // The result field points to the declared error union, never to its spelling.
 struct FlowValue {
+    dim: u32,
     owner: u32,
     shape: u32,
     params: u32,
@@ -2393,6 +2402,10 @@ func fl_value(src: []u8,n: u32) -> FlowValue {
     var v: FlowValue
     v.shape = n
     let sym = fl_sym(n)
+    if fl_bases_used != 0 && sym == g_ssym_type_identifier {
+        let decl = fl_lookup_type(src,n)
+        if decl != AST_SYM_NONE { v.dim = fl_decl_units[decl] }
+    }
     if sym == g_sym_err_union || sym == fl_error { v.result = n }
     else {
         v.owner = fl_linear(src,n)
@@ -2427,7 +2440,13 @@ func fl_finish(first: usize) {
 func fl_read(src: []u8,n: u32,take: bool) -> FlowValue {
     var emptyValue: FlowValue
     let slot = fl_find(src,n)
-    if slot == fl_count { return emptyValue }
+    if slot == fl_count {
+        if fl_bases_used != 0 {
+            let id = fl_constant_slot(src,n)
+            if id < fl_constant_count { emptyValue.dim = fl_const_units[id] }
+        }
+        return emptyValue
+    }
     let v = fl_vars[slot].value
     if slot < fl_capture && (v.owner != 0 || fl_sym(v.shape) == fl_chan) {
         fl_diag(3303,n)
@@ -2445,6 +2464,15 @@ func fl_read(src: []u8,n: u32,take: bool) -> FlowValue {
 func fl_prepare(src: []u8,di: u32) {
     let root = ast_cst_node[di]
     let kind = ast_kind[di]
+    if kind == AST_DECL_ENUM {
+        walk_begin(root,sema_compute_cst_decl_start(di))
+        while walk_next() {
+            if !walk_leaving && fl_sym(walk_node() as u32) == fl_ref {
+                sema_push_diag(3001,SEMA_SEV_ERROR,walk_start(),di)
+            }
+        }
+        if walk_overflow { g_sema_overflow = true }
+    }
     if kind == AST_DECL_STRUCT && (ast_flags[di] & AST_FLAG_LINEAR) != 0 {
         let state = fl_argument(src,di,"typestate","")
         if state == "" { return }
@@ -2529,6 +2557,7 @@ func fl_function(src: []u8,di: u32,n: u32,method: bool) {
     fl_result = fl_after(src,n,"->")
     fl_fallible = fl_sym(fl_result) == g_sym_err_union || fl_sym(fl_result) == fl_error ||
         fl_text(src,lw_next[params]) == "!"
+    if !method { fl_contracts(src,di,n) }
     let _body = fl_visit(src,body,false)
     if !fl_exited { fl_finish(0) }
 }
@@ -2553,6 +2582,23 @@ func fl_methods(src: []u8,di: u32,run: bool) {
 
 func sema_flow(blob: []u8,src: []u8) {
     for i in 0..g_node_count { fl_guarded[i] = false }
+    fl_is_negative = 0
+    fl_import_count = 0
+    fl_constant_count = 0
+    fl_bases_used = 0
+    fl_dimensions = 0
+    let constSpec = ast_find_sym(blob,"const_spec")
+    let importSpec = ast_find_sym(blob,"import_spec")
+    fl_store = 0
+    fl_pointer = ast_find_sym(blob,"pointer_type")
+    for i in 0..g_node_count { fl_ref_field[i] = false }
+    fl_prim = ast_find_sym(blob,"primitive_type")
+    fl_bool = ast_find_sym(blob,"bool_literal")
+    fl_float = ast_find_sym(blob,"float_literal")
+    fl_ref = ast_find_sym(blob,"ref_type")
+    fl_array = ast_find_sym(blob,"array_literal")
+    fl_array_type = ast_find_sym(blob,"array_type")
+    fl_cast = ast_find_sym(blob,"cast_expr")
     fl_bind_tuple = ast_find_sym(blob,"tuple_bind")
     fl_tuple_expr = ast_find_sym(blob,"tuple_expr")
     fl_tuple_type = ast_find_sym(blob,"tuple_type")
@@ -2573,6 +2619,7 @@ func sema_flow(blob: []u8,src: []u8) {
     fl_while = ast_find_sym(blob,"while_stmt")
     fl_paren = ast_find_sym(blob,"paren_expr")
     fl_or = ast_find_sym(blob,"or_pattern")
+    fl_trait_method = ast_find_sym(blob,"trait_method")
     fl_impl = ast_find_sym(blob,"impl_method")
     fl_binary = ast_find_sym(blob,"binary_expr")
     fl_index = ast_find_sym(blob,"index_expr")
@@ -2581,7 +2628,15 @@ func sema_flow(blob: []u8,src: []u8) {
     fl_struct_field = ast_find_sym(blob,"field_init")
     for di in 0..g_ast_decl_count {
         fl_risk[di] = 0
+        fl_decl_units[di] = 0
         fl_ret[di] = 0
+        fl_cycle[di] = 0
+        fl_trait_seen[di] = 0
+        fl_trait[di] = 0
+        fl_target[di] = 0
+        for ai in ast_attr_start[di]..ast_attr_start[di]+ast_attr_count[di] {
+            if !ast_index_root(di as u32,attr_node[ai],attr_origin[ai]) { g_sema_overflow = true; return }
+        }
         fl_drop[di] = false
         fl_method[di] = 0
         fl_machine[di] = 0
@@ -2597,11 +2652,44 @@ func sema_flow(blob: []u8,src: []u8) {
     }
     for di in 0..g_ast_decl_count {
         fl_prepare(src,di as u32)
+        if ast_kind[di] == AST_DECL_CONST || ast_kind[di] == AST_DECL_ALIAS {
+            fl_fn = di as u32
+            fl_decl_units[di] = fl_parse_unit(fl_argument(src,di as u32,"unit",""),ast_cst_node[di])
+        }
+        if ast_kind[di] == AST_DECL_IMPORT { fl_import_specs(src,di as u32,importSpec) }
+        if ast_kind[di] == AST_DECL_STRUCT {
+            fl_layout_cycle(src,di as u32,0)
+            if (ast_flags[di] & AST_FLAG_WIRE) != 0 { fl_wire(src,di as u32) }
+        }
+        if ast_kind[di] == AST_DECL_TRAIT { fl_trait_cycle(src,di as u32,0) }
+        if ast_kind[di] == AST_DECL_IMPL { fl_implementation(src,di as u32) }
         if ast_kind[di] == AST_DECL_IMPL { fl_methods(src,di as u32,false) }
     }
     for di in 0..g_ast_decl_count {
+        if ast_kind[di] == AST_DECL_CONST { fl_constants(src,di as u32,constSpec) }
+    }
+    for di in 0..g_ast_decl_count {
+        if ast_cst_node[di] != 0 {
+            walk_begin(ast_cst_node[di],sema_compute_cst_decl_start(di as u32))
+            while walk_next() {
+                if walk_leaving { continue }
+                let current = walk_node() as u32
+                if fl_import_count != 0 && ast_kind[di] != AST_DECL_IMPORT && fl_sym(current) == g_sym_identifier {
+                    for k in 0..fl_import_count {
+                        if !fl_import_used[k] && fl_text(src,current) == fl_imports[k] { fl_import_used[k] = true }
+                    }
+                }
+                if fl_sym(current) == g_ssym_generic_type {
+                    fl_instantiation(src,walk_node() as u32,di as u32)
+                }
+            }
+            if walk_overflow { g_sema_overflow = true; return }
+        }
         if ast_kind[di] == AST_DECL_FN { fl_function(src,di as u32,ast_cst_node[di],false) }
         if ast_kind[di] == AST_DECL_IMPL { fl_methods(src,di as u32,true) }
+    }
+    for k in 0..fl_import_count {
+        if !fl_import_used[k] { sema_push_diag(2050,SEMA_SEV_ERROR,fl_import_site[k],fl_import_decl[k]) }
     }
 }
 
@@ -2817,6 +2905,9 @@ func fl_call(src: []u8,n: u32) -> FlowValue {
     var context = false
     var method = ""
     var first: FlowValue
+    var second: u32 = 0
+    var last: u32 = 0
+    var initialType = ""
     if fl_sym(name) == g_sym_identifier && fl_find(src,name) == fl_count {
         callee = fl_decl(src,name,SEMA_NS_VALUE)
     } else if fl_sym(name) == g_ssym_field_expr {
@@ -2854,6 +2945,23 @@ func fl_call(src: []u8,n: u32) -> FlowValue {
             let v = fl_visit(src,ch,!fl_borrow(src,p))
             fl_iterator_arg = previous
             if count == 0 { first = v }
+            if count == 1 { second = v.shape }
+            last = ch
+            if p != 0 && callee != AST_SYM_NONE {
+                let target = lw_last[p]
+                fl_type_check(src,target,v.shape,ch)
+                if fl_child(ast_cst_node[callee],g_ssym_type_params) != 0 {
+                    fl_bound_check(src,ast_cst_node[callee],target,v.shape,ch)
+                }
+                if fl_sym(target) == g_ssym_type_identifier && fl_child(ast_cst_node[callee],g_ssym_type_params) != 0 {
+                    if count == 0 { initialType = fl_text(src,target) }
+                    else if initialType != "" && initialType == fl_text(src,target) {
+                        let a = fl_scalar(src,first.shape)
+                        let b = fl_scalar(src,v.shape)
+                        if a != "" && b != "" && a != b && a != "integer" && b != "integer" { fl_diag(2502,ch) }
+                    }
+                }
+            }
             count = count+1
             literal = fl_sym(ch) == g_sym_string_lit && cst_size[ch] <= 65537
             if fl_trace != "" && (fl_text(src,ch) == fl_trace ||
@@ -2863,6 +2971,10 @@ func fl_call(src: []u8,n: u32) -> FlowValue {
         }
         ch = lw_next[ch]
     }
+    fl_unsafe_call(src,n,text,callee)
+    if text.starts_with("simd.") || text == "mul_hi" || text == "mul_wide" {
+        fl_vector_call(src,n,text,first.shape,second,last)
+    }
     if refs > 1 { fl_diag(3207,n) }
     if context {
         if fl_realtime { fl_diag(3209,n) }
@@ -2871,6 +2983,11 @@ func fl_call(src: []u8,n: u32) -> FlowValue {
         return recv
     }
     var out: FlowValue
+    if callee == AST_SYM_NONE && first.dim != 0 {
+        if text == "sin" || text == "cos" || text == "tanh" || text == "log" || text == "exp" { fl_diag(2904,n) }
+        if text == "sqrt" { out.dim = fl_product(first.dim,0,"sqrt",n) }
+        if text == "abs" { out.dim = first.dim }
+    }
     if method == "iter" {
         if count != 0 { fl_diag(3305,n) }
         out.iter = true
@@ -2926,10 +3043,13 @@ func fl_branches(src: []u8,n: u32,take: bool) -> FlowValue {
         } else {
             let subject = fl_visit(src,lw_next[lw_first[n]],false)
             fl_match_errors(src,n,subject.result)
+            if subject.result == 0 { fl_enum_match(src,n,subject.shape) }
             arm = fl_child(n,fl_arm)
         }
     } else if !loop || sym == fl_while {
-        let _cond = fl_visit(src,lw_next[lw_first[n]],false)
+        let cond = fl_visit(src,lw_next[lw_first[n]],false)
+        let ty = fl_scalar(src,cond.shape)
+        if ty != "" && ty != "bool" && ty != "any" { fl_diag(2020,lw_next[lw_first[n]]) }
         if sym == fl_if && lw_next[arm] == 0 { implicit = true }
     }
     let start = fl_saved
@@ -3010,6 +3130,26 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
     let first = lw_first[n]
     fl_hazard(src,n)
     if sym == fl_lambda { return fl_closure(src,n) }
+    if sym == fl_int { fl_wide_literal(src,n) }
+    if sym == fl_binary { return fl_bin(src,n) }
+    if sym == fl_cast {
+        let _arg = fl_visit(src,first,false)
+        return fl_value(src,lw_last[n])
+    }
+    if sym == safety_unary_sym && fl_text(src,first) == "*" {
+        let value = fl_visit(src,lw_last[n],false)
+        if fl_sym(value.shape) == fl_pointer {
+            var need = SEMA_MODE_RO
+            if fl_store == n { need = SEMA_MODE_RW }
+            fl_grant(src,n,"/unsafe/raw",need)
+        }
+        out.shape = lw_last[value.shape]
+        return out
+    }
+    if sym == safety_unary_sym && fl_text(src,first) == "-" {
+        fl_is_negative = lw_last[n]
+        return fl_visit(src,lw_last[n],false)
+    }
     if fl_sym(lw_next[first]) == fl_bind_tuple && fl_text(src,first) == "let" {
         fl_tuple(src,lw_next[first],fl_after(src,n,"="))
         return out
@@ -3027,6 +3167,7 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         fl_count = before
         return out
     }
+    if sym == fl_if { fl_guard_index(src,n) }
     if sym == fl_if || sym == fl_while || sym == fl_for || sym == fl_alt || sym == fl_match || sym == fl_guard {
         return fl_branches(src,n,take)
     }
@@ -3034,7 +3175,17 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         let ty = fl_after(src,n,":")
         let x = fl_after(src,n,"=")
         var v = fl_visit(src,x,true)
-        if v.owner == 0 && v.result == 0 && ty != 0 { v = fl_value(src,ty) }
+        if ty != 0 && x != 0 { fl_type_check(src,ty,v.shape,x) }
+        if ty == 0 && fl_sym(x) == g_ssym_struct_literal {
+            let di = fl_lookup_type(src,x)
+            if di != AST_SYM_NONE && sema_type_arity[di] > 0 { fl_diag(2503,x) }
+        }
+        if v.owner == 0 && v.result == 0 && ty != 0 {
+            let inferred = v.dim
+            v = fl_value(src,ty)
+            if v.dim != 0 && inferred != 0 && !fl_equal_units(inferred,v.dim) { fl_diag(2903,x) }
+            if v.dim == 0 { v.dim = inferred }
+        }
         fl_bind(first,v,false)
         return out
     }
@@ -3045,8 +3196,12 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         if i < fl_racing { fl_diag(3105,n) }
         if i < fl_count && fl_iteration[i] { fl_diag(3306,n) }
         let v = fl_visit(src,lw_next[lw_next[first]],true)
+        if first == base && i < fl_count { fl_type_check(src,fl_vars[i].value.shape,v.shape,n) }
         if first != base || fl_text(src,lw_next[first]) != "=" {
+            let savedStore = fl_store
+            fl_store = base
             let _read = fl_visit(src,first,false)
+            fl_store = savedStore
         } else if i < fl_count && fl_vars[i].value.owner != 0 {
             if !fl_vars[i].value.moved { fl_diag(3101,first) }
             if v.owner != 0 { fl_vars[i].value = v }
@@ -3054,11 +3209,22 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         return out
     }
     if sym == fl_paren { return fl_visit(src,lw_next[first],take) }
-    if sym == g_ssym_field_expr { let _base = fl_visit(src,first,false); return out }
+    if sym == g_ssym_field_expr {
+        let base = fl_visit(src,first,false)
+        let decl = fl_lookup_type(src,base.shape)
+        let ty = fl_field(src,decl,lw_last[n])
+        if fl_sym(ty) == fl_ref { fl_ref_field[n] = true }
+        out.shape = ty
+        return out
+    }
     if sym == g_ssym_struct_literal {
         var ch = lw_next[first]
         while ch != 0 {
-            if fl_sym(ch) == fl_struct_field { let _value = fl_visit(src,lw_last[ch],true) }
+            if fl_sym(ch) == fl_struct_field {
+                let fieldType = fl_field(src,fl_lookup_type(src,n),lw_first[ch])
+                let v = fl_visit(src,lw_last[ch],true)
+                fl_type_check(src,fieldType,v.shape,ch)
+            }
             ch = lw_next[ch]
         }
         return fl_value(src,first)
@@ -3085,6 +3251,7 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
             fl_validate_fail(src,x)
         }
         out = fl_visit(src,x,true)
+        if sym == sema_return_sym && fl_capture == 0 { fl_type_check(src,fl_result,out.shape,x) }
         if fl_sym(out.shape) == fl_lambda { fl_diag(3302,x) }
         fl_finish(fl_returns)
         fl_exited = true
@@ -3134,7 +3301,7 @@ func fl_guard_div(src: []u8,test: u32,ret: u32) {
     if fl_text(src,zero) == "0" && fl_text(src,id) == fl_text(src,rhs) { fl_guarded[div] = true }
 }
 func fl_hazard(src: []u8,n: u32) {
-    if fl_risk[fl_fn] != 0 { return }
+    if fl_guarded[n] { return }
     let sym = fl_sym(n)
     if sym == fl_binary {
         let op = fl_text(src,lw_next[lw_first[n]])
@@ -3148,7 +3315,8 @@ func fl_hazard(src: []u8,n: u32) {
         let name = fl_text(src,lw_first[n])
         if name != "assert" && name != "panic" && name != "abort" && name != "unreachable" { return }
     } else if sym != fl_index { return }
-    fl_risk[fl_fn] = n
+    if sym != g_ssym_call_expr && fl_attr(src,fl_fn,"prove_elided") != AST_SYM_NONE { fl_diag(2505,n) }
+    if fl_risk[fl_fn] == 0 { fl_risk[fl_fn] = n }
 }
 
 // Propagate each hazard once, including through mutually recursive calls.
@@ -3288,4 +3456,892 @@ func fl_edge(src: []u8,v: FlowValue,target: str) -> bool {
         if walk_overflow { g_sema_overflow = true; return false }
     }
     return false
+}
+
+// Keep the declaration or literal that establishes each expression's type.
+// Unknowns remain unknown across package and generic boundaries.
+var fl_prim: u32
+var fl_bool: u32
+var fl_float: u32
+var fl_ref: u32
+var fl_ref_field: [131072]bool
+var fl_cast: u32
+var fl_array: u32
+var fl_array_type: u32
+var fl_is_negative: u32
+
+func fl_scalar(src: []u8,n: u32) -> str {
+    let kind = fl_sym(n)
+    if kind == fl_prim { return fl_text(src,n) }
+    if kind == fl_bool { return "bool" }
+    if kind == g_sym_string_lit { return "str" }
+    if kind == fl_int || kind == fl_float {
+        let s = fl_text(src,n)
+        for p in 1..s.len {
+            if s[p] != 117 && s[p] != 105 && s[p] != 102 { continue }
+            let suffix = str.slice(s,p,s.len)
+            if sema_integer(suffix) || suffix == "f64" || suffix == "f32" { return suffix }
+        }
+        if kind == fl_int { return "integer" }
+        return "float"
+    }
+    return ""
+}
+func fl_unit(name: str) -> bool {
+    return name == "Duration" || name == "Bytes" || name == "Money"
+}
+func fl_type_check(src: []u8,ty: u32,x: u32,site: u32) {
+    if ty == 0 || x == 0 { return }
+    let a = fl_scalar(src,ty)
+    let b = fl_scalar(src,x)
+    if a == "" || b == "" || a == b || a == "any" || b == "any" { return }
+    if a == "bool" || b == "bool" || a == "str" || b == "str" {
+        fl_diag(2015,site)
+    } else if fl_unit(a) && fl_unit(b) { fl_diag(2101,site) }
+}
+func fl_lookup_type(src: []u8,shape: u32) -> u32 {
+    var ty = shape
+    if fl_sym(ty) == fl_ref { ty = lw_last[ty] }
+    if fl_sym(ty) == g_ssym_type_identifier || fl_sym(ty) == g_ssym_generic_type ||
+        fl_sym(ty) == g_ssym_struct_literal { ty = lw_first[ty] }
+    if fl_sym(ty) != g_sym_identifier { return AST_SYM_NONE }
+    return fl_decl(src,ty,SEMA_NS_TYPE)
+}
+func fl_field(src: []u8,di: u32,name: u32) -> u32 {
+    if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_STRUCT { return 0 }
+    let key = fl_text(src,name)
+    var ch = lw_first[ast_cst_node[di]]
+    while ch != 0 {
+        if fl_sym(ch) == g_sym_field_decl && fl_text(src,fl_child(ch,g_sym_identifier)) == key {
+            return fl_after(src,ch,":")
+        }
+        ch = lw_next[ch]
+    }
+    fl_diag(2030,name)
+    return 0
+}
+
+func fl_enum_arm(src: []u8,di: u32,pat: u32,guarded: bool,depth: u32) -> bool {
+    if depth >= 128 { g_sema_overflow = true; return false }
+    if fl_sym(pat) == fl_or {
+        let left = fl_enum_arm(src,di,lw_first[pat],guarded,depth+1)
+        let right = fl_enum_arm(src,di,lw_last[pat],guarded,depth+1)
+        return left || right
+    }
+    if fl_text(src,pat) == "_" { return !guarded }
+    let head = lw_first[pat]
+    var variant = pat
+    if head != 0 {
+        variant = lw_last[head]
+        let parent = lw_first[head]
+        if parent != 0 && fl_text(src,parent) != "." &&
+           !ast_src_eq(src,ast_name_start[di],ast_name_end[di],fl_text(src,parent)) {
+            fl_diag(2302,pat)
+            return false
+        }
+    }
+    var item = lw_first[ast_cst_node[di]]
+    while item != 0 {
+        if fl_sym(item) == g_sym_enum_variant && fl_text(src,fl_child(item,g_sym_identifier)) == fl_text(src,variant) {
+            if !guarded { fl_covered[item] = true }
+            return false
+        }
+        item = lw_next[item]
+    }
+    fl_diag(2302,pat)
+    return false
+}
+func fl_enum_match(src: []u8,n: u32,shape: u32) {
+    let di = fl_lookup_type(src,shape)
+    if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_ENUM { return }
+    let root = ast_cst_node[di]
+    var variant = lw_first[root]
+    while variant != 0 {
+        fl_covered[variant] = false
+        variant = lw_next[variant]
+    }
+    var wild = false
+    var arm = fl_child(n,fl_arm)
+    while arm != 0 {
+        if fl_sym(arm) == fl_arm {
+            let guarded = fl_text(src,lw_next[lw_first[arm]]) == "if"
+            if fl_enum_arm(src,di,lw_first[arm],guarded,0) { wild = true }
+        }
+        arm = lw_next[arm]
+    }
+    if wild { return }
+    variant = lw_first[root]
+    while variant != 0 {
+        if fl_sym(variant) == g_sym_enum_variant && !fl_covered[variant] {
+            fl_diag(2301,n)
+            return
+        }
+        variant = lw_next[variant]
+    }
+}
+
+func fl_wide_literal(src: []u8,n: u32) {
+    let s = fl_text(src,n)
+    let signed = s.ends_with("i128")
+    if !signed && !s.ends_with("u128") { return }
+    var limit = "340282366920938463463374607431768211455"
+    if signed {
+        limit = "170141183460469231731687303715884105727"
+        if fl_is_negative == n { limit = "170141183460469231731687303715884105728" }
+    }
+    var digits: usize = 0
+    var diff: i32 = 0
+    for i in 0..s.len-4 {
+        let c = s[i]
+        if c == 95 || (c == 48 && digits == 0) { continue }
+        if c < 48 || c > 57 { return }
+        if diff == 0 && digits < limit.len { diff = (c as i32)-(limit[digits] as i32) }
+        digits = digits+1
+    }
+    if digits > limit.len || (digits == limit.len && diff > 0) { fl_diag(2401,n) }
+}
+func fl_vec(src: []u8,ty: u32) -> bool {
+    return fl_sym(ty) == g_ssym_generic_type && fl_text(src,lw_first[ty]) == "Vec"
+}
+func fl_vec_elem(src: []u8,ty: u32) -> str {
+    return fl_text(src,lw_next[lw_next[lw_first[ty]]])
+}
+func fl_vec_lanes(src: []u8,ty: u32) -> u64 {
+    let count = fl_child(ty,fl_int)
+    if count == 0 { return 0 }
+    return safety_amount(src,ChildSpan.{sym:fl_int,st:lw_start[count],en:lw_start[count]+cst_size[count]})
+}
+func fl_bin(src: []u8,n: u32) -> FlowValue {
+    let a = fl_visit(src,lw_first[n],false)
+    let b = fl_visit(src,lw_last[n],false)
+    let op = fl_text(src,lw_next[lw_first[n]])
+    let x = fl_scalar(src,a.shape)
+    let y = fl_scalar(src,b.shape)
+    if (fl_unit(x) || fl_unit(y)) && x != "" && y != "" {
+        if x != y || op == "*" || op == "/" || op == "%" { fl_diag(2101,n) }
+    }
+    if fl_vec(src,a.shape) && fl_vec(src,b.shape) &&
+       (fl_vec_elem(src,a.shape) != fl_vec_elem(src,b.shape) || fl_vec_lanes(src,a.shape) != fl_vec_lanes(src,b.shape)) {
+        fl_diag(2411,n)
+    }
+    var out: FlowValue
+    out.dim = fl_product(a.dim,b.dim,op,n)
+    if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" { out.shape = a.shape }
+    return out
+}
+func fl_vector_call(src: []u8,n: u32,name: str,first: u32,second: u32,last: u32) {
+    if name == "mul_hi" || name == "mul_wide" {
+        let x = fl_scalar(src,first)
+        let y = fl_scalar(src,second)
+        if sema_integer(x) && sema_integer(y) && x != y { fl_diag(2402,n) }
+    }
+    if !fl_vec(src,first) { return }
+    if fl_vec(src,second) && (fl_vec_lanes(src,first) != fl_vec_lanes(src,second) ||
+        fl_vec_elem(src,first) != fl_vec_elem(src,second)) { fl_diag(2411,n) }
+    if name == "simd.shuffle" && fl_sym(last) == fl_array {
+        let lanes = fl_vec_lanes(src,first)
+        if lanes == 0 { return }
+        if (fl_arity(src,last) as u64) != lanes { fl_diag(2412,last); return }
+        var ch = lw_first[last]
+        while ch != 0 {
+            if fl_sym(ch) == fl_int {
+                let value = safety_amount(src,ChildSpan.{sym:fl_int,st:lw_start[ch],en:lw_start[ch]+cst_size[ch]})
+                if value >= 2*lanes { fl_diag(2412,ch); return }
+            }
+            ch = lw_next[ch]
+        }
+    }
+    if name == "simd.sat_add" || name == "simd.sat_sub" || name == "simd.sat_mul" {
+        if !sema_integer(fl_vec_elem(src,first)) { fl_diag(2413,n) }
+    }
+}
+
+// Unsafe privileges have distinct scopes. Declaring an MMIO row, for
+// example, must never grant permission to dereference a raw pointer.
+var fl_pointer: u32
+var fl_store: u32
+func fl_cap_code(path: str) -> u32 {
+    if path == "/unsafe/raw" { return 4301 }
+    if path == "/unsafe/ffi" { return 4302 }
+    if path == "/unsafe/mmio" { return 4303 }
+    if path == "/unsafe/asm" { return 4304 }
+    return 0
+}
+func fl_grant(src: []u8,site: u32,path: str,mode: u32) {
+    let si = sema_decl_sym[fl_fn]
+    if si != AST_SYM_NONE {
+        let begin = sema_sym_cap_start[si]
+        for k in begin..begin+sema_sym_cap_count[si] {
+            let p = src[sema_cap_path_st[k]..sema_cap_path_en[k]].as_str()
+            if (p == path || p == "/unsafe") && sema_mode_covers(sema_cap_mode[k],mode) { return }
+        }
+    }
+    fl_diag(fl_cap_code(path),site)
+}
+func fl_unsafe_call(src: []u8,n: u32,name: str,callee: u32) {
+    if callee != AST_SYM_NONE && ast_kind[callee] == AST_DECL_EXTERN {
+        let abi = fl_child(ast_cst_node[callee],g_sym_string_lit)
+        if fl_text(src,abi) == "\"C\"" || fl_text(src,abi) == "\"c\"" { fl_grant(src,n,"/unsafe/ffi",SEMA_MODE_CTL) }
+    } else if name.starts_with("ffi.") { fl_grant(src,n,"/unsafe/ffi",SEMA_MODE_CTL) }
+    else if name.starts_with("asm.") || name == "asm" { fl_grant(src,n,"/unsafe/asm",SEMA_MODE_CTL) }
+    else if name.starts_with("raw.") {
+        var mode = SEMA_MODE_RO
+        if name.contains("write") || name.contains("store") || name.contains("set") { mode = SEMA_MODE_RW }
+        fl_grant(src,n,"/unsafe/raw",mode)
+    } else if name == "volatile_load" || name.starts_with("volatile_load_") ||
+              name == "mmio.read" || name.starts_with("mmio.load") {
+        fl_grant(src,n,"/unsafe/mmio",SEMA_MODE_RO)
+    } else if name == "volatile_store" || name.starts_with("volatile_store_") || name.starts_with("mmio.") {
+        fl_grant(src,n,"/unsafe/mmio",SEMA_MODE_RW)
+    } else if name == "plan9.open" || name == "p9.open" {
+        let arg = lw_next[lw_next[lw_first[n]]]
+        if fl_sym(arg) != g_sym_string_lit { return }
+        let a = lw_start[arg]+1
+        let b = lw_start[arg]+cst_size[arg]-1
+        let si = sema_decl_sym[fl_fn]
+        if si == AST_SYM_NONE || a >= b || !sema_caller_allows(src,si,a,b,SEMA_MODE_STAT) {
+            fl_diag(4201,n)
+        }
+    }
+}
+func fl_decl_privileges(src: []u8,caller: u32,callee: u32,at: u32) {
+    let target = sema_sym_decl[callee]
+    if fl_attr(src,target,"audited_unsafe") != AST_SYM_NONE { return }
+    let begin = sema_sym_cap_start[callee]
+    for k in begin..begin+sema_sym_cap_count[callee] {
+        let a = sema_cap_path_st[k]
+        let b = sema_cap_path_en[k]
+        let code = fl_cap_code(src[a..b].as_str())
+        if code != 0 && !sema_caller_allows(src,caller,a,b,sema_cap_mode[k]) {
+            sema_push_diag(code,SEMA_SEV_ERROR,at,sema_sym_decl[caller])
+        }
+    }
+}
+
+// Trait obligations are checked after every declaration is registered.
+// Compare syntax nodes so comments, names of parameters and formatting
+// do not change a method signature.
+var fl_trait_method: u32
+var fl_trait_seen: [4096]u8
+var fl_trait: [4096]u32
+var fl_target: [4096]u32
+func fl_same_type(src: []u8,a: u32,b: u32,selfType: u32,depth: u32) -> bool {
+    if depth >= 64 { g_sema_overflow = true; return false }
+    if a == 0 || b == 0 { return a == b }
+    if selfType != 0 && fl_text(src,a) == "Self" { return fl_text(src,b) == fl_text(src,selfType) }
+    if fl_sym(a) != fl_sym(b) { return false }
+    var left = lw_first[a]
+    var right = lw_first[b]
+    if left == 0 { return fl_text(src,a) == fl_text(src,b) }
+    while left != 0 && right != 0 {
+        if !fl_same_type(src,left,right,selfType,depth+1) { return false }
+        left = lw_next[left]
+        right = lw_next[right]
+    }
+    return left == right
+}
+func fl_next_param(n: u32) -> u32 {
+    var ch = lw_next[n]
+    while ch != 0 && fl_sym(ch) != g_sym_param { ch = lw_next[ch] }
+    return ch
+}
+func fl_signature(src: []u8,a: u32,b: u32,target: u32) -> bool {
+    var pa = fl_child(fl_child(a,g_sym_param_list),g_sym_param)
+    var pb = fl_child(fl_child(b,g_sym_param_list),g_sym_param)
+    while pa != 0 && pb != 0 {
+        if !fl_same_type(src,lw_last[pa],lw_last[pb],target,0) { return false }
+        pa = fl_next_param(pa)
+        pb = fl_next_param(pb)
+    }
+    if pa != pb { return false }
+    if !fl_same_type(src,fl_child(a,g_sym_uses_clause),fl_child(b,g_sym_uses_clause),target,0) { return false }
+    return fl_same_type(src,fl_after(src,a,"->"),fl_after(src,b,"->"),target,0)
+}
+func fl_trait_cycle(src: []u8,di: u32,depth: u32) {
+    if fl_trait_seen[di] == 2 { return }
+    if fl_trait_seen[di] == 1 {
+        sema_push_diag(2806,SEMA_SEV_ERROR,ast_name_start[di],di)
+        return
+    }
+    if depth > 128 { g_sema_overflow = true; return }
+    fl_trait_seen[di] = 1
+    var t = fl_after(src,ast_cst_node[di],":")
+    while t != 0 && fl_text(src,t) != "{" {
+        if fl_sym(t) == g_sym_identifier {
+            let parent = fl_decl(src,t,SEMA_NS_TYPE)
+            if parent != AST_SYM_NONE && ast_kind[parent] == AST_DECL_TRAIT { fl_trait_cycle(src,parent,depth+1) }
+        }
+        t = lw_next[t]
+    }
+    fl_trait_seen[di] = 2
+}
+func fl_implementation(src: []u8,di: u32) {
+    let root = ast_cst_node[di]
+    let target = fl_after(src,root,"for")
+    if target == 0 { return }
+    var name = lw_next[lw_first[root]]
+    if fl_sym(name) == g_ssym_type_params { name = lw_next[name] }
+    let tr = fl_lookup_type(src,name)
+    if tr == AST_SYM_NONE || ast_kind[tr] != AST_DECL_TRAIT || fl_sym(ast_cst_node[tr]) == g_sym_capability_decl { return }
+    fl_target[di] = target
+    fl_trait[di] = tr+1
+    for other in 0..di {
+        if fl_trait[other] != tr+1 || !fl_same_type(src,target,fl_target[other],0,0) { continue }
+        let old = (ast_flags[other] & AST_FLAG_SPECIALIZE) != 0
+        let current = (ast_flags[di] & AST_FLAG_SPECIALIZE) != 0
+        if old == current {
+            var code: u32 = 2803
+            if old { code = 2804 }
+            sema_push_diag(code,SEMA_SEV_ERROR,lw_start[target],di)
+        }
+    }
+    var required = fl_child(ast_cst_node[tr],fl_trait_method)
+    while required != 0 {
+        let fn = fl_child(required,g_sym_fn_decl)
+        if fn != 0 {
+            let key = fl_text(src,fl_child(fn,g_sym_identifier))
+            var item = fl_child(root,fl_impl)
+            var found = false
+            while item != 0 {
+                let body = fl_child(item,g_sym_fn_decl)
+                if body != 0 && fl_text(src,fl_child(body,g_sym_identifier)) == key {
+                    if found || !fl_signature(src,fn,body,target) { sema_push_diag(2805,SEMA_SEV_ERROR,lw_start[body],di) }
+                    found = true
+                }
+                item = lw_next[item]
+            }
+            if !found && fl_child(fn,g_sym_block) == 0 { sema_push_diag(2801,SEMA_SEV_ERROR,lw_start[target],di) }
+        }
+        required = lw_next[required]
+    }
+}
+func fl_bound_check(src: []u8,fn: u32,formal: u32,shape: u32,at: u32) {
+    var concrete = shape
+    if fl_sym(shape) == safety_unary_sym && fl_text(src,lw_first[shape]) == "&" {
+        let slot = fl_find(src,lw_last[shape])
+        if slot < fl_count { concrete = fl_vars[slot].value.shape }
+        else { concrete = lw_last[shape] }
+    }
+    let di = fl_lookup_type(src,concrete)
+    if di == AST_SYM_NONE || (ast_kind[di] != AST_DECL_STRUCT && ast_kind[di] != AST_DECL_ENUM) { return }
+    var ty = formal
+    if fl_sym(ty) == fl_ref { ty = lw_last[ty] }
+    var param = fl_child(fl_child(fn,g_ssym_type_params),g_ssym_type_param)
+    while param != 0 {
+        if fl_sym(param) == g_ssym_type_param && fl_text(src,lw_first[param]) == fl_text(src,ty) {
+            var bound = fl_after(src,param,":")
+            while bound != 0 {
+                let tr = fl_decl(src,bound,SEMA_NS_TYPE)
+                if tr != AST_SYM_NONE && ast_kind[tr] == AST_DECL_TRAIT {
+                    var found = false
+                    for candidate in 0..g_ast_decl_count {
+                        if fl_trait[candidate] == tr+1 && fl_lookup_type(src,fl_target[candidate]) == di { found = true; break }
+                    }
+                    if !found { fl_diag(2802,at) }
+                }
+                bound = lw_next[bound]
+            }
+        }
+        param = lw_next[param]
+    }
+}
+
+func fl_decimal(s: str) -> u64 {
+    var value = 0u64
+    var digits = false
+    for i in 0..s.len {
+        if s[i] == 95 { continue }
+        if s[i] < 48 || s[i] > 57 { return SAFETY_MAX }
+        let d = (s[i]-48) as u64
+        if value > (SAFETY_MAX-d)/10 { return SAFETY_MAX }
+        value = 10*value+d
+        digits = true
+    }
+    if !digits { return SAFETY_MAX }
+    return value
+}
+func fl_width(src: []u8,ty: u32) -> u64 {
+    let t = fl_text(src,ty)
+    if t == "u8" || t == "i8" || t == "bool" { return 1 }
+    if t == "u16" || t == "i16" || t == "u16le" || t == "u16be" || t == "i16le" || t == "i16be" { return 2 }
+    if t == "u32" || t == "i32" || t == "f32" || t == "u32le" || t == "u32be" || t == "i32le" || t == "i32be" { return 4 }
+    if t == "u64" || t == "i64" || t == "f64" || t == "u64le" || t == "u64be" || t == "i64le" || t == "i64be" { return 8 }
+    if t == "u128" || t == "i128" { return 16 }
+    return 0
+}
+func fl_wire(src: []u8,di: u32) {
+    let declared = fl_decimal(fl_argument(src,di,"wire","size"))
+    let align = fl_argument(src,di,"wire","align")
+    let alignment = fl_decimal(align)
+    if declared == SAFETY_MAX || (align != "" && (alignment == SAFETY_MAX || alignment == 0 || (alignment & (alignment-1)) != 0)) {
+        sema_push_diag(2202,SEMA_SEV_ERROR,ast_name_start[di],di)
+        return
+    }
+    var bits: u64 = 0
+    var known = true
+    var field = fl_child(ast_cst_node[di],g_sym_field_decl)
+    while field != 0 {
+        if fl_sym(field) == g_sym_field_decl {
+            var ty = fl_after(src,field,":")
+            var count: u64 = 1
+            if fl_sym(ty) == fl_array_type {
+                count = fl_decimal(fl_text(src,lw_next[lw_first[ty]]))
+                ty = lw_last[ty]
+            }
+            let width = fl_width(src,ty)
+            var packed = false
+            var a = fl_child(field,g_sym_attribute)
+            while a != 0 && fl_sym(a) == g_sym_attribute {
+                if fl_text(src,fl_child(a,g_sym_identifier)) == "bits" {
+                    let size = fl_decimal(fl_text(src,fl_child(a,g_ssym_attr_arg)))
+                    if packed || size == 0 || size > width*8 {
+                        sema_push_diag(2905,SEMA_SEV_ERROR,lw_start[a],di)
+                        return
+                    }
+                    bits = bits+size
+                    packed = true
+                }
+                a = lw_next[a]
+            }
+            if !packed {
+                if width == 0 || count == SAFETY_MAX { known = false }
+                else if count > (SAFETY_MAX-bits)/(8*width) {
+                    sema_push_diag(2201,SEMA_SEV_ERROR,lw_start[field],di)
+                    return
+                } else { bits = bits+8*width*count }
+            }
+        }
+        field = lw_next[field]
+    }
+    let order = fl_argument(src,di,"bitorder","")
+    if bits%8 != 0 || (order != "" && order != "lsb" && order != "msb") {
+        sema_push_diag(2905,SEMA_SEV_ERROR,ast_name_start[di],di)
+    } else if known && declared != bits/8 { sema_push_diag(2201,SEMA_SEV_ERROR,ast_name_start[di],di) }
+}
+
+var fl_cycle: [4096]u8
+func fl_layout_cycle(src: []u8,di: u32,depth: usize) {
+    if fl_cycle[di] == 2 { return }
+    if fl_cycle[di] == 1 {
+        sema_push_diag(2504,SEMA_SEV_ERROR,ast_name_start[di],di)
+        return
+    }
+    if depth >= 128 { g_sema_overflow = true; return }
+    fl_cycle[di] = 1
+    var field = fl_child(ast_cst_node[di],g_sym_field_decl)
+    while field != 0 {
+        if fl_sym(field) == g_sym_field_decl {
+            var ty = fl_after(src,field,":")
+            while fl_sym(ty) == fl_array_type { ty = lw_last[ty] }
+            if fl_sym(ty) == g_ssym_type_identifier || fl_sym(ty) == g_ssym_generic_type {
+                let nested = fl_lookup_type(src,ty)
+                if nested != AST_SYM_NONE && ast_kind[nested] == AST_DECL_STRUCT {
+                    fl_layout_cycle(src,nested,depth+1)
+                }
+            }
+        }
+        field = lw_next[field]
+    }
+    fl_cycle[di] = 2
+}
+func fl_substitute(src: []u8,di: u32,use: u32,name: u32) -> u32 {
+    let params = fl_child(ast_cst_node[di],g_ssym_type_params)
+    var formal = fl_child(params,g_ssym_type_param)
+    var arg = lw_next[lw_next[lw_first[use]]]
+    while formal != 0 && arg != 0 {
+        if fl_text(src,fl_child(formal,g_sym_identifier)) == fl_text(src,name) { return arg }
+        formal = lw_next[lw_next[formal]]
+        arg = lw_next[lw_next[arg]]
+    }
+    return name
+}
+func fl_instantiation(src: []u8,n: u32,caller: u32) {
+    let di = fl_lookup_type(src,n)
+    if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_STRUCT { return }
+    var formal = fl_child(fl_child(ast_cst_node[di],g_ssym_type_params),g_ssym_type_param)
+    var argNode = lw_next[lw_next[lw_first[n]]]
+    var hasConst = false
+    var missing = false
+    while formal != 0 && fl_sym(formal) == g_ssym_type_param {
+        if fl_text(src,lw_first[formal]) == "const" { hasConst = true }
+        if argNode == 0 || argNode == lw_last[n] { missing = true }
+        else { argNode = lw_next[lw_next[argNode]] }
+        formal = lw_next[lw_next[formal]]
+    }
+    if hasConst && (missing || (argNode != 0 && argNode != lw_last[n])) {
+        sema_push_diag(2901,SEMA_SEV_ERROR,lw_start[n],caller)
+        return
+    }
+    var field = fl_child(ast_cst_node[di],g_sym_field_decl)
+    var total = 0u64
+    while field != 0 {
+        if fl_sym(field) == g_sym_field_decl {
+            let ty = fl_after(src,field,":")
+            if fl_sym(ty) == fl_array_type {
+                let dim = fl_substitute(src,di,n,lw_next[lw_first[ty]])
+                let item = fl_substitute(src,di,n,lw_last[ty])
+                let width = fl_width(src,item)
+                let count = fl_decimal(fl_text(src,dim))
+                if width != 0 && count != SAFETY_MAX {
+                    if count > (4294967295u64-total)/width {
+                        sema_push_diag(2907,SEMA_SEV_ERROR,lw_start[n],caller)
+                        return
+                    }
+                    total = total+count*width
+                }
+            }
+        }
+        field = lw_next[field]
+    }
+    // Only literal predicates on a substituted const argument are decidable here.
+    for i in ast_attr_start[di]..ast_attr_start[di]+ast_attr_count[di] {
+        if !ast_src_eq(src,attr_name_start[i],attr_name_end[i],"requires") { continue }
+        let attr = attr_node[i]
+        let arg = fl_child(attr,g_ssym_attr_arg)
+        if arg == 0 { continue }
+        let left = fl_substitute(src,di,n,lw_first[arg])
+        if left == lw_first[arg] { continue }
+        let a = fl_decimal(fl_text(src,left))
+        let b = fl_decimal(fl_text(src,lw_last[arg]))
+        if a == SAFETY_MAX || b == SAFETY_MAX { continue }
+        let op = fl_text(src,lw_next[lw_first[arg]])
+        if (op == ">=" && a < b) || (op == "<=" && a > b) || (op == "<" && a >= b) ||
+            (op == ">" && a <= b) || (op == "==" && a != b) || (op == "!=" && a == b) {
+            sema_push_diag(2906,SEMA_SEV_ERROR,lw_start[n],caller)
+        }
+    }
+}
+
+// Only direct bounds established before the first statement are reusable
+// here. A later assignment or a call could change the slice or the index.
+func fl_guard_index(src: []u8,n: u32) {
+    let cond = lw_next[lw_first[n]]
+    if fl_sym(cond) != fl_binary { return }
+    let lhs = lw_first[cond]
+    let rhs = lw_last[cond]
+    let op = fl_text(src,lw_next[lhs])
+    let body = fl_child(n,g_sym_block)
+    let ret = lw_next[lw_first[body]]
+    if fl_sym(ret) != sema_return_sym { return }
+    let access = lw_next[lw_first[ret]]
+    if fl_sym(access) != fl_index { return }
+    let base = lw_first[access]
+    let index = lw_next[lw_next[base]]
+    if fl_sym(base) != g_sym_identifier { return }
+    if fl_sym(lhs) == g_ssym_field_expr && fl_text(src,lw_last[lhs]) == "len" &&
+       fl_text(src,lw_first[lhs]) == fl_text(src,base) && fl_sym(rhs) == fl_int &&
+       fl_sym(index) == fl_int && op == ">" {
+        let limit = fl_decimal(fl_text(src,rhs))
+        if limit != SAFETY_MAX && fl_decimal(fl_text(src,index)) <= limit { fl_guarded[access] = true }
+    }
+    if op == "<" && fl_sym(rhs) == g_ssym_field_expr && fl_text(src,lw_last[rhs]) == "len" &&
+       fl_text(src,lw_first[rhs]) == fl_text(src,base) && fl_sym(index) == g_sym_identifier &&
+       fl_text(src,index) == fl_text(src,lhs) {
+        let slot = fl_find(src,index)
+        if slot < fl_count && fl_text(src,fl_vars[slot].value.shape) == "usize" { fl_guarded[access] = true }
+    }
+}
+
+var fl_fast: [4096]bool
+func fl_float_modes(src: []u8) {
+    var head: usize = 0
+    var tail: usize = 0
+    for di in 0..g_ast_decl_count {
+        fl_fast[di] = fl_attr(src,di,"fastmath") != AST_SYM_NONE
+        if fl_fast[di] { fl_queue[tail] = di as u32; tail = tail+1 }
+    }
+    while head < tail {
+        let di = fl_queue[head]
+        head = head+1
+        if fl_attr(src,di,"deterministic") != AST_SYM_NONE {
+            sema_push_diag(2041,SEMA_SEV_ERROR,ast_name_start[di],di)
+        }
+        var edge = fl_incoming[di]
+        while edge != 0 {
+            let parent = fl_caller[edge-1]
+            if !fl_fast[parent] {
+                fl_fast[parent] = true
+                fl_queue[tail] = parent
+                tail = tail+1
+            }
+            edge = fl_next_call[edge-1]
+        }
+    }
+}
+
+func fl_contract_word(src: []u8,word: str,post: bool,single: bool) -> bool {
+    if word == "true" || word == "false" { return true }
+    if word == "result" {
+        return post && fl_result != 0 && fl_text(src,fl_result) != "void" && (!single || fl_text(src,fl_result) == "bool")
+    }
+    for i in 0..fl_count {
+        if word == fl_text(src,fl_vars[i].name) { return !single || fl_text(src,fl_vars[i].value.shape) == "bool" }
+    }
+    return false
+}
+func fl_contracts(src: []u8,di: u32,n: u32) {
+    let ret = fl_text(src,fl_result)
+    if fl_attr(src,di,"grad") != AST_SYM_NONE && ((ret != "f64" && ret != "f32") || fl_child(n,g_sym_uses_clause) != 0) {
+        fl_diag(2602,n)
+    }
+    for i in ast_attr_start[di]..ast_attr_start[di]+ast_attr_count[di] {
+        let post = ast_src_eq(src,attr_name_start[i],attr_name_end[i],"ensures")
+        if !post && !ast_src_eq(src,attr_name_start[i],attr_name_end[i],"requires") { continue }
+        let a = fl_child(attr_node[i],g_ssym_attr_arg)
+        if a == 0 { fl_diag(2601,attr_node[i]); continue }
+        let first = lw_first[a]
+        if fl_sym(first) == g_sym_string_lit {
+            let value = fl_text(src,first)
+            var j: usize = 1
+            while j+1 < value.len {
+                let c = value[j]
+                if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+                    let start = j
+                    j = j+1
+                    while j+1 < value.len {
+                        let b = value[j]
+                        if (b < 65 || b > 90) && (b < 97 || b > 122) && (b < 48 || b > 57) && b != 95 { break }
+                        j = j+1
+                    }
+                    if str.slice(value,start,j) == "result" && value[start-1] != 46 &&
+                       !fl_contract_word(src,"result",post,j-start+2 == value.len) { fl_diag(2601,a); break }
+                } else { j = j+1 }
+            }
+        } else {
+            var ch = first
+            while ch != 0 {
+                if fl_sym(ch) == g_sym_identifier && !fl_contract_word(src,fl_text(src,ch),post,first == lw_last[a]) {
+                    fl_diag(2601,ch)
+                    break
+                }
+                ch = lw_next[ch]
+            }
+        }
+    }
+}
+
+// Track simple imports by their local scope. Grouped specs have the
+// same visible children as single imports after indexing the CST.
+var fl_imports: [1024]str
+var fl_import_site: [1024]u32
+var fl_import_decl: [1024]u32
+var fl_import_used: [1024]bool
+var fl_import_count: usize
+func fl_import_specs(src: []u8,di: u32,sym: u32) {
+    var spec = lw_first[ast_cst_node[di]]
+    while spec != 0 {
+        if fl_sym(spec) == sym {
+            let path = fl_child(spec,g_sym_import_path)
+            var name = fl_after(src,spec,"as")
+            if name == 0 && lw_last[spec] == path { name = lw_last[path] }
+            if name != 0 && fl_sym(name) == g_sym_identifier && fl_text(src,name) != "_" {
+                let i = fl_import_count
+                if i == fl_imports.len { g_sema_overflow = true; return }
+                fl_imports[i] = fl_text(src,name)
+                fl_import_site[i] = lw_start[name]
+                fl_import_decl[i] = di
+                fl_import_used[i] = false
+                fl_import_count = i+1
+            }
+        }
+        spec = lw_next[spec]
+    }
+}
+
+// Evaluate integer constants as a sign and a magnitude so checking the
+// signed minimum never requires negating it in the host integer type.
+struct FlowInt { mag: u64, neg: bool, known: bool }
+func fl_fit(m: u64,neg: bool,limit: u64,signed: bool,site: u32) -> FlowInt {
+    var top = limit
+    let negative = neg && m != 0
+    if signed && negative { top = top+1 }
+    if (negative && !signed) || m > top {
+        fl_diag(2902,site)
+        return FlowInt.{known:false}
+    }
+    return FlowInt.{mag:m,neg:negative,known:true}
+}
+func fl_constant(src: []u8,n: u32,limit: u64,signed: bool,depth: usize) -> FlowInt {
+    var unknown: FlowInt
+    if depth > 128 { g_sema_overflow = true; return unknown }
+    let sym = fl_sym(n)
+    let first = lw_first[n]
+    if sym == fl_paren { return fl_constant(src,lw_next[first],limit,signed,depth+1) }
+    let negative = sym == safety_unary_sym && fl_text(src,first) == "-"
+    if sym == fl_int || (negative && fl_sym(lw_last[n]) == fl_int) {
+        var num = n
+        if negative { num = lw_last[n] }
+        let m = safety_amount(src,ChildSpan.{sym:fl_int,st:lw_start[num],en:lw_start[num]+cst_size[num]})
+        if !safety_amount_valid { return unknown }
+        return fl_fit(m,negative,limit,signed,n)
+    }
+    if sym == g_sym_identifier {
+        let slot = fl_constant_slot(src,n)
+        if slot == fl_constant_count { return unknown }
+        let v = fl_const_values[slot]
+        if v.known { return fl_fit(v.mag,v.neg,limit,signed,n) }
+        return unknown
+    }
+    if negative {
+        let child = fl_constant(src,lw_last[n],limit,signed,depth+1)
+        if child.known { return fl_fit(child.mag,!child.neg,limit,signed,n) }
+        return unknown
+    }
+    if sym != fl_binary { return unknown }
+    let a = fl_constant(src,first,limit,signed,depth+1)
+    let b = fl_constant(src,lw_last[n],limit,signed,depth+1)
+    let op = fl_text(src,lw_next[first])
+    if (op == "/" || op == "%") && b.known && b.mag == 0 { fl_diag(2902,n); return unknown }
+    if !a.known || !b.known { return unknown }
+    if op == "+" || op == "-" {
+        let subtract = b.neg != (op == "-")
+        if a.neg != subtract {
+            if a.mag < b.mag { return fl_fit(b.mag-a.mag,subtract,limit,signed,n) }
+            return fl_fit(a.mag-b.mag,a.neg,limit,signed,n)
+        }
+        if a.mag > SAFETY_MAX-b.mag { fl_diag(2902,n); return unknown }
+        return fl_fit(a.mag+b.mag,a.neg,limit,signed,n)
+    }
+    if op == "*" {
+        if b.mag != 0 && a.mag > SAFETY_MAX/b.mag { fl_diag(2902,n); return unknown }
+        return fl_fit(a.mag*b.mag,a.neg != b.neg,limit,signed,n)
+    }
+    if op == "/" { return fl_fit(a.mag/b.mag,a.neg != b.neg,limit,signed,n) }
+    if op == "%" { return fl_fit(a.mag%b.mag,a.neg,limit,signed,n) }
+    return unknown
+}
+var fl_const_names: [4096]u32
+var fl_const_values: [4096]FlowInt
+var fl_const_units: [4096]u32
+var fl_constant_count: usize
+func fl_constant_slot(src: []u8,n: u32) -> usize {
+    let text = fl_text(src,n)
+    for i in 0..fl_constant_count {
+        if fl_text(src,fl_const_names[i]) == text { return i }
+    }
+    return fl_constant_count
+}
+func fl_constants(src: []u8,di: u32,sym: u32) {
+    fl_fn = di
+    fl_count = 0
+    fl_depth = 0
+    fl_capture = 0
+    fl_in_drop = false
+    fl_trace = ""
+    var spec = fl_child(ast_cst_node[di],sym)
+    while spec != 0 {
+        if fl_sym(spec) == sym {
+            let slot = fl_constant_count
+            if slot == fl_const_names.len { g_sema_overflow = true; return }
+            let expr = fl_after(src,spec,"=")
+            let ty = fl_text(src,fl_after(src,spec,":"))
+            let width = fl_width(src,fl_after(src,spec,":"))
+            var number: FlowInt
+            if ty == "usize" || ty == "isize" || (width > 0 && width <= 8 && sema_integer(ty)) {
+                var limit = SAFETY_MAX
+                if width > 0 && width < 8 { limit = (1u64 << (width*8))-1 }
+                let signed = ty[0] == 105
+                if signed { limit = limit >> 1 }
+                number = fl_constant(src,expr,limit,signed,0)
+            }
+            let wanted = fl_decl_units[di]
+            let init = fl_visit(src,expr,false)
+            if wanted != 0 && init.dim != 0 && !fl_equal_units(wanted,init.dim) { fl_diag(2903,expr) }
+            fl_const_names[slot] = fl_child(spec,g_sym_identifier)
+            fl_const_values[slot] = number
+            fl_const_units[slot] = init.dim
+            if wanted != 0 { fl_const_units[slot] = wanted }
+            fl_constant_count = slot+1
+        }
+        spec = lw_next[spec]
+    }
+}
+
+// Dimension zero denotes a scalar. Intern base symbols per package so
+// order and spelling of products do not affect dimensional equality.
+var fl_decl_units: [4096]u32
+var fl_bases: [32]str
+var fl_powers: [131072]i32
+var fl_bases_used: usize
+var fl_dimensions: u32
+func fl_new_dim() -> u32 {
+    if fl_dimensions >= 4095 { g_sema_overflow = true; return 0 }
+    fl_dimensions = fl_dimensions+1
+    let offset = fl_dimensions*32
+    for i in 0..32 { fl_powers[offset+(i as u32)] = 0 }
+    return offset
+}
+func fl_equal_units(a: u32,b: u32) -> bool {
+    if a == b { return true }
+    for i in 0..fl_bases_used {
+        if fl_powers[a+(i as u32)] != fl_powers[b+(i as u32)] { return false }
+    }
+    return true
+}
+func fl_reduce_unit(dim: u32) -> u32 {
+    if !fl_equal_units(dim,0) { return dim }
+    fl_dimensions = fl_dimensions-1
+    return 0
+}
+func fl_parse_unit(text: str,n: u32) -> u32 {
+    if text == "" || text == "1" { return 0 }
+    let dim = fl_new_dim()
+    if dim == 0 { return 0 }
+    var i: usize = 0
+    var sign: i32 = 1
+    while i < text.len {
+        if text[i] <= 32 { i = i+1; continue }
+        if text[i] == 42 || text[i] == 47 {
+            sign = 1
+            if text[i] == 47 { sign = -1 }
+            i = i+1
+            continue
+        }
+        let start = i
+        while i < text.len && text[i] > 32 && text[i] != 42 && text[i] != 47 && text[i] != 94 { i = i+1 }
+        if start == i { fl_diag(2903,n); return 0 }
+        let base = str.slice(text,start,i)
+        var power: i32 = 1
+        if i < text.len && text[i] == 94 {
+            i = i+1
+            if i < text.len && text[i] == 45 { sign = -sign; i = i+1 }
+            let p = i
+            while i < text.len && text[i] >= 48 && text[i] <= 57 { i = i+1 }
+            let exponent = fl_decimal(str.slice(text,p,i))
+            if exponent > 32767 { fl_diag(2903,n); return 0 }
+            power = exponent as i32
+        }
+        var slot: usize = 0
+        while slot < fl_bases_used && fl_bases[slot] != base { slot = slot+1 }
+        if slot == fl_bases.len { g_sema_overflow = true; return 0 }
+        if slot == fl_bases_used { fl_bases[slot] = base; fl_bases_used = slot+1 }
+        let j = dim+(slot as u32)
+        fl_powers[j] = fl_powers[j]+sign*power
+    }
+    return fl_reduce_unit(dim)
+}
+func fl_product(a: u32,b: u32,op: str,n: u32) -> u32 {
+    if a == 0 && b == 0 { return 0 }
+    if op != "*" && op != "/" && op != "sqrt" {
+        if !fl_equal_units(a,b) { fl_diag(2903,n); return 0 }
+        if op == "+" || op == "-" || op == "%" { return a }
+        return 0
+    }
+    if b == 0 && op != "sqrt" { return a }
+    if a == 0 && op == "*" { return b }
+    let dim = fl_new_dim()
+    if dim == 0 { return 0 }
+    for i in 0..fl_bases_used {
+        let x = fl_powers[a+(i as u32)] as i64
+        let y = fl_powers[b+(i as u32)] as i64
+        var power = x+y
+        if op == "/" { power = x-y }
+        if op == "sqrt" {
+            if x%2 != 0 { fl_diag(2904,n); return 0 }
+            power = x/2
+        }
+        if power > 2147483647 || power < -2147483647 { fl_diag(2903,n); return 0 }
+        fl_powers[dim+(i as u32)] = power as i32
+    }
+    return fl_reduce_unit(dim)
 }
