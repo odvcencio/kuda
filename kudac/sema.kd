@@ -162,6 +162,7 @@ func sema_reset() -> void {
     g_sema_cap_count = 0u32
     g_sema_call_count = 0u32
     g_sema_diag_count = 0u32
+    sema_missing_count = 0
 }
 
 func sema_push_diag(code: u32, sev: u32, byte_off: u32, decl_idx: u32) -> void {
@@ -737,6 +738,11 @@ func sema_check_application(src: []u8, di: u32) {
     if name.sym != g_sym_identifier { return }
     let n = 1u32 + sema_count_decl_members(walk_node() as u32, g_ssym_comma)
     var expected: u32 = 1
+    // The collection Vec<T> can coexist with the two-argument SIMD type.
+    if (ast_src_eq(src,name.st,name.en,"Vec") && (n != 1 || sema_lookup_type_arity(src,name.st,name.en,n) == AST_SYM_NONE)) || ast_src_eq(src,name.st,name.en,"Mask") {
+        sema_vector_type(src,di)
+        return
+    }
     if !ast_src_eq(src, name.st, name.en, "Idx") {
         let si = sema_lookup_type_arity(src, name.st, name.en, n)
         if si == AST_SYM_NONE {
@@ -872,15 +878,25 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
     var params: usize = 0
     let receiver = ast_kind[di] == AST_DECL_FN && (ast_flags[di] & AST_FLAG_RECEIVER) != 0u32
     if receiver { params = sema_receiver_params(src, di, nd, off) }
+    sema_call_local_count = 0
     walk_begin(nd, off)
     while walk_next() {
         if walk_leaving {
-            if (cst_sym[walk_node()] as u32) == g_ssym_generic_type {
-                sema_check_application(src, di)
+            let current = cst_sym[walk_node()] as u32
+            if current == g_ssym_generic_type { sema_check_application(src, di) }
+            if current == g_sym_block { sema_call_local_count = sema_call_scope[walk_depth] }
+            if current == g_sym_param || current == safety_var_sym {
+                var id = walk_child(0)
+                if id.sym != g_sym_identifier && current == g_sym_param { id = walk_child(1) }
+                if sema_call_local_count == sema_call_locals.len { g_sema_overflow = true; return }
+                sema_call_locals[sema_call_local_count] = id
+                sema_call_local_count = sema_call_local_count+1
             }
             continue
         }
         let sym: u32 = cst_sym[walk_node()] as u32
+        if sym == g_sym_block { sema_call_scope[walk_depth] = sema_call_local_count }
+        if sym == g_ssym_call_expr { sema_check_call(src,di) }
         if !receiver && sym == g_ssym_type_param {
             let name: ChildSpan = sema_type_param_name(src)
             if name.sym == g_sym_identifier {
@@ -906,7 +922,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 continue
             }
         } else {
-            if (si != AST_SYM_NONE && sema_type_arity[sema_sym_decl[si]] == 0) || ast_src_eq(src, name.st, name.en, "Errno") || ast_src_eq(src, name.st, name.en, "Self") {
+            if (si != AST_SYM_NONE && sema_type_arity[sema_sym_decl[si]] == 0) || ast_src_eq(src, name.st, name.en, "ErrorTrace") || ast_src_eq(src, name.st, name.en, "Errno") || ast_src_eq(src, name.st, name.en, "Self") {
                 continue
             }
             var i: usize = 0
@@ -955,6 +971,7 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
             di = di + 1u32
             continue
         }
+        if k == AST_DECL_FN || k == AST_DECL_EXTERN { sema_signature(src,di) }
         if k == AST_DECL_STRUCT || k == AST_DECL_ENUM || k == AST_DECL_ALIAS {
             sema_type_arity[idx] = sema_decl_arity(di)
         }
@@ -992,6 +1009,9 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
         let decl_st: u32 = sema_compute_cst_decl_start(di)
 
         if cst_nd != 0 && k != AST_DECL_IMPORT {
+            let prev = g_sema_diag_count
+            sema_decl_rules(src,di)
+            attr_errs = attr_errs + (g_sema_diag_count-prev)
             sema_check_types(src, di, cst_nd, decl_st)
             if k == AST_DECL_FN { safety_function(src, di, cst_nd, decl_st) }
         }
@@ -1012,16 +1032,23 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
         }
         if k == AST_DECL_ENUM && (fl & AST_FLAG_FSM) != 0u32 {
             fsm_chk = fsm_chk + 1u32
-            let vcnt: u32 = sema_count_decl_members(cst_nd, g_sym_enum_variant)
-            if vcnt == 0u32 || !sema_attr_has_key(src, di, "fsm", "initial") {
-                sema_push_diag(SEMA_DIAG_FSM_INVALID, SEMA_SEV_ERROR, ast_start[idx], di)
-                attr_errs = attr_errs + 1u32
-            }
         }
         di = di + 1u32
     }
 
-    // Pass 3: Collect call-graph edges across all registered `fn` symbols.
+    // A missing type can account for its generated calls. Report the
+    // missing declaration first and resolve helpers on the next pass.
+    var missingType = false
+    for i in 0..g_sema_diag_count {
+        if sema_diag_code[i] == SEMA_DIAG_UNKNOWN_TYPE { missingType = true }
+    }
+    if !missingType {
+        for i in 0..sema_missing_count {
+            sema_push_diag(2002,SEMA_SEV_ERROR,sema_missing[i],sema_missing_decl[i])
+        }
+    }
+
+    // Pass 3: Collect call-graph edges across all registered functions.
     var si: u32 = 0u32
     while si < g_sema_sym_count {
         if sema_sym_kind[si as usize] == AST_DECL_FN {
@@ -1370,4 +1397,427 @@ func safety_function(src: []u8, di: u32, nd: u32, off: u32) {
         }
     }
     if walk_overflow { g_sema_overflow = true }
+}
+
+// Function signatures are collected before any body checks. The grammar
+// hides list nodes, so count only immediate named children of a call.
+var sema_formals: [4096]u32
+var sema_mutable: [4096]u64
+var sema_call_spans: [256]ChildSpan
+var sema_members: [1024]ChildSpan
+
+func sema_signature(src: []u8, di: u32) {
+    var count: u32 = 0
+    var mask: u64 = 0
+    walk_begin(ast_cst_node[di],sema_compute_cst_decl_start(di))
+    while walk_next() {
+        let sym = cst_sym[walk_node()] as u32
+        if sym == g_sym_param_list && walk_leaving { break }
+        if !walk_leaving && sym == g_sym_block { break }
+        if !walk_leaving && sym == g_sym_param {
+            var ty = walk_child(2)
+            if walk_child(0).sym != g_sym_identifier { ty = walk_child(3) }
+            if count < 64 && sema_span_starts_with(src,ty.st,ty.en,"[]mut") {
+                mask = mask | (1u64 << (count as u64))
+            }
+            count = count+1
+        }
+    }
+    if walk_overflow { g_sema_overflow = true }
+    sema_formals[di] = count
+    sema_mutable[di] = mask
+}
+
+func sema_call_children() -> usize {
+    var sp: usize = 1
+    var n: usize = 0
+    sema_stk_nd[0] = walk_node() as u32
+    sema_stk_off[0] = g_ast_stk_off[walk_depth]
+    while sp > 0 {
+        sp = sp-1
+        let nd = sema_stk_nd[sp]
+        let i = nd as usize
+        let sym = cst_sym[i] as u32
+        if sym == g_sym_comment { continue }
+        let flags = cst_flags[i] as u32
+        var off = sema_stk_off[sp]
+        if i != walk_node() && (flags & GTSV3_NODE_VISIBLE) != 0 {
+            if (flags & (GTSV3_NODE_NAMED | GTSV3_NODE_KEYWORD)) != 0 {
+                if n == sema_call_spans.len { g_sema_overflow = true; return 0 }
+                let start = off+cst_pad[i]
+                sema_call_spans[n] = ChildSpan.{ sym: sym, st: start, en: start+cst_size[i] }
+                n = n+1
+            }
+            continue
+        }
+        let size = cst_kids_len[i] as usize
+        if sp+size > sema_stk_nd.len { g_sema_overflow = true; return 0 }
+        for j in 0..size {
+            let ch = cst_kids[(cst_kids_start[i] as usize)+j]
+            sema_stk_nd[sp+size-1-j] = ch
+            sema_stk_off[sp+size-1-j] = off
+            off = off+cst_pad[ch]+cst_size[ch]
+        }
+        sp = sp+size
+    }
+    return n
+}
+
+func sema_check_call(src: []u8, di: u32) {
+    let n = sema_call_children()
+    if n == 0 { return }
+    let name = sema_call_spans[0]
+    if name.sym != g_sym_identifier { return }
+    let callee = sema_lookup(src,SEMA_NS_VALUE,name.st,name.en)
+    if sema_local_call(src,name) { return }
+    if callee == AST_SYM_NONE {
+        if sema_builtin_call(src[name.st..name.en].as_str()) || sema_helper_call(src,name) { return }
+        if sema_missing_count == sema_missing.len { g_sema_overflow = true; return }
+        sema_missing[sema_missing_count] = name.st
+        sema_missing_decl[sema_missing_count] = di
+        sema_missing_count = sema_missing_count+1
+        return
+    }
+    if sema_sym_kind[callee] != AST_DECL_FN && sema_sym_kind[callee] != AST_DECL_EXTERN { return }
+    let target = sema_sym_decl[callee]
+    if n-1 != (sema_formals[target] as usize) {
+        sema_push_diag(2006,SEMA_SEV_ERROR,name.st,di)
+        return
+    }
+    // Reject repeated direct borrows when one requires exclusive access.
+    // More complex projections still need storage-identity analysis.
+    for i in 1..n {
+        let arg = sema_call_spans[i]
+        var address = arg.st
+        var writable = false
+        if src[address] == 38 {
+            address = asi_skip_ws_comments(src,address+1)
+            if address+3 < arg.en && ast_src_eq(src,address,address+3,"mut") && !asi_is_id_cont(src[address+3]) {
+                address = asi_skip_ws_comments(src,address+3)
+                writable = true
+            }
+        } else if arg.sym != g_sym_identifier || sema_mutable[target] == 0 { continue }
+        for j in 1..i {
+            let other = sema_call_spans[j]
+            if src[other.st] == 38 && src[arg.st] == 38 {
+                var prev = asi_skip_ws_comments(src,other.st+1)
+                var exclusive = writable
+                if prev+3 < other.en && ast_src_eq(src,prev,prev+3,"mut") && !asi_is_id_cont(src[prev+3]) {
+                    prev = asi_skip_ws_comments(src,prev+3)
+                    exclusive = true
+                }
+                if exclusive && ast_span_eq(src,address,arg.en,prev,other.en) {
+                    sema_push_diag(3005,SEMA_SEV_ERROR,arg.st,di)
+                    break
+                }
+            } else if other.sym == g_sym_identifier && arg.sym == g_sym_identifier && i <= 64 {
+                let pair = (1u64 << ((i-1) as u64)) | (1u64 << ((j-1) as u64))
+                if (sema_mutable[target] & pair) != 0 && ast_span_eq(src,arg.st,arg.en,other.st,other.en) {
+                    sema_push_diag(3002,SEMA_SEV_ERROR,arg.st,di)
+                    break
+                }
+            }
+        }
+    }
+}
+
+func sema_integer(name: str) -> bool {
+    return name == "u8" || name == "i8" || name == "u16" || name == "i16" ||
+           name == "u32" || name == "i32" || name == "u64" || name == "i64" ||
+           name == "u128" || name == "i128" || name == "usize" || name == "isize"
+}
+
+func sema_target(name: str) -> bool {
+    var buf: [8]u8
+    if name.len > buf.len { return false }
+    for i in 0..name.len {
+        let c = name[i]
+        buf[i] = c
+        if c >= 65 && c <= 90 { buf[i] = c+32 }
+    }
+    let t = buf[0..name.len].as_str()
+    return t == "bin" || t == "native" || t == "gopkg" || t == "go" ||
+           t == "wasm32" || t == "wasm" || t == "js" || t == "es2022" || t == "ptx" || t == "all"
+}
+
+func sema_decl_rules(src: []u8, di: u32) {
+    let kind = ast_kind[di]
+    for i in 0..ast_attr_count[di] {
+        let ai = ast_attr_start[di]+i
+        let attr = src[attr_name_start[ai]..attr_name_end[ai]].as_str()
+        if attr != "target" && (attr != "repr" || kind != AST_DECL_ENUM) { continue }
+        walk_begin(attr_node[ai],attr_origin[ai])
+        while walk_next() {
+            if walk_leaving || (cst_sym[walk_node()] as u32) != g_ssym_attr_arg { continue }
+            var start = walk_start()
+            var stop = start+cst_size[walk_node()]
+            if stop > start+1 && src[start] == 34 && src[stop-1] == 34 {
+                start = start+1
+                stop = stop-1
+            }
+            let value = src[start..stop].as_str()
+            if attr == "repr" && !sema_integer(value) { sema_push_diag(2002,SEMA_SEV_ERROR,start,di) }
+            if attr == "target" && !sema_target(value) { sema_push_diag(2010,SEMA_SEV_ERROR,start,di) }
+        }
+        if walk_overflow { g_sema_overflow = true }
+    }
+    if kind != AST_DECL_STRUCT && kind != AST_DECL_ENUM { return }
+    var n: usize = 0
+    walk_begin(ast_cst_node[di],sema_compute_cst_decl_start(di))
+    while walk_next() {
+        if walk_leaving { continue }
+        let sym = cst_sym[walk_node()] as u32
+        if kind == AST_DECL_ENUM && sym != g_sym_enum_variant { continue }
+        if kind == AST_DECL_STRUCT && sym != g_sym_field_decl { continue }
+        var i: u32 = 0
+        var name = walk_child(0)
+        while name.sym != AST_SYM_NONE && name.sym != g_sym_identifier {
+            i = i+1
+            name = walk_child(i)
+        }
+        if name.sym == AST_SYM_NONE { continue }
+        if n == sema_members.len { g_sema_overflow = true; return }
+        for j in 0..n {
+            let prev = sema_members[j]
+            if ast_span_eq(src,name.st,name.en,prev.st,prev.en) {
+                sema_push_diag(2004,SEMA_SEV_ERROR,name.st,di)
+                break
+            }
+        }
+        sema_members[n] = name
+        n = n+1
+        if kind == AST_DECL_ENUM {
+            let op = walk_child(i+1)
+            if op.sym == AST_SYM_NONE || !ast_src_eq(src,op.st,op.en,"=") { continue }
+            let value = walk_child(i+2)
+            let text = src[value.st..value.en].as_str()
+            if text.starts_with("\"") || text == "true" || text == "false" {
+                sema_push_diag(2003,SEMA_SEV_ERROR,value.st,di)
+            }
+        }
+    }
+    if walk_overflow { g_sema_overflow = true }
+    if kind == AST_DECL_ENUM { sema_machine(src,di,n) }
+}
+
+// Flatten only the immediate type arguments. Commas in nested types
+// belong to the child, as they do for nested calls.
+func sema_vector_type(src: []u8, di: u32) {
+    let count = sema_call_children()
+    if count == 0 { return }
+    let name = sema_call_spans[0]
+    let vec = ast_src_eq(src,name.st,name.en,"Vec")
+    if (vec && count != 3) || (!vec && count != 2) {
+        sema_push_diag(2410,SEMA_SEV_ERROR,name.st,di)
+        return
+    }
+    var width: u64 = 1
+    if vec {
+        let el = sema_call_spans[1]
+        let ty = src[el.st..el.en].as_str()
+        if ty == "u16" || ty == "i16" { width = 2 }
+        else if ty == "u32" || ty == "i32" || ty == "f32" { width = 4 }
+        else if ty == "u64" || ty == "i64" || ty == "f64" { width = 8 }
+        else if ty != "i8" && ty != "u8" {
+            sema_push_diag(2410,SEMA_SEV_ERROR,el.st,di)
+            return
+        }
+    }
+    let last = sema_call_spans[count-1]
+    let lanes = safety_amount(src,last)
+    if !safety_amount_valid || lanes < 2 || lanes > 64 || (lanes & (lanes-1)) != 0 || width*lanes > 64 {
+        sema_push_diag(2410,SEMA_SEV_ERROR,last.st,di)
+    }
+}
+
+// The finite state graph is indexed by declaration order. Enum tags may
+// be sparse or explicitly numbered, so they are never array indices here.
+var sema_edges: [16384]u64
+var sema_finals: [1024]bool
+var sema_reached: [1024]bool
+var sema_from: [1024]bool
+var sema_fsm_queue: [1024]usize
+
+func sema_state(src: []u8, start: u32, end: u32, count: usize) -> usize {
+    var a = start
+    var b = end
+    while a < b && src[a] <= 32 { a = a+1 }
+    while b > a && src[b-1] <= 32 { b = b-1 }
+    for i in 0..count {
+        let state = sema_members[i]
+        if ast_span_eq(src,a,b,state.st,state.en) { return i }
+    }
+    return count
+}
+
+// role 0 collects terminal states, 1 sources, 2 destinations.
+func sema_state_list(src: []u8, start: u32, end: u32, count: usize, role: u32) -> bool {
+    var a = start
+    if role == 1 {
+        for j in 0..count { sema_from[j] = false }
+    }
+    for p in start..end+1 {
+        if p < end && src[p] != 124 && src[p] != 44 { continue }
+        let i = sema_state(src,a,p,count)
+        if i == count { return false }
+        if role == 0 { sema_finals[i] = true }
+        else if role == 1 { sema_from[i] = true }
+        else {
+            for j in 0..count {
+                if !sema_from[j] { continue }
+                let at = j*16+i/64
+                sema_edges[at] = sema_edges[at] | (1u64 << ((i%64) as u64))
+            }
+        }
+        a = p+1
+    }
+    return true
+}
+
+func sema_transition(src: []u8, start: u32, end: u32, count: usize) -> bool {
+    if end <= start+3 || src[start] != 34 || src[end-1] != 34 { return false }
+    for i in start+1..end-2 {
+        if src[i] == 45 && src[i+1] == 62 {
+            return sema_state_list(src,start+1,i,count,1) && sema_state_list(src,i+2,end-1,count,2)
+        }
+    }
+    return false
+}
+
+func sema_machine(src: []u8, di: u32, count: usize) {
+    let fsm = (ast_flags[di] & AST_FLAG_FSM) != 0
+    let before = g_sema_diag_count
+    var initial = count
+    var selfEdges = false
+    if fsm {
+        for i in 0..count {
+            sema_reached[i] = false
+            sema_finals[i] = false
+            for j in 0..16 { sema_edges[i*16+j] = 0 }
+        }
+    }
+    for i in 0..ast_attr_count[di] {
+        let ai = ast_attr_start[di]+i
+        let attr = src[attr_name_start[ai]..attr_name_end[ai]].as_str()
+        if attr != "fsm" && attr != "transition" { continue }
+        if !fsm { sema_push_diag(2701,SEMA_SEV_ERROR,attr_start[ai],di); return }
+        var args = 0u32
+        walk_begin(attr_node[ai],attr_origin[ai])
+        while walk_next() {
+            if walk_leaving || (cst_sym[walk_node()] as u32) != g_ssym_attr_arg { continue }
+            args = args+1
+            let start = walk_start()
+            var ok = false
+            if attr == "transition" {
+                ok = sema_transition(src,start,start+cst_size[walk_node()],count)
+            } else {
+                let key = walk_child(0)
+                let op = walk_child(1)
+                let value = walk_child(2)
+                if value.sym != AST_SYM_NONE && ast_src_eq(src,op.st,op.en,"=") {
+                    let k = src[key.st..key.en].as_str()
+                    var a = value.st
+                    var b = value.en
+                    if b > a+1 && src[a] == 34 && src[b-1] == 34 { a = a+1; b = b-1 }
+                    if k == "initial" && initial == count {
+                        initial = sema_state(src,a,b,count)
+                        ok = initial < count
+                    } else if k == "terminal" {
+                        ok = sema_state_list(src,a,b,count,0)
+                    } else if k == "allow_self" {
+                        selfEdges = ast_src_eq(src,a,b,"true")
+                        ok = selfEdges || ast_src_eq(src,a,b,"false")
+                    }
+                }
+            }
+            if !ok { sema_push_diag(2701,SEMA_SEV_ERROR,start,di) }
+        }
+        if walk_overflow { g_sema_overflow = true }
+        if args == 0 { sema_push_diag(2701,SEMA_SEV_ERROR,attr_start[ai],di) }
+    }
+    if !fsm || g_sema_diag_count != before { return }
+    if initial == count {
+        sema_push_diag(2701,SEMA_SEV_ERROR,ast_start[di],di)
+        return
+    }
+    sema_fsm_queue[0] = initial
+    sema_reached[initial] = true
+    var head: usize = 0
+    var tail: usize = 1
+    while head < tail {
+        let from = sema_fsm_queue[head]
+        head = head+1
+        for i in 0..count {
+            if sema_reached[i] { continue }
+            if (sema_edges[from*16+i/64] & (1u64 << ((i%64) as u64))) != 0 {
+                sema_reached[i] = true
+                sema_fsm_queue[tail] = i
+                tail = tail+1
+            }
+        }
+    }
+    for i in 0..count {
+        if !sema_reached[i] { sema_push_diag(2702,SEMA_SEV_ERROR,sema_members[i].st,di) }
+    }
+    for i in 0..count {
+        if selfEdges || sema_finals[i] { continue }
+        var outgoing = 0u64
+        for j in 0..16 { outgoing = outgoing | sema_edges[i*16+j] }
+        if outgoing == 0 { sema_push_diag(2703,SEMA_SEV_ERROR,sema_members[i].st,di) }
+    }
+}
+
+// Direct calls can bind a local function value, a named declaration,
+// a language builtin or a helper synthesized from a declaration.
+var sema_call_locals: [2048]ChildSpan
+var sema_call_local_count: usize
+var sema_call_scope: [2048]usize
+var sema_missing: [1024]u32
+var sema_missing_decl: [1024]u32
+var sema_missing_count: usize
+
+func sema_local_call(src: []u8, name: ChildSpan) -> bool {
+    var i = sema_call_local_count
+    while i > 0 {
+        i = i-1
+        let v = sema_call_locals[i]
+        if ast_span_eq(src,v.st,v.en,name.st,name.en) { return true }
+    }
+    return false
+}
+
+func sema_builtin_call(s: str) -> bool {
+    return s == "print" || s == "println" || s == "eprint" || s == "eprintln" ||
+           s == "assert" || s == "panic" || s == "trap" || s == "some" ||
+           s == "is_some" || s == "is_none" || s == "unwrap_or" || s == "len" ||
+           s == "sizeof" || s == "clunk" || s == "delegate" || s == "revoke" ||
+           s == "vec4f" || s == "vec4i" || s == "vec16u8" || s == "money_mul_bps" ||
+           s == "timeout" || s == "mount" || s == "bind" || s == "exp" ||
+           s == "log" || s == "sin" || s == "cos" || s == "sqrt" || s == "tanh" ||
+           s == "relu" || s == "abs" || s == "min" || s == "max" || s == "floor" ||
+           s == "ceil" || s == "mul_hi" || s == "mul_wide" || s == "copy"
+}
+
+func sema_helper_call(src: []u8, name: ChildSpan) -> bool {
+    for p in name.st..name.en {
+        if src[p] != 95 || p == name.st { continue }
+        let tail = src[p..name.en].as_str()
+        for di in 0..g_ast_decl_count {
+            if !ast_span_eq(src,name.st,p,ast_name_start[di],ast_name_end[di]) { continue }
+            if ast_kind[di] == AST_DECL_CAP && tail.starts_with("_open_") { return true }
+            if (ast_flags[di] & AST_FLAG_FSM) != 0 && (tail == "_initial" ||
+                tail == "_state_count" || tail == "_is_terminal" || tail == "_transition" ||
+                tail == "_can_transition") { return true }
+            for j in 0..ast_attr_count[di] {
+                let k = ast_attr_start[di]+j
+                let attr = src[attr_name_start[k]..attr_name_end[k]].as_str()
+                if attr == "grad" && tail == "_grad" { return true }
+                if attr == "wire" && (tail.starts_with("_wire_") || tail.starts_with("__")) { return true }
+                if attr == "derive" && (tail == "_eq" || tail == "_debug" || tail == "_hash" ||
+                    tail == "_to_json" || tail == "_from_json" || tail.starts_with("__") ||
+                    tail.starts_with("_wire_")) { return true }
+            }
+        }
+    }
+    return false
 }

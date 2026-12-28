@@ -13,6 +13,9 @@ var baseDir: str
 var useManifest: bool
 var outputPath: str
 var trusted: [256]bool
+var inputStart: [256]usize
+var inputEnd: [256]usize
+var packageText: [262144]u8
 
 func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
     let start = count
@@ -61,14 +64,37 @@ func loadSource(path: str) uses /fs:rw {
         if i-start < prefix.len { problem("short script header") }
     }
     registerUnit(path,start,filled,false)
-    for i in first[unitCount]..last[unitCount] {
-        if tokens[i].kind != 1 { continue }
-        if tokens[i].word == "par" || (tokens[i].word == "budget" && tokens[i-1].word == "@") {
-            if !kudac.CheckSafety(storage[start..filled],path) { errorAt(i,"safety check failed") }
-            break
+    inputStart[unitCount] = start
+    inputEnd[unitCount] = filled
+}
+
+// The semantic pass must see sibling declarations, including forward
+// references in imports. Check the exact loaded bytes once per package.
+func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    for ns in 1..npkg+1 {
+        var n: usize = 0
+        var end: usize = 0
+        for u in 1..unitCount+1 {
+            if trusted[u] || module[u] != ns { continue }
+            let start = inputStart[u]
+            let size = inputEnd[u]-start
+            if size >= packageText.len-end { errorAt(first[u],"package exceeds checker capacity") }
+            for i in 0..size { packageText[end+i] = storage[start+i] }
+            end = end+size
+            packageText[end] = 10
+            end = end+1
+            checkFiles[n] = unitName[u]
+            checkEnds[n] = end
+            n = n+1
+        }
+        if n > 0 && kudac.CheckPackage("preflight",packageText[0..end],checkFiles[0..n],checkEnds[0..n],false) != 0 {
+            eprintln("package check failed for {}",tokens[packages[ns]].word)
+            return false
         }
     }
+    return true
 }
+
 func packSize(n: usize) {
     var x = n
     for i in 0..4 {
@@ -238,16 +264,22 @@ func resolve() uses /fs:rw {
 }
 func main() -> i32 uses /fs:rw, /env:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
+    if argc == 2 && os.argv(1) == "targets" {
+        println("native")
+        println("wasm32")
+        println("gopkg")
+        return 0
+    }
     if argc == 2 && os.argv(1) == "version" {
         println("kuda native bootstrap compiler (linux/amd64)")
         return 0
     }
-    if (argc == 3 || (argc == 4 && os.argv(2) == "--json")) && os.argv(1) == "check" {
+    if (argc == 3 || (argc == 4 && os.argv(2) == "--json")) && (os.argv(1) == "check" || os.argv(1) == "verify") {
         let path = os.argv(argc-1)
         if !suffix(path,".kd") && !path.starts_with("-") {
             checkingPackage = true
             directory(path)
-            return kudac.CheckPackage(storage[0..filled],checkFiles[0..checkCount],checkEnds[0..checkCount],argc == 4)
+            return kudac.CheckPackage(os.argv(1),storage[0..filled],checkFiles[0..checkCount],checkEnds[0..checkCount],argc == 4)
         }
     }
     if argc == 3 && os.argv(1) == "pkg" {
@@ -312,6 +344,7 @@ func main() -> i32 uses /fs:rw, /env:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr
     }
     resolve()
     if useManifest && kudac.InspectManifest(baseDir,baseDir,true) != 0 { return 2 }
+    if !checkInputs() { return 2 }
     compile()
     let out = fs.create_executable(outputPath,image[0..pc])
     if out.err != 0 || out.val != pc {

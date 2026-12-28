@@ -1,8 +1,8 @@
 # Rebuild Kuda with the standalone Linux compiler
 
 Run these commands from the extracted Linux/amd64 bundle. Choose new
-output names. Native builds create executables exclusively. The formatter and other
-commands have their own output policies.
+output names. Native builds create executables exclusively. Use a fresh
+output path for each build.
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -16,8 +16,8 @@ cmp rebuilt next
 The first build uses the Kuda library sources embedded in the ELF. The
 second reads those sources from disk. The manifest names the compiler
 modules, runtime and library sources. The seed carries the raw parser
-table forward only when the grammar binary matches byte for byte. Use the second form after editing the
-runtime or standard library. Manifest paths are relative to the working
+table forward only when the grammar binary matches byte for byte. Use
+the second form after editing the runtime or standard library. Manifest paths are relative to the working
 directory. Only use a trusted library manifest. It defines the private
 Linux runtime and its system call interface.
 
@@ -32,7 +32,10 @@ Linux runtime and its system call interface.
 
 A directory check parses each file separately, requires one package name
 and checks declarations together in filename order. It skips test files.
-The normalized package must fit in 256 KiB. Check each imported package
+The normalized package must fit in 256 KiB. The same directory form
+works for `verify`. Its JSON `sources` array maps contract offsets to
+files. Subtract the last `start` at or below the offset to get the byte
+position in that file. Check each imported package
 separately. For a single file, the CLI also accepts `lint`, `fmt`,
 `doc`, `test` and `verify`. Contract offsets are zero-based byte offsets in
 the original file. A single-file check may need a type declared by a sibling.
@@ -42,6 +45,15 @@ driver takes positional paths, for example
 `build --target=native --platform=linux/arm64 input.kd output`. It
 has different runtime and language coverage. The package compiler
 builds the compiler itself and DeltaDB on Linux/amd64.
+
+Native package builds run the checker on the loaded files for each
+local package before code generation. The same 256 KiB normalized source
+limit applies per package. The checker diagnoses unresolved direct calls,
+argument counts for named functions, duplicate fields and simple
+overlapping borrows. For state machines it checks the initial state,
+transition names, reachability and nonterminal states with no outgoing
+edges. Call targets in other packages, type inference, aliases and
+indirect calls still need deeper analysis.
 
 The checker, verifier and package build share two safety checks. KD3006
 compares literal arena capacities and nested parallel groups with the
