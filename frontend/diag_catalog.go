@@ -1207,16 +1207,8 @@ var diagCatalog = []DiagDoc{
 		GoodExample: "pkg app\nfunc ok() -> i32 { return 0; }\n",
 		Remediation: "Inspect the modified files reported by the lockfile diff, revert unintended edits, or regenerate `kuda.lock` explicitly.",
 	},
-	{
-		Code:        "KD5011",
-		Category:    "package",
-		Severity:    "error",
-		Title:       "Duplicate workspace member name",
-		Summary:     "A Kuda workspace declares two member directories resolving to the same package name.",
-		BadExample:  "pkg shared\n// declared in two separate workspace member directories\n",
-		GoodExample: "pkg shared_core\nfunc ok() -> i32 { return 0; }\n",
-		Remediation: "Give every workspace member package a unique name in its `kuda.toml`.",
-	},
+	{Code: "KD5011", Category: "package", Severity: "error", Title: "Duplicate workspace member name", Summary: "A Kuda workspace declares two member directories resolving to the same package name.", BadExample: "pkg shared\n// declared in two separate workspace member directories\n", GoodExample: "pkg shared_core\nfunc ok() -> i32 { return 0; }\n", Remediation: "Give every workspace member package a unique name in its `kuda.toml`."},
+	{Code: "KD5014", Category: "package", Severity: "error", Title: "Module not found in local module cache", Summary: "A versioned module dependency in `kuda.toml` is missing from `$KUDA_MOD_CACHE` and has no `[replace]` override.", BadExample: "pkg app\nimport shimu.net.http\n", GoodExample: "pkg app\nfunc ok() -> i32 { return 0; }\n", Remediation: "Run `kuda run scripts/kuda_get.kd -- <module>@<version>` or add a `[replace]` entry."},
 	{
 		Code:        "KD6000",
 		Category:    "kdm",

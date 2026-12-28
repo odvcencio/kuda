@@ -2919,33 +2919,37 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 					had  bool
 				}
 				var saved []savedLocal
-				if len(binds) > 0 && ed != nil && ed.Kind == KindEnum {
-					for _, v := range ed.Variants {
-						if v.Name == arm.Variant {
-							payloads := splitGenericArgs(v.Type)
-							if len(binds) > len(payloads) {
-								emit("KD2040", arm.Line, arm.Col, "too many bindings for "+ed.Name+"."+v.Name, "")
-								break
+				bind := func(name, ty string) {
+					if name == "_" { return }
+					prev, had := scope[name]
+					saved = append(saved, savedLocal{name: name, prev: prev, had: had})
+					scope[name] = ty
+				}
+				targetEd := ed
+				if len(binds) > 0 && targetEd == nil {
+					if arm.Enum == "Result" || arm.Variant == "Ok" || arm.Variant == "Some" {
+						bind(binds[0], unwrapResultOpt(st))
+					} else if arm.Variant == "Errno" {
+						bind(binds[0], "i32")
+					} else if arm.Enum != "" {
+						targetEd, _ = resolveTypeDecl(fi, arm.Enum, resolveScope)
+					} else if arm.Variant != "" {
+						if sd, _ := resolveTypeDecl(fi, arm.Variant, resolveScope); sd != nil && sd.Kind == KindStruct { bind(binds[0], arm.Variant) }
+					}
+				}
+				if len(binds) > 0 && targetEd != nil && targetEd.Kind == KindEnum {
+					for _, v := range targetEd.Variants {
+						if v.Name != arm.Variant { continue }
+						payloads := splitGenericArgs(v.Type)
+						if len(binds) > len(payloads) { emit("KD2040", arm.Line, arm.Col, "too many bindings for "+targetEd.Name+"."+v.Name, ""); break }
+						for i, bname := range binds {
+							if bname == "_" { continue }
+							if len(v.PayloadNames) != 0 {
+								if i = slices.Index(v.PayloadNames, bname); i < 0 { emit("KD2302", arm.Line, arm.Col, "unknown field "+bname+" in "+targetEd.Name+"."+v.Name, ""); continue }
 							}
-							for i, bname := range binds {
-								if bname == "_" {
-									continue
-								}
-								if len(v.PayloadNames) != 0 {
-									i = slices.Index(v.PayloadNames, bname)
-									if i < 0 {
-										emit("KD2302", arm.Line, arm.Col, "unknown field "+bname+" in "+ed.Name+"."+v.Name, "")
-										continue
-									}
-								}
-								pt := payloads[i]
-								if enumTPSet != nil {
-									pt = substGenericType(pt, enumTPSet, enumTPBind)
-								}
-								prev, had := scope[bname]
-								saved = append(saved, savedLocal{name: bname, prev: prev, had: had})
-								scope[bname] = pt
-							}
+							pt := payloads[i]
+							if enumTPSet != nil { pt = substGenericType(pt, enumTPSet, enumTPBind) }
+							bind(bname, pt)
 						}
 					}
 				}
