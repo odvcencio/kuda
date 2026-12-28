@@ -61,7 +61,7 @@ func mount(mut args: []mut str, at: usize, from: str, to: str) -> usize {
     args[at+2] = to
     return at+3
 }
-// Bind the exact library inputs, excluding the seed's raw parser tables
+// Bind the exact library inputs, excluding generated parser tables
 // and sources already covered by the standalone directory.
 var inputs: [64]str
 var inputCount: usize
@@ -168,6 +168,63 @@ func manifestCase(seed: str, name: str, allow: str, source: str, want: i32, mark
     else { assert(rc == 2 && !fs.exists(exe) && str.contains(str.from_bytes(captured[0..size]),marker)) }
 }
 
+// Edit only a scratch copy. A change to grammar source must affect
+// acceptance, and an ambiguous grammar must not produce a table.
+func substitute(path: str, dest: str, old: str, replacement: str) ! uses /fs:rw {
+    arena files(131072) {
+        let data = fs.read_file(files,path)?
+        var i: usize = 0
+        var n: usize = 0
+        var matches: usize = 0
+        while i < data.len {
+            if i+old.len <= data.len && data[i..i+old.len].as_str() == old {
+                for _, c in replacement { captured[n] = c; n = n+1 }
+                i = i+old.len
+                matches = matches+1
+            } else {
+                captured[n] = data[i]
+                n = n+1
+                i = i+1
+            }
+        }
+        if matches == 0 { fail 22 }
+        save(dest,captured[0..n])?
+    }
+}
+
+func checkGrammar(seed: str, next: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let rules = "grammar/kuda.rules"
+    let firstTable = cat(output,"/one.raw")
+    let nextTable = cat(output,"/two.raw")
+    var makeTable: [6]str = ["-i","PATH=",seed,"grammar",rules,firstTable]
+    run(makeTable)
+    assert(str.contains(line(),"conflicts=0"))
+    makeTable[2] = next
+    makeTable[5] = nextTable
+    run(makeTable)
+    compare(firstTable,nextTable)
+    let changed = cat(output,"/new.rules")
+    substitute(rules,changed,"pkg_decl - \"pkg\"","pkg_decl - \"package\"")?
+    let table = cat(output,"/new.raw")
+    makeTable[4] = changed
+    makeTable[5] = table
+    run(makeTable)
+    let sample = cat(output,"/new.kd")
+    save(sample,b"package demo\nfunc main() {}\n")?
+    var check: [5]str = [next,"check","--json",sample,table]
+    run(check)
+    check[4] = firstTable
+    var n: usize
+    let status = proc.run("/usr/bin/env",check,b"",captured,&mut n,5000)?
+    assert(status == 1 && str.contains(captured[0..n].as_str(),"KD1001"))
+    let bad = cat(output,"/conflict.rules")
+    substitute(rules,bad,"_var_ident 0R","_var_ident -")?
+    makeTable[4] = bad
+    makeTable[5] = cat(output,"/conflict.raw")
+    let rejected = proc.run("/usr/bin/env",makeTable,b"",captured,&mut n,5000)?
+    assert(rejected != 0 && !fs.exists(makeTable[5]) && str.contains(captured[0..n].as_str(),"unresolved grammar conflicts"))
+}
+
 func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if os.argc() < 3 || os.argc() > 4 {
         eprintln("usage: selfhost_native seed-elf new-output-directory [deltadb-root]")
@@ -184,9 +241,8 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let four = stage(three,"/four",false,false,"")
     compare(two,three)
     compare(three,four)
-    var edit: [3]str = ["sed","s/kuda native bootstrap compiler/kuda changed-source probe/","kudac/standalone/packages.kd"]
-    run(edit)
-    save(cat(output,"/edited.kd"),captured[0..used])?
+    checkGrammar(two,four)?
+    substitute("kudac/standalone/packages.kd",cat(output,"/edited.kd"),"kuda native bootstrap compiler","kuda changed-source probe")?
     let changed = stage(four,"/changed",false,true,"")
     var version: [2]str = [changed,"version"]
     run(version)
@@ -221,6 +277,9 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let rc = proc.run("/usr/bin/env",check,b"",captured,&mut size,5000)?
     assert(rc == 1 && str.contains(str.from_bytes(captured[0..size]),"KD2001"))
     diagnostic(four,"check","/parse.kd","pkg p\nfunc bad( {",1,"KD1001")?
+    diagnostic(four,"check","/suffix.kd","pkg p\nfunc main() {} $bad",1,"KD1001")?
+    diagnostic(four,"check","/unclosed.kd","pkg p\nfunc main() {} \"open",1,"KD1001")?
+    diagnostic(four,"check","/adjacent.kd","pkg p\nstruct Link<T> { val: T, next: Idx<Link<T>> }\n@atomic_step\nfunc halve(n: usize) -> usize { return n >> 1 }",0,"\"ok\":true")?
     diagnostic(four,"check","/asi.kd","pkg p\nstruct R { v: i32, }\nfunc f(r: ?R) -> i32 {\n return (r ?? R.{ v: 0 }).v\n}\n",0,"\"ok\":true")?
     diagnostic(four,"verify","/badIndex.kd","pkg p\nfunc f(s: []u8) -> u8 {\n return s[0]\n}",1,"\"offsets\":[38]")?
     diagnostic(four,"verify","/guarded.kd","pkg p\nfunc f(s: []u8) -> !u8 {\n if s.len == 0 || s[0] == 1 { fail 22 }\n return s[0]\n}",0,"\"ok\":true")?

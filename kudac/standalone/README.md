@@ -15,11 +15,37 @@ cmp rebuilt next
 
 The first build uses the Kuda library sources embedded in the ELF. The
 second reads those sources from disk. The manifest names the compiler
-modules, runtime and library sources. The seed carries the raw parser
-table forward only when the grammar binary matches byte for byte. Use
-the second form after editing the runtime or standard library. Manifest paths are relative to the working
-directory. Only use a trusted library manifest. It defines the private
+modules, runtime and library sources. The second form also regenerates
+the parser tables from `grammar/kuda.rules`. Use it after editing the
+grammar, runtime or standard library. Manifest paths are relative to the
+working directory. Only use a trusted library manifest. It defines the private
 Linux runtime and its system call interface.
+
+## Generate a parser table
+
+Run the generator twice from the extracted bundle. Each invocation reads
+only the grammar source and writes a new GTSV3RAW file.
+
+```sh
+./bin/kuda grammar grammar/kuda.rules a.raw
+./rebuilt grammar grammar/kuda.rules b.raw
+cmp a.raw b.raw
+./bin/kuda check --json examples/wc_script.kd a.raw
+```
+
+Each line in `grammar/kuda.rules` lists a nonterminal, precedence and one
+production. Quote literal tokens. Use `-` for no precedence, `9L` or `9R` for
+left or right associativity at level 9, or `9P` for precedence alone. A
+leading underscore hides a node in the visible tree. Append `@id` to a
+keyword literal to expose it as an identifier. Only the start symbol
+can have an empty production. The generator builds lexical states, LR
+kernels, LALR lookaheads and compressed action rows. Unresolved conflicts
+stop generation. The lexical classes for numbers, comments, strings and
+paths live in `kudac/standalone/generate_lex.kd`.
+
+The source bundle treats `--tables FILE` as an optional byte comparison.
+A mismatching file stops the build. The standalone generator targets
+GTSV3RAW. The frozen Go frontend uses a different grammar format.
 
 ## Check a package and inspect a file
 
@@ -137,15 +163,16 @@ kuda build -o "$TMPDIR/package-native" scripts/package_selfhost_native.kd
 "$TMPDIR/package-native" "$(command -v kuda)" ./dist/standalone
 ```
 
-Use a seed that includes the command driver and parser tables. An older
-preview that only supports builds cannot supply these resources.
+Use a seed with the standalone command driver. The first compiler
+build uses its embedded parser. The next two generate their own tables
+from the supplied grammar and compare the resulting executables.
 
 ## Scope and trust
 
 This preview runs on Linux/amd64. The initial
 seed was bootstrapped with the earlier Go-based Kuda native compiler.
-The parser tables came from the earlier bootstrap driver. Rebuilding
-from the packaged sources requires only the supplied compiler ELF. A fixed
+The compiler in this archive generates its parser tables in Kuda.
+Rebuilding from the packaged sources requires only the supplied ELF. A fixed
 point establishes reproducibility for the given seed. Verify the seed's
 provenance independently before trusting it.
 
