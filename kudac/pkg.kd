@@ -95,6 +95,13 @@ var g_pkg_ws_start: [64]u32
 var g_pkg_ws_end: [64]u32
 var g_pkg_ws_count: u32 = 0
 
+struct PkgSpan { st: u32, en: u32, }
+var g_pkg_dep_module: [128]bool
+var g_pkg_module_start: u32
+var g_pkg_module_end: u32
+var g_pkg_override_count: usize
+var g_pkg_override_keys: [128]PkgSpan
+var g_pkg_override_paths: [128]PkgSpan
 var g_pkg_dep_name_start: [128]u32
 var g_pkg_dep_name_end: [128]u32
 var g_pkg_dep_path_start: [128]u32
@@ -104,18 +111,6 @@ var g_pkg_dep_ver_end: [128]u32
 var g_pkg_dep_caps_mask: [128]u64
 var g_pkg_dep_flags: [128]u32
 var g_pkg_dep_count: u32 = 0
-// A module identity is never itself a filesystem path. Preserve it until
-// [replace] and [dependencies] have both been read, in either order.
-var g_pkg_module_start: [128]u32
-var g_pkg_module_end: [128]u32
-struct PkgReplacement {
-    key_start: u32
-    key_end: u32
-    path_start: u32
-    path_end: u32
-}
-var g_pkg_replacements: [128]PkgReplacement
-var g_pkg_replace_count: u32 = 0
 
 // Dependency DAG adjacency list: edge (u -> v) means u depends on v (v before u).
 var g_pkg_dag_n: u32 = 0
@@ -342,19 +337,19 @@ func pkg_count_str_array(src: []u8, pos: u32, end: u32) -> u32 {
     return cnt
 }
 
-func pkg_replacement(src: []u8, start: u32, end: u32) -> u32 {
-    if start < end {
-        let key = str.from_bytes(src[start..end])
-        for i in 0..g_pkg_replace_count {
-            let r = g_pkg_replacements[i]
-            if pkg_span_eq(src, r.key_start, r.key_end, key) { return i as u32 }
+func pkg_replacement(src: []u8, key: str) -> str {
+    for i in 0..g_pkg_override_count {
+        let k = g_pkg_override_keys[i]
+        if pkg_span_eq(src,k.st,k.en,key) {
+            let v = g_pkg_override_paths[i]
+            return src[v.st..v.en].as_str()
         }
     }
-    return g_pkg_replace_count
+    return ""
 }
 
 func pkg_parse_replace(src: []u8, ks: u32, ke: u32, vs: u32, ve: u32) -> u32 {
-    if g_pkg_replace_count >= PKG_MAX_DEPS { return PKG_ERR_OVERFLOW }
+    if g_pkg_override_count >= g_pkg_override_keys.len { return PKG_ERR_OVERFLOW }
     var start = ks
     var end = ke
     if ks < ke && src[ks] == 34u8 {
@@ -362,29 +357,14 @@ func pkg_parse_replace(src: []u8, ks: u32, ke: u32, vs: u32, ve: u32) -> u32 {
         start = g_pkg_qs
         end = g_pkg_qe
     }
-    if start >= end || pkg_replacement(src, start, end) < g_pkg_replace_count {
+    if start >= end || pkg_replacement(src,src[start..end].as_str()) != "" {
         return PKG_ERR_PARSE
     }
     if pkg_read_quoted(src, vs, ve) != ve || g_pkg_qs == g_pkg_qe { return PKG_ERR_PARSE }
-    g_pkg_replacements[g_pkg_replace_count] = PkgReplacement.{
-        key_start: start, key_end: end, path_start: g_pkg_qs, path_end: g_pkg_qe,
-    }
-    g_pkg_replace_count = g_pkg_replace_count + 1
+    g_pkg_override_keys[g_pkg_override_count] = PkgSpan.{st:start,en:end}
+    g_pkg_override_paths[g_pkg_override_count] = PkgSpan.{st:g_pkg_qs,en:g_pkg_qe}
+    g_pkg_override_count = g_pkg_override_count+1
     return PKG_OK
-}
-
-func pkg_apply_replacements(src: []u8) {
-    for i in 0..g_pkg_dep_count {
-        // Prefer an alias override to a shared module override.
-        var idx = pkg_replacement(src, g_pkg_dep_name_start[i], g_pkg_dep_name_end[i])
-        if idx == g_pkg_replace_count {
-            idx = pkg_replacement(src, g_pkg_module_start[i], g_pkg_module_end[i])
-        }
-        if idx < g_pkg_replace_count {
-            g_pkg_dep_path_start[i] = g_pkg_replacements[idx].path_start
-            g_pkg_dep_path_end[i] = g_pkg_replacements[idx].path_end
-        }
-    }
 }
 
 func pkg_parse_dep_entry(src: []u8, ns: u32, ne: u32, vs: u32, ve: u32) -> u32 {
@@ -392,10 +372,13 @@ func pkg_parse_dep_entry(src: []u8, ns: u32, ne: u32, vs: u32, ve: u32) -> u32 {
         return PKG_ERR_OVERFLOW
     }
     let idx: u32 = g_pkg_dep_count
+    if ns >= ne { return PKG_ERR_PARSE }
+    for i in 0..idx {
+        if pkg_span_eq(src,g_pkg_dep_name_start[i],g_pkg_dep_name_end[i],src[ns..ne].as_str()) { return PKG_ERR_PARSE }
+    }
+    g_pkg_dep_module[idx] = false
     g_pkg_dep_name_start[idx] = ns
     g_pkg_dep_name_end[idx] = ne
-    g_pkg_module_start[idx] = 0
-    g_pkg_module_end[idx] = 0
     g_pkg_dep_path_start[idx] = 0
     g_pkg_dep_path_end[idx] = 0
     g_pkg_dep_ver_start[idx] = 0
@@ -409,7 +392,7 @@ func pkg_parse_dep_entry(src: []u8, ns: u32, ne: u32, vs: u32, ve: u32) -> u32 {
     }
     // Simple shorthand: foo = "1.2.3" or foo = "github.com/org/repo@v0.1.0"
     if src[p] == 34u8 {
-        if pkg_read_quoted(src, p, ve) == 0 {
+        if pkg_read_quoted(src, p, ve) != ve || g_pkg_qs == g_pkg_qe {
             return PKG_ERR_PARSE
         }
         var at_pos: u32 = g_pkg_qe
@@ -422,8 +405,9 @@ func pkg_parse_dep_entry(src: []u8, ns: u32, ne: u32, vs: u32, ve: u32) -> u32 {
             k = k + 1
         }
         if at_pos < g_pkg_qe && at_pos > g_pkg_qs && at_pos + 1 < g_pkg_qe {
-            g_pkg_module_start[idx] = g_pkg_qs
-            g_pkg_module_end[idx] = at_pos
+            g_pkg_dep_path_start[idx] = g_pkg_qs
+            g_pkg_dep_module[idx] = true
+            g_pkg_dep_path_end[idx] = at_pos
             g_pkg_dep_ver_start[idx] = at_pos + 1
             g_pkg_dep_ver_end[idx] = g_pkg_qe
         } else {
@@ -458,13 +442,10 @@ func pkg_parse_dep_entry(src: []u8, ns: u32, ne: u32, vs: u32, ve: u32) -> u32 {
         if pkg_span_eq(src, ks, ke, "path") || pkg_span_eq(src, ks, ke, "module") {
             let next: u32 = pkg_read_quoted(src, i, ve)
             if next == 0 { return PKG_ERR_PARSE; }
-            if pkg_span_eq(src, ks, ke, "module") {
-                g_pkg_module_start[idx] = g_pkg_qs
-                g_pkg_module_end[idx] = g_pkg_qe
-            } else {
-                g_pkg_dep_path_start[idx] = g_pkg_qs
-                g_pkg_dep_path_end[idx] = g_pkg_qe
-            }
+            if g_pkg_dep_path_end[idx] != 0 || g_pkg_qs == g_pkg_qe { return PKG_ERR_PARSE }
+            g_pkg_dep_module[idx] = pkg_span_eq(src,ks,ke,"module")
+            g_pkg_dep_path_start[idx] = g_pkg_qs
+            g_pkg_dep_path_end[idx] = g_pkg_qe
             i = next
         } else if pkg_span_eq(src, ks, ke, "private") {
             let bs: u32 = i
@@ -476,7 +457,7 @@ func pkg_parse_dep_entry(src: []u8, ns: u32, ne: u32, vs: u32, ve: u32) -> u32 {
             }
         } else if pkg_span_eq(src, ks, ke, "version") {
             let next: u32 = pkg_read_quoted(src, i, ve)
-            if next == 0 { return PKG_ERR_PARSE; }
+            if next == 0 || g_pkg_dep_ver_end[idx] != 0 || g_pkg_qs == g_pkg_qe { return PKG_ERR_PARSE }
             g_pkg_dep_ver_start[idx] = g_pkg_qs
             g_pkg_dep_ver_end[idx] = g_pkg_qe
             i = next
@@ -538,8 +519,10 @@ func pkg_parse_manifest(src: []u8) -> ManifestSummary {
         has_ceiling: false,
     }
     g_pkg_ws_count = 0
+    g_pkg_override_count = 0
+    g_pkg_module_start = 0
+    g_pkg_module_end = 0
     g_pkg_dep_count = 0
-    g_pkg_replace_count = 0
 
     let total: u32 = src.len as u32
     var pos: u32 = 0
@@ -602,7 +585,11 @@ func pkg_parse_manifest(src: []u8) -> ManifestSummary {
         let ve: u32 = pkg_trim_end(src, vs, le)
 
         if section == PKG_SEC_PACKAGE {
-            if pkg_span_eq(src, ks, ke, "name") {
+            if pkg_span_eq(src,ks,ke,"module") {
+                if g_pkg_module_end != 0 || pkg_read_quoted(src,vs,ve) != ve || g_pkg_qs == g_pkg_qe { sum.err_code = PKG_ERR_PARSE; return sum }
+                g_pkg_module_start = g_pkg_qs
+                g_pkg_module_end = g_pkg_qe
+            } else if pkg_span_eq(src, ks, ke, "name") {
                 if pkg_read_quoted(src, vs, ve) == 0 {
                     sum.err_code = PKG_ERR_PARSE
                     return sum
@@ -660,7 +647,6 @@ func pkg_parse_manifest(src: []u8) -> ManifestSummary {
         }
     }
 
-    if g_pkg_replace_count > 0 { pkg_apply_replacements(src) }
     sum.member_count = g_pkg_ws_count
     sum.dep_count = g_pkg_dep_count
     sum.ok = true

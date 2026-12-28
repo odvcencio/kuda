@@ -168,6 +168,23 @@ name across branches, including mixed atomic and ordinary access. These
 checks do not establish race freedom through aliases or function calls.
 An arena with an unevaluated capacity fails a declared arena budget.
 
+The native tools report KD8003 when the source estimate for
+`@budget(stack = 4KiB)` exceeds the limit. A package build also checks
+the final frame sizes along the longest direct call chain for each
+reachable specialization. The source estimate uses declared local and
+parameter types. It cannot predict all temporaries, alignment, external
+calls or runtime stack use. A successful source check can still fail at
+build time.
+
+`@budget(steps = 100)` counts statements, direct calls and loop iterations.
+KD8005 means the limit was exceeded or the checker could not establish
+a bound. A literal range and a simple local counter with a single unit
+update have inferred bounds. For other loops, `@loop_bound(10)` supplies a
+trusted maximum per loop. A recursive call requires an explicit
+`@stack_bound(128B)` for a stack estimate. Recursion still has no proven
+step bound. These annotations are assumptions, with no runtime enforcement.
+Steps do not measure elapsed time or machine instructions.
+
 ## Count calls and loop iterations
 
 Run this example from the extracted archive.
@@ -186,6 +203,39 @@ process exit skips the report. The compiler rejects instrumentation of
 `@realtime` code with KD3402. The default `--instrument=none` emits no
 counters. Native package builds accept `--simd=auto` and `--simd=scalar`.
 A forced SIMD feature that this backend cannot emit produces KD2414.
+
+## Resolve dependencies offline
+
+To use the DeltaDB client, declare the module in `kuda.toml`.
+
+```toml
+[dependencies]
+deltadb = "github.com/odvcencio/deltadb@v0.5.0"
+```
+
+Use `import deltadb.client` and call `client.Port(b"localhost:5432")`.
+For local development, run the compiler with
+`KUDA_REPLACE=deltadb=../deltadb` or set `deltadb = "../deltadb"`
+under `[replace]`. The resolver tries the environment override first, then
+the manifest override, an explicit `{ path = "../deltadb" }` dependency
+and finally the requested version in the module cache. Override keys may
+be aliases or full module paths. Relative paths start at the importing
+manifest's directory.
+
+Set `KUDA_MOD_CACHE` to choose the cache. The default is
+`$XDG_CACHE_HOME/kuda/mod` or `$HOME/.cache/kuda/mod`. The compiler checks
+`private/<module>@<version>` before `<module>@<version>`. It reads local
+files only. A missing cached version or a mismatched cache manifest
+produces KD5014. The native compiler requires matching dependency and
+package names. It rejects conflicting versions and does not negotiate a
+version or fetch modules.
+
+Directory `check`, `verify` and native builds diagnose source import
+cycles (KD5001), unknown embedded modules (KD5002), missing or relative
+imports (KD5003), access outside the parent of an `internal` package
+(KD5004) and mixed package declarations (KD5005). `pkg` checks the
+manifest graph, capabilities and lockfile. Run `check` on the source
+directory to check its source imports.
 
 ## Check a manifest
 
@@ -297,8 +347,7 @@ can fail or compile differently. The full compiler's release checks still
 apply.
 
 The loader orders regular `.kd` files by name and skips `*_test.kd` in
-directories. Pass a test program explicitly to build it. Imports resolve
-by their final package name. The bundled modules include `std.text`,
+directories. Pass a test program explicitly to build it. Imported packages must have distinct final names in a program. The bundled modules include `std.text`,
 `std.crypto`, `std.sort` and `x.turboquant`. The native scheduler has
 128 fiber slots including the entry fiber. Buffered scalar channels
 accept capacities of 1 through 256. The supported `alt` form is a single

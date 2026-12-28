@@ -48,6 +48,15 @@ func LintFiles(paths: []str, json: bool, group: bool, table: str) -> i32 uses /f
     }
 }
 
+func package_mismatch(file: str,json: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    if json { println("{\"ok\":false,\"stage\":\"package\",\"errors\":1,\"codes\":[\"KD5005\"]}") }
+    else { eprintln("KD5005 different package in {}",file) }
+    return 1
+}
+
+var has_imports: bool
+func HasImports() -> bool { return has_imports }
+
 // Parse each unit independently first. A missing delimiter or a second
 // package cannot be repaired by an unrelated file later in the directory.
 // The grammar accepts repeated package and import clauses, so the final
@@ -57,6 +66,8 @@ func CheckPackage(cmd: str, raw: []u8, names: []str, ends: []usize, json: bool, 
     if gtsv3_load(blob) != 0 { return cli_report(json,"grammar",1,0) }
     ast_init_syms(blob)
     let packageSym = ast_find_sym(blob,"pkg_decl")
+    let importSym = ast_find_sym(blob,"import_decl")
+    has_imports = false
     var start: usize = 0
     var expected: [1024]u8
     var size: usize = 0
@@ -81,6 +92,7 @@ func CheckPackage(cmd: str, raw: []u8, names: []str, ends: []usize, json: bool, 
                 continue
             }
             let sym = cst_sym[walk_node()] as u32
+            if sym == importSym { has_imports = true }
             if sym == packageSym { found = found+1; depth = walk_depth; continue }
             if depth == 0 || cst_kids_len[walk_node()] != 0 || sym == g_sym_comment { continue }
             let off = walk_start() as usize
@@ -91,18 +103,19 @@ func CheckPackage(cmd: str, raw: []u8, names: []str, ends: []usize, json: bool, 
                 if n == expected.len { return cli_report(json,"package name capacity",1,0) }
                 if i == 0 { expected[n] = bytes[j] }
                 else if n >= size || expected[n] != bytes[j] {
-                    eprintln("different package in {}",names[i])
-                    return cli_report(json,"package",1,0)
+                    return package_mismatch(names[i],json)
                 }
                 n = n+1
             }
         }
         if i == 0 { size = n }
+        if !walk_overflow && found == 1 && n > 0 && n != size { return package_mismatch(names[i],json) }
         if walk_overflow || found != 1 || n == 0 || n != size {
             eprintln("expected one matching package in {}",names[i])
             return cli_report(json,"package",1,0)
         }
     }
+    if cmd == "headers" { return 0 }
     for i in 0..names.len {
         cli_unit_names[i] = names[i]
         cli_unit_ends[i] = ends[i]
@@ -131,167 +144,4 @@ func CheckBundleSource(blob: []u8,raw: []u8,name: str) -> bool uses /io/stderr:w
 func ScriptHasPackage(src: []u8) -> bool {
     let p = asi_skip_ws_comments(src,0)
     return p+3 < src.len && ast_src_eq(src,p,p+3,"pkg") && !asi_is_id_cont(src[p+3])
-}
-// Collect the dependency graph before resolving names. Source permissions
-// come from the exact bytes compiled, attributed to the declaring module.
-func BeginProject(path: str, dir: str, build: bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
-    cli_silent = build
-    return inspectProject(path,dir)
-}
-func inspectProject(path: str, dir: str) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
-    cli_native_graph = true
-    let lock = cli_join(dir,"/kuda.lock","")
-    if lock == "" { return 2 }
-    cli_track_lock = fs.exists(lock)
-    return cli_pkg(path) ?? 2i32
-}
-
-func ModuleID(owner: u32, name: str) -> u32 {
-    if name == cli_string(cli_names[owner]) { return owner }
-    for i in 0..cli_edges {
-        if cli_parent[i] == owner && name == cli_string(cli_dep_name[i]) { return cli_dep[i] }
-    }
-    // A plain directory has no dependency table of its own. It can
-    // import siblings declared by its enclosing manifest. Keep an edge
-    // for the actual import so its caller's capability ceiling still
-    // includes transitive effects and cycles still fail the DAG check.
-    if cli_manifestless[owner] {
-        for i in 0..cli_edges {
-            if cli_parent[i] != cli_scope[owner] || name != cli_string(cli_dep_name[i]) { continue }
-            if cli_edges >= PKG_MAX_EDGES { return PKG_MAX_NODES }
-            cli_parent[cli_edges] = owner
-            cli_dep[cli_edges] = cli_dep[i]
-            cli_dep_name[cli_edges] = cli_dep_name[i]
-            cli_edges = cli_edges+1
-            return cli_dep[i]
-        }
-    }
-    return PKG_MAX_NODES
-}
-
-func ModuleDir(id: u32) -> str uses /fs:ro {
-    let base = cli_string(cli_dirs[id])
-    let src = cli_join(base,"src","")
-    if src == "" { return "" }
-    if fs.exists(src) { return src }
-    return str.slice(base,0,base.len-1)
-}
-
-func IncludeSource(id: u32, path: str, data: []u8) -> bool {
-    if cli_track_lock {
-        let key = cli_source_name(path)
-        var found = false
-        for slot in 0..cli_locked_count {
-            if cli_string(cli_locked_paths[slot]) == key { found = true; break }
-        }
-        if !found { return false }
-        pkg_sha256_compute(data)
-        if !cli_match_source(path) { return false }
-    }
-    cli_seen[id] = true
-    cli_uses[id] = cli_uses[id] | cli_source_caps(id,path,data)
-    return true
-}
-
-var scan_buffer: [4194304]u8
-
-func scan_file(id: u32, path: str) -> !u32 uses /fs:ro {
-    let fd = fs.open_ro(path)?
-    defer fs.close(fd)
-    let size = fs.fsize(fd)?
-    if size > scan_buffer.len as u64 { return PKG_ERR_OVERFLOW }
-    var at: usize = 0
-    while at < size as usize {
-        let n = fs.pread(fd,at as u64,scan_buffer[at..size as usize])?
-        if n == 0 { return PKG_ERR_PARSE }
-        at = at+n
-    }
-    if !IncludeSource(id,path,scan_buffer[..at]) { return PKG_ERR_TAMPER }
-    return PKG_OK
-}
-
-func scan_package(id: u32, dir: str) -> !u32 uses /fs:ro {
-    var queue: [256]str
-    var buf: [65536]u8
-    var next: usize = 0
-    var count: usize = 1
-    var base = dir
-    while base.len > 1 && base[base.len-1] == 47 { base = str.slice(base,0,base.len-1) }
-    let sub = cli_join(base,"/src","")
-    if sub == "" { return PKG_ERR_OVERFLOW }
-    queue[0] = base
-    if fs.exists(sub) { queue[0] = sub }
-    while next < count {
-        let folder = queue[next]
-        next = next+1
-        let bytes = fs.list(folder,buf)?
-        var i: usize = 0
-        while i < bytes {
-            if bytes-i < 20 { return PKG_ERR_PARSE }
-            let width = (buf[i+16] as usize)+(buf[i+17] as usize)*256
-            if width < 20 || width > bytes-i { return PKG_ERR_PARSE }
-            let kind = buf[i+18]
-            let start = i+19
-            i = i+width
-            if buf[start] == 46 { continue }
-            var end = start
-            while end < i && buf[end] != 0 { end = end+1 }
-            let name = buf[start..end].as_str()
-            if kind == 4 {
-                if count == queue.len { return PKG_ERR_OVERFLOW }
-                let child = cli_join(folder,"/",name)
-                let manifest = cli_join(child,"/kuda.toml","")
-                if child == "" || manifest == "" { return PKG_ERR_OVERFLOW }
-                if fs.exists(manifest) { continue }
-                queue[count] = child
-                count = count+1
-            } else if kind == 8 && name.ends_with(".kd") && !name.ends_with("_test.kd") {
-                let path = cli_join(folder,"/",name)
-                if path == "" { return PKG_ERR_OVERFLOW }
-                let rc = scan_file(id,path)?
-                if rc != PKG_OK { return rc }
-            } else if kind == 0 || (kind == 10 && name.ends_with(".kd")) {
-                return PKG_ERR_PARSE
-            }
-        }
-    }
-    return PKG_OK
-}
-
-func FinishProject(build: bool) -> i32 uses /fs:ro, /io/stderr:wo {
-    for id in 0..cli_nodes {
-        if cli_names[id].size == 0 { continue }
-        if !build || !cli_seen[id] {
-            let dir = cli_string(cli_dirs[id])
-            let rc = scan_package(id,dir) ?? PKG_ERR_PARSE
-            if rc != PKG_OK { cli_package_error = rc; eprintln("KD{} cannot inspect {}",rc,dir); return 1 }
-        }
-        if !cli_seen[id] && (id > 0 || cli_root_limited) {
-            eprintln("kudac: no source found for {}",cli_string(cli_names[id]))
-            return 1
-        }
-    }
-    let status = cli_graph(cli_root_allow,cli_root_limited)
-    if status != PKG_OK { cli_graph_error(status); return 1 }
-    return 0
-}
-
-func InspectManifest(path: str, dir: str) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
-    let rc = BeginProject(path,dir,false)
-    if rc != 0 { return rc }
-    return FinishProject(false)
-}
-
-// Only print a package JSON object for a failure or for an explicit
-// manifest. Directory checks continue with their regular semantic result.
-func CheckManifest(path: str,dir: str,json: bool,only: bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
-    cli_silent = true
-    cli_package_error = PKG_ERR_PARSE
-    var rc = inspectProject(path,dir)
-    if rc == 0 { rc = FinishProject(false) }
-    if json && (only || rc != 0) {
-        if rc == 0 { println("{\"ok\":true,\"stage\":\"package\",\"errors\":0,\"codes\":[]}") }
-        else { println("{\"ok\":false,\"stage\":\"package\",\"errors\":1,\"codes\":[\"KD{}\"]}",cli_package_error) }
-    } else if only && rc == 0 { println("manifest checks passed") }
-    return rc
 }

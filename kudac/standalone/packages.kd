@@ -18,8 +18,6 @@ var inputEnd: [512]usize
 var unitOwner: [512]u32
 var loadingOwner: u32
 var expectedPackage: str
-var checkProject: bool
-var checkJson: bool
 
 func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
     let start = count
@@ -38,7 +36,7 @@ func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
         // complete import path as its identity even in that shorthand.
         if full != name || expectedPackage.len <= name.len || !suffix(expectedPackage,name) ||
             expectedPackage[expectedPackage.len-name.len-1] != 46 {
-            errorAt(pos-1,"import package mismatch")
+            errorAt(pos-1,"KD5003 import package mismatch")
         }
         full = expectedPackage
     }
@@ -56,7 +54,9 @@ func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
     trusted[unitCount] = builtin
     if !builtin && ns != 0 {
         for u in 1..unitCount {
-            if trusted[u] && module[u] == ns { problem("cannot extend bundled package") }
+            if module[u] != ns { continue }
+            if trusted[u] { problem("cannot extend bundled package") }
+            if unitOwner[u] != loadingOwner { problem("KD5011 conflicting package names") }
         }
     }
     if builtin {
@@ -70,27 +70,30 @@ func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
 func loadSource(path: str) uses /fs:rw {
     let start = filled
     readSource(path)
-    if useManifest && !kudac.IncludeSource(loadingOwner,path,storage[start..filled]) { problem("unlisted or modified locked source") }
-    if filled-start >= 2 && storage[start] == 35 && storage[start+1] == 33 {
+    registerSource(path,start,filled)
+}
+func registerSource(path: str,start: usize,end: usize) {
+    if useManifest && !kudac.IncludeSource(loadingOwner,path,storage[start..end]) { problem("KD5010 unlisted or modified locked source") }
+    if end-start >= 2 && storage[start] == 35 && storage[start+1] == 33 {
         let prefix = b"pkg main"
         var i = start
-        while i < filled && storage[i] != 10 {
+        while i < end && storage[i] != 10 {
             storage[i] = 32
             i = i+1
         }
-        if !kudac.ScriptHasPackage(storage[i..filled]) {
+        if !kudac.ScriptHasPackage(storage[i..end]) {
             if i-start < prefix.len { problem("short script header") }
             for j in 0..prefix.len { storage[start+j] = prefix[j] }
         }
     }
-    registerUnit(path,start,filled,false)
+    registerUnit(path,start,end,false)
     inputStart[unitCount] = start
-    inputEnd[unitCount] = filled
+    inputEnd[unitCount] = end
 }
 
 // The semantic pass must see sibling declarations, including forward
 // references in imports. Check the exact loaded bytes once per package.
-func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func checkInputs(command: str, json: bool) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var valid = true
     // Before code generation the output image is free after its reserved
     // ELF header. Split this space between the exact package snapshot and
@@ -103,7 +106,7 @@ func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
         if step == npkg { ns = root }
         else if step >= root { ns = step+1 }
         var cmd = "preflight"
-        if checkProject && ns == root { cmd = "check" }
+        if command != "" && ns == root { cmd = command }
         var n: usize = 0
         var end: usize = 0
         for u in 1..unitCount+1 {
@@ -119,9 +122,9 @@ func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
             checkEnds[n] = end
             n = n+1
         }
-        if n > 0 && kudac.CheckPackage(cmd,packageText[0..end],checkFiles[0..n],checkEnds[0..n],checkJson,image[split..image.len]) != 0 {
+        if n > 0 && kudac.CheckPackage(cmd,packageText[0..end],checkFiles[0..n],checkEnds[0..n],json,image[split..image.len]) != 0 {
             eprintln("package check failed for {}",packagePath[ns])
-            if checkProject { return false }
+            if command != "" { return false }
             valid = false
         }
     }
@@ -315,76 +318,163 @@ func bindImport(u: usize, name: str, target: usize) {
     importHead[u] = bindingCount
 }
 
-func resolveImport(u: usize) uses /fs:rw {
+func sourcePath(path: str) -> str {
+    var start: usize = 0
+    while start+1 < path.len && path[start] == 46 && path[start+1] == 47 { start = start+2 }
+    return str.slice(path,start,path.len)
+}
+func checkInternal(at: usize,base: str,sub: str,node: u32,from: u32) {
+    let file = sourcePath(unitName[tokens[at].unit])
+    var start: usize = 0
+    for i in 0..sub.len+1 {
+        if i < sub.len && sub[i] != 47 { continue }
+        if str.slice(sub,start,i) == "internal" {
+            let parentDir = sourcePath(join(base,"",str.slice(sub,0,start)))
+            if node != from || !file.starts_with(parentDir) {
+                errorAt(at,"KD5004 import outside internal package parent")
+            }
+        }
+        start = i+1
+    }
+}
+// Normalize paths once. Keep dots in quoted module names such as
+// "acme.test/lib". A dotted identifier import spells the same components
+// as a slash-separated path.
+func importPath() -> str {
     let start = written
     if tokens[pos].kind == 3 {
-        let q = word().bytes()
+        let path = word()
+        if !kudac.ValidImport(path) { errorAt(pos,"KD5003 invalid import path") }
         pos = pos+1
-        if q.len == 0 { errorAt(pos-1,"empty import path") }
-        for i in 0..q.len {
-            if q[i] == 47 { appendByte(46) }
-            else { appendByte(q[i]) }
+        for i in 0..path.len { if path[i] == 47 { return path } }
+        for i in 0..path.len {
+            if path[i] == 46 { appendByte(47) }
+            else { appendByte(path[i]) }
         }
     } else {
         appendText(ident())
-        while take(".") { appendByte(46); appendText(ident()) }
+        while take(".") { appendByte(47); appendText(ident()) }
     }
-    let key = spellings[start..written]
-    var split = key.len
+    let path = spellings[start..written].as_str()
+    if !kudac.ValidImport(path) { errorAt(pos-1,"KD5003 invalid import path") }
+    return path
+}
+
+// A manifest name and a quoted module path resolve to one package.
+// Keep full package identity separate from each file's local binding.
+func resolveImport(u: usize) uses /fs:rw {
+    let at = pos
+    let path = importPath()
+    var split = path.len
     var leaf: usize = 0
-    for i in 0..key.len {
-        if key[i] == 46 {
-            if i == leaf || i+1 == key.len { problem("invalid import path") }
+    for i in 0..path.len {
+        if path[i] == 47 {
             if leaf == 0 { split = i }
             leaf = i+1
-        } else if !alpha(key[i]) && (i == leaf || digit(key[i]) >= 10) {
-            problem("invalid import path")
         }
     }
-    let name = key[leaf..].as_str()
-    let head = key[..split].as_str()
-    let full = key.as_str()
+    let name = str.slice(path,leaf,path.len)
     var alias = name
     if take("as") { alias = ident() }
     let saved = pos
-    let builtin = head == "std" || head == "x"
-    var owner = 128u32
-    if useManifest && !trusted[u] && !builtin {
-        owner = kudac.ModuleID(unitOwner[u],head)
-        if owner == 128 { errorAt(saved-1,"undeclared module dependency") }
+    var prefix = str.slice(path,0,split)
+    let builtin = prefix == "std" || prefix == "x"
+    let mapped = useManifest && !trusted[u] && !builtin
+    let from = unitOwner[u]
+    var owner = from
+    if mapped {
+        // A quoted module path may itself include several components.
+        var end = path.len
+        while true {
+            owner = kudac.ModuleID(from,str.slice(path,0,end))
+            if owner != 128 { break }
+            if end == split { errorAt(at,"KD5003 undeclared module dependency") }
+            while end > split {
+                end = end-1
+                if path[end] == 47 { break }
+            }
+        }
+        if !kudac.RecordImport(from,owner) { errorAt(at,"KD5012 import graph capacity") }
+        split = end
+        prefix = kudac.ModuleName(owner)
     }
+    let sub = str.slice(path,split,path.len)
+    let start = written
+    appendText(prefix)
+    for i in 0..sub.len {
+        if sub[i] == 47 { appendByte(46) }
+        else { appendByte(sub[i]) }
+    }
+    let full = spellings[start..written].as_str()
     var other = packageID(full)
-    if other == 0 && (builtin || owner == 128) {
+    if other == 0 && !mapped {
         unpack(name)
         pos = saved
         other = packageID(full)
     }
-    if other == 0 {
-        if builtin || (owner == 128 && split == key.len) {
-            errorAt(saved-1,"unavailable import")
-        }
+    if builtin && (other == 0 || !trusted[tokens[packages[other]].unit]) {
+        errorAt(at,"KD5002 unavailable import")
+    }
+    if !builtin && (mapped || other == 0) {
+        if !mapped && sub == "" { errorAt(at,"KD5003 unavailable import") }
         var dir = baseDir
-        if owner != 128 {
+        if mapped {
             dir = kudac.ModuleDir(owner)
-            if dir == "" { errorAt(saved-1,"invalid module directory") }
+            if dir == "" { errorAt(at,"KD5003 invalid module directory") }
         }
-        let pathStart = written
-        appendText(dir)
-        for i in split..key.len {
-            if key[i] == 46 { appendByte(47) }
-            else { appendByte(key[i]) }
+        checkInternal(at,dir,sub,owner,from)
+        let file = join(dir,"",sub)
+        if other != 0 {
+            let unit = tokens[packages[other]].unit
+            if trusted[unit] || unitOwner[unit] != owner {
+                errorAt(at,"KD5011 conflicting package names")
+            }
+            if other != module[u] && sourcePath(parent(unitName[unit])) != sourcePath(file) {
+                errorAt(at,"KD5011 conflicting package paths")
+            }
+        } else {
+            if !fs.exists(file) { errorAt(at,"KD5003 imported package path not found") }
+            loadingOwner = owner
+            expectedPackage = full
+            directory(file)
+            loadingOwner = 0
+            expectedPackage = ""
+            pos = saved
+            other = packageID(full)
+            if other == 0 { errorAt(at,"KD5003 import package mismatch") }
         }
-        loadingOwner = owner
-        expectedPackage = full
-        directory(spellings[pathStart..written].as_str())
-        loadingOwner = 0
-        expectedPackage = ""
-        pos = saved
-        other = packageID(full)
-        if other == 0 { errorAt(saved-1,"import package mismatch") }
     }
     if other == systemNS || other == netNS { problem("private runtime module") }
     bindImport(u,alias,other)
+}
+
+// Check cycles independently of the manifest DAG. Count each binding,
+// including duplicate targets bound in different files of one package.
+func sourceOrder() {
+    var degree: [256]usize
+    var done: [256]bool
+    for u in 1..unitCount+1 {
+        var edge = importHead[u]
+        while edge != 0 {
+            degree[module[u]] = degree[module[u]]+1
+            edge = imported[edge].next
+        }
+    }
+    for step in 0..npkg {
+        var next: usize = 0
+        for i in 1..npkg+1 {
+            if !done[i] && degree[i] == 0 { next = i; break }
+        }
+        if next == 0 { errorAt(packages[root],"KD5001 circular package imports") }
+        done[next] = true
+        for u in 1..unitCount+1 {
+            var edge = importHead[u]
+            while edge != 0 {
+                if imported[edge].target == next { degree[module[u]] = degree[module[u]]-1 }
+                edge = imported[edge].next
+            }
+        }
+    }
 }
 func resolve() uses /fs:rw {
     var u: usize = 1
@@ -402,6 +492,7 @@ func resolve() uses /fs:rw {
         first[u] = pos
         u = u+1
     }
+    sourceOrder()
 }
 func beginProject(path: str) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     baseDir = project(path)
@@ -411,8 +502,40 @@ func beginProject(path: str) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
 func finishProject() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     resolve()
     if useManifest && kudac.FinishProject(true) != 0 { return false }
-    return checkInputs()
+    return checkInputs("",false)
 }
+// Parse the directory before following imports. Retain the same bytes
+// for the semantic pass and lock checks. directory adds a separator after
+// each file which is not part of the source digest.
+func checkDirectory(path: str,cmd: str,json: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !beginProject(path) { return kudac.ProjectError(json) }
+    checkingPackage = true
+    directory(path)
+    checkingPackage = false
+    let raw = storage[0..filled]
+    let files = checkFiles[0..checkCount]
+    let ends = checkEnds[0..checkCount]
+    let rc = kudac.CheckPackage("headers",raw,files,ends,json,image[image.len/2..image.len])
+    if rc != 0 { return rc }
+    if !useManifest && !kudac.HasImports() {
+        return kudac.CheckPackage(cmd,raw,files,ends,json,image[image.len/2..image.len])
+    }
+    checkingImports = true
+    importJson = json
+    embeddedLibrary()
+    unpack("")
+    var start: usize = 0
+    for i in 0..files.len {
+        registerSource(files[i],start,ends[i]-1)
+        start = ends[i]
+    }
+    resolve()
+    checkingImports = false
+    if useManifest && kudac.FinishProject(true) != 0 { return kudac.ProjectError(json) }
+    if !checkInputs(cmd,json) { return 1 }
+    return 0
+}
+
 // Lint the source tree, including test files and nested packages. Unlike a
 // package build, lint does not resolve imports or combine sibling declarations.
 var lintFiles: [4096]str
@@ -495,8 +618,11 @@ func lintCommand(argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     return kudac.LintFiles(lintFiles[..lintCount],json,group || lintCount != 1,table)
 }
 
-func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro {
     arm64 = os.arm64()
+    if !kudac.ConfigureModules(os.env("KUDA_MOD_CACHE") ?? "",os.env("XDG_CACHE_HOME") ?? "",os.env("HOME") ?? "",os.env("KUDA_REPLACE") ?? "") {
+        problem("KD5012 module settings exceed capacity")
+    }
     let argc = os.argc()
     // The compiler always runs its own driver. An adjacent executable
     // cannot change the meaning of a build or intercept user arguments.
@@ -552,24 +678,8 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
             if os.argv(i) == "--json" { isJson = true }
         }
         if !suffix(path,".kd") && !suffix(prev,".kd") && !path.starts_with("-") && (argc == 3 || (argc == 4 && (os.argv(2) == "--json" || os.argv(2) == "--no-cache")) || (argc == 5 && isJson)) {
-            if suffix(path,".toml") { return kudac.CheckManifest(path,parent(path),isJson,true) }
-            if os.argv(1) == "check" && fs.exists(join(project(path),"/","kuda.toml")) {
-                checkProject = true
-                checkJson = isJson
-                embeddedLibrary()
-                unpack("")
-                if !beginProject(path) { return 2 }
-                directory(path)
-                if !finishProject() { return 2 }
-                return 0
-            }
-            if fs.exists(join(path,"/","kuda.toml")) {
-                let status = kudac.CheckManifest(path,path,isJson,false)
-                if status != 0 { return status }
-            }
-            checkingPackage = true
-            directory(path)
-            return kudac.CheckPackage(os.argv(1),storage[0..filled],checkFiles[0..checkCount],checkEnds[0..checkCount],isJson,image[image.len/2..image.len])
+            if suffix(path,".toml") { return kudac.CheckManifest(path,parent(path),isJson) }
+            return checkDirectory(path,os.argv(1),isJson)
         }
     }
     if argc == 3 && os.argv(1) == "pkg" {

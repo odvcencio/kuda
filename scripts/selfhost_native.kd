@@ -182,26 +182,18 @@ func importTree(seed: str, folder: str, config: str) ! uses /proc:exec, /fs:rw, 
     run(execute)
 }
 
-func importCase(seed: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
+func checkPathImports(seed: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
     let head = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
     importTree(seed,"/imports",cat(head,"[dependencies]\nleft = { path = \"left\" }\nright = { path = \"right\" }\n"))?
-    // Match the alias before the module, independent of section order.
-    let deps = "[dependencies]\nleft = \"example.org/one@v1.2.3\"\nright = { module = \"example.org/two\", version = \"v1.0.0\", path = \"absent\" }\n"
-    let paths = "[replace]\nleft = \"left\"\n\"example.org/one\" = \"absent\"\n\"example.org/two\" = \"right\"\n"
-    importTree(seed,"/early",cat(head,cat(paths,deps)))?
-    importTree(seed,"/late",cat(head,cat(deps,paths)))?
-    var names: [3]str = ["/missing-replacement","/duplicate-replacement","/empty-replacement"]
-    var invalid: [3]str = ["", "[replace]\nleft = \"left\"\nleft = \"right\"\nright = \"right\"\n", "[replace]\nleft = \"\"\nright = \"right\"\n"]
-    for i in 0..invalid.len {
-        let dir = cat(output,names[i])
-        mkdir(dir)
-        save(cat(dir,"/kuda.toml"),cat(head,cat(deps,invalid[i])).bytes())?
-        save(cat(dir,"/main.kd"),b"pkg app\nfunc main() {}\n")?
-        var args: [2]str = ["check",dir]
-        var size: usize
-        let rc = proc.run(seed,args,b"",captured,&mut size,5000)?
-        assert(rc != 0 && str.contains(str.from_bytes(captured[0..size]),"KD5000"))
-    }
+    // The alias wins even when the module override occurs first. Also
+    // exercise [replace] both before and after [dependencies].
+    let deps = "[dependencies]\nleft = \"example.org/one@v1.2.3\"\nright = { module = \"example.org/two\", version = \"v1.0.0\" }\n"
+    let alias = "left = \"left\"\n"
+    let modules = "\"example.org/one\" = \"absent\"\n\"example.org/two\" = \"right\"\n"
+    let early = cat("[replace]\n",cat(alias,modules))
+    let late = cat("[replace]\n",cat(modules,alias))
+    importTree(seed,"/early",cat(head,cat(early,deps)))?
+    importTree(seed,"/late",cat(head,cat(deps,late)))?
     reject(seed,"/imports/duplicate.kd","pkg app\nimport left.text\nimport right.text\nfunc main() {}","duplicate import binding")?
     reject(seed,"/cycle-constant.kd","pkg p\nconst A: usize = B\nconst B: usize = A\nfunc main() {}","cyclic constant initializer")?
     reject(seed,"/cycle-type.kd","pkg p\ntype A = B\ntype B = A\nfunc main() {}","cyclic type alias")?
@@ -259,6 +251,156 @@ func lockedCase(seed: str,name: str,source: str,policy: str,drift: bool,marker: 
         }
     }
     assert(fs.exists(exe) == (marker == ""))
+}
+
+// Exercise module selection using distinct return values. All children
+// get an empty PATH and a private cache populated by these fixtures.
+func importCase(seed: str,name: str,config: str,source: str,extra: str,want: i32,marker: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let dir = cat(output,cat("/modules/",name))
+    mkdir(dir)
+    let base = "[package]\nname=\"app\"\nversion=\"1.0.0\"\n"
+    save(cat(dir,"/kuda.toml"),cat(base,config).bytes())?
+    save(cat(dir,"/main.kd"),source.bytes())?
+    if extra != "" { save(cat(dir,"/more.kd"),extra.bytes())? }
+    let exe = cat(dir,"/program")
+    let cache = cat("KUDA_MOD_CACHE=",cat(output,"/modules/cache"))
+    var env = "KUDA_REPLACE="
+    if name == "env" { env = "KUDA_REPLACE=other=../unused,helper=../local,acme.test/lib=../unused" }
+    if name == "env-module-first" { env = "KUDA_REPLACE=acme.test/lib=../unused,helper=../local" }
+    var args: [9]str = ["-i","PATH=",cache,env,seed,"build","-o",exe,dir]
+    var size: usize
+    let status = proc.run("/usr/bin/env",args,b"",captured,&mut size,12000)?
+    if marker != "" {
+        if status != 2 || fs.exists(exe) || !str.contains(captured[0..size].as_str(),marker) {
+            eprintln("build {} expected {}, got {} {}",name,marker,status,captured[0..size].as_str())
+            fail 22
+        }
+        for j in 0..2 {
+            args[5] = "check"
+            if j == 1 { args[5] = "verify" }
+            args[6] = "--json"
+            args[7] = dir
+            let rc = proc.run("/usr/bin/env",args[0..8],b"",captured,&mut size,12000)?
+            let expected = cat("\"codes\":[\"",cat(marker,"\"]"))
+            if rc != 1 || !str.contains(captured[0..size].as_str(),expected) {
+                eprintln("{} {} expected {}, got {} {}",name,args[5],expected,rc,captured[0..size].as_str())
+                fail 22
+            }
+        }
+        return
+    }
+    if status != 0 { eprintln("{} build failed {}",name,captured[0..size].as_str()); fail 22 }
+    var runArgs: [3]str = ["-i","PATH=",exe]
+    let value = proc.run("/usr/bin/env",runArgs,b"",captured,&mut size,12000)?
+    assert(value == want)
+    for j in 0..3 {
+        args[5] = "pkg"
+        if j == 1 { args[5] = "check" }
+        if j == 2 { args[5] = "verify" }
+        args[6] = dir
+        let rc = proc.run("/usr/bin/env",args[0..7],b"",captured,&mut size,12000)?
+        if rc != 0 { eprintln("{} {} failed {}",name,args[5],captured[0..size].as_str()); fail 22 }
+    }
+}
+func lockEntry(name: str,dir: str,file: str) -> str uses /proc:exec, /io/stderr:wo {
+    var digest: [2]str = ["sha256sum",cat(dir,"/kuda.toml")]
+    run(digest)
+    let manifestHash = cat(captured[0..64].as_str(),"")
+    digest[1] = cat(dir,cat("/",file))
+    run(digest)
+    let fileHash = cat(captured[0..64].as_str(),"")
+    let a = cat("\n[[package]]\nname = \"",cat(name,"\"\nversion = \"1.0.0\"\nmanifest_sha256 = \""))
+    let b = cat(manifestHash,"\"\n[package.sources]\n\"")
+    return cat(cat(a,b),cat(file,cat("\" = \"",cat(fileHash,"\"\n"))))
+}
+
+func checkPinnedModule(seed: str,parent: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let app = cat(parent,"/pinned")
+    let dep = cat(parent,"/dep")
+    mkdir(app)
+    mkdir(dep)
+    save(cat(app,"/kuda.toml"),b"[package]\nname=\"app\"\nversion=\"1.0.0\"\n[dependencies]\ndep={path=\"../dep\"}\n")?
+    save(cat(dep,"/kuda.toml"),b"[package]\nname=\"dep\"\nversion=\"1.0.0\"\n")?
+    save(cat(app,"/main.kd"),b"pkg app\nimport dep\nfunc main() -> i32 { return dep.F() }\n")?
+    save(cat(dep,"/a.kd"),b"pkg dep\nfunc F() -> i32 { return 7 }\n")?
+    let rootRow = lockEntry("app",app,"main.kd")
+    let depRow = lockEntry("dep",dep,"a.kd")
+    save(cat(app,"/kuda.lock"),cat("version = 2",cat(rootRow,depRow)).bytes())?
+    for pass in 0..2 {
+        var exe = cat(app,"/good")
+        if pass == 1 {
+            save(cat(dep,"/b.kd"),b"pkg dep\nfunc Other() {}\n")?
+            exe = cat(app,"/bad")
+        }
+        for i in 0..4 {
+            var args: [4]str = ["pkg",app,"",""]
+            var count: usize = 2
+            if i == 1 { args[0] = "check" }
+            if i == 2 { args[0] = "verify" }
+            if i == 3 { args[0] = "build";args[1] = "-o";args[2] = exe;args[3] = app;count = 4 }
+            var size: usize
+            let rc = proc.run(seed,args[0..count],b"",captured,&mut size,12000)?
+            if pass == 0 { assert(rc == 0) }
+            else { assert(rc != 0 && str.contains(captured[0..size].as_str(),"KD5010")) }
+        }
+        assert(fs.exists(exe) == (pass == 0))
+    }
+}
+
+func checkModules(seed: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let parent = cat(output,"/modules")
+    mkdir(parent)
+    mkdir(cat(parent,"/cache"))
+    mkdir(cat(parent,"/cache/acme.test"))
+    let cache = cat(parent,"/cache/acme.test/lib@v1.0.0")
+    let local = cat(parent,"/local")
+    mkdir(cache)
+    mkdir(local)
+    let meta = b"[package]\nname=\"helper\"\nmodule=\"acme.test/lib\"\nversion=\"1.0.0\"\n"
+    save(cat(cache,"/kuda.toml"),meta)?
+    save(cat(local,"/kuda.toml"),meta)?
+    save(cat(cache,"/value.kd"),b"pkg helper\nfunc Value()->i32 { return 31 }\n")?
+    save(cat(local,"/value.kd"),b"pkg helper\nfunc Value()->i32 { return 17 }\n")?
+    let dep = "[dependencies]\nhelper = \"acme.test/lib@v1.0.0\"\n"
+    let src = "pkg app\nimport helper\nfunc main()->i32 { return helper.Value() }\n"
+    importCase(seed,"version",dep,src,"",31,"")?
+    importCase(seed,"env",dep,src,"",17,"")?
+    importCase(seed,"env-module-first",dep,src,"",17,"")?
+    importCase(seed,"path","[dependencies]\nhelper = {path=\"../local\"}\n",src,"",17,"")?
+    importCase(seed,"replace",cat(dep,"[replace]\n\"acme.test/lib\" = \"../local\"\n"),src,"",17,"")?
+    importCase(seed,"miss","[dependencies]\nhelper = \"acme.test/lib@v2.0.0\"\n",src,"",0,"KD5014")?
+    let inline = "[dependencies]\nhelper = { module=\"acme.test/lib\",version=\"v1.0.0\" }\n"
+    importCase(seed,"inline",inline,src,"",31,"")?
+    importCase(seed,"missing-replacement","[dependencies]\nhelper = {module=\"example.org/two\", version=\"v1.0.0\"}\n",src,"",0,"KD5014")?
+    importCase(seed,"path-override","[dependencies]\nhelper = {path=\"../absent\"}\n[replace]\nhelper = \"../local\"\n",src,"",17,"")?
+    importCase(seed,"duplicate-replacement",cat(dep,"[replace]\nhelper = \"../local\"\nhelper = \"../unused\"\n"),src,"",0,"KD5000")?
+    importCase(seed,"empty-replacement",cat(dep,"[replace]\nhelper = \"\"\n"),src,"",0,"KD5000")?
+    let mixed = "[dependencies]\nhelper = {module=\"acme.test/lib\", version=\"v1.0.0\", path=\"../absent\"}\n"
+    importCase(seed,"mixed-dependency",cat(mixed,"[replace]\nhelper = \"../local\"\n"),src,"",0,"KD5000")?
+    importCase(seed,"unsafe-version","[dependencies]\nhelper = \"acme.test/lib@../bad\"\n",src,"",0,"KD5003")?
+    let lib = cat(parent,"/nested")
+    mkdir(lib)
+    save(cat(lib,"/kuda.toml"),b"[package]\nname=\"helper\"\n[dependencies]\nleaf = {path=\"../leaf\"}\n")?
+    save(cat(lib,"/helper.kd"),b"pkg helper\nimport leaf\nfunc Value()->i32 { return leaf.Answer()-1 }\n")?
+    let leaf = cat(parent,"/leaf")
+    mkdir(leaf)
+    mkdir(cat(leaf,"/src"))
+    save(cat(leaf,"/kuda.toml"),b"[package]\nname=\"leaf\"\n")?
+    save(cat(leaf,"/src/value.kd"),b"pkg leaf\nfunc Answer()->i32 { return 43 }\n")?
+    importCase(seed,"indirect","[dependencies]\nhelper = {path=\"../nested\"}\n",src,"",42,"")?
+    save(cat(leaf,"/src/effect.kd"),b"pkg leaf\nfunc Effect() uses /net:rw {}\n")?
+    importCase(seed,"ceiling","[dependencies]\nhelper = {path=\"../nested\",pure=true}\n",src,"",0,"KD4305")?
+    mkdir(cat(local,"/internal"))
+    mkdir(cat(local,"/internal/hidden"))
+    save(cat(local,"/internal/hidden/lib.kd"),b"pkg hidden\nfunc Value()->i32 { return 4 }\n")?
+    let hidden = "pkg app\nimport helper.internal.hidden\nfunc main()->i32 { return hidden.Value() }\n"
+    importCase(seed,"internal","[dependencies]\nhelper = {path=\"../local\"}\n",hidden,"",0,"KD5004")?
+    checkPinnedModule(seed,parent)?
+    importCase(seed,"mixed","","pkg app\nfunc main(){}","pkg other\nfunc f(){}",0,"KD5005")?
+    importCase(seed,"cycle","","pkg app\nimport app\nfunc main(){}","",0,"KD5001")?
+    importCase(seed,"embedded","","pkg app\nimport std.no_such_lib\nfunc main(){}","",0,"KD5002")?
+    importCase(seed,"absent","","pkg app\nimport app.unknown\nfunc main(){}","",0,"KD5003")?
+    importCase(seed,"relative","","pkg app\nimport \"../local\"\nfunc main(){}","",0,"KD5003")?
 }
 
 func checkLocked(seed: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
@@ -501,6 +643,7 @@ func checkFunctionCapacity(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
         }
         assert(code.Append("    return n\n}\n"))
         if part == 0 {
+            assert(code.Append("@budget(stack=1MiB)\n"))
             assert(code.Append("func main() { assert(Apply(more.Apply(0)) == 1050 * 1051) }\n"))
             save(cat(dir,"/main.kd"),code.Bytes())?
         } else { save(cat(dir,"/more/add.kd"),code.Bytes())? }
@@ -556,6 +699,60 @@ func checkMappings(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
 
 // Require matching diagnostics from the rebuilt compiler. Each program
 // uses a fresh file so the cases also exercise the normal ASI and CLI paths.
+func checkCosts(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    diagnostic(seed,"verify","/resource-recursion.kd","pkg p\n@budget(stack = 4KiB)\nfunc rec(n: i64) -> i64 { return rec(n+1) }\n",1,"KD8003")?
+    diagnostic(seed,"verify","/resource-stack.kd","pkg p\n@budget(stack = 64B)\nfunc main() { var a: [512]u8; a[0]=1 }\n",1,"KD8003")?
+    diagnostic(seed,"verify","/resource-deep.kd","pkg p\nfunc a(){ var x:[4096]u8; x[0]=0 }\n@budget(stack = 3KiB)\nfunc main() { a() }\n",1,"KD8003")?
+    reject(seed,"/resource-exact.kd","pkg p\n@budget(stack = 16B)\nfunc main() {}\n","KD8003 emitted stack")?
+    diagnostic(seed,"verify","/resource-steps.kd","pkg p\n@budget(steps = 10)\nfunc main() { var n=0; for i in 0..10 { n=n+1 } }\n",1,"KD8005")?
+    diagnostic(seed,"verify","/resource-unknown.kd","pkg p\n@budget(steps = 100)\nfunc spin(mut x: i64) { while x > 0 { x += 1; } }\n",1,"KD8005")?
+    diagnostic(seed,"verify","/resource-positive.kd","pkg p\n@budget(steps=100,stack=4KiB)\nfunc bounded(n: i64) -> i64 { var s: i64 = 0; for i in 0..10 { s += i; } return s; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/resource-bounded.kd","pkg p\n@loop_bound(10)\n@budget(steps=24)\nfunc spin(mut x: i64) { while x > 0 { x -= 1; } }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/resource-empty.kd","pkg p\n@budget(steps=1)\nfunc main() { for i in 3..3 {} }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/resource-nested.kd","pkg p\n@budget(steps=9)\nfunc main() { for i in 0..2 { for j in 0..3 {} } }\n",1,"KD8005")?
+    diagnostic(seed,"verify","/resource-tail.kd","pkg p\nfunc sub(){ for i in 0..100 {} }\n@budget(steps=50)\nfunc main(){sub()}\n",1,"KD8005")?
+    diagnostic(seed,"verify","/resource-called.kd","pkg p\nfunc sub(){ for i in 0..2 {} }\n@budget(steps=50)\nfunc main(){sub()}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/resource-self.kd","pkg p\n@budget(steps=100)\nfunc main(){ main() }\n",1,"KD8005")?
+    diagnostic(seed,"verify","/resource-zero.kd","pkg p\n@loop_bound(0)\n@budget(steps=10)\nfunc main(){ while true {} }\n",1,"KD8005")?
+    diagnostic(seed,"verify","/resource-overflow.kd","pkg p\n@budget(steps=500)\nfunc main(){ for i in 0..4294967296 { for j in 0..4294967296 {} } }\n",1,"KD8005")?
+    diagnostic(seed,"verify","/resource-boundstack.kd","pkg p\n@stack_bound(128B)\n@budget(stack=512B)\nfunc main(){ main() }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/resource-badover.kd","pkg p\n@budget(stack=18446744073709551616B)\nfunc main(){}\n",1,"KD3006")?
+    diagnostic(seed,"verify","/resource-zeroStack.kd","pkg p\n@budget(stack=0B)\nfunc main(){}\n",1,"KD8003")?
+    diagnostic(seed,"verify","/resource-cond.kd","pkg p\n@budget(steps=2)\nfunc foo(b: bool){ if b { return } else { return } }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/resource-stack32.kd","pkg p\n@budget(stack=32B)\nfunc main(){}\n",0,"\"ok\":true")?
+    reject(seed,"/resource-pay.kd","pkg p\nfunc small(){}\n@budget(stack=48B)\nfunc main(){ small() }\n","KD8003 emitted stack")?
+    diagnostic(seed,"verify","/resource-stepup.kd","pkg p\n@budget(steps=22)\nfunc main(){ var i: usize = 0; while i < 10 { i += 1 } }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/resource-stepbad.kd","pkg p\n@budget(steps=21)\nfunc main(){ var i: usize = 0; while i < 10 { i += 1 } }\n",1,"KD8005")?
+    diagnostic(seed,"verify","/resource-inc.kd","pkg p\n@budget(steps=3)\nfunc main(){for i in 1..=3 {} }\n",1,"KD8005")?
+    diagnostic(seed,"verify","/resource-duplicate.kd","pkg p\n@budget(steps=10)\n@budget(stack=64B)\nfunc main(){ var a:[2048]u8; }\n",1,"KD8003")?
+    diagnostic(seed,"verify","/resource-twice.kd","pkg p\n@budget(steps=10,steps=100)\nfunc main(){}\n",1,"KD3006")?
+    diagnostic(seed,"verify","/resource-stepdown.kd","pkg p\n@budget(steps=12)\nfunc main(){ var i:i64 = 5; while i > 0 { i = i-1 } }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/resource-badstep.kd","pkg p\n@budget(steps=12)\nfunc main(){ var i:i64 = 5; while i > 0 { i += 1 } }\n",1,"KD8005")?
+    diagnostic(seed,"verify","/resource-stale.kd","pkg p\n@budget(steps=22)\nfunc main(){ var i:usize = 0; while i < 10 { if i == 1 { continue } i += 1 } }\n",1,"KD8005")?
+    diagnostic(seed,"verify","/resource-recMut.kd","pkg p\nfunc b() { a() }\n@budget(stack=1KiB)\nfunc a() { b() }\n",1,"KD8003")?
+    diagnostic(seed,"verify","/resource-nestedOk.kd","pkg p\n@budget(steps=11)\nfunc main() { for i in 0..2 { for j in 0..3 {} } }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/resource-literal.kd","pkg p\n@loop_bound(1)\n@budget(steps=3)\nfunc main() { for i in 0..100 {} }\n",1,"KD8005")?
+    diagnostic(seed,"verify","/resource-mixed.kd","pkg p\nfunc foo(n:i32) -> i32 {for i in 0..100 {} return n }\n@budget(steps=40)\nfunc main(){let a = foo(1)}\n",1,"KD8005")?
+    diagnostic(seed,"verify","/resource-method.kd","pkg p\nstruct S { n:i64 }\nfunc (s: S) heavy(){for i in 0..99{} }\n@budget(steps=1000)\nfunc run(s:S){s.heavy()}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/resource-nopanic.kd","pkg p\n@no_panic\nfunc f(){panic(1)}\n",1,"\"codes\":[\"KD3204\"]")?
+    diagnostic(seed,"verify","/resource-nestzero.kd","pkg p\n@budget(steps=1)\nfunc main(){ for i in 0..0 { while true {} } }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/resource-inclpass.kd","pkg p\n@budget(steps=4)\nfunc main(){for i in 1..=3 {} }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/resource-annotated.kd","pkg p\n@stack_bound(32B)\n@budget(stack=32B)\nfunc main(){ main() }\n",1,"KD8003")?
+    diagnostic(seed,"verify","/resource-methodOver.kd","pkg p\nstruct S { n:i64 }\nfunc (s: S) heavy(){for i in 0..99{} }\n@budget(steps=50)\nfunc run(s:S){s.heavy()}\n",1,"KD8005")?
+    diagnostic(seed,"verify","/catalog-KD2003-Good.kd","pkg app\nenum Status { Ok = 0, Err = 1 }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/catalog-KD2003-Bad.kd","pkg app\nenum Status { Ok = \"yes\" }\n",1,"KD2003")?
+    diagnostic(seed,"verify","/catalog-KD2005-Good.kd","pkg app\nfunc f(x: i32) -> i32 { return x; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/catalog-KD2005-Bad.kd","pkg app\nfunc f(x: NoSuchType) -> i32 { return 0; }\n",1,"KD2005")?
+    diagnostic(seed,"verify","/catalog-KD2040-Good.kd","pkg app\nfunc inc(x: i32) -> i32 { return x + 1; }\nfunc main() -> i32 { return inc(1); }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/catalog-KD2040-Bad.kd","pkg app\nfunc inc(x: i32) -> i32 { return x + 1; }\nfunc main() -> i32 { return inc(1, 2); }\n",1,"KD2040")?
+    diagnostic(seed,"verify","/catalog-KD2501-Good.kd","pkg app\nstruct Pair<A, B> { first: A, second: B }\ntype Good = Pair<i64, bool>;\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/catalog-KD2501-Bad.kd","pkg app\nstruct Pair<A, B> { first: A, second: B }\ntype Bad = Pair<i64>;\n",1,"KD2501")?
+    diagnostic(seed,"verify","/catalog-KD3002-Good.kd","pkg app\nfunc process(a: []mut u8, b: []mut u8) {}\nfunc ok(buf: []mut u8, mid: usize) { process(buf[0..mid], buf[mid..buf.len]); }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/catalog-KD3002-Bad.kd","pkg app\nfunc process(a: []mut u8, b: []mut u8) {}\nfunc bad(buf: []mut u8) { process(buf, buf); }\n",1,"KD3002")?
+    diagnostic(seed,"verify","/catalog-KD4401-Good.kd","pkg crypto\n@constant_time\nfunc ct_select_u32(secret_mask: u32, a: u32, b: u32) -> u32 {\n    return (a & secret_mask) | (b & ~secret_mask);\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/catalog-KD4401-Bad.kd","pkg crypto\n@constant_time\nfunc pick(secret_cond: u32, a: u32, b: u32) -> u32 {\n    if secret_cond != 0 {\n        return a;\n    }\n    return b;\n}\n",1,"KD4401")?
+}
+
 func checkFlow(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     let token = "pkg test\nlinear struct Token { id: i32 }\nfunc consume(v:Token) {}\nfunc look(v:&Token) {}\n"
     let errors = "pkg errs\nenum E { One, Two }\nenum F { Bad }\nfunc f() -> i64 ! E { return 1 }\n"
@@ -995,6 +1192,8 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     diagnostic(four,"verify","/proc-file.kd","pkg p\nfunc main() uses /fs:ctl { var a: [1]str; let r = proc.exec(\"none\",a) }",1,"KD4201")?
     diagnostic(four,"verify","/exec-readable.kd","pkg p\nfunc main() uses /fs:exec { let ok = fs.exists(\"x\") }",1,"KD4201")?
     reject(four,"/proc-build.kd","pkg p\nfunc main() uses /proc:rw { var argv: [1]str; let result = proc.spawn(\"none\",argv) }","KD4201")?
+    checkCosts(four)?
+    checkModules(four)?
     checkLocked(four)?
     profileChecks(four)?
     reject(four,"/private.kd","pkg test\nimport system\nfunc main() {}","private runtime module")?
@@ -1065,7 +1264,7 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     diagnostic(four,"check","/mixed.kd","pkg p\nfunc f() { var x: i64; par { { x = 1; } { atomic.add_i64(&mut x,1); } } }",1,"KD3007")?
     diagnostic(four,"check","/atomic.kd","pkg p\nfunc f() { var x: i64; par { { atomic.add_i64(&mut x,1); } { atomic.add_i64(&mut x,2); } } }",0,"\"ok\":true")?
     diagnostic(four,"check","/shadow.kd","pkg p\nfunc f() { var x: i64; par { { var x: i64; x = 1; } { x = 2; } } }",0,"\"ok\":true")?
-    importCase(four)?
+    checkPathImports(four)?
     let invalid = cat(output,"/invalid-import")
     mkdir(invalid)
     mkdir(cat(invalid,"/tools"))
