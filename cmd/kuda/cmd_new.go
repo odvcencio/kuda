@@ -123,6 +123,7 @@ func scaffoldProject(dir, rawName, tmpl string, force bool) error {
 	var mainSrc string
 	switch tmpl {
 	case "cli":
+		manifest.Capabilities = []string{"/io/stdout:wo"}
 		manifest.Targets = []string{"bin"}
 		mainSrc = fmt.Sprintf(`// %s — Kuda CLI project
 pkg %s
@@ -133,7 +134,7 @@ func ComputeAnswer(x: i64) -> i64 {
     return core.ClampI64(x, 0, 100)
 }
 
-func main() -> i32 {
+func main() -> i32 uses /io/stdout:wo {
     let ans: i64 = ComputeAnswer(42)
     println(ans)
     if ans == 42 {
@@ -144,7 +145,7 @@ func main() -> i32 {
 `, pkgName, pkgName)
 
 	case "cell":
-		manifest.Capabilities = []string{"/fs/workspace:ro", "/clock:ro"}
+		manifest.Capabilities = []string{"/fs/workspace:ro", "/clock:ro", "/io/stdout:wo"}
 		manifest.Targets = []string{"bin"}
 		mainSrc = fmt.Sprintf(`// %s — zero-alloc Tier-1 cells sandbox project
 pkg %s
@@ -162,7 +163,7 @@ struct PacketHeader {
 }
 
 @assert_fact(allocates == none)
-func main() -> i32 uses /fs/workspace:ro, /clock:ro {
+func main() -> i32 uses /fs/workspace:ro, /clock:ro, /io/stdout:wo {
     let hdr: PacketHeader = PacketHeader.{
         opcode: 1,
         seq: 1,
@@ -230,6 +231,7 @@ func main() -> i32 uses /fs/workspace:ro, /clock:ro {
 `, pkgName)
 
 	case "sci":
+		manifest.Capabilities = []string{"/io/stdout:wo"}
 		manifest.Targets = []string{"bin", "gopkg"}
 		mainSrc = fmt.Sprintf(`// %s — zero-GC scientific computing project
 pkg %s
@@ -247,7 +249,8 @@ func DotF64(a: []f64, b: []f64) -> f64 {
     return acc
 }
 
-func main() -> i32 {
+@target(bin, native)
+func main() -> i32 uses /io/stdout:wo {
     let a: [4]f64 = [1.0f64, 2.0f64, 3.0f64, 4.0f64]
     let b: [4]f64 = [2.0f64, 0.5f64, 1.0f64, 3.0f64]
     var acc: f64 = 0.0f64
@@ -263,7 +266,7 @@ func main() -> i32 {
 `, pkgName, pkgName)
 
 	case "scene3d":
-		manifest.Capabilities = []string{"/gpu:rw"}
+		manifest.Capabilities = []string{"/gpu:rw", "/io/stdout:wo"}
 		manifest.Targets = []string{"bin", "wasm32"}
 		mainSrc = fmt.Sprintf(`// %s — standalone 3D GPU/SIMD scene project
 pkg %s
@@ -288,7 +291,8 @@ func FrustumExtent(scale: f32, bias: f32) -> u32 {
     return v.x as u32
 }
 
-func main() -> i32 {
+@target(bin)
+func main() -> i32 uses /io/stdout:wo {
     let e: u32 = FrustumExtent(3.0f32, 1.0f32)
     println(e)
     if e == 7 && @sizeof(BVHNode) == 32 {
