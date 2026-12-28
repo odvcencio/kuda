@@ -1,0 +1,201 @@
+pkg main
+
+// build --tape. Every system call of the program goes through one gate.
+// The Kuda code behind it, in runtime/tape.kd, either makes the call and
+// writes the outcome to a tape or takes the outcome from the tape. A tape
+// build has one syscall instruction, in the runtime operation `kernel`.
+const (
+    TapeProgram: usize = 8388608
+    TapeOwn: usize = 65536
+)
+var taping: bool
+var programStack: usize
+var tapeStack: usize
+var gatePC: usize
+var directPC: usize
+var trapCall: usize
+var tapeRoutine: usize
+var rulesAt: usize
+
+// The stack of the program must have the same addresses in every run. It
+// comes first in the data segment, above unmapped memory.
+func tapeReady() -> bool {
+    if !taping { return true }
+    if arm64 { eprintln("--tape supports linux/amd64 only"); return false }
+    if sealing { eprintln("--tape cannot be combined with --seal: the seal would list the calls of the recorder too"); return false }
+    programStack = reserve(TapeProgram)+TapeProgram
+    tapeStack = reserve(TapeOwn)+TapeOwn
+    return true
+}
+
+// The interleaving of threads is not on a tape. Same condition as the one
+// that sets `parallel`.
+func refuseThreads() {
+    for d in 1..ndecl+1 {
+        let open = decls[d].body
+        if decls[d].kind != Function || open == 0 || trusted[tokens[open].unit] { continue }
+        for i in open+1..tokens[open].mate {
+            let s = tokens[i].word
+            if tokens[i].kind == 1 && (s == "par" || s == "chan" || s == "alt" || (s == "net" && tokens[i+1].word == ".")) {
+                errorAt(i,join("--tape cannot replay a program that uses ",s,": it starts worker threads"))
+            }
+        }
+    }
+    problem("--tape cannot replay a program that starts worker threads")
+}
+
+// What the arguments a to d of a call mean. A new system call needs a rule
+// here. Without one a tape build stops.
+const (
+    ArgNone: usize = 0
+    // A number: compared.
+    ArgNumber: usize = 1
+    // A string that ends in a zero byte: compared.
+    ArgText: usize = 2
+    // c bytes to write: compared.
+    ArgBytes: usize = 3
+    // c pairs of address and length, with bytes to write: compared.
+    ArgBuffers: usize = 4
+    // The kernel writes as many bytes as the result says, at most c.
+    ArgFills: usize = 5
+    // b entries of eight bytes: compared, then written by the kernel.
+    ArgPolls: usize = 6
+    // Plus n: the kernel writes n bytes, unless the address is zero.
+    ArgFixed: usize = 256
+    RuleKnown: usize = 0x1000000000000000
+)
+func rule(a: usize, b: usize, c: usize, d: usize) -> usize {
+    return RuleKnown | a | (b << 16) | (c << 32) | (d << 48)
+}
+func tapeRule(n: usize) -> usize {
+    if n == 0 { return rule(ArgNumber,ArgFills,ArgNumber,ArgNone) }
+    if n == 1 { return rule(ArgNumber,ArgBytes,ArgNumber,ArgNone) }
+    if n == 2 { return rule(ArgText,ArgNumber,ArgNumber,ArgNone) }
+    if n == 3 { return rule(ArgNumber,ArgNone,ArgNone,ArgNone) }
+    if n == 5 { return rule(ArgNumber,ArgFixed+144,ArgNone,ArgNone) }
+    if n == 7 { return rule(ArgPolls,ArgNumber,ArgNumber,ArgNone) }
+    if n == 8 { return rule(ArgNumber,ArgNumber,ArgNumber,ArgNone) }
+    if n == 17 { return rule(ArgNumber,ArgFills,ArgNumber,ArgNumber) }
+    if n == 18 { return rule(ArgNumber,ArgBytes,ArgNumber,ArgNumber) }
+    if n == 20 { return rule(ArgNumber,ArgBuffers,ArgNumber,ArgNone) }
+    if n == 21 { return rule(ArgText,ArgNumber,ArgNone,ArgNone) }
+    if n == 33 { return rule(ArgNumber,ArgNumber,ArgNone,ArgNone) }
+    if n == 39 { return rule(ArgNone,ArgNone,ArgNone,ArgNone) }
+    if n == 57 { return rule(ArgNone,ArgNone,ArgNone,ArgNone) }
+    // Only a child calls execve, and a child has left the tape.
+    if n == 59 { return rule(ArgText,ArgNone,ArgNone,ArgNone) }
+    if n == 61 { return rule(ArgNumber,ArgFixed+4,ArgNumber,ArgNone) }
+    if n == 62 { return rule(ArgNumber,ArgNumber,ArgNone,ArgNone) }
+    if n == 74 { return rule(ArgNumber,ArgNone,ArgNone,ArgNone) }
+    if n == 77 { return rule(ArgNumber,ArgNumber,ArgNone,ArgNone) }
+    if n == 82 { return rule(ArgText,ArgText,ArgNone,ArgNone) }
+    if n == 83 { return rule(ArgText,ArgNumber,ArgNone,ArgNone) }
+    if n == 87 { return rule(ArgText,ArgNone,ArgNone,ArgNone) }
+    if n == 89 { return rule(ArgText,ArgFills,ArgNumber,ArgNone) }
+    if n == 217 { return rule(ArgNumber,ArgFills,ArgNumber,ArgNone) }
+    if n == 228 { return rule(ArgNumber,ArgFixed+16,ArgNone,ArgNone) }
+    if n == 231 { return rule(ArgNumber,ArgNone,ArgNone,ArgNone) }
+    if n == 293 { return rule(ArgFixed+8,ArgNumber,ArgNone,ArgNone) }
+    if n == 319 { return rule(ArgText,ArgNumber,ArgNone,ArgNone) }
+    return 0
+}
+
+// The body of sys. Its argument block, at r11, has the layout that the
+// gate expects: result, number, then the arguments a to f.
+func tapeSys() {
+    // Leave this frame and jump. The gate returns to the caller of sys, so
+    // a tape build needs no more stack and @budget(stack) still holds.
+    raw(b"\x4c\x89\xdf\xc9")
+    branch(0,gatePC)
+}
+// A call with its arguments in registers. Only rax and rsp survive it. The
+// first one is in the trap stub, which comes before the gate.
+func tapeDirect(n: usize) {
+    byte(0xb8)
+    int32(n)
+    if directPC != 0 { call(directPC) }
+    else {
+        if trapCall != 0 { problem("system call before the tape") }
+        byte(232)
+        trapCall = pc
+        int32(0)
+    }
+    place = false
+}
+func installTape() {
+    if parallel { refuseThreads() }
+    let start = jump(0)
+    let saved = reserve(8)
+    // The gate: change to the stack of the tape and back.
+    gatePC = pc
+    raw(b"\x48\x89\x24\x25"); int32(saved)
+    byte(0xbc); int32(tapeStack)
+    tapeRoutine = routine(systemNS,"tapeCall")
+    callFunction(tapeRoutine)
+    raw(b"\x48\x8b\x24\x25"); int32(saved)
+    byte(0xc3)
+    // Push r9, r8, r10, rdx, rsi, rdi, rax and room for the result.
+    directPC = pc
+    raw(b"\x41\x51\x41\x50\x41\x52\x52\x56\x57\x50\x50\x48\x89\xe7")
+    call(gatePC)
+    raw(b"\x58\x48\x83\xc4\x38\xc3")
+    fix(trapCall,directPC)
+    here(start)
+    // Replace the entry stack pointer by the block that tapeStart returns.
+    byte(0xbc); int32(tapeStack)
+    raw(b"\xff\x34\x25"); int32(Data)
+    raw(b"\x6a\x00\x48\x89\xe7")
+    callFunction(routine(systemNS,"tapeStart"))
+    raw(b"\x58\x48\x89\x04\x25"); int32(Data)
+    byte(0xbc); int32(programStack)
+    raw(b"\x48\x89\xe5")
+}
+
+// The body of the runtime operation tapeRules.
+func rulesAddress() {
+    byte(0xb8)
+    rulesAt = pc
+    int32(0)
+}
+// True for each call to list in this pass. The calls of the program come
+// first. The rest are there for their names: a tape can hold any of them.
+func listed(n: usize, pass: usize) -> bool {
+    return callName(n) != "" && emitted[n] == (pass == 0)
+}
+// Four words for each call: number, rule, address and length of the name.
+// Number 65535 ends the table.
+func tapeTable() {
+    if measureStack(tapeRoutine,0) > TapeOwn { problem("the stack of the tape is too small") }
+    let other = "unknown call"
+    while pc%8 != 0 { byte(0) }
+    patch(rulesAt,Base+pc,4)
+    var n: usize = 1
+    for i in 0..CallLimit {
+        if callName(i) != "" { n = n+1 }
+        if emitted[i] && tapeRule(i) == 0 {
+            eprintln("--tape has no rule for system call {}",i)
+            problem("system call without a tape rule")
+        }
+    }
+    var name = Base+pc+n*32
+    for pass in 0..2 {
+        for i in 0..CallLimit {
+            if !listed(i,pass) { continue }
+            int64(i)
+            int64(tapeRule(i))
+            int64(name)
+            int64(callName(i).len)
+            name = name+callName(i).len
+        }
+    }
+    int64(65535)
+    int64(0)
+    int64(name)
+    int64(other.len)
+    for pass in 0..2 {
+        for i in 0..CallLimit {
+            if listed(i,pass) { raw(callName(i).bytes()) }
+        }
+    }
+    raw(other.bytes())
+}

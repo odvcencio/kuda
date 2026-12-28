@@ -604,6 +604,127 @@ with `--seal supports linux/amd64 only`. `kuda run` and the single-file driver
 do not accept it. If a custom library manifest supplies a runtime whose
 system-call number is not a literal, the build stops and names the function.
 
+## Record and replay a program
+
+`build --tape` makes a Linux/amd64 program that can write everything the
+kernel tells it to a file, the tape, and later run again from that file. The
+second run gives the same output and the same exit status. The clock, the
+environment, the arguments, files, standard input and the results of child
+programs all come from the tape. Use it to keep a run that failed and repeat
+it as often as you need.
+
+```sh
+./bin/kuda build --tape -o ./report report.kd
+KUDA_RECORD=run.tape ./report july.csv < answers.txt
+rm july.csv
+KUDA_REPLAY=run.tape ./report
+```
+
+The last line prints what the second line printed. It needs neither the
+arguments nor the input. It ignores any that you give.
+
+| Variable | Effect |
+|---|---|
+| `KUDA_RECORD=<file>` | Run normally and write a new tape. An existing file is not overwritten. |
+| `KUDA_REPLAY=<file>` | Run from the tape. |
+
+Without a variable, or with both, the program prints how to set them and does
+not run `main`. An empty value counts as not set. The program itself and its
+children never see the two variables.
+
+A tape holds the whole environment and everything the program read, so it can
+hold passwords. It is created with mode 0600. Look at it before you send it to
+anyone.
+
+### What a replay does
+
+Only two kinds of system call really happen in a replay: writes to standard
+output and standard error, and the exit. All others return what the tape says.
+Files are not opened, changed or deleted. No child starts, no signal is sent,
+and a wait takes no time.
+
+For each call, a replay compares what the program asks for with the tape: the
+system call, each argument that is not an address, the path, and every byte to
+be written, to any descriptor. A program that writes other bytes to a file is
+therefore reported, although the replay does not write the file.
+
+You can replay a tape with a changed build of the program. The replay runs as
+long as the new build asks for the same things.
+
+All problems below end the program with status 72. The event number counts
+system calls from 1.
+
+| Problem | Message on standard error |
+|---|---|
+| The program makes another call | `replay diverged at event 7: expected read, got open` |
+| The same call with other arguments or bytes | `replay diverged at event 7: expected write, got write with different arguments` |
+| The tape is too short | `replay stopped at event 7: the tape ends before write` |
+| The tape was changed | `replay stopped at event 7: the tape is damaged` |
+| Another file or version | `run.tape is not a Kuda tape`, or its version number |
+| The tape cannot be written | `cannot write the tape (error 28)`; the program stops and does not go on without a tape |
+
+A change to one byte is always reported. If the byte belongs to the call
+number or to the request, the message says that the replay diverged.
+
+The recorder writes each event before the program continues. After a crash or
+`kill -9`, the tape holds every call that had finished. A crash that the
+program causes itself, such as a stack overflow, happens again in the replay
+at the same point.
+
+### What it costs
+
+| Program | Size without | Size with `--tape` |
+|---|---|---|
+| One that prints a line | 1.2 KB | 27.5 KB |
+| This compiler | 5,318 KB | 5,343 KB |
+
+Recording adds 0.3 to 0.4 microseconds to each call, and about 0.6 nanoseconds
+for each byte read or written. A call takes 40 bytes on the tape plus the bytes
+that the kernel returned. Bytes that the program writes are not stored, only
+their digest. Measured on one x86-64 machine with Linux 6.18 and ext4. A build
+without `--tape` contains none of this code.
+
+### The format
+
+All numbers are little-endian words of 8 bytes.
+
+| Part | Contents |
+|---|---|
+| Header | The 8 bytes `KUDATAPE`, then the version, 1 |
+| Event | number, request, result, size, check; then `size` bytes of data |
+
+- `number` is the Linux system-call number.
+- `request` is a digest of the call and its arguments, as described above.
+- `result` is what the kernel returned. A negative value is an error number.
+- The data is what the kernel wrote into the memory of the program.
+- `check` is a digest of all events up to and including this one.
+
+Event 0 is not a call. Its data holds the arguments and then the environment.
+Each string ends in a zero byte. Its result is the number of arguments.
+
+The digest finds damage. It does not protect against someone who edits a tape
+on purpose.
+
+### Limits of this version
+
+- `--tape` refuses a program that uses `par`, `chan`, `alt` or `net`. These
+  start worker threads, and the order in which threads run is not on the tape.
+  The build stops and names the first use, even in a function that is never
+  called.
+- `--tape` refuses `proc.exec`, because another program takes over.
+- A child of `proc.spawn` writes to the terminal itself. Its exit status is on
+  the tape and its output is not. `proc.run` returns the output to the
+  program, so it replays in full.
+- `--tape` cannot be combined with `--seal`. The seal would list the calls of
+  the recorder too, so it would not describe the program that you ship.
+- `--tape` supports package builds for Linux/amd64. For Linux/arm64 it stops
+  with `--tape supports linux/amd64 only`. `kuda run`, `kuda test` and the
+  single-file driver do not accept it.
+- The program always has a stack of 8 MiB, whatever `ulimit -s` says. The
+  tape uses file descriptor 200, so `ulimit -n` must be higher than that.
+- If the program closes standard output and opens another file in its place, a
+  replay prints what the program wrote to that file.
+
 ## Serve an editor or an agent
 
 `kuda lsp` answers language server requests and `kuda mcp` answers Model

@@ -1,0 +1,368 @@
+#!/usr/bin/env -S kuda run
+
+// Record and replay (build --tape). Supply the standalone compiler. Each
+// program is compiled with an empty PATH. A recording and its replay run
+// outside a shell, with only the environment that a check names.
+var pool: [1048576]u8
+var used: usize
+var image: [262144]u8
+var imageSize: usize
+var output: [16384]u8
+var outputSize: usize
+var compiler: str
+var folder: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a { pool[start + i] = c }
+    for i, c in b { pool[start + a.len + i] = c }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str { return cat(folder, cat("/", name)) }
+
+func run(bin: str, args: []str, input: str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, input.bytes(), output, &mut outputSize, 60000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+
+func text() -> str { return output[0..outputSize].as_str() }
+
+func save(file: str, data: []u8) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data)
+    return res.err == 0 && res.val == data.len
+}
+
+// Reads folder/name into image.
+func load(name: str) -> bool uses /fs:ro {
+    imageSize = 0
+    let file = fs.open_ro(path(name))
+    if file.err != 0 { return false }
+    while imageSize < image.len {
+        let part = fs.pread(file.val, imageSize as u64, image[imageSize..image.len])
+        if part.err != 0 || part.val == 0 { break }
+        imageSize += part.val
+    }
+    fs.close(file.val)
+    return imageSize > 0 && imageSize < image.len
+}
+
+// Builds folder/name from source with up to two extra options.
+func build(name: str, source: str, first: str, second: str) -> i32 uses /proc:exec, /fs:rw {
+    let out = path(name)
+    let src = cat(out, ".kd")
+    fs.unlink(out)
+    if !save(src, source.bytes()) { return -1 }
+    var args: [9]str = ["-i", "PATH=", compiler, "build", "-o", out, src, first, second]
+    var n: usize = 9
+    if second.len == 0 { n = 8 }
+    if first.len == 0 { n = 7 }
+    return run("/usr/bin/env", args[0..n], "")
+}
+
+func taped(name: str, source: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    if build(name, source, "--tape", "") == 0 { return true }
+    eprintln("FAIL building {}\n{}", name, text())
+    return false
+}
+
+func expect(what: str, rc: i32, status: i32, want: str) -> bool uses /io/stderr:wo {
+    if rc == status && text() == want { return true }
+    eprintln("FAIL {} exit {} expected {}, output [{}] expected [{}]", what, rc, status, text(), want)
+    return false
+}
+
+// Runs a program with one setting and one argument (or none).
+func with(name: str, setting: str, arg: str, input: str) -> i32 uses /proc:exec {
+    let args: [4]str = ["-i", setting, path(name), arg]
+    var n: usize = 4
+    if arg.len == 0 { n = 3 }
+    return run("/usr/bin/env", args[0..n], input)
+}
+func tape(name: str) -> str { return cat(path(name), ".tape") }
+func recorded(name: str, arg: str, input: str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(tape(name))
+    return with(name, cat("KUDA_RECORD=", tape(name)), arg, input)
+}
+func replayed(name: str, from: str) -> i32 uses /proc:exec { return with(name, cat("KUDA_REPLAY=", tape(from)), "", "") }
+
+// Records a run, changes nothing, and replays it. Both must match want.
+func again(name: str, source: str, status: i32, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    return taped(name, source) && expect(cat("record ", name), recorded(name, "", ""), status, want) &&
+           expect(cat("replay ", name), replayed(name, name), status, want)
+}
+
+func inputs() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg inputs
+        func main() -> !i32 uses /fs:ro, /clock:ro, /env:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+            var local: usize = 0
+            println("clock {} {}", clock.mono_ns(), clock.wall_ns())
+            println("name {} pid {} stack {}", os.env("WILLOW") ?? "unset", os.pid(), (&local) as usize)
+            println("tape {}", os.env("KUDA_RECORD") ?? os.env("KUDA_REPLAY") ?? "hidden")
+            arena space(4096) {
+                let data = fs.read_file(space, os.argv(1))?
+                let typed = io.read_stdin(space)
+                print("file {}typed {}", data.as_str(), typed.as_str())
+            }
+            eprintln("missing {}", fs.open_ro("/no/such/file").err)
+            return 7
+        }
+        """
+    if !taped("inputs", source) { return false }
+    let file = path("input.txt")
+    if !save(file, b"from the file\n") { return false }
+    fs.unlink(tape("inputs"))
+    let first: [5]str = ["-i", cat("KUDA_RECORD=", tape("inputs")), "WILLOW=recorded", path("inputs"), file]
+    let status = run("/usr/bin/env", first, "from standard input\n")
+    let kept = cat(text(), "")
+    if status != 7 || !str.contains(kept, "name recorded ") || !str.contains(kept, "tape hidden\nfile from the file\ntyped from standard input\nmissing 2\n") {
+        eprintln("FAIL recording exit {}: {}", status, kept)
+        return false
+    }
+    fs.unlink(file)
+    let second: [5]str = ["-i", cat("KUDA_REPLAY=", tape("inputs")), "WILLOW=changed", path("inputs"), "/another/argument"]
+    for i in 0..3 {
+        if !expect("replay inputs", run("/usr/bin/env", second, ""), 7, kept) { return false }
+    }
+    println("PASS clock, environment, arguments, file and standard input come from the tape")
+    let mode: [4]str = ["-c", "%a", "--", tape("inputs")]
+    if !expect("tape permissions", run("/usr/bin/stat", mode, ""), 0, "600\n") ||
+       !expect("existing tape", run("/usr/bin/env", first, ""), 72, cat("cannot create the tape ", cat(tape("inputs"), " (error 17)\n"))) ||
+       !expect("kept tape", run("/usr/bin/env", second, ""), 7, kept) { return false }
+    println("PASS a tape is private to its owner and is not overwritten")
+    return true
+}
+
+func endings() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let leave = "pkg leave\nfunc main() uses /io/stdout:wo {\n    println(\"leaving\")\n    os.exit(3)\n}\n"
+    if !again("leave", leave, 3, "leaving\n") { return false }
+    let quiet = "pkg quiet\nfunc main() {}\n"
+    if !again("quiet", quiet, 0, "") { return false }
+    println("PASS os.exit(3) and an empty main replay with their status")
+    let check = "pkg check\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"start\")\n    assert(os.argc() == 9)\n    return 0\n}\n"
+    if !taped("check", check) || recorded("check", "", "") != 70 { return false }
+    let said = cat(text(), "")
+    if !str.contains(said, "start\n") || !str.contains(said, "check.kd:4: assertion failed: os.argc() == 9\n") { return false }
+    if !expect("replay check", replayed("check", "check"), 70, said) { return false }
+    println("PASS a failed assert replays its message and status 70")
+    let deep = """
+        pkg deep
+        func down(n: usize) -> usize uses /io/stdout:wo {
+            var pad: [4096]u8
+            pad[n % 4096] = 1
+            if n % 500 == 0 { println("depth {}", n) }
+            return down(n + 1) + (pad[0] as usize)
+        }
+        func main() uses /io/stdout:wo { println("{}", down(1)) }
+        """
+    // 139 is 128 plus SIGSEGV (11). The tape has no exit event.
+    if !again("deep", deep, 139, "depth 500\ndepth 1000\ndepth 1500\n") { return false }
+    println("PASS a program killed by a stack overflow replays up to the same point")
+    return true
+}
+
+func files() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg writer
+        func main() -> !i32 uses /fs:rw, /io/stdout:wo {
+            let name = os.argv(1)
+            let file = fs.open_rw(name)?
+            let n = fs.pwrite(file, 0, b"abcdef")?
+            fs.truncate(file, 3)?
+            fs.fsync(file)?
+            let size = fs.fsize(file)?
+            fs.close(file)
+            fs.mkdir_all("/tmp")?
+            var self: [4096]u8
+            var list: [32768]u8
+            println("{} {} {} {}", n, size, fs.list("/", list)? > 0, os.self_exe(self))
+            return 0
+        }
+        """
+    let target = path("written.txt")
+    if !taped("writer", source) || recorded("writer", target, "") != 0 || !fs.exists(target) { return false }
+    let said = cat(text(), "")
+    fs.unlink(target)
+    if !expect("replay writer", replayed("writer", "writer"), 0, said) || fs.exists(target) { return false }
+    println("PASS a replay changes no file")
+    let parent = """
+        pkg parent
+        func main() -> i32 uses /proc:exec, /io/stdout:wo {
+            let empty: [0]str = []
+            var data: [64]u8
+            var n: usize
+            let r = proc.run(os.argv(1), empty[..], b"", data, &mut n, 5000)
+            println("{} {} {}", r.err, r.val, data[0..n].as_str())
+            let s = proc.spawn("/bin/false", empty[..])
+            println("{} {}", s.err, s.val)
+            let slow: [1]str = ["9"]
+            let late = proc.run("/bin/sleep", slow, b"", data, &mut n, 30)
+            println("{}", late.err)
+            return 0
+        }
+        """
+    let child = "pkg child\nfunc main() -> i32 uses /io/stdout:wo, /env:ro {\n    println(\"child {}\", os.env(\"KUDA_RECORD\") ?? \"sees no tape\")\n    return 5\n}\n"
+    if build("child", child, "", "") != 0 || !taped("parent", parent) { return false }
+    let want = "0 5 child sees no tape\n\n0 1\n110\n"
+    if !expect("record parent", recorded("parent", path("child"), ""), 0, want) { return false }
+    fs.unlink(path("child"))
+    if !expect("replay parent", replayed("parent", "parent"), 0, want) { return false }
+    println("PASS children replay from the tape without a new process")
+    return true
+}
+
+func ticker(line: str) -> str {
+    return cat("pkg ticker\nfunc main() uses /clock:ro, /io/stdout:wo {\n    let t = clock.mono_ns()\n    ", cat(line, "\n}\n"))
+}
+
+// Replays a changed copy of the tape of ticker. It must stop with status 72.
+func stopped(size: usize) -> bool uses /proc:exec, /fs:rw {
+    return save(tape("bad"), image[0..size]) && replayed("ticker", "bad") == 72 &&
+           (str.contains(text(), "replay diverged at event ") || str.contains(text(), "replay stopped at event ") || str.contains(text(), " is not a Kuda tape\n") || str.contains(text(), " has tape version "))
+}
+func damage() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !again("ticker", ticker("if t > 0 { println(\"tick\") }"), 0, "tick\n") { return false }
+    // A changed program replays as long as it asks for the same things.
+    if !taped("same", ticker("print(\"tick\")\n    if t + 1 > t { print(\"\\n\") }")) || !expect("same requests", replayed("same", "ticker"), 0, "tick\n") { return false }
+    if !taped("tock", ticker("if t > 0 { println(\"tock\") }")) || !taped("late", ticker("println(\"{}\", clock.wall_ns() > t)")) || !taped("mute", ticker("if t > 0 { return }")) ||
+       !expect("other text", replayed("tock", "ticker"), 72, "replay diverged at event 2: expected write, got write with different arguments\n") ||
+       !expect("other call", replayed("late", "ticker"), 72, "replay diverged at event 2: expected write, got clock_gettime\n") ||
+       !expect("other end", replayed("mute", "ticker"), 72, "replay diverged at event 2: expected write, got exit_group\n") { return false }
+    println("PASS other bytes, another call and an early end are a divergence")
+    if !load("ticker.tape") { return false }
+    let size = imageSize
+    for i in 0..size {
+        let old = image[i]
+        image[i] = old ^ 1
+        if !stopped(size) { eprintln("FAIL changed byte {}: [{}]", i, text()); return false }
+        image[i] = old
+    }
+    println("PASS a change to any of the {} bytes of a tape is reported", size)
+    for i in 0..size {
+        if !stopped(i) { eprintln("FAIL tape cut to {} bytes: [{}]", i, text()); return false }
+    }
+    // The last event, exit_group, has 40 bytes and no data.
+    if !save(tape("bad"), image[0..size - 40]) || !expect("short tape", replayed("ticker", "bad"), 72, "tick\nreplay stopped at event 4: the tape ends before exit_group\n") { return false }
+    println("PASS a tape cut at any length is reported")
+    return true
+}
+
+func settings() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let usage = "this program was built with --tape: set KUDA_RECORD=<file> to record a run or KUDA_REPLAY=<file> to replay one, not both\n"
+    let both: [4]str = ["-i", cat("KUDA_RECORD=", tape("both")), cat("KUDA_REPLAY=", tape("ticker")), path("ticker")]
+    if !expect("no setting", with("ticker", "OTHER=1", "", ""), 72, usage) || !expect("empty setting", with("ticker", "KUDA_RECORD=", "", ""), 72, usage) ||
+       !expect("both settings", run("/usr/bin/env", both, ""), 72, usage) || fs.exists(tape("both")) { return false }
+    if with("ticker", cat("KUDA_REPLAY=", tape("absent")), "", "") != 72 || !str.contains(text(), "cannot open the tape ") || !str.contains(text(), " (error 2)\n") { return false }
+    let nowhere = tape("absent/x")
+    if !expect("no folder", with("ticker", cat("KUDA_RECORD=", nowhere), "", ""), 72, cat("cannot create the tape ", cat(nowhere, " (error 2)\n"))) { return false }
+    println("PASS a tape build does not run without exactly one tape (status 72)")
+    return true
+}
+
+func refused(name: str, body: str, option: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let source = cat("pkg none\nfunc main() -> !i32 uses /net/tcp:rw, /proc:exec, /io/stdout:wo {\n    ", cat(body, "\n    return 0\n}\n"))
+    let rc = build(name, source, "--tape", option)
+    if rc == 2 && str.contains(text(), want) && !fs.exists(path(name)) { return true }
+    eprintln("FAIL refusing [{}] exit {}, output [{}] expected [{}]", body, rc, text(), want)
+    return false
+}
+func refusals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !refused("no", "par {\n        { println(\"a\") }\n        { println(\"b\") }\n    }", "", "no.kd:3 near 'par': --tape cannot replay a program that uses par: it starts worker threads\n") ||
+       !refused("no", "let queue = chan<i64>(2)\n    queue <- 1", "", "no.kd:3 near 'chan': --tape cannot replay a program that uses chan: it starts worker threads\n") ||
+       !refused("no", "alt { timeout(5ms) => {}, }", "", "no.kd:3 near 'alt': --tape cannot replay a program that uses alt: it starts worker threads\n") ||
+       !refused("no", "let server = net.listen(\"127.0.0.1:0\")?\n    net.close(server)", "", "no.kd:3 near 'net': --tape cannot replay a program that uses net: it starts worker threads\n") ||
+       !refused("no", "let empty: [0]str = []\n    proc.exec(\"/bin/true\", empty[..])?", "", "no.kd:4 near 'exec': --tape cannot replay proc.exec: it replaces the program (use proc.run or proc.spawn)\n") { return false }
+    println("PASS par, chan, alt, net and proc.exec are refused by name")
+    if !refused("no", "", "--platform=linux/arm64", "--tape supports linux/amd64 only\n") ||
+       !refused("no", "", "--seal", "--tape cannot be combined with --seal: the seal would list the calls of the recorder too\n") { return false }
+    // The single-file driver has no recorder. It must not ignore the option.
+    let out = path("single")
+    let args: [6]str = ["build", "--target=native", "--platform=linux/amd64", "--tape", path("ticker.kd"), out]
+    if run(compiler, args, "") == 0 || fs.exists(out) { eprintln("FAIL single-file driver accepted --tape"); return false }
+    println("PASS linux/arm64, --seal and the single-file driver are refused")
+    return true
+}
+
+func plain() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = "pkg plain\n@budget(stack = 4096)\nfunc main() uses /io/stdout:wo { println(\"plain\") }\n"
+    if build("plain", source, "", "") != 0 || !load("plain") { return false }
+    let size = imageSize
+    let mark = "KUDA_RECORD"
+    for i in 0..size - mark.len + 1 {
+        if image[i..i + mark.len].as_str() == mark { eprintln("FAIL recorder in a plain build"); return false }
+    }
+    let file = tape("plain")
+    if !expect("plain", with("plain", cat("KUDA_RECORD=", file), "", ""), 0, "plain\n") || fs.exists(file) { return false }
+    // The recorder has a stack of its own, so the budget still holds.
+    if !again("plain", source, 0, "plain\n") || !load("plain") || imageSize <= size { return false }
+    println("PASS a build without --tape has no recorder ({} bytes, {} with --tape)", size, imageSize)
+    return true
+}
+
+// The compiler has one thread, so it can record and replay itself.
+func itself() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let sources = "kudac/standalone"
+    if !fs.exists(sources) {
+        println("SKIP the compiler on tape: no {} here", sources)
+        return true
+    }
+    let args: [7]str = ["-i", "PATH=", compiler, "build", "--tape", "-o", path("kuda")]
+    var all: [8]str
+    for i, s in args { all[i] = s }
+    all[7] = sources
+    if run("/usr/bin/env", all, "") != 0 { eprintln("FAIL building the compiler: {}", text()); return false }
+    let program = "pkg small\nfunc main() uses /io/stdout:wo { println(\"small\") }\n"
+    if build("small", program, "", "") != 0 || !load("small") { return false }
+    let size = imageSize
+    let made = path("made")
+    let src = path("small.kd")
+    let log = cat("KUDA_RECORD=", tape("kuda"))
+    let record: [7]str = ["-i", log, path("kuda"), "build", "-o", made, src]
+    if !expect("record the compiler", run("/usr/bin/env", record, ""), 0, "") { return false }
+    var sum: u64 = 7
+    for i in 0..size { sum = sum * 31 + (image[i] as u64) }
+    if !load("made") || imageSize != size { return false }
+    var other: u64 = 7
+    for i in 0..size { other = other * 31 + (image[i] as u64) }
+    if sum != other { eprintln("FAIL a recording compiler wrote another program"); return false }
+    fs.unlink(made)
+    fs.unlink(src)
+    if !expect("replay the compiler", replayed("kuda", "kuda"), 0, "") || fs.exists(made) { return false }
+    fs.unlink(tape("kuda"))
+    // The source is gone, so this build fails and names it.
+    let status = run("/usr/bin/env", record, "")
+    let said = cat(text(), "")
+    if status != 2 || !str.contains(said, src) { eprintln("FAIL recording a build error, exit {}: {}", status, said); return false }
+    if !save(src, program.bytes()) || !expect("replay a build error", replayed("kuda", "kuda"), 2, said) { return false }
+    println("PASS the compiler records a build and replays it without the source")
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return inputs() && endings() && files() && damage() && settings() && refusals() && plain() && itself()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_tape path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-tape.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk, "") != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let ok = suite()
+    let last = text()
+    if !ok { eprintln("FAIL tape suite, last output [{}]", last) }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup, "") != 0 || !ok { return 1 }
+    return 0
+}

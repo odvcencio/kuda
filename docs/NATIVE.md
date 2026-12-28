@@ -557,6 +557,13 @@ program to the system calls that the compiler put into it, and writes the list
 to `<output>.seal.json`. See
 [Seal a program](../kudac/standalone/README.md#seal-a-program).
 
+It can also make a Linux/amd64 program that records a run and repeats it.
+With `build --tape`, the program writes the result of each system call to the
+file in `KUDA_RECORD`, and later runs from the file in `KUDA_REPLAY` with the
+same output and exit status. It refuses programs that start worker threads.
+See
+[Record and replay a program](../kudac/standalone/README.md#record-and-replay-a-program).
+
 ## Use the Kuda-written compiler
 
 The legacy Stage-0 distribution includes two static Linux executables. Use `bin/kuda`
@@ -715,10 +722,12 @@ preview, run the suites against the compiler you want to test.
 ./native-io ./bin/kuda
 ./bin/kuda build -o ./seal scripts/test_kudac_seal.kd
 ./seal ./bin/kuda
+./bin/kuda build -o ./tape scripts/test_kudac_tape.kd
+./tape ./bin/kuda
 ~~~
 
-The seal suite needs a Linux/amd64 host. It skips the Landlock checks on a
-kernel older than 6.2. The other two suites passed on Linux AMD64 with an
+The seal and tape suites need a Linux/amd64 host. The seal suite skips the
+Landlock checks on a kernel older than 6.2. The other two suites passed on Linux AMD64 with an
 empty `PATH` for the native compiler and its programs. The feature suite
 also verified ARM64 ELF64 output. ARM64 execution was skipped because QEMU
 was unavailable.

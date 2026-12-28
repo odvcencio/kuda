@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The build writes the capability rows, operations and allowed system calls to `<output>.seal.json`.
   - `--seal-deny=name,...` removes system calls from the list.
   - A build without `--seal` produces the same bytes as before. See "Seal a program" in `kudac/standalone/README.md`.
+- `kuda build --tape` in the self-hosted compiler makes a Linux/amd64 program that can record a run and replay it.
+  - With `KUDA_RECORD=<file>` the program runs normally and writes the result of each system call to a new file. With `KUDA_REPLAY=<file>` it repeats the run from that file: same output, same exit status. The clock, environment, arguments, files, standard input and child results come from the file. A replay changes no file and starts no process.
+  - A replay that asks for something else, and a tape that was cut or changed, stop the program with a message and status 72.
+  - Programs that use `par`, `chan`, `alt`, `net` or `proc.exec` are refused at build time, and so are `--seal` with `--tape` and Linux/arm64.
+  - A build without `--tape` produces the same bytes as before. See "Record and replay a program" in `kudac/standalone/README.md`.
 - `kuda test --fn Name` runs only the tests that reach the function `Name`. `kuda test --changed` runs only the tests whose code changed since they last passed, using digests in `.kuda/test-digests`.
 - `kuda lint --strict` in the self-hosted toolchain reports three one-spelling rules: `KD7015` (`x = x + y`), `KD7016` (`module` as the package clause) and `KD7017` (`{name}` in a string outside a print call). Plain `kuda lint` is unchanged.
 - The self-hosted `kuda` binary now serves `kuda lsp` and `kuda mcp` itself. Both use standard input and output, take no options and accept messages up to 65,536 bytes. See "Serve an editor or an agent" in `kudac/standalone/README.md`.
