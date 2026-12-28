@@ -145,7 +145,9 @@ kuda run scripts/test_ptx_decode.kd -- ./emit-decode "$(command -v ptxas)"
 
 Omit the final argument to test the generator without the CUDA toolkit.
 The PTX targets SM 7.5 and later. Launch the following two entries in
-order on the same stream. Substitute the head width for `D`. Pointers
+order on the same stream. Use one-dimensional grids and blocks, with
+`grid.y = grid.z = block.y = block.z = 1` for both launches. Substitute
+the head width for `D`. Pointers
 are 64-bit device addresses. All arrays use contiguous row-major storage.
 Pass counts as unsigned 32-bit values. Use the same device pointer to a
 zero-based 32-bit position for both launches, including during graph replay.
@@ -171,9 +173,14 @@ all earlier visible positions initialized. Require positive `nq` and
 `nk`, `nq` divisible by `nk`, `nq + nk` and capacity at most 2³¹−1,
 and `nk × D × 4` bytes fitting in 32 bits. Both entries skip positions
 outside the capacity. The caller advances the position. Follow the same
-stream ordering when updating it. Use finite inputs and scores. The
-parallel reductions, approximate reciprocal square root and exponential
-can produce small differences from a serial reference.
+stream ordering when updating it.
+
+Keep inputs, dot products, scaled scores, RMS sums of squares and
+unnormalized weighted value sums within the finite float32 range.
+Check intermediate magnitudes as well as the final result. For example,
+two values of `2e38` with equal scores overflow their sum before division.
+The parallel reductions, approximate reciprocal square root and
+exponential can produce small differences from a serial reference.
 
 ## Use the Kuda-written compiler
 
