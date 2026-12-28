@@ -552,6 +552,11 @@ Kuda-written compiler that rebuilds itself and compiles DeltaDB. It uses
 the Kuda scheduler in `emit/native/linux.kd`. Use this standalone compiler
 for the native Linux server. The release CLI has different target support.
 
+This compiler can also seal a Linux/amd64 program. `build --seal` limits the
+program to the system calls that the compiler put into it, and writes the list
+to `<output>.seal.json`. See
+[Seal a program](../kudac/standalone/README.md#seal-a-program).
+
 ## Use the Kuda-written compiler
 
 The legacy Stage-0 distribution includes two static Linux executables. Use `bin/kuda`
@@ -701,18 +706,22 @@ rejects named handles that are neither moved nor closed. The table holds
 
 The Linux native build supplies the built-in types for these features.
 The standalone checker does not supply them. From the unpacked Linux/amd64
-preview, run both suites against the compiler you want to test.
+preview, run the suites against the compiler you want to test.
 
 ~~~sh
 ./bin/kuda build -o ./features scripts/test_kudac_native_v011.kd
 ./features ./bin/kuda
 ./bin/kuda build -o ./native-io scripts/test_kudac_native_io.kd
 ./native-io ./bin/kuda
+./bin/kuda build -o ./seal scripts/test_kudac_seal.kd
+./seal ./bin/kuda
 ~~~
 
-Both suites passed on Linux AMD64 with an empty `PATH` for the native
-compiler and its programs. The feature suite also verified ARM64 ELF64
-output. ARM64 execution was skipped because QEMU was unavailable.
+The seal suite needs a Linux/amd64 host. It skips the Landlock checks on a
+kernel older than 6.2. The other two suites passed on Linux AMD64 with an
+empty `PATH` for the native compiler and its programs. The feature suite
+also verified ARM64 ELF64 output. ARM64 execution was skipped because QEMU
+was unavailable.
 
 ### Inspect a model directory
 

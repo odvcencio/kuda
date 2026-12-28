@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `kuda build --seal` in the self-hosted compiler makes a Linux/amd64 program that installs a seccomp filter before `main` runs. The filter allows only the system calls that the compiler emitted for that program. Any other call kills the process.
+  - A program whose `main` declares no write access to `/fs` also denies itself file writes with Landlock (Linux 6.2 or later). `--seal=seccomp` omits this step.
+  - The build writes the capability rows, operations and allowed system calls to `<output>.seal.json`.
+  - `--seal-deny=name,...` removes system calls from the list.
+  - A build without `--seal` produces the same bytes as before. See "Seal a program" in `kudac/standalone/README.md`.
 - `kuda lint --strict` in the self-hosted toolchain reports three one-spelling rules: `KD7015` (`x = x + y`), `KD7016` (`module` as the package clause) and `KD7017` (`{name}` in a string outside a print call). Plain `kuda lint` is unchanged.
 
 ## [0.14.0] - 2026-12-27

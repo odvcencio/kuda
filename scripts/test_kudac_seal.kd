@@ -1,0 +1,398 @@
+#!/usr/bin/env -S kuda run
+
+// Sealed builds (build --seal). Supply the standalone compiler. Each program
+// is compiled with an empty PATH and runs outside a shell unless noted.
+var pool: [1048576]u8
+var used: usize
+var image: [262144]u8
+var output: [16384]u8
+var outputSize: usize
+var compiler: str
+var folder: str
+// False on a kernel that cannot deny file writes.
+var landlock: bool
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a { pool[start + i] = c }
+    for i, c in b { pool[start + a.len + i] = c }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str { return cat(folder, cat("/", name)) }
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+
+func text() -> str { return output[0..outputSize].as_str() }
+
+func save(file: str, data: []u8) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data)
+    return res.err == 0 && res.val == data.len
+}
+
+// Builds folder/name from source with up to two extra options.
+func build(name: str, source: str, first: str, second: str) -> i32 uses /proc:exec, /fs:rw {
+    let out = path(name)
+    let src = cat(out, ".kd")
+    fs.unlink(out)
+    fs.unlink(cat(out, ".seal.json"))
+    if !save(src, source.bytes()) { return -1 }
+    var args: [9]str = ["-i", "PATH=", compiler, "build", "-o", out, src, first, second]
+    var n: usize = 9
+    if second.len == 0 { n = 8 }
+    if first.len == 0 { n = 7 }
+    return run("/usr/bin/env", args[0..n])
+}
+
+func mode() -> str {
+    if landlock { return "--seal" }
+    return "--seal=seccomp"
+}
+
+func sealed(name: str, source: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    if build(name, source, mode(), "") == 0 { return true }
+    eprintln("FAIL building {}\n{}", name, text())
+    return false
+}
+
+func expect(name: str, args: []str, status: i32, want: str) -> bool uses /proc:exec, /io/stderr:wo {
+    let rc = run(path(name), args)
+    if rc == status && text() == want { return true }
+    eprintln("FAIL {} exit {} expected {}, output [{}] expected [{}]", name, rc, status, text(), want)
+    return false
+}
+
+func refused(name: str, first: str, second: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let rc = build(name, "pkg none\nfunc main() -> i32 { return 0 }\n", first, second)
+    if rc == 2 && text() == want && !fs.exists(path(name)) && !fs.exists(cat(path(name), ".seal.json")) { return true }
+    eprintln("FAIL {} {} exit {}, output [{}] expected [{}]", first, second, rc, text(), want)
+    return false
+}
+
+func manifest(name: str, want: str) -> bool uses /fs:ro, /io/stderr:wo {
+    arena files(16384) {
+        let data = fs.read_file(files, cat(path(name), ".seal.json")) ?? b""
+        if data.as_str() == want { return true }
+        eprintln("FAIL manifest of {}:\n{}", name, data.as_str())
+    }
+    return false
+}
+
+// Replaces each copy of old in a program with data of the same length.
+// Returns the number of copies, or zero if the result cannot be saved.
+func edit(name: str, copy: str, old: []u8, data: []u8) -> usize uses /fs:rw {
+    var count: usize = 0
+    let file = fs.open_ro(path(name))
+    if file.err != 0 { return 0 }
+    var n: usize = 0
+    while n < image.len {
+        let part = fs.pread(file.val, n as u64, image[n..image.len])
+        if part.err != 0 || part.val == 0 { break }
+        n += part.val
+    }
+    fs.close(file.val)
+    if n < old.len || n == image.len { return 0 }
+    for i in 0..n - old.len + 1 {
+        if image[i..i + old.len].as_str() != old.as_str() { continue }
+        for j in 0..data.len { image[i + j] = data[j] }
+        count += 1
+    }
+    fs.unlink(path(copy))
+    let made = fs.create_executable(path(copy), image[0..n])
+    if made.err != 0 { return 0 }
+    return count
+}
+
+func hello() -> str { return "pkg hello\nfunc main() uses /io/stdout:wo { println(\"hello\") }\n" }
+
+// A hello program without a file-write row needs Landlock. Report its
+// absence once, then test the filter alone.
+func probe() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    landlock = true
+    let empty: [0]str = []
+    if !sealed("hello", hello()) { return false }
+    let rc = run(path("hello"), empty[..])
+    if rc == 71 && str.contains(text(), "seal: cannot deny file writes") {
+        println("SKIP Landlock checks: this kernel lacks Landlock ABI 3; the program said so and stopped")
+        landlock = false
+        return sealed("hello", hello())
+    }
+    return rc == 0
+}
+
+func basics() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let empty: [0]str = []
+    var writes = "denied"
+    if !landlock { writes = "not restricted" }
+    let head = "{\n  \"format\": \"kuda-seal-1\",\n  \"platform\": \"linux/amd64\",\n  \"main_uses\": [\"/io/stdout:wo\"],\n  \"operations\": {\n    \"io\": [\"stdout\"]\n  },\n  \"file_writes\": \""
+    let tail = "\",\n  \"system_calls\": [\n    {\"number\": 1, \"name\": \"write\"},\n    {\"number\": 231, \"name\": \"exit_group\"}\n  ],\n  \"seal_deny\": []\n}\n"
+    if !expect("hello", empty[..], 0, "hello\n") || !manifest("hello", cat(head, cat(writes, tail))) { return false }
+    println("PASS sealed hello and its exact manifest")
+    let status = """
+        pkg status
+        func main() -> !i32 uses /fs:ro, /io/stdout:wo {
+            var data: [8192]u8
+            let file = fs.open_ro("/proc/self/status")?
+            let n = fs.pread(file, 0, data)?
+            fs.close(file)
+            var start: usize = 0
+            for i in 0..n {
+                if data[i] != 10 { continue }
+                let line = data[start..i].as_str()
+                if line.starts_with("Seccomp:") || line.starts_with("NoNewPrivs:") { println("{}", line) }
+                start = i + 1
+            }
+            return 0
+        }
+        """
+    if !sealed("status", status) || !expect("status", empty[..], 0, "NoNewPrivs:\t1\nSeccomp:\t2\n") { return false }
+    println("PASS the kernel reports the filter and no_new_privs")
+    if build("plain", hello(), "", "") != 0 || fs.exists(cat(path("plain"), ".seal.json")) { return false }
+    if build("mute", hello(), mode(), "--seal-deny=write") != 0 { return false }
+    // 159 is 128 plus SIGSYS (31).
+    if !expect("mute", empty[..], 159, "") { return false }
+    println("PASS --seal-deny=write kills the program with SIGSYS (status 159)")
+    return true
+}
+
+func options() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !refused("none", "--seal", "--seal-deny=wirte", "--seal-deny: unknown system call name 'wirte'\n") ||
+       !refused("none", "--seal", "--seal-deny=write,", "--seal-deny: unknown system call name ''\n") ||
+       !refused("none", "--seal-deny=write", "", "--seal-deny needs --seal\n") ||
+       !refused("none", "--seal=landlock", "", "unknown option --seal=landlock (expected --seal, --seal=seccomp or --seal-deny=name,...)\n") ||
+       !refused("none", "--seal", "--platform=linux/arm64", "--seal supports linux/amd64 only\n") { return false }
+    // The single-file driver has no seal. It must not ignore the option.
+    let out = path("single")
+    let args: [6]str = ["build", "--target=native", "--platform=linux/amd64", "--seal", path("hello.kd"), out]
+    if run(compiler, args) == 0 || fs.exists(out) { eprintln("FAIL single-file driver accepted --seal"); return false }
+    println("PASS unknown names, misplaced options and linux/arm64 are refused")
+    return true
+}
+
+func programs() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let empty: [0]str = []
+    let total = """
+        pkg total
+        @budget(threads = 4)
+        func main() uses /io/stdout:wo {
+            var sum: i64 = 0
+            let queue = chan<i64>(2)
+            par {
+                { for i in 0..1000 { atomic.add_i64(&mut sum, 1) } }
+                { for i in 0..1000 { atomic.add_i64(&mut sum, 1) } }
+                { for i in 0..1000 { queue <- 1 } }
+                { for i in 0..1000 { atomic.add_i64(&mut sum, <-queue) } }
+            }
+            alt { timeout(5ms) => {}, }
+            println("total {}", atomic.load_i64(&sum))
+        }
+        """
+    if !sealed("total", total) || !expect("total", empty[..], 0, "total 3000\n") { return false }
+    println("PASS sealed par, channel and timeout on worker threads")
+    let reader = """
+        pkg reader
+        func main() -> !i32 uses /fs:ro, /io/stdout:wo {
+            arena files(4096) {
+                let data = fs.read_file(files, os.argv(1))?
+                print("{}", data.as_str())
+            }
+            return 0
+        }
+        """
+    let input = path("input.txt")
+    let one: [1]str = [input]
+    if !save(input, b"sealed input\n") || !sealed("reader", reader) || !expect("reader", one, 0, "sealed input\n") { return false }
+    println("PASS sealed program reads a file")
+    let writer = """
+        pkg writer
+        func main() -> !i32 uses /fs:rw, /clock:ro, /env:ro, /io/stdout:wo {
+            let name = os.argv(1)
+            let t = clock.mono_ns()
+            fs.mkdir_all(name)?
+            let file = fs.open_rw(os.argv(2))?
+            let n = fs.pwrite(file, 0, b"abcdef")?
+            fs.truncate(file, 3)?
+            fs.fsync(file)?
+            fs.close(file)
+            fs.rename(os.argv(2), os.argv(3))?
+            fs.sync_dir(name)?
+            var list: [4096]u8
+            let size = fs.list(name, list)?
+            let missing = (os.env("KUDA_SEAL_NONE") ?? "") == ""
+            println("{} {} {} {}", n, size > 0, missing, fs.exists(os.argv(3)) && clock.mono_ns() >= t && os.pid() > 0)
+            fs.unlink(os.argv(3))
+            return 0
+        }
+        """
+    let three: [3]str = [path("dir"), path("dir/a"), path("dir/b")]
+    if !sealed("writer", writer) || !expect("writer", three, 0, "6 true true true\n") { return false }
+    println("PASS sealed program writes, renames, lists and deletes files")
+    let check = "pkg check\nfunc main() -> i32 {\n    let xs: [2]i32 = [1, 2]\n    return xs[os.argc() + 1]\n}\n"
+    if !sealed("check", check) || run(path("check"), empty[..]) != 70 || !str.contains(text(), "check.kd:4: index out of range\n") { return false }
+    println("PASS a failed check in a sealed program still prints its cause")
+    return true
+}
+
+func network() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg loopback
+        var name: [32]u8
+        func endpoint(port: u16) -> str {
+            let prefix = "127.0.0.1:"
+            for i in 0..prefix.len { name[i] = prefix[i] }
+            var n = prefix.len
+            var scale: u16 = 10000
+            while scale > 0 {
+                name[n] = (48 + (port / scale) % 10) as u8
+                n = n + 1
+                scale = scale / 10
+            }
+            return name[0..n].as_str()
+        }
+        func serve(server: i32) uses /net/tcp:rw {
+            let peer = net.accept(server)
+            if peer.err != 0 { return }
+            var who: [64]u8
+            let _addr = net.peer_addr(peer.val, who)
+            let _sent = net.write(peer.val, b"tcp")
+            let _half = net.shutdown(peer.val, 1)
+            net.close(peer.val)
+        }
+        func ask(where: str, into: []mut u8) -> !usize uses /net/tcp:rw {
+            let fd = net.dial(where)?
+            defer net.close(fd)
+            let fds: [1]i32 = [fd]
+            let events: [1]u16 = [1]
+            var ready: [1]u16
+            let _count = net.poll(fds, events, ready, 5000)?
+            return net.read(fd, into)?
+        }
+        func main() -> !i32 uses /net/tcp:rw, /net/udp:rw, /io/stdout:wo {
+            let server = net.listen("127.0.0.1:0")?
+            let where = endpoint(net.local_port(server)?)
+            var data: [16]u8
+            var size: usize = 0
+            par {
+                { serve(server) }
+                {
+                    let got = ask(where, data)
+                    if got.err == 0 { size = got.val }
+                }
+            }
+            net.close(server)
+            let a = net.udp_bind("127.0.0.1:0")?
+            let _n = net.udp_send_to(a, endpoint(net.local_port(a)?), b"udp")?
+            var packet: [16]u8
+            var from: [64]u8
+            let m = net.udp_recv_from(a, packet, from, 5000)?
+            net.close(a)
+            println("{} {}", data[0..size].as_str(), packet[0..m].as_str())
+            return 0
+        }
+        """
+    let empty: [0]str = []
+    if !sealed("loopback", source) || !expect("loopback", empty[..], 0, "tcp udp\n") { return false }
+    println("PASS sealed TCP and UDP over loopback")
+    return true
+}
+
+// Children inherit both restrictions. The parent waits in poll, which the
+// kernel restarts under another number after a stop and continue.
+func children() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg waiting
+        func main() -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo {
+            let empty: [0]str = []
+            if os.argc() == 1 {
+                let end = clock.mono_ns() + 600000000
+                while clock.mono_ns() < end {}
+                println("child")
+                return 0
+            }
+            var data: [64]u8
+            var n: usize
+            let r = proc.run(os.argv(1), empty[..], b"", data, &mut n, 0)
+            println("{} {} {}", r.err, r.val, n)
+            return 0
+        }
+        """
+    if build("child", source, "", "") != 0 || !sealed("waiting", source) { return false }
+    let one: [1]str = [path("child")]
+    if !expect("waiting", one, 0, "0 0 6\n") { return false }
+    let libc: [1]str = ["/bin/true"]
+    if !expect("waiting", libc, 0, "0 159 0\n") { return false }
+    let script = "\"$1\" \"$2\" & p=$!; sleep 0.2; kill -STOP $p; sleep 0.1; kill -CONT $p; wait $p"
+    let shell: [5]str = ["-c", script, "sh", path("waiting"), path("child")]
+    if run("/bin/sh", shell) != 0 || text() != "0 0 6\n" {
+        eprintln("FAIL stop and continue: [{}]", text())
+        return false
+    }
+    println("PASS a child inherits the seal, and poll survives a stop and continue")
+    return true
+}
+
+// Programs damaged on purpose. The kernel must refuse a bad filter, and
+// Landlock must stop a file write that the system-call numbers allow.
+func damage() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let empty: [0]str = []
+    let load = b"\x20\x00\x00\x00\x04\x00\x00\x00"
+    if edit("hello", "broken", load, b"\xff\xff\x00\x00\x04\x00\x00\x00") != 1 ||
+       !expect("broken", empty[..], 71, "seal: cannot install system call filter\n") { return false }
+    println("PASS a program whose filter is refused stops before main (status 71)")
+    if !landlock { return true }
+    let source = """
+        pkg opener
+        func main() -> i32 uses /fs:ro {
+            let file = fs.open_ro(os.argv(1))
+            return file.err
+        }
+        """
+    // The open flags hold O_CLOEXEC. Add O_WRONLY, O_CREAT and O_TRUNC, or
+    // O_TRUNC alone.
+    let flags = b"\xb8\x00\x00\x08\x00"
+    let target = path("target.txt")
+    let one: [1]str = [target]
+    if build("opener", source, "--seal", "") != 0 || edit("opener", "creator", flags, b"\xb8\x41\x02\x08\x00") != 2 ||
+       edit("opener", "cutter", flags, b"\xb8\x00\x02\x08\x00") != 2 ||
+       !expect("creator", one, 13, "") || fs.exists(target) { return false }
+    if !save(target, b"keep") || !expect("opener", one, 0, "") || !expect("creator", one, 13, "") || !expect("cutter", one, 13, "") { return false }
+    arena files(64) {
+        let kept = fs.read_file(files, target) ?? b""
+        if kept.as_str() != "keep" { return false }
+    }
+    if build("loose", source, "--seal=seccomp", "") != 0 || edit("loose", "looser", flags, b"\xb8\x41\x02\x08\x00") != 2 ||
+       !expect("looser", one, 0, "") { return false }
+    println("PASS Landlock denies file writes that --seal=seccomp alone lets through")
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return probe() && basics() && options() && programs() && network() && children() && damage()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_seal path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-seal.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let ok = suite()
+    let last = text()
+    if !ok { eprintln("FAIL sealed build suite, last output [{}]", last) }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok { return 1 }
+    return 0
+}

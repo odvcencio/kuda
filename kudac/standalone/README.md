@@ -351,6 +351,126 @@ process exit skips the report. The compiler rejects instrumentation of
 counters. Native package builds accept `--simd=auto` and `--simd=scalar`.
 A forced SIMD feature that this backend cannot emit produces KD2414.
 
+## Seal a program
+
+`build --seal` makes a Linux/amd64 program that can make only the system
+calls the compiler put into it. The kernel kills the program if it makes any
+other call. You write no policy. The compiler emits every system call itself,
+so it derives the list from the program.
+
+```sh
+./bin/kuda build --seal -o ./hello examples/hello_cell.kd
+./hello
+cat hello.seal.json
+```
+
+Before `main` runs, and before any worker thread starts, a sealed program:
+
+1. sets `no_new_privs`, so that it cannot gain privileges through a setuid
+   file,
+2. denies itself every file write with Landlock, if `main` does not declare
+   write access to `/fs`,
+3. installs a seccomp filter with the allowed system-call numbers.
+
+All threads and child processes inherit these restrictions. A build without
+`--seal` contains none of this code.
+
+| Option | Effect |
+|---|---|
+| `--seal` | Filter system calls. Deny file writes unless `main` declares `/fs:rw` or `/fs:ctl`. |
+| `--seal=seccomp` | Filter system calls only. Use it for kernels without Landlock ABI 3 (Linux 6.2). |
+| `--seal-deny=name,...` | Remove calls from the list, for example `--seal-deny=rename,unlink`. Needs `--seal`. |
+
+`--seal-deny` accepts the Linux names of the calls that this compiler can
+emit. Any other name stops the build with status 2. Denying a call that the
+program does not use changes nothing. Denying one that it does use kills the
+program at that call.
+
+### Exit statuses
+
+| Event | Message on standard error | Status |
+|---|---|---|
+| A call outside the list | none | killed by `SIGSYS`; a shell reports 159 |
+| The kernel refuses the filter | `seal: cannot install system call filter` | 71 |
+| The kernel cannot deny file writes | `seal: cannot deny file writes: needs Landlock ABI 3 (Linux 6.2); --seal=seccomp omits this` | 71 |
+
+With status 71, `main` did not run. A file write that Landlock stops fails
+with error 13 and does not end the program.
+
+### The manifest
+
+The build also writes `<output>.seal.json`. If it cannot write that file, it
+removes the program and exits with status 1. The same input gives the same
+bytes. The file holds no time and no host path. For a program that prints one
+line:
+
+```json
+{
+  "format": "kuda-seal-1",
+  "platform": "linux/amd64",
+  "main_uses": ["/io/stdout:wo"],
+  "operations": {
+    "io": ["stdout"]
+  },
+  "file_writes": "denied",
+  "system_calls": [
+    {"number": 1, "name": "write"},
+    {"number": 231, "name": "exit_group"}
+  ],
+  "seal_deny": []
+}
+```
+
+- `main_uses` has the capability rows of `main` in source order.
+- `operations` has the operations that need a capability, by group.
+- `file_writes` is `denied` when Landlock is in use, otherwise
+  `not restricted`.
+- `system_calls` is the complete list in the filter, in numeric order.
+- `seal_deny` has the calls named with `--seal-deny`.
+
+The manifest describes the program. The program does not read it, and editing
+it changes nothing.
+
+Some calls come from the runtime and not from an operation. `par`, `chan`,
+`alt` and `net` add the scheduler: `clone`, `futex`, `ppoll`, `eventfd2`,
+`read`, `write` and `clock_gettime`. A bounds check, division check or
+`assert` adds `writev` for its message. `poll` adds `restart_syscall`, because
+the kernel resumes an interrupted `poll` under that number.
+
+### What a seal does not do
+
+- The filter checks system-call numbers, not their arguments. A program that
+  may call `open` may open any path that its user can read. A program that may
+  call `connect` may connect to any address.
+- The list covers all reachable code, so it can hold calls that a given run
+  never makes.
+- `file_writes` covers creating, opening for writing, truncating, renaming and
+  removing files. It does not cover descriptors that were open at the start,
+  such as standard output, and it does not limit reads.
+- It is not a memory limit, a time limit or a namespace.
+- The kernel enforces the list, but the compiler wrote it. You still need to
+  trust the compiler.
+
+### Programs that start other programs
+
+A child inherits the seal, and nothing can remove it. A child runs only if it
+stays inside its parent's list. Most programs that use a C library do not,
+because they call `mmap` and `brk` at the start. Their status is 159. A sealed
+child also fails, because its own installation calls are outside the list of
+its parent. The build prints a note when a sealed program uses `proc`.
+
+The same applies to a sealed compiler. It can `build` and `check` everything.
+`run` works only for programs whose calls are all in the list of the compiler.
+A program with `par` or `net` ends with status 159. Keep the compiler unsealed
+if you need `run`.
+
+### Limits of this version
+
+`--seal` supports package builds for Linux/amd64. For Linux/arm64 it stops
+with `--seal supports linux/amd64 only`. `kuda run` and the single-file driver
+do not accept it. If a custom library manifest supplies a runtime whose
+system-call number is not a literal, the build stops and names the function.
+
 ## Resolve dependencies offline
 
 To use the DeltaDB client, declare the module in `kuda.toml`.
