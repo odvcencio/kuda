@@ -287,7 +287,7 @@ and results except where indicated. Bias pointers may be null.
 
 ### Expert sums, speech, embeddings and Selena textures
 
-Run `kuda run scripts/ptx_readout.kd` to emit nine kernels for
+Run `kuda run scripts/ptx_readout.kd` to emit ten kernels for
 SM 7.5 or later. Pass device pointers before the 32-bit dimensions.
 Keep element counts within signed 32-bit range.
 
@@ -311,6 +311,12 @@ Keep element counts within signed 32-bit range.
   - Set bit 1 when the first half of the rows holds gates and the second
     holds up projections. The kernel writes half as many floats per route
     after SwiGLU. Clear bit 1 to keep both halves for training or softcaps.
+- For host-mapped banks, `kd_expert_q4_mapped` uses the same arguments
+  and launch dimensions as `kd_expert_q4`. Use a multiple of 2,048
+  columns and align the bank and pitch to 16 bytes. Each warp reads a
+  pair of 2,048-column tiles in vectors, then uses shared memory to
+  preserve the original order of additions. Each block uses 8 KiB.
+  Use `kd_expert_q4` for narrower rows and device-resident banks.
 - `kd_expert_tq3` computes paired rows from routed three-bit expert banks.
   Supply the bank, rotated input, output, route IDs, centroid table, norm
   format, rows, columns, expert pitch in bytes, input stride in floats and
