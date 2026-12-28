@@ -23,6 +23,7 @@ import (
 	"github.com/odvcencio/kuda/emit/wasm32"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
+	"github.com/odvcencio/kuda/internal/apidoc"
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/kdm"
 	"github.com/odvcencio/kuda/legacy"
@@ -155,6 +156,151 @@ func (s *Server) registerTools() {
 		`{"type":"object","properties":{}}`,
 		s.toolDoctor,
 	)
+	s.addTool("kuda_api",
+		"Query the offline embedded Kuda API & language reference (topics, all 16 std.* and 7 x.* modules, builtins, attributes, KDxxxx diagnostics, and ranked search).",
+		`{"type":"object","properties":{"topic":{"type":"string","description":"Guide topic (overview, syntax, types, memory, errors, capabilities, concurrency, simd, web, mdpp, cli, builtins, diagnostics, recipes)"},"module":{"type":"string","description":"Embedded module (e.g. std.math, x.scene3d)"},"symbol":{"type":"string","description":"Symbol or Type.Member (e.g. Sin or std.math.Sin)"},"search":{"type":"string","description":"Ranked search query across all embedded API surfaces and diagnostics"},"compact":{"type":"boolean","description":"Signatures, attrs, and capabilities only (zero prose)"},"all":{"type":"boolean","description":"Return full offline API dump"}}}`,
+		s.toolAPI,
+	)
+	s.addTool("kuda_doc",
+		"Extract truth-first cross-file GoDoc documentation with [Symbol] cross-reference resolution for a local file/dir or embedded std.*/x.* module.",
+		`{"type":"object","required":["target"],"properties":{"target":{"type":"string","description":"Local .kd file, directory, or embedded std.*/x.* module (e.g. std.math, x.web)"},"symbol":{"type":"string","description":"Optional Symbol or Type.Member lookup"},"short":{"type":"boolean","description":"Compact signatures only without prose"},"format":{"type":"string","enum":["md","mdpp","json"],"description":"Output format (default md)"}}}`,
+		s.toolDoc,
+	)
+}
+
+func (s *Server) toolAPI(raw json.RawMessage) ToolCallResult {
+	var args struct {
+		Topic   string `json:"topic"`
+		Module  string `json:"module"`
+		Symbol  string `json:"symbol"`
+		Search  string `json:"search"`
+		Compact bool   `json:"compact"`
+		All     bool   `json:"all"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return errorToolResult(fmt.Sprintf("invalid arguments: %v", err))
+		}
+	}
+	textOK := func(txt string) ToolCallResult {
+		return ToolCallResult{Content: []ContentBlock{{Type: "text", Text: txt}}}
+	}
+	cat := apidoc.DefaultCatalog()
+	if args.All {
+		return textOK(cat.RenderAll(args.Compact))
+	}
+	if strings.TrimSpace(args.Search) != "" {
+		hits := cat.Search(args.Search)
+		return jsonTextResult(map[string]any{"query": args.Search, "hits": hits}, false)
+	}
+	target := strings.TrimSpace(args.Topic)
+	if args.Module != "" {
+		target = strings.TrimSpace(args.Module)
+		if args.Symbol != "" {
+			target += "." + strings.TrimSpace(args.Symbol)
+		}
+	} else if args.Symbol != "" {
+		target = strings.TrimSpace(args.Symbol)
+	}
+	if target == "" {
+		return textOK(cat.RenderOverview(args.Compact))
+	}
+	item, ok := cat.Lookup(target)
+	if !ok {
+		return errorToolResult(fmt.Sprintf("unknown API target %q", target))
+	}
+	switch v := item.(type) {
+	case apidoc.GuideTopic:
+		return textOK(fmt.Sprintf("# %s\n\n%s\n\n%s\n", v.Name, v.Summary, v.Body))
+	case *apidoc.PackageDoc:
+		return textOK(v.RenderText(args.Compact))
+	case *apidoc.SymbolDoc:
+		return textOK(v.RenderText(args.Compact))
+	default:
+		return jsonTextResult(item, false)
+	}
+}
+
+func (s *Server) toolDoc(raw json.RawMessage) ToolCallResult {
+	var args struct {
+		Target string `json:"target"`
+		Symbol string `json:"symbol"`
+		Short  bool   `json:"short"`
+		Format string `json:"format"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return errorToolResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	textOK := func(txt string) ToolCallResult {
+		return ToolCallResult{Content: []ContentBlock{{Type: "text", Text: txt}}}
+	}
+	target := strings.TrimSpace(args.Target)
+	if target == "" {
+		return errorToolResult("target is required")
+	}
+	var (
+		pd  *apidoc.PackageDoc
+		sym *apidoc.SymbolDoc
+		mem *apidoc.MemberDoc
+	)
+	if strings.HasPrefix(target, "std.") || strings.HasPrefix(target, "x.") {
+		cat := apidoc.DefaultCatalog()
+		full := target
+		if args.Symbol != "" {
+			full += "." + strings.TrimSpace(args.Symbol)
+		}
+		item, ok := cat.Lookup(full)
+		if !ok {
+			return errorToolResult(fmt.Sprintf("unknown embedded doc target %q", full))
+		}
+		switch v := item.(type) {
+		case *apidoc.PackageDoc:
+			pd = v
+		case *apidoc.SymbolDoc:
+			sym = v
+		case *apidoc.MemberDoc:
+			mem = v
+		}
+	} else {
+		_, loaded, err := apidoc.LoadPath(s.resolvePath(target))
+		if err != nil {
+			return errorToolResult(err.Error())
+		}
+		pd = loaded
+		if args.Symbol != "" {
+			var found bool
+			sym, mem, found = pd.Lookup(args.Symbol)
+			if !found {
+				return errorToolResult(fmt.Sprintf("symbol %q not found in %s", args.Symbol, pd.Name))
+			}
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(args.Format)) {
+	case "json":
+		if mem != nil {
+			return jsonTextResult(mem, false)
+		}
+		if sym != nil {
+			return jsonTextResult(sym, false)
+		}
+		return jsonTextResult(pd, false)
+	case "mdpp":
+		if sym != nil {
+			return textOK((&apidoc.PackageDoc{Name: sym.Package, Symbols: []*apidoc.SymbolDoc{sym}}).RenderMDPP(args.Short))
+		}
+		if mem != nil {
+			return textOK(fmt.Sprintf("## `%s`\n\n```kuda\n%s\n```\n", mem.Name, mem.Signature))
+		}
+		return textOK(pd.RenderMDPP(args.Short))
+	default:
+		if mem != nil {
+			return textOK(fmt.Sprintf("## `%s`\n\n%s\n", mem.Signature, mem.Doc))
+		}
+		if sym != nil {
+			return textOK(sym.RenderMarkdown(args.Short))
+		}
+		return textOK(pd.RenderMarkdown(args.Short))
+	}
 }
 
 func (s *Server) resolvePath(p string) string {

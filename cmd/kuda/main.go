@@ -34,6 +34,8 @@ func run(args []string) int {
 		err = cmdInit(rest)
 	case "doctor":
 		err = cmdDoctor(rest)
+	case "api":
+		err = cmdAPI(rest)
 	case "doc":
 		err = cmdDoc(rest)
 	case "arb":
@@ -143,8 +145,10 @@ Commands:
   init [--template=cli|cell|web|sci|scene3d]
                           Initialize a kuda.toml project in the current directory
   doctor [--json]         Probe live toolchain health (go, ftlc, zig, clang, gcc, cells, Vulkan, naga, node, hypha, stdlib, x)
-  doc [--format=md|mdpp|html|json] <file|dir>
-                          Render structured API docs from .kd source files
+  api [topic|std.mod|x.mod|mod.Sym|search <q>] [--json] [--compact] [--all] [--source]
+                          Offline embedded Kuda API & language reference (std.*, x.*, builtins, attrs, diagnostics)
+  doc [--format=md|mdpp|html|json] [--short] <file|dir|std.mod[.Sym]> [Symbol[.Member]]
+                          GoDoc-style cross-file API docs with [Symbol] cross-reference resolution
   build [--target=bin|native|gopkg|wasm32|js|ptx] [--march=sm_80] [--ptx-groups=N] [--ptx-rows] [--ptx-block-rows] [--ptx-split-rows] [--ptx-batch-rows=N] [--ptx-indexed-rows] [--platform=os/arch,...|all] [--cc=auto|native|ftlc|zig|clang|gcc|portable] [--profile=freestanding] [--emit-abi=c,ts,py,lean] [--no-mir-opt] [--opt-dce] [--proof-opt] [--locked] [--attest] [-o out] <file.kd|dir|kuda.toml>
                           Compile Kuda source, project, or [workspace] (incl. zero-libc freestanding, polyglot ABI, proof-guided elision, 6-platform C23, & 9-target portable Go)
   verify-receipt <artifact|gopkg-dir> <file.slsa.json> [--sbom file.cdx.json] [--allow-import ...] [--json]

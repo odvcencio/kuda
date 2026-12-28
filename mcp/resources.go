@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/odvcencio/kuda/internal/apidoc"
 	"github.com/odvcencio/kuda/stdlib"
 	"github.com/odvcencio/kuda/x"
 )
@@ -26,6 +27,12 @@ func (s *Server) listResources() []ResourceDef {
 	addModules("stdlib", stdlib.Modules())
 	addModules("x", x.Modules())
 	out = append(out,
+		ResourceDef{
+			URI:         "kuda://api",
+			Name:        "Kuda Offline API Reference",
+			Description: "Compact agent-first overview of Kuda topics, 16 std.* modules, 7 x.* modules, builtins, attributes, and diagnostics.",
+			MimeType:    "text/plain",
+		},
 		ResourceDef{
 			URI:         "kuda://diagnostics",
 			Name:        "Kuda Diagnostic Catalog",
@@ -58,6 +65,13 @@ func (s *Server) readResource(uri string) (ResourceContent, error) {
 			URI:      uri,
 			MimeType: "text/x-kuda",
 			Text:     string(src),
+		}, nil
+
+	case uri == "kuda://api":
+		return ResourceContent{
+			URI:      uri,
+			MimeType: "text/plain",
+			Text:     apidoc.DefaultCatalog().RenderOverview(false),
 		}, nil
 
 	case uri == "kuda://diagnostics":
@@ -98,7 +112,7 @@ func (s *Server) readResource(uri string) (ResourceContent, error) {
 			Text: "# Kuda (δ&) Language Specification Summary\n\n" +
 				"- **Plan 9 Capability Core**: `uses /path:mode` (`none < stat < ro, wo < rw < ctl`), `rfork`/`bind`/`mount`, linear `Fid` handles.\n" +
 				"- **3-Rule Zero-GC Memory**: non-escaping borrows, lexical bump `arena`, linear single-use `Fid` + no `&mut` aliasing.\n" +
-				"- **Targets**: `c23` (`ftlc -O3 --facts`), `gopkg` (`CGO_ENABLED=0` Plan 9 `.s` AVX2 + `-race` twin), `wasm32` (`+ simd128`), `js` (Micro-ES2022 + `/nav`, `/dom`, `/gpu` bridge).\n" +
+				"- **Targets**: `bin` (native binary via `--platform=...`), `gopkg` (`CGO_ENABLED=0` Plan 9 `.s` AVX2 + `-race` twin), `wasm32` (`+ simd128`), `js` (Micro-ES2022 + `/nav`, `/dom`, `/gpu` bridge).\n" +
 				"- **Verification**: `verify` PBT + `memfs.faulty`/`simclock` + TLA+ BFS/Tarjan-SCC + Lean 4 theorem export.\n",
 		}, nil
 

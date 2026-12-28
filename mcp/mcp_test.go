@@ -103,8 +103,8 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 	if err := json.Unmarshal(toolsBytes, &toolList); err != nil {
 		t.Fatal(err)
 	}
-	if len(toolList.Tools) != 22 {
-		t.Fatalf("expected 22 registered tools, got %d", len(toolList.Tools))
+	if len(toolList.Tools) != 24 {
+		t.Fatalf("expected 24 registered tools, got %d", len(toolList.Tools))
 	}
 	seenTools := make(map[string]bool, len(toolList.Tools))
 	for _, td := range toolList.Tools {
@@ -114,7 +114,7 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 			t.Fatalf("tool %q has invalid JSON Schema: %s", td.Name, string(td.InputSchema))
 		}
 	}
-	for _, want := range []string{"kuda_lint", "kuda_audit", "kuda_miri", "kuda_abi", "kuda_fix", "kuda_k8s_emit"} {
+	for _, want := range []string{"kuda_lint", "kuda_audit", "kuda_miri", "kuda_abi", "kuda_fix", "kuda_k8s_emit", "kuda_api", "kuda_doc"} {
 		if !seenTools[want] {
 			t.Fatalf("expected %s in registered tools list", want)
 		}
