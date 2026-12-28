@@ -320,6 +320,8 @@ the native intermediate representation before and after optimization.
 It looks for a reachable iterator loop with one cursor advance, no
 nested loop and no bulk copy in the loop body. This check covers the
 native iterator lowering and does not issue a formal proof receipt.
+`build`, `run` and `facts` check the other facts of `@assert_fact`, such as
+`frame_bytes`. See "Assert a fact".
 
 The constant evaluator checks integer arithmetic through 64 bits for
 literal expressions and previously defined constants. The unit checker
@@ -607,6 +609,184 @@ with `--seal supports linux/amd64 only`. `kuda run` and the single-file driver
 do not accept it. If a custom library manifest supplies a runtime whose
 system-call number is not a literal, the build stops and names the function.
 
+## See what each function costs
+
+`kuda facts` compiles a package in memory and prints one line for each
+function of the program, largest first. It writes no file.
+
+~~~kuda
+pkg mean
+
+@assert_fact(frame_bytes <= 128, system_calls == none)
+func Mean(xs: []u8) -> usize {
+    var total: usize = 0
+    for x in xs { total += x as usize }
+    return total / xs.len
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    println("{}", Mean(b"abcd"))
+    return 0
+}
+~~~
+
+~~~text
+$ ./bin/kuda facts mean.kd
+   code   frame      stack  calls  checks  loops  arena  function  [system calls]
+    317     144        352      2       2      1     no  system.printNumber  [write]
+    229     144        192      2       0      1     no  system.printText  [write]
+    130      32         48      0       1      1     no  mean.Mean  []
+    113     112        480      3       0      0     no  mean.main  [write]
+     58      16         32      0       0      0     no  system.sys  [write]
+     36      16         32      0       0      0     no  system.borrow  []
+     31      16         32      0       0      0     no  system.readWord  []
+functions=7 code=914 file=1378 data=569424 stack=480
+~~~
+
+`code`, `frame` and `stack` are bytes. The last line gives the totals of the
+program: functions, code in functions, size of the file, memory for variables
+and arenas, and the deepest stack of `main`.
+
+| Command | Effect |
+|---|---|
+| `kuda facts <file or folder>` | Print the table. |
+| `kuda facts --json <file or folder>` | Print the facts file instead. |
+| `--fn Name` | Only the functions with this name. `Name`, `Type.Name` and `pkg.Name` work, and a generic function gives one line for each instance. |
+| `--all` | Also compile the functions of the package that `main` does not reach. A package without `main` always gets all its functions. A generic function that nothing calls has no code and no line. |
+| `--platform=linux/arm64` | Facts of the arm64 program. |
+| `kuda build --facts -o <out> <package>` | Build as usual and also write `<out>.facts.json`. The program is the same as without `--facts`. |
+
+The same source gives the same facts file each time. `build --facts` does not
+work together with `--instrument=counts` or `--tape`, because those programs
+contain extra code.
+
+### What the numbers mean
+
+All numbers describe the machine code in the program. Nothing is estimated,
+and nothing says how long a function takes.
+
+| Fact | Meaning |
+|---|---|
+| `code_bytes` | Bytes of the function, from its first instruction to the end of its failure paths. The routines that print a check message are shared by the whole program and belong to no function. |
+| `frame_bytes` | Stack that one call reserves for locals and temporary values. A call takes 16 bytes more, for the return address and the saved frame pointer. The Go-based compiler includes these 16 bytes in its `frame_bytes`. |
+| `stack_bytes_max` | Stack of the deepest chain of calls that starts at this function, with those 16 bytes for each call. `unbounded` if the chain can contain a recursive call. |
+| `calls` | Functions that this function calls directly, each counted once. |
+| `allocates` | Whether the function, or one that it calls, takes memory from the kernel at run time. The runtime of this compiler never does, so this is always `false`. |
+| `uses_arena` | Whether the function, or one that it calls, opens an `arena` or takes memory from one. Arenas live in memory that the program has from the start. |
+| `system_calls` | Linux system calls that the function can reach, directly or through a function that it calls, when no check fails. |
+| `failure_calls` | What a failed check adds: `writev` for the message and `exit_group` to stop. |
+| `checks` | Run-time checks in the code: `bounds` for an index or a slice, `division` for a zero divisor, `assert` for `assert`, `error_number` for the range of the number in `fail`. |
+| `loops` | Loops in the code of the function. |
+
+Details that explain a number you did not expect:
+
+- **Checks.** The compiler emits no check for overflow and none for `.val`,
+  so there are no counts for them. It leaves out a bounds check that it can
+  prove. An `assert` counts once, however many conditions it has. A `defer`
+  with a check that runs at two exits counts twice.
+- **Code.** Two checks on the same source line share one failure path. An
+  instance of a generic function can therefore be smaller than an earlier one.
+- **Stack.** The compiler counts a call as recursive if the functions call each
+  other in a circle, whatever the program does at run time. It does not read
+  `@stack_bound`. A failed check needs up to 64 bytes more for its message.
+- **System calls.** A runtime function such as `system.sys` gets the number of
+  the call from its caller. Its line lists the calls that this program passes
+  to it.
+- **Threads.** In a program with `par`, `chan`, `alt` or `net`, each function
+  also checks its stack when it starts. That adds about 10 bytes of code, and
+  gives every function both `failure_calls`. A library function can therefore
+  be larger in a server than on its own.
+- **arm64.** Its failure paths have no message, so `failure_calls` is
+  `exit_group` only. The compiler keeps some checks there that it leaves out
+  on amd64. A system call has the name of the amd64 call that the runtime asks
+  for, such as `open`, even where Linux/arm64 has only `openat`.
+
+### The facts file
+
+~~~json
+{
+  "format": "kuda-facts-1",
+  "platform": "linux/amd64",
+  "package": "mean",
+  "program": {
+    "file_bytes": 1378,
+    "functions": 7,
+    "code_bytes": 914,
+    "data_bytes": 569424,
+    "stack_bytes_max": 480,
+    "checks": 3,
+    "startup_calls": ["writev", "exit_group"],
+    "system_calls": ["write", "writev", "exit_group"]
+  },
+  "largest": [
+    {"name": "system.printNumber", "code_bytes": 317}
+  ],
+  "functions": [
+    {"name": "mean.Mean", "file": "mean.kd", "line": 4, "address": "0x400165", "code_bytes": 130, "frame_bytes": 32, "stack_bytes_max": 48, "calls": [], "allocates": false, "uses_arena": false, "system_calls": [], "failure_calls": ["writev", "exit_group"], "checks": {"bounds": 0, "division": 1, "assert": 0, "error_number": 0}, "loops": 1}
+  ]
+}
+~~~
+
+This example shows one entry of each list. `largest` holds up to ten functions.
+`functions` holds all of them, in the order in which they lie in the program.
+`file` is the name that the message of a failed check shows, and `address` is
+where the function starts in memory. `startup_calls` are the calls
+of the code before and after `main`. The `system_calls` of the program contain
+everything it can ask the kernel for, and are the same calls that `--seal`
+allows. `stack_bytes_max` is a number or `"unbounded"`. `program` is `null` for a
+package without `main`.
+
+### Assert a fact
+
+`@assert_fact` before a function states what its cost must be. A build, a
+`run` or a `kuda facts` that measures something else fails:
+
+~~~text
+tight.kd:3:1: KD3403 @assert_fact(frame_bytes <= 16) is false for mean.Mean: frame_bytes is 32
+~~~
+
+| Fact | Comparisons | Values |
+|---|---|---|
+| `code_bytes`, `frame_bytes`, `calls`, `checks`, `loops` | `==` `!=` `<` `<=` `>` `>=` | A whole number, also with a unit, such as `4KiB` |
+| `stack_bytes_max` | the same | A whole number, or `unbounded`, which is above every number |
+| `allocates`, `uses_arena` | `==` `!=` | `true` or `false`. `none` and `null` mean `false`. |
+| `system_calls`, `failure_calls` | `==` `!=` `<=` | `none`, one name, or a string with names: `system_calls <= "read, write"`. `<=` means that the function can reach no other call. |
+
+`=` means the same as `==`. One attribute can hold several assertions with
+commas between them, and all must be true. The names are those of the table
+above. `fused` is checked by the compiler's front end, see `@prove_fused`.
+
+- `KD3403` means that an assertion is false. The message has the position of
+  the attribute, the assertion and the measured value.
+- `KD3404` means that the assertion cannot be checked: a fact that this
+  compiler does not measure, such as `vectorized`, a value of the wrong kind,
+  or an attribute that is not on a function. Earlier versions ignored all
+  assertions except `fused`.
+- `build` and `run` stop with status 2 and write no program. `kuda facts`
+  prints its table first and exits with status 1.
+- An assertion on a generic function must be true for every instance in the
+  program.
+- The measured values are those of the platform that you build for. An
+  assertion on bytes can be true for amd64 and false for arm64.
+- The compiler checks the functions that are in the program. Use
+  `kuda facts --all`, or run `kuda facts` on the library, to check the rest.
+- `kuda check` and `kuda test` do not measure code and do not read these
+  assertions. A build with `--instrument=counts` or `--tape` prints a note and
+  skips them.
+- An assertion adds no code.
+
+`kuda facts` exits with status 0 if everything is true, 1 if an assertion is
+false and 2 if the command line is wrong or the package does not compile.
+
+### Limits of this version
+
+- A package must be one that `kuda build` accepts. The package `kudac` in this
+  repository is larger than the size limit, so it has no facts of its own.
+- `code_bytes`, `frame_bytes`, the calls, the stack, the checks and the system
+  calls were compared with the disassembled amd64 programs, and `loops` and
+  `uses_arena` with the source. For arm64 only `code_bytes`, `frame_bytes`, the
+  calls and the stack were compared with the program.
+
 ## Record and replay a program
 
 `build --tape` makes a Linux/amd64 program that can write everything the
@@ -850,7 +1030,9 @@ the recorder in a tape build.
 
 `kuda lsp` answers language server requests and `kuda mcp` answers Model
 Context Protocol requests. Both read standard input and write standard
-output. They take no options, open no files and make no network calls.
+output. They take no options and make no network calls. `kuda mcp` opens no
+files. `kuda lsp` opens files only to answer `textDocument/codeLens`: it then
+starts `kuda facts` as a child process, which reads the saved package.
 
 ```sh
 request='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
@@ -888,11 +1070,12 @@ other notification is ignored.
 
 - `initialize`, `initialized`, `shutdown` and `exit`
 - `textDocument/didOpen` and `didChange`, which publish diagnostics from the
-  parser, `check` and `lint`, and `didClose`
+  parser, `check` and `lint`, `didSave` and `didClose`
 - `textDocument/hover`, which returns a declaration's signature
 - `textDocument/documentSymbol`
 - `textDocument/formatting`, for a result of up to 131,072 bytes. A larger
   document gets no edits, and `kuda fmt` rejects it too.
+- `textDocument/codeLens`, see "Costs above each function"
 
 The server announces `textDocumentSync: 2`, so a client can send only the text
 that changed. Positions count lines and UTF-16 units, as the protocol
@@ -913,6 +1096,45 @@ from a sibling file therefore gets `KD2002` or `KD2005`. Run `check` on the
 directory for the package result. Diagnostics give the code, the range and
 the same message text that `check` prints. The server
 reads every document as Kuda source, so a `.kdm` file gets `KD1001`.
+
+### Costs above each function
+
+`kuda lsp` answers `textDocument/codeLens` with one line for each function of
+the document:
+
+~~~text
+code 130 B · frame 32 B · no calls · no allocation · no system calls
+code 113 B · frame 112 B · 3 calls · no allocation · write
+~~~
+
+The numbers are those of `kuda facts` for Linux/amd64. A lens is only a
+title; it has no command.
+
+- The numbers belong to the saved package. The server compiles it when the
+  editor asks for lenses for the first time after the document was opened or
+  saved, and keeps the result until the next save. While you type, the lenses
+  move with their functions and keep the old numbers.
+- A function that is in the text but not in the saved file has the title
+  `not measured`. If a function that `main` does not reach does not compile,
+  that function and those after it also have this title.
+- A function that `main` does not reach is compiled for its lens only and has
+  `not in the program` at the end. A generic function that nothing calls has
+  the title `generic · not used in this package`. One with several instances
+  shows its largest instance.
+- `arena memory` stands in place of `no allocation` for a function that uses
+  an arena.
+- The server compiles the folder of the document if all files in it name the
+  same package and at most one has a `main`. Otherwise it compiles the document
+  alone, as in a folder of scripts.
+- If the package does not compile, if it needs more than 10 seconds, or if the
+  document is not a file on this machine, there are no lenses and no error.
+- The server answers no other request while it compiles.
+
+On one x86-64 host the first answer took 240 ms to 320 ms for files of the
+compiler and for DeltaDB's `main.kd`, and 80 ms for a library file of DeltaDB.
+Later answers took 3 ms to 37 ms.
+
+### Tools for agents
 
 `kuda mcp` supports `initialize`, `ping`, `tools/list` and `tools/call`, and has
 no resources or prompts. Notifications get no reply. Each tool takes the text in

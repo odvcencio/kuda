@@ -129,6 +129,8 @@ Run `kuda fix --json file.kd` to retrieve structured AutoFix edits for diagnosti
 | `KD3306` | `error` | `iterators` | Structural mutation during collection iteration | Finish iterating over the collection before mutating or rehashing it. |
 | `KD3401` | `error` | `fusion` | Required loop fusion could not be established | Rewrite the computation as a fused iterator pipeline (e.g. `iter().map(...).filter(...).sum()`) or remove `@prove_fused`. |
 | `KD3402` | `error` | `profiling` | Unsupported instrumentation mode or incompatible @realtime instrumentation | Use `--instrument=counts` on non-realtime workloads or keep clock/profiling calls outside `@realtime` kernels. |
+| `KD3403` | `error` | `facts` | `@assert_fact` is false for the compiled function | Change the function until the measured value satisfies the assertion, or change the assertion. `kuda facts` prints the measured values. Self-hosted compiler only. |
+| `KD3404` | `error` | `facts` | `@assert_fact` that the compiler cannot check | Use a fact, a comparison and a value from "Assert a fact" in `kudac/standalone/README.md`, on a function. Self-hosted compiler only. |
 
 ## Capabilities, Grants, Concurrency, and Security (`KD4xxx`)
 
@@ -197,8 +199,8 @@ Run `kuda fix --json file.kd` to retrieve structured AutoFix edits for diagnosti
 | `KD7017` | `warning` | `lint` | `{name}` in a string outside a print call | Pass the string directly to `print`, `println`, `eprint` or `eprintln`, or build the text explicitly. |
 | `KD7018` | `warning` | `lint` | Call of a function marked `@deprecated` | Call the replacement that the message names. |
 
-`KD2016` to `KD2018` come from the self-hosted compiler, and `KD7015` to
-`KD7018` from its linter. `KD7015` to `KD7017` need `kuda lint --strict`.
+`KD2016` to `KD2018`, `KD3403` and `KD3404` come from the self-hosted compiler,
+and `KD7015` to `KD7018` from its linter. `KD7015` to `KD7017` need `kuda lint --strict`.
 `KD7018` also appears in plain `kuda lint` and in `kuda check <dir>`, where it
 does not change the exit status. These codes are not in
 `frontend/diag_catalog.go`, so the count of 155 does not include them and

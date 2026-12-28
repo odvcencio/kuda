@@ -4,7 +4,8 @@ import kudac
 
 // `kuda lsp` and `kuda mcp`. The handlers in kudac/lsp.kd and kudac/mcp.kd
 // never touch a file or a pipe. This file reads standard input for them
-// and writes their replies to standard output.
+// and writes their replies to standard output. For code lenses it also runs
+// this compiler on the saved package of a document.
 //
 // io.read_stdin waits until its arena is full or the input ends. Each read
 // below therefore asks only for bytes that the current message must still
@@ -12,6 +13,9 @@ import kudac
 // something else.
 
 var serveLine: [65536]u8
+var lensOutput: [131072]u8
+var lensPath: [4096]u8
+const LensTimeout: i32 = 10000
 
 func serveOptions(name: str) -> bool uses /io/stderr:wo {
     if os.argc() == 2 { return true }
@@ -21,7 +25,7 @@ func serveOptions(name: str) -> bool uses /io/stderr:wo {
 
 // Exit status 0 needs `shutdown` and then `exit`. Input that ends without
 // `exit` gives 1, as the protocol specifies.
-func serveLsp() -> i32 uses /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+func serveLsp() -> i32 uses /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     if !serveOptions("lsp") { return 2 }
     if !kudac.ServerReady() { problem("invalid embedded grammar") }
     while !kudac.LspExit() {
@@ -32,9 +36,49 @@ func serveLsp() -> i32 uses /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
             let data = io.read_stdin(buffer)
             if data.len == 0 { return 1 }
             print("{}",kudac.LspFeed(data).as_str())
+            if kudac.LensWaiting() {
+                if !kudac.LensFresh() { kudac.LensStore(measureDocument(kudac.LensDocument())) }
+                print("{}",kudac.LensReply().as_str())
+            }
         }
     }
     return kudac.LspStatus()
+}
+
+// Compile in another process: an error ends the compiler, and it keeps its
+// tables until it ends. The output holds the functions that were ready
+// before an error, so its status does not matter.
+func measureDocument(uri: str) -> []u8 uses /proc:exec {
+    let path = documentPath(uri)
+    if path == "" { return lensOutput[0..0] }
+    let args: [3]str = ["facts","--lens",path]
+    var size: usize = 0
+    let ran = proc.run("/proc/self/exe",args,b"",lensOutput,&mut size,LensTimeout)
+    let head = "kuda-lens 1\n"
+    if ran.err != 0 || size < head.len || lensOutput[0..head.len].as_str() != head { return lensOutput[0..0] }
+    // An error message can follow the last line. It holds no tab.
+    return lensOutput[head.len..size]
+}
+// file:///folder/a%20name.kd is /folder/a name.kd. Other schemes have no file.
+func documentPath(uri: str) -> str {
+    var scheme = "file://localhost/"
+    if uri.starts_with("file:///") { scheme = "file:///" }
+    if !uri.starts_with(scheme) || !suffix(uri,".kd") { return "" }
+    var i = scheme.len-1
+    var n: usize = 0
+    while i < uri.len {
+        var c = uri[i]
+        i = i+1
+        if c == 37 {
+            if i+2 > uri.len || digit(uri[i]) > 15 || digit(uri[i+1]) > 15 { return "" }
+            c = (digit(uri[i])*16+digit(uri[i+1])) as u8
+            i = i+2
+        }
+        if n == lensPath.len { return "" }
+        lensPath[n] = c
+        n = n+1
+    }
+    return lensPath[0..n].as_str()
 }
 
 // A line has no length prefix, so read it one byte at a time. The end of

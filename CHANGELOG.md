@@ -55,6 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `--tape` works with `--seal`. The manifest then also lists the calls that the recorder makes itself, and says so.
   - Programs that use `proc.exec` are refused at build time, and so is Linux/arm64.
   - A build without `--tape` produces the same bytes as before. See "Record and replay a program" in `kudac/standalone/README.md`.
+- `kuda facts <package>` in the self-hosted compiler prints what each function costs: bytes of code, frame and deepest stack, direct calls, run-time checks, loops, use of an arena and the system calls that it can reach. It writes no file. See "See what each function costs" in `kudac/standalone/README.md`.
+  - `kuda build --facts` writes the same numbers to `<output>.facts.json`. The program is the same as without the option.
+  - `@assert_fact(frame_bytes <= 64)` before a function stops `kuda build` and `kuda run` with `KD3403` when the measured value is another. `KD3404` reports an assertion that the compiler cannot check. Until now a package build ignored all of these except `fused`, so a source with an assertion such as `vectorized == true` that used to build now stops.
+  - `kuda lsp` answers `textDocument/codeLens` with these costs above each function of a saved document.
 - `kuda test --fn Name` runs only the tests that reach the function `Name`. `kuda test --changed` runs only the tests whose code changed since they last passed, using digests in `.kuda/test-digests`.
 - `kuda build --pgo=<file>` in the self-hosted package compiler reads a report from `--instrument=counts` and uses the measured loop counts to choose which locals get registers on Linux/amd64. It rejects a file that is not a counts report with `KD3402`.
 - `kuda lint --strict` in the self-hosted toolchain reports three one-spelling rules: `KD7015` (`x = x + y`), `KD7016` (`module` as the package clause) and `KD7017` (`{name}` in a string outside a print call). Plain `kuda lint` is unchanged.

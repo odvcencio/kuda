@@ -37,7 +37,9 @@ CodeLens shows commands above tests, simulations, verification blocks, and bench
 
 The self-hosted `kuda` binary has a smaller server that needs no Go. To use it, build the binary as described in `kudac/standalone/README.md`, set `kuda.lsp.command` to its path, and reload the window.
 
-You get diagnostics, hover, the document outline and formatting. The extension leaves out every feature that the server does not announce, such as completion, go to definition and rename. These also need the Go-based server:
+You get diagnostics, hover, the document outline and formatting. Above each function you see what it costs, for example `code 130 B · frame 32 B · no calls · no allocation · no system calls`. These numbers belong to the last saved version of the package. See "Costs above each function" in `kudac/standalone/README.md`.
+
+The extension leaves out every feature that the server does not announce, such as completion, go to definition and rename. These also need the Go-based server:
 
 - **Kuda: Probe Language Server**, **Kuda: Inspect Declaration** and the test commands.
 - Kuda Markup. The self-hosted server reads a `.kdm` file as Kuda source and reports `KD1001`.

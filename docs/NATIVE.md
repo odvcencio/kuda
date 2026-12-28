@@ -557,6 +557,13 @@ program to the system calls that the compiler put into it, and writes the list
 to `<output>.seal.json`. See
 [Seal a program](../kudac/standalone/README.md#seal-a-program).
 
+`kuda facts` prints what each function of a program costs: bytes of code, frame
+and deepest stack, calls, checks, loops and the system calls that it can reach.
+`build --facts` writes the same numbers to `<output>.facts.json`,
+`@assert_fact` states them in the source, and `kuda lsp` shows them above each
+function. See
+[See what each function costs](../kudac/standalone/README.md#see-what-each-function-costs).
+
 It can also make a Linux/amd64 program that records a run and repeats it.
 With `build --tape`, the program writes the result of each system call to the
 file in `KUDA_RECORD`, and later runs from the file in `KUDA_REPLAY` with the
@@ -732,11 +739,13 @@ preview, run the suites against the compiler you want to test.
 ./capacity ./bin/kuda
 ./bin/kuda build -o ./errors scripts/test_kudac_errors.kd
 ./errors ./bin/kuda
+./bin/kuda build -o ./facts scripts/test_kudac_facts.kd
+./facts ./bin/kuda
 ~~~
 
 The capacity suite generates packages of up to 1.1 MB in a temporary
 folder. It takes about 15 seconds on an x86-64 desktop.
-The seal, tape and error suites need a Linux/amd64 host; the tape suite also
+The seal, tape, error and facts suites need a Linux/amd64 host; the tape suite also
 needs a loopback network. The seal suite skips
 the Landlock checks on a kernel older than 6.2. The first two suites passed on
 Linux AMD64 with an empty `PATH` for the native compiler and its programs. The
