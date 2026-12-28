@@ -50,6 +50,21 @@ name across branches, including mixed atomic and ordinary access. These
 checks do not establish race freedom through aliases or function calls.
 An arena with an unevaluated capacity fails a declared arena budget.
 
+## Check a manifest
+
+Run `./bin/kuda pkg path/to/project` to inspect a package. The Linux
+driver scans regular Kuda sources under `src` when present, or the package
+root otherwise. It skips hidden directories, nested projects and test
+files. A native package build checks the declared capabilities of its
+inputs, including local imports, before writing the executable. An
+explicit empty `allow` list denies every capability. Unknown requests
+cannot use a process-execution grant.
+
+When `kuda.lock` is present the driver checks the manifest and the recorded
+source digests. An unlisted compiler input fails with KD5010. The current
+lock format supports package-local basenames. Dependency enumeration,
+custom capability paths and full workspace policy still have limits.
+
 ## Build DeltaDB
 
 Point `db` at a DeltaDB checkout. Its package directories and `kuda.toml`
@@ -117,7 +132,7 @@ Use trusted programs. This compiler implements the language subset used
 by its own sources and the DeltaDB server. It checks access to runtime
 operations against the entry function and implements bounds checks,
 thread counts and scoped disk-write limits. It lacks the full compiler's
-manifest policy enforcement, complete borrow and race analysis, formal
+full workspace policy enforcement, complete borrow and race analysis, formal
 verification, diagnostic coverage and editor tools. Unsupported syntax
 can fail or compile differently. The full compiler's release checks still
 apply.

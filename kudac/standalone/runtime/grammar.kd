@@ -89,3 +89,76 @@ func CheckSafety(raw: []u8, path: str) -> bool uses /io/stderr:wo {
     }
     return sema_diag_count() == 0 && !g_sema_overflow
 }
+
+// Native builds pass the actual inputs, including local imports. In
+// standalone pkg mode, enumerate regular sources under the package root.
+// Keep the immutable lock check in cli_files ahead of either path.
+func TrackLock(present: bool) { cli_track_lock = present }
+
+func IncludeSource(path: str, data: []u8) -> bool {
+    cli_seen[0] = true
+    cli_uses[0] = cli_uses[0] | cli_source_caps(data)
+    return !cli_track_lock || cli_track_source(path,data)
+}
+
+func scan_package(dir: str) -> !u32 uses /fs:ro {
+    var queue: [256]str
+    var buf: [65536]u8
+    var next: usize = 0
+    var count: usize = 1
+    var base = dir
+    while base.len > 1 && base[base.len-1] == 47 { base = str.slice(base,0,base.len-1) }
+    let sub = cli_join(base,"/src","")
+    if sub == "" { return PKG_ERR_OVERFLOW }
+    queue[0] = base
+    if fs.exists(sub) { queue[0] = sub }
+    while next < count {
+        let folder = queue[next]
+        next = next+1
+        let bytes = fs.list(folder,buf)?
+        var i: usize = 0
+        while i < bytes {
+            if bytes-i < 20 { return PKG_ERR_PARSE }
+            let width = (buf[i+16] as usize)+(buf[i+17] as usize)*256
+            if width < 20 || width > bytes-i { return PKG_ERR_PARSE }
+            let kind = buf[i+18]
+            let start = i+19
+            i = i+width
+            if buf[start] == 46 { continue }
+            var end = start
+            while end < i && buf[end] != 0 { end = end+1 }
+            let name = buf[start..end].as_str()
+            if kind == 4 {
+                if count == queue.len { return PKG_ERR_OVERFLOW }
+                let child = cli_join(folder,"/",name)
+                let manifest = cli_join(child,"/kuda.toml","")
+                if child == "" || manifest == "" { return PKG_ERR_OVERFLOW }
+                if fs.exists(manifest) { continue }
+                queue[count] = child
+                count = count+1
+            } else if kind == 8 && name.ends_with(".kd") && !name.ends_with("_test.kd") {
+                let dirPrefix = cli_join(folder,"/","")
+                if dirPrefix == "" { return PKG_ERR_OVERFLOW }
+                let rc = cli_read_source(0,dirPrefix,name,"")?
+                if rc != PKG_OK { return rc }
+            } else if kind == 0 || (kind == 10 && name.ends_with(".kd")) {
+                return PKG_ERR_PARSE
+            }
+        }
+    }
+    return PKG_OK
+}
+
+func InspectManifest(path: str, dir: str, build: bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    cli_silent = build
+    let lock = cli_join(dir,"/kuda.lock","")
+    if lock == "" { return 2 }
+    if build && cli_track_lock != fs.exists(lock) { return 2 }
+    if !build {
+        cli_track_lock = fs.exists(lock)
+        let rc = scan_package(dir) ?? PKG_ERR_PARSE
+        if rc != PKG_OK { eprintln("KD{} cannot inspect {}",rc,dir); return 1 }
+    }
+    cli_root_scanned = true
+    return cli_pkg(path) ?? 2i32
+}

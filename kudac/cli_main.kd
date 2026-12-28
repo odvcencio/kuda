@@ -390,6 +390,13 @@ var cli_edges: u32
 var cli_dep_name: [1024]CliSpan
 var cli_dep_dir: [1024]CliSpan
 var cli_seen: [128]bool
+var cli_root_scanned: bool
+var cli_silent: bool
+var cli_track_lock: bool
+var cli_locked_paths: [256]str
+var cli_locked_hash: [2048]u32
+var cli_locked_seen: [256]bool
+var cli_locked_count: usize
 
 func cli_append(text: str) {
     var i: usize = 0
@@ -485,7 +492,7 @@ func cli_resolve(edge: u32) -> u32 {
     return cli_add_node(cli_dep_dir[edge], cli_dep_name[edge])
 }
 
-func cli_graph(allow: u64) -> u32 {
+func cli_graph(allow: u64, limited: bool) -> u32 {
     let reset: u32 = pkg_dag_reset(cli_nodes)
     if reset != PKG_OK { return reset }
     var i: u32 = 0
@@ -514,7 +521,7 @@ func cli_graph(allow: u64) -> u32 {
         }
         i = i + 1
     }
-    if allow != 0u64 && pkg_check_ceiling_masks(cli_uses[0], allow, true, false) != PKG_OK {
+    if limited && pkg_check_ceiling_masks(cli_uses[0], allow, true, false) != PKG_OK {
         return 4202u32
     }
     return PKG_OK
@@ -547,7 +554,7 @@ func cli_source_caps(src: []u8) -> u64 {
                     while i < n && (pkg_is_ident_char(src[i]) || src[i] == 47u8 || src[i] == 58u8) { i = i + 1 }
                     var bit: u64 = pkg_parse_cap_bit(src, start, i)
                     if bit == 0 {
-                        bit = 16384u64
+                        bit = PKG_CAP_UNKNOWN
                         if sema_span_starts_with(src, start, i, "/unsafe") { bit = PKG_CAP_UNSAFE_ALL }
                     }
                     mask = mask | bit
@@ -584,6 +591,39 @@ func cli_digest(src: []u8, hex: str) -> u32 {
     return pkg_verify_sha256(src, digest)
 }
 
+// Record bytes before script normalization. A digest for a file reread
+// from disk must also cover the exact bytes supplied to the compiler.
+func cli_source_name(path: str) -> str {
+    var i: usize = 0
+    while i+1 < path.len && path[i] == 46 && path[i+1] == 47 { i = i+2 }
+    return str.slice(path,i,path.len)
+}
+
+func cli_track_source(path: str, data: []u8) -> bool {
+    if cli_locked_count == cli_locked_paths.len { return false }
+    let stable = cli_join(cli_source_name(path),"","")
+    if stable.len == 0 { return false }
+    let slot = cli_locked_count
+    cli_locked_count = slot+1
+    cli_locked_paths[slot] = stable
+    pkg_sha256_compute(data)
+    for i in 0..8 { cli_locked_hash[slot*8+i] = pkg_sha_word(i as u32) }
+    return true
+}
+
+func cli_match_source(path: str) -> bool {
+    let key = cli_source_name(path)
+    for slot in 0..cli_locked_count {
+        if cli_locked_paths[slot] != key { continue }
+        if cli_locked_seen[slot] { return false }
+        for i in 0..8 {
+            if cli_locked_hash[slot*8+i] != pkg_sha_word(i as u32) { return false }
+        }
+        cli_locked_seen[slot] = true
+    }
+    return true
+}
+
 func cli_read_source(id: u32, dir: str, file: str, hash: str) -> !u32 uses /fs:ro {
     let mark: usize = cli_used
     let path: str = cli_join(dir, file, "")
@@ -595,7 +635,14 @@ func cli_read_source(id: u32, dir: str, file: str, hash: str) -> !u32 uses /fs:r
     }
     arena source(262144) {
         let data: []u8 = fs.read_file(source, path)?
-        if hash.len > 0 && cli_digest(data, hash) != PKG_OK { return PKG_ERR_TAMPER }
+        if hash.len > 0 {
+            if cli_digest(data, hash) != PKG_OK { return PKG_ERR_TAMPER }
+            if id == 0 && cli_track_lock && !cli_match_source(path) { return PKG_ERR_TAMPER }
+        } else if id == 0 && cli_track_lock {
+            // Preserve the path past the scratch space used by cli_join.
+            cli_used = mark+path.len
+            if !cli_track_source(path,data) { return PKG_ERR_OVERFLOW }
+        }
         cli_seen[id] = true
         cli_uses[id] = cli_uses[id] | cli_source_caps(data)
     }
@@ -652,6 +699,11 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
         }
     }
     if !checked || files == 0 { return PKG_ERR_TAMPER }
+    if id == 0 && cli_track_lock {
+        for i in 0..cli_locked_count {
+            if !cli_locked_seen[i] { return PKG_ERR_TAMPER }
+        }
+    }
     return PKG_OK
 }
 
@@ -664,8 +716,8 @@ func cli_files(id: u32, manifest: []u8, lock: []u8) -> !u32 uses /fs:ro {
         let rc: u32 = cli_locked(id, dir, manifest, lock)?
         return rc
     }
-    // The native FS surface has no directory iterator. Without a lock,
-    // inspect conventional entry points and the package-named source.
+    if id == 0 && cli_root_scanned { return PKG_OK }
+    // Drivers without directory enumeration use conventional entry points.
     let named: str = cli_join(cli_string(cli_names[id]), ".kd", "")
     if named.len == 0 { return PKG_ERR_OVERFLOW }
     let a: u32 = cli_read_source(id, dir, named, "")?
@@ -680,6 +732,7 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
     var id: u32 = 0
     var edge: u32 = 0
     var allow: u64 = 0
+    var limited = false
     while id < cli_nodes || edge < cli_edges {
         if id == cli_nodes {
             let rc: u32 = cli_resolve(edge)
@@ -701,12 +754,15 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
             if rc != PKG_OK { return rc }
             if id == 0 {
                 allow = m.caps_mask
-                println("package={} deps={} members={} targets={}", cli_string(cli_names[id]), m.dep_count, m.member_count, m.target_count)
+                limited = m.has_ceiling
+                if !cli_silent {
+                    println("package={} deps={} members={} targets={}", cli_string(cli_names[id]), m.dep_count, m.member_count, m.target_count)
+                }
             }
             if cli_names[id].size > 0 {
                 let status: u32 = cli_files(id, raw, lock)?
                 if status != PKG_OK { return status }
-                if !cli_seen[id] && (id > 0 || allow != 0u64) {
+                if !cli_seen[id] && (id > 0 || limited) {
                     eprintln("kudac: no source found for {}, provide a kuda.lock with source digests", cli_string(cli_names[id]))
                     return PKG_ERR_PARSE
                 }
@@ -714,7 +770,7 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
         }
         id = id + 1
     }
-    return cli_graph(allow)
+    return cli_graph(allow, limited)
 }
 
 func cli_pkg(raw_path: str) -> !i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
