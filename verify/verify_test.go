@@ -616,3 +616,61 @@ verify "shrunk_source_property" (n: u16) {
 		t.Fatalf("expected compiled .kd property to shrink to [42], got %v", got)
 	}
 }
+
+func TestModuleSimulationRequiresExecutedTrials(t *testing.T) {
+	compile := func(block string) *ir.Module {
+		t.Helper()
+		mod, _, err := frontend.Compile("sample.kd", []byte("pkg sample\n"+block+"\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mod
+	}
+	cfg := SimConfig{Seed: 7, Runs: 5}
+	for _, src := range []string{
+		`func main() {}`,
+		`verify "filtered" { verify.assume(false) }`,
+	} {
+		if _, err := RunSimulation(compile(src), cfg); err == nil {
+			t.Errorf("accepted simulation with no successful trials: %s", src)
+		}
+	}
+	mod := compile(`verify "recovery" {
+        let storage = memfs.faulty()
+        storage.simulate_power_cut()
+        verify.invariant(false, "bad recovery")
+    }`)
+	report, err := RunSimulation(mod, cfg)
+	if err != nil || report.Passed || report.Failure == nil || report.RunsExecuted != 1 || report.TotalCrashes != 1 {
+		t.Fatalf("failed simulation: %+v, %v", report, err)
+	}
+	token := report.Failure.ReplayToken
+	replay, err := ReplaySimulation(mod, cfg, token)
+	if err != nil || replay.Passed || replay.Failure == nil || replay.Failure.Message != "bad recovery" || replay.TotalCrashes != 1 {
+		t.Fatalf("replayed simulation: %+v, %v", replay, err)
+	}
+	cfg.FuncName = "nonexistent"
+	if _, err := ReplaySimulation(mod, cfg, token); err == nil {
+		t.Fatal("replay passed with no matching block")
+	}
+}
+
+func TestSimulationSelectsFunctions(t *testing.T) {
+	mod, _, err := frontend.Compile("scenario.kd", []byte(`pkg demo
+@sim
+func scenario() { assert(true) }
+@sim
+func scenario_long() { verify.invariant(false, "bad simulation") }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := RunSimulation(mod, SimConfig{FuncName: "scenario", Runs: 3})
+	if err != nil || !rep.Passed || rep.Accepted != 3 || rep.Blocks != 1 {
+		t.Fatalf("selected: %+v %v", rep, err)
+	}
+	rep, err = RunSimulation(mod, SimConfig{Runs: 3})
+	if err != nil || rep.Passed || rep.Blocks != 2 || rep.Failure == nil || rep.Failure.Message != "bad simulation" {
+		t.Fatalf("all: %+v %v", rep, err)
+	}
+}

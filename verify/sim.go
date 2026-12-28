@@ -2,6 +2,7 @@ package verify
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -28,11 +29,32 @@ type SimConfig struct {
 	Runs             int
 	Steps            int
 	Faults           []SimFaultKind
-	FuncName         string // Optional MIR function filter when Scenario is nil
+	FuncName         string         // Exact MIR function or block name when Scenario is nil
+	Filter           *regexp.Regexp // Optional selection by declared name
 	MaxShrinkReplays int
 	// Scenario optionally runs a custom Go protocol harness directly against the
 	// unified virtual environment (Clock, FS, Net, NS, Tape).
 	Scenario func(env *SimEnv) error
+}
+
+// Simulation declarations are ordinary functions in MIR. The editor can
+// also select a specific function that calls a simulation intrinsic.
+func (cfg *SimConfig) selectsFunction(fn *ir.Func) bool {
+	if cfg.FuncName != "" {
+		return fn.Name == cfg.FuncName
+	}
+	for _, attr := range fn.Attrs {
+		name, _, _ := strings.Cut(attr, "(")
+		if name == "sim" {
+			return true
+		}
+	}
+	for _, u := range fn.Uses {
+		if u.Path == "/sim" || strings.HasPrefix(u.Path, "/sim/") {
+			return true
+		}
+	}
+	return false
 }
 
 // SimEnv bundles the hermetic virtual environment for one simulation seed.
@@ -60,6 +82,9 @@ type SimFailure struct {
 
 // SimReport summarizes a multi-seed deterministic simulation campaign.
 type SimReport struct {
+	Blocks          int           `json:"blocks,omitempty"`
+	Accepted        int           `json:"accepted_trials,omitempty"`
+	Rejected        int           `json:"rejected_trials,omitempty"`
 	Module          string        `json:"module"`
 	Passed          bool          `json:"passed"`
 	RunsExecuted    int           `json:"runs_executed"`
@@ -75,6 +100,9 @@ type SimReport struct {
 func (r *SimReport) Format() string {
 	if r == nil {
 		return "sim: <nil>"
+	}
+	if r.Passed && r.Blocks != 0 {
+		return fmt.Sprintf("sim(%s): PASSED blocks=%d runs=%d accepted=%d rejected=%d power_cuts=%d duration=%v", r.Module, r.Blocks, r.RunsExecuted, r.Accepted, r.Rejected, r.TotalCrashes, r.Duration)
 	}
 	if r.Passed {
 		return fmt.Sprintf("sim(%s): PASSED runs=%d crashes=%d drops=%d reorders=%d dups=%d duration=%v",
@@ -130,9 +158,9 @@ func buildSimEnv(seed uint64, tape *Tape, fsP FaultPolicy, netP SimNetPolicy) *S
 	}
 }
 
-// RunSimulation executes unmodified Kuda functions (or cfg.Scenario) across
-// cfg.Runs deterministic seeds under the configured virtual faults (`crash`,
-// `drop`, `reorder`, `latency`, `skew`). Failures are automatically shrunk to a
+// RunSimulation runs the module's verify and test blocks with the virtual
+// faults they trigger, or runs cfg.Scenario with the configured FS and network
+// fault policies. Failures are automatically shrunk to a
 // minimal `kdv1_` replay token and tagged with diagnostic code `KD8004`.
 func RunSimulation(mod *ir.Module, cfg SimConfig) (*SimReport, error) {
 	start := time.Now()
@@ -211,35 +239,45 @@ func RunSimulation(mod *ir.Module, cfg SimConfig) (*SimReport, error) {
 		return nil, fmt.Errorf("verify: RunSimulation requires either a non-nil module or Scenario")
 	}
 
-	// Module mode: delegate to Kuda's real Plan 9 MIR verification runner across seeds.
-	vRep, err := VerifyModule(mod, Options{
-		Seed:         cfg.Seed,
-		Trials:       runs,
-		IncludeTests: true,
-		Filter:       cfg.FuncName,
-	})
+	return runModuleSimulation(mod, cfg, runs, "", start)
+}
+
+// A requested run count is not evidence of executed trials. The interpreter
+// can return no matching specs or an unknown verdict without a witness.
+func runModuleSimulation(mod *ir.Module, cfg SimConfig, runs int, token string, start time.Time) (*SimReport, error) {
+	v, err := verifyModule(mod, Options{
+		Seed:             cfg.Seed,
+		Trials:           runs,
+		ReplayToken:      token,
+		IncludeTests:     true,
+		MaxShrinkReplays: cfg.MaxShrinkReplays,
+	}, &cfg)
 	if err != nil {
 		return nil, err
 	}
-	rep.RunsExecuted = runs
-	if !vRep.OK() {
-		for _, fr := range vRep.Reports {
-			if fr.Verdict == VerdictViolated && fr.Witness != nil {
-				rep.Passed = false
-				rep.Failure = &SimFailure{
-					Code:        DiagDSTFailure,
-					Seed:        cfg.Seed,
-					RunIndex:    0,
-					ReplayToken: fr.Witness.ReplayToken,
-					FailureID:   fr.Witness.FailureID,
-					Message:     fr.Witness.Message,
-					Steps:       fr.Witness.Steps,
-				}
-				break
+	if len(v.Reports) == 0 {
+		return nil, fmt.Errorf("sim(%s): no matching test, verify or @sim blocks", mod.Package)
+	}
+	rep := &SimReport{
+		Module: mod.Package, Passed: v.OK(), Blocks: len(v.Reports),
+		TotalCrashes: v.PowerCuts, Duration: time.Since(start),
+	}
+	for _, r := range v.Reports {
+		rep.Accepted += r.Accepted
+		rep.Rejected += r.Rejected
+		trials := r.Accepted + r.Rejected
+		if !r.Verdict.OK() {
+			if r.Witness == nil {
+				return nil, fmt.Errorf("sim(%s): %s: %s (%s)", mod.Package, r.Name, r.Verdict, r.StopReason)
+			}
+			trials++
+			if rep.Failure == nil {
+				w := r.Witness
+				rep.Failure = &SimFailure{Code: DiagDSTFailure, Seed: w.Seed, RunIndex: w.TrialIndex, ReplayToken: w.ReplayToken, FailureID: w.FailureID, Message: w.Message, Steps: w.Steps}
 			}
 		}
+		rep.RunsExecuted = max(rep.RunsExecuted, trials)
 	}
-	rep.Duration = time.Since(start)
 	return rep, nil
 }
 
@@ -292,32 +330,7 @@ func ReplaySimulation(mod *ir.Module, cfg SimConfig, replayToken string) (*SimRe
 	if mod == nil {
 		return nil, fmt.Errorf("verify: ReplaySimulation requires either a non-nil module or Scenario")
 	}
-	vRep, err := VerifyModule(mod, Options{
-		ReplayToken:  replayToken,
-		IncludeTests: true,
-		Filter:       cfg.FuncName,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if !vRep.OK() {
-		for _, fr := range vRep.Reports {
-			if fr.Verdict == VerdictViolated && fr.Witness != nil {
-				rep.Passed = false
-				rep.Failure = &SimFailure{
-					Code:        DiagDSTFailure,
-					Seed:        seed,
-					ReplayToken: EncodeReplayToken(seed, draws),
-					FailureID:   fr.Witness.FailureID,
-					Message:     fr.Witness.Message,
-					Steps:       fr.Witness.Steps,
-				}
-				break
-			}
-		}
-	}
-	rep.Duration = time.Since(start)
-	return rep, nil
+	return runModuleSimulation(mod, cfg, 1, replayToken, start)
 }
 
 func runProtectedScenario(fn func(env *SimEnv) error, env *SimEnv) (retErr error) {

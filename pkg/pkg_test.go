@@ -251,6 +251,15 @@ func main() -> i32 uses /net/http:rw {
     return 0;
 }
 `)
+	if _, _, err := CompilePackage(dir, Options{Target: ir.TargetC23, EnforceCapabilities: true}); err == nil || !strings.Contains(err.Error(), "KD4202") {
+		t.Fatalf("expected KD4202 on cold build, got %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		_, project, err := CompilePackage(dir, Options{Target: ir.TargetC23})
+		if err != nil || project.CacheHit != (i == 1) {
+			t.Fatalf("expected unchecked cache warmup then hit, pass %d: %v", i, err)
+		}
+	}
 	_, _, err := CompilePackage(dir, Options{Target: ir.TargetC23, EnforceCapabilities: true})
 	if err == nil || !strings.Contains(err.Error(), "KD4202") {
 		t.Fatalf("expected KD4202 capability enforcement error, got %v", err)

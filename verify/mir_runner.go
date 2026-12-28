@@ -28,6 +28,8 @@ type Options struct {
 
 // ModuleReport aggregates results for all `verify` (and optional `test`) entries in an `ir.Module`.
 type ModuleReport struct {
+	PowerCuts int `json:"power_cuts,omitempty"`
+
 	Package  string              `json:"package"`
 	Source   string              `json:"source,omitempty"`
 	Duration time.Duration       `json:"duration_ns"`
@@ -60,6 +62,10 @@ func (mr *ModuleReport) Format() string {
 // automatically shrinking any failed invariant, `assert`, or `fail` down to a
 // ShortLex-minimal witness with an `lcv1_` replay token and `/acid/trace` snapshot.
 func VerifyModule(mod *ir.Module, opts Options) (*ModuleReport, error) {
+	return verifyModule(mod, opts, nil)
+}
+
+func verifyModule(mod *ir.Module, opts Options, sim *SimConfig) (*ModuleReport, error) {
 	if mod == nil {
 		return nil, fmt.Errorf("verify: nil ir.Module")
 	}
@@ -115,7 +121,7 @@ func VerifyModule(mod *ir.Module, opts Options) (*ModuleReport, error) {
 		if seenFn[fn.Name] {
 			continue
 		}
-		if !fn.IsVerify && !(opts.IncludeTests && fn.IsTest) {
+		if !fn.IsVerify && !(opts.IncludeTests && fn.IsTest) && !(sim != nil && sim.selectsFunction(fn)) {
 			continue
 		}
 		if opts.Filter != "" && !strings.Contains(fn.Name, opts.Filter) {
@@ -138,6 +144,15 @@ func VerifyModule(mod *ir.Module, opts Options) (*ModuleReport, error) {
 	}
 
 	for _, ent := range entries {
+		if sim != nil {
+			if sim.FuncName != "" && sim.FuncName != ent.name && sim.FuncName != ent.fn.Name {
+				continue
+			}
+			if sim.Filter != nil && !sim.Filter.MatchString(ent.name) && !sim.Filter.MatchString(ent.fn.Name) {
+				continue
+			}
+		}
+		first := true
 		pOpts := PropertyOptions{
 			Name:             ent.name,
 			Seed:             opts.Seed,
@@ -148,6 +163,11 @@ func VerifyModule(mod *ir.Module, opts Options) (*ModuleReport, error) {
 		}
 		rep := runPropertyWithAcid(pOpts, func(t *Tape) (string, error) {
 			vm := newMirVM(mod, t, opts.MaxStepsPerTrial)
+			// Count the original trial, not the additional runs used for shrinking.
+			if first || !t.replaying {
+				first = false
+				defer func() { out.PowerCuts += vm.powerCuts }()
+			}
 			err := vm.execVerifyRoot(ent.fn)
 			if err != nil {
 				if vm.failAcidSnap != "" {
@@ -254,6 +274,7 @@ const (
 )
 
 type mirVM struct {
+	powerCuts    int
 	mod          *ir.Module
 	tape         *Tape
 	ns           *Namespace
@@ -263,6 +284,11 @@ type mirVM struct {
 	globals      map[int]mirVal
 	consts       map[string]mirVal
 	stepsLeft    int
+}
+
+func (vm *mirVM) powerCut(fs *FaultyMemFs) {
+	fs.SimulatePowerCut()
+	vm.powerCuts++
 }
 
 func newMirVM(mod *ir.Module, t *Tape, maxSteps int) *mirVM {
@@ -1558,7 +1584,7 @@ func (vm *mirVM) evalExpr(e ir.Expr, locals map[int]mirVal) (mirVal, ctrlFlow, e
 			switch ex.Method {
 			case "simulate_power_cut", "power_cut", "crash":
 				if obj.fs != nil {
-					obj.fs.SimulatePowerCut()
+					vm.powerCut(obj.fs)
 				}
 				return mirVal{kind: vkVoid}, cfNone, nil
 			case "crashes":
@@ -1787,9 +1813,9 @@ func (vm *mirVM) evalIntrinsic(name string, retTy ir.Type, args []mirVal) (bool,
 
 	case "memfs::power_cut", "memfs::simulate_power_cut", "simulate_power_cut":
 		if len(args) >= 1 && args[0].kind == vkMemFs && args[0].fs != nil {
-			args[0].fs.SimulatePowerCut()
+			vm.powerCut(args[0].fs)
 		} else if fs, _, _, ok := vm.ns.ResolveFs("/fs"); ok {
-			fs.SimulatePowerCut()
+			vm.powerCut(fs)
 		}
 		return true, mirVal{kind: vkVoid}, nil
 

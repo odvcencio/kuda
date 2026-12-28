@@ -37,7 +37,7 @@ func projectEntrySource(proj *pkg.Project) []byte {
 	return b.Bytes()
 }
 
-func loadVerifyTarget(inFile string, includeTests bool) (*ir.Module, []byte, error) {
+func loadVerifyTarget(inFile string, includeTests, noCache, locked bool) (*ir.Module, []byte, error) {
 	target := enclosingPackage(inFile)
 	if isKudaProject(target) {
 		var ptrSize uint32 = 8
@@ -49,6 +49,8 @@ func loadVerifyTarget(inFile string, includeTests bool) (*ir.Module, []byte, err
 			PtrSize:             ptrSize,
 			EnforceCapabilities: true,
 			IncludeTests:        withTests,
+			DisableCache:        noCache,
+			Locked:              locked,
 		}
 		var (
 			mod  *ir.Module
@@ -69,7 +71,7 @@ func loadVerifyTarget(inFile string, includeTests bool) (*ir.Module, []byte, err
 	if err != nil {
 		return nil, nil, fmt.Errorf("read %s: %w", inFile, err)
 	}
-	mod, diags, err := frontend.Compile(inFile, src)
+	mod, diags, err := pkg.CompileFileForTarget(inFile, src, 0)
 	if err != nil {
 		if len(diags) > 0 {
 			return nil, nil, fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
@@ -104,7 +106,7 @@ func cmdVerify(args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
-	mod, src, err := loadVerifyTarget(inFile, *includeTests)
+	mod, src, err := loadVerifyTarget(inFile, *includeTests, false, false)
 	if err != nil {
 		return 1, err
 	}

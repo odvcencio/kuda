@@ -43,7 +43,7 @@ func dirHasKDFiles(dir string) bool {
 // Resolve siblings and local imports consistently for build, check and run.
 // Keep missing paths intact for diagnostics and preserve standalone scripts.
 func enclosingPackage(path string) string {
-	if filepath.Ext(path) == ".kd" {
+	if filepath.Ext(path) == ".kd" && !strings.HasSuffix(path, "_test.kd") {
 		if info, err := os.Stat(path); err == nil && !info.IsDir() {
 			if _, _, ok := pkg.FindModuleRoot(path); ok {
 				return filepath.Dir(path)
@@ -59,6 +59,10 @@ func isKudaProject(path string) bool {
 		return false
 	}
 	if !info.IsDir() {
+		if strings.HasSuffix(path, "_test.kd") {
+			_, _, ok := pkg.FindModuleRoot(path)
+			return ok
+		}
 		return filepath.Base(path) == pkg.DefaultManifestFile
 	}
 	if _, err := os.Stat(filepath.Join(path, pkg.DefaultManifestFile)); err == nil {
@@ -71,6 +75,11 @@ func isKudaProject(path string) bool {
 }
 
 func defaultProjectTarget(path string) ir.Target {
+	if strings.HasSuffix(path, "_test.kd") {
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			path = filepath.Dir(path)
+		}
+	}
 	mPath := path
 	if info, err := os.Stat(path); err == nil && info.IsDir() {
 		if _, foundPath, ok := pkg.FindModuleRoot(path); ok {
@@ -273,20 +282,6 @@ func c23EmitOptions(proj *pkg.Project, debug, useFibers bool) c23.Options {
 	return opts
 }
 
-func packageInput(inFile string) string {
-	// A source path selects its enclosing package, including sibling files,
-	// local imports, lock checks and manifest capabilities. Standalone files
-	// outside modules exclude sibling files.
-	if filepath.Ext(inFile) == ".kd" {
-		if info, err := os.Stat(inFile); err == nil && !info.IsDir() {
-			if _, _, found := pkg.FindModuleRoot(inFile); found {
-				inFile = filepath.Dir(inFile)
-			}
-		}
-	}
-	return inFile
-}
-
 func cmdBuild(args []string) error {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	targetStr := fs.String("target", "bin", "compilation target: bin, native, gopkg, wasm32, js, ptx")
@@ -354,8 +349,8 @@ func cmdBuild(args []string) error {
 		case ".js":
 			*targetStr = "js"
 		default:
-			if len(pos) >= 1 && isKudaProject(packageInput(pos[0])) {
-				*targetStr = defaultProjectTarget(packageInput(pos[0])).String()
+			if len(pos) >= 1 && isKudaProject(enclosingPackage(pos[0])) {
+				*targetStr = defaultProjectTarget(enclosingPackage(pos[0])).String()
 			} else {
 				*targetStr = "bin"
 			}
@@ -449,7 +444,7 @@ func cmdBuild(args []string) error {
 	if len(pos) < 1 {
 		return fmt.Errorf("missing input <file.kd|dir|kuda.toml>")
 	}
-	inFile := packageInput(pos[0])
+	inFile := enclosingPackage(pos[0])
 	if target == ir.TargetNative {
 		if len(pos) != 1 {
 			return fmt.Errorf("native build expects one input")
@@ -669,22 +664,19 @@ func cmdBuild(args []string) error {
 		return fmt.Errorf("read %s: %w", inFile, err)
 	}
 
+	mod, err := compileScriptModule(inFile, src, target)
+	if err != nil {
+		return err
+	}
+	note, err := applyPrep(mod)
+	if err != nil {
+		return err
+	}
+	if note != "" {
+		fmt.Println(note)
+	}
 	switch target {
 	case ir.TargetC23:
-		mod, diags, err := frontend.CompileForTarget(inFile, src, ir.TargetC23)
-		if err != nil {
-			if len(diags) > 0 {
-				return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
-			}
-			return err
-		}
-		note, perr := applyPrep(mod)
-		if perr != nil {
-			return perr
-		}
-		if note != "" {
-			fmt.Println(note)
-		}
 		if useMultiPlatform {
 			return buildMultiPlatformModule(mod, inFile, src, nil, *outPath, defaultStem(inFile), *platformStr, *ccStr, *optLevel, *emitAttest, useFibers, *debug, t0)
 		}
@@ -702,52 +694,10 @@ func cmdBuild(args []string) error {
 		}
 		return err
 	case ir.TargetGoPkg:
-		mod, diags, err := pkg.CompileGoPkgFile(inFile, src)
-		if err != nil {
-			if len(diags) > 0 {
-				return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
-			}
-			return err
-		}
-		note, perr := applyPrep(mod)
-		if perr != nil {
-			return perr
-		}
-		if note != "" {
-			fmt.Println(note)
-		}
 		return buildGoPkgModule(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *pkgName, *modPath, *march, *emitParity, *pureGoOnly, *emitAttest, t0)
 	case ir.TargetJS:
-		mod, diags, err := frontend.Compile(inFile, src)
-		if err != nil {
-			if len(diags) > 0 {
-				return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
-			}
-			return err
-		}
-		note, perr := applyPrep(mod)
-		if perr != nil {
-			return perr
-		}
-		if note != "" {
-			fmt.Println(note)
-		}
 		return buildJSModule(mod, inFile, src, nil, *outPath, *receiptPath, defaultStem(inFile), *minifyJS, *wasmBridge, *navLoader, *iifeJS, *emitAttest, t0)
 	case ir.TargetWasm32, ir.TargetPTX:
-		mod, diags, err := frontend.CompileForTarget(inFile, src, target)
-		if err != nil {
-			if len(diags) > 0 {
-				return fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
-			}
-			return err
-		}
-		note, perr := applyPrep(mod)
-		if perr != nil {
-			return perr
-		}
-		if note != "" {
-			fmt.Println(note)
-		}
 		if target == ir.TargetPTX {
 			return buildPTXModule(mod, *outPath, *receiptPath, defaultStem(inFile), *march, ptxOpt, lastProofOpt)
 		}
@@ -1058,6 +1008,21 @@ func buildPTXModule(mod *ir.Module, outPath, receiptPath, stem, march string, op
 }
 
 func buildWasm32Module(mod *ir.Module, inFile string, src []byte, proj *pkg.Project, outPath, receiptPath, stem string, emitAttest bool, t0 time.Time) error {
+	// A named test with main is an executable. Export its entry point and
+	// omit unused dependency roots (and their host imports) after checking
+	// the entire package. Leave library exports and cached MIR unchanged.
+	if strings.HasSuffix(inFile, "_test.kd") {
+		program := mod.DCE(ir.TargetWasm32, "main")
+		for i, fn := range program.Funcs {
+			if fn.Name == "main" {
+				entry := *fn
+				entry.ExportName = "main"
+				program.Funcs[i] = &entry
+				mod = program
+				break
+			}
+		}
+	}
 	art, err := wasm32.EmitArtifact(mod)
 	if err != nil {
 		return err
@@ -1348,11 +1313,8 @@ func loadCompileSingleOrProject(inFile string, target ir.Target, noCache, locked
 	if err != nil {
 		return nil, "", fmt.Errorf("read %s: %w", inFile, err)
 	}
-	mod, diags, err := frontend.CompileForTarget(inFile, src, target)
+	mod, err := compileScriptModule(inFile, src, target)
 	if err != nil {
-		if len(diags) > 0 {
-			return nil, "", fmt.Errorf("compile %s:\n%s", inFile, frontend.RenderDiagnostics(src, diags))
-		}
 		return nil, "", err
 	}
 	return mod, defaultStem(inFile), nil

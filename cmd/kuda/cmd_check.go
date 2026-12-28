@@ -338,11 +338,15 @@ func cmdTest(args []string) (int, error) {
 				faults = append(faults, verify.SimFaultKind(s))
 			}
 		}
-		mod, _, cerr := loadCompileSingleOrProject(target, ir.TargetC23, *noCache, *locked)
+		// Building an executable eliminates the test and verify roots.
+		// As with verify, a named source loads its ordinary package. Include
+		// *_test.kd siblings for directory, manifest and *_test.kd inputs.
+		mod, _, cerr := loadVerifyTarget(target, filepath.Ext(target) != ".kd", *noCache, *locked)
 		if cerr != nil {
 			return 1, cerr
 		}
 		srep, serr := verify.RunSimulation(mod, verify.SimConfig{
+			Filter: filterRe,
 			Seed:   *seed,
 			Runs:   *simRuns,
 			Faults: faults,
