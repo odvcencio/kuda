@@ -98,6 +98,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The self-hosted compiler refuses three more programs that used to build and give a wrong value. See "Rules that reject a silent zero" in `kudac/standalone/README.md`.
+  - A value as the last expression of a function, such as `func f() -> i32 { 5 }`, stops the build with `KD2415` and the text `write return before it`. The function used to return 0. The Go-based compiler returns the value.
+  - A float stored into an integer without a cast, such as `let n: i32 = m` with `m: f64`, stops with `KD2402`. It used to drop the fraction. The Go-based compiler refuses it with `KD2015`.
+  - A struct, an array, an optional or a result as an argument of `println` stops with `KD2015`. It used to print an address.
 - `kuda build` in the self-hosted compiler gave three wrong results without a message. Each one now agrees with the Go-based compiler. See "Match patterns and lines that start with an operator" in `kudac/standalone/README.md`.
   - Alternatives in a `match` on a number: `1 | 2 => 10` was read as the pattern 3, so the arm was taken for 3 and never for 1 or 2.
   - A `match` on text or bytes compared addresses, so an arm such as `"ab" => 1` was never taken. It now compares the content. The Go-based compiler does not build this form.

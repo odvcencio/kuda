@@ -285,7 +285,9 @@ drop a failure. The self-hosted compiler enforces the rules below in
    statement, for `-> T ! E`, `-> !T` and bare `!` alike (`KD3203`).
    Propagate it with `?`, handle it, or write `let _ = call()`.
 2. **A function that declares a value returns one.** Each path ends with
-   `return`, `fail` or a tail value (`KD2016`).
+   `return`, `fail` or a tail value (`KD2016`). The self-hosted native
+   compiler does not return a tail value yet. It stops with `KD2415` and
+   asks for `return`.
 3. **A declaration without an initializer needs a zero value.** A
    reference has none. Neither has a record that holds one without a
    default, nor an enum whose explicit discriminants all differ from
@@ -293,8 +295,8 @@ drop a failure. The self-hosted compiler enforces the rules below in
 4. **A `match` on literals has a default arm** (`KD2301`).
 5. **An implicit conversion keeps each value.** An integer widens within
    its signedness, and an unsigned integer widens to a larger signed
-   type. Every other integer conversion, and `f64` to `f32`, needs `as`
-   (`KD2402`).
+   type. Every other integer conversion, `f64` to `f32`, and a float to
+   an integer need `as` (`KD2402`).
 6. **A payload read follows a presence test.** `x.val` needs a test of
    `x.has_val`, `x.is_some()` or `x.is_none()` that still holds
    (`KD2017`). `x ?? fallback` and `x.unwrap_or(fallback)` need no test.

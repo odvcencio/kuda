@@ -475,10 +475,12 @@ function in a package.
 | Code | The checker rejects | Write this instead |
 |---|---|---|
 | KD3203 | A call that can fail, used as a statement. This covers `-> !T` and bare `!` functions as well as typed unions. | Propagate with `?`, handle the result, or bind it with `let _ = call()`. |
-| KD2016 | A function that declares a value and can reach its closing brace. | End each path with `return`, `fail` or a tail value. |
+| KD2016 | A function that declares a value and can reach its closing brace. | End each path with `return` or `fail`. |
+| KD2415 | A value as the last expression of a function that declares a value, such as `func f() -> i32 { 5 }`. The checker reads it as the result. The native compiler did not return it, so the function gave zero. | Write `return` before the value. |
 | KD2018 | A declaration with no initializer whose type has no zero value. A record literal must also supply each field of such a type. | Give an initializer. |
 | KD2301 | A `match` on integer, float or string literals with no `_` arm and no binding arm. | Add a default arm. |
-| KD2402 | An implicit integer conversion that can lose values, and `f64` to `f32`. | Cast with `as`. |
+| KD2402 | An implicit integer conversion that can lose values, `f64` to `f32`, and a float to an integer. | Cast with `as`. |
+| KD2015 | A struct, an array, an optional or a result as an argument of `print`, `println`, `eprint` or `eprintln`. It printed an address. | Print the fields, or test the optional first. |
 | KD2017 | A read of `.val` on an optional with no presence test in force. | Test `has_val`, `is_some()` or `is_none()` first, or use `??` or `unwrap_or`. |
 | KD2002 | A `{name}` field in a `print`, `println`, `eprint` or `eprintln` format that names nothing in scope. | Correct the name. |
 | KD3007 | A package variable that one `par` branch stores and another branch reads or stores, when a function that the branch calls makes either access. | Use `atomic` operations, send the state through a channel, or mark the variable `@guarded`. |
