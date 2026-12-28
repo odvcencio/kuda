@@ -3459,7 +3459,20 @@ func fl_member(src: []u8,ty: u32,name: str) -> u32 {
     }
     return 0
 }
+// A call of a system operation such as fs.open_ro fails with a number.
+func fl_system_call(src: []u8,n: u32) -> bool {
+    if fl_sym(n) != g_ssym_call_expr || fl_sym(lw_first[n]) != g_ssym_field_expr { return false }
+    let base = lw_first[lw_first[n]]
+    let name = fl_text(src,base)
+    if name != "fs" && name != "net" && name != "proc" && name != "io" { return false }
+    for k in 0..fl_import_count {
+        if fl_string(fl_imports[k]) == name { return false }
+    }
+    return fl_find(src,base) == fl_count
+}
 func fl_propagate(src: []u8,at: u32,ty: u32) {
+    // A test ends with any error, because it only passes or fails.
+    if ast_kind[fl_fn] == AST_DECL_TEST { return }
     if fl_sym(ty) == fl_error || fl_text(src,ty) == "!" {
         if fl_sym(fl_result) == g_sym_err_union && fl_member(src,fl_result,"Errno") == 0 { fl_diag(3202,at) }
         return
@@ -3485,6 +3498,33 @@ func fl_variant(src: []u8,ty: u32,name: str) -> u32 {
     }
     return 0
 }
+// A result keeps the error set of its declared type, which can be wider than
+// the set of the initializer x.
+func fl_widened(src: []u8,ty: u32,v: FlowValue,x: u32) -> FlowValue {
+    let declared = fl_value(src,ty)
+    if declared.result == 0 { return v }
+    let outer = fl_result
+    fl_result = declared.result
+    fl_propagate(src,x,v.result)
+    fl_result = outer
+    return declared
+}
+// True for an enum that another package declares. Its variants are unknown here.
+func fl_foreign(src: []u8,ty: u32) -> bool {
+    return ty != 0 && fl_text(src,ty).contains(".") && fl_decl(src,ty,SEMA_NS_TYPE) == AST_SYM_NONE
+}
+// Check `fail` with a variable or another computed value of the given type.
+func fl_fail_value(src: []u8,x: u32,shape: u32) {
+    if fl_sym(fl_result) != g_sym_err_union { return }
+    var name = ""
+    let scalar = fl_scalar(src,shape)
+    if scalar == "integer" || sema_integer(scalar) { name = "Errno" }
+    else if fl_sym(shape) == g_ssym_type_identifier {
+        let di = fl_lookup_type(src,shape)
+        if fl_foreign(src,shape) || (di != AST_SYM_NONE && ast_kind[di] == AST_DECL_ENUM) { name = fl_text(src,shape) }
+    }
+    if name != "" && fl_member(src,fl_result,name) == 0 { fl_diag(3210,x) }
+}
 func fl_validate_fail(src: []u8,x: u32) {
     if fl_sym(fl_result) != g_sym_err_union { return }
     var head = x
@@ -3494,9 +3534,19 @@ func fl_validate_fail(src: []u8,x: u32) {
         if fl_sym(x) == fl_int && fl_member(src,fl_result,"Errno") == 0 { fl_diag(3210,x) }
         return
     }
+    // `fail r.err` passes on the number of a result.
+    var root = head
+    while fl_sym(root) == g_ssym_field_expr { root = lw_first[root] }
+    if fl_sym(root) == g_sym_identifier && (fl_find(src,root) != fl_count || fl_decl(src,root,SEMA_NS_VALUE) != AST_SYM_NONE) {
+        if head == x && fl_text(src,lw_last[head]) == "err" && fl_member(src,fl_result,"Errno") == 0 { fl_diag(3210,x) }
+        return
+    }
     let member = fl_member(src,fl_result,fl_text(src,lw_first[head]))
     let variant = fl_variant(src,member,fl_text(src,lw_last[head]))
-    if variant == 0 { fl_diag(3210,x); return }
+    if variant == 0 {
+        if !fl_foreign(src,member) { fl_diag(3210,x) }
+        return
+    }
     let next = lw_next[fl_child(variant,g_sym_identifier)]
     let style = fl_text(src,next)
     if style == "{" {
@@ -3545,6 +3595,9 @@ func fl_validate_fail(src: []u8,x: u32) {
 var fl_covered: [GTSV3_MAX_NODES]bool
 var fl_wild: bool
 var fl_success: bool
+// An untyped result has one error case, its number.
+var fl_untyped: bool
+var fl_number: bool
 func fl_cover(src: []u8,ty: u32,pat: u32,depth: u32) {
     if depth > 128 { sema_full(FULL_NEST,128,lw_start[pat]); return }
     if fl_wild { fl_diag(3206,pat); return }
@@ -3566,6 +3619,14 @@ func fl_cover(src: []u8,ty: u32,pat: u32,depth: u32) {
     if tag == "Ok" && (owner == "Result" || owner == "") {
         if fl_success { fl_diag(3206,pat) }
         fl_success = true
+        return
+    }
+    if fl_untyped {
+        if (tag == "Errno" && owner == "") || (tag == "Err" && (owner == "Result" || owner == "")) {
+            if fl_number { fl_diag(3206,pat) }
+            fl_number = true
+        } else if owner != "" { fl_diag(3206,pat) }
+        else { fl_diag(2302,pat) }
         return
     }
     if tag == "Err" && (owner == "Result" || owner == "") {
@@ -3590,11 +3651,16 @@ func fl_cover(src: []u8,ty: u32,pat: u32,depth: u32) {
     var id = fl_member(src,ty,tag)
     if owner != "" {
         let member = fl_member(src,ty,owner)
-        if member == 0 { return }
+        if member == 0 {
+            let di = fl_decl(src,lw_first[head],SEMA_NS_TYPE)
+            if di == AST_SYM_NONE || ast_kind[di] == AST_DECL_ENUM { fl_diag(3206,pat) }
+            return
+        }
         if fl_covered[member] { fl_diag(3206,pat); return }
         id = fl_variant(src,member,tag)
-    }
-    if id == 0 { return }
+        if id == 0 && fl_foreign(src,member) { return }
+    } else if id == 0 && tag == "Errno" { fl_diag(3206,pat); return }
+    if id == 0 { fl_diag(2302,pat); return }
     if fl_covered[id] { fl_diag(3206,pat) }
     fl_covered[id] = true
 }
@@ -3618,15 +3684,18 @@ func fl_missing(src: []u8,ty: u32,reset: bool) -> bool {
                     v = lw_next[v]
                 }
             }
-            if !seen { missing = true }
+            // The build knows the variants of an enum from another package.
+            if !seen && !fl_foreign(src,member) { missing = true }
         }
         member = lw_next[member]
     }
     return missing
 }
 func fl_match_errors(src: []u8,n: u32,ty: u32) {
-    if fl_sym(ty) != g_sym_err_union { return }
-    let _reset = fl_missing(src,ty,true)
+    fl_untyped = fl_sym(ty) == fl_error || fl_text(src,ty) == "!"
+    if fl_sym(ty) != g_sym_err_union && !fl_untyped { return }
+    if !fl_untyped { let _reset = fl_missing(src,ty,true) }
+    fl_number = false
     fl_wild = false
     fl_success = false
     var arm = fl_child(n,fl_arm)
@@ -3637,7 +3706,11 @@ func fl_match_errors(src: []u8,n: u32,ty: u32) {
         }
         arm = lw_next[arm]
     }
-    if !fl_wild && (!fl_success || fl_missing(src,ty,false)) { fl_diag(3201,n) }
+    if fl_wild { return }
+    var missing = !fl_success
+    if fl_untyped { missing = missing || !fl_number }
+    else if fl_missing(src,ty,false) { missing = true }
+    if missing { fl_diag(3201,n) }
 }
 
 func fl_blocked(name: str) -> bool {
@@ -4037,6 +4110,7 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
             if v.dim != 0 && inferred != 0 && !fl_equal_units(inferred,v.dim) { fl_diag(2903,x) }
             if v.dim == 0 { v.dim = inferred }
         }
+        if v.result != 0 && ty != 0 { v = fl_widened(src,ty,v,x) }
         fl_bind(first,v,false)
         fl_forget(src,first)
         if fl_sym(x) == g_ssym_call_expr && fl_text(src,lw_first[x]) == "some" { fl_learn(first) }
@@ -4150,6 +4224,7 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         ty_expect(first,ty_take(n))
         let v = fl_visit(src,first,false)
         if ty_open == first { ty_open = n }
+        if v.result == 0 && fl_sym(fl_result) == g_sym_err_union && fl_member(src,fl_result,"Errno") == 0 && fl_system_call(src,first) { fl_diag(3202,n) }
         fl_propagate(src,n,v.result)
         fl_error_exit(n,false)
         if fl_in_drop { fl_diag(3106,n) }
@@ -4171,6 +4246,7 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         }
         if sym == sema_return_sym && fl_capture == 0 { ty_expect(x,ty_success(ty_of(src,fl_result))) }
         out = fl_visit(src,x,true)
+        if sym == fl_fail && fl_sym(x) != fl_int { fl_fail_value(src,x,out.shape) }
         if sym == sema_return_sym && fl_capture == 0 {
             fl_type_check(src,fl_result,out.shape,x)
             ty_check(ty_success(ty_of(src,fl_result)),ty_success(ty_value(src,out)),x)

@@ -1,0 +1,662 @@
+pkg main
+
+// Typed error results: `T ! E` and `T ! (A | B | Errno)`. The 4-byte code of
+// a result names the enum and the variant across the whole program, so a
+// wider set needs no translation. A number from `fail 22` or the system
+// needs the member Errno and must stay outside this range.
+const (
+    ErrorBase: usize = 0x40000000
+    ErrorLast: usize = 0x5fffffff
+    OkCase: usize = 0
+    ErrnoCase: usize = 1
+)
+// The length of a Result type is its set. Set 0 is the untyped result.
+struct ErrorSet {
+    first: usize,
+    count: usize,
+    data: usize,
+    errno: bool,
+}
+var errorSets: [1024]ErrorSet
+var errorSetCount: usize = 1
+var errorMembers: [8192]usize
+var memberCount: usize
+// The data size of a checked error enum, plus two. One marks a check in progress.
+var errorState: [8192]usize
+
+struct Variant {
+    label: usize,
+    number: usize,
+    data: usize,
+    next: usize,
+}
+struct Fields {
+    count: usize,
+    size: usize,
+    name: [32]usize,
+    ty: [32]usize,
+    offset: [32]usize,
+}
+struct ErrorCase {
+    code: usize,
+    owner: usize,
+    data: usize,
+}
+
+// Read one variant of an enum body. The label is zero after the last one.
+// Data is the token that opens the fields.
+func readVariant(from: usize, end: usize, ordinal: usize) -> Variant {
+    var v: Variant
+    var i = from
+    while i < end && (tokens[i].word == "," || tokens[i].word == ";") { i = i+1 }
+    while i < end && tokens[i].word == "@" {
+        i = i+2
+        if tokens[i].word == "(" { i = tokens[i].mate+1 }
+    }
+    if i >= end { return v }
+    v.label = i
+    v.number = ordinal
+    i = i+1
+    if tokens[i].word == "=" {
+        if tokens[i+1].kind != 2 { errorAt(i,"expected ordinal") }
+        v.number = number(tokens[i+1].word)
+        i = i+2
+    } else if tokens[i].word == "(" && tokens[i+1].kind == 2 && tokens[i+2].word == ")" {
+        v.number = number(tokens[i+1].word)
+        i = i+3
+    } else if tokens[i].word == "(" || tokens[i].word == "{" {
+        v.data = i
+        i = tokens[i].mate+1
+    }
+    v.next = i
+    return v
+}
+func firstVariant(d: usize) -> Variant { return readVariant(decls[d].body+1,tokens[decls[d].body].mate,0) }
+func nextVariant(d: usize, v: Variant) -> Variant { return readVariant(v.next,tokens[decls[d].body].mate,v.number+1) }
+func errorVariant(d: usize, at: usize) -> Variant {
+    var v = firstVariant(d)
+    while v.label != 0 {
+        if tokens[v.label].word == tokens[at].word { return v }
+        v = nextVariant(d,v)
+    }
+    errorAt(at,"unknown enum variant")
+    return v
+}
+// Lay the fields of a variant out like a record.
+func variantFields(d: usize, open: usize) -> Fields {
+    var f: Fields
+    if open == 0 { return f }
+    let saved = pos
+    let space = namespace
+    let generic = nparam
+    pos = open+1
+    namespace = decls[d].ns
+    nparam = 0
+    while pos < tokens[open].mate {
+        if take(",") || take(";") { continue }
+        if f.count == f.name.len { problem("too many fields in an error variant") }
+        if tokens[open].word == "{" {
+            f.name[f.count] = pos
+            ident()
+            need(":")
+        }
+        let t = readType()
+        if is("=") { problem("a default value in an error variant is not supported") }
+        let at = align(f.size,types[t].alignment)
+        f.ty[f.count] = t
+        f.offset[f.count] = at
+        f.size = at+types[t].size
+        f.count = f.count+1
+    }
+    pos = saved
+    namespace = space
+    nparam = generic
+    return f
+}
+// Accept an enum as an error type and return the size of its largest data.
+func errorData(d: usize) -> usize {
+    if errorState[d] > 1 { return errorState[d]-2 }
+    if errorState[d] == 1 { errorAt(decls[d].name,"an error enum cannot contain itself") }
+    errorState[d] = 1
+    var size: usize = 0
+    var v = firstVariant(d)
+    if v.label == 0 { errorAt(decls[d].name,"an error enum needs a variant") }
+    while v.label != 0 {
+        if v.number > 65535 { errorAt(v.label,"the number of an error variant must be at most 65535") }
+        var other = nextVariant(d,v)
+        while other.label != 0 {
+            if other.number == v.number { errorAt(other.label,"two variants of an error enum have the same number") }
+            other = nextVariant(d,other)
+        }
+        let f = variantFields(d,v.data)
+        if f.size > size { size = f.size }
+        v = nextVariant(d,v)
+    }
+    errorState[d] = size+2
+    return size
+}
+func errorCode(d: usize, ordinal: usize) -> usize { return ErrorBase+d*65536+ordinal }
+
+func typed(t: usize) -> bool { return types[t].kind == Result && types[t].length != 0 }
+func hasErrno(set: usize) -> bool { return set == 0 || errorSets[set].errno }
+func hasMember(set: usize, d: usize) -> bool {
+    let s = errorSets[set]
+    for i in s.first..s.first+s.count {
+        if errorMembers[i] == d { return true }
+    }
+    return false
+}
+func errorName(d: usize) -> str {
+    let name = tokens[decls[d].name].word
+    if decls[d].ns == namespace { return name }
+    return join(tokens[packages[decls[d].ns]].word,".",name)
+}
+func memberAfter(a: usize, b: usize) -> bool {
+    let x = tokens[decls[a].name].word
+    let y = tokens[decls[b].name].word
+    if x != y { return afterName(x,y) }
+    return afterName(tokens[packages[decls[a].ns]].word,tokens[packages[decls[b].ns]].word)
+}
+
+// Read a type that can be a result: `T`, `!T`, `T ! E` or `T ! (A | B)`.
+func resultType() -> usize {
+    if take("!") { return compound(Result,readType(),0) }
+    let t = readType()
+    if !take("!") { return t }
+    var found: [64]usize
+    var n: usize = 0
+    var data: usize = 0
+    var errno = false
+    let group = take("(")
+    while true {
+        let at = pos
+        let name = ident()
+        if name == "Errno" { errno = true }
+        else {
+            let d = qualified(namespace,name)
+            if decls[d].kind != Enum { errorAt(at,"an error set can hold only enums and Errno") }
+            if n == found.len { errorAt(at,"too many types in an error set") }
+            let size = errorData(d)
+            if size > data { data = size }
+            var j = n
+            while j > 0 && memberAfter(found[j-1],d) { j = j-1 }
+            if j == 0 || found[j-1] != d {
+                var k = n
+                while k > j { found[k] = found[k-1]; k = k-1 }
+                found[j] = d
+                n = n+1
+            }
+        }
+        if !group || take(")") { break }
+        need("|")
+    }
+    let set = errorSet(found[0..n],errno,data)
+    let r = compound(Result,t,set)
+    if types[t].size < data { types[r].size = 8+align(data,8) }
+    return r
+}
+// Equal sets share one number, so equal result types share one type.
+func errorSet(found: []usize, errno: bool, data: usize) -> usize {
+    for i in 1..errorSetCount {
+        let s = errorSets[i]
+        if s.count != found.len || s.errno != errno { continue }
+        var same = true
+        for j in 0..found.len {
+            if errorMembers[s.first+j] != found[j] { same = false }
+        }
+        if same { return i }
+    }
+    if errorSetCount == errorSets.len || found.len > errorMembers.len-memberCount { problem("error set limit") }
+    let set = errorSetCount
+    errorSetCount = errorSetCount+1
+    errorSets[set] = ErrorSet.{first:memberCount,count:found.len,data:data,errno:errno}
+    for d in found {
+        errorMembers[memberCount] = d
+        memberCount = memberCount+1
+    }
+    return set
+}
+
+// Each type of the source set must be in the destination set.
+func checkWiden(from: usize, to: usize, at: usize) {
+    if from == to { return }
+    let s = errorSets[from]
+    var lost = ""
+    if hasErrno(from) && (to == 0 || !hasErrno(to)) { lost = "Errno" }
+    for i in s.first..s.first+s.count {
+        if lost == "" && !hasMember(to,errorMembers[i]) { lost = errorName(errorMembers[i]) }
+    }
+    if lost != "" { errorAt(at,join("KD3202 error type is not part of the function's error set",": ",lost)) }
+}
+// True when only numbers enter a set that also holds enums.
+func numbersEnterSet(from: usize, to: usize) -> bool {
+    return hasErrno(from) && errorSets[from].count == 0 && errorSets[to].count != 0
+}
+// Set the flags for a slot minus a number below 2^31.
+func compareSlot(off: usize, n: usize) {
+    if arm64 { imm(n); rcx(off); arm(0xeb00003f) }
+    else { settle(); compareNumber(inFrame(off),n,8) }
+}
+// Store the current value as the error code of this function.
+func storeCode() { if arm64 { rdi(8); arm(0xb90000e0) } else { store(passed(0),I32) } }
+// Stop when the number in rax would read as a typed error.
+func keepNumber(at: usize) {
+    narrow(U32)
+    let n = spill()
+    compareSlot(n,ErrorBase)
+    let low = jump(2)
+    compareSlot(n,ErrorLast)
+    trapIf(6,ErrorFault,at)
+    here(low)
+    reload(n)
+}
+// The current value points at the failed result. Store its error as the
+// caller's result. The caller of this function leaves.
+func propagateTyped(t: usize, ret: usize) {
+    let from = types[t].length
+    let to = types[ret].length
+    // A test ends with any error, because it only passes or fails.
+    let any = to == 0 && isTest[funcs[currentFn].decl]
+    if !any { checkWiden(from,to,pos-1) }
+    if errorSets[from].data != 0 && !any {
+        rdi(8)
+        copy(8+align(errorSets[from].data,8))
+        return
+    }
+    place = true
+    loadValue(I32)
+    if numbersEnterSet(from,to) { keepNumber(pos-1) }
+    storeCode()
+}
+// The current value points at a result. Point it at a copy with a wider set.
+func widenResult(actual: usize, wanted: usize) {
+    if types[actual].elem != types[wanted].elem { problem("incompatible value types") }
+    checkWiden(types[actual].length,types[wanted].length,pos-1)
+    let source = spill()
+    let p = slot(types[wanted].size)
+    clear(p,types[wanted].size)
+    reload(source)
+    target(p)
+    copy(types[actual].size)
+    if numbersEnterSet(types[actual].length,types[wanted].length) {
+        addr(p)
+        loadValue(I32)
+        keepNumber(pos-1)
+    }
+    addr(p)
+    place = false
+}
+
+// Read `Enum` or `pkg.Enum` before a dot. Return zero and stay in place for
+// anything else.
+func enumName() -> usize {
+    let start = pos
+    if tokens[pos].kind == 1 && tokens[pos+1].word == "." {
+        let d = qualified(namespace,ident())
+        if d != 0 && decls[d].kind == Enum && is(".") { return d }
+    }
+    pos = start
+    return 0
+}
+// An untyped result holds only a number. The number of a variant is not an
+// error code: the first variant is 0, which means success.
+func untypedFail() {
+    let at = pos
+    let t = value(I32)
+    if types[t].kind == Enum {
+        let name = errorName(types[t].decl)
+        errorAt(at,join("KD3210 error is not declared: to fail with this enum, name it in the result type, as in T ! ","",name))
+    }
+    if t < Byte || t > I64 { errorAt(at,"fail needs an error enum or an integer") }
+    storeCode()
+}
+func typedFail(ret: usize) {
+    let set = types[ret].length
+    let at = pos
+    if localID(word()) == 0 {
+        let d = enumName()
+        if d != 0 {
+            if !hasMember(set,d) { errorAt(at,"KD3210 error is not declared or its payload is wrong") }
+            failVariant(d)
+            return
+        }
+    }
+    let t = value(I32)
+    if types[t].kind == Enum {
+        let d = types[t].decl
+        if !hasMember(set,d) { errorAt(at,"KD3210 error is not declared or its payload is wrong") }
+        var last: usize = 0
+        var v = firstVariant(d)
+        while v.label != 0 {
+            if v.data != 0 { errorAt(at,"fail with a variable of an enum that has data is not supported") }
+            if v.number > last { last = v.number }
+            v = nextVariant(d,v)
+        }
+        // A cast can produce a number that belongs to no variant.
+        let n = spill()
+        compareSlot(n,last)
+        branch(7,trapPC)
+        reload(n)
+        addOff(errorCode(d,0))
+    } else {
+        if t < Byte || t > I64 { errorAt(at,"fail needs an error enum or an integer") }
+        if !hasErrno(set) { errorAt(at,"KD3210 error is not declared or its payload is wrong") }
+        if errorSets[set].count != 0 && (tokens[at].kind != 2 || pos != at+1 || number(tokens[at].word) >= ErrorBase) { keepNumber(at) }
+    }
+    storeCode()
+}
+func failVariant(d: usize) {
+    need(".")
+    let label = pos
+    ident()
+    let v = errorVariant(d,label)
+    let f = variantFields(d,v.data)
+    let size = 8+align(f.size,8)
+    if v.data == 0 {
+        if is("(") || is(".") { errorAt(label,"KD3210 error is not declared or its payload is wrong") }
+        imm(errorCode(d,v.number))
+        storeCode()
+    } else {
+        let p = slot(size)
+        clear(p,size)
+        let record = tokens[v.data].word == "{"
+        if record && !(is(".") && tokens[pos+1].word == "{") || !record && !is("(") { errorAt(label,"KD3210 error is not declared or its payload is wrong") }
+        if record { pos = pos+1 }
+        need(tokens[v.data].word)
+        var given: [32]bool
+        var n: usize = 0
+        while !take("}") && !take(")") {
+            var i = n
+            if record {
+                let name = ident()
+                i = 0
+                while i < f.count && tokens[f.name[i]].word != name { i = i+1 }
+                need(":")
+            }
+            if i >= f.count || given[i] { problem("KD3210 error is not declared or its payload is wrong") }
+            given[i] = true
+            n = n+1
+            let actual = value(f.ty[i])
+            coerce(actual,f.ty[i])
+            storeAt(p-8-f.offset[i],f.ty[i])
+            if !take(",") && !is("}") && !is(")") { problem("expected field separator") }
+        }
+        if n != f.count { errorAt(label,"KD3210 error is not declared or its payload is wrong") }
+        imm(errorCode(d,v.number))
+        save(p)
+        addr(p)
+        rdi(8)
+        copy(size)
+    }
+    if !is("}") && !is(";") && tokens[pos].line == tokens[pos-1].line { problem("expected the end of the fail statement") }
+}
+
+// The token of a match whose value is dropped, set by statement().
+var unusedMatch: usize
+
+func resultPattern(set: usize) -> ErrorCase {
+    var p: ErrorCase
+    let at = pos
+    var name = ""
+    if take(".") { name = ident() }
+    else if is("Result") && tokens[pos+1].word == "." { pos = pos+2; name = ident() }
+    if name == "Ok" { p.code = OkCase; return p }
+    if name == "Errno" && tokens[at].word == "." {
+        if !hasErrno(set) { errorAt(at,"KD3206 duplicate or unreachable error pattern") }
+        p.code = ErrnoCase
+        return p
+    }
+    if name == "Err" { errorAt(pos-1,"an arm for every error is not supported: write one arm for each variant, or _") }
+    if name == "" { p.owner = enumName() }
+    if p.owner == 0 {
+        pos = at
+        take(".")
+        let d = qualified(namespace,ident())
+        if d != 0 && hasMember(set,d) { errorAt(pos-1,"an arm for a whole enum is not supported: write one arm for each variant, or _") }
+        errorAt(at,"expected Result.Ok, Enum.Variant, .Errno or _ in a match on a result")
+    }
+    if !hasMember(set,p.owner) { errorAt(at,"KD3206 duplicate or unreachable error pattern") }
+    need(".")
+    let label = pos
+    ident()
+    let v = errorVariant(p.owner,label)
+    p.code = errorCode(p.owner,v.number)
+    p.data = v.data
+    return p
+}
+// Copy the value at the current place into a local, so that an arm can change the result
+// that it matched.
+func nameValue(name: usize, t: usize) {
+    if tokens[name].word == "_" { return }
+    place = true
+    loadValue(t)
+    let off = home(name,t)
+    if arm64 { target(off); storeValue(t) }
+    else { store(placeOf(off,t,0),t) }
+    bindHome(name,t,off,lastHome)
+}
+func nameParts(p: ErrorCase, t: usize, x: usize, code: usize) {
+    if p.owner != 0 && p.data == 0 { problem("this error variant has no data") }
+    let f = variantFields(p.owner,p.data)
+    let byName = take("{")
+    if !byName { need("(") }
+    if byName && p.owner == 0 { errorAt(pos-1,"expected (") }
+    var n: usize = 0
+    while !take("}") && !take(")") {
+        let name = pos
+        if tokens[pos].kind != 1 { problem("expected a name in the pattern") }
+        pos = pos+1
+        if p.owner == 0 {
+            if n != 0 { errorAt(name,"too many names in the pattern") }
+            if p.code == ErrnoCase { addr(code); nameValue(name,I32) }
+            else {
+                if types[t].elem == Void { errorAt(name,"this result has no value to name") }
+                reload(x)
+                addOff(8)
+                nameValue(name,types[t].elem)
+            }
+        } else {
+            var i = n
+            if byName {
+                i = 0
+                while i < f.count && (f.name[i] == 0 || tokens[f.name[i]].word != tokens[name].word) { i = i+1 }
+                if i == f.count { errorAt(name,"unknown field") }
+            }
+            if i >= f.count { errorAt(name,"too many names in the pattern") }
+            reload(x)
+            addOff(8+f.offset[i])
+            nameValue(name,f.ty[i])
+        }
+        n = n+1
+        if !take(",") && !is("}") && !is(")") { problem("expected a comma in the pattern") }
+    }
+}
+
+// True when control cannot reach the end of the block that opens here.
+func leaves(open: usize) -> bool {
+    var i = open+1
+    while i < tokens[open].mate {
+        let s = tokens[i].word
+        if tokens[i].kind == 1 && (s == "return" || s == "fail" || s == "break" || s == "continue") { return true }
+        if tokens[i].kind == 1 && s == "os" && tokens[i+1].word == "." && tokens[i+2].word == "exit" { return true }
+        if tokens[i].kind == 1 && s == "if" {
+            var all = true
+            while true {
+                while tokens[i].kind != 0 || tokens[i].word != "{" || tokens[i-1].word == "." {
+                    if tokens[i].mate > i { i = tokens[i].mate }
+                    i = i+1
+                }
+                if !leaves(i) { all = false }
+                i = tokens[i].mate+1
+                if tokens[i].word != "else" { all = false; break }
+                i = i+1
+                if tokens[i].word == "{" {
+                    if !leaves(i) { all = false }
+                    i = tokens[i].mate+1
+                    break
+                }
+            }
+            if all { return true }
+            continue
+        }
+        if tokens[i].mate > i { i = tokens[i].mate }
+        i = i+1
+    }
+    return false
+}
+
+// Match a result. Slot x points at it and at is the match token. Each arm is
+// one comparison with the code and a jump.
+func matchResult(t: usize, x: usize, want: usize, at: usize) -> usize {
+    let unused = unusedMatch == at
+    let set = types[t].length
+    reload(x)
+    place = true
+    loadValue(U32)
+    let code = spill()
+    var covered: [1024]usize
+    var cases: usize = 0
+    var exits: [1024]usize
+    var n: usize = 0
+    var out = want
+    var wild = false
+    need("{")
+    while !take("}") {
+        if n == exits.len { problem("too many match arms") }
+        if wild { problem("KD3206 duplicate or unreachable error pattern") }
+        let scope = locals
+        let mark = frame
+        var hits: [256]usize
+        var count: usize = 0
+        var miss: usize = 0
+        var zero: usize = 0
+        if take("_") { wild = true }
+        else {
+            while true {
+                let start = pos
+                let p = resultPattern(set)
+                for i in 0..cases {
+                    if covered[i] == p.code { errorAt(start,"KD3206 duplicate or unreachable error pattern") }
+                }
+                if cases == covered.len || count == hits.len { problem("too many match patterns") }
+                covered[cases] = p.code
+                cases = cases+1
+                if p.code == OkCase {
+                    reload(code)
+                    test()
+                    miss = jump(5)
+                } else if p.code == ErrnoCase {
+                    reload(code)
+                    test()
+                    zero = jump(4)
+                    if errorSets[set].count != 0 {
+                        compareSlot(code,ErrorBase)
+                        let low = jump(2)
+                        compareSlot(code,ErrorLast)
+                        miss = jump(6)
+                        here(low)
+                    }
+                } else {
+                    compareSlot(code,p.code)
+                    if !is("|") { miss = jump(5) }
+                }
+                if is("(") || is("{") {
+                    if count != 0 { problem("an arm with alternatives cannot name data") }
+                    nameParts(p,t,x,code)
+                    if is("|") { problem("an arm with alternatives cannot name data") }
+                }
+                if (count != 0 || is("|")) && p.owner == 0 { errorAt(start,"only error variants can be alternatives in a match arm") }
+                if !take("|") { break }
+                hits[count] = jump(4)
+                count = count+1
+            }
+            for i in 0..count { here(hits[i]) }
+        }
+        if is("if") { problem("a condition on an arm of a result match is not supported") }
+        need("=>")
+        if is("{") {
+            if !unused && !leaves(pos) { problem("a block arm of a match that gives a value must end with return, fail, break or continue") }
+            // A block forgets the scratch registers of earlier arms.
+            let busy = scratchUsed
+            body()
+            scratchUsed = scratchUsed | busy
+            if !unused && reached() { branch(0,trapPC) }
+        } else if unused {
+            expr(0,1)
+            drop()
+        }
+        else {
+            let actual = value(out)
+            if out == 0 { out = actual }
+            coerce(actual,out)
+        }
+        if reached() { exits[n] = jump(0); n = n+1 }
+        if miss != 0 { here(miss) }
+        if zero != 0 { here(zero) }
+        forget(scope)
+        if unused || !block(out) { frame = mark }
+        take(",")
+    }
+    if !wild {
+        let lost = uncovered(set,covered[0..cases])
+        if lost != "" { errorAt(at,join("KD3201 match does not cover every error case",": ",lost)) }
+        branch(0,trapPC)
+    }
+    for i in 0..n { here(exits[i]) }
+    place = false
+    if unused || out == 0 { return Void }
+    return out
+}
+func holds(covered: []usize, code: usize) -> bool {
+    for c in covered { if c == code { return true } }
+    return false
+}
+func uncovered(set: usize, covered: []usize) -> str {
+    if !holds(covered,OkCase) { return "Result.Ok" }
+    if hasErrno(set) && !holds(covered,ErrnoCase) { return ".Errno" }
+    let s = errorSets[set]
+    for i in s.first..s.first+s.count {
+        let d = errorMembers[i]
+        var v = firstVariant(d)
+        while v.label != 0 {
+            if !holds(covered,errorCode(d,v.number)) { return join(errorName(d),".",tokens[v.label].word) }
+            v = nextVariant(d,v)
+        }
+    }
+    return ""
+}
+
+// The entry code keeps 48 bytes for the result of main. Data can need more.
+func reserveTyped(ret: usize) {
+    if types[ret].size <= 48 { return }
+    let more = align(types[ret].size-48,16)
+    if arm64 { armImm(9,more); arm(0xcb2963ff) } else { raw(b"\x48\x81\xec"); int32(more) }
+}
+// End the program after main returned a typed result at the stack pointer.
+// The status of an error is the position of its type in the sorted set.
+func exitTyped(ret: usize) {
+    let s = errorSets[types[ret].length]
+    if arm64 { arm(0xb94003e0); arm(0x7100001f) } else { raw(b"\x8b\x04\x24\x85\xc0") }
+    let failed = jump(5)
+    if types[ret].elem == I32 {
+        if arm64 { arm(0xb9400be0); armExit() }
+        else { raw(b"\x8b\x7c\x24\x08"); kernelCall(231) }
+    } else { terminate(0) }
+    here(failed)
+    if arm64 { arm(0x53107c00) } else { raw(b"\xc1\xe8\x10") }
+    var tag: usize = 1
+    var numbers: usize = 0
+    for i in s.first..s.first+s.count {
+        let d = errorMembers[i]
+        if s.errno && numbers == 0 && afterName(tokens[decls[d].name].word,"Errno") { numbers = tag; tag = tag+1 }
+        if arm64 { armImm(9,errorCode(d,0)/65536); arm(0xeb09001f) }
+        else { byte(0x3d); int32(errorCode(d,0)/65536) }
+        let next = jump(5)
+        terminate(tag)
+        here(next)
+        tag = tag+1
+    }
+    if numbers == 0 { numbers = tag }
+    if s.errno { terminate(numbers) }
+    else { branch(0,trapPC) }
+}

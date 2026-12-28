@@ -453,6 +453,8 @@ calc.kd:15: division by zero
   checkout lives.
 - The single-file driver (`build --target=native --platform=... in.kd out`)
   prints `line N:` for an assert and no location for the other checks.
+- An error number that cannot enter a typed error set prints
+  `error number is in the range of typed errors`. See "Typed errors".
 - A stack overflow in a fiber prints `stack overflow`. A worker thread that
   cannot start prints `cannot start a worker thread`.
 - A program with no check carries no message text. A division by a literal
@@ -1166,6 +1168,112 @@ These limits apply to the compiler too. A tree whose `kudac/standalone`
 package is larger than 262,144 bytes needs a compiler that already has the
 1,048,576-byte limit. The 0.15.1 release refuses such a tree. Build an
 earlier revision of the tree first and use the result as the seed.
+
+## Typed errors
+
+A package build compiles functions that name their errors: `T ! E` for one
+error enum and `T ! (A | B)` for several.
+
+```kuda
+pkg main
+
+enum ParseErr { Empty, NotDigit }
+enum RangeErr { TooBig { digit: u8 } }
+
+func Digit(s: []u8) -> u8 ! ParseErr {
+    if s.len == 0 { fail ParseErr.Empty }
+    if s[0] < 48 || s[0] > 57 { fail ParseErr.NotDigit }
+    return s[0] - 48
+}
+
+func Small(s: []u8) -> u8 ! (ParseErr | RangeErr) {
+    let d = Digit(s)?
+    if d > 5 { fail RangeErr.TooBig.{digit: d} }
+    return d
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    println("{}", Digit(b"x") ?? 0)
+    return match Small(b"9") {
+        Result.Ok(v) => v as i32,
+        ParseErr.Empty | ParseErr.NotDigit => 100,
+        RangeErr.TooBig { digit } => 100 + digit as i32,
+    }
+}
+```
+
+The program prints `0` and exits with status 109.
+
+| Form | What it does |
+|---|---|
+| `T ! E`, `T ! (A \| B)`, `void ! E` | A result with a set of error types. The order and repeats in the set do not matter. An enum can come from an imported package. |
+| `Errno` in a set | Lets the numbers of an untyped `!T` result into the set. |
+| `fail E.Variant`, `fail e`, `fail 22` | Fails with a variant, with a variable of the enum type, or with a number if the set has `Errno`. |
+| `r?`, `return r` | Passes a result on. Every error type of `r` must be in the set of the function. |
+| `match r { ... }` | Takes `Result.Ok(v)`, `E.Variant`, `A.X \| A.Y`, `.Errno(code)` and `_`. It also works on an untyped result. |
+| `r ?? value`, `r.err`, `r.val` | Work as they do on an untyped result. |
+
+An error type that is not in the set stops the build with KD3202 for `?` and
+`return`, and with KD3210 for `fail`. A `match` that misses a case stops it
+with KD3201, and a repeated or unreachable arm with KD3206. `check` reads one
+package at a time and does not know the signatures of imported functions, so
+it does not report these codes for the result of an imported function. `build`
+does.
+
+An untyped `!T` function cannot pass on a typed error with `?`. Match the
+error there, or name the types in the signature. A `test` block can use `?` on
+any result.
+
+When `main` returns a typed error, the exit status is the position of the
+error type in the set, counted from 1 with the names in alphabetical order.
+For `main() -> i32 ! (ParseErr | Errno)` a number gives status 1 and a
+`ParseErr` gives status 2. The status does not name the variant.
+
+### The error code at run time
+
+A typed result has the layout of an untyped one: a 4-byte code at offset 0 and
+the value at offset 8. The code is 0 for success. For an error it is
+
+~~~text
+0x40000000 + 65536 * declaration + variant
+~~~
+
+`declaration` is the index of the enum among all declarations of the program,
+and `variant` is the number of the variant. The code is therefore different
+for each variant in the program, a wider set needs no translation, and one
+comparison finds an arm. The code can change when any declaration is added or
+moved. Compare it within one run, but do not store it or send it.
+
+The data of a variant takes the place of the value. A result is as large as
+the largest of the two.
+
+Numbers from `fail 22` and from the system keep their value. A number from
+0x40000000 to 0x5fffffff would read as a typed error, so a number in that
+range stops the program with status 70 and the message
+`error number is in the range of typed errors` when it enters a set that also
+holds an enum. Linux error numbers are far below this range.
+
+### Limits
+
+The build stops and names the form in each of these cases:
+
+- `ErrorTrace` and `.context("...")`. The single-file driver
+  (`build --target=native --platform=... in.kd out`) compiles them.
+- An arm for all errors (`Result.Err(e)`), an arm for a whole enum, and an
+  arm with an `if` condition. Write one arm for each variant, or `_`.
+- A block arm that ends with a value. In a `match` that gives a value, a block
+  arm must leave with `return`, `fail`, `break` or `continue`.
+- A variant with data anywhere but after `fail`, for example in a local
+  variable.
+- A struct as an error type, an error enum in which two variants have the same
+  number, and a variant number above 65535.
+
+- `fail` with an enum in an untyped `!T` function. The number of the first
+  variant is 0, which means success, so the build asks for a typed result.
+  `fail e as i32` still passes the number on.
+
+`kuda test` prints the code of a typed error as a number:
+`test returned error 1097465857`.
 
 ## Runtime limits
 

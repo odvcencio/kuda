@@ -37,6 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Methods on generic structs can use the parameters of the receiver, as in `func (b: Box<T>) Get() -> T`.
   - `kuda check` reports a mismatch between two instances as `KD2015` and names both types. It reports a parameter that it cannot infer as `KD2503`. It does not read imported packages, so only `kuda build` finds a misuse of an imported generic type.
 - `std.space` in the self-hosted compiler defines positions, directions, transforms and colours whose types name their space. Mixing two spaces does not build. Blending is defined for linear colours only. The Go-based toolchain does not include this module yet.
+- `kuda build` in the self-hosted compiler compiles typed errors: `T ! E`, `T ! (A | B)`, `fail E.Variant`, `?` into a wider set, and `match` on a result. Until now `kuda check` accepted these programs and `kuda build` stopped. See "Typed errors" in `kudac/standalone/README.md`.
+  - Error enums can come from other packages, and their variants can carry data.
+  - `match` also works on an untyped `!T` result, with the arm `.Errno(code)`.
+  - A `main` that returns a typed error exits with the position of the error type in its set.
+  - `.context()` traces are not supported in a package build, which stops with a message.
 - `kuda build --seal` in the self-hosted compiler makes a Linux/amd64 program that installs a seccomp filter before `main` runs. The filter allows only the system calls that the compiler emitted for that program. Any other call kills the process.
   - A program whose `main` declares no write access to `/fs` also denies itself file writes with Landlock (Linux 6.2 or later). `--seal=seccomp` omits this step.
   - The build writes the capability rows, operations and allowed system calls to `<output>.seal.json`.
@@ -63,6 +68,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `kuda build` in the self-hosted compiler refuses `fail E.Variant` in an untyped `-> !T` function (`KD3210`). It used to store the number of the variant, so the first variant, number 0, returned success. Name the enum in the result type instead: `-> T ! E`. The build also refuses `fail` with text or another value that is not a number.
+- `kuda check` in the self-hosted compiler finds error mistakes that it used to accept:
+  - a `match` on an untyped `!T` result that misses a case (`KD3201`),
+  - an arm that can never match, such as a variant of an enum outside the set (`KD3206`), and an unknown variant in an arm (`KD2302`),
+  - `?` on a system call in a function whose error set has no `Errno` (`KD3202`),
+  - `fail` with a variable of a type outside the set (`KD3210`).
+- `kuda check` in the self-hosted compiler no longer reports `KD3210` for `fail r.err` with `Errno` in the set, or for `fail` with an enum from another package. `kuda test` no longer reports `KD3202` for `?` on a typed result in a `test` block.
 - Package-level text, bytes and float constants and variables in the self-hosted compiler now hold their value. Before, `const greeting: str = "hello"` crashed the program when it was printed, `const greeting = "hello"` read as `0`, `const half: f64 = 0.5` held the integer `5`, and `const magic: []u8 = b"KUDA"` did not build. See "Constants and float output" in `kudac/standalone/README.md`.
 - `println` and the other print calls in the self-hosted compiler now write a float as its whole part and six decimal places, the format of the Go-based compiler. Before, they wrote the 64 bits of the float as an integer: `println(0.5)` printed `4602678819172646912`.
 
