@@ -1,0 +1,128 @@
+#!/usr/bin/env -S kuda run
+
+// Regression test for v0.13.0 fixes:
+// 1. `?` widening across error unions without `Errno` (same and different Ok types).
+// 2. `kuda check` accepting `Result.Ok(n) => n` and error variant payload bindings.
+
+func fail(msg: str) -> i32 uses /io/stderr:wo {
+    eprintln("FAIL: {}", msg)
+    return 1
+}
+
+func run(cmd: []str, out: []mut u8, outLen: &mut usize) -> i32 uses /proc:exec {
+    let r = proc.run("/usr/bin/env", cmd, b"", out, outLen, 60000)
+    if r.err != 0 { return r.err }
+    return r.val
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    let kuda = os.env("KUDA_BIN") ?? "kuda"
+    var out: [65536]u8
+    var outLen: usize = 0
+    var mkArgs: [2]str = ["mktemp", "-d"]
+    if run(mkArgs[..], out[..], &mut outLen) != 0 { return fail("mktemp failed") }
+    var dEnd = outLen
+    while dEnd > 0 && (out[dEnd - 1] == 10u8 || out[dEnd - 1] == 13u8) { dEnd = dEnd - 1 }
+    let dir = str.from_bytes(out[0..dEnd])
+    var rmArgs: [3]str = ["rm", "-rf", dir]
+    defer {
+        var ignored: [256]u8
+        var ignoredLen: usize = 0
+        let _r = proc.run("/usr/bin/env", rmArgs[..], b"", ignored[..], &mut ignoredLen, 10000)
+    }
+
+    var srcPathBuf: [512]u8
+    var spPos: usize = 0
+    let ds = str.as_bytes(dir)
+    for i in 0..ds.len { srcPathBuf[spPos] = ds[i]; spPos = spPos + 1 }
+    let sf = b"/t.kd"
+    for i in 0..sf.len { srcPathBuf[spPos] = sf[i]; spPos = spPos + 1 }
+    let srcPath = str.from_bytes(srcPathBuf[0..spPos])
+
+    var binPathBuf: [512]u8
+    var bpPos: usize = 0
+    for i in 0..ds.len { binPathBuf[bpPos] = ds[i]; bpPos = bpPos + 1 }
+    let bf = b"/t"
+    for i in 0..bf.len { binPathBuf[bpPos] = bf[i]; bpPos = bpPos + 1 }
+    let binPath = str.from_bytes(binPathBuf[0..bpPos])
+
+    let prog = str.as_bytes("""
+pkg v013_fixes
+enum ErrA { FailA }
+enum ErrB { FailB }
+func ok_i64(flag: bool) -> i64 ! ErrA {
+    if flag { fail ErrA.FailA }
+    return 41
+}
+func ok_u8(flag: bool) -> u8 ! ErrA {
+    if flag { fail ErrA.FailA }
+    return 7u8
+}
+func widen_same_ok(flag: bool) -> i64 ! (ErrA | ErrB) {
+    let x = ok_i64(flag)?
+    return x + 1
+}
+func widen_diff_ok(flag: bool) -> i64 ! (ErrA | ErrB) {
+    let x = ok_u8(flag)?
+    return (x as i64) + 3
+}
+func same_err_diff_ok(flag: bool) -> i64 ! ErrA {
+    let x = ok_u8(flag)?
+    return (x as i64) + 5
+}
+func main() -> i32 {
+    let a = match widen_same_ok(false) {
+        Result.Ok(n) => n,
+        ErrA.FailA => 10,
+        ErrB.FailB => 20,
+    }
+    let b = match widen_same_ok(true) {
+        Result.Ok(n) => n,
+        ErrA.FailA => 10,
+        ErrB.FailB => 20,
+    }
+    let c = match widen_diff_ok(false) {
+        Result.Ok(n) => n,
+        ErrA.FailA => 10,
+        ErrB.FailB => 20,
+    }
+    let d = match widen_diff_ok(true) {
+        Result.Ok(n) => n,
+        ErrA.FailA => 10,
+        ErrB.FailB => 20,
+    }
+    let e = match same_err_diff_ok(false) {
+        Result.Ok(n) => n,
+        ErrA.FailA => 99,
+    }
+    let f = match same_err_diff_ok(true) {
+        Result.Ok(n) => n,
+        ErrA.FailA => 99,
+    }
+    if a != 42 || b != 10 || c != 10 || d != 10 || e != 12 || f != 99 { return 1 }
+    return 0
+}
+""")
+    let wr = fs.write_file(srcPath, prog)
+    if wr.err != 0 { return fail("write fixture failed") }
+
+    var chkArgs: [4]str = [kuda, "check", "--no-cache", srcPath]
+    outLen = 0
+    if run(chkArgs[..], out[..], &mut outLen) != 0 {
+        eprintln("{}", str.from_bytes(out[0..outLen]))
+        return fail("kuda check rejected Result.Ok or error union")
+    }
+    var bldArgs: [7]str = [kuda, "build", "--no-cache", "--target=bin", "-o", binPath, srcPath]
+    outLen = 0
+    if run(bldArgs[..], out[..], &mut outLen) != 0 {
+        eprintln("{}", str.from_bytes(out[0..outLen]))
+        return fail("kuda build failed for widened error union without Errno")
+    }
+    var runArgs: [1]str = [binPath]
+    outLen = 0
+    if run(runArgs[..], out[..], &mut outLen) != 0 {
+        return fail("built binary returned non-zero")
+    }
+    println("PASS v0.13.0 fixes: ? widening (no Errno) + check Result.Ok(n)")
+    return 0
+}
