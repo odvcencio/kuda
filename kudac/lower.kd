@@ -53,6 +53,7 @@ var lw_s_slice_type: u32 = 0u32
 var lw_s_scoped_identifier: u32 = 0u32
 var lw_s_byte_string: u32
 var lw_s_string_literal: u32 = 0u32
+var lw_s_multiline: u32 = 0u32
 var lw_s_int_literal: u32 = 0u32
 var lw_s_bool_literal: u32 = 0u32
 var lw_s_float_literal: u32 = 0u32
@@ -108,6 +109,7 @@ func lw_init_syms(blob: []u8) {
     lw_s_scoped_identifier = ast_find_sym(blob, "scoped_identifier")
     lw_s_byte_string = ast_find_sym(blob, "byte_string_literal")
     lw_s_string_literal = ast_find_sym(blob, "string_literal")
+    lw_s_multiline = ast_find_sym(blob, "multiline_string_literal")
     lw_s_int_literal = ast_find_sym(blob, "int_literal")
     lw_s_bool_literal = ast_find_sym(blob, "bool_literal")
     lw_s_float_literal = ast_find_sym(blob, "float_literal")
@@ -330,15 +332,13 @@ func lw_hex_digit(c: u8) -> u8 {
     return 0u8
 }
 
-func lw_string(src: []u8, n: u32) -> u32 {
-    let bytes = (cst_sym[n] as u32) == lw_s_byte_string
-    let base: u32 = g_ir_str_len
-    var pos: u32 = base
-    var i: u32 = lw_start[n] + 1u32
-    let end: u32 = lw_start[n] + cst_size[n] - 1u32
-    if bytes { i = i + 1 }
+// Decode one bounded span. A closing delimiter or the next physical
+// line must never supply bytes for an escape sequence.
+func lw_string_span(src: []u8, start: u32, end: u32, dst: u32) -> u32 {
+    var i = start
+    var pos = dst
     while i < end {
-        if pos >= 8192u32 { return lw_bad(); }
+        if (pos as usize) >= ir_str_pool.len { return lw_bad(); }
         var c: u8 = src[i]
         i = i + 1u32
         if c == 92u8 {
@@ -358,6 +358,64 @@ func lw_string(src: []u8, n: u32) -> u32 {
         ir_str_pool[pos] = c
         pos = pos + 1u32
     }
+    return pos
+}
+
+// Triple-quoted strings start with a newline. The closing line supplies
+// the exact spaces/tabs to remove from every nonblank line.
+func lw_multiline(src: []u8, n: u32, dst: u32) -> u32 {
+    if cst_size[n] < 7u32 { return lw_bad() }
+    var start = lw_start[n] + 3u32
+    let end = lw_start[n] + cst_size[n] - 3u32
+    if src[start] == 13u8 { start = start + 1 }
+    if start >= end || src[start] != 10u8 { return lw_bad() }
+    start = start + 1
+    var prefix = end
+    while prefix > start && src[prefix - 1] != 10u8 {
+        let c = src[prefix - 1]
+        if c != 32u8 && c != 9u8 { return lw_bad() }
+        prefix = prefix - 1
+    }
+    let indent = end - prefix
+    var pos = dst
+    while start < prefix {
+        var nl = start
+        while nl < prefix && src[nl] != 10u8 { nl = nl + 1 }
+        var stop = nl
+        if stop > start && src[stop - 1] == 13u8 { stop = stop - 1 }
+        var first = start
+        while first < stop && (src[first] == 32u8 || src[first] == 9u8) { first = first + 1 }
+        if first < stop {
+            if first - start < indent { return lw_bad() }
+            for j in 0..indent {
+                if src[start + j] != src[prefix + j] { return lw_bad() }
+            }
+            pos = lw_string_span(src, start + indent, stop, pos)
+            if pos == IR_NONE { return IR_NONE }
+        }
+        start = nl + 1
+        if start < prefix {
+            if (pos as usize) >= ir_str_pool.len { return lw_bad() }
+            ir_str_pool[pos] = 10u8
+            pos = pos + 1
+        }
+    }
+    return pos
+}
+
+func lw_string(src: []u8, n: u32) -> u32 {
+    let sym = cst_sym[n] as u32
+    let bytes = sym == lw_s_byte_string
+    let base = g_ir_str_len
+    var pos = base
+    if sym == lw_s_multiline {
+        pos = lw_multiline(src, n, base)
+    } else {
+        var i = lw_start[n] + 1u32
+        if bytes { i = i + 1 }
+        pos = lw_string_span(src, i, lw_start[n] + cst_size[n] - 1u32, base)
+    }
+    if pos == IR_NONE { return IR_NONE }
     g_ir_str_len = pos
     let ex = mir_expr_node(IR_EXPR_STR, lw_str_type(), base, pos - base)
     if bytes { return lw_cast(ex, lw_bytes()) }
@@ -989,7 +1047,7 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
     let b: u32 = lw_next[a]
     let z: u32 = lw_last[n]
     let d: u32 = depth + 1u32
-    if sym == lw_s_string_literal || (lw_host && sym == lw_s_byte_string) { return lw_string(src, n); }
+    if sym == lw_s_string_literal || (lw_host && (sym == lw_s_byte_string || sym == lw_s_multiline)) { return lw_string(src, n); }
     if sym == lw_s_int_literal || (lw_host && sym == lw_s_unit_literal) { return lw_number(src, n, want); }
     if sym == lw_s_float_literal { return lw_decimal(src, n, want); }
     if sym == lw_s_null_literal {
