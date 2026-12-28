@@ -116,7 +116,7 @@ Avoid >16 entries in a single `cap` declaration or nested paths deeper than thre
 
 ---
 
-## 5. Additional Code-Quality Lints (`KD7010`–`KD7014`) & Enforcement
+## 5. Additional Code-Quality Lints (`KD7010`–`KD7017`) & Enforcement
 
 | Code | Rule |
 |---|---|
@@ -129,6 +129,14 @@ Avoid >16 entries in a single `cap` declaration or nested paths deeper than thre
 | `KD7012` | `fs::write_file` in `fn` without `@budget(disk_write=...)` or `disk::set_write_budget` |
 | `KD7013` | `.kdm` `@island` with `signal`s lacking `@invariant` or `@eventually` specs |
 | `KD7014` | Unused `import` declaration |
+| `KD7015` | Self-assignment with a compound form (`x = x + y`; write `x += y`). Self-hosted linter, `--strict` only |
+| `KD7016` | `module` used as the package clause (write `pkg`). Self-hosted linter, `--strict` only |
+| `KD7017` | `{name}` in a string outside a print call, where `name` is a parameter or local. Self-hosted linter, `--strict` only |
+
+`KD7015`, `KD7016` and `KD7017` ask for one spelling where the language accepts
+several. The self-hosted linter reports them only with `kuda lint --strict
+<file.kd>`. Plain `kuda lint` keeps the same findings as the Go linter's
+`--strict` mode, which does not have these rules.
 
 Run `kuda lint <path>` in CI and locally; `lint/arch_guard_test.go` (`AuditRepoArchitecture`) continuously verifies Kuda's own repository against `KD7001`–`KD7004`.
 

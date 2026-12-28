@@ -2567,6 +2567,8 @@ func fl_prepare(src: []u8,di: u32) {
     let ty = fl_after(src,root,"->")
     fl_ret[di] = ty
     if ty == 0 { fl_ret[di] = fl_child(root,fl_error) }
+    let bang = lw_next[fl_child(root,g_sym_param_list)]
+    if ty == 0 && fl_text(src,bang) == "!" { fl_bang[di] = bang }
     let recv = fl_child(root,g_sym_param)
     if recv != 0 {
         let ref = lw_last[recv]
@@ -2591,6 +2593,614 @@ func fl_prepare(src: []u8,di: u32) {
     fl_to[di] = fl_keep(fl_argument(src,di,"to",""))
 }
 
+// A function without a value type can use a bare `!`. Keep that token as
+// the result of a call so that a dropped failure is still reported.
+var fl_bang: [4096]u32
+
+// A function that declares a value leaves every path through return, fail
+// or a tail value. Reaching the closing brace used to yield zero.
+var fl_break: u32
+var fl_continue: u32
+var fl_par_for: u32
+var fl_kinds: [16]u32
+var fl_kind_count: usize
+func fl_statement(sym: u32) -> bool {
+    for i in 0..fl_kind_count {
+        if fl_kinds[i] == sym { return true }
+    }
+    return false
+}
+func fl_kind(blob: []u8,name: str) {
+    fl_kinds[fl_kind_count] = ast_find_sym(blob,name)
+    fl_kind_count = fl_kind_count+1
+}
+func fl_breaks(n: u32,depth: u32) -> bool {
+    if depth >= 128 { g_sema_overflow = true; return true }
+    var ch = lw_first[n]
+    while ch != 0 {
+        let sym = fl_sym(ch)
+        if sym == fl_break { return true }
+        if sym != fl_while && sym != fl_for && sym != fl_par_for && sym != fl_lambda && fl_breaks(ch,depth+1) { return true }
+        ch = lw_next[ch]
+    }
+    return false
+}
+func fl_noreturn(src: []u8,n: u32) -> bool {
+    if fl_sym(n) != g_ssym_call_expr { return false }
+    let name = fl_text(src,lw_first[n])
+    return name == "os.exit" || name == "panic" || name == "trap" || name == "abort" || name == "unreachable"
+}
+func fl_falls(src: []u8,n: u32,depth: u32) -> bool {
+    if n == 0 { return true }
+    if depth >= 128 { g_sema_overflow = true; return false }
+    let sym = fl_sym(n)
+    if sym == sema_return_sym || sym == fl_fail || sym == fl_break || sym == fl_continue { return false }
+    if sym == g_sym_block {
+        var item = lw_next[lw_first[n]]
+        var last: u32 = 0
+        while item != 0 && item != lw_last[n] {
+            last = item
+            item = lw_next[item]
+        }
+        return fl_falls(src,last,depth+1)
+    }
+    if sym == fl_if {
+        let then = fl_child(n,g_sym_block)
+        if lw_next[then] == 0 { return true }
+        return fl_falls(src,then,depth+1) || fl_falls(src,lw_next[lw_next[then]],depth+1)
+    }
+    if sym == fl_match {
+        var arm = fl_child(n,fl_arm)
+        if arm == 0 { return true }
+        while arm != 0 && arm != lw_last[n] {
+            if fl_sym(arm) == fl_arm {
+                let body = fl_after(src,arm,"=>")
+                if fl_sym(body) == g_sym_block && fl_falls(src,body,depth+1) { return true }
+            }
+            arm = lw_next[arm]
+        }
+        return false
+    }
+    if sym == fl_alt {
+        var arm = fl_child(n,fl_alt_arm)
+        if arm == 0 { return true }
+        while arm != 0 && arm != lw_last[n] {
+            if fl_sym(arm) == fl_alt_arm && fl_falls(src,fl_child(arm,g_sym_block),depth+1) { return true }
+            arm = lw_next[arm]
+        }
+        return false
+    }
+    if sym == fl_while {
+        return fl_text(src,lw_next[lw_first[n]]) != "true" || fl_breaks(fl_child(n,g_sym_block),0)
+    }
+    if sym == safety_arena_sym { return fl_falls(src,fl_child(n,g_sym_block),depth+1) }
+    if sym == fl_expr_stmt { return !fl_noreturn(src,lw_first[n]) }
+    return fl_statement(sym)
+}
+func fl_valued(src: []u8) -> bool {
+    var ty = fl_result
+    if fl_sym(ty) == g_sym_err_union { ty = lw_first[ty] }
+    else if fl_sym(ty) == fl_error { ty = lw_last[ty] }
+    return ty != 0 && fl_text(src,ty) != "void"
+}
+
+// Zero is not a value of a reference, or of an enum whose discriminants
+// skip it. A declaration of such a type needs an initializer, and a record
+// literal must supply each such field.
+func fl_zero_text(text: str) -> bool {
+    for i in 0..text.len {
+        let c = text[i]
+        if c == 117 || c == 105 { return true }
+        if c >= 49 && c <= 57 { return false }
+        if i > 1 && ((c >= 97 && c <= 102) || (c >= 65 && c <= 70)) { return false }
+    }
+    return true
+}
+func fl_no_zero(src: []u8,ty: u32,depth: u32) -> bool {
+    if ty == 0 || depth >= 8 { return false }
+    let sym = fl_sym(ty)
+    if sym == fl_ref { return true }
+    if sym == fl_array_type { return fl_no_zero(src,lw_last[ty],depth+1) }
+    if sym != g_ssym_type_identifier && sym != g_ssym_generic_type { return false }
+    let di = fl_lookup_type(src,ty)
+    if di == AST_SYM_NONE { return false }
+    var ch = lw_first[ast_cst_node[di]]
+    if ast_kind[di] == AST_DECL_STRUCT {
+        while ch != 0 {
+            if fl_sym(ch) == g_sym_field_decl && fl_after(src,ch,"=") == 0 &&
+               fl_no_zero(src,fl_after(src,ch,":"),depth+1) { return true }
+            ch = lw_next[ch]
+        }
+        return false
+    }
+    if ast_kind[di] != AST_DECL_ENUM { return false }
+    var explicit = false
+    var first = true
+    while ch != 0 {
+        if fl_sym(ch) == g_sym_enum_variant {
+            var value = fl_after(src,ch,"=")
+            if value == 0 && fl_sym(fl_after(src,ch,"(")) == fl_int { value = fl_after(src,ch,"(") }
+            if value == 0 {
+                if first { return false }
+            } else {
+                if fl_sym(value) != fl_int || fl_zero_text(fl_text(src,value)) { return false }
+                explicit = true
+            }
+            first = false
+        }
+        ch = lw_next[ch]
+    }
+    return explicit
+}
+func fl_require_fields(src: []u8,n: u32) {
+    let di = fl_lookup_type(src,n)
+    if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_STRUCT { return }
+    var field = lw_first[ast_cst_node[di]]
+    while field != 0 {
+        if fl_sym(field) == g_sym_field_decl && fl_after(src,field,"=") == 0 &&
+           fl_no_zero(src,fl_after(src,field,":"),0) {
+            let name = fl_text(src,fl_child(field,g_sym_identifier))
+            var given = lw_first[n]
+            var found = false
+            while given != 0 {
+                if fl_sym(given) == fl_struct_field && fl_text(src,lw_first[given]) == name { found = true }
+                given = lw_next[given]
+            }
+            if !found { fl_diag(2018,n); return }
+        }
+        field = lw_next[field]
+    }
+}
+
+// Literal arms cannot cover every integer or string. Without a wildcard
+// or a binding arm the match used to yield zero for the missing cases.
+func fl_pattern_bits(src: []u8,pat: u32,depth: u32) -> u32 {
+    if depth >= 64 { return 2 }
+    let sym = fl_sym(pat)
+    if sym == fl_or { return fl_pattern_bits(src,lw_first[pat],depth+1) | fl_pattern_bits(src,lw_last[pat],depth+1) }
+    if sym == g_sym_identifier || fl_text(src,pat) == "_" { return 2 }
+    if sym == fl_int || sym == fl_float || sym == g_sym_string_lit { return 1 }
+    return 0
+}
+func fl_literal_match(src: []u8,n: u32) {
+    var bits: u32 = 0
+    var arm = fl_child(n,fl_arm)
+    while arm != 0 && arm != lw_last[n] {
+        if fl_sym(arm) == fl_arm {
+            let one = fl_pattern_bits(src,lw_first[arm],0)
+            if one == 1 || fl_text(src,lw_next[lw_first[arm]]) != "if" { bits = bits | one }
+        }
+        arm = lw_next[arm]
+    }
+    if bits == 1 { fl_diag(2301,n) }
+}
+
+// An implicit integer conversion keeps every value of its source. A
+// narrower or differently signed target needs a cast.
+func fl_int_bits(name: str) -> u32 {
+    if name == "usize" { return 64 }
+    if name == "isize" { return 320 }
+    if name.len < 2 || (name[0] != 117 && name[0] != 105) { return 0 }
+    var bits: u32 = 0
+    for i in 1..name.len {
+        if name[i] < 48 || name[i] > 57 { return 0 }
+        bits = bits*10+((name[i]-48) as u32)
+    }
+    if bits != 8 && bits != 16 && bits != 32 && bits != 64 && bits != 128 { return 0 }
+    if name[0] == 105 { bits = bits+256 }
+    return bits
+}
+func fl_lossy(a: str,b: str) -> bool {
+    let wa = fl_int_bits(a)
+    let wb = fl_int_bits(b)
+    if wa == 0 || wb == 0 { return a == "f32" && b == "f64" }
+    let signedTarget = wa >= 256
+    let signedSource = wb >= 256
+    let na = wa & 255
+    let nb = wb & 255
+    if signedTarget == signedSource { return na < nb }
+    return !signedTarget || na <= nb
+}
+
+// Package variables and constants are not in the symbol table. Keep
+// their names for the checks that must tell them from locals.
+var fl_global: [4096]u32
+var fl_global_fixed: [4096]bool
+var fl_global_told: [4096]bool
+var fl_globals: usize
+var fl_slice_type: u32
+// A constant never changes. A @guarded variable is one whose accesses
+// the program serialises itself, for example with a channel token.
+func fl_package_names(src: []u8,di: u32,spec: u32) {
+    let fixed = ast_kind[di] == AST_DECL_CONST || fl_attr(src,di,"guarded") != AST_SYM_NONE
+    var ch = lw_first[ast_cst_node[di]]
+    while ch != 0 {
+        if fl_sym(ch) == safety_var_sym || fl_sym(ch) == spec {
+            if fl_globals == fl_global.len { g_sema_overflow = true; return }
+            fl_global[fl_globals] = lw_first[ch]
+            fl_global_fixed[fl_globals] = fixed
+            fl_global_told[fl_globals] = false
+            fl_globals = fl_globals+1
+        }
+        ch = lw_next[ch]
+    }
+}
+func fl_package_name(src: []u8,st: u32,en: u32) -> usize {
+    for i in 0..fl_globals {
+        let name = fl_global[i]
+        if ast_span_eq(src,lw_start[name],lw_start[name]+cst_size[name],st,en) { return i }
+    }
+    return fl_globals
+}
+
+// A payload read needs evidence that the optional holds a value. Facts
+// come from tests on has_val, is_some and is_none. A fact lasts until
+// its block ends or a store touches a name that it mentions.
+var fl_opt: u32
+var fl_known: [1024]u32
+var fl_known_count: usize
+var fl_lost: [1024]usize
+var fl_lost_node: [1024]u32
+var fl_lost_count: usize
+var fl_stmt: u32
+var fl_lhs: u32
+func fl_has_call(n: u32,depth: u32) -> bool {
+    if depth >= 64 || fl_sym(n) == g_ssym_call_expr { return true }
+    var ch = lw_first[n]
+    while ch != 0 {
+        if fl_has_call(ch,depth+1) { return true }
+        ch = lw_next[ch]
+    }
+    return false
+}
+func fl_learn(n: u32) {
+    if n == 0 || fl_known_count == fl_known.len || fl_has_call(n,0) { return }
+    fl_known[fl_known_count] = n
+    fl_known_count = fl_known_count+1
+}
+func fl_proved(src: []u8,n: u32) -> bool {
+    let want = fl_text(src,n)
+    for i in 0..fl_known_count {
+        if fl_known[i] != 0 && fl_text(src,fl_known[i]) == want { return true }
+    }
+    return false
+}
+func fl_mentions(text: str,word: str) -> bool {
+    if word.len == 0 { return false }
+    var i: usize = 0
+    while i+word.len <= text.len {
+        var same = (i == 0 || !asi_is_id_cont(text[i-1])) &&
+            (i+word.len == text.len || !asi_is_id_cont(text[i+word.len]))
+        var j: usize = 0
+        while same && j < word.len {
+            if text[i+j] != word[j] { same = false }
+            j = j+1
+        }
+        if same { return true }
+        i = i+1
+    }
+    return false
+}
+func fl_forget(src: []u8,name: u32) {
+    if fl_sym(name) != g_sym_identifier { return }
+    let word = fl_text(src,name)
+    for i in 0..fl_known_count {
+        if fl_known[i] == 0 || !fl_mentions(fl_text(src,fl_known[i]),word) { continue }
+        if fl_lost_count == fl_lost.len { g_sema_overflow = true; return }
+        fl_lost[fl_lost_count] = i
+        fl_lost_node[fl_lost_count] = fl_known[i]
+        fl_lost_count = fl_lost_count+1
+        fl_known[i] = 0
+    }
+}
+func fl_base(src: []u8,n: u32) -> u32 {
+    var base = n
+    while true {
+        let sym = fl_sym(base)
+        if sym == fl_paren { base = lw_next[lw_first[base]] }
+        else if sym == g_ssym_field_expr || sym == fl_index { base = lw_first[base] }
+        else if sym == safety_unary_sym && fl_text(src,lw_first[base]) == "*" { base = lw_last[base] }
+        else { break }
+    }
+    return base
+}
+// A loop body or a surviving branch can run before the next read. Forget
+// what any store inside it could change.
+func fl_forget_stores(src: []u8,n: u32,depth: u32) {
+    if n == 0 || fl_known_count == 0 { return }
+    if depth >= 128 { g_sema_overflow = true; return }
+    let sym = fl_sym(n)
+    if sym == safety_assign_sym { fl_forget(src,fl_base(src,lw_first[n])) }
+    if sym == safety_unary_sym && fl_text(src,lw_first[n]) == "&" && fl_text(src,lw_next[lw_first[n]]) == "mut" {
+        fl_forget(src,fl_base(src,lw_last[n]))
+    }
+    var ch = lw_first[n]
+    while ch != 0 {
+        fl_forget_stores(src,ch,depth+1)
+        ch = lw_next[ch]
+    }
+}
+func fl_facts(src: []u8,c: u32,truth: bool,depth: u32) {
+    if c == 0 || depth >= 64 { return }
+    let sym = fl_sym(c)
+    let first = lw_first[c]
+    if sym == fl_paren { fl_facts(src,lw_next[first],truth,depth+1); return }
+    if sym == safety_unary_sym {
+        if fl_text(src,first) == "!" { fl_facts(src,lw_last[c],!truth,depth+1) }
+        return
+    }
+    if sym == fl_binary {
+        let op = fl_text(src,lw_next[first])
+        if (op == "&&" && truth) || (op == "||" && !truth) {
+            fl_facts(src,first,truth,depth+1)
+            fl_facts(src,lw_last[c],truth,depth+1)
+        }
+        let word = fl_text(src,lw_last[c])
+        if (op == "==" || op == "!=") && (word == "true" || word == "false") {
+            fl_facts(src,first,truth == ((op == "==") == (word == "true")),depth+1)
+        }
+        return
+    }
+    if sym == g_ssym_field_expr {
+        if truth && fl_text(src,lw_last[c]) == "has_val" { fl_learn(first) }
+        return
+    }
+    if sym != g_ssym_call_expr { return }
+    var name = fl_text(src,first)
+    var subject = lw_next[lw_next[first]]
+    if fl_sym(first) == g_ssym_field_expr {
+        name = fl_text(src,lw_last[first])
+        subject = lw_first[first]
+    }
+    if (name == "is_some" && truth) || (name == "is_none" && !truth) { fl_learn(subject) }
+}
+// A store ends what was known about its target. A payload store keeps
+// the presence bit. Storing some(...) or has_val = true sets it.
+func fl_stored(src: []u8,target: u32,value: u32) {
+    let field = fl_sym(target) == g_ssym_field_expr
+    var owner: u32 = 0
+    if field { owner = lw_first[target] }
+    let payload = field && fl_text(src,lw_last[target]) == "val" && fl_proved(src,owner)
+    let present = field && fl_text(src,lw_last[target]) == "has_val" && fl_text(src,value) == "true"
+    fl_forget(src,fl_base(src,target))
+    if payload || present { fl_learn(owner) }
+    if fl_sym(value) == g_ssym_call_expr && fl_text(src,lw_first[value]) == "some" { fl_learn(target) }
+}
+
+// A print call resolves each {name} field when it is compiled. A name
+// that nothing declares used to print as zero.
+var fl_pat: [256]u32
+var fl_pat_count: usize
+func fl_patterns(n: u32,depth: u32) {
+    if n == 0 || depth >= 64 { return }
+    if fl_sym(n) == g_sym_identifier {
+        if fl_pat_count == fl_pat.len { g_sema_overflow = true; return }
+        fl_pat[fl_pat_count] = n
+        fl_pat_count = fl_pat_count+1
+        return
+    }
+    var ch = lw_first[n]
+    while ch != 0 {
+        fl_patterns(ch,depth+1)
+        ch = lw_next[ch]
+    }
+}
+func fl_span_in(src: []u8,n: u32,st: u32,en: u32,depth: u32) -> bool {
+    if n == 0 || depth >= 16 { return false }
+    if fl_sym(n) == g_sym_identifier { return ast_span_eq(src,lw_start[n],lw_start[n]+cst_size[n],st,en) }
+    var ch = lw_first[n]
+    while ch != 0 {
+        if fl_span_in(src,ch,st,en,depth+1) { return true }
+        ch = lw_next[ch]
+    }
+    return false
+}
+func fl_named(src: []u8,st: u32,en: u32) -> bool {
+    for i in 0..fl_count {
+        let name = fl_vars[i].name
+        if ast_span_eq(src,lw_start[name],lw_start[name]+cst_size[name],st,en) { return true }
+    }
+    for i in 0..fl_pat_count {
+        let name = fl_pat[i]
+        if ast_span_eq(src,lw_start[name],lw_start[name]+cst_size[name],st,en) { return true }
+    }
+    if fl_span_in(src,fl_child(ast_cst_node[fl_fn],g_ssym_type_params),st,en,0) { return true }
+    let word = src[st..en].as_str()
+    for i in 0..fl_import_count {
+        if fl_string(fl_imports[i]) == word { return true }
+    }
+    return fl_package_name(src,st,en) != fl_globals || sema_lookup(src,SEMA_NS_VALUE,st,en) != AST_SYM_NONE ||
+        sema_lookup(src,SEMA_NS_TYPE,st,en) != AST_SYM_NONE
+}
+func fl_format(src: []u8,lit: u32) {
+    let en = lw_start[lit]+cst_size[lit]
+    var p = lw_start[lit]
+    while p+1 < en {
+        let c = src[p+1]
+        if src[p] != 123 || !(c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { p = p+1; continue }
+        var q = p+1
+        while q < en && asi_is_id_cont(src[q]) { q = q+1 }
+        if q < en && (src[q] == 125 || src[q] == 46) && !fl_named(src,p+1,q) {
+            sema_push_diag(2002,SEMA_SEV_ERROR,p+1,fl_fn)
+        }
+        p = q
+    }
+}
+
+// A par branch that calls a function also runs the stores of that
+// function. Collect the package variables that each branch reaches,
+// directly or through local calls, and report a store that another
+// branch can see. Each variable is reported once, at an access that a
+// call reaches. Stores named in both branches are reported earlier.
+var fl_eff_name: [1024]u32
+var fl_eff_mode: [1024]u32
+var fl_eff_branch: [1024]u32
+var fl_eff_site: [1024]u32
+var fl_eff_count: usize
+var fl_eff_seen: [4096]u32
+var fl_eff_stamp: u32
+var fl_eff_local: [1024]u32
+var fl_eff_locals: usize
+var fl_eff_calls: u32
+var fl_eff_atomic: bool
+func fl_eff_add(src: []u8,name: u32,mode: u32,branch: u32,site: u32) {
+    let word = fl_text(src,name)
+    for i in 0..fl_eff_count {
+        if fl_eff_branch[i] == branch && (fl_eff_site[i] != 0) == (site != 0) && fl_text(src,fl_eff_name[i]) == word {
+            fl_eff_mode[i] = fl_eff_mode[i] | mode
+            return
+        }
+    }
+    if fl_eff_count == fl_eff_name.len { g_sema_overflow = true; return }
+    fl_eff_name[fl_eff_count] = name
+    fl_eff_mode[fl_eff_count] = mode
+    fl_eff_branch[fl_eff_count] = branch
+    fl_eff_site[fl_eff_count] = site
+    fl_eff_count = fl_eff_count+1
+}
+func fl_eff_hidden(src: []u8,n: u32,frame: usize,direct: bool) -> bool {
+    if direct && fl_find(src,n) != fl_count { return true }
+    let word = fl_text(src,n)
+    for i in frame..fl_eff_locals {
+        if fl_text(src,fl_eff_local[i]) == word { return true }
+    }
+    return false
+}
+func fl_eff_global(src: []u8,n: u32,frame: usize,direct: bool) -> bool {
+    if fl_sym(n) != g_sym_identifier { return false }
+    let id = fl_package_name(src,lw_start[n],lw_start[n]+cst_size[n])
+    return id != fl_globals && !fl_global_fixed[id] && !fl_eff_hidden(src,n,frame,direct)
+}
+func fl_eff_declare(name: u32) {
+    if name == 0 { return }
+    if fl_eff_locals == fl_eff_local.len { g_sema_overflow = true; return }
+    fl_eff_local[fl_eff_locals] = name
+    fl_eff_locals = fl_eff_locals+1
+}
+func fl_eff_names(n: u32,depth: u32) {
+    if n == 0 || depth >= 16 { return }
+    if fl_sym(n) == g_sym_identifier { fl_eff_declare(n); return }
+    var ch = lw_first[n]
+    while ch != 0 {
+        fl_eff_names(ch,depth+1)
+        ch = lw_next[ch]
+    }
+}
+func fl_effects(src: []u8,n: u32,branch: u32,site: u32,frame: usize,depth: u32) {
+    if n == 0 { return }
+    if depth >= 128 { g_sema_overflow = true; return }
+    let sym = fl_sym(n)
+    let first = lw_first[n]
+    let direct = site == 0
+    if sym == g_sym_identifier {
+        if fl_eff_global(src,n,frame,direct) { fl_eff_add(src,n,SAFETY_READ,branch,site) }
+        return
+    }
+    if sym == safety_var_sym {
+        fl_eff_declare(first)
+        fl_effects(src,fl_after(src,n,"="),branch,site,frame,depth+1)
+        return
+    }
+    if sym == g_ssym_field_expr { fl_effects(src,first,branch,site,frame,depth+1); return }
+    if sym == fl_struct_field { fl_effects(src,lw_last[n],branch,site,frame,depth+1); return }
+    if sym == fl_for || sym == fl_arm || sym == fl_alt_arm || sym == fl_lambda {
+        // A loop, pattern or closure binding hides a package variable.
+        var part = first
+        if sym == fl_for { part = lw_next[first] }
+        while part != 0 {
+            let word = fl_text(src,part)
+            if word == "in" || word == "=>" || word == "<-" || fl_sym(part) == g_sym_block { break }
+            fl_eff_names(part,0)
+            part = lw_next[part]
+        }
+    }
+    if sym == safety_assign_sym {
+        let base = fl_base(src,first)
+        if fl_eff_global(src,base,frame,direct) { fl_eff_add(src,base,SAFETY_WRITE,branch,site) }
+    }
+    if sym == safety_unary_sym && fl_text(src,first) == "&" {
+        let base = fl_base(src,lw_last[n])
+        if fl_eff_global(src,base,frame,direct) {
+            var mode = SAFETY_READ
+            if fl_text(src,lw_next[first]) == "mut" { mode = SAFETY_WRITE }
+            if fl_eff_atomic { mode = SAFETY_ATOMIC }
+            fl_eff_add(src,base,mode,branch,site)
+            return
+        }
+    }
+    if sym == g_ssym_call_expr {
+        let saved = fl_eff_atomic
+        fl_eff_atomic = fl_text(src,first).starts_with("atomic.")
+        var arg = lw_next[first]
+        while arg != 0 {
+            fl_effects(src,arg,branch,site,frame,depth+1)
+            arg = lw_next[arg]
+        }
+        fl_eff_atomic = saved
+        if fl_sym(first) != g_sym_identifier {
+            fl_effects(src,first,branch,site,frame,depth+1)
+            return
+        }
+        let di = fl_decl(src,first,SEMA_NS_VALUE)
+        if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_FN || fl_eff_hidden(src,first,frame,direct) { return }
+        if fl_eff_seen[di] == fl_eff_stamp || fl_eff_calls >= 64 { return }
+        fl_eff_seen[di] = fl_eff_stamp
+        var entry = site
+        if direct { entry = n }
+        let node = ast_cst_node[di]
+        let mark = fl_eff_locals
+        var p = lw_first[fl_child(node,g_sym_param_list)]
+        while p != 0 {
+            if fl_sym(p) == g_sym_param { fl_eff_declare(fl_child(p,g_sym_identifier)) }
+            p = lw_next[p]
+        }
+        fl_eff_calls = fl_eff_calls+1
+        fl_effects(src,fl_child(node,g_sym_block),branch,entry,mark,0)
+        fl_eff_calls = fl_eff_calls-1
+        fl_eff_locals = mark
+        return
+    }
+    var ch = first
+    while ch != 0 {
+        fl_effects(src,ch,branch,site,frame,depth+1)
+        ch = lw_next[ch]
+    }
+}
+func fl_par(src: []u8,n: u32) {
+    let body = fl_child(n,g_sym_block)
+    var item = lw_next[lw_first[body]]
+    var branch: u32 = 0
+    fl_eff_count = 0
+    fl_eff_locals = 0
+    fl_eff_calls = 0
+    fl_eff_atomic = false
+    while item != 0 && item != lw_last[body] {
+        branch = branch+1
+        fl_eff_stamp = fl_eff_stamp+1
+        fl_effects(src,item,branch,0,0,0)
+        item = lw_next[item]
+    }
+    for i in 0..fl_eff_count {
+        if fl_eff_site[i] == 0 { continue }
+        let a = fl_eff_mode[i]
+        for j in 0..fl_eff_count {
+            if fl_eff_branch[j] == fl_eff_branch[i] || (fl_eff_site[j] != 0 && fl_eff_branch[j] > fl_eff_branch[i]) { continue }
+            if fl_text(src,fl_eff_name[j]) != fl_text(src,fl_eff_name[i]) { continue }
+            let b = fl_eff_mode[j]
+            let clash = ((a & SAFETY_WRITE) != 0 && b != 0) || ((b & SAFETY_WRITE) != 0 && a != 0) ||
+                ((a & SAFETY_ATOMIC) != 0 && (b & SAFETY_READ) != 0) || ((b & SAFETY_ATOMIC) != 0 && (a & SAFETY_READ) != 0)
+            if !clash { continue }
+            let name = fl_eff_name[i]
+            let id = fl_package_name(src,lw_start[name],lw_start[name]+cst_size[name])
+            if id != fl_globals && !fl_global_told[id] {
+                fl_global_told[id] = true
+                fl_diag(3007,name)
+            }
+            break
+        }
+    }
+}
+
 func fl_param(src: []u8,n: u32) {
     let name = fl_child(n,g_sym_identifier)
     let ty = lw_last[n]
@@ -2610,6 +3220,11 @@ func fl_function(src: []u8,di: u32,n: u32,method: bool) {
     fl_returns = 0
     fl_capture = 0
     fl_iterator_arg = 0
+    fl_known_count = 0
+    fl_lost_count = 0
+    fl_pat_count = 0
+    fl_stmt = 0
+    fl_lhs = 0
     fl_exited = false
     fl_atomic = fl_attr(src,di,"atomic_step") != AST_SYM_NONE
     fl_realtime = fl_attr(src,di,"realtime") != AST_SYM_NONE
@@ -2638,6 +3253,7 @@ func fl_function(src: []u8,di: u32,n: u32,method: bool) {
     if !method { fl_contracts(src,di,n) }
     let _body = fl_visit(src,body,false)
     if !fl_exited { fl_finish(0) }
+    if fl_valued(src) && fl_falls(src,body,0) { fl_diag(2016,name) }
 }
 
 var fl_result: u32
@@ -2664,6 +3280,7 @@ func sema_flow(blob: []u8,src: []u8) {
     for i in 0..g_node_count { fl_guarded[i] = false; fl_part_slot[i] = 0; cost_target[i] = AST_SYM_NONE; cost_receiver[i] = 0 }
     fl_is_negative = 0
     fl_import_count = 0
+    fl_globals = 0
     fl_constant_count = 0
     fl_bases_used = 0
     fl_dimensions = 0
@@ -2706,10 +3323,30 @@ func sema_flow(blob: []u8,src: []u8) {
     fl_int = ast_find_sym(blob,"int_literal")
     fl_guard = ast_find_sym(blob,"guard_stmt")
     fl_struct_field = ast_find_sym(blob,"field_init")
+    fl_break = ast_find_sym(blob,"break_stmt")
+    fl_continue = ast_find_sym(blob,"continue_stmt")
+    fl_opt = ast_find_sym(blob,"optional_type")
+    fl_slice_type = ast_find_sym(blob,"slice_type")
+    fl_par_for = ast_find_sym(blob,"par_for_stmt")
+    fl_kind_count = 0
+    fl_kind(blob,"let_stmt")
+    fl_kind(blob,"var_stmt")
+    fl_kind(blob,"defer_stmt")
+    fl_kind(blob,"errdefer_stmt")
+    fl_kind(blob,"rfork_stmt")
+    fl_kind(blob,"mount_stmt")
+    fl_kind(blob,"bind_stmt")
+    fl_kind(blob,"for_stmt")
+    fl_kind(blob,"par_for_stmt")
+    fl_kind(blob,"guard_stmt")
+    fl_kind(blob,"par_expr")
+    fl_kind(blob,"assign_stmt")
+    fl_kind(blob,"send_stmt")
     for di in 0..g_ast_decl_count {
         fl_risk[di] = 0
         fl_decl_units[di] = 0
         fl_ret[di] = 0
+        fl_bang[di] = 0
         fl_cycle[di] = 0
         fl_trait_seen[di] = 0
         fl_trait[di] = 0
@@ -2732,6 +3369,7 @@ func sema_flow(blob: []u8,src: []u8) {
     }
     for di in 0..g_ast_decl_count {
         fl_prepare(src,di as u32)
+        if ast_kind[di] == AST_DECL_GLOBAL || ast_kind[di] == AST_DECL_CONST { fl_package_names(src,di as u32,constSpec) }
         if ast_kind[di] == AST_DECL_CONST || ast_kind[di] == AST_DECL_ALIAS {
             fl_fn = di as u32
             fl_decl_units[di] = fl_parse_unit(fl_argument(src,di as u32,"unit",""),ast_cst_node[di])
@@ -2785,7 +3423,7 @@ func fl_member(src: []u8,ty: u32,name: str) -> u32 {
     return 0
 }
 func fl_propagate(src: []u8,at: u32,ty: u32) {
-    if fl_sym(ty) == fl_error {
+    if fl_sym(ty) == fl_error || fl_text(src,ty) == "!" {
         if fl_sym(fl_result) == g_sym_err_union && fl_member(src,fl_result,"Errno") == 0 { fl_diag(3202,at) }
         return
     }
@@ -3019,8 +3657,10 @@ func fl_call(src: []u8,n: u32) -> FlowValue {
     var count: usize = 0
     var refs: usize = 0
     var literal = false
+    var head: u32 = 0
     while ch != 0 && ch != lw_last[n] {
         if fl_text(src,ch) != "," {
+            if count == 0 { head = ch }
             let previous = fl_iterator_arg
             if recv.iter && fl_stage(method) { fl_iterator_arg = ch }
             let v = fl_visit(src,ch,!fl_borrow(src,p))
@@ -3054,6 +3694,10 @@ func fl_call(src: []u8,n: u32) -> FlowValue {
     }
     cost_target[n] = callee
     fl_unsafe_call(src,n,text,callee)
+    if text == "assert" { fl_facts(src,head,true,0) }
+    if fl_sym(head) == g_sym_string_lit && (text == "println" || text == "print" || text == "eprintln" || text == "eprint") {
+        fl_format(src,head)
+    }
     if text.starts_with("simd.") || text == "mul_hi" || text == "mul_wide" {
         fl_vector_call(src,n,text,first.shape,second,last)
     }
@@ -3084,6 +3728,7 @@ func fl_call(src: []u8,n: u32) -> FlowValue {
     }
     if callee != AST_SYM_NONE {
         out = fl_value(src,fl_ret[callee])
+        if out.result == 0 { out.result = fl_bang[callee] }
         if fl_from[callee].size != 0 {
             if recv.owner != 0 { first = recv }
             if !fl_contains(fl_string(fl_from[callee]),fl_string(first.state)) || !fl_edge(src,first,fl_string(fl_to[callee])) { fl_diag(3103,n) }
@@ -3104,7 +3749,10 @@ func fl_branches(src: []u8,n: u32,take: bool) -> FlowValue {
     let isAlt = sym == fl_alt
     let arms = isAlt || sym == fl_match
     let outer = fl_racing
+    let direct = fl_stmt == n
+    var tested: u32 = 0
     var arm = fl_child(n,g_sym_block)
+    if loop { fl_forget_stores(src,arm,0) }
     var scan = fl_count
     var priorScan = false
     if sym == fl_for {
@@ -3125,11 +3773,15 @@ func fl_branches(src: []u8,n: u32,take: bool) -> FlowValue {
         } else {
             let subject = fl_visit(src,lw_next[lw_first[n]],false)
             fl_match_errors(src,n,subject.result)
-            if subject.result == 0 { fl_enum_match(src,n,subject.shape) }
+            if subject.result == 0 {
+                fl_enum_match(src,n,subject.shape)
+                fl_literal_match(src,n)
+            }
             arm = fl_child(n,fl_arm)
         }
     } else if !loop || sym == fl_while {
-        let cond = fl_visit(src,lw_next[lw_first[n]],false)
+        tested = lw_next[lw_first[n]]
+        let cond = fl_visit(src,tested,false)
         let ty = fl_scalar(src,cond.shape)
         if ty != "" && ty != "bool" && ty != "any" { fl_diag(2020,lw_next[lw_first[n]]) }
         if sym == fl_if && lw_next[arm] == 0 { implicit = true }
@@ -3143,6 +3795,12 @@ func fl_branches(src: []u8,n: u32,take: bool) -> FlowValue {
         fl_snap[start+count+i] = fl_vars[i].value
     }
     var joined = implicit
+    let block = arm
+    let known = fl_known_count
+    let lost = fl_lost_count
+    let bound = fl_pat_count
+    var leaves = false
+    var others = false
     while arm != 0 {
         for i in 0..count { fl_vars[i].value = fl_snap[start+i] }
         fl_exited = false
@@ -3156,7 +3814,9 @@ func fl_branches(src: []u8,n: u32,take: bool) -> FlowValue {
             if isAlt && fl_text(src,lw_next[lw_first[arm]]) == ":=" {
                 var local: FlowValue
                 fl_bind(lw_first[arm],local,false)
+                fl_forget(src,lw_first[arm])
             }
+            if !isAlt { fl_patterns(lw_first[arm],0) }
             if !isAlt && fl_text(src,lw_next[lw_first[arm]]) == "if" {
                 let _guard = fl_visit(src,lw_next[lw_next[lw_first[arm]]],false)
             }
@@ -3165,12 +3825,29 @@ func fl_branches(src: []u8,n: u32,take: bool) -> FlowValue {
             var binding = lw_next[lw_first[n]]
             while binding != 0 && fl_text(src,binding) != "in" {
                 var item: FlowValue
-                if fl_sym(binding) == g_sym_identifier { fl_bind(binding,item,false) }
+                if fl_sym(binding) == g_sym_identifier {
+                    fl_bind(binding,item,false)
+                    fl_forget(src,binding)
+                }
                 binding = lw_next[binding]
             }
         }
+        if tested != 0 {
+            if sym == fl_while { fl_facts(src,tested,true,0) }
+            else if sym == fl_guard { fl_facts(src,tested,false,0) }
+            else { fl_facts(src,tested,arm == block,0) }
+        }
         let branch = fl_visit(src,body,take)
         fl_count = count
+        if tested != 0 {
+            let stops = fl_exited || !fl_falls(src,body,0)
+            if arm == block { leaves = stops } else { others = stops }
+        }
+        fl_known_count = known
+        fl_pat_count = bound
+        for k in lost..fl_lost_count {
+            if fl_lost[k] < known { fl_known[fl_lost[k]] = fl_lost_node[k] }
+        }
         if !fl_exited {
             for i in 0..count {
                 let v = fl_vars[i].value
@@ -3194,6 +3871,19 @@ func fl_branches(src: []u8,n: u32,take: bool) -> FlowValue {
     fl_racing = outer
     for i in 0..count { fl_vars[i].value = fl_snap[start+count+i] }
     fl_saved = start
+    for k in lost..fl_lost_count {
+        if fl_lost[k] < known { fl_known[fl_lost[k]] = 0 }
+    }
+    if direct && tested != 0 {
+        if sym == fl_guard && leaves { fl_facts(src,tested,true,0) }
+        if sym == fl_if && leaves {
+            fl_facts(src,tested,false,0)
+            if lw_next[block] != 0 { fl_forget_stores(src,lw_next[lw_next[block]],0) }
+        } else if sym == fl_if && others {
+            fl_facts(src,tested,true,0)
+            fl_forget_stores(src,block,0)
+        }
+    }
     return out
 }
 
@@ -3241,15 +3931,18 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
     if sym == g_sym_block {
         let cleanup = fl_error_count
         let before = fl_count
+        let known = fl_known_count
         var item = lw_next[first]
         while item != 0 && item != lw_last[n] {
             fl_guard_div(src,item,lw_next[item])
+            fl_stmt = item
             out = fl_visit(src,item,lw_next[item] == lw_last[n])
             item = lw_next[item]
         }
         if !fl_exited { fl_finish(before) }
         fl_pop_errors(cleanup)
         fl_count = before
+        fl_known_count = known
         return out
     }
     if sym == fl_if { fl_guard_index(src,n) }
@@ -3259,6 +3952,7 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
     if sym == safety_var_sym {
         let ty = fl_after(src,n,":")
         let x = fl_after(src,n,"=")
+        if x == 0 && fl_no_zero(src,ty,0) { fl_diag(2018,first) }
         var v = fl_visit(src,x,true)
         if ty != 0 && x != 0 { fl_type_check(src,ty,v.shape,x) }
         if ty == 0 && fl_sym(x) == g_ssym_struct_literal {
@@ -3272,6 +3966,8 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
             if v.dim == 0 { v.dim = inferred }
         }
         fl_bind(first,v,false)
+        fl_forget(src,first)
+        if fl_sym(x) == g_ssym_call_expr && fl_text(src,lw_first[x]) == "some" { fl_learn(first) }
         return out
     }
     if sym == safety_assign_sym {
@@ -3281,19 +3977,39 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         if i < fl_racing { fl_diag(3105,n) }
         if i < fl_count && fl_iteration[i] { fl_diag(3306,n) }
         let v = fl_visit(src,lw_next[lw_next[first]],true)
-        if first == base && i < fl_count { fl_type_check(src,fl_vars[i].value.shape,v.shape,n) }
+        let shift = fl_text(src,lw_next[first]) == "<<=" || fl_text(src,lw_next[first]) == ">>="
+        if first == base && i < fl_count && !shift { fl_type_check(src,fl_vars[i].value.shape,v.shape,n) }
         if first != base || fl_text(src,lw_next[first]) != "=" {
             let savedStore = fl_store
+            let target = fl_lhs
             fl_store = base
+            if fl_text(src,lw_next[first]) == "=" { fl_lhs = first }
             let _read = fl_visit(src,first,false)
+            fl_lhs = target
             fl_store = savedStore
         } else if i < fl_count && fl_vars[i].value.owner != 0 {
             if !fl_vars[i].value.moved { fl_diag(3101,first) }
             if v.owner != 0 { fl_vars[i].value = v }
         }
+        fl_stored(src,first,lw_next[lw_next[first]])
         return out
     }
     if sym == fl_paren { return fl_visit(src,lw_next[first],take) }
+    if sym == fl_index {
+        let base = fl_visit(src,first,false)
+        var part = lw_next[first]
+        while part != 0 {
+            if fl_sym(part) == g_sym_identifier || lw_first[part] != 0 {
+                let _position = fl_visit(src,part,false)
+            }
+            part = lw_next[part]
+        }
+        var holder = base.shape
+        if fl_sym(holder) == fl_ref { holder = lw_last[holder] }
+        out.shape = n
+        if fl_sym(holder) == fl_array_type || fl_sym(holder) == fl_slice_type { out.shape = lw_last[holder] }
+        return out
+    }
     // Preserve the type of a qualified enum value through let bindings.
     // A local with the same spelling still takes precedence over a type.
     if (sym == g_ssym_field_expr || sym == g_ssym_scoped_ident) &&
@@ -3307,6 +4023,15 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
     }
     if sym == g_ssym_field_expr {
         let base = fl_visit(src,first,false)
+        var holder = base.shape
+        if fl_sym(holder) == fl_ref { holder = lw_last[holder] }
+        if fl_sym(holder) == fl_opt {
+            if fl_text(src,lw_last[n]) == "val" {
+                if n != fl_lhs && !fl_proved(src,first) { fl_diag(2017,n) }
+                out.shape = lw_last[holder]
+            }
+            return out
+        }
         let decl = fl_lookup_type(src,base.shape)
         let ty = fl_field(src,decl,lw_last[n])
         if fl_sym(ty) == fl_ref { fl_ref_field[n] = true }
@@ -3323,11 +4048,12 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
             }
             ch = lw_next[ch]
         }
+        fl_require_fields(src,n)
         return fl_value(src,first)
     }
     if sym == fl_expr_stmt {
         let v = fl_visit(src,first,false)
-        if fl_sym(v.result) == g_sym_err_union { fl_diag(3203,first) }
+        if v.result != 0 { fl_diag(3203,first) }
         if fl_sym(first) != g_sym_identifier { fl_obligation(v,false,first) }
         return out
     }
@@ -3363,6 +4089,10 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         else { fl_finish(fl_returns) }
         fl_exited = true
         return out
+    }
+    if sym == safety_par_sym { fl_par(src,n) }
+    if sym == safety_unary_sym && fl_text(src,first) == "&" && fl_text(src,lw_next[first]) == "mut" {
+        fl_forget(src,fl_base(src,lw_last[n]))
     }
     out.shape = n
     var ch = first
@@ -3615,6 +4345,7 @@ func fl_type_check(src: []u8,ty: u32,x: u32,site: u32) {
     if a == "bool" || b == "bool" || a == "str" || b == "str" {
         fl_diag(2015,site)
     } else if fl_unit(a) && fl_unit(b) { fl_diag(2101,site) }
+    else if fl_lossy(a,b) { fl_diag(2402,site) }
 }
 func fl_lookup_type(src: []u8,shape: u32) -> u32 {
     var ty = shape
@@ -3744,9 +4475,13 @@ func fl_vec_lanes(src: []u8,ty: u32) -> u64 {
     return safety_amount(src,ChildSpan.{sym:fl_int,st:lw_start[count],en:lw_start[count]+cst_size[count]})
 }
 func fl_bin(src: []u8,n: u32) -> FlowValue {
-    let a = fl_visit(src,lw_first[n],false)
-    let b = fl_visit(src,lw_last[n],false)
     let op = fl_text(src,lw_next[lw_first[n]])
+    let a = fl_visit(src,lw_first[n],false)
+    let known = fl_known_count
+    if op == "&&" { fl_facts(src,lw_first[n],true,0) }
+    if op == "||" { fl_facts(src,lw_first[n],false,0) }
+    let b = fl_visit(src,lw_last[n],false)
+    fl_known_count = known
     let x = fl_scalar(src,a.shape)
     let y = fl_scalar(src,b.shape)
     if (fl_unit(x) || fl_unit(y)) && x != "" && y != "" {
@@ -3758,7 +4493,11 @@ func fl_bin(src: []u8,n: u32) -> FlowValue {
     }
     var out: FlowValue
     out.dim = fl_product(a.dim,b.dim,op,n)
-    if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" { out.shape = a.shape }
+    if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
+        // The result has the operand type that can hold the other one.
+        out.shape = a.shape
+        if x == "" || (y != "" && fl_lossy(x,y)) { out.shape = b.shape }
+    }
     return out
 }
 func fl_vector_call(src: []u8,n: u32,name: str,first: u32,second: u32,last: u32) {

@@ -573,7 +573,10 @@ and needs no C library. Try the line counter on Linux AMD64.
 `print`, `println` and `eprintln` accept `{}` placeholders for strings,
 booleans and integers. String lengths and indices count bytes. An argument
 past the end of the argument list yields an empty string. An invalid
-index or slice exits with status 70.
+index or slice exits with status 70. The self-hosted compiler first writes
+the cause to standard error, for example `wc.kd:9: index out of range`.
+See "Messages from a failed check at runtime" in
+[`kudac/standalone/README.md`](../kudac/standalone/README.md).
 
 Triple-quoted strings take their indentation from the closing line.
 Each nonblank line must begin with the same spaces and tabs. The compiler

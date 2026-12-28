@@ -5,6 +5,26 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- The self-hosted compiler rejects eight ways a program could read zero or drop a failure without saying so. See "Rules that reject a silent zero" in `kudac/standalone/README.md` and section 3.5 of `docs/SPEC.md`.
+  - `KD3203` now covers a discarded `-> !T` or bare `!` result.
+  - `KD2016` reports a function that can end without returning its declared value.
+  - `KD2018` reports a declaration with no initializer whose type has no zero value.
+  - `KD2301` now covers a `match` on literals with no default arm.
+  - `KD2402` now covers an implicit integer conversion that can lose values.
+  - `KD2017` reports a read of `.val` with no presence test in force.
+  - `KD2002` now covers an unknown `{name}` field in a print call.
+  - `KD3007` now follows calls from `par` branches to package variables. `@guarded` marks a variable that the program serializes itself.
+- A diagnostic line from the self-hosted `check`, `build`, `run`, `lint` and `verify` now ends with a message, for example `m.kd:4:5: KD2402 at byte 77: implicit conversion can lose values: add a cast`. `--json` output is unchanged.
+- A program built by the self-hosted compiler writes the cause to standard error when an `assert`, a bounds check or an integer division by zero fails, for example `calc.kd:4: assertion failed: Add(2, 2) == 5`. Exit statuses are unchanged. Linux/arm64 package builds still stop without a message. See "Messages from a failed check at runtime" in `kudac/standalone/README.md`.
+
+### Added
+
+- `kuda lint --strict` in the self-hosted toolchain reports three one-spelling rules: `KD7015` (`x = x + y`), `KD7016` (`module` as the package clause) and `KD7017` (`{name}` in a string outside a print call). Plain `kuda lint` is unchanged.
+
 ## [0.14.0] - 2026-12-27
 
 Go-style module-path imports, `std/http` standard library module (clean Go:Kuda :: GoSX:Shimu boundary), canonical grouped `import (...)` formatting, and C23/`kudac` compiler fixes.

@@ -95,6 +95,37 @@ Lint findings carry a `location` object. Contract counterexamples include
 file-local `locations` alongside their combined `offsets`. The existing
 `sources` array gives the start of each file in a combined package.
 
+Without `--json`, each diagnostic line gives the file, line and column,
+the code and its byte offset, and then says what is wrong:
+
+~~~text
+kudac: sema failed (1 errors)
+storage/mvcc.kd:58:5: KD3203 at byte 1764: fallible result discarded: handle it, propagate it with ?, or bind it with let _ =
+~~~
+
+A code with no entry in the message table prints without the last part.
+
+Use `lint --strict` to also ask for one spelling where Kuda accepts several:
+
+~~~sh
+./bin/kuda lint --strict kudac/standalone/scan.kd
+~~~
+
+- `KD7015`: write `x += y`, not `x = x + y`. The rule covers `+ - * / % | & ^`,
+  and `<<` and `>>` when the count is a plain decimal literal. It skips a target
+  that makes a call, because `a[next()] += 1` calls `next` once and
+  `a[next()] = a[next()] + 1` calls it twice. It also skips
+  `x = x * 2 + 1`, which groups as `(x * 2) + 1`.
+- `KD7016`: write `pkg name`, not `module name`. `check` accepts both, but the
+  native package compiler accepts only `pkg`.
+- `KD7017`: `"{name}"` is filled in only when a print call takes the string.
+  Anywhere else the braces stay in the text. The rule reports a string only when
+  `name` is a parameter or local in scope, so `"{}"`, `"{{name}}"` and
+  `"{unknown}"` pass.
+
+With `--strict`, a finding makes the command exit with status 1, as for the
+other rules. Plain `lint` reports the same findings as before.
+
 The bounds and division probes try zero-valued arguments and empty slices.
 They follow short-circuit operators, guards and direct calls that propagate
 an entry length check with `?`. An assertion that stops this input increments
@@ -170,8 +201,11 @@ volatile load. It cannot authorize a raw pointer dereference.
 The checker, verifier and package build share safety checks. KD3006
 compares literal arena capacities and nested parallel groups with the
 declared limits. KD3007 detects conflicting direct access to a captured
-name across branches, including mixed atomic and ordinary access. These
-checks do not establish race freedom through aliases or function calls.
+name across branches, including mixed atomic and ordinary access. It
+also follows direct calls within the package to package variables, as
+described in "Rules that reject a silent zero". These checks do not
+establish race freedom through aliases, methods, function values or other
+packages.
 An arena with an unevaluated capacity fails a declared arena budget.
 
 The native tools report KD8003 when the source estimate for
@@ -190,6 +224,113 @@ trusted maximum per loop. A recursive call requires an explicit
 `@stack_bound(128B)` for a stack estimate. Recursion still has no proven
 step bound. These annotations are assumptions, with no runtime enforcement.
 Steps do not measure elapsed time or machine instructions.
+
+### Rules that reject a silent zero
+
+Each rule below rejects a program that used to compile and then read
+zero or drop a failure. `check`, `verify` and `build` apply them to each
+function in a package.
+
+| Code | The checker rejects | Write this instead |
+|---|---|---|
+| KD3203 | A call that can fail, used as a statement. This covers `-> !T` and bare `!` functions as well as typed unions. | Propagate with `?`, handle the result, or bind it with `let _ = call()`. |
+| KD2016 | A function that declares a value and can reach its closing brace. | End each path with `return`, `fail` or a tail value. |
+| KD2018 | A declaration with no initializer whose type has no zero value. A record literal must also supply each field of such a type. | Give an initializer. |
+| KD2301 | A `match` on integer, float or string literals with no `_` arm and no binding arm. | Add a default arm. |
+| KD2402 | An implicit integer conversion that can lose values, and `f64` to `f32`. | Cast with `as`. |
+| KD2017 | A read of `.val` on an optional with no presence test in force. | Test `has_val`, `is_some()` or `is_none()` first, or use `??` or `unwrap_or`. |
+| KD2002 | A `{name}` field in a `print`, `println`, `eprint` or `eprintln` format that names nothing in scope. | Correct the name. |
+| KD3007 | A package variable that one `par` branch stores and another branch reads or stores, when a function that the branch calls makes either access. | Use `atomic` operations, send the state through a channel, or mark the variable `@guarded`. |
+
+For KD2016, a `while true` loop with no `break` does not reach the
+closing brace. A call to `os.exit`, `panic`, `abort` or `unreachable`
+ends a path.
+
+For KD2018, a type has no zero value when it is a reference, a record
+with a field of such a type and no default, an array of such a type, or
+an enum whose explicit discriminants all differ from zero. The rule
+covers declarations inside functions. It does not cover package
+variables.
+
+For KD2402, an integer converts implicitly to a type of the same
+signedness that is at least as wide, and an unsigned integer converts to
+a wider signed type. The checker treats `usize` and `isize` as 64 bits.
+It applies the rule to initializers, assignments, arguments, record
+fields and returns when it knows both types. An unsuffixed literal takes
+the type of its context.
+
+For KD2017, a presence test is in force in these places:
+
+- the body of an `if` or a `while` that tests it,
+- the statements after a `guard` on it, and after an `if` whose taken
+  branch ends with `return`, `fail`, `break` or `continue`,
+- the right operand of `&&` after the test, or of `||` after its negation,
+- the statements after `assert(x.has_val)`,
+- the statements after a store of `some(...)` or of `has_val = true`.
+
+A store to a name in the tested expression ends the test. Taking `&mut`
+of that name also ends it. A loop ends the tests that its body can
+change. The tested expression cannot contain a call, so bind a call
+result to a local first. The checker knows that a value is optional from
+a declared type, a parameter, a record field, an array or slice element,
+or the result of a function in the same package. It does not know the
+result type of a function in another package. State the type in the
+declaration to have such a result checked:
+
+~~~kuda
+let port: ?u64 = text.ParseU64(arg)
+guard port.has_val else { return 2 }
+listen(port.val)
+~~~
+
+For KD3007, the checker follows direct calls to functions in the same
+package to any depth. It reports each variable once, at an access that a
+call reaches. It does not follow methods, function values or calls into
+other packages. It does not see a store through a pointer or a slice
+that a branch passes to a function. `@guarded` on a `var` declaration states that
+the program serializes access itself, for example with a channel that
+holds one token. The checker then accepts access to that variable
+through calls. It does not verify the statement. A branch that names the
+variable directly is still checked.
+
+~~~kuda
+@guarded
+var sessions: [64]Session
+~~~
+
+The frozen Go compiler does not apply the rules in this section.
+
+### Messages from a failed check at runtime
+
+A failed `assert`, an index or slice out of range, and an integer division
+or remainder by zero write one line to standard error before the program
+stops. The exit status is the same as before: 70, or the CPU's own fault
+for a division in a single-file build.
+
+~~~text
+calc.kd:4: assertion failed: Add(2, 2) == 5
+calc.kd:9: index out of range
+calc.kd:12: slice bounds out of range
+calc.kd:15: division by zero
+~~~
+
+- On Linux/amd64, `run` and `build -o` print the file and the line. The file is relative to
+  the folder that holds `kuda.toml`. Without a manifest it is the last
+  folder and the file name, so the image does not depend on where the
+  checkout lives.
+- The single-file driver (`build --target=native --platform=... in.kd out`)
+  prints `line N:` for an assert and no location for the other checks.
+- A stack overflow in a fiber prints `stack overflow`. A worker thread that
+  cannot start prints `cannot start a worker thread`.
+- A program with no check carries no message text. A division by a literal
+  from 1 through 127 has no zero check.
+- The harness from `test --emit-harness` prints the failed condition of each
+  test before its `FAIL` line.
+
+These cases still stop without a message: a `fail` or `?` that leaves
+`main`, which sets only the exit status; every failed check in a
+Linux/arm64 package build; and in the single-file driver 128-bit
+arithmetic, checked arithmetic and float casts.
 
 ## Count calls and loop iterations
 
