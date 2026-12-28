@@ -1,0 +1,1444 @@
+pkg main
+
+// Wave 5 pure-Kuda CLI commands: get, api, init, new, explain, explain-error,
+// doctor, and web-build. Uses only the standalone runtime and static .bss slabs.
+
+var tl_out: [65536]u8
+var tl_buf: [65536]u8
+var tl_path_a: [4096]u8
+var tl_path_b: [4096]u8
+var tl_path_c: [4096]u8
+var tl_path_d: [4096]u8
+var tl_url_buf: [2048]u8
+var tl_hdr_buf: [1024]u8
+var tl_priv_buf: [2048]u8
+var tl_cache_buf: [1024]u8
+
+func tl_put(dst: []mut u8, at: usize, s: str) -> usize {
+    var n = at
+    for i in 0..s.len {
+        if n >= dst.len { break }
+        dst[n] = s[i]
+        n = n + 1
+    }
+    return n
+}
+func tl_put_bytes(dst: []mut u8, at: usize, s: []u8) -> usize {
+    var n = at
+    for i in 0..s.len {
+        if n >= dst.len { break }
+        dst[n] = s[i]
+        n = n + 1
+    }
+    return n
+}
+func tl_put_byte(dst: []mut u8, at: usize, b: u8) -> usize {
+    if at >= dst.len { return at }
+    dst[at] = b
+    return at + 1
+}
+func tl_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b + 32u8 }
+    return b
+}
+func tl_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { return b - 32u8 }
+    return b
+}
+func tl_eq_ci(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if tl_lower_byte(a[i]) != tl_lower_byte(b[i]) { return false }
+    }
+    return true
+}
+func tl_contains_ci(hay: str, needle: str) -> bool {
+    if needle.len == 0 { return true }
+    if needle.len > hay.len { return false }
+    let lim = hay.len - needle.len + 1
+    for i in 0..lim {
+        var matched = true
+        for j in 0..needle.len {
+            if tl_lower_byte(hay[i + j]) != tl_lower_byte(needle[j]) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    return false
+}
+func tl_trim(s: []u8) -> []u8 {
+    var a: usize = 0
+    var b = s.len
+    while a < b && (s[a] == 32u8 || s[a] == 9u8 || s[a] == 13u8) { a = a + 1 }
+    while b > a && (s[b - 1] == 32u8 || s[b - 1] == 9u8 || s[b - 1] == 13u8) { b = b - 1 }
+    return s[a..b]
+}
+func tl_trim_str(s: str) -> str {
+    return tl_trim(s.bytes()).as_str()
+}
+func tl_find_byte(s: []u8, target: u8) -> usize {
+    for i in 0..s.len {
+        if s[i] == target { return i }
+    }
+    return s.len
+}
+func tl_last_byte(s: []u8, target: u8) -> usize {
+    var i = s.len
+    while i > 0 {
+        i = i - 1
+        if s[i] == target { return i }
+    }
+    return s.len
+}
+func tl_find_sub(hay: []u8, needle: []u8) -> usize {
+    if needle.len == 0 || hay.len < needle.len { return hay.len }
+    let lim = hay.len - needle.len + 1
+    for i in 0..lim {
+        var ok = true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return i }
+    }
+    return hay.len
+}
+func tl_basename(path: str) -> str {
+    var p = path
+    while p.len > 1 && p[p.len - 1] == 47u8 { p = str.slice(p, 0, p.len - 1) }
+    let slash = tl_last_byte(p.bytes(), 47u8)
+    if slash >= p.len { return p }
+    return str.slice(p, slash + 1, p.len)
+}
+func tl_sanitize_name(raw: str) -> str {
+    var n: usize = 0
+    for i in 0..raw.len {
+        let c = raw[i]
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8
+        if ok && n < tl_path_d.len {
+            tl_path_d[n] = c
+            n = n + 1
+        }
+    }
+    if n == 0 { return "app" }
+    return tl_path_d[0..n].as_str()
+}
+func tl_print_json_str(s: str) uses /io/stdout:wo {
+    print("\"")
+    for i in 0..s.len {
+        let c = s[i]
+        if c == 34u8 { print("\\\"") }
+        else if c == 92u8 { print("\\\\") }
+        else if c == 10u8 { print("\\n") }
+        else if c == 13u8 { print("\\r") }
+        else if c == 9u8 { print("\\t") }
+        else if c >= 32u8 { print("{}", str.slice(s, i, i + 1)) }
+    }
+    print("\"")
+}
+func tl_cache_root() -> str uses /env:ro {
+    let c = os.env("KUDA_MOD_CACHE") ?? ""
+    if c.len > 0 {
+        let n = tl_put(tl_cache_buf, 0, c)
+        return tl_cache_buf[0..n].as_str()
+    }
+    let xdg = os.env("XDG_CACHE_HOME") ?? ""
+    if xdg.len > 0 {
+        var n = tl_put(tl_cache_buf, 0, xdg)
+        n = tl_put(tl_cache_buf, n, "/kuda/mod")
+        return tl_cache_buf[0..n].as_str()
+    }
+    let home = os.env("HOME") ?? ""
+    if home.len > 0 {
+        var n = tl_put(tl_cache_buf, 0, home)
+        n = tl_put(tl_cache_buf, n, "/.cache/kuda/mod")
+        return tl_cache_buf[0..n].as_str()
+    }
+    return ".kuda/mod"
+}
+func tl_read_file_into(path: str, mut dst: []mut u8) -> !usize uses /fs:ro {
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)?
+    if sz > dst.len { fail 28 }
+    var off: usize = 0
+    while off < sz {
+        let r = fs.pread(fd, off, dst[off..sz])?
+        if r == 0 { fail 5 }
+        off = off + r
+    }
+    return off
+}
+func tl_run(bin: str, args: []str, timeoutMs: i32, mut outLen: &mut usize) -> i32 uses /proc:exec {
+    *outLen = 0
+    let r = proc.run(bin, args, b"", tl_out, outLen, timeoutMs)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+func tl_git_version(mut buf: []mut u8) -> str uses /proc:exec {
+    var outLen: usize = 0
+    let args: [2]str = ["git", "--version"]
+    let rc = tl_run("/usr/bin/env", args, 10000, &mut outLen)
+    if rc != 0 || outLen == 0 { return "" }
+    var end = outLen
+    while end > 0 && (tl_out[end - 1] == 10u8 || tl_out[end - 1] == 13u8 || tl_out[end - 1] == 32u8 || tl_out[end - 1] == 9u8) {
+        end = end - 1
+    }
+    let line = tl_trim(tl_out[0..end]).as_str()
+    let n = tl_put(buf, 0, line)
+    return buf[0..n].as_str()
+}
+func tl_has_dotdot(s: str) -> bool {
+    var st: usize = 0
+    for i in 0..s.len + 1 {
+        if i < s.len && s[i] != 47u8 { continue }
+        if str.slice(s, st, i) == ".." { return true }
+        st = i + 1
+    }
+    return false
+}
+func tl_is_dir(path: str) -> bool uses /fs:rw {
+    var id: [2]usize
+    return fs.identity(path, id) == 4
+}
+func tl_remove_tree(path: str) uses /proc:exec {
+    var outLen: usize = 0
+    let rmArgs: [4]str = ["rm", "-rf", "--", path]
+    let _ = tl_run("/usr/bin/env", rmArgs, 30000, &mut outLen)
+}
+func tl_extract_priv_list(manifest: []u8, mut out: []mut u8) -> usize {
+    var sec: usize = 0
+    var p: usize = 0
+    var wp: usize = 0
+    while p < manifest.len {
+        let ls = p
+        while p < manifest.len && manifest[p] != 10u8 { p = p + 1 }
+        let line = tl_trim(manifest[ls..p])
+        if p < manifest.len { p = p + 1 }
+        if line.len == 0 || line[0] == 35u8 { continue }
+        if line[0] == 91u8 {
+            if line.as_str() == "[modules]" { sec = 1 } else { sec = 0 }
+            continue
+        }
+        if sec == 1 && line.as_str().starts_with("private") {
+            let lb = tl_find_byte(line, 91u8)
+            let rb = tl_find_byte(line, 93u8)
+            if lb < rb && rb < line.len {
+                var i = lb + 1
+                while i < rb {
+                    if line[i] == 34u8 {
+                        let s = i + 1
+                        var e = s
+                        while e < rb && line[e] != 34u8 { e = e + 1 }
+                        if wp > 0 { wp = tl_put_byte(out, wp, 44u8) }
+                        wp = tl_put_bytes(out, wp, line[s..e])
+                        i = e + 1
+                    } else {
+                        i = i + 1
+                    }
+                }
+            }
+        }
+    }
+    return wp
+}
+func tl_glob_prefix(pat: []u8, mod: []u8) -> bool {
+    let p = tl_trim(pat)
+    if p.len == 0 { return false }
+    if p[p.len - 1] == 42u8 {
+        let pre = p[0..p.len - 1].as_str()
+        return mod.as_str().starts_with(pre)
+    }
+    let ps = p.as_str()
+    let ms = mod.as_str()
+    return ms == ps || (ms.starts_with(ps) && ms.len > ps.len && mod[ps.len] == 47u8)
+}
+func tl_csv_matches(csv: []u8, mod: []u8) -> bool {
+    var p: usize = 0
+    while p < csv.len {
+        var e = p
+        while e < csv.len && csv[e] != 44u8 { e = e + 1 }
+        if tl_glob_prefix(csv[p..e], mod) { return true }
+        p = e + 1
+    }
+    return false
+}
+func tl_has_ssh_key() -> bool uses /env:ro, /fs:ro {
+    let sock = os.env("SSH_AUTH_SOCK") ?? ""
+    if sock.len > 0 { return true }
+    let home = os.env("HOME") ?? ""
+    if home.len == 0 { return false }
+    var n = tl_put(tl_path_d, 0, home)
+    n = tl_put(tl_path_d, n, "/.ssh/id_ed25519")
+    if fs.exists(tl_path_d[0..n].as_str()) { return true }
+    n = tl_put(tl_path_d, 0, home)
+    n = tl_put(tl_path_d, n, "/.ssh/id_rsa")
+    return fs.exists(tl_path_d[0..n].as_str())
+}
+func tl_git_token() -> str uses /env:ro {
+    let t1 = os.env("KUDA_GIT_TOKEN") ?? ""
+    if t1.len > 0 { return t1 }
+    let t2 = os.env("GITHUB_TOKEN") ?? ""
+    if t2.len > 0 { return t2 }
+    return os.env("GH_TOKEN") ?? ""
+}
+func tl_repo_url(mod: str, isPriv: bool, overrideURL: str) -> str uses /env:ro, /fs:ro {
+    if overrideURL.len > 0 {
+        let n = tl_put(tl_url_buf, 0, overrideURL)
+        return tl_url_buf[0..n].as_str()
+    }
+    if mod.starts_with("file://") || mod.starts_with("/") || mod.starts_with("https://") || mod.starts_with("http://") || mod.starts_with("ssh://") || mod.starts_with("git@") {
+        let n = tl_put(tl_url_buf, 0, mod)
+        return tl_url_buf[0..n].as_str()
+    }
+    let slash = tl_find_byte(mod.bytes(), 47u8)
+    if slash >= mod.len { return "" }
+    let host = str.slice(mod, 0, slash)
+    let rest = str.slice(mod, slash + 1, mod.len)
+    if isPriv && tl_has_ssh_key() && tl_git_token().len == 0 {
+        var n = tl_put(tl_url_buf, 0, "git@")
+        n = tl_put(tl_url_buf, n, host)
+        n = tl_put_byte(tl_url_buf, n, 58u8)
+        n = tl_put(tl_url_buf, n, rest)
+        if !rest.ends_with(".git") { n = tl_put(tl_url_buf, n, ".git") }
+        return tl_url_buf[0..n].as_str()
+    }
+    var n = tl_put(tl_url_buf, 0, "https://")
+    n = tl_put(tl_url_buf, n, mod)
+    if !mod.ends_with(".git") { n = tl_put(tl_url_buf, n, ".git") }
+    return tl_url_buf[0..n].as_str()
+}
+func tl_fetch_one(mod: str, ver: str, forcePriv: bool, overrideURL: str, privList: []u8) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    if mod.len == 0 || ver.len == 0 {
+        eprintln("kuda get: expected <module>@<version>")
+        return 2
+    }
+    if tl_has_dotdot(mod) || tl_has_dotdot(ver) || str.contains(ver, "/") {
+        eprintln("kuda get: invalid module or version path: {}@{}", mod, ver)
+        return 2
+    }
+    let envPriv = os.env("KUDA_PRIVATE") ?? ""
+    let goPriv = os.env("GOPRIVATE") ?? ""
+    let mb = mod.bytes()
+    let isPriv = forcePriv || tl_csv_matches(privList, mb) || tl_csv_matches(envPriv.bytes(), mb) || tl_csv_matches(goPriv.bytes(), mb)
+
+    let rootDir = tl_cache_root()
+    if rootDir.len + mod.len + ver.len + 32 >= tl_path_a.len {
+        eprintln("kuda get: cache path too long")
+        return 1
+    }
+    var dn = tl_put(tl_path_a, 0, rootDir)
+    if isPriv { dn = tl_put(tl_path_a, dn, "/private") }
+    dn = tl_put_byte(tl_path_a, dn, 47u8)
+    dn = tl_put(tl_path_a, dn, mod)
+    dn = tl_put_byte(tl_path_a, dn, 64u8)
+    dn = tl_put(tl_path_a, dn, ver)
+    let dest = tl_path_a[0..dn].as_str()
+    if fs.exists(dest) {
+        println("cached: {}@{} ({})", mod, ver, dest)
+        return 0
+    }
+
+    var gitVerBuf: [256]u8
+    if tl_git_version(gitVerBuf) == "" {
+        eprintln("kuda get: git is not available on PATH")
+        return 1
+    }
+
+    let url = tl_repo_url(mod, isPriv, overrideURL)
+    if url == "" {
+        eprintln("kuda get: cannot resolve repository URL for {}", mod)
+        return 1
+    }
+
+    let parentEnd = tl_last_byte(tl_path_a[0..dn], 47u8)
+    if parentEnd == dn {
+        eprintln("kuda get: invalid cache directory for {}", dest)
+        return 1
+    }
+    let mk = fs.mkdir_all(tl_path_a[0..parentEnd].as_str())
+    if mk.err != 0 {
+        eprintln("kuda get: cannot create cache directory {} (error {})", tl_path_a[0..parentEnd].as_str(), mk.err)
+        return 1
+    }
+
+    var tn = tl_put(tl_path_b, 0, dest)
+    tn = tl_put(tl_path_b, tn, ".tmp-")
+    tn = tl_put(tl_path_b, tn, numberText(os.pid()))
+    let tmpDest = tl_path_b[0..tn].as_str()
+    tl_remove_tree(tmpDest)
+
+    let tok = tl_git_token()
+    var outLen: usize = 0
+    var rc: i32 = 0
+    if isPriv && tok.len > 0 && url.starts_with("https://") {
+        var hn = tl_put(tl_hdr_buf, 0, "http.extraheader=AUTHORIZATION: Bearer ")
+        hn = tl_put(tl_hdr_buf, hn, tok)
+        let args: [12]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-c", tl_hdr_buf[0..hn].as_str(), "clone", "--depth", "1", "--branch", ver, url, tmpDest]
+        rc = tl_run("/usr/bin/env", args, 120000, &mut outLen)
+    } else {
+        let args: [10]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "clone", "--depth", "1", "--branch", ver, url, tmpDest]
+        rc = tl_run("/usr/bin/env", args, 120000, &mut outLen)
+    }
+    if rc != 0 {
+        tl_remove_tree(tmpDest)
+        eprintln("kuda get: git clone failed (rc={}) for {}@{} from {}", rc, mod, ver, url)
+        if outLen > 0 {
+            var end = outLen
+            while end > 0 && (tl_out[end - 1] == 10u8 || tl_out[end - 1] == 13u8) { end = end - 1 }
+            eprintln("{}", tl_out[0..end].as_str())
+        }
+        return 1
+    }
+
+    var gn = tl_put(tl_path_c, 0, tmpDest)
+    gn = tl_put(tl_path_c, gn, "/.git")
+    tl_remove_tree(tl_path_c[0..gn].as_str())
+
+    if isPriv {
+        let ch: [3]str = ["chmod", "0700", tmpDest]
+        let _ = tl_run("/usr/bin/env", ch, 10000, &mut outLen)
+    }
+
+    let moved = fs.rename(tmpDest, dest)
+    if moved.err != 0 {
+        tl_remove_tree(tmpDest)
+        if fs.exists(dest) {
+            println("cached: {}@{} ({})", mod, ver, dest)
+            return 0
+        }
+        eprintln("kuda get: failed to move {} into cache {} (error {})", tmpDest, dest, moved.err)
+        return 1
+    }
+    if isPriv {
+        println("fetched (private): {}@{} -> {}", mod, ver, dest)
+    } else {
+        println("fetched: {}@{} -> {}", mod, ver, dest)
+    }
+    return 0
+}
+func tl_fetch_manifest(manifest: []u8, privList: []u8) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var sec: usize = 0
+    var p: usize = 0
+    var fetched: usize = 0
+    while p < manifest.len {
+        let ls = p
+        while p < manifest.len && manifest[p] != 10u8 { p = p + 1 }
+        let line = tl_trim(manifest[ls..p])
+        if p < manifest.len { p = p + 1 }
+        if line.len == 0 || line[0] == 35u8 { continue }
+        if line[0] == 91u8 {
+            if line.as_str() == "[dependencies]" { sec = 1 } else { sec = 0 }
+            continue
+        }
+        if sec != 1 { continue }
+        let eq = tl_find_byte(line, 61u8)
+        if eq >= line.len { continue }
+        let val = tl_trim(line[eq + 1..line.len])
+        if val.len >= 3 && val[0] == 34u8 {
+            let endq = tl_find_byte(val[1..val.len], 34u8) + 1
+            if endq < val.len {
+                let inner = val[1..endq]
+                let at = tl_find_byte(inner, 64u8)
+                if at > 0 && at + 1 < inner.len {
+                    let rc = tl_fetch_one(inner[0..at].as_str(), inner[at + 1..inner.len].as_str(), false, "", privList)
+                    if rc != 0 { return rc }
+                    fetched = fetched + 1
+                }
+            }
+        } else if val.len >= 2 && val[0] == 123u8 {
+            let vs = val.as_str()
+            if str.contains(vs, "path") && !str.contains(vs, "module") { continue }
+            var modStr = ""
+            var verStr = ""
+            var depPriv = false
+            var i: usize = 1
+            while i < val.len {
+                while i < val.len && (val[i] == 32u8 || val[i] == 9u8 || val[i] == 44u8) { i = i + 1 }
+                if i >= val.len || val[i] == 125u8 { break }
+                let ks = i
+                while i < val.len && val[i] != 61u8 && val[i] != 32u8 && val[i] != 125u8 { i = i + 1 }
+                let key = val[ks..i].as_str()
+                while i < val.len && (val[i] == 32u8 || val[i] == 9u8 || val[i] == 61u8) { i = i + 1 }
+                if i < val.len && val[i] == 34u8 {
+                    let qs = i + 1
+                    let qe = qs + tl_find_byte(val[qs..val.len], 34u8)
+                    if key == "module" { modStr = val[qs..qe].as_str() }
+                    else if key == "version" { verStr = val[qs..qe].as_str() }
+                    i = qe + 1
+                } else {
+                    let bs = i
+                    while i < val.len && val[i] != 44u8 && val[i] != 125u8 { i = i + 1 }
+                    if key == "private" && tl_trim(val[bs..i]).as_str() == "true" { depPriv = true }
+                }
+            }
+            if modStr != "" && verStr != "" {
+                let rc = tl_fetch_one(modStr, verStr, depPriv, "", privList)
+                if rc != 0 { return rc }
+                fetched = fetched + 1
+            }
+        }
+    }
+    println("kuda get: checked {} module dep(s)", fetched)
+    return 0
+}
+func getCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var spec = ""
+    var repoOvr = ""
+    var forcePriv = false
+    var i: usize = 2
+    while i < os.argc() {
+        let a = os.argv(i)
+        if a == "--private" {
+            forcePriv = true
+        } else if a == "--repo" {
+            i = i + 1
+            if i >= os.argc() { return usageOf(cmd) }
+            repoOvr = os.argv(i)
+        } else if a.starts_with("-") {
+            return usageOf(cmd)
+        } else if spec == "" {
+            spec = a
+        } else {
+            return usageOf(cmd)
+        }
+        i = i + 1
+    }
+    var manLen: usize = 0
+    var privLen: usize = 0
+    if fs.exists("kuda.toml") {
+        let rd = tl_read_file_into("kuda.toml", tl_buf)
+        if rd.err == 0 {
+            manLen = rd.val
+            privLen = tl_extract_priv_list(tl_buf[0..manLen], tl_priv_buf)
+        }
+    }
+    let privList = tl_priv_buf[0..privLen]
+    if spec == "" {
+        if manLen == 0 {
+            eprintln("kuda get: no kuda.toml found in current directory")
+            return usageOf(cmd)
+        }
+        return tl_fetch_manifest(tl_buf[0..manLen], privList)
+    }
+    let sb = spec.bytes()
+    let at = tl_find_byte(sb, 64u8)
+    if at == 0 || at + 1 >= sb.len {
+        eprintln("kuda get: expected <module>@<version>, got \"{}\"", spec)
+        return 2
+    }
+    return tl_fetch_one(str.slice(spec, 0, at), str.slice(spec, at + 1, spec.len), forcePriv, repoOvr, privList)
+}
+
+// --- kuda api [topic|query] [--json] ---
+
+func tl_parse_topic_header(line: str, mut nameOut: &mut str, mut sumOut: &mut str) -> bool {
+    let prefix = "<!-- topic: "
+    let suffixStr = " -->"
+    if !line.starts_with(prefix) || !line.ends_with(suffixStr) { return false }
+    let inner = str.slice(line, prefix.len, line.len - suffixStr.len)
+    let bar = tl_find_byte(inner.bytes(), 124u8)
+    if bar >= inner.len {
+        *nameOut = tl_trim_str(inner)
+        *sumOut = ""
+        return true
+    }
+    *nameOut = tl_trim_str(str.slice(inner, 0, bar))
+    *sumOut = tl_trim_str(str.slice(inner, bar + 1, inner.len))
+    return true
+}
+func tl_api_overview(topics: []u8, json: bool) uses /io/stdout:wo {
+    var p: usize = 0
+    var first = true
+    if json { print("{\"topics\":[") }
+    else { println("Kuda API reference topics (run \"kuda api <topic|query> [--json]\"):") }
+    while p < topics.len {
+        let ls = p
+        while p < topics.len && topics[p] != 10u8 { p = p + 1 }
+        let line = tl_trim(topics[ls..p]).as_str()
+        if p < topics.len { p = p + 1 }
+        var tName = ""
+        var tSum = ""
+        if tl_parse_topic_header(line, &mut tName, &mut tSum) {
+            if json {
+                if !first { print(",") }
+                first = false
+                print("{\"name\":")
+                tl_print_json_str(tName)
+                print(",\"summary\":")
+                tl_print_json_str(tSum)
+                print("}")
+            } else {
+                var gap = " "
+                if tName.len < 14 { gap = str.slice("              ", tName.len, 14) }
+                println("  {}{}{}", tName, gap, tSum)
+            }
+        }
+    }
+    if json { println("]}") }
+}
+func tl_api_exact_topic(topics: []u8, query: str, json: bool) -> bool uses /io/stdout:wo {
+    var p: usize = 0
+    var active = false
+    var tName = ""
+    var tSum = ""
+    var bodyStart: usize = 0
+    var bodyEnd: usize = 0
+    while p < topics.len {
+        let ls = p
+        while p < topics.len && topics[p] != 10u8 { p = p + 1 }
+        let lineEnd = p
+        let line = tl_trim(topics[ls..lineEnd]).as_str()
+        if p < topics.len { p = p + 1 }
+        var hName = ""
+        var hSum = ""
+        if tl_parse_topic_header(line, &mut hName, &mut hSum) {
+            if active { break }
+            if tl_eq_ci(hName, query) {
+                active = true
+                tName = hName
+                tSum = hSum
+                bodyStart = p
+                bodyEnd = p
+            }
+        } else if active {
+            bodyEnd = lineEnd
+        }
+    }
+    if !active { return false }
+    let body = tl_trim(topics[bodyStart..bodyEnd]).as_str()
+    if json {
+        print("{\"topic\":")
+        tl_print_json_str(tName)
+        print(",\"summary\":")
+        tl_print_json_str(tSum)
+        print(",\"body\":")
+        tl_print_json_str(body)
+        println("}")
+    } else {
+        println("{} -- {}", tName, tSum)
+        println("")
+        println("{}", body)
+    }
+    return true
+}
+func tl_json_field(obj: str, field: str) -> str {
+    var keyBuf: [64]u8
+    var kn = tl_put_byte(keyBuf, 0, 34u8)
+    kn = tl_put(keyBuf, kn, field)
+    kn = tl_put(keyBuf, kn, "\": \"")
+    let key = keyBuf[0..kn]
+    let posHit = tl_find_sub(obj.bytes(), key)
+    if posHit >= obj.len { return "" }
+    let vs = posHit + kn
+    var i = vs
+    while i < obj.len {
+        if obj[i] == 92u8 && i + 1 < obj.len { i = i + 2; continue }
+        if obj[i] == 34u8 { return str.slice(obj, vs, i) }
+        i = i + 1
+    }
+    return ""
+}
+func tl_api_search(topics: []u8, refJson: []u8, query: str, json: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    var topicHits: usize = 0
+    var entryHits: usize = 0
+    if json { print("{\"query\":"); tl_print_json_str(query); print(",\"topics\":[") }
+
+    // Search topics.md sections.
+    var p: usize = 0
+    var curName = ""
+    var curSum = ""
+    var curStart: usize = 0
+    var curEnd: usize = 0
+    var inTopic = false
+    while p <= topics.len {
+        var atHeader = false
+        var hName = ""
+        var hSum = ""
+        let ls = p
+        var lineEnd = p
+        if p < topics.len {
+            while lineEnd < topics.len && topics[lineEnd] != 10u8 { lineEnd = lineEnd + 1 }
+            let line = tl_trim(topics[ls..lineEnd]).as_str()
+            atHeader = tl_parse_topic_header(line, &mut hName, &mut hSum)
+        }
+        if inTopic && (p == topics.len || atHeader) {
+            let body = tl_trim(topics[curStart..curEnd]).as_str()
+            if tl_contains_ci(curName, query) || tl_contains_ci(curSum, query) || tl_contains_ci(body, query) {
+                if json {
+                    if topicHits > 0 { print(",") }
+                    print("{\"topic\":")
+                    tl_print_json_str(curName)
+                    print(",\"summary\":")
+                    tl_print_json_str(curSum)
+                    print("}")
+                } else {
+                    println("[topic: {}] {}", curName, curSum)
+                    var bp: usize = 0
+                    let bb = body.bytes()
+                    while bp < bb.len {
+                        let bls = bp
+                        while bp < bb.len && bb[bp] != 10u8 { bp = bp + 1 }
+                        let bline = bb[bls..bp].as_str()
+                        if bp < bb.len { bp = bp + 1 }
+                        if tl_contains_ci(bline, query) {
+                            println("  {}", tl_trim_str(bline))
+                        }
+                    }
+                }
+                topicHits = topicHits + 1
+            }
+        }
+        if p == topics.len { break }
+        if atHeader {
+            inTopic = true
+            curName = hName
+            curSum = hSum
+            curStart = lineEnd
+            if curStart < topics.len { curStart = curStart + 1 }
+            curEnd = curStart
+        } else if inTopic {
+            curEnd = lineEnd
+        }
+        p = lineEnd + 1
+    }
+
+    if json { print("],\"entries\":[") }
+
+    // Search single-line JSON entries in reference.json.
+    var section = ""
+    var rp: usize = 0
+    while rp < refJson.len {
+        let rls = rp
+        while rp < refJson.len && refJson[rp] != 10u8 { rp = rp + 1 }
+        var rline = tl_trim(refJson[rls..rp]).as_str()
+        if rp < refJson.len { rp = rp + 1 }
+        if str.contains(rline, "\"attributes\"") { section = "attribute"; continue }
+        if str.contains(rline, "\"builtins\"") { section = "builtin"; continue }
+        if rline.ends_with(",") { rline = str.slice(rline, 0, rline.len - 1) }
+        if rline.starts_with("{") && rline.ends_with("}") && tl_contains_ci(rline, query) {
+            if json {
+                if entryHits > 0 { print(",") }
+                print("{}", rline)
+            } else {
+                let eName = tl_json_field(rline, "name")
+                var eSig = tl_json_field(rline, "signature")
+                if eSig == "" { eSig = tl_json_field(rline, "syntax") }
+                let eSum = tl_json_field(rline, "summary")
+                println("[{}: {}] {}", section, eName, eSig)
+                if eSum != "" { println("  {}", eSum) }
+            }
+            entryHits = entryHits + 1
+        }
+    }
+
+    if json { println("]}") }
+    if topicHits == 0 && entryHits == 0 {
+        if !json { eprintln("kuda api: no matches for \"{}\"", query) }
+        return 1
+    }
+    return 0
+}
+func apiCommand(cmd: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    var json = false
+    var query = ""
+    var i: usize = 2
+    while i < os.argc() {
+        let a = os.argv(i)
+        i = i + 1
+        if a == "--json" { json = true }
+        else if a.starts_with("-") { return usageOf(cmd) }
+        else if query == "" { query = a }
+        else { return usageOf(cmd) }
+    }
+    if !bundle { embeddedLibrary() }
+    let topics = resource(library[0..libSize], "internal/apidoc/topics.md")
+    let refJson = resource(library[0..libSize], "internal/apidoc/reference.json")
+    if topics.len == 0 || refJson.len == 0 {
+        eprintln("kuda api: embedded API reference is missing")
+        return 1
+    }
+    if query == "" {
+        tl_api_overview(topics, json)
+        return 0
+    }
+    if tl_api_exact_topic(topics, query, json) { return 0 }
+    return tl_api_search(topics, refJson, query, json)
+}
+
+// --- kuda init [name] & kuda new <name> ---
+
+func tl_write_scaffold(dir: str, rawName: str, refuseManifest: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let name = tl_sanitize_name(rawName)
+    let manPath = join(dir, "/", "kuda.toml")
+    let mainPath = join(dir, "/", "main.kd")
+    if refuseManifest && fs.exists(manPath) {
+        eprintln("kuda: {} already exists", manPath)
+        return 1
+    }
+    var mn = tl_put(tl_buf, 0, "[package]\nname = \"")
+    mn = tl_put(tl_buf, mn, name)
+    mn = tl_put(tl_buf, mn, "\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[capabilities]\nallow = [\"/io/stdout:wo\"]\n")
+    let wm = fs.write_file(manPath, tl_buf[0..mn])
+    if wm.err != 0 || wm.val != mn {
+        eprintln("kuda: cannot write {} (error {})", manPath, wm.err)
+        return 1
+    }
+    if !fs.exists(mainPath) {
+        let tpl = "pkg main\n\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"hello from kuda\")\n    return 0\n}\n"
+        let wf = fs.write_file(mainPath, tpl.bytes())
+        if wf.err != 0 || wf.val != tpl.len {
+            eprintln("kuda: cannot write {} (error {})", mainPath, wf.err)
+            return 1
+        }
+    }
+    return 0
+}
+func initCommand(cmd: usize) -> i32 uses /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var name = ""
+    if os.argc() > 3 { return usageOf(cmd) }
+    if os.argc() == 3 {
+        let a = os.argv(2)
+        if a == "" || a.starts_with("-") { return usageOf(cmd) }
+        name = a
+    } else {
+        let pwd = os.env("PWD") ?? ""
+        if pwd.len > 0 { name = tl_basename(pwd) }
+        if name == "" || name == "." || name == "/" { name = "app" }
+    }
+    if tl_write_scaffold(".", name, true) != 0 { return 1 }
+    println("initialized kuda project \"{}\" in .", tl_sanitize_name(name))
+    return 0
+}
+func newCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 3 { return usageOf(cmd) }
+    let dir = os.argv(2)
+    if dir == "" || dir.starts_with("-") { return usageOf(cmd) }
+    if fs.exists(dir) {
+        eprintln("kuda new: {} already exists", dir)
+        return 1
+    }
+    let mk = fs.mkdir_all(dir)
+    if mk.err != 0 {
+        eprintln("kuda new: cannot create {} (error {})", dir, mk.err)
+        return 1
+    }
+    let name = tl_basename(dir)
+    if tl_write_scaffold(dir, name, true) != 0 { return 1 }
+    println("created kuda project \"{}\" in {}", tl_sanitize_name(name), dir)
+    return 0
+}
+
+// --- kuda explain <file.kd> ---
+
+func tl_decl_uses_str(d: usize) -> str {
+    let end = decls[d].body
+    if end == 0 { return "" }
+    var i = decls[d].start
+    while i < end && tokens[i].word != "uses" { i = i + 1 }
+    if i >= end { return "" }
+    i = i + 1
+    var n: usize = 0
+    while i < end {
+        let w = tokens[i].word
+        if w == "{" || w == ";" { break }
+        if w == "," {
+            n = tl_put(tl_buf, n, ", ")
+        } else {
+            n = tl_put(tl_buf, n, w)
+        }
+        i = i + 1
+    }
+    return tl_buf[0..n].as_str()
+}
+func explainCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 3 { return usageOf(cmd) }
+    let path = os.argv(2)
+    if path == "" || path.starts_with("-") { return usageOf(cmd) }
+    if !fs.exists(path) {
+        eprintln("kuda explain: {} does not exist", path)
+        return 2
+    }
+    facting = true
+    factsOnly = true
+    dryBuild = true
+    if !loadProgram(path) { return 2 }
+    compile()
+    callBit(0)
+    if programLast == 0 { compileRest(0) }
+
+    println("package: {} ({})", tokens[packages[root]].word, path)
+    println("")
+    println("capabilities:")
+    var capCount: usize = 0
+    for d in 1..ndecl + 1 {
+        if decls[d].ns != root || decls[d].kind != Function { continue }
+        let u = tl_decl_uses_str(d)
+        if u != "" {
+            println("  func {}: uses {}", tokens[decls[d].name].word, u)
+            capCount = capCount + 1
+        }
+    }
+    if capCount == 0 {
+        println("  (none declared)")
+    }
+
+    println("")
+    println("layouts:")
+    var layoutCount: usize = 0
+    for d in 1..ndecl + 1 {
+        if decls[d].ns != root || decls[d].kind != Record || decls[d].start != 0 { continue }
+        let t = decls[d].ty
+        if types[t].alignment == 0 { layout(d, t) }
+        println("  struct {}: size={} B, align={} B", tokens[decls[d].name].word, types[t].size, types[t].alignment)
+        for m in types[t].first..types[t].first + types[t].fields {
+            let ft = members[m].ty
+            println("    +{} {}: {} ({} B)", members[m].offset, tokens[members[m].name].word, typeName(ft), types[ft].size)
+        }
+        layoutCount = layoutCount + 1
+    }
+    if layoutCount == 0 {
+        println("  (no structs)")
+    }
+
+    println("")
+    println("functions:")
+    let n = rankFunctions("")
+    if n == 0 {
+        println("  (no compiled functions)")
+    } else {
+        factSize = 0
+        factsTable(n)
+        if programLast != 0 { factsSummary() }
+        print("{}", factText[0..factSize].as_str())
+    }
+    return 0
+}
+
+// --- kuda explain-error <KDxxxx>|--all [--json] ---
+
+func tl_normalize_kd(raw: str) -> str {
+    var n: usize = 0
+    for i in 0..raw.len {
+        if n >= 16 { return "" }
+        tl_path_d[n] = tl_upper_byte(raw[i])
+        n = n + 1
+    }
+    return tl_path_d[0..n].as_str()
+}
+func tl_diag_emit(query: str, all: bool, json: bool, found: &mut usize, code: str, sev: str, cat: str, summary: str, rem: str) -> bool uses /io/stdout:wo {
+    if !all && code != query { return true }
+    if json {
+        if *found > 0 { print(",") }
+        print("{\"code\":")
+        tl_print_json_str(code)
+        print(",\"severity\":")
+        tl_print_json_str(sev)
+        print(",\"category\":")
+        tl_print_json_str(cat)
+        print(",\"summary\":")
+        tl_print_json_str(summary)
+        print(",\"remediation\":")
+        tl_print_json_str(rem)
+        print("}")
+    } else {
+        if *found > 0 { println("") }
+        println("{} [{}] ({})", code, sev, cat)
+        println("  cause: {}", summary)
+        println("  fix:   {}", rem)
+    }
+    *found = *found + 1
+    return all
+}
+func tl_scan_diags(query: str, all: bool, json: bool) -> usize uses /io/stdout:wo {
+    var found: usize = 0
+    if !tl_diag_emit(query, all, json, &mut found, "KD1000", "error", "syntax", "Grammar initialization failure", "Rebuild the toolchain from a clean checkout and verify grammar/kuda.bin passes go test ./grammar.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD1001", "error", "syntax", "Syntax error", "Fix the unexpected token at the reported line and column; run kuda fmt after correcting delimiters.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD1002", "error", "syntax", "Missing token", "Insert the missing token named in the diagnostic message (for example ;, ), }, or :).") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD1003", "error", "syntax", "Invalid physical unit literal", "Use a supported unit suffix (ns, us, ms, s, m, h, B, KB, KiB, MB, MiB, GB, GiB) or dollar amount ($2.50).") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2001", "error", "type", "Duplicate declaration or unknown type", "Rename duplicate type declarations or declare/import the missing struct or enum type before referencing it.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2002", "error", "type", "Invalid enum repr or undefined symbol", "Use an integer enum repr (u8, u16, u32, u64, i8, i16, i32, i64), or declare/import the missing variable or function.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2003", "error", "type", "Invalid enum discriminant or missing member", "Specify a constant integer discriminant on enum variants, and verify field or variant names match the type declaration.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2004", "error", "type", "Duplicate struct field or type mismatch", "Keep struct field names unique and ensure expressions match their declared parameter, field, condition, or return types.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2005", "error", "type", "Unknown type or unimported package", "Fix the type spelling, declare the type in the module, or add the missing import declaration.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2006", "error", "type", "Wrong argument count", "Pass the exact number of arguments required by the callee signature.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2010", "error", "attribute", "Unknown @target backend", "Use one or more supported @target names: bin, gopkg, wasm32, js, or all.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2015", "error", "type", "Type mismatch", "Change the expression type, fix the annotation, or perform an explicit cast (as T) when a conversion is intended.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2016", "error", "type", "Function with a result can end without returning a value", "Return a value, fail, or call a function that never returns on every path. Self-hosted compiler only.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2017", "error", "type", "Optional .val read without a presence test in force", "Test .has_val, .is_some() or .is_none() first, or use ?? or .unwrap_or(...). Self-hosted compiler only.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2018", "error", "type", "Declaration without an initializer, where the type has no zero value", "Give the variable a value. The rule covers references, enums that do not name zero and structs that hold either. Self-hosted compiler only.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2020", "error", "type", "Non-boolean condition", "Write an explicit boolean comparison such as n != 0 or flag == true.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2030", "error", "type", "Unknown struct field", "Correct the field name to match the struct definition, or add the field to the struct.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2040", "error", "type", "Function call arity mismatch", "Match the number of call arguments to the function's parameter list.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2041", "error", "type", "Conflicting floating-point modes", "Remove @fastmath from the callee or use a deterministic implementation.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2050", "error", "imports", "Unused import", "Remove the unused import, reference the imported symbol, or mark an intentional side-effect/placeholder import with as _.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2101", "error", "units", "Incompatible physical unit operation", "Keep unit operands homogeneous, use unit literals (10ms, 64KiB, $2.50), or unwrap explicitly via .as_u64() / .as_i64().") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2201", "error", "layout", "Struct layout or @wire size mismatch", "Adjust @wire(size = N) to match the exact field byte sum or insert explicit padding fields (e.g. _pad: [N]u8).") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2202", "error", "layout", "Invalid @wire attribute parameter", "Pass positive decimal integer literals to @wire(size = N, align = A).") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2203", "error", "layout", "Enum layout computation error", "Ensure every enum payload type is defined, sized, and non-recursive (use Idx<T> or *T to break cycles).") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2301", "error", "match", "Non-exhaustive match expression", "Add match arms for every missing variant or add a _ => ... fallback arm.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2302", "error", "match", "Invalid or mismatched enum variant pattern", "Use a variant belonging to the scrutinee's enum type and check spelling.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2401", "error", "numerics", "Integer literal magnitude exceeds contextual type", "Use a literal value within the destination type's range, or choose a wider integer type such as u128.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2402", "error", "numerics", "Invalid wide integer intrinsic or unsupported conversion", "Pass two matching integer arguments (u64/i64 for mul_wide, or matching u64/i64/u128/i128 for mul_hi).") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2410", "error", "type", "Unsupported portable SIMD vector or mask shape", "Choose a supported scalar element type and lane count so sizeof(T) * N <= 64.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2411", "error", "type", "Incompatible portable SIMD operands, mask, or index shape", "Match operand element types, lane counts, Mask<N> widths, and [N]u32 index arrays.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2412", "error", "type", "Non-constant or out-of-range SIMD shuffle index", "Supply N constant integer indices in [0, 2*N).") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2413", "error", "type", "Unsupported SIMD saturating or reduction operation", "Use integer vectors for saturating ops and Vec<T, N> for reductions.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2414", "error", "type", "Requested SIMD CPU feature unavailable for target", "Pass --simd=auto, --simd=scalar, or a feature matching the target (avx2/neon for bin/gopkg/native, simd128 for wasm32/js).") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2415", "error", "type", "Form of the language that the native compiler does not support yet", "The message names the form. The program can be correct. Write it without that form, or build it with another toolchain. Self-hosted compiler only.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2501", "error", "generics", "Generic type argument arity mismatch", "Provide one concrete type argument for each declared type parameter <T, U, ...>.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2502", "error", "generics", "Conflicting generic type inference", "Ensure all arguments mapped to the same type parameter share the same concrete type or cast explicitly.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2503", "error", "generics", "Uninferred generic type parameter", "Add an explicit concrete type annotation on the binding, e.g. let b: Box<i64> = Box.{ val: 1i64 };.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2504", "error", "generics", "Recursive generic cycle or instantiation limit", "Break recursive value cycles using arena handles (Idx<T>) or pointers (*T). Check whether recursive calls grow their types or the package uses too many distinct specializations.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2505", "error", "contracts", "@prove_elided check could not be proven static", "Add a dominating @requires(...) precondition or guard branch establishing 0 <= i < xs.len / d != 0, or remove @prove_elided if the runtime check is intended.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2601", "error", "contracts", "Invalid @requires or @ensures contract", "Write a valid boolean expression over parameters (and result in non-void @ensures), quoting compound expressions such as @requires(\"a > 0 && b != 0\").") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2602", "error", "autodiff", "Invalid @grad function signature or effect", "Keep @grad functions pure (no uses rows) and return f64 or f32.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2701", "error", "fsm", "Invalid @fsm or @transition specification", "Declare @fsm(initial = <State>, terminal = \"...\") and quote every edge as \"From -> To\" or \"From -> To1 | To2\" using declared enum variants.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2702", "error", "fsm", "Unreachable @fsm state", "Add a @transition path from initial reaching the variant, or remove the unreachable variant.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2703", "error", "fsm", "Non-terminal dead-end @fsm state", "Add an outgoing @transition edge from the state, or mark it as terminal in @fsm(terminal = \"...\").") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2801", "error", "traits", "Missing required trait method", "Implement every abstract method required by the trait (or provide a default body on the trait).") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2802", "error", "traits", "Unsatisfied trait bound at generic call site", "Define an impl Trait for Type in the current package or import the module providing the impl witness.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2803", "error", "traits", "Ambiguous lexically imported impl witness", "Keep a single unambiguous impl witness in scope, or narrow the import to select the intended implementation.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2804", "error", "traits", "Overlapping or invalid @specialize impl", "Provide at most one @specialize implementation per concrete target type.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2805", "error", "traits", "Trait method receiver or signature mismatch", "Match the trait method's receiver mode, parameter list, return type, and compatible uses effect row exactly.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2806", "error", "traits", "Recursive trait bound cycle", "Break the cycle so trait bounds form a strict directed acyclic graph.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2901", "error", "const_generics", "Const generic argument mismatch or invalid expression", "Supply the exact number and type of compile-time constant arguments required by the generic declaration.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2902", "error", "const_generics", "Const expression overflow or division by zero", "Fix the constant expression so every intermediate result stays within bounds and divisors are non-zero.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2903", "error", "units", "Incompatible physical or currency dimension operation", "Convert operands explicitly to matching dimensions before adding, subtracting, or comparing.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2904", "error", "units", "Non-dimensionless argument to unitless function", "Divide out the unit to produce a dimensionless scalar ratio before calling transcendental math functions.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2905", "error", "layout", "Invalid @wire @bits bitfield layout", "Pad or adjust @bits(N) widths so they sum cleanly to the declared @wire byte/word boundary with @bitorder(lsb) or @bitorder(msb).") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2906", "error", "const_generics", "Failed const parameter bound", "Supply a const generic argument that satisfies the declared @requires(...) constraint.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD2907", "error", "const_generics", "Concrete layout exceeds target range", "Reduce the const generic capacity or element size so total byte size and offsets fit within target layout limits.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3001", "error", "memory", "Unsupported reference storage", "Keep borrowed references in a local struct or store an owned value or typed index in the enum.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3002", "error", "memory", "Escaping or overlapping borrow", "Keep the view local or borrow storage supplied by the caller. For mutable slices, use non-overlapping constant ranges or share one split index.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3003", "error", "memory", "Unconsumed linear handle (Rule 2)", "Consume the handle explicitly with plan9.clunk(fd) or register defer plan9.clunk(fd); immediately after opening.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3004", "error", "memory", "Use after move of linear handle (Rule 2)", "Move or close each linear handle exactly once; remove the duplicate use after consumption.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3005", "error", "memory", "Invalid mutation or overlapping references", "Use a mutable binding or view for writes. Pass references to separate variables or disjoint fields.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3006", "error", "budget", "Static @budget resource limit exceeded", "Shrink nested arena capacities, reduce concurrent par branches, or raise the declared @budget(...) limit.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3007", "error", "concurrency", "Data race across par branches", "Write to disjoint branch-local variables, communicate via bounded chan<T>, or synchronize shared counters with atomic.*.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3101", "error", "linear", "Unconsumed linear value at scope exit or overwrite", "Consume every linear value along all control-flow paths or implement a deterministic func drop(self: &mut T) destructor.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3102", "error", "linear", "Use after move of linear value", "Use or consume each linear value exactly once, or pass &T before the final consuming call.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3103", "error", "typestate", "Illegal typestate @fsm transition", "Follow a declared @transition path from the handle's current state to the target state.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3104", "error", "typestate", "Typestate handle dropped in non-terminal state", "Transition the typestate handle to a declared terminal state before returning or leaving scope.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3105", "error", "concurrency", "Cancellation-unsafe mutation inside alt arm", "Add a defer rollback handler, keep mutations arm-local until completion, or annotate the step @atomic_step.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3106", "error", "linear", "Linear drop violates @no_drop_alloc or @no_panic", "Keep drop strictly non-allocating and panic-free; surface fallible cleanup via an explicit consuming func close(self: T).") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3201", "error", "errors", "Non-exhaustive error union match", "Handle every variant in the error union explicitly or add a wildcard _ => ... arm.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3202", "error", "errors", "Incompatible error propagation via ?", "Widen the caller's error union to include the propagated error variant, or map/handle the error locally.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3203", "error", "errors", "Discarded unhandled T ! E result", "Propagate the error with ?, inspect it with match, or handle it explicitly.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3204", "error", "errors", "@no_panic function can panic", "Guard partial operations explicitly or return a T ! E error union instead of trapping.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3205", "error", "errors", "errdefer requires a fallible function", "Use defer for unconditional cleanup or declare a fallible return type.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3206", "error", "errors", "Duplicate or unreachable error pattern", "Remove or merge the duplicate error arm, or move any guarded arm before the unguarded catch-all arm.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3207", "error", "errors", "Missing, escaping, or aliased context buffer", "Add @trace(trace) and a trace: &mut ErrorTrace parameter, and avoid returning or aliasing the trace buffer.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3208", "error", "errors", "Nonliteral or oversized error context", "Replace the dynamic argument with a static UTF-8 string literal no longer than 65,535 bytes.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3209", "error", "errors", "Trace operation survives @realtime specialization", "Ensure @realtime callers strip trace appends and trace-only literals transitively.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3210", "error", "errors", "Undeclared error member or malformed payload", "Widen the function's return error set to include the error type and supply matching payload fields.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3211", "error", "errors", "The .err of a typed result compared with a number", "Compare .err with 0, or match the result: .Errno(n) => n == 22. The code of an enum error is not an error number.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3301", "error", "closures", "Closure parameter or return type cannot be inferred", "Annotate lambda parameters explicitly (e.g. |x: i32| x + 1) or add a contextual type annotation.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3302", "error", "closures", "Closure or captured view escapes its region", "Keep closures within their defining scope and invoke them directly or via a fused iterator pipeline.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3303", "error", "closures", "Invalid linear capture or unsupported callback storage", "Do not implicitly capture linear handles inside closures or discard linear values with _.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3304", "error", "closures", "Tuple shape, binding count, or duplicate binding mismatch", "Match the number of bindings to the tuple arity and ensure each non-wildcard binding name is unique.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3305", "error", "iterators", "Consumed iterator reused or invalid stage signature", "Pass the expected stage closure/argument and build a fresh .iter() pipeline for each traversal.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3306", "error", "iterators", "Structural mutation during collection iteration", "Finish iterating over the collection before mutating or rehashing it.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3401", "error", "fusion", "Required loop fusion could not be established", "Rewrite the computation as a fused iterator pipeline (e.g. iter().map(...).filter(...).sum()) or remove @prove_fused.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3402", "error", "profiling", "Unsupported instrumentation mode or incompatible @realtime instrumentation", "Use --instrument=counts on non-realtime workloads or keep clock/profiling calls outside @realtime kernels.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3403", "error", "facts", "@assert_fact is false for the compiled function", "Change the function until the measured value satisfies the assertion, or change the assertion. kuda facts prints the measured values. Self-hosted compiler only.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3404", "error", "facts", "@assert_fact that the compiler cannot check", "Use a fact, a comparison and a value from \"Assert a fact\" in kudac/standalone/README.md, on a function. Self-hosted compiler only.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3405", "error", "facts", "A @realtime function can block, end the program or take memory from an arena", "Follow the calls in the message to the cause and move that work to a function that has no deadline. Self-hosted compiler only.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD3406", "error", "facts", "@realtime that the compiler cannot verify", "Use only max_stack with a number of bytes and alloc = 0, once, on a function. Self-hosted compiler only.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4200", "error", "capability", "Invalid Plan 9 capability mode", "Use a valid capability mode from the lattice: none, stat, ro, wo, rw, ctl, or exec.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4201", "error", "capability", "Missing Plan 9 capability in uses row", "Add the minimal required uses /path:mode row to the enclosing function signature, or remove the capability-bearing call.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4202", "error", "capability", "Capability exceeds kuda.toml manifest allowlist", "Grant the minimal required /path:mode under [capabilities] in kuda.toml, or downgrade the function's uses row.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4210", "error", "capability", "Unknown capability verb or invalid interface signature", "Use one of open, walk, read, write, ctl, stat, watch, or clunk with its checked signature.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4211", "error", "capability", "Missing, ambiguous, or incompatible capability schema binding", "Bind to an existing schema entry with @entry(\"name\") whose access mode subsumes every method in the interface.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4212", "error", "capability", "Delegation widens path, mode, or verb authority", "Delegate only to an equal or descendant path, a subsumed mode (e.g. rw to ro), and a subset of verbs.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4213", "error", "capability", "Capability constraint lacks a valid witness", "Provide an @entry(\"...\") impl Interface for Schema {} binding for the schema.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4214", "error", "capability", "Statically known revoked grant use", "Call clunk(g) after revoking instead of invoking operations on the revoked handle.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4215", "error", "capability", "Invalid delegation depth or namespace escape", "Keep delegation depth at or below 8 and restrict paths inside the parent grant prefix.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4301", "error", "unsafe", "Raw pointer dereference without /unsafe/raw", "Prefer safe references (&T) or slices ([]T), or explicitly declare uses /unsafe/raw:ro / /unsafe/raw:rw on the function.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4302", "error", "unsafe", "extern \"C\" call without /unsafe/ffi", "Declare uses /unsafe/ffi:ctl on the caller or wrap the FFI call behind a small audited safe adapter.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4303", "error", "unsafe", "volatile / MMIO access without /unsafe/mmio", "Declare uses /unsafe/mmio:ro or uses /unsafe/mmio:rw to isolate hardware register access in the capability row.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4304", "error", "unsafe", "Inline assembly without /unsafe/asm", "Declare uses /unsafe/asm:ctl on the function and keep inline assembly wrapped in minimal target-gated helpers.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4305", "error", "supply_chain", "Dependency capability, budget, or @shareable regression vs kuda.lock", "Inspect the capability diff printed by kuda audit / --locked, revert unexpected authority widening, or explicitly approve the change.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4306", "error", "supply_chain", "Unapproved /unsafe capability introduced in dependency", "Audit the dependency's new /unsafe/* sites before approving the updated envelope in kuda.lock.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD4401", "error", "security", "Constant-time timing side-channel violation", "Replace secret-dependent branches, loop bounds, table indices, and / or % with branchless bitwise masks (ct_select / std.pqc primitives) and re-run VerifyConstantTimeAfterOpt.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD5000", "error", "package", "Manifest parse error or missing/unreadable source file", "Check kuda.toml syntax, verify the target path exists and is readable, and ensure directories contain .kd files.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD5001", "error", "package", "Circular package import cycle", "Extract shared types or functions into a third lower-level package imported by both modules.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD5002", "error", "package", "Unknown embedded module", "Run kuda doctor to list the embedded modules. Use the correct namespace, such as std.core or x.web.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD5003", "error", "package", "Imported package path not found or unsupported relative import", "Use module-rooted dotted imports (for example import myapp.storage or import std.wire), check spelling, or add external dependencies under [dependencies] in kuda.toml.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD5004", "error", "package", "Use of internal package outside allowed parent tree", "Move the importing package beneath the parent directory of internal/, or expose a public wrapper package outside internal/.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD5005", "error", "package", "Mixed package declarations in one directory", "Give every .kd file in the same directory the same pkg <name> declaration, or move files for distinct packages into their own directories.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD5010", "error", "package", "Lockfile verification failure", "Inspect the modified files reported by the lockfile diff, revert unintended edits, or regenerate kuda.lock explicitly.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD5011", "error", "package", "Duplicate workspace member name", "Give every workspace member package a unique name in its kuda.toml.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD5012", "error", "package", "Module settings or manifest table exceed compiler capacity", "Shorten KUDA_MOD_CACHE/KUDA_REPLACE paths or split oversized manifests and dependency graphs.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD5014", "error", "package", "Missing cached module version or mismatched cache manifest", "Run kuda get to fetch the module@version into the cache, or check KUDA_MOD_CACHE and [replace] overrides.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD6000", "error", "kdm", "Kuda Markup (.kdm) syntax error or duplicate component", "Close every open tag, match directive braces cleanly, and give each component a unique name within the .kdm file.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD6001", "error", "kdm", "Raw HTML inline event attribute forbidden", "Replace raw on*=\"...\" attributes with typed @click={handler}, @input={handler}, or @submit={handler} bindings inside an @island component.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD6002", "error", "kdm", "Dangerous raw HTML tag forbidden in .kdm", "Remove raw executable/embedding tags; express interactivity via capability-gated @island components compiled to freestanding WASM32.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD6003", "error", "kdm", "Unsafe URL scheme in .kdm attribute", "Use safe relative paths, https://, http://, or mailto: URLs; dynamic URLs are also fail-closed validated by SafeURL during SSR.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD6004", "warning", "kdm", "Accessibility or @for key requirement in .kdm", "Provide alt text on every <img>, text or aria-label on every <button>, and a stable key={item.id} on every @for loop.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD6005", "error", "kdm", "Unsafe or malformed CSS in .kdm <style>", "Keep component CSS strictly scoped inside <style> with balanced braces and safe property values free of @import, expression(, behavior:, or script URLs.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD6006", "error", "kdm", "Missing Plan 9 capability or invalid @island binding", "Declare @island on stateful/event-handling components and add the minimal required uses /dom/<name>:rw (or /nav:ctl / path) capability row.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD6007", "error", "kdm", "Cyclic reactive derived dependency graph", "Break the cycle so every derived value depends strictly on signal inputs or earlier acyclic derived bindings.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD6008", "error", "kdm", "Component formal verification failure", "Inspect the reported counterexample trace or fairness lasso, add the missing state guard or transition, and keep @fair(handler) referencing declared handlers and old(...) strictly inside @ensures(...).") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD6009", "error", "kdm", "Invalid .kd module import or call in .kdm", "Ensure the imported .kd file exists, export the target function with an uppercase leading letter, and match the declared parameter arity.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD6010", "error", "kdm", "Invalid child component prop in .kdm", "Pass every required prop with a compatible type and remove unknown prop names.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD7001", "error", "arch", "Coarse GPU boundary violation (per-iteration /gpu I/O)", "Batch per-draw or per-op commands into a FrameGraph or GPUCommandEncoder and submit once outside the loop.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD7002", "error", "arch", "Coarse .kdm DOM patch violation", "Compute signal, derived, and FSM updates in WASM locals/globals and flush a single fused GSXM patch batch per dispatch.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD7003", "error", "arch", "memfs or Plan 9 I/O inside pure code", "Keep pure compiler passes, math libraries, and @grad functions strictly in memory; restrict memfs to testing, sandboxing, and rfork boundaries.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD7004", "error", "arch", "Capability schema exceeds minimal 7-verb limits", "Collapse bespoke endpoints into a shallow minimal 7-verb Plan 9 capability tree with at most one canonical ctl file.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD7010", "warning", "lint", "Unused local variable", "Remove the unused binding or prefix its name with _ if it is intentionally discarded.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD7011", "warning", "lint", "Dead branch or unreachable loop", "Remove the dead loop/branch or replace the constant literal with the intended runtime condition.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD7012", "warning", "lint", "Unbudgeted disk write in public function", "Declare @budget(disk_write = <size>) on the function or call disk.set_write_budget(<size>) before writing.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD7013", "warning", "lint", "Unverified .kdm @island component", "Add @invariant(...) or @eventually(...) properties so kuda kdm verify can prove safety and liveness for the island.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD7014", "warning", "lint", "Unused import or imported item", "Remove the unused import declaration or unused item from the import list.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD7015", "warning", "lint", "Assignment repeats its target (x = x + y)", "Write the compound form, for example x += y.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD7016", "warning", "lint", "module used as the package clause", "Write pkg name.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD7017", "warning", "lint", "{name} in a string outside a print call", "Pass the string directly to print, println, eprint or eprintln, or build the text explicitly.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD7018", "warning", "lint", "Call of a function marked @deprecated", "Call the replacement that the message names.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8001", "error", "miri", "Undefined behavior detected by kuda miri", "Fix the offending operation or guard bounds, initialization, lifetimes, and divisors before executing.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8002", "error", "miri", "Pointer provenance or aliasing violation in /unsafe/raw", "Preserve disjoint mutable ownership and derive pointers only from their originating allocation.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8003", "error", "freestanding", "Freestanding call-graph stack budget exceeded or unbounded recursion", "Convert unbounded recursion to iteration, reduce frame-local buffer sizes, or raise the declared @budget(stack = ...) ceiling.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8004", "error", "dst", "Deterministic simulation testing (DST) invariant failure", "Replay the minimal kdv1_ token with kuda test --sim --replay=... to isolate and fix the fault-handling bug.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8005", "error", "budget", "Loop-fuel WCET @budget(steps = N) exceeded or unproven", "Bound loop trip counts explicitly or raise @budget(steps = N) to cover the proven worst-case path.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8006", "error", "opt_cert", "Optimizer equivalence certificate mismatch", "Disable the offending optimization pass with --no-mir-opt and file a minimal reproducer for the optimizer divergence.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8101", "error", "durability", "Durable replay divergence", "Restore the recorded step keys and order or start a new run.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8102", "error", "task", "Non-serializable @task capture", "Replace borrowed data with fixed arrays or bounded @wire fields.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8103", "error", "task", "Illegal linear capture or transfer in @task", "Consume the resource to produce a transferable descriptor before capture.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8104", "error", "task", "Task capability escalation", "Declare the required uses and check that the parent grants them.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8105", "error", "task", "Unsupported @task entry or unresolved layout", "Use one concrete @wire parameter and resolve all field and result layouts.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8106", "error", "task", "Task environment exceeds the KDT1 inline limit", "Reduce the environment to at most 65,384 bytes.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8107", "error", "task", "Unprovable @task budget containment", "Use positive thread and timeout limits and keep all limits within the parent budget.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8108", "error", "task", "Capability dictionary exceeds 64-bit UsesMask capacity", "Remove unused capability requests or split tasks across modules.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8201", "error", "testing", "Invalid test declaration or discovery", "Give each case a distinct literal description.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8202", "error", "testing", "Invalid assertion or matcher", "Check the operand types and pass the arguments the matcher requires.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8203", "error", "testing", "Invalid fixture, factory, or double", "Create mutable state in a setup hook for each case.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8204", "error", "testing", "Invalid capability substitution", "Declare the required path and restrict access to the modes the test needs.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8205", "error", "testing", "Invalid generator, corpus, or replay", "Match input types to the parameters and replay the saved example.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8206", "error", "testing", "Execution resource or budget failure", "Bound the work in each case and check the configured limit.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8207", "error", "testing", "Invalid snapshot or comparison artifact", "Check the saved result and regenerate it only after reviewing the change.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8208", "error", "testing", "Silent-drop contract violation", "Report the unsupported node with a small example and stop compilation.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8210", "error", "testing", "Uncovered meaningful source bytes", "Inspect the reported byte range and the preceding delimiter.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8211", "error", "testing", "Semantic preservation failure", "Trace its source ID and retain the check or record why it was removed.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8212", "error", "testing", "Test inventory mismatch", "Compare the discovered, selected and executed IDs for missing or repeated entries.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8213", "error", "tooling", "Stale snapshot targeted by tooling operation", "Refresh the document and request a new edit, CodeLens, or command against the current snapshot.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8214", "warning", "tooling", "Tooling capability unavailable or incompatible", "Check the reported capability, enable compatible client settings or open a valid workspace, then run kuda lsp --probe again.") { return found }
+    if !tl_diag_emit(query, all, json, &mut found, "KD9000", "error", "backend", "Native / ftlc backend diagnostic", "Inspect the attached ftlc message, notes, and #line-mapped source location to resolve the backend error.") { return found }
+    return found
+}
+func explainErrorCommand(cmd: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    var all = false
+    var json = false
+    var rawCode = ""
+    var i: usize = 2
+    while i < os.argc() {
+        let a = os.argv(i)
+        i = i + 1
+        if a == "--all" { all = true }
+        else if a == "--json" { json = true }
+        else if a.starts_with("-") { return usageOf(cmd) }
+        else if rawCode == "" { rawCode = a }
+        else { return usageOf(cmd) }
+    }
+    if !all && rawCode == "" { return usageOf(cmd) }
+    let query = tl_normalize_kd(rawCode)
+    if json && all { print("[") }
+    let found = tl_scan_diags(query, all, json)
+    if json && all { println("]") }
+    else if json && found > 0 { println("") }
+    if found == 0 {
+        eprintln("kuda explain-error: unknown diagnostic code \"{}\"", rawCode)
+        return 2
+    }
+    return 0
+}
+
+// --- kuda doctor [--json] ---
+
+func tl_count_embedded_modules(data: []u8) -> usize {
+    var p: usize = 0
+    var n: usize = 0
+    while p < data.len {
+        let klen = dataSize(data, p)
+        p = p + 4
+        if klen > data.len - p { break }
+        let key = data[p..p + klen].as_str()
+        p = p + klen
+        let mlen = dataSize(data, p)
+        p = p + 4
+        if mlen > data.len - p { break }
+        if key.starts_with("std.") || key.starts_with("x.") { n = n + 1 }
+        p = p + mlen
+    }
+    return n
+}
+func doctorCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var json = false
+    var i: usize = 2
+    while i < os.argc() {
+        let a = os.argv(i)
+        i = i + 1
+        if a == "--json" { json = true }
+        else { return usageOf(cmd) }
+    }
+    let version = "0.15.1-selfhost"
+    let plat = platformName()
+    let exe = os.self_exe(tl_path_a)
+    let cache = tl_cache_root()
+    var gitVerBuf: [256]u8
+    let gitVer = tl_git_version(gitVerBuf)
+    let gitOk = gitVer != ""
+
+    var tmpDir = temporaryFolder()
+    var tn = tl_put(tl_path_b, 0, tmpDir)
+    tn = tl_put(tl_path_b, tn, "/kuda-doctor-")
+    tn = tl_put(tl_path_b, tn, numberText(os.pid()))
+    let probePath = tl_path_b[0..tn].as_str()
+    let payload = b"kuda-doctor-ok"
+    var tmpOk = false
+    let wr = fs.write_file(probePath, payload)
+    if wr.err == 0 && wr.val == payload.len {
+        let rd = tl_read_file_into(probePath, tl_buf)
+        if rd.err == 0 && rd.val == payload.len && tl_buf[0..rd.val].as_str() == "kuda-doctor-ok" {
+            tmpOk = true
+        }
+        fs.unlink(probePath)
+    }
+
+    if !bundle { embeddedLibrary() }
+    let modCount = tl_count_embedded_modules(library[0..libSize])
+    let hasApidoc = resource(library[0..libSize], "internal/apidoc/topics.md").len > 0
+
+    if json {
+        print("{\"version\":")
+        tl_print_json_str(version)
+        print(",\"platform\":")
+        tl_print_json_str(plat)
+        print(",\"exe\":")
+        tl_print_json_str(exe)
+        print(",\"module_cache\":")
+        tl_print_json_str(cache)
+        print(",\"git_available\":{},\"git_version\":", gitOk)
+        tl_print_json_str(gitVer)
+        print(",\"temp_dir\":")
+        tl_print_json_str(tmpDir)
+        print(",\"temp_rw_ok\":{},\"zero_go\":true,\"embedded_modules\":{},\"embedded_apidoc\":{}}\n", tmpOk, modCount, hasApidoc)
+        return 0
+    }
+    println("kuda doctor")
+    println("  version:       {} (pure-Kuda native compiler)", version)
+    println("  platform:      {}", plat)
+    if exe != "" { println("  executable:    {}", exe) }
+    else { println("  executable:    (unavailable)") }
+    println("  module cache:  {}", cache)
+    if gitOk { println("  git:           {}", gitVer) }
+    else { println("  git:           not found (required only for \"kuda get\")") }
+    if tmpOk { println("  temp dir:      {} (read/write ok)", tmpDir) }
+    else { println("  temp dir:      {} (read/write FAILED)", tmpDir) }
+    println("  toolchain:     zero-Go self-hosted (no Go or C toolchain required)")
+    println("  embedded libs: {} std/x modules, apidoc={}", modCount, hasApidoc)
+    if !tmpOk { return 1 }
+    return 0
+}
+
+// --- kuda web-build [--scene3d] <entry.kd|dir> -o <out-dir> ---
+
+func tl_write_web_assets(outDir: str, scene3d: bool) -> bool uses /fs:rw, /io/stderr:wo {
+    let jsPath = join(outDir, "/", "boot.js")
+    let htmlPath = join(outDir, "/", "index.html")
+    var bootJs = ""
+    var indexHtml = ""
+    if scene3d {
+        bootJs = """
+const statusEl = document.getElementById("status");
+const canvas = document.getElementById("kuda-canvas");
+
+async function loadWasm() {
+  const resp = await fetch("./app.wasm");
+  if (!resp.ok) throw new Error("failed to fetch app.wasm: " + resp.status);
+  const bytes = await resp.arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  window.kudaWasm = instance.exports;
+  return instance.exports;
+}
+
+async function boot() {
+  try {
+    const exports = await loadWasm();
+    if (!navigator.gpu) {
+      if (statusEl) statusEl.textContent = "WASM loaded (WebGPU unavailable in this browser).";
+      if (typeof exports.main === "function") exports.main();
+      return;
+    }
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) {
+      if (statusEl) statusEl.textContent = "WASM loaded (no WebGPU adapter).";
+      return;
+    }
+    const device = await adapter.requestDevice();
+    const ctx = canvas ? canvas.getContext("webgpu") : null;
+    if (ctx) {
+      ctx.configure({ device, format: navigator.gpu.getPreferredCanvasFormat() });
+    }
+    if (statusEl) statusEl.textContent = "WebGPU + Kuda WASM ready.";
+    const frame = () => {
+      if (typeof exports.scene_frame === "function") exports.scene_frame();
+      requestAnimationFrame(frame);
+    };
+    if (typeof exports.scene_frame === "function") requestAnimationFrame(frame);
+    else if (typeof exports.main === "function") exports.main();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = String(err);
+    console.error(err);
+  }
+}
+
+boot();
+"""
+        indexHtml = """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Kuda WebGPU App</title>
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; background: #111; color: #eee; display: grid; place-items: center; min-height: 100vh; }
+    canvas { border: 1px solid #333; background: #000; }
+    #status { margin-top: 0.75rem; font-size: 0.9rem; color: #aaa; }
+  </style>
+</head>
+<body>
+  <main>
+    <canvas id="kuda-canvas" width="800" height="600"></canvas>
+    <div id="status">Loading app.wasm...</div>
+  </main>
+  <script type="module" src="./boot.js"></script>
+</body>
+</html>
+"""
+    } else {
+        bootJs = """
+const statusEl = document.getElementById("status");
+
+async function boot() {
+  try {
+    const resp = await fetch("./app.wasm");
+    if (!resp.ok) throw new Error("failed to fetch app.wasm: " + resp.status);
+    const bytes = await resp.arrayBuffer();
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    window.kudaWasm = instance.exports;
+    let msg = "Kuda WASM loaded.";
+    if (typeof instance.exports.main === "function") {
+      msg = "Kuda WASM main() returned: " + instance.exports.main();
+    }
+    if (statusEl) statusEl.textContent = msg;
+  } catch (err) {
+    if (statusEl) statusEl.textContent = String(err);
+    console.error(err);
+  }
+}
+
+boot();
+"""
+        indexHtml = """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Kuda Web App</title>
+  <style>
+    body { margin: 2rem; font-family: system-ui, sans-serif; background: #fafafa; color: #222; }
+  </style>
+</head>
+<body>
+  <div id="status">Loading app.wasm...</div>
+  <script type="module" src="./boot.js"></script>
+</body>
+</html>
+"""
+    }
+    let wj = fs.write_file(jsPath, bootJs.bytes())
+    if wj.err != 0 || wj.val != bootJs.len {
+        eprintln("kuda web-build: cannot write {} (error {})", jsPath, wj.err)
+        return false
+    }
+    let wh = fs.write_file(htmlPath, indexHtml.bytes())
+    if wh.err != 0 || wh.val != indexHtml.len {
+        eprintln("kuda web-build: cannot write {} (error {})", htmlPath, wh.err)
+        return false
+    }
+    return true
+}
+func webBuildCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var scene3d = false
+    var entry = ""
+    var outDir = ""
+    var i: usize = 2
+    while i < os.argc() {
+        let a = os.argv(i)
+        i = i + 1
+        if a == "--scene3d" {
+            scene3d = true
+        } else if a == "-o" {
+            if i >= os.argc() { return usageOf(cmd) }
+            outDir = os.argv(i)
+            i = i + 1
+        } else if a.starts_with("-") {
+            return usageOf(cmd)
+        } else if entry == "" {
+            entry = a
+        } else if outDir == "" {
+            outDir = a
+        } else {
+            return usageOf(cmd)
+        }
+    }
+    if entry == "" || outDir == "" { return usageOf(cmd) }
+    var target = entry
+    if tl_is_dir(entry) {
+        let candidate = join(entry, "/", "main.kd")
+        if !fs.exists(candidate) {
+            eprintln("kuda web-build: directory {} has no main.kd entry file", entry)
+            return 2
+        }
+        target = candidate
+    }
+    if !fs.exists(target) {
+        eprintln("kuda web-build: {} does not exist", target)
+        return 2
+    }
+    if suffix(target, ".kdm") {
+        eprintln("kuda web-build: KD2415 not supported by the native compiler yet: .kdm component {}", target)
+        return 2
+    }
+    let mk = fs.mkdir_all(outDir)
+    if mk.err != 0 {
+        eprintln("kuda web-build: cannot create {} (error {})", outDir, mk.err)
+        return 1
+    }
+    let wasmPath = join(outDir, "/", "app.wasm")
+    var exe = os.self_exe(tl_path_a)
+    if exe == "" { exe = "/proc/self/exe" }
+    var outLen: usize = 0
+    let args: [4]str = ["build", "--target=wasm32", target, wasmPath]
+    let rc = tl_run(exe, args, 120000, &mut outLen)
+    if rc != 0 {
+        if outLen > 0 {
+            var end = outLen
+            while end > 0 && (tl_out[end - 1] == 10u8 || tl_out[end - 1] == 13u8) { end = end - 1 }
+            eprintln("{}", tl_out[0..end].as_str())
+        }
+        else { eprintln("kuda web-build: wasm32 build failed (status {})", rc) }
+        return rc
+    }
+    if !tl_write_web_assets(outDir, scene3d) { return 1 }
+    var wasmSize: usize = 0
+    let fd = fs.open_ro(wasmPath)
+    if fd.err == 0 {
+        let sz = fs.fsize(fd.val)
+        if sz.err == 0 { wasmSize = sz.val as usize }
+        fs.close(fd.val)
+    }
+    println("built {} ({} bytes), {}/boot.js, {}/index.html", wasmPath, wasmSize, outDir, outDir)
+    return 0
+}
