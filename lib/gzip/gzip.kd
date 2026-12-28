@@ -10,8 +10,8 @@ struct GzipBits {
     written: usize,
 }
 
-// The decoder consumes at most 16 bits per read. It never fetches a whole
-// byte ahead, so next always points at the next byte after an alignment.
+// The decoder consumes at most 16 bits per read. A compressed block
+// returns any whole bytes prefetched by gz_symbol before the next header.
 func gz_bits(src: []u8, r: &mut GzipBits, n: u32) -> !u32 {
     if n > 16 {
         fail 1
@@ -34,6 +34,8 @@ func gz_bits(src: []u8, r: &mut GzipBits, n: u32) -> !u32 {
 struct GzipTree {
     count: [16]u16,
     symbols: [288]u16,
+    // Low four bits give the code width. Zero means use the canonical walk.
+    quick: [512]u16,
 }
 
 // Reject oversubscribed and incomplete trees. The literal and distance
@@ -76,10 +78,51 @@ func gz_tree(t: &mut GzipTree, lengths: []u8, complete: bool) -> bool {
             next[width] += 1
         }
     }
+    // DEFLATE packs the first bit of the canonical code in the lowest
+    // available bit. Repeat short codes over every possible suffix.
+    for i in 0..t.quick.len {
+        t.quick[i] = 0
+    }
+    var code = 0usize
+    var base = 0usize
+    for width in 1..10 {
+        code <<= 1
+        let step = 1usize << width
+        for j in 0..(t.count[width] as usize) {
+            var slot = 0usize
+            for bit in 0..width {
+                slot = (slot << 1) | ((code >> bit) & 1)
+            }
+            let entry = (t.symbols[base] << 4) | (width as u16)
+            while slot < t.quick.len {
+                t.quick[slot] = entry
+                slot += step
+            }
+            code += 1
+            base += 1
+        }
+    }
     return true
 }
 
 func gz_symbol(src: []u8, r: &mut GzipBits, t: &GzipTree) -> !usize {
+    // Refill only inside the DEFLATE slice. At most 8 + 16 bits can
+    // be buffered here. A short final code may need fewer than 9 bits.
+    if r.left < 9 && src.len - r.next >= 2 {
+        let pair = (src[r.next] as u32) | ((src[r.next + 1] as u32) << 8)
+        r.bits |= pair << r.left
+        r.next += 2
+        r.left += 16
+    }
+    if r.left >= 9 {
+        let entry = t.quick[(r.bits & 511) as usize]
+        if entry != 0 {
+            let width = (entry & 15) as u32
+            r.bits >>= width
+            r.left -= width
+            return (entry >> 4) as usize
+        }
+    }
     var code = 0u32
     var base = 0usize
     for width in 1..16 {
@@ -299,6 +342,11 @@ func InflateExact(src: []u8, dst: []mut u8) -> !usize {
                 fail 1
             }
             gz_compressed(src, &mut r, dst, kind == 1)?
+            // Restore the original cursor ahead of alignment and exact
+            // length checks. Keep only the current byte's remaining bits.
+            r.next -= (r.left >> 3) as usize
+            r.left &= 7
+            r.bits &= (1u32 << r.left) - 1
         }
         if last != 0 {
             break
