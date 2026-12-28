@@ -1,0 +1,217 @@
+pkg main
+
+var first: [256]usize
+var last: [256]usize
+var module: [256]usize
+var library: [1048576]u8
+var libSize: usize
+var bundle: bool
+var baseDir: str
+var outputPath: str
+var trusted: [256]bool
+
+func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
+    let start = count
+    lex(path,begin,end)
+    first[unitCount] = start
+    last[unitCount] = count-1
+    pos = start
+    need("pkg")
+    ident()
+    while take(".") { ident() }
+    first[unitCount] = pos
+    let name = tokens[pos-1].word
+    var ns = packageID(name)
+    if ns == 0 {
+        npkg = npkg+1
+        ns = npkg
+        packages[ns] = pos-1
+    }
+    module[unitCount] = ns
+    trusted[unitCount] = builtin
+    if !builtin && ns != 0 {
+        for u in 1..unitCount {
+            if trusted[u] && module[u] == ns { problem("cannot extend bundled package") }
+        }
+    }
+    if builtin {
+        if name == "system" { systemNS = ns }
+        if name == "linuxrt" { netNS = ns }
+    } else {
+        if name == "system" || name == "linuxrt" { problem("reserved runtime namespace") }
+        if root == 0 { root = ns }
+    }
+}
+func loadSource(path: str) uses /fs:rw {
+    let start = filled
+    readSource(path)
+    registerUnit(path,start,filled,false)
+}
+func packSize(n: usize) {
+    var x = n
+    for i in 0..4 {
+        library[libSize] = x as u8
+        libSize = libSize+1
+        x = x >> 8
+    }
+}
+func packBytes(b: []u8) {
+    if b.len+4 > library.len-libSize { problem("library too large") }
+    packSize(b.len)
+    for i in 0..b.len { library[libSize+i] = b[i] }
+    libSize = libSize+b.len
+}
+func packList(file: str) uses /fs:rw {
+    let start = filled
+    readSource(file)
+    let end = filled
+    var p = start
+    while p < end {
+        let a = p
+        while p < end && storage[p] > 32 { p = p+1 }
+        if p > a {
+            let path = storage[a..p].as_str()
+            packBytes(storage[a..p])
+            let off = filled
+            readSource(path)
+            packBytes(storage[off..filled])
+        }
+        p = p+1
+    }
+    filled = start
+}
+func getSize(p: usize) -> usize {
+    var n: usize = 0
+    for i in 0..4 { n = n*256+(library[p+3-i] as usize) }
+    return n
+}
+func unpack() {
+    var p: usize = 0
+    while p < libSize {
+        let n = getSize(p)
+        p = p+4
+        let name = library[p..p+n].as_str()
+        p = p+n
+        let m = getSize(p)
+        p = p+4
+        let start = filled
+        if m > storage.len-filled || m > libSize-p { problem("invalid library length") }
+        for i in 0..m { storage[filled+i] = library[p+i] }
+        filled = filled+m
+        registerUnit(name,start,filled,true)
+        p = p+m
+    }
+    if systemNS == 0 { problem("missing runtime sources") }
+}
+func parent(path: str) -> str {
+    let b = str.as_bytes(path)
+    var n = b.len
+    while n > 0 {
+        n = n-1
+        if b[n] == 47 {
+            if n == 0 { return "/" }
+            return b[0..n].as_str()
+        }
+    }
+    return "."
+}
+func project(path: str) -> str uses /fs:rw {
+    var dir = path
+    if suffix(dir,".kd") { dir = parent(dir) }
+    while true {
+        if fs.exists(join(dir,"/","kuda.toml")) { return dir }
+        let next = parent(dir)
+        if dir == next { break }
+        dir = next
+    }
+    return "."
+}
+func resolveImport(ns: usize) uses /fs:rw {
+    let pkgName = ident()
+    let start = written
+    appendText(baseDir)
+    var name = pkgName
+    while take(".") {
+        name = ident()
+        appendByte(47)
+        appendText(name)
+    }
+    let saved = pos
+    var other = packageID(name)
+    if other == 0 {
+        if name == pkgName || pkgName == "std" || pkgName == "x" { errorAt(pos-1,"unavailable import") }
+        directory(spellings[start..written].as_str())
+        pos = saved
+        other = packageID(name)
+        if other == 0 { errorAt(pos-1,"import package mismatch") }
+    }
+    if other == systemNS || other == netNS { problem("private runtime module") }
+    imports[ns*256+other] = true
+}
+func resolve() uses /fs:rw {
+    var u: usize = 1
+    while u <= unitCount {
+        pos = first[u]
+        while take("import") {
+            if take("(") {
+                while !take(")") {
+                    if take(";") || take(",") { continue }
+                    resolveImport(module[u])
+                }
+            } else { resolveImport(module[u]) }
+            take(";")
+        }
+        first[u] = pos
+        u = u+1
+    }
+}
+func main() -> i32 uses /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    let argc = os.argc()
+    if argc == 2 && os.argv(1) == "version" {
+        println("kuda native bootstrap compiler (linux/amd64)")
+        return 0
+    }
+    if argc < 5 || os.argv(1) != "build" {
+        eprintln("usage: kuda build [--target=native] -o output input")
+        return 2
+    }
+    var arg: usize = 2
+    var source: [256]usize
+    var n: usize = 0
+    while arg < argc {
+        let s = os.argv(arg)
+        if s == "-o" {
+            arg = arg+1
+            if arg == argc { problem("missing output name") }
+            outputPath = os.argv(arg)
+        } else if s == "--bundle" {
+            arg = arg+1
+            if arg == argc { problem("missing library manifest") }
+            packList(os.argv(arg))
+            bundle = true
+        } else if s != "--target=native" && s != "--platform=linux/amd64" && s != "--no-cache" {
+            if str.as_bytes(s).len == 0 || str.as_bytes(s)[0] == 45 { problem("unsupported option") }
+            if n == source.len { problem("too many source arguments") }
+            source[n] = arg
+            n = n+1
+        }
+        arg = arg+1
+    }
+    if n == 0 || outputPath == "" { problem("source and output required") }
+    if !bundle { embeddedLibrary() }
+    unpack()
+    baseDir = project(os.argv(source[0]))
+    for i in 0..n {
+        let path = os.argv(source[i])
+        if suffix(path,".kd") { loadSource(path) }
+        else { directory(path) }
+    }
+    resolve()
+    compile()
+    let out = fs.create_executable(outputPath,image[0..pc])
+    if out.err != 0 || out.val != pc {
+        eprintln("cannot create {} (error {})",outputPath,out.err)
+        return 1
+    }
+    return 0
+}

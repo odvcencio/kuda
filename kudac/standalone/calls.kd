@@ -1,0 +1,247 @@
+pkg main
+
+struct Argument { ty: usize, off: usize }
+var temporary: [8192]Member
+var locals: usize
+
+func localID(name: str) -> usize {
+    var i = locals
+    while i > 0 {
+        if tokens[temporary[i].name].word == name { return i }
+        i = i-1
+    }
+    return 0
+}
+func bindLocal(name: usize, ty: usize, off: usize) {
+    locals = locals+1
+    temporary[locals].name = name
+    temporary[locals].ty = ty
+    temporary[locals].offset = off
+}
+func localExpr(id: usize) -> usize {
+    let off = temporary[id].offset
+    if off >= 0x40000000 { reload(8); addOff(off-0x40000000) }
+    else { addr(off) }
+    place = true
+    return temporary[id].ty
+}
+func coerce(actual: usize, wanted: usize) {
+    if actual == wanted { return }
+    if view(wanted) && types[actual].kind == Array && types[wanted].elem == types[actual].elem {
+        let p = slot(16)
+        save(p)
+        imm(types[actual].length)
+        save(p-8)
+        addr(p)
+        place = false
+        return
+    }
+    if view(wanted) && view(actual) && types[wanted].elem == types[actual].elem { return }
+    if block(actual) || block(wanted) || actual == Void || wanted == Void { problem("incompatible value types") }
+    convert(actual,wanted)
+}
+func value(want: usize) -> usize {
+    let t = expr(want,1)
+    loadValue(t)
+    return t
+}
+func argument(want: usize) -> Argument {
+    let t = value(want)
+    let p = spill()
+    return Argument.{ ty:t, off:p }
+}
+func emitCall(f: usize, args: []Argument) -> usize {
+    if funcs[f].args != args.len { problem("argument count mismatch") }
+    let p = slot(funcs[f].size)
+    for j in 0..args.len {
+        let param = formal[f*16+j]
+        reload(args[j].off)
+        coerce(args[j].ty,param.ty)
+        target(p-param.offset)
+        storeValue(param.ty)
+    }
+    target(p)
+    callFunction(f)
+    let t = funcs[f].result
+    addr(p)
+    place = true
+    return t
+}
+func invoke(d: usize, receiver: usize) -> usize {
+    let generic = tokens[decls[d].start].word == "<"
+    var f: usize = 0
+    if !generic { f = instance(d,0,0) }
+    var args: [16]Argument
+    var n: usize = 0
+    if receiver != 0 {
+        let recv = formal[f*16].ty
+        if receiver == recv { loadValue(recv) }
+        else if types[recv].kind != Ref || types[recv].elem != receiver { problem("incompatible method receiver") }
+        args[0].ty = recv
+        args[0].off = spill()
+        n = 1
+    }
+    need("(")
+    while !take(")") {
+        if n == args.len { problem("argument limit") }
+        args[n] = argument(formal[f*16+n].ty)
+        n = n+1
+        if !take(",") && !is(")") { problem("argument separator") }
+    }
+    if generic {
+        // Infer type arguments from the receiver and element types of
+        // reference and slice arguments, in declaration order.
+        let start = decls[d].start
+        let a = types[args[0].ty].elem
+        var b: usize = 0
+        if tokens[start+2].word == "," { b = types[args[1].ty].elem }
+        f = instance(d,a,b)
+    }
+    return emitCall(f,args[0..n])
+}
+func rawCall(f: usize, p: usize) -> usize {
+    target(p)
+    callFunction(f)
+    addr(p)
+    place = true
+    return funcs[f].result
+}
+func printPart(fd: usize, t: usize) {
+    loadValue(t)
+    let p = slot(24)
+    if view(t) {
+        target(p-8)
+        copy(16)
+        imm(fd)
+        save(p)
+        rawCall(routine(systemNS,"printText"),p)
+    } else {
+        save(p-8)
+        imm(0)
+        if signed(t) { imm(1) }
+        save(p-16)
+        imm(fd)
+        save(p)
+        rawCall(routine(systemNS,"printNumber"),p)
+    }
+}
+func console(fd: usize) -> usize {
+    if fd == 1 { requireUse("io","stdout") }
+    else { requireUse("io","stderr") }
+    need("(")
+    if tokens[pos].kind != 3 {
+        let t = value(0)
+        printPart(fd,t)
+    } else {
+        let fmt = str.as_bytes(word())
+        pos = pos+1
+        var p: usize = 0
+        var start: usize = 0
+        while p < fmt.len {
+            if fmt[p] != 123 { p = p+1; continue }
+            if start < p { literal(fmt[start..p]); printPart(fd,String) }
+            p = p+1
+            let key = p
+            while p < fmt.len && fmt[p] != 125 { p = p+1 }
+            if p == fmt.len { problem("unclosed format field") }
+            if key == p {
+                need(",")
+                let t = value(0)
+                printPart(fd,t)
+            } else {
+                let id = localID(fmt[key..p].as_str())
+                var t: usize = 0
+                if id == 0 { t = globalExpr(lookup(namespace,fmt[key..p].as_str())) }
+                else { t = localExpr(id) }
+                printPart(fd,t)
+            }
+            p = p+1
+            start = p
+        }
+        if start < p { literal(fmt[start..p]); printPart(fd,String) }
+    }
+    need(")")
+    literal(b"\n")
+    printPart(fd,String)
+    place = false
+    return Void
+}
+func atomicCall(op: str) -> usize {
+    need("(")
+    let t = value(0)
+    if types[t].kind != Ref || types[t].elem != I64 { problem("expected i64 reference") }
+    let ptr = spill()
+    if op == "load_i64" {
+        need(")")
+        raw(b"\x48\x8b\x00")
+        return I64
+    }
+    need(",")
+    value(I64)
+    if op == "cas_i64" {
+        let expected = spill()
+        need(",")
+        value(I64)
+        raw(b"\x48\x89\xc1")
+        reload(expected)
+        rdi(ptr)
+        raw(b"\xf0\x48\x0f\xb1\x0f")
+        flag(4)
+        need(")")
+        return Bool
+    }
+    need(")")
+    rdi(ptr)
+    if op == "store_i64" || op == "xchg_i64" {
+        raw(b"\x48\x87\x07")
+        if op == "store_i64" { return Void }
+    } else if op == "add_i64" || op == "sub_i64" {
+        if op == "sub_i64" { raw(b"\x48\xf7\xd8") }
+        raw(b"\xf0\x48\x0f\xc1\x07")
+    } else { problem("unsupported atomic operation") }
+    return I64
+}
+func builtin(group: str, name: str) -> usize {
+    checkOperation(group,name)
+    if group == "net" { return netCall(name) }
+    if group == "atomic" { return atomicCall(name) }
+    if group == "str" && (name == "as_bytes" || name == "from_bytes") {
+        need("(")
+        let t = value(0)
+        need(")")
+        if !view(t) { problem("expected slice") }
+        if name == "as_bytes" { return compound(View,Byte,0) }
+        return String
+    }
+    if group == "str" && name == "eq" {
+        need("(")
+        value(String)
+        let x = spill()
+        need(",")
+        value(String)
+        need(")")
+        raw(b"\x48\x89\xc1")
+        reload(x)
+        return compareBytes("==")
+    }
+    if group == "os" && name == "resources" {
+        need("(")
+        need(")")
+        byte(184)
+        if assetsLink != 0 { problem("only one embedded resource reference is supported") }
+        assetsLink = pc
+        int32(0)
+        place = false
+        return compound(View,Byte,0)
+    }
+    if group == "os" && name == "exit" {
+        need("(")
+        value(I32)
+        need(")")
+        raw(b"\x89\xc7\xb8\xe7\x00\x00\x00\x0f\x05")
+        return Void
+    }
+    let d = lookup(systemNS,join(group,"_",name))
+    if d == 0 { errorAt(pos-1,"unsupported builtin") }
+    return invoke(d,0)
+}
