@@ -20,24 +20,24 @@ func ExerciseScopes() -> i32 {
     var fifo: Ring<u32>
     fifo.Init(data[..])
     if fifo.Cap() != 2 || fifo.Len() != 0 || fifo.Push(7u32) != .Ok { return 11 }
-    if fifo.Push(5u32) != .Ok || fifo.Push(3u32) != .Full || fifo.Pop().value != 7u32 { return 12 }
-    if fifo.Push(3u32) != .Ok || fifo.Pop().value != 5u32 || fifo.Pop().value != 3u32 { return 13 }
+    if fifo.Push(5u32) != .Ok || fifo.Push(3u32) != .Full || (fifo.Pop() ?? 0u32) != 7u32 { return 12 }
+    if fifo.Push(3u32) != .Ok || (fifo.Pop() ?? 0u32) != 5u32 || (fifo.Pop() ?? 0u32) != 3u32 { return 13 }
     var q: Deque<u32>
     q.Init(data[..])
     if q.PushFront(6u32) != .Ok || q.PushBack(9u32) != .Ok || q.Cap() != 2 || q.Len() != 2 { return 14 }
-    if q.PopBack().value != 9u32 || q.PopFront().value != 6u32 { return 15 }
+    if (q.PopBack() ?? 0u32) != 9u32 || (q.PopFront() ?? 0u32) != 6u32 { return 15 }
     var h: Heap<u32>
     h.Init(data[..])
     if h.Push(4u32) != .Ok || h.Push(9u32) != .Ok || h.Len() != 2 || h.Cap() != 2 { return 16 }
-    if h.Pop().value != 9u32 || h.Pop().value != 4u32 || h.Pop().err == .Ok { return 17 }
+    if (h.Pop() ?? 0u32) != 9u32 || (h.Pop() ?? 0u32) != 4u32 || h.Pop().is_some() { return 17 }
     var slots: [1]SlabSlot<u32>
     var bank: Slab<u32>
     if bank.Init(slots[..]) != .Ok || bank.Cap() != 1 { return 18 }
     let old = bank.Insert(4u32)
-    if !bank.Has(old) || bank.Len() != 1 || bank.Get(old).value != 4u32 { return 19 }
+    if !bank.Has(old) || bank.Len() != 1 || (bank.Get(old) ?? 0u32) != 4u32 { return 19 }
     if bank.Remove(old) != .Ok || bank.Has(old) || bank.Len() != 0 { return 20 }
     let fresh = bank.Insert(6u32)
-    if bank.Has(old) || bank.Get(fresh).value != 6u32 { return 21 }
+    if bank.Has(old) || (bank.Get(fresh) ?? 0u32) != 6u32 { return 21 }
     return 0
 }
 
@@ -47,8 +47,8 @@ func ExerciseArena() -> i32 {
     var v: Vec<i32>
     v.Init()
     if v.Reserve(&mut a, 9) != .Ok || v.Len() != 0 || v.Cap() < 9 { return 22 }
-    if v.Push(&mut a, 5) != .Ok || v.Get(&a, 0).value != 5 { return 23 }
-    if v.Set(&mut a, 0, -17) != .Ok || v.Pop(&a).value != -17 { return 24 }
+    if v.Push(&mut a, 5) != .Ok || (v.Get(&a, 0) ?? 0) != 5 { return 23 }
+    if v.Set(&mut a, 0, -17) != .Ok || (v.Pop(&a) ?? 0) != -17 { return 24 }
     v.Clear()
     if v.Len() != 0 || v.Reserve(&mut a, 10000) != .OutOfMemory { return 25 }
     var s: SmallVec<u32>
@@ -56,7 +56,7 @@ func ExerciseArena() -> i32 {
     for i in 0..6 {
         if s.Push(&mut a, i as u32) != .Ok { return 26 }
     }
-    if s.Len() != 6 || s.Get(&a, 5).value != 5u32 { return 27 }
+    if s.Len() != 6 || (s.Get(&a, 5) ?? 0u32) != 5u32 { return 27 }
     return 0
 }
 

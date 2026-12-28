@@ -64,8 +64,10 @@ func CheckText(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
     var b = NewStringBuilder(buf)
     if !AppendStr(&mut b,"Go") || !AppendCodepoint(&mut b,0x20ac) || !AppendCodepoint(&mut b,0x10ffff) { return 3; }
     if AppendCodepoint(&mut b,0xdfff) || BuilderString(&b).len != 9 || !ValidUTF8(ro[0..9]) { return 4; }
-    let a = UTF8Next(ro,2)
-    if !a.ok || a.value != 0x20ac || a.next != 5 || UTF8Next(ro,5).value != 0x10ffff { return 5; }
+    let zcp = Codepoint.{ next: 0, value: 0u32 }
+    let ao = UTF8Next(ro,2)
+    let a = ao ?? zcp
+    if ao.is_none() || a.value != 0x20ac || a.next != 5 || (UTF8Next(ro,5) ?? zcp).value != 0x10ffff { return 5; }
     BuilderReset(&mut b)
     if b.count != 0 { return 6; }
     var t = NewStringBuilder(tiny)
@@ -92,25 +94,30 @@ func float_eq(buf: []u8, n: usize, want: []u8) -> bool {
 }
 
 func CheckFloat(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
-    let x = ParseF64(b"-12.5e-1")
-    if !x.ok || x.val != -1.25 || x.consumed != 8 { return 1; }
+    let zf = Parsed.{ val: 0.0, consumed: 0 }
+    let xo = ParseF64(b"-12.5e-1")
+    let x = xo ?? zf
+    if xo.is_none() || x.val != -1.25 || x.consumed != 8 { return 1; }
     if !float_eq(ro,FmtF64(x.val,2,false,8,48,buf),b"-0001.25") { return 2; }
     if !float_eq(ro,FmtF64(9.999,2,true,10,32,buf),b"  1.00e+01") { return 3; }
     if !float_eq(ro,FmtF64(2.5,0,false,0,32,buf),b"2") || !float_eq(ro,FmtF64(3.5,0,false,0,32,buf),b"4") { return 4; }
     if !float_eq(ro,FmtF64(0.1,17,false,0,32,buf),b"0.10000000000000001") { return 5; }
     if !float_eq(ro,FmtF64(0.00123,2,true,0,32,buf),b"1.23e-03") { return 6; }
-    if ParseF64(b".").ok || ParseF64(b"1e-").ok || ParseF64(b"nan").ok || ParseF64(b"1.0x").ok { return 7; }
-    if ParseF64(b"1.7976931348623159e308").ok || ParseF64(b"1e9090").ok { return 8; }
-    let z = ParseF64(b"-1e-1000")
-    if !z.ok || math.f64_bits(z.val) != (1u64 << 63) || !float_eq(ro,FmtF64(z.val,0,false,0,32,buf),b"-0") { return 9; }
-    let min = ParseF64(b"4.9406564584124654e-324")
-    if !min.ok || math.f64_bits(min.val) != 1 || !float_eq(ro,FmtF64(min.val,3,true,0,32,buf),b"4.941e-324") { return 10; }
-    let max = ParseF64(b"1.7976931348623157e308")
-    if !max.ok || math.f64_bits(max.val) != 0x7fefffffffffffffu64 { return 11; }
+    if ParseF64(b".").is_some() || ParseF64(b"1e-").is_some() || ParseF64(b"nan").is_some() || ParseF64(b"1.0x").is_some() { return 7; }
+    if ParseF64(b"1.7976931348623159e308").is_some() || ParseF64(b"1e9090").is_some() { return 8; }
+    let zo = ParseF64(b"-1e-1000")
+    let z = zo ?? zf
+    if zo.is_none() || math.f64_bits(z.val) != (1u64 << 63) || !float_eq(ro,FmtF64(z.val,0,false,0,32,buf),b"-0") { return 9; }
+    let mino = ParseF64(b"4.9406564584124654e-324")
+    let min = mino ?? zf
+    if mino.is_none() || math.f64_bits(min.val) != 1 || !float_eq(ro,FmtF64(min.val,3,true,0,32,buf),b"4.941e-324") { return 10; }
+    let maxo = ParseF64(b"1.7976931348623157e308")
+    let max = maxo ?? zf
+    if maxo.is_none() || math.f64_bits(max.val) != 0x7fefffffffffffffu64 { return 11; }
     if !float_eq(ro,FmtF64(max.val,16,true,0,32,buf),b"1.7976931348623157e+308") { return 12; }
     tiny[0] = 99
     if FmtF64(1.0,3,false,0,32,tiny) != 0 || tiny[0] != 99 { return 13; }
-    if ParseF64(b"9007199254740993").val != 9007199254740992.0 { return 14; }
+    if (ParseF64(b"9007199254740993") ?? zf).val != 9007199254740992.0 { return 14; }
     return 0
 }
 `
