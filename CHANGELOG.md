@@ -87,6 +87,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `std.sort`: `Search`.
   - `std.path`: `JoinInto`, `CleanInto`.
   - `std.time`: `CivilDate.Days`, `DateFromDays`, `CivilDate.FormatISO`, `Instant.FormatRFC3339`.
+- Standard library functions that read input name the cause of a failure in a typed error, `T ! E`. Pass it on with `?`, or name each cause in a `match`. `stdlib/README.md` has the rule that decides between an optional and a typed error.
+  - `std.text`: `ParseUint`, `ParseInt`, `ParseHex` and `ParseFloat` fail with `NumberErr`, `NextCodepoint` with `Utf8Err`, and `FromBase64`, `FromBase64Url`, `FromUrl` and `FromForm` with `CodecErr`.
+  - `std.json`: `ReadString`, `ReadBool`, `ReadI64`, `ReadValue` and `Field` fail with `JsonErr`, which holds the offset. `JsonText` returns the finished text of a writer.
+  - `std.path`: `Normalize`. `std.time`: `ParseDate`, `ParseTimestamp`, `ParseInstant`.
+  - `std.decimal`: `Dec64.Add`, `Dec64.Sub`, `Fee`, `Discount` and `Share` report different scales, overflow and a division into no parts. The older functions wrap or return 0.
+  - `std.wire`: `CheckGsxmHeader`, `CheckCellbinHeader`, `DecodeUvarint`, `ByteReader.Check` and `ByteWriter.Written`. `EncodeUvarint` returns an optional.
+  - `std.http`: `Receive`, `Decode`, `Range`, `QueryValue`, `FormValue` and `Listener.AcceptClient`. `std.http` programs that parse a request now build with the self-hosted compiler. They used to stop with `expected identifier`.
+  - The 36 functions that these replace keep their behavior and are marked `@deprecated`. Five of them, `DecodeBase64`, `DecodeBase64Url`, `DecodeUrl`, `DecodeForm` and `path.CleanInto`, are themselves new in this release.
 
 ### Fixed
 

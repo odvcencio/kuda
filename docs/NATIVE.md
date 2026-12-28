@@ -698,6 +698,8 @@ For typed failures, declare a return type such as `u8 ! Bad`. Use `fail`
 with a unit, tuple or record variant. The `?` operator preserves the
 payload when propagating into a wider error set such as `i64 ! (Bad | Other)`.
 Use `match` to handle `Result.Ok(v)` and individual error variants.
+The parsers and decoders of the standard library return such errors, for
+example `text.ParseInt(s) -> i64 ! NumberErr`. `stdlib/README.md` has the rule.
 
 `i128` and `u128` use two 64-bit words, including in arguments and return
 values. Use the `i128` or `u128` suffix on large literals. Ordinary addition,
@@ -759,6 +761,8 @@ preview, run the suites against the compiler you want to test.
 ./darwin ./bin/kuda
 ./bin/kuda build -o ./verdict scripts/test_kudac_verdict.kd
 ./verdict ./bin/kuda
+./bin/kuda build -o ./stdlib-errors scripts/test_kudac_stdlib.kd
+./stdlib-errors ./bin/kuda
 ~~~
 
 The capacity suite generates packages of up to 1.1 MB in a temporary
@@ -767,8 +771,8 @@ The darwin suite builds programs for macOS and checks the files, but runs
 none of them.
 The verdict suite runs `check` and `build` on 220 small packages and programs
 and compares the code, the position and the reason. It takes about 5 seconds.
-The seal, tape, where, error and facts suites need a Linux/amd64 host; the tape suite
-also needs a loopback network. The seal suite skips
+The seal, tape, where, error, facts and standard library suites need a Linux/amd64
+host; the tape and standard library suites also need a loopback network. The seal suite skips
 the Landlock checks on a kernel older than 6.2. The first two suites passed on
 Linux AMD64 with an empty `PATH` for the native compiler and its programs. The
 feature suite also verified ARM64 ELF64 output. ARM64 execution was skipped

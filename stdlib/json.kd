@@ -51,6 +51,26 @@ func put_bytes(w: &mut JsonBuf, mut out: []mut u8, src: []u8) {
     }
 }
 
+enum JsonWriteErr {
+    Short,      // out or cap is too small
+    Unbalanced, // an object or an array was not opened, or not closed
+}
+
+// JsonText returns the text that a writer produced. The writer keeps its first
+// failure, so one call at the end covers every call before it.
+func JsonText(w: &JsonBuf, out: []u8) -> []u8 ! JsonWriteErr {
+    if w.overflow {
+        if w.pos < w.cap && w.pos < out.len {
+            fail JsonWriteErr.Unbalanced
+        }
+        fail JsonWriteErr.Short
+    }
+    if w.depth != 0u32 {
+        fail JsonWriteErr.Unbalanced
+    }
+    return out[0..w.pos]
+}
+
 func hex_lower(n: u8) -> u8 {
     if n < 10u8 {
         return 48u8 + n
@@ -247,36 +267,52 @@ func SkipWs(data: []u8, pos: usize) -> usize {
     return i
 }
 
-// ScanString scans an RFC 8259 string starting at pos (after skipping whitespace)
-// and returns the raw span [opening_quote .. closing_quote+1), or none on error.
-func ScanString(data: []u8, pos: usize) -> ?JsonSpan {
+// Why a value cannot be read. at is the offset of the first byte that does not
+// belong there.
+enum JsonErr {
+    End, // the text ends before the value does
+    Syntax(usize),
+    Range(usize), // the integer at this offset does not fit i64
+    Depth(usize), // more than 64 values are open here
+}
+
+enum KeyErr {
+    Missing,
+}
+
+// ReadString reads an RFC 8259 string starting at pos (after skipping whitespace)
+// and returns the raw span [opening_quote .. closing_quote+1).
+func ReadString(data: []u8, pos: usize) -> JsonSpan ! JsonErr {
     var i: usize = SkipWs(data, pos)
-    if i >= data.len || data[i] != 34u8 {
-        return none
+    if i >= data.len {
+        fail JsonErr.End
+    }
+    if data[i] != 34u8 {
+        fail JsonErr.Syntax(i)
     }
     let start: usize = i
     i = i + 1
     while i < data.len {
         let b: u8 = data[i]
         if b == 34u8 {
-            return some(JsonSpan.{ start: start, end: i + 1 })
+            return JsonSpan.{ start: start, end: i + 1 }
         }
         if b < 32u8 {
-            return none
+            fail JsonErr.Syntax(i)
         }
         if b == 92u8 {
             i = i + 1
             if i >= data.len {
-                return none
+                fail JsonErr.End
             }
             let esc: u8 = data[i]
             if esc == 117u8 {
-                if i + 4 >= data.len {
-                    return none
-                }
                 for h in 1..5 {
+                    if i + h >= data.len {
+                        fail JsonErr.End
+                    }
                     if !is_hex(data[i + h]) {
-                        return none
+                        fail JsonErr.Syntax(i + h)
                     }
                 }
                 i = i + 5
@@ -284,99 +320,109 @@ func ScanString(data: []u8, pos: usize) -> ?JsonSpan {
             }
             if esc != 34u8 && esc != 92u8 && esc != 47u8 && esc != 98u8 &&
                 esc != 102u8 && esc != 110u8 && esc != 114u8 && esc != 116u8 {
-                return none
+                fail JsonErr.Syntax(i)
             }
         }
         i = i + 1
     }
-    return none
+    fail JsonErr.End
 }
 
-func match_lit(data: []u8, pos: usize, lit: []u8) -> bool {
-    if pos + lit.len > data.len {
-        return false
-    }
+@deprecated("use ReadString")
+func ScanString(data: []u8, pos: usize) -> ?JsonSpan {
+    return match ReadString(data, pos) { Result.Ok(v) => some(v), _ => none, }
+}
+
+// The end of lit, which must be at pos.
+func literal_end(data: []u8, pos: usize, lit: []u8) -> usize ! JsonErr {
     for i in 0..lit.len {
+        if pos + i >= data.len {
+            fail JsonErr.End
+        }
         if data[pos + i] != lit[i] {
-            return false
+            fail JsonErr.Syntax(pos + i)
         }
     }
-    return true
+    return pos + lit.len
 }
 
-func ScanBool(data: []u8, pos: usize) -> ?JsonBool {
+func ReadBool(data: []u8, pos: usize) -> JsonBool ! JsonErr {
     let i: usize = SkipWs(data, pos)
-    if match_lit(data, i, b"true") {
-        return some(JsonBool.{ val: true, end: i + 4 })
+    if i < data.len && data[i] == 116u8 {
+        return JsonBool.{ val: true, end: literal_end(data, i, b"true")? }
     }
-    if match_lit(data, i, b"false") {
-        return some(JsonBool.{ val: false, end: i + 5 })
-    }
-    return none
+    return JsonBool.{ val: false, end: literal_end(data, i, b"false")? }
 }
 
-func ScanI64(data: []u8, pos: usize) -> ?JsonI64 {
-    var i: usize = SkipWs(data, pos)
+@deprecated("use ReadBool")
+func ScanBool(data: []u8, pos: usize) -> ?JsonBool {
+    return match ReadBool(data, pos) { Result.Ok(v) => some(v), _ => none, }
+}
+
+func is_digit(data: []u8, i: usize) -> bool {
+    return i < data.len && data[i] >= 48u8 && data[i] <= 57u8
+}
+
+func need_digit(data: []u8, i: usize) -> void ! JsonErr {
     if i >= data.len {
-        return none
+        fail JsonErr.End
     }
-    var neg: bool = false
-    if data[i] == 45u8 {
-        neg = true
+    if !is_digit(data, i) {
+        fail JsonErr.Syntax(i)
+    }
+}
+
+// ReadI64 reads an integer and leaves the byte after its digits unread. A
+// fraction or an exponent is therefore the caller's to check.
+func ReadI64(data: []u8, pos: usize) -> JsonI64 ! JsonErr {
+    var i: usize = SkipWs(data, pos)
+    let start: usize = i
+    var limit: u64 = 9223372036854775807u64
+    if i < data.len && data[i] == 45u8 {
+        limit = 9223372036854775808u64
         i = i + 1
     }
-    if i >= data.len || data[i] < 48u8 || data[i] > 57u8 {
-        return none
-    }
-    if data[i] == 48u8 && i + 1 < data.len && data[i + 1] >= 48u8 && data[i + 1] <= 57u8 {
-        return none
-    }
-    let max_pos: u64 = 9223372036854775807u64
-    let max_neg: u64 = 9223372036854775808u64
-    var limit: u64 = max_pos
-    if neg {
-        limit = max_neg
+    need_digit(data, i)?
+    if data[i] == 48u8 && is_digit(data, i + 1) {
+        fail JsonErr.Syntax(i + 1)
     }
     var acc: u64 = 0u64
-    while i < data.len && data[i] >= 48u8 && data[i] <= 57u8 {
+    while is_digit(data, i) {
         let d: u64 = (data[i] - 48u8) as u64
         if acc > (limit - d) / 10u64 {
-            return none
+            fail JsonErr.Range(start)
         }
         acc = acc * 10u64 + d
         i = i + 1
     }
-    if neg {
-        if acc == max_neg {
-            let min_i64: i64 = (0 - 9223372036854775807) - 1
-            return some(JsonI64.{ val: min_i64, end: i })
-        }
-        return some(JsonI64.{ val: 0 - (acc as i64), end: i })
+    if data[start] == 45u8 {
+        return JsonI64.{ val: (0u64 - acc) as i64, end: i }
     }
-    return some(JsonI64.{ val: acc as i64, end: i })
+    return JsonI64.{ val: acc as i64, end: i }
 }
 
-func scan_number_end(data: []u8, start: usize) -> usize {
+@deprecated("use ReadI64")
+func ScanI64(data: []u8, pos: usize) -> ?JsonI64 {
+    return match ReadI64(data, pos) { Result.Ok(v) => some(v), _ => none, }
+}
+
+func number_end(data: []u8, start: usize) -> usize ! JsonErr {
     var i: usize = start
     if i < data.len && data[i] == 45u8 {
         i = i + 1
     }
-    if i >= data.len || data[i] < 48u8 || data[i] > 57u8 {
-        return 0
-    }
+    need_digit(data, i)?
     if data[i] == 48u8 {
         i = i + 1
     } else {
-        while i < data.len && data[i] >= 48u8 && data[i] <= 57u8 {
+        while is_digit(data, i) {
             i = i + 1
         }
     }
     if i < data.len && data[i] == 46u8 {
         i = i + 1
-        if i >= data.len || data[i] < 48u8 || data[i] > 57u8 {
-            return 0
-        }
-        while i < data.len && data[i] >= 48u8 && data[i] <= 57u8 {
+        need_digit(data, i)?
+        while is_digit(data, i) {
             i = i + 1
         }
     }
@@ -385,126 +431,84 @@ func scan_number_end(data: []u8, start: usize) -> usize {
         if i < data.len && (data[i] == 43u8 || data[i] == 45u8) {
             i = i + 1
         }
-        if i >= data.len || data[i] < 48u8 || data[i] > 57u8 {
-            return 0
-        }
-        while i < data.len && data[i] >= 48u8 && data[i] <= 57u8 {
+        need_digit(data, i)?
+        while is_digit(data, i) {
             i = i + 1
         }
     }
     return i
 }
 
-// skip_value advances past one RFC 8259 JSON value (including nested objects/arrays)
-// starting at pos after whitespace. Returns 0 on syntax error or nesting overflow.
-func SkipValue(data: []u8, pos: usize) -> usize {
+// The end of a string, number, true, false or null at pos.
+func scalar_end(data: []u8, pos: usize) -> usize ! JsonErr {
+    let b: u8 = data[pos]
+    if b == 34u8 {
+        let span = ReadString(data, pos)?
+        return span.end
+    }
+    if b == 116u8 {
+        return literal_end(data, pos, b"true")
+    }
+    if b == 102u8 {
+        return literal_end(data, pos, b"false")
+    }
+    if b == 110u8 {
+        return literal_end(data, pos, b"null")
+    }
+    if b != 45u8 && !is_digit(data, pos) {
+        fail JsonErr.Syntax(pos)
+    }
+    return number_end(data, pos)
+}
+
+// ReadValue returns the span of the RFC 8259 value that starts at pos after
+// whitespace. It matches brackets up to 64 deep and reads each scalar inside
+// them, but it does not check where the commas and colons are.
+func ReadValue(data: []u8, pos: usize) -> JsonSpan ! JsonErr {
     var i: usize = SkipWs(data, pos)
     if i >= data.len {
-        return 0
+        fail JsonErr.End
     }
-    let first: u8 = data[i]
-    if first == 34u8 {
-        let sp = ScanString(data, i)
-        if sp.is_none() {
-            return 0
-        }
-        return (sp ?? JsonSpan.{ start: 0, end: 0 }).end
+    let start: usize = i
+    if data[i] != 123u8 && data[i] != 91u8 {
+        return JsonSpan.{ start: start, end: scalar_end(data, i)? }
     }
-    if match_lit(data, i, b"true") {
-        return i + 4
-    }
-    if match_lit(data, i, b"false") {
-        return i + 5
-    }
-    if match_lit(data, i, b"null") {
-        return i + 4
-    }
-    if first == 45u8 || (first >= 48u8 && first <= 57u8) {
-        return scan_number_end(data, i)
-    }
-    if first != 123u8 && first != 91u8 {
-        return 0
-    }
-    // Iterative container skip with explicit 64-deep stack (1 = object, 2 = array).
+    // The closing byte of each open container.
     var stack: [64]u8
-    var sp_top: usize = 0
-    if first == 123u8 {
-        stack[sp_top] = 1u8
-    } else {
-        stack[sp_top] = 2u8
-    }
-    sp_top = 1
-    i = i + 1
-    while sp_top > 0 {
+    var top: usize = 0
+    while true {
         i = SkipWs(data, i)
         if i >= data.len {
-            return 0
+            fail JsonErr.End
         }
         let b: u8 = data[i]
-        if b == 34u8 {
-            let ss = ScanString(data, i)
-            if ss.is_none() {
-                return 0
-            }
-            i = (ss ?? JsonSpan.{ start: 0, end: 0 }).end
-            continue
-        }
         if b == 123u8 || b == 91u8 {
-            if sp_top >= 64 {
-                return 0
+            if top >= 64 {
+                fail JsonErr.Depth(i)
             }
-            if b == 123u8 {
-                stack[sp_top] = 1u8
-            } else {
-                stack[sp_top] = 2u8
+            stack[top] = b + 2u8
+            top = top + 1
+        } else if b == 125u8 || b == 93u8 {
+            if stack[top - 1] != b {
+                fail JsonErr.Syntax(i)
             }
-            sp_top = sp_top + 1
-            i = i + 1
-            continue
-        }
-        if b == 125u8 {
-            if stack[sp_top - 1] != 1u8 {
-                return 0
+            top = top - 1
+            if top == 0 {
+                return JsonSpan.{ start: start, end: i + 1 }
             }
-            sp_top = sp_top - 1
-            i = i + 1
+        } else if b != 58u8 && b != 44u8 {
+            i = scalar_end(data, i)?
             continue
         }
-        if b == 93u8 {
-            if stack[sp_top - 1] != 2u8 {
-                return 0
-            }
-            sp_top = sp_top - 1
-            i = i + 1
-            continue
-        }
-        if b == 58u8 || b == 44u8 {
-            i = i + 1
-            continue
-        }
-        if match_lit(data, i, b"true") {
-            i = i + 4
-            continue
-        }
-        if match_lit(data, i, b"false") {
-            i = i + 5
-            continue
-        }
-        if match_lit(data, i, b"null") {
-            i = i + 4
-            continue
-        }
-        if b == 45u8 || (b >= 48u8 && b <= 57u8) {
-            let ne: usize = scan_number_end(data, i)
-            if ne == 0 {
-                return 0
-            }
-            i = ne
-            continue
-        }
-        return 0
+        i = i + 1
     }
-    return i
+    fail JsonErr.End
+}
+
+// The end of the value at pos, or 0 on failure.
+@deprecated("use ReadValue")
+func SkipValue(data: []u8, pos: usize) -> usize {
+    return match ReadValue(data, pos) { Result.Ok(v) => v.end, _ => 0, }
 }
 
 // key_span_equals compares a scanned JSON string key span (raw, including quotes)
@@ -563,46 +567,119 @@ func key_span_equals(data: []u8, sp: JsonSpan, target: []u8) -> bool {
     return ti == target.len
 }
 
-// FindFieldValue locates a top-level field's exact raw byte span inside a JSON
-// object without allocating. Nested objects/arrays are skipped in full.
-func FindFieldValue(data: []u8, target_key: []u8) -> ?JsonSpan {
+// Field returns the raw span of the value of a top-level field of a JSON object.
+// It reads the text only as far as that value. Nested values are skipped.
+func Field(data: []u8, key: []u8) -> JsonSpan ! (JsonErr | KeyErr) {
     var i: usize = SkipWs(data, 0)
-    if i >= data.len || data[i] != 123u8 {
-        return none
-    }
+    need_byte(data, i, 123u8)?
     i = SkipWs(data, i + 1)
     if i < data.len && data[i] == 125u8 {
-        return none
+        fail KeyErr.Missing
     }
-    while i < data.len {
-        let kopt = ScanString(data, i)
-        if kopt.is_none() {
-            return none
+    while true {
+        let name = ReadString(data, i)?
+        i = SkipWs(data, name.end)
+        need_byte(data, i, 58u8)?
+        let value = ReadValue(data, i + 1)?
+        if key_span_equals(data, name, key) {
+            return value
         }
-        let ksp: JsonSpan = kopt ?? JsonSpan.{ start: 0, end: 0 }
-        i = SkipWs(data, ksp.end)
-        if i >= data.len || data[i] != 58u8 {
-            return none
+        i = SkipWs(data, value.end)
+        if i < data.len && data[i] == 125u8 {
+            fail KeyErr.Missing
         }
-        let vstart: usize = SkipWs(data, i + 1)
-        let vend: usize = SkipValue(data, vstart)
-        if vend == 0 {
-            return none
-        }
-        if key_span_equals(data, ksp, target_key) {
-            return some(JsonSpan.{ start: vstart, end: vend })
-        }
-        i = SkipWs(data, vend)
-        if i >= data.len {
-            return none
-        }
-        if data[i] == 125u8 {
-            return none
-        }
-        if data[i] != 44u8 {
-            return none
-        }
-        i = SkipWs(data, i + 1)
+        need_byte(data, i, 44u8)?
+        i = i + 1
     }
-    return none
+    fail JsonErr.End
+}
+
+func need_byte(data: []u8, i: usize, want: u8) -> void ! JsonErr {
+    if i >= data.len {
+        fail JsonErr.End
+    }
+    if data[i] != want {
+        fail JsonErr.Syntax(i)
+    }
+}
+
+// None means that the key is missing or that the text is not JSON.
+@deprecated("use Field")
+func FindFieldValue(data: []u8, target_key: []u8) -> ?JsonSpan {
+    return match Field(data, target_key) { Result.Ok(v) => some(v), _ => none, }
+}
+
+test "ReadString names what is wrong" {
+    assert(match ReadString(b" \"a\\n\\u00e9\" ", 0) { Result.Ok(v) => v.start == 1 && v.end == 12, _ => false, })
+    assert(match ReadString(b"  ", 0) { JsonErr.End => true, _ => false, })
+    assert(match ReadString(b"\"ab", 0) { JsonErr.End => true, _ => false, })
+    assert(match ReadString(b"\"\\u00", 0) { JsonErr.End => true, _ => false, })
+    assert(match ReadString(b"7", 0) { JsonErr.Syntax(at) => at == 0, _ => false, })
+    assert(match ReadString(b"\"a\nb\"", 0) { JsonErr.Syntax(at) => at == 2, _ => false, })
+    assert(match ReadString(b"\"\\q\"", 0) { JsonErr.Syntax(at) => at == 2, _ => false, })
+    assert(match ReadString(b"\"\\u00x0\"", 0) { JsonErr.Syntax(at) => at == 5, _ => false, })
+}
+
+test "ReadBool names what is wrong" {
+    assert(match ReadBool(b" true", 0) { Result.Ok(v) => v.val && v.end == 5, _ => false, })
+    assert(match ReadBool(b"false", 0) { Result.Ok(v) => !v.val && v.end == 5, _ => false, })
+    assert(match ReadBool(b"tr", 0) { JsonErr.End => true, _ => false, })
+    assert(match ReadBool(b"", 0) { JsonErr.End => true, _ => false, })
+    assert(match ReadBool(b"fall", 0) { JsonErr.Syntax(at) => at == 3, _ => false, })
+    assert(match ReadBool(b"1", 0) { JsonErr.Syntax(at) => at == 0, _ => false, })
+}
+
+test "ReadI64 names what is wrong" {
+    assert(match ReadI64(b" -9223372036854775808,", 0) { Result.Ok(v) => v.val == -9223372036854775807i64 - 1 && v.end == 21, _ => false, })
+    assert(match ReadI64(b"1.5", 0) { Result.Ok(v) => v.val == 1 && v.end == 1, _ => false, })
+    assert(match ReadI64(b"-", 0) { JsonErr.End => true, _ => false, })
+    assert(match ReadI64(b"-x", 0) { JsonErr.Syntax(at) => at == 1, _ => false, })
+    assert(match ReadI64(b"01", 0) { JsonErr.Syntax(at) => at == 1, _ => false, })
+    assert(match ReadI64(b"  9223372036854775808", 0) { JsonErr.Range(at) => at == 2, _ => false, })
+}
+
+test "ReadValue names what is wrong" {
+    assert(match ReadValue(b" {\"a\": [1, -2.5e+3, null], \"b\": {}} ", 0) { Result.Ok(v) => v.start == 1 && v.end == 35, _ => false, })
+    assert(match ReadValue(b"null", 0) { Result.Ok(v) => v.end == 4, _ => false, })
+    assert(match ReadValue(b"[1, 2", 0) { JsonErr.End => true, _ => false, })
+    assert(match ReadValue(b"[1.]", 0) { JsonErr.Syntax(at) => at == 3, _ => false, })
+    assert(match ReadValue(b"[1}", 0) { JsonErr.Syntax(at) => at == 2, _ => false, })
+    assert(match ReadValue(b"]", 0) { JsonErr.Syntax(at) => at == 0, _ => false, })
+    var deep: [65]u8
+    for i in 0..deep.len { deep[i] = 91u8 }
+    assert(match ReadValue(deep[..], 0) { JsonErr.Depth(at) => at == 64, _ => false, })
+}
+
+test "Field tells a missing key from broken text" {
+    let doc: []u8 = b"{\"id\": 7, \"tags\": [1, 2], \"on\": true}"
+    assert(match Field(doc, b"tags") { Result.Ok(v) => v.start == 18 && v.end == 24, _ => false, })
+    assert(match Field(doc, b"name") { KeyErr.Missing => true, _ => false, })
+    assert(match Field(b"{}", b"id") { KeyErr.Missing => true, _ => false, })
+    assert(match Field(b"{\"id\": 7", b"on") { JsonErr.End => true, _ => false, })
+    assert(match Field(b"{\"id\" 7}", b"on") { JsonErr.Syntax(at) => at == 6, _ => false, })
+    assert(match Field(b"{\"id\": 7,}", b"on") { JsonErr.Syntax(at) => at == 9, _ => false, })
+    assert(match Field(b"[]", b"on") { JsonErr.Syntax(at) => at == 0, _ => false, })
+}
+
+test "JsonText names what a writer did wrong" {
+    var out: [8]u8
+    var w = JsonInit(out.len)
+    ArrBegin(&mut w, out[..])
+    U64Val(&mut w, out[..], 12)
+    assert(match JsonText(&w, out[..]) { JsonWriteErr.Unbalanced => true, _ => false, })
+    ArrEnd(&mut w, out[..])
+    assert(match JsonText(&w, out[..]) { Result.Ok(v) => v.len == 4 && v[0] == 91u8 && v[3] == 93u8, _ => false, })
+    ArrEnd(&mut w, out[..])
+    assert(match JsonText(&w, out[..]) { JsonWriteErr.Unbalanced => true, _ => false, })
+    var small = JsonInit(3)
+    StrVal(&mut small, out[..], b"abc")
+    assert(match JsonText(&small, out[..]) { JsonWriteErr.Short => true, _ => false, })
+}
+
+test "the older scanners agree with the new ones" {
+    assert(ScanString(b"\"a\"", 0).is_some() && ScanString(b"a", 0).is_none())
+    assert(ScanBool(b"true", 0).is_some() && ScanBool(b"tru", 0).is_none())
+    assert(ScanI64(b"5", 0).is_some() && ScanI64(b"x", 0).is_none())
+    assert(SkipValue(b"[1, 2]", 0) == 6 && SkipValue(b"[1, 2", 0) == 0)
+    assert(FindFieldValue(b"{\"a\": 1}", b"a").is_some() && FindFieldValue(b"{\"a\": 1}", b"b").is_none())
 }

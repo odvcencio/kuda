@@ -491,9 +491,9 @@ result type of a function in another package. State the type in the
 declaration to have such a result checked:
 
 ~~~kuda
-let port: ?u64 = text.ParseU64(arg)
-guard port.has_val else { return 2 }
-listen(port.val)
+let at: ?usize = text.Find(line, b"=")
+guard at.has_val else { return 2 }
+cut(at.val)
 ~~~
 
 For KD3007, the checker follows direct calls to functions in the same
@@ -1739,6 +1739,23 @@ runs from the unpacked archive.
 ./bin/kuda run scripts/test_kudac_space.kd -- ./bin/kuda
 ```
 
+The functions of `std.text`, `std.json`, `std.path`, `std.time`, `std.decimal`,
+`std.wire` and `std.http` that read input name the cause of a failure in a typed
+error. See "Typed errors" below, and `stdlib/README.md` for the rule. Older names
+with an optional, `0` or `-1` still work and are marked `@deprecated`, so
+`check <dir>` names the replacement for each call. One suite covers the typed
+functions of the seven modules.
+
+```sh
+./bin/kuda run scripts/test_kudac_stdlib.kd -- ./bin/kuda
+```
+
+The test block of one of these modules runs with `kuda test stdlib/json.kd`.
+`std.text`, `std.crypto`, `std.sort` and `x.turboquant` are part of every
+program, so `kuda test` refuses their source files with
+`cannot extend bundled package`. The suite runs a copy of `stdlib/text.kd` under
+another package name.
+
 ## Generic types and functions
 
 A struct takes at most two type parameters and a function at most four. A
@@ -1912,6 +1929,17 @@ the expression itself, so a copy such as `let e = r.err` is not checked.
 An untyped `!T` function cannot pass on a typed error with `?`. Match the
 error there, or name the types in the signature. A `test` block can use `?` on
 any result.
+
+The standard library uses the same form. This function passes on what
+`text.ParseUint` reports and adds a limit of its own:
+
+```kuda
+func Port(field: []u8) -> u16 ! text.NumberErr {
+    let n = text.ParseUint(field)?
+    if n > 65535 { fail text.NumberErr.Range }
+    return n as u16
+}
+```
 
 When `main` returns a typed error, the exit status is the position of the
 error type in the set, counted from 1 with the names in alphabetical order.

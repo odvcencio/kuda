@@ -138,8 +138,9 @@ limit is inclusive. A successful scan leaves the delimiter at `consumed`.
 Check that delimiter before accepting a frame. When a frame is split after
 a digit, wait for more data. If there are no digits or the value exceeds
 the limit, `ok` is false, `val` is zero and `consumed` gives the first
-rejected offset. Use `ParseU64` or `ParseI64` when the whole field must be
-a number.
+rejected offset. Use `ParseUint` or `ParseInt` when the whole field must be
+a number. They fail with `text.NumberErr`, which says whether the field was
+empty, at which offset it stopped being a number, or that it was out of range.
 
 `sort.PartialSortBy(&order, items, count)` puts the first `count` items
 in comparator order, leaving the suffix unordered. It uses an in-place

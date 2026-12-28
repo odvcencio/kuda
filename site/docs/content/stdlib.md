@@ -9,20 +9,20 @@ Kuda embeds 16 core standard library modules directly inside the compiler binary
 | `stdlib/collections.kd` | `import std.collections` | 2020 | 265 | Caller-buffered zero-alloc `BitSet256`, `Ring64`, generational `Slab64`, `HashMap64`, `MapU64`, generic `Map<K, V>`, `Set<T>`, `OrderedMap<K, V>`, `SlabArena`, and typed arena vectors. |
 | `stdlib/core.kd` | `import std.core` | 205 | 23 | Core comparison, clamping, alignment, bit utilities, and invariant helpers. |
 | `stdlib/crypto.kd` | `import std.crypto` | 558 | 36 | Constant-time SHA-256, HMAC-SHA256, HKDF, ChaCha20, Poly1305, and AEAD helpers. |
-| `stdlib/decimal.kd` | `import std.decimal` | 82 | 13 | Exact 128-bit scaled fixed-point `Dec128` arithmetic compatible with financial ledgers. |
-| `stdlib/json.kd` | `import std.json` | 610 | 21 | Zero-allocation streaming RFC 8259 JSON scanner and buffered writer. |
+| `stdlib/decimal.kd` | `import std.decimal` | 216 | 19 | Exact 128-bit scaled fixed-point `Dec128` arithmetic compatible with financial ledgers. |
+| `stdlib/json.kd` | `import std.json` | 685 | 30 | Zero-allocation streaming RFC 8259 JSON scanner and buffered writer. |
 | `stdlib/math.kd` | `import std.math` | 983 | 87 | Deterministic libm-free scalar math (`ExpF64`, `LogF64`, trig, rounding, IEEE-754 bit helpers). |
 | `stdlib/math3d.kd` | `import std.math3d` | 359 | 33 | Vectors, quaternions, 4x4 matrices, projections, and transforms for graphics and simulation. |
-| `stdlib/path.kd` | `import std.path` | 290 | 11 | Traversal-safe POSIX and Plan 9 path cleaning, joining, splitting, and extension helpers. |
+| `stdlib/path.kd` | `import std.path` | 333 | 13 | Traversal-safe POSIX and Plan 9 path cleaning, joining, splitting, and extension helpers. |
 | `stdlib/plan9.kd` | `import std.plan9` | 70 | 18 | Plan 9 wire constants, capability path helpers, and message framing utilities. |
 | `stdlib/pqc.kd` | `import std.pqc` | 378 | 25 | Post-quantum cryptographic primitives (constant-time checked). |
 | `stdlib/sci.kd` | `import std.sci` | 535 | 36 | Scientific computing kernels including FFT, DSP windows, statistics, and numerical solvers. |
 | `stdlib/space.kd` | `import std.space` | 247 | 33 | Positions, directions, transforms and colours whose types name their space. Self-hosted compiler only. |
 | `stdlib/sort.kd` | `import std.sort` | 371 | 26 | Zero-allocation in-place sorting and binary search helpers. |
 | `stdlib/task.kd` | `import std.task` | 110 | 14 | Durable task journal descriptors, frame validation, and resume metadata helpers. |
-| `stdlib/text.kd` | `import std.text` | 1131 | 79 | Caller-buffered `StringBuilder`, UTF-8 checks, ASCII trimming, Base64/Base64URL, HTML/URL escaping, integer and float parsing/formatting. |
-| `stdlib/time.kd` | `import std.time` | 291 | 21 | Civil date calendar conversion, RFC 3339 / ISO 8601 parsing and formatting, and expiry checks. |
-| `stdlib/wire.kd` | `import std.wire` | 448 | 59 | Exact `GsxmHeader` / `CellbinHeader` validation, CRC32-IEEE, varint/zigzag, and endian-explicit `ByteReader`/`ByteWriter` cursors. |
+| `stdlib/text.kd` | `import std.text` | 1266 | 91 | Caller-buffered `StringBuilder`, UTF-8 checks, ASCII trimming, Base64/Base64URL, HTML/URL escaping, integer and float parsing/formatting. |
+| `stdlib/time.kd` | `import std.time` | 366 | 25 | Civil date calendar conversion, RFC 3339 / ISO 8601 parsing and formatting, and expiry checks. |
+| `stdlib/wire.kd` | `import std.wire` | 505 | 67 | Exact `GsxmHeader` / `CellbinHeader` validation, CRC32-IEEE, varint/zigzag, and endian-explicit `ByteReader`/`ByteWriter` cursors. |
 
 :::note
 Every exported symbol begins with an uppercase letter (pure Go capitalization visibility). All embedded modules ship offline inside the `kuda` compiler binary with zero external dependencies.
@@ -54,7 +54,8 @@ func main() -> i32 {
 
 ## Results that can be absent
 
-A function that can fail to find or produce a value returns an optional.
+A function that can only fail to find a value, or to fit it in a buffer,
+returns an optional.
 Test it, or give a fallback with `??`:
 
 ```kuda
@@ -74,11 +75,49 @@ func main() -> i32 {
 }
 ```
 
-Some modules still have older names that return `-1`, `0` or
+## Results that name a cause
+
+A function whose caller can act on the cause of a failure returns a typed
+error. Pass it on with `?`, or name each cause in a `match`:
+
+```kuda
+pkg port_demo
+
+import std.text
+
+func port(field: []u8) -> u16 ! text.NumberErr {
+    let n = text.ParseUint(field)?
+    if n > 65535 { fail text.NumberErr.Range }
+    return n as u16
+}
+
+func problem(field: []u8) -> str {
+    return match port(field) {
+        Result.Ok(_) => "",
+        text.NumberErr.Empty => "no port",
+        text.NumberErr.BadDigit(_) => "not a number",
+        text.NumberErr.Range => "above 65535",
+    }
+}
+
+func main() -> i32 {
+    if problem(b"8080") != "" { return 1 }
+    if problem(b"80a") != "not a number" { return 2 }
+    if problem(b"70000") != "above 65535" { return 3 }
+    return 0
+}
+```
+
+Six modules on this page have such functions: `std.text` (numbers and
+decoders), `std.json`, `std.path`, `std.time`, `std.decimal` and `std.wire`.
+`std.http` has them too, for reading a request, for query and form fields and
+for byte ranges. The rule that decides between an optional and a typed error
+is in `stdlib/README.md`.
+
+These modules still have older names that return `none`, `-1`, `0` or
 `text.Bad()` for the same case. They keep working and carry
 `@deprecated`. `kuda check <dir>` reports each call of one as `KD7018` and
-names the replacement. The tables below list them for `std.text`,
-`std.sort`, `std.path` and `std.time`.
+names the replacement. The tables below list them.
 
 ## `std.collections` (`stdlib/collections.kd`)
 
@@ -455,23 +494,34 @@ Exact 128-bit scaled fixed-point `Dec128` arithmetic compatible with financial l
 ```kuda no_check
 enum RoundMode : u8
 struct Dec64
+enum DecimalErr
 ```
 
 ### `std.decimal` functions (11)
 
 ```kuda no_check
 func Dec64FromCents(cents: i64) -> Dec64
-func Dec64Add(a: Dec64, b: Dec64) -> Dec64
-func Dec64Sub(a: Dec64, b: Dec64) -> Dec64
+func (a: Dec64) Add(b: Dec64) -> Dec64 ! DecimalErr
+func (a: Dec64) Sub(b: Dec64) -> Dec64 ! DecimalErr
 func Dec64IsZero(d: Dec64) -> bool
 func Dec64IsNegative(d: Dec64) -> bool
 func Comp3ByteLen(total_digits: u32) -> u32
 func RoundModeIsBankers(mode: RoundMode) -> bool
-func FeeBpsI64(amount: i64, bps: i64) -> i64
-func DiscountBpsI64(amount: i64, bps: i64) -> i64
+func Fee(amount: i64, bps: i64) -> i64 ! DecimalErr
+func Discount(amount: i64, bps: i64) -> i64 ! DecimalErr
+func Share(total: i64, parts: i64) -> i64 ! DecimalErr
 func ClampScaled(v: i64, lo: i64, hi: i64) -> i64
-func SplitEven(total: i64, parts: i64) -> i64
 ```
+
+### `std.decimal` deprecated functions (5)
+
+| Old name | Use | Old result on failure |
+| --- | --- | --- |
+| `Dec64Add` | `Dec64.Add` | ignores a second scale and wraps |
+| `Dec64Sub` | `Dec64.Sub` | ignores a second scale and wraps |
+| `FeeBpsI64` | `Fee` | wraps |
+| `DiscountBpsI64` | `Discount` | wraps |
+| `SplitEven` | `Share` | `0`, also for a share of 0 |
 
 ## `std.json` (`stdlib/json.kd`)
 
@@ -484,12 +534,16 @@ struct JsonBuf
 struct JsonSpan
 struct JsonI64
 struct JsonBool
+enum JsonWriteErr
+enum JsonErr
+enum KeyErr
 ```
 
-### `std.json` functions (17)
+### `std.json` functions (18)
 
 ```kuda no_check
 func JsonInit(cap: usize) -> JsonBuf
+func JsonText(w: &JsonBuf, out: []u8) -> []u8 ! JsonWriteErr
 func ObjBegin(w: &mut JsonBuf, mut out: []mut u8)
 func ObjEnd(w: &mut JsonBuf, mut out: []mut u8)
 func ArrBegin(w: &mut JsonBuf, mut out: []mut u8)
@@ -501,12 +555,22 @@ func I64Val(w: &mut JsonBuf, mut out: []mut u8, val: i64)
 func BoolVal(w: &mut JsonBuf, mut out: []mut u8, val: bool)
 func NullVal(w: &mut JsonBuf, mut out: []mut u8)
 func SkipWs(data: []u8, pos: usize) -> usize
-func ScanString(data: []u8, pos: usize) -> JsonSpan
-func ScanBool(data: []u8, pos: usize) -> JsonBool
-func ScanI64(data: []u8, pos: usize) -> JsonI64
-func SkipValue(data: []u8, pos: usize) -> usize
-func FindFieldValue(data: []u8, target_key: []u8) -> JsonSpan
+func ReadString(data: []u8, pos: usize) -> JsonSpan ! JsonErr
+func ReadBool(data: []u8, pos: usize) -> JsonBool ! JsonErr
+func ReadI64(data: []u8, pos: usize) -> JsonI64 ! JsonErr
+func ReadValue(data: []u8, pos: usize) -> JsonSpan ! JsonErr
+func Field(data: []u8, key: []u8) -> JsonSpan ! (JsonErr | KeyErr)
 ```
+
+### `std.json` deprecated functions (5)
+
+| Old name | Use | Old result on failure |
+| --- | --- | --- |
+| `ScanString` | `ReadString` | `none` |
+| `ScanBool` | `ReadBool` | `none` |
+| `ScanI64` | `ReadI64` | `none` |
+| `SkipValue` | `ReadValue` | `0` |
+| `FindFieldValue` | `Field` | `none` |
 
 ## `std.math` (`stdlib/math.kd`)
 
@@ -660,6 +724,12 @@ func FxVec3Dist2(a: Vec3Fx, b: Vec3Fx) -> i64
 
 Traversal-safe POSIX and Plan 9 path cleaning, joining, splitting, and extension helpers.
 
+### `std.path` types and constants
+
+```kuda no_check
+enum PathErr
+```
+
 ### `std.path` functions (9)
 
 ```kuda no_check
@@ -670,16 +740,17 @@ func Ext(p: []u8) -> []u8
 func Stem(p: []u8) -> []u8
 func HasExt(p: []u8, want: []u8) -> bool
 func JoinInto(a: []u8, b: []u8, mut out: []mut u8) -> ?[]u8
-func CleanInto(p: []u8, mut out: []mut u8) -> ?[]u8
+func Normalize(p: []u8, mut out: []mut u8) -> []u8 ! PathErr
 func IsSafeRel(p: []u8) -> bool
 ```
 
-### `std.path` deprecated functions (2)
+### `std.path` deprecated functions (3)
 
 | Old name | Use | Old result on failure |
 | --- | --- | --- |
 | `Join` | `JoinInto` | `0`, also for two empty inputs |
-| `Clean` | `CleanInto` | `0` |
+| `CleanInto` | `Normalize` | `none` |
+| `Clean` | `Normalize` | `0` |
 
 ## `std.plan9` (`stdlib/plan9.kd`)
 
@@ -965,9 +1036,12 @@ Caller-buffered `StringBuilder`, UTF-8 checks, ASCII trimming, Base64/Base64URL,
 struct SplitSpan
 struct Parsed
 struct DecimalScan
+enum NumberErr
 struct Codepoint
+enum Utf8Err
 struct StringBuilder
 struct DecimalDigits
+enum CodecErr
 ```
 
 ### `std.text` functions (53)
@@ -985,13 +1059,13 @@ func SplitNextStart(data: []u8, pos: usize, delim: u8) -> usize
 func SplitNextEnd(data: []u8, start: usize, delim: u8) -> usize
 func SplitNext(data: []u8, pos: usize, delim: u8) -> ?SplitSpan
 func ScanU64(data: []u8, limit: u64) -> DecimalScan
-func ParseU64(data: []u8) -> ?Parsed<u64>
-func ParseI64(data: []u8) -> ?Parsed<i64>
-func ParseHexU64(data: []u8) -> ?Parsed<u64>
+func ParseUint(data: []u8) -> u64 ! NumberErr
+func ParseInt(data: []u8) -> i64 ! NumberErr
+func ParseHex(data: []u8) -> u64 ! NumberErr
 func FormatU64(v: u64, mut out: []mut u8) -> ?[]u8
 func FormatI64(v: i64, mut out: []mut u8) -> ?[]u8
 func FormatHexU64(v: u64, mut out: []mut u8) -> ?[]u8
-func UTF8Next(data: []u8, pos: usize) -> ?Codepoint
+func NextCodepoint(data: []u8, pos: usize) -> Codepoint ! Utf8Err
 func ValidUTF8(data: []u8) -> bool
 func LowerASCII(b: u8) -> u8
 func UpperASCII(b: u8) -> u8
@@ -1011,47 +1085,56 @@ func (b: &mut StringBuilder) AppendHex(value: u64) -> bool
 func (b: &mut StringBuilder) AppendF64(value: f64, precision: usize) -> bool
 func LowerUnicode(cp: u32) -> u32
 func UpperUnicode(cp: u32) -> u32
-func ParseF64(data: []u8) -> ?Parsed<f64>
+func ParseFloat(data: []u8) -> f64 ! NumberErr
 func FormatF64(value: f64, precision: usize, scientific: bool, width: usize, pad: u8, mut out: []mut u8) -> ?[]u8
 func Bad() -> usize
 func Put(mut dst: []mut u8, at: usize, src: []u8) -> usize
 func Byte(mut dst: []mut u8, at: usize, b: u8) -> usize
 func EqIgnoreCaseASCII(a: []u8, b: []u8) -> bool
 func Equal(a: []u8, b: []u8) -> bool
+func FromBase64(data: []u8, mut out: []mut u8) -> []u8 ! CodecErr
+func FromBase64Url(data: []u8, mut out: []mut u8) -> []u8 ! CodecErr
+func FromUrl(data: []u8, mut out: []mut u8) -> []u8 ! CodecErr
+func FromForm(data: []u8, mut out: []mut u8) -> []u8 ! CodecErr
 func EncodeBase64(data: []u8, mut out: []mut u8) -> ?[]u8
-func DecodeBase64(data: []u8, mut out: []mut u8) -> ?[]u8
 func EncodeBase64Url(data: []u8, mut out: []mut u8) -> ?[]u8
-func DecodeBase64Url(data: []u8, mut out: []mut u8) -> ?[]u8
 func EscapeHtml(data: []u8, mut out: []mut u8) -> ?[]u8
 func EncodeUrl(data: []u8, mut out: []mut u8) -> ?[]u8
-func DecodeUrl(data: []u8, mut out: []mut u8) -> ?[]u8
-func DecodeForm(data: []u8, mut out: []mut u8) -> ?[]u8
 ```
 
-### `std.text` deprecated functions (20)
+### `std.text` deprecated functions (29)
 
 | Old name | Use | Old result on failure |
 | --- | --- | --- |
 | `IndexOfByte` | `FindByte` | `-1` |
 | `LastIndexOfByte` | `FindLastByte` | `-1` |
 | `IndexOfSub` | `Find` | `-1` |
+| `ParseU64` | `ParseUint` | `none` |
+| `ParseI64` | `ParseInt` | `none` |
+| `ParseHexU64` | `ParseHex` | `none` |
 | `FmtU64` | `FormatU64` | `0` |
 | `FmtI64` | `FormatI64` | `0` |
 | `FmtHexU64` | `FormatHexU64` | `0` |
+| `UTF8Next` | `NextCodepoint` | `none` |
 | `AppendByte` | `StringBuilder.AppendByte` | `false` |
 | `AppendStr` | `StringBuilder.Append` | `false` |
 | `AppendCodepoint` | `StringBuilder.AppendCodepoint` | `false` |
 | `BuilderString` | `StringBuilder.String` | cannot fail |
 | `BuilderReset` | `StringBuilder.Reset` | cannot fail |
+| `ParseF64` | `ParseFloat` | `none` |
 | `FmtF64` | `FormatF64` | `0` |
+| `DecodeBase64` | `FromBase64` | `none` |
+| `DecodeBase64Url` | `FromBase64Url` | `none` |
+| `DecodeUrl` | `FromUrl` | `none` |
+| `DecodeForm` | `FromForm` | `none` |
 | `Base64Encode` | `EncodeBase64` | `text.Bad()` |
-| `Base64Decode` | `DecodeBase64` | `text.Bad()` |
+| `Base64Decode` | `FromBase64` | `text.Bad()` |
 | `Base64UrlEncode` | `EncodeBase64Url` | `text.Bad()` |
-| `Base64UrlDecode` | `DecodeBase64Url` | `text.Bad()` |
+| `Base64UrlDecode` | `FromBase64Url` | `text.Bad()` |
 | `HtmlEscape` | `EscapeHtml` | `text.Bad()` |
 | `UrlEncode` | `EncodeUrl` | `text.Bad()` |
-| `UrlDecode` | `DecodeUrl` | `text.Bad()` |
-| `FormDecode` | `DecodeForm` | `text.Bad()` |
+| `UrlDecode` | `FromUrl` | `text.Bad()` |
+| `FormDecode` | `FromForm` | `text.Bad()` |
 
 ## `std.time` (`stdlib/time.kd`)
 
@@ -1062,6 +1145,7 @@ Civil date calendar conversion, RFC 3339 / ISO 8601 parsing and formatting, and 
 ```kuda no_check
 struct CivilDate
 struct Instant
+enum TimeErr
 ```
 
 ### `std.time` functions (14)
@@ -1075,20 +1159,23 @@ func CivilFromDaysInto(days: i64, date: &mut CivilDate) -> bool
 func UnixUTC(seconds: i64, nanos: i64) -> ?Instant
 func AddDuration(t: Instant, nanos: i64) -> ?Instant
 func DurationBetween(a: Instant, b: Instant) -> ?i64
-func ParseISODate(src: []u8) -> ?CivilDate
-func ParseRFC3339(src: []u8) -> ?Instant
-func ParseISO8601(src: []u8) -> ?Instant
+func ParseDate(src: []u8) -> CivilDate ! TimeErr
+func ParseTimestamp(src: []u8) -> Instant ! TimeErr
+func ParseInstant(src: []u8) -> Instant ! TimeErr
 func (d: CivilDate) FormatISO(mut dst: []mut u8) -> ?[]u8
 func (t: Instant) FormatRFC3339(mut dst: []mut u8) -> ?[]u8
 func BeforeExpiry(now: i64, expires: i64) -> bool
 ```
 
-### `std.time` deprecated functions (5)
+### `std.time` deprecated functions (8)
 
 | Old name | Use | Old result on failure |
 | --- | --- | --- |
 | `DaysFromCivil` | `CivilDate.Days` | `-719529` |
 | `CivilFromDays` | `DateFromDays` | date `0000-00-00` |
+| `ParseISODate` | `ParseDate` | `none` |
+| `ParseRFC3339` | `ParseTimestamp` | `none` |
+| `ParseISO8601` | `ParseInstant` | `none` |
 | `FormatISODate` | `CivilDate.FormatISO` | `0` |
 | `FormatRFC3339` | `Instant.FormatRFC3339` | `0` |
 | `FormatISO8601` | `Instant.FormatRFC3339` | `0` |
@@ -1105,23 +1192,27 @@ const GSXM_VERSION: u16 = 1
 const GSXM_ABI_VERSION: u32 = 5
 struct GsxmHeader
 struct CellbinHeader
+enum HeaderErr
+enum WireErr
 enum CursorError : u8
 struct ByteReader
 struct ByteWriter
 ```
 
-### `std.wire` functions (51)
+### `std.wire` functions (53)
 
 ```kuda no_check
-func GsxmHeaderValid(hdr: GsxmHeader) -> bool
-func CellbinHeaderValid(hdr: CellbinHeader) -> bool
+func CheckGsxmHeader(hdr: GsxmHeader) -> void ! HeaderErr
+func CheckCellbinHeader(hdr: CellbinHeader) -> void ! HeaderErr
 func WirePageAlign4k(size: u64) -> u64
 func Crc32Ieee(data: []u8) -> u32
 func UvarintLen(v: u64) -> usize
-func UvarintEncode(v: u64, mut dst: []mut u8) -> usize
-func UvarintDecode(src: []u8) -> u64
+func EncodeUvarint(v: u64, mut dst: []mut u8) -> ?[]u8
+func DecodeUvarint(src: []u8) -> u64 ! WireErr
 func NewByteReader(data: []u8) -> ByteReader
 func NewByteWriter(mut data: []mut u8) -> ByteWriter
+func (r: &ByteReader) Check() -> void ! WireErr
+func (w: &ByteWriter) Written() -> []u8 ! WireErr
 func ReadU8(r: &mut ByteReader) -> u8
 func WriteU8(w: &mut ByteWriter, value: u8) -> bool
 func ReadI8(r: &mut ByteReader) -> i8
@@ -1165,3 +1256,12 @@ func WriteZigZag(w: &mut ByteWriter, value: i64) -> bool
 func ReadBytes(r: &mut ByteReader) -> []u8
 func WriteBytes(w: &mut ByteWriter, data: []u8) -> bool
 ```
+
+### `std.wire` deprecated functions (4)
+
+| Old name | Use | Old result on failure |
+| --- | --- | --- |
+| `GsxmHeaderValid` | `CheckGsxmHeader` | `false` |
+| `CellbinHeaderValid` | `CheckCellbinHeader` | `false`, but accepts any magic number |
+| `UvarintEncode` | `EncodeUvarint` | `0` |
+| `UvarintDecode` | `DecodeUvarint` | `0`, also for an encoded 0 |

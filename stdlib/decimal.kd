@@ -20,10 +20,71 @@ func Dec64FromCents(cents: i64) -> Dec64 {
     return Dec64.{ scaled: cents, scale: 2 }
 }
 
+// Why an amount cannot be computed.
+enum DecimalErr {
+    Scale,    // the two amounts have different scales
+    Overflow, // the result does not fit i64
+    NoParts,  // a split into zero or fewer parts
+}
+
+func sum(a: i64, b: i64) -> i64 ! DecimalErr {
+    let high: i64 = 9223372036854775807
+    let low: i64 = -9223372036854775807 - 1
+    if (b > 0 && a > high - b) || (b < 0 && a < low - b) {
+        fail DecimalErr.Overflow
+    }
+    return a + b
+}
+
+func difference(a: i64, b: i64) -> i64 ! DecimalErr {
+    let high: i64 = 9223372036854775807
+    let low: i64 = -9223372036854775807 - 1
+    if (b < 0 && a > high + b) || (b > 0 && a < low + b) {
+        fail DecimalErr.Overflow
+    }
+    return a - b
+}
+
+func magnitude(v: i64) -> u64 {
+    if v < 0 {
+        return 0u64 - (v as u64)
+    }
+    return v as u64
+}
+
+func product(a: i64, b: i64) -> i64 ! DecimalErr {
+    var limit: u64 = 9223372036854775807u64
+    if (a < 0) != (b < 0) {
+        limit = 9223372036854775808u64
+    }
+    if b != 0 && magnitude(a) > limit / magnitude(b) {
+        fail DecimalErr.Overflow
+    }
+    return a * b
+}
+
+func (a: Dec64) Add(b: Dec64) -> Dec64 ! DecimalErr {
+    if a.scale != b.scale {
+        fail DecimalErr.Scale
+    }
+    return Dec64.{ scaled: sum(a.scaled, b.scaled)?, scale: a.scale }
+}
+
+func (a: Dec64) Sub(b: Dec64) -> Dec64 ! DecimalErr {
+    if a.scale != b.scale {
+        fail DecimalErr.Scale
+    }
+    return Dec64.{ scaled: difference(a.scaled, b.scaled)?, scale: a.scale }
+}
+
+// The older forms take the scale of a and ignore the scale of b. They do not
+// check for overflow.
+@deprecated("use Dec64.Add")
 func Dec64Add(a: Dec64, b: Dec64) -> Dec64 {
     return Dec64.{ scaled: a.scaled + b.scaled, scale: a.scale }
 }
 
+@deprecated("use Dec64.Sub")
 func Dec64Sub(a: Dec64, b: Dec64) -> Dec64 {
     return Dec64.{ scaled: a.scaled - b.scaled, scale: a.scale }
 }
@@ -47,6 +108,33 @@ func RoundModeIsBankers(mode: RoundMode) -> bool {
     }
 }
 
+// Fee returns amount * bps / 10000, rounded to the nearest unit with halves away
+// from zero. One basis point is a hundredth of a percent.
+func Fee(amount: i64, bps: i64) -> i64 ! DecimalErr {
+    let rest = product(amount % 10000, bps)?
+    var half: i64 = 5000
+    if rest < 0 {
+        half = -5000
+    }
+    return sum(product(amount / 10000, bps)?, sum(rest, half)? / 10000)
+}
+
+// Discount returns amount less its Fee.
+func Discount(amount: i64, bps: i64) -> i64 ! DecimalErr {
+    return difference(amount, Fee(amount, bps)?)
+}
+
+// Share returns total / parts, rounded towards zero. The caller distributes the
+// rest, total % parts.
+func Share(total: i64, parts: i64) -> i64 ! DecimalErr {
+    if parts <= 0 {
+        fail DecimalErr.NoParts
+    }
+    return total / parts
+}
+
+// The older forms do not check for overflow.
+@deprecated("use Fee")
 func FeeBpsI64(amount: i64, bps: i64) -> i64 {
     let q: i64 = amount / 10000
     let r: i64 = amount % 10000
@@ -60,6 +148,7 @@ func FeeBpsI64(amount: i64, bps: i64) -> i64 {
     return q * bps + rem_fee
 }
 
+@deprecated("use Discount")
 func DiscountBpsI64(amount: i64, bps: i64) -> i64 {
     return amount - FeeBpsI64(amount, bps)
 }
@@ -74,9 +163,54 @@ func ClampScaled(v: i64, lo: i64, hi: i64) -> i64 {
     return v
 }
 
+// Returns 0 when parts is not positive, and also when total is less than parts.
+@deprecated("use Share")
 func SplitEven(total: i64, parts: i64) -> i64 {
-    if parts <= 0 {
-        return 0
-    }
-    return total / parts
+    return match Share(total, parts) { Result.Ok(v) => v, _ => 0, }
+}
+
+test "Dec64.Add and Dec64.Sub name what is wrong" {
+    let a = Dec64FromCents(150)
+    let b = Dec64FromCents(-250)
+    let mills = Dec64.{ scaled: 1500, scale: 3 }
+    let most = Dec64FromCents(9223372036854775807)
+    let least = Dec64FromCents(-9223372036854775807 - 1)
+    assert(match a.Add(b) { Result.Ok(v) => v.scaled == -100 && v.scale == 2, _ => false, })
+    assert(match a.Sub(b) { Result.Ok(v) => v.scaled == 400, _ => false, })
+    assert(match a.Add(mills) { DecimalErr.Scale => true, _ => false, })
+    assert(match a.Sub(mills) { DecimalErr.Scale => true, _ => false, })
+    assert(match most.Add(a) { DecimalErr.Overflow => true, _ => false, })
+    assert(match least.Add(b) { DecimalErr.Overflow => true, _ => false, })
+    assert(match most.Sub(b) { DecimalErr.Overflow => true, _ => false, })
+    assert(match least.Sub(a) { DecimalErr.Overflow => true, _ => false, })
+    assert(match most.Add(least) { Result.Ok(v) => v.scaled == -1, _ => false, })
+    assert(match Dec64FromCents(-1).Sub(least) { Result.Ok(v) => v.scaled == 9223372036854775807, _ => false, })
+}
+
+test "Fee and Discount name what is wrong" {
+    let most: i64 = 9223372036854775807
+    assert(match Fee(1000, 155) { Result.Ok(v) => v == 16, _ => false, })
+    assert(match Fee(-1000, 155) { Result.Ok(v) => v == -16, _ => false, })
+    assert(match Fee(most, 10000) { Result.Ok(v) => v == most, _ => false, })
+    assert(match Fee(-most - 1, 10000) { Result.Ok(v) => v == -most - 1, _ => false, })
+    assert(match Fee(most, 10001) { DecimalErr.Overflow => true, _ => false, })
+    assert(match Fee(9999, most) { DecimalErr.Overflow => true, _ => false, })
+    assert(match Fee(1, most) { DecimalErr.Overflow => true, _ => false, })
+    assert(match Discount(10000, 250) { Result.Ok(v) => v == 9750, _ => false, })
+    assert(match Discount(-most - 1, -10000) { DecimalErr.Overflow => true, _ => false, })
+}
+
+test "Share names what is wrong" {
+    assert(match Share(100, 3) { Result.Ok(v) => v == 33, _ => false, })
+    assert(match Share(2, 3) { Result.Ok(v) => v == 0, _ => false, })
+    assert(match Share(100, 0) { DecimalErr.NoParts => true, _ => false, })
+    assert(match Share(100, -1) { DecimalErr.NoParts => true, _ => false, })
+    assert(SplitEven(100, 3) == 33 && SplitEven(100, 0) == 0)
+}
+
+test "the older forms ignore the second scale" {
+    let mills = Dec64.{ scaled: 1500, scale: 3 }
+    assert(Dec64Add(Dec64FromCents(150), mills).scaled == 1650)
+    assert(Dec64Sub(Dec64FromCents(150), mills).scale == 2)
+    assert(FeeBpsI64(1000, 155) == 16 && DiscountBpsI64(10000, 250) == 9750)
 }
