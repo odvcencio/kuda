@@ -166,7 +166,10 @@ zero-based 32-bit position for both launches, including during graph replay.
    cache capacity, float32 attention scale and window length. Output
    has Q's shape. Zero window means full history. A positive window
    counts the current token. Eight warps accumulate partial softmax
-   results and combine them without allocating a score buffer.
+   results and combine them without allocating a score buffer. Each warp
+   loads eight visible key and value rows together, then consumes them
+   in order. The warp reads any remaining rows one at a time. This uses
+   the same cache layout and needs no extra device allocation.
 
 Use disjoint buffers. Each cache holds `capacity × nk × D` floats, with
 all earlier visible positions initialized. Require positive `nq` and

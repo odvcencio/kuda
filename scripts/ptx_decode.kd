@@ -147,11 +147,56 @@ func emit_cache(dim: u32) uses /io/stdout:wo {
     line("}")
 }
 
+// Independent loads from several rows can be in flight together. Each
+// lane keeps one register pair per component of each prefetched row.
+func fetch_row(parts: u32, offset: u32) uses /io/stdout:wo {
+    var i: u32 = 0
+    while i < parts {
+        println("    ld.global.f32 %key{}, [%k+{}];", offset+i, i*128)
+        println("    ld.global.f32 %val{}, [%v+{}];", offset+i, i*128)
+        i = i+1
+    }
+    line("""
+        add.u64 %k, %k, %inc;
+        add.u64 %v, %v, %inc;
+    """)
+}
+
+// Preserve the order of the FP32 dot products and softmax updates.
+func attend_row(parts: u32, offset: u32) uses /io/stdout:wo {
+    line("    mov.f32 %sum, 0f00000000;")
+    var i: u32 = 0
+    while i < parts {
+        println("    fma.rn.f32 %sum, %query{}, %key{}, %sum;", i, offset+i)
+        i = i+1
+    }
+    warp_sum()
+    line("""
+        mul.rn.f32 %score, %sum, %scale;
+        max.f32 %next, %score, %max;
+        sub.rn.f32 %a, %max, %next;
+        sub.rn.f32 %b, %score, %next;
+        mul.rn.f32 %a, %a, 0f3fb8aa3b;
+        mul.rn.f32 %b, %b, 0f3fb8aa3b;
+        ex2.approx.f32 %a, %a;
+        ex2.approx.f32 %b, %b;
+        mov.f32 %max, %next;
+        fma.rn.f32 %total, %total, %a, %b;
+    """)
+    i = 0
+    while i < parts {
+        println("    mul.rn.f32 %tmp, %val{}, %b;", offset+i)
+        println("    fma.rn.f32 %acc{}, %acc{}, %a, %tmp;", i, i)
+        i = i+1
+    }
+}
+
 // Eight warps visit interleaved cache rows. Each carries an online
 // softmax in registers. Only the partial results go to shared memory.
 func emit_attention(dim: u32) uses /io/stdout:wo {
     let parts = dim / 32
     let bytes = dim * 4
+    let rows: u32 = 8
     println(".visible .entry kd_attention_{}(", dim)
     line("""
         .param .u64 Q, .param .u64 KC, .param .u64 VC, .param .u64 OUT, .param .u64 POS,
@@ -166,7 +211,7 @@ func emit_attention(dim: u32) uses /io/stdout:wo {
         .shared .align 4 .b8 stats[64];
     """)
     println("    .shared .align 4 .b8 partial[{}];", bytes*8)
-    println("    .reg .f32 %query<{}>, %key<{}>, %val<{}>, %acc<{}>;", parts, parts, parts, parts)
+    println("    .reg .f32 %query<{}>, %key<{}>, %val<{}>, %acc<{}>;", parts, parts*rows, parts*rows, parts)
     line("""
         ld.param.u64 %q, [Q];
         ld.param.u64 %k, [KC];
@@ -215,43 +260,34 @@ func emit_attention(dim: u32) uses /io/stdout:wo {
         mov.f32 %total, 0f00000000;
         setp.gt.u32 %done, %t, %pos;
         @%done bra STORE;
+    BATCH:
+        sub.u32 %step, %pos, %t;
+    """)
+    // Only enter the unrolled loop if this warp owns all eight rows.
+    // %t is already in range. Check the last offset before any load.
+    println("    setp.lt.u32 %done, %step, {};", (rows-1)*8)
+    line("    @%done bra TOKEN;")
+    var r: u32 = 0
+    while r < rows {
+        fetch_row(parts, r*parts)
+        r = r+1
+    }
+    r = 0
+    while r < rows {
+        attend_row(parts, r*parts)
+        r = r+1
+    }
+    println("    add.u32 %t, %t, {};", rows*8)
+    line("""
+        setp.le.u32 %done, %t, %pos;
+        @%done bra BATCH;
+        bra STORE;
     TOKEN:
     """)
-    i = 0
-    while i < parts {
-        println("    ld.global.f32 %key{}, [%k+{}];", i, i*128)
-        println("    ld.global.f32 %val{}, [%v+{}];", i, i*128)
-        i = i+1
-    }
-    line("    mov.f32 %sum, 0f00000000;")
-    i = 0
-    while i < parts {
-        println("    fma.rn.f32 %sum, %query{}, %key{}, %sum;", i, i)
-        i = i+1
-    }
-    warp_sum()
-    line("""
-        mul.rn.f32 %score, %sum, %scale;
-        max.f32 %next, %score, %max;
-        sub.rn.f32 %a, %max, %next;
-        sub.rn.f32 %b, %score, %next;
-        mul.rn.f32 %a, %a, 0f3fb8aa3b;
-        mul.rn.f32 %b, %b, 0f3fb8aa3b;
-        ex2.approx.f32 %a, %a;
-        ex2.approx.f32 %b, %b;
-        mov.f32 %max, %next;
-        fma.rn.f32 %total, %total, %a, %b;
-    """)
-    i = 0
-    while i < parts {
-        println("    mul.rn.f32 %tmp, %val{}, %b;", i)
-        println("    fma.rn.f32 %acc{}, %acc{}, %a, %tmp;", i, i)
-        i = i+1
-    }
+    fetch_row(parts, 0)
+    attend_row(parts, 0)
     line("""
         add.u32 %t, %t, 8;
-        add.u64 %k, %k, %inc;
-        add.u64 %v, %v, %inc;
         setp.le.u32 %done, %t, %pos;
         @%done bra TOKEN;
     STORE:
