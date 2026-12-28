@@ -339,7 +339,7 @@ low-bit packing from `x.turboquant` on the GPU. Use 64 or 128 channels per
 head, three signed permutation rounds, and 4 or 8 bits. Limit `POS + T`
 to 2³¹−1 tokens. Each token has
 one slot per KV head. Keep element and slot indices within 32 bits.
-Key codes take one fewer bit per channel, followed in a separate buffer
+By default key codes take one fewer bit per channel, followed in a separate buffer
 by one sign bit per channel. Codes and signs start with the low bits.
 Round the key code stride up to four bytes after adding one padding byte.
 Use the exact packed lengths for sign and value strides.
@@ -352,6 +352,17 @@ Use the exact packed lengths for sign and value strides.
 3. Launch `kd_tq_attention` per token and query head. Use 128 threads for
    prefill and 256 for decode. Pass the first zero-based position and token
    count for either launch. Window zero includes the entire causal prefix.
+
+For mean squared error (MSE) quantization of keys, run
+`kuda run scripts/ptx_turboquant.kd -- mse`. Launch
+`kd_tq_mse_kv_append`, `kd_tq_mse_prepare_q` and `kd_tq_mse_attention`
+with the same argument order and grid sizes. Both keys and values use
+all 4 or 8 bits for centroid indices. Pass a sorted table of `2^BITS`
+centroids for each, with `KSTR = VSTR = D × BITS / 8` bytes per slot.
+No key padding is required. Set `SIGNS`, `RN`, `MATRIX`, `QJL` and
+`SSTR` to zero. This mode skips residual projection and does not provide
+the unbiased inner-product estimate. Keep the same mode for the entire
+cache because the two packed formats differ.
 
 **NeDO** uses `nedo_pack` and `nedo_history` with 128 threads per block,
 one thread per feature or vertex respectively. For `N` vertices and `K`
