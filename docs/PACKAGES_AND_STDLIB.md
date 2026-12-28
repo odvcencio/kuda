@@ -23,7 +23,22 @@ version = "0.1.0"
 edition = "2026"
 
 [dependencies]
+# Go-style versioned module dependency (resolved from $KUDA_MOD_CACHE):
+# shimu = "github.com/odvcencio/shimu@v0.1.0"
+#
+# Full form with explicit module/version, private flag, and capability ceiling:
+# internal_auth = { module = "github.com/myorg/auth", version = "v0.3.0", private = true, caps = ["/net:ro"] }
+#
+# Monorepo local path dependency:
 # helper = { path = "../helper" }
+
+[modules]
+# Private module globs (also honored via $KUDA_PRIVATE and $GOPRIVATE):
+# private = ["github.com/myorg/*", "corp.internal/*"]
+
+[replace]
+# Local development overrides (also honored via $KUDA_REPLACE="shimu=../shimu"):
+# shimu = "../shimu"
 
 [capabilities]
 # Default Plan 9 namespace allowlist enforced with KD4202
@@ -32,6 +47,12 @@ allow = ["/fs/workspace:ro", "/clock:ro"]
 [targets]
 enabled = ["bin", "gopkg", "wasm32", "js"]
 ```
+
+- **Go-Style & Private Module Resolution**:
+  - Resolution order: (1) `$KUDA_REPLACE` / `[replace]` override (matching alias or module path), (2) explicit `{ path = ... }`, (3) module cache `$KUDA_MOD_CACHE` (default `$XDG_CACHE_HOME/kuda/mod` or `$HOME/.cache/kuda/mod`), checking `private/<module>@<version>` before `<module>@<version>`.
+  - Fetch modules with `kuda run scripts/kuda_get.kd -- <module>@<version>` (or no args to fetch all `[dependencies]` from `kuda.toml`). Public modules resolve GitHub/GitLab/Codeberg directly or vanity domains via `?go-get=1`.
+  - **Private modules** (`private = true`, `[modules].private`, `$KUDA_PRIVATE`, or `$GOPRIVATE`) never hit public proxies or unauthenticated `?go-get=1` endpoints, auto-select SSH when `$SSH_AUTH_SOCK` or `~/.ssh/id_ed25519` is present, otherwise pass ephemeral HTTPS `Authorization: Bearer` headers from `$KUDA_GIT_TOKEN` / `$GITHUB_TOKEN` / `$GH_TOKEN` (`GIT_TERMINAL_PROMPT=0`, never written to disk), and store cached trees under `private/` with mode `0700`.
+  - Missing cached modules fail closed with actionable `KD5014`.
 
 - **Capability Allowlist Enforcement (`KD4202`)**: When `EnforceCapabilities` is enabled, `pkg.ValidateCapabilities` verifies every function's `uses` row is subsumed by `[capabilities]` in `kuda.toml`.
 - The [package resolver](../pkg/resolver.go) loads the `.kd` files in each package directory. It resolves embedded modules, local path dependencies, and subpackages, checks for import cycles (`KD5001`), and merges exported symbols into one checked `ir.Module`.

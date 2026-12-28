@@ -67,27 +67,16 @@ func CompareSemver(a, b string) (int, error) {
 	}
 	if sa.major != sb.major {
 		return cmpInt(sa.major, sb.major), nil
-	}
-	if sa.minor != sb.minor {
+	} else if sa.minor != sb.minor {
 		return cmpInt(sa.minor, sb.minor), nil
-	}
-	if sa.patch != sb.patch {
+	} else if sa.patch != sb.patch {
 		return cmpInt(sa.patch, sb.patch), nil
-	}
-	// Release versions sort higher than pre-release versions.
-	if sa.pre == sb.pre {
+	} else if sa.pre == sb.pre {
 		return 0, nil
-	}
-	if sa.pre == "" {
+	} else if sa.pre == "" || (sb.pre != "" && sa.pre > sb.pre) {
 		return 1, nil
 	}
-	if sb.pre == "" {
-		return -1, nil
-	}
-	if sa.pre < sb.pre {
-		return -1, nil
-	}
-	return 1, nil
+	return -1, nil
 }
 
 func cmpInt(a, b int) int {
