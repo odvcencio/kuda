@@ -612,6 +612,142 @@ func hot_cache() uses /io/stdout:wo {
     """)
 }
 
+// Pair a row in the first half with its partner in the second half.
+// Mode bit 0 selects signed cache slots. Bit 1 folds gate/up into SwiGLU.
+// Explicit rounding keeps the group-64 dot identical to the CUDA row order.
+func q4_expert() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_expert_q4(
+            .param .u64 BANK, .param .u64 INPUT, .param .u64 OUTPUT,
+            .param .u64 IDS, .param .u32 ROWS, .param .u32 COLS,
+            .param .u32 PITCH, .param .u32 STEP, .param .u32 LIMIT,
+            .param .u32 MODE)
+        .reqntid 128, 1, 1
+        {
+            .reg .u64 %bank, %x, %out, %ids, %p, %wa, %wb, %sa, %sb, %off;
+            .reg .u32 %slot, %rows, %cols, %pitch, %step, %limit, %mode, %id;
+            .reg .u32 %lane, %row, %pairs, %j, %words, %tmp, %offset, %qa, %qb;
+            .reg .f32 %v<8>, %a, %b, %da, %db, %fa, %fb, %scalea, %scaleb;
+            .reg .pred %test, %gate;
+            ld.param.u64 %bank, [BANK];
+            ld.param.u64 %x, [INPUT];
+            ld.param.u64 %out, [OUTPUT];
+            ld.param.u64 %ids, [IDS];
+            ld.param.u32 %rows, [ROWS];
+            ld.param.u32 %cols, [COLS];
+            ld.param.u32 %pitch, [PITCH];
+            ld.param.u32 %step, [STEP];
+            ld.param.u32 %limit, [LIMIT];
+            ld.param.u32 %mode, [MODE];
+            mov.u32 %slot, %ctaid.y;
+            mad.wide.u32 %p, %slot, 4, %ids;
+            ld.global.u32 %id, [%p];
+            and.b32 %tmp, %mode, 1;
+            setp.ne.u32 %test, %tmp, 0;
+            shr.s32 %tmp, %id, 31;
+            @%test xor.b32 %id, %id, %tmp;
+            setp.ge.u32 %test, %id, %limit;
+            @%test ret;
+            mad.wide.u32 %bank, %id, %pitch, %bank;
+            and.b32 %tmp, %mode, 2;
+            setp.ne.u32 %gate, %tmp, 0;
+            mov.u32 %lane, %tid.x;
+            shr.u32 %tmp, %lane, 5;
+            and.b32 %lane, %lane, 31;
+            mov.u32 %row, %ctaid.x;
+            mad.lo.u32 %row, %row, 4, %tmp;
+            shr.u32 %pairs, %rows, 1;
+            setp.ge.u32 %test, %row, %pairs;
+            @%test ret;
+            shr.u32 %words, %cols, 3;
+            mul.lo.u32 %tmp, %rows, %words;
+            mad.wide.u32 %sa, %tmp, 4, %bank;
+            mul.lo.u32 %tmp, %row, %words;
+            mad.wide.u32 %wa, %tmp, 4, %bank;
+            shr.u32 %tmp, %tmp, 3;
+            mad.wide.u32 %sa, %tmp, 4, %sa;
+            mul.lo.u32 %offset, %pairs, %words;
+            mad.wide.u32 %wb, %offset, 4, %wa;
+            shr.u32 %offset, %offset, 3;
+            mad.wide.u32 %sb, %offset, 4, %sa;
+            mul.wide.u32 %off, %slot, %step;
+            shl.b64 %off, %off, 2;
+            add.u64 %x, %x, %off;
+            mov.f32 %a, 0f00000000;
+            mov.f32 %b, 0f00000000;
+            mov.u32 %j, %lane;
+            setp.ge.u32 %test, %j, %words;
+            @%test bra Q4_REDUCE;
+        Q4_WORD:
+            mad.wide.u32 %p, %j, 4, %wa;
+            ld.global.nc.u32 %qa, [%p];
+            mad.wide.u32 %p, %j, 4, %wb;
+            ld.global.nc.u32 %qb, [%p];
+            shr.u32 %tmp, %j, 3;
+            mad.wide.u32 %p, %tmp, 4, %sa;
+            ld.global.nc.f32 %scalea, [%p];
+            mad.wide.u32 %p, %tmp, 4, %sb;
+            ld.global.nc.f32 %scaleb, [%p];
+            mad.wide.u32 %p, %j, 32, %x;
+            ld.global.nc.v4.f32 {%v0,%v1,%v2,%v3}, [%p];
+            ld.global.nc.v4.f32 {%v4,%v5,%v6,%v7}, [%p+16];
+    """)
+    // The 2^23 bin has unit spacing. Insert the nibble and subtract
+    // 2^23 + 8 to obtain the exact signed float in [-8, 7].
+    for i in 0..8 {
+        for r in 0..2 {
+            var s = "a"
+            if r == 1 { s = "b" }
+            println("    lop3.b32 %f{}, %q{}, 15, 0x4b000000, 0xea;", s, s)
+            println("    sub.rn.f32 %f{}, %f{}, 0f4b000008;", s, s)
+            if i == 0 {
+                println("    mul.rn.f32 %d{}, %v0, %f{};", s, s)
+            } else {
+                println("    mul.rn.f32 %f{}, %v{}, %f{};", s, i, s)
+                println("    add.rn.f32 %d{}, %d{}, %f{};", s, s, s)
+            }
+            if i < 7 { println("    shr.u32 %q{}, %q{}, 4;", s, s) }
+        }
+    }
+    line("""
+            mul.rn.f32 %da, %scalea, %da;
+            mul.rn.f32 %db, %scaleb, %db;
+            add.rn.f32 %a, %a, %da;
+            add.rn.f32 %b, %b, %db;
+            add.u32 %j, %j, 32;
+            setp.lt.u32 %test, %j, %words;
+            @%test bra Q4_WORD;
+        Q4_REDUCE:
+    """)
+    let offsets: [5]i32 = [16, 8, 4, 2, 1]
+    for i in 0..5 {
+        println("    shfl.sync.bfly.b32 %da, %a, {}, 31, 0xffffffff;", offsets[i])
+        println("    shfl.sync.bfly.b32 %db, %b, {}, 31, 0xffffffff;", offsets[i])
+        line("    add.rn.f32 %a, %a, %da;")
+        line("    add.rn.f32 %b, %b, %db;")
+    }
+    line("""
+            setp.ne.u32 %test, %lane, 0;
+            @%test ret;
+            selp.u32 %tmp, %pairs, %rows, %gate;
+            mad.lo.u32 %tmp, %slot, %tmp, %row;
+            mad.wide.u32 %out, %tmp, 4, %out;
+            @!%gate bra Q4_STORE;
+            mul.rn.f32 %fa, %a, 0fBFB8AA3B;
+            ex2.approx.f32 %fa, %fa;
+            add.rn.f32 %fa, %fa, 0f3F800000;
+            div.rn.f32 %fa, %a, %fa;
+            mul.rn.f32 %a, %b, %fa;
+        Q4_STORE:
+            st.global.f32 [%out], %a;
+            @%gate ret;
+            mad.wide.u32 %out, %pairs, 4, %out;
+            st.global.f32 [%out], %b;
+            ret;
+        }
+    """)
+}
+
 func main() -> i32 uses /io/stdout:wo {
     line(".version 6.4")
     line(".target sm_75")
@@ -620,6 +756,7 @@ func main() -> i32 uses /io/stdout:wo {
     tq3(false, false)
     tq3(true, false)
     hot_cache()
+    q4_expert()
     tq3(false, true)
     codec()
     pool()

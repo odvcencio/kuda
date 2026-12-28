@@ -287,7 +287,7 @@ and results except where indicated. Bias pointers may be null.
 
 ### Expert sums, speech, embeddings and Selena textures
 
-Run `kuda run scripts/ptx_readout.kd` to emit eight kernels for
+Run `kuda run scripts/ptx_readout.kd` to emit nine kernels for
 SM 7.5 or later. Pass device pointers before the 32-bit dimensions.
 Keep element counts within signed 32-bit range.
 
@@ -296,6 +296,21 @@ Keep element counts within signed 32-bit range.
   and one thread per four columns. The width must be divisible by four.
   Align the rows, output and optional bias to 16 bytes. Experts contribute
   in input order. A count of zero returns the bias or zeros.
+- `kd_expert_q4` computes two rows per warp. Pass the packed bank, FP32
+  input, FP32 output, 32-bit route IDs, row count, column count, expert
+  pitch in bytes, input stride in floats, bank capacity and mode.
+  Use positive even rows and a positive multiple of 64 columns. Each
+  expert stores all low-nibble-first codes followed by one FP32 scale per
+  64 columns of each row. Subtract eight from each code. Align the bank
+  and pitch to four bytes and the input to 16. The pitch must cover at
+  least `9 * rows * cols / 16` bytes. Broadcast with stride zero or use
+  a stride of `cols` floats. Use `(ceil(rows/8), routes)` blocks
+  of 128 threads. IDs outside the capacity leave that output untouched.
+  - Set mode bit 0 for signed cache routes. Pass the cache capacity and
+    wait for the bank's fill event first. Otherwise use plain expert IDs.
+  - Set bit 1 when the first half of the rows holds gates and the second
+    holds up projections. The kernel writes half as many floats per route
+    after SwiGLU. Clear bit 1 to keep both halves for training or softcaps.
 - `kd_expert_tq3` computes paired rows from routed three-bit expert banks.
   Supply the bank, rotated input, output, route IDs, centroid table, norm
   format, rows, columns, expert pitch in bytes, input stride in floats and
