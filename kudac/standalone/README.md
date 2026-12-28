@@ -1892,12 +1892,22 @@ The program prints `0` and exits with status 109.
 | `fail E.Variant`, `fail e`, `fail 22` | Fails with a variant, with a variable of the enum type, or with a number if the set has `Errno`. |
 | `r?`, `return r` | Passes a result on. Every error type of `r` must be in the set of the function. |
 | `match r { ... }` | Takes `Result.Ok(v)`, `E.Variant`, `A.X \| A.Y`, `.Errno(code)` and `_`. It also works on an untyped result. |
-| `r ?? value`, `r.err`, `r.val` | Work as they do on an untyped result. |
+| `r ?? value`, `r.val` | Work as they do on an untyped result. |
+| `r.err` | 0 for success. For a number it is that number. For an enum error it is a code that names the variant, not an error number. |
 
 An error type that is not in the set stops the build with KD3202 for `?` and
 `return`, and with KD3210 for `fail`. A `match` that misses a case stops it
 with KD3201, and a repeated or unreachable arm with KD3206. `check` reports the
 same codes, also for the result of an imported function.
+
+Compare the `.err` of a typed result with 0, or with the `.err` of another
+result. A comparison with any other number stops the build with KD3211,
+because it gives a wrong answer for every enum error: `r.err == 22` is false
+for `ParseErr.Empty`, also when 22 was the number of that error before the
+function got its error types. To test for a number, write
+`match r { .Errno(n) => n == 22, _ => false, }`. `fail r.err` stops the build
+with KD3210: pass the result on with `r?` or `return r`. Both rules look at
+the expression itself, so a copy such as `let e = r.err` is not checked.
 
 An untyped `!T` function cannot pass on a typed error with `?`. Match the
 error there, or name the types in the signature. A `test` block can use `?` on

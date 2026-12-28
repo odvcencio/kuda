@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `kuda check <dir>` accepts scripts that start with `#!`, as `kuda build` does.
   - `kuda check` of a program checks `@assert_fact` and stops with `KD3403` or `KD3404`, as `kuda build` does.
   - For macOS, `par`, `chan`, `alt` and `net` are refused with `KD2415` and a text such as `par on darwin/arm64`.
+- In the self-hosted compiler, a comparison of the `.err` of a typed result with a number other than 0 stops the build with the new code `KD3211`. The error of an enum is a code that names the variant, so `r.err == 22` was false for every enum error without a message. Compare `.err` with 0, or match the result. `fail r.err` on a typed result stops the build with `KD3210`; it used to stop the program with status 70.
 - `kuda test` in the self-hosted compiler runs tests. It used to list them and exit with status 0, even when a test would fail. It now builds the `test` blocks of a file or a package directory, runs each one in its own process, prints `PASS` or `FAIL` per test and a summary such as `tests=3 passed=2 failed=1`, and exits with status 1 when a test fails. `kuda test --list` prints the old listing. See "Run tests" in `kudac/standalone/README.md`.
 - `kuda check` and `kuda build` in the self-hosted toolchain accept a package of up to 1,048,576 bytes of source. The limit was 262,144 bytes.
   - A package above the limit is refused with its name, its size and the limit.

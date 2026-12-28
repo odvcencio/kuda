@@ -122,6 +122,7 @@ Run `kuda fix --json file.kd` to retrieve structured AutoFix edits for diagnosti
 | `KD3208` | `error` | `errors` | Nonliteral or oversized error context | Replace the dynamic argument with a static UTF-8 string literal no longer than 65,535 bytes. |
 | `KD3209` | `error` | `errors` | Trace operation survives @realtime specialization | Ensure `@realtime` callers strip trace appends and trace-only literals transitively. |
 | `KD3210` | `error` | `errors` | Undeclared error member or malformed payload | Widen the function's return error set to include the error type and supply matching payload fields. |
+| `KD3211` | `error` | `errors` | The `.err` of a typed result compared with a number | Compare `.err` with 0, or match the result: `.Errno(n) => n == 22`. The code of an enum error is not an error number. |
 | `KD3301` | `error` | `closures` | Closure parameter or return type cannot be inferred | Annotate lambda parameters explicitly (` |
 | `KD3302` | `error` | `closures` | Closure or captured view escapes its region | Keep closures within their defining scope and invoke them directly or via a fused iterator pipeline. |
 | `KD3303` | `error` | `closures` | Invalid linear capture or unsupported callback storage | Do not implicitly capture linear handles inside closures or discard linear values with `_`. |
@@ -200,8 +201,8 @@ Run `kuda fix --json file.kd` to retrieve structured AutoFix edits for diagnosti
 | `KD7017` | `warning` | `lint` | `{name}` in a string outside a print call | Pass the string directly to `print`, `println`, `eprint` or `eprintln`, or build the text explicitly. |
 | `KD7018` | `warning` | `lint` | Call of a function marked `@deprecated` | Call the replacement that the message names. |
 
-`KD2016` to `KD2018`, `KD2415`, `KD3403` and `KD3404` come from the self-hosted
-compiler, and `KD7015` to `KD7018` from its linter. `KD7015` to `KD7017` need `kuda lint --strict`.
+`KD2016` to `KD2018`, `KD2415`, `KD3211`, `KD3403` and `KD3404` come from the
+self-hosted compiler, and `KD7015` to `KD7018` from its linter. `KD7015` to `KD7017` need `kuda lint --strict`.
 `KD7018` also appears in plain `kuda lint` and in `kuda check <dir>`, where it
 does not change the exit status. These codes are not in
 `frontend/diag_catalog.go`, so the count of 155 does not include them and
