@@ -661,6 +661,33 @@ func vf_node_attr_flags(src: []u8, attr_nd: u32, attr_off: u32) -> u32 {
     return 0u32
 }
 
+// A masked access branches on the mask, and indexed access computes an
+// address from the offset or indices. Check each independently of the data.
+func vf_vector_taint(src: []u8,call: u32) {
+    let op = fl_simd_name(src,call)
+    if op == "" { return }
+    let memory = fl_simd_memory(op)
+    let choice = op == "select"
+    let branch = op == "reduce_min" || op == "reduce_max" || op == "min" ||
+         op == "max" || op == "clamp" || op == "sat_add" || op == "sat_sub" || op == "sat_mul"
+    if !memory && !choice && !branch { return }
+    var part = lw_next[lw_next[lw_first[call]]]
+    var arg: usize = 0
+    while part != 0 && part != lw_last[call] {
+        if fl_text(src,part) != "," {
+            let mask = (arg == 2 && (op == "load_masked" || op == "gather")) ||
+                       (arg == 3 && (op == "store_masked" || op == "scatter"))
+            if branch || (memory && arg == 1) || mask || (choice && arg == 0) {
+                if vf_expr_is_tainted(src,part,lw_start[part]-cst_pad[part]) {
+                    vf_push(VF_KD4401,lw_start[part])
+                    return
+                }
+            }
+            arg = arg+1
+        }
+        part = lw_next[part]
+    }
+}
 func vf_check_fn_body(src: []u8, fn_nd: u32, fn_st: u32, is_ct: bool, is_np: bool, check_cap: bool, emit_diags: bool) -> void {
     g_vf_stk_nd[0] = fn_nd
     g_vf_stk_off[0] = fn_st
@@ -821,6 +848,7 @@ func vf_check_fn_body(src: []u8, fn_nd: u32, fn_st: u32, is_ct: bool, is_np: boo
         }
 
         if emit_diags {
+            if is_ct && sym == g_vs_call_expr { vf_vector_taint(src,cur) }
             // KD4401: secret-dependent branch (if / while / match).
             if is_ct && (sym == g_vs_if_expr || sym == g_vs_while_stmt || sym == g_vs_match_expr) {
                 var kw: str = "if"
@@ -1033,6 +1061,8 @@ func vf_bind(name: ChildSpan, value: u8) -> void {
     vf_name_st[vf_bindings] = name.st
     vf_name_en[vf_bindings] = name.en
     vf_value[vf_bindings] = value
+    vf_binding_node[vf_bindings] = walk_node() as u32
+    vf_immutable[vf_bindings] = false
     vf_bindings = vf_bindings + 1
 }
 
@@ -1259,6 +1289,136 @@ func vf_stops_call(src: []u8, value: u8) -> bool {
     return arg.sym == g_sym_identifier && vf_lookup(src,arg.st,arg.en) == VF_SLICE
 }
 
+// Probe vector memory on the same active zero-input path as ordinary
+// indexing. Array and vector types keep their extent after assignment.
+// A slice parameter starts empty but may be rebound in the body.
+var vf_binding_node: [256]u32
+var vf_immutable: [256]bool
+
+func vf_binding(src: []u8, name: u32) -> usize {
+    var i = vf_bindings
+    while i > 0 {
+        i = i-1
+        if ast_span_eq(src,lw_start[name],lw_start[name]+cst_size[name],vf_name_st[i],vf_name_en[i]) { return i }
+    }
+    return vf_bindings
+}
+func vf_literal(src: []u8, node: u32) -> ?u64 {
+    if fl_sym(node) != g_vs_int_lit { return none }
+    let st = lw_start[node]
+    let v = safety_amount(src,ChildSpan.{sym:g_vs_int_lit,st:st,en:st+cst_size[node]})
+    if !safety_amount_valid { return none }
+    return some(v)
+}
+func vf_declared_shape(src: []u8, n: u32) -> u32 {
+    let i = vf_binding(src,n)
+    if i == vf_bindings { return 0 }
+    let decl = vf_binding_node[i]
+    if fl_sym(decl) != g_vs_param && fl_sym(decl) != g_vs_var_spec { return 0 }
+    let ty = fl_after(src,decl,":")
+    if ty != 0 { return ty }
+    return fl_after(src,decl,"=")
+}
+func vf_lane_count(src: []u8,n: u32) -> u64 {
+    var shape = n
+    if fl_sym(n) == g_sym_identifier { shape = vf_declared_shape(src,n) }
+    if fl_vec(src,shape) { return fl_vec_lanes(src,shape) }
+    if fl_sym(shape) == g_vs_call_expr { shape = lw_first[shape] }
+    let name = fl_text(src,shape)
+    if name == "vec4i" || name == "vec4f" { return 4 }
+    if name == "vec16u8" { return 16 }
+    return 0
+}
+func vf_storage_length(src: []u8,n: u32) -> ?u64 {
+    var base = n
+    if fl_sym(n) == ty_slice {
+        // A full slice retains the length of the underlying storage.
+        let open = lw_next[lw_first[n]]
+        let dots = lw_next[open]
+        if fl_text(src,dots) != ".." || lw_next[dots] != lw_last[n] { return none }
+        base = lw_first[n]
+    }
+    if fl_sym(base) != g_sym_identifier { return none }
+    let index = vf_binding(src,base)
+    if index == vf_bindings { return none }
+    if vf_value[index] == VF_SLICE { return some(0u64) }
+    let shape = vf_declared_shape(src,base)
+    if fl_sym(shape) != fl_array_type { return none }
+    return vf_literal(src,lw_next[lw_first[shape]])
+}
+func vf_out_of_range(site: u32) {
+    if vf_bounds >= VF_MAX_FINDINGS { g_vf_overflow = true; return }
+    vf_bounds_site[vf_bounds as usize] = site
+    vf_bounds = vf_bounds+1
+}
+// Match a directly initialized vector through transparent syntax nodes.
+// An enclosing call may use a different lane count, so stop at that call.
+func vf_load_width(src: []u8,n: u32) -> u64 {
+    var depth = walk_depth
+    while depth > 0 {
+        depth = depth-1
+        let parent = g_ast_stk_nd[depth]
+        if fl_sym(parent) == g_vs_var_spec {
+            if fl_after(src,parent,"=") == n { return vf_lane_count(src,fl_after(src,parent,":")) }
+            break
+        }
+        if fl_sym(parent) == g_vs_call_expr || fl_sym(parent) == g_sym_block { break }
+    }
+    return 0
+}
+
+// Only definite active lanes are evidence. Unknown masks, inactive tails
+// and dynamic gather indices are not counterexamples.
+func vf_active_width(src: []u8,mask: u32) -> u64 {
+    var value = mask
+    if fl_sym(value) == g_sym_identifier {
+        let i = vf_binding(src,value)
+        if i == vf_bindings { return 0 }
+        let decl = vf_binding_node[i]
+        if fl_sym(decl) != g_vs_var_spec || !vf_immutable[i] { return 0 }
+        value = fl_after(src,decl,"=")
+    }
+    if fl_sym(value) != g_vs_call_expr { return 0 }
+    let op = lw_first[value]
+    if fl_text(src,op) != "simd.make" { return 0 }
+    var current = lw_next[lw_next[op]]
+    var highest = 0u64
+    var lanes = 0u64
+    while current != 0 && current != lw_last[value] {
+        if fl_text(src,current) != "," {
+            lanes = lanes+1
+            if fl_text(src,current) == "true" { highest = lanes }
+        }
+        current = lw_next[current]
+    }
+    return highest
+}
+func vf_vector_access(src: []u8, n: u32, at: u32) {
+    let name = lw_first[n]
+    let op = fl_simd_name(src,n)
+    let masked = op == "load_masked" || op == "store_masked"
+    if !masked && op != "load" && op != "store" { return }
+    let data = lw_next[lw_next[name]]
+    let len = vf_storage_length(src,data)
+    if len.is_none() { return }
+    let available = len ?? 0u64
+    let idx = lw_next[lw_next[data]]
+    var lanes = 0u64
+    if masked {
+        var mask = lw_next[lw_next[idx]]
+        if op == "store_masked" { mask = lw_next[lw_next[mask]] }
+        lanes = vf_active_width(src,mask)
+        if lanes == 0 { return }
+    } else if op == "store" { lanes = vf_lane_count(src,lw_next[lw_next[idx]]) }
+    else { lanes = vf_load_width(src,n) }
+    // A vector has at least two lanes, even if we cannot recover its type.
+    if lanes == 0 { lanes = 2 }
+    let offset = vf_literal(src,idx)
+    if available < lanes || (offset.is_some() && (offset ?? 0u64) > available-lanes) {
+        vf_out_of_range(at)
+    }
+}
+
 func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
     vf_bindings = 0
     var raw_read: bool = false
@@ -1366,6 +1526,15 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
         if sym == g_vs_var_spec {
             value = rhs
             vf_bind(walk_child(0), value)
+            if vf_bindings > 0 && vf_bindings <= 256 && vf_contracts {
+                var depth = d
+                while depth > 0 {
+                    depth = depth-1
+                    let enclosing = g_ast_stk_nd[depth]
+                    if fl_sym(enclosing) == g_sym_block { break }
+                    if fl_text(src,lw_first[enclosing]) == "let" { vf_immutable[vf_bindings-1] = true; break }
+                }
+            }
             continue
         }
         if sym == g_vs_assign_stmt && active && skip == 0 {
@@ -1389,8 +1558,9 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
                 vf_push(VF_KD4301, st)
             }
         }
-        if sym == g_vs_call_expr && active && skip == 0 && !skipped && vf_stops_call(src,rhs) {
-            active = false
+        if sym == g_vs_call_expr && active && skip == 0 && !skipped {
+            vf_vector_access(src,walk_node() as u32,st)
+            if vf_stops_call(src,rhs) { active = false }
         }
         if (sym == g_vs_return_stmt || sym == g_vs_fail_stmt) && skip == 0 && short_depth == 0 {
             active = false
@@ -1412,12 +1582,7 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
         } else if sym == g_vs_index_expr {
             let store: bool = vf_is_assign_lhs(d, st)
             if (!store || for_depth == 0) && active && skip == 0 && !skipped && lhs == VF_SLICE && (vf_zero(rhs) || rhs == VF_POS) {
-                if vf_bounds >= VF_MAX_FINDINGS {
-                    g_vf_overflow = true
-                } else {
-                    vf_bounds_site[vf_bounds as usize] = st
-                    vf_bounds = vf_bounds + 1
-                }
+                vf_out_of_range(st)
             }
         } else if sym == g_vs_unary_expr && ast_src_eq(src, st, st + 1, "&") {
             value = VF_REF

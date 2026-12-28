@@ -713,8 +713,43 @@ application code. Runtime helpers are excluded. A trap or explicit
 process exit skips the report. The compiler rejects instrumentation of
 `@realtime` code with KD3402. The default `--instrument=none` emits no
 counters. Native package builds accept `--simd=auto`, the default, and
-`--simd=scalar`, which leaves out the
-[vector code](#loops-that-handle-16-bytes-per-step) of Linux/amd64 programs.
+`--simd=scalar`, which disables packed arithmetic on explicit vectors and
+the [loop optimizations](#loops-that-handle-16-bytes-per-step) on Linux/amd64.
+
+### Use vector values
+
+```kuda
+pkg example
+
+func main() {
+    let a: Vec<i32,4> = simd.make(1,2,3,4)
+    let b: Vec<i32,4> = simd.splat(3i32)
+    assert(simd.reduce_add(a*b) == 30)
+}
+```
+
+Use a power of two from 2 to 64 for the lane count. A vector holds at
+most 64 bytes. Comparisons produce a `Mask<N>`. `simd.select` chooses
+between two vectors using a mask. `simd.load` and `simd.store` take
+element offsets. Masked operations check just the active lanes. For
+example, `simd.load_masked(xs,offset,mask,fill)` keeps the lanes of
+`fill` where `mask` is false. A store requires writable storage.
+
+The default uses 16-byte SSE2 or NEON arithmetic where available.
+Other operations run lane by lane. Reductions keep source order.
+`simd.fma` multiplies and then adds, with separate rounding as in
+the Kuda lowering pass. `vec4f`, `vec4i` and `vec16u8` accept either
+one value or all lanes. `mat4f` has four columns of type `vec4f`.
+
+Run `./bin/kuda run kudac/standalone/testdata/vectors.kd` to exercise
+masked access, a scene transform, integer saturation and reductions.
+
+`kuda verify` probes vector loads and stores with empty slice inputs.
+It also checks local fixed arrays, full slices, literal offsets and active
+lanes from literal masks. A counterexample identifies the call site.
+Dynamic indices and masks can still require runtime checks. A call that
+can trap also counts toward the caller’s `@no_panic` check. In a
+`@constant_time` function, use fixed offsets and public masks.
 A forced SIMD feature that this backend cannot emit produces KD2414.
 
 ## Seal a program
@@ -2321,7 +2356,7 @@ The following libraries load when imported. Both `import std.wire` and
 - `std.collections`, `std.core`, `std.decimal`, `std.http`, `std.json`
 - `std.math`, `std.math3d`, `std.path`, `std.plan9`, `std.pqc`, `std.sci`
 - `std.space`, `std.task`, `std.time`, `std.wire`
-- `x.media`, `x.netplay`, `x.slides`, `x.textlayout`, `x.web`
+- `x.media`, `x.netplay`, `x.scene3d`, `x.slides`, `x.textlayout`, `x.web`
 
 Run a sample of each new library from the unpacked archive.
 
@@ -2331,8 +2366,7 @@ Run a sample of each new library from the unpacked archive.
 ```
 
 This smoke test exercises selected functions. Some APIs require language
-features outside the standalone compiler's current subset. In particular,
-`x.scene3d` is still unavailable.
+features outside the standalone compiler's current subset.
 
 `std.collections` has maps, sets, vectors, rings, heaps and lists over memory
 that the caller provides. This program counts words:
