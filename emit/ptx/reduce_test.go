@@ -221,6 +221,30 @@ func decode(w: []u32, x: []f32, out: []mut f32) {
 		}
 		assemble(t, "sm_75", code)
 	}
+	// At 65 columns lane zero must still visit j=64 after j=0 and
+	// j=32. A group index in %left would make the loop exit early.
+	padded := compile(t, strings.Replace(src, "w[row*x.len+j]", "w[row*((x.len+7)/8)+j/8]", 1))
+	for _, opt := range []bool{false, true} {
+		if opt {
+			ir.OptimizeModule(padded, ir.OptOptions{})
+		}
+		code, err := ptx.EmitWithOptions(padded, "sm_75", ptx.Options{Groups: 2, IndexedRows: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := strings.Split(code, ".visible .entry ")[1:]
+		if len(entries) != 3 {
+			t.Fatalf("expected direct, grouped and indexed kernels, got %d", len(entries))
+		}
+		for _, entry := range entries {
+			_, body, ok := strings.Cut(entry, "@%p bra kd_tail;")
+			pair, _, end := strings.Cut(body, "setp.le.u32 %p, %left, 64;")
+			if !ok || !end || strings.Contains(pair, "%left") || strings.Count(pair, ", %j, 3;") != 2 {
+				t.Fatal("padded pair must preserve the remaining column count")
+			}
+		}
+		assemble(t, "sm_75", code)
+	}
 	// Non-centered fields retain the ordinary conversion and original loop.
 	other := compile(t, strings.ReplaceAll(src, "-8.0f32", "-8.25f32"))
 	code, err := ptx.Emit(other, "sm_75")

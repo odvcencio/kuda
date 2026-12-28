@@ -160,8 +160,10 @@ func (r *reduction) load(k *kernel, x *ir.IndexGet, field string) (string, error
 		b.index = idx
 		b.loaded = map[uint32]string{}
 		if idx.padded {
-			k.line("shr.u32 %%left, %%j, %d;", bits.TrailingZeros32(idx.group))
-			k.line("mad.wide.u32 %%addr%d, %%left, %d, %%base%d;", id, b.stride, id)
+			// The unrolled warp loop keeps %left live across two terms.
+			group := r.temp()
+			k.line("shr.u32 %s, %%j, %d;", group, bits.TrailingZeros32(idx.group))
+			k.line("mad.wide.u32 %%addr%d, %s, %d, %%base%d;", id, group, b.stride, id)
 		} else if idx.vector {
 			k.line("mad.wide.u32 %%addr%d, %%j, %d, %%base%d;", id, b.stride, id)
 		} else {

@@ -48,7 +48,7 @@ func TestPaddedRowGroups(t *testing.T) {
 			}
 			for _, body := range entries {
 				name, _, _ := strings.Cut(body, "(")
-				for _, part := range []string{"add.u64 %offset, %offset, 7;", "add.u64 %offset, %offset, 63;", "mul.lo.u64 %offset, %row64, %offset;", "shr.u32 %left, %j, 3;", "shr.u32 %left, %j, 6;", ", %j, 7;"} {
+				for _, part := range []string{"add.u64 %offset, %offset, 7;", "add.u64 %offset, %offset, 63;", "mul.lo.u64 %offset, %row64, %offset;", "shr.u32 %u", ", %j, 3;", ", %j, 6;", ", %j, 7;"} {
 					if !strings.Contains(body, part) {
 						t.Errorf("%s missing %q", name, part)
 					}
@@ -69,7 +69,7 @@ func TestColumnOffsetDisablesLaneSpecialization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Count(code, ", %j, 7;") < 2 || strings.Contains(code, "_packed(") {
+	if strings.Count(code, ", %j, 7;") < 2 || strings.Contains(code, "_parts8(") {
 		t.Error("split entry lost dynamic column offset")
 	}
 }
