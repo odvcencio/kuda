@@ -1,0 +1,268 @@
+// Four queries share each key/value load during causal prefill.
+// kuda run scripts/ptx_prefill.kd > prefill.ptx
+pkg prefill
+
+func line(s: str) uses /io/stdout:wo { println("{}", s) }
+
+// exp(x) for x <= 0, including -infinity for an empty warp. Separate
+// the power of two from the residual so a large score difference
+// doesn't lose low bits before ex2. Clamp the exponent to [-126,0];
+// the final multiply can still produce subnormal float32 weights.
+// log2(e)/252 maps [-126, 126] binary exponents to [0, 1] with a
+// +0.5 bias. Rounding down at 0x4b400001 puts the biased exponent
+// in the low byte. The two FMAs use the high and low parts of log2(e).
+func weight() uses /io/stdout:wo {
+    line("""
+        fma.rn.sat.f32 %e, %tmp, 0f3bbb989d, 0f3f000000;
+        fma.rm.f32 %e, %e, 0f437c0000, 0f4b400001;
+        sub.rn.f32 %frac, 0f4b40007f, %e;
+        fma.rn.f32 %frac, %tmp, 0f3fb8aa3b, %frac;
+        fma.rn.f32 %frac, %tmp, 0f32a57060, %frac;
+        mov.b32 %bits, %e;
+        shl.b32 %bits, %bits, 23;
+        mov.b32 %e, %bits;
+        ex2.approx.ftz.f32 %tmp, %frac;
+        mul.rn.f32 %tmp, %e, %tmp;
+    """)
+}
+
+// One block handles four adjacent queries of one head. Each warp
+// advances through a separate residue class of the cache positions.
+func emit(dim: u32) uses /io/stdout:wo {
+    let rows: u32 = 4
+    let parts = dim / 32
+    let bytes = dim * 4
+    println(".visible .entry kd_prefill_{}(", dim)
+    line("""
+        .param .u64 Q, .param .u64 K, .param .u64 V, .param .u64 OUT,
+        .param .u32 START, .param .u32 T, .param .u32 NQ, .param .u32 NK,
+        .param .u32 CAP, .param .f32 SCALE, .param .u32 WINDOW
+    )
+    .reqntid 128, 1, 1
+    {
+        .reg .pred %stop, %leader, %raised;
+        .reg .f32 %e, %frac;
+        .reg .u32 %bits;
+        .reg .u32 %id, %thread, %warp, %lane, %first, %last, %start, %n, %cap;
+        .reg .u32 %nq, %nk, %head, %kh, %qs, %ks, %win, %t, %i, %slot;
+        .reg .u64 %q, %k, %v, %o, %ptr, %off, %inc, %s;
+        .reg .f32 %scale, %next, %tmp, %a, %b, %max, %z, %acc;
+        .reg .f32 %m<4>, %l<4>, %x<4>;
+    """)
+    println("    .shared .align 4 .b8 tile[{}];", rows*4*(bytes+8))
+    println("    .reg .f32 %key<{}>, %val<{}>, %query<{}>, %num<{}>;", parts, parts, rows*parts, rows*parts)
+    println("    .reg .f32 %hi<{}>, %total<{}>, %dot<{}>;", rows, rows, rows)
+    println("    .reg .u32 %lo<{}>, %pos<{}>;", rows, rows)
+    line("""
+        ld.param.u64 %q, [Q];
+        ld.param.u64 %k, [K];
+        ld.param.u64 %v, [V];
+        ld.param.u64 %o, [OUT];
+        ld.param.u32 %n, [T];
+        ld.param.u32 %start, [START];
+        ld.param.u32 %cap, [CAP];
+        ld.param.u32 %nq, [NQ];
+        ld.param.u32 %nk, [NK];
+        ld.param.f32 %scale, [SCALE];
+        ld.param.u32 %win, [WINDOW];
+        setp.ge.u32 %stop, %start, %cap;
+        @%stop ret;
+        sub.u32 %i, %cap, %start;
+        setp.gt.u32 %stop, %n, %i;
+        @%stop ret;
+        setp.eq.u32 %stop, %win, 0;
+        @%stop mov.u32 %win, %cap;
+        mov.u32 %id, %ctaid.x;
+        div.u32 %first, %id, %nq;
+        mul.lo.u32 %i, %first, %nq;
+        sub.u32 %head, %id, %i;
+        div.u32 %i, %nq, %nk;
+        div.u32 %kh, %head, %i;
+        mov.u32 %thread, %tid.x;
+        shr.u32 %warp, %thread, 5;
+        mov.u32 %lane, %laneid;
+    """)
+    println("    mul.lo.u32 %first, %first, {};", rows)
+    line("    setp.ge.u32 %stop, %first, %n;")
+    line("    @%stop ret;")
+    println("    mul.lo.u32 %qs, %nq, {};", bytes)
+    println("    mul.lo.u32 %ks, %nk, {};", bytes)
+    println("    mul.wide.u32 %off, %head, {};", bytes)
+    line("""
+        mad.wide.u32 %off, %first, %qs, %off;
+        add.u64 %q, %q, %off;
+        add.u64 %o, %o, %off;
+        mad.wide.u32 %q, %lane, 4, %q;
+        mad.wide.u32 %o, %thread, 4, %o;
+        add.u32 %last, %start, %n;
+        sub.u32 %last, %last, 1;
+        add.u32 %id, %start, %first;
+    """)
+    // Clamp the last partial tile's loads. Only real rows store results.
+    var r: u32 = 0
+    var j: u32 = 0
+    while r < rows {
+        println("    add.u32 %pos{}, %id, {};", r, r)
+        println("    min.u32 %pos{}, %pos{}, %last;", r, r)
+        println("    add.u32 %lo{}, %pos{}, 1;", r, r)
+        println("    max.u32 %lo{}, %lo{}, %win;", r, r)
+        println("    sub.u32 %lo{}, %lo{}, %win;", r, r)
+        println("    sub.u32 %i, %pos{}, %id;", r)
+        line("    mad.wide.u32 %ptr, %i, %qs, %q;")
+        println("    mov.f32 %hi{}, 0fff800000;", r)
+        println("    mov.f32 %total{}, 0f00000000;", r)
+        j = 0
+        while j < parts {
+            println("    ld.global.f32 %query{}, [%ptr+{}];", r*parts+j, j*128)
+            println("    mov.f32 %num{}, 0f00000000;", r*parts+j)
+            j = j+1
+        }
+        r = r+1
+    }
+    println("    mov.u32 %last, %pos{};", rows-1)
+    line("    add.u32 %t, %lo0, %warp;")
+    println("    mul.wide.u32 %off, %kh, {};", bytes)
+    line("""
+        mad.wide.u32 %off, %lane, 4, %off;
+        mad.wide.u32 %off, %t, %ks, %off;
+        add.u64 %k, %k, %off;
+        add.u64 %v, %v, %off;
+        mul.wide.u32 %inc, %ks, 4;
+        setp.gt.u32 %stop, %t, %last;
+        @%stop bra STORE;
+    KEY:
+    """)
+    j = 0
+    while j < parts {
+        println("    ld.global.f32 %key{}, [%k+{}];", j, j*128)
+        println("    ld.global.f32 %val{}, [%v+{}];", j, j*128)
+        j = j+1
+    }
+    // Interleave independent dot products and reductions.
+    r = 0
+    while r < rows {
+        println("    mov.f32 %dot{}, 0f00000000;", r)
+        j = 0
+        while j < parts {
+            println("    fma.rn.f32 %dot{}, %query{}, %key{}, %dot{};", r, r*parts+j, j, r)
+            j = j+1
+        }
+        r = r+1
+    }
+    var mask: u32 = 16
+    while mask != 0 {
+        r = 0
+        while r < rows {
+            println("    shfl.sync.bfly.b32 %tmp, %dot{}, {}, 31, 0xffffffff;", r, mask)
+            println("    add.rn.f32 %dot{}, %dot{}, %tmp;", r, r)
+            r = r+1
+        }
+        mask = mask >> 1u32
+    }
+    r = 0
+    while r < rows {
+        // Every lane in the warp has the same key position. Skip both
+        // future and expired keys without updating the online softmax.
+        println("    setp.gt.u32 %stop, %t, %pos{};", r)
+        println("    setp.lt.or.u32 %stop, %t, %lo{}, %stop;", r)
+        println("    @%stop bra SKIP{};", r)
+        println("    mul.rn.f32 %dot{}, %dot{}, %scale;", r, r)
+        println("    max.f32 %next, %hi{}, %dot{};", r, r)
+        // The larger score has weight one. Only the smaller needs exp.
+        println("    setp.gt.f32 %raised, %dot{}, %hi{};", r, r)
+        println("    sub.rn.f32 %tmp, %dot{}, %hi{};", r, r)
+        line("    abs.f32 %tmp, %tmp;")
+        line("    neg.f32 %tmp, %tmp;")
+        weight()
+        line("    selp.f32 %a, %tmp, 0f3f800000, %raised;")
+        line("    selp.f32 %b, 0f3f800000, %tmp, %raised;")
+        println("    mov.f32 %hi{}, %next;", r)
+        println("    fma.rn.f32 %total{}, %total{}, %a, %b;", r, r)
+        j = 0
+        while j < parts {
+            let p = r*parts+j
+            println("    mul.rn.f32 %tmp, %num{}, %a;", p)
+            println("    fma.rn.f32 %num{}, %val{}, %b, %tmp;", p, j)
+            j = j+1
+        }
+        println("SKIP{}:", r)
+        r = r+1
+    }
+    line("""
+        add.u32 %t, %t, 4;
+        add.u64 %k, %k, %inc;
+        add.u64 %v, %v, %inc;
+        setp.le.u32 %stop, %t, %last;
+        @%stop bra KEY;
+    STORE:
+        mov.u64 %s, tile;
+        setp.eq.u32 %leader, %lane, 0;
+    """)
+    // Rotate partials so slot zero always owns the first visible key,
+    // including where a sliding window begins partway through this tile.
+    let stride = bytes+8
+    r = 0
+    while r < rows {
+        println("    sub.u32 %slot, %lo0, %lo{};", r)
+        line("    add.u32 %slot, %slot, %warp;")
+        line("    and.b32 %slot, %slot, 3;")
+        println("    add.u32 %slot, %slot, {};", r*4)
+        println("    mad.wide.u32 %ptr, %slot, {}, %s;", stride)
+        println("    @%leader st.shared.f32 [%ptr+{}], %hi{};", bytes, r)
+        println("    @%leader st.shared.f32 [%ptr+{}], %total{};", bytes+4, r)
+        line("    mad.wide.u32 %ptr, %lane, 4, %ptr;")
+        j = 0
+        while j < parts {
+            println("    st.shared.f32 [%ptr+{}], %num{};", j*128, r*parts+j)
+            j = j+1
+        }
+        r = r+1
+    }
+    line("    bar.sync 0;")
+    println("    setp.ge.u32 %stop, %thread, {};", dim)
+    line("    @%stop ret;")
+    line("    mad.wide.u32 %ptr, %thread, 4, %s;")
+    r = 0
+    while r < rows {
+        if r > 0 {
+            line("    add.u32 %first, %first, 1;")
+            line("    setp.ge.u32 %stop, %first, %n;")
+            line("    @%stop ret;")
+            line("    add.u64 %o, %o, %inc;")
+        } else { line("    cvt.u64.u32 %inc, %qs;") }
+        line("    mov.f32 %max, 0fff800000;")
+        line("    mov.f32 %z, 0f00000000;")
+        line("    mov.f32 %acc, 0f00000000;")
+        j = 0
+        while j < 4 {
+            let offset = (r*4+j)*stride
+            println("    ld.shared.f32 %m{}, [%s+{}];", j, offset+bytes)
+            println("    ld.shared.f32 %l{}, [%s+{}];", j, offset+bytes+4)
+            println("    ld.shared.f32 %x{}, [%ptr+{}];", j, offset)
+            println("    max.f32 %max, %max, %m{};", j)
+            j = j+1
+        }
+        j = 0
+        while j < 4 {
+            println("    sub.rn.f32 %tmp, %m{}, %max;", j)
+            weight()
+            println("    fma.rn.f32 %z, %l{}, %tmp, %z;", j)
+            println("    fma.rn.f32 %acc, %x{}, %tmp, %acc;", j)
+            j = j+1
+        }
+        line("    rcp.rn.f32 %z, %z;")
+        line("    mul.rn.f32 %acc, %acc, %z;")
+        line("    st.global.f32 [%o], %acc;")
+        r = r+1
+    }
+    line("    ret;")
+    line("}")
+}
+
+func main() uses /io/stdout:wo {
+    line(".version 6.4")
+    line(".target sm_75")
+    line(".address_size 64")
+    emit(64)
+    emit(128)
+}

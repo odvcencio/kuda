@@ -182,6 +182,40 @@ two values of `2e38` with equal scores overflow their sum before division.
 The parallel reductions, approximate reciprocal square root and
 exponential can produce small differences from a serial reference.
 
+### Generate CUDA prefill attention
+
+For a prompt or a chunk of an existing sequence, generate both head
+widths in one module. On Linux AMD64, use the Kuda-written compiler to
+build the generator. The test compares its output with `kuda run`.
+Omit the last argument to skip the assembler check.
+
+```sh
+./bin/kudac build --target=native --platform=linux/amd64 scripts/ptx_prefill.kd ./emit-prefill
+./emit-prefill > prefill.ptx
+kuda run scripts/test_ptx_prefill.kd -- "$(command -v kuda)" ./emit-prefill "$(command -v ptxas)"
+```
+
+Launch `kd_prefill_64` or `kd_prefill_128` on SM 7.5 or later with
+128 threads and `ceil(T / 4) × nq` blocks. Use one-dimensional grids
+and blocks. Each block shares key and value loads across four adjacent
+queries of one head, applying the causal mask and window for each query.
+
+1. Prepare rotated queries in `[T, nq, D]` order. Append the rotated keys
+   and the values to the dense caches before launching attention on the
+   same stream. Both caches use `[capacity, nk, D]` order.
+2. Pass the four 64-bit device addresses for queries, key cache, value
+   cache and output, then `start`, `T`, `nq`, `nk`, `capacity`, the float32
+   scale and the window length. All counts and positions are unsigned
+   32-bit integers. The output is a separate buffer with the query shape.
+3. Set `start` to the number of cached tokens before this chunk. A zero
+   window includes all visible history. A positive window includes the
+   current token. If the chunk exceeds capacity, no output is written.
+
+Use the same contiguous, disjoint float32 buffers, head grouping and
+finite arithmetic limits as for decode. Both `nq × D × 4` and `nk × D × 4`
+must fit in 32 bits. Keep the block count and cache capacity at or below
+2³¹−1. Initialize every visible cache row.
+
 ## Use the Kuda-written compiler
 
 The distribution includes two static Linux executables. Use `bin/kuda`
