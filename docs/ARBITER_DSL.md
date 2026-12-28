@@ -1,18 +1,20 @@
-# Arbiter (`.arb`) as a DSL Over Kuda (`dsl/arbiter/`)
+# Arbiter (`.arb`) as a DSL Over Kuda (Historical Design — Retired in `v0.12.0`)
 
-Instead of maintaining a separate Go stack-bytecode VM (`ARB1` / `.arbb`, `117,966` Go LOC, `61.48 MiB` runtime, `~218–465 ns/op`) plus parallel JS and Python VM runtimes, **Arbiter** keeps its crisp governed-outcomes `.arb` domain syntax and lowers directly into a single pure, zero-allocation **Kuda `ir.Module`**.
+> **Status (`v0.12.0`)**: The Go `dsl/arbiter/` package and the `kuda arb` CLI subcommand were retired in the `v0.12.0` Spartan Go cut (`#140`). This document is kept as a historical architecture and benchmark note; `dsl/arbiter/`, `kuda arb`, and the `kuda_arb_*` MCP tools are no longer part of this repository.
+
+Instead of maintaining a separate Go stack-bytecode VM (`ARB1` / `.arbb`, `117,966` Go LOC, `61.48 MiB` runtime, `~218–465 ns/op`) plus parallel JS and Python VM runtimes, the retired **Arbiter** bridge lowered `.arb` policy syntax directly into a single pure, zero-allocation **Kuda `ir.Module`**.
 
 ---
 
-## 1. Pipeline: One `.arb` Source -> Native, `CGO_ENABLED=0` Go, Freestanding WASM32 & Formal Proofs
+## 1. Historical Pipeline: One `.arb` Source -> Native, `CGO_ENABLED=0` Go, Freestanding WASM32 & Formal Proofs
 
 ```text
 policy.arb (rule / strategy / flag / expert / arbiter / Dec128 / Duration)
    │
-   ▼  dsl/arbiter/parser.go (zero-dep recursive-descent parser, exact spans)
+   ▼  recursive-descent parser (retired Go package)
 AST
    │
-   ▼  dsl/arbiter/lower.go (ZERO bespoke bytecode VM)
+   ▼  lowerer (ZERO bespoke bytecode VM)
 Kuda ir.Module (ArbContext @wire i64 struct + FNV-1a hashed strings + ArbitraceHash)
    ├──► emit/c23 -> ftlc -O3 --facts     ──► 2,688 B static ELF, 7.68 ns/eval, allocates: null
    ├──► emit/gopkg (CGO_ENABLED=0)       ──► Plan 9 .s AVX2 (3.368 ns/op, 0 allocs) + -race purego twin (3.445 ns/op)
@@ -24,7 +26,7 @@ Kuda ir.Module (ArbContext @wire i64 struct + FNV-1a hashed strings + ArbitraceH
 
 ## 2. Supported `.arb` Surface & Real-Corpus Compatibility
 
-`dsl/arbiter` parses and lowers real `odvcencio/arbiter` (`../arbiter`) samples (`7 / 7` read-only corpus compatibility: `fraud.arb`, `pricing.arb`, `moderation.arb`, `flags.arb`, `rollout.arb`, `tax.arb`, `chained.arb`):
+The retired bridge parsed and lowered real `odvcencio/arbiter` samples (`7 / 7` read-only corpus compatibility: `fraud.arb`, `pricing.arb`, `moderation.arb`, `flags.arb`, `rollout.arb`, `tax.arb`, `chained.arb`):
 
 - **Declarations**: `policy`, `feature`, `input`, `fact`, `outcome`, `const`, `segment`, `arbiter`.
 - **Stateless Governance**: `rule` (`priority`, `kill_switch`, `requires`, `excludes`, `rollout`, `then allow|deny|flag|route|set`, `otherwise`), `strategy` (ordered/weighted routing), `flag` (`variant`, `defaults`, `split`).
@@ -51,7 +53,7 @@ Measured on `Intel Core Ultra 9 285` (`GOMAXPROCS=1`) across `256 / 256` test ve
 
 ## 4. Formal Governance Proofs (`verify/`)
 
-`dsl/arbiter/verify.go` (`VerifyPolicy`) reuses Kuda's own [`verify/`](VERIFICATION.md) engine:
+`VerifyPolicy` (in the retired package) reused Kuda's own [`verify/`](VERIFICATION.md) engine:
 
 - **TLA+ Quiescence & Termination (`ExploreModel` + `CheckLiveness` `FairnessWeak` + `EmitModelTLA`)**:
   - `payments_guard.arb`: quiescence proved (`5` states, `4` edges, `WF_vars` + TLC `.tla`/`.cfg`).
@@ -62,12 +64,6 @@ Measured on `Intel Core Ultra 9 285` (`GOMAXPROCS=1`) across `256 / 256` test ve
 
 ---
 
-## 5. CLI & Go API
+## 5. Current Status
 
-```sh
-kuda arb compile policy.arb --out-dir ./out --json
-kuda arb verify policy.arb --json
-kuda arb eval policy.arb --json
-```
-
-Exported Go API (`github.com/odvcencio/kuda/dsl/arbiter`): `Parse`, `Lower` / `LowerPolicy`, `CompileAll`, `VerifyPolicy`, `EvalReference`, `RunNativeBatch`, `RunWasmBatch`, `DecodeDecision`, `DecodeExpert`, `HashString`.
+Both the `kuda arb` subcommand and its Go package were removed in `v0.12.0`. Express policy logic directly as pure `.kd` modules using `stdlib/decimal.kd` and verify them with `kuda verify`.

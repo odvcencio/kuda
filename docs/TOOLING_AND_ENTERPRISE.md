@@ -1,8 +1,8 @@
 # Tooling, Agent Protocol & Enterprise Supply-Chain — Kuda (`δ&`)
 
-This document is the reference for Kuda's IDE integration (`lsp/`, `editors/`), agent-native Model Context Protocol server (`mcp/`), cryptographic supply-chain attestation and artifact hardening (`attest/`), machine-readable diagnostics (`frontend/diag_catalog.go`), and crash-resistance fuzzing (`frontend/`, `pkg/`, `dsl/arbiter/`).
+This document is the reference for Kuda's IDE integration (`lsp/`, `editors/`), agent-native Model Context Protocol server (`mcp/`), cryptographic supply-chain attestation and artifact hardening (`attest/`), machine-readable diagnostics (`frontend/diag_catalog.go`), and crash-resistance fuzzing (`frontend/`, `pkg/`).
 
-All four subsystems preserve Kuda's core engineering rules: zero external runtime dependencies (`CGO_ENABLED=0` clean, zero `node_modules`, zero root `gotreesitter/grammars` catalog imports, resolving directly against published `github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0`), deterministic outputs, and strict Plan 9 capability visibility.
+All four subsystems preserve Kuda's core engineering rules: zero external runtime dependencies (`CGO_ENABLED=0` clean, zero `node_modules`, zero root `gotreesitter/grammars` catalog imports, resolving directly against published `github.com/odvcencio/gotreesitter v1.0.0-rc.4`, `github.com/odvcencio/cells v0.5.0`, and `m31labs.dev/mdpp v0.6.3`), deterministic outputs, and strict Plan 9 capability visibility.
 
 ---
 
@@ -96,13 +96,14 @@ kuda mcp [--workspace <dir>]
 
 Optional `DoctorFunc`, `DiagLookupFunc`, and `AllDiagsFunc` hooks let `cmd/kuda` inject live `kuda doctor` probes and the full `frontend.LookupDiag` / `frontend.AllDiagDocs` catalog with zero package coupling.
 
-### 2.2 16 Tools
+### 2.2 21 Tools
 
 | Tool | Purpose |
 |---|---|
 | `kuda_check` | Check a `.kd` file, `kuda.toml` directory, or inline `source`; returns structured `KDxxxx` diagnostics and spans |
-| `kuda_build` | Compile a `.kd` file or `kuda.toml` project to `c23`, `gopkg`, `wasm32`, or `js`; returns artifact paths, sizes, SHA-256 digests, and `.kdreceipt.json` zero-alloc summary |
+| `kuda_build` | Compile a `.kd` file or `kuda.toml` project to `bin`, `native`, `gopkg`, `wasm32`, `js`, or `ptx`; returns artifact paths, sizes, SHA-256 digests, and `.kdreceipt.json` zero-alloc summary |
 | `kuda_test` | Execute Kuda `test_*` functions via `frontend` + target emitter |
+| `kuda_benchmark` | Run one named native benchmark from a trusted workspace file (`--allow-benchmarks`) and return timings and optional source hotspots |
 | `kuda_explain` | Expand `@wire` byte layouts, `@derive` helpers, monomorphized generics, and Plan 9 `uses` rows |
 | `kuda_acid_inspect` | Sub-millisecond `/acid` symbol, type, capability, and caller/callee inspection via `overlay` + `check.BuildWorkspaceIndex` |
 | `kuda_verify` | Run `verify/` property-based testing, `memfs::faulty`/`simclock`, TLA+ liveness, and Lean 4 export |
@@ -110,31 +111,37 @@ Optional `DoctorFunc`, `DiagLookupFunc`, and `AllDiagsFunc` hooks let `cmd/kuda`
 | `kuda_kdm_check` | Parse and check `.kdm` file or inline `source` via `kdm.Parse` + `kdm.Check`, returning `KD6000`–`KD6008` diagnostics and component summaries |
 | `kuda_kdm_build` | Compile `.kdm` via `kdm.Compile` + `kdm.CompileBundle` + `kdm.RenderPage`, returning HTML/CSS bytes, `client_wasm_bytes` (`0` for static), CSP, nonce, SRI `sha384-` hashes, and optional `out_dir` writes |
 | `kuda_kdm_verify` | Formally verify `.kdm` `@island` components via `kdm.VerifyProgram` (DAG acyclicity `KD6007`, BFS safety, `@ensures(old(...))`, Tarjan-SCC `FairnessWeak` liveness `KD6008`, TLA+ `.tla`/`.cfg`, CST-validated Lean 4 `.lean`, and optional `.wasm`-bound `.kdmproof.json`) |
-| `kuda_eos_verify` | Parse, shape/quant/MoE/VRAM-verify, and optionally 6-target-compile `.eos` pipelines (`dsl/eos/`), returning VRAM breakdown, Lean 4 theorem count/CST validity, and target byte sizes |
-| `kuda_arb_verify` | Verify Arbiter `.arb` policies (TLA+ quiescence + Lean 4 contradiction-freedom) |
-| `kuda_arb_compile` | Compile `.arb` policies to native C23, GoPkg, or freestanding WASM32 |
-| `kuda_port_legacy` | Port COBOL or Fortran source via `legacy/` returning `.kd`, optional differential oracle summary, and Lean 4 `.port-receipt.json` |
+| `kuda_lint` | Run code-quality lints (`KD7010`–`KD7014`) and mechanical architectural guards (`KD7001`–`KD7004`) |
+| `kuda_audit` | Verify capability-diff supply-chain firewall and dependency ceilings (`KD4305`/`KD4306`) |
+| `kuda_miri` | Interpret Typed MIR with strict overflow, aliasing, and enum checks (`KD8001`/`KD8002`) |
+| `kuda_abi` | Emit polyglot ABI bindings (`c`, `ts`, `py`, `lean`) |
+| `kuda_fix` | Emit structured AutoFix repair suggestions for compiler and lint diagnostics |
+| `kuda_k8s_emit` | Derive least-privilege Kubernetes / CellPool YAML manifests from receipt, `uses`, `@budget`, and `kuda.lock` |
+| `kuda_api` | Query offline embedded Kuda API and language reference (`std.*`, `x.*`, builtins, attrs, diagnostics) |
+| `kuda_doc` | Generate GoDoc-style cross-file API documentation |
 | `kuda_explain_error` | Look up structured remediation and valid/invalid examples for a `KDxxxx` diagnostic |
 | `kuda_doctor` | Probe local toolchain availability (`ftlc`, `go`, `cells`, GPU tools, `node`, embedded `stdlib` and `x`) |
 
-### 2.3 25 Resources & 4 Prompts
+*(Note: `kuda_eos_verify`, `kuda_arb_verify`, `kuda_arb_compile`, and `kuda_port_legacy` were removed with their Go packages in `v0.12.0` `#140`.)*
+
+### 2.3 26 Resources & 3 Prompts
 
 - **Resources (`resources/list`, `resources/read`)**:
   - `kuda://stdlib/<name>` for 16 core modules, such as `kuda://stdlib/core`
   - `kuda://x/<name>` for 7 application modules, such as `kuda://x/turboquant`
-  - `kuda://diagnostics` (machine-readable `KDxxxx` JSON catalog)
+  - `kuda://api` (offline embedded API reference)
+  - `kuda://diagnostics` (machine-readable `KDxxxx` JSON catalog — `155` entries)
   - `kuda://spec` (`docs/SPEC.md` when inside the workspace, or embedded summary)
 - **Prompts (`prompts/list`, `prompts/get`)**:
-  - `port-cobol-to-kuda` (`path`, optional `rounding`)
   - `write-verified-cell` (`purpose`, optional `capabilities`)
   - `audit-capabilities` (`target`)
   - `build-kdm-page` (zero-VDOM, zero-XSS, formally verifiable `.kdm` authoring guide covering `<Slot />`, `<Link prefetch="hover" transition>`, scoped `<style>`, typed `@click`, `@island`, `@invariant`/`@eventually`/`@fair`/`@requires`/`@ensures(old(...))`, `KD6001`–`KD6008`, and `kuda_kdm_verify`)
 
-Verification (`mcp/mcp_test.go`): exercises both newline and `Content-Length` framings, all **15** tool schemas (incl. `kuda_kdm_check`, `kuda_kdm_build`, `kuda_kdm_verify`, and `.kdm` `kuda_fmt`), resources, all **4** prompts (incl. `build-kdm-page`), `-32601`/`-32700` errors, and 8-way concurrency under `-race`.
+Verification (`mcp/mcp_test.go`): exercises both newline and `Content-Length` framings, tool schemas, resources, prompts, `-32601`/`-32700` errors, and concurrency under `-race`.
 
 `kuda_explain_error` also includes built-in fallback descriptions for `KD2701`–`KD2703` (`@fsm`) and `KD6000`–`KD6008` (`.kdm`) when `mcp.Server` runs without an injected `DiagLookupFunc`.
 
-For the live `.kdm` HTTP/SSE dev and production server (`kuda dev` / `kuda serve`, `devserver/` — per-request Nonce CSP L3, `/_kuda/proof.json`, `/webmcp.json`, hot reload, and fail-closed `409 Conflict`), see [`KUDA_MARKUP.md`](KUDA_MARKUP.md).
+For live `.kdm` / HTTP / WS / SSE serving (moved out of this repo in `v0.12.0`), see [`https://github.com/odvcencio/shimu`](https://github.com/odvcencio/shimu) and [`KUDA_MARKUP.md`](KUDA_MARKUP.md).
 
 ---
 
@@ -143,7 +150,7 @@ For the live `.kdm` HTTP/SSE dev and production server (`kuda dev` / `kuda serve
 `attest/` uses only the Go standard library in production code and emits deterministic, timestamp-free supply-chain artifacts:
 
 ```sh
-kuda build --attest --target=<c23|gopkg|wasm32|js> [-o out] <path>
+kuda build --attest --target=<bin|native|gopkg|wasm32|js> [-o out] <path>
 kuda verify-receipt <artifact> <file.slsa.json> [--sbom <file.cdx.json>] [--json]
 ```
 
@@ -237,18 +244,15 @@ Native Go fuzz targets guard every untrusted parsing boundary against panics and
 |---|---|---|---:|---:|---:|---:|
 | `FuzzParseCheckLowerFormat` | `frontend/fuzz_test.go` | `ParseFile`, `Check`, `Lower`, `Format`, `Explain` | `2,659` | `886/sec` | `15` | `0` |
 | `FuzzParseManifest` | `pkg/fuzz_test.go` | `ParseManifest` (`kuda.toml`) | `309,377` | `103,094/sec` | `133` | `0` |
-| `FuzzParseAndLowerArbiter` | `dsl/arbiter/fuzz_test.go` | `Parse` + `Lower` (`.arb`) | `161,519` | `53,830/sec` | `149` | `0` |
-| **Total** | | | **`473,555`** | | `297` | **`0`** |
 
-Run the fuzz smoke suite locally via:
+Run the fuzz smoke suite locally via `kuda run build.kd -- fuzz-smoke`, or directly:
 
 ```sh
 GOWORK=off go test ./frontend -run='^$' -fuzz=FuzzParseCheckLowerFormat -fuzztime=3s
 GOWORK=off go test ./pkg -run='^$' -fuzz=FuzzParseManifest -fuzztime=3s
-GOWORK=off go test ./dsl/arbiter -run='^$' -fuzz=FuzzParseAndLowerArbiter -fuzztime=3s
 ```
 
-All three packages pass `GOWORK=off CGO_ENABLED=0 go vet` and `GOWORK=off go test -race -count=1` (`frontend` `1.324s`, `pkg` `1.088s`, `dsl/arbiter` `3.465s`).
+Both packages pass `GOWORK=off CGO_ENABLED=0 go vet` and `GOWORK=off go test -race -count=1`. *(Note: the retired `dsl/arbiter` fuzz target was removed with that package in `v0.12.0` `#140`.)*
 
 ---
 
@@ -258,5 +262,5 @@ Root repository standards complement the automated toolchain:
 
 - `SECURITY.md` — private disclosure policy, Plan 9 capability threat model, Tier-1 vs Tier-2 cell isolation boundary, `ftlc --facts` invariants, SLSA/SBOM and Stage-2 == Stage-3 verification, and zero-CGo/zero-npm supply-chain stance.
 - `CONTRIBUTING.md` — Go toolchain setup, `kuda doctor`, repository hygiene invariants (`KDxxxx`/`kd_` naming, zero root `gotreesitter/grammars` imports, zero host-specific paths), required vet/`-race`/fuzz gates, and PR checklist.
-- `CHANGELOG.md` — Keep-a-Changelog `v0.1.0` summary.
+- `CHANGELOG.md` — Keep-a-Changelog release history (latest tag: `v0.12.0`).
 - `build.kd` — pure KudaScript task runner (`kuda run build.kd -- <target>`: `build`, `install`, `release`, `check-policy`, `vet`, `test`, `test-race`, `doctor`, `bootstrap`, `fuzz-smoke`, `cell-run`, `clean`).

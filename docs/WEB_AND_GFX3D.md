@@ -1,12 +1,11 @@
-# Web-Native `std/web` & Unified GPU/SIMD `std/gfx3d` Architecture
+# Web-Native `x.web` & Scene3D `x.scene3d` Architecture (`odvcencio/shimu`)
 
-Kuda (`δ&` — *Delta Andromedae*) replaces the separate GoSX web framework, TinyGo WASM shim, 341.7k-LOC TypeScript browser runtime, **Selena** raster shader compiler, **Elio** compute shader compiler, and **Eos** ML inference kernels with **one unified language and standard library**:
+> **Status (`v0.12.0`)**: The pre-`v0.12.0` Go mirror packages (`std/web`, `std/gfx3d`, `scene3d/`, `devserver/`) and `examples/browser-scene/` were retired from this repository in the `v0.12.0` Spartan Go cut (`#140`).
+>
+> - **In this repository**: embedded pure-Kuda modules [`x/web.kd`](../x/web.kd) and [`x/scene3d.kd`](../x/scene3d.kd), `.kdm` compilation ([`kdm/`](../kdm/)), `emit/wasm32`, `emit/js`, and `kuda web-build --scene3d` (live freestanding WebGPU scene pipeline below).
+> - **External app-layer framework**: full-stack pure-Kuda HTTP/1.1, routing, WebSocket, SSE, `.kdm` serving, auth/OAuth, CMS, traps, **KDB (Kuda DOM Binary)**, and Scene3D live at [`https://github.com/odvcencio/shimu`](https://github.com/odvcencio/shimu) (with DeltaDB at [`https://github.com/odvcencio/deltadb`](https://github.com/odvcencio/deltadb)).
 
-- **`std/web`** absorbs GoSX directly into Kuda's standard library: server-first zero-JS HTML/DOM SSR, fine-grained reactive `Signal[T]` / `@island` modules compiling to freestanding `wasm32` + hardened `2,034 B` (`1,093 B` gz) Plan 9 `/nav` & `/dom` `Fid` bridges, progressive CSRF-checked Server Actions, OWASP-hardened Nonce CSP Level 3 + Trusted Types + COOP/COEP + SRI `sha384`, WCAG AA contrast & A11y auditing, and agent-native `/webmcp.json`. For the sleek JSX-like compiled markup language built over this runtime, see [`KUDA_MARKUP.md`](KUDA_MARKUP.md) (`.kdm`, `4.839 ns/op` static fragment SSR, `0 B` client JS on static pages, `906 B` `@island` WASM32).
-- **`std/gfx3d`** *(low-level HAL)* unifies **Selena** (raster materials), **Elio** (per-frame compute & WebGL2 gather lowering), and **Eos**-style ML/scientific tensors (`std/sci`) into **one Kuda IR over Plan 9 `/gpu`**: zero-GC `simd128`/AVX2 math & 3-stage frame kernels, author-once WGSL / GLSL ES 3.00 & 450 / MSL shaders, Elio's 6-rule WebGL2 Gather lowering, Selena's reserved-keyword & `std140`/`std430`/Metal layout gates, multi-pass `FrameGraph` resource aliasing, and deterministic `MockGPU` verification.
-- **`scene3d`** *(standalone package, `github.com/odvcencio/kuda/scene3d`, **zero `std/web` dependency**)* builds a retained 3D scene engine directly on `std/gfx3d` for **both Native GPU and Browser** from one `scene3d.Scene`:
-  - **Native GPU (`CGO_ENABLED=0`, zero WebView / zero JS engine)**: live **Vulkan 1.3** backend (`libvulkan.so.1`, GLSL 450 -> SPIR-V via `glslangValidator -V` + `spirv-val`, `VkGraphicsPipeline`, `std140` `UniformSlab` + `MaterialPBR`, offscreen `RenderToRGBA` / PPM readback, and `SurfaceHandle` contract for `Wayland`/`X11`/`Win32`/`CAMetalLayer`) + **Apple Metal** backend (`MSL` + UMA `storageModeShared`, `GOOS=darwin GOARCH=arm64`).
-  - **Browser**: exact same `scene3d.Scene` lowered through freestanding `wasm32+simd128` + Plan 9 `/gpu` binary command streams (`WGSL` WebGPU, `GLSL 300 es` + Elio Gather WebGL2).
+Sections 1–3 below are retained as architectural background describing the pre-`v0.12.0` design; the live `kuda web-build --scene3d` workflow immediately below works directly in this repository today.
 
 ---
 
@@ -179,24 +178,24 @@ uses KGPU v2 opcode `0x35` with four `u32` words for the newly created
 texture handle, asset ID, width and height. A snapshot may reference only
 one asset. The host validates its size and dimensions before submission.
 
-## 1. The M31 Grand Unification & Crisp 3-Package Separation
+## 1. Historical Separation of Concerns (Pre-`v0.12.0` Design -> Current Repos)
 
-| Package / Legacy Stack | Role & Dependency Boundary | Wire / Target Lowerings |
+| Historical Go Package (Retired in `v0.12.0`) | Current Home | Wire / Target Lowerings |
 |---|---|---|
-| **`std/web`** *(absorbs GoSX SSR, `client/runtime/host/`, `client/vm/`, TinyGo)* | Web-native SSR, zero-XSS + Nonce CSP L3 + Trusted Types + SRI, `ScopedStyle`/`@layer`/WCAG AA, declarative motion, `AuditA11y`, streaming SSR, `FormSchema`, `Signal`/`@island`, `/webmcp.json` | Zero-JS HTML SSR + `emit/wasm32` + hardened `emit/js` (`2,034 B` `/nav` + prototype-pollution-immune `/dom` `Fid` slab) |
-| **`scene3d`** *(standalone, **0 `std/web` imports**)* | Retained 3D scene graph (`Scene`, `Camera`, `Light`, `Material`, `Mesh`, `Renderer`, `RenderToRGBA`, `SurfaceHandle`) | **Native Vulkan 1.3 (SPIR-V) & Metal (MSL), `CGO_ENABLED=0`, zero WebView** + Browser WebGPU / WebGL2 (`wasm32+simd128`) |
-| **`std/gfx3d`** *(absorbs Selena + Elio + `scene3d` kernels)* | Low-level GPU/SIMD HAL: `@wire` `std140`/`std430`, WGSL/GLSL/MSL, 6-rule Gather, `FrameGraph`, `/gpu` stream, `MockGPU` | `wasm32+simd128` + `ftlc -O3` AVX2 + `--target=gopkg` Plan 9 `.s` (`0.00e+00` parity) |
-| **`std/sci`** *(absorbs Eos ML + Fortran math)* | `ViewND` (0/1-based Row/Col-Major), `SGEMM`/`DGEMM`, `Q8_0`, FFT, Cholesky, `Dual`/Arena Autodiff | `ftlc -O3` AVX2 FMA + `CGO_ENABLED=0` Plan 9 `.s` + `wasm32+simd128` |
+| `std/web` (SSR, security, actions, WebMCP) | [`x/web.kd`](../x/web.kd) + [`kdm/`](../kdm/) + [`odvcencio/shimu`](https://github.com/odvcencio/shimu) | Zero-JS HTML SSR + `emit/wasm32` + hardened `emit/js` (`2,034 B` `/nav` + `/dom` `Fid` slab) |
+| `scene3d` (retained 3D scene graph) | [`x/scene3d.kd`](../x/scene3d.kd) + [`odvcencio/shimu`](https://github.com/odvcencio/shimu) (`scene3d/`) | Freestanding `wasm32+simd128` (`kuda web-build --scene3d`), `--target=bin`, `--target=native`, `--target=gopkg` |
+| `std/gfx3d` (low-level GPU/SIMD/KGPU HAL) | Retired Go mirror (`v0.12.0`); KSCN/KGPU wire profiles in [`x/scene3d.kd`](../x/scene3d.kd) & `emit/js/gpu_v2_mir.go` | `wasm32+simd128` + `emit/js` WebGPU replayer |
+| `std/sci` (ML + scientific math) | [`stdlib/sci.kd`](../stdlib/sci.kd) + [`x/turboquant.kd`](../x/turboquant.kd) + `scripts/ptx_*.kd` | `ftlc -O3` + `CGO_ENABLED=0` Plan 9 `.s` + `wasm32+simd128` + CUDA PTX |
 
 ---
 
-## 2. `std/web` — GoSX Absorbed Into Kuda's Standard Library
+## 2. Historical `std/web` Design (Retired in `v0.12.0` — See `x.web` & `odvcencio/shimu`)
 
 ### 2.1 Zero-JS Server-First Components, Hardened Security & Streaming SSR
-- **GoSX-aligned server-first primitives (`std/web/component.go`)**: `Link` (`prefetch="hover|viewport|focus|none|off"`, `data-kd-view-transition` + `data-gosx-view-transition`, `PersistKey`), `PersistSlot`, `CanvasBoard` (`scene3d` / `canvas2d`), `Form`, and `IslandMount`.
-- **Structural Zero-XSS, Nonce CSP Level 3, Trusted Types & SRI (`std/web/security.go`, `ssr.go`, `router.go`)**: Branded `SafeHTML`, `CheckedURL`, `SafeCSSValue`, and 128-bit `crypto/rand` `ScriptNonce`; strict `DefaultCSPPolicy` (`script-src 'nonce-...' 'strict-dynamic' 'wasm-unsafe-eval'`, `require-trusted-types-for 'script'`, `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'`); COOP `same-origin` / COEP `require-corp` / HSTS / Permissions-Policy middleware; `sha384-...` `SubresourceIntegrity` auto-attached to scripts and WASM assets; blocks all `on*` attributes, `srcdoc`, raw `<script>`/`<style>`, obfuscated dangerous URL schemes (`javascript:`, `java\tscript:`, `vbscript:`, `data:text/html`, `data:image/svg+xml`, `file:`), `</script`/`<!--`/`</style` breakouts, and SSE CRLF injection (`66` URL × attr + `8` attr + `11` CSS OWASP payloads blocked).
-- **Scoped CSS, Cascade Layers, WCAG AA Contrast & Declarative Motion (`std/web/style.go`, `motion.go`)**: Deterministic 8-hex `[data-kd-s="<hash>"]` scoping, `@layer reset, tokens, base, components, utilities`, light/dark tokens (`prefers-color-scheme` + `[data-theme="dark"]`), strict `SanitizeCSS`, exact WCAG 2.1 relative luminance `AuditContrast` (`>= 4.5:1` AA normal / `>= 3.0:1` large), and GoSX-aligned spring presets (`MotionCrisp`, `MotionSmooth`, `MotionSnappy`, `MotionGentle`) with mandatory `@media (prefers-reduced-motion:reduce)`.
-- **Accessibility-by-Design, Streaming SSR & Typed Forms (`std/web/a11y.go`, `form.go`)**: Semantic `Dialog`, `Tabs`, `Toast`, `LiveRegion`, `SkipLink`, `FormField`, and `DataTable` paired with 7-rule `AuditA11y` (`img-alt`, `button-label`, `input-label`, `duplicate-id`, `heading-order`, `noninteractive-role`, `dialog-label`); progressive `RenderStream` (`<template data-kd-slot="...">`, zero `<script>` when nonce empty); and `FormSchema` / `FieldRule` (CSRF, UTF-8 length, `int64`, exact `FieldDec128`, enum allowlist, `aria-invalid` / `aria-describedby`).
+- **Server-first primitives (historical Go `component.go`)**: `Link` (`prefetch="hover|viewport|focus|none|off"`, `data-kd-view-transition`, `PersistKey`), `PersistSlot`, `CanvasBoard` (`scene3d` / `canvas2d`), `Form`, and `IslandMount`.
+- **Structural Zero-XSS, Nonce CSP Level 3, Trusted Types & SRI (historical Go `security.go`, `ssr.go`, `router.go`)**: Branded `SafeHTML`, `CheckedURL`, `SafeCSSValue`, and 128-bit `crypto/rand` `ScriptNonce`; strict `DefaultCSPPolicy` (`script-src 'nonce-...' 'strict-dynamic' 'wasm-unsafe-eval'`, `require-trusted-types-for 'script'`, `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'`); COOP `same-origin` / COEP `require-corp` / HSTS / Permissions-Policy middleware; `sha384-...` `SubresourceIntegrity` auto-attached to scripts and WASM assets; blocks all `on*` attributes, `srcdoc`, raw `<script>`/`<style>`, obfuscated dangerous URL schemes (`javascript:`, `java\tscript:`, `vbscript:`, `data:text/html`, `data:image/svg+xml`, `file:`), `</script`/`<!--`/`</style` breakouts, and SSE CRLF injection (`66` URL × attr + `8` attr + `11` CSS OWASP payloads blocked).
+- **Scoped CSS, Cascade Layers, WCAG AA Contrast & Declarative Motion (historical Go `style.go`, `motion.go`)**: Deterministic 8-hex `[data-kd-s="<hash>"]` scoping, `@layer reset, tokens, base, components, utilities`, light/dark tokens (`prefers-color-scheme` + `[data-theme="dark"]`), strict `SanitizeCSS`, exact WCAG 2.1 relative luminance `AuditContrast` (`>= 4.5:1` AA normal / `>= 3.0:1` large), and spring presets (`MotionCrisp`, `MotionSmooth`, `MotionSnappy`, `MotionGentle`) with mandatory `@media (prefers-reduced-motion:reduce)`.
+- **Accessibility-by-Design, Streaming SSR & Typed Forms (historical Go `a11y.go`, `form.go`)**: Semantic `Dialog`, `Tabs`, `Toast`, `LiveRegion`, `SkipLink`, `FormField`, and `DataTable` paired with 7-rule `AuditA11y` (`img-alt`, `button-label`, `input-label`, `duplicate-id`, `heading-order`, `noninteractive-role`, `dialog-label`); progressive `RenderStream` (`<template data-kd-slot="...">`, zero `<script>` when nonce empty); and `FormSchema` / `FieldRule` (CSRF, UTF-8 length, `int64`, exact `FieldDec128`, enum allowlist, `aria-invalid` / `aria-describedby`).
 - Pure static pages emit **zero bytes of JavaScript**.
 
 ### 2.2 Reactive `Signal[T]`, `@island` Bundles & Hardened Plan 9 `/nav` + `/dom` Bridge
@@ -264,7 +263,7 @@ fn step_frame(counter: u32, yaw: f32, dt: Duration) -> u32 uses /dom:wo, /gpu:wo
 
 ---
 
-## 3. `std/gfx3d` — Unifying Selena (Raster) + Elio (Compute) + Eos (ML) Over `/gpu`
+## 3. Historical `std/gfx3d` Architecture (Retired in `v0.12.0` — See `x.scene3d` & `odvcencio/shimu`)
 
 ### 3.1 Zero-GC SIMD Scene Graph & 3-Stage Frame Engine
 - **`std140`/`std430`-Exact `@wire` Types**: `Vec3f`, `Vec4f` (`16 B`), `Quat` (`16 B`), `Mat4f` (`64 B`), `Camera` (WebGPU `[0, 1]` depth + Gribb-Hartmann 6-plane frustum), `BVHNode` (`32 B`), `MaterialPBR` (`64 B`), `UniformSlab` (`128 B`), and `DrawCmd` (`16 B`) — locked by compile-time `unsafe.Sizeof` / `unsafe.Offsetof` proofs in Go and `_Static_assert` in C23.
@@ -285,7 +284,7 @@ Absorbing `selena` (`validate/`, `result/`, `materiallib/`) eliminates the class
 4. **Decoupled Leaf Runtime Artifacts (`selena/result` Discipline)**: Compiled shader artifact structs carry no compiler, parser, or `grammargen` imports — matching M31's strict leaf-isolation law.
 
 ### 3.3 Elio's 6-Rule Gather Profile (`CheckGather` + WebGL2 Fullscreen Fragment Lowering)
-WebGL2 and GLES 2.0 lack compute shaders. Adopting **Elio's 6-rule Gather Profile (`elio/sema/gather.go`)**, `std/gfx3d` statically classifies every compute kernel:
+WebGL2 and GLES 2.0 lack compute shaders. Adopting **Elio's 6-rule Gather Profile**, the retired `std/gfx3d` package statically classified every compute kernel:
 
 | # | Gather Rule | Why Required for Fullscreen WebGL2 Fragment Lowering |
 |---:|---|---|
@@ -384,7 +383,9 @@ For a WebGPU pass with instances, use the following `/gpu` resource order.
 If `InstanceBytes` is empty, the plan retains its original commands, packed
 uniform records and single vertex slot.
 
-### 3.6 Replay KGPU v2 on browser WebGPU from Go
+### 3.6 Replay KGPU v2 on browser WebGPU from Go (retired `std/gfx3d` / `examples/browser-scene`)
+
+> **Retired in `v0.12.0`**: Both the Go `std/gfx3d` package and `examples/browser-scene/` were removed from this repository in `v0.12.0` (`#140`). For the current pure-Kuda WebGPU scene flow, use [`kuda web-build --scene3d examples/scene3d_wasm`](#serve-a-pure-kuda-webgpu-scene) and [`odvcencio/shimu`](https://github.com/odvcencio/shimu).
 
 Build the Go host with `GOOS=js GOARCH=wasm`. Serve it from HTTPS or localhost.
 Set the canvas backing width and height in pixels. Run this loop in a Go
@@ -399,14 +400,7 @@ The player owns the canvas configuration
 until it closes. You own the device and must destroy it even if player
 creation fails. Acquisition returns an error if WebGPU is unavailable.
 
-To try the [Scene3D example](../examples/browser-scene/main_js_wasm.go), run
-`GOOS=js GOARCH=wasm go build -o test.wasm ./examples/browser-scene` from the
-repository root. In a separate web root, place `test.wasm` beside Go's official
-`misc/wasm/wasm_exec.html` in `misc/wasm/`. Copy `lib/wasm/wasm_exec.js` from
-the Go toolchain that built the example to `lib/wasm/` under that same root.
-Serve the root on localhost, open `/misc/wasm/wasm_exec.html` and select **Run**.
-You'll see amber and teal diamonds overlapping a translucent center diamond
-and the message **Rendered 3 frames**.
+*(The historical `examples/browser-scene/main_js_wasm.go` Go WASM demo was removed in `v0.12.0`; use `examples/scene3d_wasm` with `kuda web-build --scene3d` instead.)*
 
 ```go
 device, ctx, format, err := gfx3d.AcquireBrowserWGPU(canvas)
@@ -1072,7 +1066,7 @@ rebuild the session. The host remains responsible for destroying its device.
 
 
 ## 4. See Also
-- [`KUDA_MARKUP.md`](KUDA_MARKUP.md) — `.kdm` Kuda Markup (zero-VDOM JSX successor, `4.839 ns/op` SSR, `906 B` `Counter` / `1,277 B` verified `Checkout` WASM32, `KD6000`–`KD6008`, `kuda dev`/`kuda serve`).
+- [`KUDA_MARKUP.md`](KUDA_MARKUP.md) — `.kdm` Kuda Markup (zero-VDOM JSX successor, `4.839 ns/op` SSR, `906 B` `Counter` / `1,277 B` verified `Checkout` WASM32, `KD6000`–`KD6008`; live serving moved to [`odvcencio/shimu`](https://github.com/odvcencio/shimu)).
 - [`SPEC.md`](SPEC.md) — Core `.kd` language grammar, types, Plan 9 capabilities, and CLI.
 - [`GOSX_MIGRATION.md`](GOSX_MIGRATION.md) — Quantitative before-vs-after GoSX migration scorecard.
 - [`WHY_KUDA.md`](WHY_KUDA.md) — M31 Grand Unification (including **Arbiter `.arb` as a DSL over Kuda**) and Bell Labs lineage.
