@@ -29,10 +29,124 @@ func kn_imm(reg: u32, v: u64) {
             }
         }
     } else {
-        if v > 4294967295u64 { kn_byte(0x48) }
-        kn_byte(0xb8u8 + (reg as u8))
+        if v > 4294967295u64 { kn_rex(0, reg) }
+        else if reg >= 8 { kn_byte(0x41) }
+        kn_byte(0xb8u8 + ((reg & 7) as u8))
         kn_word(v as u32)
         if v > 4294967295u64 { kn_word((v >> 32) as u32) }
+    }
+}
+
+// The runtime uses x86 register numbers on both machines. Scratch
+// registers 0,1,2,3,6..11 map to the same numbered X registers on ARM.
+// Register 13 holds the initial Linux stack pointer across all calls.
+func kn_rex(reg: u32, rm: u32) {
+    kn_byte((0x48u32 | ((reg >> 3) << 2) | (rm >> 3)) as u8)
+}
+
+func kn_mod(mode: u32, reg: u32, rm: u32) {
+    kn_byte((mode | ((reg & 7) << 3) | (rm & 7)) as u8)
+}
+
+func kn_move(dst: u32, src: u32) {
+    if kn_arm { kn_word(0xaa0003e0u32 | (src << 16) | dst) }
+    else { kn_rex(src, dst); kn_byte(0x89); kn_mod(192, src, dst); }
+}
+
+// Descriptors and the argument table use small aligned byte offsets.
+// No stack-pointer addressing here (it would require a SIB on x86).
+func kn_mem(reg: u32, base: u32, off: u32, load: bool, small: bool) {
+    if (base & 7) == 4 || off >= 128 || (!small && (off & 7) != 0) { kn_failed = true; return; }
+    if kn_arm {
+        var op = 0xf9000000u32 | ((off >> 3) << 10)
+        if small { op = 0x39000000u32 | (off << 10) }
+        if load { op = op | 0x00400000u32 }
+        kn_word(op | (base << 5) | reg)
+    } else {
+        kn_rex(reg, base)
+        if small && load { kn_x2(0x0f, 0xb6) }
+        else if small { kn_byte(0x88) }
+        else if load { kn_byte(0x8b) }
+        else { kn_byte(0x89) }
+        kn_mod(64, reg, base)
+        kn_byte(off as u8)
+    }
+}
+
+func kn_get(dst: u32, base: u32, off: u32) { kn_mem(dst, base, off, true, false); }
+func kn_set(base: u32, off: u32, src: u32) { kn_mem(src, base, off, false, false); }
+
+func kn_adjust(dst: u32, src: u32, sub: bool) {
+    if kn_arm {
+        var op = 0x8b000000u32
+        if sub { op = 0xcb000000u32 }
+        kn_word(op | (src << 16) | (dst << 5) | dst)
+    } else {
+        kn_rex(src, dst)
+        if sub { kn_byte(0x29) } else { kn_byte(0x01) }
+        kn_mod(192, src, dst)
+    }
+}
+
+func kn_step(reg: u32, down: bool) {
+    if kn_arm {
+        var op = 0x91000400u32
+        if down { op = 0xd1000400u32 }
+        kn_word(op | (reg << 5) | reg)
+    } else {
+        kn_rex(0, reg)
+        kn_byte(0xff)
+        if down { kn_mod(192, 1, reg) } else { kn_mod(192, 0, reg) }
+    }
+}
+
+// Use ARM condition codes after a register comparison. Keep the flag
+// branch separate from KN_ZERO, which tests the value in A.
+const KN_FLAGS: u32 = 4
+const KN_EQ: u32 = 0
+const KN_NE: u32 = 1
+const KN_HS: u32 = 2
+const KN_LO: u32 = 3
+const KN_HI: u32 = 8
+const KN_LT: u32 = 11
+
+func kn_jcc(cc: u32) {
+    kn_byte(0x0f)
+    if cc == KN_EQ { kn_byte(0x84) }
+    else if cc == KN_NE { kn_byte(0x85) }
+    else if cc == KN_HS { kn_byte(0x83) }
+    else if cc == KN_LO { kn_byte(0x82) }
+    else if cc == KN_HI { kn_byte(0x87) }
+    else if cc == KN_LT { kn_byte(0x8c) }
+    else { kn_failed = true }
+}
+
+func kn_if(a: u32, b: u32, cc: u32, label: u32) {
+    if kn_arm { kn_word(0xeb00001fu32 | (b << 16) | (a << 5)) }
+    else { kn_rex(b, a); kn_byte(0x39); kn_mod(192, b, a); }
+    kn_branch(KN_FLAGS + cc, label)
+}
+
+func kn_if_const(a: u32, v: i64, cc: u32, label: u32) {
+    kn_imm(11, v as u64)
+    kn_if(a, 11, cc, label)
+}
+
+// Linux arguments are in rdi, rsi, rdx, r10. Translate them to x0..x3
+// for svc. The caller treats 0, 1, 8 and 11 as volatile on both CPUs.
+func kn_linux(amd: u32, arm: u32) {
+    if kn_os != KN_LINUX { kn_failed = true; return; }
+    if kn_arm {
+        kn_move(0, 7)
+        kn_move(1, 6)
+        kn_move(11, 3)
+        kn_move(3, 10)
+        kn_imm(8, arm as u64)
+        kn_word(0xd4000001u32)
+        kn_move(3, 11)
+    } else {
+        kn_imm(0, amd as u64)
+        kn_x2(0x0f, 0x05)
     }
 }
 
@@ -207,6 +321,7 @@ func kn_branch(kind: u32, id: u32) {
     if !kn_arm {
         if kind == KN_CALL { kn_byte(0xe8); }
         else if kind == KN_JUMP { kn_byte(0xe9); }
+        else if kind >= KN_FLAGS { kn_jcc(kind - KN_FLAGS) }
         else {
             kn_x3(0x48, 0x85, 0xc0)
             if kind == KN_ZERO { kn_x2(0x0f, 0x84); }
@@ -237,6 +352,7 @@ func kn_link() {
             else {
                 var op: u32 = 0xb4000000u32
                 if kind == KN_NONZERO { op = 0xb5000000u32 }
+                if kind >= KN_FLAGS { op = 0x54000000u32 | (kind - KN_FLAGS) }
                 // Every emitted image is shorter than the signed 19-bit
                 // conditional displacement range in instruction words.
                 kn_put(site, op | ((d & 0x7ffff) << 5))
@@ -246,6 +362,10 @@ func kn_link() {
 }
 
 func kn_start_program(bytes: u32) {
+    if kn_os == KN_LINUX {
+        if kn_arm { kn_word(0x910003edu32) }
+        else { kn_x3(0x49, 0x89, 0xe5) }
+    }
     if !kn_arm { kn_x3(0x48, 0x83, 0xe4); kn_byte(0xf0); }
     if g_ir_glob_count > 0 {
         kn_reserve(kn_round(bytes, 16))
@@ -311,4 +431,143 @@ func kn_copy(size: u32, clear: bool) {
         if clear { kn_x2(0x31, 0xc0); kn_x2(0xf3, 0xaa); }
         else { kn_x3(0x48, 0x89, 0xc6); kn_x2(0xf3, 0xa4); }
     }
+}
+
+// The file helper borrows a path in A and an arena or byte view in B.
+// Register 3 holds the operation until openat, then the transfer size.
+// The path and stat buffers are disjoint and die with this helper.
+func kn_path(invalid: u32, too_long: u32) {
+    kn_get(2, 0, 8)
+    kn_if_const(2, 1024, KN_HS, too_long)
+    kn_if_const(2, 0, KN_EQ, invalid)
+    kn_get(6, 0, 0)
+    kn_frame_addr(-1024)
+    let copy = kn_new_label()
+    kn_mark(copy)
+    kn_mem(1, 6, 0, true, true)
+    kn_if_const(1, 0, KN_EQ, invalid)
+    kn_mem(1, 0, 0, false, true)
+    kn_step(6, false)
+    kn_step(0, false)
+    kn_step(2, true)
+    kn_if_const(2, 0, KN_NE, copy)
+    kn_mem(2, 0, 0, false, true)
+    kn_frame_addr(-1024)
+    kn_move(6, 0)
+    kn_imm(7, (-100i64) as u64) // AT_FDCWD
+}
+
+// Read until EOF. Probe one byte into scratch when the slab is full,
+// distinguishing an exact fit from EFBIG without touching adjacent data.
+func kn_file_read(close: u32) {
+    let again = kn_new_label()
+    let probe = kn_new_label()
+    let extra = kn_new_label()
+    kn_get(6, 9, 0)
+    kn_get(2, 9, 8)
+    kn_get(0, 9, 16)
+    kn_adjust(6, 0, false)
+    kn_adjust(2, 0, true)
+    kn_imm(3, 0)
+    kn_mark(again)
+    kn_if_const(2, 0, KN_EQ, probe)
+    kn_linux(0, 63)
+    kn_if_const(0, -4, KN_EQ, again)
+    kn_if_const(0, 0, KN_LT, close)
+    kn_branch(KN_ZERO, close)
+    kn_adjust(3, 0, false)
+    kn_adjust(6, 0, false)
+    kn_adjust(2, 0, true)
+    kn_branch(KN_JUMP, again)
+    kn_mark(probe)
+    kn_frame_addr(-1024)
+    kn_move(6, 0)
+    kn_imm(2, 1)
+    kn_mark(extra)
+    kn_linux(0, 63)
+    kn_if_const(0, -4, KN_EQ, extra)
+    kn_if_const(0, 1, KN_NE, close)
+    kn_imm(0, (-27i64) as u64)
+}
+
+func kn_emit_files() {
+    let invalid = kn_new_label()
+    let too_long = kn_new_label()
+    let stat = kn_new_label()
+    let open = kn_new_label()
+    let create = kn_new_label()
+    let read = kn_new_label()
+    let close = kn_new_label()
+    let error = kn_new_label()
+    let success = kn_new_label()
+    kn_mark(kn_files)
+    kn_enter(1184)
+    kn_move(3, 2)
+    kn_move(9, 1)
+    kn_path(invalid, too_long)
+    kn_if_const(3, IR_CALL_EXISTS as i64, KN_EQ, stat)
+    kn_imm(2, 0)
+    kn_imm(10, 0)
+    kn_if_const(3, IR_CALL_READ as i64, KN_EQ, open)
+    kn_if_const(3, IR_CALL_CREATE_EXECUTABLE as i64, KN_EQ, create)
+    kn_imm(2, 577) // O_WRONLY | O_CREAT | O_TRUNC
+    kn_imm(10, 438) // 0666
+    kn_branch(KN_JUMP, open)
+    kn_mark(create)
+    kn_imm(2, 193) // O_WRONLY | O_CREAT | O_EXCL
+    kn_imm(10, 448) // 0700
+    kn_mark(open)
+    kn_linux(257, 56)
+    kn_if_const(0, -4, KN_EQ, open)
+    kn_if_const(0, 0, KN_LT, error)
+    kn_move(7, 0)
+    kn_if_const(3, IR_CALL_READ as i64, KN_EQ, read)
+    kn_get(6, 9, 0)
+    kn_get(2, 9, 8)
+    kn_move(3, 2)
+    kn_imm(9, 0)
+    kn_branch(KN_CALL, kn_write_all)
+    kn_branch(KN_JUMP, close)
+    kn_mark(read)
+    kn_file_read(close)
+    kn_mark(close)
+    // Close exactly once. An earlier transfer error takes precedence.
+    kn_move(10, 0)
+    kn_linux(3, 57)
+    let closed = kn_new_label()
+    kn_if_const(10, 0, KN_EQ, closed)
+    kn_move(0, 10)
+    kn_mark(closed)
+    kn_if_const(0, 0, KN_LT, error)
+    kn_move(0, 3)
+    kn_if_const(9, 0, KN_EQ, success)
+    // Commit the arena position only after a successful read and close.
+    kn_get(0, 9, 0)
+    kn_get(1, 9, 16)
+    kn_adjust(0, 1, false)
+    kn_adjust(1, 3, false)
+    kn_set(9, 16, 1)
+    kn_move(1, 3)
+    kn_mark(success)
+    kn_imm(2, 0)
+    kn_return()
+
+    kn_mark(stat)
+    kn_frame_addr(-1184)
+    kn_move(2, 0)
+    kn_imm(10, 0)
+    kn_linux(262, 79) // newfstatat
+    kn_bool(true)
+    kn_branch(KN_JUMP, success)
+    kn_mark(invalid)
+    kn_imm(0, (-22i64) as u64)
+    kn_branch(KN_JUMP, error)
+    kn_mark(too_long)
+    kn_imm(0, (-36i64) as u64)
+    kn_mark(error)
+    kn_unary(IR_UOP_NEG, IR_TY_I64)
+    kn_move(2, 0)
+    kn_imm(0, 0)
+    kn_imm(1, 0)
+    kn_return()
 }

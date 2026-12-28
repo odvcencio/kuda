@@ -153,11 +153,34 @@ exclusively. Choose a fresh path for each build. The compiler emits
 instructions, links calls and writes ELF, Mach-O or PE directly. The
 macOS output includes an ad-hoc signature.
 
-This path supports single-file numeric programs with a parameterless
+All eight platforms support single-file numeric programs with a parameterless
 `func main()` or `func main() -> i32`. They can use calls, recursion,
-loops, arrays, slices and records. Use the full `kuda` CLI for
-projects, standard streams, files, fallible functions and attestations.
-An unsupported target or operation returns an error.
+loops, arrays, slices and records. Use the full `kuda` CLI for projects
+and attestations.
+
+On Linux AMD64 and ARM64, the generated ELF executable can also read
+arguments with `os.argc()` and `os.argv(i)`, print to standard output or
+standard error, and read and write files. It calls the kernel directly
+and needs no C library. Try the line counter on Linux AMD64.
+
+```sh
+./bin/kudac build --target=native --platform=linux/amd64 examples/wc_script.kd ./wc
+./wc examples/wc_script.kd
+```
+
+`print`, `println` and `eprintln` accept `{}` placeholders for strings,
+booleans and integers. String lengths and indices count bytes. An argument
+past the end of the argument list yields an empty string. An invalid
+index or slice exits with status 70.
+
+Use `fs.exists(path)` to check a path. `fs.read_file(arena, path)` consumes
+space in a stack arena until the scope ends. `fs.write_file(path, data)`
+truncates the destination. `fs.create_executable(path, data)` requests mode
+`0700` and fails if the path exists. Paths must contain fewer than 1024
+bytes and no embedded NUL. Inspect `.val` and `.err` or propagate errors
+with `?` from a fallible function. An error that reaches `main` becomes
+the exit status. The other native platforms, WebAssembly and Go package
+targets reject programs that require these host operations.
 
 Use `math.round(x)` for ties away from zero and `math.round_even(x)` for
 ties to an even integer. For example, `math.round(-2.5)` returns `-3.0`

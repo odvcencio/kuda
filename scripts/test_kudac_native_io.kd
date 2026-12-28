@@ -1,0 +1,279 @@
+#!/usr/bin/env -S kuda run
+
+// Exercise the working-tree driver and its ELF output without a toolchain
+// on the generated program's PATH. proc.run captures both output streams.
+var sourceBuf: [4194304]u8
+
+func j2(dst: []mut u8, a: str, b: str) -> str {
+    if a.len + b.len > dst.len { return "" }
+    for i, c in a { dst[i] = c }
+    for i, c in b { dst[a.len + i] = c }
+    return str.from_bytes(dst[0..a.len + b.len])
+}
+
+func run(bin: str, args: []str, buf: []mut u8, n: &mut usize) -> i32 uses /proc:exec {
+    let r = proc.run(bin, args, b"", buf, n, 180000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+
+func build(bin: str, args: []str) -> bool uses /proc:exec, /io/stderr:wo {
+    var buf: [65536]u8
+    var n: usize
+    let rc = run(bin, args, buf, &mut n)
+    if rc == 0 { return true }
+    eprintln("FAIL {} returned {}\n{}", bin, rc, str.from_bytes(buf[0..n]))
+    return false
+}
+
+func write(path: str, data: []u8) -> bool uses /fs:rw {
+    let res = fs.write_file(path, data)
+    return res.err == 0 && res.val == data.len
+}
+
+func elf(path: str, arm: bool) -> bool uses /fs:ro, /io/stderr:wo {
+    arena files(2097152) {
+        let data = fs.read_file(files, path) ?? b""
+        var machine = 62u8
+        if arm { machine = 183u8 }
+        if data.len >= 120 && data[0..7].as_str() == "\x7fELF\x02\x01\x01" &&
+           data[16] == 2 && data[17] == 0 && data[18] == machine && data[19] == 0 &&
+           data[52] == 64 && data[54] == 56 && data[56] != 0 { return true }
+    }
+    eprintln("FAIL invalid ELF64 header in {}", path)
+    return false
+}
+
+func bootstrap(tmp: str, compiler: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    var kb: [1024]u8
+    var db: [1024]u8
+    var ab: [1024]u8
+    let kuda = j2(kb, tmp, "/kuda")
+    let driver = j2(db, tmp, "/driver.kd")
+    let arm = j2(ab, tmp, "/kudac-arm64")
+    let goArgs: [7]str = ["GOWORK=off", "GOFLAGS=-buildvcs=false", "go", "build", "-o", kuda, "./cmd/kuda"]
+    if !build("/usr/bin/env", goArgs) { return false }
+    let emit: [4]str = ["bootstrap", "--emit-kudac", "--source", "kudac"]
+    var n: usize
+    if run(kuda, emit, sourceBuf, &mut n) != 0 || n == 0 || n == sourceBuf.len ||
+       !write(driver, sourceBuf[0..n]) {
+        eprintln("FAIL emitting driver.kd")
+        return false
+    }
+    let amdArgs: [6]str = ["build", "--target=native", "--platform=linux/amd64", "-o", compiler, driver]
+    let armArgs: [6]str = ["build", "--target=native", "--platform=linux/arm64", "-o", arm, driver]
+    return build(kuda, amdArgs) && elf(compiler, false) && build(kuda, armArgs) && elf(arm, true)
+}
+
+func compile(compiler: str, arm: bool, src: str, path: str, program: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    var platform = "--platform=linux/amd64"
+    if arm { platform = "--platform=linux/arm64" }
+    if !write(src, str.as_bytes(program)) { return false }
+    let args: [8]str = ["-i", "PATH=", compiler, "build", "--target=native", platform, src, path]
+    return build("/usr/bin/env", args) && elf(path, arm)
+}
+
+func expect(qemu: str, path: str, a: str, b: str, status: i32, want: str) -> bool uses /proc:exec, /io/stderr:wo {
+    var buf: [8192]u8
+    var n: usize
+    let args: [5]str = ["-i", "PATH=", path, a, b]
+    let emulated: [6]str = ["-i", "PATH=", qemu, path, a, b]
+    var rc: i32
+    if qemu.len == 0 { rc = run("/usr/bin/env", args, buf, &mut n) }
+    else { rc = run("/usr/bin/env", emulated, buf, &mut n) }
+    let got = str.from_bytes(buf[0..n])
+    if rc == status && got == want { return true }
+    eprintln("FAIL {} exit {} expected {}, output [{}] expected [{}]", path, rc, status, got, want)
+    return false
+}
+
+func fixture(compiler: str, arm: bool, qemu: str, prefix: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    var sb: [1024]u8
+    var hb: [1024]u8
+    var fb: [1024]u8
+    var ab: [1024]u8
+    var bb: [1024]u8
+    var wb: [1024]u8
+    var cb: [1024]u8
+    var ebExample: [1024]u8
+    let src = j2(sb, prefix, ".kd")
+    let hello = j2(hb, prefix, "-hello")
+    let fmt = j2(fb, prefix, "-format")
+    let args = j2(ab, prefix, "-args")
+    let bounds = j2(bb, prefix, "-bounds")
+    let wc = j2(wb, prefix, "-wc")
+    let create = j2(cb, prefix, "-create")
+    let example = j2(ebExample, prefix, "-example")
+    let helloSrc = """
+        pkg hello
+        func main() uses /io/stdout:wo, /io/stderr:wo {
+            println("HELLO_NATIVE_OK")
+            eprintln("diagnostic")
+        }
+        """
+    let fmtSrc = """
+        pkg fmt
+        func echo(s: str) -> str { return s }
+        func main() -> !i32 uses /io/stdout:wo {
+            var empty: str
+            let s = echo("abcdef")
+            if empty != "" || str.slice(s, 1, 4) != "bcd" { return 1 }
+            print("numbers ")?
+            println("{} {} {} {} {} {}", -27i64, -9223372036854775808i64, 18446744073709551615u64, -12i32, 4294967295u32, 0)
+            println("{} {} {} {} {} {}", s[1..4], s.len, s[1], s == "abcdef", s != "abcdeg", s == "abc")
+            var buf: [4]u8
+            buf[2] = 75u8
+            let view = buf[1..4]
+            println("{} {} {} {}", view.len, view[1], view[1..2].as_str(), s[6..6].len)
+            return 0
+        }
+        """
+    let argsSrc = """
+        pkg args
+        func main() uses /io/stdout:wo {
+            println("{} {} {} {} {}", os.argc(), os.argv(1), os.argv(2), os.argv(os.argc()).len, os.argv(18446744073709551615u64) == "")
+        }
+        """
+    let boundsSrc = """
+        pkg bounds
+        func main() -> i32 {
+            let s = "x"
+            if os.argv(1) == "index" { return s[-1] as i32 }
+            if os.argv(1) == "hi" { return s[0..4294967297u64].len as i32 }
+            return s[1..0].len as i32
+        }
+        """
+    let wcSrc = """
+        pkg wc
+        func copy(path: str, dst: str) -> !i32 uses /fs:rw, /io/stdout:wo {
+            println("exists {}", fs.exists(path))
+            arena a(12) {
+                let data = fs.read_file(a, path)?
+                var lines: usize
+                var i: usize
+                while i < data.len {
+                    if data[i] == 10u8 { lines += 1 }
+                    i += 1
+                }
+                let again = fs.read_file(a, path)
+                let n = fs.write_file(dst, data[0..data.len])?
+                println("{} lines {} bytes full {}", lines, n, again.err)
+            }
+            return 0
+        }
+        func main() -> !i32 uses /fs:rw, /io/stdout:wo {
+            let code = copy(os.argv(1), os.argv(2))?
+            return code
+        }
+        """
+    let createSrc = """
+        pkg create
+        func main() -> !i32 uses /fs:rw, /io/stdout:wo {
+            let invalid = fs.create_executable("\\x00bad", b"x")
+            if invalid.err != 22 || invalid.val != 0 { return 1 }
+            let n = fs.create_executable(os.argv(1), str.as_bytes(os.argv(2)))?
+            println("created {}", n)
+            return 0
+        }
+        """
+    if !compile(compiler, arm, src, hello, helloSrc) || !compile(compiler, arm, src, fmt, fmtSrc) ||
+       !compile(compiler, arm, src, args, argsSrc) || !compile(compiler, arm, src, bounds, boundsSrc) ||
+       !compile(compiler, arm, src, wc, wcSrc) || !compile(compiler, arm, src, create, createSrc) { return false }
+    arena source(4096) {
+        let script = fs.read_file(source, "examples/wc_script.kd") ?? b""
+        if script.len == 0 || !compile(compiler, arm, src, example, script.as_str()) { return false }
+    }
+    if arm && qemu.len == 0 { return true }
+    if !expect(qemu, hello, "", "", 0, "HELLO_NATIVE_OK\ndiagnostic\n") ||
+       !expect(qemu, fmt, "", "", 0, "numbers -27 -9223372036854775808 18446744073709551615 -12 4294967295 0\nbcd 6 98 true true false\n3 75 K 0\n") ||
+       !expect(qemu, args, "one", "two words", 0, "3 one two words 0 true\n") ||
+       !expect(qemu, bounds, "index", "", 70, "") || !expect(qemu, bounds, "lo", "", 70, "") ||
+       !expect(qemu, bounds, "hi", "", 70, "") { return false }
+    var ib: [1024]u8
+    var ob: [1024]u8
+    var eb: [1024]u8
+    var longPath: [1024]u8
+    for i in 0..1024 { longPath[i] = 97u8 }
+    let input = j2(ib, prefix, "-in")
+    let output = j2(ob, prefix, "-out")
+    let exe = j2(eb, prefix, "-exe")
+    let content = "line 1\nnext\n"
+    if !expect(qemu, wc, input, output, 2, "exists false\n") || fs.exists(output) ||
+       !expect(qemu, wc, longPath[..].as_str(), output, 36, "exists false\n") ||
+       !write(input, str.as_bytes(content)) || !write(output, b"old longer content") ||
+       !expect(qemu, wc, input, output, 0, "exists true\n2 lines 12 bytes full 27\n") ||
+       !expect(qemu, create, exe, "original", 0, "created 8\n") ||
+       !expect(qemu, create, exe, "replacement", 17, "") { return false }
+    var expected: [1200]u8
+    if !expect(qemu, example, input, "", 0, j2(expected, input, ": 2 lines, 12 bytes\n")) { return false }
+    let mode: [3]str = ["-c", "%a", exe]
+    var buf: [128]u8
+    var n: usize
+    if run("/usr/bin/stat", mode, buf, &mut n) != 0 || buf[0..n].as_str() != "700\n" { return false }
+    arena files(1024) {
+        let copied = fs.read_file(files, output) ?? b""
+        let saved = fs.read_file(files, exe) ?? b""
+        if copied.as_str() != content || saved.as_str() != "original" { return false }
+    }
+    return true
+}
+
+func rejected(compiler: str, src: str, out: str) -> bool uses /proc:exec, /fs:ro, /io/stderr:wo {
+    let opts: [8]str = ["--target=wasm32", "--target=gopkg", "--platform=freebsd/amd64", "--platform=freebsd/arm64",
+                         "--platform=darwin/amd64", "--platform=darwin/arm64", "--platform=windows/amd64", "--platform=windows/arm64"]
+    for i, opt in opts {
+        var buf: [4096]u8
+        var n: usize
+        let portable: [4]str = ["build", opt, src, out]
+        let native: [5]str = ["build", "--target=native", opt, src, out]
+        var rc: i32
+        if i < 2 { rc = run(compiler, portable, buf, &mut n) }
+        else { rc = run(compiler, native, buf, &mut n) }
+        if rc != 1 || !str.contains(buf[0..n].as_str(), "numeric kernel") || fs.exists(out) {
+            eprintln("FAIL expected host operation rejection for {}", opt)
+            return false
+        }
+    }
+    return true
+}
+
+func suite(tmp: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var kb: [1024]u8
+    var xb: [1024]u8
+    var ab: [1024]u8
+    var sb: [1024]u8
+    var ob: [1024]u8
+    let compiler = j2(kb, tmp, "/kudac")
+    let amd = j2(xb, tmp, "/amd64")
+    let arm = j2(ab, tmp, "/arm64")
+    if !bootstrap(tmp, compiler) { return false }
+    println("PASS working-tree kudac ELF64 linux/amd64 and linux/arm64")
+    if !fixture(compiler, false, "", amd) { return false }
+    println("PASS linux/amd64 console, formatting, slices, bounds, argv, arena, files, exclusive creation and errors")
+    var qb: [1024]u8
+    var n: usize
+    let find: [2]str = ["which", "qemu-aarch64"]
+    var qemu = ""
+    if run("/usr/bin/env", find, qb, &mut n) == 0 && n > 1 { qemu = qb[0..n-1].as_str() }
+    if !fixture(compiler, true, qemu, arm) { return false }
+    if qemu.len == 0 { println("PASS linux/arm64 ELF64 fixtures (qemu-aarch64 unavailable, execution skipped)") }
+    else { println("PASS linux/arm64 ELF64 fixtures and execution under qemu-aarch64") }
+    if !rejected(compiler, j2(sb, amd, ".kd"), j2(ob, tmp, "/unsupported")) { return false }
+    println("PASS wasm32, gopkg and all six non-Linux native targets reject host operations")
+    return true
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mk: [3]str = ["-d", "-t", "kudac-io.XXXXXXXX"]
+    var buf: [1024]u8
+    var n: usize
+    if run("/usr/bin/mktemp", mk, buf, &mut n) != 0 || n < 2 || n > 950 || buf[n - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    let tmp = buf[0..n-1].as_str()
+    let ok = suite(tmp)
+    let cleanup: [3]str = ["-rf", "--", tmp]
+    if !build("/bin/rm", cleanup) || !ok { eprintln("FAIL native I/O suite"); return 1 }
+    return 0
+}
