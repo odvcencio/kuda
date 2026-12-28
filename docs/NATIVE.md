@@ -407,6 +407,19 @@ for all appends, prefix imports and queries in that layer. Zero keeps
 the original transform. The sign-corrected kernels still require their
 full projection matrix.
 
+Run `kuda run scripts/ptx_turboquant.kd -- mixed4` to retain four prefix
+positions and the current single-token query's key and value at higher
+precision. Use the MSE launch sequence. For 4 bits, supply separate FP16
+buffers in `SIGNS` and `RN` for normalized, rotated keys and values.
+Each buffer holds `5 × NK × D` elements per layer. Pass the same buffers
+for append, import and attention, including the combined prepare kernel.
+The first four slots survive for the life of the prefix. Slot five is
+scratch. Only a one-token append and its matching one-token attention
+use it for positions at or beyond four. Keep those launches ordered.
+Multi-token chunks read packed codes outside the prefix. The original
+packed records and norms stay intact. Eight-bit launches ignore the
+extra buffers and can pass zero.
+
 To combine the first two launches, call `kd_tq_mse_prepare` with the
 append arguments followed by `Q`, `ROT`, `NQ` and `SCALE`. Launch
 `T × (NK + NQ)` blocks of `D` threads. The first `T × NK` blocks
