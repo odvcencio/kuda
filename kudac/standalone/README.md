@@ -744,14 +744,14 @@ func main() -> i32 uses /io/stdout:wo {
 ~~~text
 $ ./bin/kuda facts mean.kd
    code   frame      stack  calls  checks  loops  arena  function  [system calls]
-    317     144        352      2       2      1     no  system.printNumber  [write]
-    229     144        192      2       0      1     no  system.printText  [write]
-    130      32         48      0       1      1     no  mean.Mean  []
-    113     112        480      3       0      0     no  mean.main  [write]
+    338     136        312      2       2      1     no  system.printNumber  [write]
+    246     128        168      2       0      1     no  system.printText  [write]
+    114      96        416      3       0      0     no  mean.main  [write]
+    114      24         32      0       1      1     no  mean.Mean  []
      58      16         32      0       0      0     no  system.sys  [write]
      36      16         32      0       0      0     no  system.borrow  []
      31      16         32      0       0      0     no  system.readWord  []
-functions=7 code=914 file=1378 data=569424 stack=480
+functions=7 code=937 file=1402 data=569424 stack=416
 ~~~
 
 `code`, `frame` and `stack` are bytes. The last line gives the totals of the
@@ -779,9 +779,10 @@ and nothing says how long a function takes.
 | Fact | Meaning |
 |---|---|
 | `code_bytes` | Bytes of the function, from its first instruction to the end of its failure paths. The routines that print a check message are shared by the whole program and belong to no function. |
-| `frame_bytes` | Stack that one call reserves for locals and temporary values. A call takes 16 bytes more, for the return address and the saved frame pointer. The Go-based compiler includes these 16 bytes in its `frame_bytes`. |
-| `stack_bytes_max` | Stack of the deepest chain of calls that starts at this function, with those 16 bytes for each call. `unbounded` if the chain can contain a recursive call. |
-| `calls` | Functions that this function calls directly, each counted once. |
+| `frame_bytes` | Stack that one call reserves for locals, temporary values and the registers that the function saves. A call takes 8 bytes more for the return address, or 16 where the function also saves a frame pointer: the functions of the bundled runtime, a function with a `par` branch that uses its locals, and every function in arm64 output. The Go-based compiler includes these bytes in its `frame_bytes`. |
+| `stack_bytes_max` | Stack of the deepest chain of calls that starts at this function, with those 8 or 16 bytes for each call. `unbounded` if the chain can contain a recursive call. |
+| `calls` | Functions that this function calls directly, each counted once. A function that is expanded at the call is not called: its code, its checks and its stack count for the function that contains it. |
+| `expanded` | `true` if every call of the function was expanded, so the function has no code of its own. Its `code_bytes` and `frame_bytes` are 0 and its `address` is `null`. See "Small functions expanded at their calls". |
 | `allocates` | Whether the function, or one that it calls, takes memory from the kernel at run time. The runtime of this compiler never does, so this is always `false`. |
 | `uses_arena` | Whether the function, or one that it calls, opens an `arena` or takes memory from one. Arenas live in memory that the program has from the start. |
 | `system_calls` | Linux system calls that the function can reach, directly or through a function that it calls, when no check fails. |
@@ -820,20 +821,20 @@ Details that explain a number you did not expect:
   "platform": "linux/amd64",
   "package": "mean",
   "program": {
-    "file_bytes": 1378,
+    "file_bytes": 1402,
     "functions": 7,
-    "code_bytes": 914,
+    "code_bytes": 937,
     "data_bytes": 569424,
-    "stack_bytes_max": 480,
+    "stack_bytes_max": 416,
     "checks": 3,
     "startup_calls": ["writev", "exit_group"],
     "system_calls": ["write", "writev", "exit_group"]
   },
   "largest": [
-    {"name": "system.printNumber", "code_bytes": 317}
+    {"name": "system.printNumber", "code_bytes": 338}
   ],
   "functions": [
-    {"name": "mean.Mean", "file": "mean.kd", "line": 4, "address": "0x400165", "code_bytes": 130, "frame_bytes": 32, "stack_bytes_max": 48, "calls": [], "allocates": false, "uses_arena": false, "system_calls": [], "failure_calls": ["writev", "exit_group"], "checks": {"bounds": 0, "division": 1, "assert": 0, "error_number": 0}, "loops": 1}
+    {"name": "mean.Mean", "file": "mean.kd", "line": 4, "address": "0x400166", "code_bytes": 114, "frame_bytes": 24, "stack_bytes_max": 32, "calls": [], "allocates": false, "uses_arena": false, "system_calls": [], "failure_calls": ["writev", "exit_group"], "checks": {"bounds": 0, "division": 1, "assert": 0, "error_number": 0}, "loops": 1, "expanded": false}
   ]
 }
 ~~~
@@ -841,7 +842,8 @@ Details that explain a number you did not expect:
 This example shows one entry of each list. `largest` holds up to ten functions.
 `functions` holds all of them, in the order in which they lie in the program.
 `file` is the name that the message of a failed check shows, and `address` is
-where the function starts in memory. `startup_calls` are the calls
+where the function starts in memory, or `null` for an expanded function.
+`startup_calls` are the calls
 of the code before and after `main`. The `system_calls` of the program contain
 everything it can ask the kernel for, and are the same calls that `--seal`
 allows. `stack_bytes_max` is a number or `"unbounded"`. `program` is `null` for a
@@ -854,7 +856,7 @@ package without `main`.
 fails:
 
 ~~~text
-tight.kd:3:1: KD3403 @assert_fact(frame_bytes <= 16) is false for mean.Mean: frame_bytes is 32
+tight.kd:3:1: KD3403 @assert_fact(frame_bytes <= 16) is false for mean.Mean: frame_bytes is 24
 ~~~
 
 | Fact | Comparisons | Values |
@@ -886,7 +888,8 @@ above. `fused` is checked by the compiler's front end, see `@prove_fused`.
 - `kuda check` and `kuda test` do not measure code and do not read these
   assertions. A build with `--instrument=counts` or `--tape` prints a note and
   skips them.
-- An assertion adds no code.
+- An assertion adds no code. A function with an assertion is never expanded
+  at its calls, so the assertion is about code that exists.
 
 `kuda facts` exits with status 0 if everything is true, 1 if an assertion is
 false and 2 if the command line is wrong or the package does not compile.
@@ -1151,9 +1154,9 @@ apply to it.
 
 | Program | Size without | Size with `--tape` |
 |---|---|---|
-| One that prints a line | 0.7 KB | 34.8 KB |
-| The DeltaDB server | 284 KB | 361 KB |
-| This compiler | 3,927 KB | 4,154 KB |
+| One that prints a line | 0.7 KB | 33.4 KB |
+| The DeltaDB server | 284 KB | 328 KB |
+| This compiler | 4,010 KB | 4,128 KB |
 
 Of these bytes, 32 KB are code that every tape build has. The rest is the
 table of places: 9 to 12 bytes for each call in the source, including the names
@@ -1525,20 +1528,37 @@ func main() -> i32 { return down(0) as i32 }
 
 ## Speed of Linux/amd64 programs
 
-The package compiler keeps the most used locals of each function in
-registers and works on memory operands directly when it can. There is no
-flag for this. Output for Linux/arm64 and macOS still keeps every local on
-the stack.
+The package compiler does four things to make Linux/amd64 programs faster.
+They need no flag:
 
-The table shows the best of five runs on one Intel Core Ultra 9 285 host.
+- It keeps the most used locals of each function in registers.
+- It passes scalar arguments and results in registers and gives a function
+  only the stack frame that it needs.
+- It leaves out an index or division check when a stated rule proves that
+  the check cannot fail.
+- It expands a very small function at its calls.
 
-| Program | Before | Now | `gcc -O0` | `gcc -O2` |
-| --- | --- | --- | --- | --- |
-| Prime sieve | 490 ms | 161 ms | 534 ms | 110 ms |
-| Recursive Fibonacci | 226 ms | 131 ms | 173 ms | 22 ms |
-| FNV hash over 1 MiB, 200 rounds | 307 ms | 160 ms | 347 ms | 154 ms |
-| Matrix multiplication | 75 ms | 21 ms | 51 ms | 17 ms |
-| The compiler compiling itself | 2,968 ms | 581 ms | | |
+Output for Linux/arm64 and macOS has none of this and still keeps every
+local on the stack.
+
+The table shows the best of 15 runs, or of nine for the last line, on one
+Intel Core Ultra 9 285 host. Other work ran on the host at the same time.
+The first column was measured earlier on the same host. The last column also
+used `-fno-tree-vectorize`. The last line compiles one fixed version of the
+compiler's source.
+
+| Program | Locals on the stack | Locals in registers | Now | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- | --- |
+| Prime sieve | 490 ms | 144 ms | 117 ms | 488 ms | 96 ms |
+| Recursive Fibonacci | 226 ms | 112 ms | 30 ms | 160 ms | 21 ms |
+| FNV hash over 1 MiB, 200 rounds | 307 ms | 145 ms | 145 ms | 327 ms | 146 ms |
+| Matrix multiplication | 75 ms | 18 ms | 15 ms | 44 ms | 14 ms |
+| The compiler compiling itself | 2,968 ms | 596 ms | 471 ms | | |
+
+Run-time checks that remain, messages, exit statuses and integer wrapping
+are the same as before. The same input still produces the same bytes.
+
+### Locals in registers
 
 A local can live in a register when it holds one value of 8 bytes or less:
 an integer, bool, float, enum, pointer or reference. These stay on the
@@ -1552,14 +1572,124 @@ stack:
   or channels. A local with no call in its scope has three more.
 
 The compiler counts how often each local appears and multiplies by eight
-for each enclosing loop. It emits every function twice: once to count, once
-with the chosen registers. The registers that a function saves are part of
-its stack frame, so `@budget(stack = ...)` includes them.
+for each enclosing loop. It emits every function three times: once to
+count, once with the chosen registers, and once when it knows how large the
+frame has to be.
 
-Run-time checks, messages, exit statuses and integer wrapping are the same
-as before. The same input still produces the same bytes.
+### Calls and stack frames
 
-### Choose registers from measured counts
+The first four scalar parameters travel in registers and a scalar result
+comes back in one. Everything else goes through a block that the caller
+reserves. The functions of the bundled runtime keep all their parameters in
+that block.
+
+- A function that needs no stack slots has no frame.
+- A function that calls nothing and needs at most 128 bytes keeps its slots
+  below the stack pointer and does not move it.
+- In a program with `par`, a function that calls nothing and needs at most
+  1,024 bytes relies on the stack check of its caller.
+- Statements such as `if n < 2 { return n }` at the start of a function run
+  before its frame exists.
+
+The registers that a function saves are part of its frame, so
+`@budget(stack = ...)` includes them. An expanded function adds its locals
+to the frame of its caller. If a budget does not hold that way, the
+compiler builds the program again without expansion and with every
+parameter in the block, and then checks the budget.
+
+A program built with `--tape` is laid out differently, because a stop in a
+replay walks the frames and reads the parameters. Every function there keeps
+a frame pointer and a slot for each parameter, and no call is expanded. These
+frames are larger. A stack budget is a promise about the program that ships,
+so the compiler checks it on the frames of the normal build and then emits the
+functions for the tape. A budget that holds in a normal build holds with
+`--tape`.
+
+### Checks that a proof makes unnecessary
+
+An index into an array or slice is checked at run time. The compiler leaves
+the check out only when it can prove that the index is at least 0 and less
+than the length. It does the same for a divisor that it can prove is not 0.
+Slice bounds such as `s[a..b]` always keep their check.
+
+A proof uses facts of the form `a - b <= c`. Here `a` and `b` are integer
+locals, lengths of slice locals or zero, and `c` is a constant. Facts come
+from:
+
+- `for i in a..b` and `for i, x in s`, inside the loop.
+- The condition of an `if`, `while` or `guard`, on the path where it holds
+  or fails. In `a && b`, the check in `b` can use `a`.
+- An assignment such as `let half = n / 2`.
+
+These loops need no check:
+
+```kuda
+for i in 0..s.len { sum += s[i] as usize }
+for i in 1..s.len { same = same && s[i] == s[i - 1] }
+while i < s.len && s[i] != 9 { sum += s[i] as usize; i += 1 }
+```
+
+A fact stops being used when it might no longer hold:
+
+- An assignment to a local or slice drops the facts about it. `i += 1`
+  shifts them instead, if the sum cannot wrap.
+- A loop first drops the facts about everything that its body assigns.
+- After an `if` or a `match`, only what holds on every path remains.
+- A local whose address the function takes, or that a method is called on,
+  has no facts. Neither do package variables and struct fields.
+- An operation that could wrap gives no fact. For example `s.len - 1` wraps
+  for an empty slice, so `while i < s.len - 1` proves nothing on its own.
+  After `guard s.len > 0 else { return 0 }` it does.
+- Code in a `par` branch keeps all its checks.
+
+A proof that the compiler does not find costs time and nothing else: the
+check stays. A common case is `for i in 0..n { sum += s[i] }` with no
+comparison of `n` and `s.len`. Put `guard n <= s.len else { return 0 }`
+before the loop, and the check goes away.
+
+`--proof-opt` controls this:
+
+| Option | Effect |
+| --- | --- |
+| `--proof-opt=on` | Leave out proven checks. This is the default. |
+| `--proof-opt=off` | Keep every check. Use it to compare a program with and without the proofs. |
+| `--proof-opt=count` | As `on`, and print how many checks were left out. |
+
+```sh
+./bin/kuda build --proof-opt=count -o ./app app.kd
+```
+
+```text
+proof-opt: removed 3 of 6 index checks and 0 of 0 division checks
+```
+
+The numbers count places in the emitted code, so a function that is expanded
+twice counts twice. A division by a literal other than 0 never had a check
+and is not counted. In the compiler's own source 541 of 8,641 index checks go
+away. Of the programs in the table, matrix multiplication gains about 12% of
+its time from the proofs, the sieve about 2% and the hash nothing. The option
+has no effect on Linux/arm64 output.
+
+### Small functions expanded at their calls
+
+A call has a cost even when the function does little. The compiler puts the
+body in place of the call when all of this holds:
+
+- The body is one `return` statement of at most 24 tokens. For a function
+  that calls itself, any simple body of at most 40 tokens will do.
+- The function returns one scalar value or nothing.
+- The body has no loop, `match`, `defer`, `par`, `fail`, `?`, `assert` or
+  print call, and no parameter or local above 32 bytes.
+- The function is not generic and has no `@budget`, `@stack_bound`,
+  `@assert_fact` or disk limit.
+- The call is not in a `par` branch or a `defer` body.
+
+Expansions go at most five deep and add at most 2,400 tokens to a function.
+Recursive Fibonacci grows from 1,282 to 3,570 bytes this way. A build with
+`--instrument=counts` expands nothing, so its report counts every call. A
+build with `--tape` expands nothing either, so a stop shows every call.
+
+### Use measured counts
 
 Loop depth is a guess. A shallow loop can run far more often than a deep
 one. Give the compiler a counts report to use measured numbers instead.
@@ -1572,17 +1702,21 @@ F=kudac/standalone/testdata/pgo.kd
 ./tuned
 ```
 
-This example is built to show the largest effect: about 490 ms without the
-profile and 160 ms with it. Expect less from ordinary programs. The four
-programs in the table above compile to the same bytes with and without a
-profile, and the compiler itself runs at the same speed.
+This example is built to show the largest effect: about 410 ms without the
+profile and 120 ms with it. Expect less from ordinary programs. The sieve,
+hash and matrix programs in the table above compile to the same bytes with
+and without a profile. Fibonacci gets larger and no faster. The compiler
+built with a profile of itself executes 0.3% fewer instructions and is 13%
+larger.
 
-A profile changes only which locals get registers. An entry counts when the
-package, function, line and loop number all match, so make a new report
-after you edit the source. Functions without a matching entry, and
-functions that never ran, use loop depth. When nothing matches, the
-compiler prints a note and continues. The program's own lines in the report
-file are skipped. You can append reports from several runs.
+A profile changes two things: which locals get registers and which functions
+are expanded. A simple function of up to 120 tokens is expanded if it was
+called at least 1,000 times. A function that never ran is not expanded.
+An entry counts when the package, function, line and loop number all match,
+so make a new report after you edit the source. Functions without a matching
+entry, and functions that never ran, use loop depth. When nothing matches,
+the compiler prints a note and continues. The program's own lines in the
+report file are skipped. You can append reports from several runs.
 
 The build stops with KD3402 and writes no output when the file is missing,
 has no `kuda-count` line, or has a damaged one. `--pgo` has no effect on

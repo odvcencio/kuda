@@ -1,12 +1,12 @@
 pkg main
 
-struct Argument { ty: usize, off: usize, op: Operand, kept: bool, stored: bool }
+struct Argument { ty: usize, off: usize, op: Operand, kept: bool, stored: bool, saved: Saved, scratch: bool, last: bool }
 var temporary: [8192]Member
 var locals: usize
 
 func localID(name: str) -> usize {
     var i = locals
-    while i > 0 {
+    while i > localFloor {
         if tokens[temporary[i].name].word == name { return i }
         i = i-1
     }
@@ -19,6 +19,7 @@ func bindLocal(name: usize, ty: usize, off: usize) {
     temporary[locals].ty = ty
     temporary[locals].offset = off
     noteLocal(name,ty,off)
+    if !arm64 { unsteady[locals] = isTaken(name) }
 }
 func localExpr(id: usize) -> usize {
     if !arm64 { localPlace(id); return temporary[id].ty }
@@ -51,9 +52,10 @@ func value(want: usize) -> usize {
 }
 // Keep an argument until all of them are evaluated. A scalar goes straight
 // to the argument block. A block is copied after the last argument.
-func keepArgument(f: usize, j: usize, t: usize, ready: usize) -> Argument {
+func keepArgument(f: usize, j: usize, t: usize, ready: usize, close: usize) -> Argument {
     if arm64 { return Argument.{ ty:t, off:spill() } }
     let want = formal[f*16+j].ty
+    if j < funcs[f].args && formal[f*16+j].reg != 0 { return keepScalar(t,want,close) }
     if ready != 0 && j < funcs[f].args && !block(want) {
         coerce(t,want)
         storeAt(ready-formal[f*16+j].offset,want)
@@ -69,18 +71,20 @@ func keepArgument(f: usize, j: usize, t: usize, ready: usize) -> Argument {
 // ready is the argument block when it already holds the stored arguments.
 func emitCall(f: usize, args: []Argument, ready: usize) -> usize {
     var p = ready
-    if p == 0 { p = slot(funcs[f].size) }
+    if p == 0 && (arm64 || funcs[f].size != 0) { p = slot(funcs[f].size) }
+    if !arm64 { loadArguments(f,args) }
     for j in 0..args.len {
-        if args[j].stored { continue }
+        if args[j].stored || formal[f*16+j].reg != 0 { continue }
         let param = formal[f*16+j]
         if args[j].kept { drop(); pend = args[j].op; place = false }
         else { reload(args[j].off) }
         coerce(args[j].ty,param.ty)
         storeAt(p-param.offset,param.ty)
     }
-    target(p)
-    callFunction(f)
     let t = funcs[f].result
+    if arm64 || funcs[f].size != 0 { target(p) }
+    callFunction(f)
+    if funcs[f].direct { returnedAt = pc; place = false; return t }
     addr(p)
     place = true
     return t
@@ -101,15 +105,17 @@ func invoke(called: usize, receiver: usize) -> usize {
     if darwin { d = darwinTarget(d) }
     if isGeneric(d) { return inferCall(d,receiver,goal) }
     let f = instance(d,noTypes)
+    if expandable(f) { return expand(f,receiver) }
     var args: [16]Argument
     var n: usize = 0
     var ready: usize = 0
-    if !arm64 { ready = slot(funcs[f].size) }
+    if !arm64 && funcs[f].size != 0 { ready = slot(funcs[f].size) }
+    let close = tokens[pos].mate
     if receiver != 0 {
         let recv = formal[f*16].ty
         if receiver == recv { loadValue(recv) }
         else if types[recv].kind != Ref || types[recv].elem != receiver { errorAt(name,join("KD2015 incompatible method receiver: expected ",typeName(recv),join(", found ",typeName(receiver),""))) }
-        args[0] = keepArgument(f,0,recv,ready)
+        args[0] = keepArgument(f,0,recv,ready,close)
         n = 1
     }
     if numbering() && decls[d].ns == systemNS { numbered(d) }
@@ -119,7 +125,7 @@ func invoke(called: usize, receiver: usize) -> usize {
         let at = pos
         let t = value(formal[f*16+n].ty)
         requireType(t,formal[f*16+n].ty,at)
-        args[n] = keepArgument(f,n,t,ready)
+        args[n] = keepArgument(f,n,t,ready,close)
         n = n+1
         if !take(",") && !is(")") { syntax() }
     }

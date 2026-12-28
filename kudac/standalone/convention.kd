@@ -1,0 +1,389 @@
+pkg main
+
+// Calls on Linux/amd64. The first four scalar parameters travel in r8 to
+// r11 and a scalar result in rax. Everything else is in the argument block
+// that the caller reserves: rdi points at it, first the result, then the
+// parameters. A call that needs no block passes none.
+//
+// The bundled runtime keeps every parameter in the block. The scheduler,
+// the tape and the entry code call it with blocks they build themselves.
+const (
+    FirstArg: usize = 8
+    LastArg: usize = 11
+    // The kernel leaves this many bytes below rsp alone.
+    RedZone: usize = 128
+    // Below the limit of a branch stack 16 KiB are free. A function that
+    // calls nothing and needs at most this much can rely on the check that
+    // its caller made.
+    Unchecked: usize = 1024
+)
+// Keep all parameters in the block. Set when a stack budget does not hold
+// with registers, see stacksHold.
+var thrifty: bool
+
+func registerCall(f: usize) -> bool {
+    let d = funcs[f].decl
+    if arm64 || thrifty || decls[d].body == 0 { return false }
+    let ns = decls[d].ns
+    if ns == systemNS || ns == netNS { return false }
+    return ns != root || decls[d].receiver != 0 || tokens[decls[d].name].word != "main"
+}
+// Decide where the result and each parameter of f travel.
+func convention(f: usize) {
+    let fast = registerCall(f)
+    let ret = funcs[f].result
+    funcs[f].direct = fast && !block(ret)
+    var size: usize = 0
+    if !funcs[f].direct { size = align(types[ret].size,8) }
+    var reg = FirstArg
+    for j in 0..funcs[f].args {
+        let id = f*16+j
+        let t = formal[id].ty
+        formal[id].reg = 0
+        if fast && reg <= LastArg && !block(t) && types[t].size != 0 {
+            formal[id].reg = reg
+            reg = reg+1
+            continue
+        }
+        formal[id].offset = size
+        size = size+align(types[t].size,8)
+    }
+    funcs[f].size = size
+}
+
+// The shape of the frame. A function is emitted three times: with every
+// local in a slot, with the chosen registers, and once more when the size of
+// the frame and the use of the block pointer are known. Only the last form
+// is exact. It addresses slots through rsp and leaves rbp alone.
+struct Shape {
+    exact: bool,
+    size: usize,     // bytes of slots
+    lowered: usize,  // how far rsp moves. A leaf can keep its slots below rsp
+    pointer: bool,   // slot 8 holds the address of the argument block
+    leaf: bool,
+}
+var shape: Shape
+var pointerUsed: bool
+var parentFrame: bool
+var callsBefore: usize
+var overflowAt: usize
+var overflowJump: usize
+
+func pointerSlot() -> Operand {
+    pointerUsed = true
+    if shape.exact && !shape.pointer { misplaced = true }
+    return inFrame(8)
+}
+func blockAddress() { if arm64 { rdi(8) } else { settle(); memory(0x8b,7,true,pointerSlot()) } }
+// Derive the exact shape from the emission that has just ended.
+func exactShape() -> Shape {
+    var s = Shape.{ exact: true, size: peak, pointer: pointerUsed }
+    if !pointerUsed { s.size = s.size-8 }
+    // A tape build calls a stub at atomic operations and system calls.
+    s.leaf = calls == callsBefore && !taping
+    s.lowered = s.size
+    if s.leaf && s.size <= RedZone { s.lowered = 0 }
+    return s
+}
+func moveStack(down: bool) {
+    if shape.lowered == 0 { return }
+    var k: usize = 0
+    if down { k = 5 }
+    // rsp moves by at most 16 MiB, see slot.
+    arith(k,4,constant(shape.lowered),true)
+}
+func enterFrame() {
+    if !shape.exact {
+        raw(b"\x55\x48\x89\xe5")
+        registers(0x81,5,4,true)
+        int32(0)
+        memory(0x89,7,true,inFrame(8))
+        if parallel { raw(b"\x49\x3b\x67\x08"); branch(2,overflowPC) }
+        return
+    }
+    moveStack(true)
+    if shape.pointer { memory(0x89,7,true,inFrame(8)) }
+    if !parallel || (shape.leaf && shape.size <= Unchecked) { return }
+    raw(b"\x49\x3b\x67\x08")
+    // The frame may lie outside this stack. Give it back before the report.
+    if shape.lowered == 0 { branch(2,overflowAt) }
+    else { overflowJump = jump(2) }
+}
+func leaveFrame() {
+    if shape.exact { moveStack(false); byte(0xc3) }
+    else { raw(b"\xc9\xc3") }
+}
+func overflowStub() {
+    if overflowJump == 0 { return }
+    here(overflowJump)
+    overflowJump = 0
+    moveStack(false)
+    branch(0,overflowAt)
+}
+
+// Statements such as `if n < 2 { return n }` at the start of a body leave
+// before the function has a frame. They read only parameters in their
+// registers, constants and scalar globals, and call nothing.
+var resumeAt: usize
+func leadingExits(f: usize) {
+    let d = funcs[f].decl
+    resumeAt = 0
+    if arm64 || !funcs[f].direct || decls[d].diskLimit != 0 || counting || testing { return }
+    for i in 0..funcs[f].args {
+        let p = formal[f*16+i]
+        if p.reg == 0 { bindHome(p.name,p.ty,0x40000000+p.offset,0) }
+        else { bindHome(p.name,p.ty,RegTag+p.reg,0) }
+    }
+    let free = scratchFree
+    for r in FirstArg..LastArg+1 { if r < FirstArg+funcs[f].args { scratchFree = scratchFree & ~(1<<r) } }
+    let from = pc
+    let refs = references
+    let checks = checkTally
+    var at = decls[d].body+1
+    while true {
+        let next = leadingExit(at)
+        if next == 0 { break }
+        let holds = mark(at) == "if"
+        pos = at+1
+        value(Bool)
+        let to = pos
+        test()
+        var stay: usize = 0
+        if holds { stay = jump(4) } else { stay = jump(5); need("else") }
+        need("{")
+        need("return")
+        if !is("}") {
+            let ret = funcs[f].result
+            coerce(value(ret),ret)
+            settle()
+        } else if funcs[f].result != Void { errorAt(pos-1,"KD2016 missing return value") }
+        byte(0xc3)
+        here(stay)
+        assume(at+1,to,!holds)
+        at = next
+    }
+    if frame != 8 || peak != 8 {
+        // A value needed a slot, and there is no frame for it.
+        pc = from
+        sumEnd = 0
+        references = refs
+        checkTally = checks
+        stashCount = 0
+        factCount = 0
+        frame = 8
+        peak = 8
+        at = decls[d].body+1
+    }
+    if at != decls[d].body+1 { resumeAt = at }
+    scratchUsed = 0
+    scratchFree = free
+    locals = 0
+    pos = decls[d].body
+}
+// The token after the statement at token at if it is a leading exit, or 0.
+func leadingExit(at: usize) -> usize {
+    let s = mark(at)
+    if s != "if" && s != "guard" { return 0 }
+    var i = at+1
+    while mark(i) != "{" && mark(i) != "else" {
+        if !plainToken(i) { return 0 }
+        i = i+1
+    }
+    if (s == "guard") != (mark(i) == "else") { return 0 }
+    if s == "guard" { i = i+1 }
+    let end = tokens[i].mate
+    if mark(i) != "{" || mark(i+1) != "return" || tokens[i+1].line != tokens[end-1].line { return 0 }
+    for j in i+2..end { if !plainToken(j) { return 0 } }
+    if mark(end+1) == "else" { return 0 }
+    return end+1
+}
+// The token belongs to scalar arithmetic that needs no register of an
+// argument, no slot and no call.
+func plainToken(i: usize) -> bool {
+    if tokens[i].kind == 2 { return true }
+    let s = mark(i)
+    if tokens[i].kind != 1 {
+        if s == "&" || s == "*" { return tokens[i-1].kind == 1 || tokens[i-1].kind == 2 || mark(i-1) == ")" }
+        return s == "(" || s == ")" || s == "+" || s == "-" || s == "|" || s == "^" || s == "<<" || s == ">>" || s == "&&" || s == "||" || s == "!" ||
+               s == "==" || s == "!=" || s == "<" || s == "<=" || s == ">" || s == ">="
+    }
+    if s == "true" || s == "false" || s == "as" { return true }
+    if mark(i-1) == "as" { return primitive(s) != 0 }
+    let after = mark(i+1)
+    if after == "." || after == "(" || after == "[" || after == "<" && mark(i+2) == ">" { return false }
+    let id = localID(s)
+    if id != 0 { return temporary[id].offset >= RegTag && integer(temporary[id].ty) }
+    let d = lookup(namespace,s)
+    if d == 0 || (decls[d].kind != Constant && decls[d].kind != Global) { return false }
+    return integer(decls[d].ty)
+}
+
+// Emit every function that the program reaches. A parameter that arrives in
+// a register can need a slot in its own frame instead of one in the block of
+// its caller. If a stack budget does not hold because of that, emit all of
+// them again with every parameter in the block.
+//
+// A replay stop walks the frames through rbp and reads parameters from their
+// slots, so the functions of a tape build keep a frame pointer, store every
+// parameter and expand no call. Those frames are larger. A stack budget is a
+// promise about the program that ships: check it on the frames of a normal
+// build first, then emit the functions the way a tape needs them.
+var tapeFrames: bool
+var budgetsHeld: bool
+func budgeted() -> bool {
+    for d in 1..ndecl+1 { if decls[d].hasStack { return true } }
+    return false
+}
+func emitFunctions() {
+    let from = markState()
+    let known = nfunc
+    let twice = taping && !arm64 && budgeted()
+    tapeFrames = taping && !twice
+    emitCalled(1)
+    if arm64 { return }
+    if !stacksHold() {
+        thrifty = true
+        emitAgain(from,known)
+    }
+    if !twice { return }
+    checkStacks()
+    budgetsHeld = true
+    tapeFrames = true
+    emitAgain(from,known)
+}
+func emitAgain(from: Mark, known: usize) {
+    rewindState(from)
+    forgetStubs(from.pc)
+    for i in 1..nfunc+1 {
+        stackState[i] = 0
+        if i <= known { convention(i) }
+        else { funcs[i] = Routine.{}; called[i] = false }
+        funcs[i].offset = 0
+    }
+    nfunc = known
+    emitCalled(1)
+}
+// Emit the functions that a call reaches, from number first on. A function
+// can get its first call from one with a higher number. A function without a
+// call was expanded wherever it was called.
+func emitCalled(first: usize) {
+    var f = first
+    while f <= nfunc {
+        if arm64 || (called[f] && funcs[f].offset == 0) { function(f) }
+        f = f+1
+    }
+    if arm64 { return }
+    for i in 1..nfunc+1 { if called[i] && funcs[i].offset == 0 { emitCalled(i); return } }
+}
+// Drop the fault reporters that were emitted at or after position at.
+func forgetStubs(at: usize) {
+    for i in 0..recentStub.len {
+        if recentStub[i] >= at { recentStub[i] = 0; recentToken[i] = 0 }
+        if faultText[i] >= Base+at { faultText[i] = 0 }
+    }
+    for i in 0..reporters.len { if reporters[i] >= at { reporters[i] = 0 } }
+    for i in 0..fileText.len { if fileText[i] >= Base+at { fileText[i] = 0 } }
+    if reportPC >= at { reportPC = 0 }
+}
+
+// Keep a scalar argument for register r until all arguments are evaluated.
+// close is the parenthesis that ends the list.
+func keepScalar(t: usize, want: usize, close: usize) -> Argument {
+    coerce(t,want)
+    let p = pend
+    let described = p.kind == Memory || p.kind == Passed
+    if p.kind == Number || direct(p) || (described && !usesRax(p) && (p.ty == 0 || pure(pos,close))) {
+        pend.kind = Settled
+        return Argument.{ ty:want, op:p, kept:true }
+    }
+    // Nothing is emitted between the last argument and the call.
+    if pos == close || (is(",") && pos+1 == close) { return Argument.{ ty:want, last:true } }
+    return Argument.{ ty:want, saved:stash(), scratch:true }
+}
+// A value saved in its slot moves to register r if nothing used r since.
+func arrive(s: Saved, r: usize) {
+    if s.kept { fetch(r,s.op); return }
+    let used = scratchUsed
+    // An earlier argument must not take a register that was in use before
+    // this one was saved.
+    scratchUsed = used | s.mask
+    if calls == s.calls && ((scratchFree>>r) & 1) != 0 && ((used>>r) & 1) == 0 {
+        parked(s,r)
+        return
+    }
+    load(r,inFrame(s.off),U64)
+}
+// Load the register arguments of a call of f.
+func loadArguments(f: usize, args: []Argument) {
+    let n = args.len
+    if n != 0 && args[n-1].last { settleInto(formal[f*16+n-1].reg) }
+    // Newest first, so that their slots are given back in order.
+    var i = n
+    while i > 0 {
+        i = i-1
+        let r = formal[f*16+i].reg
+        if r != 0 && args[i].scratch { arrive(args[i].saved,r) }
+    }
+    for j in 0..n {
+        let r = formal[f*16+j].reg
+        if r == 0 || args[j].scratch || args[j].last { continue }
+        if args[j].kept { drop(); pend = args[j].op; place = false }
+        else { reload(args[j].off) }
+        coerce(args[j].ty,formal[f*16+j].ty)
+        settleInto(r)
+    }
+}
+func settleInto(r: usize) {
+    let p = pend
+    pend.kind = Settled
+    if p.kind == Settled { takeResult(r) } else { fetch(r,p) }
+}
+
+// Bind parameter i of function f. It lives in the register that the plan
+// chose, in a slot of this frame or in the argument block.
+func bindArgument(f: usize, i: usize) {
+    let p = formal[f*16+i]
+    if p.reg == 0 { bindParameter(p.name,p.ty,0x40000000+p.offset); return }
+    var c: usize = 0
+    var where: usize = 0
+    if candidateCount+1 < candidates.len {
+        candidateCount = candidateCount+1
+        c = candidateCount
+        if promoted {
+            if candidates[c].reg != 0 { where = RegTag+candidates[c].reg }
+            // Nothing reads this parameter, so it is not stored either. A
+            // tape build stores it, because a replay stop prints it.
+            else if candidates[c].weight == 0 && !candidates[c].blocked && !tapeFrames { where = 8 }
+        } else { candidates[c] = Candidate.{ key: p.name, ty: p.ty, to: Forever, parameter: true, arrives: p.reg } }
+    }
+    if where == 0 { where = slot(7) }
+    bindHome(p.name,p.ty,where,c)
+}
+// Move the parameters to where they live. The registers that they arrive in
+// are free afterwards.
+func enterArguments(f: usize) {
+    for i in 0..funcs[f].args {
+        let r = formal[f*16+i].reg
+        if r == 0 { continue }
+        let at = temporary[i+1].offset
+        let c = candidateOf[i+1]
+        if at >= RegTag { move(at-RegTag,r,U64) }
+        else if !promoted || tapeFrames || c == 0 || candidates[c].weight != 0 || candidates[c].blocked { memory(0x89,r,true,inFrame(at)) }
+    }
+    for i in 0..funcs[f].args {
+        let c = candidateOf[i+1]
+        let p = formal[f*16+i]
+        if p.reg != 0 || c == 0 || candidates[c].reg == 0 { continue }
+        load(candidates[c].reg,inMemory(7,p.offset),p.ty)
+    }
+    if argumentReg != 0 { move(argumentReg,7,U64) }
+}
+// The value of a call that returns a scalar has no address. Code that asks
+// for one gets a copy in a slot.
+var returnedAt: usize
+func placeResult(t: usize) {
+    if arm64 || place || block(t) || returnedAt != pc || types[t].size == 0 { return }
+    let p = slot(8)
+    storeAt(p,t)
+    addr(p)
+}

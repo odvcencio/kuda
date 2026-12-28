@@ -175,7 +175,18 @@ var app: str = """
         return mean(buf, buf.len)
     }
     // The same check as in mean, so its message is already in the program.
+    // A function with an asserted fact keeps its own code.
+    @assert_fact(frame_bytes <= 64)
     func at(xs: []u8, n: usize) -> u8 { return xs[n] }
+    // A second function with that check. The shared code for the message
+    // follows at, so the next function begins where this one ends.
+    func spread(xs: []u8, step: usize) -> usize {
+        var total: usize = 0
+        for i in 0..3 { total = total + (xs[i * step] as usize) }
+        return total
+    }
+    // A very small function is expanded at its calls and has no code of its own.
+    func twice(n: usize) -> usize { return n * 2 }
     enum Shade { Light, Dark }
     // No check, but a tag that is neither stops the program.
     func level(s: Shade) -> usize { return match s { Shade.Light => 1usize, Shade.Dark => 2usize, } }
@@ -197,8 +208,8 @@ var app: str = """
     func main() -> i32 uses /io/stdout:wo {
         let small: Pair<u8> = Pair.{ a: 3u8, b: 4u8 }
         let large: Pair<u64> = Pair.{ a: 5u64, b: 6u64 }
-        println("{} {} {}", wide(2), deep(3), scratch())
-        println("{} {}", at(b"abc", 1), level(Shade.Dark))
+        println("{} {} {}", wide(twice(1)), deep(3), scratch())
+        println("{} {} {}", at(b"abc", 1), spread(b"abcdefg", 2), level(Shade.Dark))
         println("{} {}", small.Low() + pick(1u8, 2u8), large.Low() + pick(1u64, 2u64))
         return 0
     }
@@ -217,6 +228,7 @@ func measured(name: str, json: str) -> bool uses /fs:ro, /io/stderr:wo {
     if !load(name) { return fail("reading the program") }
     let entry = b"\x55\x48\x89\xe5\x48\x81\xec"
     var functions: usize = 0
+    var framed: usize = 0
     var touching: usize = 0
     var checked = false
     var stubs: usize = 0
@@ -233,11 +245,17 @@ func measured(name: str, json: str) -> bool uses /fs:ro, /io/stderr:wo {
             p += 1
         }
         at -= 0x400000
-        for i, c in entry { if image[at + i] != c { return fail("no function at a reported address") } }
+        // A function with a frame pointer begins with these instructions and
+        // the size of its frame. One with an exact frame has no fixed entry.
+        var classic = true
+        for i, c in entry { if image[at + i] != c { classic = false } }
         let size = find(json, "\"code_bytes\": ", p) + 14
         let room = find(json, "\"frame_bytes\": ", p) + 15
         let frame = json[room..value(json, room)].as_str()
-        if word(at + entry.len) != number(frame) { return fail(cat("the program reserves another frame than ", frame)) }
+        if classic {
+            if word(at + entry.len) != number(frame) { return fail(cat("the program reserves another frame than ", frame)) }
+            framed += 1
+        }
         if close != 0 && at < close { return fail("two functions overlap") }
         if at == close {
             touching += 1
@@ -271,13 +289,18 @@ func file() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
        !same(json, "app.mean", "checks", "{\"bounds\": 2, \"division\": 1, \"assert\": 0, \"error_number\": 0}") ||
        !same(json, "app.mean", "system_calls", "[]") || !same(json, "app.mean", "failure_calls", "[\"writev\", \"exit_group\"]") { return false }
     if !same(json, "app.at", "checks", "{\"bounds\": 1, \"division\": 0, \"assert\": 0, \"error_number\": 0}") || !same(json, "app.at", "calls", "[]") ||
+       !same(json, "app.at", "expanded", "false") || !same(json, "app.mean", "expanded", "false") ||
+       !same(json, "app.twice", "expanded", "true") || !same(json, "app.twice", "code_bytes", "0") || !same(json, "app.twice", "frame_bytes", "0") || !same(json, "app.twice", "address", "null") ||
        !same(json, "app.level", "checks", "{\"bounds\": 0, \"division\": 0, \"assert\": 0, \"error_number\": 0}") || !same(json, "app.level", "failure_calls", "[\"exit_group\"]") ||
        !same(json, "app.deep", "failure_calls", "[]") { return false }
     if !same(json, "app.wide", "calls", "[\"app.mean\"]") || !same(json, "app.wide", "loops", "1") { return false }
     let frame = number(fact(json, "app.wide", "frame_bytes"))
     if frame < 4096 || frame > 4352 { return fail("the frame of a function with 4096 bytes of locals") }
     let below = number(fact(json, "app.mean", "stack_bytes_max"))
-    if below != number(fact(json, "app.mean", "frame_bytes")) + 16 || number(fact(json, "app.wide", "stack_bytes_max")) != frame + 16 + below { return fail("the deepest stack of two functions") }
+    // Besides its frame a function takes the return address, and a saved rbp when it keeps a frame pointer.
+    let leaf = below - number(fact(json, "app.mean", "frame_bytes"))
+    let outer = number(fact(json, "app.wide", "stack_bytes_max")) - frame - below
+    if (leaf != 8 && leaf != 16) || (outer != 8 && outer != 16) { return fail("the deepest stack of two functions") }
     if !same(json, "app.deep", "stack_bytes_max", "\"unbounded\"") || !same(json, "app.main", "stack_bytes_max", "\"unbounded\"") { return false }
     if !same(json, "app.scratch", "uses_arena", "true") || !same(json, "app.main", "uses_arena", "true") || !same(json, "app.wide", "uses_arena", "false") ||
        !same(json, "system.Region.alloc_zeroed", "uses_arena", "true") || !same(json, "app.scratch", "allocates", "false") { return false }
@@ -317,7 +340,8 @@ func asserted(assertion: str) -> str {
             var buf: [64]u8
             var total: usize = 0
             for x in xs { total = total + (x as usize) }
-            buf[n % 64] = 1
+            // n is a parameter, so this check and the division check stay.
+            buf[n] = 1
             return total / n + (buf[3] as usize)
         }
         func main() -> i32 uses /io/stdout:wo {
@@ -492,7 +516,7 @@ func editor() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let before = files(path("work"))
     if !lenses(file, app) { return fail(cat("lens request: ", text())) }
     if find(text(), "\"codeLensProvider\":{\"resolveProvider\":false}", 0) == outputSize { return fail("the server does not announce lenses") }
-    if count(text(), "\"command\":{\"title\":\"") != 10 { return fail(cat("one lens per function: ", text())) }
+    if count(text(), "\"command\":{\"title\":\"") != 12 { return fail(cat("one lens per function: ", text())) }
     let mean = "{\"range\":{\"start\":{\"line\":3,\"character\":5},\"end\":{\"line\":3,\"character\":9}},\"command\":{\"title\":\"code "
     let at = find(text(), mean, 0)
     if at == outputSize || find(text(), " B · no calls · no allocation · no system calls\",\"command\":\"\"}}", at) == outputSize { return fail(cat("the lens of mean: ", text())) }
@@ -502,9 +526,10 @@ func editor() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
 
     // The text in the editor gives the lines, the saved file the numbers.
     if !lenses(file, cat("// A new first line.\n", cat(app, "func later() {}\n"))) { return fail("lenses of an unsaved text") }
-    if count(text(), "\"command\":{\"title\":\"") != 11 || find(text(), "\"line\":4,\"character\":5", 0) == outputSize || count(text(), "\"title\":\"not measured\"") != 1 { return fail(cat("an unsaved text: ", text())) }
+    if count(text(), "\"command\":{\"title\":\"") != 13 || find(text(), "\"line\":4,\"character\":5", 0) == outputSize || count(text(), "\"title\":\"not measured\"") != 1 { return fail(cat("an unsaved text: ", text())) }
     // Siblings of one package count, and a folder of scripts is not a package.
-    if !save(path("work/more.kd"), "pkg app\nfunc helper() -> usize { return unused(2) }\n") || !lenses(path("work/more.kd"), "pkg app\nfunc helper() -> usize { return unused(2) }\n") ||
+    // The call is to a function with a loop: a very small one is expanded and is no call.
+    if !save(path("work/more.kd"), "pkg app\nfunc helper() -> usize { return wide(2) }\n") || !lenses(path("work/more.kd"), "pkg app\nfunc helper() -> usize { return wide(2) }\n") ||
        find(text(), " · 1 call · ", 0) == outputSize { return fail(cat("a second file: ", text())) }
     let script = "pkg main\nfunc main() -> i32 { return 0 }\n"
     if !save(path("one.kd"), script) || !save(path("two.kd"), script) || !lenses(path("two.kd"), script) || count(text(), "\"title\":\"code ") != 1 { return fail(cat("a folder of scripts: ", text())) }

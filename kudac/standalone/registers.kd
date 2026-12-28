@@ -1,16 +1,18 @@
 pkg main
 
-// Register choice for Linux/amd64. Each function is emitted twice. The first
-// pass keeps every local in a slot and records, for each scalar local, its
-// scope, its weighted uses and whether anything needs its address. The
-// second pass repeats the same steps with the chosen locals in registers.
+// Register choice for Linux/amd64. Each function is emitted three times. The
+// first pass keeps every local in a slot and records, for each scalar local,
+// its scope, its weighted uses and whether anything needs its address. The
+// second pass repeats the same steps with the chosen locals in registers and
+// the third one with an exact frame, see convention.kd.
 struct Candidate {
     key: usize,      // declaring token
     ty: usize,
-    from: usize,     // scope as a token range
+    from: usize,     // scope as a range of ticks
     to: usize,
     weight: usize,
     parameter: bool,
+    arrives: usize,  // register of the argument, or 0
     counter: bool,   // a loop index has a 64-bit slot
     blocked: bool,
     reg: usize,
@@ -24,7 +26,12 @@ struct Mark {
     assets: usize,
     places: usize,
     notes: usize,
+    checks: Tally,
 }
+// A tick is one event in the order of emission: a local opens or closes, or
+// a call is made. Token positions do not increase when a body is repeated.
+const Forever: usize = 0x8000000000000000
+var tick: usize
 var candidates: [4096]Candidate
 var candidateCount: usize
 var candidateOf: [8192]usize
@@ -49,13 +56,14 @@ func home(key: usize, t: usize) -> usize {
     if block(t) || size == 0 || size > 8 { return slot(size) }
     if candidateCount+1 < candidates.len {
         candidateCount = candidateCount+1
+        tick = tick+1
         let c = candidateCount
         lastHome = c
         if promoted {
             if candidates[c].key != key { misplaced = true }
             else if candidates[c].reg != 0 { return RegTag+candidates[c].reg }
         } else {
-            candidates[c] = Candidate.{ key: key, ty: t, from: pos, to: count, blocked: insideBranch || deferring != 0 }
+            candidates[c] = Candidate.{ key: key, ty: t, from: tick, to: Forever, blocked: insideBranch || deferring != 0 }
         }
     }
     return slot(7)
@@ -73,21 +81,22 @@ func bindParameter(name: usize, t: usize, off: usize) {
         candidateCount = candidateCount+1
         c = candidateCount
         if promoted { if candidates[c].reg != 0 { where = RegTag+candidates[c].reg } }
-        else { candidates[c] = Candidate.{ key: name, ty: t, to: count, parameter: true } }
+        else { candidates[c] = Candidate.{ key: name, ty: t, to: Forever, parameter: true } }
     }
     bindHome(name,t,where,c)
 }
 // The slot of a loop index is wider than its type. A direct store to the
 // name would leave the high bytes, which a register does not reproduce.
-func assigned(c: usize) {
+func storedTo(c: usize) {
     if c != 0 && !promoted && candidates[c].counter && types[candidates[c].ty].size < 8 { candidates[c].blocked = true }
 }
 // Close the scopes of all locals above keep.
 func forget(keep: usize) {
     if !arm64 && !promoted {
+        tick = tick+1
         for i in keep+1..locals+1 {
             let c = candidateOf[i]
-            if c != 0 { candidates[c].to = pos }
+            if c != 0 { candidates[c].to = tick }
         }
     }
     locals = keep
@@ -113,6 +122,7 @@ func localPlace(id: usize) {
     let off = temporary[id].offset
     let c = candidateOf[id]
     drop()
+    if promoted && c != 0 && candidates[c].weight == 0 { misplaced = true }
     if off >= RegTag { pend = placeOf(off,temporary[id].ty,c) }
     else if off >= 0x40000000 {
         if c == 0 { pend = passed(off-0x40000000) }
@@ -128,10 +138,11 @@ func localPlace(id: usize) {
 }
 
 func markState() -> Mark {
-    return Mark.{ pc: pc, links: links, sites: siteCount, bss: bss, references: references, assets: assetsLink, places: places, notes: notes }
+    return Mark.{ pc: pc, links: links, sites: siteCount, bss: bss, references: references, assets: assetsLink, places: places, notes: notes, checks: checkTally }
 }
 func rewindState(m: Mark) {
     pc = m.pc
+    sumEnd = 0
     links = m.links
     siteCount = m.sites
     bss = m.bss
@@ -139,7 +150,10 @@ func rewindState(m: Mark) {
     assetsLink = m.assets
     places = m.places
     notes = m.notes
+    checkTally = m.checks
     checked = 0
+    candidateCount = 0
+    callCount = 0
     exitCount = 0
     labelPC = 0
     leavePC = 0
@@ -157,9 +171,11 @@ func available(reg: usize, from: usize, to: usize) -> bool {
 }
 // r8-r10 serve locals with no call in scope. rbx and r12-r15 are saved by
 // their users. r15 holds the worker in a program with parallel code.
-func selectRegister(from: usize, to: usize, gain: usize) -> usize {
+// A parameter that arrives in r8-r10 can stay there. It cannot use another
+// one of them, because a second parameter may arrive in it.
+func selectRegister(from: usize, to: usize, gain: usize, arrives: usize) -> usize {
     if callCount <= callAt.len && !callInside(from,to) {
-        for r in 8..11 { if available(r,from,to) { return r } }
+        for r in 8..11 { if (arrives == 0 || arrives == r) && available(r,from,to) { return r } }
     }
     let order: [5]usize = [3,12,13,14,15]
     for r in order {
@@ -193,11 +209,11 @@ func chooseRegisters() -> bool {
             if candidates[c].weight > gain { best = c; gain = candidates[c].weight }
         }
         if pointer > gain {
-            argumentReg = selectRegister(0,count,pointer)
+            argumentReg = selectRegister(0,Forever,pointer,0)
             if argumentReg != 0 {
                 // Reserve the register for the whole function.
                 candidateCount = candidateCount+1
-                candidates[candidateCount] = Candidate.{ to: count, blocked: true, reg: argumentReg }
+                candidates[candidateCount] = Candidate.{ to: Forever, blocked: true, reg: argumentReg }
                 scratchFree = scratchFree & ~(1<<argumentReg)
                 any = true
             }
@@ -205,7 +221,7 @@ func chooseRegisters() -> bool {
             continue
         }
         if best == 0 { break }
-        let r = selectRegister(candidates[best].from,candidates[best].to,gain)
+        let r = selectRegister(candidates[best].from,candidates[best].to,gain,candidates[best].arrives)
         if r == 0 { candidates[best].blocked = true; continue }
         candidates[best].reg = r
         scratchFree = scratchFree & ~(1<<r)
@@ -221,6 +237,8 @@ func resetPlan() {
     savedRegs = 0
     promoted = false
     misplaced = false
+    shape = Shape.{}
+    stashPlan = 0
     scratchFree = 0xf00
     if counting { scratchFree = 0x700 }
 }
@@ -233,29 +251,28 @@ func eachSaved(restore: bool) {
         else { memory(0x89,r,true,inFrame(off)) }
     }
 }
-// Load the parameters that live in registers. rdi holds the block address.
-func enterRegisters(f: usize) {
-    for i in 0..funcs[f].args {
-        let c = candidateOf[i+1]
-        if c == 0 || candidates[c].reg == 0 { continue }
-        load(candidates[c].reg,inMemory(7,formal[f*16+i].offset),formal[f*16+i].ty)
-    }
-    if argumentReg != 0 { move(argumentReg,7,U64) }
-}
 func function(f: usize) {
     stubFn = f
     if arm64 { emitFunction(f); noteFunction(f); faults(); facts[f].code = facts[f].code+stubBytes; return }
     let from = markState()
     resetPlan()
     emitFunction(f)
-    if decls[funcs[f].decl].body != 0 && chooseRegisters() {
-        rewindState(from)
-        candidateCount = 0
+    if decls[funcs[f].decl].body != 0 {
+        chooseRegisters()
         promoted = true
+        stashPlan = 1
+        rewindState(from)
         emitFunction(f)
-        if misplaced {
+        // A replay stop walks the frames through rbp. See emitFunctions.
+        if !misplaced && !parentFrame && !tapeFrames {
+            shape = exactShape()
+            stashPlan = 2
             rewindState(from)
+            emitFunction(f)
+        }
+        if misplaced {
             resetPlan()
+            rewindState(from)
             emitFunction(f)
         }
     }

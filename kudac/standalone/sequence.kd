@@ -59,7 +59,7 @@ func element(base: Operand, index: Operand, stride: usize) {
         return
     } else { multiply(0,0,stride,true) }
     if b.kind == Passed {
-        memory(3,0,true,inFrame(8))
+        memory(3,0,true,pointerSlot())
         pend = inMemory(0,b.disp)
     } else if b.ty != 0 {
         memory(3,0,true,b)
@@ -75,7 +75,11 @@ func element(base: Operand, index: Operand, stride: usize) {
 // Leave no operand on a scratch register, which later code can reuse.
 func anchored(base: Operand) { if base.kind == Held { settle(); pend = inMemory(0,0) } }
 
+// Set by subscriptFast when the facts prove the index, see bounds.kd.
+var inside: bool
 func checkIndex(index: Operand, limit: Operand, at: usize) {
+    tallied(inside,false)
+    if inside { return }
     if direct(index) { arith(7,index.base,limit,true) }
     else { arith(7,0,limit,true) }
     trapIf(3,IndexFault,at)
@@ -130,8 +134,8 @@ func subscriptView(s: Saved, stride: usize, at: usize) {
         if direct(i) || (i.kind == Number && !far) {
             let m = reach(view,0)
             if i.kind == Number {
-                compareNumber(shifted(m,8),i.disp,8)
-                trapIf(6,IndexFault,at)
+                tallied(inside,false)
+                if !inside { compareNumber(shifted(m,8),i.disp,8); trapIf(6,IndexFault,at) }
                 memory(0x8b,0,true,m)
                 pend = inMemory(0,i.disp*stride)
                 return
@@ -212,6 +216,7 @@ func subscriptFast(t: usize) -> usize {
     var limit = constant(types[t].length)
     var s: Saved
     let copied = view(t) && !pure(pos,tokens[at].mate)
+    let proven = indexProven(t,at)
     if copied {
         let m = addressed(0)
         memory(0x8b,1,true,shifted(m,8))
@@ -225,6 +230,7 @@ func subscriptFast(t: usize) -> usize {
     else { value(U64) }
     if take("..") { return slice(t,s,copied,start,limit,at) }
     need("]")
+    inside = proven
     if copied {
         settle()
         checkIndex(Operand.{},limit,at)
@@ -237,7 +243,10 @@ func subscriptFast(t: usize) -> usize {
     return item
 }
 
-func closeHome(c: usize) { if c != 0 && !promoted { candidates[c].to = pos } }
+func closeHome(c: usize) {
+    tick = tick+1
+    if c != 0 && !promoted { candidates[c].to = tick }
+}
 func below(a: usize, b: usize, inclusive: bool, sign: bool) -> bool {
     if a == b { return inclusive }
     if sign { return (a as i64) < (b as i64) }
@@ -261,6 +270,7 @@ func loopFast(range: bool) {
     loopClean[loopDepth] = ndef
     loopDepth = loopDepth+1
     let outer = heat
+    let before = factCount
     var index: Operand
     var limit: Operand
     var start: Operand
@@ -282,10 +292,12 @@ func loopFast(range: bool) {
         var second: usize = 0
         if take(",") { second = pos; ident() }
         need("in")
+        let origin = pos
         t = value(U64)
         if is("..") || is("..=") {
             if second != 0 { errorAt(second,"a second name in a loop over a range") }
             let first = pend
+            let low = knownIn(origin,pos,U64)
             let off = home(name,t)
             let c = lastHome
             index = loaded(placeOf(off,t,0),U64)
@@ -293,7 +305,9 @@ func loopFast(range: bool) {
             store(unloaded(index),U64)
             inclusive = take("..=")
             if !inclusive { need("..") }
+            let edge = pos
             let bound = value(t)
+            let high = knownIn(edge,pos,t)
             var known = false
             if pend.kind == Number && signed32(pend.disp) {
                 limit = pend
@@ -310,6 +324,7 @@ func loopFast(range: bool) {
                 if !fits(bound,t) { candidates[c].blocked = true }
             }
             bindHome(name,t,off,c)
+            rangeFacts(locals,low,high,inclusive)
             if !known {
                 compareOperands(index,limit)
                 if inclusive { done = jump(condition(">",signed(t))) }
@@ -319,7 +334,10 @@ func loopFast(range: bool) {
             if !view(t) && types[t].kind != Array { notRange(t) }
             elem = types[t].elem
             stride = types[elem].size
+            var source: usize = 0
             if view(t) {
+                let s = knownIn(origin,pos,0)
+                if s.ok { source = s.local }
                 let m = addressed(0)
                 memory(0x8b,1,true,shifted(m,8))
                 pend = inRegister(1)
@@ -351,6 +369,9 @@ func loopFast(range: bool) {
             let to = home(second,elem)
             item = placeOf(to,elem,0)
             bindHome(second,elem,to,lastHome)
+            var number: usize = 0
+            if second != name { number = locals-1 }
+            elementFacts(number,source,types[t].length)
             if !(limit.kind == Number && limit.disp > 0) {
                 compareOperands(index,limit)
                 done = jump(3)
@@ -361,10 +382,12 @@ func loopFast(range: bool) {
         weigh(limitHome,1)
         weigh(startHome,1)
     } else {
+        dropAssigned(test1,whileEnd(test1))
         heat = loopHeat(ordinal,keyword,outer,true)
         again = label()
         value(Bool)
         after = pos
+        assume(test1,after,true)
         if pend.kind == Number && pend.disp != 0 { pend.kind = Settled }
         else { test(); done = jump(4) }
         heat = loopHeat(ordinal,keyword,outer,false)
@@ -379,6 +402,8 @@ func loopFast(range: bool) {
         store(item,elem)
     }
     body()
+    // A continue comes here with no more than what held at the entry.
+    factCount = before
     let next = label()
     if range {
         if inclusive {

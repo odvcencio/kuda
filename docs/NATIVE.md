@@ -585,6 +585,13 @@ from its tape prints the same, and so does a failed check. A line without a
 call cannot be a stop. See
 [Look inside a replay](../kudac/standalone/README.md#look-inside-a-replay).
 
+For Linux/amd64 this compiler passes scalar arguments in registers, expands very
+small functions at their calls, and leaves out an index or division check when
+it can prove that the check cannot fail. The proofs are on by default, and
+`--proof-opt=off` keeps every check. In the full `kuda` CLI `--proof-opt` takes
+no value and is off by default. See
+[Speed of Linux/amd64 programs](../kudac/standalone/README.md#speed-of-linuxamd64-programs).
+
 ## Use the Kuda-written compiler
 
 The legacy Stage-0 distribution includes two static Linux executables. Use `bin/kuda`
@@ -763,6 +770,8 @@ preview, run the suites against the compiler you want to test.
 ./verdict ./bin/kuda
 ./bin/kuda build -o ./stdlib-errors scripts/test_kudac_stdlib.kd
 ./stdlib-errors ./bin/kuda
+./bin/kuda build -o ./codegen scripts/test_kudac_codegen.kd
+./codegen ./bin/kuda
 ~~~
 
 The capacity suite generates packages of up to 1.1 MB in a temporary
@@ -771,7 +780,7 @@ The darwin suite builds programs for macOS and checks the files, but runs
 none of them.
 The verdict suite runs `check` and `build` on 220 small packages and programs
 and compares the code, the position and the reason. It takes about 5 seconds.
-The seal, tape, where, error, facts and standard library suites need a Linux/amd64
+The seal, tape, where, error, facts, codegen and standard library suites need a Linux/amd64
 host; the tape and standard library suites also need a loopback network. The seal suite skips
 the Landlock checks on a kernel older than 6.2. The first two suites passed on
 Linux AMD64 with an empty `PATH` for the native compiler and its programs. The

@@ -28,7 +28,10 @@ struct Operand {
 var pend: Operand
 
 func inMemory(reg: usize, disp: usize) -> Operand { return Operand.{ kind: Memory, base: reg+1, disp: disp } }
-func inFrame(off: usize) -> Operand { return inMemory(5,0-off) }
+func inFrame(off: usize) -> Operand {
+    if shape.exact { return inMemory(4,shape.lowered-off) }
+    return inMemory(5,0-off)
+}
 func inRegister(reg: usize) -> Operand { return Operand.{ kind: Held, base: reg, scale: U64, ty: U64 } }
 func constant(n: usize) -> Operand { return Operand.{ kind: Number, disp: n } }
 func loaded(place: Operand, t: usize) -> Operand {
@@ -142,10 +145,10 @@ func loadAddress(reg: usize, m: Operand) {
         move(reg,m.base+m.index-1,U64)
     } else { memory(0x8d,reg,true,m) }
 }
-// The argument block is reached through the pointer saved at [rbp-8].
+// The argument block is reached through the pointer saved in slot 8.
 func reach(p: Operand, scratch: usize) -> Operand {
     if p.kind != Passed { return p }
-    memory(0x8b,scratch,true,inFrame(8))
+    memory(0x8b,scratch,true,pointerSlot())
     var m = p
     m.kind = Memory
     m.base = scratch+1
@@ -238,11 +241,16 @@ func conditionalJump(cond: usize) -> usize {
     return mark
 }
 // && and || keep their operands as jumps, so a condition needs no value.
-func shortCircuit(op: str, prec: usize, left: usize) {
+// The left operand starts at token begin. It decided against the jump
+// where the right operand runs.
+func shortCircuit(op: str, prec: usize, left: usize, begin: usize) {
     test()
     var skip: usize = 0
     if op == "&&" { skip = jump(4) } else { skip = jump(5) }
+    let before = factCount
+    assume(begin,pos-1,op == "&&")
     let rhs = expr(Bool,prec+1)
+    factCount = before
     checkOperands(op,left,rhs)
     loadValue(rhs)
     truth()
@@ -355,6 +363,19 @@ func blockCopy(to: Operand, from: Operand, n: usize) {
     }
 }
 
+// The last sum in rax, as the range of its lea instruction. Whatever moves pc
+// back clears it, because another instruction can end at the same place.
+var sumAt: usize
+var sumEnd: usize
+// Move the value in rax to register r. No later code reads it from rax, so
+// a sum that was computed by the last instruction is computed in r instead.
+func takeResult(r: usize) {
+    if sumEnd != pc || labelPC == pc || r == 0 { move(r,0,U64); return }
+    if r > 7 { image[sumAt] = image[sumAt] | 4 }
+    image[sumAt+2] = image[sumAt+2] | (((r & 7)<<3) as u8)
+    sumEnd = 0
+}
+
 // Store the pending value, or copy the block it points at, to a place.
 func store(dest: Operand, t: usize) {
     var v = pend
@@ -370,7 +391,7 @@ func store(dest: Operand, t: usize) {
     if v.kind == Truth { truthValue(v); v.kind = Settled }
     if dest.kind == Held {
         if v.kind == Number { immediate(dest.base,narrowed(v.disp,t)); return }
-        if v.kind == Settled { move(dest.base,0,t); return }
+        if v.kind == Settled { if n == 8 { takeResult(dest.base) } else { move(dest.base,0,t) } return }
         if v.kind == Held && v.ty != 0 {
             if direct(v) && fits(v.scale,t) { move(dest.base,v.base,U64) }
             else if n <= types[v.ty].size { move(dest.base,v.base,t) }
@@ -420,10 +441,17 @@ struct Saved {
     peak: usize,
     calls: usize,
     mask: usize,
+    id: usize,
+    planned: usize,
 }
 var calls: usize
 var scratchUsed: usize
 var scratchFree: usize
+// The second emission of a function records which scratch register each saved
+// operand ends in. The third one computes the operand there.
+var stashPlan: usize
+var stashCount: usize
+var stashReg: [16384]u8
 func stash() -> Saved {
     requests = requests+1
     var s: Saved
@@ -437,6 +465,21 @@ func stash() -> Saved {
     if pend.kind == Truth { settle(); s.op.kind = Settled }
     s.start = pc
     s.refs = references
+    if stashCount < stashReg.len-1 {
+        stashCount = stashCount+1
+        s.id = stashCount
+        if stashPlan == 1 { stashReg[s.id] = 0 }
+        if stashPlan == 2 { s.planned = stashReg[s.id] as usize }
+    }
+    if s.planned != 0 {
+        let p = pend
+        pend.kind = Settled
+        fetch(s.planned,p)
+        s.calls = calls
+        s.mask = scratchUsed
+        scratchUsed = 0
+        return s
+    }
     settle()
     s.middle = pc
     s.before = frame
@@ -451,7 +494,7 @@ func stash() -> Saved {
 }
 // The right operand emitted nothing and does not need rax.
 func untouched(s: Saved, p: Operand) -> bool {
-    return !s.kept && pc == s.end && p.kind != Settled && p.kind != Truth && !usesRax(p)
+    return !s.kept && s.planned == 0 && pc == s.end && p.kind != Settled && p.kind != Truth && !usesRax(p)
 }
 func release(s: Saved) {
     if frame == s.off {
@@ -462,6 +505,7 @@ func release(s: Saved) {
 func rewind(s: Saved, to: usize) {
     if to == s.start { references = s.refs }
     pc = to
+    if sumEnd > to { sumEnd = 0 }
     scratchUsed = scratchUsed | s.mask
     release(s)
 }
@@ -470,6 +514,22 @@ func recovered(s: Saved) -> Operand {
     if s.op.kind == Settled || s.op.ty != 0 { rewind(s,s.middle); return inMemory(0,0) }
     rewind(s,s.start)
     return s.op
+}
+// Rewrite the store of a saved value to a move to register r.
+func parked(s: Saved, r: usize) {
+    scratchUsed = scratchUsed | (1<<r)
+    if s.planned != 0 {
+        if s.planned != r { misplaced = true }
+        return
+    }
+    if stashPlan == 1 && s.id != 0 { stashReg[s.id] = r as u8 }
+    let after = pc
+    pc = s.middle
+    registers(0x8b,r,0,true)
+    while s.end-pc > 3 { raw(b"\x0f\x1f\x40\x00") }
+    while pc < s.end { byte(144) }
+    pc = after
+    release(s)
 }
 // Return where the saved value is now.
 func finish(s: Saved) -> Operand {
@@ -480,17 +540,11 @@ func finish(s: Saved) -> Operand {
         while r > 8 {
             r = r-1
             if (((scratchFree & ~used)>>r) & 1) == 0 { continue }
-            scratchUsed = scratchUsed | (1<<r)
-            let after = pc
-            pc = s.middle
-            registers(0x8b,r,0,true)
-            if s.end-pc == 1 { byte(144) }
-            else { raw(b"\x0f\x1f\x40\x00") }
-            pc = after
-            release(s)
+            parked(s,r)
             return inRegister(r)
         }
     }
+    if s.planned != 0 { misplaced = true }
     return loaded(inFrame(s.off),U64)
 }
 // Store the current value to a place saved before the value was computed.
@@ -583,11 +637,15 @@ func combine(t: usize, op: str, at: usize, s: Saved, other: usize) -> usize {
         } else if direct(l) && wide && (op == "+" || op == "-") && r.kind == Number && signed32(r.disp) && signed32(0-r.disp) {
             var n = r.disp
             if op == "-" { n = 0-n }
+            sumAt = pc
             memory(0x8d,0,true,inMemory(l.base,n))
+            sumEnd = pc
             narrow(t)
             return t
         } else if direct(l) && wide && op == "+" && direct(r) {
+            sumAt = pc
             memory(0x8d,0,true,Operand.{ kind: Memory, base: l.base+1, index: r.base+1 })
+            sumEnd = pc
             narrow(t)
             return t
         } else if direct(l) && op == "*" && r.kind == Number {
@@ -661,7 +719,11 @@ func divideValue(t: usize, op: str, at: usize, r: Operand, other: usize) {
         }
     }
     if r.kind == Number { immediate(1,r.disp) }
-    else { raw(b"\x48\x85\xc9"); trapIf(4,DivideFault,at) }
+    else {
+        let sure = divisorProven(t,at)
+        tallied(sure,true)
+        if !sure { raw(b"\x48\x85\xc9"); trapIf(4,DivideFault,at) }
+    }
     let half = types[t].size < 8 && fits(other,t)
     if !signed(t) {
         raw(b"\x31\xd2")

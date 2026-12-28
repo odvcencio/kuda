@@ -23,8 +23,8 @@ func cleanup(depth: usize) {
         pos = defers[ndef]
         var skip: usize = 0
         if tokens[pos-1].word == "errdefer" {
-            reload(8)
-            if arm64 { arm(0xb9400009); arm(0x7100013f) } else { settle(); compareNumber(inMemory(0,0),0,4) }
+            if arm64 { reload(8); arm(0xb9400009); arm(0x7100013f) }
+            else { drop(); memory(0x8b,0,true,pointerSlot()); compareNumber(inMemory(0,0),0,4) }
             skip = jump(4)
         }
         if is("{") { body() }
@@ -41,10 +41,13 @@ func leave() {
     if savedLimit != 0 { reload(savedLimit); storeLimit() }
     if arm64 { armLeave(); return }
     drop()
+    if resultAt != 0 { load(0,inFrame(resultAt),funcs[currentFn].result) }
     eachSaved(true)
-    raw(b"\xc9\xc3")
+    leaveFrame()
     leavePC = pc
 }
+// The slot of a result that waits for the bodies of defer statements.
+var resultAt: usize
 func propagate(t: usize) -> usize {
     let ret = funcs[currentFn].result
     if types[t].kind == Optional { errorAt(pos-1,"? on an optional value") }
@@ -57,8 +60,11 @@ func propagate(t: usize) -> usize {
     if typed(t) || typed(ret) { pend = whole; propagateTyped(t,ret) }
     else if arm64 { arm(0xb9400000); rdi(8); arm(0xb90000e0) }
     else { pend = loaded(whole,I32); store(passed(0),I32) }
+    let before = holdFacts()
     cleanup(0)
     leave()
+    returnFacts(before)
+    releaseFacts(before)
     here(ok)
     pend = whole
     addOff(8)
@@ -67,6 +73,7 @@ func propagate(t: usize) -> usize {
 }
 func returnValue(failed: bool) {
     if insideBranch { errorAt(pos-1,"return or fail inside a parallel branch") }
+    if expansion.depth != 0 { returnInto(); return }
     let ret = funcs[currentFn].result
     let fallible = types[ret].kind == Result
     if failed {
@@ -87,11 +94,17 @@ func returnValue(failed: bool) {
                 if fallible { armAdd(7,8) }
                 storeValue(desired)
             } else if fallible { store(passed(8),desired) }
-            else { store(passed(0),desired) }
+            else if !funcs[currentFn].direct { store(passed(0),desired) }
+            else if ndef == 0 && savedLimit == 0 { settle() }
+            else { resultAt = slot(7); storeAt(resultAt,desired) }
         }
     } else if ret != Void && (!fallible || types[ret].elem != Void) { errorAt(pos-1,"KD2016 missing return value") }
+    let before = holdFacts()
     cleanup(0)
     leave()
+    returnFacts(before)
+    releaseFacts(before)
+    resultAt = 0
 }
 func localDecl() {
     let name = pos
@@ -99,7 +112,9 @@ func localDecl() {
     var t: usize = 0
     if take(":") { t = resultType() }
     var off: usize = 0
+    var from: usize = 0
     if take("=") {
+        from = pos
         let actual = value(t)
         if t == 0 { t = actual }
         if t == Void { errorAt(pos-1,"KD2015 type mismatch: expected a value, found void") }
@@ -113,13 +128,22 @@ func localDecl() {
         if off < RegTag { clear(off,types[t].size) }
         else { immediate(off-RegTag,0) }
     }
-    bindHome(name,t,off,lastHome)
+    let c = lastHome
+    // The expression still means the locals before this one.
+    var x = number64(0,t)
+    if from != 0 { x = converted(knownIn(from,pos,t),t) }
+    bindHome(name,t,off,c)
+    if arm64 { return }
+    if counted(t) { describe(locals,x) }
+    else if view(t) { describeLength(locals,from,pos) }
 }
 func body() {
     need("{")
+    if resumeAt != 0 { pos = resumeAt; resumeAt = 0 }
     let depth = ndef
     let base = frame
     let scope = locals
+    let before = factCount
     while !take("}") {
         if pos >= count { syntax() }
         let mark = frame
@@ -131,26 +155,83 @@ func body() {
         }
         closeStatement(led)
         drop()
+        spent = spent | scratchUsed
         scratchUsed = 0
     }
     cleanup(depth)
     ndef = depth
+    factCount = before
     forget(scope)
     frame = base
 }
 func conditional() {
+    let from = pos
     value(Bool)
+    let to = pos
     test()
+    if expansion.depth != 0 && pend.kind == Truth && pend.index == 0 && returnsPlain(to) {
+        quickReturn()
+        assume(from,to,false)
+        return
+    }
+    let counter = countedIf(to)
+    if counter != 0 { countIf(counter,to); return }
     let no = jump(4)
+    let before = holdFacts()
+    assume(from,to,true)
     body()
+    let through = reached()
     if take("else") {
         var done: usize = 0
-        if reached() { done = jump(0) }
+        if through { done = jump(0) }
+        factCount = before.count
+        let first = holdFacts()
+        returnFacts(before)
         here(no)
+        assume(from,to,false)
         if take("if") { conditional() }
         else { body() }
+        let second = reached()
+        factCount = before.count
+        if !second { returnFacts(first) }
+        else if through { mergeFacts(first) }
+        releaseFacts(first)
         here(done)
-    } else { here(no) }
+    } else {
+        here(no)
+        if through { mergeFacts(before) }
+        else { returnFacts(before); assume(from,to,false) }
+    }
+    releaseFacts(before)
+}
+// The local x if the condition is pending without jumps and the block at
+// token at is `{ x = x + 1 }` or `{ x += 1 }` without an else, or 0.
+func countedIf(at: usize) -> usize {
+    if arm64 || insideBranch || pend.kind != Truth || pend.index != 0 || pend.scale != 0 || tokens[at+1].kind != 1 { return 0 }
+    var end = at+4
+    if mark(at+2) == "=" {
+        if mark(at+3) != mark(at+1) || mark(at+4) != "+" { return 0 }
+        end = at+6
+    } else if mark(at+2) != "+=" { return 0 }
+    if tokens[at].mate != end || mark(end-1) != "1" || mark(end+1) == "else" { return 0 }
+    let id = localID(tokens[at+1].word)
+    if id == 0 || (temporary[id].ty != U64 && temporary[id].ty != I64) { return 0 }
+    return id
+}
+// Add the condition, which is 0 or 1. A branch would often be mispredicted.
+func countIf(id: usize, at: usize) {
+    settle()
+    localPlace(id)
+    let p = pend
+    pend.kind = Settled
+    place = false
+    if p.kind == Held { registers(1,0,p.base,true) }
+    else { memory(1,0,true,reach(p,1)) }
+    pos = tokens[at].mate+1
+    let before = holdFacts()
+    reassign(id,operated(aLocal(id),"+",number64(1,temporary[id].ty)))
+    mergeFacts(before)
+    releaseFacts(before)
 }
 func notRange(t: usize) {
     if t > 13 { errorAt(pos-1,join("a loop over a value of type ",typeName(t),"")) }
@@ -262,12 +343,20 @@ func statement() {
     if take("if") { conditional(); return }
     if is("guard") && tokens[pos+1].word != "=" {
         pos = pos+1
+        let from = pos
         value(Bool)
+        let to = pos
         test()
         let ok = jump(5)
         need("else")
+        let before = holdFacts()
+        assume(from,to,false)
         body()
+        let through = reached()
         here(ok)
+        if through { mergeFacts(before) }
+        else { returnFacts(before); assume(from,to,true) }
+        releaseFacts(before)
         return
     }
     if take("while") { loop(false); return }
@@ -326,6 +415,7 @@ func statement() {
     let t = expr(0,1)
     if take("<-") { channelWrite(t); return }
     if is("+=") || is("-=") || is("*=") || is("/=") || is("%=") || is("|=") || is("&=") || is("^=") || is("<<=") || is(">>=") {
+        placeResult(t)
         if !place { problem("KD2015 not an assignable place") }
         if block(t) { problem(join("KD2015 incompatible operation: ",typeName(t),join(" ",word(),""))) }
         let text = word().bytes()
@@ -356,13 +446,18 @@ func statement() {
         return
     }
     if take("=") {
+        pos = pos-1
+        placeResult(t)
+        pos = pos+1
         if !place { errorAt(pos-1,"KD2015 not an assignable place") }
         if !arm64 {
-            assigned(pend.owner)
+            storedTo(pend.owner)
+            let at = pos-1
             let dest = stash()
             let actual = value(t)
             coerce(actual,t)
             deposit(dest,t)
+            assigned(at,t,"")
             return
         }
         let ptr = spill()
@@ -374,9 +469,10 @@ func statement() {
 }
 // x op= y reads x before it evaluates y.
 func update(t: usize, op: str, at: usize) {
-    assigned(pend.owner)
+    storedTo(pend.owner)
     let dest = stash()
     if dest.kept { pend = dest.op }
+    else if dest.planned != 0 { pend = inMemory(dest.planned,0) }
     else if dest.op.kind == Settled { pend = inMemory(0,0) }
     else { settle(); pend = inMemory(0,0) }
     place = true
@@ -386,6 +482,7 @@ func update(t: usize, op: str, at: usize) {
     coerce(rhs,t)
     combine(t,op,at,left,t)
     deposit(dest,t)
+    assigned(at,t,op)
 }
 func emitFunction(f: usize) {
     currentFn = f
@@ -404,28 +501,32 @@ func emitFunction(f: usize) {
     peak = 8
     locals = 0
     ndef = 0
+    resultAt = 0
+    tick = 0
+    stashCount = 0
+    callsBefore = calls
+    expandedTokens = 0
+    pointerUsed = false
+    parentFrame = false
     heat = functionHeat()
     entryHeat = heat
+    factCount = 0
+    takenCount = 0
+    if !arm64 && pos != 0 { collectTaken(pos); leadingExits(f) }
     var patchAt: usize = 0
     if arm64 { patchAt = armEnter() }
     else {
-        raw(b"\x55\x48\x89\xe5\x48\x81\xec")
-        patchAt = pc
-        int32(0)
-        raw(b"\x48\x89\x7d\xf8")
+        if shape.exact && !shape.pointer { frame = 0 }
+        patchAt = pc+7
+        enterFrame()
         savedAt = frame
         for r in 3..16 { if ((savedRegs>>r) & 1) != 0 { frame = frame+8 } }
         peak = frame
     }
-    if parallel {
-        if arm64 {
-            arm(0xf9400669)
-            arm(0xeb2963ff) // cmp sp, x9
-            branch(2,trapPC)
-        } else {
-            raw(b"\x49\x3b\x67\x08")
-            branch(2,overflowPC)
-        }
+    if parallel && arm64 {
+        arm(0xf9400669)
+        arm(0xeb2963ff) // cmp sp, x9
+        branch(2,trapPC)
     }
     if !arm64 { eachSaved(false) }
     savedLimit = 0
@@ -435,22 +536,31 @@ func emitFunction(f: usize) {
         if arm64 { armBlock(size,true) }
         else {
             zero(inMemory(7,0),size)
-            if size > 128 { rdi(8) }
+            if size > 128 { blockAddress() }
         }
     }
     loopOrdinal = 0
     for i in 0..tally.len { tally[i] = 0 }
-    countEvent(0,0,decls[d].name)
-    for i in 0..funcs[f].args {
-        let p = formal[f*16+i]
-        bindParameter(p.name,p.ty,0x40000000+p.offset)
+    if arm64 { countEvent(0,0,decls[d].name) }
+    for i in 0..funcs[f].args { bindArgument(f,i) }
+    if !arm64 {
+        enterArguments(f)
+        countEvent(0,0,decls[d].name)
     }
-    if !arm64 { enterRegisters(f) }
     if pos == 0 { runtimeFunction(f) }
     else { body() }
     if reached() { leave() }
     stackEnd[f] = links
+    if shape.exact {
+        overflowStub()
+        if peak > shape.size { misplaced = true }
+        // A call also pushes the return address.
+        stackFrame[f] = shape.size+8
+        ownFrame[f] = shape.size
+        return
+    }
     stackFrame[f] = align(peak,16)+16
+    ownFrame[f] = align(peak,16)
     if arm64 { armPatch(patchAt,9,align(peak,16)) } else { patch(patchAt,align(peak,16),4) }
 }
 func compile() {
@@ -509,12 +619,12 @@ func compile() {
             kernelCall(231)
         }
     }
-    var i: usize = 1
-    while i <= nfunc { function(i); i = i+1 }
-    checkStacks()
+    emitFunctions()
+    if !budgetsHeld { checkStacks() }
     if facting || asserting { measureFacts(1) }
     if !factsOnly && !assertionsHold() { factsRefused() }
     profileNote()
+    proofNote()
     for j in 0..links { fix(linkAt[j],funcs[linkTo[j]].offset) }
     if darwin { finishMachO(darwinTexts()); return }
     if counting { countTable() }
