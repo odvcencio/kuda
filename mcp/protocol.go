@@ -1,7 +1,7 @@
 // Package mcp implements Kuda (δ&)'s zero-dependency Model Context Protocol
 // (MCP 2025-03-26) JSON-RPC 2.0 server over stdio, exposing compiler checking,
 // multi-target building, testing, Acid inspection, formal verification,
-// Arbiter DSL tooling, legacy COBOL/Fortran porting, formatting, stdlib
+// verification, formatting, stdlib
 // resources, and diagnostic documentation to coding agents.
 package mcp
 

@@ -9,7 +9,7 @@ import (
 	"os"
 
 	"github.com/odvcencio/kuda/frontend"
-	"github.com/odvcencio/kuda/std/task"
+	task "github.com/odvcencio/kuda/internal/taskwire"
 )
 
 func compileTaskManifest(path string) (task.Manifest, error) {

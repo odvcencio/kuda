@@ -38,22 +38,12 @@ func run(args []string) int {
 		err = cmdAPI(rest)
 	case "doc":
 		err = cmdDoc(rest)
-	case "arb":
-		exitCode, err = cmdArb(rest)
-	case "eos":
-		exitCode, err = cmdEOS(rest)
 	case "bootstrap":
 		exitCode, err = cmdBootstrap(rest)
 	case "build":
 		err = cmdBuild(rest)
 	case "web-build":
 		err = cmdWebBuild(rest)
-	case "dev":
-		err = cmdDev(rest)
-	case "serve":
-		err = cmdServe(rest)
-	case "scene-render":
-		err = cmdSceneRender(rest)
 	case "run":
 		exitCode, err = cmdRun(rest)
 	case "resume":
@@ -106,8 +96,6 @@ func run(args []string) int {
 		err = cmdAcid(rest)
 	case "emit-c23-parser":
 		err = cmdEmitC23Parser(rest)
-	case "port":
-		exitCode, err = cmdPort(rest)
 	case "version", "--version", "-v":
 		fmt.Printf("kuda %s (Kuda δ& — Delta Andromedae)\n", kudaVersion)
 		if releaseRevision != "" {
@@ -155,14 +143,8 @@ Commands:
                           Verify SLSA v1.0 provenance, optional CycloneDX 1.5 SBOM, and ELF64/Mach-O 64/PE32+/WASM/JS/GoPkg hardening
   web-build --scene3d [-o dir] <project|file.kd>
                           Emit a freestanding scene_frame WASM, ES module and canvas page
-  web-build [-o dir] [--verify] <file.kd|file.kdm>
-                          Emit std/web + std/gfx3d or .kdm Kuda Markup bundle (--verify gates on formal proofs)
-  dev [--addr 127.0.0.1:8080] [--no-verify] [--entry Name] <file.kdm|dir>
-                          Live .kdm dev server with multi-route router, CSRF @action, SSE hot-reload, Nonce CSP L3, & KD6008 overlay
-  serve [--addr 127.0.0.1:8080] [--no-verify] [--entry Name] <file.kdm|dir>
-                          Fail-closed production .kdm HTTP server (Nonce CSP L3, SRI, proof.json, webmcp.json)
-  scene-render [--backend=auto|vulkan|metal|browser|mock] [--width 256] [--height 256] [-o frame.ppm|dir]
-                          Render standalone scene3d on native GPU (Vulkan/Metal) or emit browser /gpu bundle
+  web-build [-o dir] [--verify] <file.kdm>
+                          Emit .kdm Kuda Markup bundle (--verify gates on formal proofs)
   run [--target=bin|native] [--durable] [--journal dir] [--no-cache] <file.kd|-|dir|kuda.toml> [-- args...]
                           Compile via C23 + ftlc -O3 (content-addressed cache) and execute with streaming stdio
   resume [--journal dir] [--inspect] <run_id>
@@ -197,10 +179,6 @@ Commands:
                           Deterministic PBT, static contracts, rfork attenuation, deadlock-freedom, resource budgets, @fsm verification, & TLA+/Lean 4/Mermaid export
   verify [--tla-out dir] [--lean-out dir] [--proof-out path] [--max-states N] [--json] <file.kdm>
                           Formally verify .kdm @island components (DAG, BFS safety, Tarjan liveness, TLA+/Lean 4, .kdmproof.json)
-  arb <compile|verify|eval> <file.arb> [--out-dir dir] [--json]
-                          Compile, formally verify (TLA+/Lean 4), or evaluate Arbiter DSL policies
-  eos <verify|compile> <file.eos> [--vram-budget bytes] [--lean-out file] [--out-dir dir] [--json]
-                          Verify (shapes, VRAM, Lean 4) or 6-target compile Eos inference pipelines (PTX/MSL/SPIR-V/WGSL/C23/GoPkg/WASM32)
   bootstrap --emit-kudac [--source kudac/]
                           Write the pure Kuda compiler and embedded grammar to standard output
   bootstrap [--json] [--keep-dir dir] [--skip-parser-parity]
@@ -221,8 +199,6 @@ Commands:
   acid <file.kd:line>     Inspect inferred signature, uses, Merkle digest, & callers
   emit-c23-parser [-o dir]
                           Generate Stage-2 self-host C23 parser & verify CST parity
-  port <cobol|fortran> [-o dir] [--verify] <file>
-                          Agent-verifiable COBOL/Fortran porting & differential oracle
   version                 Print toolchain version
 `)
 }

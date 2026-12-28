@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/odvcencio/kuda/std/task"
+	task "github.com/odvcencio/kuda/internal/taskwire"
 )
 
 func TestDurableTaskCLI(t *testing.T) {
