@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"github.com/odvcencio/kuda/ir"
-	"github.com/odvcencio/kuda/std/task"
+	task "github.com/odvcencio/kuda/internal/taskwire"
 )
 
 type TaskFinding struct {

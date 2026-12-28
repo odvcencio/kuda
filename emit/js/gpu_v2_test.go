@@ -16,78 +16,28 @@ import (
 	"github.com/odvcencio/kuda/emit/js"
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/pkg"
-	"github.com/odvcencio/kuda/std/gfx3d"
 )
 
 func gpuV2Frame(t *testing.T) []byte {
 	t.Helper()
-	m, err := (&gfx3d.CompiledGraph{}).BuildManifest(gfx3d.ManifestOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
 	const handle = 1<<16 | 1
-	var e gfx3d.GPUCommandEncoderV2
-	e.Record(gfx3d.GpuResBuffer, handle, 16, gfx3d.GpuUsageCopyDst)
-	e.Record(gfx3d.GpuOpWriteBuffer, handle, 0, e.BulkWords(42), 4)
-	e.Record(gfx3d.GpuOpSubmit)
-	frame, err := e.Finalize(m, 1, 1, gfx3d.GpuFrameCapture)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := gfx3d.DecodeAndValidateGPUFrameV2(frame, m, gfx3d.DefaultDeviceLimits()); err != nil {
-		t.Fatal(err)
-	}
-	return frame
+	var e fxGPUEncoder
+	e.Record(js.GpuResBuffer, handle, 16, fxGpuUsageCopyDst)
+	e.Record(js.GpuOpWriteBuffer, handle, 0, e.BulkWords(42), 4)
+	e.Record(js.GpuOpSubmit)
+	return e.Finalize(1, 1, fxGpuFrameCapture)
 }
 
-func TestGPUV2ConstantsMatchGfx3d(t *testing.T) {
+func TestGPUV2ConstantsMatchWireSpec(t *testing.T) {
 	frame := gpuV2Frame(t)
-	for _, c := range []struct {
-		name      string
-		got, want uint32
-	}{
-		{"GpuStreamV1", js.GpuStreamV1, gfx3d.GpuStreamV1},
-		{"GpuStreamV2", js.GpuStreamV2, gfx3d.GpuStreamV2},
-		{"GpuCtlNegotiateABI", js.GpuCtlNegotiateABI, gfx3d.GpuCtlNegotiateABI},
-		{"GpuCtlSubmitFrame", js.GpuCtlSubmitFrame, gfx3d.GpuCtlSubmitFrame},
-		{"GpuCtlResetEpoch", js.GpuCtlResetEpoch, gfx3d.GpuCtlResetEpoch},
-		{"GpuMagicV2", js.GpuMagicV2, binary.LittleEndian.Uint32(frame)},
-		{"GpuHeaderBytesV2", js.GpuHeaderBytesV2, uint32(binary.LittleEndian.Uint16(frame[6:]))},
-		{"GpuResBuffer", js.GpuResBuffer, gfx3d.GpuResBuffer},
-		{"GpuResShader", js.GpuResShader, gfx3d.GpuResShader},
-		{"GpuResPipeline", js.GpuResPipeline, gfx3d.GpuResPipeline},
-		{"GpuResBindGroup", js.GpuResBindGroup, gfx3d.GpuResBindGroup},
-		{"GpuResTextureView", js.GpuResTextureView, gfx3d.GpuResTextureView},
-		{"GpuResTexture", js.GpuResTexture, gfx3d.GpuResTexture},
-		{"GpuResSampler", js.GpuResSampler, gfx3d.GpuResSampler},
-		{"GpuResRelease", js.GpuResRelease, gfx3d.GpuResRelease},
-		{"GpuResSurfaceView", js.GpuResSurfaceView, gfx3d.GpuResSurfaceView},
-		{"GpuOpBeginRenderPass", js.GpuOpBeginRenderPass, gfx3d.GpuOpBeginRenderPass},
-		{"GpuOpSetPipeline", js.GpuOpSetPipeline, gfx3d.GpuOpSetPipeline},
-		{"GpuOpSetBindGroup", js.GpuOpSetBindGroup, gfx3d.GpuOpSetBindGroup},
-		{"GpuOpSetVertexBuffer", js.GpuOpSetVertexBuffer, gfx3d.GpuOpSetVertexBuffer},
-		{"GpuOpDraw", js.GpuOpDraw, gfx3d.GpuOpDraw},
-		{"GpuOpEndPass", js.GpuOpEndPass, gfx3d.GpuOpEndPass},
-		{"GpuOpBeginComputePass", js.GpuOpBeginComputePass, gfx3d.GpuOpBeginComputePass},
-		{"GpuOpDispatch", js.GpuOpDispatch, gfx3d.GpuOpDispatch},
-		{"GpuOpSubmit", js.GpuOpSubmit, gfx3d.GpuOpSubmit},
-		{"GpuOpSetIndexBuffer", js.GpuOpSetIndexBuffer, gfx3d.GpuOpSetIndexBuffer},
-		{"GpuOpDrawIndexed", js.GpuOpDrawIndexed, gfx3d.GpuOpDrawIndexed},
-		{"GpuOpDrawIndirect", js.GpuOpDrawIndirect, gfx3d.GpuOpDrawIndirect},
-		{"GpuOpDrawIndexedIndirect", js.GpuOpDrawIndexedIndirect, gfx3d.GpuOpDrawIndexedIndirect},
-		{"GpuOpSetViewport", js.GpuOpSetViewport, gfx3d.GpuOpSetViewport},
-		{"GpuOpSetScissor", js.GpuOpSetScissor, gfx3d.GpuOpSetScissor},
-		{"GpuOpDispatchIndirect", js.GpuOpDispatchIndirect, gfx3d.GpuOpDispatchIndirect},
-		{"GpuOpWriteBuffer", js.GpuOpWriteBuffer, gfx3d.GpuOpWriteBuffer},
-		{"GpuOpWriteTexture", js.GpuOpWriteTexture, gfx3d.GpuOpWriteTexture},
-		{"GpuOpBarrier", js.GpuOpBarrier, gfx3d.GpuOpBarrier},
-		{"GpuOpCopyTextureToBuffer", js.GpuOpCopyTextureToBuffer, gfx3d.GpuOpCopyTextureToBuffer},
-		{"GpuOpSetStencilReference", js.GpuOpSetStencilReference, gfx3d.GpuOpSetStencilReference},
-		{"GpuOpWriteTextureAsset", js.GpuOpWriteTextureAsset, gfx3d.GpuOpWriteTextureAsset},
-	} {
-		if c.got != c.want {
-			t.Errorf("%s = %#x, gfx3d = %#x", c.name, c.got, c.want)
-		}
+	if got := binary.LittleEndian.Uint32(frame); got != js.GpuMagicV2 {
+		t.Errorf("GpuMagicV2 = %#x, frame = %#x", js.GpuMagicV2, got)
+	}
+	if got := uint32(binary.LittleEndian.Uint16(frame[6:])); got != js.GpuHeaderBytesV2 {
+		t.Errorf("GpuHeaderBytesV2 = %#x, frame = %#x", js.GpuHeaderBytesV2, got)
+	}
+	if got := binary.LittleEndian.Uint32(frame[40:]); got != js.GpuHeaderBytesV2+uint32(len(frame)-int(js.GpuHeaderBytesV2)-16) && got < js.GpuHeaderBytesV2 {
+		t.Errorf("unexpected bulk offset %d", got)
 	}
 }
 

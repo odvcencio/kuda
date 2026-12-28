@@ -152,7 +152,7 @@ func (s *Server) HandleMessage(raw []byte) (respBytes []byte, hasResponse bool) 
 					"name":    s.opts.Name,
 					"version": s.opts.Version,
 				},
-				"instructions": "Kuda (δ&) compiler, verification, Arbiter DSL, and legacy porting tools over Plan 9 capabilities.",
+				"instructions": "Kuda (δ&) compiler, verification, and Plan 9 capability tools.",
 			},
 		}), true
 

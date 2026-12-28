@@ -15,8 +15,6 @@ import (
 
 	"github.com/odvcencio/gotreesitter/overlay"
 	"github.com/odvcencio/kuda/check"
-	"github.com/odvcencio/kuda/dsl/arbiter"
-	"github.com/odvcencio/kuda/dsl/eos"
 	"github.com/odvcencio/kuda/emit/c23"
 	"github.com/odvcencio/kuda/emit/gopkg"
 	emitjs "github.com/odvcencio/kuda/emit/js"
@@ -26,7 +24,6 @@ import (
 	"github.com/odvcencio/kuda/internal/apidoc"
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/kdm"
-	"github.com/odvcencio/kuda/legacy"
 	"github.com/odvcencio/kuda/lint"
 	"github.com/odvcencio/kuda/pkg"
 	"github.com/odvcencio/kuda/verify"
@@ -96,21 +93,6 @@ func (s *Server) registerTools() {
 		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"max_states":{"type":"integer","minimum":1},"include_artifacts":{"type":"boolean","description":"Include full TLA+, TLC .cfg, Lean 4 source, and canonical .kdmproof.json text"},"bind_wasm":{"type":"boolean","description":"Compile freestanding .wasm and bind WasmSHA256 + WasmSRI into each proof receipt"}}}`,
 		s.toolKDMVerify,
 	)
-	s.addTool("kuda_arb_verify",
-		"Verify an Arbiter (.arb) policy for TLA+ expert-session quiescence/safety and Lean 4 contradiction-freedom.",
-		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"emit_tla_dir":{"type":"string"},"emit_lean_dir":{"type":"string"}}}`,
-		s.toolArbVerify,
-	)
-	s.addTool("kuda_arb_compile",
-		"Compile an Arbiter (.arb) policy to native C23 (ftlc), CGO_ENABLED=0 GoPkg, and freestanding wasm32 (< 4 KiB).",
-		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"out_dir":{"type":"string"},"skip_c23_binary":{"type":"boolean"},"pure_go_only":{"type":"boolean"}}}`,
-		s.toolArbCompile,
-	)
-	s.addTool("kuda_eos_verify",
-		"Parse, statically verify (shapes, quantization alignment, MoE top_k, VRAM/KV budgets), validate Lean 4 proofs, and optionally 6-target compile an Eos (.eos) pipeline.",
-		`{"type":"object","properties":{"path":{"type":"string","description":"Path to an .eos file"},"source":{"type":"string","description":"Inline Eos (.eos) pipeline source"},"filename":{"type":"string","description":"Virtual filename for inline source (default pipeline.eos)"},"vram_budget_bytes":{"type":"integer","minimum":1,"description":"Optional VRAM budget override in bytes"},"compile_all":{"type":"boolean","description":"Also run eos.CompileAll and return 6-target byte sizes and MLL receipt"},"include_lean":{"type":"boolean","description":"Include generated Lean 4 theorem source text"}}}`,
-		s.toolEOSVerify,
-	)
 	s.addTool("kuda_lint",
 		"Run Kuda AST/IR lint checks and architectural Watch-Out guards (KD7001-KD7004, KD7010-KD7014) on .kd source, .kdm source, a file/directory path, or the repository root.",
 		`{"type":"object","required":["mode"],"properties":{"mode":{"type":"string","enum":["kd","kdm","path","arch"],"description":"Lint mode: kd source, kdm source, file/directory path, or repo Watch-Out audit (arch)"},"filename":{"type":"string","description":"Virtual filename for kd/kdm mode (default input.kd or input.kdm)"},"source":{"type":"string","description":"Inline .kd or .kdm source for kd/kdm mode"},"path":{"type":"string","description":"File or directory path for path mode, or repo root for arch mode"},"strict":{"type":"boolean","description":"Fail passed when warnings are present"},"check_arch":{"type":"boolean","description":"Enable repository-level Watch-Out checks in path mode (default true)"}}}`,
@@ -140,11 +122,6 @@ func (s *Server) registerTools() {
 		"Derive deterministic least-privilege Kubernetes or CellPool YAML manifests from Kuda (.kd) source, its IR receipt, and an optional kuda.lock envelope (fails closed with KD4306 on /unsafe/* unless allow_unsafe is true).",
 		`{"type":"object","required":["source"],"properties":{"source":{"type":"string","description":"Kuda (.kd) source code"},"filename":{"type":"string","description":"Virtual filename for diagnostics (default main.kd)"},"name":{"type":"string","description":"Optional Kubernetes resource base name"},"namespace":{"type":"string","description":"Optional Kubernetes namespace (default default)"},"image":{"type":"string","description":"Optional container image reference"},"runtime_class":{"type":"string","description":"Optional Kubernetes runtimeClassName (e.g. cells)"},"replicas":{"type":"integer","minimum":1,"description":"Desired replica count (default 1)"},"emit_cell_pool":{"type":"boolean","description":"Emit a CellPool CRD instead of a Deployment"},"expose_port":{"type":"integer","minimum":1,"maximum":65535,"description":"Optional TCP Service port to expose"},"allow_unsafe":{"type":"boolean","description":"Allow /unsafe/* capabilities (otherwise fails closed with KD4306)"},"lock_toml":{"type":"string","description":"Optional kuda.lock TOML content for supply-chain provenance"}}}`,
 		s.toolK8sEmit,
-	)
-	s.addTool("kuda_port_legacy",
-		"Port COBOL or Fortran source to Kuda (.kd) + zero-alloc C23 with optional differential oracle verification and Lean 4 .port-receipt.json.",
-		`{"type":"object","required":["language"],"properties":{"language":{"type":"string","enum":["cobol","fortran"]},"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"verify":{"type":"boolean"},"num_cases":{"type":"integer"}}}`,
-		s.toolPortLegacy,
 	)
 	s.addTool("kuda_explain_error",
 		"Look up documentation, examples, and remediation steps for a Kuda diagnostic code (e.g. KD3003, KD4201).",
@@ -1114,238 +1091,6 @@ func (s *Server) toolKDMVerify(raw json.RawMessage) ToolCallResult {
 	}, false)
 }
 
-func (s *Server) toolArbVerify(raw json.RawMessage) ToolCallResult {
-	var in struct {
-		Path        string `json:"path"`
-		Source      string `json:"source"`
-		Filename    string `json:"filename"`
-		EmitTLADir  string `json:"emit_tla_dir"`
-		EmitLeanDir string `json:"emit_lean_dir"`
-	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &in); err != nil {
-			return errorToolResult("invalid arguments: " + err.Error())
-		}
-	}
-	if in.Filename == "" {
-		in.Filename = "policy.arb"
-	}
-	filename, src, err := s.readInput(in.Path, in.Source, in.Filename)
-	if err != nil {
-		return errorToolResult(err.Error())
-	}
-	pol, diags, err := arbiter.Parse(filename, src)
-	if err != nil {
-		return jsonTextResult(map[string]any{
-			"ok":          false,
-			"error":       err.Error(),
-			"diagnostics": diags,
-		}, true)
-	}
-	proof, err := arbiter.VerifyPolicy(pol, arbiter.VerifyOptions{
-		EmitTLADir:  s.resolvePath(in.EmitTLADir),
-		EmitLeanDir: s.resolvePath(in.EmitLeanDir),
-	})
-	if err != nil {
-		return errorToolResult(err.Error())
-	}
-	return jsonTextResult(map[string]any{
-		"ok":    proof.OK(),
-		"proof": proof,
-	}, false)
-}
-
-func (s *Server) toolArbCompile(raw json.RawMessage) ToolCallResult {
-	var in struct {
-		Path          string `json:"path"`
-		Source        string `json:"source"`
-		Filename      string `json:"filename"`
-		OutDir        string `json:"out_dir"`
-		SkipC23Binary bool   `json:"skip_c23_binary"`
-		PureGoOnly    bool   `json:"pure_go_only"`
-	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &in); err != nil {
-			return errorToolResult("invalid arguments: " + err.Error())
-		}
-	}
-	if in.Filename == "" {
-		in.Filename = "policy.arb"
-	}
-	filename, src, err := s.readInput(in.Path, in.Source, in.Filename)
-	if err != nil {
-		return errorToolResult(err.Error())
-	}
-	pol, diags, err := arbiter.Parse(filename, src)
-	if err != nil {
-		return jsonTextResult(map[string]any{
-			"ok":          false,
-			"error":       err.Error(),
-			"diagnostics": diags,
-		}, true)
-	}
-	outDir := in.OutDir
-	if outDir != "" {
-		outDir = s.resolvePath(outDir)
-	}
-	bundle, err := arbiter.CompileAll(context.Background(), pol, arbiter.CompileOptions{
-		OutDir:        outDir,
-		FTLCPath:      s.opts.FTLCPath,
-		SkipC23Binary: in.SkipC23Binary,
-		PureGoOnly:    in.PureGoOnly,
-	})
-	if err != nil {
-		return errorToolResult(err.Error())
-	}
-	return jsonTextResult(map[string]any{
-		"ok":             true,
-		"policy":         pol.Name,
-		"c23_sha256":     bundle.C23SHA256,
-		"c23_zero_alloc": bundle.C23ZeroAlloc,
-		"c23_bin_bytes":  bundle.C23BinBytes,
-		"wasm_raw_bytes": bundle.WasmRawBytes,
-		"wasm_gz_bytes":  bundle.WasmGzBytes,
-		"gopkg_result":   bundle.GoPkgResult,
-	}, false)
-}
-
-func (s *Server) toolEOSVerify(raw json.RawMessage) ToolCallResult {
-	var in struct {
-		Path            string `json:"path"`
-		Source          string `json:"source"`
-		Filename        string `json:"filename"`
-		VRAMBudgetBytes int64  `json:"vram_budget_bytes"`
-		CompileAll      bool   `json:"compile_all"`
-		IncludeLean     bool   `json:"include_lean"`
-	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &in); err != nil {
-			return errorToolResult("invalid arguments: " + err.Error())
-		}
-	}
-	if in.Filename == "" {
-		in.Filename = "pipeline.eos"
-	}
-	filename, src, err := s.readInput(in.Path, in.Source, in.Filename)
-	if err != nil {
-		return errorToolResult(err.Error())
-	}
-	prog, diags, perr := eos.ParseString(filename, string(src))
-	if perr != nil {
-		errs := []string{perr.Error()}
-		for _, d := range diags {
-			errs = append(errs, d.Error())
-		}
-		return jsonTextResult(map[string]any{
-			"verified":    false,
-			"errors":      errs,
-			"diagnostics": diags,
-		}, true)
-	}
-	budget := eos.BudgetOptions{
-		MaxVRAMBytes: in.VRAMBudgetBytes,
-	}
-	mem, err := eos.EstimateMemory(prog, nil, budget)
-	if err != nil {
-		return errorToolResult(err.Error())
-	}
-	proof, err := eos.VerifyGraph(prog, nil, eos.VerifyOptions{Budget: budget})
-	if err != nil {
-		return errorToolResult(err.Error())
-	}
-	leanValid, leanReason := kdm.ValidateLeanCST(proof.LeanSource)
-	pipelines := make([]map[string]any, 0, len(prog.Pipelines))
-	for _, p := range prog.Pipelines {
-		params := make([]string, 0, len(p.Params))
-		for _, pp := range p.Params {
-			params = append(params, pp.Name+": "+pp.Type.String())
-		}
-		rets := make([]string, 0, len(p.Returns))
-		for _, r := range p.Returns {
-			if r.Name != "" {
-				rets = append(rets, r.Name+": "+r.Type.String())
-			} else {
-				rets = append(rets, r.Type.String())
-			}
-		}
-		pipelines = append(pipelines, map[string]any{
-			"name":    p.Name,
-			"params":  params,
-			"returns": rets,
-		})
-	}
-	seenErr := make(map[string]bool)
-	errs := make([]string, 0)
-	addErr := func(msg string) {
-		msg = strings.TrimSpace(msg)
-		if msg == "" || seenErr[msg] {
-			return
-		}
-		seenErr[msg] = true
-		errs = append(errs, msg)
-	}
-	for _, v := range mem.Violations {
-		addErr(v)
-	}
-	for _, sc := range proof.Shapes {
-		if !sc.OK {
-			if sc.Reason != "" {
-				addErr(sc.Reason)
-			} else {
-				addErr(fmt.Sprintf("%s failed (%s: %s)", sc.Kind, sc.Subject, sc.Formula))
-			}
-		}
-	}
-	resp := map[string]any{
-		"verified":           proof.OK,
-		"program":            prog.Name,
-		"filename":           filename,
-		"pipelines":          pipelines,
-		"vram_estimate":      mem,
-		"shapes":             proof.Shapes,
-		"lean_theorem_count": proof.LeanTheoremCount,
-		"lean_sha256":        proof.LeanSHA256,
-		"lean_cst_valid":     leanValid,
-		"errors":             errs,
-	}
-	if !leanValid && leanReason != "" {
-		resp["lean_cst_error"] = leanReason
-	}
-	if in.IncludeLean {
-		resp["lean_source"] = proof.LeanSource
-	}
-	if in.CompileAll {
-		bundle, cerr := eos.CompileAll(context.Background(), prog, eos.CompileOptions{
-			FTLCPath: s.opts.FTLCPath,
-			Budget:   budget,
-		})
-		if cerr != nil {
-			return errorToolResult(cerr.Error())
-		}
-		var gopkgBytes int
-		for _, b := range bundle.GoPkgFiles {
-			gopkgBytes += len(b)
-		}
-		resp["targets"] = map[string]any{
-			"ptx_target":          bundle.PTXTarget,
-			"cuda_ptx_bytes":      len(bundle.PTX),
-			"metal_msl_bytes":     len(bundle.MSL),
-			"vulkan_glsl_bytes":   len(bundle.GLSL450),
-			"webgpu_wgsl_bytes":   len(bundle.WGSL),
-			"webgl2_gather_bytes": len(bundle.WebGL2Gather.FragmentShader),
-			"c23_source_bytes":    len(bundle.C23Source),
-			"c23_bin_bytes":       bundle.C23BinBytes,
-			"c23_zero_alloc":      bundle.C23ZeroAlloc,
-			"gopkg_bytes":         gopkgBytes,
-			"gopkg_files":         len(bundle.GoPkgFiles),
-			"wasm32_bytes":        bundle.WasmRawBytes,
-			"wasm32_gzip_bytes":   bundle.WasmGzBytes,
-		}
-		resp["mll_receipt"] = bundle.MLLReceipt
-	}
-	return jsonTextResult(resp, false)
-}
-
 func (s *Server) toolLint(raw json.RawMessage) ToolCallResult {
 	var in struct {
 		Mode      string `json:"mode"`
@@ -1433,60 +1178,6 @@ func (s *Server) toolLint(raw json.RawMessage) ToolCallResult {
 		"passed":        rep.Passed,
 		"findings":      findings,
 	}, false)
-}
-
-func (s *Server) toolPortLegacy(raw json.RawMessage) ToolCallResult {
-	var in struct {
-		Language string `json:"language"`
-		Path     string `json:"path"`
-		Source   string `json:"source"`
-		Filename string `json:"filename"`
-		Verify   bool   `json:"verify"`
-		NumCases int    `json:"num_cases"`
-	}
-	if err := json.Unmarshal(raw, &in); err != nil {
-		return errorToolResult("invalid arguments: " + err.Error())
-	}
-	lang, ok := legacy.ParseLanguage(in.Language)
-	if !ok {
-		return errorToolResult(fmt.Sprintf("unsupported language %q (expected cobol or fortran)", in.Language))
-	}
-	defaultExt := "legacy.cob"
-	if lang == legacy.LanguageFortran {
-		defaultExt = "legacy.f90"
-	}
-	if in.Filename == "" {
-		in.Filename = defaultExt
-	}
-	filename, src, err := s.readInput(in.Path, in.Source, in.Filename)
-	if err != nil {
-		return errorToolResult(err.Error())
-	}
-	res, err := legacy.PortSource(lang, filename, src, legacy.PortOptions{
-		FTLCPath: s.opts.FTLCPath,
-	})
-	if err != nil {
-		return errorToolResult(err.Error())
-	}
-	out := map[string]any{
-		"language":    res.Language,
-		"unit_name":   res.UnitName,
-		"kuda_source": res.KudaSource,
-		"c23_source":  res.C23Source,
-		"receipt":     res.Receipt,
-	}
-	if in.Verify {
-		vSum, vErr := legacy.VerifyPort(res, legacy.VerifyOptions{
-			NumCases: in.NumCases,
-			FTLCPath: s.opts.FTLCPath,
-		})
-		if vErr != nil {
-			out["verify_error"] = vErr.Error()
-		} else {
-			out["verify_summary"] = vSum
-		}
-	}
-	return jsonTextResult(out, false)
 }
 
 func (s *Server) toolExplainError(raw json.RawMessage) ToolCallResult {

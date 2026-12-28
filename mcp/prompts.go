@@ -5,14 +5,6 @@ import "fmt"
 func listPrompts() []PromptDef {
 	return []PromptDef{
 		{
-			Name:        "port-cobol-to-kuda",
-			Description: "Structured workflow to migrate a COBOL program to Kuda (@wire + Dec128) with differential oracle & Lean 4 monetary conservation receipts.",
-			Arguments: []PromptArg{
-				{Name: "path", Description: "Path to the COBOL (.cob/.cbl) source file", Required: true},
-				{Name: "rounding", Description: "Rounding mode (half_up or half_even)", Required: false},
-			},
-		},
-		{
 			Name:        "write-verified-cell",
 			Description: "Guide for authoring a zero-alloc, least-privilege Kuda Tier-1 cell program with @wire structs, arena memory, and formal verify blocks.",
 			Arguments: []PromptArg{
@@ -40,33 +32,6 @@ func listPrompts() []PromptDef {
 
 func getPrompt(name string, args map[string]string) (string, []PromptMessage, error) {
 	switch name {
-	case "port-cobol-to-kuda":
-		p := args["path"]
-		if p == "" {
-			return "", nil, fmt.Errorf("prompt %q requires argument %q", name, "path")
-		}
-		rounding := args["rounding"]
-		if rounding == "" {
-			rounding = "half_up"
-		}
-		return "Port COBOL program to Kuda with oracle and Lean 4 receipts",
-			[]PromptMessage{
-				{
-					Role: "user",
-					Content: ContentBlock{
-						Type: "text",
-						Text: fmt.Sprintf(
-							"Port COBOL source %s to Kuda (.kd):\n"+
-								"1. Call `kuda_port_legacy` with language=\"cobol\", path=%q, verify=true, num_cases=1200.\n"+
-								"2. Inspect the generated @wire(size=N) record layout, Dec128 scale/rounding (%s), and ON SIZE ERROR branches.\n"+
-								"3. Verify the sealed Lean 4 conservation theorem in `.port-receipt.json` has zero drift.\n"+
-								"4. Format the resulting .kd file via `kuda_fmt` and run `kuda_check` until diag_count == 0.",
-							p, p, rounding,
-						),
-					},
-				},
-			}, nil
-
 	case "write-verified-cell":
 		purpose := args["purpose"]
 		if purpose == "" {

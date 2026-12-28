@@ -11,8 +11,6 @@ import (
 
 	"github.com/odvcencio/kuda/attest"
 	"github.com/odvcencio/kuda/emit/js"
-	"github.com/odvcencio/kuda/std/gfx3d"
-	"github.com/odvcencio/kuda/std/web"
 )
 
 // Run the shipped ES modules without npm, network access or a browser binary.
@@ -57,17 +55,11 @@ func TestBrowserRuntime(t *testing.T) {
 	if !bytes.Contains(gpu, []byte("export function decodeKGPU(")) || !bytes.Contains(gpu, []byte("export function createGPUPlayer(")) {
 		t.Fatal("gpu.js must export decodeKGPU and createGPUPlayer")
 	}
-	packet, err := web.EncodePatchMailbox("$level", 9, []web.PatchOp{
-		{Kind: web.PatchSetText, Path: "level", Text: "4"},
-		{Kind: web.PatchSetText, Path: "scale/0", Text: "40"},
+	packet := fxEncodePatchMailbox("$level", 9, []fxPatchOp{
+		{kind: fxPatchSetText, path: "level", text: "4"},
+		{kind: fxPatchSetText, path: "scale/0", text: "40"},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	dangerous, err := web.EncodePatchMailbox("level", 10, []web.PatchOp{{Kind: web.PatchSetAttr, AttrName: "onclick", Text: "unsafe()"}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	dangerous := fxEncodePatchMailbox("level", 10, []fxPatchOp{{kind: fxPatchSetAttr, attrName: "onclick", text: "unsafe()"}})
 	meshFrame, _, _, meshAsset := buildMeshV2Fixtures(t)
 	for path, data := range map[string][]byte{
 		"runtime.mjs": core,
@@ -338,10 +330,6 @@ func buildMeshV2Fixtures(t *testing.T) ([]byte, []byte, []byte, [32]byte) {
 	} {
 		binary.LittleEndian.PutUint32(digest[i*4:], w)
 	}
-	manifest, err := (&gfx3d.CompiledGraph{}).BuildManifest(gfx3d.ManifestOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
 	stampDigest := func(b []byte) {
 		copy(b[64:96], digest[:])
 		clear(b[56:60])
@@ -356,97 +344,42 @@ func buildMeshV2Fixtures(t *testing.T) ([]byte, []byte, []byte, [32]byte) {
 		hTex    = uint32(1<<16 | 6)
 		hSurf   = uint32(1<<16 | 7)
 	)
-	var e gfx3d.GPUCommandEncoderV2
+	var e fxGPUEncoder
 	shader := []byte("@vertex fn vs64() {} @fragment fn fs() {}")
-	if err := e.Record(gfx3d.GpuResShader, hShader, 0, e.Bulk(shader), uint32(len(shader))); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Record(gfx3d.GpuResPipeline, hPipe1, 0, hShader, (1<<8)|64); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Record(gfx3d.GpuResPipeline, hPipe2, 0, hShader, (2<<8)|80); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Record(gfx3d.GpuResBuffer, hVBuf, 96, 32); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Record(gfx3d.GpuResBuffer, hIBuf, 16, gfx3d.GpuUsageIndex); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Record(gfx3d.GpuResTexture, hTex, 2, 2, 1, gfx3d.GpuFormatRGBA8, gfx3d.GpuTextureCopyDst|gfx3d.GpuTextureBinding, 1, 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Record(gfx3d.GpuResSurfaceView, hSurf); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Record(gfx3d.GpuOpWriteTextureAsset, hTex, 25, 2, 2); err != nil {
-		t.Fatal(err)
-	}
-	colorOff := e.BulkWords(hSurf, 0, gfx3d.GpuLoadClear, gfx3d.GpuStoreStore, 0, 0, 0, 0x3f800000)
-	if err := e.Record(gfx3d.GpuOpBeginRenderPass, 1, 1, colorOff, 0, 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Record(gfx3d.GpuOpSetPipeline, hPipe1); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Record(gfx3d.GpuOpSetVertexBuffer, 0, hVBuf, 0, 96); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Record(gfx3d.GpuOpSetIndexBuffer, hIBuf, gfx3d.GpuIndexUint16, 0, 12); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Record(gfx3d.GpuOpDrawIndexed, 6, 2, 1, 0, 3); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Record(gfx3d.GpuOpSetPipeline, hPipe2); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Record(gfx3d.GpuOpDraw, 3, 1, 2, 4); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Record(gfx3d.GpuOpEndPass); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Record(gfx3d.GpuOpSubmit); err != nil {
-		t.Fatal(err)
-	}
-	frame, err := e.Finalize(manifest, 1, 1, gfx3d.GpuFrameSurface)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e.Record(js.GpuResShader, hShader, 0, e.Bulk(shader), uint32(len(shader)))
+	e.Record(js.GpuResPipeline, hPipe1, 0, hShader, (1<<8)|64)
+	e.Record(js.GpuResPipeline, hPipe2, 0, hShader, (2<<8)|80)
+	e.Record(js.GpuResBuffer, hVBuf, 96, 32)
+	e.Record(js.GpuResBuffer, hIBuf, 16, fxGpuUsageIndex)
+	e.Record(js.GpuResTexture, hTex, 2, 2, 1, fxGpuFormatRGBA8, fxGpuTextureCopyDst|fxGpuTextureBinding, 1, 1)
+	e.Record(js.GpuResSurfaceView, hSurf)
+	e.Record(js.GpuOpWriteTextureAsset, hTex, 25, 2, 2)
+	colorOff := e.BulkWords(hSurf, 0, fxGpuLoadClear, fxGpuStoreStore, 0, 0, 0, 0x3f800000)
+	e.Record(js.GpuOpBeginRenderPass, 1, 1, colorOff, 0, 1)
+	e.Record(js.GpuOpSetPipeline, hPipe1)
+	e.Record(js.GpuOpSetVertexBuffer, 0, hVBuf, 0, 96)
+	e.Record(js.GpuOpSetIndexBuffer, hIBuf, fxGpuIndexUint16, 0, 12)
+	e.Record(js.GpuOpDrawIndexed, 6, 2, 1, 0, 3)
+	e.Record(js.GpuOpSetPipeline, hPipe2)
+	e.Record(js.GpuOpDraw, 3, 1, 2, 4)
+	e.Record(js.GpuOpEndPass)
+	e.Record(js.GpuOpSubmit)
+	frame := e.Finalize(1, 1, fxGpuFrameSurface)
 	stampDigest(frame)
 	// Also build an invalid-profile frame (profile 3) with a valid CRC.
-	var badEnc gfx3d.GPUCommandEncoderV2
-	if err := badEnc.Record(gfx3d.GpuResShader, hShader, 0, badEnc.Bulk(shader), uint32(len(shader))); err != nil {
-		t.Fatal(err)
-	}
-	if err := badEnc.Record(gfx3d.GpuResPipeline, hPipe1, 0, hShader, (3<<8)|64); err != nil {
-		t.Fatal(err)
-	}
-	if err := badEnc.Record(gfx3d.GpuOpSubmit); err != nil {
-		t.Fatal(err)
-	}
-	badProfile, err := badEnc.Finalize(manifest, 2, 1, gfx3d.GpuFrameCapture)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var badEnc fxGPUEncoder
+	badEnc.Record(js.GpuResShader, hShader, 0, badEnc.Bulk(shader), uint32(len(shader)))
+	badEnc.Record(js.GpuResPipeline, hPipe1, 0, hShader, (3<<8)|64)
+	badEnc.Record(js.GpuOpSubmit)
+	badProfile := badEnc.Finalize(2, 1, fxGpuFrameCapture)
 	stampDigest(badProfile)
 	// Also build a frame with an inline texture upload (op 49) to confirm asset rejection.
-	var inlineEnc gfx3d.GPUCommandEncoderV2
-	if err := inlineEnc.Record(gfx3d.GpuResTexture, hTex, 1, 1, 1, gfx3d.GpuFormatRGBA8, gfx3d.GpuTextureCopyDst|gfx3d.GpuTextureBinding, 1, 1); err != nil {
-		t.Fatal(err)
-	}
+	var inlineEnc fxGPUEncoder
+	inlineEnc.Record(js.GpuResTexture, hTex, 1, 1, 1, fxGpuFormatRGBA8, fxGpuTextureCopyDst|fxGpuTextureBinding, 1, 1)
 	pix := []byte{255, 255, 255, 255}
-	if err := inlineEnc.Record(gfx3d.GpuOpWriteTexture, hTex, 0, 0, 1, 1, 4, 1, inlineEnc.Bulk(pix), uint32(len(pix))); err != nil {
-		t.Fatal(err)
-	}
-	if err := inlineEnc.Record(gfx3d.GpuOpSubmit); err != nil {
-		t.Fatal(err)
-	}
-	inlineFrame, err := inlineEnc.Finalize(manifest, 1, 1, gfx3d.GpuFrameCapture)
-	if err != nil {
-		t.Fatal(err)
-	}
+	inlineEnc.Record(js.GpuOpWriteTexture, hTex, 0, 0, 1, 1, 4, 1, inlineEnc.Bulk(pix), uint32(len(pix)))
+	inlineEnc.Record(js.GpuOpSubmit)
+	inlineFrame := inlineEnc.Finalize(1, 1, fxGpuFrameCapture)
 	stampDigest(inlineFrame)
 
 	return frame, badProfile, inlineFrame, digest

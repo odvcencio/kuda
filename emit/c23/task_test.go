@@ -14,7 +14,7 @@ import (
 	"github.com/odvcencio/kuda/emit/c23"
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/ir"
-	"github.com/odvcencio/kuda/std/task"
+	task "github.com/odvcencio/kuda/internal/taskwire"
 )
 
 func taskBinary(t *testing.T, source string) string {

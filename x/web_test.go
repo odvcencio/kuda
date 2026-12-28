@@ -2,6 +2,7 @@ package x_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +13,6 @@ import (
 	"github.com/odvcencio/kuda/emit/wasm32"
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/pkg"
-	"github.com/odvcencio/kuda/std/web"
 )
 
 func TestWebPrimitives(t *testing.T) {
@@ -76,9 +76,28 @@ process.stdout.write(Buffer.from(x.memory.buffer,131072,n));`
 			if err != nil {
 				t.Fatalf("%v: %s", err, got)
 			}
-			want, err := web.EncodePatchMailbox("app", 42, []web.PatchOp{{Kind: web.PatchSetText, Text: "Hello"}})
-			if err != nil || !bytes.Equal(got, want) {
-				t.Fatalf("GSXM: %v got %x want %x", err, got, want)
+			var body []byte
+			put := func(s string) {
+				body = binary.LittleEndian.AppendUint32(body, uint32(len(s)))
+				body = append(body, s...)
+			}
+			put("app")
+			body = binary.LittleEndian.AppendUint32(body, 1)
+			body = append(body, 0) // SetText
+			put("")
+			put("")
+			put("Hello")
+			put("")
+			body = binary.LittleEndian.AppendUint32(body, 0)
+			want := make([]byte, 24+len(body))
+			binary.LittleEndian.PutUint32(want[0:], 0x4d585347)
+			binary.LittleEndian.PutUint32(want[4:], 0x00030001)
+			binary.LittleEndian.PutUint32(want[8:], 42)
+			binary.LittleEndian.PutUint32(want[12:], uint32(len(body)))
+			binary.LittleEndian.PutUint32(want[20:], 1)
+			copy(want[24:], body)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("GSXM: got %x want %x", got, want)
 			}
 		})
 	}

@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/odvcencio/kuda/std/task"
+	task "github.com/odvcencio/kuda/internal/taskwire"
 )
 
 type durableRun struct {

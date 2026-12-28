@@ -91,7 +91,7 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 		t.Fatalf("protocolVersion mismatch: %+v", initRes)
 	}
 
-	// Verify all 22 tools expose valid JSON Schema objects.
+	// Verify all 20 tools expose valid JSON Schema objects.
 	var toolsResp RPCResponse
 	if err := json.Unmarshal([]byte(lines[2]), &toolsResp); err != nil {
 		t.Fatal(err)
@@ -103,8 +103,8 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 	if err := json.Unmarshal(toolsBytes, &toolList); err != nil {
 		t.Fatal(err)
 	}
-	if len(toolList.Tools) != 24 {
-		t.Fatalf("expected 24 registered tools, got %d", len(toolList.Tools))
+	if len(toolList.Tools) != 20 {
+		t.Fatalf("expected 20 registered tools, got %d", len(toolList.Tools))
 	}
 	seenTools := make(map[string]bool, len(toolList.Tools))
 	for _, td := range toolList.Tools {
@@ -183,7 +183,6 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 		Name      string            `json:"name"`
 		Arguments map[string]string `json:"arguments"`
 	}{
-		{"port-cobol-to-kuda", map[string]string{"path": "ledger.cob", "rounding": "half_even"}},
 		{"write-verified-cell", map[string]string{"purpose": "hash packets"}},
 		{"audit-capabilities", map[string]string{"target": "examples/hello_cell.kd"}},
 		{"build-kdm-page", map[string]string{"purpose": "counter dashboard", "interactive": "true"}},
@@ -295,56 +294,6 @@ test "pair math" {
 	}))
 	if tr.IsError || ver["ok"] != true || ver["lean_file"] == "" {
 		t.Fatalf("unexpected kuda_verify result: %+v", ver)
-	}
-
-	// 7. kuda_arb_verify & kuda_arb_compile
-	const arbPolicy = `policy demo_gate {
-    feature tx from "payments" {
-        amount: decimal<currency>
-        risk: number
-    }
-    rule deny_high priority 100 {
-        when { tx.amount > $1000.00 and tx.risk >= 80 }
-        then deny { reason: "high_risk" }
-    }
-    rule allow_ok priority 10 {
-        when { tx.amount <= $1000.00 }
-        then allow { reason: "ok" }
-    }
-}
-`
-	tr, arbV := decodeToolJSON(t, callRPC(t, srv, 9, "tools/call", map[string]any{
-		"name":      "kuda_arb_verify",
-		"arguments": map[string]any{"source": arbPolicy, "filename": "demo_gate.arb"},
-	}))
-	if tr.IsError || arbV["ok"] != true {
-		t.Fatalf("unexpected kuda_arb_verify result: %+v", arbV)
-	}
-	tr, arbC := decodeToolJSON(t, callRPC(t, srv, 10, "tools/call", map[string]any{
-		"name":      "kuda_arb_compile",
-		"arguments": map[string]any{"source": arbPolicy, "skip_c23_binary": true, "pure_go_only": true},
-	}))
-	if tr.IsError || arbC["ok"] != true || arbC["wasm_raw_bytes"].(float64) == 0 {
-		t.Fatalf("unexpected kuda_arb_compile result: %+v", arbC)
-	}
-
-	// 8. kuda_port_legacy (COBOL)
-	const cobolSrc = `       IDENTIFICATION DIVISION.
-       PROGRAM-ID. LEDGER01.
-       DATA DIVISION.
-       WORKING-STORAGE SECTION.
-       01 WS-BAL PIC S9(7)V99 COMP-3 VALUE 100.00.
-       01 WS-AMT PIC S9(7)V99 COMP-3 VALUE 25.00.
-       PROCEDURE DIVISION.
-           ADD WS-AMT TO WS-BAL.
-           STOP RUN.
-`
-	tr, portRes := decodeToolJSON(t, callRPC(t, srv, 11, "tools/call", map[string]any{
-		"name":      "kuda_port_legacy",
-		"arguments": map[string]any{"language": "cobol", "source": cobolSrc, "filename": "ledger01.cob"},
-	}))
-	if tr.IsError || !strings.Contains(fmt.Sprint(portRes["kuda_source"]), "Dec128") {
-		t.Fatalf("unexpected kuda_port_legacy result: %+v (err=%v)", portRes, tr.IsError)
 	}
 
 	// 9. Injected kuda_explain_error & kuda_doctor
@@ -552,71 +501,6 @@ component Bad() {
 		if !strings.Contains(badJSON, want) {
 			t.Fatalf("expected counterexample trace to contain %q, got: %s", want, badJSON)
 		}
-	}
-
-	// 14. kuda_eos_verify: clean pipeline with compile_all + include_lean, VRAM oversubscription caught, and syntax error.
-	const sampleEOS = `
-@budget(vram = 64MiB)
-param docs: q4[64, 128] @weight("weights/docs") @frozen
-param proj: q8[128, 128] @weight("weights/proj") @frozen
-
-pipeline score(query: f16[128]) -> f32[64] {
-    let norm_q = rms_norm(query, proj, 1e-5)
-    let scores = cosine(norm_q, docs)
-    return scores
-}
-`
-	tr, eosOK := decodeToolJSON(t, callRPC(t, srv, 220, "tools/call", map[string]any{
-		"name": "kuda_eos_verify",
-		"arguments": map[string]any{
-			"source":            sampleEOS,
-			"filename":          "score.eos",
-			"vram_budget_bytes": 67108864,
-			"compile_all":       true,
-			"include_lean":      true,
-		},
-	}))
-	if tr.IsError || eosOK["verified"] != true || eosOK["lean_cst_valid"] != true {
-		t.Fatalf("expected verified=true and lean_cst_valid=true from kuda_eos_verify, got %+v (err=%v)", eosOK, tr.IsError)
-	}
-	if eosOK["lean_theorem_count"].(float64) <= 0 || !strings.Contains(fmt.Sprint(eosOK["lean_source"]), "theorem") {
-		t.Fatalf("expected non-empty Lean 4 theorems from kuda_eos_verify, got %+v", eosOK)
-	}
-	if len(eosOK["pipelines"].([]any)) != 1 || len(eosOK["errors"].([]any)) != 0 {
-		t.Fatalf("unexpected pipelines/errors from kuda_eos_verify: %+v", eosOK)
-	}
-	vramEst := eosOK["vram_estimate"].(map[string]any)
-	if vramEst["total_bytes"].(float64) <= 0 || vramEst["within_budget"] != true {
-		t.Fatalf("unexpected vram_estimate: %+v", vramEst)
-	}
-	tgts := eosOK["targets"].(map[string]any)
-	for _, k := range []string{"cuda_ptx_bytes", "metal_msl_bytes", "vulkan_glsl_bytes", "webgpu_wgsl_bytes", "webgl2_gather_bytes", "c23_source_bytes", "gopkg_bytes", "wasm32_bytes"} {
-		if tgts[k].(float64) <= 0 {
-			t.Fatalf("expected %s > 0 in kuda_eos_verify compile_all output, got %+v", k, tgts)
-		}
-	}
-
-	tr, eosOver := decodeToolJSON(t, callRPC(t, srv, 221, "tools/call", map[string]any{
-		"name": "kuda_eos_verify",
-		"arguments": map[string]any{
-			"source":            sampleEOS,
-			"filename":          "score.eos",
-			"vram_budget_bytes": 1024,
-		},
-	}))
-	if tr.IsError || eosOver["verified"] != false {
-		t.Fatalf("expected verified=false on VRAM oversubscription, got %+v (err=%v)", eosOver, tr.IsError)
-	}
-	if !strings.Contains(strings.ToLower(fmt.Sprint(eosOver["errors"])), "vram") {
-		t.Fatalf("expected VRAM violation error, got %+v", eosOver["errors"])
-	}
-
-	tr, eosBad := decodeToolJSON(t, callRPC(t, srv, 222, "tools/call", map[string]any{
-		"name":      "kuda_eos_verify",
-		"arguments": map[string]any{"source": "pipeline broken( {\n", "filename": "broken.eos"},
-	}))
-	if !tr.IsError || eosBad["verified"] != false {
-		t.Fatalf("expected parse error result on malformed .eos, got %+v (err=%v)", eosBad, tr.IsError)
 	}
 
 	// 15. kuda_lint: Watch-Outs KD7001/KD7003/KD7004 negative + clean, .kdm, path, and repo arch audit.
