@@ -243,9 +243,10 @@ app/main.kd:3:13: KD2415 at byte 42: not supported by the native compiler yet: t
 ~~~
 
 The code says that the compiler lacks the form. It does not say that the
-program is wrong. Examples are closures, traits, `type` aliases, tuples,
+program is wrong. Examples are closures, function values, tuples,
 `if` as a value, iterator methods, `par for`, an integer constant such as
-`4 * 2`, and the forms listed under "Typed errors". For a form that the
+`4 * 2`, and the forms listed under "Typed errors" and under "What generic
+code cannot use yet". For a form that the
 compiler cannot name, the message gives the token at which it stopped.
 
 ### Match patterns and lines that start with an operator
@@ -2317,9 +2318,9 @@ The following libraries load when imported. Both `import std.wire` and
 `import "std/wire"` select the bundled library. A project can use its own
 `wire` package when it does not also import `std.wire`.
 
-- `std.core`, `std.decimal`, `std.http`, `std.json`, `std.math`, `std.math3d`
-- `std.path`, `std.plan9`, `std.sci`, `std.space`, `std.task`, `std.time`
-- `std.wire`
+- `std.collections`, `std.core`, `std.decimal`, `std.http`, `std.json`
+- `std.math`, `std.math3d`, `std.path`, `std.plan9`, `std.pqc`, `std.sci`
+- `std.space`, `std.task`, `std.time`, `std.wire`
 - `x.media`, `x.netplay`, `x.slides`, `x.textlayout`, `x.web`
 
 Run a sample of each new library from the unpacked archive.
@@ -2331,7 +2332,50 @@ Run a sample of each new library from the unpacked archive.
 
 This smoke test exercises selected functions. Some APIs require language
 features outside the standalone compiler's current subset. In particular,
-`std.collections` and `x.scene3d` are still unavailable.
+`x.scene3d` is still unavailable.
+
+`std.collections` has maps, sets, vectors, rings, heaps and lists over memory
+that the caller provides. This program counts words:
+
+~~~kuda
+import std.collections
+
+func main() uses /io/stdout:wo, /io/stderr:wo {
+    var slots: [64]collections.MapSlot<str, u64>
+    var counts: collections.Map<str, u64>
+    counts.Init(slots[..])
+    let words: [4]str = ["to", "be", "or", "to"]
+    for w in words {
+        if !counts.Put(w, (counts.Get(w) ?? 0) + 1) { eprintln("full") }
+    }
+    println("{} different, to: {}", counts.Len(), counts.Get("to") ?? 0)
+}
+~~~
+
+A key is an integer, a `str` or an enum with an `impl` of
+`collections.TableKey`. A struct cannot be a key, because the map compares keys
+with `==`. A program that uses another type as the key stops at its first call
+of a map function:
+
+~~~text
+app.kd:7 near '(': KD2802 type bool does not satisfy trait bound TableKey (in stdlib/collections.kd:221)
+~~~
+
+One suite runs a program for each type of the module and compares the output
+with that of the Go-based compiler.
+
+```sh
+./bin/kuda run scripts/test_kudac_collections.kd -- ./bin/kuda
+```
+
+`std.pqc` has SHA3-256, SHAKE256 and the reductions and transforms of ML-KEM.
+Two things are different from the Go-based toolchain:
+
+- `IvF64Add`, `IvF64Sub` and `IvF64Mul` do not build. They need the literal
+  `1.0e-300`, and this compiler reads decimal exponents up to 18.
+- `@constant_time` has no effect in `check` and `build`. This compiler does not
+  verify that the machine code takes the same time for each secret. Do not rely
+  on it for secret keys.
 
 `std.space` gives positions, directions, transforms and colours a type that
 names their space, so a call that mixes two spaces does not build. Its suite
@@ -2360,7 +2404,7 @@ another package name.
 
 ## Generic types and functions
 
-A struct takes at most two type parameters and a function at most four. A
+A struct takes at most two parameters and a function at most four. A
 parameter does not have to appear in a field. "Phantom type parameters" in
 section 5.1 of `docs/SPEC.md` explains when that is useful.
 
@@ -2386,6 +2430,120 @@ Put the generic struct before the numbers in a parameter list. On Linux/amd64,
 a number that comes before the argument that settles the type arguments costs
 one extra store and load per call. A method has no such cost, because its
 receiver comes first.
+
+### Const parameters
+
+A parameter `const N: usize` stands for a number. An array length can use it,
+alone or with `+`, `-`, `*`, `/`, `%` and parentheses, and code can read it like
+a constant.
+
+~~~kuda
+const Rows: usize = 8
+
+struct Grid<T, const N: usize> { cells: [N * 2]T, count: usize }
+
+func (g: &Grid<T, N>) Room() -> usize { return N * 2 }
+func Same<const N: usize>(a: &[N]i32, b: &[N]i32) -> bool {
+    for i in 0..N { if a[i] != b[i] { return false } }
+    return true
+}
+
+var small: Grid<u8, 3>
+var large: Grid<u8, Rows>
+~~~
+
+The argument is a number, a constant or a const parameter. Each number gives a
+separate type, so a `Grid<u8, 3>` cannot go where a `Grid<u8, 4>` is expected.
+`@requires(N >= 1)` before the struct is checked for each type: another number
+stops the build with `KD2906`. A length of 0 or below, a negative constant and a
+number that does not fit the type of the parameter stop it with `KD2902`. A type
+in the place of a number, or a number in the place of a type, stops it with
+`KD2901`.
+
+Two structs can have one name if they take a different number of parameters, as
+`Ring<T>` and `Ring<T, N>` do in `std.collections`. Give their methods different
+names.
+
+### Traits and impl blocks
+
+A trait names methods. An `impl` block gives these methods for one type, which
+can be a struct, an enum, a number type, `bool` or `str`. A bound such as
+`T: Area` accepts the types that have an `impl`, and the function can then call
+the methods.
+
+~~~kuda
+trait Area { func Area(self: &Self) -> i64 }
+
+struct Rect { w: i64, h: i64 }
+
+impl Area for Rect { func Area(self: &Rect) -> i64 { return self.w * self.h } }
+impl Area for i64 { func Area(self: &i64) -> i64 { return *self } }
+
+func Total<T: Area>(items: []T) -> i64 {
+    var sum: i64 = 0
+    for i in 0..items.len { sum = sum + items[i].Area() }
+    return sum
+}
+~~~
+
+- A call goes directly to the method of the type. There is no table at run time,
+  and a trait adds no bytes to a value.
+- `T: Area + Named` asks for two traits. `trait Shape: Area` asks for an `impl`
+  of `Area` for each type that has one of `Shape`.
+- A trait or a type from another package works, as in
+  `impl collections.TableKey for Color`.
+- If a type has its own method with the same name, a call uses that one.
+
+| Message | Cause |
+|---|---|
+| `KD2801` | The `impl` block lacks a method of the trait |
+| `KD2802 type P does not satisfy trait bound Area` | A type argument without an `impl`. The message shows the first call that needs it |
+| `KD2803` | Two `impl` blocks of one trait for one type, or a call that can mean the method of two traits |
+| `KD2805` | A method whose parameters or result differ from the trait |
+
+### Type aliases
+
+`type Table = collections.Map<str, u32>` gives a type a second name. Both names
+mean the same type. An alias that leads back to itself stops the build with
+`KD2504`.
+
+### The bytes of a value
+
+A generic container can copy a value of any type as bytes. `(&x) as *u8` gives a
+pointer to the first byte of `x`. An index into this pointer is checked against
+the size of `x`, so a wrong index stops the program with status 70. It used to
+stop for every index above 0.
+
+~~~kuda
+func Store<T>(value: T, out: []mut u8) {
+    let p = (&value) as *u8
+    for i in 0..@sizeof(T) { out[i] = p[i] }
+}
+~~~
+
+The pointer keeps this size in a `let`. In a `var`, a field, a parameter or a
+result it is a plain `*u8`, whose only valid index is 0.
+
+`@at(Header, buffer)` reads and writes the start of an array of bytes as a
+`Header`. The array must be a variable and at least as large as `Header`
+(`KD2015`). A slice in its place gets `KD2415`.
+
+### What generic code cannot use yet
+
+Each of these stops the build with `KD2415` and its own text:
+
+- a struct with three or more parameters
+- a trait with type parameters, a trait method with type parameters, a method
+  body in a trait, and a trait function without `self`
+- `impl<T>`, and an `impl` block without a trait
+- a bound that no package declares, such as `T: Eq`
+- `type Items<T> = []T`
+- an `impl` for `u64` and another one for `usize` with different methods. These
+  are one type in this compiler, and so are `i64` and `isize`. Two `impl` blocks
+  with the same methods, as in `std.collections`, are accepted.
+
+`Grid<u8, {Rows + 1}>` gets `KD1001` in a declaration of a variable. Give the
+sum a name with a `const` that holds the number. `dyn` gets `KD1001` as well.
 
 ## Constants and float output
 

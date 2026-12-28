@@ -67,6 +67,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `import std.collections` works in programs built by the self-hosted compiler. The maps, sets, vectors, rings, heaps, slabs and lists of the module print the same as with the Go-based compiler in the 16 programs for it in `scripts/test_kudac_collections.kd`. The self-hosted compiler used to stop with `KD2415` at the first trait. For this it now builds these forms, which `kuda check` used to accept and `kuda build` refused with `KD2415`. See "Generic types and functions" in `kudac/standalone/README.md`.
+  - `trait` and `impl Trait for Type` for structs, enums, numbers, `bool` and `str`, and bounds such as `T: Area + Named`. A call goes directly to the method of the type. A type argument without an `impl` stops the build with `KD2802`, and the message names the type and the trait: `type bool does not satisfy trait bound TableKey`.
+  - `const` parameters, as in `struct Ring<T, const N: usize>`, with a number, a constant or another const parameter as the argument. `@requires(N >= 1)` on a struct is checked for each type (`KD2906`).
+  - Two structs with one name and a different number of parameters.
+  - `type Table = collections.Map<str, u32>`, the type `isize`, and `@at(T, buffer)` on an array of bytes.
+  - Not included: a method body in a trait, traits, trait methods, `impl` blocks and aliases with type parameters, and `impl` blocks for `u64` and `usize` with different methods. Each stops the build with `KD2415` and its own text.
+- `import std.pqc` works in programs built by the self-hosted compiler, except for `IvF64Add`, `IvF64Sub` and `IvF64Mul`, which stop the build with `KD2415`. The compiler does not verify `@constant_time`.
 - `@realtime(max_stack = 4KiB, alloc = 0)` before a function is verified by the self-hosted `kuda check`, `build`, `run`, `test` and `facts`. The function and everything that it can call must fit the stack, take no memory from an arena, make no blocking system call and use no channel, `par`, `alt`, network call or `os.exit`. The attribute used to be ignored, so a program that breaks its own promise used to build and now stops. See "Verify a realtime function" in `kudac/standalone/README.md`.
   - The message names the function and the calls from it to the cause: `KD3405 mix is @realtime but can block in the system call write: mix -> log -> system.printText`. `KD8003` reports the stack in bytes, or a recursive call.
   - `KD3406` reports an attribute that the compiler cannot verify, such as `@realtime(deadline = 2ms)` or `alloc = 4KiB`.
@@ -153,6 +160,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kuda check` in the self-hosted compiler no longer reports `KD3210` for `fail r.err` with `Errno` in the set, or for `fail` with an enum from another package. `kuda test` no longer reports `KD3202` for `?` on a typed result in a `test` block.
 - Package-level text, bytes and float constants and variables in the self-hosted compiler now hold their value. Before, `const greeting: str = "hello"` crashed the program when it was printed, `const greeting = "hello"` read as `0`, `const half: f64 = 0.5` held the integer `5`, and `const magic: []u8 = b"KUDA"` did not build. See "Constants and float output" in `kudac/standalone/README.md`.
 - `println` and the other print calls in the self-hosted compiler now write a float as its whole part and six decimal places, the format of the Go-based compiler. Before, they wrote the 64 bits of the float as an integer: `println(0.5)` printed `4602678819172646912`.
+- A method call on a number or an enum value that is not in a variable, such as `five().twice()` or `Color.Green.name()` for a method with a `&` receiver, works in programs built by the self-hosted compiler. The program used to stop with a memory fault.
+- In programs built by the self-hosted compiler, `p[i]` with `let p = (&x) as *u8` reaches every byte of `x`. Every index above 0 used to stop the program with status 70. An index at or above the size of `x` still does.
 
 ## [0.14.0] - 2026-12-27
 

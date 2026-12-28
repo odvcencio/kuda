@@ -25,6 +25,9 @@ const (
     Global: usize = 22
     Constant: usize = 23
     Optional: usize = 24
+    Trait: usize = 25
+    Alias: usize = 26
+    Count: usize = 27
 )
 struct Type {
     kind: usize,
@@ -104,6 +107,7 @@ func primitive(s: str) -> usize {
     if s == "void" { return Void }
     if s == "f32" { return F32 }
     if s == "f64" { return F64 }
+    if s == "isize" { return I64 }
     return 0
 }
 func initTypes() {
@@ -129,9 +133,10 @@ func newType(kind: usize) -> usize {
     types[ntype].size = 8
     return ntype
 }
-func compound(kind: usize, base: usize, n: usize) -> usize {
+func compound(kind: usize, held: usize, n: usize) -> usize {
+    let base = unspanned(held)
     for i in 14..ntype+1 {
-        if types[i].kind == kind && types[i].elem == base && types[i].length == n { return i }
+        if types[i].kind == kind && types[i].elem == base && types[i].length == n && types[i].fields == 0 { return i }
     }
     let id = newType(kind)
     types[id].elem = base
@@ -144,6 +149,34 @@ func compound(kind: usize, base: usize, n: usize) -> usize {
     }
     if kind == Result || kind == Optional { types[id].size = 8+align(types[base].size,8) }
     return id
+}
+// A pointer from a cast such as `(&x) as *u8` covers the value that it was
+// made from. Its type is a reference type that also counts the elements in
+// that value, and an index is checked against that number. Only a `let`
+// keeps the count: a type argument, a field or a `var` holds a plain
+// reference, whose index can only be 0.
+func spanning(from: usize, to: usize) -> usize {
+    if types[from].kind != Ref || types[to].kind != Ref { return to }
+    let each = types[types[to].elem].size
+    if each == 0 { return to }
+    let n = spanned(from)*types[types[from].elem].size/each
+    if n < 2 { return to }
+    for i in 14..ntype+1 {
+        if types[i].kind == Ref && types[i].elem == types[to].elem && types[i].length == types[to].length && types[i].fields == n { return i }
+    }
+    let t = newType(Ref)
+    types[t].elem = types[to].elem
+    types[t].length = types[to].length
+    types[t].fields = n
+    return t
+}
+func spanned(t: usize) -> usize {
+    if types[t].kind == Ref && types[t].fields != 0 { return types[t].fields }
+    return 1
+}
+func unspanned(t: usize) -> usize {
+    if types[t].kind != Ref || types[t].fields == 0 { return t }
+    return compound(Ref,types[t].elem,types[t].length)
 }
 func refType(to: usize, writes: bool) -> usize {
     if writes { return compound(Ref,to,1) }
@@ -186,6 +219,11 @@ func declare(k: usize, name: usize, receiver: usize) -> usize {
             if decls[prior].ns == namespace && decls[prior].receiver == 0 && tokens[decls[prior].name].word == text && ((k == Function) == (decls[prior].kind == Function)) {
                 // A runtime function for macOS replaces the one in system.kd.
                 if darwin && namespace == systemNS && tokens[decls[prior].name].unit == darwinUnit { return hiddenDecl(k,name) }
+                // Generic structs can share a name if their parameter counts differ.
+                if k == Record && decls[prior].kind == Record && decls[prior].start != 0 && tokens[name+1].word == "<" && parameterCount(name+2) != parameterCount(decls[prior].start) {
+                    prior = decls[prior].chain
+                    continue
+                }
                 errorAt(name,"KD2001 duplicate declaration")
             }
             prior = decls[prior].chain
@@ -280,14 +318,10 @@ func readType() -> usize {
             let writes = take("mut")
             return sliceType(readType(),writes)
         }
-        var length: usize = 0
-        if tokens[pos].kind == 2 { length = number(word()); pos = pos+1 }
-        else {
-            let d = lookup(namespace,ident())
-            if d == 0 { errorAt(pos-1,join("KD2002 undefined name: ",tokens[pos-1].word,"")) }
-            if decls[d].kind != Constant { errorAt(pos-1,"an array length that is not a number or a constant") }
-            length = decls[d].address
-        }
+        let at = pos
+        usedParameter = false
+        let length = dimension()
+        if length == 0 && usedParameter { errorAt(at,"KD2902 the array length is 0 for these const parameters") }
         need("]")
         return compound(Array,readType(),length)
     }
@@ -302,10 +336,13 @@ func readType() -> usize {
     let k = primitive(name)
     if k != 0 { return k }
     for i in 0..nparam {
-        if name == tokens[typeParam[i]].word { return binding[i] }
+        if name != tokens[typeParam[i]].word { continue }
+        if types[binding[i]].kind == Count { errorAt(start,join("KD2901 ",name," is a number, not a type")) }
+        return binding[i]
     }
     let d = qualified(namespace,name)
     if d == 0 && name == "ErrorTrace" { errorAt(start,"ErrorTrace and .context()") }
+    if decls[d].kind == Alias { return aliased(d) }
     if decls[d].kind != Record && decls[d].kind != Enum {
         // The checker knows a name without a package, so the language has it.
         if pos == start+1 { errorAt(start,join("the type ",name,"")) }
@@ -380,16 +417,21 @@ func field(t: usize, s: str) -> usize {
 // bindings while resolving a nested record.
 var genericFirst: [16384]usize
 var genericSecond: [16384]usize
-func recordType(d: usize) -> usize {
-    let params = decls[d].start
+func recordType(named: usize) -> usize {
+    let at = pos-1
+    let d = arity(named,argumentCount(pos))
+    let first = decls[d].start
+    let second = recordParameter(d,1)
     need("<")
-    let a = readType()
+    let a = readArgument(first)
     var b: usize = 0
-    if tokens[params+1].word == "," { need(","); b = readType() }
+    if second != 0 { need(","); b = readArgument(second) }
     closeTypes()
     for i in 14..ntype+1 {
         if types[i].decl == d && genericFirst[i] == a && genericSecond[i] == b { return i }
     }
+    let args: [2]usize = [a,b]
+    checkBounds(first,decls[d].ns,args[..],at)
     let t = newType(Record)
     types[t].decl = d
     types[t].alignment = 0
@@ -404,8 +446,9 @@ func recordType(d: usize) -> usize {
     if b != 0 { nparam = 2 }
     binding[0] = a
     binding[1] = b
-    typeParam[0] = params
-    typeParam[1] = params+2
+    typeParam[0] = parameterName(first)
+    typeParam[1] = parameterName(second)
+    if types[a].kind == Count || types[b].kind == Count { checkRequires(d,at) }
     layout(d,t)
     nparam = n
     binding[0] = oldA

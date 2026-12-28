@@ -1,0 +1,1605 @@
+#!/usr/bin/env -S kuda run
+
+// std.collections in the package compiler, and what it needs: generic structs,
+// const parameters, traits, impl blocks and type aliases. Supply the standalone
+// compiler. One program for each type of the library uses each of its public
+// functions. The expected text is the output of the Go-based compiler for the
+// same file, unless a comment gives another source.
+var pool: [1048576]u8
+var used: usize
+var output: [65536]u8
+var outputSize: usize
+var compiler: str
+var folder: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a { pool[start + i] = c }
+    for i, c in b { pool[start + a.len + i] = c }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str { return cat(folder, cat("/", name)) }
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+
+func text() -> str { return output[0..outputSize].as_str() }
+
+func contains(s: str, part: str) -> bool {
+    var i: usize = 0
+    while i + part.len <= s.len {
+        if s[i..i + part.len] == part { return true }
+        i = i + 1
+    }
+    return false
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func check(source: str) -> i32 uses /proc:exec {
+    let args: [5]str = ["-i", "PATH=", compiler, "check", source]
+    return run("/usr/bin/env", args)
+}
+
+func build(source: str) -> i32 uses /proc:exec, /fs:rw {
+    let out = path("program")
+    fs.unlink(out)
+    let args: [7]str = ["-i", "PATH=", compiler, "build", "-o", out, source]
+    return run("/usr/bin/env", args)
+}
+
+func expect(name: str, args: []str, status: i32, want: str) -> bool uses /proc:exec, /io/stderr:wo {
+    let rc = run(path("program"), args)
+    if rc == status && text() == want { return true }
+    eprintln("FAIL {}: status {}, expected {}; output [{}], expected [{}]", name, rc, status, text(), want)
+    return false
+}
+
+func compiled(name: str, source: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("program.kd")
+    if !save(src, source) { return false }
+    if check(src) != 0 { eprintln("FAIL checking {}\n{}", name, text()); return false }
+    if build(src) != 0 { eprintln("FAIL building {}\n{}", name, text()); return false }
+    return true
+}
+
+func works(name: str, source: str, status: i32, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let empty: [0]str = []
+    return compiled(name, source) && expect(name, empty[..], status, want)
+}
+
+func stops(name: str, src: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let rc = build(src)
+    if rc > 0 && contains(text(), want) && !fs.exists(path("program")) { return true }
+    eprintln("FAIL {}: status {}, expected a build error with [{}], got [{}]", name, rc, want, text())
+    return false
+}
+
+// A language error: check and build must both report the code.
+func wrong(name: str, source: str, code: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("program.kd")
+    if !save(src, source) { return false }
+    if check(src) != 1 || !contains(text(), code) {
+        eprintln("FAIL {}: check did not report {}: [{}]", name, code, text())
+        return false
+    }
+    return stops(name, src, code)
+}
+
+// A rule of the package compiler. check runs that compiler too, so both
+// commands print the code and the reason.
+func both(name: str, src: str, code: str, reason: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    if check(src) != 1 || !contains(text(), cat(code, " at byte ")) || !contains(text(), reason) {
+        eprintln("FAIL {}: check did not report {} {}: [{}]", name, code, reason, text())
+        return false
+    }
+    return stops(name, src, code) && stops(name, src, reason)
+}
+
+func refused(name: str, source: str, code: str, reason: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("program.kd")
+    return save(src, source) && both(name, src, code, reason)
+}
+
+// A form that the package compiler does not support yet.
+func unbuilt(name: str, source: str, form: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    return refused(name, source, "KD2415", cat("not supported by the native compiler yet: ", form))
+}
+
+// Build and run a program that prints the given lines.
+func prints(name: str, source: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !works(name, source, 0, cat(want, "\n")) { return false }
+    println("PASS {}", name)
+    return true
+}
+
+func maps() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        func show(m: &collections.Map<u64, u64>) uses /io/stdout:wo {
+            println("len {} count {} tombstones {}", m.Len(), m.count, m.tombstones)
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            var slots: [8]collections.MapSlot<u64, u64>
+            var m: collections.Map<u64, u64>
+            m.Init(slots[..])
+            show(&m)
+            println("empty {} {} {}", m.Has(0), m.Get(0) ?? 99, m.Delete(0))
+            for i in 0..8 { println("put {}", m.Put((i as u64) * 8, (i as u64) + 100)) }
+            println("full {} overwrite {}", m.Put(1000, 1), m.Put(16, 7))
+            show(&m)
+            println("get {} {} {}", m.Get(16) ?? 0, m.Get(56) ?? 0, m.Get(57) ?? 0)
+            println("delete {} {}", m.Delete(8), m.Delete(8))
+            show(&m)
+            println("reuse {} {}", m.Put(1000, 5), m.Get(1000) ?? 0)
+            println("wide {}", m.Get(56) ?? 0)
+            show(&m)
+            // The same table through the functions.
+            let at = collections.TableFind(&m, 24)
+            println("find {} {}", at < m.slots.len, m.slots[at].value)
+            println("missing {}", collections.TableFind(&m, 25) == m.slots.len)
+            println("state {} {}", collections.TableGet(&m, 24).state, collections.TableGet(&m, 25).state)
+            println("table {} {}", collections.TableDelete(&mut m, 24), collections.TablePut(&mut m, 24, 3))
+            println("value {}", collections.TableGet(&m, 24).value)
+            var two: [2]collections.MapSlot<u64, u64>
+            collections.TableInit(&mut m, two[..])
+            show(&m)
+            println("two {} {} {}", m.Put(18446744073709551615, 1), m.Put(4294967296, 2), m.Put(3, 3))
+            println("two {} {}", m.Get(18446744073709551615) ?? 0, m.Get(4294967296) ?? 0)
+            var zero: [1]collections.MapSlot<u64, u64>
+            m.Init(zero[0..0])
+            println("none {} {} {}", m.Put(1, 1), m.Has(1), m.Delete(1))
+            return 0
+        }
+        """
+    return prints("Map: insert, overwrite, look up, delete and a full table", source, """
+        len 0 count 0 tombstones 0
+        empty false 99 false
+        put true
+        put true
+        put true
+        put true
+        put true
+        put true
+        put true
+        put true
+        full false overwrite true
+        len 8 count 8 tombstones 0
+        get 7 107 0
+        delete true false
+        len 7 count 7 tombstones 1
+        reuse true 5
+        wide 107
+        len 8 count 8 tombstones 0
+        find true 103
+        missing true
+        state 1 0
+        table true true
+        value 3
+        len 0 count 0 tombstones 0
+        two true true false
+        two 1 2
+        none false false false
+        """)
+}
+
+func keys() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        struct Point { x: i32, y: i32 }
+
+        func bytes() -> bool {
+            var slots: [16]collections.MapSlot<u8, i32>
+            var m: collections.Map<u8, i32>
+            m.Init(slots[..])
+            for i in 0..16 { if !m.Put((i * 17) as u8, i as i32) { return false } }
+            for i in 0..16 { if (m.Get((i * 17) as u8) ?? -1) != i as i32 { return false } }
+            return !m.Put(1, 0) && !m.Has(1)
+        }
+        func negative() -> bool {
+            var slots: [5]collections.MapSlot<i32, Point>
+            var m: collections.Map<i32, Point>
+            m.Init(slots[..])
+            let far = Point.{ x: -1, y: 2 }
+            if !m.Put(-7, far) || !m.Put(7, Point.{ x: 3, y: 4 }) || !m.Put(-2147483648, far) { return false }
+            let p = m.Get(-7) ?? Point.{ x: 0, y: 0 }
+            let q = m.Get(7) ?? Point.{ x: 0, y: 0 }
+            return p.x == -1 && p.y == 2 && q.x == 3 && q.y == 4 && m.Has(-2147483648) && !m.Has(-8)
+        }
+        func sizes() -> bool {
+            var slots: [4]collections.MapSlot<usize, usize>
+            var m: collections.Map<usize, usize>
+            m.Init(slots[..])
+            for i in 0..4 { if !m.Put(i * 1000000007, i) { return false } }
+            return (m.Get(3000000021) ?? 0) == 3 && m.Len() == 4
+        }
+        func narrow() -> bool {
+            var a: [3]collections.MapSlot<i8, bool>
+            var m: collections.Map<i8, bool>
+            m.Init(a[..])
+            if !m.Put(-1, true) || !m.Put(1, false) { return false }
+            var b: [3]collections.MapSlot<u16, u8>
+            var n: collections.Map<u16, u8>
+            n.Init(b[..])
+            if !n.Put(65535, 9) { return false }
+            var c: [3]collections.MapSlot<i16, i64>
+            var o: collections.Map<i16, i64>
+            o.Init(c[..])
+            if !o.Put(-32768, -5) { return false }
+            var d: [3]collections.MapSlot<u32, u32>
+            var p: collections.Map<u32, u32>
+            p.Init(d[..])
+            if !p.Put(4294967295, 6) { return false }
+            var e: [3]collections.MapSlot<i64, u16>
+            var q: collections.Map<i64, u16>
+            q.Init(e[..])
+            if !q.Put(-9223372036854775807, 8) { return false }
+            return (m.Get(-1) ?? false) && !(m.Get(1) ?? true) && (n.Get(65535) ?? 0) == 9 && (o.Get(-32768) ?? 0) == -5 && (p.Get(4294967295) ?? 0) == 6 && (q.Get(-9223372036854775807) ?? 0) == 8
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("u8 {}", bytes())
+            println("i32 {}", negative())
+            println("usize {}", sizes())
+            println("narrow {}", narrow())
+            // Two instances of one struct in one program.
+            var words: [4]collections.MapSlot<str, i32>
+            var m: collections.Map<str, i32>
+            m.Init(words[..])
+            var numbers: [4]collections.MapSlot<u64, u64>
+            var n: collections.Map<u64, u64>
+            n.Init(numbers[..])
+            let keys: [4]str = ["north", "south", "", "north"]
+            for i, w in keys {
+                println("{} {} {}", w, m.Put(w, i as i32), n.Put(w.len as u64, i as u64))
+            }
+            println("{} {} {} {}", m.Len(), m.Get("north") ?? -1, m.Get("") ?? -1, m.Get("nort") ?? -1)
+            println("{} {} {} {}", n.Len(), n.Get(5) ?? 99, n.Get(0) ?? 99, n.Get(4) ?? 99)
+            println("{} {} {}", m.Delete("south"), m.Has("south"), m.Has("north"))
+            println("{}", @sizeof(collections.MapSlot<str, i32>))
+            return 0
+        }
+        """
+    return prints("Map: a key of each integer type and str, and two instances in one program", source, """
+        u8 true
+        i32 true
+        usize true
+        narrow true
+        north true true
+        south true true
+         true true
+        north true true
+        3 3 2 -1
+        2 3 2 99
+        true false true
+        24
+        """)
+}
+
+func ownKey() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        enum Color { Red, Green, Blue }
+        impl collections.TableKey for Color {
+            func table_bits(self: &Color) -> u64 { return (*self) as u64 }
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var slots: [4]collections.MapSlot<Color, i32>
+            var m: collections.Map<Color, i32>
+            m.Init(slots[..])
+            println("{} {} {}", m.Put(Color.Blue, 3), m.Has(Color.Blue), m.Has(Color.Red))
+            println("{} {}", m.Get(Color.Blue) ?? -1, m.Get(Color.Green) ?? -1)
+            return 0
+        }
+        """
+    return prints("Map: an enum of the program as the key", source, """
+        true true false
+        3 -1
+        """)
+}
+
+func sets() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        func main() -> i32 uses /io/stdout:wo {
+            var slots: [4]collections.MapSlot<str, u8>
+            var s: collections.Set<str>
+            s.Init(slots[..])
+            println("{} {} {}", s.Len(), s.Has("a"), s.Delete("a"))
+            println("{} {} {}", s.Insert("a"), s.Insert("b"), s.Insert("a"))
+            println("{} {} {}", s.Len(), s.Has("a"), s.Has("c"))
+            println("{} {} {}", s.Insert("c"), s.Insert("d"), s.Insert("e"))
+            println("{} {} {}", s.Delete("b"), s.Has("b"), s.Insert("e"))
+            println("{}", s.Len())
+            var rows: [3]collections.MapSlot<i32, u8>
+            var t: collections.Set<i32>
+            collections.SetInit(&mut t, rows[..])
+            println("{} {}", collections.SetInsert(&mut t, -1), collections.SetInsert(&mut t, -1))
+            println("{} {}", collections.SetHas(&t, -1), collections.SetHas(&t, 1))
+            println("{} {} {}", collections.SetDelete(&mut t, -1), collections.SetHas(&t, -1), t.Len())
+            return 0
+        }
+        """
+    return prints("Set", source, """
+        0 false false
+        true true true
+        2 true false
+        true true false
+        true false true
+        4
+        true true
+        true false
+        true false 0
+        """)
+}
+
+func ordered() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        func list(m: &collections.OrderedMap<str, i64>) uses /io/stdout:wo {
+            for i in 0..m.Len() {
+                let row = m.At(i)
+                print("{}={} ", row.key, row.value)
+            }
+            println("| {}", m.Len())
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var slots: [5]collections.MapSlot<str, i64>
+            var order: [5]usize
+            var m: collections.OrderedMap<str, i64>
+            var spare: [5]collections.MapSlot<str, i64>
+            var small: [4]usize
+            println("{}", m.Init(spare[..], small[..]))
+            println("{}", m.Init(slots[..], order[..]))
+            list(&m)
+            let words: [5]str = ["pear", "apple", "fig", "date", "plum"]
+            for i, w in words { println("{}", m.Put(w, i as i64)) }
+            println("{} {}", m.Put("lime", 9), m.Put("apple", -1))
+            list(&m)
+            println("{} {}", m.Delete("fig"), m.Delete("fig"))
+            list(&m)
+            println("{} {}", m.Put("lime", 9), m.Put("pear", 10))
+            list(&m)
+            println("{} {} {} {}", m.Has("lime"), m.Has("fig"), m.Get("plum") ?? 0, m.Get("fig") ?? 0)
+            println("{} {}", m.At(4).state, m.At(5).state)
+            // The functions behind the methods.
+            var rows: [2]collections.MapSlot<u32, u8>
+            var places: [2]usize
+            var n: collections.OrderedMap<u32, u8>
+            println("{}", collections.OrderedMapInit(&mut n, rows[..], places[..]))
+            println("{} {}", collections.OrderedMapPut(&mut n, 7, 1), collections.OrderedMapPut(&mut n, 5, 2))
+            println("{} {}", collections.OrderedMapAt(&n, 0).key, collections.OrderedMapAt(&n, 1).key)
+            println("{} {}", collections.OrderedMapDelete(&mut n, 7), collections.OrderedMapAt(&n, 0).key)
+            return 0
+        }
+        """
+    return prints("OrderedMap: the rows keep the order of insertion", source, """
+        false
+        true
+        | 0
+        true
+        true
+        true
+        true
+        true
+        false true
+        pear=0 apple=-1 fig=2 date=3 plum=4 | 5
+        true false
+        pear=0 apple=-1 date=3 plum=4 | 4
+        true true
+        pear=10 apple=-1 date=3 plum=4 lime=9 | 5
+        true false 4 0
+        1 0
+        true
+        true true
+        7 5
+        true 5
+        """)
+}
+
+func vectors() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        struct Rgb { r: u8, g: u16, b: f64 }
+
+        func main() -> i32 uses /io/stdout:wo {
+            var bytes: [600]u8
+            var a = collections.ArenaInit(bytes[..])
+            var v: collections.Vec<u32>
+            v.Init()
+            println("{} {} {} {}", v.Len(), v.Cap(), v.Get(&a, 0) ?? 9, v.Pop(&a) ?? 9)
+            for i in 0..9 { println("{} {}", v.Push(&mut a, (i as u32) * 1000003) as u8, v.Cap()) }
+            println("{} {} {}", v.Get(&a, 0) ?? 9, v.Get(&a, 8) ?? 9, v.Get(&a, 9) ?? 9)
+            println("{} {}", v.Set(&mut a, 3, 4294967295) as u8, v.Set(&mut a, 9, 1) as u8)
+            println("{} {} {}", v.Pop(&a) ?? 9, v.Len(), v.Get(&a, 3) ?? 9)
+            println("{} {}", v.Reserve(&mut a, 20) as u8, v.Cap())
+            println("{} {} {}", v.Reserve(&mut a, 1000) as u8, v.Cap(), v.Get(&a, 7) ?? 9)
+            v.Clear()
+            println("{} {} {}", v.Len(), v.Cap(), v.Get(&a, 0) ?? 9)
+
+            var s: collections.Vec<Rgb>
+            collections.VecInit(&mut s)
+            println("{}", collections.VecReserve(&mut s, &mut a, 3) as u8)
+            for i in 0..3 { println("{}", collections.VecPush(&mut s, &mut a, Rgb.{ r: i as u8, g: 300, b: 0.5 }) as u8) }
+            println("{}", collections.VecSet(&s, &mut a, 1, Rgb.{ r: 7, g: 8, b: -9.25 }) as u8)
+            let none_ = Rgb.{ r: 0, g: 0, b: 0.0 }
+            let x = collections.VecGet(&s, &a, 1) ?? none_
+            println("{} {} {}", x.r, x.g, x.b)
+            let y = collections.VecPop(&mut s, &a) ?? none_
+            println("{} {} {} {} {}", y.r, y.g, y.b, collections.VecLen(&s), collections.VecCap(&s))
+            collections.VecClear(&mut s)
+            println("{} {}", s.Len(), collections.VecGet(&s, &a, 0).is_none())
+
+            var tiny: [12]u8
+            var few = collections.ArenaInit(tiny[..])
+            var w: collections.Vec<u64>
+            println("{} {} {}", w.Push(&mut few, 1) as u8, w.Push(&mut few, 2) as u8, w.Len())
+            return 0
+        }
+        """
+    return prints("Vec and its functions: growth in an arena", source, """
+        0 0 9 9
+        0 1
+        0 2
+        0 4
+        0 4
+        0 8
+        0 8
+        0 8
+        0 8
+        0 16
+        0 8000024 9
+        0 2
+        8000024 8 4294967295
+        0 32
+        1 32 7000021
+        0 32 9
+        0
+        0
+        0
+        0
+        0
+        7 8 -9.250000
+        2 300 0.500000 2 4
+        0 true
+        0 1 1
+        """)
+}
+
+func typedVectors() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        func checkU8() uses /io/stdout:wo {
+            var bytes: [256]u8
+            var a = collections.ArenaInit(bytes[..])
+            var v: collections.ArenaVecU8
+            collections.ArenaVecU8Init(&mut v)
+            println("U8 {} {} {}", collections.ArenaVecU8Len(&v), collections.ArenaVecU8Cap(&v), collections.ArenaVecU8Pop(&mut v, &a).is_none())
+            println("{} {}", collections.ArenaVecU8Reserve(&mut v, &mut a, 3) as u8, collections.ArenaVecU8Cap(&v))
+            for i in 0..5 { println("{}", collections.ArenaVecU8Push(&mut v, &mut a, 200) as u8) }
+            println("{} {}", collections.ArenaVecU8Set(&v, &mut a, 2, 7) as u8, collections.ArenaVecU8Set(&v, &mut a, 5, 7) as u8)
+            println("{} {} {}", collections.ArenaVecU8Get(&v, &a, 2) ?? 9, collections.ArenaVecU8Get(&v, &a, 4) ?? 9, collections.ArenaVecU8Get(&v, &a, 5) ?? 9)
+            println("{} {} {}", collections.ArenaVecU8Pop(&mut v, &a) ?? 9, collections.ArenaVecU8Len(&v), collections.ArenaVecU8Cap(&v))
+            collections.ArenaVecU8Clear(&mut v)
+            println("{}", collections.ArenaVecU8Len(&v))
+        }
+        func checkU32() uses /io/stdout:wo {
+            var bytes: [256]u8
+            var a = collections.ArenaInit(bytes[..])
+            var v: collections.ArenaVecU32
+            collections.ArenaVecU32Init(&mut v)
+            println("U32 {} {} {}", collections.ArenaVecU32Len(&v), collections.ArenaVecU32Cap(&v), collections.ArenaVecU32Pop(&mut v, &a).is_none())
+            println("{} {}", collections.ArenaVecU32Reserve(&mut v, &mut a, 3) as u8, collections.ArenaVecU32Cap(&v))
+            for i in 0..5 { println("{}", collections.ArenaVecU32Push(&mut v, &mut a, 4000000000) as u8) }
+            println("{} {}", collections.ArenaVecU32Set(&v, &mut a, 2, 7) as u8, collections.ArenaVecU32Set(&v, &mut a, 5, 7) as u8)
+            println("{} {} {}", collections.ArenaVecU32Get(&v, &a, 2) ?? 9, collections.ArenaVecU32Get(&v, &a, 4) ?? 9, collections.ArenaVecU32Get(&v, &a, 5) ?? 9)
+            println("{} {} {}", collections.ArenaVecU32Pop(&mut v, &a) ?? 9, collections.ArenaVecU32Len(&v), collections.ArenaVecU32Cap(&v))
+            collections.ArenaVecU32Clear(&mut v)
+            println("{}", collections.ArenaVecU32Len(&v))
+        }
+        func checkI64() uses /io/stdout:wo {
+            var bytes: [256]u8
+            var a = collections.ArenaInit(bytes[..])
+            var v: collections.ArenaVecI64
+            collections.ArenaVecI64Init(&mut v)
+            println("I64 {} {} {}", collections.ArenaVecI64Len(&v), collections.ArenaVecI64Cap(&v), collections.ArenaVecI64Pop(&mut v, &a).is_none())
+            println("{} {}", collections.ArenaVecI64Reserve(&mut v, &mut a, 3) as u8, collections.ArenaVecI64Cap(&v))
+            for i in 0..5 { println("{}", collections.ArenaVecI64Push(&mut v, &mut a, -5000000000) as u8) }
+            println("{} {}", collections.ArenaVecI64Set(&v, &mut a, 2, 7) as u8, collections.ArenaVecI64Set(&v, &mut a, 5, 7) as u8)
+            println("{} {} {}", collections.ArenaVecI64Get(&v, &a, 2) ?? 9, collections.ArenaVecI64Get(&v, &a, 4) ?? 9, collections.ArenaVecI64Get(&v, &a, 5) ?? 9)
+            println("{} {} {}", collections.ArenaVecI64Pop(&mut v, &a) ?? 9, collections.ArenaVecI64Len(&v), collections.ArenaVecI64Cap(&v))
+            collections.ArenaVecI64Clear(&mut v)
+            println("{}", collections.ArenaVecI64Len(&v))
+        }
+        func checkF32() uses /io/stdout:wo {
+            var bytes: [256]u8
+            var a = collections.ArenaInit(bytes[..])
+            var v: collections.ArenaVecF32
+            collections.ArenaVecF32Init(&mut v)
+            println("F32 {} {} {}", collections.ArenaVecF32Len(&v), collections.ArenaVecF32Cap(&v), collections.ArenaVecF32Pop(&mut v, &a).is_none())
+            println("{} {}", collections.ArenaVecF32Reserve(&mut v, &mut a, 3) as u8, collections.ArenaVecF32Cap(&v))
+            for i in 0..5 { println("{}", collections.ArenaVecF32Push(&mut v, &mut a, -1.5) as u8) }
+            println("{} {}", collections.ArenaVecF32Set(&v, &mut a, 2, 7.25) as u8, collections.ArenaVecF32Set(&v, &mut a, 5, 7.25) as u8)
+            println("{} {} {}", collections.ArenaVecF32Get(&v, &a, 2) ?? 0.0, collections.ArenaVecF32Get(&v, &a, 4) ?? 0.0, collections.ArenaVecF32Get(&v, &a, 5) ?? 0.0)
+            println("{} {} {}", collections.ArenaVecF32Pop(&mut v, &a) ?? 0.0, collections.ArenaVecF32Len(&v), collections.ArenaVecF32Cap(&v))
+            collections.ArenaVecF32Clear(&mut v)
+            println("{}", collections.ArenaVecF32Len(&v))
+        }
+        func checkF64() uses /io/stdout:wo {
+            var bytes: [256]u8
+            var a = collections.ArenaInit(bytes[..])
+            var v: collections.ArenaVecF64
+            collections.ArenaVecF64Init(&mut v)
+            println("F64 {} {} {}", collections.ArenaVecF64Len(&v), collections.ArenaVecF64Cap(&v), collections.ArenaVecF64Pop(&mut v, &a).is_none())
+            println("{} {}", collections.ArenaVecF64Reserve(&mut v, &mut a, 3) as u8, collections.ArenaVecF64Cap(&v))
+            for i in 0..5 { println("{}", collections.ArenaVecF64Push(&mut v, &mut a, 1234.5) as u8) }
+            println("{} {}", collections.ArenaVecF64Set(&v, &mut a, 2, -7.25) as u8, collections.ArenaVecF64Set(&v, &mut a, 5, -7.25) as u8)
+            println("{} {} {}", collections.ArenaVecF64Get(&v, &a, 2) ?? 0.0, collections.ArenaVecF64Get(&v, &a, 4) ?? 0.0, collections.ArenaVecF64Get(&v, &a, 5) ?? 0.0)
+            println("{} {} {}", collections.ArenaVecF64Pop(&mut v, &a) ?? 0.0, collections.ArenaVecF64Len(&v), collections.ArenaVecF64Cap(&v))
+            collections.ArenaVecF64Clear(&mut v)
+            println("{}", collections.ArenaVecF64Len(&v))
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            checkU8()
+            checkU32()
+            checkI64()
+            checkF32()
+            checkF64()
+            return 0
+        }
+        """
+    return prints("the ArenaVec functions for u8, u32, i64, f32 and f64", source, """
+        U8 0 0 true
+        0 4
+        0
+        0
+        0
+        0
+        0
+        0 2
+        7 200 9
+        200 4 8
+        0
+        U32 0 0 true
+        0 4
+        0
+        0
+        0
+        0
+        0
+        0 2
+        7 4000000000 9
+        4000000000 4 8
+        0
+        I64 0 0 true
+        0 4
+        0
+        0
+        0
+        0
+        0
+        0 2
+        7 -5000000000 9
+        -5000000000 4 8
+        0
+        F32 0 0 true
+        0 4
+        0
+        0
+        0
+        0
+        0
+        0 2
+        7.250000 -1.500000 0.000000
+        -1.500000 4 8
+        0
+        F64 0 0 true
+        0 4
+        0
+        0
+        0
+        0
+        0
+        0 2
+        -7.250000 1234.500000 0.000000
+        1234.500000 4 8
+        0
+        """)
+}
+
+func lists() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        struct Item { id: u32, name: str }
+
+        func show(v: &collections.List<i32>) uses /io/stdout:wo {
+            for x in v.Items() { print("{} ", x) }
+            println("| {} {}", v.Len(), v.Cap())
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var room: [6]i32
+            var v = collections.NewList(room[..])
+            show(&v)
+            println("{} {} {} {}", v.Pop() ?? -1, v.Remove(0) ?? -1, v.SwapRemove(0) ?? -1, v.Push(1))
+            let more: [4]i32 = [2, 3, 4, 5]
+            println("{} {}", v.Extend(more[..]), v.Extend(more[0..2]))
+            show(&v)
+            println("{} {}", v.Push(6), v.Push(7))
+            println("{} {}", v.Remove(1) ?? -1, v.Remove(9) ?? -1)
+            show(&v)
+            println("{}", v.SwapRemove(0) ?? -1)
+            show(&v)
+            let items = v.MutItems()
+            items[1] = 40
+            show(&v)
+            println("{}", v.Pop() ?? -1)
+            v.Clear()
+            show(&v)
+            println("{} {}", v.Extend(more[0..0]), v.Len())
+            var named: [2]Item
+            var w = collections.NewList(named[..])
+            println("{} {} {}", w.Push(Item.{ id: 1, name: "one" }), w.Push(Item.{ id: 2, name: "two" }), w.Push(Item.{ id: 3, name: "three" }))
+            for i, x in w.Items() { println("{} {} {}", i, x.id, x.name) }
+            let first = w.Remove(0) ?? Item.{ id: 0, name: "" }
+            println("{} {}", first.name, w.Len())
+            return 0
+        }
+        """
+    return prints("List", source, """
+        | 0 6
+        -1 -1 -1 true
+        true false
+        1 2 3 4 5 | 5 6
+        true false
+        2 -1
+        1 3 4 5 6 | 5 6
+        1
+        6 3 4 5 | 4 6
+        6 40 4 5 | 4 6
+        5
+        | 0 6
+        true 0
+        true true false
+        0 1 one
+        1 2 two
+        one 1
+        """)
+}
+
+func rings() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        func main() -> i32 uses /io/stdout:wo {
+            var room: [3]i32
+            var r: collections.Ring<i32>
+            r.Init(room[..])
+            println("{} {} {}", r.Len(), r.Cap(), r.Pop() ?? -1)
+            println("{} {} {} {}", r.Push(1) as u8, r.Push(2) as u8, r.Push(3) as u8, r.Push(4) as u8)
+            println("{} {} {}", r.Pop() ?? -1, r.Push(5) as u8, r.Len())
+            println("{} {} {} {}", r.Pop() ?? -1, r.Pop() ?? -1, r.Pop() ?? -1, r.Pop() ?? -1)
+            collections.RingInit(&mut r, room[0..1])
+            println("{} {} {}", collections.RingPush(&mut r, 8) as u8, collections.RingPush(&mut r, 9) as u8, collections.RingPop(&mut r) ?? -1)
+
+            var words: [2]str
+            var d: collections.Deque<str>
+            d.Init(words[..])
+            println("{} {} {} {}", d.Len(), d.Cap(), d.PopFront() ?? "-", d.PopBack() ?? "-")
+            println("{} {} {}", d.PushFront("b") as u8, d.PushFront("a") as u8, d.PushBack("c") as u8)
+            println("{} {}", d.PopBack() ?? "-", d.PushBack("c") as u8)
+            println("{} {} {}", d.PopFront() ?? "-", d.PopFront() ?? "-", d.PopFront() ?? "-")
+            collections.DequeInit(&mut d, words[..])
+            println("{} {}", collections.DequePushBack(&mut d, "x") as u8, collections.DequePushFront(&mut d, "w") as u8)
+            println("{} {}", collections.DequePopFront(&mut d) ?? "-", collections.DequePopBack(&mut d) ?? "-")
+
+            // The same name with a constant capacity.
+            var f: collections.Ring<u8, 4>
+            println("{} {}", f.pop() ?? 99, f.peek() ?? 99)
+            for i in 0..5 { println("{}", f.push((i as u8) + 10)) }
+            println("{} {} {}", f.pop() ?? 99, f.pop() ?? 99, f.push(20))
+            let parts = f.segments()
+            println("{} {} {} {}", parts.first.len, parts.second.len, parts.first[0], parts.second[0])
+            println("{} {}", f.peek() ?? 99, f.len)
+            var g: collections.Ring<u8, 3>
+            println("{} {}", g.segments().first.len, g.push(1))
+            for i in 0..7 { println("{} {}", g.push(i as u8), g.pop() ?? 99) }
+            println("{}", g.segments().first.len)
+            return 0
+        }
+        """
+    return prints("Ring, Ring with a constant capacity, and Deque", source, """
+        0 3 -1
+        0 0 0 3
+        1 0 3
+        2 3 5 -1
+        0 3 8
+        0 2 - -
+        0 0 3
+        b 0
+        a c -
+        0 0
+        w x
+        99 99
+        true
+        true
+        true
+        true
+        false
+        10 11 true
+        2 1 12 20
+        12 3
+        0 true
+        true 1
+        true 0
+        true 1
+        true 2
+        true 3
+        true 4
+        true 5
+        1
+        """)
+}
+
+func heaps() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        func main() -> i32 uses /io/stdout:wo {
+            var room: [8]i64
+            var h: collections.Heap<i64>
+            h.Init(room[..])
+            println("{} {} {}", h.Len(), h.Cap(), h.Pop() ?? 0)
+            let numbers: [9]i64 = [5, -3, 9, 9, 0, 7, -8, 2, 6]
+            for x in numbers { println("{} {}", h.Push(x) as u8, h.Len()) }
+            for _i in 0..9 { print("{} ", h.Pop() ?? 1000) }
+            println("| {}", h.Len())
+            var floats: [3]f64
+            var f: collections.Heap<f64>
+            collections.HeapInit(&mut f, floats[..])
+            println("{} {} {}", collections.HeapPush(&mut f, 0.5) as u8, collections.HeapPush(&mut f, 2.5) as u8, collections.HeapPush(&mut f, -1.0) as u8)
+            println("{} {}", collections.HeapPush(&mut f, 1.0) as u8, collections.HeapPop(&mut f) ?? 0.0)
+            println("{} {} {}", f.Pop() ?? 0.0, f.Pop() ?? 0.0, f.Pop() ?? 0.0)
+            return 0
+        }
+        """
+    return prints("Heap", source, """
+        0 8 0
+        0 1
+        0 2
+        0 3
+        0 4
+        0 5
+        0 6
+        0 7
+        0 8
+        3 8
+        9 9 7 5 2 0 -3 -8 1000 | 0
+        0 0 0
+        3 2.500000
+        0.500000 -1.000000 0.000000
+        """)
+}
+
+// A Slab<str> is not here. The C compiler behind the Go-based compiler refuses
+// the layout of its slot.
+func slabs() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        func main() -> i32 uses /io/stdout:wo {
+            var s: collections.Slab64
+            collections.Slab64Init(&mut s)
+            let a = collections.SlabAlloc(&mut s, 11)
+            let b = collections.SlabAlloc(&mut s, 22)
+            println("{} {} {} {}", a.idx, a.gen, b.idx, s.len)
+            println("{} {} {}", collections.Slab64Get(&s, a), collections.Slab64Has(&s, b), collections.SlabFree(&mut s, a))
+            println("{} {} {}", collections.SlabFree(&mut s, a), collections.Slab64Has(&s, a), collections.Slab64Get(&s, a))
+            let c = collections.SlabAlloc(&mut s, 33)
+            println("{} {} {}", c.idx, c.gen, collections.Slab64Get(&s, c))
+            for _i in 0..62 { let _h = collections.SlabAlloc(&mut s, 1) }
+            let full = collections.SlabAlloc(&mut s, 44)
+            println("{} {} {} {}", full.idx, full.gen, s.len, collections.Slab64Has(&s, full))
+
+            var slots: [2]collections.SlabSlot<u32>
+            var t: collections.Slab<u32>
+            println("{} {} {}", t.Init(slots[..]) as u8, t.Len(), t.Cap())
+            let x = t.Insert(120)
+            let y = t.Insert(121)
+            let z = t.Insert(122)
+            println("{} {} {} {}", x.index, y.index, z.generation, t.Len())
+            println("{} {} {}", t.Get(x) ?? 0, t.Get(z) ?? 0, t.Has(y))
+            println("{} {}", t.Remove(x) as u8, t.Remove(x) as u8)
+            let w = t.Insert(119)
+            println("{} {} {} {}", w.index, w.generation, t.Get(x) ?? 0, t.Get(w) ?? 0)
+            // The functions behind the methods.
+            var one: [1]collections.SlabSlot<u32>
+            println("{}", collections.SlabInit(&mut t, one[..]) as u8)
+            let v = collections.SlabInsert(&mut t, 118)
+            println("{} {} {}", collections.SlabHas(&t, v), collections.SlabGet(&t, v) ?? 0, collections.SlabRemove(&mut t, v) as u8)
+            println("{} {}", collections.SlabHas(&t, v), t.Len())
+            return 0
+        }
+        """
+    return prints("Slab64 and Slab: a removed handle finds nothing", source, """
+        0 1 1 2
+        11 true true
+        false false 0
+        0 2 33
+        64 0 64 false
+        0 0 2
+        0 1 0 2
+        120 0 true
+        0 4
+        0 2 0 119
+        0
+        true 118 0
+        false 0
+        """)
+}
+
+func fixed() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        func sum(v: &collections.ArrayVec<u32, 5>) -> u32 {
+            var n: u32 = 0
+            for x in v.as_slice() { n = n + x }
+            return n
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var v: collections.ArrayVec<u32, 5>
+            println("{} {} {}", v.pop() ?? 99, v.get(0) ?? 99, v.as_slice().len)
+            for i in 0..6 { println("{}", v.push((i as u32) * 7)) }
+            println("{} {} {} {}", v.len, v.get(4) ?? 99, v.get(5) ?? 99, sum(&v))
+            println("{} {}", v.pop() ?? 99, v.len)
+            v.clear()
+            println("{} {}", v.len, v.pop() ?? 99)
+            var w: collections.ArrayVec<str, 3>
+            var x: collections.ArrayVec<str, 0x10>
+            println("{} {}", w.push("a"), x.push("b"))
+            println("{} {} {} {}", w.data.len, x.data.len, w.get(0) ?? "-", x.get(0) ?? "-")
+
+            var s: collections.SmallVec<u16, 2>
+            println("{} {} {}", s.push(1), s.push(2), s.push(3))
+            var small: [1]u16
+            var big: [4]u16
+            var other: [4]u16
+            println("{} {}", s.attach_spill(small[..]), s.attach_spill(big[..]))
+            println("{} {} {} {}", s.attach_spill(other[..]), s.push(3), s.push(4), s.push(5))
+            for y in s.as_slice() { print("{} ", y) }
+            println("{} {} {}", s.pop() ?? 99, s.len, s.spilled)
+            var t: collections.SmallVec<u16, 2>
+            println("{} {} {} {}", t.push(8), t.pop() ?? 99, t.pop() ?? 99, t.as_slice().len)
+
+            // The same name with an arena behind it.
+            var bytes: [128]u8
+            var a = collections.ArenaInit(bytes[..])
+            var u: collections.SmallVec<u32>
+            u.Init()
+            for i in 0..7 { println("{} {}", u.Push(&mut a, (i as u32) + 50) as u8, u.Len()) }
+            println("{} {} {} {}", u.Get(&a, 0) ?? 9, u.Get(&a, 3) ?? 9, u.Get(&a, 6) ?? 9, u.Get(&a, 7) ?? 9)
+            collections.SmallVecInit(&mut u)
+            println("{} {}", collections.SmallVecPush(&mut u, &mut a, 5) as u8, collections.SmallVecGet(&u, &a, 0) ?? 9)
+            return 0
+        }
+        """
+    return prints("ArrayVec and SmallVec", source, """
+        99 99 0
+        true
+        true
+        true
+        true
+        true
+        false
+        5 28 99 70
+        28 4
+        0 99
+        true true
+        3 16 a b
+        true true false
+        false true
+        false true true false
+        1 2 3 4 4 3 true
+        true 8 99 0
+        0 1
+        0 2
+        0 3
+        0 4
+        0 5
+        0 6
+        0 7
+        50 53 56 9
+        0 5
+        """)
+}
+
+func bits() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        func main() -> i32 uses /io/stdout:wo {
+            var b: collections.BitSet256
+            collections.BitsetInit(&mut b)
+            println("{} {}", collections.BitsetFirstSet(&b), collections.BitsetCount(&b))
+            let bits: [6]u32 = [255, 64, 129, 63, 64, 999]
+            for i in bits { collections.BitsetSet(&mut b, i) }
+            println("{} {} {}", collections.BitsetFirstSet(&b), collections.BitsetCount(&b), collections.BitsetPopcount(&b))
+            println("{} {} {} {}", collections.BitsetHas(&b, 63), collections.BitsetHas(&b, 62), collections.BitsetHas(&b, 255), collections.BitsetHas(&b, 256))
+            collections.BitsetClear(&mut b, 63)
+            collections.BitsetClear(&mut b, 1000)
+            println("{} {}", collections.BitsetFirstSet(&b), collections.BitsetCount(&b))
+
+            var s: collections.BitSet<65>
+            var t: collections.BitSet<65>
+            println("{} {} {}", s.words.len, s.count(), s.test(0))
+            s.set(0)
+            s.set(64)
+            s.set(65)
+            t.set(3)
+            t.set(64)
+            println("{} {} {} {}", s.count(), s.test(64), s.test(65), s.test(1))
+            t.words[1] = 0xffffffffffffffff
+            s.union(&t)
+            println("{} {} {}", s.count(), s.words[0], s.words[1])
+            s.clear(0)
+            s.clear(77)
+            s.intersect(&t)
+            println("{} {} {}", s.count(), s.words[0], s.words[1])
+            var one: collections.BitSet<1>
+            var word: collections.BitSet<64>
+            var wide: collections.BitSet<200>
+            println("{} {} {}", one.words.len, word.words.len, wide.words.len)
+            word.set(63)
+            word.set(64)
+            println("{} {}", word.count(), word.words[0])
+            for i in 0..200 { if i % 3 == 0 { wide.set(i) } }
+            println("{} {} {}", wide.count(), wide.test(198), wide.test(199))
+            return 0
+        }
+        """
+    return prints("BitSet256 and BitSet", source, """
+        -1 0
+        63 4 4
+        true false true false
+        64 3
+        2 0 false
+        2 true false false
+        3 9 1
+        2 8 1
+        1 1 4
+        1 9223372036854775808
+        67 true false
+        """)
+}
+
+func arenas() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        func main() -> i32 uses /io/stdout:wo {
+            var bytes: [64]u8
+            var a = collections.ArenaInit(bytes[..])
+            println("{} {} {}", collections.ArenaUsed(&a), collections.ArenaRemaining(&a), collections.ArenaHighWater(&a))
+            let one = collections.ArenaAlloc(&mut a, 40)
+            let two = collections.ArenaAlloc(&mut a, 25)
+            let three = collections.ArenaAlloc(&mut a, 24)
+            println("{} {} {} {} {}", one.start, one.err as u8, two.err as u8, three.start, three.err as u8)
+            println("{} {} {}", collections.ArenaUsed(&a), collections.ArenaRemaining(&a), collections.ArenaHighWater(&a))
+            collections.ArenaReset(&mut a)
+            println("{} {} {}", collections.ArenaUsed(&a), collections.ArenaRemaining(&a), collections.ArenaHighWater(&a))
+            println("{} {}", two.err == collections.ArenaErr.OutOfMemory, one.err != collections.ArenaErr.Ok)
+
+            var room: [40]u8
+            var t = collections.TestingAllocatorInit(room[..])
+            println("{} {}", collections.TestingAllocatorAssertZeroAlloc(&t) as u8, collections.TestingAllocatorAssertNoLeaks(&t) as u8)
+            let p = collections.TestingAllocatorAlloc(&mut t, 10)
+            let q = collections.TestingAllocatorAlloc(&mut t, 5)
+            let r = collections.TestingAllocatorAlloc(&mut t, 10)
+            println("{} {} {} {}", p.start, q.start, r.err as u8, collections.TestingAllocatorAllocCount(&t))
+            println("{} {}", collections.TestingAllocatorLiveBytes(&t), collections.TestingAllocatorPeakBytes(&t))
+            println("{} {}", collections.TestingAllocatorFree(&mut t, p.start) as u8, collections.TestingAllocatorAssertNoLeaks(&t) as u8)
+            println("{} {}", collections.TestingAllocatorFree(&mut t, q.start) as u8, collections.TestingAllocatorFree(&mut t, p.start) as u8)
+            println("{} {} {}", collections.TestingAllocatorFreeCount(&t), collections.TestingAllocatorLiveBytes(&t), collections.TestingAllocatorPeakBytes(&t))
+            println("{} {}", collections.TestingAllocatorAssertNoLeaks(&t) as u8, collections.TestingAllocatorAssertZeroAlloc(&t) as u8)
+            return 0
+        }
+        """
+    return prints("ArenaInit, ArenaAlloc and TestingAllocator", source, """
+        0 64 0
+        0 0 1 40 0
+        64 0 64
+        0 64 64
+        true false
+        0 0
+        8 26 1 2
+        15 15
+        2 5
+        0 0
+        2 0 15
+        0 6
+        """)
+}
+
+func arenaMaps() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        func main() -> i32 uses /io/stdout:wo {
+            var bytes: [1024]u8
+            var a = collections.ArenaInit(bytes[..])
+            var m: collections.ArenaMap
+            println("{} {} {}", collections.ArenaMapPut(&mut m, &mut a, 1, 1) as u8, collections.ArenaMapHas(&m, &a, 1), collections.ArenaMapDelete(&mut m, &mut a, 1) as u8)
+            println("{} {} {}", collections.ArenaMapInit(&mut m, &mut a, 1) as u8, collections.ArenaMapInit(&mut m, &mut a, 100) as u8, collections.ArenaMapInit(&mut m, &mut a, 4) as u8)
+            for i in 0..10 { println("{} {} {}", collections.ArenaMapPut(&mut m, &mut a, (i as u64) * 4294967297, i as u64) as u8, collections.ArenaMapLen(&m), collections.ArenaMapCap(&m)) }
+            var sum: u64 = 0
+            for i in 0..12 { sum = sum * 3 + (collections.ArenaMapGet(&m, &a, (i as u64) * 4294967297) ?? 1000) }
+            println("{}", sum)
+            println("{} {}", collections.ArenaMapPut(&mut m, &mut a, 0, 77) as u8, collections.ArenaMapGet(&m, &a, 0) ?? 0)
+            for i in 0..5 { println("{} {}", collections.ArenaMapDelete(&mut m, &mut a, (i as u64) * 4294967297) as u8, collections.ArenaMapTombstones(&m)) }
+            println("{} {}", collections.ArenaMapDelete(&mut m, &mut a, 0) as u8, collections.ArenaMapHas(&m, &a, 0))
+            collections.ArenaMapReclaim(&mut m, &mut a)
+            println("{} {} {}", collections.ArenaMapLen(&m), collections.ArenaMapCap(&m), collections.ArenaMapTombstones(&m))
+            for i in 0..12 { print("{} ", collections.ArenaMapGet(&m, &a, (i as u64) * 4294967297) ?? 1000) }
+            println("|")
+            for i in 0..60 {
+                let k = (i as u64) % 11 + 100
+                if collections.ArenaMapPut(&mut m, &mut a, k, i as u64) != collections.ArenaErr.Ok { println("no room") }
+                if collections.ArenaMapDelete(&mut m, &mut a, k) != collections.ArenaErr.Ok { println("lost") }
+            }
+            println("{} {} {}", collections.ArenaMapLen(&m), collections.ArenaMapCap(&m), collections.ArenaMapGet(&m, &a, 9 * 4294967297) ?? 1000)
+            var full = false
+            for i in 0..200 { if collections.ArenaMapPut(&mut m, &mut a, (i as u64) + 5000, 1) == collections.ArenaErr.OutOfMemory { full = true } }
+            println("{} {} {}", full, collections.ArenaMapLen(&m), collections.ArenaMapCap(&m))
+            return 0
+        }
+        """
+    return prints("ArenaMap: growth, tombstones and a full arena", source, """
+        2 false 4
+        2 1 0
+        0 1 4
+        0 2 4
+        0 3 4
+        0 4 8
+        0 5 8
+        0 6 8
+        0 7 16
+        0 8 16
+        0 9 16
+        0 10 16
+        136813
+        0 77
+        0 1
+        0 2
+        0 3
+        0 4
+        0 5
+        4 false
+        5 16 0
+        1000 1000 1000 1000 1000 5 6 7 8 9 1000 1000 |
+        5 16 9
+        true 24 32
+        """)
+}
+
+func buffers() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        func main() -> i32 uses /io/stdout:wo {
+            var bytes: [900]u8
+            var a = collections.ArenaInit(bytes[..])
+            var b: collections.StringBuf
+            collections.StringBufInit(&mut b)
+            println("{} {} [{}]", collections.StringBufLen(&b), collections.StringBufCap(&b), collections.StringBufAsStr(&b, &a))
+            println("{} {}", collections.StringBufAppendStr(&mut b, &mut a, "héllo") as u8, collections.StringBufAppendByte(&mut b, &mut a, 33) as u8)
+            println("{} {} [{}]", collections.StringBufLen(&b), collections.StringBufCap(&b), collections.StringBufAsStr(&b, &a))
+            let numbers: [6]i64 = [0, -1, 9223372036854775807, -9223372036854775807, 1000000, 42]
+            for n in numbers {
+                collections.StringBufReset(&mut b)
+                println("{} [{}]", collections.StringBufAppendI64(&mut b, &mut a, n) as u8, collections.StringBufAsStr(&b, &a))
+            }
+            let half = 4294967296.0 * 2147483648.0
+            let floats: [16]f64 = [0.0, 1.0, -1.0, 0.5, -0.25, 3.141592653, 0.0000004, 0.0000005, 0.9999996, 123456789.125, 1.1, 100.000001, half, half * 1.5, half * 2.0, -half * 1.75]
+            for x in floats {
+                collections.StringBufReset(&mut b)
+                println("{} [{}]", collections.StringBufAppendF64(&mut b, &mut a, x) as u8, collections.StringBufAsStr(&b, &a))
+            }
+            var tiny: [4]u8
+            var few = collections.ArenaInit(tiny[..])
+            var c: collections.StringBuf
+            println("{} {} {}", collections.StringBufAppendStr(&mut c, &mut few, "abcde") as u8, collections.StringBufAppendStr(&mut c, &mut few, "abcd") as u8, collections.StringBufAppendI64(&mut c, &mut few, 7) as u8)
+            println("[{}]", collections.StringBufAsStr(&c, &few))
+            return 0
+        }
+        """
+    return prints("StringBuf: numbers up to the ends of i64 and u64", source, """
+        0 0 []
+        0 0
+        7 8 [héllo!]
+        0 [0]
+        0 [-1]
+        0 [9223372036854775807]
+        0 [-9223372036854775807]
+        0 [1000000]
+        0 [42]
+        0 [0]
+        0 [1]
+        0 [-1]
+        0 [0.5]
+        0 [-0.25]
+        0 [3.141593]
+        0 [0]
+        0 [0.000001]
+        0 [1]
+        0 [123456789.125]
+        0 [1.1]
+        0 [100.000001]
+        0 [9223372036854775808]
+        0 [13835058055282163712]
+        2 []
+        0 [-16140901064495857664]
+        1 0 1
+        [abcd]
+        """)
+}
+
+func traits() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        // A trait names methods. An impl block gives them for one type.
+        trait Area {
+            func area(self: &Self) -> i64
+            func grow(self: &mut Self, by: i64,)
+        }
+        trait Named { func name(self: &Self) -> str }
+        // Every type with an impl of Shape also needs one of Area.
+        trait Shape: Area { func sides(self: &Self) -> i32 }
+
+        struct Rect { w: i64, h: i64 }
+        enum Color { Red, Green }
+
+        impl Area for Rect {
+            func area(self: &Rect) -> i64 { return self.w * self.h }
+            func grow(self: &mut Rect, by: i64) { self.w = self.w + by }
+        }
+        impl Shape for Rect { func sides(self: &Rect) -> i32 { return 4 } }
+        impl Named for Rect { func name(self: &Rect) -> str { return "rect" } }
+        impl Named for Color {
+            func name(self: &Color) -> str {
+                if *self == Color.Red { return "red" }
+                return "green"
+            }
+        }
+        impl Named for str { func name(self: &str) -> str { return *self } }
+        impl Named for bool { func name(self: &bool) -> str { if *self { return "yes" } return "no" } }
+        impl Area for i32 {
+            func area(self: &i32) -> i64 { return (*self) as i64 }
+            func grow(self: &mut i32, by: i64) { *self = *self + (by as i32) }
+        }
+
+        func total<T: Area>(items: []T) -> i64 {
+            var sum: i64 = 0
+            for i in 0..items.len { sum = sum + items[i].area() }
+            return sum
+        }
+        func widen<T: Area>(item: &mut T) -> i64 {
+            item.grow(10)
+            return item.area()
+        }
+        func label<T: Shape + Named>(item: &T) -> str {
+            if item.sides() == 4 && item.area() > 5 { return item.name() }
+            return "small"
+        }
+        func both<A: Named, B: Named>(a: A, b: B) uses /io/stdout:wo { println("{} {}", a.name(), b.name()) }
+
+        // The method of the type itself comes before the one of an impl block.
+        func (c: &Color) name() -> str { return "own" }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let rects: [2]Rect = [Rect.{ w: 2, h: 3 }, Rect.{ w: 4, h: 5 }]
+            let numbers: [3]i32 = [1, 2, -7]
+            let r: []Rect = rects[..]
+            let i: []i32 = numbers[..]
+            println("{} {}", total(r), total(i))
+            var one = Rect.{ w: 1, h: 2 }
+            var n: i32 = 5
+            println("{} {} {}", label(&one), widen(&mut one), widen(&mut n))
+            println("{} {} {}", label(&one), one.w, n)
+            both("text", one)
+            both(true, false)
+            let green = Color.Green
+            println("{} {}", green.name(), one.name())
+            return 0
+        }
+        """
+    return prints("traits, impl blocks and bounds", source, """
+        26 -4
+        small 22 15
+        rect 11 15
+        text rect
+        yes no
+        own rect
+        """)
+}
+
+func sizes() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/collections"
+
+        const Few: usize = 3
+        const (
+            Many: usize = 0x10
+            Lots = 20
+        )
+        type Chunk = [Few]u8
+        type Table = collections.Map<str, u32>
+
+        struct Grid<T, const N: usize> { cells: [N * 2]T, count: usize }
+        // Two structs can share a name if they take a different number of parameters.
+        struct Grid<T> { cell: T }
+        struct Outer<const N: usize> { inner: Grid<u16, N>, tail: [N % 4 + 1]u8 }
+
+        func (g: &Grid<T, N>) room() -> usize { return N * 2 }
+        func (g: &mut Grid<T, N>) add(x: T) -> bool {
+            if g.count == N { return false }
+            g.cells[g.count] = x
+            g.count = g.count + 1
+            return true
+        }
+        func (g: &Grid<T>) get() -> T { return g.cell }
+        func first<T, const N: usize>(g: &Grid<T, N>) -> T { return g.cells[0] }
+        func reach(g: &Grid<u8, Many>) -> usize { return g.cells.len }
+
+        func main() -> i32 uses /io/stdout:wo {
+            var a: Grid<i64, Few>
+            var b: Grid<u8, Many>
+            var c: Grid<str>
+            c.cell = "one"
+            var d: Outer<6>
+            println("{} {} {} {} {}", a.add(-4), a.add(5), a.add(6), a.add(7), first(&a))
+            println("{} {} {} {}", a.room(), b.room(), reach(&b), c.get())
+            println("{} {} {} {}", d.inner.cells.len, d.tail.len, d.inner.add(65535), first(&d.inner))
+            var e: Chunk
+            e[2] = 7
+            var f: Table
+            var slots: [Few]collections.MapSlot<str, u32>
+            f.Init(slots[..])
+            println("{} {} {} {}", e.len, e[2], f.Put("k", 9), f.Get("k") ?? 0)
+            println("{} {} {}", @sizeof(Grid<i64, 3>), @sizeof(Grid<u8, 3>), @sizeof(Outer<6>))
+            return 0
+        }
+        """
+    return prints("const parameters, aliases and two structs with one name", source, """
+        true true true false -4
+        6 32 32 one
+        12 3 true 65535
+        3 7 true 9
+        56 16 40
+        """)
+}
+
+func raw() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        struct cell { value: u32, }
+
+        // The bytes of any value, through a pointer to it.
+        func put<T>(value: T, out: []mut u8) {
+            let p = (&value) as *u8
+            for i in 0..@sizeof(T) { out[i] = p[i] }
+        }
+        func get<T>(src: []u8) -> ?T {
+            if src.len < @sizeof(T) { return none }
+            var x: T
+            let p = (&mut x) as *mut u8
+            for i in 0..@sizeof(T) { p[i] = src[i] }
+            return some(x)
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            var b: [16]u8
+            put(0x1122334455667788u64, b[..])
+            println("{} {} {}", b[0], b[7], b[8])
+            let g: ?u64 = get(b[..])
+            let h: ?u64 = get(b[0..7])
+            println("{} {}", (g ?? 0) == 0x1122334455667788, h.is_none())
+            var tmp: [4]u8
+            @at(cell, tmp).value = 0x01020304
+            println("{} {} {}", tmp[0], tmp[3], @at(cell, tmp).value)
+            return 0
+        }
+        """
+    return prints("the bytes of a value and @at", source, """
+        136 17 0
+        true true
+        4 1 16909060
+        """)
+}
+
+// The Go-based compiler refuses a method on a number, an index into a reference
+// to an array and an alias of an array, so the expected text is by hand.
+func here() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        type Three = [3]u8
+        enum Color { Red, Green, Blue }
+        func (c: &Color) code() -> i32 { return (*c) as i32 }
+        func (n: &u64) twice() -> u64 { return *n * 2 }
+        func five() -> u64 { return 5 }
+        func sum<const N: usize>(a: &[N]i32) -> i32 {
+            var n: i32 = 0
+            for i in 0..N { n = n + a[i] }
+            return n
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            let n: u64 = 4
+            println("{} {} {}", five().twice(), (n + 1).twice(), Color.Green.code())
+            let x: [4]i32 = [1, 2, 3, 4]
+            let y: [2]i32 = [-1, -2]
+            println("{} {}", sum(&x), sum(&y))
+            var g: Three
+            g[2] = 7
+            println("{} {}", g.len, g[2])
+            return 0
+        }
+        """
+    return prints("methods on values, references to arrays and an alias of an array", source, """
+        10 10 1
+        10 -3
+        3 7
+        """)
+}
+
+// The hashes of std.pqc against values from another implementation (hashlib of
+// Python 3). The state goes in twice, once to write and once to read, which the
+// Go-based compiler refuses.
+func hashes() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import "std/pqc"
+
+        func hash(msg: []u8, mut st: []mut u64) uses /io/stdout:wo {
+            let digits = "0123456789abcdef"
+            var out: [32]u8
+            pqc.Sha3256Oneshot(msg, st, st, out[..])
+            for b in out { print("{}{}", digits[(b >> 4) as usize..(b >> 4) as usize + 1], digits[(b & 15) as usize..(b & 15) as usize + 1]) }
+            var long: [300]u8
+            pqc.Shake256Squeeze(msg, st, st, long[..], 300)
+            println(" {} {} {}", long[0], long[136], long[299])
+        }
+        func turn(mut r: []mut i16) -> bool {
+            for i in 0..256 { r[i] = ((i * 97 + 13) % 3329) as i16 }
+            pqc.Ntt256(r, r)
+            let moved = r[1] != 110
+            pqc.InvNtt256(r, r)
+            for i in 0..256 { if r[i] != ((i * 97 + 13) % 3329) as i16 { return false } }
+            return moved
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var st: [25]u64
+            hash(b"", st[..])
+            hash(b"abc", st[..])
+            var long: [500]u8
+            for i in 0..500 { long[i] = (i * 7) as u8 }
+            hash(long[..], st[..])
+            var poly: [256]i16
+            println("{} {} {}", turn(poly[..]), pqc.CtSelectI16(-1, -17, 42), pqc.CtLtU32(3, 9))
+            return 0
+        }
+        """
+    return prints("std.pqc: SHA3-256, SHAKE256 and the NTT", source, """
+        a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a 70 148 208
+        3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532 72 207 65
+        c279a0598694be2d8a97f74ed733a55aa05012d6723186b1261dba7792aa4dfd 57 236 122
+        true -17 4294967295
+        """)
+}
+
+func refusals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("program.kd")
+    if !save(src, """
+        pkg main
+        import "std/collections"
+        func main() -> i32 {
+            var slots: [4]collections.MapSlot<bool, i32>
+            var m: collections.Map<bool, i32>
+            m.Init(slots[..])
+            if m.Put(true, 3) { return 0 }
+            return 1
+        }
+        """) { return false }
+    if build(src) != 2 || text() != cat(src, ":7 near '(': KD2802 type bool does not satisfy trait bound TableKey (in stdlib/collections.kd:221)\n") {
+        eprintln("FAIL a key without an impl: [{}]", text())
+        return false
+    }
+    let point = "pkg main\nimport \"std/collections\"\nstruct Point { x: i32 }\n"
+    let end = "\nfunc main() -> i32 { return 0 }\n"
+    if !both("key without an impl", src, "KD2802", "type bool does not satisfy trait bound TableKey") ||
+       !refused("no method", cat(point, cat("impl collections.TableKey for Point { }", end)), "KD2801", "the impl block lacks the method table_bits of trait collections.TableKey") ||
+       !refused("other result", cat(point, cat("impl collections.TableKey for Point { func table_bits(self: &Point) -> i64 { return 1 } }", end)), "KD2805", "the method table_bits does not match trait collections.TableKey") ||
+       !refused("other parameters", cat(point, cat("impl collections.TableKey for Point { func table_bits(self: &Point, n: i32) -> u64 { return 1 } }", end)), "KD2805", "the method table_bits does not match trait collections.TableKey") ||
+       !refused("not a trait", cat(point, cat("impl collections.GenHandle for Point { }", end)), "KD2005", "this name is not a trait") ||
+       !refused("second impl", cat(point, cat("impl collections.TableKey for u64 { func table_bits(self: &u64) -> u64 { return 1 } }", end)), "KD2803", "two impl blocks of trait TableKey for u64") ||
+       !refused("no capacity", "pkg main\nimport \"std/collections\"\nfunc main() -> i32 {\n    var v: collections.ArrayVec<u32, 0>\n    v.clear()\n    return 0\n}\n", "KD2906", "the const parameters of ArrayVec need N >= 1, but 0 >= 1 is false") { return false }
+    println("PASS a key without an impl, a wrong impl and a capacity of 0 stop the build")
+
+    let one = "pkg main\ntrait Size { func size(self: &Self) -> i32 }\nstruct Point { x: i32 }\n"
+    let give = "impl Size for Point { func size(self: &Point) -> i32 { return self.x } }\n"
+    if !wrong("missing method", cat(one, cat("impl Size for Point { }", end)), "KD2801") ||
+       !wrong("impl twice", cat(one, cat(give, cat(give, end))), "KD2803") ||
+       !wrong("no impl", cat(one, "func f<T: Size>(t: &T) -> i32 { return t.size() }\nfunc main() -> i32 {\n    let p = Point.{ x: 1 }\n    return f(&p)\n}\n"), "KD2802") ||
+       !refused("asked trait", cat(one, "trait Named: Size { func name(self: &Self) -> i32 }\nimpl Named for Point { func name(self: &Point) -> i32 { return 1 } }\nfunc f<T: Named>(t: &T) -> i32 { return t.name() }\nfunc main() -> i32 {\n    let p = Point.{ x: 1 }\n    return f(&p)\n}\n"), "KD2802", "type Point does not satisfy trait bound Size") ||
+       !refused("two traits", cat(one, cat(give, "trait Other { func size(self: &Self) -> i32 }\nimpl Other for Point { func size(self: &Point) -> i32 { return 2 } }\nfunc main() -> i32 {\n    let p = Point.{ x: 1 }\n    return p.size()\n}\n")), "KD2803", "the method size can be that of trait Size or of trait Other") { return false }
+    println("PASS an impl block must give each method once, and a bound needs an impl")
+
+    let grid = "pkg main\nconst Size: usize = 2\nstruct Grid<T, const N: usize> { d: [N]T }\nstruct Plain<T> { d: T }\n"
+    if !refused("type for a number", cat(grid, "func main() -> i32 {\n    var a: Grid<i32, u8>\n    return 0\n}\n"), "KD2901", "expected a number for the parameter N, found u8") ||
+       !refused("number for a type", cat(grid, "func main() -> i32 {\n    var a: Grid<4, 4>\n    return 0\n}\n"), "KD2901", "expected a type for the parameter T") ||
+       !refused("empty array", cat(grid, "func main() -> i32 {\n    var a: Grid<i32, 0>\n    return 0\n}\n"), "KD2902", "the array length is 0 for these const parameters") ||
+       !refused("negative constant", cat(grid, "const Below: i32 = -1\nfunc main() -> i32 {\n    var a: Grid<i32, Below>\n    return 0\n}\n"), "KD2902", "a constant expression outside the range of usize") ||
+       !refused("wide number", "pkg main\nstruct A<const N: u8> { x: u8 }\nfunc main() -> i32 {\n    var a: A<256>\n    return 0\n}\n", "KD2902", "the number for the parameter N does not fit u8") ||
+       !refused("below 0", "pkg main\nstruct A<const N: usize> { d: [N - 2]u8 }\nfunc main() -> i32 {\n    var a: A<1>\n    return 0\n}\n", "KD2902", "a constant expression outside the range of usize") ||
+       !wrong("one argument", cat(grid, "func main() -> i32 {\n    var a: Grid<i32>\n    return 0\n}\n"), "KD2501") ||
+       !wrong("unknown constant", cat(grid, "func main() -> i32 {\n    var a: Grid<i32, Missing>\n    return 0\n}\n"), "KD2005") ||
+       !wrong("constant for a type", cat(grid, "func main() -> i32 {\n    var a: Plain<Size>\n    return 0\n}\n"), "KD2005") ||
+       !refused("alias of itself", "pkg main\ntype A = B\ntype B = A\nfunc main() -> i32 {\n    var a: A\n    return 0\n}\n", "KD2504", "a type alias cannot name itself") { return false }
+    println("PASS a wrong const argument and an alias of itself stop the build")
+
+    if !unbuilt("default method", cat("pkg main\ntrait Size { func size(self: &Self) -> i32 { return 1 } }", end), "a default method in a trait") ||
+       !unbuilt("trait with a parameter", cat("pkg main\ntrait Size<T> { func size(self: &Self) -> T }", end), "a trait with type parameters") ||
+       !unbuilt("method with a parameter", cat("pkg main\ntrait Size { func size<T>(self: &Self, x: T) -> i32 }", end), "a trait method with type parameters") ||
+       !unbuilt("bound without a trait", "pkg main\nfunc same<T: Eq>(a: T) -> T { return a }\nfunc main() -> i32 { return same(1) }\n", "the trait Eq, which this package does not declare") ||
+       !unbuilt("no self", cat("pkg main\ntrait Size { func size() -> i32 }", end), "a trait function without self") ||
+       !unbuilt("impl with a parameter", cat(one, cat("struct Box<T> { x: T }\nimpl<T> Size for Box<T> { func size(self: &Box<T>) -> i32 { return 1 } }", end)), "an impl block with type parameters") ||
+       !unbuilt("impl without a trait", cat(one, cat("impl Point { func size(self: &Point) -> i32 { return 1 } }", end)), "an impl block without a trait") ||
+       !unbuilt("u64 and usize", cat(one, cat("impl Size for u64 { func size(self: &u64) -> i32 { return 1 } }\nimpl Size for usize { func size(self: &usize) -> i32 { return 2 } }", end)), "impl blocks with different methods for u64 and usize, which are one type in this compiler") ||
+       !unbuilt("alias with a parameter", cat("pkg main\ntype Items<T> = []T", end), "a type alias with type parameters") ||
+       !unbuilt("three parameters", cat("pkg main\nstruct Three<A, B, C> { a: A, b: B, c: C }", end), "a struct with more than two type parameters") { return false }
+    println("PASS each form that the compiler does not build has its own message")
+    return true
+}
+
+// A method of an impl block, a trait, an alias and two structs with one name
+// all have a digest, so --changed selects the tests that reach a change.
+func digests() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        trait Size { func size(self: &Self) -> i32 }
+        struct Box { w: i32 }
+        struct Tile { w: i32 }
+        impl Size for Box { func size(self: &Box) -> i32 { return self.w } }
+        impl Size for Tile { func size(self: &Tile) -> i32 { return self.w * self.w } }
+        type Square = Tile
+        struct Pair<T> { a: T }
+        struct Pair<T, const N: usize> { a: [N]T }
+        func twice<T: Size>(x: &T) -> i32 { return x.size() * 2 }
+        func main() -> i32 { return 0 }
+        test "square" {
+            let s: Square = Tile.{ w: 3 }
+            assert(twice(&s) == 18)
+        }
+        test "pair" {
+            let p: Pair<i32> = Pair.{ a: 4 }
+            var q: Pair<u8, 5>
+            assert(p.a + (q.a.len as i32) == 9)
+        }
+
+        """
+    let src = path("program.kd")
+    let args: [6]str = ["-i", "PATH=", compiler, "test", "--changed", src]
+    let after = cat(source, "// The end.\n")
+    if !save(src, source) || run("/usr/bin/env", args) != 0 || !contains(text(), "selected=2 skipped=0\n") ||
+       !save(src, after) || run("/usr/bin/env", args) != 0 || !contains(text(), "selected=0 skipped=2\n") ||
+       !save(src, replaced(after, "self.w * self.w", "self.w * (self.w)")) || run("/usr/bin/env", args) != 0 || !contains(text(), "selected=1 skipped=1\nPASS square\n") ||
+       !save(src, replaced(after, "{ a: [N]T }", "{ a: [N]T, b: T }")) || run("/usr/bin/env", args) != 0 || !contains(text(), "PASS pair\n") {
+        eprintln("FAIL digests: [{}]", text())
+        return false
+    }
+    println("PASS kuda test --changed follows impl blocks, traits, aliases and generic structs")
+    return true
+}
+func replaced(s: str, from: str, to: str) -> str {
+    var i: usize = 0
+    while s[i..i + from.len] != from { i = i + 1 }
+    return cat(s[0..i], cat(to, s[i + from.len..s.len]))
+}
+
+// This suite cannot run the programs for other platforms. It builds one that
+// uses a map, a heap, a ring and an ArrayVec for each of them.
+func platforms() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("program.kd")
+    if !save(src, """
+        pkg main
+        import "std/collections"
+        func main() -> i32 uses /io/stdout:wo {
+            var slots: [4]collections.MapSlot<str, i32>
+            var m: collections.Map<str, i32>
+            m.Init(slots[..])
+            var room: [4]i32
+            var h: collections.Heap<i32>
+            h.Init(room[..])
+            var r: collections.Ring<u8, 4>
+            var v: collections.ArrayVec<i64, 3>
+            println("{} {} {} {}", m.Put("a", 4), h.Push(3) as u8, r.push(2), v.push(1))
+            println("{} {} {} {}", m.Get("a") ?? 0, h.Pop() ?? 0, r.pop() ?? 0, v.pop() ?? 0)
+            return 0
+        }
+        """) { return false }
+    let names: [2]str = ["linux/arm64", "darwin/arm64"]
+    for name in names {
+        let out = path("other")
+        fs.unlink(out)
+        let args: [8]str = ["-i", "PATH=", compiler, "build", cat("--platform=", name), "-o", out, src]
+        if run("/usr/bin/env", args) != 0 || !fs.exists(out) {
+            eprintln("FAIL building for {}: [{}]", name, text())
+            return false
+        }
+    }
+    println("PASS a program with a map, a heap, a ring and an ArrayVec builds for linux/arm64 and darwin/arm64")
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return maps() && keys() && ownKey() && sets() && ordered() && vectors() &&
+        typedVectors() && lists() && rings() && heaps() && slabs() && fixed() &&
+        bits() && arenas() && arenaMaps() && buffers() && traits() && sizes() &&
+        raw() && here() &&
+        hashes() && refusals() && digests() && platforms()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_collections path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-collections.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let ok = suite()
+    let last = text()
+    if !ok { eprintln("FAIL collections suite, last output [{}]", last) }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok { return 1 }
+    return 0
+}
