@@ -4040,7 +4040,7 @@ func (c *checker) checkScopedBuiltinCall(sc *ScopedIdentExpr, ex *CallExpr, ctx 
 			// Standalone imports can coexist with linked library code.
 			// An alias shadows a builtin only in the file declaring it.
 			if imp.Alias == sc.Scope && imp.Pos.File == sc.Pos.File {
-				c.cf.CallTargets[ex] = strings.ReplaceAll(imp.Path, ".", "::") + "::" + sc.Name
+				c.cf.CallTargets[ex] = strings.ReplaceAll(strings.ReplaceAll(imp.Path, "/", "::"), ".", "::") + "::" + sc.Name
 				return ir.TyInvalid, 0, false
 			}
 		}
@@ -5015,7 +5015,7 @@ func (c *checker) isHostInteropFile() bool {
 		}
 	}
 	for _, imp := range c.cf.File.Imports {
-		p := strings.ReplaceAll(strings.ToLower(imp.Path), "::", ".")
+		p := strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(imp.Path), "::", "."), "/", ".")
 		if p == "dom" || p == "js" || strings.HasSuffix(p, ".dom") || strings.HasSuffix(p, ".js") {
 			return true
 		}

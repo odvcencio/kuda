@@ -5,6 +5,32 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-27
+
+Go-style module-path imports, `std/http` standard library module (clean Go:Kuda :: GoSX:Shimu boundary), canonical grouped `import (...)` formatting, and C23/`kudac` compiler fixes.
+
+### Added
+
+- **Standard HTTP/1.1 Library (`stdlib/http.kd` -> `import "std/http"`)**:
+  - Self-contained zero-allocation HTTP/1.1 module (now `17` `std.*` modules): `Method` enum, `Message`, `ParseWire`, `ReadReq`, `Request`/`ReadRequest`/`Parse`/`ParseRequest` receiver methods, `Response` receiver methods (auto-suppressing bodies on `HEAD`), `ChunkWriter`, `Listener` (`Bind`, `Accept`, `LocalPort`, `Close`), `ByteSpan`/`ByteRange` (RFC 9110), `Header`, `AcceptsEncoding`, `Cookie`, `Query`, `FormField`, `Param1`/`Param2First`/`Param2Second`, `EscapeHTML`, `StreamFile`, `NowSeconds`, `NowMillis`.
+  - Baseline security headers with zero hardcoded CORS origins and zero framework-specific auth/CSRF/routing magic.
+- **Go-Style Module-Path Imports (`pkg/manifest.go`, `pkg/resolver.go`, `frontend/`)**:
+  - Support `[package].module` in `kuda.toml` (auto-deriving `name` from the last path segment when omitted).
+  - Resolve quoted module-path imports (`"std/text"`, `"github.com/org/repo/pkg"`, `"github.com/org/dep/sub"`) with short package declarations (`pkg server`), preserving `KD5004` `internal/` visibility, symlink containment, and `KD5003` rejection of relative/absolute/backslash paths.
+  - Updated `frontend/fmt.go` to emit contiguous `>= 2` imports as Go-style grouped `import ( ... )` blocks idempotently.
+  - Added pure-Kuda regression suite `scripts/test_v014_fixes.kd`.
+
+### Fixed
+
+- Fixed niche optional coalescing (`??`) on `?[]u8` and pointer/reference optionals in `emit/c23` (`FieldGet` now handles `isNicheOptional`).
+- Fixed struct dereference stores (`*out = next`) emitting invalid casts / `kd_kd_anon` in `emit/c23` (`MemStore` uses `s.Val.Type()`).
+- Fixed `kudac/gtsv3.kd` ASI state reset inside `paren_depth > 0` (`return some(Struct.{ ... })`) and `kudac/fmt.kd` newline handling for nested comments after `}` (fixing `stdlib/json.kd` parity).
+
+### Changed
+
+- Bumped `kudaVersion` to `"0.14.0"` and `pkg.CompilerVersion` to `"kuda-0.14.0"`.
+- Updated `internal/apidoc`, `kudac/mcp.kd`, and `README.md` (linking `https://kuda.m31labs.dev`).
+
 ## [0.13.0] - 2026-12-27
 
 Pure-Kuda everywhere milestone: zero Makefiles and zero shell scripts across the repository, entity-native CRDT source merging in `kudac`, Go-style versioned and smart private module dependencies, direct native Linux ELF64 host I/O and v0.11 language feature coverage in `kudac`, CUDA PTX attention/projection kernels, and a complete README and `docs/` accuracy sweep.

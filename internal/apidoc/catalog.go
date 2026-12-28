@@ -366,7 +366,7 @@ func (c *Catalog) Search(query string) []SearchHit {
 // RenderOverview renders the compact agent-first overview for `kuda api`.
 func (c *Catalog) RenderOverview(compact bool) string {
 	var b strings.Builder
-	b.WriteString("Kuda v0.13.0 Offline API Reference\n")
+	b.WriteString("Kuda v0.14.0 Offline API Reference\n")
 	b.WriteString("Quick rules: Go-style capitalization exports (zero `pub`), `--target=bin` default, Plan 9 `uses /path:mode`, zero-GC 3-rule memory, GLR=0 grammar.\n\n")
 	b.WriteString("Topics (kuda api <topic>):\n")
 	for _, t := range c.Topics {

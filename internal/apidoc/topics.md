@@ -1,4 +1,4 @@
-<!-- topic: overview | Kuda v0.13.0 architecture, core invariants, and zero-GC systems model. -->
+<!-- topic: overview | Kuda v0.14.0 architecture, core invariants, and zero-GC systems model. -->
 Kuda (Delta Andromedae) is a Plan 9-native, zero-GC systems language and toolchain.
 - Exports follow Go-style capitalization (zero visibility keyword; do NOT write pre-v0.10 modifiers).
 - Canonical native binary target is --target=bin (default for kuda build; cross-compile via --platform=linux/amd64,darwin/arm64,windows/amd64 or --platform=all).
@@ -23,7 +23,7 @@ impl Show for Point { func Name(self: &Point) -> str { return "Point" } }
 Go-style ASI inserts semicolons automatically.
 See `kuda api sugar` for receiver methods, guard, ?T/??, multiline strings, grouped import/const, and common gotchas.
 
-<!-- topic: sugar | Modern Kuda 0.13.0 syntax sugar, idioms, module deps, and common gotchas. -->
+<!-- topic: sugar | Modern Kuda 0.14.0 syntax sugar, idioms, module deps, and common gotchas. -->
 1. Receiver methods (same-package or cross-package):
    func (self: &Point) NormSq() -> f32 { return self.x * self.x + self.y * self.y }
    func (mut self: &mut Counter) Inc() { self.n = self.n + 1 }
@@ -35,7 +35,6 @@ See `kuda api sugar` for receiver methods, guard, ?T/??, multiline strings, grou
    func Find(id: u32) -> ?u32 { ... }
    let port = os.env("PORT") ?? "8080"
    let v = opt.unwrap_or(0) // opt.is_some(), opt.is_none(), some(x), none
-   Note: for niche slice optionals (?[]u8) on C23, use .unwrap_or(b"") instead of ??.
 
 4. Loops:
    for i, b in slice { ... }    // indexed iteration
@@ -44,15 +43,16 @@ See `kuda api sugar` for receiver methods, guard, ?T/??, multiline strings, grou
    for i in 0..=n { ... }       // inclusive range
    par for i in 0..n { ... }    // race-checked parallel loop
 
-5. Grouped import and const blocks:
+5. Grouped Go-style imports and const blocks:
    import (
-       std.text
-       shimu.net.http
+       "std/text"
+       "github.com/odvcencio/shimu/net/http"
    )
    const (
        CR: u8 = 13u8
        LF: u8 = 10u8
    )
+   Set `module = "github.com/you/app"` under `[package]` in kuda.toml to use Go-style imports with short `pkg server` names (`kuda fmt` automatically groups 2+ imports). Dotted imports remain supported.
 
 6. Dedented multiline strings:
    let body = """
@@ -191,7 +191,7 @@ KD7xxx: lints & architectural Watch-Out guards
 KD8xxx: MIRI UB checks (KD8001/KD8002), fusion verifier (KD8101/KD8102)
 Run 'kuda explain-error KDxxxx' for bad/good examples and exact remediation.
 
-<!-- topic: recipes | Minimal copy-paste Kuda v0.13.0 recipes for common tasks. -->
+<!-- topic: recipes | Minimal copy-paste Kuda v0.14.0 recipes for common tasks. -->
 1. Hello binary (with explicit stdout capability):
    pkg main
    func main() -> i32 uses /io/stdout:wo { println("hello"); return 0 }

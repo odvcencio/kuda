@@ -11,8 +11,8 @@ func TestDefaultCatalogParsesAll23EmbeddedModules(t *testing.T) {
 		t.Fatalf("embedded module parse errors:\n%s", strings.Join(cat.ParseErrors, "\n"))
 	}
 	stdNames, xNames := cat.ModuleNames()
-	if len(stdNames) != 16 {
-		t.Fatalf("expected 16 std.* modules, got %d: %v", len(stdNames), stdNames)
+	if len(stdNames) != 17 {
+		t.Fatalf("expected 17 std.* modules, got %d: %v", len(stdNames), stdNames)
 	}
 	if len(xNames) != 7 {
 		t.Fatalf("expected 7 x.* modules, got %d: %v", len(xNames), xNames)

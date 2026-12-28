@@ -213,8 +213,8 @@ func checkStdlibSourceClean(t *testing.T, modName string) []byte {
 }
 
 func TestStdlibTextJsonPathErgonomics(t *testing.T) {
-	if got := len(stdlib.Modules()); got != 16 {
-		t.Fatalf("len(stdlib.Modules()) = %d, want 16 (%v)", got, stdlib.Modules())
+	if got := len(stdlib.Modules()); got != 17 {
+		t.Fatalf("len(stdlib.Modules()) = %d, want 17 (%v)", got, stdlib.Modules())
 	}
 
 	// 1. std.text

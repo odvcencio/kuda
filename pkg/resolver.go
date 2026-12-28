@@ -48,8 +48,9 @@ type LoadedPackage struct {
 	Files          []string
 	Sources        map[string][]byte
 	ASTs           []*frontend.File
-	Imports        []string
-	Hash           string
+	Imports         []string
+	ResolvedImports map[*frontend.ImportDecl]string
+	Hash            string
 	Diags          []diag.Diagnostic
 }
 
@@ -257,6 +258,7 @@ func loadPackageGraph(proj *Project, includeTests bool, standalone *frontend.Fil
 		proj.PkgByName[name] = lp
 
 		// Resolve all imports declared by files in this package.
+		lp.ResolvedImports = make(map[*frontend.ImportDecl]string)
 		seenDep := make(map[string]bool)
 		var imports []string
 		for _, astFile := range lp.ASTs {
@@ -268,19 +270,13 @@ func loadPackageGraph(proj *Project, includeTests bool, standalone *frontend.Fil
 				if !ok || depName == name {
 					continue
 				}
+				lp.ResolvedImports[imp] = depName
 				if !depStd {
 					canonImporter := canonicalPkgName(modRoot, dir, m, name)
-					if ierr := checkInternalVisibility(name, depName); ierr != nil {
-						return ierr
-					}
-					if ierr := checkInternalVisibility(name, canonDepPkg); ierr != nil {
-						return ierr
-					}
-					if ierr := checkInternalVisibility(canonImporter, depName); ierr != nil {
-						return ierr
-					}
-					if ierr := checkInternalVisibility(canonImporter, canonDepPkg); ierr != nil {
-						return ierr
+					for _, pair := range [][2]string{{name, depName}, {name, canonDepPkg}, {canonImporter, depName}, {canonImporter, canonDepPkg}} {
+						if ierr := checkInternalVisibility(pair[0], pair[1]); ierr != nil {
+							return ierr
+						}
 					}
 				}
 				if !seenDep[depName] {
@@ -512,8 +508,18 @@ func loadDiskPackage(name, dir string, m *Manifest, includeTests bool) (*LoadedP
 		Sources:        make(map[string][]byte, len(files)),
 	}
 	var combined strings.Builder
-	var declaredPkg string
-	var declaredPkgFile string
+	var declaredPkg, declaredPkgFile string
+	recordPkg := func(astFile *frontend.File, fname string) error {
+		if pkgDecl := strings.TrimSpace(astFile.Package); pkgDecl != "" {
+			if declaredPkg == "" {
+				declaredPkg, declaredPkgFile = pkgDecl, fname
+			} else if declaredPkg != pkgDecl {
+				return fmt.Errorf("KD5005: mixed package declarations in %s: %s declares %q, %s declares %q", dir, declaredPkgFile, declaredPkg, fname, pkgDecl)
+			}
+		}
+		lp.ASTs = append(lp.ASTs, astFile)
+		return nil
+	}
 	for _, fname := range files {
 		full := filepath.Join(dir, fname)
 		src, err := os.ReadFile(full)
@@ -521,26 +527,15 @@ func loadDiskPackage(name, dir string, m *Manifest, includeTests bool) (*LoadedP
 			return nil, fmt.Errorf("read %s: %w", full, err)
 		}
 		lp.Sources[fname] = src
-		combined.WriteString(fname)
-		combined.WriteByte(':')
-		combined.WriteString(HashBytes(src))
-		combined.WriteByte('\n')
-
+		combined.WriteString(fname + ":" + HashBytes(src) + "\n")
 		astFile, diags, err := frontend.Parse(full, src)
 		if err != nil {
 			lp.Diags = append(lp.Diags, diags...)
 			return nil, fmt.Errorf("parse %s: %w", full, err)
 		}
-		if pkgDecl := strings.TrimSpace(astFile.Package); pkgDecl != "" {
-			if declaredPkg == "" {
-				declaredPkg = pkgDecl
-				declaredPkgFile = fname
-			} else if declaredPkg != pkgDecl {
-				return nil, fmt.Errorf("KD5005: mixed package declarations in %s: %s declares %q, %s declares %q",
-					dir, declaredPkgFile, declaredPkg, fname, pkgDecl)
-			}
+		if err := recordPkg(astFile, fname); err != nil {
+			return nil, err
 		}
-		lp.ASTs = append(lp.ASTs, astFile)
 	}
 	for _, kfn := range kdmFiles {
 		full := filepath.Join(dir, kfn)
@@ -555,26 +550,15 @@ func loadDiskPackage(name, dir string, m *Manifest, includeTests bool) (*LoadedP
 		virtName := kfn + ".kd"
 		lp.Files = append(lp.Files, virtName)
 		lp.Sources[virtName] = lowered
-		combined.WriteString(kfn)
-		combined.WriteByte(':')
-		combined.WriteString(HashBytes(raw))
-		combined.WriteByte('\n')
-
+		combined.WriteString(kfn + ":" + HashBytes(raw) + "\n")
 		astFile, diags, err := frontend.Parse(full+".kd", lowered)
 		if err != nil {
 			lp.Diags = append(lp.Diags, diags...)
 			return nil, fmt.Errorf("parse lowered %s: %w", full, err)
 		}
-		if pkgDecl := strings.TrimSpace(astFile.Package); pkgDecl != "" {
-			if declaredPkg == "" {
-				declaredPkg = pkgDecl
-				declaredPkgFile = kfn
-			} else if declaredPkg != pkgDecl {
-				return nil, fmt.Errorf("KD5005: mixed package declarations in %s: %s declares %q, %s declares %q",
-					dir, declaredPkgFile, declaredPkg, kfn, pkgDecl)
-			}
+		if err := recordPkg(astFile, kfn); err != nil {
+			return nil, err
 		}
-		lp.ASTs = append(lp.ASTs, astFile)
 	}
 	lp.DeclaredPkg = declaredPkg
 	lp.Hash = HashBytes([]byte(combined.String()))
@@ -669,55 +653,44 @@ func resolveImportTarget(
 	if p == "" {
 		return "", "", "", "", false, nil, false, nil
 	}
-	pNorm := strings.ReplaceAll(p, "::", ".")
-
-	// 1. Embedded imports take precedence over disk packages.
-	if embedded.IsImport(pNorm) {
-		name := resolveImportDeclPkg(imp, curManifest, rootManifest)
-		if name == "std.simd" {
+	sep, pNorm := ".", strings.ReplaceAll(p, "::", ".")
+	if imp.IsStr {
+		sep, pNorm = "/", p
+		if p == "." || p == ".." || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../") || strings.HasPrefix(p, "/") || strings.Contains(p, "\\") {
+			ex := "app"
+			if rootManifest != nil && rootManifest.Package.Module != "" {
+				ex = rootManifest.Package.Module
+			} else if rootManifest != nil && rootManifest.Package.Name != "" {
+				ex = rootManifest.Package.Name
+			}
+			return "", "", "", "", false, nil, false, fmt.Errorf("KD5003: relative quoted import %q from %s is not supported; use module-path imports (e.g. import %q)", p, curPkg, ex+"/<pkg>")
+		}
+	}
+	dotted := strings.ReplaceAll(pNorm, "/", ".")
+	if embedded.IsImport(dotted) {
+		if dotted == "std.simd" {
 			return "", "", "", "", false, nil, false, nil
 		}
-		return name, "", "", name, true, nil, true, nil
+		return resolveImportDeclPkg(imp, curManifest, rootManifest), "", "", dotted, true, nil, true, nil
 	}
 
-	// 2. Reject quoted relative imports (`import "../foo"` / `import "./foo"`).
-	if imp.IsStr {
-		modExample := "app"
-		if rootManifest != nil && rootManifest.Package.Name != "" {
-			modExample = rootManifest.Package.Name
-		}
-		return "", "", "", "", false, nil, false, fmt.Errorf("KD5003: relative quoted import %q from %s is not supported; use module-rooted dotted imports (e.g. import %s.<pkg>)", p, curPkg, modExample)
-	}
-
-	// 3. Explicit `[dependencies]` lookup (current module manifest first, then root manifest).
-	rootName := pNorm
-	var subSegs []string
-	if idx := strings.IndexByte(pNorm, '.'); idx >= 0 {
-		rootName = pNorm[:idx]
-		subSegs = strings.Split(pNorm[idx+1:], ".")
-	}
-	lookupDep := func(m *Manifest, baseDir string) (string, string, string, *Manifest, bool, error) {
-		if m == nil {
-			return "", "", "", nil, false, nil
-		}
-		dep, found := m.Dependencies[rootName]
+	resolveDep := func(m *Manifest, baseDir, depKey string, dep Dependency, found bool, subSegs []string) (string, string, string, *Manifest, bool, error) {
 		depModRoot := dep.Path
-		if r := lookupModReplace(m, rootManifest, rootName, dep.Module); r != "" {
+		if r := lookupModReplace(m, rootManifest, depKey, dep.Module); r != "" {
 			depModRoot = r
 		} else if !found {
 			return "", "", "", nil, false, nil
 		} else if depModRoot == "" && dep.Module != "" && dep.Version != "" {
-			cacheDir := kudaModCacheDir()
-			privDir := filepath.Join(cacheDir, "private", filepath.FromSlash(dep.Module)+"@"+dep.Version)
-			pubDir := filepath.Join(cacheDir, filepath.FromSlash(dep.Module)+"@"+dep.Version)
-			if st, e := os.Stat(privDir); e == nil && st.IsDir() {
-				depModRoot = privDir
-			} else if st, e := os.Stat(pubDir); e == nil && st.IsDir() {
-				depModRoot = pubDir
+			c := kudaModCacheDir()
+			priv, pub := filepath.Join(c, "private", filepath.FromSlash(dep.Module)+"@"+dep.Version), filepath.Join(c, filepath.FromSlash(dep.Module)+"@"+dep.Version)
+			if st, e := os.Stat(priv); e == nil && st.IsDir() {
+				depModRoot = priv
+			} else if st, e := os.Stat(pub); e == nil && st.IsDir() {
+				depModRoot = pub
 			} else {
-				want := pubDir
+				want := pub
 				if dep.Private || isPrivateMod(dep.Module, m, rootManifest) {
-					want = privDir
+					want = priv
 				}
 				return "", "", "", nil, false, fmt.Errorf("KD5014: module %s@%s not in cache (%s); run: kuda run scripts/kuda_get.kd -- %s@%s", dep.Module, dep.Version, want, dep.Module, dep.Version)
 			}
@@ -742,76 +715,91 @@ func resolveImportTarget(
 		if info, serr := os.Stat(targetDir); serr != nil || !info.IsDir() {
 			return "", "", "", nil, false, fmt.Errorf("KD5003: imported package %q from %s not found at %s", p, curPkg, targetDir)
 		}
-		realDepRoot, realTargetDir, canonPkg, verr := validateContainedDir(depModRoot, targetDir, dm, p, curPkg)
+		realRoot, realTarget, canonPkg, verr := validateContainedDir(depModRoot, targetDir, dm, p, curPkg)
 		if verr != nil {
 			return "", "", "", nil, false, verr
 		}
 		if canonPkg == "" {
-			canonPkg = pNorm
+			canonPkg = dotted
 		}
-		return realTargetDir, realDepRoot, canonPkg, dm, true, nil
+		return realTarget, realRoot, canonPkg, dm, true, nil
 	}
 
-	pairs := []struct {
+	type modPair struct {
 		m    *Manifest
 		root string
-	}{{curManifest, curModRoot}}
+	}
+	pairs := []modPair{{curManifest, curModRoot}}
 	if rootManifest != nil && rootManifest != curManifest {
-		pairs = append(pairs, struct {
-			m    *Manifest
-			root string
-		}{rootManifest, rootDir})
+		pairs = append(pairs, modPair{rootManifest, rootDir})
 	}
 	for _, pair := range pairs {
-		if targetDir, depModRoot, canonPkg, dm, found, derr := lookupDep(pair.m, pair.root); derr != nil {
-			return "", "", "", "", false, nil, false, derr
-		} else if found {
-			return pNorm, targetDir, depModRoot, canonPkg, false, dm, true, nil
+		if pair.m == nil {
+			continue
 		}
-	}
-
-	// 4. Module-rooted dotted import (`import <module>.<subpkg>...`).
-	checkModRoot := func(m *Manifest, mRoot string) (string, string, string, *Manifest, bool, error) {
-		if m == nil || m.Package.Name == "" {
-			return "", "", "", nil, false, nil
-		}
-		mName := m.Package.Name
-		targetDir := ""
-		if pNorm == mName {
-			targetDir = mRoot
-		} else if strings.HasPrefix(pNorm, mName+".") {
-			sub := strings.TrimPrefix(pNorm, mName+".")
-			targetDir = filepath.Join(append([]string{mRoot}, strings.Split(sub, ".")...)...)
-			if info, serr := os.Stat(targetDir); serr != nil || !info.IsDir() {
-				return "", "", "", nil, false, fmt.Errorf("KD5003: imported package %q from %s not found at %s", p, curPkg, targetDir)
+		var depKey, bestPrefix string
+		var dep Dependency
+		var subSegs []string
+		found := false
+		if imp.IsStr {
+			for k, d := range pair.m.Dependencies {
+				for _, cand := range []string{d.Module, k} {
+					if cand != "" && (p == cand || strings.HasPrefix(p, cand+"/")) && len(cand) > len(bestPrefix) {
+						bestPrefix, depKey, dep, found, subSegs = cand, k, d, true, nil
+						if len(p) > len(cand) {
+							subSegs = strings.Split(p[len(cand)+1:], "/")
+						}
+					}
+				}
 			}
 		} else {
-			return "", "", "", nil, false, nil
+			depKey = pNorm
+			if idx := strings.IndexByte(pNorm, '.'); idx >= 0 {
+				depKey, subSegs = pNorm[:idx], strings.Split(pNorm[idx+1:], ".")
+			}
+			dep, found = pair.m.Dependencies[depKey]
 		}
-		realRoot, realTargetDir, canonPkg, verr := validateContainedDir(mRoot, targetDir, m, p, curPkg)
-		if verr != nil {
-			return "", "", "", nil, false, verr
+		if td, dr, cp, dm, okDep, derr := resolveDep(pair.m, pair.root, depKey, dep, found, subSegs); derr != nil {
+			return "", "", "", "", false, nil, false, derr
+		} else if okDep {
+			return cp, td, dr, cp, false, dm, true, nil
 		}
-		if canonPkg == "" {
-			canonPkg = pNorm
-		}
-		return realTargetDir, realRoot, canonPkg, m, true, nil
 	}
 
 	for _, pair := range pairs {
-		if targetDir, depModRoot, canonPkg, dm, found, merr := checkModRoot(pair.m, pair.root); merr != nil {
-			return "", "", "", "", false, nil, false, merr
-		} else if found {
-			return pNorm, targetDir, depModRoot, canonPkg, false, dm, true, nil
+		m := pair.m
+		if m == nil {
+			continue
 		}
+		mName := m.Package.Name
+		if imp.IsStr && m.Package.Module != "" {
+			mName = m.Package.Module
+		}
+		targetDir := ""
+		if mName != "" && pNorm == mName {
+			targetDir = pair.root
+		} else if mName != "" && strings.HasPrefix(pNorm, mName+sep) {
+			targetDir = filepath.Join(append([]string{pair.root}, strings.Split(strings.TrimPrefix(pNorm, mName+sep), sep)...)...)
+			if info, serr := os.Stat(targetDir); serr != nil || !info.IsDir() {
+				return "", "", "", "", false, nil, false, fmt.Errorf("KD5003: imported package %q from %s not found at %s", p, curPkg, targetDir)
+			}
+		} else {
+			continue
+		}
+		realRoot, realTarget, canonPkg, verr := validateContainedDir(pair.root, targetDir, m, p, curPkg)
+		if verr != nil {
+			return "", "", "", "", false, nil, false, verr
+		}
+		if canonPkg == "" {
+			canonPkg = dotted
+		}
+		return canonPkg, realTarget, realRoot, canonPkg, false, m, true, nil
 	}
 
-	// 5. Built-in compiler pseudo-imports (e.g. `sys.plan9`, `sys.clock`).
-	if isCompilerPseudoImport(p) || isCompilerPseudoImport(pNorm) {
+	if isCompilerPseudoImport(p) || isCompilerPseudoImport(dotted) {
 		return "", "", "", "", false, nil, false, nil
 	}
-
-	return "", "", "", "", false, nil, false, fmt.Errorf("KD5003: imported package %q from %s not found (use module-rooted dotted imports)", p, curPkg)
+	return "", "", "", "", false, nil, false, fmt.Errorf("KD5003: imported package %q from %s not found (use module-path imports)", p, curPkg)
 }
 
 func maybeLoadManifest(dir string) (*Manifest, error) {
@@ -849,9 +837,18 @@ func manglePkgPrefix(name string, used map[string]bool) string {
 	}
 }
 
-func importAliasForDecl(imp *frontend.ImportDecl) string {
+func importAliasForDecl(imp *frontend.ImportDecl, depLP *LoadedPackage) string {
 	if imp.Alias != "" {
 		return imp.Alias
+	}
+	if imp.IsStr {
+		if depLP != nil && depLP.DeclaredPkg != "" && !strings.Contains(depLP.DeclaredPkg, ".") {
+			return depLP.DeclaredPkg
+		}
+		if idx := strings.LastIndexByte(imp.Path, '/'); idx >= 0 {
+			return imp.Path[idx+1:]
+		}
+		return imp.Path
 	}
 	p := strings.ReplaceAll(imp.Path, "::", ".")
 	if idx := strings.LastIndexByte(p, '.'); idx >= 0 {
@@ -862,7 +859,7 @@ func importAliasForDecl(imp *frontend.ImportDecl) string {
 
 // resolveImportDeclPkg maps a file's ImportDecl to its loaded Package.Name in proj.
 func resolveImportDeclPkg(imp *frontend.ImportDecl, curManifest, rootManifest *Manifest) string {
-	p := strings.ReplaceAll(strings.TrimSpace(imp.Path), "::", ".")
+	p := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(imp.Path), "::", "."), "/", ".")
 	if ns, rest, ok := strings.Cut(p, "."); ok && (ns == "std" || ns == "x") {
 		mod, _, _ := strings.Cut(rest, ".")
 		return ns + "." + mod
@@ -914,35 +911,16 @@ func mergeForTarget(proj *Project, target ir.Target) (*frontend.File, error) {
 			}
 		}
 		for _, af := range lp.ASTs {
-			for _, cd := range af.Caps {
-				register(cd.Name, cd.Pub, false)
-			}
-			for _, cd := range af.Consts {
-				register(cd.Name, cd.Pub, false)
-			}
-			for _, gd := range af.Globals {
-				register(gd.Name, gd.Pub, false)
-			}
-			for _, ad := range af.Aliases {
-				register(ad.Name, ad.Pub, false)
-			}
-			for _, sd := range af.Structs {
-				register(sd.Name, sd.Pub, false)
-			}
-			for _, ed := range af.Enums {
-				register(ed.Name, ed.Pub, true)
-			}
-			for _, td := range af.Traits {
-				register(td.Name, td.Pub, false)
-			}
-			for _, ex := range af.Externs {
-				register(ex.Name, ex.Pub, false)
-			}
+			for _, cd := range af.Caps { register(cd.Name, cd.Pub, false) }
+			for _, cd := range af.Consts { register(cd.Name, cd.Pub, false) }
+			for _, gd := range af.Globals { register(gd.Name, gd.Pub, false) }
+			for _, ad := range af.Aliases { register(ad.Name, ad.Pub, false) }
+			for _, sd := range af.Structs { register(sd.Name, sd.Pub, false) }
+			for _, ed := range af.Enums { register(ed.Name, ed.Pub, true) }
+			for _, td := range af.Traits { register(td.Name, td.Pub, false) }
+			for _, ex := range af.Externs { register(ex.Name, ex.Pub, false) }
 			for _, fn := range af.Funcs {
-				if fn.Receiver != nil {
-					continue
-				}
-				register(fn.Name, fn.Pub, false)
+				if fn.Receiver == nil { register(fn.Name, fn.Pub, false) }
 			}
 		}
 		pkgSyms[lp.Name] = syms
@@ -955,12 +933,15 @@ func mergeForTarget(proj *Project, target ir.Target) (*frontend.File, error) {
 			importAliases := make(map[string]string)
 			directImports := make(map[string]pkgSymInfo)
 			for _, imp := range af.Imports {
-				depPkg := resolveImportDeclPkg(imp, nil, proj.Manifest)
+				depPkg := lp.ResolvedImports[imp]
+				if depPkg == "" {
+					depPkg = resolveImportDeclPkg(imp, nil, proj.Manifest)
+				}
 				depSyms, ok := pkgSyms[depPkg]
 				if !ok {
 					continue
 				}
-				alias := importAliasForDecl(imp)
+				alias := importAliasForDecl(imp, proj.PkgByName[depPkg])
 				if alias != "" && alias != "_" {
 					importAliases[alias] = depPkg
 				}
@@ -1389,59 +1370,42 @@ func rewritePackageFile(
 	}
 
 	// Rename own declarations & rewrite all type/expression references.
-	for _, c := range f.Caps {
+	mangle := func(s *string) {
 		if mangleOwn {
-			if ps, ok := ownSyms[c.Name]; ok {
-				c.Name = ps.mangled
+			if ps, ok := ownSyms[*s]; ok {
+				*s = ps.mangled
 			}
 		}
+	}
+	for _, c := range f.Caps {
+		mangle(&c.Name)
 		for i := range c.Entries {
 			rwType(c.Entries[i].TypeRef)
 		}
 	}
 	for _, c := range f.Consts {
-		if mangleOwn {
-			if ps, ok := ownSyms[c.Name]; ok {
-				c.Name = ps.mangled
-			}
-		}
+		mangle(&c.Name)
 		rwType(c.TypeRef)
 		c.Value = rwExpr(c.Value, nil)
 	}
 	for _, g := range f.Globals {
-		if mangleOwn {
-			if ps, ok := ownSyms[g.Name]; ok {
-				g.Name = ps.mangled
-			}
-		}
+		mangle(&g.Name)
 		rwType(g.TypeRef)
 		g.Value = rwExpr(g.Value, nil)
 	}
 	for _, a := range f.Aliases {
-		if mangleOwn {
-			if ps, ok := ownSyms[a.Name]; ok {
-				a.Name = ps.mangled
-			}
-		}
+		mangle(&a.Name)
 		rwType(a.TypeRef)
 	}
 	for _, s := range f.Structs {
-		if mangleOwn {
-			if ps, ok := ownSyms[s.Name]; ok {
-				s.Name = ps.mangled
-			}
-		}
+		mangle(&s.Name)
 		for i := range s.Fields {
 			rwType(s.Fields[i].TypeRef)
 			s.Fields[i].Default = rwExpr(s.Fields[i].Default, nil)
 		}
 	}
 	for _, e := range f.Enums {
-		if mangleOwn {
-			if ps, ok := ownSyms[e.Name]; ok {
-				e.Name = ps.mangled
-			}
-		}
+		mangle(&e.Name)
 		for i := range e.Variants {
 			for _, tt := range e.Variants[i].TupleTypes {
 				rwType(tt)
@@ -1452,11 +1416,7 @@ func rewritePackageFile(
 		}
 	}
 	for _, tr := range f.Traits {
-		if mangleOwn {
-			if ps, ok := ownSyms[tr.Name]; ok {
-				tr.Name = ps.mangled
-			}
-		}
+		mangle(&tr.Name)
 		for _, m := range tr.Methods {
 			rwFn(m, false)
 		}
@@ -1469,11 +1429,7 @@ func rewritePackageFile(
 		}
 	}
 	for _, ex := range f.Externs {
-		if mangleOwn {
-			if ps, ok := ownSyms[ex.Name]; ok {
-				ex.Name = ps.mangled
-			}
-		}
+		mangle(&ex.Name)
 		for i := range ex.Params {
 			rwType(ex.Params[i].TypeRef)
 		}

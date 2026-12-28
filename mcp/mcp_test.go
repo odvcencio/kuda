@@ -141,8 +141,8 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 			extensions++
 		}
 	}
-	if core != 16 || extensions != 7 {
-		t.Fatalf("expected 16 stdlib and 7 x resources, got %d and %d", core, extensions)
+	if core != 17 || extensions != 7 {
+		t.Fatalf("expected 17 stdlib and 7 x resources, got %d and %d", core, extensions)
 	}
 	tqRes := callRPC(t, srv, 19, "resources/read", map[string]string{"uri": "kuda://x/turboquant"})
 	if tqRes.Error != nil || !strings.Contains(string(mustMarshal(tqRes.Result)), "pkg x.turboquant") {
