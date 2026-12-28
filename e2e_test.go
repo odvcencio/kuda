@@ -947,7 +947,8 @@ func TestE2E_Phase5DoctorNewWorkspaceDoc(t *testing.T) {
 		}
 	}
 
-	// 2. kuda new across all 5 templates + check + build/run on cli template
+	// Check every template and run each one with a binary entry point.
+	wantOutput := map[string]string{"cli": "42", "cell": "CELL_OK", "sci": "18.000000", "scene3d": "7"}
 	tmp := t.TempDir()
 	for _, tmpl := range []string{"cli", "cell", "web", "sci", "scene3d"} {
 		projDir := filepath.Join(tmp, "proj_"+tmpl)
@@ -956,16 +957,18 @@ func TestE2E_Phase5DoctorNewWorkspaceDoc(t *testing.T) {
 		if !strings.Contains(chkOut, "diags=0") {
 			t.Fatalf("template %s check failed:\n%s", tmpl, chkOut)
 		}
+		if want, ok := wantOutput[tmpl]; ok {
+			out, _, _ := runLC(t, "run", projDir)
+			if strings.TrimSpace(out) != want {
+				t.Fatalf("scaffolded %s stdout = %q, want %q", tmpl, out, want)
+			}
+		}
 	}
 	cliProj := filepath.Join(tmp, "proj_cli")
 	cliBin := filepath.Join(tmp, "proj_cli_bin")
 	buildOut, _, _ := runLC(t, "build", "--target=bin", "-o", cliBin, cliProj)
 	if !strings.Contains(buildOut, "allocates:null") {
 		t.Fatalf("expected zero-alloc build for scaffolded cli project:\n%s", buildOut)
-	}
-	runOut, _, _ := runLC(t, "run", cliProj)
-	if strings.TrimSpace(runOut) != "42" {
-		t.Fatalf("unexpected scaffolded cli stdout: %q", runOut)
 	}
 
 	// 3. examples/workspace_demo copied into temp dir (keeps repo free of .kuda/)
@@ -1055,7 +1058,7 @@ policy clean_credit {
 	const alefSrc = `
 pkg alef_e2e
 
-func main() -> i32 {
+func main() -> i32 uses /io/stdout:wo {
     let ch: chan<i64> = chan<i64>(8);
     var sum: i64 = 0;
 
