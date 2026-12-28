@@ -701,10 +701,30 @@ func resolveImportTarget(
 			return "", "", "", nil, false, nil
 		}
 		dep, found := m.Dependencies[rootName]
-		if !found || dep.Path == "" {
+		depModRoot := dep.Path
+		if r := lookupModReplace(m, rootManifest, rootName, dep.Module); r != "" {
+			depModRoot = r
+		} else if !found {
+			return "", "", "", nil, false, nil
+		} else if depModRoot == "" && dep.Module != "" && dep.Version != "" {
+			cacheDir := kudaModCacheDir()
+			privDir := filepath.Join(cacheDir, "private", filepath.FromSlash(dep.Module)+"@"+dep.Version)
+			pubDir := filepath.Join(cacheDir, filepath.FromSlash(dep.Module)+"@"+dep.Version)
+			if st, e := os.Stat(privDir); e == nil && st.IsDir() {
+				depModRoot = privDir
+			} else if st, e := os.Stat(pubDir); e == nil && st.IsDir() {
+				depModRoot = pubDir
+			} else {
+				want := pubDir
+				if dep.Private || isPrivateMod(dep.Module, m, rootManifest) {
+					want = privDir
+				}
+				return "", "", "", nil, false, fmt.Errorf("KD5014: module %s@%s not in cache (%s); run: kuda run scripts/kuda_get.kd -- %s@%s", dep.Module, dep.Version, want, dep.Module, dep.Version)
+			}
+		}
+		if depModRoot == "" {
 			return "", "", "", nil, false, nil
 		}
-		depModRoot := dep.Path
 		if !filepath.IsAbs(depModRoot) {
 			depModRoot = filepath.Join(baseDir, depModRoot)
 		}
@@ -732,13 +752,18 @@ func resolveImportTarget(
 		return realTargetDir, realDepRoot, canonPkg, dm, true, nil
 	}
 
-	if targetDir, depModRoot, canonPkg, dm, found, derr := lookupDep(curManifest, curModRoot); derr != nil {
-		return "", "", "", "", false, nil, false, derr
-	} else if found {
-		return pNorm, targetDir, depModRoot, canonPkg, false, dm, true, nil
-	}
+	pairs := []struct {
+		m    *Manifest
+		root string
+	}{{curManifest, curModRoot}}
 	if rootManifest != nil && rootManifest != curManifest {
-		if targetDir, depModRoot, canonPkg, dm, found, derr := lookupDep(rootManifest, rootDir); derr != nil {
+		pairs = append(pairs, struct {
+			m    *Manifest
+			root string
+		}{rootManifest, rootDir})
+	}
+	for _, pair := range pairs {
+		if targetDir, depModRoot, canonPkg, dm, found, derr := lookupDep(pair.m, pair.root); derr != nil {
 			return "", "", "", "", false, nil, false, derr
 		} else if found {
 			return pNorm, targetDir, depModRoot, canonPkg, false, dm, true, nil
@@ -773,13 +798,8 @@ func resolveImportTarget(
 		return realTargetDir, realRoot, canonPkg, m, true, nil
 	}
 
-	if targetDir, depModRoot, canonPkg, dm, found, merr := checkModRoot(curManifest, curModRoot); merr != nil {
-		return "", "", "", "", false, nil, false, merr
-	} else if found {
-		return pNorm, targetDir, depModRoot, canonPkg, false, dm, true, nil
-	}
-	if rootManifest != nil && rootManifest != curManifest {
-		if targetDir, depModRoot, canonPkg, dm, found, merr := checkModRoot(rootManifest, rootDir); merr != nil {
+	for _, pair := range pairs {
+		if targetDir, depModRoot, canonPkg, dm, found, merr := checkModRoot(pair.m, pair.root); merr != nil {
 			return "", "", "", "", false, nil, false, merr
 		} else if found {
 			return pNorm, targetDir, depModRoot, canonPkg, false, dm, true, nil
@@ -809,18 +829,8 @@ type pkgSymInfo struct {
 }
 
 var synthHelperSuffixes = []string{
-	"_wire_align",
-	"_wire_size",
-	"_debug_fields",
-	"_json_schema",
-	"_state_count",
-	"_is_terminal",
-	"_can_transition",
-	"_transition",
-	"_to_json",
-	"_initial",
-	"_debug",
-	"_eq",
+	"_wire_align", "_wire_size", "_debug_fields", "_json_schema", "_state_count", "_is_terminal",
+	"_can_transition", "_transition", "_to_json", "_initial", "_debug", "_eq",
 }
 
 func manglePkgPrefix(name string, used map[string]bool) string {

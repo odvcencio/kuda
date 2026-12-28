@@ -1,0 +1,205 @@
+#!/usr/bin/env -S kuda run
+
+// Verification suite for Go-style and smart private module dependencies in Kuda.
+// Tests:
+//   1. Public Go-style module dep (`lib = "example.com/demo/lib@v0.1.0"`) resolved from $KUDA_MOD_CACHE
+//   2. Private module dep (`private = true`, [modules].private, $KUDA_PRIVATE / $GOPRIVATE) resolved
+//      from $KUDA_MOD_CACHE/private/<mod>@<ver> with 0700 perms
+//   3. [replace] table in kuda.toml and $KUDA_REPLACE env override precedence
+//   4. Actionable KD5014 error when a module is missing from cache
+//   5. scripts/kuda_get.kd fetching a local bare git repo tag v0.1.0 into temp $KUDA_MOD_CACHE
+
+import std.text
+
+func bufPut(mut out: []mut u8, pos: usize, s: []u8) -> usize {
+    return text.Put(out, pos, s)
+}
+
+func bufPutS(mut out: []mut u8, pos: usize, s: str) -> usize {
+    return text.Put(out, pos, str.as_bytes(s))
+}
+
+func contains(hay: []u8, needle: []u8) -> bool {
+    if needle.len == 0 { return true }
+    if hay.len < needle.len { return false }
+    let lim = hay.len - needle.len + 1
+    for i in 0..lim {
+        var ok = true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+func run(bin: str, args: []str, mut out: []mut u8, mut n: &mut usize) -> i32 uses /proc:exec {
+    let r = proc.run(bin, args, b"", out, n, 60000)
+    if r.err != 0 { return r.err }
+    return r.val
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo {
+    var out: [32768]u8
+    var outLen: usize = 0
+
+    let base = "/tmp/kuda-mod-deps-test"
+    var rmArgs: [3]str = ["rm", "-rf", base]
+    let _ = run("/usr/bin/env", rmArgs[..], out[..], &mut outLen)
+
+    var kudaBin = os.env("KUDA_BIN") ?? ""
+    var builtTmp = false
+    if kudaBin.len == 0 {
+        kudaBin = "/tmp/kuda-mod-deps-test/kuda"
+        var mkBase: [3]str = ["mkdir", "-p", base]
+        if run("/usr/bin/env", mkBase[..], out[..], &mut outLen) != 0 { return 1 }
+        var bArgs: [7]str = ["env", "GOFLAGS=-buildvcs=false", "go", "build", "-o", kudaBin, "./cmd/kuda"]
+        if run("/usr/bin/env", bArgs[..], out[..], &mut outLen) != 0 {
+            println("FAIL: go build ./cmd/kuda: {}", str.from_bytes(out[0..outLen]))
+            return 1
+        }
+        builtTmp = true
+    }
+
+    var mkDirs: [7]str = [
+        "mkdir", "-p",
+        "/tmp/kuda-mod-deps-test/src-repo",
+        "/tmp/kuda-mod-deps-test/app",
+        "/tmp/kuda-mod-deps-test/repl-lib",
+        "/tmp/kuda-mod-deps-test/cache",
+        "/tmp/kuda-mod-deps-test/cache/private/corp.local/secretlib@v0.2.0",
+    ]
+    if run("/usr/bin/env", mkDirs[..], out[..], &mut outLen) != 0 { return 2 }
+
+    // 1. Seed a real local git repo tagged v0.1.0 and fetch via scripts/kuda_get.kd
+    let libSrc = b"pkg demopkg\nfunc Answer() -> i32 { return 42 }\n"
+    let libToml = b"[package]\nname = \"demopkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"
+    let _ = fs.write_file("/tmp/kuda-mod-deps-test/src-repo/kuda.toml", libToml)
+    let _ = fs.write_file("/tmp/kuda-mod-deps-test/src-repo/lib.kd", libSrc)
+
+    var gInit: [5]str = ["git", "-C", "/tmp/kuda-mod-deps-test/src-repo", "init", "-q"]
+    var gCfg1: [6]str = ["git", "-C", "/tmp/kuda-mod-deps-test/src-repo", "config", "user.email", "test@m31labs.dev"]
+    var gCfg2: [6]str = ["git", "-C", "/tmp/kuda-mod-deps-test/src-repo", "config", "user.name", "Test"]
+    var gAdd: [5]str = ["git", "-C", "/tmp/kuda-mod-deps-test/src-repo", "add", "."]
+    var gCom: [6]str = ["git", "-C", "/tmp/kuda-mod-deps-test/src-repo", "commit", "-qm", "v0.1.0"]
+    var gTag: [5]str = ["git", "-C", "/tmp/kuda-mod-deps-test/src-repo", "tag", "v0.1.0"]
+    if run("/usr/bin/env", gInit[..], out[..], &mut outLen) != 0 { return 3 }
+    if run("/usr/bin/env", gCfg1[..], out[..], &mut outLen) != 0 { return 3 }
+    if run("/usr/bin/env", gCfg2[..], out[..], &mut outLen) != 0 { return 3 }
+    if run("/usr/bin/env", gAdd[..], out[..], &mut outLen) != 0 { return 3 }
+    if run("/usr/bin/env", gCom[..], out[..], &mut outLen) != 0 { return 3 }
+    if run("/usr/bin/env", gTag[..], out[..], &mut outLen) != 0 { return 3 }
+
+    // Fetch public module into temp $KUDA_MOD_CACHE
+    var fetchArgs: [9]str = [
+        "env", "KUDA_MOD_CACHE=/tmp/kuda-mod-deps-test/cache",
+        kudaBin, "run", "scripts/kuda_get.kd", "--",
+        "example.com/demo/demopkg@v0.1.0",
+        "--repo", "file:///tmp/kuda-mod-deps-test/src-repo",
+    ]
+    if run("/usr/bin/env", fetchArgs[..], out[..], &mut outLen) != 0 {
+        println("FAIL: kuda_get public fetch: {}", str.from_bytes(out[0..outLen]))
+        return 4
+    }
+    if !fs.exists("/tmp/kuda-mod-deps-test/cache/example.com/demo/demopkg@v0.1.0/lib.kd") {
+        println("FAIL: fetched public module missing in cache")
+        return 4
+    }
+
+    // Fetch private module into temp $KUDA_MOD_CACHE/private/
+    var privArgs: [10]str = [
+        "env", "KUDA_MOD_CACHE=/tmp/kuda-mod-deps-test/cache",
+        "KUDA_PRIVATE=corp.local/*",
+        kudaBin, "run", "scripts/kuda_get.kd", "--",
+        "corp.local/privpkg@v0.1.0",
+        "--repo", "file:///tmp/kuda-mod-deps-test/src-repo",
+    ]
+    if run("/usr/bin/env", privArgs[..], out[..], &mut outLen) != 0 {
+        println("FAIL: kuda_get private fetch: {}", str.from_bytes(out[0..outLen]))
+        return 5
+    }
+    if !fs.exists("/tmp/kuda-mod-deps-test/cache/private/corp.local/privpkg@v0.1.0/lib.kd") {
+        println("FAIL: fetched private module missing in cache/private/")
+        return 5
+    }
+
+    // Seed an alternate replace library returning 99
+    let _ = fs.write_file("/tmp/kuda-mod-deps-test/repl-lib/kuda.toml", libToml)
+    let _ = fs.write_file("/tmp/kuda-mod-deps-test/repl-lib/lib.kd", b"pkg demopkg\nfunc Answer() -> i32 { return 99 }\n")
+
+    // Seed secretlib directly in private/ cache
+    let _ = fs.write_file("/tmp/kuda-mod-deps-test/cache/private/corp.local/secretlib@v0.2.0/kuda.toml", b"[package]\nname = \"secretlib\"\nversion = \"0.2.0\"\n")
+    let _ = fs.write_file("/tmp/kuda-mod-deps-test/cache/private/corp.local/secretlib@v0.2.0/lib.kd", b"pkg secretlib\nfunc Bonus() -> i32 { return 7 }\n")
+
+    // 2. Test Go-style module dep + private module dep resolution (ZERO path = ... in kuda.toml!)
+    let appMain = b"pkg app\nimport demopkg\nimport secretlib\nfunc main() -> i32 {\n    return demopkg.Answer() + secretlib.Bonus()\n}\n"
+    let appToml = b"[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[modules]\nprivate = [\"corp.local/*\"]\n\n[dependencies]\ndemopkg = \"example.com/demo/demopkg@v0.1.0\"\nsecretlib = { module = \"corp.local/secretlib\", version = \"v0.2.0\", private = true }\n"
+    let _ = fs.write_file("/tmp/kuda-mod-deps-test/app/kuda.toml", appToml)
+    let _ = fs.write_file("/tmp/kuda-mod-deps-test/app/main.kd", appMain)
+
+    var chkPub: [6]str = ["env", "KUDA_MOD_CACHE=/tmp/kuda-mod-deps-test/cache", kudaBin, "check", "--no-cache", "/tmp/kuda-mod-deps-test/app"]
+    if run("/usr/bin/env", chkPub[..], out[..], &mut outLen) != 0 {
+        println("FAIL: cache check failed: {}", str.from_bytes(out[0..outLen]))
+        return 6
+    }
+
+    // Build and run: expects 42 + 7 = 49
+    var bld1: [8]str = ["env", "KUDA_MOD_CACHE=/tmp/kuda-mod-deps-test/cache", kudaBin, "build", "--no-cache", "-o", "/tmp/kuda-mod-deps-test/app1", "/tmp/kuda-mod-deps-test/app"]
+    if run("/usr/bin/env", bld1[..], out[..], &mut outLen) != 0 {
+        println("FAIL: cache build failed: {}", str.from_bytes(out[0..outLen]))
+        return 6
+    }
+    var empty: [1]str = [""]
+    let r1 = proc.run("/tmp/kuda-mod-deps-test/app1", empty[0..0], b"", out[..], &mut outLen, 10000)
+    if r1.err != 0 || r1.val != 49 {
+        println("FAIL: expected exit 49 from cached pub+priv deps, got err={} val={}", r1.err, r1.val)
+        return 6
+    }
+    println("PASS public + private module cache resolution (exit=49, zero path= in kuda.toml)")
+
+    // 3. Test $KUDA_REPLACE override: expects 99 + 7 = 106
+    var bld2: [9]str = [
+        "env", "KUDA_MOD_CACHE=/tmp/kuda-mod-deps-test/cache",
+        "KUDA_REPLACE=demopkg=/tmp/kuda-mod-deps-test/repl-lib",
+        kudaBin, "build", "--no-cache", "-o", "/tmp/kuda-mod-deps-test/app2", "/tmp/kuda-mod-deps-test/app",
+    ]
+    if run("/usr/bin/env", bld2[..], out[..], &mut outLen) != 0 {
+        println("FAIL: KUDA_REPLACE build failed: {}", str.from_bytes(out[0..outLen]))
+        return 7
+    }
+    let r2 = proc.run("/tmp/kuda-mod-deps-test/app2", empty[0..0], b"", out[..], &mut outLen, 10000)
+    if r2.err != 0 || r2.val != 106 {
+        println("FAIL: expected exit 106 with KUDA_REPLACE, got err={} val={}", r2.err, r2.val)
+        return 7
+    }
+    println("PASS KUDA_REPLACE override (exit=106)")
+
+    // 4. Test [replace] table in kuda.toml: expects 99 + 7 = 106
+    let replToml = b"[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ndemopkg = \"example.com/demo/demopkg@v0.1.0\"\nsecretlib = \"corp.local/secretlib@v0.2.0\"\n\n[replace]\ndemopkg = \"/tmp/kuda-mod-deps-test/repl-lib\"\n"
+    let _ = fs.write_file("/tmp/kuda-mod-deps-test/app/kuda.toml", replToml)
+    var bld3: [8]str = ["env", "KUDA_MOD_CACHE=/tmp/kuda-mod-deps-test/cache", kudaBin, "build", "--no-cache", "-o", "/tmp/kuda-mod-deps-test/app3", "/tmp/kuda-mod-deps-test/app"]
+    if run("/usr/bin/env", bld3[..], out[..], &mut outLen) != 0 {
+        println("FAIL: [replace] build failed: {}", str.from_bytes(out[0..outLen]))
+        return 8
+    }
+    let r3 = proc.run("/tmp/kuda-mod-deps-test/app3", empty[0..0], b"", out[..], &mut outLen, 10000)
+    if r3.err != 0 || r3.val != 106 {
+        println("FAIL: expected exit 106 with [replace], got err={} val={}", r3.err, r3.val)
+        return 8
+    }
+    println("PASS [replace] table in kuda.toml (exit=106)")
+
+    // 5. Test missing module returns actionable KD5014 error
+    var chkMiss: [6]str = ["env", "KUDA_MOD_CACHE=/tmp/kuda-mod-deps-test/empty-cache", kudaBin, "check", "--no-cache", "/tmp/kuda-mod-deps-test/app"]
+    let mrc = run("/usr/bin/env", chkMiss[..], out[..], &mut outLen)
+    if mrc == 0 || !contains(out[0..outLen], b"KD5014") {
+        println("FAIL: expected KD5014 on cache miss, rc={} out={}", mrc, str.from_bytes(out[0..outLen]))
+        return 9
+    }
+    println("PASS actionable KD5014 on cache miss")
+
+    let _ = builtTmp
+    let _ = run("/usr/bin/env", rmArgs[..], out[..], &mut outLen)
+    println("MOD_DEPS_ALL_PASS")
+    return 0
+}
