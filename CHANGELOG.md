@@ -50,7 +50,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kuda build --tape` in the self-hosted compiler makes a Linux/amd64 program that can record a run and replay it.
   - With `KUDA_RECORD=<file>` the program runs normally and writes the result of each system call to a new file. With `KUDA_REPLAY=<file>` it repeats the run from that file: same output, same exit status. The clock, environment, arguments, files, standard input and child results come from the file. A replay changes no file and starts no process.
   - A replay that asks for something else, and a tape that was cut or changed, stop the program with a message and status 72.
-  - Programs that use `par`, `chan`, `alt`, `net` or `proc.exec` are refused at build time, and so are `--seal` with `--tape` and Linux/arm64.
+  - Programs that use `par`, `chan`, `alt` and `net` replay too, so a server can record a session with its clients and repeat it without them and without a network. A tape build runs all branches on one thread, whatever `@budget(threads = N)` says.
+  - `kuda tape list <file>` prints the system calls on a tape. `kuda tape diff <a> <b>` prints the first call in which two tapes differ, and exits with status 1 if there is one. Both report a damaged tape with status 2.
+  - `--tape` works with `--seal`. The manifest then also lists the calls that the recorder makes itself, and says so.
+  - Programs that use `proc.exec` are refused at build time, and so is Linux/arm64.
   - A build without `--tape` produces the same bytes as before. See "Record and replay a program" in `kudac/standalone/README.md`.
 - `kuda test --fn Name` runs only the tests that reach the function `Name`. `kuda test --changed` runs only the tests whose code changed since they last passed, using digests in `.kuda/test-digests`.
 - `kuda build --pgo=<file>` in the self-hosted package compiler reads a report from `--instrument=counts` and uses the measured loop counts to choose which locals get registers on Linux/amd64. It rejects a file that is not a counts report with `KD3402`.

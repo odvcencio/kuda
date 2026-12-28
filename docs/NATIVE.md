@@ -560,8 +560,10 @@ to `<output>.seal.json`. See
 It can also make a Linux/amd64 program that records a run and repeats it.
 With `build --tape`, the program writes the result of each system call to the
 file in `KUDA_RECORD`, and later runs from the file in `KUDA_REPLAY` with the
-same output and exit status. It refuses programs that start worker threads.
-See
+same output and exit status. A server replays a session without its clients and
+without a network. Branches of `par` take turns on one thread in such a build.
+`kuda tape list` prints the system calls on a tape, and `kuda tape diff` prints
+the first one in which two tapes differ. See
 [Record and replay a program](../kudac/standalone/README.md#record-and-replay-a-program).
 
 ## Use the Kuda-written compiler
@@ -734,7 +736,8 @@ preview, run the suites against the compiler you want to test.
 
 The capacity suite generates packages of up to 1.1 MB in a temporary
 folder. It takes about 15 seconds on an x86-64 desktop.
-The seal, tape and error suites need a Linux/amd64 host. The seal suite skips
+The seal, tape and error suites need a Linux/amd64 host; the tape suite also
+needs a loopback network. The seal suite skips
 the Landlock checks on a kernel older than 6.2. The first two suites passed on
 Linux AMD64 with an empty `PATH` for the native compiler and its programs. The
 feature suite also verified ARM64 ELF64 output. ARM64 execution was skipped

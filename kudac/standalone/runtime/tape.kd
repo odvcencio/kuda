@@ -6,6 +6,7 @@ pkg system
 // kernel makes a real system call and never touches the tape.
 extern "linux" func kernel(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i64;
 extern "linux" func tapeRules() -> usize;
+extern "linux" func lend(p: usize, n: usize) -> []mut u8;
 
 // One event on the tape: five words, then `size` bytes that the kernel
 // wrote into the memory of the program.
@@ -18,6 +19,14 @@ struct TapeEvent {
 }
 struct TapeHeader { name: usize, version: usize, }
 struct TapeParts { event: usize, eventSize: usize, data: usize, dataSize: usize, }
+// What the kernel writes in one call: up to three places. The first holds
+// as many bytes as the result says if `counted` is set.
+struct TapeFill {
+    at: [3]usize,
+    size: [3]usize,
+    places: usize,
+    counted: bool,
+}
 
 // 0 passes calls to the kernel, 1 records and 2 replays. It is 0 while the
 // tape itself is at work and in a child after fork.
@@ -27,6 +36,9 @@ var tapeCount: usize
 var tapeSum: usize
 var tapeNow: TapeEvent
 var tapeTable: usize
+var tapeFill: TapeFill
+// Joins the places of one event. A datagram has at most 65,535 bytes.
+var tapeJoined: [65664]u8
 // The arguments and the environment that the program sees. The layout of
 // tapeWords is that of the stack at process entry.
 var tapeText: [2097152]u8
@@ -128,9 +140,40 @@ func tapeLoad(to: usize, n: usize) -> bool {
     return true
 }
 
-// The kernel's side of one call, from the tape. fill has room for the data
-// bytes. exact is false if the result is their number.
-func tapeNext(n: usize, request: usize, fill: usize, room: usize, exact: bool) -> i64 {
+func tapeAlso(at: usize, size: usize) {
+    tapeFill.at[tapeFill.places] = at
+    tapeFill.size[tapeFill.places] = size
+    tapeFill.places = tapeFill.places+1
+}
+// The number of data bytes of a call with this result.
+func tapeSize(result: i64) -> usize {
+    if result < 0 { return 0 }
+    if tapeFill.counted && result as usize <= tapeFill.size[0] { tapeFill.size[0] = result as usize }
+    var sum: usize = 0
+    for i in 0..tapeFill.places { sum = sum+tapeFill.size[i] }
+    return sum
+}
+// The address of the data bytes as one string.
+func tapeData(size: usize) -> usize {
+    if tapeFill.places < 2 { return tapeFill.at[0] }
+    if size > tapeJoined.len { tapeBroken("has no room for this event"); tapeStop() }
+    return (&tapeJoined) as usize
+}
+func tapeCopy(join: bool) {
+    var p: usize = 0
+    for i in 0..tapeFill.places {
+        let n = tapeFill.size[i]
+        let place = lend(tapeFill.at[i],n)
+        for j in 0..n {
+            if join { tapeJoined[p+j] = place[j] }
+            else { place[j] = tapeJoined[p+j] }
+        }
+        p = p+n
+    }
+}
+
+// The kernel's side of one call, from the tape.
+func tapeNext(n: usize, request: usize) -> i64 {
     if !tapeLoad((&tapeNow) as usize,40) {
         tapeBroken("ends before ")
         tapeSayName(n)
@@ -146,17 +189,14 @@ func tapeNext(n: usize, request: usize, fill: usize, room: usize, exact: bool) -
         if tapeNow.number == n { tapeSay(" with different arguments") }
         tapeStop()
     }
-    let size = tapeSize(tapeNow.result,room,exact)
-    if tapeNow.size != size || size > room { tapeDamaged() }
-    if !tapeLoad(fill,size) { tapeBroken("ends inside this event"); tapeStop() }
-    tapeSum = tapeCheck(fill,size)
+    let size = tapeSize(tapeNow.result)
+    if tapeNow.size != size { tapeDamaged() }
+    let data = tapeData(size)
+    if !tapeLoad(data,size) { tapeBroken("ends inside this event"); tapeStop() }
+    tapeSum = tapeCheck(data,size)
     if tapeNow.check != tapeSum { tapeDamaged() }
+    if size > 0 && tapeFill.places > 1 { tapeCopy(false) }
     return tapeNow.result
-}
-func tapeSize(result: i64, room: usize, exact: bool) -> usize {
-    if result < 0 { return 0 }
-    if exact { return room }
-    return result as usize
 }
 func tapeShow(fd: usize, p: usize, n: usize) {
     var at: usize = 0
@@ -168,9 +208,9 @@ func tapeShow(fd: usize, p: usize, n: usize) {
     }
 }
 
-// Enters with the argument block of sys. A rule has 16 bits for each of
-// the arguments a to d, and 12 of them hold the kind. tapeRule in
-// kudac/standalone/tape.kd defines the kinds.
+// Enters with the argument block of sys. A rule has 12 bits for each of
+// the arguments a to e. tapeRule in kudac/standalone/tape.kd defines the
+// kinds.
 func tapeCall(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i64 {
     let mode = tapeMode
     if mode == 0 { return kernel(n,a,b,c,d,e,f) }
@@ -178,25 +218,34 @@ func tapeCall(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usi
     tapeCount = tapeCount+1
     let rule = readWord(tapeFind(n)+8)
     var request = tapeMix(0,n)
-    var fill: usize = 0
-    var room: usize = 0
-    var exact = true
-    for i in 0..4 {
-        let kind = (rule >> (i*16)) & 4095
+    tapeFill.places = 0
+    tapeFill.counted = false
+    for i in 0..5 {
+        let kind = (rule >> (i*12)) & 4095
         let x = readWord((&a) as usize+i*8)
         if kind == 1 { request = tapeMix(request,x) }
         else if kind == 2 { request = tapeMixBytes(request,x,cstring(x).len) }
         else if kind == 3 { request = tapeMixBytes(request,x,c) }
         else if kind == 4 {
             for j in 0..c { request = tapeMixBytes(request,readWord(x+j*16),readWord(x+j*16+8)) }
-        } else if kind == 5 { fill = x; room = c; exact = false }
-        else if kind == 6 { fill = x; room = b*8; request = tapeMixBytes(request,x,room) }
-        else if kind > 256 && x != 0 { fill = x; room = kind-256 }
+        } else if kind == 5 { tapeAlso(x,c); tapeFill.counted = true }
+        else if kind == 6 { tapeAlso(x,b*8); request = tapeMixBytes(request,x,b*8) }
+        else if x == 0 { continue }
+        else if kind == 7 { request = tapeMixBytes(request,x,readWord((&a) as usize+i*8+8)) }
+        else if kind == 8 {
+            let to = readWord((&a) as usize+i*8+8)
+            let size = readWord(to) & 0xffffffff
+            request = tapeMix(request,size)
+            tapeAlso(x,size)
+            tapeAlso(to,4)
+        } else if kind == 9 { request = tapeMixBytes(request,x,16) }
+        else if kind > 256 { tapeAlso(x,kind-256) }
     }
-    // The program ends inside this call, so its event comes first.
+    // The program ends inside this call, so its event comes first. The
+    // result is the status, for people who read the tape.
     if n == 231 {
-        if mode == 1 { tapeStore(n,request,0,0,0) }
-        else { tapeNext(n,request,0,0,true) }
+        if mode == 1 { tapeStore(n,request,(a & 255) as i64,0,0) }
+        else { tapeNext(n,request) }
         kernel(n,a,0,0,0,0,0)
     }
     var result: i64
@@ -204,9 +253,12 @@ func tapeCall(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usi
         result = kernel(n,a,b,c,d,e,f)
         // A child leaves the tape to its parent.
         if n == 57 && result == 0 { return 0 }
-        tapeStore(n,request,result,fill,tapeSize(result,room,exact))
+        let size = tapeSize(result)
+        let data = tapeData(size)
+        if size > 0 && tapeFill.places > 1 { tapeCopy(true) }
+        tapeStore(n,request,result,data,size)
     } else {
-        result = tapeNext(n,request,fill,room,exact)
+        result = tapeNext(n,request)
         if (n == 1 || n == 20) && (a == 1 || a == 2) && result > 0 {
             var left = result as usize
             if n == 1 { tapeShow(a,b,left) }

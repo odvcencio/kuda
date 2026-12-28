@@ -612,9 +612,11 @@ system-call number is not a literal, the build stops and names the function.
 `build --tape` makes a Linux/amd64 program that can write everything the
 kernel tells it to a file, the tape, and later run again from that file. The
 second run gives the same output and the same exit status. The clock, the
-environment, the arguments, files, standard input and the results of child
-programs all come from the tape. Use it to keep a run that failed and repeat
-it as often as you need.
+environment, the arguments, files, standard input, network traffic and the
+results of child programs all come from the tape. Use it to keep a run that
+failed and repeat it as often as you need. This works for a server too: record
+it while real clients use it, then replay the session without a client and
+without a network.
 
 ```sh
 ./bin/kuda build --tape -o ./report report.kd
@@ -644,7 +646,7 @@ anyone.
 Only two kinds of system call really happen in a replay: writes to standard
 output and standard error, and the exit. All others return what the tape says.
 Files are not opened, changed or deleted. No child starts, no signal is sent,
-and a wait takes no time.
+no socket is made, and a wait takes no time.
 
 For each call, a replay compares what the program asks for with the tape: the
 system call, each argument that is not an address, the path, and every byte to
@@ -674,18 +676,68 @@ The recorder writes each event before the program continues. After a crash or
 program causes itself, such as a stack overflow, happens again in the replay
 at the same point.
 
+### Record a server
+
+```sh
+./bin/kuda build --tape -o ./server ./cmd/server
+KUDA_RECORD=session.tape ./server &
+# use it with any client, then stop it
+KUDA_REPLAY=session.tape ./server
+```
+
+A server that you stop with a signal cannot record its own end. The tape then
+ends after the last call that finished. The replay repeats everything up to
+that point and stops with status 72 and a message such as
+`replay stopped at event 616: the tape ends before ppoll`. A server that ends
+by itself replays with its own exit status.
+
+After you fix a bug, build again and replay the old tape. The first answer that
+differs is reported as a divergence at its event number.
+
+### Branches in a tape build
+
+The order in which threads run is not on a tape. A tape build therefore runs
+all branches of `par` on one thread, whatever `@budget(threads = N)` says. A
+branch then changes only when the program waits, and the next one depends on
+the clock and on which connections are ready. Both are on the tape.
+
+This has four effects:
+
+- Branches take turns. A recording uses one processor, so work that is spread
+  over branches to save time takes longer.
+- A loop that waits for another branch with an atomic, such as
+  `while atomic.load_i64(&ready) == 0 {}`, gives the others a turn after every
+  1,000 atomic operations.
+- `io.read_stdin`, `proc.run` and `proc.spawn` let other branches run while
+  they wait.
+- A loop that waits for another branch without a wait and without an atomic
+  hangs in the recording. An example is a loop that calls `fs.exists` until
+  another branch has made the file. The compiler does not detect this. Put
+  `alt { timeout(1ms) => {}, }` in the loop.
+
+A program with `@budget(threads = 1)` runs in a tape build as it does in a
+normal one. It gets no extra turns, so the second and third points do not
+apply to it.
+
 ### What it costs
 
 | Program | Size without | Size with `--tape` |
 |---|---|---|
-| One that prints a line | 1.2 KB | 27.5 KB |
-| This compiler | 5,318 KB | 5,343 KB |
+| One that prints a line | 0.7 KB | 13.4 KB |
+| The DeltaDB server | 284 KB | 297 KB |
+| This compiler | 3,759 KB | 3,771 KB |
 
-Recording adds 0.3 to 0.4 microseconds to each call, and about 0.6 nanoseconds
-for each byte read or written. A call takes 40 bytes on the tape plus the bytes
+Recording adds about 0.3 microseconds to each call, and 0.15 to 0.35
+nanoseconds for each byte read or written. A call takes 40 bytes on the tape plus the bytes
 that the kernel returned. Bytes that the program writes are not stored, only
 their digest. Measured on one x86-64 machine with Linux 6.18 and ext4. A build
 without `--tape` contains none of this code.
+
+A server that answers small requests makes about seven calls and 600 bytes of
+tape for each request. On the same machine, a recording DeltaDB server answered
+120,000 GET requests per second from 8 clients on one processor. The normal
+build answered 129,000 with 5 threads. Both numbers are the median of five
+runs. The replay of those 1.5 seconds took 0.4 seconds.
 
 ### The format
 
@@ -703,28 +755,94 @@ All numbers are little-endian words of 8 bytes.
 - `check` is a digest of all events up to and including this one.
 
 Event 0 is not a call. Its data holds the arguments and then the environment.
-Each string ends in a zero byte. Its result is the number of arguments.
+Each string ends in a zero byte. Its result is the number of arguments. The
+result of `exit_group` is the exit status.
+
+If a call returns data in more than one place, such as the bytes of a datagram
+and the address of its sender, `data` holds the places one after the other.
 
 The digest finds damage. It does not protect against someone who edits a tape
 on purpose.
 
+### Read a tape
+
+`kuda tape list` prints one line per event and then a summary:
+
+```text
+$ ./bin/kuda tape list run.tape
+0 start result=1 bytes=1318
+1 clock_gettime result=0 bytes=16
+2 write result=5 bytes=0
+3 exit_group result=0 bytes=0
+calls=3 bytes=1334 tape=1510 exit=0
+```
+
+Each line has the event number, the system call, its result, and the number of
+bytes that the kernel returned. The summary has the number of calls, the bytes
+returned, the size of the tape and the exit status. `exit=none` means that the
+program did not end by itself. The command does not print the data, but the tape
+file itself holds the environment and all input.
+
+`kuda tape diff` compares two tapes and prints the first event that differs:
+
+```text
+$ ./bin/kuda tape diff first.tape second.tape
+first difference: data
+< 1 clock_gettime result=0 bytes=16
+> 1 clock_gettime result=0 bytes=16
+```
+
+The first line says what differs: `call`, `arguments`, `result`, `data`, or
+`end of tape` if one tape is shorter. Two recordings of a program that reads
+the clock differ at the first clock call.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | `list` read the whole tape; `diff` found no difference |
+| 1 | `diff` found a difference |
+| 2 | Wrong command line, not a tape, or a damaged tape |
+
+Both commands check the header and the digest of every event. For a damaged tape
+they name the event, for example
+`run.tape: the tape is damaged at event 7` or
+`run.tape: the tape ends inside event 7`.
+
+### Seal a tape build
+
+With `--tape --seal`, the filter also allows the calls that the recorder makes
+itself: `read`, `write`, `writev` and `exit_group`. The manifest then describes
+the tape build and not the program that you ship. It says so in two more
+fields:
+
+```json
+  "tape": "built with --tape: system_calls includes recorder_calls, which the recorder makes itself",
+  "recorder_calls": [
+    {"number": 0, "name": "read"},
+    ...
+  ]
+```
+
+Such a program opens its tape before the seal applies, so a program without
+write access to `/fs` can still record. `--seal-deny` refuses the four calls of
+the recorder in a tape build.
+
 ### Limits of this version
 
-- `--tape` refuses a program that uses `par`, `chan`, `alt` or `net`. These
-  start worker threads, and the order in which threads run is not on the tape.
-  The build stops and names the first use, even in a function that is never
-  called.
 - `--tape` refuses `proc.exec`, because another program takes over.
 - A child of `proc.spawn` writes to the terminal itself. Its exit status is on
   the tape and its output is not. `proc.run` returns the output to the
   program, so it replays in full.
-- `--tape` cannot be combined with `--seal`. The seal would list the calls of
-  the recorder too, so it would not describe the program that you ship.
 - `--tape` supports package builds for Linux/amd64. For Linux/arm64 it stops
   with `--tape supports linux/amd64 only`. `kuda run`, `kuda test` and the
   single-file driver do not accept it.
 - The program always has a stack of 8 MiB, whatever `ulimit -s` says. The
   tape uses file descriptor 200, so `ulimit -n` must be higher than that.
+- A program that a signal ends has no exit event. Its replay stops with status
+  72 at the end of the tape and not with the status of the signal.
+- `@budget(stack)` is checked for the program as a normal build runs it. A wait
+  in a tape build can need up to 1 KiB more. A branch has 1 MiB.
+- Recordings and replays of `par` programs do not show errors that need two
+  threads at the same time, such as a data race.
 - If the program closes standard output and opens another file in its place, a
   replay prints what the program wrote to that file.
 
