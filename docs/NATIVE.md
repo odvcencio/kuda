@@ -224,6 +224,17 @@ booleans and integers. String lengths and indices count bytes. An argument
 past the end of the argument list yields an empty string. An invalid
 index or slice exits with status 70.
 
+Triple-quoted strings take their indentation from the closing line.
+Each nonblank line must begin with the same spaces and tabs. The compiler
+removes that prefix, preserves extra indentation and converts CRLF to LF.
+For example, the decode generator uses multiline strings for PTX blocks.
+Build it with the Kuda-written compiler on Linux AMD64.
+
+```sh
+./bin/kudac build --target=native --platform=linux/amd64 scripts/ptx_decode.kd ./emit-decode
+./emit-decode both > decode.ptx
+```
+
 Use `fs.exists(path)` to check a path. `fs.read_file(arena, path)` consumes
 space in a stack arena until the scope ends. `fs.write_file(path, data)`
 truncates the destination. `fs.create_executable(path, data)` requests mode
