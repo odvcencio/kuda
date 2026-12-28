@@ -69,13 +69,8 @@ func desugarDotScopes(file *File) *File {
 	for _, imp := range file.Imports {
 		if imp.Alias != "" && imp.Alias != "_" {
 			importRoots[imp.Alias] = true
-		} else if !imp.IsStr {
-			p := strings.ReplaceAll(imp.Path, "::", ".")
-			if idx := strings.LastIndexByte(p, '.'); idx >= 0 {
-				importRoots[p[idx+1:]] = true
-			} else if p != "" {
-				importRoots[p] = true
-			}
+		} else if name := importScopeName(imp); name != "" {
+			importRoots[name] = true
 		}
 	}
 
@@ -577,7 +572,16 @@ func findFormatSpecColon(s string) int {
 	return -1
 }
 
-// checkUnusedImports emits KD2050 for any imported alias, named item, or bare
+func importScopeName(imp *ImportDecl) string {
+	sep, p := byte('.'), strings.ReplaceAll(imp.Path, "::", ".")
+	if imp.IsStr {
+		sep, p = '/', imp.Path
+	}
+	if idx := strings.LastIndexByte(p, sep); idx >= 0 {
+		return p[idx+1:]
+	}
+	return p
+}
 // package import that is never referenced anywhere in the file.
 // Blank imports (`import ... as _`) suppress the diagnostic.
 func (c *checker) checkUnusedImports() {
@@ -892,13 +896,9 @@ func (c *checker) checkUnusedImports() {
 			}
 			continue
 		}
-		p := strings.ReplaceAll(imp.Path, "::", ".")
-		last := p
-		if idx := strings.LastIndexByte(p, '.'); idx >= 0 {
-			last = p[idx+1:]
-		}
+		last := importScopeName(imp)
 		if !usedScopes[last] && !usedIdents[last] && !hasExternalRef {
-			c.errf(imp.Pos, "KD2050", "remove the unused import or use `import "+p+" as _`",
+			c.errf(imp.Pos, "KD2050", "remove the unused import or use `import "+imp.Path+" as _`",
 				"imported package %q is not used", imp.Path)
 		}
 	}

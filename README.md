@@ -10,7 +10,9 @@
 
 Kuda is a Plan 9-flavoured, zero-GC systems language with explicit capabilities, deterministic memory, formal verification, and direct native compilation. Source files use `.kd` (and `.kdm` for zero-VDOM markup), projects use `kuda.toml`, and **one Typed MIR (`ir/`)** drives every execution backend alongside a **pure-Kuda compiler and native toolchain in `kudac/`**.
 
-> Companion stack: for full-stack web apps, HTTP/WebSocket/SSE servers, KDB, DeltaDB integration, and WebGPU Scene3D, see **[Shimu](https://github.com/odvcencio/shimu)**. For ACID SQL, RESP3, and vector storage, see **[DeltaDB](https://github.com/odvcencio/deltadb)**.
+> **Docs, live playground & WebGPU Scene3D:** **[kuda.m31labs.dev](https://kuda.m31labs.dev)** (built in pure Kuda + Shimu — source in [`odvcencio/kuda-site`](https://github.com/odvcencio/kuda-site)).
+>
+> Companion stack: for full-stack web apps, HTTP/WebSocket/SSE servers, KDB, DeltaDB integration, and WebGPU Scene3D, see **[Shimu](https://github.com/odvcencio/shimu)** ([shimu.m31labs.dev](https://shimu.m31labs.dev)). For ACID SQL, RESP3, and vector storage, see **[DeltaDB](https://github.com/odvcencio/deltadb)**.
 
 ## One Typed MIR, Six Backends
 

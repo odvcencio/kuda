@@ -1,6 +1,6 @@
 # Kuda (`δ&`) Public Roadmap
 
-High-level milestone plan from `v0.5.0` through `v0.13.0` toward `v1.0.0`. For the canonical language specification, see [`docs/SPEC.md`](docs/SPEC.md); for shipped release details, see [`CHANGELOG.md`](CHANGELOG.md); for verified numbers, see [`BENCHMARKS.md`](BENCHMARKS.md).
+High-level milestone plan from `v0.5.0` through `v0.14.0` toward `v1.0.0`. For the canonical language specification, see [`docs/SPEC.md`](docs/SPEC.md); for shipped release details, see [`CHANGELOG.md`](CHANGELOG.md); for verified numbers, see [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## Milestones
 
@@ -15,7 +15,8 @@ High-level milestone plan from `v0.5.0` through `v0.13.0` toward `v1.0.0`. For t
 | `v0.11.0` | `i128`/`u128`, `const` generics, portable SIMD `Vec<T, N>`, closures/iterators/tuples, rich error sets, disjoint borrows, typed `capability`/`Grant`, `@realtime`, `pprof`, zero-JS-file `emit/js`, PTX compute, `x.scene3d` | Shipped |
 | `v0.12.0` | Spartan pure-Kuda pivot (~74k net Go lines cut), hard No-New-Go / zero-Makefile / zero-shell policy, `--target=bin` & `--target=native`, `kuda api` + cross-file `kuda doc`, `@mdpp`/`kuda md`, `@stream component`, `kudac` host absorption | Shipped |
 | `v0.13.0` | Pure-Kuda tooling (`build.kd`, `scripts/*.kd`), `kudac/entity.kd` CRDT merge, Linux native host I/O + v0.11 features, Go-style + smart private module deps (`scripts/kuda_get.kd`, `[replace]`, `$KUDA_PRIVATE`), PTX attention/projection kernels, README + `docs/` sweep | Shipped |
-| `v0.14.0+` | Remaining native pure-Kuda subcommands, cross-platform installers, and continued Stage-0 Go retirement | Planned |
+| `v0.14.0` | Go-style module-path imports (`[package].module`, `"std/..."`, `"github.com/..."`), grouped `kuda fmt` imports, C23 niche optional `??` & struct `*out = next` fixes, `kudac` `some(A.{...})` ASI & comment fmt parity | Shipped |
+| `v0.15.0+` | Remaining native pure-Kuda subcommands, cross-platform installers, and continued Stage-0 Go retirement | Planned |
 | `v1.0.0` | Stability guarantee — **held** until external users, battle-tested production workloads, and explicit maintainer sign-off | Gated |
 
 ## `v0.5.0` — Shipped Foundation

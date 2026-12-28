@@ -2403,8 +2403,12 @@ func (e *emitter) emitStmt(b *strings.Builder, st ir.Stmt, depth int) error {
 		if storeFn != "" {
 			fmt.Fprintf(b, "%s%s(%s, %s);\n", ind, storeFn, ptrExpr, valStr)
 		} else {
-			ct := e.cType(ir.Type{Kind: s.Kind})
-			fmt.Fprintf(b, "%s{ %s _kd_v = (%s)(%s); memcpy(%s, &_kd_v, sizeof(_kd_v)); }\n", ind, ct, ct, valStr, ptrExpr)
+			valTy := s.Val.Type()
+			if valTy.Kind == ir.TypeInvalid {
+				valTy = ir.Type{Kind: s.Kind}
+			}
+			ct := e.cType(valTy)
+			fmt.Fprintf(b, "%s{ %s _kd_v = (%s); memcpy(%s, &_kd_v, sizeof(_kd_v)); }\n", ind, ct, valStr, ptrExpr)
 		}
 		return nil
 
@@ -3057,6 +3061,14 @@ func (e *emitter) emitExpr(ex ir.Expr) (string, error) {
 			return "", err
 		}
 		baseTy := x.Base.Type()
+		if isNicheOptional(baseTy) {
+			if x.Field == "has_val" {
+				return e.emitOptIsSome(baseTy, base), nil
+			}
+			if x.Field == "val" {
+				return base, nil
+			}
+		}
 		if (baseTy.Kind == ir.TypeSlice || baseTy.Kind == ir.TypeStr) && x.Field == "len" {
 			return fmt.Sprintf("((%s).len)", base), nil
 		}

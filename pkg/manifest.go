@@ -21,6 +21,7 @@ const DefaultManifestFile = "kuda.toml"
 
 // PackageMeta describes the `[package]` table of `kuda.toml`.
 type PackageMeta struct {
+	Module  string `json:"module,omitempty"`
 	Name    string `json:"name"`
 	Version string `json:"version"`
 	Edition string `json:"edition,omitempty"`
@@ -128,6 +129,8 @@ func ParseManifest(data []byte) (*Manifest, error) {
 				return nil, fmt.Errorf("line %d: [package].%s: %w", i+1, key, err)
 			}
 			switch key {
+			case "module":
+				m.Package.Module = s
 			case "name":
 				m.Package.Name = s
 			case "version":
@@ -193,8 +196,11 @@ func ParseManifest(data []byte) (*Manifest, error) {
 		}
 	}
 
+	if m.Package.Name == "" && m.Package.Module != "" {
+		m.Package.Name = sanitizePkgName(m.Package.Module[strings.LastIndexByte(m.Package.Module, '/')+1:])
+	}
 	if m.Package.Name == "" && len(m.Workspace.Members) == 0 {
-		return nil, fmt.Errorf("[package].name is required")
+		return nil, fmt.Errorf("[package].name or [package].module is required")
 	}
 	return m, nil
 }
@@ -219,9 +225,9 @@ func sortedMapKeys[V any](m map[string]V) []string {
 // Format serializes m deterministically as canonical `kuda.toml`.
 func (m *Manifest) Format() []byte {
 	var b strings.Builder
-	if m.Package.Name != "" {
+	if m.Package.Name != "" || m.Package.Module != "" {
 		b.WriteString("[package]\n")
-		for _, kv := range [][2]string{{"name", m.Package.Name}, {"version", m.Package.Version}, {"edition", m.Package.Edition}, {"src_dir", m.Package.SrcDir}} {
+		for _, kv := range [][2]string{{"module", m.Package.Module}, {"name", m.Package.Name}, {"version", m.Package.Version}, {"edition", m.Package.Edition}, {"src_dir", m.Package.SrcDir}} {
 			if kv[1] != "" {
 				fmt.Fprintf(&b, "%s = %q\n", kv[0], kv[1])
 			}
