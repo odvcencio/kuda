@@ -79,7 +79,11 @@ func (r *reduction) writeIndexedInputs(k *kernel, out *strings.Builder) {
 			fmt.Fprintf(out, "    mul.wide.u32 %%need, %%cols, %d;\n", in.stride)
 		} else {
 			size := "%wide"
-			if g := in.index.group; g > 1 {
+			if in.index.padded {
+				in.index.writePitch(out, "%need")
+				out.WriteString("    cvt.u64.u32 %offset, %rows;\n    mul.lo.u64 %need, %need, %offset;\n")
+				size = "%need"
+			} else if g := in.index.group; g > 1 {
 				// Round up to include the last partial group. The size
 				// guard limits %wide to at most MaxUint64 / 4.
 				fmt.Fprintf(out, "    add.u64 %%need, %%wide, %d;\n    shr.u64 %%need, %%need, %d;\n", g-1, bits.TrailingZeros32(g))

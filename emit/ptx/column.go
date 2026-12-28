@@ -134,6 +134,7 @@ func (r *columnParts) writeKernel(_ *kernel, out *strings.Builder, _ int) {
     cvt.u32.u64 %row, %row64;
     mul.wide.u32 %start, %row, %cols;
 `)
+	r.writePaddedBases(out)
 	if r.short {
 		// Four independent sums start at columns 0..3. No partial
 		// buffer or final launch is needed for short column ranges.

@@ -764,13 +764,23 @@ The inner loop may define single-assignment locals before the update.
 Use the column index for vector inputs and `row * x.len + j` for a
 row-major matrix. A grouped scale or packed word can use either matrix index
 divided by a constant power of two, for example `scales[i / 8]`.
-Supply `ceil(rows * columns / 8)` scales in that case. Each input must use
+Supply `ceil(rows * columns / 8)` scales in that case.
+
+If each row starts a new group, use `q[row * ((x.len + 7) / 8) + j / 8]`
+for words of eight weights and `scales[row * ((x.len + 63) / 64) + j / 64]`
+for scales shared by 64 weights. Supply `rows * ceil(columns / 8)` words
+and `rows * ceil(columns / 64)` scales. With nine columns each row needs
+two words and one scale. Select the low four bits first with a shift of
+`((j % 8) as u32) * 4u32`. The group size must be a constant power of
+two. Write the padding as a single literal one less than the group size.
+
+Each input must use
 just one indexing pattern. Read-only inputs can be `f32` values, flat
 `@repr(c)` records of `f32` fields, `u32` words or `u16` elements. Widen
 each `u16` with `as u32` before arithmetic. To unpack a `u32`, use constant
 masks or constant shifts from 0 through 31, for example
 `((q >> 4u32) & 15u32) as f32`. A `u32` shift count may also use the
-flat matrix index modulo a power of two up to 32, cast to `u32`, or a
+column or flat matrix index modulo a power of two up to 32, cast to `u32`, or a
 masked word. The compiler must prove the count remains in 0 through 31,
 including after multiplication or a left shift by a constant.
 To load a BF16 weight stored in `w: []u16`,

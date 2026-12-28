@@ -399,6 +399,7 @@ func (r *reduction) writeKernel(k *kernel, out *strings.Builder, groups int) {
 	if r.indexed {
 		r.writeIndexedInputs(k, out)
 	}
+	r.writePaddedBases(out)
 	fmt.Fprintf(out, "    mad.wide.u32 %%dst, %%row, 4, %%base%d;\n", r.dst)
 	out.WriteString(`    mul.wide.u32 %start, %row, %cols;
     mov.f32 %sum, 0f00000000;

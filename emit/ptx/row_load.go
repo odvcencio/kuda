@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"strings"
 
 	"github.com/odvcencio/kuda/ir"
 )
@@ -12,8 +13,8 @@ import (
 // per power-of-two group of matrix elements. One index per argument
 // makes both its required length and load reuse unambiguous.
 type rowIndex struct {
-	vector, columnMajor bool
-	group               uint32
+	vector, columnMajor, padded bool
+	group                       uint32
 }
 
 type rowInput struct {
@@ -47,6 +48,57 @@ func wordLiteral(c *ir.ConstInt) bool {
 	return false
 }
 
+// Match row * ((x.len + g - 1) / g) + j / g with the padding
+// written as one literal. A partial group ends at the row boundary.
+func (r *reduction) paddedGroup(pitch, col ir.Expr) (uint32, bool) {
+	div, ok := col.(*ir.Binary)
+	if !ok || div.Op != "/" || div.Ty.Kind != ir.TypeUsize || localID(div.Left) != r.col || div.Left.Type().Kind != ir.TypeUsize {
+		return 0, false
+	}
+	g, ok := div.Right.(*ir.ConstInt)
+	if !ok || !wordLiteral(g) || g.Val < 2 || g.Val&(g.Val-1) != 0 {
+		return 0, false
+	}
+	ceil, ok := pitch.(*ir.Binary)
+	if !ok || ceil.Op != "/" || ceil.Ty.Kind != ir.TypeUsize {
+		return 0, false
+	}
+	d, ok := ceil.Right.(*ir.ConstInt)
+	if !ok || !wordLiteral(d) || d.Val != g.Val {
+		return 0, false
+	}
+	add, ok := ceil.Left.(*ir.Binary)
+	if !ok || add.Op != "+" || add.Ty.Kind != ir.TypeUsize {
+		return 0, false
+	}
+	pad, ok := add.Right.(*ir.ConstInt)
+	if !ok || !wordLiteral(pad) || pad.Val != g.Val-1 {
+		return 0, false
+	}
+	n, ok := add.Left.(*ir.SliceLen)
+	return uint32(g.Val), ok && localID(n.Slice) == r.bound
+}
+
+// Widen before rounding up. Even at MaxUint32 columns the number
+// of groups fits in a word. It never exceeds the guarded row length.
+func (idx rowIndex) writePitch(out *strings.Builder, reg string) {
+	fmt.Fprintf(out, "    cvt.u64.u32 %s, %%cols;\n    add.u64 %s, %s, %d;\n    shr.u64 %s, %s, %d;\n", reg, reg, reg, idx.group-1, reg, reg, bits.TrailingZeros32(idx.group))
+}
+
+func (r *reduction) writePaddedBases(out *strings.Builder) {
+	for id := range r.args {
+		in := r.inputs[id]
+		if in == nil || !in.index.padded {
+			continue
+		}
+		in.index.writePitch(out, "%offset")
+		fmt.Fprintf(out, `    mul.lo.u64 %%offset, %%row64, %%offset;
+    mul.lo.u64 %%offset, %%offset, %d;
+    add.u64 %%base%d, %%base%d, %%offset;
+`, in.stride, id, id)
+	}
+}
+
 func (r *reduction) index(e ir.Expr) (rowIndex, error) {
 	if id := localID(e); id == r.col {
 		return rowIndex{vector: true, group: 1}, nil
@@ -58,6 +110,11 @@ func (r *reduction) index(e ir.Expr) (rowIndex, error) {
 		case "+":
 			mul, ok := b.Left.(*ir.Binary)
 			if ok && mul.Op == "*" && mul.Ty.Kind == ir.TypeUsize {
+				if localID(mul.Left) == r.row && mul.Left.Type().Kind == ir.TypeUsize {
+					if g, ok := r.paddedGroup(mul.Right, b.Right); ok {
+						return rowIndex{padded: true, group: g}, nil
+					}
+				}
 				length, ok := mul.Right.(*ir.SliceLen)
 				if !ok {
 					break
@@ -102,7 +159,10 @@ func (r *reduction) load(k *kernel, x *ir.IndexGet, field string) (string, error
 	if b.index.group == 0 {
 		b.index = idx
 		b.loaded = map[uint32]string{}
-		if idx.vector {
+		if idx.padded {
+			k.line("shr.u32 %%left, %%j, %d;", bits.TrailingZeros32(idx.group))
+			k.line("mad.wide.u32 %%addr%d, %%left, %d, %%base%d;", id, b.stride, id)
+		} else if idx.vector {
 			k.line("mad.wide.u32 %%addr%d, %%j, %d, %%base%d;", id, b.stride, id)
 		} else {
 			src := "%flat"
@@ -209,8 +269,15 @@ func (r *reduction) fieldIndex(k *kernel, mod *ir.Binary) (string, error) {
 		return "", fmt.Errorf("expected matrix index modulo a power of two from 1 through 32")
 	}
 	idx, err := r.index(mod.Left)
-	if err != nil || idx.vector || idx.group != 1 {
-		return "", fmt.Errorf("expected an ungrouped matrix index for the field offset")
+	if err != nil || idx.group != 1 {
+		return "", fmt.Errorf("expected a column or ungrouped matrix index for the field offset")
+	}
+	if idx.vector {
+		r.packable = false
+		reg := r.temp()
+		k.line("and.b32 %s, %%j, %d;", reg, n.Val-1)
+		r.boundShift(reg, n.Val-1, false)
+		return reg, nil
 	}
 	if !idx.columnMajor || n.Val > 8 {
 		r.packable = false

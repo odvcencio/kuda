@@ -97,6 +97,7 @@ func (b *batchedRows) writeKernel(_ *kernel, out *strings.Builder, _ int) {
 		a := b.args[p.ID]
 		fmt.Fprintf(out, "    ld.param.%s %s, [%s];\n", a.kind, a.reg, a.name(p.ID))
 	}
+	b.writePaddedBases(out)
 	out.WriteString(`    mul.wide.u32 %start, %row, %cols;
     mul.wide.u32 %wide, %begin, %rows;
     add.u64 %wide, %wide, %row64;

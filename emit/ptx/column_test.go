@@ -154,7 +154,7 @@ func TestRejectUnprovenColumnShifts(t *testing.T) {
 		{"non_power", "i % 8", "i % 7"},
 		{"too_wide", "i % 8", "i % 64"},
 		{"group_offset", "i % 8", "(i / 8) % 8"},
-		{"vector_offset", "i % 8", "j % 8"},
+		{"row_offset", "i % 8", "row % 8"},
 		{"divisor", "i / 8", "i / 3"},
 		{"nested", "i / 8", "(i / 2) / 4"},
 	} {
