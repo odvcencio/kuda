@@ -82,8 +82,8 @@ func cli_lint(blob: []u8, src: []u8, raw: []u8, json: bool) -> i32 uses /io/stdo
 
 // In directory mode each input contributes its bytes and one newline.
 // Preserve numeric offsets for consumers and include the source boundaries.
-var cli_unit_names: [256]str
-var cli_unit_ends: [256]usize
+var cli_unit_names: [512]str
+var cli_unit_ends: [512]usize
 var cli_unit_count: usize
 
 func cli_location(off: usize) -> usize uses /io/stdout:wo {
@@ -432,6 +432,14 @@ var cli_used: usize
 var cli_dirs: [128]CliSpan
 var cli_names: [128]CliSpan
 var cli_uses: [128]u64
+// Keep one source location per package, including the spelling of an
+// unknown capability. Propagate it on the same edges as the use masks.
+struct CliDenied {
+    path: CliSpan,
+    capability: CliSpan,
+    offset: u32,
+}
+var cli_denied: [128]CliDenied
 var cli_nodes: u32
 var cli_parent: [1024]u32
 var cli_dep: [1024]u32
@@ -580,6 +588,9 @@ func cli_graph(allow: u64, limited: bool) -> u32 {
                 if rc != PKG_OK { return rc }
                 let parent: u32 = cli_parent[j]
                 cli_uses[parent] = cli_uses[parent] | cli_uses[id]
+                if cli_denied[parent].path.size == 0 {
+                    cli_denied[parent] = cli_denied[id]
+                }
             }
             j = j + 1
         }
@@ -593,7 +604,7 @@ func cli_graph(allow: u64, limited: bool) -> u32 {
 
 // Read actual uses rows, skipping comments and quoted literals. Unknown
 // capabilities retain a bit so an explicit ceiling cannot silently drop them.
-func cli_source_caps(src: []u8) -> u64 {
+func cli_source_caps(id: u32, path: str, src: []u8) -> u64 {
     var mask: u64 = 0
     let n: u32 = src.len as u32
     var i: u32 = 0
@@ -620,6 +631,19 @@ func cli_source_caps(src: []u8) -> u64 {
                     if bit == 0 {
                         bit = PKG_CAP_UNKNOWN
                         if sema_span_starts_with(src, start, i, "/unsafe") { bit = PKG_CAP_UNSAFE_ALL }
+                    }
+                    if cli_root_limited && cli_denied[id].path.size == 0 &&
+                        pkg_check_ceiling_masks(bit,cli_root_allow,true,false) != PKG_OK {
+                        // Scratch paths can be overwritten on the next file.
+                        // A full text arena must still produce the original error.
+                        let mark = cli_used
+                        let file = cli_store(path,"","")
+                        let use_name = cli_store(str.from_bytes(src[start..i]),"","")
+                        if file.size > 0 && use_name.size > 0 {
+                            cli_denied[id] = CliDenied.{path:file,capability:use_name,offset:start}
+                        } else {
+                            cli_used = mark
+                        }
                     }
                     mask = mask | bit
                     i = asi_skip_ws_comments(src, i)
@@ -713,7 +737,7 @@ func cli_read_source(id: u32, dir: str, file: str, hash: str) -> !u32 uses /fs:r
             if !cli_track_source(path,data) { return PKG_ERR_OVERFLOW }
         }
         cli_seen[id] = true
-        cli_uses[id] = cli_uses[id] | cli_source_caps(data)
+        cli_uses[id] = cli_uses[id] | cli_source_caps(id,path,data)
     }
     return PKG_OK
 }
@@ -831,6 +855,8 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
             if id == 0 {
                 allow = m.caps_mask
                 limited = m.has_ceiling
+                cli_root_allow = allow
+                cli_root_limited = limited
                 if !cli_silent {
                     println("package={} deps={} members={} targets={}", cli_string(cli_names[id]), m.dep_count, m.member_count, m.target_count)
                 }
@@ -846,12 +872,17 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
         }
         id = id + 1
     }
-    if cli_native_graph {
-        cli_root_allow = allow
-        cli_root_limited = limited
-        return PKG_OK
-    }
+    if cli_native_graph { return PKG_OK }
     return cli_graph(allow, limited)
+}
+
+func cli_graph_error(rc: u32) uses /io/stderr:wo {
+    let denied = cli_denied[0]
+    if rc == 4202 && denied.path.size > 0 {
+        eprintln("{} at byte {}: KD4202 {} is outside the root capability allowlist",cli_string(denied.path),denied.offset,cli_string(denied.capability))
+        return
+    }
+    eprintln("KD{} package check failed",rc)
 }
 
 func cli_pkg(raw_path: str) -> !i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
@@ -885,7 +916,7 @@ func cli_pkg(raw_path: str) -> !i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
         rc = cli_load_packages(path, str.as_bytes(""))?
     }
     if rc != PKG_OK {
-        eprintln("KD{} package check failed", rc)
+        cli_graph_error(rc)
         return 1
     }
     return 0

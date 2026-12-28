@@ -25,6 +25,7 @@ const (
     Global: usize = 22
     Constant: usize = 23
     Optional: usize = 24
+    Alias: usize = 25
 )
 struct Type {
     kind: usize,
@@ -73,7 +74,7 @@ struct ImportBinding {
     next: usize,
 }
 var packagePath: [256]str
-var importHead: [256]usize
+var importHead: [512]usize
 var imported: [8192]ImportBinding
 var bindingCount: usize
 var root: usize
@@ -165,7 +166,7 @@ func lookup(ns: usize, name: str) -> usize {
     var found: usize = 0
     var d = buckets[hashName(name,ns)]
     while d != 0 {
-        if decls[d].ns == ns && decls[d].receiver == 0 && tokens[decls[d].name].word == name {
+        if decls[d].ns == ns && decls[d].receiver == 0 && spelling(decls[d].name) == name {
             if call == (decls[d].kind == Function) { return d }
             found = d
         }
@@ -175,11 +176,11 @@ func lookup(ns: usize, name: str) -> usize {
 }
 func declare(k: usize, name: usize, receiver: usize) -> usize {
     if ndecl+1 == decls.len { problem("declaration limit") }
-    let text = tokens[name].word
+    let text = spelling(name)
     if receiver == 0 {
         var prior = buckets[hashName(text,namespace)]
         while prior != 0 {
-            if decls[prior].ns == namespace && decls[prior].receiver == 0 && tokens[decls[prior].name].word == text && ((k == Function) == (decls[prior].kind == Function)) { errorAt(name,"duplicate declaration") }
+            if decls[prior].ns == namespace && decls[prior].receiver == 0 && spelling(decls[prior].name) == text && ((k == Function) == (decls[prior].kind == Function)) { errorAt(name,"duplicate declaration") }
             prior = decls[prior].chain
         }
     }
@@ -255,6 +256,28 @@ func qualified(ns: usize, name: str) -> usize {
     }
     return lookup(ns,name)
 }
+// Resolve aliases in their defining file, never in a caller's generic
+// context. Cache the original type ID so records and enums keep identity.
+var aliasVisiting: [8192]bool
+func aliasType(d: usize) -> usize {
+    if decls[d].ty != 0 { return decls[d].ty }
+    if aliasVisiting[d] { errorAt(decls[d].name,"cyclic type alias") }
+    aliasVisiting[d] = true
+    let saved = pos
+    let old = namespace
+    let count = nparam
+    namespace = decls[d].ns
+    pos = decls[d].start
+    nparam = 0
+    let t = readType()
+    if pos != decls[d].body { problem("invalid alias target") }
+    decls[d].ty = t
+    aliasVisiting[d] = false
+    nparam = count
+    namespace = old
+    pos = saved
+    return t
+}
 func readType() -> usize {
     if take("?") { return compound(Optional,readType(),0) }
     if take("&") || take("*") {
@@ -269,7 +292,7 @@ func readType() -> usize {
         var length: usize = 0
         if tokens[pos].kind == 2 { length = number(word()); pos = pos+1 }
         else {
-            let d = lookup(namespace,ident())
+            let d = qualified(namespace,ident())
             if decls[d].kind != Constant { problem("constant array length") }
             length = decls[d].address
         }
@@ -287,9 +310,10 @@ func readType() -> usize {
     let k = primitive(name)
     if k != 0 { return k }
     for i in 0..nparam {
-        if name == tokens[typeParam[i]].word { return binding[i] }
+        if name == spelling(typeParam[i]) { return binding[i] }
     }
     let d = qualified(namespace,name)
+    if decls[d].kind == Alias { return aliasType(d) }
     if decls[d].kind != Record && decls[d].kind != Enum { errorAt(start,"unknown type") }
     if decls[d].start != 0 { return recordType(d) }
     let t = decls[d].ty
@@ -304,7 +328,7 @@ func layout(d: usize, t: usize) {
     pos = decls[d].body+1
     types[t].alignment = 1
     types[t].size = 0
-    let end = tokens[pos-1].mate
+    let end = partner(pos-1)
     var fields: usize = 0
     var names: [256]usize
     var kinds: [256]usize
@@ -339,7 +363,7 @@ func layout(d: usize, t: usize) {
 }
 func field(t: usize, s: str) -> usize {
     for i in types[t].first..types[t].first+types[t].fields {
-        if tokens[members[i].name].word == s { return i }
+        if spelling(members[i].name) == s { return i }
     }
     errorAt(pos-1,"unknown field")
     return 0
@@ -354,7 +378,7 @@ func recordType(d: usize) -> usize {
     need("<")
     let a = readType()
     var b: usize = 0
-    if tokens[params+1].word == "," { need(","); b = readType() }
+    if spelling(params+1) == "," { need(","); b = readType() }
     need(">")
     for i in 14..ntype+1 {
         if types[i].decl == d && genericFirst[i] == a && genericSecond[i] == b { return i }

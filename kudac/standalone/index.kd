@@ -19,12 +19,30 @@ var attrStart: usize
 
 func budget(d: usize, start: usize, end: usize) {
     for i in start..end {
-        if tokens[i+1].word != "=" { continue }
-        if tokens[i].word == "threads" && namespace == root && tokens[end].word == "main" {
-            threads = number(tokens[i+2].word)
+        if spelling(i+1) != "=" { continue }
+        if spelling(i) == "threads" && namespace == root && spelling(end) == "main" {
+            threads = number(spelling(i+2))
             if threads < 1 || threads > 64 { errorAt(i,"invalid worker count") }
         }
-        if tokens[i].word == "disk_write" { decls[d].diskLimit = number(tokens[i+2].word)+1 }
+        if spelling(i) == "disk_write" { decls[d].diskLimit = number(spelling(i+2))+1 }
+    }
+}
+// Record the target token interval now. Resolution waits until the
+// declaration pass has seen every sibling file and imported package.
+func scanAliasTarget(depth: usize) {
+    if depth >= 256 { problem("alias nesting limit") }
+    while true {
+        if take("?") { continue }
+        if take("&") || take("*") { take("mut"); continue }
+        if is("[") { skipGroup(); take("mut"); continue }
+        break
+    }
+    ident()
+    if take(".") { ident() }
+    if take("<") {
+        scanAliasTarget(depth+1)
+        while take(",") { scanAliasTarget(depth+1) }
+        need(">")
     }
 }
 func scanDecl() {
@@ -50,6 +68,16 @@ func scanDecl() {
             ident()
             if !take(",") { take(";") }
         }
+        return
+    }
+    if take("type") {
+        let name = pos
+        ident()
+        let d = declare(Alias,name,0)
+        need("=")
+        decls[d].start = pos
+        scanAliasTarget(0)
+        decls[d].body = pos
         return
     }
     take("linear")
@@ -84,8 +112,8 @@ func scanDecl() {
         }
         decls[d].body = pos
         if !trusted[tokens[pos].unit] {
-            for i in pos+1..tokens[pos].mate {
-                if tokens[i].kind == 1 && (tokens[i].word == "par" || tokens[i].word == "chan" || tokens[i].word == "alt" || (tokens[i].word == "net" && tokens[i+1].word == ".")) { parallel = true }
+            for i in pos+1..partner(pos) {
+                if tokens[i].kind == 1 && (spelling(i) == "par" || spelling(i) == "chan" || spelling(i) == "alt" || (spelling(i) == "net" && spelling(i+1) == ".")) { parallel = true }
             }
         }
         skipGroup()
@@ -137,31 +165,58 @@ func scanDecl() {
         }
         if take("=") {
             decls[d].initial = pos
-            let negative = take("-")
-            if tokens[pos].kind == 2 {
-                let val = number(word())
-                decls[d].address = val
-                if negative { decls[d].address = 0-val }
-            } else if is("true") { decls[d].address = 1 }
-            else if !is("false") && tokens[pos].kind != 3 {
-                let other = lookup(namespace,word())
-                if decls[other].kind != Constant { problem("expected constant initializer") }
-                decls[d].address = decls[other].address
-                if negative { decls[d].address = 0-decls[d].address }
+            take("-")
+            if tokens[pos].kind == 3 { pos = pos+1 }
+            else {
+                while true {
+                    if tokens[pos].kind == 2 { pos = pos+1 }
+                    else {
+                        ident()
+                        if take(".") { ident() }
+                    }
+                    if !take("+") && !take("-") { break }
+                }
             }
-            pos = pos+1
-            while is("+") || is("-") {
-                let subtract = is("-")
-                pos = pos+1
-                if tokens[pos].kind != 2 { problem("expected numeric constant") }
-                let term = number(word())
-                if subtract { decls[d].address = decls[d].address-term }
-                else { decls[d].address = decls[d].address+term }
-                pos = pos+1
-            }
+            decls[d].body = pos
         }
         if !group { break }
     }
+}
+
+// Imported constants may occur after their users in source order. Evaluate
+// initializers before laying out array lengths or reserving global storage.
+var initializerState: [8192]u8
+func initializer(d: usize) -> usize {
+    if initializerState[d] == 2 { return decls[d].address }
+    if initializerState[d] == 1 { errorAt(decls[d].name,"cyclic constant initializer") }
+    initializerState[d] = 1
+    let saved = pos
+    let ns = namespace
+    namespace = decls[d].ns
+    pos = decls[d].initial
+    var v: usize = 0
+    while pos < decls[d].body {
+        let subtract = take("-")
+        if !subtract { take("+") }
+        var term: usize = 0
+        if tokens[pos].kind == 2 { term = number(word()); pos = pos+1 }
+        else if tokens[pos].kind == 3 { pos = pos+1 }
+        else if take("true") { term = 1 }
+        else if !take("false") {
+            let at = pos
+            let other = qualified(namespace,ident())
+            if decls[other].kind != Constant || decls[other].initial == 0 || tokens[decls[other].initial].kind == 3 {
+                errorAt(at,"expected numeric or boolean constant")
+            }
+            term = initializer(other)
+        }
+        if subtract { v = v-term } else { v = v+term }
+    }
+    decls[d].address = v
+    initializerState[d] = 2
+    pos = saved
+    namespace = ns
+    return v
 }
 
 func declarations() {
@@ -171,8 +226,14 @@ func declarations() {
         while pos < last[u] { scanDecl() }
     }
     for d in 1..ndecl+1 {
+        if (decls[d].kind == Global || decls[d].kind == Constant) && decls[d].initial != 0 {
+            initializer(d)
+        }
+    }
+    for d in 1..ndecl+1 {
         namespace = decls[d].ns
         let k = decls[d].kind
+        if k == Alias { aliasType(d) }
         if k == Record && decls[d].start == 0 { layout(d,decls[d].ty) }
         if k == Global || k == Constant {
             pos = decls[d].start
@@ -185,7 +246,7 @@ func declarations() {
                 let loc = reserve(types[t].size)
                 decls[d].address = loc
                 if init != 0 && (val != 0 || t == String) {
-                    if t == String { literal(str.as_bytes(tokens[init].word)) }
+                    if t == String { literal(str.as_bytes(spelling(init))) }
                     else { imm(val) }
                     byte(0xbf); int32(loc)
                     storeValue(t)
@@ -281,7 +342,7 @@ func method(t: usize, name: str) -> usize {
     let ns = namespace
     for i in 1..ndecl+1 {
         let r = decls[i].receiver
-        if r != 0 && tokens[decls[i].name].word == name {
+        if r != 0 && spelling(decls[i].name) == name {
             namespace = decls[i].ns
             pos = r+1
             take("mut")
