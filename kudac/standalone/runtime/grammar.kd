@@ -5,6 +5,52 @@ func LoadEmbeddedGrammar() {
     cli_embedded_grammar = @embed_bytes("grammar/kuda.gtsv3raw")
 }
 
+// Keep source offsets local to each file. The ordinary CLI handles ASI,
+// parsing and strict lint, so a tree and a single file use identical rules.
+func lint_files(blob: []u8, paths: []str, json: bool, group: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if gtsv3_load(blob) != 0 { eprintln("kuda: invalid lint grammar"); return 2 }
+    if group && json { print("{\"reports\":[") }
+    var failed: usize = 0
+    for i in 0..paths.len {
+        let path = paths[i]
+        cli_unit_count = 0
+        cli_input_path = path
+        if group {
+            cli_lint_path = path
+            if json {
+                if i > 0 { print(",") }
+                doc_reset()
+                doc_put_json_span(path.bytes(),0,path.len as u32)
+                print("{\"file\":\"{}\",\"report\":",g_doc_buf[..doc_len()].as_str())
+            }
+        }
+        let status = cli_input("lint","",json,blob,path,"") ?? -1i32
+        if status < 0 {
+            eprintln("{}: cannot read lint source or input exceeds capacity",path)
+            if json { cli_report(true,"input read or capacity",1,0) }
+        }
+        if status != 0 { failed = failed+1 }
+        if group && json { print("}") }
+    }
+    cli_lint_path = ""
+    if group {
+        if json { println("],\"files\":{},\"ok\":{}}",paths.len,failed == 0) }
+        else { println("lint: files={} failed={}",paths.len,failed) }
+    }
+    if failed != 0 { return 1 }
+    return 0
+}
+
+func LintFiles(paths: []str, json: bool, group: bool, table: str, strict: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    cli_strict = strict
+    if table == "" { return lint_files(cli_builtin_grammar(),paths,json,group) }
+    arena grammar(524288) {
+        let blob = fs.read_file(grammar,table)
+        if blob.err != 0 { eprintln("kuda: cannot read grammar {}",table); return 2 }
+        return lint_files(blob.val,paths,json,group)
+    }
+}
+
 func package_mismatch(unit: []u8,src: []u8,off: usize,json: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
     cli_reset_position()
     let p = cli_position(unit,cli_offset(unit,src,off as u32))
@@ -23,8 +69,7 @@ var has_imports: bool
 func HasImports() -> bool { return has_imports }
 
 // Whether the source that the last check read declares the function main.
-func HasMain() -> bool {
-    let src = g_asi_buf[0..g_asi_len as usize]
+func HasMain(src: []u8) -> bool {
     for i in 0..g_ast_decl_count {
         if ast_kind[i] != AST_DECL_FN || !ast_src_eq(src,ast_name_start[i],ast_name_end[i],"main") { continue }
         // The name of a method follows the closing parenthesis of its receiver.
@@ -46,16 +91,25 @@ func package_name(raw: []u8,fallback: str) -> str {
     return raw[start..end].as_str()
 }
 
+// Reserve half a MiB of aggregate input storage for bundled runtime sources.
+const NativePackageLimit: usize = 5767168
+
+// Short diagnostic checks use the shared ASI buffer. Package builds lend
+// the parser a larger slice of the image before any instructions are emitted.
+func CheckPackage(cmd: str, raw: []u8, names: []str, ends: []usize, json: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return CheckPackageIn(cmd,raw,names,ends,json,g_asi_buf[..])
+}
+
 // Parse each unit independently first. A missing delimiter or a second
 // package cannot be repaired by an unrelated file later in the directory.
 // The grammar accepts repeated package and import clauses, so the final
 // pass sees all sibling declarations and uses the ordinary symbol table.
-func CheckPackage(cmd: str, raw: []u8, names: []str, ends: []usize, json: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func CheckPackageIn(cmd: str, raw: []u8, names: []str, ends: []usize, json: bool, scratch: []mut u8) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let blob = cli_builtin_grammar()
     if gtsv3_load(blob) != 0 { return cli_report(json,"grammar",1,0) }
     ast_init_syms(blob)
     // Each unit ends in one added newline, which is not part of its source.
-    if names.len > 0 && !PackageFits(package_name(raw,names[0]),raw.len-names.len,json) { return 1 }
+    if names.len > 0 && !PackageFits(package_name(raw,names[0]),raw.len-names.len,NativePackageLimit,json) { return 1 }
     let packageSym = ast_find_sym(blob,"pkg_decl")
     let importSym = ast_find_sym(blob,"import_decl")
     has_imports = false
@@ -67,7 +121,9 @@ func CheckPackage(cmd: str, raw: []u8, names: []str, ends: []usize, json: bool) 
         start = ends[i]
         cli_input_path = names[i]
         cli_unit_count = 0
-        let src = asi_normalize(unit)
+        cli_reset_position()
+        let length = asi_normalize_into(unit,scratch)
+        let src = scratch[0..length]
         if asi_overflow() { return cli_full(unit,src,json,"asi",0) }
         let pr = gtsv3_parse(blob,src)
         // An error at the end of the file is not on the added line.
@@ -114,15 +170,21 @@ func CheckPackage(cmd: str, raw: []u8, names: []str, ends: []usize, json: bool) 
         cli_unit_ends[i] = ends[i]
     }
     cli_unit_count = names.len
-    return cli_source(cmd,"native",json,blob,raw,"")
+    var length: usize = 0
+    if cmd == "check" || cmd == "preflight" || cmd == "verify" || cmd == "lint" { length = asi_check_into(raw,scratch) }
+    else { length = asi_normalize_into(raw,scratch) }
+    return cli_normalized(cmd,"native",json,blob,raw,"",scratch[0..length])
 }
 
 // Check one file after its "headers" pass. The report of verify lists the
 // sources of a directory, and not the name of a single file.
-func CheckFile(cmd: str,raw: []u8,name: str,json: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func CheckFile(cmd: str,raw: []u8,name: str,json: bool,scratch: []mut u8) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     cli_unit_count = 0
     cli_input_path = name
-    return cli_source(cmd,"native",json,cli_builtin_grammar(),raw,"")
+    var length: usize = 0
+    if cmd == "check" || cmd == "preflight" || cmd == "verify" || cmd == "lint" { length = asi_check_into(raw,scratch) }
+    else { length = asi_normalize_into(raw,scratch) }
+    return cli_normalized(cmd,"native",json,cli_builtin_grammar(),raw,"",scratch[0..length])
 }
 // Print the success that HoldReport kept back. The units of a directory check
 // name the sources in the report of verify.
@@ -161,15 +223,6 @@ func ScriptHasPackage(src: []u8) -> bool {
     let p = asi_skip_ws_comments(src,0)
     return p+3 < src.len && ast_src_eq(src,p,p+3,"pkg") && !asi_is_id_cont(src[p+3])
 }
-// Native builds pass the actual inputs, including local imports. In
-// standalone pkg mode, enumerate regular sources under the package root.
-// Keep the immutable lock check in cli_files ahead of either path.
-func IncludeSource(path: str, data: []u8,id: u32) -> bool {
-    cli_seen[id] = true
-    cli_uses[id] = cli_uses[id] | cli_source_caps(data)
-    return !cli_track_lock || cli_track_source(path,data)
-}
-func IncludeTest(id: u32) { cli_seen[id] = true }
 
 // `kuda test` checks the test blocks of one package as function bodies.
 func CheckTests(on: bool) { fl_test_blocks = on }
@@ -190,116 +243,3 @@ func NextEntity(from: u32) -> u32 {
 }
 func EntityID(key: u32) -> str { return ent_text(g_ent_keys[key].name) }
 func SumEntity(key: u32) { pkg_sha256_compute(str.as_bytes(ent_text(g_ent_values[key*3+ENT_OURS].full))) }
-
-func scan_package(dir: str,id: u32) -> !u32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
-    var queue: [256]str
-    var buf: [65536]u8
-    var next: usize = 0
-    var count: usize = 1
-    var base = dir
-    while base.len > 1 && base[base.len-1] == 47 { base = str.slice(base,0,base.len-1) }
-    let sub = cli_join(base,"/src","")
-    if sub == "" { return PKG_ERR_OVERFLOW }
-    queue[0] = base
-    if fs.exists(sub) { queue[0] = sub }
-    while next < count {
-        let folder = queue[next]
-        next = next+1
-        let bytes = fs.list(folder,buf)?
-        var i: usize = 0
-        while i < bytes {
-            if bytes-i < 20 { return PKG_ERR_PARSE }
-            let width = (buf[i+16] as usize)+(buf[i+17] as usize)*256
-            if width < 20 || width > bytes-i { return PKG_ERR_PARSE }
-            let kind = buf[i+18]
-            let start = i+19
-            i = i+width
-            if buf[start] == 46 { continue }
-            var end = start
-            while end < i && buf[end] != 0 { end = end+1 }
-            let name = buf[start..end].as_str()
-            if kind == 4 {
-                if count == queue.len { return PKG_ERR_OVERFLOW }
-                let child = cli_join(folder,"/",name)
-                let manifest = cli_join(child,"/kuda.toml","")
-                if child == "" || manifest == "" { return PKG_ERR_OVERFLOW }
-                if fs.exists(manifest) { continue }
-                queue[count] = child
-                count = count+1
-            } else if kind == 8 && name.ends_with(".kd") && !name.ends_with("_test.kd") {
-                let dirPrefix = cli_join(folder,"/","")
-                if dirPrefix == "" { return PKG_ERR_OVERFLOW }
-                let rc = cli_read_source(id,dirPrefix,name,"",b"")?
-                if rc != PKG_OK { return rc }
-            } else if kind == 0 || (kind == 10 && name.ends_with(".kd")) {
-                return PKG_ERR_PARSE
-            }
-        }
-    }
-    return PKG_OK
-}
-
-func InspectManifest(path: str, dir: str, build: bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
-    cli_silent = build
-    cli_package_error = PKG_ERR_PARSE
-    return inspect(path,dir,build)
-}
-func inspect(path: str,dir: str,build: bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
-    let lock = cli_join(dir,"/kuda.lock","")
-    if lock == "" { return 2 }
-    if build && cli_track_lock != fs.exists(lock) { return 2 }
-    cli_root_scanned = true
-    if !build {
-        // Discover nodes before enumerating them. The final pass checks
-        // the same manifests, all source digests and transitive grants.
-        cli_track_lock = fs.exists(lock)
-        let silent = cli_silent
-        cli_silent = true
-        cli_preparing = true
-        let status = cli_pkg(path) ?? 2i32
-        cli_preparing = false
-        cli_silent = silent
-        if status != 0 { return status }
-        cli_indexed = true
-    }
-    if cli_indexed && (!build || !cli_track_lock) {
-        for id in 0..cli_nodes {
-            if build && id == 0 { continue }
-            let folder = cli_string(cli_dirs[id])
-            let rc = scan_package(folder,id as u32) ?? PKG_ERR_PARSE
-            if rc != PKG_OK { cli_package_error = rc; eprintln("KD{} cannot inspect {}",rc,folder); return 1 }
-        }
-    }
-    return cli_pkg(path) ?? 2i32
-}
-
-// Only print a package JSON object for a failure or for an explicit
-// manifest. Directory checks continue with their regular semantic result.
-func CheckManifest(path: str,dir: str,json: bool,only: bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
-    cli_silent = true
-    cli_package_error = PKG_ERR_PARSE
-    let rc = inspect(path,dir,false)
-    if rc != 0 { return ManifestFailure(rc,json) }
-    if json && only { println("{\"ok\":true,\"stage\":\"package\",\"errors\":0,\"codes\":[]}") }
-    else if only { println("manifest checks passed") }
-    return 0
-}
-// The JSON line of a manifest that failed. The text form is already printed.
-func ManifestFailure(rc: i32,json: bool) -> i32 uses /io/stdout:wo {
-    if json { println("{\"ok\":false,\"stage\":\"package\",\"errors\":1,\"codes\":[\"KD{}\"],\"message\":\"{}\"}",cli_package_error,pkg_error_text(cli_package_error)) }
-    return rc
-}
-// `check` of a directory reads every source of the project first. Then it
-// starts again and reads only the inputs of the directory, as build does.
-func CheckProject(dir: str,json: bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
-    let text = cli_used
-    let rc = CheckManifest(dir,dir,json,false)
-    cli_used = text
-    cli_nodes = 0
-    cli_edges = 0
-    cli_indexed = false
-    cli_locked_count = 0
-    for i in 0..cli_seen.len { cli_seen[i] = false; cli_uses[i] = 0 }
-    for i in 0..cli_locked_seen.len { cli_locked_seen[i] = false }
-    return rc
-}
