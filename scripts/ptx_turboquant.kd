@@ -239,7 +239,37 @@ func balance(query: bool) uses /io/stdout:wo {
     line("    @%test mul.rn.f32 %x, %x, %y;")
 }
 
-func encode(key: bool, tag: str, mse: bool) uses /io/stdout:wo {
+// Mixed4 keeps normalized, rotated FP16 vectors beside the ordinary
+// packed cache. Positions 0..3 have permanent slots. Only a single-token
+// append writes slot 4, so prefill blocks can never race for that slot.
+func save_prefix(key: bool, tag: str) uses /io/stdout:wo {
+    line("""
+            {
+            .reg .b16 half;
+            .reg .pred keep;
+            .reg .u32 limit, at;
+            ld.param.u32 at, [T];
+            setp.eq.u32 keep, at, 1;
+            shl.b32 limit, %nk, 2;
+            setp.lt.or.u32 keep, %slot, limit, keep;
+            setp.eq.and.u32 keep, %bits, 4, keep;
+    """)
+    println("    @!keep bra SKIP_PREFIX_{};", tag)
+    if key { line("    ld.param.u64 %addr, [SIGNS];") }
+    else { line("    ld.param.u64 %addr, [RN];") }
+    line("""
+            add.u32 at, limit, %h;
+            min.u32 at, %slot, at;
+            mad.lo.u32 at, at, %n, %d;
+            mad.wide.u32 %addr, at, 2, %addr;
+            cvt.rn.f16.f32 half, %x;
+            st.global.b16 [%addr], half;
+    """)
+    println("SKIP_PREFIX_{}:", tag)
+    line("    }")
+}
+
+func encode(key: bool, tag: str, mse: bool, mixed: bool) uses /io/stdout:wo {
     if key { line("    ld.param.u64 %src, [KEY];") }
     else { line("    ld.param.u64 %src, [VAL];") }
     line("    add.u64 %src, %src, %vec;")
@@ -255,6 +285,7 @@ func encode(key: bool, tag: str, mse: bool) uses /io/stdout:wo {
     if key { rotate("K", "KP", "KG", "KS") }
     else { rotate("V", "VPERM", "VG", "VS") }
     line("    ld.param.u32 %bits, [BITS];")
+    if mixed { save_prefix(key, tag) }
     if key {
         if !mse { line("    sub.u32 %bits, %bits, 1;") }
         line("    ld.param.u64 %src, [CK];")
@@ -375,9 +406,16 @@ func exponential(dest: str) uses /io/stdout:wo {
     println("    mul.rn.f32 %{}, %y, %z;", dest)
 }
 
-// One query head per block. Four warps stripe a prompt, eight stripe a
-// single decode. Mix values in the rotated basis and invert only once.
-func attention(mse: bool) uses /io/stdout:wo {
+// Prefix lanes are contiguous in each 32-channel stripe.
+func read_prefix(key: bool, j: i32) uses /io/stdout:wo {
+    if key { println("    @%keep ld.global.b16 %half, [%precise_k+{}];", j * 64) }
+    else { println("    @%keep ld.global.b16 %half, [%precise_v+{}];", j * 64) }
+    line("    @%keep cvt.f32.f16 %x, %half;")
+}
+
+// One block owns a query head. Each warp accumulates its own value
+// vector and softmax state. Long mixed4 decodes use up to 32 warps.
+func attention(mse: bool, mixed: bool) uses /io/stdout:wo {
     if mse { line("    .visible .entry kd_tq_mse_attention(") }
     else { line("    .visible .entry kd_tq_attention(") }
     line("""
@@ -387,9 +425,17 @@ func attention(mse: bool) uses /io/stdout:wo {
             .param .u64 OUT, .param .u32 POS, .param .u32 T, .param .u32 NQ, .param .u32 NK,
             .param .u32 D, .param .u32 BITS, .param .u32 KSTR, .param .u32 SSTR,
             .param .u32 VSTR, .param .u32 WINDOW)
-        .maxntid 256, 1, 1
-        {
-            .shared .align 16 .f32 a[128], b[128], partial[1024], mx[8], den[8];
+    """)
+    if mixed {
+        line("    .maxntid 1024, 1, 1")
+        line("    {")
+        line("        .shared .align 16 .f32 a[128], b[128], partial[4096], mx[32], den[32];")
+    } else {
+        line("    .maxntid 256, 1, 1")
+        line("    {")
+        line("        .shared .align 16 .f32 a[128], b[128], partial[1024], mx[8], den[8];")
+    }
+    line("""
             .reg .u32 %d, %n, %h, %nk, %nq, %t, %i, %lane, %warp, %warps, %end;
             .reg .u32 %ks, %ss, %vs, %bits, %kb, %koff, %kshift, %voff, %vshift;
             .reg .u32 %tmp, %off, %slot, %j, %word, %code, %sign, %base;
@@ -459,6 +505,18 @@ func attention(mse: bool) uses /io/stdout:wo {
             mov.f32 %m, 0ff149f2ca;
             mov.f32 %l, 0f00000000;
     """)
+    if mixed {
+        line("""
+                .reg .pred %keep;
+                .reg .b16 %half;
+                .reg .u32 %current, %high;
+                .reg .u64 %precise_k, %precise_v;
+                ld.param.u32 %tmp, [T];
+                setp.eq.u32 %test, %tmp, 1;
+                ld.param.u32 %current, [POS];
+                @!%test mov.u32 %current, 0xffffffff;
+        """)
+    }
     for j in 0..4 {
         if j == 2 { line("    @!%large bra ATTEND;") }
         println("    ld.global.f32 %q{}, [%qr+{}];", j, j * 128)
@@ -478,6 +536,18 @@ func attention(mse: bool) uses /io/stdout:wo {
             mov.f32 %mse, 0f00000000;
             mov.f32 %qjl, 0f00000000;
     """)
+    if mixed {
+        line("""
+                setp.lt.u32 %keep, %t, 4;
+                setp.eq.or.u32 %keep, %t, %current, %keep;
+                setp.eq.and.u32 %keep, %bits, 4, %keep;
+                min.u32 %high, %t, 4;
+                mad.lo.u32 %high, %high, %nk, %h;
+                mad.lo.u32 %high, %high, %n, %lane;
+                mad.wide.u32 %precise_k, %high, 2, %signs;
+                mad.wide.u32 %precise_v, %high, 2, %rn;
+        """)
+    }
     for j in 0..4 {
         if j == 2 { line("    @!%large bra SCORE;") }
         if mse {
@@ -489,6 +559,7 @@ func attention(mse: bool) uses /io/stdout:wo {
                     ld.global.f32 %x, [%addr];
                     mad.wide.u32 %kp, %kb, 4, %kp;
             """)
+            if mixed { read_prefix(true, j) }
         } else {
             // K slots have at least one zero pad byte for the upper bits.
             line("""
@@ -562,6 +633,7 @@ func attention(mse: bool) uses /io/stdout:wo {
                 ld.global.f32 %x, [%addr];
                 mad.wide.u32 %vp, %bits, 4, %vp;
         """)
+        if mixed { read_prefix(false, j) }
         println("    mul.rn.f32 %y, %o{}, %alpha;", j)
         println("    fma.rn.f32 %o{}, %prob, %x, %y;", j)
     }
@@ -683,22 +755,23 @@ func prepare_query(mse: bool) uses /io/stdout:wo {
 }
 
 func main() -> i32 uses /io/stdout:wo {
-    let mse = os.argc() == 2 && os.argv(1) == "mse"
+    let mixed = os.argc() == 2 && os.argv(1) == "mixed4"
+    let mse = mixed || (os.argc() == 2 && os.argv(1) == "mse")
     if os.argc() != 1 && !mse { return 2 }
     line(".version 6.4")
     line(".target sm_75")
     line(".address_size 64")
     setup(false, mse, false)
-    encode(true, "K", mse)
-    encode(false, "V", mse)
+    encode(true, "K", mse, mixed)
+    encode(false, "V", mse, mixed)
     line("    ret;")
     line("}")
     setup(true, mse, false)
     prepare_query(mse)
     if mse {
         setup(false, true, true)
-        encode(true, "K", true)
-        encode(false, "V", true)
+        encode(true, "K", true, mixed)
+        encode(false, "V", true, mixed)
         line("""
                 ret;
             PREPARE_Q:
@@ -717,6 +790,6 @@ func main() -> i32 uses /io/stdout:wo {
         """)
         prepare_query(true)
     }
-    attention(mse)
+    attention(mse, mixed)
     return 0
 }
