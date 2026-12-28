@@ -270,12 +270,18 @@ driver takes positional paths, for example
 `build --target=native --platform=linux/arm64 input.kd output`. It
 has different runtime and language coverage. The package compiler
 builds the compiler itself and DeltaDB on Linux/amd64 and Linux/arm64.
-It defaults to the host platform. Either compiler can emit both targets.
+It defaults to the host platform. Each compiler can emit all targets.
 
 ```sh
 ./bin/kuda build --platform=linux/arm64 -o ./hello-arm examples/hello_cell.kd
 ./bin/kuda build --platform=linux/amd64 -o ./hello-x86 examples/hello_cell.kd
+./bin/kuda build --platform=darwin/arm64 -o ./hello-mac examples/hello_cell.kd
 ```
+
+The third program is for macOS on Apple Silicon. That platform has no
+threads, channels or network yet. See
+[Build for macOS on Apple Silicon](#build-for-macos-on-apple-silicon).
+`./bin/kuda targets` prints the platforms and what each one leaves out.
 
 Use `run` for the host platform. To execute a cross-compiled file, move it
 to a matching host or use a compatible emulator.
@@ -449,7 +455,7 @@ calc.kd:12: slice bounds out of range
 calc.kd:15: division by zero
 ~~~
 
-- On Linux/amd64, `run` and `build -o` print the file and the line. The file is relative to
+- On Linux/amd64 and macOS, `run` and `build -o` print the file and the line. The file is relative to
   the folder that holds `kuda.toml`. Without a manifest it is the last
   folder and the file name, so the image does not depend on where the
   checkout lives.
@@ -605,7 +611,8 @@ if you need `run`.
 ### Limits of this version
 
 `--seal` supports package builds for Linux/amd64. For Linux/arm64 it stops
-with `--seal supports linux/amd64 only`. `kuda run` and the single-file driver
+with `--seal supports linux/amd64 only`, and for macOS with
+`--seal is not supported on darwin/arm64`. `kuda run` and the single-file driver
 do not accept it. If a custom library manifest supplies a runtime whose
 system-call number is not a literal, the build stops and names the function.
 
@@ -1013,7 +1020,8 @@ the recorder in a tape build.
   the tape and its output is not. `proc.run` returns the output to the
   program, so it replays in full.
 - `--tape` supports package builds for Linux/amd64. For Linux/arm64 it stops
-  with `--tape supports linux/amd64 only`. `kuda run`, `kuda test` and the
+  with `--tape supports linux/amd64 only`, and for macOS with
+  `--tape is not supported on darwin/arm64`. `kuda run`, `kuda test` and the
   single-file driver do not accept it.
 - The program always has a stack of 8 MiB, whatever `ulimit -s` says. The
   tape uses file descriptor 200, so `ulimit -n` must be higher than that.
@@ -1155,11 +1163,119 @@ To test both servers, run the fixture suite against a compiler:
 ./bin/kuda run scripts/test_kudac_native_serve.kd -- ./bin/kuda
 ```
 
+## Build for macOS on Apple Silicon
+
+`--platform=darwin/arm64` writes a program for macOS on Apple Silicon. You
+can build it on Linux or on the Mac, and the bytes are the same. The build
+needs no Mac, Xcode, SDK, linker or `codesign`.
+
+```sh
+./bin/kuda build --platform=darwin/arm64 -o ./hello-mac examples/hello_cell.kd
+./bin/kuda build --platform=darwin/arm64 -o ./lines-mac examples/wc_script.kd
+./bin/kuda build --platform=darwin/arm64 -o ./kuda-mac kudac/standalone
+```
+
+Copy the files to the Mac with a tool that keeps the file mode, such as
+`scp -p`, and start them. The third one is the compiler. On the Mac it builds
+programs for the Mac by default, runs tests, serves editors and builds
+itself.
+
+The output is a Mach-O file with an ad-hoc signature, which Apple Silicon
+requires of every program. An ad-hoc signature names no developer. The file
+is not notarized, so use it on your own machines. To distribute a program to
+others, sign and notarize it with Apple's tools.
+
+### What is missing on macOS
+
+The build stops with a message that names the feature and the platform:
+
+| Feature | Message |
+| --- | --- |
+| `par`, `chan`, `alt`, `net` in code that `main` can reach | `app/main.kd:4 near 'par': par is not supported on darwin/arm64` |
+| `--seal`, `--tape`, `--instrument=counts` | `--seal is not supported on darwin/arm64` |
+| `--facts` and `kuda facts` | `--facts is not supported on darwin/arm64`. The system calls of a macOS program are not recorded, so its facts would be incomplete |
+| `@assert_fact` on `system_calls` or `failure_calls` | `KD3404 @assert_fact: system_calls is not measured on darwin/arm64`. Assertions on the other facts are checked |
+
+`atomic` operations, `proc.run`, `proc.spawn`, `proc.exec`, files, standard
+input, the environment and the clocks work. macOS on Intel processors is not
+a target.
+
+### What is different on macOS
+
+- Error numbers in a program are those of Linux, for example 39 for a folder
+  that is not empty. A `match` on an error code needs no change.
+- The main thread has a stack of 16 MiB. Linux uses `ulimit -s`, usually
+  8 MiB. A stack that overflows ends the program with SIGSEGV on both.
+- `clock.wall_ns()` has a resolution of 1 microsecond.
+- `fs.fsync` asks the drive to empty its cache (`F_FULLFSYNC`), so it can take
+  longer than on Linux.
+- `proc.run` keeps the input of the child in a file. The file has a name for a
+  moment, in the folder that `TMPDIR` names or else in `/tmp`. `kuda run` and
+  `kuda test` build their program in the same folder.
+- `fs.list` returns the record layout of Linux.
+- A conversion from a float that is outside the range of `i64` gives the
+  nearest value of the range, and a NaN gives 0, as the arm64 processor does.
+  On Linux/amd64 both give the smallest `i64`.
+
+Programs make system calls directly, as on Linux. Apple keeps the numbers of
+these calls in practice but does not promise it, so a new macOS release can
+break a program. The file declares macOS 11.0 as the oldest version. We ran it
+on macOS 27.3.1 only.
+
+### Check a build on Linux
+
+The suite builds programs for macOS, reads their headers and load commands,
+and compares each page hash of the signature with the SHA-256 of the page. It
+runs none of them.
+
+```sh
+./bin/kuda run scripts/test_kudac_darwin.kd -- ./bin/kuda
+```
+
+### Check a build on a Mac
+
+Run these cases by hand after a change to the macOS output. Start in the
+folder of the bundle or the checkout, with the three programs from the start
+of this section and the Linux compiler in `bin/kuda`. Save these two programs
+as well:
+
+~~~kuda
+pkg calc
+
+func Add(a: i32, b: i32) -> i32 { return a + b }
+
+test "adds" { assert(Add(2, 2) == 4) }
+test "adds wrongly" { assert(Add(2, 2) == 5) }
+~~~
+
+~~~kuda
+pkg deep
+
+func down(n: i64) -> i64 { return down(n + 1) + 1 }
+func main() -> i32 { return down(0) as i32 }
+~~~
+
+| Command | Expected output | Status |
+| --- | --- | --- |
+| `codesign -v ./hello-mac` | none | 0 |
+| `codesign -dv ./hello-mac` | among others `Identifier=kuda.native` and `flags=0x20002(adhoc,linker-signed)` | 0 |
+| `./hello-mac` | `HELLO_KUDA_TIER1_CELL` and `15069632` | 0 |
+| `./lines-mac LICENSE` | `LICENSE: 21 lines, 1077 bytes` | 0 |
+| `./lines-mac missing` | `missing file: missing` | 1 |
+| `./kuda-mac version` | `kuda` and the version, then `darwin/arm64` in brackets | 0 |
+| `./kuda-mac test calc.kd` | `PASS adds`, `calc.kd:6: assertion failed: Add(2, 2) == 5` and `FAIL adds wrongly` | 1 |
+| `./kuda-mac run deep.kd` | none from the program | 139 |
+| `./kuda-mac build -o ./rebuilt kudac/standalone` | none | 0 |
+| `cmp kuda-mac rebuilt` | none | 0 |
+| `./kuda-mac build --platform=linux/amd64 -o ./kuda-linux kudac/standalone` | none | 0 |
+| `cmp bin/kuda kuda-linux` | none, if `bin/kuda` was built from this source for Linux/amd64 | 0 |
+
 ## Speed of Linux/amd64 programs
 
 The package compiler keeps the most used locals of each function in
 registers and works on memory operands directly when it can. There is no
-flag for this. Linux/arm64 output still keeps every local on the stack.
+flag for this. Output for Linux/arm64 and macOS still keeps every local on
+the stack.
 
 The table shows the best of five runs on one Intel Core Ultra 9 285 host.
 
@@ -1217,7 +1333,7 @@ file are skipped. You can append reports from several runs.
 
 The build stops with KD3402 and writes no output when the file is missing,
 has no `kuda-count` line, or has a damaged one. `--pgo` has no effect on
-Linux/arm64 output. The form without `-o` (`kuda build SOURCE OUTPUT`) and
+output for Linux/arm64 and macOS. The form without `-o` (`kuda build SOURCE OUTPUT`) and
 `kuda run` do not accept it.
 
 ## Resolve dependencies offline
@@ -1343,7 +1459,8 @@ two through four must match byte for byte.
 
 ## Scope and trust
 
-This preview runs on Linux/amd64 and Linux/arm64. The initial
+This preview runs on Linux/amd64 and Linux/arm64. You can build it for macOS
+on Apple Silicon. There is no archive for macOS. The initial
 seed was bootstrapped with the earlier Go-based Kuda native compiler.
 The compiler in this archive generates its parser tables in Kuda.
 Rebuilding from the packaged sources requires only the supplied ELF. A fixed

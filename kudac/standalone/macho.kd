@@ -1,0 +1,161 @@
+pkg main
+
+import kudac
+
+// The file format of macOS: a Mach-O program for dyld with an ad-hoc
+// signature. The header, the code, the literals and the entry are one
+// read-only segment. Variables and literal descriptors are zero-filled
+// memory without bytes in the file. No symbol is imported.
+const (
+    MachStart: usize = 1024
+    MachPage: usize = 16384
+    // Address in memory minus link address: Base is linked at 4 GiB.
+    MachShift: usize = 0xffc00000
+    SignPage: usize = 4096
+    // The CodeDirectory header and the name after it.
+    SignHeader: usize = 88
+    SignName: usize = 100
+)
+var commandAt: usize
+var commandCount: usize
+
+func putText16(at: usize, s: str) { for i, c in s { image[at+i] = c } }
+func putBig(at: usize, n: usize) {
+    for i in 0..4 { image[at+i] = (n>>(24-8*i)) as u8 }
+}
+// Start a load command and return its place. The rest is zero.
+func command(tag: usize, bytes: usize) -> usize {
+    let at = commandAt
+    let size = align(bytes,8)
+    commandAt = at+size
+    commandCount = commandCount+1
+    if commandAt > MachStart { problem("load commands exceed the header") }
+    patch(at,tag,4)
+    patch(at+4,size,4)
+    return at
+}
+struct Segment {
+    name: str,
+    address: usize,
+    memory: usize,
+    offset: usize,
+    size: usize,
+    protection: usize,
+    sections: usize,
+}
+func segment(s: Segment) -> usize {
+    let at = command(0x19,72+s.sections*80)
+    putText16(at+8,s.name)
+    patch(at+24,s.address,8)
+    patch(at+32,s.memory,8)
+    patch(at+40,s.offset,8)
+    patch(at+48,s.size,8)
+    patch(at+56,s.protection,4)
+    patch(at+60,s.protection,4)
+    patch(at+64,s.sections,4)
+    return at+72
+}
+// align2 is the power of two of the alignment.
+func section(at: usize, name: str, owner: str, address: usize, size: usize, offset: usize, align2: usize, flags: usize) {
+    putText16(at,name)
+    putText16(at+16,owner)
+    patch(at+32,address,8)
+    patch(at+40,size,8)
+    patch(at+48,offset,4)
+    patch(at+52,align2,4)
+    patch(at+64,flags,4)
+}
+func digest(from: usize, to: usize, at: usize, words: usize) {
+    kudac.pkg_sha256_compute(image[from..to])
+    for i in 0..words { putBig(at+i*4,kudac.pkg_sha_word(i as u32) as usize) }
+}
+
+func finishMachO(entry: usize) {
+    let code = pc
+    let text = align(code,MachPage)
+    // A string table with nothing but zero bytes, then the signature.
+    let signature = text+16
+    let pages = (signature+SignPage-1)/SignPage
+    let signSize = 20+SignName+pages*32
+    let end = signature+signSize
+    if end > image.len { full(pos,image.len,"bytes of machine code and data") }
+    for i in 0..MachStart { image[i] = 0 }
+    for i in code..end { image[i] = 0 }
+    let base = Base+MachShift
+    let data = Texts+MachShift
+    let dataSize = align(Data+bss-Texts,MachPage)
+
+    patch(0,0xfeedfacf,4)
+    patch(4,0x0100000c,4)
+    patch(12,2,4)
+    // PIE, TWOLEVEL, DYLDLINK and NOUNDEFS.
+    patch(24,0x200085,4)
+    commandAt = 32
+    commandCount = 0
+    segment(Segment.{ name: "__PAGEZERO", memory: base })
+    // os_image_sum in runtime/darwin.kd reads the size of this segment.
+    let textSection = segment(Segment.{ name: "__TEXT", address: base, memory: text, size: text, protection: 5, sections: 1 })
+    section(textSection,"__text","__TEXT",base+MachStart,code-MachStart,MachStart,2,0x80000400)
+    let dataSection = segment(Segment.{ name: "__DATA", address: data, memory: dataSize, protection: 3, sections: 2 })
+    section(dataSection,"__literals","__DATA",data,textCount*16,0,4,1)
+    section(dataSection+80,"__bss","__DATA",Data+MachShift,bss,0,4,1)
+    segment(Segment.{ name: "__LINKEDIT", address: data+dataSize, memory: align(end-text,MachPage), offset: text, size: end-text, protection: 1 })
+    // LC_DYLD_INFO_ONLY with nothing to bind or rebase.
+    command(0x80000022,48)
+    let symbols = command(2,24)
+    patch(symbols+8,text,4)
+    patch(symbols+16,text,4)
+    patch(symbols+20,16,4)
+    command(0xb,80)
+    let loader = command(0xe,26)
+    patch(loader+8,12,4)
+    putText16(loader+12,"/usr/lib/dyld")
+    // macOS 11.0, the first release for this processor.
+    let version = command(0x32,24)
+    patch(version+8,1,4)
+    patch(version+12,0xb0000,4)
+    patch(version+16,0xb0000,4)
+    let start = command(0x80000028,24)
+    patch(start+8,entry,8)
+    patch(start+16,0x1000000,8)
+    let lib = command(0xc,51)
+    patch(lib+8,24,4)
+    patch(lib+16,0x10000,4)
+    patch(lib+20,0x10000,4)
+    putText16(lib+24,"/usr/lib/libSystem.B.dylib")
+    let uuid = command(0x1b,24)
+    digest(MachStart,code,uuid+8,4)
+    let sign = command(0x1d,16)
+    patch(sign+8,signature,4)
+    patch(sign+12,signSize,4)
+    patch(16,commandCount,4)
+    patch(20,commandAt-32,4)
+
+    // One CodeDirectory: SHA-256 of each page of the file before it. The
+    // kernel compares a page with its hash when it loads the page.
+    putBig(signature,0xfade0cc0)
+    putBig(signature+4,signSize)
+    putBig(signature+8,1)
+    putBig(signature+16,20)
+    let directory = signature+20
+    putBig(directory,0xfade0c02)
+    putBig(directory+4,signSize-20)
+    putBig(directory+8,0x20400)
+    // Ad hoc and signed by a linker, as Apple's linker marks its output.
+    putBig(directory+12,0x20002)
+    putBig(directory+16,SignName)
+    putBig(directory+20,SignHeader)
+    putBig(directory+28,pages)
+    putBig(directory+32,signature)
+    putBig(directory+36,0x2002000c)
+    putBig(directory+76,text)
+    putBig(directory+84,1)
+    putText16(directory+SignHeader,"kuda.native")
+    for i in 0..pages {
+        let from = i*SignPage
+        var to = from+SignPage
+        if to > signature { to = signature }
+        digest(from,to,directory+SignName+i*32,8)
+    }
+    pc = end
+}

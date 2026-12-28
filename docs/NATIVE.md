@@ -552,6 +552,11 @@ Kuda-written compiler that rebuilds itself and compiles DeltaDB. It uses
 the Kuda scheduler in `emit/native/linux.kd`. Use this standalone compiler
 for the native Linux server. The release CLI has different target support.
 
+It also builds programs, and itself, for macOS on Apple Silicon with
+`--platform=darwin/arm64`. Programs with `par`, channels or network calls stop
+at build time there. See
+[Build for macOS on Apple Silicon](../kudac/standalone/README.md#build-for-macos-on-apple-silicon).
+
 This compiler can also seal a Linux/amd64 program. `build --seal` limits the
 program to the system calls that the compiler put into it, and writes the list
 to `<output>.seal.json`. See
@@ -741,10 +746,14 @@ preview, run the suites against the compiler you want to test.
 ./errors ./bin/kuda
 ./bin/kuda build -o ./facts scripts/test_kudac_facts.kd
 ./facts ./bin/kuda
+./bin/kuda build -o ./darwin scripts/test_kudac_darwin.kd
+./darwin ./bin/kuda
 ~~~
 
 The capacity suite generates packages of up to 1.1 MB in a temporary
 folder. It takes about 15 seconds on an x86-64 desktop.
+The darwin suite builds programs for macOS and checks the files, but runs
+none of them.
 The seal, tape, error and facts suites need a Linux/amd64 host; the tape suite also
 needs a loopback network. The seal suite skips
 the Landlock checks on a kernel older than 6.2. The first two suites passed on

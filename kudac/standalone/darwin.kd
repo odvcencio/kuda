@@ -1,0 +1,216 @@
+pkg main
+
+// macOS on Apple Silicon. The code generator is the one in arm64.kd. This
+// file holds what differs: addresses relative to the program counter, the
+// table of string literals, the entry, the messages of failed checks and the
+// runtime operations. macho.kd writes the file format, and
+// runtime/darwin.kd makes the system calls.
+//
+// The kernel loads the image at a random address. Code therefore keeps the
+// link addresses of Linux and reaches each one with ADRP and ADD. The
+// distance between two link addresses is the distance in memory.
+const (
+    // Descriptors of string literals, between the code and the variables.
+    Texts: usize = 0x2400000
+)
+var darwin: bool
+var darwinUnit: usize
+var operatorAt: usize
+
+func platformName() -> str {
+    if darwin { return "darwin/arm64" }
+    if arm64 { return "linux/arm64" }
+    return "linux/amd64"
+}
+func setPlatform(name: str) -> bool {
+    if name != "linux/amd64" && name != "linux/arm64" && name != "darwin/arm64" { return false }
+    arm64 = name != "linux/amd64"
+    darwin = name == "darwin/arm64"
+    return true
+}
+// Stop at a feature that this platform does not have.
+func unsupported(feature: str, at: usize) {
+    if darwin { errorAt(at,join(feature," is not supported on ",platformName())) }
+}
+// The same for a command line option.
+func optionReady(option: str) -> bool uses /io/stderr:wo {
+    if !darwin { return true }
+    eprintln("{} is not supported on {}",option,platformName())
+    return false
+}
+
+// Load the address of a link address into a register.
+func armSymbol(reg: usize, address: usize) {
+    if !darwin { armImm(reg,address); return }
+    let pages = (address>>12)-((Base+pc)>>12)
+    arm(0x90000000 | ((pages & 3)<<29) | (((pages>>2) & 0x7ffff)<<5) | reg)
+    arm(0x91000000 | ((address & 4095)<<10) | (reg<<5) | reg)
+}
+
+// Literal number `id` is an address and a length in zero-filled memory.
+// The entry code fills this table before anything else runs.
+func armText(id: usize) {
+    armSymbol(0,Texts+(id-1)*16)
+    place = false
+}
+// The library that os.resources returns is one more literal.
+func armResources() {
+    if assetsLink == 0 {
+        textCount = textCount+1
+        if textCount == texts.len { full(pos,textCount,"string literals") }
+        texts[textCount].data = library[0..libSize].as_str()
+        assetsLink = textCount
+    }
+    armText(assetsLink)
+}
+
+// dyld calls the entry like main(argc, argv, envp). The words that x1 points
+// into are the ones that the kernel wrote, with argc before argv and the
+// environment after it, as at a Linux process entry. Stop when they are not.
+func darwinEntry() {
+    armSymbol(9,Data)
+    arm(0xd100202a) // sub x10, x1, #8
+    arm(0xf900012a) // str x10, [x9]
+    arm(0x910003fd)
+}
+func darwinArguments() {
+    arm(0xf940014b) // ldr x11, [x10]
+    arm(0xeb20417f) // cmp x11, w0, uxtw
+    branch(5,trapPC)
+    arm(0x8b000c2c) // add x12, x1, x0, lsl #3
+    arm(0x9100218c) // add x12, x12, #8
+    arm(0xeb02019f) // cmp x12, x2
+    branch(5,trapPC)
+}
+// Write the texts, then a table with the place and the length of each, then
+// the loop that turns the table into descriptors. Return the entry.
+func darwinTexts() -> usize {
+    if textCount == 0 { return MachStart }
+    for id in 1..textCount+1 {
+        texts[id].address = pc
+        raw(texts[id].data.bytes())
+        byte(0)
+    }
+    while pc%8 != 0 { byte(0) }
+    let table = Base+pc
+    for id in 1..textCount+1 {
+        int32(texts[id].address)
+        int32(texts[id].data.len)
+    }
+    let entry = pc
+    armSymbol(9,Texts)
+    armSymbol(10,table)
+    armSymbol(12,Base)
+    armImm(11,textCount)
+    let again = pc
+    arm(0x28c1394d) // ldp w13, w14, [x10], #8
+    arm(0x8b0d018d) // add x13, x12, x13
+    arm(0xa881392d) // stp x13, x14, [x9], #16
+    arm(0xf100056b) // subs x11, x11, #1
+    branch(5,again)
+    branch(0,MachStart)
+    return entry
+}
+
+// The arm64 form of the stubs in linux.kd. A stub calls its reporter, so x30
+// points at the line and, after its zero byte, at the condition.
+func armCall(dest: usize) {
+    arm(0x94000000)
+    armReloc(pc-4,dest)
+}
+func armReporter(unit: usize, kind: usize) {
+    while pc%4 != 0 { byte(0) }
+    reporters[unit*8+kind] = pc
+    armSymbol(10,fileText[unit])
+    armSymbol(11,faultText[kind])
+    branch(0,reportPC)
+}
+// writev(2,parts,4): the file, the line, the kind and the condition.
+func armReport() {
+    let measure = pc
+    arm(0xaa0903ed) // mov x13, x9
+    arm(0x394001ae) // ldrb w14, [x13]
+    arm(0x3400006e) // cbz w14, .+12
+    arm(0x910005ad) // add x13, x13, #1
+    arm(0x17fffffd) // b .-12
+    arm(0xcb0901ae) // sub x14, x13, x9
+    arm(0xa8813989) // stp x9, x14, [x12], #16
+    arm(0x910005a9) // add x9, x13, #1
+    arm(0xd65f03c0)
+    reportPC = pc
+    arm(0xaa1e03ef) // mov x15, x30
+    arm(0xd10103ff) // sub sp, sp, #64
+    arm(0x910003ec) // mov x12, sp
+    arm(0xaa0a03e9) // mov x9, x10
+    armCall(measure)
+    arm(0xaa0f03e9) // mov x9, x15
+    armCall(measure)
+    arm(0xaa0903ef) // mov x15, x9
+    arm(0xaa0b03e9) // mov x9, x11
+    armCall(measure)
+    arm(0xaa0f03e9) // mov x9, x15
+    armCall(measure)
+    armImm(0,2)
+    arm(0x910003e1) // mov x1, sp
+    armImm(2,4)
+    armImm(16,121)
+    arm(0xd4001001) // svc #0x80
+    branch(0,trapPC)
+}
+
+// The routine for a call of the runtime function d. pos is at the opening
+// parenthesis. A call of sys with a literal number N goes to sys_N if
+// runtime/darwin.kd has one.
+func darwinTarget(d: usize) -> usize {
+    if namespace != systemNS || tokens[decls[d].name].word != "sys" || tokens[pos+1].kind != 2 || tokens[pos+2].word != "," { return d }
+    let own = lookup(systemNS,join("sys_","",tokens[pos+1].word))
+    if own == 0 { return d }
+    return own
+}
+func darwinExit() {
+    armImm(16,1)
+    arm(0xd4001001)
+    arm(0xd4200000)
+}
+// The operations that runtime/darwin.kd declares. x7 points at the result
+// and the arguments. A system call takes its number in x16 and its arguments
+// in x0 to x5. The kernel sets the carry flag and returns a positive number
+// when a call fails.
+func darwinRuntime(name: str) {
+    if name == "darwinRaw" {
+        arm(0xf94004f0) // ldr x16, [x7, #8]
+        for i in 0..6 { arm(0xf94000e0 | ((i+2)<<10) | i) }
+        darwinKernel()
+    } else if name == "darwinFork" {
+        // x1 is 1 in the child, whose x0 is the number of its parent.
+        armImm(16,2)
+        darwinKernel()
+        let failed = jump(12)
+        arm(0xb4000041) // cbz x1, .+8
+        armImm(0,0)
+        here(failed)
+    } else if name == "darwinPipe" {
+        // The two ends arrive in x0 and x1.
+        armImm(16,42)
+        darwinKernel()
+        let failed = jump(12)
+        arm(0xf94004e9) // ldr x9, [x7, #8]
+        arm(0x29000520) // stp w0, w1, [x9]
+        armImm(0,0)
+        here(failed)
+    } else if name == "counter" {
+        arm(0xd5033fdf) // isb
+        arm(0xd53be040) // mrs x0, cntvct_el0
+    } else if name == "counterRate" {
+        arm(0xd53be000) // mrs x0, cntfrq_el0
+    } else if name == "imageStart" {
+        armSymbol(0,Base)
+    } else { problem("unknown macOS system operation") }
+}
+// Leave the result in x0, negative after a failure, and set the flags for it.
+func darwinKernel() {
+    arm(0xd4001001)
+    arm(0x54000043) // b.lo .+8
+    arm(0xcb0003e0) // neg x0, x0
+    test()
+}

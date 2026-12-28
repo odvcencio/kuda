@@ -234,6 +234,11 @@ func unpack(request: str) {
     }
     if systemNS == 0 { problem("missing runtime sources") }
 }
+// The runtime files that belong in every program for the platform.
+func unpackRuntime() {
+    if darwin { unpack("--darwin"); darwinUnit = unitCount }
+    unpack("")
+}
 func parent(path: str) -> str {
     let b = str.as_bytes(path)
     var n = b.len
@@ -260,7 +265,7 @@ func project(path: str) -> str uses /fs:rw {
 // Load and check a program for this host. `run` and `test` both start here.
 func loadProgram(file: str) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if !bundle { embeddedLibrary() }
-    unpack("")
+    unpackRuntime()
     baseDir = project(file)
     useManifest = fs.exists(join(baseDir,"/","kuda.toml"))
     if useManifest && kudac.PrepareBuild(baseDir,fs.exists(join(baseDir,"/","kuda.lock"))) != 0 { return false }
@@ -270,9 +275,15 @@ func loadProgram(file: str) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if useManifest && kudac.InspectManifest(baseDir,baseDir,true) != 0 { return false }
     return checkInputs()
 }
+func temporaryFolder() -> str uses /env:ro {
+    let dir = os.env("TMPDIR") ?? ""
+    if dir == "" { return "/tmp" }
+    if dir.len > 1 && dir.ends_with("/") { return str.slice(dir,0,dir.len-1) }
+    return dir
+}
 // Write the compiled program to a new temporary file. An empty name means
 // that the write failed.
-func temporaryImage() -> str uses /fs:rw, /io/stderr:wo {
+func temporaryImage() -> str uses /fs:rw, /env:ro, /io/stderr:wo {
     var pidBuf: [24]u8
     var x = os.pid()
     var k: usize = 24
@@ -282,7 +293,9 @@ func temporaryImage() -> str uses /fs:rw, /io/stderr:wo {
         x = x/10
         if x == 0 { break }
     }
-    let tmp = join("/tmp/kuda-run-",pidBuf[k..24].as_str(),".elf")
+    var tmp = join("/tmp/kuda-run-",pidBuf[k..24].as_str(),".elf")
+    // macOS gives each user a folder for temporary files.
+    if darwin { tmp = join(temporaryFolder(),"/kuda-run-",pidBuf[k..24].as_str()) }
     let out = fs.create_executable(tmp,image[0..pc])
     if out.err != 0 || out.val != pc {
         eprintln("cannot create {} (error {})",tmp,out.err)
@@ -290,7 +303,7 @@ func temporaryImage() -> str uses /fs:rw, /io/stderr:wo {
     }
     return tmp
 }
-func runFile(file: str, runArgs: []str) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+func runFile(file: str, runArgs: []str) -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     if !loadProgram(file) { return 2 }
     compile()
     let tmp = temporaryImage()
@@ -501,6 +514,7 @@ func checkDirectory(path: str,cmd: str,json: bool) -> i32 uses /fs:rw, /io/stdou
 }
 func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro {
     arm64 = os.arm64()
+    darwin = os.darwin()
     if !kudac.ConfigureModules(os.env("KUDA_MOD_CACHE") ?? "",os.env("XDG_CACHE_HOME") ?? "",os.env("HOME") ?? "",os.env("KUDA_REPLACE") ?? "") {
         problem("KD5012 module settings exceed capacity")
     }
@@ -512,7 +526,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         while idx < argc {
             let option = os.argv(idx)
             if option.starts_with("--platform=") {
-                if (arm64 && option != "--platform=linux/arm64") || (!arm64 && option != "--platform=linux/amd64") {
+                if option != join("--platform=","",platformName()) {
                     problem("run requires the host platform")
                 }
             } else if option != "--no-cache" && option != "--target=native" { break }
@@ -542,12 +556,14 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         println("native")
         println("wasm32")
         println("gopkg")
+        println("platforms of native package builds:")
+        println("linux/amd64")
+        println("linux/arm64 (without --seal and --tape)")
+        println("darwin/arm64 (without par, chan, alt, net, --seal, --tape and --instrument)")
         return 0
     }
     if argc == 2 && os.argv(1) == "version" {
-        var platform: str = "linux/amd64"
-        if arm64 { platform = "linux/arm64" }
-        println("kuda 0.15.1-selfhost (pure-Kuda native compiler, {})",platform)
+        println("kuda 0.15.1-selfhost (pure-Kuda native compiler, {})",platformName())
         return 0
     }
     if (argc >= 3 && argc <= 5) && (os.argv(1) == "check" || os.argv(1) == "verify") {
@@ -585,7 +601,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         if positional && os.argv(2) != "--target=bin" { return kudac.main() }
     }
     if argc < 5 || os.argv(1) != "build" {
-        eprintln("usage: kuda build [--target=native] [--platform=linux/amd64|linux/arm64] [--simd=auto|scalar] [--instrument=none|counts] [--pgo=counts-report] [--seal[=seccomp]] [--seal-deny=name,...] [--tape] [--facts] -o output input")
+        eprintln("usage: kuda build [--target=native] [--platform=linux/amd64|linux/arm64|darwin/arm64] [--simd=auto|scalar] [--instrument=none|counts] [--pgo=counts-report] [--seal[=seccomp]] [--seal-deny=name,...] [--tape] [--facts] -o output input")
         return 2
     }
     var list: str = ""
@@ -628,10 +644,11 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
             facting = true
         } else if s.starts_with("--pgo=") {
             if !readProfile(str.slice(s,6,s.len)) { return 2 }
-        } else if s == "--platform=linux/arm64" {
-            arm64 = true
-        } else if s == "--platform=linux/amd64" {
-            arm64 = false
+        } else if s.starts_with("--platform=") {
+            if !setPlatform(str.slice(s,11,s.len)) {
+                eprintln("unsupported {} for a package build (expected linux/amd64, linux/arm64 or darwin/arm64)",s)
+                return 2
+            }
         } else if s != "--target=native" && s != "--no-cache" {
             if str.as_bytes(s).len == 0 || str.as_bytes(s)[0] == 45 { problem("unsupported option") }
             if n == source.len { problem("too many source arguments") }
@@ -641,10 +658,11 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         arg = arg+1
     }
     if n == 0 || outputPath == "" { problem("source and output required") }
+    if counting && !optionReady("--instrument=counts") { return 2 }
     if !sealReady() || !tapeReady() || !factsReady() { return 2 }
     if !bundle { embeddedLibrary() }
     else { packList(list) }
-    unpack("")
+    unpackRuntime()
     if taping { unpack("--tape") }
     baseDir = project(os.argv(source[0]))
     useManifest = fs.exists(join(baseDir,"/","kuda.toml"))
