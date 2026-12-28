@@ -21,6 +21,25 @@ grammar, runtime or standard library. Manifest paths are relative to the
 working directory. Only use a trusted library manifest. It defines the private
 Linux runtime and its system call interface.
 
+## Run a program or rebuild from a checkout
+
+```sh
+./bin/kuda run examples/hello_cell.kd
+./bin/kuda run examples/wc_script.kd -- README.md
+```
+
+The driver accepts a source file or a package directory. The first
+`--` separates the input from program arguments. The standalone driver
+does not consult `KUDA_STAGE0` or execute a neighboring `kuda-stage0`.
+Run a separate legacy CLI explicitly for unsupported tools and targets.
+
+In a source checkout, set `KUDA_BIN` to the absolute path of the current
+compiler and run `"$KUDA_BIN" run build.kd -- build`. The build task compiles
+twice from the source bundle, compares every byte and renames the second
+executable to `dist/kuda` only on success. The bootstrap task runs the
+isolation checks described below. The Go test, race, vet and fuzz tasks
+and the full multi-platform release still use the legacy toolchain.
+
 ## Generate a parser table
 
 Run the generator twice from the extracted bundle. Each invocation reads
@@ -112,6 +131,12 @@ It checks fixed-width wire sizes and packed bit counts when the field
 sizes are known. For generic arrays it substitutes literal lengths and
 checks simple numeric preconditions on the declared structure.
 
+For `@prove_fused` and `@assert_fact(fused = true)`, the driver checks
+the native intermediate representation before and after optimization.
+It looks for a reachable iterator loop with one cursor advance, no
+nested loop and no bulk copy in the loop body. This check covers the
+native iterator lowering and does not issue a formal proof receipt.
+
 The constant evaluator checks integer arithmetic through 64 bits for
 literal expressions and previously defined constants. The unit checker
 tracks products, ratios and integer exponents of named units on type
@@ -198,9 +223,10 @@ kuda build -o "$TMPDIR/package-native" scripts/package_selfhost_native.kd
 "$TMPDIR/package-native" "$(command -v kuda)" ./dist/standalone
 ```
 
-Use a seed with the standalone command driver. The first compiler
-build uses its embedded parser. The next two generate their own tables
-from the supplied grammar and compare the resulting executables.
+Use a seed with the standalone command driver and native grammar
+generator. The first three builds use the supplied grammar and runtime
+sources. The fourth uses the rebuilt compiler's embedded copy. Stages
+two through four must match byte for byte.
 
 ## Scope and trust
 

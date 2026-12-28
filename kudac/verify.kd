@@ -1625,3 +1625,91 @@ func verify_c8003() -> u32 {
 func verify_c4301() -> u32 {
     return g_vf_c4301
 }
+
+// An iterator claim needs a reachable loop with one unconditional
+// cursor advance. Follow the statement lists again after optimization.
+var vf_needs_fusion: [4096]bool
+var vf_has_fusion: [4096]bool
+var vf_advance_count: u32
+var vf_fusion_budget: u32
+func vf_iter_body(head: u32,cursor: u32,depth: u32) -> bool {
+    if depth > 128 { return false }
+    var st = head
+    while st != IR_NONE {
+        if st >= g_ir_st_count || vf_fusion_budget == 0 { return false }
+        vf_fusion_budget = vf_fusion_budget-1
+        let kind = ir_st_kind[st]
+        if kind == IR_STMT_WHILE || kind == IR_STMT_MEMCPY { return false }
+        if kind == IR_STMT_SET && ir_st_target[st] == cursor {
+            let expr = ir_st_expr[st]
+            let left = mir_expr_lhs(expr)
+            let step = mir_expr_rhs(expr)
+            if depth != 0 || mir_ex_kind(expr) != IR_EXPR_BINOP || mir_ex_op(expr) != IR_OP_ADD ||
+               mir_ex_kind(left) != IR_EXPR_LOCAL || mir_expr_lhs(left) != cursor ||
+               mir_ex_kind(step) != IR_EXPR_INT || mir_expr_ival(step) <= 0 { return false }
+            vf_advance_count = vf_advance_count+1
+        }
+        if kind == IR_STMT_IF {
+            if !vf_iter_body(ir_st_then[st],cursor,depth+1) || !vf_iter_body(ir_st_else[st],cursor,depth+1) { return false }
+        }
+        if kind == IR_STMT_CONTINUE && vf_advance_count == 0 { return false }
+        st = ir_st_next[st]
+    }
+    return true
+}
+func vf_fused_loop(head: u32,depth: u32) -> bool {
+    if depth > 128 { return false }
+    var st = head
+    while st != IR_NONE {
+        if st >= g_ir_st_count || vf_fusion_budget == 0 { return false }
+        vf_fusion_budget = vf_fusion_budget-1
+        let kind = ir_st_kind[st]
+        if kind == IR_STMT_WHILE && lw_iterator_cursor[st] != IR_NONE {
+            vf_advance_count = 0
+            if vf_iter_body(ir_st_then[st],lw_iterator_cursor[st],0) && vf_advance_count == 1 { return true }
+        }
+        if kind == IR_STMT_IF && (vf_fused_loop(ir_st_then[st],depth+1) || vf_fused_loop(ir_st_else[st],depth+1)) { return true }
+        if kind == IR_STMT_RETURN || kind == IR_STMT_TRAP { return false }
+        st = ir_st_next[st]
+    }
+    return false
+}
+func vf_check_fusion(blob: []u8,src: []u8,native: bool) -> u32 {
+    var needed = false
+    for di in 0..g_ast_decl_count {
+        vf_needs_fusion[di] = false
+        vf_has_fusion[di] = false
+        if ast_kind[di] != AST_DECL_FN || ast_attr_count[di] == 0 { continue }
+        if fl_attr(src,di as u32,"prove_fused") != AST_SYM_NONE || fl_argument(src,di as u32,"assert_fact","fused") == "true" {
+            vf_needs_fusion[di] = true
+            needed = true
+        }
+    }
+    if !needed { return 0 }
+    let saved = lw_native
+    lw_native = native
+    let result = lower_single(blob,src,true)
+    lw_native = saved
+    if result.ok {
+        for pass in 0..2 {
+            if pass == 1 { let _stats = mir_optimize() }
+            for f in 0..g_ir_fn_count {
+                let si = lw_fn_sym[f]
+                if si == AST_SYM_NONE || si >= g_sema_sym_count { continue }
+                let di = sema_sym_decl[si]
+                if !vf_needs_fusion[di] { continue }
+                vf_fusion_budget = IR_MAX_STMTS
+                let valid = vf_fused_loop(mir_fn_stmt_head(f as u32),0)
+                vf_has_fusion[di] = valid && (pass == 0 || vf_has_fusion[di])
+            }
+        }
+    }
+    var errors = 0u32
+    for di in 0..g_ast_decl_count {
+        if vf_needs_fusion[di] && !vf_has_fusion[di] {
+            sema_push_diag(3401,SEMA_SEV_ERROR,ast_name_start[di],di as u32)
+            errors = errors+1
+        }
+    }
+    return errors
+}
