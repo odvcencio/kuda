@@ -34,6 +34,18 @@ func (s *Server) listResources() []ResourceDef {
 			MimeType:    "text/plain",
 		},
 		ResourceDef{
+			URI:         "kuda://api/sugar",
+			Name:        "Kuda v0.13.0 Syntax Sugar & Idioms",
+			Description: "Modern Kuda idioms: receiver methods, guard, ?T/??, loops, grouped import/const, multiline strings, Go-style deps, and gotchas.",
+			MimeType:    "text/markdown",
+		},
+		ResourceDef{
+			URI:         "kuda://api/fmt",
+			Name:        "Kuda Formatter Usage (CLI & MCP)",
+			Description: "Canonical formatting guide for CLI `kuda fmt` and MCP `kuda_fmt`.",
+			MimeType:    "text/markdown",
+		},
+		ResourceDef{
 			URI:         "kuda://diagnostics",
 			Name:        "Kuda Diagnostic Catalog",
 			Description: "Machine-readable catalog of KDxxxx compiler diagnostics and remediations.",
@@ -72,6 +84,18 @@ func (s *Server) readResource(uri string) (ResourceContent, error) {
 			URI:      uri,
 			MimeType: "text/plain",
 			Text:     apidoc.DefaultCatalog().RenderOverview(false),
+		}, nil
+
+	case strings.HasPrefix(uri, "kuda://api/"):
+		topicName := strings.TrimPrefix(uri, "kuda://api/")
+		t, ok := apidoc.DefaultCatalog().Topic(topicName)
+		if !ok {
+			return ResourceContent{}, fmt.Errorf("unknown API topic resource %q", uri)
+		}
+		return ResourceContent{
+			URI:      uri,
+			MimeType: "text/markdown",
+			Text:     fmt.Sprintf("# %s\n\n%s\n\n%s\n", t.Name, t.Summary, t.Body),
 		}, nil
 
 	case uri == "kuda://diagnostics":

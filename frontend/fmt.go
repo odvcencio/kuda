@@ -1,25 +1,101 @@
 package frontend
 
 import (
+	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 )
+
+// CollectFormatFiles expands file, directory, and `/...` targets into a sorted,
+// deduplicated list of `.kd` and `.kdm` files, skipping build/cache directories.
+func CollectFormatFiles(targets []string) ([]string, bool, error) {
+	seen := make(map[string]bool)
+	var files []string
+	anyDir := false
+	for _, raw := range targets {
+		p := raw
+		if p == "..." || p == "./..." {
+			p, anyDir = ".", true
+		} else if strings.HasSuffix(p, "/...") {
+			p, anyDir = strings.TrimSuffix(p, "/..."), true
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			return nil, false, fmt.Errorf("stat %s: %w", raw, err)
+		}
+		if !info.IsDir() {
+			if c := filepath.Clean(p); !seen[c] {
+				seen[c] = true
+				files = append(files, c)
+			}
+			continue
+		}
+		anyDir = true
+		if err := filepath.WalkDir(p, func(cur string, d os.DirEntry, werr error) error {
+			if werr != nil {
+				return werr
+			}
+			if d.IsDir() {
+				switch d.Name() {
+				case ".git", ".kuda", "dist", "node_modules", "vendor", ".cache":
+					if cur != p {
+						return filepath.SkipDir
+					}
+				}
+				return nil
+			}
+			if ext := strings.ToLower(filepath.Ext(cur)); ext == ".kd" || ext == ".kdm" {
+				if c := filepath.Clean(cur); !seen[c] {
+					seen[c] = true
+					files = append(files, c)
+				}
+			}
+			return nil
+		}); err != nil {
+			return nil, false, fmt.Errorf("walk %s: %w", raw, err)
+		}
+	}
+	sort.Strings(files)
+	if len(files) == 0 {
+		return nil, anyDir, fmt.Errorf("no .kd or .kdm files found")
+	}
+	return files, anyDir, nil
+}
 
 // Format parses Kuda source and emits canonical, zero-configuration formatted
 // Kuda source (`kuda fmt`). Formatting is strictly deterministic and idempotent:
 // Format(Format(src)) == Format(src).
 func Format(src []byte) ([]byte, error) {
-	file, _, err := Parse("<fmt>", src)
+	var shebang string
+	if bytes.HasPrefix(src, []byte("#!")) {
+		end := bytes.IndexByte(src, '\n')
+		if end < 0 {
+			end = len(src)
+		}
+		shebang = strings.TrimRight(string(src[:end]), "\r \t")
+	}
+	file, comments, err := parseForFormat(src)
 	if err != nil {
 		return nil, err
 	}
-	f := &formatter{file: file}
+	f := &formatter{file: file, comments: comments}
 	f.formatFile()
-	return []byte(f.b.String()), nil
+	body := f.b.String()
+	if shebang != "" {
+		if body == "" {
+			return []byte(shebang + "\n"), nil
+		}
+		return []byte(shebang + "\n\n" + body), nil
+	}
+	return []byte(body), nil
 }
 
 type formatter struct {
 	file       *File
+	comments   []Comment
 	b          strings.Builder
 	indent     int
 	commentIdx int
@@ -32,8 +108,8 @@ func (f *formatter) writeIndent() {
 }
 
 func (f *formatter) emitCommentsBefore(line int) {
-	for f.commentIdx < len(f.file.Comments) {
-		cm := f.file.Comments[f.commentIdx]
+	for f.commentIdx < len(f.comments) {
+		cm := f.comments[f.commentIdx]
 		if line > 0 && cm.Pos.Line >= line {
 			break
 		}
@@ -44,10 +120,24 @@ func (f *formatter) emitCommentsBefore(line int) {
 	}
 }
 
+func (f *formatter) emitTrailingComment(line int) {
+	if line > 0 && f.commentIdx < len(f.comments) && f.comments[f.commentIdx].Pos.Line == line {
+		f.b.WriteByte(' ')
+		f.b.WriteString(strings.TrimRight(f.comments[f.commentIdx].Text, " \t"))
+		f.commentIdx++
+	}
+}
+
+func (f *formatter) endLine(line int) {
+	f.emitTrailingComment(line)
+	f.b.WriteByte('\n')
+}
+
 func (f *formatter) formatFile() {
 	if f.file.Package != "" && f.file.PkgPos.Line > 0 {
 		f.emitCommentsBefore(f.file.PkgPos.Line)
-		fmt.Fprintf(&f.b, "pkg %s\n", f.file.Package)
+		fmt.Fprintf(&f.b, "pkg %s", f.file.Package)
+		f.endLine(f.file.PkgPos.Line)
 		if len(f.file.Decls) > 0 {
 			f.b.WriteByte('\n')
 		}
@@ -67,7 +157,7 @@ func (f *formatter) formatFile() {
 	}
 
 	// Flush any trailing file comments.
-	if f.commentIdx < len(f.file.Comments) {
+	if f.commentIdx < len(f.comments) {
 		if f.b.Len() > 0 {
 			f.b.WriteByte('\n')
 		}
@@ -132,28 +222,31 @@ func (f *formatter) formatDecl(d Decl) {
 		if x.Alias != "" {
 			fmt.Fprintf(&f.b, " as %s", x.Alias)
 		}
-		f.b.WriteByte('\n')
+		f.endLine(x.EndPos.Line)
 
 	case *ConstDecl:
 		f.formatAttrs(x.Attrs)
 		if x.TypeRef != nil {
-			fmt.Fprintf(&f.b, "const %s: %s = %s\n", x.Name, x.TypeRef.String(), formatExpr(x.Value))
+			fmt.Fprintf(&f.b, "const %s: %s = %s", x.Name, x.TypeRef.String(), formatExpr(x.Value))
 		} else {
-			fmt.Fprintf(&f.b, "const %s = %s\n", x.Name, formatExpr(x.Value))
+			fmt.Fprintf(&f.b, "const %s = %s", x.Name, formatExpr(x.Value))
 		}
+		f.endLine(x.EndPos.Line)
 
 	case *GlobalDecl:
 		f.formatAttrs(x.Attrs)
 		if x.Value != nil {
-			fmt.Fprintf(&f.b, "var %s: %s = %s\n", x.Name, x.TypeRef.String(), formatExpr(x.Value))
+			fmt.Fprintf(&f.b, "var %s: %s = %s", x.Name, x.TypeRef.String(), formatExpr(x.Value))
 		} else {
-			fmt.Fprintf(&f.b, "var %s: %s\n", x.Name, x.TypeRef.String())
+			fmt.Fprintf(&f.b, "var %s: %s", x.Name, x.TypeRef.String())
 		}
+		f.endLine(x.EndPos.Line)
 
 	case *TypeAliasDecl:
 		f.formatAttrs(x.Attrs)
 		tp := formatTypeParams(x.TypeParams, x.TypeParamSpecs)
-		fmt.Fprintf(&f.b, "type %s%s = %s\n", x.Name, tp, x.TypeRef.String())
+		fmt.Fprintf(&f.b, "type %s%s = %s", x.Name, tp, x.TypeRef.String())
+		f.endLine(x.EndPos.Line)
 
 	case *CapDecl:
 		f.formatAttrs(x.Attrs)
@@ -164,9 +257,12 @@ func (f *formatter) formatDecl(d Decl) {
 		f.b.WriteString(" {\n")
 		f.indent++
 		for _, e := range x.Entries {
+			f.emitCommentsBefore(e.Pos.Line)
 			f.writeIndent()
-			fmt.Fprintf(&f.b, "%s %q: %s %s,\n", e.Kind, e.Name, e.Mode, e.TypeRef.String())
+			fmt.Fprintf(&f.b, "%s %q: %s %s,", e.Kind, e.Name, e.Mode, e.TypeRef.String())
+			f.endLine(e.Pos.Line)
 		}
+		f.emitCommentsBefore(x.EndPos.Line)
 		f.indent--
 		f.b.WriteString("}\n")
 
@@ -175,6 +271,7 @@ func (f *formatter) formatDecl(d Decl) {
 		fmt.Fprintf(&f.b, "capability %s {\n", x.Name)
 		f.indent++
 		for i, m := range x.Methods {
+			f.emitCommentsBefore(m.Pos.Line)
 			f.writeIndent()
 			var ps []string
 			for _, p := range m.Params {
@@ -184,8 +281,10 @@ func (f *formatter) formatDecl(d Decl) {
 			if i == len(x.Methods)-1 {
 				semi = ""
 			}
-			fmt.Fprintf(&f.b, "%s(%s) -> %s%s\n", m.Name, strings.Join(ps, ", "), m.Ret.String(), semi)
+			fmt.Fprintf(&f.b, "%s(%s) -> %s%s", m.Name, strings.Join(ps, ", "), m.Ret.String(), semi)
+			f.endLine(m.Pos.Line)
 		}
+		f.emitCommentsBefore(x.EndPos.Line)
 		f.indent--
 		f.b.WriteString("}\n")
 
@@ -198,14 +297,17 @@ func (f *formatter) formatDecl(d Decl) {
 		fmt.Fprintf(&f.b, "struct %s%s {\n", x.Name, tp)
 		f.indent++
 		for _, fld := range x.Fields {
+			f.emitCommentsBefore(fld.Pos.Line)
 			f.formatAttrs(fld.Attrs)
 			f.writeIndent()
 			fmt.Fprintf(&f.b, "%s: %s", fld.Name, fld.TypeRef.String())
 			if fld.Default != nil {
 				fmt.Fprintf(&f.b, " = %s", formatExpr(fld.Default))
 			}
-			f.b.WriteString(",\n")
+			f.b.WriteByte(',')
+			f.endLine(fld.Pos.Line)
 		}
+		f.emitCommentsBefore(x.EndPos.Line)
 		f.indent--
 		f.b.WriteString("}\n")
 
@@ -222,6 +324,7 @@ func (f *formatter) formatDecl(d Decl) {
 		f.b.WriteString(" {\n")
 		f.indent++
 		for _, v := range x.Variants {
+			f.emitCommentsBefore(v.Pos.Line)
 			f.formatAttrs(v.Attrs)
 			f.writeIndent()
 			f.b.WriteString(v.Name)
@@ -243,8 +346,10 @@ func (f *formatter) formatDecl(d Decl) {
 			} else if v.Discriminant != nil {
 				fmt.Fprintf(&f.b, " = %s", formatExpr(v.Discriminant))
 			}
-			f.b.WriteString(",\n")
+			f.b.WriteByte(',')
+			f.endLine(v.Pos.Line)
 		}
+		f.emitCommentsBefore(x.EndPos.Line)
 		f.indent--
 		f.b.WriteString("}\n")
 
@@ -258,8 +363,10 @@ func (f *formatter) formatDecl(d Decl) {
 		f.b.WriteString(" {\n")
 		f.indent++
 		for _, m := range x.Methods {
+			f.emitCommentsBefore(m.Pos.Line)
 			f.formatFnDecl(m)
 		}
+		f.emitCommentsBefore(x.EndPos.Line)
 		f.indent--
 		f.b.WriteString("}\n")
 
@@ -273,8 +380,10 @@ func (f *formatter) formatDecl(d Decl) {
 		}
 		f.indent++
 		for _, m := range x.Methods {
+			f.emitCommentsBefore(m.Pos.Line)
 			f.formatFnDecl(m)
 		}
+		f.emitCommentsBefore(x.EndPos.Line)
 		f.indent--
 		f.b.WriteString("}\n")
 
@@ -374,12 +483,17 @@ func (f *formatter) formatBlock(b *Block) {
 	f.b.WriteString("{\n")
 	f.indent++
 	for _, st := range b.Stmts {
+		f.emitCommentsBefore(st.StmtPos().Line)
 		f.formatStmt(st)
 	}
 	if b.Tail != nil {
+		f.emitCommentsBefore(b.Tail.ExprPos().Line)
 		f.writeIndent()
 		f.b.WriteString(formatExpr(b.Tail))
-		f.b.WriteByte('\n')
+		f.endLine(b.Tail.ExprPos().Line)
+	}
+	if b.Pos.EndLine > 0 {
+		f.emitCommentsBefore(b.Pos.EndLine)
 	}
 	f.indent--
 	f.writeIndent()
@@ -388,6 +502,7 @@ func (f *formatter) formatBlock(b *Block) {
 
 func (f *formatter) formatStmt(st Stmt) {
 	f.writeIndent()
+	line := st.StmtPos().Line
 	switch s := st.(type) {
 	case *LetStmt:
 		if s.IsVar || s.Mutable {
@@ -396,7 +511,8 @@ func (f *formatter) formatStmt(st Stmt) {
 			f.b.WriteString("let ")
 		}
 		if s.Pattern != nil {
-			fmt.Fprintf(&f.b, "(%s) = %s\n", strings.Join(s.Pattern.Names, ", "), formatExpr(s.Value))
+			fmt.Fprintf(&f.b, "(%s) = %s", strings.Join(s.Pattern.Names, ", "), formatExpr(s.Value))
+			f.endLine(line)
 			return
 		}
 		f.b.WriteString(s.Name)
@@ -404,20 +520,22 @@ func (f *formatter) formatStmt(st Stmt) {
 			fmt.Fprintf(&f.b, ": %s", s.TypeRef.String())
 		}
 		if s.Value != nil {
-			fmt.Fprintf(&f.b, " = %s\n", formatExpr(s.Value))
-		} else {
-			f.b.WriteByte('\n')
+			fmt.Fprintf(&f.b, " = %s", formatExpr(s.Value))
 		}
+		f.endLine(line)
 	case *AssignStmt:
-		fmt.Fprintf(&f.b, "%s %s %s\n", formatExpr(s.Target), s.Op, formatExpr(s.Value))
+		fmt.Fprintf(&f.b, "%s %s %s", formatExpr(s.Target), s.Op, formatExpr(s.Value))
+		f.endLine(line)
 	case *ReturnStmt:
 		if s.Value != nil {
-			fmt.Fprintf(&f.b, "return %s\n", formatExpr(s.Value))
+			fmt.Fprintf(&f.b, "return %s", formatExpr(s.Value))
 		} else {
-			f.b.WriteString("return\n")
+			f.b.WriteString("return")
 		}
+		f.endLine(line)
 	case *FailStmt:
-		fmt.Fprintf(&f.b, "fail %s\n", formatExpr(s.Value))
+		fmt.Fprintf(&f.b, "fail %s", formatExpr(s.Value))
+		f.endLine(line)
 	case *DeferStmt:
 		if s.ErrOnly {
 			f.b.WriteString("err")
@@ -425,9 +543,10 @@ func (f *formatter) formatStmt(st Stmt) {
 		if s.Body != nil {
 			f.b.WriteString("defer ")
 			f.formatBlock(s.Body)
-			f.b.WriteByte('\n')
+			f.endLine(s.Body.Pos.EndLine)
 		} else {
-			fmt.Fprintf(&f.b, "defer %s\n", formatExpr(s.Expr))
+			fmt.Fprintf(&f.b, "defer %s", formatExpr(s.Expr))
+			f.endLine(line)
 		}
 	case *ArenaStmt:
 		fmt.Fprintf(&f.b, "arena %s(%s) ", s.Name, formatExpr(s.Capacity))
@@ -443,10 +562,11 @@ func (f *formatter) formatStmt(st Stmt) {
 			kw = "bind"
 		}
 		if s.Flags != nil {
-			fmt.Fprintf(&f.b, "%s(%s, %s, %s)\n", kw, formatExpr(s.Source), formatExpr(s.Target), formatExpr(s.Flags))
+			fmt.Fprintf(&f.b, "%s(%s, %s, %s)", kw, formatExpr(s.Source), formatExpr(s.Target), formatExpr(s.Flags))
 		} else {
-			fmt.Fprintf(&f.b, "%s(%s, %s)\n", kw, formatExpr(s.Source), formatExpr(s.Target))
+			fmt.Fprintf(&f.b, "%s(%s, %s)", kw, formatExpr(s.Source), formatExpr(s.Target))
 		}
+		f.endLine(line)
 	case *WhileStmt:
 		fmt.Fprintf(&f.b, "while %s ", formatExpr(s.Cond))
 		f.formatBlock(s.Body)
@@ -473,17 +593,21 @@ func (f *formatter) formatStmt(st Stmt) {
 	case *GuardStmt:
 		fmt.Fprintf(&f.b, "guard %s else ", formatExpr(s.Cond))
 		f.formatBlock(s.Else)
-		f.b.WriteByte('\n')
+		f.endLine(s.Else.Pos.EndLine)
 	case *BreakStmt:
-		f.b.WriteString("break\n")
+		f.b.WriteString("break")
+		f.endLine(line)
 	case *ContinueStmt:
-		f.b.WriteString("continue\n")
+		f.b.WriteString("continue")
+		f.endLine(line)
 	case *SendStmt:
-		fmt.Fprintf(&f.b, "%s <- %s\n", formatExpr(s.Channel), formatExpr(s.Value))
+		fmt.Fprintf(&f.b, "%s <- %s", formatExpr(s.Channel), formatExpr(s.Value))
+		f.endLine(line)
 	case *AltStmt:
 		f.b.WriteString("alt {\n")
 		f.indent++
 		for _, arm := range s.Arms {
+			f.emitCommentsBefore(arm.Pos.Line)
 			f.writeIndent()
 			if arm.IsRecv {
 				fmt.Fprintf(&f.b, "%s := <-%s => ", arm.Binding, formatExpr(arm.Channel))
@@ -495,7 +619,7 @@ func (f *formatter) formatStmt(st Stmt) {
 				f.b.WriteString("_ => ")
 			}
 			f.formatBlock(arm.Body)
-			f.b.WriteByte('\n')
+			f.endLine(arm.Pos.Line)
 		}
 		f.indent--
 		f.writeIndent()
@@ -514,7 +638,8 @@ func (f *formatter) formatStmt(st Stmt) {
 		f.formatBlock(s)
 		f.b.WriteByte('\n')
 	case *ExprStmt:
-		fmt.Fprintf(&f.b, "%s\n", formatExpr(s.Expr))
+		fmt.Fprintf(&f.b, "%s", formatExpr(s.Expr))
+		f.endLine(line)
 	}
 }
 
@@ -536,6 +661,7 @@ func (f *formatter) formatMatch(me *MatchExpr) {
 	fmt.Fprintf(&f.b, "match %s {\n", formatExpr(me.Scrutinee))
 	f.indent++
 	for _, arm := range me.Arms {
+		f.emitCommentsBefore(arm.Pos.Line)
 		f.writeIndent()
 		f.b.WriteString(formatPattern(arm.Pattern))
 		if arm.Guard != nil {
@@ -544,9 +670,11 @@ func (f *formatter) formatMatch(me *MatchExpr) {
 		f.b.WriteString(" => ")
 		if arm.Block != nil {
 			f.formatBlock(arm.Block)
-			f.b.WriteString(",\n")
+			f.b.WriteByte(',')
+			f.endLine(arm.Pos.Line)
 		} else {
-			fmt.Fprintf(&f.b, "%s,\n", formatExpr(arm.Expr))
+			fmt.Fprintf(&f.b, "%s,", formatExpr(arm.Expr))
+			f.endLine(arm.Pos.Line)
 		}
 	}
 	f.indent--

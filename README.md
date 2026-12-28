@@ -106,7 +106,7 @@ kuda test [--sim|--bench RE|--cover|--race]    # reverse-DAG tests, DST (KD8004)
 kuda pprof [--top|--web|--list RE] FILE        # inspect CPU/memory Kuda source profiles
 kuda verify [--emit-tla dir] [--emit-lean dir] <file.kd|file.kdm>
 kuda web-build [--verify|--scene3d] -o dir <file.kdm|file.kd>
-kuda fmt [-w] [--check] <file.kd|file.kdm>     # canonical formatter
+kuda fmt [-w] [-l] [--check] [--stdout] [path|dir|./...|-]  # canonical formatter (defaults to . in-place)
 kuda highlight [--html|--json] [file.kd|-]     # tree-sitter syntax highlighting
 kuda md <render|fmt|lint|parse|check-examples> [file.md|-]
 kuda explain [--line N] <file.kd>              # expand @derive, @wire, uses, sandbox policy
@@ -115,7 +115,7 @@ kuda verify-receipt <artifact> <file.slsa.json> [--sbom file.cdx.json]
 kuda bootstrap [--emit-kudac|--json]           # Stage-1->2->3 fixed-point bootstrap / emit kudac
 kuda emit-c23-parser -o dir                    # Stage-2 C23 batch parser & CST parity
 kuda lsp --root .                              # LSP 3.17 server (editors/{vscode,neovim,zed})
-kuda mcp --workspace .                         # MCP 2025-03-26 stdio server
+kuda mcp --workspace .                         # MCP 2025-03-26 stdio server (kuda_api sugar/fmt, kuda_fmt)
 kuda acid <file.kd:line>                       # inferred signature, uses, digest, callers
 ```
 
