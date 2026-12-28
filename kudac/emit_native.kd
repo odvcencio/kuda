@@ -7,8 +7,315 @@ var kn_frame: u32
 var kn_function: u32
 var kn_ret: u32
 
+var kn_bounds: u32
+var kn_write_all: u32
+var kn_files: u32
+
+func kn_view(t: u32) -> bool {
+    return mir_ty_kind(t) == IR_TY_STR || mir_ty_kind(t) == IR_TY_SLICE
+}
+
+// Materialize the borrowed address and length in a caller-owned header.
+// D (register 2) remains available for the error tag of a file read.
+func kn_descriptor() {
+    kn_move(6, 0)
+    kn_frame_addr(kn_slot(16))
+    kn_set(0, 0, 6)
+    kn_set(0, 8, 1)
+}
+
+func kn_slice(ex: u32, depth: u32) {
+    let obj = ir_ex_lhs[ex]
+    let t = mir_ex_ty(obj)
+    let stride = mir_ty_size(mir_ty_elem(t))
+    if stride == 0 || stride > KN_LIMIT { kn_failed = true; return; }
+    kn_expr(obj, depth)
+    kn_push()
+    kn_as(ir_ex_op[ex], IR_TY_U64, depth)
+    kn_push()
+    kn_as(ir_ex_rhs[ex], IR_TY_U64, depth)
+    kn_pop_b()
+    // Check lo <= hi <= length before subtraction or scaling.
+    kn_if(1, 0, KN_HI, kn_bounds)
+    kn_move(3, 1)
+    kn_pop_b()
+    if kn_view(t) {
+        kn_get(2, 1, 8)
+        kn_get(1, 1, 0)
+    } else { kn_imm(2, ir_ty_len[t] as u64) }
+    kn_if(0, 2, KN_HI, kn_bounds)
+    kn_adjust(0, 3, true)
+    kn_move(2, 0)
+    kn_move(0, 3)
+    if stride != 1 {
+        kn_move(6, 1)
+        kn_imm(1, stride as u64)
+        kn_mul()
+        kn_move(1, 6)
+    }
+    kn_add()
+    kn_move(1, 2)
+    kn_descriptor()
+}
+
+func kn_string_compare(ex: u32, depth: u32) {
+    let op = ir_ex_op[ex]
+    if (op != IR_OP_EQ && op != IR_OP_NE) || mir_ty_kind(mir_ex_ty(ir_ex_rhs[ex])) != IR_TY_STR {
+        kn_failed = true
+        return
+    }
+    let different = kn_new_label()
+    let loop = kn_new_label()
+    let equal = kn_new_label()
+    let done = kn_new_label()
+    kn_expr(ir_ex_lhs[ex], depth)
+    kn_push()
+    kn_expr(ir_ex_rhs[ex], depth)
+    kn_pop_b()
+    kn_get(2, 0, 8)
+    kn_get(3, 1, 8)
+    kn_if(2, 3, KN_NE, different)
+    kn_get(0, 0, 0)
+    kn_get(1, 1, 0)
+    kn_mark(loop)
+    kn_if_const(2, 0, KN_EQ, equal)
+    kn_mem(6, 0, 0, true, true)
+    kn_mem(7, 1, 0, true, true)
+    kn_if(6, 7, KN_NE, different)
+    kn_step(0, false)
+    kn_step(1, false)
+    kn_step(2, true)
+    kn_branch(KN_JUMP, loop)
+    kn_mark(different)
+    kn_imm(0, 0)
+    kn_branch(KN_JUMP, done)
+    kn_mark(equal)
+    kn_imm(0, 1)
+    kn_mark(done)
+    if op == IR_OP_NE { kn_bool(true) }
+}
+
+func kn_argv(index: u32, depth: u32) {
+    let empty = kn_new_label()
+    let scan = kn_new_label()
+    let done = kn_new_label()
+    kn_as(index, IR_TY_U64, depth)
+    kn_get(1, 13, 0)
+    kn_if(0, 1, KN_HS, empty)
+    kn_imm(1, 8)
+    kn_mul()
+    kn_adjust(0, 13, false)
+    kn_get(0, 0, 8)
+    kn_move(3, 0)
+    kn_imm(1, 0)
+    kn_mark(scan)
+    kn_mem(2, 3, 0, true, true)
+    kn_if_const(2, 0, KN_EQ, done)
+    kn_step(3, false)
+    kn_step(1, false)
+    kn_branch(KN_JUMP, scan)
+    kn_mark(empty)
+    kn_imm(0, 0)
+    kn_imm(1, 0)
+    kn_mark(done)
+    kn_descriptor()
+}
+
+// One shared write loop per image. Preserve registers 3, 7 and 9 for
+// file callers. Return zero or a negative errno in A.
+func kn_emit_write_all() {
+    let repeat = kn_new_label()
+    let done = kn_new_label()
+    kn_mark(kn_write_all)
+    kn_enter(0)
+    kn_imm(0, 0)
+    kn_if_const(2, 0, KN_EQ, done)
+    kn_mark(repeat)
+    kn_linux(1, 64)
+    kn_if_const(0, -4, KN_EQ, repeat) // EINTR
+    kn_if_const(0, 0, KN_LT, done)
+    let progress = kn_new_label()
+    kn_branch(KN_NONZERO, progress)
+    kn_imm(0, (-5i64) as u64) // EIO
+    kn_branch(KN_JUMP, done)
+    kn_mark(progress)
+    kn_adjust(6, 0, false)
+    kn_adjust(2, 0, true)
+    kn_if_const(2, 0, KN_NE, repeat)
+    kn_imm(0, 0)
+    kn_mark(done)
+    kn_return()
+}
+
+func kn_send(fd: u32, failed: u32) {
+    kn_imm(7, fd as u64)
+    kn_branch(KN_CALL, kn_write_all)
+    kn_branch(KN_NONZERO, failed)
+}
+
+func kn_format(arg: u32, depth: u32) {
+    let ty = mir_ex_ty(arg)
+    kn_expr(arg, depth)
+    if mir_ty_kind(ty) == IR_TY_STR {
+        kn_get(6, 0, 0)
+        kn_get(2, 0, 8)
+    } else if ty == IR_TY_BOOL {
+        let yes = kn_new_label()
+        let done = kn_new_label()
+        kn_branch(KN_NONZERO, yes)
+        kn_imm(6, (kn_text_base + 4) as u64)
+        kn_imm(2, 5)
+        kn_branch(KN_JUMP, done)
+        kn_mark(yes)
+        kn_imm(6, kn_text_base as u64)
+        kn_imm(2, 4)
+        kn_mark(done)
+    } else if kn_block_value(ty) || ty == IR_TY_VOID || mir_ty_float(ty) {
+        kn_failed = true
+    } else { kn_decimal(mir_ty_signed(ty)) }
+}
+
+// Split the literal at compile time. Single arguments may be dynamic
+// strings, and are always written verbatim.
+func kn_console(ex: u32, depth: u32) {
+    let op = ir_ex_op[ex]
+    let count = mir_ex_arg_count(ex)
+    let failed = kn_new_label()
+    let done = kn_new_label()
+    var fd: u32 = 1
+    if op == IR_CALL_ERROR { fd = 2 }
+    if count == 1 {
+        kn_format(mir_ex_arg(ex, 0), depth)
+        kn_send(fd, failed)
+    } else if count > 1 {
+        let fmt = mir_ex_arg(ex, 0)
+        var start = ir_ex_lhs[fmt]
+        let end = start + ir_ex_op[fmt]
+        var i = start
+        var arg: u32 = 1
+        while i <= end && !kn_failed {
+            if i == end || (i + 1 < end && ir_str_pool[i] == 123u8 && ir_str_pool[i + 1] == 125u8) {
+                if i > start {
+                    kn_imm(6, (kn_strings + start) as u64)
+                    kn_imm(2, (i - start) as u64)
+                    kn_send(fd, failed)
+                }
+                if i == end { break }
+                if arg >= count { kn_failed = true; return; }
+                kn_format(mir_ex_arg(ex, arg), depth)
+                kn_send(fd, failed)
+                arg = arg + 1
+                i = i + 2
+                start = i
+            } else { i = i + 1 }
+        }
+        if arg != count { kn_failed = true; return; }
+    }
+    if op != IR_CALL_PRINT_RAW {
+        kn_imm(6, (kn_text_base + 9) as u64)
+        kn_imm(2, 1)
+        kn_send(fd, failed)
+    }
+    kn_imm(2, 0)
+    kn_branch(KN_JUMP, done)
+    kn_mark(failed)
+    kn_unary(IR_UOP_NEG, IR_TY_I64)
+    kn_move(2, 0)
+    kn_mark(done)
+    kn_imm(0, 0)
+}
+
+func kn_host_call(ex: u32, depth: u32) {
+    if kn_os != KN_LINUX { kn_failed = true; return; }
+    let op = ir_ex_op[ex]
+    if op == IR_CALL_ARGC { kn_get(0, 13, 0); return; }
+    if op == IR_CALL_ARGV { kn_argv(ir_ex_lhs[ex], depth); return; }
+    if kn_write_all == IR_NONE { kn_write_all = kn_new_label() }
+    if op == IR_CALL_PRINT || op == IR_CALL_ERROR || op == IR_CALL_PRINT_RAW {
+        kn_console(ex, depth)
+        return
+    }
+    let arg = ir_ex_lhs[ex]
+    let data = ir_ex_rhs[ex]
+    if op == IR_CALL_READ {
+        if mir_ty_kind(mir_ex_ty(arg)) != IR_TY_ARENA || mir_ty_kind(mir_ex_ty(data)) != IR_TY_STR {
+            kn_failed = true
+            return
+        }
+        kn_expr(arg, depth)
+        kn_push()
+        kn_expr(data, depth)
+        kn_pop_b()
+    } else {
+        if mir_ty_kind(mir_ex_ty(arg)) != IR_TY_STR { kn_failed = true; return; }
+        kn_expr(arg, depth)
+        if op == IR_CALL_WRITE || op == IR_CALL_CREATE_EXECUTABLE {
+            let ty = mir_ex_ty(data)
+            if mir_ty_elem(ty) != IR_TY_U8 { kn_failed = true; return; }
+            kn_push()
+            kn_expr(data, depth)
+            if mir_ty_kind(ty) == IR_TY_ARRAY {
+                kn_imm(1, ir_ty_len[ty] as u64)
+                kn_descriptor()
+            } else if !kn_view(ty) { kn_failed = true; return; }
+            kn_pair()
+        } else if op != IR_CALL_EXISTS { kn_failed = true; return; }
+    }
+    if kn_files == IR_NONE { kn_files = kn_new_label() }
+    kn_imm(2, op as u64)
+    kn_branch(KN_CALL, kn_files)
+    if op == IR_CALL_READ { kn_descriptor() }
+}
+
+// Fallible calls return the value in A and positive errno in D. Materialize
+// both fields only when the source inspects the result without '?'.
+func kn_result(t: u32) {
+    let size = mir_ty_size(t)
+    kn_move(6, 0)
+    kn_frame_addr(kn_slot(size))
+    kn_set(0, size - 8, 2)
+    if kn_view(mir_ty_elem(t)) {
+        kn_get(1, 6, 0)
+        kn_set(0, 0, 1)
+        kn_get(1, 6, 8)
+        kn_set(0, 8, 1)
+    } else { kn_set(0, 0, 6) }
+}
+
+func kn_try(dst: u32, ex: u32) {
+    let ok = kn_new_label()
+    kn_local(dst)
+    kn_push()
+    kn_expr(ex, 0)
+    kn_if_const(2, 0, KN_EQ, ok)
+    if ir_fn_fallible[kn_function] != 0 { kn_imm(0, 0) }
+    else { kn_move(0, 2) }
+    kn_return()
+    kn_mark(ok)
+    kn_pop_b()
+    let ty = mir_loc_ty(dst)
+    if kn_view(ty) { kn_copy(16, false) }
+    else { kn_store(mir_ty_size(ty)) }
+}
+
+func kn_arena(dst: u32, ex: u32) {
+    kn_local(dst)
+    if ex < g_ir_ex_count {
+        let capacity = mir_expr_ival(ex)
+        if capacity <= 0 || capacity > (KN_LIMIT as i64) { kn_failed = true; return; }
+        kn_move(1, 0)
+        kn_frame_addr(kn_slot(capacity as u32))
+        kn_set(1, 0, 0)
+        kn_imm(0, capacity as u64)
+        kn_set(1, 8, 0)
+        kn_move(0, 1)
+    }
+    kn_imm(1, 0)
+    kn_set(0, 16, 1)
+}
+
 func kn_block_value(t: u32) -> bool {
-    return mir_ty_aggregate(t) || mir_ty_kind(t) == IR_TY_SLICE
+    return mir_ty_aggregate(t) || kn_view(t) || mir_ty_kind(t) == IR_TY_RESULT || mir_ty_kind(t) == IR_TY_ARENA
 }
 
 func kn_slot(size: u32) -> i32 {
@@ -29,11 +336,16 @@ func kn_local(id: u32) {
 // unsigned index in A before applying the stride. A negative index also
 // fails this unsigned comparison.
 func kn_element(base: u32, size: u32, check: bool) {
-    let slice = mir_ty_kind(base) == IR_TY_SLICE
+    let slice = kn_view(base)
     if !slice && mir_ty_kind(base) != IR_TY_ARRAY { kn_failed = true; return; }
     if size == 0 || size > KN_LIMIT { kn_failed = true; return; }
+    if check && kn_os == KN_LINUX {
+        if slice { kn_get(2, 1, 8) }
+        else { kn_imm(2, ir_ty_len[base] as u64) }
+        kn_if(0, 2, KN_HS, kn_bounds)
+    }
     if kn_arm {
-        if check {
+        if check && kn_os != KN_LINUX {
             if slice { kn_word(0xf9400422u32); }
             else { kn_imm(2, ir_ty_len[base] as u64); }
             kn_word(0xeb02001fu32)
@@ -46,7 +358,7 @@ func kn_element(base: u32, size: u32, check: bool) {
             kn_word(0x9b027c00u32)
         }
     } else {
-        if check {
+        if check && kn_os != KN_LINUX {
             if slice { kn_x3(0x48, 0x3b, 0x41); kn_byte(8); }
             else { kn_x2(0x48, 0x3d); kn_word(ir_ty_len[base]); }
             kn_x2(0x72, 2)
@@ -66,6 +378,11 @@ func kn_address(ex: u32, depth: u32) {
     else if kind == IR_EXPR_GLOBAL { kn_global_addr(obj); }
     else if kind == IR_EXPR_FIELD {
         let field = ir_ex_op[ex]
+        if mir_ty_kind(mir_ex_ty(obj)) == IR_TY_RESULT {
+            kn_expr(obj, depth + 1)
+            kn_add_offset(field)
+            return
+        }
         if field >= g_ir_field_count || mir_ty_kind(mir_ex_ty(obj)) != IR_TY_STRUCT {
             kn_failed = true
             return
@@ -98,6 +415,7 @@ func kn_assign(t: u32, ex: u32, depth: u32) {
     if ex >= g_ir_ex_count || depth >= 64 || kn_failed { kn_failed = true; return; }
     let src = mir_ex_ty(ex)
     kn_push()
+    if mir_ty_kind(t) == IR_TY_ARENA { kn_failed = true; return; }
     if !kn_block_value(t) {
         kn_as(ex, t, depth)
         kn_pop_b()
@@ -110,8 +428,7 @@ func kn_assign(t: u32, ex: u32, depth: u32) {
         kn_pop_b()
         kn_store(8)
         kn_imm(0, ir_ty_len[src] as u64)
-        if kn_arm { kn_word(0xf9000420u32); }
-        else { kn_x3(0x48, 0x89, 0x41); kn_byte(8); }
+        kn_set(1, 8, 0)
     } else if src == t {
         kn_expr(ex, depth)
         kn_pop_b()
@@ -142,7 +459,7 @@ func kn_call(ex: u32, depth: u32) {
     let ret = mir_fn_ret_ty(id)
     var count = argc
     var result: i32 = 0
-    if mir_ty_aggregate(ret) {
+    if kn_block_value(ret) {
         result = kn_slot(mir_ty_size(ret))
         kn_frame_addr(result)
         kn_push()
@@ -150,7 +467,7 @@ func kn_call(ex: u32, depth: u32) {
     }
     kn_branch(KN_CALL, id)
     kn_drop(count * 16)
-    if mir_ty_aggregate(ret) { kn_frame_addr(result); }
+    if kn_block_value(ret) { kn_frame_addr(result); }
 }
 
 func kn_expr(ex: u32, depth: u32) {
@@ -162,7 +479,14 @@ func kn_expr(ex: u32, depth: u32) {
     let r = ir_ex_rhs[ex]
     let d = depth + 1
     if k == IR_EXPR_INT || k == IR_EXPR_BOOL || k == IR_EXPR_FLOAT {
+        if kn_block_value(t) { kn_failed = true; return; }
         kn_const(t, ir_ex_ival[ex], op as i32)
+    } else if k == IR_EXPR_STR {
+        kn_imm(0, (kn_strings + l) as u64)
+        kn_imm(1, op as u64)
+        kn_descriptor()
+    } else if k == IR_EXPR_SLICE {
+        kn_slice(ex, d)
     } else if k == IR_EXPR_LOCAL || k == IR_EXPR_GLOBAL || k == IR_EXPR_FIELD || k == IR_EXPR_INDEX {
         kn_address(ex, depth)
         if !kn_block_value(t) { kn_load(mir_ty_size(t), mir_ty_signed(t)); }
@@ -177,15 +501,20 @@ func kn_expr(ex: u32, depth: u32) {
         let obj = mir_ex_ty(l)
         kn_expr(l, d)
         if mir_ty_kind(obj) == IR_TY_ARRAY { kn_imm(0, ir_ty_len[obj] as u64); }
-        else if mir_ty_kind(obj) == IR_TY_SLICE { kn_add_offset(8); kn_load(8, false); }
+        else if kn_view(obj) { kn_add_offset(8); kn_load(8, false); }
         else { kn_failed = true; }
     } else if k == IR_EXPR_CAST {
-        kn_as(l, t, d)
+        let src = mir_ex_ty(l)
+        if kn_view(src) && kn_view(t) && mir_ty_elem(src) == IR_TY_U8 && mir_ty_elem(t) == IR_TY_U8 {
+            kn_expr(l, d)
+        } else { kn_as(l, t, d) }
     } else if k == IR_EXPR_UNOP {
         if op >= 188 && op <= 191 { kn_expr(l, d); }
         else { kn_as(l, t, d); kn_unary(op, t); }
     } else if k == IR_EXPR_BINOP {
-        if op == IR_OP_LAND || op == IR_OP_LOR {
+        if mir_ty_kind(mir_ex_ty(l)) == IR_TY_STR {
+            kn_string_compare(ex, d)
+        } else if op == IR_OP_LAND || op == IR_OP_LOR {
             let done = kn_new_label()
             kn_as(l, IR_TY_BOOL, d)
             if op == IR_OP_LAND { kn_branch(KN_ZERO, done); }
@@ -202,7 +531,11 @@ func kn_expr(ex: u32, depth: u32) {
             if mir_ty_float(operand) { kn_float_op(op, operand, kn_arm && ir_fp_may_invalidate(operand, op, l, r)); }
             else { kn_int_op(op, operand); }
         }
-    } else if k == IR_EXPR_CALL { kn_call(ex, d); }
+    } else if k == IR_EXPR_CALL {
+        if op < g_ir_fn_count { kn_call(ex, d) }
+        else { kn_host_call(ex, d) }
+        if mir_ty_kind(t) == IR_TY_RESULT { kn_result(t) }
+    }
     else { kn_failed = true; }
 }
 
@@ -216,13 +549,21 @@ func kn_block(head: u32, depth: u32, stop: u32, again: u32) {
         let k = ir_st_kind[cur]
         let ex = ir_st_expr[cur]
         let dst = ir_st_target[cur]
-        if k == IR_STMT_LET || k == IR_STMT_SET {
+        if k == IR_STMT_ARENA || k == IR_STMT_RESET {
+            kn_arena(dst, ex)
+        } else if k == IR_STMT_TRY {
+            kn_try(dst, ex)
+        } else if k == IR_STMT_LET || k == IR_STMT_SET {
             kn_local(dst)
             kn_assign(mir_loc_ty(dst), ex, 0)
         } else if k == IR_STMT_GLOBAL_SET {
             kn_global_addr(dst)
             kn_assign(mir_glob_ty(dst), ex, 0)
         } else if k == IR_STMT_FIELD_SET || k == IR_STMT_INDEX_SET || k == IR_STMT_MEMCPY {
+            if k == IR_STMT_INDEX_SET && mir_ty_kind(mir_ex_ty(ir_ex_lhs[dst])) == IR_TY_STR {
+                kn_failed = true
+                return
+            }
             kn_address(dst, 0)
             kn_assign(mir_ex_ty(dst), ex, 0)
         } else if k == IR_STMT_IF {
@@ -248,13 +589,19 @@ func kn_block(head: u32, depth: u32, stop: u32, again: u32) {
             kn_mark(done)
         } else if k == IR_STMT_BREAK { kn_branch(KN_JUMP, stop); }
         else if k == IR_STMT_CONTINUE { kn_branch(KN_JUMP, again); }
-        else if k == IR_STMT_RETURN {
-            if mir_ty_aggregate(kn_ret) {
+        else if k == IR_STMT_FAIL {
+            kn_as(ex, IR_TY_I32, 0)
+            kn_move(2, 0)
+            kn_imm(0, 0)
+            kn_return()
+        } else if k == IR_STMT_RETURN {
+            if kn_block_value(kn_ret) {
                 kn_frame_addr(16)
                 kn_load(8, false)
                 kn_assign(kn_ret, ex, 0)
             } else if kn_ret != IR_TY_VOID { kn_as(ex, kn_ret, 0); }
             else if ex < g_ir_ex_count { kn_expr(ex, 0); }
+            if ir_fn_fallible[kn_function] != 0 { kn_imm(2, 0) }
             kn_return()
         } else if k == IR_STMT_CALL || k == IR_STMT_EXPR {
             kn_expr(ex, 0)
@@ -270,11 +617,11 @@ func kn_function_body(fi: u32) {
     kn_frame = 0
     kn_function = fi
     kn_ret = mir_fn_ret_ty(fi)
-    if mir_ty_kind(kn_ret) == IR_TY_SLICE { kn_failed = true; return; }
+    if mir_ty_kind(kn_ret) == IR_TY_SLICE && kn_os != KN_LINUX { kn_failed = true; return; }
     var argc = mir_fn_param_count(fi)
     if argc > IR_MAX_ARGS_PER_CALL { kn_failed = true; return; }
     var result: u32 = 0
-    if mir_ty_aggregate(kn_ret) { result = 1 }
+    if kn_block_value(kn_ret) { result = 1 }
     var loc = ir_fn_loc_head[fi] as u32
     while loc != 65535 && !kn_failed {
         if loc >= g_ir_loc_count { kn_failed = true; return; }
@@ -320,6 +667,9 @@ func native_emit_module() -> u32 {
     kn_refs = 0
     kn_labels = 0
     for i in 0..g_ir_fn_count { let _id = kn_new_label() }
+    kn_write_all = IR_NONE
+    kn_files = IR_NONE
+    kn_bounds = kn_new_label()
     let bytes = mir_global_layout()
     if bytes == IR_NONE { return 0 }
     kn_start_program(bytes)
@@ -339,11 +689,24 @@ func native_emit_module() -> u32 {
     }
     kn_branch(KN_CALL, entry)
     if mir_fn_ret_ty(entry) == IR_TY_VOID { kn_imm(0, 0); }
+    if ir_fn_fallible[entry] != 0 {
+        let ok = kn_new_label()
+        kn_if_const(2, 0, KN_EQ, ok)
+        kn_move(0, 2)
+        kn_mark(ok)
+    }
     kn_finish_program()
+    if kn_os == KN_LINUX {
+        kn_mark(kn_bounds)
+        kn_imm(0, 70)
+        kn_finish_program()
+    }
     for i in 0..g_ir_fn_count {
         kn_function_body(i as u32)
         if kn_failed { return 0 }
     }
+    if kn_write_all != IR_NONE { kn_emit_write_all() }
+    if kn_files != IR_NONE { kn_emit_files() }
     kn_link()
     return kn_image()
 }
