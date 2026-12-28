@@ -744,12 +744,11 @@ func Normalize(p: []u8, mut out: []mut u8) -> []u8 ! PathErr
 func IsSafeRel(p: []u8) -> bool
 ```
 
-### `std.path` deprecated functions (3)
+### `std.path` deprecated functions (2)
 
 | Old name | Use | Old result on failure |
 | --- | --- | --- |
 | `Join` | `JoinInto` | `0`, also for two empty inputs |
-| `CleanInto` | `Normalize` | `none` |
 | `Clean` | `Normalize` | `0` |
 
 ## `std.plan9` (`stdlib/plan9.kd`)
@@ -1123,10 +1122,6 @@ func EncodeUrl(data: []u8, mut out: []mut u8) -> ?[]u8
 | `BuilderReset` | `StringBuilder.Reset` | cannot fail |
 | `ParseF64` | `ParseFloat` | `none` |
 | `FmtF64` | `FormatF64` | `0` |
-| `DecodeBase64` | `FromBase64` | `none` |
-| `DecodeBase64Url` | `FromBase64Url` | `none` |
-| `DecodeUrl` | `FromUrl` | `none` |
-| `DecodeForm` | `FromForm` | `none` |
 | `Base64Encode` | `EncodeBase64` | `text.Bad()` |
 | `Base64Decode` | `FromBase64` | `text.Bad()` |
 | `Base64UrlEncode` | `EncodeBase64Url` | `text.Bad()` |
