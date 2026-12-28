@@ -121,7 +121,10 @@ python3 "$db/tests/e2e_live_test.py" --binary ./proof/serverB/program
 
 Run the following from a clean Kuda checkout with the preview compiler
 on your path. The destination must be new. The packager runs the verifier,
-includes the Git revision, and rebuilds from just the packaged sources.
+includes the Git revision, and rebuilds from the packaged sources. It
+runs the native I/O and language tests from the bundle before creating
+the archive. Install `qemu-aarch64` to run the ARM64 fixtures as well.
+Without it, the tests still check the ARM64 executable headers.
 
 ```sh
 kuda build -o "$TMPDIR/package-native" scripts/package_selfhost_native.kd
@@ -143,8 +146,8 @@ provenance independently before trusting it.
 Use trusted programs. This compiler implements the language subset used
 by its own sources and the DeltaDB server. It checks access to runtime
 operations against the entry function and implements bounds checks,
-thread counts and scoped disk-write limits. It lacks the full compiler's
-full workspace policy enforcement, complete borrow and race analysis, formal
+thread counts and scoped disk-write limits. It lacks complete
+workspace policy enforcement, complete borrow and race analysis, formal
 verification, diagnostic coverage and editor tools. Unsupported syntax
 can fail or compile differently. The full compiler's release checks still
 apply.
