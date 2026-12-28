@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -11,47 +12,96 @@ import (
 	"github.com/odvcencio/kuda/kdm"
 )
 
+func formatSourceBytes(path string, src []byte) ([]byte, error) {
+	if filepath.Ext(path) == ".kdm" {
+		return kdm.FormatKDM(src)
+	}
+	return frontend.Format(src)
+}
+
 func cmdFmt(args []string) error {
 	fs := flag.NewFlagSet("fmt", flag.ContinueOnError)
 	write := fs.Bool("w", false, "write formatted output back to source files")
+	listOnly := fs.Bool("l", false, "list files whose formatting differs from kuda fmt")
 	checkOnly := fs.Bool("check", false, "exit non-zero if any file is not canonically formatted")
+	toStdout := fs.Bool("stdout", false, "write formatted output to stdout even for directories")
 	pos, _, err := parseInterspersedMulti(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) < 1 {
-		return fmt.Errorf("missing input <file.kd|file.kdm>")
+
+	if len(pos) == 1 && pos[0] == "-" {
+		src, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return fmt.Errorf("read stdin: %w", err)
+		}
+		formatted, err := frontend.Format(src)
+		if err != nil {
+			return fmt.Errorf("format stdin: %w", err)
+		}
+		if *listOnly || *checkOnly {
+			if !bytes.Equal(src, formatted) {
+				fmt.Println("-")
+				if *checkOnly {
+					return fmt.Errorf("stdin not canonically formatted")
+				}
+			}
+			return nil
+		}
+		_, err = os.Stdout.Write(formatted)
+		return err
 	}
+
+	implicitDir := len(pos) == 0
+	if implicitDir {
+		pos = []string{"."}
+	}
+	files, anyDir, err := frontend.CollectFormatFiles(pos)
+	if err != nil {
+		return err
+	}
+	writeInPlace := *write || (!*checkOnly && !*listOnly && !*toStdout && (implicitDir || anyDir || len(files) > 1))
+
 	var unformatted []string
-	for _, f := range pos {
+	for _, f := range files {
+		info, err := os.Stat(f)
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", f, err)
+		}
 		src, err := os.ReadFile(f)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", f, err)
 		}
-		var formatted []byte
-		if filepath.Ext(f) == ".kdm" {
-			formatted, err = kdm.FormatKDM(src)
-		} else {
-			formatted, err = frontend.Format(src)
-		}
+		formatted, err := formatSourceBytes(f, src)
 		if err != nil {
 			return fmt.Errorf("format %s: %w", f, err)
 		}
-		if *checkOnly {
-			if !bytes.Equal(src, formatted) {
+		changed := !bytes.Equal(src, formatted)
+		if *listOnly || *checkOnly {
+			if changed {
+				fmt.Println(f)
 				unformatted = append(unformatted, f)
 			}
 			continue
 		}
-		if *write {
-			if err := os.WriteFile(f, formatted, 0o644); err != nil {
-				return fmt.Errorf("write %s: %w", f, err)
+		if writeInPlace {
+			if changed {
+				mode := info.Mode().Perm()
+				if mode == 0 {
+					mode = 0o644
+				}
+				if err := os.WriteFile(f, formatted, mode); err != nil {
+					return fmt.Errorf("write %s: %w", f, err)
+				}
+				fmt.Println(f)
 			}
 		} else {
-			os.Stdout.Write(formatted)
+			if _, err := os.Stdout.Write(formatted); err != nil {
+				return err
+			}
 		}
 	}
-	if len(unformatted) > 0 {
+	if *checkOnly && len(unformatted) > 0 {
 		return fmt.Errorf("files not canonically formatted: %v", unformatted)
 	}
 	return nil

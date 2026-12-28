@@ -17,8 +17,14 @@ func TestDefaultCatalogParsesAll23EmbeddedModules(t *testing.T) {
 	if len(xNames) != 7 {
 		t.Fatalf("expected 7 x.* modules, got %d: %v", len(xNames), xNames)
 	}
-	if len(cat.Topics) != 14 {
-		t.Fatalf("expected 14 topics, got %d", len(cat.Topics))
+	if len(cat.Topics) != 16 {
+		t.Fatalf("expected 16 topics, got %d", len(cat.Topics))
+	}
+	if sugar, ok := cat.Lookup("sugar"); !ok || !strings.Contains(sugar.(GuideTopic).Body, "guard ") || !strings.Contains(sugar.(GuideTopic).Body, "func (") {
+		t.Fatalf("expected sugar topic with guard and receiver methods, got ok=%v item=%+v", ok, sugar)
+	}
+	if fmtTopic, ok := cat.Lookup("fmt"); !ok || !strings.Contains(fmtTopic.(GuideTopic).Body, "kuda fmt") || !strings.Contains(fmtTopic.(GuideTopic).Body, "kuda_fmt") {
+		t.Fatalf("expected fmt topic with kuda fmt and kuda_fmt, got ok=%v item=%+v", ok, fmtTopic)
 	}
 	if len(cat.Attributes) < 21 {
 		t.Fatalf("expected >= 21 attributes, got %d", len(cat.Attributes))

@@ -17,6 +17,29 @@ import (
 // embedded `grammar/kuda.bin` blob, returning the AST File and any structured
 // `taproot/diag` syntax diagnostics.
 func Parse(filename string, src []byte) (*File, []diag.Diagnostic, error) {
+	file, _, diags, err := parseInternal(filename, src, false)
+	return file, diags, err
+}
+
+func parseForFormat(src []byte) (*File, []Comment, error) {
+	file, comments, _, err := parseInternal("<fmt>", src, true)
+	return file, comments, err
+}
+
+func collectAllComments(p *parser, n *gts.Node, out *[]Comment) {
+	if n == nil {
+		return
+	}
+	if p.w.Type(n) == "comment" {
+		*out = append(*out, Comment{Pos: p.pos(n), Text: p.w.Text(n)})
+		return
+	}
+	for i := 0; i < n.ChildCount(); i++ {
+		collectAllComments(p, n.Child(i), out)
+	}
+}
+
+func parseInternal(filename string, src []byte, allComments bool) (*File, []Comment, []diag.Diagnostic, error) {
 	origSrc := src
 	asiSrc, mapping := InsertSemicolonsWithMap(src)
 	root, w, parseErr := walk.ParseFromBlob(grammar.LanguageName, grammar.Blob(), asiSrc)
@@ -28,7 +51,7 @@ func Parse(filename string, src []byte) (*File, []diag.Diagnostic, error) {
 			Col:      1,
 			Message:  fmt.Sprintf("parse failed: %v", parseErr),
 		}
-		return nil, []diag.Diagnostic{d}, &DiagnosticError{Src: origSrc, Diags: []diag.Diagnostic{d}}
+		return nil, nil, []diag.Diagnostic{d}, &DiagnosticError{Src: origSrc, Diags: []diag.Diagnostic{d}}
 	}
 
 	p := &parser{
@@ -49,17 +72,21 @@ func Parse(filename string, src []byte) (*File, []diag.Diagnostic, error) {
 				Message:  parseErr.Error(),
 			})
 		}
-		return nil, p.diags, &DiagnosticError{Src: origSrc, Diags: p.diags}
+		return nil, nil, p.diags, &DiagnosticError{Src: origSrc, Diags: p.diags}
 	}
 
 	if ds := CheckSourceCoverage(src, mapping, root, w, nil); len(ds) > 0 {
-		return nil, ds, &DiagnosticError{Src: src, Diags: ds}
+		return nil, nil, ds, &DiagnosticError{Src: src, Diags: ds}
 	}
 	file := p.parseSourceFile(root)
-	if len(p.diags) > 0 {
-		return file, p.diags, &DiagnosticError{Src: origSrc, Diags: p.diags}
+	var comments []Comment
+	if allComments {
+		collectAllComments(p, root, &comments)
 	}
-	return file, nil, nil
+	if len(p.diags) > 0 {
+		return file, comments, p.diags, &DiagnosticError{Src: origSrc, Diags: p.diags}
+	}
+	return file, comments, nil, nil
 }
 
 type parser struct {

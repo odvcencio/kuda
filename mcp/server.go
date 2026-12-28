@@ -152,7 +152,7 @@ func (s *Server) HandleMessage(raw []byte) (respBytes []byte, hasResponse bool) 
 					"name":    s.opts.Name,
 					"version": s.opts.Version,
 				},
-				"instructions": "Kuda (δ&) compiler, verification, and Plan 9 capability tools.",
+				"instructions": "Kuda (δ&) compiler, verification, and Plan 9 capability tools. Before authoring Kuda code, call kuda_api (topic=\"sugar\", \"syntax\", \"fmt\", or module=\"std.*\"|\"x.*\") or read kuda://api/sugar and kuda://api/fmt so you use modern Kuda 0.13.0 idioms (receiver methods, guard, ?T/??, grouped import/const, \"\"\"...\"\"\" strings, Go-style capitalization exports). Format .kd/.kdm files with kuda_fmt (write=true) or CLI `kuda fmt` (defaults to `.` in-place).",
 			},
 		}), true
 

@@ -623,12 +623,30 @@ func testMCP(t *testing.T, p *serverPipe) {
 	for _, tool := range list.Tools {
 		names = append(names, tool.Name)
 		s := tool.InputSchema
+		if tool.Name == "kuda_api" {
+			if s.Type != "object" || s.Properties["topic"].Type != "string" {
+				t.Fatalf("invalid kuda_api schema %+v", tool)
+			}
+			continue
+		}
 		if s.Type != "object" || s.Properties["source"].Type != "string" || !slices.Equal(s.Required, []string{"source"}) {
 			t.Fatalf("invalid schema %+v", tool)
 		}
 	}
-	if !slices.Equal(names, []string{"kuda_check", "kuda_lint", "kuda_fmt", "kuda_verify", "kuda_symbols"}) {
+	if !slices.Equal(names, []string{"kuda_check", "kuda_lint", "kuda_fmt", "kuda_verify", "kuda_symbols", "kuda_api"}) {
 		t.Fatalf("tools: %v", names)
+	}
+	for _, topic := range []struct{ name, want string }{
+		{"sugar", "guard"},
+		{"fmt", "kuda fmt"},
+	} {
+		res := decodeServer[struct {
+			IsError bool
+			Content []struct{ Text string }
+		}](t, p.call("tools/call", rpcObject{"name": "kuda_api", "arguments": rpcObject{"topic": topic.name}}))
+		if res.IsError || len(res.Content) != 1 || !strings.Contains(res.Content[0].Text, topic.want) {
+			t.Fatalf("kuda_api %s: %+v", topic.name, res)
+		}
 	}
 	args := func(name, src string) rpcObject {
 		return rpcObject{"name": name, "arguments": rpcObject{"source": src}}

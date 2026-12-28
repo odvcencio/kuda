@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -29,120 +30,32 @@ import (
 	"github.com/odvcencio/kuda/verify"
 )
 
-func (s *Server) addTool(name, desc, schema string, fn toolHandler) {
-	s.tools = append(s.tools, ToolDef{
-		Name:        name,
-		Description: desc,
-		InputSchema: json.RawMessage(schema),
-	})
-	s.handlers[name] = fn
-}
+//go:embed tools.json
+var embeddedToolsJSON []byte
 
 func (s *Server) registerTools() {
-	if s.opts.AllowBenchmarks {
-		s.addTool("kuda_benchmark", "Run one named native benchmark from a trusted workspace file and return timings and optional source hotspots.",
-			`{"type":"object","required":["path","name"],"properties":{"path":{"type":"string"},"name":{"type":"string"},"profile":{"type":"string"}}}`, s.toolBenchmark)
+	var defs []ToolDef
+	if err := json.Unmarshal(embeddedToolsJSON, &defs); err != nil {
+		panic("mcp: invalid embedded tools.json: " + err.Error())
 	}
-	s.addTool("kuda_check",
-		"Type-check, layout-verify (@wire/@repr), and Plan 9 capability-check a .kd file, kuda.toml project/directory, or inline source.",
-		`{"type":"object","properties":{"path":{"type":"string","description":"Path to a .kd file, directory, or kuda.toml"},"source":{"type":"string","description":"Inline Kuda (.kd) source code"},"filename":{"type":"string","description":"Virtual filename for inline source (default main.kd)"}}}`,
-		s.toolCheck,
-	)
-	s.addTool("kuda_build",
-		"Compile a .kd file or kuda.toml project to c23, gopkg, wasm32, or js with byte sizes, SHA-256 digests, and .kdreceipt.json summary.",
-		`{"type":"object","required":["target"],"properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"target":{"type":"string","enum":["bin","gopkg","wasm32","js"]},"out_dir":{"type":"string","description":"Output directory (uses temporary dir if omitted)"},"minify":{"type":"boolean"},"wasm_bridge":{"type":"boolean"},"nav_loader":{"type":"boolean"}}}`,
-		s.toolBuild,
-	)
-	s.addTool("kuda_test",
-		"Compile and execute Kuda test blocks hermetically via the Typed MIR verify runner.",
-		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"filter":{"type":"string"},"seed":{"type":"integer"},"trials":{"type":"integer"}}}`,
-		s.toolTest,
-	)
-	s.addTool("kuda_explain",
-		"Explain @wire byte layouts, @derive synthesized helpers, monomorphized generics, and Plan 9 uses capability rows for a .kd file or inline source.",
-		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"line":{"type":"integer","description":"Optional 1-indexed line focus"}}}`,
-		s.toolExplain,
-	)
-	s.addTool("kuda_acid_inspect",
-		"Sub-millisecond Plan 9 acid query returning inferred signature, Merkle digests, active uses capabilities, callers, callees, and affected tests.",
-		`{"type":"object","required":["line"],"properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"line":{"type":"integer","minimum":1}}}`,
-		s.toolAcidInspect,
-	)
-	s.addTool("kuda_verify",
-		"Run deterministic PBT, Plan 9 memfs.faulty + simclock crash-recovery tests, TLA+ liveness/export, and Lean 4 theorem export.",
-		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"include_tests":{"type":"boolean"},"filter":{"type":"string"},"seed":{"type":"integer"},"trials":{"type":"integer"},"replay_token":{"type":"string"},"emit_tla_dir":{"type":"string"},"emit_lean_dir":{"type":"string"}}}`,
-		s.toolVerify,
-	)
-	s.addTool("kuda_fmt",
-		"Format Kuda (.kd) or Kuda Markup (.kdm) source canonically using frontend.Format or kdm.FormatKDM.",
-		`{"type":"object","properties":{"path":{"type":"string"},"filename":{"type":"string"},"source":{"type":"string"},"check_only":{"type":"boolean"}}}`,
-		s.toolFmt,
-	)
-	s.addTool("kuda_kdm_check",
-		"Parse and check a Kuda Markup (.kdm) file or inline source for KD6000-KD6008 XSS, A11y, CSS, capability, DAG, and formal verification diagnostics.",
-		`{"type":"object","properties":{"path":{"type":"string","description":"Path to a .kdm file"},"source":{"type":"string","description":"Inline .kdm source code"},"filename":{"type":"string","description":"Virtual filename for inline source (default page.kdm)"}}}`,
-		s.toolKDMCheck,
-	)
-	s.addTool("kuda_kdm_build",
-		"Compile a Kuda Markup (.kdm) file or inline source into zero-VDOM SSR HTML, scoped CSS, Nonce CSP header, and freestanding WASM32 @island bundles (0 B client JS/WASM on static pages).",
-		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"component":{"type":"string","description":"Root component to render via RenderPage (defaults to first exported/declared component)"},"title":{"type":"string"},"out_dir":{"type":"string","description":"Optional directory to write index.html, scoped.css, and island .wasm artifacts"}}}`,
-		s.toolKDMBuild,
-	)
-	s.addTool("kuda_kdm_verify",
-		"Formally verify @island components in a Kuda Markup (.kdm) file or inline source (reactive DAG acyclicity KD6007, exhaustive BFS safety invariants, @requires/@ensures(old(...)), Tarjan-SCC FairnessWeak liveness KD6008, TLA+ .tla/.cfg, Lean 4 CST validation, and optional .wasm-bound .kdmproof.json receipt).",
-		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"max_states":{"type":"integer","minimum":1},"include_artifacts":{"type":"boolean","description":"Include full TLA+, TLC .cfg, Lean 4 source, and canonical .kdmproof.json text"},"bind_wasm":{"type":"boolean","description":"Compile freestanding .wasm and bind WasmSHA256 + WasmSRI into each proof receipt"}}}`,
-		s.toolKDMVerify,
-	)
-	s.addTool("kuda_lint",
-		"Run Kuda AST/IR lint checks and architectural Watch-Out guards (KD7001-KD7004, KD7010-KD7014) on .kd source, .kdm source, a file/directory path, or the repository root.",
-		`{"type":"object","required":["mode"],"properties":{"mode":{"type":"string","enum":["kd","kdm","path","arch"],"description":"Lint mode: kd source, kdm source, file/directory path, or repo Watch-Out audit (arch)"},"filename":{"type":"string","description":"Virtual filename for kd/kdm mode (default input.kd or input.kdm)"},"source":{"type":"string","description":"Inline .kd or .kdm source for kd/kdm mode"},"path":{"type":"string","description":"File or directory path for path mode, or repo root for arch mode"},"strict":{"type":"boolean","description":"Fail passed when warnings are present"},"check_arch":{"type":"boolean","description":"Enable repository-level Watch-Out checks in path mode (default true)"}}}`,
-		s.toolLint,
-	)
-	s.addTool("kuda_audit",
-		"Run capability-diff supply-chain firewall (pkg.AuditCapabilities and pkg.CheckDependencyCeilings) against kuda.lock.",
-		`{"type":"object","properties":{"path":{"type":"string","description":"Project directory or kuda.toml path (defaults to workspace dir)"},"lockfile":{"type":"string","description":"Optional path to kuda.lock (defaults to <project>/kuda.lock)"},"check_ceilings":{"type":"boolean","description":"Also verify dependency capability ceilings (default true)"}}}`,
-		s.toolAudit,
-	)
-	s.addTool("kuda_miri",
-		"Strictly interpret a compiled Kuda function under verify.EvalMIRI checking provenance, aliasing (KD8002), uninit reads, overflow, OOB, and enum discriminants (KD8001).",
-		`{"type":"object","required":["func"],"properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"func":{"type":"string","description":"Function name to interpret"},"args":{"type":"array","description":"Scalar arguments (int, float, bool, or string)"},"max_steps":{"type":"integer","minimum":1}}}`,
-		s.toolMIRI,
-	)
-	s.addTool("kuda_abi",
-		"Emit deterministic zero-build.rs polyglot ABI headers/stubs (.h, .d.ts, .pyi, .lean) from a Kuda module via emit/abi.Emit.",
-		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"targets":{"type":"array","items":{"type":"string","enum":["c","ts","py","lean"]},"description":"ABI targets to emit (defaults to all 4)"}}}`,
-		s.toolABI,
-	)
-	s.addTool("kuda_fix",
-		"Check and lint Kuda (.kd) source and return structured machine-applicable AutoFix diagnostics via frontend.LookupDiag.",
-		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"verify":{"type":"boolean","description":"Set verified=true only when 0 errors and 0 warnings remain"}}}`,
-		s.toolFix,
-	)
-	s.addTool("kuda_k8s_emit",
-		"Derive deterministic least-privilege Kubernetes or CellPool YAML manifests from Kuda (.kd) source, its IR receipt, and an optional kuda.lock envelope (fails closed with KD4306 on /unsafe/* unless allow_unsafe is true).",
-		`{"type":"object","required":["source"],"properties":{"source":{"type":"string","description":"Kuda (.kd) source code"},"filename":{"type":"string","description":"Virtual filename for diagnostics (default main.kd)"},"name":{"type":"string","description":"Optional Kubernetes resource base name"},"namespace":{"type":"string","description":"Optional Kubernetes namespace (default default)"},"image":{"type":"string","description":"Optional container image reference"},"runtime_class":{"type":"string","description":"Optional Kubernetes runtimeClassName (e.g. cells)"},"replicas":{"type":"integer","minimum":1,"description":"Desired replica count (default 1)"},"emit_cell_pool":{"type":"boolean","description":"Emit a CellPool CRD instead of a Deployment"},"expose_port":{"type":"integer","minimum":1,"maximum":65535,"description":"Optional TCP Service port to expose"},"allow_unsafe":{"type":"boolean","description":"Allow /unsafe/* capabilities (otherwise fails closed with KD4306)"},"lock_toml":{"type":"string","description":"Optional kuda.lock TOML content for supply-chain provenance"}}}`,
-		s.toolK8sEmit,
-	)
-	s.addTool("kuda_explain_error",
-		"Look up documentation, examples, and remediation steps for a Kuda diagnostic code (e.g. KD3003, KD4201).",
-		`{"type":"object","required":["code"],"properties":{"code":{"type":"string"}}}`,
-		s.toolExplainError,
-	)
-	s.addTool("kuda_doctor",
-		"Report toolchain availability (go, ftlc, node, naga, glslangValidator, spirv-val) and server environment readiness.",
-		`{"type":"object","properties":{}}`,
-		s.toolDoctor,
-	)
-	s.addTool("kuda_api",
-		"Query the offline embedded Kuda API & language reference (topics, all 16 std.* and 7 x.* modules, builtins, attributes, KDxxxx diagnostics, and ranked search).",
-		`{"type":"object","properties":{"topic":{"type":"string","description":"Guide topic (overview, syntax, types, memory, errors, capabilities, concurrency, simd, web, mdpp, cli, builtins, diagnostics, recipes)"},"module":{"type":"string","description":"Embedded module (e.g. std.math, x.scene3d)"},"symbol":{"type":"string","description":"Symbol or Type.Member (e.g. Sin or std.math.Sin)"},"search":{"type":"string","description":"Ranked search query across all embedded API surfaces and diagnostics"},"compact":{"type":"boolean","description":"Signatures, attrs, and capabilities only (zero prose)"},"all":{"type":"boolean","description":"Return full offline API dump"}}}`,
-		s.toolAPI,
-	)
-	s.addTool("kuda_doc",
-		"Extract truth-first cross-file GoDoc documentation with [Symbol] cross-reference resolution for a local file/dir or embedded std.*/x.* module.",
-		`{"type":"object","required":["target"],"properties":{"target":{"type":"string","description":"Local .kd file, directory, or embedded std.*/x.* module (e.g. std.math, x.web)"},"symbol":{"type":"string","description":"Optional Symbol or Type.Member lookup"},"short":{"type":"boolean","description":"Compact signatures only without prose"},"format":{"type":"string","enum":["md","mdpp","json"],"description":"Output format (default md)"}}}`,
-		s.toolDoc,
-	)
+	handlers := map[string]toolHandler{
+		"kuda_benchmark": s.toolBenchmark, "kuda_check": s.toolCheck, "kuda_build": s.toolBuild,
+		"kuda_test": s.toolTest, "kuda_explain": s.toolExplain, "kuda_acid_inspect": s.toolAcidInspect,
+		"kuda_verify": s.toolVerify, "kuda_fmt": s.toolFmt, "kuda_kdm_check": s.toolKDMCheck,
+		"kuda_kdm_build": s.toolKDMBuild, "kuda_kdm_verify": s.toolKDMVerify, "kuda_lint": s.toolLint,
+		"kuda_audit": s.toolAudit, "kuda_miri": s.toolMIRI, "kuda_abi": s.toolABI,
+		"kuda_fix": s.toolFix, "kuda_k8s_emit": s.toolK8sEmit, "kuda_explain_error": s.toolExplainError,
+		"kuda_doctor": s.toolDoctor, "kuda_api": s.toolAPI, "kuda_doc": s.toolDoc,
+	}
+	for _, d := range defs {
+		if d.Name == "kuda_benchmark" && !s.opts.AllowBenchmarks {
+			continue
+		}
+		if fn := handlers[d.Name]; fn != nil {
+			s.tools = append(s.tools, d)
+			s.handlers[d.Name] = fn
+		}
+	}
 }
 
 func (s *Server) toolAPI(raw json.RawMessage) ToolCallResult {
@@ -151,6 +64,7 @@ func (s *Server) toolAPI(raw json.RawMessage) ToolCallResult {
 		Module  string `json:"module"`
 		Symbol  string `json:"symbol"`
 		Search  string `json:"search"`
+		Source  bool   `json:"source"`
 		Compact bool   `json:"compact"`
 		All     bool   `json:"all"`
 	}
@@ -181,6 +95,13 @@ func (s *Server) toolAPI(raw json.RawMessage) ToolCallResult {
 	}
 	if target == "" {
 		return textOK(cat.RenderOverview(args.Compact))
+	}
+	if args.Source {
+		rawSrc, _, ok := cat.RawSource(target)
+		if !ok {
+			return errorToolResult(fmt.Sprintf("no embedded source for %q", target))
+		}
+		return textOK(string(rawSrc))
 	}
 	item, ok := cat.Lookup(target)
 	if !ok {
@@ -800,11 +721,61 @@ func (s *Server) toolFmt(raw json.RawMessage) ToolCallResult {
 		Path      string `json:"path"`
 		Filename  string `json:"filename"`
 		Source    string `json:"source"`
+		Write     bool   `json:"write"`
 		CheckOnly bool   `json:"check_only"`
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &in); err != nil {
 			return errorToolResult("invalid arguments: " + err.Error())
+		}
+	}
+	fmtBytes := func(name string, src []byte) ([]byte, error) {
+		if strings.HasSuffix(strings.ToLower(name), ".kdm") {
+			return kdm.FormatKDM(src)
+		}
+		return frontend.Format(src)
+	}
+	if in.Path != "" && in.Source == "" {
+		target := s.resolvePath(in.Path)
+		if info, serr := os.Stat(target); serr == nil && info.IsDir() {
+			files, _, cerr := frontend.CollectFormatFiles([]string{target})
+			if cerr != nil {
+				return errorToolResult(cerr.Error())
+			}
+			var changedFiles []string
+			for _, cur := range files {
+				src, rerr := os.ReadFile(cur)
+				if rerr != nil {
+					return errorToolResult(rerr.Error())
+				}
+				out, ferr := fmtBytes(cur, src)
+				if ferr != nil {
+					return errorToolResult(fmt.Sprintf("%s: %v", cur, ferr))
+				}
+				if !bytes.Equal(src, out) {
+					rel, _ := filepath.Rel(s.opts.WorkspaceDir, cur)
+					if rel == "" {
+						rel = cur
+					}
+					changedFiles = append(changedFiles, rel)
+					if in.Write && !in.CheckOnly {
+						mode := os.FileMode(0o644)
+						if fi, err := os.Stat(cur); err == nil && fi.Mode().Perm() != 0 {
+							mode = fi.Mode().Perm()
+						}
+						if err := os.WriteFile(cur, out, mode); err != nil {
+							return errorToolResult(err.Error())
+						}
+					}
+				}
+			}
+			return jsonTextResult(map[string]any{
+				"ok":            !in.CheckOnly || len(changedFiles) == 0,
+				"changed":       len(changedFiles) > 0,
+				"written":       in.Write && !in.CheckOnly,
+				"files_checked": len(files),
+				"changed_files": changedFiles,
+			}, false)
 		}
 	}
 	defName := "main.kd"
@@ -815,19 +786,26 @@ func (s *Server) toolFmt(raw json.RawMessage) ToolCallResult {
 	if err != nil {
 		return errorToolResult(err.Error())
 	}
-	var formatted []byte
-	if strings.HasSuffix(strings.ToLower(filename), ".kdm") || strings.HasSuffix(strings.ToLower(in.Filename), ".kdm") {
-		formatted, err = kdm.FormatKDM(src)
-	} else {
-		formatted, err = frontend.Format(src)
+	nameForExt := filename
+	if strings.HasSuffix(strings.ToLower(in.Filename), ".kdm") {
+		nameForExt = in.Filename
 	}
+	formatted, err := fmtBytes(nameForExt, src)
 	if err != nil {
 		return errorToolResult(err.Error())
 	}
 	changed := string(formatted) != string(src)
+	written := false
+	if in.Path != "" && in.Source == "" && in.Write && !in.CheckOnly && changed {
+		if err := os.WriteFile(filename, formatted, 0o644); err != nil {
+			return errorToolResult(err.Error())
+		}
+		written = true
+	}
 	return jsonTextResult(map[string]any{
 		"ok":        !in.CheckOnly || !changed,
 		"changed":   changed,
+		"written":   written,
 		"formatted": string(formatted),
 	}, false)
 }

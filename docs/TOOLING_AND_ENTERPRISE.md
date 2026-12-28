@@ -107,7 +107,7 @@ Optional `DoctorFunc`, `DiagLookupFunc`, and `AllDiagsFunc` hooks let `cmd/kuda`
 | `kuda_explain` | Expand `@wire` byte layouts, `@derive` helpers, monomorphized generics, and Plan 9 `uses` rows |
 | `kuda_acid_inspect` | Sub-millisecond `/acid` symbol, type, capability, and caller/callee inspection via `overlay` + `check.BuildWorkspaceIndex` |
 | `kuda_verify` | Run `verify/` property-based testing, `memfs::faulty`/`simclock`, TLA+ liveness, and Lean 4 export |
-| `kuda_fmt` | Canonical formatting via `frontend.Format` (`.kd`) or `kdm.FormatKDM` (`.kdm`) (`check_only` or formatted text) |
+| `kuda_fmt` | Canonical formatting via `frontend.Format` (`.kd`) or `kdm.FormatKDM` (`.kdm`) for inline source, single files, or directories (`write`, `check_only`) |
 | `kuda_kdm_check` | Parse and check `.kdm` file or inline `source` via `kdm.Parse` + `kdm.Check`, returning `KD6000`–`KD6008` diagnostics and component summaries |
 | `kuda_kdm_build` | Compile `.kdm` via `kdm.Compile` + `kdm.CompileBundle` + `kdm.RenderPage`, returning HTML/CSS bytes, `client_wasm_bytes` (`0` for static), CSP, nonce, SRI `sha384-` hashes, and optional `out_dir` writes |
 | `kuda_kdm_verify` | Formally verify `.kdm` `@island` components via `kdm.VerifyProgram` (DAG acyclicity `KD6007`, BFS safety, `@ensures(old(...))`, Tarjan-SCC `FairnessWeak` liveness `KD6008`, TLA+ `.tla`/`.cfg`, CST-validated Lean 4 `.lean`, and optional `.wasm`-bound `.kdmproof.json`) |
@@ -117,20 +117,22 @@ Optional `DoctorFunc`, `DiagLookupFunc`, and `AllDiagsFunc` hooks let `cmd/kuda`
 | `kuda_abi` | Emit polyglot ABI bindings (`c`, `ts`, `py`, `lean`) |
 | `kuda_fix` | Emit structured AutoFix repair suggestions for compiler and lint diagnostics |
 | `kuda_k8s_emit` | Derive least-privilege Kubernetes / CellPool YAML manifests from receipt, `uses`, `@budget`, and `kuda.lock` |
-| `kuda_api` | Query offline embedded Kuda API and language reference (`std.*`, `x.*`, builtins, attrs, diagnostics) |
+| `kuda_api` | Query offline embedded Kuda API and language reference (`sugar`, `fmt`, `std.*`, `x.*`, builtins, attrs, raw source, diagnostics) |
 | `kuda_doc` | Generate GoDoc-style cross-file API documentation |
 | `kuda_explain_error` | Look up structured remediation and valid/invalid examples for a `KDxxxx` diagnostic |
 | `kuda_doctor` | Probe local toolchain availability (`ftlc`, `go`, `cells`, GPU tools, `node`, embedded `stdlib` and `x`) |
 
 *(Note: `kuda_eos_verify`, `kuda_arb_verify`, `kuda_arb_compile`, and `kuda_port_legacy` were removed with their Go packages in `v0.12.0` `#140`.)*
 
-### 2.3 26 Resources & 3 Prompts
+### 2.3 28 Resources & 3 Prompts
 
 - **Resources (`resources/list`, `resources/read`)**:
   - `kuda://stdlib/<name>` for 16 core modules, such as `kuda://stdlib/core`
   - `kuda://x/<name>` for 7 application modules, such as `kuda://x/turboquant`
   - `kuda://api` (offline embedded API reference)
-  - `kuda://diagnostics` (machine-readable `KDxxxx` JSON catalog — `155` entries)
+  - `kuda://api/sugar` (modern Kuda 0.13.0 syntax sugar, idioms, Go-style deps, and gotchas)
+  - `kuda://api/fmt` (`kuda fmt` CLI and MCP `kuda_fmt` usage guide)
+  - `kuda://diagnostics` (machine-readable `KDxxxx` JSON catalog — `156` entries)
   - `kuda://spec` (`docs/SPEC.md` when inside the workspace, or embedded summary)
 - **Prompts (`prompts/list`, `prompts/get`)**:
   - `write-verified-cell` (`purpose`, optional `capabilities`)

@@ -98,4 +98,41 @@ struct OtherType {
 			t.Fatalf("kuda doc cross-file missing %q:\n%s", want, docOut)
 		}
 	}
+	if out := run("api", "sugar"); !strings.Contains(out, "guard ") {
+		t.Fatalf("kuda api sugar missing guard:\n%s", out)
+	}
+	if out := run("api", "fmt"); !strings.Contains(out, "kuda_fmt") {
+		t.Fatalf("kuda api fmt missing kuda_fmt:\n%s", out)
+	}
+	fmtDir := filepath.Join(dir, "fmtproj")
+	_ = os.MkdirAll(fmtDir, 0o755)
+	fmtFile := filepath.Join(fmtDir, "demo.kd")
+	rawMessy := "#!/usr/bin/env -S kuda run\n// top\npkg  demo\nfunc  hi()->i32{// body\nreturn 1 // inline\n}\n"
+	if err := os.WriteFile(fmtFile, []byte(rawMessy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c := exec.Command(bin, "fmt")
+	c.Dir = fmtDir
+	if out, err := c.CombinedOutput(); err != nil || !strings.Contains(string(out), "demo.kd") {
+		t.Fatalf("bare kuda fmt failed: err=%v out=%s", err, out)
+	}
+	gotFmt, _ := os.ReadFile(fmtFile)
+	for _, want := range []string{"#!/usr/bin/env -S kuda run", "// top", "// body", "// inline", "pkg demo", "func hi() -> i32"} {
+		if !strings.Contains(string(gotFmt), want) {
+			t.Fatalf("formatted file missing %q:\n%s", want, gotFmt)
+		}
+	}
+	c2 := exec.Command(bin, "fmt", "--check", "./...")
+	c2.Dir = fmtDir
+	if out, err := c2.CombinedOutput(); err != nil {
+		t.Fatalf("kuda fmt --check ./... failed after format: err=%v out=%s", err, out)
+	}
+	if single := run("fmt", fmtFile); single != string(gotFmt) {
+		t.Fatalf("single-file stdout fmt mismatch:\n%s", single)
+	}
+	st := exec.Command(bin, "fmt", "-")
+	st.Stdin = strings.NewReader("pkg  s\nfunc  f()->i32{return 0}\n")
+	if out, err := st.CombinedOutput(); err != nil || !strings.Contains(string(out), "pkg s") {
+		t.Fatalf("stdin kuda fmt failed: err=%v out=%s", err, out)
+	}
 }
