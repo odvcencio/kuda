@@ -1,0 +1,520 @@
+#!/usr/bin/env -S kuda run
+
+// Pure KudaScript verification harness for pure-Kuda entity-native CRDT merge.
+// Usage: kuda run scripts/test_kudac_entity.kd
+
+func j2(dst: []mut u8, a: str, b: str) -> str {
+    var n: usize = 0
+    var i: usize = 0
+    while i < a.len && n < dst.len { dst[n] = a[i]; n = n + 1; i = i + 1 }
+    i = 0
+    while i < b.len && n < dst.len { dst[n] = b[i]; n = n + 1; i = i + 1 }
+    return str.from_bytes(dst[0..n])
+}
+
+func bufPut(dst: []mut u8, pos: &mut usize, s: str) -> void {
+    var i: usize = 0
+    while i < s.len && *pos < dst.len {
+        dst[*pos] = s[i]
+        *pos = *pos + 1
+        i = i + 1
+    }
+}
+
+func bufPutU32(dst: []mut u8, pos: &mut usize, val: u32) -> void {
+    if val == 0 {
+        if *pos < dst.len { dst[*pos] = 48u8; *pos = *pos + 1 }
+        return
+    }
+    var tmp: [16]u8
+    var n: usize = 0
+    var v = val
+    while v > 0 {
+        tmp[n] = ((v % 10) + 48) as u8
+        v = v / 10
+        n = n + 1
+    }
+    while n > 0 && *pos < dst.len {
+        n = n - 1
+        dst[*pos] = tmp[n]
+        *pos = *pos + 1
+    }
+}
+
+func trimWS(s: str) -> str {
+    var st: usize = 0
+    var en: usize = s.len
+    while st < en && (s[st] == 32u8 || s[st] == 9u8 || s[st] == 10u8 || s[st] == 13u8) { st = st + 1 }
+    while en > st && (s[en - 1] == 32u8 || s[en - 1] == 9u8 || s[en - 1] == 10u8 || s[en - 1] == 13u8) { en = en - 1 }
+    return str.slice(s, st, en)
+}
+
+func bytesEq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+func writeStr(path: str, s: str) -> bool uses /fs:rw {
+    let r = fs.write_file(path, str.as_bytes(s))
+    return r.err == 0
+}
+
+func runOut(bin: str, args: []str, out: []mut u8, outLen: &mut usize, timeoutMs: i32) -> i32 uses /proc:exec {
+    let res = proc.run(bin, args, b"", out, outLen, timeoutMs)
+    if res.err != 0 { return -res.err }
+    return res.val
+}
+
+func runStdin(bin: str, args: []str, input: []u8, out: []mut u8, outLen: &mut usize, timeoutMs: i32) -> i32 uses /proc:exec {
+    let res = proc.run(bin, args, input, out, outLen, timeoutMs)
+    if res.err != 0 { return -res.err }
+    return res.val
+}
+
+func cleanup(tmp: str) -> void uses /proc:exec {
+    var buf: [1024]u8
+    var blen: usize = 0
+    var rmArgs: [3]str = ["-rf", "--", tmp]
+    let _ = runOut("/bin/rm", rmArgs[..], buf[..], &mut blen, 30000)
+}
+
+func fail(tmp: str, msg: str) -> i32 uses /proc:exec, /io/stderr:wo {
+    eprintln("FAIL: {}", msg)
+    cleanup(tmp)
+    return 1
+}
+
+func expectContains(tmp: str, text: str, needle: str, ctx: str) -> bool uses /proc:exec, /io/stderr:wo {
+    if !str.contains(text, needle) {
+        eprintln("FAIL [{}]: missing '{}'", ctx, needle)
+        cleanup(tmp)
+        return false
+    }
+    return true
+}
+
+func expectAbsent(tmp: str, text: str, needle: str, ctx: str) -> bool uses /proc:exec, /io/stderr:wo {
+    if str.contains(text, needle) {
+        eprintln("FAIL [{}]: unexpected '{}'", ctx, needle)
+        cleanup(tmp)
+        return false
+    }
+    return true
+}
+
+func expectFileEq(tmp: str, a: str, b: str, ctx: str) -> bool uses /fs:ro, /proc:exec, /io/stderr:wo {
+    arena ar(524288) {
+        let ba = fs.read_file(ar, a) ?? b""
+        let bb = fs.read_file(ar, b) ?? b""
+        if !bytesEq(ba, bb) {
+            eprintln("FAIL [{}]: files differ ({} vs {})", ctx, a, b)
+            cleanup(tmp)
+            return false
+        }
+    }
+    return true
+}
+
+func expectMergeConflict(k: str, tmp: str, base: str, ours: str, theirs: str, reason: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    var out: [131072]u8
+    var outLen: usize = 0
+    var jargs: [6]str = ["merge", "--base", base, "--json", ours, theirs]
+    let rc = runOut(k, jargs[..], out[..], &mut outLen, 60000)
+    if rc != 1 {
+        eprintln("FAIL [conflict {}]: expected rc=1, got {}", reason, rc)
+        cleanup(tmp)
+        return false
+    }
+    let jtxt = str.from_bytes(out[0..outLen])
+    var rbuf: [128]u8
+    let wantKind = j2(rbuf[..], "\"kind\":\"", reason)
+    if !str.contains(jtxt, "\"clean\":false") || !str.contains(jtxt, wantKind) ||
+       !str.contains(jtxt, "<<<<<<< ours") || !str.contains(jtxt, ">>>>>>> theirs") {
+        eprintln("FAIL [conflict {}]: unexpected json:\n{}", reason, jtxt)
+        cleanup(tmp)
+        return false
+    }
+    var margs: [5]str = ["merge", "--base", base, ours, theirs]
+    var mout: [131072]u8
+    var mlen: usize = 0
+    let mrc = runOut(k, margs[..], mout[..], &mut mlen, 60000)
+    if mrc != 1 {
+        eprintln("FAIL [conflict {} text]: expected rc=1, got {}", reason, mrc)
+        cleanup(tmp)
+        return false
+    }
+    let mtxt = str.from_bytes(mout[0..mlen])
+    if !str.contains(mtxt, "<<<<<<< ours\n") || !str.contains(mtxt, "\n=======\n") || !str.contains(mtxt, ">>>>>>> theirs") {
+        eprintln("FAIL [conflict {}]: missing markers", reason)
+        cleanup(tmp)
+        return false
+    }
+    return true
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var tmpBuf: [256]u8; var tmpLen: usize = 0
+    var mkArgs: [3]str = ["mktemp", "-d", "/tmp/kuda-ent-test.XXXXXXXX"]
+    if runOut("/usr/bin/env", mkArgs[..], tmpBuf[..], &mut tmpLen, 30000) != 0 {
+        eprintln("FAIL: mktemp failed")
+        return 1
+    }
+    let tmp = trimWS(str.from_bytes(tmpBuf[0..tmpLen]))
+
+    var kuda = os.env("KUDA_BIN") ?? ""
+    var kudaBuf: [512]u8
+    if kuda.len == 0 || !fs.exists(kuda) {
+        kuda = j2(kudaBuf[..], tmp, "/kuda")
+        var bargs: [6]str = ["GOWORK=off", "GOFLAGS=-buildvcs=false", "go", "build", "-o", kuda]
+        var bfull: [7]str = ["GOWORK=off", "GOFLAGS=-buildvcs=false", "go", "build", "-o", kuda, "./cmd/kuda"]
+        let _ = bargs
+        var bout: [65536]u8; var blen: usize = 0
+        if runOut("/usr/bin/env", bfull[..], bout[..], &mut blen, 180000) != 0 {
+            return fail(tmp, "go build ./cmd/kuda failed")
+        }
+    }
+
+    // 0. Build native kudac (linux/amd64) and cross-build (linux/arm64).
+    var kBuf: [512]u8; var aBuf: [512]u8; var dBuf: [512]u8
+    let k = j2(kBuf[..], tmp, "/kudac")
+    let arm64 = j2(aBuf[..], tmp, "/arm64")
+    let driverKd = j2(dBuf[..], tmp, "/driver.kd")
+
+    var emitBuf: [4194304]u8
+    var emitLen: usize = 0
+    var emitArgs: [4]str = ["bootstrap", "--emit-kudac", "--source", "kudac"]
+    if runOut(kuda, emitArgs[..], emitBuf[..], &mut emitLen, 120000) != 0 || emitLen == 0 {
+        return fail(tmp, "kuda bootstrap --emit-kudac failed")
+    }
+    let _wd = fs.write_file(driverKd, emitBuf[0..emitLen])
+
+    var bout: [65536]u8; var blen: usize = 0
+    var natArgs: [5]str = ["build", "--target=native", "-o", k, driverKd]
+    if runOut(kuda, natArgs[..], bout[..], &mut blen, 180000) != 0 {
+        eprintln("{}", str.from_bytes(bout[0..blen]))
+        return fail(tmp, "native kudac build failed")
+    }
+    blen = 0
+    var armArgs: [6]str = ["build", "--target=native", "--platform=linux/arm64", "-o", arm64, driverKd]
+    if runOut(kuda, armArgs[..], bout[..], &mut blen, 180000) != 0 {
+        eprintln("{}", str.from_bytes(bout[0..blen]))
+        return fail(tmp, "linux/arm64 kudac cross-build failed")
+    }
+    var rhArgs: [3]str = ["readelf", "-h", arm64]
+    blen = 0
+    if runOut("/usr/bin/env", rhArgs[..], bout[..], &mut blen, 30000) != 0 ||
+       !str.contains(str.from_bytes(bout[0..blen]), "AArch64") {
+        return fail(tmp, "arm64 ELF machine is not AArch64")
+    }
+    println("PASS native kudac and linux/arm64 cross-build")
+
+    // 1. Entity list (text + JSON), all 14 kinds, shebang, implicit pkg, digests, doc, attrs, uses.
+    var p1: [512]u8; var p2: [512]u8; var p3: [512]u8
+    let items = j2(p1[..], tmp, "/items.kd")
+    let itemsSrc = "#!/usr/bin/env kudac\npkg example.lib\nconst ( First = 1; Second = 2; )\nvar V: i32 = 0\ntype Number = u32\nextern \"c\" func Input() -> u32;\ncap Clock at \"/clock\" { file \"mono\": ro u32 }\nfunc (self: &Box) Value() -> i32 { return 0 }\ntrait Reader { func Read(self: &Self) -> i32; }\nimpl Reader for Box { func Read(self: &Box) -> i32 uses /fs:ro { return 42 } }\nimpl Box { func Run() {} }\n/// A box\n@derive(Eq)\nstruct Box { size: i32 }\nenum Choice { One, Two }\ntest \"simple test\" {}\nverify \"some invariant\" {}\n"
+    let _wi = writeStr(items, itemsSrc)
+
+    var out: [131072]u8; var outLen: usize = 0
+    var lArgs: [3]str = ["entity", "list", items]
+    if runOut(k, lArgs[..], out[..], &mut outLen, 60000) != 0 { return fail(tmp, "entity list failed") }
+    let listTxt = str.from_bytes(out[0..outLen])
+
+    var jout: [131072]u8; var jlen: usize = 0
+    var ljArgs: [4]str = ["entity", "list", "--json", items]
+    if runOut(k, ljArgs[..], jout[..], &mut jlen, 60000) != 0 { return fail(tmp, "entity list --json failed") }
+    let listJson = str.from_bytes(jout[0..jlen])
+
+    var ids: [14]str = [
+        "cap::Clock", "const::First", "const::Second", "enum::Choice", "extern::Input",
+        "fn::Box.Value", "impl::Box", "impl::Reader.Box", "struct::Box", "test::simple test",
+        "trait::Reader", "type::Number", "var::V", "verify::some invariant",
+    ]
+    var ii: usize = 0
+    while ii < 14 {
+        var tb: [128]u8; var jb: [128]u8
+        let wantTxt = j2(tb[..], "example.lib::", ids[ii])
+        let wantJson = j2(jb[..], "\"id\":\"example.lib::", ids[ii])
+        if !expectContains(tmp, listTxt, wantTxt, "list") { return 1 }
+        if !expectContains(tmp, listJson, wantJson, "list.json") { return 1 }
+        ii = ii + 1
+    }
+    if !expectContains(tmp, listJson, "\"doc\":\"/// A box\"", "doc") { return 1 }
+    if !expectContains(tmp, listJson, "@derive(Eq)", "attrs") { return 1 }
+    if !expectContains(tmp, listJson, "\"path\":\"/fs\",\"mode\":\"ro\",\"member\":\"Read\"", "uses") { return 1 }
+
+    var mSelf: [3]str = ["merge", items, items]
+    var msOut: [131072]u8; var msLen: usize = 0
+    if runOut(k, mSelf[..], msOut[..], &mut msLen, 60000) != 0 { return fail(tmp, "merge items self failed") }
+    if !expectContains(tmp, str.from_bytes(msOut[0..msLen]), "#!/usr/bin/env kudac\n", "shebang") { return 1 }
+
+    let implicit = j2(p2[..], tmp, "/implicit.kd")
+    let _wimp = writeStr(implicit, "func Hello() {}\n")
+    outLen = 0
+    var ilArgs: [3]str = ["entity", "list", implicit]
+    if runOut(k, ilArgs[..], out[..], &mut outLen, 60000) != 0 { return fail(tmp, "implicit list failed") }
+    if !expectContains(tmp, str.from_bytes(out[0..outLen]), "main::fn::Hello", "implicit") { return 1 }
+
+    // Structural diff
+    let oldF = j2(p2[..], tmp, "/old.kd")
+    let newF = j2(p3[..], tmp, "/new.kd")
+    let _wo = writeStr(oldF, "pkg p\nfunc Gone() {}\nfunc Sig(x: i32) {}\nfunc Body() -> i32 { return 1 }\n/// Before\nfunc Doc() {}\nfunc Open() uses /fs:ro {}\n")
+    let _wn = writeStr(newF, "pkg p\nfunc Added() {}\nfunc Sig(x: i64) {}\nfunc Body() -> i32 { return 2 }\n/// After\nfunc Doc() {}\nfunc Open() uses /fs:rw {}\n")
+    outLen = 0
+    var dArgs: [4]str = ["entity", "diff", oldF, newF]
+    if runOut(k, dArgs[..], out[..], &mut outLen, 60000) != 0 { return fail(tmp, "entity diff failed") }
+    let diffTxt = str.from_bytes(out[0..outLen])
+    if !expectContains(tmp, diffTxt, "added p::fn::Added", "diff") { return 1 }
+    if !expectContains(tmp, diffTxt, "deleted p::fn::Gone", "diff") { return 1 }
+    if !expectContains(tmp, diffTxt, "signature_changed p::fn::Sig", "diff") { return 1 }
+    if !expectContains(tmp, diffTxt, "body_changed p::fn::Body", "diff") { return 1 }
+    if !expectContains(tmp, diffTxt, "doc_changed p::fn::Doc", "diff") { return 1 }
+    if !expectContains(tmp, diffTxt, "capability_widened p::fn::Open", "diff") { return 1 }
+    if !expectAbsent(tmp, diffTxt, "body_changed p::fn::Doc", "diff") { return 1 }
+    println("PASS entity IDs, digests, comments, attributes, capabilities and structural diff")
+
+    // 2. Two-way CRDT commutativity, associativity, idempotence, and set unions.
+    var pa: [512]u8; var pb: [512]u8; var pc: [512]u8
+    var pab: [512]u8; var pbc: [512]u8; var pabc: [512]u8; var pcanon: [512]u8
+    let fA = j2(pa[..], tmp, "/A.kd")
+    let fB = j2(pb[..], tmp, "/B.kd")
+    let fC = j2(pc[..], tmp, "/C.kd")
+    let fAB = j2(pab[..], tmp, "/AB.kd")
+    let fBC = j2(pbc[..], tmp, "/BC.kd")
+    let fABC = j2(pabc[..], tmp, "/ABC.kd")
+    let fCanon = j2(pcanon[..], tmp, "/canon.kd")
+    let _wa = writeStr(fA, "pkg p\nimport (\n    std.core\n    std.math\n)\n@derive(Eq)\nstruct S { a: i32 }\nimpl S { func A() {} }\nfunc Left() {}\n")
+    let _wb = writeStr(fB, "pkg p\nimport (\n    std.core\n    std.text\n)\n@derive(Debug)\nstruct S { b: i32 }\nimpl S { func B() {} }\nfunc Right() {}\n")
+    let _wc = writeStr(fC, "pkg p\nimport (\n    std.core\n    std.time\n)\n@derive(Json)\nstruct S { c: i32 }\nimpl S { func C() {} }\nfunc Third() {}\n")
+
+    var mAB: [5]str = ["merge", "-o", fAB, fA, fB]
+    if runOut(k, mAB[..], out[..], &mut outLen, 60000) != 0 { return fail(tmp, "merge A B") }
+    outLen = 0
+    var mBA: [3]str = ["merge", fB, fA]
+    if runOut(k, mBA[..], out[..], &mut outLen, 60000) != 0 { return fail(tmp, "merge B A") }
+    arena c1(131072) {
+        if !bytesEq(fs.read_file(c1, fAB) ?? b"", out[0..outLen]) { return fail(tmp, "commutativity failed") }
+    }
+    var mBC: [5]str = ["merge", "-o", fBC, fB, fC]
+    var mABC1: [5]str = ["merge", "-o", fABC, fAB, fC]
+    if runOut(k, mBC[..], out[..], &mut outLen, 60000) != 0 { return fail(tmp, "merge B C") }
+    if runOut(k, mABC1[..], out[..], &mut outLen, 60000) != 0 { return fail(tmp, "merge AB C") }
+    outLen = 0
+    var mABC2: [3]str = ["merge", fA, fBC]
+    if runOut(k, mABC2[..], out[..], &mut outLen, 60000) != 0 { return fail(tmp, "merge A BC") }
+    arena c2(131072) {
+        let abcBytes = fs.read_file(c2, fABC) ?? b""
+        if !bytesEq(abcBytes, out[0..outLen]) { return fail(tmp, "associativity failed") }
+        let abcTxt = str.from_bytes(abcBytes)
+        if !expectContains(tmp, abcTxt, "import std.core", "union") { return 1 }
+        if !expectContains(tmp, abcTxt, "import std.math", "union") { return 1 }
+        if !expectContains(tmp, abcTxt, "import std.text", "union") { return 1 }
+        if !expectContains(tmp, abcTxt, "import std.time", "union") { return 1 }
+        if !expectContains(tmp, abcTxt, "@derive(Debug, Eq, Json)", "derive") { return 1 }
+        if !expectContains(tmp, abcTxt, "a: i32", "field") { return 1 }
+        if !expectContains(tmp, abcTxt, "b: i32", "field") { return 1 }
+        if !expectContains(tmp, abcTxt, "c: i32", "field") { return 1 }
+        if !expectContains(tmp, abcTxt, "func A()", "method") { return 1 }
+        if !expectContains(tmp, abcTxt, "func B()", "method") { return 1 }
+        if !expectContains(tmp, abcTxt, "func C()", "method") { return 1 }
+    }
+    var mAA: [5]str = ["merge", "-o", fCanon, fA, fA]
+    if runOut(k, mAA[..], out[..], &mut outLen, 60000) != 0 { return fail(tmp, "merge A A") }
+    outLen = 0
+    var mCA: [3]str = ["merge", fCanon, fA]
+    if runOut(k, mCA[..], out[..], &mut outLen, 60000) != 0 { return fail(tmp, "merge canon A") }
+    arena c3(131072) {
+        if !bytesEq(fs.read_file(c3, fCanon) ?? b"", out[0..outLen]) { return fail(tmp, "idempotence failed") }
+    }
+    println("PASS two-way commutativity, associativity, idempotence and set unions")
+
+    // 3. Three-way declarations, members, independent edits, tombstones, conflicts, and Git merge-driver.
+    var pbase: [512]u8; var pours: [512]u8; var ptheirs: [512]u8; var pmerged: [512]u8; var pgit: [512]u8
+    let base = j2(pbase[..], tmp, "/base.kd")
+    let ours = j2(pours[..], tmp, "/ours.kd")
+    let theirs = j2(ptheirs[..], tmp, "/theirs.kd")
+    let merged = j2(pmerged[..], tmp, "/merged.kd")
+    let gitA = j2(pgit[..], tmp, "/A.git.kd")
+    let base3 = "pkg p\nstruct S { common: i32 }\nimpl S { func First() -> i32 { return 1 } }\nfunc Gone() {}\n/// Original\nfunc Value() -> i32 { return 1 }\n"
+    let ours3 = "pkg p\nstruct S { common: i32, left: u32 }\nimpl S { func Left() {} func First() -> i32 { return 1 } }\n/// Original\nfunc Value() -> i32 { return 2 }\nfunc NewLeft() {}\n"
+    let theirs3 = "pkg p\nstruct S { common: i32,\n    /// Right field\n    right: u32 }\nimpl S { func Right() {} func First() -> i32 { return 1 } }\nfunc Gone() {}\n/// Updated\nfunc Value(n: i32) -> i32 { return 1 }\nfunc NewRight() {}\n"
+    let _wb3 = writeStr(base, base3)
+    let _wo3 = writeStr(ours, ours3)
+    let _wt3 = writeStr(theirs, theirs3)
+    var m3: [8]str = ["merge", "--check", "--base", base, "-o", merged, ours, theirs]
+    if runOut(k, m3[..], out[..], &mut outLen, 60000) != 0 {
+        eprintln("{}", str.from_bytes(out[0..outLen]))
+        return fail(tmp, "3-way clean merge failed")
+    }
+    arena m3a(131072) {
+        let mt = str.from_bytes(fs.read_file(m3a, merged) ?? b"")
+        if !expectContains(tmp, mt, "left: u32", "m3") { return 1 }
+        if !expectContains(tmp, mt, "right: u32", "m3") { return 1 }
+        if !expectContains(tmp, mt, "/// Right field", "m3") { return 1 }
+        if !expectContains(tmp, mt, "func Left()", "m3") { return 1 }
+        if !expectContains(tmp, mt, "func Right()", "m3") { return 1 }
+        if !expectContains(tmp, mt, "func NewLeft()", "m3") { return 1 }
+        if !expectContains(tmp, mt, "func NewRight()", "m3") { return 1 }
+        if !expectContains(tmp, mt, "/// Updated", "m3") { return 1 }
+        if !expectContains(tmp, mt, "Value(n: i32)", "m3") { return 1 }
+        if !expectContains(tmp, mt, "return 2", "m3") { return 1 }
+        if !expectAbsent(tmp, mt, "Gone", "m3 tombstone") { return 1 }
+    }
+    let _wg = writeStr(gitA, ours3)
+    var drv: [5]str = ["merge-driver", base, gitA, theirs, "code.kd"]
+    if runOut(k, drv[..], out[..], &mut outLen, 60000) != 0 { return fail(tmp, "merge-driver clean failed") }
+    if !expectFileEq(tmp, merged, gitA, "merge-driver clean") { return 1 }
+
+    // delete_modify
+    let _wtDm = writeStr(theirs, "pkg p\nstruct S { common: i32 }\nimpl S { func First() -> i32 { return 1 } }\nfunc Gone() { let n = 1 }\n/// Original\nfunc Value() -> i32 { return 1 }\n")
+    if !expectMergeConflict(k, tmp, base, ours, theirs, "delete_modify") { return 1 }
+
+    // concurrent_edit
+    let _wbc = writeStr(base, "pkg p\nfunc Value() -> i32 { return 1 }\n")
+    let _woc = writeStr(ours, "pkg p\nfunc Value() -> i32 { return 2 }\n")
+    let _wtc = writeStr(theirs, "pkg p\nfunc Value() -> i32 { return 3 }\n")
+    if !expectMergeConflict(k, tmp, base, ours, theirs, "concurrent_edit") { return 1 }
+    println("PASS three-way declarations, members, independent edits, tombstones and conflicts")
+
+    // 4. @wire layout guard + Plan 9 uses capability-widening guard.
+    let _wwb = writeStr(base, "pkg p\n@wire(size = 4, align = 1)\nstruct Packet { x: i32 }\n")
+    let _wwo = writeStr(ours, "pkg p\n@wire(size = 4, align = 1)\nstruct Packet { left: i32 }\n")
+    let _wwt = writeStr(theirs, "pkg p\n@wire(size = 4, align = 1)\nstruct Packet { right: i32 }\n")
+    if !expectMergeConflict(k, tmp, base, ours, theirs, "wire_layout") { return 1 }
+
+    let _wwe = writeStr(base, "pkg p\n@wire(size = 4, align = 1)\nenum Packet { One, Two }\n")
+    let _wweo = writeStr(ours, "pkg p\n@wire(size = 4, align = 1)\nenum Packet { Left, Two }\n")
+    let _wwet = writeStr(theirs, "pkg p\n@wire(size = 4, align = 1)\nenum Packet { Right, Two }\n")
+    if !expectMergeConflict(k, tmp, base, ours, theirs, "wire_layout") { return 1 }
+
+    var capOld: [7]str = ["fs:ro", "fs:wo", "fs:rw", "fs:exec", "fs:rw", "fs/tmp:ro", "fs:ro"]
+    var capNew: [7]str = ["fs:rw", "fs:ro", "fs:exec", "fs:ctl", "fs:ctl", "fs:ro", "fs2:ro"]
+    var ci: usize = 0
+    while ci < 7 {
+        var gb1: [128]u8; var gb2: [128]u8
+        var gp1: [256]u8; var gp2: [256]u8
+        let srcOld = j2(gb1[..], j2(gp1[..], "pkg p\nfunc Open() uses /", capOld[ci]), " {}\n")
+        let srcNew = j2(gb2[..], j2(gp2[..], "pkg p\nfunc Open() uses /", capNew[ci]), " {}\n")
+        let _c1 = writeStr(base, srcOld)
+        let _c2 = writeStr(ours, srcOld)
+        let _c3 = writeStr(theirs, srcNew)
+        if !expectMergeConflict(k, tmp, base, ours, theirs, "capability_widening") { return 1 }
+        outLen = 0
+        var ovr: [6]str = ["merge", "--allow-cap-widening", "--base", base, ours, theirs]
+        if runOut(k, ovr[..], out[..], &mut outLen, 60000) != 0 { return fail(tmp, "cap override failed") }
+        var wb: [64]u8
+        if !expectContains(tmp, str.from_bytes(out[0..outLen]), j2(wb[..], "/", capNew[ci]), "cap override") { return 1 }
+        ci = ci + 1
+    }
+    let _wgc = writeStr(gitA, "pkg p\nfunc Open() uses /fs:ro {}\n")
+    let _wgt = writeStr(theirs, "pkg p\nfunc Open() uses /fs2:ro {}\n")
+    let _wgb = writeStr(base, "pkg p\nfunc Open() uses /fs:ro {}\n")
+    var drvCap: [5]str = ["merge-driver", base, gitA, theirs, "code.kd"]
+    if runOut(k, drvCap[..], out[..], &mut outLen, 60000) != 1 { return fail(tmp, "merge-driver must reject cap widening") }
+    arena ca(65536) {
+        if !expectContains(tmp, str.from_bytes(fs.read_file(ca, gitA) ?? b""), "<<<<<<< ours", "driver cap markers") { return 1 }
+    }
+    println("PASS wire layout and capability guards, explicit override and Git driver")
+
+    // 5. Invalid merge, driver error, and overflow fail closed without partial output.
+    let _wib1 = writeStr(ours, "pkg p\nstruct Same { id: i32 }\n")
+    let _wib2 = writeStr(theirs, "pkg p\nenum Same { First }\n")
+    let _wkeep = writeStr(merged, "keep\n")
+    outLen = 0
+    var badChk: [6]str = ["merge", "--check", "-o", merged, ours, theirs]
+    if runOut(k, badChk[..], out[..], &mut outLen, 60000) != 2 { return fail(tmp, "invalid merge should return 2") }
+    if !expectContains(tmp, str.from_bytes(out[0..outLen]), "failed check", "bad check") { return 1 }
+    arena ka(1024) {
+        if !expectContains(tmp, str.from_bytes(fs.read_file(ka, merged) ?? b""), "keep\n", "no clobber") { return 1 }
+    }
+    let _wparse = writeStr(theirs, "pkg p\nfunc Bad( {\n")
+    let _wga = writeStr(gitA, "pkg p\nstruct Same { id: i32 }\n")
+    var badDrv: [4]str = ["merge-driver", base, gitA, theirs]
+    if runOut(k, badDrv[..], out[..], &mut outLen, 60000) != 2 { return fail(tmp, "bad merge-driver should return 2") }
+    if !expectFileEq(tmp, ours, gitA, "bad driver preserves %A") { return 1 }
+
+    var ovfFileBuf: [512]u8
+    let ovfFile = j2(ovfFileBuf[..], tmp, "/overflow.kd")
+    var ovfSrc: [65536]u8
+    var ovfPos: usize = 0
+    bufPut(ovfSrc[..], &mut ovfPos, "pkg p\n")
+    var fi: u32 = 0
+    while fi < 2100 {
+        bufPut(ovfSrc[..], &mut ovfPos, "func F")
+        bufPutU32(ovfSrc[..], &mut ovfPos, fi)
+        bufPut(ovfSrc[..], &mut ovfPos, "() {}\n")
+        fi = fi + 1
+    }
+    let _wof = fs.write_file(ovfFile, ovfSrc[0..ovfPos])
+    outLen = 0
+    var ovfArgs: [4]str = ["entity", "list", "--json", ovfFile]
+    if runOut(k, ovfArgs[..], out[..], &mut outLen, 60000) != 2 { return fail(tmp, "overflow should return 2") }
+    if !expectContains(tmp, str.from_bytes(out[0..outLen]), "capacity", "overflow") { return 1 }
+    println("PASS invalid merge, driver error and overflow leave no partial output")
+
+    // 6. Corpus sweep across stdlib/*.kd, x/*.kd, examples/*.kd.
+    var listBuf: [65536]u8; var listLen: usize = 0
+    var findArgs: [6]str = ["find", "stdlib", "x", "examples", "-maxdepth", "1"]
+    var fullFind: [8]str = ["find", "stdlib", "x", "examples", "-maxdepth", "1", "-name", "*.kd"]
+    let _ = findArgs
+    if runOut("/usr/bin/env", fullFind[..], listBuf[..], &mut listLen, 30000) != 0 {
+        return fail(tmp, "corpus find failed")
+    }
+    var sortedBuf: [65536]u8; var sortedLen: usize = 0
+    var sArgs: [2]str = ["LC_ALL=C", "sort"]
+    if runStdin("/usr/bin/env", sArgs[..], listBuf[0..listLen], sortedBuf[..], &mut sortedLen, 30000) != 0 {
+        return fail(tmp, "corpus sort failed")
+    }
+    var count: u32 = 0
+    var st: usize = 0
+    var pos: usize = 0
+    var cFileBuf: [512]u8
+    let cFile = j2(cFileBuf[..], tmp, "/corpus_canon.kd")
+    while pos <= sortedLen {
+        if pos == sortedLen || sortedBuf[pos] == 10u8 {
+            if pos > st {
+                let f = str.from_bytes(sortedBuf[st..pos])
+                var lj: [4]str = ["entity", "list", "--json", f]
+                var lb1: [131072]u8; var ll1: usize = 0
+                if runOut(k, lj[..], lb1[..], &mut ll1, 60000) != 0 {
+                    eprintln("FAIL corpus entity list: {}", f)
+                    return fail(tmp, "corpus entity list failed")
+                }
+                var m1: [5]str = ["merge", "-o", cFile, f, f]
+                var mb: [4096]u8; var ml: usize = 0
+                if runOut(k, m1[..], mb[..], &mut ml, 60000) != 0 {
+                    eprintln("FAIL corpus merge self: {}", f)
+                    return fail(tmp, "corpus merge self failed")
+                }
+                var m2: [3]str = ["merge", cFile, cFile]
+                var cb: [262144]u8; var cl: usize = 0
+                if runOut(k, m2[..], cb[..], &mut cl, 60000) != 0 {
+                    eprintln("FAIL corpus merge canon: {}", f)
+                    return fail(tmp, "corpus merge canon failed")
+                }
+                arena ca2(262144) {
+                    if !bytesEq(fs.read_file(ca2, cFile) ?? b"", cb[0..cl]) {
+                        eprintln("FAIL corpus idempotence: {}", f)
+                        return fail(tmp, "corpus idempotence failed")
+                    }
+                }
+                var lj2: [4]str = ["entity", "list", "--json", cFile]
+                var lb2: [131072]u8; var ll2: usize = 0
+                if runOut(k, lj2[..], lb2[..], &mut ll2, 60000) != 0 || !bytesEq(lb1[0..ll1], lb2[0..ll2]) {
+                    eprintln("FAIL corpus entity stability: {}", f)
+                    return fail(tmp, "corpus entity stability failed")
+                }
+                count = count + 1
+            }
+            st = pos + 1
+        }
+        pos = pos + 1
+    }
+    println("PASS corpus {} files, stable entity records and idempotent merges", count)
+    cleanup(tmp)
+    return 0
+}

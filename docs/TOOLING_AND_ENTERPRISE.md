@@ -46,6 +46,33 @@ Zero `node_modules` and zero compiled binaries are vendored under `editors/`:
 
 Verification (`lsp/enterprise_lsp_test.go`, `lsp/kdm_lsp_test.go`): covers every advertised LSP 3.17 capability over `Content-Length` stdio framing (UTF-16 emoji/non-ASCII positions, cross-file references + rename, quick-fix application, semantic tokens, inlay hints, signature help, formatting, `workspace/symbol`), plus `.kdm` diagnostics (`KD6000`–`KD6008` incl. live formal verification counterexample/lasso squiggles & proof summary hover via `kdm.VerifyFile`), `kdm.FormatKDM`, `documentSymbol`, `@`/`<` completions (incl. `@invariant`, `@eventually`, `@fair`, `@requires`, `@ensures`, `old(...)`), and VS Code/Neovim/Zed `.kdm` configs (`kdm.tmLanguage.json` validated).
 
+### 1.3 Inspect and merge Kuda declarations
+
+Use `kudac entity` to review changes by declaration, even when a file has been reordered.
+
+```sh
+kudac entity list stdlib/core.kd
+kudac entity diff --json old.kd new.kd
+kudac merge left.kd right.kd
+kudac merge --base base.kd --check -o result.kd ours.kd theirs.kd
+```
+
+Both `list` and `diff` accept `--json`. The `entities` array includes IDs such as `std.core::fn::AbsI64`, attached comments, attributes and `uses` rows. An implicit package uses `main` in the ID. The SHA-256 `sig_digest` covers the header, attributes, capability rows and member signatures. The `body_digest` covers the formatted declaration including its documentation. The `changes` array reports `added`, `deleted`, `signature_changed`, `body_changed`, `doc_changed` and `capability_widened`.
+
+Without a base, `merge` orders declarations by ID and combines imports, `@derive` arguments, non-wire struct fields and implementation methods. With `--base`, a missing declaration or member counts as a deletion only if it existed in the base. A competing edit produces a `delete_modify` conflict. Concurrent edits to a `@wire` struct or enum produce a `wire_layout` conflict.
+
+Review any `capability_widening` conflict before using `--allow-cap-widening`. A new path or broader mode can grant more access. For example, `/fs/tmp:ro` grants less access than `/fs:rw`. The Git driver always enforces this check.
+
+Use `--check` to run the native parser and semantic checks on a clean result before writing it. By default, `merge` prints source. With `-o`, it writes source to the named file. With `--json`, it prints an object containing `clean`, `merged` and `conflicts`. A conflict includes its ID, kind and, where applicable, member name. Each command accepts a trailing `blob.gtsv3raw` to override the embedded grammar.
+
+The repository assigns `*.kd` to the `kuda` merge driver in `.gitattributes`. Put `kudac` on your path and register the driver once per checkout.
+
+```sh
+git config merge.kuda.driver 'kudac merge-driver %O %A %B %P'
+```
+
+Git supplies the base, current file, incoming file and path. `kudac merge-driver` writes the result to the current file (`%A`). Both merge commands exit with `0` for a clean result, `1` for conflicts with markers, or `2` for an error. Resolve the marked alternatives before parsing the file again. The formatter accepts up to 128 KiB of formatted source per input. Exceeding a buffer limit stops the merge.
+
 ---
 
 ## 2. Agent-Native MCP Server (`mcp/`, Protocol `2025-03-26`)
