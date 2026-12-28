@@ -72,8 +72,8 @@ var sema_cap_path_en: [2048]u32
 var sema_cap_mode: [2048]u32
 var g_sema_cap_count: u32 = 0
 
-var sema_file_uses: [4096]u32
-var sema_file_pos: [4096]u32
+var sema_builtin_uses: [4096]u32
+var sema_builtin_pos: [4096]u32
 var sema_seen: [4096]u32
 var sema_work: [4096]u32
 
@@ -327,7 +327,7 @@ func sema_insert(src: []u8, ns: u32, kind: u32, decl_idx: u32, st: u32, en: u32,
     sema_sym_name_en[idx] = en
     sema_sym_flags[idx] = flags
     sema_sym_uses_mask[idx] = 0u64
-    sema_file_uses[idx] = 0
+    sema_builtin_uses[idx] = 0
     sema_seen[idx] = 0
     sema_sym_cap_start[idx] = 0u32
     sema_sym_cap_count[idx] = 0u32
@@ -465,10 +465,10 @@ func sema_extract_calls(src: []u8, sym_idx: u32, cst_nd: u32, decl_start: u32) -
                         let id_st: u32 = coff + cst_pad[cci2]
                         let id_en: u32 = id_st + cst_size[cci2]
                         if csym2 != g_sym_identifier {
-                            let mode = sema_file_mode(src, id_st, id_en)
+                            let mode = sema_builtin_mode(src, id_st, id_en)
                             if mode != 0 {
-                                sema_file_uses[sym_idx] = sema_file_uses[sym_idx] | mode
-                                sema_file_pos[sym_idx] = id_st
+                                sema_builtin_uses[sym_idx] = sema_builtin_uses[sym_idx] | mode
+                                sema_builtin_pos[sym_idx] = id_st
                             }
                         } else {
                             let target: u32 = sema_lookup(src, SEMA_NS_VALUE, id_st, id_en)
@@ -515,16 +515,55 @@ func sema_extract_calls(src: []u8, sym_idx: u32, cst_nd: u32, decl_start: u32) -
     sema_sym_call_count[sym_idx as usize] = g_sema_call_count - call_start
 }
 
-// Resolve the filesystem builtins that the standalone compiler can lower.
-// Keep each required access independent. A stat, read or write does not
-// require a combined read-write grant.
-func sema_file_mode(src: []u8, st: u32, en: u32) -> u32 {
+// Filesystem, parent network, TCP and UDP operations each have a separate
+// four-bit mode. Only the parent row can authorize both protocols.
+func sema_network_use(name: str) -> u32 {
+    if name == "poll" { return SEMA_MODE_STAT << 4 }
+    if name == "udp_bind" { return 8u32 << 12 }
+    if name == "udp_send_to" { return SEMA_MODE_WO << 12 }
+    if name == "udp_recv_from" { return SEMA_MODE_RO << 12 }
+    if name == "peer_addr" || name == "local_port" || name == "close" { return SEMA_MODE_STAT << 8 }
+    if name == "read" || name == "read_timeout" { return SEMA_MODE_RO << 8 }
+    if name == "write" || name == "write_timeout" { return SEMA_MODE_WO << 8 }
+    if name == "listen" || name == "accept" || name == "accept_timeout" ||
+        name == "dial" || name == "dial_timeout" || name == "shutdown" { return 8u32 << 8 }
+    return 0
+}
+
+func sema_network_grant(protocol: str, mode: u32) -> u32 {
+    if mode != SEMA_MODE_STAT && mode != SEMA_MODE_RO && mode != SEMA_MODE_WO && mode != SEMA_MODE_RW { return 0 }
+    // Opening a socket requires an explicit rw grant. Distinct read and
+    // write grants must not combine into permission to open one.
+    var rights = mode | SEMA_MODE_STAT
+    if mode == SEMA_MODE_RW { rights = rights | 8u32 }
+    if protocol == "tcp" { return rights << 8 }
+    if protocol == "udp" { return rights << 12 }
+    if protocol == "" { return (rights << 4) | (rights << 8) | (rights << 12) }
+    return 0
+}
+
+// The native emitter also checks calls reached across package boundaries.
+func NetworkAllows(protocol: str, mode: str, name: str) -> bool {
+    if mode != "ro" && mode != "wo" && mode != "rw" && mode != "stat" { return false }
+    let need = sema_network_use(name)
+    let grant = sema_network_grant(protocol,sema_mode_bits(mode.bytes(),0,mode.len as u32))
+    return need != 0 && (grant & need) == need
+}
+
+func sema_builtin_mode(src: []u8, st: u32, en: u32) -> u32 {
     if en <= st || (en as usize) > src.len { return 0 }
     var start = st
     if sema_span_starts_with(src, start, en, "sys") {
         let dot = asi_skip_ws_comments(src, start + 3)
         if dot >= en || src[dot] != 46u8 { return 0 }
         start = asi_skip_ws_comments(src, dot + 1)
+    }
+    if sema_span_starts_with(src, start, en, "net") {
+        let dot = asi_skip_ws_comments(src, start + 3)
+        if dot >= en || src[dot] != 46u8 { return 0 }
+        let op = asi_skip_ws_comments(src, dot + 1)
+        if op >= en { return 0 }
+        return sema_network_use(src[op..en].as_str())
     }
     if !sema_span_starts_with(src, start, en, "fs") { return 0 }
     let dot = asi_skip_ws_comments(src, start + 2)
@@ -551,16 +590,23 @@ func sema_mode_covers(have: u32, need: u32) -> bool {
     return (have & need) == need
 }
 
-func sema_file_grants(src: []u8, caller: u32) -> u32 {
+func sema_builtin_grants(src: []u8, caller: u32) -> u32 {
     let first = sema_sym_cap_start[caller]
     let end = first + sema_sym_cap_count[caller]
     var mask: u32 = 0
     for j in first..end {
         let a = sema_cap_path_st[j]
         let b = sema_cap_path_en[j]
+        let mode = sema_cap_mode[j]
         if ast_src_eq(src, a, b, "/fs") || ast_src_eq(src, a, b, "/fs/") || ast_src_eq(src, a, b, "/") {
-            let mode = sema_cap_mode[j]
             if mode != 0 { mask = mask | mode | SEMA_MODE_STAT }
+        }
+        if ast_src_eq(src,a,b,"/net") || ast_src_eq(src,a,b,"/net/") || ast_src_eq(src,a,b,"/") {
+            mask = mask | sema_network_grant("",mode)
+        } else if ast_src_eq(src,a,b,"/net/tcp") {
+            mask = mask | sema_network_grant("tcp",mode)
+        } else if ast_src_eq(src,a,b,"/net/udp") {
+            mask = mask | sema_network_grant("udp",mode)
         }
     }
     return mask
@@ -571,7 +617,7 @@ func sema_file_grants(src: []u8, caller: u32) -> u32 {
 // for mutually recursive functions. A declared row ends the traversal.
 func sema_check_row(src: []u8, caller: u32) -> u32 {
     let check = sema_boundary(src, caller)
-    let grants = sema_file_grants(src, caller)
+    let grants = sema_builtin_grants(src, caller)
     var errors: u32 = 0
     var front: u32 = 0
     var back: u32 = 1
@@ -580,12 +626,14 @@ func sema_check_row(src: []u8, caller: u32) -> u32 {
     while front < back {
         let fn_id = sema_work[front]
         front = front + 1
-        if check && (sema_file_uses[fn_id] & grants) != sema_file_uses[fn_id] {
-            sema_push_diag(SEMA_DIAG_CAP_VIOLATION, SEMA_SEV_ERROR, sema_file_pos[fn_id], sema_sym_decl[caller])
+        let uses_mask = sema_builtin_uses[fn_id]
+        if check && (uses_mask & grants) != uses_mask {
+            sema_push_diag(SEMA_DIAG_CAP_VIOLATION, SEMA_SEV_ERROR, sema_builtin_pos[fn_id], sema_sym_decl[caller])
             errors = errors + 1
         }
-        if !check && sema_file_uses[fn_id] != 0 {
-            sema_sym_uses_mask[caller] = sema_sym_uses_mask[caller] | 1u64
+        if !check {
+            if (uses_mask & 15u32) != 0 { sema_sym_uses_mask[caller] = sema_sym_uses_mask[caller] | 1u64 }
+            if (uses_mask >> 4) != 0 { sema_sym_uses_mask[caller] = sema_sym_uses_mask[caller] | 4u64 }
         }
         let start = sema_sym_call_start[fn_id]
         let end = start + sema_sym_call_count[fn_id]
