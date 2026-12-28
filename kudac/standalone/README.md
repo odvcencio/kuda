@@ -218,8 +218,45 @@ Use `lint --strict` to also ask for one spelling where Kuda accepts several:
   `name` is a parameter or local in scope, so `"{}"`, `"{{name}}"` and
   `"{unknown}"` pass.
 
+- `KD7018`: a call of a function marked `@deprecated("message")`. Plain `lint`
+  prints this finding too, and then exits with status 0. See the next section.
+
 With `--strict`, a finding makes the command exit with status 1, as for the
-other rules. Plain `lint` reports the same findings as before.
+other rules. Plain `lint` does not report `KD7015` to `KD7017`.
+
+### Calls of deprecated functions
+
+`check` on a directory prints one line for each call of a deprecated function
+and keeps its exit status:
+
+~~~text
+check passed (2 declarations)
+app/main.kd:4:13: KD7018 at byte 50: Make is deprecated: use New
+app/main.kd:7:14: KD7018 at byte 121: Box.Value is deprecated: use Box.Get
+~~~
+
+What each command sees:
+
+| Declaration of the deprecated function | `lint file.kd` | `check <dir>` |
+| --- | --- | --- |
+| Same file | yes | yes |
+| Another file of the package | no | yes |
+| A package that the checked package imports, including `std` and `x` | no | yes |
+
+`check --json`, `check file.kd`, `verify`, `build` and `run` do not report
+`KD7018`. `lint --json` does, with the text in `message`.
+
+A method call is reported when the checker knows the type of the receiver.
+For an imported type that it does not know, the call is reported only when
+every imported method of that name is deprecated and the package has no member
+of that name. These uses are not reported:
+
+- a method declared inside an `impl` block, or a method call inside a `test` or
+  `verify` block
+- a function used as a value and not called
+- a call in a `_test.kd` file, which a directory check skips
+- a call from one deprecated function to another in the same package
+
 
 The bounds and division probes try zero-valued arguments and empty slices.
 They follow short-circuit operators, guards and direct calls that propagate

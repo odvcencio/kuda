@@ -4,6 +4,7 @@
 // KD7010 (strict unused locals), and KD7011 (dead constant branches: if true / if false / while false).
 // lint_style adds the one-spelling rules KD7015 (x = x + y), KD7016 (module clause)
 // and KD7017 ({name} in a string outside a print call).
+// lint_deprecated adds KD7018 (a call of a function marked @deprecated).
 // Zero heap allocations, zero ambient syscalls, zero memfs (KD7003).
 pkg kudac
 
@@ -15,6 +16,7 @@ const LINT_KD7011: u32 = 7011u32
 const LINT_KD7015: u32 = 7015u32
 const LINT_KD7016: u32 = 7016u32
 const LINT_KD7017: u32 = 7017u32
+const LINT_KD7018: u32 = 7018u32
 
 const LINT_MAX_FINDINGS: u32 = 1024u32
 const LINT_MAX_STK: u32 = 2048u32
@@ -32,6 +34,7 @@ struct LintSummary {
 var g_lint_code: [1024]u32
 var g_lint_off: [1024]u32
 var g_lint_decl: [1024]u32
+var g_lint_old: [1024]u32
 var g_lint_count: u32 = 0u32
 var g_lint_c7001: u32 = 0u32
 var g_lint_c7003: u32 = 0u32
@@ -79,6 +82,8 @@ var g_ls_tuple_bind: u32 = 4294967295u32
 var g_ls_lambda_param: u32 = 4294967295u32
 var g_ls_variant_pattern: u32 = 4294967295u32
 var g_ls_alt_arm: u32 = 4294967295u32
+var g_ls_generic_type: u32 = 4294967295u32
+var g_ls_ref_type: u32 = 4294967295u32
 
 func lint_init_syms(blob: []u8) -> void {
     g_ls_arena_stmt = ast_find_sym(blob, "arena_stmt")
@@ -111,6 +116,8 @@ func lint_init_syms(blob: []u8) -> void {
     g_ls_lambda_param = ast_find_sym(blob, "lambda_param")
     g_ls_variant_pattern = ast_find_sym(blob, "variant_pattern")
     g_ls_alt_arm = ast_find_sym(blob, "alt_arm")
+    g_ls_generic_type = ast_find_sym(blob, "generic_type")
+    g_ls_ref_type = ast_find_sym(blob, "ref_type")
     g_lint_syms_ready = 1u32
 }
 
@@ -144,6 +151,7 @@ func lint_push(code: u32, byte_off: u32, decl_idx: u32) -> void {
     g_lint_code[i] = code
     g_lint_off[i] = byte_off
     g_lint_decl[i] = decl_idx
+    g_lint_old[i] = 0u32
     g_lint_count = g_lint_count + 1u32
 }
 
@@ -837,31 +845,14 @@ func lint_style_decl(src: []u8, di: u32) -> void {
     walk_begin(ast_cst_node[di as usize], lint_decl_start(di))
     while walk_next() {
         let sym: u32 = cst_sym[walk_node()] as u32
-        if sym == g_sym_block {
-            if walk_leaving {
-                count = lint_scope_base[walk_depth]
-            } else {
-                lint_scope_base[walk_depth] = count
-            }
-            continue
-        }
+        count = lint_scope(src, sym, count)
         if walk_leaving {
-            // A binding becomes visible after its initializer.
-            if sym == g_ls_var_spec {
-                let name: ChildSpan = walk_child(0u32)
-                count = lint_bind(count, name.st, name.en)
-            }
             continue
         }
-        if sym == g_sym_fn_decl {
-            count = 0
-        } else if sym == g_ls_call_expr || sym == g_ls_recv_expr {
+        if sym == g_ls_call_expr || sym == g_ls_recv_expr {
             last_call = walk_start()
         } else if sym == g_ls_binary_expr {
             lint_self_assign(src, di, last_call)
-        } else if sym == g_sym_identifier && lint_is_binding(src) {
-            let st: u32 = walk_start()
-            count = lint_bind(count, st, st + cst_size[walk_node()])
         } else if (sym == g_sym_string_lit || sym == g_ls_multiline_lit) && count > 0 {
             lint_literal_braces(src, di, count)
         }
@@ -869,6 +860,34 @@ func lint_style_decl(src: []u8, di: u32) -> void {
     if walk_overflow {
         g_lint_overflow = true
     }
+}
+
+// Keep the list of parameters and locals in step with the cursor, and return
+// how many are in scope. Call it once for each step of the walk.
+func lint_scope(src: []u8, sym: u32, count: usize) -> usize {
+    if sym == g_sym_block {
+        if walk_leaving {
+            return lint_scope_base[walk_depth]
+        }
+        lint_scope_base[walk_depth] = count
+        return count
+    }
+    if walk_leaving {
+        // A binding becomes visible after its initializer.
+        if sym != g_ls_var_spec {
+            return count
+        }
+        let name: ChildSpan = walk_child(0u32)
+        return lint_bind(count, name.st, name.en)
+    }
+    if sym == g_sym_fn_decl {
+        return 0
+    }
+    if sym == g_sym_identifier && lint_is_binding(src) {
+        let st: u32 = walk_start()
+        return lint_bind(count, st, st + cst_size[walk_node()])
+    }
+    return count
 }
 
 func lint_bind(count: usize, st: u32, en: u32) -> usize {
@@ -1005,4 +1024,312 @@ func lint_in_scope(src: []u8, st: u32, en: u32, count: usize) -> bool {
         i = i + 1
     }
     return false
+}
+
+// KD7018: a call of a function or method marked @deprecated("...").
+// The table lists the deprecated declarations the pass can see. Those of the
+// checked source have no home package. The package check adds the ones from
+// imported packages first, because this pass reads one package at a time.
+struct LintOld {
+    home: ChildSpan,
+    owner: ChildSpan,
+    name: ChildSpan,
+    text: ChildSpan,
+    sole: bool,
+}
+const LINT_MAX_OLD: usize = 512
+var lint_old: [512]LintOld
+var lint_old_count: usize
+var lint_old_text: [65536]u8
+var lint_old_used: u32
+
+// The table outlives the source of an imported package, so copy its text.
+func lint_keep(text: []u8) -> ChildSpan {
+    let st: u32 = lint_old_used
+    if text.len > lint_old_text.len - (st as usize) {
+        g_lint_overflow = true
+        return ChildSpan.{ sym: 0u32, st: st, en: st }
+    }
+    for i in 0..text.len {
+        lint_old_text[(st as usize) + i] = text[i]
+    }
+    lint_old_used = st + (text.len as u32)
+    return ChildSpan.{ sym: 0u32, st: st, en: lint_old_used }
+}
+
+// home and owner are empty for a function of the checked source. Set sole when
+// each imported method with this name is deprecated.
+func lint_add_deprecated(home: []u8, owner: []u8, name: []u8, note: []u8, sole: bool) -> void {
+    if lint_old_count >= LINT_MAX_OLD {
+        g_lint_overflow = true
+        return
+    }
+    var row: LintOld
+    row.home = lint_keep(home)
+    row.owner = lint_keep(owner)
+    row.text = lint_keep(owner)
+    if owner.len > 0 {
+        let _dot: ChildSpan = lint_keep(b".")
+    }
+    row.name = lint_keep(name)
+    let _verb: ChildSpan = lint_keep(b" is deprecated")
+    if note.len > 0 {
+        let _colon: ChildSpan = lint_keep(b": ")
+        let _note: ChildSpan = lint_keep(note)
+    }
+    row.text.en = lint_old_used
+    row.sole = sole
+    lint_old[lint_old_count] = row
+    lint_old_count = lint_old_count + 1
+}
+
+func lint_old_is(span: ChildSpan, text: []u8) -> bool {
+    return lint_old_text[span.st as usize..span.en as usize].as_str() == text.as_str()
+}
+
+func lint_old_find(home: []u8, owner: []u8, name: []u8) -> usize {
+    for i in 0..lint_old_count {
+        let row: LintOld = lint_old[i]
+        if lint_old_is(row.name, name) && lint_old_is(row.owner, owner) && lint_old_is(row.home, home) {
+            return i
+        }
+    }
+    return LINT_MAX_OLD
+}
+
+// Index of the @deprecated attribute of a declaration, or AST_SYM_NONE.
+func lint_deprecation(src: []u8, di: u32) -> u32 {
+    let first: u32 = ast_attr_start[di as usize]
+    for i in first..first + ast_attr_count[di as usize] {
+        if ast_src_eq(src, attr_name_start[i as usize], attr_name_end[i as usize], "deprecated") {
+            return i
+        }
+    }
+    return AST_SYM_NONE
+}
+
+// Split a type such as &mut text.Builder<T> into the package and the name.
+func lint_type_name(src: []u8, start: u32, end: u32) -> LintOld {
+    var out: LintOld
+    var st: u32 = start
+    while st < end {
+        let c: u8 = src[st as usize]
+        if c == 38u8 || c == 42u8 || c == 32u8 {
+            st = st + 1u32
+        } else if st + 4u32 < end && ast_src_eq(src, st, st + 4u32, "mut ") {
+            st = st + 4u32
+        } else {
+            break
+        }
+    }
+    out.name = ChildSpan.{ sym: 0u32, st: st, en: st }
+    out.home = out.name
+    var i: u32 = st
+    while i < end && (asi_is_id_cont(src[i as usize]) || src[i as usize] == 46u8) {
+        if src[i as usize] == 46u8 {
+            out.home = ChildSpan.{ sym: 0u32, st: out.name.st, en: i }
+            out.name.st = i + 1u32
+        }
+        i = i + 1u32
+        out.name.en = i
+    }
+    return out
+}
+
+func lint_text(src: []u8, span: ChildSpan) -> []u8 {
+    return src[span.st as usize..span.en as usize]
+}
+
+// Add the deprecated functions and methods of the checked source.
+func lint_own_deprecated(src: []u8) -> void {
+    for i in 0..g_ast_decl_count {
+        let di: u32 = i as u32
+        let ai: u32 = lint_deprecation(src, di)
+        if ai == AST_SYM_NONE || (ast_kind[di as usize] != AST_DECL_FN && ast_kind[di as usize] != AST_DECL_EXTERN) {
+            continue
+        }
+        var owner: LintOld
+        if (ast_flags[di as usize] & AST_FLAG_RECEIVER) != 0u32 {
+            // The receiver is the first parameter in the declaration.
+            walk_begin(ast_cst_node[di as usize], lint_decl_start(di))
+            while walk_next() && (cst_sym[walk_node()] as u32) != g_sym_param {
+            }
+            var k: u32 = 0u32
+            while walk_child(k).sym != AST_SYM_NONE {
+                k = k + 1u32
+            }
+            if k > 0u32 {
+                let ty: ChildSpan = walk_child(k - 1u32)
+                owner = lint_type_name(src, ty.st, ty.en)
+            }
+        }
+        var note: ChildSpan
+        walk_begin(attr_node[ai as usize], attr_origin[ai as usize])
+        while walk_next() {
+            if !walk_leaving && (cst_sym[walk_node()] as u32) == g_sym_string_lit && cst_size[walk_node()] >= 2u32 {
+                note = ChildSpan.{ sym: 0u32, st: walk_start() + 1u32, en: walk_start() + cst_size[walk_node()] - 1u32 }
+                break
+            }
+        }
+        let name: []u8 = src[ast_name_start[di as usize] as usize..ast_name_end[di as usize] as usize]
+        lint_add_deprecated(b"", lint_text(src, owner.name), name, lint_text(src, note), false)
+    }
+}
+
+// The type of a receiver that comes from an imported function is not known
+// here. When each imported method with the name is deprecated, the call needs
+// no type, unless the checked source declares a member with the same name.
+func lint_close_methods(src: []u8) -> void {
+    for i in 0..g_ast_decl_count {
+        let kind: u32 = ast_kind[i]
+        if kind == AST_DECL_FN && (ast_flags[i] & AST_FLAG_RECEIVER) != 0u32 {
+            lint_not_sole(src[ast_name_start[i] as usize..ast_name_end[i] as usize])
+        }
+        if kind != AST_DECL_STRUCT && kind != AST_DECL_TRAIT && kind != AST_DECL_IMPL && kind != AST_DECL_CAP {
+            continue
+        }
+        walk_begin(ast_cst_node[i], lint_decl_start(i as u32))
+        while walk_next() {
+            if !walk_leaving && (cst_sym[walk_node()] as u32) == g_sym_identifier {
+                let st: usize = walk_start() as usize
+                lint_not_sole(src[st..st + (cst_size[walk_node()] as usize)])
+            }
+        }
+    }
+}
+
+func lint_not_sole(name: []u8) -> void {
+    for i in 0..lint_old_count {
+        if lint_old[i].sole && lint_old_is(lint_old[i].name, name) {
+            lint_old[i].sole = false
+        }
+    }
+}
+
+// Report each call of a deprecated function and return the number of reports.
+// A method call needs the receiver types that sema_check records, see
+// lint_needs_types.
+func lint_deprecated(src: []u8) -> u32 {
+    let before: u32 = g_lint_count
+    let imported: usize = lint_old_count
+    lint_own_deprecated(src)
+    if lint_old_count == 0 {
+        return 0u32
+    }
+    if imported > 0 {
+        lint_close_methods(src)
+    }
+    for i in 0..g_ast_decl_count {
+        let kind: u32 = ast_kind[i]
+        if kind == AST_DECL_FN || kind == AST_DECL_IMPL || kind == AST_DECL_VERIFY || kind == AST_DECL_TEST {
+            lint_old_calls(src, i as u32)
+        }
+    }
+    return g_lint_count - before
+}
+
+func lint_needs_types(src: []u8) -> bool {
+    for i in 0..g_ast_decl_count {
+        if (ast_flags[i] & AST_FLAG_RECEIVER) != 0u32 && lint_deprecation(src, i as u32) != AST_SYM_NONE {
+            return true
+        }
+    }
+    return false
+}
+
+func lint_old_calls(src: []u8, di: u32) -> void {
+    if !ast_index_visible(di, lint_decl_start(di)) {
+        g_lint_overflow = true
+        return
+    }
+    // An old name stays a wrapper of another old name without a report.
+    let quiet: bool = lint_deprecation(src, di) != AST_SYM_NONE
+    var count: usize = 0
+    walk_begin(ast_cst_node[di as usize], lint_decl_start(di))
+    while walk_next() {
+        let sym: u32 = cst_sym[walk_node()] as u32
+        count = lint_scope(src, sym, count)
+        if walk_leaving || sym != g_ls_call_expr {
+            continue
+        }
+        let callee: u32 = lw_first[walk_node()]
+        let name: ChildSpan = lint_node_span(callee)
+        var row: usize = LINT_MAX_OLD
+        var at: u32 = walk_start()
+        if name.sym == g_sym_identifier {
+            if !lint_in_scope(src, name.st, name.en, count) {
+                row = lint_old_find(b"", b"", lint_text(src, name))
+            }
+        } else if name.sym == g_ls_field_expr {
+            let base: ChildSpan = lint_node_span(lw_first[callee as usize])
+            let member: ChildSpan = lint_node_span(lw_last[callee as usize])
+            if base.sym == g_sym_identifier && !lint_in_scope(src, base.st, base.en, count) {
+                row = lint_old_find(lint_text(src, base), b"", lint_text(src, member))
+            }
+            if row == LINT_MAX_OLD {
+                row = lint_old_method(src, walk_node(), lint_text(src, member))
+                at = member.st
+            }
+        }
+        if row == LINT_MAX_OLD || (quiet && lint_old[row].home.st == lint_old[row].home.en) {
+            continue
+        }
+        let n: usize = g_lint_count as usize
+        lint_push(LINT_KD7018, at, di)
+        if n < g_lint_old.len {
+            g_lint_old[n] = (row as u32) + 1u32
+        }
+    }
+    if walk_overflow {
+        g_lint_overflow = true
+    }
+}
+
+func lint_node_span(node: u32) -> ChildSpan {
+    if node == 0u32 {
+        return ChildSpan.{ sym: AST_SYM_NONE, st: 0u32, en: 0u32 }
+    }
+    let i: usize = node as usize
+    return ChildSpan.{ sym: cst_sym[i] as u32, st: lw_start[i], en: lw_start[i] + cst_size[i] }
+}
+
+func lint_old_method(src: []u8, call: usize, name: []u8) -> usize {
+    let ty: ChildSpan = lint_node_span(fl_receiver[call])
+    if ty.sym == g_ls_type_identifier || ty.sym == g_ls_generic_type || ty.sym == g_ls_ref_type {
+        let owner: LintOld = lint_type_name(src, ty.st, ty.en)
+        if owner.name.st == owner.name.en {
+            return LINT_MAX_OLD
+        }
+        return lint_old_find(lint_text(src, owner.home), lint_text(src, owner.name), name)
+    }
+    for i in 0..lint_old_count {
+        if lint_old[i].sole && lint_old_is(lint_old[i].name, name) {
+            return i
+        }
+    }
+    return LINT_MAX_OLD
+}
+
+// The text of a KD7018 finding, or nothing for another code.
+func lint_message(i: u32) -> str {
+    if i >= g_lint_count || g_lint_old[i as usize] == 0u32 {
+        return ""
+    }
+    let span: ChildSpan = lint_old[(g_lint_old[i as usize] - 1u32) as usize].text
+    return lint_old_text[span.st as usize..span.en as usize].as_str()
+}
+
+// Entry point of the package check, which has already parsed and checked the
+// source. Returns the number of reports.
+func lint_checked_package(blob: []u8) -> u32 {
+    if g_lint_syms_ready == 0u32 {
+        lint_init_syms(blob)
+    }
+    lint_reset()
+    return lint_deprecated(lint_source())
+}
+
+// The source that the last parse read.
+func lint_source() -> []u8 {
+    return g_asi_buf[0..g_asi_len as usize]
 }

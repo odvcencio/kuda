@@ -116,7 +116,7 @@ Avoid >16 entries in a single `cap` declaration or nested paths deeper than thre
 
 ---
 
-## 5. Additional Code-Quality Lints (`KD7010`–`KD7017`) & Enforcement
+## 5. Additional Code-Quality Lints (`KD7010`–`KD7018`) & Enforcement
 
 | Code | Rule |
 |---|---|
@@ -132,6 +132,7 @@ Avoid >16 entries in a single `cap` declaration or nested paths deeper than thre
 | `KD7015` | Self-assignment with a compound form (`x = x + y`; write `x += y`). Self-hosted linter, `--strict` only |
 | `KD7016` | `module` used as the package clause (write `pkg`). Self-hosted linter, `--strict` only |
 | `KD7017` | `{name}` in a string outside a print call, where `name` is a parameter or local. Self-hosted linter, `--strict` only |
+| `KD7018` | Call of a function marked `@deprecated`. Self-hosted linter and `kuda check <dir>`; fails only under `--strict` |
 
 `KD7015`, `KD7016` and `KD7017` ask for one spelling where the language accepts
 several. The self-hosted linter reports them only with `kuda lint --strict

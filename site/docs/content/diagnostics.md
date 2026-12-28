@@ -195,9 +195,12 @@ Run `kuda fix --json file.kd` to retrieve structured AutoFix edits for diagnosti
 | `KD7015` | `warning` | `lint` | Assignment repeats its target (`x = x + y`) | Write the compound form, for example `x += y`. |
 | `KD7016` | `warning` | `lint` | `module` used as the package clause | Write `pkg name`. |
 | `KD7017` | `warning` | `lint` | `{name}` in a string outside a print call | Pass the string directly to `print`, `println`, `eprint` or `eprintln`, or build the text explicitly. |
+| `KD7018` | `warning` | `lint` | Call of a function marked `@deprecated` | Call the replacement that the message names. |
 
 `KD2016` to `KD2018` come from the self-hosted compiler, and `KD7015` to
-`KD7017` from its linter (`kuda lint --strict`). They are not in
+`KD7018` from its linter. `KD7015` to `KD7017` need `kuda lint --strict`.
+`KD7018` also appears in plain `kuda lint` and in `kuda check <dir>`, where it
+does not change the exit status. These codes are not in
 `frontend/diag_catalog.go`, so the count of 155 does not include them and
 `kuda explain-error` does not list them.
 

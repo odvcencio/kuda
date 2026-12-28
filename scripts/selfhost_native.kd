@@ -586,6 +586,64 @@ func checkCosts(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     diagnostic(seed,"verify","/catalog-KD4401-Bad.kd","pkg crypto\n@constant_time\nfunc pick(secret_cond: u32, a: u32, b: u32) -> u32 {\n    if secret_cond != 0 {\n        return a;\n    }\n    return b;\n}\n",1,"KD4401")?
 }
 
+func lines(text: str) -> usize {
+    var n: usize
+    for c in text { if c == 10 { n = n+1 } }
+    return n
+}
+
+// KD7018 names each call of a function marked @deprecated. The program
+// stays valid: only lint --strict turns the finding into a failure.
+func checkDeprecated(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let old = "pkg app\nstruct Box { n: u64 }\nstruct Bag { n: u64 }\n@deprecated(\"use Parse\")\nfunc ParseLegacy(s: str) -> u64 { return s.len as u64 }\n@deprecated(\"use Box.Size\")\nfunc (b: &Box) Count() -> u64 { return b.n }\nfunc (b: &Bag) Count() -> u64 { return b.n }\n"
+    let call = cat(old,"func f(s: str) -> u64 { return ParseLegacy(s) }\n")
+    let site = "\"line\":9,\"column\":32},\"message\":\"ParseLegacy is deprecated: use Parse\"}]}"
+    diagnostic(seed,"check","/old-check.kd",call,0,"\"ok\":true")?
+    diagnostic(seed,"lint","/old-call.kd",call,0,"{\"ok\":true,\"count\":1,")?
+    diagnostic(seed,"lint","/old-site.kd",call,0,site)?
+    diagnostic(seed,"lint","/old-block.kd",cat(old,"test \"sum\" { assert(ParseLegacy(\"a\") == 1) }\n"),0,"\"line\":9,\"column\":21},\"message\":\"ParseLegacy is deprecated: use Parse\"}]}")?
+    diagnostic(seed,"lint","/old-method.kd",cat(old,"func f(b: &Box, c: &Bag) -> u64 { return c.Count() + b.Count() }\n"),0,"\"line\":9,\"column\":56},\"message\":\"Box.Count is deprecated: use Box.Size\"}]}")?
+    diagnostic(seed,"lint","/old-wrapper.kd",cat(old,"@deprecated(\"use Parse\")\nfunc ParseOld(s: str) -> u64 { return ParseLegacy(s) }\n"),0,"\"count\":0,")?
+    diagnostic(seed,"lint","/old-shadow.kd",cat(old,"func f(n: i32) -> i32 {\n    let ParseLegacy = |x: i32| x + 1\n    return ParseLegacy(n)\n}\n"),0,"\"count\":0,")?
+
+    let file = cat(output,"/old-call.kd")
+    var strict: [4]str = ["lint","--strict",file,"--strict"]
+    var n: usize
+    let status = proc.run(seed,strict[0..3],b"",captured,&mut n,5000)?
+    let finding = captured[0..n].as_str()
+    assert(status == 1 && lines(finding) == 1)
+    assert(str.contains(finding,"/old-call.kd:9:32: KD7018 at byte ") && str.contains(finding,": ParseLegacy is deprecated: use Parse\n"))
+
+    // A package check sees the other files of the package and its imports. It
+    // prints a warning for each call and keeps the exit status.
+    let dir = cat(output,"/old-package")
+    let app = cat(dir,"/app")
+    let dep = cat(dir,"/dep")
+    mkdir(dir)
+    mkdir(app)
+    mkdir(dep)
+    save(cat(dir,"/kuda.toml"),b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n")?
+    save(cat(dep,"/dep.kd"),b"pkg dep\nstruct Box { n: u64 }\nfunc New() -> Box { return Box.{ n: 1 } }\n@deprecated(\"use New\")\nfunc Make() -> Box { return New() }\n@deprecated(\"use Box.Get\")\nfunc (b: &Box) Value() -> u64 { return b.n }\nfunc (b: &Box) Get() -> u64 { return b.n }\n")?
+    save(cat(app,"/a.kd"),b"pkg app\n@deprecated(\"use fresh\")\nfunc stale() -> u64 { return 1 }\n")?
+    save(cat(app,"/b.kd"),b"pkg app\nimport demo.dep\nfunc main() {\n    let b = dep.Make()\n    let c = dep.New()\n    assert(stale() == 1)\n    assert(b.Value() == c.Get())\n}\n")?
+    for i in 0..3 {
+        var args: [3]str = ["check",app,""]
+        var count: usize = 2
+        if i == 1 { args[1] = "--json"; args[2] = app; count = 3 }
+        if i == 2 { args[0] = "verify" }
+        let rc = proc.run(seed,args[0..count],b"",captured,&mut n,10000)?
+        let text = captured[0..n].as_str()
+        assert(rc == 0)
+        if i > 0 { assert(!str.contains(text,"KD7018")) }
+        else {
+            assert(lines(text) == 4 && str.contains(text,"check passed"))
+            assert(str.contains(text,"/app/b.kd:4:13: KD7018 at byte ") && str.contains(text,": Make is deprecated: use New\n"))
+            assert(str.contains(text,"/app/b.kd:6:12: KD7018 at byte ") && str.contains(text,": stale is deprecated: use fresh\n"))
+            assert(str.contains(text,"/app/b.kd:7:14: KD7018 at byte ") && str.contains(text,": Box.Value is deprecated: use Box.Get\n"))
+        }
+    }
+}
+
 func checkFlow(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     let token = "pkg test\nlinear struct Token { id: i32 }\nfunc consume(v:Token) {}\nfunc look(v:&Token) {}\n"
     let errors = "pkg errs\nenum E { One, Two }\nenum F { Bad }\nfunc f() -> i64 ! E { return 1 }\n"
@@ -1005,6 +1063,7 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     checkGrammar(two,four)?
     checkHandles(four)?
     checkFlow(four)?
+    checkDeprecated(four)?
     checkNativeDriver(four)?
     substitute("kudac/standalone/packages.kd",cat(output,"/edited.kd"),"kuda 0.15.1-selfhost","kuda changed-source probe")?
     let changed = stage(four,"/changed",false,true,"")

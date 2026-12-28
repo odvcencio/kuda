@@ -309,6 +309,39 @@ drop a failure. The self-hosted compiler enforces the rules below in
 [The standalone compiler guide](../kudac/standalone/README.md#rules-that-reject-a-silent-zero)
 gives the exact conditions and the limits of each rule.
 
+### 3.6 Deprecated functions
+
+`@deprecated("message")` on a function marks it as replaced. The message
+should name the replacement:
+
+```kuda
+pkg numbers
+
+struct Tally { n: u64 }
+
+@deprecated("use Tally.Total")
+func Sum(t: &Tally) -> u64 { return t.Total() }
+
+func (t: &Tally) Total() -> u64 { return t.n }
+```
+
+A call still compiles and runs as before. The self-hosted tools report it as
+`KD7018` with the name and the message, for example
+`KD7018 at byte 204: Sum is deprecated: use Tally.Total`. The attribute also
+works on a method, whose name prints as `Tally.Total`. The frozen Go compiler
+accepts the attribute and reports nothing.
+
+- `kuda lint file.kd` reports calls of functions declared in the same file.
+  With `--strict` a finding makes the command exit with status 1.
+- `kuda check <dir>` also reports calls of functions declared in another file
+  of the package or in a package that it imports. These lines are warnings.
+  They do not change the exit status.
+
+A deprecated function may call another deprecated function of its own package
+without a report. [The standalone compiler
+guide](../kudac/standalone/README.md#calls-of-deprecated-functions) lists the
+calls that the tools cannot see.
+
 ## 4. Plan 9 Capability Namespaces (`ir/mir.go`)
 
 ### 4.1 Capability Mode Lattice & Prefix Subsumption
@@ -1177,7 +1210,7 @@ For `net.poll`, supply one event mask per descriptor and room for at least that 
 
 ### Byte buffers and web protocols
 
-- `std.text` writers return the next byte offset or `text.Bad()` on failure. Discard partial output on failure. Standard Base64 uses padding. Base64url omits padding. `UrlDecode` preserves literal plus signs and `FormDecode` treats them as spaces.
+- `std.text` codecs and formatters such as `EncodeBase64` and `FormatU64` write to the start of a caller buffer and return the part they wrote, or `none`. `Put` and `Byte` return the next byte offset or `text.Bad()` on failure, so a chain of them needs one test at the end. Discard partial output on failure. Standard Base64 uses padding. Base64url omits padding. `DecodeUrl` preserves literal plus signs and `DecodeForm` treats them as spaces.
 - `std.crypto` exposes streaming and one-shot SHA-1 for the WebSocket handshake. Use `HmacSha256` for authentication. `ConstTimeEq` treats lengths as public and visits every byte of equal-length inputs.
 - `x.web.Parse` returns a message with offsets into the supplied HTTP/1.1 bytes. State 0 needs more input, 1 consumes `used` bytes and −1 signals an error. Pass true for a response to HEAD. Call `ParseEOF` on connection close. `Unchunk` accepts the body starting at `body`. `Status`, `Security`, `Cookie`, `Body` and `Chunk` compose responses in caller-owned storage.
 - `WsEncode` and `WsDecode` handle complete unfragmented frames. Clients supply a fresh four-byte mask from `rand.fill` for each frame. Servers pass an empty mask and require masked input. `SseNext` uses a cursor over a growing buffer. Keep the input and output storage across calls.

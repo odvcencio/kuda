@@ -13,14 +13,14 @@ Kuda embeds 16 core standard library modules directly inside the compiler binary
 | `stdlib/json.kd` | `import std.json` | 610 | 21 | Zero-allocation streaming RFC 8259 JSON scanner and buffered writer. |
 | `stdlib/math.kd` | `import std.math` | 983 | 87 | Deterministic libm-free scalar math (`ExpF64`, `LogF64`, trig, rounding, IEEE-754 bit helpers). |
 | `stdlib/math3d.kd` | `import std.math3d` | 359 | 33 | Vectors, quaternions, 4x4 matrices, projections, and transforms for graphics and simulation. |
-| `stdlib/path.kd` | `import std.path` | 272 | 9 | Traversal-safe POSIX and Plan 9 path cleaning, joining, splitting, and extension helpers. |
+| `stdlib/path.kd` | `import std.path` | 290 | 11 | Traversal-safe POSIX and Plan 9 path cleaning, joining, splitting, and extension helpers. |
 | `stdlib/plan9.kd` | `import std.plan9` | 70 | 18 | Plan 9 wire constants, capability path helpers, and message framing utilities. |
 | `stdlib/pqc.kd` | `import std.pqc` | 378 | 25 | Post-quantum cryptographic primitives (constant-time checked). |
 | `stdlib/sci.kd` | `import std.sci` | 535 | 36 | Scientific computing kernels including FFT, DSP windows, statistics, and numerical solvers. |
-| `stdlib/sort.kd` | `import std.sort` | 341 | 24 | Zero-allocation in-place sorting and binary search helpers. |
+| `stdlib/sort.kd` | `import std.sort` | 371 | 26 | Zero-allocation in-place sorting and binary search helpers. |
 | `stdlib/task.kd` | `import std.task` | 110 | 14 | Durable task journal descriptors, frame validation, and resume metadata helpers. |
-| `stdlib/text.kd` | `import std.text` | 1032 | 64 | Caller-buffered `StringBuilder`, UTF-8 checks, ASCII trimming, Base64/Base64URL, HTML/URL escaping, integer and float parsing/formatting. |
-| `stdlib/time.kd` | `import std.time` | 259 | 18 | Civil date calendar conversion, RFC 3339 / ISO 8601 parsing and formatting, and expiry checks. |
+| `stdlib/text.kd` | `import std.text` | 1131 | 79 | Caller-buffered `StringBuilder`, UTF-8 checks, ASCII trimming, Base64/Base64URL, HTML/URL escaping, integer and float parsing/formatting. |
+| `stdlib/time.kd` | `import std.time` | 291 | 21 | Civil date calendar conversion, RFC 3339 / ISO 8601 parsing and formatting, and expiry checks. |
 | `stdlib/wire.kd` | `import std.wire` | 448 | 59 | Exact `GsxmHeader` / `CellbinHeader` validation, CRC32-IEEE, varint/zigzag, and endian-explicit `ByteReader`/`ByteWriter` cursors. |
 
 :::note
@@ -50,6 +50,34 @@ func main() -> i32 {
     return 0
 }
 ```
+
+## Results that can be absent
+
+A function that can fail to find or produce a value returns an optional.
+Test it, or give a fallback with `??`:
+
+```kuda
+pkg find_demo
+
+import std.text
+
+func main() -> i32 {
+    let line = b"port=8080"
+    let at = text.Find(line, b"=")
+    if at.is_none() { return 1 }
+
+    var buf: [20]u8
+    let port = text.FormatU64(8080, buf[..]) ?? b""
+    if !text.Equal(port, line[at.val + 1..]) { return 2 }
+    return 0
+}
+```
+
+Some modules still have older names that return `-1`, `0` or
+`text.Bad()` for the same case. They keep working and carry
+`@deprecated`. `kuda check <dir>` reports each call of one as `KD7018` and
+names the replacement. The tables below list them for `std.text`,
+`std.sort`, `std.path` and `std.time`.
 
 ## `std.collections` (`stdlib/collections.kd`)
 
@@ -640,10 +668,17 @@ func Dirname(p: []u8) -> []u8
 func Ext(p: []u8) -> []u8
 func Stem(p: []u8) -> []u8
 func HasExt(p: []u8, want: []u8) -> bool
-func Join(a: []u8, b: []u8, mut out: []mut u8) -> usize
-func Clean(p: []u8, mut out: []mut u8) -> usize
+func JoinInto(a: []u8, b: []u8, mut out: []mut u8) -> ?[]u8
+func CleanInto(p: []u8, mut out: []mut u8) -> ?[]u8
 func IsSafeRel(p: []u8) -> bool
 ```
+
+### `std.path` deprecated functions (2)
+
+| Old name | Use | Old result on failure |
+| --- | --- | --- |
+| `Join` | `JoinInto` | `0`, also for two empty inputs |
+| `Clean` | `CleanInto` | `0` |
 
 ## `std.plan9` (`stdlib/plan9.kd`)
 
@@ -780,7 +815,7 @@ struct OrderF64
 struct EqualRun
 ```
 
-### `std.sort` functions (19)
+### `std.sort` functions (20)
 
 ```kuda no_check
 func (self: &OrderU32) less(x: u32, y: u32) -> bool
@@ -792,17 +827,24 @@ func HeapPush<C, T>(order: &C, mut a: []mut T)
 func HeapPop<C, T>(order: &C, mut a: []mut T) -> usize
 func Partition<C, T>(order: &C, mut a: []mut T, pivot: T) -> usize
 func SortBy<C, T>(order: &C, mut a: []mut T)
+func PartialSortBy<C, T>(order: &C, mut a: []mut T, count: usize) -> bool
 func StableSortBy<C, T>(order: &C, mut a: []mut T, mut scratch: []mut T) -> bool
 func NthElement<C, T>(order: &C, mut a: []mut T, nth: usize) -> bool
 func LowerBound<C, T>(order: &C, a: []T, key: T) -> usize
 func UpperBound<C, T>(order: &C, a: []T, key: T) -> usize
-func BinarySearch<C, T>(order: &C, a: []T, key: T) -> usize
+func Search<C, T>(order: &C, a: []T, key: T) -> ?usize
 func Dedup<C, T>(order: &C, mut a: []mut T) -> usize
 func SortU32(mut a: []mut u32)
 func SortI64(mut a: []mut i64)
 func SortU64(mut a: []mut u64)
 func SortF64(mut a: []mut f64)
 ```
+
+### `std.sort` deprecated functions (1)
+
+| Old name | Use | Old result on failure |
+| --- | --- | --- |
+| `BinarySearch` | `Search` | `a.len` |
 
 ## `std.task` (`stdlib/task.kd`)
 
@@ -835,75 +877,95 @@ Caller-buffered `StringBuilder`, UTF-8 checks, ASCII trimming, Base64/Base64URL,
 
 ```kuda no_check
 struct SplitSpan
-struct ParseU64Result
-struct ParseI64Result
+struct Parsed
+struct DecimalScan
 struct Codepoint
 struct StringBuilder
 struct DecimalDigits
-struct ParseF64Result
 ```
 
-### `std.text` functions (57)
+### `std.text` functions (53)
 
 ```kuda no_check
 func IsAsciiWs(b: u8) -> bool
-func IndexOfByte(data: []u8, needle: u8) -> i64
-func LastIndexOfByte(data: []u8, needle: u8) -> i64
-func IndexOfSub(hay: []u8, needle: []u8) -> i64
+func FindByte(data: []u8, needle: u8) -> ?usize
+func FindLastByte(data: []u8, needle: u8) -> ?usize
+func Find(hay: []u8, needle: []u8) -> ?usize
 func EqIgnoreAsciiCase(a: []u8, b: []u8) -> bool
 func TrimAscii(data: []u8) -> []u8
 func TrimPrefix(data: []u8, prefix: []u8) -> []u8
 func TrimSuffix(data: []u8, suffix: []u8) -> []u8
 func SplitNextStart(data: []u8, pos: usize, delim: u8) -> usize
 func SplitNextEnd(data: []u8, start: usize, delim: u8) -> usize
-func SplitNext(data: []u8, pos: usize, delim: u8) -> SplitSpan
-func ParseU64(data: []u8) -> ParseU64Result
-func ParseI64(data: []u8) -> ParseI64Result
-func ParseHexU64(data: []u8) -> ParseU64Result
-func FmtU64(v: u64, mut out: []mut u8) -> usize
-func FmtI64(v: i64, mut out: []mut u8) -> usize
-func FmtHexU64(v: u64, mut out: []mut u8) -> usize
-func UTF8Next(data: []u8, pos: usize) -> Codepoint
+func SplitNext(data: []u8, pos: usize, delim: u8) -> ?SplitSpan
+func ScanU64(data: []u8, limit: u64) -> DecimalScan
+func ParseU64(data: []u8) -> ?Parsed<u64>
+func ParseI64(data: []u8) -> ?Parsed<i64>
+func ParseHexU64(data: []u8) -> ?Parsed<u64>
+func FormatU64(v: u64, mut out: []mut u8) -> ?[]u8
+func FormatI64(v: i64, mut out: []mut u8) -> ?[]u8
+func FormatHexU64(v: u64, mut out: []mut u8) -> ?[]u8
+func UTF8Next(data: []u8, pos: usize) -> ?Codepoint
 func ValidUTF8(data: []u8) -> bool
 func LowerASCII(b: u8) -> u8
 func UpperASCII(b: u8) -> u8
 func NewStringBuilder(mut buf: []mut u8) -> StringBuilder
-func AppendByte(b: &mut StringBuilder, value: u8) -> bool
-func AppendStr(b: &mut StringBuilder, s: str) -> bool
-func AppendCodepoint(b: &mut StringBuilder, cp: u32) -> bool
-func BuilderString(b: &StringBuilder) -> str
-func BuilderReset(b: &mut StringBuilder)
-func (b: &StringBuilder) Len() -> usize { return b.count }
-func (b: &StringBuilder) Cap() -> usize { return b.buf.len }
+func (b: &StringBuilder) Len() -> usize
+func (b: &StringBuilder) Cap() -> usize
 func (b: &StringBuilder) Remaining() -> usize
-func (b: &StringBuilder) Bytes() -> []u8 { return b.buf[0..b.count] }
-func (b: &StringBuilder) String() -> str { return b.buf[0..b.count].as_str() }
-func (b: &mut StringBuilder) Reset() { BuilderReset(b) }
-func (b: &mut StringBuilder) Append(s: str) -> bool { return AppendStr(b, s) }
-func (b: &mut StringBuilder) AppendByte(value: u8) -> bool { return AppendByte(b, value) }
-func (b: &mut StringBuilder) AppendCodepoint(cp: u32) -> bool { return AppendCodepoint(b, cp) }
+func (b: &StringBuilder) Bytes() -> []u8
+func (b: &StringBuilder) String() -> str
+func (b: &mut StringBuilder) Reset()
+func (b: &mut StringBuilder) Append(s: str) -> bool
+func (b: &mut StringBuilder) AppendByte(value: u8) -> bool
+func (b: &mut StringBuilder) AppendCodepoint(cp: u32) -> bool
 func (b: &mut StringBuilder) AppendI64(value: i64) -> bool
 func (b: &mut StringBuilder) AppendU64(value: u64) -> bool
 func (b: &mut StringBuilder) AppendHex(value: u64) -> bool
 func (b: &mut StringBuilder) AppendF64(value: f64, precision: usize) -> bool
 func LowerUnicode(cp: u32) -> u32
 func UpperUnicode(cp: u32) -> u32
-func ParseF64(data: []u8) -> ParseF64Result
-func FmtF64(value: f64, precision: usize, scientific: bool, width: usize, pad: u8, mut out: []mut u8) -> usize
-func Bad() -> usize { return 2147483647 }
+func ParseF64(data: []u8) -> ?Parsed<f64>
+func FormatF64(value: f64, precision: usize, scientific: bool, width: usize, pad: u8, mut out: []mut u8) -> ?[]u8
+func Bad() -> usize
 func Put(mut dst: []mut u8, at: usize, src: []u8) -> usize
 func Byte(mut dst: []mut u8, at: usize, b: u8) -> usize
-func EqIgnoreCaseASCII(a: []u8, b: []u8) -> bool { return EqIgnoreAsciiCase(a,b) }
+func EqIgnoreCaseASCII(a: []u8, b: []u8) -> bool
 func Equal(a: []u8, b: []u8) -> bool
-func Base64Encode(data: []u8, mut out: []mut u8) -> usize { return base64_encode(data,out,false) }
-func Base64Decode(data: []u8, mut out: []mut u8) -> usize { return base64_decode(data,out,false) }
-func Base64UrlEncode(data: []u8, mut out: []mut u8) -> usize { return base64_encode(data,out,true) }
-func Base64UrlDecode(data: []u8, mut out: []mut u8) -> usize { return base64_decode(data,out,true) }
-func HtmlEscape(data: []u8, mut out: []mut u8) -> usize
-func UrlEncode(data: []u8, mut out: []mut u8) -> usize
-func UrlDecode(data: []u8, mut out: []mut u8) -> usize { return url_decode(data,out,false) }
-func FormDecode(data: []u8, mut out: []mut u8) -> usize { return url_decode(data,out,true) }
+func EncodeBase64(data: []u8, mut out: []mut u8) -> ?[]u8
+func DecodeBase64(data: []u8, mut out: []mut u8) -> ?[]u8
+func EncodeBase64Url(data: []u8, mut out: []mut u8) -> ?[]u8
+func DecodeBase64Url(data: []u8, mut out: []mut u8) -> ?[]u8
+func EscapeHtml(data: []u8, mut out: []mut u8) -> ?[]u8
+func EncodeUrl(data: []u8, mut out: []mut u8) -> ?[]u8
+func DecodeUrl(data: []u8, mut out: []mut u8) -> ?[]u8
+func DecodeForm(data: []u8, mut out: []mut u8) -> ?[]u8
 ```
+
+### `std.text` deprecated functions (20)
+
+| Old name | Use | Old result on failure |
+| --- | --- | --- |
+| `IndexOfByte` | `FindByte` | `-1` |
+| `LastIndexOfByte` | `FindLastByte` | `-1` |
+| `IndexOfSub` | `Find` | `-1` |
+| `FmtU64` | `FormatU64` | `0` |
+| `FmtI64` | `FormatI64` | `0` |
+| `FmtHexU64` | `FormatHexU64` | `0` |
+| `AppendByte` | `StringBuilder.AppendByte` | `false` |
+| `AppendStr` | `StringBuilder.Append` | `false` |
+| `AppendCodepoint` | `StringBuilder.AppendCodepoint` | `false` |
+| `BuilderString` | `StringBuilder.String` | cannot fail |
+| `BuilderReset` | `StringBuilder.Reset` | cannot fail |
+| `FmtF64` | `FormatF64` | `0` |
+| `Base64Encode` | `EncodeBase64` | `text.Bad()` |
+| `Base64Decode` | `DecodeBase64` | `text.Bad()` |
+| `Base64UrlEncode` | `EncodeBase64Url` | `text.Bad()` |
+| `Base64UrlDecode` | `DecodeBase64Url` | `text.Bad()` |
+| `HtmlEscape` | `EscapeHtml` | `text.Bad()` |
+| `UrlEncode` | `EncodeUrl` | `text.Bad()` |
+| `UrlDecode` | `DecodeUrl` | `text.Bad()` |
+| `FormDecode` | `DecodeForm` | `text.Bad()` |
 
 ## `std.time` (`stdlib/time.kd`)
 
@@ -914,28 +976,36 @@ Civil date calendar conversion, RFC 3339 / ISO 8601 parsing and formatting, and 
 ```kuda no_check
 struct CivilDate
 struct Instant
-struct DurationResult
 ```
 
-### `std.time` functions (15)
+### `std.time` functions (14)
 
 ```kuda no_check
 func IsLeapYear(y: i64) -> bool
 func ValidDate(d: CivilDate) -> bool
-func DaysFromCivil(d: CivilDate) -> i64
-func CivilFromDays(days: i64) -> CivilDate
+func (d: CivilDate) Days() -> ?i64
+func DateFromDays(days: i64) -> ?CivilDate
 func CivilFromDaysInto(days: i64, date: &mut CivilDate) -> bool
-func UnixUTC(seconds: i64, nanos: i64) -> Instant
-func AddDuration(t: Instant, nanos: i64) -> Instant
-func DurationBetween(a: Instant, b: Instant) -> DurationResult
-func ParseISODate(src: []u8) -> CivilDate
-func ParseRFC3339(src: []u8) -> Instant
-func ParseISO8601(src: []u8) -> Instant
-func FormatISODate(d: CivilDate, mut dst: []mut u8) -> usize
-func FormatRFC3339(t: Instant, mut dst: []mut u8) -> usize
-func FormatISO8601(t: Instant, mut dst: []mut u8) -> usize
+func UnixUTC(seconds: i64, nanos: i64) -> ?Instant
+func AddDuration(t: Instant, nanos: i64) -> ?Instant
+func DurationBetween(a: Instant, b: Instant) -> ?i64
+func ParseISODate(src: []u8) -> ?CivilDate
+func ParseRFC3339(src: []u8) -> ?Instant
+func ParseISO8601(src: []u8) -> ?Instant
+func (d: CivilDate) FormatISO(mut dst: []mut u8) -> ?[]u8
+func (t: Instant) FormatRFC3339(mut dst: []mut u8) -> ?[]u8
 func BeforeExpiry(now: i64, expires: i64) -> bool
 ```
+
+### `std.time` deprecated functions (5)
+
+| Old name | Use | Old result on failure |
+| --- | --- | --- |
+| `DaysFromCivil` | `CivilDate.Days` | `-719529` |
+| `CivilFromDays` | `DateFromDays` | date `0000-00-00` |
+| `FormatISODate` | `CivilDate.FormatISO` | `0` |
+| `FormatRFC3339` | `Instant.FormatRFC3339` | `0` |
+| `FormatISO8601` | `Instant.FormatRFC3339` | `0` |
 
 ## `std.wire` (`stdlib/wire.kd`)
 

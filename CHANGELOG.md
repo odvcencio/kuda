@@ -35,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The self-hosted `kuda` binary now serves `kuda lsp` and `kuda mcp` itself. Both use standard input and output, take no options and accept messages up to 65,536 bytes. See "Serve an editor or an agent" in `kudac/standalone/README.md`.
   - `kuda lsp` publishes diagnostics and answers hover, document symbol and formatting requests. It holds 4 documents of up to 32,768 bytes each and needs full-text changes, so the VS Code extension still needs the Go-based server.
   - `kuda mcp` offers `kuda_check`, `kuda_lint`, `kuda_fmt`, `kuda_verify`, `kuda_symbols` and `kuda_api`.
+- `@deprecated("message")` marks a function that has a replacement. The self-hosted tools report each call as `KD7018` with the message. `kuda lint file.kd` covers one file and fails only with `--strict`. `kuda check <dir>` covers the package and its imports, as warnings that keep the exit status. See section 3.6 of `docs/SPEC.md`.
+- Standard library functions that return an optional instead of `-1`, `0`, `text.Bad()` or an invalid date. The old names keep their behavior and are marked `@deprecated`.
+  - `std.text`: `FindByte`, `FindLastByte`, `Find`, `FormatU64`, `FormatI64`, `FormatHexU64`, `FormatF64`, `EncodeBase64`, `DecodeBase64`, `EncodeBase64Url`, `DecodeBase64Url`, `EscapeHtml`, `EncodeUrl`, `DecodeUrl`, `DecodeForm`. The free builder functions such as `AppendStr` are deprecated for the `StringBuilder` methods.
+  - `std.sort`: `Search`.
+  - `std.path`: `JoinInto`, `CleanInto`.
+  - `std.time`: `CivilDate.Days`, `DateFromDays`, `CivilDate.FormatISO`, `Instant.FormatRFC3339`.
 
 ## [0.14.0] - 2026-12-27
 
