@@ -847,14 +847,17 @@ func q4_expert(mapped: bool, batch: bool) uses /io/stdout:wo {
 // Each packed link holds two 16-bit indices. The extra index is the
 // sentinel, with next = oldest and prev = newest. Empty slots start at
 // the front of the list. Only lane zero mutates links and plans fills.
-func paged_cache() uses /io/stdout:wo {
+func paged_cache(decode: bool) uses /io/stdout:wo {
+    if decode { line("    .visible .entry kd_q4_decode_plan(") }
+    else { line("    .visible .entry kd_q4_page_plan(") }
+    line("        .param .u64 STATE, .param .u64 ROUTES, .param .u64 SLOTS, .param .u64 FILLS,")
+    line("        .param .u32 CAPACITY, .param .u32 LAYER, .param .u32 EXPERTS,")
+    if decode { line("        .param .u32 COUNT, .param .u32 TOPK, .param .u32 RESET, .param .u64 CONTROL)") }
+    else { line("        .param .u32 COUNT, .param .u32 TOPK, .param .u32 RESET)") }
+    line("    .reqntid 256, 1, 1")
+    line("    {")
+    if decode { line("        .reg .u64 %ctrl, %begin, %elapsed;") }
     line("""
-        .visible .entry kd_q4_page_plan(
-            .param .u64 STATE, .param .u64 ROUTES, .param .u64 SLOTS, .param .u64 FILLS,
-            .param .u32 CAPACITY, .param .u32 LAYER, .param .u32 EXPERTS,
-            .param .u32 COUNT, .param .u32 TOPK, .param .u32 RESET)
-        .reqntid 256, 1, 1
-        {
             .shared .align 4 .b8 links[32772];
             .shared .align 4 .b8 lookup[1024];
             .shared .align 4 .b8 route[2048];
@@ -881,6 +884,17 @@ func paged_cache() uses /io/stdout:wo {
             or.b32 %i, %i, %q;
             setp.ne.u32 %a, %i, 0;
             @%a ret;
+    """)
+    if decode {
+        line("""
+            ld.param.u64 %ctrl, [CONTROL];
+            setp.ne.u32 %a, %top, 8;
+            @%a bra INVALID;
+            setp.ne.u32 %a, %count, 8;
+            @%a bra INVALID;
+        """)
+    }
+    line("""
             // Uniform bounds checks before any shared-memory accesses.
             setp.eq.u32 %a, %top, 0;
             @%a bra INVALID;
@@ -1034,6 +1048,9 @@ func paged_cache() uses /io/stdout:wo {
             mov.u32 %nf, 0xffffffff;
         DONE:
             st.global.u32 [%fills], %nf;
+    """)
+    if decode { exchange_pages() }
+    line("""
         SAVE:
             bar.sync 0;
             mov.u32 %i, %thread;
@@ -1049,6 +1066,9 @@ func paged_cache() uses /io/stdout:wo {
         INVALID:
             setp.ne.u32 %a, %thread, 0;
             @%a ret;
+    """)
+    if decode { line("        mov.u32 %t, 1; st.release.sys.global.u32 [%ctrl+4], %t;") }
+    line("""
             mov.u32 %t, 0xffffffff;
             st.global.u32 [%fills], %t;
             ret;
@@ -1181,6 +1201,274 @@ func router2048_warp() uses /io/stdout:wo {
     """)
 }
 
+// Merge eight sorted warp prefixes. Higher scores win, then lower IDs.
+// The low eight lanes each retain one rank through normalization.
+func top8() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_route_top8(
+            .param .u64 SCORES, .param .u64 WEIGHTS, .param .u64 IDS, .param .u64 STATUS,
+            .param .u32 LAYER)
+        .reqntid 256, 1, 1
+        {
+            .shared .align 8 .b8 candidates[512];
+            .reg .u64 %x, %w, %out, %status;
+            .reg .u32 %id, %other, %lane, %row, %i, %first, %list, %index;
+            .reg .u32 %lo, %hi, %k, %addr, %rank, %chosen, %slot;
+            .reg .pred %a, %b, %take;
+            .reg .f32 %score, %peer, %keep, %shift;
+            .reg .f64 %v, %base, %x0, %e, %sum, %part;
+            .reg .s32 %power;
+            mov.u32 %id, %tid.x;
+            mov.u32 %row, %ctaid.x;
+            ld.param.u64 %x, [SCORES];
+            mad.lo.u32 %i, %row, 256, %id;
+            mad.wide.u32 %x, %i, 4, %x;
+            ld.global.f32 %score, [%x];
+            testp.finite.f32 %a, %score;
+            @%a bra SORT;
+            ld.param.u64 %status, [STATUS];
+            ld.param.u32 %i, [LAYER];
+            mad.lo.u32 %i, %i, 256, %id;
+            atom.global.min.s32 %other, [%status], %i;
+            mov.f32 %score, 0fff800000;
+        SORT:
+            and.b32 %lane, %id, 31;
+            shr.u32 %list, %id, 5;
+    """)
+    // A bitonic compare-exchange keeps the better pair when the two
+    // direction bits agree. Use original lane position, not the moved ID.
+    var size: i32 = 2
+    for stage in 0..5 {
+        var distance = size / 2
+        for step in 0..(stage+1) {
+            println("    shfl.sync.bfly.b32 %peer, %score, {}, 31, 0xffffffff;", distance)
+            println("    shfl.sync.bfly.b32 %other, %id, {}, 31, 0xffffffff;", distance)
+            println("    and.b32 %i, %lane, {};", size+distance)
+            println("    setp.eq.u32 %a, %i, {};", size)
+            println("    setp.eq.or.u32 %a, %i, {}, %a;", distance)
+            line("""
+                setp.lt.u32 %b, %other, %id;
+                setp.eq.and.f32 %b, %peer, %score, %b;
+                setp.gt.or.f32 %b, %peer, %score, %b;
+                xor.pred %take, %a, %b;
+                @%take mov.f32 %score, %peer;
+                @%take mov.u32 %id, %other;
+            """)
+            distance = distance / 2
+        }
+        size = size * 2
+    }
+    line("""
+            mov.u32 %addr, candidates;
+            mad.lo.u32 %i, %list, 8, %lane;
+            mad.lo.u32 %i, %i, 8, %addr;
+            setp.lt.u32 %a, %lane, 8;
+            @%a st.shared.f32 [%i], %score;
+            @%a st.shared.u32 [%i+4], %id;
+            bar.sync 0;
+            mov.u32 %i, %tid.x;
+            setp.ge.u32 %a, %i, 8;
+            @%a ret;
+            mad.lo.u32 %index, %lane, 64, %addr;
+            mov.u32 %rank, 0;
+        MERGE:
+            ld.shared.f32 %score, [%index];
+            ld.shared.u32 %id, [%index+4];
+            mov.u32 %first, %id;
+    """)
+    let distances: [3]i32 = [4,2,1]
+    for i in 0..3 {
+        println("    shfl.sync.bfly.b32 %peer, %score, {}, 7, 255;", distances[i])
+        println("    shfl.sync.bfly.b32 %other, %id, {}, 7, 255;", distances[i])
+        line("""
+            setp.lt.u32 %take, %other, %id;
+            setp.eq.and.f32 %take, %peer, %score, %take;
+            setp.gt.or.f32 %take, %peer, %score, %take;
+            @%take mov.f32 %score, %peer;
+            @%take mov.u32 %id, %other;
+        """)
+    }
+    line("""
+            setp.eq.u32 %a, %id, %first;
+            @%a add.u32 %index, %index, 8;
+            setp.eq.u32 %a, %lane, %rank;
+            @%a mov.f32 %keep, %score;
+            @%a mov.u32 %chosen, %id;
+            add.u32 %rank, %rank, 1;
+            setp.lt.u32 %a, %rank, 8;
+            @%a bra MERGE;
+
+            shfl.sync.idx.b32 %shift, %keep, 0, 7, 255;
+            cvt.f64.f32 %v, %keep;
+            cvt.f64.f32 %base, %shift;
+            sub.rn.f64 %v, %v, %base;
+            setp.ge.f64 %a, %v, 0dc05b800000000000;
+            @!%a mov.f64 %v, 0d0000000000000000;
+            mul.rn.f64 %base, %v, 0d3ff71547652b82fe;
+            cvt.rni.s32.f64 %power, %base;
+            cvt.rn.f64.s32 %base, %power;
+            fma.rn.f64 %v, %base, 0dbfe62e42fee00000, %v;
+            fma.rn.f64 %v, %base, 0dbdea39ef35793c76, %v;
+    """)
+    // exp(v) on [-ln(2)/2, ln(2)/2] using 1/k! in descending order.
+    // Scores below -110 relative to the winner round to zero in FP32.
+    let terms: [14]str = [
+        "0d3da93974a8c07c9d", "0d3de6124613a86d09",
+        "0d3e21eed8eff8d898", "0d3e5ae64567f544e4",
+        "0d3e927e4fb7789f5c", "0d3ec71de3a556c734",
+        "0d3efa01a01a01a01a", "0d3f2a01a01a01a01a",
+        "0d3f56c16c16c16c17", "0d3f81111111111111",
+        "0d3fa5555555555555", "0d3fc5555555555555",
+        "0d3fe0000000000000", "0d3ff0000000000000"]
+    println("    mov.f64 %e, {};", terms[0])
+    for t in 1..14 {
+        println("    fma.rn.f64 %e, %e, %v, {};", terms[t])
+    }
+    line("""
+            fma.rn.f64 %e, %e, %v, 0d3ff0000000000000;
+            add.s32 %power, %power, 1023;
+            shl.b32 %hi, %power, 20;
+            mov.b64 %base, {0, %hi};
+            mul.rn.f64 %e, %e, %base;
+            @!%a mov.f64 %e, 0d0000000000000000;
+            mov.b64 {%lo,%hi}, %e;
+            mov.f64 %sum, 0d0000000000000000;
+            mov.u32 %slot, 0;
+    """)
+    // Accumulate by score rank. Count lower IDs for the final slot.
+    for rank in 0..8 {
+        println("    shfl.sync.idx.b32 %i, %lo, {}, 7, 255;", rank)
+        println("    shfl.sync.idx.b32 %k, %hi, {}, 7, 255;", rank)
+        println("    shfl.sync.idx.b32 %other, %chosen, {}, 7, 255;", rank)
+        line("""
+            mov.b64 %part, {%i,%k};
+            add.rn.f64 %sum, %sum, %part;
+            setp.lt.u32 %a, %other, %chosen;
+            @%a add.u32 %slot, %slot, 1;
+        """)
+    }
+    line("""
+            setp.gt.f64 %a, %sum, 0d0000000000000000;
+            @%a div.rn.f64 %e, %e, %sum;
+            cvt.rn.f32.f64 %score, %e;
+            ld.param.u64 %w, [WEIGHTS];
+            ld.param.u64 %out, [IDS];
+            mad.lo.u32 %i, %row, 8, %slot;
+            mad.wide.u32 %w, %i, 4, %w;
+            mad.wide.u32 %out, %i, 4, %out;
+            st.global.u32 [%out], %chosen;
+            st.global.f32 [%w], %score;
+            ret;
+        }
+    """)
+}
+
+// A single producer publishes only misses to one mapped host worker.
+// The layer increases within a token. The CPU releases its reply after
+// filling the staging area. A timeout invalidates the whole token.
+func exchange_pages() uses /io/stdout:wo {
+    line("""
+            setp.eq.u32 %a, %nf, 0;
+            @%a bra SAVE;
+            setp.gt.u32 %a, %nf, 8;
+            @%a mov.u32 %t, 1;
+            @%a bra FAIL;
+            ld.acquire.sys.global.u32 %t, [%ctrl+4];
+            setp.ne.u32 %a, %t, 0;
+            @%a bra ABORT;
+            mov.u32 %i, 0;
+        PUBLISH:
+            mad.wide.u32 %ptr, %i, 4, %fills;
+            ld.global.u32 %t, [%ptr+4];
+            mad.wide.u32 %ptr, %i, 4, %ctrl;
+            st.global.u32 [%ptr+8], %t;
+            add.u32 %i, %i, 1;
+            setp.lt.u32 %a, %i, %nf;
+            @%a bra PUBLISH;
+            add.u32 %p, %layer, 1;
+            mad.lo.u32 %p, %nf, 65536, %p;
+            st.release.sys.global.u32 [%ctrl], %p;
+            mov.u64 %begin, %globaltimer;
+        POLL:
+            ld.acquire.sys.global.u32 %q, [%ctrl+64];
+            setp.eq.u32 %a, %q, %p;
+            @%a bra SAVE;
+            setp.eq.u32 %a, %q, 0xffffffff;
+            @%a bra REJECT;
+            nanosleep.u32 256;
+            mov.u64 %elapsed, %globaltimer;
+            sub.u64 %elapsed, %elapsed, %begin;
+            setp.lt.u64 %a, %elapsed, 500000000;
+            @%a bra POLL;
+            mov.u32 %t, 2;
+            bra FAIL;
+        REJECT:
+            mov.u32 %t, 3;
+        FAIL:
+            st.release.sys.global.u32 [%ctrl+4], %t;
+        ABORT:
+            mov.u32 %t, 0;
+            st.global.u32 [%fills], %t;
+            bra SAVE;
+    """)
+}
+
+// A completed exchange owns the stage until all copies in this stream
+// finish. Gate/up and down use distinct slabs and 16-byte strides.
+func copy_pages() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_q4_page_copy(
+            .param .u64 FILLS, .param .u64 STAGE, .param .u64 GATE, .param .u64 DOWN,
+            .param .u32 CAPACITY, .param .u32 GATE_BYTES, .param .u32 DOWN_BYTES)
+        .reqntid 256, 1, 1
+        {
+            .reg .u64 %f, %src, %gate, %down, %ptr, %dst;
+            .reg .u32 %i, %step, %k, %n, %slot, %g, %d, %size, %j, %v<4>;
+            .reg .pred %p;
+            ld.param.u64 %f, [FILLS];
+            ld.global.u32 %n, [%f];
+            mov.u32 %k, %ctaid.y;
+            setp.ge.u32 %p, %k, %n;
+            @%p ret;
+            setp.gt.u32 %p, %n, 8;
+            @%p ret;
+            mad.wide.u32 %ptr, %k, 4, %f;
+            ld.global.u32 %slot, [%ptr+4];
+            shr.u32 %slot, %slot, 16;
+            ld.param.u32 %n, [CAPACITY];
+            setp.ge.u32 %p, %slot, %n;
+            @%p ret;
+            ld.param.u64 %src, [STAGE];
+            ld.param.u64 %gate, [GATE];
+            ld.param.u64 %down, [DOWN];
+            ld.param.u32 %g, [GATE_BYTES];
+            ld.param.u32 %d, [DOWN_BYTES];
+            add.u32 %size, %g, %d;
+            mad.wide.u32 %src, %k, %size, %src;
+            mad.wide.u32 %gate, %slot, %g, %gate;
+            mad.wide.u32 %down, %slot, %d, %down;
+            mov.u32 %j, %tid.x;
+            mov.u32 %i, %ctaid.x;
+            mad.lo.u32 %i, %i, 256, %j;
+            shl.b32 %i, %i, 4;
+            mov.u32 %step, %nctaid.x;
+            shl.b32 %step, %step, 12;
+        COPY:
+            setp.ge.u32 %p, %i, %size;
+            @%p ret;
+            mad.wide.u32 %ptr, %i, 1, %src;
+            ld.global.v4.u32 {%v0,%v1,%v2,%v3}, [%ptr];
+            setp.lt.u32 %p, %i, %g;
+            sub.u32 %j, %i, %g;
+            @%p mad.wide.u32 %dst, %i, 1, %gate;
+            @!%p mad.wide.u32 %dst, %j, 1, %down;
+            st.global.v4.u32 [%dst], {%v0,%v1,%v2,%v3};
+            add.u32 %i, %i, %step;
+            bra COPY;
+        }
+    """)
+}
+
 func main() -> i32 uses /io/stdout:wo {
     line(".version 6.4")
     line(".target sm_75")
@@ -1194,10 +1482,13 @@ func main() -> i32 uses /io/stdout:wo {
     tq3(false, true)
     codec()
     pool()
-    paged_cache()
+    paged_cache(false)
     q4_expert(false, true)
     experts(true)
     router2048()
     router2048_warp()
+    top8()
+    paged_cache(true)
+    copy_pages()
     return 0
 }
