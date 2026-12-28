@@ -500,6 +500,126 @@ func matvec(name: str, quant: bool, qkv: bool, gate: bool, four: bool, q4: bool)
     """)
 }
 
+// Match the wide FP32 Q4 decode reduction. A lane owns 32 columns,
+// combining four ordered dot products before applying one group scale.
+// Applying the scale to each word changes rounding at quantizer boundaries.
+func q4_mv32() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_q4_mv32(
+            .param .u64 W, .param .u64 S, .param .u64 X, .param .u64 BIAS,
+            .param .u64 OUT, .param .u32 N, .param .u32 K)
+        .reqntid 128, 1, 1
+        {
+            .reg .pred %done, %valid;
+            .shared .align 16 .f32 tile[1152];
+            .reg .u32 %chunk, %vec, %group, %addr, %shared;
+            .reg .u32 %lane, %r, %n, %k, %j, %cols, %i, %word<4>;
+            .reg .b32 %q;
+            .reg .u64 %w, %s, %x, %bias, %out, %p, %base, %off;
+            .reg .f32 %f<32>, %tmp, %scale, %dot<4>, %sum;
+            mov.u32 %lane, %tid.x;
+            shr.u32 %r, %lane, 5;
+            mov.u32 %j, %ctaid.x;
+            mad.lo.u32 %r, %j, 4, %r;
+            ld.param.u32 %n, [N];
+            setp.lt.u32 %valid, %r, %n;
+            ld.param.u64 %w, [W];
+            ld.param.u64 %s, [S];
+            ld.param.u64 %x, [X];
+            ld.param.u64 %bias, [BIAS];
+            ld.param.u64 %out, [OUT];
+            ld.param.u32 %k, [K];
+            and.b32 %lane, %lane, 31;
+            shr.u32 %cols, %k, 5;
+            mul.wide.u32 %base, %cols, %r;
+            shl.b64 %off, %base, 4;
+            add.u64 %w, %w, %off;
+            shl.b64 %off, %base, 1;
+            add.u64 %s, %s, %off;
+            mov.u32 %i, %lane;
+            mov.f32 %sum, 0f00000000;
+            mov.u32 %shared, tile;
+            mov.u32 %chunk, 0;
+        CHUNK:
+            setp.ge.u32 %done, %chunk, %cols;
+            @%done bra SUM;
+            bar.sync 0;
+            mov.u32 %vec, %tid.x;
+    """)
+    // All four warps stage 1024 activations together. One extra float4
+    // per 32 columns keeps consecutive lanes on different shared banks.
+    // Inactive rows in the last block still participate in both barriers.
+    for pass in 0..2 {
+        if pass != 0 { line("    add.u32 %vec, %vec, 128;") }
+        line("""
+                shr.u32 %group, %vec, 3;
+                add.u32 %addr, %vec, %group;
+                mad.lo.u32 %addr, %addr, 16, %shared;
+                add.u32 %group, %chunk, %group;
+                setp.lt.u32 %done, %group, %cols;
+                mad.wide.u32 %p, %vec, 16, %x;
+                @%done ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%p];
+                @%done st.shared.v4.f32 [%addr], {%f0,%f1,%f2,%f3};
+        """)
+    }
+    line("""
+            bar.sync 0;
+            setp.ge.u32 %done, %i, %cols;
+            @%done bra NEXT;
+            @!%valid bra NEXT;
+            mad.wide.u32 %p, %i, 16, %w;
+            ld.global.v4.u32 {%word0,%word1,%word2,%word3}, [%p];
+            shr.u32 %j, %i, 1;
+            mad.wide.u32 %p, %j, 4, %s;
+            ld.global.f32 %scale, [%p];
+            mad.lo.u32 %addr, %lane, 144, %shared;
+    """)
+    for j in 0..8 {
+        let offset = j * 4
+        println("    ld.shared.v4.f32 {}%f{},%f{},%f{},%f{}{}, [%addr+{}];", "{", offset, offset+1, offset+2, offset+3, "}", offset*4)
+    }
+    // At 2^23 successive FP32 mantissas represent successive integers.
+    // Subtract 2^23 + 8 to center the unsigned nibble exactly.
+    for j in 0..8 {
+        for w in 0..4 {
+            println("    shr.u32 %q, %word{}, {};", w, j*4)
+            line("    lop3.b32 %q, %q, 15, 0x4b000000, 0xea;")
+            line("    sub.rn.f32 %tmp, %q, 0f4b000008;")
+            if j == 0 {
+                println("    mul.rn.f32 %dot{}, %tmp, %f{};", w, w*8)
+            } else {
+                println("    fma.rn.f32 %dot{}, %tmp, %f{}, %dot{};", w, w*8+j, w)
+            }
+        }
+    }
+    line("""
+            add.rn.f32 %dot0, %dot0, %dot1;
+            add.rn.f32 %dot0, %dot0, %dot2;
+            add.rn.f32 %dot0, %dot0, %dot3;
+            fma.rn.f32 %sum, %dot0, %scale, %sum;
+        NEXT:
+            add.u32 %chunk, %chunk, 32;
+            add.u64 %x, %x, 4096;
+            add.u32 %i, %i, 32;
+            bra CHUNK;
+        SUM:
+            @!%valid ret;
+    """)
+    reduce("sum", "add.rn")
+    line("""
+            setp.ne.u32 %done, %lane, 0;
+            @%done ret;
+            setp.ne.u64 %done, %bias, 0;
+            mad.wide.u32 %p, %r, 4, %bias;
+            @%done ld.global.f32 %tmp, [%p];
+            @%done add.rn.f32 %sum, %sum, %tmp;
+            mad.wide.u32 %p, %r, 4, %out;
+            st.global.f32 [%p], %sum;
+            ret;
+        }
+    """)
+}
+
 func main() -> i32 uses /io/stdout:wo {
     line(".version 6.4")
     line(".target sm_75")
@@ -510,6 +630,7 @@ func main() -> i32 uses /io/stdout:wo {
         matvec("dp4a", true, false, false, false, true)
         matvec("qkv_dp4a", true, true, false, false, true)
         matvec("gate_dp4a", true, false, true, false, true)
+        q4_mv32()
         return 0
     }
     if os.argc() != 1 { return 2 }

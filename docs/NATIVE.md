@@ -309,6 +309,14 @@ take `K/64` floats. Corrections take `K/32` floats, each eight times the
 sum of the original 32 activations. Use `kd_q4_quant` or `kd_q4_add_norm`
 to populate them before the Q4 projection, QKV or SwiGLU call.
 
+**Q4 with FP32 activations** uses `kd_q4_mv32` from the same Q4 module.
+Pass packed weights, FP32 scales, FP32 input, optional FP32 bias, FP32
+output, row count `N` and column count `K`. Use positive 32-bit counts
+and a multiple of 64 columns. Align weights and input to 16 bytes and
+use one scale per 64 columns per row. Launch 128 threads and `ceil(N/4)`
+blocks. A lane adds four eight-column dot products before applying the
+scale. This matches the wide CUDA reduction order during decode.
+
 **Short prompts and batches** use `kd_rows_FORMAT_BATCH` with the same
 parameters as Tensor Core prefill plus a trailing positive group size.
 Use a null scale pointer and group size one for FP32. Launch 128 threads
