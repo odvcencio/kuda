@@ -296,7 +296,7 @@ Keep element counts within signed 32-bit range.
   and one thread per four columns. The width must be divisible by four.
   Align the rows, output and optional bias to 16 bytes. Experts contribute
   in input order. A count of zero returns the bias or zeros.
-- `kd_neucodec_fsq` takes unsigned 16-bit speech codes, aligned
+- `kd_neucodec_fsq` takes unsigned 16-bit speech codes, 16-byte aligned
   row-major weights with eight columns, optional bias, output and output
   width. Launch 128 threads per block across the width, with one frame
   per block in Y. Each thread unpacks all eight levels for one dot product.
@@ -418,6 +418,8 @@ For NeDO v4, launch `nedo_v4_pack_precond` with 128 threads per block
 and one thread per vertex. Pass the input, optional diagonal, current
 direction, log diagonal, three statistics, output, vertex count, history
 length, feature width and RMS epsilon. Use at least `7 + 6 × K` features.
+Allocate `N × F + 2` input floats for `N` vertices and feature width `F`.
+Store the previous scale at `X[N × F + 1]` even for zero history slots.
 The packed history follows the same slot order as `nedo_history`.
 
 **NeDO** uses `nedo_pack` and `nedo_history` with 128 threads per block,
