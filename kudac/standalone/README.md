@@ -248,6 +248,34 @@ program is wrong. Examples are closures, traits, `type` aliases, tuples,
 `4 * 2`, and the forms listed under "Typed errors". For a form that the
 compiler cannot name, the message gives the token at which it stopped.
 
+### Match patterns and lines that start with an operator
+
+A `match` on an integer, on text (`str`) or on bytes (`[]u8`) compares the
+value with each pattern. Patterns joined with `|` are alternatives: the arm
+`1 | 2 => ...` is taken for 1 and for 2, and `"get" | "put" => ...` for
+either text. Text and bytes are compared by content. A pattern in a match on
+text or bytes is a literal or a name.
+
+A pattern of another type than the value stops the build with `KD2015`. A
+match on a struct, an array or an optional stops it with `KD2415`.
+
+A line that starts with a binary operator continues the expression of the
+line before it, as the language specification says:
+
+~~~kuda
+let sum = a
+    + b
+~~~
+
+A line that starts with `*`, a name and an assignment, such as `*p = 7`, is
+a store through a reference. It starts a new statement.
+
+Before this rule the compiler built three wrong programs without a message.
+It read `1 | 2` in a pattern as the number 3. It compared the addresses of
+two texts, so an arm with a text pattern was never taken. It ended the
+statement at the line break, so `sum` above was `a`, and a following line
+such as `- b` was computed and dropped.
+
 ### Read the messages
 
 JSON errors from parsing, semantic checks and verification include a

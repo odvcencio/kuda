@@ -98,6 +98,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `kuda build` in the self-hosted compiler gave three wrong results without a message. Each one now agrees with the Go-based compiler. See "Match patterns and lines that start with an operator" in `kudac/standalone/README.md`.
+  - Alternatives in a `match` on a number: `1 | 2 => 10` was read as the pattern 3, so the arm was taken for 3 and never for 1 or 2.
+  - A `match` on text or bytes compared addresses, so an arm such as `"ab" => 1` was never taken. It now compares the content. The Go-based compiler does not build this form.
+  - A line that starts with a binary operator ended the statement before it: after `let sum = a` and a line `+ b`, `sum` was `a`. The line now continues the expression. A line such as `*p = 7` still starts a statement.
+  - A `match` pattern of another type than the value now stops the build with `KD2015`, and a `match` on a struct, an array or an optional with `KD2415`.
 - `kuda build` in the self-hosted compiler refuses `fail E.Variant` in an untyped `-> !T` function (`KD3210`). It used to store the number of the variant, so the first variant, number 0, returned success. Name the enum in the result type instead: `-> T ! E`. The build also refuses `fail` with text or another value that is not a number.
 - `kuda check` in the self-hosted compiler finds error mistakes that it used to accept:
   - a `match` on an untyped `!T` result that misses a case (`KD3201`),
