@@ -287,9 +287,10 @@ and results except where indicated. Bias pointers may be null.
 
 ### Expert sums, speech, embeddings and Selena textures
 
-Run `kuda run scripts/ptx_readout.kd` to emit fourteen kernels for
-SM 7.5 or later. Pass device pointers before the 32-bit dimensions.
-Keep element counts within signed 32-bit range.
+Use `kuda run scripts/ptx_readout.kd` for expert caching, routing,
+projection and readout on SM 7.5 or later. The module exports 15
+kernels. Pass device pointers before the 32-bit dimensions. Keep
+element counts within signed 32-bit range.
 
 - `kd_expert_sum4` takes expert rows, coefficients, output, optional
   shared-expert bias, width and row count. Use 32 threads per block
@@ -320,6 +321,13 @@ Keep element counts within signed 32-bit range.
   token vectors, FP32 scores, expert count and token count. Use 128
   threads per block with one block per expert in X and token in Y.
   Both inputs have 2048 columns. Store scores in token-major order.
+  Use this four-warp reduction for Eos blocks of up to 16 tokens.
+  Switching reduction order can change scores near a routing tie.
+- `kd_router_bf16_2048_warp` takes the same arguments in the same order
+  and produces the same score layout as `kd_router_bf16_2048`. Align
+  both inputs to 16 bytes. Use 128 threads per block with a grid of
+  `(experts, ceil(tokens / 4))`. One warp computes each score to match
+  the reduction order of the Eos CUDA router for 17 to 31 tokens.
 - `kd_expert_q4` computes two rows per warp. Pass the packed bank, FP32
   input, FP32 output, 32-bit route IDs, row count, column count, expert
   pitch in bytes, input stride in floats, bank capacity and mode.
