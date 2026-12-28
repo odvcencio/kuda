@@ -404,7 +404,7 @@ at least 1e-6, drag in [0, 1] and nonnegative stiffness, time and radii.
 ### Updating existing projects
 
 1. Change imports for the seven application modules to `x.<name>`. Calls using the short name stay the same.
-2. Import `std.collections` for both fixed-capacity and arena-backed collections. The generic `Ring` and `Slab` helpers keep their names. For `Ring64` use `Ring64Init`, `Ring64Push`, and `Ring64Pop`. For `Slab64` use `Slab64Init`, `Slab64Get`, and `Slab64Has`.
+2. Import `std.collections` for both fixed-capacity and arena-backed collections. Use the generic `Ring<T, N>`, `Ring<T>`, `Map<K, V>`, `Set<T>`, `OrderedMap<K, V>`, `ArrayVec<T, N>`, `SmallVec<T, N>`, and `Slab<T>` APIs with receiver methods returning `?T` / `?V`. For `Slab64` use `Slab64Init`, `Slab64Get`, and `Slab64Has`. (Legacy non-generic `Ring64`, `HashMap64`, and `MapU64` have been retired.)
 3. Use `std.math` for the `F32` and `F64` forms of `Clamp`, `Fract`, `Lerp`, `Remap`, `Saturate`, and `Sign`. Keep using `std.sci` for geometry, signal processing, and statistics.
 4. Run `kuda lock` to refresh an existing lockfile. Kuda records embedded modules with paths such as `std://math` and `x://slides` and includes both libraries' imported sources in `stdlib_digest`.
 
