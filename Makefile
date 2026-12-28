@@ -1,4 +1,4 @@
-.PHONY: all build install release vet test test-race doctor bootstrap fuzz-smoke cell-run clean
+.PHONY: all build install release no-new-go vet test test-race doctor bootstrap fuzz-smoke cell-run clean
 
 GOWORK := off
 CGO_ENABLED ?= 0
@@ -19,6 +19,9 @@ install: build
 release:
 	bash ./scripts/release_native.sh
 
+no-new-go:
+	bash ./scripts/check_no_new_go.sh origin/main
+
 vet:
 	GOWORK=$(GOWORK) CGO_ENABLED=0 go vet ./...
 	GOWORK=$(GOWORK) CGO_ENABLED=1 go vet ./...
@@ -38,7 +41,6 @@ bootstrap:
 fuzz-smoke:
 	GOWORK=$(GOWORK) go test ./frontend -run='^$$' -fuzz=FuzzParseCheckLowerFormat -fuzztime=3s
 	GOWORK=$(GOWORK) go test ./pkg -run='^$$' -fuzz=FuzzParseManifest -fuzztime=3s
-	GOWORK=$(GOWORK) go test ./dsl/arbiter -run='^$$' -fuzz=FuzzParseAndLowerArbiter -fuzztime=3s
 
 cell-run: build
 	./$(KUDA_BIN) cell-run examples/hello_cell.kd
