@@ -353,8 +353,34 @@ can fail or compile differently. The full compiler's release checks still
 apply.
 
 The loader orders regular `.kd` files by name and skips `*_test.kd` in
-directories. Pass a test program explicitly to build it. Imported packages must have distinct final names in a program. The bundled modules include `std.text`,
-`std.crypto`, `std.sort` and `x.turboquant`. The native scheduler has
+directories. Pass a test program explicitly to build it. Imported packages
+must have distinct final names in a program.
+
+## Bundled libraries
+
+The compiler includes `std.text`, `std.crypto`, `std.sort` and `x.turboquant`.
+The following libraries load when imported. Both `import std.wire` and
+`import "std/wire"` select the bundled library. A project can use its own
+`wire` package when it does not also import `std.wire`.
+
+- `std.core`, `std.decimal`, `std.http`, `std.json`, `std.math`, `std.math3d`
+- `std.path`, `std.plan9`, `std.sci`, `std.task`, `std.time`, `std.wire`
+- `x.media`, `x.netplay`, `x.slides`, `x.textlayout`, `x.web`
+
+Run a sample of each new library from the unpacked archive.
+
+```sh
+./bin/kuda build -o ./libraries kudac/standalone/testdata/libraries.kd
+./libraries
+```
+
+This smoke test exercises selected functions. Some APIs require language
+features outside the standalone compiler's current subset. In particular,
+`std.collections` and `x.scene3d` are still unavailable.
+
+## Runtime limits
+
+The native scheduler has
 128 fiber slots including the entry fiber. Buffered scalar channels
 accept capacities of 1 through 256. The supported `alt` form is a single
 timeout arm.
