@@ -1,0 +1,341 @@
+// Select a standalone set of entry points from a Kuda source module.
+// Resolve references in the syntax tree so comments and strings stay inert.
+pkg kudac
+
+struct Dependency {
+    Start: usize,
+    End: usize,
+    First: usize,
+    Last: usize,
+    Used: bool,
+}
+
+var imports: [256]Dependency
+
+var import_count: usize
+
+var keep: [4096]bool
+
+var body: [4096]usize
+
+var tables: [64]u32
+
+var table_names: [64]Dependency
+
+var table_count: usize
+
+var reads: [4096]u64
+
+func decl_name(src: []u8, i: u32) -> str {
+    return src[ast_decl_name_start(i) as usize..ast_decl_name_end(i) as usize].as_str()
+}
+
+func index_module(blob: []u8, src: []u8, root: u32, count: u32, all: bool, local: bool) -> bool {
+    var i: u32
+    var name: Dependency
+    var walk = GtsBegin(root)
+    while GtsNext(blob, &mut walk) {
+        if walk.Closing {
+            continue
+        }
+        while i < count && (ast_decl_end(i) as usize) <= walk.Start {
+            i = i + 1
+            name = Dependency.{  }
+        }
+        if i >= count || walk.Start < (ast_decl_start(i) as usize) {
+            continue
+        }
+        let kind = ast_decl_kind(i)
+        let j = i as usize
+        if kind == AST_DECL_IMPORT {
+            if walk.Name == "import_spec" {
+                if import_count >= imports.len {
+                    return false
+                }
+                var end = walk.End
+                if end > walk.Start && src[end - 1] == 59 {
+                    end = end - 1
+                }
+                imports[import_count] = Dependency.{ Start: walk.Start, End: end, Used: all }
+                import_count = import_count + 1
+            }
+            if walk.Name == "identifier" && import_count > 0 {
+                // The final identifier is either the leaf or its explicit alias.
+                imports[import_count - 1].First = walk.Start
+                imports[import_count - 1].Last = walk.End
+            }
+        } else if kind == AST_DECL_FN {
+            keep[j] = all
+            if walk.Name == "block" && body[j] == 0 {
+                body[j] = walk.Start + 1
+            }
+        } else {
+            keep[j] = true
+            if local && kind == AST_DECL_CONST {
+                if walk.Name == "identifier" && name.Last == 0 {
+                    name = Dependency.{ First: walk.Start, Last: walk.End }
+                }
+                if walk.Name == "array_type" {
+                    if name.Last == 0 || table_count >= tables.len {
+                        return false
+                    }
+                    if !src[ast_decl_start(i) as usize..walk.Start].as_str().starts_with("const ") {
+                        return false
+                    }
+                    tables[table_count] = i
+                    table_names[table_count] = name
+                    table_count = table_count + 1
+                }
+            }
+        }
+    }
+    return !walk.Failed
+}
+
+func mark(src: []u8, count: u32, name: str) -> bool {
+    var found = false
+    for i in 0u32..count {
+        if ast_decl_kind(i) == AST_DECL_FN && decl_name(src, i) == name {
+            keep[i as usize] = true
+            found = true
+        }
+    }
+    return found
+}
+
+// Conservative closure. An identifier shared with a field or local binding
+// can retain extra functions but cannot discard a reachable function.
+func resolve(blob: []u8, src: []u8, root: u32, count: u32) -> bool {
+    var changed = true
+    while changed {
+        changed = false
+        var i: u32
+        var walk = GtsBegin(root)
+        while GtsNext(blob, &mut walk) {
+            if walk.Closing || walk.Name != "identifier" {
+                continue
+            }
+            while i < count && (ast_decl_end(i) as usize) <= walk.Start {
+                i = i + 1
+            }
+            if i >= count || !keep[i as usize] || walk.Start < (ast_decl_start(i) as usize) {
+                continue
+            }
+            let name = src[walk.Start..walk.End].as_str()
+            for k in 0..import_count {
+                if src[imports[k].First..imports[k].Last].as_str() == name {
+                    imports[k].Used = true
+                }
+            }
+            for k in 0..table_count {
+                if i != tables[k] && name == src[table_names[k].First..table_names[k].Last].as_str() {
+                    if body[i as usize] == 0 || walk.Start < body[i as usize] {
+                        return false
+                    }
+                    reads[i as usize] = reads[i as usize] | (1u64 << (k as u64))
+                }
+            }
+            for k in 0u32..count {
+                if !keep[k as usize] && ast_decl_kind(k) == AST_DECL_FN && decl_name(src, k) == name {
+                    keep[k as usize] = true
+                    changed = true
+                }
+            }
+        }
+        if walk.Failed {
+            return false
+        }
+    }
+    for k in 0..table_count {
+        keep[tables[k] as usize] = false
+    }
+    for k in 0..import_count {
+        if imports[k].Last == 0 {
+            imports[k].Used = true
+        }
+    }
+    return true
+}
+
+func mapped(path: []u8, from: str, to: str) uses /io/stdout:wo {
+    let n = from.bytes().len
+    if n > 0 && path.as_str().starts_with(from) && (path.len == n || path[n] == 46) {
+        print("{}", to)
+        print(path[n..])
+    } else {
+        print(path)
+    }
+}
+
+var normalized: usize
+
+var original: usize
+
+// ASI only inserts semicolons. Map increasing declaration boundaries back to
+// the raw file, preserving line endings, comments and literals inside bodies.
+func offset(raw: []u8, src: []u8, end: usize) -> usize {
+    while normalized < end && original < raw.len {
+        if src[normalized] != 59 || raw[original] == 59 {
+            original = original + 1
+        }
+        normalized = normalized + 1
+    }
+    return original
+}
+
+func emit_module(raw: []u8, src: []u8, count: u32, from: str, to: str) uses /io/stdout:wo {
+    print("pkg ")
+    mapped(src[g_ast_pkg_start as usize..g_ast_pkg_end as usize], from, to)
+    print("\n")
+    for k in 0..import_count {
+        if imports[k].Used {
+            print("import ")
+            mapped(src[imports[k].Start..imports[k].End], from, to)
+            print("\n")
+        }
+    }
+    for i in 0u32..count {
+        let j = i as usize
+        if !keep[j] {
+            continue
+        }
+        print("\n")
+        var start = offset(raw, src, ast_decl_start(i) as usize)
+        if reads[j] != 0 {
+            let split = offset(raw, src, body[j])
+            print(raw[start..split])
+            for k in 0..table_count {
+                if (reads[j] & (1u64 << (k as u64))) == 0 {
+                    continue
+                }
+                let t = tables[k]
+                print("\n    let")
+                print(src[(ast_decl_start(t) as usize) + 5..ast_decl_end(t) as usize])
+                print("\n")
+            }
+            start = split
+        }
+        let end = offset(raw, src, ast_decl_end(i) as usize)
+        print(raw[start..end])
+        print("\n")
+    }
+}
+
+func module_name(name: str) -> bool {
+    var initial = true
+    for i in 0..name.len {
+        let c = name[i]
+        if c == 46 && !initial {
+            initial = true
+            continue
+        }
+        let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if !letter && c != 95 && (initial || c < 48 || c > 57) {
+            return false
+        }
+        initial = false
+    }
+    return !initial
+}
+
+func self_test(blob: []u8) -> bool {
+    if !module_name("lib.audio") || module_name("lib..audio") || module_name("lib\n") {
+        return false
+    }
+    let raw = b"pkg std.demo\nimport (\n std.core\n std.math as m\n)\nconst nums: [2]u32 = [3, 5]\nfunc unused() -> u32 { return core.Id(0u32) }\nfunc nested(x: usize) -> u32 { return nums[x] }\nfunc middle(x: usize) -> u32 { return nested(x) }\nfunc Select(x: usize) -> u32 {\n    // unused()\n    let scale: f32 = 0.125\n    let s = \"std.core unused\"\n    if m.IsNaNF64(0.0) { return s.len as u32 }\n    return middle(x)\n}\n"
+    let src = asi_normalize(raw)
+    let root = GtsParse(blob, src)
+    if root == 0 {
+        return false
+    }
+    let ar = ast_build(blob, root, src)
+    if !ar.ok || ar.decl_count != 6 || !index_module(blob, src, root, ar.decl_count, false, true) {
+        return false
+    }
+    if table_count != 1 || import_count != 2 || mark(src, ar.decl_count, "Unknown") {
+        return false
+    }
+    if !mark(src, ar.decl_count, "Select") || !resolve(blob, src, root, ar.decl_count) {
+        return false
+    }
+    if imports[0].Used || !imports[1].Used || keep[0] || keep[1] || keep[2] {
+        return false
+    }
+    if reads[3] != 1 || reads[4] != 0 || !keep[3] || !keep[4] || !keep[5] {
+        return false
+    }
+    let start = offset(raw, src, ast_decl_start(5) as usize)
+    let end = offset(raw, src, ast_decl_end(5) as usize)
+    let selected = raw[start..end].as_str()
+    return selected.starts_with("func Select(") && selected.contains("let scale: f32 = 0.125") && end + 1 == raw.len
+}
+
+func main() -> !i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let argc = os.argc()
+    if argc >= 2 && os.argv(1) == "--embed" {
+        return embed_assets(argc)?
+    }
+    if argc < 3 {
+        eprintln(
+            "usage: kuda-pack grammar.gtsv3raw module.kd [--map from to] [--local-tables] [entry ...]",
+        )
+        eprintln("       kuda-pack --embed package key file [key file ...]")
+        return 2
+    }
+    let blob = fs.mmap_ro(os.argv(1))?
+    defer fs.munmap(blob)
+    if argc == 3 && os.argv(2) == "--self-test" {
+        if !self_test(blob) {
+            eprintln("kuda-pack: self-test failed")
+            return 1
+        }
+        return 0
+    }
+    let raw = fs.mmap_ro(os.argv(2))?
+    defer fs.munmap(raw)
+    var arg: usize = 3
+    var from: str = ""
+    var to: str = ""
+    if arg < argc && os.argv(arg) == "--map" {
+        if argc < arg + 3 {
+            return 2
+        }
+        from = os.argv(arg + 1)
+        to = os.argv(arg + 2)
+        if !module_name(from) || !module_name(to) {
+            return 2
+        }
+        arg = arg + 3
+    }
+    let local = arg < argc && os.argv(arg) == "--local-tables"
+    if local {
+        arg = arg + 1
+    }
+    let src = asi_normalize(raw)
+    if asi_overflow() || gtsv3_load(blob) != 0 {
+        return 1
+    }
+    let tree = gtsv3_parse(blob, src)
+    if !tree.ok || tree.error_count != 0 {
+        eprintln("kuda-pack: invalid syntax in {}", os.argv(2))
+        return 1
+    }
+    let ar = ast_build(blob, tree.root, src)
+    if !ar.ok || !ar.has_pkg || !index_module(blob, src, tree.root, ar.decl_count, arg == argc, local) {
+        eprintln("kuda-pack: invalid or oversized module {}", os.argv(2))
+        return 1
+    }
+    while arg < argc {
+        if !mark(src, ar.decl_count, os.argv(arg)) {
+            eprintln("kuda-pack: entry {} missing in {}", os.argv(arg), os.argv(2))
+            return 1
+        }
+        arg = arg + 1
+    }
+    if !resolve(blob, src, tree.root, ar.decl_count) {
+        eprintln("kuda-pack: unsupported dependency in {}", os.argv(2))
+        return 1
+    }
+    emit_module(raw, src, ar.decl_count, from, to)
+    return 0
+}
