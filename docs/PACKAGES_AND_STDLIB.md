@@ -108,6 +108,22 @@ The same method syntax works on `Ring`, `Deque`, `Slab`, `Heap`, `Vec` and
 `SmallVec`. Arena-backed vectors take the arena explicitly, for example
 `v.Push(&mut arena, value)`. The existing function APIs remain available.
 
+### Wrap a phase or take the shortest turn
+
+Import `std.sci` to work with periodic coordinates. For a period of one turn,
+`sci.ModF64(1.75, 1.0)` gives the phase `0.75`. To turn from `0.125` to
+`0.875`, use `sci.RemainderF64(0.875 - 0.125, 1.0)`. The result is
+`-0.25`, a quarter turn backwards.
+
+| Functions | Integer quotient used for the remainder |
+| --- | --- |
+| `ModF32`, `ModF64` | Truncated toward zero. A negative dividend gives a negative or zero result. |
+| `RemainderF32`, `RemainderF64` | Nearest integer, with ties going to the even integer. |
+
+Both operations preserve the dividend's sign on zero. A finite dividend
+passes through unchanged for an infinite divisor. A zero divisor, an
+infinite dividend or either argument being NaN gives NaN.
+
 ### Replaying simulations on Go hosts
 
 Use [`std/sci/detmath`](../std/sci/detmath) when a recorded simulation

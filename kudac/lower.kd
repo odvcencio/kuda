@@ -184,16 +184,10 @@ func lw_bin_op(src: []u8, st: u32, en: u32) -> u32 {
 }
 
 func lw_compound_op(src: []u8, st: u32, en: u32) -> u32 {
-    if ast_src_eq(src, st, en, "+=") { return IR_OP_ADD; }
-    if ast_src_eq(src, st, en, "-=") { return IR_OP_SUB; }
-    if ast_src_eq(src, st, en, "*=") { return IR_OP_MUL; }
-    if ast_src_eq(src, st, en, "/=") { return IR_OP_DIV; }
-    if ast_src_eq(src, st, en, "%=") { return IR_OP_MOD; }
-    if ast_src_eq(src, st, en, "&=") { return IR_OP_AND; }
-    if ast_src_eq(src, st, en, "|=") { return IR_OP_OR; }
-    if ast_src_eq(src, st, en, "^=") { return IR_OP_XOR; }
-    if ast_src_eq(src, st, en, "<<=") { return IR_OP_SHL; }
-    if ast_src_eq(src, st, en, ">>=") { return IR_OP_SHR; }
+    // Only arithmetic, bitwise and shift operators have compound assignments.
+    if en <= st + 1u32 || src[(en - 1u32) as usize] != 61u8 { return 0u32 }
+    let op = lw_bin_op(src, st, en - 1u32)
+    if op >= IR_OP_ADD && op <= IR_OP_SHR { return op }
     return 0u32
 }
 
@@ -457,7 +451,7 @@ func lw_wide_type(signed: bool) -> u32 {
     return mir_add_type(kind, IR_NONE, 16)
 }
 
-func lw_number(src: []u8, n: u32, want: u32) -> u32 {
+func lw_number(src: []u8, n: u32, want: u32, exact_bits: bool) -> u32 {
     var i: u32 = lw_start[n]
     let en: u32 = i + cst_size[n]
     var base: u64 = 10u64
@@ -467,14 +461,29 @@ func lw_number(src: []u8, n: u32, want: u32) -> u32 {
         if b == 120u8 { base = 16u64; i = i + 2u32; }
         if b == 98u8 { base = 2u64; i = i + 2u32; }
     }
+    var limit = 18446744073709551615u64
+    if want == IR_TY_U32 { limit = 4294967295u64 }
+    var digits_ok = false
     let digits = i
     while i < en {
         let c: u8 = src[i as usize]
-        if c >= 48u8 && c <= 57u8 { v = v * base + ((c - 48u8) as u64); }
-        else if base == 16u64 && c >= 97u8 && c <= 102u8 { v = v * base + ((c - 87u8) as u64); }
-        else if base == 16u64 && c >= 65u8 && c <= 70u8 { v = v * base + ((c - 55u8) as u64); }
-        else if c != 95u8 { break; }
+        if c == 95u8 { i = i + 1u32; continue }
+        var digit: u64 = 0u64
+        if c >= 48u8 && c <= 57u8 { digit = (c - 48u8) as u64 }
+        else if base == 16u64 && c >= 97u8 && c <= 102u8 { digit = (c - 87u8) as u64 }
+        else if base == 16u64 && c >= 65u8 && c <= 70u8 { digit = (c - 55u8) as u64 }
+        else { break }
+        // Reject overflow before either accumulation or MIR narrowing loses bits.
+        if exact_bits && v > (limit - digit) / base { return lw_bad() }
+        v = v * base + digit
+        digits_ok = true
         i = i + 1u32
+    }
+    if exact_bits {
+        if !digits_ok { return lw_bad() }
+        if i < en && want == IR_TY_U32 && !ast_src_eq(src, i, en, "u32") { return lw_bad() }
+        if i < en && want == IR_TY_U64 && !ast_src_eq(src, i, en, "u64") { return lw_bad() }
+        return mir_expr_int(want, v as i64)
     }
     var t: u32 = IR_TY_I64
     if lw_host && (cst_sym[n] as u32) == lw_s_unit_literal {
@@ -633,7 +642,7 @@ func lw_type(src: []u8, n: u32, depth: u32) -> u32 {
         let size: u32 = lw_next[lw_first[n]]
         // An unresolved constant must not become a valid empty array.
         var len: i64 = -1i64
-        if (cst_sym[size] as u32) == lw_s_int_literal { len = mir_expr_ival(lw_number(src, size, IR_NONE)); }
+        if (cst_sym[size] as u32) == lw_s_int_literal { len = mir_expr_ival(lw_number(src, size, IR_NONE, false)); }
         else {
             let h: u64 = lw_hash(src, size)
             var i: u32 = 0u32
@@ -860,10 +869,27 @@ func lw_print_fields(base: u32) -> u32 {
     return count
 }
 
+// Only a literal can take its unsigned width from a bit reinterpretation.
+// Expressions, including unary minus, still need the exact operand type.
+func lw_math_arg(src: []u8, n: u32, input: u32, depth: u32) -> u32 {
+    if depth >= 32u32 { return lw_bad() }
+    if input == IR_TY_U32 || input == IR_TY_U64 {
+        if (cst_sym[n] as u32) == lw_s_paren_expr {
+            return lw_math_arg(src, lw_next[lw_first[n]], input, depth + 1u32)
+        }
+        if (cst_sym[n] as u32) == lw_s_int_literal { return lw_number(src, n, input, true) }
+    }
+    return lw_expr(src, n, input, depth)
+}
+
 func lw_call(src: []u8, n: u32, depth: u32, propagate: bool, want: u32) -> u32 {
     if depth >= 32u32 { return lw_bad(); }
     let name: u32 = lw_first[n]
     var ch: u32 = lw_next[lw_next[name]]
+    let name_sym = cst_sym[name] as u32
+    let end_args = lw_last[n]
+    let receiver = lw_first[name]
+    let method = lw_last[name]
     if lw_native && lw_grant_count > 0 {
         if lw_eq(src, name, "delegate") || lw_eq(src, name, "clunk") || lw_eq(src, name, "revoke") ||
            ((cst_sym[name] as u32) == lw_s_field_expr && lw_verb(src, lw_last[name]) != 0 && !lw_eq(src, lw_first[name], "fs")) {
@@ -882,11 +908,11 @@ func lw_call(src: []u8, n: u32, depth: u32, propagate: bool, want: u32) -> u32 {
             lw_condition(mir_expr_unop(IR_TY_BOOL, IR_UOP_NOT, v), IR_STMT_TRAP)
             return mir_expr_int(IR_TY_I32, 0)
         }
-        let method = lw_method(n)
-        if lw_terminal(src, method) && !lw_eq(src, lw_first[name], "simd") {
+        let m_iter = lw_method(n)
+        if lw_terminal(src, m_iter) && !lw_eq(src, lw_first[name], "simd") {
             return lw_iterator(src, n, depth)
         }
-        if lw_eq(src, method, "unwrap_or") {
+        if lw_eq(src, m_iter, "unwrap_or") {
             let pair = lw_expr(src, lw_first[name], IR_NONE, depth + 1)
             let t = mir_ex_ty(pair)
             let present = lw_member(pair, lw_tuple_field(t, 0))
@@ -934,11 +960,10 @@ func lw_call(src: []u8, n: u32, depth: u32, propagate: bool, want: u32) -> u32 {
     }
     // Unary numeric operations use the corresponding WebAssembly opcode
     // as the MIR operator. The native emitters translate it independently.
-    if (cst_sym[name] as u32) == lw_s_field_expr || (cst_sym[name] as u32) == lw_s_scoped_identifier {
-        let method: u32 = lw_last[name]
-        if lw_eq(src, lw_first[name], "math") && (lw_eq(src, method, "min") || lw_eq(src, method, "max") || lw_eq(src, method, "copysign")) {
+    if name_sym == lw_s_field_expr || name_sym == lw_s_scoped_identifier {
+        if lw_eq(src, receiver, "math") && (lw_eq(src, method, "min") || lw_eq(src, method, "max") || lw_eq(src, method, "copysign")) {
             let rhs: u32 = lw_next[lw_next[ch]]
-            if !lw_eq(src, lw_next[ch], ",") || lw_next[rhs] != lw_last[n] { return lw_bad(); }
+            if !lw_eq(src, lw_next[ch], ",") || lw_next[rhs] != end_args { return lw_bad(); }
             let a: u32 = lw_expr(src, ch, IR_NONE, depth + 1u32)
             let ty: u32 = mir_ex_ty(a)
             if !mir_ty_float(ty) { return lw_bad(); }
@@ -954,13 +979,14 @@ func lw_call(src: []u8, n: u32, depth: u32, propagate: bool, want: u32) -> u32 {
             if ty == IR_TY_F64 { code = code + 14u32; }
             return mir_expr_binop(ty, code, x, y)
         }
-        if lw_eq(src, lw_first[name], "math") && ch != lw_last[n] && lw_next[ch] == lw_last[n] {
+        if lw_eq(src, receiver, "math") && ch != end_args && lw_next[ch] == end_args {
             var input: u32 = IR_NONE
             if lw_eq(src, method, "f32_bits") { input = IR_TY_F32; }
             if lw_eq(src, method, "f64_bits") { input = IR_TY_F64; }
             if lw_eq(src, method, "f32_from_bits") { input = IR_TY_U32; }
             if lw_eq(src, method, "f64_from_bits") { input = IR_TY_U64; }
-            let arg: u32 = lw_expr(src, ch, input, depth + 1u32)
+            let arg: u32 = lw_math_arg(src, ch, input, depth + 1u32)
+            if arg == IR_NONE { return IR_NONE }
             let ty: u32 = mir_ex_ty(arg)
             if input != IR_NONE && input != ty { return lw_bad(); }
             if input == IR_TY_F32 { return mir_expr_unop(IR_TY_U32, 188u32, arg); }
@@ -1005,34 +1031,34 @@ func lw_call(src: []u8, n: u32, depth: u32, propagate: bool, want: u32) -> u32 {
             if lw_eq(src, method, "checked_mul") { wrap = IR_OP_CHECK + IR_OP_MUL }
         }
         if wrap != IR_NONE || lw_eq(src, method, "wrapping_neg") {
-            let recv: u32 = lw_expr(src, lw_first[name], IR_NONE, depth + 1u32)
+            let recv: u32 = lw_expr(src, receiver, IR_NONE, depth + 1u32)
             let ty: u32 = mir_ex_ty(recv)
             if mir_ty_float(ty) || mir_ty_aggregate(ty) || ty == IR_TY_BOOL || mir_ty_kind(ty) == IR_TY_GRANT { return lw_bad(); }
             if wrap != IR_NONE && wrap >= IR_OP_SAT && !mir_wide(ty) { return lw_bad() }
-            if wrap == IR_NONE && ch == lw_last[n] { return mir_expr_unop(ty, IR_UOP_NEG, recv); }
-            if wrap == IR_NONE || ch == lw_last[n] || lw_next[ch] != lw_last[n] { return lw_bad(); }
+            if wrap == IR_NONE && ch == end_args { return mir_expr_unop(ty, IR_UOP_NEG, recv); }
+            if wrap == IR_NONE || ch == end_args || lw_next[ch] != end_args { return lw_bad(); }
             let rhs: u32 = lw_expr(src, ch, ty, depth + 1u32)
             if mir_ex_ty(rhs) != ty { return lw_bad(); }
             return mir_expr_binop(ty, wrap, recv, rhs)
         }
     }
-    if ((cst_sym[name] as u32) == lw_s_scoped_identifier || (cst_sym[name] as u32) == lw_s_field_expr) && lw_eq(src, lw_first[name], "str") && lw_eq(src, lw_last[name], "as_bytes") {
+    if (name_sym == lw_s_scoped_identifier || name_sym == lw_s_field_expr) && lw_eq(src, receiver, "str") && lw_eq(src, method, "as_bytes") {
         var after: u32 = lw_next[ch]
         if lw_eq(src, after, ",") { after = lw_next[after]; }
-        if ch == lw_last[n] || after != lw_last[n] { return lw_bad(); }
+        if ch == end_args || after != end_args { return lw_bad(); }
         let x: u32 = lw_expr(src, ch, IR_NONE, depth + 1u32)
         if mir_ty_kind(mir_ex_ty(x)) != IR_TY_STR { return lw_bad(); }
         return lw_cast(x, lw_bytes())
     }
-    if (cst_sym[name] as u32) == lw_s_field_expr && lw_eq(src, lw_last[name], "bytes") && ch == lw_last[n] {
-        let x: u32 = lw_expr(src, lw_first[name], IR_NONE, depth + 1u32)
+    if name_sym == lw_s_field_expr && lw_eq(src, method, "bytes") && ch == end_args {
+        let x: u32 = lw_expr(src, receiver, IR_NONE, depth + 1u32)
         if mir_ty_kind(mir_ex_ty(x)) != IR_TY_STR { return lw_bad(); }
         return lw_cast(x, lw_bytes())
     }
     if lw_host && lw_eq(src, name, "str.slice") {
         let start = lw_next[lw_next[ch]]
         let end = lw_next[lw_next[start]]
-        if lw_next[end] != lw_last[n] { return lw_bad() }
+        if lw_next[end] != end_args { return lw_bad() }
         let obj = lw_expr(src, ch, IR_NONE, depth + 1)
         if mir_ty_kind(mir_ex_ty(obj)) != IR_TY_STR { return lw_bad() }
         let lo = lw_expr(src, start, IR_TY_U64, depth + 1)
@@ -1041,12 +1067,12 @@ func lw_call(src: []u8, n: u32, depth: u32, propagate: bool, want: u32) -> u32 {
         if cut != IR_NONE { ir_ex_rhs[cut] = hi }
         return cut
     }
-    if lw_host && (lw_eq(src, name, "str.from_bytes") || lw_eq(src, lw_last[name], "as_str")) {
+    if lw_host && (lw_eq(src, name, "str.from_bytes") || lw_eq(src, method, "as_str")) {
         var obj = ch
-        if lw_eq(src, lw_last[name], "as_str") {
-            if ch != lw_last[n] { return lw_bad() }
-            obj = lw_first[name]
-        } else if lw_next[ch] != lw_last[n] { return lw_bad() }
+        if lw_eq(src, method, "as_str") {
+            if ch != end_args { return lw_bad() }
+            obj = receiver
+        } else if lw_next[ch] != end_args { return lw_bad() }
         let x = lw_expr(src, obj, IR_NONE, depth + 1)
         if mir_ex_ty(x) != lw_bytes() { return lw_bad() }
         return lw_cast(x, lw_str_type())
@@ -1215,7 +1241,7 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
         return mir_expr_int(IR_TY_U64, mir_field_offset(f) as i64)
     }
     if sym == lw_s_string_literal || (lw_host && (sym == lw_s_byte_string || sym == lw_s_multiline)) { return lw_string(src, n); }
-    if sym == lw_s_int_literal || (lw_host && sym == lw_s_unit_literal) { return lw_number(src, n, want); }
+    if sym == lw_s_int_literal || (lw_host && sym == lw_s_unit_literal) { return lw_number(src, n, want, false); }
     if sym == lw_s_float_literal { return lw_decimal(src, n, want); }
     if sym == lw_s_null_literal {
         if lw_zero_block(want) { return mir_expr_node(IR_EXPR_ZERO, want, IR_NONE, 0u32); }
