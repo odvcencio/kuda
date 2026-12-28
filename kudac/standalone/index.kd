@@ -7,6 +7,7 @@ struct Routine {
     offset: usize,
     result: usize,
     args: usize,
+    firstArg: usize,
     size: usize,     // bytes of the argument block
     direct: bool,    // the result is in rax
     generic: [4]usize,
@@ -14,7 +15,9 @@ struct Routine {
     by: usize,
 }
 var funcs: [32768]Routine
-var formal: [524288]Member
+// Formal slots are dense, including a receiver if present.
+var formal: [131072]Member
+var nformal: usize
 var nfunc: usize
 var currentFn: usize
 var attrStart: usize
@@ -24,19 +27,19 @@ var instanceOf: [32768]usize
 
 func budget(d: usize, start: usize, end: usize) {
     for i in start..end {
-        if tokens[i].word == "stack_bound" && tokens[i+1].word == "(" && tokens[i+2].kind == 2 {
-            decls[d].stackBound = number(tokens[i+2].word)
+        if spelling(i) == "stack_bound" && spelling(i+1) == "(" && tokens[i+2].kind == 2 {
+            decls[d].stackBound = number(spelling(i+2))
         }
-        if tokens[i+1].word != "=" { continue }
-        if tokens[i].word == "stack" {
+        if spelling(i+1) != "=" { continue }
+        if spelling(i) == "stack" {
             decls[d].hasStack = true
-            decls[d].stackLimit = number(tokens[i+2].word)
+            decls[d].stackLimit = number(spelling(i+2))
         }
         if tokens[i].word == "threads" && namespace == root && tokens[end].word == "main" {
             threads = number(tokens[i+2].word)
             if threads < 1 || threads > 64 { errorAt(i,"a thread budget outside 1..64") }
         }
-        if tokens[i].word == "disk_write" { decls[d].diskLimit = number(tokens[i+2].word)+1 }
+        if spelling(i) == "disk_write" { decls[d].diskLimit = number(spelling(i+2))+1 }
     }
 }
 // The declarations are read in order, so a later one is not in the table yet.
@@ -69,13 +72,11 @@ func constAtom() -> usize {
     if take("false") { return 0 }
     if tokens[pos].kind == 1 {
         let at = pos
-        let name = word()
-        let other = lookup(namespace,name)
-        if other == constSelf { problem("KD2902 constant refers to itself") }
-        if other == 0 && !declaredLater(name) { problem(join("KD2002 undefined name: ",name,"")) }
-        if other == 0 || decls[other].kind != Constant { problem(Computed) }
-        pos = at+1
-        return decls[other].address
+        let other = qualified(namespace,ident())
+        if other == constSelf { errorAt(at,"KD2902 constant refers to itself") }
+        if other == 0 { errorAt(at,join("KD2002 undefined name: ",spelling(at),"")) }
+        if decls[other].kind != Constant || decls[other].initial == 0 { errorAt(at,Computed) }
+        return initializer(other)
     }
     problem(Computed)
     return 0
@@ -255,69 +256,155 @@ func scanDecl() {
         if take("=") {
             decls[d].initial = pos
             if k == Constant {
-                if !is("-") && (tokens[pos].kind == 3 || tokens[pos].kind == 4) {
-                    pos = pos+1
-                } else {
-                    constSelf = d
-                    decls[d].address = constExpr(1)
-                    constSelf = 0
-                    if is("as") || (tokens[pos].kind == 0 && word() != "" && !is(";") && !is(",") && !is(")") && !is("@")) { problem(Computed) }
+                if !is("-") && (tokens[pos].kind == 3 || tokens[pos].kind == 4) { pos = pos+1 }
+                else {
+                    var depth: usize = 0
+                    while true {
+                        let tk = tokens[pos].kind
+                        let w = word()
+                        if tk == 0 && (w == "(" || w == "[") { depth = depth+1; pos = pos+1; continue }
+                        if tk == 0 && (w == ")" || w == "]") {
+                            if depth == 0 { break }
+                            depth = depth-1
+                            pos = pos+1
+                            continue
+                        }
+                        if depth == 0 && (w == "" || (tk == 0 && (w == ";" || w == "," || w == "@" || w == "}"))) { break }
+                        if depth == 0 && tk != 0 && pos > decls[d].initial && tokens[pos].line != tokens[pos-1].line {
+                            let pw = tokens[pos-1].word
+                            let pk = tokens[pos-1].kind
+                            if pk != 0 || pw == ")" || pw == "]" { break }
+                        }
+                        pos = pos+1
+                    }
                 }
             } else {
-                let negative = take("-")
-                if tokens[pos].kind == 2 {
-                    let val = number(word())
-                    decls[d].address = val
-                    if negative { decls[d].address = 0-val }
-                } else if is("true") { decls[d].address = 1 }
-                else if !is("false") && tokens[pos].kind != 3 && tokens[pos].kind != 4 {
-                    let other = lookup(namespace,word())
-                    if other == d { problem("KD2902 constant refers to itself") }
-                    if other == 0 && tokens[pos].kind == 1 && !declaredLater(word()) { problem(join("KD2002 undefined name: ",word(),"")) }
-                    if decls[other].kind != Constant { problem(Computed) }
-                    decls[d].address = decls[other].address
-                    if negative { decls[d].address = 0-decls[d].address }
+                take("-")
+                if tokens[pos].kind == 3 || tokens[pos].kind == 4 { pos = pos+1 }
+                else {
+                    while true {
+                        if tokens[pos].kind == 2 { pos = pos+1 }
+                        else {
+                            ident()
+                            if take(".") { ident() }
+                        }
+                        if !take("+") && !take("-") { break }
+                    }
                 }
-                pos = pos+1
-                while is("+") || is("-") {
-                    let subtract = is("-")
-                    pos = pos+1
-                    if tokens[pos].kind != 2 { problem(Computed) }
-                    let term = number(word())
-                    if subtract { decls[d].address = decls[d].address-term }
-                    else { decls[d].address = decls[d].address+term }
-                    pos = pos+1
-                }
-                // An operator that follows the literal. The last token of a file is empty.
                 if is("as") || (tokens[pos].kind == 0 && word() != "" && !is(";") && !is(",") && !is(")") && !is("@")) { problem(Computed) }
             }
+            decls[d].body = pos
         }
         if !group { break }
     }
 }
 
-// Text, bytes and float values do not fit the integer a declaration stores,
-// so they are compiled from the initializer where they are needed.
-func compiled(t: usize) -> bool { return view(t) || floating(t) }
-func inferredType(d: usize) -> usize {
-    var at = decls[d].initial
-    if at == 0 { return U64 }
-    if tokens[at].word == "-" { at = at+1 }
-    let k = tokens[at].kind
-    if k == 3 { return String }
-    if k == 4 { return compound(View,Byte,0) }
-    if k == 2 {
-        number(tokens[at].word)
-        if literalType == 0 && decimalScale > 0 { return F64 }
-        if floating(literalType) { return literalType }
-        return U64
-    }
-    if k == 1 && tokens[at].word != "true" && tokens[at].word != "false" {
-        let other = lookup(decls[d].ns,tokens[at].word)
-        if other != 0 && other < d && decls[other].kind == Constant && compiled(decls[other].ty) { return decls[other].ty }
-    }
-    return U64
+// Imported constants may occur after their users in source order. Evaluate
+// initializers before laying out array lengths or reserving global storage.
+var initializerState: [32768]u8
+func floatInitializer(bits: usize, src: usize, dst: usize) -> usize {
+    if src == dst { return bits }
+    if src == F32 { return math.f64_bits(math.f32_from_bits(bits as u32) as f64) as usize }
+    if src == F64 { return math.f32_bits(math.f64_from_bits(bits as u64) as f32) as usize }
+    if dst == F32 { return math.f32_bits((bits as i64) as f32) as usize }
+    return math.f64_bits((bits as i64) as f64) as usize
 }
+func initializer(d: usize) -> usize {
+    if initializerState[d] == 2 { return decls[d].address }
+    if initializerState[d] == 1 { errorAt(decls[d].name,"KD2902 cyclic constant initializer") }
+    initializerState[d] = 1
+    let saved = pos
+    let ns = namespace
+    namespace = decls[d].ns
+    var t: usize = 0
+    pos = decls[d].start
+    if take(":") { t = readType() }
+    pos = decls[d].initial
+    var v: usize = 0
+    if decls[d].kind == Constant && !floating(t) && tokens[decls[d].initial].kind != 3 && tokens[decls[d].initial].kind != 4 {
+        var complex = false
+        for i in decls[d].initial..decls[d].body {
+            let w = tokens[i].word
+            if tokens[i].kind == 0 && w != "+" && w != "-" { complex = true }
+        }
+        if complex {
+            constSelf = d
+            v = constExpr(1)
+            constSelf = 0
+            if pos != decls[d].body { problem(Computed) }
+            decls[d].address = v
+            if t == 0 { t = I64 }
+            decls[d].ty = t
+            initializerState[d] = 2
+            pos = saved
+            namespace = ns
+            return v
+        }
+    }
+    while pos < decls[d].body {
+        let firstTerm = pos == decls[d].initial
+        let subtract = take("-")
+        if !subtract { take("+") }
+        var term: usize = 0
+        var from: usize = 0
+        if tokens[pos].kind == 2 {
+            term = numberAs(word(),t)
+            from = literalType
+            pos = pos+1
+        }
+        else if tokens[pos].kind == 3 || tokens[pos].kind == 4 {
+            if t == 0 {
+                if tokens[pos].kind == 3 { t = String }
+                else { t = sliceType(Byte,false) }
+            }
+            pos = pos+1
+        }
+        else if take("true") { term = 1 }
+        else if !take("false") {
+            let at = pos
+            let other = qualified(namespace,ident())
+            if other == 0 { errorAt(at,join("KD2002 undefined name: ",spelling(at),"")) }
+            if other == d { errorAt(at,"KD2902 constant refers to itself") }
+            if decls[other].kind != Constant || decls[other].initial == 0 {
+                errorAt(at,"expected numeric or boolean constant")
+            }
+            term = initializer(other)
+            from = decls[other].ty
+            if view(from) {
+                if !firstTerm || subtract || pos != decls[d].body { errorAt(at,Computed) }
+                if t == 0 { t = from }
+            }
+        }
+        if t == 0 && floating(from) {
+            t = from
+            if !firstTerm { v = floatInitializer(v,0,t) }
+        }
+        if floating(t) {
+            term = floatInitializer(term,from,t)
+            if subtract {
+                if t == F32 { term = term ^ 0x80000000 }
+                else { term = term ^ 0x8000000000000000 }
+            }
+            // Do not add the first term to +0.0: that loses negative zero.
+            if firstTerm { v = term }
+            else if t == F32 {
+                v = math.f32_bits(math.f32_from_bits(v as u32)+math.f32_from_bits(term as u32)) as usize
+            } else {
+                v = math.f64_bits(math.f64_from_bits(v as u64)+math.f64_from_bits(term as u64)) as usize
+            }
+        } else {
+            if floating(from) { problem("floating-point initializer requires a floating-point type") }
+            if subtract { v = v-term } else { v = v+term }
+        }
+    }
+    decls[d].ty = t
+    decls[d].address = v
+    initializerState[d] = 2
+    pos = saved
+    namespace = ns
+    return v
+}
+func compiled(t: usize) -> bool { return view(t) }
 func constantValue(d: usize) -> usize {
     let t = decls[d].ty
     let resume = pos
@@ -339,14 +426,20 @@ func declarations() {
         while pos < last[u] { scanDecl() }
     }
     for d in 1..ndecl+1 {
+        if (decls[d].kind == Global || decls[d].kind == Constant) && decls[d].initial != 0 {
+            initializer(d)
+        }
+    }
+    for d in 1..ndecl+1 {
         namespace = decls[d].ns
         let k = decls[d].kind
+        if k == Alias { aliased(d) }
         if k == Record && decls[d].start == 0 { layout(d,decls[d].ty) }
         if k == Global || k == Constant {
             pos = decls[d].start
-            var t = U64
+            var t = decls[d].ty
+            if t == 0 { t = U64 }
             if take(":") { t = readType() }
-            else { t = inferredType(d) }
             decls[d].ty = t
             if k == Global {
                 let init = decls[d].initial
@@ -376,8 +469,10 @@ func formals(f: usize) {
     need("(")
     while !take(")") {
         take("mut")
-        let id = f*16+funcs[f].args
         if funcs[f].args >= 16 { problem("a function with more than 16 parameters") }
+        if nformal >= formal.len { full(pos,nformal,"parameters") }
+        let id = nformal
+        nformal = nformal+1
         formal[id].name = pos
         ident()
         need(":")
@@ -409,6 +504,7 @@ func instance(d: usize, args: [4]usize) -> usize {
     let f = nfunc
     if plain { instanceOf[d] = f }
     funcs[f].decl = d
+    funcs[f].firstArg = nformal
     funcs[f].generic = args
     funcs[f].from = at
     funcs[f].by = currentFn
