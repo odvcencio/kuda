@@ -61,10 +61,37 @@ func mount(mut args: []mut str, at: usize, from: str, to: str) -> usize {
     args[at+2] = to
     return at+3
 }
+// Bind the exact library inputs, excluding generated parser tables
+// and sources already covered by the standalone directory.
+var inputs: [64]str
+var inputCount: usize
+func readInputs() ! uses /fs:ro {
+    arena files(16384) {
+        let data = fs.read_file(files,manifest)?
+        var i: usize = 0
+        while i < data.len {
+            var start = i
+            while i < data.len && data[i] > 32 {
+                if data[i] == 61 { start = i+1 }
+                i = i+1
+            }
+            if i > start {
+                let file = data[start..i].as_str()
+                if !file.starts_with("kudac/standalone/") && file != "grammar/kuda.gtsv3raw" {
+                    if inputCount == inputs.len { fail 28 }
+                    inputs[inputCount] = cat(file,"")
+                    inputCount = inputCount+1
+                }
+            }
+            i = i+1
+        }
+    }
+}
+
 func stage(seed: str, name: str, source: bool, edit: bool, db: str) -> str uses /proc:exec, /io/stderr:wo, /io/stdout:wo {
     let dir = cat(output,name)
     mkdir(dir)
-    var args: [96]str
+    var args: [224]str
     args[0] = "bwrap"
     args[1] = "--die-with-parent"
     args[2] = "--unshare-net"
@@ -81,8 +108,7 @@ func stage(seed: str, name: str, source: bool, edit: bool, db: str) -> str uses 
         n = mount(args,n,src,target)
         if edit { n = mount(args,n,cat(output,"/edited.kd"),"/kudac/standalone/packages.kd") }
         if source {
-            var files: [5]str = ["emit/native/linux.kd","stdlib/text.kd","stdlib/crypto.kd","stdlib/sort.kd","x/turboquant.kd"]
-            for i in 0..files.len { n = mount(args,n,files[i],cat("/",files[i])) }
+            for i in 0..inputCount { n = mount(args,n,inputs[i],cat("/",inputs[i])) }
         }
     }
     args[n] = "--bind"
@@ -114,11 +140,128 @@ func reject(seed: str, file: str, source: str, why: str) ! uses /fs:rw, /proc:ex
     assert(status == 2 && !fs.exists(bad))
     assert(str.contains(str.from_bytes(captured[0..size]),why))
 }
+func diagnostic(seed: str, command: str, file: str, source: str, want: i32, marker: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let path = cat(output,file)
+    save(path,source.bytes())?
+    var args: [6]str = ["-i","PATH=",seed,command,"--json",path]
+    var size: usize
+    let status = proc.run("/usr/bin/env",args,b"",captured,&mut size,5000)?
+    let response = str.from_bytes(captured[0..size])
+    if status != want || !str.contains(response,marker) {
+        eprintln("{} {} returned {} (expected {} and {}): {}",command,file,status,want,marker,response)
+        fail 22
+    }
+}
+
+func manifestCase(seed: str, name: str, allow: str, source: str, want: i32, marker: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let dir = cat(output,name)
+    mkdir(dir)
+    let app = cat(dir,"/app")
+    mkdir(app)
+    let header = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[capabilities]\nallow = "
+    save(cat(dir,"/kuda.toml"),cat(header,cat(allow,"\n")).bytes())?
+    save(cat(app,"/main.kd"),source.bytes())?
+    var size: usize
+    var inspect: [2]str = ["pkg",dir]
+    let status = proc.run(seed,inspect,b"",captured,&mut size,5000)?
+    let response = str.from_bytes(captured[0..size])
+    if status != want || !str.contains(response,marker) {
+        eprintln("{} {} returned {} (expected {} and {}): {}","pkg",name,status,want,marker,response)
+        fail 22
+    }
+    let exe = cat(dir,"/exe")
+    var build: [4]str = ["build","-o",exe,app]
+    let rc = proc.run(seed,build,b"",captured,&mut size,5000)?
+    if want == 0 { assert(rc == 0 && fs.exists(exe)) }
+    else { assert(rc == 2 && !fs.exists(exe) && str.contains(str.from_bytes(captured[0..size]),marker)) }
+}
+
+// Edit only a scratch copy. A change to grammar source must affect
+// acceptance, and an ambiguous grammar must not produce a table.
+func substitute(path: str, dest: str, old: str, replacement: str) ! uses /fs:rw {
+    arena files(131072) {
+        let data = fs.read_file(files,path)?
+        var i: usize = 0
+        var n: usize = 0
+        var matches: usize = 0
+        while i < data.len {
+            if i+old.len <= data.len && data[i..i+old.len].as_str() == old {
+                for _, c in replacement { captured[n] = c; n = n+1 }
+                i = i+old.len
+                matches = matches+1
+            } else {
+                captured[n] = data[i]
+                n = n+1
+                i = i+1
+            }
+        }
+        if matches == 0 { fail 22 }
+        save(dest,captured[0..n])?
+    }
+}
+
+func checkGrammar(seed: str, next: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let rules = "grammar/kuda.rules"
+    let firstTable = cat(output,"/one.raw")
+    let nextTable = cat(output,"/two.raw")
+    var makeTable: [6]str = ["-i","PATH=",seed,"grammar",rules,firstTable]
+    run(makeTable)
+    assert(str.contains(line(),"conflicts=0"))
+    makeTable[2] = next
+    makeTable[5] = nextTable
+    run(makeTable)
+    compare(firstTable,nextTable)
+    let changed = cat(output,"/new.rules")
+    substitute(rules,changed,"pkg_decl - \"pkg\"","pkg_decl - \"package\"")?
+    let table = cat(output,"/new.raw")
+    makeTable[4] = changed
+    makeTable[5] = table
+    run(makeTable)
+    let sample = cat(output,"/new.kd")
+    save(sample,b"package demo\nfunc main() {}\n")?
+    var check: [5]str = [next,"check","--json",sample,table]
+    run(check)
+    check[4] = firstTable
+    var n: usize
+    let status = proc.run("/usr/bin/env",check,b"",captured,&mut n,5000)?
+    assert(status == 1 && str.contains(captured[0..n].as_str(),"KD1001"))
+    let bad = cat(output,"/conflict.rules")
+    substitute(rules,bad,"_var_ident 0R","_var_ident -")?
+    makeTable[4] = bad
+    makeTable[5] = cat(output,"/conflict.raw")
+    let rejected = proc.run("/usr/bin/env",makeTable,b"",captured,&mut n,5000)?
+    assert(rejected != 0 && !fs.exists(makeTable[5]) && str.contains(captured[0..n].as_str(),"unresolved grammar conflicts"))
+}
+
+func checkHandles(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    diagnostic(seed,"check","/KD4210_unknown_verb.kd","pkg app\ncapability Bad {\n    teleport(dst: []mut u8) -> !usize\n}\n",1,"KD4210")?
+    diagnostic(seed,"check","/KD4210_bad_read_sig.kd","pkg app\ncapability Bad {\n    read(x: i32) -> !usize\n}\n",1,"KD4210")?
+    diagnostic(seed,"check","/KD4211_missing_entry.kd","pkg app\ncapability ReadSamples {\n    read(dst: []mut u8) -> !usize\n}\ncap Samples at \"/samples\" {\n    file \"pcm\": ro u8,\n}\n@entry(\"nope\")\nimpl ReadSamples for Samples {}\n",1,"KD4211")?
+    diagnostic(seed,"check","/KD4211_mode_insufficient.kd","pkg app\ncapability WriteSamples {\n    write(src: []u8) -> !usize\n}\ncap Samples at \"/samples\" {\n    file \"pcm\": ro u8,\n}\n@entry(\"pcm\")\nimpl WriteSamples for Samples {}\n",1,"KD4211")?
+    diagnostic(seed,"check","/KD4212_delegate_widens_mode.kd","pkg app\ncapability ReadSamples {\n    read(dst: []mut u8) -> !usize\n}\ncapability WriteSamples {\n    write(src: []u8) -> !usize\n}\ncap Samples at \"/samples\" {\n    file \"pcm\": rw u8,\n}\n@entry(\"pcm\")\nimpl ReadSamples for Samples {}\n@entry(\"pcm\")\nimpl WriteSamples for Samples {}\nfunc bad() ! uses /samples/pcm:rw {\n    let r = Samples_open_pcm_as_ReadSamples()?;\n    let w: Grant<Samples, WriteSamples> = delegate(&r)?;\n    clunk(w);\n    clunk(r);\n}\n",1,"KD4212")?
+    diagnostic(seed,"check","/KD4214_use_after_revoke.kd","pkg app\ncapability ReadSamples {\n    read(dst: []mut u8) -> !usize\n}\ncap Samples at \"/samples\" {\n    file \"pcm\": ro u8,\n}\n@entry(\"pcm\")\nimpl ReadSamples for Samples {}\nfunc bad(dst: []mut u8) -> !usize uses /samples/pcm:ro {\n    let g = Samples_open_pcm_as_ReadSamples()?;\n    revoke(&g);\n    let n = g.read(dst)?;\n    clunk(g);\n    return n;\n}\n",1,"KD4214")?
+    diagnostic(seed,"check","/KD3003_unconsumed_grant.kd","pkg app\ncapability ReadSamples {\n    read(dst: []mut u8) -> !usize\n}\ncap Samples at \"/samples\" {\n    file \"pcm\": ro u8,\n}\n@entry(\"pcm\")\nimpl ReadSamples for Samples {}\nfunc leak() ! uses /samples/pcm:ro {\n    let g = Samples_open_pcm_as_ReadSamples()?;\n}\n",1,"KD3003")?
+    diagnostic(seed,"check","/KD7004_path_too_deep.kd","pkg app\ncapability ReadSamples {\n    read(dst: []mut u8) -> !usize\n}\ncap Deep at \"/a/b/c/d\" {\n    file \"pcm\": ro u8,\n}\n@entry(\"pcm\")\nimpl ReadSamples for Deep {}\n",1,"KD7004")?
+    diagnostic(seed,"check","/cap-valid.kd","pkg p\ncapability Read { read(dst: []mut u8) -> !usize }\ncap Device at \"/dev\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl Read for Device {}\nfunc valid() ! uses /dev/pcm:ro { let g = Device_open_pcm_as_Read()?; clunk(g) }",0,"\"ok\":true")?
+    diagnostic(seed,"check","/cap-wrong-token.kd","pkg p\nstruct mutu8 { x: u8 }\ncapability Read { read(dst: []mutu8) -> !usize }\ncap Device at \"/dev\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl Read for Device {}\n",1,"KD4210")?
+    diagnostic(seed,"check","/cap-duplicate.kd","pkg p\ncapability Read { read(dst: []mut u8) -> !usize }\ncap Device at \"/dev\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl Read for Device {}\nimpl Read for Device {}",1,"KD4211")?
+    diagnostic(seed,"check","/cap-escape.kd","pkg p\ncapability Read { read(dst: []mut u8) -> !usize }\ncap Device at \"/dev/../a\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl Read for Device {}\n",1,"KD4215")?
+    diagnostic(seed,"check","/cap-comments.kd","pkg p\ncapability Read { read(dst: []mut /* view */ u8) -> !usize }\ncap Device at \"/dev\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl Read for Device {}\n",0,"\"ok\":true")?
+    diagnostic(seed,"check","/fid-defer.kd","pkg p\nfunc test() uses /fs:ro { let fd: Fid = plan9.open(\"/fs/a\",0); defer plan9.clunk(fd) }",0,"\"ok\":true")?
+    diagnostic(seed,"check","/fid-return.kd","pkg p\nfunc test() -> Fid uses /fs:ro { let fd: Fid = plan9.open(\"/fs/a\",0); return fd }",0,"\"ok\":true")?
+    diagnostic(seed,"check","/fid-double.kd","pkg p\nfunc test() uses /fs:ro { let fd: Fid = plan9.open(\"/fs/a\",0); plan9.clunk(fd); plan9.clunk(fd) }",1,"KD3004")?
+    diagnostic(seed,"check","/fid-nested.kd","pkg p\nfunc test() uses /fs:ro { let fd: Fid = plan9.open(\"/fs/a\",0); if false { plan9.clunk(fd) } }",1,"KD3003")?
+    diagnostic(seed,"check","/fid-shadow.kd","pkg p\nfunc test() uses /fs:ro { let fd: Fid = plan9.open(\"/fs/a\",0); if true { let fd: Fid = plan9.open(\"/fs/b\",0); plan9.clunk(fd) } }",1,"KD3003")?
+    diagnostic(seed,"check","/fid-leak.kd","pkg p\nfunc test() uses /fs:ro { let fd: Fid = plan9.open(\"/fs/a\",0); }",1,"KD3003")?
+    diagnostic(seed,"check","/fid-defer-close.kd","pkg p\nfunc test() uses /fs:ro { let fd: Fid = plan9.open(\"/fs/a\",0); defer plan9.clunk(fd); plan9.clunk(fd) }",1,"KD3004")?
+}
+
 func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if os.argc() < 3 || os.argc() > 4 {
         eprintln("usage: selfhost_native seed-elf new-output-directory [deltadb-root]")
         fail 2
     }
+    readInputs()?
     output = os.argv(2)
     mkdir(output)
     // Start with the seed's embedded library to allow a previous release
@@ -129,13 +272,13 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let four = stage(three,"/four",false,false,"")
     compare(two,three)
     compare(three,four)
-    var edit: [3]str = ["sed","s/kuda native bootstrap compiler/kuda changed-source probe/","kudac/standalone/packages.kd"]
-    run(edit)
-    save(cat(output,"/edited.kd"),captured[0..used])?
+    checkGrammar(two,four)?
+    checkHandles(four)?
+    substitute("kudac/standalone/packages.kd",cat(output,"/edited.kd"),"kuda 0.15.0-selfhost","kuda changed-source probe")?
     let changed = stage(four,"/changed",false,true,"")
     var version: [2]str = [changed,"version"]
     run(version)
-    assert(line() == "kuda changed-source probe (linux/amd64)")
+    assert(line() == "kuda changed-source probe (pure-Kuda native compiler, linux/amd64)")
     let test = cat(output,"/probe")
     var build: [5]str = [four,"build","-o",test,"kudac/standalone/testdata/runtime.kd"]
     run(build)
@@ -144,9 +287,85 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     assert(line() == "native runtime ok")
     reject(four,"/private.kd","pkg test\nimport system\nfunc main() {}","private runtime module")?
     reject(four,"/extern.kd","pkg test\nextern \"linux\" func sys();\nfunc main() {}","foreign call outside Linux runtime")?
-    reject(four,"/denied.kd","pkg test\nfunc main() { fs.exists(\"x\") }","missing capability")?
-    reject(four,"/unknown.kd","pkg test\nfunc main() { unknown() }","unresolved name")?
+    reject(four,"/denied.kd","pkg test\nfunc main() { fs.exists(\"x\") }","KD4201")?
+    reject(four,"/unknown.kd","pkg test\nfunc main() { unknown() }","KD2002")?
+    reject(four,"/stdin.kd","pkg p\nfunc main() { arena a(16) { let data = io.read_stdin(a) } }","missing capability")?
+    var check: [4]str = [four,"check","--json",src]
+    run(check)
+    assert(str.contains(line(),"\"ok\":true"))
+    let pkgDir = cat(output,"/siblings")
+    mkdir(pkgDir)
+    save(cat(pkgDir,"/a.kd"),b"pkg p\nfunc f(s: Shared) -> i32 { return s.v }\n")?
+    save(cat(pkgDir,"/b.kd"),b"pkg p\nstruct Shared { v: i32, }\n")?
+    check[3] = pkgDir
+    run(check)
+    assert(str.contains(line(),"\"ok\":true"))
+    check[1] = "verify"
+    run(check)
+    assert(str.contains(line(),"\"sources\":[") && str.contains(line(),"b.kd"))
+    check[1] = "check"
+    save(cat(pkgDir,"/c.kd"),b"pkg p\nstruct Shared { other: u8, }\n")?
+    var size: usize
+    let rc = proc.run("/usr/bin/env",check,b"",captured,&mut size,5000)?
+    assert(rc == 1 && str.contains(str.from_bytes(captured[0..size]),"KD2001"))
+    diagnostic(four,"check","/parse.kd","pkg p\nfunc bad( {",1,"KD1001")?
+    diagnostic(four,"check","/suffix.kd","pkg p\nfunc main() {} $bad",1,"KD1001")?
+    diagnostic(four,"check","/unclosed.kd","pkg p\nfunc main() {} \"open",1,"KD1001")?
+    diagnostic(four,"check","/adjacent.kd","pkg p\nstruct Link<T> { val: T, next: Idx<Link<T>> }\n@atomic_step\nfunc halve(n: usize) -> usize { return n >> 1 }",0,"\"ok\":true")?
+    diagnostic(four,"check","/asi.kd","pkg p\nstruct R { v: i32, }\nfunc f(r: ?R) -> i32 {\n return (r ?? R.{ v: 0 }).v\n}\n",0,"\"ok\":true")?
+    diagnostic(four,"verify","/badIndex.kd","pkg p\nfunc f(s: []u8) -> u8 {\n return s[0]\n}",1,"\"offsets\":[38]")?
+    diagnostic(four,"verify","/guarded.kd","pkg p\nfunc f(s: []u8) -> !u8 {\n if s.len == 0 || s[0] == 1 { fail 22 }\n return s[0]\n}",0,"\"ok\":true")?
+    diagnostic(four,"verify","/path-checked.kd","pkg p\nfunc first(s: []u8) -> !u8 { let n = wrap(s)?; return s[0] }\nfunc wrap(s: []u8) -> !usize { let size = valid(s)?; return size }\nfunc valid(x: []u8) -> !usize { if x.len != 56 { fail 22 } return x.len }\n",0,"\"ok\":true")?
+    diagnostic(four,"verify","/path-discard.kd","pkg p\nfunc first(s: []u8) -> !u8 { let n = valid(s); return s[0] }\nfunc valid(x: []u8) -> !usize { if x.len != 56 { fail 22 } return x.len }\n",1,"slice_bounds")?
+    diagnostic(four,"verify","/path-other.kd","pkg p\nfunc first(s: []u8) -> !u8 { var b: [4]u8; let n = valid(b)?; return s[0] }\nfunc valid(x: []u8) -> !usize { if x.len < 4 { fail 22 } return x.len }\n",1,"slice_bounds")?
+    diagnostic(four,"verify","/path-unrelated.kd","pkg p\nfunc first(s: []u8) -> !u8 { let n = valid(s)?; return s[0] }\nfunc valid(x: []u8) -> !usize { if x.len == 56 { fail 22 } return x.len }\n",1,"slice_bounds")?
+    diagnostic(four,"verify","/path-forward.kd","pkg p\nfunc first(s: []u8) -> !u8 { let n = valid(5,s)?; return s[0] }\nfunc valid(v: usize,x: []u8) -> !usize { if x.len == 0 { fail 22 } return x.len }\n",0,"\"ok\":true")?
+    diagnostic(four,"verify","/path-enabled.kd","pkg p\nfunc first(s: []u8) -> u8 { assert(s.len >= 1 && s.len < 9); return s[0] }\n",0,"\"assertion_exits\":1")?
+    diagnostic(four,"verify","/path-weak.kd","pkg p\nfunc first(s: []u8) -> u8 { assert(s.len == 0); return s[0] }\n",1,"slice_bounds")?
+    diagnostic(four,"verify","/path-guardok.kd","pkg p\nfunc first(s: []u8) -> !u8 { guard s.len > 0 else { fail 22 } return s[0] }\n",0,"\"ok\":true")?
+    diagnostic(four,"verify","/path-guardbad.kd","pkg p\nfunc first(s: []u8) -> !u8 { guard s.len == 0 else { fail 22 } return s[0] }\n",1,"slice_bounds")?
+    diagnostic(four,"verify","/path-cycle.kd","pkg p\nfunc first(s: []u8) -> !u8 { let n = valid(s)?; return s[0] }\nfunc valid(x: []u8) -> !usize { let n = valid(x)?; return n }\n",1,"slice_bounds")?
+    diagnostic(four,"verify","/path-conditional.kd","pkg p\nfunc first(s: []u8) -> !u8 { let n = valid(s)?; return s[0] }\nfunc valid(x: []u8) -> !usize { if x.len == 0 { if x.len > 0 { fail 22 } } return x.len }\n",1,"slice_bounds")?
+    diagnostic(four,"verify","/path-before.kd","pkg p\nfunc first(s: []u8) -> !u8 { let b = s[0]; let n = valid(s)?; return b }\nfunc valid(x: []u8) -> !usize { if x.len == 0 { fail 22 } return x.len }\n",1,"slice_bounds")?
+    diagnostic(four,"verify","/div.kd","pkg p\nfunc f(n: i32) -> i32 {\n return 1 / n\n}",1,"div_non_zero")?
+    reject(four,"/arity-build.kd","pkg p\nfunc main() { f(1) }\nfunc f(a:i32,b:i32) {}","KD2006")?
+    reject(four,"/alias-build.kd","pkg p\nfunc f(a:&mut i32,b:&mut i32) {}\nfunc main(){var x:i32; f(&mut x,&mut x)}","KD3005")?
+    diagnostic(four,"check","/callee.kd","pkg p\nfunc f() { unknown() }",1,"KD2002")?
+    diagnostic(four,"check","/arity.kd","pkg p\nfunc g() { f(1) }\nfunc f(a:i32,b:i32) {}",1,"KD2006")?
+    diagnostic(four,"check","/borrow.kd","pkg p\nfunc f(a:&mut i32,b:&mut i32) {}\nfunc g(){var x:i32; f(&mut x,&mut x)}",1,"KD3005")?
+    diagnostic(four,"check","/members.kd","pkg p\nstruct R { a:u8, a:u8 }",1,"KD2004")?
+    diagnostic(four,"check","/enum.kd","pkg p\n@repr(str)\nenum R { A, B }",1,"KD2002")?
+    diagnostic(four,"check","/target.kd","pkg p\n@target(never)\nfunc f() {}",1,"KD2010")?
+    diagnostic(four,"check","/simd.kd","pkg p\nfunc f(x:Vec<f64,16>) {}",1,"KD2410")?
+    diagnostic(four,"check","/orphan.kd","pkg p\n@fsm(initial=A,terminal=B)\n@transition(\"A -> B\")\nenum S { A,B,C }",1,"KD2702")?
+    diagnostic(four,"check","/dead.kd","pkg p\n@fsm(initial=A)\n@transition(\"A -> B\")\nenum S { A,B }",1,"KD2703")?
+    reject(four,"/invalid-fsm.kd","pkg p\n@fsm(initial=A)\n@transition(\"A -> C\")\nenum S { A,B }\nfunc main() {}","KD2701")?
+    let over = "pkg p\n@budget(arena = 16KiB)\nfunc main() { arena a(12KiB) { arena b(8KiB) {} } }"
+    let race = "pkg p\nfunc main() { var x: i64; par { { x = 1; } { x = 2; } } }"
+    reject(four,"/over.kd",over,"KD3006")?
+    reject(four,"/race.kd",race,"KD3007")?
+    diagnostic(four,"check","/arena.kd",over,1,"KD3006")?
+    diagnostic(four,"check","/thread.kd","pkg p\n@budget(threads = 2)\nfunc f() { par { {} { par { {} {} } } } }",1,"KD3006")?
+    diagnostic(four,"check","/overflow.kd","pkg p\n@budget(arena = 18446744073709551616)\nfunc f() {}",1,"KD3006")?
+    diagnostic(four,"check","/sequential.kd","pkg p\n@budget(arena = 12KiB)\nfunc f() { arena a(12KiB) {} arena b(8KiB) {} }",0,"\"ok\":true")?
+    diagnostic(four,"verify","/ww.kd",race,1,"KD3007")?
+    diagnostic(four,"check","/rw.kd","pkg p\nfunc f() { var x: i64; par { { x = 1; } { let y = x; } } }",1,"KD3007")?
+    diagnostic(four,"check","/mixed.kd","pkg p\nfunc f() { var x: i64; par { { x = 1; } { atomic.add_i64(&mut x,1); } } }",1,"KD3007")?
+    diagnostic(four,"check","/atomic.kd","pkg p\nfunc f() { var x: i64; par { { atomic.add_i64(&mut x,1); } { atomic.add_i64(&mut x,2); } } }",0,"\"ok\":true")?
+    diagnostic(four,"check","/shadow.kd","pkg p\nfunc f() { var x: i64; par { { var x: i64; x = 1; } { x = 2; } } }",0,"\"ok\":true")?
+    let invalid = cat(output,"/invalid-import")
+    mkdir(invalid)
+    mkdir(cat(invalid,"/tools"))
+    save(cat(invalid,"/kuda.toml"),b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n")?
+    save(cat(invalid,"/tools/a.kd"),b"pkg tools\nfunc Unused() { badcall() }\n")?
+    reject(four,"/invalid-import/main.kd","pkg main\nimport demo.tools\nfunc main() {}","KD2002")?
+    let read = "pkg app\nfunc main() uses /fs:ro { let ok = fs.exists(\"foo\") }\n"
+    manifestCase(four,"/read","[\"/fs:rw\"]",read,0,"package=app")?
+    manifestCase(four,"/empty","[]",read,1,"KD4202")?
+    manifestCase(four,"/unknown-use","[\"/proc:exec\"]","pkg app\nfunc main() uses /other:rw {}",1,"KD4202")?
     if os.argc() == 4 {
+        var inspect: [3]str = [four,"pkg",os.argv(3)]
+        run(inspect)
         let first = stage(three,"/serverA",false,false,os.argv(3))
         let second = stage(four,"/serverB",false,false,os.argv(3))
         compare(first,second)

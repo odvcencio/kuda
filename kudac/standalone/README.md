@@ -1,8 +1,8 @@
 # Rebuild Kuda with the standalone Linux compiler
 
 Run these commands from the extracted Linux/amd64 bundle. Choose new
-output names. The compiler opens outputs exclusively to protect existing
-files.
+output names. Native builds create executables exclusively. Use a fresh
+output path for each build.
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -14,10 +14,100 @@ cmp rebuilt next
 ```
 
 The first build uses the Kuda library sources embedded in the ELF. The
-second reads those sources from disk. Use the second form after editing the
-runtime or standard library. Manifest paths are relative to the working
-directory. Only use a trusted library manifest. It defines the private
+second reads those sources from disk. The manifest names the compiler
+modules, runtime and library sources. The second form also regenerates
+the parser tables from `grammar/kuda.rules`. Use it after editing the
+grammar, runtime or standard library. Manifest paths are relative to the
+working directory. Only use a trusted library manifest. It defines the private
 Linux runtime and its system call interface.
+
+## Generate a parser table
+
+Run the generator twice from the extracted bundle. Each invocation reads
+only the grammar source and writes a new GTSV3RAW file.
+
+```sh
+./bin/kuda grammar grammar/kuda.rules a.raw
+./rebuilt grammar grammar/kuda.rules b.raw
+cmp a.raw b.raw
+./bin/kuda check --json examples/wc_script.kd a.raw
+```
+
+Each line in `grammar/kuda.rules` lists a nonterminal, precedence and one
+production. Quote literal tokens. Use `-` for no precedence, `9L` or `9R` for
+left or right associativity at level 9, or `9P` for precedence alone. A
+leading underscore hides a node in the visible tree. Append `@id` to a
+keyword literal to expose it as an identifier. Only the start symbol
+can have an empty production. The generator builds lexical states, LR
+kernels, LALR lookaheads and compressed action rows. Unresolved conflicts
+stop generation. The lexical classes for numbers, comments, strings and
+paths live in `kudac/standalone/generate_lex.kd`.
+
+The source bundle treats `--tables FILE` as an optional byte comparison.
+A mismatching file stops the build. The standalone generator targets
+GTSV3RAW. The frozen Go frontend uses a different grammar format.
+
+## Check a package and inspect a file
+
+~~~sh
+./bin/kuda check --json kudac/standalone
+./bin/kuda check --json kudac/standalone/scan.kd
+./bin/kuda verify --json kudac/standalone/scan.kd
+./bin/kuda targets
+~~~
+
+A directory check parses each file separately, requires one package name
+and checks declarations together in filename order. It skips test files.
+The normalized package must fit in 256 KiB. The same directory form
+works for `verify`. Its JSON `sources` array maps contract offsets to
+files. Subtract the last `start` at or below the offset to get the byte
+position in that file. Check each imported package
+separately. For a single file, the CLI also accepts `lint`, `fmt`,
+`doc`, `test` and `verify`. Contract offsets are zero-based byte offsets in
+the original file. A single-file check may need a type declared by a sibling.
+
+The bounds and division probes try zero-valued arguments and empty slices.
+They follow short-circuit operators, guards and direct calls that propagate
+an entry length check with `?`. An assertion that stops this input increments
+`assertion_exits` in JSON. It still traps at runtime. An empty list of
+counterexamples does not establish safety for every input.
+
+Use `build -o OUTPUT INPUT` for the package compiler. The single-file
+driver takes positional paths, for example
+`build --target=native --platform=linux/arm64 input.kd output`. It
+has different runtime and language coverage. The package compiler
+builds the compiler itself and DeltaDB on Linux/amd64.
+
+Native package builds run the checker on the loaded files for each
+local package before code generation. The same 256 KiB normalized source
+limit applies per package. The checker diagnoses unresolved direct calls,
+argument counts for named functions, duplicate fields and simple
+overlapping borrows. For state machines it checks the initial state,
+transition names, reachability and nonterminal states with no outgoing
+edges. Call targets in other packages, type inference, aliases and
+indirect calls still need deeper analysis.
+
+The checker, verifier and package build share two safety checks. KD3006
+compares literal arena capacities and nested parallel groups with the
+declared limits. KD3007 detects conflicting direct access to a captured
+name across branches, including mixed atomic and ordinary access. These
+checks do not establish race freedom through aliases or function calls.
+An arena with an unevaluated capacity fails a declared arena budget.
+
+## Check a manifest
+
+Run `./bin/kuda pkg path/to/project` to inspect a package. The Linux
+driver scans regular Kuda sources under `src` when present, or the package
+root otherwise. It skips hidden directories, nested projects and test
+files. A native package build checks the declared capabilities of its
+inputs, including local imports, before writing the executable. An
+explicit empty `allow` list denies every capability. Unknown requests
+cannot use a process-execution grant.
+
+When `kuda.lock` is present the driver checks the manifest and the recorded
+source digests. An unlisted compiler input fails with KD5010. The current
+lock format supports package-local basenames. Dependency enumeration,
+custom capability paths and full workspace policy still have limits.
 
 ## Build DeltaDB
 
@@ -63,31 +153,38 @@ python3 "$db/tests/e2e_live_test.py" --binary ./proof/serverB/program
 
 Run the following from a clean Kuda checkout with the preview compiler
 on your path. The destination must be new. The packager runs the verifier,
-includes the Git revision, and rebuilds from just the packaged sources.
+includes the Git revision, and rebuilds from the packaged sources. It
+runs the native I/O and language tests from the bundle before creating
+the archive. Install `qemu-aarch64` to run the ARM64 fixtures as well.
+Without it, the tests still check the ARM64 executable headers.
 
 ```sh
 kuda build -o "$TMPDIR/package-native" scripts/package_selfhost_native.kd
 "$TMPDIR/package-native" "$(command -v kuda)" ./dist/standalone
 ```
 
-If an older seed lacks script support, first use it to build
-`kudac/standalone` with its embedded library. Use that output to rebuild
-once with `--bundle kudac/standalone/native.libs` from the repository root.
+Use a seed with the standalone command driver. The first compiler
+build uses its embedded parser. The next two generate their own tables
+from the supplied grammar and compare the resulting executables.
 
 ## Scope and trust
 
-This preview supports `version` and `build` on Linux/amd64. The initial
+This preview runs on Linux/amd64. The initial
 seed was bootstrapped with the earlier Go-based Kuda native compiler.
-The standalone compiler now rebuilds from its own Kuda sources. A fixed
+The compiler in this archive generates its parser tables in Kuda.
+Rebuilding from the packaged sources requires only the supplied ELF. A fixed
 point establishes reproducibility for the given seed. Verify the seed's
 provenance independently before trusting it.
 
 Use trusted programs. This compiler implements the language subset used
 by its own sources and the DeltaDB server. It checks access to runtime
 operations against the entry function and implements bounds checks,
-thread counts and scoped disk-write limits. It lacks the full compiler's
-manifest policy enforcement, borrow and race analysis, verification,
-diagnostic coverage, editor tools and other targets. Unsupported syntax
+thread counts and scoped disk-write limits. The checker validates
+capability signatures, schema entries and direct local handle operations.
+It can flag a leak when distinct branches each close a handle. It does
+not track every alias or transfer across calls. It lacks complete
+workspace policy enforcement, complete borrow and race analysis, formal
+verification, diagnostic coverage and editor tools. Unsupported syntax
 can fail or compile differently. The full compiler's release checks still
 apply.
 

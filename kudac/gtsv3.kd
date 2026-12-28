@@ -81,6 +81,7 @@ var g_reserved_count: u32 = 0
 var g_alias_slice_count: u32 = 0
 var g_alias_entry_count: u32 = 0
 var g_meta_count: u32 = 0
+var g_inline_unit: [512]bool
 
 // Section byte offsets within blob
 var g_off_sym_meta: u32 = 0
@@ -153,6 +154,7 @@ var g_lx_skip: bool = false
 
 // Last parse result counters
 var g_last_root: u32 = 0
+var g_error_offset: u32 = 0
 var g_last_errors: u32 = 0
 var g_last_visible: u32 = 0
 var g_last_named: u32 = 0
@@ -314,6 +316,20 @@ func gtsv3_load(blob: []u8) -> i32 {
 
     // Alias symbols have metadata and names but no parse-table columns.
     g_meta_count = l0
+    // The native grammar keeps unit productions in the LR automaton.
+    // Fold hidden, single-child helpers when building the tree, as the
+    // earlier tables did during generation. Keep expression and type
+    // boundaries that consumers use to distinguish operands and arguments.
+    for i in 0..g_sym_count {
+        let pos = g_off_sym_name_offs + (i as u32)*8u32
+        let start = rd_u32_le(blob,pos)
+        let size = rd_u32_le(blob,pos+4u32)
+        if start > l20 || size > l20-start { return -9 }
+        let at = g_off_sym_names+start
+        let name = blob[at..at+size].as_str()
+        g_inline_unit[i] = (sym_meta(blob,i as u32) & 1u32) == 0u32 &&
+            name.starts_with("_") && name != "_expr" && name != "_type"
+    }
     g_loaded = 1u32
     return 0
 }
@@ -1168,7 +1184,13 @@ func reduce_glr0(blob: []u8, sym: u32, count: u32, prod_id: u32, end_of_nt_extra
     let new_top: u32 = (idx + 1) as u32
     let base_state: u32 = stk_state[idx as usize]
     let nxt: u32 = next_state_goto(blob, base_state, sym)
-    let parent: u32 = new_node_from_buf(blob, sym, false, child_len, prod_id, base_state)
+    var parent: u32 = 0
+    if sym < g_sym_count && g_inline_unit[sym] && child_len == 1u32 &&
+       !end_of_nt_extra && alias_at(blob,prod_id,0u32) == 0u32 {
+        parent = g_subs[0]
+    } else {
+        parent = new_node_from_buf(blob, sym, false, child_len, prod_id, base_state)
+    }
     if parent == 0u32 {
         return false
     }
@@ -1372,6 +1394,7 @@ func compute_cst_stats(blob: []u8, root: u32) -> void {
 
 // ── Public GLR=0 Batch Parse Entrypoint ─────────────────────────────────────
 func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
+    g_error_offset = 0
     if g_loaded == 0u32 {
         return ParseResult.{
             ok: false,
@@ -1516,10 +1539,36 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
                         needs_lex = true
                     } else {
                         act_idx = tbl_act_idx(blob, state, la_sym)
+                        // A reduction can move from a shared expression state
+                        // to a type-only state. Lex again there so nested
+                        // generic closers split while shifts remain intact.
+                        if act_idx == 0 && cst_size[lookahead] > 1 && state < g_lex_mode_count {
+                            let old = cst_parse_state[lookahead] as u32
+                            if old < g_lex_mode_count && rd_u16_le(blob,g_off_lex_modes+old*8) != rd_u16_le(blob,g_off_lex_modes+state*8) {
+                                needs_lex = true
+                            }
+                        }
                     }
                     continue
                 }
                 if atype == GTSV3_ACT_ACCEPT {
+                    // A failed token scan also returns zero. Accept only if
+                    // the lexer reached the end of the input, including padding.
+                    var end = stk_pos[(stk_top-1) as usize]
+                    if lookahead != 0 { end = end+cst_pad[lookahead]+cst_size[lookahead] }
+                    if end == 0 && src.len >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 { end = 3 }
+                    while end < (src.len as u32) {
+                        let c = src[end]
+                        if c != 32 && (c < 9 || c > 13) { break }
+                        end = end+1
+                    }
+                    if end != (src.len as u32) {
+                        g_error_offset = end
+                        errors = errors+1
+                        steps = max_steps
+                        advanced = true
+                        continue
+                    }
                     finished = accept_glr0(blob, lookahead)
                     if finished == 0u32 {
                         errors = errors + 1u32
@@ -1545,6 +1594,8 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
                 }
             }
 
+            g_error_offset = position
+            if lookahead != 0u32 { g_error_offset = position + cst_pad[lookahead as usize] }
             errors = errors + 1u32
             steps = max_steps
             advanced = true
@@ -1667,11 +1718,12 @@ func asi_is_starter_kw(src: []u8, st: u32, en: u32) -> bool {
     if asi_word_eq(src, st, en, "pkg") || asi_word_eq(src, st, en, "import") ||
        asi_word_eq(src, st, en, "extern") ||
        asi_word_eq(src, st, en, "uses") || asi_word_eq(src, st, en, "as") ||
-       asi_word_eq(src, st, en, "at") || asi_word_eq(src, st, en, "defer") ||
+       asi_word_eq(src, st, en, "errdefer") || asi_word_eq(src, st, en, "defer") ||
        asi_word_eq(src, st, en, "arena") { return true; }
     return asi_word_eq(src, st, en, "par") || asi_word_eq(src, st, en, "chan") ||
            asi_word_eq(src, st, en, "alt") || asi_word_eq(src, st, en, "linear") ||
-           asi_word_eq(src, st, en, "file") || asi_word_eq(src, st, en, "where") || asi_word_eq(src, st, en, "verify") ||
+           asi_word_eq(src, st, en, "fail") || asi_word_eq(src, st, en, "rfork") ||
+           asi_word_eq(src, st, en, "module") || asi_word_eq(src, st, en, "verify") ||
            asi_word_eq(src, st, en, "test")
 }
 
@@ -2101,6 +2153,9 @@ func asi_normalize(src: []u8) -> []u8 {
                 // Preserve an explicit return or assignment across the fields.
                 if stmt_is_stmt_kw || stmt_is_value_rhs { fbits = fbits | 8u8 }
             }
+            // Parentheses can enclose a record literal in a return or
+            // assignment. Preserve the enclosing statement through its fields.
+            if paren_depth > 0u32 && stmt_is_value_rhs { fbits = fbits | 10u8 }
             if brace_sp < 256u32 {
                 g_asi_brace[brace_sp as usize] = fbits
                 brace_sp = brace_sp + 1u32
