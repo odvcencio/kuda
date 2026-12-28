@@ -4,6 +4,28 @@ pkg prefill
 
 func line(s: str) uses /io/stdout:wo { println("{}", s) }
 
+// exp(x) for x <= 0, including -infinity for an empty warp. Separate
+// the power of two from the residual so a large score difference
+// doesn't lose low bits before ex2. Clamp the exponent to [-126,0];
+// the final multiply can still produce subnormal float32 weights.
+// log2(e)/252 maps [-126, 126] binary exponents to [0, 1] with a
+// +0.5 bias. Rounding down at 0x4b400001 puts the biased exponent
+// in the low byte. The two FMAs use the high and low parts of log2(e).
+func weight() uses /io/stdout:wo {
+    line("""
+        fma.rn.sat.f32 %e, %tmp, 0f3bbb989d, 0f3f000000;
+        fma.rm.f32 %e, %e, 0f437c0000, 0f4b400001;
+        sub.rn.f32 %frac, 0f4b40007f, %e;
+        fma.rn.f32 %frac, %tmp, 0f3fb8aa3b, %frac;
+        fma.rn.f32 %frac, %tmp, 0f32a57060, %frac;
+        mov.b32 %bits, %e;
+        shl.b32 %bits, %bits, 23;
+        mov.b32 %e, %bits;
+        ex2.approx.ftz.f32 %tmp, %frac;
+        mul.rn.f32 %tmp, %e, %tmp;
+    """)
+}
+
 // One block handles four adjacent queries of one head. Each warp
 // advances through a separate residue class of the cache positions.
 func emit(dim: u32) uses /io/stdout:wo {
@@ -18,7 +40,9 @@ func emit(dim: u32) uses /io/stdout:wo {
     )
     .reqntid 128, 1, 1
     {
-        .reg .pred %stop, %leader;
+        .reg .pred %stop, %leader, %raised;
+        .reg .f32 %e, %frac;
+        .reg .u32 %bits;
         .reg .u32 %id, %thread, %warp, %lane, %first, %last, %start, %n, %cap;
         .reg .u32 %nq, %nk, %head, %kh, %qs, %ks, %win, %t, %i, %slot;
         .reg .u64 %q, %k, %v, %o, %ptr, %off, %inc, %s;
@@ -144,21 +168,21 @@ func emit(dim: u32) uses /io/stdout:wo {
         println("    @%stop bra SKIP{};", r)
         println("    mul.rn.f32 %dot{}, %dot{}, %scale;", r, r)
         println("    max.f32 %next, %hi{}, %dot{};", r, r)
-        println("    sub.rn.f32 %a, %hi{}, %next;", r)
-        println("    sub.rn.f32 %b, %dot{}, %next;", r)
-        line("""
-            mul.rn.f32 %a, %a, 0f3fb8aa3b;
-            mul.rn.f32 %b, %b, 0f3fb8aa3b;
-            ex2.approx.f32 %a, %a;
-            ex2.approx.f32 %b, %b;
-        """)
+        // The larger score has weight one. Only the smaller needs exp.
+        println("    setp.gt.f32 %raised, %dot{}, %hi{};", r, r)
+        println("    sub.rn.f32 %tmp, %dot{}, %hi{};", r, r)
+        line("    abs.f32 %tmp, %tmp;")
+        line("    neg.f32 %tmp, %tmp;")
+        weight()
+        line("    selp.f32 %a, %tmp, 0f3f800000, %raised;")
+        line("    selp.f32 %b, 0f3f800000, %tmp, %raised;")
         println("    mov.f32 %hi{}, %next;", r)
         println("    fma.rn.f32 %total{}, %total{}, %a, %b;", r, r)
         j = 0
         while j < parts {
             let p = r*parts+j
-            println("    mul.rn.f32 %tmp, %val{}, %b;", j)
-            println("    fma.rn.f32 %num{}, %num{}, %a, %tmp;", p, p)
+            println("    mul.rn.f32 %tmp, %num{}, %a;", p)
+            println("    fma.rn.f32 %num{}, %val{}, %b, %tmp;", p, j)
             j = j+1
         }
         println("SKIP{}:", r)
@@ -221,13 +245,13 @@ func emit(dim: u32) uses /io/stdout:wo {
         j = 0
         while j < 4 {
             println("    sub.rn.f32 %tmp, %m{}, %max;", j)
-            line("    mul.rn.f32 %tmp, %tmp, 0f3fb8aa3b;")
-            line("    ex2.approx.f32 %tmp, %tmp;")
+            weight()
             println("    fma.rn.f32 %z, %l{}, %tmp, %z;", j)
             println("    fma.rn.f32 %acc, %x{}, %tmp, %acc;", j)
             j = j+1
         }
-        line("    div.rn.f32 %acc, %acc, %z;")
+        line("    rcp.rn.f32 %z, %z;")
+        line("    mul.rn.f32 %acc, %acc, %z;")
         line("    st.global.f32 [%o], %acc;")
         r = r+1
     }
