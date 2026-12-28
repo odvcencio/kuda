@@ -346,8 +346,13 @@ func cli_build(backend: str, blob: []u8, src: []u8, path: str) -> !i32 uses /fs:
 }
 
 func cli_source(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, out: str) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let normalized = asi_normalize(raw)
+    return cli_normalized(cmd,backend,flag,blob,raw,out,normalized)
+}
+
+func cli_normalized(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, out: str, normalized: []u8) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let json: bool = flag && cmd != "fmt"
-    var src: []u8 = asi_normalize(raw)
+    var src: []u8 = normalized
     let direct = cmd == "build" && backend == "native" && kn_os == KN_LINUX
     if direct && !asi_overflow() { src = cli_native_source(raw, src) }
     if asi_overflow() { return cli_report(json, "asi", 1, 0) }
@@ -437,6 +442,14 @@ var cli_dep_name: [1024]CliSpan
 var cli_dep_dir: [1024]CliSpan
 var cli_seen: [128]bool
 var cli_root_scanned: bool
+// The native loader resolves this graph before reading imported sources.
+// It checks the same graph's capability masks once every source is known.
+var cli_native_graph: bool
+var cli_external: [128]bool
+var cli_manifestless: [128]bool
+var cli_scope: [128]u32
+var cli_root_allow: u64
+var cli_root_limited: bool
 var cli_silent: bool
 var cli_track_lock: bool
 var cli_locked_paths: [256]CliSpan
@@ -535,7 +548,12 @@ func cli_resolve(edge: u32) -> u32 {
     cli_dep[edge] = child
     if child < cli_nodes { return PKG_OK }
     if cli_dep_dir[edge].size == 0 { return PKG_ERR_PARSE }
-    return cli_add_node(cli_dep_dir[edge], cli_dep_name[edge])
+    let rc = cli_add_node(cli_dep_dir[edge], cli_dep_name[edge])
+    if rc == PKG_OK {
+        cli_external[child] = true
+        cli_scope[child] = cli_parent[edge]
+    }
+    return rc
 }
 
 func cli_graph(allow: u64, limited: bool) -> u32 {
@@ -683,7 +701,12 @@ func cli_read_source(id: u32, dir: str, file: str, hash: str) -> !u32 uses /fs:r
         let data: []u8 = fs.read_file(source, path)?
         if hash.len > 0 {
             if cli_digest(data, hash) != PKG_OK { return PKG_ERR_TAMPER }
-            if id == 0 && cli_track_lock && !cli_match_source(path) { return PKG_ERR_TAMPER }
+            if cli_native_graph {
+                // Record the validated bytes before loading imports. A changed
+                // or unlisted source must not enter the native compilation.
+                cli_used = mark+path.len
+                if !cli_track_source(path,data) { return PKG_ERR_OVERFLOW }
+            } else if id == 0 && cli_track_lock && !cli_match_source(path) { return PKG_ERR_TAMPER }
         } else if id == 0 && cli_track_lock {
             // Preserve the path past the scratch space used by cli_join.
             cli_used = mark+path.len
@@ -745,7 +768,7 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
         }
     }
     if !checked || files == 0 { return PKG_ERR_TAMPER }
-    if id == 0 && cli_track_lock {
+    if id == 0 && cli_track_lock && !cli_native_graph {
         for i in 0..cli_locked_count {
             if !cli_locked_seen[i] { return PKG_ERR_TAMPER }
         }
@@ -789,6 +812,13 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
         var file: str = path
         if id > 0 { file = cli_join(cli_string(cli_dirs[id]), "kuda.toml", "") }
         if !fs.exists(file) {
+            // Only an explicit local path dependency may omit its manifest.
+            // Its directory and source declarations are checked by the loader.
+            if cli_native_graph && cli_external[id] && file != "" && lock.len == 0 {
+                cli_manifestless[id] = true
+                id = id + 1
+                continue
+            }
             eprintln("kudac: missing manifest {}", file)
             return PKG_ERR_PARSE
         }
@@ -805,7 +835,7 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
                     println("package={} deps={} members={} targets={}", cli_string(cli_names[id]), m.dep_count, m.member_count, m.target_count)
                 }
             }
-            if cli_names[id].size > 0 {
+            if cli_names[id].size > 0 && (!cli_native_graph || lock.len > 0) {
                 let status: u32 = cli_files(id, raw, lock)?
                 if status != PKG_OK { return status }
                 if !cli_seen[id] && (id > 0 || limited) {
@@ -815,6 +845,11 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
             }
         }
         id = id + 1
+    }
+    if cli_native_graph {
+        cli_root_allow = allow
+        cli_root_limited = limited
+        return PKG_OK
     }
     return cli_graph(allow, limited)
 }
