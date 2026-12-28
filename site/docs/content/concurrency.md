@@ -184,9 +184,15 @@ func batch_job(workers: usize) -> i64 {
 | --- | --- | --- |
 | `arena` | Peak nested lexical `arena` capacity | `KD3006` static error |
 | `stack` | Call-chain stack bytes (ceiling `32,768 B`, `32,624 B` usable) | `KD8003` / `KD3006` |
-| `alloc` | Reachable heap allocation under `alloc = 0` | `KD8007` / `KD3006` |
+| `alloc` | Bytes from reachable calls of a C allocator such as `malloc`, with `kuda build --profile=freestanding` | `KD8003` / `KD3006` |
 | `threads` | Peak concurrent `par` branch count | `KD3006` static error |
 | `disk_write` | Active smallest ceiling across nested calls and cleanups | Runtime `err=28` (`ENOSPC`) |
+
+`KD3006` also reports a value that is not a size or a number, such as `alloc = x`.
+
+`@budget(alloc = 0)` has two limits. The Go-based compiler checks it only with `--profile=freestanding`: `check`, `verify` and other builds accept the program. The self-hosted compiler accepts the key and does not check it. Memory from an `arena` does not count, because the `arena` key bounds it.
+
+To refuse allocation in every build, use `@realtime`. The Go-based compiler then stops `verify` and `build` with `realtime contract violation: f -> g (heap allocation)`, a message without a code. The self-hosted compiler stops `check` and `build` with `KD3405` for memory from an arena. It has no calls of a C allocator to check, because it refuses `extern func` with `KD2415`.
 
 :::tip
 The `bin`, portable, and direct native backends enforce the smallest active `@budget(disk_write = ...)` ceiling through nested calls and deferred cleanups. A zero-byte ceiling rejects nonempty writes. Calling `disk.set_write_budget(0B)` clears only the separate process-wide limit.

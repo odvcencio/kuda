@@ -1223,6 +1223,15 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
         si = si + 1u32
     }
 
+    if asi_field_reason != 0 {
+        let slot = g_sema_diag_count
+        var code: u32 = 2415
+        var reason = field_text(asi_field_reason)
+        if reason.starts_with("KD1001 ") { code = 1001; reason = str.slice(reason,7,reason.len) }
+        sema_push_diag(code,SEMA_SEV_ERROR,asi_field_at,0)
+        if slot != g_sema_diag_count { sema_diag_note_text[slot] = fl_keep(reason) }
+    }
+
     var errs: u32 = 0u32
     var warns: u32 = 0u32
     var h: u64 = GTSV3_FNV_OFFSET
@@ -2989,6 +2998,16 @@ func fl_forget(src: []u8,name: u32) {
         fl_known[i] = 0
     }
 }
+// The name that an assignment to n changes a part of.
+func fl_root(n: u32) -> u32 {
+    var base = n
+    while true {
+        if fl_sym(base) == fl_paren { base = lw_next[lw_first[base]] }
+        else if fl_sym(base) == g_ssym_field_expr || fl_sym(base) == fl_index { base = lw_first[base] }
+        else { break }
+    }
+    return base
+}
 func fl_base(src: []u8,n: u32) -> u32 {
     var base = n
     while true {
@@ -3107,6 +3126,21 @@ func fl_named(src: []u8,st: u32,en: u32) -> bool {
     }
     return fl_package_name(src,st,en) != fl_globals || sema_lookup(src,SEMA_NS_VALUE,st,en) != AST_SYM_NONE ||
         sema_lookup(src,SEMA_NS_TYPE,st,en) != AST_SYM_NONE
+}
+// asi_check has written the fields of a format text as arguments after a 0.
+// The first name of a field must exist. The rules for an expression find the
+// rest.
+func fl_fields(src: []u8,call: u32,head: u32) {
+    if head == 0 || fl_text(src,head) != "0" { return }
+    var ch = lw_next[head]
+    while ch != 0 && ch != lw_last[call] {
+        var n = ch
+        while fl_sym(n) == g_ssym_field_expr { n = lw_first[n] }
+        if fl_sym(n) == g_sym_identifier && !fl_named(src,lw_start[n],lw_start[n]+cst_size[n]) {
+            sema_push_diag(2002,SEMA_SEV_ERROR,lw_start[n],fl_fn)
+        }
+        ch = lw_next[ch]
+    }
 }
 func fl_format(src: []u8,lit: u32) {
     let en = lw_start[lit]+cst_size[lit]
@@ -3889,8 +3923,9 @@ func fl_call(src: []u8,n: u32) -> FlowValue {
     cost_target[n] = callee
     fl_unsafe_call(src,n,text,callee)
     if text == "assert" { fl_facts(src,head,true,0) }
-    if fl_sym(head) == g_sym_string_lit && (text == "println" || text == "print" || text == "eprintln" || text == "eprint") {
-        fl_format(src,head)
+    if text == "println" || text == "print" || text == "eprintln" || text == "eprint" {
+        if asi_fields { fl_fields(src,n,head) }
+        else if fl_sym(head) == g_sym_string_lit { fl_format(src,head) }
     }
     if text.starts_with("simd.") || text == "mul_hi" || text == "mul_wide" {
         fl_vector_call(src,n,text,first.shape,second,last)
@@ -4186,12 +4221,7 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         let op = lw_next[first]
         var to = first
         while fl_sym(to) == fl_paren { to = lw_next[lw_first[to]] }
-        var base = to
-        while true {
-            if fl_sym(base) == fl_paren { base = lw_next[lw_first[base]] }
-            else if fl_sym(base) == g_ssym_field_expr || fl_sym(base) == fl_index { base = lw_first[base] }
-            else { break }
-        }
+        let base = fl_root(to)
         let i = fl_find(src,base)
         if i < fl_racing { fl_diag(3105,n) }
         if i < fl_count && fl_iteration[i] { fl_diag(3306,n) }
@@ -4335,6 +4365,9 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
     if sym == safety_par_sym { fl_par(src,n) }
     if sym == safety_unary_sym && fl_text(src,first) == "&" && fl_text(src,lw_next[first]) == "mut" {
         fl_forget(src,fl_base(src,lw_last[n]))
+        // What takes the reference can assign through it.
+        let i = fl_find(src,fl_root(lw_last[n]))
+        if i < fl_count && fl_iteration[i] { fl_diag(3306,n) }
     }
     out.shape = n
     var ch = first
@@ -4821,11 +4854,24 @@ func fl_grant(src: []u8,site: u32,path: str,mode: u32) {
     }
     fl_diag(fl_cap_code(path),site)
 }
+// True for a call on a value that has the name of a built-in package, such as
+// raw.as_str() with a parameter raw. It is a method call: no privilege.
+func fl_on_value(src: []u8,n: u32) -> bool {
+    let name = lw_first[n]
+    if fl_sym(name) != g_ssym_field_expr { return false }
+    let root = fl_root(lw_first[name])
+    if fl_sym(root) != g_sym_identifier { return false }
+    let word = fl_text(src,root)
+    if word != "raw" && word != "ffi" && word != "asm" && word != "mmio" && word != "plan9" && word != "p9" { return false }
+    return fl_find(src,root) != fl_count ||
+        fl_package_name(src,lw_start[root],lw_start[root]+cst_size[root]) != fl_globals
+}
 func fl_unsafe_call(src: []u8,n: u32,name: str,callee: u32) {
     if callee != AST_SYM_NONE && ast_kind[callee] == AST_DECL_EXTERN {
         let abi = fl_child(ast_cst_node[callee],g_sym_string_lit)
         if fl_text(src,abi) == "\"C\"" || fl_text(src,abi) == "\"c\"" { fl_grant(src,n,"/unsafe/ffi",SEMA_MODE_CTL) }
-    } else if name.starts_with("ffi.") { fl_grant(src,n,"/unsafe/ffi",SEMA_MODE_CTL) }
+    } else if fl_on_value(src,n) { return }
+    else if name.starts_with("ffi.") { fl_grant(src,n,"/unsafe/ffi",SEMA_MODE_CTL) }
     else if name.starts_with("asm.") || name == "asm" { fl_grant(src,n,"/unsafe/asm",SEMA_MODE_CTL) }
     else if name.starts_with("raw.") {
         var mode = SEMA_MODE_RO

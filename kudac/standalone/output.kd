@@ -1,0 +1,103 @@
+pkg main
+
+import kudac
+
+// The files that a build leaves behind. Each one is written under a new name
+// in the folder of its target and renamed after the last one is complete. A
+// build that fails therefore changes nothing, and a program can be replaced
+// while it runs: the running copy keeps the old file.
+const (
+    // Before the umask: a program that everyone can start, and its papers.
+    ProgramMode: usize = 493
+    PaperMode: usize = 420
+    Folder: usize = 4
+    Regular: usize = 8
+)
+var staged: [3]str
+var goals: [3]str
+var stagedCount: usize
+
+// Only a regular file can be replaced. A device such as /dev/null would turn
+// into a program if root built to it.
+func outputReady(path: str) -> bool uses /fs:rw, /io/stderr:wo {
+    var id: [2]usize
+    let kind = fs.identity(path,id)
+    if kind == 0 || kind == Regular { return true }
+    if kind == Folder { eprintln("kuda: cannot write {}: it is a folder",path) }
+    else { eprintln("kuda: cannot write {}: it is not a regular file",path) }
+    return false
+}
+func sameFile(a: str, b: str) -> bool uses /fs:rw {
+    var x: [2]usize
+    var y: [2]usize
+    return fs.identity(a,x) != 0 && fs.identity(b,y) != 0 && x[0] == y[0] && x[1] == y[1]
+}
+// The output cannot be a file that the build has read: a source, the manifest,
+// the lock, or a file that another argument names.
+func outputApart(path: str, at: usize) -> bool uses /fs:rw, /io/stderr:wo {
+    if !fs.exists(path) { return true }
+    var clash = useManifest && (sameFile(path,join(baseDir,"/","kuda.toml")) || sameFile(path,join(baseDir,"/","kuda.lock")))
+    for u in 1..unitCount+1 { if !trusted[u] && sameFile(path,unitName[u]) { clash = true } }
+    for i in 2..os.argc() {
+        var name = os.argv(i)
+        if name.starts_with("--pgo=") { name = str.slice(name,6,name.len) }
+        if i != at && sameFile(path,name) { clash = true }
+    }
+    if clash { eprintln("kuda: cannot write {}: the build reads this file",path) }
+    return !clash
+}
+
+func stageFile(path: str, data: []u8, mode: usize) -> bool uses /fs:rw, /io/stderr:wo {
+    let head = join(parent(path),"/.kuda-build-",numberText(os.pid()))
+    var name = head
+    var n: usize = 0
+    var out = fs.create_new(name,data,mode)
+    // A compiler that was killed can have left a file with this name.
+    while out.err == 17 && n < 100 {
+        n = n+1
+        name = join(head,"-",numberText(n))
+        out = fs.create_new(name,data,mode)
+    }
+    if out.err != 0 || out.val != data.len {
+        if out.err != 17 { fs.unlink(name) }
+        eprintln("cannot create {} (error {})",path,out.err)
+        dropStaged()
+        return false
+    }
+    staged[stagedCount] = name
+    goals[stagedCount] = path
+    stagedCount = stagedCount+1
+    return true
+}
+func dropStaged() uses /fs:rw {
+    for i in 0..stagedCount { fs.unlink(staged[i]) }
+    stagedCount = 0
+}
+// The program was staged first and is renamed last. Until then the old one is
+// in place.
+func publish() -> bool uses /fs:rw, /io/stderr:wo {
+    while stagedCount > 0 {
+        let last = stagedCount-1
+        let moved = fs.rename(staged[last],goals[last])
+        if moved.err != 0 {
+            eprintln("cannot create {} (error {})",goals[last],moved.err)
+            dropStaged()
+            return false
+        }
+        stagedCount = last
+    }
+    return true
+}
+
+// `build --target=wasm32|gopkg|native <file.kd> <output>`, which the checker
+// library compiles.
+func buildKernel(cmd: usize) -> i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+    let status = libraryCommand(cmd)
+    if status != 0 { return status }
+    let at = kudac.BuiltAt()
+    let path = os.argv(at)
+    var mode = PaperMode
+    if os.argv(2) == "--target=native" { mode = ProgramMode }
+    if !outputReady(path) || !outputApart(path,at) || !stageFile(path,kudac.Built(),mode) || !publish() { return 1 }
+    return 0
+}

@@ -240,6 +240,7 @@ func parsePackage() -> str {
         func Raw(n: i32) -> !i32 { if n < 0 { fail 22 } return n }
         func Maybe(n: i32) -> ?i32 { if n < 0 { return none } return some(n) }
         func Sum(p: Pair) -> i32 { return p.a + p.b }
+        func Fill(out: []mut u8) { for i in 0..out.len { out[i] = 1 } }
         func (p: Pair) Diff() -> i32 { return p.a - p.b }
         func Load(name: str) -> i32 uses /fs:ro { let r = fs.open_ro(name); return r.err }
 
@@ -395,7 +396,7 @@ func otherForms() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     one("KD2415", "text plus", "", "func main() -> i32 { let s = \"a\" + \"b\"\nreturn s.len as i32 }\n")
     one("KD2415", "text less", "", "func main() -> i32 { if \"a\" < \"b\" { return 1 }\nreturn 0 }\n")
     one("KD2415", "float remainder", "", "func main() -> i32 { let x: f64 = 5.0\nreturn (x % 3.0) as i32 }\n")
-    one("KD2415", "format expression", "", "func main() -> i32 uses /io/stdout:wo { let a: i32 = 1\nprintln(\"{a + 1}\")\nreturn 0 }\n")
+    one("", "format expression", "", "func main() -> i32 uses /io/stdout:wo { let a: i32 = 1\nprintln(\"{a + 1}\")\nreturn 0 }\n")
     one("KD2006", "print too few", "", "func main() -> i32 uses /io/stdout:wo { println(\"{} {}\", 1)\nreturn 0 }\n")
     one("KD2006", "print too many", "", "func main() -> i32 uses /io/stdout:wo { println(\"{}\", 1, 2)\nreturn 0 }\n")
     one("KD2415", "const expression", "", "const N: usize = 4 * 2\nfunc main() -> i32 { return N as i32 }\n")
@@ -729,6 +730,175 @@ func parentheses() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     one("", "targets in parentheses", "", "struct P { a: usize, b: [4]u8 }\nfunc main() -> i32 { var n: usize = 1\nvar p = P.{ a: 1, b: [1, 2, 3, 4] }\n(n) = 2\n((n)) += 3\n(p.a) = 7\n(p).a += 1\n(p.b)[1] = 9\nreturn (n + p.a) as i32 + p.b[1] as i32 }\n")
 }
 
+// raw, ffi, asm and mmio name built-in packages whose calls need a privilege.
+// A value can have the same name, and a call on it is a plain method call.
+func packageNames() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let head = "struct R { n: i32 }\nfunc (r: R) load() -> i32 { return r.n }\nfunc (r: R) open(s: str) -> i32 { return r.n }\nstruct S { r: R, all: [2]R }\n"
+    let packages: [5]str = ["raw", "ffi", "asm", "mmio", "p9"]
+    for name in packages {
+        let call = cat(cat("return ", name), ".load()")
+        stores(4, cat("a method of the local ", name), head, cat(cat(cat("let ", name), " = R.{ n: 4 }\n"), call))
+        stores(4, cat("a method of the parameter ", name), cat(head, cat(cat(cat(cat("func f(", name), ": R) -> i32 { "), call), " }\n")), "return f(R.{ n: 4 })")
+        stores(4, cat("a method of the package variable ", name), cat(head, cat(cat("var ", name), ": R\n")), cat(cat(name, ".n = 4\n"), call))
+    }
+    stores(3, "bytes with the name raw as text", "func size(raw: []u8) -> usize { return raw.as_str().len }\n", "return size(b\"abc\") as i32")
+    stores(5, "a method of a field of raw", head, "var raw: S\nraw.r.n = 2\nraw.all[1].n = 3\nreturn raw.r.load() + raw.all[1].load()")
+    stores(4, "open of the local p9", head, "let p9 = R.{ n: 4 }\nreturn p9.open(\"/x\")")
+    one("KD4301", "a call of the package raw", "", "func main() -> i32 { return raw.load(4096) }\n")
+    one("KD4302", "a call of the package ffi", "", "func main() -> i32 { return ffi.call(4096) }\n")
+    one("KD4303", "a call of the package mmio", "", "func main() -> i32 { return mmio.read(4096) }\n")
+    one("KD4301", "the package raw after the end of a local raw", head, "func main() -> i32 { if os.argc() > 1 { let raw = R.{ n: 4 }\nreturn raw.load() }\nreturn raw.load(4096) }\n")
+    one("KD4301", "the package raw next to a function raw", "func raw() -> i32 { return 1 }\n", "func main() -> i32 { return raw.load(4096) }\n")
+}
+
+// The body of a loop cannot change what the loop goes over. A reference and a
+// []mut T count where the assignment is refused: for the plain name of a local
+// that the loop goes over, or where its range starts.
+func loopSources() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let changed = "collection changed while a loop iterates over it"
+    let head = """
+        struct P { a: usize, xs: [4]usize }
+        func set(p: &mut usize, v: usize) { *p = v }
+        func get(p: &usize) -> usize { return *p }
+        func (p: &mut usize) become(v: usize) { *p = v }
+        func cut(p: &mut []mut usize) { *p = (*p)[0..1] }
+        func zero(xs: []mut usize) { if xs.len > 3 { xs[3] = 0 } }
+        func (xs: []mut usize) Zero() { zero(xs) }
+        func sum(xs: []usize) -> usize { var t: usize = 0
+        for x in xs { t += x }
+        return t }
+        func first<T>(xs: []mut T, v: T) { xs[0] = v }
+
+        """
+    let vars = "var n: usize = 0\nvar m: usize = 4\nvar t: usize = 0\nvar a: [4]usize = [1, 2, 3, 4]\nvar s = a[0..4]\n"
+    let refusals: [15]str = [
+        "for i in n..4 { set(&mut n, n + 2)\nt += i }",
+        "for i in n..4 { set(&mut (n), n + 2)\nt += i }",
+        "for i in n..=4 { n.become(n + 2)\nt += i }",
+        "for i in n..4 { let r = &mut n\n*r = 3\nt += i }",
+        "for x in s { cut(&mut s)\nt += x }",
+        "for x in a { set(&mut a[3], 0)\nt += x }",
+        "for x in s { zero(s)\nt += x }",
+        "for x in a { zero(a)\nt += x }",
+        "for x in s { zero(s[1..4])\nt += x }",
+        "for x in s { zero((s))\nt += x }",
+        "for x in s { s.Zero()\nt += x }",
+        "for x in s { s[0..4].Zero()\nt += x }",
+        "for i, x in s { first(s, i)\nt += x }",
+        "for x in s { if x > 2 { for y in a { zero(s)\nt += y } } }",
+        "for x in s { while t < 3 { t += 1\nzero(s) } }",
+    ]
+    for body in refusals { refused("KD3306", body, changed, head, cat(vars, cat(body, "\nreturn t as i32"))) }
+    // Functions of the runtime and of another package.
+    one("KD3306", "a loop buffer that fs.pread fills", "", "func main() -> i32 uses /fs:ro { var b: [4]u8\nvar t: usize = 0\nfor c in b { let r = fs.pread(0, 0, b)\nif r.err != 0 { t += c as usize } }\nreturn t as i32 }\n")
+    imported("KD3306", "function on a loop source", "func main() -> i32 { var a: [4]u8\nvar t: usize = 0\nfor x in a { parse.Fill(a)\nt += x as usize }\nreturn t as i32 }\n")
+    // What a loop only reads, and what the assignment can change too: the end
+    // of a range, a field, another name, and the name after the loop.
+    let accepted: [12]str = [
+        "for i in n..4 { t += i + get(&n) }",
+        "for x in s { t += x + sum(s) }",
+        "for x in s { t += x + get(&s[1]) }",
+        "for i in 0..m { set(&mut m, 2)\nt += i }",
+        "var p = P.{ a: 0, xs: a }\nfor x in p.xs { zero(p.xs)\nt += x }",
+        "for i in 0..s.len { zero(s)\nt += s[i] }",
+        "for x in s { var s: usize = x\nset(&mut s, 2)\nt += s }",
+        "var b: [4]usize\nfor i, x in s { set(&mut b[i], x)\nzero(b)\nt += b[0] }",
+        "for i in n..4 { t += i }\nset(&mut n, 9)\nt += n",
+        "for x in s { t += x }\nzero(s)\nt += s[3]",
+        "for x in s[0..4] { zero(s)\nt += x }",
+        // The rule goes by names. A reference from before the loop is one more
+        // name, and the checker does not follow it.
+        "let r = &mut n\nfor i in n..4 { set(r, 3)\nt += i }\nt += n",
+    ]
+    let status: [12]i32 = [6, 50, 18, 6, 6, 6, 8, 4, 15, 10, 6, 9]
+    for i, body in accepted { stores(status[i], body, head, cat(vars, cat(body, "\nreturn t as i32"))) }
+}
+
+// A format field follows the rules of an expression, and a form that the
+// compiler cannot read stops the program. No field prints as text.
+func field(code: str, reason: str, call: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let head = """
+        var hits: i64 = 0
+        func load(s: str) -> i32 uses /fs:ro { let r = fs.open_ro(s); return r.err }
+        func half(x: i64) -> !i64 { if x > 5 { fail 7 } return x / 2 }
+        func near(x: i64) -> ?i64 { if x > 5 { return none } return some(x) }
+        func bump(p: &mut i64) -> i64 { *p = *p + 1; return *p }
+        func hit() -> i64 { hits = hits + 1; return hits }
+        struct Pair { a: i64, b: i64 }
+
+        """
+    let mark = used
+    one(code, call, head, cat("func main() -> i32 uses /io/stdout:wo {\nvar n: i64 = 3\nvar xs: [3]i64 = [7, 9, 11]\nlet p = Pair.{ a: 1, b: 2 }\nlet k = near(n)\n", cat(call, "\nreturn 0 }\n")))
+    let last = refusal(text()).reason
+    if reason != "" {
+        var problem = ""
+        if last != reason { problem = "another reason" }
+        report(cat("reason of ", call), problem, last, reason)
+    }
+    used = mark
+}
+func formatFields() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let form = "not supported by the native compiler yet: "
+    field("KD2415", cat(form, "a format after : in a format field"), "println(\"{n:x}\")")
+    field("KD2415", cat(form, "a format after : in a format field"), "println(\"{n : 02} {}\", n)")
+    field("KD2415", cat(form, "a format after : in a format field"), "println(\"{:x}\")")
+    field("KD2415", cat(form, "a format after : in a format field"), "println(\"body { color: red }\")")
+    field("KD2415", cat(form, "a comment in a format field"), "println(\"{n /* x */}\")")
+    field("KD2415", cat(form, "an escape in a format field"), "println(\"{\\\"a\\\\n\\\"}\")")
+    field("KD2415", cat(form, "a format field on more than one line"), "println(\"\"\"\n    {n +\n    1}\n    \"\"\")")
+    field("KD2415", cat(form, "if as a value"), "println(\"{if n > 2 { 1 } else { 2 }}\")")
+    field("KD1001", "a format field holds one expression", "println(\"{n, n}\")")
+    let where = "in a format text: braces hold one expression, and println(\"{}\", text) prints any text as it is"
+    field("KD1001", where, "println(\"func f() { return 1; }\")")
+    let syntax: [8]str = ["println(\"{+n}\")", "println(\"{n +}\")", "println(\"{n n}\")", "println(\"{;}\")", "println(\"{%s}\")", "println(\"{(n}\")", "println(\"{.5}\")", "println(\"{-n +} {}\", n)"]
+    for call in syntax { field("KD1001", "", call) }
+    let open: [4]str = ["println(\"{n\")", "println(\"{-n\")", "println(\"a {(n) b\")", "println(\"{n {}\", n)"]
+    for call in open { field("KD1001", "", call) }
+    // The Go-based compiler prints one brace for }}, so this text would lose one.
+    field("KD1001", "", "println(\"{\\\"a\\\": {\\\"b\\\": {}}}\", n)")
+    field("KD1001", "", "println(\"{\\\"a\\\": {\\\"b\\\": {n}}}\")")
+    field("KD2006", "", "println(\"{} {-n}\")")
+    field("KD2006", "", "println(\"{-n}\", n)")
+    field("KD2002", "", "println(\"{nope}\")")
+    field("KD2002", "", "println(\"{nope + 1}\")")
+    field("KD2002", "", "println(\"{n} {nope(n)} {}\", n)")
+    field("KD2002", "", "println(\"{{n}} {nope.a}\")")
+    field("KD2030", "", "println(\"{p.c}\")")
+    field("KD2015", "", "println(\"{p}\")")
+    field("KD2015", "", "println(\"{xs}\")")
+    field("KD2015", "", "println(\"{half(n)}\")")
+    field("KD2015", "", "println(\"{half(true)}\")")
+    field("KD2006", "", "println(\"{half(n, n)}\")")
+    field("KD2017", "", "println(\"{k.val}\")")
+    field("KD3202", "", "println(\"{half(n)?}\")")
+    field("KD3306", "", "for i in n..5 { println(\"{bump(&mut n)}\") }")
+    field("KD4201", "", "println(\"{load(\\\"x\\\")}\")")
+    field("KD3007", "", "par {\n{ println(\"{hit()}\") }\n{ println(\"{hit()}\") }\n}")
+    let accepted: [6]str = [
+        "println(\"{{nope}}\")", "println(\"{{nope}} {n}\")", "println(\"{ nope: {} }\", n)", "println(\"{\\\"nope\\\": {}}\", n)",
+        "if k.has_val { println(\"{k.val + 1}\") }", "let text = \"{nope} {-n}\"\nprintln(text)",
+    ]
+    for call in accepted { field("", "", call) }
+    // A local that only a format field reads is a used local.
+    save(path("one/main.kd"), "pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    let n = 4\n    println(\"{n + 1}\")\n    return 0\n}\n")
+    var problem = ""
+    if command("lint", "--strict", path("one/main.kd")) != 0 { problem = "lint reports it" }
+    report("lint of a local in a format field", problem, text(), "")
+    // The small backend prints names only. It refuses the other fields.
+    let names: [3]str = ["{n}, { n } {{n}}", "{-n}", "{n + 1}"]
+    for i, name in names {
+        save(path("one/main.kd"), cat("pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    let n: i64 = 4\n    println(\"", cat(name, "\")\n    return 0\n}\n")))
+        fs.unlink(path("program"))
+        let args: [7]str = ["-i", compiler, "build", "--target=native", "--platform=linux/amd64", path("one/main.kd"), path("program")]
+        let status = run("/usr/bin/env", args)
+        let empty: [0]str = []
+        problem = ""
+        if i == 0 && (status != 0 || run(path("program"), empty) != 0 || text() != "4, 4 {n}\n") { problem = "another text" }
+        if i != 0 && (status == 0 || fs.exists(path("program"))) { problem = "it builds" }
+        report(cat("--target=native with ", name), problem, text(), "")
+    }
+}
+
 // `==` and `!=` on two slices compare every element. A slice and a value of
 // another kind, or slices of two element types, do not compare at all.
 func comparisons() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -1011,6 +1181,9 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     typeParameters()
     nestedPlaces()
     parentheses()
+    packageNames()
+    loopSources()
+    formatFields()
     comparisons()
     numbers()
     realtime()

@@ -154,16 +154,17 @@ func loops() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     traps("the outer index on the inner slice", "0", "let ys = xs[0..2]\nfor i in 0..xs.len { for j in 0..ys.len { h += ys[i] as usize } }")
     traps("the inner index on the outer slice", "0", "for i in 0..2 { for j in 0..a.len { h += xs[j] as usize } }")
     traps("a range end that wraps", "0", "for i in 0..xs.len - 5 { h += xs[i] as usize }")
-    // The checker refuses a store to the source of a loop in its body
-    // (KD3306). It does not follow a reference, so these two change it there.
-    traps("the range start moves in the body", "0", "for i in n..4 { h += a[i - n] as usize; set(&mut n, n + 2) }")
+    // The checker refuses a store to the source of a loop in its body, and a
+    // reference that is taken there (KD3306). It does not follow a reference
+    // from before the loop, so these two change the source through one.
+    traps("the range start moves in the body", "0", "let p = &mut n\nfor i in n..4 { h += a[i - n] as usize; set(p, *p + 2) }")
     traps("a local that a later iteration changed", "1", "var i: usize = 0\nwhile h < 100 { h += n + (a[i] as usize); i += 1 }")
     traps("a local that a later step of a range changed", "0", "var i: usize = 0\nfor j in 0..9 { h += a[i] as usize; i += 1 }")
     traps("a local that an inner loop changes", "0", "var i: usize = 0\nfor j in 0..5 { h += a[i] as usize; for k in 0..2 { i += 1 } }")
     traps("continue passes the end of the index", "0", "var i: usize = 0\nwhile i < xs.len { i += 1; if i % 2 == 1 { continue } h += xs[i] as usize }")
     traps("a copy of the index is set below the range start", "0", "for i in 2..6 { var k = i; h += a[k - 2] as usize; k = n; h += a[k - 2] as usize }")
     traps("an element loop over a longer array", "0", "var b: [4]u8\nfor i, x in a { h += b[i] as usize }")
-    traps("an element loop whose slice is reassigned in the body", "0", "var ys = xs\nfor i, x in ys { h += ys[i] as usize; let p = &mut ys; *p = xs[0..1] }")
+    traps("an element loop whose slice is reassigned in the body", "0", "var ys = xs\nlet p = &mut ys\nfor i, x in ys { h += ys[i] as usize; *p = xs[0..1] }")
 }
 func conditions() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     traps("a sum in a condition wraps", "18446744073709551614usize", "if n + 2 <= xs.len { h = xs[n + 1] as usize }")
@@ -714,6 +715,135 @@ func counting() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     verdict("calls: --instrument=counts counts calls of small functions", ok)
 }
 
+// A field of a format text holds an expression.
+const FieldHead = """
+    enum Mode: u8 { Off = 1, On = 2 }
+    struct Size { w: i32, h: f64 }
+    struct Box { n: i64, name: str, size: Size }
+    const Limit: usize = 77
+    var total: i64 = 12
+    func twice(x: i64) -> i64 { return x * 2 }
+    func half(x: i64) -> !i64 { if x > 5 { fail 7 } return x / 2 }
+    func near(x: i64) -> ?i64 { if x > 5 { return none } return some(x) }
+    func bump(p: &mut i64) -> i64 { *p = *p + 1; return *p }
+    func shout(x: i64) -> i64 uses /io/stdout:wo { print("[{x}]"); return x }
+    func pick<T>(xs: []T, i: usize) -> T { return xs[i] }
+    func (b: Box) Sum() -> i64 { return b.n + (b.size.w as i64) }
+    func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
+        var n: i64 = 3
+        var z: i64 = 0
+        var i: usize = 1
+        var f: f64 = 1.5
+        var u: u8 = 200
+        var yes = true
+        let s = "text"
+        var xs: [3]i64 = [7, 9, 11]
+        let b = Box.{ n: 5, name: "pat", size: Size.{ w: 4, h: 2.5 } }
+        let r = &n
+
+    """
+func field(body: str) -> str { return cat("pkg t\n", cat(FieldHead, cat(body, "\n    return 0\n}\n"))) }
+// Each program prints the same when the Go-based compiler builds it, except
+// where a comment says so.
+func fields() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    gives("a name, a part and an expression in a format field", cat("pkg t\nimport std.text\n", cat(FieldHead, """
+        println("{n} {b.name} {b.size.w} {s.len} {Limit} {total}")
+        println("{-n} {(n)} { n } {~n} {!yes} {*r}")
+        println("{n + 1} {n+1} {n - 4} {(n + 1) * 2} {1 << 3 | 1} {10 / n} {n % 2}")
+        println("{xs[1]} {xs[i + 1]} {xs[0] + xs[2]} {xs[0..2].len} {s[1..3]}")
+        println("{twice(n)} {twice(twice(n))} {b.Sum()} {pick(xs, i)} {text.IsAsciiWs(32)}")
+        println("{n as u8} {n as f64} {(n as f64) / 2.0} {f * 2.0} {u + 1} {u + u}")
+        println("{n == 3} {n > 3 && yes} {Limit * 2} {total - 2} {Mode.On} {Mode.On as u8}")
+        println("{1} {1.5} {true} {0xff} {1_000}")
+        return 0
+        }
+
+        """)), """
+        3 pat 4 4 77 12
+        -3 3 3 -4 false 3
+        4 4 -1 8 9 3 1
+        9 11 18 2 ex
+        6 12 9 9 true
+        3 3.000000 1.500000 3.000000 201 144
+        true false 154 10 2 2
+        1 1.500000 true 255 1000
+
+        """)
+    gives("a string in a format field", field("""
+        println("{s == \\"text\\"} {\\"a: }\\"} {b\\"xy\\"} {(b.name == \\"pat\\") && yes}")
+        """), "true a: } xy true\n")
+    gives("eight fields in one format text", field("""
+        println("{xs[0]} {xs[1]} {xs[2]} {xs[0] + xs[1]} {-xs[2]} {twice(xs[1])} {b.Sum()} {i}")
+        println("{n}{n}{n}{n}{n}{n}{n}{n}")
+        """), "7 9 11 16 -11 18 9 1\n33333333\n")
+    gives("fields in each print function", field("""
+        print("{-n};")
+        println("a{-n}b{n + 1}c")
+        eprintln("{-n}")
+        """), "-3;a-3b4c\n-3\n")
+    // With two calls in one text, the Go-based compiler runs the first one
+    // before it prints "a ", for a field and for an argument.
+    gives("fields run from left to right, each after the text before it", field("""
+        println("{n} {bump(&mut n)} {n} {bump(&mut n)}")
+        println("a {shout(1)} b {shout(2)}")
+        """), "3 4 4 5\na [1]1 b [2]2\n")
+    gives("the value and the error of a call in a format field", field("""
+        println("{half(4) ?? 9} {half(6) ?? 9} {half(4).err} {half(6).err} {near(3) ?? 4} {near(6) ?? 4}")
+        let k = near(3)
+        if k.has_val { println("{k.val}") }
+        """), "2 9 0 7 3 4\n3\n")
+    gives("a format field that fails ends the function after the text before it", """
+        pkg t
+        func half(x: i64) -> !i64 { if x > 5 { fail 7 } return x / 2 }
+        func show(x: i64) -> !i64 uses /io/stdout:wo {
+            defer println("end {x * 10}")
+            println("half {half(x)?} of {x}")
+            return 1
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            let a = show(4)
+            let b = show(6)
+            println("{a.err} {b.err}")
+            return 0
+        }
+        """, "half 2 of 4\nend 40\nhalf end 60\n0 7\n")
+    gives("a format text of more than one line", field("""
+        println(\"\"\"
+            first {n + 1} "quoted" {s == "text"}
+              second {{ {-n} }} \\\\ {xs[2]}
+            \"\"\")
+        """), "first 4 \"quoted\" true\n  second { -3 } \\ 11\n")
+    // {{ and }} print one brace in a text with a field and in a call with more
+    // arguments. Any other text prints as it is.
+    gives("braces in a format text", field("""
+        println("{{n}}")
+        println("}} {{ } {")
+        println("{{n}} {n} {{ {n + 1} }} {{{n}}}")
+        println("{{}} {{n}} {} }}", i)
+        println("{ } {} {%b0,%b1} { color: red } { a; b }", i)
+        """), "{{n}}\n}} {{ } {\n{n} 3 { 4 } {3}\n{} {n} 1 }\n{ } 1 {%b0,%b1} { color: red } { a; b }\n")
+    // The Go-based compiler prints any brace but {} as text in a call with more
+    // arguments.
+    gives("format fields next to arguments", field("""
+        println("{n} {-n} {} { n + 1 }", xs[1])
+        print("{-n} {} {n + 1} {};", twice(n), i)
+        eprintln("{} {-n}", i)
+        """), "3 -3 9 4\n-3 6 4 1;1 -3\n")
+    // It reads "n": 1 as a field with a format, and prints that wrong.
+    gives("JSON in a format text", field("""
+        println("{\\"n\\": {n + 1}, \\"of\\": [{-n}]}")
+        println("{\\"n\\": {}, \\"in\\": { \\"m\\": {-n} } }", i)
+        println("{\\"ok\\": true}")
+        print("{\\"n\\":{},", i)
+        println("\\"m\\":{n}}")
+        """), "{\"n\": 4, \"of\": [-3]}\n{\"n\": 1, \"in\": { \"m\": -3 } }\n{\"ok\": true}\n{\"n\":1,\"m\":3}\n")
+    // The message names the line of the print call.
+    let calls: [4]str = ["println(\"a {xs[i + 5]} b\")", "println(\"a {xs[1]} {10 / z} b\")", "print(\"a {} {10 % z}\", i)", "eprintln(\"a {near(3) ?? xs[i + 2]} {xs[i + 2]}\")"]
+    let first: [4]str = ["a ", "a 9 ", "a 1 ", "a 3 "]
+    let last: [4]str = ["t.kd:26: index out of range\n", "t.kd:26: division by zero\n", "t.kd:26: division by zero\n", "t.kd:26: index out of range\n"]
+    for k, call in calls { verdict(cat("field: ", call), same(call, field(cat("\n", call)), 70, first[k], last[k])) }
+}
+
 func suite() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     loops()
     conditions()
@@ -722,6 +852,7 @@ func suite() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     expanded()
     removals()
     calls()
+    fields()
     hot()
     stacks()
     counting()

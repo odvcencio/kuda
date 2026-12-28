@@ -111,7 +111,7 @@ Formal verification often dies because it lives in an optional second language n
 - **`@realtime`** proves no heap allocation, blocking I/O, locks, spawns, or unbounded channels exist anywhere in the reachable call graph.
 - **`@deterministic`** verifies bit-reproducible math across platforms using Kuda's zero-libm `std.math` library.
 - **`@prove_fused`** and **`@assert_fact(fused = true)`** run an independent CFG/storage verifier (`verify/fusion.go`) confirming single traversal and zero intermediate allocation.
-- **`@budget(stack = 32KiB, alloc = 0)`** enforces per-function stack and allocation bounds.
+- **`@budget(stack = 32KiB, alloc = 0)`** bounds the stack and the C allocator calls of a function in a freestanding build. The self-hosted compiler checks the stack bound in every build. It does not check `alloc`.
 - **`@fsm` / `@transition`** verifies state-machine reachability and exports TLA+ or Lean 4 obligations.
 
 Every build records those verified facts in a deterministic version 2 `.kdreceipt.json` receipt so reviewers, deployment gates, and CI pipelines can verify artifact properties without trusting prose claims.

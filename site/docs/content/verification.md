@@ -63,7 +63,7 @@ For helper functions that read/write slices by index (such as `word`, `put`, or 
 
 `@budget(...)` and `@realtime` activate call-graph analyses inside `verify/freestanding.go` and `verify/realtime.go`:
 
-- **`@budget(stack = 32KiB, alloc = 0)`**: computes `peak(f) = frame(f) + max(peak(callee))` across simultaneously live calls including cleanup paths and deferred calls. Hard fiber ceiling is `32,768 B` (`32,624 B` usable after 16 B canary and 128 B entry adjustment). Exceeding stack triggers `KD8003`; reachable allocation under `alloc = 0` triggers `KD8007`.
+- **`@budget(stack = 32KiB, alloc = 0)`**: computes `peak(f) = frame(f) + max(peak(callee))` across simultaneously live calls including cleanup paths and deferred calls. Hard fiber ceiling is `32,768 B` (`32,624 B` usable after 16 B canary and 128 B entry adjustment). Exceeding stack triggers `KD8003`; so does a reachable call of a C allocator such as `malloc` under `alloc = 0`. The Go-based compiler runs this analysis with `kuda build --profile=freestanding`. The self-hosted compiler checks the stack in every `check` and `build` and does not check `alloc`.
 - **`@realtime`**: checks every reachable callee for blocking filesystem/network I/O, heap allocation, blocking syscalls, unbounded locks, fiber creation, unverified indirect dispatch, hidden runtime init, and blocking channels. Also verifies zero `.context(...)` trace operations survive specialization (`KD3209`).
 
 ```kuda

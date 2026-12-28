@@ -1,5 +1,7 @@
 pkg main
 
+import kudac
+
 // Token spans and decoded literals borrow stable storage for one compilation.
 struct Token {
     word: str,
@@ -75,6 +77,15 @@ func suffix(s: str, tail: str) -> bool {
 func unescape(raw: []u8, from: usize, stop: usize, id: usize) {
     var p = from
     while p < stop {
+        // Leave the fields of a format text out, and note where they stood.
+        if cut < cuts && p == kudac.field_part[cut].at as usize {
+            let part = kudac.field_part[cut]
+            if part.kind == kudac.FIELD_BRACE { appendByte(kudac.field_byte(raw,p as u32,stop as u32) as u8) }
+            cutAt[cut] = written
+            cut = cut+1
+            p = part.next as usize
+            continue
+        }
         var ch = raw[p]
         p = p+1
         if ch == 92 {
@@ -126,6 +137,78 @@ func multiline(raw: []u8, from: usize, end: usize, id: usize) {
     }
 }
 
+// The parts of the format text that is read now, and how many the decoder has
+// passed. cutAt holds the end of the text before each part.
+var cut: usize
+var cuts: usize
+var cutAt: [1024]usize
+
+// Whether the string token id is the first argument of a print call.
+func printText(id: usize) -> bool {
+    if id < 4 || tokens[id-1].kind != 0 || tokens[id-1].word != "(" || tokens[id-2].kind != 1 { return false }
+    let name = tokens[id-2].word
+    if name != "print" && name != "println" && name != "eprint" && name != "eprintln" { return false }
+    return tokens[id-3].kind != 0 || tokens[id-3].word != "."
+}
+// Find the fields of the text raw[from..stop] in the literal that ends at end.
+func readFields(raw: []u8, begin: usize, from: usize, stop: usize, after: usize, id: usize) {
+    let follows = kudac.field_follows(raw,after as u32)
+    if follows == 0 { return }
+    kudac.field_scan(raw,from as u32,stop as u32,follows == 2)
+    if kudac.field_reason != 0 {
+        // Name the place of the field and not of the string around it.
+        let at = kudac.field_reason_at as usize
+        for i in from..at { if raw[i] == 10 { tokens[id].line = tokens[id].line+1 } }
+        tokens[id].from = begin+at
+        var end = at
+        while end < stop && raw[end] != 10 { end = end+1 }
+        tokens[id].word = raw[at..end].as_str()
+        errorAt(id,kudac.field_text(kudac.field_reason))
+    }
+    if follows == 2 || kudac.field_values > 0 { cuts = kudac.field_count; return }
+    for i in 0..kudac.field_count { if kudac.field_part[i].kind == kudac.FIELD_NEXT { cuts = kudac.field_count } }
+}
+
+// A comma that no source byte stands for. It starts and ends a field.
+func seam(i: usize) -> bool { return tokens[i].kind == 0 && tokens[i].from == tokens[i].to && tokens[i].word == "," }
+func addToken(kind: usize, word: str, line: usize, from: usize, to: usize) -> usize {
+    if count+4 >= tokens.len { full(count-1,tokens.len,"tokens") }
+    tokens[count] = Token.{ word: word, kind: kind, line: line, unit: unitCount, mate: 0, from: from, to: to }
+    count = count+1
+    return count-1
+}
+// Write the format text of token id as tokens: a string for the text before
+// the first field, then for each field a seam, its expression, a seam and the
+// string after it. The seams of {} have nothing between them.
+func splitFields(raw: []u8, begin: usize, offset: usize, end: usize, id: usize) {
+    let last = written
+    var piece = id
+    var from = offset
+    var line = tokens[id].line
+    var p = tokens[id].from-begin
+    // A string in a field is not cut.
+    let parts = cuts
+    cuts = 0
+    for i in 0..parts {
+        let part = kudac.field_part[i]
+        if part.kind == kudac.FIELD_BRACE { continue }
+        while p < part.at as usize {
+            if raw[p] == 10 { line = line+1 }
+            p = p+1
+        }
+        tokens[piece].word = spellings[from..cutAt[i]].as_str()
+        tokens[piece].to = begin+p
+        from = cutAt[i]
+        let _open = addToken(0,",",line,begin+p,begin+p)
+        if part.kind == kudac.FIELD_VALUE { let _line = lexSpan(raw[0..part.to as usize],begin,part.from as usize,line,true) }
+        p = part.next as usize
+        let _close = addToken(0,",",line,begin+p,begin+p)
+        piece = addToken(3,"",line,begin+p,begin+p)
+    }
+    tokens[piece].word = spellings[from..last].as_str()
+    tokens[piece].to = begin+end
+}
+
 func lex(name: str, begin: usize, finish: usize) {
     let raw = storage[begin..finish]
     if unitCount+1 >= unitName.len { full(count-1,unitCount,"source files") }
@@ -135,10 +218,20 @@ func lex(name: str, begin: usize, finish: usize) {
     unitName[unitCount] = spellings[nameStart..written].as_str()
     inputStart[unitCount] = begin
     inputEnd[unitCount] = finish
+    let line = lexSpan(raw,begin,0,1,false)
+    tokens[count].line = line
+    tokens[count].unit = unitCount
+    tokens[count].from = finish
+    tokens[count].to = finish
+    count = count+1
+}
+// Read raw[at..] from a line of the file. A field of a format text is a part of
+// a string literal, so its own strings can have escaped quotes.
+func lexSpan(raw: []u8, begin: usize, at: usize, row: usize, field: bool) -> usize {
     var stack: [256]usize
     var depth: usize = 0
-    var line: usize = 1
-    var p: usize = 0
+    var line = row
+    var p = at
     while p < raw.len {
         if count+4 >= tokens.len { full(count-1,tokens.len,"tokens") }
         let c = raw[p]
@@ -168,10 +261,20 @@ func lex(name: str, begin: usize, finish: usize) {
         tokens[id].unit = unitCount
         tokens[id].from = begin+start
         var kind: usize = 0
-        if c == 34 || (c == 98 && p < raw.len && raw[p] == 34) {
+        if field && (c == 92 || (c == 98 && p < raw.len && raw[p] == 92)) {
+            kind = 3
+            if c == 98 { kind = 4; p = p+1 }
+            p = p+1
+            let first = p
+            while p < raw.len && raw[p] != 92 { p = p+1 }
+            if p+1 >= raw.len { errorAt(id,"KD1001 unfinished string") }
+            tokens[id].word = raw[first..p].as_str()
+            p = p+2
+        } else if c == 34 || (c == 98 && p < raw.len && raw[p] == 34) {
             kind = 3
             if c == 98 { kind = 4; p = p+1 }
             let offset = written
+            let format = !field && kind == 3 && printText(id)
             if kind == 3 && p+1 < raw.len && raw[p] == 34 && raw[p+1] == 34 {
                 p = p+2
                 let startBody = p
@@ -182,6 +285,8 @@ func lex(name: str, begin: usize, finish: usize) {
                     p = p+1
                 }
                 if p+2 >= raw.len { errorAt(id,"KD1001 unfinished multiline string") }
+                if format { readFields(raw,begin,startBody,p,p+3,id) }
+                cut = 0
                 multiline(raw,startBody,p,id)
                 p = p+3
             } else {
@@ -191,10 +296,17 @@ func lex(name: str, begin: usize, finish: usize) {
                     p = p+1
                 }
                 if p >= raw.len { errorAt(id,"KD1001 unfinished string") }
+                if format { readFields(raw,begin,firstByte,p,p+1,id) }
+                cut = 0
                 unescape(raw,firstByte,p,id)
                 p = p+1
             }
             tokens[id].word = spellings[offset..written].as_str()
+            if cuts > 0 {
+                tokens[id].kind = kind
+                splitFields(raw,begin,offset,p,id)
+                continue
+            }
         } else if alpha(c) {
             kind = 1
             while p < raw.len && (alpha(raw[p]) || digit(raw[p]) < 10) { p = p+1 }
@@ -234,9 +346,5 @@ func lex(name: str, begin: usize, finish: usize) {
         tokens[id].to = begin+p
     }
     if depth != 0 { errorAt(stack[depth-1],"KD1001 unclosed group") }
-    tokens[count].line = line
-    tokens[count].unit = unitCount
-    tokens[count].from = finish
-    tokens[count].to = finish
-    count = count+1
+    return line
 }

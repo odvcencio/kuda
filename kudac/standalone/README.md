@@ -1,8 +1,7 @@
 # Rebuild Kuda with the standalone Linux compiler
 
-Run these commands from the extracted Linux/amd64 or Linux/arm64 bundle. Choose new
-output names. Native builds create executables exclusively. Use a fresh
-output path for each build.
+Run these commands from the extracted Linux/amd64 or Linux/arm64 bundle.
+`kuda help` lists the commands, and a build replaces an earlier output.
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -21,6 +20,72 @@ grammar, runtime or standard library. Manifest paths are relative to the
 working directory. Only use a trusted library manifest. It defines the private
 Linux runtime and its system call interface.
 
+## Get help
+
+`kuda help`, `kuda --help` and `kuda -h` print one line for each command and
+exit with status 0. `kuda` alone prints the same list on standard error and
+exits with status 2. `kuda help build` and `kuda build --help` print the usage
+of one command.
+
+A wrong command line exits with status 2 and names the word that is wrong:
+
+~~~text
+$ ./bin/kuda biuld
+kuda: unknown command "biuld"
+did you mean "build"?
+run "kuda help" for the list
+$ ./bin/kuda lint --arch calc.kd
+kuda: unknown flag "--arch" for "kuda lint"
+usage: kuda lint [--strict] [--json] <file.kd>
+~~~
+
+The last group of the list holds the commands that only the older compiler,
+written in Go, has: for example `api`, `doctor` and `new`. That compiler is
+retired. Its source is at the tag `bootstrap-go-archive`, and v0.15.1 is its
+last release. This program does not have these commands. It says so, exits with
+status 2, and never starts another program for them:
+
+~~~text
+$ ./bin/kuda api
+kuda: the command "api" needs the Go-based compiler, which is a separate program
+that compiler is retired; its last release has it: go install github.com/odvcencio/kuda/cmd/kuda@v0.15.1
+then start it by its own path: this program does not start it for you
+~~~
+
+`check`, `verify`, `build` and `run` accept `--no-cache` and do nothing with
+it, because this compiler has no cache. The flag lets one script serve both
+compilers.
+
+## Build a program again
+
+`kuda build -o app` replaces `app` if it exists. The compiler writes the new
+program under another name in the same folder and renames it at the end:
+
+- A build that fails leaves the old file as it was.
+- A program can be replaced while it runs. The running copy goes on with the
+  old code, and the next start runs the new code.
+- The new file has mode 755, less the bits of your umask. It does not keep the
+  mode or the owner of the old file.
+- A symbolic link named `app` is replaced. The file that it points to stays.
+
+`app.seal.json` and `app.facts.json` are replaced in the same way, together with
+the program. They have mode 644, less the umask. A build without `--seal` or
+`--facts` leaves an earlier `app.seal.json` or `app.facts.json` where it is, so
+delete a file that describes an earlier program. The three positional forms,
+`--target=wasm32`, `gopkg` and `native`, replace their output too.
+
+The build refuses an output that is a folder, a device or a pipe, and an output
+that it also reads, such as a source file or `kuda.toml`:
+
+~~~text
+$ ./bin/kuda build -o calc.kd calc.kd
+kuda: cannot write calc.kd: the build reads this file
+~~~
+
+These refusals exit with status 1. A compiler that is killed while it writes can
+leave a file with a name such as `.kuda-build-4711` beside the output. You can
+delete it.
+
 ## Run a program or rebuild from a checkout
 
 ```sh
@@ -32,6 +97,7 @@ The driver accepts a source file or a package directory. The first
 `--` separates the input from program arguments. The standalone driver
 does not consult `KUDA_STAGE0` or execute a neighboring `kuda-stage0`.
 Run a separate legacy CLI explicitly for unsupported tools and targets.
+`kuda help` lists the commands that need it.
 
 In a source checkout, set `KUDA_BIN` to the absolute path of the current
 compiler and run `"$KUDA_BIN" run build.kd -- build`. The build task compiles
@@ -176,7 +242,7 @@ GTSV3RAW. The frozen Go frontend uses a different grammar format.
 
 A directory check parses each file separately, requires one package name
 and checks declarations together in filename order. It skips test files.
-A package can hold up to 1,048,576 bytes of source. See "Size limits".
+A package can hold up to 1,572,864 bytes of source. See "Size limits".
 The same directory form works for `verify`. For a single file, the CLI also
 accepts `lint`, `fmt`, `doc`, `test` and `verify`.
 
@@ -189,7 +255,7 @@ that you cannot write to. `verify` also searches for counterexamples, so it can
 refuse a program that builds. An error in the added part has the stage `build`:
 
 ~~~text
-kudac: build failed (1 errors)
+kuda: build failed (1 errors)
 cmd/main.kd:4:12: KD3201 at byte 72: match does not cover every error case: parse.ParseErr.NotDigit
 ~~~
 
@@ -230,7 +296,7 @@ These differences between `check` and `build` remain:
 - `check` of a package without `func main` does not check `@assert_fact`.
   `kuda facts` does. It does check `@realtime`.
 - A false `@assert_fact` is reported in the form of `build`, without the line
-  `kudac: build failed`. `check --json` prints that line on standard error and
+  `kuda: build failed`. `check --json` prints that line on standard error and
   the JSON object on standard output.
 
 ### Forms that the native compiler does not support
@@ -292,7 +358,7 @@ Without `--json`, each diagnostic line gives the file, line and column,
 the code and its byte offset, and then says what is wrong:
 
 ~~~text
-kudac: sema failed (1 errors)
+kuda: sema failed (1 errors)
 storage/mvcc.kd:58:5: KD3203 at byte 1764: fallible result discarded: handle it, propagate it with ?, or bind it with let _ =
 ~~~
 
@@ -386,7 +452,7 @@ Use `run` for the host platform. To execute a cross-compiled file, move it
 to a matching host or use a compatible emulator.
 
 Native package builds run the checker on the loaded files for each
-local package before code generation. The same limit of 1,048,576 bytes
+local package before code generation. The same limit of 1,572,864 bytes
 applies to each package, not to the whole program. The checker diagnoses unresolved direct calls,
 argument counts for named functions, duplicate fields and simple
 overlapping borrows. For state machines it checks the initial state,
@@ -438,7 +504,11 @@ analysis is incomplete for inferred types and indirect calls.
 
 Checks for raw pointers, volatile memory, foreign calls and assembly use
 separate permission rows. A read grant for `/unsafe/mmio` permits a
-volatile load. It cannot authorize a raw pointer dereference.
+volatile load. It cannot authorize a raw pointer dereference. The rules for
+calls go by the names of the built-in packages `raw`, `ffi`, `asm` and `mmio`.
+A local, a parameter or a package variable can have such a name too:
+`raw.as_str()` with a parameter `raw` is a plain method call and needs no
+permission.
 
 The checker, verifier and package build share safety checks. KD3006
 compares literal arena capacities and nested parallel groups with the
@@ -483,7 +553,7 @@ function in a package.
 | KD2402 | An implicit integer conversion that can lose values, `f64` to `f32`, and a float to an integer. | Cast with `as`. |
 | KD2015 | A struct, an array, an optional or a result as an argument of `print`, `println`, `eprint` or `eprintln`. It printed an address. | Print the fields, or test the optional first. |
 | KD2017 | A read of `.val` on an optional with no presence test in force. | Test `has_val`, `is_some()` or `is_none()` first, or use `??` or `unwrap_or`. |
-| KD2002 | A `{name}` field in a `print`, `println`, `eprint` or `eprintln` format that names nothing in scope. | Correct the name. |
+| KD2002 | A `{name}` field in a `print`, `println`, `eprint` or `eprintln` text that names nothing in scope. | Correct the name. |
 | KD3007 | A package variable that one `par` branch stores and another branch reads or stores, when a function that the branch calls makes either access. | Use `atomic` operations, send the state through a channel, or mark the variable `@guarded`. |
 | KD2004 | A whole-number literal that its type cannot hold, such as `let v: u8 = 300`, and a negative literal for an unsigned type. The program got the low bits, here 44. | Write a value of the type, give the literal a wider type, or cast it: `300 as u8`. |
 | KD2401 | A whole-number literal above the range of `u64`, and a float literal that its type cannot hold: one above the range, or one so small that it rounds to zero. | Write a value of the type. |
@@ -572,6 +642,23 @@ reads `(n) = 1`, `((n)) += 1` and `(p.a) = 1` as it reads the same
 store without them. This holds for KD2402, for KD3007, and for the rule
 that a loop body cannot store to the collection of its `for` loop
 (KD3306). A store to a tested name also ends the test for KD2017.
+
+A loop body cannot give away the source of its loop for a store either.
+`check` and `build` stop with KD3306 for each of these in the body, where
+the loop is `for i in n..4` or `for x in xs`:
+
+- `&mut n`, `&mut xs`, or a part such as `&mut xs[0]`
+- `xs` or a part such as `xs[1..3]` as the argument of a `[]mut T` parameter
+- a method on `n` or `xs` whose receiver is a `&mut T` or a `[]mut T`
+
+The rule covers what the assignment rule covers: a loop over the plain name
+of a local or a parameter, and a range that starts with such a name. A loop
+over a field (`p.xs`), a slice (`xs[0..4]`) or a package variable, and the
+end of a range, are not covered. The rule follows names. If you take
+`let r = &mut n` before the loop, `*r = 3` in the body builds. The range or
+the slice was read once, at the start of the loop, so such a store does not
+change how often the body runs. To change an array while you go over it, use
+the indexes: `for i in 0..xs.len { zero(xs) }`.
 
 The frozen Go compiler does not apply the rules in this section.
 
@@ -826,7 +913,7 @@ with error 13 and does not end the program.
 ### The manifest
 
 The build also writes `<output>.seal.json`. If it cannot write that file, it
-removes the program and exits with status 1. The same input gives the same
+writes no program either and exits with status 1. The same input gives the same
 bytes. The file holds no time and no host path. For a program that prints one
 line:
 
@@ -2600,6 +2687,76 @@ Each of these stops the build with `KD2415` and its own text:
 `Grid<u8, {Rows + 1}>` gets `KD1001` in a declaration of a variable. Give the
 sum a name with a `const` that holds the number. `dyn` gets `KD1001` as well.
 
+## Print values in a text
+
+`print`, `println` and `eprintln` fill in the fields of a text. The text must
+be a string literal and the first argument of the call. `eprint`, `log.info`
+and its siblings take the same texts, but this compiler does not support them
+yet (`KD2415`).
+
+~~~kuda
+pkg main
+
+func half(n: i64) -> !i64 { if n % 2 != 0 { fail 22 } return n / 2 }
+
+func main() -> i32 uses /io/stdout:wo {
+    let n: i64 = 6
+    let xs: [3]i64 = [7, 9, 11]
+    println("{n} {-n} {xs[1]} {n * 2 + 1} {half(n) ?? 0}")
+    println("{} of {}, and {xs.len} in all", xs[0], xs[2])
+    println("{{n}} is {n}")
+    return 0
+}
+~~~
+
+~~~text
+6 -6 9 13 3
+7 of 11, and 3 in all
+{n} is 6
+~~~
+
+| In the text | Prints |
+|---|---|
+| `{expression}` | The value. Any expression of a type that `println(x)` accepts works, with blanks around it if you like. |
+| `{}` | The next argument after the text. The number of `{}` and of arguments must match (`KD2006`). |
+| `{{` and `}}` | One brace, in a text that has an `{expression}` and in a call with more arguments. |
+
+The compiler treats a field like an argument. The checker applies the same
+rules to it: an unknown name is `KD2002`, a missing `uses` is `KD4201`, and
+`{r.val}` needs a presence test (`KD2017`). Fields run from left to right,
+each after the text before it is printed. A field with an index out of range
+or a division by zero stops the program with the line of the field. `?` in a
+field ends the function.
+
+These braces are text:
+
+- `{ }`, and an open brace that no brace closes, if a blank, a quote or the end
+  of the text follows it
+- JSON, that is a brace before a string and a colon: `{"n": {n}}`
+- in a call with more arguments, a brace before a sign that starts no
+  expression, as in `{%b0,%b1}`, and a pair that starts with a blank or a quote
+  and holds a `:`, `;`, `,`, another brace or a line end, as in
+  `{ color: {} }`
+
+A text that is the only argument and has no `{expression}` prints as it is.
+`println("{{n}}")` prints `{{n}}` with both braces, as in the Go-based
+compiler. To print any other text as it is, write `println("{}", text)`.
+
+Everything else between braces stops the build. `KD2415` names a form that
+this compiler does not support: a format as in `{n:x}`, an escape other than
+`\"`, a comment, or a field on more than one line. `KD1001` names a field that
+is not one expression or has no closing brace. It also names `}}` after two
+open braces that print as text. `println("{\"a\": {\"b\": {}}}", n)` would
+lose a brace, so write `} }`, or `{{` and `}}` for all of them.
+
+The Go-based compiler differs in four ways. It prints `0` for an unknown name.
+In a call with more arguments it prints `{n}` as text and fills in `{}` only.
+It reads the JSON above as a field with a format, and prints that wrong. If a
+brace is not closed, it prints the whole text as it is.
+
+`kuda build --target=native`, the small backend for one file, prints
+`{name}` and `{name.len}` only and refuses other fields.
+
 ## Constants and float output
 
 A package-level constant or variable can hold text, bytes or a float as well
@@ -2650,12 +2807,12 @@ fixed yet: it is not the same on amd64 and arm64.
 
 ## Size limits
 
-A package can hold up to 1,048,576 bytes of source. `check` and `build` count
+A package can hold up to 1,572,864 bytes of source. `check` and `build` count
 the files of the package together, without its test files, and refuse a larger
 package without checking any of it:
 
 ~~~text
-package app exceeds checker capacity: 1100582 bytes of source, limit 1048576 (52006 too many)
+package app exceeds checker capacity: 1600582 bytes of source, limit 1572864 (27718 too many)
 ~~~
 
 A package of any size can also fill one of the tables of the checker. The
@@ -2689,10 +2846,23 @@ bytes of source and 16,777,216 bytes of machine code and data. A program with
 function counts at each place where it is expanded. The message starts with
 `compiler capacity:` and also names the limit.
 
+The tables have a fixed size, so the compiler reserves 478 MB of address space
+at each start. It uses only the part that a package fills: 9 MB of memory for a
+check of a small file, 58 MB for a check of `kudac/standalone`.
+
 These limits apply to the compiler too. A tree whose `kudac/standalone`
-package is larger than 262,144 bytes needs a compiler that already has the
-1,048,576-byte limit. The 0.15.1 release refuses such a tree. Build an
-earlier revision of the tree first and use the result as the seed.
+package is larger than 262,144 bytes needs a compiler with a larger limit than
+the 0.15.1 release, which refuses such a tree. Build an earlier revision of the
+tree first and use the result as the seed.
+
+The largest package of this repository is the checker library, the files with
+`kudac=` in `kudac/standalone/native.libs`. A build of the compiler embeds them
+without a check. `scripts/test_kudac_capacity.kd` runs `kuda check` on them, as
+one package. The folder `kudac` itself does not pass `kuda check kudac`,
+because it holds more than that library. `main.kd` is the entry point of
+another program, so `main` is declared twice (`KD2001`). The function
+`cli_builtin_grammar` comes from `kudac/standalone/runtime/grammar.kd`, so its
+three calls are undefined names (`KD2002`).
 
 ## Typed errors
 

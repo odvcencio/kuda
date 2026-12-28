@@ -1,0 +1,304 @@
+#!/usr/bin/env -S kuda run
+
+// The command line of the standalone compiler: the files that `kuda build`
+// replaces, `kuda help`, and what a wrong command or flag gets. Supply the
+// standalone compiler. It runs with an empty PATH.
+var pool: [1048576]u8
+var used: usize
+var output: [65536]u8
+var outputSize: usize
+var compiler: str
+var folder: str
+var cases: usize
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a { pool[start + i] = c }
+    for i, c in b { pool[start + a.len + i] = c }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+func path(name: str) -> str { return cat(folder, cat("/", name)) }
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+// The last output, kept until the case ends.
+func text() -> str { return cat(output[0..outputSize].as_str(), "") }
+
+func save(name: str, data: str) uses /fs:rw {
+    let res = fs.write_file(path(name), data.bytes())
+    assert(res.err == 0 && res.val == data.len)
+}
+// The compiler with the arguments in line, in the folder of the test. A space
+// separates two arguments.
+func kuda(line: str) -> i32 uses /proc:exec { return start("PATH=", compiler, line) }
+func start(setting: str, bin: str, line: str) -> i32 uses /proc:exec {
+    var args: [32]str
+    args[0] = "-i"
+    args[1] = "-C"
+    args[2] = folder
+    args[3] = setting
+    args[4] = bin
+    var n: usize = 5
+    var from: usize = 0
+    for i in 0..line.len + 1 {
+        if i < line.len && line[i] != 32 { continue }
+        if i > from { args[n] = str.slice(line, from, i); n += 1 }
+        from = i + 1
+    }
+    return run("/usr/bin/env", args[0..n])
+}
+// A shell line in the folder of the test. $0 is the compiler.
+func shell(line: str) -> i32 uses /proc:exec {
+    let args: [6]str = ["-C", folder, "/bin/sh", "-c", line, compiler]
+    return run("/usr/bin/env", args)
+}
+func report(name: str, ok: bool, got: str) uses /io/stdout:wo {
+    cases += 1
+    if ok { println("PASS {}", name); return }
+    failed += 1
+    println("FAIL {}\n{}", name, got)
+}
+func expect(name: str, status: i32, wanted: i32, want: str) uses /io/stdout:wo {
+    let got = text()
+    if status == wanted && got == want { report(name, true, ""); return }
+    println("status {}, expected {} and [{}]", status, wanted, want)
+    report(name, false, got)
+}
+func program(says: str) -> str {
+    return cat("pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"", cat(says, "\")\n    return 0\n}\n"))
+}
+
+// --- Files that a build replaces ---
+
+// The program app says what it should, and the folder holds no file of a build
+// that failed. A build keeps its new files under names that start with a dot.
+func holds(name: str, says: str) uses /proc:exec, /io/stdout:wo {
+    let empty: [0]str = []
+    expect(cat(name, ": the program"), run(path("app"), empty), 0, says)
+    expect(cat(name, ": no other file"), shell("ls -A | grep -c '^[.]'"), 1, "0\n")
+}
+func replaced() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    save("one.kd", program("one"))
+    save("two.kd", program("two"))
+    save("bad.kd", "pkg main\nfunc main() -> i32 { return missing }\n")
+    expect("first build", kuda("build -o app one.kd"), 0, "")
+    holds("first build", "one\n")
+    expect("second build", kuda("build -o app two.kd"), 0, "")
+    holds("second build", "two\n")
+    expect("mode of the program", shell("umask 022; \"$0\" build -o app one.kd && stat -c %a app"), 0, "755\n")
+    expect("mode under another umask", shell("umask 077; \"$0\" build -o app one.kd && stat -c %a app"), 0, "700\n")
+    // Three builds that fail: in the checker, at the start of a file and in
+    // the middle of one.
+    report("a build with an error", kuda("build -o app bad.kd") == 2, text())
+    holds("a build with an error", "one\n")
+    report("a folder that does not exist", kuda("build -o none/app one.kd") == 1 && text() == "cannot create none/app (error 2)\n", text())
+    expect("a write that fails", shell("trap '' XFSZ; ulimit -f 0; exec \"$0\" build -o app two.kd"), 1, "cannot create app (error 27)\n")
+    holds("a write that fails", "one\n")
+}
+// The program starts the compiler, which replaces the program. The running
+// copy then goes on to its end.
+func whileRunning() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    save("self.kd", """
+        pkg main
+        func main() -> i32 uses /proc:exec, /io/stdout:wo {
+            let args: [4]str = ["build", "-o", os.argv(2), os.argv(3)]
+            let built = proc.spawn(os.argv(1), args)
+            if built.err != 0 || built.val != 0 { return 9 }
+            println("the old program ends")
+            return 3
+        }
+        """)
+    expect("build a program that replaces itself", kuda("build -o app self.kd"), 0, "")
+    expect("replaced while it runs", start("PATH=", path("app"), cat(compiler, " app two.kd")), 3, "the old program ends\n")
+    holds("replaced while it runs", "two\n")
+}
+func beside() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    // The programs do not run, so a kernel without Landlock is enough.
+    expect("a build with two papers", kuda("build --seal --facts -o sealed one.kd"), 0, "")
+    expect("a second build with two papers", shell("umask 022; echo old > sealed.seal.json; echo old > sealed.facts.json; \"$0\" build --seal --facts -o sealed two.kd && stat -c '%a %n' sealed sealed.* && grep -c kuda-seal-1 sealed.seal.json && grep -c kuda-facts-1 sealed.facts.json"), 0, "755 sealed\n644 sealed.facts.json\n644 sealed.seal.json\n1\n1\n")
+    // One of the three files cannot be written, so none changes.
+    expect("a paper that cannot be written", shell("cp sealed kept; rm sealed.facts.json; mkdir sealed.facts.json; \"$0\" build --seal --facts -o sealed one.kd; echo $?; cmp sealed kept && ls -A | grep -c '^[.]'"), 1, "kuda: cannot write sealed.facts.json: it is a folder\n1\n0\n")
+    // The checker library compiles these.
+    save("kernel.kd", "pkg kernel\nfunc Answer(n: i64) -> i64 { return n * 7 }\nfunc main() -> i32 { return Answer(6) as i32 }\n")
+    let forms: [3]str = ["--target=wasm32 kernel.kd kernel.out", "--target=gopkg kernel.kd kernel.out", "--target=native --platform=linux/amd64 kernel.kd kernel.out"]
+    for form in forms {
+        let line = cat("build ", form)
+        expect(cat("first ", line), kuda(line), 0, "")
+        expect(cat("second ", line), kuda(line), 0, "")
+    }
+    expect("the program of --target=native", start("PATH=", path("kernel.out"), ""), 42, "")
+    report("a kernel with an error", kuda("build --target=wasm32 bad.kd kernel.out") == 1, text())
+    expect("the program after an error", start("PATH=", path("kernel.out"), ""), 42, "")
+    expect("mode of --target=native", shell("umask 022; \"$0\" build --target=native --platform=linux/amd64 kernel.kd kernel.out && stat -c %a kernel.out"), 0, "755\n")
+}
+func otherOutputs() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let _made = shell("mkdir -p folder project; ln -s app link; mkfifo pipe")
+    expect("the output is a folder", kuda("build -o folder one.kd"), 1, "kuda: cannot write folder: it is a folder\n")
+    expect("the output is a folder with a slash", kuda("build -o folder/ one.kd"), 1, "kuda: cannot write folder/: it is a folder\n")
+    // A device is refused in the same way. No case tries one: a mistake would
+    // replace /dev/null when root runs the suite.
+    expect("the output is a pipe", kuda("build -o pipe one.kd"), 1, "kuda: cannot write pipe: it is not a regular file\n")
+    expect("a kernel into a folder", kuda("build --target=wasm32 kernel.kd folder"), 1, "kuda: cannot write folder: it is a folder\n")
+    // Nothing that the build reads can be its output, under any name.
+    expect("the output is the source", kuda("build -o one.kd one.kd"), 1, "kuda: cannot write one.kd: the build reads this file\n")
+    expect("the output is the source by another name", kuda("build -o folder/../one.kd one.kd"), 1, "kuda: cannot write folder/../one.kd: the build reads this file\n")
+    expect("a kernel onto its source", kuda("build --target=wasm32 kernel.kd ./kernel.kd"), 1, "kuda: cannot write ./kernel.kd: the build reads this file\n")
+    save("project/kuda.toml", "[package]\nname = \"project\"\nversion = \"0.1.0\"\n")
+    save("project/main.kd", program("project"))
+    expect("the output is a file of the package", kuda("build -o project/main.kd project"), 1, "kuda: cannot write project/main.kd: the build reads this file\n")
+    expect("the output is the manifest", kuda("build -o project/kuda.toml project"), 1, "kuda: cannot write project/kuda.toml: the build reads this file\n")
+    expect("a program inside its package", kuda("build -o project/project project"), 0, "")
+    // A link is replaced. The file that it names stays.
+    expect("the output is a link", kuda("build -o link one.kd"), 0, "")
+    expect("the link is a program now", shell("test -L link || ./link"), 0, "one\n")
+    holds("the file behind the link", "two\n")
+}
+
+// --- Help, commands and flags ---
+
+func commandLines(help: str) uses /proc:exec, /io/stdout:wo {
+    var group: usize = 0
+    var start: usize = 0
+    var wide: usize = 0
+    var count: usize = 0
+    for i in 0..help.len {
+        if help[i] != 10 { continue }
+        let line = str.slice(help, start, i)
+        start = i + 1
+        if line.len > 80 { wide += 1 }
+        if line == "build and run" || line == "check and test" || line == "tools" || line.starts_with("commands that need") { group += 1 }
+        if !line.starts_with("  ") { continue }
+        count += 1
+        var end: usize = 2
+        while end < line.len && line[end] != 32 { end += 1 }
+        let name = str.slice(line, 2, end)
+        let mark = used
+        let status = kuda(cat("help ", name))
+        let got = text()
+        if group < 4 { report(cat("kuda help ", name), status == 0 && str.contains(got, cat("usage: kuda ", name)), got) }
+        else { needsGo(name, "PATH=", compiler) }
+        used = mark
+    }
+    report("help has four groups", group == 4, help)
+    report("help names every command", count == 45, help)
+    report("help fits 80 columns", wide == 0, help)
+}
+// A command that only the Go-based compiler has.
+func needsGo(name: str, setting: str, bin: str) uses /proc:exec, /io/stdout:wo {
+    let status = start(setting, bin, name)
+    let got = text()
+    let want = cat("kuda: the command \"", cat(name, "\" needs the Go-based compiler, which is a separate program\n"))
+    report(cat("kuda ", name), status == 2 && got.starts_with(want) && str.contains(got, "go install "), got)
+}
+func help() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let status = kuda("help")
+    let list = text()
+    report("kuda help", status == 0 && list.starts_with("usage: kuda <command>"), list)
+    expect("kuda --help", kuda("--help"), 0, list)
+    expect("kuda -h", kuda("-h"), 0, list)
+    expect("kuda alone", kuda(""), 2, list)
+    expect("help is output", shell("\"$0\" help 2>/dev/null"), 0, list)
+    expect("the list without a command is an error", shell("\"$0\" 2>/dev/null"), 2, "")
+    commandLines(list)
+    let usage = "usage: kuda lint [--strict] [--json] <file.kd>\n"
+    expect("--help after a command", kuda("lint --help"), 0, usage)
+    expect("-h after a command", kuda("lint one.kd -h"), 0, usage)
+    expect("a command without its argument", kuda("lint"), 2, usage)
+    expect("kuda help for an unknown command", kuda("help nosuchcommand"), 2, "kuda: unknown command \"nosuchcommand\"\nrun \"kuda help\" for the list\n")
+}
+func unknownCommands() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    expect("an unknown command", kuda("nosuchcommand"), 2, "kuda: unknown command \"nosuchcommand\"\nrun \"kuda help\" for the list\n")
+    let wrong: [6]str = ["biuld", "chek", "tests", "vrify", "Run", "explain-eror"]
+    let right: [6]str = ["build", "check", "test", "verify", "run", "explain-error"]
+    for i in 0..wrong.len {
+        let want = cat(cat("kuda: unknown command \"", wrong[i]), cat("\"\ndid you mean \"", cat(right[i], "\"?\nrun \"kuda help\" for the list\n")))
+        expect(cat("kuda ", wrong[i]), kuda(wrong[i]), 2, want)
+    }
+    // Two edits turn a name of one or two letters into any other.
+    expect("a name of one letter", kuda("x"), 2, "kuda: unknown command \"x\"\nrun \"kuda help\" for the list\n")
+    // This program starts no other compiler, also when it could find one.
+    save("other.kd", program("the other compiler ran"))
+    let _copied = shell("mkdir -p bin && cp \"$0\" bin/kuda")
+    expect("build the other compiler", kuda("build -o bin/kuda-stage0 other.kd"), 0, "")
+    needsGo("api", cat("KUDA_STAGE0=", path("bin/kuda-stage0")), path("bin/kuda"))
+    needsGo("doctor", "PATH=bin", path("bin/kuda"))
+}
+func flags() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let names: [19]str = ["build", "run", "check", "verify", "lint", "test", "doc", "entity", "facts", "fmt", "grammar", "lsp", "mcp", "merge", "merge-driver", "mll-dir", "pkg", "tape", "version"]
+    for name in names {
+        let status = kuda(cat(name, " --nonsense one.kd"))
+        let got = text()
+        let want = cat("kuda: unknown flag \"--nonsense\" for \"kuda ", cat(name, cat("\"\nusage: kuda ", name)))
+        report(cat("an unknown flag of ", name), status == 2 && got.starts_with(want), got)
+    }
+    report("an unknown flag after the output", kuda("build -o app one.kd --nonsense") == 2 && text().starts_with("kuda: unknown flag \"--nonsense\" for \"kuda build\"\n"), text())
+    report("an unknown target", kuda("build --target=nonsense -o app one.kd") == 2 && text().starts_with("kuda: unknown target nonsense (expected native, wasm32 or gopkg)\n"), text())
+    report("a build without an output", kuda("build one.kd") == 2 && text().starts_with("kuda: a build needs -o <output>\n"), text())
+    report("a build without a source", kuda("build -o app") == 2 && text().starts_with("kuda: a build needs a source file or a directory\n"), text())
+    save("arguments.kd", "pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"{} {}\", os.argv(1), os.argv(2))\n    return 0\n}\n")
+    expect("the flags of a program are its own", kuda("run arguments.kd --nonsense --help"), 0, "--nonsense --help\n")
+}
+func noCache() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    save("part.kd", "pkg part\nfunc F() -> i32 { return 1 }\n")
+    save("wrong.kd", "pkg part\nfunc F() -> i32 { return missing() }\n")
+    let passed = "check passed (1 declarations)\n"
+    let object = "{\"ok\":true,\"stage\":\"sema\",\"errors\":0,\"decls\":1,\"codes\":[]}\n"
+    expect("check --no-cache of a program", kuda("check --no-cache one.kd"), 0, passed)
+    expect("check --no-cache of a part", kuda("check --no-cache part.kd"), 0, passed)
+    expect("check --no-cache of a directory", kuda("check --no-cache project"), 0, passed)
+    expect("check with --no-cache last", kuda("check part.kd --no-cache"), 0, passed)
+    expect("check with two flags", kuda("check --json --no-cache part.kd"), 0, object)
+    expect("check with two flags, the other way round", kuda("check --no-cache --json one.kd"), 0, object)
+    report("check --no-cache finds the error", kuda("check --no-cache wrong.kd") == 1 && str.contains(text(), "KD2002"), text())
+}
+// The program is kuda. kudac is the name of the library inside it.
+func ownName() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    save("syntax.kd", "pkg main\nfunc main( {\n")
+    save("form.kd", "pkg main\nfunc main() -> i32 { let f = |x: i32| x + 1\nreturn f(1) }\n")
+    let lines: [15]str = ["check bad.kd", "check wrong.kd", "check syntax.kd", "check form.kd", "check nothing.kd", "check nothing", "verify wrong.kd", "lint nothing.kd", "fmt nothing.kd", "fmt syntax.kd", "doc nothing.kd", "entity list nothing.kd", "merge one.kd nothing.kd", "test --list nothing.kd", "build --target=wasm32 one.kd one.wasm"]
+    for line in lines {
+        let status = kuda(line)
+        let got = text()
+        report(cat("own name in kuda ", line), status != 0 && got != "" && !str.contains(got, "kudac"), got)
+    }
+    expect("the first line of a refusal", kuda("check wrong.kd"), 1, "kuda: sema failed (1 errors)\nwrong.kd:2:26: KD2002 at byte 34: undefined name, or @repr type is not an integer\n")
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_cli path-to-compiler")
+        return 2
+    }
+    // The compiler runs in another folder, so it needs an absolute path.
+    let real: [1]str = [os.argv(1)]
+    if run("/usr/bin/realpath", real) != 0 || outputSize < 2 { eprintln("FAIL finding {}", os.argv(1)); return 1 }
+    compiler = cat(output[0..outputSize - 1].as_str(), "")
+    let mk: [3]str = ["-d", "-t", "kuda-cli.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    replaced()
+    whileRunning()
+    beside()
+    otherOutputs()
+    help()
+    unknownCommands()
+    flags()
+    noCache()
+    ownName()
+    let cleanup: [3]str = ["-rf", "--", folder]
+    let cleaned = run("/bin/rm", cleanup)
+    if failed != 0 { println("{} of {} cases failed", failed, cases) }
+    if failed != 0 || cleaned != 0 { return 1 }
+    println("{} cases passed", cases)
+    return 0
+}

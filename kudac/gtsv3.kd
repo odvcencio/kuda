@@ -28,16 +28,16 @@ const GTSV3_MAX_STATES: u32 = 2048
 const GTSV3_MAX_SYMS: u32 = 512
 // One node per source byte at the package limit. The densest source in this
 // repository uses 0.63 nodes per byte.
-const GTSV3_MAX_NODES: u32 = 1048576
-const GTSV3_MAX_KIDS: u32 = 1048576
+const GTSV3_MAX_NODES: u32 = 1572864
+const GTSV3_MAX_KIDS: u32 = 1572864
 const GTSV3_MAX_STACK: u32 = 8192
 const GTSV3_MAX_SUBS: u32 = 256
 // Every pending entry of the traversal is a distinct node, so this cannot fill.
-const GTSV3_MAX_TRAV: u32 = 1048576
+const GTSV3_MAX_TRAV: u32 = 1572864
 // A package may hold PACKAGE_MAX bytes of source. Inserted semicolons never
 // outnumber the source bytes, so ASI_MAX holds any package that fits.
-const PACKAGE_MAX: u32 = 1048576
-const ASI_MAX: u32 = 2097152
+const PACKAGE_MAX: u32 = 1572864
+const ASI_MAX: u32 = 3145728
 
 const GTSV3_FNV_OFFSET: u64 = 14695981039346656037u64
 const GTSV3_FNV_PRIME: u64 = 1099511628211u64
@@ -1993,6 +1993,17 @@ func asi_tuple_binding(src: []u8,pos: u32) -> bool {
     return p < src.len && src[p] == 44
 }
 
+// The closing quotes of a multi-line string, or the end of the source.
+func asi_text_end(src: []u8, from: u32) -> u32 {
+    var p: u32 = from
+    while p + 2u32 < (src.len as u32) {
+        if src[p as usize] == 92u8 { p = p + 2u32; continue }
+        if src[p as usize] == 34u8 && src[(p + 1u32) as usize] == 34u8 && src[(p + 2u32) as usize] == 34u8 { return p }
+        p = p + 1u32
+    }
+    return src.len as u32
+}
+
 func asi_normalize(src: []u8) -> []u8 {
     g_asi_len = 0u32
     g_asi_overflow = false
@@ -2028,6 +2039,12 @@ func asi_normalize(src: []u8) -> []u8 {
     var stmt_is_func: bool = false
     var stmt_saw_arrow: bool = false
     var stmt_arrow_not_void: bool = false
+    // 1 after the name of a print function, 2 after its parenthesis.
+    var print_call: u32 = 0u32
+    var after_dot: bool = false
+    asi_field_reason = 0
+    asi_fields = asi_lower
+    asi_lower = false
 
     while i < n {
         let c: u8 = src[i as usize]
@@ -2133,6 +2150,12 @@ func asi_normalize(src: []u8) -> []u8 {
             }
             continue
         }
+        let print_text: bool = print_call == 2u32 && asi_fields && c == 34u8
+        let print_open: bool = print_call == 1u32 && c == 40u8
+        let member: bool = after_dot
+        after_dot = c == 46u8
+        print_call = 0u32
+        if print_open { print_call = 2u32; }
         // Attribute `@name` / `@name(...)`
         // A bare mode attribute may be followed by another attribute on the same line.
         if c == 64u8 && paren_depth == 0u32 && in_attr && attr_saw_name {
@@ -2150,6 +2173,17 @@ func asi_normalize(src: []u8) -> []u8 {
         // Multi-line string literal """\r?\n...\n"""
         if c == 34u8 && (i + 3u32) < n && src[(i + 1u32) as usize] == 34u8 && src[(i + 2u32) as usize] == 34u8 &&
            (src[(i + 3u32) as usize] == 10u8 || (src[(i + 3u32) as usize] == 13u8 && (i + 4u32) < n && src[(i + 4u32) as usize] == 10u8)) {
+            if print_text {
+                let stop: u32 = asi_text_end(src, i + 3u32)
+                if stop + 3u32 <= n && field_literal(src, i, i + 3u32, stop, stop + 3u32) {
+                    i = stop + 3u32
+                    prev_can_end = true
+                    prev_end_out = g_asi_len
+                    prev_was_id = false
+                    prev_tok_is_group_kw = 0u8
+                    continue
+                }
+            }
             asi_put(34u8)
             asi_put(34u8)
             asi_put(34u8)
@@ -2181,6 +2215,20 @@ func asi_normalize(src: []u8) -> []u8 {
         }
         // String literal or byte string literal b"..."
         if c == 34u8 || (c == 98u8 && (i + 1u32) < n && src[(i + 1u32) as usize] == 34u8) {
+            if print_text {
+                var stop: u32 = i + 1u32
+                while stop < n && src[stop as usize] != 34u8 {
+                    if src[stop as usize] == 92u8 { stop = stop + 1u32; }
+                    stop = stop + 1u32
+                }
+                if stop < n && field_literal(src, i, i + 1u32, stop, stop + 1u32) {
+                    i = stop + 1u32
+                    prev_can_end = true
+                    prev_end_out = g_asi_len
+                    prev_was_id = false
+                    continue
+                }
+            }
             if c == 98u8 {
                 asi_put(c)
                 i = i + 1u32
@@ -2230,6 +2278,7 @@ func asi_normalize(src: []u8) -> []u8 {
                 asi_put(src[i as usize])
                 i = i + 1u32
             }
+            if !member && field_call(src, st, i) { print_call = 1u32; }
             if paren_depth == 0u32 {
                 if in_attr && attr_saw_name {
                     in_attr = false
@@ -2536,4 +2585,303 @@ func asi_normalize(src: []u8) -> []u8 {
 
 func gtsv3_error_count() -> u32 {
     return g_last_errors
+}
+
+// ── Format texts ────────────────────────────────────────────────────────────
+// The first argument of a print call is a format text if it is a string
+// literal: println("{n + 1} of {}", total). One reader finds its parts for the
+// checker and for the code generator, so both see the same fields.
+//
+// {expression} prints a value and {} prints the next argument. {{ and }} print
+// one brace. A text that is the only argument and has no {expression} prints
+// as it is, also with {{ or }} in it. These braces are text, not a field:
+//   - around nothing but blanks, and one that no brace closes, if a blank or a
+//     quote follows it
+//   - before a string and a colon, as in {"name": 1}
+//   - in a call with more arguments, where Kuda reads only {} and {{: braces
+//     that no expression can fill, as in {%b0,%b1} or { color: red }
+const FIELD_VALUE: u32 = 1
+const FIELD_NEXT: u32 = 2
+const FIELD_BRACE: u32 = 3
+const FIELD_NONE: u32 = 4294967295
+struct FieldPart {
+    kind: u32,
+    // The span of the part, and of the expression in it.
+    at: u32,
+    next: u32,
+    from: u32,
+    to: u32,
+}
+var field_part: [1024]FieldPart
+var field_count: usize
+var field_values: usize
+// The first form that cannot be read: a number of field_text, or 0 for none.
+// The reasons have no constants, because ir.kd holds 256 in one program and
+// the seven files of the bootstrap compiler need almost all of them.
+func field_text(reason: u32) -> str {
+    if reason == 1 { return "KD2415 more than 1024 fields in one format text" }
+    if reason == 2 { return "KD1001 }} in a format text prints one brace: put a blank between the two, or write {{ and }} for every brace" }
+    if reason == 3 { return "KD1001 a format field has no closing brace" }
+    if reason == 4 { return "an escape in a format field" }
+    if reason == 5 { return "a format field on more than one line" }
+    if reason == 6 { return "a comment in a format field" }
+    if reason == 7 { return "a format after : in a format field" }
+    return ""
+}
+var field_reason: u32
+var field_reason_at: u32
+var field_size: u32
+// Set for a text whose escapes are decoded already.
+var field_plain: bool
+
+// The byte that the source at p stands for. field_size is its length there.
+func field_byte(src: []u8, p: u32, stop: u32) -> u32 {
+    field_size = 1
+    let c = src[p] as u32
+    if c != 92 || field_plain || p+1 >= stop { return c }
+    field_size = 2
+    let e = src[p+1] as u32
+    if e == 110 { return 10 }
+    if e == 114 { return 13 }
+    if e == 116 { return 9 }
+    if e == 48 { return 0 }
+    if e == 120 && p+3 < stop {
+        field_size = 4
+        return field_digit(src[p+2])*16+field_digit(src[p+3])
+    }
+    return e
+}
+func field_digit(c: u8) -> u32 {
+    if c >= 48 && c <= 57 { return (c-48) as u32 }
+    if c >= 65 && c <= 70 { return (c-55) as u32 }
+    if c >= 97 && c <= 102 { return (c-87) as u32 }
+    return 0
+}
+func field_blanks(src: []u8, from: u32, stop: u32) -> u32 {
+    var p = from
+    while p < stop {
+        let c = field_byte(src,p,stop)
+        if c != 32 && (c < 9 || c > 13) { return p }
+        p = p+field_size
+    }
+    return p
+}
+// The end of the string that starts at p, or stop.
+func field_string(src: []u8, p: u32, stop: u32) -> u32 {
+    let _quote = field_byte(src,p,stop)
+    var i = p+field_size
+    while i < stop {
+        let c = field_byte(src,i,stop)
+        i = i+field_size
+        if c == 34 { return i }
+        if c == 92 && i < stop {
+            let _escaped = field_byte(src,i,stop)
+            i = i+field_size
+        }
+    }
+    return stop
+}
+// "name": as in JSON.
+func field_key(src: []u8, p: u32, stop: u32) -> bool {
+    let end = field_blanks(src,field_string(src,p,stop),stop)
+    return end < stop && field_byte(src,end,stop) == 58
+}
+func field_starts(src: []u8, p: u32, stop: u32) -> bool {
+    let c = field_byte(src,p,stop)
+    if c == 60 { return p+1 < stop && src[p+1] == 45 }
+    return c >= 128 || (c >= 48 && c <= 57) || asi_is_id_start(c as u8) ||
+        c == 33 || c == 38 || c == 40 || c == 42 || c == 45 || c == 91 || c == 126
+}
+func field_refuse(reason: u32, at: u32) {
+    if field_reason != 0 { return }
+    field_reason = reason
+    field_reason_at = at
+}
+func field_put(kind: u32, at: u32, next: u32, from: u32, to: u32) {
+    if field_count == field_part.len { field_refuse(1,at); return }
+    field_part[field_count] = FieldPart.{ kind: kind, at: at, next: next, from: from, to: to }
+    field_count = field_count+1
+    if kind == FIELD_VALUE { field_values = field_values+1 }
+}
+
+// Read the text in src[from..stop], which lies between the quotes. many tells
+// that the call has more arguments.
+func field_scan(src: []u8, from: u32, stop: u32, many: bool) {
+    field_count = 0
+    field_values = 0
+    field_reason = 0
+    // Braces that print as text and are still open, and a }} that would close
+    // two of them.
+    var open: u32 = 0
+    var both = FIELD_NONE
+    var p = from
+    while p < stop && field_reason == 0 {
+        let c = field_byte(src,p,stop)
+        let next = p+field_size
+        if c != 123 && c != 125 { p = next; continue }
+        if next < stop && field_byte(src,next,stop) == c {
+            let twin = next+field_size
+            if c == 125 {
+                if open > 1 && both == FIELD_NONE { both = p }
+                if open > 0 { open = open-1 }
+            }
+            field_put(FIELD_BRACE,p,twin,p,p)
+            p = twin
+            continue
+        }
+        if c == 125 {
+            if open > 0 { open = open-1 }
+            p = next
+            continue
+        }
+        let end = field_open(src,p,next,stop,many)
+        if end == FIELD_NONE { open = open+1; p = next } else { p = end }
+    }
+    if both != FIELD_NONE && (many || field_values > 0) {
+        field_refuse(2,both)
+    }
+}
+
+// Read one brace that opens at `at`. Return where the text goes on after a
+// field, or FIELD_NONE for a brace that is text.
+func field_open(src: []u8, at: u32, next: u32, stop: u32, many: bool) -> u32 {
+    let a = field_blanks(src,next,stop)
+    if a == stop { return FIELD_NONE }
+    let first = field_byte(src,a,stop)
+    let after = a+field_size
+    if first == 125 {
+        if a == next { field_put(FIELD_NEXT,at,after,a,a) }
+        return after
+    }
+    if first == 34 && field_key(src,a,stop) { return FIELD_NONE }
+    // Find the closing brace, and what tells a field from text.
+    let loose = a != next || first == 34
+    var depth: u32 = 0
+    var colon = FIELD_NONE
+    var text = false
+    var refused: u32 = 0
+    var p = a
+    var last = a
+    var close = FIELD_NONE
+    while p < stop {
+        let c = field_byte(src,p,stop)
+        let size = field_size
+        if c == 125 && depth == 0 { close = p; break }
+        if src[p] == 92 && c != 34 { refused = 4; text = true }
+        if c == 34 {
+            let end = field_string(src,p,stop)
+            var i = p+size
+            while i+size < end {
+                if src[i] == 92 && refused == 0 { refused = 4 }
+                i = i+1
+            }
+            p = end
+            last = end
+            continue
+        }
+        if c == 123 { text = true }
+        if c == 40 || c == 91 || c == 123 { depth = depth+1 }
+        else if (c == 41 || c == 93 || c == 125) && depth > 0 { depth = depth-1 }
+        else if depth == 0 && c == 58 && colon == FIELD_NONE { colon = p }
+        else if depth == 0 && (c == 44 || c == 59) { text = true }
+        else if c == 10 { text = true; if refused == 0 { refused = 5 } }
+        else if c == 47 && p+1 < stop && (src[p+1] == 47 || src[p+1] == 42) && refused == 0 { refused = 6 }
+        p = p+size
+        if c > 32 { last = p }
+    }
+    if close == FIELD_NONE {
+        if loose || !field_starts(src,a,stop) { return FIELD_NONE }
+        field_refuse(3,at)
+        return stop
+    }
+    let _brace = field_byte(src,close,stop)
+    let end = close+field_size
+    if many && loose && (text || colon != FIELD_NONE) { return FIELD_NONE }
+    if many && !loose && !field_starts(src,a,stop) { return FIELD_NONE }
+    if colon != FIELD_NONE {
+        if colon == a || field_blanks(src,colon+1,stop) != close { field_refuse(7,at); return end }
+        last = colon
+        while last > a && src[last-1] == 32 { last = last-1 }
+    }
+    if refused != 0 { field_refuse(refused,at); return end }
+    field_put(FIELD_VALUE,at,end,a,last)
+    return end
+}
+
+// Whether the source after the literal that ends at p makes it a format text,
+// and whether the call has more arguments.
+func field_follows(src: []u8, p: u32) -> u32 {
+    let next = asi_skip_ws_comments(src,p)
+    if next < src.len && src[next] == 41 { return 1 }
+    if next < src.len && src[next] == 44 { return 2 }
+    return 0
+}
+func field_call(src: []u8, st: u32, en: u32) -> bool {
+    return asi_word_eq(src,st,en,"print") || asi_word_eq(src,st,en,"println") ||
+        asi_word_eq(src,st,en,"eprint") || asi_word_eq(src,st,en,"eprintln")
+}
+
+// The checker reads a field as an argument of the call, so each rule for an
+// expression holds in a field too. Every byte keeps its offset: the literal in
+// println("{a} and {b + 1}") becomes 0,a      ,b + 1 with blanks around it.
+var asi_fields: bool
+var asi_lower: bool
+// The first field of the source that cannot be read, and its place.
+var asi_field_reason: u32
+var asi_field_at: u32
+func asi_check(src: []u8) -> []u8 {
+    asi_lower = true
+    return asi_normalize(src)
+}
+func field_blank(src: []u8, from: u32, to: u32) {
+    var i = from
+    while i < to {
+        if src[i] == 10 || src[i] == 13 { asi_put(src[i]) } else { asi_put(32) }
+        i = i+1
+    }
+}
+func field_arguments(src: []u8, start: u32, end: u32) {
+    asi_put(48)
+    var at = start+1
+    for k in 0..field_count {
+        let f = field_part[k]
+        if f.kind != FIELD_VALUE { continue }
+        field_blank(src,at,f.at)
+        asi_put(44)
+        field_blank(src,f.at+1,f.from)
+        var p = f.from
+        var open = false
+        while p < f.to {
+            if src[p] != 92 || p+1 >= f.to { asi_put(src[p]); p = p+1; continue }
+            // An escaped quote starts or ends a string of the expression.
+            if open { asi_put(34); asi_put(32) }
+            else if p > f.from && src[p-1] == 98 && (p-1 == f.from || !asi_is_id_cont(src[p-2])) {
+                g_asi_buf[(g_asi_len-1) as usize] = 32
+                asi_put(98)
+                asi_put(34)
+            } else { asi_put(32); asi_put(34) }
+            open = !open
+            p = p+2
+        }
+        field_blank(src,f.to,f.next)
+        at = f.next
+    }
+    field_blank(src,at,end)
+}
+// Read the literal in src[start..end], whose text starts at `body`. A text
+// with a form that cannot be read stays a string, and sema_check reports it.
+func field_literal(src: []u8, start: u32, body: u32, stop: u32, end: u32) -> bool {
+    let follows = field_follows(src,end)
+    if follows == 0 { return false }
+    field_scan(src,body,stop,follows == 2)
+    if field_reason != 0 {
+        if asi_field_reason == 0 {
+            asi_field_reason = field_reason
+            asi_field_at = g_asi_len+(field_reason_at-start)
+        }
+        return false
+    }
+    if field_values == 0 { return false }
+    field_arguments(src,start,end)
+    return true
 }
