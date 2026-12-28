@@ -104,6 +104,18 @@ var g_pkg_dep_ver_end: [128]u32
 var g_pkg_dep_caps_mask: [128]u64
 var g_pkg_dep_flags: [128]u32
 var g_pkg_dep_count: u32 = 0
+// A module identity is never itself a filesystem path. Preserve it until
+// [replace] and [dependencies] have both been read, in either order.
+var g_pkg_module_start: [128]u32
+var g_pkg_module_end: [128]u32
+struct PkgReplacement {
+    key_start: u32
+    key_end: u32
+    path_start: u32
+    path_end: u32
+}
+var g_pkg_replacements: [128]PkgReplacement
+var g_pkg_replace_count: u32 = 0
 
 // Dependency DAG adjacency list: edge (u -> v) means u depends on v (v before u).
 var g_pkg_dag_n: u32 = 0
@@ -330,6 +342,51 @@ func pkg_count_str_array(src: []u8, pos: u32, end: u32) -> u32 {
     return cnt
 }
 
+func pkg_replacement(src: []u8, start: u32, end: u32) -> u32 {
+    if start < end {
+        let key = str.from_bytes(src[start..end])
+        for i in 0..g_pkg_replace_count {
+            let r = g_pkg_replacements[i]
+            if pkg_span_eq(src, r.key_start, r.key_end, key) { return i as u32 }
+        }
+    }
+    return g_pkg_replace_count
+}
+
+func pkg_parse_replace(src: []u8, ks: u32, ke: u32, vs: u32, ve: u32) -> u32 {
+    if g_pkg_replace_count >= PKG_MAX_DEPS { return PKG_ERR_OVERFLOW }
+    var start = ks
+    var end = ke
+    if ks < ke && src[ks] == 34u8 {
+        if pkg_read_quoted(src, ks, ke) != ke { return PKG_ERR_PARSE }
+        start = g_pkg_qs
+        end = g_pkg_qe
+    }
+    if start >= end || pkg_replacement(src, start, end) < g_pkg_replace_count {
+        return PKG_ERR_PARSE
+    }
+    if pkg_read_quoted(src, vs, ve) != ve || g_pkg_qs == g_pkg_qe { return PKG_ERR_PARSE }
+    g_pkg_replacements[g_pkg_replace_count] = PkgReplacement.{
+        key_start: start, key_end: end, path_start: g_pkg_qs, path_end: g_pkg_qe,
+    }
+    g_pkg_replace_count = g_pkg_replace_count + 1
+    return PKG_OK
+}
+
+func pkg_apply_replacements(src: []u8) {
+    for i in 0..g_pkg_dep_count {
+        // Prefer an alias override to a shared module override.
+        var idx = pkg_replacement(src, g_pkg_dep_name_start[i], g_pkg_dep_name_end[i])
+        if idx == g_pkg_replace_count {
+            idx = pkg_replacement(src, g_pkg_module_start[i], g_pkg_module_end[i])
+        }
+        if idx < g_pkg_replace_count {
+            g_pkg_dep_path_start[i] = g_pkg_replacements[idx].path_start
+            g_pkg_dep_path_end[i] = g_pkg_replacements[idx].path_end
+        }
+    }
+}
+
 func pkg_parse_dep_entry(src: []u8, ns: u32, ne: u32, vs: u32, ve: u32) -> u32 {
     if g_pkg_dep_count >= PKG_MAX_DEPS {
         return PKG_ERR_OVERFLOW
@@ -337,6 +394,8 @@ func pkg_parse_dep_entry(src: []u8, ns: u32, ne: u32, vs: u32, ve: u32) -> u32 {
     let idx: u32 = g_pkg_dep_count
     g_pkg_dep_name_start[idx] = ns
     g_pkg_dep_name_end[idx] = ne
+    g_pkg_module_start[idx] = 0
+    g_pkg_module_end[idx] = 0
     g_pkg_dep_path_start[idx] = 0
     g_pkg_dep_path_end[idx] = 0
     g_pkg_dep_ver_start[idx] = 0
@@ -363,8 +422,8 @@ func pkg_parse_dep_entry(src: []u8, ns: u32, ne: u32, vs: u32, ve: u32) -> u32 {
             k = k + 1
         }
         if at_pos < g_pkg_qe && at_pos > g_pkg_qs && at_pos + 1 < g_pkg_qe {
-            g_pkg_dep_path_start[idx] = g_pkg_qs
-            g_pkg_dep_path_end[idx] = at_pos
+            g_pkg_module_start[idx] = g_pkg_qs
+            g_pkg_module_end[idx] = at_pos
             g_pkg_dep_ver_start[idx] = at_pos + 1
             g_pkg_dep_ver_end[idx] = g_pkg_qe
         } else {
@@ -399,8 +458,13 @@ func pkg_parse_dep_entry(src: []u8, ns: u32, ne: u32, vs: u32, ve: u32) -> u32 {
         if pkg_span_eq(src, ks, ke, "path") || pkg_span_eq(src, ks, ke, "module") {
             let next: u32 = pkg_read_quoted(src, i, ve)
             if next == 0 { return PKG_ERR_PARSE; }
-            g_pkg_dep_path_start[idx] = g_pkg_qs
-            g_pkg_dep_path_end[idx] = g_pkg_qe
+            if pkg_span_eq(src, ks, ke, "module") {
+                g_pkg_module_start[idx] = g_pkg_qs
+                g_pkg_module_end[idx] = g_pkg_qe
+            } else {
+                g_pkg_dep_path_start[idx] = g_pkg_qs
+                g_pkg_dep_path_end[idx] = g_pkg_qe
+            }
             i = next
         } else if pkg_span_eq(src, ks, ke, "private") {
             let bs: u32 = i
@@ -475,6 +539,7 @@ func pkg_parse_manifest(src: []u8) -> ManifestSummary {
     }
     g_pkg_ws_count = 0
     g_pkg_dep_count = 0
+    g_pkg_replace_count = 0
 
     let total: u32 = src.len as u32
     var pos: u32 = 0
@@ -580,6 +645,12 @@ func pkg_parse_manifest(src: []u8) -> ManifestSummary {
             if pkg_span_eq(src, ks, ke, "enabled") {
                 sum.target_count = pkg_count_str_array(src, vs, ve)
             }
+        } else if section == PKG_SEC_REPLACE {
+            let rc = pkg_parse_replace(src, ks, ke, vs, ve)
+            if rc != PKG_OK {
+                sum.err_code = rc
+                return sum
+            }
         } else if section == PKG_SEC_DEPS {
             let rc: u32 = pkg_parse_dep_entry(src, ks, ke, vs, ve)
             if rc != PKG_OK {
@@ -589,6 +660,7 @@ func pkg_parse_manifest(src: []u8) -> ManifestSummary {
         }
     }
 
+    if g_pkg_replace_count > 0 { pkg_apply_replacements(src) }
     sum.member_count = g_pkg_ws_count
     sum.dep_count = g_pkg_dep_count
     sum.ok = true

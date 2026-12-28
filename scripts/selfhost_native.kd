@@ -158,15 +158,15 @@ func diagnostic(seed: str, command: str, file: str, source: str, want: i32, mark
 // Ordinary path dependencies do not require their own manifests. Two files
 // binding "text" exercise distinct package identities and a type forwarded
 // through another package must keep the original record layout.
-func importCase(seed: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
-    let dir = cat(output,"/imports")
+func importTree(seed: str, folder: str, config: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let dir = cat(output,folder)
     mkdir(dir)
     mkdir(cat(dir,"/left"))
     mkdir(cat(dir,"/left/text"))
     mkdir(cat(dir,"/left/bridge"))
     mkdir(cat(dir,"/right"))
     mkdir(cat(dir,"/right/text"))
-    save(cat(dir,"/kuda.toml"),b"[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nleft = { path = \"left\" }\nright = { path = \"right\" }\n")?
+    save(cat(dir,"/kuda.toml"),config.bytes())?
     save(cat(dir,"/left/text/types.kd"),b"pkg left.text\nstruct Frame { value: i32 }\nconst Width: usize = 3\nfunc Value() -> i32 { return 17 }\n")?
     save(cat(dir,"/right/text/types.kd"),b"pkg text\nfunc Value() -> i32 { return 31 }\n")?
     save(cat(dir,"/left/bridge/forward.kd"),b"pkg left.bridge\nimport left.text\ntype Item = Frame\ntype Frame = text.Frame\nfunc Number(f: &Item) -> i32 { return f.value }\n")?
@@ -180,6 +180,28 @@ func importCase(seed: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
     run(check)
     run(build)
     run(execute)
+}
+
+func importCase(seed: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let head = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
+    importTree(seed,"/imports",cat(head,"[dependencies]\nleft = { path = \"left\" }\nright = { path = \"right\" }\n"))?
+    // Match the alias before the module, independent of section order.
+    let deps = "[dependencies]\nleft = \"example.org/one@v1.2.3\"\nright = { module = \"example.org/two\", version = \"v1.0.0\", path = \"absent\" }\n"
+    let paths = "[replace]\nleft = \"left\"\n\"example.org/one\" = \"absent\"\n\"example.org/two\" = \"right\"\n"
+    importTree(seed,"/early",cat(head,cat(paths,deps)))?
+    importTree(seed,"/late",cat(head,cat(deps,paths)))?
+    var names: [3]str = ["/missing-replacement","/duplicate-replacement","/empty-replacement"]
+    var invalid: [3]str = ["", "[replace]\nleft = \"left\"\nleft = \"right\"\nright = \"right\"\n", "[replace]\nleft = \"\"\nright = \"right\"\n"]
+    for i in 0..invalid.len {
+        let dir = cat(output,names[i])
+        mkdir(dir)
+        save(cat(dir,"/kuda.toml"),cat(head,cat(deps,invalid[i])).bytes())?
+        save(cat(dir,"/main.kd"),b"pkg app\nfunc main() {}\n")?
+        var args: [2]str = ["check",dir]
+        var size: usize
+        let rc = proc.run(seed,args,b"",captured,&mut size,5000)?
+        assert(rc != 0 && str.contains(str.from_bytes(captured[0..size]),"KD5000"))
+    }
     reject(seed,"/imports/duplicate.kd","pkg app\nimport left.text\nimport right.text\nfunc main() {}","duplicate import binding")?
     reject(seed,"/cycle-constant.kd","pkg p\nconst A: usize = B\nconst B: usize = A\nfunc main() {}","cyclic constant initializer")?
     reject(seed,"/cycle-type.kd","pkg p\ntype A = B\ntype B = A\nfunc main() {}","cyclic type alias")?
@@ -682,6 +704,10 @@ func checkFlow(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     diagnostic(seed,"verify","/flow-drop-impl-ok.kd","pkg impls\nlinear struct File { n:u32 }\nimpl File { func drop(self:&mut File) {} }\nfunc f(){let obj=File.{n:0}}",0,"\"ok\":true")?
     diagnostic(seed,"verify","/flow-shadow-borrow.kd","pkg demo\nlinear struct File{n:u32}\nfunc close(x:File) {}\nfunc test(x:File){close(x);if true {let x=42;let n=x}}",0,"\"ok\":true")?
     diagnostic(seed,"verify","/flow-badtrace.kd","pkg demo\n@trace(buf)\nfunc trace_it() {}",1,"KD3207")?
+    diagnostic(seed,"verify","/flow-local-raw.kd","pkg app\nimport std.text\nfunc number(raw: str) -> bool {\n    let n = text.ParseF64(raw.bytes())\n    return n.is_some()\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-local-methods.kd","pkg app\nfunc main() {\n    let raw = \" 0 \"\n    let ffi = raw.trim().bytes()\n    let mmio = ffi.as_str()\n    assert(mmio.bytes().len == 1)\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-raw-scope.kd","pkg app\nfunc read(ok: bool) {\n    if ok { let raw = \"a\"; let x = raw.bytes() }\n    raw.read(0)\n}\n",1,"KD4301")?
+    diagnostic(seed,"verify","/flow-raw-store.kd","pkg app\nfunc write() uses /unsafe/raw:ro { raw.store(0,1) }\n",1,"KD4301")?
     diagnostic(seed,"verify","/flow-KD4301_raw_deref.kd","pkg u\nfunc load(p: *i64) -> i64 {\n    return *p;\n}\n",1,"KD4301")?
     diagnostic(seed,"verify","/flow-KD4301_raw_ro_write_denied.kd","pkg u\nfunc store(p: *mut i64, v: i64) uses /unsafe/raw:ro {\n    *p = v;\n}\n",1,"KD4301")?
     diagnostic(seed,"verify","/flow-KD4301_transitive_pure_caller.kd","pkg u\nfunc inner(p: *i64) -> i64 uses /unsafe/raw:ro {\n    return *p;\n}\nfunc outer(p: *i64) -> i64 {\n    return inner(p);\n}\n",1,"KD4301")?
@@ -837,6 +863,26 @@ func checkFlow(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     reject(seed,"/discard-build.kd",cat(errors,"func main(){f()}"),"KD3203")?
 }
 
+func checkStrictLint(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let dir = cat(output,"/lint")
+    let sub = cat(dir,"/nested")
+    mkdir(dir)
+    mkdir(sub)
+    let clean = cat(sub,"/timing.kd")
+    save(clean,b"pkg p\nfunc elapsed() -> i32 {\n let before = 1\n let after = before + 2\n return after - before\n}\n")?
+    var args: [5]str = [seed,"lint","--strict","--json",clean]
+    run(args)
+    assert(str.contains(line(),"\"ok\":true"))
+    args[4] = dir
+    run(args)
+    assert(str.contains(line(),"nested/timing.kd"))
+    save(cat(sub,"/unused_test.kd"),b"pkg p\nfunc unused() { let before = 1 }\n")?
+    var n: usize
+    let rc = proc.run("/usr/bin/env",args,b"",captured,&mut n,5000)?
+    let reply = str.from_bytes(captured[..n])
+    assert(rc == 1 && str.contains(reply,"nested/unused_test.kd") && str.contains(reply,"KD7010"))
+}
+
 // Both previously implicit delegation paths must stay inert.
 func checkNativeDriver(seed: str) ! uses /fs:rw, /io/stderr:wo, /proc:exec {
     let fake = cat(output,"/four/kuda-stage0")
@@ -927,6 +973,7 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     checkFunctionCapacity(four)?
     checkFlow(four)?
     checkNativeDriver(four)?
+    checkStrictLint(four)?
     substitute("kudac/standalone/packages.kd",cat(output,"/edited.kd"),"kuda 0.15.1-selfhost","kuda changed-source probe")?
     let changed = stage(four,"/changed",false,true,"")
     var version: [2]str = [changed,"version"]
