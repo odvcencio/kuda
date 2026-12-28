@@ -168,6 +168,25 @@ name across branches, including mixed atomic and ordinary access. These
 checks do not establish race freedom through aliases or function calls.
 An arena with an unevaluated capacity fails a declared arena budget.
 
+## Count calls and loop iterations
+
+Run this example from the extracted archive.
+
+```sh
+./bin/kuda build --instrument=counts -o ./counted kudac/standalone/testdata/counts.kd
+./counted
+```
+
+After `main` returns, the program writes counts to standard error.
+`call` counts function entries, `loop_entry` counts visits to a loop
+and `source_elem` counts iterations that entered the body. The numbers
+saturate at the largest unsigned 64-bit value. Counts cover reachable
+application code. Runtime helpers are excluded. A trap or explicit
+process exit skips the report. The compiler rejects instrumentation of
+`@realtime` code with KD3402. The default `--instrument=none` emits no
+counters. Native package builds accept `--simd=auto` and `--simd=scalar`.
+A forced SIMD feature that this backend cannot emit produces KD2414.
+
 ## Check a manifest
 
 Run `./bin/kuda pkg path/to/project` to inspect a package. The Linux
