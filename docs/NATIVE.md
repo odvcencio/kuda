@@ -369,6 +369,13 @@ No key padding is required. Set `SIGNS`, `RN`, `MATRIX`, `QJL` and
 the unbiased inner-product estimate. Keep the same mode for the entire
 cache because the two packed formats differ.
 
+To combine the first two launches, call `kd_tq_mse_prepare` with the
+append arguments followed by `Q`, `ROT`, `NQ` and `SCALE`. Launch
+`T × (NK + NQ)` blocks of `D` threads. The first `T × NK` blocks
+pack the new KV entries. Each remaining block rotates one query head.
+Use disjoint input and output buffers and keep the block count below
+2³¹. Launch attention on the same stream after preparation completes.
+
 **NeDO** uses `nedo_pack` and `nedo_history` with 128 threads per block,
 one thread per feature or vertex respectively. For `N` vertices and `K`
 history slots, use `F = 3 × (1 + 2K)` and `N × F + 2` floats. Store the
