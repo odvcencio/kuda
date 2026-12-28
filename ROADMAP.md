@@ -35,7 +35,7 @@ High-level milestone plan from `v0.5.0` through `v0.14.0` toward `v1.0.0`. For t
 
 ## `v0.7.0` — Shipped Stage-1 Pure-Kuda Compiler, PQC Stdlib & Soundness Hardening
 
-- **Stage-1 Pure-Kuda Compiler (`kudac/`)**: Expanded to a standalone CLI (`kudac/main.kd`, `emit_{c23,wasm32,abi,gopkg}.kd`) supporting `struct`s, `enum`/`@fsm`, guarded and or-pattern `match`, `for ..`/`..=`, `[N]T` arrays, `[]u8` slices, `len()`, LIFO `defer`, `const` folding, globals, O(F+L) local indexing, and `-2.23 MB` `.bss` compaction with 5-way parity.
+- **Stage-1 Pure-Kuda Compiler (`kudac/`)**: Expanded to a standalone CLI (`selfhost/kudac_stage1_main.kd`, `emit_{c23,wasm32,abi,gopkg}.kd`) supporting `struct`s, `enum`/`@fsm`, guarded and or-pattern `match`, `for ..`/`..=`, `[N]T` arrays, `[]u8` slices, `len()`, LIFO `defer`, `const` folding, globals, O(F+L) local indexing, and `-2.23 MB` `.bss` compaction with 5-way parity.
 - **Cryptography, Proofs & Local AI**: Added `std.crypto`, `std.math3d`, and `std.pqc` (`10/10` `@constant_time` core crypto funcs pass `KD4401`), crypto-agile `ed25519+wots-sha256` hybrid signatures (`pkg/hybrid_sig.go`), `@law` Lean 4 trait obligations + `@equiv_to` proof-carrying kernel verifier (`frontend/laws.go`), and `x.turboquant` vector packing.
 - **Default-On Safe MIR Opt, Live `CheckElided` & Soundness**: Enabled safe `ir.OptimizeModule` + pre-/post-opt `KD4401` gating by default (`--no-mir-opt` opt-out), fail-closed `--proof-opt` & `--diff-opt`, live `CheckElided` bounds/div-zero elision in C23 and WASM32, tightened `KD7001`–`KD7004` guards, and `emit/gopkg` Plan 9 AVX2 fixes.
 
