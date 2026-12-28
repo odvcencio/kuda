@@ -104,6 +104,7 @@ type ComponentPlan struct {
 	Name           string
 	Pub            bool
 	Island         bool
+	Stream         bool
 	Params         []Param
 	Uses           []ir.UsesRow
 	ScopeHash      string
@@ -191,6 +192,7 @@ func compileFile(file *File) *Program {
 			Name:      c.Name,
 			Pub:       c.Pub,
 			Island:    c.Island,
+			Stream:    c.Stream,
 			Params:    c.Params,
 			Uses:      mergeUses(file.Uses, c.Uses),
 			ScopeHash: c.ScopeHash,

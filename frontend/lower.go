@@ -1601,8 +1601,8 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 			off := l.mod.AddData(raw)
 			return &ir.ConstBytes{Val: raw, DataOff: off}
 		case "mdpp_file":
-			baseFile := ""
-			if l.cf != nil && l.cf.File != nil {
+			baseFile := ex.SourceFile
+			if baseFile == "" && l.cf != nil && l.cf.File != nil {
 				baseFile = l.cf.File.Filename
 			}
 			raw, rerr := RenderMDPPFile(baseFile, ex.StrVal, MDPPRenderOptions{
@@ -1617,6 +1617,34 @@ func (l *lowerer) lowerExpr(fc *fnLowerCtx, e Expr) ir.Expr {
 			}
 			off := l.mod.AddData(raw)
 			return &ir.ConstBytes{Val: raw, DataOff: off}
+		case "embed_bytes":
+			baseFile := ex.SourceFile
+			if baseFile == "" && l.cf != nil && l.cf.File != nil {
+				baseFile = l.cf.File.Filename
+			}
+			raw, rerr := ReadEmbedFile(baseFile, ex.StrVal)
+			if rerr != nil {
+				if l.hostErr == nil {
+					l.hostErr = fmt.Errorf("line %d:%d: @embed_bytes: %w", ex.Pos.Line, ex.Pos.Col, rerr)
+				}
+				return &ir.ConstBytes{}
+			}
+			off := l.mod.AddData(raw)
+			return &ir.ConstBytes{Val: raw, DataOff: off}
+		case "embed_str":
+			baseFile := ex.SourceFile
+			if baseFile == "" && l.cf != nil && l.cf.File != nil {
+				baseFile = l.cf.File.Filename
+			}
+			raw, rerr := ReadEmbedFile(baseFile, ex.StrVal)
+			if rerr != nil {
+				if l.hostErr == nil {
+					l.hostErr = fmt.Errorf("line %d:%d: @embed_str: %w", ex.Pos.Line, ex.Pos.Col, rerr)
+				}
+				return &ir.ConstStr{}
+			}
+			off := l.mod.AddData(raw)
+			return &ir.ConstStr{Val: string(raw), DataOff: off}
 		case "at":
 			return &ir.Cast{Src: l.lowerExpr(fc, ex.Arg), DstTy: ty}
 		}

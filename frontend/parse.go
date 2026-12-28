@@ -1636,9 +1636,24 @@ func (p *parser) parseExpr(n *gts.Node) Expr {
 		}
 	case "mdpp_file_expr":
 		return &IntrinsicExpr{
-			Pos:    p.pos(n),
-			Kind:   "mdpp_file",
-			StrVal: unquoteString(p.w.Text(p.w.Field(n, "path"))),
+			Pos:        p.pos(n),
+			Kind:       "mdpp_file",
+			StrVal:     unquoteString(p.w.Text(p.w.Field(n, "path"))),
+			SourceFile: p.filename,
+		}
+	case "embed_bytes_expr":
+		return &IntrinsicExpr{
+			Pos:        p.pos(n),
+			Kind:       "embed_bytes",
+			StrVal:     unquoteString(p.w.Text(p.w.Field(n, "path"))),
+			SourceFile: p.filename,
+		}
+	case "embed_str_expr":
+		return &IntrinsicExpr{
+			Pos:        p.pos(n),
+			Kind:       "embed_str",
+			StrVal:     unquoteString(p.w.Text(p.w.Field(n, "path"))),
+			SourceFile: p.filename,
 		}
 	default:
 		return nil

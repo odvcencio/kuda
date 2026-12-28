@@ -12,6 +12,7 @@ import (
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/internal/embedded"
 	"github.com/odvcencio/kuda/ir"
+	"github.com/odvcencio/kuda/kdm"
 	"github.com/odvcencio/kuda/stdlib"
 	"github.com/odvcencio/kuda/x"
 )
@@ -463,11 +464,16 @@ func loadDiskPackage(name, dir string, m *Manifest, includeTests bool) (*LoadedP
 	}
 
 	var files []string
+	var kdmFiles []string
 	for _, de := range entries {
 		if de.IsDir() {
 			continue
 		}
 		fn := de.Name()
+		if strings.HasSuffix(fn, ".kdm") {
+			kdmFiles = append(kdmFiles, fn)
+			continue
+		}
 		if !strings.HasSuffix(fn, ".kd") {
 			continue
 		}
@@ -477,7 +483,8 @@ func loadDiskPackage(name, dir string, m *Manifest, includeTests bool) (*LoadedP
 		files = append(files, fn)
 	}
 	sort.Strings(files)
-	if len(files) == 0 {
+	sort.Strings(kdmFiles)
+	if len(files) == 0 && len(kdmFiles) == 0 {
 		return nil, fmt.Errorf("package %q in %s contains no .kd source files", name, dir)
 	}
 
@@ -531,6 +538,40 @@ func loadDiskPackage(name, dir string, m *Manifest, includeTests bool) (*LoadedP
 			} else if declaredPkg != pkgDecl {
 				return nil, fmt.Errorf("KD5005: mixed package declarations in %s: %s declares %q, %s declares %q",
 					dir, declaredPkgFile, declaredPkg, fname, pkgDecl)
+			}
+		}
+		lp.ASTs = append(lp.ASTs, astFile)
+	}
+	for _, kfn := range kdmFiles {
+		full := filepath.Join(dir, kfn)
+		raw, err := os.ReadFile(full)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", full, err)
+		}
+		lowered, err := kdm.EmitKD(full, raw)
+		if err != nil {
+			return nil, fmt.Errorf("compile %s: %w", full, err)
+		}
+		virtName := kfn + ".kd"
+		lp.Files = append(lp.Files, virtName)
+		lp.Sources[virtName] = lowered
+		combined.WriteString(kfn)
+		combined.WriteByte(':')
+		combined.WriteString(HashBytes(raw))
+		combined.WriteByte('\n')
+
+		astFile, diags, err := frontend.Parse(full+".kd", lowered)
+		if err != nil {
+			lp.Diags = append(lp.Diags, diags...)
+			return nil, fmt.Errorf("parse lowered %s: %w", full, err)
+		}
+		if pkgDecl := strings.TrimSpace(astFile.Package); pkgDecl != "" {
+			if declaredPkg == "" {
+				declaredPkg = pkgDecl
+				declaredPkgFile = kfn
+			} else if declaredPkg != pkgDecl {
+				return nil, fmt.Errorf("KD5005: mixed package declarations in %s: %s declares %q, %s declares %q",
+					dir, declaredPkgFile, declaredPkg, kfn, pkgDecl)
 			}
 		}
 		lp.ASTs = append(lp.ASTs, astFile)

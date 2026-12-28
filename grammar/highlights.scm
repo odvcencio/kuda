@@ -92,6 +92,8 @@
   "@bytes"
   "@mdpp"
   "@mdpp_file"
+  "@embed_bytes"
+  "@embed_str"
 ] @attribute
 (cap_path) @string.special.path
 [

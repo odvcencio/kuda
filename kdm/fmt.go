@@ -122,6 +122,9 @@ func writeFmtAction(b *bytes.Buffer, act *ActionDecl) {
 }
 
 func writeFmtComponent(b *bytes.Buffer, comp *ComponentDecl) {
+	if comp.Stream {
+		b.WriteString("@stream ")
+	}
 	if comp.Island {
 		b.WriteString("@island ")
 	}

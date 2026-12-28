@@ -1993,7 +1993,10 @@ func cloneExprSubstConst(e Expr, subst map[string]*TypeRef, constSubst map[strin
 		return &IntrinsicExpr{
 			Pos: x.Pos, Kind: x.Kind, TypeName: x.TypeName,
 			TypeRef: cloneTypeRefSubstConst(x.TypeRef, subst, constSubst),
-			Field:   x.Field, Arg: cloneExprSubstConst(x.Arg, subst, constSubst, shadowed), StrVal: x.StrVal,
+			Field:      x.Field,
+			Arg:        cloneExprSubstConst(x.Arg, subst, constSubst, shadowed),
+			StrVal:     x.StrVal,
+			SourceFile: x.SourceFile,
 		}
 	default:
 		return e

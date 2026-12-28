@@ -172,25 +172,37 @@ func (p *parser) parseFile() *File {
 			continue
 		}
 		island := false
+		stream := false
 		action := false
 		if p.matchKeyword("pub") {
 			p.errAt(posBefore, p.pos, "keyword 'pub' has been removed", "Export symbols by capitalizing their name (Go-style capitalization), e.g. `component Name` or `func Foo`.")
 			p.skipWSComments()
 		}
-		if p.matchKeyword("@action") {
-			action = true
-			p.skipWSComments()
-			if p.matchKeyword("pub") {
-				p.errAt(p.pos-3, p.pos, "keyword 'pub' has been removed", "Export actions by capitalizing their name, e.g. `@action func CreateOrder(...)`.")
+		for {
+			if p.matchKeyword("@action") {
+				action = true
 				p.skipWSComments()
+				if p.matchKeyword("pub") {
+					p.errAt(p.pos-3, p.pos, "keyword 'pub' has been removed", "Export actions by capitalizing their name, e.g. `@action func CreateOrder(...)`.")
+					p.skipWSComments()
+				}
+				break
 			}
-		} else if p.matchKeyword("@island") {
-			island = true
-			p.skipWSComments()
-			if p.matchKeyword("pub") {
-				p.errAt(p.pos-3, p.pos, "keyword 'pub' has been removed", "Export components by capitalizing their name, e.g. `@island component Name(...)`.")
+			if p.matchKeyword("@island") {
+				island = true
 				p.skipWSComments()
+				continue
 			}
+			if p.matchKeyword("@stream") {
+				stream = true
+				p.skipWSComments()
+				continue
+			}
+			break
+		}
+		if (island || stream) && p.matchKeyword("pub") {
+			p.errAt(p.pos-3, p.pos, "keyword 'pub' has been removed", "Export components by capitalizing their name, e.g. `@island component Name(...)`.")
+			p.skipWSComments()
 		}
 		if action {
 			if p.peekKeyword("func") {
@@ -216,11 +228,12 @@ func (p *parser) parseFile() *File {
 		if p.matchKeyword("component") {
 			comp := p.parseComponent(posBefore, island)
 			if comp != nil {
+				comp.Stream = stream
 				f.Components = append(f.Components, comp)
 			}
 			continue
 		}
-		if island {
+		if island || stream {
 			p.errAt(posBefore, p.pos, "expected 'component' after modifier", "Declare components as `component Name(...) { ... }` or `@island component Name(...) uses /dom/...:rw { ... }`.")
 			p.skipToSync()
 			continue

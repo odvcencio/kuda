@@ -699,6 +699,10 @@ func formatExpr(e Expr) string {
 			return fmt.Sprintf("@mdpp(%q)", x.StrVal)
 		case "mdpp_file":
 			return fmt.Sprintf("@mdpp_file(%q)", x.StrVal)
+		case "embed_bytes":
+			return fmt.Sprintf("@embed_bytes(%q)", x.StrVal)
+		case "embed_str":
+			return fmt.Sprintf("@embed_str(%q)", x.StrVal)
 		}
 	case *MatchExpr:
 		var tmp formatter

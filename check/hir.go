@@ -411,11 +411,11 @@ func hashExpr(h io.Writer, e *ExprHIR) {
 }
 
 type FileIndex struct {
-	Path, Package string
-	Imports       []ImportSpec
-	Decls         []*DeclHIR
-	DeclByKey     map[string]*DeclHIR
-	HasSyntax     bool
+	Path, RootDir, Package string
+	Imports                []ImportSpec
+	Decls                  []*DeclHIR
+	DeclByKey              map[string]*DeclHIR
+	HasSyntax              bool
 }
 
 // LowerFile lowers a parsed Kuda (.kd) CST into a FileIndex using taproot/walk.
@@ -1255,6 +1255,16 @@ func lowerExpr(n *gts.Node, w *walk.Walker, types map[string]struct{}, calls map
 		e.Kind, e.Text = ExprBytes, w.Text(n)
 	case "mdpp_file_expr":
 		e.Kind, e.Op, e.Text = ExprBytes, "mdpp_file", ""
+		if pn := w.Field(n, "path"); pn != nil {
+			e.Text = w.Text(pn)
+		}
+	case "embed_bytes_expr":
+		e.Kind, e.Op, e.Text = ExprBytes, "embed_bytes", ""
+		if pn := w.Field(n, "path"); pn != nil {
+			e.Text = w.Text(pn)
+		}
+	case "embed_str_expr":
+		e.Kind, e.Op, e.Text = ExprBytes, "embed_str", ""
 		if pn := w.Field(n, "path"); pn != nil {
 			e.Text = w.Text(pn)
 		}
