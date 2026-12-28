@@ -612,12 +612,61 @@ func hot_cache() uses /io/stdout:wo {
     """)
 }
 
+// Read 2,048 columns from each host-mapped row in four vector loads
+// per lane. Shared memory restores the original dot product order.
+// Each of four warps owns two 1 KiB rows and one scale per lane per row.
+// The two warp barriers protect tile reuse and visibility of the new data.
+func q4_mapped_words() uses /io/stdout:wo {
+    line("""
+            .shared .align 16 .u32 pairtile[2048];
+            .reg .u32 %sh, %src, %idx, %w<16>;
+            .reg .f32 %as, %bs;
+            mov.u32 %sh, pairtile;
+            mov.u32 %tmp, %tid.x;
+            shr.u32 %tmp, %tmp, 5;
+            mad.lo.u32 %sh, %tmp, 2048, %sh;
+            mad.lo.u32 %src, %lane, 16, %sh;
+        Q4_WORD:
+            and.b32 %idx, %j, 255;
+            setp.ge.u32 %test, %idx, 32;
+            @%test bra Q4_SHARED;
+            sub.u32 %tmp, %j, %lane;
+            shr.u32 %offset, %tmp, 3;
+            add.u32 %offset, %offset, %lane;
+            mad.lo.u32 %tmp, %lane, 4, %tmp;
+            mad.wide.u32 %p, %tmp, 4, %wa;
+            ld.global.nc.v4.u32 {%w0,%w1,%w2,%w3}, [%p];
+            ld.global.nc.v4.u32 {%w4,%w5,%w6,%w7}, [%p+512];
+            mad.wide.u32 %p, %tmp, 4, %wb;
+            ld.global.nc.v4.u32 {%w8,%w9,%w10,%w11}, [%p];
+            ld.global.nc.v4.u32 {%w12,%w13,%w14,%w15}, [%p+512];
+            mad.wide.u32 %p, %offset, 4, %sa;
+            ld.global.nc.f32 %as, [%p];
+            mad.wide.u32 %p, %offset, 4, %sb;
+            ld.global.nc.f32 %bs, [%p];
+            bar.warp.sync 0xffffffff;
+            st.shared.v4.u32 [%src], {%w0,%w1,%w2,%w3};
+            st.shared.v4.u32 [%src+512], {%w4,%w5,%w6,%w7};
+            st.shared.v4.u32 [%src+1024], {%w8,%w9,%w10,%w11};
+            st.shared.v4.u32 [%src+1536], {%w12,%w13,%w14,%w15};
+            bar.warp.sync 0xffffffff;
+        Q4_SHARED:
+            mad.lo.u32 %tmp, %idx, 4, %sh;
+            ld.shared.u32 %qa, [%tmp];
+            ld.shared.u32 %qb, [%tmp+1024];
+            shr.u32 %idx, %idx, 3;
+            shfl.sync.idx.b32 %scalea, %as, %idx, 31, 0xffffffff;
+            shfl.sync.idx.b32 %scaleb, %bs, %idx, 31, 0xffffffff;
+    """)
+}
+
 // Pair a row in the first half with its partner in the second half.
 // Mode bit 0 selects signed cache slots. Bit 1 folds gate/up into SwiGLU.
 // Explicit rounding keeps the group-64 dot identical to the CUDA row order.
-func q4_expert() uses /io/stdout:wo {
+func q4_expert(mapped: bool) uses /io/stdout:wo {
+    if mapped { line("    .visible .entry kd_expert_q4_mapped(") }
+    else { line("    .visible .entry kd_expert_q4(") }
     line("""
-        .visible .entry kd_expert_q4(
             .param .u64 BANK, .param .u64 INPUT, .param .u64 OUTPUT,
             .param .u64 IDS, .param .u32 ROWS, .param .u32 COLS,
             .param .u32 PITCH, .param .u32 STEP, .param .u32 LIMIT,
@@ -676,18 +725,32 @@ func q4_expert() uses /io/stdout:wo {
             mov.f32 %a, 0f00000000;
             mov.f32 %b, 0f00000000;
             mov.u32 %j, %lane;
-            setp.ge.u32 %test, %j, %words;
-            @%test bra Q4_REDUCE;
-        Q4_WORD:
-            mad.wide.u32 %p, %j, 4, %wa;
-            ld.global.nc.u32 %qa, [%p];
-            mad.wide.u32 %p, %j, 4, %wb;
-            ld.global.nc.u32 %qb, [%p];
-            shr.u32 %tmp, %j, 3;
-            mad.wide.u32 %p, %tmp, 4, %sa;
-            ld.global.nc.f32 %scalea, [%p];
-            mad.wide.u32 %p, %tmp, 4, %sb;
-            ld.global.nc.f32 %scaleb, [%p];
+    """)
+    if mapped {
+        // Reject incomplete tiles uniformly before any lane can reach a shuffle.
+        line("    setp.eq.u32 %test, %cols, 0;")
+        line("    @%test ret;")
+        line("    and.b32 %tmp, %cols, 2047;")
+        line("    setp.ne.u32 %test, %tmp, 0;")
+        line("    @%test ret;")
+        q4_mapped_words()
+    } else {
+        line("""
+                setp.ge.u32 %test, %j, %words;
+                @%test bra Q4_REDUCE;
+            Q4_WORD:
+                mad.wide.u32 %p, %j, 4, %wa;
+                ld.global.nc.u32 %qa, [%p];
+                mad.wide.u32 %p, %j, 4, %wb;
+                ld.global.nc.u32 %qb, [%p];
+                shr.u32 %tmp, %j, 3;
+                mad.wide.u32 %p, %tmp, 4, %sa;
+                ld.global.nc.f32 %scalea, [%p];
+                mad.wide.u32 %p, %tmp, 4, %sb;
+                ld.global.nc.f32 %scaleb, [%p];
+        """)
+    }
+    line("""
             mad.wide.u32 %p, %j, 32, %x;
             ld.global.nc.v4.f32 {%v0,%v1,%v2,%v3}, [%p];
             ld.global.nc.v4.f32 {%v4,%v5,%v6,%v7}, [%p+16];
@@ -756,7 +819,8 @@ func main() -> i32 uses /io/stdout:wo {
     tq3(false, false)
     tq3(true, false)
     hot_cache()
-    q4_expert()
+    q4_expert(false)
+    q4_expert(true)
     tq3(false, true)
     codec()
     pool()
