@@ -40,6 +40,12 @@ separately. For a single file, the CLI also accepts `lint`, `fmt`,
 `doc`, `test` and `verify`. Contract offsets are zero-based byte offsets in
 the original file. A single-file check may need a type declared by a sibling.
 
+The bounds and division probes try zero-valued arguments and empty slices.
+They follow short-circuit operators, guards and direct calls that propagate
+an entry length check with `?`. An assertion that stops this input increments
+`assertion_exits` in JSON. It still traps at runtime. An empty list of
+counterexamples does not establish safety for every input.
+
 Use `build -o OUTPUT INPUT` for the package compiler. The single-file
 driver takes positional paths, for example
 `build --target=native --platform=linux/arm64 input.kd output`. It

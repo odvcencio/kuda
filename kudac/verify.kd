@@ -8,7 +8,7 @@
 //   KD4301 (uses): raw pointer accesses and direct p9.*/plan9.* calls in functions with empty uses.
 // Checks both top-level functions and impl methods (including annotated
 // impl items), skips comment CST nodes, and fails closed on DFS/taint overflow.
-// Static .bss footprint: ~44 KiB (<= 64 KiB budget). Zero heap allocs, zero memfs (KD7003).
+// Fixed-capacity slabs, zero heap allocs, zero memfs (KD7003).
 pkg kudac
 
 const VF_KD4401: u32 = 4401u32
@@ -51,6 +51,9 @@ var g_vf_unw_off: u32 = 0u32
 
 // Cached grammar symbol IDs
 var g_vf_syms_ready: u32 = 0u32
+var g_vs_try: u32 = AST_SYM_NONE
+var g_vs_args: u32 = AST_SYM_NONE
+var g_vs_guard: u32 = AST_SYM_NONE
 var g_vs_for_stmt: u32 = AST_SYM_NONE
 var g_vs_return_stmt: u32 = AST_SYM_NONE
 var g_vs_fail_stmt: u32 = AST_SYM_NONE
@@ -79,6 +82,9 @@ var g_vs_match_expr: u32 = 4294967295u32
 var g_vs_int_lit: u32 = 4294967295u32
 
 func vf_init_syms(blob: []u8) -> void {
+    g_vs_try = ast_find_sym(blob,"try_expr")
+    g_vs_args = ast_find_sym(blob,"_call_args")
+    g_vs_guard = ast_find_sym(blob,"guard_stmt")
     g_vs_for_stmt = ast_find_sym(blob, "for_stmt")
     g_vs_return_stmt = ast_find_sym(blob, "return_stmt")
     g_vs_fail_stmt = ast_find_sym(blob, "fail_stmt")
@@ -936,7 +942,7 @@ func vf_check_fn_body(src: []u8, fn_nd: u32, fn_st: u32, is_ct: bool, is_np: boo
                     }
                     let us: u32 = g_vf_unw_off + cst_pad[ui]
                     let ue: u32 = us + cst_size[ui]
-                    if is_np && usym == g_sym_identifier && (ast_src_eq(src, us, ue, "panic") || ast_src_eq(src, us, ue, "abort")) {
+                    if is_np && usym == g_sym_identifier && (ast_src_eq(src, us, ue, "panic") || ast_src_eq(src, us, ue, "abort") || ast_src_eq(src, us, ue, "assert")) {
                         vf_push(VF_KD8003, us)
                     }
                     if check_cap && (usym == g_vs_scoped_ident || usym == g_vs_field_expr) && (vf_starts_with(src, us, ue, "p9.") || vf_starts_with(src, us, ue, "plan9.")) {
@@ -1117,6 +1123,131 @@ func vf_is_assign_lhs(d: usize, st: u32) -> bool {
     return false
 }
 
+// Success of a fallible entry check can rule out an empty argument.
+// Keep one-based parameter positions. Only an unconditional first statement
+// can export a fact. Branches, discarded errors and cycles prove nothing.
+var vf_assertion_exits: u32
+var vf_excludes_empty: [4096]u32
+var vf_head: [48]ChildSpan
+var vf_params: [64]ChildSpan
+
+func vf_token(src: []u8, i: usize) -> str {
+    let t = vf_head[i]
+    return src[t.st..t.en].as_str()
+}
+
+func vf_param_index(src: []u8, n: usize, tok: usize) -> u32 {
+    let arg = vf_head[tok]
+    if arg.sym != g_sym_identifier { return 0 }
+    for j in 0..n {
+        let p = vf_params[j]
+        if ast_span_eq(src,p.st,p.en,arg.st,arg.en) { return (j+1) as u32 }
+    }
+    return 0
+}
+
+func vf_checked_arg(src: []u8, callee: ChildSpan) -> u32 {
+    if callee.sym != g_sym_identifier { return 0 }
+    let sym = sema_lookup(src,SEMA_NS_VALUE,callee.st,callee.en)
+    if sym == AST_SYM_NONE || sema_sym_kind[sym] != AST_DECL_FN { return 0 }
+    let di = sema_sym_decl[sym]
+    if di >= g_ast_decl_count { return 0 }
+    return vf_excludes_empty[di]
+}
+
+func vf_entry_check(src: []u8, di: u32) -> u32 {
+    var n: usize = 0
+    var used: usize = 0
+    var body = false
+    var slices: u64 = 0
+    walk_begin(ast_cst_node[di],vf_decl_start(di))
+    while walk_next() {
+        if walk_leaving { continue }
+        let sym = cst_sym[walk_node()] as u32
+        if sym == g_sym_comment { continue }
+        if sym == g_sym_block { body = true }
+        if !body {
+            if sym == g_vs_param {
+                if n == vf_params.len || walk_parent() == g_sym_fn_decl { return 0 }
+                var i: u32 = 0
+                if walk_child(0).sym != g_sym_identifier { i = 1 }
+                vf_params[n] = walk_child(i)
+                let ty = walk_child(i+2)
+                if vf_starts_with(src,ty.st,ty.en,"[]") { slices = slices | (1u64 << (n as u64)) }
+                n = n+1
+            }
+            continue
+        }
+        if slices == 0 { return 0 }
+        if cst_kids_len[walk_node()] != 0 { continue }
+        let st = walk_start()
+        vf_head[used] = ChildSpan.{sym:sym,st:st,en:st+cst_size[walk_node()]}
+        used = used+1
+        if used == vf_head.len || vf_token(src,used-1) == ";" { break }
+    }
+    if walk_overflow { g_vf_overflow = true; return 0 }
+    if used < 7 || vf_token(src,0) != "{" { return 0 }
+    var slot: u32 = 0
+    if used >= 10 && vf_token(src,1) == "if" && vf_token(src,3) == "." && vf_token(src,4) == "len" &&
+       vf_head[6].sym == g_vs_int_lit && vf_token(src,7) == "{" && vf_token(src,8) == "fail" {
+        let op = vf_token(src,5)
+        let nonzero = safety_amount(src,vf_head[6]) != 0
+        if ((op == "!=" || op == "<") && nonzero) || (op == "==" && vf_token(src,6) == "0") {
+            slot = vf_param_index(src,n,2)
+        }
+    } else {
+        // Propagate only direct calls with unmodified identifier arguments.
+        var i: usize = 1
+        if vf_token(src,i) == "let" && vf_head[2].sym == g_sym_identifier && vf_token(src,3) == "=" { i = 4 }
+        if vf_param_index(src,n,i) != 0 || vf_token(src,i+1) != "(" { return 0 }
+        let wanted = vf_checked_arg(src,vf_head[i])
+        if wanted == 0 { return 0 }
+        i = i+2
+        var index: u32 = 1
+        while i < used && vf_token(src,i) != ")" {
+            if vf_head[i].sym != g_sym_identifier { return 0 }
+            if index == wanted { slot = vf_param_index(src,n,i) }
+            i = i+1
+            if i < used && vf_token(src,i) == "," { i = i+1; index = index+1 }
+        }
+        if i+3 != used || vf_token(src,i+1) != "?" || vf_token(src,i+2) != ";" { return 0 }
+    }
+    if slot == 0 || (slices & (1u64 << ((slot-1) as u64))) == 0 { return 0 }
+    return slot
+}
+
+func vf_collect_checks(src: []u8) {
+    for di in 0..g_ast_decl_count { vf_excludes_empty[di] = 0 }
+    // Deeper chains retain the conservative unknown result.
+    for pass in 0..16 {
+        var changed = false
+        for di in 0..g_ast_decl_count {
+            if ast_kind[di] != AST_DECL_FN || vf_excludes_empty[di] != 0 { continue }
+            let slot = vf_entry_check(src,di)
+            if slot != 0 { vf_excludes_empty[di] = slot; changed = true }
+        }
+        if !changed { break }
+    }
+}
+
+func vf_stops_call(src: []u8, value: u8) -> bool {
+    let name = walk_child(0)
+    if name.sym != g_sym_identifier { return false }
+    for j in 0..vf_bindings {
+        if ast_span_eq(src,name.st,name.en,vf_name_st[j],vf_name_en[j]) { return false }
+    }
+    if ast_src_eq(src,name.st,name.en,"assert") {
+        if !vf_zero(value) { return false }
+        vf_assertion_exits = vf_assertion_exits+1
+        return true
+    }
+    if walk_parent() != g_vs_try { return false }
+    let slot = vf_checked_arg(src,name)
+    if slot == 0 || (slot as usize) >= sema_call_children() { return false }
+    let arg = sema_call_spans[slot]
+    return arg.sym == g_sym_identifier && vf_lookup(src,arg.st,arg.en) == VF_SLICE
+}
+
 func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
     vf_bindings = 0
     var raw_read: bool = false
@@ -1176,9 +1307,9 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
                     } else if skip == 0 {
                         skip = d
                     }
-                } else if parent == g_vs_if_expr || parent == g_vs_while_stmt {
+                } else if parent == g_vs_if_expr || parent == g_vs_while_stmt || parent == g_vs_guard {
                     let cond: u8 = vf_right[d - 1]
-                    let alternative: bool = parent == g_vs_if_expr && walk_child_at(d - 1, 2).st != st
+                    let alternative: bool = parent == g_vs_guard || (parent == g_vs_if_expr && walk_child_at(d - 1, 2).st != st)
                     if skip == 0 && (cond == VF_UNKNOWN || (cond == VF_POS) == alternative) {
                         skip = d
                         if cond == VF_UNKNOWN {
@@ -1190,6 +1321,7 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
             continue
         }
 
+        let skipped = short_depth != 0
         if d == short_depth { short_depth = 0 }
         let lhs: u8 = vf_left[d]
         let rhs: u8 = vf_right[d]
@@ -1246,6 +1378,9 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
                 vf_push(VF_KD4301, st)
             }
         }
+        if sym == g_vs_call_expr && active && skip == 0 && !skipped && vf_stops_call(src,rhs) {
+            active = false
+        }
         if (sym == g_vs_return_stmt || sym == g_vs_fail_stmt) && skip == 0 && short_depth == 0 {
             active = false
         }
@@ -1257,14 +1392,14 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
                 value = VF_POS
             }
         } else if sym == g_vs_binary_expr {
-            value = vf_binary(src, lhs, rhs, active && skip == 0, probe && short_depth == 0)
+            value = vf_binary(src, lhs, rhs, active && skip == 0, probe && !skipped)
         } else if sym == g_vs_field_expr {
             if lhs == VF_SLICE && en >= st + 3 && ast_src_eq(src, en - 3, en, "len") {
                 value = VF_ZERO
             }
         } else if sym == g_vs_index_expr {
             let store: bool = vf_is_assign_lhs(d, st)
-            if (!store || for_depth == 0) && active && skip == 0 && short_depth == 0 && lhs == VF_SLICE && (vf_zero(rhs) || rhs == VF_POS) {
+            if (!store || for_depth == 0) && active && skip == 0 && !skipped && lhs == VF_SLICE && (vf_zero(rhs) || rhs == VF_POS) {
                 if vf_bounds >= VF_MAX_FINDINGS {
                     g_vf_overflow = true
                 } else {
@@ -1274,7 +1409,7 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
             }
         } else if sym == g_vs_unary_expr && ast_src_eq(src, st, st + 1, "&") {
             value = VF_REF
-        } else if sym == g_vs_paren_expr || sym == g_vs_expr {
+        } else if sym == g_vs_paren_expr || sym == g_vs_expr || sym == g_vs_args {
             value = rhs
         } else if sym != g_vs_call_expr && sym != g_vs_cast_expr && sym != g_vs_unary_expr {
             continue
@@ -1428,6 +1563,8 @@ func vf_run(blob: []u8, src: []u8, contracts: bool) -> bool {
     vf_contracts = contracts
     vf_bounds = 0
     vf_divzero = 0
+    vf_assertion_exits = 0
+    if contracts { vf_collect_checks(src) }
 
     var di: u32 = 0u32
     while di < g_ast_decl_count {
