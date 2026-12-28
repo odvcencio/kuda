@@ -82,12 +82,18 @@ GTSV3RAW. The frozen Go frontend uses a different grammar format.
 A directory check parses each file separately, requires one package name
 and checks declarations together in filename order. It skips test files.
 The normalized package must fit in 256 KiB. The same directory form
-works for `verify`. Its JSON `sources` array maps contract offsets to
-files. Subtract the last `start` at or below the offset to get the byte
-position in that file. Check each imported package
-separately. For a single file, the CLI also accepts `lint`, `fmt`,
-`doc`, `test` and `verify`. Contract offsets are zero-based byte offsets in
-the original file. A single-file check may need a type declared by a sibling.
+works for `verify`. Check each imported package separately. For a single
+file, the CLI also accepts `lint`, `fmt`, `doc`, `test` and `verify`.
+A single-file check may need a type declared by a sibling.
+
+JSON errors from parsing, semantic checks and verification include a
+`locations` array in the order of `codes`. Each entry gives the input
+`file`, its zero-based byte `offset`, and the one-based `line` and byte
+`column`. Positions refer to the original file before automatic semicolon
+insertion. A multibyte UTF-8 character uses more than one byte column.
+Lint findings carry a `location` object. Contract counterexamples include
+file-local `locations` alongside their combined `offsets`. The existing
+`sources` array gives the start of each file in a combined package.
 
 The bounds and division probes try zero-valued arguments and empty slices.
 They follow short-circuit operators, guards and direct calls that propagate
