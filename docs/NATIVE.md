@@ -131,6 +131,57 @@ alias for C23 should specify `c23` to keep the previous behavior.
 `ptx` emitters remain individually selectable. Their execution environments
 and dependency requirements differ.
 
+### Generate CUDA decode kernels
+
+Generate PTX for a single query token with a dense float32 KV cache.
+This standalone KudaScript program specializes register use and unrolls
+the head dimensions. It accepts `64`, `128` or `both`.
+
+```sh
+kuda run scripts/ptx_decode.kd -- both > decode.ptx
+kuda build --target=native -o ./emit-decode scripts/ptx_decode.kd
+kuda run scripts/test_ptx_decode.kd -- ./emit-decode "$(command -v ptxas)"
+```
+
+Omit the final argument to test the generator without the CUDA toolkit.
+The PTX targets SM 7.5 and later. Launch the following two entries in
+order on the same stream. Use one-dimensional grids and blocks, with
+`grid.y = grid.z = block.y = block.z = 1` for both launches. Substitute
+the head width for `D`. Pointers
+are 64-bit device addresses. All arrays use contiguous row-major storage.
+Pass counts as unsigned 32-bit values. Use the same device pointer to a
+zero-based 32-bit position for both launches, including during graph replay.
+
+1. Launch `kd_rope_cache_D` with 128 threads and `ceil((nq + nk) / 4)`
+   blocks. Pass Q, K, V, key cache, value cache, Q weights, K weights,
+   cosine table, sine table, position, `nq`, `nk`, cache capacity and
+   a positive float32 RMS epsilon in that order. Q has `nq` heads and
+   K and V have `nk` heads. Each head spans D floats. A null weight
+   pointer skips that normalization. Otherwise provide D weights shared
+   across heads. Both rotary tables have D/2 floats per position and
+   use split-half rotation. The kernel rotates Q in place and stores
+   rotated K and original V at the current position.
+2. Launch `kd_attention_D` with 256 threads and exactly `nq` blocks.
+   Pass Q, key cache, value cache, output, position, `nq / nk`, `nk`,
+   cache capacity, float32 attention scale and window length. Output
+   has Q's shape. Zero window means full history. A positive window
+   counts the current token. Eight warps accumulate partial softmax
+   results and combine them without allocating a score buffer.
+
+Use disjoint buffers. Each cache holds `capacity × nk × D` floats, with
+all earlier visible positions initialized. Require positive `nq` and
+`nk`, `nq` divisible by `nk`, `nq + nk` and capacity at most 2³¹−1,
+and `nk × D × 4` bytes fitting in 32 bits. Both entries skip positions
+outside the capacity. The caller advances the position. Follow the same
+stream ordering when updating it.
+
+Keep inputs, dot products, scaled scores, RMS sums of squares and
+unnormalized weighted value sums within the finite float32 range.
+Check intermediate magnitudes as well as the final result. For example,
+two values of `2e38` with equal scores overflow their sum before division.
+The parallel reductions, approximate reciprocal square root and
+exponential can produce small differences from a serial reference.
+
 ## Use the Kuda-written compiler
 
 The distribution includes two static Linux executables. Use `bin/kuda`
@@ -172,6 +223,17 @@ and needs no C library. Try the line counter on Linux AMD64.
 booleans and integers. String lengths and indices count bytes. An argument
 past the end of the argument list yields an empty string. An invalid
 index or slice exits with status 70.
+
+Triple-quoted strings take their indentation from the closing line.
+Each nonblank line must begin with the same spaces and tabs. The compiler
+removes that prefix, preserves extra indentation and converts CRLF to LF.
+For example, the decode generator uses multiline strings for PTX blocks.
+Build it with the Kuda-written compiler on Linux AMD64.
+
+```sh
+./bin/kudac build --target=native --platform=linux/amd64 scripts/ptx_decode.kd ./emit-decode
+./emit-decode both > decode.ptx
+```
 
 Use `fs.exists(path)` to check a path. `fs.read_file(arena, path)` consumes
 space in a stack arena until the scope ends. `fs.write_file(path, data)`
