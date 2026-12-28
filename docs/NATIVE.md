@@ -248,6 +248,21 @@ alias for C23 should specify `c23` to keep the previous behavior.
 `ptx` emitters remain individually selectable. Their execution environments
 and dependency requirements differ.
 
+## Rebuild the standalone Linux compiler
+
+The separate [Linux/amd64 preview](../kudac/standalone/README.md) includes
+a Kuda-written `bin/kuda` that can rebuild itself and compile the DeltaDB
+server directly. It supports `build` and `version`. Its language coverage
+and checks are narrower than those in the standard distribution.
+
+From a clean Kuda checkout, use a trusted standalone ELF to verify and
+package the preview. Choose a fresh destination. The script records the
+Git revision and compares a rebuild from the packaged sources.
+
+```sh
+scripts/package_selfhost_native.sh ../standalone/bin/kuda dist
+```
+
 ## Use the Kuda-written compiler
 
 The distribution includes two static Linux executables. Use `bin/kuda`

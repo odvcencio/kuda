@@ -1,0 +1,84 @@
+# Rebuild Kuda with the standalone Linux compiler
+
+Run these commands from the extracted Linux/amd64 bundle. Choose new
+output names. The compiler opens outputs exclusively to protect existing
+files.
+
+```sh
+sha256sum -c SHA256SUMS
+./bin/kuda version
+./bin/kuda build -o ./rebuilt kudac/standalone
+cmp bin/kuda rebuilt
+./rebuilt build --bundle kudac/standalone/native.libs -o ./next kudac/standalone
+cmp rebuilt next
+```
+
+The first build uses the Kuda library sources embedded in the ELF. The
+second reads those sources from disk. Use the second form after editing the
+runtime or standard library. Manifest paths are relative to the working
+directory. Only use a trusted library manifest. It defines the private
+Linux runtime and its system call interface.
+
+## Build DeltaDB
+
+Point `db` at a DeltaDB checkout. Its package directories and `kuda.toml`
+must be present. The new server owns its test data under the empty
+directory created below.
+
+```sh
+db=../deltadb
+./next build --target=native -o ./deltadbd "$db/cmd/deltadbd"
+./deltadbd --self-check --data "$(mktemp -d)"
+```
+
+The standalone compiler reads Kuda files, resolves imports, checks and
+lowers reachable functions, and writes an x86-64 ELF directly. It uses
+Linux system calls. The compiler and server need no Go installation, C
+toolchain, external assembler, linker, shared libraries or source cache.
+
+## Verify the bootstrap in isolation
+
+The optional verification script needs Bash, standard Linux command-line
+utilities, `readelf` and Bubblewrap with unprivileged namespaces enabled.
+These tools run outside the compiler. Choose a new output directory.
+
+```sh
+scripts/selfhost_native.sh ./bin/kuda ./proof "$db"
+```
+
+Omit the final argument to check just the compiler. Each compiler invocation
+in the rebuild runs with an empty environment and no network. The only
+inputs mounted are one ELF and read-only source files. The verifier
+compares successive builds, changes the compiler version in a test input,
+runs a concurrent file-write test and checks diagnostics. With DeltaDB it
+also compares the two server executables. Run the live protocol suite
+separately with Python.
+
+```sh
+python3 "$db/tests/e2e_live_test.py" --binary ./proof/four/server/deltadbd
+```
+
+## Scope and trust
+
+This preview supports `version` and `build` on Linux/amd64. The initial
+seed was bootstrapped with the earlier Go-based Kuda native compiler.
+The standalone compiler now rebuilds from its own Kuda sources. A fixed
+point establishes reproducibility for the given seed. Verify the seed's
+provenance independently before trusting it.
+
+Use trusted programs. This compiler implements the language subset used
+by its own sources and the DeltaDB server. It checks access to runtime
+operations against the entry function and implements bounds checks,
+thread counts and scoped disk-write limits. It lacks the full compiler's
+manifest policy enforcement, borrow and race analysis, verification,
+diagnostic coverage, editor tools and other targets. Unsupported syntax
+can fail or compile differently. The full compiler's release checks still
+apply.
+
+The loader orders regular `.kd` files by name and skips `*_test.kd` in
+directories. Pass a test program explicitly to build it. Imports resolve
+by their final package name. The bundled modules include `std.text`,
+`std.crypto`, `std.sort` and `x.turboquant`. The native scheduler has
+128 fiber slots including the entry fiber. Buffered scalar channels
+accept capacities of 1 through 256. The supported `alt` form is a single
+timeout arm.
