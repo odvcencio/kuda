@@ -185,6 +185,15 @@ two values of `2e38` with equal scores overflow their sum before division.
 The parallel reductions, approximate reciprocal square root and
 exponential can produce small differences from a serial reference.
 
+For chunked prefill the same module provides `kd_append_D`. Use the
+arguments for `kd_rope_cache_D`, replacing the position pointer with
+two unsigned 32-bit values, the starting position and token count `T`.
+Use `T × ceil((nq + nk) / 4)` blocks of 128 threads. Q, K and V have
+a leading token dimension. Q is updated in place. The kernel fuses
+optional per-head RMS normalization, rotary embedding and dense cache
+writes. It rejects chunks beyond capacity. Both head strides in bytes
+must fit in 32 bits. Launch it before prefill attention on the same stream.
+
 ### Generate CUDA prefill attention
 
 For a prompt or a chunk of an existing sequence, generate both head
@@ -218,6 +227,64 @@ Use the same contiguous, disjoint float32 buffers, head grouping and
 finite arithmetic limits as for decode. Both `nq × D × 4` and `nk × D × 4`
 must fit in 32 bits. Keep the block count and cache capacity at or below
 2³¹−1. Initialize every visible cache row.
+
+### Generate Tensor Core and Q8 projections
+
+Build these two standalone generators with the Kuda-written compiler on
+Linux AMD64. Run the test from the repository root. You can omit the
+last argument if the CUDA assembler is unavailable.
+
+```sh
+./bin/kudac build --target=native --platform=linux/amd64 scripts/ptx_projection.kd ./emit-projection
+./bin/kudac build --target=native --platform=linux/amd64 scripts/ptx_q8.kd ./emit-q8
+./emit-projection > projection.ptx
+./emit-q8 > q8.ptx
+kuda run scripts/test_ptx_projection.kd -- "$(command -v kuda)" ./emit-projection ./emit-q8 "$(command -v ptxas)"
+```
+
+Use one-dimensional launches, disjoint contiguous row-major buffers
+and 64-bit device pointers. Counts are positive 32-bit integers at most
+2³¹−1. Keep the grid and total output row count within that limit too.
+Use 16-byte aligned buffers and an input width `K` divisible by 64.
+Keep inputs and FP32 intermediates finite, including the RMS sum of
+squares and dot products. Weights have one row per output. Each Q4 byte holds the low code
+first, with zero at code 8. Q8 uses signed bytes. Both have one float32
+scale per group of 64 consecutive weights in each row.
+
+**Tensor Core prefill** requires SM 8.0 or later. Pick `kd_tc_FORMAT_TILE`
+where `FORMAT` is `q4`, `q8` or `f32` and `TILE` is 32 or 64. Pass the input,
+weights, scales (null for F32), optional bias, output, token count `T`,
+output width `N` and `K`. Require `N` divisible by 16. The kernel computes
+`X[T,K] × W[N,K]ᵀ + bias[N]`. Inputs, bias and outputs are float32.
+Dequantization multiplies in float32 before conversion to float16 for
+matrix multiplication with float32 accumulation. Keep the converted
+operands in float16 range. Launch `4 × TILE` threads per block and
+`ceil(T / TILE) × ceil(N / TILE)` blocks. The last tile only writes
+valid rows and columns.
+
+**Q8 decode** requires SM 7.5 or later. Launch 128 threads and one
+warp per output row unless specified below. Use float32 for activations
+and results except where indicated. Bias pointers may be null.
+
+- `kd_q8_quant` takes input, signed byte output, scale output and `K`.
+  Launch one warp per group of 64 values. The scale is max absolute
+  value divided by 127. Groups whose scale rounds to zero produce zeros.
+  For a positive scale whose reciprocal overflows, the kernel divides
+  directly by the scale.
+- `kd_q8_add_norm` takes residual, delta, RMS weights, normalized output,
+  signed byte output, scale output, `K` and positive float32 epsilon.
+  Launch one block of 256 threads. It updates the residual in place.
+- `kd_q8_mv` and `kd_q8_mv4` take weights, scales, input, bias, output,
+  output rows, `K` and group size 64. The second variant sums four
+  groups of four products per lane for compatibility with large GEMVs.
+- `kd_q8_qkv` takes three (weight, scale, bias) triples in Q, K, V order,
+  input, three output pointers in the same order, Q rows, KV rows, `K`
+  and group size 64. Launch for Q rows plus twice KV rows.
+- `kd_q8_gate` takes gate weights, gate scales, up weights, up scales,
+  input, output, output rows, `K` and group size 64. It computes SwiGLU.
+- For quantized activations use `kd_q8_dp4a`, `kd_q8_qkv_dp4a` or
+  `kd_q8_gate_dp4a`. Replace the input argument with the signed byte
+  input and its scales, then omit the trailing group size.
 
 ## Use the Kuda-written compiler
 
