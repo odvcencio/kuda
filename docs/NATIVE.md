@@ -287,7 +287,7 @@ and results except where indicated. Bias pointers may be null.
 
 ### Expert sums, speech, embeddings and Selena textures
 
-Run `kuda run scripts/ptx_readout.kd` to emit three FP32 kernels for
+Run `kuda run scripts/ptx_readout.kd` to emit four kernels for
 SM 7.5 or later. Pass device pointers before the 32-bit dimensions.
 Keep element counts within signed 32-bit range.
 
@@ -296,6 +296,17 @@ Keep element counts within signed 32-bit range.
   and one thread per four columns. The width must be divisible by four.
   Align the rows, output and optional bias to 16 bytes. Experts contribute
   in input order. A count of zero returns the bias or zeros.
+- `kd_expert_tq3` computes paired rows from routed three-bit expert banks.
+  Supply the bank, rotated input, output, route IDs, centroid table, norm
+  format, rows, columns, expert pitch in bytes, input stride in floats and
+  expert count. Use zero input stride to broadcast, or one row of input per
+  route. Each matrix has 48 code bytes per 128 columns followed by the
+  matrix's row-major norms. Format 1 stores FP32 norms. Format 2 uses byte
+  indices into 256 floats after the eight centroids. Use 256–2048 columns
+  in steps of 256, rows divisible by eight, and a grid of `(rows/8, routes)`
+  blocks of 128 threads. Align the bank to four bytes, input to 16 and
+  output to eight. Use valid route IDs and keep element offsets within
+  32 bits. The warp uses the same FMA and XOR reduction order as Eos decode.
 - `kd_neucodec_fsq` takes unsigned 16-bit speech codes, 16-byte aligned
   row-major weights with eight columns, optional bias, output and output
   width. Launch 128 threads per block across the width, with one frame
@@ -419,6 +430,17 @@ use it for positions at or beyond four. Keep those launches ordered.
 Multi-token chunks read packed codes outside the prefix. The original
 packed records and norms stay intact. Eight-bit launches ignore the
 extra buffers and can pass zero.
+
+Use `kuda run scripts/ptx_turboquant.kd -- recent4` for a four-token
+prefix plus a rolling window of 32 FP16 entries. Each of the two buffers
+needs `min(capacity, 36) × NK × D` half values per layer. Use the same
+layout for all launches on that cache. Append at the current length and
+run attention on the same chunk after the write completes. Imports start
+at position zero. Only the last 32 positions of a long chunk write the
+ring, so writers never collide. Each query uses the prefix and the tail
+retained at the end of the chunk within its causal attention window.
+Older positions still use their packed codes. The eight-bit path ignores
+the two buffers. Keep `POS + T` within signed 32-bit range.
 
 For long contexts, the mixed4 attention kernel can use 512 or 1024
 threads per decode block. This spreads the history over 16 or 32 warps.

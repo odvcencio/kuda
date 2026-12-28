@@ -242,14 +242,26 @@ func balance(query: bool) uses /io/stdout:wo {
 // Mixed4 keeps normalized, rotated FP16 vectors beside the ordinary
 // packed cache. Positions 0..3 have permanent slots. Only a single-token
 // append writes slot 4, so prefill blocks can never race for that slot.
-func save_prefix(key: bool, tag: str) uses /io/stdout:wo {
+func save_prefix(key: bool, tag: str, recent: bool) uses /io/stdout:wo {
     line("""
             {
             .reg .b16 half;
             .reg .pred keep;
             .reg .u32 limit, at;
             ld.param.u32 at, [T];
-            setp.eq.u32 keep, at, 1;
+    """)
+    if recent {
+        // At most one writer per circular slot, even for a long import.
+        line("""
+                sub.s32 at, at, 32;
+                max.s32 at, at, 0;
+                mul.lo.u32 at, at, %nk;
+                setp.ge.u32 keep, %i, at;
+        """)
+    } else {
+        line("        setp.eq.u32 keep, at, 1;")
+    }
+    line("""
             shl.b32 limit, %nk, 2;
             setp.lt.or.u32 keep, %slot, limit, keep;
             setp.eq.and.u32 keep, %bits, 4, keep;
@@ -257,9 +269,25 @@ func save_prefix(key: bool, tag: str) uses /io/stdout:wo {
     println("    @!keep bra SKIP_PREFIX_{};", tag)
     if key { line("    ld.param.u64 %addr, [SIGNS];") }
     else { line("    ld.param.u64 %addr, [RN];") }
+    if recent {
+        // Prefix first, then (position - 4) modulo 32. Short caches
+        // need only as many slots as their token capacity.
+        line("""
+                div.u32 at, %slot, %nk;
+                sub.u32 at, at, 4;
+                and.b32 at, at, 31;
+                add.u32 at, at, 4;
+                mad.lo.u32 at, at, %nk, %h;
+                setp.lt.u32 keep, %slot, limit;
+                selp.u32 at, %slot, at, keep;
+        """)
+    } else {
+        line("""
+                add.u32 at, limit, %h;
+                min.u32 at, %slot, at;
+        """)
+    }
     line("""
-            add.u32 at, limit, %h;
-            min.u32 at, %slot, at;
             mad.lo.u32 at, at, %n, %d;
             mad.wide.u32 %addr, at, 2, %addr;
             cvt.rn.f16.f32 half, %x;
@@ -269,7 +297,7 @@ func save_prefix(key: bool, tag: str) uses /io/stdout:wo {
     line("    }")
 }
 
-func encode(key: bool, tag: str, mse: bool, mixed: bool) uses /io/stdout:wo {
+func encode(key: bool, tag: str, mse: bool, mixed: bool, recent: bool) uses /io/stdout:wo {
     if key { line("    ld.param.u64 %src, [KEY];") }
     else { line("    ld.param.u64 %src, [VAL];") }
     line("    add.u64 %src, %src, %vec;")
@@ -285,7 +313,7 @@ func encode(key: bool, tag: str, mse: bool, mixed: bool) uses /io/stdout:wo {
     if key { rotate("K", "KP", "KG", "KS") }
     else { rotate("V", "VPERM", "VG", "VS") }
     line("    ld.param.u32 %bits, [BITS];")
-    if mixed { save_prefix(key, tag) }
+    if mixed { save_prefix(key, tag, recent) }
     if key {
         if !mse { line("    sub.u32 %bits, %bits, 1;") }
         line("    ld.param.u64 %src, [CK];")
@@ -415,7 +443,7 @@ func read_prefix(key: bool, j: i32) uses /io/stdout:wo {
 
 // One block owns a query head. Each warp accumulates its own value
 // vector and softmax state. Long mixed4 decodes use up to 32 warps.
-func attention(mse: bool, mixed: bool) uses /io/stdout:wo {
+func attention(mse: bool, mixed: bool, recent: bool) uses /io/stdout:wo {
     if mse { line("    .visible .entry kd_tq_mse_attention(") }
     else { line("    .visible .entry kd_tq_attention(") }
     line("""
@@ -512,10 +540,22 @@ func attention(mse: bool, mixed: bool) uses /io/stdout:wo {
                 .reg .u32 %current, %high;
                 .reg .u64 %precise_k, %precise_v;
                 ld.param.u32 %tmp, [T];
-                setp.eq.u32 %test, %tmp, 1;
                 ld.param.u32 %current, [POS];
-                @!%test mov.u32 %current, 0xffffffff;
         """)
+        if recent {
+            // All queries observe the same ring after the entire chunk
+            // has been appended. Each query still ends at its causal bound.
+            line("""
+                    add.u32 %current, %current, %tmp;
+                    sub.s32 %current, %current, 32;
+                    max.s32 %current, %current, 0;
+            """)
+        } else {
+            line("""
+                    setp.eq.u32 %test, %tmp, 1;
+                    @!%test mov.u32 %current, 0xffffffff;
+            """)
+        }
     }
     for j in 0..4 {
         if j == 2 { line("    @!%large bra ATTEND;") }
@@ -537,11 +577,23 @@ func attention(mse: bool, mixed: bool) uses /io/stdout:wo {
             mov.f32 %qjl, 0f00000000;
     """)
     if mixed {
+        line("            setp.lt.u32 %keep, %t, 4;")
+        if recent {
+            line("""
+                    sub.u32 %high, %t, 4;
+                    and.b32 %high, %high, 31;
+                    add.u32 %high, %high, 4;
+                    selp.u32 %high, %t, %high, %keep;
+                    setp.ge.or.u32 %keep, %t, %current, %keep;
+            """)
+        } else {
+            line("""
+                    setp.eq.or.u32 %keep, %t, %current, %keep;
+                    min.u32 %high, %t, 4;
+            """)
+        }
         line("""
-                setp.lt.u32 %keep, %t, 4;
-                setp.eq.or.u32 %keep, %t, %current, %keep;
                 setp.eq.and.u32 %keep, %bits, 4, %keep;
-                min.u32 %high, %t, 4;
                 mad.lo.u32 %high, %high, %nk, %h;
                 mad.lo.u32 %high, %high, %n, %lane;
                 mad.wide.u32 %precise_k, %high, 2, %signs;
@@ -755,23 +807,24 @@ func prepare_query(mse: bool) uses /io/stdout:wo {
 }
 
 func main() -> i32 uses /io/stdout:wo {
-    let mixed = os.argc() == 2 && os.argv(1) == "mixed4"
+    let recent = os.argc() == 2 && os.argv(1) == "recent4"
+    let mixed = recent || (os.argc() == 2 && os.argv(1) == "mixed4")
     let mse = mixed || (os.argc() == 2 && os.argv(1) == "mse")
     if os.argc() != 1 && !mse { return 2 }
     line(".version 6.4")
     line(".target sm_75")
     line(".address_size 64")
     setup(false, mse, false)
-    encode(true, "K", mse, mixed)
-    encode(false, "V", mse, mixed)
+    encode(true, "K", mse, mixed, recent)
+    encode(false, "V", mse, mixed, recent)
     line("    ret;")
     line("}")
     setup(true, mse, false)
     prepare_query(mse)
     if mse {
         setup(false, true, true)
-        encode(true, "K", true, mixed)
-        encode(false, "V", true, mixed)
+        encode(true, "K", true, mixed, recent)
+        encode(false, "V", true, mixed, recent)
         line("""
                 ret;
             PREPARE_Q:
@@ -790,6 +843,6 @@ func main() -> i32 uses /io/stdout:wo {
         """)
         prepare_query(true)
     }
-    attention(mse, mixed)
+    attention(mse, mixed, recent)
     return 0
 }
