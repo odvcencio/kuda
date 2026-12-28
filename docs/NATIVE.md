@@ -288,7 +288,7 @@ and results except where indicated. Bias pointers may be null.
 ### Expert sums, speech, embeddings and Selena textures
 
 Use `kuda run scripts/ptx_readout.kd` for expert caching, routing,
-projection and readout on SM 7.5 or later. The module exports 15
+projection and readout on SM 7.5 or later. The module exports 18
 kernels. Pass device pointers before the 32-bit dimensions. Keep
 element counts within signed 32-bit range.
 
@@ -311,12 +311,41 @@ element counts within signed 32-bit range.
   one extra word per route. Each request uses the high 16 bits for the
   slot and the low 16 bits for the expert ID. Finish all fills before
   consuming slots. Reset if a fill fails.
+- `kd_q4_decode_plan` takes the page planner arguments followed by
+  a pointer to a mapped, pinned host control area. Set both count and
+  top-k to eight. Use a single 256-thread block and issue layers in
+  strictly increasing order within one token. Clear all 128 control
+  bytes before the token, after the previous stream and worker finish.
+  A hit-only layer leaves the host control area untouched.
+  On a miss, acquire-load word 0. Its high 16 bits give the number of
+  pages and its low 16 bits give the layer plus one. Words 2 through 9
+  hold the same packed requests as `kd_q4_page_plan`. Fill the mapped
+  staging area in request order, with gate/up then down for each page.
+  Release-store the same request word to word 16 when ready or store
+  `0xffffffff` to reject. Handle each publication once. After completion
+  check word 1 for invalid input (1), a 500 ms timeout (2) or rejection
+  (3). Discard the token and reset the directory after any failure.
+- `kd_q4_page_copy` follows each decode plan on the same stream, before
+  the expert projections. Pass the device fill list, mapped stage, gate/up
+  and down banks, capacity, gate/up byte count and down byte count.
+  Use 256 threads, a grid of `(32, 8)`, 16-byte-aligned buffers and
+  positive 16-byte-multiple matrix sizes. Reserve eight complete pages
+  in the stage. Keep each page below 2 GiB. The stage can be overwritten
+  only after the next request or stream completion.
 - `kd_expert_q4_batch` uses the `kd_expert_q4` arguments and grid. In
   fused gate mode the input stride argument gives the positive number
   of routes per token. Each token shares one input vector. Down uses
   the usual positive stride in floats. `kd_expert_sum4_batch` adds a
   token grid in Y to `kd_expert_sum4`. Rows, coefficients, outputs and
   optional bias are contiguous in token order.
+- `kd_route_top8` takes FP32 scores, FP32 weights, 32-bit IDs, a
+  signed 32-bit status word and a 32-bit layer number (0 to 65534).
+  Use one 256-thread block per token along X. Supply 256 scores per
+  token and space for eight weights and IDs per token. Initialize
+  status to the maximum signed integer. Nonfinite scores atomically
+  lower it to the first invalid flattened layer/expert index.
+  Ties favor lower IDs. Kuda normalizes the eight winners in rank
+  order with FP64 arithmetic and writes the pairs in ascending ID order.
 - `kd_router_bf16_2048` takes 16-byte-aligned BF16 rows, aligned FP32
   token vectors, FP32 scores, expert count and token count. Use 128
   threads per block with one block per expert in X and token in Y.
