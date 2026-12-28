@@ -2,10 +2,11 @@ pkg kudac
 
 // The native command driver is linked separately from the bootstrap driver.
 func cli_usage() -> i32 uses /io/stderr:wo {
-    eprintln("usage: kudac (check|lint|verify) [--json] <file.kd> [blob.gtsv3raw]")
+    eprintln("usage: kudac (check|lint|verify|doc) [--json] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac fmt [--check] <file.kd> [blob.gtsv3raw]")
+    eprintln("       kudac test [--emit-harness] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac build [--target=bin|wasm32|gopkg|native] [--platform=os/arch] <in.kd> <output> [blob.gtsv3raw]")
-    eprintln("       kudac pkg <kuda.toml> | version | targets")
+    eprintln("       kudac pkg <kuda.toml|dir> | version | targets")
     return 2
 }
 
@@ -110,6 +111,73 @@ func cli_verify(blob: []u8, src: []u8, raw: []u8, json: bool) -> i32 uses /io/st
     return 0
 }
 
+func cli_doc(blob: []u8, root: u32, src: []u8, json: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    var ds: DocSummary
+    if json {
+        ds = doc_emit_json(blob, root, src)
+    } else {
+        ds = doc_emit_markdown(blob, root, src)
+    }
+    if doc_overflow() {
+        eprintln("kudac: doc output overflow")
+        return 1
+    }
+    if !ds.ok {
+        eprintln("kudac: doc extraction failed")
+        return 1
+    }
+    let n: usize = doc_len() as usize
+    if n > 0 {
+        print(str.from_bytes(g_doc_buf[0usize..n]))
+    }
+    return 0
+}
+
+func cli_test(blob: []u8, root: u32, src: []u8, raw: []u8, emit_harness: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    if emit_harness {
+        let ts: TestSummary = test_emit_harness(blob, root, src)
+        if test_overflow() {
+            eprintln("kudac: test harness overflow")
+            return 1
+        }
+        if !ts.ok {
+            eprintln("kudac: test harness generation failed")
+            return 1
+        }
+        let n: usize = test_harness_len() as usize
+        if n > 0 {
+            print(str.from_bytes(g_tr_buf[0usize..n]))
+        }
+        return 0
+    }
+    let ts: TestSummary = test_discover(blob, root, src)
+    if test_overflow() {
+        eprintln("kudac: test discovery overflow")
+        return 1
+    }
+    if !ts.ok {
+        eprintln("kudac: test discovery failed")
+        return 1
+    }
+    println("tests={} blocks={} verifies={} funcs={}", ts.test_count, ts.test_block_count, ts.verify_count, ts.func_test_count)
+    var i: u32 = 0
+    while i < ts.test_count {
+        let k: u32 = test_kind(i)
+        var label: str = "test"
+        if k == TR_KIND_VERIFY {
+            label = "verify"
+        } else if k == TR_KIND_FUNC {
+            label = "func"
+        }
+        let nst: usize = test_name_start(i) as usize
+        let nen: usize = test_name_end(i) as usize
+        let off: usize = cli_offset(raw, src, test_offset(i))
+        println("  {} {} (byte {})", label, str.from_bytes(src[nst..nen]), off)
+        i = i + 1
+    }
+    return 0
+}
+
 func cli_fmt(blob: []u8, root: u32, src: []u8, raw: []u8, check: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
     let n: u32 = fmt_render(blob, root, src, false)
     if fmt_overflow() {
@@ -198,6 +266,8 @@ func cli_source(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, out: 
         return cli_report(json, "parse", errors, 0)
     }
     if cmd == "fmt" { return cli_fmt(blob, pr.root, src, raw, flag) }
+    if cmd == "doc" { return cli_doc(blob, pr.root, src, json) }
+    if cmd == "test" { return cli_test(blob, pr.root, src, raw, flag) }
     let ar: AstSummary = ast_build(blob, pr.root, src)
     if !ar.ok || ar.decl_count >= AST_MAX_DECLS || ar.attr_count >= AST_MAX_ATTRS {
         return cli_report(json, "ast", 1, ar.decl_count)
@@ -575,7 +645,16 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
     return cli_graph(allow)
 }
 
-func cli_pkg(path: str) -> !i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+func cli_pkg(raw_path: str) -> !i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    var path: str = raw_path
+    if !fs.exists(path) || !cli_ends_with_toml(path) {
+        var sep: str = "/"
+        if raw_path.len > 0 && raw_path[raw_path.len - 1] == 47u8 { sep = "" }
+        let candidate: str = cli_join(raw_path, sep, "kuda.toml")
+        if fs.exists(candidate) {
+            path = candidate
+        }
+    }
     var cut: usize = path.len
     while cut > 0 && path[cut - 1] != 47u8 { cut = cut - 1 }
     var dir: str = "./"
@@ -603,6 +682,12 @@ func cli_pkg(path: str) -> !i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     return 0
 }
 
+func cli_ends_with_toml(path: str) -> bool {
+    if path.len < 5 { return false }
+    let tail: str = str.slice(path, path.len - 5, path.len)
+    return tail == ".toml"
+}
+
 func cli_run() -> !i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let argc: usize = os.argc()
     if argc < 2 { return cli_usage() }
@@ -619,10 +704,10 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return 0
     }
     if argc < 3 { return cli_usage() }
-    let diagnostic: bool = cmd == "check" || cmd == "lint" || cmd == "verify"
-    if !diagnostic && cmd != "fmt" && cmd != "pkg" && cmd != "build" { return cli_usage() }
+    let diagnostic: bool = cmd == "check" || cmd == "lint" || cmd == "verify" || cmd == "doc"
+    if !diagnostic && cmd != "fmt" && cmd != "test" && cmd != "pkg" && cmd != "build" { return cli_usage() }
     let arg: str = os.argv(2)
-    let flag: bool = (diagnostic && arg == "--json") || (cmd == "fmt" && arg == "--check")
+    let flag: bool = (diagnostic && arg == "--json") || (cmd == "fmt" && arg == "--check") || (cmd == "test" && arg == "--emit-harness")
     var backend: str = "bin"
     var first: usize = 2
     if flag { first = 3 }
