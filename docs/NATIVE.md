@@ -285,6 +285,35 @@ and results except where indicated. Bias pointers may be null.
   `kd_q8_gate_dp4a`. Replace the input argument with the signed byte
   input and its scales, then omit the trailing group size.
 
+### Expert sums, speech, embeddings and Selena textures
+
+Run `kuda run scripts/ptx_readout.kd` to emit three FP32 kernels for
+SM 7.5 or later. Pass device pointers before the 32-bit dimensions.
+Keep element counts within signed 32-bit range.
+
+- `kd_expert_sum4` takes expert rows, coefficients, output, optional
+  shared-expert bias, width and row count. Use 32 threads per block
+  and one thread per four columns. The width must be divisible by four.
+  Align the rows, output and optional bias to 16 bytes. Experts contribute
+  in input order. A count of zero returns the bias or zeros.
+- `kd_neucodec_fsq` takes unsigned 16-bit speech codes, 16-byte aligned
+  row-major weights with eight columns, optional bias, output and output
+  width. Launch 128 threads per block across the width, with one frame
+  per block in Y. Each thread unpacks all eight levels for one dot product.
+- `kd_masked_mean_l2` takes hidden states, a 32-bit token mask, output,
+  batch size, tokens and hidden width. Use one 128-thread block per sequence.
+  Every nonzero mask entry selects a token. Empty selections and zero-length
+  vectors yield zeros.
+
+Run `kuda run scripts/ptx_selena.kd` for the Microcosm texture export.
+Use one block of 256 threads for `kd_depth_bounds` with FP64 depth,
+a 16-byte aligned pair of FP64 bounds and a 32-bit pixel count.
+Only finite positive depths contribute. On the same stream launch
+`kd_selena_rgba` with interleaved FP64 RGB, depth, bounds, two separate
+4-byte aligned RGBA8 outputs and pixel count. Use one thread per pixel
+and 128 threads per block. Keep counts below 2³¹. Nearer values are
+brighter. Invalid and constant depths map to opaque black.
+
 ### Packed projections, TurboQuant and NeDO
 
 Build the standalone emitters with the Kuda compiler. The test compares
@@ -309,6 +338,25 @@ take `K/64` floats. Corrections take `K/32` floats, each eight times the
 sum of the original 32 activations. Use `kd_q4_quant` or `kd_q4_add_norm`
 to populate them before the Q4 projection, QKV or SwiGLU call.
 
+**Q4 with FP32 activations** uses `kd_q4_mv32` from the same Q4 module.
+Pass packed weights, FP32 scales, FP32 input, optional FP32 bias, FP32
+output, row count `N` and column count `K`. Use positive 32-bit counts
+and a multiple of 64 columns. Align weights and input to 16 bytes and
+use one scale per 64 columns per row. Launch 128 threads and `ceil(N/4)`
+blocks. A lane adds four eight-column dot products before applying the
+scale. This matches the wide CUDA reduction order during decode.
+
+Use `kd_q4_mv8` for narrow projections with fewer than 1,024 rows.
+It has the same arguments and grid size as `kd_q4_mv32`. Each lane
+processes eight columns at a time. This follows the CUDA reduction order
+for narrow outputs such as grouped-query keys and values.
+
+Use `kd_q4_multi32` for two or three projections of the same input.
+After the seven arguments above, pass two sets of weights, scales, bias,
+output and row count, in that order. Set the last five arguments to zero
+for two projections. Use disjoint outputs and launch `ceil(total_rows/4)`
+blocks. Keep the sum of row counts at or below 2³¹−1.
+
 **Short prompts and batches** use `kd_rows_FORMAT_BATCH` with the same
 parameters as Tensor Core prefill plus a trailing positive group size.
 Use a null scale pointer and group size one for FP32. Launch 128 threads
@@ -325,7 +373,7 @@ low-bit packing from `x.turboquant` on the GPU. Use 64 or 128 channels per
 head, three signed permutation rounds, and 4 or 8 bits. Limit `POS + T`
 to 2³¹−1 tokens. Each token has
 one slot per KV head. Keep element and slot indices within 32 bits.
-Key codes take one fewer bit per channel, followed in a separate buffer
+By default key codes take one fewer bit per channel, followed in a separate buffer
 by one sign bit per channel. Codes and signs start with the low bits.
 Round the key code stride up to four bytes after adding one padding byte.
 Use the exact packed lengths for sign and value strides.
@@ -338,6 +386,41 @@ Use the exact packed lengths for sign and value strides.
 3. Launch `kd_tq_attention` per token and query head. Use 128 threads for
    prefill and 256 for decode. Pass the first zero-based position and token
    count for either launch. Window zero includes the entire causal prefix.
+
+For mean squared error (MSE) quantization of keys, run
+`kuda run scripts/ptx_turboquant.kd -- mse`. Launch
+`kd_tq_mse_kv_append`, `kd_tq_mse_prepare_q` and `kd_tq_mse_attention`
+with the same argument order and grid sizes. Both keys and values use
+all 4 or 8 bits for centroid indices. Pass a sorted table of `2^BITS`
+centroids for each, with `KSTR = VSTR = D × BITS / 8` bytes per slot.
+No key padding is required. Set `SIGNS`, `RN`, `MATRIX`, `QJL` and
+`SSTR` to zero. This mode skips residual projection and does not provide
+the unbiased inner-product estimate. Keep the same mode for the entire
+cache because the two packed formats differ.
+
+To reduce the effect of large key channels, optionally pass a device
+pointer to `D` positive finite FP32 gains in the MSE `MATRIX` slot.
+Append multiplies keys by the gains before computing the norm. Query
+preparation applies their reciprocals before rotation. This preserves
+the unquantized dot product in exact arithmetic. Use the same gains
+for all appends, prefix imports and queries in that layer. Zero keeps
+the original transform. The sign-corrected kernels still require their
+full projection matrix.
+
+To combine the first two launches, call `kd_tq_mse_prepare` with the
+append arguments followed by `Q`, `ROT`, `NQ` and `SCALE`. Launch
+`T × (NK + NQ)` blocks of `D` threads. The first `T × NK` blocks
+pack the new KV entries. Each remaining block rotates one query head.
+Use disjoint input and output buffers and keep the block count below
+2³¹. Launch attention on the same stream after preparation completes.
+
+For NeDO v4, launch `nedo_v4_pack_precond` with 128 threads per block
+and one thread per vertex. Pass the input, optional diagonal, current
+direction, log diagonal, three statistics, output, vertex count, history
+length, feature width and RMS epsilon. Use at least `7 + 6 × K` features.
+Allocate `N × F + 2` input floats for `N` vertices and feature width `F`.
+Store the previous scale at `X[N × F + 1]` even for zero history slots.
+The packed history follows the same slot order as `nedo_history`.
 
 **NeDO** uses `nedo_pack` and `nedo_history` with 128 threads per block,
 one thread per feature or vertex respectively. For `N` vertices and `K`

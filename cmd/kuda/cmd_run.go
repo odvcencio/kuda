@@ -252,7 +252,7 @@ func hasEmbeddedImport(name string, src []byte) bool {
 		return false
 	}
 	for _, imp := range file.Imports {
-		if embedded.IsImport(imp.Path) {
+		if embedded.IsImport(strings.ReplaceAll(imp.Path, "/", ".")) {
 			return true
 		}
 	}

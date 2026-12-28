@@ -1,0 +1,248 @@
+// Standalone SM 7.5 kernels for Eos. All dimensions are element counts.
+pkg readout
+
+func line(s: str) uses /io/stdout:wo { println("{}", s) }
+
+// Keep the original expert order, including the final shared-expert
+// addition. Issue four independent loads before the dependent FMAs.
+func experts() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_expert_sum4(
+            .param .u64 X, .param .u64 COEF, .param .u64 Y, .param .u64 BIAS,
+            .param .u32 WIDTH, .param .u32 COUNT)
+        .maxntid 32, 1, 1
+        {
+            .reg .u64 %x, %c, %y, %b, %step;
+            .reg .u32 %i, %j, %n, %k;
+            .reg .pred %test;
+            .reg .f32 %a<4>, %w<4>, %v<16>;
+            mov.u32 %i, %ctaid.x;
+            mov.u32 %j, %tid.x;
+            mad.lo.u32 %i, %i, 32, %j;
+            shl.b32 %i, %i, 2;
+            ld.param.u32 %n, [WIDTH];
+            ld.param.u32 %k, [COUNT];
+            setp.ge.u32 %test, %i, %n;
+            @%test ret;
+            ld.param.u64 %x, [X];
+            ld.param.u64 %c, [COEF];
+            ld.param.u64 %y, [Y];
+            ld.param.u64 %b, [BIAS];
+            mad.wide.u32 %x, %i, 4, %x;
+            mad.wide.u32 %y, %i, 4, %y;
+            mul.wide.u32 %step, %n, 4;
+            mov.f32 %a0, 0f00000000;
+            mov.f32 %a1, 0f00000000;
+            mov.f32 %a2, 0f00000000;
+            mov.f32 %a3, 0f00000000;
+        FOUR:
+            setp.lt.u32 %test, %k, 4;
+            @%test bra TAIL;
+    """)
+    for j in 0..4 {
+        println("    ld.global.f32 %w{}, [%c+{}];", j, j*4)
+        println("    ld.global.v4.f32 {}%v{}, %v{}, %v{}, %v{}{}, [%x];", "{", j*4, j*4+1, j*4+2, j*4+3, "}")
+        line("    add.u64 %x, %x, %step;")
+    }
+    for j in 0..4 {
+        for i in 0..4 { println("    fma.rn.f32 %a{}, %v{}, %w{}, %a{};", i, j*4+i, j, i) }
+    }
+    line("""
+            add.u64 %c, %c, 16;
+            sub.u32 %k, %k, 4;
+            bra FOUR;
+        TAIL:
+            setp.eq.u32 %test, %k, 0;
+            @%test bra BIAS_ADD;
+            ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%x];
+            ld.global.f32 %w0, [%c];
+    """)
+    for i in 0..4 { println("    fma.rn.f32 %a{}, %v{}, %w0, %a{};", i, i, i) }
+    line("""
+            add.u64 %x, %x, %step;
+            add.u64 %c, %c, 4;
+            sub.u32 %k, %k, 1;
+            bra TAIL;
+        BIAS_ADD:
+            setp.eq.u64 %test, %b, 0;
+            @%test bra STORE;
+            mad.wide.u32 %b, %i, 4, %b;
+            ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%b];
+    """)
+    for i in 0..4 { println("    add.rn.f32 %a{}, %a{}, %v{};", i, i, i) }
+    line("""
+        STORE:
+            st.global.v4.f32 [%y], {%a0, %a1, %a2, %a3};
+            ret;
+        }
+    """)
+}
+
+// Decode all eight 2-bit levels from one speech code in registers.
+// The projection has eight columns and only the final bias is optional.
+func codec() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_neucodec_fsq(
+            .param .u64 CODES, .param .u64 W, .param .u64 B, .param .u64 Y,
+            .param .u32 WIDTH)
+        .maxntid 128, 1, 1
+        {
+            .reg .u64 %codes, %w, %b, %y;
+            .reg .u32 %i, %j, %n, %frame, %code, %idx;
+            .reg .f32 %v<8>, %x, %sum, %bias;
+            .reg .pred %test;
+            mov.u32 %i, %ctaid.x;
+            mov.u32 %j, %tid.x;
+            mov.u32 %frame, %ctaid.y;
+            mad.lo.u32 %i, %i, 128, %j;
+            ld.param.u32 %n, [WIDTH];
+            setp.ge.u32 %test, %i, %n;
+            @%test ret;
+            ld.param.u64 %codes, [CODES];
+            ld.param.u64 %w, [W];
+            ld.param.u64 %b, [B];
+            ld.param.u64 %y, [Y];
+            mad.wide.u32 %codes, %frame, 2, %codes;
+            mad.wide.u32 %w, %i, 32, %w;
+            ld.global.u16 %code, [%codes];
+            ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%w];
+            ld.global.v4.f32 {%v4, %v5, %v6, %v7}, [%w+16];
+            setp.ne.u64 %test, %b, 0;
+            mad.wide.u32 %b, %i, 4, %b;
+            mov.f32 %bias, 0f00000000;
+            @%test ld.global.f32 %bias, [%b];
+            mov.f32 %sum, 0f00000000;
+    """)
+    for i in 0..8 {
+        println("    bfe.u32 %idx, %code, {}, 2;", i*2)
+        line("    cvt.rn.f32.u32 %x, %idx;")
+        line("    fma.rn.f32 %x, %x, 0f3f000000, 0fbf800000;")
+        println("    fma.rn.f32 %sum, %v{}, %x, %sum;", i)
+    }
+    line("""
+            add.rn.f32 %sum, %sum, %bias;
+            mad.lo.u32 %idx, %frame, %n, %i;
+            mad.wide.u32 %y, %idx, 4, %y;
+            st.global.f32 [%y], %sum;
+            ret;
+        }
+    """)
+}
+
+// Masked mean followed by L2 normalization, one block per embedding.
+// Count valid tokens while summing. Fold strides 64 and 32 through
+// shared memory, then finish the reference reduction order in registers.
+func pool() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_masked_mean_l2(
+            .param .u64 X, .param .u64 MASK, .param .u64 Y,
+            .param .u32 B, .param .u32 T, .param .u32 D)
+        .maxntid 128, 1, 1
+        {
+            .shared .align 4 .f32 sums[128];
+            .reg .u32 %i, %b, %n, %t, %d, %j, %a, %m, %count;
+            .reg .u64 %x, %y, %mask, %p, %q, %out, %step;
+            .reg .f32 %v, %sum, %ss;
+            .reg .pred %test;
+            mov.u32 %i, %tid.x;
+            mov.u32 %b, %ctaid.x;
+            ld.param.u32 %n, [B];
+            setp.ge.u32 %test, %b, %n;
+            @%test ret;
+            ld.param.u32 %t, [T];
+            ld.param.u32 %d, [D];
+            ld.param.u64 %x, [X];
+            ld.param.u64 %mask, [MASK];
+            ld.param.u64 %y, [Y];
+            mul.wide.u32 %step, %d, 4;
+            mul.lo.u32 %n, %b, %t;
+            mad.wide.u32 %mask, %n, 4, %mask;
+            cvt.u64.u32 %p, %n;
+            mad.lo.u64 %x, %step, %p, %x;
+            mad.lo.u32 %n, %b, %d, %i;
+            mad.wide.u32 %y, %n, 4, %y;
+            mov.u32 %j, %i;
+            mov.u64 %out, %y;
+            mov.f32 %ss, 0f00000000;
+        CHANNEL:
+            setp.ge.u32 %test, %j, %d;
+            @%test bra REDUCE;
+            mov.u32 %count, 0;
+            mov.f32 %sum, 0f00000000;
+            mad.wide.u32 %p, %j, 4, %x;
+            mov.u64 %q, %mask;
+            mov.u32 %n, %t;
+            setp.eq.u32 %test, %n, 0;
+            @%test bra SAVE;
+        TOKEN:
+            ld.global.u32 %m, [%q];
+            setp.ne.u32 %test, %m, 0;
+            @%test ld.global.f32 %v, [%p];
+            @%test add.rn.f32 %sum, %sum, %v;
+            @%test add.u32 %count, %count, 1;
+            add.u64 %q, %q, 4;
+            add.u64 %p, %p, %step;
+            sub.u32 %n, %n, 1;
+            setp.ne.u32 %test, %n, 0;
+            @%test bra TOKEN;
+            max.u32 %count, %count, 1;
+            cvt.rn.f32.u32 %v, %count;
+            rcp.rn.f32 %v, %v;
+            mul.rn.f32 %sum, %sum, %v;
+        SAVE:
+            st.global.f32 [%out], %sum;
+            fma.rn.f32 %ss, %sum, %sum, %ss;
+            add.u64 %out, %out, 512;
+            add.u32 %j, %j, 128;
+            bra CHANNEL;
+        REDUCE:
+            mov.u32 %a, sums;
+            mad.lo.u32 %a, %i, 4, %a;
+            st.shared.f32 [%a], %ss;
+            bar.sync 0;
+            setp.lt.u32 %test, %i, 64;
+            @%test ld.shared.f32 %v, [%a+256];
+            @%test add.rn.f32 %ss, %ss, %v;
+            @%test st.shared.f32 [%a], %ss;
+            bar.sync 0;
+            setp.ge.u32 %test, %i, 32;
+            @%test bra SYNC;
+            ld.shared.f32 %v, [%a+128];
+            add.rn.f32 %ss, %ss, %v;
+    """)
+    var off: u32 = 16
+    while off > 0 {
+        println("    shfl.sync.bfly.b32 %v, %ss, {}, 31, 0xffffffff;", off)
+        line("    add.rn.f32 %ss, %ss, %v;")
+        off = off >> 1u32
+    }
+    line("""
+            setp.eq.u32 %test, %i, 0;
+            @%test st.shared.f32 [sums], %ss;
+        SYNC:
+            bar.sync 0;
+            ld.shared.f32 %ss, [sums];
+            setp.eq.f32 %test, %ss, 0f00000000;
+            @!%test rsqrt.approx.f32 %ss, %ss;
+        SCALE:
+            setp.ge.u32 %test, %i, %d;
+            @%test ret;
+            ld.global.f32 %v, [%y];
+            mul.rn.f32 %v, %v, %ss;
+            st.global.f32 [%y], %v;
+            add.u64 %y, %y, 512;
+            add.u32 %i, %i, 128;
+            bra SCALE;
+        }
+    """)
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    line(".version 6.4")
+    line(".target sm_75")
+    line(".address_size 64")
+    experts()
+    codec()
+    pool()
+    return 0
+}

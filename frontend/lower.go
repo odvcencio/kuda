@@ -2128,7 +2128,7 @@ func (l *lowerer) isHostInteropFile() bool {
 		}
 	}
 	for _, imp := range l.cf.File.Imports {
-		p := strings.ReplaceAll(strings.ToLower(imp.Path), "::", ".")
+		p := strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(imp.Path), "::", "."), "/", ".")
 		if p == "dom" || p == "js" || strings.HasSuffix(p, ".dom") || strings.HasSuffix(p, ".js") {
 			return true
 		}

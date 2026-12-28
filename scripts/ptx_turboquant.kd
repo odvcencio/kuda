@@ -2,21 +2,36 @@
 // A block owns one vector (64 or 128 lanes). K uses 3/7 bits and a QJL
 // sign bit. V uses 4/8 bits. The immutable projection matrix is [head,d,j]
 // so adjacent lanes can read adjacent coefficients without reordering FMAs.
+// In mse mode both K and V use all 4/8 bits for centroid indices.
+// This removes the sign projection and its quadratic matrix per head.
 pkg tq
 
 func line(s: str) uses /io/stdout:wo { println("{}", s) }
 
-func setup(query: bool) uses /io/stdout:wo {
+func setup(query: bool, mse: bool, combined: bool) uses /io/stdout:wo {
     if query {
+        if mse { line("    .visible .entry kd_tq_mse_prepare_q(") }
+        else { line("    .visible .entry kd_tq_prepare_q(") }
         line("""
-            .visible .entry kd_tq_prepare_q(
                 .param .u64 Q, .param .u64 ROT, .param .u64 QJL,
                 .param .u64 KP, .param .u64 KG, .param .u64 KS, .param .u64 MATRIX,
                 .param .u32 T, .param .u32 NQ, .param .u32 NK, .param .u32 D, .param .f32 SCALE)
         """)
-    } else {
+    } else if combined {
         line("""
-            .visible .entry kd_tq_kv_append(
+            .visible .entry kd_tq_mse_prepare(
+                .param .u64 KMSE, .param .u64 SIGNS, .param .u64 KN, .param .u64 RN,
+                .param .u64 VP, .param .u64 VN, .param .u64 KEY, .param .u64 VAL,
+                .param .u64 KP, .param .u64 KG, .param .u64 KS, .param .u64 MATRIX,
+                .param .u64 VPERM, .param .u64 VG, .param .u64 VS, .param .u64 CK, .param .u64 CV,
+                .param .u32 POS, .param .u32 T, .param .u32 NK, .param .u32 D,
+                .param .u32 BITS, .param .u32 KSTR, .param .u32 SSTR, .param .u32 VSTR,
+                .param .u64 Q, .param .u64 ROT, .param .u32 NQ, .param .f32 SCALE)
+        """)
+    } else {
+        if mse { line("    .visible .entry kd_tq_mse_kv_append(") }
+        else { line("    .visible .entry kd_tq_kv_append(") }
+        line("""
                 .param .u64 KMSE, .param .u64 SIGNS, .param .u64 KN, .param .u64 RN,
                 .param .u64 VP, .param .u64 VN, .param .u64 KEY, .param .u64 VAL,
                 .param .u64 KP, .param .u64 KG, .param .u64 KS, .param .u64 MATRIX,
@@ -60,6 +75,14 @@ func setup(query: bool) uses /io/stdout:wo {
             cvt.rn.f32.u32 %x, %n;
             rsqrt.approx.f32 %scale, %x;
     """)
+    // Whole blocks either write KV or rotate Q. They share no outputs.
+    if combined {
+        line("""
+                mul.lo.u32 %w, %t, %nk;
+                setp.ge.u32 %test, %i, %w;
+                @%test bra PREPARE_Q;
+        """)
+    }
     if query {
         line("""
                 ld.param.u32 %w, [NQ];
@@ -202,11 +225,26 @@ func project() uses /io/stdout:wo {
     """)
 }
 
-func encode(key: bool, tag: str) uses /io/stdout:wo {
+// MSE has no projection matrix. The optional MATRIX argument instead
+// supplies one positive scale per channel, shared by every head. Scale
+// before measuring the key norm. The inverse on Q preserves Q dot K.
+func balance(query: bool) uses /io/stdout:wo {
+    line("""
+            ld.param.u64 %addr, [MATRIX];
+            setp.ne.u64 %test, %addr, 0;
+            mad.wide.u32 %addr, %d, 4, %addr;
+            @%test ld.global.f32 %y, [%addr];
+    """)
+    if query { line("    @%test rcp.rn.f32 %y, %y;") }
+    line("    @%test mul.rn.f32 %x, %x, %y;")
+}
+
+func encode(key: bool, tag: str, mse: bool) uses /io/stdout:wo {
     if key { line("    ld.param.u64 %src, [KEY];") }
     else { line("    ld.param.u64 %src, [VAL];") }
     line("    add.u64 %src, %src, %vec;")
     line("    ld.global.f32 %x, [%src];")
+    if key && mse { balance(false) }
     if key { norm("KN") } else { norm("VN") }
     line("""
             mov.f32 %inv, 0f3f800000;
@@ -218,9 +256,10 @@ func encode(key: bool, tag: str) uses /io/stdout:wo {
     else { rotate("V", "VPERM", "VG", "VS") }
     line("    ld.param.u32 %bits, [BITS];")
     if key {
-        line("    sub.u32 %bits, %bits, 1;")
+        if !mse { line("    sub.u32 %bits, %bits, 1;") }
         line("    ld.param.u64 %src, [CK];")
         line("    ld.param.u32 %stride, [KSTR];")
+        if mse { line("    ld.param.u64 %dst, [KMSE];") }
     } else {
         line("    ld.param.u64 %src, [CV];")
         line("    ld.param.u64 %dst, [VP];")
@@ -247,7 +286,7 @@ func encode(key: bool, tag: str) uses /io/stdout:wo {
     """)
     println("    @%test bra SEARCH_{};", tag)
     line("    st.shared.u32 [%cp], %idx;")
-    if key {
+    if key && !mse {
         line("""
                 mad.wide.u32 %addr, %idx, 4, %src;
                 ld.global.f32 %y, [%addr];
@@ -284,7 +323,7 @@ func encode(key: bool, tag: str) uses /io/stdout:wo {
             shl.b32 %w, %w, %bits;
             or.b32 %word, %word, %w;
     """)
-    if key {
+    if key && !mse {
         line("""
                 ld.shared.u32 %w, [%p+8];
                 add.u32 %tmp, %bits, %bits;
@@ -300,7 +339,7 @@ func encode(key: bool, tag: str) uses /io/stdout:wo {
     println("STORE_{}:", tag)
     line("    st.global.u8 [%dst], %word;")
     println("DONE_{}:", tag)
-    if key {
+    if key && !mse {
         project()
         line("""
                 setp.ge.f32 %test, %dot, 0f00000000;
@@ -317,15 +356,17 @@ func encode(key: bool, tag: str) uses /io/stdout:wo {
 
 // Reduce exp(x), x <= 0, to a small base-two exponent. Keep the low
 // part of log2(e) in a second FMA for long contexts and large logit gaps.
+// Match the CUDA split even within one ulp of a power of two. The first
+// FMA maps [-126,126] base-two exponents to [0,1]. Rounding down after
+// scaling by 252 and adding 2^23 + 2^22 + 1 leaves the biased exponent
+// in the low byte. Subtract from the same base plus 127 to get -floor.
 func exponential(dest: str) uses /io/stdout:wo {
     line("""
-            mul.rn.f32 %z, %y, 0f3fb8aa3b;
-            cvt.rmi.f32.f32 %z, %z;
-            max.f32 %z, %z, 0fc2fc0000;
-            cvt.rzi.s32.f32 %tmp, %z;
-            add.s32 %tmp, %tmp, 127;
+            fma.rn.sat.f32 %z, %y, 0f3bbb989d, 0f3f000000;
+            fma.rm.f32 %z, %z, 0f437c0000, 0f4b400001;
+            mov.b32 %tmp, %z;
             shl.b32 %tmp, %tmp, 23;
-            neg.f32 %z, %z;
+            sub.rn.f32 %z, 0f4b40007f, %z;
             fma.rn.f32 %z, %y, 0f3fb8aa3b, %z;
             fma.rn.f32 %z, %y, 0f32a57060, %z;
             ex2.approx.ftz.f32 %z, %z;
@@ -336,9 +377,10 @@ func exponential(dest: str) uses /io/stdout:wo {
 
 // One query head per block. Four warps stripe a prompt, eight stripe a
 // single decode. Mix values in the rotated basis and invert only once.
-func attention() uses /io/stdout:wo {
+func attention(mse: bool) uses /io/stdout:wo {
+    if mse { line("    .visible .entry kd_tq_mse_attention(") }
+    else { line("    .visible .entry kd_tq_attention(") }
     line("""
-        .visible .entry kd_tq_attention(
             .param .u64 ROT, .param .u64 QJL, .param .u64 KMSE, .param .u64 SIGNS,
             .param .u64 KN, .param .u64 RN, .param .u64 VP, .param .u64 VN,
             .param .u64 VPERM, .param .u64 VG, .param .u64 VS, .param .u64 CK, .param .u64 CV,
@@ -397,7 +439,10 @@ func attention() uses /io/stdout:wo {
             ld.param.u32 %ss, [SSTR];
             ld.param.u32 %vs, [VSTR];
             ld.param.u32 %bits, [BITS];
-            sub.u32 %kb, %bits, 1;
+    """)
+    if mse { line("        mov.u32 %kb, %bits;") }
+    else { line("        sub.u32 %kb, %bits, 1;") }
+    line("""
             mul.lo.u32 %tmp, %lane, %kb;
             shr.u32 %koff, %tmp, 3;
             and.b32 %kshift, %tmp, 7;
@@ -417,7 +462,7 @@ func attention() uses /io/stdout:wo {
     for j in 0..4 {
         if j == 2 { line("    @!%large bra ATTEND;") }
         println("    ld.global.f32 %q{}, [%qr+{}];", j, j * 128)
-        println("    ld.global.f32 %s{}, [%qj+{}];", j, j * 128)
+        if !mse { println("    ld.global.f32 %s{}, [%qj+{}];", j, j * 128) }
         println("    mov.f32 %o{}, 0f00000000;", j)
     }
     line("""
@@ -435,41 +480,62 @@ func attention() uses /io/stdout:wo {
     """)
     for j in 0..4 {
         if j == 2 { line("    @!%large bra SCORE;") }
-        // K slots have at least one zero pad byte for the upper bits.
-        line("""
-                ld.global.u8 %word, [%kp];
-                ld.global.u8 %tmp, [%kp+1];
-                mad.lo.u32 %word, %tmp, 256, %word;
-                bfe.u32 %code, %word, %kshift, %kb;
-                mad.wide.u32 %addr, %code, 4, %ck;
-                ld.global.f32 %x, [%addr];
-                mad.wide.u32 %kp, %kb, 4, %kp;
-        """)
-        println("    ld.global.u32 %word, [%sp+{}];", j * 4)
-        line("""
-                bfe.u32 %sign, %word, %lane, 1;
-                setp.ne.u32 %test, %sign, 0;
-                selp.f32 %y, 0f3f800000, 0fbf800000, %test;
-        """)
+        if mse {
+            // Both widths divide a byte. The last load needs no padding.
+            line("""
+                    ld.global.u8 %word, [%kp];
+                    bfe.u32 %code, %word, %kshift, %kb;
+                    mad.wide.u32 %addr, %code, 4, %ck;
+                    ld.global.f32 %x, [%addr];
+                    mad.wide.u32 %kp, %kb, 4, %kp;
+            """)
+        } else {
+            // K slots have at least one zero pad byte for the upper bits.
+            line("""
+                    ld.global.u8 %word, [%kp];
+                    ld.global.u8 %tmp, [%kp+1];
+                    mad.lo.u32 %word, %tmp, 256, %word;
+                    bfe.u32 %code, %word, %kshift, %kb;
+                    mad.wide.u32 %addr, %code, 4, %ck;
+                    ld.global.f32 %x, [%addr];
+                    mad.wide.u32 %kp, %kb, 4, %kp;
+            """)
+            println("    ld.global.u32 %word, [%sp+{}];", j * 4)
+            line("""
+                    bfe.u32 %sign, %word, %lane, 1;
+                    setp.ne.u32 %test, %sign, 0;
+                    selp.f32 %y, 0f3f800000, 0fbf800000, %test;
+            """)
+        }
         println("    fma.rn.f32 %mse, %q{}, %x, %mse;", j)
-        println("    fma.rn.f32 %qjl, %s{}, %y, %qjl;", j)
+        if !mse { println("    fma.rn.f32 %qjl, %s{}, %y, %qjl;", j) }
     }
     line("SCORE:")
     var step: u32 = 16
     while step != 0 {
         println("    shfl.sync.bfly.b32 %x, %mse, {}, 31, 0xffffffff;", step)
-        println("    shfl.sync.bfly.b32 %y, %qjl, {}, 31, 0xffffffff;", step)
+        if !mse { println("    shfl.sync.bfly.b32 %y, %qjl, {}, 31, 0xffffffff;", step) }
         line("    add.rn.f32 %mse, %mse, %x;")
-        line("    add.rn.f32 %qjl, %qjl, %y;")
+        if !mse { line("    add.rn.f32 %qjl, %qjl, %y;") }
         step = step >> 1u32
     }
+    if mse {
+        line("""
+                mad.wide.u32 %addr, %slot, 4, %kn;
+                ld.global.f32 %v, [%addr];
+                mul.rn.f32 %score, %mse, %v;
+        """)
+    } else {
+        line("""
+                mad.wide.u32 %addr, %slot, 4, %rn;
+                ld.global.f32 %u, [%addr];
+                mad.wide.u32 %addr, %slot, 4, %kn;
+                ld.global.f32 %v, [%addr];
+                fma.rn.f32 %score, %u, %qjl, %mse;
+                mul.rn.f32 %score, %score, %v;
+        """)
+    }
     line("""
-            mad.wide.u32 %addr, %slot, 4, %rn;
-            ld.global.f32 %u, [%addr];
-            mad.wide.u32 %addr, %slot, 4, %kn;
-            ld.global.f32 %v, [%addr];
-            fma.rn.f32 %score, %u, %qjl, %mse;
-            mul.rn.f32 %score, %score, %v;
             max.f32 %x, %m, %score;
             sub.rn.f32 %y, %m, %x;
             mov.f32 %m, %x;
@@ -584,16 +650,7 @@ func attention() uses /io/stdout:wo {
     """)
 }
 
-func main() -> i32 uses /io/stdout:wo {
-    line(".version 6.4")
-    line(".target sm_75")
-    line(".address_size 64")
-    setup(false)
-    encode(true, "K")
-    encode(false, "V")
-    line("    ret;")
-    line("}")
-    setup(true)
+func prepare_query(mse: bool) uses /io/stdout:wo {
     line("""
             ld.param.u64 %src, [Q];
             ld.param.f32 %inv, [SCALE];
@@ -601,23 +658,65 @@ func main() -> i32 uses /io/stdout:wo {
             ld.global.f32 %x, [%src];
             mul.rn.f32 %x, %x, %inv;
     """)
+    if mse { balance(true) }
     rotate("Q", "KP", "KG", "KS")
     line("""
             ld.param.u64 %dst, [ROT];
             add.u64 %dst, %dst, %vec;
             st.global.f32 [%dst], %x;
     """)
-    project()
+    if !mse {
+        project()
+        line("""
+                cvt.rn.f32.u32 %x, %n;
+                div.rn.f32 %x, 0f3fa06c99, %x;
+                mul.rn.f32 %dot, %dot, %x;
+                ld.param.u64 %dst, [QJL];
+                add.u64 %dst, %dst, %vec;
+                st.global.f32 [%dst], %dot;
+        """)
+    }
     line("""
-            cvt.rn.f32.u32 %x, %n;
-            div.rn.f32 %x, 0f3fa06c99, %x;
-            mul.rn.f32 %dot, %dot, %x;
-            ld.param.u64 %dst, [QJL];
-            add.u64 %dst, %dst, %vec;
-            st.global.f32 [%dst], %dot;
             ret;
         }
     """)
-    attention()
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    let mse = os.argc() == 2 && os.argv(1) == "mse"
+    if os.argc() != 1 && !mse { return 2 }
+    line(".version 6.4")
+    line(".target sm_75")
+    line(".address_size 64")
+    setup(false, mse, false)
+    encode(true, "K", mse)
+    encode(false, "V", mse)
+    line("    ret;")
+    line("}")
+    setup(true, mse, false)
+    prepare_query(mse)
+    if mse {
+        setup(false, true, true)
+        encode(true, "K", true)
+        encode(false, "V", true)
+        line("""
+                ret;
+            PREPARE_Q:
+                sub.u32 %i, %i, %w;
+                ld.param.u32 %w, [NQ];
+                mul.lo.u32 %t, %t, %w;
+                setp.ge.u32 %test, %i, %t;
+                @%test ret;
+                rem.u32 %h, %i, %w;
+                div.u32 %w, %w, %nk;
+                div.u32 %h, %h, %w;
+                mad.lo.u32 %tmp, %i, %n, %d;
+                mul.wide.u32 %vec, %tmp, 4;
+                mul.lo.u32 %base, %h, %n;
+                mad.lo.u32 %base, %base, 3, %d;
+        """)
+        prepare_query(true)
+    }
+    attention(mse)
     return 0
 }

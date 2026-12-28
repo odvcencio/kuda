@@ -143,17 +143,34 @@ func (f *formatter) formatFile() {
 		}
 	}
 
-	prevWasImport := false
-	for i, d := range f.file.Decls {
-		_, isImp := d.(*ImportDecl)
-		if i > 0 {
-			if !(prevWasImport && isImp) {
-				f.b.WriteByte('\n')
+	for i := 0; i < len(f.file.Decls); i++ {
+		d := f.file.Decls[i]
+		imp, isImp := d.(*ImportDecl)
+		if i > 0 { f.b.WriteByte('\n') }
+		if isImp {
+			j := i + 1
+			for ; j < len(f.file.Decls); j++ {
+				if _, ok := f.file.Decls[j].(*ImportDecl); !ok { break }
+			}
+			if j-i >= 2 {
+				f.emitCommentsBefore(imp.DeclPos().Line)
+				f.b.WriteString("import (\n")
+				f.indent++
+				for k := i; k < j; k++ {
+					ik := f.file.Decls[k].(*ImportDecl)
+					f.emitCommentsBefore(ik.DeclPos().Line)
+					f.writeIndent()
+					f.formatImportSpec(ik)
+					f.endLine(ik.EndPos.Line)
+				}
+				f.indent--
+				f.b.WriteString(")\n")
+				i = j - 1
+				continue
 			}
 		}
 		f.emitCommentsBefore(d.DeclPos().Line)
 		f.formatDecl(d)
-		prevWasImport = isImp
 	}
 
 	// Flush any trailing file comments.
@@ -209,19 +226,24 @@ func formatAttrVal(arg AttrArg) string {
 	return arg.Value
 }
 
+func (f *formatter) formatImportSpec(x *ImportDecl) {
+	if x.IsStr {
+		fmt.Fprintf(&f.b, "%q", x.Path)
+	} else if len(x.Items) > 0 {
+		fmt.Fprintf(&f.b, "%s.{%s}", strings.ReplaceAll(x.Path, "::", "."), strings.Join(x.Items, ", "))
+	} else {
+		f.b.WriteString(strings.ReplaceAll(x.Path, "::", "."))
+	}
+	if x.Alias != "" {
+		fmt.Fprintf(&f.b, " as %s", x.Alias)
+	}
+}
+
 func (f *formatter) formatDecl(d Decl) {
 	switch x := d.(type) {
 	case *ImportDecl:
-		if x.IsStr {
-			fmt.Fprintf(&f.b, "import %q", x.Path)
-		} else if len(x.Items) > 0 {
-			fmt.Fprintf(&f.b, "import %s.{%s}", strings.ReplaceAll(x.Path, "::", "."), strings.Join(x.Items, ", "))
-		} else {
-			fmt.Fprintf(&f.b, "import %s", strings.ReplaceAll(x.Path, "::", "."))
-		}
-		if x.Alias != "" {
-			fmt.Fprintf(&f.b, " as %s", x.Alias)
-		}
+		f.b.WriteString("import ")
+		f.formatImportSpec(x)
 		f.endLine(x.EndPos.Line)
 
 	case *ConstDecl:

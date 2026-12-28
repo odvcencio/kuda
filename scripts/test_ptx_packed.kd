@@ -1,20 +1,23 @@
 #!/usr/bin/env -S kuda run
 
 // Compare the compiler paths before optionally assembling both targets.
-func check_module(kuda: str, source: str, binary: str, q4: bool, required: []str, assembler: str) -> bool uses /proc:exec, /io/stderr:wo, /io/stdout:wo {
+func check_module(kuda: str, source: str, binary: str, option: str, required: []str, assembler: str) -> bool uses /proc:exec, /io/stderr:wo, /io/stdout:wo {
     var reference: [65536]u8
     var native: [65536]u8
     var n: usize
     var m: usize
-    let args: [4]str = ["run", source, "--", "q4"]
+    let args: [4]str = ["run", source, "--", option]
     var end: usize = 3
-    if q4 { end = 4 }
+    if option != "" { end = 4 }
     let r = proc.run(kuda, args[0..end], b"", reference, &mut n, 30000)
     let g = proc.run(binary, args[3..end], b"", native, &mut m, 10000)
     if r.err != 0 || r.val != 0 || g.err != 0 || g.val != 0 || n == 0 ||
        n >= reference.len || n != m { return false }
     let ptx = native[0..m].as_str()
     if ptx != reference[0..n].as_str() { return false }
+    if option == "mse" && (str.contains(ptx, "vote.sync.ballot") ||
+       str.contains(ptx, "[%kp+1]") || str.contains(ptx, "[%qj+") ||
+       str.contains(ptx, "[%mat]")) { return false }
     for i in 0..required.len {
         if !str.contains(ptx, required[i]) { return false }
     }
@@ -33,24 +36,36 @@ func check_module(kuda: str, source: str, binary: str, q4: bool, required: []str
 }
 
 func main() -> i32 uses /proc:exec, /io/stderr:wo, /io/stdout:wo {
-    if os.argc() < 6 || os.argc() > 7 {
-        eprintln("expected <kuda> <emit-q8> <emit-rows> <emit-turboquant> <emit-nedo> [ptxas]")
+    if os.argc() < 6 || os.argc() > 9 {
+        eprintln("expected <kuda> <emit-q8> <emit-rows> <emit-turboquant> <emit-nedo> [<emit-readout> <emit-selena>] [ptxas]")
         return 2
     }
     var assembler = ""
     if os.argc() == 7 { assembler = os.argv(6) }
+    if os.argc() == 9 { assembler = os.argv(8) }
     let kuda = os.argv(1)
-    let q4: [6]str = ["kd_q4_quant(", "kd_q4_add_norm(", "kd_q4_dp4a(",
-        "kd_q4_qkv_dp4a(", "kd_q4_gate_dp4a(", "dp4a.s32.s32"]
+    let q4: [10]str = ["kd_q4_quant(", "kd_q4_add_norm(", "kd_q4_dp4a(",
+        "kd_q4_qkv_dp4a(", "kd_q4_gate_dp4a(", "dp4a.s32.s32",
+        "kd_q4_mv32(", "kd_q4_multi32(", "kd_q4_mv8(", "ld.shared.v4.f32"]
     let rows: [9]str = ["kd_rows_q4_1(", "kd_rows_q4_2(", "kd_rows_q4_4(",
         "kd_rows_q8_1(", "kd_rows_q8_2(", "kd_rows_q8_4(",
         "kd_rows_f32_1(", "kd_rows_f32_2(", "kd_rows_f32_4("]
     let tq: [6]str = ["kd_tq_kv_append(", "kd_tq_prepare_q(", "kd_tq_attention(",
         "vote.sync.ballot.b32", "ROUND_INV:", "@%test st.global.u32 [%addr], 0;"]
-    let nedo: [5]str = ["nedo_pack(", "nedo_global_mean_infer(", "nedo_history(", "kd_nedo_linear(", "@%test st.shared.f32 [%s], %sum;"]
-    if !check_module(kuda, "scripts/ptx_q8.kd", os.argv(2), true, q4[0..6], assembler) { return 1 }
-    if !check_module(kuda, "scripts/ptx_rows.kd", os.argv(3), false, rows[0..9], assembler) { return 1 }
-    if !check_module(kuda, "scripts/ptx_turboquant.kd", os.argv(4), false, tq[0..6], assembler) { return 1 }
-    if !check_module(kuda, "scripts/ptx_nedo.kd", os.argv(5), false, nedo[0..5], assembler) { return 1 }
+    let mse: [8]str = ["kd_tq_mse_kv_append(", "kd_tq_mse_prepare_q(", "kd_tq_mse_attention(",
+        "kd_tq_mse_prepare(", "@%test rcp.rn.f32 %y, %y;", "@%test mul.rn.f32 %x, %x, %y;",
+        "mov.u32 %kb, %bits;", "mul.rn.f32 %score, %mse, %v;"]
+    let nedo: [6]str = ["nedo_pack(", "nedo_v4_pack_precond(", "nedo_global_mean_infer(", "nedo_history(", "kd_nedo_linear(", "@%test st.shared.f32 [%s], %sum;"]
+    if !check_module(kuda, "scripts/ptx_q8.kd", os.argv(2), "q4", q4[0..10], assembler) { return 1 }
+    if !check_module(kuda, "scripts/ptx_rows.kd", os.argv(3), "", rows[0..9], assembler) { return 1 }
+    if !check_module(kuda, "scripts/ptx_turboquant.kd", os.argv(4), "", tq[0..6], assembler) { return 1 }
+    if !check_module(kuda, "scripts/ptx_turboquant.kd", os.argv(4), "mse", mse[0..8], assembler) { return 1 }
+    if !check_module(kuda, "scripts/ptx_nedo.kd", os.argv(5), "", nedo[0..6], assembler) { return 1 }
+    if os.argc() >= 8 {
+        let readout: [3]str = ["kd_expert_sum4(", "kd_neucodec_fsq(", "kd_masked_mean_l2("]
+        let selena: [2]str = ["kd_depth_bounds(", "kd_selena_rgba("]
+        if !check_module(kuda, "scripts/ptx_readout.kd", os.argv(6), "", readout[0..3], assembler) { return 1 }
+        if !check_module(kuda, "scripts/ptx_selena.kd", os.argv(7), "", selena[0..2], assembler) { return 1 }
+    }
     return 0
 }

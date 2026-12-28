@@ -1,0 +1,269 @@
+#!/usr/bin/env -S kuda run
+
+// Verification suite for Kuda v0.14.0 compiler and tooling fixes:
+//   1. Niche optional coalescing (??) on ?[]u8 (incl. std.text/std.json Era-2 helpers)
+//   2. Struct dereference store (*out = next) without kd_kd_anon emission
+//   3. Pure-Kuda kudac parsing & formatting `return some(A.{ x: 0 })` cleanly
+//   4. Go-style module-path imports (`[package].module`, short `pkg server`, `"std/text"`,
+//      `"github.com/example/demo/server"`, cached dep, KD5004 internal/, KD5003 relative)
+//   5. Canonical `kuda fmt` grouping >=2 contiguous imports into `import ( ... )` idempotently
+
+import (
+    "std/http"
+    "std/text"
+)
+
+struct State {
+    a: u32,
+    b: u32,
+}
+
+func optSlice(flag: bool) -> ?[]u8 {
+    if flag {
+        return some(b"ok")
+    }
+    return none
+}
+
+func storeStruct(out: &mut State, next: State) {
+    *out = next
+}
+
+func returnSomeLit(v: u32) -> ?State {
+    return some(State.{ a: v, b: v + 1u32 })
+}
+
+func run(bin: str, args: []str, mut out: []mut u8, outLen: &mut usize) -> i32 uses /proc:exec {
+    let r = proc.run(bin, args, b"", out, outLen, 60000)
+    if r.err != 0 { return r.err }
+    return r.val
+}
+
+func contains(hay: []u8, needle: []u8) -> bool {
+    return text.IndexOfSub(hay, needle) >= 0
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /net:rw, /clock:ro, /io/stdout:wo {
+    // 1. Niche optional ?? on ?[]u8
+    let s1 = optSlice(true) ?? b"bad"
+    let s2 = optSlice(false) ?? b"fallback"
+    guard text.Equal(s1, b"ok") && text.Equal(s2, b"fallback") else {
+        println("FAIL: niche optional ?? on ?[]u8")
+        return 1
+    }
+    println("PASS niche optional ?? on ?[]u8")
+
+    // 2. Struct dereference store *out = next
+    var st = State.{ a: 1u32, b: 2u32 }
+    storeStruct(&mut st, State.{ a: 40u32, b: 2u32 })
+    guard st.a == 40u32 && st.b == 2u32 else {
+        println("FAIL: struct *out = next")
+        return 2
+    }
+    println("PASS struct *out = next")
+
+    // 3. return some(Struct.{ ... })
+    let lit = returnSomeLit(7u32)
+    guard lit.is_some() && lit.val.a == 7u32 && lit.val.b == 8u32 else {
+        println("FAIL: return some(Struct)")
+        return 3
+    }
+    println("PASS return some(Struct)")
+
+    // 4. Go-style module-path imports end-to-end
+    var kudaBin = os.env("KUDA_BIN") ?? "kuda"
+    if kudaBin.len == 0 { kudaBin = "kuda" }
+    var out: [32768]u8
+    var outLen: usize = 0
+
+    let base = "/tmp/kuda-v014-test"
+    var rmArgs: [3]str = ["rm", "-rf", base]
+    let _ = run("/usr/bin/env", rmArgs[..], out[..], &mut outLen)
+
+    var mkDirs: [7]str = [
+        "mkdir", "-p",
+        "/tmp/kuda-v014-test/demo/server/internal/secret",
+        "/tmp/kuda-v014-test/demo/outsider",
+        "/tmp/kuda-v014-test/demo/relbad",
+        "/tmp/kuda-v014-test/cache/example.com/demo/helper@v0.1.0",
+        "/tmp/kuda-v014-test/demo/server",
+    ]
+    if run("/usr/bin/env", mkDirs[..], out[..], &mut outLen) != 0 { return 4 }
+
+    let _ = fs.write_file(
+        "/tmp/kuda-v014-test/cache/example.com/demo/helper@v0.1.0/kuda.toml",
+        str.as_bytes("""
+            [package]
+            module = "example.com/demo/helper"
+            version = "0.1.0"
+            edition = "2026"
+            """),
+    )
+    let _ = fs.write_file(
+        "/tmp/kuda-v014-test/cache/example.com/demo/helper@v0.1.0/helper.kd",
+        b"pkg helper\nfunc Base() -> i32 { return 10 }\n",
+    )
+
+    let _ = fs.write_file(
+        "/tmp/kuda-v014-test/demo/kuda.toml",
+        str.as_bytes("""
+            [package]
+            module = "github.com/example/demo"
+            version = "0.1.0"
+            edition = "2026"
+
+            [dependencies]
+            helper = "example.com/demo/helper@v0.1.0"
+            """),
+    )
+    let _ = fs.write_file(
+        "/tmp/kuda-v014-test/demo/server/internal/secret/secret.kd",
+        b"pkg secret\nfunc Key() -> i32 { return 30 }\n",
+    )
+    let _ = fs.write_file(
+        "/tmp/kuda-v014-test/demo/server/server.kd",
+        str.as_bytes("""
+            pkg server
+
+            import "std/text"
+            import "github.com/example/demo/server/internal/secret"
+            import "example.com/demo/helper"
+
+            func Answer() -> i32 {
+                if text.Equal(b"ok", b"ok") {
+                    return secret.Key() + helper.Base() + 2
+                }
+                return 0
+            }
+            """),
+    )
+    let _ = fs.write_file(
+        "/tmp/kuda-v014-test/demo/main.kd",
+        str.as_bytes("""
+            pkg main
+
+            import "github.com/example/demo/server"
+
+            func main() -> i32 {
+                if server.Answer() == 42 { return 0 }
+                return 1
+            }
+            """),
+    )
+
+    var bldArgs: [8]str = [
+        "env", "KUDA_MOD_CACHE=/tmp/kuda-v014-test/cache",
+        kudaBin, "build", "--no-cache", "-o", "/tmp/kuda-v014-test/demo-bin", "/tmp/kuda-v014-test/demo",
+    ]
+    if run("/usr/bin/env", bldArgs[..], out[..], &mut outLen) != 0 {
+        println("FAIL: Go-style module build: {}", str.from_bytes(out[0..outLen]))
+        return 5
+    }
+    var empty: [1]str = [""]
+    let dRes = proc.run("/tmp/kuda-v014-test/demo-bin", empty[0..0], b"", out[..], &mut outLen, 10000)
+    if dRes.err != 0 || dRes.val != 0 {
+        println("FAIL: Go-style demo binary exited err={} val={}", dRes.err, dRes.val)
+        return 5
+    }
+    println("PASS Go-style module-path imports (exit=0, answer=42)")
+
+    // Verify internal/ visibility (KD5004) with Go-style imports
+    let _ = fs.write_file(
+        "/tmp/kuda-v014-test/demo/outsider/main.kd",
+        str.as_bytes("""
+            pkg main
+            import "github.com/example/demo/server/internal/secret"
+            func main() -> i32 { return secret.Key() }
+            """),
+    )
+    var outArgs: [6]str = [
+        "env", "KUDA_MOD_CACHE=/tmp/kuda-v014-test/cache",
+        kudaBin, "check", "--no-cache", "/tmp/kuda-v014-test/demo/outsider",
+    ]
+    let orc = run("/usr/bin/env", outArgs[..], out[..], &mut outLen)
+    if orc == 0 || !contains(out[0..outLen], b"KD5004") {
+        println("FAIL: expected KD5004 on internal/ Go-style import, rc={} out={}", orc, str.from_bytes(out[0..outLen]))
+        return 6
+    }
+    println("PASS KD5004 enforced on Go-style internal/ import")
+
+    // Verify relative quoted import still rejected (KD5003)
+    let _ = fs.write_file(
+        "/tmp/kuda-v014-test/demo/relbad/main.kd",
+        str.as_bytes("""
+            pkg main
+            import "../server"
+            func main() -> i32 { return 0 }
+            """),
+    )
+    var relArgs: [4]str = [kudaBin, "check", "--no-cache", "/tmp/kuda-v014-test/demo/relbad"]
+    let rrc = run("/usr/bin/env", relArgs[..], out[..], &mut outLen)
+    if rrc == 0 || !contains(out[0..outLen], b"KD5003") {
+        println("FAIL: expected KD5003 on relative import, rc={} out={}", rrc, str.from_bytes(out[0..outLen]))
+        return 7
+    }
+    println("PASS KD5003 rejected relative import")
+
+    // 5. kuda fmt groups >=2 contiguous imports cleanly & idempotently
+    var fmtArgs: [2]str = ["fmt", "/tmp/kuda-v014-test/demo/server/server.kd"]
+    if run(kudaBin, fmtArgs[..], out[..], &mut outLen) != 0 {
+        println("FAIL: kuda fmt failed: {}", str.from_bytes(out[0..outLen]))
+        return 8
+    }
+    let fmtOnce = out[0..outLen]
+    if !contains(fmtOnce, b"import (\n    \"std/text\"\n") {
+        println("FAIL: expected grouped import (...) in kuda fmt output:\n{}", str.from_bytes(fmtOnce))
+        return 8
+    }
+    let _ = fs.write_file("/tmp/kuda-v014-test/demo/server/server.kd", fmtOnce)
+    var fmtCheck: [3]str = ["fmt", "--check", "/tmp/kuda-v014-test/demo/server/server.kd"]
+    if run(kudaBin, fmtCheck[..], out[..], &mut outLen) != 0 {
+        println("FAIL: kuda fmt grouped import not idempotent: {}", str.from_bytes(out[0..outLen]))
+        return 8
+    }
+    println("PASS kuda fmt grouped import (...) idempotence")
+
+    // 6. std/http parsing, ByteRange, Request/Response, and loopback Listener
+    let rawReq = b"GET /docs/intro?preset=hello&go-get=1 HTTP/1.1\r\nHost: example.com\r\nCookie: sid=abc\r\nAccept-Encoding: gzip, br\r\n\r\n"
+    let reqOpt = http.Parse(0, rawReq)
+    guard reqOpt.is_some() else {
+        println("FAIL: std/http Parse returned none")
+        return 9
+    }
+    let req = reqOpt.val
+    guard req.Is(.Get, b"/docs/intro") &&
+        req.QueryEquals(b"go-get", b"1") &&
+        req.AcceptsEncoding(b"br") &&
+        text.Equal(req.Cookie(b"sid") ?? b"", b"abc") &&
+        text.Equal(req.Param(b"/docs/") ?? b"", b"intro") else {
+        println("FAIL: std/http Request methods mismatch")
+        return 9
+    }
+    let span = http.ByteRange(b"bytes=10-19", 100)
+    guard span.first == 10 && span.end == 20 else {
+        println("FAIL: std/http ByteRange mismatch")
+        return 9
+    }
+    let badSpan = http.ByteRange(b"bytes=50-10", 100)
+    guard badSpan.first == 0 && badSpan.end == 0 else {
+        println("FAIL: std/http bad ByteRange should be empty")
+        return 9
+    }
+    let lnRes = http.Bind("127.0.0.1:0")
+    guard lnRes.err == 0 else {
+        println("FAIL: std/http Bind loopback err={}", lnRes.err)
+        return 9
+    }
+    let ln = lnRes.val
+    defer ln.Close()
+    let portRes = ln.LocalPort()
+    guard portRes.err == 0 && portRes.val > 0u16 else {
+        println("FAIL: std/http LocalPort failed")
+        return 9
+    }
+    println("PASS std/http Parse, Request methods, ByteRange, Bind/LocalPort")
+
+    let _ = run("/usr/bin/env", rmArgs[..], out[..], &mut outLen)
+    println("V014_FIXES_ALL_PASS")
+    return 0
+}
