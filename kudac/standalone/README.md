@@ -743,6 +743,13 @@ one value or all lanes. `mat4f` has four columns of type `vec4f`.
 
 Run `./bin/kuda run kudac/standalone/testdata/vectors.kd` to exercise
 masked access, a scene transform, integer saturation and reductions.
+
+`kuda verify` probes vector loads and stores with empty slice inputs.
+It also checks local fixed arrays, full slices, literal offsets and active
+lanes from literal masks. A counterexample identifies the call site.
+Dynamic indices and masks can still require runtime checks. A call that
+can trap also counts toward the caller’s `@no_panic` check. In a
+`@constant_time` function, use fixed offsets and public masks.
 A forced SIMD feature that this backend cannot emit produces KD2414.
 
 ## Seal a program
