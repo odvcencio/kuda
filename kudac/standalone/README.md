@@ -852,8 +852,10 @@ element offsets. Masked operations check just the active lanes. For
 example, `simd.load_masked(xs,offset,mask,fill)` keeps the lanes of
 `fill` where `mask` is false. A store requires writable storage.
 
-The default uses 16-byte SSE2 or NEON arithmetic where available.
-Other operations run lane by lane. Reductions keep source order.
+The default uses SSE2 or NEON instructions for supported arithmetic
+and for `simd.select` on whole 16-byte blocks. Selection preserves each
+chosen element's bits, including signed zero and NaN payloads. Short
+vectors use scalar instructions. Reductions keep source order.
 `simd.fma` multiplies and then adds, with separate rounding as in
 the Kuda lowering pass. `vec4f`, `vec4i` and `vec16u8` accept either
 one value or all lanes. `mat4f` has four columns of type `vec4f`.
