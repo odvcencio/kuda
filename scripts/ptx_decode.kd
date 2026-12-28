@@ -1,0 +1,328 @@
+// Build a PTX module for single-token grouped-query attention. The two
+// launches share a device position, so graph replay needs no pointer updates.
+// kuda run scripts/ptx_decode.kd -- both > decode.ptx
+pkg decode
+
+func line(s: str) uses /io/stdout:wo { println("{}", s) }
+
+// XOR keeps every lane's copy of the sum live.
+func warp_sum() uses /io/stdout:wo {
+    var mask: u32 = 16
+    while mask != 0 {
+        println("    shfl.sync.bfly.b32 %tmp, %sum, {}, 31, 0xffffffff;", mask)
+        line("    add.rn.f32 %sum, %sum, %tmp;")
+        mask = mask >> 1u32
+    }
+}
+
+// One warp reads a whole head before overwriting Q. K and V are never
+// modified. Each warp in the second group owns one cache head at pos.
+func emit_cache(dim: u32) uses /io/stdout:wo {
+    let parts = dim / 32
+    println(".visible .entry kd_rope_cache_{}(", dim)
+    line("""
+        .param .u64 Q, .param .u64 K, .param .u64 V,
+        .param .u64 KC, .param .u64 VC,
+        .param .u64 QW, .param .u64 KW,
+        .param .u64 COS, .param .u64 SIN, .param .u64 POS,
+        .param .u32 NQ, .param .u32 NK, .param .u32 CAP, .param .f32 EPS
+    )
+    .reqntid 128, 1, 1
+    {
+        .reg .pred %invalid, %kv, %skip;
+        .reg .u32 %h, %lane, %nq, %nk, %count, %pos, %cap, %stride, %index;
+        .reg .u64 %ptr, %src, %dst, %norm, %val, %vc, %co, %si, %off, %row, %elem;
+        .reg .f32 %sum, %tmp, %inv, %eps, %cosine, %sine, %left, %right;
+    """)
+    println("    .reg .f32 %x<{}>, %v<{}>, %w<{}>;", parts, parts, parts)
+    line("""
+        mov.u32 %lane, %laneid;
+        mov.u32 %index, %tid.x;
+        shr.u32 %h, %index, 5;
+        mov.u32 %index, %ctaid.x;
+        mad.lo.u32 %h, %index, 4, %h;
+        ld.param.u32 %nq, [NQ];
+        ld.param.u32 %nk, [NK];
+        add.u32 %count, %nq, %nk;
+        setp.ge.u32 %invalid, %h, %count;
+        @%invalid ret;
+        ld.param.u64 %ptr, [POS];
+        ld.global.u32 %pos, [%ptr];
+        ld.param.u32 %cap, [CAP];
+        setp.ge.u32 %invalid, %pos, %cap;
+        @%invalid ret;
+        setp.ge.u32 %kv, %h, %nq;
+        @%kv sub.u32 %h, %h, %nq;
+        mul.wide.u32 %elem, %lane, 4;
+    """)
+    println("    mad.wide.u32 %off, %h, {}, %elem;", dim * 4)
+    line("""
+        @%kv bra CACHE;
+        ld.param.u64 %src, [Q];
+        ld.param.u64 %norm, [QW];
+        add.u64 %dst, %src, %off;
+        bra LOAD;
+    CACHE:
+        ld.param.u64 %src, [K];
+        ld.param.u64 %norm, [KW];
+        ld.param.u64 %dst, [KC];
+        ld.param.u64 %val, [V];
+        ld.param.u64 %vc, [VC];
+    """)
+    println("    mul.lo.u32 %stride, %nk, {};", dim * 4)
+    line("""
+        mad.wide.u32 %row, %pos, %stride, %off;
+        add.u64 %dst, %dst, %row;
+        add.u64 %vc, %vc, %row;
+        add.u64 %val, %val, %off;
+    """)
+    var i: u32 = 0
+    while i < parts {
+        println("    ld.global.f32 %v{}, [%val+{}];", i, i*128)
+        i = i+1
+    }
+    i = 0
+    while i < parts {
+        println("    st.global.f32 [%vc+{}], %v{};", i*128, i)
+        i = i+1
+    }
+    line("""
+    LOAD:
+        add.u64 %src, %src, %off;
+        ld.param.u64 %co, [COS];
+        ld.param.u64 %si, [SIN];
+    """)
+    println("    mad.wide.u32 %row, %pos, {}, %elem;", dim * 2)
+    line("""
+        add.u64 %co, %co, %row;
+        add.u64 %si, %si, %row;
+    """)
+    i = 0
+    while i < parts {
+        println("    ld.global.f32 %x{}, [%src+{}];", i, i*128)
+        i = i+1
+    }
+    line("""
+        setp.eq.u64 %skip, %norm, 0;
+        @%skip bra ROTATE;
+        add.u64 %norm, %norm, %elem;
+        mov.f32 %sum, 0f00000000;
+    """)
+    i = 0
+    while i < parts {
+        println("    ld.global.f32 %w{}, [%norm+{}];", i, i*128)
+        println("    fma.rn.f32 %sum, %x{}, %x{}, %sum;", i, i)
+        i = i+1
+    }
+    warp_sum()
+    line("    ld.param.f32 %eps, [EPS];")
+    if dim == 64 {
+        line("    fma.rn.f32 %sum, %sum, 0f3c800000, %eps;")
+    } else {
+        line("    fma.rn.f32 %sum, %sum, 0f3c000000, %eps;")
+    }
+    line("    rsqrt.approx.f32 %inv, %sum;")
+    i = 0
+    while i < parts {
+        println("    mul.rn.f32 %w{}, %w{}, %inv;", i, i)
+        println("    mul.rn.f32 %x{}, %x{}, %w{};", i, i, i)
+        i = i+1
+    }
+    line("ROTATE:")
+    i = 0
+    while i < parts/2 {
+        let j = i + parts/2
+        println("    ld.global.f32 %cosine, [%co+{}];", i*128)
+        println("    ld.global.f32 %sine, [%si+{}];", i*128)
+        println("    mul.rn.f32 %tmp, %x{}, %sine;", j)
+        line("    neg.f32 %tmp, %tmp;")
+        println("    fma.rn.f32 %left, %x{}, %cosine, %tmp;", i)
+        println("    mul.rn.f32 %tmp, %x{}, %cosine;", j)
+        println("    fma.rn.f32 %right, %x{}, %sine, %tmp;", i)
+        println("    st.global.f32 [%dst+{}], %left;", i*128)
+        println("    st.global.f32 [%dst+{}], %right;", j*128)
+        i = i+1
+    }
+    line("    ret;")
+    line("}")
+}
+
+// Eight warps visit interleaved cache rows. Each carries an online
+// softmax in registers. Only the partial results go to shared memory.
+func emit_attention(dim: u32) uses /io/stdout:wo {
+    let parts = dim / 32
+    let bytes = dim * 4
+    println(".visible .entry kd_attention_{}(", dim)
+    line("""
+        .param .u64 Q, .param .u64 KC, .param .u64 VC, .param .u64 OUT, .param .u64 POS,
+        .param .u32 GROUP, .param .u32 NK, .param .u32 CAP, .param .f32 SCALE, .param .u32 WINDOW
+    )
+    .reqntid 256, 1, 1
+    {
+        .reg .pred %done, %leader;
+        .reg .u32 %head, %group, %kh, %nk, %pos, %cap, %win, %thread, %warp, %lane, %t, %step;
+        .reg .u64 %q, %k, %v, %p, %o, %off, %inc, %base, %row;
+        .reg .f32 %max, %total, %sum, %tmp, %scale, %next, %a, %b, %score;
+        .shared .align 4 .b8 stats[64];
+    """)
+    println("    .shared .align 4 .b8 partial[{}];", bytes*8)
+    println("    .reg .f32 %query<{}>, %key<{}>, %val<{}>, %acc<{}>;", parts, parts, parts, parts)
+    line("""
+        ld.param.u64 %q, [Q];
+        ld.param.u64 %k, [KC];
+        ld.param.u64 %v, [VC];
+        ld.param.u64 %o, [OUT];
+        ld.param.u64 %p, [POS];
+        ld.param.u32 %group, [GROUP];
+        ld.param.u32 %nk, [NK];
+        ld.param.u32 %cap, [CAP];
+        ld.param.f32 %scale, [SCALE];
+        ld.param.u32 %win, [WINDOW];
+        ld.global.u32 %pos, [%p];
+        setp.ge.u32 %done, %pos, %cap;
+        @%done ret;
+        mov.u32 %head, %ctaid.x;
+        mov.u32 %thread, %tid.x;
+        mov.u32 %lane, %laneid;
+        shr.u32 %warp, %thread, 5;
+        div.u32 %kh, %head, %group;
+        mul.wide.u32 %base, %lane, 4;
+    """)
+    println("    mad.wide.u32 %off, %head, {}, %base;", bytes)
+    line("    add.u64 %q, %q, %off;")
+    var i: u32 = 0
+    while i < parts {
+        println("    ld.global.f32 %query{}, [%q+{}];", i, i*128)
+        println("    mov.f32 %acc{}, 0f00000000;", i)
+        i = i+1
+    }
+    line("""
+        add.u32 %t, %pos, 1;
+        min.u32 %step, %t, %win;
+        sub.u32 %t, %t, %step;
+        setp.eq.u32 %done, %win, 0;
+        @%done mov.u32 %t, 0;
+        add.u32 %t, %t, %warp;
+    """)
+    println("    mul.lo.u32 %step, %nk, {};", bytes)
+    println("    mad.wide.u32 %base, %kh, {}, %base;", bytes)
+    line("""
+        mad.wide.u32 %row, %t, %step, %base;
+        add.u64 %k, %k, %row;
+        add.u64 %v, %v, %row;
+        mul.wide.u32 %inc, %step, 8;
+        mov.f32 %max, 0fff800000;
+        mov.f32 %total, 0f00000000;
+        setp.gt.u32 %done, %t, %pos;
+        @%done bra STORE;
+    TOKEN:
+    """)
+    i = 0
+    while i < parts {
+        println("    ld.global.f32 %key{}, [%k+{}];", i, i*128)
+        println("    ld.global.f32 %val{}, [%v+{}];", i, i*128)
+        i = i+1
+    }
+    line("    mov.f32 %sum, 0f00000000;")
+    i = 0
+    while i < parts {
+        println("    fma.rn.f32 %sum, %query{}, %key{}, %sum;", i, i)
+        i = i+1
+    }
+    warp_sum()
+    line("""
+        mul.rn.f32 %score, %sum, %scale;
+        max.f32 %next, %score, %max;
+        sub.rn.f32 %a, %max, %next;
+        sub.rn.f32 %b, %score, %next;
+        mul.rn.f32 %a, %a, 0f3fb8aa3b;
+        mul.rn.f32 %b, %b, 0f3fb8aa3b;
+        ex2.approx.f32 %a, %a;
+        ex2.approx.f32 %b, %b;
+        mov.f32 %max, %next;
+        fma.rn.f32 %total, %total, %a, %b;
+    """)
+    i = 0
+    while i < parts {
+        println("    mul.rn.f32 %tmp, %val{}, %b;", i)
+        println("    fma.rn.f32 %acc{}, %acc{}, %a, %tmp;", i, i)
+        i = i+1
+    }
+    line("""
+        add.u32 %t, %t, 8;
+        add.u64 %k, %k, %inc;
+        add.u64 %v, %v, %inc;
+        setp.le.u32 %done, %t, %pos;
+        @%done bra TOKEN;
+    STORE:
+        mov.u64 %p, stats;
+        mad.wide.u32 %p, %warp, 4, %p;
+        setp.eq.u32 %leader, %lane, 0;
+        @%leader st.shared.f32 [%p], %max;
+        @%leader st.shared.f32 [%p+32], %total;
+        mov.u64 %p, partial;
+        mad.wide.u32 %p, %lane, 4, %p;
+    """)
+    println("    mad.wide.u32 %p, %warp, {}, %p;", bytes)
+    i = 0
+    while i < parts {
+        println("    st.shared.f32 [%p+{}], %acc{};", i*128, i)
+        i = i+1
+    }
+    line("    bar.sync 0;")
+    println("    setp.ge.u32 %done, %thread, {};", dim)
+    line("""
+        @%done ret;
+        .reg .f32 %m<8>, %l<8>, %value<8>;
+        mov.u64 %p, partial;
+        mad.wide.u32 %p, %thread, 4, %p;
+        mov.f32 %max, 0fff800000;
+        mov.f32 %total, 0f00000000;
+        mov.f32 %sum, 0f00000000;
+    """)
+    i = 0
+    while i < 8 {
+        println("    ld.shared.f32 %m{}, [stats+{}];", i, i*4)
+        println("    ld.shared.f32 %l{}, [stats+{}];", i, 32+i*4)
+        println("    ld.shared.f32 %value{}, [%p+{}];", i, i*bytes)
+        println("    max.f32 %max, %max, %m{};", i)
+        i = i+1
+    }
+    // An empty warp has m=-infinity and a zero numerator/denominator.
+    // At least one warp has a finite score for finite input dot products.
+    i = 0
+    while i < 8 {
+        println("    sub.rn.f32 %tmp, %m{}, %max;", i)
+        line("    mul.rn.f32 %tmp, %tmp, 0f3fb8aa3b;")
+        line("    ex2.approx.f32 %tmp, %tmp;")
+        println("    fma.rn.f32 %total, %l{}, %tmp, %total;", i)
+        println("    fma.rn.f32 %sum, %value{}, %tmp, %sum;", i)
+        i = i+1
+    }
+    println("    mad.wide.u32 %o, %head, {}, %o;", bytes)
+    line("""
+        mad.wide.u32 %o, %thread, 4, %o;
+        div.rn.f32 %sum, %sum, %total;
+        st.global.f32 [%o], %sum;
+        ret;
+    }
+    """)
+}
+
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("expected head width 64, 128 or both")
+        return 2
+    }
+    let width = os.argv(1)
+    if width != "both" && width != "64" && width != "128" {
+        eprintln("unsupported head width")
+        return 2
+    }
+    line(".version 6.4")
+    line(".target sm_75")
+    line(".address_size 64")
+    if width != "128" { emit_cache(64); emit_attention(64) }
+    if width != "64" { emit_cache(128); emit_attention(128) }
+    return 0
+}
