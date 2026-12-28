@@ -140,7 +140,7 @@ func TestFusionIndependentVerifierDiagnostics(t *testing.T) {
 	}
 
 	// Verify receipt v2 passes @assert_fact(fused = true).
-	rec := ir.BuildReceipt(mod, "c23")
+	rec := ir.BuildReceipt(mod, "bin")
 	if rec.Version != 2 {
 		t.Fatalf("expected ReceiptVersion=2, got %d", rec.Version)
 	}
@@ -151,17 +151,17 @@ func TestFusionIndependentVerifierDiagnostics(t *testing.T) {
 	// Receipt binding mismatch -> KD8102.
 	badTarget := *rec
 	badTarget.Target = "wasm32"
-	if vs := verify.VerifyReceiptBinding(&badTarget, mod, "c23"); !hasFusionCode(vs, verify.DiagReceiptBind) {
+	if vs := verify.VerifyReceiptBinding(&badTarget, mod, "bin"); !hasFusionCode(vs, verify.DiagReceiptBind) {
 		t.Fatalf("expected KD8102 on target mismatch, got %+v", vs)
 	}
 	badDigest := *rec
 	badDigest.Merkle.BodyDigest = "deadbeef"
-	if vs := verify.VerifyReceiptBinding(&badDigest, mod, "c23"); !hasFusionCode(vs, verify.DiagReceiptBind) {
+	if vs := verify.VerifyReceiptBinding(&badDigest, mod, "bin"); !hasFusionCode(vs, verify.DiagReceiptBind) {
 		t.Fatalf("expected KD8102 on body_digest mismatch, got %+v", vs)
 	}
 
 	// Backward compatibility: unmarshal v1 receipt marks missing resources unavailable.
-	v1JSON := []byte(`{"kdreceipt_version":1,"module":"legacy","target":"c23","merkle":{},"functions":[{"name":"foo","pub":true,"effects":{"allocates":null,"syscall":null,"may_throw":null}}]}`)
+	v1JSON := []byte(`{"kdreceipt_version":1,"module":"legacy","target":"bin","merkle":{},"functions":[{"name":"foo","pub":true,"effects":{"allocates":null,"syscall":null,"may_throw":null}}]}`)
 	v1, err := ir.UnmarshalReceipt(v1JSON)
 	if err != nil {
 		t.Fatalf("unmarshal v1 receipt: %v", err)
@@ -439,7 +439,7 @@ func TestFusionCLISmokeAndDeterministicReceipt(t *testing.T) {
 	out1 := filepath.Join(dir, "app1.c")
 	out2 := filepath.Join(dir, "app2.c")
 	for _, pair := range [][2]string{{out1, rec1}, {out2, rec2}} {
-		c := exec.Command(kudaBin, "build", "--target=c23", "--explain", "--instrument=counts", "--receipt", pair[1], "-o", pair[0], srcPath)
+		c := exec.Command(kudaBin, "build", "--target=bin", "--explain", "--instrument=counts", "--receipt", pair[1], "-o", pair[0], srcPath)
 		if b, err := c.CombinedOutput(); err != nil {
 			t.Fatalf("kuda build failed: %v\n%s", err, string(b))
 		}

@@ -305,7 +305,7 @@ func TestProbe(t *testing.T) {
 				run("go", "test", "-count=1", "probe.go", "probe_test.go")
 			})
 			t.Run("c23", func(t *testing.T) {
-				run(compiler, "build", "--target=c23", "probe.kd", "probe.c")
+				run(compiler, "build", "--target=bin", "probe.kd", "probe.c")
 				write("app.c", "#include \"probe.c\"\nint main(void) { return Probe(3) != "+want+"; }\n")
 				cc, err := exec.LookPath("ftlc")
 				if err != nil {

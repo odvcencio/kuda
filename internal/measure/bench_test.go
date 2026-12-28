@@ -77,7 +77,7 @@ func native(t *testing.T) Options {
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip(err)
 	}
-	return Options{Target: "c23", Duration: 40 * time.Millisecond, Count: 3, Timeout: 25 * time.Second}
+	return Options{Target: "bin", Duration: 40 * time.Millisecond, Count: 3, Timeout: 25 * time.Second}
 }
 func runOne(t *testing.T, m *ir.Module, name string, o Options) Result {
 	t.Helper()
@@ -181,8 +181,8 @@ func TestBudgetAndComparison(t *testing.T) {
 			t.Fatal(bad)
 		}
 	}
-	base := Report{Version: 1, Target: "c23", Host: "a", Compiler: "cc", Benchmarks: []Result{{ID: "example/x", Name: "x", Samples: []float64{95, 100, 101}}}}
-	cur := Report{Version: 1, Target: "c23", Host: "a", Compiler: "cc", Benchmarks: []Result{{ID: "example/x", Name: "x", Samples: []float64{120, 125, 126}, Median: 125}}}
+	base := Report{Version: 1, Target: "bin", Host: "a", Compiler: "cc", Benchmarks: []Result{{ID: "example/x", Name: "x", Samples: []float64{95, 100, 101}}}}
+	cur := Report{Version: 1, Target: "bin", Host: "a", Compiler: "cc", Benchmarks: []Result{{ID: "example/x", Name: "x", Samples: []float64{120, 125, 126}, Median: 125}}}
 	if err := cur.Compare(base, 5); err != nil || len(cur.Benchmarks[0].Failures) != 1 || *cur.Benchmarks[0].Delta != 25 {
 		t.Fatal(err, cur)
 	}

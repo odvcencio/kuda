@@ -38,7 +38,7 @@ func TestStdlibCollectionsCheckLintC23AndWasm32(t *testing.T) {
 
 	// 3. Build a standalone combined driver exercising BitSet256, Ring64, Slab64 (ABA), and HashMap64.
 	const driver = `
-@target(c23, wasm32)
+@target(bin, wasm32)
 func VerifyAll() -> i32 {
     // BitSet256: set bits across all 4 words, clear one, verify popcount and OOB safety.
     var bs: BitSet256 = BitSet256.{ words: [0u64, 0u64, 0u64, 0u64] }
@@ -146,7 +146,7 @@ func VerifyAll() -> i32 {
     return 42
 }
 
-@target(c23)
+@target(bin)
 func main() -> i32 {
     if VerifyAll() == 42 {
         return 0

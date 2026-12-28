@@ -27,7 +27,7 @@ For a custom build, pass a checked wasm32 module and asset name to `emit/js.Emit
 The same example builds a native program that writes a 636-byte snapshot to standard output.
 
 ```sh
-kuda build --target=c23 examples/scene3d_wasm -o dist/server
+kuda build --target=bin examples/scene3d_wasm -o dist/server
 ./dist/server > dist/scene/snapshot.bin
 ```
 
@@ -65,7 +65,7 @@ two transparent instances over depth-tested quads.
 
 ```sh
 kuda web-build --scene3d x/testdata/scene3d_mesh -o dist/mesh
-kuda build --target=c23 x/testdata/scene3d_mesh -o dist/mesh-server
+kuda build --target=bin x/testdata/scene3d_mesh -o dist/mesh-server
 ./dist/mesh-server > dist/mesh/snapshot.bin
 ```
 
@@ -134,7 +134,7 @@ meshes using a 2048 × 4096 texture. Its 32 MiB of pixels stay outside the
 
 ```sh
 kuda web-build --scene3d x/testdata/scene3d_mesh -o dist/mesh
-kuda build --target=c23 --no-cache x/testdata/scene3d_mesh -o dist/mesh-server
+kuda build --target=bin --no-cache x/testdata/scene3d_mesh -o dist/mesh-server
 ./dist/mesh-server atlas > dist/mesh/atlas.bin
 cp x/testdata/scene3d_mesh/atlas.html dist/mesh/
 ```

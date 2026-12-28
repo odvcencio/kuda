@@ -47,7 +47,7 @@ version = "0.3.0"
 util = { path = "../../libs/util" }
 
 [targets]
-enabled = ["c23"]
+enabled = ["bin"]
 `)
 	writeFile(t, filepath.Join(appDir, "main.kd"), `pkg app_main
 import std.core

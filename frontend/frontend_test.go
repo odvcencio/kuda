@@ -275,7 +275,7 @@ func TestLoweringMerkleDigestsAndTargetDCE(t *testing.T) {
 	src1 := `
 pkg digests
 
-@target(c23, gopkg)
+@target(bin, gopkg)
 func Add(a: u32, b: u32) -> u32 {
     return a + b;
 }

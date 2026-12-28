@@ -33,7 +33,7 @@ func main() -> i32 {
 	}
 
 	relBin := filepath.Join(dir, "nocap-rel")
-	if err := cmdBuild([]string{"--target=c23", "-o", relBin, noCap}); err != nil {
+	if err := cmdBuild([]string{"--target=bin", "-o", relBin, noCap}); err != nil {
 		t.Fatalf("release build failed: %v", err)
 	}
 	var outBuf, errBuf bytes.Buffer
@@ -55,7 +55,7 @@ func main() -> i32 {
 	}
 
 	dbgBin := filepath.Join(dir, "nocap-dbg")
-	if err := cmdBuild([]string{"--target=c23", "--debug", "-o", dbgBin, noCap}); err != nil {
+	if err := cmdBuild([]string{"--target=bin", "--debug", "-o", dbgBin, noCap}); err != nil {
 		t.Fatalf("debug build failed: %v", err)
 	}
 	outBuf.Reset()
@@ -82,7 +82,7 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
 		t.Fatal(err)
 	}
 	capBin := filepath.Join(dir, "withcap-rel")
-	if err := cmdBuild([]string{"--target=c23", "-o", capBin, withCap}); err != nil {
+	if err := cmdBuild([]string{"--target=bin", "-o", capBin, withCap}); err != nil {
 		t.Fatalf("cap release build failed: %v", err)
 	}
 	outBuf.Reset()
@@ -113,7 +113,7 @@ func main() -> i32 {
 		t.Fatal(err)
 	}
 	rtBin := filepath.Join(dir, "rt-dbg")
-	if err := cmdBuild([]string{"--target=c23", "-g", "-o", rtBin, rtFile}); err != nil {
+	if err := cmdBuild([]string{"--target=bin", "-g", "-o", rtBin, rtFile}); err != nil {
 		t.Fatalf("@realtime debug build failed: %v", err)
 	}
 	outBuf.Reset()

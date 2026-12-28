@@ -30,7 +30,7 @@ edition = "2026"
 allow = ["/fs/workspace:ro", "/clock:ro"]
 
 [targets]
-enabled = ["c23", "gopkg", "wasm32", "js"]
+enabled = ["bin", "gopkg", "wasm32", "js"]
 ```
 
 - **Capability Allowlist Enforcement (`KD4202`)**: When `EnforceCapabilities` is enabled, `pkg.ValidateCapabilities` verifies every function's `uses` row is subsumed by `[capabilities]` in `kuda.toml`.

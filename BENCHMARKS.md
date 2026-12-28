@@ -8,7 +8,7 @@ All measurements below were collected on this Linux x86-64 host (`Intel Core Ult
 
 | Command / Example | Measured Artifact Size | Measured Latency | Key Verified Properties |
 | :--- | :--- | :--- | :--- |
-| `kuda build --target=c23 --diff-opt examples/hello_cell.kd` | **`1,280 B` static ELF** | `80–161 ms` | `allocates: null`, `-O0 == -O3` (`diff_opt=true`), zero concurrency runtime bloat |
+| `kuda build --target=bin --diff-opt examples/hello_cell.kd` | **`1,280 B` static ELF** | `80–161 ms` | `allocates: null`, `-O0 == -O3` (`diff_opt=true`), zero concurrency runtime bloat |
 | `kuda cell-run examples/hello_cell.kd --cap9p --diff-opt` | **`1,472 B` static ELF** | `10.6–83.1 ms` compile / **`26.4–43.3 ms`** Tier-1 exec | Tier-1 `linux-ns` (`cells-zygote`), Landlock ABI 7, `overlayfs`, `--network none`, 52-insn Seccomp (`416 B`), `cap9p` 9P2000.L (`zero_alloc=true`), `allocates: null` |
 | `kuda build --target=gopkg --emit-parity-test examples/gopkg_kernel.kd` | **`939 B` AVX2 `.text`** (`4` `NOSPLIT` Plan 9 `.s` kernels) | **`28.3–36.2 ms`** | `CGO_ENABLED=0` `go vet` + 1,000-trial `.s == purego` parity + 16K `f32` dot product + `-race` + `wasip1/wasm` & `darwin/arm64` |
 | `kuda build --target=wasm32 examples/gosx_island.kd` | **`1,089 B` raw / `733 B` gz** | **`5.09 ms`** | Freestanding `wasm32+simd128` (incl. `@derive` helpers), live Node `GSXM` `ABIVersion=5`, `0` leaked `Fid`s |

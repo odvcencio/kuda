@@ -69,7 +69,7 @@ func DefaultManifest(dir string) *Manifest {
 			Edition: "2026",
 		},
 		Dependencies: make(map[string]Dependency),
-		Targets:      []string{"c23"},
+		Targets:      []string{"bin"},
 	}
 }
 

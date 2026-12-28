@@ -34,12 +34,13 @@ func (p Pos) String() string {
 type Target uint8
 
 const (
-	TargetC23    Target = 1 << iota // Native C23 -> ftlc -O3 (Linux/OS/cells)
+	TargetC23    Target = 1 << iota // Native executable -> ftlc -O3 (Linux/OS/cells)
 	TargetGoPkg                     // Zero-CGo dual-mode Go package (Plan 9 .s + purego)
 	TargetWasm32                    // Freestanding wasm32 (+ simd128) binary
 	TargetJS                        // Micro-ES2022 + Plan 9 Fid slab browser bridge
 	TargetPTX                       // CUDA driver module for parallel kernels
 	TargetNative                    // Direct machine code and native executable images
+	TargetBin    = TargetC23
 	TargetAll    = TargetC23 | TargetGoPkg | TargetWasm32 | TargetJS | TargetPTX | TargetNative
 )
 
@@ -49,8 +50,8 @@ func (m Target) Has(t Target) bool { return m&t != 0 }
 // ParseTarget parses a canonical target name or a supported alias.
 func ParseTarget(s string) (Target, bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "c23", "c":
-		return TargetC23, true
+	case "bin":
+		return TargetBin, true
 	case "native":
 		return TargetNative, true
 	case "gopkg", "go":
@@ -72,7 +73,7 @@ func ParseTarget(s string) (Target, bool) {
 func (m Target) Names() []string {
 	var out []string
 	if m.Has(TargetC23) {
-		out = append(out, "c23")
+		out = append(out, "bin")
 	}
 	if m.Has(TargetGoPkg) {
 		out = append(out, "gopkg")

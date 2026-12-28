@@ -261,7 +261,7 @@ func ExtractAndRenderGoPkgAsm(ftlcPath, cSourcePath string) (string, []Extracted
 }
 
 // CompileNativeC23Receipt compiles `c23/scene_kernels.c` + `c23/native_main.c` via `ftlc -O3 -march=native --facts`
-// and merges the optimizer receipt into `ir.BuildReceipt(mod, "c23")`.
+// and merges the optimizer receipt into `ir.BuildReceipt(mod, "bin")`.
 func CompileNativeC23Receipt(ftlcPath, c23Dir, outBin string) (*ir.Receipt, *ir.Module, error) {
 	mod, err := BuildIRModule()
 	if err != nil {
@@ -308,7 +308,7 @@ func CompileNativeC23Receipt(ftlcPath, c23Dir, outBin string) (*ir.Receipt, *ir.
 		}
 	}
 
-	receipt := ir.BuildReceipt(mod, "c23")
+	receipt := ir.BuildReceipt(mod, "bin")
 	receipt.MergeFtlcFacts(userFacts)
 	return receipt, mod, nil
 }

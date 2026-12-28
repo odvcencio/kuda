@@ -39,9 +39,9 @@ func TestBuildModuleSourceFile(t *testing.T) {
 			t.Fatalf("run exit %d: %v", status, err)
 		}
 	})
-	for _, target := range []string{"c23", "wasm32"} {
+	for _, target := range []string{"bin", "wasm32"} {
 		t.Run(target, func(t *testing.T) {
-			if target == "c23" {
+			if target == "bin" {
 				if _, err := exec.LookPath("ftlc"); err != nil {
 					t.Skip("ftlc unavailable")
 				}
@@ -54,7 +54,7 @@ func TestBuildModuleSourceFile(t *testing.T) {
 			if err != nil || !bytes.Contains(receipt, []byte("Value")) {
 				t.Fatalf("missing linked dependency: %v\n%s", err, receipt)
 			}
-			if target == "c23" {
+			if target == "bin" {
 				if err := exec.Command(out).Run(); err != nil {
 					t.Fatal(err)
 				}
@@ -100,12 +100,12 @@ func main() -> i32 uses /net:rw, /rand:ro { return Verify() }
 	if err := os.WriteFile(file, []byte(src), 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Run("c23", func(t *testing.T) {
+	t.Run("bin", func(t *testing.T) {
 		if runtime.GOOS != "linux" {
 			t.Skip("freestanding ELF")
 		}
 		out := filepath.Join(dir, "stubs")
-		if err := cmdBuild([]string{"--target=c23", "--profile=freestanding", "-o", out, file}); err != nil {
+		if err := cmdBuild([]string{"--target=bin", "--profile=freestanding", "-o", out, file}); err != nil {
 			t.Fatal(err)
 		}
 		if err := exec.Command(out).Run(); err != nil {
@@ -152,7 +152,7 @@ func TestStandaloneWebSources(t *testing.T) {
 			t.Fatalf("%s missing %q: %v", tc.name, tc.want, err)
 		}
 	}
-	for _, args := range [][]string{{"--emit-kd", "-o", input, input}, {"--browser-runtime", "--target=js", input}, {"--browser-runtime", "--target=c23"}, {"--browser-runtime", "--gpu-runtime", "--target=js"}, {"--gpu-runtime", "--target=c23"}} {
+	for _, args := range [][]string{{"--emit-kd", "-o", input, input}, {"--browser-runtime", "--target=js", input}, {"--browser-runtime", "--target=bin"}, {"--browser-runtime", "--gpu-runtime", "--target=js"}, {"--gpu-runtime", "--target=bin"}} {
 		if err := cmdBuild(args); err == nil {
 			t.Fatalf("accepted conflicting build arguments %q", args)
 		}

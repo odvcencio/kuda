@@ -168,7 +168,7 @@ func (s *Server) executeCommand(raw json.RawMessage) (any, *rpcError) {
 		if len(cases) != 1 {
 			return fail("benchmark declaration unavailable")
 		}
-		options := measure.Options{Target: "c23", Count: 3, Duration: 50 * time.Millisecond, Timeout: 15 * time.Second}
+		options := measure.Options{Target: "bin", Count: 3, Duration: 50 * time.Millisecond, Timeout: 15 * time.Second}
 		if a.Mode == "profile" {
 			options.Profile = "cpu"
 		}

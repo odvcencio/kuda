@@ -160,7 +160,7 @@ func live_scale(x: u32) -> u32 {
     return (x * k) + 0u32
 }
 
-@target(c23, wasm32)
+@target(bin, wasm32)
 func Compute(n: i32) -> i32 {
     let base: i32 = 10 + (2 * 3)
     var acc: i32 = live_scale(n as u32) as i32
@@ -182,7 +182,7 @@ func Compute(n: i32) -> i32 {
     return -1
 }
 
-@target(c23)
+@target(bin)
 func main() -> i32 {
     let a: i32 = Compute(7)
     let b: i32 = Compute(0)

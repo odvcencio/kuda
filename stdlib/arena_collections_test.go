@@ -76,7 +76,7 @@ func equal_text(actual: str, expected: str) -> bool {
     return true
 }
 
-@target(c23, wasm32)
+@target(bin, wasm32)
 func CheckArena() -> u32 {
     var a: [2]u32
     var d: Deque<u32>

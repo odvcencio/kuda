@@ -108,7 +108,7 @@ func TestCompiledTestsRefuseSkippedAssertions(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, p := range []string{path, dir} {
-			if _, err := compileMeasurement(p, "c23", false, true, nil); err == nil {
+			if _, err := compileMeasurement(p, "bin", false, true, nil); err == nil {
 				t.Fatalf("silent test omission: %s", src)
 			}
 		}
@@ -152,11 +152,11 @@ property "bad" (x: u64) { expect x < 42 }
 		t.Fatal(err)
 	}
 	for _, p := range []string{path, dir} {
-		if _, err := compileMeasurement(p, "c23", false, true, regexp.MustCompile("^ok$")); err != nil {
+		if _, err := compileMeasurement(p, "bin", false, true, regexp.MustCompile("^ok$")); err != nil {
 			t.Fatal(err)
 		}
 		for _, re := range []string{".*", "^ok$|fails$", "^ok$|^fees/low$", "^ok$|^bad$", "^ok$|^demo/table/fees/low$"} {
-			if _, err := compileMeasurement(p, "c23", false, true, regexp.MustCompile(re)); err == nil || !strings.Contains(err.Error(), "default test runner") {
+			if _, err := compileMeasurement(p, "bin", false, true, regexp.MustCompile(re)); err == nil || !strings.Contains(err.Error(), "default test runner") {
 				t.Errorf("filter %q silently discarded tests or failed for another reason: %v", re, err)
 			}
 		}

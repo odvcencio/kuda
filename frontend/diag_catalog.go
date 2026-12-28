@@ -309,8 +309,8 @@ var diagCatalog = []DiagDoc{
 		Title:       "Unknown @target backend",
 		Summary:     "An `@target(...)` attribute specified a target name outside Kuda's supported backend set.",
 		BadExample:  "pkg app\n@target(sparc)\nfunc run() -> i32 { return 0; }\n",
-		GoodExample: "pkg app\n@target(c23)\nfunc run() -> i32 { return 0; }\n",
-		Remediation: "Use one or more supported `@target` names: `c23`, `gopkg`, `wasm32`, `js`, or `all`.",
+		GoodExample: "pkg app\n@target(bin)\nfunc run() -> i32 { return 0; }\n",
+		Remediation: "Use one or more supported `@target` names: `bin`, `gopkg`, `wasm32`, `js`, `ptx`, `native`, or `all`.",
 	},
 	{
 		Code:        "KD2015",
@@ -1735,7 +1735,7 @@ var diagCatalog = []DiagDoc{
 		Summary:     "The explicitly requested --simd feature is not supported on the selected compilation target.",
 		BadExample:  "pkg app\nfunc main() -> i32 { return 0; }\n",
 		GoodExample: "pkg app\nfunc main() -> i32 { return 0; }\n",
-		Remediation: "Pass --simd=auto, --simd=scalar, or a feature matching the target (avx2/neon for c23/gopkg/native, simd128 for wasm32/js).",
+		Remediation: "Pass --simd=auto, --simd=scalar, or a feature matching the target (avx2/neon for bin/gopkg/native, simd128 for wasm32/js).",
 	},
 	{
 		Code:        "KD9000",

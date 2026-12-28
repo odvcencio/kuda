@@ -232,7 +232,7 @@ func bytes_eq(a: []u8, b: []u8) -> bool {
     return true
 }
 
-@target(c23, wasm32)
+@target(bin, wasm32)
 func VerifyText(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
     if IndexOfByte(b"hello/world/test", 47u8) != 5 { return 101u32 }
     if LastIndexOfByte(b"hello/world/test", 47u8) != 11 { return 102u32 }
@@ -323,7 +323,7 @@ func jbytes_eq(a: []u8, b: []u8) -> bool {
     return true
 }
 
-@target(c23, wasm32)
+@target(bin, wasm32)
 func VerifyJson(mut out: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
     var w: JsonBuf = JsonInit(256)
     ObjBegin(&mut w, out)
@@ -409,7 +409,7 @@ func pbytes_eq(a: []u8, b: []u8) -> bool {
     return true
 }
 
-@target(c23, wasm32)
+@target(bin, wasm32)
 func VerifyPath(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
     if !IsAbs(b"/etc/hosts") || IsAbs(b"etc/hosts") || IsAbs(b"") { return 301u32 }
     if !pbytes_eq(Basename(b"/a/b/c.kd"), b"c.kd") { return 302u32 }
@@ -461,7 +461,7 @@ func VerifyPath(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
 }
 
 const fixedCollectionsDriver = `
-@target(c23, wasm32)
+@target(bin, wasm32)
 func VerifyCollectionsV09() -> u32 {
     let tables = CheckTables()
     if tables != 0u32 { return tables }

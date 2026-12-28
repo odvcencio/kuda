@@ -145,7 +145,7 @@ Commands:
   doctor [--json]         Probe live toolchain health (go, ftlc, zig, clang, gcc, cells, Vulkan, naga, node, hypha, stdlib, x)
   doc [--format=md|mdpp|html|json] <file|dir>
                           Render structured API docs from .kd source files
-  build [--target=c23|native|gopkg|wasm32|js|ptx] [--march=sm_80] [--ptx-groups=N] [--ptx-rows] [--ptx-block-rows] [--ptx-split-rows] [--ptx-batch-rows=N] [--ptx-indexed-rows] [--platform=os/arch,...|all] [--cc=auto|native|ftlc|zig|clang|gcc|portable] [--profile=freestanding] [--emit-abi=c,ts,py,lean] [--no-mir-opt] [--opt-dce] [--proof-opt] [--locked] [--attest] [-o out] <file.kd|dir|kuda.toml>
+  build [--target=bin|native|gopkg|wasm32|js|ptx] [--march=sm_80] [--ptx-groups=N] [--ptx-rows] [--ptx-block-rows] [--ptx-split-rows] [--ptx-batch-rows=N] [--ptx-indexed-rows] [--platform=os/arch,...|all] [--cc=auto|native|ftlc|zig|clang|gcc|portable] [--profile=freestanding] [--emit-abi=c,ts,py,lean] [--no-mir-opt] [--opt-dce] [--proof-opt] [--locked] [--attest] [-o out] <file.kd|dir|kuda.toml>
                           Compile Kuda source, project, or [workspace] (incl. zero-libc freestanding, polyglot ABI, proof-guided elision, 6-platform C23, & 9-target portable Go)
   verify-receipt <artifact|gopkg-dir> <file.slsa.json> [--sbom file.cdx.json] [--allow-import ...] [--json]
                           Verify SLSA v1.0 provenance, optional CycloneDX 1.5 SBOM, and ELF64/Mach-O 64/PE32+/WASM/JS/GoPkg hardening
@@ -159,7 +159,7 @@ Commands:
                           Fail-closed production .kdm HTTP server (Nonce CSP L3, SRI, proof.json, webmcp.json)
   scene-render [--backend=auto|vulkan|metal|browser|mock] [--width 256] [--height 256] [-o frame.ppm|dir]
                           Render standalone scene3d on native GPU (Vulkan/Metal) or emit browser /gpu bundle
-  run [--target=c23|native] [--durable] [--journal dir] [--no-cache] <file.kd|-|dir|kuda.toml> [-- args...]
+  run [--target=bin|native] [--durable] [--journal dir] [--no-cache] <file.kd|-|dir|kuda.toml> [-- args...]
                           Compile via C23 + ftlc -O3 (content-addressed cache) and execute with streaming stdio
   resume [--journal dir] [--inspect] <run_id>
                           Replay a durable run or inspect its journal without executing code
@@ -182,7 +182,7 @@ Commands:
   miri [--fn name] [--max-steps N] [--json] <file.kd>
                           Interpret Typed MIR with strict overflow, aliasing & enum checks (KD8001/KD8002)
   fix [--json] <file.kd>  Emit structured AutoFix repair suggestions for compiler & lint diagnostics
-  test --bench REGEX [--bench-time 100ms|100x] [--count N] [--target c23|gopkg|wasm32] [--deadline 2ms] [--json]
+  test --bench REGEX [--bench-time 100ms|100x] [--count N] [--target bin|gopkg|wasm32] [--deadline 2ms] [--json]
                           Compare medians with --compare baseline.json --max-regression 5
   test [--cover|--race|--cpuprofile FILE|--memprofile FILE] [--filter regex] <file|dir|./...>
   run [--cpuprofile FILE|--memprofile FILE|--profile KIND=FILE] <file|project> [-- args...]

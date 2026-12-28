@@ -50,7 +50,7 @@ name = "stdlib_exec"
 version = "0.1.0"
 
 [targets]
-enabled = ["c23"]
+enabled = ["bin"]
 `
 	if err := os.WriteFile(manifestPath, []byte(manifest), 0o600); err != nil {
 		t.Fatal(err)

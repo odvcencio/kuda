@@ -186,7 +186,7 @@ func move_values(x: []f32, y: []mut f32) {
 	if err != nil || !strings.Contains(string(data), ".entry mv_batch(") || strings.Contains(string(data), ".entry move_values_batch(") {
 		t.Fatalf("batched sums: %v", err)
 	}
-	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-batch-rows=2"}, {"--target=c23", "--ptx-batch-rows=2"}, {"--target=ptx", "--ptx-batch-rows=9"}} {
+	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-batch-rows=2"}, {"--target=bin", "--ptx-batch-rows=2"}, {"--target=ptx", "--ptx-batch-rows=9"}} {
 		if err := cmdBuild(append(args, "-o", out, src)); err == nil || !strings.Contains(err.Error(), "ptx-batch-rows") {
 			t.Fatalf("accepted %v: %v", args, err)
 		}
@@ -198,12 +198,12 @@ func move_values(x: []f32, y: []mut f32) {
 	if err != nil || !strings.Contains(string(data), ".entry mv_indexed(") || strings.Contains(string(data), ".entry move_values_indexed(") {
 		t.Fatalf("indexed sums: %v", err)
 	}
-	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-indexed-rows"}, {"--target=c23", "--ptx-indexed-rows"}} {
+	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-indexed-rows"}, {"--target=bin", "--ptx-indexed-rows"}} {
 		if err := cmdBuild(append(args, "-o", out, src)); err == nil || !strings.Contains(err.Error(), "ptx-indexed-rows") {
 			t.Fatalf("accepted %v: %v", args, err)
 		}
 	}
-	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-block-rows"}, {"--target=c23", "--ptx-block-rows"}} {
+	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-block-rows"}, {"--target=bin", "--ptx-block-rows"}} {
 		if err := cmdBuild(append(args, "-o", out, src)); err == nil || !strings.Contains(err.Error(), "ptx-block-rows") {
 			t.Fatalf("accepted %v: %v", args, err)
 		}
@@ -247,7 +247,7 @@ func center(x: []f32, bias: []f32, out: []mut f32, width: f32) {
 			t.Fatalf("missing row entry for %v: %v", args, err)
 		}
 	}
-	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-rows"}, {"--target=c23", "--ptx-rows"}} {
+	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-rows"}, {"--target=bin", "--ptx-rows"}} {
 		if err := cmdBuild(append(args, "-o", out, src)); err == nil || !strings.Contains(err.Error(), "ptx-rows") {
 			t.Fatalf("%v: %v", args, err)
 		}
@@ -286,7 +286,7 @@ func argmax_rows(logits: []f32, ids: []mut u32) {
 			t.Fatalf("missing split argmax: %v", err)
 		}
 	}
-	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-split-rows"}, {"--target=c23", "--ptx-split-rows"}} {
+	for _, args := range [][]string{{"--target=js", "--nav-loader", "--ptx-split-rows"}, {"--target=bin", "--ptx-split-rows"}} {
 		if err := cmdBuild(append(args, "-o", out, src)); err == nil || !strings.Contains(err.Error(), "ptx-split-rows") {
 			t.Fatalf("accepted %v: %v", args, err)
 		}

@@ -57,11 +57,11 @@ func TestFuncCASHitsMissesIsolationAndPrune(t *testing.T) {
 	called := make(map[string]int)
 	compileFn := func(fn *ir.Func) ([]byte, error) {
 		called[fn.Name]++
-		return []byte(fmt.Sprintf("obj:%s:%s", fn.Name, FuncCASKey(fn, "c23", "-O3")[:16])), nil
+		return []byte(fmt.Sprintf("obj:%s:%s", fn.Name, FuncCASKey(fn, "bin", "-O3")[:16])), nil
 	}
 
 	// 1. Cold run: 20 misses, 0 hits.
-	out1, st1, err := CompileModuleWithFuncCAS(mod, store, "c23", "-O3", compileFn)
+	out1, st1, err := CompileModuleWithFuncCAS(mod, store, "bin", "-O3", compileFn)
 	if err != nil {
 		t.Fatalf("cold CompileModuleWithFuncCAS: %v", err)
 	}
@@ -75,7 +75,7 @@ func TestFuncCASHitsMissesIsolationAndPrune(t *testing.T) {
 		t.Fatalf("reopen NewFuncCASStore: %v", err)
 	}
 	called = make(map[string]int)
-	out2, st2, err := CompileModuleWithFuncCAS(mod, store2, "c23", "-O3", compileFn)
+	out2, st2, err := CompileModuleWithFuncCAS(mod, store2, "bin", "-O3", compileFn)
 	if err != nil {
 		t.Fatalf("warm CompileModuleWithFuncCAS: %v", err)
 	}
@@ -98,7 +98,7 @@ func TestFuncCASHitsMissesIsolationAndPrune(t *testing.T) {
 		}},
 	}
 	called = make(map[string]int)
-	out3, st3, err := CompileModuleWithFuncCAS(mod, store2, "c23", "-O3", compileFn)
+	out3, st3, err := CompileModuleWithFuncCAS(mod, store2, "bin", "-O3", compileFn)
 	if err != nil {
 		t.Fatalf("single-edit CompileModuleWithFuncCAS: %v", err)
 	}
@@ -166,9 +166,9 @@ func TestFuncCASKeyIncludesProofElisionAndHostExprs(t *testing.T) {
 			},
 		}
 	}
-	kBase := FuncCASKey(makeIdxFn(false, "", ""), "c23", "-O3")
-	kElided := FuncCASKey(makeIdxFn(true, "dbm", "sha256:aaa"), "c23", "-O3")
-	kOtherHash := FuncCASKey(makeIdxFn(true, "dbm", "sha256:bbb"), "c23", "-O3")
+	kBase := FuncCASKey(makeIdxFn(false, "", ""), "bin", "-O3")
+	kElided := FuncCASKey(makeIdxFn(true, "dbm", "sha256:aaa"), "bin", "-O3")
+	kOtherHash := FuncCASKey(makeIdxFn(true, "dbm", "sha256:bbb"), "bin", "-O3")
 	if kBase == kElided || kElided == kOtherHash {
 		t.Fatalf("FuncCASKey must distinguish CheckElided/LeanTheoremHash: base=%s elided=%s other=%s", kBase, kElided, kOtherHash)
 	}

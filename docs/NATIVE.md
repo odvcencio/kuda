@@ -125,7 +125,7 @@ runtime currently need a different target. Direct builds never retry with
 a different compiler. Test executables on the target operating system before
 deploying them.
 
-`--target=c23` remains the default. Older commands that used `native` as an
+`--target=bin` remains the default. Older commands that used `native` as an
 alias for C23 should specify `c23` to keep the previous behavior.
 `--cc=portable` uses the Go toolchain. The `gopkg`, `wasm32`, `js` and
 `ptx` emitters remain individually selectable. Their execution environments

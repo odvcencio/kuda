@@ -104,7 +104,7 @@ func genKudaWireModule(idx int) string {
 
 	b.WriteString("extern \"c\" func sys_write(fd: i32, ptr: *u8, len: usize) -> isize uses /fs/stdout:wo;\n\n")
 
-	fmt.Fprintf(&b, "@target(c23, gopkg, wasm32, js)\n")
+	fmt.Fprintf(&b, "@target(bin, gopkg, wasm32, js)\n")
 	fmt.Fprintf(&b, "@assert_fact(allocates == none)\n")
 	fmt.Fprintf(&b, "func DecodeGsxm%02d(raw: []u8, budget: Duration) -> !GsxmHeader_%02d uses /cap/net:ro, /clock:ro {\n", idx, idx)
 	b.WriteString("    let tag = b\"CELLBIN\\x01\";\n")
