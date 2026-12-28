@@ -62,6 +62,10 @@ kernels, LALR lookaheads and compressed action rows. Unresolved conflicts
 stop generation. The lexical classes for numbers, comments, strings and
 paths live in `kudac/standalone/generate_lex.kd`.
 
+Every source-bundle build parses all bundled Kuda files using the newly
+generated table. This catches syntax errors in unused modules. It does
+not type-check the compiler library as a single package.
+
 The source bundle treats `--tables FILE` as an optional byte comparison.
 A mismatching file stops the build. The standalone generator targets
 GTSV3RAW. The frozen Go frontend uses a different grammar format.
