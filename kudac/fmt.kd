@@ -255,8 +255,16 @@ func fmt_need_space(prev_k: u32, cur_k: u32, src: []u8, cst: u32, cen: u32) -> b
     return true
 }
 
-// The editor API retains comments inside bodies. The command mirrors the Go
-// formatter, whose parser attaches only file-level comments to declarations.
+// At the operator in "target = target op ...", the buffer already contains
+// both formatted targets. Compare them here so spaces inside an index do not
+// make a second formatting pass discover a new compound assignment.
+func fmt_same_target(start: u32, equal: u32) -> bool {
+    if equal < 2 || start >= equal - 1 || equal + 2 >= g_fmt_len {
+        return false
+    }
+    return ast_span_eq(g_fmt_buf, start, equal - 1, equal + 2, g_fmt_len)
+}
+
 func fmt_source(blob: []u8, root: u32, src: []u8) -> u32 {
     return fmt_render(blob, root, src, true)
 }
@@ -267,6 +275,9 @@ func fmt_render(blob: []u8, root: u32, src: []u8, keep_nested: bool) -> u32 {
     }
     if g_fmt_syms_ready == 0 {
         fmt_init_syms(blob)
+    }
+    if g_lint_syms_ready == 0 {
+        lint_init_syms(blob)
     }
     g_fmt_len = 0
     g_fmt_overflow = false
@@ -300,6 +311,11 @@ func fmt_render(blob: []u8, root: u32, src: []u8, keep_nested: bool) -> u32 {
     var cap_colon: bool = false
     var discriminant: bool = false
     var prev_end: u32 = 0
+    var target: u32 = AST_SYM_NONE
+    var target_at: u32 = 0
+    var equal: u32 = 0
+    var update: LintUpdate
+    var last_effect: u32 = 0
     walk_begin(root, 0)
     while walk_next() {
         let nd: usize = walk_node()
@@ -328,6 +344,19 @@ func fmt_render(blob: []u8, root: u32, src: []u8, keep_nested: bool) -> u32 {
             if walk_depth >= g_fmt_indent.len { g_fmt_overflow = true; break }
             g_fmt_indent[walk_depth] = indent
             indent = 0
+        }
+        if sym == g_ls_assign_stmt {
+            target = walk_child(0).st
+            target_at = AST_SYM_NONE
+        } else if sym == g_ls_call_expr || sym == g_ls_recv_expr || sym == g_fsym_comment {
+            // Never discard a comment or a second evaluation of an effect.
+            last_effect = st
+        } else if sym == g_ls_binary_expr && prev == FTK_OP_BIN && g_fmt_len > 0 {
+            let match_op = lint_update(src, last_effect)
+            if match_op.operator != 0 {
+                update = match_op
+                equal = g_fmt_len - 1
+            }
         }
         if sym == g_sym_annotated_item || sym == g_sym_import_decl || sym == g_sym_pkg_decl {
             if g_fmt_len > 0 && !commented {
@@ -364,6 +393,15 @@ func fmt_render(blob: []u8, root: u32, src: []u8, keep_nested: bool) -> u32 {
             }
         }
         prev_end = en
+        if st == update.operator && update.operator != 0 && !g_fmt_overflow &&
+           last_effect < update.target && update.target == target && g_fmt_buf[equal] == 61u8 &&
+           (update.same || fmt_same_target(target_at, equal)) {
+            g_fmt_len = equal
+            fmt_put_span(src, st, en)
+            fmt_put(61u8)
+            prev = FTK_OP_BIN
+            continue
+        }
         if kind == FTK_SEMI {
             lines = 1
             continue
@@ -440,6 +478,7 @@ func fmt_render(blob: []u8, root: u32, src: []u8, keep_nested: bool) -> u32 {
                    fmt_need_space(prev, kind, src, st, en)) {
             fmt_put(32u8)
         }
+        if st == target { target_at = g_fmt_len }
         if discriminant && kind == FTK_OP_BIN {
             fmt_put(61u8)
         } else {
