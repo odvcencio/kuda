@@ -1033,7 +1033,8 @@ The following libraries load when imported. Both `import std.wire` and
 `wire` package when it does not also import `std.wire`.
 
 - `std.core`, `std.decimal`, `std.http`, `std.json`, `std.math`, `std.math3d`
-- `std.path`, `std.plan9`, `std.sci`, `std.task`, `std.time`, `std.wire`
+- `std.path`, `std.plan9`, `std.sci`, `std.space`, `std.task`, `std.time`
+- `std.wire`
 - `x.media`, `x.netplay`, `x.slides`, `x.textlayout`, `x.web`
 
 Run a sample of each new library from the unpacked archive.
@@ -1046,6 +1047,45 @@ Run a sample of each new library from the unpacked archive.
 This smoke test exercises selected functions. Some APIs require language
 features outside the standalone compiler's current subset. In particular,
 `std.collections` and `x.scene3d` are still unavailable.
+
+`std.space` gives positions, directions, transforms and colours a type that
+names their space, so a call that mixes two spaces does not build. Its suite
+runs from the unpacked archive.
+
+```sh
+./bin/kuda run scripts/test_kudac_space.kd -- ./bin/kuda
+```
+
+## Generic types and functions
+
+A struct takes at most two type parameters and a function at most four. A
+parameter does not have to appear in a field. "Phantom type parameters" in
+section 5.1 of `docs/SPEC.md` explains when that is useful.
+
+The compiler infers type arguments from the declared parameter types and then
+from the type that the call must produce. It cannot read them in an
+expression, so write `let b: Box<i64> = Box.{ value: 1 }`.
+
+Two instances of a generic type never convert to each other, by value or by
+reference. The error names both types.
+
+```text
+incompatible value types: expected Pos<View>, found Pos<World>
+```
+
+`kuda check` reports the same mistake as `KD2015` for types declared in the
+program. It does not read the declarations of imported packages. A misuse of an
+imported generic type can therefore pass `kuda check` and stop `kuda build`.
+Run the build to be certain.
+
+Each instance of a function is compiled separately. A function used with
+`Pos<World>` and with `Pos<View>` appears twice in the program, even when both
+copies hold the same instructions.
+
+Put the generic struct before the numbers in a parameter list. On Linux/amd64,
+a number that comes before the argument that settles the type arguments costs
+one extra store and load per call. A method has no such cost, because its
+receiver comes first.
 
 ## Constants and float output
 

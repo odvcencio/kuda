@@ -1,0 +1,387 @@
+pkg main
+
+// Type parameters of a generic function or of a method on a generic record.
+// A parameter can be a phantom: it is part of the type's name, such as the
+// space S of `struct Pos<S> { x: f32, y: f32 }`, and no field uses it. A
+// call therefore matches each declared parameter type against the type of
+// its argument by name and position. It never looks at the fields.
+var expected: usize
+var nextParam: usize
+
+func addParameter(at: usize) {
+    for i in 0..nparam {
+        if tokens[typeParam[i]].word == tokens[at].word { return }
+    }
+    if nparam == typeParam.len { errorAt(at,"too many type parameters") }
+    typeParam[nparam] = at
+    binding[nparam] = 0
+    nparam = nparam+1
+}
+// A name in a receiver such as `b: &Box<T>` is a parameter if the list after
+// the method name repeats it, or if there is no list and the record declares
+// that name at that position. In `c: Color<Linear>` it is a concrete type.
+func receiverParameter(d: usize, owner: usize, index: usize, at: usize) -> bool {
+    var i = decls[d].start
+    if tokens[i].word == "<" {
+        while tokens[i].word != ">" {
+            i = i+1
+            if tokens[i].word == tokens[at].word { return true }
+        }
+        return false
+    }
+    let list = decls[owner].start
+    return decls[owner].kind == Record && list != 0 && index < 2 && tokens[list+index*2].word == tokens[at].word
+}
+// List the type parameters of declaration d without type arguments. Those of
+// the receiver come first, in the order in which the receiver names them.
+func typeNames(d: usize) {
+    let saved = pos
+    nparam = 0
+    if decls[d].receiver != 0 {
+        pos = decls[d].receiver+1
+        take("mut")
+        ident()
+        need(":")
+        if take("&") || take("*") { take("mut") }
+        if tokens[pos+1].word == "<" {
+            let owner = lookup(decls[d].ns,word())
+            pos = pos+2
+            var index: usize = 0
+            while tokens[pos].kind == 1 && (tokens[pos+1].word == "," || tokens[pos+1].word == ">") {
+                if receiverParameter(d,owner,index,pos) { addParameter(pos) }
+                index = index+1
+                pos = pos+2
+            }
+        }
+    }
+    pos = decls[d].start
+    if take("<") {
+        while !take(">") {
+            addParameter(pos)
+            ident()
+            take(",")
+        }
+    }
+    pos = saved
+}
+func isGeneric(d: usize) -> bool {
+    if tokens[decls[d].start].word == "<" { return true }
+    if decls[d].receiver == 0 { return false }
+    typeNames(d)
+    let found = nparam != 0
+    leaveTypes(namespace)
+    return found
+}
+// Read names as declaration d does, with the type arguments found so far.
+func enterTypes(d: usize, found: []usize) {
+    typeNames(d)
+    for i in 0..nparam { binding[i] = found[i] }
+    namespace = decls[d].ns
+}
+func leaveTypes(ns: usize) {
+    namespace = ns
+    if currentFn != 0 { generics(currentFn) }
+    else { nparam = 0 }
+}
+
+// Step over the type arguments of a declaration that is not read yet.
+func skipTypes() {
+    var depth: usize = 0
+    while true {
+        if is("<") { depth = depth+1 }
+        if is(">") { depth = depth-1 }
+        if is(">>") { depth = depth-2 }
+        if depth == 0 { break }
+        if word() == "" { problem("unfinished type arguments") }
+        pos = pos+1
+    }
+}
+// The lexer reads the end of `Box<Box<T>>` as one token.
+var halfClosed: bool
+func closeTypes() {
+    if is(">>") {
+        if halfClosed { pos = pos+1 }
+        halfClosed = !halfClosed
+    } else { need(">") }
+}
+func elementOf(kind: usize, t: usize) -> usize {
+    if types[t].kind == kind { return types[t].elem }
+    return 0
+}
+// Match the declared type at pos against type t, bind the parameters that it
+// names and step over it. Zero stands for a type that is not known yet. The
+// result is false if t has another shape.
+func infer(t: usize) -> bool {
+    if take("?") { return infer(elementOf(Optional,t)) && (t == 0 || types[t].kind == Optional) }
+    if take("&") || take("*") {
+        take("mut")
+        return infer(elementOf(Ref,t)) && (t == 0 || types[t].kind == Ref)
+    }
+    if take("[") {
+        if !take("]") {
+            pos = pos+1
+            need("]")
+            return infer(elementOf(Array,t)) && (t == 0 || types[t].kind == Array)
+        }
+        take("mut")
+        if view(t) { return infer(types[t].elem) }
+        // An array argument becomes a slice.
+        return infer(elementOf(Array,t)) && (t == 0 || types[t].kind == Array)
+    }
+    if take("chan") {
+        need("<")
+        let same = infer(elementOf(Channel,t))
+        closeTypes()
+        return same && (t == 0 || types[t].kind == Channel)
+    }
+    let name = ident()
+    for i in 0..nparam {
+        if name != tokens[typeParam[i]].word { continue }
+        if binding[i] == 0 { binding[i] = t }
+        return true
+    }
+    if primitive(name) != 0 { return true }
+    let d = qualified(namespace,name)
+    if !take("<") { return true }
+    var same = t == 0 || (types[t].kind == Record && types[t].decl == d)
+    var part: usize = 0
+    if same { part = genericFirst[t] }
+    if !infer(part) { same = false }
+    if take(",") {
+        part = 0
+        if same { part = genericSecond[t] }
+        if !infer(part) { same = false }
+    }
+    closeTypes()
+    return same
+}
+func unresolved(from: usize, to: usize) -> usize {
+    for i in from..to {
+        for j in 0..nparam {
+            if binding[j] == 0 && tokens[i].kind == 1 && tokens[i].word == tokens[typeParam[j]].word { return j+1 }
+        }
+    }
+    return 0
+}
+// Match the parameter declared at token p against an argument of type t.
+// Returns the declared type, or zero while it names an unknown parameter.
+func parameterType(d: usize, p: usize, t: usize, found: []mut usize, at: usize) -> usize {
+    let saved = pos
+    let ns = namespace
+    enterTypes(d,found)
+    pos = p
+    take("mut")
+    ident()
+    need(":")
+    let start = pos
+    let same = infer(t)
+    let end = pos
+    nextParam = end
+    if tokens[end].word == "," { nextParam = end+1 }
+    for i in 0..nparam { found[i] = binding[i] }
+    var ty: usize = 0
+    if unresolved(start,end) == 0 { pos = start; ty = readType() }
+    leaveTypes(ns)
+    pos = saved
+    if !same && ty == 0 {
+        let from = written
+        for i in start..end {
+            appendText(tokens[i].word)
+            if tokens[i].word == "," { appendText(" ") }
+        }
+        typeError(at,spellings[from..written].as_str(),t)
+    }
+    return ty
+}
+// The type that the caller expects binds the parameters that no argument
+// names, as in `let m: Xform<World, World> = Identity()`.
+func bindResult(d: usize, list: usize, goal: usize, found: []mut usize, at: usize) {
+    let saved = pos
+    let ns = namespace
+    enterTypes(d,found)
+    pos = tokens[list].mate+1
+    if take("->") {
+        // The caller of a fallible or an optional result can expect the
+        // value that `?` or `??` leaves.
+        take("!")
+        if types[goal].kind != Optional { take("?") }
+        infer(goal)
+    }
+    for i in 0..nparam {
+        found[i] = binding[i]
+        if binding[i] == 0 { errorAt(at,join("cannot infer type parameter ",tokens[typeParam[i]].word,": add a type annotation")) }
+    }
+    leaveTypes(ns)
+    pos = saved
+}
+// The instance of d if no type argument is open, or zero.
+func known(d: usize, found: [4]usize) -> usize {
+    let ns = namespace
+    enterTypes(d,found)
+    var open = false
+    for i in 0..nparam { if binding[i] == 0 { open = true } }
+    leaveTypes(ns)
+    if open { return 0 }
+    return instance(d,found)
+}
+func inferCall(d: usize, receiver: usize, goal: usize) -> usize {
+    let name = pos-1
+    var args: [16]Argument
+    var found: [4]usize
+    var n: usize = 0
+    // Once an argument has settled the instance, the call reserves its
+    // argument block and continues like a call of a plain function.
+    var f: usize = 0
+    var ready: usize = 0
+    if receiver != 0 {
+        let p = decls[d].receiver+1
+        var actual = receiver
+        if parameterRef(p) && types[receiver].kind != Ref { actual = compound(Ref,receiver,0) }
+        let recv = parameterType(d,p,actual,found,name)
+        if actual == receiver { loadValue(recv) }
+        f = known(d,found)
+        if f != 0 && !arm64 { ready = slot(funcs[f].size) }
+        args[0] = keepArgument(f,0,recv,ready)
+        n = 1
+    }
+    var list = decls[d].start
+    while tokens[list].word != "(" { list = list+1 }
+    var p = list+1
+    if (sealing || taping) && decls[d].ns == systemNS { numbered(d) }
+    need("(")
+    while !take(")") {
+        if n == args.len { problem("argument limit") }
+        if tokens[p].word == ")" { problem("argument count mismatch") }
+        let at = pos
+        // A call such as Sort(xs), where the first argument is a reference to T
+        // or a slice of T, keeps the code that earlier compilers gave it.
+        if f == 0 && n != 0 && types[args[0].ty].elem != found[0] {
+            f = known(d,found)
+            if f != 0 && !arm64 { ready = slot(funcs[f].size) }
+        }
+        var want = parameterType(d,p,0,found,at)
+        // Until then, a number is converted after the last argument.
+        if f == 0 && receiver == 0 && !block(want) { want = 0 }
+        let t = value(want)
+        requireType(t,parameterType(d,p,t,found,at),at)
+        args[n] = keepArgument(f,n,t,ready)
+        p = nextParam
+        n = n+1
+        if !take(",") && !is(")") { problem("argument separator") }
+    }
+    bindResult(d,list,goal,found,name)
+    if f == 0 { f = instance(d,found) }
+    return emitCall(f,args[0..n],ready)
+}
+func parameterRef(p: usize) -> bool {
+    var i = p
+    while tokens[i].word != ":" { i = i+1 }
+    return tokens[i+1].word == "&" || tokens[i+1].word == "*"
+}
+// Whether the receiver of method d accepts a value of type t. A reference
+// receiver also accepts the record itself.
+func receives(d: usize, t: usize) -> bool {
+    let saved = pos
+    let ns = namespace
+    enterTypes(d,noTypes)
+    pos = decls[d].receiver+1
+    take("mut")
+    ident()
+    need(":")
+    let start = pos
+    var same = true
+    if nparam != 0 {
+        if parameterRef(start-1) && types[t].kind != Ref { pos = pos+1; take("mut") }
+        same = infer(t) && unresolved(start,pos) == 0
+        pos = start
+    }
+    if same {
+        let recv = readType()
+        same = recv == t || types[recv].elem == t
+    }
+    leaveTypes(ns)
+    pos = saved
+    return same
+}
+// The receiver type of method d if it is a fixed instance of record t.
+func specialized(d: usize, t: usize) -> usize {
+    let saved = pos
+    let ns = namespace
+    var recv: usize = 0
+    enterTypes(d,noTypes)
+    if nparam == 0 {
+        pos = decls[d].receiver+1
+        while !take(":") { pos = pos+1 }
+        recv = readType()
+        if types[recv].kind == Ref { recv = types[recv].elem }
+        if types[recv].decl != types[t].decl { recv = 0 }
+    }
+    leaveTypes(ns)
+    pos = saved
+    return recv
+}
+func methodError(t: usize, name: str) {
+    for i in 1..ndecl+1 {
+        if decls[i].receiver == 0 || tokens[decls[i].name].word != name || types[t].kind != Record { continue }
+        let other = specialized(i,t)
+        if other != 0 { errorAt(pos-1,join("incompatible method receiver: expected ",typeName(other),join(", found ",typeName(t),""))) }
+    }
+    errorAt(pos-1,join("no method ",name,join(" for ",typeName(t),"")))
+}
+
+// Type names in messages, spelled as the current package writes them.
+func writeType(t: usize) {
+    let k = types[t].kind
+    if k == Ref { appendText("&"); writeType(types[t].elem); return }
+    if k == View { appendText("[]"); writeType(types[t].elem); return }
+    if k == Optional { appendText("?"); writeType(types[t].elem); return }
+    if k == Result { appendText("!"); writeType(types[t].elem); return }
+    if k == Array { appendText("["); appendNumber(types[t].length); appendText("]"); writeType(types[t].elem); return }
+    if k == Channel { appendText("chan<"); writeType(types[t].elem); appendText(">"); return }
+    if k == Record || k == Enum {
+        let d = types[t].decl
+        if decls[d].ns != namespace {
+            appendText(tokens[packages[decls[d].ns]].word)
+            appendText(".")
+        }
+        appendText(tokens[decls[d].name].word)
+        if genericFirst[t] == 0 { return }
+        appendText("<")
+        writeType(genericFirst[t])
+        if genericSecond[t] != 0 { appendText(", "); writeType(genericSecond[t]) }
+        appendText(">")
+        return
+    }
+    let names: [14]str = ["value","void","bool","u8","u16","u32","u64","i8","i16","i32","i64","f32","f64","str"]
+    if t < names.len { appendText(names[t]) }
+}
+func typeName(t: usize) -> str {
+    let start = written
+    writeType(t)
+    return spellings[start..written].as_str()
+}
+func typeError(at: usize, wanted: str, actual: usize) {
+    errorAt(at,join("incompatible value types: expected ",wanted,join(", found ",typeName(actual),"")))
+}
+// References and channels carry no record of their own, so a conversion would
+// hide that they lead to two instances of a generic record.
+func mixes(a: usize, b: usize) -> bool {
+    if a == b || types[a].kind != types[b].kind { return false }
+    if types[a].kind == Record { return genericFirst[a] != 0 || genericFirst[b] != 0 }
+    return types[a].elem != 0 && mixes(types[a].elem,types[b].elem)
+}
+func accepts(actual: usize, wanted: usize) -> bool {
+    if actual == wanted { return true }
+    if view(wanted) && (view(actual) || types[actual].kind == Array) { return types[wanted].elem == types[actual].elem }
+    if block(actual) || block(wanted) || actual == Void || wanted == Void { return false }
+    return !mixes(actual,wanted)
+}
+// An operator reads numbers. combine calls this for amd64 and expr for arm64.
+func checkOperands(op: str, left: usize, right: usize) {
+    let record = types[left].kind == Record || types[right].kind == Record
+    if !record && !mixes(left,right) && (view(left) || !(block(left) || block(right))) { return }
+    errorAt(pos-1,join("incompatible operation: ",typeName(left),join(" ",op,join(" ",typeName(right),""))))
+}
+func requireType(actual: usize, wanted: usize, at: usize) {
+    if wanted != 0 && !accepts(actual,wanted) { typeError(at,typeName(wanted),actual) }
+}

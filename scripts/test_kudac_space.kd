@@ -1,0 +1,488 @@
+#!/usr/bin/env -S kuda run
+
+// Phantom type parameters and std.space. Supply the standalone compiler.
+// Each program is compiled with an empty PATH. A refused program must fail
+// to build, leave no output file and name both types.
+var pool: [1048576]u8
+var used: usize
+var output: [16384]u8
+var outputSize: usize
+var compiler: str
+var folder: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a { pool[start + i] = c }
+    for i, c in b { pool[start + a.len + i] = c }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str { return cat(folder, cat("/", name)) }
+
+func feed(bin: str, args: []str, input: []u8) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, input, output, &mut outputSize, 60000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec { return feed(bin, args, b"") }
+
+func text() -> str { return output[0..outputSize].as_str() }
+
+func save(file: str, data: []u8) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data)
+    return res.err == 0 && res.val == data.len
+}
+
+func build(name: str, source: str, platform: str) -> i32 uses /proc:exec, /fs:rw {
+    let out = path(name)
+    let src = cat(out, ".kd")
+    fs.unlink(out)
+    if !save(src, source.bytes()) { return -1 }
+    let args: [7]str = ["-i", "PATH=", compiler, "build", cat("--platform=linux/", platform), "-o", out]
+    var all: [8]str
+    for i in 0..args.len { all[i] = args[i] }
+    all[7] = src
+    return run("/usr/bin/env", all)
+}
+
+func check(name: str) -> i32 uses /proc:exec {
+    let args: [5]str = ["-i", "PATH=", compiler, "check", cat(path(name), ".kd")]
+    return run("/usr/bin/env", args)
+}
+
+// Build for both processors, check, and run on this one.
+func accepted(name: str, source: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    var other = "arm64"
+    var host = "amd64"
+    if os.arm64() { other = "amd64"; host = "arm64" }
+    let empty: [0]str = []
+    if build(name, source, other) != 0 || build(name, source, host) != 0 || check(name) != 0 {
+        eprintln("FAIL building or checking {}\n{}", name, text())
+        return false
+    }
+    let rc = run(path(name), empty[..])
+    if rc == 0 && text() == want { return true }
+    eprintln("FAIL {} exit {}, output [{}] expected [{}]", name, rc, text(), want)
+    return false
+}
+
+func refused(name: str, source: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    return refusedOn("amd64", name, source, want)
+}
+
+func refusedOn(platform: str, name: str, source: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let rc = build(name, source, platform)
+    if rc == 2 && str.contains(text(), want) && !fs.exists(path(name)) { return true }
+    eprintln("FAIL {} for {} exit {}, output [{}] expected [{}]", name, platform, rc, text(), want)
+    return false
+}
+
+// The checker sees the declarations of the program's own package. A mistake
+// in their use must fail there with the same two types.
+func refusedTwice(name: str, source: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    if !refused(name, source, want) { return false }
+    let rc = check(name)
+    if rc == 1 && str.contains(text(), want) { return true }
+    eprintln("FAIL check {} exit {}, output [{}] expected [{}]", name, rc, text(), want)
+    return false
+}
+
+func sameBytes(a: str, b: str) -> bool uses /proc:exec, /io/stderr:wo {
+    let args: [2]str = [path(a), path(b)]
+    if run("/usr/bin/cmp", args) == 0 { return true }
+    eprintln("FAIL {} and {} differ: {}", a, b, text())
+    return false
+}
+
+// ── Phantom parameters in one package ────────────────────────────────────────
+
+func generic() -> str {
+    let head = """
+        pkg main
+        struct World {}
+        struct View {}
+        struct Pos<S> { x: f64, y: f64, z: f64 }
+        struct Xform<A, B> { sx: f64, tx: f64 }
+        struct Chain<A, B> { items: [2]Xform<A, B> }
+        func Apply<A, B>(m: Xform<A, B>, p: Pos<A>) -> Pos<B> {
+            var out: Pos<B>
+            out.x = p.x*m.sx+m.tx
+            out.y = p.y*m.sx
+            out.z = p.z*m.sx
+            return out
+        }
+        func Dist<S>(a: Pos<S>, b: Pos<S>) -> f64 {
+            return (a.x-b.x)*(a.x-b.x)+(a.y-b.y)*(a.y-b.y)+(a.z-b.z)*(a.z-b.z)
+        }
+        func Join<A, B, C>(f: Xform<A, B>, g: Xform<B, C>) -> Xform<A, C> {
+            return Xform.{ sx: f.sx*g.sx, tx: f.tx*g.sx+g.tx }
+        }
+        func Same<S>() -> Xform<S, S> { return Xform.{ sx: 1.0, tx: 0.0 } }
+        func (p: Pos<S>) Moved(d: f64) -> Pos<S> { return Pos.{ x: p.x+d, y: p.y, z: p.z } }
+        func (p: &Pos<S>) Move(d: f64) { p.x = p.x+d }
+        func (p: Pos<View>) Depth() -> f64 { return p.z }
+        func shift(p: &Pos<View>) -> f64 {
+            p.Move(1.0)
+            return p.Moved(1.0).x
+        }
+        var origin: Pos<World>
+        func main() -> i32 uses /io/stdout:wo {
+            var w: Pos<World>
+            w.x = 1.0
+            w.y = 2.0
+            w.z = 3.0
+            var toView: Xform<World, View>
+            toView.sx = 2.0
+            toView.tx = 10.0
+        """
+    return cat(head, "\n")
+}
+
+func phantom() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let good = """
+            var v: Pos<View> = Apply(toView, w)
+            println(Dist(v, v.Moved(3.0)) as i64)
+            println(v.x as i64)
+            println(v.Depth() as i64)
+            println(shift(&v) as i64)
+            let round: Xform<View, View> = Same()
+            println(Apply(Join(toView, round), origin).x as i64)
+            println(@sizeof(Pos<World>)*1000+@sizeof(Pos<View>))
+            return 0
+        }
+        """
+    if !accepted("generic", cat(generic(), good), "9\n12\n6\n14\n10\n24024\n") { return false }
+    println("PASS phantom parameters: inference, generic receivers and three parameters")
+    let end = "    return 0\n}\n"
+    if !refusedTwice("dist", cat(generic(), cat("    let v = Apply(toView, w)\n    println(Dist(v, w) as i64)\n", end)), "expected Pos<View>, found Pos<World>") ||
+       !refusedTwice("apply", cat(generic(), cat("    println(Apply(toView, Apply(toView, w)).x as i64)\n", end)), "expected Pos<World>, found Pos<View>") ||
+       !refusedTwice("assign", cat(generic(), cat("    origin = Apply(toView, w)\n", end)), "expected Pos<World>, found Pos<View>") ||
+       !refusedTwice("method", cat(generic(), cat("    println(w.Depth() as i64)\n", end)), "expected Pos<View>, found Pos<World>") ||
+       !refusedTwice("pointer", cat(generic(), cat("    println(shift(&w) as i64)\n", end)), "expected &Pos<View>, found &Pos<World>") ||
+       !refusedTwice("number", cat(generic(), cat("    w = w + 1.0\n", end)), "no operator + for Pos<World>") ||
+       !refusedTwice("update", cat(generic(), cat("    var sum: f64 = 1.0\n    sum += w\n    println(sum as i64)\n", end)), "no operator += for f64 and Pos<World>") ||
+       !refusedTwice("truth", cat(generic(), cat("    println(true && w)\n", end)), "no operator && for Pos<World>") ||
+       !refusedTwice("not", cat(generic(), cat("    println(!w)\n", end)), "no operator ! for Pos<World>") ||
+       !refusedTwice("same", cat(generic(), cat("    let v = Apply(toView, w)\n    println(&w == &v)\n", end)), "no operator == for &Pos<World> and &Pos<View>") ||
+       !refusedTwice("open", cat(generic(), cat("    let same = Same()\n    println(same.sx as i64)\n", end)), "type parameter cannot be inferred") { return false }
+    println("PASS check and build both refuse eleven mistakes in one package")
+    return true
+}
+
+// The same program with space types and with one plain record must give the
+// same file, byte for byte.
+func zeroCost() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let typed = """
+        pkg main
+        struct World {}
+        struct View {}
+        struct Pos<S> { x: f64, y: f64, n: i64 }
+        struct Xform<A, B> { sx: f64, tx: f64 }
+        func Apply<A, B>(m: Xform<A, B>, p: Pos<A>) -> Pos<B> { return Pos.{ x: p.x*m.sx+m.tx, y: p.y*m.sx, n: p.n } }
+        func Dist<S>(a: Pos<S>, b: Pos<S>) -> f64 { return (a.x-b.x)*(a.x-b.x)+(a.y-b.y)*(a.y-b.y) }
+        func Lerp<S>(a: Pos<S>, b: Pos<S>, t: f64) -> Pos<S> { return Pos.{ x: a.x+(b.x-a.x)*t, y: a.y+(b.y-a.y)*t, n: a.n } }
+        func Step<S>(p: Pos<S>, count: i64, k: i32, up: bool) -> Pos<S> {
+            var out = p
+            for i in 0..count { if up { out.n += i*(k as i64) } else { out.n -= 1 } }
+            return out
+        }
+        func (p: Pos<S>) Moved(d: f64, n: i64) -> Pos<S> { return Pos.{ x: p.x+d, y: p.y, n: p.n+n } }
+        func (p: &Pos<S>) Move(d: f64, n: i64) {
+            p.x = p.x+d
+            p.n += n
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var w: Pos<World> = Pos.{ x: 1.0, y: 2.0, n: 3 }
+            let m: Xform<World, View> = Xform.{ sx: 2.0, tx: 10.0 }
+            let o: Pos<View> = Pos.{ x: 9.0, y: 0.0, n: 4 }
+            var total: i64 = 0
+            for i in 0..5 {
+                w.Move(0.5, i+total%3)
+                let v: Pos<View> = Apply(m, w)
+                let l = Lerp(v, o, 0.25)
+                total += Step(l, i+2, 3, i%2 == 0).Moved(1.5, total).n
+                total += Dist(l, o) as i64
+            }
+            println("{} {}", total, w.n)
+            return 0
+        }
+        """
+    let plain = """
+        pkg main
+        struct Pos { x: f64, y: f64, n: i64 }
+        struct Xform { sx: f64, tx: f64 }
+        func Apply(m: Xform, p: Pos) -> Pos { return Pos.{ x: p.x*m.sx+m.tx, y: p.y*m.sx, n: p.n } }
+        func Dist(a: Pos, b: Pos) -> f64 { return (a.x-b.x)*(a.x-b.x)+(a.y-b.y)*(a.y-b.y) }
+        func Lerp(a: Pos, b: Pos, t: f64) -> Pos { return Pos.{ x: a.x+(b.x-a.x)*t, y: a.y+(b.y-a.y)*t, n: a.n } }
+        func Step(p: Pos, count: i64, k: i32, up: bool) -> Pos {
+            var out = p
+            for i in 0..count { if up { out.n += i*(k as i64) } else { out.n -= 1 } }
+            return out
+        }
+        func (p: Pos) Moved(d: f64, n: i64) -> Pos { return Pos.{ x: p.x+d, y: p.y, n: p.n+n } }
+        func (p: &Pos) Move(d: f64, n: i64) {
+            p.x = p.x+d
+            p.n += n
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var w: Pos = Pos.{ x: 1.0, y: 2.0, n: 3 }
+            let m: Xform = Xform.{ sx: 2.0, tx: 10.0 }
+            let o: Pos = Pos.{ x: 9.0, y: 0.0, n: 4 }
+            var total: i64 = 0
+            for i in 0..5 {
+                w.Move(0.5, i+total%3)
+                let v: Pos = Apply(m, w)
+                let l = Lerp(v, o, 0.25)
+                total += Step(l, i+2, 3, i%2 == 0).Moved(1.5, total).n
+                total += Dist(l, o) as i64
+            }
+            println("{} {}", total, w.n)
+            return 0
+        }
+        """
+    if !accepted("typed", typed, "978 16\n") || !accepted("plain", plain, "978 16\n") || !sameBytes("typed", "plain") { return false }
+    if build("typed", typed, "arm64") != 0 || build("plain", plain, "arm64") != 0 || !sameBytes("typed", "plain") { return false }
+    println("PASS space types add no byte to a program (linux/amd64 and linux/arm64)")
+    return true
+}
+
+// ── std.space ────────────────────────────────────────────────────────────────
+
+func geometry() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import std.math3d
+        import std.space
+        var checks: i64
+        func near(name: str, got: f32, want: f32, tolerance: f32) uses /io/stdout:wo {
+            checks += 1
+            if got - want <= tolerance && want - got <= tolerance { return }
+            println("{} is off by {} millionths", name, ((got - want) * 1000000.0f32) as i64)
+        }
+        func at<S>(name: str, p: space.Pos<S>, x: f32, y: f32, z: f32) uses /io/stdout:wo {
+            near(name, p.x, x, 0.0f32)
+            near(name, p.y, y, 0.0f32)
+            near(name, p.z, z, 0.0f32)
+        }
+        func along<S>(name: str, d: space.Dir<S>, x: f32, y: f32, z: f32, tolerance: f32) uses /io/stdout:wo {
+            near(name, d.x, x, tolerance)
+            near(name, d.y, y, tolerance)
+            near(name, d.z, z, tolerance)
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            let p: space.Pos<space.World> = space.Pos.{ x: 1.0, y: 2.0, z: 3.0 }
+            let q: space.Pos<space.World> = space.Pos.{ x: 4.0, y: 6.0, z: 15.0 }
+            let d = q.Sub(p)
+            along("Pos.Sub", d, 3.0, 4.0, 12.0, 0.0)
+            at("Pos.Add", p.Add(d), 4.0, 6.0, 15.0)
+            at("Pos.Lerp", p.Lerp(q, 0.5), 2.5, 4.0, 9.0)
+            near("Pos.Distance", p.Distance(q), 13.0, 0.0)
+            near("Pos.Raw", p.Raw().z, 3.0, 0.0)
+
+            let e: space.Dir<space.World> = space.Dir.{ x: 2.0, y: 0.0, z: -1.0 }
+            along("Dir.Add", d.Add(e), 5.0, 4.0, 11.0, 0.0)
+            along("Dir.Sub", d.Sub(e), 1.0, 4.0, 13.0, 0.0)
+            along("Dir.Scale", d.Scale(-2.0), -6.0, -8.0, -24.0, 0.0)
+            near("Dir.Dot", d.Dot(e), -6.0, 0.0)
+            along("Dir.Cross", d.Cross(e), -4.0, 27.0, -8.0, 0.0)
+            near("Dir.Len", d.Len(), 13.0, 0.0)
+            near("Dir.Raw", d.Raw().y, 4.0, 0.0)
+            let zero = p.Sub(p)
+            near("Dir.Len of zero", zero.Len(), 0.0, 0.0)
+            println("unit of zero is none: {}", zero.Unit().is_none())
+            let unit = d.Unit()
+            if unit.has_val { along("Dir.Unit", unit.val, 0.23076923, 0.30769231, 0.92307692, 0.0000001) }
+            let far: space.Dir<space.World> = space.Dir.{ x: 3.0e15, y: 4.0e15, z: 0.0 }
+            near("Dir.Len of a large direction", far.Len() / 5.0e15f32, 1.0, 0.0)
+            let tiny = far.Scale(1.0e-18f32).Scale(1.0e-18f32).Unit()
+            if tiny.has_val { along("Dir.Unit of a small direction", tiny.val, 0.6, 0.8, 0.0, 0.0000001) }
+
+            let toWorld: space.Xform<space.Model, space.World> = space.Xform.{ m: math3d.Mat4Translate(10.0, 20.0, 30.0) }
+            let toView: space.Xform<space.World, space.View> = space.Xform.{ m: math3d.Mat4Scale(2.0, 3.0, 4.0) }
+            let toClip: space.Xform<space.View, space.Clip> = space.Xform.{ m: math3d.Mat4Perspective(0.5, 2.0, 1.0, 3.0) }
+            let m: space.Pos<space.Model> = space.Pos.{ x: 1.0, y: 2.0, z: 3.0 }
+            let up: space.Dir<space.Model> = space.Dir.{ x: 1.0, y: 2.0, z: 3.0 }
+            at("Xform.Point", toWorld.Point(m), 11.0, 22.0, 33.0)
+            along("Xform.Direction", toWorld.Direction(up), 1.0, 2.0, 3.0, 0.0)
+            // Move first and scale second. The other order gives 12, 26, 42.
+            let both = space.Compose(toWorld, toView)
+            at("Compose", both.Point(m), 22.0, 66.0, 132.0)
+            at("Compose in steps", toView.Point(toWorld.Point(m)), 22.0, 66.0, 132.0)
+            along("Compose on a direction", both.Direction(up), 2.0, 6.0, 12.0, 0.0)
+            let still: space.Xform<space.World, space.World> = space.Identity()
+            at("Identity", space.Compose(still, toView).Point(p), 2.0, 6.0, 12.0)
+            // The matrix gives (x, 2y, -2z - 3) over w = -z.
+            let seen = toClip.Project(space.Pos.{ x: 4.0, y: 2.0, z: -2.0 })
+            if seen.has_val { at("Xform.Project", seen.val, 2.0, 2.0, 0.5) }
+            println("point behind the camera is none: {}", toClip.Project(space.Pos.{ x: 4.0, y: 2.0, z: 2.0 }).is_none())
+            println("checks {}", checks)
+            return 0
+        }
+        """
+    if !accepted("geometry", source, "unit of zero is none: true\npoint behind the camera is none: true\nchecks 55\n") { return false }
+    println("PASS positions, directions and transforms on known numbers (55 checks)")
+    return true
+}
+
+func colours() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        import std.space
+        func near(got: f32, want: f32, tolerance: f32) -> bool {
+            return got - want <= tolerance && want - got <= tolerance
+        }
+        func apart(a: f32, b: f32) -> f32 {
+            if a > b { return a - b }
+            return b - a
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            let c: space.Color<space.Srgb> = space.Color.{ r: 0.5, g: 1.0, b: 0.04, a: 0.25 }
+            let l = c.ToLinear()
+            println("decode {} {} {} {}", near(l.r, 0.21404114, 0.00000003), l.g == 1.0f32, near(l.b, 0.0030959752, 0.000000001), l.a == 0.25f32)
+            let half: space.Color<space.Linear> = space.Color.{ r: 0.5, g: 0.18, b: 0.002, a: 1.0 }
+            let s = half.ToSrgb()
+            println("encode {} {} {} {}", near(s.r, 0.73535698, 0.00000007), near(s.g, 0.46135613, 0.00000007), near(s.b, 0.02584, 0.00000001), s.a == 1.0f32)
+            var worst: f32 = 0.0
+            var wrong: i64 = 0
+            for i in 0..256 {
+                let x = (i as f32) / 255.0f32
+                let from: space.Color<space.Srgb> = space.Color.{ r: x, g: 1.0f32 - x, b: x, a: 1.0 }
+                let back = from.ToLinear().ToSrgb()
+                if !near(back.r, x, worst) { worst = apart(back.r, x) }
+                if !near(back.g, from.g, worst) { worst = apart(back.g, from.g) }
+                if (back.r * 255.0f32 + 0.5f32) as i64 != i { wrong += 1 }
+            }
+            println("round trip of 256 levels: {} wrong, within 0.0000002: {}", wrong, worst <= 0.0000002f32)
+            let red: space.Color<space.Linear> = space.Color.{ r: 1.0, g: 0.0, b: 0.0, a: 0.5 }
+            let blue: space.Color<space.Linear> = space.Color.{ r: 0.0, g: 0.0, b: 1.0, a: 1.0 }
+            let mixed = red.Mix(blue, 0.25)
+            println("mix {}", mixed.r == 0.75f32 && mixed.g == 0.0f32 && mixed.b == 0.25f32 && mixed.a == 0.625f32)
+            let over = red.Over(blue)
+            println("over {}", over.r == 0.5f32 && over.g == 0.0f32 && over.b == 0.5f32 && over.a == 1.0f32)
+            let clear: space.Color<space.Linear> = space.Color.{ r: 1.0, g: 1.0, b: 1.0, a: 0.0 }
+            println("clear {}", clear.Over(clear).a == 0.0f32 && clear.Over(clear).r == 0.0f32 && clear.Over(blue).b == 1.0f32)
+            return 0
+        }
+        """
+    if !accepted("colours", source, "decode true true true true\nencode true true true true\nround trip of 256 levels: 0 wrong, within 0.0000002: true\nmix true\nover true\nclear true\n") { return false }
+    println("PASS sRGB conversion on known values, round trip within 0.0000002, linear blending")
+    return true
+}
+
+func scene(body: str) -> str {
+    let head = """
+        pkg main
+        import std.math3d
+        import std.space
+        func main() -> i32 uses /io/stdout:wo {
+            let toWorld: space.Xform<space.Model, space.World> = space.Xform.{ m: math3d.Mat4Identity() }
+            let toView: space.Xform<space.World, space.View> = space.Xform.{ m: math3d.Mat4Identity() }
+            let m: space.Pos<space.Model> = space.Pos.{ x: 1.0, y: 2.0, z: 3.0 }
+            let w = toWorld.Point(m)
+            let v = toView.Point(w)
+            let c: space.Color<space.Srgb> = space.Color.{ r: 0.5, g: 0.5, b: 0.5, a: 1.0 }
+            let l = c.ToLinear()
+            println("{}", (v.x + l.r) as i64)
+        """
+    return cat(head, cat("\n", cat(body, "    return 0\n}\n")))
+}
+
+func mistakes() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !accepted("scene", scene(""), "1\n") { return false }
+    if !refused("distance", scene("    println(v.Distance(w) as i64)\n"), "expected space.Pos<space.View>, found space.Pos<space.World>") { return false }
+    println("PASS refused: the distance between a view position and a world position")
+    if !refused("wrong", scene("    println(toView.Point(m).x as i64)\n"), "expected space.Pos<space.World>, found space.Pos<space.Model>") { return false }
+    println("PASS refused: a transform applied to a position in the wrong space")
+    if !refused("compose", scene("    println(space.Compose(toView, toWorld).Point(w).x as i64)\n"), "expected space.Xform<space.View, space.World>, found space.Xform<space.Model, space.World>") { return false }
+    println("PASS refused: a composition whose middle spaces differ")
+    if !refused("sum", scene("    println(w.Add(w).x as i64)\n"), "expected space.Dir<space.World>, found space.Pos<space.World>") ||
+       !refused("plus", scene("    println((w + w).x as i64)\n"), "incompatible operation: space.Pos<space.World> + space.Pos<space.World>") { return false }
+    println("PASS refused: the sum of two positions, as a method and as an operator")
+    if !refused("blend", scene("    println(c.Mix(c, 0.5).r as i64)\n"), "expected space.Color<space.Linear>, found space.Color<space.Srgb>") ||
+       !refused("half", scene("    println(l.Mix(c, 0.5).r as i64)\n"), "expected space.Color<space.Linear>, found space.Color<space.Srgb>") { return false }
+    println("PASS refused: blending Srgb colours")
+    if !refused("twice", scene("    println(l.ToLinear().r as i64)\n"), "expected space.Color<space.Srgb>, found space.Color<space.Linear>") ||
+       !refused("turn", scene("    println(toView.Direction(w).x as i64)\n"), "expected space.Dir<space.World>, found space.Pos<space.World>") ||
+       !refused("store", scene("    var at: space.Pos<space.World>\n    at = v\n    println(at.x as i64)\n"), "expected space.Pos<space.World>, found space.Pos<space.View>") { return false }
+    println("PASS refused: decoding twice, turning a position, storing into the wrong space")
+    return true
+}
+
+// The checker does not know the type of w or v here, because it comes from an
+// imported function. The code generator must refuse these on its own, and it
+// has separate code for each processor.
+func operator(name: str, line: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let source = scene(cat("    var n = 1\n    var f = 1.5\n    ", cat(line, "\n    println(\"{} {}\", n, f as i64)\n")))
+    let message = cat("incompatible ", want)
+    return refusedOn("amd64", name, source, message) && refusedOn("arm64", name, source, message)
+}
+
+func operators() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let world = "space.Pos<space.World>"
+    let view = "space.Pos<space.View>"
+    if !operator("add-mixed", "let q = w + v", cat("operation: ", cat(world, cat(" + ", view)))) ||
+       !operator("add-right", "n = n + w", cat("operation: i64 + ", world)) ||
+       !operator("add-left", "let q = w - 8", cat("operation: ", cat(world, " - i64"))) ||
+       !operator("scale", "f = f * w", cat("operation: f64 * ", world)) ||
+       !operator("shift", "n = n << w", cat("operation: i64 << ", world)) ||
+       !operator("equal", "println(w == w)", cat("operation: ", cat(world, cat(" == ", world)))) ||
+       !operator("less", "println(w < v)", cat("operation: ", cat(world, cat(" < ", view)))) ||
+       !operator("name", "let same = \"w\" == w", cat("operation: str == ", world)) ||
+       !operator("pointers", "println(&w == &v)", cat("operation: &", cat(world, cat(" == &", view)))) ||
+       !operator("and", "println(true && w)", cat("operation: bool && ", world)) ||
+       !operator("or", "println(w || true)", cat("operation: ", cat(world, " || bool"))) ||
+       !operator("not", "println(!w)", cat("operation: !", world)) ||
+       !operator("update", "n += w", cat("value types: expected i64, found ", world)) ||
+       !operator("pointer", cat("let q: &", cat(view, " = &w")), cat("value types: expected &", cat(view, cat(", found &", world)))) { return false }
+    println("PASS refused by each code generator: thirteen operators on positions and a mixed reference")
+    return true
+}
+
+// The editor shows the same two types as the command line.
+func editor() -> bool uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let source = "pkg p\\nstruct A {}\\nstruct B {}\\nstruct Pos<S> { x: i64 }\\nfunc F(p: Pos<A>) -> i64 { return p.x }\\nfunc G(p: Pos<B>) -> i64 { return F(p) }\\n"
+    let body = cat("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///p.kd\",\"text\":\"", cat(source, "\"}}}"))
+    var digits: [3]u8
+    for i in 0..3 {
+        var scale: usize = 100
+        for _j in 0..i { scale /= 10 }
+        digits[i] = (48 + body.len / scale % 10) as u8
+    }
+    let input = cat("Content-Length: ", cat(digits[0..3].as_str(), cat("\r\n\r\n", body)))
+    let args: [4]str = ["-i", "PATH=", compiler, "lsp"]
+    let _rc = feed("/usr/bin/env", args, input.bytes())
+    if !str.contains(text(), "\"code\":\"KD2015\",\"message\":\"type mismatch: expected Pos<A>, found Pos<B>\"") {
+        eprintln("FAIL language server reply [{}]", text())
+        return false
+    }
+    println("PASS the language server names both types")
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return phantom() && zeroCost() && geometry() && colours() && mistakes() && operators() && editor()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_space path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-space.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let ok = suite()
+    let last = text()
+    if !ok { eprintln("FAIL space suite, last output [{}]", last) }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok { return 1 }
+    return 0
+}

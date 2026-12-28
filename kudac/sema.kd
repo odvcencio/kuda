@@ -194,6 +194,7 @@ func sema_push_diag(code: u32, sev: u32, byte_off: u32, decl_idx: u32) -> void {
     sema_diag_sev[idx] = sev
     sema_diag_byte[idx] = byte_off
     sema_diag_decl[idx] = decl_idx
+    sema_diag_note_text[idx] = FlowWord.{ start: 0, size: 0 }
     g_sema_diag_count = g_sema_diag_count + 1u32
 }
 
@@ -2280,6 +2281,7 @@ struct FlowValue {
     result: u32,
     iter: bool,
     moved: bool,
+    named: u32,
 }
 struct FlowLocal {
     name: u32,
@@ -2400,6 +2402,7 @@ func fl_linear(src: []u8,n: u32) -> u32 {
 func fl_value(src: []u8,n: u32) -> FlowValue {
     var v: FlowValue
     v.shape = n
+    v.named = ty_of(src,n)
     let sym = fl_sym(n)
     if fl_bases_used != 0 && sym == g_ssym_type_identifier {
         let decl = fl_lookup_type(src,n)
@@ -2436,10 +2439,14 @@ var fl_parts_used: usize
 func fl_literal(src: []u8,n: u32) -> FlowValue {
     var result: FlowValue
     result.shape = n
+    var elem: u32 = 0
+    if fl_sym(n) == fl_array { elem = ty_strip(ty_take(n),"[]") }
     var part = lw_next[lw_first[n]]
     while part != 0 && part != lw_last[n] {
         if fl_sym(part) != g_ssym_comma {
+            ty_expect(part,elem)
             let v = fl_visit(src,part,true)
+            ty_check(elem,ty_value(src,v),part)
             if v.owner != 0 {
                 result.owner = FL_CONTAINER
                 if fl_sym(n) == fl_tuple_expr {
@@ -2543,6 +2550,7 @@ func fl_read(src: []u8,n: u32,take: bool) -> FlowValue {
             let id = fl_constant_slot(src,n)
             if id < fl_constant_count { emptyValue.dim = fl_const_units[id] }
         }
+        emptyValue.named = ty_global(src,n)
         return emptyValue
     }
     let v = fl_vars[slot].value
@@ -3303,6 +3311,7 @@ var fl_test_blocks: bool = false
 
 func sema_flow(blob: []u8,src: []u8) {
     fl_word_end = 0
+    ty_reset()
     fl_parts_used = 0
     for i in 0..g_node_count { fl_guarded[i] = false; fl_part_slot[i] = 0; cost_target[i] = AST_SYM_NONE; cost_receiver[i] = 0; fl_receiver[i] = 0 }
     fl_is_negative = 0
@@ -3354,6 +3363,7 @@ func sema_flow(blob: []u8,src: []u8) {
     fl_continue = ast_find_sym(blob,"continue_stmt")
     fl_opt = ast_find_sym(blob,"optional_type")
     fl_slice_type = ast_find_sym(blob,"slice_type")
+    ty_slice = ast_find_sym(blob,"slice_expr")
     fl_par_for = ast_find_sym(blob,"par_for_stmt")
     fl_kind_count = 0
     fl_kind(blob,"let_stmt")
@@ -3644,6 +3654,7 @@ func fl_borrow(src: []u8,p: u32) -> bool {
 func fl_call(src: []u8,n: u32) -> FlowValue {
     let name = lw_first[n]
     let text = fl_text(src,name)
+    let goal = ty_take(n)
     if fl_in_drop && fl_blocked(text) { fl_diag(3106,n) }
     var callee = AST_SYM_NONE
     var recv: FlowValue
@@ -3673,6 +3684,7 @@ func fl_call(src: []u8,n: u32) -> FlowValue {
         if callee != AST_SYM_NONE { consume = !fl_borrow(src,fl_child(ast_cst_node[callee],g_sym_param)) }
         recv = fl_visit(src,base,consume)
         fl_receiver[n] = recv.shape
+        ty_settled(base)
         context = key == "context" && recv.result != 0
         if index != fl_count && recv.iter {
             if recv.moved { fl_diag(3305,n) }
@@ -3681,6 +3693,17 @@ func fl_call(src: []u8,n: u32) -> FlowValue {
     }
     var p = 0u32
     if callee != AST_SYM_NONE { p = fl_child(fl_child(ast_cst_node[callee],g_sym_param_list),g_sym_param) }
+    var typed = AST_SYM_NONE
+    var formal = 0u32
+    var bound: [8]u32
+    if ty_on {
+        typed = callee
+        if typed == AST_SYM_NONE { typed = ty_method(src,recv.named,method,name) }
+        if typed != AST_SYM_NONE {
+            formal = fl_child(fl_child(ast_cst_node[typed],g_sym_param_list),g_sym_param)
+            ty_pass(src,typed,ty_receiver(src,typed),ty_plain(recv.named),name,bound)
+        }
+    }
     var ch = lw_next[lw_next[name]]
     var count: usize = 0
     var refs: usize = 0
@@ -3691,11 +3714,17 @@ func fl_call(src: []u8,n: u32) -> FlowValue {
             if count == 0 { head = ch }
             let previous = fl_iterator_arg
             if recv.iter && fl_stage(method) { fl_iterator_arg = ch }
+            if formal != 0 { ty_expect(ch,ty_formal(src,typed,lw_last[formal],bound)) }
             let v = fl_visit(src,ch,!fl_borrow(src,p))
             fl_iterator_arg = previous
             if count == 0 { first = v }
             if count == 1 { second = v.shape }
             last = ch
+            if formal != 0 {
+                ty_pass(src,typed,lw_last[formal],v.named,ch,bound)
+                if v.named == 0 { ty_check(ty_formal(src,typed,lw_last[formal],bound),ty_value(src,v),ch) }
+                formal = fl_next_param(formal)
+            }
             if p != 0 && callee != AST_SYM_NONE {
                 let target = lw_last[p]
                 fl_type_check(src,target,v.shape,ch)
@@ -3763,6 +3792,9 @@ func fl_call(src: []u8,n: u32) -> FlowValue {
             if out.owner != 0 { out.state = fl_to[callee] }
         }
     }
+    if typed != AST_SYM_NONE { out.named = ty_result(src,typed,n,bound,goal) }
+    else { out.named = 0 }
+    if text == "some" { out.named = ty_wrap("?",first.named) }
     return out
 }
 
@@ -3775,6 +3807,7 @@ func fl_branches(src: []u8,n: u32,take: bool) -> FlowValue {
     let sym = fl_sym(n)
     let loop = sym == fl_while || sym == fl_for
     let isAlt = sym == fl_alt
+    var sequence: u32 = 0
     let arms = isAlt || sym == fl_match
     let outer = fl_racing
     let direct = fl_stmt == n
@@ -3785,7 +3818,7 @@ func fl_branches(src: []u8,n: u32,take: bool) -> FlowValue {
     var priorScan = false
     if sym == fl_for {
         let input = fl_after(src,n,"in")
-        let _sequence = fl_visit(src,input,false)
+        sequence = ty_strip(fl_visit(src,input,false).named,"[]")
         scan = fl_find(src,input)
         if scan < fl_count {
             priorScan = fl_iteration[scan]
@@ -3853,6 +3886,7 @@ func fl_branches(src: []u8,n: u32,take: bool) -> FlowValue {
             var binding = lw_next[lw_first[n]]
             while binding != 0 && fl_text(src,binding) != "in" {
                 var item: FlowValue
+                if fl_text(src,lw_next[binding]) == "in" { item.named = sequence }
                 if fl_sym(binding) == g_sym_identifier {
                     fl_bind(binding,item,false)
                     fl_forget(src,binding)
@@ -3945,11 +3979,14 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
             fl_grant(src,n,"/unsafe/raw",need)
         }
         out.shape = lw_last[value.shape]
+        out.named = ty_strip(value.named,"&")
         return out
     }
     if sym == safety_unary_sym && fl_text(src,first) == "-" {
         fl_is_negative = lw_last[n]
-        return fl_visit(src,lw_last[n],false)
+        let value = fl_visit(src,lw_last[n],false)
+        if ty_operand(src,value.named) { ty_report(n,"no operator ","-"," for ",ty_text(value.named)) }
+        return value
     }
     if fl_sym(lw_next[first]) == fl_bind_tuple && fl_text(src,first) == "let" {
         fl_tuple(src,lw_next[first],fl_after(src,n,"="))
@@ -3981,8 +4018,15 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         let ty = fl_after(src,n,":")
         let x = fl_after(src,n,"=")
         if x == 0 && fl_no_zero(src,ty,0) { fl_diag(2018,first) }
+        ty_expect(x,ty_of(src,ty))
         var v = fl_visit(src,x,true)
         if ty != 0 && x != 0 { fl_type_check(src,ty,v.shape,x) }
+        if ty != 0 && ty_on {
+            let want = ty_of(src,ty)
+            ty_check(want,ty_value(src,v),x)
+            v.named = want
+        }
+        if ty == 0 { ty_settled(x) }
         if ty == 0 && fl_sym(x) == g_ssym_struct_literal {
             let di = fl_lookup_type(src,x)
             if di != AST_SYM_NONE && sema_type_arity[di] > 0 { fl_diag(2503,x) }
@@ -4004,15 +4048,22 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         let i = fl_find(src,base)
         if i < fl_racing { fl_diag(3105,n) }
         if i < fl_count && fl_iteration[i] { fl_diag(3306,n) }
-        let v = fl_visit(src,lw_next[lw_next[first]],true)
+        let value = lw_next[lw_next[first]]
+        let want = ty_target(src,first,base)
+        ty_expect(value,want)
+        let v = fl_visit(src,value,true)
         let shift = fl_text(src,lw_next[first]) == "<<=" || fl_text(src,lw_next[first]) == ">>="
         if first == base && i < fl_count && !shift { fl_type_check(src,fl_vars[i].value.shape,v.shape,n) }
+        let plain = fl_text(src,lw_next[first]) == "="
+        if plain { ty_check(want,ty_value(src,v),value) }
         if first != base || fl_text(src,lw_next[first]) != "=" {
             let savedStore = fl_store
             let target = fl_lhs
             fl_store = base
             if fl_text(src,lw_next[first]) == "=" { fl_lhs = first }
-            let _read = fl_visit(src,first,false)
+            let read = fl_visit(src,first,false)
+            if plain { ty_check(read.named,ty_value(src,v),value) }
+            else if ty_operand(src,read.named) || ty_operand(src,v.named) { ty_arithmetic(fl_text(src,lw_next[first]),read,v,n) }
             fl_lhs = target
             fl_store = savedStore
         } else if i < fl_count && fl_vars[i].value.owner != 0 {
@@ -4022,7 +4073,7 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         fl_stored(src,first,lw_next[lw_next[first]])
         return out
     }
-    if sym == fl_paren { return fl_visit(src,lw_next[first],take) }
+    if sym == fl_paren { ty_expect(lw_next[first],ty_take(n)); return fl_visit(src,lw_next[first],take) }
     if sym == fl_index {
         let base = fl_visit(src,first,false)
         var part = lw_next[first]
@@ -4036,6 +4087,7 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         if fl_sym(holder) == fl_ref { holder = lw_last[holder] }
         out.shape = n
         if fl_sym(holder) == fl_array_type || fl_sym(holder) == fl_slice_type { out.shape = lw_last[holder] }
+        out.named = ty_strip(ty_plain(base.named),"[]")
         return out
     }
     // Preserve the type of a qualified enum value through let bindings.
@@ -4051,12 +4103,14 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
     }
     if sym == g_ssym_field_expr {
         let base = fl_visit(src,first,false)
+        ty_settled(first)
         var holder = base.shape
         if fl_sym(holder) == fl_ref { holder = lw_last[holder] }
         if fl_sym(holder) == fl_opt {
             if fl_text(src,lw_last[n]) == "val" {
                 if n != fl_lhs && !fl_proved(src,first) { fl_diag(2017,n) }
                 out.shape = lw_last[holder]
+                out.named = ty_strip(ty_plain(base.named),"?")
             }
             return out
         }
@@ -4064,15 +4118,21 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         let ty = fl_field(src,decl,lw_last[n])
         if fl_sym(ty) == fl_ref { fl_ref_field[n] = true }
         out.shape = ty
+        out.named = ty_field(src,decl,ty,base.named)
+        if out.named == 0 && fl_text(src,lw_last[n]) == "val" { out.named = ty_strip(base.named,"!") }
         return out
     }
     if sym == g_ssym_struct_literal {
+        let holder = ty_take(n)
         var ch = lw_next[first]
         while ch != 0 {
             if fl_sym(ch) == fl_struct_field {
                 let fieldType = fl_field(src,fl_lookup_type(src,n),lw_first[ch])
+                let want = ty_field(src,fl_lookup_type(src,n),fieldType,holder)
+                ty_expect(lw_last[ch],want)
                 let v = fl_visit(src,lw_last[ch],true)
                 fl_type_check(src,fieldType,v.shape,ch)
+                ty_check(want,ty_value(src,v),lw_last[ch])
             }
             ch = lw_next[ch]
         }
@@ -4087,11 +4147,14 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
     }
     if sym == g_ssym_call_expr { return fl_call(src,n) }
     if sym == fl_try {
+        ty_expect(first,ty_take(n))
         let v = fl_visit(src,first,false)
+        if ty_open == first { ty_open = n }
         fl_propagate(src,n,v.result)
         fl_error_exit(n,false)
         if fl_in_drop { fl_diag(3106,n) }
-        if v.result != 0 { return fl_value(src,lw_first[v.result]) }
+        if v.result != 0 { out = fl_value(src,lw_first[v.result]) }
+        out.named = ty_strip(v.named,"!")
         return out
     }
     if sym == fl_ctx {
@@ -4106,9 +4169,11 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
             if fl_in_drop { fl_diag(3106,n) }
             fl_validate_fail(src,x)
         }
+        if sym == sema_return_sym && fl_capture == 0 { ty_expect(x,ty_success(ty_of(src,fl_result))) }
         out = fl_visit(src,x,true)
         if sym == sema_return_sym && fl_capture == 0 {
             fl_type_check(src,fl_result,out.shape,x)
+            ty_check(ty_success(ty_of(src,fl_result)),ty_success(ty_value(src,out)),x)
             if out.result != 0 { fl_propagate(src,x,out.result) }
         }
         if fl_sym(out.shape) == fl_lambda { fl_diag(3302,x) }
@@ -4126,7 +4191,13 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
     var ch = first
     while ch != 0 {
         if fl_sym(ch) == g_sym_identifier || lw_first[ch] != 0 {
-            let _value = fl_visit(src,ch,false)
+            let part = fl_visit(src,ch,false)
+            if ch == first && sym == ty_slice { out.named = part.named }
+            if ch == lw_last[n] && sym == safety_unary_sym {
+                let op = fl_text(src,first)
+                if op == "&" { out.named = ty_wrap("&",part.named) }
+                if (op == "!" || op == "~") && ty_operand(src,part.named) { ty_report(n,"no operator ",op," for ",ty_text(part.named)) }
+            }
         }
         ch = lw_next[ch]
     }
@@ -4504,10 +4575,14 @@ func fl_vec_lanes(src: []u8,ty: u32) -> u64 {
 }
 func fl_bin(src: []u8,n: u32) -> FlowValue {
     let op = fl_text(src,lw_next[lw_first[n]])
+    var goal: u32 = 0
+    if op == "??" { goal = ty_take(n) }
+    ty_expect(lw_first[n],goal)
     let a = fl_visit(src,lw_first[n],false)
     let known = fl_known_count
     if op == "&&" { fl_facts(src,lw_first[n],true,0) }
     if op == "||" { fl_facts(src,lw_first[n],false,0) }
+    ty_expect(lw_last[n],goal)
     let b = fl_visit(src,lw_last[n],false)
     fl_known_count = known
     let x = fl_scalar(src,a.shape)
@@ -4520,6 +4595,12 @@ func fl_bin(src: []u8,n: u32) -> FlowValue {
         fl_diag(2411,n)
     }
     var out: FlowValue
+    if op == "??" {
+        out.named = ty_success(a.named)
+        if out.named == a.named { out.named = ty_strip(a.named,"?") }
+        ty_check(out.named,b.named,lw_last[n])
+    }
+    else if ty_operand(src,a.named) || ty_operand(src,b.named) || ty_differs(a.named,b.named) { ty_arithmetic(op,a,b,n) }
     out.dim = fl_product(a.dim,b.dim,op,n)
     if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
         // The result has the operand type that can hold the other one.
@@ -5486,6 +5567,442 @@ func sema_costs(src: []u8) {
             sema_push_diag(8005,SEMA_SEV_ERROR,ast_name_start[di],di)
         }
     }
+}
+
+// Types of values, spelled as the source spells them, such as `Pos<World>`.
+// A shape is a node of the declaration, so it cannot carry the type
+// arguments of one call. The text can. Two instances of a generic record
+// are different types even when no field uses the parameter that differs.
+// Zero means that the type is not known, and an unknown type is never an
+// error. The table is empty unless the package names a generic type.
+var ty_on: bool
+var ty_slots: [4096]u32
+var ty_names: [2048]FlowWord
+var ty_used: u32
+var ty_buf: [1024]u8
+var ty_size: usize
+var ty_param: [8]u32
+var ty_bound: [8]u32
+var ty_params: usize
+var ty_open: u32
+var ty_slice: u32
+// An impl block can add methods that the receiver search does not see.
+var ty_extended: bool
+var sema_diag_note_text: [1024]FlowWord
+
+// The two types of a mismatch, or no text.
+func sema_diag_note(i: u32) -> str {
+    if i >= g_sema_diag_count { return "" }
+    return fl_string(sema_diag_note_text[i])
+}
+func ty_reset() {
+    ty_on = false
+    ty_used = 0
+    ty_params = 0
+    ty_open = 0
+    ty_expect(0,0)
+    ty_extended = false
+    for di in 0..g_ast_decl_count {
+        if ast_kind[di] == AST_DECL_IMPL { ty_extended = true }
+    }
+    for i in 0..g_node_count {
+        if (cst_sym[i] as u32) == g_ssym_generic_type { ty_on = true; break }
+    }
+    if ty_on { for i in 0..ty_slots.len { ty_slots[i] = 0 } }
+}
+func ty_text(id: u32) -> str {
+    if id == 0 { return "" }
+    return fl_string(ty_names[id-1])
+}
+func ty_intern(text: str) -> u32 {
+    if text.len == 0 { return 0 }
+    var h = GTSV3_FNV_OFFSET
+    for i in 0..text.len { h = (h ^ (text[i] as u64)) * GTSV3_FNV_PRIME }
+    var slot = (h & 4095) as usize
+    while ty_slots[slot] != 0 {
+        if ty_text(ty_slots[slot]) == text { return ty_slots[slot] }
+        slot = (slot+1) & 4095
+    }
+    if (ty_used as usize) == ty_names.len { sema_full(FULL_TYPE_NAMES,ty_names.len,AST_SYM_NONE); return 0 }
+    if text.len > fl_words.len-fl_word_end { sema_full(FULL_WORDS,fl_words.len,AST_SYM_NONE); return 0 }
+    ty_names[ty_used] = fl_keep(text)
+    ty_used = ty_used+1
+    ty_slots[slot] = ty_used
+    return ty_used
+}
+func ty_put(text: str) -> bool {
+    if text.len > ty_buf.len-ty_size { return false }
+    for i in 0..text.len { ty_buf[ty_size+i] = text[i] }
+    ty_size = ty_size+text.len
+    return true
+}
+func ty_wrap(prefix: str,id: u32) -> u32 {
+    if id == 0 { return 0 }
+    ty_size = 0
+    if !ty_put(prefix) || !ty_put(ty_text(id)) { return 0 }
+    return ty_intern(str.from_bytes(ty_buf[0..ty_size]))
+}
+// The type behind one prefix, such as the element of a slice.
+func ty_strip(id: u32,prefix: str) -> u32 {
+    let text = ty_text(id)
+    if text.len <= prefix.len || !text.starts_with(prefix) { return 0 }
+    return ty_intern(str.slice(text,prefix.len,text.len))
+}
+// Integer names that the native compiler stores as the same type.
+func ty_primitive(name: str) -> str {
+    if name == "usize" || name == "u64le" || name == "Bytes" || name == "Duration" { return "u64" }
+    if name == "u16le" { return "u16" }
+    if name == "u32le" { return "u32" }
+    if name == "i16le" { return "i16" }
+    if name == "i32le" { return "i32" }
+    if name == "i64le" { return "i64" }
+    return name
+}
+func ty_name_node(n: u32) -> u32 {
+    if fl_sym(n) == g_ssym_type_identifier || fl_sym(n) == g_ssym_generic_type { return lw_first[n] }
+    return n
+}
+// Only records and enums of this package, and types of an imported package,
+// have a name that decides the type. An alias or a trait does not.
+func ty_nominal(src: []u8,n: u32) -> bool {
+    let name = ty_name_node(n)
+    if fl_sym(name) == g_ssym_scoped_ident {
+        let text = fl_text(src,name)
+        for i in 0..text.len { if text[i] <= 32 { return false } }
+        return true
+    }
+    let di = fl_lookup_type(src,n)
+    return di != AST_SYM_NONE && (ast_kind[di] == AST_DECL_STRUCT || ast_kind[di] == AST_DECL_ENUM)
+}
+func ty_write(src: []u8,n: u32,depth: u32) -> bool {
+    if n == 0 || depth > 16 { return false }
+    let kind = fl_sym(n)
+    if kind == fl_prim { return ty_put(ty_primitive(fl_text(src,n))) }
+    if kind == fl_ref { return ty_put("&") && ty_write(src,lw_last[n],depth+1) }
+    if kind == fl_opt { return ty_put("?") && ty_write(src,lw_last[n],depth+1) }
+    if kind == fl_error { return ty_put("!") && ty_write(src,lw_last[n],depth+1) }
+    if kind == g_sym_err_union { return ty_put("!") && ty_write(src,lw_first[n],depth+1) }
+    // An array converts to a slice of the same elements.
+    if kind == fl_slice_type || kind == fl_array_type { return ty_put("[]") && ty_write(src,lw_last[n],depth+1) }
+    if kind == fl_chan { return ty_put("chan<") && ty_write(src,lw_next[lw_next[lw_first[n]]],depth+1) && ty_put(">") }
+    if kind == g_ssym_generic_type {
+        if !ty_nominal(src,n) || !ty_put(fl_text(src,lw_first[n])) || !ty_put("<") { return false }
+        var arg = lw_next[lw_next[lw_first[n]]]
+        while arg != 0 && arg != lw_last[n] {
+            if fl_sym(arg) == g_ssym_comma { if !ty_put(", ") { return false } }
+            else if !ty_write(src,arg,depth+1) { return false }
+            arg = lw_next[arg]
+        }
+        return ty_put(">")
+    }
+    let name = ty_name_node(n)
+    if fl_sym(name) == g_ssym_scoped_ident { return ty_nominal(src,n) && ty_put(fl_text(src,name)) }
+    if fl_sym(name) != g_sym_identifier { return false }
+    let text = fl_text(src,name)
+    for i in 0..ty_params {
+        if fl_text(src,ty_param[i]) == text { return ty_bound[i] != 0 && ty_put(ty_text(ty_bound[i])) }
+    }
+    // A name without a declaration is a type parameter of this function.
+    let di = fl_decl(src,name,SEMA_NS_TYPE)
+    if di != AST_SYM_NONE && (!ty_nominal(src,n) || sema_type_arity[di] != 0) { return false }
+    return ty_put(text)
+}
+func ty_of(src: []u8,n: u32) -> u32 {
+    if !ty_on || n == 0 { return 0 }
+    ty_size = 0
+    if !ty_write(src,n,0) { return 0 }
+    return ty_intern(str.from_bytes(ty_buf[0..ty_size]))
+}
+
+func ty_add_param(src: []u8,name: u32) {
+    for i in 0..ty_params { if fl_text(src,ty_param[i]) == fl_text(src,name) { return } }
+    if ty_params == ty_param.len { return }
+    ty_param[ty_params] = name
+    ty_bound[ty_params] = 0
+    ty_params = ty_params+1
+}
+func ty_list(src: []u8,root: u32) {
+    var item = fl_child(fl_child(root,g_ssym_type_params),g_ssym_type_param)
+    while item != 0 {
+        if fl_sym(item) == g_ssym_type_param { ty_add_param(src,fl_child(item,g_sym_identifier)) }
+        item = lw_next[item]
+    }
+}
+func ty_receiver(src: []u8,di: u32) -> u32 {
+    let param = fl_child(ast_cst_node[di],g_sym_param)
+    if param == 0 { return 0 }
+    let ty = lw_last[param]
+    if fl_sym(ty) == fl_ref { return lw_last[ty] }
+    return ty
+}
+// Name the type parameters of a function: first those of a generic receiver
+// `Box<T>`, then the list after the name. A receiver argument that is not a
+// parameter of the record, as in `Color<Linear>`, is a concrete type.
+func ty_enter(src: []u8,di: u32) {
+    ty_params = 0
+    let ty = ty_receiver(src,di)
+    let list = fl_child(ast_cst_node[di],g_ssym_type_params)
+    if fl_sym(ty) == g_ssym_generic_type && list == 0 {
+        let owner = fl_lookup_type(src,ty)
+        if owner != AST_SYM_NONE {
+            var formal = fl_child(fl_child(ast_cst_node[owner],g_ssym_type_params),g_ssym_type_param)
+            var arg = lw_next[lw_next[lw_first[ty]]]
+            while formal != 0 && arg != 0 && arg != lw_last[ty] {
+                let name = ty_name_node(arg)
+                if fl_text(src,name) == fl_text(src,fl_child(formal,g_sym_identifier)) { ty_add_param(src,name) }
+                formal = lw_next[lw_next[formal]]
+                arg = lw_next[lw_next[arg]]
+            }
+        }
+    }
+    ty_list(src,ast_cst_node[di])
+}
+// The end of the type argument that starts at byte `from`.
+func ty_argument(text: str,from: usize) -> usize {
+    var depth: usize = 0
+    for i in from..text.len {
+        if text[i] == 60 { depth = depth+1 }
+        if text[i] == 62 {
+            if depth == 0 { return i }
+            depth = depth-1
+        }
+        if text[i] == 44 && depth == 0 { return i }
+    }
+    return text.len
+}
+func ty_base(text: str) -> usize {
+    for i in 0..text.len { if text[i] == 60 { return i } }
+    return text.len
+}
+// Bind the parameters that a declared type names to the parts of an actual
+// type. Parts that do not line up bind nothing.
+func ty_bind(src: []u8,n: u32,text: str,depth: u32) {
+    if n == 0 || text.len == 0 || depth > 16 { return }
+    let kind = fl_sym(n)
+    var skip: usize = 0
+    if kind == fl_ref && text[0] == 38 { skip = 1 }
+    if kind == fl_opt && text[0] == 63 { skip = 1 }
+    if (kind == fl_slice_type || kind == fl_array_type) && text.starts_with("[]") { skip = 2 }
+    if skip != 0 { ty_bind(src,lw_last[n],str.slice(text,skip,text.len),depth+1); return }
+    if kind == fl_chan && text.starts_with("chan<") {
+        ty_bind(src,lw_next[lw_next[lw_first[n]]],str.slice(text,5,text.len-1),depth+1)
+        return
+    }
+    if kind == g_ssym_generic_type {
+        var from = ty_base(text)
+        if str.slice(text,0,from) != fl_text(src,lw_first[n]) { return }
+        var arg = lw_next[lw_next[lw_first[n]]]
+        while arg != 0 && arg != lw_last[n] && from+1 < text.len {
+            let end = ty_argument(text,from+1)
+            ty_bind(src,arg,fl_word(text,from+1,end),depth+1)
+            from = end
+            arg = lw_next[lw_next[arg]]
+        }
+        return
+    }
+    let name = ty_name_node(n)
+    if fl_sym(name) != g_sym_identifier { return }
+    for i in 0..ty_params {
+        if ty_bound[i] == 0 && fl_text(src,ty_param[i]) == fl_text(src,name) { ty_bound[i] = ty_intern(text); return }
+    }
+}
+
+// The type that the context of expression n expects. A generic literal and
+// an array literal take their type arguments from it.
+var ty_goal: u32
+var ty_goal_at: u32
+func ty_expect(n: u32,want: u32) {
+    ty_goal_at = n
+    ty_goal = want
+}
+func ty_take(n: u32) -> u32 {
+    if ty_goal_at == n { return ty_goal }
+    return 0
+}
+// The type of a value. A literal has only the name of its kind.
+func ty_value(src: []u8,v: FlowValue) -> u32 {
+    if !ty_on || v.named != 0 { return v.named }
+    let text = fl_scalar(src,v.shape)
+    if text == "any" { return 0 }
+    return ty_intern(text)
+}
+func ty_target(src: []u8,first: u32,base: u32) -> u32 {
+    if first != base || !ty_on { return 0 }
+    let i = fl_find(src,base)
+    if i < fl_count { return fl_vars[i].value.named }
+    return ty_global(src,first)
+}
+
+// Report only pairs that no conversion accepts: two types of the same form,
+// of which at least one is an instance of a generic record or enum.
+func ty_differs(want: u32,got: u32) -> bool {
+    if want == 0 || got == 0 || want == got { return false }
+    let a = ty_text(want)
+    let b = ty_text(got)
+    var i: usize = 0
+    while i < a.len && i < b.len && a[i] == b[i] && (a[i] == 38 || a[i] == 63 || a[i] == 33 || a[i] == 91 || a[i] == 93) { i = i+1 }
+    if i == a.len || i == b.len || !asi_is_id_start(a[i]) || !asi_is_id_start(b[i]) { return false }
+    return ty_base(a) != a.len || ty_base(b) != b.len
+}
+func ty_report(n: u32,a: str,want: str,b: str,got: str) {
+    let slot = g_sema_diag_count
+    fl_diag(2015,n)
+    if slot == g_sema_diag_count { return }
+    ty_size = 0
+    if ty_put(a) && ty_put(want) && ty_put(b) && ty_put(got) && ty_size <= fl_words.len-fl_word_end {
+        sema_diag_note_text[slot] = fl_keep(str.from_bytes(ty_buf[0..ty_size]))
+    }
+}
+func ty_check(want: u32,got: u32,n: u32) {
+    if ty_differs(want,got) { ty_report(n,"expected ",ty_text(want),", found ",ty_text(got)) }
+}
+// The declaration of a generic record of this package, by its type text.
+func ty_owner(src: []u8,id: u32) -> u32 {
+    var text = ty_text(id)
+    if text.starts_with("&") { text = str.slice(text,1,text.len) }
+    let name = str.slice(text,0,ty_base(text))
+    if name.len == text.len { return AST_SYM_NONE }
+    for di in 0..g_ast_decl_count {
+        if ast_kind[di] == AST_DECL_STRUCT && sema_type_arity[di] != 0 && ast_src_eq(src,ast_name_start[di],ast_name_end[di],name) { return di as u32 }
+    }
+    return AST_SYM_NONE
+}
+// No operator takes a record, except the ones that test or unwrap a value.
+func ty_operand(src: []u8,id: u32) -> bool {
+    let text = ty_text(id)
+    if text.len == 0 || !asi_is_id_start(text[0]) || text.starts_with("chan<") { return false }
+    if ty_owner(src,id) != AST_SYM_NONE { return true }
+    return ty_base(text) != text.len && str.contains(str.slice(text,0,ty_base(text)),".")
+}
+func ty_arithmetic(op: str,a: FlowValue,b: FlowValue,n: u32) {
+    if a.named != 0 && b.named != 0 {
+        ty_report(n,"no operator ",op," for ",ty_text(ty_pair(a.named,b.named)))
+        return
+    }
+    if a.named != 0 { ty_report(n,"no operator ",op," for ",ty_text(a.named)) }
+    else { ty_report(n,"no operator ",op," for ",ty_text(b.named)) }
+}
+func ty_pair(a: u32,b: u32) -> u32 {
+    ty_size = 0
+    if !ty_put(ty_text(a)) || !ty_put(" and ") || !ty_put(ty_text(b)) { return a }
+    return ty_intern(str.from_bytes(ty_buf[0..ty_size]))
+}
+// A reference reads through to its value, and a success to its payload.
+func ty_plain(id: u32) -> u32 {
+    let inner = ty_strip(id,"&")
+    if inner != 0 { return inner }
+    return id
+}
+func ty_success(id: u32) -> u32 {
+    let inner = ty_strip(id,"!")
+    if inner != 0 { return inner }
+    return id
+}
+func ty_method(src: []u8,recv: u32,key: str,at: u32) -> u32 {
+    var text = ty_text(recv)
+    if text.starts_with("&") { text = str.slice(text,1,text.len) }
+    if text.len == 0 || !asi_is_id_start(text[0]) { return AST_SYM_NONE }
+    var near: u32 = 0
+    for di in 0..g_ast_decl_count {
+        if ast_kind[di] != AST_DECL_FN || (ast_flags[di] & AST_FLAG_RECEIVER) == 0 { continue }
+        if !ast_src_eq(src,ast_name_start[di],ast_name_end[di],key) { continue }
+        let ty = ty_receiver(src,di as u32)
+        ty_enter(src,di as u32)
+        ty_bind(src,ty,text,0)
+        let own = ty_of(src,ty)
+        let named = ty_text(own)
+        if named == text { return di as u32 }
+        if near == 0 && named.len != 0 && ty_base(text) != text.len && str.slice(named,0,ty_base(named)) == str.slice(text,0,ty_base(text)) { near = own }
+    }
+    ty_params = 0
+    if near != 0 { ty_check(near,ty_intern(text),at) }
+    else if !ty_extended && ty_owner(src,recv) != AST_SYM_NONE { ty_report(at,"no method ",key," for ",text) }
+    return AST_SYM_NONE
+}
+// Check one argument against its declared type and return the type
+// arguments found so far in bound.
+func ty_pass(src: []u8,di: u32,formal: u32,got: u32,at: u32,bound: []mut u32) {
+    if formal == 0 { return }
+    ty_enter(src,di)
+    for i in 0..ty_params { ty_bound[i] = bound[i] }
+    let text = ty_text(got)
+    ty_bind(src,formal,text,0)
+    for i in 0..ty_params { bound[i] = ty_bound[i] }
+    let want = ty_of(src,formal)
+    ty_params = 0
+    if want != 0 { ty_check(want,got,at); return }
+    if ty_open == at { fl_diag(2503,at) }
+    // The parameters are still unknown, but the record is another one.
+    if fl_sym(formal) != g_ssym_generic_type || !ty_nominal(src,formal) || text.len == 0 || !asi_is_id_start(text[0]) { return }
+    let base = fl_text(src,lw_first[formal])
+    if str.slice(text,0,ty_base(text)) != base { ty_report(at,"expected ",fl_text(src,formal),", found ",text) }
+}
+func ty_formal(src: []u8,di: u32,formal: u32,bound: []u32) -> u32 {
+    ty_enter(src,di)
+    for i in 0..ty_params { ty_bound[i] = bound[i] }
+    let want = ty_of(src,formal)
+    ty_params = 0
+    return want
+}
+func ty_mentions(src: []u8,n: u32,name: str,depth: u32) -> bool {
+    if n == 0 || depth > 32 { return false }
+    if fl_sym(n) == g_sym_identifier && fl_text(src,n) == name { return true }
+    var ch = lw_first[n]
+    while ch != 0 {
+        if ty_mentions(src,ch,name,depth+1) { return true }
+        ch = lw_next[ch]
+    }
+    return false
+}
+// A value that is used here must have all its type arguments.
+func ty_settled(n: u32) {
+    if n != 0 && ty_open == n { fl_diag(2503,n); ty_open = 0 }
+}
+// The type of a call. Mark a call whose result names a parameter that no
+// argument can bind. It needs a type from its context.
+func ty_result(src: []u8,di: u32,n: u32,bound: []mut u32,goal: u32) -> u32 {
+    ty_enter(src,di)
+    for i in 0..ty_params { ty_bound[i] = bound[i] }
+    var result = fl_ret[di]
+    let text = ty_text(goal)
+    if fl_sym(result) == fl_error { result = lw_last[result] }
+    else if fl_sym(result) == g_sym_err_union { result = lw_first[result] }
+    if fl_sym(result) == fl_opt && !text.starts_with("?") { result = lw_last[result] }
+    ty_bind(src,result,text,0)
+    let named = ty_of(src,fl_ret[di])
+    let params = fl_child(ast_cst_node[di],g_sym_param_list)
+    for i in 0..ty_params {
+        if ty_bound[i] != 0 || ty_mentions(src,params,fl_text(src,ty_param[i]),0) { continue }
+        if goal == 0 && ty_mentions(src,fl_ret[di],fl_text(src,ty_param[i]),0) { ty_open = n }
+        else { fl_diag(2503,n) }
+    }
+    ty_params = 0
+    return named
+}
+// The type of a field, with the type arguments of the record that holds it.
+func ty_field(src: []u8,di: u32,field: u32,holder: u32) -> u32 {
+    if !ty_on || field == 0 || di == AST_SYM_NONE { return 0 }
+    ty_params = 0
+    ty_list(src,ast_cst_node[di])
+    var text = ty_text(holder)
+    if text.starts_with("&") { text = str.slice(text,1,text.len) }
+    var from = ty_base(text)
+    var i: usize = 0
+    while from+1 < text.len && i < ty_params {
+        let end = ty_argument(text,from+1)
+        ty_bound[i] = ty_intern(fl_word(text,from+1,end))
+        from = end
+        i = i+1
+    }
+    let named = ty_of(src,field)
+    ty_params = 0
+    return named
+}
+func ty_global(src: []u8,n: u32) -> u32 {
+    if !ty_on { return 0 }
+    let i = fl_package_name(src,lw_start[n],lw_start[n]+cst_size[n])
+    if i == fl_globals || fl_text(src,lw_next[fl_global[i]]) != ":" { return 0 }
+    return ty_of(src,lw_next[lw_next[fl_global[i]]])
 }
 
 // One message per diagnostic code, shared by the command line and the

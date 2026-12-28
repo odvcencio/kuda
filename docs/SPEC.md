@@ -525,6 +525,75 @@ An unknown type gives `KD2005`. Repeating an explicit receiver parameter
 or supplying the wrong number of type arguments gives `KD2501`.
 Declaring the same generic method twice on one owner gives `KD2001`.
 
+#### Phantom type parameters
+
+A type parameter does not have to appear in a field. Such a parameter is
+called phantom. It makes two types out of one layout, so the compiler can
+reject a value from the wrong coordinate space, colour encoding or state.
+
+```kuda
+pkg spaces
+
+struct World {}
+struct View {}
+struct Pos<S> { x: i64, y: i64 }
+struct Shift<From, To> { x: i64, y: i64 }
+
+func (p: Pos<S>) Gap(q: Pos<S>) -> i64 {
+    return (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)
+}
+
+func Move<From, To>(t: Shift<From, To>, p: Pos<From>) -> Pos<To> {
+    return Pos.{ x: p.x + t.x, y: p.y + t.y }
+}
+
+func example() -> i64 {
+    let w: Pos<World> = Pos.{ x: 1, y: 2 }
+    let toView: Shift<World, View> = Shift.{ x: 10, y: 0 }
+    let v = Move(toView, w)
+    let origin: Pos<View> = Pos.{ x: 8, y: 6 }
+    return v.Gap(origin)
+}
+```
+
+`example()` returns 25. `Pos<World>` and `Pos<View>` hold the same two numbers,
+but they are different types. `v.Gap(w)` stops the build. The self-hosted
+compiler reports:
+
+```text
+KD2015 type mismatch: expected Pos<View>, found Pos<World>
+```
+
+The parameter itself takes no memory and no instruction. Every instance has the
+size and layout of the same struct without parameters. A function used with two
+spaces is compiled once for each space, as for any other type argument.
+
+These rules apply to phantom parameters and to all other type parameters:
+
+- The compiler infers the type arguments of a call. It compares each declared
+  parameter type with the argument, from left to right. `Pos<From>` with a
+  `Pos<World>` sets `From` to `World`. A receiver counts as the first argument.
+- A parameter that no argument sets comes from the type that the call must
+  produce, for example `let p: Pos<World> = Zero()`. If that type is not known
+  either, the self-hosted compiler reports `KD2503`. Add a type annotation.
+- Type arguments appear in types, not in expressions. Write
+  `let p: Pos<World> = Pos.{ x: 1, y: 2 }`.
+- Two instances of a generic type never convert to each other. The same is true
+  for references to them. To move a value to another space, use a function that
+  returns the other type, or build a new value from the fields.
+- `+`, `-` and the other operators do not apply to structs. Write a method for
+  each operation that makes sense. Two positions have no sum, so do not define
+  one.
+
+Phantom parameters are not units. `@unit("m/s")` attaches a dimension to a
+number, and the checker follows dimensions through arithmetic. A phantom
+parameter has no arithmetic. It only keeps values apart, and the operations
+come from the functions that you write.
+
+The self-hosted compiler includes `std.space`, which defines positions,
+directions, transforms and colours in this way. See the
+[standard library reference](../site/docs/content/stdlib.md#stdspace-stdlibspacekd).
+
 ### 5.2 Package & Directory Layout (Go-Style Flat Packages)
 
 Kuda uses a clean-break flat package layout anchored at `kuda.toml` (no `src/` wrapper directory and no quoted relative imports):

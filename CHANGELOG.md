@@ -27,9 +27,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A diagnostic line from the self-hosted `check`, `build`, `run`, `lint` and `verify` now ends with a message, for example `m.kd:4:5: KD2402 at byte 77: implicit conversion can lose values: add a cast`. `--json` output is unchanged.
 - A program built by the self-hosted compiler writes the cause to standard error when an `assert`, a bounds check or an integer division by zero fails, for example `calc.kd:4: assertion failed: Add(2, 2) == 5`. Exit statuses are unchanged. Linux/arm64 package builds still stop without a message. See "Messages from a failed check at runtime" in `kudac/standalone/README.md`.
 - Linux/amd64 programs built by the self-hosted package compiler run faster, because hot scalar locals now live in registers. Four small benchmarks take 28% to 58% of their previous time, and the compiler compiles itself in 581 ms instead of 2,968 ms. Linux/arm64 output is unchanged. See "Speed of Linux/amd64 programs" in `kudac/standalone/README.md`.
+- The self-hosted compiler keeps two instances of a generic type apart. A program that mixed them, for example by passing a `&Pos<World>` where a `&Pos<View>` is expected, used to build. It now stops, and the message names both types.
+- The self-hosted compiler rejects an operator on a struct, such as `pos + 8`, `-pos` or `ready && pos`. Some of these programs used to build and compute wrong values.
 
 ### Added
 
+- Generic functions in the self-hosted compiler infer their type arguments from struct parameters such as `Box<T>`, from references and slices of them, and from the type that the call must produce. Calls that passed a generic struct by value used to stop with `missing type argument`.
+  - A type parameter can appear in no field, so `Pos<World>` and `Pos<View>` can be different types with one layout. See "Phantom type parameters" in section 5.1 of `docs/SPEC.md`.
+  - Methods on generic structs can use the parameters of the receiver, as in `func (b: Box<T>) Get() -> T`.
+  - `kuda check` reports a mismatch between two instances as `KD2015` and names both types. It reports a parameter that it cannot infer as `KD2503`. It does not read imported packages, so only `kuda build` finds a misuse of an imported generic type.
+- `std.space` in the self-hosted compiler defines positions, directions, transforms and colours whose types name their space. Mixing two spaces does not build. Blending is defined for linear colours only. The Go-based toolchain does not include this module yet.
 - `kuda build --seal` in the self-hosted compiler makes a Linux/amd64 program that installs a seccomp filter before `main` runs. The filter allows only the system calls that the compiler emitted for that program. Any other call kills the process.
   - A program whose `main` declares no write access to `/fs` also denies itself file writes with Landlock (Linux 6.2 or later). `--seal=seccomp` omits this step.
   - The build writes the capability rows, operations and allowed system calls to `<output>.seal.json`.

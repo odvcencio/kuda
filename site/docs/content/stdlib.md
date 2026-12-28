@@ -17,6 +17,7 @@ Kuda embeds 16 core standard library modules directly inside the compiler binary
 | `stdlib/plan9.kd` | `import std.plan9` | 70 | 18 | Plan 9 wire constants, capability path helpers, and message framing utilities. |
 | `stdlib/pqc.kd` | `import std.pqc` | 378 | 25 | Post-quantum cryptographic primitives (constant-time checked). |
 | `stdlib/sci.kd` | `import std.sci` | 535 | 36 | Scientific computing kernels including FFT, DSP windows, statistics, and numerical solvers. |
+| `stdlib/space.kd` | `import std.space` | 247 | 33 | Positions, directions, transforms and colours whose types name their space. Self-hosted compiler only. |
 | `stdlib/sort.kd` | `import std.sort` | 371 | 26 | Zero-allocation in-place sorting and binary search helpers. |
 | `stdlib/task.kd` | `import std.task` | 110 | 14 | Durable task journal descriptors, frame validation, and resume metadata helpers. |
 | `stdlib/text.kd` | `import std.text` | 1131 | 79 | Caller-buffered `StringBuilder`, UTF-8 checks, ASCII trimming, Base64/Base64URL, HTML/URL escaping, integer and float parsing/formatting. |
@@ -845,6 +846,91 @@ func SortF64(mut a: []mut f64)
 | Old name | Use | Old result on failure |
 | --- | --- | --- |
 | `BinarySearch` | `Search` | `a.len` |
+
+## `std.space` (`stdlib/space.kd`)
+
+Positions, directions, transforms and colours whose types name their space. The
+compiler rejects a call that mixes two spaces. The space uses no memory and no
+instruction when the program runs. This module is bundled with the self-hosted
+compiler only.
+
+```kuda no_check
+pkg main
+
+import std.math3d
+import std.space
+
+func main() -> i32 uses /io/stdout:wo {
+    let player: space.Pos<space.World> = space.Pos.{ x: 1.0f32, y: 2.0f32, z: 3.0f32 }
+    let goal: space.Pos<space.World> = space.Pos.{ x: 1.0f32, y: 6.0f32, z: 6.0f32 }
+    // Move the world so that the camera at 0, 0, 10 is the origin.
+    let toView: space.Xform<space.World, space.View> = space.Xform.{ m: math3d.Mat4Translate(0.0f32, 0.0f32, -10.0f32) }
+    let seen = toView.Point(player)
+    println(player.Distance(goal) as i64)
+    println(seen.z as i64)
+    // seen.Distance(goal) does not build:
+    // incompatible value types: expected space.Pos<space.View>, found space.Pos<space.World>
+    return 0
+}
+```
+
+The program prints 5 and -7.
+
+- `Model`, `World`, `View`, `Clip` and `Tangent` are the common spaces. Declare
+  an empty struct to add one, for example `struct Shadow {}`.
+- `Compose(first, second)` applies `first` and then `second`. The space between
+  them must match.
+- `Point` is for matrices whose last row is 0, 0, 0, 1. For a perspective matrix,
+  use `Project`. It divides by w and returns none when w is not above zero.
+- `Unit` returns none for a direction with length zero.
+- Blending needs linear light, so only `Color<Linear>` has `Mix` and `Over`.
+  Convert with `ToLinear` first and `ToSrgb` last. `Over` expects colours that
+  are not multiplied by their alpha.
+- To change a space by hand, build the new value from the fields or from `Raw()`.
+- There is no inverse, because `std.math3d` has none.
+
+### `std.space` types and constants
+
+```kuda no_check
+struct Model
+struct World
+struct View
+struct Clip
+struct Tangent
+struct Linear
+struct Srgb
+struct Pos<S>
+struct Dir<S>
+struct Xform<From, To>
+struct Color<S>
+```
+
+### `std.space` functions (22)
+
+```kuda no_check
+func (p: Pos<S>) Add(d: Dir<S>) -> Pos<S>
+func (p: Pos<S>) Sub(q: Pos<S>) -> Dir<S>
+func (p: Pos<S>) Lerp(q: Pos<S>, t: f32) -> Pos<S>
+func (p: Pos<S>) Distance(q: Pos<S>) -> f32
+func (p: Pos<S>) Raw() -> math3d.Vec3f
+func (d: Dir<S>) Add(e: Dir<S>) -> Dir<S>
+func (d: Dir<S>) Sub(e: Dir<S>) -> Dir<S>
+func (d: Dir<S>) Scale(k: f32) -> Dir<S>
+func (d: Dir<S>) Dot(e: Dir<S>) -> f32
+func (d: Dir<S>) Cross(e: Dir<S>) -> Dir<S>
+func (d: Dir<S>) Len() -> f32
+func (d: Dir<S>) Unit() -> ?Dir<S>
+func (d: Dir<S>) Raw() -> math3d.Vec3f
+func Identity<S>() -> Xform<S, S>
+func Compose<A, B, C>(first: Xform<A, B>, second: Xform<B, C>) -> Xform<A, C>
+func (t: &Xform<From, To>) Point(p: Pos<From>) -> Pos<To>
+func (t: &Xform<From, To>) Project(p: Pos<From>) -> ?Pos<To>
+func (t: &Xform<From, To>) Direction(d: Dir<From>) -> Dir<To>
+func (c: Color<Srgb>) ToLinear() -> Color<Linear>
+func (c: Color<Linear>) ToSrgb() -> Color<Srgb>
+func (c: Color<Linear>) Mix(d: Color<Linear>, t: f32) -> Color<Linear>
+func (c: Color<Linear>) Over(d: Color<Linear>) -> Color<Linear>
+```
 
 ## `std.task` (`stdlib/task.kd`)
 

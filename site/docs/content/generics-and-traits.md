@@ -27,6 +27,38 @@ func Swap<A, B>(p: Pair<A, B>) -> Pair<B, A> {
 
 Unbound generic templates are never lowered into final machine code. Only concrete specializations reachable from exports or `main` appear in the binary, keeping unused generics at zero bytes.
 
+### Parameters that appear in no field
+
+A type parameter can be there only to tell two types apart. The compiler calls
+such a parameter phantom. Use it for a coordinate space, a colour encoding or a
+state. It changes neither the size nor the layout of the struct.
+
+```kuda
+pkg spaces_demo
+
+struct World {}
+struct View {}
+
+struct Pos<S> {
+    x: i64,
+    y: i64,
+}
+
+func Gap<S>(a: Pos<S>, b: Pos<S>) -> i64 {
+    return (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)
+}
+
+func InWorld(a: Pos<World>, b: Pos<World>) -> i64 {
+    return Gap(a, b)
+}
+```
+
+`Gap` accepts two positions in any one space. A call with a `Pos<World>` and a
+`Pos<View>` is a compile error: `KD2004` in the full compiler and `KD2015` in
+the self-hosted one. The [`std.space`](stdlib.md#stdspace-stdlibspacekd)
+module of the self-hosted compiler defines 3D positions, transforms and colours
+in this way.
+
 ## Const Generics `<T, N>`
 
 Const generics parameterize structs and functions by compile-time integer values, unlocking fixed-capacity stack collections with zero dynamic allocation.

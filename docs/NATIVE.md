@@ -722,6 +722,8 @@ preview, run the suites against the compiler you want to test.
 ./native-io ./bin/kuda
 ./bin/kuda build -o ./seal scripts/test_kudac_seal.kd
 ./seal ./bin/kuda
+./bin/kuda build -o ./space scripts/test_kudac_space.kd
+./space ./bin/kuda
 ./bin/kuda build -o ./tape scripts/test_kudac_tape.kd
 ./tape ./bin/kuda
 ./bin/kuda build -o ./capacity scripts/test_kudac_capacity.kd
@@ -731,7 +733,7 @@ preview, run the suites against the compiler you want to test.
 The capacity suite generates packages of up to 1.1 MB in a temporary
 folder. It takes about 15 seconds on an x86-64 desktop.
 The seal and tape suites need a Linux/amd64 host. The seal suite skips the
-Landlock checks on a kernel older than 6.2. The other two suites passed on Linux AMD64 with an
+Landlock checks on a kernel older than 6.2. The first two suites passed on Linux AMD64 with an
 empty `PATH` for the native compiler and its programs. The feature suite
 also verified ARM64 ELF64 output. ARM64 execution was skipped because QEMU
 was unavailable.
