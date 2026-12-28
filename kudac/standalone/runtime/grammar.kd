@@ -1,0 +1,141 @@
+pkg kudac
+
+// Bundle rebuilds generate this table from grammar/kuda.rules in Kuda.
+func cli_builtin_grammar() -> []u8 {
+    return @embed_bytes("grammar/kuda.gtsv3raw")
+}
+
+// Parse each unit independently first. A missing delimiter or a second
+// package cannot be repaired by an unrelated file later in the directory.
+// The grammar accepts repeated package and import clauses, so the final
+// pass sees all sibling declarations and uses the ordinary symbol table.
+func CheckPackage(cmd: str, raw: []u8, names: []str, ends: []usize, json: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let blob = cli_builtin_grammar()
+    if gtsv3_load(blob) != 0 { return cli_report(json,"grammar",1,0) }
+    ast_init_syms(blob)
+    let packageSym = ast_find_sym(blob,"pkg_decl")
+    var start: usize = 0
+    var expected: [1024]u8
+    var size: usize = 0
+    for i in 0..names.len {
+        let unit = raw[start..ends[i]]
+        start = ends[i]
+        let src = asi_normalize(unit)
+        if asi_overflow() { return cli_report(json,"asi",1,0) }
+        let pr = gtsv3_parse(blob,src)
+        if !pr.ok || pr.error_count != 0 {
+            eprintln("{} at byte {}",names[i],cli_offset(unit,src,g_error_offset))
+            return cli_report(json,"parse",1,0)
+        }
+        var found: usize = 0
+        var n: usize = 0
+        var depth: usize = 0
+        walk_begin(pr.root,0)
+        while walk_next() {
+            if walk_leaving {
+                if walk_depth == depth { depth = 0 }
+                continue
+            }
+            let sym = cst_sym[walk_node()] as u32
+            if sym == packageSym { found = found+1; depth = walk_depth; continue }
+            if depth == 0 || cst_kids_len[walk_node()] != 0 || sym == g_sym_comment { continue }
+            let off = walk_start() as usize
+            let bytes = src[off..off+(cst_size[walk_node()] as usize)]
+            let s = bytes.as_str()
+            if s == "pkg" || s == "module" || s == ";" { continue }
+            for j in 0..bytes.len {
+                if n == expected.len { return cli_report(json,"package name capacity",1,0) }
+                if i == 0 { expected[n] = bytes[j] }
+                else if n >= size || expected[n] != bytes[j] {
+                    eprintln("different package in {}",names[i])
+                    return cli_report(json,"package",1,0)
+                }
+                n = n+1
+            }
+        }
+        if i == 0 { size = n }
+        if walk_overflow || found != 1 || n == 0 || n != size {
+            eprintln("expected one matching package in {}",names[i])
+            return cli_report(json,"package",1,0)
+        }
+    }
+    for i in 0..names.len {
+        cli_unit_names[i] = names[i]
+        cli_unit_ends[i] = ends[i]
+    }
+    cli_unit_count = names.len
+    return cli_source(cmd,"native",json,blob,raw,"")
+}
+
+// Native builds pass the actual inputs, including local imports. In
+// standalone pkg mode, enumerate regular sources under the package root.
+// Keep the immutable lock check in cli_files ahead of either path.
+func TrackLock(present: bool) { cli_track_lock = present }
+
+func IncludeSource(path: str, data: []u8) -> bool {
+    cli_seen[0] = true
+    cli_uses[0] = cli_uses[0] | cli_source_caps(data)
+    return !cli_track_lock || cli_track_source(path,data)
+}
+
+func scan_package(dir: str) -> !u32 uses /fs:ro {
+    var queue: [256]str
+    var buf: [65536]u8
+    var next: usize = 0
+    var count: usize = 1
+    var base = dir
+    while base.len > 1 && base[base.len-1] == 47 { base = str.slice(base,0,base.len-1) }
+    let sub = cli_join(base,"/src","")
+    if sub == "" { return PKG_ERR_OVERFLOW }
+    queue[0] = base
+    if fs.exists(sub) { queue[0] = sub }
+    while next < count {
+        let folder = queue[next]
+        next = next+1
+        let bytes = fs.list(folder,buf)?
+        var i: usize = 0
+        while i < bytes {
+            if bytes-i < 20 { return PKG_ERR_PARSE }
+            let width = (buf[i+16] as usize)+(buf[i+17] as usize)*256
+            if width < 20 || width > bytes-i { return PKG_ERR_PARSE }
+            let kind = buf[i+18]
+            let start = i+19
+            i = i+width
+            if buf[start] == 46 { continue }
+            var end = start
+            while end < i && buf[end] != 0 { end = end+1 }
+            let name = buf[start..end].as_str()
+            if kind == 4 {
+                if count == queue.len { return PKG_ERR_OVERFLOW }
+                let child = cli_join(folder,"/",name)
+                let manifest = cli_join(child,"/kuda.toml","")
+                if child == "" || manifest == "" { return PKG_ERR_OVERFLOW }
+                if fs.exists(manifest) { continue }
+                queue[count] = child
+                count = count+1
+            } else if kind == 8 && name.ends_with(".kd") && !name.ends_with("_test.kd") {
+                let dirPrefix = cli_join(folder,"/","")
+                if dirPrefix == "" { return PKG_ERR_OVERFLOW }
+                let rc = cli_read_source(0,dirPrefix,name,"")?
+                if rc != PKG_OK { return rc }
+            } else if kind == 0 || (kind == 10 && name.ends_with(".kd")) {
+                return PKG_ERR_PARSE
+            }
+        }
+    }
+    return PKG_OK
+}
+
+func InspectManifest(path: str, dir: str, build: bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    cli_silent = build
+    let lock = cli_join(dir,"/kuda.lock","")
+    if lock == "" { return 2 }
+    if build && cli_track_lock != fs.exists(lock) { return 2 }
+    if !build {
+        cli_track_lock = fs.exists(lock)
+        let rc = scan_package(dir) ?? PKG_ERR_PARSE
+        if rc != PKG_OK { eprintln("KD{} cannot inspect {}",rc,dir); return 1 }
+    }
+    cli_root_scanned = true
+    return cli_pkg(path) ?? 2i32
+}
