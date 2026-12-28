@@ -1,0 +1,463 @@
+#!/usr/bin/env -S kuda run
+
+// Pure KudaScript reproducible static release packager for Linux amd64 and arm64 (zero-alloc).
+// Usage: kuda run scripts/release_stage0.kd [-- <output-directory>]
+
+var g_emitOut: [4194304]u8
+var g_emitLen: usize = 0
+
+func j2(dst: []mut u8, a: str, b: str) -> str {
+    var n: usize = 0
+    var i: usize = 0
+    while i < a.len && n < dst.len { dst[n] = a[i]; n = n + 1; i = i + 1 }
+    i = 0
+    while i < b.len && n < dst.len { dst[n] = b[i]; n = n + 1; i = i + 1 }
+    return str.from_bytes(dst[0..n])
+}
+
+func j3(dst: []mut u8, a: str, b: str, c: str) -> str {
+    var n: usize = 0
+    var i: usize = 0
+    while i < a.len && n < dst.len { dst[n] = a[i]; n = n + 1; i = i + 1 }
+    i = 0
+    while i < b.len && n < dst.len { dst[n] = b[i]; n = n + 1; i = i + 1 }
+    i = 0
+    while i < c.len && n < dst.len { dst[n] = c[i]; n = n + 1; i = i + 1 }
+    return str.from_bytes(dst[0..n])
+}
+
+func bufPut(dst: []mut u8, pos: &mut usize, s: str) -> void {
+    var i: usize = 0
+    while i < s.len && *pos < dst.len {
+        dst[*pos] = s[i]
+        *pos = *pos + 1
+        i = i + 1
+    }
+}
+
+func fail(msg: str) -> i32 uses /io/stderr:wo {
+    eprintln("kuda release: {}", msg)
+    return 1
+}
+
+func trimWS(s: str) -> str {
+    var st: usize = 0
+    var en: usize = s.len
+    while st < en && (s[st] == 32u8 || s[st] == 9u8 || s[st] == 10u8 || s[st] == 13u8) { st = st + 1 }
+    while en > st && (s[en - 1] == 32u8 || s[en - 1] == 9u8 || s[en - 1] == 10u8 || s[en - 1] == 13u8) { en = en - 1 }
+    return str.slice(s, st, en)
+}
+
+func runOut(bin: str, args: []str, out: []mut u8, outLen: &mut usize, timeoutMs: i32) -> i32 uses /proc:exec {
+    let res = proc.run(bin, args, b"", out, outLen, timeoutMs)
+    if res.err != 0 { return res.err }
+    return res.val
+}
+
+func runStdin(bin: str, args: []str, stdin: []u8, out: []mut u8, outLen: &mut usize, timeoutMs: i32) -> i32 uses /proc:exec {
+    let res = proc.run(bin, args, stdin, out, outLen, timeoutMs)
+    if res.err != 0 { return res.err }
+    return res.val
+}
+
+func checkStaticArch(path: str, arch: str, label: str) -> bool uses /proc:exec, /io/stderr:wo {
+    var out: [65536]u8
+    var outLen: usize = 0
+    var args: [3]str = ["readelf", "-lhWd", path]
+    if runOut("/usr/bin/env", args[..], out[..], &mut outLen, 30000) != 0 {
+        eprintln("kuda release: readelf failed on {}", path)
+        return false
+    }
+    let text = str.from_bytes(out[0..outLen])
+    if str.contains(text, "INTERP") || str.contains(text, "NEEDED") {
+        eprintln("kuda release: {} {} needs a shared library", arch, label)
+        return false
+    }
+    if arch == "amd64" && !str.contains(text, "X86-64") {
+        eprintln("kuda release: wrong architecture for {} {}", arch, label)
+        return false
+    }
+    if arch == "arm64" && !str.contains(text, "AArch64") {
+        eprintln("kuda release: wrong architecture for {} {}", arch, label)
+        return false
+    }
+    return true
+}
+
+func parseVersion(buf: []mut u8) -> str uses /fs:ro {
+    arena a(65536) {
+        let data = fs.read_file(a, "cmd/kuda/main.go") ?? b""
+        let text = str.from_bytes(data)
+        let needle = "const kudaVersion = \""
+        var i: usize = 0
+        while i + needle.len < text.len {
+            if str.slice(text, i, i + needle.len) == needle {
+                let st = i + needle.len
+                var en = st
+                while en < text.len && text[en] != 34u8 { en = en + 1 }
+                let n = en - st
+                if n > buf.len { return "" }
+                var j: usize = 0
+                while j < n { buf[j] = data[st + j]; j = j + 1 }
+                return str.from_bytes(buf[0..n])
+            }
+            i = i + 1
+        }
+    }
+    return ""
+}
+
+func sha256File(path: str, out: []mut u8) -> str uses /proc:exec {
+    var outLen: usize = 0
+    var args: [2]str = ["sha256sum", path]
+    if runOut("/usr/bin/env", args[..], out, &mut outLen, 60000) != 0 || outLen < 64 {
+        return ""
+    }
+    return str.from_bytes(out[0..64])
+}
+
+func writeChecksums(root: str) -> bool uses /proc:exec, /fs:rw {
+    var out: [131072]u8
+    var outLen: usize = 0
+    var fargs: [6]str = ["find", root, "-type", "f", "-printf", "%P\n"]
+    if runOut("/usr/bin/env", fargs[..], out[..], &mut outLen, 60000) != 0 { return false }
+    var sorted: [131072]u8
+    var slen: usize = 0
+    var sargs: [2]str = ["LC_ALL=C", "sort"]
+    if runStdin("/usr/bin/env", sargs[..], out[0..outLen], sorted[..], &mut slen, 60000) != 0 { return false }
+    var manBuf: [65536]u8
+    var manPos: usize = 0
+    var st: usize = 0
+    var i: usize = 0
+    while i <= slen {
+        if i == slen || sorted[i] == 10u8 {
+            if i > st {
+                let rel = str.from_bytes(sorted[st..i])
+                if rel != "SHA256SUMS" {
+                    var fpBuf: [512]u8; var hb: [4096]u8
+                    let h = sha256File(j3(fpBuf[..], root, "/", rel), hb[..])
+                    if h.len != 64 { return false }
+                    bufPut(manBuf[..], &mut manPos, h)
+                    bufPut(manBuf[..], &mut manPos, "  ")
+                    bufPut(manBuf[..], &mut manPos, rel)
+                    bufPut(manBuf[..], &mut manPos, "\n")
+                }
+            }
+            st = i + 1
+        }
+        i = i + 1
+    }
+    var spBuf: [512]u8
+    let _w = fs.write_file(j2(spBuf[..], root, "/SHA256SUMS"), manBuf[0..manPos])
+    return true
+}
+
+func cleanup(work: str) -> void uses /proc:exec {
+    var out: [1024]u8
+    var outLen: usize = 0
+    var rmArgs: [3]str = ["-rf", "--", work]
+    let _ = runOut("/bin/rm", rmArgs[..], out[..], &mut outLen, 30000)
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var dest = "dist"
+    if os.argc() > 2 { return fail("usage: release_stage0.kd [output-directory]") }
+    if os.argc() == 2 { dest = os.argv(1) }
+
+    var buf: [65536]u8
+    var blen: usize = 0
+
+    var stArgs: [3]str = ["git", "status", "--porcelain"]
+    if runOut("/usr/bin/env", stArgs[..], buf[..], &mut blen, 30000) != 0 || blen > 0 {
+        return fail("commit the inputs before packaging a release")
+    }
+
+    var revBuf: [128]u8; var revLen: usize = 0
+    var revArgs: [4]str = ["git", "rev-parse", "--verify", "HEAD"]
+    if runOut("/usr/bin/env", revArgs[..], revBuf[..], &mut revLen, 30000) != 0 {
+        return fail("cannot read HEAD revision")
+    }
+    let revision = trimWS(str.from_bytes(revBuf[0..revLen]))
+
+    var epBuf: [128]u8; var epLen: usize = 0
+    var epArgs: [4]str = ["git", "log", "-1", "--format=%ct"]
+    if runOut("/usr/bin/env", epArgs[..], epBuf[..], &mut epLen, 30000) != 0 {
+        return fail("cannot read HEAD timestamp")
+    }
+    let epoch = trimWS(str.from_bytes(epBuf[0..epLen]))
+
+    var vbuf: [128]u8
+    let version = parseVersion(vbuf[..])
+    if version.len == 0 { return fail("could not determine the Kuda version") }
+
+    blen = 0
+    var osArgs: [3]str = ["go", "env", "GOHOSTOS"]
+    if runOut("/usr/bin/env", osArgs[..], buf[..], &mut blen, 30000) != 0 ||
+       trimWS(str.from_bytes(buf[0..blen])) != "linux" {
+        return fail("use a Linux release builder")
+    }
+
+    var hostBuf: [64]u8; var hostLen: usize = 0
+    var archArgs: [3]str = ["go", "env", "GOHOSTARCH"]
+    if runOut("/usr/bin/env", archArgs[..], hostBuf[..], &mut hostLen, 30000) != 0 {
+        return fail("cannot read GOHOSTARCH")
+    }
+    let host = trimWS(str.from_bytes(hostBuf[0..hostLen]))
+    if host != "amd64" && host != "arm64" { return fail("expected amd64 or arm64 builder") }
+    var other = "arm64"
+    if host == "arm64" { other = "amd64" }
+
+    var gvBuf: [128]u8; var gvLen: usize = 0
+    var gvArgs: [3]str = ["go", "env", "GOVERSION"]
+    let _ = runOut("/usr/bin/env", gvArgs[..], gvBuf[..], &mut gvLen, 30000)
+    let goVersion = trimWS(str.from_bytes(gvBuf[0..gvLen]))
+
+    var workBuf: [256]u8; var workLen: usize = 0
+    var mkTmp: [3]str = ["mktemp", "-d", "/tmp/kuda-release.XXXXXXXX"]
+    if runOut("/usr/bin/env", mkTmp[..], workBuf[..], &mut workLen, 30000) != 0 {
+        return fail("cannot create temp dir")
+    }
+    let work = trimWS(str.from_bytes(workBuf[0..workLen]))
+
+    var chkDirBuf: [512]u8; var outDirBuf: [512]u8
+    let checkDir = j2(chkDirBuf[..], work, "/check")
+    let outDir = j2(outDirBuf[..], work, "/out")
+    var mkBase: [4]str = ["-p", dest, checkDir, outDir]
+    if runOut("/bin/mkdir", mkBase[..], buf[..], &mut blen, 30000) != 0 {
+        cleanup(work)
+        return fail("cannot create output dirs")
+    }
+
+    var homeEnvBuf: [512]u8; var tmpEnvBuf: [512]u8
+    let homeEnv = j2(homeEnvBuf[..], "HOME=", checkDir)
+    let tmpEnv = j2(tmpEnvBuf[..], "TMPDIR=", checkDir)
+
+    var hostNameBuf: [256]u8; var hostPos: usize = 0
+    bufPut(hostNameBuf[..], &mut hostPos, "kuda-v")
+    bufPut(hostNameBuf[..], &mut hostPos, version)
+    bufPut(hostNameBuf[..], &mut hostPos, "-linux-")
+    bufPut(hostNameBuf[..], &mut hostPos, host)
+    let hostName = str.from_bytes(hostNameBuf[0..hostPos])
+    var hostCliBuf: [512]u8; var hostCliPos: usize = 0
+    bufPut(hostCliBuf[..], &mut hostCliPos, work)
+    bufPut(hostCliBuf[..], &mut hostCliPos, "/")
+    bufPut(hostCliBuf[..], &mut hostCliPos, hostName)
+    bufPut(hostCliBuf[..], &mut hostCliPos, "/bin/kuda")
+    let hostCli = str.from_bytes(hostCliBuf[0..hostCliPos])
+
+    var driverPathBuf: [512]u8
+    let driverPath = j2(driverPathBuf[..], work, "/driver.kd")
+
+    var ldBuf: [256]u8
+    let ldflags = j2(ldBuf[..], "-ldflags=-s -w -X main.releaseRevision=", revision)
+    var mtimeBuf: [128]u8
+    let mtimeFlag = j2(mtimeBuf[..], "--mtime=@", epoch)
+
+    var arches: [2]str = [host, other]
+    var ai: usize = 0
+    while ai < 2 {
+        let arch = arches[ai]
+        var nameBuf: [256]u8; var namePos: usize = 0
+        bufPut(nameBuf[..], &mut namePos, "kuda-v")
+        bufPut(nameBuf[..], &mut namePos, version)
+        bufPut(nameBuf[..], &mut namePos, "-linux-")
+        bufPut(nameBuf[..], &mut namePos, arch)
+        let name = str.from_bytes(nameBuf[0..namePos])
+
+        var rootBuf: [512]u8; var binBuf: [512]u8; var shareBuf: [512]u8; var exBuf: [512]u8
+        let root = j3(rootBuf[..], work, "/", name)
+        let binDir = j2(binBuf[..], root, "/bin")
+        let shareDir = j2(shareBuf[..], root, "/share/kuda")
+        let exDir = j2(exBuf[..], root, "/examples")
+        var mkRoot: [4]str = ["-p", binDir, shareDir, exDir]
+        if runOut("/bin/mkdir", mkRoot[..], buf[..], &mut blen, 30000) != 0 {
+            cleanup(work)
+            return fail("cannot create root dir")
+        }
+
+        var compBuf: [512]u8; var gaBuf: [64]u8
+        let compiler = j2(compBuf[..], binDir, "/kuda")
+        let goArchEnv = j2(gaBuf[..], "GOARCH=", arch)
+        var bargs: [16]str = [
+            "GOWORK=off", "CGO_ENABLED=0", "GOOS=linux", goArchEnv,
+            "GOAMD64=v1", "GOARM64=v8.0",
+            "go", "build", "-mod=readonly", "-buildvcs=true", "-trimpath",
+            "-tags=kuda_static", ldflags, "-o", compiler, "./cmd/kuda",
+        ]
+        blen = 0
+        if runOut("/usr/bin/env", bargs[..], buf[..], &mut blen, 300000) != 0 {
+            eprintln("{}", str.from_bytes(buf[0..blen]))
+            cleanup(work)
+            eprintln("kuda release: go build failed for {}", arch)
+            return 1
+        }
+        if !checkStaticArch(compiler, arch, "compiler") { cleanup(work); return 1 }
+
+        if arch == host {
+            g_emitLen = 0
+            var fullEmit: [7]str = ["-i", homeEnv, tmpEnv, "PATH=", hostCli, "bootstrap", "--emit-kudac"]
+            if runOut("/usr/bin/env", fullEmit[..], g_emitOut[..], &mut g_emitLen, 120000) != 0 || g_emitLen == 0 {
+                cleanup(work)
+                return fail("emit-kudac failed")
+            }
+            let _wd = fs.write_file(driverPath, g_emitOut[0..g_emitLen])
+        }
+
+        var drvBuf: [512]u8; var platBuf: [64]u8
+        let driver = j2(drvBuf[..], binDir, "/kudac")
+        let platFlag = j2(platBuf[..], "--platform=linux/", arch)
+        var drvBuild: [12]str = [
+            "-i", homeEnv, tmpEnv, "PATH=",
+            hostCli, "build", "--target=native", platFlag,
+            "--attest", "-o", driver, "-",
+        ]
+        blen = 0
+        if runStdin("/usr/bin/env", drvBuild[..], g_emitOut[0..g_emitLen], buf[..], &mut blen, 180000) != 0 {
+            eprintln("{}", str.from_bytes(buf[0..blen]))
+            cleanup(work)
+            eprintln("kuda release: kudac native build failed for {}", arch)
+            return 1
+        }
+        var slsaBuf: [512]u8; var sbomBuf: [512]u8
+        let slsa = j2(slsaBuf[..], driver, ".slsa.json")
+        let sbom = j2(sbomBuf[..], driver, ".cdx.json")
+        var vrArgs: [10]str = ["-i", homeEnv, tmpEnv, "PATH=", hostCli, "verify-receipt", driver, slsa, "--sbom", sbom]
+        blen = 0
+        if runOut("/usr/bin/env", vrArgs[..], buf[..], &mut blen, 60000) != 0 {
+            eprintln("{}", str.from_bytes(buf[0..blen]))
+            cleanup(work)
+            eprintln("kuda release: verify-receipt failed for {}", arch)
+            return 1
+        }
+        if !checkStaticArch(driver, arch, "kudac") { cleanup(work); return 1 }
+
+        var metaBuf: [512]u8; var metaPos: usize = 0
+        bufPut(metaBuf[..], &mut metaPos, "version ")
+        bufPut(metaBuf[..], &mut metaPos, version)
+        bufPut(metaBuf[..], &mut metaPos, "\nrevision ")
+        bufPut(metaBuf[..], &mut metaPos, revision)
+        bufPut(metaBuf[..], &mut metaPos, "\ntoolchain ")
+        bufPut(metaBuf[..], &mut metaPos, goVersion)
+        bufPut(metaBuf[..], &mut metaPos, "\n")
+        var bPathBuf: [512]u8; var lPathBuf: [512]u8; var rPathBuf: [512]u8
+        let _wm = fs.write_file(j2(bPathBuf[..], root, "/BUILD"), metaBuf[0..metaPos])
+        var cpLic: [2]str = ["LICENSE", j2(lPathBuf[..], root, "/LICENSE")]
+        let _ = runOut("/bin/cp", cpLic[..], buf[..], &mut blen, 30000)
+        var cpRead: [2]str = ["docs/NATIVE.md", j2(rPathBuf[..], root, "/README.md")]
+        let _ = runOut("/bin/cp", cpRead[..], buf[..], &mut blen, 30000)
+
+        var stTarBuf: [512]u8
+        let shareTar = j2(stTarBuf[..], work, "/share.tar")
+        var fullShare: [10]str = [
+            "git", "archive", "-o", shareTar, revision, "--",
+            "stdlib/*.kd", "x/*.kd", "kudac/*.kd", "grammar/kuda.bin",
+        ]
+        if runOut("/usr/bin/env", fullShare[..], buf[..], &mut blen, 60000) != 0 {
+            cleanup(work); return fail("git archive share failed")
+        }
+        var exShare: [5]str = ["tar", "-xf", shareTar, "-C", shareDir]
+        if runOut("/usr/bin/env", exShare[..], buf[..], &mut blen, 60000) != 0 {
+            cleanup(work); return fail("extract share failed")
+        }
+
+        var exTarBuf: [512]u8
+        let exTar = j2(exTarBuf[..], work, "/examples.tar")
+        var fullEx: [13]str = [
+            "git", "archive", "-o", exTar, revision, "--",
+            "examples/hello_cell.kd", "examples/wc_script.kd", "examples/native_kernel/main.kd",
+            "examples/kdgrep/main.kd", "examples/kdgrep/kuda.toml",
+            "examples/workspace_demo/*.kd", "examples/workspace_demo/kuda.toml",
+        ]
+        if runOut("/usr/bin/env", fullEx[..], buf[..], &mut blen, 60000) != 0 {
+            cleanup(work); return fail("git archive examples failed")
+        }
+        var unEx: [5]str = ["tar", "-xf", exTar, "-C", root]
+        if runOut("/usr/bin/env", unEx[..], buf[..], &mut blen, 60000) != 0 {
+            cleanup(work); return fail("extract examples failed")
+        }
+
+        if !writeChecksums(root) { cleanup(work); return fail("checksum generation failed") }
+
+        var otBuf: [512]u8
+        let outTar = j3(otBuf[..], outDir, "/", name)
+        var tarPathBuf: [512]u8
+        let tarPath = j2(tarPathBuf[..], outTar, ".tar")
+        var packArgs: [13]str = [
+            "tar", "--format=gnu", "--sort=name", mtimeFlag,
+            "--owner=0", "--group=0", "--numeric-owner",
+            "--mode=u+rwX,go+rX,go-w",
+            "-C", work, "-cf", tarPath, name,
+        ]
+        if runOut("/usr/bin/env", packArgs[..], buf[..], &mut blen, 120000) != 0 {
+            cleanup(work); return fail("tar failed")
+        }
+        var gzArgs: [4]str = ["gzip", "-n", "-9", tarPath]
+        if runOut("/usr/bin/env", gzArgs[..], buf[..], &mut blen, 120000) != 0 {
+            cleanup(work); return fail("gzip failed")
+        }
+        var tgzBuf: [512]u8; var shaPathBuf: [512]u8; var hbuf: [4096]u8
+        let tgz = j2(tgzBuf[..], tarPath, ".gz")
+        let h = sha256File(tgz, hbuf[..])
+        if h.len != 64 { cleanup(work); return fail("sha256sum failed") }
+        var sumLine: [512]u8; var sumPos: usize = 0
+        bufPut(sumLine[..], &mut sumPos, h)
+        bufPut(sumLine[..], &mut sumPos, "  ")
+        bufPut(sumLine[..], &mut sumPos, name)
+        bufPut(sumLine[..], &mut sumPos, ".tar.gz\n")
+        let shaFile = j2(shaPathBuf[..], tgz, ".sha256")
+        let _ws = fs.write_file(shaFile, sumLine[0..sumPos])
+
+        var unTgz: [5]str = ["tar", "-xzf", tgz, "-C", checkDir]
+        if runOut("/usr/bin/env", unTgz[..], buf[..], &mut blen, 60000) != 0 {
+            cleanup(work); return fail("unpack verify failed")
+        }
+
+        var d1Buf: [512]u8; var d2Buf: [512]u8
+        let dstTgz = j3(d1Buf[..], dest, "/", name)
+        var dstTgzFull: [512]u8; var dstShaFull: [512]u8
+        var mv1: [2]str = [tgz, j2(dstTgzFull[..], dstTgz, ".tar.gz")]
+        var mv2: [2]str = [shaFile, j2(dstShaFull[..], dstTgz, ".tar.gz.sha256")]
+        let _ = d2Buf
+        if runOut("/bin/cp", mv1[..], buf[..], &mut blen, 60000) != 0 ||
+           runOut("/bin/cp", mv2[..], buf[..], &mut blen, 30000) != 0 {
+            cleanup(work); return fail("copy output failed")
+        }
+        ai = ai + 1
+    }
+
+    var unpBuf: [512]u8; var ukBuf: [512]u8; var ucBuf: [512]u8
+    let unpack = j3(unpBuf[..], checkDir, "/", hostName)
+    let uKuda = j2(ukBuf[..], unpack, "/bin/kuda")
+    let uKudac = j2(ucBuf[..], unpack, "/bin/kudac")
+
+    var hcBuf: [512]u8
+    var chkArgs: [8]str = ["-i", homeEnv, tmpEnv, "PATH=", uKudac, "check", "--json", j2(hcBuf[..], unpack, "/examples/hello_cell.kd")]
+    if runOut("/usr/bin/env", chkArgs[..], buf[..], &mut blen, 60000) != 0 {
+        cleanup(work); return fail("unpacked kudac check failed")
+    }
+    var verArgs: [6]str = ["-i", homeEnv, tmpEnv, "PATH=", uKuda, "version"]
+    blen = 0
+    var expRevBuf: [128]u8
+    if runOut("/usr/bin/env", verArgs[..], buf[..], &mut blen, 30000) != 0 ||
+       !str.contains(str.from_bytes(buf[0..blen]), j2(expRevBuf[..], "revision ", revision)) {
+        cleanup(work); return fail("unpacked kuda version mismatch")
+    }
+    var nkBuf: [512]u8; var pkBuf: [512]u8; var pfBuf: [64]u8
+    let pureKernel = j2(pkBuf[..], checkDir, "/pure-kernel")
+    var natArgs: [10]str = [
+        "-i", homeEnv, tmpEnv, "PATH=", uKudac, "build", "--target=native",
+        j2(pfBuf[..], "--platform=linux/", host),
+        j2(nkBuf[..], unpack, "/examples/native_kernel/main.kd"), pureKernel,
+    ]
+    if runOut("/usr/bin/env", natArgs[..], buf[..], &mut blen, 60000) != 0 {
+        cleanup(work); return fail("unpacked kudac native build failed")
+    }
+    var runPure: [3]str = ["-i", "PATH=", pureKernel]
+    if runOut("/usr/bin/env", runPure[..], buf[..], &mut blen, 30000) != 0 {
+        cleanup(work); return fail("unpacked pure-kernel execution failed")
+    }
+
+    cleanup(work)
+    println("Packaged Kuda {} ({}) for Linux amd64 and arm64 in {}", version, revision, dest)
+    return 0
+}
