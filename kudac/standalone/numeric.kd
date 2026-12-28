@@ -1,7 +1,5 @@
 pkg main
 
-import std.text
-
 func priority(s: str) -> usize {
     if s == "||" { return 2 }
     if s == "&&" { return 3 }
@@ -39,56 +37,32 @@ func fpOut(t: usize) {
     raw(b"\x0f\x7e\xc0")
 }
 func prefix(t: usize) { if t == F64 { byte(242) } else { byte(243) } }
-// SSE2 has signed conversions only. Shift the upper half of the range
-// down by 2^63 before truncation, then restore the high bit. Subtraction
-// is exact for a finite input between 2^63 and 2^64.
-func amdFloatToWord(from: usize) {
-    fpIn(from)
-    if from == F64 {
-        raw(b"\x48\xb8")
-        int64(0x43e0000000000000)
-        raw(b"\x66\x48\x0f\x6e\xc8\x66")
-    } else {
-        byte(0xb8)
-        int32(0x5f000000)
-        raw(b"\x66\x0f\x6e\xc8")
-    }
-    raw(b"\x0f\x2e\xc1")
-    let small = jump(2)
-    prefix(from)
-    raw(b"\x0f\x5c\xc1")
-    prefix(from)
-    raw(b"\x48\x0f\x2c\xc0\x48\x0f\xba\xf8\x3f")
-    let end = jump(0)
-    here(small)
-    prefix(from)
-    raw(b"\x48\x0f\x2c\xc0")
-    here(end)
-}
-func amdWordToFloat(to: usize) {
-    raw(b"\x48\x85\xc0")
-    let small = jump(9)
-    // Round the half to odd before the one floating-point rounding.
-    // Dropping the low bit instead would round just-above-halfway inputs down.
-    raw(b"\x48\xd1\xe8\x73\x04\x48\x83\xc8\x01")
-    prefix(to)
+// rax as an unsigned number to xmm0. cvtsi2sd reads rax as a signed number, so
+// a value from 2^63 is halved first, with its lowest bit kept for the
+// rounding, and the result is doubled.
+func unsignedIn(t: usize) {
+    raw(b"\x48\x85\xc0\x78\x07")
+    prefix(t)
+    raw(b"\x48\x0f\x2a\xc0\xeb\x2c\x66\x48\x0f\x6e\xc8\x83\xe0\x01\x66\x48\x0f\x6e\xc0\x66\x48\x0f\x7e\xc8\x48\xd1\xe8\x66\x48\x0f\x6e\xc8\x66\x0f\xeb\xc8\x66\x48\x0f\x7e\xc8")
+    prefix(t)
     raw(b"\x48\x0f\x2a\xc0")
-    prefix(to)
+    prefix(t)
     raw(b"\x0f\x58\xc0")
-    let end = jump(0)
-    here(small)
-    prefix(to)
-    raw(b"\x48\x0f\x2a\xc0")
-    here(end)
-    fpOut(to)
+}
+// xmm0 to rax as an unsigned number. cvttsd2si gives a signed number, so a
+// value from 2^63 has 2^63 taken from it first and bit 63 set after. A value
+// below zero, a value from 2^64 and a NaN give what the signed conversion gives.
+func unsignedOut(t: usize) {
+    if t == F64 { raw(b"\x48\xb8\x00\x00\x00\x00\x00\x00\xe0\x43\x66\x48\x0f\x6e\xc8\x66\x0f\x2e\xc1\x73\x07\xf2\x48\x0f\x2c\xc0\xeb\x0e\xf2\x0f\x5c\xc1\xf2\x48\x0f\x2c\xc0") }
+    else { raw(b"\xb8\x00\x00\x00\x5f\x66\x0f\x6e\xc8\x0f\x2e\xc1\x73\x07\xf3\x48\x0f\x2c\xc0\xeb\x0e\xf3\x0f\x5c\xc1\xf3\x48\x0f\x2c\xc0") }
+    raw(b"\x48\x0f\xba\xe8\x3f")
 }
 func convert(from: usize, to: usize) {
     if from == to || to == 0 { return }
     if arm64 { armConvert(from,to); return }
-    if floating(from) && to == U64 { amdFloatToWord(from); return }
-    if from == U64 && floating(to) { amdWordToFloat(to); return }
     if floating(from) {
         fpIn(from)
+        if to == U64 { unsignedOut(from); return }
         prefix(from)
         if floating(to) {
             raw(b"\x0f\x5a\xc0")
@@ -98,47 +72,90 @@ func convert(from: usize, to: usize) {
             narrow(to)
         }
     } else if floating(to) {
-        prefix(to)
-        raw(b"\x48\x0f\x2a\xc0")
+        if from == U64 { unsignedIn(to) }
+        else {
+            prefix(to)
+            raw(b"\x48\x0f\x2a\xc0")
+        }
         fpOut(to)
     } else { narrow(to) }
 }
-// Use the standard decimal reader before the significand or exponent
-// can overflow integer arithmetic. It accepts the full binary64 range.
-func decimalBits(spelling: str, t: usize) -> usize {
-    let data = spelling.bytes()
-    var end = data.len
-    if spelling.ends_with("f32") || spelling.ends_with("f64") { end = end-3 }
-    var digits: [1024]u8
-    var size: usize = 0
-    for i in 0..end {
-        if data[i] == 95 { continue }
-        if size == digits.len { problem("KD1001 floating literal too long") }
-        digits[size] = data[i]
-        size = size+1
+// The highest whole number that a literal of type t can be. A minus sign
+// directly before the literal lets a signed type reach its lowest value.
+func literalLimit(t: usize, negated: bool) -> usize {
+    var limit: usize = 18446744073709551615u64
+    if t == Byte { limit = 255 }
+    if t == U16 { limit = 65535 }
+    if t == U32 { limit = 4294967295 }
+    if t == I8 { limit = 127 }
+    if t == I16 { limit = 32767 }
+    if t == I32 { limit = 2147483647 }
+    if t == I64 { limit = 9223372036854775807 }
+    if negated && signed(t) { limit = limit+1 }
+    return limit
+}
+func literalFits(n: usize, t: usize, negated: bool) -> bool {
+    if negated && !signed(t) { return n == 0 }
+    return n <= literalLimit(t,negated)
+}
+// Refuse the whole-number literal at token at when type t cannot hold it.
+func fitLiteral(at: usize, text: str, n: usize, t: usize, negated: bool) {
+    if literalFits(n,t,negated) { return }
+    if negated && !signed(t) { errorAt(at,join("KD2004 integer literal -",text,join(" underflows unsigned type ",typeName(t),""))) }
+    else if negated { errorAt(at,join("KD2004 integer literal -",text,join(" overflows type ",typeName(t),""))) }
+    else { errorAt(at,join("KD2004 integer literal ",text,join(" overflows type ",typeName(t),""))) }
+}
+// The first value of an integer package variable must be a value of its type.
+// val holds a value below zero as the u64 that it wraps to.
+func fitInitial(d: usize, t: usize, val: usize) {
+    if !integer(t) || t == Bool { return }
+    var at = decls[d].initial
+    let minus = tokens[at].word == "-"
+    if minus { at = at+1 }
+    if tokens[at].kind == 2 && mark(at+1) != "+" && mark(at+1) != "-" {
+        var n = val
+        if minus { n = 0-val }
+        fitLiteral(at,tokens[at].word,n,t,minus)
+        return
     }
-    match text.ParseFloat(digits[0..size]) {
-        Result.Ok(v) => {
-            if t == F64 { return math.f64_bits(v) }
-            return math.f32_bits(v as f32) as usize
-        }
-        _ => { problem("KD1001 invalid floating literal") }
-    }
-    return 0
+    // A name, or a sum of numbers. A sum for a 64-bit type can pass through
+    // 2^63, so only the narrower types are judged.
+    if types[t].size == 8 { return }
+    let limit = literalLimit(t,false)
+    if val <= limit || (signed(t) && val >= 0-(limit+1)) { return }
+    errorAt(at,join("KD2004 this first value overflows type ",typeName(t),""))
 }
 func numeric(want: usize) -> usize {
-    let n = number(word())
+    let at = pos
+    let text = word()
+    let n = number(text)
     pos = pos+1
+    let negated = negatedAt == at
+    negatedAt = 0
     var t = literalType
     if t == 0 {
-        if decimalScale > 0 { t = F64 }
-        else if want >= Byte && want <= F64 { t = want }
+        if decimalScale > 0 {
+            if want == F32 { t = F32 } else { t = F64 }
+        } else if want >= Byte && want <= F64 { t = want }
         else { t = I64 }
+        // A whole number directly before `as` that the expected type cannot
+        // hold is a wide number, and the cast says what becomes of it.
+        if integer(t) && is("as") && !literalFits(n,t,negated) {
+            t = I64
+            if !literalFits(n,t,negated) { t = U64 }
+        }
     }
-    imm(n)
     if floating(t) {
-        if !floating(literalType) { convert(I64,t) }
-    } else { narrow(t) }
+        var bits: usize = 0
+        if decimalScale > 0 { bits = decimalBits(text,t,at) } else { bits = wholeBits(n,t,at,text) }
+        imm(bits)
+        if !stacked { settle() }
+        return t
+    }
+    if decimalScale > 0 { errorAt(at,join("KD2004 the literal ",text," is not a whole number")) }
+    fitLiteral(at,text,n,t,negated)
+    imm(n)
+    narrow(t)
     return t
 }
 // Descriptors in the first two registers. The zero flag is set when the

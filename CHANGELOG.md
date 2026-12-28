@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The self-hosted compiler rejects a number literal that its type cannot hold. Such a program used to build and run with another number.
+  - `KD2004` reports a whole-number literal outside the range of its type, such as `let v: u8 = 300` (it was 44) or `let v: i32 = 4000000000`, and a negative literal for an unsigned type. A literal without a suffix and without an expected type is an `i64`. The first value of a package variable is checked in the same way.
+  - `KD2401` reports a whole-number literal above the range of `u64` (it wrapped), and a float literal that is above the range of its type or so small that it rounds to zero.
+  - A cast takes an operand of any type. `300 as u8` is still 44 and `-1 as u64` is still the highest `u64`. An expression in parentheses directly before `as` no longer takes the type that the cast gives: `(1000 / 4) as u8` is 250, and it was 58.
+  - A program with such a literal needs an edit: write a value of the type, add a suffix such as `300u16`, or cast.
 - `kuda check` and `kuda verify` in the self-hosted compiler give the verdict of `kuda build`. After the checker passes, they check the imported packages and compile the program in memory, without writing a file. Many programs used to pass `kuda check` and stop `kuda build`, for example with a misuse of an imported function or an undefined variable. See "What `check` compiles" in `kudac/standalone/README.md`.
   - `kuda check file.kd` does the same when the file declares `func main`. Any other single file is read by the checker only.
   - A package without `func main` passes `kuda check` when each of its functions compiles. `kuda build` still needs a `main`.
@@ -137,6 +142,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Float literals in the self-hosted compiler are the nearest value of their type. The compiler now finds the bits while it builds, with whole-number arithmetic, and the program loads them. Before, the program divided the digits by a power of ten at run time.
+  - A literal with 17 or more significant digits could be one unit in the last place off: `1.7976931348623157` and `9007199254740993.0` were.
+  - A literal whose digits reach 2^63 was a wrong number, with no message: `9300000000000000000.0`, `1.5e-18` and `1.9082149292705877e-10`, which `std.math` uses.
+  - A decimal exponent above 18 was refused. Every exponent that the type holds is now accepted, so `IvF64Add`, `IvF64Sub` and `IvF64Mul` of `std.pqc` build.
+  - A literal in an `f32` place is rounded once, to `f32`, instead of to `f64` and then to `f32`.
+- `u64` values convert to and from `f64` and `f32` as unsigned numbers in the self-hosted compiler, on amd64 and arm64. A `u64` from 2^63 used to convert as a negative number, and a float from 2^63 gave 2^63. For 18,000,000,000,000,000,000, `((x as f64) / 2.0) as u64` gave 18,223,372,036,854,775,808 and now gives 9,000,000,000,000,000,000.
+- The self-hosted compiler builds binary literals such as `0b101`. It refused them with `KD2415`.
 - In programs built by the self-hosted compiler, `==` and `!=` on two slices compare every element. They used to compare as many bytes as the slices had elements, so two `[]u32` of four elements that differed in the second, third or last element were equal. Linux/amd64, Linux/arm64 and macOS programs had this fault. Slices of `u8` and `str` were not affected. See "Comparisons of slices and text" in `kudac/standalone/README.md`.
   - `kuda check` and `kuda build` refuse a slice or a `str` compared with a number, a `bool` or an array, and slices of two element types, with `KD2015`. These programs used to build and stop with a memory fault, or give a wrong answer.
   - Slices of structs, floats, arrays and slices have no `==` or `!=`, and the message says to compare the elements in a loop. They used to compare bytes.

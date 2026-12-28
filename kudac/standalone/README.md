@@ -485,6 +485,8 @@ function in a package.
 | KD2017 | A read of `.val` on an optional with no presence test in force. | Test `has_val`, `is_some()` or `is_none()` first, or use `??` or `unwrap_or`. |
 | KD2002 | A `{name}` field in a `print`, `println`, `eprint` or `eprintln` format that names nothing in scope. | Correct the name. |
 | KD3007 | A package variable that one `par` branch stores and another branch reads or stores, when a function that the branch calls makes either access. | Use `atomic` operations, send the state through a channel, or mark the variable `@guarded`. |
+| KD2004 | A whole-number literal that its type cannot hold, such as `let v: u8 = 300`, and a negative literal for an unsigned type. The program got the low bits, here 44. | Write a value of the type, give the literal a wider type, or cast it: `300 as u8`. |
+| KD2401 | A whole-number literal above the range of `u64`, and a float literal that its type cannot hold: one above the range, or one so small that it rounds to zero. | Write a value of the type. |
 
 For KD2016, a `while true` loop with no `break` does not reach the
 closing brace. A call to `os.exit`, `panic`, `abort` or `unreachable`
@@ -502,6 +504,29 @@ a wider signed type. The checker treats `usize` and `isize` as 64 bits.
 It applies the rule to initializers, assignments, arguments, record
 fields and returns when it knows both types. An unsuffixed literal takes
 the type of its context.
+
+For KD2004, the type of a literal is its suffix, or else the type that
+its place expects: the declared type, the parameter, or the other operand
+of an operator. With neither, a whole number is an `i64`. A minus sign
+directly before the literal lets a signed type reach its lowest value,
+so `let v: i8 = -128` is accepted and `-129` is not. A hexadecimal or
+binary literal follows the same ranges: `0xff` is not an `i8`. The first
+value of a package variable follows them too, also when it is a constant
+or a sum of numbers: `var v: u16 = 65000 + 536` is refused.
+
+A cast takes an operand of any type, so the type that the cast gives
+does not reach its operand. A literal directly before `as` that the
+expected type cannot hold is an `i64`, or a `u64` from 2^63, and the
+cast cuts it: `300 as u8` is 44 and `-1 as u64` is the highest `u64`.
+An expression in parentheses directly before `as` is compiled without
+an expected type, so `(1000 / 4) as u8` is 250 and
+`((300 as u16) >> 2) as u8` is 75. Before this rule the first was 58,
+because 1000 was cut to a `u8` before the division.
+
+For KD2401, a float literal is too small when it is above zero and
+rounds to zero: `1.0e-400` for `f64` and `1.0e-46` for `f32`. A literal
+that rounds to a value below the smallest normal number is accepted,
+for example `4.9e-324`.
 
 For KD2017, a presence test is in force in these places:
 
@@ -2403,13 +2428,9 @@ with that of the Go-based compiler.
 ```
 
 `std.pqc` has SHA3-256, SHAKE256 and the reductions and transforms of ML-KEM.
-Two things are different from the Go-based toolchain:
-
-- `IvF64Add`, `IvF64Sub` and `IvF64Mul` do not build. They need the literal
-  `1.0e-300`, and this compiler reads decimal exponents up to 18.
-- `@constant_time` has no effect in `check` and `build`. This compiler does not
-  verify that the machine code takes the same time for each secret. Do not rely
-  on it for secret keys.
+One thing is different from the Go-based toolchain: `@constant_time` has no
+effect in `check` and `build`. This compiler does not verify that the machine
+code takes the same time for each secret. Do not rely on it for secret keys.
 
 `std.space` gives positions, directions, transforms and colours a type that
 names their space, so a call that mixes two spaces does not build. Its suite
@@ -2613,9 +2634,19 @@ Infinity prints `inf` or `-inf`, a value that is not a number prints `nan`,
 and negative zero prints `0.000000`. A value of 2^63 or more prints every
 digit of its whole part.
 
-A float literal is computed as its digits divided by a power of ten. With
-more than 15 significant digits the result can differ from the nearest
-`f64` by one unit in the last place.
+A float literal is the nearest value of its type. When two values are
+equally near, it is the one whose last bit is 0. The compiler finds the bits
+with whole-number arithmetic while it builds, so the program does no
+arithmetic for a literal, and a program for amd64 holds the same bits as one
+for arm64. A literal in an `f32` place, such as `let x: f32 = 0.1`, is rounded
+once, to `f32`. The exponent can be any that the type holds:
+`1.7976931348623157e308` and `4.9e-324` are `f64` literals. Digits after the
+first 800 only say that the value is above the digits before them.
+
+A `u64` converts to `f64` and to `f32` as an unsigned number, and a float up
+to 2^64 converts to the `u64` below it. For a float below zero, a float of
+2^64 or more and a value that is not a number, the result of `as u64` is not
+fixed yet: it is not the same on amd64 and arm64.
 
 ## Size limits
 
