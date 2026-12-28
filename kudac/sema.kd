@@ -27,12 +27,19 @@ const SEMA_MODE_EXEC: u32 = 8
 const SEMA_USE_PROC: u32 = 16
 const SEMA_MODE_CTL: u32 = 15
 
-const SEMA_TBL_SIZE: u32 = 8192
-const SEMA_TBL_MASK: u32 = 8191
-const SEMA_MAX_SYMS: u32 = 4096
+// A declaration adds at most two names, so the symbol table cannot fill and
+// the hash table stays at most half full.
+const SEMA_TBL_SIZE: u32 = 131072
+const SEMA_MAX_SYMS: u32 = 65536
 const SEMA_MAX_DIAGS: u32 = 1024
-const SEMA_MAX_CAPS: u32 = 2048
-const SEMA_MAX_CALLS: u32 = 8192
+const SEMA_MAX_CAPS: u32 = 32768
+const SEMA_MAX_CALLS: u32 = 131072
+const SEMA_MAX_GLOBALS: u32 = 65536
+const SEMA_MAX_BOUND: u32 = 4096
+const SEMA_MAX_IMPORTS: u32 = 4096
+const SEMA_MAX_TUPLES: u32 = 16384
+const SEMA_MAX_DIMS: u32 = 16384
+const SEMA_MAX_POWERS: u32 = 524288
 const SEMA_MAX_STK: u32 = 4096
 
 struct SemaSummary {
@@ -52,36 +59,37 @@ struct SemaSummary {
 }
 
 // Open-addressed FNV-64a symbol table (0 = empty, else sym_idx + 1)
-var sema_ht: [8192]u32
+var sema_ht: [SEMA_TBL_SIZE]u32
+var sema_ht_size: u32 = 8192
 
 // Flat SoA symbol slab
-var sema_sym_kind: [4096]u32
-var sema_sym_ns: [4096]u32
-var sema_sym_decl: [4096]u32
-var sema_sym_name_st: [4096]u32
-var sema_sym_name_en: [4096]u32
-var sema_sym_flags: [4096]u32
-var sema_sym_uses_mask: [4096]u64
-var sema_sym_cap_start: [4096]u32
-var sema_sym_cap_count: [4096]u32
-var sema_sym_call_start: [4096]u32
-var sema_sym_call_count: [4096]u32
+var sema_sym_kind: [SEMA_MAX_SYMS]u32
+var sema_sym_ns: [SEMA_MAX_SYMS]u32
+var sema_sym_decl: [SEMA_MAX_SYMS]u32
+var sema_sym_name_st: [SEMA_MAX_SYMS]u32
+var sema_sym_name_en: [SEMA_MAX_SYMS]u32
+var sema_sym_flags: [SEMA_MAX_SYMS]u32
+var sema_sym_uses_mask: [SEMA_MAX_SYMS]u64
+var sema_sym_cap_start: [SEMA_MAX_SYMS]u32
+var sema_sym_cap_count: [SEMA_MAX_SYMS]u32
+var sema_sym_call_start: [SEMA_MAX_SYMS]u32
+var sema_sym_call_count: [SEMA_MAX_SYMS]u32
 var g_sema_sym_count: u32 = 0
 
 // Flat per-function `uses` capability entries (path span + lattice mode mask)
-var sema_cap_path_st: [2048]u32
-var sema_cap_path_en: [2048]u32
-var sema_cap_mode: [2048]u32
+var sema_cap_path_st: [SEMA_MAX_CAPS]u32
+var sema_cap_path_en: [SEMA_MAX_CAPS]u32
+var sema_cap_mode: [SEMA_MAX_CAPS]u32
 var g_sema_cap_count: u32 = 0
 
-var sema_file_uses: [4096]u32
-var sema_file_pos: [4096]u32
-var sema_seen: [4096]u32
-var sema_work: [4096]u32
+var sema_file_uses: [SEMA_MAX_SYMS]u32
+var sema_file_pos: [SEMA_MAX_SYMS]u32
+var sema_seen: [SEMA_MAX_SYMS]u32
+var sema_work: [SEMA_MAX_SYMS]u32
 
 // Flat call-graph edges (caller sym_idx -> callee sym_idx)
-var sema_call_callee: [8192]u32
-var sema_call_byte: [8192]u32
+var sema_call_callee: [SEMA_MAX_CALLS]u32
+var sema_call_byte: [SEMA_MAX_CALLS]u32
 var g_sema_call_count: u32 = 0
 
 // Flat structured diagnostic slab
@@ -92,8 +100,8 @@ var sema_diag_decl: [1024]u32
 var g_sema_diag_count: u32 = 0
 
 // Per-decl -> value symbol index map (for call-graph traversal)
-var sema_type_arity: [4096]u32
-var sema_decl_sym: [4096]u32
+var sema_type_arity: [AST_MAX_DECLS]u32
+var sema_decl_sym: [AST_MAX_DECLS]u32
 
 // Static iterative CST traversal stack
 var sema_stk_nd: [4096]u32
@@ -147,14 +155,23 @@ func sema_init_syms(blob: []u8) -> void {
     g_sema_syms_ready = 1u32
 }
 
+// Stop the analysis at a full table. The reporters name the first one.
+func sema_full(table: u32, limit: usize, at: u32) {
+    g_sema_overflow = true
+    table_full(table, limit as u32, at)
+}
+
+// Clear only the entries that this source can use.
 func sema_reset() -> void {
+    sema_ht_size = 8192
+    while sema_ht_size < 4*g_ast_decl_count { sema_ht_size = 2*sema_ht_size }
     var i: u32 = 0u32
-    while i < SEMA_TBL_SIZE {
+    while i < sema_ht_size {
         sema_ht[i as usize] = 0u32
         i = i + 1u32
     }
     i = 0u32
-    while i < AST_MAX_DECLS {
+    while i < g_ast_decl_count {
         sema_type_arity[i as usize] = 0
         sema_decl_sym[i as usize] = AST_SYM_NONE
         i = i + 1u32
@@ -169,7 +186,7 @@ func sema_reset() -> void {
 
 func sema_push_diag(code: u32, sev: u32, byte_off: u32, decl_idx: u32) -> void {
     if g_sema_diag_count >= SEMA_MAX_DIAGS {
-        g_sema_overflow = true
+        sema_full(FULL_DIAGS, SEMA_MAX_DIAGS as usize, byte_off)
         return
     }
     let idx: usize = g_sema_diag_count as usize
@@ -296,9 +313,9 @@ func sema_path_mask_bit(src: []u8, st: u32, en: u32) -> u64 {
 
 func sema_lookup(src: []u8, ns: u32, st: u32, en: u32) -> u32 {
     let h: u64 = sema_hash_key(src, ns, st, en)
-    var slot: u32 = (h as u32) & SEMA_TBL_MASK
+    var slot: u32 = (h as u32) & (sema_ht_size - 1u32)
     var probes: u32 = 0u32
-    while probes < SEMA_TBL_SIZE {
+    while probes < sema_ht_size {
         let entry: u32 = sema_ht[slot as usize]
         if entry == 0u32 {
             return AST_SYM_NONE
@@ -307,7 +324,7 @@ func sema_lookup(src: []u8, ns: u32, st: u32, en: u32) -> u32 {
         if sema_sym_ns[si as usize] == ns && sema_span_eq(src, sema_sym_name_st[si as usize], sema_sym_name_en[si as usize], st, en) {
             return si
         }
-        slot = (slot + 1u32) & SEMA_TBL_MASK
+        slot = (slot + 1u32) & (sema_ht_size - 1u32)
         probes = probes + 1u32
     }
     return AST_SYM_NONE
@@ -319,6 +336,7 @@ func sema_insert(src: []u8, ns: u32, kind: u32, decl_idx: u32, st: u32, en: u32,
         return AST_SYM_NONE
     }
     if g_sema_sym_count >= SEMA_MAX_SYMS {
+        sema_full(FULL_NAMES, SEMA_MAX_SYMS as usize, st)
         return AST_SYM_NONE
     }
     let si: u32 = g_sema_sym_count
@@ -339,14 +357,14 @@ func sema_insert(src: []u8, ns: u32, kind: u32, decl_idx: u32, st: u32, en: u32,
     g_sema_sym_count = g_sema_sym_count + 1u32
 
     let h: u64 = sema_hash_key(src, ns, st, en)
-    var slot: u32 = (h as u32) & SEMA_TBL_MASK
+    var slot: u32 = (h as u32) & (sema_ht_size - 1u32)
     var probes: u32 = 0u32
-    while probes < SEMA_TBL_SIZE {
+    while probes < sema_ht_size {
         if sema_ht[slot as usize] == 0u32 {
             sema_ht[slot as usize] = si + 1u32
             return si
         }
-        slot = (slot + 1u32) & SEMA_TBL_MASK
+        slot = (slot + 1u32) & (sema_ht_size - 1u32)
         probes = probes + 1u32
     }
     return si
@@ -400,7 +418,11 @@ func sema_extract_uses(src: []u8, sym_idx: u32, cst_nd: u32, decl_start: u32) ->
                 eoff = ece
                 j = j + 1u32
             }
-            if pen > pst && g_sema_cap_count < SEMA_MAX_CAPS {
+            if g_sema_cap_count >= SEMA_MAX_CAPS {
+                sema_full(FULL_CAPS, SEMA_MAX_CAPS as usize, cur_off)
+                return mask
+            }
+            if pen > pst {
                 let ci_out: usize = g_sema_cap_count as usize
                 sema_cap_path_st[ci_out] = pst
                 sema_cap_path_en[ci_out] = pen
@@ -422,7 +444,7 @@ func sema_extract_uses(src: []u8, sym_idx: u32, cst_nd: u32, decl_start: u32) ->
                 sema_stk_nd[sp as usize] = ch
                 sema_stk_off[sp as usize] = off
                 sp = sp + 1u32
-            }
+            } else { sema_full(FULL_NEST, SEMA_MAX_STK as usize, off); }
             off = ce
             i = i + 1u32
         }
@@ -478,7 +500,7 @@ func sema_extract_calls(src: []u8, sym_idx: u32, cst_nd: u32, decl_start: u32) -
                             if target != AST_SYM_NONE && target != sym_idx {
                                 let tk: u32 = sema_sym_kind[target as usize]
                                 if tk == AST_DECL_FN || tk == AST_DECL_EXTERN {
-                                    if g_sema_call_count == SEMA_MAX_CALLS { g_sema_overflow = true; return }
+                                    if g_sema_call_count == SEMA_MAX_CALLS { sema_full(FULL_CALLS,SEMA_MAX_CALLS as usize,id_st); return }
                                     let out_i: usize = g_sema_call_count as usize
                                     sema_call_callee[out_i] = target
                                     sema_call_byte[out_i] = id_st
@@ -492,7 +514,7 @@ func sema_extract_calls(src: []u8, sym_idx: u32, cst_nd: u32, decl_start: u32) -
                     sema_stk_nd[sp as usize] = cch
                     sema_stk_off[sp as usize] = coff
                     sp = sp + 1u32
-                }
+                } else { sema_full(FULL_NEST, SEMA_MAX_STK as usize, coff); }
                 coff = cce
                 j = j + 1u32
             }
@@ -510,7 +532,7 @@ func sema_extract_calls(src: []u8, sym_idx: u32, cst_nd: u32, decl_start: u32) -
                 sema_stk_nd[sp as usize] = ch
                 sema_stk_off[sp as usize] = off
                 sp = sp + 1u32
-            }
+            } else { sema_full(FULL_NEST, SEMA_MAX_STK as usize, off); }
             off = ce
             i = i + 1u32
         }
@@ -677,7 +699,7 @@ func sema_count_decl_members(cst_nd: u32, member_sym: u32) -> u32 {
                 sema_stk_nd[sp as usize] = cst_kids[(ks + i) as usize]
                 sema_stk_off[sp as usize] = 0u32
                 sp = sp + 1u32
-            }
+            } else { sema_full(FULL_NEST, SEMA_MAX_STK as usize, AST_SYM_NONE); }
             i = i + 1u32
         }
     }
@@ -832,7 +854,7 @@ func sema_receiver_params(src: []u8, di: u32, nd: u32, off: u32) -> usize {
         if st < name_end { continue }
         if sym == g_sym_identifier {
             if args >= sema_param_start.len {
-                g_sema_overflow = true
+                sema_full(FULL_PARAMS,sema_param_start.len,st)
                 return 0
             }
             var prev: usize = 0
@@ -918,7 +940,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
             if current == g_sym_param || current == safety_var_sym {
                 var id = walk_child(0)
                 if id.sym != g_sym_identifier && current == g_sym_param { id = walk_child(1) }
-                if sema_call_local_count == sema_call_locals.len { g_sema_overflow = true; return }
+                if sema_call_local_count == sema_call_locals.len { sema_full(FULL_LOCALS,sema_call_locals.len,id.st); return }
                 sema_owned[sema_call_local_count] = sema_pending
                 sema_life[sema_call_local_count] = 0
                 sema_deferred[sema_call_local_count] = false
@@ -959,7 +981,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                     sema_param_end[params] = name.en
                     params = params + 1
                 } else {
-                    g_sema_overflow = true
+                    sema_full(FULL_PARAMS,sema_param_start.len,name.st)
                 }
             }
         }
@@ -1233,8 +1255,8 @@ var safety_unary_sym: u32
 var safety_has_arena: bool
 var safety_arena_limit: u64
 var safety_thread_limit: u64
-var safety_arena_before: [2048]u64
-var safety_local_before: [2048]usize
+var safety_arena_before: [WALK_MAX]u64
+var safety_local_before: [WALK_MAX]usize
 var safety_bindings: [2048]ChildSpan
 var safety_bound: usize
 
@@ -1333,7 +1355,7 @@ func safety_record(src: []u8, di: u32, group: usize, name: ChildSpan, mode: u32)
         safety_accesses[i].current = safety_accesses[i].current | mode
         return
     }
-    if safety_used == safety_accesses.len { g_sema_overflow = true; return }
+    if safety_used == safety_accesses.len { sema_full(FULL_ACCESSES,safety_accesses.len,name.st); return }
     safety_accesses[safety_used] = SafetyAccess.{ name: name, branch: g.branches, prior: 0, current: mode, reported: false }
     safety_used = safety_used+1
 }
@@ -1389,7 +1411,7 @@ func safety_function(src: []u8, di: u32, nd: u32, off: u32) {
             if sym == safety_arena_sym { used = safety_arena_before[d] }
             if sym == g_sym_block { safety_bound = safety_local_before[d] }
             if sym == safety_var_sym && groups != 0 {
-                if safety_bound == safety_bindings.len { g_sema_overflow = true; return }
+                if safety_bound == safety_bindings.len { sema_full(FULL_LOCALS,safety_bindings.len,st); return }
                 safety_bindings[safety_bound] = walk_child(0)
                 safety_bound = safety_bound+1
             }
@@ -1433,7 +1455,7 @@ func safety_function(src: []u8, di: u32, nd: u32, off: u32) {
             safety_groups[groups-1].branches = safety_groups[groups-1].branches+1
         }
         if sym == safety_par_sym {
-            if groups == safety_groups.len { g_sema_overflow = true; return }
+            if groups == safety_groups.len { sema_full(FULL_GROUPS,safety_groups.len,st); return }
             safety_groups[groups] = SafetyGroup.{ depth: d, branch: 0, branches: 0, nested: 0, outer: safety_bound, first: safety_used }
             groups = groups+1
         } else if groups > 0 && sym == g_sym_identifier {
@@ -1448,8 +1470,8 @@ func safety_function(src: []u8, di: u32, nd: u32, off: u32) {
 
 // Function signatures are collected before any body checks. The grammar
 // hides list nodes, so count only immediate named children of a call.
-var sema_formals: [4096]u32
-var sema_mutable: [4096]u64
+var sema_formals: [AST_MAX_DECLS]u32
+var sema_mutable: [AST_MAX_DECLS]u64
 var sema_members: [1024]ChildSpan
 
 func sema_signature(src: []u8, di: u32) {
@@ -1490,7 +1512,7 @@ func sema_check_call(src: []u8, di: u32) {
     if sema_local_call(src,name) { return }
     if callee == AST_SYM_NONE {
         if sema_builtin_call(src[name.st..name.en].as_str()) || sema_helper_call(src,name) { return }
-        if sema_missing_count == sema_missing.len { g_sema_overflow = true; return }
+        if sema_missing_count == sema_missing.len { sema_full(FULL_MISSING,sema_missing.len,name.st); return }
         sema_missing[sema_missing_count] = name.st
         sema_missing_decl[sema_missing_count] = di
         sema_missing_count = sema_missing_count+1
@@ -1595,7 +1617,7 @@ func sema_decl_rules(src: []u8, di: u32) {
             name = walk_child(i)
         }
         if name.sym == AST_SYM_NONE { continue }
-        if n == sema_members.len { g_sema_overflow = true; return }
+        if n == sema_members.len { sema_full(FULL_MEMBERS,sema_members.len,name.st); return }
         for j in 0..n {
             let prev = sema_members[j]
             if ast_span_eq(src,name.st,name.en,prev.st,prev.en) {
@@ -1790,7 +1812,7 @@ func sema_machine(src: []u8, di: u32, count: usize) {
 // a language builtin or a helper synthesized from a declaration.
 var sema_call_locals: [2048]ChildSpan
 var sema_call_local_count: usize
-var sema_call_scope: [2048]usize
+var sema_call_scope: [WALK_MAX]usize
 var sema_missing: [1024]u32
 var sema_missing_decl: [1024]u32
 var sema_missing_count: usize
@@ -1904,9 +1926,9 @@ func sema_method_ok(src: []u8, verb: u32) -> bool {
     return sema_shape(src,p,params.en,":[]u8)") || sema_shape(src,p,params.en,":[]u8,)")
 }
 
-var sema_verb_set: [4096]u32
-var sema_bound_iface: [512]u32
-var sema_bound_schema: [512]u32
+var sema_verb_set: [AST_MAX_DECLS]u32
+var sema_bound_iface: [SEMA_MAX_BOUND]u32
+var sema_bound_schema: [SEMA_MAX_BOUND]u32
 var sema_bound_count: usize
 
 func sema_interface(src: []u8, di: u32, method: u32) {
@@ -1993,7 +2015,7 @@ func sema_matches_schema(src: []u8, di: u32, schema: u32, verbs: u32, entrySym: 
         // A schema entry with no mode defaults to rw.
         var allowed = SEMA_MODE_RW
         if mode.sym == g_ssym_cap_mode { allowed = sema_mode_bits(src,mode.st,mode.en) }
-        if sema_bound_count == sema_bound_iface.len { g_sema_overflow = true; return false }
+        if sema_bound_count == sema_bound_iface.len { sema_full(FULL_BINDINGS,sema_bound_iface.len,entry.st); return false }
         sema_entries[sema_bound_count] = ChildSpan.{sym:entry.sym,st:a,en:b}
         var end = path.en-1
         if src[end-1] == 47 { end = end-1 }
@@ -2030,7 +2052,7 @@ func sema_bind_interface(src: []u8, di: u32, entrySym: u32) {
             return
         }
     }
-    if sema_bound_count == sema_bound_iface.len { g_sema_overflow = true; return }
+    if sema_bound_count == sema_bound_iface.len { sema_full(FULL_BINDINGS,sema_bound_iface.len,name.st); return }
     sema_bound_iface[sema_bound_count] = iface
     sema_bound_schema[sema_bound_count] = schema
     sema_bound_count = sema_bound_count+1
@@ -2054,9 +2076,9 @@ func sema_interfaces(blob: []u8, src: []u8) {
 
 // Track direct local handles within their lexical scopes. Retain the
 // declaration span so a shadowing local cannot consume an outer handle.
-var sema_entries: [512]ChildSpan
-var sema_mounts: [512]ChildSpan
-var sema_modes: [512]u32
+var sema_entries: [SEMA_MAX_BOUND]ChildSpan
+var sema_mounts: [SEMA_MAX_BOUND]ChildSpan
+var sema_modes: [SEMA_MAX_BOUND]u32
 var sema_owned: [2048]u32
 var sema_life: [2048]u8
 var sema_deferred: [2048]bool
@@ -2234,12 +2256,12 @@ struct FlowWord {
     start: u32,
     size: u32,
 }
-var fl_words: [262144]u8
+var fl_words: [PACKAGE_MAX]u8
 var fl_word_end: usize
 func fl_keep(text: str) -> FlowWord {
     var word: FlowWord
     if text.len == 0 { return word }
-    if text.len > fl_words.len-fl_word_end { g_sema_overflow = true; return word }
+    if text.len > fl_words.len-fl_word_end { sema_full(FULL_WORDS,fl_words.len,AST_SYM_NONE); return word }
     word.start = fl_word_end as u32
     word.size = text.len as u32
     for i in 0..text.len { fl_words[fl_word_end+i] = text[i] }
@@ -2267,14 +2289,14 @@ struct FlowLocal {
 var fl_vars: [2048]FlowLocal
 var fl_count: usize
 var fl_fn: u32
-var fl_ret: [4096]u32
-var fl_drop: [4096]bool
-var fl_machine: [4096]u32
-var fl_method: [4096]u32
-var fl_initial: [4096]FlowWord
-var fl_terminal: [4096]FlowWord
-var fl_from: [4096]FlowWord
-var fl_to: [4096]FlowWord
+var fl_ret: [AST_MAX_DECLS]u32
+var fl_drop: [AST_MAX_DECLS]bool
+var fl_machine: [AST_MAX_DECLS]u32
+var fl_method: [AST_MAX_DECLS]u32
+var fl_initial: [AST_MAX_DECLS]FlowWord
+var fl_terminal: [AST_MAX_DECLS]FlowWord
+var fl_from: [AST_MAX_DECLS]FlowWord
+var fl_to: [AST_MAX_DECLS]FlowWord
 var fl_exited: bool
 var fl_atomic: bool
 var fl_realtime: bool
@@ -2399,7 +2421,7 @@ func fl_find(src: []u8,n: u32) -> usize {
     return fl_count
 }
 func fl_bind(name: u32,value: FlowValue,param: bool) {
-    if fl_count == fl_vars.len { g_sema_overflow = true; return }
+    if fl_count == fl_vars.len { sema_full(FULL_LOCALS,fl_vars.len,lw_start[name]); return }
     fl_iteration[fl_count] = false
     fl_vars[fl_count] = FlowLocal.{name:name,value:value,parameter:param}
     fl_count = fl_count+1
@@ -2408,8 +2430,8 @@ func fl_bind(name: u32,value: FlowValue,param: bool) {
 // linear tuple elements for later destructuring, including through a local.
 // A container owns its contents until it is moved or unpacked.
 const FL_CONTAINER: u32 = 4294967295
-var fl_part_slot: [131072]u32
-var fl_parts: [2048]FlowValue
+var fl_part_slot: [GTSV3_MAX_NODES]u32
+var fl_parts: [SEMA_MAX_TUPLES]FlowValue
 var fl_parts_used: usize
 func fl_literal(src: []u8,n: u32) -> FlowValue {
     var result: FlowValue
@@ -2421,7 +2443,7 @@ func fl_literal(src: []u8,n: u32) -> FlowValue {
             if v.owner != 0 {
                 result.owner = FL_CONTAINER
                 if fl_sym(n) == fl_tuple_expr {
-                    if fl_parts_used == fl_parts.len { g_sema_overflow = true; return result }
+                    if fl_parts_used == fl_parts.len { sema_full(FULL_TUPLES,fl_parts.len,lw_start[part]); return result }
                     fl_parts[fl_parts_used] = v
                     fl_parts_used = fl_parts_used+1
                     fl_part_slot[part] = fl_parts_used as u32
@@ -2470,7 +2492,7 @@ func fl_pop_errors(mark: usize) {
 func fl_errdefer(src: []u8,n: u32) {
     let start = fl_saved
     let count = fl_count
-    if start+count > fl_snap.len { g_sema_overflow = true; return }
+    if start+count > fl_snap.len { sema_full(FULL_STATES,fl_snap.len,lw_start[n]); return }
     let exited = fl_exited
     fl_saved = start+count
     let enclosing = fl_handler_start
@@ -2595,7 +2617,7 @@ func fl_prepare(src: []u8,di: u32) {
 
 // A function without a value type can use a bare `!`. Keep that token as
 // the result of a call so that a dropped failure is still reported.
-var fl_bang: [4096]u32
+var fl_bang: [AST_MAX_DECLS]u32
 
 // A function that declares a value leaves every path through return, fail
 // or a tail value. Reaching the closing brace used to yield zero.
@@ -2615,7 +2637,7 @@ func fl_kind(blob: []u8,name: str) {
     fl_kind_count = fl_kind_count+1
 }
 func fl_breaks(n: u32,depth: u32) -> bool {
-    if depth >= 128 { g_sema_overflow = true; return true }
+    if depth >= 128 { sema_full(FULL_NEST,128,lw_start[n]); return true }
     var ch = lw_first[n]
     while ch != 0 {
         let sym = fl_sym(ch)
@@ -2632,7 +2654,7 @@ func fl_noreturn(src: []u8,n: u32) -> bool {
 }
 func fl_falls(src: []u8,n: u32,depth: u32) -> bool {
     if n == 0 { return true }
-    if depth >= 128 { g_sema_overflow = true; return false }
+    if depth >= 128 { sema_full(FULL_NEST,128,lw_start[n]); return false }
     let sym = fl_sym(n)
     if sym == sema_return_sym || sym == fl_fail || sym == fl_break || sym == fl_continue { return false }
     if sym == g_sym_block {
@@ -2804,9 +2826,9 @@ func fl_lossy(a: str,b: str) -> bool {
 
 // Package variables and constants are not in the symbol table. Keep
 // their names for the checks that must tell them from locals.
-var fl_global: [4096]u32
-var fl_global_fixed: [4096]bool
-var fl_global_told: [4096]bool
+var fl_global: [SEMA_MAX_GLOBALS]u32
+var fl_global_fixed: [SEMA_MAX_GLOBALS]bool
+var fl_global_told: [SEMA_MAX_GLOBALS]bool
 var fl_globals: usize
 var fl_slice_type: u32
 // A constant never changes. A @guarded variable is one whose accesses
@@ -2816,7 +2838,7 @@ func fl_package_names(src: []u8,di: u32,spec: u32) {
     var ch = lw_first[ast_cst_node[di]]
     while ch != 0 {
         if fl_sym(ch) == safety_var_sym || fl_sym(ch) == spec {
-            if fl_globals == fl_global.len { g_sema_overflow = true; return }
+            if fl_globals == fl_global.len { sema_full(FULL_GLOBALS,fl_global.len,lw_start[ch]); return }
             fl_global[fl_globals] = lw_first[ch]
             fl_global_fixed[fl_globals] = fixed
             fl_global_told[fl_globals] = false
@@ -2863,6 +2885,8 @@ func fl_proved(src: []u8,n: u32) -> bool {
     for i in 0..fl_known_count {
         if fl_known[i] != 0 && fl_text(src,fl_known[i]) == want { return true }
     }
+    // The proof can be missing only because fl_learn had no room for it.
+    if fl_known_count == fl_known.len { sema_full(FULL_FACTS,fl_known.len,lw_start[n]) }
     return false
 }
 func fl_mentions(text: str,word: str) -> bool {
@@ -2886,7 +2910,7 @@ func fl_forget(src: []u8,name: u32) {
     let word = fl_text(src,name)
     for i in 0..fl_known_count {
         if fl_known[i] == 0 || !fl_mentions(fl_text(src,fl_known[i]),word) { continue }
-        if fl_lost_count == fl_lost.len { g_sema_overflow = true; return }
+        if fl_lost_count == fl_lost.len { sema_full(FULL_FACTS,fl_lost.len,lw_start[name]); return }
         fl_lost[fl_lost_count] = i
         fl_lost_node[fl_lost_count] = fl_known[i]
         fl_lost_count = fl_lost_count+1
@@ -2908,7 +2932,7 @@ func fl_base(src: []u8,n: u32) -> u32 {
 // what any store inside it could change.
 func fl_forget_stores(src: []u8,n: u32,depth: u32) {
     if n == 0 || fl_known_count == 0 { return }
-    if depth >= 128 { g_sema_overflow = true; return }
+    if depth >= 128 { sema_full(FULL_NEST,128,lw_start[n]); return }
     let sym = fl_sym(n)
     if sym == safety_assign_sym { fl_forget(src,fl_base(src,lw_first[n])) }
     if sym == safety_unary_sym && fl_text(src,lw_first[n]) == "&" && fl_text(src,lw_next[lw_first[n]]) == "mut" {
@@ -2974,7 +2998,7 @@ var fl_pat_count: usize
 func fl_patterns(n: u32,depth: u32) {
     if n == 0 || depth >= 64 { return }
     if fl_sym(n) == g_sym_identifier {
-        if fl_pat_count == fl_pat.len { g_sema_overflow = true; return }
+        if fl_pat_count == fl_pat.len { sema_full(FULL_PATTERNS,fl_pat.len,lw_start[n]); return }
         fl_pat[fl_pat_count] = n
         fl_pat_count = fl_pat_count+1
         return
@@ -3037,7 +3061,7 @@ var fl_eff_mode: [1024]u32
 var fl_eff_branch: [1024]u32
 var fl_eff_site: [1024]u32
 var fl_eff_count: usize
-var fl_eff_seen: [4096]u32
+var fl_eff_seen: [AST_MAX_DECLS]u32
 var fl_eff_stamp: u32
 var fl_eff_local: [1024]u32
 var fl_eff_locals: usize
@@ -3051,7 +3075,7 @@ func fl_eff_add(src: []u8,name: u32,mode: u32,branch: u32,site: u32) {
             return
         }
     }
-    if fl_eff_count == fl_eff_name.len { g_sema_overflow = true; return }
+    if fl_eff_count == fl_eff_name.len { sema_full(FULL_EFFECTS,fl_eff_name.len,lw_start[name]); return }
     fl_eff_name[fl_eff_count] = name
     fl_eff_mode[fl_eff_count] = mode
     fl_eff_branch[fl_eff_count] = branch
@@ -3073,7 +3097,7 @@ func fl_eff_global(src: []u8,n: u32,frame: usize,direct: bool) -> bool {
 }
 func fl_eff_declare(name: u32) {
     if name == 0 { return }
-    if fl_eff_locals == fl_eff_local.len { g_sema_overflow = true; return }
+    if fl_eff_locals == fl_eff_local.len { sema_full(FULL_LOCALS,fl_eff_local.len,lw_start[name]); return }
     fl_eff_local[fl_eff_locals] = name
     fl_eff_locals = fl_eff_locals+1
 }
@@ -3088,7 +3112,7 @@ func fl_eff_names(n: u32,depth: u32) {
 }
 func fl_effects(src: []u8,n: u32,branch: u32,site: u32,frame: usize,depth: u32) {
     if n == 0 { return }
-    if depth >= 128 { g_sema_overflow = true; return }
+    if depth >= 128 { sema_full(FULL_NEST,128,lw_start[n]); return }
     let sym = fl_sym(n)
     let first = lw_first[n]
     let direct = site == 0
@@ -3508,11 +3532,11 @@ func fl_validate_fail(src: []u8,x: u32) {
     } else if head != x { fl_diag(3210,x) }
 }
 
-var fl_covered: [131072]bool
+var fl_covered: [GTSV3_MAX_NODES]bool
 var fl_wild: bool
 var fl_success: bool
 func fl_cover(src: []u8,ty: u32,pat: u32,depth: u32) {
-    if depth > 128 { g_sema_overflow = true; return }
+    if depth > 128 { sema_full(FULL_NEST,128,lw_start[pat]); return }
     if fl_wild { fl_diag(3206,pat); return }
     if fl_sym(pat) == fl_or {
         fl_cover(src,ty,lw_first[pat],depth+1)
@@ -3792,7 +3816,7 @@ func fl_branches(src: []u8,n: u32,take: bool) -> FlowValue {
     }
     let start = fl_saved
     let count = fl_count
-    if start+2*count > fl_snap.len { g_sema_overflow = true; return out }
+    if start+2*count > fl_snap.len { sema_full(FULL_STATES,fl_snap.len,lw_start[n]); return out }
     fl_saved = start+2*count
     for i in 0..count {
         fl_snap[start+i] = fl_vars[i].value
@@ -3894,7 +3918,7 @@ func fl_branches(src: []u8,n: u32,take: bool) -> FlowValue {
 func fl_visit(src: []u8,n: u32,take: bool) -> FlowValue {
     var emptyValue: FlowValue
     if n == 0 { return emptyValue }
-    if fl_depth >= 128 { g_sema_overflow = true; return emptyValue }
+    if fl_depth >= 128 { sema_full(FULL_NEST,128,lw_start[n]); return emptyValue }
     fl_depth = fl_depth+1
     let v = fl_node(src,n,take)
     fl_depth = fl_depth-1
@@ -4111,11 +4135,11 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
 
 // Local proofs are limited to a simple divisor in the next return.
 // No intervening assignment, aliasing call or shadow can invalidate it.
-var fl_risk: [4096]u32
-var fl_incoming: [4096]u32
-var fl_caller: [8192]u32
-var fl_next_call: [8192]u32
-var fl_queue: [4096]u32
+var fl_risk: [AST_MAX_DECLS]u32
+var fl_incoming: [AST_MAX_DECLS]u32
+var fl_caller: [SEMA_MAX_CALLS]u32
+var fl_next_call: [SEMA_MAX_CALLS]u32
+var fl_queue: [AST_MAX_DECLS]u32
 
 func fl_guard_div(src: []u8,test: u32,ret: u32) {
     let kind = fl_sym(test)
@@ -4387,7 +4411,7 @@ func fl_field(src: []u8,di: u32,name: u32) -> u32 {
 }
 
 func fl_enum_arm(src: []u8,di: u32,pat: u32,guarded: bool,depth: u32) -> bool {
-    if depth >= 128 { g_sema_overflow = true; return false }
+    if depth >= 128 { sema_full(FULL_NEST,128,lw_start[pat]); return false }
     if fl_sym(pat) == fl_or {
         let left = fl_enum_arm(src,di,lw_first[pat],guarded,depth+1)
         let right = fl_enum_arm(src,di,lw_last[pat],guarded,depth+1)
@@ -4597,11 +4621,11 @@ func fl_decl_privileges(src: []u8,caller: u32,callee: u32,at: u32) {
 // Compare syntax nodes so comments, names of parameters and formatting
 // do not change a method signature.
 var fl_trait_method: u32
-var fl_trait_seen: [4096]u8
-var fl_trait: [4096]u32
-var fl_target: [4096]u32
+var fl_trait_seen: [AST_MAX_DECLS]u8
+var fl_trait: [AST_MAX_DECLS]u32
+var fl_target: [AST_MAX_DECLS]u32
 func fl_same_type(src: []u8,a: u32,b: u32,selfType: u32,depth: u32) -> bool {
-    if depth >= 64 { g_sema_overflow = true; return false }
+    if depth >= 64 { sema_full(FULL_NEST,64,lw_start[a]); return false }
     if a == 0 || b == 0 { return a == b }
     if selfType != 0 && fl_text(src,a) == "Self" { return fl_text(src,b) == fl_text(src,selfType) }
     if fl_sym(a) != fl_sym(b) { return false }
@@ -4638,7 +4662,7 @@ func fl_trait_cycle(src: []u8,di: u32,depth: u32) {
         sema_push_diag(2806,SEMA_SEV_ERROR,ast_name_start[di],di)
         return
     }
-    if depth > 128 { g_sema_overflow = true; return }
+    if depth > 128 { sema_full(FULL_CHAIN,128,ast_name_start[di]); return }
     fl_trait_seen[di] = 1
     var t = fl_after(src,ast_cst_node[di],":")
     while t != 0 && fl_text(src,t) != "{" {
@@ -4794,14 +4818,14 @@ func fl_wire(src: []u8,di: u32) {
     } else if known && declared != bits/8 { sema_push_diag(2201,SEMA_SEV_ERROR,ast_name_start[di],di) }
 }
 
-var fl_cycle: [4096]u8
+var fl_cycle: [AST_MAX_DECLS]u8
 func fl_layout_cycle(src: []u8,di: u32,depth: usize) {
     if fl_cycle[di] == 2 { return }
     if fl_cycle[di] == 1 {
         sema_push_diag(2504,SEMA_SEV_ERROR,ast_name_start[di],di)
         return
     }
-    if depth >= 128 { g_sema_overflow = true; return }
+    if depth >= 128 { sema_full(FULL_CHAIN,128,ast_name_start[di]); return }
     fl_cycle[di] = 1
     var field = fl_child(ast_cst_node[di],g_sym_field_decl)
     while field != 0 {
@@ -4927,7 +4951,7 @@ func fl_guard_index(src: []u8,n: u32) {
     }
 }
 
-var fl_fast: [4096]bool
+var fl_fast: [AST_MAX_DECLS]bool
 func fl_float_modes(src: []u8) {
     var head: usize = 0
     var tail: usize = 0
@@ -5007,15 +5031,15 @@ func fl_contracts(src: []u8,di: u32,n: u32) {
 
 // Track simple imports by their local scope. Grouped specs have the
 // same visible children as single imports after indexing the CST.
-var fl_imports: [1024]FlowWord
-var fl_import_site: [1024]u32
-var fl_import_decl: [1024]u32
-var fl_import_used: [1024]bool
+var fl_imports: [SEMA_MAX_IMPORTS]FlowWord
+var fl_import_site: [SEMA_MAX_IMPORTS]u32
+var fl_import_decl: [SEMA_MAX_IMPORTS]u32
+var fl_import_used: [SEMA_MAX_IMPORTS]bool
 var fl_import_count: usize
 func fl_register_import(name: str,node: u32,di: u32) {
     if name == "" || name == "_" { return }
     let i = fl_import_count
-    if i == fl_imports.len { g_sema_overflow = true; return }
+    if i == fl_imports.len { sema_full(FULL_IMPORTS,fl_imports.len,lw_start[node]); return }
     fl_imports[i] = fl_keep(name)
     fl_import_site[i] = lw_start[node]
     fl_import_decl[i] = di
@@ -5062,7 +5086,7 @@ func fl_fit(m: u64,neg: bool,limit: u64,signed: bool,site: u32) -> FlowInt {
 }
 func fl_constant(src: []u8,n: u32,limit: u64,signed: bool,depth: usize) -> FlowInt {
     var unknown: FlowInt
-    if depth > 128 { g_sema_overflow = true; return unknown }
+    if depth > 128 { sema_full(FULL_NEST,128,lw_start[n]); return unknown }
     let sym = fl_sym(n)
     let first = lw_first[n]
     if sym == fl_paren { return fl_constant(src,lw_next[first],limit,signed,depth+1) }
@@ -5109,9 +5133,9 @@ func fl_constant(src: []u8,n: u32,limit: u64,signed: bool,depth: usize) -> FlowI
     if op == "%" { return fl_fit(a.mag%b.mag,a.neg,limit,signed,n) }
     return unknown
 }
-var fl_const_names: [4096]u32
-var fl_const_values: [4096]FlowInt
-var fl_const_units: [4096]u32
+var fl_const_names: [SEMA_MAX_GLOBALS]u32
+var fl_const_values: [SEMA_MAX_GLOBALS]FlowInt
+var fl_const_units: [SEMA_MAX_GLOBALS]u32
 var fl_constant_count: usize
 func fl_constant_slot(src: []u8,n: u32) -> usize {
     let text = fl_text(src,n)
@@ -5131,7 +5155,7 @@ func fl_constants(src: []u8,di: u32,sym: u32) {
     while spec != 0 {
         if fl_sym(spec) == sym {
             let slot = fl_constant_count
-            if slot == fl_const_names.len { g_sema_overflow = true; return }
+            if slot == fl_const_names.len { sema_full(FULL_GLOBALS,fl_const_names.len,lw_start[spec]); return }
             let expr = fl_after(src,spec,"=")
             let ty = fl_text(src,fl_after(src,spec,":"))
             let width = fl_width(src,fl_after(src,spec,":"))
@@ -5158,13 +5182,13 @@ func fl_constants(src: []u8,di: u32,sym: u32) {
 
 // Dimension zero denotes a scalar. Intern base symbols per package so
 // order and spelling of products do not affect dimensional equality.
-var fl_decl_units: [4096]u32
+var fl_decl_units: [AST_MAX_DECLS]u32
 var fl_bases: [32]FlowWord
-var fl_powers: [131072]i32
+var fl_powers: [SEMA_MAX_POWERS]i32
 var fl_bases_used: usize
 var fl_dimensions: u32
-func fl_new_dim() -> u32 {
-    if fl_dimensions >= 4095 { g_sema_overflow = true; return 0 }
+func fl_new_dim(n: u32) -> u32 {
+    if fl_dimensions+1 == SEMA_MAX_DIMS { sema_full(FULL_DIMS,fl_dimensions as usize,lw_start[n]); return 0 }
     fl_dimensions = fl_dimensions+1
     let offset = fl_dimensions*32
     for i in 0..32 { fl_powers[offset+(i as u32)] = 0 }
@@ -5184,7 +5208,7 @@ func fl_reduce_unit(dim: u32) -> u32 {
 }
 func fl_parse_unit(text: str,n: u32) -> u32 {
     if text == "" || text == "1" { return 0 }
-    let dim = fl_new_dim()
+    let dim = fl_new_dim(n)
     if dim == 0 { return 0 }
     var i: usize = 0
     var sign: i32 = 1
@@ -5212,7 +5236,7 @@ func fl_parse_unit(text: str,n: u32) -> u32 {
         }
         var slot: usize = 0
         while slot < fl_bases_used && fl_string(fl_bases[slot]) != base { slot = slot+1 }
-        if slot == fl_bases.len { g_sema_overflow = true; return 0 }
+        if slot == fl_bases.len { sema_full(FULL_UNITS,fl_bases.len,lw_start[n]); return 0 }
         if slot == fl_bases_used { fl_bases[slot] = fl_keep(base); fl_bases_used = slot+1 }
         let j = dim+(slot as u32)
         fl_powers[j] = fl_powers[j]+sign*power
@@ -5228,7 +5252,7 @@ func fl_product(a: u32,b: u32,op: str,n: u32) -> u32 {
     }
     if b == 0 && op != "sqrt" { return a }
     if a == 0 && op == "*" { return b }
-    let dim = fl_new_dim()
+    let dim = fl_new_dim(n)
     if dim == 0 { return 0 }
     for i in 0..fl_bases_used {
         let x = fl_powers[a+(i as u32)] as i64
@@ -5248,18 +5272,18 @@ func fl_product(a: u32,b: u32,op: str,n: u32) -> u32 {
 // Source-level stack and step checks use the visible tree built by
 // sema_flow. A missing proof or arithmetic overflow is never a small cost.
 // Native package emission also checks the final machine frame sizes.
-var cost_has_stack: [4096]bool
-var cost_has_steps: [4096]bool
-var cost_stack_limit: [4096]u64
-var cost_step_limit: [4096]u64
-var cost_target: [131072]u32
-var cost_receiver: [131072]u32
-var cost_state: [4096]u32
-var cost_steps: [4096]u64
-var cost_peak: [4096]u64
-var cost_frame: [4096]u64
-var cost_child: [4096]u64
-var cost_loop_limit: [4096]u64
+var cost_has_stack: [AST_MAX_DECLS]bool
+var cost_has_steps: [AST_MAX_DECLS]bool
+var cost_stack_limit: [AST_MAX_DECLS]u64
+var cost_step_limit: [AST_MAX_DECLS]u64
+var cost_target: [GTSV3_MAX_NODES]u32
+var cost_receiver: [GTSV3_MAX_NODES]u32
+var cost_state: [AST_MAX_DECLS]u32
+var cost_steps: [AST_MAX_DECLS]u64
+var cost_peak: [AST_MAX_DECLS]u64
+var cost_frame: [AST_MAX_DECLS]u64
+var cost_child: [AST_MAX_DECLS]u64
+var cost_loop_limit: [AST_MAX_DECLS]u64
 
 func cost_add(a: u64,b: u64) -> u64 {
     if b > SAFETY_MAX-a { return SAFETY_MAX }

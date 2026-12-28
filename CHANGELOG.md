@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `kuda test` in the self-hosted compiler runs tests. It used to list them and exit with status 0, even when a test would fail. It now builds the `test` blocks of a file or a package directory, runs each one in its own process, prints `PASS` or `FAIL` per test and a summary such as `tests=3 passed=2 failed=1`, and exits with status 1 when a test fails. `kuda test --list` prints the old listing. See "Run tests" in `kudac/standalone/README.md`.
+- `kuda check` and `kuda build` in the self-hosted toolchain accept a package of up to 1,048,576 bytes of source. The limit was 262,144 bytes.
+  - A package above the limit is refused with its name, its size and the limit.
+  - A source that fills a table of the checker or the compiler gets a message that names the table, its limit and the position. Some of these sources used to get a false `KD1001` syntax error.
+  - A tree whose `kudac/standalone` package is larger than 262,144 bytes needs a compiler with this change. The 0.15.1 release cannot build it. See "Size limits" in `kudac/standalone/README.md`.
 - `kuda build -o` and `kuda run` accept files that contain `test` and `verify` blocks and leave the blocks out of the program. They used to stop with `near 'test': var`.
 - The self-hosted compiler rejects eight ways a program could read zero or drop a failure without saying so. See "Rules that reject a silent zero" in `kudac/standalone/README.md` and section 3.5 of `docs/SPEC.md`.
   - `KD3203` now covers a discarded `-> !T` or bare `!` result.

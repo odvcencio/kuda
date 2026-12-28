@@ -1,0 +1,382 @@
+#!/usr/bin/env -S kuda run
+
+// The size limits of one package. Supply the standalone compiler. Each case
+// writes a generated package of many files, then checks it, and builds and
+// runs it where that is the point. A package over a limit must be refused
+// with the limit and never with a syntax error.
+const Limit: usize = 1048576
+const FileSize: usize = 60000
+var pool: [1048576]u8
+var used: usize
+var page: [262144]u8
+var filled: usize
+var output: [1048576]u8
+var outputSize: usize
+var source: [131072]u8
+var sourceSize: usize
+var compiler: str
+var folder: str
+var total: usize
+var steps: usize
+var failures: i32
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a { pool[start + i] = c }
+    for i, c in b { pool[start + a.len + i] = c }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+func number(n: usize) -> str {
+    var digits: [20]u8
+    var at: usize = 20
+    var x = n
+    while at == 20 || x > 0 {
+        at -= 1
+        digits[at] = (48 + x % 10) as u8
+        x = x / 10
+    }
+    return cat(digits[at..20].as_str(), "")
+}
+func path(name: str) -> str { return cat(folder, cat("/", name)) }
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+func text() -> str { return output[0..outputSize].as_str() }
+func has(part: str) -> bool { return str.contains(text(), part) }
+
+func put(s: str) {
+    assert(s.len <= page.len - filled)
+    for i, c in s { page[filled + i] = c }
+    filled += s.len
+}
+// Writes s and replaces every # in it with n.
+func fill(s: str, n: usize) {
+    let mark = used
+    let digits = number(n)
+    for c in s {
+        if c == 35u8 { put(digits) }
+        else {
+            page[filled] = c
+            filled += 1
+        }
+    }
+    used = mark
+}
+func save(dir: str, name: str) uses /fs:rw {
+    let res = fs.write_file(cat(dir, cat("/", name)), page[0..filled])
+    assert(res.err == 0 && res.val == filled)
+    total += filled
+    filled = 0
+}
+// An empty folder for the next package.
+func start(name: str) -> str uses /proc:exec {
+    let dir = path(name)
+    let args: [3]str = ["-p", "--", dir]
+    assert(run("/bin/mkdir", args) == 0)
+    total = 0
+    steps = 0
+    filled = 0
+    return dir
+}
+func finish(dir: str) uses /proc:exec {
+    let args: [3]str = ["-rf", "--", dir]
+    let _done = run("/bin/rm", args)
+}
+func part(prefix: str, n: usize) -> str {
+    if n < 10 { return cat(prefix, cat("0", cat(number(n), ".kd"))) }
+    return cat(prefix, cat(number(n), ".kd"))
+}
+
+func check(dir: str) -> i32 uses /proc:exec {
+    let args: [2]str = ["check", dir]
+    return run(compiler, args)
+}
+func checkJson(dir: str) -> i32 uses /proc:exec {
+    let args: [3]str = ["check", "--json", dir]
+    return run(compiler, args)
+}
+func build(dir: str) -> i32 uses /proc:exec {
+    let args: [6]str = ["-i", "PATH=", compiler, "build", "-o", cat(dir, ".bin")]
+    var all: [7]str
+    for i, s in args { all[i] = s }
+    all[6] = dir
+    return run("/usr/bin/env", all)
+}
+
+func report(ok: bool, what: str) uses /io/stdout:wo, /io/stderr:wo {
+    if ok { println("PASS {}", what); return }
+    failures += 1
+    println("FAIL {}", what)
+    var end = outputSize
+    if end > 600 { end = 600 }
+    eprintln("last output [{}]", output[0..end].as_str())
+}
+
+const Step: str = """
+    // Step # mixes a pair of numbers.
+    struct Pair# { a: u64, b: u64 }
+    const Add#: u64 = #
+    func step#(x: u64) -> u64 {
+        let p = Pair#.{ a: x * 31 + Add#, b: x + 12 }
+        var sum: u64 = 0
+        for i in 0..4 {
+            if i % 2 == 0 { sum = sum + p.a } else { sum = sum + p.b }
+        }
+        return sum % 1000003
+    }
+    """
+
+// Writes files of declarations until the package holds almost size bytes,
+// and returns what the program prints.
+func program(dir: str, size: usize) -> usize uses /fs:rw {
+    var want: u64 = 7
+    var files: usize = 0
+    // Leave room for the calls of a file, 25 bytes each, and the main file.
+    while total + 3000 < size {
+        put("pkg main\n\n")
+        let first = steps
+        while filled < FileSize && total + filled + 25 * (steps - first) + 2500 < size {
+            fill(Step, steps)
+            steps += 1
+        }
+        fill("func part#(x: u64) -> u64 {\n    var y = x\n", files)
+        for k in first..steps {
+            fill("    y = step#(y)\n", k)
+            want = (2 * (want * 31 + (k as u64)) + 2 * (want + 12)) % 1000003
+        }
+        put("    return y\n}\n")
+        save(dir, part("f", files))
+        files += 1
+    }
+    put("pkg main\n\nfunc main() -> i32 uses /io/stdout:wo {\n    var x: u64 = 7\n")
+    for k in 0..files { fill("    x = part#(x)\n", k) }
+    put("    println(\"result {}\", x)\n    return 0\n}\n")
+    save(dir, "main.kd")
+    return want as usize
+}
+// Adds files of comment lines until the package holds exactly size bytes.
+func pad(dir: str, size: usize) uses /fs:rw {
+    var n: usize = 0
+    var files: usize = 0
+    while total < size {
+        put("pkg main\n")
+        while total + filled < size && filled < FileSize {
+            // The parser takes at most 256 comments in a row.
+            if n % 100 == 0 { fill("const Pad#: u8 = 1\n", n) }
+            n += 1
+            var line: usize = 80
+            if size - total - filled < 200 { line = size - total - filled }
+            put("//")
+            for i in 3..line { put("-") }
+            put("\n")
+        }
+        save(dir, part("pad", files))
+        files += 1
+    }
+}
+
+func valid(name: str, size: usize, what: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let dir = start(name)
+    let want = program(dir, size)
+    var ok = total + 5000 > size && check(dir) == 0 && has("check passed")
+    ok = ok && build(dir) == 0
+    var args: [1]str
+    ok = ok && run(cat(dir, ".bin"), args[0..0]) == 0 && text() == cat("result ", cat(number(want), "\n"))
+    report(ok, cat(cat("a package of ", number(total)), cat(" bytes ", what)))
+    finish(dir)
+}
+
+// Refuses the package in both commands, with each part of the message and
+// without a syntax error or a claim of success.
+func refused(dir: str, a: str, b: str, c: str) -> bool uses /proc:exec, /fs:ro {
+    let one = check(dir)
+    let first = one > 0 && has(a) && has(b) && has(c) && !has("KD1001") && !has("check passed")
+    if !first { return false }
+    let two = build(dir)
+    return two > 0 && has(a) && has(b) && has(c) && !has("KD1001") && !fs.exists(cat(dir, ".bin"))
+}
+
+func sizes() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    valid("small", 300000, "in several files builds and runs")
+    valid("large", 1000000, "in several files builds and runs")
+    var dir = start("over")
+    let _result = program(dir, 1100000)
+    var ok = refused(dir, "package main exceeds checker capacity", cat(number(total), " bytes"), "limit 1048576")
+    ok = ok && checkJson(dir) == 1 && has(cat("\"size\":", number(total))) && has("\"limit\":1048576")
+    report(ok, cat(cat("a package of ", number(total)), " bytes is refused with its name, its size and the limit"))
+    finish(dir)
+    dir = start("exact")
+    let _last = program(dir, 900000)
+    pad(dir, Limit)
+    ok = total == Limit && check(dir) == 0 && has("check passed")
+    put("pkg main\n")
+    save(dir, "one.kd")
+    ok = ok && refused(dir, "package main exceeds", "1048585 bytes", "(9 too many)")
+    report(ok, "a package of exactly 1048576 bytes passes and 9 more bytes are refused")
+    finish(dir)
+}
+
+// The error is in the last file of the package and must be the same one
+// that a small package with that file gets.
+func broken(name: str, last: str, code: str, line: str, what: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let sizes: [2]usize = [20000, 600000]
+    for size in sizes {
+        let dir = start(name)
+        let _result = program(dir, size)
+        put("pkg main\n")
+        put(last)
+        save(dir, "z.kd")
+        let ok = refused(dir, cat(cat("z.kd:", line), cat(": KD", code)), code, "")
+        if !ok || size == 600000 { report(ok, what) }
+        finish(dir)
+        if !ok { return }
+    }
+}
+
+func errors() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    broken("type", "func wrong() -> u32 {\n    let n: u32 = \"text\"\n    return n\n}\n", "2015", "3:18", "a type error in the last file of 600000 bytes is reported there")
+    broken("name", "func wrong() -> u64 {\n    return step1(2) + absent(3)\n}\n", "2002", "3:23", "an undefined name in the last file of 600000 bytes is reported there")
+    broken("leak", "linear struct Handle { fd: i32 }\nfunc open() -> Handle { return Handle.{ fd: 3 } }\nfunc wrong() {\n    let h = open()\n}\n", "3101", "5:9", "a leaked linear value in the last file of 600000 bytes is reported there")
+}
+
+func declarations() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let dir = start("constants")
+    put("pkg main\n")
+    for k in 0..6000 { fill("const Value#: u32 = #\n", k) }
+    put("func main() -> i32 { return 0 }\n")
+    save(dir, "a.kd")
+    var ok = check(dir) == 0 && text() == "check passed (6001 declarations)\n"
+    ok = ok && checkJson(dir) == 0 && has("\"decls\":6001")
+    report(ok, "6000 constants pass and every declaration is counted")
+    put("pkg main\nfunc main() -> i32 { return 1 }\n")
+    save(dir, "z.kd")
+    report(refused(dir, "z.kd:2:6: KD2001", "already declared", ""), "a duplicate after 6000 constants is refused")
+    finish(dir)
+    // The checker holds 32768 declarations.
+    let many = start("many")
+    put("pkg main\nfunc main() -> i32 { return 0 }\n")
+    for k in 0..33000 {
+        if filled > 200000 { save(many, part("a", k / 1000)); put("pkg main\n") }
+        fill("var v#: u8\n", k)
+    }
+    save(many, "z.kd")
+    ok = refused(many, "checker capacity: more than 32768 declarations", "stopped at byte", "")
+    ok = ok && checkJson(many) == 1 && has("\"full\":\"declarations\",\"limit\":32768")
+    report(ok, "33001 declarations are refused with the name and size of the full table")
+    finish(many)
+    let run = start("comments")
+    put("pkg main\nfunc main() -> i32 {\n")
+    for k in 0..300 { fill("    // line #\n", k) }
+    put("    return 0\n}\n")
+    save(run, "a.kd")
+    report(refused(run, "checker capacity: more than 256 ", "comment", ""), "300 comments in a row are refused as a limit and not as a syntax error")
+    finish(run)
+}
+
+func word(c: u8) -> bool { return c == 95u8 || (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) }
+var names: [512]str
+var nameCount: usize
+var marks: [8192]usize
+var markCount: usize
+
+// Collects the names that the lines of the source declare at the top level.
+func collect() {
+    let keywords: [7]str = ["func", "struct", "enum", "const", "var", "cap", "type"]
+    var at: usize = 0
+    while at < sourceSize {
+        var a = at
+        while at < sourceSize && source[at] != 10u8 { at += 1 }
+        at += 1
+        if source[a..at].as_str().starts_with("linear ") { a += 7 }
+        var b = a
+        while b < at && word(source[b]) { b += 1 }
+        var known = false
+        for k in keywords { if source[a..b].as_str() == k { known = true } }
+        if !known || source[b] != 32u8 || !word(source[b + 1]) { continue }
+        var end = b + 1
+        while word(source[end]) { end += 1 }
+        assert(nameCount < names.len)
+        names[nameCount] = source[b + 1..end].as_str()
+        nameCount += 1
+    }
+    at = 0
+    while at < sourceSize {
+        if !word(source[at]) { at += 1; continue }
+        var end = at
+        while end < sourceSize && word(source[end]) { end += 1 }
+        for i in 0..nameCount {
+            if names[i] == source[at..end].as_str() {
+                assert(markCount < marks.len)
+                marks[markCount] = end
+                markCount += 1
+                break
+            }
+        }
+        at = end
+    }
+}
+
+// x/web.kd has more syntax per byte than any other library file. Repeat it
+// with other names until the package is almost at the limit.
+func dense() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let file = "x/web.kd"
+    if !fs.exists(file) { println("SKIP the densest library source: no {} here", file); return }
+    arena space(131072) {
+        let data = fs.read_file(space, file) ?? b""
+        sourceSize = data.len
+        for i, c in data { source[i] = c }
+    }
+    let header = "pkg x.web\n"
+    collect()
+    let dir = start("dense")
+    var copies: usize = 0
+    while total + sourceSize + 4 * markCount < Limit {
+        var from: usize = 0
+        for i in 0..sourceSize - header.len {
+            if source[i..i + header.len].as_str() == header { from = i + header.len; break }
+        }
+        put("pkg web\n")
+        let suffix = cat("_", number(copies))
+        for m in 0..markCount {
+            if marks[m] <= from { continue }
+            put(source[from..marks[m]].as_str())
+            put(suffix)
+            from = marks[m]
+        }
+        put(source[from..sourceSize].as_str())
+        save(dir, part("w", copies))
+        copies += 1
+    }
+    let status = check(dir)
+    var ok = copies > 20 && nameCount > 50 && !has("KD1001") && !has("sema failed")
+    if status == 0 { ok = ok && has("check passed") } else { ok = ok && has("checker capacity: more than ") }
+    report(ok, cat(cat("the densest library source repeated to ", number(total)), " bytes has no false error"))
+    finish(dir)
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_capacity path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-capacity.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    sizes()
+    errors()
+    declarations()
+    dense()
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || failures != 0 { return 1 }
+    return 0
+}

@@ -176,10 +176,11 @@ GTSV3RAW. The frozen Go frontend uses a different grammar format.
 
 A directory check parses each file separately, requires one package name
 and checks declarations together in filename order. It skips test files.
-The normalized package must fit in 256 KiB. The same directory form
-works for `verify`. Check each imported package separately. For a single
-file, the CLI also accepts `lint`, `fmt`, `doc`, `test` and `verify`.
-A single-file check may need a type declared by a sibling.
+A package can hold up to 1,048,576 bytes of source. See "Size limits".
+The same directory form works for `verify`. Check each imported package
+separately. For a single file, the CLI also accepts `lint`, `fmt`, `doc`,
+`test` and `verify`. A single-file check may need a type declared by a
+sibling.
 
 JSON errors from parsing, semantic checks and verification include a
 `locations` array in the order of `codes`. Each entry gives the input
@@ -280,8 +281,8 @@ Use `run` for the host platform. To execute a cross-compiled file, move it
 to a matching host or use a compatible emulator.
 
 Native package builds run the checker on the loaded files for each
-local package before code generation. The same 256 KiB normalized source
-limit applies per package. The checker diagnoses unresolved direct calls,
+local package before code generation. The same limit of 1,048,576 bytes
+applies to each package, not to the whole program. The checker diagnoses unresolved direct calls,
 argument counts for named functions, duplicate fields and simple
 overlapping borrows. For state machines it checks the initial state,
 transition names, reachability and nonterminal states with no outgoing
@@ -753,10 +754,9 @@ the server reads the next message normally. To free a document slot, send
 A document that the server cannot check completely gets one `KD1000` diagnostic
 instead of a partial result. The reasons are:
 
-- The text is larger than 262,144 bytes. The compiler inserts semicolons at
-  line ends, and they count. They add about 1 to 2 percent to normal source.
-- The source fills a table of the parser or the checker, for example with about
-  2,000 top-level declarations and comments, or 250 comment lines in a row.
+- The text is larger than 262,144 bytes.
+- The source fills a table of the parser or the checker, for example with more
+  than 250 comment lines in a row or 128 nested levels. See "Size limits".
 - 128 other documents are open.
 
 If an edit makes a document too large, the server drops its text and repeats
@@ -1082,6 +1082,50 @@ digit of its whole part.
 A float literal is computed as its digits divided by a power of ten. With
 more than 15 significant digits the result can differ from the nearest
 `f64` by one unit in the last place.
+
+## Size limits
+
+A package can hold up to 1,048,576 bytes of source. `check` and `build` count
+the files of the package together, without its test files, and refuse a larger
+package without checking any of it:
+
+~~~text
+package app exceeds checker capacity: 1100582 bytes of source, limit 1048576 (52006 too many)
+~~~
+
+A package of any size can also fill one of the tables of the checker. The
+message then names the table, its limit and the place where the checker
+stopped. The package fails, even if no error was found up to that place:
+
+~~~text
+app/a.kd:32770:1: checker capacity: more than 32768 declarations (stopped at byte 480436 of 588932)
+~~~
+
+With `--json` the report has an empty `codes` array and the members `full`,
+`limit`, `offset` and `size`. A package above the size limit has
+`"stage":"package size"`.
+
+These are the limits of the checker that a program is most likely to meet:
+
+| In one | Limit |
+|---|---|
+| package | 32,768 declarations, 65,536 attributes, 131,072 calls of functions declared in the package |
+| package | 131,072 items in one list, such as the elements of an array literal |
+| function | 2,048 locals |
+| struct or enum | 1,024 fields or variants |
+| call | 256 arguments |
+| construct | 256 syntax parts. Each comment line counts as one, so about 250 comment lines in a row are too many |
+| expression or block | 128 nested levels |
+
+The compiler then has limits for the whole program, with all imported
+packages: 1,048,576 tokens, 32,768 functions, 32,768 declarations, 4,194,304
+bytes of source and 16,777,216 bytes of machine code and data. Its message
+starts with `compiler capacity:` and also names the limit.
+
+These limits apply to the compiler too. A tree whose `kudac/standalone`
+package is larger than 262,144 bytes needs a compiler that already has the
+1,048,576-byte limit. The 0.15.1 release refuses such a tree. Build an
+earlier revision of the tree first and use the result as the seed.
 
 ## Runtime limits
 
