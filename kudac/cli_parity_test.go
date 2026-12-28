@@ -666,7 +666,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			t.Fatal(err)
 		}
 		files := corpus[start:]
-		if len(files) != map[string]int{"stdlib": 16, "examples": 18}[root] || root == "examples" && !slices.Contains(files, scene) {
+		if len(files) != map[string]int{"stdlib": 17, "examples": 18}[root] || root == "examples" && !slices.Contains(files, scene) {
 			t.Fatalf("unexpected %s corpus: %v", root, files)
 		}
 		t.Logf("%s %d files", root, len(corpus)-start)
@@ -833,7 +833,7 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 			goFailures = append(goFailures, name)
 		}
 	}
-	if checkFailed != 1 || lintFailed != 2 || warnings != 4 || verifyFailed != 8 || canonical != 9 || exact != len(corpus) {
+	if checkFailed != 1 || lintFailed != 2 || warnings != 4 || verifyFailed != 8 || canonical != 10 || exact != len(corpus) {
 		t.Fatalf("unexpected corpus results: check=%d lint=%d warnings=%d verify=%d canonical=%d exact=%d", checkFailed, lintFailed, warnings, verifyFailed, canonical, exact)
 	}
 	t.Logf("agreement on all %d files for check, strict lint and verify (both rejected %d, %d, %d files, %d KD7010)", len(corpus), checkFailed, lintFailed, verifyFailed, warnings)

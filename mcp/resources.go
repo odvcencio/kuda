@@ -30,7 +30,7 @@ func (s *Server) listResources() []ResourceDef {
 		ResourceDef{
 			URI:         "kuda://api",
 			Name:        "Kuda Offline API Reference",
-			Description: "Compact agent-first overview of Kuda topics, 16 std.* modules, 7 x.* modules, builtins, attributes, and diagnostics.",
+			Description: "Compact agent-first overview of Kuda topics, 17 std.* modules, 7 x.* modules, builtins, attributes, and diagnostics.",
 			MimeType:    "text/plain",
 		},
 		ResourceDef{

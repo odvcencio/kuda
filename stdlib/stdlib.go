@@ -1,4 +1,4 @@
-// Package stdlib embeds Kuda's 16 core std.* modules. Application-specific
+// Package stdlib embeds Kuda's 17 core std.* modules. Application-specific
 // modules live in x/ and Go runtime libraries live in std/.
 package stdlib
 
@@ -16,6 +16,7 @@ var canonicalModules = []string{
 	"core",
 	"crypto",
 	"decimal",
+	"http",
 	"json",
 	"math",
 	"math3d",

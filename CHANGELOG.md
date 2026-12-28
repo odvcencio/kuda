@@ -7,10 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.14.0] - 2026-12-27
 
-Go-style module-path imports, canonical grouped `import (...)` formatting, and C23/`kudac` compiler fixes.
+Go-style module-path imports, `std/http` standard library module (clean Go:Kuda :: GoSX:Shimu boundary), canonical grouped `import (...)` formatting, and C23/`kudac` compiler fixes.
 
 ### Added
 
+- **Standard HTTP/1.1 Library (`stdlib/http.kd` -> `import "std/http"`)**:
+  - Self-contained zero-allocation HTTP/1.1 module (now `17` `std.*` modules): `Method` enum, `Message`, `ParseWire`, `ReadReq`, `Request`/`ReadRequest`/`Parse`/`ParseRequest` receiver methods, `Response` receiver methods (auto-suppressing bodies on `HEAD`), `ChunkWriter`, `Listener` (`Bind`, `Accept`, `LocalPort`, `Close`), `ByteSpan`/`ByteRange` (RFC 9110), `Header`, `AcceptsEncoding`, `Cookie`, `Query`, `FormField`, `Param1`/`Param2First`/`Param2Second`, `EscapeHTML`, `StreamFile`, `NowSeconds`, `NowMillis`.
+  - Baseline security headers with zero hardcoded CORS origins and zero framework-specific auth/CSRF/routing magic.
 - **Go-Style Module-Path Imports (`pkg/manifest.go`, `pkg/resolver.go`, `frontend/`)**:
   - Support `[package].module` in `kuda.toml` (auto-deriving `name` from the last path segment when omitted).
   - Resolve quoted module-path imports (`"std/text"`, `"github.com/org/repo/pkg"`, `"github.com/org/dep/sub"`) with short package declarations (`pkg server`), preserving `KD5004` `internal/` visibility, symlink containment, and `KD5003` rejection of relative/absolute/backslash paths.
