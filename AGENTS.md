@@ -2,25 +2,42 @@
 
 This guide is for human contributors and coding agents modifying `github.com/odvcencio/kuda`. Keep changes minimal, deterministic, dependency-free, and grounded in measured verification.
 
+## 0. Hard Rule: No New Go Code
+
+**Do not add new Go code to `odvcencio/kuda`.** The Stage-0 Go compiler is frozen in maintenance and retirement mode while pure-Kuda `kudac/` absorbs every compiler and CLI capability.
+
+- **Zero new `.go` files** anywhere in the repository: no new Go packages, CLI subcommands, MCP tools, or `*_test.go` files.
+- **Zero net Go line growth**: `go_added <= go_deleted` across every PR.
+- **All new features MUST be written in pure Kuda**:
+  - Compiler, CLI, formatter, doc, test, merge, and analysis tooling → `kudac/*.kd`
+  - Core standard library → `stdlib/*.kd`
+  - Application modules → `x/*.kd`
+  - Tests for new pure-Kuda tooling → pure `.kd` programs and shell verification scripts (`scripts/*.sh`) driving native `kudac`
+- **Strictly bounded edits to existing `.go` files** (only these four exceptions are allowed):
+  1. Deleting Go code as `kudac` absorbs subsystems.
+  2. Zero-net-line release version metadata (`kudaVersion`, `CompilerVersion`, existing version assertions).
+  3. Adding a new `.kd` unit name to the existing unit slice in `kudac/driver.go` (0 net Go lines) so `kudac` bundles a new `kudac/*.kd` file.
+  4. Security or bootstrap-blocking Stage-0 bugfixes explicitly approved by the repository owner.
+- **Mechanical gate**: run `bash scripts/check_no_new_go.sh origin/main` before every PR (`make no-new-go`).
+
 ## 1. Repository Map
 
 | Path | Role |
 |---|---|
+| `kudac/` | **Primary target for new features**: pure-Kuda self-hosted compiler & native CLI (`gtsv3`, `ast`, `sema`, `ir`, `lower`, `emit_*`, `native_*`, `pkg`, `lint`, `fmt`, `verify`, `doc`, `test_runner`, `lsp`, `mcp`, `cli_main`) |
 | `grammar/` | Canonical `GLR=0` `.kd` grammar (`grammar.go`, embedded `kuda.bin`, `highlights.scm`, `tags.scm`) |
-| `ir/` | Frozen Typed MIR (`types.go`, `mir.go`, `receipt.go`, pure optimizer `opt.go`) |
-| `frontend/` | Lex/parse, `sema`, generics, `@derive`, `@grad`, `@requires`/`@ensures`, `cap` synthesis, `consteval`, `@fsm` (`KD2701`–`KD2703`), `par` race (`KD3007`), `@budget` (`KD3006`), `diag_catalog.go` (`64/64`), fuzzers |
-| `pkg/` | `kuda.toml` manifest, workspaces, `kuda.lock`, import DAG (`KD5001`), `[capabilities]` (`KD4202`), `.kuda/cache/` |
+| `ir/` | Frozen Stage-0 Typed MIR (`types.go`, `mir.go`, `receipt.go`, pure optimizer `opt.go`) |
+| `frontend/` | Stage-0 lex/parse, `sema`, generics, `@derive`, `@grad`, `@requires`/`@ensures`, `cap` synthesis, `consteval`, `@fsm` (`KD2701`–`KD2703`), `par` race (`KD3007`), `@budget` (`KD3006`), `diag_catalog.go`, fuzzers |
+| `pkg/` | Stage-0 `kuda.toml` manifest, workspaces, `kuda.lock`, import DAG (`KD5001`), `[capabilities]` (`KD4202`), `.kuda/cache/` |
 | `stdlib/` | 16 core embedded Kuda modules imported as `std.*` |
 | `x/` | 7 embedded application modules imported as `x.*` (`media`, `netplay`, `scene3d`, `slides`, `textlayout`, `turboquant`, `web`) |
-| `emit/` | Backends: `c23/` (`ftlc`/`zig`/`clang`/`gcc`), `portable/` (9 zero-C targets), `gopkg/` (`CGO_ENABLED=0` Plan 9 `.s` + `-race` twin), `wasm32/` (`0xFD` `simd128`), `js/` (`cap_bridge`, `nav_loader`, `kdm_hydrate`), `c23parser/` |
-| `kdm/` & `devserver/` | Zero-VDOM `.kdm` markup, file-based router, `@action` CSRF, formal verifier (`KD6007`/`KD6008`), live HTTP/SSE server |
-| `std/` & `scene3d/` | Go host, GPU, and compiler runtime libraries (`decimal`, `gfx3d`, `netplay`, `sci`, `task`, `turboquant`, `web`) and standalone native/browser `scene3d` (`0` `std/web` imports) |
-| `dsl/` & `legacy/` | `dsl/arbiter/` (`.arb`), `dsl/eos/` (`.eos`), `legacy/` (COBOL/Fortran + Lean 4 receipts) |
+| `emit/` | Stage-0 backends: `c23/` (`ftlc`/`zig`/`clang`/`gcc`), `native/`, `portable/`, `gopkg/`, `wasm32/` (`0xFD` `simd128`), `js/`, `ptx/`, `c23parser/` |
+| `kdm/` | Zero-VDOM `.kdm` markup, `@stream component` SSR lowering, formal verifier (`KD6007`/`KD6008`) |
 | `verify/` & `lint/` | Abstract contracts, `rfork` attenuation, deadlock/budget prover, FSM prover, TLA+/Lean 4/Mermaid exports, architectural watch-out linter (`KD7001`–`KD7014`) |
 | `attest/` & `cellrun/` | SLSA v1.0, CycloneDX 1.5 SBOM, `AuditBinaryAuto` (ELF64/Mach-O 64/PE32+/WASM32/JS/GoPkg), Tier-1 `cells v0.5.0` runner |
 | `check/`, `lsp/`, `mcp/`, `editors/` | Incremental `overlay` Merkle checker, LSP 3.17 (`.kd` + `.kdm`), MCP `2025-03-26` server, VS Code/Neovim/Zed configs |
 | `selfhost/` | Self-hosted `compiler.kd` reaching Stage 2 == Stage 3 cryptographic fixed point |
-| `cmd/kuda/` & `examples/` | Unified `kuda` CLI and runnable `.kd`/`.kdm`/`.eos` examples |
+| `cmd/kuda/` & `examples/` | Stage-0 unified `kuda` CLI and runnable `.kd`/`.kdm` examples |
 
 ## 2. Four Architectural Watch-Outs (Mechanically Enforced)
 
@@ -28,7 +45,7 @@ Every change must uphold these four boundary invariants (full rationale and Do/D
 
 1. **`KD7001` — Keep `/gpu` as a coarse command/buffer boundary**: Pass bulk buffers and `FrameGraph` command streams across `/gpu`. Never issue per-pixel or per-tensor 9P `p9::read`/`p9::write` calls inside loops.
 2. **`KD7002` — Keep `.kdm` DOM patches coarse and batched**: Compute `signal`, `derived`, and state-machine logic purely in WASM locals/globals and emit at most one fused 24-byte `GSXM` diff per handler dispatch across `/dom/<island>/patches`.
-3. **`KD7003` — Never wrap pure in-memory data structures or compiler passes as `memfs` files**: Reserve `memfs` strictly for testing, sandboxing, and genuine `rfork` boundary substitution. Keep `ir/`, `frontend/`, `std/sci/`, `std/turboquant/`, and `selfhost/` purely in memory.
+3. **`KD7003` — Never wrap pure in-memory data structures or compiler passes as `memfs` files**: Reserve `memfs` strictly for testing, sandboxing, and genuine `rfork` boundary substitution. Keep `ir/`, `frontend/`, `kudac/` pure passes, `stdlib/`, `x/`, and `selfhost/` purely in memory.
 4. **`KD7004` — Keep `cap` schemas minimal**: Expose small, stable 7-verb Plan 9 capability interfaces (`open`/`walk`, `read`, `write`, `ctl`, `stat`, `watch`, `clunk`) with shallow paths (`<= 3` segments, `<= 16` entries) instead of proliferating bespoke verbs or deep virtual hierarchies.
 
 ## 3. Hard Repository Rules
@@ -48,6 +65,7 @@ Every change must uphold these four boundary invariants (full rationale and Do/D
 Always run with `GOWORK=off`:
 
 ```sh
+bash scripts/check_no_new_go.sh origin/main
 GOWORK=off CGO_ENABLED=0 go vet ./...
 GOWORK=off CGO_ENABLED=1 go vet ./...
 GOWORK=off go test -race -count=1 ./...
@@ -58,7 +76,7 @@ GOWORK=off go run ./cmd/kuda check examples
 GOWORK=off go run ./cmd/kuda bootstrap --json
 ```
 
-When modifying `lint/`, `kdm/`, `std/gfx3d/`, `std/sci/`, `std/turboquant/`, `frontend/`, or `ir/`, also run `GOWORK=off go test -race -v -count=1 ./lint` (and `kuda lint`) to confirm zero Watch-Out violations.
+When modifying `lint/`, `kdm/`, `kudac/`, `frontend/`, or `ir/`, also run `GOWORK=off go test -race -v -count=1 ./lint` (and `kuda lint`) to confirm zero Watch-Out violations.
 
 ## 5. Pull Request Expectations
 

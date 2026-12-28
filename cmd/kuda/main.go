@@ -6,7 +6,7 @@ import (
 	"os"
 )
 
-const kudaVersion = "0.11.0"
+const kudaVersion = "0.12.0"
 
 // The release packager supplies this even on a linked Git worktree,
 // where the Go toolchain may omit vcs.revision from the build info.

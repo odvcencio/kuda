@@ -10,9 +10,8 @@ Thank you for contributing to Kuda (`δ&`). Every change should preserve Kuda's 
 - **Dependencies** (zero `replace` directives in `go.mod`):
   - `github.com/odvcencio/gotreesitter v1.0.0-rc.4` (direct from GitHub)
   - `github.com/odvcencio/cells v0.5.0` (direct from GitHub)
-  - Optional: `../arbiter` (for full 7-file `dsl/arbiter` corpus tests; override with `ARBITER_DIR`)
 - **Optional toolchain binaries** (auto-discovered via env vars, `PATH`, and standard user install paths):
-  - `ftlc` (`$FTLC`, `PATH`, `~/.local/bin/ftlc`, or `~/.ftlc/bin/ftlc`) — required for `c23`, `gopkg` AVX2 `.s`, `cellrun`, `selfhost`, and `legacy` C23 oracle checks
+  - `ftlc` (`$FTLC`, `PATH`, `~/.local/bin/ftlc`, or `~/.ftlc/bin/ftlc`) — required for `bin` (`c23`), `gopkg` AVX2 `.s`, `cellrun`, `selfhost`, and `kudac` parity checks
   - `node` (`$KUDA_NODE`, `$NODE`, `PATH`, or latest `~/.nvm/versions/node/*/bin/node`) — required for WASM32/JS runtime parity tests
   - `naga` (`PATH` or `~/.cargo/bin/naga`), `glslangValidator`, `spirv-val`, `libvulkan.so.1` — required for live Vulkan & shader validation tests
 
@@ -24,6 +23,7 @@ make doctor
 
 ## Coding & Repository Rules
 
+0. **No new Go code**: Zero new `.go` files and zero net Go line growth (`go_added <= go_deleted`). Implement all new features in pure Kuda (`kudac/*.kd`, `stdlib/*.kd`, `x/*.kd`) with pure `.kd` / shell verification scripts (`scripts/*.sh`). See `AGENTS.md` section 0 for the strictly bounded exceptions.
 1. **No root `gotreesitter/grammars` catalog imports**: Never import `github.com/odvcencio/gotreesitter/grammars` in production or test code. Import only `grammar.Blob()` (`grammar/kuda.bin`) or standalone single-language grammars (`gotreesitter/grammars/{cobol,fortran,lean}`).
 2. **No host-specific paths or machine names**: Never commit absolute home paths (`/home/...`), temporary scratch paths, or local hostnames. Resolve external tools via env vars, `PATH`, or user-home relative fallbacks.
 3. **Document every `KDxxxx` diagnostic code**: Every diagnostic code emitted under `frontend/`, `pkg/`, `check/`, or `emit/` uses the `KDxxxx` prefix and must have a matching catalog entry in `frontend/diag_catalog.go` (enforced by `frontend/diag_catalog_test.go`).
@@ -35,6 +35,9 @@ make doctor
 Run all commands with `GOWORK=off` from the repository root:
 
 ```bash
+# Enforce the Spartan pure-Kuda policy (zero new .go files, net <= 0)
+bash scripts/check_no_new_go.sh origin/main
+
 # Static checks (both pure-Go and CGo paths)
 make vet
 # equivalent to:
@@ -47,12 +50,13 @@ make test-race
 # Self-hosting Stage-1 -> Stage-2 -> Stage-3 fixed-point check
 make bootstrap
 
-# Fuzz smoke tests (parser/checker/lowerer, manifest, Arbiter DSL)
+# Fuzz smoke tests (parser/checker/lowerer, manifest)
 make fuzz-smoke
 ```
 
 ## Pull Request Checklist
 
+- [ ] `bash scripts/check_no_new_go.sh origin/main` passes (0 new `.go` files, net Go lines `<= 0`).
 - [ ] `make vet` passes cleanly (`CGO_ENABLED=0` and `CGO_ENABLED=1`).
 - [ ] `make test-race` passes across all packages with tests.
 - [ ] `make bootstrap` confirms `fixed_point_c: true`, `fixed_point_bin: true`, and `65/65` zero-alloc functions (required for changes touching `frontend/`, `ir/`, `emit/c23/`, `emit/c23parser/`, or `selfhost/`).
