@@ -317,6 +317,12 @@ use one scale per 64 columns per row. Launch 128 threads and `ceil(N/4)`
 blocks. A lane adds four eight-column dot products before applying the
 scale. This matches the wide CUDA reduction order during decode.
 
+Use `kd_q4_multi32` for two or three projections of the same input.
+After the seven arguments above, pass two sets of weights, scales, bias,
+output and row count, in that order. Set the last five arguments to zero
+for two projections. Use disjoint outputs and launch `ceil(total_rows/4)`
+blocks. Keep the sum of row counts at or below 2³¹−1.
+
 **Short prompts and batches** use `kd_rows_FORMAT_BATCH` with the same
 parameters as Tensor Core prefill plus a trailing positive group size.
 Use a null scale pointer and group size one for FP32. Launch 128 threads
