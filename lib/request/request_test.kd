@@ -1,0 +1,119 @@
+// Run with the module source so this test uses the native x.web parser.
+// cat lib/request/request.kd lib/request/request_test.kd | kuda run --no-cache -
+pkg request
+
+import x.web
+
+var input: [65664]u8
+
+func fragments() -> bool {
+    let post = b"POST /upload HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\n\r\n"
+    let src = b"POST /upload HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\n\r\na\x00\r\nGET / HTTP/1.1\r\nHost: local\r\n\r\n"
+    // Every split, including the final CR/LF, must wait for the full body.
+    for n in 0..post.len + 4 {
+        let m: web.Message = Inspect(src[..n], src.len)
+        if m.state != 0 || m.used != 0 {
+            return false
+        }
+        if n < post.len {
+            if m.body != 0 {
+                return false
+            }
+        } else if m.body != post.len || m.length != 4 {
+            return false
+        }
+    }
+    let done = Inspect(src, src.len)
+    if done.state != 1 || done.body != post.len || done.used != post.len + 4 {
+        return false
+    }
+    let next = Inspect(src[done.used..], src.len - done.used)
+    return next.state == 1 && next.length == 0 && next.used == src.len - done.used
+}
+
+func large_body() -> bool {
+    let head = b"POST /binary HTTP/1.1\r\nHost: local\r\nContent-Length: 65536\r\n\r\n"
+    let size = head.len + 65536
+    for i in 0..head.len {
+        input[i] = head[i]
+    }
+    for i in head.len..size {
+        input[i] = (i & 255) as u8
+    }
+    let cuts: [4]usize = [head.len, 16384, 32768, size - 1]
+    for i in 0..cuts.len {
+        let m: web.Message = Inspect(input[..cuts[i]], size)
+        if m.state != 0 || m.body != head.len || m.length != 65536 {
+            return false
+        }
+    }
+    // Reject the announced size before waiting for the rest of the bytes.
+    if Inspect(head, size - 1).state != -413 {
+        return false
+    }
+    if Inspect(input[..size], size - 1).state != -413 {
+        return false
+    }
+    let m = Inspect(input[..size], size)
+    return m.state == 1 && m.body == head.len && m.length == 65536 && m.used == size
+}
+
+func header_limit() -> bool {
+    let prefix = b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\nX-Pad: "
+    let end = b"\r\n\r\n"
+    for i in 0..prefix.len {
+        input[i] = prefix[i]
+    }
+    for i in prefix.len..16380 {
+        input[i] = 97
+    }
+    for i in 0..end.len {
+        input[16380 + i] = end[i]
+    }
+    if Inspect(input[..16383], 16383).state != -413 {
+        return false
+    }
+    if Inspect(input[..16383], input.len).state != 0 {
+        return false
+    }
+    let head = Inspect(input[..16384], 16385)
+    if head.state != 0 || head.body != 16384 || head.length != 1 {
+        return false
+    }
+    input[16384] = 0
+    let full = Inspect(input[..16385], 16385)
+    if full.state != 1 || full.used != 16385 {
+        return false
+    }
+    // The terminating LF now falls one byte past the independent head limit.
+    input[16380] = 97
+    for i in 0..end.len {
+        input[16381 + i] = end[i]
+    }
+    return Inspect(input[..16384], input.len).state == -431 && Inspect(input[..16385], input.len).state == -431
+}
+
+func main() -> i32 {
+    if !fragments() {
+        return 1
+    }
+    if !large_body() {
+        return 2
+    }
+    if !header_limit() {
+        return 3
+    }
+    if Inspect(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 256).state != -400 {
+        return 4
+    }
+    if Inspect(b"POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n", 256).state != -400 {
+        return 5
+    }
+    if Inspect(b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n", 256).state != -400 {
+        return 6
+    }
+    if Inspect(b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 18446744073709551616\r\n\r\n", 256).state != -400 {
+        return 7
+    }
+    return 0
+}
