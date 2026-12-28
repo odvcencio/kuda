@@ -4,7 +4,7 @@
 // stage sees one compiler ELF and read-only source inputs in a new root.
 var captured: [262144]u8
 var used: usize
-var paths: [65536]u8
+var paths: [131072]u8
 var cursor: usize
 var output: str
 var src: str = "kudac/standalone"
@@ -225,12 +225,368 @@ func checkGrammar(seed: str, next: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo
     var n: usize
     let status = proc.run("/usr/bin/env",check,b"",captured,&mut n,5000)?
     assert(status == 1 && str.contains(captured[0..n].as_str(),"KD1001"))
+    // An unused module still has to parse under the supplied grammar.
+    let invalid = cat(output,"/unused.kd")
+    let list = cat(output,"/invalid.libs")
+    let out = cat(output,"/invalid-compiler")
+    save(invalid,b"pkg unused\nfunc broken( {")?
+    save(list,cat("grammar/kuda.rules\ngrammar/kuda.gtsv3raw\nunused=",invalid).bytes())?
+    var compile: [6]str = ["build","--bundle",list,"-o",out,src]
+    let failed = proc.run(next,compile,b"",captured,&mut n,15000)?
+    assert(failed != 0 && !fs.exists(out) && str.contains(captured[0..n].as_str(),"KD1001"))
     let bad = cat(output,"/conflict.rules")
     substitute(rules,bad,"_var_ident 0R","_var_ident -")?
     makeTable[4] = bad
     makeTable[5] = cat(output,"/conflict.raw")
     let rejected = proc.run("/usr/bin/env",makeTable,b"",captured,&mut n,5000)?
     assert(rejected != 0 && !fs.exists(makeTable[5]) && str.contains(captured[0..n].as_str(),"unresolved grammar conflicts"))
+}
+
+// Require matching diagnostics from the rebuilt compiler. Each program
+// uses a fresh file so the cases also exercise the normal ASI and CLI paths.
+func checkFlow(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let token = "pkg test\nlinear struct Token { id: i32 }\nfunc consume(v:Token) {}\nfunc look(v:&Token) {}\n"
+    let errors = "pkg errs\nenum E { One, Two }\nenum F { Bad }\nfunc f() -> i64 ! E { return 1 }\n"
+    diagnostic(seed,"verify","/flow-KD3101_unconsumed_linear.kd","pkg lin1\nlinear struct Token { id: u64 }\nfunc leak() -> void {\n    let t: Token = Token.{ id: 1 };\n}\n",1,"KD3101")?
+    diagnostic(seed,"verify","/flow-KD3101_overwrite_live_linear.kd","pkg lin1b\nlinear struct Token { id: u64 }\nfunc overwrite() -> u64 {\n    var t: Token = Token.{ id: 1 };\n    t = Token.{ id: 2 };\n    return t.id;\n}\n",1,"KD3101")?
+    diagnostic(seed,"verify","/flow-KD3102_use_after_move.kd","pkg lin2\nlinear struct Conn { id: u64 }\nfunc close_conn(c: Conn) -> void {}\nfunc twice(c: Conn) -> void {\n    close_conn(c);\n    close_conn(c);\n}\n",1,"KD3102")?
+    diagnostic(seed,"verify","/flow-KD3103_illegal_typestate_transition.kd","pkg lin3\n@fsm(initial = Idle, terminal = \"Done\")\n@transition(\"Idle -> Auth\", \"Auth -> Done\")\nenum ConnState : u8 { Idle = 0, Auth = 1, Done = 2 }\n\n@typestate(ConnState)\nlinear struct Conn { fd: i64 }\n\n@transition(\"Auth -> Done\")\nfunc finish(c: Conn) -> Conn {\n    return c;\n}\n\nfunc bad() -> void {\n    let c: Conn = Conn.{ fd: 1 };\n    let c2: Conn = finish(c);\n    let _x: i64 = c2.fd;\n}\n",1,"KD3103")?
+    diagnostic(seed,"verify","/flow-KD3104_typestate_dropped_non_terminal.kd","pkg lin4\n@fsm(initial = Open, terminal = \"Closed\")\n@transition(\"Open -> Closed\")\nenum PortState : u8 { Open = 0, Closed = 1 }\n\n@typestate(PortState)\nlinear struct Port { id: i64 }\n\nfunc forget_close() -> void {\n    let p: Port = Port.{ id: 7 };\n}\n",1,"KD3104")?
+    diagnostic(seed,"verify","/flow-KD3105_alt_cancel_unsafe_outer_mutation.kd","pkg lin5\nfunc unsafe_alt(ch: chan<i64>) -> i64 {\n    var n: i64 = 0;\n    alt {\n        v := <-ch => { n = v; }\n        timeout(10ms) => { n = -1; }\n    }\n    return n;\n}\n",1,"KD3105")?
+    diagnostic(seed,"verify","/flow-KD3106_drop_alloc_and_panic.kd","pkg lin6\nlinear struct BadRes { id: i64 }\nfunc (self: &mut BadRes) drop() -> void {\n    arena tmp(1KiB) {}\n    assert(self.id >= 0);\n}\n",1,"KD3106")?
+    diagnostic(seed,"verify","/flow-happy.kd","pkg ts_ok\n@fsm(initial = Open, terminal = \"Closed\")\n@transition(\"Open -> Closed\")\nenum ConnState : u8 { Open = 0, Closed = 1 }\n\n@typestate(ConnState)\nlinear struct Conn { fd: i64 }\n\nfunc (self: &mut Conn) drop() -> void {}\n\n@transition(\"Open -> Closed\")\nfunc close_conn(c: Conn) -> Conn {\n    return c;\n}\n\nfunc happy() -> void {\n    let c: Conn = Conn.{ fd: 4 };\n    let closed: Conn = close_conn(c);\n    let _done: Conn = closed;\n}\n\n@atomic_step\nfunc safe_alt_atomic(ch: chan<i64>) -> i64 {\n    var n: i64 = 0;\n    alt {\n        v := <-ch => { n = v; }\n        timeout(10ms) => { n = -1; }\n    }\n    return n;\n}\n\nfunc safe_alt_defer(ch: chan<i64>) -> i64 {\n    var n: i64 = 0;\n    alt {\n        v := <-ch => {\n            defer { n = 0; }\n            n = v;\n        }\n        timeout(10ms) => {\n            let local: i64 = -1;\n            let _k: i64 = local;\n        }\n    }\n    return n;\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3201_non_exhaustive_match.kd","pkg errs\nenum ErrA { Fail }\nenum ErrB { Bad }\nfunc f() -> i64 ! (ErrA | ErrB) { return 0; }\nfunc g() -> i64 {\n    let r = f();\n    return match r {\n        Result.Ok(v) => v,\n        ErrA.Fail => -1,\n    };\n}\n",1,"KD3201")?
+    diagnostic(seed,"verify","/flow-KD3202_incompatible_try_widening.kd","pkg errs\nenum ErrA { Fail }\nenum ErrB { Bad }\nenum ErrC { Timeout }\nfunc leaf() -> i64 ! ErrC { return 0; }\nfunc caller() -> i64 ! (ErrA | ErrB) {\n    let x = leaf()?;\n    return x;\n}\n",1,"KD3202")?
+    diagnostic(seed,"verify","/flow-KD3203_discarded_error_union.kd","pkg errs\nenum ErrA { Fail }\nfunc leaf() -> i64 ! ErrA { return 0; }\nfunc caller() -> i64 {\n    leaf();\n    return 1;\n}\n",1,"KD3203")?
+    diagnostic(seed,"verify","/flow-KD3101-Bad.kd","pkg app\nlinear struct Token { id: u64 }\nfunc leak() { let t = Token.{ id: 1 }; }\n",1,"KD3101")?
+    diagnostic(seed,"verify","/flow-KD3101-Good.kd","pkg app\nlinear struct Token { id: u64 }\nfunc consume(t: Token) -> u64 { return t.id; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3102-Bad.kd","pkg app\nlinear struct Conn { id: u64 }\nfunc close(c: Conn) {}\nfunc twice(c: Conn) { close(c); close(c); }\n",1,"KD3102")?
+    diagnostic(seed,"verify","/flow-KD3102-Good.kd","pkg app\nlinear struct Conn { id: u64 }\nfunc close(c: Conn) {}\nfunc once(c: Conn) { close(c); }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3103-Good.kd","pkg app\n@fsm(initial = Idle, terminal = \"Done\")\n@transition(\"Idle -> Done\")\nenum S : u8 { Idle = 0, Done = 1 }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3104-Good.kd","pkg app\n@fsm(initial = Open, terminal = \"Closed\")\n@transition(\"Open -> Closed\")\nenum ConnState : u8 { Open = 0, Closed = 1 }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3105-Bad.kd","pkg app\nfunc unsafe_alt(ch: chan<i64>) -> i64 {\n    var n: i64 = 0;\n    alt {\n        v := <-ch => { n = v; }\n        timeout(10ms) => { n = -1; }\n    }\n    return n;\n}\n",1,"KD3105")?
+    diagnostic(seed,"verify","/flow-KD3105-Good.kd","pkg app\n@atomic_step\nfunc safe_alt(ch: chan<i64>) -> i64 {\n    var n: i64 = 0;\n    alt {\n        v := <-ch => { n = v; }\n        timeout(10ms) => { n = -1; }\n    }\n    return n;\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3106-Good.kd","pkg app\nlinear struct Res { id: u64 }\nimpl Res {\n    @no_drop_alloc\n    func drop(self: &mut Res) {}\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3201-Good.kd","pkg app\nenum ErrA { Fail }\nenum ErrB { Bad }\nfunc f() -> i64 ! (ErrA | ErrB) { return 0; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3202-Good.kd","pkg app\nenum ErrA { Fail }\nenum ErrB { Bad }\nfunc f() -> i64 ! (ErrA | ErrB) { return 0; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3203-Good.kd","pkg app\nenum IoErr { Eof }\nfunc read() -> i64 ! IoErr { return 0; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"check","/flow-check-KD3204-Bad.kd","pkg app\n@no_panic\nfunc div(a: i64, b: i64) -> i64 { return a / b; }\n",1,"KD3204")?
+    diagnostic(seed,"verify","/flow-KD3204-Bad.kd","pkg app\n@no_panic\nfunc div(a: i64, b: i64) -> i64 { return a / b; }\n",1,"div_non_zero")?
+    diagnostic(seed,"verify","/flow-KD3204-Good.kd","pkg app\n@no_panic\nfunc safe_div(a: i64, b: i64) -> i64 {\n    if b == 0 {\n        return 0;\n    }\n    return a / b;\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3205-Bad.kd","pkg app\nfunc cleanup() {}\nfunc run() { errdefer cleanup(); }\n",1,"KD3205")?
+    diagnostic(seed,"verify","/flow-KD3205-Good.kd","pkg app\nfunc cleanup() {}\nfunc main() ! { errdefer cleanup(); fail 1; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3206-Bad.kd","pkg app\nenum ErrA { Fail }\nfunc f() -> i64 ! ErrA { return 0; }\nfunc g() -> i64 {\n    let r = f();\n    return match r {\n        Result.Ok(v) => v,\n        ErrA.Fail => -1,\n        ErrA.Fail => -2,\n    };\n}\n",1,"KD3206")?
+    diagnostic(seed,"verify","/flow-KD3206-Good.kd","pkg app\nenum ErrA { Fail }\nfunc f() -> i64 ! ErrA { return 0; }\nfunc g() -> i64 {\n    let r = f();\n    return match r {\n        Result.Ok(v) => v,\n        ErrA.Fail => -1,\n    };\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3207-Bad.kd","pkg app\nenum ErrA { Fail }\nfunc step() -> i64 ! ErrA { return 1; }\nfunc run() -> i64 ! ErrA { return step().context(\"step\")?; }\n",1,"KD3207")?
+    diagnostic(seed,"verify","/flow-KD3207-Good.kd","pkg app\nenum ErrA { Fail }\nfunc step() -> i64 ! ErrA { return 1; }\n@trace(trace)\nfunc run(trace: &mut ErrorTrace) -> i64 ! ErrA { return step().context(\"step\")?; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3208-Bad.kd","pkg app\nenum ErrA { Fail }\nfunc step() -> i64 ! ErrA { return 1; }\n@trace(trace)\nfunc run(trace: &mut ErrorTrace, msg: str) -> i64 ! ErrA { return step().context(msg)?; }\n",1,"KD3208")?
+    diagnostic(seed,"verify","/flow-KD3208-Good.kd","pkg app\nenum ErrA { Fail }\nfunc step() -> i64 ! ErrA { return 1; }\n@trace(trace)\nfunc run(trace: &mut ErrorTrace) -> i64 ! ErrA { return step().context(\"step\")?; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3209-Bad.kd","pkg app\nenum ErrA { Fail }\nfunc step() -> i64 ! ErrA { return 1; }\n@realtime\nfunc run() -> i64 ! ErrA { return step().context(\"step\")?; }\n",1,"KD3209")?
+    diagnostic(seed,"verify","/flow-KD3209-Good.kd","pkg app\nenum ErrA { Fail }\nfunc step() -> i64 ! ErrA { return 1; }\n@realtime\nfunc run() -> i64 ! ErrA { return step()?; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3210-Bad.kd","pkg app\nenum ErrA { Bad { code: u32 } }\nenum ErrB { Other }\nfunc run() -> i64 ! ErrA { fail ErrB.Other; }\n",1,"KD3210")?
+    diagnostic(seed,"verify","/flow-KD3210-Good.kd","pkg app\nenum ErrA { Bad { code: u32 } }\nfunc run() -> i64 ! ErrA { fail ErrA.Bad.{code: 1}; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-linear-copy.kd",cat(token,"func test(ok:bool) { let x = Token.{id:3}; let y=x; consume(y); consume(x) }\n"),1,"KD3102")?
+    diagnostic(seed,"verify","/flow-linear-borrow.kd",cat(token,"func test(ok:bool) { let x = Token.{id:3}; look(&x); consume(x) }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-linear-borrow-moved.kd",cat(token,"func test(ok:bool) { let x = Token.{id:3}; consume(x); look(&x) }\n"),1,"KD3102")?
+    diagnostic(seed,"verify","/flow-linear-branches.kd",cat(token,"func test(ok:bool) { let x = Token.{id:3}; if ok { consume(x) } else { consume(x) } }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-linear-once.kd",cat(token,"func test(ok:bool) { let x = Token.{id:3}; if ok { consume(x) } }\n"),1,"KD3101")?
+    diagnostic(seed,"verify","/flow-linear-loop.kd",cat(token,"func test(ok:bool) { let x = Token.{id:3}; while ok { consume(x) } }\n"),1,"KD3102")?
+    diagnostic(seed,"verify","/flow-linear-early.kd",cat(token,"func test(ok:bool) { let x = Token.{id:3}; if ok { return } consume(x) }\n"),1,"KD3101")?
+    diagnostic(seed,"verify","/flow-linear-shadow.kd",cat(token,"func test(ok:bool) { let x = Token.{id:3}; if ok { let x=Token.{id:4}; consume(x) } consume(x) }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-linear-branch-return.kd",cat(token,"func test(ok:bool) { let x = Token.{id:3}; if ok { consume(x); return } consume(x) }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-linear-alias-field.kd",cat(token,"func test(ok:bool) { let x = Token.{id:3}; consume(x); let y=x.id }\n"),1,"KD3102")?
+    diagnostic(seed,"verify","/flow-linear-drop.kd",cat(token,"func test(ok:bool) { let x = Token.{id:3}; consume(x); let y = Token.{id:4} }\n"),1,"KD3101")?
+    diagnostic(seed,"verify","/flow-linear-branch-use.kd",cat(token,"func test(ok:bool) { let x = Token.{id:3}; if ok { consume(x) } else { consume(x) } look(&x) }\n"),1,"KD3102")?
+    let cleanup = cat(token,"enum Fault { Stop }\nfunc work() -> i32 ! Fault { return 1 }\nfunc run() -> i32 ! Fault { let x=Token.{id:7}; ")
+    diagnostic(seed,"verify","/flow-err-leak.kd",cat(cleanup,"let v=work()?; consume(x); return v }\n"),1,"KD3101")?
+    diagnostic(seed,"verify","/flow-err-success-leak.kd",cat(cleanup,"errdefer consume(x); return 1 }\n"),1,"KD3101")?
+    diagnostic(seed,"verify","/flow-err-success.kd",cat(cleanup,"errdefer consume(x); let v=work()?; consume(x); return v }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-err-block.kd",cat(cleanup,"errdefer { consume(x) } let v=work()?; consume(x); return v }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-err-explicit.kd",cat(cleanup,"errdefer consume(x); fail Fault.Stop }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-err-explicit-double.kd",cat(cleanup,"errdefer consume(x); consume(x); fail Fault.Stop }\n"),1,"KD3102")?
+    diagnostic(seed,"verify","/flow-err-try-double.kd",cat(cleanup,"errdefer consume(x); consume(x); return work()? }\n"),1,"KD3102")?
+    diagnostic(seed,"verify","/flow-err-defer.kd",cat(cleanup,"defer consume(x); return work()? }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-err-scope.kd",cat(cleanup,"if true { errdefer consume(x); let v=work()? } let v=work()?; consume(x); return v }\n"),1,"KD3101")?
+    diagnostic(seed,"verify","/flow-err-expired.kd",cat(cleanup,"if true { errdefer consume(x); let v=work()? } consume(x); return 1 }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-err-twice.kd",cat(cleanup,"errdefer consume(x); errdefer consume(x); fail Fault.Stop }\n"),1,"KD3102")?
+    diagnostic(seed,"verify","/flow-err-return-double.kd",cat(cleanup,"errdefer consume(x); consume(x); return work() }\n"),1,"KD3102")?
+    diagnostic(seed,"verify","/flow-err-borrow.kd",cat(cleanup,"errdefer look(&x); let v=work()?; consume(x); return v }\n"),1,"KD3101")?
+    diagnostic(seed,"verify","/flow-err-safe-early.kd",cat(cleanup,"consume(x); let v=work()?; return v }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-err-nested.kd",cat(cleanup,"errdefer consume(x); if true { let x=Token.{id:1}; errdefer consume(x); let v=work()?; consume(x) } consume(x); return 1 }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-err-borrow-after-move.kd",cat(cleanup,"errdefer look(&x); consume(x); fail Fault.Stop }\n"),1,"KD3102")?
+    diagnostic(seed,"verify","/flow-err-borrow-first.kd",cat(cleanup,"errdefer consume(x); errdefer look(&x); fail Fault.Stop }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-err-borrow-last.kd",cat(cleanup,"errdefer look(&x); errdefer consume(x); fail Fault.Stop }\n"),1,"KD3102")?
+    diagnostic(seed,"verify","/flow-err-borrow-scope.kd",cat(cleanup,"if true { errdefer look(&x) } consume(x); fail Fault.Stop }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-err-borrow-many.kd",cat(cleanup,"errdefer consume(x); errdefer look(&x); errdefer look(&x); fail Fault.Stop }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-return-incompatible.kd",cat(errors,"func g()->i64 ! F {return f()}\n"),1,"KD3202")?
+    diagnostic(seed,"verify","/flow-return-infallible.kd",cat(errors,"func g()->i64 {return f()}\n"),1,"KD3202")?
+    diagnostic(seed,"verify","/flow-return-ok.kd",cat(errors,"func g()->i64 ! E {return f()}\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-return-widen.kd",cat(errors,"func g()->i64 ! (E|F) {let r=f();return r}\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-explicit-discard.kd",cat(errors,"func g(){let _=f()}\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-temporary.kd",cat(token,"func make()->Token{return Token.{id:2}}\nfunc g(){make()}\n"),1,"KD3101")?
+    diagnostic(seed,"verify","/flow-array-move.kd",cat(token,"func g(){let x=Token.{id:1};let a:[1]Token=[x];consume(x)}\n"),1,"KD3102")?
+    diagnostic(seed,"verify","/flow-array-owned.kd",cat(token,"func transfer(a:[1]Token){}\nfunc g(){let x=Token.{id:1};let a:[1]Token=[x];transfer(a)}\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-array-leak.kd",cat(token,"func g(){let x=Token.{id:1};let a:[1]Token=[x]}\n"),1,"KD3101")?
+    diagnostic(seed,"verify","/flow-tuple-transfer.kd",cat(token,"func g(){let x=Token.{id:1};let pair=(1,x);let (_,t)=pair;consume(t)}\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-tuple-drop.kd",cat(token,"func g(){let x=Token.{id:1};let (_,t)=(1,x)}\n"),1,"KD3101")?
+    diagnostic(seed,"verify","/flow-tuple-move.kd",cat(token,"func g(){let x=Token.{id:1};let (t,_)=(x,1);consume(t);consume(x)}\n"),1,"KD3102")?
+    diagnostic(seed,"verify","/flow-tuple-blank.kd",cat(token,"func g(){let x=Token.{id:1};let (_,b)=(x,1)}\n"),1,"KD3101")?
+    diagnostic(seed,"verify","/flow-tuple-return.kd",cat(token,"func pair()->(Token,u32){return (Token.{id:2},3)}\nfunc g(){let (t,_)=pair();consume(t);consume(t)}\n"),1,"KD3102")?
+    diagnostic(seed,"verify","/flow-all.kd",cat(errors,"func g()->i64 { let x=f(); return match x {Result.Ok(v)=>v, E.One=>1,E.Two=>2,} }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-missing-ok.kd",cat(errors,"func g()->i64 { return match f() {E.One=>1,E.Two=>2,} }\n"),1,"KD3201")?
+    diagnostic(seed,"verify","/flow-wild.kd",cat(errors,"func g()->i64 {return match f() {_=>0,} }\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-guarded.kd",cat(errors,"func g()->i64 {return match f() {Result.Ok(v)=>v, E.One if true=>0,E.Two=>1,} }\n"),1,"KD3201")?
+    diagnostic(seed,"verify","/flow-after-wild.kd",cat(errors,"func g()->i64 {return match f() {_=>0,E.One=>1,} }\n"),1,"KD3206")?
+    diagnostic(seed,"verify","/flow-propagate.kd",cat(errors,"func g()->i64 ! (E|F) {return f()?}\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-stored.kd",cat(errors,"func g()->i64 ! F {let r=f();return r?}\n"),1,"KD3202")?
+    diagnostic(seed,"verify","/flow-invalid-fail.kd",cat(errors,"func g()->i64 ! E {fail E.Missing}\n"),1,"KD3210")?
+    diagnostic(seed,"verify","/flow-noerr.kd",cat(errors,"func g()->i64 {return f()?}\n"),1,"KD3202")?
+    diagnostic(seed,"verify","/flow-drop-unhandled.kd",cat(errors,"func g() { f() }\n"),1,"KD3203")?
+    diagnostic(seed,"verify","/flow-cleanup.kd",cat(errors,"func clean() {}\nfunc g()->i64 ! E {errdefer clean();return 1}\n"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-trace-wrong-type.kd",cat(errors,"@trace(buf)\nfunc g(buf:&ErrorTrace)->i64 ! E { return f().context(\"x\")? }\n"),1,"KD3207")?
+    diagnostic(seed,"verify","/flow-KD3301-Bad.kd","pkg app\nfunc demo() { let f = |x| x + 1; }\n",1,"KD3301")?
+    diagnostic(seed,"verify","/flow-KD3301-Good.kd","pkg app\nfunc demo() -> i32 {\n    let f = |x: i32| x + 1;\n    return f(1);\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3302-Bad.kd","pkg app\nfunc make_adder(k: i32) -> i32 {\n    let f = |x: i32| x + k;\n    return f;\n}\n",1,"KD3302")?
+    diagnostic(seed,"verify","/flow-KD3302-Good.kd","pkg app\nfunc add_with(x: i32, k: i32) -> i32 {\n    let f = |v: i32| v + k;\n    return f(x);\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3303-Good.kd","pkg app\nfunc ok(x: i32) -> i32 {\n    let f = |v: i32| v + x;\n    return f(1);\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3304-Bad.kd","pkg app\nfunc bad() -> i32 {\n    let (a, b, c) = (1, 2);\n    return a + b + c;\n}\n",1,"KD3304")?
+    diagnostic(seed,"verify","/flow-KD3304-Good.kd","pkg app\nfunc ok() -> i32 {\n    let (a, b) = (1, 2);\n    return a + b;\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3305-Bad.kd","pkg app\nfunc bad(xs: []i32) -> i32 {\n    return xs.iter().map().sum();\n}\n",1,"KD3305")?
+    diagnostic(seed,"verify","/flow-KD3305-Good.kd","pkg app\nfunc ok(xs: []i32) -> i32 {\n    return xs.iter().map(|x| x + 1).sum();\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3306-Bad.kd","pkg app\nfunc bad(xs: []mut i32) {\n    for x in xs {\n        xs[0] = x;\n    }\n}\n",1,"KD3306")?
+    diagnostic(seed,"verify","/flow-KD3306-Good.kd","pkg app\nfunc ok(xs: []i32) -> i32 {\n    var total: i32 = 0;\n    for x in xs {\n        total = total + x;\n    }\n    return total;\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-capture.kd",cat(token,"func test(ok:bool) { let x = Token.{id:3}; let f=|v:i32| x.id+v;consume(x) }\n"),1,"KD3303")?
+    diagnostic(seed,"verify","/flow-tuple-multi.kd","pkg demo\nfunc f() {let (a,\n b\n) = (1,2)}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-tuple-dup.kd","pkg demo\nfunc f() {let (a,a) = (1,2)}\n",1,"KD3304")?
+    diagnostic(seed,"verify","/flow-tuple-name.kd","pkg demo\nfunc f() {let t=(1,2); let (a,b,c)=t}\n",1,"KD3304")?
+    diagnostic(seed,"verify","/flow-tuple-fn.kd","pkg demo\nfunc pair()->(i32,i32) {return (1,2)}\nfunc f() { let (a,b,c)=pair() }\n",1,"KD3304")?
+    diagnostic(seed,"verify","/flow-tuple-comment.kd","pkg demo\nfunc f() {let (a /*one*/, b) = (1,2)}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-let-group.kd","pkg demo\nfunc f() {let (a = 1\n b = 2\n)}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-np-transitive.kd","pkg demo\nfunc failer(){assert(false)}\nfunc call(){failer()}\n@no_panic\nfunc f(){ call() }\n",1,"KD3204")?
+    diagnostic(seed,"check","/flow-check-np-wrong.kd","pkg demo\n@no_panic\nfunc f(a:i32,b:i32)->i32 { if a==0 {return 1} return a/b }\n",1,"KD3204")?
+    diagnostic(seed,"verify","/flow-np-wrong.kd","pkg demo\n@no_panic\nfunc f(a:i32,b:i32)->i32 { if a==0 {return 1} return a/b }\n",1,"KD3204")?
+    diagnostic(seed,"check","/flow-check-np-overwrite.kd","pkg demo\n@no_panic\nfunc f(a:i32,b:i32)->i32 { if b==0 {return 1} b=0; return a/b }\n",1,"KD3204")?
+    diagnostic(seed,"verify","/flow-np-overwrite.kd","pkg demo\n@no_panic\nfunc f(a:i32,b:i32)->i32 { if b==0 {return 1} b=0; return a/b }\n",1,"KD3204")?
+    diagnostic(seed,"verify","/flow-np-guard.kd","pkg demo\n@no_panic\nfunc f(a:i32,b:i32)->!i32 { guard b!=0 else {fail 1} return a/b }\n",0,"\"ok\":true")?
+    diagnostic(seed,"check","/flow-check-np-partial.kd","pkg demo\n@no_panic\nfunc f(a:i32,b:i32)->i32 { if b==0 {if a==1{return 1}} return a/b }\n",1,"KD3204")?
+    diagnostic(seed,"verify","/flow-np-partial.kd","pkg demo\n@no_panic\nfunc f(a:i32,b:i32)->i32 { if b==0 {if a==1{return 1}} return a/b }\n",1,"div_non_zero")?
+    diagnostic(seed,"check","/flow-check-np-side.kd","pkg demo\n@no_panic\nfunc f(a:i32,b:i32)->i32 { if b==0 { return 1 } return (a+b)/b }\n",1,"KD3204")?
+    diagnostic(seed,"verify","/flow-np-side.kd","pkg demo\n@no_panic\nfunc f(a:i32,b:i32)->i32 { if b==0 { return 1 } return (a+b)/b }\n",1,"KD3204")?
+    diagnostic(seed,"verify","/flow-iter-reuse.kd","pkg demo\nfunc f(xs:[]i32) {let it=xs.iter();let a=it.sum();let b=it.sum()}\n",1,"KD3305")?
+    diagnostic(seed,"verify","/flow-iter-mut.kd","pkg demo\nfunc f(xs:[]mut i32) {for x in xs {xs[1]=x}}\n",1,"KD3306")?
+    diagnostic(seed,"verify","/flow-iter-ok.kd","pkg demo\nfunc f(xs:[]i32) ->i32 {return xs.iter().map(|x| x+x).sum()}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-iter-bad.kd","pkg demo\nfunc f(xs:[]i32) ->i32 {return xs.iter().map(|x,y| x+y).sum()}\n",1,"KD3305")?
+    diagnostic(seed,"verify","/flow-cap-chan.kd","pkg demo\nfunc f(ch:chan<i32>) {let f=|x:i32| ch; let q=f(1)}\n",1,"KD3303")?
+    diagnostic(seed,"verify","/flow-return-drop.kd","pkg demo\nlinear struct Token{ id:u32 }\nfunc (self:&mut Token) drop(){}\nfunc f() { let obj=Token.{id:1} }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-return-init.kd","pkg demo\nlinear struct Token{ id:u32 }\nfunc f() -> Token { let obj=Token.{id:1};return obj }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-linear-source.kd","pkg demo\nlinear struct Token{ id:u32 }\nfunc make()-> Token{return Token.{id:1}}\nfunc f() { let t=make() }\n",1,"KD3101")?
+    diagnostic(seed,"verify","/flow-invalid-payload.kd","pkg demo\nenum E { Bad { code:u32 } }\nfunc f() -> i32 ! E {fail E.Bad.{other:42}}\n",1,"KD3210")?
+    diagnostic(seed,"verify","/flow-typed-payload.kd","pkg demo\nenum E { Bad { code:u32 } }\nfunc f() -> i32 ! E {fail E.Bad.{code:42}}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-arity-payload.kd","pkg demo\nenum E { Bad(u32,u32) }\nfunc f() -> i32 ! E {fail E.Bad(4)}\n",1,"KD3210")?
+    diagnostic(seed,"verify","/flow-arity-valid.kd","pkg demo\nenum E { Bad(u32,u32) }\nfunc f() -> i32 ! E {fail E.Bad(4,1)}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-machine-ok.kd","pkg edges\n@fsm(initial=Idle,terminal=Done)\n@transition(\"Idle -> Open\",\"Open -> Done\")\nenum State {Idle, Open, Done}\n@typestate(State)\nlinear struct Session {id:i32}\nfunc (self:&mut Session) drop() {}\n@transition(\"Idle->Open\")\nfunc start(x:Session)->Session{return x}\n@transition(\"Open -> Done\")\nfunc finish(x:Session)->Session{return x}\n@transition(\"Idle -> Done\")\nfunc jump(x:Session)->Session{return x}\nfunc main(){let x=Session.{id:1};let y=start(x);let z=finish(y)}",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-machine-skip.kd","pkg edges\n@fsm(initial=Idle,terminal=Done)\n@transition(\"Idle -> Open\",\"Open -> Done\")\nenum State {Idle, Open, Done}\n@typestate(State)\nlinear struct Session {id:i32}\nfunc (self:&mut Session) drop() {}\n@transition(\"Idle->Open\")\nfunc start(x:Session)->Session{return x}\n@transition(\"Open -> Done\")\nfunc finish(x:Session)->Session{return x}\n@transition(\"Idle -> Done\")\nfunc jump(x:Session)->Session{return x}\nfunc main(){let x=Session.{id:1};let y=jump(x)}",1,"KD3103")?
+    diagnostic(seed,"verify","/flow-machine-early.kd","pkg edges\n@fsm(initial=Idle,terminal=Done)\n@transition(\"Idle -> Open\",\"Open -> Done\")\nenum State {Idle, Open, Done}\n@typestate(State)\nlinear struct Session {id:i32}\nfunc (self:&mut Session) drop() {}\n@transition(\"Idle->Open\")\nfunc start(x:Session)->Session{return x}\n@transition(\"Open -> Done\")\nfunc finish(x:Session)->Session{return x}\n@transition(\"Idle -> Done\")\nfunc jump(x:Session)->Session{return x}\nfunc main(){let x=Session.{id:1};let y=start(x)}",1,"KD3104")?
+    diagnostic(seed,"verify","/flow-machine-wrong.kd","pkg edges\n@fsm(initial=Idle,terminal=Done)\n@transition(\"Idle -> Open\",\"Open -> Done\")\nenum State {Idle, Open, Done}\n@typestate(State)\nlinear struct Session {id:i32}\nfunc (self:&mut Session) drop() {}\n@transition(\"Idle->Open\")\nfunc start(x:Session)->Session{return x}\n@transition(\"Open -> Done\")\nfunc finish(x:Session)->Session{return x}\n@transition(\"Idle -> Done\")\nfunc jump(x:Session)->Session{return x}\nfunc main(){let x=Session.{id:1};let y=finish(x)}",1,"KD3103")?
+    diagnostic(seed,"verify","/flow-drop-impl.kd","pkg impls\nlinear struct File { n:u32 }\nimpl File { func drop(self:&mut File) { assert(true) } }\n",1,"KD3106")?
+    diagnostic(seed,"verify","/flow-drop-impl-ok.kd","pkg impls\nlinear struct File { n:u32 }\nimpl File { func drop(self:&mut File) {} }\nfunc f(){let obj=File.{n:0}}",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-shadow-borrow.kd","pkg demo\nlinear struct File{n:u32}\nfunc close(x:File) {}\nfunc test(x:File){close(x);if true {let x=42;let n=x}}",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-badtrace.kd","pkg demo\n@trace(buf)\nfunc trace_it() {}",1,"KD3207")?
+    diagnostic(seed,"verify","/flow-KD4301_raw_deref.kd","pkg u\nfunc load(p: *i64) -> i64 {\n    return *p;\n}\n",1,"KD4301")?
+    diagnostic(seed,"verify","/flow-KD4301_raw_ro_write_denied.kd","pkg u\nfunc store(p: *mut i64, v: i64) uses /unsafe/raw:ro {\n    *p = v;\n}\n",1,"KD4301")?
+    diagnostic(seed,"verify","/flow-KD4301_transitive_pure_caller.kd","pkg u\nfunc inner(p: *i64) -> i64 uses /unsafe/raw:ro {\n    return *p;\n}\nfunc outer(p: *i64) -> i64 {\n    return inner(p);\n}\n",1,"KD4301")?
+    diagnostic(seed,"verify","/flow-KD4302_extern_c_without_ffi.kd","pkg u\nextern \"C\" func puts(s: str) -> i32;\nfunc hi() {\n    puts(\"hi\");\n}\n",1,"KD4302")?
+    diagnostic(seed,"verify","/flow-KD4302_unsafe_ro_cannot_call_ffi.kd","pkg u\nextern \"C\" func puts(s: str) -> i32;\nfunc hi() uses /unsafe:ro {\n    puts(\"hi\");\n}\n",1,"KD4302")?
+    diagnostic(seed,"verify","/flow-KD4303_volatile_without_mmio.kd","pkg u\nfunc peek(addr: u64) -> u32 {\n    return volatile_load(addr);\n}\n",1,"KD4303")?
+    diagnostic(seed,"verify","/flow-KD4304_asm_without_asm_cap.kd","pkg u\nfunc fence() {\n    asm.barrier();\n}\n",1,"KD4304")?
+    diagnostic(seed,"verify","/flow-unsafe-rows.kd","pkg uok\n\nextern \"C\" func c_ext_ping(x: i32) -> i32;\n\nfunc read_ptr(p: *i64) -> i64 uses /unsafe/raw:ro {\n    return *p;\n}\n\nfunc call_ffi() -> i32 uses /unsafe/ffi:ctl {\n    return c_ext_ping(7);\n}\n\nfunc mmio_rw(addr: u64, val: u32) -> u32 uses /unsafe/mmio:rw {\n    volatile_store(addr, val);\n    return volatile_load(addr);\n}\n\nfunc barrier() uses /unsafe/asm:ctl {\n    asm.barrier();\n}\n\nfunc god_mode(p: *i64, addr: u64) -> i64 uses /unsafe:ctl {\n    let _x = c_ext_ping(1);\n    volatile_store(addr, 2);\n    asm.barrier();\n    return *p;\n}\n\n@audited_unsafe\nfunc safe_peek(p: *i64) -> i64 uses /unsafe/raw:ro {\n    return *p;\n}\n\nfunc pure_caller(p: *i64) -> i64 {\n    return safe_peek(p);\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-reference-field.kd","pkg app\nstruct Holder { item:&u32 }\nfunc f(x:Holder)->u32 {return *x.item}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-pointer-field.kd","pkg app\nstruct Holder { item:*u32 }\nfunc f(x:Holder)->u32 {return *x.item}\n",1,"KD4301")?
+    diagnostic(seed,"verify","/flow-mmio-read.kd","pkg app\nfunc f(x:u64)->u32 uses /unsafe/mmio:ro {return volatile_load(x)}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-mmio-write.kd","pkg app\nfunc f(x:u64) uses /unsafe/mmio:ro { volatile_store(x,1u32) }\n",1,"KD4303")?
+    diagnostic(seed,"verify","/flow-mmio-raw.kd","pkg app\nfunc f(x:*u32)->u32 uses /unsafe/mmio:ro {return *x}\n",1,"KD4301")?
+    diagnostic(seed,"verify","/flow-enum-borrow.kd","pkg app\nenum X { Some(&i64), None }\n",1,"KD3001")?
+    diagnostic(seed,"verify","/flow-enum-data.kd","pkg app\nenum X { Some(i64), None }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-enum-empty.kd","pkg app\nenum X { A,B }\nfunc f(x:X)->i32{return match x {X.A=>0, _=>1,}}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-mask-match.kd","pkg app\nenum X { A,B }\nfunc f(x:X)->i32{return match x {X.A|X.B=>0,}}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-bad-if.kd","pkg app\nfunc f(v: i32) { if v {} }\n",1,"KD2020")?
+    diagnostic(seed,"verify","/flow-wrong-ret.kd","pkg app\nfunc f() -> i32 {return true}\n",1,"KD2015")?
+    diagnostic(seed,"verify","/flow-wrong-arg.kd","pkg app\nfunc f(x:bool) {}\nfunc g(){ f(4) }\n",1,"KD2015")?
+    diagnostic(seed,"verify","/flow-bad-member.kd","pkg app\nstruct S { a:u32 }\nfunc f() { let m = S.{ b: 1 } }\n",1,"KD2030")?
+    diagnostic(seed,"verify","/flow-bad-return.kd","pkg app\nfunc f()->i32 { let n:bool = true; return n }\n",1,"KD2015")?
+    diagnostic(seed,"verify","/flow-KD2015-Bad.kd","pkg app\nfunc main() -> i32 {\n    let x: i32 = true;\n    return x;\n}\n",1,"KD2015")?
+    diagnostic(seed,"verify","/flow-KD2015-Good.kd","pkg app\nfunc main() -> i32 {\n    let x: i32 = 1;\n    return x;\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2020-Bad.kd","pkg app\nfunc main() -> i32 {\n    let n: i32 = 1;\n    if n { return 1; }\n    return 0;\n}\n",1,"KD2020")?
+    diagnostic(seed,"verify","/flow-KD2020-Good.kd","pkg app\nfunc main() -> i32 {\n    let n: i32 = 1;\n    if n != 0 { return 1; }\n    return 0;\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2030-Bad.kd","pkg app\nstruct Pair { a: i32, b: i32 }\nfunc get(p: Pair) -> i32 { return p.c; }\n",1,"KD2030")?
+    diagnostic(seed,"verify","/flow-KD2030-Good.kd","pkg app\nstruct Pair { a: i32, b: i32 }\nfunc get(p: Pair) -> i32 { return p.a; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2041-Bad.kd","pkg app\n@fastmath func fast(x: f64) -> f64 { return x*x }\n@deterministic func f(x: f64) -> f64 { return fast(x) }\n",1,"KD2041")?
+    diagnostic(seed,"verify","/flow-KD2041-Good.kd","pkg app\n@deterministic func f(x: f64) -> f64 { return x*x }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2050-Bad.kd","pkg app\nimport std.math\nfunc main() -> i32 { return 0 }\n",1,"KD2050")?
+    diagnostic(seed,"verify","/flow-KD2050-Good.kd","pkg app\nimport std.math as _\nfunc main() -> i32 { return 0; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2101-Bad.kd","pkg app\nfunc bad(d: Duration, b: Bytes) -> Duration { return d + b; }\n",1,"KD2101")?
+    diagnostic(seed,"verify","/flow-KD2101-Good.kd","pkg app\nfunc ok(a: Duration, b: Duration) -> Duration { return a + b; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2201-Bad.kd","pkg app\n@wire(size = 16, align = 4)\nstruct BadHdr { magic: u32le, version: u32le }\n",1,"KD2201")?
+    diagnostic(seed,"verify","/flow-KD2201-Good.kd","pkg app\n@wire(size = 8, align = 4)\nstruct GoodHdr { magic: u32le, version: u32le }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2202-Bad.kd","pkg app\n@wire(size = big, align = 4)\nstruct Hdr { magic: u32le }\n",1,"KD2202")?
+    diagnostic(seed,"verify","/flow-KD2202-Good.kd","pkg app\n@wire(size = 4, align = 4)\nstruct Hdr { magic: u32le }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2203-Bad.kd","pkg app\n@repr(u8)\nenum Bad { Wrap(MissingType) }\n",1,"KD2203")?
+    diagnostic(seed,"verify","/flow-KD2203-Good.kd","pkg app\n@repr(u8)\nenum Good { Empty, Value(u32) }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2301-Bad.kd","pkg app\nenum State { Idle, Run }\nfunc code(s: State) -> i32 {\n    return match s {\n        State.Idle => 0,\n    };\n}\n",1,"KD2301")?
+    diagnostic(seed,"verify","/flow-KD2301-Good.kd","pkg app\nenum State { Idle, Run }\nfunc code(s: State) -> i32 {\n    return match s {\n        State.Idle => 0,\n        State.Run => 1,\n    };\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2302-Bad.kd","pkg app\nenum Color { Red, Blue }\nfunc is_red(c: Color) -> bool {\n    return match c {\n        Color.Green => true,\n        _ => false,\n    };\n}\n",1,"KD2302")?
+    diagnostic(seed,"verify","/flow-KD2302-Good.kd","pkg app\nenum Color { Red, Blue }\nfunc is_red(c: Color) -> bool {\n    return match c {\n        Color.Red => true,\n        Color.Blue => false,\n    };\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2401-Bad.kd","pkg app\nfunc bad() -> i128 { return 170141183460469231731687303715884105728i128; }\n",1,"KD2401")?
+    diagnostic(seed,"verify","/flow-KD2401-Good.kd","pkg app\nfunc ok() -> i128 { return -170141183460469231731687303715884105728i128; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2402-Bad.kd","pkg app\nfunc bad(a: u64, b: i64) -> u128 { return mul_wide(a, b); }\n",1,"KD2402")?
+    diagnostic(seed,"verify","/flow-KD2402-Good.kd","pkg app\nfunc ok(a: u64, b: u64) -> u128 { return mul_wide(a, b); }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2410-Bad.kd","pkg app\nfunc bad(v: Vec<f64, 16>) -> f64 { return simd.reduce_add(v); }\n",1,"KD2410")?
+    diagnostic(seed,"verify","/flow-KD2410-Good.kd","pkg app\nfunc ok(v: Vec<f32, 8>) -> f32 { return simd.reduce_add(v); }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2411-Bad.kd","pkg app\nfunc bad(a: Vec<f32, 4>, b: Vec<f32, 8>) -> Vec<f32, 4> { return a + b; }\n",1,"KD2411")?
+    diagnostic(seed,"verify","/flow-KD2411-Good.kd","pkg app\nfunc ok(a: Vec<f32, 4>, b: Vec<f32, 4>) -> Vec<f32, 4> { return a + b; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2412-Bad.kd","pkg app\nfunc bad(a: Vec<f32, 4>, b: Vec<f32, 4>) -> Vec<f32, 4> { return simd.shuffle(a, b, [0u8, 1u8, 2u8, 9u8]); }\n",1,"KD2412")?
+    diagnostic(seed,"verify","/flow-KD2412-Good.kd","pkg app\nfunc ok(a: Vec<f32, 4>, b: Vec<f32, 4>) -> Vec<f32, 4> { return simd.shuffle(a, b, [3u8, 2u8, 1u8, 0u8]); }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2413-Bad.kd","pkg app\nfunc bad(a: Vec<f32, 4>, b: Vec<f32, 4>) -> Vec<f32, 4> { return simd.sat_add(a, b); }\n",1,"KD2413")?
+    diagnostic(seed,"verify","/flow-KD2413-Good.kd","pkg app\nfunc ok(a: Vec<u8, 16>, b: Vec<u8, 16>) -> Vec<u8, 16> { return simd.sat_add(a, b); }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2502-Bad.kd","pkg app\nfunc pick<T>(a: T, b: T) -> T { return a; }\nfunc main() -> i64 { return pick(1i64, 2.0f64); }\n",1,"KD2502")?
+    diagnostic(seed,"verify","/flow-KD2502-Good.kd","pkg app\nfunc pick<T>(a: T, b: T) -> T { return a; }\nfunc main() -> i64 { return pick(1i64, 2i64); }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2503-Bad.kd","pkg app\nstruct Box<T> { val: T }\nfunc main() -> i64 {\n    let b = Box.{ val: 1 };\n    return b.val;\n}\n",1,"KD2503")?
+    diagnostic(seed,"verify","/flow-KD2503-Good.kd","pkg app\nstruct Box<T> { val: T }\nfunc main() -> i64 {\n    let b: Box<i64> = Box.{ val: 1i64 };\n    return b.val;\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2504-Bad.kd","pkg app\nstruct Node<T> { val: T, next: Node<T> }\n",1,"KD2504")?
+    diagnostic(seed,"verify","/flow-KD2504-Good.kd","pkg app\nstruct Node<T> { val: T, next: Idx<Node<T>> }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2505-Bad.kd","pkg app\n@prove_elided\nfunc at_idx(xs: []i64, i: usize) -> i64 { return xs[i]; }\n",1,"KD2505")?
+    diagnostic(seed,"verify","/flow-KD2505-Good.kd","pkg app\n@prove_elided\nfunc first_or_zero(xs: []i64) -> i64 {\n    if xs.len > 0 {\n        return xs[0];\n    }\n    return 0;\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2601-Bad.kd","pkg app\n@requires(result > 0)\nfunc abs_i64(x: i64) -> i64 { return x; }\n",1,"KD2601")?
+    diagnostic(seed,"verify","/flow-KD2601-Good.kd","pkg app\n@requires(d != 0)\n@ensures(\"result * d <= n || d < 0\")\nfunc safe_div(n: i64, d: i64) -> i64 { return n / d; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2602-Bad.kd","pkg app\n@grad\nfunc bad(x: i64) -> i64 { return x * x; }\n",1,"KD2602")?
+    diagnostic(seed,"verify","/flow-KD2602-Good.kd","pkg app\n@grad\nfunc sq(x: f64) -> f64 { return x * x; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2801-Bad.kd","pkg app\ntrait Eq { func eq(self: &Self, other: &Self) -> bool; }\nstruct Id { v: u64 }\nimpl Eq for Id {}\n",1,"KD2801")?
+    diagnostic(seed,"verify","/flow-KD2801-Good.kd","pkg app\ntrait Eq { func eq(self: &Self, other: &Self) -> bool; }\nstruct Id { v: u64 }\nimpl Eq for Id {\n    func eq(self: &Id, other: &Id) -> bool { return self.v == other.v; }\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2803-Bad.kd","pkg app\ntrait Show { func show(self: &Self) -> str; }\nstruct Id { v: u64 }\nimpl Show for Id { func show(self: &Id) -> str { return \"a\"; } }\nimpl Show for Id { func show(self: &Id) -> str { return \"b\"; } }\n",1,"KD2803")?
+    diagnostic(seed,"verify","/flow-KD2803-Good.kd","pkg app\ntrait Show { func show(self: &Self) -> str; }\nstruct Id { v: u64 }\nimpl Show for Id { func show(self: &Id) -> str { return \"id\"; } }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2804-Bad.kd","pkg app\ntrait Hash { func hash(self: &Self) -> u64; }\nstruct K { v: u64 }\n@specialize\nimpl Hash for K { func hash(self: &K) -> u64 { return self.v; } }\n@specialize\nimpl Hash for K { func hash(self: &K) -> u64 { return 0; } }\n",1,"KD2804")?
+    diagnostic(seed,"verify","/flow-KD2804-Good.kd","pkg app\ntrait Hash { func hash(self: &Self) -> u64; }\nstruct K { v: u64 }\n@specialize\nimpl Hash for K { func hash(self: &K) -> u64 { return self.v; } }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2805-Bad.kd","pkg app\ntrait Score { func score(self: &Self) -> i64; }\nstruct Item { s: i64 }\nimpl Score for Item { func score(self: &Item) -> f64 { return 0.0; } }\n",1,"KD2805")?
+    diagnostic(seed,"verify","/flow-KD2805-Good.kd","pkg app\ntrait Score { func score(self: &Self) -> i64; }\nstruct Item { s: i64 }\nimpl Score for Item { func score(self: &Item) -> i64 { return self.s; }\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2806-Bad.kd","pkg app\ntrait A: B {}\ntrait B: A {}\n",1,"KD2806")?
+    diagnostic(seed,"verify","/flow-KD2806-Good.kd","pkg app\ntrait Eq { func eq(self: &Self, other: &Self) -> bool; }\ntrait Ord: Eq { func lt(self: &Self, other: &Self) -> bool; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2901-Bad.kd","pkg app\nstruct Mat<T, const R: usize, const C: usize> { data: [R]T }\nfunc bad(m: Mat<f32, 2>) -> i64 { return 0; }\n",1,"KD2901")?
+    diagnostic(seed,"verify","/flow-KD2901-Good.kd","pkg app\nstruct Mat<T, const R: usize, const C: usize> { data: [R]T }\nfunc ok(m: Mat<f32, 2, 3>) -> i64 { return 0; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2902-Bad.kd","pkg app\nconst BAD: usize = 1 / 0;\n",1,"KD2902")?
+    diagnostic(seed,"verify","/flow-KD2902-Good.kd","pkg app\nconst GOOD: usize = 64 / 4;\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2903-Bad.kd","pkg app\n@unit(m/s)\nconst SPEED: f64 = 10.0;\nfunc bad() -> f64 { return SPEED + 1.0; }\n",1,"KD2903")?
+    diagnostic(seed,"verify","/flow-KD2903-Good.kd","pkg app\n@unit(m/s)\nconst SPEED: f64 = 10.0;\nfunc ok(scale: f64) -> f64 { return SPEED * scale; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2905-Bad.kd","pkg app\n@wire(size = 1, align = 1)\n@bitorder(lsb)\nstruct BadFlags { @bits(3) a: u8, @bits(4) b: u8 }\n",1,"KD2905")?
+    diagnostic(seed,"verify","/flow-KD2905-Good.kd","pkg app\n@wire(size = 1, align = 1)\n@bitorder(lsb)\nstruct GoodFlags { @bits(4) a: u8, @bits(4) b: u8 }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2906-Bad.kd","pkg app\n@requires(N >= 1)\nstruct Buf<T, const N: usize> { data: [N]T }\nfunc bad(b: Buf<u32, 0>) -> i64 { return 0; }\n",1,"KD2906")?
+    diagnostic(seed,"verify","/flow-KD2906-Good.kd","pkg app\n@requires(N >= 1)\nstruct Buf<T, const N: usize> { data: [N]T }\nfunc ok(b: Buf<u32, 4>) -> i64 { return 0; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2907-Bad.kd","pkg app\nstruct Huge<T, const N: usize> { data: [N]T }\nfunc bad(h: Huge<u64, 1073741824>) -> i64 { return 0; }\n",1,"KD2907")?
+    diagnostic(seed,"verify","/flow-KD2907-Good.kd","pkg app\nstruct Buf<T, const N: usize> { data: [N]T }\nfunc ok(h: Buf<u64, 16>) -> i64 { return 0; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD4302-Bad.kd","pkg app\nextern \"c\" func puts(s: str) -> i32;\nfunc hi() { puts(\"hi\"); }\n",1,"KD4302")?
+    diagnostic(seed,"verify","/flow-KD4302-Good.kd","pkg app\nextern \"c\" func puts(s: str) -> i32;\nfunc hi() uses /unsafe/ffi:ctl { puts(\"hi\"); }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-trait-bound-Bad.kd","pkg app\ntrait Eq { func eq(self: &Self, other: &Self) -> bool; }\nstruct Raw { v: u64 }\nfunc same<T: Eq>(a: &T, b: &T) -> bool { return a.eq(b); }\n\nfunc test(a:Raw,b:Raw)->bool {return same(&a,&b)}\n",1,"KD2802")?
+    diagnostic(seed,"verify","/flow-trait-bound-Good.kd","pkg app\ntrait Eq { func eq(self: &Self, other: &Self) -> bool; }\nstruct Id { v: u64 }\nimpl Eq for Id {\n    func eq(self: &Id, other: &Id) -> bool { return self.v == other.v; }\n}\nfunc same<T: Eq>(a: &T, b: &T) -> bool { return a.eq(b); }\n\nfunc test(a:Id,b:Id)->bool {return same(&a,&b)}\n",0,"\"ok\":true")?
+    diagnostic(seed,"check","/flow-units-okSrc.kd","\npkg units_ok\n\n@unit(m)\ntype Meters = f64;\n@unit(s)\ntype Seconds = f64;\n@unit(kg)\ntype Kilograms = f64;\n@unit(m/s)\ntype Velocity = f64;\n@unit(\"kg*m/s^2\")\ntype Newton = f64;\n@unit(\"m^2\")\ntype Area = f64;\n@unit(USD)\ntype Dollars = f64;\n\nfunc speed(d: Meters, t: Seconds) -> Velocity {\n    let v: Velocity = d / t;\n    return v;\n}\n\nfunc force(mass: Kilograms, d: Meters, t: Seconds) -> Newton {\n    let f: Newton = mass * d / (t * t);\n    return f;\n}\n\nfunc side(a: Area) -> Meters {\n    let side_len: Meters = sqrt(a);\n    return side_len;\n}\n\nfunc total_usd(a: Dollars, b: Dollars) -> Dollars {\n    return a + b;\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-units-bad2903.kd","\npkg units_bad_add\n\n@unit(m)\ntype Meters = f64;\n@unit(s)\ntype Seconds = f64;\n@unit(USD)\ntype Dollars = f64;\n@unit(EUR)\ntype Euros = f64;\n\nfunc mix_units(m: Meters, s: Seconds, u: Dollars, e: Euros, mo: Money, dur: Duration) -> f64 {\n    let bad1 = m + s;\n    let bad2 = u + e;\n    let bad3 = mo + dur;\n    return bad1 + bad2;\n}\n",1,"KD2903")?
+    diagnostic(seed,"verify","/flow-units-bad2904.kd","\npkg units_bad_trans\n\n@unit(m)\ntype Meters = f64;\n\nfunc bad_fn(d: Meters) -> f64 {\n    let a = sin(d);\n    let b = sqrt(d);\n    return a + b;\n}\n",1,"KD2904")?
+    diagnostic(seed,"verify","/flow-units-badConstUnit.kd","\npkg const_units_bad\n@unit(\"m\") const D: f64 = 10.0;\n@unit(\"s\") const T: f64 = 2.0;\nconst BAD: f64 = D + T;\n",1,"KD2903")?
+    diagnostic(seed,"verify","/flow-units-badConstAnnot.kd","\npkg const_units_bad_annot\n@unit(\"m\") const D: f64 = 10.0;\n@unit(\"s\") const T: f64 = 2.0;\n@unit(\"m\") const BAD: f64 = D / T;\n",1,"KD2903")?
+    diagnostic(seed,"verify","/flow-units-okConstUnit.kd","\npkg const_units_ok\n@unit(\"m\") const D: f64 = 10.0;\n@unit(\"s\") const T: f64 = 2.0;\n@unit(\"m/s\") const V: f64 = D / T;\n@unit(\"m\") const D2: f64 = 2.0 * D;\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-unit-sin.kd","pkg app\n@unit(m)\nconst D:f64=1.0\nfunc f()->f64{return sin(D)}\n",1,"KD2904")?
+    diagnostic(seed,"verify","/flow-unit-sqrt.kd","pkg app\n@unit(m)\nconst D:f64=1.0\nfunc f()->f64{return sqrt(D)}\n",1,"KD2904")?
+    diagnostic(seed,"verify","/flow-ratio.kd","pkg app\n@unit(m)\nconst D:f64=1.0\nfunc f()->f64{return sin(D/D)}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-overflow.kd","pkg app\nconst MAX:i64=9223372036854775807 + 1\n",1,"KD2902")?
+    diagnostic(seed,"verify","/flow-min.kd","pkg app\nconst MIN:i64=-9223372036854775808\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-min-div.kd","pkg app\nconst BAD:i64=-9223372036854775808 / -1\n",1,"KD2902")?
+    diagnostic(seed,"verify","/flow-u8-max.kd","pkg app\nconst MAX:u8=128*2-1\n",1,"KD2902")?
+    diagnostic(seed,"verify","/flow-u8-ok.kd","pkg app\nconst MAX:u8=128+127\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-unsigned-neg.kd","pkg app\nconst BAD:usize=0-1\n",1,"KD2902")?
+    diagnostic(seed,"verify","/flow-constant-ref.kd","pkg app\nconst A:usize=3\nconst B:usize=1/(A-3)\n",1,"KD2902")?
+    diagnostic(seed,"verify","/flow-const-mod.kd","pkg app\nconst A:u32=10%0\n",1,"KD2902")?
+    diagnostic(seed,"verify","/flow-checked.kd","pkg app\nconst A:u32=10/2*5\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-mode-conflict.kd","pkg app\n@deterministic\n@fastmath\nfunc f(){}\n",1,"KD2041")?
+    diagnostic(seed,"verify","/flow-mode-indirect.kd","pkg app\n@fastmath\nfunc fast(){}\nfunc f(){fast()}\n@deterministic\nfunc g(){f()}\n",1,"KD2041")?
+    diagnostic(seed,"verify","/flow-mixed-use.kd","pkg app\nimport (std.math\n std.text)\nfunc f(){math.Abs(1.0)}\n",1,"KD2050")?
+    diagnostic(seed,"verify","/flow-unused-alias.kd","pkg app\nimport std.math as m\nfunc f(){let x=\"m.Abs(1.0)\"}\n",1,"KD2050")?
+    diagnostic(seed,"verify","/flow-alias.kd","pkg app\nimport std.math as m\nfunc f(){m.Abs(1.0)}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-grad-cap.kd","pkg app\n@grad\nfunc f(x:f64)->f64 uses /fs:ro {return x}\n",1,"KD2602")?
+    diagnostic(seed,"verify","/flow-contract-result.kd","pkg app\n@requires(\"result > 0\")\nfunc f(x:i32)->i32{return x}\n",1,"KD2601")?
+    diagnostic(seed,"verify","/flow-contract-unknown.kd","pkg app\n@requires(wrong > 0)\nfunc f(x:i32)->i32{return x}\n",1,"KD2601")?
+    diagnostic(seed,"verify","/flow-contract-void.kd","pkg app\n@ensures(result > 0)\nfunc f(){}\n",1,"KD2601")?
+    diagnostic(seed,"verify","/flow-wrong-slice.kd","pkg app\n@prove_elided\nfunc f(xs:[]u8,ys:[]u8)->u8{if xs.len>0{return ys[0]}return 0}\n",1,"KD2505")?
+    diagnostic(seed,"verify","/flow-guarded-slice.kd","pkg app\n@prove_elided\nfunc f(xs:[]u8,i:usize)->u8{if i<xs.len{return xs[i]}return 0}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-wrong-bound.kd","pkg app\n@prove_elided\nfunc f(xs:[]u8)->u8{if xs.len>0{return xs[1]}return 0}\n",1,"KD2505")?
+    diagnostic(seed,"verify","/flow-loop-struct.kd","pkg app\nstruct B{a:A}\nstruct A{b:B}\n",1,"KD2504")?
+    diagnostic(seed,"verify","/flow-nonloop.kd","pkg app\nstruct B{a:&A}\nstruct A{b:B}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-wire-width.kd","pkg app\n@wire(size=1)\nstruct H{@bits(9) a:u8}\n",1,"KD2905")?
+    diagnostic(seed,"verify","/flow-wire-array.kd","pkg app\n@wire(size=8)\nstruct H{a:[2]u32}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-wire-bad-array.kd","pkg app\n@wire(size=4)\nstruct H{a:[2]u32}\n",1,"KD2201")?
+    diagnostic(seed,"verify","/flow-wire-align.kd","pkg app\n@wire(size=4,align=3)\nstruct H{a:u32}\n",1,"KD2202")?
+    diagnostic(seed,"verify","/flow-KD3401-Bad.kd","pkg app\n@prove_fused\nfunc f(xs: []i64) -> i64 { return xs.len as i64; }\n",1,"KD3401")?
+    diagnostic(seed,"verify","/flow-KD3401-Good.kd","pkg app\n@prove_fused\nfunc f(xs: []i64) -> i64 { return xs.iter().map(|x| x * 2).sum(); }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-fusionMapFilterSumSrc.kd","pkg fusion_demo\n\n@prove_fused\n@assert_fact(fused = true)\n@budget(stack = 32KiB, alloc = 0)\nfunc Total(xs: []i64, bias: i64) -> i64 {\n    return xs.iter().map(|x| x + bias).filter(|x| x > 3i64).sum();\n}\n\n@export\nfunc main() -> i32 {\n    let arr: [4]i64 = [1i64, 2i64, 3i64, 4i64];\n    let s: i64 = Total(arr[0..4], 1i64);\n    // (2,3,4,5) filtered > 3 => 4 + 5 = 9\n    return s as i32;\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-fusion1003Src.kd","pkg fusion_1003\n\n@export\n@prove_fused\n@budget(stack = 32KiB, alloc = 0)\nfunc Sum1003(bias: i64) -> i64 {\n    var arr: [1003]i64;\n    var i: i64 = 0i64;\n    while i < 1003i64 {\n        arr[i] = 1i64;\n        i = i + 1i64;\n    }\n    return arr.iter().map(|x| x + bias).filter(|x| x > 0i64).sum();\n}\n\n@export\nfunc main() -> i32 {\n    return Sum1003(2i64) as i32;\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-fusion-missing.kd","pkg demo\n@assert_fact(fused = true)\nfunc f(n:i64)->i64{return n}\n",1,"KD3401")?
+    diagnostic(seed,"verify","/flow-fusion-none.kd","pkg demo\n@prove_fused\nfunc f(n:i64){var i:i64=0;while i<n{i=i+1}}\n",1,"KD3401")?
+    diagnostic(seed,"verify","/flow-fusion-scope.kd","pkg demo\nfunc f(xs: []i64)->i64{return xs.iter().sum()}\n@prove_fused\nfunc g()->i64{return 12}\n",1,"KD3401")?
+    diagnostic(seed,"verify","/flow-fusion-control.kd","pkg demo\n@prove_fused\nfunc f(xs: []i64,ok:bool)->i64{if ok{return xs.iter().sum()}return 1}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-fusion-filter.kd","pkg demo\n@assert_fact(fused = true)\nfunc f(xs: []i64)->i64{return xs.iter().filter(|x| x>0).sum()}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-witness-Bad.kd","pkg app\ncapability ReadSamples { read(dst: []mut u8) -> !usize }\ncap Other at \"/other\" { file \"x\": ro u8, }\n\nfunc take_it(x:Grant<Other,ReadSamples>) {}\n",1,"KD4213")?
+    diagnostic(seed,"verify","/flow-witness-Good.kd","pkg app\ncapability ReadSamples { read(dst: []mut u8) -> !usize }\ncap Samples at \"/samples\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl ReadSamples for Samples {}\n\nfunc take_it(x:Grant<Samples,ReadSamples>) {}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-quoted-import.kd","pkg app\nimport \"std/math\"\nfunc f(){let v=\"math\"}\n",1,"KD2050")?
+    diagnostic(seed,"verify","/flow-quoted-used.kd","pkg app\nimport \"std/math\"\nfunc f(){math.Abs(1.0)}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-scoped-unused.kd","pkg app\nimport std.math.{Sin, Cos}\nfunc f(){let x = Sin}\n",1,"KD2050")?
+    diagnostic(seed,"verify","/flow-scoped-used.kd","pkg app\nimport std.math.{Sin, Cos}\nfunc f(){let x = Sin; let y = Cos}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-trailing-import.kd","pkg app\nimport std.math;\nfunc f(){}\n",1,"KD2050")?
+    diagnostic(seed,"verify","/flow-zero-units.kd","pkg app\n@unit(m) type M = f64\n@unit(s) type S = f64\nfunc speed(x:M,t:S)->f64{return x/t}",1,"div_non_zero")?
+    let ring = "pkg p\nstruct Queue<T> { item:T }\nstruct Queue<T,const N:usize> { data:[N]T, used:usize }\n"
+    diagnostic(seed,"verify","/flow-two-arities.kd",cat(ring,"func size(q:&Queue<u32,8>)->usize{return q.used}\nfunc first(q:Queue<i32>)->i32{return q.item}"),0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-wrong-arity-field.kd",cat(ring,"func bad(q:&Queue<u32,8>)->u32{return q.item}"),1,"KD2030")?
+    diagnostic(seed,"verify","/flow-nested-type.kd",cat(ring,"func nested(q:Queue<Queue<u8,2>>)->usize{return q.item.used}"),0,"\"ok\":true")?
+    reject(seed,"/move-build.kd",cat(token,"func main(){let x=Token.{id:1}; consume(x);consume(x)}"),"KD3102")?
+    reject(seed,"/discard-build.kd",cat(errors,"func main(){f()}"),"KD3203")?
+}
+
+// Both previously implicit delegation paths must stay inert.
+func checkNativeDriver(seed: str) ! uses /fs:rw, /io/stderr:wo, /proc:exec {
+    let fake = cat(output,"/four/kuda-stage0")
+    let fakeSrc = cat(output,"/legacy.kd")
+    save(fakeSrc,b"pkg main\nfunc main()->i32 uses /io/stdout:wo {println(\"unexpected delegation\");return 79}")?
+    var compile: [5]str = [seed,"build","-o",fake,fakeSrc]
+    run(compile)
+    let dir = cat(output,"/native-run")
+    mkdir(dir)
+    let file = cat(dir,"/main.kd")
+    save(file,b"pkg main\nfunc main() uses /io/stdout:wo { println(\"{} {} {}\",os.argc(),os.argv(1),os.argv(2)) }")?
+    let legacy = cat("KUDA_STAGE0=",fake)
+    var args: [10]str = ["-i","PATH=",legacy,seed,"run","--target=native",file,"--","a b","--"]
+    run(args)
+    assert(line() == "3 a b --")
+    var whole: [8]str = ["-i","PATH=",seed,"run","--no-cache",dir,"foo","bar"]
+    run(whole)
+    assert(line() == "3 foo bar")
+    var fmt: [6]str = ["-i","PATH=",legacy,seed,"fmt",file]
+    run(fmt)
+    assert(str.contains(line(),"main"))
+    let lookup = cat(output,"/lookup.kd")
+    save(lookup,b"pkg main\nfunc main() uses /env:ro, /io/stdout:wo { let x = os.env(\"KEY\"); let y = x ?? \"fallback\"; println(\"{}:{}:{}\",x.has_val,x.val,y) }")?
+    var missing: [5]str = ["-i","PATH=",seed,"run",lookup]
+    run(missing)
+    assert(line() == "false::fallback")
+    var present: [6]str = ["-i","PATH=","KEY=",seed,"run",lookup]
+    run(present)
+    assert(line() == "true::")
+    present[2] = "KEY=sample"
+    run(present)
+    assert(line() == "true:sample:sample")
+    var cell: [5]str = ["-i","PATH=",seed,"run","examples/hello_cell.kd"]
+    run(cell)
+    assert(line() == "HELLO_KUDA_TIER1_CELL\n15069632")
+    let testFile = cat(output,"/example.txt")
+    save(testFile,b"one\ntwo\n")?
+    var wc: [7]str = ["-i","PATH=",seed,"run","examples/wc_script.kd","--",testFile]
+    run(wc)
+    assert(line() == cat(testFile,": 2 lines, 8 bytes"))
 }
 
 func checkHandles(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
@@ -264,9 +620,10 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     readInputs()?
     output = os.argv(2)
     mkdir(output)
-    // Start with the seed's embedded library to allow a previous release
-    // to bootstrap a compiler that understands new library syntax.
-    let one = stage(os.argv(1),"/one",false,false,"")
+    // Older seeds have no process-spawn or PID builtins in their
+    // embedded runtime. Supply the current Kuda runtime from source
+    // on the first build. Stage four tests the new embedded copy.
+    let one = stage(os.argv(1),"/one",true,false,"")
     let two = stage(one,"/two",true,false,"")
     let three = stage(two,"/three",true,false,"")
     let four = stage(three,"/four",false,false,"")
@@ -274,6 +631,8 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     compare(three,four)
     checkGrammar(two,four)?
     checkHandles(four)?
+    checkFlow(four)?
+    checkNativeDriver(four)?
     substitute("kudac/standalone/packages.kd",cat(output,"/edited.kd"),"kuda 0.15.1-selfhost","kuda changed-source probe")?
     let changed = stage(four,"/changed",false,true,"")
     var version: [2]str = [changed,"version"]

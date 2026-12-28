@@ -54,26 +54,29 @@ sha256sum -c SHA256SUMS
 cmp bin/kudac ./rebuilt-kudac
 ```
 
-From source (requires Go `1.26.11+`; optional `ftlc`, `zig`, `clang`, `gcc`, `node`, `naga`, `libvulkan.so.1`):
+For the [standalone Linux/amd64 compiler](kudac/standalone/README.md), start
+with a trusted Kuda ELF in `KUDA_BIN` and a fresh output name. Run these
+commands from a source checkout. The first build supplies the current
+runtime and grammar to the seed.
+
+```sh
+"$KUDA_BIN" build --bundle kudac/standalone/native.libs -o ./rebuilt-kuda kudac/standalone
+KUDA_BIN="$PWD/rebuilt-kuda" ./rebuilt-kuda run build.kd -- build
+./dist/kuda run examples/hello_cell.kd
+./dist/kuda run examples/wc_script.kd -- README.md
+```
+
+The standalone driver runs supported commands locally. Unsupported
+commands return an error. The wider CLI described below still needs
+the legacy toolchain (Go `1.26.11+`).
 
 ```sh
 go install github.com/odvcencio/kuda/cmd/kuda@latest
-
-# Or build from this checkout using pure KudaScript
-kuda run build.kd -- build
-./dist/kuda doctor
-
-# Run native Kuda programs, scripts, and workspaces
-./dist/kuda run --target=native examples/hello_cell.kd
-./dist/kuda run --target=native examples/workspace_demo
-./dist/kuda run --target=native examples/wc_script.kd -- README.md
-./dist/kuda run examples/systems_showcase.kd
-
-# Offline API docs, cross-file GoDoc, verification, and Watch-Out lints
-./dist/kuda api std.collections
-./dist/kuda doc examples/workspace_demo
-./dist/kuda verify examples/concurrent_pipeline.kd
-./dist/kuda lint --arch . && ./dist/kuda audit examples/kdgrep
+kuda doctor
+kuda api std.collections
+kuda doc examples/workspace_demo
+kuda verify examples/concurrent_pipeline.kd
+kuda lint --arch . && kuda audit examples/kdgrep
 
 # Pure-Kuda native compiler tools (MLL inspection & entity-native CRDT merge)
 ./bin/kudac mll-dir < model.mll

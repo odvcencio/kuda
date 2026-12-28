@@ -210,6 +210,9 @@ func ast_init_syms(blob: []u8) -> void {
     g_sym_block = ast_find_sym(blob, "block")
     g_sym_field_decl = ast_find_sym(blob, "field_decl")
     g_sym_enum_variant = ast_find_sym(blob, "enum_variant")
+    ast_loop_while = ast_find_sym(blob,"while_stmt")
+    ast_loop_for = ast_find_sym(blob,"for_stmt")
+    ast_loop_defer = ast_find_sym(blob,"defer_stmt")
     g_ast_syms_ready = 1u32
 }
 
@@ -1094,4 +1097,154 @@ func ast_span_eq(src: []u8, a_st: u32, a_en: u32, b_st: u32, b_en: u32) -> bool 
         i = i + 1u32
     }
     return true
+}
+
+// Visible children in source order. Node zero is the empty list.
+// Walk hidden left-recursive list spines iteratively, including their padding.
+var lw_first: [131072]u32
+var lw_last: [131072]u32
+var lw_next: [131072]u32
+var lw_start: [131072]u32
+var lw_walk: [131072]u32
+var lw_parent: [131072]u32
+var lw_cursor: [131072]u32
+var lw_pos: [131072]u32
+var lw_repeated: [4096]u8
+var ast_loop_while: u32
+var ast_loop_for: u32
+var ast_loop_defer: u32
+
+func ast_index_visible(di: u32, off0: u32) -> bool {
+    return ast_index_root(di,ast_cst_node[di],off0)
+}
+func ast_index_root(di: u32,root: u32,off0: u32) -> bool {
+    lw_next[root] = 0
+    lw_repeated[di] = 0u8
+    var loops: u32 = 0u32
+    var sp: u32 = 1u32
+    lw_walk[0u32] = root
+    lw_parent[0u32] = root
+    lw_cursor[0u32] = 0u32
+    lw_pos[0u32] = off0
+    lw_start[root] = lw_pos[0u32] + cst_pad[root]
+    lw_first[root] = 0u32
+    lw_last[root] = 0u32
+    while sp > 0u32 {
+        let j: u32 = sp - 1u32
+        let nd: u32 = lw_walk[j]
+        if lw_cursor[j] >= cst_kids_len[nd] {
+            if (cst_sym[nd] as u32) == ast_loop_for || (cst_sym[nd] as u32) == ast_loop_while { loops = loops - 1u32; }
+            sp = j
+            continue
+        }
+        let ch: u32 = cst_kids[cst_kids_start[nd] + lw_cursor[j]]
+        lw_cursor[j] = lw_cursor[j] + 1u32
+        let off: u32 = lw_pos[j]
+        lw_start[ch] = off + cst_pad[ch]
+        lw_pos[j] = lw_start[ch] + cst_size[ch]
+        if (cst_sym[ch] as u32) == g_sym_comment { continue; }
+        var parent_id: u32 = lw_parent[j]
+        if ((cst_flags[ch] as u32) & GTSV3_NODE_VISIBLE) != 0u32 || cst_kids_len[ch] == 0u32 {
+            if lw_first[parent_id] == 0u32 { lw_first[parent_id] = ch; }
+            else { lw_next[lw_last[parent_id]] = ch; }
+            lw_last[parent_id] = ch
+            lw_next[ch] = 0u32
+            lw_first[ch] = 0u32
+            lw_last[ch] = 0u32
+            parent_id = ch
+        }
+        if cst_kids_len[ch] > 0u32 {
+            if sp >= 131072u32 { return false; }
+            if (cst_sym[ch] as u32) == ast_loop_for || (cst_sym[ch] as u32) == ast_loop_while { loops = loops + 1u32; }
+            if loops != 0u32 && (cst_sym[ch] as u32) == ast_loop_defer { lw_repeated[di] = 1u8; }
+            lw_walk[sp] = ch
+            lw_parent[sp] = parent_id
+            lw_cursor[sp] = 0u32
+            lw_pos[sp] = off
+            sp = sp + 1u32
+        }
+    }
+    return true
+}
+
+// Shared facts for the checker and the standalone contract verifier.
+var fl_guarded: [131072]bool
+var fl_ref_field: [131072]bool
+const SAFETY_MAX: u64 = 18446744073709551615u64
+var safety_amount_valid: bool
+var ast_call_spans: [256]ChildSpan
+
+// Parse budget literals without allowing a wrapped product to pass a limit.
+func safety_amount(src: []u8, token: ChildSpan) -> u64 {
+    safety_amount_valid = false
+    var p = token.st
+    var base = 10u64
+    if token.en > p+2 && ast_src_eq(src,p,p+2,"0x") { base = 16u64; p = p+2 }
+    var value = 0u64
+    var digits = 0u32
+    while p < token.en {
+        let c = src[p]
+        if c == 95 { p = p+1; continue }
+        var v = 16u64
+        if c >= 48 && c <= 57 { v = (c-48) as u64 }
+        else if c >= 97 && c <= 102 { v = (c-87) as u64 }
+        else if c >= 65 && c <= 70 { v = (c-55) as u64 }
+        if v >= base { break }
+        if value > (SAFETY_MAX-v)/base { return 0 }
+        value = value*base+v
+        digits = digits+1
+        p = p+1
+    }
+    if digits == 0 { return 0 }
+    let suffix = src[p..token.en].as_str()
+    var scale = 1u64
+    if suffix == "KiB" { scale = 1024u64 }
+    else if suffix == "MiB" { scale = 1048576u64 }
+    else if suffix == "GiB" { scale = 1073741824u64 }
+    else if suffix != "" && suffix != "B" && suffix != "usize" && suffix != "isize" &&
+            suffix != "u8" && suffix != "u16" && suffix != "u32" && suffix != "u64" &&
+            suffix != "i8" && suffix != "i16" && suffix != "i32" && suffix != "i64" { return 0 }
+    if value > SAFETY_MAX/scale { return 0 }
+    safety_amount_valid = true
+    return value*scale
+}
+
+// Flatten the named arguments without disturbing the enclosing walk.
+var ast_arg_node: [4096]u32
+var ast_arg_off: [4096]u32
+var ast_arg_overflow: bool
+func ast_call_children() -> usize {
+    ast_arg_overflow = false
+    var sp: usize = 1
+    var n: usize = 0
+    ast_arg_node[0] = walk_node() as u32
+    ast_arg_off[0] = g_ast_stk_off[walk_depth]
+    while sp > 0 {
+        sp = sp-1
+        let nd = ast_arg_node[sp]
+        let i = nd as usize
+        let sym = cst_sym[i] as u32
+        if sym == g_sym_comment { continue }
+        let flags = cst_flags[i] as u32
+        var off = ast_arg_off[sp]
+        if i != walk_node() && (flags & GTSV3_NODE_VISIBLE) != 0 {
+            if (flags & (GTSV3_NODE_NAMED | GTSV3_NODE_KEYWORD)) != 0 {
+                if n == ast_call_spans.len { ast_arg_overflow = true; return 0 }
+                let start = off+cst_pad[i]
+                ast_call_spans[n] = ChildSpan.{ sym: sym, st: start, en: start+cst_size[i] }
+                n = n+1
+            }
+            continue
+        }
+        let size = cst_kids_len[i] as usize
+        if sp+size > ast_arg_node.len { ast_arg_overflow = true; return 0 }
+        for j in 0..size {
+            let ch = cst_kids[(cst_kids_start[i] as usize)+j]
+            ast_arg_node[sp+size-1-j] = ch
+            ast_arg_off[sp+size-1-j] = off
+            off = off+cst_pad[ch]+cst_size[ch]
+        }
+        sp = sp+size
+    }
+    return n
 }

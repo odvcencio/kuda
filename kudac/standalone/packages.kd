@@ -58,10 +58,12 @@ func loadSource(path: str) uses /fs:rw {
         var i = start
         while i < filled && storage[i] != 10 {
             storage[i] = 32
-            if i-start < prefix.len { storage[i] = prefix[i-start] }
             i = i+1
         }
-        if i-start < prefix.len { problem("short script header") }
+        if !kudac.ScriptHasPackage(storage[i..filled]) {
+            if i-start < prefix.len { problem("short script header") }
+            for j in 0..prefix.len { storage[start+j] = prefix[j] }
+        }
     }
     registerUnit(path,start,filled,false)
     inputStart[unitCount] = start
@@ -71,6 +73,7 @@ func loadSource(path: str) uses /fs:rw {
 // The semantic pass must see sibling declarations, including forward
 // references in imports. Check the exact loaded bytes once per package.
 func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var valid = true
     for ns in 1..npkg+1 {
         var n: usize = 0
         var end: usize = 0
@@ -89,10 +92,10 @@ func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
         }
         if n > 0 && kudac.CheckPackage("preflight",packageText[0..end],checkFiles[0..n],checkEnds[0..n],false) != 0 {
             eprintln("package check failed for {}",tokens[packages[ns]].word)
-            return false
+            valid = false
         }
     }
-    return true
+    return valid
 }
 
 func packSize(n: usize) {
@@ -109,7 +112,7 @@ func packBytes(b: []u8) {
     for i in 0..b.len { library[libSize+i] = b[i] }
     libSize = libSize+b.len
 }
-func packList(file: str) uses /fs:rw {
+func packList(file: str) uses /fs:rw, /io/stderr:wo {
     let start = filled
     readSource(file)
     let end = filled
@@ -146,6 +149,26 @@ func packList(file: str) uses /fs:rw {
         p = p+1
     }
     filled = start
+    // Runtime files occur before the grammar in native.libs. Walk the
+    // completed bundle so every source sees the same parser table.
+    let data = library[0..libSize]
+    let table = resource(data,"grammar/kuda.gtsv3raw")
+    if table.len == 0 { problem("missing generated grammar") }
+    p = 0
+    while p < data.len {
+        let n = dataSize(data,p)
+        p = p+4
+        if n > data.len-p { problem("invalid resource name") }
+        let key = data[p..p+n].as_str()
+        p = p+n
+        let size = dataSize(data,p)
+        p = p+4
+        if size > data.len-p { problem("invalid resource length") }
+        if suffix(key,".kd") && !kudac.CheckBundleSource(table,data[p..p+size],key) {
+            os.exit(2)
+        }
+        p = p+size
+    }
 }
 func resource(data: []u8, path: str) -> []u8 {
     var p: usize = 0
@@ -219,88 +242,14 @@ func project(path: str) -> str uses /fs:rw {
     }
     return "."
 }
-func stage0Binary() -> str uses /fs:rw, /env:ro {
-    let e = os.env("KUDA_STAGE0")
-    if e.has_val && e.val.len > 0 && fs.exists(e.val) { return e.val }
-    var selfBuf: [4096]u8
-    let exe = os.self_exe(selfBuf)
-    if exe.len > 0 {
-        let cand = join(parent(exe),"/","kuda-stage0")
-        if cand != exe && fs.exists(cand) { return cand }
-    }
-    return ""
-}
-func tryHandoffStage0() uses /fs:rw, /env:ro, /proc:exec {
-    let bin = stage0Binary()
-    if bin.len == 0 { return }
-    let argc = os.argc()
-    var args: [256]str
-    var n: usize = 0
-    var i: usize = 1
-    while i < argc && n < args.len {
-        args[n] = os.argv(i)
-        n = n+1
-        i = i+1
-    }
-    let _ = proc.exec(bin,args[0..n])
-}
-func isStage0Command(cmd: str) -> bool {
-    return cmd == "md" || cmd == "highlight" || cmd == "api" || cmd == "lsp" ||
-        cmd == "mcp" || cmd == "new" || cmd == "bootstrap" || cmd == "audit" ||
-        cmd == "mod" || cmd == "k8s" || cmd == "eval" || cmd == "-e" ||
-        cmd == "pprof" || cmd == "miri" || cmd == "fix" ||
-        cmd == "emit-c23-parser" || cmd == "update" || cmd == "install" || cmd == "fmt"
-}
-func manifestHasDeps(dir: str) -> bool uses /fs:rw {
-    let mpath = join(dir,"/","kuda.toml")
-    if !fs.exists(mpath) { return false }
-    let saved = filled
-    readSource(mpath)
-    let txt = storage[saved..filled].as_str()
-    filled = saved
-    return str.contains(txt,"[dependencies]") || str.contains(txt,"[replace]")
-}
-func dirHasKdm(dir: str) -> bool uses /fs:rw {
-    var buf: [65536]u8
-    let r = fs.list(dir,buf)
-    if r.err != 0 { return false }
-    var p: usize = 0
-    while p < r.val {
-        let width = (buf[p+16] as usize)+(buf[p+17] as usize)*256
-        if width < 20 || width > r.val-p { break }
-        let start = p+19
-        var end = start
-        while end < p+width && buf[end] != 0 { end = end+1 }
-        let name = buf[start..end].as_str()
-        if suffix(name,".kdm") { return true }
-        if buf[p+18] == 4 && buf[start] != 46 && name != "dist" && name != "vendor" {
-            let sub = join(dir,"/",name)
-            var sbuf: [32768]u8
-            let sr = fs.list(sub,sbuf)
-            if sr.err == 0 {
-                var sp: usize = 0
-                while sp < sr.val {
-                    let sw = (sbuf[sp+16] as usize)+(sbuf[sp+17] as usize)*256
-                    if sw < 20 || sw > sr.val-sp { break }
-                    let ss = sp+19
-                    var se = ss
-                    while se < sp+sw && sbuf[se] != 0 { se = se+1 }
-                    if suffix(sbuf[ss..se].as_str(),".kdm") { return true }
-                    sp = sp+sw
-                }
-            }
-        }
-        p = p+width
-    }
-    return false
-}
 func runFile(file: str, runArgs: []str) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     if !bundle { embeddedLibrary() }
     unpack("")
     baseDir = project(file)
     useManifest = fs.exists(join(baseDir,"/","kuda.toml"))
     if useManifest { kudac.TrackLock(fs.exists(join(baseDir,"/","kuda.lock"))) }
-    loadSource(file)
+    if suffix(file,".kd") { loadSource(file) }
+    else { directory(file) }
     resolve()
     if useManifest && kudac.InspectManifest(baseDir,baseDir,true) != 0 { return 2 }
     if !checkInputs() { return 2 }
@@ -315,7 +264,6 @@ func runFile(file: str, runArgs: []str) -> i32 uses /fs:rw, /proc:exec, /io/stdo
         if x == 0 { break }
     }
     let tmp = join("/tmp/kuda-run-",pidBuf[k..24].as_str(),".elf")
-    fs.unlink(tmp)
     let out = fs.create_executable(tmp,image[0..pc])
     if out.err != 0 || out.val != pc {
         eprintln("cannot create {} (error {})",tmp,out.err)
@@ -391,46 +339,27 @@ func resolve() uses /fs:rw {
         u = u+1
     }
 }
-func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
-    if argc >= 2 && isStage0Command(os.argv(1)) { tryHandoffStage0() }
+    // The compiler always runs its own driver. An adjacent executable
+    // cannot change the meaning of a build or intercept user arguments.
     if argc >= 2 && os.argv(1) == "run" {
         var idx: usize = 2
-        while idx < argc && os.argv(idx) == "--no-cache" { idx = idx+1 }
-        if idx < argc && suffix(os.argv(idx),".kd") {
-            let dir = project(os.argv(idx))
-            if manifestHasDeps(dir) { tryHandoffStage0() }
-            var runArgs: [128]str
-            var rn: usize = 0
-            var j = idx+1
-            while j < argc && rn < runArgs.len {
-                if os.argv(j) == "--" { j = j+1; continue }
-                runArgs[rn] = os.argv(j)
-                rn = rn+1
-                j = j+1
-            }
-            return runFile(os.argv(idx),runArgs[0..rn])
+        while idx < argc {
+            let option = os.argv(idx)
+            if option != "--no-cache" && option != "--target=native" && option != "--platform=linux/amd64" { break }
+            idx = idx+1
         }
-        tryHandoffStage0()
-    }
-    if argc >= 2 && (os.argv(1) == "check" || os.argv(1) == "build") {
-        var hasNoCache = false
-        var hasNonNativeTarget = false
-        var lastArg = os.argv(argc-1)
-        for i in 2..argc {
-            let a = os.argv(i)
-            if a == "--no-cache" { hasNoCache = true }
-            if a.starts_with("--target=") && a != "--target=native" { hasNonNativeTarget = true }
+        if idx == argc || os.argv(idx).starts_with("-") || os.argv(idx) == "" {
+            eprintln("usage: kuda run [--target=native] <file.kd|directory> [--] [args...]")
+            return 2
         }
-        if hasNonNativeTarget { tryHandoffStage0() }
-        if os.argv(1) == "check" && hasNoCache {
-            let pdir = project(lastArg)
-            if manifestHasDeps(pdir) || dirHasKdm(lastArg) { tryHandoffStage0() }
-        }
-        if os.argv(1) == "build" && !lastArg.starts_with("-") {
-            let pdir = project(lastArg)
-            if manifestHasDeps(pdir) || (!suffix(lastArg,".kd") && dirHasKdm(lastArg)) { tryHandoffStage0() }
-        }
+        var runArgs: [256]str
+        var firstArg = idx+1
+        if firstArg < argc && os.argv(firstArg) == "--" { firstArg = firstArg+1 }
+        if argc-firstArg > runArgs.len { problem("too many arguments") }
+        for j in firstArg..argc { runArgs[j-firstArg] = os.argv(j) }
+        return runFile(os.argv(idx),runArgs[0..argc-firstArg])
     }
     if argc == 4 && os.argv(1) == "grammar" {
         readSource(os.argv(2))

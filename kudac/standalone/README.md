@@ -21,6 +21,25 @@ grammar, runtime or standard library. Manifest paths are relative to the
 working directory. Only use a trusted library manifest. It defines the private
 Linux runtime and its system call interface.
 
+## Run a program or rebuild from a checkout
+
+```sh
+./bin/kuda run examples/hello_cell.kd
+./bin/kuda run examples/wc_script.kd -- README.md
+```
+
+The driver accepts a source file or a package directory. The first
+`--` separates the input from program arguments. The standalone driver
+does not consult `KUDA_STAGE0` or execute a neighboring `kuda-stage0`.
+Run a separate legacy CLI explicitly for unsupported tools and targets.
+
+In a source checkout, set `KUDA_BIN` to the absolute path of the current
+compiler and run `"$KUDA_BIN" run build.kd -- build`. The build task compiles
+twice from the source bundle, compares every byte and renames the second
+executable to `dist/kuda` only on success. The bootstrap task runs the
+isolation checks described below. The Go test, race, vet and fuzz tasks
+and the full multi-platform release still use the legacy toolchain.
+
 ## Generate a parser table
 
 Run the generator twice from the extracted bundle. Each invocation reads
@@ -42,6 +61,10 @@ can have an empty production. The generator builds lexical states, LR
 kernels, LALR lookaheads and compressed action rows. Unresolved conflicts
 stop generation. The lexical classes for numbers, comments, strings and
 paths live in `kudac/standalone/generate_lex.kd`.
+
+Every source-bundle build parses all bundled Kuda files using the newly
+generated table. This catches syntax errors in unused modules. It does
+not type-check the compiler library as a single package.
 
 The source bundle treats `--tables FILE` as an optional byte comparison.
 A mismatching file stops the build. The standalone generator targets
@@ -87,7 +110,49 @@ transition names, reachability and nonterminal states with no outgoing
 edges. Call targets in other packages, type inference, aliases and
 indirect calls still need deeper analysis.
 
-The checker, verifier and package build share two safety checks. KD3006
+The checker follows direct moves and borrows of linear locals, checks
+each branch at scope exit and verifies calls against declared typestate
+transitions. It also diagnoses unsafe cleanup and cancellation, unhandled
+typed results, invalid error propagation, incomplete error matches and
+invalid trace contexts. Tuple destructuring, closure capture and iterator
+checks cover directly visible bindings. These checks do not establish that
+every runtime will invoke a destructor.
+
+For `@no_panic`, the checker follows direct calls within the package.
+It accepts a division by a nonzero literal or a simple return immediately
+after a guard that exits for a zero divisor. More complex proofs and
+indirect calls remain incomplete. The verifier reports a concrete
+division counterexample once when it identifies the same operation.
+The checker and build still reject that operation with `KD3204`.
+
+Use `check` to test a declaration or an expression and `verify` to test
+the same program for concrete counterexamples. For instance, a velocity
+computed from metres divided by seconds can have the correct unit and
+still fail verification for a zero time interval.
+
+The checker compares named trait implementations and method signatures,
+checks direct type bounds at calls and rejects recursive value layouts.
+It checks fixed-width wire sizes and packed bit counts when the field
+sizes are known. For generic arrays it substitutes literal lengths and
+checks simple numeric preconditions on the declared structure.
+
+For `@prove_fused` and `@assert_fact(fused = true)`, the driver checks
+the native intermediate representation before and after optimization.
+It looks for a reachable iterator loop with one cursor advance, no
+nested loop and no bulk copy in the loop body. This check covers the
+native iterator lowering and does not issue a formal proof receipt.
+
+The constant evaluator checks integer arithmetic through 64 bits for
+literal expressions and previously defined constants. The unit checker
+tracks products, ratios and integer exponents of named units on type
+aliases and constants. It checks square roots for even exponents. This
+analysis is incomplete for inferred types and indirect calls.
+
+Checks for raw pointers, volatile memory, foreign calls and assembly use
+separate permission rows. A read grant for `/unsafe/mmio` permits a
+volatile load. It cannot authorize a raw pointer dereference.
+
+The checker, verifier and package build share safety checks. KD3006
 compares literal arena capacities and nested parallel groups with the
 declared limits. KD3007 detects conflicting direct access to a captured
 name across branches, including mixed atomic and ordinary access. These
@@ -163,9 +228,10 @@ kuda build -o "$TMPDIR/package-native" scripts/package_selfhost_native.kd
 "$TMPDIR/package-native" "$(command -v kuda)" ./dist/standalone
 ```
 
-Use a seed with the standalone command driver. The first compiler
-build uses its embedded parser. The next two generate their own tables
-from the supplied grammar and compare the resulting executables.
+Use a seed with the standalone command driver and native grammar
+generator. The first three builds use the supplied grammar and runtime
+sources. The fourth uses the rebuilt compiler's embedded copy. Stages
+two through four must match byte for byte.
 
 ## Scope and trust
 
