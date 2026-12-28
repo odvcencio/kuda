@@ -478,3 +478,392 @@ func kn_decimal(signed: bool) {
     kn_move(2, 9)
     kn_adjust(2, 6, true)
 }
+
+// Wide operations use (6,7) and (8,9), low word first. Registers 14
+// and 15 are private scratch, never live across a user call.
+func kn_word_op(dst: u32, src: u32, op: u32) {
+    kn_move(0, dst)
+    kn_move(1, src)
+    kn_int_op(op, IR_TY_U64)
+    kn_move(dst, 0)
+}
+
+func kn_bits(reg: u32, op: u32, imm: u64) {
+    kn_move(0, reg)
+    kn_imm(1, imm)
+    kn_int_op(op, IR_TY_U64)
+    kn_move(reg, 0)
+}
+
+func kn_sign(dst: u32, reg: u32) {
+    kn_move(0, reg)
+    kn_imm(1, 63)
+    kn_int_op(IR_OP_SHR, IR_TY_I64)
+    kn_move(dst, 0)
+}
+
+func kn_neg_pair(lo: u32, hi: u32) {
+    kn_imm(0, 0)
+    kn_imm(1, 0)
+    kn_limb(0, lo, true, false)
+    kn_limb(1, hi, true, true)
+    kn_move(lo, 0)
+    kn_move(hi, 1)
+}
+
+func kn_abs_pair(lo: u32, hi: u32) {
+    let skip = kn_new_label()
+    kn_if_const(hi, 0, KN_GE, skip)
+    kn_neg_pair(lo, hi)
+    kn_mark(skip)
+}
+
+func kn_wide_save() {
+    kn_frame_addr(kn_slot(16))
+    kn_set(0, 0, 6)
+    kn_set(0, 8, 7)
+}
+
+func kn_wide_read() {
+    kn_get(6, 0, 0)
+    kn_get(7, 0, 8)
+}
+
+func kn_wide_shift(left: bool, signed: bool) {
+    let loop = kn_new_label()
+    let end = kn_new_label()
+    kn_bits(8, IR_OP_AND, 127)
+    kn_if_const(8, 0, KN_EQ, end)
+    kn_mark(loop)
+    if left {
+        kn_limb(6, 6, false, false)
+        kn_limb(7, 7, false, true)
+    } else {
+        kn_funnel(6, 7)
+        kn_move(0, 7)
+        kn_imm(1, 1)
+        if signed { kn_int_op(IR_OP_SHR, IR_TY_I64) }
+        else { kn_int_op(IR_OP_SHR, IR_TY_U64) }
+        kn_move(7, 0)
+    }
+    kn_step(8, true)
+    kn_if_const(8, 0, KN_NE, loop)
+    kn_mark(end)
+}
+
+// Compare high words with the operand signedness. Low words are
+// unsigned even in an ordered comparison of two negative values.
+func kn_wide_compare(op: u32, signed: bool) {
+    let lower = kn_new_label()
+    let done = kn_new_label()
+    kn_if(7, 9, KN_EQ, lower)
+    kn_move(0, 7)
+    kn_move(1, 9)
+    kn_compare(op, signed, false)
+    kn_branch(KN_JUMP, done)
+    kn_mark(lower)
+    kn_move(0, 6)
+    kn_move(1, 8)
+    kn_compare(op, false, false)
+    kn_mark(done)
+}
+
+// The dividend becomes the quotient, with the partial remainder above
+// it. Each step shifts in one bit and subtracts the divisor at most once.
+func kn_wide_div(signed: bool, rem: bool) {
+    let loop = kn_new_label()
+    let sub = kn_new_label()
+    let next = kn_new_label()
+    let valid = kn_new_label()
+    kn_if_const(8, 0, KN_NE, valid)
+    kn_if_const(9, 0, KN_EQ, kn_bounds)
+    kn_mark(valid)
+    if signed {
+        kn_move(14, 7)
+        if !rem { kn_word_op(14, 9, IR_OP_XOR) }
+        kn_abs_pair(6, 7)
+        kn_abs_pair(8, 9)
+    }
+    kn_imm(2, 0)
+    kn_imm(3, 0)
+    kn_imm(10, 128)
+    kn_mark(loop)
+    kn_limb(6, 6, false, false)
+    kn_limb(7, 7, false, true)
+    kn_limb(2, 2, false, true)
+    kn_limb(3, 3, false, true)
+    kn_if(3, 9, KN_HI, sub)
+    kn_if(3, 9, KN_LO, next)
+    kn_if(2, 8, KN_LO, next)
+    kn_mark(sub)
+    kn_limb(2, 8, true, false)
+    kn_limb(3, 9, true, true)
+    kn_step(6, false)
+    kn_mark(next)
+    kn_step(10, true)
+    kn_if_const(10, 0, KN_NE, loop)
+    if rem { kn_move(6, 2); kn_move(7, 3) }
+    if signed {
+        let neg = kn_new_label()
+        let end = kn_new_label()
+        kn_if_const(14, 0, KN_LT, neg)
+        if !rem { kn_if_const(7, 0, KN_LT, kn_bounds) }
+        kn_branch(KN_JUMP, end)
+        kn_mark(neg)
+        kn_neg_pair(6, 7)
+        kn_mark(end)
+    }
+}
+
+// A 257-bit shift/add product. Keep the carry above the partial
+// product until the right shift, including on the final iteration.
+func kn_wide_product(signed: bool) {
+    if signed {
+        kn_move(14, 7)
+        kn_word_op(14, 9, IR_OP_XOR)
+        kn_abs_pair(6, 7)
+        kn_abs_pair(8, 9)
+    }
+    let loop = kn_new_label()
+    let shift = kn_new_label()
+    kn_imm(2, 0)
+    kn_imm(3, 0)
+    kn_imm(10, 128)
+    kn_mark(loop)
+    kn_imm(15, 0)
+    kn_move(0, 6)
+    kn_imm(1, 1)
+    kn_int_op(IR_OP_AND, IR_TY_U64)
+    kn_branch(KN_ZERO, shift)
+    kn_limb(2, 8, false, false)
+    kn_limb(3, 9, false, true)
+    kn_limb(15, 15, false, true)
+    kn_mark(shift)
+    kn_funnel(6, 7)
+    kn_funnel(7, 2)
+    kn_funnel(2, 3)
+    kn_funnel(3, 15)
+    kn_step(10, true)
+    kn_if_const(10, 0, KN_NE, loop)
+    if signed {
+        let neg = kn_new_label()
+        let end = kn_new_label()
+        kn_if_const(14, 0, KN_LT, neg)
+        kn_branch(KN_JUMP, end)
+        kn_mark(neg)
+        kn_neg_pair(6, 7)
+        kn_imm(0, 0)
+        kn_imm(1, 0)
+        kn_limb(0, 2, true, true)
+        kn_limb(1, 3, true, true)
+        kn_move(2, 0)
+        kn_move(3, 1)
+        kn_mark(end)
+    }
+}
+
+func kn_wide_arithmetic(code: u32, signed: bool) {
+    var op = code
+    let check = code >= IR_OP_CHECK
+    let bounded = code >= IR_OP_SAT
+    if check { op -= IR_OP_CHECK }
+    else if bounded { op -= IR_OP_SAT }
+    let overflow = kn_new_label()
+    let done = kn_new_label()
+    if op == IR_OP_MUL || op == IR_OP_MUL_HI {
+        kn_wide_product(signed)
+        if op == IR_OP_MUL_HI { kn_move(6, 2); kn_move(7, 3) }
+        if bounded {
+            if signed { kn_sign(15, 7) } else { kn_imm(15, 0) }
+            kn_if(2, 15, KN_NE, overflow)
+            kn_if(3, 15, KN_NE, overflow)
+        }
+    } else {
+        if op != IR_OP_ADD && op != IR_OP_SUB { kn_failed = true; return }
+        let sub = op == IR_OP_SUB
+        kn_move(14, 7)
+        kn_limb(6, 8, sub, false)
+        kn_limb(7, 9, sub, true)
+        if bounded {
+            if signed { kn_branch(KN_FLAGS + KN_VS, overflow) }
+            // ARM sets carry for no borrow after subtraction.
+            else if kn_arm && !sub { kn_branch(KN_FLAGS + KN_HS, overflow) }
+            else { kn_branch(KN_FLAGS + KN_LO, overflow) }
+        }
+    }
+    if bounded {
+        kn_branch(KN_JUMP, done)
+        kn_mark(overflow)
+        if check { kn_branch(KN_JUMP, kn_bounds) }
+        else if signed {
+            kn_sign(6, 14)
+            kn_bits(6, IR_OP_XOR, 0xffffffffffffffffu64)
+            kn_move(7, 6)
+            kn_bits(7, IR_OP_XOR, 0x8000000000000000u64)
+        } else if op == IR_OP_SUB { kn_imm(6, 0); kn_imm(7, 0) }
+        else { kn_imm(6, 0xffffffffffffffffu64); kn_move(7, 6) }
+        kn_mark(done)
+    }
+}
+
+func kn_wide_binary(ex: u32, depth: u32) {
+    let op = ir_ex_op[ex]
+    let l = ir_ex_lhs[ex]
+    let r = ir_ex_rhs[ex]
+    let signed = mir_ty_signed(mir_ex_ty(l))
+    if !mir_wide(mir_ex_ty(r)) { kn_failed = true; return }
+    kn_expr(l, depth)
+    kn_push()
+    kn_expr(r, depth)
+    kn_get(8, 0, 0)
+    kn_get(9, 0, 8)
+    kn_pop_b()
+    kn_get(6, 1, 0)
+    kn_get(7, 1, 8)
+    if op >= IR_OP_EQ && op <= IR_OP_GE { kn_wide_compare(op, signed); return }
+    if op == IR_OP_DIV || op == IR_OP_MOD { kn_wide_div(signed, op == IR_OP_MOD) }
+    else if op == IR_OP_SHL || op == IR_OP_SHR { kn_wide_shift(op == IR_OP_SHL, signed) }
+    else if op >= IR_OP_AND && op <= IR_OP_XOR {
+        kn_word_op(6, 8, op)
+        kn_word_op(7, 9, op)
+    } else { kn_wide_arithmetic(op, signed) }
+    kn_wide_save()
+}
+
+func kn_wide_decimal(signed: bool) {
+    kn_wide_read()
+    kn_frame_addr(kn_slot(48) + 48)
+    kn_move(15, 0)
+    kn_move(14, 7)
+    if signed { kn_abs_pair(6, 7) }
+    let loop = kn_new_label()
+    kn_mark(loop)
+    kn_imm(8, 10)
+    kn_imm(9, 0)
+    kn_wide_div(false, false)
+    kn_imm(1, 48)
+    kn_adjust(2, 1, false)
+    kn_step(15, true)
+    kn_mem(2, 15, 0, false, true)
+    kn_if_const(7, 0, KN_NE, loop)
+    kn_if_const(6, 0, KN_NE, loop)
+    if signed {
+        let minus = kn_new_label()
+        let end = kn_new_label()
+        kn_if_const(14, 0, KN_LT, minus)
+        kn_branch(KN_JUMP, end)
+        kn_mark(minus)
+        kn_step(15, true)
+        kn_imm(0, 45)
+        kn_mem(0, 15, 0, false, true)
+        kn_mark(end)
+    }
+    kn_frame_addr(-(kn_frame as i32) + 48)
+    kn_adjust(0, 15, true)
+    kn_move(2, 0)
+    kn_move(6, 15)
+}
+
+// Keep the last discarded bit and the OR of all earlier bits. Round to
+// nearest even before applying the power of two to the IEEE exponent.
+func kn_wide_float(src: u32, dst: u32) {
+    var frac: u64 = 23
+    var sign: u64 = 0x80000000u64
+    if dst == IR_TY_F64 { frac = 52; sign = 0x8000000000000000u64 }
+    if mir_ty_signed(src) { kn_sign(14, 7); kn_abs_pair(6, 7) }
+    else { kn_imm(14, 0) }
+    kn_bits(14, IR_OP_AND, sign)
+    kn_imm(8, 0)
+    kn_imm(9, 0)
+    kn_imm(10, 0)
+    let test = kn_new_label()
+    let shift = kn_new_label()
+    let round = kn_new_label()
+    let finish = kn_new_label()
+    kn_mark(test)
+    kn_if_const(7, 0, KN_NE, shift)
+    kn_if_const(6, (2u64 << frac) as i64, KN_LO, round)
+    kn_mark(shift)
+    kn_word_op(9, 10, IR_OP_OR)
+    kn_move(10, 6)
+    kn_bits(10, IR_OP_AND, 1)
+    kn_funnel(6, 7)
+    kn_bits(7, IR_OP_SHR, 1)
+    kn_step(8, false)
+    kn_branch(KN_JUMP, test)
+    kn_mark(round)
+    kn_if_const(10, 0, KN_EQ, finish)
+    kn_word_op(9, 6, IR_OP_OR)
+    kn_bits(9, IR_OP_AND, 1)
+    kn_adjust(6, 9, false)
+    kn_mark(finish)
+    kn_bits(8, IR_OP_SHL, frac)
+    kn_move(0, 6)
+    kn_cast(IR_TY_I64, dst)
+    kn_adjust(0, 8, false)
+    kn_adjust(0, 14, false)
+}
+
+func kn_float_wide(src: u32, dst: u32) {
+    if src == IR_TY_F32 { kn_cast(src, IR_TY_F64) }
+    kn_move(6, 0)
+    kn_sign(14, 6)
+    kn_bits(6, IR_OP_AND, 0x7fffffffffffffffu64)
+    let zero = kn_new_label()
+    let left = kn_new_label()
+    let finish = kn_new_label()
+    let end = kn_new_label()
+    kn_if_const(6, 0x3ff0000000000000i64, KN_LO, zero)
+    if mir_ty_signed(dst) {
+        kn_if_const(6, 0x47e0000000000000i64, KN_HI, kn_bounds)
+        let neg = kn_new_label()
+        kn_if_const(14, 0, KN_NE, neg)
+        kn_if_const(6, 0x47e0000000000000i64, KN_EQ, kn_bounds)
+        kn_mark(neg)
+    } else {
+        kn_if_const(14, 0, KN_NE, kn_bounds)
+        kn_if_const(6, 0x47f0000000000000i64, KN_HS, kn_bounds)
+    }
+    kn_move(8, 6)
+    kn_bits(8, IR_OP_SHR, 52)
+    kn_bits(6, IR_OP_AND, 0xfffffffffffffu64)
+    kn_bits(6, IR_OP_OR, 0x10000000000000u64)
+    kn_imm(7, 0)
+    kn_if_const(8, 1075, KN_HS, left)
+    kn_imm(1, 1075)
+    kn_adjust(1, 8, true)
+    kn_move(0, 6)
+    kn_int_op(IR_OP_SHR, IR_TY_U64)
+    kn_move(6, 0)
+    kn_branch(KN_JUMP, finish)
+    kn_mark(left)
+    kn_bits(8, IR_OP_SUB, 1075)
+    kn_wide_shift(true, false)
+    kn_mark(finish)
+    kn_if_const(14, 0, KN_EQ, end)
+    kn_neg_pair(6, 7)
+    kn_branch(KN_JUMP, end)
+    kn_mark(zero)
+    kn_imm(6, 0)
+    kn_imm(7, 0)
+    kn_mark(end)
+}
+
+func kn_wide_cast(src: u32, dst: u32) {
+    if mir_wide(src) {
+        if mir_wide(dst) { return }
+        kn_wide_read()
+        if mir_ty_float(dst) { kn_wide_float(src, dst); return }
+        kn_move(0, 6)
+        if dst == IR_TY_BOOL { kn_move(1, 7); kn_int_op(IR_OP_OR, IR_TY_U64) }
+        kn_narrow(dst)
+    } else {
+        if mir_ty_float(src) { kn_float_wide(src, dst) }
+        else {
+            kn_move(6, 0)
+            if mir_ty_signed(src) { kn_sign(7, 6) }
+            else { kn_imm(7, 0) }
+        }
+        kn_wide_save()
+    }
+}
