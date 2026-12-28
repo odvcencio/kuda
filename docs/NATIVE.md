@@ -287,7 +287,7 @@ and results except where indicated. Bias pointers may be null.
 
 ### Expert sums, speech, embeddings and Selena textures
 
-Run `kuda run scripts/ptx_readout.kd` to emit ten kernels for
+Run `kuda run scripts/ptx_readout.kd` to emit fourteen kernels for
 SM 7.5 or later. Pass device pointers before the 32-bit dimensions.
 Keep element counts within signed 32-bit range.
 
@@ -296,6 +296,30 @@ Keep element counts within signed 32-bit range.
   and one thread per four columns. The width must be divisible by four.
   Align the rows, output and optional bias to 16 bytes. Experts contribute
   in input order. A count of zero returns the bias or zeros.
+- `kd_q4_page_plan` uses one 256-thread block to choose slots across
+  layers in least-recently-used order. Pass four device buffers (state,
+  route IDs, output slots, fill requests) followed by capacity, layer,
+  expert count, route count, top-k and reset. Use 32-bit words throughout.
+  State needs `2 * capacity + 1` words. Set reset to one for a new cache
+  and after any error. Otherwise reuse the same state and resident banks
+  in stream order. Capacity is 1 to 8192, layer is 0 to 65534 and each
+  layer has up to 256 experts. Route count must be a positive multiple
+  of top-k, at most 512 and no larger than capacity. Supply token-major
+  IDs and reserve one output slot per route. The first fill word is the
+  number of missing pages, or `0xffffffff` on invalid input. Reserve
+  one extra word per route. Each request uses the high 16 bits for the
+  slot and the low 16 bits for the expert ID. Finish all fills before
+  consuming slots. Reset if a fill fails.
+- `kd_expert_q4_batch` uses the `kd_expert_q4` arguments and grid. In
+  fused gate mode the input stride argument gives the positive number
+  of routes per token. Each token shares one input vector. Down uses
+  the usual positive stride in floats. `kd_expert_sum4_batch` adds a
+  token grid in Y to `kd_expert_sum4`. Rows, coefficients, outputs and
+  optional bias are contiguous in token order.
+- `kd_router_bf16_2048` takes 16-byte-aligned BF16 rows, aligned FP32
+  token vectors, FP32 scores, expert count and token count. Use 128
+  threads per block with one block per expert in X and token in Y.
+  Both inputs have 2048 columns. Store scores in token-major order.
 - `kd_expert_q4` computes two rows per warp. Pass the packed bank, FP32
   input, FP32 output, 32-bit route IDs, row count, column count, expert
   pitch in bytes, input stride in floats, bank capacity and mode.
