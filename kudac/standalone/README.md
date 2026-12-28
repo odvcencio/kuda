@@ -179,7 +179,10 @@ provenance independently before trusting it.
 Use trusted programs. This compiler implements the language subset used
 by its own sources and the DeltaDB server. It checks access to runtime
 operations against the entry function and implements bounds checks,
-thread counts and scoped disk-write limits. It lacks complete
+thread counts and scoped disk-write limits. The checker validates
+capability signatures, schema entries and direct local handle operations.
+It can flag a leak when distinct branches each close a handle. It does
+not track every alias or transfer across calls. It lacks complete
 workspace policy enforcement, complete borrow and race analysis, formal
 verification, diagnostic coverage and editor tools. Unsupported syntax
 can fail or compile differently. The full compiler's release checks still

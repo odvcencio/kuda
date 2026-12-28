@@ -140,13 +140,17 @@ func reject(seed: str, file: str, source: str, why: str) ! uses /fs:rw, /proc:ex
     assert(status == 2 && !fs.exists(bad))
     assert(str.contains(str.from_bytes(captured[0..size]),why))
 }
-func diagnostic(seed: str, command: str, file: str, source: str, want: i32, marker: str) ! uses /fs:rw, /proc:exec {
+func diagnostic(seed: str, command: str, file: str, source: str, want: i32, marker: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     let path = cat(output,file)
     save(path,source.bytes())?
     var args: [6]str = ["-i","PATH=",seed,command,"--json",path]
     var size: usize
     let status = proc.run("/usr/bin/env",args,b"",captured,&mut size,5000)?
-    assert(status == want && str.contains(str.from_bytes(captured[0..size]),marker))
+    let response = str.from_bytes(captured[0..size])
+    if status != want || !str.contains(response,marker) {
+        eprintln("{} {} returned {} (expected {} and {}): {}",command,file,status,want,marker,response)
+        fail 22
+    }
 }
 
 func manifestCase(seed: str, name: str, allow: str, source: str, want: i32, marker: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
@@ -160,7 +164,11 @@ func manifestCase(seed: str, name: str, allow: str, source: str, want: i32, mark
     var size: usize
     var inspect: [2]str = ["pkg",dir]
     let status = proc.run(seed,inspect,b"",captured,&mut size,5000)?
-    assert(status == want && str.contains(str.from_bytes(captured[0..size]),marker))
+    let response = str.from_bytes(captured[0..size])
+    if status != want || !str.contains(response,marker) {
+        eprintln("{} {} returned {} (expected {} and {}): {}","pkg",name,status,want,marker,response)
+        fail 22
+    }
     let exe = cat(dir,"/exe")
     var build: [4]str = ["build","-o",exe,app]
     let rc = proc.run(seed,build,b"",captured,&mut size,5000)?
@@ -225,6 +233,29 @@ func checkGrammar(seed: str, next: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo
     assert(rejected != 0 && !fs.exists(makeTable[5]) && str.contains(captured[0..n].as_str(),"unresolved grammar conflicts"))
 }
 
+func checkHandles(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    diagnostic(seed,"check","/KD4210_unknown_verb.kd","pkg app\ncapability Bad {\n    teleport(dst: []mut u8) -> !usize\n}\n",1,"KD4210")?
+    diagnostic(seed,"check","/KD4210_bad_read_sig.kd","pkg app\ncapability Bad {\n    read(x: i32) -> !usize\n}\n",1,"KD4210")?
+    diagnostic(seed,"check","/KD4211_missing_entry.kd","pkg app\ncapability ReadSamples {\n    read(dst: []mut u8) -> !usize\n}\ncap Samples at \"/samples\" {\n    file \"pcm\": ro u8,\n}\n@entry(\"nope\")\nimpl ReadSamples for Samples {}\n",1,"KD4211")?
+    diagnostic(seed,"check","/KD4211_mode_insufficient.kd","pkg app\ncapability WriteSamples {\n    write(src: []u8) -> !usize\n}\ncap Samples at \"/samples\" {\n    file \"pcm\": ro u8,\n}\n@entry(\"pcm\")\nimpl WriteSamples for Samples {}\n",1,"KD4211")?
+    diagnostic(seed,"check","/KD4212_delegate_widens_mode.kd","pkg app\ncapability ReadSamples {\n    read(dst: []mut u8) -> !usize\n}\ncapability WriteSamples {\n    write(src: []u8) -> !usize\n}\ncap Samples at \"/samples\" {\n    file \"pcm\": rw u8,\n}\n@entry(\"pcm\")\nimpl ReadSamples for Samples {}\n@entry(\"pcm\")\nimpl WriteSamples for Samples {}\nfunc bad() ! uses /samples/pcm:rw {\n    let r = Samples_open_pcm_as_ReadSamples()?;\n    let w: Grant<Samples, WriteSamples> = delegate(&r)?;\n    clunk(w);\n    clunk(r);\n}\n",1,"KD4212")?
+    diagnostic(seed,"check","/KD4214_use_after_revoke.kd","pkg app\ncapability ReadSamples {\n    read(dst: []mut u8) -> !usize\n}\ncap Samples at \"/samples\" {\n    file \"pcm\": ro u8,\n}\n@entry(\"pcm\")\nimpl ReadSamples for Samples {}\nfunc bad(dst: []mut u8) -> !usize uses /samples/pcm:ro {\n    let g = Samples_open_pcm_as_ReadSamples()?;\n    revoke(&g);\n    let n = g.read(dst)?;\n    clunk(g);\n    return n;\n}\n",1,"KD4214")?
+    diagnostic(seed,"check","/KD3003_unconsumed_grant.kd","pkg app\ncapability ReadSamples {\n    read(dst: []mut u8) -> !usize\n}\ncap Samples at \"/samples\" {\n    file \"pcm\": ro u8,\n}\n@entry(\"pcm\")\nimpl ReadSamples for Samples {}\nfunc leak() ! uses /samples/pcm:ro {\n    let g = Samples_open_pcm_as_ReadSamples()?;\n}\n",1,"KD3003")?
+    diagnostic(seed,"check","/KD7004_path_too_deep.kd","pkg app\ncapability ReadSamples {\n    read(dst: []mut u8) -> !usize\n}\ncap Deep at \"/a/b/c/d\" {\n    file \"pcm\": ro u8,\n}\n@entry(\"pcm\")\nimpl ReadSamples for Deep {}\n",1,"KD7004")?
+    diagnostic(seed,"check","/cap-valid.kd","pkg p\ncapability Read { read(dst: []mut u8) -> !usize }\ncap Device at \"/dev\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl Read for Device {}\nfunc valid() ! uses /dev/pcm:ro { let g = Device_open_pcm_as_Read()?; clunk(g) }",0,"\"ok\":true")?
+    diagnostic(seed,"check","/cap-wrong-token.kd","pkg p\nstruct mutu8 { x: u8 }\ncapability Read { read(dst: []mutu8) -> !usize }\ncap Device at \"/dev\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl Read for Device {}\n",1,"KD4210")?
+    diagnostic(seed,"check","/cap-duplicate.kd","pkg p\ncapability Read { read(dst: []mut u8) -> !usize }\ncap Device at \"/dev\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl Read for Device {}\nimpl Read for Device {}",1,"KD4211")?
+    diagnostic(seed,"check","/cap-escape.kd","pkg p\ncapability Read { read(dst: []mut u8) -> !usize }\ncap Device at \"/dev/../a\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl Read for Device {}\n",1,"KD4215")?
+    diagnostic(seed,"check","/cap-comments.kd","pkg p\ncapability Read { read(dst: []mut /* view */ u8) -> !usize }\ncap Device at \"/dev\" { file \"pcm\": ro u8, }\n@entry(\"pcm\")\nimpl Read for Device {}\n",0,"\"ok\":true")?
+    diagnostic(seed,"check","/fid-defer.kd","pkg p\nfunc test() uses /fs:ro { let fd: Fid = plan9.open(\"/fs/a\",0); defer plan9.clunk(fd) }",0,"\"ok\":true")?
+    diagnostic(seed,"check","/fid-return.kd","pkg p\nfunc test() -> Fid uses /fs:ro { let fd: Fid = plan9.open(\"/fs/a\",0); return fd }",0,"\"ok\":true")?
+    diagnostic(seed,"check","/fid-double.kd","pkg p\nfunc test() uses /fs:ro { let fd: Fid = plan9.open(\"/fs/a\",0); plan9.clunk(fd); plan9.clunk(fd) }",1,"KD3004")?
+    diagnostic(seed,"check","/fid-nested.kd","pkg p\nfunc test() uses /fs:ro { let fd: Fid = plan9.open(\"/fs/a\",0); if false { plan9.clunk(fd) } }",1,"KD3003")?
+    diagnostic(seed,"check","/fid-shadow.kd","pkg p\nfunc test() uses /fs:ro { let fd: Fid = plan9.open(\"/fs/a\",0); if true { let fd: Fid = plan9.open(\"/fs/b\",0); plan9.clunk(fd) } }",1,"KD3003")?
+    diagnostic(seed,"check","/fid-leak.kd","pkg p\nfunc test() uses /fs:ro { let fd: Fid = plan9.open(\"/fs/a\",0); }",1,"KD3003")?
+    diagnostic(seed,"check","/fid-defer-close.kd","pkg p\nfunc test() uses /fs:ro { let fd: Fid = plan9.open(\"/fs/a\",0); defer plan9.clunk(fd); plan9.clunk(fd) }",1,"KD3004")?
+}
+
 func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if os.argc() < 3 || os.argc() > 4 {
         eprintln("usage: selfhost_native seed-elf new-output-directory [deltadb-root]")
@@ -242,6 +273,7 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     compare(two,three)
     compare(three,four)
     checkGrammar(two,four)?
+    checkHandles(four)?
     substitute("kudac/standalone/packages.kd",cat(output,"/edited.kd"),"kuda native bootstrap compiler","kuda changed-source probe")?
     let changed = stage(four,"/changed",false,true,"")
     var version: [2]str = [changed,"version"]

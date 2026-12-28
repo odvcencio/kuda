@@ -743,7 +743,9 @@ func sema_check_application(src: []u8, di: u32) {
         sema_vector_type(src,di)
         return
     }
-    if !ast_src_eq(src, name.st, name.en, "Idx") {
+    if ast_src_eq(src,name.st,name.en,"Grant") {
+        expected = 2
+    } else if !ast_src_eq(src, name.st, name.en, "Idx") {
         let si = sema_lookup_type_arity(src, name.st, name.en, n)
         if si == AST_SYM_NONE {
             sema_push_diag(SEMA_DIAG_UNKNOWN_TYPE, SEMA_SEV_ERROR, name.st, di)
@@ -879,16 +881,30 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
     let receiver = ast_kind[di] == AST_DECL_FN && (ast_flags[di] & AST_FLAG_RECEIVER) != 0u32
     if receiver { params = sema_receiver_params(src, di, nd, off) }
     sema_call_local_count = 0
+    sema_initial = ChildSpan.{sym:0,st:0,en:0}
+    sema_pending = 0
     walk_begin(nd, off)
     while walk_next() {
         if walk_leaving {
             let current = cst_sym[walk_node()] as u32
             if current == g_ssym_generic_type { sema_check_application(src, di) }
-            if current == g_sym_block { sema_call_local_count = sema_call_scope[walk_depth] }
+            if current == g_sym_block {
+                for j in sema_call_scope[walk_depth]..sema_call_local_count {
+                    if sema_owned[j] != 0 && sema_life[j] != 2 && !sema_deferred[j] {
+                        sema_push_diag(3003,SEMA_SEV_ERROR,sema_call_locals[j].st,di)
+                    }
+                }
+                sema_call_local_count = sema_call_scope[walk_depth]
+            }
             if current == g_sym_param || current == safety_var_sym {
                 var id = walk_child(0)
                 if id.sym != g_sym_identifier && current == g_sym_param { id = walk_child(1) }
                 if sema_call_local_count == sema_call_locals.len { g_sema_overflow = true; return }
+                sema_owned[sema_call_local_count] = sema_pending
+                sema_life[sema_call_local_count] = 0
+                sema_deferred[sema_call_local_count] = false
+                sema_pending = 0
+                sema_initial.st = 0
                 sema_call_locals[sema_call_local_count] = id
                 sema_call_local_count = sema_call_local_count+1
             }
@@ -896,6 +912,25 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
         }
         let sym: u32 = cst_sym[walk_node()] as u32
         if sym == g_sym_block { sema_call_scope[walk_depth] = sema_call_local_count }
+        if sym == safety_var_sym {
+            let sep = walk_child(1)
+            sema_pending = 0
+            sema_expected = ChildSpan.{sym:0,st:0,en:0}
+            sema_initial = walk_child(2)
+            if ast_src_eq(src,sep.st,sep.en,":") {
+                sema_expected = sema_initial
+                sema_initial = walk_child(4)
+            }
+        }
+        if sym == sema_return_sym {
+            let result = walk_child(1)
+            if result.en > result.st {
+                let slot = sema_local_index(src,result)
+                if slot < sema_call_local_count && sema_owned[slot] != 0 {
+                    sema_consume(di,slot,result.st,true)
+                }
+            }
+        }
         if sym == g_ssym_call_expr { sema_check_call(src,di) }
         if !receiver && sym == g_ssym_type_param {
             let name: ChildSpan = sema_type_param_name(src)
@@ -922,6 +957,19 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 continue
             }
         } else {
+            if sema_lookup(src,SEMA_NS_CAP,name.st,name.en) != AST_SYM_NONE {
+                if ast_kind[di] == AST_DECL_IMPL { continue }
+                var depth = walk_depth
+                var grant = false
+                while depth > 0 {
+                    depth = depth-1
+                    if (cst_sym[g_ast_stk_nd[depth]] as u32) != g_ssym_generic_type { continue }
+                    let container = walk_child_at(depth,0)
+                    grant = ast_src_eq(src,container.st,container.en,"Grant")
+                    break
+                }
+                if grant { continue }
+            }
             if (si != AST_SYM_NONE && sema_type_arity[sema_sym_decl[si]] == 0) || ast_src_eq(src, name.st, name.en, "ErrorTrace") || ast_src_eq(src, name.st, name.en, "Errno") || ast_src_eq(src, name.st, name.en, "Self") {
                 continue
             }
@@ -972,6 +1020,7 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
             continue
         }
         if k == AST_DECL_FN || k == AST_DECL_EXTERN { sema_signature(src,di) }
+        sema_type_arity[idx] = 0
         if k == AST_DECL_STRUCT || k == AST_DECL_ENUM || k == AST_DECL_ALIAS {
             sema_type_arity[idx] = sema_decl_arity(di)
         }
@@ -999,6 +1048,7 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
         di = di + 1u32
     }
 
+    sema_interfaces(blob,src)
     // Pass 2: Extract `uses` clauses & call edges, validate `@wire` & `@fsm` attrs.
     di = 0u32
     while di < g_ast_decl_count {
@@ -1466,6 +1516,7 @@ func sema_call_children() -> usize {
 func sema_check_call(src: []u8, di: u32) {
     let n = sema_call_children()
     if n == 0 { return }
+    sema_handle_call(src,di,n)
     let name = sema_call_spans[0]
     if name.sym != g_sym_identifier { return }
     let callee = sema_lookup(src,SEMA_NS_VALUE,name.st,name.en)
@@ -1820,4 +1871,386 @@ func sema_helper_call(src: []u8, name: ChildSpan) -> bool {
         }
     }
     return false
+}
+
+// Capability declarations and bindings are checked before lowering. Use the
+// same verb masks and mode requirements in the checker and native emitter.
+func sema_verb(name: str) -> u32 {
+    if name == "read" { return 1 }
+    if name == "write" { return 2 }
+    if name == "ctl" { return 4 }
+    if name == "stat" { return 8 }
+    if name == "watch" { return 16 }
+    if name == "clunk" { return 32 }
+    if name == "open" { return 64 }
+    if name == "walk" { return 128 }
+    return 0
+}
+
+func sema_verb_mode(verb: u32) -> u32 {
+    if verb == 1 || verb == 16 { return SEMA_MODE_RO }
+    if verb == 2 { return SEMA_MODE_WO }
+    if verb == 4 { return SEMA_MODE_CTL }
+    if verb == 32 { return 0 }
+    return SEMA_MODE_STAT
+}
+
+func sema_shape(src: []u8, start: u32, end: u32, shape: str) -> bool {
+    var p = start
+    var word = false
+    for _, c in shape {
+        if c == 32 {
+            let next = asi_skip_ws_comments(src,p)
+            if p == next { return false }
+            p = next
+            word = false
+            continue
+        }
+        if !word || !asi_is_id_cont(c) { p = asi_skip_ws_comments(src,p) }
+        if p >= end || src[p] != c { return false }
+        word = asi_is_id_cont(c)
+        p = p+1
+    }
+    return p == end
+}
+
+func sema_method_ok(src: []u8, verb: u32) -> bool {
+    if verb == 0 { return false }
+    if verb == 64 || verb == 128 { return true }
+    let params = walk_child(1)
+    let result = walk_child(3)
+    if verb == 32 {
+        return sema_shape(src,params.st,params.en,"()") && sema_shape(src,result.st,result.en,"void")
+    }
+    if !sema_shape(src,result.st,result.en,"!usize") { return false }
+    var p = params.st
+    while p < params.en && src[p] != 58 {
+        p = asi_skip_ws_comments(src,p)
+        if p < params.en && src[p] != 58 { p = p+1 }
+    }
+    if p == params.en { return false }
+    if sema_shape(src,p,params.en,":[]mut u8)") || sema_shape(src,p,params.en,":[]mut u8,)") { return true }
+    if verb != 2 && verb != 4 { return false }
+    return sema_shape(src,p,params.en,":[]u8)") || sema_shape(src,p,params.en,":[]u8,)")
+}
+
+var sema_verb_set: [4096]u32
+var sema_bound_iface: [512]u32
+var sema_bound_schema: [512]u32
+var sema_bound_count: usize
+
+func sema_interface(src: []u8, di: u32, method: u32) {
+    var verbs: u32 = 0
+    walk_begin(ast_cst_node[di],sema_compute_cst_decl_start(di))
+    while walk_next() {
+        if walk_leaving || (cst_sym[walk_node()] as u32) != method { continue }
+        let name = walk_child(0)
+        let mask = sema_verb(src[name.st..name.en].as_str())
+        if (verbs & mask) != 0 || !sema_method_ok(src,mask) {
+            sema_push_diag(4210,SEMA_SEV_ERROR,name.st,di)
+        }
+        verbs = verbs | mask
+    }
+    if walk_overflow { g_sema_overflow = true }
+    sema_verb_set[di] = verbs
+}
+
+func sema_entry_name(src: []u8, di: u32) -> ChildSpan {
+    var result = ChildSpan.{sym:0,st:0,en:0}
+    for i in ast_attr_start[di]..ast_attr_start[di]+ast_attr_count[di] {
+        if !ast_src_eq(src,attr_name_start[i],attr_name_end[i],"entry") { continue }
+        if result.sym != 0 { result.sym = AST_SYM_NONE; return result }
+        result.sym = AST_SYM_NONE
+        let left = asi_skip_ws_comments(src,attr_name_end[i])
+        if left >= attr_end[i] || src[left] != 40 { return result }
+        let q = asi_skip_ws_comments(src,left+1)
+        if q >= attr_end[i] || src[q] != 34 { return result }
+        var end = q+1
+        while end < attr_end[i] && src[end] != 34 { end = end+1 }
+        if end == q+1 || end == attr_end[i] { return result }
+        let right = asi_skip_ws_comments(src,end+1)
+        if right+1 != attr_end[i] || src[right] != 41 { return result }
+        result = ChildSpan.{sym:g_sym_string_lit,st:q+1,en:end}
+    }
+    return result
+}
+
+func sema_mount_error(src: []u8, a: u32, b: u32) -> u32 {
+    if a >= b || src[a] != 47 { return 4211 }
+    var segments: u32 = 0
+    var part = a+1
+    for j in a+1..b+1 {
+        if j != b && src[j] == 92 { return 4211 }
+        if j != b && src[j] != 47 { continue }
+        if j == part && j != b { return 4211 }
+        if ast_src_eq(src,part,j,".") || ast_src_eq(src,part,j,"..") { return 4215 }
+        if j > part { segments = segments+1 }
+        part = j+1
+    }
+    if segments > 3 { return 7004 }
+    return 0
+}
+
+func sema_matches_schema(src: []u8, di: u32, schema: u32, verbs: u32, entrySym: u32) -> bool {
+    let name = sema_entry_name(src,di)
+    if name.sym == AST_SYM_NONE { return false }
+    var found = false
+    var count: usize = 0
+    walk_begin(ast_cst_node[schema],sema_compute_cst_decl_start(schema))
+    let path = walk_child(3)
+    if path.sym != g_sym_string_lit || path.en-path.st < 3 || src[path.st+1] != 47 { return false }
+    let issue = sema_mount_error(src,path.st+1,path.en-1)
+    if issue != 0 {
+        if issue != 4211 { sema_push_diag(issue,SEMA_SEV_ERROR,path.st,schema) }
+        return false
+    }
+    while walk_next() {
+        if walk_leaving || (cst_sym[walk_node()] as u32) != entrySym { continue }
+        count = count+1
+        if count > 16 {
+            sema_push_diag(7004,SEMA_SEV_ERROR,walk_start(),schema)
+            return false
+        }
+        let entry = walk_child(1)
+        let quote = (src[entry.st] == 34) as u32
+        let a = entry.st+quote
+        let b = entry.en-quote
+        if name.sym != 0 && !ast_span_eq(src,a,b,name.st,name.en) { continue }
+        if found || b <= a || ast_src_eq(src,a,b,".") || ast_src_eq(src,a,b,"..") { return false }
+        for j in a..b { if src[j] == 47 || src[j] == 92 { return false } }
+        let mode = walk_child(3)
+        if mode.sym == g_ssym_cap_mode && ast_src_eq(src,mode.st,mode.en,"exec") { return false }
+        // A schema entry with no mode defaults to rw.
+        var allowed = SEMA_MODE_RW
+        if mode.sym == g_ssym_cap_mode { allowed = sema_mode_bits(src,mode.st,mode.en) }
+        if sema_bound_count == sema_bound_iface.len { g_sema_overflow = true; return false }
+        sema_entries[sema_bound_count] = ChildSpan.{sym:entry.sym,st:a,en:b}
+        var end = path.en-1
+        if src[end-1] == 47 { end = end-1 }
+        sema_mounts[sema_bound_count] = ChildSpan.{sym:path.sym,st:path.st+1,en:end}
+        sema_modes[sema_bound_count] = allowed
+        for i in 0..8 {
+            let bit = 1u32 << (i as u32)
+            if (verbs & bit) != 0 && !sema_mode_covers(allowed,sema_verb_mode(bit)) { return false }
+        }
+        found = true
+    }
+    if walk_overflow { g_sema_overflow = true; return false }
+    return found
+}
+
+func sema_bind_interface(src: []u8, di: u32, entrySym: u32) {
+    walk_begin(ast_cst_node[di],sema_compute_cst_decl_start(di))
+    let name = walk_child(1)
+    let sep = walk_child(2)
+    if !ast_src_eq(src,sep.st,sep.en,"for") { return }
+    let iface = sema_lookup(src,SEMA_NS_TYPE,name.st,name.en)
+    if iface == AST_SYM_NONE { return }
+    let parent = sema_sym_decl[iface]
+    if (cst_sym[ast_cst_node[parent]] as u32) != g_sym_capability_decl { return }
+    let target = walk_child(3)
+    let schema = sema_lookup(src,SEMA_NS_CAP,target.st,target.en)
+    if schema == AST_SYM_NONE || !sema_matches_schema(src,di,sema_sym_decl[schema],sema_verb_set[parent],entrySym) {
+        sema_push_diag(4211,SEMA_SEV_ERROR,target.st,di)
+        return
+    }
+    for i in 0..sema_bound_count {
+        if sema_bound_iface[i] == iface && sema_bound_schema[i] == schema {
+            sema_push_diag(4211,SEMA_SEV_ERROR,name.st,di)
+            return
+        }
+    }
+    if sema_bound_count == sema_bound_iface.len { g_sema_overflow = true; return }
+    sema_bound_iface[sema_bound_count] = iface
+    sema_bound_schema[sema_bound_count] = schema
+    sema_bound_count = sema_bound_count+1
+}
+
+func sema_interfaces(blob: []u8, src: []u8) {
+    sema_defer_sym = ast_find_sym(blob,"defer_stmt")
+    sema_return_sym = ast_find_sym(blob,"return_stmt")
+    sema_bound_count = 0
+    let method = ast_find_sym(blob,"cap_method")
+    let entry = ast_find_sym(blob,"cap_entry")
+    for di in 0..g_ast_decl_count {
+        if (cst_sym[ast_cst_node[di]] as u32) == g_sym_capability_decl {
+            sema_interface(src,di,method)
+        }
+    }
+    for di in 0..g_ast_decl_count {
+        if ast_kind[di] == AST_DECL_IMPL { sema_bind_interface(src,di,entry) }
+    }
+}
+
+// Track direct local handles within their lexical scopes. Retain the
+// declaration span so a shadowing local cannot consume an outer handle.
+var sema_entries: [512]ChildSpan
+var sema_mounts: [512]ChildSpan
+var sema_modes: [512]u32
+var sema_owned: [2048]u32
+var sema_life: [2048]u8
+var sema_deferred: [2048]bool
+var sema_initial: ChildSpan
+var sema_expected: ChildSpan
+var sema_pending: u32
+var sema_defer_sym: u32
+var sema_return_sym: u32
+
+// A close in a nested conditional or loop cannot discharge ownership
+// on every path through the declaring block. Preserve the obligation.
+func sema_consume(di: u32, slot: usize, at: u32, returning: bool) {
+    if sema_life[slot] >= 2 || sema_deferred[slot] {
+        sema_push_diag(3004,SEMA_SEV_ERROR,at,di)
+        return
+    }
+    var depth = walk_depth
+    var deferred = false
+    while depth > 0 {
+        depth = depth-1
+        let parent = cst_sym[g_ast_stk_nd[depth]] as u32
+        if parent == sema_defer_sym { deferred = true }
+        if parent != g_sym_block { continue }
+        if slot < sema_call_scope[depth] {
+            if !returning { sema_life[slot] = 3 }
+        } else if deferred { sema_deferred[slot] = true }
+        else { sema_life[slot] = 2 }
+        return
+    }
+}
+
+func sema_local_index(src: []u8, key: ChildSpan) -> usize {
+    var i = sema_call_local_count
+    while i > 0 {
+        i = i-1
+        let name = sema_call_locals[i]
+        if ast_span_eq(src,name.st,name.en,key.st,key.en) { return i }
+    }
+    return sema_call_locals.len
+}
+
+func sema_opener(src: []u8, name: ChildSpan) -> u32 {
+    let s = src[name.st..name.en].as_str()
+    if !str.contains(s,"_open_") { return 0 }
+    for i in 0..sema_bound_count {
+        let sc = sema_bound_schema[i]
+        let it = sema_bound_iface[i]
+        let schema = src[sema_sym_name_st[sc]..sema_sym_name_en[sc]].as_str()
+        let iface = src[sema_sym_name_st[it]..sema_sym_name_en[it]].as_str()
+        let file = src[sema_entries[i].st..sema_entries[i].en].as_str()
+        let a = schema.len
+        let b = a+6+file.len
+        if s.len != b+4+iface.len || !s.starts_with(schema) || !s.ends_with(iface) { continue }
+        if str.slice(s,a,a+6) != "_open_" || str.slice(s,b,b+4) != "_as_" { continue }
+        var same = true
+        for j in 0..file.len {
+            var c = file[j]
+            if !asi_is_id_cont(c) { c = 95 }
+            if c != s[a+6+j] { same = false }
+        }
+        if same { return (i+1) as u32 }
+    }
+    return 0
+}
+
+func sema_grant_type(src: []u8, expected: ChildSpan) -> u32 {
+    let end = expected.en
+    var p = expected.st
+    if p+5 >= end || !ast_src_eq(src,p,p+5,"Grant") { return 0 }
+    p = asi_skip_ws_comments(src,p+5)
+    if p >= end || src[p] != 60 { return 0 }
+    let schema = asi_skip_ws_comments(src,p+1)
+    p = schema
+    while p < end && asi_is_id_cont(src[p]) { p = p+1 }
+    let sc = sema_lookup(src,SEMA_NS_CAP,schema,p)
+    p = asi_skip_ws_comments(src,p)
+    if p >= end || src[p] != 44 { return 0 }
+    let iface = asi_skip_ws_comments(src,p+1)
+    p = iface
+    while p < end && asi_is_id_cont(src[p]) { p = p+1 }
+    let it = sema_lookup(src,SEMA_NS_TYPE,iface,p)
+    for i in 0..sema_bound_count {
+        if sema_bound_schema[i] == sc && sema_bound_iface[i] == it { return (i+1) as u32 }
+    }
+    return 0
+}
+
+func sema_attenuates(src: []u8, a: u32, b: u32) -> bool {
+    let pa = sema_mounts[a]
+    let pb = sema_mounts[b]
+    let ea = sema_entries[a]
+    let eb = sema_entries[b]
+    if !sema_mode_covers(sema_modes[a],sema_modes[b]) { return false }
+    let av = sema_verb_set[sema_sym_decl[sema_bound_iface[a]]]
+    let bv = sema_verb_set[sema_sym_decl[sema_bound_iface[b]]]
+    if (bv & ~av) != 0 { return false }
+    // Compare the complete path, respecting segment boundaries.
+    let plen = pa.en-pa.st
+    let elen = ea.en-ea.st
+    if ast_span_eq(src,pa.st,pa.en,pb.st,pb.en) {
+        return ast_span_eq(src,ea.st,ea.en,eb.st,eb.en)
+    }
+    if pb.en-pb.st < plen+1+elen || !ast_span_eq(src,pa.st,pa.en,pb.st,pb.st+plen) ||
+       src[pb.st+plen] != 47 { return false }
+    let start = pb.st+plen+1
+    return ast_span_eq(src,ea.st,ea.en,start,start+elen) && (pb.en == start+elen || src[start+elen] == 47)
+}
+
+func sema_handle_call(src: []u8, di: u32, n: usize) {
+    if n == 0 { return }
+    let name = sema_call_spans[0]
+    let s = src[name.st..name.en].as_str()
+    let initializer = name.st == sema_initial.st && sema_initial.en > name.en
+    if initializer {
+        if s == "p9.open" || s == "plan9.open" { sema_pending = AST_SYM_NONE; return }
+        if name.sym == g_sym_identifier && sema_bound_count > 0 && !sema_local_call(src,name) {
+            let id = sema_opener(src,name)
+            if id != 0 { sema_pending = id; return }
+        }
+    }
+    let close = s == "clunk" || s == "p9.clunk" || s == "plan9.clunk"
+    let revoke = s == "revoke"
+    let delegate = s == "delegate"
+    var key: ChildSpan
+    var verb: u32 = 0
+    if close || revoke || delegate {
+        if n != 2 { return }
+        key = sema_call_spans[1]
+        if src[key.st] == 38 { key.st = asi_skip_ws_comments(src,key.st+1) }
+    } else if name.sym == g_ssym_field_expr && sema_bound_count > 0 {
+        var p = name.st
+        while p < name.en && asi_is_id_cont(src[p]) { p = p+1 }
+        key = ChildSpan.{sym:g_sym_identifier,st:name.st,en:p}
+        p = asi_skip_ws_comments(src,p)
+        if p >= name.en || src[p] != 46 { return }
+        let start = asi_skip_ws_comments(src,p+1)
+        verb = sema_verb(src[start..name.en].as_str())
+        if verb == 0 { return }
+    } else { return }
+    let slot = sema_local_index(src,key)
+    if slot >= sema_call_local_count || sema_owned[slot] == 0 { return }
+    let id = sema_owned[slot]
+    if close || verb == 32 {
+        sema_consume(di,slot,name.st,false)
+        return
+    }
+    if sema_life[slot] >= 2 {
+        sema_push_diag(3004,SEMA_SEV_ERROR,name.st,di)
+        return
+    }
+    if id == AST_SYM_NONE { return }
+    if sema_life[slot] == 1 {
+        sema_push_diag(4214,SEMA_SEV_ERROR,name.st,di)
+        return
+    }
+    if revoke { sema_life[slot] = 1; return }
+    if delegate && initializer {
+        let dest = sema_grant_type(src,sema_expected)
+        if dest == 0 { sema_push_diag(4211,SEMA_SEV_ERROR,name.st,di); return }
+        if !sema_attenuates(src,id-1,dest-1) { sema_push_diag(4212,SEMA_SEV_ERROR,name.st,di) }
+        sema_pending = dest
+        return
+    }
+    if verb != 0 && (sema_verb_set[sema_sym_decl[sema_bound_iface[id-1]]] & verb) == 0 {
+        sema_push_diag(4210,SEMA_SEV_ERROR,name.st,di)
+    }
 }
