@@ -2,7 +2,7 @@ pkg kudac
 
 // The two instruction writers share MIR traversal, layouts, short circuit
 // rules, a stack calling convention, and the same forward-reference table.
-var kn_offsets: [4096]i32
+var kn_offsets: [IR_MAX_LOCALS]i32
 var kn_frame: u32
 var kn_function: u32
 var kn_ret: u32
@@ -170,7 +170,9 @@ func kn_format(arg: u32, depth: u32) {
         kn_imm(6, kn_text_base as u64)
         kn_imm(2, 4)
         kn_mark(done)
-    } else if kn_block_value(ty) || ty == IR_TY_VOID || mir_ty_float(ty) {
+    } else if mir_ty_kind(ty) == IR_TY_GRANT || mir_ty_kind(ty) == IR_TY_REF { kn_failed = true }
+    else if mir_wide(ty) { kn_wide_decimal(mir_ty_signed(ty)) }
+    else if kn_block_value(ty) || ty == IR_TY_VOID || mir_ty_float(ty) {
         kn_failed = true
     } else { kn_decimal(mir_ty_signed(ty)) }
 }
@@ -228,6 +230,17 @@ func kn_console(ex: u32, depth: u32) {
 func kn_host_call(ex: u32, depth: u32) {
     if kn_os != KN_LINUX { kn_failed = true; return; }
     let op = ir_ex_op[ex]
+    if op >= IR_CALL_OPEN && op <= IR_CALL_STDERR {
+        kn_expr(ir_ex_lhs[ex], depth)
+        if ir_ex_rhs[ex] != IR_NONE {
+            kn_push()
+            kn_expr(ir_ex_rhs[ex], depth)
+            kn_pair()
+        }
+        kn_imm(10, op as u64)
+        kn_branch(KN_CALL, kn_grants)
+        return
+    }
     if op == IR_CALL_ARGC { kn_get(0, 13, 0); return; }
     if op == IR_CALL_ARGV { kn_argv(ir_ex_lhs[ex], depth); return; }
     if kn_write_all == IR_NONE { kn_write_all = kn_new_label() }
@@ -267,18 +280,20 @@ func kn_host_call(ex: u32, depth: u32) {
     if op == IR_CALL_READ { kn_descriptor() }
 }
 
-// Fallible calls return the value in A and positive errno in D. Materialize
-// both fields only when the source inspects the result without '?'.
+// Materialize the register result for errno-based calls. Typed error
+// unions already return their entire record through a hidden pointer.
 func kn_result(t: u32) {
     let size = mir_ty_size(t)
+    let dst = kn_slot(size)
     kn_move(6, 0)
-    kn_frame_addr(kn_slot(size))
-    kn_set(0, size - 8, 2)
-    if kn_view(mir_ty_elem(t)) {
-        kn_get(1, 6, 0)
-        kn_set(0, 0, 1)
-        kn_get(1, 6, 8)
-        kn_set(0, 8, 1)
+    kn_frame_addr(dst + ((size - 8) as i32))
+    kn_set(0, 0, 2)
+    kn_frame_addr(dst)
+    if kn_block_value(mir_ty_elem(t)) {
+        kn_move(1, 0)
+        kn_move(0, 6)
+        kn_copy(mir_ty_size(mir_ty_elem(t)), false)
+        kn_frame_addr(dst)
     } else { kn_set(0, 0, 6) }
 }
 
@@ -315,7 +330,7 @@ func kn_arena(dst: u32, ex: u32) {
 }
 
 func kn_block_value(t: u32) -> bool {
-    return mir_ty_aggregate(t) || kn_view(t) || mir_ty_kind(t) == IR_TY_RESULT || mir_ty_kind(t) == IR_TY_ARENA
+    return mir_wide(t) || mir_ty_kind(t) == IR_TY_VEC || mir_ty_aggregate(t) || kn_view(t) || mir_ty_kind(t) == IR_TY_RESULT || mir_ty_kind(t) == IR_TY_ARENA
 }
 
 func kn_slot(size: u32) -> i32 {
@@ -337,7 +352,7 @@ func kn_local(id: u32) {
 // fails this unsigned comparison.
 func kn_element(base: u32, size: u32, check: bool) {
     let slice = kn_view(base)
-    if !slice && mir_ty_kind(base) != IR_TY_ARRAY { kn_failed = true; return; }
+    if !slice && mir_ty_kind(base) != IR_TY_VEC && mir_ty_kind(base) != IR_TY_ARRAY { kn_failed = true; return; }
     if size == 0 || size > KN_LIMIT { kn_failed = true; return; }
     if check && kn_os == KN_LINUX {
         if slice { kn_get(2, 1, 8) }
@@ -374,7 +389,8 @@ func kn_address(ex: u32, depth: u32) {
     if kn_failed || ex >= g_ir_ex_count || depth >= 64 { kn_failed = true; return; }
     let kind = ir_ex_kind[ex]
     let obj = ir_ex_lhs[ex]
-    if kind == IR_EXPR_LOCAL { kn_local(obj); }
+    if kind == IR_EXPR_DEREF { kn_expr(obj, depth + 1) }
+    else if kind == IR_EXPR_LOCAL { kn_local(obj); }
     else if kind == IR_EXPR_GLOBAL { kn_global_addr(obj); }
     else if kind == IR_EXPR_FIELD {
         let field = ir_ex_op[ex]
@@ -401,6 +417,14 @@ func kn_address(ex: u32, depth: u32) {
 func kn_as(ex: u32, t: u32, depth: u32) {
     if ex >= g_ir_ex_count || t >= g_ir_ty_count { kn_failed = true; return; }
     let src = mir_ex_ty(ex)
+    if src != t && (mir_ty_kind(src) == IR_TY_GRANT || mir_ty_kind(t) == IR_TY_GRANT ||
+       mir_ty_kind(src) == IR_TY_REF || mir_ty_kind(t) == IR_TY_REF) { kn_failed = true; return }
+    if mir_wide(src) || mir_wide(t) {
+        if (kn_block_value(src) && !mir_wide(src)) || (kn_block_value(t) && !mir_wide(t)) { kn_failed = true; return }
+        kn_expr(ex, depth)
+        kn_wide_cast(src, t)
+        return
+    }
     if kn_block_value(src) || kn_block_value(t) || src == IR_TY_VOID || t == IR_TY_VOID {
         kn_failed = true
         return
@@ -462,6 +486,12 @@ func kn_call(ex: u32, depth: u32) {
     if kn_block_value(ret) {
         result = kn_slot(mir_ty_size(ret))
         kn_frame_addr(result)
+        if ir_fn_fallible[id] == 1 {
+            // Failed calls leave the caller-owned success slot untouched.
+            kn_move(1, 0)
+            kn_copy(mir_ty_size(ret), true)
+            kn_frame_addr(result)
+        }
         kn_push()
         count = count + 1
     }
@@ -478,7 +508,11 @@ func kn_expr(ex: u32, depth: u32) {
     let l = ir_ex_lhs[ex]
     let r = ir_ex_rhs[ex]
     let d = depth + 1
-    if k == IR_EXPR_INT || k == IR_EXPR_BOOL || k == IR_EXPR_FLOAT {
+    if k == IR_EXPR_WIDE {
+        kn_imm(6, ir_ex_ival[ex] as u64)
+        kn_imm(7, mir_high(ex))
+        kn_wide_save()
+    } else if k == IR_EXPR_INT || k == IR_EXPR_BOOL || k == IR_EXPR_FLOAT {
         if kn_block_value(t) { kn_failed = true; return; }
         kn_const(t, ir_ex_ival[ex], op as i32)
     } else if k == IR_EXPR_STR {
@@ -487,7 +521,8 @@ func kn_expr(ex: u32, depth: u32) {
         kn_descriptor()
     } else if k == IR_EXPR_SLICE {
         kn_slice(ex, d)
-    } else if k == IR_EXPR_LOCAL || k == IR_EXPR_GLOBAL || k == IR_EXPR_FIELD || k == IR_EXPR_INDEX {
+    } else if k == IR_EXPR_BORROW { kn_address(l, d) }
+    else if k == IR_EXPR_DEREF || k == IR_EXPR_LOCAL || k == IR_EXPR_GLOBAL || k == IR_EXPR_FIELD || k == IR_EXPR_INDEX {
         kn_address(ex, depth)
         if !kn_block_value(t) { kn_load(mir_ty_size(t), mir_ty_signed(t)); }
     } else if k == IR_EXPR_ZERO {
@@ -509,10 +544,20 @@ func kn_expr(ex: u32, depth: u32) {
             kn_expr(l, d)
         } else { kn_as(l, t, d) }
     } else if k == IR_EXPR_UNOP {
-        if op >= 188 && op <= 191 { kn_expr(l, d); }
+        if mir_wide(t) {
+            kn_expr(l, d)
+            kn_wide_read()
+            if op == IR_UOP_NEG { kn_neg_pair(6, 7) }
+            else if op == IR_UOP_BITNOT {
+                kn_bits(6, IR_OP_XOR, 0xffffffffffffffffu64)
+                kn_bits(7, IR_OP_XOR, 0xffffffffffffffffu64)
+            } else { kn_failed = true }
+            kn_wide_save()
+        } else if op >= 188 && op <= 191 { kn_expr(l, d); }
         else { kn_as(l, t, d); kn_unary(op, t); }
     } else if k == IR_EXPR_BINOP {
-        if mir_ty_kind(mir_ex_ty(l)) == IR_TY_STR {
+        if mir_wide(mir_ex_ty(l)) { kn_wide_binary(ex, d) }
+        else if mir_ty_kind(mir_ex_ty(l)) == IR_TY_STR {
             kn_string_compare(ex, d)
         } else if op == IR_OP_LAND || op == IR_OP_LOR {
             let done = kn_new_label()
@@ -534,7 +579,7 @@ func kn_expr(ex: u32, depth: u32) {
     } else if k == IR_EXPR_CALL {
         if op < g_ir_fn_count { kn_call(ex, d) }
         else { kn_host_call(ex, d) }
-        if mir_ty_kind(t) == IR_TY_RESULT { kn_result(t) }
+        if mir_ty_kind(t) == IR_TY_RESULT && (op >= g_ir_fn_count || ir_fn_fallible[op] != 3) { kn_result(t) }
     }
     else { kn_failed = true; }
 }
@@ -589,6 +634,7 @@ func kn_block(head: u32, depth: u32, stop: u32, again: u32) {
             kn_mark(done)
         } else if k == IR_STMT_BREAK { kn_branch(KN_JUMP, stop); }
         else if k == IR_STMT_CONTINUE { kn_branch(KN_JUMP, again); }
+        else if k == IR_STMT_TRAP { kn_branch(KN_JUMP, kn_bounds) }
         else if k == IR_STMT_FAIL {
             kn_as(ex, IR_TY_I32, 0)
             kn_move(2, 0)
@@ -672,13 +718,27 @@ func native_emit_module() -> u32 {
     kn_bounds = kn_new_label()
     let bytes = mir_global_layout()
     if bytes == IR_NONE { return 0 }
-    kn_start_program(bytes)
+    kn_grants = IR_NONE
+    if lw_grant_count != 0 {
+        kn_grants = kn_new_label()
+        kn_table_offset = bytes
+        kn_start_program(bytes + 8208)
+        kn_table()
+        kn_move(1, 14)
+        kn_copy(8208, true)
+    } else { kn_start_program(bytes) }
     for i in 0..g_ir_glob_count {
         let idx = i as u32
         let ty = mir_glob_ty(idx)
         kn_global_addr(idx)
         kn_push()
-        if mir_ty_aggregate(ty) {
+        if mir_wide(ty) {
+            kn_pop_b()
+            kn_imm(0, mir_glob_value(idx) as u64)
+            kn_set(1, 0, 0)
+            kn_imm(0, ir_glob_high[idx])
+            kn_set(1, 8, 0)
+        } else if mir_ty_aggregate(ty) {
             kn_pop_b()
             kn_copy(mir_ty_size(ty), true)
         } else {
@@ -707,6 +767,131 @@ func native_emit_module() -> u32 {
     }
     if kn_write_all != IR_NONE { kn_emit_write_all() }
     if kn_files != IR_NONE { kn_emit_files() }
+    if kn_grants != IR_NONE { kn_emit_grants() }
     kn_link()
     return kn_image()
+}
+
+// Grant tokens combine a generation and a 32-byte slot offset. Each
+// slot stores its token, its parent's token and a revocation bit. Verify
+// every ancestor on use so reuse of a freed slot cannot revive children.
+var kn_grants: u32
+var kn_table_offset: u32
+
+func kn_table() {
+    if kn_arm { kn_move(14, 19) } else { kn_move(14, 12) }
+    kn_imm(11, kn_table_offset as u64)
+    kn_adjust(14, 11, false)
+}
+
+func kn_emit_grants() {
+    let invalid = kn_new_label()
+    let denied = kn_new_label()
+    let full = kn_new_label()
+    let revoke = kn_new_label()
+    let close = kn_new_label()
+    let check = kn_new_label()
+    let alloc = kn_new_label()
+    let scan = kn_new_label()
+    let free = kn_new_label()
+    let read = kn_new_label()
+    let io = kn_new_label()
+    let success = kn_new_label()
+    let failed = kn_new_label()
+    let end = kn_new_label()
+    kn_mark(kn_grants)
+    kn_enter(0)
+    kn_move(15, 0)
+    kn_move(9, 1)
+    kn_table()
+    kn_if_const(10, IR_CALL_OPEN as i64, KN_EQ, alloc)
+    kn_move(6, 15)
+    kn_imm(8, 0)
+    kn_mark(check)
+    kn_if_const(6, 0, KN_EQ, invalid)
+    kn_move(7, 6)
+    kn_bits(7, IR_OP_AND, 8160)
+    kn_adjust(7, 14, false)
+    kn_get(0, 7, 0)
+    kn_if(0, 6, KN_NE, invalid)
+    // Clunk must free even a revoked handle or an orphan.
+    kn_if_const(10, IR_CALL_CLUNK as i64, KN_EQ, close)
+    kn_if_const(10, IR_CALL_REVOKE as i64, KN_EQ, revoke)
+    kn_get(0, 7, 16)
+    kn_branch(KN_NONZERO, invalid)
+    kn_step(8, false)
+    kn_get(6, 7, 8)
+    kn_if_const(6, 0, KN_NE, check)
+    kn_if_const(10, IR_CALL_DELEGATE as i64, KN_NE, io)
+    kn_if_const(8, 8, KN_HI, denied)
+    kn_mark(alloc)
+    kn_imm(6, 0)
+    kn_mark(scan)
+    kn_move(7, 14)
+    kn_adjust(7, 6, false)
+    kn_get(0, 7, 0)
+    kn_branch(KN_ZERO, free)
+    kn_imm(1, 32)
+    kn_adjust(6, 1, false)
+    kn_if_const(6, 8192, KN_LO, scan)
+    kn_branch(KN_JUMP, full)
+    kn_mark(free)
+    kn_move(3, 14)
+    kn_imm(1, 8192)
+    kn_adjust(3, 1, false)
+    kn_get(0, 3, 0)
+    kn_add()
+    kn_branch(KN_ZERO, full)
+    kn_set(3, 0, 0)
+    kn_adjust(0, 6, false)
+    kn_set(7, 0, 0)
+    kn_set(7, 8, 15)
+    kn_imm(2, 0)
+    kn_set(7, 16, 2)
+    kn_branch(KN_JUMP, success)
+    kn_mark(close)
+    kn_imm(0, 0)
+    kn_set(7, 0, 0)
+    kn_branch(KN_JUMP, success)
+    kn_mark(revoke)
+    kn_imm(0, 1)
+    kn_set(7, 16, 0)
+    kn_branch(KN_JUMP, success)
+    kn_mark(io)
+    kn_if_const(10, IR_CALL_DENIED as i64, KN_EQ, denied)
+    kn_get(6, 9, 0)
+    kn_get(2, 9, 8)
+    kn_if_const(10, IR_CALL_STDIN as i64, KN_EQ, read)
+    kn_move(7, 10)
+    kn_imm(1, IR_CALL_STDIN as u64)
+    kn_adjust(7, 1, true)
+    kn_linux(1, 64)
+    let result = kn_new_label()
+    kn_branch(KN_JUMP, result)
+    kn_mark(read)
+    kn_imm(7, 0)
+    kn_linux(0, 63)
+    kn_mark(result)
+    kn_if_const(0, 0, KN_LT, failed)
+    kn_mark(success)
+    kn_imm(2, 0)
+    kn_branch(KN_JUMP, end)
+    kn_mark(failed)
+    kn_unary(IR_UOP_NEG, IR_TY_I64)
+    kn_move(2, 0)
+    kn_branch(KN_JUMP, end)
+    kn_mark(invalid)
+    kn_imm(2, 9)
+    kn_branch(KN_JUMP, end)
+    kn_mark(denied)
+    kn_imm(2, 13)
+    kn_branch(KN_JUMP, end)
+    kn_mark(full)
+    kn_imm(2, 28)
+    kn_mark(end)
+    let ok = kn_new_label()
+    kn_if_const(2, 0, KN_EQ, ok)
+    kn_imm(0, 0)
+    kn_mark(ok)
+    kn_return()
 }
