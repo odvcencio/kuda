@@ -624,6 +624,40 @@ The rules have these limits:
   For `p.f = v` and `xs[i] = v` it has no rule, but it often stops with an
   error from the C compiler, such as `assignment of read-only location`.
 
+### Comparisons of slices and text
+
+`==` and `!=` on two slices compare the lengths and then every element. Both
+sides must be slices of the same element type, and the elements must be
+integers, `bool`, an enum or references. A `str` counts as a slice of `u8`,
+and a `[]mut T` compares with a `[]T`.
+
+```kuda
+func same(a: []u32, b: []u32) -> bool { return a == b }
+```
+
+`check` and `build` refuse every other pair with `KD2015`:
+
+| Program | Message |
+|---|---|
+| `s != 1`, `s == true` or `s == n`, where `s` is a `[]u8` | `KD2015 incompatible operation: []u8 != i64` |
+| `t == 2`, where `t` is a `str` | `KD2015 incompatible operation: str == i64` |
+| `s == a`, where `a` is a `[4]u8` | `KD2015 incompatible operation: []u8 == [4]u8` |
+| `s == w`, where `w` is a `[]u32` | `KD2015 incompatible operation: []u8 == []u32` |
+| `ps == qs`, where both are a `[]P` and `P` is a struct | `KD2015 incompatible operation: []P == []P: a slice of P has no == or !=, compare the elements in a loop` |
+| `xs == ys`, where both are a `[]f64` | the same message with `f64` |
+
+A `match` on a slice follows the same rules for each pattern. Slices of
+structs, floats, arrays and slices have no `==`, because the comparison reads
+bytes: a struct can have unused bytes between its fields, and two floats can
+be equal with different bytes. Write `a[0..4]` to compare an array with a
+slice.
+
+Before this rule the compiler compared as many bytes as the slices had
+elements. Two `[]u32` of four elements that differed in the second, third or
+last element were equal. A slice compared with a number built, and the
+program stopped with a memory fault. The Go-based compiler still compares
+bytes this way.
+
 ### Messages from a failed check at runtime
 
 A failed `assert`, an index or slice out of range, and an integer division

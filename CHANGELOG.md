@@ -125,6 +125,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- In programs built by the self-hosted compiler, `==` and `!=` on two slices compare every element. They used to compare as many bytes as the slices had elements, so two `[]u32` of four elements that differed in the second, third or last element were equal. Linux/amd64, Linux/arm64 and macOS programs had this fault. Slices of `u8` and `str` were not affected. See "Comparisons of slices and text" in `kudac/standalone/README.md`.
+  - `kuda check` and `kuda build` refuse a slice or a `str` compared with a number, a `bool` or an array, and slices of two element types, with `KD2015`. These programs used to build and stop with a memory fault, or give a wrong answer.
+  - Slices of structs, floats, arrays and slices have no `==` or `!=`, and the message says to compare the elements in a loop. They used to compare bytes.
+  - A `match` on a slice follows the same rules.
+  - The Go-based compiler still has the old behavior.
 - The self-hosted compiler refuses three more programs that used to build and give a wrong value. See "Rules that reject a silent zero" in `kudac/standalone/README.md`.
   - A value as the last expression of a function, such as `func f() -> i32 { 5 }`, stops the build with `KD2415` and the text `write return before it`. The function used to return 0. The Go-based compiler returns the value.
   - A float stored into an integer without a cast, such as `let n: i32 = m` with `m: f64`, stops with `KD2402`. It used to drop the fraction. The Go-based compiler refuses it with `KD2015`.
