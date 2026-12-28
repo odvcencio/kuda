@@ -1,6 +1,6 @@
 # Self-Hosting & Cryptographic Fixed Point (`selfhost/`)
 
-Kuda (`δ&`) ships a real, non-trivial **self-hosted Kuda compiler written in Kuda** (`selfhost/compiler.kd`: **`4,214` LOC**, `139,253 B`, `0` CST ERROR/MISSING nodes under `grammar/kuda.bin`) that compiles itself through **Stage 0 -> Stage 1 -> Stage 2 -> Stage 3** to a **bit-for-bit cryptographic fixed point** across both generated C23 source and static x86-64 ELF binaries.
+Kuda (`δ&`) ships a real, non-trivial **self-hosted Kuda compiler written in Kuda** (`selfhost/compiler.kd`: **`4,997` LOC**, `170,417 B`, `0` CST ERROR/MISSING nodes under `grammar/kuda.bin`) that compiles itself through **Stage 0 -> Stage 1 -> Stage 2 -> Stage 3** to a **bit-for-bit cryptographic fixed point** across both generated C23 source and static x86-64 ELF binaries.
 
 ---
 
@@ -15,9 +15,9 @@ Kuda (`δ&`) ships a real, non-trivial **self-hosted Kuda compiler written in Ku
 
 ---
 
-## 2. Verified Stage 0 -> Stage 3 Fixed-Point Receipts (`ftlc 0.4.23`)
+## 2. Historical Stage 0 -> Stage 3 Fixed-Point Receipts (`ftlc 0.4.23`)
 
-Measured via `selfhost.RunBootstrap` / `kuda run selfhost/run_bootstrap.kd` (`0.375 s` total 3-stage bootstrap, `ftlc -std=gnu23 -O3 -Wall -Wextra -Werror --cache=off --facts=...`, **0 warnings**):
+Measured at the `4,214`-LOC milestone via `selfhost.RunBootstrap` / `kuda run selfhost/run_bootstrap.kd` (`0.375 s` total 3-stage bootstrap, `ftlc -std=gnu23 -O3 -Wall -Wextra -Werror --cache=off --facts=...`, **0 warnings**):
 
 | Stage | Driver | Emitted C23 Bytes | C23 Source SHA-256 | Static ELF Bytes | ELF Binary SHA-256 | Emit / Compile Time | `ftlc --facts` Zero-Alloc |
 |---|---|---:|---|---:|---|---|---|

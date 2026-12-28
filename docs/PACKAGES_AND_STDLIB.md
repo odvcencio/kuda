@@ -66,9 +66,10 @@ enabled = ["bin", "gopkg", "wasm32", "js"]
 |---|---|---|
 | `stdlib/*.kd` | 16 core modules imported as `std.*` | `collections`, `core`, `crypto`, `decimal`, `json`, `math`, `math3d`, `path`, `plan9`, `pqc`, `sci`, `sort`, `task`, `text`, `time`, `wire` |
 | `x/*.kd` | 7 application and incubator modules imported as `x.*` | `media`, `netplay`, `scene3d`, `slides`, `textlayout`, `turboquant`, `web` |
-| `std/*` | Go libraries for the host, GPU, and compiler runtime | `std/decimal`, `std/gfx3d`, `std/netplay`, `std/sci`, `std/task`, `std/turboquant`, `std/web` |
 
-Kuda imports use the final segment as the local name. For example, [`examples/fsm_tx.kd`](../examples/fsm_tx.kd) imports `x.turboquant` and calls `turboquant.FwhtInplaceF32`. Go code can still import `github.com/odvcencio/kuda/std/turboquant`. Kuda has retired the Go package `std/media`. Kuda media helpers live in `x.media`.
+Kuda imports use the final segment as the local name. For example, [`examples/fsm_tx.kd`](../examples/fsm_tx.kd) imports `x.turboquant` and calls `turboquant.FwhtInplaceF32`.
+
+> **Retired Go mirrors (`v0.12.0`)**: All pre-`v0.12.0` Go packages under `std/` (including `std/decimal`, `std/gfx3d`, `std/media`, `std/netplay`, `std/sci`, `std/task`, `std/turboquant`, and `std/web`) were retired in the `v0.12.0` Spartan Go cut (`#140`). Pure-Kuda modules live in `stdlib/*.kd` and `x/*.kd`. The full-stack web/HTTP/WS/SSE/Scene3D/KDB framework lives at [`https://github.com/odvcencio/shimu`](https://github.com/odvcencio/shimu), and DeltaDB lives at [`https://github.com/odvcencio/deltadb`](https://github.com/odvcencio/deltadb).
 
 Run `kuda doctor` to list both embedded libraries. The Go packages [`stdlib`](../stdlib/stdlib.go) and [`x`](../x/x.go) each expose `Modules()`, `Source(name)`, and `FS()`. For example, `x.Source` accepts `"slides"`, `"x.slides"`, and `"slides.kd"`.
 
@@ -145,12 +146,13 @@ Both operations preserve the dividend's sign on zero. A finite dividend
 passes through unchanged for an infinite divisor. A zero divisor, an
 infinite dividend or either argument being NaN gives NaN.
 
-### Replaying simulations on Go hosts
+### Historical Go host helper notes (retired in `v0.12.0`)
 
-Use [`std/sci/detmath`](../std/sci/detmath) when a recorded simulation
-depends on the exact binary64 results of `Atan2`, `Acos`, `Sin`, `Cos` and `Exp`. For
-example, this function computes the same directional weight on amd64,
-arm64 and Go's `js/wasm` target.
+The pre-`v0.12.0` Go helper packages documented below (`std/sci/detmath`, `std/sci/rigid`, `std/gfx3d`, and `std/netplay/replay`) were removed from this repository in the `v0.12.0` Spartan Go cut (`#140`). For current pure-Kuda modules, use `std.sci`, `std.math3d`, `x.scene3d`, and `x.netplay`.
+
+### Replaying simulations on Go hosts (retired `std/sci/detmath`)
+
+The retired `github.com/odvcencio/kuda/std/sci/detmath` package computed reproducible binary64 results of `Atan2`, `Acos`, `Sin`, `Cos` and `Exp` across amd64, arm64 and Go's `js/wasm` target.
 
 ```go
 import "github.com/odvcencio/kuda/std/sci/detmath"
@@ -161,17 +163,15 @@ func directionalWeight(y, x float64) float64 {
 }
 ```
 
-Angles are in radians. The functions round intermediate products before
+Angles are in radians. The functions rounded intermediate products before
 addition to keep results stable on CPUs with fused multiply-add. Apply
 the same rule to surrounding calculations, for example
-`float64(a*b) + c`. The [bit-pattern tests](../std/sci/detmath/detmath_test.go)
-pin the replay results, including signed zeros and exceptional inputs.
-This Go package uses only the standard library. Kuda source keeps the
-existing `std.math` functions and their own numerical guarantees.
+`float64(a*b) + c`. The package used only the standard library. Kuda source
+keeps the existing `std.math` functions and their own numerical guarantees.
 
-### Apply an impulse away from the center of mass
+### Apply an impulse away from the center of mass (retired `std/sci/rigid`)
 
-Use [`rigid.PointImpulse`](../std/sci/rigid/impulse.go) to compute the
+The retired `rigid.PointImpulse` computed the
 velocity changes from one impact. Here a 2 N·s push along +X, one meter
 above the center of a 2 kg body, adds 1 m/s along +X and −0.5 rad/s about Z.
 
@@ -192,9 +192,9 @@ current velocities once. Zero inverse mass fixes translation, and a zero
 tensor fixes rotation. The function applies no minimum offset. It returns
 zero deltas and `false` for negative inverse mass, nonfinite data or overflow.
 
-### Rotate a model and sample its joints in Go
+### Rotate a model and sample its joints in Go (retired `std/gfx3d`)
 
-Use [`gfx3d.Quat64`](../std/gfx3d/rotation.go) for replay calculations.
+The retired `gfx3d.Quat64` provided replay quaternion calculations.
 The components are X, Y, Z, W, with W the scalar. Keep the local keys and
 the rotation about a joint axis in binary64 until the transform is ready.
 
@@ -408,9 +408,9 @@ at least 1e-6, drag in [0, 1] and nonnegative stiffness, time and radii.
 3. Use `std.math` for the `F32` and `F64` forms of `Clamp`, `Fract`, `Lerp`, `Remap`, `Saturate`, and `Sign`. Keep using `std.sci` for geometry, signal processing, and statistics.
 4. Run `kuda lock` to refresh an existing lockfile. Kuda records embedded modules with paths such as `std://math` and `x://slides` and includes both libraries' imported sources in `stdlib_digest`.
 
-### Save and replay a fixed-step simulation in Go
+### Save and replay a fixed-step simulation in Go (retired `std/netplay/replay`)
 
-Import `github.com/odvcencio/kuda/std/netplay/replay`. Implement
+The retired `github.com/odvcencio/kuda/std/netplay/replay` package was removed in `v0.12.0` (`#140`). It implemented
 `Tick(map[string]replay.Input)`, `Snapshot() []byte` and `Restore([]byte)`.
 Take the recording from the live game and play it on a separate instance.
 
