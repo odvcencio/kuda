@@ -1,0 +1,235 @@
+// GTSV3RAW v1 parse tables. Slice offsets count entries, not bytes.
+pkg grammar
+
+func parse_actions(entries: u32, extras: u32, symbols: u32) -> bool {
+    let index = section(10, count(entries) * 8)
+    if index == 0 {
+        return false
+    }
+    var at = index
+    var total = 0u32
+    var entry = first(entries)
+    while entry != 0 {
+        let n = count(field(entry, "Actions"))
+        if n > 65535 {
+            return false
+        }
+        put32(at, total)
+        put16(at + 4, n)
+        put8(at + 6, number(field(entry, "Reusable")) as u32)
+        total += n
+        at += 8
+        entry = next(entry)
+    }
+    put32(64, count(entries))
+    put32(68, total)
+    at = section(11, total * 12)
+    if at == 0 {
+        return false
+    }
+    entry = first(entries)
+    while entry != 0 {
+        var action = first(field(entry, "Actions"))
+        while action != 0 {
+            // The wire enum starts at zero for shift. GTSV3RAW starts at one.
+            let kind = number(field(action, "Type"))
+            if kind < 0 || kind > 3 {
+                return false
+            }
+            let extra = number(field(action, "Extra")) as u32
+            let symbol = number(field(action, "Symbol")) as u32
+            if extra != 0 && symbol < symbols {
+                put8(extras + symbol, 1)
+            }
+            put8(at, (kind as u32) + 1)
+            put8(at + 1, extra)
+            put8(at + 2, number(field(action, "ChildCount")) as u32)
+            put8(at + 3, number(field(action, "Repetition")) as u32)
+            put16(at + 4, symbol)
+            put16(at + 6, number(field(action, "State")) as u32)
+            put16(at + 8, number(field(action, "ProductionID")) as u32)
+            put16(at + 10, number(field(action, "DynamicPrecedence")) as u32)
+            at += 12
+            action = next(action)
+        }
+        entry = next(entry)
+    }
+    return true
+}
+
+// Dense rows exclude alias-only symbols. Truncate long rows and leave
+// missing columns in the zero-filled output section.
+func dense_rows(lang: u32, symbols: u32) -> bool {
+    let table = field(lang, "ParseTable")
+    var rows = number(field(lang, "LargeStateCount")) as u32
+    if rows > count(table) {
+        rows = count(table)
+    }
+    if rows > 65535 || symbols > 512 {
+        return false
+    }
+    put32(28, rows)
+    let base = section(12, rows * symbols * 2)
+    if base == 0 {
+        return false
+    }
+    var row = first(table)
+    var i = 0u32
+    while i < rows {
+        let at = base + i * symbols * 2
+        var col = first(row)
+        var j = 0u32
+        while col != 0 && j < symbols {
+            put16(at + j * 2, number(col) as u32)
+            col = next(col)
+            j += 1
+        }
+        row = next(row)
+        i += 1
+    }
+    return true
+}
+
+func table_words(id: u32, values: u32, width: u32) -> bool {
+    var at = section(id, count(values) * width)
+    if at == 0 {
+        return false
+    }
+    var item = first(values)
+    while item != 0 {
+        if width == 2 {
+            put16(at, number(item) as u32)
+        } else {
+            put32(at, number(item) as u32)
+        }
+        at += width
+        item = next(item)
+    }
+    return true
+}
+
+// A goto contains a 32-bit state, 16-bit symbol, two zero padding bytes,
+// and a 32-bit target. Compare the padded symbol as a little-endian word.
+func goto_less(a: u32, b: u32) -> bool {
+    let x = get32(a)
+    let y = get32(b)
+    if x != y {
+        return x < y
+    }
+    return get32(a + 4) < get32(b + 4)
+}
+
+func goto_swap(a: u32, b: u32) {
+    var i = 0u32
+    while i < 12 {
+        let tmp = get32(a + i)
+        put32(a + i, get32(b + i))
+        put32(b + i, tmp)
+        i += 4
+    }
+}
+
+func goto_sift(base: u32, root: u32, n: u32) {
+    var i = root
+    while i < n / 2 {
+        var child = 2 * i + 1
+        if child + 1 < n && goto_less(base + 12 * child, base + 12 * (child + 1)) {
+            child += 1
+        }
+        if !goto_less(base + 12 * i, base + 12 * child) {
+            return
+        }
+        goto_swap(base + 12 * i, base + 12 * child)
+        i = child
+    }
+}
+
+func large_gotos(pairs: u32) -> bool {
+    let n = count(pairs)
+    put32(80, n)
+    let base = section(15, n * 12)
+    if base == 0 {
+        return false
+    }
+    var key = first(pairs)
+    var at = base
+    while key != 0 {
+        let target = next(key)
+        if target == 0 {
+            return false
+        }
+        let packed = number(key) as u64
+        put32(at, (packed >> 32) as u32)
+        put16(at + 4, packed as u32)
+        put32(at + 8, number(target) as u32)
+        at += 12
+        key = next(target)
+    }
+    // Gob maps have no order. Heap-sort the records in place so the
+    // runtime can binary-search them without a second allocation.
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        goto_sift(base, start, n)
+    }
+    var end = n
+    while end > 1 {
+        end -= 1
+        goto_swap(base, base + 12 * end)
+        goto_sift(base, 0, end)
+    }
+    return true
+}
+
+func alias_sequences(sequences: u32) -> bool {
+    var at = section(17, count(sequences) * 8)
+    if at == 0 {
+        return false
+    }
+    var total = 0u32
+    var seq = first(sequences)
+    while seq != 0 {
+        put32(at, total)
+        put32(at + 4, count(seq))
+        total += count(seq)
+        at += 8
+        seq = next(seq)
+    }
+    put32(96, count(sequences))
+    put32(100, total)
+    at = section(18, total * 2)
+    if at == 0 {
+        return false
+    }
+    seq = first(sequences)
+    while seq != 0 {
+        var symbol = first(seq)
+        while symbol != 0 {
+            put16(at, number(symbol) as u32)
+            at += 2
+            symbol = next(symbol)
+        }
+        seq = next(seq)
+    }
+    return true
+}
+
+func parse_sections(lang: u32, extras: u32) -> bool {
+    let symbols = number(field(lang, "SymbolCount")) as u32
+    let small = field(lang, "SmallParseTable")
+    let offsets = field(lang, "SmallParseTableMap")
+    let reserved = field(lang, "ReservedWords")
+    put32(72, count(small))
+    put32(76, count(offsets))
+    put32(92, count(reserved))
+    if extras == 0 || !parse_actions(field(lang, "ParseActions"), extras, symbols) {
+        return false
+    }
+    if !dense_rows(lang, symbols) || !table_words(13, small, 2) || !table_words(14, offsets, 4) {
+        return false
+    }
+    if !large_gotos(field(lang, "LargeStateGotos")) || !table_words(16, reserved, 2) {
+        return false
+    }
+    return alias_sequences(field(lang, "AliasSequences"))
+}

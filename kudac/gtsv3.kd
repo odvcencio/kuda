@@ -24,7 +24,10 @@ const GTSV3_NODE_NAMED: u32 = 2
 const GTSV3_NODE_EXTRA: u32 = 4
 const GTSV3_NODE_KEYWORD: u32 = 8
 
-const GTSV3_MAX_STATES: u32 = 2048
+// Parse states live in the grammar's checked table sections. The parser
+// stack bounds nesting depth, not the number of states in the grammar.
+// Reserve 0xffff as the missing-state sentinel.
+const GTSV3_MAX_STATES: u32 = 65535
 const GTSV3_MAX_SYMS: u32 = 512
 const GTSV3_MAX_NODES: u32 = 131072
 const GTSV3_MAX_KIDS: u32 = 262144
@@ -106,7 +109,7 @@ var g_off_sym_name_offs: u32 = 0
 var g_off_sym_names: u32 = 0
 
 // Static .bss CST slab (SoA layout, sentinel handle 0 = nil)
-// Narrowed fields: sym/parse_state <= 512/2048 fit in u16; 4 flag bits fit in u8.
+// Symbols and parse states fit in u16. The four flags fit in u8.
 var cst_sym: [131072]u16
 var cst_pad: [131072]u32
 var cst_size: [131072]u32
@@ -1370,6 +1373,128 @@ func compute_cst_stats(blob: []u8, root: u32) -> void {
     g_last_digest = h
 }
 
+// For an unresolved reduce/shift pair, ask the shift state's own
+// lexer whether the next token can continue the production. A repeated
+// name may be followed by a different construct that also starts with
+// a name. Preserve the current lookahead and discard the probe leaf.
+func shift_continues(blob: []u8, src: []u8, leaf: u32, state: u32, require_end: bool) -> bool {
+    if leaf == 0 || state == 0 || state >= g_state_count || !stk_push(state, leaf) {
+        return false
+    }
+    let mark = g_node_count
+    let token = lex_for_state(blob, state, src)
+    let idx = token as usize
+    var viable = token != 0 && has_actions(blob, state, cst_sym[idx] as u32)
+    if viable && require_end {
+        let start = stk_pos[(stk_top - 1) as usize]
+        viable = cst_sym[idx] == 0 && (start + cst_pad[idx] + cst_size[idx]) as usize == src.len
+    }
+    stk_top -= 1
+    g_node_count = mark
+    return viable
+}
+
+func unique_action(blob: []u8, state: u32, symbol: u32) -> u32 {
+    let index = tbl_act_idx(blob, state, symbol)
+    if index == 0 || index >= g_act_entry_count {
+        return 0
+    }
+    let slot = g_off_act_entries + index * 8
+    let first = rd_u32_le(blob, slot)
+    if rd_u16_le(blob, slot + 4) != 1 || first >= g_act_count {
+        return 0
+    }
+    return g_off_actions + first * 12
+}
+
+// Follow a reduction without changing the real stack. Further nonempty
+// reductions always pop the virtual top, so no tree or stack copy is needed.
+// If both actions can continue, keep the grammar's first action.
+func reduction_continues(blob: []u8, src: []u8, leaf: u32, reduction: u32, require_end: bool) -> bool {
+    if leaf == 0 || stk_top < 2 { return false }
+    let symbol = cst_sym[leaf as usize] as u32
+    var offset = reduction
+    var base = stk_top - 1
+    var pop = rd_u8(blob, offset + 2)
+    if pop == 0 || rd_u8(blob, offset + 1) != 0 { return false }
+    var steps = 0u32
+    while steps < GTSV3_MAX_SUBS {
+        while pop > 0 {
+            if base == 0 {
+                return false
+            }
+            let sub = stk_sub[base as usize]
+            if ((cst_flags[sub as usize] as u32) & GTSV3_NODE_EXTRA) == 0 {
+                pop -= 1
+            }
+            base -= 1
+        }
+        let state = next_state_goto(blob, stk_state[base as usize], rd_u16_le(blob, offset + 4))
+        if state == 0 { return false }
+        if symbol == 0 { return true }
+        offset = unique_action(blob, state, symbol)
+        if offset == 0 || rd_u8(blob, offset + 1) != 0 { return false }
+        let kind = rd_u8(blob, offset)
+        if kind == GTSV3_ACT_SHIFT {
+            return shift_continues(blob, src, leaf, rd_u16_le(blob, offset + 6), require_end)
+        }
+        pop = rd_u8(blob, offset + 2)
+        if kind != GTSV3_ACT_REDUCE || pop == 0 { return false }
+        pop -= 1
+        steps += 1
+    }
+    return false
+}
+
+// At acceptance, retain a visible named wrapper if its only continuation
+// reduces immediately to the same production at the same precedence.
+// Elsewhere keep table order, as on the merged stacks in gotreesitter.
+func final_unary_choice(blob: []u8, src: []u8, leaf: u32, first: u32, count: u32) -> i32 {
+    if leaf == 0 || stk_top < 2 || first >= g_act_count || count > g_act_count - first {
+        return 0
+    }
+    let child = stk_sub[(stk_top - 1) as usize]
+    if child == 0 || ((cst_flags[child as usize] as u32) & GTSV3_NODE_EXTRA) != 0 {
+        return 0
+    }
+    let primary = g_off_actions + first * 12
+    let sym = rd_u16_le(blob, primary + 4)
+    let prod = rd_u16_le(blob, primary + 8)
+    let prec = rd_i16_le(blob, primary + 10)
+    let visible_named = GTSV3_NODE_VISIBLE | GTSV3_NODE_NAMED
+    if alias_at(blob, prod, 0) != 0 || (sym_meta(blob, sym) & visible_named) != visible_named || ((cst_flags[child as usize] as u32) & visible_named) != visible_named {
+        return 0
+    }
+    let base = stk_state[(stk_top - 2) as usize]
+    let look = cst_sym[leaf as usize] as u32
+    var candidate = 0
+    for i in 0u32..count {
+        let a = primary + i * 12
+        if rd_u8(blob, a) != GTSV3_ACT_REDUCE || rd_u8(blob, a + 1) != 0 || rd_u8(blob, a + 2) != 1 || rd_i16_le(blob, a + 10) != prec {
+            return 0
+        }
+        let wrapper = rd_u16_le(blob, a + 4)
+        if wrapper == sym || (sym_meta(blob, wrapper) & visible_named) != visible_named {
+            continue
+        }
+        if alias_at(blob, rd_u16_le(blob, a + 8), 0) != 0 {
+            continue
+        }
+        let target = next_state_goto(blob, base, wrapper)
+        let follow = unique_action(blob, target, look)
+        if target != 0 && follow != 0 && rd_u8(blob, follow) == GTSV3_ACT_REDUCE && rd_u8(blob, follow + 1) == 0 && rd_u8(blob, follow + 2) == 1 && rd_u16_le(blob, follow + 4) == sym && rd_u16_le(blob, follow + 8) == prod && rd_i16_le(blob, follow + 10) == 0 {
+            if candidate != 0 {
+                return 0
+            }
+            candidate = i as i32
+        }
+    }
+    if candidate != 0 && reduction_continues(blob, src, leaf, primary, true) {
+        return candidate
+    }
+    return 0
+}
+
 // ── Public GLR=0 Batch Parse Entrypoint ─────────────────────────────────────
 func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
     if g_loaded == 0u32 {
@@ -1437,6 +1562,8 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
         var needs_lex: bool = lookahead == 0u32
         var advanced: bool = false
         while !advanced {
+            if steps >= max_steps { break }
+            steps += 1
             if needs_lex {
                 needs_lex = false
                 lookahead = lex_for_state(blob, state, src)
@@ -1458,7 +1585,12 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
                 acnt = rd_u16_le(blob, eoff + 4u32)
             }
 
-            // Pick GLR=0 deterministic action (handling repeat reduce+shift pair)
+            if astart > g_act_count || acnt > g_act_count - astart {
+                errors += 1
+                steps = max_steps
+                break
+            }
+            // Follow table order unless repetition or a local conflict resolves the choice.
             var chosen: i32 = -1
             if acnt == 1u32 {
                 chosen = 0
@@ -1469,15 +1601,18 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
                 let t1: u32 = rd_u8(blob, o1)
                 let rep0: bool = (rd_u8(blob, o0 + 3u32) & 1u32) != 0u32
                 let rep1: bool = (rd_u8(blob, o1 + 3u32) & 1u32) != 0u32
-                if t0 == GTSV3_ACT_REDUCE && t1 == GTSV3_ACT_SHIFT && rep1 {
+                if t0 == GTSV3_ACT_REDUCE && t1 == GTSV3_ACT_SHIFT {
                     chosen = 0
+                    if !rep1 && shift_continues(blob, src, lookahead, rd_u16_le(blob, o1 + 6u32), false) && !reduction_continues(blob, src, lookahead, o0, false) {
+                        chosen = 1
+                    }
                 } else if t1 == GTSV3_ACT_REDUCE && t0 == GTSV3_ACT_SHIFT && rep0 {
                     chosen = 1
                 } else {
-                    chosen = 0
+                    chosen = final_unary_choice(blob, src, lookahead, astart, acnt)
                 }
             } else if acnt > 2u32 {
-                chosen = 0
+                chosen = final_unary_choice(blob, src, lookahead, astart, acnt)
             }
 
             if chosen >= 0 {
@@ -1521,8 +1656,15 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
                 }
                 if atype == GTSV3_ACT_ACCEPT {
                     finished = accept_glr0(blob, lookahead)
+                    // A failed scan and a no-lookahead reduction both use
+                    // symbol zero. Only accept after consuming all bytes,
+                    // including padding carried by the real end token.
+                    if finished != 0u32 && (stk_pos[(stk_top - 1u32) as usize] as usize) != src.len {
+                        finished = 0u32
+                    }
                     if finished == 0u32 {
                         errors = errors + 1u32
+                        steps = max_steps
                     }
                     advanced = true
                     continue
@@ -1576,6 +1718,19 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
 }
 
 // ── Accessors for downstream Stage 1 Kuda compiler passes ───────────────────
+// Load one grammar and parse an entire source file. The returned root
+// stays valid until the next parse. Zero signals a failed load or parse.
+func gtsv3_parse_root(blob: []u8, src: []u8) -> u32 {
+    if gtsv3_load(blob) != 0 {
+        return 0
+    }
+    let tree = gtsv3_parse(blob, src)
+    if !tree.ok || tree.error_count != 0 {
+        return 0
+    }
+    return tree.root
+}
+
 func gtsv3_node_sym(id: u32) -> u32 {
     if id == 0u32 || id >= g_node_count {
         return 0u32

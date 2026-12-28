@@ -1,0 +1,143 @@
+// Walk the named nodes of a loaded GTSV3 tree in source order. The parser
+// and one active walk share the traversal stack. Parsing or starting a new
+// walk invalidates the previous one. Source spans are half-open byte ranges.
+pkg kudac
+
+// Load the grammar and return the first node for GtsBegin. Zero means
+// the table was invalid or the source did not parse completely.
+func GtsParse(blob: []u8, src: []u8) -> u32 {
+    return gtsv3_parse_root(blob, src)
+}
+
+struct GtsWalk {
+    Name: str,
+    Start: usize,
+    End: usize,
+    Closing: bool,
+    Failed: bool,
+    depth: usize,
+    offset: usize,
+}
+
+func GtsBegin(root: u32) -> GtsWalk {
+    if root == 0 || root >= g_node_count || g_loaded == 0 {
+        return GtsWalk.{ Failed: true }
+    }
+    g_trav_node[0] = root
+    g_trav_alias[0] = 0
+    g_trav_start[0] = 0
+    g_trav_kind[0] = 0
+    return GtsWalk.{ depth: 1 }
+}
+
+func symbol_name(blob: []u8, sym: u32) -> str {
+    if sym >= g_meta_count {
+        return ""
+    }
+    let entry = g_off_sym_name_offs + sym * 8u32
+    let offset = rd_u32_le(blob, entry) as usize
+    let n = rd_u32_le(blob, entry + 4u32) as usize
+    let names = g_off_sym_names as usize
+    if names > blob.len || offset > blob.len - names || n > blob.len - names - offset {
+        return ""
+    }
+    return str.from_bytes(blob[names + offset..names + offset + n])
+}
+
+// Each named node emits an opening and a closing event. Check Failed after
+// the loop. The grammar must be the same blob used to parse the source.
+func GtsNext(blob: []u8, walk: &mut GtsWalk) -> bool {
+    while walk.depth > 0 && !walk.Failed {
+        let d = walk.depth - 1
+        let node = g_trav_node[d] as usize
+        let alias = g_trav_alias[d]
+        var sym = cst_sym[node] as u32
+        if alias != 0 {
+            sym = alias
+        }
+        let visible = alias != 0 || ((cst_flags[node] as u32) & GTSV3_NODE_VISIBLE) != 0
+        let named = visible && (sym_meta(blob, sym) & 2u32) != 0
+        let next = g_trav_start[d]
+        if next == 0 {
+            g_trav_start[d] = 1
+            if named {
+                walk.Name = symbol_name(blob, sym)
+                walk.Start = walk.offset + (cst_pad[node] as usize)
+                walk.End = walk.Start + (cst_size[node] as usize)
+                walk.Closing = false
+                walk.Failed = walk.Name.len == 0
+                return !walk.Failed
+            }
+            continue
+        }
+        let child = next - 1
+        if child >= cst_kids_len[node] {
+            // Parent padding is inherited from the first child. Only leaves
+            // advance the source cursor, including hidden tokens and extras.
+            if child == 0 {
+                walk.offset += (cst_pad[node] as usize) + (cst_size[node] as usize)
+            }
+            walk.depth = d
+            if named {
+                walk.Name = symbol_name(blob, sym)
+                walk.End = walk.offset
+                walk.Start = walk.End - (cst_size[node] as usize)
+                walk.Closing = true
+                return true
+            }
+            continue
+        }
+        if walk.depth >= g_trav_node.len {
+            walk.Failed = true
+            return false
+        }
+        let kid = cst_kids[(cst_kids_start[node] + child) as usize]
+        g_trav_start[d] = next + 1
+        var next_alias = 0u32
+        if ((cst_flags[kid as usize] as u32) & GTSV3_NODE_EXTRA) == 0 {
+            next_alias = alias_at(blob, cst_prod_id[node], g_trav_kind[d])
+            g_trav_kind[d] += 1
+        }
+        g_trav_node[d + 1] = kid
+        g_trav_alias[d + 1] = next_alias
+        g_trav_start[d + 1] = 0
+        g_trav_kind[d + 1] = 0
+        walk.depth += 1
+    }
+    return false
+}
+
+// GtsSExpr returns the number of bytes written, or zero for an invalid tree
+// or insufficient space. Discard the destination when it returns zero.
+func GtsSExpr(blob: []u8, root: u32, dst: []mut u8) -> usize {
+    var walk = GtsBegin(root)
+    var used = 0usize
+    while GtsNext(blob, &mut walk) {
+        if used >= dst.len {
+            return 0
+        }
+        if walk.Closing {
+            dst[used] = 41u8
+            used += 1
+            continue
+        }
+        if used != 0 {
+            dst[used] = 32u8
+            used += 1
+        }
+        let name = walk.Name
+        if name.len >= dst.len - used {
+            return 0
+        }
+        dst[used] = 40u8
+        used += 1
+        for i in 0..name.len {
+            dst[used + i] = name[i]
+        }
+        used += name.len
+    }
+    if walk.Failed {
+        return 0
+    }
+    return used
+}

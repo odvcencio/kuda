@@ -1,0 +1,189 @@
+// GTSV3RAW v1 sections 3–9. The main and keyword lexers each have a
+// state table, a flat transition table and an ASCII lookup row per state.
+pkg grammar
+
+func lex_modes(modes: u32) -> bool {
+    let n = count(modes)
+    if n > 65535 {
+        return false
+    }
+    let base = section(3, n * 8)
+    if base == 0 {
+        return false
+    }
+    put32(44, n)
+    var row = first(modes)
+    var i = 0u32
+    while row != 0 {
+        if i >= n {
+            return false
+        }
+        let raw = number(field(row, "LexState"))
+        var primary = number(field(row, "LexStateID"))
+        var after = number(field(row, "AfterWhitespaceLexStateID"))
+        let reserved = number(field(row, "ReservedWordSetID"))
+        let at = base + i * 8
+        if primary == 0 {
+            primary = raw
+        }
+        if raw == 65535 || primary == 4294967295 {
+            primary = 0
+            put16(at + 6, 1)
+        }
+        if after == 0 {
+            after = number(field(row, "AfterWhitespaceLexState"))
+            if after == 65535 {
+                after = 0
+            }
+        } else if after == 4294967295 {
+            after = 0
+        }
+        if primary < 0 || primary >= 65535 || after < 0 || after >= 65535 || reserved < 0 || reserved > 65535 {
+            return false
+        }
+        put16(at, primary as u32)
+        put16(at + 2, after as u32)
+        put16(at + 4, reserved as u32)
+        row = next(row)
+        i += 1
+    }
+    return i == n
+}
+
+// Keep the full signed rune interval in the slow table. Only its ASCII
+// intersection participates in the fast row. Earlier transitions win.
+func lex_transition(edge: u32, at: u32, ascii: u32) -> bool {
+    var lo = number(field(edge, "Lo"))
+    var hi = number(field(edge, "Hi"))
+    let target = number(field(edge, "NextState"))
+    let skip = number(field(edge, "Skip")) != 0
+    if target < -1 || target > 65535 {
+        return false
+    }
+    put32(at, lo as u32)
+    put32(at + 4, hi as u32)
+    put16(at + 8, target as u32)
+    if skip {
+        put8(at + 10, 1)
+    }
+    if hi < 0 || lo >= 128 {
+        return true
+    }
+    if target < 0 || target >= 32767 {
+        return false
+    }
+    if lo < 0 {
+        lo = 0
+    }
+    if hi > 127 {
+        hi = 127
+    }
+    var entry = target as u32
+    if skip {
+        entry |= 0x8000
+    }
+    while lo <= hi {
+        let slot = ascii + (lo as u32) * 2
+        if get16(slot) == 0x7fff {
+            put16(slot, entry)
+        }
+        lo += 1
+    }
+    return true
+}
+
+func lex_state(state: u32, at: u32, start: u32, length: u32) -> bool {
+    let token = number(field(state, "AcceptToken"))
+    let priority = number(field(state, "AcceptPriority"))
+    var fallback = number(field(state, "Default"))
+    var eof = number(field(state, "EOF"))
+    if token < 0 || token > 65535 || priority < -32768 || priority > 32767 || fallback > 32767 || eof > 32767 {
+        return false
+    }
+    if fallback < 0 {
+        fallback = -1
+    }
+    if eof < 0 {
+        eof = -1
+    }
+    var flags = 0u32
+    if number(field(state, "Skip")) != 0 {
+        flags |= 1
+    }
+    if number(field(state, "AcceptEOF")) != 0 {
+        flags |= 2
+    }
+    put32(at, start)
+    put16(at + 4, length)
+    put16(at + 6, token as u32)
+    put16(at + 8, priority as u32)
+    put16(at + 10, fallback as u32)
+    put16(at + 12, eof as u32)
+    put8(at + 14, flags)
+    return true
+}
+
+func lex_dfa(states: u32, id: u32, header: u32) -> bool {
+    let n = count(states)
+    if n > 65535 {
+        return false
+    }
+    let rows = section(id, n * 16)
+    if rows == 0 {
+        return false
+    }
+    var total = 0u32
+    var i = 0u32
+    var state = first(states)
+    while state != 0 {
+        let length = count(field(state, "Transitions"))
+        if i >= n || length > 65535 || length > 0xffffffffu32 / 12 - total {
+            return false
+        }
+        if !lex_state(state, rows + i * 16, total, length) {
+            return false
+        }
+        total += length
+        i += 1
+        state = next(state)
+    }
+    if i != n {
+        return false
+    }
+    let edges = section(id + 1, total * 12)
+    let ascii = section(id + 2, n * 256)
+    if edges == 0 || ascii == 0 {
+        return false
+    }
+    put32(header, n)
+    put32(header + 4, total)
+    var cursor = 0u32
+    i = 0
+    state = first(states)
+    while state != 0 {
+        let row = ascii + i * 256
+        for c in 0..128 {
+            put16(row + (c as u32) * 2, 0x7fff)
+        }
+        let transitions = field(state, "Transitions")
+        let end = cursor + count(transitions)
+        var edge = first(transitions)
+        while edge != 0 {
+            if cursor >= end || !lex_transition(edge, edges + cursor * 12, row) {
+                return false
+            }
+            cursor += 1
+            edge = next(edge)
+        }
+        if cursor != end {
+            return false
+        }
+        i += 1
+        state = next(state)
+    }
+    return true
+}
+
+func lex_sections(lang: u32) -> bool {
+    return lex_modes(field(lang, "LexModes")) && lex_dfa(field(lang, "LexStates"), 4, 48) && lex_dfa(field(lang, "KeywordLexStates"), 7, 56)
+}

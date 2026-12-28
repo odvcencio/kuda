@@ -1,0 +1,150 @@
+// Convert one checked-in gotreesitter Language to the zero-copy tables
+// read by kudac/gtsv3.kd. Build-time only. No network or write capability.
+pkg grammar
+
+var input: [8388608]u8
+
+func read_file(fd: i32) -> !usize uses /fs:ro {
+    let len = fs.fsize(fd)?
+    if len > input.len as u64 {
+        return 0
+    }
+    let size = len as usize
+    var off = 0usize
+    while off < size {
+        let n = fs.pread(fd, off as u64, input[off..size])?
+        if n == 0 {
+            return 0
+        }
+        off += n
+    }
+    return size
+}
+
+func language(data: []u8) -> u32 {
+    // Schema 1, runtime version 1. Reject other envelopes, including
+    // scanner extensions, before inspecting their compressed payloads.
+    if data.len < 16 || data[0..14].as_str() != "GTSVER1\x00\x00\x01\x00\x00\x00\x01" {
+        return 0
+    }
+    let offset = 16usize + ((data[14] as usize) << 8) + (data[15] as usize)
+    if offset >= data.len {
+        return 0
+    }
+    let len = gunzip(data[offset..data.len], unpacked[..])
+    return decode(len)
+}
+
+func convert(lang: u32) -> bool {
+    let symbols = number(field(lang, "SymbolCount"))
+    let states = number(field(lang, "StateCount"))
+    let tokens = number(field(lang, "TokenCount"))
+    let initial = number(field(lang, "InitialState"))
+    if symbols < 1 || symbols > 512 || states < 1 || states > 65535 {
+        return false
+    }
+    if tokens < 1 || tokens > symbols || initial < 0 || initial >= states {
+        return false
+    }
+    if number(field(lang, "ExternalTokenCount")) != 0 {
+        return false
+    }
+    if count(field(lang, "LexModes")) != states as u32 {
+        return false
+    }
+    start_output()
+    put32(16, symbols as u32)
+    put32(20, tokens as u32)
+    put32(24, states as u32)
+    put32(32, initial as u32)
+    put32(36, number(field(lang, "KeywordCaptureToken")) as u32)
+    put32(40, number(field(lang, "MaxReservedWordSetSize")) as u32)
+    let extras = symbol_sections(lang, symbols as u32)
+    if extras == 0 || !lex_sections(lang) || !parse_sections(lang, extras) {
+        return false
+    }
+    return symbol_names(lang) && !overflow
+}
+
+// A single binary literal keeps the grammar inside the application.
+// Buffer the escaping so the compiler sees one write per 4 KiB of input.
+func embed(data: []u8) uses /io/stdout:wo {
+    let hex = b"0123456789abcdef"
+    var block: [16384]u8
+    print("pkg kudac\n\nfunc GrammarTables() -> []u8 {\n    return b\"")
+    var n = 0usize
+    for b in data {
+        block[n] = 92
+        block[n + 1] = 120
+        block[n + 2] = hex[(b >> 4) as usize]
+        block[n + 3] = hex[(b & 15) as usize]
+        n += 4
+        if n == block.len {
+            print(block[..])
+            n = 0
+        }
+    }
+    print(block[0..n])
+    print("\"\n}\n")
+}
+
+func self_test() -> bool {
+    if !gzip_checks() || language(b"GTSVER1") != 0 {
+        return false
+    }
+    unpacked[0] = 2
+    unpacked[1] = 255
+    unpacked[2] = 128
+    if decode(3) != 0 {
+        return false
+    }
+    start_output()
+    if section(0, 1) != 280 || section(1, 2) != 288 {
+        return false
+    }
+    put16(288, 0xcafe)
+    if get16(288) != 0xcafe || overflow {
+        return false
+    }
+    return section(1, 1) == 0 && overflow
+}
+
+func main() -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let argc = os.argc()
+    if argc == 2 && os.argv(1) == "--self-test" {
+        if !self_test() {
+            eprintln("kuda-grammar: self-test failed")
+            return 1
+        }
+        return 0
+    }
+    let source = argc == 3 && os.argv(1) == "--embed"
+    if argc != 2 && !source {
+        eprintln("usage: kuda-grammar [--embed] language.bin")
+        return 2
+    }
+    let path = os.argv(argc - 1)
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 {
+        eprintln("kuda-grammar: cannot open {}", path)
+        return 1
+    }
+    let len = read_file(fd) ?? 0usize
+    fs.close(fd)
+    let lang = language(input[0..len])
+    if lang == 0 {
+        eprintln("kuda-grammar: unreadable, unsupported or oversized grammar in {}", path)
+        return 1
+    }
+    if !convert(lang) {
+        eprintln("kuda-grammar: unsupported tables in {}", path)
+        return 1
+    }
+    let data = raw[0..end_offset as usize]
+    if source {
+        embed(data)
+    } else {
+        print(data)
+    }
+    return 0
+}
