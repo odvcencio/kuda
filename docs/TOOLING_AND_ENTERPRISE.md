@@ -48,6 +48,26 @@ Verification (`lsp/enterprise_lsp_test.go`, `lsp/kdm_lsp_test.go`): covers every
 
 ---
 
+### 1.3 Compare and merge Kuda source
+
+```sh
+kuda entity list --json src/
+kuda entity diff old/ new/
+kuda merge --base base.kd --check -o merged.kd ours.kd theirs.kd
+```
+
+An ID such as `net::fn::Client.Read` follows the declaration between files. The signature digest covers the header, attributes, capability rows and member signatures. The body digest covers the formatted declaration, including its documentation. Compare two directories to see moves alongside edits and wider permissions.
+
+Without `--base`, `kuda merge` joins two replicas. Supply the common ancestor to recognize deletions and one-sided body edits. Independent additions merge by name. Conflicting body edits, concurrent changes to a wire layout and wider `uses` permissions produce conflict markers and exit code 1. With `--json`, inspect `conflicts` and `merged`. Review new paths and stronger modes before passing `--allow-cap-widening`. The optional `--check` checks the merged file before writing it.
+
+This repository selects the Kuda driver for `*.kd` in `.gitattributes`. With `kuda` on your path, register it once per clone.
+
+```sh
+git config merge.kuda.driver 'kuda merge-driver %O %A %B %P'
+```
+
+Git passes one file at a time. The driver writes to `%A` and always flags wider permissions. Git uses its text merge when the driver is unconfigured.
+
 ## 2. Agent-Native MCP Server (`mcp/`, Protocol `2025-03-26`)
 
 Launch Kuda's zero-dependency Model Context Protocol server over stdio:
@@ -69,10 +89,12 @@ kuda mcp [--workspace <dir>]
 
 Optional `DoctorFunc`, `DiagLookupFunc`, and `AllDiagsFunc` hooks let `cmd/kuda` inject live `kuda doctor` probes and the full `frontend.LookupDiag` / `frontend.AllDiagDocs` catalog with zero package coupling.
 
-### 2.2 16 Tools
+### 2.2 Tools
 
 | Tool | Purpose |
 |---|---|
+| `kuda_entity_list` | Return entity IDs, digests, attributes, capabilities and locations for `source` or a file or directory `path` |
+| `kuda_merge` | Merge inline `ours` and `theirs` with optional `base`. Return `clean`, `merged` and `conflicts`. Set `allow_cap_widening` only after reviewing wider access. |
 | `kuda_check` | Check a `.kd` file, `kuda.toml` directory, or inline `source`; returns structured `KDxxxx` diagnostics and spans |
 | `kuda_build` | Compile a `.kd` file or `kuda.toml` project to `c23`, `gopkg`, `wasm32`, or `js`; returns artifact paths, sizes, SHA-256 digests, and `.kdreceipt.json` zero-alloc summary |
 | `kuda_test` | Execute Kuda `test_*` functions via `frontend` + target emitter |

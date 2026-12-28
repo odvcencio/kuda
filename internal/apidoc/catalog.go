@@ -580,6 +580,11 @@ kuda build [--target=bin|native|gopkg|wasm32|js|ptx] [--platform=os/arch,...|all
 kuda run [--debug|-g] [--log-level=...] <file.kd|dir> [-- args...]
 kuda test [--filter re] [--sim] [--bench re] <file|dir>
 kuda verify [--emit-tla dir] [--emit-lean dir] <file.kd|.kdm>
+kuda entity list [--json] <file.kd|dir>  List IDs, digests, uses and locations.
+kuda entity diff [--json] <old> <new>  Compare entities and flag wider permissions.
+kuda merge [--base base.kd] [--allow-cap-widening] [--check] [--json] [-o out.kd] ours.kd theirs.kd
+  Join two replicas or supply a common ancestor to track deletions. Conflicts exit 1.
+kuda merge-driver <base> <ours> <theirs> [path]  Write a Git merge to <ours>.
 kuda fmt [-w|--check] <file.kd|.kdm>
 kuda highlight [--html|--json] [--lang kuda|kdm] [file|-]
 kuda md <render|fmt|lint|parse|check-examples> [file.md|-]

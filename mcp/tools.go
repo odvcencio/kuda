@@ -22,6 +22,7 @@ import (
 	"github.com/odvcencio/kuda/frontend"
 	"github.com/odvcencio/kuda/grammar"
 	"github.com/odvcencio/kuda/internal/apidoc"
+	"github.com/odvcencio/kuda/internal/entity"
 	"github.com/odvcencio/kuda/ir"
 	"github.com/odvcencio/kuda/kdm"
 	"github.com/odvcencio/kuda/lint"
@@ -72,6 +73,16 @@ func (s *Server) registerTools() {
 		"Run deterministic PBT, Plan 9 memfs.faulty + simclock crash-recovery tests, TLA+ liveness/export, and Lean 4 theorem export.",
 		`{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"filename":{"type":"string"},"include_tests":{"type":"boolean"},"filter":{"type":"string"},"seed":{"type":"integer"},"trials":{"type":"integer"},"replay_token":{"type":"string"},"emit_tla_dir":{"type":"string"},"emit_lean_dir":{"type":"string"}}}`,
 		s.toolVerify,
+	)
+	s.addTool("kuda_entity_list",
+		"List canonical Kuda entity IDs, signature and body digests, attributes, uses and locations from inline source, a file or a directory.",
+		`{"type":"object","properties":{"source":{"type":"string"},"filename":{"type":"string"},"path":{"type":"string"}}}`,
+		s.toolEntityList,
+	)
+	s.addTool("kuda_merge",
+		"Merge inline Kuda sources. Supply base to track deletions. Returns merged source and typed conflicts without writing files.",
+		`{"type":"object","required":["ours","theirs"],"properties":{"ours":{"type":"string"},"theirs":{"type":"string"},"base":{"type":"string"},"allow_cap_widening":{"type":"boolean","default":false}}}`,
+		s.toolMerge,
 	)
 	s.addTool("kuda_fmt",
 		"Format Kuda (.kd) or Kuda Markup (.kdm) source canonically using frontend.Format or kdm.FormatKDM.",
@@ -793,6 +804,64 @@ func (s *Server) toolVerify(raw json.RawMessage) ToolCallResult {
 		"ledger":    rep.Ledger,
 		"summary":   rep.Format(),
 	}, rep.Failed > 0)
+}
+
+func (s *Server) toolEntityList(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Path     string  `json:"path"`
+		Filename string  `json:"filename"`
+		Source   *string `json:"source"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return errorToolResult(err.Error())
+	}
+	var decls []entity.DeclEntity
+	if in.Source != nil {
+		if in.Filename == "" {
+			in.Filename = "main.kd"
+		}
+		m, err := entity.Extract(in.Filename, []byte(*in.Source))
+		if err != nil {
+			return errorToolResult(err.Error())
+		}
+		decls = append([]entity.DeclEntity{}, m.Decls...)
+	} else if in.Path != "" {
+		var err error
+		decls, err = entity.List(s.resolvePath(in.Path))
+		if err != nil {
+			return errorToolResult(err.Error())
+		}
+	} else {
+		return errorToolResult("either path or source must be provided")
+	}
+	return jsonTextResult(map[string]any{"entities": decls}, false)
+}
+
+func (s *Server) toolMerge(raw json.RawMessage) ToolCallResult {
+	var in struct {
+		Base   *string `json:"base"`
+		Ours   *string `json:"ours"`
+		Theirs *string `json:"theirs"`
+		Allow  bool    `json:"allow_cap_widening"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return errorToolResult(err.Error())
+	}
+	if in.Ours == nil || in.Theirs == nil {
+		return errorToolResult("ours and theirs are required")
+	}
+	opts := entity.MergeOptions{AllowCapWidening: in.Allow}
+	var result *entity.MergeResult
+	var err error
+	if in.Base == nil {
+		result, err = entity.Join([]byte(*in.Ours), []byte(*in.Theirs), opts)
+	} else {
+		result, err = entity.Merge3([]byte(*in.Base), []byte(*in.Ours), []byte(*in.Theirs), opts)
+	}
+	if err != nil {
+		return errorToolResult(err.Error())
+	}
+	return jsonTextResult(result, !result.Clean)
 }
 
 func (s *Server) toolFmt(raw json.RawMessage) ToolCallResult {

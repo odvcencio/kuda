@@ -76,6 +76,12 @@ func run(args []string) int {
 		exitCode, err = cmdTest(rest)
 	case "verify":
 		exitCode, err = cmdVerify(rest)
+	case "entity":
+		exitCode, err = cmdEntity(rest)
+	case "merge":
+		exitCode, err = cmdMerge(rest)
+	case "merge-driver":
+		exitCode, err = cmdMergeDriver(rest)
 	case "fmt":
 		err = cmdFmt(rest)
 	case "highlight":
@@ -183,6 +189,14 @@ Commands:
                           Write the pure Kuda compiler and embedded grammar to standard output
   bootstrap [--json] [--keep-dir dir] [--skip-parser-parity]
                           Run Stage-1->2->3 self-hosting cryptographic fixed-point bootstrap
+  entity list [--json] <file.kd|dir>
+                          List entity IDs, signatures, body hashes, attributes, uses and locations
+  entity diff [--json] <old> <new>
+                          Compare declarations, file moves and capability changes
+  merge [--base <base.kd>] [--allow-cap-widening] [--check] [--json] [-o <out.kd>] <ours.kd> <theirs.kd>
+                          Join replicas or merge with a common ancestor. Conflicts exit 1.
+  merge-driver <base> <ours> <theirs> [path]
+                          Git merge driver for .kd files. Writes the result to <ours>.
   fmt [-w] [--check] <file.kd|file.kdm>
                           Canonical zero-config source formatter for .kd and .kdm
   highlight [--html|--json] [--grammar <kuda.bin>] [--query <highlights.scm>] [file.kd|-]

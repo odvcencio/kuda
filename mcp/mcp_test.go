@@ -91,7 +91,7 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 		t.Fatalf("protocolVersion mismatch: %+v", initRes)
 	}
 
-	// Verify all 20 tools expose valid JSON Schema objects.
+	// Verify all 22 registered tools expose valid JSON Schema objects.
 	var toolsResp RPCResponse
 	if err := json.Unmarshal([]byte(lines[2]), &toolsResp); err != nil {
 		t.Fatal(err)
@@ -103,8 +103,8 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 	if err := json.Unmarshal(toolsBytes, &toolList); err != nil {
 		t.Fatal(err)
 	}
-	if len(toolList.Tools) != 20 {
-		t.Fatalf("expected 20 registered tools, got %d", len(toolList.Tools))
+	if len(toolList.Tools) != 22 {
+		t.Fatalf("expected 22 registered tools, got %d", len(toolList.Tools))
 	}
 	seenTools := make(map[string]bool, len(toolList.Tools))
 	for _, td := range toolList.Tools {
@@ -114,7 +114,7 @@ func TestMCPStdioBothFramingsInitializeToolsResourcesPrompts(t *testing.T) {
 			t.Fatalf("tool %q has invalid JSON Schema: %s", td.Name, string(td.InputSchema))
 		}
 	}
-	for _, want := range []string{"kuda_lint", "kuda_audit", "kuda_miri", "kuda_abi", "kuda_fix", "kuda_k8s_emit", "kuda_api", "kuda_doc"} {
+	for _, want := range []string{"kuda_lint", "kuda_audit", "kuda_miri", "kuda_abi", "kuda_fix", "kuda_k8s_emit", "kuda_api", "kuda_doc", "kuda_entity_list", "kuda_merge"} {
 		if !seenTools[want] {
 			t.Fatalf("expected %s in registered tools list", want)
 		}
@@ -741,4 +741,37 @@ func peek(p: *i64) -> i64 uses /unsafe/raw:ro {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestMCPEntities(t *testing.T) {
+	srv := NewServer(Options{WorkspaceDir: t.TempDir()})
+	call := func(name string, args map[string]any) map[string]any {
+		t.Helper()
+		_, result := decodeToolJSON(t, callRPC(t, srv, 1, "tools/call", map[string]any{"name": name, "arguments": args}))
+		return result
+	}
+	list := call("kuda_entity_list", map[string]any{"source": "pkg p\nfunc F() {}\n", "filename": "a.kd"})
+	items, ok := list["entities"].([]any)
+	if !ok || len(items) != 1 {
+		t.Fatalf("listing: %+v", list)
+	}
+	item := items[0].(map[string]any)
+	if item["id"] != "p::fn::F" || item["file"] != "a.kd" || len(fmt.Sprint(item["sig_digest"])) != 64 || len(fmt.Sprint(item["body_digest"])) != 64 {
+		t.Fatal(item)
+	}
+	args := map[string]any{"ours": "pkg p\nimpl A {func f() {}}\n", "theirs": "pkg p\nimpl A {func g() {}}\n"}
+	joined := call("kuda_merge", args)
+	if joined["clean"] != true || !strings.Contains(fmt.Sprint(joined["merged"]), "func f()") || !strings.Contains(fmt.Sprint(joined["merged"]), "func g()") {
+		t.Fatal(joined)
+	}
+	args = map[string]any{"base": "pkg p\nfunc f() {}\n", "ours": "pkg p\nfunc f() uses /fs:ro {}\n", "theirs": "pkg p\nfunc f() {}\n"}
+	blocked := call("kuda_merge", args)
+	if blocked["clean"] != false || !strings.Contains(fmt.Sprint(blocked["conflicts"]), "capability_widening") {
+		t.Fatal(blocked)
+	}
+	args["allow_cap_widening"] = true
+	allowed := call("kuda_merge", args)
+	if allowed["clean"] != true || !strings.Contains(fmt.Sprint(allowed["merged"]), "/fs:ro") {
+		t.Fatal(allowed)
+	}
 }

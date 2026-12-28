@@ -1,6 +1,7 @@
 package frontend
 
 import (
+	"bytes"
 	"fmt"
 	"hash/fnv"
 	"strconv"
@@ -160,6 +161,18 @@ func (p *parser) collectSyntaxDiags(root *gts.Node) {
 	visit(root)
 }
 
+// Keep nested comments in source order so the formatter can bind them to
+// members and statements. Skip descending into comment-free declarations.
+func (p *parser) collectComments(f *File, n *gts.Node) {
+	if p.w.Type(n) == "comment" {
+		f.Comments = append(f.Comments, Comment{Pos: p.pos(n), Text: p.w.Text(n)})
+		return
+	}
+	for i := 0; i < n.ChildCount(); i++ {
+		p.collectComments(f, n.Child(i))
+	}
+}
+
 func (p *parser) parseSourceFile(root *gts.Node) *File {
 	f := &File{
 		Filename: p.filename,
@@ -168,9 +181,12 @@ func (p *parser) parseSourceFile(root *gts.Node) *File {
 	}
 	for i := 0; i < root.ChildCount(); i++ {
 		c := root.Child(i)
+		start, end := p.mapping.ProjectRange(c.StartByte(), c.EndByte())
+		raw := p.src[start:end]
+		if bytes.Contains(raw, []byte("//")) || bytes.Contains(raw, []byte("/*")) {
+			p.collectComments(f, c)
+		}
 		switch p.w.Type(c) {
-		case "comment":
-			f.Comments = append(f.Comments, Comment{Pos: p.pos(c), Text: p.w.Text(c)})
 		case "pkg_decl":
 			if name := p.w.Field(c, "name"); name != nil {
 				f.Package = strings.TrimSpace(p.w.Text(name))

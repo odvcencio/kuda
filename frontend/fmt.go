@@ -2,7 +2,10 @@ package frontend
 
 import (
 	"fmt"
+	"sort"
 	"strings"
+
+	"github.com/odvcencio/kuda/ir"
 )
 
 // Format parses Kuda source and emits canonical, zero-configuration formatted
@@ -13,9 +16,14 @@ func Format(src []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return FormatFile(file), nil
+}
+
+// FormatFile formats a parsed file, using its original positions for comments.
+func FormatFile(file *File) []byte {
 	f := &formatter{file: file}
 	f.formatFile()
-	return []byte(f.b.String()), nil
+	return []byte(f.b.String())
 }
 
 type formatter struct {
@@ -31,10 +39,13 @@ func (f *formatter) writeIndent() {
 	}
 }
 
-func (f *formatter) emitCommentsBefore(line int) {
+func (f *formatter) emitCommentsBefore(offset uint32) {
+	if f.file == nil {
+		return
+	}
 	for f.commentIdx < len(f.file.Comments) {
 		cm := f.file.Comments[f.commentIdx]
-		if line > 0 && cm.Pos.Line >= line {
+		if cm.Pos.StartByte >= offset {
 			break
 		}
 		f.writeIndent()
@@ -44,9 +55,25 @@ func (f *formatter) emitCommentsBefore(line int) {
 	}
 }
 
+// Canonicalize inline member docs as leading docs. A comma or semicolon
+// separating the member from its comment belongs to the enclosing list.
+func (f *formatter) memberComments(pos ir.Pos) {
+	f.emitCommentsBefore(pos.EndByte)
+	if f.commentIdx < len(f.file.Comments) {
+		c := f.file.Comments[f.commentIdx]
+		if c.Pos.Line == pos.EndLine && len(strings.Trim(string(f.file.Src[pos.EndByte:c.Pos.StartByte]), " ,;\t")) == 0 {
+			f.emitCommentsBefore(c.Pos.EndByte)
+		}
+	}
+}
+
 func (f *formatter) formatFile() {
+	if strings.HasPrefix(string(f.file.Src), "#!") {
+		line, _, _ := strings.Cut(string(f.file.Src), "\n")
+		f.b.WriteString(line + "\n")
+	}
 	if f.file.Package != "" && f.file.PkgPos.Line > 0 {
-		f.emitCommentsBefore(f.file.PkgPos.Line)
+		f.emitCommentsBefore(f.file.PkgPos.StartByte)
 		fmt.Fprintf(&f.b, "pkg %s\n", f.file.Package)
 		if len(f.file.Decls) > 0 {
 			f.b.WriteByte('\n')
@@ -61,7 +88,7 @@ func (f *formatter) formatFile() {
 				f.b.WriteByte('\n')
 			}
 		}
-		f.emitCommentsBefore(d.DeclPos().Line)
+		f.emitCommentsBefore(d.DeclPos().StartByte)
 		f.formatDecl(d)
 		prevWasImport = isImp
 	}
@@ -71,7 +98,7 @@ func (f *formatter) formatFile() {
 		if f.b.Len() > 0 {
 			f.b.WriteByte('\n')
 		}
-		f.emitCommentsBefore(0)
+		f.emitCommentsBefore(^uint32(0))
 	}
 }
 
@@ -164,9 +191,11 @@ func (f *formatter) formatDecl(d Decl) {
 		f.b.WriteString(" {\n")
 		f.indent++
 		for _, e := range x.Entries {
+			f.memberComments(e.Pos)
 			f.writeIndent()
 			fmt.Fprintf(&f.b, "%s %q: %s %s,\n", e.Kind, e.Name, e.Mode, e.TypeRef.String())
 		}
+		f.emitCommentsBefore(x.EndPos.StartByte)
 		f.indent--
 		f.b.WriteString("}\n")
 
@@ -175,6 +204,7 @@ func (f *formatter) formatDecl(d Decl) {
 		fmt.Fprintf(&f.b, "capability %s {\n", x.Name)
 		f.indent++
 		for i, m := range x.Methods {
+			f.memberComments(m.Pos)
 			f.writeIndent()
 			var ps []string
 			for _, p := range m.Params {
@@ -186,6 +216,7 @@ func (f *formatter) formatDecl(d Decl) {
 			}
 			fmt.Fprintf(&f.b, "%s(%s) -> %s%s\n", m.Name, strings.Join(ps, ", "), m.Ret.String(), semi)
 		}
+		f.emitCommentsBefore(x.EndPos.StartByte)
 		f.indent--
 		f.b.WriteString("}\n")
 
@@ -198,6 +229,7 @@ func (f *formatter) formatDecl(d Decl) {
 		fmt.Fprintf(&f.b, "struct %s%s {\n", x.Name, tp)
 		f.indent++
 		for _, fld := range x.Fields {
+			f.memberComments(fld.Pos)
 			f.formatAttrs(fld.Attrs)
 			f.writeIndent()
 			fmt.Fprintf(&f.b, "%s: %s", fld.Name, fld.TypeRef.String())
@@ -206,6 +238,7 @@ func (f *formatter) formatDecl(d Decl) {
 			}
 			f.b.WriteString(",\n")
 		}
+		f.emitCommentsBefore(x.EndPos.StartByte)
 		f.indent--
 		f.b.WriteString("}\n")
 
@@ -222,6 +255,7 @@ func (f *formatter) formatDecl(d Decl) {
 		f.b.WriteString(" {\n")
 		f.indent++
 		for _, v := range x.Variants {
+			f.memberComments(v.Pos)
 			f.formatAttrs(v.Attrs)
 			f.writeIndent()
 			f.b.WriteString(v.Name)
@@ -245,6 +279,7 @@ func (f *formatter) formatDecl(d Decl) {
 			}
 			f.b.WriteString(",\n")
 		}
+		f.emitCommentsBefore(x.EndPos.StartByte)
 		f.indent--
 		f.b.WriteString("}\n")
 
@@ -258,8 +293,10 @@ func (f *formatter) formatDecl(d Decl) {
 		f.b.WriteString(" {\n")
 		f.indent++
 		for _, m := range x.Methods {
+			f.emitCommentsBefore(m.Pos.StartByte)
 			f.formatFnDecl(m)
 		}
+		f.emitCommentsBefore(x.EndPos.StartByte)
 		f.indent--
 		f.b.WriteString("}\n")
 
@@ -273,8 +310,10 @@ func (f *formatter) formatDecl(d Decl) {
 		}
 		f.indent++
 		for _, m := range x.Methods {
+			f.emitCommentsBefore(m.Pos.StartByte)
 			f.formatFnDecl(m)
 		}
+		f.emitCommentsBefore(x.EndPos.StartByte)
 		f.indent--
 		f.b.WriteString("}\n")
 
@@ -291,6 +330,37 @@ func (f *formatter) formatDecl(d Decl) {
 
 	case *FnDecl:
 		f.formatFnDecl(x)
+
+	case *SuiteDecl:
+		f.formatAttrs(x.Attrs)
+		fmt.Fprintf(&f.b, "%s %q", x.Tier, x.Name)
+		if len(x.Uses) > 0 {
+			fmt.Fprintf(&f.b, " uses %s", formatUses(x.Uses))
+		}
+		f.formatSuite(x.Hooks, x.Scenarios, x.Stmts, x.Tail, x.EndPos.StartByte)
+
+	case *TableDecl:
+		f.formatAttrs(x.Attrs)
+		fmt.Fprintf(&f.b, "table %q [", x.Name)
+		for i, row := range x.Rows {
+			if i > 0 {
+				f.b.WriteString(", ")
+			}
+			f.formatRow(row.Fields)
+		}
+		fmt.Fprintf(&f.b, "] |%s| ", x.RowParam)
+		f.formatBlock(x.Body)
+		f.b.WriteByte('\n')
+
+	case *PropertyDecl:
+		f.formatAttrs(x.Attrs)
+		fmt.Fprintf(&f.b, "property %q(%s)", x.Name, formatParams(x.Params))
+		if len(x.Uses) > 0 {
+			fmt.Fprintf(&f.b, " uses %s", formatUses(x.Uses))
+		}
+		f.b.WriteByte(' ')
+		f.formatBlock(x.Body)
+		f.b.WriteByte('\n')
 
 	case *VerifyDecl:
 		f.formatAttrs(x.Attrs)
@@ -309,6 +379,61 @@ func (f *formatter) formatDecl(d Decl) {
 		f.formatBlock(x.Body)
 		f.b.WriteByte('\n')
 	}
+}
+
+func (f *formatter) formatRow(fields []FieldInit) {
+	f.b.WriteString("{ ")
+	for i, fld := range fields {
+		if i > 0 {
+			f.b.WriteString(", ")
+		}
+		fmt.Fprintf(&f.b, "%s: %s", fld.Name, formatExpr(fld.Value))
+	}
+	f.b.WriteString(" }")
+}
+
+// Hooks, scenarios and statements share a source order in a suite.
+func (f *formatter) formatSuite(hooks []*HookDecl, scenarios []*ScenarioDecl, stmts []Stmt, tail Expr, end uint32) {
+	type member struct {
+		offset uint32
+		write  func()
+	}
+	var members []member
+	for _, hook := range hooks {
+		members = append(members, member{hook.Pos.StartByte, func() {
+			f.writeIndent()
+			fmt.Fprintf(&f.b, "%s %s ", hook.Timing, hook.Scope)
+			f.formatBlock(hook.Body)
+			f.b.WriteByte('\n')
+		}})
+	}
+	for _, sc := range scenarios {
+		members = append(members, member{sc.Pos.StartByte, func() {
+			f.formatAttrs(sc.Attrs)
+			f.writeIndent()
+			fmt.Fprintf(&f.b, "%s %q", sc.Kind, sc.Name)
+			f.formatSuite(sc.Hooks, sc.Scenarios, sc.Stmts, sc.Tail, sc.EndPos.StartByte)
+		}})
+	}
+	for _, st := range stmts {
+		members = append(members, member{st.StmtPos().StartByte, func() { f.formatStmt(st) }})
+	}
+	sort.SliceStable(members, func(i, j int) bool { return members[i].offset < members[j].offset })
+	f.b.WriteString(" {\n")
+	f.indent++
+	for _, m := range members {
+		f.emitCommentsBefore(m.offset)
+		m.write()
+	}
+	if tail != nil {
+		f.emitCommentsBefore(tail.ExprPos().StartByte)
+		f.writeIndent()
+		fmt.Fprintln(&f.b, formatExpr(tail))
+	}
+	f.emitCommentsBefore(end)
+	f.indent--
+	f.writeIndent()
+	f.b.WriteString("}\n")
 }
 
 func (f *formatter) formatFnDecl(x *FnDecl) {
@@ -367,20 +492,24 @@ func formatUses(uses []UsesDecl) string {
 }
 
 func (f *formatter) formatBlock(b *Block) {
-	if b == nil || (len(b.Stmts) == 0 && b.Tail == nil) {
+	hasComment := b != nil && f.file != nil && f.commentIdx < len(f.file.Comments) && f.file.Comments[f.commentIdx].Pos.StartByte < b.Pos.EndByte
+	if b == nil || (len(b.Stmts) == 0 && b.Tail == nil && !hasComment) {
 		f.b.WriteString("{}")
 		return
 	}
 	f.b.WriteString("{\n")
 	f.indent++
 	for _, st := range b.Stmts {
+		f.emitCommentsBefore(st.StmtPos().StartByte)
 		f.formatStmt(st)
 	}
 	if b.Tail != nil {
+		f.emitCommentsBefore(b.Tail.ExprPos().StartByte)
 		f.writeIndent()
 		f.b.WriteString(formatExpr(b.Tail))
 		f.b.WriteByte('\n')
 	}
+	f.emitCommentsBefore(b.Pos.EndByte)
 	f.indent--
 	f.writeIndent()
 	f.b.WriteByte('}')
@@ -389,6 +518,20 @@ func (f *formatter) formatBlock(b *Block) {
 func (f *formatter) formatStmt(st Stmt) {
 	f.writeIndent()
 	switch s := st.(type) {
+	case *AssertStmt:
+		if s.Negated {
+			f.b.WriteString("reject ")
+		} else {
+			f.b.WriteString("expect ")
+		}
+		f.b.WriteString(formatExpr(s.Expr))
+		if s.Matcher != nil {
+			f.b.WriteString(" matches " + formatExpr(s.Matcher))
+		} else if len(s.Pattern) != 0 {
+			f.b.WriteString(" matches ")
+			f.formatRow(s.Pattern)
+		}
+		f.b.WriteByte('\n')
 	case *LetStmt:
 		if s.IsVar || s.Mutable {
 			f.b.WriteString("var ")
