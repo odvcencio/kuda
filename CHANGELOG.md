@@ -52,6 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `@realtime(max_stack = 4KiB, alloc = 0)` before a function is verified by the self-hosted `kuda check`, `build`, `run`, `test` and `facts`. The function and everything that it can call must fit the stack, take no memory from an arena, make no blocking system call and use no channel, `par`, `alt`, network call or `os.exit`. The attribute used to be ignored, so a program that breaks its own promise used to build and now stops. See "Verify a realtime function" in `kudac/standalone/README.md`.
+  - The message names the function and the calls from it to the cause: `KD3405 mix is @realtime but can block in the system call write: mix -> log -> system.printText`. `KD8003` reports the stack in bytes, or a recursive call.
+  - `KD3406` reports an attribute that the compiler cannot verify, such as `@realtime(deadline = 2ms)` or `alloc = 4KiB`.
+  - Only `clock_gettime` and `getpid` are allowed as system calls. The README lists the 44 calls that are refused.
+  - The attribute changes no byte of a program that passes. It works for Linux on amd64 and arm64 and for macOS.
+  - The Go-based compiler does not read the arguments: `max_stack` sets no limit there, and it takes the stack limit from `@budget(stack = ...)`.
 - Generic functions in the self-hosted compiler infer their type arguments from struct parameters such as `Box<T>`, from references and slices of them, and from the type that the call must produce. Calls that passed a generic struct by value used to stop with `missing type argument`.
   - A type parameter can appear in no field, so `Pos<World>` and `Pos<View>` can be different types with one layout. See "Phantom type parameters" in section 5.1 of `docs/SPEC.md`.
   - Methods on generic structs can use the parameters of the receiver, as in `func (b: Box<T>) Get() -> T`.

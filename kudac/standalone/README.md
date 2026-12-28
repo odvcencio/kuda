@@ -228,7 +228,7 @@ These differences between `check` and `build` remain:
   `--pgo` comes from `build` only.
 - `build` can fail to write its output file.
 - `check` of a package without `func main` does not check `@assert_fact`.
-  `kuda facts` does.
+  `kuda facts` does. It does check `@realtime`.
 - A false `@assert_fact` is reported in the form of `build`, without the line
   `kudac: build failed`. `check --json` prints that line on standard error and
   the JSON object on standard output.
@@ -928,7 +928,8 @@ above. `fused` is checked by the compiler's front end, see `@prove_fused`.
   at its calls, so the assertion is about code that exists.
 
 `kuda facts` exits with status 0 if everything is true, 1 if an assertion is
-false and 2 if the command line is wrong or the package does not compile.
+false and 2 if the command line is wrong, the package does not compile or a
+function breaks its `@realtime` promise.
 
 ### Limits of this version
 
@@ -938,6 +939,160 @@ false and 2 if the command line is wrong or the package does not compile.
   calls were compared with the disassembled amd64 programs, and `loops` and
   `uses_arena` with the source. For arm64 only `code_bytes`, `frame_bytes`, the
   calls and the stack were compared with the program.
+
+## Verify a realtime function
+
+An audio callback or a control loop must return before a deadline. One print
+or one wait in a helper can make it late, and a test seldom shows that. Put
+`@realtime` before the function. `check`, `build`, `run`, `test` and `facts`
+then verify the function and everything that it can call:
+
+~~~kuda
+pkg audio
+
+struct Voice { gain: f32, clipped: usize }
+
+func (v: &mut Voice) Report() uses /io/stderr:wo {
+    eprintln("{} samples clipped", v.clipped)
+}
+func (v: &mut Voice) Render(out: []mut f32) {
+    for i in 0..out.len {
+        out[i] = out[i] * v.gain
+        if out[i] > 1.0 { out[i] = 1.0; v.clipped += 1 }
+    }
+}
+
+@realtime(max_stack = 1KiB, alloc = 0)
+func mix(v: &mut Voice, out: []mut f32) { v.Render(out) }
+
+func main() -> i32 uses /io/stderr:wo {
+    var v = Voice.{ gain: 2.0, clipped: 0 }
+    var out: [128]f32
+    for i in 0..out.len { out[i] = (i as f32) / 128.0 }
+    mix(&mut v, out[0..out.len])
+    v.Report()
+    return 0
+}
+~~~
+
+This program builds, because only `main` prints. Call `v.Report()` at the end
+of `Render` instead, add `uses /io/stderr:wo` to `Render` and `mix`, and the
+build stops with status 2:
+
+~~~text
+audio.kd:17 near 'mix': KD3405 mix is @realtime but can block in the system call write: mix -> Voice.Render -> Voice.Report -> system.printText
+~~~
+
+The message names the function with the attribute and the calls from it to the
+cause. The way follows the source, so it also shows functions that the compiler
+expands at their calls. The compiler stops at the first broken promise. A
+function of the package that you compile has no prefix, others have the name of
+their package.
+
+| Argument | Promise |
+|---|---|
+| `max_stack = 4KiB` | The deepest chain of calls that starts at the function needs at most this many bytes of stack, the function included. It is a whole number, alone or with `B`, `KiB`, `MiB`, `GiB`, `KB`, `MB` or `GB`. The measured value is `stack_bytes_max` of `kuda facts`. |
+| `alloc = 0` | No memory from an arena. The attribute promises this without the argument too. Only 0 is accepted. |
+
+Both arguments can be left out: `@realtime` and `@realtime()` verify every
+rule except the number of bytes. Put the attribute on the callback itself.
+Its helpers need none. A helper that has one is verified on its own as well.
+
+### What a realtime function cannot do
+
+| Refused | Message after `mix is @realtime but` |
+|---|---|
+| More stack than `max_stack` | KD8003 `needs 5128 bytes of stack, 5064 of them in render, and max_stack is 4096: mix -> render -> fill` |
+| A call that can come back to a function on the way, also with `@stack_bound` | KD8003 `reaches a recursive call, so its stack has no bound: mix -> walk -> walk` |
+| An `arena` block, also one of fixed size | KD3405 `takes memory from an arena: mix -> grow -> system.Region.alloc_zeroed` |
+| A system call that is not in the list below, such as `write` | KD3405 `can block in the system call write: ...` |
+| A send, a receive or a new channel | KD3405 `can block in a channel operation: ...` |
+| `par` | KD3405 `can block in par, which waits for its branches: ...` |
+| `alt`, whatever its arms | KD3405 `can block in alt: ...` |
+| `net.*` | KD3405 `can block in a network operation: ...` |
+| `os.exit` | KD3405 `can end the program with os.exit: ...` |
+| A function that declares `/fs`, `/net`, `/proc` or `/rand` after `uses`, even if it does not use it | KD3405 `declares /fs, and that access can block: ...` |
+
+A call counts wherever it stands in the source: in a `defer`, in an error path
+and in a branch that a condition never lets run.
+
+KD3406 means that the compiler cannot verify the attribute as you wrote it: an
+unknown argument, `alloc` with a value other than 0, a `max_stack` that is not
+a number of bytes, two attributes on one function, or an attribute on something
+that is not a function. The compiler never skips a promise that it cannot read.
+
+### Which system calls count as blocking
+
+Two system calls are allowed. Both read a number and return:
+
+| Allowed | Used by |
+|---|---|
+| `clock_gettime` | `clock.mono_ns`, `clock.wall_ns` |
+| `getpid` | `os.pid` |
+
+Every other system call counts as blocking, because it can wait for a device,
+another process or a lock in the kernel. These are the ones that the runtime
+of this compiler can make today:
+
+| Refused | Calls |
+|---|---|
+| Files | `open`, `close`, `read`, `write`, `writev`, `pread64`, `pwrite64`, `lseek`, `fstat`, `access`, `readlink`, `getdents64`, `mkdir`, `rename`, `unlink`, `ftruncate`, `fsync`, `dup2`, `pipe2`, `memfd_create` |
+| Processes and signals | `fork`, `execve`, `wait4`, `kill`, `exit_group` |
+| Network and events | `socket`, `bind`, `listen`, `accept4`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `poll`, `ppoll`, `eventfd2` |
+| Threads and waiting | `clone`, `futex`, `sched_getaffinity`, `restart_syscall` |
+
+A system call that a later version of the runtime adds is refused until
+someone adds it to the first list. The list is the function `neverWaits` in
+`kudac/standalone/realtime.kd`.
+
+On macOS the compiler does not record which system call the runtime makes. It
+refuses each function of the runtime that enters the kernel, with the text
+`can block in a system call of macOS`. `clock.mono_ns`, `clock.wall_ns` and
+`os.pid` are allowed as on Linux.
+
+### What the check does not prove
+
+- **Time.** The compiler does not count instructions. A loop without an end, a
+  loop that waits for an `atomic` value and a long computation pass.
+- **Failed checks.** An `assert`, an index check or a division check that fails
+  writes a message and ends the program. The check of a realtime function does
+  not count this, just as `system_calls` in the facts leaves it out. Look at
+  `checks` in `kuda facts` to see how many there are. The message needs up to
+  64 bytes of stack more.
+- **The machine.** Page faults, interrupts and the scheduler can stop any
+  program. The compiler sets no priority and locks no memory.
+- **Functions that nothing calls.** They have no code. A program prints
+  `note: @realtime is not verified for mix, because nothing calls it` for each
+  function of the package that you compile. `check` and `facts` of a package
+  without `main` compile all functions, so they verify all of them, except
+  generic functions without an instance.
+- **One file of a package.** `check file.kd` without a `main` in the file only
+  runs the checker. It prints a note. Check the directory.
+- **Builds with a tape.** `--tape` adds calls that record the run. The build
+  prints a note and skips the check. A tape build is for debugging.
+- **The editor.** `kuda lsp` and `kuda mcp` do not compile, so they do not
+  report a broken promise.
+
+`--instrument=counts` still refuses a program with `@realtime` (KD3402).
+
+The attribute adds no code. A program that passes has the same bytes as
+without it. The stack is that of the platform you build for, and frames on
+arm64 are often larger than on amd64: leave room if you build for both.
+
+The Go-based compiler verifies the calls of a `@realtime` function, with or
+without arguments, but it does not read the arguments. `max_stack` sets no
+limit there: it takes the stack limit from `@budget(stack = ...)`. A function
+with `@realtime(max_stack = 64B)` and a local array of 4 KiB builds there
+without a message, so verify the stack with this compiler. The Go-based
+compiler is stricter in one point: it refuses `assert`, `os.pid` and
+`clock.wall_ns`, which it does not know. It removes a `println` that stands
+directly in a `@realtime` function. This compiler refuses the function instead.
+
+Run the suite with the compiler to test:
+
+```sh
+./bin/kuda run scripts/test_kudac_realtime.kd -- ./bin/kuda
+```
 
 ## Record and replay a program
 
@@ -1509,6 +1664,7 @@ The build stops with a message that names the feature and the platform:
 | `par`, `chan`, `alt`, `net` in code that `main` can reach | `app/main.kd:4 near 'par': KD2415 not supported by the native compiler yet: par on darwin/arm64` |
 | `--seal`, `--tape`, `--instrument=counts` | `--seal is not supported on darwin/arm64` |
 | `--facts` and `kuda facts` | `--facts is not supported on darwin/arm64`. The system calls of a macOS program are not recorded, so its facts would be incomplete |
+| Names of system calls in a message about `@realtime` | `can block in a system call of macOS`. See "Verify a realtime function" |
 | `@assert_fact` on `system_calls` or `failure_calls` | `KD3404 @assert_fact: system_calls is not measured on darwin/arm64`. Assertions on the other facts are checked |
 
 `atomic` operations, `proc.run`, `proc.spawn`, `proc.exec`, files, standard
@@ -1740,7 +1896,7 @@ body in place of the call when all of this holds:
 - The body has no loop, `match`, `defer`, `par`, `fail`, `?`, `assert` or
   print call, and no parameter or local above 32 bytes.
 - The function is not generic and has no `@budget`, `@stack_bound`,
-  `@assert_fact` or disk limit.
+  `@assert_fact` or disk limit. A function with `@realtime` can be expanded.
 - The call is not in a `par` branch or a `defer` body.
 
 Expansions go at most five deep and add at most 2,400 tokens to a function.
@@ -2082,8 +2238,10 @@ These are the limits of the checker that a program is most likely to meet:
 
 The compiler then has limits for the whole program, with all imported
 packages: 1,048,576 tokens, 32,768 functions, 32,768 declarations, 4,194,304
-bytes of source and 16,777,216 bytes of machine code and data. Its message
-starts with `compiler capacity:` and also names the limit.
+bytes of source and 16,777,216 bytes of machine code and data. A program with
+`@realtime` can contain 131,071 calls, where a call inside an expanded
+function counts at each place where it is expanded. The message starts with
+`compiler capacity:` and also names the limit.
 
 These limits apply to the compiler too. A tree whose `kudac/standalone`
 package is larger than 262,144 bytes needs a compiler that already has the

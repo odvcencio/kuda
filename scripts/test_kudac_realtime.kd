@@ -1,0 +1,401 @@
+#!/usr/bin/env -S kuda run
+
+// `@realtime(max_stack = N, alloc = 0)`. Supply the standalone compiler. For
+// each rule one program keeps the promise and one breaks it. The message must
+// hold the code, the function and the calls from it to the cause. Each
+// program is compiled with an empty PATH.
+var pool: [4194304]u8
+var used: usize
+var image: [1048576]u8
+var output: [1048576]u8
+var outputSize: usize
+var compiler: str
+var folder: str
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a { pool[start + i] = c }
+    for i, c in b { pool[start + a.len + i] = c }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+func path(name: str) -> str { return cat(folder, cat("/", name)) }
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+func text() -> str { return output[0..outputSize].as_str() }
+func has(want: str) -> bool { return str.contains(text(), want) }
+
+func save(file: str, data: str) uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    assert(res.err == 0 && res.val == data.len)
+}
+// The bytes of folder/name, kept in pool.
+func load(name: str) -> str uses /fs:ro {
+    let file = fs.open_ro(path(name))
+    if file.err != 0 { return "" }
+    var n: usize = 0
+    while n < image.len {
+        let part = fs.pread(file.val, n as u64, image[n..image.len])
+        if part.err != 0 || part.val == 0 { break }
+        n += part.val
+    }
+    fs.close(file.val)
+    return cat(image[0..n].as_str(), "")
+}
+// Runs the compiler with an empty environment.
+func kuda(args: []str) -> i32 uses /proc:exec {
+    var all: [16]str
+    all[0] = "-i"
+    all[1] = "PATH="
+    all[2] = compiler
+    for i, a in args { all[3 + i] = a }
+    return run("/usr/bin/env", all[0..3 + args.len])
+}
+func build(option: str, target: str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(path("app"))
+    let args: [5]str = ["build", option, "-o", path("app"), target]
+    return kuda(args)
+}
+func compile(option: str, source: str) -> i32 uses /proc:exec, /fs:rw {
+    save(path("app.kd"), source)
+    return build(option, path("app.kd"))
+}
+
+func verdict(what: str, ok: bool) uses /io/stdout:wo, /io/stderr:wo {
+    if ok { println("PASS {}", what); return }
+    failed += 1
+    println("FAIL {}", what)
+    eprintln("output: [{}]", text())
+}
+
+// The one-based number of the first line of source that has want.
+func lineOf(source: str, want: str) -> str {
+    var n: usize = 1
+    var i: usize = 0
+    while i + want.len <= source.len && str.slice(source, i, i + want.len) != want {
+        if source[i] == 10 { n += 1 }
+        i += 1
+    }
+    var digits: [20]u8
+    var at = digits.len
+    while n > 0 { at -= 1; digits[at] = (48 + n % 10) as u8; n = n / 10 }
+    return cat(digits[at..digits.len].as_str(), "")
+}
+const Linux: str = "--platform=linux/amd64"
+
+func keeps(what: str, option: str, source: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let ok = compile(option, source) == 0 && outputSize == 0 && fs.exists(path("app"))
+    verdict(cat("keeps: ", what), ok)
+    used = mark
+}
+// The build must stop at the name of function fn with exactly this reason.
+func breaks(what: str, option: str, source: str, fn: str, reason: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let rc = compile(option, source)
+    let head = cat(path("app.kd"), cat(":", lineOf(source, cat(" ", fn))))
+    let want = cat(head, cat(cat(" near '", cat(fn, "': ")), cat(reason, "\n")))
+    verdict(cat("breaks: ", what), rc == 2 && text() == want && !fs.exists(path("app")))
+    if !has(want) { eprintln("expected: [{}]", want) }
+    used = mark
+}
+// One program for each verdict: the head, then the function `mix` with the
+// attribute, then a main that calls it.
+const Promise: str = "@realtime(max_stack = 4KiB, alloc = 0)\n"
+func program(head: str, mix: str, main: str) -> str {
+    return cat("pkg app\n", cat(head, cat(Promise, cat(mix, cat("\n", main)))))
+}
+const Main: str = "func main() -> i32 { return mix(3) as i32 }\n"
+
+func stack() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let head = """
+        func fill(b: []mut u8, n: usize) -> usize { for i in 0..b.len { b[i] = n as u8 } return b.len }
+        func render(n: usize) -> usize { var b: [5000]u8; return fill(b, n) + (b[n] as usize) }
+
+        """
+    let tail = "func mix(n: usize) -> usize { var t: usize = 0; for i in 0..n { t += render(i) } return t }\nfunc main() -> i32 { return (mix(3) & 1) as i32 }\n"
+    keeps("a stack below max_stack", Linux, cat("pkg app\n", cat(head, cat("@realtime(max_stack = 8KiB, alloc = 0)\n", tail))))
+    breaks("a stack above max_stack", Linux, cat("pkg app\n", cat(head, cat(Promise, tail))), "mix", "KD8003 mix is @realtime but needs 5128 bytes of stack, 5064 of them in render, and max_stack is 4096: mix -> render -> fill")
+    // The numbers are those of kuda facts, and the limit is exact.
+    keeps("a stack equal to max_stack", Linux, cat("pkg app\n", cat(head, cat("@realtime(max_stack = 5128B)\n", tail))))
+    breaks("a stack of one byte more", Linux, cat("pkg app\n", cat(head, cat("@realtime(max_stack = 5_127)\n", tail))), "mix", "KD8003 mix is @realtime but needs 5128 bytes of stack, 5064 of them in render, and max_stack is 5127: mix -> render -> fill")
+    // render keeps its own promise. The promise of its caller is smaller.
+    let both = cat("pkg app\nfunc fill(b: []mut u8, n: usize) -> usize { for i in 0..b.len { b[i] = n as u8 } return b.len }\n@realtime(max_stack = 6KiB)\nfunc render(n: usize) -> usize { var b: [5000]u8; return fill(b, n) + (b[n] as usize) }\n", "@realtime(max_stack = 1KiB)\nfunc mix(n: usize) -> usize { var t: usize = 0; for i in 0..n { t += render(i) } return t }\nfunc main() -> i32 { return (mix(3) & 1) as i32 }\n")
+    breaks("a callee that keeps a larger promise", Linux, both, "mix", "KD8003 mix is @realtime but needs 5128 bytes of stack, 5064 of them in render, and max_stack is 1024: mix -> render -> fill")
+    keeps("without max_stack any bounded stack", Linux, cat("pkg app\n", cat(head, cat("@realtime\n", tail))))
+    // Every call of mix is expanded, so the program has no code for it.
+    let small = "func mix(n: usize) -> usize { return render(n) + 1 }\nfunc main() -> i32 { return (mix(3) & 1) as i32 }\n"
+    breaks("a function that is expanded at its calls", Linux, cat("pkg app\n", cat(head, cat(Promise, small))), "mix", "KD8003 mix is @realtime but needs 5104 bytes of stack, 5064 of them in render, and max_stack is 4096: mix -> render -> fill")
+    keeps("a function that is expanded at its calls", Linux, cat("pkg app\n", cat(head, cat("@realtime(max_stack = 5104)\n", small))))
+}
+
+func recursion() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    keeps("a loop", Linux, program("func walk(n: usize) -> usize { var t: usize = 0; for i in 0..n { t += i } return t }\n", "func mix(n: usize) -> usize { return walk(n) }", Main))
+    let head = "func walk(n: usize) -> usize { if n == 0 { return 0 } return walk(n - 1) + 1 }\n"
+    breaks("a recursive callee", Linux, program(head, "func mix(n: usize) -> usize { return walk(n) }", Main), "mix", "KD8003 mix is @realtime but reaches a recursive call, so its stack has no bound: mix -> walk -> walk")
+    let pair = "func odd(n: usize) -> bool { if n == 0 { return false } return even(n - 1) }\nfunc even(n: usize) -> bool { if n == 0 { return true } return odd(n - 1) }\n"
+    breaks("two functions that call each other", Linux, cat("pkg app\n", cat(pair, cat("@realtime\nfunc mix(n: usize) -> usize { if even(n) { return 1 } return 0 }\n", Main))), "mix", "KD8003 mix is @realtime but reaches a recursive call, so its stack has no bound: mix -> even -> odd -> even")
+    breaks("@stack_bound", Linux, cat("pkg app\n@stack_bound(512B)\n", cat("@realtime(max_stack = 4KiB)\nfunc mix(n: usize) -> usize { if n == 0 { return 0 } return mix(n - 1) + 1 }\n", Main)), "mix", "KD8003 mix is @realtime but reaches a recursive call, so its stack has no bound: mix -> mix")
+}
+
+func memory() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    keeps("an array of its own", Linux, program("func grow(n: usize) -> usize { var b: [64]u8; b[n & 63] = 1; return b[1] as usize }\n", "func mix(n: usize) -> usize { return grow(n) }", Main))
+    let head = "func grow(n: usize) -> usize { arena a(64) { let b = a.alloc_zeroed(8); return b.len + n } return n }\n"
+    let mix = "func mix(n: usize) -> usize { var t: usize = 0; for i in 0..n { t += grow(i) } return t }"
+    breaks("memory from an arena", Linux, program(head, mix, Main), "mix", "KD3405 mix is @realtime but takes memory from an arena: mix -> grow -> system.Region.alloc_zeroed")
+    // The attribute without arguments promises the same.
+    breaks("an arena without alloc = 0", Linux, cat("pkg app\n@realtime\nfunc mix(n: usize) -> usize { arena a(64) { return n } return n }\n", Main), "mix", "KD3405 mix is @realtime but takes memory from an arena: mix")
+}
+
+func systemCalls() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let printing = "func main() -> i32 uses /io/stdout:wo { println(\"{}\", mix(3)); return 0 }\n"
+    keeps("a caller that prints", Linux, program("", "func mix(n: usize) -> usize { return n * 2 }", printing))
+    breaks("a print three calls deep", Linux, program("func write(n: usize) uses /io/stdout:wo { println(\"{}\", n) }\nfunc log(n: usize) uses /io/stdout:wo { if n > 1 { write(n) } }\nfunc voice(n: usize) -> usize uses /io/stdout:wo { log(n); return n }\n",
+        "func mix(n: usize) -> usize uses /io/stdout:wo { return voice(n) + voice(n + 1) }", printing), "mix", "KD3405 mix is @realtime but can block in the system call write: mix -> voice -> log -> write -> system.printText")
+    keeps("the clocks and the process number", Linux, program("", "func mix(n: u64) -> u64 uses /clock:ro { return clock.mono_ns() + (clock.wall_ns() as u64) + (os.pid() as u64) + n }", "func main() -> i32 uses /clock:ro { return (mix(3) & 1) as i32 }\n"))
+    breaks("os.exit", Linux, program("func stop(n: usize) { if n == 9 { os.exit(3) } }\n", "func mix(n: usize) -> usize { stop(n); return n }", Main), "mix", "KD3405 mix is @realtime but can end the program with os.exit: mix -> stop")
+    // Reading a slice needs no call. A failed check ends the program.
+    keeps("bounds checks, a division and an assert", Linux, program("", "func mix(n: usize) -> usize { let b = b\"abcd\"; assert(n < 4); return (b[n] as usize) / n }", Main))
+    let reading = "func main() -> i32 uses /fs:ro { return mix(3) }\n"
+    breaks("a file", Linux, program("func load(n: usize) -> i32 uses /fs:ro { let r = fs.open_ro(\"x\"); return r.err }\n", "func mix(n: usize) -> i32 uses /fs:ro { return load(n) }", reading), "mix", "KD3405 mix is @realtime but can block in the system call open: mix -> load -> system.fs_open_ro -> system.open")
+    // The declaration counts like the access, as in the Go-based compiler.
+    breaks("a declared access without a call", Linux, program("func load(n: usize) -> i32 uses /fs:ro { return n as i32 }\n", "func mix(n: usize) -> i32 { return load(n) }", reading), "mix", "KD3405 mix is @realtime but declares /fs, and that access can block: mix -> load")
+    breaks("a child process", Linux, program("", "func mix(n: usize) -> i32 uses /proc:exec { let a: [1]str = [\"x\"]; let r = proc.spawn(\"/bin/true\", a); return r.err }", "func main() -> i32 uses /proc:exec { return mix(3) }\n"), "mix", "KD3405 mix is @realtime but can block in the system call fork: mix -> system.proc_spawn")
+    breaks("the network", Linux, program("", "func mix(n: i32) -> i32 uses /net/tcp:rw { net.close(n); return n }", "func main() -> i32 uses /net/tcp:rw { return mix(99) }\n"), "mix", "KD3405 mix is @realtime but can block in a network operation: mix -> linuxrt.Close")
+}
+
+func concurrency() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    // Another part of the program can use these forms.
+    let channel = "func main() -> i32 { let c = chan<u64>(4); c <- mix(3); par { { c <- 1 } {} } return (<-c) as i32 }\n"
+    keeps("a program with par and a channel", Linux, program("", "func mix(n: u64) -> u64 { return n * 2 }", channel))
+    let passed = "func main() -> i32 { let c = chan<u64>(4); c <- 1; return mix(c, 3) as i32 }\n"
+    breaks("a send", Linux, program("func push(c: chan<u64>, n: u64) { c <- n }\n", "func mix(c: chan<u64>, n: u64) -> u64 { push(c, n); return n }", passed), "mix", "KD3405 mix is @realtime but can block in a channel operation: mix -> push")
+    breaks("a receive", Linux, program("", "func mix(c: chan<u64>, n: u64) -> u64 { return <-c }", passed), "mix", "KD3405 mix is @realtime but can block in a channel operation: mix")
+    // get and via are expanded, and still count as functions of their own.
+    breaks("a receive in an expanded function", Linux, program("func get(c: chan<u64>) -> u64 { return <-c }\nfunc via(c: chan<u64>, n: u64) -> u64 { return get(c) + n }\n", "func mix(c: chan<u64>, n: u64) -> u64 { return via(c, n) }", passed), "mix", "KD3405 mix is @realtime but can block in a channel operation: mix -> via -> get")
+    breaks("a new channel", Linux, program("", "func mix(n: u64) -> u64 { let c = chan<u64>(4); return n }", Main), "mix", "KD3405 mix is @realtime but can block in a channel operation: mix")
+    breaks("par", Linux, program("func half() {}\nfunc both() { par { half(); half() } }\n", "func mix(n: u64) -> u64 { both(); return n }", Main), "mix", "KD3405 mix is @realtime but can block in par, which waits for its branches: mix -> both")
+    breaks("alt", Linux, program("", "func mix(n: u64) -> u64 { alt { timeout(5ms) => {} } return n }", Main), "mix", "KD3405 mix is @realtime but can block in alt: mix")
+    keeps("an atomic operation", Linux, program("var seen: i64\n", "func mix(n: i64) -> i64 { return atomic.add_i64(&mut seen, n) }", Main))
+}
+
+func places() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let head = "struct Voice { gain: usize }\nfunc (v: &Voice) Trace() uses /io/stderr:wo { eprintln(\"{}\", v.gain) }\n"
+    let tail = "func main() -> i32 uses /io/stderr:wo { let v = Voice.{ gain: 2 }; v.Trace(); return v.Mix(3) as i32 }\n"
+    breaks("a call in defer", Linux, program("func stop() { os.exit(3) }\n", "func mix(n: usize) -> usize { defer stop(); return n }", Main), "mix", "KD3405 mix is @realtime but can end the program with os.exit: mix -> stop")
+    breaks("a method of a generic type", Linux, program("struct Box<T> { v: T }\nfunc (b: &Box<T>) Get() -> T { os.exit(1); return b.v }\n", "func mix(n: i32) -> i32 { let b: Box<i32> = Box.{ v: n }; return b.Get() }", Main), "mix", "KD3405 mix is @realtime but can end the program with os.exit: mix -> Box<i32>.Get")
+    keeps("a method", Linux, program(head, "func (v: &Voice) Mix(n: usize) -> usize { return n * v.gain }", tail))
+    breaks("a method", Linux, program(head, "func (v: &Voice) Mix(n: usize) -> usize uses /io/stderr:wo { v.Trace(); return n }", tail), "Mix", "KD3405 Voice.Mix is @realtime but can block in the system call write: Voice.Mix -> Voice.Trace -> system.printText")
+    breaks("one instance of a generic function", Linux, program("func show<T>(a: T) -> T uses /io/stdout:wo { println(\"x\"); return a }\n", "func mix<T>(a: T) -> T uses /io/stdout:wo { return show(a) }", "func main() -> i32 uses /io/stdout:wo { return mix(3i32) }\n"), "mix", "KD3405 mix<i32> is @realtime but can block in the system call write: mix<i32> -> show<i32> -> system.printText")
+    // a, b and mix are expanded, so the code of main calls deep. The message
+    // follows the source.
+    breaks("a way through expanded functions", Linux, program("func deep(n: usize) -> usize { var t: usize = 0; for i in 0..n { t += i; os.exit(3) } return t }\nfunc b(n: usize) -> usize { return deep(n) + 1 }\nfunc a(n: usize) -> usize { return b(n) + 1 }\n", "func mix(n: usize) -> usize { return a(n) + 1 }", Main), "mix", "KD3405 mix is @realtime but can end the program with os.exit: mix -> a -> b -> deep")
+
+    save(path("tree/kuda.toml"), "[package]\nname = \"app\"\nmodule = \"example.com/app\"\n")
+    save(path("tree/app/main.kd"), "pkg main\nimport \"example.com/app/dsp\"\n@realtime(max_stack = 4KiB, alloc = 0)\nfunc mix(n: usize) -> usize uses /io/stderr:wo { return dsp.Gain(n) }\nfunc main() -> i32 uses /io/stderr:wo { return mix(2) as i32 }\n")
+    save(path("tree/dsp/dsp.kd"), "pkg dsp\nfunc Gain(n: usize) -> usize { var t: usize = 0; for i in 0..n { t += i } return t }\n")
+    verdict("keeps: an imported package", build(Linux, path("tree/app")) == 0 && outputSize == 0)
+    save(path("tree/dsp/dsp.kd"), "pkg dsp\nfunc log(n: usize) uses /io/stderr:wo { eprintln(\"{}\", n) }\nfunc Gain(n: usize) -> usize uses /io/stderr:wo { log(n); return n }\n")
+    verdict("breaks: an imported package", build(Linux, path("tree/app")) == 2 && has("/tree/app/main.kd:4 near 'mix': KD3405 mix is @realtime but can block in the system call write: mix -> dsp.Gain -> dsp.log -> system.printText\n"))
+    save(path("tree/dsp/dsp.kd"), "pkg dsp\nfunc log(n: usize) uses /io/stderr:wo { eprintln(\"{}\", n) }\n@realtime\nfunc Gain(n: usize) -> usize uses /io/stderr:wo { log(n); return n }\n")
+    save(path("tree/app/main.kd"), "pkg main\nimport \"example.com/app/dsp\"\nfunc main() -> i32 uses /io/stderr:wo { return dsp.Gain(2) as i32 }\n")
+    verdict("breaks: a promise in an imported package", build(Linux, path("tree/app")) == 2 && has("/tree/dsp/dsp.kd:4 near 'Gain': KD3405 dsp.Gain is @realtime but can block in the system call write: dsp.Gain -> dsp.log -> system.printText\n"))
+}
+
+func arguments() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let good: [8]str = ["", "()", "(max_stack = 4096)", "(max_stack = 4KB)", "(max_stack = 1MiB, alloc = 0B)", "(alloc = 0)", "(alloc = 0, max_stack = 4_096B,)", "(max_stack = 1GiB)"]
+    for a in good { keeps(cat("@realtime", a), Linux, cat(cat("pkg app\n@realtime", a), cat("\nfunc mix(n: usize) -> usize { return n + 1 }\n", Main))) }
+    let bytes = "max_stack in @realtime takes a number of bytes, such as 4096 or 4KiB\n"
+    let bad: [28]str = ["max_stack = 4ms", bytes, "max_stack = 1.5", bytes, "max_stack = 0x100", bytes, "max_stack = Limit", bytes,
+        "max_stack = 99999999999999999999", bytes, "max_stack = 8589934592GiB", bytes, "max_stack = \"4KiB\"", bytes,
+        "alloc = 4KiB", "alloc in @realtime takes only 0: this compiler cannot bound another amount\n", "alloc = none", "alloc in @realtime takes only 0",
+        "deadline = 2ms", "this compiler does not verify deadline in @realtime. It verifies max_stack and alloc\n",
+        "max_stack = 4KiB, max_stack = 8KiB", "@realtime names max_stack twice\n", "max_stack", "expected an argument such as max_stack = 4KiB or alloc = 0 in @realtime\n",
+        "4KiB", "expected an argument such as", "max_stack == 4KiB", "expected an argument such as"]
+    for i in 0..bad.len / 2 {
+        let rc = compile(Linux, cat("pkg app\nconst Limit: usize = 4096\n@realtime(", cat(bad[2 * i], cat(")\nfunc mix(n: usize) -> usize { return n + 1 }\n", Main))))
+        verdict(cat("refuses @realtime(", cat(bad[2 * i], ")")), rc == 2 && has(cat("KD3406 ", bad[2 * i + 1])) && has("/app.kd:3 near ") && !fs.exists(path("app")))
+    }
+    let wrong: [3]str = ["struct Ring { head: u32 }", "const Size: usize = 4", "test \"x\" { assert(true) }"]
+    for w in wrong { verdict(cat("refuses @realtime before ", w), compile(Linux, cat("pkg app\n@realtime\n", cat(w, "\nfunc main() -> i32 { return 0 }\n"))) == 2 && has("/app.kd:2 near '@': KD3406 @realtime applies only to functions\n")) }
+    verdict("refuses two attributes", compile(Linux, cat("pkg app\n@realtime\n@realtime(max_stack = 1KiB)\nfunc mix(n: usize) -> usize { return n + 1 }\n", Main)) == 2 && has("/app.kd:3 near 'realtime': KD3406 more than one @realtime on a declaration\n"))
+}
+
+// Functions with and without code of their own, methods and a clock.
+const Bytes: str = """
+    struct Ring { data: [256]f32, head: usize, tail: usize }
+    func (r: &mut Ring) Push(x: f32) -> bool {
+        if r.head - r.tail == r.data.len { return false }
+        r.data[r.head % r.data.len] = x
+        r.head += 1
+        return true
+    }
+    #(max_stack = 512, alloc = 0)
+    func scale(x: f32, g: f32) -> f32 { return x * g }
+    func tone(x: f32) -> f32 { var t: f32 = 0.0; var i: usize = 0; while i < 4 { t = t + x; i += 1 } return t }
+    #(max_stack = 512B)
+    func shade(x: f32, g: f32) -> f32 { return scale(x, g) + scale(g, x) * tone(x) }
+    #(max_stack = 1KiB)
+    func render(r: &mut Ring, n: usize) -> usize { var k: usize = 0; for i in 0..n { if r.Push(shade(i as f32, 0.5)) { k += 1 } } return k }
+    #
+    func now() -> usize uses /clock:ro { return (clock.mono_ns() & 0) as usize }
+    func main() -> i32 uses /clock:ro, /io/stdout:wo {
+        var r: Ring
+        r.head = now()
+        println("{} {}", render(&mut r, 300), scale(2.0, 0.25))
+        return 0
+    }
+    """
+// The source with @realtime where Bytes has #, or with a comment there.
+func marked(mark: str) -> str {
+    var out = "pkg app\n"
+    var from: usize = 0
+    for i, c in Bytes {
+        if c != 35 { continue }
+        out = cat(out, cat(str.slice(Bytes, from, i), mark))
+        from = i + 1
+    }
+    return cat(out, str.slice(Bytes, from, Bytes.len))
+}
+func unchanged() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let platforms: [6]str = [Linux, "--platform=linux/arm64", "--platform=darwin/arm64", "--seal", "--proof-opt=off", "--facts"]
+    for option in platforms {
+        let mark = used
+        var ok = compile(option, marked("// ")) == 0 && outputSize == 0
+        let plain = load("app")
+        let facts = load("app.facts.json")
+        ok = ok && plain.len > 1000 && compile(option, marked("@realtime")) == 0 && outputSize == 0
+        verdict(cat("the attribute changes no byte with ", option), ok && load("app") == plain && load("app.facts.json") == facts)
+        used = mark
+    }
+    let nothing: [0]str
+    verdict("the program runs", compile(Linux, marked("@realtime")) == 0 && run(path("app"), nothing) == 0 && text() == "256 0.500000\n")
+}
+
+func platforms() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let arm = "--platform=linux/arm64"
+    let mac = "--platform=darwin/arm64"
+    let clocks = program("", "func mix(n: u64) -> u64 uses /clock:ro { return clock.mono_ns() + (clock.wall_ns() as u64) + (os.pid() as u64) + n }", "func main() -> i32 uses /clock:ro { return (mix(3) & 1) as i32 }\n")
+    let prints = program("func log(n: usize) uses /io/stdout:wo { println(\"{}\", n) }\n", "func mix(n: usize) -> usize uses /io/stdout:wo { log(n); return n }", "func main() -> i32 uses /io/stdout:wo { return mix(3) as i32 }\n")
+    let arena = program("func grow(n: usize) -> usize { arena a(64) { let b = a.alloc_zeroed(8); return b.len + n } return n }\n", "func mix(n: usize) -> usize { return grow(n) }", Main)
+    let deep = program("func render(n: usize) -> usize { var b: [5000]u8; for i in 0..b.len { b[i] = n as u8 } return b[n] as usize }\n", "func mix(n: usize) -> usize { return render(n) + 1 }", Main)
+    let exits = program("", "func mix(n: usize) -> usize { if n == 9 { os.exit(3) } return n }", Main)
+    let loads = program("func load(n: usize) -> i32 uses /fs:ro { let r = fs.open_ro(\"x\"); return r.err }\n", "func mix(n: usize) -> i32 uses /fs:ro { return load(n) }", "func main() -> i32 uses /fs:ro { return mix(3) }\n")
+    let both: [2]str = [arm, mac]
+    for p in both {
+        keeps(cat("clocks with ", p), p, clocks)
+        breaks(cat("an arena with ", p), p, arena, "mix", "KD3405 mix is @realtime but takes memory from an arena: mix -> grow -> system.Region.alloc_zeroed")
+        breaks(cat("a stack with ", p), p, deep, "mix", "KD8003 mix is @realtime but needs 5200 bytes of stack, 5104 of them in render, and max_stack is 4096: mix -> render")
+        breaks(cat("os.exit with ", p), p, exits, "mix", "KD3405 mix is @realtime but can end the program with os.exit: mix")
+    }
+    breaks("a print on linux/arm64", arm, prints, "mix", "KD3405 mix is @realtime but can block in the system call write: mix -> log -> system.printText")
+    breaks("a file on linux/arm64", arm, loads, "mix", "KD3405 mix is @realtime but can block in the system call open: mix -> load -> system.fs_open_ro -> system.open")
+    // The numbers of the calls of macOS are not recorded, so each one counts.
+    breaks("a print on macOS", mac, prints, "mix", "KD3405 mix is @realtime but can block in a system call of macOS: mix -> log -> system.printText")
+    breaks("a file on macOS", mac, loads, "mix", "KD3405 mix is @realtime but can block in a system call of macOS: mix -> load -> system.fs_open_ro -> system.open")
+}
+
+func commands() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let bad = program("func log(n: usize) uses /io/stdout:wo { println(\"{}\", n) }\n", "func mix(n: usize) -> usize uses /io/stdout:wo { log(n); return n }", "func main() -> i32 uses /io/stdout:wo { return mix(3) as i32 }\n")
+    let reason = "mix is @realtime but can block in the system call write: mix -> log -> system.printText\n"
+    let file = path("app.kd")
+    save(file, bad)
+    let check: [2]str = ["check", file]
+    verdict("check refuses what build refuses", kuda(check) == 1 && has("app.kd:4:6: KD3405 at byte ") && has(reason))
+    let json: [3]str = ["check", "--json", file]
+    verdict("check --json names the code", kuda(json) == 1 && has("\"stage\":\"build\"") && has("\"codes\":[\"KD3405\"]") && has("\"line\":4,\"column\":6"))
+    let start: [2]str = ["run", file]
+    verdict("run refuses it", kuda(start) == 2 && has(reason))
+    let facts: [2]str = ["facts", file]
+    verdict("facts prints its table and then refuses it", kuda(facts) == 2 && has("  app.mix  [write]\n") && has("functions=") && has(reason))
+
+    let lens: [3]str = ["facts", "--lens", file]
+    verdict("a broken promise does not take the lenses away", kuda(lens) == 0 && has("kuda-lens 1\n") && !has("KD3405"))
+
+    // A library has no main, so check compiles and verifies every function.
+    save(path("lib/lib.kd"), "pkg lib\n@realtime\nfunc Mix(n: usize) -> usize uses /io/stdout:wo { println(\"{}\", n); return n }\n")
+    let library: [2]str = ["check", path("lib")]
+    verdict("check of a library", kuda(library) == 1 && has("lib.kd:3:6: KD3405 at byte ") && has(": Mix is @realtime but can block in the system call write: Mix -> system.printText\n"))
+    let part: [2]str = ["check", path("lib/lib.kd")]
+    verdict("check of one file says that it verifies nothing", kuda(part) == 0 && has("note: @realtime is not verified in one file of a package: check the directory\n"))
+    let all: [3]str = ["facts", "--all", path("lib")]
+    verdict("facts of a library", kuda(all) == 2 && has("Mix is @realtime but can block"))
+
+    let test: [2]str = ["test", file]
+    save(file, cat(bad, "test \"mix\" { assert(mix(2) == 2) }\n"))
+    verdict("a test program is verified too", kuda(test) != 0 && has(reason) && !has("PASS"))
+    // Nothing calls mix, so there is no code to verify. Say so.
+    let idle = program("", "func mix(n: usize) -> usize { return n }", "func main() -> i32 { return 0 }\n")
+    verdict("a function that nothing calls gets a note", compile(Linux, idle) == 0 && text() == "note: @realtime is not verified for mix, because nothing calls it\n")
+    let good = program("", "func mix(n: usize) -> usize { return n }", Main)
+    verdict("a tape build gets a note", compile("--tape", good) == 0 && text() == "note: @realtime is not verified with --tape, which adds calls of its own\n")
+    verdict("counters are refused as before", compile("--instrument=counts", good) == 2 && has("KD3402 cannot instrument @realtime code\n"))
+}
+
+// With l1 to l4 expanded the frame of work is larger than its budget, so the
+// compiler emits the program again. The functions get other numbers then, and
+// what the first pass noted for a number must not count for another function.
+func secondPass() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+        @realtime
+        func l1(a: i64, b: i64, c: i64) -> i64 { return (a ^ b) * l2(a + b, b - c, c * a) }
+        func l2(a: i64, b: i64, c: i64) -> i64 { return (a & c) - l3(a * b, a | c, b) }
+        func l3(a: i64, b: i64, c: i64) -> i64 { return (c - b) ^ l4(a + 1, b * 3, c + a) }
+        func l4(a: i64, b: i64, c: i64) -> i64 { return (a ^ c) + l5(b * b, a + 5, c) }
+        func l5(a: i64, b: i64, c: i64) -> i64 { return (a - c) * (a ^ b) + c }
+        func deep(n: i64) -> i64 uses /fs:rw {
+            var t: [60]i64
+            for i in 0..60 { t[i] = n + (i as i64) }
+            var r: i64 = 0
+            for i in 0..60 { r = r * 3 + t[(i * 7) % 60] }
+            fs.unlink("x")
+            return r
+        }
+        @budget(stack = 4968)
+        func work(x: i64) -> i64 uses /fs:rw { return l1(x, x + 1, x + 2) + deep(x) }
+        func main() -> i32 uses /io/stdout:wo, /fs:rw { println(work(5)); return 0 }
+        """
+    save(path("app.kd"), source)
+    let facts: [4]str = ["facts", "--fn", "l1", path("app.kd")]
+    verdict("a program that is emitted twice", kuda(facts) == 0 && has("  main.l1  []\n") && !has("expanded"))
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_realtime path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-realtime.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let folders: [4]str = ["-p", path("tree/app"), path("tree/dsp"), path("lib")]
+    if run("/bin/mkdir", folders) != 0 { eprintln("FAIL creating folders: {}", text()); return 1 }
+    stack()
+    recursion()
+    memory()
+    systemCalls()
+    concurrency()
+    places()
+    arguments()
+    unchanged()
+    platforms()
+    commands()
+    secondPass()
+    let cleanup: [3]str = ["-rf", "--", folder]
+    let cleaned = run("/bin/rm", cleanup)
+    if failed != 0 { println("{} cases failed", failed) }
+    if cleaned != 0 || failed != 0 { return 1 }
+    return 0
+}
