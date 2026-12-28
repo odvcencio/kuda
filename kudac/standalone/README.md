@@ -43,6 +43,13 @@ driver takes positional paths, for example
 has different runtime and language coverage. The package compiler
 builds the compiler itself and DeltaDB on Linux/amd64.
 
+The checker, verifier and package build share two safety checks. KD3006
+compares literal arena capacities and nested parallel groups with the
+declared limits. KD3007 detects conflicting direct access to a captured
+name across branches, including mixed atomic and ordinary access. These
+checks do not establish race freedom through aliases or function calls.
+An arena with an unevaluated capacity fails a declared arena budget.
+
 ## Build DeltaDB
 
 Point `db` at a DeltaDB checkout. Its package directories and `kuda.toml`

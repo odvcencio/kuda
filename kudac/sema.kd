@@ -135,6 +135,11 @@ func sema_init_syms(blob: []u8) -> void {
     g_ssym_field_expr = ast_find_sym(blob, "field_expr")
     g_ssym_param_list = ast_find_sym(blob, "param_list")
     g_ssym_attr_arg = ast_find_sym(blob, "attr_arg")
+    safety_arena_sym = ast_find_sym(blob,"arena_stmt")
+    safety_par_sym = ast_find_sym(blob,"par_expr")
+    safety_var_sym = ast_find_sym(blob,"var_spec")
+    safety_assign_sym = ast_find_sym(blob,"assign_stmt")
+    safety_unary_sym = ast_find_sym(blob,"unary_expr")
     g_ssym_field_decl = ast_find_sym(blob, "field_decl")
     g_ssym_enum_variant = ast_find_sym(blob, "enum_variant")
     g_sema_syms_ready = 1u32
@@ -161,6 +166,7 @@ func sema_reset() -> void {
 
 func sema_push_diag(code: u32, sev: u32, byte_off: u32, decl_idx: u32) -> void {
     if g_sema_diag_count >= SEMA_MAX_DIAGS {
+        g_sema_overflow = true
         return
     }
     let idx: usize = g_sema_diag_count as usize
@@ -987,6 +993,7 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
 
         if cst_nd != 0 && k != AST_DECL_IMPORT {
             sema_check_types(src, di, cst_nd, decl_st)
+            if k == AST_DECL_FN { safety_function(src, di, cst_nd, decl_st) }
         }
         if k == AST_DECL_FN || k == AST_DECL_EXTERN {
             fn_chk = fn_chk + 1u32
@@ -1113,4 +1120,254 @@ func sema_diag_byte_at(i: u32) -> u32 {
 }
 func sema_sym_count() -> u32 {
     return g_sema_sym_count
+}
+
+// The same bounded pass runs in check, verify and the package compiler.
+// Retain spans into the parsed source so names compare without allocation.
+const SAFETY_MAX: u64 = 18446744073709551615u64
+var safety_arena_sym: u32
+var safety_par_sym: u32
+var safety_var_sym: u32
+var safety_assign_sym: u32
+var safety_unary_sym: u32
+var safety_has_arena: bool
+var safety_arena_limit: u64
+var safety_thread_limit: u64
+var safety_amount_valid: bool
+var safety_arena_before: [2048]u64
+var safety_local_before: [2048]usize
+var safety_bindings: [2048]ChildSpan
+var safety_bound: usize
+
+// Parse budget literals without allowing a wrapped product to pass a limit.
+func safety_amount(src: []u8, token: ChildSpan) -> u64 {
+    safety_amount_valid = false
+    var p = token.st
+    var base = 10u64
+    if token.en > p+2 && ast_src_eq(src,p,p+2,"0x") { base = 16u64; p = p+2 }
+    var value = 0u64
+    var digits = 0u32
+    while p < token.en {
+        let c = src[p]
+        if c == 95 { p = p+1; continue }
+        var v = 16u64
+        if c >= 48 && c <= 57 { v = (c-48) as u64 }
+        else if c >= 97 && c <= 102 { v = (c-87) as u64 }
+        else if c >= 65 && c <= 70 { v = (c-55) as u64 }
+        if v >= base { break }
+        if value > (SAFETY_MAX-v)/base { return 0 }
+        value = value*base+v
+        digits = digits+1
+        p = p+1
+    }
+    if digits == 0 { return 0 }
+    let suffix = src[p..token.en].as_str()
+    var scale = 1u64
+    if suffix == "KiB" { scale = 1024u64 }
+    else if suffix == "MiB" { scale = 1048576u64 }
+    else if suffix == "GiB" { scale = 1073741824u64 }
+    else if suffix != "" && suffix != "B" && suffix != "usize" && suffix != "isize" &&
+            suffix != "u8" && suffix != "u16" && suffix != "u32" && suffix != "u64" &&
+            suffix != "i8" && suffix != "i16" && suffix != "i32" && suffix != "i64" { return 0 }
+    if value > SAFETY_MAX/scale { return 0 }
+    safety_amount_valid = true
+    return value*scale
+}
+
+func safety_budget(src: []u8, di: u32) {
+    safety_has_arena = false
+    safety_arena_limit = SAFETY_MAX
+    safety_thread_limit = SAFETY_MAX
+    for i in 0..ast_attr_count[di] {
+        let ai = ast_attr_start[di]+i
+        if !ast_src_eq(src,attr_name_start[ai],attr_name_end[ai],"budget") { continue }
+        var seen = 0u32
+        walk_begin(attr_node[ai],attr_origin[ai])
+        while walk_next() {
+            if walk_leaving || (cst_sym[walk_node()] as u32) != g_ssym_attr_arg { continue }
+            seen = seen+1
+            let k = walk_child(0)
+            let op = walk_child(1)
+            let value = walk_child(2)
+            if value.sym == AST_SYM_NONE || !ast_src_eq(src,op.st,op.en,"=") {
+                sema_push_diag(3006,SEMA_SEV_ERROR,k.st,di)
+                continue
+            }
+            let amount = safety_amount(src,value)
+            let key = src[k.st..k.en].as_str()
+            if !safety_amount_valid || ((key == "threads" || key == "steps") && amount == 0) {
+                sema_push_diag(3006,SEMA_SEV_ERROR,k.st,di)
+            } else if key == "arena" { safety_arena_limit = amount; safety_has_arena = true }
+            else if key == "threads" { safety_thread_limit = amount }
+            else if key != "stack" && key != "alloc" && key != "disk_write" && key != "steps" {
+                sema_push_diag(3006,SEMA_SEV_ERROR,k.st,di)
+            }
+        }
+        if walk_overflow { g_sema_overflow = true }
+        if seen == 0 { sema_push_diag(3006,SEMA_SEV_ERROR,attr_start[ai],di) }
+    }
+}
+
+struct SafetyGroup {
+    depth: usize,
+    branch: usize,
+    branches: u64,
+    nested: u64,
+    outer: usize,
+    first: usize,
+}
+struct SafetyAccess {
+    name: ChildSpan,
+    branch: u64,
+    prior: u32,
+    current: u32,
+    reported: bool,
+}
+var safety_groups: [128]SafetyGroup
+var safety_accesses: [4096]SafetyAccess
+var safety_used: usize
+
+// A bit per kind lets a single branch both read and write a location.
+// Compare only with earlier branches. Atomic-only access is compatible.
+const SAFETY_READ: u32 = 1
+const SAFETY_WRITE: u32 = 2
+const SAFETY_ATOMIC: u32 = 4
+func safety_record(src: []u8, di: u32, group: usize, name: ChildSpan, mode: u32) {
+    let g = safety_groups[group]
+    var j = safety_bound
+    while j > g.outer {
+        j = j-1
+        let local = safety_bindings[j]
+        if ast_span_eq(src,name.st,name.en,local.st,local.en) { return }
+    }
+    for i in g.first..safety_used {
+        let old = safety_accesses[i].name
+        if !ast_span_eq(src,name.st,name.en,old.st,old.en) { continue }
+        if safety_accesses[i].branch != g.branches {
+            safety_accesses[i].prior = safety_accesses[i].prior | safety_accesses[i].current
+            safety_accesses[i].branch = g.branches
+            safety_accesses[i].current = 0
+        }
+        let other = safety_accesses[i].prior
+        let conflict = (mode == SAFETY_READ && (other & (SAFETY_WRITE|SAFETY_ATOMIC)) != 0) ||
+                       (mode == SAFETY_WRITE && other != 0) ||
+                       (mode == SAFETY_ATOMIC && (other & (SAFETY_READ|SAFETY_WRITE)) != 0)
+        if conflict && !safety_accesses[i].reported {
+            sema_push_diag(3007,SEMA_SEV_ERROR,name.st,di)
+            safety_accesses[i].reported = true
+        }
+        safety_accesses[i].current = safety_accesses[i].current | mode
+        return
+    }
+    if safety_used == safety_accesses.len { g_sema_overflow = true; return }
+    safety_accesses[safety_used] = SafetyAccess.{ name: name, branch: g.branches, prior: 0, current: mode, reported: false }
+    safety_used = safety_used+1
+}
+
+// Attribute a store through a projection to its captured base, never to
+// the field spelling or an index used to select an element.
+func safety_mode(src: []u8, st: u32, stop: usize) -> u32 {
+    var mode = SAFETY_READ
+    var address = false
+    var d = walk_depth
+    while d > stop {
+        d = d-1
+        let sym = cst_sym[g_ast_stk_nd[d]] as u32
+        if sym == safety_var_sym && walk_child_at(d,0).st == st { return 0 }
+        if sym == g_ssym_field_expr && walk_child_at(d,2).st == st { return 0 }
+        if sym == safety_assign_sym && walk_child_at(d,0).st == st { return SAFETY_WRITE }
+        if sym == safety_unary_sym {
+            let op = walk_child_at(d,0)
+            let next = walk_child_at(d,1)
+            if ast_src_eq(src,op.st,op.en,"&") {
+                if next.st == st { address = true }
+                if ast_src_eq(src,next.st,next.en,"mut") && walk_child_at(d,2).st == st {
+                    address = true
+                    mode = SAFETY_WRITE
+                }
+            }
+        }
+        if sym == g_ssym_call_expr {
+            let callee = walk_child_at(d,0)
+            if address && callee.en >= callee.st+7 && ast_src_eq(src,callee.st,callee.st+7,"atomic.") {
+                return SAFETY_ATOMIC
+            }
+            return mode
+        }
+    }
+    return mode
+}
+
+func safety_function(src: []u8, di: u32, nd: u32, off: u32) {
+    safety_budget(src,di)
+    var used = 0u64
+    var groups: usize = 0
+    safety_bound = 0
+    safety_used = 0
+    walk_begin(nd,off)
+    while walk_next() {
+        let d = walk_depth
+        let sym = cst_sym[walk_node()] as u32
+        if sym == g_sym_comment { continue }
+        let st = walk_start()
+        let en = st+cst_size[walk_node()]
+        if walk_leaving {
+            if sym == safety_arena_sym { used = safety_arena_before[d] }
+            if sym == g_sym_block { safety_bound = safety_local_before[d] }
+            if sym == safety_var_sym && groups != 0 {
+                if safety_bound == safety_bindings.len { g_sema_overflow = true; return }
+                safety_bindings[safety_bound] = walk_child(0)
+                safety_bound = safety_bound+1
+            }
+            if sym == safety_par_sym {
+                groups = groups-1
+                let done = safety_groups[groups]
+                let peak = done.branches+done.nested
+                if peak > safety_thread_limit { sema_push_diag(3006,SEMA_SEV_ERROR,st,di) }
+                let end = safety_used
+                safety_used = done.first
+                if groups > 0 {
+                    // Nested parallelism replaces one branch of the parent.
+                    if peak > 0 && peak-1 > safety_groups[groups-1].nested {
+                        safety_groups[groups-1].nested = peak-1
+                    }
+                    for i in done.first..end {
+                        let access = safety_accesses[i]
+                        let flags = access.prior | access.current
+                        if (flags & SAFETY_READ) != 0 { safety_record(src,di,groups-1,access.name,SAFETY_READ) }
+                        if (flags & SAFETY_WRITE) != 0 { safety_record(src,di,groups-1,access.name,SAFETY_WRITE) }
+                        if (flags & SAFETY_ATOMIC) != 0 { safety_record(src,di,groups-1,access.name,SAFETY_ATOMIC) }
+                    }
+                }
+            }
+            if groups > 0 && safety_groups[groups-1].branch == d { safety_groups[groups-1].branch = 0 }
+            continue
+        }
+        if sym == g_sym_block { safety_local_before[d] = safety_bound }
+        if sym == safety_arena_sym {
+            safety_arena_before[d] = used
+            if safety_has_arena {
+                let capacity = safety_amount(src,walk_child(3))
+                if !safety_amount_valid || capacity > safety_arena_limit-used {
+                    sema_push_diag(3006,SEMA_SEV_ERROR,st,di)
+                } else { used = used+capacity }
+            }
+        }
+        if groups > 0 && d > safety_groups[groups-1].depth+1 && safety_groups[groups-1].branch == 0 &&
+           ((cst_flags[walk_node()] as u32) & GTSV3_NODE_NAMED) != 0 && ((cst_flags[walk_node()] as u32) & GTSV3_NODE_VISIBLE) != 0 {
+            safety_groups[groups-1].branch = d
+            safety_groups[groups-1].branches = safety_groups[groups-1].branches+1
+        }
+        if sym == safety_par_sym {
+            if groups == safety_groups.len { g_sema_overflow = true; return }
+            safety_groups[groups] = SafetyGroup.{ depth: d, branch: 0, branches: 0, nested: 0, outer: safety_bound, first: safety_used }
+            groups = groups+1
+        } else if groups > 0 && sym == g_sym_identifier {
+            let mode = safety_mode(src,st,safety_groups[groups-1].depth)
+            if mode != 0 {
+                safety_record(src,di,groups-1,ChildSpan.{ sym: sym, st: st, en: en },mode)
+            }
+        }
+    }
+    if walk_overflow { g_sema_overflow = true }
 }
