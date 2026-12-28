@@ -1,10 +1,19 @@
 #!/usr/bin/env -S kuda run
 
-// Loops that handle 16 bytes per step on Linux/amd64: fill, copy, compare
-// and sum. Supply the standalone compiler. Each program is compiled with an
+// Loops with vector code on Linux/amd64 and macOS: fill, copy, compare and
+// sum. Supply the standalone compiler. Each program is compiled with an
 // empty PATH, with vector code and with --proof-opt=off, which handles one
 // element at a time. Both must print the same text and end with the same
-// status. A second build reports how many loops got vector code.
+// status. Further builds report how many loops got vector code, for this
+// machine and for macOS.
+//
+// With a folder as the second argument, the suite on Linux/amd64 also writes
+// what each program printed and its status to results.txt in that folder. On
+// a Mac it needs this folder. It then builds the programs there, runs them,
+// and compares each one with results.txt. It starts nothing but the compiler
+// and what that built. README.md has the steps.
+import std.crypto
+
 var pool: [4194304]u8
 var used: usize
 var output: [65536]u8
@@ -13,6 +22,14 @@ var compiler: str
 var folder: str
 var passed: usize
 var failed: usize
+// The platform to build for.
+var target: str = "linux/amd64"
+// The suite runs on a Mac.
+var mac: bool
+// The folder with results.txt, or empty, and what belongs in that file.
+var shared: str
+var results: [4194304]u8
+var resultsSize: usize
 
 func cat(a: str, b: str) -> str {
     let start = used
@@ -59,7 +76,12 @@ func build(source: str, first: str, second: str) -> i32 uses /proc:exec, /fs:rw 
     fs.unlink(out)
     let res = fs.write_file(src, source.bytes())
     if res.err != 0 || res.val != source.len { return -1 }
-    let args: [9]str = ["-i", "PATH=", compiler, "build", first, second, "-o", out, src]
+    let place = cat("--platform=", target)
+    if mac {
+        let direct: [7]str = ["build", place, first, second, "-o", out, src]
+        return run(compiler, direct)
+    }
+    let args: [10]str = ["-i", "PATH=", compiler, "build", place, first, second, "-o", out, src]
     return run("/usr/bin/env", args)
 }
 
@@ -80,6 +102,33 @@ func same(what: str, source: str, option: str, status: i32, last: str) -> bool u
     if build(source, option, "--simd=auto") != 0 { eprintln("{}: build with {} failed", what, option); return false }
     rc = run(path("program"), empty[..])
     if rc != status || said != text() { eprintln("{}: {} exit {} expected {} and [{}]", what, option, rc, status, said); return false }
+    return agreed(what, status)
+}
+// A failed check names the source with its folder, which differs.
+func withoutFolder(s: str) -> str {
+    let name = "/t.kd:"
+    for i in 0..s.len {
+        if i + name.len > s.len || s[i..i + name.len].as_str() != name { continue }
+        var line = i
+        while line > 0 && s[line - 1] != 10u8 { line -= 1 }
+        return cat(s[0..line].as_str(), s[i + 1..].as_str())
+    }
+    return cat(s, "")
+}
+// Note the last output and its status in results.txt, or find them there.
+func agreed(what: str, status: i32) -> bool uses /io/stderr:wo {
+    if shared == "" { return true }
+    let said = withoutFolder(text())
+    var entry = cat(cat("== ", what), cat("\nstatus ", cat(digits(status as usize), "\n")))
+    entry = cat(entry, cat(said, "\n"))
+    if mac {
+        if str.contains(results[0..resultsSize].as_str(), cat(entry, "== ")) { return true }
+        eprintln("{}: Linux/amd64 has another result than status {} and [{}]", what, status, said)
+        return false
+    }
+    assert(entry.len < results.len - resultsSize)
+    for i, c in entry { results[resultsSize + i] = c }
+    resultsSize += entry.len
     return true
 }
 // The number in "proof-opt: loops with vector code: N", or 999.
@@ -97,13 +146,25 @@ func loopsIn() -> usize {
 func counted(what: str, source: str, option: str, want: usize) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
     if build(source, "--proof-opt=count", option) != 0 { eprintln("{}: build with --proof-opt=count and {} failed", what, option); return false }
     let got = loopsIn()
-    if got != want { eprintln("{}: {} loops with vector code, expected {}", what, got, want) }
+    if got != want { eprintln("{}: {} loops with vector code for {}, expected {}", what, got, target, want) }
     return got == want
+}
+// The same for a program for another platform, which is not run.
+func countedFor(platform: str, what: str, source: str, option: str, want: usize) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let here = target
+    target = platform
+    let ok = counted(what, source, option, want)
+    target = here
+    return ok
+}
+// Want loops get vector code, here and on macOS.
+func everywhere(what: str, source: str, want: usize) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    return counted(what, source, "--simd=auto", want) && (mac || countedFor("darwin/arm64", what, source, "--simd=auto", want))
 }
 // The behaviour is that of the element loop, and want loops got vector code.
 func check(what: str, source: str, want: usize, status: i32, last: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let mark = used
-    let ok = same(what, source, "--proof-opt=on", status, last) && counted(what, source, "--simd=auto", want)
+    let ok = same(what, source, "--proof-opt=on", status, last) && everywhere(what, source, want)
     verdict(what, ok)
     used = mark
 }
@@ -120,7 +181,8 @@ func read(ty: str) -> str {
     return "(x as usize)"
 }
 // A program around loop, which is the body of work. Main is the text rest.
-// BOX is a struct with an array between two numbers.
+// BOX is a struct with an array between two numbers. Total is the ninth
+// scalar parameter, so no platform passes it in a register.
 func around(ty: str, loop: str, rest: str) -> str {
     return put(put(put(put(put("""
         pkg t
@@ -151,7 +213,7 @@ func around(ty: str, loop: str, rest: str) -> str {
             return d
         }
         func state(d: usize) -> usize { return digest(left[..], digest(right[..], digest(box.data[..], d * 31 + box.before + box.count + seen))) }
-        func work(first: []mut TYPE, second: []TYPE, n: usize, k: usize, c: TYPE, q: &mut Box, whole: &mut [160]TYPE, small: u32, mut total: usize) -> usize {
+        func work(first: []mut TYPE, second: []TYPE, n: usize, k: usize, c: TYPE, q: &mut Box, whole: &mut [160]TYPE, small: u32, a7: usize, a8: usize, mut total: usize) -> usize {
             var xs = first
             var ys = second
             var h: usize = 3
@@ -169,7 +231,7 @@ func lengths() -> str {
                 var h: usize = 0
                 for a in 0..18 {
                     reset()
-                    h = h * 31 + work(left[a..], right[17 - a..], n, a & 3, make(n * 8 + a), &mut box, &mut right, 5, 7)
+                    h = h * 31 + work(left[a..], right[17 - a..], n, a & 3, make(n * 8 + a), &mut box, &mut right, 5, 1, 2, 7)
                     h = state(h)
                 }
                 println("{} {}", n, h)
@@ -181,8 +243,8 @@ func lengths() -> str {
 // The same, where the source starts FAR elements after or before the target
 // in the same array.
 func overlap(after: bool, far: str) -> str {
-    var call = "work(left[a..], left[a + FAR..], n, 0, make(n), &mut box, &mut right, 0, 7)"
-    if !after { call = "work(left[a + FAR..], left[a..], n, 0, make(n), &mut box, &mut right, 0, 7)" }
+    var call = "work(left[a..], left[a + FAR..], n, 0, make(n), &mut box, &mut right, 0, 1, 2, 7)"
+    if !after { call = "work(left[a + FAR..], left[a..], n, 0, make(n), &mut box, &mut right, 0, 1, 2, 7)" }
     return put(put("""
         func main() -> i32 uses /io/stdout:wo {
             for n in 0..71 {
@@ -207,12 +269,12 @@ func different() -> str {
                 for a in 0..18 {
                     reset()
                     for z in 0..100 { right[17 - a + z] = left[a + z]; box.data[z] = left[a + z] }
-                    h = h * 31 + work(left[a..], right[17 - a..], n, 0, make(9), &mut box, &mut right, 0, 7)
+                    h = h * 31 + work(left[a..], right[17 - a..], n, 0, make(9), &mut box, &mut right, 0, 1, 2, 7)
                     for d in 0..n {
                         let kept = left[a + d]
                         left[a + d] = make(d * 8 + 300)
                         if left[a + d] == kept { left[a + d] = make(d * 8 + 308) }
-                        h = h * 31 + work(left[a..], right[17 - a..], n, 0, make(9), &mut box, &mut right, 0, 7)
+                        h = h * 31 + work(left[a..], right[17 - a..], n, 0, make(9), &mut box, &mut right, 0, 1, 2, 7)
                         left[a + d] = kept
                     }
                     h = state(h)
@@ -229,7 +291,7 @@ func once(first: str, second: str, n: str) -> str {
         func main() -> i32 uses /io/stdout:wo {
             reset()
             println("start {}", state(1))
-            println("{}", work(left[9..][0..FIRST], right[4..][0..SECOND], RANGE, 0, make(9), &mut box, &mut right, 0, 7))
+            println("{}", work(left[9..][0..FIRST], right[4..][0..SECOND], RANGE, 0, make(9), &mut box, &mut right, 0, 1, 2, 7))
             println("{}", state(2))
             return 0
         }
@@ -242,7 +304,7 @@ func types() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         check(cat("fill: every length and offset, ", ty), around(ty, "for i in 0..n { xs[i] = c }", lengths()), 1, 0, "")
         check(cat("copy: every length and offset, ", ty), around(ty, "for i in 0..n { xs[i] = ys[i] }", lengths()), 1, 0, "")
         check(cat("compare: every length, offset and position, ", ty), around(ty, "for i in 0..n { if xs[i] != ys[i] { return i } }", different()), 1, 0, "")
-        let far: [6]str = ["1", "7", "15", "16", "17", "33"]
+        let far: [10]str = ["1", "2", "4", "7", "15", "16", "17", "31", "32", "33"]
         for d in far {
             check(cat(cat("copy: overlap, the source is after the target by ", d), cat(", ", ty)), around(ty, "for i in 0..n { xs[i] = ys[i] }", overlap(true, d)), 1, 0, "")
             check(cat(cat("copy: overlap, the target is after the source by ", d), cat(", ", ty)), around(ty, "for i in 0..n { xs[i] = ys[i] }", overlap(false, d)), 1, 0, "")
@@ -254,6 +316,16 @@ func types() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     check("sum: an item loop, usize", around("usize", "for x in ys[0..n] { h = h + x }", lengths()), 1, 0, "")
 }
 
+// The four shapes among locals that need the registers more, so the index,
+// the limit or the total stay in memory.
+func memory(what: str, crowd: str, after: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    check(cat(what, ": sum"), around("u8", cat(crowd, cat("for i in 0..n { h += xs[i] as usize }", after)), lengths()), 1, 0, "")
+    check(cat(what, ": sum into a parameter"), around("u8", cat(crowd, cat("for i in 0..n { total += xs[i] as usize }", after)), lengths()), 1, 0, "")
+    check(cat(what, ": sum of an item loop"), around("usize", cat(crowd, cat("for x in xs[0..n] { total = total + x }", after)), lengths()), 1, 0, "")
+    check(cat(what, ": fill"), around("u8", cat(crowd, cat("for i in 0..n { xs[i + k] = c }", after)), lengths()), 1, 0, "")
+    check(cat(what, ": copy"), around("u8", cat(crowd, cat("for i in 0..n { xs[i + k] = ys[i] }", after)), lengths()), 1, 0, "")
+    check(cat(what, ": compare"), around("u8", cat(crowd, cat("for i in 0..n { if xs[i] != ys[i] { h += i; break } }", after)), different()), 1, 0, "")
+}
 // Other ways to write the four shapes.
 func forms() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let index: [14]str = ["i + k", "k + i", "i - k + 3", "i + 1", "SKIP + i", "i + SKIP - k + 1", "2 * k + i", "(k + i) + 1", "i + (3 - k)", "3 - (k - i)", "q.count + i", "(small as usize) + i", "i + q.data.len - 160", "i as usize"]
@@ -298,12 +370,18 @@ func forms() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     // the limit and the total stay in memory.
     let crowd = "var a: [9]usize\nvar b1 = n\nvar b2 = k\nvar b3 = n + 1\nvar b4 = n + 2\nvar b5 = n + 3\nvar b6 = n + 4\nvar b7 = n + 5\nvar b8 = n + 6\nfor t in 0..2 { for u in 0..2 { for v in 0..2 { for w in 0..2 { b1 += b2; b2 ^= b3; b3 += b4 * 3; b4 ^= b5; b5 += b6; b6 ^= b7; b7 += b8; b8 ^= b1 + b1; b1 += b3; b2 += b4; b5 += b7; b6 += b8 } } } }\n"
     let after = "\nh += b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8"
-    check("memory: sum", around("u8", cat(crowd, cat("for i in 0..n { h += xs[i] as usize }", after)), lengths()), 1, 0, "")
-    check("memory: sum into a parameter", around("u8", cat(crowd, cat("for i in 0..n { total += xs[i] as usize }", after)), lengths()), 1, 0, "")
-    check("memory: sum of an item loop", around("usize", cat(crowd, cat("for x in xs[0..n] { total = total + x }", after)), lengths()), 1, 0, "")
-    check("memory: fill", around("u8", cat(crowd, cat("for i in 0..n { xs[i + k] = c }", after)), lengths()), 1, 0, "")
-    check("memory: copy", around("u8", cat(crowd, cat("for i in 0..n { xs[i + k] = ys[i] }", after)), lengths()), 1, 0, "")
-    check("memory: compare", around("u8", cat(crowd, cat("for i in 0..n { if xs[i] != ys[i] { h += i; break } }", after)), different()), 1, 0, "")
+    memory("memory", crowd, after)
+    // macOS has twice as many registers for locals. The counters t and u live
+    // to the end of the function, so no register is free for the last loop.
+    var most = "var t: usize = 0\nvar u: usize = 0\n"
+    var turn = "while t < 4 { u = 0; while u < 4 { "
+    var rest = "\nh += t * 3 + u"
+    for b in 1..19 {
+        most = cat(most, put("var bNR = n + NR\n", "NR", digits(b)))
+        turn = cat(turn, put(put("bNR += bNEXT ^ NR; ", "NR", digits(b)), "NEXT", digits(b % 18 + 1)))
+        rest = cat(rest, cat(" + b", digits(b)))
+    }
+    memory("memory, 18 locals", cat(most, cat(turn, "u += 1 }\nt += 1 }\n")), rest)
     check("loops: one inside another", around("u8", "for turn in 0..3 { for i in turn..n { xs[i] = ys[i - turn] }\nh = h * 3 + turn }", lengths()), 1, 0, "")
     check("loops: a semicolon ends the statement", around("u8", "for i in 0..n { xs[i] = c; }", lengths()), 1, 0, "")
 }
@@ -334,8 +412,31 @@ func word(b: []u8, at: usize, n: usize) -> usize {
     for i in 0..n { v = v | ((b[at + i] as usize) << (8 * i)) }
     return v
 }
+// Where the variables of folder/program end, from its Mach-O header, or 0.
+// macOS maps __LINKEDIT, which can be read, right behind them. Move it away
+// and correct the hash of the header, so that the memory behind the variables
+// is not mapped. The load commands have fixed places, which
+// test_kudac_darwin.kd checks.
+var image: [262144]u8
+func apart() -> usize uses /fs:rw {
+    let file = fs.open_ro(path("program"))
+    if file.err != 0 { return 0 }
+    let got = fs.pread(file.val, 0 as u64, image[0..image.len])
+    fs.close(file.val)
+    if got.err != 0 || got.val < 4096 || got.val == image.len || image[264..269].as_str() != "__DAT" || image[496..506].as_str() != "__LINKEDIT" { return 0 }
+    let gap: usize = 1048576
+    let link = word(image, 512, 8) + gap
+    for i in 0..8 { image[512 + i] = (link >> (8 * i)) as u8 }
+    // The signature starts 16 bytes after __TEXT, and the first hash 120 bytes later.
+    let hash = word(image, 152, 8) + 136
+    if hash + 32 > got.val || !crypto.Sha256Into(image[0..4096], image[hash..hash + 32]) { return 0 }
+    let res = fs.write_file(path("program"), image[0..got.val])
+    if res.err != 0 || res.val != got.val { return 0 }
+    return word(image, 440, 8) + word(image, 448, 8)
+}
 // Where the writable memory of folder/program ends, from its ELF64 header, or 0.
-func memoryEnd() -> usize uses /fs:ro {
+func memoryEnd() -> usize uses /fs:rw {
+    if mac { return apart() }
     var head: [512]u8
     let file = fs.open_ro(path("program"))
     if file.err != 0 { return 0 }
@@ -372,15 +473,18 @@ func edge(what: str, loop: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stde
     let empty: [0]str = []
     var ok = build(atTheEnd(8192, loop), "--proof-opt=on", "--simd=auto") == 0
     // Lengthen `last` until the memory ends with a page.
-    let length = 8192 + (4096 - memoryEnd() % 4096) % 4096
+    var page: usize = 4096
+    if mac { page = 16384 }
+    let length = 8192 + (page - memoryEnd() % page) % page
     ok = ok && build(atTheEnd(length, loop), "--proof-opt=on", "--simd=auto") == 0
     let end = memoryEnd()
-    if !ok || end == 0 || end % 4096 != 0 { eprintln("{}: the memory of the program ends at {}, not at the end of a page", what, end); ok = false }
+    if !ok || end == 0 || end % page != 0 { eprintln("{}: the memory of the program ends at {}, not at the end of a page", what, end); ok = false }
     if ok {
         let rc = run(path("program"), empty[..])
         if rc != 70 || !str.ends_with(text(), ": index out of range\n") { eprintln("{}: exit {} expected 70 and the message of the index check", what, rc); ok = false }
+        ok = ok && agreed(what, rc)
     }
-    ok = ok && counted(what, atTheEnd(length, loop), "--simd=auto", 1)
+    ok = ok && everywhere(what, atTheEnd(length, loop), 1)
     verdict(what, ok)
     used = mark
 }
@@ -447,7 +551,9 @@ func others() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     check("element loop: a comparison of 2 bytes with 1", around("u16", "for i in 0..n { if xs[i] != bytes[i] { return i } }", lengths()), 0, 0, "")
     check("element loop: a sum into another variable", around("u8", "for i in 0..n { box.before += 0; seen = seen + (xs[i] as usize) }", lengths()), 0, 0, "")
     check("element loop: a comparison with a method", around("u8", "for i in 0..n { if xs[i] != ys.as_str()[i] { return i } }", lengths()), 0, 0, "")
-    check("element loop: a branch of par", around("u8", "par {\n{ for i in 0..70 { left[i] = 5 } }\n{ for i in 0..70 { right[i] = 6 } }\n}", lengths()), 0, 0, "")
+    if mac { return }
+    let branches = around("u8", "par {\n{ for i in 0..70 { left[i] = 5 } }\n{ for i in 0..70 { right[i] = 6 } }\n}", lengths())
+    verdict("element loop: a branch of par", same("a branch of par", branches, "--proof-opt=on", 0, "") && counted("a branch of par", branches, "--simd=auto", 0))
 }
 
 func budget(source: str, bytes: usize) -> str {
@@ -470,7 +576,17 @@ func builds() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var ok = same("--simd=scalar", source, "--simd=scalar", 0, "") && counted("--simd=scalar", source, "--simd=scalar", 0)
     verdict("build: --simd=scalar", ok)
     verdict("build: --proof-opt=off", counted("--proof-opt=off", source, "--proof-opt=off", 0))
-    ok = counted("--platform=linux/arm64", source, "--platform=linux/arm64", 999)
+    if mac { return }
+    verdict("build: --simd=scalar for macOS", countedFor("darwin/arm64", "--simd=scalar", source, "--simd=scalar", 0))
+    verdict("build: --proof-opt=off for macOS", countedFor("darwin/arm64", "--proof-opt=off", source, "--proof-opt=off", 0))
+    // The size that an assertion measures includes the vector code.
+    let small = "pkg t\nvar a: [99]u8\n@assert_fact(code_bytes <= 80)\nfunc clear(n: usize) { for i in 0..n { a[i] = 0 } }\nfunc main() -> i32 { clear(os.argc()); return 0 }\n"
+    ok = countedFor("darwin/arm64", "code_bytes", small, "--simd=scalar", 0)
+    target = "darwin/arm64"
+    ok = ok && build(small, "--proof-opt=on", "--simd=auto") != 0 && str.contains(text(), "code_bytes is ")
+    target = "linux/amd64"
+    verdict("build: code_bytes counts the vector code for macOS", ok)
+    ok = countedFor("linux/arm64", "--platform=linux/arm64", source, "--simd=auto", 999)
     verdict("build: --platform=linux/arm64 reports no vector code", ok)
 
     ok = same("--tape", source, "--proof-opt=on", 0, "")
@@ -504,12 +620,40 @@ func builds() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     used = mark
 }
 
+// The cases that a Mac can build, against results.txt.
+func onMac() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    folder = shared
+    target = "darwin/arm64"
+    let file = fs.open_ro(path("results.txt"))
+    if shared == "" || file.err != 0 { eprintln("a Mac needs the folder with the results.txt of Linux/amd64"); return 2 }
+    while resultsSize < results.len {
+        let part = fs.pread(file.val, resultsSize as u64, results[resultsSize..results.len])
+        if part.err != 0 || part.val == 0 { break }
+        resultsSize += part.val
+    }
+    fs.close(file.val)
+    types()
+    forms()
+    ends()
+    edges()
+    others()
+    builds()
+    println("{} passed, {} failed", passed, failed)
+    if failed != 0 { return 1 }
+    return 0
+}
+
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    if os.argc() != 2 {
-        eprintln("usage: test_kudac_vector path-to-compiler")
+    if os.argc() != 2 && os.argc() != 3 {
+        eprintln("usage: test_kudac_vector path-to-compiler [folder-of-results.txt]")
         return 2
     }
     compiler = os.argv(1)
+    if os.argc() == 3 { shared = os.argv(2) }
+    let ask: [1]str = ["version"]
+    if run(compiler, ask) != 0 { eprintln("FAIL starting the compiler"); return 1 }
+    mac = str.contains(text(), "darwin/arm64")
+    if mac { return onMac() }
     let mk: [3]str = ["-d", "-t", "kudac-vector.XXXXXXXX"]
     if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
         eprintln("FAIL creating temporary directory")
@@ -524,6 +668,11 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     builds()
     let cleanup: [3]str = ["-rf", "--", folder]
     if run("/bin/rm", cleanup) != 0 { return 1 }
+    if shared != "" {
+        for c in "== end\n" { results[resultsSize] = c; resultsSize += 1 }
+        let res = fs.write_file(cat(shared, "/results.txt"), results[0..resultsSize])
+        if res.err != 0 || res.val != resultsSize { eprintln("FAIL writing results.txt in {}", shared); return 1 }
+    }
     println("{} passed, {} failed", passed, failed)
     if failed != 0 { return 1 }
     return 0

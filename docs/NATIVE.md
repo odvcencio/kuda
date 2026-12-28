@@ -609,11 +609,14 @@ call cannot be a stop. See
 For Linux/amd64 this compiler passes scalar arguments in registers, expands very
 small functions at their calls, and leaves out an index or division check when
 it can prove that the check cannot fail. A loop that fills, copies, compares or
-sums bytes or integers handles 16 bytes per step. The proofs and the vector
-code are on by default. `--simd=scalar` leaves out the vector code, and
-`--proof-opt=off` keeps every check and every loop as written. In the full `kuda` CLI `--proof-opt` takes
-no value and is off by default. See
-[Speed of Linux/amd64 programs](../kudac/standalone/README.md#speed-of-linuxamd64-programs).
+sums bytes or integers handles 16 bytes per step. Programs for macOS on Apple
+Silicon get the same, with 32 bytes per step in some of these loops. The
+proofs and the vector code are on by default. `--simd=scalar` leaves out the
+vector code, and `--proof-opt=off` keeps every check and every loop as
+written. In the full `kuda` CLI `--proof-opt` takes no value and is off by
+default. See
+[Speed of Linux/amd64 programs](../kudac/standalone/README.md#speed-of-linuxamd64-programs)
+and [Speed of macOS programs](../kudac/standalone/README.md#speed-of-macos-programs).
 
 ## Use the Kuda-written compiler
 
@@ -804,8 +807,10 @@ preview, run the suites against the compiler you want to test.
 The capacity suite generates packages of up to 1.1 MB in a temporary
 folder. It takes about 15 seconds on an x86-64 desktop.
 The darwin suite builds programs for macOS and checks the files, but runs
-none of them on Linux. "Check a build on a Mac" in
-`kudac/standalone/README.md` runs its test programs on a Mac.
+none of them on Linux. The vector suite runs its programs on Linux/amd64 and
+counts the loops with vector code in the macOS build of each. "Check a build
+on a Mac" in `kudac/standalone/README.md` runs the programs of both suites on
+a Mac.
 The verdict suite runs `check` and `build` on about 250 small packages and programs
 and compares the code, the position and the reason. It takes about 5 seconds.
 The seal, tape, where, error, facts, realtime, codegen, vector and standard library suites need a Linux/amd64

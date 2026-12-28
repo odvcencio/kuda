@@ -826,7 +826,8 @@ process exit skips the report. The compiler rejects instrumentation of
 `@realtime` code with KD3402. The default `--instrument=none` emits no
 counters. Native package builds accept `--simd=auto`, the default, and
 `--simd=scalar`, which disables packed arithmetic on explicit vectors and
-the [loop optimizations](#loops-that-handle-16-bytes-per-step) on Linux/amd64.
+the [loop optimizations](#loops-that-handle-16-bytes-per-step) on Linux/amd64
+and macOS.
 
 ### Use vector values
 
@@ -1928,7 +1929,7 @@ The suite builds programs for macOS, reads their headers and load commands,
 and compares each page hash of the signature with the SHA-256 of the page. It
 also checks the size of the code, the frames and the number of checks of a few
 functions with `@assert_fact`. It runs none of the programs for macOS. It
-builds the ten programs of the next section for the machine that it runs on
+builds the eleven programs of the next section for the machine that it runs on
 and compares their output.
 
 ```sh
@@ -1955,9 +1956,36 @@ argument. The expected results are the same on Linux.
    ./suite-mac ./kuda-mac ./programs
    ```
 
-It prints ten `PASS` lines and exits with status 0. It starts only the
+It prints eleven `PASS` lines and exits with status 0. It starts only the
 compiler and the programs that it built. `programs` then holds their sources
 and binaries, and you can delete it.
+
+Next run the cases for
+[loops with vector code](#loops-that-handle-16-bytes-per-step). They cover
+every length from 0 to 70 at every start offset from 0 to 17, overlapping
+slices, ranges that end outside a slice, and slices that end where the memory
+of the program ends. The suite on Linux writes the output and the status of
+each program to a file, and the Mac must give the same.
+
+1. On Linux, build the suite for macOS, and run it with a new folder as the
+   second argument. It leaves the file `results.txt` there:
+
+   ```sh
+   ./bin/kuda build --platform=darwin/arm64 -o ./vector-mac scripts/test_kudac_vector.kd
+   mkdir ./vectors
+   ./bin/kuda run scripts/test_kudac_vector.kd -- ./bin/kuda ./vectors
+   ```
+
+2. Copy `vector-mac`, `kuda-mac` and the folder `vectors` to the Mac.
+3. On the Mac, run the suite with the compiler and the folder:
+
+   ```sh
+   ./vector-mac ./kuda-mac ./vectors
+   ```
+
+It ends with `399 passed, 0 failed` and status 0 after about two minutes.
+It starts only the compiler and the programs that it built. Linux runs 407
+cases, because eight of them need Linux, for example those for `--tape`.
 
 Then run these cases by hand. Start in the
 folder of the bundle or the checkout, with the three programs from the start
@@ -2009,9 +2037,8 @@ They need no flag:
 - It handles 16 bytes per step in a loop that fills, copies, compares or
   sums an array or slice.
 
-Output for macOS has the first four, see "Speed of macOS programs". It has
-no vector code. Output for Linux/arm64 has none of the five and still keeps
-every local on the stack.
+Output for macOS has all five, see "Speed of macOS programs". Output for
+Linux/arm64 has none of them and still keeps every local on the stack.
 
 The table shows the best of 15 runs, or of nine for the last line, on one
 Intel Core Ultra 9 285 host. Other work ran on the host at the same time.
@@ -2145,7 +2172,8 @@ works for macOS too and has no effect on Linux/arm64 output.
 
 ### Loops that handle 16 bytes per step
 
-These four loops handle 16 bytes per step instead of one element:
+In programs for Linux/amd64 and macOS these four loops handle 16 bytes per
+step instead of one element:
 
 ```kuda
 for i in 0..n { xs[i] = c }                                // fill
@@ -2188,16 +2216,20 @@ the program reaches the loop, the faster one does this:
    less than 16 bytes, it does nothing. It leaves out the elements that lie
    outside a slice.
 2. A copy compares the two addresses. If the target starts 1 to 15 bytes
-   after the source, it does nothing, because each step would read bytes that
-   it has yet to write. Every other overlap is safe.
+   after the source, or 1 to 31 bytes on macOS, it does nothing, because each
+   step would read bytes that it has yet to write. Every other overlap is
+   safe.
 3. It handles as many steps of 16 bytes as fit and moves `i` past them. A
-   comparison stops before the step that holds a difference.
+   comparison stops before the step that holds a difference. On macOS a fill,
+   a copy and a sum of 8-byte elements take 32 bytes per step, after one step
+   of 16 bytes if their number is odd.
 
 The usual loop then does the rest: the last elements, the element that
 differs, and an index check that fails, with the same message as before.
 
 The table shows the best of 15 runs with 1 MiB of `u8`, 400 rounds, on the
-host described above:
+Linux host described above. "Speed of macOS programs" has the numbers for a
+Mac.
 
 | Loop | One element at a time | 16 bytes per step | `gcc -O2` | `gcc -O2 -fno-tree-vectorize` |
 | --- | --- | --- | --- | --- |
@@ -2211,8 +2243,9 @@ where the processor has them, so with 16 KiB of data they take half the time
 of this code. A comparison of 40 bytes that differ in the first one takes
 about 1.5 ns longer than before.
 
-The code uses SSE2, which every x86-64 processor has. It adds 55 to 150 bytes
-for each loop. `--simd=scalar` leaves it out and keeps the proofs.
+The code uses SSE2, which every x86-64 processor has, or NEON, which every
+arm64 processor has. It adds 55 to 150 bytes for each loop on Linux/amd64 and
+56 to 160 bytes on macOS. `--simd=scalar` leaves it out and keeps the proofs.
 `--proof-opt=off` leaves out both. A program built with `--tape` or
 `--instrument=counts` also handles one element at a time, because a replay
 and a count refer to single iterations.
@@ -2273,14 +2306,15 @@ build, because `--instrument=counts` does not build for macOS. The form without
 
 ### Speed of macOS programs
 
-Programs for macOS on Apple Silicon use the first four methods of the list
-for Linux/amd64: registers for locals, registers for arguments with exact
-frames, proofs, and expansion. No flag is needed. The table shows the best of seven runs, or of five for the last line,
-on one Apple Silicon Mac with macOS 27.3.1 and Apple clang 21.0.0. The last
-column also used `-fno-vectorize -fno-slp-vectorize`. The last line compiles
-one version of the compiler's source on the Mac.
+Programs for macOS on Apple Silicon use all five methods of the list for
+Linux/amd64: registers for locals, registers for arguments with exact frames,
+proofs, expansion, and vector code. No flag is needed. The first table shows
+the effect of the first four. It has the best of seven runs, or of five for
+the last line, on one Apple Silicon Mac with macOS 27.3.1 and Apple clang
+21.0.0. The last column also used `-fno-vectorize -fno-slp-vectorize`. The
+last line compiles one version of the compiler's source on the Mac.
 
-| Program | Locals on the stack | Now | `cc -O0` | `cc -O2` | `cc -O2`, no vectors |
+| Program | Locals on the stack | First four | `cc -O0` | `cc -O2` | `cc -O2`, no vectors |
 | --- | --- | --- | --- | --- | --- |
 | Prime sieve | 653 ms | 105 ms | 211 ms | 67 ms | 87 ms |
 | Recursive Fibonacci | 266 ms | 37 ms | 134 ms | 64 ms | 66 ms |
@@ -2288,10 +2322,38 @@ one version of the compiler's source on the Mac.
 | Matrix multiplication | 124 ms | 19 ms | 35 ms | 12 ms | 16 ms |
 | The compiler compiling itself | 2,715 ms | 396 ms | | | |
 
-The compiler emits no vector instructions, which is part of the distance to
-`cc -O2` in the sieve and the matrix multiplication. Fibonacci is faster than
+The compiler for macOS is 4.0 MB instead of 6.37 MB. Fibonacci is faster than
 the C program because the compiler expands the function into itself five deep.
-The compiler for macOS is 3.96 MB instead of 6.37 MB.
+Vector code then takes the sieve from 100 ms to 83 ms, because the sieve fills
+an array of 4 million bytes, and changes the other four lines by less than 1%.
+
+[Vector code](#loops-that-handle-16-bytes-per-step) changes the four loops
+that have it. This table shows the best of 15 runs on the same Mac. Each
+program repeats its loop 400 times over 1 MiB, or 25,600 times over 16 KiB.
+The time includes the start of the program, about 2 ms:
+
+| Loop | Data | One element at a time | Now | `cc -O2` | `cc -O2`, no vectors |
+| --- | --- | --- | --- | --- | --- |
+| Fill, `u8` | 1 MiB | 95.1 ms | 5.3 ms | 4.8 ms | 4.7 ms |
+| Copy, `u8` | 1 MiB | 191.4 ms | 8.5 ms | 6.7 ms | 6.9 ms |
+| Compare, `u8` | 1 MiB | 200.3 ms | 9.2 ms | 10.2 ms | 97.9 ms |
+| Sum, `u8` | 1 MiB | 102.4 ms | 9.2 ms | 19.5 ms | 97.5 ms |
+| Sum, `usize` | 1 MiB | 13.9 ms | 7.8 ms | 5.2 ms | 13.8 ms |
+| Fill, `u8` | 16 KiB | 95.3 ms | 5.1 ms | 4.9 ms | 4.9 ms |
+| Copy, `u8` | 16 KiB | 142.0 ms | 5.6 ms | 5.5 ms | 5.3 ms |
+| Compare, `u8` | 16 KiB | 190.8 ms | 9.3 ms | 9.8 ms | 93.7 ms |
+| Sum, `u8` | 16 KiB | 97.0 ms | 8.4 ms | 19.4 ms | 95.3 ms |
+| Sum, `usize` | 16 KiB | 13.6 ms | 7.0 ms | 4.5 ms | 13.7 ms |
+
+The C compiler calls `memset` and `memcpy` for a fill and a copy. With 16
+bytes per step the sum of `usize` over 1 MiB took 13.6 ms, about as long as one
+element at a time, so it takes 32.
+
+Short loops: a copy of 16 bytes takes 2.6 ns instead of 6.6 ns, and a fill of
+64 bytes 2.8 ns instead of 17 ns. Below 16 bytes the time stays about the
+same, with up to 1 ns more. A comparison can lose time when the first
+difference is among the first 16 bytes: with 16 bytes that differ in the last
+one it takes 13.7 ns instead of 10 ns.
 
 What differs from Linux/amd64:
 

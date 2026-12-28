@@ -1,0 +1,109 @@
+pkg main
+
+// The steps of vector.kd for macOS. They use NEON, which every arm64
+// processor has.
+//
+//   x7, x6  the next bytes of the target or the left side, and of the source
+//   x2      elements to handle
+//   x0      the sum
+//   x1      scratch
+//   v0-v3   data
+//
+// No local lives in these registers, and a caller expects nothing in them.
+
+// Fill v0 with copies of the pending value.
+func armBroadcast(size: usize) {
+    if pend.kind == Number && pend.disp == 0 { drop(); arm(0x6f00e400); return } // movi v0.2d, #0
+    settle()
+    arm(0x4e000c00 | (size<<16)) // dup v0.16b, w0, or .8h, .4s and .2d
+}
+// Add a register to a local (k is 0) or subtract it (k is 5).
+func armAdjust(k: usize, local: Operand, by: usize) {
+    if local.kind == Held { armRegisters(k,local.base,local.base,by,true); return }
+    loadWord(ArmNumber,local)
+    armRegisters(k,ArmNumber,ArmNumber,by,true)
+    storeWord(ArmNumber,local)
+}
+// Fill, copy and a sum of 8 bytes take 32 bytes per step, which is up to twice
+// as fast on Apple Silicon as 16. With 1 MiB the other two gain 3% and 16%.
+func armPairs(v: VectorLoop) -> bool { return v.shape == FillShape || v.shape == CopyShape || (v.shape == SumShape && v.size == 8) }
+// One step: 16 bytes, or 32 if wide is set. A comparison leaves 0 in x1 if
+// there is no difference.
+func armStep(v: VectorLoop, wide: bool) {
+    if v.shape == FillShape {
+        if wide { arm(0xac8100e0) } // stp q0, q0, [x7], #32
+        else { arm(0x3c8104e0) } // str q0, [x7], #16
+    } else if v.shape == CopyShape {
+        if wide {
+            arm(0xacc104c0) // ldp q0, q1, [x6], #32
+            arm(0xac8104e0) // stp q0, q1, [x7], #32
+        } else {
+            arm(0x3cc104c0) // ldr q0, [x6], #16
+            arm(0x3c8104e0) // str q0, [x7], #16
+        }
+    } else if v.shape == CompareShape {
+        arm(0x3cc104c0) // ldr q0, [x6], #16
+        arm(0x3cc104e1) // ldr q1, [x7], #16
+        arm(0x6e211c00) // eor v0.16b, v0.16b, v1.16b
+        arm(0x6ea0a400) // umaxp v0.4s, v0.4s, v0.4s
+        arm(0x9e660001) // fmov x1, d0
+    } else if v.size == 1 {
+        arm(0x3cc104c0) // ldr q0, [x6], #16
+        arm(0x6e303800) // uaddlv h0, v0.16b
+        arm(0x1e260001) // fmov w1, s0
+        armRegisters(0,0,0,1,true)
+    } else {
+        if wide {
+            arm(0xacc108c0) // ldp q0, q2, [x6], #32
+            arm(0x4ee28463) // add v3.2d, v3.2d, v2.2d
+        } else { arm(0x3cc104c0) } // ldr q0, [x6], #16
+        arm(0x4ee08421) // add v1.2d, v1.2d, v0.2d
+    }
+}
+func armSteps(v: VectorLoop, index: Operand, step: usize) {
+    // Move the index past all steps. A comparison takes back those that it
+    // does not finish.
+    armAdjust(0,index,2)
+    if v.shape == SumShape {
+        if v.size == 1 { armNumber(0,0) }
+        else {
+            arm(0x6f00e401) // movi v1.2d, #0
+            arm(0x6f00e403) // movi v3.2d, #0
+        }
+    }
+    let pairs = armPairs(v)
+    var count = step
+    var differs: usize = 0
+    var rest: usize = 0
+    if pairs {
+        // An odd number of 16 bytes: do the first 16 alone.
+        armArith(4,1,2,constant(step),true)
+        armTest(1)
+        let even = jump(4)
+        armStep(v,false)
+        lessen(2,constant(step))
+        rest = jump(4)
+        here(even)
+        count = 2*step
+    }
+    let top = label()
+    armStep(v,pairs)
+    if v.shape == CompareShape { armTest(1); differs = jump(5) }
+    lessen(2,constant(count))
+    loopBack(5,top)
+    here(rest)
+    here(differs)
+    if v.shape == CompareShape { armAdjust(5,index,2) }
+    if v.shape == SumShape {
+        if v.size == 8 {
+            arm(0x4ee38421) // add v1.2d, v1.2d, v3.2d
+            arm(0x5ef1b821) // addp d1, v1.2d
+            arm(0x9e660020) // fmov x0, d1
+        }
+        localPlace(v.total)
+        let h = pend
+        pend.kind = Settled
+        place = false
+        armAdjust(0,reach(h,1),0)
+    }
+}

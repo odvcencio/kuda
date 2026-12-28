@@ -1,7 +1,7 @@
 pkg main
 
-// Loops that handle 16 bytes per step (Linux/amd64). This compiler knows
-// four shapes of a `for` loop whose body is one statement:
+// Loops that handle 16 bytes per step (Linux/amd64 and macOS). This compiler
+// knows four shapes of a `for` loop whose body is one statement:
 //
 //   fill     xs[i] = c
 //   copy     xs[i] = ys[i]
@@ -13,6 +13,10 @@ pkg main
 // past them. It stops before the first element that is outside a sequence or
 // that differs, so the element loop does the rest: the last elements, the
 // failing check with its message, and the body of the `if`.
+//
+// This file recognises the shapes, does everything before the first step and
+// emits the steps for amd64. arm64_vector.kd emits those for macOS. Some of
+// them take 32 bytes.
 //
 // Nothing here can stop the program. What it evaluates, the first iteration
 // would evaluate too, in the same order. A store to an element cannot change
@@ -151,7 +155,7 @@ func brief(first: Operand, limit: Operand) -> bool {
 func vectorShape(index: usize, item: usize, over: usize) -> VectorLoop {
     let plain: VectorLoop
     // Counts and stops of a replay belong to single iterations.
-    if arm64 || !vectors || !proofs || counting || tapeFrames || insideBranch || deferring != 0 { return plain }
+    if stacked || !vectors || !proofs || counting || tapeFrames || insideBranch || deferring != 0 { return plain }
     let from = pos+1
     var end = tokens[pos].mate
     if mark(end-1) == ";" { end = end-1 }
@@ -218,6 +222,8 @@ var vectorOut: usize
 // The end of a sequence can leave less than one step in rdx.
 var shortened: bool
 func elementLoop(cond: usize) { vectorOut = joined(jump(cond),vectorOut) }
+// Subtract m from a register and set the flags for the comparison of the two.
+func lessen(reg: usize, m: Operand) { if arm64 { armArith(ArmSubs,reg,reg,m,true) } else { arith(5,reg,m,true) } }
 // The 16 bytes of the current step, counted from the address in register base.
 func stepAt(base: usize, size: usize) -> Operand { return Operand.{ kind: Memory, base: base+1, index: 1, scale: power(size) } }
 
@@ -236,17 +242,19 @@ func streamAddress(s: Stream, r: usize, start: Operand) {
     let m = addressed(0)
     if !proven {
         shortened = true
-        if view(t) { memory(0x8b,1,true,shifted(m,8)) } else { immediate(1,types[t].length) }
-        registers(0x2b,1,r,true)
+        if view(t) { loadWord(1,shifted(m,8)) } else { immediate(1,types[t].length) }
+        lessen(1,inRegister(r))
         elementLoop(6)
-        registers(0x3b,1,2,true)
-        registers(0x0f42,2,1,true)
+        arith(7,1,inRegister(2),true)
+        if arm64 { arm(0x9a823022) } // csel x2, x1, x2, lo
+        else { registers(0x0f42,2,1,true) }
     }
-    if view(t) { memory(0x8b,0,true,m) } else { loadAddress(0,m) }
-    memory(0x8d,r,true,Operand.{ kind: Memory, base: 1, index: r+1, scale: power(types[s.elem].size) })
+    if view(t) { loadWord(0,m) } else { loadAddress(0,m) }
+    loadAddress(r,Operand.{ kind: Memory, base: 1, index: r+1, scale: power(types[s.elem].size) })
 }
 // Fill xmm0 with copies of the pending value.
 func broadcast(size: usize) {
+    if arm64 { armBroadcast(size); return }
     if pend.kind == Number && pend.disp == 0 { drop(); raw(b"\x0f\x57\xc0"); return }
     settle()
     if size == 8 { raw(b"\x66\x48\x0f\x6e\xc0\x66\x0f\x6c\xc0"); return }
@@ -260,7 +268,8 @@ func broadcast(size: usize) {
 // first element of `for x in s`.
 //
 // rdx: elements to handle, rax: elements handled, rdi and rsi: the first
-// elements, rcx: scratch, xmm0 to xmm2: data.
+// elements, rcx: scratch, xmm0 to xmm2: data. On macOS x2, x0, x7, x6 and x1
+// stand for these registers until the steps begin, see arm64_vector.kd.
 func vectorSteps(v: VectorLoop, index: Operand, first: Operand, limit: Operand, start: Operand) {
     let body = pos
     let step = StepBytes/v.size
@@ -268,7 +277,7 @@ func vectorSteps(v: VectorLoop, index: Operand, first: Operand, limit: Operand, 
     shortened = false
     let zero = first.kind == Number && first.disp == 0
     fetch(2,limit)
-    if !zero { arith(5,2,index,true); elementLoop(6) }
+    if !zero { lessen(2,index); elementLoop(6) }
     if !zero || limit.kind != Number {
         arith(7,2,constant(more(step as i64,LeastCount as i64) as usize),true)
         elementLoop(2)
@@ -283,13 +292,22 @@ func vectorSteps(v: VectorLoop, index: Operand, first: Operand, limit: Operand, 
         // A target that starts inside the first step of the source would
         // read elements that this step has not written yet.
         move(0,7,U64)
-        registers(0x2b,0,6,true)
+        var reads = StepBytes
+        if arm64 { reads = 2*StepBytes }
+        lessen(0,inRegister(6))
         arith(5,0,constant(1),true)
-        arith(7,0,constant(StepBytes-1),true)
+        arith(7,0,constant(reads-1),true)
         elementLoop(2)
     }
     arith(4,2,constant(0-step),true)
-    if shortened { elementLoop(4) }
+    if shortened { if arm64 { armTest(2) } elementLoop(4) }
+    if arm64 { armSteps(v,index,step) } else { sseSteps(v,index,step) }
+    here(vectorOut)
+    pos = body
+    checkTally.loops = checkTally.loops+1
+}
+// The steps for amd64, in the registers that vectorSteps names.
+func sseSteps(v: VectorLoop, index: Operand, step: usize) {
     if v.shape == SumShape { raw(b"\x0f\x57\xc9\x0f\x57\xd2") }
     registers(0x33,0,0,false)
     let top = label()
@@ -317,7 +335,4 @@ func vectorSteps(v: VectorLoop, index: Operand, first: Operand, limit: Operand, 
         place = false
         if h.kind == Held { registers(3,h.base,0,true) } else { memory(1,0,true,reach(h,1)) }
     }
-    here(vectorOut)
-    pos = body
-    checkTally.loops = checkTally.loops+1
 }
