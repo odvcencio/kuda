@@ -173,6 +173,31 @@ They cannot contain a slice into a function's storage. The Kuda-written
 compiler reserves up to 1 MiB for globals in these targets, rounding each
 variable's size up to a multiple of eight bytes.
 
+### Inspect a model directory
+
+Use the native compiler to list sections before loading a model.
+
+```sh
+./bin/kudac mll-dir < model.mll
+```
+
+The JSON lists the profile, declared file size and each section's tag,
+byte offset, size, flags and schema version. For example, an Eos language
+model can store its decoder in `XPLM`. A BERT package can have `XPBT`
+and `XPBW` sections. Use the Eos loader to validate and run the model.
+
+The native command reads up to 65,560 bytes from standard input, enough
+for a 24-byte header and 1,024 entries. It accepts a directory prefix
+without the model body. `payload_verified` is always false. The command
+checks directory bounds against the declared size, so it cannot detect
+missing model bytes, bad digests or invalid tensor data.
+
+The reader accepts MLL v1 files compatible with reader 1.0 and profiles
+1 through 3. It checks for 1 to 1,024 unique tags, non-overlapping ranges
+and inline, uncompressed sections. Tags must contain printable ASCII
+without double quotes or backslashes. An invalid directory produces an
+error on standard error and exits with status 1.
+
 ### Rebuild the Kuda-written compiler
 
 ```sh

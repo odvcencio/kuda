@@ -1,5 +1,7 @@
 # Eos-over-Kuda (`dsl/eos/`) & TurboQuant (`std/turboquant`, `x/turboquant.kd`)
 
+> This page describes the retired `dsl/eos` integration. For the current MLL directory command, see the [native compiler guide](NATIVE.md#inspect-a-model-directory).
+
 Kuda (`δ&`) unifies **Eos** (`.eos` inference-first GPU tensor/MoE/quantization DSL) and **TurboQuant** (`arXiv 2504.19874` optimal vector/KV-cache quantization) directly on one zero-GC IR — compiling across CUDA PTX, Apple Silicon Metal 4, Vulkan 1.3 SPIR-V, WebGPU WGSL, Elio WebGL2 Gather, `ftlc -O3` native CPU, `CGO_ENABLED=0` GoPkg Plan 9 `.s` AVX2, and freestanding browser WASM32.
 
 ---

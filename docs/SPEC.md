@@ -1168,7 +1168,7 @@ enum TxState : u8 {
 - **Zero-Alloc Synthesized Helpers (`frontend/`, `check/`)**: `<E>_initial() -> <E>`, `<E>_state_count() -> u32`, `<E>_is_terminal(s: <E>) -> bool`, `<E>_can_transition(from, to) -> bool`, and `<E>_transition(from, to) -> !<E>` (`Fail(1)` / `EPERM` on illegal edge). Live C23 `TxState` + `ConnState` test: **`896 B` static ELF**, **`allocates: null`**.
 - **Canonical Metadata & Formal Verification (`verify/fsm.go`)**: Encodes `fsm(initial=...;terminal=...;edges=...)` on `ir.EnumDef.Derives`. `VerifyFSM`/`VerifyFSMs` checks BFS reachability, dead-end freedom, non-absorbing terminals, Tarjan-SCC livelock trap detection (`TrapSCCs`), and `ExploreModel` + `CheckLiveness` (`FairnessStrong`), exporting TLC-ready `.tla`/`.cfg` (`EmitFSMTLA`), CST-validated Lean 4 `.lean` (`EmitFSMLean`, `0` errors), and Mermaid `stateDiagram-v2` (`EmitFSMMermaid`).
 
-For Eos-over-Kuda (`dsl/eos/`, `19/19` real `.eos` corpus, 6 unified targets) and TurboQuant (`std/turboquant` + `x/turboquant.kd`), see [`EOS_AND_TURBOQUANT.md`](EOS_AND_TURBOQUANT.md) and `examples/{fsm_tx.kd,score.eos}`.
+For MLL directory inspection, see the [native compiler guide](NATIVE.md#inspect-a-model-directory).
 
 ---
 
@@ -1222,7 +1222,7 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 | `kuda dev\|serve <file.kdm\|dir> [--addr host:port] [--no-verify]` | Live `.kdm` HTTP/SSE server (`devserver/`) with per-request Nonce CSP L3, `/_kuda/proof.json`, `/webmcp.json`, hot reload (`dev`), and fail-closed `409 Conflict` / `KD6008` overlay (see [`KUDA_MARKUP.md`](KUDA_MARKUP.md)) |
 | `kuda scene-render [--backend=auto\|vulkan\|browser\|mock] [-o frame.ppm]` | Renders standalone `scene3d` (`0` `std/web` dependency) directly on native GPU (Vulkan 1.3 SPIR-V / Metal MSL, `CGO_ENABLED=0`, zero WebView) or emits its browser WebGPU/WebGL2 bundle |
 | `kuda verify [--emit-tla <dir>] [--emit-lean <dir>] <file.kd\|file.kdm>` | Runs Tier 1 static contracts + `rfork` attenuation + `VerifyConcurrency` deadlock + `VerifyResourceBudgets` + `VerifyFSMs` + Tier 2 `memfs`/`simclock` model checker (`.kd`), or `.kdm` reactive DAG (`KD6007`) + BFS safety + Tarjan-SCC `FairnessWeak` liveness (`KD6008`) + TLA+/Lean 4 export + `.kdmproof.json` (see [`VERIFICATION.md`](VERIFICATION.md), [`KUDA_MARKUP.md`](KUDA_MARKUP.md), [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md)) |
-| `kuda eos <verify\|compile> <file.eos> [--vram-budget N] [--out-dir dir] [--json]` | Verifies shapes/quant/MoE/VRAM + Lean 4 theorems, or compiles `.eos` across PTX `sm_120`, Metal 4 MSL, Vulkan 1.3 SPIR-V, WGSL, Elio Gather, native ELF/GoPkg, WASM32, and `.mll.receipt.json` (see [`EOS_AND_TURBOQUANT.md`](EOS_AND_TURBOQUANT.md)) |
+| `kudac mll-dir < model.mll` | Lists the MLL section directory as JSON from a bounded prefix on standard input. The payload is unverified. |
 | `kuda arb <compile\|verify\|eval> <file.arb>` | Compiles `.arb` policies to native/gopkg/wasm32 or proves TLA+ quiescence & Lean 4 contradiction-freedom (see [`ARBITER_DSL.md`](ARBITER_DSL.md)) |
 | `kuda bootstrap [--json] [--keep-dir <dir>]` | Runs Stage 0->1->2->3 self-hosting cryptographic fixed-point check + novel `.kd` compile (see [`SELF_HOSTING.md`](SELF_HOSTING.md)) |
 | `kuda port cobol\|fortran <src>` | Generates idiomatic `.kd`, `.port-receipt.json` hazard map + Lean 4 conservation proofs, and differential oracle |

@@ -3,6 +3,7 @@ pkg kudac
 // The native command driver is linked separately from the bootstrap driver.
 func cli_usage() -> i32 uses /io/stderr:wo {
     eprintln("usage: kudac (check|lint|verify|doc) [--json] <file.kd> [blob.gtsv3raw]")
+    eprintln("       kudac mll-dir < model.mll")
     eprintln("       kudac fmt [--check] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac test [--emit-harness] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac build [--target=bin|wasm32|gopkg|native] [--platform=os/arch] <in.kd> <output> [blob.gtsv3raw]")
@@ -692,10 +693,81 @@ func cli_ends_with_toml(path: str) -> bool {
     return tail == ".toml"
 }
 
+// MLL v1 has a 24-byte header and 64-byte directory entries. Only
+// inspect the prefix. Model bytes and digest verification stay with
+// the loader, even when a small file fits in the inspection arena.
+func mll_u64(data: []u8, at: u32) -> u64 {
+    let low: u64 = rd_u32_le(data, at) as u64
+    let high: u64 = rd_u32_le(data, at + 4) as u64
+    return low | (high << 32u64)
+}
+
+func mll_directory_error(data: []u8) -> str {
+    if data.len < 24usize || rd_u32_le(data, 0) != 0x004c4c4du32 { return "expected MLL header" }
+    if data[5] != 1u8 || data[20] != 0u8 { return "requires MLL v1.0 reader compatibility" }
+    if data[6] < 1u8 || data[6] > 3u8 { return "unknown MLL profile" }
+    let size = mll_u64(data, 8)
+    let count = rd_u32_le(data, 16)
+    if count == 0 || count > 1024 { return "expected 1 to 1024 MLL sections" }
+    let end: u32 = 24 + 64 * count
+    if (end as usize) > data.len || (end as u64) > size { return "truncated MLL directory" }
+    var p: u32 = 24
+    while p < end {
+        // A tag is emitted as four literal characters in the JSON.
+        var k: u32 = 0
+        while k < 4 {
+            let ch = data[(p+k) as usize]
+            if ch < 32u8 || ch > 126u8 || ch == 34u8 || ch == 92u8 { return "unsupported MLL tag" }
+            k = k + 1
+        }
+        let start = mll_u64(data, p + 4)
+        let n = mll_u64(data, p + 12)
+        if start < (end as u64) || start > size { return "MLL offset outside payload" }
+        if n > size - start { return "MLL section exceeds declared size" }
+        if (rd_u16_le(data, p + 52) & 12u32) != 0 { return "external or compressed MLL section" }
+        // File order and directory order may differ. The section cap
+        // bounds this pairwise check without allocating a second table.
+        var prev: u32 = 24
+        while prev < p {
+            if rd_u32_le(data, p) == rd_u32_le(data, prev) { return "duplicate MLL section" }
+            let a = mll_u64(data, prev + 4)
+            let b = mll_u64(data, prev + 12)
+            // Match the MLL reader's stable order for equal offsets,
+            // including empty entries at a section boundary.
+            if (a <= start && start < a + b) || (start < a && a < start + n) { return "overlapping MLL sections" }
+            prev = prev + 64
+        }
+        p = p + 64
+    }
+    return ""
+}
+
 func cli_run() -> !i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let argc: usize = os.argc()
     if argc < 2 { return cli_usage() }
     let cmd: str = os.argv(1)
+    if cmd == "mll-dir" && argc == 2 {
+        arena prefix(65560) {
+            let data: []u8 = io.read_stdin(prefix)
+            let problem = mll_directory_error(data)
+            if problem != "" {
+                eprintln("kudac: {}", problem)
+                return 1
+            }
+            let count = rd_u32_le(data, 16)
+            print("{\"profile\":{},\"declared_bytes\":{},\"payload_verified\":false,\"sections\":[",data[6] as u32,mll_u64(data,8))
+            var i: u32 = 0
+            while i < count {
+                if i > 0 { print(",") }
+                let p: u32 = 24 + 64 * i
+                let tag = str.from_bytes(data[(p as usize)..((p+4) as usize)])
+                print("{\"tag\":\"{}\",\"offset\":{},\"size\":{},\"flags\":{},\"schema\":{}}",tag,mll_u64(data,p+4),mll_u64(data,p+12),rd_u16_le(data,p+52),rd_u16_le(data,p+54))
+                i = i + 1
+            }
+            println("]}")
+            return 0
+        }
+    }
     if cmd == "version" && argc == 2 {
         println("kudac 0.10.0 (pure-Kuda native toolchain)")
         return 0
