@@ -1055,7 +1055,7 @@ policy clean_credit {
 	const alefSrc = `
 pkg alef_e2e
 
-func main() -> i32 {
+func main() -> i32 uses /io/stdout:wo {
     let ch: chan<i64> = chan<i64>(8);
     var sum: i64 = 0;
 

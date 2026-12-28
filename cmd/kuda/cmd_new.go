@@ -123,6 +123,7 @@ func scaffoldProject(dir, rawName, tmpl string, force bool) error {
 	var mainSrc string
 	switch tmpl {
 	case "cli":
+		manifest.Capabilities = []string{"/io/stdout:wo"}
 		manifest.Targets = []string{"bin"}
 		mainSrc = fmt.Sprintf(`// %s — Kuda CLI project
 pkg %s
@@ -133,7 +134,7 @@ func ComputeAnswer(x: i64) -> i64 {
     return core.ClampI64(x, 0, 100)
 }
 
-func main() -> i32 {
+func main() -> i32 uses /io/stdout:wo {
     let ans: i64 = ComputeAnswer(42)
     println(ans)
     if ans == 42 {
