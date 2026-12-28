@@ -7,6 +7,7 @@ import (
 	gts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/taproot/walk"
 	"github.com/odvcencio/kuda/check"
+	"github.com/odvcencio/kuda/internal/apidoc"
 	"github.com/odvcencio/kuda/ir"
 )
 
@@ -136,8 +137,10 @@ func (s *Server) formatDeclHoverLocked(d *check.DeclHIR) string {
 	b.WriteString(d.FormatSignature())
 	b.WriteString("\n```")
 
+	var docText string
 	if src, ok := s.fileSourceLocked(d.File); ok {
-		if doc := docCommentAbove(src, d.StartLine); doc != "" {
+		if doc := apidoc.LeadingDocComment(src, d.StartLine); doc != "" {
+			docText = doc
 			b.WriteString("\n\n")
 			b.WriteString(doc)
 		}
@@ -193,8 +196,46 @@ func (s *Server) formatDeclHoverLocked(d *check.DeclHIR) string {
 			fmt.Fprintf(&b, "\n- `%s`", m.FormatSignature())
 		}
 	}
+	if docText != "" {
+		if seeAlso := s.resolveDocLinksHoverLocked(d.File, docText); len(seeAlso) > 0 {
+			b.WriteString("\n\n**See also**:")
+			for _, ref := range seeAlso {
+				fmt.Fprintf(&b, "\n- `[%s]`: `%s` (`%s:%d`)", ref.Raw, ref.Signature, ref.File, ref.Line)
+			}
+		}
+	}
 	fmt.Fprintf(&b, "\n\n*Defined in `%s:%d`*", d.File, d.StartLine)
 	return b.String()
+}
+
+func (s *Server) resolveDocLinksHoverLocked(docPath, docText string) []apidoc.DocRef {
+	links := apidoc.ExtractDocLinks(docText)
+	if len(links) == 0 {
+		return nil
+	}
+	cat := apidoc.DefaultCatalog()
+	var refs []apidoc.DocRef
+	for _, raw := range links {
+		scope, name := "", raw
+		if idx := strings.LastIndexByte(raw, '.'); idx >= 0 {
+			scope, name = raw[:idx], raw[idx+1:]
+		}
+		if target := s.resolveScopeExportLocked(docPath, scope, name); target != nil {
+			refs = append(refs, apidoc.DocRef{
+				Raw:       raw,
+				Package:   target.Package,
+				Symbol:    target.Name,
+				File:      target.File,
+				Line:      target.StartLine,
+				Signature: target.FormatSignature(),
+			})
+			continue
+		}
+		if ref, ok := apidoc.ResolveLink(raw, nil, nil, cat); ok {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
 }
 
 func fixedWireSize(t string) (uint32, bool) {
@@ -278,7 +319,13 @@ func (s *Server) hover(uri string, pos Position) (*Hover, error) {
 					if sd := s.resolveFileTypeLocked(doc.path, recvTy); sd != nil && sd.Kind == check.KindStruct {
 						for _, f := range sd.Fields {
 							if f.Name == ident {
-								return makeHover(fmt.Sprintf("```kuda\n%s.%s: %s\n```\n\nField of struct `%s` (`%s:%d`).", sd.Name, f.Name, f.Type, sd.Name, sd.File, f.Line)), nil
+								fdoc := ""
+								if src, ok := s.fileSourceLocked(sd.File); ok {
+									if c := apidoc.FieldOrVariantDocComment(src, f.Line); c != "" {
+										fdoc = "\n\n" + c
+									}
+								}
+								return makeHover(fmt.Sprintf("```kuda\n%s.%s: %s\n```%s\n\nField of struct `%s` (`%s:%d`).", sd.Name, f.Name, f.Type, fdoc, sd.Name, sd.File, f.Line)), nil
 							}
 						}
 					}
@@ -291,7 +338,13 @@ func (s *Server) hover(uri string, pos Position) (*Hover, error) {
 				if scopeStr == "std" || scopeStr == "x" {
 					cat := s.getStdlibLocked()
 					if fi, ok := cat.files[scopeStr+"."+ident]; ok {
-						return makeHover(fmt.Sprintf("```kuda\nmodule %s\n```\n\nEmbedded Kuda module (`%d` declarations).", fi.Package, len(fi.Decls))), nil
+						pdoc := ""
+						if acat := apidoc.DefaultCatalog(); acat != nil {
+							if pd, ok := acat.LookupModule(scopeStr + "." + ident); ok && pd.Doc != "" {
+								pdoc = "\n\n" + pd.Doc
+							}
+						}
+						return makeHover(fmt.Sprintf("```kuda\nmodule %s\n```%s\n\nEmbedded Kuda module (`%d` declarations).", fi.Package, pdoc, len(fi.Decls))), nil
 					}
 				}
 				if bs, ok := builtinScopedSigs[scopeStr+"."+ident]; ok {
