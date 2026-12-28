@@ -2435,6 +2435,71 @@ func fl_live(i: usize,site: u32) {
 func fl_finish(first: usize) {
     for i in first..fl_count { fl_live(i,fl_vars[i].name) }
 }
+
+// An errdefer transfers ownership only on an error exit. Check the handler
+// against the current bindings and restore them for the success path.
+// A later handler runs first. It can borrow before a pending move, but
+// consuming a value needed by any earlier handler is a double use.
+// Each active slot has at most one entry, including shadowed bindings.
+var fl_error_slots: [2048]usize
+var fl_error_count: usize
+var fl_error_pending: [2048]bool
+var fl_error_takes: [2048]bool
+var fl_handler_start: usize
+var fl_handler_count: usize
+var fl_handler_read: [16384]bool
+func fl_pop_errors(mark: usize) {
+    while fl_error_count > mark {
+        fl_error_count = fl_error_count-1
+        fl_error_pending[fl_error_slots[fl_error_count]] = false
+    }
+}
+func fl_errdefer(src: []u8,n: u32) {
+    let start = fl_saved
+    let count = fl_count
+    if start+count > fl_snap.len { g_sema_overflow = true; return }
+    let exited = fl_exited
+    fl_saved = start+count
+    let enclosing = fl_handler_start
+    let enclosingCount = fl_handler_count
+    fl_handler_start = start
+    fl_handler_count = count
+    for i in 0..count {
+        fl_snap[start+i] = fl_vars[i].value
+        fl_handler_read[start+i] = false
+    }
+    let _handler = fl_visit(src,lw_next[lw_first[n]],false)
+    fl_handler_start = enclosing
+    fl_handler_count = enclosingCount
+    for i in fl_returns..count {
+        let before = fl_snap[start+i]
+        if before.owner != 0 && !before.moved && fl_handler_read[start+i] {
+            let moved = fl_vars[i].value.moved
+            if fl_error_pending[i] {
+                if moved { fl_diag(3102,n) }
+            } else {
+                fl_error_pending[i] = true
+                fl_error_takes[i] = moved
+                fl_error_slots[fl_error_count] = i
+                fl_error_count = fl_error_count+1
+            }
+        }
+    }
+    for i in 0..count { fl_vars[i].value = fl_snap[start+i] }
+    fl_exited = exited
+    fl_count = count
+    fl_saved = start
+}
+func fl_error_exit(at: u32,canSucceed: bool) {
+    for i in fl_returns..fl_count {
+        if fl_error_pending[i] {
+            if fl_vars[i].value.moved { fl_diag(3102,at) }
+            if !canSucceed && fl_error_takes[i] { continue }
+        }
+        fl_live(i,at)
+    }
+}
+
 func fl_read(src: []u8,n: u32,take: bool) -> FlowValue {
     var emptyValue: FlowValue
     let slot = fl_find(src,n)
@@ -2452,6 +2517,7 @@ func fl_read(src: []u8,n: u32,take: bool) -> FlowValue {
     }
     if v.owner == 0 { return v }
     if v.moved { fl_diag(3102,n); return emptyValue }
+    if slot < fl_handler_count { fl_handler_read[fl_handler_start+slot] = true }
     if take {
         if slot < fl_racing { fl_diag(3105,n) }
         fl_vars[slot].value.moved = true
@@ -2526,6 +2592,7 @@ func fl_function(src: []u8,di: u32,n: u32,method: bool) {
     fl_count = 0
     fl_depth = 0
     fl_saved = 0
+    fl_pop_errors(0)
     fl_racing = 0
     fl_returns = 0
     fl_capture = 0
@@ -3154,6 +3221,7 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
     }
     if sym == g_sym_identifier { return fl_read(src,n,take) }
     if sym == g_sym_block {
+        let cleanup = fl_error_count
         let before = fl_count
         var item = lw_next[first]
         while item != 0 && item != lw_last[n] {
@@ -3162,6 +3230,7 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
             item = lw_next[item]
         }
         if !fl_exited { fl_finish(before) }
+        fl_pop_errors(cleanup)
         fl_count = before
         return out
     }
@@ -3236,11 +3305,16 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
     if sym == fl_try {
         let v = fl_visit(src,first,false)
         fl_propagate(src,n,v.result)
+        fl_error_exit(n,false)
         if fl_in_drop { fl_diag(3106,n) }
         if v.result != 0 { return fl_value(src,lw_first[v.result]) }
         return out
     }
-    if sym == fl_ctx && !fl_fallible { fl_diag(3205,n) }
+    if sym == fl_ctx {
+        if !fl_fallible { fl_diag(3205,n) }
+        fl_errdefer(src,n)
+        return out
+    }
     if sym == safety_arena_sym && fl_in_drop { fl_diag(3106,n) }
     if sym == sema_return_sym || sym == fl_fail {
         let x = lw_next[first]
@@ -3251,7 +3325,9 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         out = fl_visit(src,x,true)
         if sym == sema_return_sym && fl_capture == 0 { fl_type_check(src,fl_result,out.shape,x) }
         if fl_sym(out.shape) == fl_lambda { fl_diag(3302,x) }
-        fl_finish(fl_returns)
+        if sym == fl_fail { fl_error_exit(n,false) }
+        else if out.result != 0 { fl_error_exit(n,true) }
+        else { fl_finish(fl_returns) }
         fl_exited = true
         return out
     }
