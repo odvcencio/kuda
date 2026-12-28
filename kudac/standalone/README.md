@@ -81,7 +81,7 @@ goes to standard error, on the line before its `FAIL`.
   and of the packages it imports.
 - The checker applies the rules for function bodies to test blocks here.
   `kuda check` and `kuda build` check only the names, types and argument
-  counts in them.
+  counts in them, and do not compile them.
 - Inside a test, `verify.invariant(condition, "message")` works like `assert`.
   The command does not run `verify` blocks or `func test_name()` functions, and
   prints a note when it skips some. It has no support for `expect`, suites,
@@ -177,10 +177,78 @@ GTSV3RAW. The frozen Go frontend uses a different grammar format.
 A directory check parses each file separately, requires one package name
 and checks declarations together in filename order. It skips test files.
 A package can hold up to 1,048,576 bytes of source. See "Size limits".
-The same directory form works for `verify`. Check each imported package
-separately. For a single file, the CLI also accepts `lint`, `fmt`, `doc`,
-`test` and `verify`. A single-file check may need a type declared by a
-sibling.
+The same directory form works for `verify`. For a single file, the CLI also
+accepts `lint`, `fmt`, `doc`, `test` and `verify`.
+
+### What `check` compiles
+
+`check` and `verify` give the verdict of `build`. After the checker has passed
+the package, the command loads the imported packages, checks each of them and
+compiles the program in memory. It writes no file, so it works in a folder
+that you cannot write to. `verify` also searches for counterexamples, so it can
+refuse a program that builds. An error in the added part has the stage `build`:
+
+~~~text
+kudac: build failed (1 errors)
+cmd/main.kd:4:12: KD3201 at byte 72: match does not cover every error case: parse.ParseErr.NotDigit
+~~~
+
+`kuda build` prints the same code and reason for the same line, in its own form:
+
+~~~text
+cmd/main.kd:4 near 'match': KD3201 match does not cover every error case: parse.ParseErr.NotDigit
+~~~
+
+The compiler stops at its first error, so this part reports one error for each
+run. The checker still reports all errors that it finds in the package.
+
+What the command compiles depends on its argument:
+
+| Argument | Compiled |
+|---|---|
+| A directory with `func main` | `main` and every function that it reaches, as in a build |
+| A directory without `func main` | Every function and method with a body, except generic ones that no other function calls |
+| A directory of the package `main` without `func main` | Nothing. The command fails with KD2002, as `build` does |
+| A file that declares `func main` | The program in that file with its imports, as `kuda build file.kd` does |
+| Any other file | Nothing. Only the checker reads it, because its siblings can declare what it uses. Check the directory |
+
+These differences between `check` and `build` remain:
+
+- `build` refuses a package without `func main`. `check` passes it if its
+  functions compile.
+- A function that `main` does not reach is not compiled by either command. The
+  checker still reads it. The same is true for a generic function that nothing
+  calls, and for `test` blocks and `_test.kd` files. `kuda test` compiles the
+  tests.
+- `check <dir>` inspects the manifest permissions of all sources in the
+  project. `build` inspects the sources of the program. A second program with a
+  missing permission therefore stops `check` only.
+- `check` compiles for the platform it runs on and takes no build options. A
+  refusal that depends on `--platform`, `--seal`, `--tape`, `--instrument` or
+  `--pgo` comes from `build` only.
+- `build` can fail to write its output file.
+- `check` of a package without `func main` does not check `@assert_fact`.
+  `kuda facts` does.
+- A false `@assert_fact` is reported in the form of `build`, without the line
+  `kudac: build failed`. `check --json` prints that line on standard error and
+  the JSON object on standard output.
+
+### Forms that the native compiler does not support
+
+The checker accepts more of the language than the native compiler can build.
+For such a form, `check`, `build` and `run` report `KD2415` and name the form:
+
+~~~text
+app/main.kd:3:13: KD2415 at byte 42: not supported by the native compiler yet: the syntax at '|'
+~~~
+
+The code says that the compiler lacks the form. It does not say that the
+program is wrong. Examples are closures, traits, `type` aliases, tuples,
+`if` as a value, iterator methods, `par for`, an integer constant such as
+`4 * 2`, and the forms listed under "Typed errors". For a form that the
+compiler cannot name, the message gives the token at which it stopped.
+
+### Read the messages
 
 JSON errors from parsing, semantic checks and verification include a
 `locations` array in the order of `codes`. Each entry gives the input
@@ -199,7 +267,9 @@ kudac: sema failed (1 errors)
 storage/mvcc.kd:58:5: KD3203 at byte 1764: fallible result discarded: handle it, propagate it with ?, or bind it with let _ =
 ~~~
 
-A code with no entry in the message table prints without the last part.
+A code with no entry in the message table prints without the last part. An
+error that belongs to no place in a source file, such as a directory without
+Kuda files, has no position, and its `--json` report has no `locations` member.
 
 Use `lint --strict` to also ask for one spelling where Kuda accepts several:
 
@@ -212,8 +282,8 @@ Use `lint --strict` to also ask for one spelling where Kuda accepts several:
   that makes a call, because `a[next()] += 1` calls `next` once and
   `a[next()] = a[next()] + 1` calls it twice. It also skips
   `x = x * 2 + 1`, which groups as `(x * 2) + 1`.
-- `KD7016`: write `pkg name`, not `module name`. `check` accepts both, but the
-  native package compiler accepts only `pkg`.
+- `KD7016`: write `pkg name`, not `module name`. The native package compiler
+  accepts only `pkg`, and `check` and `build` report `KD2415` for `module`.
 - `KD7017`: `"{name}"` is filled in only when a print call takes the string.
   Anywhere else the braces stay in the text. The rule reports a string only when
   `name` is a parameter or local in scope, so `"{}"`, `"{{name}}"` and
@@ -227,8 +297,8 @@ other rules. Plain `lint` does not report `KD7015` to `KD7017`.
 
 ### Calls of deprecated functions
 
-`check` on a directory prints one line for each call of a deprecated function
-and keeps its exit status:
+`check` on a directory, or on a file that declares `func main`, prints one line
+for each call of a deprecated function and keeps its exit status:
 
 ~~~text
 check passed (2 declarations)
@@ -238,14 +308,14 @@ app/main.kd:7:14: KD7018 at byte 121: Box.Value is deprecated: use Box.Get
 
 What each command sees:
 
-| Declaration of the deprecated function | `lint file.kd` | `check <dir>` |
-| --- | --- | --- |
-| Same file | yes | yes |
-| Another file of the package | no | yes |
-| A package that the checked package imports, including `std` and `x` | no | yes |
+| Declaration of the deprecated function | `lint file.kd` | `check <dir>` | `check file.kd` with `func main` |
+| --- | --- | --- | --- |
+| Same file | yes | yes | yes |
+| Another file of the package | no | yes | no |
+| A package that the checked package imports, including `std` and `x` | no | yes | yes |
 
-`check --json`, `check file.kd`, `verify`, `build` and `run` do not report
-`KD7018`. `lint --json` does, with the text in `message`.
+`check --json`, `check` of a file without `func main`, `verify`, `build` and
+`run` do not report `KD7018`. `lint --json` does, with the text in `message`.
 
 A method call is reported when the checker knows the type of the receiver.
 For an imported type that it does not know, the call is reported only when
@@ -292,8 +362,10 @@ applies to each package, not to the whole program. The checker diagnoses unresol
 argument counts for named functions, duplicate fields and simple
 overlapping borrows. For state machines it checks the initial state,
 transition names, reachability and nonterminal states with no outgoing
-edges. Call targets in other packages, type inference, aliases and
-indirect calls still need deeper analysis.
+edges. It does not read the declarations of other packages. The code
+generator resolves calls and types across packages, and `check` runs it too.
+See "What `check` compiles". Aliases and indirect calls still need deeper
+analysis.
 
 The checker follows direct moves and borrows of linear locals, checks
 each branch at scope exit and verifies calls against declared typestate
@@ -326,8 +398,8 @@ the native intermediate representation before and after optimization.
 It looks for a reachable iterator loop with one cursor advance, no
 nested loop and no bulk copy in the loop body. This check covers the
 native iterator lowering and does not issue a formal proof receipt.
-`build`, `run` and `facts` check the other facts of `@assert_fact`, such as
-`frame_bytes`. See "Assert a fact".
+`build`, `run`, `facts` and `check` of a program check the other facts of
+`@assert_fact`, such as `frame_bytes`. See "Assert a fact".
 
 The constant evaluator checks integer arithmetic through 64 bits for
 literal expressions and previously defined constants. The unit checker
@@ -354,8 +426,8 @@ The native tools report KD8003 when the source estimate for
 the final frame sizes along the longest direct call chain for each
 reachable specialization. The source estimate uses declared local and
 parameter types. It cannot predict all temporaries, alignment, external
-calls or runtime stack use. A successful source check can still fail at
-build time.
+calls or runtime stack use. `check` applies both limits, for the platform it
+runs on. A build with other options can have larger frames and still fail.
 
 `@budget(steps = 100)` counts statements, direct calls and loop iterations.
 KD8005 means the limit was exceeded or the checker could not establish
@@ -748,7 +820,8 @@ package without `main`.
 ### Assert a fact
 
 `@assert_fact` before a function states what its cost must be. A build, a
-`run` or a `kuda facts` that measures something else fails:
+`run`, a `check` of a program or a `kuda facts` that measures something else
+fails:
 
 ~~~text
 tight.kd:3:1: KD3403 @assert_fact(frame_bytes <= 16) is false for mean.Mean: frame_bytes is 32
@@ -771,8 +844,9 @@ above. `fused` is checked by the compiler's front end, see `@prove_fused`.
   compiler does not measure, such as `vectorized`, a value of the wrong kind,
   or an attribute that is not on a function. Earlier versions ignored all
   assertions except `fused`.
-- `build` and `run` stop with status 2 and write no program. `kuda facts`
-  prints its table first and exits with status 1.
+- `build` and `run` stop with status 2 and write no program. `check` of a
+  program stops with status 1. `kuda facts` prints its table first and exits
+  with status 1.
 - An assertion on a generic function must be true for every instance in the
   program.
 - The measured values are those of the platform that you build for. An
@@ -1245,9 +1319,13 @@ The extension in `editors/vscode` works with this server. Set
 in `editors/vscode/README.md`.
 
 The server checks each document alone. A file that uses a name or a type
-from a sibling file therefore gets `KD2002` or `KD2005`. Run `check` on the
-directory for the package result. Diagnostics give the code, the range and
-the same message text that `check` prints. The server
+from a sibling file therefore gets `KD2002` or `KD2005`. The server runs only
+the checker and does not compile. It does not report a misuse of an imported
+package, an undefined variable or a form that the native compiler does not
+support (`KD2415`). The `kuda_check` and `kuda_verify` tools of `kuda mcp` have
+the same limits. Run `check` on the directory for the package result.
+Diagnostics give the code, the range and the same message text that `check`
+prints. The server
 reads every document as Kuda source, so a `.kdm` file gets `KD1001`.
 
 ### Costs above each function
@@ -1336,7 +1414,7 @@ The build stops with a message that names the feature and the platform:
 
 | Feature | Message |
 | --- | --- |
-| `par`, `chan`, `alt`, `net` in code that `main` can reach | `app/main.kd:4 near 'par': par is not supported on darwin/arm64` |
+| `par`, `chan`, `alt`, `net` in code that `main` can reach | `app/main.kd:4 near 'par': KD2415 not supported by the native compiler yet: par on darwin/arm64` |
 | `--seal`, `--tape`, `--instrument=counts` | `--seal is not supported on darwin/arm64` |
 | `--facts` and `kuda facts` | `--facts is not supported on darwin/arm64`. The system calls of a macOS program are not recorded, so its facts would be incomplete |
 | `@assert_fact` on `system_calls` or `failure_calls` | `KD3404 @assert_fact: system_calls is not measured on darwin/arm64`. Assertions on the other facts are checked |
@@ -1507,12 +1585,12 @@ produces KD5014. The native compiler requires matching dependency and
 package names. It rejects conflicting versions and does not negotiate a
 version or fetch modules.
 
-Directory `check`, `verify` and native builds diagnose source import
+`check`, `verify` and native builds diagnose source import
 cycles (KD5001), unknown embedded modules (KD5002), missing or relative
 imports (KD5003), access outside the parent of an `internal` package
 (KD5004) and mixed package declarations (KD5005). `pkg` checks the
-manifest graph, capabilities and lockfile. Run `check` on the source
-directory to check its source imports.
+manifest graph, capabilities and lockfile, and does not read the imports of
+the sources. Run `check` on the source directory for that.
 
 ## Check a manifest
 
@@ -1526,7 +1604,8 @@ cannot use a process-execution grant.
 
 Use `check --json path/to/kuda.toml` for a machine-readable manifest
 result. Checking or verifying a directory with a manifest checks the
-manifest before the source. `/proc:exec` permits process execution.
+manifest before the source. For a file that declares `func main`, the
+permissions are checked as in a build. `/proc:exec` permits process execution.
 `/proc:rw` does not grant that permission.
 
 When `kuda.lock` is present the driver checks manifest and source digests.
@@ -1674,13 +1753,11 @@ Two instances of a generic type never convert to each other, by value or by
 reference. The error names both types.
 
 ```text
-incompatible value types: expected Pos<View>, found Pos<World>
+KD2015 type mismatch: expected Pos<View>, found Pos<World>
 ```
 
-`kuda check` reports the same mistake as `KD2015` for types declared in the
-program. It does not read the declarations of imported packages. A misuse of an
-imported generic type can therefore pass `kuda check` and stop `kuda build`.
-Run the build to be certain.
+`kuda check` and `kuda build` both report this, also when the generic type
+comes from an imported package.
 
 Each instance of a function is compiled separately. A function used with
 `Pos<World>` and with `Pos<View>` appears twice in the program, even when both
@@ -1711,10 +1788,12 @@ var rate: f64 = 1.5e3
   use. It can be a literal, another constant, or a sum or difference of
   literals.
 - A text, bytes or float package variable needs a single literal, with an
-  optional minus sign. Anything else stops the build with
-  `package variable needs a single literal`.
-- A constant that names itself stops the build with
-  `constant refers to itself`.
+  optional minus sign. `check` and `build` report anything else with `KD2415`
+  and `a package variable needs a single literal`.
+- An integer constant or package variable takes a literal or the name of a
+  constant declared earlier, each with an optional minus sign. `4 * 2` gives
+  `KD2415`.
+- A constant that names itself gives `KD2902`.
 
 `print`, `println`, `eprint` and `eprintln` write a float as its whole part
 and six decimal places, rounded half up: `0.5` prints `0.500000` and
@@ -1817,10 +1896,8 @@ The program prints `0` and exits with status 109.
 
 An error type that is not in the set stops the build with KD3202 for `?` and
 `return`, and with KD3210 for `fail`. A `match` that misses a case stops it
-with KD3201, and a repeated or unreachable arm with KD3206. `check` reads one
-package at a time and does not know the signatures of imported functions, so
-it does not report these codes for the result of an imported function. `build`
-does.
+with KD3201, and a repeated or unreachable arm with KD3206. `check` reports the
+same codes, also for the result of an imported function.
 
 An untyped `!T` function cannot pass on a typed error with `?`. Match the
 error there, or name the types in the signature. A `test` block can use `?` on
@@ -1857,7 +1934,8 @@ holds an enum. Linux error numbers are far below this range.
 
 ### Limits
 
-The build stops and names the form in each of these cases:
+`check` and `build` stop and name the form in each of these cases. The code is
+`KD2415`, except where the list gives another one.
 
 - `ErrorTrace` and `.context("...")`. The single-file driver
   (`build --target=native --platform=... in.kd out`) compiles them.
@@ -1869,10 +1947,9 @@ The build stops and names the form in each of these cases:
   variable.
 - A struct as an error type, an error enum in which two variants have the same
   number, and a variant number above 65535.
-
-- `fail` with an enum in an untyped `!T` function. The number of the first
-  variant is 0, which means success, so the build asks for a typed result.
-  `fail e as i32` still passes the number on.
+- `fail` with an enum in an untyped `!T` function (`KD3210`). The number of the
+  first variant is 0, which means success, so the message asks for a typed
+  result. `fail e as i32` still passes the number on.
 
 `kuda test` prints the code of a typed error as a number:
 `test returned error 1097465857`.

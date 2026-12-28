@@ -5,14 +5,35 @@ func cli_builtin_grammar() -> []u8 {
     return @embed_bytes("grammar/kuda.gtsv3raw")
 }
 
-func package_mismatch(file: str,json: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
-    if json { println("{\"ok\":false,\"stage\":\"package\",\"errors\":1,\"codes\":[\"KD5005\"]}") }
-    else { eprintln("KD5005 different package in {}",file) }
+func package_mismatch(unit: []u8,src: []u8,off: usize,json: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    cli_reset_position()
+    let p = cli_position(unit,cli_offset(unit,src,off as u32))
+    if json {
+        print("{\"ok\":false,\"stage\":\"package\",\"errors\":1,\"decls\":0,\"codes\":[\"KD5005\"],\"locations\":[")
+        cli_position_json(p)
+        println("]}")
+    } else {
+        eprintln("kudac: package failed (1 errors)")
+        eprintln("{}:{}:{}: KD5005 at byte {}: different package",p.file,p.line,p.column,p.offset)
+    }
     return 1
 }
 
 var has_imports: bool
 func HasImports() -> bool { return has_imports }
+
+// Whether the source that the last check read declares the function main.
+func HasMain() -> bool {
+    let src = g_asi_buf[0..g_asi_len as usize]
+    for i in 0..g_ast_decl_count {
+        if ast_kind[i] != AST_DECL_FN || !ast_src_eq(src,ast_name_start[i],ast_name_end[i],"main") { continue }
+        // The name of a method follows the closing parenthesis of its receiver.
+        var p = ast_name_start[i] as usize
+        while p > 0 && src[p-1] <= 32 { p = p-1 }
+        if p > 0 && src[p-1] != 41 { return true }
+    }
+    return false
+}
 
 // The declared package name, for a message printed before any parse.
 func package_name(raw: []u8,fallback: str) -> str {
@@ -49,10 +70,12 @@ func CheckPackage(cmd: str, raw: []u8, names: []str, ends: []usize, json: bool) 
         let src = asi_normalize(unit)
         if asi_overflow() { return cli_full(unit,src,json,"asi",0) }
         let pr = gtsv3_parse(blob,src)
-        if !pr.ok || pr.error_count != 0 { return cli_syntax(blob,unit,src,json,1) }
+        // An error at the end of the file is not on the added line.
+        if !pr.ok || pr.error_count != 0 { return cli_syntax(blob,unit[0..unit.len-1],src,json,1) }
         var found: usize = 0
         var n: usize = 0
         var depth: usize = 0
+        var name: usize = 0
         walk_begin(pr.root,0)
         while walk_next() {
             if walk_leaving {
@@ -67,18 +90,19 @@ func CheckPackage(cmd: str, raw: []u8, names: []str, ends: []usize, json: bool) 
             let bytes = src[off..off+(cst_size[walk_node()] as usize)]
             let s = bytes.as_str()
             if s == "pkg" || s == "module" || s == ";" { continue }
+            name = off
             for j in 0..bytes.len {
                 if n == expected.len { return cli_report(json,"package name capacity",1,0) }
                 if i == 0 { expected[n] = bytes[j] }
                 else if n >= size || expected[n] != bytes[j] {
-                    return package_mismatch(names[i],json)
+                    return package_mismatch(unit,src,name,json)
                 }
                 n = n+1
             }
         }
         if i == 0 { size = n }
         if walk_overflow { return cli_full(unit,src,json,"package",0) }
-        if found == 1 && n > 0 && n != size { return package_mismatch(names[i],json) }
+        if found == 1 && n > 0 && n != size { return package_mismatch(unit,src,name,json) }
         if found != 1 || n == 0 || n != size {
             eprintln("expected one matching package in {}",names[i])
             return cli_report(json,"package",1,0)
@@ -91,6 +115,26 @@ func CheckPackage(cmd: str, raw: []u8, names: []str, ends: []usize, json: bool) 
     }
     cli_unit_count = names.len
     return cli_source(cmd,"native",json,blob,raw,"")
+}
+
+// Check one file after its "headers" pass. The report of verify lists the
+// sources of a directory, and not the name of a single file.
+func CheckFile(cmd: str,raw: []u8,name: str,json: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    cli_unit_count = 0
+    cli_input_path = name
+    return cli_source(cmd,"native",json,cli_builtin_grammar(),raw,"")
+}
+// Print the success that HoldReport kept back. The units of a directory check
+// name the sources in the report of verify.
+func ReleaseReport(cmd: str,json: bool,decls: u32,names: []str,ends: []usize) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    cli_hold = false
+    if cmd != "verify" { return cli_report(json,"sema",0,decls) }
+    for i in 0..names.len {
+        cli_unit_names[i] = names[i]
+        cli_unit_ends[i] = ends[i]
+    }
+    cli_unit_count = names.len
+    return cli_verdict(true,b"",b"",json)
 }
 
 // Bundled units share declarations across files. Check their syntax
@@ -197,6 +241,7 @@ func scan_package(dir: str,id: u32) -> !u32 uses /fs:ro, /io/stdout:wo, /io/stde
 
 func InspectManifest(path: str, dir: str, build: bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     cli_silent = build
+    cli_package_error = PKG_ERR_PARSE
     return inspect(path,dir,build)
 }
 func inspect(path: str,dir: str,build: bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
@@ -234,9 +279,27 @@ func CheckManifest(path: str,dir: str,json: bool,only: bool) -> i32 uses /fs:ro,
     cli_silent = true
     cli_package_error = PKG_ERR_PARSE
     let rc = inspect(path,dir,false)
-    if json && (only || rc != 0) {
-        if rc == 0 { println("{\"ok\":true,\"stage\":\"package\",\"errors\":0,\"codes\":[]}") }
-        else { println("{\"ok\":false,\"stage\":\"package\",\"errors\":1,\"codes\":[\"KD{}\"]}",cli_package_error) }
-    } else if only && rc == 0 { println("manifest checks passed") }
+    if rc != 0 { return ManifestFailure(rc,json) }
+    if json && only { println("{\"ok\":true,\"stage\":\"package\",\"errors\":0,\"codes\":[]}") }
+    else if only { println("manifest checks passed") }
+    return 0
+}
+// The JSON line of a manifest that failed. The text form is already printed.
+func ManifestFailure(rc: i32,json: bool) -> i32 uses /io/stdout:wo {
+    if json { println("{\"ok\":false,\"stage\":\"package\",\"errors\":1,\"codes\":[\"KD{}\"]}",cli_package_error) }
+    return rc
+}
+// `check` of a directory reads every source of the project first. Then it
+// starts again and reads only the inputs of the directory, as build does.
+func CheckProject(dir: str,json: bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let text = cli_used
+    let rc = CheckManifest(dir,dir,json,false)
+    cli_used = text
+    cli_nodes = 0
+    cli_edges = 0
+    cli_indexed = false
+    cli_locked_count = 0
+    for i in 0..cli_seen.len { cli_seen[i] = false; cli_uses[i] = 0 }
+    for i in 0..cli_locked_seen.len { cli_locked_seen[i] = false }
     return rc
 }

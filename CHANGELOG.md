@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `kuda check` and `kuda verify` in the self-hosted compiler give the verdict of `kuda build`. After the checker passes, they check the imported packages and compile the program in memory, without writing a file. Many programs used to pass `kuda check` and stop `kuda build`, for example with a misuse of an imported function or an undefined variable. See "What `check` compiles" in `kudac/standalone/README.md`.
+  - `kuda check file.kd` does the same when the file declares `func main`. Any other single file is read by the checker only.
+  - A package without `func main` passes `kuda check` when each of its functions compiles. `kuda build` still needs a `main`.
+  - A form of the language that the native compiler cannot build gets the new code `KD2415` and the text `not supported by the native compiler yet:` with the name of the form. `kuda check` used to accept these programs.
+  - Each error that `kuda build` finds in a program now has a code, and several texts changed. Messages about a compiler limit or a build option still have none. A script that compares the old text of a message needs an update.
+  - `kuda check <dir>` accepts scripts that start with `#!`, as `kuda build` does.
+  - `kuda check` of a program checks `@assert_fact` and stops with `KD3403` or `KD3404`, as `kuda build` does.
+  - For macOS, `par`, `chan`, `alt` and `net` are refused with `KD2415` and a text such as `par on darwin/arm64`.
 - `kuda test` in the self-hosted compiler runs tests. It used to list them and exit with status 0, even when a test would fail. It now builds the `test` blocks of a file or a package directory, runs each one in its own process, prints `PASS` or `FAIL` per test and a summary such as `tests=3 passed=2 failed=1`, and exits with status 1 when a test fails. `kuda test --list` prints the old listing. See "Run tests" in `kudac/standalone/README.md`.
 - `kuda check` and `kuda build` in the self-hosted toolchain accept a package of up to 1,048,576 bytes of source. The limit was 262,144 bytes.
   - A package above the limit is refused with its name, its size and the limit.
@@ -35,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Generic functions in the self-hosted compiler infer their type arguments from struct parameters such as `Box<T>`, from references and slices of them, and from the type that the call must produce. Calls that passed a generic struct by value used to stop with `missing type argument`.
   - A type parameter can appear in no field, so `Pos<World>` and `Pos<View>` can be different types with one layout. See "Phantom type parameters" in section 5.1 of `docs/SPEC.md`.
   - Methods on generic structs can use the parameters of the receiver, as in `func (b: Box<T>) Get() -> T`.
-  - `kuda check` reports a mismatch between two instances as `KD2015` and names both types. It reports a parameter that it cannot infer as `KD2503`. It does not read imported packages, so only `kuda build` finds a misuse of an imported generic type.
+  - `kuda check` reports a mismatch between two instances as `KD2015` and names both types, also for a generic type from an imported package. It reports a parameter that it cannot infer as `KD2503`.
 - `std.space` in the self-hosted compiler defines positions, directions, transforms and colours whose types name their space. Mixing two spaces does not build. Blending is defined for linear colours only. The Go-based toolchain does not include this module yet.
 - `kuda build` in the self-hosted compiler compiles typed errors: `T ! E`, `T ! (A | B)`, `fail E.Variant`, `?` into a wider set, and `match` on a result. Until now `kuda check` accepted these programs and `kuda build` stopped. See "Typed errors" in `kudac/standalone/README.md`.
   - Error enums can come from other packages, and their variants can carry data.

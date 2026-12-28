@@ -9,6 +9,8 @@ struct Routine {
     args: usize,
     size: usize,
     generic: [4]usize,
+    from: usize, // the token and the function that asked for this instance
+    by: usize,
 }
 var funcs: [32768]Routine
 var formal: [524288]Member
@@ -29,11 +31,21 @@ func budget(d: usize, start: usize, end: usize) {
         }
         if tokens[i].word == "threads" && namespace == root && tokens[end].word == "main" {
             threads = number(tokens[i+2].word)
-            if threads < 1 || threads > 64 { errorAt(i,"invalid worker count") }
+            if threads < 1 || threads > 64 { errorAt(i,"a thread budget outside 1..64") }
         }
         if tokens[i].word == "disk_write" { decls[d].diskLimit = number(tokens[i+2].word)+1 }
     }
 }
+// The declarations are read in order, so a later one is not in the table yet.
+func declaredLater(name: str) -> bool {
+    for i in pos+1..count {
+        if tokens[i].word != name || tokens[i].kind != 1 { continue }
+        let before = tokens[i-1].word
+        if before == "const" || before == "var" || before == "func" || tokens[i+1].word == "=" || tokens[i+1].word == ":" { return true }
+    }
+    return false
+}
+const Computed: str = "a computed initializer of a constant or a package variable"
 func scanDecl() {
     if take(";") { return }
     attrStart = pos
@@ -51,12 +63,12 @@ func scanDecl() {
     if take("cap") {
         ident()
         need("at")
-        if tokens[pos].kind != 3 { problem("expected capability path") }
+        if tokens[pos].kind != 3 { syntax() }
         pos = pos+1
         need("{")
         while !take("}") {
             if !take("dir") { need("file") }
-            if tokens[pos].kind != 3 { problem("expected capability entry") }
+            if tokens[pos].kind != 3 { syntax() }
             pos = pos+1
             need(":")
             ident()
@@ -69,7 +81,7 @@ func scanDecl() {
     take("linear")
     let ext = take("extern")
     if ext {
-        if !trusted[tokens[pos].unit] || word() != "linux" { problem("foreign call outside Linux runtime") }
+        if !trusted[tokens[pos].unit] || word() != "linux" { problem("a foreign call outside Linux runtime") }
         pos = pos+1
     }
     if take("func") {
@@ -87,13 +99,13 @@ func scanDecl() {
         skipGroup()
         if ext {
             while !take(";") {
-                if word() == "" { problem("unterminated runtime declaration") }
+                if word() == "" { syntax() }
                 pos = pos+1
             }
             return
         }
         while !is("{") {
-            if word() == "" { problem("missing function body") }
+            if word() == "" { syntax() }
             pos = pos+1
         }
         decls[d].body = pos
@@ -123,7 +135,7 @@ func scanDecl() {
             decls[d].start = pos
             ident()
             if take(",") { ident() }
-            if is(",") { problem("too many type parameters") }
+            if is(",") { problem("a struct with more than two type parameters") }
             need(">")
         }
         if k == Enum {
@@ -163,8 +175,9 @@ func scanDecl() {
             } else if is("true") { decls[d].address = 1 }
             else if !is("false") && tokens[pos].kind != 3 && tokens[pos].kind != 4 {
                 let other = lookup(namespace,word())
-                if other == d { problem("constant refers to itself") }
-                if decls[other].kind != Constant { problem("expected constant initializer") }
+                if other == d { problem("KD2902 constant refers to itself") }
+                if other == 0 && tokens[pos].kind == 1 && !declaredLater(word()) { problem(join("KD2002 undefined name: ",word(),"")) }
+                if decls[other].kind != Constant { problem(Computed) }
                 decls[d].address = decls[other].address
                 if negative { decls[d].address = 0-decls[d].address }
             }
@@ -172,12 +185,14 @@ func scanDecl() {
             while is("+") || is("-") {
                 let subtract = is("-")
                 pos = pos+1
-                if tokens[pos].kind != 2 { problem("expected numeric constant") }
+                if tokens[pos].kind != 2 { problem(Computed) }
                 let term = number(word())
                 if subtract { decls[d].address = decls[d].address-term }
                 else { decls[d].address = decls[d].address+term }
                 pos = pos+1
             }
+            // An operator that follows the literal. The last token of a file is empty.
+            if is("as") || (tokens[pos].kind == 0 && word() != "" && !is(";") && !is(",") && !is(")") && !is("@")) { problem(Computed) }
         }
         if !group { break }
     }
@@ -244,7 +259,7 @@ func declarations() {
                     // The entry code has no frame yet, so the value must need no stack slot.
                     let before = requests
                     constantValue(d)
-                    if requests != before { errorAt(init,"package variable needs a single literal") }
+                    if requests != before { errorAt(init,"this initializer (a package variable needs a single literal)") }
                     if arm64 { armSymbol(7,loc) } else { byte(0xbf); int32(loc) }
                     storeValue(t)
                 } else if init != 0 && val != 0 {
@@ -262,13 +277,13 @@ func formals(f: usize) {
     while !take(")") {
         take("mut")
         let id = f*16+funcs[f].args
-        if funcs[f].args >= 16 { problem("too many parameters") }
+        if funcs[f].args >= 16 { problem("a function with more than 16 parameters") }
         formal[id].name = pos
         ident()
         need(":")
         formal[id].ty = resultType()
         funcs[f].args = funcs[f].args+1
-        if !take(",") && !is(")") { problem("expected argument separator") }
+        if !take(",") && !is(")") { syntax() }
     }
 }
 func generics(f: usize) {
@@ -276,7 +291,7 @@ func generics(f: usize) {
     for i in 0..nparam { binding[i] = funcs[f].generic[i] }
 }
 func instance(d: usize, args: [4]usize) -> usize {
-    if d == 0 || decls[d].kind != Function { problem("unknown function") }
+    if d == 0 || decls[d].kind != Function { problem("KD2002 unknown function") }
     for i in 1..nfunc+1 {
         if funcs[i].decl != d { continue }
         var same = true
@@ -291,6 +306,8 @@ func instance(d: usize, args: [4]usize) -> usize {
     let f = nfunc
     funcs[f].decl = d
     funcs[f].generic = args
+    funcs[f].from = at
+    funcs[f].by = currentFn
     generics(f)
     if decls[d].receiver != 0 { pos = decls[d].receiver; formals(f) }
     pos = decls[d].start

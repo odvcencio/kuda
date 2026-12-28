@@ -119,7 +119,7 @@ The standalone Linux compiler builds typed error unions, including `match`, `?` 
 
 When `main` returns a typed error, the exit status is the tag ID of the error type: for `main() -> i32 ! (IoErr | Errno | ParseError)`, a `ParseError` gives status 3.
 
-`kuda check` reads one package at a time. For the result of a function in another package, only `kuda build` reports a missing case (`KD3201`), an error type outside the set (`KD3202`) and a repeated arm (`KD3206`). See "Typed errors" in `kudac/standalone/README.md`.
+`kuda check` also compiles the program in memory, so `kuda check` and `kuda build` both report a missing case (`KD3201`), an error type outside the set (`KD3202`) and a repeated arm (`KD3206`), also for the result of a function in another package. See "Typed errors" in `kudac/standalone/README.md`.
 
 ## Optionals (`?T`) and Coalescing (`??`)
 

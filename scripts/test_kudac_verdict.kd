@@ -1,0 +1,626 @@
+#!/usr/bin/env -S kuda run
+
+// `check` and `build` give one verdict. Supply the standalone compiler and run
+// from the root of the repository. Each case runs `check`, `check --json` and
+// `build` on one package with an empty PATH. A refusal must name the same
+// code, file, line and reason, and point at the same token.
+var pool: [1048576]u8
+var used: usize
+var output: [65536]u8
+var outputSize: usize
+var compiler: str
+var folder: str
+var cases: usize
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a { pool[start + i] = c }
+    for i, c in b { pool[start + a.len + i] = c }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+func path(name: str) -> str { return cat(folder, cat("/", name)) }
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+// The last output, kept until the case ends.
+func text() -> str { return cat(output[0..outputSize].as_str(), "") }
+
+func save(file: str, data: str) uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    assert(res.err == 0 && res.val == data.len)
+}
+func command(name: str, option: str, target: str) -> i32 uses /proc:exec {
+    let args: [6]str = ["-i", "PATH=", compiler, name, option, target]
+    if option != "" { return run("/usr/bin/env", args) }
+    let plain: [5]str = ["-i", "PATH=", compiler, name, target]
+    return run("/usr/bin/env", plain)
+}
+func build(target: str) -> i32 uses /proc:exec, /fs:rw {
+    let out = path("program")
+    fs.unlink(out)
+    let args: [7]str = ["-i", "PATH=", compiler, "build", "-o", out, target]
+    return run("/usr/bin/env", args)
+}
+
+// One refusal, read from the first line that has a code.
+struct Refusal {
+    code: str,
+    file: str,
+    line: str,
+    column: str,
+    token: str,
+    reason: str,
+}
+
+func find(s: str, want: str, from: usize) -> usize {
+    var i = from
+    while i + want.len <= s.len {
+        if str.slice(s, i, i + want.len) == want { return i }
+        i += 1
+    }
+    return s.len
+}
+func isDigit(c: u8) -> bool { return c >= 48 && c <= 57 }
+
+// check writes `file:line:column: KDnnnn at byte N: reason`. build writes
+// `file:line near 'token': KDnnnn reason`, or the form of check when the
+// checker finds the error. A syntax error has the code KD1001 and no reason.
+func refusal(out: str) -> Refusal {
+    var r: Refusal
+    let at = find(out, "KD", 0)
+    if at + 6 > out.len { return r }
+    r.code = str.slice(out, at, at + 6)
+    var start = at
+    while start > 0 && out[start - 1] != 10 { start -= 1 }
+    let end = find(out, "\n", at)
+    let head = str.slice(out, start, at)
+    var reason = at + 6
+    let near = find(head, " near '", 0)
+    var stop = near
+    if near < head.len { r.token = str.slice(head, near + 7, head.len - 3) }
+    else if head.ends_with(": ") {
+        stop = head.len - 2
+        var p = stop
+        while p > 0 && isDigit(head[p - 1]) { p -= 1 }
+        r.column = str.slice(head, p, stop)
+        stop = p - 1
+        let offset = find(out, " at byte ", at)
+        if offset < end {
+            reason = offset + 9
+            while reason < end && isDigit(out[reason]) { reason += 1 }
+            if reason < end { reason += 1 }
+        }
+    }
+    if stop < head.len {
+        var p = stop
+        while p > 0 && isDigit(head[p - 1]) { p -= 1 }
+        r.line = str.slice(head, p, stop)
+        if p > 0 { r.file = str.slice(head, 0, p - 1) }
+    }
+    while reason < end && out[reason] == 32 { reason += 1 }
+    r.reason = str.slice(out, reason, end)
+    return r
+}
+
+// The rest of source from a one-based line and column.
+func place(source: str, line: str, column: str) -> str {
+    var i: usize = 0
+    var n: usize = 1
+    while i < source.len && n < value(line) {
+        if source[i] == 10 { n += 1 }
+        i += 1
+    }
+    i = i + value(column) - 1
+    if i > source.len { return "" }
+    return str.slice(source, i, source.len)
+}
+func value(s: str) -> usize {
+    var n: usize = 0
+    for c in s { n = n * 10 + (c - 48) as usize }
+    return n
+}
+
+func report(name: str, problem: str, first: str, second: str) uses /io/stdout:wo, /io/stderr:wo {
+    cases += 1
+    if problem == "" { println("PASS {}", name); return }
+    failed += 1
+    println("FAIL {}: {}", name, problem)
+    eprintln("check: [{}]\nbuild: [{}]", first, second)
+}
+
+// Compare the commands on target. No code means that both must pass. source
+// is the text of the file main.kd, where build's token must be.
+func compare(name: str, target: str, code: str, source: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let status = command("check", "", target)
+    let first = text()
+    let quiet = command("check", "--json", target)
+    let json = text()
+    let other = build(target)
+    let second = text()
+    let made = fs.exists(path("program"))
+    var problem = ""
+    if code == "" {
+        if status != 0 || !str.contains(first, "check passed (") { problem = "check refuses it" }
+        else if quiet != 0 || !str.contains(json, "\"ok\":true") { problem = "check --json refuses it" }
+        else if other != 0 || !made { problem = "build refuses it" }
+    } else {
+        let a = refusal(first)
+        let b = refusal(second)
+        if status != 1 || a.code != code { problem = "check does not report the expected code" }
+        else if quiet != 1 || !str.contains(json, cat("\"codes\":[\"", code)) { problem = "check --json does not report the expected code" }
+        else if other != 2 || b.code != code || made { problem = "build does not report the expected code" }
+        else if a.file != b.file || a.line != b.line { problem = "the positions differ" }
+        else if a.reason != b.reason { problem = "the reasons differ" }
+        else if b.column != "" && a.column != b.column { problem = "the columns differ" }
+        else if a.line != "" && !str.contains(json, cat("\"line\":", cat(a.line, cat(",\"column\":", a.column)))) { problem = "--json has another position" }
+        else if b.token != "" && a.file.ends_with("main.kd") && !place(source, a.line, a.column).starts_with(b.token) && !place(source, a.line, a.column).starts_with("\"") { problem = "the column is not at the token of build" }
+        else if code == "KD2415" && !a.reason.starts_with("not supported by the native compiler yet: ") { problem = "the reason does not name an unsupported form" }
+    }
+    report(name, problem, first, second)
+    used = mark
+}
+
+func one(code: str, name: str, head: str, tail: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let source = cat("pkg main\n", cat(head, tail))
+    save(path("one/main.kd"), source)
+    compare(name, path("one"), code, source)
+    used = mark
+}
+
+const digit = """
+    enum Parse { Empty, NotDigit }
+    enum Range { TooBig }
+    func digit(s: []u8) -> u8 ! Parse {
+        if s.len == 0 { fail Parse.Empty }
+        if s[0] < 48 || s[0] > 57 { fail Parse.NotDigit }
+        return s[0] - 48
+    }
+
+    """
+
+func parsePackage() -> str {
+    return """
+        pkg parse
+        enum ParseErr { Empty, NotDigit }
+        enum RangeErr { TooBig { digit: u8 } }
+        struct Pair { a: i32, b: i32 }
+        enum Mode { Fast, Slow }
+        func Digit(s: []u8) -> u8 ! ParseErr {
+            if s.len == 0 { fail ParseErr.Empty }
+            if s[0] < 48 || s[0] > 57 { fail ParseErr.NotDigit }
+            return s[0] - 48
+        }
+        func Small(s: []u8) -> u8 ! (ParseErr | RangeErr) {
+            let d = Digit(s)?
+            if d > 5 { fail RangeErr.TooBig.{digit: d} }
+            return d
+        }
+        func Raw(n: i32) -> !i32 { if n < 0 { fail 22 } return n }
+        func Maybe(n: i32) -> ?i32 { if n < 0 { return none } return some(n) }
+        func Sum(p: Pair) -> i32 { return p.a + p.b }
+        func (p: Pair) Diff() -> i32 { return p.a - p.b }
+        func Load(name: str) -> i32 uses /fs:ro { let r = fs.open_ro(name); return r.err }
+
+        """
+}
+
+// A program that imports the package parse of the same project.
+func imported(code: str, name: str, tail: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let source = cat("pkg main\nimport \"example.com/app/parse\"\n", tail)
+    save(path("app/cmd/main.kd"), source)
+    compare(cat("imported ", name), path("app/cmd"), code, source)
+    used = mark
+}
+
+const useSource = "pkg main\nimport \"example.com/app/lib\"\nfunc main() -> i32 { return lib.F() }\n"
+
+// A program that imports the package lib with this text.
+func library(code: str, name: str, source: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    save(path("app/lib/lib.kd"), source)
+    compare(name, path("app/use"), code, useSource)
+}
+
+func space(code: str, name: str, line: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let head = """
+        pkg main
+        import std.math3d
+        import std.space
+        func main() -> i32 uses /io/stdout:wo {
+            let toWorld: space.Xform<space.Model, space.World> = space.Xform.{ m: math3d.Mat4Identity() }
+            let toView: space.Xform<space.World, space.View> = space.Xform.{ m: math3d.Mat4Identity() }
+            let m: space.Pos<space.Model> = space.Pos.{ x: 1.0, y: 2.0, z: 3.0 }
+            let w = toWorld.Point(m)
+            let v = toView.Point(w)
+            let d = w.Sub(w)
+            let c: space.Color<space.Srgb> = space.Color.{ r: 0.5, g: 0.5, b: 0.5, a: 1.0 }
+            let l = c.ToLinear()
+            println("{}", (v.x + l.r + d.x) as i64)
+
+        """
+    let source = cat(head, cat("    ", cat(line, "\n    return 0\n}\n")))
+    save(path("one/main.kd"), source)
+    compare(cat("std.space ", name), path("one"), code, source)
+    used = mark
+}
+
+func typedErrors() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    imported("KD3202", "question narrower", "func f() -> u8 ! parse.RangeErr { return parse.Digit(b\"\")? }\nfunc main() -> i32 { let _ = f(); return 0 }\n")
+    imported("KD3202", "return narrower", "func f() -> u8 ! parse.ParseErr { return parse.Small(b\"\") }\nfunc main() -> i32 { let _ = f(); return 0 }\n")
+    imported("KD3202", "question untyped", "func f() -> !u8 { return parse.Digit(b\"\")? }\nfunc main() -> i32 { let _ = f(); return 0 }\n")
+    imported("KD3202", "errno into typed", "func f() -> i32 ! parse.ParseErr { return parse.Raw(1)? }\nfunc main() -> i32 { let _ = f(); return 0 }\n")
+    imported("KD3201", "match misses case", "func main() -> i32 { return match parse.Digit(b\"\") { Result.Ok(v) => v as i32, parse.ParseErr.Empty => 1, } }\n")
+    imported("KD3206", "match repeats arm", "func main() -> i32 { return match parse.Digit(b\"\") { Result.Ok(v) => v as i32, parse.ParseErr.Empty => 1, parse.ParseErr.Empty => 2, _ => 3, } }\n")
+    imported("KD3210", "fail outside set", "func f() -> i32 ! parse.ParseErr { fail parse.RangeErr.TooBig.{digit: 1} }\nfunc main() -> i32 { let _ = f(); return 0 }\n")
+    imported("KD3210", "fail without data", "func f() -> i32 ! parse.RangeErr { fail parse.RangeErr.TooBig }\nfunc main() -> i32 { let _ = f(); return 0 }\n")
+    imported("KD3206", "match other enum", "func main() -> i32 { return match parse.Digit(b\"\") { Result.Ok(v) => v as i32, parse.RangeErr.TooBig => 1, _ => 3, } }\n")
+    imported("KD3201", "match misses ok", "func main() -> i32 { return match parse.Digit(b\"\") { parse.ParseErr.Empty => 1, parse.ParseErr.NotDigit => 2, } }\n")
+    imported("KD3201", "match misses errno", "func main() -> i32 { return match parse.Raw(1) { Result.Ok(v) => v, } }\n")
+    imported("KD3202", "question in plain", "func main() -> i32 { return parse.Raw(1)? }\n")
+    imported("", "dropped result", "func main() -> i32 { parse.Raw(1); return 0 }\n")
+    imported("KD3202", "local narrower", "func main() -> i32 { let r: u8 ! parse.ParseErr = parse.Small(b\"5\")\nreturn r.err }\n")
+}
+func importedNames() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    imported("KD2002", "unknown function", "func main() -> i32 { return parse.Nothing(1) }\n")
+    imported("KD2005", "unknown type", "func main() -> i32 { var p: parse.Nothing\nreturn 0 }\n")
+    imported("KD2006", "too many arguments", "func main() -> i32 { return parse.Raw(1, 2) ?? 0 }\n")
+    imported("KD2006", "too few arguments", "func main() -> i32 { return parse.Raw() ?? 0 }\n")
+    imported("KD2015", "argument type", "func main() -> i32 { return parse.Raw(\"x\") ?? 0 }\n")
+    imported("KD2030", "unknown field", "func main() -> i32 { let p = parse.Pair.{a: 1, b: 2}\nreturn p.c }\n")
+    imported("KD2030", "unknown field literal", "func main() -> i32 { let p = parse.Pair.{a: 1, c: 2}\nreturn p.a }\n")
+    imported("KD2302", "unknown variant", "func main() -> i32 { let m = parse.Mode.Medium\nreturn m as i32 }\n")
+    imported("KD2002", "unknown method", "func main() -> i32 { let p = parse.Pair.{a: 1, b: 2}\nreturn p.Total() }\n")
+    imported("KD2015", "assign type", "func main() -> i32 { var n: i32 = 0\nn = parse.Pair.{a: 1, b: 2}\nreturn n }\n")
+    imported("KD2015", "record plus", "func main() -> i32 { let p = parse.Pair.{a: 1, b: 2}\nlet q = p + p\nreturn q.a }\n")
+    imported("KD2301", "match misses variant", "func f(m: parse.Mode) -> i32 { return match m { parse.Mode.Fast => 1, } }\nfunc main() -> i32 { return f(parse.Mode.Slow) }\n")
+    imported("KD2015", "return type", "func f() -> str { return parse.Raw(1) ?? 0 }\nfunc main() -> i32 { return f().len as i32 }\n")
+    imported("", "optional val", "func main() -> i32 { return parse.Maybe(1).val }\n")
+    imported("KD4201", "missing uses", "func main() -> i32 { return parse.Load(\"x\") }\n")
+    imported("KD2015", "result as value", "func main() -> i32 { let n: i32 = parse.Raw(1)\nreturn n }\n")
+    imported("", "narrow argument", "func main() -> i32 { let n: i64 = 5\nreturn parse.Raw(n) ?? 0 }\n")
+    imported("", "condition type", "func main() -> i32 { if parse.Pair.{a: 1, b: 2} { return 1 }\nreturn 0 }\n")
+    imported("KD2006", "method arguments", "func main() -> i32 { let p = parse.Pair.{a: 1, b: 2}\nreturn p.Diff(3) }\n")
+    imported("KD2015", "argument record", "struct Other { a: i32, b: i32 }\nfunc main() -> i32 { return parse.Sum(Other.{a: 1, b: 2}) }\n")
+}
+func untypedFailures() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    one("KD3210", "fail variant untyped", digit, "func f() -> !i32 { fail Parse.Empty }\nfunc main() -> i32 { return f() ?? 7 }\n")
+    one("KD3210", "fail variable untyped", digit, "func f(e: Parse) -> !i32 { fail e }\nfunc main() -> i32 { return f(Parse.NotDigit) ?? 7 }\n")
+    one("KD3210", "fail variant void", digit, "func f() -> !void { fail Parse.Empty }\nfunc main() -> i32 { return f().err }\n")
+    one("KD3210", "fail text", "", "func f() -> !i32 { fail \"no\" }\nfunc main() -> i32 { return f() ?? 7 }\n")
+}
+func spaces() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    space("", "mistakes corrected", "println(v.Add(toView.Direction(d)).x as i64)")
+    space("KD2015", "dir of other space", "println(v.Add(d).x as i64)")
+    space("KD2015", "distance", "println(v.Distance(w) as i64)")
+    space("KD2015", "wrong transform", "println(toView.Point(m).x as i64)")
+    space("KD2015", "compose", "println(space.Compose(toView, toWorld).Point(w).x as i64)")
+    space("KD2015", "sum of positions", "println(w.Add(w).x as i64)")
+    space("KD2015", "plus positions", "println((w + w).x as i64)")
+    space("KD2015", "mix srgb", "println(c.Mix(c, 0.5).r as i64)")
+    space("KD2015", "decode twice", "println(l.ToLinear().r as i64)")
+    space("KD2015", "store", "var at: space.Pos<space.World>\n    at = v\n    println(at.x as i64)")
+    space("KD2015", "pointer", "let q: &space.Pos<space.View> = &w\n    println(q.x as i64)")
+    space("KD2015", "not", "println(!w)")
+}
+func errorForms() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    one("KD2415", "arm condition", digit, "func main() -> i32 { return match digit(b\"\") { Result.Ok(v) => v as i32, Parse.Empty => 1, Parse.NotDigit if true => 2, _ => 3, } }\n")
+    one("KD2415", "arm every error", digit, "func main() -> i32 { return match digit(b\"\") { Result.Ok(v) => v as i32, Result.Err(e) => 1, } }\n")
+    one("KD2415", "arm whole enum", digit, "func main() -> i32 { return match digit(b\"\") { Result.Ok(v) => v as i32, Parse => 1, } }\n")
+    one("KD2415", "block arm value", digit, "func main() -> i32 { return match digit(b\"\") { Result.Ok(v) => v as i32, Parse.Empty => 1, Parse.NotDigit => { 2 } } }\n")
+    one("KD2415", "struct in set", digit, "struct S { n: i32 }\nfunc f() -> i32 ! S { return 1 }\nfunc main() -> i32 { return f() ?? 0 }\n")
+    one("KD2415", "stored variant data", "", "enum Bad { Byte { offset: u32, byte: u8 }, End }\nfunc f() -> i32 ! Bad { let e = Bad.Byte.{offset: 7, byte: 1}; fail e }\nfunc main() -> i32 { return f() ?? 0 }\n")
+    one("KD2415", "context", "", "enum Bad { Byte { offset: u32, byte: u8 }, End }\nfunc f() -> i32 ! Bad { fail Bad.End }\n@trace(t)\nfunc g(t: &mut ErrorTrace) -> i32 ! Bad { return f().context(\"x\")? }\nfunc main() -> i32 { var log: ErrorTrace; return g(&mut log) ?? 0 }\n")
+    one("KD1001", "default in variant", "", "enum Bad { Byte { offset: u32 = 3, byte: u8 }, End }\nfunc f() -> i32 ! Bad { fail Bad.End }\nfunc main() -> i32 { return f() ?? 0 }\n")
+    one("KD2415", "fail variable with data", "", "enum Bad { Byte { offset: u32, byte: u8 }, End }\nfunc f(e: Bad) -> i32 ! Bad { fail e }\nfunc main() -> i32 { return 0 + (f(Bad.End) ?? 1) }\n")
+    one("KD2415", "alternatives with names", "", "enum Bad { A(u8), B(u8) }\nfunc f() -> i32 ! Bad { fail Bad.A(1) }\nfunc main() -> i32 { return match f() { Result.Ok(v) => v, Bad.A(x) | Bad.B(x) => x as i32, } }\n")
+    one("KD2415", "variant number large", "", "enum Bad { A = 70000, B }\nfunc f() -> i32 ! Bad { fail Bad.A }\nfunc main() -> i32 { return f() ?? 0 }\n")
+    one("KD2415", "same variant number", "", "enum Bad { A = 1, B = 1 }\nfunc f() -> i32 ! Bad { fail Bad.A }\nfunc main() -> i32 { return f() ?? 0 }\n")
+}
+func otherForms() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    one("KD2415", "trait", "", "trait Named { func Name() -> i32; }\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "impl", "", "struct S { n: i32 }\nimpl S { func Get(s: &S) -> i32 { return s.n } }\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "type alias", "", "type Meters = f64;\nfunc main() -> i32 { let m: Meters = 1.0\nreturn m as i32 }\n")
+    one("KD2415", "capability", "", "capability Read { read(dst: []mut u8) -> !usize }\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "closure", "", "func main() -> i32 { let f = |x: i32| x + 1\nreturn f(1) }\n")
+    one("KD2415", "function value", "", "func add(a: i32) -> i32 { return a + 1 }\nfunc main() -> i32 { let f = add\nreturn f(1) }\n")
+    one("KD2415", "tuple type", "", "func pair() -> (i32, i32) { return (1, 2) }\nfunc main() -> i32 { let (a, b) = pair()\nreturn a + b }\n")
+    one("KD2415", "if value", "", "func main() -> i32 { let x = if os.argc() > 1 { 1 } else { 2 }\nreturn x }\n")
+    one("KD2415", "array untyped", "", "func main() -> i32 { let a = [1, 2, 3]\nreturn a[0] as i32 }\n")
+    one("KD2415", "match binding", "", "func main() -> i32 { return match os.argc() { n => n as i32, } }\n")
+    one("KD2415", "match guard", "", "func main() -> i32 { return match os.argc() { 1 if true => 1, _ => 2, } }\n")
+    one("KD2415", "match block arm", "", "func main() -> i32 { return match os.argc() { 1 => { 5 } _ => 2, } }\n")
+    one("KD2415", "match payload", "", "enum Shape { Dot, Circle(i32) }\nfunc main() -> i32 { let s = Shape.Circle(4)\nreturn match s { Shape.Dot => 0, Shape.Circle(r) => r, } }\n")
+    one("KD2415", "enum shorthand", "", "enum Mode { Fast, Slow }\nfunc main() -> i32 { let m: Mode = .Slow\nreturn m as i32 }\n")
+    one("KD2415", "enum payload value", "", "enum Shape { Dot, Circle(i32) }\nfunc main() -> i32 { let s: Shape = Shape.Circle(4)\nreturn 0 }\n")
+    one("KD2415", "generic enum", "", "enum Opt<T> { None, Some(T) }\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "binary literal", "", "func main() -> i32 { return 0b101 }\n")
+    one("KD2415", "money", "", "func main() -> i32 { let m: Money = $2.00\nreturn 0 }\n")
+    one("KD2415", "minutes", "", "func main() -> i32 { let d: Duration = 5m\nreturn 0 }\n")
+    one("KD2415", "decimal bytes", "", "func main() -> i32 { let d: Bytes = 5KB\nreturn 0 }\n")
+    one("KD2415", "isize", "", "func main() -> i32 { let d: isize = 5\nreturn d as i32 }\n")
+    one("KD2415", "u32be", "", "func main() -> i32 { let d: u32be = 5\nreturn d as i32 }\n")
+    one("KD2415", "dec large exponent", "", "func main() -> i32 { let d: f64 = 1.0e30\nreturn (d / 1.0e30) as i32 }\n")
+    one("KD2415", "vector", "", "func main() -> i32 { let v: vec4f = vec4f.splat(1.0)\nreturn 0 }\n")
+    one("KD2415", "panic", "", "func main() -> i32 { if os.argc() == 9 { panic(\"no\") }\nreturn 0 }\n")
+    one("KD2415", "assert message", "", "func main() -> i32 { assert(os.argc() > 0, \"no\")\nreturn 0 }\n")
+    one("KD2415", "min", "", "func main() -> i32 { return min(1, 2) }\n")
+    one("KD2415", "sqrt", "", "func main() -> i32 { return sqrt(4.0) as i32 }\n")
+    one("KD2415", "math sin", "", "func main() -> i32 { return math.sin(0.0) as i32 }\n")
+    one("KD2415", "unwrap or", "", "func f() -> ?i32 { return some(1) }\nfunc main() -> i32 { return f().unwrap_or(2) }\n")
+    one("KD2415", "iterator", "", "func main() -> i32 { let a: [3]i32 = [1, 2, 3]\nlet s = a[..].iter().map(|x: i32| x + 1).sum()\nreturn s }\n")
+    one("KD2015", "struct equal", "", "struct P { a: i32 }\nfunc main() -> i32 { let p = P.{a: 1}\nif p == p { return 1 }\nreturn 0 }\n")
+    one("KD2415", "text plus", "", "func main() -> i32 { let s = \"a\" + \"b\"\nreturn s.len as i32 }\n")
+    one("KD2415", "text less", "", "func main() -> i32 { if \"a\" < \"b\" { return 1 }\nreturn 0 }\n")
+    one("KD2415", "float remainder", "", "func main() -> i32 { let x: f64 = 5.0\nreturn (x % 3.0) as i32 }\n")
+    one("KD2415", "format expression", "", "func main() -> i32 uses /io/stdout:wo { let a: i32 = 1\nprintln(\"{a + 1}\")\nreturn 0 }\n")
+    one("KD2006", "print too few", "", "func main() -> i32 uses /io/stdout:wo { println(\"{} {}\", 1)\nreturn 0 }\n")
+    one("KD2006", "print too many", "", "func main() -> i32 uses /io/stdout:wo { println(\"{}\", 1, 2)\nreturn 0 }\n")
+    one("KD2415", "const expression", "", "const N: usize = 4 * 2\nfunc main() -> i32 { return N as i32 }\n")
+    one("KD2415", "const shift", "", "const N: usize = 1 << 4\nfunc main() -> i32 { return N as i32 }\n")
+    one("KD2415", "const array", "", "const A: [2]i32 = [1, 2]\nfunc main() -> i32 { return A[0] }\n")
+    one("KD2415", "var array", "", "var a: [2]i32 = [1, 2]\nfunc main() -> i32 { return a[0] }\n")
+    one("KD2415", "var computed", "", "var a: i32 = 4 * 2\nfunc main() -> i32 { return a }\n")
+    one("KD2415", "var record", "", "struct P { a: i32 }\nvar p: P = P.{a: 1}\nfunc main() -> i32 { return p.a }\n")
+    one("KD2415", "field default call", "", "func f() -> i32 { return 1 }\nstruct P { a: i32 = 1 + 2 }\nfunc main() -> i32 { let p = P.{}\nreturn p.a }\n")
+    one("KD2415", "three type parameters", "", "struct T<A, B, C> { a: A, b: B, c: C }\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "const generic", "", "struct Ring<T, const N: usize> { items: [N]T }\nfunc main() -> i32 { var r: Ring<i32, 4>\nreturn r.items.len as i32 }\n")
+    one("KD2415", "trait bound", "", "func same<T: Eq>(a: T) -> T { return a }\nfunc main() -> i32 { return same(1) }\n")
+    one("KD2415", "channel of records", "", "struct P { a: i32 }\nfunc main() -> i32 { let c = chan<P>(2)\nreturn 0 }\n")
+    one("KD2415", "channel computed size", "", "func main() -> i32 { let n: usize = 2\nlet c = chan<i32>(n)\nreturn 0 }\n")
+    one("KD2415", "channel too large", "", "func main() -> i32 { let c = chan<i32>(300)\nreturn 0 }\n")
+    one("KD2415", "alt receive", "", "func main() -> i32 { let c = chan<i32>(2)\nc <- 1\nalt { v := <-c => { return v } _ => {} }\nreturn 0 }\n")
+    one("KD2415", "par for", "", "func main() -> i32 { var a: [4]i32\npar for i in 0..4 { a[i] = 1 }\nreturn a[0] }\n")
+    one("KD2415", "nested par", "", "func f() {}\nfunc main() -> i32 { par { par { f(); f() }\nf() }\nreturn 0 }\n")
+    one("KD2415", "return in par", "", "func f() {}\nfunc main() -> i32 { par { { return 1 }\nf() }\nreturn 0 }\n")
+    one("KD2415", "arena computed", "", "func main() -> i32 { let n: usize = 64\narena a(n) { }\nreturn 0 }\n")
+    one("KD2415", "rfork", "", "func main() -> i32 { rfork(0) { }\nreturn 0 }\n")
+    one("KD2415", "import names", "", "import std.text.{ParseU64}\nfunc main() -> i32 { let n = ParseU64(\"5\")\nreturn 0 }\n")
+    one("KD4201", "spawn", "", "func main() -> i32 { let p = proc.run_shell(\"x\")\nreturn 0 }\n")
+    one("KD2415", "unknown builtin", "", "func main() -> i32 uses /fs:rw { let r = fs.chown(\"x\", 1)\nreturn 0 }\n")
+    one("KD2002", "unknown namespace", "", "func main() -> i32 { return foo.bar(1) }\n")
+    one("KD2415", "main arguments", "", "func main(a: i32) -> i32 { return a }\n")
+    one("KD2415", "main result type", "", "func main() -> i64 { return 5 }\n")
+    one("KD2415", "main text result", "", "func main() -> str { return \"x\" }\n")
+    one("KD2415", "many parameters", "", "func f(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32, j: i32, k: i32, l: i32, m: i32, n: i32, o: i32, p: i32, q: i32) -> i32 { return a }\nfunc main() -> i32 { return f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17) }\n")
+    one("KD2415", "threads budget", "", "@budget(threads = 100)\nfunc main() -> i32 { return 0 }\n")
+    one("KD8003", "stack frames", "", "func a(n: i32) -> i32 { let x: i32 = n + 1; let y: i32 = (n * 2 + 1) * (n + 3) - (n - 1) * (n + 2); return x + y }\n@budget(stack = 64B)\nfunc main() -> i32 { return a(a(1) * a(2)) + a(a(3)) }\n")
+    one("KD2415", "extern", "", "extern func puts(s: str) -> i32;\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "extern c", "", "extern \"c\" func puts(s: str) -> i32 uses /unsafe/ffi:ctl;\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "address of literal", "", "func f(a: &i32) -> i32 { return *a }\nfunc main() -> i32 { return f(&5) }\n")
+    one("KD2415", "raw string", "", "func main() -> i32 { let s = \"\\u{41}\"\nreturn s.len as i32 }\n")
+    one("KD2415", "unknown escape", "", "func main() -> i32 { let s = \"\\q\"\nreturn s.len as i32 }\n")
+    one("KD2415", "let group", "", "func main() -> i32 { let (\n a = 1\n b = 2\n )\nreturn a + b }\n")
+    one("KD2415", "offsetof", "", "struct P { a: i32, b: i32 }\nfunc main() -> i32 { return @offsetof(P, b) as i32 }\n")
+    one("KD2415", "dollar bytes intrinsic", "", "func main() -> i32 { let b = @bytes(\"ab\")\nreturn b.len as i32 }\n")
+    one("KD2415", "embed", "", "func main() -> i32 { let b = @embed_str(\"main.kd\")\nreturn b.len as i32 }\n")
+    one("KD2415", "str parse", "", "func main() -> i32 { let v = str.parse_i64(\"42\")\nreturn 0 }\n")
+    one("KD2415", "trim", "", "func main() -> i32 { return \" a \".trim().len as i32 }\n")
+    one("KD2415", "bench", "", "bench \"b\" { let _ = 1 }\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "suite", "", "unit \"b\" { expect 1 == 1; }\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "slice literal", "", "func f(a: []i32) -> i32 { return a[0] }\nfunc main() -> i32 { return f([1, 2]) }\n")
+    one("KD2902", "recursive constant", "", "const A: i32 = A\nfunc main() -> i32 { return A }\n")
+    one("KD2415", "forward constant", "", "const A: i32 = B\nconst B: i32 = 2\nfunc main() -> i32 { return A }\n")
+    one("KD2001", "shadow pkg name", "", "var main: i32\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "question on optional", "", "func f() -> ?i32 { return some(1) }\nfunc g() -> !i32 { return f()? }\nfunc main() -> i32 { return g() ?? 1 }\n")
+    one("KD1001", "syntax", "", "func main( -> i32 { return 0 }\n")
+    one("KD1001", "unclosed", "", "func main() -> i32 { return 0\n")
+    one("KD1001", "unclosed text", "", "func main() -> i32 { let s = \"abc\nreturn 0 }\n")
+}
+
+// Mistakes that the checker library does not look for.
+func mistakes() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let names = """
+        struct P { n: i32 }
+        func (p: P) add(n: i32) -> i32 { return p.n + n }
+        func nop() {}
+        func raw() -> !i32 { return 1 }
+
+        """
+    one("KD2002", "undefined variable", names, "func main() -> i32 { return missing }\n")
+    one("KD2002", "undefined variable in an argument", names, "func main() -> i32 { let p = P.{n: 1}\nreturn p.add(missing) }\n")
+    one("KD2002", "undefined constant as a length", "", "var a: [N]i32\nfunc main() -> i32 { return a[0] }\n")
+    one("KD2002", "undefined initializer", "", "const A: i32 = missing\nfunc main() -> i32 { return A }\n")
+    one("KD2002", "undefined method", names, "func main() -> i32 { let p = P.{n: 1}\nreturn p.sub(1) }\n")
+    one("KD2006", "arguments of a method", names, "func main() -> i32 { let p = P.{n: 1}\nreturn p.add(1, 2) }\n")
+    one("KD2015", "value of a function without a result", names, "func main() -> i32 { let x = nop()\nreturn 0 }\n")
+    one("KD2015", "record for a number", names, "func main() -> i32 { let p = P.{n: 1}\nlet n: i32 = p\nreturn n }\n")
+    one("KD2015", "index of a number", "", "func main() -> i32 { let n = 5\nreturn n[0] }\n")
+    one("KD2015", "* of a number", "", "func main() -> i32 { let n = 5\nreturn *n }\n")
+    one("KD2015", "loop over a number", "", "func main() -> i32 { let n = 5\nfor x in n { }\nreturn 0 }\n")
+    one("KD2015", "cast of a text", "", "func main() -> i32 { return \"a\" as i32 }\n")
+    one("KD2015", "?? on a number", "", "func main() -> i32 { let n = 1\nreturn (n ?? 2) as i32 }\n")
+    one("KD2015", "? on a number", "", "func main() -> !i32 { return 1? }\n")
+    one("KD2016", "return without a value", "", "func main() -> i32 { return }\n")
+    one("KD2503", "none without a type", "", "func main() -> i32 { let x = none\nreturn 0 }\n")
+    one("KD2503", "type parameter that nothing binds", "", "func z<T>() -> i32 { return 1 }\nfunc main() -> i32 { return z() }\n")
+    one("KD3202", "? in a function without a result", names, "func main() -> i32 { return raw()? }\n")
+    one("KD3210", "fail in a function without a result", "", "func main() -> i32 { fail 1 }\n")
+    one("KD1001", "break outside a loop", "", "func main() -> i32 { break\nreturn 0 }\n")
+    one("KD1001", "format field without an end", "", "func main() uses /io/stdout:wo { let n = 1\nprintln(\"{n\") }\n")
+}
+
+func imports() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    library("", "import of a package without errors", "pkg lib\nfunc F() -> i32 { return 1 }\n")
+    library("KD2015", "type error in an import", "pkg lib\nfunc F() -> i32 { return \"x\" }\n")
+    library("KD3203", "dropped result in an import", "pkg lib\nfunc G() -> !i32 { return 1 }\nfunc F() -> i32 { G(); return 1 }\n")
+    library("KD1001", "syntax error in an import", "pkg lib\nfunc F( -> i32 { return 1 }\n")
+    library("KD1001", "missing brace at the end of an import", "pkg lib\nfunc F() -> i32 { return 1\n")
+    library("KD2415", "unsupported form in an import", "pkg lib\ntrait Named { func Name() -> i32; }\nfunc F() -> i32 { return 1 }\n")
+    library("KD3201", "typed error in an import", "pkg lib\nimport \"example.com/app/parse\"\nfunc F() -> i32 { return match parse.Digit(b\"\") { Result.Ok(v) => v as i32, parse.ParseErr.Empty => 1, } }\n")
+    library("KD5001", "import cycle", "pkg lib\nimport \"example.com/app/back\"\nfunc F() -> i32 { return back.F() }\n")
+    library("KD5003", "import of a missing folder", "pkg lib\nimport \"example.com/app/nothing\"\nfunc F() -> i32 { return nothing.F() }\n")
+    library("KD5003", "import of a folder with another package name", "pkg other\nfunc F() -> i32 { return 1 }\n")
+    let two = "pkg lib\nfunc F() -> i32 { return 1 }\n"
+    save(path("app/lib/view.kdm"), "x\n")
+    library("KD2415", "import of a folder with a component", two)
+    fs.unlink(path("app/lib/view.kdm"))
+    save(path("app/lib/z.kd"), "pkg other\n")
+    library("KD5005", "import of a folder with two packages", two)
+    fs.unlink(path("app/lib/z.kd"))
+    one("KD5002", "import of an unknown library", "import std.nothing\n", "func main() -> i32 { return 0 }\n")
+    one("KD2002", "unknown function of a library", "import std.text\n", "func main() -> i32 { return text.Nothing(1) }\n")
+    one("KD2015", "argument of a library function", "import std.text\n", "func main() -> i32 { let n = text.ParseU64(5)\nreturn 0 }\n")
+}
+
+// build refuses each package without main. check compiles its functions, so
+// it finds what a program that uses the package would find.
+func libraries() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let names: [6]str = ["library without errors", "library that fails with an enum in an untyped function", "library with an unsupported form", "library that uses a parameter type wrongly", "library method with an undefined name", "package main without a function main"]
+    let codes: [6]str = ["", "KD3210", "KD2415", "KD2015", "KD2002", "KD2002"]
+    let sources: [6]str = [
+        "pkg one\nfunc F(n: i32) -> i32 { return n + 1 }\nfunc G<T>(a: T) -> T { return a }\n",
+        "pkg one\nenum E { A, B }\nfunc F() -> !i32 { fail E.A }\n",
+        "pkg one\nfunc F(n: i32) -> i32 { let f = |x: i32| x + n\nreturn f(1) }\n",
+        "pkg one\nstruct P { n: i32 }\nfunc F(p: P) -> i32 { return p }\n",
+        "pkg one\nstruct P { n: i32 }\nfunc (p: P) F() -> i32 { return p.n + missing }\n",
+        "pkg main\nfunc F() -> i32 { return 1 }\n",
+    ]
+    for i in 0..names.len {
+        let mark = used
+        save(path("one/main.kd"), sources[i])
+        let status = command("check", "", path("one"))
+        let first = text()
+        let other = build(path("one"))
+        let second = text()
+        var problem = ""
+        if codes[i] == "" {
+            if status != 0 || !str.contains(first, "check passed (") { problem = "check refuses it" }
+        } else if status != 1 || refusal(first).code != codes[i] { problem = "check does not report the expected code" }
+        if other != 2 || refusal(second).code != "KD2002" { problem = "build does not ask for a function main" }
+        report(names[i], problem, first, second)
+        used = mark
+    }
+}
+
+// The file form of check compiles a file that declares main.
+func files() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let file = path("one/main.kd")
+    var source = cat("pkg main\n", cat(digit, "func main() -> i32 { return match digit(b\"\") { Result.Ok(v) => 1, Parse => 2, } }\n"))
+    save(file, source)
+    compare("one file with an unsupported form", file, "KD2415", source)
+    source = "#!/usr/bin/env -S kuda run\nimport std.text\nfunc main() -> i32 { let n = text.Nothing(1)\nreturn 0 }\n"
+    save(file, source)
+    compare("script with an unknown function of a library", file, "KD2002", source)
+    source = "#!/usr/bin/env -S kuda run\nimport std.text\nfunc main() -> i32 { let n = text.ParseU64(\"1\")\nreturn 0 }\n"
+    save(file, source)
+    compare("script without a package clause", file, "", source)
+    compare("folder with a script", path("one"), "", source)
+    // Without main it is a part of a package, and only the checker reads it.
+    save(file, "pkg part\nenum E { A }\nfunc F() -> !i32 { fail E.A }\n")
+    let status = command("check", "", file)
+    let first = text()
+    var problem = ""
+    if status != 0 { problem = "check compiles a file without main" }
+    report("one file without main", problem, first, "")
+    // verify has the rules of build too.
+    save(file, "pkg main\nfunc main() -> i32 { return missing }\n")
+    let other = command("verify", "", path("one"))
+    let second = text()
+    problem = ""
+    if other != 1 || refusal(second).code != "KD2002" { problem = "verify does not report KD2002" }
+    report("verify reports an undefined variable", problem, second, "")
+}
+
+// check writes no file, so a folder without write permission is enough.
+func readOnly() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    save(path("locked/main.kd"), "pkg main\nfunc main() -> i32 { return 0 }\n")
+    let lock: [2]str = ["555", path("locked")]
+    let open: [2]str = ["755", path("locked")]
+    var problem = ""
+    let _locked = run("/bin/chmod", lock)
+    let args: [6]str = ["-i", "-C", path("locked"), compiler, "check", "."]
+    let status = run("/usr/bin/env", args)
+    let first = text()
+    let _open = run("/bin/chmod", open)
+    let look: [6]str = ["-i", "-C", path("locked"), "/bin/ls", "-A", "."]
+    if status != 0 { problem = "check fails in the folder" }
+    else if run("/usr/bin/env", look) != 0 || text() != "main.kd\n" { problem = "check left a file in the folder" }
+    report("folder without write permission", problem, first, text())
+}
+
+// Programs of the repository that both commands accept.
+func valid() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let programs: [21]str = [
+        "examples/hello_cell.kd",
+        "examples/wc_script.kd",
+        "kudac/standalone",
+        "kudac/standalone/testdata/counts.kd",
+        "kudac/standalone/testdata/libraries.kd",
+        "kudac/standalone/testdata/pgo.kd",
+        "kudac/standalone/testdata/runtime.kd",
+        "kudac/standalone/testdata/target.kd",
+        "scripts/package_selfhost_native.kd",
+        "scripts/selfhost_native.kd",
+        "scripts/test_kudac_capacity.kd",
+        "scripts/test_kudac_errors.kd",
+        "scripts/test_kudac_native_io.kd",
+        "scripts/test_kudac_native_serve.kd",
+        "scripts/test_kudac_native_v011.kd",
+        "scripts/test_kudac_seal.kd",
+        "scripts/test_kudac_space.kd",
+        "scripts/test_kudac_tape.kd",
+        "scripts/test_kudac_verdict.kd",
+        "one",
+        "app/cmd",
+    ]
+    save(path("one/main.kd"), "pkg main\nfunc unused() -> i32 { return missing }\nfunc main() -> i32 { return 0 }\n")
+    save(path("app/cmd/main.kd"), "pkg main\nimport \"example.com/app/parse\"\nfunc main() -> i32 { return match parse.Small(b\"7\") { Result.Ok(v) => v as i32, parse.ParseErr.Empty | parse.ParseErr.NotDigit => 1, parse.RangeErr.TooBig { digit } => digit as i32, } }\n")
+    for i in 0..programs.len {
+        let mark = used
+        var target = programs[i]
+        if i + 2 >= programs.len { target = path(target) }
+        compare(cat("valid program ", programs[i]), target, "", "")
+        used = mark
+    }
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_verdict path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-verdict.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    // env -C changes the folder, so the compiler needs an absolute path.
+    let real: [1]str = [compiler]
+    if run("/usr/bin/realpath", real) != 0 || outputSize < 2 { eprintln("FAIL finding {}", compiler); return 1 }
+    compiler = cat(output[0..outputSize - 1].as_str(), "")
+    let folders: [8]str = ["-p", path("one"), path("locked"), path("app/cmd"), path("app/use"), path("app/lib"), path("app/back"), path("app/parse")]
+    if run("/bin/mkdir", folders) != 0 { eprintln("FAIL creating folders: {}", text()); return 1 }
+    save(path("app/kuda.toml"), "[package]\nname = \"app\"\nmodule = \"example.com/app\"\n")
+    save(path("app/parse/parse.kd"), parsePackage())
+    save(path("app/back/back.kd"), "pkg back\nimport \"example.com/app/lib\"\nfunc F() -> i32 { return lib.F() }\n")
+    save(path("app/use/main.kd"), useSource)
+    typedErrors()
+    importedNames()
+    untypedFailures()
+    spaces()
+    errorForms()
+    otherForms()
+    mistakes()
+    imports()
+    libraries()
+    files()
+    readOnly()
+    valid()
+    let cleanup: [3]str = ["-rf", "--", folder]
+    let cleaned = run("/bin/rm", cleanup)
+    if failed != 0 { println("{} of {} cases failed", failed, cases) }
+    if cleaned != 0 || failed != 0 { return 1 }
+    return 0
+}

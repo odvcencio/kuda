@@ -70,6 +70,7 @@ Run `kuda fix --json file.kd` to retrieve structured AutoFix edits for diagnosti
 | `KD2412` | `error` | `type` | Non-constant or out-of-range SIMD shuffle index | Supply N constant integer indices in [0, 2*N). |
 | `KD2413` | `error` | `type` | Unsupported SIMD saturating or reduction operation | Use integer vectors for saturating ops and Vec<T, N> for reductions. |
 | `KD2414` | `error` | `type` | Requested SIMD CPU feature unavailable for target | Pass --simd=auto, --simd=scalar, or a feature matching the target (avx2/neon for bin/gopkg/native, simd128 for wasm32/js). |
+| `KD2415` | `error` | `type` | Form of the language that the native compiler does not support yet | The message names the form. The program can be correct. Write it without that form, or build it with another toolchain. Self-hosted compiler only. |
 | `KD2501` | `error` | `generics` | Generic type argument arity mismatch | Provide one concrete type argument for each declared type parameter `<T, U, ...>`. |
 | `KD2502` | `error` | `generics` | Conflicting generic type inference | Ensure all arguments mapped to the same type parameter share the same concrete type or cast explicitly. |
 | `KD2503` | `error` | `generics` | Uninferred generic type parameter | Add an explicit concrete type annotation on the binding, e.g. `let b: Box<i64> = Box.{ val: 1i64 };`. |
@@ -199,8 +200,8 @@ Run `kuda fix --json file.kd` to retrieve structured AutoFix edits for diagnosti
 | `KD7017` | `warning` | `lint` | `{name}` in a string outside a print call | Pass the string directly to `print`, `println`, `eprint` or `eprintln`, or build the text explicitly. |
 | `KD7018` | `warning` | `lint` | Call of a function marked `@deprecated` | Call the replacement that the message names. |
 
-`KD2016` to `KD2018`, `KD3403` and `KD3404` come from the self-hosted compiler,
-and `KD7015` to `KD7018` from its linter. `KD7015` to `KD7017` need `kuda lint --strict`.
+`KD2016` to `KD2018`, `KD2415`, `KD3403` and `KD3404` come from the self-hosted
+compiler, and `KD7015` to `KD7018` from its linter. `KD7015` to `KD7017` need `kuda lint --strict`.
 `KD7018` also appears in plain `kuda lint` and in `kuda check <dir>`, where it
 does not change the exit status. These codes are not in
 `frontend/diag_catalog.go`, so the count of 155 does not include them and

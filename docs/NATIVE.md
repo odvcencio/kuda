@@ -757,12 +757,16 @@ preview, run the suites against the compiler you want to test.
 ./facts ./bin/kuda
 ./bin/kuda build -o ./darwin scripts/test_kudac_darwin.kd
 ./darwin ./bin/kuda
+./bin/kuda build -o ./verdict scripts/test_kudac_verdict.kd
+./verdict ./bin/kuda
 ~~~
 
 The capacity suite generates packages of up to 1.1 MB in a temporary
 folder. It takes about 15 seconds on an x86-64 desktop.
 The darwin suite builds programs for macOS and checks the files, but runs
 none of them.
+The verdict suite runs `check` and `build` on 220 small packages and programs
+and compares the code, the position and the reason. It takes about 5 seconds.
 The seal, tape, where, error and facts suites need a Linux/amd64 host; the tape suite
 also needs a loopback network. The seal suite skips
 the Landlock checks on a kernel older than 6.2. The first two suites passed on

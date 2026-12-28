@@ -19,7 +19,8 @@ var trusted: [256]bool
 var inputStart: [256]usize
 var inputEnd: [256]usize
 var packageText: [1048832]u8
-// Compile without writing the program.
+// Compile without writing the output file. `check`, `verify` and `kuda facts`
+// do this.
 var dryBuild: bool
 
 func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
@@ -28,6 +29,7 @@ func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
     first[unitCount] = start
     last[unitCount] = count-1
     pos = start
+    if is("module") { problem("the clause 'module': write pkg") }
     need("pkg")
     ident()
     while take(".") { ident() }
@@ -45,24 +47,19 @@ func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
     if !builtin && ns != 0 {
         if ownerNode[ns] != loadingNode { problem("KD5011 conflicting package names") }
         for u in 1..unitCount {
-            if trusted[u] && module[u] == ns { problem("cannot extend bundled package") }
+            if trusted[u] && module[u] == ns { problem("KD5011 cannot extend bundled package") }
         }
     }
     if builtin {
         if name == "system" { systemNS = ns }
         if name == "linuxrt" { netNS = ns }
     } else {
-        if name == "system" || name == "linuxrt" { problem("reserved runtime namespace") }
+        if name == "system" || name == "linuxrt" { problem("KD5011 reserved runtime namespace") }
         if root == 0 { root = ns }
     }
 }
-func loadSource(path: str) uses /fs:rw {
-    let start = filled
-    readSource(path)
-    // A _test.kd file ships in no build, so the lock and the manifest's
-    // capability list do not cover it.
-    if testing && useManifest && suffix(path,"_test.kd") { kudac.IncludeTest(loadingNode) }
-    else if useManifest && !checkingImports && !kudac.IncludeSource(path,storage[start..filled],loadingNode) { problem("manifest input capacity") }
+// Blank the first line of a script and add the package clause that it can omit.
+func scriptHeader(start: usize) {
     if filled-start >= 2 && storage[start] == 35 && storage[start+1] == 33 {
         let prefix = b"pkg main"
         var i = start
@@ -71,13 +68,24 @@ func loadSource(path: str) uses /fs:rw {
             i = i+1
         }
         if !kudac.ScriptHasPackage(storage[i..filled]) {
-            if i-start < prefix.len { problem("short script header") }
+            if i-start < prefix.len { problem("KD2415 not supported by the native compiler yet: a first line of a script shorter than 8 bytes") }
             for j in 0..prefix.len { storage[start+j] = prefix[j] }
         }
     }
+}
+func includeSource(path: str,start: usize) {
+    if useManifest && !kudac.IncludeSource(path,storage[start..filled],loadingNode) { problem("manifest input capacity") }
+}
+func loadSource(path: str) uses /fs:rw {
+    let start = filled
+    if root == 0 { pos = 0 }
+    readSource(path)
+    // A _test.kd file ships in no build, so the lock and the manifest's
+    // capability list do not cover it.
+    if testing && useManifest && suffix(path,"_test.kd") { kudac.IncludeTest(loadingNode) }
+    else { includeSource(path,start) }
+    scriptHeader(start)
     registerUnit(path,start,filled,false)
-    inputStart[unitCount] = start
-    inputEnd[unitCount] = filled
 }
 
 // The semantic pass must see sibling declarations, including forward
@@ -85,12 +93,13 @@ func loadSource(path: str) uses /fs:rw {
 func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var valid = true
     for ns in 1..npkg+1 {
+        if rootChecked && ns == root { continue }
         var n: usize = 0
         var end: usize = 0
         for u in 1..unitCount+1 {
             if !trusted[u] && module[u] == ns { end = end+inputEnd[u]-inputStart[u] }
         }
-        if !kudac.PackageFits(tokens[packages[ns]].word,end,false) { return false }
+        if !kudac.PackageFits(tokens[packages[ns]].word,end,checkJson) { return false }
         end = 0
         for u in 1..unitCount+1 {
             if trusted[u] || module[u] != ns { continue }
@@ -104,12 +113,18 @@ func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
             checkEnds[n] = end
             n = n+1
         }
+        if checking {
+            // Report the first package with a problem, in the form of the checker.
+            if n > 0 && kudac.CheckPackage("check",packageText[0..end],checkFiles[0..n],checkEnds[0..n],checkJson) != 0 { return false }
+            continue
+        }
         kudac.CheckTests(testing && ns == root)
         if n > 0 && kudac.CheckPackage("preflight",packageText[0..end],checkFiles[0..n],checkEnds[0..n],false) != 0 {
             eprintln("package check failed for {}",tokens[packages[ns]].word)
             valid = false
         }
     }
+    accepted = valid
     return valid
 }
 
@@ -429,7 +444,7 @@ func resolveImport(ns: usize) uses /fs:rw {
         other = packageID(name)
         if other == 0 { errorAt(at,"KD5003 import package mismatch") }
     }
-    if other == systemNS || other == netNS { problem("private runtime module") }
+    if other == systemNS || other == netNS { problem("KD5002 private runtime module") }
     if !trusted[tokens[packages[other]].unit] && ownerNode[other] != node {
         errorAt(at,"KD5011 ambiguous imported package")
     }
@@ -475,42 +490,6 @@ func resolve() uses /fs:rw {
         u = u+1
     }
     sourceOrder()
-}
-// Keep parse errors ahead of graph errors. Use the same native import
-// resolver as build, then check the original input slice without appending
-// dependency sources to the caller's scope.
-func checkDirectory(path: str,cmd: str,json: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    baseDir = project(path)
-    useManifest = fs.exists(join(baseDir,"/","kuda.toml"))
-    if useManifest {
-        let status = kudac.CheckManifest(baseDir,baseDir,json,false)
-        if status != 0 { return status }
-    }
-    checkingPackage = true
-    directory(path)
-    checkingPackage = false
-    let raw = storage[0..filled]
-    let files = checkFiles[0..checkCount]
-    let ends = checkEnds[0..checkCount]
-    let rc = kudac.CheckPackage("headers",raw,files,ends,json)
-    if rc != 0 { return rc }
-    if kudac.HasImports() {
-        checkingImports = true
-        importJson = json
-        embeddedLibrary()
-        unpack("")
-        var start: usize = 0
-        for i in 0..files.len {
-            registerUnit(files[i],start,ends[i],false)
-            start = ends[i]
-        }
-        resolve()
-        checkingImports = false
-        if cmd == "check" { deprecatedImports() }
-    }
-    let status = kudac.CheckPackage(cmd,raw,files,ends,json)
-    if status == 0 && cmd == "check" && !json { warnDeprecated(raw) }
-    return status
 }
 func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro {
     arm64 = os.arm64()
@@ -577,6 +556,8 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
             if suffix(path,".toml") { return kudac.CheckManifest(path,parent(path),isJson,true) }
             return checkDirectory(path,os.argv(1),isJson)
         }
+        // A grammar file can follow the source. That form only runs the checker.
+        if suffix(path,".kd") && (argc == 3 || (argc == 4 && os.argv(2) == "--json")) { return checkFile(path,os.argv(1),isJson) }
     }
     if argc == 3 && os.argv(1) == "pkg" {
         let path = os.argv(2)

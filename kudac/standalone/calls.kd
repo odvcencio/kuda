@@ -68,7 +68,6 @@ func keepArgument(f: usize, j: usize, t: usize, ready: usize) -> Argument {
 }
 // ready is the argument block when it already holds the stored arguments.
 func emitCall(f: usize, args: []Argument, ready: usize) -> usize {
-    if funcs[f].args != args.len { problem("argument count mismatch") }
     var p = ready
     if p == 0 { p = slot(funcs[f].size) }
     for j in 0..args.len {
@@ -86,6 +85,14 @@ func emitCall(f: usize, args: []Argument, ready: usize) -> usize {
     place = true
     return t
 }
+// Name the number of arguments that function d takes. The token at is its name.
+func wrongCount(d: usize, at: usize) {
+    var i = decls[d].start
+    while tokens[i].word != "(" { i = i+1 }
+    var n: usize = 0
+    for j in i..tokens[i].mate { if tokens[j].word == ":" { n = n+1 } }
+    errorAt(at,join("KD2006 wrong number of arguments: ",tokens[at].word,join(" takes ",numberText(n),"")))
+}
 func invoke(called: usize, receiver: usize) -> usize {
     var d = called
     let goal = expected
@@ -101,21 +108,22 @@ func invoke(called: usize, receiver: usize) -> usize {
     if receiver != 0 {
         let recv = formal[f*16].ty
         if receiver == recv { loadValue(recv) }
-        else if types[recv].kind != Ref || types[recv].elem != receiver { problem("incompatible method receiver") }
+        else if types[recv].kind != Ref || types[recv].elem != receiver { errorAt(name,join("KD2015 incompatible method receiver: expected ",typeName(recv),join(", found ",typeName(receiver),""))) }
         args[0] = keepArgument(f,0,recv,ready)
         n = 1
     }
     if numbering() && decls[d].ns == systemNS { numbered(d) }
     need("(")
     while !take(")") {
-        if n == args.len { problem("argument limit") }
+        if n == funcs[f].args { wrongCount(d,name) }
         let at = pos
         let t = value(formal[f*16+n].ty)
-        if n < funcs[f].args { requireType(t,formal[f*16+n].ty,at) }
+        requireType(t,formal[f*16+n].ty,at)
         args[n] = keepArgument(f,n,t,ready)
         n = n+1
-        if !take(",") && !is(")") { problem("argument separator") }
+        if !take(",") && !is(")") { syntax() }
     }
+    if n != funcs[f].args { wrongCount(d,name) }
     callToken = name
     let t = emitCall(f,args[0..n],ready)
     callToken = 0
@@ -178,6 +186,7 @@ func console(fd: usize, newline: bool) -> usize {
         let t = value(0)
         printAt(at,fd,t)
     } else {
+        let text = pos
         let fmt = str.as_bytes(word())
         pos = pos+1
         var p: usize = 0
@@ -188,8 +197,9 @@ func console(fd: usize, newline: bool) -> usize {
             p = p+1
             let key = p
             while p < fmt.len && fmt[p] != 125 { p = p+1 }
-            if p == fmt.len { problem("unclosed format field") }
+            if p == fmt.len { errorAt(text,"KD1001 a format field has no closing brace") }
             if key == p {
+                if is(")") { errorAt(text,"KD2006 wrong number of arguments: the text has more {} fields") }
                 need(",")
                 let t = value(0)
                 printAt(at,fd,t)
@@ -199,13 +209,17 @@ func console(fd: usize, newline: bool) -> usize {
                 let name = fmt[key..i].as_str()
                 let id = localID(name)
                 var t: usize = 0
-                if id == 0 { t = globalExpr(lookup(namespace,name)) }
+                if id == 0 {
+                    let d = lookup(namespace,name)
+                    if decls[d].kind != Constant && decls[d].kind != Global { errorAt(text,"an expression in a format field") }
+                    t = globalExpr(d)
+                }
                 else { t = localExpr(id) }
                 while i < p {
                     let fieldStart = i+1
                     i = fieldStart
                     while i < p && fmt[i] != 46 { i = i+1 }
-                    if i == fieldStart { problem("empty interpolation field") }
+                    if i == fieldStart { errorAt(text,"KD1001 a format field has no name after the dot") }
                     t = property(t,fmt[fieldStart..i].as_str())
                 }
                 printAt(at,fd,t)
@@ -215,6 +229,7 @@ func console(fd: usize, newline: bool) -> usize {
         }
         if start < p { literal(fmt[start..p]); printAt(at,fd,String) }
     }
+    if is(",") { problem("KD2006 wrong number of arguments: the text has fewer {} fields") }
     need(")")
     if newline {
         literal(b"\n")
@@ -224,10 +239,11 @@ func console(fd: usize, newline: bool) -> usize {
     return Void
 }
 func atomicCall(op: str) -> usize {
+    if op != "load_i64" && op != "store_i64" && op != "cas_i64" && op != "xchg_i64" && op != "add_i64" && op != "sub_i64" { errorAt(pos-1,join("the built-in function atomic.",op,"")) }
     if taping { atomicTurn() }
     need("(")
     let t = value(0)
-    if types[t].kind != Ref || types[t].elem != I64 { problem("expected i64 reference") }
+    if types[t].kind != Ref || types[t].elem != I64 { typeError(pos-1,"&i64",t) }
     let ptr = spill()
     if op == "load_i64" {
         need(")")
@@ -255,17 +271,16 @@ func atomicCall(op: str) -> usize {
     rdi(ptr)
     if arm64 {
         if op == "store_i64" { arm(0xc89ffce0); return Void }
-        if op != "xchg_i64" && op != "add_i64" && op != "sub_i64" { problem("unsupported atomic operation") }
         armAtomic(op)
         return I64
     }
     if op == "store_i64" || op == "xchg_i64" {
         raw(b"\x48\x87\x07")
         if op == "store_i64" { return Void }
-    } else if op == "add_i64" || op == "sub_i64" {
+    } else {
         if op == "sub_i64" { raw(b"\x48\xf7\xd8") }
         raw(b"\xf0\x48\x0f\xc1\x07")
-    } else { problem("unsupported atomic operation") }
+    }
     return I64
 }
 func builtin(group: str, name: str) -> usize {
@@ -274,20 +289,22 @@ func builtin(group: str, name: str) -> usize {
     if group == "net" { unsupported("net",pos-3); return netCall(name) }
     if group == "math" && (name == "f32_bits" || name == "f64_bits" || name == "f32_from_bits" || name == "f64_from_bits") {
         need("(")
+        let number = tokens[pos].kind == 2 || is("(")
         let t = value(0)
         need(")")
         if name == "f32_bits" && t == F32 { return U32 }
         if name == "f64_bits" && t == F64 { return U64 }
         if name == "f32_from_bits" && t == U32 { return F32 }
         if name == "f64_from_bits" && t == U64 { return F64 }
-        problem("wrong bit conversion width")
+        if number { errorAt(pos-1,join("a number without a type as the argument of math.",name," (write its type, as in 1u64)")) }
+        errorAt(pos-1,join("KD2015 wrong argument type for math.",name,join(": ",typeName(t),"")))
     }
     if group == "atomic" { return atomicCall(name) }
     if group == "str" && (name == "as_bytes" || name == "from_bytes") {
         need("(")
         let t = value(0)
         need(")")
-        if !view(t) { problem("expected slice") }
+        if !view(t) { typeError(pos-1,"str or a slice",t) }
         if name == "as_bytes" { return compound(View,Byte,0) }
         return String
     }
@@ -321,6 +338,19 @@ func builtin(group: str, name: str) -> usize {
         return Void
     }
     let d = lookup(systemNS,join(group,"_",name))
-    if d == 0 { errorAt(pos-1,"unsupported builtin") }
+    if d == 0 { unknownBuiltin(group,name) }
     return invoke(d,0)
+}
+// The names of the runtime are not declared in the language, so a misspelled
+// one looks like one that this compiler does not have.
+func unknownBuiltin(group: str, name: str) {
+    let head = join(group,"_","")
+    let groups: [20]str = ["arena","cancel","cells","disk","dom","fmt","gpu","math","mem","memfs","money","opt","p9","plan9","rand","simclock","simd","sys","verify","wire"]
+    var known = false
+    for g in groups { if g == group { known = true } }
+    for d in 1..ndecl+1 {
+        if decls[d].ns == systemNS && tokens[decls[d].name].word.starts_with(head) { known = true }
+    }
+    if known { errorAt(pos-1,join("the built-in function ",group,join(".",name,""))) }
+    errorAt(pos-1,join("KD2002 undefined name: ",group,join(".",name,"")))
 }
