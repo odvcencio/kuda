@@ -87,7 +87,21 @@ transition names, reachability and nonterminal states with no outgoing
 edges. Call targets in other packages, type inference, aliases and
 indirect calls still need deeper analysis.
 
-The checker, verifier and package build share two safety checks. KD3006
+The checker follows direct moves and borrows of linear locals, checks
+each branch at scope exit and verifies calls against declared typestate
+transitions. It also diagnoses unsafe cleanup and cancellation, unhandled
+typed results, invalid error propagation, incomplete error matches and
+invalid trace contexts. Tuple destructuring, closure capture and iterator
+checks cover directly visible bindings. These checks do not establish that
+every runtime will invoke a destructor.
+
+For `@no_panic`, the checker follows direct calls within the package.
+It accepts a division by a nonzero literal or a simple return immediately
+after a guard that exits for a zero divisor. More complex proofs and
+indirect calls remain incomplete. The verifier retains the concrete
+counterexample when one exists.
+
+The checker, verifier and package build share safety checks. KD3006
 compares literal arena capacities and nested parallel groups with the
 declared limits. KD3007 detects conflicting direct access to a captured
 name across branches, including mixed atomic and ordinary access. These
