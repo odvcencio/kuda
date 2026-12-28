@@ -740,15 +740,28 @@ printf '%s\n' "$request" | ./bin/kuda mcp
 | | `kuda lsp` | `kuda mcp` |
 |---|---|---|
 | Framing | `Content-Length` header | One JSON object per line |
-| Largest message | 65,536 bytes | 65,536 bytes |
-| Largest source | 32,768 bytes per document, 4 open documents | 49,152 bytes per call |
-| Largest reply | 130,912 bytes | 131,072 bytes |
+| Largest message | 1,048,576 bytes | 65,536 bytes |
+| Largest source | 262,144 bytes per document, 128 open documents | 49,152 bytes per call |
+| Largest reply | 1,048,416 bytes | 131,072 bytes |
 | Status 0 | `shutdown`, then `exit` | End of input |
 | Status 1 | `exit` without `shutdown`, or end of input without `exit` | |
 
 A message or a reply above its limit gives the JSON-RPC error `-32602`, and
-the server reads the next message normally. A document above its limit gets one
-`KD1000` diagnostic. To free a document slot, send `textDocument/didClose`.
+the server reads the next message normally. To free a document slot, send
+`textDocument/didClose`.
+
+A document that the server cannot check completely gets one `KD1000` diagnostic
+instead of a partial result. The reasons are:
+
+- The text is larger than 262,144 bytes. The compiler inserts semicolons at
+  line ends, and they count. They add about 1 to 2 percent to normal source.
+- The source fills a table of the parser or the checker, for example with about
+  2,000 top-level declarations and comments, or 250 comment lines in a row.
+- 128 other documents are open.
+
+If an edit makes a document too large, the server drops its text and repeats
+`KD1000` on each change. Send the full text or open the document again to
+bring it back.
 
 `kuda lsp` supports these methods. Any other request gets `-32601`, and any
 other notification is ignored.
@@ -758,11 +771,22 @@ other notification is ignored.
   parser, `check` and `lint`, and `didClose`
 - `textDocument/hover`, which returns a declaration's signature
 - `textDocument/documentSymbol`
-- `textDocument/formatting`
+- `textDocument/formatting`, for a result of up to 131,072 bytes. A larger
+  document gets no edits, and `kuda fmt` rejects it too.
 
-A change must carry the full text. The server announces this as
-`textDocumentSync: 1` and rejects a change that has a `range`. The extension
-in `editors/vscode` always sends ranges, so it needs the Go-based `kuda lsp`.
+The server announces `textDocumentSync: 2`, so a client can send only the text
+that changed. Positions count lines and UTF-16 units, as the protocol
+specifies. The server applies the changes of a notification in order and then
+checks the document once. A change without a `range` replaces the whole text.
+If any range is outside the document, the server answers with `-32602` and
+applies none of the changes in that notification.
+
+Each change checks the whole document again. On one x86-64 host that took about
+25 ms for 17 KB of source, 120 ms for 100 KB and 320 ms for 220 KB.
+
+The extension in `editors/vscode` works with this server. Set
+`kuda.lsp.command` to the path of the binary. See "Use the self-hosted server"
+in `editors/vscode/README.md`.
 
 The server checks each document alone. A file that uses a name or a type
 from a sibling file therefore gets `KD2002` or `KD2005`. Run `check` on the
@@ -770,8 +794,9 @@ directory for the package result. Diagnostics give the code, the range and
 the same message text that `check` prints. The server
 reads every document as Kuda source, so a `.kdm` file gets `KD1001`.
 
-`kuda mcp` supports `initialize`, `tools/list` and `tools/call`, and has no
-resources or prompts. Each tool takes the text in `source`, not a path:
+`kuda mcp` supports `initialize`, `ping`, `tools/list` and `tools/call`, and has
+no resources or prompts. Notifications get no reply. Each tool takes the text in
+`source`, not a path:
 
 | Tool | Result |
 |---|---|

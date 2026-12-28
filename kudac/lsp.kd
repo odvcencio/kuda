@@ -20,14 +20,36 @@ const LSP_COL: u32 = 12
 const LSP_NEW: u32 = 13
 const LSP_RANGE: u32 = 14
 const LSP_CHANGE: u32 = 15
+const LSP_START: u32 = 16
+const LSP_END: u32 = 17
+const LSP_START_LINE: u32 = 18
+const LSP_START_COL: u32 = 19
+const LSP_END_LINE: u32 = 20
+const LSP_END_COL: u32 = 21
+const LSP_FIELDS: u32 = 22
 
-var lsp_data: [65536]u8
+// An invalid coordinate, or a position outside the document.
+const LSP_NOWHERE: u32 = 4294967295
+const LSP_SLOTS: u32 = 128
+const LSP_SLOT_SIZE: u32 = 262144
+
+// The slabs hold the largest sizes. The active limits belong to the host,
+// because a host can copy replies through a smaller buffer of its own.
+// lsp_init sets the small ones and lsp_init_large the size of the slabs.
+var lsp_message_max: u32
+var lsp_document_max: u32
+var lsp_reply_max: u32
+var lsp_sync: u32
+
+var lsp_data: [1048576]u8
 var lsp_used: u32
 var lsp_pos: u32
-var lsp_type: [16]u32
-var lsp_lo: [16]u32
-var lsp_hi: [16]u32
-var lsp_out: [131072]u8
+// The wire offset of the first element of contentChanges.
+var lsp_changes: u32
+var lsp_type: [22]u32
+var lsp_lo: [22]u32
+var lsp_hi: [22]u32
+var lsp_out: [1048576]u8
 var lsp_size: u32
 var lsp_full: bool
 var lsp_failed: bool
@@ -41,7 +63,7 @@ func lsp_out_byte(i: u32) -> u8 {
 }
 
 func lsp_put(b: u8) {
-    if lsp_size >= 131072u32 {
+    if lsp_size >= lsp_reply_max {
         lsp_full = true
         return
     }
@@ -280,7 +302,28 @@ func lsp_key(parent: u32, key: []u8) -> u32 {
         if asi_word_eq(key, 0u32, n, "text") { return LSP_NEW; }
         if asi_word_eq(key, 0u32, n, "range") { return LSP_RANGE; }
     }
+    if parent == LSP_RANGE {
+        if asi_word_eq(key, 0u32, n, "start") { return LSP_START; }
+        if asi_word_eq(key, 0u32, n, "end") { return LSP_END; }
+    }
+    if parent == LSP_START {
+        if asi_word_eq(key, 0u32, n, "line") { return LSP_START_LINE; }
+        if asi_word_eq(key, 0u32, n, "character") { return LSP_START_COL; }
+    }
+    if parent == LSP_END {
+        if asi_word_eq(key, 0u32, n, "line") { return LSP_END_LINE; }
+        if asi_word_eq(key, 0u32, n, "character") { return LSP_END_COL; }
+    }
     return 0u32
+}
+
+// Every element of contentChanges uses the same fields.
+func lsp_forget_change() {
+    var i: u32 = LSP_NEW
+    while i < LSP_FIELDS {
+        lsp_type[i] = 0u32
+        i = i + 1u32
+    }
 }
 
 func lsp_value(s: []u8, field: u32, depth: u32) -> bool {
@@ -296,11 +339,11 @@ func lsp_value(s: []u8, field: u32, depth: u32) -> bool {
         let closer: u32 = c + 2u32
         lsp_pos = lsp_pos + 1u32
         lsp_skip(s)
+        if field == LSP_CHANGES { lsp_changes = lsp_pos; }
         if rd_u8(s, lsp_pos) == closer {
             lsp_pos = lsp_pos + 1u32
             return true
         }
-        var index: u32 = 0u32
         while lsp_pos < (s.len as u32) {
             var child: u32 = 0u32
             if c == 123u32 {
@@ -309,16 +352,22 @@ func lsp_value(s: []u8, field: u32, depth: u32) -> bool {
                 child = lsp_key(field, lsp_data[(start as usize)..(lsp_used as usize)])
                 lsp_skip(s)
                 if lsp_take(s) != 58u32 { return false; }
-            } else if field == LSP_CHANGES && index == 0u32 {
+            } else if field == LSP_CHANGES {
                 child = LSP_CHANGE
             }
+            // Only validate the changes here. lsp_edit decodes them again,
+            // one at a time, so their number has no limit of its own.
+            let mark: u32 = lsp_used
             if !lsp_value(s, child, depth + 1u32) { return false; }
+            if child == LSP_CHANGE {
+                lsp_used = mark
+                lsp_forget_change()
+            }
             lsp_skip(s)
             let sep: u32 = lsp_take(s)
             if sep == closer { return true; }
             if sep != 44u32 { return false; }
             lsp_skip(s)
-            index = index + 1u32
         }
         return false
     }
@@ -343,7 +392,7 @@ func lsp_parse(s: []u8, field: u32) -> bool {
     lsp_pos = 0u32
     lsp_used = 0u32
     var i: u32 = 0u32
-    while i < 16u32 {
+    while i < LSP_FIELDS {
         lsp_type[i] = 0u32
         i = i + 1u32
     }
@@ -388,9 +437,9 @@ func lsp_error(code: u32) {
 }
 
 // ASI inserts terminators and preserves the width of the leading script line.
-// Store raw insertion offsets in 16 bits. Adding the insertion index
-// recovers the corresponding normalized position for binary search.
-var lsp_insertions: [32768]u16
+// Store raw insertion offsets. Adding the insertion index recovers the
+// corresponding normalized position for binary search.
+var lsp_insertions: [262144]u32
 var lsp_added: u32
 
 func lsp_index(raw: []u8, src: []u8) {
@@ -398,7 +447,7 @@ func lsp_index(raw: []u8, src: []u8) {
     var i: u32 = 0u32
     while i < (src.len as u32) {
         if src[i] == 59u8 && rd_u8(raw, i - lsp_added) != 59u32 {
-            lsp_insertions[lsp_added] = (i - lsp_added) as u16
+            lsp_insertions[lsp_added] = i - lsp_added
             lsp_added = lsp_added + 1u32
         }
         i = i + 1u32
@@ -410,7 +459,7 @@ func lsp_offset(pos: u32) -> u32 {
     var right: u32 = lsp_added
     while left < right {
         let mid: u32 = (left + right) / 2u32
-        if (lsp_insertions[mid] as u32) + mid < pos {
+        if lsp_insertions[mid] + mid < pos {
             left = mid + 1u32
         } else {
             right = mid
@@ -426,7 +475,7 @@ func lsp_syntax_offset(src: []u8) -> u32 {
 
 // The header and payload reuse the same input storage. A rejected payload
 // with a known size is drained without interpreting any bytes as requests.
-var lsp_frame: [65536]u8
+var lsp_frame: [1048576]u8
 var lsp_have: u32
 var lsp_need: u32
 var lsp_drop: u32
@@ -436,10 +485,13 @@ var lsp_recover: bool
 var lsp_shutdown: bool
 var lsp_exit: bool
 
-var lsp_docs: [131072]u8
-var lsp_lengths: [4]u32
-var lsp_uris: [4096]u8
-var lsp_uri_lengths: [4]u32
+// Pages of a slot that no document has reached use no memory. A lost
+// document is open, but its text outgrew the limit and is not stored.
+var lsp_docs: [33554432]u8
+var lsp_lengths: [128]u32
+var lsp_lost: [128]bool
+var lsp_uris: [131072]u8
+var lsp_uri_lengths: [128]u32
 
 func lsp_clear_out() {
     lsp_size = 0u32
@@ -458,13 +510,31 @@ func lsp_reset() {
     lsp_shutdown = false
     lsp_exit = false
     var i: u32 = 0u32
-    while i < 4u32 {
+    while i < LSP_SLOTS {
         lsp_uri_lengths[i] = 0u32
         i = i + 1u32
     }
 }
 
-func lsp_init() { lsp_reset(); }
+// The limits of a host that copies each reply through a 128 KiB buffer.
+// It announces full-text changes. Changes with a range work as well.
+func lsp_init() {
+    lsp_message_max = 65536u32
+    lsp_document_max = 32768u32
+    lsp_reply_max = 131072u32
+    lsp_sync = 1u32
+    lsp_reset()
+}
+
+// The limits of a host that writes replies straight from the slab. The
+// document limit is the size of the compiler's normalized source buffer.
+func lsp_init_large() {
+    lsp_message_max = 1048576u32
+    lsp_document_max = LSP_SLOT_SIZE
+    lsp_reply_max = 1048576u32
+    lsp_sync = 2u32
+    lsp_reset()
+}
 func lsp_should_exit() -> bool { return lsp_exit; }
 
 func lsp_exit_code() -> i32 {
@@ -524,13 +594,13 @@ func lsp_header() -> u32 {
 // exhausts the output slab. An oversized reply never leaks a partial body.
 func lsp_commit(start: u32) {
     if lsp_size == start && !lsp_full { return; }
-    if lsp_full || lsp_size > 130912u32 {
+    if lsp_full || lsp_size > lsp_reply_max - 160u32 {
         lsp_size = start
         lsp_failed = true
         lsp_full = false
-        if start > 130940u32 { return; }
+        if start > lsp_reply_max - 132u32 { return; }
         lsp_error(32602u32)
-        if lsp_full || lsp_size > 131046u32 {
+        if lsp_full || lsp_size > lsp_reply_max - 27u32 {
             lsp_size = start
             lsp_full = false
             lsp_type[LSP_ID] = 0u32
@@ -582,7 +652,7 @@ func lsp_read_header(b: u8) {
     lsp_header_tail = 0u32
     if !lsp_bad_header { lsp_need = lsp_header(); }
     lsp_have = 0u32
-    if lsp_need == 0u32 || lsp_need > 65536u32 {
+    if lsp_need == 0u32 || lsp_need > lsp_message_max {
         lsp_recover = lsp_need == 0u32
         lsp_drop = lsp_need
         lsp_need = 0u32
@@ -627,22 +697,28 @@ func lsp_feed(blob: []u8, chunk: []u8) -> u32 {
 
 // The wire uses UTF-16 columns. Source slabs and compiler spans use bytes.
 // Keep line starts for binary search and count only leading UTF-8 bytes.
-var lsp_starts: [32769]u16
+var lsp_starts: [262145]u32
 var lsp_last: u32
 
-func lsp_lines(raw: []u8) {
-    lsp_last = 0u32
-    lsp_starts[0] = 0u16
-    var i: u32 = 0u32
-    while i < (raw.len as u32) {
+// Extend the known line starts up to a line. Report whether it exists.
+func lsp_reach(raw: []u8, line: u32) -> bool {
+    var i: u32 = lsp_starts[lsp_last]
+    while lsp_last < line && i < (raw.len as u32) {
         let c: u8 = raw[i]
         i = i + 1u32
         if c == 13u8 && rd_u8(raw, i) == 10u32 { i = i + 1u32; }
         if c == 10u8 || c == 13u8 {
             lsp_last = lsp_last + 1u32
-            lsp_starts[lsp_last] = i as u16
+            lsp_starts[lsp_last] = i
         }
     }
+    return line <= lsp_last
+}
+
+func lsp_lines(raw: []u8) {
+    lsp_last = 0u32
+    lsp_starts[0] = 0u32
+    let _all: bool = lsp_reach(raw, LSP_NOWHERE)
 }
 
 func lsp_units(c: u8) -> u32 {
@@ -656,14 +732,14 @@ func lsp_position(raw: []u8, off: u32) {
     var end: u32 = lsp_last + 1u32
     while line + 1u32 < end {
         let mid: u32 = (line + end) / 2u32
-        if (lsp_starts[mid] as u32) <= off {
+        if lsp_starts[mid] <= off {
             line = mid
         } else {
             end = mid
         }
     }
     var col: u32 = 0u32
-    var i: u32 = lsp_starts[line] as u32
+    var i: u32 = lsp_starts[line]
     while i < off && i < (raw.len as u32) {
         col = col + lsp_units(raw[i])
         i = i + 1u32
@@ -683,38 +759,49 @@ func lsp_range(raw: []u8, start: u32, end: u32) {
     lsp_put(125u8)
 }
 
+// A large number stands for any line or column past the largest document.
 func lsp_coord(field: u32) -> u32 {
-    if !lsp_digit(lsp_type[field]) { return 65536u32; }
+    if !lsp_digit(lsp_type[field]) { return LSP_NOWHERE; }
     let v: []u8 = lsp_get(field)
     var i: usize = 0usize
     var n: u32 = 0u32
     while i < v.len {
         n = n * 10u32 + (v[i] as u32) - 48u32
-        if n > 32768u32 { return 65536u32; }
+        if n > LSP_SLOT_SIZE { return LSP_SLOT_SIZE + 1u32; }
         i = i + 1usize
     }
     return n
 }
 
-func lsp_cursor(raw: []u8) -> u32 {
-    let line: u32 = lsp_coord(LSP_LINE)
-    let col: u32 = lsp_coord(LSP_COL)
-    if line > lsp_last { return 65536u32; }
-    var i: u32 = lsp_starts[line] as u32
+// The byte offset of a wire position. The protocol defines a column past
+// the end of a line as the end of that line. A line past the last one and
+// a column between the two units of a character have no offset.
+func lsp_locate(raw: []u8, line_field: u32, col_field: u32) -> u32 {
+    let line: u32 = lsp_coord(line_field)
+    let col: u32 = lsp_coord(col_field)
+    if line == LSP_NOWHERE || col == LSP_NOWHERE || !lsp_reach(raw, line) { return LSP_NOWHERE; }
+    var i: u32 = lsp_starts[line]
     var x: u32 = 0u32
-    while i < (raw.len as u32) && raw[i] != 10u8 && raw[i] != 13u8 {
-        let units: u32 = lsp_units(raw[i])
-        if units > 0u32 && x == col { return i; }
-        x = x + units
+    while x < col && i < (raw.len as u32) && raw[i] != 10u8 && raw[i] != 13u8 {
+        x = x + lsp_units(raw[i])
         i = i + 1u32
+        while i < (raw.len as u32) && lsp_units(raw[i]) == 0u32 { i = i + 1u32; }
     }
-    return 65536u32
+    if x > col { return LSP_NOWHERE; }
+    return i
+}
+
+// The character under the cursor. The end of a line has none.
+func lsp_cursor(raw: []u8) -> u32 {
+    let i: u32 = lsp_locate(raw, LSP_LINE, LSP_COL)
+    if i >= (raw.len as u32) || raw[i] == 10u8 || raw[i] == 13u8 { return LSP_NOWHERE; }
+    return i
 }
 
 func lsp_doc(uri: []u8, create: bool) -> u32 {
-    var free_slot: u32 = 4u32
+    var free_slot: u32 = LSP_SLOTS
     var i: u32 = 0u32
-    while i < 4u32 {
+    while i < LSP_SLOTS {
         let n: u32 = lsp_uri_lengths[i]
         if n == 0u32 {
             free_slot = i
@@ -728,22 +815,112 @@ func lsp_doc(uri: []u8, create: bool) -> u32 {
         i = i + 1u32
     }
     if create { return free_slot; }
-    return 4u32
+    return LSP_SLOTS
 }
 
-func lsp_store(slot: u32, uri: []u8, raw: []u8) {
+func lsp_store(slot: u32, raw: []u8) {
+    lsp_lost[slot] = raw.len > (lsp_document_max as usize)
+    lsp_lengths[slot] = 0u32
+    if lsp_lost[slot] { return; }
+    let start: u32 = slot * LSP_SLOT_SIZE
+    var j: u32 = 0u32
+    while j < (raw.len as u32) {
+        lsp_docs[start + j] = raw[j]
+        j = j + 1u32
+    }
+    lsp_lengths[slot] = j
+}
+
+func lsp_open(slot: u32, uri: []u8, raw: []u8) {
     lsp_uri_lengths[slot] = uri.len as u32
-    lsp_lengths[slot] = raw.len as u32
     var j: u32 = 0u32
     while j < (uri.len as u32) {
         lsp_uris[slot * 1024u32 + j] = uri[j]
         j = j + 1u32
     }
+    lsp_store(slot, raw)
+}
+
+func lsp_source(slot: u32) -> []u8 {
+    let start: u32 = slot * LSP_SLOT_SIZE
+    let end: u32 = start + lsp_lengths[slot]
+    return lsp_docs[(start as usize)..(end as usize)]
+}
+
+// Edit a copy. A notification can hold several changes, and one invalid
+// change rejects all of them.
+var lsp_text_buf: [262144]u8
+var lsp_text_len: u32
+
+// Replace a byte range. Report false if the result exceeds the limit.
+func lsp_splice(start: u32, end: u32, text: []u8) -> bool {
+    let size: u32 = text.len as u32
+    let tail: u32 = lsp_text_len - end
+    if start + size + tail > lsp_document_max { return false; }
+    let to: u32 = start + size
+    var j: u32 = 0u32
+    if to < end {
+        while j < tail {
+            lsp_text_buf[to + j] = lsp_text_buf[end + j]
+            j = j + 1u32
+        }
+    } else if to > end {
+        j = tail
+        while j > 0u32 {
+            j = j - 1u32
+            lsp_text_buf[to + j] = lsp_text_buf[end + j]
+        }
+    }
     j = 0u32
-    while j < (raw.len as u32) {
-        lsp_docs[slot * 32768u32 + j] = raw[j]
+    while j < size {
+        lsp_text_buf[start + j] = text[j]
         j = j + 1u32
     }
+    lsp_text_len = to + tail
+    return true
+}
+
+// Apply contentChanges in order. Report false, and leave the document as
+// it was, if a change has no text or a range outside the document.
+func lsp_edit(body: []u8, slot: u32) -> bool {
+    var lost: bool = lsp_lost[slot]
+    lsp_last = 0u32
+    lsp_starts[0] = 0u32
+    lsp_text_len = 0u32
+    if !lsp_splice(0u32, 0u32, lsp_source(slot)) { return false; }
+    let mark: u32 = lsp_used
+    lsp_pos = lsp_changes
+    var more: bool = rd_u8(body, lsp_pos) != 93u32
+    while more {
+        lsp_used = mark
+        lsp_forget_change()
+        if !lsp_value(body, LSP_CHANGE, 3u32) || lsp_type[LSP_NEW] != 34u32 { return false; }
+        let text: []u8 = lsp_get(LSP_NEW)
+        let full: bool = lsp_type[LSP_RANGE] == 0u32 || lsp_type[LSP_RANGE] == 110u32
+        if full {
+            lsp_last = 0u32
+            lost = !lsp_splice(0u32, lsp_text_len, text)
+        } else if !lost {
+            let raw: []u8 = lsp_text_buf[0usize..(lsp_text_len as usize)]
+            let start: u32 = lsp_locate(raw, LSP_START_LINE, LSP_START_COL)
+            let line: u32 = lsp_coord(LSP_START_LINE)
+            let end: u32 = lsp_locate(raw, LSP_END_LINE, LSP_END_COL)
+            if end == LSP_NOWHERE || start > end { return false; }
+            // The edit can join a line end with the one before it. Keep
+            // the line starts that no edit at this line can move.
+            lsp_last = 0u32
+            if line > 0u32 { lsp_last = line - 1u32; }
+            lost = !lsp_splice(start, end, text)
+        }
+        lsp_skip(body)
+        more = lsp_take(body) == 44u32
+    }
+    lsp_store(slot, lsp_text_buf[0usize..(lsp_text_len as usize)])
+    if lost {
+        lsp_lost[slot] = true
+        lsp_lengths[slot] = 0u32
+    }
+    return true
 }
 
 func lsp_message(code: u32) {
@@ -788,10 +965,21 @@ func lsp_diag(raw: []u8, code: u32, severity: u32, off: u32) {
     lsp_write("\"}")
 }
 
+func lsp_capacity(raw: []u8) {
+    lsp_failed = true
+    lsp_diag(raw, 1000u32, 1u32, 0u32)
+}
+
 func lsp_diagnostics(blob: []u8, raw: []u8, src: []u8) {
     let pr: ParseResult = gtsv3_parse(blob, src)
     if !pr.ok || gtsv3_error_count() > 0u32 {
-        lsp_diag(raw, 1001u32, 1u32, lsp_offset(lsp_syntax_offset(src)))
+        // A full parser table stops the parser at valid source. It leaves
+        // the error offset at zero, but the parser has passed the start.
+        if g_node_count >= GTSV3_MAX_NODES || (g_error_offset == 0u32 && stk_top > 1u32) {
+            lsp_capacity(raw)
+        } else {
+            lsp_diag(raw, 1001u32, 1u32, lsp_offset(lsp_syntax_offset(src)))
+        }
         return
     }
     let ar: AstSummary = ast_build(blob, pr.root, src)
@@ -799,11 +987,12 @@ func lsp_diagnostics(blob: []u8, raw: []u8, src: []u8) {
         lsp_diag(raw, 1001u32, 1u32, 0u32)
         return
     }
-    let _sema: SemaSummary = sema_check(blob, src)
+    let sr: SemaSummary = sema_check(blob, src)
     let _lint: LintSummary = lint_module(blob, src)
-    if lint_overflow() {
-        lsp_failed = true
-        lsp_diag(raw, 1000u32, 1u32, 0u32)
+    // These are the limits of `check`. A partial result is not a result.
+    if ast_top_overflow || ar.decl_count >= AST_MAX_DECLS || ar.attr_count >= AST_MAX_ATTRS || g_sema_overflow || lint_overflow() ||
+       sr.sym_count >= SEMA_MAX_SYMS || sr.cap_entries >= SEMA_MAX_CAPS || sr.call_edges >= SEMA_MAX_CALLS {
+        lsp_capacity(raw)
         return
     }
     var i: u32 = 0u32
@@ -823,20 +1012,18 @@ func lsp_diagnostics(blob: []u8, raw: []u8, src: []u8) {
     }
 }
 
-func lsp_publish(blob: []u8, uri: []u8, raw: []u8, slot: u32) {
+func lsp_publish(blob: []u8, uri: []u8, slot: u32) {
     lsp_write("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
     lsp_text(uri)
     lsp_write("\",\"diagnostics\":[")
     lsp_last = 0u32
-    if slot >= 4u32 || raw.len > 32768usize || uri.len > 1024usize {
-        lsp_failed = true
-        lsp_diag(raw[0usize..0usize], 1000u32, 1u32, 0u32)
+    if slot >= LSP_SLOTS || lsp_lost[slot] {
+        lsp_capacity(uri[0usize..0usize])
     } else {
-        lsp_store(slot, uri, raw)
+        let raw: []u8 = lsp_source(slot)
         let src: []u8 = asi_normalize(raw)
         if asi_overflow() {
-            lsp_failed = true
-            lsp_diag(raw, 1000u32, 1u32, 0u32)
+            lsp_capacity(raw)
         } else {
             lsp_lines(raw)
             lsp_index(raw, src)
@@ -859,13 +1046,62 @@ func lsp_kind(i: u32) -> u32 {
     return 12u32
 }
 
+// The syntax tree names functions, types and tests only. The protocol
+// forbids an empty name, so read the others from the source: the first
+// name after const or var, the path of an import, the head of an impl.
+var lsp_name_start: u32
+var lsp_name_end: u32
+
+func lsp_name(raw: []u8, i: u32) {
+    lsp_name_start = lsp_offset(ast_decl_name_start(i))
+    lsp_name_end = lsp_offset(ast_decl_name_end(i))
+    if lsp_name_end > lsp_name_start { return; }
+    let kind: u32 = ast_decl_kind(i)
+    var keyword: str = "test"
+    if kind == AST_DECL_CONST { keyword = "const"; }
+    else if kind == AST_DECL_GLOBAL { keyword = "var"; }
+    else if kind == AST_DECL_IMPORT { keyword = "import"; }
+    else if kind == AST_DECL_IMPL { keyword = "impl"; }
+    let end: u32 = lsp_offset(ast_decl_end(i))
+    // Attributes can precede the keyword.
+    var at: u32 = asi_skip_ws_comments(raw, lsp_offset(ast_decl_start(i)))
+    var stop: u32 = at
+    while at < end {
+        stop = at + 1u32
+        while stop < end && asi_is_id_cont(raw[at]) && asi_is_id_cont(raw[stop]) { stop = stop + 1u32; }
+        if asi_word_eq(raw, at, stop, keyword) { break; }
+        at = asi_skip_ws_comments(raw, stop)
+    }
+    if at >= end { return; }
+    lsp_name_start = at
+    lsp_name_end = stop
+    if kind == AST_DECL_IMPL {
+        while stop < end && raw[stop] != 123u8 { stop = stop + 1u32; }
+        while lsp_space(raw[stop - 1u32] as u32) { stop = stop - 1u32; }
+        lsp_name_end = stop
+        return
+    }
+    at = asi_skip_ws_comments(raw, stop)
+    if at < end && raw[at] == 40u8 { at = asi_skip_ws_comments(raw, at + 1u32); }
+    if at < end && raw[at] == 34u8 { at = at + 1u32; }
+    stop = at
+    while stop < end && (asi_is_id_cont(raw[stop]) || (kind == AST_DECL_IMPORT && (raw[stop] == 45u8 || raw[stop] == 46u8 || raw[stop] == 47u8))) {
+        stop = stop + 1u32
+    }
+    if stop > at {
+        lsp_name_start = at
+        lsp_name_end = stop
+    }
+}
+
 func lsp_symbols(raw: []u8) {
     lsp_put(91u8)
     var i: u32 = 0u32
     while i < ast_decl_count() && !lsp_full {
         if i > 0u32 { lsp_put(44u8); }
-        let start: u32 = lsp_offset(ast_decl_name_start(i))
-        let end: u32 = lsp_offset(ast_decl_name_end(i))
+        lsp_name(raw, i)
+        let start: u32 = lsp_name_start
+        let end: u32 = lsp_name_end
         lsp_write("{\"name\":\"")
         lsp_text(raw[(start as usize)..(end as usize)])
         lsp_write("\",\"kind\":")
@@ -973,7 +1209,7 @@ func lsp_query(blob: []u8, raw: []u8, hover: bool, format: bool) {
     lsp_put(125u8)
 }
 
-func lsp_document(blob: []u8) {
+func lsp_document(blob: []u8, body: []u8) {
     let opening: bool = lsp_is(LSP_METHOD, "textDocument/didOpen")
     let change: bool = lsp_is(LSP_METHOD, "textDocument/didChange")
     let hover: bool = lsp_is(LSP_METHOD, "textDocument/hover")
@@ -988,23 +1224,25 @@ func lsp_document(blob: []u8) {
         return
     }
     let uri: []u8 = lsp_get(LSP_URI)
-    let slot: u32 = lsp_doc(uri, opening)
-    if opening || change {
-        var field: u32 = LSP_TEXT
-        if change { field = LSP_NEW; }
-        if lsp_type[field] != 34u32 || (change && (slot >= 4u32 || lsp_type[LSP_CHANGES] != 91u32 || lsp_type[LSP_RANGE] != 0u32)) {
+    var slot: u32 = lsp_doc(uri, opening)
+    if opening {
+        if lsp_type[LSP_TEXT] != 34u32 {
             lsp_error(32602u32)
             return
         }
-        lsp_publish(blob, uri, lsp_get(field), slot)
+        if uri.len > 1024usize { slot = LSP_SLOTS; }
+        if slot < LSP_SLOTS { lsp_open(slot, uri, lsp_get(LSP_TEXT)); }
+        lsp_publish(blob, uri, slot)
     } else if closing {
-        if slot < 4u32 { lsp_uri_lengths[slot] = 0u32; }
-    } else if slot >= 4u32 {
+        if slot < LSP_SLOTS { lsp_uri_lengths[slot] = 0u32; }
+    } else if slot >= LSP_SLOTS || (change && (lsp_type[LSP_CHANGES] != 91u32 || !lsp_edit(body, slot))) {
+        lsp_error(32602u32)
+    } else if change {
+        lsp_publish(blob, uri, slot)
+    } else if lsp_lost[slot] {
         lsp_error(32602u32)
     } else {
-        let start: u32 = slot * 32768u32
-        let end: u32 = start + lsp_lengths[slot]
-        lsp_query(blob, lsp_docs[(start as usize)..(end as usize)], hover, format)
+        lsp_query(blob, lsp_source(slot), hover, format)
     }
 }
 
@@ -1020,13 +1258,15 @@ func lsp_dispatch(blob: []u8, body: []u8) {
         if lsp_type[LSP_ID] != 0u32 { lsp_error(32602u32); }
     } else if lsp_is(LSP_METHOD, "initialize") {
         lsp_result()
-        lsp_write("{\"capabilities\":{\"textDocumentSync\":1,\"documentSymbolProvider\":true,\"hoverProvider\":true,\"documentFormattingProvider\":true},")
+        lsp_write("{\"capabilities\":{\"textDocumentSync\":")
+        lsp_uint(lsp_sync)
+        lsp_write(",\"documentSymbolProvider\":true,\"hoverProvider\":true,\"documentFormattingProvider\":true},")
         lsp_write("\"serverInfo\":{\"name\":\"kudac-lsp\",\"version\":\"0.9.0-dev\"}}}")
     } else if lsp_is(LSP_METHOD, "shutdown") {
         lsp_shutdown = true
         lsp_result()
         lsp_write("null}")
     } else if !lsp_is(LSP_METHOD, "initialized") {
-        lsp_document(blob)
+        lsp_document(blob, body)
     }
 }

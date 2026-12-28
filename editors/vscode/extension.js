@@ -149,6 +149,8 @@ function tokens(result) {
 }
 
 const doc = d => ({ uri: d.uri.toString() });
+// The self-hosted kuda announces fewer capabilities than the Go-based one.
+// Register a provider only for a method that the server supports.
 function registerProviders(add, request, caps, refresh) {
   const l = v.languages;
   const query = (name, d, params = {}) =>
@@ -156,13 +158,13 @@ function registerProviders(add, request, caps, refresh) {
   const at = (name, d, position) => query(name, d, { position });
   const list = async promise => (await promise) || [];
 
-  add(l.registerHoverProvider(selector, {
+  if (caps.hoverProvider) add(l.registerHoverProvider(selector, {
     async provideHover(d, p) {
       const h = await at('hover', d, p);
       return h && new v.Hover(new v.MarkdownString(h.contents.value), h.range && range(h.range));
     }
   }));
-  add(l.registerCompletionItemProvider(selector, {
+  if (caps.completionProvider) add(l.registerCompletionItemProvider(selector, {
     async provideCompletionItems(d, p) {
       const result = await at('completion', d, p);
       // VS Code orders completion kinds differently from LSP.
@@ -175,24 +177,24 @@ function registerProviders(add, request, caps, refresh) {
           { detail: i.detail, documentation: i.documentation, insertText: i.insertText })), result.isIncomplete);
     }
   }, ...caps.completionProvider.triggerCharacters));
-  add(l.registerDefinitionProvider(selector, {
+  if (caps.definitionProvider) add(l.registerDefinitionProvider(selector, {
     async provideDefinition(d, p) {
       const result = await at('definition', d, p);
       return result && location(result);
     }
   }));
-  add(l.registerTypeDefinitionProvider(selector, {
+  if (caps.typeDefinitionProvider) add(l.registerTypeDefinitionProvider(selector, {
     async provideTypeDefinition(d, p) { return (await list(at('typeDefinition', d, p))).map(location); }
   }));
-  add(l.registerImplementationProvider(selector, {
+  if (caps.implementationProvider) add(l.registerImplementationProvider(selector, {
     async provideImplementation(d, p) { return (await list(at('implementation', d, p))).map(location); }
   }));
-  add(l.registerReferenceProvider(selector, {
+  if (caps.referencesProvider) add(l.registerReferenceProvider(selector, {
     async provideReferences(d, position, context) {
       return (await list(query('references', d, { position, context }))).map(location);
     }
   }));
-  add(l.registerRenameProvider(selector, {
+  if (caps.renameProvider) add(l.registerRenameProvider(selector, {
     async prepareRename(d, p) {
       const r = await at('prepareRename', d, p);
       return { range: range(r.range), placeholder: r.placeholder };
@@ -201,16 +203,16 @@ function registerProviders(add, request, caps, refresh) {
       return workspaceEdit(await query('rename', d, { position, newName }));
     }
   }));
-  add(l.registerDocumentSymbolProvider(selector, {
+  if (caps.documentSymbolProvider) add(l.registerDocumentSymbolProvider(selector, {
     async provideDocumentSymbols(d) { return (await list(query('documentSymbol', d))).map(symbol); }
   }));
-  add(l.registerWorkspaceSymbolProvider({
+  if (caps.workspaceSymbolProvider) add(l.registerWorkspaceSymbolProvider({
     async provideWorkspaceSymbols(query) {
       return (await list(request('workspace/symbol', { query }))).map(s =>
         new v.SymbolInformation(s.name, s.kind - 1, s.containerName || '', location(s.location)));
     }
   }));
-  add(l.registerCodeActionsProvider(selector, {
+  if (caps.codeActionProvider) add(l.registerCodeActionsProvider(selector, {
     async provideCodeActions(d, r, context) {
       const diagnostics = context.diagnostics.filter(x => x.source?.startsWith('kuda')).map(x => ({
         range: wireRange(x.range), message: x.message, code: x.code?.value ?? x.code
@@ -224,10 +226,10 @@ function registerProviders(add, request, caps, refresh) {
       });
     }
   }));
-  add(l.registerDocumentFormattingEditProvider(selector, {
+  if (caps.documentFormattingProvider) add(l.registerDocumentFormattingEditProvider(selector, {
     async provideDocumentFormattingEdits(d, options) { return edits(await query('formatting', d, { options })); }
   }));
-  add(l.registerSignatureHelpProvider(selector, {
+  if (caps.signatureHelpProvider) add(l.registerSignatureHelpProvider(selector, {
     async provideSignatureHelp(d, p) {
       const h = await at('signatureHelp', d, p);
       if (!h) return;
@@ -242,7 +244,7 @@ function registerProviders(add, request, caps, refresh) {
       return help;
     }
   }, ...caps.signatureHelpProvider.triggerCharacters));
-  add(l.registerInlayHintsProvider(selector, {
+  if (caps.inlayHintProvider) add(l.registerInlayHintsProvider(selector, {
     onDidChangeInlayHints: refresh.event,
     async provideInlayHints(d, r) {
       return (await list(query('inlayHint', d, { range: wireRange(r) }))).map(h =>
@@ -250,20 +252,22 @@ function registerProviders(add, request, caps, refresh) {
           { paddingLeft: h.paddingLeft, paddingRight: h.paddingRight }));
     }
   }));
-  const { legend, full } = caps.semanticTokensProvider;
-  const fullTokens = async d => tokens(await query('semanticTokens/full', d));
-  add(l.registerDocumentSemanticTokensProvider(selector, {
-    provideDocumentSemanticTokens: fullTokens,
-    async provideDocumentSemanticTokensEdits(d, previousResultId) {
-      if (!full.delta || !previousResultId) return fullTokens(d);
-      return tokens(await query('semanticTokens/full/delta', d, { previousResultId }));
-    }
-  }, new v.SemanticTokensLegend(legend.tokenTypes, legend.tokenModifiers)));
+  if (caps.semanticTokensProvider) {
+    const { legend, full } = caps.semanticTokensProvider;
+    const fullTokens = async d => tokens(await query('semanticTokens/full', d));
+    add(l.registerDocumentSemanticTokensProvider(selector, {
+      provideDocumentSemanticTokens: fullTokens,
+      async provideDocumentSemanticTokensEdits(d, previousResultId) {
+        if (!full.delta || !previousResultId) return fullTokens(d);
+        return tokens(await query('semanticTokens/full/delta', d, { previousResultId }));
+      }
+    }, new v.SemanticTokensLegend(legend.tokenTypes, legend.tokenModifiers)));
+  }
 
   const call = item => hierarchyItem(v.CallHierarchyItem, item);
   const type = item => hierarchyItem(v.TypeHierarchyItem, item);
   const related = (method, node) => list(request(method, { item: node.original }));
-  add(l.registerCallHierarchyProvider(selector, {
+  if (caps.callHierarchyProvider) add(l.registerCallHierarchyProvider(selector, {
     async prepareCallHierarchy(d, p) { return (await list(at('prepareCallHierarchy', d, p))).map(call); },
     async provideCallHierarchyIncomingCalls(node) {
       return (await related('callHierarchy/incomingCalls', node)).map(c =>
@@ -274,32 +278,32 @@ function registerProviders(add, request, caps, refresh) {
         new v.CallHierarchyOutgoingCall(call(c.to), c.fromRanges.map(range)));
     }
   }));
-  add(l.registerTypeHierarchyProvider(selector, {
+  if (caps.typeHierarchyProvider) add(l.registerTypeHierarchyProvider(selector, {
     async prepareTypeHierarchy(d, p) { return (await list(at('prepareTypeHierarchy', d, p))).map(type); },
     async provideTypeHierarchySupertypes(node) { return (await related('typeHierarchy/supertypes', node)).map(type); },
     async provideTypeHierarchySubtypes(node) { return (await related('typeHierarchy/subtypes', node)).map(type); }
   }));
-  add(l.registerFoldingRangeProvider(selector, {
+  if (caps.foldingRangeProvider) add(l.registerFoldingRangeProvider(selector, {
     async provideFoldingRanges(d) {
       const kinds = { imports: v.FoldingRangeKind.Imports, comment: v.FoldingRangeKind.Comment, region: v.FoldingRangeKind.Region };
       return (await list(query('foldingRange', d))).map(r => new v.FoldingRange(r.startLine, r.endLine, kinds[r.kind]));
     }
   }));
-  add(l.registerSelectionRangeProvider(selector, {
+  if (caps.selectionRangeProvider) add(l.registerSelectionRangeProvider(selector, {
     async provideSelectionRanges(d, positions) { return (await list(query('selectionRange', d, { positions }))).map(selection); }
   }));
-  add(l.registerDocumentHighlightProvider(selector, {
+  if (caps.documentHighlightProvider) add(l.registerDocumentHighlightProvider(selector, {
     async provideDocumentHighlights(d, p) {
       return (await list(at('documentHighlight', d, p))).map(h => new v.DocumentHighlight(range(h.range), h.kind - 1));
     }
   }));
-  add(l.registerDocumentLinkProvider(selector, {
+  if (caps.documentLinkProvider) add(l.registerDocumentLinkProvider(selector, {
     async provideDocumentLinks(d) {
       return (await list(query('documentLink', d))).map(x => new v.DocumentLink(range(x.range), v.Uri.parse(x.target)));
     }
   }));
   const lens = x => new v.CodeLens(range(x.range), x.command);
-  add(l.registerCodeLensProvider(selector, {
+  if (caps.codeLensProvider) add(l.registerCodeLensProvider(selector, {
     onDidChangeCodeLenses: refresh.event,
     async provideCodeLenses(d) { return (await list(query('codeLens', d))).map(lens); },
     async resolveCodeLens(x) {

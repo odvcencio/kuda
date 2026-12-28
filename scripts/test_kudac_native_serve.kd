@@ -2,13 +2,14 @@
 
 // Supply the standalone compiler. Each case runs `kuda lsp` or `kuda mcp`
 // with an empty environment and compares every reply byte and the status.
+// Two messages at the size limit must fit into one request.
 struct Text {
-    data: [262144]u8,
+    data: [4194304]u8,
     len: usize,
 }
 var request: Text
 var reply: Text
-var got: [262144]u8
+var got: [1048576]u8
 
 func (t: &mut Text) add(s: str) {
     for i, c in s { t.data[t.len + i] = c }
@@ -41,6 +42,12 @@ func (t: &mut Text) frame(body: str) {
     t.header(body.len)
     t.add(body)
 }
+func (t: &mut Text) wrap(before: str, body: str, after: str) {
+    t.header(before.len + body.len + after.len)
+    t.add(before)
+    t.add(body)
+    t.add(after)
+}
 
 func j2(dst: []mut u8, a: str, b: str) -> str {
     for i, c in a { dst[i] = c }
@@ -54,12 +61,25 @@ func run(bin: str, args: []str, input: []u8, n: &mut usize) -> i32 uses /proc:ex
     return r.val
 }
 
+func part(s: str, at: usize) -> str {
+    var start: usize = 0
+    if at > 200 { start = at - 200 }
+    var end = s.len
+    if end > at + 600 { end = at + 600 }
+    return s[start..end].as_str()
+}
+
 // Compare one finished run with the reply buffer, then clear both buffers.
 func compare(name: str, rc: i32, n: usize, status: i32) -> bool uses /io/stderr:wo {
     let output = got[0..n].as_str()
     let want = reply.data[0..reply.len].as_str()
     let same = rc == status && output == want
-    if !same { eprintln("FAIL {}: exit {} expected {}, output [{}] expected [{}]", name, rc, status, output, want) }
+    if !same {
+        // A large reply can differ late. Show where the first difference is.
+        var from: usize = 0
+        while from < output.len && from < want.len && output[from] == want[from] { from += 1 }
+        eprintln("FAIL {}: exit {} expected {}, difference at byte {}, output [{}] expected [{}]", name, rc, status, from, part(output, from), part(want, from))
+    }
     request.len = 0
     reply.len = 0
     return same
@@ -73,7 +93,7 @@ func serve(compiler: str, cmd: str, name: str, status: i32) -> bool uses /proc:e
 }
 
 var hello: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"
-var lspHello: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentSymbolProvider\":true,\"hoverProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"kudac-lsp\",\"version\":\"0.9.0-dev\"}}}"
+var lspHello: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"textDocumentSync\":2,\"documentSymbolProvider\":true,\"hoverProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"kudac-lsp\",\"version\":\"0.9.0-dev\"}}}"
 var goodbye: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}"
 var lspGoodbye: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}"
 var leave: str = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"
@@ -125,6 +145,273 @@ func lspDocument(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
     return serve(compiler, "lsp", "document requests", 0)
 }
 
+var clean: str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p.kd\",\"diagnostics\":[]}}"
+var full: str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p.kd\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"source\":\"kudac\",\"severity\":1,\"code\":\"KD1000\",\"message\":\"Document or analysis exceeds server capacity\"}]}}"
+
+// The text of all documents below is already escaped for JSON.
+func open(text: str) {
+    request.wrap("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///p.kd\",\"text\":\"", text, "\"}}}")
+}
+
+func position(t: &mut Text, line: usize, character: usize) {
+    t.add("{\"line\":")
+    t.number(line)
+    t.add(",\"character\":")
+    t.number(character)
+    t.add("}")
+}
+
+// Collect the changes of one notification. `sendChanges` sends them.
+var changes: Text
+func replace(line: usize, character: usize, endLine: usize, endCharacter: usize, text: str) {
+    if changes.len > 0 { changes.add(",") }
+    changes.add("{\"range\":{\"start\":")
+    position(&mut changes, line, character)
+    changes.add(",\"end\":")
+    position(&mut changes, endLine, endCharacter)
+    changes.add("},\"text\":\"")
+    changes.add(text)
+    changes.add("\"}")
+}
+func replaceAll(text: str) {
+    if changes.len > 0 { changes.add(",") }
+    changes.add("{\"text\":\"")
+    changes.add(text)
+    changes.add("\"}")
+}
+func sendChanges() {
+    request.wrap("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///p.kd\",\"version\":2},\"contentChanges\":[", changes.data[0..changes.len].as_str(), "]}}")
+    changes.len = 0
+}
+func send(answer: str) {
+    sendChanges()
+    reply.frame(answer)
+}
+
+// Formatting returns the whole text, comments included, so it shows every
+// byte that an edit left behind. The document ends at the given line.
+func expectText(line: usize, text: str) {
+    request.frame("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///p.kd\"}}}")
+    var digits: Text
+    digits.number(line)
+    let head = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":"
+    let middle = ",\"character\":0}},\"newText\":\""
+    let tail = "\"}]}"
+    reply.header(head.len + digits.len + middle.len + text.len + tail.len)
+    reply.add(head)
+    reply.number(line)
+    reply.add(middle)
+    reply.add(text)
+    reply.add(tail)
+}
+
+func lspEdits(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
+    // Columns count UTF-16 units. é and € are one unit, and 🚀 is two.
+    open("pkg p\\n/* é€🚀z */\\nconst a: i32 = 1\\n")
+    reply.frame(clean)
+    replace(1, 4, 1, 4, "2")
+    send(clean)
+    expectText(3, "pkg p\\n\\n/* é2€🚀z */\\nconst a: i32 = 1\\n")
+    replace(1, 5, 1, 6, "漢3")
+    send(clean)
+    expectText(3, "pkg p\\n\\n/* é2漢3🚀z */\\nconst a: i32 = 1\\n")
+    replace(1, 9, 1, 9, "4")
+    send(clean)
+    expectText(3, "pkg p\\n\\n/* é2漢3🚀4z */\\nconst a: i32 = 1\\n")
+    replace(1, 7, 1, 9, "")
+    send(clean)
+    expectText(3, "pkg p\\n\\n/* é2漢34z */\\nconst a: i32 = 1\\n")
+    // Insert at the end, then delete across lines.
+    replace(3, 0, 3, 0, "const b: i32 = 2\\nconst c: i32 = 3\\n")
+    send(clean)
+    expectText(5, "pkg p\\n\\n/* é2漢34z */\\nconst a: i32 = 1\\n\\nconst b: i32 = 2\\n\\nconst c: i32 = 3\\n")
+    replace(2, 6, 4, 6, "")
+    send(clean)
+    expectText(3, "pkg p\\n\\n/* é2漢34z */\\nconst c: i32 = 3\\n")
+    // Each change applies to the text that the change before it produced.
+    replace(2, 0, 2, 0, "const d: i32 = 4\\n")
+    replace(3, 6, 3, 7, "e")
+    replace(1, 3, 1, 9, "🚀")
+    replace(1, 5, 1, 5, "!")
+    send(clean)
+    expectText(4, "pkg p\\n\\n/* 🚀! */\\nconst d: i32 = 4\\n\\nconst e: i32 = 3\\n")
+    // A column past the end of a line means the end of that line.
+    replace(2, 15, 2, 2147483647, "5")
+    send(clean)
+    expectText(4, "pkg p\\n\\n/* 🚀! */\\nconst d: i32 = 5\\n\\nconst e: i32 = 3\\n")
+    // An invalid range rejects the whole notification, wherever it is.
+    replace(1, 0, 2, 0, "")
+    replace(9, 0, 9, 0, "x")
+    send(tooLarge)
+    replace(5, 0, 5, 0, "x")
+    send(tooLarge)
+    replace(2, 0, 9, 0, "x")
+    send(tooLarge)
+    replace(2, 3, 2, 1, "x")
+    send(tooLarge)
+    // This column is between the two units of 🚀.
+    replace(1, 4, 1, 4, "x")
+    send(tooLarge)
+    expectText(4, "pkg p\\n\\n/* 🚀! */\\nconst d: i32 = 5\\n\\nconst e: i32 = 3\\n")
+    // Full text still works, before and between ranges.
+    replaceAll("pkg p\\n")
+    replace(1, 0, 1, 0, "const f: i32 = 6\\n")
+    send(clean)
+    expectText(2, "pkg p\\n\\nconst f: i32 = 6\\n")
+    // CRLF is one line end. An edit can also join \r with \n.
+    replaceAll("pkg p\\r\\n/* a\\r\\nb */\\r\\nconst g: i32 = 7\\r\\n")
+    replace(2, 0, 2, 0, "é")
+    replace(3, 6, 3, 7, "h")
+    replace(1, 4, 2, 0, "\\r")
+    replace(2, 0, 2, 0, "\\n")
+    replace(2, 1, 2, 2, "c")
+    send(clean)
+    expectText(4, "pkg p\\n\\n/* a\\r\\néc */\\nconst h: i32 = 7\\n")
+    // Diagnostics follow the edited text.
+    replace(4, 0, 4, 0, "struct é { x: i32 }")
+    send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p.kd\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":4,\"character\":7},\"end\":{\"line\":4,\"character\":8}},\"source\":\"kudac\",\"severity\":1,\"code\":\"KD1001\",\"message\":\"Unexpected syntax\"}]}}")
+    // A document that is not open has no text to edit.
+    request.frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///q.kd\"},\"contentChanges\":[]}}")
+    reply.frame(tooLarge)
+    finish()
+    return serve(compiler, "lsp", "range edits", 0)
+}
+
+// One document that fills `size` bytes with a comment and ends with a second
+// declaration of the same struct.
+var large: Text
+func largeText(size: usize) {
+    large.len = 0
+    large.add("pkg p\\nstruct Pair { x: i32 }\\n/*\\n")
+    let lines = (size - 59) / 100
+    for i in 0..lines {
+        large.fill(120, 99)
+        large.add("\\n")
+    }
+    large.add("*/\\nstruct Pair { y: i32 }")
+    large.fill(32, size - 59 - lines * 100)
+    large.add("\\n")
+}
+func duplicate(line: usize) {
+    var text: Text
+    text.add("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p.kd\",\"diagnostics\":[{\"range\":{\"start\":")
+    position(&mut text, line, 7)
+    text.add(",\"end\":")
+    position(&mut text, line, 11)
+    text.add("},\"source\":\"kudac\",\"severity\":1,\"code\":\"KD2001\",\"message\":\"Duplicate declaration\"}]}}")
+    reply.frame(text.data[0..text.len].as_str())
+}
+
+func lspLarge(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
+    // The first size is above the old limit of 32,768 bytes.
+    let sizes: [2]usize = [33000, 262000]
+    for size in sizes {
+        largeText(size)
+        let line = 4 + (size - 59) / 100
+        open(large.data[0..large.len].as_str())
+        duplicate(line)
+        replace(line, 7, line, 11, "Point")
+        send(clean)
+        replace(line, 7, line, 12, "Pair")
+        sendChanges()
+        duplicate(line)
+    }
+    // Past the limit the server drops the text and says so on each change.
+    // A full text within the limit brings the document back.
+    replace(0, 0, 0, 0, large.data[0..200].as_str())
+    send(full)
+    replace(0, 0, 0, 1, "")
+    send(full)
+    request.frame("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///p.kd\"}}}")
+    reply.frame("{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32602,\"message\":\"Invalid or oversized params\"}}")
+    replaceAll("pkg p\\n")
+    send(clean)
+    finish()
+    return serve(compiler, "lsp", "large documents", 0)
+}
+
+// Open 129 documents. The last one finds no free slot until one closes.
+func slotText(name: str, i: usize, text: str) {
+    var body: Text
+    body.add(name)
+    body.number(i)
+    body.add(text)
+    request.frame(body.data[0..body.len].as_str())
+}
+func slotReply(i: usize, diagnostics: str) {
+    var body: Text
+    body.add("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///")
+    body.number(i)
+    body.add("\",\"diagnostics\":[")
+    body.add(diagnostics)
+    body.add("]}}")
+    reply.frame(body.data[0..body.len].as_str())
+}
+func lspSlots(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
+    let begin = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///"
+    let text = "\",\"text\":\"pkg p\\nvar kept: i32\\n\"}}}"
+    for i in 0..129 {
+        slotText(begin, i, text)
+        if i < 128 { slotReply(i, "") }
+    }
+    slotReply(128, "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"source\":\"kudac\",\"severity\":1,\"code\":\"KD1000\",\"message\":\"Document or analysis exceeds server capacity\"}")
+    slotText("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///", 5, "\"}}}")
+    slotText(begin, 128, text)
+    slotReply(128, "")
+    let kept: [3]usize = [0, 127, 128]
+    for i in kept {
+        slotText("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///", i, "\"}}}")
+        reply.frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[{\"name\":\"kept\",\"kind\":13,\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":13}},\"selectionRange\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":8}}}]}")
+    }
+    finish()
+    return serve(compiler, "lsp", "128 open documents", 0)
+}
+
+// The outline names every declaration, and a reply can be larger than the
+// old limit of 130,912 bytes.
+func lspOutline(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
+    large.len = 0
+    large.add("pkg p\\nimport std.core\\nimpl Tag for i32 {\\n}\\n")
+    changes.len = 0
+    changes.add("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":[")
+    outline("std.core", 2, 1, 0, 1, 15, 7)
+    changes.add(",")
+    outline("impl Tag for i32", 5, 2, 0, 3, 1, 0)
+    for i in 1000..1800 {
+        large.add("const x")
+        large.number(i)
+        large.add(": i32 = 0\\n")
+        changes.add(",")
+        var name: Text
+        name.add("x")
+        name.number(i)
+        outline(name.data[0..name.len].as_str(), 14, i - 996, 0, i - 996, 20, 6)
+    }
+    changes.add("]}")
+    open(large.data[0..large.len].as_str())
+    reply.frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p.kd\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":2,\"character\":5},\"end\":{\"line\":2,\"character\":8}},\"source\":\"kudac\",\"severity\":1,\"code\":\"KD2005\",\"message\":\"unknown type\"},{\"range\":{\"start\":{\"line\":1,\"character\":11},\"end\":{\"line\":1,\"character\":15}},\"source\":\"kudac\",\"severity\":1,\"code\":\"KD2050\",\"message\":\"unused import\"}]}}")
+    request.frame("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///p.kd\"}}}")
+    reply.frame(changes.data[0..changes.len].as_str())
+    changes.len = 0
+    finish()
+    return serve(compiler, "lsp", "outline", 0)
+}
+func outline(name: str, kind: usize, line: usize, character: usize, endLine: usize, endCharacter: usize, at: usize) {
+    changes.add("{\"name\":\"")
+    changes.add(name)
+    changes.add("\",\"kind\":")
+    changes.number(kind)
+    changes.add(",\"range\":{\"start\":")
+    position(&mut changes, line, character)
+    changes.add(",\"end\":")
+    position(&mut changes, endLine, endCharacter)
+    changes.add("},\"selectionRange\":{\"start\":")
+    position(&mut changes, line, at)
+    changes.add(",\"end\":")
+    position(&mut changes, line, at + name.len)
+    changes.add("}}")
+}
+
 // A request of n bytes with a member that no handler reads.
 func padded(n: usize) {
     let head = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"unknown\",\"pad\":\""
@@ -134,11 +421,11 @@ func padded(n: usize) {
 }
 
 func lspLimits(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
-    request.header(65536)
-    padded(65536)
+    request.header(1048576)
+    padded(1048576)
     reply.frame("{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
-    request.header(65537)
-    padded(65537)
+    request.header(1048577)
+    padded(1048577)
     reply.frame(tooLarge)
     // The next message is still read from its first byte.
     request.frame(hello)
@@ -152,7 +439,13 @@ func lspLimits(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
 func mcp(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
     request.line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
     reply.line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"kudac-mcp\",\"version\":\"0.9.0-dev\"},\"instructions\":\"Call kuda_api (topic='sugar','fmt','syntax','capabilities','errors','modules') for Kuda 0.13 idioms and formatter usage, and kuda_fmt to format .kd source.\"}}")
+    // No notification gets a reply, known or not. A ping can come at any time.
     request.line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    request.line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}")
+    request.line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/unknown\"}")
+    request.line("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}")
+    request.line("{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"method\":\"ping\",\"params\":{}}")
+    reply.line("{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"result\":{}}")
     request.line("\r")
     request.line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\r")
     reply.add("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[")
@@ -207,10 +500,10 @@ func pipes(compiler: str, tmp: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:
         if !live(compiler, tmp, "lsp", split) { return false }
     }
     request.line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
-    reply.line("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+    reply.line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")
     let split = request.len + 12
     request.line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")
-    reply.line("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+    reply.line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}")
     return live(compiler, tmp, "mcp", split)
 }
 
@@ -234,9 +527,17 @@ func suite(tmp: str, compiler: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:
     if !lspDocument(compiler) { return false }
     println("PASS lsp diagnostics, hover, symbols, formatting and unknown methods")
     if !lspLimits(compiler) { return false }
-    println("PASS lsp messages at and above 65536 bytes and malformed headers")
+    println("PASS lsp messages at and above 1048576 bytes and malformed headers")
+    if !lspEdits(compiler) { return false }
+    println("PASS lsp range edits in UTF-16 units, CRLF, several changes and invalid ranges")
+    if !lspLarge(compiler) { return false }
+    println("PASS lsp documents up to 262000 bytes and past the limit")
+    if !lspSlots(compiler) { return false }
+    println("PASS lsp 128 open documents")
+    if !lspOutline(compiler) { return false }
+    println("PASS lsp outline names and a large reply")
     if !mcp(compiler) { return false }
-    println("PASS mcp initialize, tools/list, tools/call, long lines and end of input")
+    println("PASS mcp initialize, ping, notifications, tools/list, tools/call, long lines and end of input")
     if !pipes(compiler, tmp) { return false }
     println("PASS replies on an open pipe and messages split across writes")
     if !options(compiler) { return false }
