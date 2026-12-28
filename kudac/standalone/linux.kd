@@ -53,3 +53,139 @@ func pushLimit(encoded: usize) {
     storeLimit()
     here(keep)
 }
+
+// A failed check branches to a stub placed after its function. The stub
+// calls the reporter for its file and kind. The return address of that
+// call locates the line as text and, for an assert, its condition.
+const (
+    IndexFault: usize = 1
+    SliceFault: usize = 2
+    DivideFault: usize = 3
+    AssertFault: usize = 4
+    StackFault: usize = 5
+    ThreadFault: usize = 6
+)
+struct Check { from: usize, token: usize, kind: usize, }
+var checks: [32768]Check
+var checked: usize
+var recentToken: [8]usize
+var recentStub: [8]usize
+var reporters: [2048]usize
+var fileText: [256]usize
+var faultText: [8]usize
+var reportPC: usize
+
+func trapIf(cond: usize, kind: usize, token: usize) {
+    // The arm64 back end has no reporter yet. A failed check there stops
+    // with status 70 and no message.
+    if arm64 { branch(cond,trapPC); return }
+    if checked == checks.len { problem("function has too many checks") }
+    checks[checked].from = jump(cond)
+    checks[checked].token = token
+    checks[checked].kind = kind
+    checked = checked+1
+}
+func faults() {
+    for i in 0..checked { fix(checks[i].from,fault(checks[i].token,checks[i].kind)) }
+    checked = 0
+}
+func faultName(kind: usize) -> str {
+    if kind == IndexFault { return ": index out of range\n" }
+    if kind == SliceFault { return ": slice bounds out of range\n" }
+    if kind == DivideFault { return ": division by zero\n" }
+    if kind == AssertFault { return ": assertion failed: " }
+    if kind == StackFault { return "stack overflow\n" }
+    return "cannot start a worker thread\n"
+}
+
+// Name a project file from the folder of its manifest and any other file
+// by its last folder. The image must not depend on where a checkout lives.
+func sourceName(unit: usize) -> str {
+    let name = unitName[unit].bytes()
+    if useManifest && !trusted[unit] {
+        let n = baseDir.len
+        if name.len > n && name[n] == 47 && name[0..n].as_str() == baseDir { return name[n+1..name.len].as_str() }
+        return unitName[unit]
+    }
+    var start = name.len
+    var folders: usize = 0
+    while start > 0 {
+        let c = name[start-1]
+        if c == 47 { folders = folders+1 }
+        // A bundled file can have its import name and = as a prefix.
+        if folders == 2 || (c == 61 && trusted[unit]) { break }
+        start = start-1
+    }
+    return name[start..name.len].as_str()
+}
+
+// Consecutive checks on one line share a stub, except for asserts.
+func fault(token: usize, kind: usize) -> usize {
+    let old = recentToken[kind]
+    if old != 0 && (old == token || (kind != AssertFault && tokens[old].line == tokens[token].line && tokens[old].unit == tokens[token].unit)) { return recentStub[kind] }
+    let to = reporter(tokens[token].unit,kind)
+    let at = pc
+    recentToken[kind] = token
+    recentStub[kind] = at
+    byte(232); int32(to-pc-4)
+    if token != 0 { decimal(tokens[token].line) }
+    byte(0)
+    if kind == AssertFault { conditionText(token+1) }
+    byte(0)
+    return at
+}
+func decimal(n: usize) {
+    if n > 9 { decimal(n/10) }
+    byte(48+n%10)
+}
+// Copy the source between the parentheses. Line breaks and comments
+// between tokens become single spaces.
+func conditionText(open: usize) {
+    for i in open+1..tokens[open].mate {
+        if i > open+1 && tokens[i].from > tokens[i-1].to { byte(32) }
+        for p in tokens[i].from..tokens[i].to {
+            if storage[p] < 32 { byte(32) }
+            else { byte(storage[p] as usize) }
+        }
+    }
+    byte(10)
+}
+
+// Push the file and the kind, then share one writev on descriptor 2.
+func reporter(unit: usize, kind: usize) -> usize {
+    let id = unit*8+kind
+    if reporters[id] != 0 { return reporters[id] }
+    if reportPC == 0 { emitReport() }
+    if fileText[unit] == 0 {
+        fileText[unit] = Base+pc
+        if unit != 0 { raw(sourceName(unit).bytes()); byte(58) }
+        byte(0)
+    }
+    if faultText[kind] == 0 {
+        faultText[kind] = Base+pc
+        raw(faultName(kind).bytes())
+        byte(0)
+    }
+    reporters[id] = pc
+    byte(104); int32(fileText[unit])
+    byte(104); int32(faultText[kind])
+    branch(0,reportPC)
+    return reporters[id]
+}
+func emitReport() {
+    // Push the length and address of the text at rsi.
+    let measure = pc
+    raw(b"\x5f\x31\xd2\x80\x3c\x16\x00\x74\x04\xff\xc2\xeb\xf6\x52\x56\xff\xe7")
+    reportPC = pc
+    raw(b"\x5b\x5d\x59\x89\xce\xac\x84\xc0\x75\xfb")
+    call(measure)
+    raw(b"\x89\xde")
+    call(measure)
+    raw(b"\x89\xce")
+    call(measure)
+    raw(b"\x89\xee")
+    call(measure)
+    raw(b"\x48\x89\xe6\xbf\x02\x00\x00\x00\xba\x04\x00\x00\x00\xb8\x14\x00\x00\x00\x0f\x05")
+    branch(0,trapPC)
+}
+func call(dest: usize) { byte(232); int32(dest-pc-4) }

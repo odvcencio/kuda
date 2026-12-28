@@ -7,9 +7,76 @@ var kn_frame: u32
 var kn_function: u32
 var kn_ret: u32
 
+// Failure labels. kn_bounds exits with status 70 and no message. The
+// others write their message to stderr first.
 var kn_bounds: u32
+var kn_fault: u32
+var kn_fault_base: u32
+var kn_index_fault: u32
+var kn_slice_fault: u32
+var kn_zero_fault: u32
 var kn_write_all: u32
 var kn_files: u32
+
+func kn_fault_label(id: u32) -> u32 {
+    if id != IR_NONE { return id }
+    return kn_new_label()
+}
+
+// Point the write arguments at a message that ends in a newline.
+func kn_fault_text(at: u32) {
+    var end = at
+    while lw_faults[end] != 10u8 { end = end + 1 }
+    kn_imm(6, (kn_fault_base + at) as u64)
+    kn_imm(2, (end - at + 1) as u64)
+}
+
+// Each message precedes the code that uses it, so its address is known.
+func kn_emit_fault_table() {
+    kn_fault = IR_NONE
+    kn_index_fault = IR_NONE
+    kn_slice_fault = IR_NONE
+    kn_zero_fault = IR_NONE
+    kn_fault_base = KN_ELF_BASE + kn_pc
+    for i in 0..lw_fault_len { kn_byte(lw_faults[i]) }
+    while kn_arm && (kn_pc & 3) != 0 { kn_byte(0) }
+}
+
+func kn_fault_stub(label: u32, s: str) {
+    let base = KN_ELF_BASE + kn_pc
+    for b in s { kn_byte(b) }
+    while kn_arm && (kn_pc & 3) != 0 { kn_byte(0) }
+    kn_mark(label)
+    kn_imm(6, base as u64)
+    kn_imm(2, s.len as u64)
+}
+
+func kn_emit_faults() {
+    if kn_zero_fault != IR_NONE {
+        // Keep the CPU's own fault and its status after the message.
+        kn_fault_stub(kn_zero_fault, "division by zero\n")
+        kn_imm(7, 2)
+        kn_linux(1, 64)
+        kn_imm(1, 0)
+        kn_divide(false, false)
+    }
+    if kn_index_fault != IR_NONE {
+        kn_fault = kn_fault_label(kn_fault)
+        kn_fault_stub(kn_index_fault, "index out of range\n")
+        kn_branch(KN_JUMP, kn_fault)
+    }
+    if kn_slice_fault != IR_NONE {
+        kn_fault = kn_fault_label(kn_fault)
+        kn_fault_stub(kn_slice_fault, "slice bounds out of range\n")
+        kn_branch(KN_JUMP, kn_fault)
+    }
+    if kn_fault != IR_NONE {
+        kn_mark(kn_fault)
+        kn_imm(7, 2)
+        kn_linux(1, 64)
+        kn_branch(KN_JUMP, kn_bounds)
+    }
+}
 
 func kn_view(t: u32) -> bool {
     return mir_ty_kind(t) == IR_TY_STR || mir_ty_kind(t) == IR_TY_SLICE
@@ -36,14 +103,15 @@ func kn_slice(ex: u32, depth: u32) {
     kn_as(ir_ex_rhs[ex], IR_TY_U64, depth)
     kn_pop_b()
     // Check lo <= hi <= length before subtraction or scaling.
-    kn_if(1, 0, KN_HI, kn_bounds)
+    kn_slice_fault = kn_fault_label(kn_slice_fault)
+    kn_if(1, 0, KN_HI, kn_slice_fault)
     kn_move(3, 1)
     kn_pop_b()
     if kn_view(t) {
         kn_get(2, 1, 8)
         kn_get(1, 1, 0)
     } else { kn_imm(2, ir_ty_len[t] as u64) }
-    kn_if(0, 2, KN_HI, kn_bounds)
+    kn_if(0, 2, KN_HI, kn_slice_fault)
     kn_adjust(0, 3, true)
     kn_move(2, 0)
     kn_move(0, 3)
@@ -357,7 +425,8 @@ func kn_element(base: u32, size: u32, check: bool) {
     if check && kn_os == KN_LINUX {
         if slice { kn_get(2, 1, 8) }
         else { kn_imm(2, ir_ty_len[base] as u64) }
-        kn_if(0, 2, KN_HS, kn_bounds)
+        kn_index_fault = kn_fault_label(kn_index_fault)
+        kn_if(0, 2, KN_HS, kn_index_fault)
     }
     if kn_arm {
         if check && kn_os != KN_LINUX {
@@ -574,7 +643,13 @@ func kn_expr(ex: u32, depth: u32) {
             kn_as(r, operand, d)
             kn_pair()
             if mir_ty_float(operand) { kn_float_op(op, operand, kn_arm && ir_fp_may_invalidate(operand, op, l, r)); }
-            else { kn_int_op(op, operand); }
+            else {
+                if kn_os == KN_LINUX && (op == IR_OP_DIV || op == IR_OP_MOD) && (ir_ex_kind[r] != IR_EXPR_INT || ir_ex_ival[r] == 0) {
+                    kn_zero_fault = kn_fault_label(kn_zero_fault)
+                    kn_if_const(1, 0, KN_EQ, kn_zero_fault)
+                }
+                kn_int_op(op, operand)
+            }
         }
     } else if k == IR_EXPR_CALL {
         if op < g_ir_fn_count { kn_call(ex, d) }
@@ -634,7 +709,13 @@ func kn_block(head: u32, depth: u32, stop: u32, again: u32) {
             kn_mark(done)
         } else if k == IR_STMT_BREAK { kn_branch(KN_JUMP, stop); }
         else if k == IR_STMT_CONTINUE { kn_branch(KN_JUMP, again); }
-        else if k == IR_STMT_TRAP { kn_branch(KN_JUMP, kn_bounds) }
+        else if k == IR_STMT_TRAP {
+            if dst != IR_NONE {
+                kn_fault_text(dst)
+                kn_fault = kn_fault_label(kn_fault)
+                kn_branch(KN_JUMP, kn_fault)
+            } else { kn_branch(KN_JUMP, kn_bounds) }
+        }
         else if k == IR_STMT_FAIL {
             kn_as(ex, IR_TY_I32, 0)
             kn_move(2, 0)
@@ -760,11 +841,13 @@ func native_emit_module() -> u32 {
         kn_mark(kn_bounds)
         kn_imm(0, 70)
         kn_finish_program()
+        kn_emit_fault_table()
     }
     for i in 0..g_ir_fn_count {
         kn_function_body(i as u32)
         if kn_failed { return 0 }
     }
+    if kn_os == KN_LINUX { kn_emit_faults() }
     if kn_write_all != IR_NONE { kn_emit_write_all() }
     if kn_files != IR_NONE { kn_emit_files() }
     if kn_grants != IR_NONE { kn_emit_grants() }

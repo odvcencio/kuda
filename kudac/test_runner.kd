@@ -2,11 +2,11 @@
 // Discovers every `test "name" { ... }`, `verify "name"(...) { ... }`, and `func test_*()`
 // declaration over gtsv3.kd + ast.kd slabs and emits a zero-alloc Swift/Go Kuda harness
 // printing deterministic PASS/FAIL/SKIP lines and SUMMARY counts.
-// Static .bss footprint: ~54 KiB (<= 64 KiB budget). Zero heap allocs, zero syscalls, zero memfs (KD7003).
+// Static .bss footprint: ~62 KiB (<= 64 KiB budget). Zero heap allocs, zero syscalls, zero memfs (KD7003).
 pkg kudac
 
 const TR_MAX_TESTS: u32 = 256u32
-const TR_BUF_CAP: u32 = 49152u32
+const TR_BUF_CAP: u32 = 57344u32
 
 const TR_KIND_TEST: u32 = 1u32
 const TR_KIND_VERIFY: u32 = 2u32
@@ -26,7 +26,7 @@ struct TestSummary {
     ok: bool,
 }
 
-// Flat SoA discovered-test slab (6,400 B) + harness output slab (49,152 B)
+// Flat SoA discovered-test slab (6,400 B) + harness output slab (57,344 B)
 var g_tr_kind: [256]u32
 var g_tr_name_st: [256]u32
 var g_tr_name_en: [256]u32
@@ -40,8 +40,9 @@ var g_tr_verifies: u32 = 0u32
 var g_tr_funcs: u32 = 0u32
 var g_tr_overflow: bool = false
 
-var g_tr_buf: [49152]u8
+var g_tr_buf: [57344]u8
 var g_tr_len: u32 = 0u32
+var g_tr_reports: bool = false
 
 func test_count() -> u32 {
     return g_tr_count
@@ -87,6 +88,7 @@ func tr_reset() -> void {
     g_tr_funcs = 0u32
     g_tr_overflow = false
     g_tr_len = 0u32
+    g_tr_reports = false
 }
 
 func tr_put(b: u8) -> void {
@@ -407,8 +409,40 @@ func test_discover(blob: []u8, root: u32, src: []u8) -> TestSummary {
     return tr_make_summary(true)
 }
 
+// Emit a non-trapping check for one condition. A failure reports its source line and
+// text on stderr, then ends the case. The harness does not know the file name.
+func tr_put_check(src: []u8, at: u32, what: str, st: u32, en: u32) -> void {
+    g_tr_reports = true
+    tr_puts("if !(")
+    tr_put_span(src, st, en)
+    tr_puts(") { return __kuda_tr_fail(")
+    var line: u32 = 1u32
+    var i: u32 = 0u32
+    while i < at {
+        if src[i as usize] == 10u8 { line = line + 1u32; }
+        i = i + 1u32
+    }
+    tr_put_u32(line)
+    tr_puts("u32, \"")
+    tr_puts(what)
+    tr_puts("\", \"")
+    // Join the lines of a long condition with single spaces.
+    i = st
+    while i < en {
+        let b: u8 = src[i as usize]
+        i = i + 1u32
+        if b == 10u8 {
+            tr_put(32u8)
+            while i < en && tr_is_ws(src[i as usize]) { i = i + 1u32; }
+        } else if b != 13u8 {
+            tr_put_escaped_name(src, i - 1u32, i)
+        }
+    }
+    tr_puts("\") }")
+}
+
 // Emit a test/verify body rewriting `assert(cond)` and `verify.invariant(cond, msg)`
-// into non-trapping `if !(cond) { return 1i32 }` checks so the runner summarizes all cases.
+// into `if !(cond) { return ... }` checks so the runner summarizes all cases.
 func tr_emit_rewritten_body(src: []u8, bst: u32, ben: u32) -> void {
     var p: u32 = bst
     while p < ben && (p as usize) < src.len {
@@ -460,9 +494,7 @@ func tr_emit_rewritten_body(src: []u8, bst: u32, ben: u32) -> void {
             let open_after: u32 = p + 7u32
             let close_p: u32 = tr_match_delim(src, open_after, ben, 40u8, 41u8)
             if close_p < ben {
-                tr_puts("if !(")
-                tr_put_span(src, open_after, close_p)
-                tr_puts(") { return 1i32 }")
+                tr_put_check(src, p, "assertion", open_after, close_p)
                 p = close_p + 1u32
                 while p < ben && (src[p as usize] == 32u8 || src[p as usize] == 9u8) { p = p + 1u32; }
                 if p < ben && src[p as usize] == 59u8 { p = p + 1u32; }
@@ -483,9 +515,7 @@ func tr_emit_rewritten_body(src: []u8, bst: u32, ben: u32) -> void {
                     else if dp == 0u32 && ch == 44u8 { break; }
                     arg_en = arg_en + 1u32
                 }
-                tr_puts("if !(")
-                tr_put_span(src, open_after, arg_en)
-                tr_puts(") { return 1i32 }")
+                tr_put_check(src, p, "invariant", open_after, arg_en)
                 p = close_p + 1u32
                 while p < ben && (src[p as usize] == 32u8 || src[p as usize] == 9u8) { p = p + 1u32; }
                 if p < ben && src[p as usize] == 59u8 { p = p + 1u32; }
@@ -541,7 +571,14 @@ func test_emit_harness(blob: []u8, root: u32, src: []u8) -> TestSummary {
     }
 
     // 3. Emit zero-alloc runner entry point.
-    tr_puts("func main() -> i32 uses /io/stdout:wo {\n")
+    if g_tr_reports {
+        tr_puts("func __kuda_tr_fail(line: u32, what: str, cond: str) -> i32 {\n")
+        tr_puts("    eprintln(\"line {}: {} failed: {}\", line, what, cond)\n")
+        tr_puts("    return 1i32\n}\n\n")
+        tr_puts("func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {\n")
+    } else {
+        tr_puts("func main() -> i32 uses /io/stdout:wo {\n")
+    }
     tr_puts("    var passed: u32 = 0u32\n")
     tr_puts("    var failed: u32 = 0u32\n")
     tr_puts("    var skipped: u32 = 0u32\n")

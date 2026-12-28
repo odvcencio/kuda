@@ -13,6 +13,11 @@ struct LowerSummary {
 }
 
 var lw_native: bool
+// Messages for native asserts and vector bounds, each ended by a newline.
+// They stay out of the literal pool, which has a documented limit. Once
+// this table is full a failure exits without a message.
+var lw_faults: [32768]u8
+var lw_fault_len: u32
 var lw_s_sizeof: u32
 var lw_s_offsetof: u32
 var lw_s_tuple_type: u32
@@ -860,7 +865,8 @@ func lw_call(src: []u8, n: u32, depth: u32, propagate: bool, want: u32) -> u32 {
         }
         if lw_eq(src, name, "assert") && lw_next[ch] == lw_last[n] {
             let v = lw_expr(src, ch, IR_TY_BOOL, depth + 1)
-            lw_condition(mir_expr_unop(IR_TY_BOOL, IR_UOP_NOT, v), IR_STMT_TRAP)
+            let fault = lw_fault(src, n, "assertion failed: ", lw_start[ch], lw_start[ch] + cst_size[ch])
+            lw_trap_if(mir_expr_unop(IR_TY_BOOL, IR_UOP_NOT, v), fault)
             return mir_expr_int(IR_TY_I32, 0)
         }
         let m_iter = lw_method(n)
@@ -2093,6 +2099,7 @@ var lw_param_tail: [IR_MAX_FUNCS]u16
 func lower_units_reset() {
     mir_reset()
     lw_grant_count = 0
+    lw_fault_len = 0
     lw_units = true
     lw_host = false
     g_lw_errs = 0u32
@@ -2455,6 +2462,54 @@ func lw_increment_by(x: u32, amount: u32) {
 func lw_condition(cond: u32, action: u32) {
     let branch = mir_stmt(action, IR_NONE, IR_NONE, IR_NONE, IR_NONE)
     let _st = lw_emit(IR_STMT_IF, IR_NONE, cond, branch, IR_NONE)
+}
+
+func lw_trap_if(cond: u32, fault: u32) {
+    let stop = mir_stmt(IR_STMT_TRAP, fault, IR_NONE, IR_NONE, IR_NONE)
+    let _st = lw_emit(IR_STMT_IF, IR_NONE, cond, stop, IR_NONE)
+}
+
+func lw_fault_byte(b: u8) {
+    if lw_fault_len < 32768u32 { lw_faults[lw_fault_len] = b }
+    lw_fault_len = lw_fault_len + 1u32
+}
+
+func lw_fault_text(s: str) {
+    for i in 0..s.len { lw_fault_byte(s[i]) }
+}
+
+func lw_fault_number(n: u32) {
+    if n > 9u32 { lw_fault_number(n / 10u32) }
+    lw_fault_byte(48u8 + ((n % 10u32) as u8))
+}
+
+// Store "line N: what" and the source from st to en on one line. Return
+// its offset in the table. MIR has no file name or statement positions.
+func lw_fault(src: []u8, n: u32, what: str, st: u32, en: u32) -> u32 {
+    let base: u32 = lw_fault_len
+    var line: u32 = 1u32
+    for i in 0..lw_start[n] {
+        if src[i] == 10u8 { line = line + 1u32 }
+    }
+    lw_fault_text("line ")
+    lw_fault_number(line)
+    lw_fault_text(": ")
+    lw_fault_text(what)
+    var i: u32 = st
+    while i < en {
+        let b: u8 = src[i]
+        i = i + 1u32
+        if b == 10u8 {
+            lw_fault_byte(32u8)
+            while i < en && src[i] <= 32u8 { i = i + 1u32 }
+        } else if b != 13u8 { lw_fault_byte(b) }
+    }
+    lw_fault_byte(10u8)
+    if lw_fault_len > 32768u32 {
+        lw_fault_len = base
+        return IR_NONE
+    }
+    return base
 }
 
 func lw_method(n: u32) -> u32 { return lw_last[lw_first[n]] }
@@ -3012,12 +3067,14 @@ func lw_vec_memory(src: []u8, m: u32, args: []u32, argc: u32, want: u32) -> u32 
     }
     var base = IR_NONE
     if !indexed { base = lw_cast(args[1], IR_TY_U64) }
+    var fault = IR_NONE
+    if !indexed { fault = lw_fault(src, m, "index out of range", 0, 0) }
     if !masked {
         // Check length before subtracting so even usize::MAX traps.
         let len = lw_length(data)
         let n = mir_expr_int(IR_TY_U64, count as i64)
-        lw_condition(mir_expr_binop(IR_TY_BOOL, IR_OP_LT, len, n), IR_STMT_TRAP)
-        lw_condition(mir_expr_binop(IR_TY_BOOL, IR_OP_GT, base, mir_expr_binop(IR_TY_U64, IR_OP_SUB, len, n)), IR_STMT_TRAP)
+        lw_trap_if(mir_expr_binop(IR_TY_BOOL, IR_OP_LT, len, n), fault)
+        lw_trap_if(mir_expr_binop(IR_TY_BOOL, IR_OP_GT, base, mir_expr_binop(IR_TY_U64, IR_OP_SUB, len, n)), fault)
     }
     for i in 0..count {
         if masked { lw_push() }
@@ -3025,7 +3082,7 @@ func lw_vec_memory(src: []u8, m: u32, args: []u32, argc: u32, want: u32) -> u32 
         if indexed { pos = lw_lane(args[1], i) }
         else {
             pos = mir_expr_binop(IR_TY_U64, IR_OP_ADD, base, mir_expr_int(IR_TY_U64, i as i64))
-            if masked { lw_condition(mir_expr_binop(IR_TY_BOOL, IR_OP_LT, pos, base), IR_STMT_TRAP) }
+            if masked { lw_trap_if(mir_expr_binop(IR_TY_BOOL, IR_OP_LT, pos, base), fault) }
         }
         let place = lw_at(data, pos)
         if store { lw_simple(IR_STMT_INDEX_SET, place, lw_lane(args[2], i)) }

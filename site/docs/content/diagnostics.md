@@ -49,6 +49,9 @@ Run `kuda fix --json file.kd` to retrieve structured AutoFix edits for diagnosti
 | `KD2006` | `error` | `type` | Wrong argument count | Pass the exact number of arguments required by the callee signature. |
 | `KD2010` | `error` | `attribute` | Unknown @target backend | Use one or more supported `@target` names: `bin`, `gopkg`, `wasm32`, `js`, or `all`. |
 | `KD2015` | `error` | `type` | Type mismatch | Change the expression type, fix the annotation, or perform an explicit cast (`as T`) when a conversion is intended. |
+| `KD2016` | `error` | `type` | Function with a result can end without returning a value | Return a value, `fail`, or call a function that never returns on every path. Self-hosted compiler only. |
+| `KD2017` | `error` | `type` | Optional `.val` read without a presence test in force | Test `.has_val`, `.is_some()` or `.is_none()` first, or use `??` or `.unwrap_or(...)`. Self-hosted compiler only. |
+| `KD2018` | `error` | `type` | Declaration without an initializer, where the type has no zero value | Give the variable a value. The rule covers references, enums that do not name zero and structs that hold either. Self-hosted compiler only. |
 | `KD2020` | `error` | `type` | Non-boolean condition | Write an explicit boolean comparison such as `n != 0` or `flag == true`. |
 | `KD2030` | `error` | `type` | Unknown struct field | Correct the field name to match the struct definition, or add the field to the struct. |
 | `KD2040` | `error` | `type` | Function call arity mismatch | Match the number of call arguments to the function's parameter list. |
@@ -189,6 +192,14 @@ Run `kuda fix --json file.kd` to retrieve structured AutoFix edits for diagnosti
 | `KD7012` | `warning` | `lint` | Unbudgeted disk write in public function | Declare `@budget(disk_write = <size>)` on the function or call `disk.set_write_budget(<size>)` before writing. |
 | `KD7013` | `warning` | `lint` | Unverified .kdm @island component | Add `@invariant(...)` or `@eventually(...)` properties so `kuda kdm verify` can prove safety and liveness for the island. |
 | `KD7014` | `warning` | `lint` | Unused import or imported item | Remove the unused import declaration or unused item from the import list. |
+| `KD7015` | `warning` | `lint` | Assignment repeats its target (`x = x + y`) | Write the compound form, for example `x += y`. |
+| `KD7016` | `warning` | `lint` | `module` used as the package clause | Write `pkg name`. |
+| `KD7017` | `warning` | `lint` | `{name}` in a string outside a print call | Pass the string directly to `print`, `println`, `eprint` or `eprintln`, or build the text explicitly. |
+
+`KD2016` to `KD2018` come from the self-hosted compiler, and `KD7015` to
+`KD7017` from its linter (`kuda lint --strict`). They are not in
+`frontend/diag_catalog.go`, so the count of 155 does not include them and
+`kuda explain-error` does not list them.
 
 ## Verification, MIRI, Testing, and Tooling (`KD8xxx`)
 

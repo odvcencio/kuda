@@ -275,6 +275,40 @@ a one-byte tag followed by either a byte or an `i64` puts both values at
 offset 8. The union occupies 16 bytes. Layout follows by-value dependencies
 regardless of declaration order. Break recursive storage with a reference.
 
+### 3.5 No silent zero
+
+A program must not obtain zero where it did not write zero, and must not
+drop a failure. The self-hosted compiler enforces the rules below in
+`check`, `verify` and `build`. The frozen Go compiler does not.
+
+1. **A fallible result is used.** A call that can fail cannot stand as a
+   statement, for `-> T ! E`, `-> !T` and bare `!` alike (`KD3203`).
+   Propagate it with `?`, handle it, or write `let _ = call()`.
+2. **A function that declares a value returns one.** Each path ends with
+   `return`, `fail` or a tail value (`KD2016`).
+3. **A declaration without an initializer needs a zero value.** A
+   reference has none. Neither has a record that holds one without a
+   default, nor an enum whose explicit discriminants all differ from
+   zero (`KD2018`).
+4. **A `match` on literals has a default arm** (`KD2301`).
+5. **An implicit conversion keeps each value.** An integer widens within
+   its signedness, and an unsigned integer widens to a larger signed
+   type. Every other integer conversion, and `f64` to `f32`, needs `as`
+   (`KD2402`).
+6. **A payload read follows a presence test.** `x.val` needs a test of
+   `x.has_val`, `x.is_some()` or `x.is_none()` that still holds
+   (`KD2017`). `x ?? fallback` and `x.unwrap_or(fallback)` need no test.
+7. **A print field names a declaration.** `println("{name}")` is an
+   error when nothing in scope has that name (`KD2002`).
+8. **A `par` branch does not share a package variable through a call.**
+   If one branch stores a package variable and another branch reads or
+   stores it, the program is rejected even when a called function makes
+   the access (`KD3007`). Atomic operations are exempt. `@guarded` on the
+   declaration states that the program serializes access itself.
+
+[The standalone compiler guide](../kudac/standalone/README.md#rules-that-reject-a-silent-zero)
+gives the exact conditions and the limits of each rule.
+
 ## 4. Plan 9 Capability Namespaces (`ir/mir.go`)
 
 ### 4.1 Capability Mode Lattice & Prefix Subsumption
