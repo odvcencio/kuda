@@ -1,0 +1,253 @@
+pkg main
+
+// r15 always points at the active worker. Its low addresses hold
+// worker-local data and its high end is the scheduler stack. A parked
+// fiber's rbp points at exactly two words, the saved rbp and return PC.
+const (
+    WorkerSize: usize = 393216
+    FiberSize: usize = 1048576
+)
+var fiberBase: usize
+var lockAddr: usize
+
+func netCall(name: str) -> usize {
+    if name == "listen" { return invoke(lookup(netNS,"Listen"),0) }
+    if name == "close" { return invoke(lookup(netNS,"Close"),0) }
+    if name == "local_port" { return invoke(lookup(netNS,"LocalPort"),0) }
+    if name == "accept" { return invoke(lookup(netNS,"Accept"),0) }
+    if name == "accept_timeout" { return invoke(lookup(netNS,"AcceptTimeout"),0) }
+    if name == "dial" { return invoke(lookup(netNS,"Dial"),0) }
+    if name == "dial_timeout" { return invoke(lookup(netNS,"DialTimeout"),0) }
+    if name == "read" { return invoke(lookup(netNS,"Read"),0) }
+    if name == "read_timeout" { return invoke(lookup(netNS,"ReadTimeout"),0) }
+    if name == "write" { return invoke(lookup(netNS,"Write"),0) }
+    if name == "write_timeout" { return invoke(lookup(netNS,"WriteTimeout"),0) }
+    if name == "shutdown" { return invoke(lookup(netNS,"Shutdown"),0) }
+    if name == "peer_addr" { return invoke(lookup(netNS,"PeerAddr"),0) }
+    if name == "poll" { return invoke(lookup(netNS,"Poll"),0) }
+    if name == "udp_bind" { return invoke(lookup(netNS,"UDPBind"),0) }
+    if name == "udp_send_to" { return invoke(lookup(netNS,"UDPSendTo"),0) }
+    if name == "udp_recv_from" { return invoke(lookup(netNS,"UDPRecvFrom"),0) }
+    problem("unknown network operation")
+    return Void
+}
+func scheduler(name: str) {
+    raw(b"\x48\x89\xe7")
+    callFunction(routine(netNS,name))
+}
+func startWorkers() {
+    fiberBase = reserve(127*FiberSize)
+    let workers = reserve(threads*WorkerSize)
+    lockAddr = reserve(8)
+    raw(b"\x41\xbf"); int32(workers)
+    scheduler("Start")
+    for i in 1..threads {
+        byte(191); int32(0x50f00)
+        byte(190); int32(workers+(i+1)*WorkerSize)
+        raw(b"\x31\xd2\x45\x31\xd2\x45\x31\xc0")
+        imm(56)
+        raw(b"\x0f\x05")
+        test()
+        branch(12,trapPC)
+        let parentPath = jump(5)
+        raw(b"\x41\xbf"); int32(workers+i*WorkerSize)
+        raw(b"\x49\xc7\x07"); int32(i)
+        raw(b"\x48\x89\xe5")
+        scheduler("Start")
+        branch(0,trapPC)
+        here(parentPath)
+    }
+}
+// Uncontended locks stay in userspace. State 2 requests a futex wake.
+func mutex(enter: bool) {
+    byte(191); int32(lockAddr)
+    if enter {
+        imm(1)
+        raw(b"\x87\x07")
+        test()
+        let fast = jump(4)
+        let retry = pc
+        imm(2)
+        raw(b"\x87\x07")
+        test()
+        let locked = jump(4)
+        byte(190); int32(128)
+        byte(186); int32(2)
+        raw(b"\x45\x31\xd2")
+        imm(202)
+        raw(b"\x0f\x05")
+        branch(0,retry)
+        here(locked)
+        here(fast)
+    } else {
+        raw(b"\x31\xc0\x87\x07\x83\xf8\x02")
+        let fast = jump(5)
+        byte(190); int32(129)
+        byte(186); int32(1)
+        imm(202)
+        raw(b"\x0f\x05")
+        here(fast)
+    }
+}
+func kernelNumber(name: str) -> usize {
+    if name == "affinity" { return 204 }
+    if name == "eventFD" { return 290 }
+    if name == "notifyFD" { return 1 }
+    if name == "drainFD" { return 0 }
+    if name == "peerFD" { return 52 }
+    if name == "socket" { return 41 }
+    if name == "connectFD" { return 42 }
+    if name == "acceptFD" { return 288 }
+    if name == "sendFD" || name == "datagramOut" { return 44 }
+    if name == "recvFD" || name == "datagramIn" { return 45 }
+    if name == "shutdownFD" { return 48 }
+    if name == "bindFD" { return 49 }
+    if name == "listenFD" { return 50 }
+    if name == "localFD" { return 51 }
+    if name == "setOpt" { return 54 }
+    if name == "getOpt" { return 55 }
+    if name == "closeFD" { return 3 }
+    problem("unsupported Linux operation")
+    return 0
+}
+func networkFunction(f: usize, name: str) {
+    if namespace != netNS || !parallel { problem("invalid scheduler operation") }
+    if name == "workerIndex" { raw(b"\x49\x8b\x07") }
+    else if name == "workerCount" { imm(threads) }
+    else if name == "acquire" || name == "release" { mutex(name == "acquire"); return }
+    else if name == "ticks" {
+        raw(b"\x4c\x89\xdf")
+        callFunction(routine(systemNS,"clock_mono_ns"))
+        return
+    } else if name == "newFrame" {
+        raw(b"\x49\x8b\x43\x08\x48\xc1\xe0\x14")
+        addOff(fiberBase-16)
+        raw(b"\x49\x8b\x4b\x10\x48\x89\x08\x49\x8b\x4b\x18\x48\x89\x48\x08")
+    } else if name == "park" {
+        raw(b"\x49\x8d\xa7"); int32(WorkerSize-32)
+        raw(b"\x48\x89\x6c\x24\x08\x49\x8b\x47\x10\x48\x89\x44\x24\x10")
+        scheduler("Pick")
+        raw(b"\x48\x8b\x2c\x24")
+        return
+    } else if name == "restore" {
+        raw(b"\x49\x8b\x43\x08\x49\x89\x47\x10\x49\x8b\x03")
+        test()
+        let mainStack = jump(4)
+        raw(b"\x48\xc1\xe0\x14")
+        addOff(fiberBase-FiberSize+16384)
+        here(mainStack)
+        raw(b"\x49\x89\x47\x08")
+        return
+    } else {
+        raw(b"\x49\x8b\x7b\x08")
+        if funcs[f].size >= 24 { raw(b"\x49\x8b\x73\x10") }
+        if name == "waitEvents" {
+            let ts = slot(16)
+            raw(b"\x31\xd2\x49\x8b\x43\x18")
+            test()
+            let forever = jump(12)
+            byte(185); int32(1000000000)
+            raw(b"\x48\xf7\xf1")
+            save(ts)
+            raw(b"\x48\x89\x95"); int32(8-ts)
+            raw(b"\x48\x8d\x95"); int32(0-ts)
+            here(forever)
+            raw(b"\x45\x31\xd2\x45\x31\xc0")
+            imm(271)
+        } else {
+            let n = funcs[f].size
+            if n >= 32 { raw(b"\x49\x8b\x53\x18") }
+            if n >= 40 { raw(b"\x4d\x8b\x53\x20") }
+            if n >= 48 { raw(b"\x4d\x8b\x43\x28") }
+            if n >= 56 { raw(b"\x4d\x8b\x4b\x30") }
+            imm(kernelNumber(name))
+        }
+        raw(b"\x0f\x05\x4c\x8b\x5d\xf8")
+    }
+    raw(b"\x49\x89\x03")
+}
+
+func parallelBlock() {
+    if insideBranch { problem("nest parallel groups in a separate function") }
+    need("{")
+    scheduler("acquire")
+    while !take("}") {
+        if take(";") { continue }
+        let p = slot(24)
+        raw(b"\x48\x89\xe8")
+        save(p)
+        byte(184)
+        let at = pc
+        int32(0)
+        save(p-8)
+        raw(b"\x49\x8b\x47\x10")
+        save(p-16)
+        rawCall(routine(netNS,"Spawn"),p)
+        let skip = jump(0)
+        patch(at,Base+pc,4)
+        insideBranch = true
+        // Each branch has its own call arguments in the parent frame.
+        // Never reuse these offsets until all children have joined.
+        let before = peak
+        peak = frame
+        statement()
+        frame = peak
+        if before > peak { peak = before }
+        insideBranch = false
+        scheduler("Done")
+        branch(0,trapPC)
+        here(skip)
+    }
+    scheduler("Join")
+}
+func timeoutBlock() {
+    need("{")
+    need("timeout")
+    need("(")
+    value(U64)
+    need(")")
+    rawCall(routine(netNS,"Pause"),spill())
+    need("=>")
+    body()
+    take(",")
+    need("}")
+}
+func channelRead() -> usize {
+    let t = expr(0,13)
+    if types[t].kind != Channel { problem("expected channel") }
+    loadValue(t)
+    let p = slot(16)
+    save(p-8)
+    rawCall(routine(netNS,"Receive"),p)
+    return types[t].elem
+}
+func channelMake() -> usize {
+    need("<")
+    let t = readType()
+    if block(t) || t == Void { problem("expected scalar channel element") }
+    need(">")
+    need("(")
+    if tokens[pos].kind != 2 { problem("expected buffer capacity") }
+    let n = number(word())
+    if n < 1 || n > 256 { problem("channel capacity must be 1..256") }
+    pos = pos+1
+    need(")")
+    let p = slot(24+8*256)
+    clear(p,24)
+    imm(n)
+    save(p)
+    addr(p)
+    place = false
+    return compound(Channel,t,0)
+}
+func channelWrite(t: usize) {
+    if types[t].kind != Channel { problem("expected channel") }
+    loadValue(t)
+    let p = slot(16)
+    save(p)
+    let elem = types[t].elem
+    let actual = value(elem)
+    coerce(actual,elem)
+    save(p-8)
+    rawCall(routine(netNS,"Send"),p)
+}

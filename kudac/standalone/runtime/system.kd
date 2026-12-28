@@ -1,0 +1,201 @@
+pkg system
+
+// These operations are resolved only in the compiler's trusted runtime.
+extern "linux" func sys(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i64;
+extern "linux" func initialStack() -> usize;
+extern "linux" func readWord(p: usize) -> usize;
+extern "linux" func readByte(p: usize) -> u8;
+extern "linux" func borrow(p: usize, n: usize) -> str;
+
+func os_argc() -> usize { return readWord(initialStack()) }
+
+func cstring(p: usize) -> str {
+    var n: usize = 0
+    while readByte(p+n) != 0 { n = n+1 }
+    return borrow(p,n)
+}
+func os_argv(i: usize) -> str {
+    if i >= os_argc() { return "" }
+    return cstring(readWord(initialStack()+8+i*8))
+}
+struct Environment { has_val: bool, val: str }
+func os_env(name: str) -> Environment {
+    let key = name.bytes()
+    var p = initialStack()+16+os_argc()*8
+    while readWord(p) != 0 {
+        let s = cstring(readWord(p)).bytes()
+        if s.len > key.len && s[key.len] == 61 && s[0..key.len].as_str() == name {
+            return Environment.{has_val:true,val:s[key.len+1..s.len].as_str()}
+        }
+        p = p+8
+    }
+    return Environment.{}
+}
+func printText(fd: usize, msg: str) {
+    let s = msg.bytes()
+    var i: usize = 0
+    while i < s.len {
+        let n = sys(1,fd,(&s[i]) as usize,s.len-i,0,0,0)
+        if n == -4 { continue }
+        if n <= 0 { return }
+        i = i+(n as usize)
+    }
+}
+func printNumber(fd: usize, n: usize, sign: bool) {
+    var buf: [24]u8
+    var p: usize = 24
+    var x = n
+    let neg = sign && (x as i64) < 0
+    if neg { x = 0-x }
+    while true {
+        p = p-1
+        buf[p] = (48+x%10) as u8
+        x = x/10
+        if x == 0 { break }
+    }
+    if neg { p = p-1; buf[p] = 45 }
+    printText(fd,buf[p..24].as_str())
+}
+func time(id: usize) -> u64 {
+    var ts: [2]u64
+    let rc = sys(228,id,(&ts[0]) as usize,0,0,0,0)
+    assert(rc == 0)
+    return ts[0]*1000000000+ts[1]
+}
+func clock_mono_ns() -> u64 { return time(1) }
+func clock_wall_ns() -> u64 { return time(0) }
+func copyPath(path: str, mut buf: []mut u8) -> !usize {
+    let s = path.bytes()
+    if s.len == 0 || s.len >= buf.len { fail 22 }
+    for i in 0..s.len {
+        if s[i] == 0 { fail 22 }
+        buf[i] = s[i]
+    }
+    buf[s.len] = 0
+    return (&buf[0]) as usize
+}
+func check(rc: i64) -> !i32 {
+    if rc < 0 { fail (0-rc) as i32 }
+    return rc as i32
+}
+func open(path: str, flags: usize, mode: usize) -> !i32 {
+    var b: [4096]u8
+    let p = copyPath(path,b)?
+    var rc = sys(2,p,flags+524288,mode,0,0,0)
+    while rc == -4 { rc = sys(2,p,flags+524288,mode,0,0,0) }
+    return check(rc)?
+}
+func fs_open_ro(path: str) -> !i32 { return open(path,0,0)? }
+func fs_open_rw(path: str) -> !i32 { return open(path,66,384)? }
+func fs_open_append(path: str) -> !i32 { return open(path,1089,384)? }
+func fs_close(fd: i32) { sys(3,fd as usize,0,0,0,0,0) }
+func fs_exists(path: str) -> bool {
+    var b: [4096]u8
+    let p = copyPath(path,b)
+    if p.err != 0 { return false }
+    return sys(21,p.val,0,0,0,0,0) == 0
+}
+func fs_fsize(fd: i32) -> !u64 {
+    var stat: [144]u8
+    let p = (&stat[0]) as usize
+    check(sys(5,fd as usize,p,0,0,0,0))?
+    return readWord(p+48) as u64
+}
+func fs_pread(fd: i32, off: u64, mut data: []mut u8) -> !usize {
+    if data.len == 0 { return 0 }
+    let p = (&data[0]) as usize
+    var n = sys(17,fd as usize,p,data.len,off as usize,0,0)
+    while n == -4 { n = sys(17,fd as usize,p,data.len,off as usize,0,0) }
+    if n < 0 { fail (0-n) as i32 }
+    return n as usize
+}
+func fs_list(path: str, mut buf: []mut u8) -> !usize {
+    let fd = open(path,65536,0)?
+    defer fs_close(fd)
+    var pos: usize = 0
+    while pos < buf.len {
+        let n = sys(217,fd as usize,(&buf[pos]) as usize,buf.len-pos,0,0,0)
+        if n == -4 { continue }
+        if n < 0 { fail (0-n) as i32 }
+        if n == 0 { return pos }
+        pos = pos+(n as usize)
+    }
+    fail 28
+}
+func writeAll(kind: usize, fd: i32, data: []u8, offset: usize) -> !usize {
+    if !charge(data.len) { fail 28 }
+    var p: usize = 0
+    while p < data.len {
+        let rc = sys(kind,fd as usize,(&data[p]) as usize,data.len-p,offset+p,0,0)
+        if rc == -4 { continue }
+        if rc < 0 { refund(data.len-p); fail (0-rc) as i32 }
+        if rc == 0 { refund(data.len-p); fail 5 }
+        p = p+(rc as usize)
+    }
+    return p
+}
+func fs_create_executable(path: str, data: []u8) -> !usize {
+    let fd = open(path,193,448)?
+    defer fs_close(fd)
+    return writeAll(1,fd,data,0)?
+}
+func fs_pwrite(fd: i32, off: u64, data: []u8) -> !usize { return writeAll(18,fd,data,off as usize)? }
+func fs_append(fd: i32, data: []u8) -> !usize { return writeAll(1,fd,data,0)? }
+func fs_fsync(fd: i32) -> !void {
+    var rc = sys(74,fd as usize,0,0,0,0,0)
+    while rc == -4 { rc = sys(74,fd as usize,0,0,0,0,0) }
+    check(rc)?
+}
+func fs_sync_dir(path: str) -> !void {
+    let fd = open(path,65536,0)?
+    defer fs_close(fd)
+    fs_fsync(fd)?
+}
+func fs_truncate(fd: i32, n: u64) -> !void { check(sys(77,fd as usize,n as usize,0,0,0,0))? }
+func fs_rename(from: str, to: str) -> !void {
+    var a: [4096]u8
+    var b: [4096]u8
+    let x = copyPath(from,a)?
+    let y = copyPath(to,b)?
+    check(sys(82,x,y,0,0,0,0))?
+}
+func fs_mkdir_all(path: str) -> !void {
+    var b: [4096]u8
+    let p = copyPath(path,b)?
+    let n = path.bytes().len
+    for i in 1..n+1 {
+        if b[i] == 47 || i == n {
+            let old = b[i]
+            b[i] = 0
+            let rc = sys(83,p,448,0,0,0,0)
+            if rc == -17 {
+                let fd = open(b[0..i].as_str(),65536,0)?
+                fs_close(fd)
+            } else { check(rc)? }
+            b[i] = old
+        }
+    }
+}
+
+extern "linux" func scopedLimit() -> u64;
+var pendingAndWritten: i64
+var explicitLimit: i64
+
+func disk_set_write_budget(n: u64) { atomic.store_i64(&mut explicitLimit,n as i64) }
+func disk_bytes_written() -> u64 { return atomic.load_i64(&pendingAndWritten) as u64 }
+
+func charge(n: usize) -> bool {
+    var ceiling = scopedLimit()
+    let limit = atomic.load_i64(&explicitLimit) as u64
+    if limit != 0 && limit < ceiling { ceiling = limit }
+    while true {
+        let used = disk_bytes_written()
+        if used > ceiling || n > ceiling-used { return false }
+        if atomic.cas_i64(&mut pendingAndWritten,used as i64,(used+n) as i64) { return true }
+    }
+    return false
+}
+
+func refund(n: usize) {
+    atomic.sub_i64(&mut pendingAndWritten,n as i64)
+}

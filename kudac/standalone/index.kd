@@ -1,0 +1,285 @@
+pkg main
+
+// Collect declarations before inspecting any bodies. Only reachable
+// functions acquire parameter slots, code offsets and call relocations.
+struct Routine {
+    decl: usize,
+    offset: usize,
+    result: usize,
+    args: usize,
+    size: usize,
+    genericA: usize,
+    genericB: usize,
+}
+var funcs: [2048]Routine
+var formal: [32768]Member
+var nfunc: usize
+var currentFn: usize
+var attrStart: usize
+
+func budget(d: usize, start: usize, end: usize) {
+    for i in start..end {
+        if tokens[i+1].word != "=" { continue }
+        if tokens[i].word == "threads" && namespace == root && tokens[end].word == "main" {
+            threads = number(tokens[i+2].word)
+            if threads < 1 || threads > 64 { errorAt(i,"invalid worker count") }
+        }
+        if tokens[i].word == "disk_write" { decls[d].diskLimit = number(tokens[i+2].word)+1 }
+    }
+}
+func scanDecl() {
+    if take(";") { return }
+    attrStart = pos
+    while take("@") {
+        ident()
+        if is("(") { skipGroup() }
+    }
+    if take("cap") {
+        ident()
+        need("at")
+        if tokens[pos].kind != 3 { problem("expected capability path") }
+        pos = pos+1
+        need("{")
+        while !take("}") {
+            need("file")
+            if tokens[pos].kind != 3 { problem("expected capability entry") }
+            pos = pos+1
+            need(":")
+            ident()
+            ident()
+            take(";")
+        }
+        return
+    }
+    take("linear")
+    let ext = take("extern")
+    if ext {
+        if !trusted[tokens[pos].unit] || word() != "linux" { problem("foreign call outside Linux runtime") }
+        pos = pos+1
+    }
+    if take("func") {
+        var recv: usize = 0
+        if is("(") { recv = pos; skipGroup() }
+        let name = pos
+        ident()
+        let d = declare(Function,name,recv)
+        decls[d].attr = attrStart
+        budget(d,attrStart,name)
+        decls[d].start = pos
+        if take("<") {
+            while !take(">") { ident(); take(",") }
+        }
+        skipGroup()
+        if ext {
+            while !take(";") {
+                if word() == "" { problem("unterminated runtime declaration") }
+                pos = pos+1
+            }
+            return
+        }
+        while !is("{") {
+            if word() == "" { problem("missing function body") }
+            pos = pos+1
+        }
+        decls[d].body = pos
+        if !trusted[tokens[pos].unit] {
+            for i in pos+1..tokens[pos].mate {
+                if tokens[i].kind == 1 && (tokens[i].word == "par" || tokens[i].word == "chan" || tokens[i].word == "alt" || (tokens[i].word == "net" && tokens[i+1].word == ".")) { parallel = true }
+            }
+        }
+        skipGroup()
+        return
+    }
+    if is("struct") || is("enum") {
+        var k = Record
+        if is("enum") { k = Enum }
+        pos = pos+1
+        let name = pos
+        ident()
+        let d = declare(k,name,0)
+        let t = newType(k)
+        decls[d].ty = t
+        decls[d].attr = attrStart
+        types[t].decl = d
+        types[t].alignment = 0
+        if k == Record && take("<") {
+            decls[d].start = pos
+            ident()
+            if take(",") { ident() }
+            need(">")
+        }
+        if k == Enum {
+            var rep = U32
+            if take(":") { rep = readType() }
+            types[t].size = types[rep].size
+            types[t].alignment = types[rep].alignment
+        }
+        decls[d].body = pos
+        skipGroup()
+        return
+    }
+    var k = Global
+    if take("const") { k = Constant }
+    else { need("var") }
+    let group = take("(")
+    while true {
+        if group && take(")") { break }
+        if take(";") || take(",") { continue }
+        let name = pos
+        ident()
+        let d = declare(k,name,0)
+        decls[d].start = pos
+        if take(":") {
+            while is("[") { skipGroup(); take("mut") }
+            ident()
+            if take(".") { ident() }
+        }
+        if take("=") {
+            decls[d].initial = pos
+            let negative = take("-")
+            if tokens[pos].kind == 2 {
+                let val = number(word())
+                decls[d].address = val
+                if negative { decls[d].address = 0-val }
+            } else if is("true") { decls[d].address = 1 }
+            else if !is("false") && tokens[pos].kind != 3 { problem("unsupported global initializer") }
+            pos = pos+1
+        }
+        if !group { break }
+    }
+}
+
+func declarations() {
+    for u in 1..unitCount+1 {
+        namespace = module[u]
+        pos = first[u]
+        while pos < last[u] { scanDecl() }
+    }
+    for d in 1..ndecl+1 {
+        namespace = decls[d].ns
+        let k = decls[d].kind
+        if k == Record && decls[d].start == 0 { layout(d,decls[d].ty) }
+        if k == Global || k == Constant {
+            pos = decls[d].start
+            var t = U64
+            if take(":") { t = readType() }
+            decls[d].ty = t
+            if k == Global {
+                let init = decls[d].initial
+                let val = decls[d].address
+                let loc = reserve(types[t].size)
+                decls[d].address = loc
+                if init != 0 && (val != 0 || t == String) {
+                    if t == String { literal(str.as_bytes(tokens[init].word)) }
+                    else { imm(val) }
+                    byte(0xbf); int32(loc)
+                    storeValue(t)
+                }
+            }
+        }
+    }
+}
+
+func formals(f: usize) {
+    need("(")
+    while !take(")") {
+        take("mut")
+        let id = f*16+funcs[f].args
+        if funcs[f].args >= 16 { problem("too many parameters") }
+        formal[id].name = pos
+        ident()
+        need(":")
+        formal[id].ty = readType()
+        funcs[f].args = funcs[f].args+1
+        if !take(",") && !is(")") { problem("expected argument separator") }
+    }
+}
+func generics(f: usize) {
+    nparam = 0
+    let d = funcs[f].decl
+    pos = decls[d].start
+    if take("<") {
+        while !take(">") {
+            if nparam > 1 { problem("too many type arguments") }
+            typeParam[nparam] = pos
+            binding[nparam] = funcs[f].genericA
+            if nparam == 1 { binding[nparam] = funcs[f].genericB }
+            if binding[nparam] == 0 { problem("missing type argument") }
+            nparam = nparam+1
+            ident()
+            take(",")
+        }
+    }
+}
+func instance(d: usize, a: usize, b: usize) -> usize {
+    if d == 0 || decls[d].kind != Function { problem("unknown function") }
+    for i in 1..nfunc+1 {
+        if funcs[i].decl == d && funcs[i].genericA == a && funcs[i].genericB == b { return i }
+    }
+    if nfunc+1 >= funcs.len { problem("function limit") }
+    let at = pos
+    let ns = namespace
+    namespace = decls[d].ns
+    nfunc = nfunc+1
+    let f = nfunc
+    funcs[f].decl = d
+    funcs[f].genericA = a
+    funcs[f].genericB = b
+    if decls[d].receiver != 0 { pos = decls[d].receiver; formals(f) }
+    generics(f)
+    formals(f)
+    var ret = Void
+    if take("->") {
+        let fallible = take("!")
+        ret = readType()
+        if fallible { ret = compound(Result,ret,0) }
+    } else if take("!") { ret = compound(Result,Void,0) }
+    funcs[f].result = ret
+    var size = align(types[ret].size,8)
+    for j in 0..funcs[f].args {
+        let id = f*16+j
+        formal[id].offset = size
+        size = size+align(types[formal[id].ty].size,8)
+    }
+    funcs[f].size = size
+    if currentFn != 0 { generics(currentFn) }
+    else { nparam = 0 }
+    namespace = ns
+    pos = at
+    return f
+}
+func routine(ns: usize, name: str) -> usize {
+    let d = lookup(ns,name)
+    if d == 0 { eprintln("missing runtime function {}",name); problem("link error") }
+    return instance(d,0,0)
+}
+func callFunction(f: usize) {
+    if links == linkAt.len { problem("relocation limit") }
+    byte(232)
+    linkAt[links] = pc
+    linkTo[links] = f
+    links = links+1
+    int32(0)
+}
+func method(t: usize, name: str) -> usize {
+    let saved = pos
+    let ns = namespace
+    for i in 1..ndecl+1 {
+        let r = decls[i].receiver
+        if r != 0 && tokens[decls[i].name].word == name {
+            namespace = decls[i].ns
+            pos = r+1
+            take("mut")
+            ident()
+            need(":")
+            let recv = readType()
+            if recv == t || types[recv].elem == t {
+                pos = saved
+                namespace = ns
+                return i
+            }
+        }
+    }
+    problem("no method for receiver")
+    return 0
+}

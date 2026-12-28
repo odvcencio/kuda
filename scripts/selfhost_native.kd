@@ -1,0 +1,155 @@
+#!/usr/bin/env -S kuda run
+
+// Run from the repository or the extracted preview. Every bootstrap
+// stage sees one compiler ELF and read-only source inputs in a new root.
+var captured: [262144]u8
+var used: usize
+var paths: [65536]u8
+var cursor: usize
+var output: str
+var src: str = "kudac/standalone"
+var manifest: str = "kudac/standalone/native.libs"
+
+func cat(a: str, b: str) -> str {
+    let start = cursor
+    for i in 0..a.len { paths[cursor] = a[i]; cursor = cursor+1 }
+    for i in 0..b.len { paths[cursor] = b[i]; cursor = cursor+1 }
+    return str.from_bytes(paths[start..cursor])
+}
+func run(args: []str) uses /proc:exec, /io/stderr:wo {
+    used = 0
+    let r = proc.run("/usr/bin/env",args,b"",captured,&mut used,120000)
+    if r.err != 0 || r.val != 0 {
+        eprintln("{} failed (error {}, status {})",args[0],r.err,r.val)
+        eprintln("{}",str.from_bytes(captured[0..used]))
+        os.exit(1)
+    }
+}
+func line() -> str {
+    var n = used
+    if n > 0 && captured[n-1] == 10 { n = n-1 }
+    return cat(str.from_bytes(captured[0..n]),"")
+}
+func mkdir(path: str) uses /proc:exec, /io/stderr:wo {
+    var cmd: [3]str = ["mkdir","--",path]
+    run(cmd)
+}
+func compare(a: str, b: str) uses /proc:exec, /io/stderr:wo {
+    var cmd: [4]str = ["cmp","--",a,b]
+    run(cmd)
+}
+func save(path: str, data: []u8) ! uses /fs:rw {
+    if fs.exists(path) { fail 17 }
+    let fd = fs.open_rw(path)?
+    defer fs.close(fd)
+    let n = fs.pwrite(fd,0,data)?
+    if n != data.len { fail 5 }
+}
+func audit(path: str) uses /proc:exec, /io/stderr:wo, /io/stdout:wo {
+    var check: [3]str = ["readelf","-hlWd",path]
+    run(check)
+    let headers = str.from_bytes(captured[0..used])
+    assert(str.contains(headers,"X86-64"))
+    assert(!str.contains(headers,"INTERP") && !str.contains(headers,"NEEDED") && !str.contains(headers,"RWE"))
+    var hash: [2]str = ["sha256sum",path]
+    run(hash)
+    println("{}",line())
+}
+func mount(mut args: []mut str, at: usize, from: str, to: str) -> usize {
+    args[at] = "--ro-bind"
+    args[at+1] = from
+    args[at+2] = to
+    return at+3
+}
+func stage(seed: str, name: str, source: bool, edit: bool, db: str) -> str uses /proc:exec, /io/stderr:wo, /io/stdout:wo {
+    let dir = cat(output,name)
+    mkdir(dir)
+    var args: [96]str
+    args[0] = "bwrap"
+    args[1] = "--die-with-parent"
+    args[2] = "--unshare-net"
+    args[3] = "--clearenv"
+    args[4] = "--chdir"
+    args[5] = "/"
+    var n = mount(args,6,seed,"/kuda")
+    var target = "/kudac/standalone"
+    if db.len > 0 {
+        target = "/db/cmd/deltadbd"
+        var parts: [7]str = ["/kuda.toml","/cmd/deltadbd","/wire","/storage","/sql","/vector","/raft"]
+        for i in 0..parts.len { n = mount(args,n,cat(db,parts[i]),cat("/db",parts[i])) }
+    } else {
+        n = mount(args,n,src,target)
+        if edit { n = mount(args,n,cat(output,"/edited.kd"),"/kudac/standalone/packages.kd") }
+        if source {
+            var files: [5]str = ["emit/native/linux.kd","stdlib/text.kd","stdlib/crypto.kd","stdlib/sort.kd","x/turboquant.kd"]
+            for i in 0..files.len { n = mount(args,n,files[i],cat("/",files[i])) }
+        }
+    }
+    args[n] = "--bind"
+    args[n+1] = dir
+    args[n+2] = "/out"
+    args[n+3] = "/kuda"
+    args[n+4] = "build"
+    args[n+5] = "-o"
+    args[n+6] = "/out/program"
+    args[n+7] = target
+    n = n+8
+    if source {
+        args[n] = "--bundle"
+        args[n+1] = manifest
+        n = n+2
+    }
+    run(args[0..n])
+    let path = cat(dir,"/program")
+    audit(path)
+    return path
+}
+func reject(seed: str, file: str, source: str, why: str) ! uses /fs:rw, /proc:exec {
+    let path = cat(output,file)
+    save(path,source.bytes())?
+    let bad = cat(output,"/bad")
+    var args: [4]str = ["build","-o",bad,path]
+    var size: usize
+    let status = proc.run(seed,args,b"",captured,&mut size,5000)?
+    assert(status == 2 && !fs.exists(bad))
+    assert(str.contains(str.from_bytes(captured[0..size]),why))
+}
+func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 3 || os.argc() > 4 {
+        eprintln("usage: selfhost_native seed-elf new-output-directory [deltadb-root]")
+        fail 2
+    }
+    output = os.argv(2)
+    mkdir(output)
+    // Start with the seed's embedded library to allow a previous release
+    // to bootstrap a compiler that understands new library syntax.
+    let one = stage(os.argv(1),"/one",false,false,"")
+    let two = stage(one,"/two",true,false,"")
+    let three = stage(two,"/three",true,false,"")
+    let four = stage(three,"/four",false,false,"")
+    compare(two,three)
+    compare(three,four)
+    var edit: [3]str = ["sed","s/kuda native bootstrap compiler/kuda changed-source probe/","kudac/standalone/packages.kd"]
+    run(edit)
+    save(cat(output,"/edited.kd"),captured[0..used])?
+    let changed = stage(four,"/changed",false,true,"")
+    var version: [2]str = [changed,"version"]
+    run(version)
+    assert(line() == "kuda changed-source probe (linux/amd64)")
+    let test = cat(output,"/probe")
+    var build: [5]str = [four,"build","-o",test,"kudac/standalone/testdata/runtime.kd"]
+    run(build)
+    var probe: [2]str = [test,cat(output,"/data")]
+    run(probe)
+    assert(line() == "native runtime ok")
+    reject(four,"/private.kd","pkg test\nimport system\nfunc main() {}","private runtime module")?
+    reject(four,"/extern.kd","pkg test\nextern \"linux\" func sys();\nfunc main() {}","foreign call outside Linux runtime")?
+    reject(four,"/denied.kd","pkg test\nfunc main() { fs.exists(\"x\") }","missing capability")?
+    reject(four,"/unknown.kd","pkg test\nfunc main() { unknown() }","unresolved name")?
+    if os.argc() == 4 {
+        let first = stage(three,"/serverA",false,false,os.argv(3))
+        let second = stage(four,"/serverB",false,false,os.argv(3))
+        compare(first,second)
+    }
+    println("standalone compiler checks passed")
+}

@@ -1,0 +1,308 @@
+pkg main
+
+var defers: [256]usize
+var ndef: usize
+var loopDepth: usize
+var loopClean: [128]usize
+var exits: [4096]usize
+var continueAt: [4096]bool
+var exitCount: usize
+var insideBranch: bool
+var assetsLink: usize
+
+func cleanup(depth: usize) {
+    let saved = pos
+    let old = ndef
+    while ndef > depth {
+        ndef = ndef-1
+        pos = defers[ndef]
+        var skip: usize = 0
+        if tokens[pos-1].word == "errdefer" {
+            reload(8)
+            raw(b"\x83\x38\x00")
+            skip = jump(4)
+        }
+        if is("{") { body() }
+        else { statement() }
+        if skip != 0 { here(skip) }
+    }
+    ndef = old
+    pos = saved
+}
+func leave() {
+    if savedLimit != 0 { reload(savedLimit); storeLimit() }
+    raw(b"\xc9\xc3")
+}
+func propagate(t: usize) -> usize {
+    let ret = funcs[currentFn].result
+    if types[t].kind != Result { problem("expected fallible expression") }
+    if types[ret].kind != Result || insideBranch { problem("cannot propagate from this function") }
+    raw(b"\x83\x38\x00")
+    let ok = jump(4)
+    raw(b"\x8b\x00")
+    rdi(8)
+    raw(b"\x89\x07")
+    cleanup(0)
+    leave()
+    here(ok)
+    addOff(8)
+    place = true
+    return types[t].elem
+}
+func returnValue(failed: bool) {
+    if insideBranch { problem("cannot return from parallel branch") }
+    let ret = funcs[currentFn].result
+    let fallible = types[ret].kind == Result
+    if failed {
+        if !fallible { problem("fail outside fallible function") }
+        value(I32)
+        rdi(8)
+        raw(b"\x89\x07")
+    } else if !is("}") && !is(";") && tokens[pos].line == tokens[pos-1].line {
+        var desired = ret
+        if fallible { desired = types[ret].elem }
+        let actual = value(desired)
+        rdi(8)
+        if actual == ret && fallible { storeValue(ret) }
+        else if desired != Void {
+            coerce(actual,desired)
+            rdi(8)
+            if fallible { raw(b"\x48\x83\xc7\x08") }
+            storeValue(desired)
+        }
+    } else if ret != Void && (!fallible || types[ret].elem != Void) { problem("missing return value") }
+    cleanup(0)
+    leave()
+}
+func localDecl() {
+    let name = pos
+    ident()
+    var t: usize = 0
+    if take(":") { t = readType() }
+    var off: usize = 0
+    if take("=") {
+        let actual = value(t)
+        if t == 0 { t = actual }
+        coerce(actual,t)
+        off = slot(types[t].size)
+        target(off)
+        storeValue(t)
+    } else {
+        if t == 0 { problem("declaration requires a type or value") }
+        off = slot(types[t].size)
+        clear(off,types[t].size)
+    }
+    bindLocal(name,t,off)
+}
+func body() {
+    need("{")
+    let depth = ndef
+    let base = frame
+    let scope = locals
+    while !take("}") {
+        if pos >= count { problem("unterminated body") }
+        let mark = frame
+        if take("var") || take("let") { localDecl() }
+        else {
+            statement()
+            frame = mark
+        }
+    }
+    cleanup(depth)
+    ndef = depth
+    locals = scope
+    frame = base
+}
+func conditional() {
+    value(Bool)
+    test()
+    let no = jump(4)
+    body()
+    if take("else") {
+        let done = jump(0)
+        here(no)
+        if take("if") { conditional() }
+        else { body() }
+        here(done)
+    } else { here(no) }
+}
+func loop(range: bool) {
+    let saved = locals
+    let base = exitCount
+    loopClean[loopDepth] = ndef
+    loopDepth = loopDepth+1
+    var index: usize = 0
+    var limit: usize = 0
+    var inclusive = false
+    var t = U64
+    if range {
+        let name = pos
+        ident()
+        need("in")
+        t = value(U64)
+        index = spill()
+        inclusive = take("..=")
+        if !inclusive { need("..") }
+        value(t)
+        limit = spill()
+        bindLocal(name,t,index)
+    }
+    let top = pc
+    var done: usize = 0
+    if range {
+        reload(index)
+        rcx(limit)
+        raw(b"\x48\x39\xc8")
+        if inclusive { done = jump(condition(">",signed(t))) }
+        else { done = jump(condition(">=",signed(t))) }
+    } else {
+        value(Bool)
+        test()
+        done = jump(4)
+    }
+    body()
+    let next = pc
+    var final: usize = 0
+    if range {
+        reload(index)
+        if inclusive {
+            rcx(limit)
+            raw(b"\x48\x39\xc8")
+            final = jump(4)
+        }
+        addOff(1)
+        save(index)
+    }
+    branch(0,top)
+    here(done)
+    if final != 0 { here(final) }
+    for i in base..exitCount {
+        if continueAt[i] { fix(exits[i],next) }
+        else { here(exits[i]) }
+    }
+    exitCount = base
+    loopDepth = loopDepth-1
+    locals = saved
+}
+func statement() {
+    if take(";") { return }
+    if take("if") { conditional(); return }
+    if take("guard") {
+        value(Bool)
+        test()
+        let ok = jump(5)
+        need("else")
+        body()
+        here(ok)
+        return
+    }
+    if take("while") { loop(false); return }
+    if take("for") { loop(true); return }
+    if take("return") { returnValue(false); return }
+    if take("fail") { returnValue(true); return }
+    if is("break") || is("continue") {
+        if loopDepth == 0 { problem("branch outside loop") }
+        cleanup(loopClean[loopDepth-1])
+        continueAt[exitCount] = is("continue")
+        exits[exitCount] = jump(0)
+        exitCount = exitCount+1
+        pos = pos+1
+        return
+    }
+    if take("defer") || take("errdefer") {
+        if tokens[pos-1].word == "errdefer" && types[funcs[currentFn].result].kind != Result { problem("errdefer requires fallible result") }
+        defers[ndef] = pos
+        ndef = ndef+1
+        if !is("{") {
+            ident()
+            if take(".") { ident() }
+        }
+        skipGroup()
+        return
+    }
+    if take("par") { parallelBlock(); return }
+    if take("alt") { timeoutBlock(); return }
+    if is("{") { body(); return }
+    let t = expr(0,1)
+    if take("<-") { channelWrite(t); return }
+    if take("=") {
+        if !place { problem("not an assignable place") }
+        let ptr = spill()
+        let actual = value(t)
+        coerce(actual,t)
+        rdi(ptr)
+        storeValue(t)
+    }
+}
+func function(f: usize) {
+    currentFn = f
+    funcs[f].offset = pc
+    let d = funcs[f].decl
+    namespace = decls[d].ns
+    generics(f)
+    pos = decls[d].body
+    frame = 8
+    peak = 8
+    locals = 0
+    ndef = 0
+    raw(b"\x55\x48\x89\xe5\x48\x81\xec")
+    let patchAt = pc
+    int32(0)
+    raw(b"\x48\x89\x7d\xf8")
+    if parallel {
+        raw(b"\x49\x3b\x67\x08")
+        branch(2,trapPC)
+    }
+    savedLimit = 0
+    if decls[d].diskLimit != 0 { pushLimit(decls[d].diskLimit) }
+    if types[funcs[f].result].kind == Result {
+        raw(b"\x31\xc0\xb9")
+        int32(types[funcs[f].result].size)
+        raw(b"\xf3\xaa")
+    }
+    for i in 0..funcs[f].args {
+        let p = formal[f*16+i]
+        bindLocal(p.name,p.ty,0x40000000+p.offset)
+    }
+    if pos == 0 { runtimeFunction(f) }
+    else { body() }
+    leave()
+    patch(patchAt,align(peak,16),4)
+}
+func compile() {
+    initTypes()
+    // Save argc/argv before establishing the first call frame.
+    raw(b"\x48\x89\x24\x25")
+    int32(Data)
+    raw(b"\x48\x89\xe5")
+    let skip = jump(0)
+    trapPC = pc
+    terminate(70)
+    here(skip)
+    declarations()
+    if parallel { startWorkers() }
+    let entry = routine(root,"main")
+    if funcs[entry].args != 0 { problem("main must have no arguments") }
+    raw(b"\x48\x83\xec\x30\x48\x89\xe7")
+    callFunction(entry)
+    let ret = funcs[entry].result
+    if ret == Void { terminate(0) }
+    else {
+        if ret != I32 && types[ret].kind != Result { problem("unsupported main result") }
+        raw(b"\x8b\x3c\x24")
+        if types[ret].kind == Result && types[ret].elem == I32 {
+            raw(b"\x85\xff\x75\x04\x8b\x7c\x24\x08")
+        }
+        raw(b"\xb8\xe7\x00\x00\x00\x0f\x05")
+    }
+    var i: usize = 1
+    while i <= nfunc { function(i); i = i+1 }
+    for j in 0..links { fix(linkAt[j],funcs[linkTo[j]].offset) }
+    if assetsLink != 0 {
+        patch(assetsLink,Base+pc,4)
+        int64(Base+pc+16)
+        int64(libSize)
+        raw(library[0..libSize])
+    }
+    finishELF()
+}

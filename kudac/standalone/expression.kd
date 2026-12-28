@@ -1,0 +1,367 @@
+pkg main
+
+func globalExpr(d: usize) -> usize {
+    let t = decls[d].ty
+    if decls[d].kind == Constant {
+        imm(decls[d].address)
+        narrow(t)
+        return t
+    }
+    if decls[d].kind != Global { problem("expected value") }
+    if decls[d].ns == netNS && parallel {
+        let name = tokens[decls[d].name].word
+        if name == "current" || name == "quantum" || name == "pollfds" {
+            raw(b"\x49\x8d\x87")
+            if name == "current" { int32(24) }
+            else if name == "quantum" { int32(32) }
+            else { int32(48) }
+            place = true
+            return t
+        }
+    }
+    imm(decls[d].address)
+    place = true
+    return t
+}
+func construct(t: usize) -> usize {
+    let p = slot(types[t].size)
+    clear(p,types[t].size)
+    need("{")
+    while !take("}") {
+        let m = field(t,ident())
+        need(":")
+        let wanted = members[m].ty
+        let actual = value(wanted)
+        coerce(actual,wanted)
+        target(p-members[m].offset)
+        storeValue(wanted)
+        if !take(",") && !is("}") { problem("expected field separator") }
+    }
+    addr(p)
+    return t
+}
+func matchValue(want: usize) -> usize {
+    let indexType = value(0)
+    let x = spill()
+    need("{")
+    var exits: [256]usize
+    var n: usize = 0
+    var t = want
+    var fallback = false
+    while !take("}") {
+        var miss: usize = 0
+        if take("_") { fallback = true }
+        else {
+            value(indexType)
+            rcx(x)
+            raw(b"\x48\x39\xc8")
+            miss = jump(5)
+        }
+        need("=>")
+        let actual = value(t)
+        if t == 0 { t = actual }
+        coerce(actual,t)
+        exits[n] = jump(0)
+        n = n+1
+        if miss != 0 { here(miss) }
+        take(",")
+    }
+    if !fallback { problem("non-exhaustive match") }
+    for i in 0..n { here(exits[i]) }
+    place = false
+    return t
+}
+func atom(want: usize) -> usize {
+    let k = tokens[pos].kind
+    if k == 2 { return numeric(want) }
+    if k == 3 || k == 4 {
+        literal(str.as_bytes(word()))
+        pos = pos+1
+        if k == 4 { return compound(View,Byte,0) }
+        return String
+    }
+    if take("[") {
+        if types[want].kind != Array { problem("expected array type") }
+        let out = slot(types[want].size)
+        let element = types[want].elem
+        for i in 0..types[want].length {
+            if i > 0 { need(",") }
+            let t = value(element)
+            coerce(t,element)
+            target(out-i*types[element].size)
+            storeValue(element)
+        }
+        take(",")
+        need("]")
+        addr(out)
+        return want
+    }
+    if take("true") { imm(1); return Bool }
+    if take("false") { imm(0); return Bool }
+    if take("(") {
+        let t = expr(want,1)
+        need(")")
+        return t
+    }
+    if take("none") {
+        if types[want].kind != Optional { problem("none requires an optional type") }
+        let p = slot(types[want].size)
+        clear(p,types[want].size)
+        addr(p)
+        place = false
+        return want
+    }
+    if is("some") && tokens[pos+1].word == "(" {
+        pos = pos+2
+        let inner = value(types[want].elem)
+        need(")")
+        var t = want
+        if types[t].kind != Optional { t = compound(Optional,inner,0) }
+        coerce(inner,types[t].elem)
+        let p = slot(types[t].size)
+        target(p-8)
+        storeValue(types[t].elem)
+        imm(1)
+        save(p)
+        addr(p)
+        place = false
+        return t
+    }
+    if take("match") { return matchValue(want) }
+    if take("&") {
+        take("mut")
+        let t = expr(0,13)
+        if !place && !block(t) { problem("address requires a place") }
+        place = false
+        return compound(Ref,t,0)
+    }
+    if take("*") {
+        let t = expr(0,13)
+        if types[t].kind != Ref { problem("expected pointer") }
+        loadValue(t)
+        place = true
+        return types[t].elem
+    }
+    if take("<-") { return channelRead() }
+    if take("chan") { return channelMake() }
+    if is("-") || is("!") || is("~") || is("+") {
+        let op = word()
+        pos = pos+1
+        let t = expr(want,13)
+        loadValue(t)
+        if op == "!" { test(); flag(4); return Bool }
+        if op == "-" {
+            if t == F32 { byte(53); int32(0x80000000) }
+            else if t == F64 { raw(b"\x48\x0f\xba\xf8\x3f") }
+            else { raw(b"\x48\xf7\xd8") }
+        }
+        if op == "~" { raw(b"\x48\xf7\xd0") }
+        narrow(t)
+        return t
+    }
+    let at = pos
+    let name = ident()
+    if name == "assert" && is("(") {
+        need("(")
+        value(Bool)
+        need(")")
+        test()
+        branch(4,trapPC)
+        return Void
+    }
+    if name == "println" && is("(") { return console(1) }
+    if name == "eprintln" && is("(") { return console(2) }
+    let local = localID(name)
+    if local != 0 && !is("(") { return localExpr(local) }
+    let d = qualified(namespace,name)
+    if d == 0 {
+        if take(".") { return builtin(name,ident()) }
+        if is("(") && (suffix(name,"_transition") || suffix(name,"_initial")) { return stateCall(name) }
+        errorAt(at,"unresolved name")
+    }
+    if decls[d].kind == Function { return invoke(d,0) }
+    if decls[d].kind == Record {
+        var t = decls[d].ty
+        if decls[d].start != 0 {
+            if is("<") { t = recordType(d) }
+            else if types[want].decl == d { t = want }
+            else { problem("generic record requires a type argument or expected type") }
+        }
+        need(".")
+        return construct(t)
+    }
+    if decls[d].kind == Enum {
+        need(".")
+        let ordinal = variant(d,ident())
+        imm(ordinal)
+        return decls[d].ty
+    }
+    return globalExpr(d)
+}
+func subscript(t: usize) -> usize {
+    let element = types[t].elem
+    if !view(t) && types[t].kind != Array { problem("cannot index this type") }
+    let stride = types[element].size
+    var limit: usize = 0
+    let start = spill()
+    if view(t) {
+        raw(b"\x48\x8b\x40\x08")
+        limit = spill()
+        reload(start)
+        raw(b"\x48\x8b\x00")
+        save(start)
+    } else {
+        imm(types[t].length)
+        limit = spill()
+    }
+    if is("..") { imm(0) }
+    else { value(U64) }
+    let slice = take("..")
+    if slice {
+        let lo = spill()
+        if is("]") { reload(limit) }
+        else { value(U64) }
+        need("]")
+        rcx(limit)
+        raw(b"\x48\x39\xc8")
+        branch(7,trapPC)
+        rcx(lo)
+        raw(b"\x48\x29\xc8")
+        branch(2,trapPC)
+        let out = slot(16)
+        save(out-8)
+        reload(lo)
+        if stride != 1 { raw(b"\x48\x69\xc0"); int32(stride) }
+        rcx(start)
+        raw(b"\x48\x01\xc8")
+        save(out)
+        addr(out)
+        place = false
+        return compound(View,element,0)
+    }
+    need("]")
+    rcx(limit)
+    raw(b"\x48\x39\xc8")
+    branch(3,trapPC)
+    if stride != 1 { raw(b"\x48\x69\xc0"); int32(stride) }
+    rcx(start)
+    raw(b"\x48\x01\xc8")
+    place = true
+    return element
+}
+func indirect(t: usize) -> usize {
+    if types[t].kind == Ref {
+        loadValue(t)
+        place = true
+        return types[t].elem
+    }
+    return t
+}
+func memberAccess(initial: usize) -> usize {
+    let name = ident()
+    if is("(") {
+        if types[initial].kind == Optional && (name == "is_some" || name == "is_none") {
+            need("(")
+            need(")")
+            raw(b"\x48\x83\x38\x00")
+            if name == "is_some" { flag(5) }
+            else { flag(4) }
+            place = false
+            return Bool
+        }
+        if view(initial) && (name == "contains" || name == "starts_with" || name == "ends_with") {
+            return invoke(lookup(systemNS,join("str","_",name)),String)
+        }
+        if (name == "bytes" || name == "as_str" || name == "as_bytes") && view(initial) {
+            need("(")
+            need(")")
+            place = false
+            if name == "as_str" { return String }
+            return compound(View,Byte,0)
+        }
+        return invoke(method(initial,name),initial)
+    }
+    let t = indirect(initial)
+    if name == "len" {
+        if view(t) {
+            raw(b"\x48\x8b\x40\x08")
+            place = false
+            return U64
+        }
+        if types[t].kind == Array { imm(types[t].length); return U64 }
+    }
+    if types[t].kind == Result {
+        place = true
+        if name == "val" { addOff(8); return types[t].elem }
+        if name == "err" { return I32 }
+        problem("invalid result field")
+    }
+    let m = field(t,name)
+    addOff(members[m].offset)
+    place = true
+    return members[m].ty
+}
+func expr(want: usize, minPrec: usize) -> usize {
+    var t = atom(want)
+    while tokens[pos].kind < 3 {
+        if take(".") { t = memberAccess(t); continue }
+        if take("[") {
+            let base = indirect(t)
+            if t != base && !view(base) && types[base].kind != Array { t = subscript(compound(Array,base,1)) }
+            else { t = subscript(base) }
+            continue
+        }
+        if take("?") { t = propagate(t); continue }
+        if minPrec <= 12 && take("as") {
+            let dest = readType()
+            loadValue(t)
+            if t == dest { continue }
+            if block(t) || block(dest) { problem("invalid cast") }
+            convert(t,dest)
+            t = dest
+            continue
+        }
+        if minPrec == 1 && take("??") {
+            if types[t].kind != Optional { problem("expected optional value") }
+            let element = types[t].elem
+            raw(b"\x48\x83\x38\x00")
+            let absent = jump(4)
+            addOff(8)
+            place = true
+            loadValue(element)
+            let done = jump(0)
+            here(absent)
+            let other = value(element)
+            coerce(other,element)
+            here(done)
+            place = false
+            t = element
+            continue
+        }
+        let op = word()
+        let prec = priority(op)
+        if prec < minPrec || tokens[pos].line != tokens[pos-1].line { break }
+        pos = pos+1
+        loadValue(t)
+        if op == "&&" || op == "||" {
+            test()
+            var cc: usize = 4
+            if op == "||" { cc = 5 }
+            let skip = jump(cc)
+            let rhs = expr(Bool,prec+1)
+            loadValue(rhs)
+            here(skip)
+            t = Bool
+            continue
+        }
+        let left = spill()
+        let other = expr(t,prec+1)
+        loadValue(other)
+        if floating(t) && t != other { convert(other,t) }
+        raw(b"\x48\x89\xc1")
+        reload(left)
+        if block(other) && !view(t) { errorAt(pos-1,"incompatible operation") }
+        t = binary(t,op)
+    }
+    return t
+}

@@ -356,6 +356,13 @@ residual, vertex count, positive inner width and output width. Launch
 `ceil(vertices / 128)` by output width blocks of 128 threads. The dot
 product rounds each multiplication and addition separately.
 
+## Rebuild the standalone Linux compiler
+
+The [Linux/amd64 preview](../kudac/standalone/README.md) includes a
+Kuda-written compiler that rebuilds itself and compiles DeltaDB. It uses
+the Kuda scheduler in `emit/native/linux.kd`. Use this standalone compiler
+for the native Linux server. The release CLI has different target support.
+
 ## Use the Kuda-written compiler
 
 The distribution includes two static Linux executables. Use `bin/kuda`
