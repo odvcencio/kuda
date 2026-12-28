@@ -1,6 +1,6 @@
 # Kuda (`δ&`) Public Roadmap
 
-High-level milestone plan from `v0.5.0` through `v0.13.0+` toward `v1.0.0`. For the canonical language specification, see [`docs/SPEC.md`](docs/SPEC.md); for shipped release details, see [`CHANGELOG.md`](CHANGELOG.md); for verified numbers, see [`BENCHMARKS.md`](BENCHMARKS.md).
+High-level milestone plan from `v0.5.0` through `v0.13.0` toward `v1.0.0`. For the canonical language specification, see [`docs/SPEC.md`](docs/SPEC.md); for shipped release details, see [`CHANGELOG.md`](CHANGELOG.md); for verified numbers, see [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## Milestones
 
@@ -14,7 +14,8 @@ High-level milestone plan from `v0.5.0` through `v0.13.0+` toward `v1.0.0`. For 
 | `v0.10.0` | Pure Go capitalization (zero `pub`), Swift `"""..."""`, grouped decls, flat Go-style packages + `internal/`, fiber `net.*`/durable `fs.*` (`epoll` netpoller in `v0.10.2`), `33/33` `kudac` parity, zero-Go tarball, 8-lang `96/96` corpus | Shipped |
 | `v0.11.0` | `i128`/`u128`, `const` generics, portable SIMD `Vec<T, N>`, closures/iterators/tuples, rich error sets, disjoint borrows, typed `capability`/`Grant`, `@realtime`, `pprof`, zero-JS-file `emit/js`, PTX compute, `x.scene3d` | Shipped |
 | `v0.12.0` | Spartan pure-Kuda pivot (~74k net Go lines cut), hard No-New-Go / zero-Makefile / zero-shell policy, `--target=bin` & `--target=native`, `kuda api` + cross-file `kuda doc`, `@mdpp`/`kuda md`, `@stream component`, `kudac` host absorption | Shipped |
-| `v0.13.0+` | Go-style + smart private module deps (`scripts/kuda_get.kd`, `[replace]`, `$KUDA_PRIVATE`), `kudac/entity.kd` CRDT merge, expanded PTX prefill/decode/tensor-core kernels, remaining native pure-Kuda subcommands & installers | In progress |
+| `v0.13.0` | Pure-Kuda tooling (`build.kd`, `scripts/*.kd`), `kudac/entity.kd` CRDT merge, Linux native host I/O + v0.11 features, Go-style + smart private module deps (`scripts/kuda_get.kd`, `[replace]`, `$KUDA_PRIVATE`), PTX attention/projection kernels, README + `docs/` sweep | Shipped |
+| `v0.14.0+` | Remaining native pure-Kuda subcommands, cross-platform installers, and continued Stage-0 Go retirement | Planned |
 | `v1.0.0` | Stability guarantee — **held** until external users, battle-tested production workloads, and explicit maintainer sign-off | Gated |
 
 ## `v0.5.0` — Shipped Foundation
@@ -71,11 +72,16 @@ High-level milestone plan from `v0.5.0` through `v0.13.0+` toward `v1.0.0`. For 
 - Added direct machine-code `--target=native` (`emit/native/` and `kudac/emit_native.kd`), renamed `--target=c23` to `--target=bin`, shipped `kuda api`, cross-file GoDoc `kuda doc`, `kuda highlight`, Markdown++ (`@mdpp`, `@mdpp_file`, `kuda md`), `proc.run` (`/proc:exec`), compile-time `log.*`, `@stream component` SSR, and `@embed_bytes`/`@embed_str`.
 - Current grammar: `grammar/kuda.bin` (`32,572 B`, `1,343` states, `359` symbols, `0` external tokens, `glr_conflicts=0`) with `155` documented `KDxxxx` codes.
 
-## `v0.13.0+` — In Progress & Planned
+## `v0.13.0` — Shipped Pure-Kuda Tooling, Entity CRDT Merge & Go-Style Modules
 
-- Go-style versioned module dependencies in `kuda.toml`, `[replace]` / `$KUDA_REPLACE`, smart private module resolution (`[modules].private`, `$KUDA_PRIVATE`, `$GOPRIVATE`), and pure-Kuda `scripts/kuda_get.kd`.
-- Pure-Kuda `kudac/entity.kd` entity-native CRDT merge (`entity list`, `entity diff`, `merge`, `merge-driver`) and expanded native ELF64 host I/O / v0.11 feature coverage.
-- Expanded pure-Kuda PTX generators (`scripts/ptx_*.kd`) for decode, prefill, projection, and Q8 quantization.
+- Zero Makefiles and zero shell scripts across the repository (`build.kd` and `scripts/*.kd` enforce the pure-Kuda policy).
+- Go-style versioned module dependencies in `kuda.toml`, `[replace]` / `$KUDA_REPLACE`, smart private module resolution (`[modules].private`, `$KUDA_PRIVATE`, `$GOPRIVATE`), `0700` `private/` cache, and pure-Kuda `scripts/kuda_get.kd`.
+- Pure-Kuda `kudac/entity.kd` entity-native CRDT merge (`entity list`, `entity diff`, `merge`, `merge-driver`), `kudac mll-dir`, Linux native ELF64 host I/O, triple-quoted strings, and all five v0.11 feature groups (`i128`/`u128`, tuples/errors, scalar SIMD, closures/iterators, `Grant` handles).
+- Expanded pure-Kuda PTX generators (`scripts/ptx_*.kd`) for decode, prefill, batched KV rows, projection, and Q8 quantization, plus deterministic float remainders in `stdlib/sci.kd`.
+- Complete `README.md`, root governance docs, and `docs/*.md` accuracy sweep (`#158`).
+
+## `v0.14.0+` — Planned
+
 - Continue retiring Stage-0 Go code as `kudac/` absorbs remaining subcommands and cross-platform installers.
 
 ## `v1.0.0` — Held Stability Guarantee

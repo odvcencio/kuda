@@ -385,8 +385,8 @@ console.log(vals.join(" "));
 	}
 
 	// 7. Confirm CAS key stability across repeated builds.
-	if pkg.CompilerVersion != "kuda-0.12.0" {
-		t.Fatalf("expected CompilerVersion kuda-0.12.0, got %s", pkg.CompilerVersion)
+	if pkg.CompilerVersion != "kuda-0.13.0" {
+		t.Fatalf("expected CompilerVersion kuda-0.13.0, got %s", pkg.CompilerVersion)
 	}
 }
 
