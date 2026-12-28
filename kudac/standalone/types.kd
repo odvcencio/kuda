@@ -1,5 +1,7 @@
 pkg main
 
+import kudac
+
 const (
     Void: usize = 1
     Bool: usize = 2
@@ -73,7 +75,17 @@ var ndecl: usize
 var namespace: usize
 var packages: [256]usize
 var npkg: usize
-var imports: [65536]bool
+// An import binds a name in its own source file. Different files of a
+// package may use the same spelling for different dependencies.
+struct ImportBinding {
+    name: str,
+    target: usize,
+    next: usize,
+}
+var packagePath: [256]str
+var importHead: [512]usize
+var imported: [8192]ImportBinding
+var bindingCount: usize
 var root: usize
 var systemNS: usize
 var netNS: usize
@@ -92,6 +104,15 @@ var savedLimit: usize
 func signed(t: usize) -> bool { return t >= I8 && t <= I64 }
 func floating(t: usize) -> bool { return t == F32 || t == F64 }
 func view(t: usize) -> bool { return t == String || types[t].kind == View }
+// For references and slices the final compound-type key records write
+// access. The two forms share a layout but have different type identities.
+func borrowType(kind: usize, elem: usize, writable: bool) -> usize {
+    if writable { return compound(kind,elem,1) }
+    return compound(kind,elem,0)
+}
+func writableBorrow(t: usize) -> bool {
+    return (types[t].kind == View || types[t].kind == Ref) && types[t].length == 1
+}
 func block(t: usize) -> bool {
     let k = types[t].kind
     return view(t) || k == Optional || k == Record || k == Array || k == Result || k == LaneGroup || k == Matrix4
@@ -158,11 +179,15 @@ func compound(kind: usize, held: usize, n: usize) -> usize {
 // that value, and an index is checked against that number. Only a `let`
 // keeps the count: a type argument, a field or a `var` holds a plain
 // reference, whose index can only be 0.
-func spanning(from: usize, to: usize) -> usize {
+func spanning(at: usize, from: usize, to: usize) -> usize {
     if types[from].kind != Ref || types[to].kind != Ref { return to }
     let each = types[types[to].elem].size
     if each == 0 { return to }
-    let n = spanned(from)*types[types[from].elem].size/each
+    let avail = spanned(from)*types[types[from].elem].size
+    if avail < each {
+        errorAt(at,join("KD2015 pointer cast ",typeName(from),join(" as ",typeName(to)," exceeds source size")))
+    }
+    let n = avail/each
     if n < 2 { return to }
     for i in 14..ntype+1 {
         if types[i].kind == Ref && types[i].elem == types[to].elem && types[i].length == types[to].length && types[i].fields == n { return i }
@@ -191,7 +216,7 @@ func sliceType(of: usize, writes: bool) -> usize {
     return compound(View,of,0)
 }
 func packageID(name: str) -> usize {
-    for i in 1..npkg+1 { if tokens[packages[i]].word == name { return i } }
+    for i in 1..npkg+1 { if packagePath[i] == name { return i } }
     return 0
 }
 func hashName(name: str, ns: usize) -> usize {
@@ -205,7 +230,7 @@ func lookup(ns: usize, name: str) -> usize {
     var found: usize = 0
     var d = buckets[hashName(name,ns)]
     while d != 0 {
-        if decls[d].ns == ns && decls[d].receiver == 0 && tokens[decls[d].name].word == name {
+        if decls[d].ns == ns && decls[d].receiver == 0 && spelling(decls[d].name) == name {
             if call == (decls[d].kind == Function) { return d }
             found = d
         }
@@ -255,7 +280,13 @@ func literalRange(s: str) { problem(join("KD2401 integer literal ",s," overflows
 // cannot hold is refused. For a number with a decimal point or an exponent
 // only decimalScale and literalType count: decimalBits reads its value.
 func number(s: str) -> usize {
-    let b = str.as_bytes(s)
+    return numberCore(s,0,false)
+}
+func numberAs(s: str, want: usize) -> usize {
+    return numberCore(s,want,true)
+}
+func numberCore(s: str, want: usize, convert: bool) -> usize {
+    let b = s.bytes()
     var p: usize = 0
     var x: usize = 0
     var base: usize = 10
@@ -269,14 +300,16 @@ func number(s: str) -> usize {
         if c == 46 && base == 10 && decimalScale == 0 { decimalScale = 1; p = p+1; continue }
         let d = digit(c)
         if d >= base { break }
-        if x > (18446744073709551615u64-d)/base { over = true } else { x = x*base+d }
+        if decimalScale == 0 {
+            if x > (18446744073709551615u64-d)/base { over = true } else { x = x*base+d }
+        }
         p = p+1
     }
     if base == 10 && p < b.len && (b[p] == 101 || b[p] == 69) {
         p = p+1
         if p < b.len && (b[p] == 45 || b[p] == 43) { p = p+1 }
         if p == b.len || digit(b[p]) > 9 { problem("KD1001 invalid exponent") }
-        while p < b.len && digit(b[p]) < 10 { p = p+1 }
+        while p < b.len && (digit(b[p]) < 10 || b[p] == 95) { p = p+1 }
         decimalScale = 1
     }
     if over && decimalScale == 0 { literalRange(s) }
@@ -284,6 +317,7 @@ func number(s: str) -> usize {
     if p < b.len {
         let unit = b[p..b.len].as_str()
         literalType = primitive(unit)
+        if decimalScale > 0 && !floating(literalType) { problem("invalid decimal suffix") }
         var times: usize = 0
         if unit == "s" { times = 1000000000 }
         if unit == "ns" || unit == "B" { times = 1 }
@@ -299,13 +333,26 @@ func number(s: str) -> usize {
         }
         if literalType == 0 { problem(join("the number suffix ",unit,"")) }
     }
+    if convert {
+        if base == 10 && literalType == 0 {
+            if floating(want) { literalType = want }
+            else if decimalScale > 0 { literalType = F64 }
+        }
+        if floating(literalType) { return kudac.DecimalBits(b[0..p],literalType == F64) as usize }
+    }
     return x
 }
 func qualified(ns: usize, name: str) -> usize {
-    let other = packageID(name)
-    if other != 0 && is(".") && imports[ns*256+other] {
-        pos = pos+1
-        return lookup(other,ident())
+    if is(".") {
+        var at = importHead[tokens[pos].unit]
+        while at != 0 {
+            let edge = &imported[at]
+            if edge.name == name {
+                pos = pos+1
+                return lookup(edge.target,ident())
+            }
+            at = edge.next
+        }
     }
     return lookup(ns,name)
 }
@@ -342,7 +389,7 @@ func readType() -> usize {
     if vt != 0 { return vt }
     if is("<") && (name == "Mask" || (name == "Vec" && tokens[pos+2].word == ",")) { return laneShape(name) }
     for i in 0..nparam {
-        if name != tokens[typeParam[i]].word { continue }
+        if name != spelling(typeParam[i]) { continue }
         if types[binding[i]].kind == Count { errorAt(start,join("KD2901 ",name," is a number, not a type")) }
         return binding[i]
     }
@@ -367,7 +414,7 @@ func layout(d: usize, t: usize) {
     pos = decls[d].body+1
     types[t].alignment = 1
     types[t].size = 0
-    let end = tokens[pos-1].mate
+    let end = partner(pos-1)
     var fields: usize = 0
     var names: [256]usize
     var kinds: [256]usize
@@ -413,7 +460,7 @@ func layout(d: usize, t: usize) {
 }
 func field(t: usize, s: str) -> usize {
     for i in types[t].first..types[t].first+types[t].fields {
-        if tokens[members[i].name].word == s { return i }
+        if spelling(members[i].name) == s { return i }
     }
     errorAt(pos-1,join("KD2030 unknown field: ",s,""))
     return 0

@@ -1,5 +1,7 @@
 #!/usr/bin/env -S kuda run
 
+import std.text
+
 // Run from the repository or the extracted preview. Every bootstrap
 // stage sees one compiler ELF and read-only source inputs in a new root.
 var captured: [262144]u8
@@ -130,7 +132,7 @@ func stage(seed: str, name: str, source: bool, edit: bool, db: str) -> str uses 
     audit(path)
     return path
 }
-func reject(seed: str, file: str, source: str, why: str) ! uses /fs:rw, /proc:exec {
+func reject(seed: str, file: str, source: str, why: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     let path = cat(output,file)
     save(path,source.bytes())?
     let bad = cat(output,"/bad")
@@ -138,7 +140,11 @@ func reject(seed: str, file: str, source: str, why: str) ! uses /fs:rw, /proc:ex
     var size: usize
     let status = proc.run(seed,args,b"",captured,&mut size,5000)?
     assert(status == 2 && !fs.exists(bad))
-    assert(str.contains(str.from_bytes(captured[0..size]),why))
+    let actual = str.from_bytes(captured[0..size])
+    if !str.contains(actual,why) {
+        eprintln("{} expected [{}], got [{}]",file,why,actual)
+        fail 1
+    }
 }
 // A source with a function main is also compiled. A fixture for a form that
 // the native compiler does not support yet must have no main.
@@ -157,6 +163,51 @@ func diagnostic(seed: str, command: str, file: str, source: str, want: i32, mark
         fail 22
     }
     cursor = mark
+}
+
+// Ordinary path dependencies do not require their own manifests. Two files
+// binding "text" exercise distinct package identities and a type forwarded
+// through another package must keep the original record layout.
+func importTree(seed: str, folder: str, config: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let dir = cat(output,folder)
+    mkdir(dir)
+    mkdir(cat(dir,"/left"))
+    mkdir(cat(dir,"/left/text"))
+    mkdir(cat(dir,"/left/bridge"))
+    mkdir(cat(dir,"/right"))
+    mkdir(cat(dir,"/right/text"))
+    save(cat(dir,"/kuda.toml"),config.bytes())?
+    save(cat(dir,"/left/text/types.kd"),b"pkg left.text\nstruct Frame { value: i32 }\nconst Width: usize = 3\nfunc Value() -> i32 { return 17 }\n")?
+    save(cat(dir,"/right/text/types.kd"),b"pkg text\nfunc Value() -> i32 { return 31 }\n")?
+    save(cat(dir,"/left/bridge/forward.kd"),b"pkg left.bridge\nimport left.text\ntype Item = Frame\ntype Frame = text.Frame\nfunc Number(f: &Item) -> i32 { return f.value }\n")?
+    save(cat(dir,"/first.kd"),b"pkg app\nimport left.text\nconst Size: usize = text.Width + Extra\nconst Extra: usize = 2\nfunc One() -> i32 { return text.Value() }\n")?
+    save(cat(dir,"/second.kd"),b"pkg app\nimport right.text\nfunc Two() -> i32 { return text.Value() }\n")?
+    save(cat(dir,"/main.kd"),b"pkg app\nimport left.bridge as b\ntype Sample = b.Item\nvar frames: [Size]u32\nfunc main() { let f = Sample.{ value: One() }; assert(b.Number(&f) == 17); assert(Two() == 31); assert(frames.len == 5) }\n")?
+    let exe = cat(dir,"/example")
+    var check: [4]str = [seed,"check","--no-cache",dir]
+    var build: [5]str = [seed,"build","-o",exe,dir]
+    var execute: [1]str = [exe]
+    run(check)
+    run(build)
+    run(execute)
+}
+
+func checkPathImports(seed: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let head = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
+    importTree(seed,"/imports",cat(head,"[dependencies]\nleft = { path = \"left\" }\nright = { path = \"right\" }\n"))?
+    // The alias wins even when the module override occurs first. Also
+    // exercise [replace] both before and after [dependencies].
+    let deps = "[dependencies]\nleft = \"example.org/one@v1.2.3\"\nright = { module = \"example.org/two\", version = \"v1.0.0\" }\n"
+    let alias = "left = \"left\"\n"
+    let modules = "\"example.org/one\" = \"absent\"\n\"example.org/two\" = \"right\"\n"
+    let early = cat("[replace]\n",cat(alias,modules))
+    let late = cat("[replace]\n",cat(modules,alias))
+    importTree(seed,"/early",cat(head,cat(early,deps)))?
+    importTree(seed,"/late",cat(head,cat(deps,late)))?
+    reject(seed,"/imports/duplicate.kd","pkg app\nimport left.text\nimport right.text\nfunc main() {}","duplicate import binding")?
+    reject(seed,"/cycle-constant.kd","pkg p\nconst A: usize = B\nconst B: usize = A\nfunc main() {}","cyclic constant initializer")?
+    reject(seed,"/cycle-type.kd","pkg p\ntype A = B\ntype B = A\nfunc main() {}","cyclic type alias")?
+    reject(seed,"/nominal.kd","pkg p\nstruct A { x: i32 }\nstruct B { x: i32 }\ntype C = B\nfunc use(a:A) {}\nfunc main() { use(C.{x:1}) }","KD2015 type mismatch: expected A, found B")?
 }
 
 // A lock records both a digest and the permissions and contracts it
@@ -224,7 +275,8 @@ func importCase(seed: str,name: str,config: str,source: str,extra: str,want: i32
     let exe = cat(dir,"/program")
     let cache = cat("KUDA_MOD_CACHE=",cat(output,"/modules/cache"))
     var env = "KUDA_REPLACE="
-    if name == "env" { env = "KUDA_REPLACE=other=../unused,helper=../local" }
+    if name == "env" { env = "KUDA_REPLACE=other=../unused,helper=../local,acme.test/lib=../unused" }
+    if name == "env-module-first" { env = "KUDA_REPLACE=acme.test/lib=../unused,helper=../local" }
     var args: [9]str = ["-i","PATH=",cache,env,seed,"build","-o",exe,dir]
     var size: usize
     let status = proc.run("/usr/bin/env",args,b"",captured,&mut size,12000)?
@@ -323,11 +375,18 @@ func checkModules(seed: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
     let src = "pkg app\nimport helper\nfunc main()->i32 { return helper.Value() }\n"
     importCase(seed,"version",dep,src,"",31,"")?
     importCase(seed,"env",dep,src,"",17,"")?
+    importCase(seed,"env-module-first",dep,src,"",17,"")?
     importCase(seed,"path","[dependencies]\nhelper = {path=\"../local\"}\n",src,"",17,"")?
     importCase(seed,"replace",cat(dep,"[replace]\n\"acme.test/lib\" = \"../local\"\n"),src,"",17,"")?
     importCase(seed,"miss","[dependencies]\nhelper = \"acme.test/lib@v2.0.0\"\n",src,"",0,"KD5014")?
     let inline = "[dependencies]\nhelper = { module=\"acme.test/lib\",version=\"v1.0.0\" }\n"
     importCase(seed,"inline",inline,src,"",31,"")?
+    importCase(seed,"missing-replacement","[dependencies]\nhelper = {module=\"example.org/two\", version=\"v1.0.0\"}\n",src,"",0,"KD5014")?
+    importCase(seed,"path-override","[dependencies]\nhelper = {path=\"../absent\"}\n[replace]\nhelper = \"../local\"\n",src,"",17,"")?
+    importCase(seed,"duplicate-replacement",cat(dep,"[replace]\nhelper = \"../local\"\nhelper = \"../unused\"\n"),src,"",0,"KD5000")?
+    importCase(seed,"empty-replacement",cat(dep,"[replace]\nhelper = \"\"\n"),src,"",0,"KD5000")?
+    let mixed = "[dependencies]\nhelper = {module=\"acme.test/lib\", version=\"v1.0.0\", path=\"../absent\"}\n"
+    importCase(seed,"mixed-dependency",cat(mixed,"[replace]\nhelper = \"../local\"\n"),src,"",0,"KD5000")?
     importCase(seed,"unsafe-version","[dependencies]\nhelper = \"acme.test/lib@../bad\"\n",src,"",0,"KD5003")?
     let lib = cat(parent,"/nested")
     mkdir(lib)
@@ -509,6 +568,199 @@ func checkGrammar(seed: str, next: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo
     assert(rejected != 0 && !fs.exists(makeTable[5]) && str.contains(captured[0..n].as_str(),"unresolved grammar conflicts"))
 }
 
+// Put main.kd after the numbered units in the sorted load order.
+func numberedUnits(dir: str, begin: usize, end: usize) ! uses /fs:rw {
+    let prefix = cat(dir,"/")
+    var name: [4096]u8
+    let n = prefix.len
+    if n+6 > name.len { fail 36 }
+    for i in 0..n { name[i] = prefix[i] }
+    for i in 0..3 { name[n+3+i] = b".kd"[i] }
+    for i in begin..end {
+        name[n] = (48+i/100) as u8
+        name[n+1] = (48+i/10%10) as u8
+        name[n+2] = (48+i%10) as u8
+        save(name[0..n+6].as_str(),b"pkg app\n")?
+    }
+}
+
+// A generated byte literal, its caller and a long trailing comment test
+// both per-package normalization and the compiler's aggregate source limit.
+var largeUnit: [2621696]u8
+func checkCapacity(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let dir = cat(output,"/large")
+    mkdir(dir)
+    let head = b"pkg app\nfunc Data() -> []u8 {\n    return b\""
+    let pair = b"\\x00\\xff"
+    let tail = b"\"\n}\n"
+    for i in 0..head.len { largeUnit[i] = head[i] }
+    var end = head.len
+    for i in 0..327680 {
+        for j in 0..pair.len { largeUnit[end+j] = pair[j] }
+        end = end+pair.len
+    }
+    for i in 0..tail.len { largeUnit[end+i] = tail[i] }
+    save(cat(dir,"/data.kd"),largeUnit[0..end+tail.len])?
+    let caller = b"pkg app\nfunc main() {\n    let b = Data()\n    assert(b.len == 655360 && b[0] == 0 && b[655359] == 255)\n}\n//"
+    for i in 0..caller.len { largeUnit[i] = caller[i] }
+    let mainFile = cat(dir,"/main.kd")
+    save(mainFile,largeUnit[0..end])?
+    numberedUnits(dir,0,260)?
+    let exe = cat(output,"/large-test")
+    var build: [5]str = [seed,"build","-o",exe,dir]
+    run(build)
+    var execute: [1]str = [exe]
+    run(execute)
+
+    // No exhausted input limit may produce a partial ELF.
+    let bad = cat(output,"/too-large")
+    let extra = cat(output,"/extra.kd")
+    let prefix = b"pkg app\n//"
+    for i in 0..prefix.len { largeUnit[caller.len+i] = prefix[i] }
+    save(extra,largeUnit[caller.len..caller.len+1048576])?
+    var args: [5]str = ["build","-o",bad,dir,extra]
+    var n: usize
+    let rc = proc.run(seed,args,b"",captured,&mut n,10000)?
+    assert(rc == 2 && !fs.exists(bad))
+    assert(str.contains(str.from_bytes(captured[0..n]),"/extra.kd: source size limit"))
+    numberedUnits(dir,260,510)?
+    let files = proc.run(seed,args[0..4],b"",captured,&mut n,10000)?
+    assert(files == 2 && !fs.exists(bad))
+    assert(str.contains(str.from_bytes(captured[0..n]),"compiler capacity: more than 511 source files"))
+
+    // Pass the previous token ceiling before diagnosing a final stray
+    // closer. A longer balanced stream must hit the new ceiling instead.
+    let block = b"pkg p\nfunc main() {\n"
+    let call = b"f();\n"
+    for i in 0..block.len { largeUnit[i] = block[i] }
+    var cursor = block.len
+    for i in 0..135000 {
+        for j in 0..call.len { largeUnit[cursor+j] = call[j] }
+        cursor += call.len
+    }
+    largeUnit[cursor] = 125
+    largeUnit[cursor+1] = 10
+    largeUnit[cursor+2] = 41
+    reject(seed,"/closer.kd",largeUnit[0..cursor+3].as_str(),"135004:1: KD1001 syntax error at byte 675022")?
+    for i in 0..524288 {
+        largeUnit[2*i] = 40
+        largeUnit[2*i+1] = 41
+    }
+    reject(seed,"/tokens.kd",largeUnit[0..1048576].as_str(),"compiler capacity: more than 1048576 tokens")?
+}
+
+// Two packages keep individual syntax trees small. Each calls 1,050
+// functions and checks their work without requiring a deep call stack.
+func checkFunctionCapacity(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let dir = cat(output,"/functions")
+    mkdir(dir)
+    mkdir(cat(dir,"/more"))
+    save(cat(dir,"/kuda.toml"),b"[package]\nname = \"app\"\nversion = \"0.1.0\"\n")?
+    for part in 0..2 {
+        var code = text.NewStringBuilder(largeUnit)
+        if part == 0 { assert(code.Append("pkg app\nimport app.more\n")) }
+        else { assert(code.Append("pkg app.more\n")) }
+        for i in 1..1051 {
+            assert(code.Append("func f") && code.AppendU64(i))
+            assert(code.Append("(v: u64) -> u64 { return v + ") && code.AppendU64(i) && code.Append(" }\n"))
+        }
+        assert(code.Append("func Apply(start: u64) -> u64 {\n    var n = start\n"))
+        for i in 1..1051 {
+            assert(code.Append("    n = f") && code.AppendU64(i) && code.Append("(n)\n"))
+        }
+        assert(code.Append("    return n\n}\n"))
+        if part == 0 {
+            assert(code.Append("@budget(stack=1MiB)\n"))
+            assert(code.Append("func main() { assert(Apply(more.Apply(0)) == 1050 * 1051) }\n"))
+            save(cat(dir,"/main.kd"),code.Bytes())?
+        } else { save(cat(dir,"/more/add.kd"),code.Bytes())? }
+    }
+    let exe = cat(output,"/functions-test")
+    var build: [5]str = [seed,"build","-o",exe,dir]
+    var execute: [1]str = [exe]
+    run(build)
+    run(execute)
+}
+
+// Compile only. No fixture opens a socket.
+func checkNetwork(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    diagnostic(seed,"verify","/no-proc-from-net.kd","pkg p\nfunc main() uses /net:rw { var a: [1]str; let r = proc.exec(\"none\",a) }",1,"KD4201")?
+    let both = "pkg p\nfunc main() uses /net:rw { let a = net.accept(0); let b = net.udp_bind(\"\") }"
+    let udp = "pkg p\nfunc main() uses /net/udp:wo { let v = net.udp_send_to(0,\"\",b\"x\") }"
+    let read = "pkg p\nfunc main() uses /net/tcp:ro { var buf: [8]u8; let r = net.read(0,buf); net.close(0) }"
+    manifestCase(seed,"/net-parent","[\"/net:rw\"]",both,0,"package=app")?
+    manifestCase(seed,"/net-send","[\"/net:wo\"]",udp,0,"package=app")?
+    manifestCase(seed,"/net-read","[\"/net/tcp:rw\"]",read,0,"package=app")?
+    manifestCase(seed,"/net-wide","[\"/net/tcp:rw\"]",both,1,"KD4202 /net:rw")?
+    manifestCase(seed,"/net-sibling","[\"/net/tcp:rw\"]",udp,1,"KD4202 /net/udp:wo")?
+    manifestCase(seed,"/net-mode","[\"/net:ro\"]",udp,1,"KD4202 /net/udp:wo")?
+    reject(seed,"/tcp-only.kd","pkg p\nfunc main() uses /net/tcp:rw { let x = net.udp_bind(\"\") }","KD4201")?
+    reject(seed,"/udp-only.kd","pkg p\nfunc main() uses /net/udp:rw { let x = net.accept(0) }","KD4201")?
+    reject(seed,"/net-ro.kd","pkg p\nfunc main() uses /net:ro { let x = net.write(0,b\"x\") }","KD4201")?
+    reject(seed,"/net-wo.kd","pkg p\nfunc main() uses /net/tcp:wo { var b: [1]u8; let x = net.read(0,b) }","KD4201")?
+    reject(seed,"/net-open.kd","pkg p\nfunc main() uses /net/tcp:ro { let x = net.listen(\"\") }","KD4201")?
+    reject(seed,"/net-split.kd","pkg p\nfunc main() uses /net:ro, /net/tcp:wo { let x = net.accept(0) }","KD4201")?
+    reject(seed,"/net-poll.kd","pkg p\nfunc main() uses /net/tcp:rw { var fd: [1]i32; var mask: [1]u16; var ready: [1]u16; let x = net.poll(fd,mask,ready,0) }","KD4201")?
+}
+
+func checkEmbeds(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let path = cat(output,"/embed.kd")
+    let exe = cat(output,"/embed")
+    let bin = cat(output,"/asset=data")
+    let title = cat(output,"/title")
+    let empty = cat(output,"/embed-empty")
+    save(bin,b"\x00\xff!")?
+    save(title,b"Kuda")?
+    save(empty,b"")?
+    save(path,b"pkg app\nfunc main() {\n    let b = @embed_bytes(\"data\")\n    assert(b.len == 3 && b[0] == 0 && b[1] == 255 && b[2] == 33)\n    assert(@embed_str(\"title\") == \"Kuda\")\n    assert(@embed_bytes(\"title\")[3] == 97)\n    assert(@embed_bytes(\"blank\").len == 0 && @embed_str(\"blank\") == \"\")\n}\n")?
+    var build: [11]str = [seed,"build","--embed",cat("data=",bin),"--embed",cat("title=",title),"--embed",cat("blank=",empty),"-o",exe,path]
+    run(build)
+    // Execute with only the generated ELF visible.
+    var execute: [5]str = ["bwrap","--ro-bind",exe,"/program","/program"]
+    run(execute)
+    // Only options before the script select assets. The trailing flag
+    // belongs to the script, even though it resembles a compiler option.
+    var direct: [11]str = [seed,"run","--embed",build[3],"--embed",build[5],"--embed",build[7],path,"--","--embed"]
+    run(direct)
+    reject(seed,"/embed-private.kd","pkg app\nfunc main() { let b = @embed_bytes(\"grammar/kuda.gtsv3raw\") }","unknown embedded asset")?
+    reject(seed,"/embed-path.kd","pkg app\nfunc main() { let b = @embed_str(\"kudac/standalone/native.libs\") }","unknown embedded asset")?
+    let write = cat(output,"/embed-write.kd")
+    save(write,b"pkg app\nfunc main() { let b = @embed_bytes(\"data\"); b[0] = 1 }")?
+    let bad = cat(output,"/bad-embed")
+    var args: [8]str = ["build","-o",bad,write,"--embed",cat("data=",bin),"--embed",""]
+    var invalid: [4]str = [cat("data=",title),"=title","title=",cat("missing=",bad)]
+    var reason: [4]str = ["duplicate --embed name","expected --embed","expected --embed","cannot open embedded asset"]
+    var size: usize
+    for i in 0..invalid.len {
+        args[7] = invalid[i]
+        let code = proc.run(seed,args,b"",captured,&mut size,5000)?
+        assert(code == 2 && !fs.exists(bad) && str.contains(captured[0..size].as_str(),reason[i]))
+    }
+    let status = proc.run(seed,args[0..6],b"",captured,&mut size,5000)?
+    assert(status == 2 && !fs.exists(bad) && str.contains(captured[0..size].as_str(),"KD3005 cannot mutate through immutable []u8"))
+}
+
+func checkMappings(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let path = cat(output,"/map.kd")
+    let exe = cat(output,"/map")
+    let file = cat(output,"/short")
+    let empty = cat(output,"/empty-file")
+    save(file,b"\x00\xff!")?
+    save(empty,b"")?
+    save(path,b"pkg app\nfunc probe(path: str) ! uses /fs:ro {\n    let v = fs.mmap_ro(path)?\n    defer fs.munmap(v)\n    assert(v.len == 3 && v[0] == 0 && v[1] == 255 && v[2] == 33)\n}\nfunc main() ! uses /fs:ro {\n    let missing = fs.mmap_ro(os.argv(3))\n    assert(missing.err == 2)\n    let blank = fs.mmap_ro(os.argv(2))?\n    assert(blank.len == 0)\n    fs.munmap(blank)\n    for i in 0..8 { probe(os.argv(1))? }\n}\n")?
+    var build: [5]str = [seed,"build","-o",exe,path]
+    var execute: [4]str = [exe,file,empty,cat(output,"/missing-file")]
+    run(build)
+    run(execute)
+    reject(seed,"/map-denied.kd","pkg p\nfunc main() { let v = fs.mmap_ro(\"file\") }","KD4201")?
+    reject(seed,"/unmap-denied.kd","pkg p\nfunc main() uses /fs:wo { fs.munmap(b\"\") }","KD4201")?
+    reject(seed,"/map-write.kd","pkg p\nfunc main() ! uses /fs:ro { let v = fs.mmap_ro(\"file\")?; v[0] = 0 }","KD3005 cannot mutate through immutable []u8")?
+    reject(seed,"/map-alias.kd","pkg p\nfunc main() ! uses /fs:ro { let v = fs.mmap_ro(\"file\")?; let sub = v[1..]; sub[0] += 1 }","KD3005 cannot mutate through immutable []u8")?
+    reject(seed,"/map-arg.kd","pkg p\nfunc change(dst: []mut u8) { dst[0] = 42 }\nfunc main() ! uses /fs:ro { change(fs.mmap_ro(\"file\")?) }","KD2015 type mismatch: expected []mut u8, found []u8")?
+    reject(seed,"/map-ref.kd","pkg p\nfunc main() ! uses /fs:ro { let v = fs.mmap_ro(\"file\")?; let p = &mut v[0] }","KD3005 cannot take &mut of immutable []u8")?
+    reject(seed,"/map-indirect.kd","pkg p\nfunc main() ! uses /fs:ro { let v = fs.mmap_ro(\"file\")?; let ptr = &v[0]; *ptr = 1 }","KD3005 cannot assign through immutable &u8")?
+}
+
 // Require matching diagnostics from the rebuilt compiler. Each program
 // uses a fresh file so the cases also exercise the normal ASI and CLI paths.
 func checkPositions(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
@@ -629,6 +881,19 @@ func checkDeprecated(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     save(cat(dep,"/dep.kd"),b"pkg dep\nstruct Box { n: u64 }\nfunc New() -> Box { return Box.{ n: 1 } }\n@deprecated(\"use New\")\nfunc Make() -> Box { return New() }\n@deprecated(\"use Box.Get\")\nfunc (b: &Box) Value() -> u64 { return b.n }\nfunc (b: &Box) Get() -> u64 { return b.n }\n")?
     save(cat(app,"/a.kd"),b"pkg app\n@deprecated(\"use fresh\")\nfunc stale() -> u64 { return 1 }\n")?
     save(cat(app,"/b.kd"),b"pkg app\nimport demo.dep\nfunc main() {\n    let b = dep.Make()\n    let c = dep.New()\n    assert(stale() == 1)\n    assert(b.Value() == c.Get())\n}\n")?
+    // The same binding in a sibling file names a different module.
+    let fresh = cat(dir,"/fresh")
+    mkdir(fresh)
+    save(cat(fresh,"/value.kd"),b"pkg fresh\nfunc Make() -> u64 { return 2 }\n")?
+    save(cat(app,"/c.kd"),b"pkg app\nimport demo.fresh as dep\nfunc Current() -> u64 { return dep.Make() }\n")?
+    // lint checks separate files in one process. A deprecated local
+    // function in an earlier file must not affect the next package.
+    let scan = cat(dir,"/lint")
+    mkdir(scan)
+    save(cat(scan,"/a.kd"),b"pkg first\n@deprecated(\"use G\")\nfunc F() -> i32 { return 1 }\n")?
+    save(cat(scan,"/b.kd"),b"pkg last\nfunc F() -> i32 { return 2 }\nfunc Get() -> i32 { return F() }\n")?
+    var scanArgs: [4]str = [seed,"lint","--strict",scan]
+    run(scanArgs)
     for i in 0..3 {
         var args: [3]str = ["check",app,""]
         var count: usize = 2
@@ -640,6 +905,7 @@ func checkDeprecated(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
         if i > 0 { assert(!str.contains(text,"KD7018")) }
         else {
             assert(lines(text) == 4 && str.contains(text,"check passed"))
+            assert(!str.contains(text,"/app/c.kd:"))
             assert(str.contains(text,"/app/b.kd:4:13: KD7018 at byte ") && str.contains(text,": Make is deprecated: use New\n"))
             assert(str.contains(text,"/app/b.kd:6:12: KD7018 at byte ") && str.contains(text,": stale is deprecated: use fresh\n"))
             assert(str.contains(text,"/app/b.kd:7:14: KD7018 at byte ") && str.contains(text,": Box.Value is deprecated: use Box.Get\n"))
@@ -795,6 +1061,10 @@ func checkFlow(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     diagnostic(seed,"verify","/flow-drop-impl-ok.kd","pkg impls\nlinear struct File { n:u32 }\nimpl File { func drop(self:&mut File) {} }\nfunc f(){let obj=File.{n:0}}",0,"\"ok\":true")?
     diagnostic(seed,"verify","/flow-shadow-borrow.kd","pkg demo\nlinear struct File{n:u32}\nfunc close(x:File) {}\nfunc test(x:File){close(x);if true {let x=42;let n=x}}",0,"\"ok\":true")?
     diagnostic(seed,"verify","/flow-badtrace.kd","pkg demo\n@trace(buf)\nfunc trace_it() {}",1,"KD3207")?
+    diagnostic(seed,"verify","/flow-local-raw.kd","pkg app\nimport std.text\nfunc number(raw: str) -> bool {\n    let n = text.ParseF64(raw.bytes())\n    return n.is_some()\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-local-methods.kd","pkg app\nfunc main() {\n    let raw = \" 0 \"\n    let ffi = raw.trim().bytes()\n    let mmio = ffi.as_str()\n    assert(mmio.bytes().len == 1)\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-raw-scope.kd","pkg app\nfunc read(ok: bool) {\n    if ok { let raw = \"a\"; let x = raw.bytes() }\n    raw.read(0)\n}\n",1,"KD4301")?
+    diagnostic(seed,"verify","/flow-raw-store.kd","pkg app\nfunc write() uses /unsafe/raw:ro { raw.store(0,1) }\n",1,"KD4301")?
     diagnostic(seed,"verify","/flow-KD4301_raw_deref.kd","pkg u\nfunc load(p: *i64) -> i64 {\n    return *p;\n}\n",1,"KD4301")?
     diagnostic(seed,"verify","/flow-KD4301_raw_ro_write_denied.kd","pkg u\nfunc store(p: *mut i64, v: i64) uses /unsafe/raw:ro {\n    *p = v;\n}\n",1,"KD4301")?
     diagnostic(seed,"verify","/flow-KD4301_transitive_pure_caller.kd","pkg u\nfunc inner(p: *i64) -> i64 uses /unsafe/raw:ro {\n    return *p;\n}\nfunc outer(p: *i64) -> i64 {\n    return inner(p);\n}\n",1,"KD4301")?
@@ -985,6 +1255,26 @@ func checkFlow(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     reject(seed,"/discard-build.kd",cat(errors,"func main(){f()}"),"KD3203")?
 }
 
+func checkStrictLint(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let dir = cat(output,"/lint")
+    let sub = cat(dir,"/nested")
+    mkdir(dir)
+    mkdir(sub)
+    let clean = cat(sub,"/timing.kd")
+    save(clean,b"pkg p\nfunc elapsed() -> i32 {\n let before = 1\n let after = before + 2\n return after - before\n}\n")?
+    var args: [5]str = [seed,"lint","--strict","--json",clean]
+    run(args)
+    assert(str.contains(line(),"\"ok\":true"))
+    args[4] = dir
+    run(args)
+    assert(str.contains(line(),"nested/timing.kd"))
+    save(cat(sub,"/unused_test.kd"),b"pkg p\nfunc unused() { let before = 1 }\n")?
+    var n: usize
+    let rc = proc.run("/usr/bin/env",args,b"",captured,&mut n,5000)?
+    let reply = str.from_bytes(captured[..n])
+    assert(rc == 1 && str.contains(reply,"nested/unused_test.kd") && str.contains(reply,"KD7010"))
+}
+
 // Both previously implicit delegation paths must stay inert.
 func checkNativeDriver(seed: str) ! uses /fs:rw, /io/stderr:wo, /proc:exec {
     let fake = cat(output,"/four/kuda-stage0")
@@ -1006,6 +1296,11 @@ func checkNativeDriver(seed: str) ! uses /fs:rw, /io/stderr:wo, /proc:exec {
     var fmt: [6]str = ["-i","PATH=",legacy,seed,"fmt",file]
     run(fmt)
     assert(str.contains(line(),"main"))
+    let numbers = cat(output,"/numbers.kd")
+    save(numbers,b"pkg main\nfunc main() uses /io/stdout:wo {\n    let single = -0.125f32\n    let rate = 3.0f64 / 8.0\n    println(\"{single} {} {} {} {}\",rate,1.0/rate,12,0.9999999)\n    print(-0.0f64)\n    println(\" {} {} {}\",math.f64_from_bits(0x7ff0000000000000u64),math.f64_from_bits(0xfff0000000000000u64),math.f64_from_bits(0x7ff8000000000000u64))\n}\n")?
+    var rates: [5]str = ["-i","PATH=",seed,"run",numbers]
+    run(rates)
+    assert(line() == "-0.125000 0.375000 2.666667 12 1.000000\n0.000000 inf -inf nan")
     let lookup = cat(output,"/lookup.kd")
     save(lookup,b"pkg main\nfunc main() uses /env:ro, /io/stdout:wo { let x = os.env(\"KEY\"); let y = x ?? \"fallback\"; println(\"{}:{}:{}\",x.has_val,x.val,y) }")?
     var missing: [5]str = ["-i","PATH=",seed,"run",lookup]
@@ -1058,9 +1353,9 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     readInputs()?
     output = os.argv(2)
     mkdir(output)
-    // Older seeds have no process-spawn or PID builtins in their
-    // embedded runtime. Supply the current Kuda runtime from source
-    // on the first build. Stage four tests the new embedded copy.
+    // The package driver and its bundled checker evolve together.
+    // Give the seed their matching sources, then rebuild again from
+    // source and compare the last stage using only the embedded bundle.
     let one = stage(os.argv(1),"/one",true,false,"")
     let two = stage(one,"/two",true,false,"")
     let three = stage(two,"/three",true,false,"")
@@ -1069,10 +1364,16 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     compare(three,four)
     checkGrammar(two,four)?
     checkHandles(four)?
+    checkEmbeds(four)?
+    checkMappings(four)?
+    checkNetwork(four)?
+    checkCapacity(four)?
+    checkFunctionCapacity(four)?
     checkFlow(four)?
     checkDeprecated(four)?
     checkNativeDriver(four)?
-    substitute("kudac/standalone/packages.kd",cat(output,"/edited.kd"),"kuda 0.15.1-selfhost","kuda changed-source probe")?
+    checkStrictLint(four)?
+    substitute("kudac/standalone/packages.kd",cat(output,"/edited.kd"),"kuda 0.16.0","kuda changed-source probe")?
     let changed = stage(four,"/changed",false,true,"")
     var version: [2]str = [changed,"version"]
     run(version)
@@ -1222,6 +1523,7 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     diagnostic(four,"check","/mixed.kd","pkg p\nfunc f() { var x: i64; par { { x = 1; } { atomic.add_i64(&mut x,1); } } }",1,"KD3007")?
     diagnostic(four,"check","/atomic.kd","pkg p\nfunc f() { var x: i64; par { { atomic.add_i64(&mut x,1); } { atomic.add_i64(&mut x,2); } } }",0,"\"ok\":true")?
     diagnostic(four,"check","/shadow.kd","pkg p\nfunc f() { var x: i64; par { { var x: i64; x = 1; } { x = 2; } } }",0,"\"ok\":true")?
+    checkPathImports(four)?
     let invalid = cat(output,"/invalid-import")
     mkdir(invalid)
     mkdir(cat(invalid,"/tools"))
@@ -1230,8 +1532,8 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     reject(four,"/invalid-import/main.kd","pkg main\nimport demo.tools\nfunc main() {}","KD2002")?
     let read = "pkg app\nfunc main() uses /fs:ro { let ok = fs.exists(\"foo\") }\n"
     manifestCase(four,"/read","[\"/fs:rw\"]",read,0,"package=app")?
-    manifestCase(four,"/empty","[]",read,1,"KD4202")?
-    manifestCase(four,"/unknown-use","[\"/proc:exec\"]","pkg app\nfunc main() uses /other:rw {}",1,"KD4202")?
+    manifestCase(four,"/empty","[]",read,1,"KD4202 /fs:ro")?
+    manifestCase(four,"/unknown-use","[\"/proc:exec\"]","pkg app\nfunc main() uses /other:rw {}",1,"KD4202 /other:rw")?
     if os.argc() == 4 {
         var inspect: [3]str = [four,"pkg",os.argv(3)]
         run(inspect)

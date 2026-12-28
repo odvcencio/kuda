@@ -256,14 +256,34 @@ func armConvert(from: usize,to: usize) {
         if floating(to) {
             if to == F64 { arm(0x1e22c000) } else { arm(0x1e624000) }
             armFloatOut(to)
-        } else {
-            // fcvtzu gives 0 for a value below zero. Such a value keeps what
-            // fcvtzs gives, as it does on amd64.
-            if to == U64 {
-                if from == F64 { arm(0x9e790010) } else { arm(0x9e390010) }
+        } else if to == U64 || to == U32 || to == U16 || to == Byte {
+            // fcvtzu natively saturates NaN and < 0.0 to 0 and >= 2^64 to u64::MAX.
+            if from == F64 { arm(0x9e790000) } else { arm(0x9e390000) }
+            if to != U64 {
+                var hi: usize = 255
+                if to == U16 { hi = 65535 }
+                else if to == U32 { hi = 4294967295 }
+                armImm(9,hi)
+                arm(0xeb09001f)
+                arm(0x9a899000)
             }
+        } else if signed(to) {
+            // fcvtzs natively saturates NaN to 0, < MIN to MIN, and >= MAX to MAX.
             if from == F64 { arm(0x9e780000) } else { arm(0x9e380000) }
-            if to == U64 { arm(0xf100001f); arm(0x9a90b000) }
+            if to != I64 {
+                var lo: usize = 0xffffffffffffff80
+                var hi: usize = 127
+                if to == I16 { lo = 0xffffffffffff8000; hi = 32767 }
+                else if to == I32 { lo = 0xffffffff80000000; hi = 2147483647 }
+                armImm(9,lo)
+                arm(0xeb09001f)
+                arm(0x9a89a000)
+                armImm(9,hi)
+                arm(0xeb09001f)
+                arm(0x9a89d000)
+            }
+        } else {
+            if from == F64 { arm(0x9e780000) } else { arm(0x9e380000) }
             narrow(to)
         }
     } else if floating(to) {
@@ -275,11 +295,55 @@ func armConvert(from: usize,to: usize) {
         armFloatOut(to)
     } else { narrow(to) }
 }
-func armFloatBinary(t: usize,op: str) -> usize {
+func armFloatPair(t: usize) -> usize {
     armFloatIn(t)
-    var sz: usize = 0
-    if t == F64 { arm(0x9e670021); sz = 0x400000 }
-    else { arm(0x1e270021) }
+    if t == F64 { arm(0x9e670021); return 0x400000 }
+    arm(0x1e270021)
+    return 0
+}
+func armBound(t: usize,cond: usize,minimum: bool) {
+    let selectY = 0x9a800020 | (armCond(cond)<<12)
+    if !floating(t) {
+        arm(0xeb01001f) // cmp x0, x1
+        arm(selectY)
+        return
+    }
+    // Preserve the first NaN's original bits. FMIN/FMAX quiet signaling
+    // NaNs and can prefer the second operand when both inputs are NaN.
+    let sz = armFloatPair(t)
+    arm(0x1e202000 | sz) // fcmp x, x
+    arm(0x9a816009) // csel x9, x0, x1, vs
+    // Equal ordered operands only differ in bits at opposite signed zeros.
+    if minimum { arm(0xaa01000a) } else { arm(0x8a01000a) }
+    arm(0x1e212000 | sz) // fcmp x, y
+    arm(selectY)
+    arm(0x9a800140) // csel x0, x10, x0, eq
+    arm(0x9a806120) // csel x0, x9, x0, vs
+}
+func armCopySign(t: usize) {
+    // Extract y's sign and insert it over x's sign without FP conversion.
+    if t == F64 { arm(0xd37ffc21); arm(0xb3410020) }
+    else { arm(0x531f7c21); arm(0x33010020) }
+}
+func armAbs(t: usize) {
+    if t == F64 { arm(0x9240f800) } else { arm(0x12007800) }
+}
+func armSqrt(t: usize) {
+    // Match amd64's negative quiet NaN on negative, nonzero inputs.
+    // FCMP sets N only for ordered negatives, preserving -0 and NaNs.
+    armFloatIn(t)
+    if t == F64 {
+        arm(0x1e602008); arm(0x1e61c000)
+        armImm(9,0xfff8000000000000)
+    } else {
+        arm(0x1e202008); arm(0x1e21c000)
+        armImm(9,0xffc00000)
+    }
+    armFloatOut(t)
+    arm(0x9a804120) // csel x0, x9, x0, mi
+}
+func armFloatBinary(t: usize,op: str) -> usize {
+    let sz = armFloatPair(t)
     if condition(op,false) != 0 {
         arm(0x1e212000 | sz)
         if !stacked {

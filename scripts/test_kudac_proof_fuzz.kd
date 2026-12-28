@@ -1,0 +1,243 @@
+#!/usr/bin/env -S kuda run
+
+// Deterministic differential fuzzer for --proof-opt=on vs --proof-opt=off.
+// Generates 220 programs covering nested loops, slice bounds, divisions,
+// array indexing, arithmetic, and integer casts, compiles each with both
+// --proof-opt=on and --proof-opt=off, executes both, and verifies identical
+// exit codes (including trap exit 70 on OOB / div-by-zero) and stdout.
+// Also verifies --proof-opt=count reports non-zero elided checks.
+//
+// Usage: kuda run scripts/test_kudac_proof_fuzz.kd -- <path-to-kuda>
+
+var compiler: str
+var srcBuf: [16384]u8
+var srcLen: usize
+var outOn: [8192]u8
+var outOff: [8192]u8
+var outBuild: [8192]u8
+var rngState: u64 = 0x51a7c0de9e3779b9u64
+
+func nextRand() -> u64 {
+    var x = rngState
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    rngState = x
+    return x
+}
+
+func emit(s: str) {
+    for i in 0..s.len {
+        if srcLen < srcBuf.len {
+            srcBuf[srcLen] = s[i]
+            srcLen = srcLen + 1
+        }
+    }
+}
+
+func emitU64(v: u64) {
+    var digits: [24]u8
+    var k: usize = 24
+    var x = v
+    while true {
+        k = k - 1
+        digits[k] = (48 + x % 10) as u8
+        x = x / 10
+        if x == 0 { break }
+    }
+    emit(digits[k..24].as_str())
+}
+
+func contains(s: str, needle: str) -> bool {
+    if needle.len == 0 { return true }
+    if needle.len > s.len { return false }
+    var i: usize = 0
+    while i + needle.len <= s.len {
+        if s[i..i + needle.len].as_str() == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+func parseFirstRemoved(s: str) -> u64 {
+    let key = "proof-opt: removed "
+    if key.len > s.len { return 0 }
+    var i: usize = 0
+    while i + key.len <= s.len {
+        if s[i..i + key.len].as_str() == key {
+            var p = i + key.len
+            var n: u64 = 0
+            while p < s.len && s[p] >= 48 && s[p] <= 57 {
+                n = n * 10 + ((s[p] - 48) as u64)
+                p = p + 1
+            }
+            return n
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+func genProgram(id: usize) {
+    srcLen = 0
+    let kind = id % 5
+    let n1 = 4 + (nextRand() % 13)
+    let n2 = 2 + (nextRand() % 7)
+    let d1 = 1 + (nextRand() % 9)
+    let bias = nextRand() % 5
+
+    emit("pkg fuzz\nfunc main() -> i32 uses /io/stdout:wo {\n")
+
+    if kind == 0 {
+        // Nested loops over 2D flattened array with proven bounds + non-zero div.
+        emit("    var a: [")
+        emitU64(n1 * n2)
+        emit("]i64\n")
+        emit("    for i in 0..")
+        emitU64(n1)
+        emit(" {\n        for j in 0..")
+        emitU64(n2)
+        emit(" {\n            let idx = i * ")
+        emitU64(n2)
+        emit(" + j\n            a[idx] = ((i * 7 + j * 3 + ")
+        emitU64(bias)
+        emit(") / ")
+        emitU64(d1)
+        emit(") as i64\n        }\n    }\n")
+        emit("    var sum: i64 = 0\n    for k in 0..a.len {\n        sum = sum + a[k]\n    }\n")
+        emit("    println(\"{}\", sum)\n    return (sum & 63) as i32\n}\n")
+    } else if kind == 1 {
+        // Slice bounds, sub-slicing, and arithmetic casts.
+        let lo = nextRand() % (n1 - 1)
+        let hi = lo + 1 + (nextRand() % (n1 - lo))
+        emit("    var buf: [")
+        emitU64(n1)
+        emit("]u32\n    for i in 0..")
+        emitU64(n1)
+        emit(" { buf[i] = ((i + ")
+        emitU64(bias)
+        emit(") * ")
+        emitU64(d1)
+        emit(") as u32 }\n    let s = buf[")
+        emitU64(lo)
+        emit("..")
+        emitU64(hi)
+        emit("]\n    var acc: u64 = 0\n    for i in 0..s.len {\n        let q = (s[i] as u64) / ")
+        emitU64(d1)
+        emit("\n        let r = (s[i] as u64) % ")
+        emitU64(d1)
+        emit("\n        acc = acc + q + r\n    }\n")
+        emit("    println(\"{}\", acc)\n    return (acc & 31) as i32\n}\n")
+    } else if kind == 2 {
+        // Deliberate edge-case mix: sometimes triggers trap 70 on OOB index.
+        let trigger = (nextRand() % 3) == 0
+        let accessIdx = n1 - 1
+        var finalIdx = accessIdx
+        if trigger { finalIdx = n1 + (nextRand() % 3) }
+        emit("    var a: [")
+        emitU64(n1)
+        emit("]i32\n    for i in 0..")
+        emitU64(n1)
+        emit(" { a[i] = (i * ")
+        emitU64(d1)
+        emit(") as i32 }\n    var idx: usize = ")
+        emitU64(finalIdx)
+        emit("\n    let v = a[idx]\n    println(\"{}\", v)\n    return v & 31\n}\n")
+    } else if kind == 3 {
+        // Deliberate div/mod mix: sometimes divides by zero (trap 70).
+        let divZero = (nextRand() % 3) == 0
+        var denom = d1
+        if divZero { denom = 0 }
+        emit("    let x: i64 = ")
+        emitU64(100 + n1 * 17 + bias)
+        emit("\n    var d: i64 = ")
+        emitU64(denom)
+        emit("\n    let q = x / d\n    let r = x % d\n    println(\"{}:{}\", q, r)\n    return ((q + r) & 31) as i32\n}\n")
+    } else {
+        // Guarded division + cast chain + array reverse fill.
+        emit("    var a: [")
+        emitU64(n1)
+        emit("]i64\n    var acc: i64 = 0\n    for i in 0..")
+        emitU64(n1)
+        emit(" {\n        let d: i64 = (i as i64) + 1\n        let v: i64 = ((i + ")
+        emitU64(bias)
+        emit(") as i64) * ")
+        emitU64(d1)
+        emit("\n        a[i] = v / d + v % d\n    }\n    var k = ")
+        emitU64(n1)
+        emit("\n    while k > 0 {\n        k = k - 1\n        acc = acc + (a[k] as i32) as i64\n    }\n")
+        emit("    println(\"{}\", acc)\n    return (acc & 63) as i32\n}\n")
+    }
+}
+
+func runOne(bin: str, args: []str, buf: []mut u8, mut n: &mut usize) -> i32 uses /proc:exec {
+    *n = 0
+    let r = proc.run(bin, args, b"", buf, n, 30000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_proof_fuzz.kd -- <kuda>")
+        return 2
+    }
+    compiler = os.argv(1)
+    let dir = "/tmp/kuda-proof-fuzz"
+    let _ = fs.mkdir_all(dir)
+    let src = "/tmp/kuda-proof-fuzz/case.kd"
+    let binOn = "/tmp/kuda-proof-fuzz/on.elf"
+    let binOff = "/tmp/kuda-proof-fuzz/off.elf"
+    defer fs.unlink(src)
+    defer fs.unlink(binOn)
+    defer fs.unlink(binOff)
+
+    let total: usize = 220
+    var matched: usize = 0
+    var traps: usize = 0
+    var totalElided: u64 = 0
+    var bLen: usize = 0
+    var onLen: usize = 0
+    var offLen: usize = 0
+    let empty: [0]str = []
+
+    for id in 0..total {
+        genProgram(id)
+        let wr = fs.write_file(src, srcBuf[0..srcLen])
+        if wr.err != 0 || wr.val != srcLen {
+            eprintln("FAIL id={}: write failed", id)
+            return 1
+        }
+        fs.unlink(binOn)
+        fs.unlink(binOff)
+        let argsOn: [5]str = ["build", "--proof-opt=count", "-o", binOn, src]
+        let argsOff: [5]str = ["build", "--proof-opt=off", "-o", binOff, src]
+        let rcBuildOn = runOne(compiler, argsOn[..], outBuild[..], &mut bLen)
+        if rcBuildOn != 0 {
+            eprintln("FAIL id={}: build on rc={}: {}", id, rcBuildOn, outBuild[0..bLen].as_str())
+            return 1
+        }
+        totalElided = totalElided + parseFirstRemoved(outBuild[0..bLen].as_str())
+        let rcBuildOff = runOne(compiler, argsOff[..], outBuild[..], &mut bLen)
+        if rcBuildOff != 0 {
+            eprintln("FAIL id={}: build off rc={}: {}", id, rcBuildOff, outBuild[0..bLen].as_str())
+            return 1
+        }
+        let rcOn = runOne(binOn, empty[..], outOn[..], &mut onLen)
+        let rcOff = runOne(binOff, empty[..], outOff[..], &mut offLen)
+        if rcOn != rcOff || outOn[0..onLen].as_str() != outOff[0..offLen].as_str() {
+            eprintln("MISMATCH id={}: on=(rc={}, out=[{}]) off=(rc={}, out=[{}])",
+                id, rcOn, outOn[0..onLen].as_str(), rcOff, outOff[0..offLen].as_str())
+            return 1
+        }
+        if rcOn == 70 { traps = traps + 1 }
+        matched = matched + 1
+    }
+
+    if totalElided == 0 {
+        eprintln("FAIL: --proof-opt=count reported 0 elided checks across {} programs", total)
+        return 1
+    }
+    println("proof_fuzz: {}/{} matched, {} trap(70) cases matched, {} index checks elided", matched, total, traps, totalElided)
+    return 0
+}

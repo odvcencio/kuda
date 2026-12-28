@@ -121,6 +121,8 @@ func cli_offset(raw: []u8, src: []u8, off: u32) -> usize {
     return j
 }
 
+var cli_lint_path: str
+
 // One clause per code. A code without an entry prints with no message.
 func cli_diag_text(code: u32) -> str {
     return sema_diag_text(code)
@@ -170,14 +172,14 @@ func cli_lint(blob: []u8, src: []u8, raw: []u8, json: bool) -> i32 uses /io/stdo
     if json { println("]}") }
     if lint_overflow() { eprintln("{}: lint overflow", cli_program()) }
     if !ls.ok || lint_overflow() { return 1 }
-    if !json { println("lint passed") }
+    if !json && cli_lint_path == "" { println("lint passed") }
     return 0
 }
 
 // In directory mode each input contributes its bytes and one newline.
 // Preserve numeric offsets for consumers and include the source boundaries.
-var cli_unit_names: [256]str
-var cli_unit_ends: [256]usize
+var cli_unit_names: [512]str
+var cli_unit_ends: [512]usize
 var cli_unit_count: usize
 
 // Map parser positions back to the original bytes before reporting them.
@@ -634,11 +636,16 @@ func cli_syntax(blob: []u8,raw: []u8,src: []u8,json: bool,errors: u32) -> i32 us
 }
 
 func cli_source(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, out: str) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var normalized: []u8 = raw[0..0]
+    if cmd == "check" || cmd == "preflight" || cmd == "verify" || cmd == "lint" { normalized = asi_check(raw) }
+    else { normalized = asi_normalize(raw) }
+    return cli_normalized(cmd,backend,flag,blob,raw,out,normalized)
+}
+
+func cli_normalized(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, out: str, normalized: []u8) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     cli_reset_position()
     let json: bool = flag && cmd != "fmt"
-    var src: []u8 = raw[0..0]
-    if cmd == "check" || cmd == "preflight" || cmd == "verify" || cmd == "lint" { src = asi_check(raw) }
-    else { src = asi_normalize(raw) }
+    var src: []u8 = normalized
     let direct = cmd == "build" && backend == "native" && kn_os == KN_LINUX
     if direct && !asi_overflow() { src = cli_native_source(raw, src) }
     if asi_overflow() { return cli_full(raw, src, json, "asi", 0) }
@@ -702,8 +709,7 @@ func cli_source(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, out: 
 
 // Refuse a package above the limit before any pass reads it, and say how
 // large it is.
-func PackageFits(name: str,size: usize,json: bool) -> bool uses /io/stdout:wo, /io/stderr:wo {
-    let limit = PACKAGE_MAX as usize
+func PackageFits(name: str,size: usize,limit: usize,json: bool) -> bool uses /io/stdout:wo, /io/stderr:wo {
     if size <= limit { return true }
     if json {
         doc_reset()
@@ -723,7 +729,7 @@ func cli_file_size(path: str) -> !usize uses /fs:ro {
 func cli_input(cmd: str, backend: str, flag: bool, blob: []u8, input: str, out: str) -> !i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var result: i32 = 1
     let size = cli_file_size(input)?
-    if !PackageFits(input,size,flag && cmd != "fmt") { return 1 }
+    if !PackageFits(input,size,PACKAGE_MAX as usize,flag && cmd != "fmt") { return 1 }
     arena src_arena(1572864) {
         let raw: []u8 = fs.read_file(src_arena, input)?
         cli_unit_count = 0
@@ -746,6 +752,14 @@ var cli_used: usize
 var cli_dirs: [128]CliSpan
 var cli_names: [128]CliSpan
 var cli_uses: [128]u64
+// Keep one source location per package, including the spelling of an
+// unknown capability. Propagate it on the same edges as the use masks.
+struct CliDenied {
+    path: CliSpan,
+    capability: CliSpan,
+    offset: u32,
+}
+var cli_denied: [128]CliDenied
 var cli_nodes: u32
 var cli_parent: [1024]u32
 var cli_dep: [1024]u32
@@ -755,7 +769,14 @@ var cli_edges: u32
 var cli_dep_name: [1024]CliSpan
 var cli_dep_dir: [1024]CliSpan
 var cli_seen: [128]bool
-var cli_root_scanned: bool
+// The native loader resolves this graph before reading imported sources.
+// It checks the same graph's capability masks once every source is known.
+var cli_native_graph: bool
+var cli_external: [128]bool
+var cli_manifestless: [128]bool
+var cli_scope: [128]u32
+var cli_root_allow: u64
+var cli_root_limited: bool
 var cli_silent: bool
 var cli_package_error: u32
 var cli_track_lock: bool
@@ -807,9 +828,9 @@ func cli_add_node(dir: CliSpan, name: CliSpan) -> u32 {
 // importing module, never by searching unrelated directories.
 var cli_cache: CliSpan
 var cli_env_replace: CliSpan
-var cli_preparing: bool
-var cli_indexed: bool
-var cli_manifest_hash: [1024]u32
+// One digest per manifest and one for the optional root lock file.
+var cli_manifest_hash: [1032]u32
+var cli_root_manifest: CliSpan
 var cli_dep_version: [1024]CliSpan
 var cli_dep_module: [1024]CliSpan
 var cli_module: [128]CliSpan
@@ -833,7 +854,10 @@ func module_component(s: str,path: bool) -> bool {
 }
 
 func module_override(src: []u8,alias: str,mod: str) -> str {
+    // Inside each tier the alias takes priority over a shared module key,
+    // regardless of declaration order.
     let pairs = cli_string(cli_env_replace)
+    var byModule = ""
     var first: usize = 0
     while first < pairs.len {
         var end = first
@@ -843,23 +867,22 @@ func module_override(src: []u8,alias: str,mod: str) -> str {
         if eq < end {
             let key = fl_word(pairs,first,eq)
             let value = fl_word(pairs,eq+1,end)
-            if value != "" && (key == alias || (mod != "" && key == mod)) { return value }
+            if value != "" && key == alias { return value }
+            if mod != "" && key == mod && byModule == "" { byModule = value }
         }
         first = end+1
     }
-    for i in 0..g_pkg_override_count {
-        let k = g_pkg_override_keys[i]
-        let key = src[k.st..k.en].as_str()
-        if key == alias || (mod != "" && key == mod) {
-            let v = g_pkg_override_paths[i]
-            return src[v.st..v.en].as_str()
-        }
-    }
+    if byModule != "" { return byModule }
+    let local = pkg_replacement(src,alias)
+    if local != "" { return local }
+    if mod != "" { byModule = pkg_replacement(src,mod) }
+    if byModule != "" { return byModule }
     for i in 0..cli_root_overrides {
         let key = cli_string(cli_root_keys[i])
-        if key == alias || (mod != "" && key == mod) { return cli_string(cli_root_values[i]) }
+        if key == alias { return cli_string(cli_root_values[i]) }
+        if mod != "" && key == mod { byModule = cli_string(cli_root_values[i]) }
     }
-    return ""
+    return byModule
 }
 
 func module_directory(src: []u8,id: u32,i: u32,edge: u32) -> u32 uses /fs:ro {
@@ -931,15 +954,36 @@ func module_declaration(src: []u8,m: ManifestSummary,id: u32) -> u32 {
     return PKG_OK
 }
 
-// The second pass checks exactly the manifests that selected the inputs.
-func module_unchanged(id: u32,raw: []u8) -> bool {
+// Keep the IDs and edges used to load sources. Recheck the selecting
+// manifests before evaluating the completed graph, including sibling imports.
+func module_snapshot(id: u32,raw: []u8) {
     pkg_sha256_compute(raw)
-    for j in 0..8 {
-        let digest = pkg_sha_word(j as u32)
-        if cli_indexed && cli_manifest_hash[id*8+j] != digest { return false }
-        cli_manifest_hash[id*8+j] = digest
+    for j in 0..8 { cli_manifest_hash[id*8+j] = pkg_sha_word(j as u32) }
+}
+
+func cli_recheck_file(id: u32,path: str,present: bool) -> !u32 uses /fs:ro {
+    if path == "" { return PKG_ERR_OVERFLOW }
+    if fs.exists(path) != present { return PKG_ERR_TAMPER }
+    if !present { return PKG_OK }
+    arena manifest(262144) {
+        let raw = fs.read_file(manifest,path)?
+        pkg_sha256_compute(raw)
+        for j in 0..8 {
+            if cli_manifest_hash[id*8+j] != pkg_sha_word(j as u32) { return PKG_ERR_TAMPER }
+        }
     }
-    return true
+    return PKG_OK
+}
+
+func cli_recheck_manifests() -> !u32 uses /fs:ro {
+    for id in 0..cli_nodes {
+        var file = cli_string(cli_root_manifest)
+        if id != 0 { file = cli_join(cli_string(cli_dirs[id]),"kuda.toml","") }
+        let rc = cli_recheck_file(id as u32,file,!cli_manifestless[id])?
+        if rc != PKG_OK { return rc }
+    }
+    let lock = cli_join(cli_string(cli_dirs[0]),"kuda.lock","")
+    return cli_recheck_file(PKG_MAX_NODES,lock,cli_track_lock)?
 }
 
 func cli_dependencies(id: u32, src: []u8, m: ManifestSummary) -> u32 uses /fs:ro {
@@ -972,6 +1016,7 @@ func cli_dependencies(id: u32, src: []u8, m: ManifestSummary) -> u32 uses /fs:ro
         let dep: str = str.from_bytes(src[pkg_dep_name_start(i)..pkg_dep_name_end(i)])
         cli_dep_name[cli_edges] = cli_store(dep, "", "")
         if cli_dep_name[cli_edges].size == 0 { return PKG_ERR_OVERFLOW }
+        cli_dep_dir[cli_edges] = CliSpan.{size:0}
         let rc = module_directory(src,id,i,cli_edges)
         if rc != PKG_OK { return rc }
         cli_parent[cli_edges] = id
@@ -991,13 +1036,18 @@ func cli_resolve(edge: u32) -> u32 {
     while child < cli_nodes && cli_string(cli_names[child]) != name { child = child + 1 }
     cli_dep[edge] = child
     if child < cli_nodes {
-        if cli_dep_version[edge].size != 0 && (cli_string(cli_dep_dir[edge]) != cli_string(cli_dirs[child]) || cli_string(cli_dep_version[edge]) != cli_string(cli_expected_version[child])) { return 5011 }
+        if cli_dep_version[edge].size != 0 || cli_expected_version[child].size != 0 {
+            if cli_string(cli_dep_dir[edge]) != cli_string(cli_dirs[child]) ||
+               cli_string(cli_dep_version[edge]) != cli_string(cli_expected_version[child]) { return 5011 }
+        }
         return PKG_OK
     }
     if cli_dep_dir[edge].size == 0 { return 5003 }
     if child >= PKG_MAX_NODES { return PKG_ERR_OVERFLOW }
     cli_expected_module[child] = cli_dep_module[edge]
     cli_expected_version[child] = cli_dep_version[edge]
+    cli_external[child] = cli_dep_version[edge].size == 0
+    cli_scope[child] = cli_parent[edge]
     return cli_add_node(cli_dep_dir[edge], cli_dep_name[edge])
 }
 
@@ -1025,6 +1075,9 @@ func cli_graph(allow: u64, limited: bool) -> u32 {
                 if rc != PKG_OK { return rc }
                 let parent: u32 = cli_parent[j]
                 cli_uses[parent] = cli_uses[parent] | cli_uses[id]
+                if cli_denied[parent].path.size == 0 {
+                    cli_denied[parent] = cli_denied[id]
+                }
             }
             j = j + 1
         }
@@ -1038,7 +1091,7 @@ func cli_graph(allow: u64, limited: bool) -> u32 {
 
 // Read actual uses rows, skipping comments and quoted literals. Unknown
 // capabilities retain a bit so an explicit ceiling cannot silently drop them.
-func cli_source_caps(src: []u8) -> u64 {
+func cli_source_caps(id: u32, path: str, src: []u8) -> u64 {
     var mask: u64 = 0
     let n: u32 = src.len as u32
     var i: u32 = 0
@@ -1065,6 +1118,19 @@ func cli_source_caps(src: []u8) -> u64 {
                     if bit == 0 {
                         bit = PKG_CAP_UNKNOWN
                         if sema_span_starts_with(src, start, i, "/unsafe") { bit = PKG_CAP_UNSAFE_ALL }
+                    }
+                    if cli_root_limited && cli_denied[id].path.size == 0 &&
+                        pkg_check_ceiling_masks(bit,cli_root_allow,true,false) != PKG_OK {
+                        // Scratch paths can be overwritten on the next file.
+                        // A full text arena must still produce the original error.
+                        let mark = cli_used
+                        let file = cli_store(path,"","")
+                        let use_name = cli_store(str.from_bytes(src[start..i]),"","")
+                        if file.size > 0 && use_name.size > 0 {
+                            cli_denied[id] = CliDenied.{path:file,capability:use_name,offset:start}
+                        } else {
+                            cli_used = mark
+                        }
                     }
                     mask = mask | bit
                     i = asi_skip_ws_comments(src, i)
@@ -1256,6 +1322,14 @@ func cli_policy_budget(src: []u8,ai: u32) -> bool {
     return !walk_overflow
 }
 
+// Standalone compiler populates this from its embedded table at startup.
+// When checking or running kudac directly, it stays empty and callers fall back
+// to reading kuda.gtsv3raw from disk.
+var cli_embedded_grammar: []u8
+func cli_builtin_grammar() -> []u8 {
+    return cli_embedded_grammar
+}
+
 func cli_audit_unit(lock: []u8,raw: []u8) -> u32 {
     let blob = cli_builtin_grammar()
     if blob.len == 0 || gtsv3_load(blob) != 0 { return PKG_ERR_TAMPER }
@@ -1334,7 +1408,7 @@ func cli_read_source(id: u32, dir: str, file: str, hash: str,lock: []u8) -> !u32
         return PKG_OK
     }
     let size = cli_file_size(path)?
-    if !PackageFits(path,size,false) { return PKG_ERR_OVERFLOW }
+    if !PackageFits(path,size,PACKAGE_MAX as usize,false) { return PKG_ERR_OVERFLOW }
     arena source(1572864) {
         let data: []u8 = fs.read_file(source, path)?
         if hash.len > 0 {
@@ -1345,14 +1419,19 @@ func cli_read_source(id: u32, dir: str, file: str, hash: str,lock: []u8) -> !u32
             // Keep digest drift fatal, but report a change in authority
             // or a lost contract before a generic content mismatch.
             if cli_digest(data,hash) != PKG_OK { cli_policy_drift = true }
-            else if cli_track_lock && !cli_match_source(path) { return PKG_ERR_TAMPER }
+            else if cli_native_graph {
+                // Record the validated bytes before loading imports. A changed
+                // or unlisted source must not enter the native compilation.
+                cli_used = mark+path.len
+                if !cli_track_source(path,data) { return PKG_ERR_OVERFLOW }
+            } else if cli_track_lock && !cli_match_source(path) { return PKG_ERR_TAMPER }
         } else if cli_track_lock {
             // Preserve the path past the scratch space used by cli_join.
             cli_used = mark+path.len
             if !cli_track_source(path,data) { return PKG_ERR_OVERFLOW }
         }
         cli_seen[id] = true
-        cli_uses[id] = cli_uses[id] | cli_source_caps(data)
+        cli_uses[id] = cli_uses[id] | cli_source_caps(id,path,data)
     }
     return PKG_OK
 }
@@ -1445,7 +1524,6 @@ func cli_files(id: u32, manifest: []u8, lock: []u8) -> !u32 uses /fs:ro, /io/std
     if sub.len == 0 { return PKG_ERR_OVERFLOW }
     if fs.exists(sub) { dir = sub }
     if lock.len > 0 { return cli_locked(id,dir,manifest,lock)? }
-    if cli_root_scanned { return PKG_OK }
     // Drivers without directory enumeration use conventional entry points.
     let named: str = cli_join(cli_string(cli_names[id]), ".kd", "")
     if named.len == 0 { return PKG_ERR_OVERFLOW }
@@ -1462,7 +1540,12 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
     var edge: u32 = 0
     var allow: u64 = 0
     var limited = false
-    if cli_indexed { edge = cli_edges }
+    if cli_native_graph {
+        cli_root_manifest = cli_store(path,"","")
+        if cli_root_manifest.size == 0 { return PKG_ERR_OVERFLOW }
+        if cli_track_lock != (lock.len != 0) { return PKG_ERR_TAMPER }
+        if cli_track_lock { module_snapshot(PKG_MAX_NODES,lock) }
+    }
     while id < cli_nodes || edge < cli_edges {
         if id == cli_nodes {
             let rc: u32 = cli_resolve(edge)
@@ -1473,6 +1556,13 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
         var file: str = path
         if id > 0 { file = cli_join(cli_string(cli_dirs[id]), "kuda.toml", "") }
         if !fs.exists(file) {
+            // Only an explicit local path dependency may omit its manifest.
+            // Its directory and source declarations are checked by the loader.
+            if cli_native_graph && cli_external[id] && file != "" && lock.len == 0 && fs.exists(cli_string(cli_dirs[id])) {
+                cli_manifestless[id] = true
+                id = id + 1
+                continue
+            }
             eprintln("{}: missing manifest {}", cli_program(), file)
             if id != 0 { return 5003 }
             return PKG_ERR_PARSE
@@ -1481,19 +1571,19 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
             let raw: []u8 = fs.read_file(manifest, file)?
             let m: ManifestSummary = pkg_parse_manifest(raw)
             if !m.ok { return m.err_code }
-            if (cli_indexed || cli_preparing) && !module_unchanged(id,raw) { return PKG_ERR_TAMPER }
-            if !cli_indexed {
-                let rc: u32 = cli_dependencies(id, raw, m)
-                if rc != PKG_OK { return rc }
-            }
+            if cli_native_graph { module_snapshot(id,raw) }
+            let rc: u32 = cli_dependencies(id, raw, m)
+            if rc != PKG_OK { return rc }
             if id == 0 {
                 allow = m.caps_mask
                 limited = m.has_ceiling
+                cli_root_allow = allow
+                cli_root_limited = limited
                 if !cli_silent {
                     println("package={} deps={} members={} targets={}", cli_string(cli_names[id]), m.dep_count, m.member_count, m.target_count)
                 }
             }
-            if !cli_preparing && cli_names[id].size > 0 {
+            if cli_names[id].size > 0 && (!cli_native_graph || lock.len > 0) {
                 let status: u32 = cli_files(id, raw, lock)?
                 if status != PKG_OK { return status }
                 if !cli_seen[id] && (id > 0 || limited) {
@@ -1504,12 +1594,23 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
         }
         id = id + 1
     }
-    if cli_track_lock && !cli_preparing {
+    if cli_native_graph { return PKG_OK }
+    if cli_track_lock {
         for i in 0..cli_locked_count {
             if !cli_locked_seen[i] { return PKG_ERR_TAMPER }
         }
     }
     return cli_graph(allow, limited)
+}
+
+func cli_graph_error(rc: u32) uses /io/stderr:wo {
+    cli_package_error = rc
+    let denied = cli_denied[0]
+    if rc == 4202 && denied.path.size > 0 {
+        eprintln("{} at byte {}: KD4202 {} is outside the root capability allowlist",cli_string(denied.path),denied.offset,cli_string(denied.capability))
+        return
+    }
+    eprintln("KD{} {}",rc,pkg_error_text(rc))
 }
 
 func cli_pkg(raw_path: str) -> !i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
@@ -1526,10 +1627,8 @@ func cli_pkg(raw_path: str) -> !i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     while cut > 0 && path[cut - 1] != 47u8 { cut = cut - 1 }
     var dir: str = "./"
     if cut > 0 { dir = str.slice(path, 0, cut) }
-    if !cli_indexed {
-        let root: u32 = cli_add_node(cli_store(dir, "", ""), CliSpan.{size:0})
-        if root != PKG_OK { return 2 }
-    }
+    let root: u32 = cli_add_node(cli_store(dir, "", ""), CliSpan.{size:0})
+    if root != PKG_OK { return 2 }
     let sibling: str = cli_join(dir, "kuda.lock", "")
     var rc: u32 = PKG_OK
     if fs.exists(sibling) {
@@ -1545,8 +1644,7 @@ func cli_pkg(raw_path: str) -> !i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
         rc = cli_load_packages(path, str.as_bytes(""))?
     }
     if rc != PKG_OK {
-        cli_package_error = rc
-        eprintln("KD{} package check failed", rc)
+        cli_graph_error(rc)
         return 1
     }
     return 0

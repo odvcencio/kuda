@@ -57,12 +57,16 @@ func value(want: usize) -> usize {
 // to the argument block. A block is copied after the last argument.
 func keepArgument(f: usize, j: usize, t: usize, ready: usize, close: usize) -> Argument {
     if stacked { return Argument.{ ty:t, off:spill() } }
-    let want = formal[f*16+j].ty
-    if j < funcs[f].args && formal[f*16+j].reg != 0 { return keepScalar(t,want,close) }
-    if ready != 0 && j < funcs[f].args && !block(want) {
-        coerce(t,want)
-        storeAt(ready-formal[f*16+j].offset,want)
-        return Argument.{ ty:t, stored:true }
+    // Generic inference may still be collecting types. Read the
+    // packed parameter span only once a concrete routine is known.
+    if f != 0 && j < funcs[f].args {
+        let param = formal[funcs[f].firstArg+j]
+        if param.reg != 0 { return keepScalar(t,param.ty,close) }
+        if ready != 0 && !block(param.ty) {
+            coerce(t,param.ty)
+            storeAt(ready-param.offset,param.ty)
+            return Argument.{ ty:t, stored:true }
+        }
     }
     if pend.kind == Number || direct(pend) || ((pend.kind == Memory || pend.kind == Passed) && pend.ty == 0 && !usesRax(pend)) {
         let p = pend
@@ -77,8 +81,8 @@ func emitCall(f: usize, args: []Argument, ready: usize) -> usize {
     if p == 0 && (stacked || funcs[f].size != 0) { p = slot(funcs[f].size) }
     if !stacked { loadArguments(f,args) }
     for j in 0..args.len {
-        if args[j].stored || formal[f*16+j].reg != 0 { continue }
-        let param = formal[f*16+j]
+        if args[j].stored || formal[funcs[f].firstArg+j].reg != 0 { continue }
+        let param = formal[funcs[f].firstArg+j]
         if args[j].kept { drop(); pend = args[j].op; place = false }
         else { reload(args[j].off) }
         coerce(args[j].ty,param.ty)
@@ -131,7 +135,7 @@ func invoke(called: usize, receiver: usize) -> usize {
     if !stacked && funcs[f].size != 0 { ready = slot(funcs[f].size) }
     let close = tokens[pos].mate
     if receiver != 0 {
-        let recv = formal[f*16].ty
+        let recv = formal[funcs[f].firstArg].ty
         if receiver == recv || readsSlice(receiver,recv) { loadValue(recv) }
         else { receiverOf(d,recv,receiver,name) }
         givenReceiver(name,recv)
@@ -143,9 +147,9 @@ func invoke(called: usize, receiver: usize) -> usize {
     while !take(")") {
         if n == funcs[f].args { wrongCount(d,name) }
         let at = pos
-        let t = value(formal[f*16+n].ty)
-        requireType(t,formal[f*16+n].ty,at)
-        givenAway(at,pos,formal[f*16+n].ty)
+        let t = value(formal[funcs[f].firstArg+n].ty)
+        requireType(t,formal[funcs[f].firstArg+n].ty,at)
+        givenAway(at,pos,formal[funcs[f].firstArg+n].ty)
         args[n] = keepArgument(f,n,t,ready,close)
         n = n+1
         if !take(",") && !is(")") { syntax() }
@@ -246,7 +250,7 @@ func console(fd: usize, newline: bool) -> usize {
         }
         pos = rest
     }
-    if is(",") { problem("KD2006 wrong number of arguments: the text has fewer {} fields") }
+    if take(",") && !is(")") { problem("KD2006 wrong number of arguments: the text has fewer {} fields") }
     need(")")
     if newline {
         literal(b"\n")
@@ -301,14 +305,98 @@ func atomicCall(op: str) -> usize {
     }
     return I64
 }
-func builtin(group: str, name: str) -> usize {
+func mathHelper(name: str, t: usize, at: usize) -> str {
+    if t == F64 { return join("math_",name,"_f64") }
+    if t == F32 { return join("math_",name,"_f32") }
+    if integer(t) && t != Bool && (name == "abs" || name == "min" || name == "max") {
+        if signed(t) { return join("math_",name,"_i64") }
+        return join("math_",name,"_u64")
+    }
+    errorAt(at,join("KD2015 wrong argument type for math.",name,join(": ",typeName(t),"")))
+    return ""
+}
+func mathRuntimeCall(name: str) -> usize {
+    let nameTok = pos-1
+    let two = name == "min" || name == "max" || name == "hypot"
+    let close = tokens[pos].mate
+    need("(")
+    let firstAt = pos
+    let t = value(0)
+    if name == "sqrt" {
+        if t != F32 && t != F64 { errorAt(firstAt,join("KD2015 wrong argument type for math.sqrt: ",typeName(t),"")) }
+        need(")")
+        if arm64 {
+            armFloatIn(t)
+            if t == F64 { arm(0x1e61c000) } else { arm(0x1e21c000) }
+            armFloatOut(t)
+        } else {
+            fpIn(t)
+            if t == F64 { raw(b"\xf2\x0f\x51\xc0") } else { raw(b"\xf3\x0f\x51\xc0") }
+            fpOut(t)
+        }
+        place = false
+        return t
+    }
+    if name == "abs" && !signed(t) && integer(t) && t != Bool {
+        need(")")
+        place = false
+        return t
+    }
+    let helper = mathHelper(name,t,firstAt)
+    let d = lookup(systemNS,helper)
+    if d == 0 { unknownBuiltin("math",name) }
+    let f = instance(d,noTypes)
+    var passTy = t
+    if integer(t) && t != I64 && t != U64 {
+        if signed(t) { passTy = I64 } else { passTy = U64 }
+        loadValue(t)
+        convert(t,passTy)
+    }
+    var args: [2]Argument
+    args[0] = keepArgument(f,0,passTy,0,close)
+    var n: usize = 1
+    if two {
+        need(",")
+        let secondAt = pos
+        let t2 = value(t)
+        requireType(t2,t,secondAt)
+        var pass2 = t2
+        if pass2 != passTy {
+            loadValue(t2)
+            convert(t2,passTy)
+            pass2 = passTy
+        }
+        args[1] = keepArgument(f,1,pass2,0,close)
+        n = 2
+    }
+    take(",")
+    need(")")
+    callToken = nameTok
+    let res = emitCall(f,args[0..n],0)
+    callToken = 0
+    if integer(t) && res != t {
+        loadValue(res)
+        narrow(t)
+        place = false
+        return t
+    }
+    return res
+}
+func builtin(group: str, name: str, want: usize) -> usize {
     if testing && group == "verify" && name == "invariant" { return invariant() }
     checkOperation(group,name)
     if group == "net" { unsupported("net",pos-3); return netCall(name) }
+    if group == "math" && (name == "abs" || name == "min" || name == "max" || name == "sin" || name == "cos" || name == "hypot") {
+        return mathRuntimeCall(name)
+    }
     if group == "math" && (name == "f32_bits" || name == "f64_bits" || name == "f32_from_bits" || name == "f64_from_bits") {
         need("(")
         let number = tokens[pos].kind == 2 || is("(")
-        let t = value(0)
+        var argumentType = F64
+        if name == "f32_bits" { argumentType = F32 }
+        if name == "f32_from_bits" { argumentType = U32 }
+        if name == "f64_from_bits" { argumentType = U64 }
+        let t = value(argumentType)
         need(")")
         if name == "f32_bits" && t == F32 { return U32 }
         if name == "f64_bits" && t == F64 { return U64 }
@@ -317,6 +405,7 @@ func builtin(group: str, name: str) -> usize {
         if number { errorAt(pos-1,join("a number without a type as the argument of math.",name," (write its type, as in 1u64)")) }
         errorAt(pos-1,join("KD2015 wrong argument type for math.",name,join(": ",typeName(t),"")))
     }
+    if group == "math" { return mathCall(name,want,false) }
     if group == "atomic" { return atomicCall(name) }
     if group == "str" && (name == "as_bytes" || name == "from_bytes") {
         need("(")
