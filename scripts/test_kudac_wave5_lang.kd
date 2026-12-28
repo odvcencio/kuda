@@ -1,0 +1,170 @@
+#!/usr/bin/env -S kuda run
+
+// Wave 5 language and runtime parity regression suite.
+// Usage: kuda run scripts/test_kudac_wave5_lang.kd -- <path-to-kuda>
+
+var pool: [1048576]u8
+var used: usize
+var output: [65536]u8
+var outputSize: usize
+var compiler: str
+var folder: str
+var passed: usize
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a { pool[start + i] = c }
+    for i, c in b { pool[start + a.len + i] = c }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str { return cat(folder, cat("/", name)) }
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+
+func text() -> str { return output[0..outputSize].as_str() }
+
+func contains(s: str, part: str) -> bool {
+    var i: usize = 0
+    while i + part.len <= s.len {
+        if s[i..i + part.len].as_str() == part { return true }
+        i = i + 1
+    }
+    return false
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func expectRun(name: str, source: str, wantRc: i32) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("t.kd")
+    let bin = path("t.elf")
+    fs.unlink(bin)
+    if !save(src, source) {
+        eprintln("FAIL {}: write failed", name)
+        failed = failed + 1
+        return
+    }
+    let buildArgs: [5]str = ["build", "-o", bin, src, "--no-cache"]
+    let brc = run(compiler, buildArgs[0..4])
+    if brc != 0 {
+        eprintln("FAIL {}: build rc={}: {}", name, brc, text())
+        failed = failed + 1
+        return
+    }
+    let empty: [0]str = []
+    let rrc = run(bin, empty[..])
+    if rrc != wantRc {
+        eprintln("FAIL {}: run rc={}, want {} (out={})", name, rrc, wantRc, text())
+        failed = failed + 1
+        return
+    }
+    passed = passed + 1
+}
+
+func expectFail(name: str, source: str, code: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("t.kd")
+    let bin = path("t.elf")
+    fs.unlink(bin)
+    if !save(src, source) {
+        eprintln("FAIL {}: write failed", name)
+        failed = failed + 1
+        return
+    }
+    let buildArgs: [4]str = ["build", "-o", bin, src]
+    let brc = run(compiler, buildArgs[..])
+    if brc == 0 || !contains(text(), code) {
+        eprintln("FAIL {}: expected {} failure, got rc={} out={}", name, code, brc, text())
+        failed = failed + 1
+        return
+    }
+    passed = passed + 1
+}
+
+func testImportAliases() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let dir = path("aliaspkg")
+    let sub = cat(dir, "/sub/inner")
+    let mk = fs.mkdir_all(sub)
+    if mk.err != 0 {
+        eprintln("FAIL import aliases: mkdir {}", mk.err)
+        failed = failed + 1
+        return
+    }
+    let libSrc = "pkg inner\nfunc Answer() -> i32 { return 42 }\nstruct Pair { x: i32, y: i32 }\n"
+    let dottedMain = "pkg app\nimport std.math as m\nfunc main() -> i32 {\n    if !m.IsFiniteF64(1.0) { return 1 }\n    return 0\n}\n"
+    let quotedMain = "pkg app\nimport \"app/sub/inner\" as q\nfunc main() -> i32 {\n    let p = q.Pair.{ x: 20, y: 22 }\n    if q.Answer() != p.x + p.y { return 1 }\n    return 0\n}\n"
+    if !save(cat(sub, "/inner.kd"), libSrc) { failed = failed + 1; return }
+    if !save(cat(dir, "/kuda.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n") { failed = failed + 1; return }
+    let bin = path("alias.elf")
+    if !save(cat(dir, "/main.kd"), dottedMain) { failed = failed + 1; return }
+    let b1: [4]str = ["build", "-o", bin, cat(dir, "/main.kd")]
+    var rc = run(compiler, b1[..])
+    if rc != 0 { eprintln("FAIL dotted alias build: {}", text()); failed = failed + 1; return }
+    let empty: [0]str = []
+    if run(bin, empty[..]) != 0 { eprintln("FAIL dotted alias run"); failed = failed + 1; return }
+    passed = passed + 1
+
+    if !save(cat(dir, "/main.kd"), quotedMain) { failed = failed + 1; return }
+    rc = run(compiler, b1[..])
+    if rc != 0 { eprintln("FAIL quoted alias build: {}", text()); failed = failed + 1; return }
+    if run(bin, empty[..]) != 0 { eprintln("FAIL quoted alias run"); failed = failed + 1; return }
+    passed = passed + 1
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_wave5_lang.kd -- <kuda>")
+        return 2
+    }
+    compiler = os.argv(1)
+    folder = cat("/tmp/kuda-w5-lang-", "work")
+    let _ = fs.mkdir_all(folder)
+
+    // 1. Untyped & slice-context array literals
+    expectRun("untyped array i64", "pkg app\nfunc main() -> i32 {\n let a = [10, 20, 30,]\n if a.len != 3 { return 1 }\n if a[0] + a[1] + a[2] != 60 { return 2 }\n return 0\n}\n", 0)
+    expectRun("untyped array f64", "pkg app\nfunc main() -> i32 {\n let pi = 3.14\n let a = [-pi, 0.0, pi]\n if a.len != 3 || a[0] >= 0.0 || a[2] <= 0.0 { return 1 }\n return 0\n}\n", 0)
+    expectRun("untyped array struct", "pkg app\nstruct P { x: i32, y: i32 }\nfunc main() -> i32 {\n let ps = [P.{x: 1, y: 2}, P.{x: 3, y: 4}]\n if ps[1].x + ps[1].y != 7 { return 1 }\n return 0\n}\n", 0)
+    expectRun("slice literal arg", "pkg app\nfunc sum(xs: []i32) -> i32 {\n var s: i32 = 0\n for i in 0..xs.len { s = s + xs[i] }\n return s\n}\nfunc main() -> i32 {\n if sum([1, 2, 3, 4]) != 10 { return 1 }\n if sum([]) != 0 { return 2 }\n return 0\n}\n", 0)
+    expectFail("empty untyped array", "pkg app\nfunc main() -> i32 { let a = []\n return 0 }\n", "KD2503")
+    expectFail("fixed array wrong count", "pkg app\nfunc main() -> i32 { let a: [3]i32 = [1, 2]\n return a[0] }\n", "KD2015")
+
+    // 2. .unwrap_or on Optional & Result with short-circuit evaluation
+    expectRun("unwrap_or opt i32", "pkg app\nvar hits: i32\nfunc fallback() -> i32 { hits = hits + 1\n return 99 }\nfunc get(ok: bool) -> ?i32 { if ok { return some(7) }\n return none }\nfunc main() -> i32 {\n if get(true).unwrap_or(fallback()) != 7 { return 1 }\n if hits != 0 { return 2 }\n if get(false).unwrap_or(fallback()) != 99 { return 3 }\n if hits != 1 { return 4 }\n return 0\n}\n", 0)
+    expectRun("unwrap_or opt str", "pkg app\nfunc get(ok: bool) -> ?str { if ok { return some(\"yes\") }\n return none }\nfunc main() -> i32 {\n if get(true).unwrap_or(\"no\") != \"yes\" { return 1 }\n if get(false).unwrap_or(\"no\") != \"no\" { return 2 }\n return 0\n}\n", 0)
+    expectRun("unwrap_or result", "pkg app\nvar hits: i32\nfunc fallback() -> i32 { hits = hits + 1\n return 42 }\nfunc get(ok: bool) -> !i32 { if ok { return 5 }\n fail 9 }\nfunc main() -> i32 {\n if get(true).unwrap_or(fallback()) != 5 { return 1 }\n if hits != 0 { return 2 }\n if get(false).unwrap_or(fallback()) != 42 { return 3 }\n if hits != 1 { return 4 }\n return 0\n}\n", 0)
+    expectRun("unwrap_or result str", "pkg app\nfunc get(ok: bool) -> !str { if ok { return \"ok\" }\n fail 3 }\nfunc main() -> i32 {\n if get(true).unwrap_or(\"fb\") != \"ok\" { return 1 }\n if get(false).unwrap_or(\"fb\") != \"fb\" { return 2 }\n return 0\n}\n", 0)
+
+    // 3. math.* intrinsics (f64, f32, signed & unsigned ints)
+    expectRun("math abs/min/max/sqrt", "pkg app\nfunc main() -> i32 {\n if math.abs(-7.5) != 7.5 { return 1 }\n if math.abs(-3.25f32) != 3.25f32 { return 2 }\n if math.abs(-42i64) != 42i64 { return 3 }\n if math.abs(-12i32) != 12i32 { return 4 }\n if math.abs(9u32) != 9u32 { return 5 }\n if math.min(3, 5) != 3 || math.max(3, 5) != 5 { return 6 }\n if math.min(-5i32, 2i32) != -5i32 || math.max(-5i32, 2i32) != 2i32 { return 7 }\n if math.min(8u64, 2u64) != 2u64 || math.max(8u64, 2u64) != 8u64 { return 8 }\n if math.min(2.5, -1.5) != -1.5 || math.max(2.5, -1.5) != 2.5 { return 9 }\n if math.min(2.5f32, -1.5f32) != -1.5f32 || math.max(2.5f32, -1.5f32) != 2.5f32 { return 10 }\n if math.sqrt(9.0) != 3.0 { return 11 }\n if math.sqrt(16.0f32) != 4.0f32 { return 12 }\n return 0\n}\n", 0)
+    expectRun("math floor/ceil/round", "pkg app\nfunc main() -> i32 {\n if math.floor(2.9) != 2.0 || math.floor(-2.1) != -3.0 { return 1 }\n if math.floor(-0.5) != -1.0 || math.floor(0.5) != 0.0 { return 2 }\n if math.ceil(2.1) != 3.0 || math.ceil(-2.9) != -2.0 { return 3 }\n if math.round(1.5) != 2.0 || math.round(-1.5) != -2.0 { return 4 }\n if math.round(0.49999999999999994) != 0.0 { return 5 }\n if math.round(0.5) != 1.0 || math.round(-0.5) != -1.0 { return 6 }\n if math.floor(2.9f32) != 2.0f32 || math.ceil(2.1f32) != 3.0f32 || math.round(-1.5f32) != -2.0f32 { return 7 }\n return 0\n}\n", 0)
+    expectRun("math sin/cos/hypot", "pkg app\nfunc main() -> i32 {\n let pi = 3.141592653589793\n if math.sin(0.0) != 0.0 || math.cos(0.0) != 1.0 { return 1 }\n if math.abs(math.sin(pi / 2.0) - 1.0) > 1.0e-12 { return 2 }\n if math.abs(math.cos(pi) + 1.0) > 1.0e-12 { return 3 }\n if math.abs(math.sin(10000000.0) * math.sin(10000000.0) + math.cos(10000000.0) * math.cos(10000000.0) - 1.0) > 1.0e-12 { return 4 }\n if math.abs(math.sin(0.5f32) as f64 - math.sin(0.5)) > 1.0e-6 { return 5 }\n if math.abs(math.hypot(3.0, 4.0) - 5.0) > 1.0e-12 { return 6 }\n if math.abs(math.hypot(3.0f32, 4.0f32) - 5.0f32) > 1.0e-6f32 { return 7 }\n return 0\n}\n", 0)
+
+    // 4. str.split_line & str.index_of
+    expectRun("str split_line & index_of", "pkg app\nfunc main() -> i32 {\n let s = \"alpha\\nbeta\\r\\ngamma\"\n if str.split_line(s, 0) != \"alpha\" { return 1 }\n if str.split_line(s, 6) != \"beta\" { return 2 }\n if str.split_line(s, 12) != \"gamma\" { return 3 }\n if str.split_line(s, 99) != \"\" { return 4 }\n if str.index_of(\"delta-and\", \"and\") != 6 { return 5 }\n if str.index_of(\"delta-and\", \"xyz\") != -1 { return 6 }\n if str.index_of(\"abc\", \"\") != 0 { return 7 }\n if str.index_of(\"a\", \"abc\") != -1 { return 8 }\n return 0\n}\n", 0)
+
+    // 5. @offsetof
+    expectRun("offsetof", "pkg app\nstruct Header { magic: u32, flags: u8, pad_field: u32, id: u64 }\nfunc main() -> i32 {\n if @offsetof(Header, magic) != 0 { return 1 }\n if @offsetof(Header, flags) != 4 { return 2 }\n if @offsetof(Header, pad_field) != 8 { return 3 }\n if @offsetof(Header, id) != 16 { return 4 }\n return 0\n}\n", 0)
+
+    // 6. Computed constant initializers
+    expectRun("computed consts", "pkg app\nconst A: usize = 16KiB * 2\nconst B: usize = 1 << 5\nconst C: usize = (A / 1024) + (B & 0xff) - 4\nconst D: i64 = -(3 * 4) + 20\nconst E: usize = (~0u64) & 0xff\nconst F: Duration = 5s + 250ms\nfunc main() -> i32 {\n if A != 32768 { return 1 }\n if B != 32 { return 2 }\n if C != 60 { return 3 }\n if D != 8 { return 4 }\n if E != 255 { return 5 }\n if F / 250ms != 21 { return 6 }\n return 0\n}\n", 0)
+
+    // 7. cancel.token / cancel.trigger / cancel.is_cancelled
+    expectRun("cancel tokens", "pkg app\nfunc main() -> i32 {\n let t1 = cancel.token()\n let t2 = cancel.token()\n if t1 == 0 || t2 == 0 || t1 == t2 { return 1 }\n if cancel.is_cancelled(t1) || cancel.is_cancelled(t2) { return 2 }\n cancel.trigger(t1)\n if !cancel.is_cancelled(t1) || cancel.is_cancelled(t2) { return 3 }\n if cancel.is_cancelled(0) { return 4 }\n return 0\n}\n", 0)
+
+    // 8. Import aliases (dotted & quoted)
+    testImportAliases()
+
+    println("wave5_lang: {} passed, {} failed", passed, failed)
+    if failed != 0 { return 1 }
+    return 0
+}
