@@ -1210,7 +1210,6 @@ func sema_sym_count() -> u32 {
 
 // The same bounded pass runs in check, verify and the package compiler.
 // Retain spans into the parsed source so names compare without allocation.
-const SAFETY_MAX: u64 = 18446744073709551615u64
 var safety_arena_sym: u32
 var safety_par_sym: u32
 var safety_var_sym: u32
@@ -1219,46 +1218,10 @@ var safety_unary_sym: u32
 var safety_has_arena: bool
 var safety_arena_limit: u64
 var safety_thread_limit: u64
-var safety_amount_valid: bool
 var safety_arena_before: [2048]u64
 var safety_local_before: [2048]usize
 var safety_bindings: [2048]ChildSpan
 var safety_bound: usize
-
-// Parse budget literals without allowing a wrapped product to pass a limit.
-func safety_amount(src: []u8, token: ChildSpan) -> u64 {
-    safety_amount_valid = false
-    var p = token.st
-    var base = 10u64
-    if token.en > p+2 && ast_src_eq(src,p,p+2,"0x") { base = 16u64; p = p+2 }
-    var value = 0u64
-    var digits = 0u32
-    while p < token.en {
-        let c = src[p]
-        if c == 95 { p = p+1; continue }
-        var v = 16u64
-        if c >= 48 && c <= 57 { v = (c-48) as u64 }
-        else if c >= 97 && c <= 102 { v = (c-87) as u64 }
-        else if c >= 65 && c <= 70 { v = (c-55) as u64 }
-        if v >= base { break }
-        if value > (SAFETY_MAX-v)/base { return 0 }
-        value = value*base+v
-        digits = digits+1
-        p = p+1
-    }
-    if digits == 0 { return 0 }
-    let suffix = src[p..token.en].as_str()
-    var scale = 1u64
-    if suffix == "KiB" { scale = 1024u64 }
-    else if suffix == "MiB" { scale = 1048576u64 }
-    else if suffix == "GiB" { scale = 1073741824u64 }
-    else if suffix != "" && suffix != "B" && suffix != "usize" && suffix != "isize" &&
-            suffix != "u8" && suffix != "u16" && suffix != "u32" && suffix != "u64" &&
-            suffix != "i8" && suffix != "i16" && suffix != "i32" && suffix != "i64" { return 0 }
-    if value > SAFETY_MAX/scale { return 0 }
-    safety_amount_valid = true
-    return value*scale
-}
 
 func safety_budget(src: []u8, di: u32) {
     safety_has_arena = false
@@ -1462,7 +1425,6 @@ func safety_function(src: []u8, di: u32, nd: u32, off: u32) {
 // hides list nodes, so count only immediate named children of a call.
 var sema_formals: [4096]u32
 var sema_mutable: [4096]u64
-var sema_call_spans: [256]ChildSpan
 var sema_members: [1024]ChildSpan
 
 func sema_signature(src: []u8, di: u32) {
@@ -1488,45 +1450,16 @@ func sema_signature(src: []u8, di: u32) {
 }
 
 func sema_call_children() -> usize {
-    var sp: usize = 1
-    var n: usize = 0
-    sema_stk_nd[0] = walk_node() as u32
-    sema_stk_off[0] = g_ast_stk_off[walk_depth]
-    while sp > 0 {
-        sp = sp-1
-        let nd = sema_stk_nd[sp]
-        let i = nd as usize
-        let sym = cst_sym[i] as u32
-        if sym == g_sym_comment { continue }
-        let flags = cst_flags[i] as u32
-        var off = sema_stk_off[sp]
-        if i != walk_node() && (flags & GTSV3_NODE_VISIBLE) != 0 {
-            if (flags & (GTSV3_NODE_NAMED | GTSV3_NODE_KEYWORD)) != 0 {
-                if n == sema_call_spans.len { g_sema_overflow = true; return 0 }
-                let start = off+cst_pad[i]
-                sema_call_spans[n] = ChildSpan.{ sym: sym, st: start, en: start+cst_size[i] }
-                n = n+1
-            }
-            continue
-        }
-        let size = cst_kids_len[i] as usize
-        if sp+size > sema_stk_nd.len { g_sema_overflow = true; return 0 }
-        for j in 0..size {
-            let ch = cst_kids[(cst_kids_start[i] as usize)+j]
-            sema_stk_nd[sp+size-1-j] = ch
-            sema_stk_off[sp+size-1-j] = off
-            off = off+cst_pad[ch]+cst_size[ch]
-        }
-        sp = sp+size
-    }
-    return n
+    let count = ast_call_children()
+    if ast_arg_overflow { g_sema_overflow = true }
+    return count
 }
 
 func sema_check_call(src: []u8, di: u32) {
     let n = sema_call_children()
     if n == 0 { return }
     sema_handle_call(src,di,n)
-    let name = sema_call_spans[0]
+    let name = ast_call_spans[0]
     if name.sym != g_sym_identifier { return }
     let callee = sema_lookup(src,SEMA_NS_VALUE,name.st,name.en)
     if sema_local_call(src,name) { return }
@@ -1548,7 +1481,7 @@ func sema_check_call(src: []u8, di: u32) {
     // Reject repeated direct borrows when one requires exclusive access.
     // More complex projections still need storage-identity analysis.
     for i in 1..n {
-        let arg = sema_call_spans[i]
+        let arg = ast_call_spans[i]
         var address = arg.st
         var writable = false
         if src[address] == 38 {
@@ -1559,7 +1492,7 @@ func sema_check_call(src: []u8, di: u32) {
             }
         } else if arg.sym != g_sym_identifier || sema_mutable[target] == 0 { continue }
         for j in 1..i {
-            let other = sema_call_spans[j]
+            let other = ast_call_spans[j]
             if src[other.st] == 38 && src[arg.st] == 38 {
                 var prev = asi_skip_ws_comments(src,other.st+1)
                 var exclusive = writable
@@ -1666,7 +1599,7 @@ func sema_decl_rules(src: []u8, di: u32) {
 func sema_vector_type(src: []u8, di: u32) {
     let count = sema_call_children()
     if count == 0 { return }
-    let name = sema_call_spans[0]
+    let name = ast_call_spans[0]
     let vec = ast_src_eq(src,name.st,name.en,"Vec")
     if (vec && count != 3) || (!vec && count != 2) {
         sema_push_diag(2410,SEMA_SEV_ERROR,name.st,di)
@@ -1674,7 +1607,7 @@ func sema_vector_type(src: []u8, di: u32) {
     }
     var width: u64 = 1
     if vec {
-        let el = sema_call_spans[1]
+        let el = ast_call_spans[1]
         let ty = src[el.st..el.en].as_str()
         if ty == "u16" || ty == "i16" { width = 2 }
         else if ty == "u32" || ty == "i32" || ty == "f32" { width = 4 }
@@ -1684,7 +1617,7 @@ func sema_vector_type(src: []u8, di: u32) {
             return
         }
     }
-    let last = sema_call_spans[count-1]
+    let last = ast_call_spans[count-1]
     let lanes = safety_amount(src,last)
     if !safety_amount_valid || lanes < 2 || lanes > 64 || (lanes & (lanes-1)) != 0 || width*lanes > 64 {
         sema_push_diag(2410,SEMA_SEV_ERROR,last.st,di)
@@ -2209,7 +2142,7 @@ func sema_attenuates(src: []u8, a: u32, b: u32) -> bool {
 
 func sema_handle_call(src: []u8, di: u32, n: usize) {
     if n == 0 { return }
-    let name = sema_call_spans[0]
+    let name = ast_call_spans[0]
     let s = src[name.st..name.en].as_str()
     let initializer = name.st == sema_initial.st && sema_initial.en > name.en
     if initializer {
@@ -2226,7 +2159,7 @@ func sema_handle_call(src: []u8, di: u32, n: usize) {
     var verb: u32 = 0
     if close || revoke || delegate {
         if n != 2 { return }
-        key = sema_call_spans[1]
+        key = ast_call_spans[1]
         if src[key.st] == 38 { key.st = asi_skip_ws_comments(src,key.st+1) }
     } else if name.sym == g_ssym_field_expr && sema_bound_count > 0 {
         var p = name.st
@@ -2296,9 +2229,9 @@ struct FlowValue {
     owner: u32,
     shape: u32,
     params: u32,
-    iter: bool,
     state: FlowWord,
     result: u32,
+    iter: bool,
     moved: bool,
 }
 struct FlowLocal {
@@ -3406,7 +3339,6 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
 
 // Local proofs are limited to a simple divisor in the next return.
 // No intervening assignment, aliasing call or shadow can invalidate it.
-var fl_guarded: [131072]bool
 var fl_risk: [4096]u32
 var fl_incoming: [4096]u32
 var fl_caller: [8192]u32
@@ -3612,7 +3544,6 @@ var fl_prim: u32
 var fl_bool: u32
 var fl_float: u32
 var fl_ref: u32
-var fl_ref_field: [131072]bool
 var fl_cast: u32
 var fl_array: u32
 var fl_array_type: u32

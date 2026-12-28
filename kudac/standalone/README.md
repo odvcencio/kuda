@@ -121,8 +121,9 @@ every runtime will invoke a destructor.
 For `@no_panic`, the checker follows direct calls within the package.
 It accepts a division by a nonzero literal or a simple return immediately
 after a guard that exits for a zero divisor. More complex proofs and
-indirect calls remain incomplete. The verifier retains the concrete
-counterexample when one exists.
+indirect calls remain incomplete. The verifier reports a concrete
+division counterexample once when it identifies the same operation.
+The checker and build still reject that operation with `KD3204`.
 
 Use `check` to test a declaration or an expression and `verify` to test
 the same program for concrete counterexamples. For instance, a velocity
