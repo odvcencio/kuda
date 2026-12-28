@@ -49,5 +49,16 @@ typed errors, so inside a module:
 - do not write `?T ! E`: use a variant such as `Missing`,
 - do not return a slice from inside a `match` on a typed result.
 
+`std.collections` has more programs for its generic structs, traits and const
+parameters. For a change in this module:
+
+- `u64` and `usize` are one type in the shipped compiler. Two `impl` blocks for
+  them must have the same methods.
+- Write a float of 2^63 or more as a product, and convert a float of that size to
+  `u64` in two steps, as `StringBufAppendF64` does. The shipped compiler gets the
+  literal and the conversion wrong.
+- Add a call of each new public function to `scripts/test_kudac_collections.kd`.
+  Its expected text is the output of the Go compiler.
+
 Put a `test` block for each variant in the module, and one program per module in
 `scripts/test_kudac_stdlib.kd`.

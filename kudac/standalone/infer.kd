@@ -8,13 +8,15 @@ pkg main
 var expected: usize
 var nextParam: usize
 
-func addParameter(at: usize) {
+// The declaration of the parameter starts at token from.
+func addParameter(at: usize, from: usize) {
     for i in 0..nparam {
         if tokens[typeParam[i]].word == tokens[at].word { return }
     }
     if nparam == typeParam.len { errorAt(at,"a function with more than four type parameters") }
     typeParam[nparam] = at
     binding[nparam] = 0
+    countOf[nparam] = countType(from)
     nparam = nparam+1
 }
 // A name in a receiver such as `b: &Box<T>` is a parameter if the list after
@@ -29,8 +31,8 @@ func receiverParameter(d: usize, owner: usize, index: usize, at: usize) -> bool 
         }
         return false
     }
-    let list = decls[owner].start
-    return decls[owner].kind == Record && list != 0 && index < 2 && tokens[list+index*2].word == tokens[at].word
+    let p = recordParameter(owner,index)
+    return p != 0 && tokens[parameterName(p)].word == tokens[at].word
 }
 // List the type parameters of declaration d without type arguments. Those of
 // the receiver come first, in the order in which the receiver names them.
@@ -44,11 +46,11 @@ func typeNames(d: usize) {
         need(":")
         if take("&") || take("*") { take("mut") }
         if tokens[pos+1].word == "<" {
-            let owner = lookup(decls[d].ns,word())
+            let owner = arity(lookup(decls[d].ns,word()),argumentCount(pos+1))
             pos = pos+2
             var index: usize = 0
             while tokens[pos].kind == 1 && (tokens[pos+1].word == "," || tokens[pos+1].word == ">") {
-                if receiverParameter(d,owner,index,pos) { addParameter(pos) }
+                if receiverParameter(d,owner,index,pos) { addParameter(pos,recordParameter(owner,index)) }
                 index = index+1
                 pos = pos+2
             }
@@ -57,9 +59,8 @@ func typeNames(d: usize) {
     pos = decls[d].start
     if take("<") {
         while !take(">") {
-            addParameter(pos)
-            ident()
-            take(",")
+            addParameter(parameterName(pos),pos)
+            passParameter()
         }
     }
     pos = saved
@@ -119,8 +120,9 @@ func infer(t: usize) -> bool {
     }
     if take("[") {
         if !take("]") {
-            pos = pos+1
-            need("]")
+            // A parameter that is the whole length takes the length of t.
+            if tokens[pos].kind == 1 && tokens[pos+1].word == "]" && types[t].kind == Array { bindName(word(),countFor(types[t].length)) }
+            pos = tokens[pos-1].mate+1
             return infer(elementOf(Array,t)) && (t == 0 || types[t].kind == Array)
         }
         take("mut")
@@ -135,25 +137,39 @@ func infer(t: usize) -> bool {
         return same && (t == 0 || types[t].kind == Channel)
     }
     let name = ident()
+    if bindName(name,unspanned(t)) { return true }
+    if primitive(name) != 0 { return true }
+    let named = qualified(namespace,name)
+    if !is("<") { return true }
+    let d = arity(named,argumentCount(pos))
+    pos = pos+1
+    var same = t == 0 || (types[t].kind == Record && types[t].decl == d)
+    var part: usize = 0
+    if same { part = genericFirst[t] }
+    if !inferArgument(d,0,part) { same = false }
+    if take(",") {
+        part = 0
+        if same { part = genericSecond[t] }
+        if !inferArgument(d,1,part) { same = false }
+    }
+    closeTypes()
+    return same
+}
+func bindName(name: str, t: usize) -> bool {
     for i in 0..nparam {
         if name != tokens[typeParam[i]].word { continue }
         if binding[i] == 0 { binding[i] = t }
         return true
     }
-    if primitive(name) != 0 { return true }
-    let d = qualified(namespace,name)
-    if !take("<") { return true }
-    var same = t == 0 || (types[t].kind == Record && types[t].decl == d)
-    var part: usize = 0
-    if same { part = genericFirst[t] }
-    if !infer(part) { same = false }
-    if take(",") {
-        part = 0
-        if same { part = genericSecond[t] }
-        if !infer(part) { same = false }
-    }
-    closeTypes()
-    return same
+    return false
+}
+// Match argument index of a type of struct d against t. The caller compares
+// the numbers when it reads the type.
+func inferArgument(d: usize, index: usize, t: usize) -> bool {
+    if countType(recordParameter(d,index)) == 0 { return infer(t) }
+    if tokens[pos].kind == 1 { bindName(word(),t) }
+    passCount()
+    return true
 }
 func unresolved(from: usize, to: usize) -> usize {
     for i in from..to {
@@ -240,6 +256,7 @@ func inferCall(d: usize, receiver: usize, goal: usize) -> usize {
         if parameterRef(p) && types[receiver].kind != Ref {
             let writes = parameterWrites(p)
             if writes { changing(d,name) }
+            lendResult(receiver)
             actual = refType(receiver,writes)
         }
         let recv = parameterType(d,p,actual,found,name)
@@ -252,6 +269,8 @@ func inferCall(d: usize, receiver: usize, goal: usize) -> usize {
     var list = decls[d].start
     while tokens[list].word != "(" { list = list+1 }
     var p = list+1
+    // In an impl block the list starts with the receiver.
+    if list == decls[d].receiver { p = nextParam }
     if numbering() && decls[d].ns == systemNS { numbered(d) }
     need("(")
     while !take(")") {
@@ -277,11 +296,28 @@ func inferCall(d: usize, receiver: usize, goal: usize) -> usize {
     }
     if tokens[p].word != ")" { wrongCount(d,name) }
     bindResult(d,list,goal,found,name)
+    if tokens[decls[d].start].word == "<" { checkArguments(d,found,name) }
     if f == 0 { f = instance(d,found) }
     callToken = name
     let t = emitCall(f,args[0..n],ready)
     callToken = 0
     return t
+}
+// The bounds and the numbers of the parameters that the list of function d
+// declares. Those of the receiver belong to its struct.
+func checkArguments(d: usize, found: []usize, at: usize) {
+    let ns = namespace
+    var args: [4]usize
+    var n: usize = 0
+    enterTypes(d,found)
+    var p = decls[d].start+1
+    while tokens[p].word != ">" {
+        for i in 0..nparam { if tokens[typeParam[i]].word == tokens[parameterName(p)].word { args[n] = binding[i] } }
+        n = n+1
+        p = nextParameter(p)
+    }
+    leaveTypes(ns)
+    checkBounds(decls[d].start+1,decls[d].ns,args[0..n],at)
 }
 func parameterRef(p: usize) -> bool {
     var i = p
@@ -312,7 +348,7 @@ func receives(d: usize, t: usize) -> bool {
     }
     if same {
         let recv = readType()
-        same = recv == t || types[recv].elem == t || readsSlice(t,recv)
+        same = recv == t || (types[recv].kind == Ref && types[recv].elem == t) || readsSlice(t,recv)
     }
     leaveTypes(ns)
     pos = saved
@@ -336,6 +372,8 @@ func specialized(d: usize, t: usize) -> usize {
     return recv
 }
 func methodError(t: usize, name: str) {
+    let needed = traitWith(name)
+    if needed != 0 && missing(t,needed) != 0 { unmet(t,missing(t,needed),pos-1) }
     for i in 1..ndecl+1 {
         if decls[i].receiver == 0 || tokens[decls[i].name].word != name || (types[t].kind != Record && types[t].kind != View) { continue }
         let other = specialized(i,t)
@@ -362,6 +400,7 @@ func writeType(t: usize) {
     if k == Result { appendText("!"); writeType(types[t].elem); return }
     if k == Array { appendText("["); appendNumber(types[t].length); appendText("]"); writeType(types[t].elem); return }
     if k == Channel { appendText("chan<"); writeType(types[t].elem); appendText(">"); return }
+    if k == Count { appendNumber(types[t].length); return }
     if k == Record || k == Enum {
         let d = types[t].decl
         if decls[d].ns != namespace {
