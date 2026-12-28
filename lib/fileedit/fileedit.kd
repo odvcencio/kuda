@@ -1,0 +1,118 @@
+// Publish an edit to one existing regular file in a trusted directory.
+// Keep the original open for reading only. The final rename replaces
+// the directory entry, with the runtime's private mode on the new file.
+// Callers must serialize writers. Rechecking bytes detects external
+// changes up to the final check, but cannot lock an unrelated editor.
+pkg fileedit
+
+import std.text
+
+const Saved: u32 = 0
+
+const Conflict: u32 = 1
+
+const Failed: u32 = 2
+
+const SyncFailed: u32 = 3
+
+// Compare in bounded blocks so checking a long file requires no allocation
+// or live file mapping. Missing, short and unreadable inputs never match.
+func Matches(path: str, expected: []u8) -> bool uses /fs:ro {
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 {
+        return false
+    }
+    defer fs.close(fd)
+    let bad = 0xffffffffffffffffu64
+    if (fs.fsize(fd) ?? bad) != expected.len as u64 {
+        return false
+    }
+    var buf: [16384]u8
+    var pos = 0usize
+    while pos < expected.len {
+        var size = expected.len - pos
+        if size > buf.len {
+            size = buf.len
+        }
+        let n = fs.pread(fd, pos as u64, buf[..size]) ?? 0usize
+        if n == 0 || n > size || !text.Equal(buf[..n], expected[pos..pos + n]) {
+            return false
+        }
+        pos += n
+    }
+    return (fs.fsize(fd) ?? bad) == expected.len as u64
+}
+
+func stage(path: str, data: []u8) -> bool uses /fs:rw {
+    if fs.exists(path) {
+        return false
+    }
+    let fd = fs.open_rw(path) ?? -1i32
+    if fd < 0 {
+        return false
+    }
+    defer fs.close(fd)
+    if (fs.fsize(fd) ?? 1u64) != 0 {
+        return false
+    }
+    if data.len > 0 && (fs.pwrite(fd, 0u64, data) ?? 0usize) != data.len {
+        return false
+    }
+    let flushed = fs.fsync(fd)
+    return flushed.err == 0
+}
+
+// Conflict and Failed leave the destination unchanged. SyncFailed means
+// the rename succeeded but the directory flush failed. A failure between
+// staging and rename can leave a private sibling for manual recovery.
+func Replace(path: str, expected: []u8, replacement: []u8) -> u32 uses /fs:rw, /clock:ro {
+    if path.len == 0 || path.len >= 4096 || path.ends_with("/") {
+        return Failed
+    }
+    var base = 0usize
+    for i in 0..path.len {
+        if path[i] == 0 {
+            return Failed
+        }
+        if path[i] == 47 {
+            base = i + 1
+        }
+    }
+    if !Matches(path, expected) {
+        return Conflict
+    }
+    if text.Equal(expected, replacement) {
+        return Saved
+    }
+    var name: [4096]u8
+    let prefix = text.Put(name[..], 0, path.bytes()[..base])
+    let at = text.Put(name[..], prefix, b".kuda-edit-")
+    if at > name.len - 32 {
+        return Failed
+    }
+    let w = text.FmtHexU64(clock.wall_ns() as u64, name[at..])
+    let m = text.FmtHexU64(clock.mono_ns() as u64, name[at + w..])
+    if w == 0 || m == 0 {
+        return Failed
+    }
+    let temp = name[..at + w + m].as_str()
+    if !stage(temp, replacement) || !Matches(temp, replacement) {
+        return Failed
+    }
+    if !Matches(path, expected) {
+        return Conflict
+    }
+    let renamed = fs.rename(temp, path)
+    if renamed.err != 0 {
+        return Failed
+    }
+    var parent = "."
+    if base != 0 {
+        parent = str.slice(path, 0, base)
+    }
+    let synced = fs.sync_dir(parent)
+    if synced.err != 0 {
+        return SyncFailed
+    }
+    return Saved
+}
