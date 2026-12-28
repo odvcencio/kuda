@@ -5,9 +5,10 @@ func line(s: str) uses /io/stdout:wo { println("{}", s) }
 
 // Keep the original expert order, including the final shared-expert
 // addition. Issue four independent loads before the dependent FMAs.
-func experts() uses /io/stdout:wo {
+func experts(batch: bool) uses /io/stdout:wo {
+    if batch { line("    .visible .entry kd_expert_sum4_batch(") }
+    else { line("    .visible .entry kd_expert_sum4(") }
     line("""
-        .visible .entry kd_expert_sum4(
             .param .u64 X, .param .u64 COEF, .param .u64 Y, .param .u64 BIAS,
             .param .u32 WIDTH, .param .u32 COUNT)
         .maxntid 32, 1, 1
@@ -28,6 +29,22 @@ func experts() uses /io/stdout:wo {
             ld.param.u64 %c, [COEF];
             ld.param.u64 %y, [Y];
             ld.param.u64 %b, [BIAS];
+    """)
+    if batch {
+        line("""
+            mov.u32 %j, %ctaid.y;
+            mul.lo.u32 %j, %j, %n;
+            mad.wide.u32 %y, %j, 4, %y;
+            setp.ne.u64 %test, %b, 0;
+            @%test mad.wide.u32 %b, %j, 4, %b;
+            mov.u32 %j, %ctaid.y;
+            mul.lo.u32 %j, %j, %k;
+            mad.wide.u32 %c, %j, 4, %c;
+            mul.lo.u32 %j, %j, %n;
+            mad.wide.u32 %x, %j, 4, %x;
+        """)
+    }
+    line("""
             mad.wide.u32 %x, %i, 4, %x;
             mad.wide.u32 %y, %i, 4, %y;
             mul.wide.u32 %step, %n, 4;
@@ -663,8 +680,9 @@ func q4_mapped_words() uses /io/stdout:wo {
 // Pair a row in the first half with its partner in the second half.
 // Mode bit 0 selects signed cache slots. Bit 1 folds gate/up into SwiGLU.
 // Explicit rounding keeps the group-64 dot identical to the CUDA row order.
-func q4_expert(mapped: bool) uses /io/stdout:wo {
+func q4_expert(mapped: bool, batch: bool) uses /io/stdout:wo {
     if mapped { line("    .visible .entry kd_expert_q4_mapped(") }
+    else if batch { line("    .visible .entry kd_expert_q4_batch(") }
     else { line("    .visible .entry kd_expert_q4(") }
     line("""
             .param .u64 BANK, .param .u64 INPUT, .param .u64 OUTPUT,
@@ -719,7 +737,21 @@ func q4_expert(mapped: bool) uses /io/stdout:wo {
             mad.wide.u32 %wb, %offset, 4, %wa;
             shr.u32 %offset, %offset, 3;
             mad.wide.u32 %sb, %offset, 4, %sa;
-            mul.wide.u32 %off, %slot, %step;
+    """)
+    if batch {
+        // STEP is the top-k count for fused gate/up. Down still
+        // consumes one activation vector per route.
+        line("""
+            setp.eq.u32 %test, %step, 0;
+            @%test ret;
+            @%gate div.u32 %tmp, %slot, %step;
+            @%gate mul.wide.u32 %off, %tmp, %cols;
+            @!%gate mul.wide.u32 %off, %slot, %step;
+        """)
+    } else {
+        line("        mul.wide.u32 %off, %slot, %step;")
+    }
+    line("""
             shl.b64 %off, %off, 2;
             add.u64 %x, %x, %off;
             mov.f32 %a, 0f00000000;
@@ -811,18 +843,307 @@ func q4_expert(mapped: bool) uses /io/stdout:wo {
     """)
 }
 
+// One CTA owns a global circular LRU for the duration of one layer.
+// Each packed link holds two 16-bit indices. The extra index is the
+// sentinel, with next = oldest and prev = newest. Empty slots start at
+// the front of the list. Only lane zero mutates links and plans fills.
+func paged_cache() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_q4_page_plan(
+            .param .u64 STATE, .param .u64 ROUTES, .param .u64 SLOTS, .param .u64 FILLS,
+            .param .u32 CAPACITY, .param .u32 LAYER, .param .u32 EXPERTS,
+            .param .u32 COUNT, .param .u32 TOPK, .param .u32 RESET)
+        .reqntid 256, 1, 1
+        {
+            .shared .align 4 .b8 links[32772];
+            .shared .align 4 .b8 lookup[1024];
+            .shared .align 4 .b8 route[2048];
+            .reg .u64 %state, %tags, %ids, %out, %fills, %ptr, %tagp;
+            .reg .u32 %thread, %i, %n, %layer, %experts, %count, %top, %reset;
+            .reg .u32 %key, %id, %slot, %link, %prev, %next, %last, %p, %q, %t;
+            .reg .u32 %root, %start, %end, %pass, %nf, %addr, %base, %table, %req;
+            .reg .pred %a;
+            ld.param.u64 %state, [STATE];
+            ld.param.u64 %ids, [ROUTES];
+            ld.param.u64 %out, [SLOTS];
+            ld.param.u64 %fills, [FILLS];
+            ld.param.u32 %n, [CAPACITY];
+            ld.param.u32 %layer, [LAYER];
+            ld.param.u32 %experts, [EXPERTS];
+            ld.param.u32 %count, [COUNT];
+            ld.param.u32 %top, [TOPK];
+            ld.param.u32 %reset, [RESET];
+            mov.u32 %thread, %tid.x;
+            mov.u32 %i, %ctaid.x;
+            mov.u32 %p, %ctaid.y;
+            mov.u32 %q, %ctaid.z;
+            or.b32 %i, %i, %p;
+            or.b32 %i, %i, %q;
+            setp.ne.u32 %a, %i, 0;
+            @%a ret;
+            // Uniform bounds checks before any shared-memory accesses.
+            setp.eq.u32 %a, %top, 0;
+            @%a bra INVALID;
+            rem.u32 %t, %count, %top;
+            setp.ne.u32 %a, %t, 0;
+            @%a bra INVALID;
+            setp.eq.u32 %a, %count, 0;
+            @%a bra INVALID;
+            setp.gt.u32 %a, %count, 512;
+            @%a bra INVALID;
+            setp.gt.u32 %a, %count, %n;
+            @%a bra INVALID;
+            setp.gt.u32 %a, %n, 8192;
+            @%a bra INVALID;
+            setp.gt.u32 %a, %layer, 65534;
+            @%a bra INVALID;
+            setp.gt.u32 %a, %experts, 256;
+            @%a bra INVALID;
+            mov.u32 %base, links;
+            mov.u32 %table, lookup;
+            mov.u32 %req, route;
+            mad.lo.u32 %root, %n, 4, %base;
+            mad.wide.u32 %tags, %n, 4, %state;
+            add.u64 %tags, %tags, 4;
+            mad.lo.u32 %p, %thread, 4, %table;
+            mov.u32 %t, 0xffffffff;
+            st.shared.u32 [%p], %t;
+            mov.u32 %i, %thread;
+        LOAD_ROUTES:
+            setp.ge.u32 %a, %i, %count;
+            @%a bra INIT;
+            mad.wide.u32 %ptr, %i, 4, %ids;
+            ld.global.u32 %id, [%ptr];
+            mad.lo.u32 %p, %i, 4, %req;
+            st.shared.u32 [%p], %id;
+            add.u32 %i, %i, 256;
+            bra LOAD_ROUTES;
+        INIT:
+            bar.sync 0;
+            mov.u32 %i, %thread;
+        LOAD_LIST:
+            setp.gt.u32 %a, %i, %n;
+            @%a bra PLAN;
+            mad.wide.u32 %ptr, %i, 4, %state;
+            mad.wide.u32 %tagp, %i, 4, %tags;
+            setp.eq.u32 %a, %reset, 0;
+            @%a bra RESTORE;
+            sub.u32 %prev, %i, 1;
+            setp.eq.u32 %a, %i, 0;
+            @%a mov.u32 %prev, %n;
+            add.u32 %next, %i, 1;
+            setp.eq.u32 %a, %i, %n;
+            @%a mov.u32 %next, 0;
+            shl.b32 %link, %prev, 16;
+            or.b32 %link, %link, %next;
+            mov.u32 %key, 0xffffffff;
+            @!%a st.global.u32 [%tagp], %key;
+            bra LINK;
+        RESTORE:
+            ld.global.u32 %link, [%ptr];
+            setp.eq.u32 %a, %i, %n;
+            @%a bra LINK;
+            ld.global.u32 %key, [%tagp];
+            shr.u32 %t, %key, 16;
+            setp.ne.u32 %a, %t, %layer;
+            @%a bra LINK;
+            and.b32 %id, %key, 255;
+            mad.lo.u32 %p, %id, 4, %table;
+            st.shared.u32 [%p], %i;
+        LINK:
+            mad.lo.u32 %p, %i, 4, %base;
+            st.shared.u32 [%p], %link;
+            add.u32 %i, %i, 256;
+            bra LOAD_LIST;
+        PLAN:
+            bar.sync 0;
+            setp.ne.u32 %a, %thread, 0;
+            @%a bra SAVE;
+            mov.u32 %start, 0;
+            mov.u32 %nf, 0;
+        TOKEN:
+            add.u32 %end, %start, %top;
+            mov.u32 %pass, 0;
+        REPLAY:
+            mov.u32 %i, %start;
+        SELECT:
+            mad.lo.u32 %p, %i, 4, %req;
+            ld.shared.u32 %id, [%p];
+            setp.ge.u32 %a, %id, %experts;
+            @%a bra BAD_ID;
+            mad.lo.u32 %addr, %id, 4, %table;
+            ld.shared.u32 %slot, [%addr];
+            setp.lt.u32 %a, %slot, %n;
+            @%a bra TOUCH;
+            // Protect every existing member of this token before a miss.
+            setp.eq.u32 %a, %pass, 0;
+            @%a bra ADVANCE;
+            ld.shared.u16 %slot, [%root];
+            mad.wide.u32 %tagp, %slot, 4, %tags;
+            ld.global.u32 %key, [%tagp];
+            shr.u32 %t, %key, 16;
+            setp.eq.u32 %a, %t, %layer;
+            and.b32 %p, %key, 255;
+            mad.lo.u32 %p, %p, 4, %table;
+            mov.u32 %t, 0xffffffff;
+            @%a st.shared.u32 [%p], %t;
+            shl.b32 %key, %layer, 16;
+            or.b32 %key, %key, %id;
+            st.global.u32 [%tagp], %key;
+            st.shared.u32 [%addr], %slot;
+            shl.b32 %t, %slot, 16;
+            or.b32 %t, %t, %id;
+            add.u32 %nf, %nf, 1;
+            mad.wide.u32 %ptr, %nf, 4, %fills;
+            st.global.u32 [%ptr], %t;
+        TOUCH:
+            mad.lo.u32 %p, %slot, 4, %base;
+            ld.shared.u32 %link, [%p];
+            ld.shared.u16 %last, [%root+2];
+            setp.eq.u32 %a, %last, %slot;
+            @%a bra EMIT;
+            and.b32 %next, %link, 65535;
+            shr.u32 %prev, %link, 16;
+            mad.lo.u32 %q, %prev, 4, %base;
+            st.shared.u16 [%q], %next;
+            mad.lo.u32 %q, %next, 4, %base;
+            st.shared.u16 [%q+2], %prev;
+            mad.lo.u32 %q, %last, 4, %base;
+            st.shared.u16 [%q], %slot;
+            st.shared.u16 [%root+2], %slot;
+            shl.b32 %link, %last, 16;
+            or.b32 %link, %link, %n;
+            st.shared.u32 [%p], %link;
+        EMIT:
+            setp.eq.u32 %a, %pass, 0;
+            @%a bra ADVANCE;
+            mad.wide.u32 %ptr, %i, 4, %out;
+            st.global.u32 [%ptr], %slot;
+        ADVANCE:
+            add.u32 %i, %i, 1;
+            setp.lt.u32 %a, %i, %end;
+            @%a bra SELECT;
+            add.u32 %pass, %pass, 1;
+            setp.eq.u32 %a, %pass, 1;
+            @%a bra REPLAY;
+            mov.u32 %start, %end;
+            setp.lt.u32 %a, %start, %count;
+            @%a bra TOKEN;
+            bra DONE;
+        BAD_ID:
+            mov.u32 %nf, 0xffffffff;
+        DONE:
+            st.global.u32 [%fills], %nf;
+        SAVE:
+            bar.sync 0;
+            mov.u32 %i, %thread;
+        STORE_LIST:
+            setp.gt.u32 %a, %i, %n;
+            @%a ret;
+            mad.lo.u32 %p, %i, 4, %base;
+            ld.shared.u32 %link, [%p];
+            mad.wide.u32 %ptr, %i, 4, %state;
+            st.global.u32 [%ptr], %link;
+            add.u32 %i, %i, 256;
+            bra STORE_LIST;
+        INVALID:
+            setp.ne.u32 %a, %thread, 0;
+            @%a ret;
+            mov.u32 %t, 0xffffffff;
+            st.global.u32 [%fills], %t;
+            ret;
+        }
+    """)
+}
+
+// The 2048-column BF16 router splits the dot product across four warps.
+// Preserve the lane-local FMA order and the two pairwise warp sums.
+func router2048() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_router_bf16_2048(
+            .param .u64 W, .param .u64 X, .param .u64 Y,
+            .param .u32 EXPERTS, .param .u32 TOKENS)
+        .reqntid 128, 1, 1
+        {
+            .shared .align 16 .b8 warp_sums[16];
+            .reg .u64 %w, %x, %y;
+            .reg .u32 %t, %i, %j, %n, %p, %k, %v, %a<4>;
+            .reg .pred %skip;
+            .reg .f32 %b<8>, %f, %sum, %part<4>;
+            mov.u32 %i, %ctaid.x;
+            mov.u32 %j, %ctaid.y;
+            mov.u32 %t, %tid.x;
+            ld.param.u32 %n, [EXPERTS];
+            ld.param.u32 %k, [TOKENS];
+            setp.ge.u32 %skip, %i, %n;
+            @%skip ret;
+            setp.ge.u32 %skip, %j, %k;
+            @%skip ret;
+            ld.param.u64 %w, [W];
+            ld.param.u64 %x, [X];
+            ld.param.u64 %y, [Y];
+            mad.wide.u32 %w, %i, 4096, %w;
+            mad.wide.u32 %w, %t, 16, %w;
+            mad.wide.u32 %x, %j, 8192, %x;
+            mad.wide.u32 %x, %t, 32, %x;
+            mov.f32 %sum, 0f00000000;
+    """)
+    for chunk in 0..2 {
+        println("    ld.global.nc.v4.u32 {}%a0,%a1,%a2,%a3{}, [%w+{}];", "{", "}", chunk*2048)
+        println("    ld.global.v4.f32 {}%b0,%b1,%b2,%b3{}, [%x+{}];", "{", "}", chunk*4096)
+        println("    ld.global.v4.f32 {}%b4,%b5,%b6,%b7{}, [%x+{}];", "{", "}", chunk*4096+16)
+        for pair in 0..4 {
+            println("    shl.b32 %v, %a{}, 16;", pair)
+            line("    mov.b32 %f, %v;")
+            println("    fma.rn.f32 %sum, %f, %b{}, %sum;", pair*2)
+            println("    and.b32 %v, %a{}, 0xffff0000;", pair)
+            line("    mov.b32 %f, %v;")
+            println("    fma.rn.f32 %sum, %f, %b{}, %sum;", pair*2+1)
+        }
+    }
+    let offsets: [5]i32 = [16, 8, 4, 2, 1]
+    for s in 0..5 {
+        println("    shfl.sync.bfly.b32 %f, %sum, {}, 31, 0xffffffff;", offsets[s])
+        line("    add.rn.f32 %sum, %sum, %f;")
+    }
+    line("""
+            and.b32 %v, %t, 31;
+            setp.eq.u32 %skip, %v, 0;
+            shr.u32 %k, %t, 5;
+            mov.u32 %p, warp_sums;
+            mad.lo.u32 %k, %k, 4, %p;
+            @%skip st.shared.f32 [%k], %sum;
+            bar.sync 0;
+            setp.ne.u32 %skip, %t, 0;
+            @%skip ret;
+            ld.shared.v4.f32 {%part0,%part1,%part2,%part3}, [%p];
+            add.rn.f32 %part0, %part0, %part1;
+            add.rn.f32 %part2, %part2, %part3;
+            add.rn.f32 %sum, %part0, %part2;
+            mad.lo.u32 %i, %j, %n, %i;
+            mad.wide.u32 %y, %i, 4, %y;
+            st.global.f32 [%y], %sum;
+            ret;
+        }
+    """)
+}
+
 func main() -> i32 uses /io/stdout:wo {
     line(".version 6.4")
     line(".target sm_75")
     line(".address_size 64")
-    experts()
+    experts(false)
     tq3(false, false)
     tq3(true, false)
     hot_cache()
-    q4_expert(false)
-    q4_expert(true)
+    q4_expert(false, false)
+    q4_expert(true, false)
     tq3(false, true)
     codec()
     pool()
+    paged_cache()
+    q4_expert(false, true)
+    experts(true)
+    router2048()
     return 0
 }
