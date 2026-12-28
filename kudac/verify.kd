@@ -1450,7 +1450,7 @@ func vf_lane_count(src: []u8, n: u32) -> u64 {
     if fl_sym(n) == g_sym_identifier {
         shape = vf_declared_shape(src, n)
     }
-    if fl_vec(src, shape) {
+    if fl_vec(src, shape) || (fl_sym(shape) == g_ssym_generic_type && fl_text(src, lw_first[shape]) == "Mask") {
         return fl_vec_lanes(src, shape)
     }
     if fl_sym(shape) == g_vs_call_expr {
@@ -1523,78 +1523,99 @@ func vf_load_width(src: []u8, n: u32) -> u64 {
     return 0
 }
 
-// Only definite active lanes are evidence. Unknown masks, inactive tails
-// and dynamic gather indices are not counterexamples.
-func vf_active_width(src: []u8, mask: u32) -> u64 {
-    var value = mask
-    if fl_sym(value) == g_sym_identifier {
-        let i = vf_binding(src, value)
-        if i == vf_bindings {
-            return 0
-        }
+// Follow only an immutable, directly initialized vector. A mutable binding
+// can have changed by the time a memory operation reads it.
+func vf_constructor(src: []u8,n: u32) -> u32 {
+    var value = n
+    if fl_sym(n) == g_sym_identifier {
+        let i = vf_binding(src,n)
+        if i == vf_bindings || !vf_immutable[i] { return 0 }
         let decl = vf_binding_node[i]
-        if fl_sym(decl) != g_vs_var_spec || !vf_immutable[i] {
-            return 0
-        }
-        value = fl_after(src, decl, "=")
+        if fl_sym(decl) != g_vs_var_spec { return 0 }
+        value = fl_after(src,decl,"=")
     }
-    if fl_sym(value) != g_vs_call_expr {
-        return 0
-    }
-    let op = lw_first[value]
-    if fl_text(src, op) != "simd.make" {
-        return 0
-    }
-    var current = lw_next[lw_next[op]]
-    var highest = 0u64
-    var lanes = 0u64
-    while current != 0 && current != lw_last[value] {
-        if fl_text(src, current) != "," {
-            lanes += 1
-            if fl_text(src, current) == "true" {
-                highest = lanes
-            }
-        }
-        current = lw_next[current]
-    }
-    return highest
+    if fl_sym(value) != g_vs_call_expr { return 0 }
+    let op = fl_simd_name(src,value)
+    let name = fl_text(src,lw_first[value])
+    if op == "make" || op == "splat" || name == "vec4i" || name == "vec16u8" { return value }
+    return 0
 }
 
+// Expand a splat once. Unknown lanes remain zero (no syntax node).
+func vf_lane_nodes(src: []u8,n: u32,items: []mut u32,hint: usize) -> usize {
+    let call = vf_constructor(src,n)
+    if call == 0 { return 0 }
+    var arg = lw_next[lw_next[lw_first[call]]]
+    var count: usize = 0
+    while arg != 0 && arg != lw_last[call] {
+        if fl_text(src,arg) != "," {
+            if count == items.len { return 0 }
+            items[count] = arg
+            count = count+1
+        }
+        arg = lw_next[arg]
+    }
+    if count != 1 { return count }
+    var width = vf_lane_count(src,n) as usize
+    if width == 0 { width = hint }
+    if width == 0 { width = 2 }
+    if width > items.len { return 0 }
+    for i in 1..width { items[i] = items[0] }
+    return width
+}
+
+// Only definitely active lanes count. For indirect operations the mask and
+// the index must describe the same lane. A negative signed index traps too.
+func vf_masked_fault(src: []u8,mask: u32,idx: u32,indexed: bool,available: u64,width: usize) -> bool {
+    var active: [64]u32
+    var offsets: [64]u32
+    let count = vf_lane_nodes(src,mask,active[..],width)
+    if count == 0 { return false }
+    let start = vf_literal(src,idx)
+    if indexed { vf_lane_nodes(src,idx,offsets[..],count) }
+    for i in 0..count {
+        if fl_text(src,active[i]) != "true" { continue }
+        if available == 0 { return true }
+        if !indexed {
+            if i >= available || (start.is_some() && (start ?? 0u64) >= available-i) { return true }
+            continue
+        }
+        let lane = offsets[i]
+        if lane == 0 { continue }
+        if fl_sym(lane) == g_vs_unary_expr && fl_text(src,lw_first[lane]) == "-" {
+            let literal = lw_last[lane]
+            if !fl_text(src,literal).contains("u") && (vf_literal(src,literal) ?? 0u64) > 0 { return true }
+        } else if (vf_literal(src,lane) ?? 0u64) >= available { return true }
+    }
+    return false
+}
 func vf_vector_access(src: []u8, n: u32, at: u32) {
     let name = lw_first[n]
-    let op = fl_simd_name(src, n)
-    let masked = op == "load_masked" || op == "store_masked"
-    if !masked && op != "load" && op != "store" {
-        return
-    }
+    let op = fl_simd_name(src,n)
+    if !fl_simd_memory(op) { return }
     let data = lw_next[lw_next[name]]
-    let len = vf_storage_length(src, data)
-    if len.is_none() {
-        return
-    }
+    let len = vf_storage_length(src,data)
+    if len.is_none() { return }
     let available = len ?? 0u64
     let idx = lw_next[lw_next[data]]
-    var lanes = 0u64
-    if masked {
+    let indexed = op == "gather" || op == "scatter"
+    if indexed || op == "load_masked" || op == "store_masked" {
         var mask = lw_next[lw_next[idx]]
-        if op == "store_masked" {
-            mask = lw_next[lw_next[mask]]
-        }
-        lanes = vf_active_width(src, mask)
-        if lanes == 0 {
-            return
-        }
-    } else if op == "store" {
-        lanes = vf_lane_count(src, lw_next[lw_next[idx]])
-    } else {
-        lanes = vf_load_width(src, n)
+        if op == "store_masked" || op == "scatter" { mask = lw_next[lw_next[mask]] }
+        var width: u64 = 0
+        if indexed { width = vf_lane_count(src,idx) }
+        else if op == "store_masked" { width = vf_lane_count(src,lw_next[lw_next[idx]]) }
+        else { width = vf_load_width(src,n) }
+        if vf_masked_fault(src,mask,idx,indexed,available,width as usize) { vf_out_of_range(at) }
+        return
     }
+    var lanes = 0u64
+    if op == "store" { lanes = vf_lane_count(src,lw_next[lw_next[idx]]) }
+    else { lanes = vf_load_width(src,n) }
     // A vector has at least two lanes, even if we cannot recover its type.
-    if lanes == 0 {
-        lanes = 2
-    }
-    let offset = vf_literal(src, idx)
-    if available < lanes || (offset.is_some() && (offset ?? 0u64) > available - lanes) {
+    if lanes == 0 { lanes = 2 }
+    let offset = vf_literal(src,idx)
+    if available < lanes || (offset.is_some() && (offset ?? 0u64) > available-lanes) {
         vf_out_of_range(at)
     }
 }

@@ -451,10 +451,57 @@ func laneReduce(t: usize, op: str, a: usize, at: usize) -> usize {
 
 // Select lanes without evaluating either vector twice. The two vectors
 // have the same type. A nonzero mask lane picks the first.
+// Each mask lane occupies one byte. Load only the bytes in this block,
+// then duplicate each zero comparison to fill the corresponding element.
+// Set bits choose "no". This preserves every bit of floating-point data.
+func selectBlock(mask: usize, yes: usize, no: usize, out: usize, width: usize) {
+    addr(yes)
+    settle()
+    if arm64 { arm(0x3dc00000) } else { raw(b"\x0f\x10\x00") }
+    addr(no)
+    settle()
+    if arm64 { arm(0x3dc00001) } else { raw(b"\x0f\x10\x08") }
+    addr(mask)
+    settle()
+    if arm64 {
+        if width == 1 { arm(0x3dc00002) } // ldr q2, [x0]
+        if width == 2 { arm(0xfd400002) } // ldr d2, [x0]
+        if width == 4 { arm(0xbd400002) } // ldr s2, [x0]
+        if width == 8 { arm(0x7d400002) } // ldr h2, [x0]
+        arm(0x4e209842) // cmeq v2.16b, v2.16b, #0
+        if width >= 2 { arm(0x4e023842) } // zip1 v2.16b, v2.16b, v2.16b
+        if width >= 4 { arm(0x4e423842) } // zip1 v2.8h, v2.8h, v2.8h
+        if width == 8 { arm(0x4e823842) } // zip1 v2.4s, v2.4s, v2.4s
+        arm(0x6e601c22) // bsl v2.16b, v1.16b, v0.16b
+        target(out)
+        arm(0x3d8000e2)
+    } else {
+        if width == 1 { raw(b"\x0f\x10\x10") }
+        if width == 2 { raw(b"\xf3\x0f\x7e\x10") }
+        if width == 4 { raw(b"\x66\x0f\x6e\x10") }
+        if width == 8 { raw(b"\x0f\xb7\x00\x66\x0f\x6e\xd0") }
+        raw(b"\x66\x0f\xef\xdb\x66\x0f\x74\xd3") // pcmpeqb xmm2, zero
+        if width >= 2 { raw(b"\x66\x0f\x60\xd2") } // punpcklbw
+        if width >= 4 { raw(b"\x66\x0f\x61\xd2") } // punpcklwd
+        if width == 8 { raw(b"\x66\x0f\x62\xd2") } // punpckldq
+        // yes ^ ((yes ^ no) & mask)
+        raw(b"\x66\x0f\xef\xc8\x66\x0f\xdb\xca\x66\x0f\xef\xc1")
+        target(out)
+        raw(b"\x0f\x11\x07")
+    }
+}
+
 func chooseLanes(mask: usize, t: usize, yes: usize, no: usize) -> usize {
     let e = types[t].elem
     let w = types[e].size
     let out = slot(types[t].size)
+    if vectors && types[t].size >= 16 {
+        for i in 0..types[t].size / 16 {
+            let off = 16 * i
+            selectBlock(mask - off / w, yes - off, no - off, out - off, w)
+        }
+        return laneResult(t, out)
+    }
     for i in 0..types[t].length {
         laneRead(mask - i, Bool)
         test()
@@ -738,7 +785,11 @@ func laneMemory(name: str, want: usize, at: usize) -> usize {
     var maskType: usize = 0
     if masked {
         need(",")
-        maskType = value(0)
+        var shape = t
+        if indexed { shape = offsetType }
+        var expectedMask: usize = 0
+        if lanes(shape) { expectedMask = laneType(Bool,types[shape].length) }
+        maskType = value(expectedMask)
         mask = captureLanes(maskType)
         if !write {
             need(",")
