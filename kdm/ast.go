@@ -48,6 +48,7 @@ type ImportDecl struct {
 type ComponentDecl struct {
 	Pub       bool
 	Island    bool
+	Stream    bool
 	Name      string
 	Params    []Param
 	Uses      []ir.UsesRow

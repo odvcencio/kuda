@@ -84,6 +84,20 @@ func ResolveMDPPFilePath(baseFile, relPath string) (string, error) {
 	return filepath.Join(baseDir, cleaned), nil
 }
 
+// ReadEmbedFile safely resolves relPath relative to baseFile's directory and
+// reads the raw file bytes for compile-time @embed_bytes / @embed_str lowering.
+func ReadEmbedFile(baseFile, relPath string) ([]byte, error) {
+	full, err := ResolveMDPPFilePath(baseFile, relPath)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(full)
+	if err != nil {
+		return nil, fmt.Errorf("read embed file %q: %w", relPath, err)
+	}
+	return raw, nil
+}
+
 // RenderMDPPFile safely resolves relPath relative to baseFile, reads the file,
 // and renders it as HTML via RenderMDPP.
 func RenderMDPPFile(baseFile, relPath string, opts MDPPRenderOptions) ([]byte, error) {

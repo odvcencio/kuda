@@ -3096,19 +3096,23 @@ func (c *checker) checkExprWithDepth(e Expr, ctx *fnCheckCtx, expected ir.Type) 
 			ty = ir.PtrOf(ir.StructType(ex.TypeName), true)
 		case "bytes", "mdpp":
 			ty = ir.TySliceU8
-		case "mdpp_file":
-			baseFile := ""
-			if c.cf != nil && c.cf.File != nil {
+		case "mdpp_file", "embed_bytes", "embed_str":
+			baseFile := ex.SourceFile
+			if baseFile == "" && c.cf != nil && c.cf.File != nil {
 				baseFile = c.cf.File.Filename
 			}
 			full, perr := ResolveMDPPFilePath(baseFile, ex.StrVal)
 			if perr != nil {
 				c.errf(ex.Pos, "KD5003", "use a safe relative path inside the source directory", "%v", perr)
 			} else if _, serr := os.Stat(full); serr != nil {
-				c.errf(ex.Pos, "KD5003", "ensure the Markdown++ file exists relative to the compiling source file",
-					"mdpp_file %q: %v", ex.StrVal, serr)
+				c.errf(ex.Pos, "KD5003", "ensure the embedded file exists relative to the compiling source file",
+					"%s %q: %v", ex.Kind, ex.StrVal, serr)
 			}
-			ty = ir.TySliceU8
+			if ex.Kind == "embed_str" {
+				ty = ir.TyStr
+			} else {
+				ty = ir.TySliceU8
+			}
 		}
 	}
 

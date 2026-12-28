@@ -23,6 +23,7 @@ import (
 	"github.com/odvcencio/kuda/internal/embedded"
 	"github.com/odvcencio/kuda/internal/mathcall"
 	"github.com/odvcencio/kuda/ir"
+	"github.com/odvcencio/kuda/kdm"
 	"github.com/odvcencio/kuda/pkg"
 )
 
@@ -163,9 +164,29 @@ func LoadPath(targetPath string) (*overlay.Layer, *gts.Language, error) {
 		}
 		return root, lang, nil
 	}
+	_, manifestErr := os.Stat(filepath.Join(targetPath, pkg.DefaultManifestFile))
+	isProject := manifestErr == nil
 	err = filepath.WalkDir(targetPath, func(p string, d os.DirEntry, werr error) error {
-		if werr != nil || d.IsDir() || !strings.HasSuffix(p, ".kd") {
+		if werr != nil || d.IsDir() {
 			return werr
+		}
+		if isProject && strings.HasSuffix(p, ".kdm") {
+			raw, rerr := os.ReadFile(p)
+			if rerr != nil {
+				return rerr
+			}
+			lowered, lerr := kdm.EmitKD(p, raw)
+			if lerr != nil {
+				return lerr
+			}
+			rel, rerr := filepath.Rel(targetPath, p)
+			if rerr != nil {
+				rel = p
+			}
+			return root.Put(filepath.ToSlash(rel)+".kd", overlay.Document{Language: lang, Source: frontend.InsertSemicolons(lowered)})
+		}
+		if !strings.HasSuffix(p, ".kd") {
+			return nil
 		}
 		raw, rerr := os.ReadFile(p)
 		if rerr != nil {
@@ -236,7 +257,9 @@ func isFrontendParityDiagCode(code string) bool {
 
 func CheckPath(targetPath string) (*WorkspaceIndex, *CheckResult, error) {
 	var module string
+	var rootDir string
 	if info, err := os.Stat(targetPath); err == nil && info.IsDir() {
+		rootDir = targetPath
 		manifest, err := pkg.LoadManifest(filepath.Join(targetPath, pkg.DefaultManifestFile))
 		if err == nil {
 			module = manifest.Package.Name
@@ -248,7 +271,7 @@ func CheckPath(targetPath string) (*WorkspaceIndex, *CheckResult, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	idx, res, err := buildWorkspaceIndex(lang, layer, module)
+	idx, res, err := buildWorkspaceIndex(lang, layer, module, rootDir)
 	if err != nil {
 		layer.Close()
 		return nil, nil, err
@@ -257,10 +280,10 @@ func CheckPath(targetPath string) (*WorkspaceIndex, *CheckResult, error) {
 }
 
 func BuildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer) (*WorkspaceIndex, *CheckResult, error) {
-	return buildWorkspaceIndex(lang, layer, "")
+	return buildWorkspaceIndex(lang, layer, "", "")
 }
 
-func buildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer, module string) (*WorkspaceIndex, *CheckResult, error) {
+func buildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer, module, rootDir string) (*WorkspaceIndex, *CheckResult, error) {
 	if lang == nil {
 		var err error
 		lang, err = grammar.Language()
@@ -342,6 +365,7 @@ func buildWorkspaceIndex(lang *gts.Language, layer *overlay.Layer, module string
 			return nil, nil, units[i].err
 		}
 		fi := units[i].fi
+		fi.RootDir = rootDir
 		idx.Files[p] = fi
 		if len(units[i].sdiag) > 0 {
 			idx.DiagsByFile[p] = units[i].sdiag
@@ -1977,16 +2001,23 @@ func checkDecl(d *DeclHIR, fi *FileIndex, src []byte, resolveScope memberResolve
 		case ExprStr:
 			return "str"
 		case ExprBytes:
-			if e.Op == "mdpp_file" {
+			if e.Op == "mdpp_file" || e.Op == "embed_bytes" || e.Op == "embed_str" {
 				rel := strings.TrimSpace(e.Text)
 				if len(rel) >= 2 && rel[0] == '"' && rel[len(rel)-1] == '"' {
 					rel = rel[1 : len(rel)-1]
 				}
-				full, perr := frontend.ResolveMDPPFilePath(fi.Path, rel)
+				base := fi.Path
+				if fi.RootDir != "" && !filepath.IsAbs(base) {
+					base = filepath.Join(fi.RootDir, base)
+				}
+				full, perr := frontend.ResolveMDPPFilePath(base, rel)
 				if perr != nil {
 					emit("KD5003", e.Line, e.Col, perr.Error(), "use a safe relative path inside the source directory")
 				} else if _, serr := os.Stat(full); serr != nil {
-					emit("KD5003", e.Line, e.Col, fmt.Sprintf("mdpp_file %q: %v", rel, serr), "ensure the Markdown++ file exists relative to the compiling source file")
+					emit("KD5003", e.Line, e.Col, fmt.Sprintf("%s %q: %v", e.Op, rel, serr), "ensure the embedded file exists relative to the compiling source file")
+				}
+				if e.Op == "embed_str" {
+					return "str"
 				}
 				return "[]u8"
 			}

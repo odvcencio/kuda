@@ -57,14 +57,147 @@ func EmitKD(filename string, source []byte) ([]byte, error) {
 		if e.err != nil {
 			return nil, e.err
 		}
+		if c.Stream {
+			if e.streamSfx == "" {
+				e.streamSfx = "_" + p.Order[0]
+				e.emitStreamHelpers()
+			}
+			e.stream = true
+			e.line("func Stream%s(fd: i32, kdCSRF: []u8, kdSlot: []u8%s) -> bool uses /net:rw {", name, streamPropArgs(c.Params))
+			e.line("var kdW: kdSW%s", e.streamSfx)
+			e.line("kdW.fd = fd")
+			e.component(c, scope)
+			e.line("return kdSFinish%s(&mut kdW)", e.streamSfx)
+			e.line("}\n")
+			e.stream = false
+			if e.err != nil {
+				return nil, e.err
+			}
+		}
 	}
 	return []byte(e.b.String()), nil
+}
+
+func streamPropArgs(params []Param) string {
+	var b strings.Builder
+	for _, a := range params {
+		b.WriteString(", prop_")
+		b.WriteString(a.Name)
+		b.WriteString(": ")
+		b.WriteString(a.TypeName)
+	}
+	return b.String()
+}
+
+func (e *kdWriter) emitStreamHelpers() {
+	s := e.streamSfx
+	e.line("struct kdSW%s {", s)
+	e.line("fd: i32,")
+	e.line("buf: [2048]u8,")
+	e.line("len: usize,")
+	e.line("failed: bool,")
+	e.line("}\n")
+	e.line("func kdSAll%s(fd: i32, data: []u8) -> bool uses /net:rw {", s)
+	e.line("var off: usize = 0")
+	e.line("while off < data.len {")
+	e.line("let sent = net.write_timeout(fd, data[off..data.len], 5000u32)")
+	e.line("if sent.err != 0 || sent.val == 0 { return false }")
+	e.line("off = off + sent.val")
+	e.line("}")
+	e.line("return true")
+	e.line("}\n")
+	e.line("func kdSHex%s(mut out: []mut u8, n: usize) -> usize {", s)
+	e.line("let hex = b\"0123456789abcdef\"")
+	e.line("if n == 0 { return text.Put(out, 0, b\"0\\r\\n\") }")
+	e.line("var tmp: [16]u8")
+	e.line("var v = n")
+	e.line("var count: usize = 0")
+	e.line("while v > 0 && count < 16 {")
+	e.line("tmp[count] = hex[v & 15]")
+	e.line("v = v >> 4")
+	e.line("count = count + 1")
+	e.line("}")
+	e.line("var pos: usize = 0")
+	e.line("var i = count")
+	e.line("while i > 0 {")
+	e.line("i = i - 1")
+	e.line("pos = text.Byte(out, pos, tmp[i])")
+	e.line("}")
+	e.line("return text.Put(out, pos, b\"\\r\\n\")")
+	e.line("}\n")
+	e.line("func kdSChunk%s(fd: i32, data: []u8) -> bool uses /net:rw {", s)
+	e.line("if data.len == 0 { return true }")
+	e.line("var prefix: [24]u8")
+	e.line("let p = kdSHex%s(prefix[..], data.len)", s)
+	e.line("if p > 24 || !kdSAll%s(fd, prefix[0..p]) { return false }", s)
+	e.line("if !kdSAll%s(fd, data) { return false }", s)
+	e.line("return kdSAll%s(fd, b\"\\r\\n\")", s)
+	e.line("}\n")
+	e.line("func kdSFlush%s(w: &mut kdSW%s) -> bool uses /net:rw {", s, s)
+	e.line("if w.failed { return false }")
+	e.line("if w.len == 0 { return true }")
+	e.line("if !kdSChunk%s(w.fd, w.buf[0..w.len]) {", s)
+	e.line("w.failed = true")
+	e.line("return false")
+	e.line("}")
+	e.line("w.len = 0")
+	e.line("return true")
+	e.line("}\n")
+	e.line("func kdSPut%s(w: &mut kdSW%s, data: []u8) uses /net:rw {", s, s)
+	e.line("if w.failed || data.len == 0 { return }")
+	e.line("var off: usize = 0")
+	e.line("while off < data.len {")
+	e.line("if w.len == 2048 {")
+	e.line("if !kdSFlush%s(w) { return }", s)
+	e.line("}")
+	e.line("let rem = data.len - off")
+	e.line("if w.len == 0 && rem >= 2048 {")
+	e.line("if !kdSChunk%s(w.fd, data[off..data.len]) {", s)
+	e.line("w.failed = true")
+	e.line("}")
+	e.line("return")
+	e.line("}")
+	e.line("var take = 2048 - w.len")
+	e.line("if take > rem { take = rem }")
+	e.line("for i in 0..take {")
+	e.line("w.buf[w.len + i] = data[off + i]")
+	e.line("}")
+	e.line("w.len = w.len + take")
+	e.line("off = off + take")
+	e.line("}")
+	e.line("}\n")
+	e.line("func kdSEsc%s(w: &mut kdSW%s, data: []u8) uses /net:rw {", s, s)
+	e.line("if w.failed || data.len == 0 { return }")
+	e.line("var tmp: [256]u8")
+	e.line("var off: usize = 0")
+	e.line("while off < data.len && !w.failed {")
+	e.line("var take = data.len - off")
+	e.line("if take > 40 { take = 40 }")
+	e.line("let n = web.Escaped(tmp[..], 0, data[off..off + take])")
+	e.line("if n > 256 {")
+	e.line("w.failed = true")
+	e.line("return")
+	e.line("}")
+	e.line("kdSPut%s(w, tmp[0..n])", s)
+	e.line("off = off + take")
+	e.line("}")
+	e.line("}\n")
+	e.line("func kdSFinish%s(w: &mut kdSW%s) -> bool uses /net:rw {", s, s)
+	e.line("if !kdSFlush%s(w) { return false }", s)
+	e.line("if !kdSAll%s(w.fd, b\"0\\r\\n\\r\\n\") {", s)
+	e.line("w.failed = true")
+	e.line("return false")
+	e.line("}")
+	e.line("return !w.failed")
+	e.line("}\n")
 }
 
 type kdWriter struct {
 	p                  *Program
 	b                  strings.Builder
 	seq, depth, indent int
+	stream             bool
+	streamSfx          string
 	err                error
 }
 type kdValue struct{ code, typ string }
@@ -89,6 +222,10 @@ func (e *kdWriter) line(format string, a ...any) {
 func (e *kdWriter) id() string { e.seq++; return fmt.Sprintf("kdV%d", e.seq) }
 func (e *kdWriter) literal(s string) {
 	if s != "" {
+		if e.stream {
+			e.line("kdSPut%s(&mut kdW,b%s)", e.streamSfx, strconv.Quote(s))
+			return
+		}
 		e.line("kdPos = text.Put(kdOut,kdPos,b%s)", strconv.Quote(s))
 	}
 }
@@ -176,8 +313,16 @@ func (e *kdWriter) component(c *ComponentPlan, s kdScope) {
 func (e *kdWriter) render(v kdValue) {
 	switch v.typ {
 	case "str":
+		if e.stream {
+			e.line("kdSEsc%s(&mut kdW,str.as_bytes(%s))", e.streamSfx, v.code)
+			return
+		}
 		e.line("kdPos = web.Escaped(kdOut,kdPos,str.as_bytes(%s))", v.code)
 	case "[]u8":
+		if e.stream {
+			e.line("kdSEsc%s(&mut kdW,%s)", e.streamSfx, v.code)
+			return
+		}
 		e.line("kdPos = web.Escaped(kdOut,kdPos,%s)", v.code)
 	case "bool":
 		e.line("if %s {", v.code)
@@ -201,6 +346,11 @@ func (e *kdWriter) render(v kdValue) {
 			e.line("let %s = text.FmtF64(%s as f64,6,false,0,32,%s[..])", n, v.code, buf)
 		default:
 			e.fail("unsupported interpolation type %s", v.typ)
+			return
+		}
+		if e.stream {
+			e.line("if %s > 64 { return false }", n)
+			e.line("kdSPut%s(&mut kdW,%s[0..%s])", e.streamSfx, buf, n)
 			return
 		}
 		e.line("if %s > 64 { return text.Bad() }", n)
@@ -279,7 +429,11 @@ func (e *kdWriter) plan(c *ComponentPlan, s kdScope) {
 				e.plan(fill, *s.caller)
 			} else if s.caller == nil && a.SlotName == "" {
 				e.line("if kdSlot.len != 0 {")
-				e.line("kdPos = text.Put(kdOut,kdPos,kdSlot)")
+				if e.stream {
+					e.line("kdSPut%s(&mut kdW,kdSlot)", e.streamSfx)
+				} else {
+					e.line("kdPos = text.Put(kdOut,kdPos,kdSlot)")
+				}
 				e.line("} else {")
 				if len(a.Children) > 0 {
 					e.plan(a.Children[0], s)

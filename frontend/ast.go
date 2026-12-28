@@ -963,12 +963,13 @@ func (e *MatchExpr) StmtPos() ir.Pos { return e.Pos }
 
 type IntrinsicExpr struct {
 	Pos      ir.Pos
-	Kind     string // "at", "sizeof", "offsetof", "bytes", "mdpp", "mdpp_file"
+	Kind     string // "at", "sizeof", "offsetof", "bytes", "mdpp", "mdpp_file", "embed_bytes", "embed_str"
 	TypeName string
 	TypeRef  *TypeRef
 	Field    string
 	Arg      Expr
-	StrVal   string
+	StrVal     string
+	SourceFile string
 }
 
 func (e *IntrinsicExpr) ExprPos() ir.Pos { return e.Pos }
