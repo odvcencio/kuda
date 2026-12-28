@@ -337,6 +337,11 @@ index safe, including when the parent is itself a slice.
 For a fixed array `a: [N]T`, `a.len` is `N` as a `usize`. An expression
 such as `rows[next()].len` calls `next()` once and checks the row index.
 
+The self-hosted compiler `kudac` accepts `[]` as the initializer for a
+zero-length fixed array `a: [0]T`. The full view `a[..]` is an empty slice.
+Both lengths are zero, so neither has a valid index. The legacy stage-0
+C emitter still produces an excess initializer for `let a: [0]u8 = []`.
+
 Strings use UTF-8 byte offsets. For example, `"Aλ🎹".len` is 7 and
 `str.index_of("Aλ🎹", "🎹")` returns 3. A missing match returns `-1` as
 an `i64`. A byte view can split a multi-byte character. The JavaScript
