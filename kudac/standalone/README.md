@@ -836,6 +836,42 @@ This smoke test exercises selected functions. Some APIs require language
 features outside the standalone compiler's current subset. In particular,
 `std.collections` and `x.scene3d` are still unavailable.
 
+## Constants and float output
+
+A package-level constant or variable can hold text, bytes or a float as well
+as an integer:
+
+```kuda
+const greeting: str = "hello"
+const magic: []u8 = b"KUDA"
+const half: f64 = 0.5
+const label = "open"
+var rate: f64 = 1.5e3
+```
+
+- A declaration without a type takes `str` from a string literal, `[]u8`
+  from a byte literal and `f64` from a literal with a decimal point or an
+  exponent. Any other untyped declaration is a `u64`, as before.
+- A text, bytes or float constant is compiled from its initializer at each
+  use. It can be a literal, another constant, or a sum or difference of
+  literals.
+- A text, bytes or float package variable needs a single literal, with an
+  optional minus sign. Anything else stops the build with
+  `package variable needs a single literal`.
+- A constant that names itself stops the build with
+  `constant refers to itself`.
+
+`print`, `println`, `eprint` and `eprintln` write a float as its whole part
+and six decimal places, rounded half up: `0.5` prints `0.500000` and
+`0.9999996` prints `1.000000`. This is the format of the Go-based compiler.
+Infinity prints `inf` or `-inf`, a value that is not a number prints `nan`,
+and negative zero prints `0.000000`. A value of 2^63 or more prints every
+digit of its whole part.
+
+A float literal is computed as its digits divided by a power of ten. With
+more than 15 significant digits the result can differ from the nearest
+`f64` by one unit in the last place.
+
 ## Runtime limits
 
 The native scheduler has

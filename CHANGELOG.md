@@ -42,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `std.path`: `JoinInto`, `CleanInto`.
   - `std.time`: `CivilDate.Days`, `DateFromDays`, `CivilDate.FormatISO`, `Instant.FormatRFC3339`.
 
+### Fixed
+
+- Package-level text, bytes and float constants and variables in the self-hosted compiler now hold their value. Before, `const greeting: str = "hello"` crashed the program when it was printed, `const greeting = "hello"` read as `0`, `const half: f64 = 0.5` held the integer `5`, and `const magic: []u8 = b"KUDA"` did not build. See "Constants and float output" in `kudac/standalone/README.md`.
+- `println` and the other print calls in the self-hosted compiler now write a float as its whole part and six decimal places, the format of the Go-based compiler. Before, they wrote the 64 bits of the float as an integer: `println(0.5)` printed `4602678819172646912`.
+
 ## [0.14.0] - 2026-12-27
 
 Go-style module-path imports, `std/http` standard library module (clean Go:Kuda :: GoSX:Shimu boundary), canonical grouped `import (...)` formatting, and C23/`kudac` compiler fixes.
