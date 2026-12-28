@@ -420,6 +420,12 @@ Multi-token chunks read packed codes outside the prefix. The original
 packed records and norms stay intact. Eight-bit launches ignore the
 extra buffers and can pass zero.
 
+For long contexts, the mixed4 attention kernel can use 512 or 1024
+threads per decode block. This spreads the history over 16 or 32 warps.
+The kernel reserves 128 floats per warp for the partial value vectors.
+Changing the number of warps also changes the floating-point reduction
+order. Keep 128 threads for prefill and 256 for short decodes.
+
 To combine the first two launches, call `kd_tq_mse_prepare` with the
 append arguments followed by `Q`, `ROT`, `NQ` and `SCALE`. Launch
 `T × (NK + NQ)` blocks of `D` threads. The first `T × NK` blocks
