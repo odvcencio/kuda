@@ -64,7 +64,7 @@ func tapeMixBytes(start: usize, p: usize, n: usize) -> usize {
 }
 
 // Messages go to standard error. Status 72 means that the tape stopped the
-// program.
+// program. Status 73, in tape_where.kd, means that it stopped where asked.
 func tapeAddress(s: str) -> usize { return readWord((&s) as usize) }
 func tapeSay(s: str) { kernel(1,2,tapeAddress(s),s.len,0,0,0) }
 func tapeSayNumber(n: usize) {
@@ -78,6 +78,10 @@ func tapeSayNumber(n: usize) {
 }
 func tapeStop() {
     tapeSay("\n")
+    tapeEnd()
+}
+func tapeEnd() {
+    if tapeCount != 0 { tapeMissed() }
     kernel(231,72,0,0,0,0,0)
 }
 func tapeError(what: str, name: str, error: i64) {
@@ -174,10 +178,13 @@ func tapeCopy(join: bool) {
 
 // The kernel's side of one call, from the tape.
 func tapeNext(n: usize, request: usize) -> i64 {
+    if tapeCount == tapeUntil { tapeStopBefore(n) }
     if !tapeLoad((&tapeNow) as usize,40) {
         tapeBroken("ends before ")
         tapeSayName(n)
-        tapeStop()
+        tapeSay("\n")
+        tapePutHere(0)
+        tapeEnd()
     }
     if tapeNow.number != n || tapeNow.request != request {
         tapeSay("replay diverged at event ")
@@ -187,7 +194,9 @@ func tapeNext(n: usize, request: usize) -> i64 {
         tapeSay(", got ")
         tapeSayName(n)
         if tapeNow.number == n { tapeSay(" with different arguments") }
-        tapeStop()
+        tapeSay("\n")
+        tapePutHere(0)
+        tapeEnd()
     }
     let size = tapeSize(tapeNow.result)
     if tapeNow.size != size { tapeDamaged() }
@@ -196,6 +205,7 @@ func tapeNext(n: usize, request: usize) -> i64 {
     tapeSum = tapeCheck(data,size)
     if tapeNow.check != tapeSum { tapeDamaged() }
     if size > 0 && tapeFill.places > 1 { tapeCopy(false) }
+    if tapeTraceFile != 0 { tapeTrace(n) }
     return tapeNow.result
 }
 func tapeShow(fd: usize, p: usize, n: usize) {
@@ -245,7 +255,10 @@ func tapeCall(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usi
     // result is the status, for people who read the tape.
     if n == 231 {
         if mode == 1 { tapeStore(n,request,(a & 255) as i64,0,0) }
-        else { tapeNext(n,request) }
+        else {
+            tapeNext(n,request)
+            if tapeMissed() { a = 72 }
+        }
         kernel(n,a,0,0,0,0,0)
     }
     var result: i64
@@ -282,6 +295,13 @@ func tapeStart(stack: usize) -> usize {
     tapeTable = tapeRules()
     let record = tapeSetting(stack,"KUDA_RECORD=")
     let replay = tapeSetting(stack,"KUDA_REPLAY=")
+    let until = tapeSetting(stack,"KUDA_REPLAY_UNTIL=")
+    let trace = tapeSetting(stack,"KUDA_REPLAY_TRACE=")
+    let stop = tapeSetting(stack,"KUDA_REPLAY_BREAK=")
+    if replay == "" && (until != "" || trace != "" || stop != "") {
+        tapeSay("KUDA_REPLAY_UNTIL, KUDA_REPLAY_TRACE and KUDA_REPLAY_BREAK need KUDA_REPLAY=<file>")
+        tapeStop()
+    }
     if (record == "") == (replay == "") {
         tapeSay("this program was built with --tape: set KUDA_RECORD=<file> to record a run or KUDA_REPLAY=<file> to replay one, not both")
         tapeStop()
@@ -291,11 +311,11 @@ func tapeStart(stack: usize) -> usize {
     if record != "" {
         tapeKeep(stack)
         // Write only, create, fail if it exists, close on exec, mode 0600.
-        tapeOpen("cannot create the tape ",record,524481)
+        tapeFile = tapeOpen("cannot create the tape ",record,524481)
         tapeWrote(kernel(1,tapeFile,(&header) as usize,16,0,0,0),16)
         tapeStore(0,0,argc as i64,(&tapeText) as usize,tapeFilled)
     } else {
-        tapeOpen("cannot open the tape ",replay,524288)
+        tapeFile = tapeOpen("cannot open the tape ",replay,524288)
         header.name = 0
         if !tapeLoad((&header) as usize,16) || header.name != 0x455041544144554b {
             tapeSay(replay)
@@ -316,6 +336,9 @@ func tapeStart(stack: usize) -> usize {
         if !tapeLoad((&tapeText) as usize,tapeFilled) { tapeBroken("ends inside this event"); tapeStop() }
         tapeSum = tapeCheck((&tapeText) as usize,tapeFilled)
         if tapeNow.check != tapeSum { tapeDamaged() }
+        if until != "" { tapeSetUntil(until) }
+        if stop != "" { tapeSetBreak(stop) }
+        if trace != "" { tapeSetTrace(trace) }
     }
     tapeArrange(argc)
     tapeMode = 2
@@ -334,24 +357,28 @@ func tapeSetting(stack: usize, name: str) -> str {
 }
 // A high descriptor keeps the numbers that the program gets as usual, and
 // cannot be one of the standard three if the caller closed any of them.
-func tapeOpen(what: str, file: str, flags: usize) {
+func tapeOpen(what: str, file: str, flags: usize) -> usize {
     let low = kernel(2,tapeAddress(file),flags,384,0,0,0)
     if low < 0 { tapeError(what,file,low) }
     let high = kernel(72,low as usize,1030,200,0,0,0)
     if high < 0 { tapeError(what,file,high) }
     kernel(3,low as usize,0,0,0,0,0)
-    tapeFile = high as usize
+    return high as usize
 }
 
-// Copy the strings of the entry stack, without the two settings of the
-// tape: a child must not write to this tape.
+// Copy the strings of the entry stack, without the settings of the tape: a
+// child must not write to this tape.
+func tapeOwn(s: str) -> bool {
+    return str_starts_with(s,"KUDA_RECORD=") || str_starts_with(s,"KUDA_REPLAY=") || str_starts_with(s,"KUDA_REPLAY_UNTIL=") ||
+           str_starts_with(s,"KUDA_REPLAY_TRACE=") || str_starts_with(s,"KUDA_REPLAY_BREAK=")
+}
 func tapeKeep(stack: usize) {
     var p = stack+8
     for part in 0..2 {
         while readWord(p) != 0 {
             let s = cstring(readWord(p))
             p = p+8
-            if part == 1 && (str_starts_with(s,"KUDA_RECORD=") || str_starts_with(s,"KUDA_REPLAY=")) { continue }
+            if part == 1 && tapeOwn(s) { continue }
             if s.len >= tapeText.len-tapeFilled { tapeTooLarge() }
             for i in 0..s.len { tapeText[tapeFilled+i] = s[i] }
             tapeFilled = tapeFilled+s.len+1

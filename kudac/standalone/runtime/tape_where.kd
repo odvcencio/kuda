@@ -1,0 +1,697 @@
+pkg system
+
+// Where a program built with --tape is in its source. The compiler puts a
+// table of all call instructions after the code, see placeTable in
+// kudac/standalone/where.kd. Nothing here runs while a program records,
+// except after a failed check.
+extern "linux" func tapePlaces() -> usize;
+// Stores rbx, r12 to r15, the frame of the calling function and the return
+// address into it at p.
+extern "linux" func tapeRegisters(p: usize);
+
+// The words at the start of the table.
+const (
+    PlaceFiles: usize = 0
+    PlaceRoutines: usize = 2
+    PlaceCount: usize = 3
+    PlaceCalls: usize = 4
+    PlaceStubs: usize = 5
+    PlaceSaved: usize = 11
+    PlaceStack: usize = 12
+    PlaceFailed: usize = 13
+    PlaceBreak: usize = 14
+    PlaceBranches: usize = 15
+    PlaceStates: usize = 16
+    PlaceParked: usize = 17
+    PlaceNames: usize = 18
+    PlaceLocals: usize = 19
+)
+func tapeFact(i: usize) -> usize { return readWord(tapePlaces()+i*8) }
+
+// One activation of a function: the return address of the call that it is
+// in, the place on the stack that holds this address, its frame, and the
+// registers whose value it had there. Bit r of `known` stands for register r.
+struct TapeCaller {
+    ret: usize,
+    at: usize,
+    frame: usize,
+    known: usize,
+    register: [16]usize,
+}
+// Goes through the calls of one function in the order of the code. `scope`
+// is the number of the last local in scope.
+struct TapeSites {
+    next: usize,
+    end: usize,
+    ret: usize,
+    line: usize,
+    lead: bool,
+    scope: usize,
+}
+
+// One line of text, written when it ends.
+var tapeLine: [512]u8
+var tapeLineSize: usize
+var tapeLineFile: usize
+var tapeUntil: usize
+var tapeTraceFile: usize
+// The stop at a line: its calls, their real targets, how often it was
+// reached and how often it must be.
+var tapeStops: usize
+var tapeStopAt: [1024]usize
+var tapeStopGoal: [1024]usize
+var tapeStopFile: usize
+var tapeStopLine: usize
+var tapeAskedLine: usize
+var tapePassed: usize
+var tapeWanted: usize
+var tapeAsked: str
+var tapeInScheduler: bool
+
+func tapeFlush() {
+    var at: usize = 0
+    while at < tapeLineSize {
+        let rc = kernel(1,tapeLineFile,(&tapeLine) as usize+at,tapeLineSize-at,0,0,0)
+        if rc == -4 { continue }
+        if rc <= 0 {
+            // Without standard error there is no one to tell.
+            if tapeLineFile == 2 { break }
+            tapeSay("cannot write the trace (error ")
+            tapeSayNumber((0-rc) as usize)
+            tapeSay(")\n")
+            kernel(231,72,0,0,0,0,0)
+        }
+        at = at+(rc as usize)
+    }
+    tapeLineSize = 0
+}
+func tapePut(s: str) {
+    for i in 0..s.len {
+        if tapeLineSize == tapeLine.len { tapeFlush() }
+        tapeLine[tapeLineSize] = s[i]
+        tapeLineSize = tapeLineSize+1
+    }
+}
+func tapePutNumber(n: usize) {
+    var scale: usize = 1
+    while n/scale > 9 { scale = scale*10 }
+    while scale > 0 {
+        var c = (48+n/scale%10) as u8
+        tapePut(borrow((&c) as usize,1))
+        scale = scale/10
+    }
+}
+func tapeEndLine() { tapePut("\n"); tapeFlush() }
+
+func tapeSites(routine: usize) -> TapeSites {
+    let calls = tapeFact(PlaceCalls)
+    return TapeSites.{next:calls+(readWord(routine)>>32),end:calls+(readWord(routine+24)>>32),ret:readWord(routine) & 0xffffffff,line:0,lead:false,scope:0}
+}
+// Reads a number of variable length and moves the address past it.
+func tapeVariable(next: &mut usize) -> usize {
+    var n: usize = 0
+    var shift: usize = 0
+    while true {
+        let b = readByte(*next) as usize
+        *next = *next+1
+        n = n | ((b & 127)<<shift)
+        if b < 128 { break }
+        shift = shift+7
+    }
+    return n
+}
+func tapeNextSite(s: &mut TapeSites) -> bool {
+    if s.next >= s.end { return false }
+    s.ret = s.ret+tapeVariable(&mut s.next)
+    let n = tapeVariable(&mut s.next)
+    if (n & 2) != 0 { s.scope = tapeVariable(&mut s.next) }
+    s.lead = (n & 1) != 0
+    if (n & 4) == 0 { s.line = s.line+(n>>3) }
+    else { s.line = s.line-((n>>3)+1) }
+    return true
+}
+// The record of the function that contains a call with this return address,
+// or zero for the entry code.
+func tapeRoutineOf(ret: usize) -> usize {
+    let first = tapeFact(PlaceRoutines)
+    let count = tapeFact(PlaceCount)
+    if ret <= (readWord(first) & 0xffffffff) { return 0 }
+    var low: usize = 0
+    var high = count+1
+    while high-low > 1 {
+        let middle = (low+high)/2
+        if (readWord(first+middle*24) & 0xffffffff) < ret { low = middle }
+        else { high = middle }
+    }
+    if low == count { return 0 }
+    return first+low*24
+}
+// The call with this return address. Its line is zero if there is none.
+func tapeSiteOf(routine: usize, ret: usize) -> TapeSites {
+    var s = tapeSites(routine)
+    while tapeNextSite(&mut s) { if s.ret == ret { return s } }
+    s.line = 0
+    return s
+}
+func tapeLineOf(routine: usize, ret: usize) -> usize { return tapeSiteOf(routine,ret).line }
+
+// A stub of the tape build pushes words before it calls. Go past them to
+// the return address of the program.
+func tapePastStubs(w: &mut TapeCaller) {
+    var i: usize = 0
+    while i < 3 {
+        if w.ret != 0 && w.ret == tapeFact(PlaceStubs+i*2) {
+            w.at = w.at+tapeFact(PlaceStubs+i*2+1)
+            w.ret = readWord(w.at)
+            i = 0
+        } else { i = i+1 }
+    }
+}
+// Go to the caller. A function has saved some registers of its caller below
+// its frame pointer. In a branch, the frame belongs to the function that has
+// the par, and its other registers are not those of the branch.
+func tapeCallerOf(w: &mut TapeCaller) {
+    let frame = w.frame
+    let routine = tapeRoutineOf(w.ret)
+    if tapeBranch(w.at) != tapeBranch(frame) { w.known = 0 }
+    if routine != 0 {
+        let mask = readWord(routine+16)>>32
+        var from = frame-16
+        for i in 3..16 {
+            if ((mask>>i) & 1) == 0 { continue }
+            w.register[i] = readWord(from)
+            w.known = w.known | (1<<i)
+            from = from-8
+        }
+    }
+    w.at = frame+8
+    w.ret = readWord(w.at)
+    w.frame = readWord(frame)
+    tapePastStubs(w)
+}
+// Go up to the next function that has a place in the source. The result is
+// its record, or zero at the end.
+func tapeSourceOf(w: &mut TapeCaller) -> usize {
+    while true {
+        let routine = tapeRoutineOf(w.ret)
+        if routine == 0 { return 0 }
+        let flags = readWord(routine+8)>>56
+        if flags == 0 { return routine }
+        if flags == 3 { tapeInScheduler = true }
+        tapeCallerOf(w)
+    }
+    return 0
+}
+// The branch whose stack holds this address. Zero is main.
+func tapeBranch(at: usize) -> usize {
+    let low = tapeFact(PlaceBranches)
+    if low == 0 || at < low || at >= low+(127<<20) { return 0 }
+    return ((at-low)>>20)+1
+}
+
+func tapePutFile(file: usize) {
+    let entry = tapeFact(PlaceFiles)+file*16
+    tapePut(borrow(readWord(entry),readWord(entry+8)))
+}
+func tapePutName(offset: usize) {
+    let at = tapeFact(PlaceNames)+offset
+    tapePut(borrow(at+1,readByte(at) as usize))
+}
+func tapePutPlace(routine: usize, w: &TapeCaller) {
+    let name = readWord(routine+8)
+    tapePutFile(name>>48)
+    tapePut(":")
+    tapePutNumber(tapeLineOf(routine,w.ret))
+    tapePut(" in ")
+    tapePutName(name & 0xffffffff)
+}
+func tapePutBranch(branch: usize) {
+    if branch == 0 { return }
+    tapePut(", branch ")
+    tapePutNumber(branch)
+}
+func tapeSetRegisters(w: &mut TapeCaller, from: usize, count: usize) {
+    let order: [8]usize = [3,12,13,14,15,8,9,10]
+    for i in 0..count {
+        w.register[order[i]] = readWord(from+i*8)
+        w.known = w.known | (1<<order[i])
+    }
+}
+// Where the program made the system call, or reached a line. Go up from here
+// through the functions of the recorder to the stub that called it. Its
+// callers saved the registers of the program. After a failed check the last
+// calls come from the entry code. They belong to the check.
+func tapeHere(up: usize) -> TapeCaller {
+    var words: [8]usize
+    var w: TapeCaller
+    tapeRegisters((&words) as usize)
+    tapeSetRegisters(&mut w,(&words) as usize,5)
+    w.frame = words[5]
+    w.ret = words[6]
+    while tapeRoutineOf(w.ret) != 0 { tapeCallerOf(&mut w) }
+    w.at = readWord(tapeFact(PlaceSaved))+up
+    w.ret = readWord(w.at)
+    tapePastStubs(&mut w)
+    if tapeRoutineOf(w.ret) == 0 && readWord(tapeFact(PlaceFailed)) != 0 { return tapeFailure() }
+    return w
+}
+func tapeFailure() -> TapeCaller {
+    let saved = tapeFact(PlaceFailed)
+    var w: TapeCaller
+    w.ret = readWord(saved+8)
+    w.at = readWord(saved+24)
+    w.frame = readWord(saved)
+    tapeSetRegisters(&mut w,saved+32,8)
+    // The check for a stack overflow comes from the entry code, with the
+    // frame of the function that did not fit. Show the call of it.
+    if tapeRoutineOf(w.ret) == 0 { tapeCallerOf(&mut w) }
+    return w
+}
+
+func tapePutHex(n: usize) {
+    var shift: usize = 60
+    tapePut("0x")
+    while shift > 0 && (n>>shift) == 0 { shift = shift-4 }
+    while true {
+        let digit = (n>>shift) & 15
+        tapePut("0123456789abcdef"[digit..digit+1].as_str())
+        if shift == 0 { break }
+        shift = shift-4
+    }
+}
+// Up to 60 bytes of a text, on one line.
+func tapePutText(at: usize, size: usize) {
+    var n = size
+    if n > 60 { n = 60 }
+    tapePut("\"")
+    for i in 0..n {
+        let c = readByte(at+i)
+        if c == 10 { tapePut("\\n") }
+        else if c < 32 || c > 126 || c == 34 || c == 92 {
+            tapePut("\\x")
+            let digits = "0123456789abcdef"
+            let high = (c>>4) as usize
+            let low = (c & 15) as usize
+            tapePut(digits[high..high+1].as_str())
+            tapePut(digits[low..low+1].as_str())
+        } else { tapePut(borrow(at+i,1)) }
+    }
+    tapePut("\"")
+    if n < size { tapePut("... len "); tapePutNumber(size) }
+}
+// One local. An integer in memory has the bytes of its type. A register
+// holds the value in 64 bits.
+func tapePutLocal(w: &TapeCaller, name: usize, kind: usize, home: usize) {
+    tapePut("    ")
+    tapePutName(name)
+    tapePut(" = ")
+    var value: usize = 0
+    let n = home>>2
+    if (home & 3) == 2 {
+        // The function that has the par is not on this stack.
+        if ((w.known>>n) & 1) == 0 || tapeBranch(w.at) != tapeBranch(w.frame) {
+            tapePut("? (in a register that has another value now)")
+            tapeEndLine()
+            return
+        }
+        value = w.register[n]
+    } else {
+        var at = w.frame-n
+        if (home & 3) == 1 { at = readWord(w.frame-8)+n }
+        value = readWord(at)
+        if kind >= 10 {
+            let size = readWord(at+8)
+            if kind == 10 { tapePutText(value,size) }
+            else { tapePutHex(value); tapePut(" len "); tapePutNumber(size) }
+            tapeEndLine()
+            return
+        }
+    }
+    if kind == 1 {
+        if (value & 255) != 0 { tapePut("true") } else { tapePut("false") }
+        tapeEndLine()
+        return
+    }
+    var unused: usize = 0
+    if kind < 6 { unused = 64-(8<<(kind-2)) } else { unused = 64-(8<<(kind-6)) }
+    value = value<<unused
+    if kind < 6 { value = value>>unused }
+    else {
+        value = ((value as i64)>>unused) as usize
+        if (value as i64) < 0 { tapePut("-"); value = 0-value }
+    }
+    tapePutNumber(value)
+    tapeEndLine()
+}
+// The locals of the function at this call, the parameters first. A name that
+// is hidden by an inner one does not appear.
+func tapePutLocals(routine: usize, w: &TapeCaller) {
+    var name: [64]usize
+    var kind: [64]usize
+    var home: [64]usize
+    var count: usize = 0
+    var more: usize = 0
+    var scope = tapeSiteOf(routine,w.ret).scope
+    while scope != 0 {
+        var next = tapeFact(PlaceLocals)+(readWord(routine+16) & 0xffffffff)
+        var a: usize = 0
+        var b: usize = 0
+        var c: usize = 0
+        var back: usize = 0
+        for i in 0..scope {
+            a = tapeVariable(&mut next)
+            b = tapeVariable(&mut next)
+            c = tapeVariable(&mut next)
+            back = tapeVariable(&mut next)
+        }
+        scope = scope-back
+        var hidden = false
+        for i in 0..count { if name[i] == a { hidden = true } }
+        if hidden { continue }
+        if count == name.len { more = more+1; continue }
+        name[count] = a
+        kind[count] = b
+        home[count] = c
+        count = count+1
+    }
+    if more != 0 {
+        tapePut("    (")
+        tapePutNumber(more)
+        tapePut(" more locals)")
+        tapeEndLine()
+    }
+    while count > 0 {
+        count = count-1
+        if kind[count] != 0 { tapePutLocal(w,name[count],kind[count],home[count]) }
+    }
+}
+
+// The place and its callers, one line each. At a stop, the locals of the
+// first function follow its line.
+func tapePutCallers(start: &TapeCaller, stop: bool) {
+    var w = *start
+    tapeLineFile = 2
+    tapeInScheduler = false
+    var routine = tapeSourceOf(&mut w)
+    if routine == 0 {
+        tapePut("  outside main")
+        tapeEndLine()
+        return
+    }
+    let first = tapeBranch(w.at)
+    var branch: usize = 0
+    var shown: usize = 0
+    while routine != 0 {
+        if shown < 32 {
+            if shown > 0 { tapePut("  from ") }
+            else if tapeInScheduler { tapePut("  in the scheduler after ") }
+            else { tapePut("  at ") }
+            tapePutPlace(routine,&w)
+            // A branch goes on with the callers of the function that has the par.
+            if tapeBranch(w.at) != branch { branch = tapeBranch(w.at); tapePutBranch(branch) }
+            tapeEndLine()
+            if shown == 0 && stop { tapePutLocals(routine,&w) }
+        }
+        shown = shown+1
+        tapeCallerOf(&mut w)
+        routine = tapeSourceOf(&mut w)
+    }
+    if shown > 32 {
+        tapePut("  and ")
+        tapePutNumber(shown-32)
+        tapePut(" more callers")
+        tapeEndLine()
+    }
+    if tapeInScheduler { tapePutWaiting(first) }
+}
+func tapePutHere(up: usize) {
+    let w = tapeHere(up)
+    tapePutCallers(&w,true)
+}
+// The scheduler makes calls while no branch runs. Say where the others are,
+// with one line for each place.
+func tapePutWaiting(first: usize) {
+    var place: [128]usize
+    for i in 0..place.len {
+        if i == first || readByte(tapeFact(PlaceStates)+i) == 0 { continue }
+        var w: TapeCaller
+        w.frame = readWord(tapeFact(PlaceParked)+i*8)
+        tapeCallerOf(&mut w)
+        let routine = tapeSourceOf(&mut w)
+        // The first address of a branch is no return address.
+        if routine == 0 || tapeLineOf(routine,w.ret) == 0 { place[i] = 1 }
+        else { place[i] = w.ret }
+    }
+    for i in 0..place.len {
+        let ret = place[i]
+        if ret == 0 { continue }
+        var branches: usize = 0
+        for j in i..place.len { if place[j] == ret { branches = branches+1 } }
+        if i == 0 { tapePut("  main"); branches = 1; place[0] = 0 }
+        else {
+            if branches == 1 { tapePut("  branch ") } else { tapePut("  branches ") }
+            var j = i
+            while j < place.len {
+                if place[j] != ret { j = j+1; continue }
+                if j != i { tapePut(", ") }
+                tapePutNumber(j)
+                let from = j
+                while j < place.len && place[j] == ret { place[j] = 0; j = j+1 }
+                if j > from+1 { tapePut("-"); tapePutNumber(j-1) }
+            }
+        }
+        if ret == 1 && branches == 1 { tapePut(" has not started") }
+        else if ret == 1 { tapePut(" have not started") }
+        else {
+            if branches == 1 { tapePut(" waits at ") } else { tapePut(" wait at ") }
+            var w: TapeCaller
+            w.ret = ret
+            tapePutPlace(tapeRoutineOf(ret),&w)
+        }
+        tapeEndLine()
+    }
+}
+
+// The last act of a replay that did not come to the stop that was asked for.
+func tapeMissed() -> bool {
+    var missed = false
+    tapeLineFile = 2
+    if tapeUntil != 0 {
+        tapePut("KUDA_REPLAY_UNTIL=")
+        tapePutNumber(tapeUntil)
+        tapePut(" was not reached: the replay ended at event ")
+        tapePutNumber(tapeCount)
+        tapeEndLine()
+        missed = true
+    }
+    if tapeStops != 0 {
+        tapePut("KUDA_REPLAY_BREAK=")
+        tapePut(tapeAsked)
+        tapePut(" was not reached: the replay came to ")
+        tapePutFile(tapeStopFile)
+        tapePut(":")
+        tapePutNumber(tapeStopLine)
+        tapePut(" ")
+        tapePutNumber(tapePassed)
+        if tapePassed == 1 { tapePut(" time") } else { tapePut(" times") }
+        tapeEndLine()
+        missed = true
+    }
+    return missed
+}
+// Status 73: the replay stopped where it was asked to.
+func tapeStopBefore(n: usize) {
+    tapeLineFile = 2
+    tapePut("replay stopped before event ")
+    tapePutNumber(tapeCount)
+    tapePut(": ")
+    let entry = tapeFind(n)
+    tapePut(borrow(readWord(entry+16),readWord(entry+24)))
+    tapeEndLine()
+    tapePutHere(0)
+    kernel(231,73,0,0,0,0,0)
+}
+
+// One line for each event: that of `kuda tape list` and the place.
+func tapeTrace(n: usize) {
+    tapeLineFile = tapeTraceFile
+    tapePutNumber(tapeCount)
+    tapePut(" ")
+    if tapeCount == 0 { tapePut("start") }
+    else {
+        let entry = tapeFind(n)
+        tapePut(borrow(readWord(entry+16),readWord(entry+24)))
+    }
+    tapePut(" result=")
+    if tapeNow.result < 0 { tapePut("-"); tapePutNumber((0-tapeNow.result) as usize) }
+    else { tapePutNumber(tapeNow.result as usize) }
+    tapePut(" bytes=")
+    tapePutNumber(tapeNow.size)
+    if tapeCount != 0 {
+        var w = tapeHere(0)
+        tapeInScheduler = false
+        let routine = tapeSourceOf(&mut w)
+        if routine == 0 { tapePut(" outside main") }
+        else {
+            if tapeInScheduler { tapePut(" in the scheduler after ") } else { tapePut(" at ") }
+            tapePutPlace(routine,&w)
+            tapePutBranch(tapeBranch(w.at))
+        }
+    }
+    tapeEndLine()
+}
+
+// A failed check comes here after its message, and a stop without a message
+// (kind 1) comes here directly. The recorder writes these lines itself, so
+// they are not on the tape and a build with other lines can replay it.
+func tapeFailed() {
+    let w = tapeFailure()
+    let top = tapeFact(PlaceStack)
+    // The recorder has no callers in the source.
+    if w.frame < top && w.frame+65536 >= top { return }
+    tapeLineFile = 2
+    if readWord(tapeFact(PlaceFailed)+16) == 1 { tapePut("stopped with status 70"); tapeEndLine() }
+    tapePutCallers(&w,false)
+}
+
+// Reads a number that takes up all of s. Zero stands for anything else.
+func tapeNumber(s: str) -> usize {
+    var n: usize = 0
+    if s.len == 0 || s.len > 18 { return 0 }
+    for i in 0..s.len {
+        if s[i] < 48 || s[i] > 57 { return 0 }
+        n = n*10+((s[i]-48) as usize)
+    }
+    return n
+}
+func tapeRefuse(setting: str, value: str, why: str) {
+    tapeSay(setting)
+    tapeSay(value)
+    tapeSay(why)
+    tapeStop()
+}
+func tapeSetUntil(value: str) {
+    tapeUntil = tapeNumber(value)
+    if tapeUntil == 0 { tapeRefuse("KUDA_REPLAY_UNTIL=",value," is not an event number from 1") }
+}
+func tapeSetTrace(file: str) {
+    tapeTraceFile = tapeOpen("cannot create the trace ",file,524481)
+    tapeTrace(0)
+}
+
+func tapeStoreBytes(p: usize, x: usize, n: usize) {
+    let bytes = lend(p,n)
+    for i in 0..n { bytes[i] = (x>>(i*8)) as u8 }
+}
+// A part of a path that starts after a slash also names the file.
+func tapeNames(file: usize, wanted: str) -> bool {
+    let entry = tapeFact(PlaceFiles)+file*16
+    let at = readWord(entry)
+    let size = readWord(entry+8)
+    if size < wanted.len || wanted.len == 0 { return false }
+    if size > wanted.len && readByte(at+size-wanted.len-1) != 47 { return false }
+    return borrow(at+size-wanted.len,wanted.len) == wanted
+}
+func tapeSetBreak(value: str) {
+    tapeAsked = value
+    var colon = value.len
+    while colon > 0 && value[colon-1] != 58 { colon = colon-1 }
+    tapeWanted = 1
+    var line = tapeNumber(value[colon..value.len].as_str())
+    var end = colon
+    if colon > 1 && line != 0 {
+        var before = colon-1
+        while before > 0 && value[before-1] != 58 { before = before-1 }
+        if before > 0 {
+            let other = tapeNumber(value[before..colon-1].as_str())
+            if other != 0 { tapeWanted = line; line = other; end = before }
+        }
+    }
+    if end < 2 || line == 0 { tapeRefuse("KUDA_REPLAY_BREAK=",value," is not <file>:<line> or <file>:<line>:<count>, with numbers from 1") }
+    tapeAskedLine = line
+    let name = value[0..end-1].as_str()
+    var exact = false
+    for i in 1..tapeFact(PlaceFiles+1) {
+        if !tapeNames(i,name) { continue }
+        let whole = readWord(tapeFact(PlaceFiles)+i*16+8) == name.len
+        if tapeStopFile != 0 && !exact && !whole {
+            tapeLineFile = 2
+            tapePut("KUDA_REPLAY_BREAK=")
+            tapePut(value)
+            tapePut(" names more than one file: ")
+            tapePutFile(tapeStopFile)
+            tapePut(" and ")
+            tapePutFile(i)
+            tapeFlush()
+            tapeStop()
+        }
+        if tapeStopFile == 0 || whole { tapeStopFile = i }
+        if whole { exact = true }
+    }
+    if tapeStopFile == 0 { tapeRefuse("KUDA_REPLAY_BREAK=",value,": no function of this program comes from that file") }
+    // First find the line, then point its calls at the stub.
+    var last: usize = 0
+    for pass in 0..2 {
+        for i in 0..tapeFact(PlaceCount) {
+            let routine = tapeFact(PlaceRoutines)+i*24
+            if readWord(routine+8)>>48 != tapeStopFile { continue }
+            var s = tapeSites(routine)
+            while tapeNextSite(&mut s) {
+                if !s.lead { continue }
+                if s.line > last { last = s.line }
+                if pass == 0 {
+                    if s.line >= line && (tapeStopLine == 0 || s.line < tapeStopLine) { tapeStopLine = s.line }
+                } else if s.line == tapeStopLine { tapeAddStop(s.ret) }
+            }
+        }
+        if tapeStopLine == 0 {
+            tapeLineFile = 2
+            tapePut("KUDA_REPLAY_BREAK=")
+            tapePut(value)
+            tapePut(": no call at or after this line, the last one in ")
+            tapePutFile(tapeStopFile)
+            tapePut(" is on line ")
+            tapePutNumber(last)
+            tapeFlush()
+            tapeStop()
+        }
+        if pass == 0 { tapeProtect(7) } else { tapeProtect(5) }
+    }
+}
+// Read 1, write 2, execute 4. The code segment starts at 0x400000 and the
+// ELF header holds its size.
+func tapeProtect(rights: usize) {
+    let size = (readWord(0x400060)+4095) & 0xfffffffffffff000
+    let rc = kernel(10,0x400000,size,rights,0,0,0)
+    if rc < 0 { tapeError("cannot change the code to stop at a line","",rc) }
+}
+func tapeAddStop(ret: usize) {
+    if tapeStops == tapeStopAt.len { tapeRefuse("KUDA_REPLAY_BREAK=",tapeAsked,": the line has more than 1024 calls") }
+    // The four bytes before the return address are the distance to the target.
+    let distance = ((readWord(ret-4) as u32) as i32) as i64
+    tapeStopAt[tapeStops] = ret
+    tapeStopGoal[tapeStops] = ret+(distance as usize)
+    tapeStops = tapeStops+1
+    tapeStoreBytes(ret-4,tapeFact(PlaceBreak)-ret,4)
+}
+// A call of the line is about to run. Nine registers lie on the stack
+// below its return address.
+func tapeReached() {
+    let saved = tapeFact(PlaceSaved)
+    let ret = readWord(readWord(saved)+72)
+    for i in 0..tapeStops { if tapeStopAt[i] == ret { tapeStoreBytes(saved+16,tapeStopGoal[i],8) } }
+    tapePassed = tapePassed+1
+    if tapePassed != tapeWanted { return }
+    tapeLineFile = 2
+    tapePut("replay stopped at ")
+    tapePutFile(tapeStopFile)
+    tapePut(":")
+    tapePutNumber(tapeStopLine)
+    if tapeStopLine != tapeAskedLine { tapePut(", the first call at or after line "); tapePutNumber(tapeAskedLine) }
+    if tapeWanted > 1 { tapePut(", time "); tapePutNumber(tapeWanted) }
+    tapePut(", before event ")
+    tapePutNumber(tapeCount+1)
+    tapeEndLine()
+    tapePutHere(72)
+    kernel(231,73,0,0,0,0,0)
+}

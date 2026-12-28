@@ -578,6 +578,13 @@ without a network. Branches of `par` take turns on one thread in such a build.
 the first one in which two tapes differ. See
 [Record and replay a program](../kudac/standalone/README.md#record-and-replay-a-program).
 
+A replay can stop before a chosen system call (`KUDA_REPLAY_UNTIL`) or at a
+source line (`KUDA_REPLAY_BREAK`). It then prints the file, the line, the
+callers and the simple locals, and exits with status 73. A replay that differs
+from its tape prints the same, and so does a failed check. A line without a
+call cannot be a stop. See
+[Look inside a replay](../kudac/standalone/README.md#look-inside-a-replay).
+
 ## Use the Kuda-written compiler
 
 The legacy Stage-0 distribution includes two static Linux executables. Use `bin/kuda`
@@ -740,6 +747,8 @@ preview, run the suites against the compiler you want to test.
 ./space ./bin/kuda
 ./bin/kuda build -o ./tape scripts/test_kudac_tape.kd
 ./tape ./bin/kuda
+./bin/kuda build -o ./where scripts/test_kudac_where.kd
+./where ./bin/kuda
 ./bin/kuda build -o ./capacity scripts/test_kudac_capacity.kd
 ./capacity ./bin/kuda
 ./bin/kuda build -o ./errors scripts/test_kudac_errors.kd
@@ -754,8 +763,8 @@ The capacity suite generates packages of up to 1.1 MB in a temporary
 folder. It takes about 15 seconds on an x86-64 desktop.
 The darwin suite builds programs for macOS and checks the files, but runs
 none of them.
-The seal, tape, error and facts suites need a Linux/amd64 host; the tape suite also
-needs a loopback network. The seal suite skips
+The seal, tape, where, error and facts suites need a Linux/amd64 host; the tape suite
+also needs a loopback network. The seal suite skips
 the Landlock checks on a kernel older than 6.2. The first two suites passed on
 Linux AMD64 with an empty `PATH` for the native compiler and its programs. The
 feature suite also verified ARM64 ELF64 output. ARM64 execution was skipped

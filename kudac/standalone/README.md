@@ -467,6 +467,8 @@ calc.kd:15: division by zero
   cannot start prints `cannot start a worker thread`.
 - A program with no check carries no message text. A division by a literal
   from 1 through 127 has no zero check.
+- A program built with `--tape` also prints the callers. See "Look inside a
+  replay".
 - `kuda test` and the harness from `test --emit-harness` print the failed
   condition of each test before its `FAIL` line. On Linux/arm64, `kuda test`
   prints only the line of the test.
@@ -822,7 +824,7 @@ arguments nor the input. It ignores any that you give.
 
 Without a variable, or with both, the program prints how to set them and does
 not run `main`. An empty value counts as not set. The program itself and its
-children never see the two variables.
+children never see the two variables, nor those of "Look inside a replay".
 
 A tape holds the whole environment and everything the program read, so it can
 hold passwords. It is created with mode 0600. Look at it before you send it to
@@ -855,6 +857,9 @@ system calls from 1.
 | Another file or version | `run.tape is not a Kuda tape`, or its version number |
 | The tape cannot be written | `cannot write the tape (error 28)`; the program stops and does not go on without a tape |
 
+After each of the first three messages, the program prints its place in the
+source, for example `  at report.kd:31 in total`. See "Look inside a replay".
+
 A change to one byte is always reported. If the byte belongs to the call
 number or to the request, the message says that the replay diverged.
 
@@ -880,6 +885,138 @@ by itself replays with its own exit status.
 
 After you fix a bug, build again and replay the old tape. The first answer that
 differs is reported as a divergence at its event number.
+
+### Look inside a replay
+
+A replay can stop where you choose and show where the program is. These
+settings work together with `KUDA_REPLAY`:
+
+| Variable | Effect |
+|---|---|
+| `KUDA_REPLAY_UNTIL=<n>` | Stop before event `n`. |
+| `KUDA_REPLAY_BREAK=<file>:<line>` | Stop when the program reaches this line. |
+| `KUDA_REPLAY_BREAK=<file>:<line>:<count>` | Stop when it reaches this line for the `count`-th time. |
+| `KUDA_REPLAY_TRACE=<file>` | Write a new file with one line for each event and its place in the source. |
+
+The program below stops on the third day because `parts` is zero:
+
+```text
+$ KUDA_REPLAY=run.tape KUDA_REPLAY_BREAK=prices.kd:6:3 ./prices
+day 1: 45
+day 2: 80
+replay stopped at prices.kd:6, time 3, before event 14
+  at prices.kd:6 in report
+    day = 3
+    total = 70
+    parts = 0
+  from prices.kd:13 in main
+```
+
+The first line under the message is the place of the current call. Its
+parameters and locals follow, and then one line for each caller. After 32
+lines the rest is a number, such as `and 11 more callers`. A stop ends the
+program with status 73.
+
+A divergence, the end of a tape and a failed check print the place and the
+callers too, without any setting. Their exit statuses stay as they are. A
+failed check does so in a recording as well:
+
+```text
+prices.kd:3: division by zero
+  at prices.kd:3 in share
+  from prices.kd:6 in report
+  from prices.kd:13 in main
+```
+
+The callers after a failed check are not on the tape. To see the locals at a
+failed check, stop before the event that writes its message. That is the
+`writev` near the end of the trace.
+
+A trace has the lines of `kuda tape list` with a place after each one. It does
+not change what the replay does.
+
+```text
+12 write result=1 bytes=0 at prices.kd:6 in report
+13 clock_gettime result=0 bytes=16 at prices.kd:12 in main
+```
+
+The places are those of the program that replays. If you replay an old tape
+with a changed build, you see the lines of the changed source.
+
+#### What it means to reach a line
+
+A stop needs a call: a function, a method, a print, or an operation on a
+channel. The replay stops before it makes the first call that a statement has
+on that line. This has some effects that you can see in the count:
+
+- A print counts once, however many writes it makes.
+- Two statements on one line count twice. An example is
+  `if ready(n) { send(n) }` when `ready` returns true.
+- In `a && f() || g()`, the calls of `f` and `g` count separately, because one
+  can run without the other.
+- Arithmetic, an assignment without a call, an atomic operation, and the start
+  and the end of a `par` branch do not count.
+
+If the line has no call, the replay takes the next line in the file that has
+one and says so:
+`replay stopped at prices.kd:12, the first call at or after line 11, before event 1`.
+
+`<file>` is the end of the path that messages show: `main.kd` or
+`deltadbd/main.kd`. The part must begin after a `/`.
+
+These problems end the program with status 72. The first four are reported
+before `main` runs, the last two when the program or the tape ends:
+
+| Problem | Message |
+|---|---|
+| No such file | `KUDA_REPLAY_BREAK=price.kd:6: no function of this program comes from that file` |
+| Two files with that name | `KUDA_REPLAY_BREAK=part.kd:2 names more than one file: a/part.kd and b/part.kd` |
+| No call from there on | `KUDA_REPLAY_BREAK=prices.kd:15: no call at or after this line, the last one in prices.kd is on line 13` |
+| A setting without a replay | `KUDA_REPLAY_UNTIL, KUDA_REPLAY_TRACE and KUDA_REPLAY_BREAK need KUDA_REPLAY=<file>` |
+| The line was reached less often | `KUDA_REPLAY_BREAK=prices.kd:12:4 was not reached: the replay came to prices.kd:12 3 times` |
+| The run has fewer events | `KUDA_REPLAY_UNTIL=23 was not reached: the replay ended at event 22` |
+
+#### Stops in a program with branches
+
+The number of the branch follows its place. The callers of a branch go on with
+the function that contains the `par`:
+
+```text
+replay diverged at event 344: expected sendto, got sendto with different arguments
+  at cmd/deltadbd/main.kd:1485 in send, branch 14
+    fd = 8
+    data = 0x54359d0 len 6
+    p = 0
+  from cmd/deltadbd/main.kd:1695 in respSession
+  from cmd/deltadbd/main.kd:1979 in worker
+  from cmd/deltadbd/main.kd:2000 in fourWorkers
+  from cmd/deltadbd/main.kd:2007 in respPool, branch 5
+  from cmd/deltadbd/main.kd:2036 in serve, branch 1
+  from cmd/deltadbd/main.kd:2758 in run
+  from cmd/deltadbd/main.kd:2765 in main
+```
+
+When every branch waits, the scheduler itself reads the clock and asks the
+kernel which connections are ready. Such an event belongs to no branch. Its
+place is `in the scheduler after` the last call that ran, and a stop then lists
+where the others wait:
+
+```text
+  main waits at cmd/deltadbd/main.kd:2040 in serve
+  branches 3-4, 15-47 wait at cmd/deltadbd/main.kd:1973 in worker
+```
+
+#### Which values you see
+
+A stop prints the parameters and locals of the innermost function that are
+integers, booleans, enums without data, `str` or slices. A text shows its
+first 60 bytes. A slice shows its address and length. Structs, arrays, floats,
+optionals and references are left out. The values can include passwords and
+the data of users, as the tape can.
+
+A branch can use locals of the function around it. If such a local is in a
+register that the branch uses for something else, the stop prints
+`? (in a register that has another value now)`.
 
 ### Branches in a tape build
 
@@ -910,9 +1047,14 @@ apply to it.
 
 | Program | Size without | Size with `--tape` |
 |---|---|---|
-| One that prints a line | 0.7 KB | 13.4 KB |
-| The DeltaDB server | 284 KB | 297 KB |
-| This compiler | 3,759 KB | 3,771 KB |
+| One that prints a line | 0.7 KB | 34.8 KB |
+| The DeltaDB server | 284 KB | 361 KB |
+| This compiler | 3,927 KB | 4,154 KB |
+
+Of these bytes, 32 KB are code that every tape build has. The rest is the
+table of places: 9 to 12 bytes for each call in the source, including the names
+and the locals. The program reads the table only for a stop, a trace or a
+message.
 
 Recording adds about 0.3 microseconds to each call, and 0.15 to 0.35
 nanoseconds for each byte read or written. A call takes 40 bytes on the tape plus the bytes
@@ -1033,6 +1175,9 @@ the recorder in a tape build.
   threads at the same time, such as a data race.
 - If the program closes standard output and opens another file in its place, a
   replay prints what the program wrote to that file.
+- A replay cannot stop at a line without a call, run backwards or change a
+  value. A program that a signal ends, for example at a null pointer, prints no
+  place.
 
 ## Serve an editor or an agent
 

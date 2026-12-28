@@ -1,0 +1,516 @@
+#!/usr/bin/env -S kuda run
+
+// Look inside a replay (build --tape): positions, callers and locals at a
+// divergence, at KUDA_REPLAY_UNTIL and KUDA_REPLAY_BREAK, in
+// KUDA_REPLAY_TRACE and after a failed check. Supply the standalone
+// compiler. In an expected text, @ stands for the folder of the sources.
+var pool: [4194304]u8
+var used: usize
+var output: [65536]u8
+var outputSize: usize
+var file: [262144]u8
+var fileSize: usize
+var compiler: str
+var folder: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a { pool[start + i] = c }
+    for i, c in b { pool[start + a.len + i] = c }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+func path(name: str) -> str { return cat(folder, cat("/", name)) }
+func tape(name: str) -> str { return cat(path(name), ".tape") }
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+func text() -> str { return output[0..outputSize].as_str() }
+
+func save(name: str, data: []u8) -> bool uses /fs:rw {
+    let res = fs.write_file(name, data)
+    return res.err == 0 && res.val == data.len
+}
+func load(name: str) -> str uses /fs:ro {
+    fileSize = 0
+    let f = fs.open_ro(name)
+    if f.err != 0 { return "" }
+    while fileSize < file.len {
+        let part = fs.pread(f.val, fileSize as u64, file[fileSize..file.len])
+        if part.err != 0 || part.val == 0 { break }
+        fileSize += part.val
+    }
+    fs.close(f.val)
+    return file[0..fileSize].as_str()
+}
+
+// @ becomes the last folder of the sources, the one that a program prints.
+func shown(want: str) -> str {
+    var from = folder.len
+    while from > 0 && folder[from - 1] != 47 { from -= 1 }
+    let start = used
+    for c in want {
+        if c != 64 { pool[used] = c; used += 1; continue }
+        for k in folder[from..folder.len] { pool[used] = k; used += 1 }
+        pool[used] = 47
+        used += 1
+    }
+    return pool[start..used].as_str()
+}
+func replaced(source: str, from: str, to: str) -> str {
+    for i in 0..source.len - from.len + 1 {
+        if source[i..i + from.len].as_str() == from { return cat(source[0..i].as_str(), cat(to, source[i + from.len..source.len].as_str())) }
+    }
+    assert(from == "present in the source")
+    return source
+}
+
+func build(name: str, source: str, option: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = cat(path(name), ".kd")
+    if !save(src, source.bytes()) { return false }
+    let args: [8]str = ["-i", "PATH=", compiler, "build", "-o", path(name), src, option]
+    var n: usize = 8
+    if option.len == 0 { n = 7 }
+    if run("/usr/bin/env", args[0..n]) == 0 { return true }
+    eprintln("FAIL building {}\n{}", name, text())
+    return false
+}
+func same(what: str, rc: i32, status: i32, got: str, want: str) -> bool uses /io/stderr:wo {
+    if rc == status && got == shown(want) { return true }
+    eprintln("FAIL {} exit {} expected {}, output [{}] expected [{}]", what, rc, status, got, shown(want))
+    return false
+}
+func holds(what: str, rc: i32, status: i32, part: str) -> bool uses /io/stderr:wo {
+    if rc == status && str.contains(text(), shown(part)) { return true }
+    eprintln("FAIL {} exit {} expected {}, output [{}] expected part [{}]", what, rc, status, text(), shown(part))
+    return false
+}
+func recorded(name: str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(tape(name))
+    let args: [3]str = ["-i", cat("KUDA_RECORD=", tape(name)), path(name)]
+    return run("/usr/bin/env", args)
+}
+// Replays a tape with up to two settings of the form KUDA_REPLAY_...=...
+func replayed(name: str, from: str, first: str, second: str) -> i32 uses /proc:exec {
+    var args: [5]str = ["-i", cat("KUDA_REPLAY=", tape(from)), path(name), "", ""]
+    var n: usize = 2
+    if first.len > 0 { args[n] = cat("KUDA_REPLAY_", first); n += 1 }
+    if second.len > 0 { args[n] = cat("KUDA_REPLAY_", second); n += 1 }
+    args[n] = path(name)
+    return run("/usr/bin/env", args[0..n + 1])
+}
+// The replay stops with this status and exactly this output.
+func stops(name: str, setting: str, status: i32, want: str) -> bool uses /proc:exec, /io/stderr:wo {
+    return same(cat(name, cat(" with ", setting)), replayed(name, name, setting, ""), status, text(), want)
+}
+
+func callsText() -> str {
+    return """
+        pkg calls
+        struct Log { count: usize, }
+        func (l: &mut Log) write(name: str, ready: bool) uses /io/stdout:wo {
+            l.count += 1
+            println("{} {} {}", name,
+                l.count, ready)
+        }
+        func work(l: &mut Log, n: usize) uses /clock:ro, /io/stdout:wo {
+            for i in 0..n {
+                let start = clock.mono_ns()
+                l.write("tick", start > 0)
+            }
+        }
+        func main() uses /clock:ro, /io/stdout:wo {
+            var log = Log.{count: 0}
+            work(&mut log, 1)
+            work(&mut log,
+                2)
+            os.exit(3)
+        }
+        """
+}
+// Seven events for each line: the clock and six writes.
+func until() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !build("calls", callsText(), "--tape") || !same("record calls", recorded("calls"), 3, text(), "tick 1 true\ntick 2 true\ntick 3 true\n") { return false }
+    if !holds("until 1", replayed("calls", "calls", "UNTIL=1", ""), 73, "replay stopped before event 1: clock_gettime\n  at @calls.kd:10 in work\n    n = 1\n    i = 0\n  from @calls.kd:16 in main\n") || !str.starts_with(text(), "replay stopped") { return false }
+    let middle = "tick 1 true\nreplay stopped before event 9: write\n  at @calls.kd:5 in Log.write\n    name = \"tick\"\n    ready = true\n  from @calls.kd:11 in work\n  from @calls.kd:17 in main\n"
+    if !stops("calls", "UNTIL=9", 73, middle) { return false }
+    if !stops("calls", "UNTIL=22", 73, "tick 1 true\ntick 2 true\ntick 3 true\nreplay stopped before event 22: exit_group\n  at @calls.kd:19 in main\n") { return false }
+    println("PASS a replay stops before a chosen event with status 73 and prints the place, the callers and the locals")
+    if !stops("calls", "UNTIL=23", 72, "tick 1 true\ntick 2 true\ntick 3 true\nKUDA_REPLAY_UNTIL=23 was not reached: the replay ended at event 22\n") { return false }
+    let wrong: [5]str = ["0", "x", "-1", "3x", "99999999999999999999"]
+    for w in wrong { if !stops("calls", cat("UNTIL=", w), 72, cat(cat("KUDA_REPLAY_UNTIL=", w), " is not an event number from 1\n")) { return false } }
+    println("PASS an event that never comes, and a wrong number, are reported with status 72")
+    return true
+}
+
+func divergence() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    // Two more lines at the top: the places are those of the program that replays.
+    let other = replaced(replaced(callsText(), "struct Log", "// One\n// Two\nstruct Log"), "\"tick\"", "\"tock\"")
+    if !build("other", other, "--tape") { return false }
+    let first = "replay diverged at event 2: expected write, got write with different arguments\n  at @other.kd:7 in Log.write\n    name = \"tock\"\n    ready = true\n  from @other.kd:13 in work\n  from @other.kd:18 in main\n"
+    if !same("other bytes", replayed("other", "calls", "", ""), 72, text(), first) { return false }
+    let late = replaced(callsText(), "        2)\n", "        2); clock.mono_ns()\n")
+    if !build("late", late, "--tape") || !same("other call", replayed("late", "calls", "", ""), 72, text(), "tick 1 true\ntick 2 true\ntick 3 true\nreplay diverged at event 22: expected exit_group, got clock_gettime\n  at @late.kd:18 in main\n") { return false }
+    println("PASS a divergence prints the place, the callers and the locals of the program that replays")
+    // A changed build can stop too, as long as it asks for the same things.
+    let moved = replaced(callsText(), "func main()", "func other() {}\n\nfunc main()")
+    if !build("moved", moved, "--tape") || !holds("changed build", replayed("moved", "calls", "UNTIL=9", ""), 73, "  at @moved.kd:5 in Log.write\n    name = \"tick\"\n    ready = true\n  from @moved.kd:11 in work\n  from @moved.kd:19 in main\n") ||
+       !holds("changed build to a line", replayed("moved", "calls", "BREAK=moved.kd:19", ""), 73, "replay stopped at @moved.kd:19, before event 8\n  at @moved.kd:19 in main\n") { return false }
+    println("PASS a changed build replays an older tape and stops at its own lines")
+    let whole = load(tape("calls"))
+    if !save(tape("cut"), file[0..whole.len - 80]) || !holds("short tape", replayed("calls", "cut", "BREAK=calls.kd:19", ""), 72, "replay stopped at event 21: the tape ends before write\n  at @calls.kd:5 in Log.write\n") ||
+       !str.ends_with(text(), shown("KUDA_REPLAY_BREAK=calls.kd:19 was not reached: the replay came to @calls.kd:19 0 times\n")) { return false }
+    println("PASS the end of a tape prints the place, and a stop that was not reached")
+    return true
+}
+
+func trace() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg small
+        func show(t: u64) uses /io/stdout:wo { if t > 0 { println("small") } }
+        func main() uses /fs:ro, /clock:ro, /io/stdout:wo {
+            show(clock.mono_ns())
+            println("{}",
+                fs.exists("/no/such/file"))
+        }
+        """
+    if !build("small", source, "--tape") || recorded("small") != 0 { return false }
+    let out = path("small.trace")
+    let setting = cat("TRACE=", out)
+    if !stops("small", setting, 0, "small\nfalse\n") { return false }
+    let kept = cat(load(out), "")
+    let events = "\n1 clock_gettime result=0 bytes=16 at @small.kd:4 in main\n2 write result=5 bytes=0 at @small.kd:2 in show\n3 write result=1 bytes=0 at @small.kd:2 in show\n4 access result=-2 bytes=0 at @small.kd:6 in main\n5 write result=5 bytes=0 at @small.kd:5 in main\n6 write result=1 bytes=0 at @small.kd:5 in main\n7 exit_group result=0 bytes=0 outside main\n"
+    if !str.starts_with(kept, "0 start result=1 bytes=") || !str.ends_with(kept, shown(events)) { eprintln("FAIL trace [{}] expected [{}]", kept, shown(events)); return false }
+    // Each line starts like the line of `kuda tape list`.
+    let args: [5]str = ["-i", compiler, "tape", "list", tape("small")]
+    if run("/usr/bin/env", args) != 0 { return false }
+    var at: usize = 0
+    var lines: usize = 0
+    for i, c in text() {
+        if c != 10 || lines == 8 { continue }
+        while at < kept.len && kept[at] != 10 { at += 1 }
+        let line = text()[lineStart(text(), i)..i].as_str()
+        if !str.starts_with(kept[lineStart(kept, at)..at].as_str(), line) { eprintln("FAIL trace line {} against [{}]", lines, line); return false }
+        at += 1
+        lines += 1
+    }
+    println("PASS a trace has the lines of kuda tape list with places, and the replay is the same")
+    if !stops("small", setting, 72, cat(cat("cannot create the trace ", out), " (error 17)\n")) || load(out) != kept { return false }
+    if !stops("small", cat("TRACE=", path("none/x")), 72, cat(cat("cannot create the trace ", path("none/x")), " (error 2)\n")) { return false }
+    if !holds("full disk", replayed("small", "small", "TRACE=/dev/full", ""), 72, "cannot create the trace /dev/full (error 17)\n") { return false }
+    fs.unlink(out)
+    if !holds("trace up to a stop", replayed("small", "small", setting, "UNTIL=3"), 73, "replay stopped before event 3: write\n") || !str.ends_with(load(out), shown("\n2 write result=5 bytes=0 at @small.kd:2 in show\n")) { return false }
+    println("PASS a trace is a new file and ends where the replay stops")
+    return true
+}
+func lineStart(s: str, end: usize) -> usize {
+    var at = end
+    while at > 0 && s[at - 1] != 10 { at -= 1 }
+    return at
+}
+
+func lines() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !stops("calls", "BREAK=calls.kd:17", 73, "tick 1 true\nreplay stopped at @calls.kd:17, before event 8\n  at @calls.kd:17 in main\n") { return false }
+    // A print makes several calls and counts once.
+    if !stops("calls", "BREAK=calls.kd:5:3", 73, "tick 1 true\ntick 2 true\nreplay stopped at @calls.kd:5, time 3, before event 16\n  at @calls.kd:5 in Log.write\n    name = \"tick\"\n    ready = true\n  from @calls.kd:11 in work\n  from @calls.kd:17 in main\n") { return false }
+    println("PASS a replay stops when it reaches a line for the first and for the n-th time")
+    if !stops("calls", "BREAK=calls.kd:18", 73, "tick 1 true\ntick 2 true\ntick 3 true\nreplay stopped at @calls.kd:19, the first call at or after line 18, before event 22\n  at @calls.kd:19 in main\n") { return false }
+    if !stops("calls", "BREAK=calls.kd:5:4", 72, "tick 1 true\ntick 2 true\ntick 3 true\nKUDA_REPLAY_BREAK=calls.kd:5:4 was not reached: the replay came to @calls.kd:5 3 times\n") { return false }
+    println("PASS a line without a call stops at the next one, and a line that is not reached is reported with status 72")
+    if !stops("calls", "BREAK=calls.kd:20", 72, "KUDA_REPLAY_BREAK=calls.kd:20: no call at or after this line, the last one in @calls.kd is on line 19\n") ||
+       !stops("calls", "BREAK=call.kd:5", 72, "KUDA_REPLAY_BREAK=call.kd:5: no function of this program comes from that file\n") ||
+       !stops("calls", "BREAK=alls.kd:5", 72, "KUDA_REPLAY_BREAK=alls.kd:5: no function of this program comes from that file\n") { return false }
+    let wrong: [7]str = ["calls.kd", "calls.kd:", ":5", "calls.kd:0", "calls.kd:5:0", "calls.kd:5:x", "5"]
+    for w in wrong { if !stops("calls", cat("BREAK=", w), 72, cat(cat("KUDA_REPLAY_BREAK=", w), " is not <file>:<line> or <file>:<line>:<count>, with numbers from 1\n")) { return false } }
+    println("PASS a wrong file, a line after the last call and a wrong form are reported before the replay starts")
+    return statements() && named()
+}
+// One statement counts once, two on a line count twice, and so does each
+// pass of a loop.
+func statements() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg once
+        func one(n: usize) -> usize { return n + 1 }
+        func odd(n: usize) -> bool { return n % 2 == 1 }
+        func maybe(n: usize) -> ?usize { if n > 2 { return none } return some(n) }
+        func Twice<T>(x: T, n: usize) -> T uses /io/stdout:wo { if n > 0 { println("{} {}", x, one(n)) } return x }
+        func work(n: usize) -> usize {
+            defer { one(n) }
+            if odd(one(n)) && odd(n) || odd(one(one(n))) { return one(one(n)) }
+            let a = one(one(n)) + one(n); let b = one(a)
+            let c = n > 1 && odd(n) || n < 1 && odd(n + 1)
+            if c { return 7 }
+            return maybe(n) ?? one(b)
+        }
+        func main() uses /io/stdout:wo {
+            var sum: usize = 1
+            for i in 0..4 { sum += work(i) }
+            for i in 0..3 { while odd(sum) { sum += 1 } }
+            Twice(1 as u8, 1)
+            Twice(true,
+                sum)
+        }
+        """
+    if !build("once", source, "--tape") || recorded("once") != 0 { return false }
+    // Line 8 has two statements. The second runs for the two odd results. On
+    // line 10 each half of the condition makes its first call once.
+    let counts: [8]str = ["7:4", "8:6", "9:4", "10:2", "12:1", "5:2", "16:4", "19:1"]
+    for c in counts {
+        var split: usize = 0
+        while c[split] != 58 { split += 1 }
+        let line = c[0..split].as_str()
+        let times = c[split + 1..c.len].as_str()
+        let next = digitAfter(times)
+        var stopped = ", before event "
+        var passes = " 1 time\n"
+        if times != "1" { stopped = cat(cat(", time ", times), stopped); passes = cat(" ", cat(times, " times\n")) }
+        if !holds(cat("reach ", c), replayed("once", "once", cat("BREAK=once.kd:", c), ""), 73, cat(cat("replay stopped at @once.kd:", line), stopped)) { return false }
+        if !holds(cat("pass ", c), replayed("once", "once", cat(cat("BREAK=once.kd:", line), cat(":", next)), ""), 72, cat(cat("the replay came to @once.kd:", line), passes)) { return false }
+    }
+    println("PASS a statement counts once for each time it runs, in every instance of a generic function")
+    return true
+}
+func digitAfter(s: str) -> str {
+    let digits = "0123456789"
+    let n = (s[0] - 47) as usize
+    return digits[n..n + 1].as_str()
+}
+func named() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let folders: [4]str = ["-p", path("both/a"), path("both/b"), path("both/c")]
+    if run("/bin/mkdir", folders) != 0 || !save(path("both/kuda.toml"), b"[package]\nname = \"both\"\nversion = \"0.1.0\"\nedition = \"2026\"\n") { return false }
+    if !save(path("both/a/part.kd"), b"pkg a\nfunc One() uses /io/stdout:wo { println(\"a\") }\n") || !save(path("both/b/part.kd"), b"pkg b\nfunc Two() uses /io/stdout:wo { println(\"b\") }\n") ||
+       !save(path("both/c/main.kd"), b"pkg main\nimport \"a\"\nimport \"b\"\nfunc main() uses /io/stdout:wo {\n    a.One()\n    b.Two()\n}\n") { return false }
+    let args: [8]str = ["-i", "PATH=", compiler, "build", "--tape", "-o", path("both/main"), path("both/c")]
+    if run("/usr/bin/env", args) != 0 { eprintln("FAIL building two packages: {}", text()); return false }
+    if recorded("both/main") != 0 { return false }
+    if !stops("both/main", "BREAK=part.kd:2", 72, "KUDA_REPLAY_BREAK=part.kd:2 names more than one file: a/part.kd and b/part.kd\n") ||
+       !stops("both/main", "BREAK=b/part.kd:1", 73, "a\nreplay stopped at b/part.kd:2, the first call at or after line 1, before event 3\n  at b/part.kd:2 in Two\n  from c/main.kd:6 in main\n") { return false }
+    println("PASS a file name can be the end of a path, and two files with that name are reported")
+    return true
+}
+
+func values() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg values
+        enum Color: u8 { red, green, blue }
+        struct Point { x: i32, }
+        func here(n: usize) uses /clock:ro { if n == 0 { return } if clock.mono_ns() == 0 { println("never") } }
+        func show(small: u8, minus: i8, name: str, data: []u8, flag: bool, big: u64, low: i64) uses /clock:ro, /io/stdout:wo {
+            var sum = big
+            var count: i32 = -5
+            let color = Color.blue
+            let point = Point.{x: 4}
+            for i in 3..40 { sum = sum * 3 + (i as u64); count -= 1 }
+            for i in 7..9 {
+                let name = i * 2
+                if i == 8 { here(name) }
+                sum += (minus as i64) as u64 + low as u64
+            }
+            let last: u16 = 65535
+            here(point.x as usize + color as usize + last as usize + count as i64 as usize + sum as usize + small as usize + data.len + name.len)
+            if flag { println("done") }
+        }
+        func main() uses /clock:ro, /io/stdout:wo {
+            show(200, -100, "two\\nlines \\x01\\x22", b"abc", true, 18446744073709551615, -9223372036854775807)
+        }
+        """
+    if !build("values", source, "--tape") || recorded("values") != 0 { return false }
+    // The sum is that of the program: 3^37 * (2^64-1) + ... modulo 2^64.
+    if !holds("inner locals", replayed("values", "values", "BREAK=values.kd:13", ""), 73, "  at @values.kd:13 in show\n    small = 200\n    minus = -100\n    data = 0x") ||
+       !holds("inner locals", 73, 73, " len 3\n    flag = true\n    big = 18446744073709551615\n    low = -9223372036854775807\n    sum = ") ||
+       !holds("inner locals", 73, 73, "\n    count = -42\n    color = 2\n    i = 8\n    name = 16\n  from @values.kd:21 in main\n") { return false }
+    if !holds("outer locals", replayed("values", "values", "BREAK=values.kd:17", ""), 73, "\n    name = \"two\\nlines \\x01\\x22\"\n    data = 0x") ||
+       !holds("outer locals", 73, 73, "\n    count = -42\n    color = 2\n    last = 65535\n  from @values.kd:21 in main\n") { return false }
+    if !holds("callee", replayed("values", "values", "UNTIL=1", ""), 73, "  at @values.kd:4 in here\n    n = 16\n  from @values.kd:13 in show\n  from ") { return false }
+    println("PASS a stop prints integers, booleans, enums, texts and slices from registers, slots and arguments")
+    return true
+}
+
+// Prints what the same line shows in a recording and in its replay.
+func fails(name: str, line: str, message: str, callers: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = cat("""
+        pkg main
+        enum Color { red, green }
+        struct Box { data: []u8, }
+        func (b: &Box) at(i: usize) -> u8 { return b.data[i] }
+        func div(a: usize, b: usize) -> usize { return a / b }
+        func cut(b: &Box, n: usize) -> usize { return b.data[n..].len }
+        func name(c: Color) -> str { return match c { .red => "red", .green => "green", } }
+        func deep(n: usize) -> usize { if n == 0 { return div(1, n) } return deep(n - 1) + 1 }
+        func main() uses /io/stdout:wo {
+            let b = Box.{data: b"abc"}
+            let n = os.argc()
+
+        """, cat(cat("    ", line), "\n}\n"))
+    if !build(name, source, "--tape") { return false }
+    let want = cat(message, callers)
+    if !same(cat("record ", name), recorded(name), 70, text(), want) || !same(cat("replay ", name), replayed(name, name, "", ""), 70, text(), want) { return false }
+    return true
+}
+func checks() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !fails("index", "println(\"{}\", b.at(n + 6))", "@index.kd:4: index out of range\n", "  at @index.kd:4 in Box.at\n  from @index.kd:12 in main\n") ||
+       !fails("slice", "println(\"{}\", cut(&b, 9))", "@slice.kd:6: slice bounds out of range\n", "  at @slice.kd:6 in cut\n  from @slice.kd:12 in main\n") ||
+       !fails("divide", "println(\"{}\", div(1, n - 1))", "@divide.kd:5: division by zero\n", "  at @divide.kd:5 in div\n  from @divide.kd:12 in main\n") ||
+       !fails("assertion", "assert(n == 9)", "@assertion.kd:12: assertion failed: n == 9\n", "  at @assertion.kd:12 in main\n") ||
+       !fails("color", "println(\"{}\", name((n + 7) as u32 as Color))", "stopped with status 70\n", "  at @color.kd:7 in name\n  from @color.kd:12 in main\n") ||
+       !fails("space", "arena a(8) { println(\"{}\", a.alloc_zeroed(n * 9).len) }", "runtime/system.kd:227: assertion failed: size <= a.free.len\n", "  at @space.kd:12 in main\n") { return false }
+    var callers = "  at @depth.kd:5 in div\n"
+    for i in 0..31 { callers = cat(callers, "  from @depth.kd:8 in deep\n") }
+    if !fails("depth", "println(\"{}\", deep(40))", "@depth.kd:5: division by zero\n", cat(callers, "  and 11 more callers\n")) { return false }
+    println("PASS a failed check prints its callers in the recording and in the replay")
+    // The message is event 1. Before it, the place is that of the check.
+    if !holds("before the message", replayed("divide", "divide", "UNTIL=1", ""), 73, "replay stopped before event 1: writev\n  at @divide.kd:5 in div\n    a = 1\n    b = 0\n  from @divide.kd:12 in main\n") { return false }
+    println("PASS a stop before the message of a failed check shows the locals at the check")
+    return registers()
+}
+// Enough locals in a loop to fill every register that can hold one.
+func registers() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg many
+        func one(n: usize) -> usize { return n + 1 }
+        func many(n: usize) -> usize {
+            var a = n + 10
+            var b = n + 20
+            var c = n + 30
+            var d = n + 40
+            var e = n + 50
+            var sum: usize = 0
+            for i in 0..60 {
+                sum += one(a) + b * c + d * e
+                a += 1; b += 2; c += 3; d += 4; e += 5
+            }
+            for i in 0..60 { a += b ^ i; b += c ^ i; c += d ^ i; d += e ^ i; e += sum % 7 }
+            return a / (n - 1) + b + c + d + e
+        }
+        func main() uses /io/stdout:wo { println("{}", many(os.argc() as usize)) }
+        """
+    if !build("many", source, "--tape") || recorded("many") != 70 { return false }
+    if !holds("registers at a line", replayed("many", "many", "BREAK=many.kd:11:3", ""), 73, "  at @many.kd:11 in many\n    n = 1\n    a = 13\n    b = 25\n    c = 37\n    d = 49\n    e = 61\n    sum = 6069\n    i = 2\n  from @many.kd:17 in main\n") { return false }
+    if !holds("registers at a check", replayed("many", "many", "UNTIL=1", ""), 73, "  at @many.kd:15 in many\n    n = 1\n    a = 191943095\n    b = 13442534\n    c = 700525\n    d = 24803\n    e = 471\n    sum = 2937650\n  from @many.kd:17 in main\n") { return false }
+    println("PASS a stop finds the locals of a loop in the registers that hold them")
+    return true
+}
+
+func branches() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg turns
+        func nap(ms: u64) { alt { timeout(ms * 1000000) => {}, } }
+        func step(id: usize) uses /io/stdout:wo {
+            nap(id as u64 * 4)
+            println("step {}", id)
+        }
+        func pair() uses /io/stdout:wo {
+            par {
+                { nap(16); println("last") }
+                step(3)
+            }
+        }
+        func main() uses /io/stdout:wo {
+            let outside = os.argc() + 41
+            var sum: usize = 0
+            for i in 0..90 { sum += outside * i }
+            par {
+                { nap(8); let inside: usize = 6; println("inside {}", inside) }
+                step(1)
+                pair()
+            }
+            println("joined {}", sum)
+        }
+        """
+    if !build("turns", source, "--tape") || !same("record turns", recorded("turns"), 0, text(), "step 1\ninside 6\nstep 3\nlast\njoined 168210\n") { return false }
+    if !holds("in a branch", replayed("turns", "turns", "BREAK=turns.kd:5:2", ""), 73, "step 1\ninside 6\nreplay stopped at @turns.kd:5, time 2, before event ") || !holds("in a branch", 73, 73, "\n  at @turns.kd:5 in step, branch 5\n    id = 3\n  from @turns.kd:10 in pair\n  from @turns.kd:20 in main, branch 3\n") { return false }
+    // A local of main that the branch does not use can be in a register,
+    // and the branch has other values there.
+    if !holds("a branch itself", replayed("turns", "turns", "BREAK=turns.kd:18:2", ""), 73, "  at @turns.kd:18 in main, branch 1\n") || !str.ends_with(text(), "\n    inside = 6\n") || (!str.contains(text(), "sum = 168210\n") && !str.contains(text(), "sum = ? (in a register that has another value now)\n")) { eprintln("FAIL a branch itself [{}]", text()); return false }
+    println("PASS a stop in a program with par names the branch and goes on with the callers of the par")
+    let out = path("turns.trace")
+    if !stops("turns", cat("TRACE=", out), 0, "step 1\ninside 6\nstep 3\nlast\njoined 168210\n") { return false }
+    let kept = load(out)
+    if !str.contains(kept, shown(" ppoll result=0 bytes=0 in the scheduler after @turns.kd:2 in nap, branch 5\n")) || !str.contains(kept, shown(" write result=5 bytes=0 at @turns.kd:5 in step, branch 2\n")) || !str.contains(kept, shown(" write result=7 bytes=0 at @turns.kd:22 in main\n")) { eprintln("FAIL trace of branches [{}]", kept); return false }
+    var at: usize = 0
+    while !str.starts_with(kept[at..kept.len].as_str(), " ppoll ") { at += 1 }
+    let event = kept[lineStart(kept, at)..at].as_str()
+    if !holds("in the scheduler", replayed("turns", "turns", cat("UNTIL=", event), ""), 73, ": ppoll\n  in the scheduler after @turns.kd:2 in nap, branch 5\n    ms = 12\n  from @turns.kd:4 in step\n  from @turns.kd:10 in pair\n  from @turns.kd:20 in main, branch 3\n  main waits at @turns.kd:21 in main\n  branches 1-2, 4 wait at @turns.kd:2 in nap\n  branch 3 waits at @turns.kd:11 in pair\n") ||
+       !holds("before a start", replayed("turns", "turns", "UNTIL=3", ""), 73, "\n  main waits at @turns.kd:21 in main\n  branches 2-3 have not started\n") { return false }
+    println("PASS a call of the scheduler lists the places where the other branches wait")
+    return overflow()
+}
+func overflow() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg deeper
+        func down(n: usize) -> usize {
+            var pad: [4096]u8
+            pad[n % 4096] = 1
+            return down(n + 1) + (pad[0] as usize)
+        }
+        func main() uses /io/stdout:wo {
+            par {
+                { println("{}", down(1)) }
+                { println("other") }
+            }
+        }
+        """
+    if !build("deeper", source, "--tape") || !holds("record deeper", recorded("deeper"), 70, "stack overflow\n  at @deeper.kd:5 in down, branch 1\n  from @deeper.kd:5 in down\n") || !str.ends_with(text(), " more callers\n") { return false }
+    let kept = cat(text(), "")
+    if !same("replay deeper", replayed("deeper", "deeper", "", ""), 70, text(), kept) { return false }
+    println("PASS a stack overflow in a branch prints the call that did not fit and its callers")
+    return true
+}
+
+func settings() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg hidden
+        func main() uses /env:ro, /io/stdout:wo {
+            println("{} {} {}", os.env("KUDA_REPLAY_UNTIL") ?? "none", os.env("KUDA_REPLAY_TRACE") ?? "none", os.env("KUDA_REPLAY_BREAK") ?? "none")
+        }
+        """
+    if !build("hidden", source, "--tape") { return false }
+    let own = cat("KUDA_RECORD=", tape("hidden"))
+    let empty: [6]str = ["-i", own, "KUDA_REPLAY_UNTIL=", "KUDA_REPLAY_TRACE=", "KUDA_REPLAY_BREAK=", path("hidden")]
+    if !same("empty settings", run("/usr/bin/env", empty), 0, text(), "none none none\n") { return false }
+    let each: [3]str = ["KUDA_REPLAY_UNTIL=2", "KUDA_REPLAY_TRACE=x", "KUDA_REPLAY_BREAK=hidden.kd:3"]
+    fs.unlink(tape("hidden"))
+    for e in each {
+        let args: [4]str = ["-i", own, e, path("hidden")]
+        if !same("setting in a recording", run("/usr/bin/env", args), 72, text(), "KUDA_REPLAY_UNTIL, KUDA_REPLAY_TRACE and KUDA_REPLAY_BREAK need KUDA_REPLAY=<file>\n") || fs.exists(tape("hidden")) { return false }
+    }
+    println("PASS the settings need a replay, and a recorded program does not see them")
+    // A normal build knows nothing of this.
+    if !build("plain", source, "") { return false }
+    let plain: [3]str = ["-i", "KUDA_REPLAY_UNTIL=1", path("plain")]
+    if !same("plain build", run("/usr/bin/env", plain), 0, text(), "1 none none\n") { return false }
+    let whole = load(path("plain"))
+    if str.contains(whole, "replay") || str.contains(whole, "plain.kd") { eprintln("FAIL a table in a plain build"); return false }
+    let sealed: [9]str = ["-i", "PATH=", compiler, "build", "--tape", "--seal=seccomp", "-o", path("closed"), path("calls.kd")]
+    if run("/usr/bin/env", sealed) != 0 || recorded("closed") != 3 { eprintln("FAIL sealed build [{}]", text()); return false }
+    if !holds("sealed until", replayed("closed", "closed", "UNTIL=9", ""), 73, "  at @calls.kd:5 in Log.write\n") || !holds("sealed break", replayed("closed", "closed", "BREAK=calls.kd:17", cat("TRACE=", path("closed.trace"))), 73, "replay stopped at @calls.kd:17, before event 8\n") { return false }
+    println("PASS a plain build has no table, and a sealed tape build stops too")
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return until() && divergence() && trace() && lines() && values() && checks() && branches() && settings()
+}
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_where path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-where.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let ok = suite()
+    if !ok { eprintln("FAIL where suite") }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok { return 1 }
+    return 0
+}
