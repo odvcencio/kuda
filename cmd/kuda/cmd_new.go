@@ -249,6 +249,7 @@ func DotF64(a: []f64, b: []f64) -> f64 {
     return acc
 }
 
+@target(bin, native)
 func main() -> i32 uses /io/stdout:wo {
     let a: [4]f64 = [1.0f64, 2.0f64, 3.0f64, 4.0f64]
     let b: [4]f64 = [2.0f64, 0.5f64, 1.0f64, 3.0f64]
@@ -290,6 +291,7 @@ func FrustumExtent(scale: f32, bias: f32) -> u32 {
     return v.x as u32
 }
 
+@target(bin)
 func main() -> i32 uses /io/stdout:wo {
     let e: u32 = FrustumExtent(3.0f32, 1.0f32)
     println(e)

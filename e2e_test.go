@@ -1008,6 +1008,26 @@ func TestE2E_Phase5DoctorNewWorkspaceDoc(t *testing.T) {
 	}
 }
 
+// The hosted main functions print to stdout. Neither library target
+// implements that builtin, so exercise the generated artifacts as well.
+func TestScaffoldLibraryTargets(t *testing.T) {
+	tmp := t.TempDir()
+	scene := filepath.Join(tmp, "scene")
+	runLC(t, "new", scene, "--template=scene3d")
+	runLC(t, "build", "--target=wasm32", "-o", filepath.Join(tmp, "scene.wasm"), scene)
+
+	sci := filepath.Join(tmp, "sci")
+	runLC(t, "new", sci, "--template=sci")
+	pkgDir := filepath.Join(tmp, "generated")
+	runLC(t, "build", "--target=gopkg", "--module=example.org/sci", "-o", pkgDir, sci)
+	cmd := exec.Command("go", "build", "./...")
+	cmd.Dir = pkgDir
+	cmd.Env = append(os.Environ(), "GOWORK=off", "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build scaffolded sci package: %v\n%s", err, out)
+	}
+}
+
 func TestE2E_Phase5ArbBootstrapAndAlefConcurrency(t *testing.T) {
 	requireFTLC(t)
 	tmp := t.TempDir()
