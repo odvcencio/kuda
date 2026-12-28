@@ -35,6 +35,32 @@ kuda test --filter nonzero audio_test.kd
 
 Use `--sim` to run tests inside the deterministic simulation environment (`FaultyMemFs` + `VirtualClock`).
 
+### With the self-hosted compiler
+
+The standalone Linux compiler runs `test` blocks with `assert`. It has none of the options above, and no suites, tables, properties or benchmarks yet.
+
+```sh
+kuda test audio_test.kd
+kuda test ./audio
+kuda test --fn fold audio_test.kd
+kuda test --changed ./audio
+kuda test --list audio_test.kd
+```
+
+```text
+PASS nonzero fold
+tests=1 passed=1 failed=0
+```
+
+| Command | What it does |
+| --- | --- |
+| `kuda test FILE` or `DIR` | Runs every `test` block of the file or package, each in its own process |
+| `--fn NAME` | Runs the tests that reach the function `NAME`, directly or through other functions |
+| `--changed` | Runs the tests whose code changed since they last passed. The digests are in `.kuda/test-digests` |
+| `--list FILE` | Prints the tests and runs nothing |
+
+The exit status is `0` when all tests pass, `1` when a test fails, and `2` when the command line is wrong or the tests do not compile. A failure prints its source line first, for example `audio_test.kd:12: assertion failed: fold(128) == 0`.
+
 ## BDD Suites, Tables, and Properties
 
 The grammar supports structured test tiers (`unit`, `integration`, `e2e`), lifecycle hooks (`before`/`after` with `each`/`all`), BDD scenarios (`given`, `when`, `then`), table-driven tests, and property-based tests:

@@ -40,6 +40,101 @@ executable to `dist/kuda` only on success. The bootstrap task runs the
 isolation checks described below on Linux/amd64. The Go test, race, vet
 and fuzz tasks still use the legacy toolchain.
 
+## Run tests
+
+`kuda test` builds the `test` blocks of one file or one package and runs
+them. Save this as `calc.kd`:
+
+~~~kuda
+pkg calc
+
+func Add(a: i32, b: i32) -> i32 { return a + b }
+
+test "adds" { assert(Add(2, 2) == 4) }
+test "is wrong" { assert(Add(2, 2) == 5) }
+~~~
+
+~~~text
+$ ./bin/kuda test calc.kd
+PASS adds
+calc.kd:6: assertion failed: Add(2, 2) == 5
+FAIL is wrong
+tests=2 passed=1 failed=1
+~~~
+
+`PASS`, `FAIL` and the summary go to standard output. The cause of a failure
+goes to standard error, on the line before its `FAIL`.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Every test that ran passed, or there are no tests |
+| 1 | A test failed, or the test program could not be started |
+| 2 | The command line is wrong, or the tests do not compile |
+
+- A test passes only if it runs to its end. A failed `assert`, an index out of
+  range, a crash, an error that leaves the test through `?` or `fail`, and a
+  call to `os.exit` with any status are all failures.
+- Each test runs in its own process. A failure does not stop the later tests,
+  and each test starts with fresh package variables. There is no time limit:
+  a test that never ends stops the run.
+- A test block needs no `uses` list. It can call any function of its package
+  and of the packages it imports.
+- The checker applies the rules for function bodies to test blocks here.
+  `kuda check` and `kuda build` check only the names, types and argument
+  counts in them.
+- Inside a test, `verify.invariant(condition, "message")` works like `assert`.
+  The command does not run `verify` blocks or `func test_name()` functions, and
+  prints a note when it skips some. It has no support for `expect`, suites,
+  tables, properties and benchmarks, and it ignores `@skip`.
+
+Pass a directory to test a package. The command also reads the `*_test.kd`
+files in that directory, which every other command skips, so they must have
+the same `pkg` name. They ship in no build, so `kuda.lock` and the capability
+list in `kuda.toml` do not cover them. Tests in imported packages do not run.
+The modules `std.text`, `std.crypto`, `std.sort` and `x.turboquant` are always
+loaded from the compiler, so it cannot test their source files.
+
+`build` and `run` leave `test` and `verify` blocks out of the program.
+
+`kuda test --list calc.kd` prints the tests of one file and runs nothing.
+`kuda test --emit-harness calc.kd` prints a harness program.
+
+### Run only some tests
+
+~~~sh
+./bin/kuda test --fn Add calc.kd
+./bin/kuda test --fn storage.TblInsert tests/tables_test.kd
+./bin/kuda test --changed calc.kd
+~~~
+
+`--fn Name` runs the tests that reach the function `Name`, directly or through
+other functions. `Name` is a function or a method of the package under test.
+Write `Type.Name` for the method of one type and `pkg.Name` for a function in
+an imported project package. An unknown name exits with status 2. Selection
+follows method names and not receiver types, so a call to `x.Push()` selects
+the tests for every method named `Push`.
+
+`--changed` runs the tests whose code differs from the last time they passed.
+Both options print a count before the tests:
+
+~~~text
+selected=1 skipped=1
+~~~
+
+`--changed` stores one line per test in `.kuda/test-digests`, next to the
+tested file or inside the tested directory, and prints the path when it
+creates the file. A line holds one SHA-256 digest over the body digests that
+`kuda entity list` prints, for the test and for every function, type, constant
+and package variable that it reaches, including those in imported project
+packages. The entry changes only when that test passes. A change of layout
+alone selects nothing.
+
+- With no file, or with a file from another compiler build, every test runs.
+- The digest covers source code only. A test that reads a file, the
+  environment or the clock does not run again when that input changes. Use
+  plain `kuda test` for it.
+- Do not commit `.kuda/`.
+
 ## Generate a parser table
 
 Run the generator twice from the extracted bundle. Each invocation reads
@@ -324,8 +419,9 @@ calc.kd:15: division by zero
   cannot start prints `cannot start a worker thread`.
 - A program with no check carries no message text. A division by a literal
   from 1 through 127 has no zero check.
-- The harness from `test --emit-harness` prints the failed condition of each
-  test before its `FAIL` line.
+- `kuda test` and the harness from `test --emit-harness` print the failed
+  condition of each test before its `FAIL` line. On Linux/arm64, `kuda test`
+  prints only the line of the test.
 
 These cases still stop without a message: a `fail` or `?` that leaves
 `main`, which sets only the exit status; every failed check in a

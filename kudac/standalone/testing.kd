@@ -1,0 +1,540 @@
+pkg main
+
+// `kuda test` compiles each test block of one package as a function and
+// links them behind testMain in the bundled runtime. The driver starts the
+// image once per test, so a failed check ends one test and no other, and
+// each test starts with fresh package variables.
+struct Test {
+    decl: usize,
+    chosen: bool,
+    passed: bool,
+    sum: str,
+    old: str,
+}
+const TestDone: i32 = 94
+const TestFailed: i32 = 95
+var testing: bool
+var tests: [1024]Test
+var testCount: usize
+var otherBlocks: usize
+var isTest: [8192]bool
+
+// Every build skips these blocks. Only `kuda test` records them, and only
+// in the package under test.
+func testDecl() {
+    let block = take("test")
+    if !block { need("verify") }
+    let name = pos
+    if tokens[pos].kind == 3 { pos = pos+1 }
+    else { ident() }
+    while !is("{") {
+        if word() == "" { problem("missing test body") }
+        if is("(") { skipGroup() }
+        else { pos = pos+1 }
+    }
+    let start = pos
+    skipGroup()
+    if !testing || namespace != root { return }
+    if !block { otherBlocks = otherBlocks+1; return }
+    if testCount == tests.len || ndecl+1 == decls.len { problem("test limit") }
+    ndecl = ndecl+1
+    decls[ndecl].kind = Function
+    decls[ndecl].name = name
+    decls[ndecl].ns = namespace
+    decls[ndecl].attr = attrStart
+    decls[ndecl].start = start
+    decls[ndecl].body = start
+    isTest[ndecl] = true
+    for i in 0..testCount {
+        if testName(tests[i].decl) == testName(ndecl) { errorAt(name,"duplicate test name") }
+    }
+    tests[testCount].decl = ndecl
+    testCount = testCount+1
+    for i in start+1..tokens[start].mate {
+        if tokens[i].kind == 1 && (tokens[i].word == "par" || tokens[i].word == "chan" || tokens[i].word == "alt" || (tokens[i].word == "net" && tokens[i+1].word == ".")) { parallel = true }
+    }
+}
+
+// The name as written, so an escape stays on one line of the report.
+func testName(d: usize) -> str {
+    let t = tokens[decls[d].name]
+    if t.kind == 3 { return storage[t.from+1..t.to-1].as_str() }
+    return t.word
+}
+func entryRoutine() -> usize {
+    if testing { return routine(systemNS,"testMain") }
+    return routine(root,"main")
+}
+
+// The body of runTest(number) -> i32. A test returns !void, so that `?` and
+// `fail` end it with an error.
+func dispatchTests() {
+    loadValue(localExpr(1))
+    let number = spill()
+    let out = slot(8)
+    for i in 0..testCount {
+        if nfunc+1 >= funcs.len { problem("function limit") }
+        nfunc = nfunc+1
+        funcs[nfunc].decl = tests[i].decl
+        funcs[nfunc].result = compound(Result,Void,0)
+        funcs[nfunc].size = 8
+        imm(i)
+        rcx(number)
+        if arm64 { arm(0xeb01001f) } else { raw(b"\x48\x39\xc8") }
+        let next = jump(5)
+        target(out)
+        callFunction(nfunc)
+        reload(out)
+        rdi(8)
+        storeValue(I32)
+        leave()
+        here(next)
+    }
+    imm(22)
+    rdi(8)
+    storeValue(I32)
+}
+
+// verify.invariant(condition, "message") in a test block is an assert.
+func invariant() -> usize {
+    let at = pos-1
+    need("(")
+    value(Bool)
+    if take(",") {
+        if tokens[pos].kind != 3 { problem("expected message") }
+        pos = pos+1
+    }
+    need(")")
+    test()
+    trapIf(4,AssertFault,at)
+    return Void
+}
+
+// The call cone of a test holds every declaration that its body names,
+// directly or through other declarations. It follows names, not types: a
+// method call reaches each method with that name. The cone can hold too
+// much, which runs a test that could have been skipped. It must never hold
+// too little. It includes bundled code, because a generic function such as
+// sort.SortBy calls a method of the project.
+var refStart: [8192]usize
+var refEnd: [8192]usize
+var refs: [262144]usize
+var refCount: usize = 1
+var refFrom: [8192]usize
+var cone: [8192]usize
+var coneSize: usize
+var coneOf: [8192]usize
+var coneStamp: usize
+
+func addRef(from: usize, to: usize) {
+    if refFrom[to] == from { return }
+    if refCount == refs.len { problem("call cone limit") }
+    refFrom[to] = from
+    refs[refCount] = to
+    refCount = refCount+1
+}
+func addNamed(from: usize, ns: usize, name: str, call: bool) -> bool {
+    var found = false
+    var d = buckets[hashName(name,ns)]
+    while d != 0 {
+        if decls[d].ns == ns && decls[d].receiver == 0 && tokens[decls[d].name].word == name && (call || decls[d].kind != Function) {
+            addRef(from,d)
+            found = true
+        }
+        d = decls[d].chain
+    }
+    return found
+}
+func addNames(from: usize, begin: usize, end: usize) {
+    let ns = decls[from].ns
+    for i in begin..end {
+        if tokens[i].kind != 1 { continue }
+        let name = tokens[i].word
+        let call = tokens[i+1].word == "("
+        if tokens[i-1].kind == 0 && tokens[i-1].word == "." {
+            let other = packageID(tokens[i-2].word)
+            if other != 0 && imports[ns*256+other] { addNamed(from,other,name,call) }
+            if !call { continue }
+            for d in 1..ndecl+1 {
+                if decls[d].receiver != 0 && tokens[decls[d].name].word == name { addRef(from,d) }
+            }
+            continue
+        }
+        if addNamed(from,ns,name,call) || !call { continue }
+        // Phase_transition and its relatives come from the enum Phase.
+        for j in 1..name.len {
+            if name[j] == 95 { addNamed(from,ns,str.slice(name,0,j),false) }
+        }
+    }
+}
+func references(d: usize) {
+    refStart[d] = refCount
+    let body = decls[d].body
+    if body != 0 { addNames(d,decls[d].attr,tokens[body].mate) }
+    else {
+        // A type of at most `[N][M]pkg.Name`, then an optional sign and name.
+        var end = decls[d].start+1
+        while tokens[end].word == "[" { end = tokens[end].mate+1 }
+        addNames(d,decls[d].start,end+3)
+        if decls[d].initial != 0 { addNames(d,decls[d].initial,decls[d].initial+2) }
+    }
+    refEnd[d] = refCount
+}
+func findCone(d: usize) {
+    coneStamp = coneStamp+1
+    coneSize = 1
+    cone[0] = d
+    coneOf[d] = coneStamp
+    var i: usize = 0
+    while i < coneSize {
+        let at = cone[i]
+        i = i+1
+        if refEnd[at] == 0 { references(at) }
+        for j in refStart[at]..refEnd[at] {
+            let to = refs[j]
+            if coneOf[to] == coneStamp { continue }
+            coneOf[to] = coneStamp
+            cone[coneSize] = to
+            coneSize = coneSize+1
+        }
+    }
+}
+
+// Name is a function or a method of the package under test. pkg.Name is a
+// function of an imported project package, and Type.Name is a method.
+func selectFunction(text: str) -> bool uses /io/stderr:wo {
+    var ns = root
+    var name = text
+    var owner = ""
+    for i in 1..text.len {
+        if text[i] != 46 { continue }
+        owner = str.slice(text,0,i)
+        name = str.slice(text,i+1,text.len)
+        let other = packageID(owner)
+        if other != 0 { ns = other; owner = "" }
+        break
+    }
+    var known = false
+    var wanted: [8192]bool
+    for d in 1..ndecl+1 {
+        if decls[d].ns != ns || decls[d].kind != Function || isTest[d] || trusted[tokens[decls[d].name].unit] { continue }
+        if tokens[decls[d].name].word != name || (owner != "" && receiverName(d) != owner) { continue }
+        wanted[d] = true
+        known = true
+    }
+    if !known {
+        eprintln("kuda test: no function {} in package {}",text,tokens[packages[root]].word)
+        return false
+    }
+    for i in 0..testCount {
+        findCone(tests[i].decl)
+        tests[i].chosen = false
+        for j in 0..coneSize {
+            if wanted[cone[j]] { tests[i].chosen = true }
+        }
+    }
+    return true
+}
+func receiverName(d: usize) -> str {
+    if decls[d].receiver == 0 { return "" }
+    var i = decls[d].receiver+1
+    while tokens[i].word != ":" { i = i+1 }
+    i = i+1
+    while tokens[i].word == "&" || tokens[i].word == "*" || tokens[i].word == "mut" { i = i+1 }
+    return tokens[i].word
+}
+
+// `kuda entity list` names a declaration package::kind::name, or
+// package::fn::Type.name for a method.
+func entityDecl(unit: usize, id: str) -> usize {
+    var at: [2]usize
+    var n: usize = 0
+    for i in 1..id.len {
+        if n < 2 && id[i] == 58 && id[i-1] == 58 { at[n] = i+1; n = n+1 }
+    }
+    if n < 2 { return 0 }
+    let kind = str.slice(id,at[0],at[1]-2)
+    let name = str.slice(id,at[1],id.len)
+    for d in 1..ndecl+1 {
+        if tokens[decls[d].name].unit != unit { continue }
+        if isTest[d] {
+            if kind == "test" && name == testName(d) { return d }
+            continue
+        }
+        let k = decls[d].kind
+        let same = (kind == "fn" && k == Function) || (kind == "struct" && k == Record) || (kind == "enum" && k == Enum) ||
+            (kind == "const" && k == Constant) || (kind == "var" && k == Global)
+        if !same { continue }
+        let word = tokens[decls[d].name].word
+        let owner = receiverName(d)
+        if owner == "" {
+            if name == word { return d }
+        } else if name.len == owner.len+1+word.len && name.starts_with(owner) && name.ends_with(word) && name[owner.len] == 46 { return d }
+    }
+    return 0
+}
+
+// One digest per test covers the body digests of its whole cone. A test is
+// up to date when it passed with exactly this content.
+var declSums: [65536]u32
+var declKnown: [8192]bool
+var coneBytes: [262144]u8
+func sumTests() -> bool uses /io/stderr:wo {
+    for u in 1..unitCount+1 {
+        if trusted[u] { continue }
+        if !kudac.LoadEntities(storage[inputStart[u]..inputEnd[u]]) {
+            eprintln("kuda test: cannot compute digests for {} ({})",unitName[u],kudac.ent_error())
+            return false
+        }
+        var key = kudac.NextEntity(0)
+        while key != 0 {
+            let d = entityDecl(u,kudac.EntityID(key))
+            if d != 0 {
+                kudac.SumEntity(key)
+                for j in 0..8 { declSums[d*8+j] = kudac.pkg_sha_word(j as u32) }
+                declKnown[d] = true
+            }
+            key = kudac.NextEntity(key)
+        }
+    }
+    for i in 0..testCount {
+        findCone(tests[i].decl)
+        var n: usize = 0
+        for j in 0..coneSize {
+            let d = cone[j]
+            // The first line of the digest file covers bundled code.
+            if trusted[tokens[decls[d].name].unit] { continue }
+            if !declKnown[d] {
+                eprintln("kuda test: no digest for {}",tokens[decls[d].name].word)
+                return false
+            }
+            for k in 0..32 { coneBytes[n*32+k] = (declSums[d*8+k/4] >> (24-8*(k%4)) as u32) as u8 }
+            n = n+1
+        }
+        kudac.pkg_sha256_compute(coneBytes[0..n*32])
+        let start = written
+        for j in 0..8 { appendHex(kudac.pkg_sha_word(j as u32) as u64,8) }
+        tests[i].sum = spellings[start..written].as_str()
+    }
+    return true
+}
+func appendHex(n: u64, digits: usize) {
+    let text = "0123456789abcdef"
+    var i = digits
+    while i > 0 {
+        i = i-1
+        appendByte(text[((n >> (4*i)) & 15) as usize])
+    }
+}
+
+// Each line of the digest file is `<digest> <file>::<test name>`. The first
+// line names the format and the compiler build. Another build can change
+// the bundled library or the code of a test, so its entries do not count.
+func digestHead() -> str {
+    let start = written
+    appendText("kuda-test-digests 1 ")
+    appendHex(os.image_sum(),16)
+    return spellings[start..written].as_str()
+}
+func testFile(d: usize) -> str {
+    let path = unitName[tokens[decls[d].name].unit]
+    var start = path.len
+    while start > 0 && path[start-1] != 47 { start = start-1 }
+    return str.slice(path,start,path.len)
+}
+func digestKey(d: usize) -> str { return join(testFile(d),"::",testName(d)) }
+
+// Read the stored digests. Return the lines that belong to other files in
+// the same folder, which a run on one file must keep.
+func readDigests(path: str, head: str, file: str) -> str uses /fs:rw {
+    let start = filled
+    if fs.exists(path) { readSource(path) }
+    let text = storage[start..filled]
+    let mark = written
+    var other: [262144]u8
+    var size: usize = 0
+    var p: usize = 0
+    var valid = false
+    while p < text.len {
+        let begin = p
+        while p < text.len && text[p] != 10 { p = p+1 }
+        let line = text[begin..p].as_str()
+        p = p+1
+        if begin == 0 {
+            valid = line == head
+            if !valid { break }
+            continue
+        }
+        if line.len < 66 || line[64] != 32 { continue }
+        let key = str.slice(line,65,line.len)
+        for i in 0..testCount {
+            if digestKey(tests[i].decl) == key { tests[i].old = str.slice(line,0,64) }
+            written = mark
+        }
+        if file == "" || (key.len > file.len+2 && key.starts_with(file) && key[file.len] == 58) { continue }
+        if line.len+1 > other.len-size { problem("digest file limit") }
+        for i in 0..line.len { other[size+i] = line[i] }
+        size = size+line.len
+        other[size] = 10
+        size = size+1
+    }
+    appendText(other[0..size].as_str())
+    return spellings[mark..written].as_str()
+}
+// Replace an entry only when its test passed. A failed test keeps the
+// digest of its last pass.
+func writeDigests(dir: str, path: str, head: str, other: str) uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let start = written
+    appendText(head)
+    appendByte(10)
+    let empty = written
+    for i in 0..testCount {
+        var sum = tests[i].old
+        if tests[i].passed { sum = tests[i].sum }
+        if sum == "" { continue }
+        appendText(sum)
+        appendByte(32)
+        appendText(testFile(tests[i].decl))
+        appendText("::")
+        appendText(testName(tests[i].decl))
+        appendByte(10)
+    }
+    appendText(other)
+    let data = spellings[start..written]
+    let existed = fs.exists(path)
+    if !existed && start+data.len == empty { return }
+    let made = fs.mkdir_all(dir)
+    let next = join(path,".",numberText(os.pid()))
+    var error = made.err
+    if error == 0 {
+        let saved = fs.write_file(next,data)
+        error = saved.err
+        if error == 0 {
+            let moved = fs.rename(next,path)
+            error = moved.err
+        }
+        if error != 0 { fs.unlink(next) }
+    }
+    if error != 0 { eprintln("kuda test: cannot write {} (error {})",path,error); return }
+    if !existed { println("created {}",path) }
+}
+func numberText(n: usize) -> str {
+    var buf: [24]u8
+    var i: usize = 24
+    var x = n
+    while true {
+        i = i-1
+        buf[i] = (48+x%10) as u8
+        x = x/10
+        if x == 0 { break }
+    }
+    return join(buf[i..24].as_str(),"","")
+}
+
+// The child writes its own message for a failed check or a returned error.
+// Every other status needs one here.
+func explain(at: str, status: i32) uses /io/stderr:wo {
+    if status == TestFailed || (status == 70 && !arm64) { return }
+    if status == 70 { eprintln("{}: a check in this test failed (linux/arm64 builds do not name it)",at) }
+    else if status > 128 { eprintln("{}: test stopped by signal {}",at,status-128) }
+    else { eprintln("{}: test exited with status {} before its end",at,status) }
+}
+func runTests(target: str, changed: bool, name: str) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    for i in 0..testCount { tests[i].chosen = true }
+    if name != "" && !selectFunction(name) { return 2 }
+    var dir = target
+    var file = ""
+    if suffix(target,".kd") { dir = parent(target); file = sourceTail(target) }
+    dir = sourcePath(join(dir,"/",".kuda"))
+    let path = join(dir,"/","test-digests")
+    var head = ""
+    var other = ""
+    var store = false
+    if changed {
+        head = digestHead()
+        store = sumTests()
+        if store { other = readDigests(path,head,file) }
+        else { eprintln("kuda test: --changed runs every test and stores nothing") }
+        for i in 0..testCount {
+            if store && tests[i].sum == tests[i].old { tests[i].chosen = false }
+        }
+    }
+    var chosen: usize = 0
+    for i in 0..testCount { if tests[i].chosen { chosen = chosen+1 } }
+    if changed || name != "" { println("selected={} skipped={}",chosen,testCount-chosen) }
+    var failed: usize = 0
+    if chosen != 0 {
+        let image = temporaryImage()
+        if image == "" { return 1 }
+        for i in 0..testCount {
+            if !tests[i].chosen { continue }
+            let at = tokens[decls[tests[i].decl].name]
+            let site = join(sourceName(at.unit),":",numberText(at.line))
+            let args: [2]str = [numberText(i),site]
+            let rc = proc.spawn(image,args)
+            if rc.err != 0 {
+                fs.unlink(image)
+                eprintln("cannot execute {} (error {})",image,rc.err)
+                return 1
+            }
+            if rc.val == TestDone {
+                tests[i].passed = true
+                println("PASS {}",testName(tests[i].decl))
+            } else {
+                failed = failed+1
+                explain(site,rc.val)
+                println("FAIL {}",testName(tests[i].decl))
+            }
+        }
+        fs.unlink(image)
+    }
+    // --list also shows these, so say that they did not run.
+    var named: usize = 0
+    for d in 1..ndecl+1 {
+        if decls[d].ns == root && decls[d].kind == Function && !isTest[d] && tokens[decls[d].name].word.starts_with("test_") { named = named+1 }
+    }
+    if otherBlocks+named != 0 { eprintln("note: only test blocks run: skipped verify blocks={} test_ functions={}",otherBlocks,named) }
+    if store { writeDigests(dir,path,head,other) }
+    println("tests={} passed={} failed={}",chosen,chosen-failed,failed)
+    if failed != 0 { return 1 }
+    return 0
+}
+func sourceTail(path: str) -> str {
+    var start = path.len
+    while start > 0 && path[start-1] != 47 { start = start-1 }
+    return str.slice(path,start,path.len)
+}
+func testUsage() -> i32 uses /io/stderr:wo {
+    eprintln("usage: kuda test [--fn Name] [--changed] <file.kd|directory>")
+    eprintln("       kuda test --list|--emit-harness <file.kd>")
+    return 2
+}
+func testCommand() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+    let argc = os.argc()
+    if argc > 2 && (os.argv(2) == "--list" || os.argv(2) == "--emit-harness") { return kudac.main() }
+    var name = ""
+    var path = ""
+    var changed = false
+    var i: usize = 2
+    while i < argc {
+        let option = os.argv(i)
+        i = i+1
+        if option == "--changed" { changed = true }
+        else if option == "--fn" {
+            name = os.argv(i)
+            i = i+1
+            if name == "" || name.starts_with("-") { return testUsage() }
+        } else if option == "" || option.starts_with("-") || path != "" { return testUsage() }
+        else { path = option }
+    }
+    if path == "" { return testUsage() }
+    if !fs.exists(path) {
+        eprintln("kuda test: {} does not exist",path)
+        return 2
+    }
+    while path.len > 1 && path[path.len-1] == 47 { path = str.slice(path,0,path.len-1) }
+    testing = true
+    if !loadProgram(path) { return 2 }
+    compile()
+    return runTests(path,changed,name)
+}

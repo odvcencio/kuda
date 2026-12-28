@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `kuda test` in the self-hosted compiler runs tests. It used to list them and exit with status 0, even when a test would fail. It now builds the `test` blocks of a file or a package directory, runs each one in its own process, prints `PASS` or `FAIL` per test and a summary such as `tests=3 passed=2 failed=1`, and exits with status 1 when a test fails. `kuda test --list` prints the old listing. See "Run tests" in `kudac/standalone/README.md`.
+- `kuda build -o` and `kuda run` accept files that contain `test` and `verify` blocks and leave the blocks out of the program. They used to stop with `near 'test': var`.
 - The self-hosted compiler rejects eight ways a program could read zero or drop a failure without saying so. See "Rules that reject a silent zero" in `kudac/standalone/README.md` and section 3.5 of `docs/SPEC.md`.
   - `KD3203` now covers a discarded `-> !T` or bare `!` result.
   - `KD2016` reports a function that can end without returning its declared value.
@@ -28,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The build writes the capability rows, operations and allowed system calls to `<output>.seal.json`.
   - `--seal-deny=name,...` removes system calls from the list.
   - A build without `--seal` produces the same bytes as before. See "Seal a program" in `kudac/standalone/README.md`.
+- `kuda test --fn Name` runs only the tests that reach the function `Name`. `kuda test --changed` runs only the tests whose code changed since they last passed, using digests in `.kuda/test-digests`.
 - `kuda lint --strict` in the self-hosted toolchain reports three one-spelling rules: `KD7015` (`x = x + y`), `KD7016` (`module` as the package clause) and `KD7017` (`{name}` in a string outside a print call). Plain `kuda lint` is unchanged.
 
 ## [0.14.0] - 2026-12-27
