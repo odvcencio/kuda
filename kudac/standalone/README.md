@@ -677,7 +677,9 @@ saturate at the largest unsigned 64-bit value. Counts cover reachable
 application code. Runtime helpers are excluded. A trap or explicit
 process exit skips the report. The compiler rejects instrumentation of
 `@realtime` code with KD3402. The default `--instrument=none` emits no
-counters. Native package builds accept `--simd=auto` and `--simd=scalar`.
+counters. Native package builds accept `--simd=auto`, the default, and
+`--simd=scalar`, which leaves out the
+[vector code](#loops-that-handle-16-bytes-per-step) of Linux/amd64 programs.
 A forced SIMD feature that this backend cannot emit produces KD2414.
 
 ## Seal a program
@@ -827,12 +829,12 @@ $ ./bin/kuda facts mean.kd
    code   frame      stack  calls  checks  loops  arena  function  [system calls]
     338     136        312      2       2      1     no  system.printNumber  [write]
     246     128        168      2       0      1     no  system.printText  [write]
+    183      24         32      0       1      1     no  mean.Mean  []
     114      96        416      3       0      0     no  mean.main  [write]
-    114      24         32      0       1      1     no  mean.Mean  []
      58      16         32      0       0      0     no  system.sys  [write]
      36      16         32      0       0      0     no  system.borrow  []
      31      16         32      0       0      0     no  system.readWord  []
-functions=7 code=937 file=1402 data=569424 stack=416
+functions=7 code=1006 file=1474 data=569424 stack=416
 ~~~
 
 `code`, `frame` and `stack` are bytes. The last line gives the totals of the
@@ -902,9 +904,9 @@ Details that explain a number you did not expect:
   "platform": "linux/amd64",
   "package": "mean",
   "program": {
-    "file_bytes": 1402,
+    "file_bytes": 1474,
     "functions": 7,
-    "code_bytes": 937,
+    "code_bytes": 1006,
     "data_bytes": 569424,
     "stack_bytes_max": 416,
     "checks": 3,
@@ -915,7 +917,7 @@ Details that explain a number you did not expect:
     {"name": "system.printNumber", "code_bytes": 338}
   ],
   "functions": [
-    {"name": "mean.Mean", "file": "mean.kd", "line": 4, "address": "0x400166", "code_bytes": 114, "frame_bytes": 24, "stack_bytes_max": 32, "calls": [], "allocates": false, "uses_arena": false, "system_calls": [], "failure_calls": ["writev", "exit_group"], "checks": {"bounds": 0, "division": 1, "assert": 0, "error_number": 0}, "loops": 1, "expanded": false}
+    {"name": "mean.Mean", "file": "mean.kd", "line": 4, "address": "0x400166", "code_bytes": 183, "frame_bytes": 24, "stack_bytes_max": 32, "calls": [], "allocates": false, "uses_arena": false, "system_calls": [], "failure_calls": ["writev", "exit_group"], "checks": {"bounds": 0, "division": 1, "assert": 0, "error_number": 0}, "loops": 1, "expanded": false}
   ]
 }
 ~~~
@@ -1788,7 +1790,7 @@ func main() -> i32 { return down(0) as i32 }
 
 ## Speed of Linux/amd64 programs
 
-The package compiler does four things to make Linux/amd64 programs faster.
+The package compiler does five things to make Linux/amd64 programs faster.
 They need no flag:
 
 - It keeps the most used locals of each function in registers.
@@ -1797,6 +1799,8 @@ They need no flag:
 - It leaves out an index or division check when a stated rule proves that
   the check cannot fail.
 - It expands a very small function at its calls.
+- It handles 16 bytes per step in a loop that fills, copies, compares or
+  sums an array or slice.
 
 Output for Linux/arm64 and macOS has none of this and still keeps every
 local on the stack.
@@ -1809,7 +1813,7 @@ compiler's source.
 
 | Program | Locals on the stack | Locals in registers | Now | `gcc -O0` | `gcc -O2` |
 | --- | --- | --- | --- | --- | --- |
-| Prime sieve | 490 ms | 144 ms | 117 ms | 488 ms | 96 ms |
+| Prime sieve | 490 ms | 144 ms | 112 ms | 488 ms | 96 ms |
 | Recursive Fibonacci | 226 ms | 112 ms | 30 ms | 160 ms | 21 ms |
 | FNV hash over 1 MiB, 200 rounds | 307 ms | 145 ms | 145 ms | 327 ms | 146 ms |
 | Matrix multiplication | 75 ms | 18 ms | 15 ms | 44 ms | 14 ms |
@@ -1912,8 +1916,8 @@ before the loop, and the check goes away.
 | Option | Effect |
 | --- | --- |
 | `--proof-opt=on` | Leave out proven checks. This is the default. |
-| `--proof-opt=off` | Keep every check. Use it to compare a program with and without the proofs. |
-| `--proof-opt=count` | As `on`, and print how many checks were left out. |
+| `--proof-opt=off` | Check every index, so every loop handles one element at a time. Use it to compare a program with and without the proofs. |
+| `--proof-opt=count` | As `on`, and print how many checks were left out and how many loops got [vector code](#loops-that-handle-16-bytes-per-step). |
 
 ```sh
 ./bin/kuda build --proof-opt=count -o ./app app.kd
@@ -1921,6 +1925,7 @@ before the loop, and the check goes away.
 
 ```text
 proof-opt: removed 3 of 6 index checks and 0 of 0 division checks
+proof-opt: loops with vector code: 1
 ```
 
 The numbers count places in the emitted code, so a function that is expanded
@@ -1929,6 +1934,80 @@ and is not counted. In the compiler's own source 541 of 8,641 index checks go
 away. Of the programs in the table, matrix multiplication gains about 12% of
 its time from the proofs, the sieve about 2% and the hash nothing. The option
 has no effect on Linux/arm64 output.
+
+### Loops that handle 16 bytes per step
+
+These four loops handle 16 bytes per step instead of one element:
+
+```kuda
+for i in 0..n { xs[i] = c }                                // fill
+for i in 0..n { xs[i + at] = ys[i] }                       // copy
+for i in 0..n { if xs[i] != ys[i] { return false } }       // compare
+for x in xs { total += x as usize }                        // sum
+```
+
+The program behaves as if each loop took one element at a time. That includes
+slices that overlap, an index check that fails, and a sum that wraps.
+
+The compiler looks for these shapes and no others:
+
+| Shape | The whole body of the `for` loop | Elements |
+| --- | --- | --- |
+| Fill | `xs[i] = c` | `bool` and integers of 1, 2, 4 or 8 bytes |
+| Copy | `xs[i] = ys[i]`, both with the same element type | the same |
+| Compare | `if xs[i] != ys[i] { ... }` without `else`, both with the same element type. The block can hold anything. | the same |
+| Sum | `h += xs[i] as usize` or `h = h + (xs[i] as usize)`, where `h` is a `usize` or `u64` local or parameter | `u8`, `usize` and `u64` |
+
+- `i` is a `usize`. The range can be `a..b` or `a..=b`. In `for i, x in ys`,
+  `x` can stand for `ys[i]`.
+- An index is `i` plus or minus `usize` values that the loop does not change:
+  numbers, constants, variables, struct fields, `.len`, casts to `usize`, and
+  products of these. `row * width + i` and `i - 1` are fine. `2 * i`, `n - i`
+  and `ys[order[i]]` are not.
+- `xs` and `ys` are arrays or slices, given by a name or by struct fields as
+  in `self.data[i]`. A reference to an array works too.
+- `c` is a value that the loop does not change. It can use arithmetic and
+  casts, but no call, no element of an array, `/` or `%`.
+
+A loop that differs in any point runs one element at a time, as before. So
+does a loop in a `par` branch or a `defer` body, and a loop over a constant
+range of fewer than 32 elements.
+
+The compiler emits the usual loop and puts a faster one in front of it. When
+the program reaches the loop, the faster one does this:
+
+1. It counts the elements in the range. If they are fewer than 8 or fill
+   less than 16 bytes, it does nothing. It leaves out the elements that lie
+   outside a slice.
+2. A copy compares the two addresses. If the target starts 1 to 15 bytes
+   after the source, it does nothing, because each step would read bytes that
+   it has yet to write. Every other overlap is safe.
+3. It handles as many steps of 16 bytes as fit and moves `i` past them. A
+   comparison stops before the step that holds a difference.
+
+The usual loop then does the rest: the last elements, the element that
+differs, and an index check that fails, with the same message as before.
+
+The table shows the best of 15 runs with 1 MiB of `u8`, 400 rounds, on the
+host described above:
+
+| Loop | One element at a time | 16 bytes per step | `gcc -O2` | `gcc -O2 -fno-tree-vectorize` |
+| --- | --- | --- | --- | --- |
+| Fill | 44.8 ms | 4.9 ms | 5.2 ms | 5.2 ms |
+| Copy | 108.3 ms | 6.7 ms | 6.0 ms | 6.2 ms |
+| Compare | 134.6 ms | 10.6 ms | 57.7 ms | 58.6 ms |
+| Sum | 75.7 ms | 7.8 ms | 34.5 ms | 76.1 ms |
+
+GCC calls `memset` and `memcpy` for the first two. These use wider registers
+where the processor has them, so with 16 KiB of data they take half the time
+of this code. A comparison of 40 bytes that differ in the first one takes
+about 1.5 ns longer than before.
+
+The code uses SSE2, which every x86-64 processor has. It adds 55 to 150 bytes
+for each loop. `--simd=scalar` leaves it out and keeps the proofs.
+`--proof-opt=off` leaves out both. A program built with `--tape` or
+`--instrument=counts` also handles one element at a time, because a replay
+and a count refer to single iterations.
 
 ### Small functions expanded at their calls
 
