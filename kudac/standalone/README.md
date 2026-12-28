@@ -863,7 +863,9 @@ masked access, a scene transform, integer saturation and reductions.
 
 `kuda verify` probes vector loads and stores with empty slice inputs.
 It also checks local fixed arrays, full slices, literal offsets and active
-lanes from literal masks. A counterexample identifies the call site.
+lanes from literal and repeated masks. For gather and scatter it pairs
+each active lane with its index, including negative signed indices.
+A counterexample identifies the call site.
 Dynamic indices and masks can still require runtime checks. A call that
 can trap also counts toward the caller’s `@no_panic` check. In a
 `@constant_time` function, use fixed offsets and public masks.
