@@ -240,11 +240,20 @@ func pool() uses /io/stdout:wo {
 // Two consecutive TQ3 rows share a warp. Lanes 0..11 read one 48-byte
 // group from the even row and lanes 12..23 read the odd row. A lane
 // consumes four adjacent codes, so at most two words hold its 12 bits.
-func tq3_dot() uses /io/stdout:wo {
+func tq3_dot(offset: i32) uses /io/stdout:wo {
+    if offset < 0 {
+        line("""
+                shfl.sync.idx.b32 %lo, %packed, %index, 31, 0xffffffff;
+                add.u32 %tmp, %index, 1;
+                shfl.sync.idx.b32 %hi, %packed, %tmp, 31, 0xffffffff;
+        """)
+    } else {
+        // The last lane ends at bit 31. Never fetch a thirteenth word.
+        println("    ld.shared.u32 %lo, [%sh+{}];", offset)
+        line("    mov.u32 %hi, 0;")
+        println("    @%cross ld.shared.u32 %hi, [%sh+{}];", offset + 4)
+    }
     line("""
-            shfl.sync.idx.b32 %lo, %packed, %index, 31, 0xffffffff;
-            add.u32 %tmp, %index, 1;
-            shfl.sync.idx.b32 %hi, %packed, %tmp, 31, 0xffffffff;
             shf.r.wrap.b32 %codes, %lo, %hi, %shift;
             shfl.sync.idx.b32 %scale, %norm, %ng, 31, 0xffffffff;
     """)
@@ -263,21 +272,26 @@ func tq3_dot() uses /io/stdout:wo {
     """)
 }
 
-func tq3_group() uses /io/stdout:wo {
+func tq3_group(offset: i32) uses /io/stdout:wo {
+    if offset < 0 {
+        line("""
+                mov.u32 %packed, 0;
+                @%read ld.global.nc.u32 %packed, [%weights];
+        """)
+    }
     line("""
-            mov.u32 %packed, 0;
-            @%read ld.global.nc.u32 %packed, [%weights];
             ld.global.nc.v4.f32 {%x0,%x1,%x2,%x3}, [%x];
             mov.u32 %index, %word;
             mov.u32 %ng, %g;
     """)
-    tq3_dot()
+    tq3_dot(offset)
     line("""
             fma.rn.f32 %a, %scale, %dot, %a;
             add.u32 %index, %word, 12;
             add.u32 %ng, %g, %groups;
     """)
-    tq3_dot()
+    if offset < 0 { tq3_dot(offset) }
+    else { tq3_dot(offset + 192) }
     line("""
             fma.rn.f32 %b, %scale, %dot, %b;
             add.u32 %g, %g, 1;
@@ -288,9 +302,10 @@ func tq3_group() uses /io/stdout:wo {
 
 // The host checks complete tiles and 2..16 groups per row. Norms for
 // both rows fit in one warp, for FP32 as well as the compact byte LUT.
-func tq3() uses /io/stdout:wo {
+func tq3(staged: bool) uses /io/stdout:wo {
+    if staged { line("    .visible .entry kd_expert_tq3_staged(") }
+    else { line("    .visible .entry kd_expert_tq3(") }
     line("""
-        .visible .entry kd_expert_tq3(
             .param .u64 BANK, .param .u64 INPUT, .param .u64 OUTPUT,
             .param .u64 IDS, .param .u64 TABLE, .param .u32 FORMAT,
             .param .u32 ROWS, .param .u32 COLS, .param .u32 PITCH,
@@ -358,7 +373,27 @@ func tq3() uses /io/stdout:wo {
             @%second sub.u32 %w, %w, 12;
             @%second add.u32 %tmp, %tmp, 1;
             mad.wide.u32 %weights, %tmp, %rowbytes, %bank;
-            mad.wide.u32 %weights, %w, 4, %weights;
+    """)
+    if staged {
+        // Each warp stages two 192-byte rows. Twelve lanes per row
+        // request aligned vectors instead of many small reads over PCIe.
+        line("""
+                .shared .align 16 .u32 tile[384];
+                .reg .u32 %sh, %src, %v<4>;
+                .reg .pred %cross;
+                mad.wide.u32 %weights, %w, 16, %weights;
+                mov.u32 %tmp, %tid.x;
+                mov.u32 %sh, tile;
+                shr.u32 %w, %tmp, 5;
+                mad.lo.u32 %sh, %w, 384, %sh;
+                mad.lo.u32 %src, %lane, 16, %sh;
+                mad.lo.u32 %sh, %word, 4, %sh;
+                setp.gt.u32 %cross, %shift, 20;
+        """)
+    } else {
+        line("    mad.wide.u32 %weights, %w, 4, %weights;")
+    }
+    line("""
             mul.lo.u32 %tmp, %slot, %stride;
             mad.lo.u32 %tmp, %lane, 4, %tmp;
             mad.wide.u32 %x, %tmp, 4, %x;
@@ -369,7 +404,21 @@ func tq3() uses /io/stdout:wo {
             mov.u32 %g, 0;
         TILE:
     """)
-    for i in 0..2 { tq3_group() }
+    if staged {
+        line("""
+                @%read ld.global.nc.v4.u32 {%v0,%v1,%v2,%v3}, [%weights];
+                @%read st.shared.v4.u32 [%src], {%v0,%v1,%v2,%v3};
+                bar.warp.sync 0xffffffff;
+        """)
+        tq3_group(0)
+        tq3_group(48)
+        tq3_group(96)
+        tq3_group(144)
+        // All lanes finish the last shared read before the next tile.
+        line("    bar.warp.sync 0xffffffff;")
+    } else {
+        for i in 0..2 { tq3_group(-1) }
+    }
     line("""
             setp.lt.u32 %test, %g, %groups;
             @%test bra TILE;
@@ -395,7 +444,8 @@ func main() -> i32 uses /io/stdout:wo {
     line(".target sm_75")
     line(".address_size 64")
     experts()
-    tq3()
+    tq3(false)
+    tq3(true)
     codec()
     pool()
     return 0

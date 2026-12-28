@@ -287,7 +287,7 @@ and results except where indicated. Bias pointers may be null.
 
 ### Expert sums, speech, embeddings and Selena textures
 
-Run `kuda run scripts/ptx_readout.kd` to emit four kernels for
+Run `kuda run scripts/ptx_readout.kd` to emit five kernels for
 SM 7.5 or later. Pass device pointers before the 32-bit dimensions.
 Keep element counts within signed 32-bit range.
 
@@ -307,6 +307,12 @@ Keep element counts within signed 32-bit range.
   blocks of 128 threads. Align the bank to four bytes, input to 16 and
   output to eight. Use valid route IDs and keep element offsets within
   32 bits. The warp uses the same FMA and XOR reduction order as Eos decode.
+- For mapped host banks, use `kd_expert_tq3_staged` with the same arguments
+  and launch dimensions. It stages four complete groups per row in shared
+  memory. Columns must be divisible by 512. Align the bank and expert
+  pitch to 16 bytes. For both kernels, the pitch must cover a complete
+  matrix and preserve the bank alignment for each expert. A nonzero input
+  stride must be divisible by four floats.
 - `kd_neucodec_fsq` takes unsigned 16-bit speech codes, 16-byte aligned
   row-major weights with eight columns, optional bias, output and output
   width. Launch 128 threads per block across the width, with one frame
