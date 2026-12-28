@@ -1,8 +1,8 @@
 # Rebuild Kuda with the standalone Linux compiler
 
 Run these commands from the extracted Linux/amd64 bundle. Choose new
-output names. The compiler opens outputs exclusively to protect existing
-files.
+output names. Native builds create executables exclusively. The formatter and other
+commands have their own output policies.
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -14,10 +14,34 @@ cmp rebuilt next
 ```
 
 The first build uses the Kuda library sources embedded in the ELF. The
-second reads those sources from disk. Use the second form after editing the
+second reads those sources from disk. The manifest names the compiler
+modules, runtime and library sources. The seed carries the raw parser
+table forward only when the grammar binary matches byte for byte. Use the second form after editing the
 runtime or standard library. Manifest paths are relative to the working
 directory. Only use a trusted library manifest. It defines the private
 Linux runtime and its system call interface.
+
+## Check a package and inspect a file
+
+~~~sh
+./bin/kuda check --json kudac/standalone
+./bin/kuda check --json kudac/standalone/scan.kd
+./bin/kuda verify --json kudac/standalone/scan.kd
+./bin/kuda targets
+~~~
+
+A directory check parses each file separately, requires one package name
+and checks declarations together in filename order. It skips test files.
+The normalized package must fit in 256 KiB. Check each imported package
+separately. For a single file, the CLI also accepts `lint`, `fmt`,
+`doc`, `test` and `verify`. Contract offsets are zero-based byte offsets in
+the original file. A single-file check may need a type declared by a sibling.
+
+Use `build -o OUTPUT INPUT` for the package compiler. The single-file
+driver takes positional paths, for example
+`build --target=native --platform=linux/arm64 input.kd output`. It
+has different runtime and language coverage. The package compiler
+builds the compiler itself and DeltaDB on Linux/amd64.
 
 ## Build DeltaDB
 
@@ -70,15 +94,15 @@ kuda build -o "$TMPDIR/package-native" scripts/package_selfhost_native.kd
 "$TMPDIR/package-native" "$(command -v kuda)" ./dist/standalone
 ```
 
-If an older seed lacks script support, first use it to build
-`kudac/standalone` with its embedded library. Use that output to rebuild
-once with `--bundle kudac/standalone/native.libs` from the repository root.
+Use a seed that includes the command driver and parser tables. An older
+preview that only supports builds cannot supply these resources.
 
 ## Scope and trust
 
-This preview supports `version` and `build` on Linux/amd64. The initial
+This preview runs on Linux/amd64. The initial
 seed was bootstrapped with the earlier Go-based Kuda native compiler.
-The standalone compiler now rebuilds from its own Kuda sources. A fixed
+The parser tables came from the earlier bootstrap driver. Rebuilding
+from the packaged sources requires only the supplied compiler ELF. A fixed
 point establishes reproducibility for the given seed. Verify the seed's
 provenance independently before trusting it.
 
@@ -86,8 +110,8 @@ Use trusted programs. This compiler implements the language subset used
 by its own sources and the DeltaDB server. It checks access to runtime
 operations against the entry function and implements bounds checks,
 thread counts and scoped disk-write limits. It lacks the full compiler's
-manifest policy enforcement, borrow and race analysis, verification,
-diagnostic coverage, editor tools and other targets. Unsupported syntax
+manifest policy enforcement, complete borrow and race analysis, formal
+verification, diagnostic coverage and editor tools. Unsupported syntax
 can fail or compile differently. The full compiler's release checks still
 apply.
 

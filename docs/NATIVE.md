@@ -508,9 +508,16 @@ rejects named handles that are neither moved nor closed. The table holds
 256 handles. Opening or delegating when full returns error 28.
 
 The Linux native build supplies the built-in types for these features.
-The standalone `kudac check` command does not supply them. Run
-`kuda run scripts/test_kudac_native_v011.kd` and
-`kuda run scripts/test_kudac_native_io.kd` from the repository root.
+The standalone checker does not supply them. From the unpacked Linux/amd64
+preview, run both suites against the compiler you want to test.
+
+~~~sh
+./bin/kuda build -o ./features scripts/test_kudac_native_v011.kd
+./features ./bin/kuda
+./bin/kuda build -o ./native-io scripts/test_kudac_native_io.kd
+./native-io ./bin/kuda
+~~~
+
 Both suites passed on Linux AMD64 with an empty `PATH` for the native
 compiler and its programs. The feature suite also verified ARM64 ELF64
 output. ARM64 execution was skipped because QEMU was unavailable.

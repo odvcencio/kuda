@@ -61,10 +61,37 @@ func mount(mut args: []mut str, at: usize, from: str, to: str) -> usize {
     args[at+2] = to
     return at+3
 }
+// Bind the exact library inputs, excluding the seed's raw parser tables
+// and sources already covered by the standalone directory.
+var inputs: [64]str
+var inputCount: usize
+func readInputs() ! uses /fs:ro {
+    arena files(16384) {
+        let data = fs.read_file(files,manifest)?
+        var i: usize = 0
+        while i < data.len {
+            var start = i
+            while i < data.len && data[i] > 32 {
+                if data[i] == 61 { start = i+1 }
+                i = i+1
+            }
+            if i > start {
+                let file = data[start..i].as_str()
+                if !file.starts_with("kudac/standalone/") && file != "grammar/kuda.gtsv3raw" {
+                    if inputCount == inputs.len { fail 28 }
+                    inputs[inputCount] = cat(file,"")
+                    inputCount = inputCount+1
+                }
+            }
+            i = i+1
+        }
+    }
+}
+
 func stage(seed: str, name: str, source: bool, edit: bool, db: str) -> str uses /proc:exec, /io/stderr:wo, /io/stdout:wo {
     let dir = cat(output,name)
     mkdir(dir)
-    var args: [96]str
+    var args: [224]str
     args[0] = "bwrap"
     args[1] = "--die-with-parent"
     args[2] = "--unshare-net"
@@ -81,8 +108,7 @@ func stage(seed: str, name: str, source: bool, edit: bool, db: str) -> str uses 
         n = mount(args,n,src,target)
         if edit { n = mount(args,n,cat(output,"/edited.kd"),"/kudac/standalone/packages.kd") }
         if source {
-            var files: [5]str = ["emit/native/linux.kd","stdlib/text.kd","stdlib/crypto.kd","stdlib/sort.kd","x/turboquant.kd"]
-            for i in 0..files.len { n = mount(args,n,files[i],cat("/",files[i])) }
+            for i in 0..inputCount { n = mount(args,n,inputs[i],cat("/",inputs[i])) }
         }
     }
     args[n] = "--bind"
@@ -114,11 +140,21 @@ func reject(seed: str, file: str, source: str, why: str) ! uses /fs:rw, /proc:ex
     assert(status == 2 && !fs.exists(bad))
     assert(str.contains(str.from_bytes(captured[0..size]),why))
 }
+func diagnostic(seed: str, command: str, file: str, source: str, want: i32, marker: str) ! uses /fs:rw, /proc:exec {
+    let path = cat(output,file)
+    save(path,source.bytes())?
+    var args: [6]str = ["-i","PATH=",seed,command,"--json",path]
+    var size: usize
+    let status = proc.run("/usr/bin/env",args,b"",captured,&mut size,5000)?
+    assert(status == want && str.contains(str.from_bytes(captured[0..size]),marker))
+}
+
 func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if os.argc() < 3 || os.argc() > 4 {
         eprintln("usage: selfhost_native seed-elf new-output-directory [deltadb-root]")
         fail 2
     }
+    readInputs()?
     output = os.argv(2)
     mkdir(output)
     // Start with the seed's embedded library to allow a previous release
@@ -146,6 +182,26 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     reject(four,"/extern.kd","pkg test\nextern \"linux\" func sys();\nfunc main() {}","foreign call outside Linux runtime")?
     reject(four,"/denied.kd","pkg test\nfunc main() { fs.exists(\"x\") }","missing capability")?
     reject(four,"/unknown.kd","pkg test\nfunc main() { unknown() }","unresolved name")?
+    reject(four,"/stdin.kd","pkg p\nfunc main() { arena a(16) { let data = io.read_stdin(a) } }","missing capability")?
+    var check: [4]str = [four,"check","--json",src]
+    run(check)
+    assert(str.contains(line(),"\"ok\":true"))
+    let pkgDir = cat(output,"/siblings")
+    mkdir(pkgDir)
+    save(cat(pkgDir,"/a.kd"),b"pkg p\nfunc f(s: Shared) -> i32 { return s.v }\n")?
+    save(cat(pkgDir,"/b.kd"),b"pkg p\nstruct Shared { v: i32, }\n")?
+    check[3] = pkgDir
+    run(check)
+    assert(str.contains(line(),"\"ok\":true"))
+    save(cat(pkgDir,"/c.kd"),b"pkg p\nstruct Shared { other: u8, }\n")?
+    var size: usize
+    let rc = proc.run("/usr/bin/env",check,b"",captured,&mut size,5000)?
+    assert(rc == 1 && str.contains(str.from_bytes(captured[0..size]),"KD2001"))
+    diagnostic(four,"check","/parse.kd","pkg p\nfunc bad( {",1,"KD1001")?
+    diagnostic(four,"check","/asi.kd","pkg p\nstruct R { v: i32, }\nfunc f(r: ?R) -> i32 {\n return (r ?? R.{ v: 0 }).v\n}\n",0,"\"ok\":true")?
+    diagnostic(four,"verify","/badIndex.kd","pkg p\nfunc f(s: []u8) -> u8 {\n return s[0]\n}",1,"\"offsets\":[38]")?
+    diagnostic(four,"verify","/guarded.kd","pkg p\nfunc f(s: []u8) -> !u8 {\n if s.len == 0 || s[0] == 1 { fail 22 }\n return s[0]\n}",0,"\"ok\":true")?
+    diagnostic(four,"verify","/div.kd","pkg p\nfunc f(n: i32) -> i32 {\n return 1 / n\n}",1,"div_non_zero")?
     if os.argc() == 4 {
         let first = stage(three,"/serverA",false,false,os.argv(3))
         let second = stage(four,"/serverB",false,false,os.argv(3))
