@@ -245,8 +245,9 @@ kuda run scripts/test_ptx_projection.kd -- "$(command -v kuda)" ./emit-projectio
 Use one-dimensional launches, disjoint contiguous row-major buffers
 and 64-bit device pointers. Counts are positive 32-bit integers at most
 2³¹−1. Keep the grid and total output row count within that limit too.
-Use 16-byte aligned buffers, finite values, and input width `K` divisible
-by 64. Weights have one row per output. Each Q4 byte holds the low code
+Use 16-byte aligned buffers and an input width `K` divisible by 64.
+Keep inputs and FP32 intermediates finite, including the RMS sum of
+squares and dot products. Weights have one row per output. Each Q4 byte holds the low code
 first, with zero at code 8. Q8 uses signed bytes. Both have one float32
 scale per group of 64 consecutive weights in each row.
 
@@ -267,7 +268,9 @@ and results except where indicated. Bias pointers may be null.
 
 - `kd_q8_quant` takes input, signed byte output, scale output and `K`.
   Launch one warp per group of 64 values. The scale is max absolute
-  value divided by 127. All-zero groups produce zeros.
+  value divided by 127. Groups whose scale rounds to zero produce zeros.
+  For a positive scale whose reciprocal overflows, the kernel divides
+  directly by the scale.
 - `kd_q8_add_norm` takes residual, delta, RMS weights, normalized output,
   signed byte output, scale output, `K` and positive float32 epsilon.
   Launch one block of 256 threads. It updates the residual in place.
