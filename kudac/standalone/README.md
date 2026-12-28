@@ -168,6 +168,23 @@ name across branches, including mixed atomic and ordinary access. These
 checks do not establish race freedom through aliases or function calls.
 An arena with an unevaluated capacity fails a declared arena budget.
 
+The native tools report KD8003 when the source estimate for
+`@budget(stack = 4KiB)` exceeds the limit. A package build also checks
+the final frame sizes along the longest direct call chain for each
+reachable specialization. The source estimate uses declared local and
+parameter types. It cannot predict all temporaries, alignment, external
+calls or runtime stack use. A successful source check can still fail at
+build time.
+
+`@budget(steps = 100)` counts statements, direct calls and loop iterations.
+KD8005 means the limit was exceeded or the checker could not establish
+a bound. A literal range and a simple local counter with a single unit
+update have inferred bounds. For other loops, `@loop_bound(10)` supplies a
+trusted maximum per loop. A recursive call requires an explicit
+`@stack_bound(128B)` for a stack estimate. Recursion still has no proven
+step bound. These annotations are assumptions, with no runtime enforcement.
+Steps do not measure elapsed time or machine instructions.
+
 ## Count calls and loop iterations
 
 Run this example from the extracted archive.

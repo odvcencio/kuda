@@ -1134,7 +1134,7 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
         si = si + 1u32
     }
 
-    if !g_sema_overflow { fl_no_panic(src); fl_float_modes(src) }
+    if !g_sema_overflow { fl_no_panic(src); fl_float_modes(src); sema_costs(src) }
 
     // Pass 4: Validate direct and transitive capability requirements.
     si = 0u32
@@ -1239,6 +1239,8 @@ var safety_bindings: [2048]ChildSpan
 var safety_bound: usize
 
 func safety_budget(src: []u8, di: u32) {
+    cost_has_stack[di] = false
+    cost_has_steps[di] = false
     safety_has_arena = false
     safety_arena_limit = SAFETY_MAX
     safety_thread_limit = SAFETY_MAX
@@ -1263,7 +1265,15 @@ func safety_budget(src: []u8, di: u32) {
                 sema_push_diag(3006,SEMA_SEV_ERROR,k.st,di)
             } else if key == "arena" { safety_arena_limit = amount; safety_has_arena = true }
             else if key == "threads" { safety_thread_limit = amount }
-            else if key != "stack" && key != "alloc" && key != "disk_write" && key != "steps" {
+            else if key == "stack" {
+                if cost_has_stack[di] { sema_push_diag(3006,SEMA_SEV_ERROR,k.st,di) }
+                cost_has_stack[di] = true
+                cost_stack_limit[di] = amount
+            } else if key == "steps" {
+                if cost_has_steps[di] { sema_push_diag(3006,SEMA_SEV_ERROR,k.st,di) }
+                cost_has_steps[di] = true
+                cost_step_limit[di] = amount
+            } else if key != "alloc" && key != "disk_write" {
                 sema_push_diag(3006,SEMA_SEV_ERROR,k.st,di)
             }
         }
@@ -2651,7 +2661,7 @@ func fl_methods(src: []u8,di: u32,run: bool) {
 func sema_flow(blob: []u8,src: []u8) {
     fl_word_end = 0
     fl_parts_used = 0
-    for i in 0..g_node_count { fl_guarded[i] = false; fl_part_slot[i] = 0 }
+    for i in 0..g_node_count { fl_guarded[i] = false; fl_part_slot[i] = 0; cost_target[i] = AST_SYM_NONE; cost_receiver[i] = 0 }
     fl_is_negative = 0
     fl_import_count = 0
     fl_constant_count = 0
@@ -2985,6 +2995,7 @@ func fl_call(src: []u8,n: u32) -> FlowValue {
         let key = fl_text(src,lw_last[name])
         method = key
         let index = fl_find(src,base)
+        if index != fl_count { cost_receiver[n] = fl_vars[index].value.shape }
         if index != fl_count && fl_vars[index].value.owner != 0 {
             for di in 0..g_ast_decl_count {
                 if fl_method[di] == fl_vars[index].value.owner && ast_src_eq(src,ast_name_start[di],ast_name_end[di],key) {
@@ -3041,6 +3052,7 @@ func fl_call(src: []u8,n: u32) -> FlowValue {
         }
         ch = lw_next[ch]
     }
+    cost_target[n] = callee
     fl_unsafe_call(src,n,text,callee)
     if text.starts_with("simd.") || text == "mul_hi" || text == "mul_wide" {
         fl_vector_call(src,n,text,first.shape,second,last)
@@ -4475,4 +4487,223 @@ func fl_product(a: u32,b: u32,op: str,n: u32) -> u32 {
         fl_powers[dim+(i as u32)] = power as i32
     }
     return fl_reduce_unit(dim)
+}
+
+// Source-level stack and step checks use the visible tree built by
+// sema_flow. A missing proof or arithmetic overflow is never a small cost.
+// Native package emission also checks the final machine frame sizes.
+var cost_has_stack: [4096]bool
+var cost_has_steps: [4096]bool
+var cost_stack_limit: [4096]u64
+var cost_step_limit: [4096]u64
+var cost_target: [131072]u32
+var cost_receiver: [131072]u32
+var cost_state: [4096]u32
+var cost_steps: [4096]u64
+var cost_peak: [4096]u64
+var cost_frame: [4096]u64
+var cost_child: [4096]u64
+var cost_loop_limit: [4096]u64
+
+func cost_add(a: u64,b: u64) -> u64 {
+    if b > SAFETY_MAX-a { return SAFETY_MAX }
+    return a+b
+}
+func cost_mul(a: u64,b: u64) -> u64 {
+    if a == SAFETY_MAX || b == SAFETY_MAX { return SAFETY_MAX }
+    if b != 0 && a > SAFETY_MAX/b { return SAFETY_MAX }
+    return a*b
+}
+func cost_align(a: u64,b: u64) -> u64 {
+    let rem = a%b
+    if rem == 0 { return a }
+    return cost_add(a,b-rem)
+}
+func cost_amount(s: str) -> u64 {
+    let n = safety_amount(s.bytes(),ChildSpan.{sym:0,st:0,en:s.len as u32})
+    if !safety_amount_valid { return SAFETY_MAX }
+    return n
+}
+func cost_local(src: []u8,di: u32,n: u32) {
+    var ty = fl_after(src,n,":")
+    var count = 1u64
+    while ty != 0 && fl_sym(ty) == fl_array_type {
+        let length = cost_amount(fl_text(src,lw_next[lw_first[ty]]))
+        count = cost_mul(count,length)
+        ty = lw_last[ty]
+    }
+    var width = fl_width(src,ty)
+    if width == 0 {
+        width = 8
+        let name = fl_text(src,ty)
+        if name == "str" || name.starts_with("[]") { width = 16 }
+    }
+    var alignment = width
+    if alignment > 8 { alignment = 8 }
+    cost_frame[di] = cost_add(cost_align(cost_frame[di],alignment),cost_mul(count,width))
+}
+// Recognize a fresh local counter followed immediately by a while loop
+// whose only statement advances it by one. There can be no alias, skipped
+// update or narrowing wrap on the way to either literal endpoint.
+func cost_while(src: []u8,n: u32,prev: u32) -> u64 {
+    let test = lw_next[lw_first[n]]
+    if fl_text(src,test) == "false" { return 0 }
+    if fl_sym(test) != fl_binary || fl_text(src,lw_first[prev]) != "var" { return SAFETY_MAX }
+    let spec = lw_next[lw_first[prev]]
+    if fl_sym(spec) != safety_var_sym || lw_next[spec] != 0 { return SAFETY_MAX }
+    let name = fl_text(src,lw_first[spec])
+    if fl_text(src,lw_first[test]) != name { return SAFETY_MAX }
+    let ty = fl_text(src,fl_after(src,spec,":"))
+    if ty != "usize" && ty != "i64" && ty != "u64" { return SAFETY_MAX }
+    let a = cost_amount(fl_text(src,fl_after(src,spec,"=")))
+    let b = cost_amount(fl_text(src,lw_last[test]))
+    if a > 9223372036854775807u64 || b > 9223372036854775807u64 { return SAFETY_MAX }
+    let op = fl_text(src,lw_next[lw_first[test]])
+    if op != "<" && op != ">" { return SAFETY_MAX }
+    let block = lw_last[n]
+    let update = lw_next[lw_first[block]]
+    if fl_sym(update) != safety_assign_sym || lw_next[update] != lw_last[block] { return SAFETY_MAX }
+    if fl_text(src,lw_first[update]) != name { return SAFETY_MAX }
+    let assign = lw_next[lw_first[update]]
+    var increment = fl_text(src,assign)
+    var rhs = lw_next[assign]
+    if increment == "=" {
+        if fl_sym(rhs) != fl_binary || fl_text(src,lw_first[rhs]) != name { return SAFETY_MAX }
+        let kind = fl_text(src,lw_next[lw_first[rhs]])
+        if kind == "+" { increment = "+=" }
+        if kind == "-" { increment = "-=" }
+        rhs = lw_last[rhs]
+    }
+    if cost_amount(fl_text(src,rhs)) != 1 { return SAFETY_MAX }
+    if op == "<" && increment == "+=" {
+        if b < a { return 0 }
+        return b-a
+    }
+    if op == ">" && increment == "-=" {
+        if a < b { return 0 }
+        return a-b
+    }
+    return SAFETY_MAX
+}
+func cost_trips(src: []u8,n: u32,di: u32,prev: u32) -> u64 {
+    if fl_sym(n) == fl_for {
+        let lo = fl_after(src,n,"in")
+        let op = lw_next[lo]
+        let hi = lw_next[op]
+        let token = fl_text(src,op)
+        if token == ".." || token == "..=" {
+            let left = cost_amount(fl_text(src,lo))
+            let right = cost_amount(fl_text(src,hi))
+            if left != SAFETY_MAX && right != SAFETY_MAX {
+                if left > right { return 0 }
+                if token == "..=" { return cost_add(right-left,1) }
+                return right-left
+            }
+        }
+    } else {
+        let count = cost_while(src,n,prev)
+        if count != SAFETY_MAX { return count }
+    }
+    return cost_loop_limit[di]
+}
+
+// Flow already resolves functions and linear receivers. A non-linear
+// receiver can also identify a local method by its declared concrete type.
+func cost_method(src: []u8,receiver: u32,name: u32) -> u32 {
+    if receiver == 0 || fl_sym(name) != g_ssym_field_expr { return AST_SYM_NONE }
+    var base = receiver
+    if fl_text(src,base).starts_with("&") { base = lw_last[base] }
+    let ty = fl_text(src,base)
+    let method = fl_text(src,lw_last[name])
+    for di in 0..g_ast_decl_count {
+        if ast_kind[di] != AST_DECL_FN || !ast_src_eq(src,ast_name_start[di],ast_name_end[di],method) { continue }
+        let param = fl_child(ast_cst_node[di],g_sym_param)
+        if param == 0 { continue }
+        var target = lw_last[param]
+        if fl_text(src,target).starts_with("&") { target = lw_last[target] }
+        if fl_text(src,target) == ty { return di as u32 }
+    }
+    return AST_SYM_NONE
+}
+// A loop costs one statement plus its iteration charge and body for
+// each trip. Calls in conditions must also be paid on the final test.
+func cost_tree(src: []u8,di: u32,n: u32,depth: usize,prev: u32) -> u64 {
+    if n == 0 { return 0 }
+    if depth >= 128 { cost_frame[di] = SAFETY_MAX; return SAFETY_MAX }
+    let sym = fl_sym(n)
+    let first = lw_first[n]
+    if first == 0 { return 0 }
+    if sym == safety_var_sym || sym == g_sym_param { cost_local(src,di,n) }
+    var steps = 0u64
+    if sym == g_ssym_call_expr {
+        var callee = cost_target[n]
+        if callee == AST_SYM_NONE { callee = cost_method(src,cost_receiver[n],first) }
+        if callee != AST_SYM_NONE && ast_kind[callee] == AST_DECL_FN {
+            if cost_state[callee] == 1 {
+                let bound = fl_argument(src,callee,"stack_bound","")
+                let bytes = cost_amount(bound)
+                if bytes == 0 { cost_child[di] = SAFETY_MAX }
+                else if bytes > cost_child[di] { cost_child[di] = bytes }
+                steps = SAFETY_MAX
+            } else {
+                cost_function(src,callee,depth+1)
+                if cost_peak[callee] > cost_child[di] { cost_child[di] = cost_peak[callee] }
+                steps = cost_steps[callee]
+            }
+        } else {
+            // There is no step proof for an unknown call or an extern.
+            steps = SAFETY_MAX
+        }
+    }
+    let loop = sym == fl_for || sym == fl_while
+    var blockCost = 0u64
+    var before = 0u32
+    var ch = first
+    while ch != 0 {
+        let kind = fl_sym(ch)
+        let value = cost_tree(src,di,ch,depth+1,before)
+        before = ch
+        if loop && kind == g_sym_block {
+            blockCost = value
+        } else if sym == fl_if && (kind == g_sym_block || kind == fl_if) {
+            if value > blockCost { blockCost = value }
+        } else {
+            if sym == g_sym_block && lw_first[ch] != 0 { steps = cost_add(steps,1) }
+            steps = cost_add(steps,value)
+        }
+        ch = lw_next[ch]
+    }
+    if loop {
+        let trips = cost_trips(src,n,di,prev)
+        if trips == 0 { return steps }
+        let per = cost_add(blockCost,1)
+        if sym == fl_while { return cost_add(steps,cost_mul(trips,cost_add(per,steps))) }
+        return cost_add(steps,cost_mul(trips,per))
+    }
+    return cost_add(steps,blockCost)
+}
+func cost_function(src: []u8,di: u32,depth: usize) {
+    if cost_state[di] == 2 { return }
+    cost_state[di] = 1
+    cost_frame[di] = 16
+    cost_child[di] = 0
+    cost_loop_limit[di] = cost_amount(fl_argument(src,di,"loop_bound",""))
+    if cost_loop_limit[di] == 0 { cost_loop_limit[di] = SAFETY_MAX }
+    cost_steps[di] = cost_tree(src,di,ast_cst_node[di],depth+1,0)
+    cost_peak[di] = cost_add(cost_align(cost_frame[di],16),cost_child[di])
+    cost_state[di] = 2
+}
+func sema_costs(src: []u8) {
+    for i in 0..g_ast_decl_count { cost_state[i] = 0 }
+    for i in 0..g_ast_decl_count {
+        let di = i as u32
+        if ast_kind[di] != AST_DECL_FN || (!cost_has_stack[di] && !cost_has_steps[di]) { continue }
+        cost_function(src,di,0)
+        if cost_has_stack[di] && (cost_peak[di] == SAFETY_MAX || cost_peak[di] > cost_stack_limit[di]) {
+            sema_push_diag(8003,SEMA_SEV_ERROR,ast_name_start[di],di)
+        }
+        if cost_has_steps[di] && (cost_steps[di] == SAFETY_MAX || cost_steps[di] > cost_step_limit[di]) {
+            sema_push_diag(8005,SEMA_SEV_ERROR,ast_name_start[di],di)
+        }
+    }
 }
