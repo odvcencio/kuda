@@ -56,27 +56,16 @@ func convert(from: usize, to: usize) {
     } else { narrow(to) }
 }
 func numeric(want: usize) -> usize {
-    let n = number(word())
+    let n = numberAs(word(),want)
     pos = pos+1
     var t = literalType
     if t == 0 {
-        if decimalScale > 0 { t = F64 }
-        else if want >= Byte && want <= F64 { t = want }
+        if want >= Byte && want <= F64 { t = want }
         else { t = I64 }
     }
     imm(n)
-    if floating(t) {
-        convert(I64,t)
-        if decimalScale > 1 {
-            fpIn(t)
-            imm(decimalScale)
-            prefix(t)
-            raw(b"\x48\x0f\x2a\xc8")
-            prefix(t)
-            raw(b"\x0f\x5e\xc1")
-            fpOut(t)
-        }
-    } else { narrow(t) }
+    if floating(t) && literalType == 0 { convert(I64,t) }
+    else { narrow(t) }
     return t
 }
 func compareBytes(op: str) -> usize {
@@ -90,11 +79,101 @@ func compareBytes(op: str) -> usize {
     else { problem("invalid slice operator") }
     return Bool
 }
-func fpBinary(t: usize, op: str) -> usize {
+// The first operand is in rax, the second in rcx. Keep both original bit
+// patterns until the result is selected, including signaling NaN payloads.
+func fpPair(t: usize) {
     fpIn(t)
     byte(102)
     if t == F64 { byte(72) }
     raw(b"\x0f\x6e\xc9")
+}
+func chooseBound(t: usize, name: str) {
+    var cond = condition(">",signed(t))
+    if name == "max" { cond = condition("<",signed(t)) }
+    if !floating(t) {
+        raw(b"\x48\x39\xc8")
+        raw(b"\x48\x0f"); byte(64+cond); byte(193)
+        return
+    }
+    fpPair(t)
+    if t == F64 { byte(102) }
+    raw(b"\x0f\x2e\xc1") // ucomis[s/d] x,y
+    let distinct = jump(5)
+    let unordered = jump(10)
+    // Equal numbers differ in bits only at opposite signed zeros.
+    if name == "min" { raw(b"\x48\x09\xc8") }
+    else { raw(b"\x48\x21\xc8") }
+    let equalDone = jump(0)
+    here(unordered)
+    if t == F64 { byte(102) }
+    raw(b"\x0f\x2e\xc0\x48\x0f\x4b\xc1") // if x is ordered, take y
+    let nanDone = jump(0)
+    here(distinct)
+    raw(b"\x48\x0f"); byte(64+cond); byte(193)
+    here(equalDone)
+    here(nanDone)
+}
+func integral(t: usize, name: str) {
+    var mode: usize = 0
+    if name == "floor" { mode = 1 }
+    if name == "ceil" { mode = 2 }
+    if name == "round" { mode = 3 }
+    if name == "round_even" { mode = 4 }
+    let p = slot(40)
+    save(p-8)
+    if t == F32 { imm(23) } else { imm(52) }
+    save(p-16)
+    if t == F32 { imm(127) } else { imm(1023) }
+    save(p-24)
+    imm(mode)
+    save(p-32)
+    rawCall(routine(systemNS,"roundBits"),p)
+    loadValue(U64)
+}
+func mathCall(name: str, want: usize, prelude: bool) -> usize {
+    let bound = name == "min" || name == "max"
+    need("(")
+    let x = value(want)
+    if !floating(x) && !(prelude && bound && x >= Byte && x <= I64) { problem("expected floating-point argument") }
+    var t = x
+    if bound || name == "copysign" {
+        // Finish evaluating x before y can modify its source.
+        let left = spill()
+        need(",")
+        let y = value(x)
+        if x != y {
+            if !floating(x) || !floating(y) { problem("incompatible operand types") }
+            t = F64
+            convert(y,t)
+        }
+        raw(b"\x48\x89\xc1")
+        reload(left)
+        convert(x,t)
+        if bound { chooseBound(t,name) }
+        else {
+            // x ^ ((x ^ y) & signMask)
+            raw(b"\x48\x31\xc1")
+            if t == F32 { raw(b"\x81\xe1\x00\x00\x00\x80") }
+            else { raw(b"\x48\xc1\xe9\x3f\x48\xc1\xe1\x3f") }
+            raw(b"\x48\x31\xc8")
+        }
+    } else if name == "abs" {
+        if t == F32 { raw(b"\x25\xff\xff\xff\x7f") }
+        else { raw(b"\x48\x0f\xba\xf0\x3f") }
+    } else if name == "sqrt" {
+        fpIn(t)
+        prefix(t)
+        raw(b"\x0f\x51\xc0")
+        fpOut(t)
+    } else if name == "ceil" || name == "floor" || name == "trunc" || name == "round" || name == "round_even" {
+        integral(t,name)
+    } else { problem("unsupported math operation") }
+    take(",")
+    need(")")
+    return t
+}
+func fpBinary(t: usize, op: str) -> usize {
+    fpPair(t)
     let cc = condition(op,false)
     if cc != 0 {
         if t == F64 { byte(102) }
