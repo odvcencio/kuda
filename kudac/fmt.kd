@@ -1,7 +1,7 @@
 // Pure-Kuda zero-allocation canonical Kuda source formatter over gtsv3.kd CST leaf spans.
 // Preserves comments, strings, @attrs, and achieves strict idempotence:
 //   fmt(fmt(src)) == fmt(src).
-// Static .bss footprint: ~136 KiB (<= 256 KiB budget). Zero heap allocs, zero memfs (KD7003).
+// Static .bss footprint: ~160 KiB (<= 256 KiB budget). Zero heap allocs, zero memfs (KD7003).
 pkg kudac
 
 const FMT_BUF_CAP: u32 = 131072u32
@@ -32,7 +32,6 @@ var g_fmt_buf: [131072]u8
 var g_fmt_len: u32 = 0u32
 var g_fmt_overflow: bool = false
 
-var g_fmt_indent: [2048]u32
 var g_fsym_int_lit: u32 = 4294967295u32
 
 var g_fmt_syms_ready: u32 = 0u32
@@ -121,6 +120,8 @@ func fmt_prev_allows_prefix(prev_k: u32) -> bool {
 }
 
 func fmt_classify(src: []u8, sym: u32, st: u32, en: u32, prev_k: u32) -> u32 {
+    // Keywords like file and at are also valid names in expressions.
+    if sym == g_sym_identifier { return FTK_WORD }
     if sym == g_fsym_comment {
         return FTK_COMMENT
     }
@@ -255,8 +256,171 @@ func fmt_need_space(prev_k: u32, cur_k: u32, src: []u8, cst: u32, cen: u32) -> b
     return true
 }
 
-// The editor API retains comments inside bodies. The command mirrors the Go
-// formatter, whose parser attaches only file-level comments to declarations.
+// Count specs, not import declarations. A run may combine individual
+// imports with an existing group. Comments do not split a run.
+struct FmtImports {
+    count: u32,
+    end: u32,
+}
+var g_fmt_imports: [4096]FmtImports
+
+func fmt_index_imports(root: u32, src: []u8, spec: u32) {
+    var runs = 0usize
+    var active = false
+    var in_decl = false
+    var loose = false
+    walk_begin(root, 0)
+    while walk_next() {
+        let nd = walk_node()
+        let sym = cst_sym[nd] as u32
+        if walk_leaving {
+            if sym == g_sym_import_decl { in_decl = false }
+            continue
+        }
+        if sym == g_sym_annotated_item || sym == g_sym_pkg_decl {
+            active = false
+            // No nested declaration can add a top-level import.
+            walk_leaving = true
+        } else if sym == g_sym_import_decl {
+            if !active {
+                if runs >= g_fmt_imports.len { g_fmt_overflow = true; return }
+                g_fmt_imports[runs] = FmtImports.{}
+                runs = runs + 1
+                active = true
+            }
+            in_decl = true
+            let st = walk_start()
+            let p = asi_skip_ws_comments(src, st + 6)
+            loose = (p as usize) < src.len && src[p as usize] != 40u8
+            g_fmt_imports[runs-1].end = st + cst_size[nd]
+        } else if in_decl && sym == spec {
+            g_fmt_imports[runs-1].count = g_fmt_imports[runs-1].count + 1
+        } else if active && !in_decl && loose && sym == g_fsym_comment {
+            let st = walk_start()
+            if fmt_count_newlines(src, g_fmt_imports[runs-1].end, st) == 0 {
+                g_fmt_imports[runs-1].end = st + cst_size[nd]
+            }
+        }
+    }
+    if walk_overflow { g_fmt_overflow = true }
+}
+
+func fmt_put_comment(src: []u8, st: u32, en: u32) {
+    var stop = en
+    while stop > st && (src[(stop-1) as usize] == 32u8 || src[(stop-1) as usize] == 9u8 || src[(stop-1) as usize] == 13u8) {
+        stop = stop - 1
+    }
+    fmt_put_span(src, st, stop)
+}
+
+// Comments embedded in a selection move above the complete spec. Walk
+// only this subtree a second time, leaving the outer traversal intact.
+func fmt_import_notes(src: []u8, grouped: bool) {
+    let depth = walk_depth
+    let node = g_ast_stk_nd[depth]
+    let off = g_ast_stk_off[depth]
+    while walk_next() {
+        if walk_depth == depth { break }
+        if !walk_leaving && (cst_sym[walk_node()] as u32) == g_fsym_comment {
+            let st = walk_start()
+            fmt_put_comment(src, st, st + cst_size[walk_node()])
+            fmt_put(10u8)
+            if grouped { fmt_put_indent(1) }
+        }
+    }
+    walk_leaving = false
+    walk_push(node, off)
+}
+
+// Enter on the first import_decl and leave on the last declaration or
+// its trailing comment. Keep the original ordering, paths and aliases.
+func fmt_import_run(src: []u8, spec: u32, run: FmtImports) -> bool {
+    var after_spec = false
+    var detached = false
+    let keyword = walk_start()
+    let grouped = run.count != 1
+    var emitted = false
+    if grouped {
+        fmt_put_span(src, keyword, keyword + 6)
+        fmt_put(32u8)
+        fmt_put(40u8)
+        emitted = true
+    }
+    var inside = false
+    var prev = FTK_NONE
+    var tail = 0u32
+    while walk_next() {
+        let nd = walk_node()
+        let sym = cst_sym[nd] as u32
+        let st = walk_start()
+        let en = st + cst_size[nd]
+        if walk_leaving {
+            if sym == spec {
+                inside = false
+                after_spec = true
+                tail = en
+            }
+            if (sym == g_sym_import_decl || sym == g_fsym_comment) && en == run.end { break }
+            continue
+        }
+        if inside && sym == g_fsym_comment { continue }
+        if sym == spec || sym == g_fsym_comment {
+            let trailing = sym == g_fsym_comment && tail > 0 && fmt_count_newlines(src, tail, st) == 0
+            if trailing {
+                fmt_put(32u8)
+            } else {
+                if !grouped && after_spec && !detached {
+                    // A lone spec loses its parentheses. Keep following
+                    // standalone comments separate from its trailing note.
+                    fmt_put(10u8)
+                    detached = true
+                }
+                if emitted { fmt_put(10u8) }
+                if grouped { fmt_put_indent(1) }
+            }
+            emitted = true
+            if sym == g_fsym_comment {
+                fmt_put_comment(src, st, en)
+                tail = 0
+                continue
+            }
+            fmt_import_notes(src, grouped)
+            if !grouped {
+                fmt_put_span(src, keyword, keyword + 6)
+                fmt_put(32u8)
+            }
+            inside = true
+            tail = 0
+            prev = FTK_NONE
+        }
+        if !inside || cst_kids_len[nd] != 0 || en <= st { continue }
+        let kind = fmt_classify(src, sym, st, en, prev)
+        if kind == FTK_SEMI { continue }
+        if prev == FTK_COMMA && kind == FTK_RBRACE && g_fmt_len > 0 {
+            g_fmt_len = g_fmt_len - 1
+        } else if prev == FTK_COMMA || prev == FTK_KW_SP || (kind == FTK_KW_SP && prev != FTK_NONE) {
+            fmt_put(32u8)
+        }
+        fmt_put_span(src, st, en)
+        prev = kind
+    }
+    if grouped {
+        fmt_put(10u8)
+        fmt_put(41u8)
+    }
+    return detached
+}
+
+// At the operator in "target = target op ...", the buffer already contains
+// both formatted targets. Compare them here so spaces inside an index do not
+// make a second formatting pass discover a new compound assignment.
+func fmt_same_target(start: u32, equal: u32) -> bool {
+    if equal < 2 || start >= equal - 1 || equal + 2 >= g_fmt_len {
+        return false
+    }
+    return ast_span_eq(g_fmt_buf, start, equal - 1, equal + 2, g_fmt_len)
+}
+
 func fmt_source(blob: []u8, root: u32, src: []u8) -> u32 {
     return fmt_render(blob, root, src, true)
 }
@@ -267,6 +431,9 @@ func fmt_render(blob: []u8, root: u32, src: []u8, keep_nested: bool) -> u32 {
     }
     if g_fmt_syms_ready == 0 {
         fmt_init_syms(blob)
+    }
+    if g_lint_syms_ready == 0 {
+        lint_init_syms(blob)
     }
     g_fmt_len = 0
     g_fmt_overflow = false
@@ -279,9 +446,9 @@ func fmt_render(blob: []u8, root: u32, src: []u8, keep_nested: bool) -> u32 {
     let cap_entry: u32 = ast_find_sym(blob, "cap_entry")
     let match_arm: u32 = ast_find_sym(blob, "match_arm")
     let alt_arm: u32 = ast_find_sym(blob, "alt_arm")
-    let match_expr: u32 = ast_find_sym(blob, "match_expr")
-    let expr: u32 = ast_find_sym(blob, "_expr")
-    let return_stmt: u32 = ast_find_sym(blob, "return_stmt")
+    let import_spec = ast_find_sym(blob, "import_spec")
+    fmt_index_imports(root, src, import_spec)
+    if g_fmt_overflow { return 0 }
     let literal: u32 = ast_find_sym(blob, "struct_literal")
     let import_tail: u32 = ast_find_sym(blob, "_import_tail")
     let type_params: u32 = ast_find_sym(blob, "type_params")
@@ -295,11 +462,16 @@ func fmt_render(blob: []u8, root: u32, src: []u8, keep_nested: bool) -> u32 {
     var indent: u32 = 0
     var prev: u32 = FTK_NONE
     var lines: u32 = 0
-    var prev_import: bool = false
+    var run = 0usize
     var commented: bool = false
     var cap_colon: bool = false
     var discriminant: bool = false
     var prev_end: u32 = 0
+    var target: u32 = AST_SYM_NONE
+    var target_at: u32 = 0
+    var equal: u32 = 0
+    var update: LintUpdate
+    var last_effect: u32 = 0
     walk_begin(root, 0)
     while walk_next() {
         let nd: usize = walk_node()
@@ -319,25 +491,37 @@ func fmt_render(blob: []u8, root: u32, src: []u8, keep_nested: bool) -> u32 {
                 }
                 prev = FTK_COMMA
                 lines = 1
-            } else if sym == match_expr && (parent == expr || parent == return_stmt) {
-                indent = g_fmt_indent[walk_depth]
             }
             continue
         }
-        if sym == match_expr && (parent == expr || parent == return_stmt) {
-            if walk_depth >= g_fmt_indent.len { g_fmt_overflow = true; break }
-            g_fmt_indent[walk_depth] = indent
-            indent = 0
+        if sym == g_ls_assign_stmt {
+            target = walk_child(0).st
+            target_at = AST_SYM_NONE
+        } else if sym == g_ls_call_expr || sym == g_ls_recv_expr || sym == g_fsym_comment {
+            // Never discard a comment or a second evaluation of an effect.
+            last_effect = st
+        } else if sym == g_ls_binary_expr && prev == FTK_OP_BIN && g_fmt_len > 0 {
+            let match_op = lint_update(src, last_effect)
+            if match_op.operator != 0 {
+                update = match_op
+                equal = g_fmt_len - 1
+            }
         }
         if sym == g_sym_annotated_item || sym == g_sym_import_decl || sym == g_sym_pkg_decl {
-            if g_fmt_len > 0 && !commented {
-                lines = 2
-                if prev_import && sym == g_sym_import_decl {
-                    lines = 1
-                }
-            }
+            if g_fmt_len > 0 && !commented { lines = 2 }
             commented = false
-            prev_import = sym == g_sym_import_decl
+            if sym == g_sym_import_decl {
+                let imports = g_fmt_imports[run]
+                run += 1
+                if lines > 0 { fmt_put(10u8) }
+                if lines == 2 { fmt_put(10u8) }
+                lines = 0
+                commented = fmt_import_run(src, import_spec, imports)
+                prev_end = imports.end
+                prev = FTK_RPAREN
+                if commented { prev = FTK_NONE; lines = 1 }
+                continue
+            }
         }
         if cst_kids_len[nd] != 0 {
             continue
@@ -364,6 +548,15 @@ func fmt_render(blob: []u8, root: u32, src: []u8, keep_nested: bool) -> u32 {
             }
         }
         prev_end = en
+        if st == update.operator && update.operator != 0 && !g_fmt_overflow &&
+           last_effect < update.target && update.target == target && g_fmt_buf[equal] == 61u8 &&
+           (update.same || fmt_same_target(target_at, equal)) {
+            g_fmt_len = equal
+            fmt_put_span(src, st, en)
+            fmt_put(61u8)
+            prev = FTK_OP_BIN
+            continue
+        }
         if kind == FTK_SEMI {
             lines = 1
             continue
@@ -440,6 +633,7 @@ func fmt_render(blob: []u8, root: u32, src: []u8, keep_nested: bool) -> u32 {
                    fmt_need_space(prev, kind, src, st, en)) {
             fmt_put(32u8)
         }
+        if st == target { target_at = g_fmt_len }
         if discriminant && kind == FTK_OP_BIN {
             fmt_put(61u8)
         } else {

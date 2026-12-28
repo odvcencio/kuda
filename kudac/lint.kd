@@ -56,6 +56,7 @@ var g_ls_arena_stmt: u32 = AST_SYM_NONE
 var g_ls_let_stmt: u32 = AST_SYM_NONE
 var g_ls_var_stmt: u32 = AST_SYM_NONE
 var g_ls_var_spec: u32 = AST_SYM_NONE
+var g_ls_var_ident: u32 = AST_SYM_NONE
 var g_ls_assign_stmt: u32 = AST_SYM_NONE
 var g_ls_field_init: u32 = AST_SYM_NONE
 var g_ls_struct_literal: u32 = AST_SYM_NONE
@@ -90,6 +91,7 @@ func lint_init_syms(blob: []u8) -> void {
     g_ls_let_stmt = ast_find_sym(blob, "let_stmt")
     g_ls_var_stmt = ast_find_sym(blob, "var_stmt")
     g_ls_var_spec = ast_find_sym(blob, "var_spec")
+    g_ls_var_ident = ast_find_sym(blob, "_var_ident")
     g_ls_assign_stmt = ast_find_sym(blob, "assign_stmt")
     g_ls_field_init = ast_find_sym(blob, "field_init")
     g_ls_struct_literal = ast_find_sym(blob, "struct_literal")
@@ -748,7 +750,10 @@ func lint_unused(src: []u8, di: u32) -> void {
             count = count + 1
             continue
         }
-        if walk_leaving || sym != g_sym_identifier || count == 0 {
+        // The CST retains _var_ident around contextual keywords like before
+        // and after. Check the wrapper once, in its actual expression context.
+        if walk_leaving || count == 0 || parent == g_ls_var_ident ||
+           (sym != g_sym_identifier && sym != g_ls_var_ident) {
             continue
         }
         let st: u32 = walk_start()
@@ -852,7 +857,8 @@ func lint_style_decl(src: []u8, di: u32) -> void {
         if sym == g_ls_call_expr || sym == g_ls_recv_expr {
             last_call = walk_start()
         } else if sym == g_ls_binary_expr {
-            lint_self_assign(src, di, last_call)
+            let update = lint_update(src, last_call)
+            if update.same { lint_push(LINT_KD7015, update.target, di) }
         } else if (sym == g_sym_string_lit || sym == g_ls_multiline_lit) && count > 0 {
             lint_literal_braces(src, di, count)
         }
@@ -920,22 +926,30 @@ func lint_is_binding(src: []u8) -> bool {
     return false
 }
 
-// KD7015: x = x op y, with the cursor on the binary expression.
-func lint_self_assign(src: []u8, di: u32, last_call: u32) -> void {
+// At the root binary expression of x = x op y, return the operator
+// only when a compound assignment preserves evaluation and typing.
+// The formatter can compare the formatted targets when only spacing differs.
+struct LintUpdate {
+    target: u32,
+    operator: u32,
+    same: bool,
+}
+
+func lint_update(src: []u8, last_call: u32) -> LintUpdate {
+    var update: LintUpdate
     let d: usize = lint_parent_depth(walk_depth)
     if lint_depth_sym(d) != g_ls_assign_stmt {
-        return
+        return update
     }
     let left: ChildSpan = walk_child_at(d, 0u32)
     let assign: ChildSpan = walk_child_at(d, 1u32)
-    let first: ChildSpan = walk_child(0u32)
-    if !ast_src_eq(src, assign.st, assign.en, "=") || !ast_span_eq(src, left.st, left.en, first.st, first.en) {
-        return
+    if !ast_src_eq(src, assign.st, assign.en, "=") {
+        return update
     }
     // A compound assignment evaluates its target once. Do not suggest one
-    // when the target makes a call.
+    // when the target makes a call or receives from a channel.
     if last_call >= left.st && last_call < left.en {
-        return
+        return update
     }
     let op: ChildSpan = walk_child(1u32)
     if ast_src_eq(src, op.st, op.en, "<<") || ast_src_eq(src, op.st, op.en, ">>") {
@@ -943,12 +957,16 @@ func lint_self_assign(src: []u8, di: u32, last_call: u32) -> void {
         // integer literal with no type suffix fits every target.
         let by: ChildSpan = walk_child(2u32)
         if !lint_plain_int(src, by.st, by.en) {
-            return
+            return update
         }
     } else if !lint_compound_op(src, op.st, op.en) {
-        return
+        return update
     }
-    lint_push(LINT_KD7015, left.st, di)
+    let first: ChildSpan = walk_child(0u32)
+    update.target = left.st
+    update.operator = op.st
+    update.same = ast_span_eq(src, left.st, left.en, first.st, first.en)
+    return update
 }
 
 func lint_compound_op(src: []u8, st: u32, en: u32) -> bool {
@@ -1031,6 +1049,9 @@ func lint_in_scope(src: []u8, st: u32, en: u32, count: usize) -> bool {
 // checked source have no home package. The package check adds the ones from
 // imported packages first, because this pass reads one package at a time.
 struct LintOld {
+    // Imported names are visible only in their declaring file. Unit zero
+    // denotes a declaration of the checked package, visible in all files.
+    unit: usize,
     home: ChildSpan,
     owner: ChildSpan,
     name: ChildSpan,
@@ -1059,12 +1080,13 @@ func lint_keep(text: []u8) -> ChildSpan {
 
 // home and owner are empty for a function of the checked source. Set sole when
 // each imported method with this name is deprecated.
-func lint_add_deprecated(home: []u8, owner: []u8, name: []u8, note: []u8, sole: bool) -> void {
+func lint_add_deprecated(home: []u8, owner: []u8, name: []u8, note: []u8, sole: bool, unit: usize) -> void {
     if lint_old_count >= LINT_MAX_OLD {
         g_lint_overflow = true
         return
     }
     var row: LintOld
+    row.unit = unit
     row.home = lint_keep(home)
     row.owner = lint_keep(owner)
     row.text = lint_keep(owner)
@@ -1087,9 +1109,10 @@ func lint_old_is(span: ChildSpan, text: []u8) -> bool {
     return lint_old_text[span.st as usize..span.en as usize].as_str() == text.as_str()
 }
 
-func lint_old_find(home: []u8, owner: []u8, name: []u8) -> usize {
+func lint_old_find(home: []u8, owner: []u8, name: []u8, unit: usize) -> usize {
     for i in 0..lint_old_count {
         let row: LintOld = lint_old[i]
+        if row.unit != 0 && row.unit != unit { continue }
         if lint_old_is(row.name, name) && lint_old_is(row.owner, owner) && lint_old_is(row.home, home) {
             return i
         }
@@ -1172,7 +1195,7 @@ func lint_own_deprecated(src: []u8) -> void {
             }
         }
         let name: []u8 = src[ast_name_start[di as usize] as usize..ast_name_end[di as usize] as usize]
-        lint_add_deprecated(b"", lint_text(src, owner.name), name, lint_text(src, note), false)
+        lint_add_deprecated(b"", lint_text(src, owner.name), name, lint_text(src, note), false, 0)
     }
 }
 
@@ -1210,19 +1233,34 @@ func lint_not_sole(name: []u8) -> void {
 // A method call needs the receiver types that sema_check records, see
 // lint_needs_types.
 func lint_deprecated(src: []u8) -> u32 {
+    // lint checks independent files, even when invoked on a directory.
+    lint_old_count = 0
+    lint_old_used = 0u32
+    return lint_deprecated_units(src, b"")
+}
+
+func lint_deprecated_units(src: []u8, raw: []u8) -> u32 {
     let before: u32 = g_lint_count
     let imported: usize = lint_old_count
     lint_own_deprecated(src)
     if lint_old_count == 0 {
         return 0u32
     }
+    var unit: usize = 1
     if imported > 0 {
         lint_close_methods(src)
+        cli_reset_position()
     }
     for i in 0..g_ast_decl_count {
         let kind: u32 = ast_kind[i]
         if kind == AST_DECL_FN || kind == AST_DECL_IMPL || kind == AST_DECL_VERIFY || kind == AST_DECL_TEST {
-            lint_old_calls(src, i as u32)
+            // Unit boundaries are in the original bytes. ASI may have
+            // inserted semicolons in any of the preceding files.
+            if imported > 0 && cli_unit_count > 1 {
+                let off = cli_offset(raw,src,ast_start[i])
+                while unit < cli_unit_count && off >= cli_unit_ends[unit-1] { unit += 1 }
+            }
+            lint_old_calls(src, i as u32, unit)
         }
     }
     return g_lint_count - before
@@ -1237,7 +1275,7 @@ func lint_needs_types(src: []u8) -> bool {
     return false
 }
 
-func lint_old_calls(src: []u8, di: u32) -> void {
+func lint_old_calls(src: []u8, di: u32, unit: usize) -> void {
     if !ast_index_visible(di, lint_decl_start(di)) {
         g_lint_overflow = true
         return
@@ -1258,16 +1296,16 @@ func lint_old_calls(src: []u8, di: u32) -> void {
         var at: u32 = walk_start()
         if name.sym == g_sym_identifier {
             if !lint_in_scope(src, name.st, name.en, count) {
-                row = lint_old_find(b"", b"", lint_text(src, name))
+                row = lint_old_find(b"", b"", lint_text(src, name), unit)
             }
         } else if name.sym == g_ls_field_expr {
             let base: ChildSpan = lint_node_span(lw_first[callee as usize])
             let member: ChildSpan = lint_node_span(lw_last[callee as usize])
             if base.sym == g_sym_identifier && !lint_in_scope(src, base.st, base.en, count) {
-                row = lint_old_find(lint_text(src, base), b"", lint_text(src, member))
+                row = lint_old_find(lint_text(src, base), b"", lint_text(src, member), unit)
             }
             if row == LINT_MAX_OLD {
-                row = lint_old_method(src, walk_node(), lint_text(src, member))
+                row = lint_old_method(src, walk_node(), lint_text(src, member), unit)
                 at = member.st
             }
         }
@@ -1293,17 +1331,17 @@ func lint_node_span(node: u32) -> ChildSpan {
     return ChildSpan.{ sym: cst_sym[i] as u32, st: lw_start[i], en: lw_start[i] + cst_size[i] }
 }
 
-func lint_old_method(src: []u8, call: usize, name: []u8) -> usize {
+func lint_old_method(src: []u8, call: usize, name: []u8, unit: usize) -> usize {
     let ty: ChildSpan = lint_node_span(fl_receiver[call])
     if ty.sym == g_ls_type_identifier || ty.sym == g_ls_generic_type || ty.sym == g_ls_ref_type {
         let owner: LintOld = lint_type_name(src, ty.st, ty.en)
         if owner.name.st == owner.name.en {
             return LINT_MAX_OLD
         }
-        return lint_old_find(lint_text(src, owner.home), lint_text(src, owner.name), name)
+        return lint_old_find(lint_text(src, owner.home), lint_text(src, owner.name), name, unit)
     }
     for i in 0..lint_old_count {
-        if lint_old[i].sole && lint_old_is(lint_old[i].name, name) {
+        if lint_old[i].unit == unit && lint_old[i].sole && lint_old_is(lint_old[i].name, name) {
             return i
         }
     }
@@ -1321,15 +1359,10 @@ func lint_message(i: u32) -> str {
 
 // Entry point of the package check, which has already parsed and checked the
 // source. Returns the number of reports.
-func lint_checked_package(blob: []u8) -> u32 {
+func lint_checked_package(blob: []u8, src: []u8, raw: []u8) -> u32 {
     if g_lint_syms_ready == 0u32 {
         lint_init_syms(blob)
     }
     lint_reset()
-    return lint_deprecated(lint_source())
-}
-
-// The source that the last parse read.
-func lint_source() -> []u8 {
-    return g_asi_buf[0..g_asi_len as usize]
+    return lint_deprecated_units(src, raw)
 }
