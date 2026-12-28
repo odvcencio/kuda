@@ -330,7 +330,11 @@ index or slice exits with status 70.
 Triple-quoted strings take their indentation from the closing line.
 Each nonblank line must begin with the same spaces and tabs. The compiler
 removes that prefix, preserves extra indentation and converts CRLF to LF.
-For example, the decode generator uses multiline strings for PTX blocks.
+The Kuda-written compiler has room for 65,536 bytes of decoded string
+and byte literals per build. This includes format strings and the
+newlines between lines of a multiline string.
+
+The decode generator uses multiline strings for PTX blocks.
 Build it with the Kuda-written compiler on Linux AMD64.
 
 ```sh
