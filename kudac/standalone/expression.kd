@@ -218,19 +218,26 @@ func primary(want: usize) -> usize {
             return U64
         }
         if op == "at" { return overlay() }
-        if op != "embed_bytes" && op != "embed_str" || !trusted[tokens[pos-1].unit] { errorAt(pos-1,join("the intrinsic @",op,"")) }
+        if op != "embed_bytes" && op != "embed_str" { errorAt(pos-1,join("the intrinsic @",op,"")) }
         need("(")
-        if tokens[pos].kind != 3 { problem("expected resource path") }
+        if tokens[pos].kind != 3 { problem("expected literal resource name") }
         let path = word()
         pos = pos+1
         need(")")
-        let bytes = resource(library[0..libSize],path)
-        if bytes.len == 0 { problem("missing resource") }
-        literal(bytes)
+        if trusted[tokens[pos-1].unit] {
+            let bytes = resource(library[0..libSize],path)
+            if bytes.len == 0 { problem("missing resource") }
+            literal(bytes)
+        } else {
+            literal(publicAsset(path))
+        }
         if op == "embed_str" { return String }
         return compound(View,Byte,0)
     }
-    if k == 2 { return numeric(want) }
+    if k == 2 {
+        if tokens[pos+1].word == "as" { return numeric(0) }
+        return numeric(want)
+    }
     if k == 3 || k == 4 {
         literal(str.as_bytes(word()))
         pos = pos+1
@@ -252,10 +259,17 @@ func primary(want: usize) -> usize {
         addr(out)
         return want
     }
+    if take(".") {
+        let at = pos
+        if types[want].kind != Enum { errorAt(at-1,"KD2503 variant requires an expected enum type") }
+        imm(variant(types[want].decl,ident(),at))
+        return want
+    }
     if take("true") { imm(1); return Bool }
     if take("false") { imm(0); return Bool }
     if take("(") {
-        // The operand of `as` has its own type, not the type that the cast gives.
+        // A cast converts the completed expression. Its destination must
+        // not narrow any earlier literals or arithmetic.
         var inner = want
         if mark(tokens[pos-1].mate+1) == "as" { inner = 0 }
         let t = expr(inner,1)
@@ -363,8 +377,13 @@ func primary(want: usize) -> usize {
     if decls[named].kind == Alias && types[aliased(named)].kind == Record { need("."); return construct(aliased(named)) }
     let d = behind(named)
     if d == 0 {
+        // Resolve declared math functions first, then scalar intrinsics.
+        if name == "math" && pos == at+3 && is("(") { return builtin(name,tokens[pos-1].word,want) }
         if pos != at+1 { errorAt(at,join("KD2002 undefined name: ",name,join(".",tokens[pos-1].word,""))) }
-        if take(".") { return builtin(name,ident()) }
+        if take(".") { return builtin(name,ident(),want) }
+        if is("(") && (name == "min" || name == "max" || name == "abs" || name == "sqrt") {
+            return mathCall(name,want,true)
+        }
         if is("(") && (suffix(name,"_transition") || suffix(name,"_initial") || suffix(name,"_state_count") || suffix(name,"_is_terminal")) { return stateCall(name) }
         if name == "if" { errorAt(at,"if as a value") }
         // The checker finds a call of an undefined function, so the language
@@ -486,6 +505,9 @@ func memberAccess(initial: usize) -> usize {
             place = false
             return Bool
         }
+        if initial == String && name == "trim" {
+            return invoke(lookup(systemNS,"str_trim"),String)
+        }
         if view(initial) && (name == "contains" || name == "starts_with" || name == "ends_with") {
             return invoke(lookup(systemNS,join("str","_",name)),String)
         }
@@ -536,6 +558,15 @@ func property(initial: usize,name: str) -> usize {
     place = true
     return members[m].ty
 }
+// A leading integer (1 - gain) only gets a floating-point context
+// once its right operand is known. Mixed float widths promote to f64.
+func arithmeticType(left: usize, right: usize) -> usize {
+    if floating(right) {
+        if left >= Byte && left <= I64 { return right }
+        if floating(left) && left != right { return F64 }
+    }
+    return left
+}
 func expr(want: usize, minPrec: usize) -> usize {
     let begin = pos
     var t = atom(want)
@@ -559,6 +590,9 @@ func expr(want: usize, minPrec: usize) -> usize {
             let dest = readType()
             loadValue(t)
             if t == dest { continue }
+            if types[t].kind == Ref && types[dest].kind == Ref && types[dest].length == 1 && types[t].length == 0 {
+                errorAt(pos-1,"KD3005 cannot cast a read-only reference to mutable")
+            }
             if types[t].kind == View && types[dest].kind == View && types[t].elem == types[dest].elem {
                 if types[dest].length == 1 { errorAt(pos-1,join("KD3005 cannot cast ",typeName(t),join(" to ",typeName(dest),""))) }
                 t = dest
@@ -617,8 +651,19 @@ func expr(want: usize, minPrec: usize) -> usize {
             let saved = stash()
             let right = expr(t,prec+1)
             loadValue(right)
-            if floating(t) && t != right { convert(right,t) }
-            t = combine(t,op,at,saved,right)
+            let common = arithmeticType(t,right)
+            if floating(common) && common != right { convert(right,common) }
+            if common != t {
+                checkOperands(op,t,right)
+                let rhs = spill()
+                if saved.kept { pend = saved.op } else { pend = finish(saved) }
+                convert(t,common)
+                rcx(rhs)
+                place = false
+                t = fpBinary(common,op)
+            } else {
+                t = combine(t,op,at,saved,right)
+            }
             continue
         }
         if op == "&&" || op == "||" {
@@ -636,12 +681,14 @@ func expr(want: usize, minPrec: usize) -> usize {
         let left = spill()
         let other = expr(t,prec+1)
         loadValue(other)
-        if floating(t) && t != other { convert(other,t) }
+        let common = arithmeticType(t,other)
+        if floating(common) && common != other { convert(other,common) }
         arm(0xaa0003e1)
         reload(left)
+        if common != t { convert(t,common) }
         checkOperands(op,t,other)
         operatorAt = at
-        t = binary(t,op)
+        t = binary(common,op)
     }
     return t
 }

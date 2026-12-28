@@ -1,5 +1,7 @@
 #!/usr/bin/env -S kuda run
 
+import std.text as numbers
+
 // Look inside a replay (build --tape): positions, callers and locals at a
 // divergence, at KUDA_REPLAY_UNTIL and KUDA_REPLAY_BREAK, in
 // KUDA_REPLAY_TRACE and after a failed check. Supply the standalone
@@ -284,7 +286,7 @@ func named() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let folders: [4]str = ["-p", path("both/a"), path("both/b"), path("both/c")]
     if run("/bin/mkdir", folders) != 0 || !save(path("both/kuda.toml"), b"[package]\nname = \"both\"\nversion = \"0.1.0\"\nedition = \"2026\"\n") { return false }
     if !save(path("both/a/part.kd"), b"pkg a\nfunc One() uses /io/stdout:wo { println(\"a\") }\n") || !save(path("both/b/part.kd"), b"pkg b\nfunc Two() uses /io/stdout:wo { println(\"b\") }\n") ||
-       !save(path("both/c/main.kd"), b"pkg main\nimport \"a\"\nimport \"b\"\nfunc main() uses /io/stdout:wo {\n    a.One()\n    b.Two()\n}\n") { return false }
+       !save(path("both/c/main.kd"), b"pkg main\nimport both.a\nimport both.b\nfunc main() uses /io/stdout:wo {\n    a.One()\n    b.Two()\n}\n") { return false }
     let args: [8]str = ["-i", "PATH=", compiler, "build", "--tape", "-o", path("both/main"), path("both/c")]
     if run("/usr/bin/env", args) != 0 { eprintln("FAIL building two packages: {}", text()); return false }
     if recorded("both/main") != 0 { return false }
@@ -352,13 +354,31 @@ func fails(name: str, line: str, message: str, callers: str) -> bool uses /proc:
     if !same(cat("record ", name), recorded(name), 70, text(), want) || !same(cat("replay ", name), replayed(name, name, "", ""), 70, text(), want) { return false }
     return true
 }
+// Compare the reported assertion with its line in the runtime source.
+// Edits above alloc_zeroed can move this line without changing the fault.
+func arenaFailure() -> str uses /fs:ro {
+    let source = load("kudac/standalone/runtime/system.kd")
+    let marker = "assert(size <= a.free.len)"
+    var line: u64 = 1
+    for i in 0..source.len {
+        if source[i] == 10 { line += 1 }
+        if i + marker.len <= source.len && source[i..i + marker.len].as_str() == marker {
+            var buf: [20]u8
+            let digits = numbers.FormatU64(line, buf) ?? b""
+            return cat("runtime/system.kd:", cat(digits.as_str(), ": assertion failed: size <= a.free.len\n"))
+        }
+    }
+    return ""
+}
 func checks() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let arenaMessage = arenaFailure()
+    if arenaMessage == "" { eprintln("FAIL cannot locate alloc_zeroed assertion in runtime/system.kd"); return false }
     if !fails("index", "println(\"{}\", b.at(n + 6))", "@index.kd:4: index out of range\n", "  at @index.kd:4 in Box.at\n  from @index.kd:12 in main\n") ||
        !fails("slice", "println(\"{}\", cut(&b, 9))", "@slice.kd:6: slice bounds out of range\n", "  at @slice.kd:6 in cut\n  from @slice.kd:12 in main\n") ||
        !fails("divide", "println(\"{}\", div(1, n - 1))", "@divide.kd:5: division by zero\n", "  at @divide.kd:5 in div\n  from @divide.kd:12 in main\n") ||
        !fails("assertion", "assert(n == 9)", "@assertion.kd:12: assertion failed: n == 9\n", "  at @assertion.kd:12 in main\n") ||
        !fails("color", "println(\"{}\", name((n + 7) as u32 as Color))", "stopped with status 70\n", "  at @color.kd:7 in name\n  from @color.kd:12 in main\n") ||
-       !fails("space", "arena a(8) { println(\"{}\", a.alloc_zeroed(n * 9).len) }", "runtime/system.kd:227: assertion failed: size <= a.free.len\n", "  at @space.kd:12 in main\n") { return false }
+       !fails("space", "arena a(8) { println(\"{}\", a.alloc_zeroed(n * 9).len) }", arenaMessage, "  at @space.kd:12 in main\n") { return false }
     var callers = "  at @depth.kd:5 in div\n"
     for i in 0..31 { callers = cat(callers, "  from @depth.kd:8 in deep\n") }
     if !fails("depth", "println(\"{}\", deep(40))", "@depth.kd:5: division by zero\n", cat(callers, "  and 11 more callers\n")) { return false }

@@ -9,24 +9,212 @@ func ConfigureModules(cache: str,xdg: str,home: str,replacements: str) -> bool {
     return cli_cache.size != 0 && (replacements == "" || cli_env_replace.size != 0)
 }
 
-func PrepareBuild(dir: str,locked: bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
-    cli_track_lock = locked
-    cli_preparing = true
-    let rc = InspectManifest(dir,dir,true)
-    cli_preparing = false
-    cli_indexed = rc == 0
-    return rc
+// Collect the dependency graph before resolving names. Source permissions
+// come from the exact bytes compiled, attributed to the declaring module.
+func BeginProject(path: str, dir: str, build: bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    cli_silent = build
+    return inspectProject(path,dir)
 }
-func ImportNode(id: u32,alias: str) -> u32 {
-    if cli_string(cli_names[id]) == alias || cli_string(cli_module[id]) == alias { return id+1 }
-    for e in 0..cli_edges {
-        if cli_parent[e] != id { continue }
-        if cli_string(cli_dep_name[e]) == alias || cli_string(cli_dep_module[e]) == alias { return cli_dep[e]+1 }
+func inspectProject(path: str, dir: str) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    cli_package_error = PKG_ERR_PARSE
+    cli_native_graph = true
+    let lock = cli_join(dir,"/kuda.lock","")
+    if lock == "" { return 2 }
+    cli_track_lock = fs.exists(lock)
+    return cli_pkg(path) ?? 2i32
+}
+
+func ValidImport(s: str) -> bool { return module_component(s,true) }
+func ModuleName(id: u32) -> str { return cli_string(cli_names[id]) }
+
+// A declared alias wins over a module path. For quoted imports, callers
+// can probe successive path prefixes without mutating the graph.
+func module_edge(owner: u32, name: str) -> u32 {
+    var candidate = PKG_MAX_EDGES
+    for i in 0..cli_edges {
+        if cli_parent[i] != owner { continue }
+        if name == cli_string(cli_dep_name[i]) { return i }
+        if name == cli_string(cli_dep_module[i]) { candidate = i }
+    }
+    return candidate
+}
+
+func ModuleID(owner: u32, name: str) -> u32 {
+    if name == ModuleName(owner) { return owner }
+    let edge = module_edge(owner,name)
+    if edge != PKG_MAX_EDGES { return cli_dep[edge] }
+    if name == cli_string(cli_module[owner]) { return owner }
+    if cli_manifestless[owner] {
+        let sibling = module_edge(cli_scope[owner],name)
+        if sibling != PKG_MAX_EDGES { return cli_dep[sibling] }
+    }
+    return PKG_MAX_NODES
+}
+
+// A plain directory can import siblings in the enclosing manifest.
+// Record only actual imports so cycle and ceiling checks include them.
+func RecordImport(owner: u32, id: u32) -> bool {
+    if !cli_manifestless[owner] || owner == id { return true }
+    for i in 0..cli_edges {
+        if cli_parent[i] == owner && cli_dep[i] == id { return true }
+    }
+    if cli_edges >= PKG_MAX_EDGES { return false }
+    for i in 0..cli_edges {
+        if cli_parent[i] != cli_scope[owner] || cli_dep[i] != id { continue }
+        cli_parent[cli_edges] = owner
+        cli_dep[cli_edges] = id
+        cli_dep_name[cli_edges] = cli_dep_name[i]
+        cli_dep_module[cli_edges] = cli_dep_module[i]
+        cli_edges = cli_edges+1
+        return true
+    }
+    return false
+}
+
+func ModuleDir(id: u32) -> str uses /fs:ro {
+    let base = cli_string(cli_dirs[id])
+    let src = cli_join(base,"src","")
+    if src == "" { return "" }
+    if fs.exists(src) { return src }
+    return str.slice(base,0,base.len-1)
+}
+
+func IncludeSource(id: u32, path: str, data: []u8) -> bool {
+    if cli_track_lock {
+        let key = cli_source_name(path)
+        var found = false
+        for slot in 0..cli_locked_count {
+            if cli_string(cli_locked_paths[slot]) == key { found = true; break }
+        }
+        if !found { return false }
+        pkg_sha256_compute(data)
+        if !cli_match_source(path) { return false }
+    }
+    cli_seen[id] = true
+    cli_uses[id] = cli_uses[id] | cli_source_caps(id,path,data)
+    return true
+}
+
+var scan_buffer: [5767168]u8
+
+func scan_file(id: u32, path: str) -> !u32 uses /fs:ro {
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    let size = fs.fsize(fd)?
+    if size > scan_buffer.len as u64 { return PKG_ERR_OVERFLOW }
+    var at: usize = 0
+    while at < size as usize {
+        let n = fs.pread(fd,at as u64,scan_buffer[at..size as usize])?
+        if n == 0 { return PKG_ERR_PARSE }
+        at = at+n
+    }
+    if !IncludeSource(id,path,scan_buffer[..at]) { return PKG_ERR_TAMPER }
+    return PKG_OK
+}
+
+func scan_package(id: u32, dir: str) -> !u32 uses /fs:ro {
+    var queue: [256]str
+    var buf: [65536]u8
+    var next: usize = 0
+    var count: usize = 1
+    var base = dir
+    while base.len > 1 && base[base.len-1] == 47 { base = str.slice(base,0,base.len-1) }
+    let sub = cli_join(base,"/src","")
+    if sub == "" { return PKG_ERR_OVERFLOW }
+    queue[0] = base
+    if fs.exists(sub) { queue[0] = sub }
+    while next < count {
+        let folder = queue[next]
+        next = next+1
+        let bytes = fs.list(folder,buf)?
+        var i: usize = 0
+        while i < bytes {
+            if bytes-i < 20 { return PKG_ERR_PARSE }
+            let width = (buf[i+16] as usize)+(buf[i+17] as usize)*256
+            if width < 20 || width > bytes-i { return PKG_ERR_PARSE }
+            let kind = buf[i+18]
+            let start = i+19
+            i = i+width
+            if buf[start] == 46 { continue }
+            var end = start
+            while end < i && buf[end] != 0 { end = end+1 }
+            let name = buf[start..end].as_str()
+            if kind == 4 {
+                if count == queue.len { return PKG_ERR_OVERFLOW }
+                let child = cli_join(folder,"/",name)
+                let manifest = cli_join(child,"/kuda.toml","")
+                if child == "" || manifest == "" { return PKG_ERR_OVERFLOW }
+                if fs.exists(manifest) { continue }
+                queue[count] = child
+                count = count+1
+            } else if kind == 8 && name.ends_with(".kd") && !name.ends_with("_test.kd") {
+                let path = cli_join(folder,"/",name)
+                if path == "" { return PKG_ERR_OVERFLOW }
+                let rc = scan_file(id,path)?
+                if rc != PKG_OK { return rc }
+            } else if kind == 0 || (kind == 10 && name.ends_with(".kd")) {
+                return PKG_ERR_PARSE
+            }
+        }
+    }
+    return PKG_OK
+}
+
+func FinishProject(build: bool) -> i32 uses /fs:ro, /io/stderr:wo {
+    for id in 0..cli_nodes {
+        if cli_names[id].size == 0 { continue }
+        if !build || !cli_seen[id] {
+            let dir = cli_string(cli_dirs[id])
+            let rc = scan_package(id,dir) ?? PKG_ERR_PARSE
+            if rc != PKG_OK { cli_package_error = rc; eprintln("KD{} cannot inspect {}",rc,dir); return 1 }
+        }
+        if !cli_seen[id] && (id > 0 || cli_root_limited) {
+            eprintln("kudac: no source found for {}",cli_string(cli_names[id]))
+            return 1
+        }
+    }
+    let checked = cli_recheck_manifests() ?? PKG_ERR_PARSE
+    if checked != PKG_OK { cli_graph_error(checked); return 1 }
+    let status = cli_graph(cli_root_allow,cli_root_limited)
+    if status != PKG_OK { cli_graph_error(status); return 1 }
+    return 0
+}
+
+// Directory checks first validate the entire project. Keep its manifest
+// snapshot and the permissions of locked sources. Reset the per-load
+// counters so the build pass can read those same sources exactly once.
+func CheckProject() -> i32 uses /fs:ro, /io/stderr:wo {
+    let mark = cli_used
+    let status = FinishProject(false)
+    if status != 0 { return status }
+    cli_used = mark
+    for i in 0..cli_locked_count { cli_locked_seen[i] = false }
+    if !cli_track_lock {
+        for i in 0..cli_nodes {
+            cli_seen[i] = false
+            cli_uses[i] = 0
+        }
     }
     return 0
 }
-func ImportDir(id: u32) -> str {
-    let dir = cli_string(cli_dirs[id])
-    return str.slice(dir,0,dir.len-1)
+
+func IncludeTest(id: u32) { cli_seen[id] = true }
+
+func InspectManifest(path: str, dir: str) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let rc = BeginProject(path,dir,false)
+    if rc != 0 { return rc }
+    return FinishProject(false)
 }
-func ValidImport(s: str) -> bool { return module_component(s,true) }
+
+func ProjectError(json: bool) -> i32 uses /io/stdout:wo {
+    if json { println("{\"ok\":false,\"stage\":\"package\",\"errors\":1,\"codes\":[\"KD{}\"]}",cli_package_error) }
+    return 1
+}
+
+func CheckManifest(path: str,dir: str,json: bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    cli_silent = true
+    if inspectProject(path,dir) != 0 || FinishProject(false) != 0 { return ProjectError(json) }
+    if json { println("{\"ok\":true,\"stage\":\"package\",\"errors\":0,\"codes\":[]}") }
+    else { println("manifest checks passed") }
+    return 0
+}
