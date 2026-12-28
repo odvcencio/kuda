@@ -634,6 +634,10 @@ func q4_mv32(multi: bool) uses /io/stdout:wo {
         SUM:
             @!%valid ret;
     """)
+    q4_store()
+}
+
+func q4_store() uses /io/stdout:wo {
     reduce("sum", "add.rn")
     line("""
             setp.ne.u32 %done, %lane, 0;
@@ -649,6 +653,72 @@ func q4_mv32(multi: bool) uses /io/stdout:wo {
     """)
 }
 
+// Small FP32 projections stripe individual words across lanes. CUDA
+// rounds the second product before fusing the first into it.
+func q4_mv8() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_q4_mv8(
+            .param .u64 W, .param .u64 S, .param .u64 X, .param .u64 BIAS,
+            .param .u64 OUT, .param .u32 N, .param .u32 K)
+        .reqntid 128, 1, 1
+        {
+            .reg .pred %done;
+            .reg .u32 %r, %lane, %n, %k, %i, %j, %word;
+            .reg .b32 %q;
+            .reg .u64 %w, %s, %x, %bias, %out, %p, %base, %off;
+            .reg .f32 %f<8>, %tmp, %scale, %dot, %sum;
+            mov.u32 %lane, %tid.x;
+            shr.u32 %r, %lane, 5;
+            mov.u32 %j, %ctaid.x;
+            mad.lo.u32 %r, %j, 4, %r;
+            ld.param.u32 %n, [N];
+            setp.ge.u32 %done, %r, %n;
+            @%done ret;
+            ld.param.u64 %w, [W];
+            ld.param.u64 %s, [S];
+            ld.param.u64 %x, [X];
+            ld.param.u64 %bias, [BIAS];
+            ld.param.u64 %out, [OUT];
+            ld.param.u32 %k, [K];
+            and.b32 %lane, %lane, 31;
+            shr.u32 %k, %k, 3;
+            mul.wide.u32 %base, %k, %r;
+            shl.b64 %off, %base, 2;
+            add.u64 %w, %w, %off;
+            shr.u64 %off, %base, 1;
+            add.u64 %s, %s, %off;
+            mov.u32 %i, %lane;
+            mov.f32 %sum, 0f00000000;
+        WORD:
+            setp.ge.u32 %done, %i, %k;
+            @%done bra SUM;
+            mad.wide.u32 %p, %i, 4, %w;
+            ld.global.u32 %word, [%p];
+            shr.u32 %j, %i, 3;
+            mad.wide.u32 %p, %j, 4, %s;
+            ld.global.f32 %scale, [%p];
+            mad.wide.u32 %p, %i, 32, %x;
+            ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%p];
+            ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%p+16];
+    """)
+    for j in 0..8 {
+        var i = j
+        if j < 2 { i = 1 - j }
+        println("    shr.u32 %q, %word, {};", i * 4)
+        line("    lop3.b32 %q, %q, 15, 0x4b000000, 0xea;")
+        line("    sub.rn.f32 %tmp, %q, 0f4b000008;")
+        if j == 0 { line("    mul.rn.f32 %dot, %tmp, %f1;") }
+        else { println("    fma.rn.f32 %dot, %tmp, %f{}, %dot;", i) }
+    }
+    line("""
+            fma.rn.f32 %sum, %dot, %scale, %sum;
+            add.u32 %i, %i, 32;
+            bra WORD;
+        SUM:
+    """)
+    q4_store()
+}
+
 func main() -> i32 uses /io/stdout:wo {
     line(".version 6.4")
     line(".target sm_75")
@@ -661,6 +731,7 @@ func main() -> i32 uses /io/stdout:wo {
         matvec("gate_dp4a", true, false, true, false, true)
         q4_mv32(false)
         q4_mv32(true)
+        q4_mv8()
         return 0
     }
     if os.argc() != 1 { return 2 }

@@ -317,6 +317,11 @@ use one scale per 64 columns per row. Launch 128 threads and `ceil(N/4)`
 blocks. A lane adds four eight-column dot products before applying the
 scale. This matches the wide CUDA reduction order during decode.
 
+Use `kd_q4_mv8` for narrow projections with fewer than 1,024 rows.
+It has the same arguments and grid size as `kd_q4_mv32`. Each lane
+processes eight columns at a time. This follows the CUDA reduction order
+for narrow outputs such as grouped-query keys and values.
+
 Use `kd_q4_multi32` for two or three projections of the same input.
 After the seven arguments above, pass two sets of weights, scales, bias,
 output and row count, in that order. Set the last five arguments to zero
@@ -363,6 +368,13 @@ No key padding is required. Set `SIGNS`, `RN`, `MATRIX`, `QJL` and
 `SSTR` to zero. This mode skips residual projection and does not provide
 the unbiased inner-product estimate. Keep the same mode for the entire
 cache because the two packed formats differ.
+
+To combine the first two launches, call `kd_tq_mse_prepare` with the
+append arguments followed by `Q`, `ROT`, `NQ` and `SCALE`. Launch
+`T × (NK + NQ)` blocks of `D` threads. The first `T × NK` blocks
+pack the new KV entries. Each remaining block rotates one query head.
+Use disjoint input and output buffers and keep the block count below
+2³¹. Launch attention on the same stream after preparation completes.
 
 **NeDO** uses `nedo_pack` and `nedo_history` with 128 threads per block,
 one thread per feature or vertex respectively. For `N` vertices and `K`
