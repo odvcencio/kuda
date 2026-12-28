@@ -287,7 +287,7 @@ and results except where indicated. Bias pointers may be null.
 
 ### Expert sums, speech, embeddings and Selena textures
 
-Run `kuda run scripts/ptx_readout.kd` to emit five kernels for
+Run `kuda run scripts/ptx_readout.kd` to emit eight kernels for
 SM 7.5 or later. Pass device pointers before the 32-bit dimensions.
 Keep element counts within signed 32-bit range.
 
@@ -313,6 +313,25 @@ Keep element counts within signed 32-bit range.
   pitch to 16 bytes. For both kernels, the pitch must cover a complete
   matrix and preserve the bank alignment for each expert. A nonzero input
   stride must be divisible by four floats.
+- `kd_hot_plan` uses one 32-thread block per call to update one layer's
+  least-recently-used cache. Pass pointers to valid expert IDs, slot tags,
+  ages, output routes (all 32-bit), and four 64-bit counters aligned to
+  16 bytes. Then pass route count, slot count and total bytes per cached
+  expert. Require `1 <= routes <= slots <= 32`. Start with tags set to
+  `-1`, ages and counters at zero. Serialize calls that share state.
+  The counters accumulate hits, misses, evictions and copied bytes.
+  Existing hits have nonnegative slot IDs. New pages use the bitwise
+  complement of their slot, including duplicate requests for the page.
+- `kd_hot_fill` copies the first occurrence of each missing page. Pass
+  source bank, cache, expert IDs, routes and pitch in bytes. Use 16-byte
+  aligned buffers and a positive pitch divisible by 16 that fits in a
+  signed 32-bit integer. Launch `(ceil(pitch/4096), routes)` blocks of
+  256 threads once per cached bank. Order fills after the planner.
+- `kd_expert_tq3_cached` takes the same arguments and grid as
+  `kd_expert_tq3`, with the cache as the bank, signed routes as IDs and
+  slot count as the expert count. Wait for the corresponding fill to
+  finish before launching. It projects hits and misses together. Keep
+  routes and cache pages valid until all consumers finish.
 - `kd_neucodec_fsq` takes unsigned 16-bit speech codes, 16-byte aligned
   row-major weights with eight columns, optional bias, output and output
   width. Launch 128 threads per block across the width, with one frame
