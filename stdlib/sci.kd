@@ -85,6 +85,14 @@ func LerpF64(a: f64, b: f64, t: f64) -> f64 {
     return a + (b - a) * t
 }
 
+// Interpolate across the two rows first, then between them. Coordinates
+// outside the unit square extrapolate just as LerpF64 does.
+func BilerpF64(a: f64, b: f64, c: f64, d: f64, x: f64, y: f64) -> f64 {
+    let first = LerpF64(a, b, x)
+    let second = LerpF64(c, d, x)
+    return LerpF64(first, second, y)
+}
+
 func SmoothstepF64(edge0: f64, edge1: f64, x: f64) -> f64 {
     if edge1 == edge0 {
         if x < edge0 {
@@ -176,6 +184,14 @@ func SaturateF32(x: f32) -> f32 {
 
 func LerpF32(a: f32, b: f32, t: f32) -> f32 {
     return a + (b - a) * t
+}
+
+// Interpolate across the two rows first, then between them. Coordinates
+// outside the unit square extrapolate just as LerpF32 does.
+func BilerpF32(a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) -> f32 {
+    let first = LerpF32(a, b, x)
+    let second = LerpF32(c, d, x)
+    return LerpF32(first, second, y)
 }
 
 // A collapsed input interval maps to the first output endpoint.
@@ -325,6 +341,26 @@ func IFFT(mut re: []mut f64, mut im: []mut f64) -> bool {
 }
 
 func sci_fft(mut re: []mut f64, mut im: []mut f64, inverse: bool) -> bool {
+    var empty: [1]f64
+    return sci_fft_transform(re, im, inverse, empty[..0], empty[..0])
+}
+
+// An inverse FFT with one complex rotation per radix-2 stage. Supply
+// cos(2*pi/width) and sin(2*pi/width) for widths 2, 4, ... n. Repeated
+// multiplication matches oscillators built with incremental twiddles.
+// Both arrays must have log2(n) elements. Use disjoint input buffers.
+func IFFTWithStageRoots(re: []mut f64, im: []mut f64, roots_re: []f64, roots_im: []f64) -> bool {
+    var count = 0usize
+    var n = re.len
+    while n > 1 {
+        n = n / 2
+        count += 1
+    }
+    if roots_re.len != count || roots_im.len != count { return false }
+    return sci_fft_transform(re, im, true, roots_re, roots_im)
+}
+
+func sci_fft_transform(re: []mut f64, im: []mut f64, inverse: bool, roots_re: []f64, roots_im: []f64) -> bool {
     let n = re.len
     if n == 0 || n != im.len || (n & (n - 1)) != 0 {
         return false
@@ -347,14 +383,17 @@ func sci_fft(mut re: []mut f64, mut im: []mut f64, inverse: bool) -> bool {
         }
     }
     var half: usize = 1
+    var stage = 0usize
     while half < n {
         let width = half * 2
+        var wr = 1.0
+        var wi = 0.0
         for k in 0..half {
-            let phase = (k as f64) / (half as f64)
-            let wr = sci_sinpi(0.5 - phase)
-            var wi = -sci_sinpi(phase)
-            if inverse {
-                wi = -wi
+            if roots_re.len == 0 {
+                let phase = (k as f64) / (half as f64)
+                wr = sci_sinpi(0.5 - phase)
+                wi = -sci_sinpi(phase)
+                if inverse { wi = -wi }
             }
             var u = k
             while u < n {
@@ -367,7 +406,13 @@ func sci_fft(mut re: []mut f64, mut im: []mut f64, inverse: bool) -> bool {
                 im[u] = im[u] + s
                 u = u + width
             }
+            if roots_re.len != 0 {
+                let next = wr * roots_re[stage] - wi * roots_im[stage]
+                wi = wr * roots_im[stage] + wi * roots_re[stage]
+                wr = next
+            }
         }
+        stage += 1
         half = width
     }
     if inverse {
@@ -377,6 +422,380 @@ func sci_fft(mut re: []mut f64, mut im: []mut f64, inverse: bool) -> bool {
         }
     }
     return true
+}
+
+// BuildFFTPlan fills caller-owned tables for repeated radix-2 transforms.
+// The table sizes are n, n/2 and n/2, where n is a nonzero power of two.
+// Use disjoint buffers. Invalid lengths leave all tables unchanged.
+func BuildFFTPlan(reverse: []mut u32, tw_re: []mut f64, tw_im: []mut f64) -> bool {
+    let n = reverse.len
+    if !sci_fft_shape(n, tw_re.len, tw_im.len) {
+        return false
+    }
+    reverse[0] = 0
+    let half = n / 2
+    for i in 0..half {
+        let j = reverse[i] >> 1
+        reverse[2 * i] = j
+        reverse[2 * i + 1] = j + (half as u32)
+        let phase = (i as f64) / (half as f64)
+        tw_re[i] = sci_sinpi(0.5 - phase)
+        tw_im[i] = -sci_sinpi(phase)
+    }
+    return true
+}
+
+func sci_fft_shape(n: usize, r: usize, s: usize) -> bool {
+    return n > 0 && (n as u64) <= 4294967296u64 && (n & (n - 1)) == 0 && r == n / 2 && s == r
+}
+
+// Validate the bit reversal without allocating or moving input data.
+// Reversing 2*i shifts the reversed i one place right. Reversing 2*i+1
+// also sets the high bit. This checks every index including fixed points.
+func sci_fft_plan_valid(reverse: []u32, real_count: usize, imag_count: usize) -> bool {
+    let n = reverse.len
+    if !sci_fft_shape(n, real_count, imag_count) {
+        return false
+    }
+    if reverse[0] != 0 {
+        return false
+    }
+    let half = n / 2
+    for i in 0..half {
+        let j = reverse[i] >> 1
+        if reverse[2 * i] != j || reverse[2 * i + 1] != j + (half as u32) {
+            return false
+        }
+    }
+    return true
+}
+
+// FFTWithPlan accepts BuildFFTPlan output or caller-supplied tables.
+// The twiddles are cos(-2*pi*k/n), sin(-2*pi*k/n), used as supplied.
+// As for FFT, the two output buffers must be disjoint and must not
+// overlap the plan. Invalid lengths or indices leave both unchanged.
+func FFTWithPlan(re: []mut f64, im: []mut f64, reverse: []u32, tw_re: []f64, tw_im: []f64) -> bool {
+    return sci_fft_planned(re, im, reverse, tw_re, tw_im, false)
+}
+
+// IFFTWithPlan uses the same forward tables and divides the result by n.
+func IFFTWithPlan(re: []mut f64, im: []mut f64, reverse: []u32, tw_re: []f64, tw_im: []f64) -> bool {
+    return sci_fft_planned(re, im, reverse, tw_re, tw_im, true)
+}
+
+func sci_fft_planned(re: []mut f64, im: []mut f64, reverse: []u32, tw_re: []f64, tw_im: []f64, inverse: bool) -> bool {
+    let n = re.len
+    if n != im.len || n != reverse.len || !sci_fft_plan_valid(reverse, tw_re.len, tw_im.len) {
+        return false
+    }
+    for i in 0..n {
+        let j = reverse[i] as usize
+        if i < j {
+            let r = re[i]
+            let s = im[i]
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = r
+            im[j] = s
+        }
+    }
+    sci_fft_stages(re, im, tw_re, tw_im, 1, inverse)
+    return true
+}
+
+// WindowedFFTWithPlan transforms a real f32 signal with f64 window
+// coefficients and f64 outputs. Input starts at head (the oldest sample)
+// and wraps once. Use head zero for a contiguous signal. All lengths
+// and indices are checked before either output is written.
+func WindowedFFTWithPlan(ring: []f32, head: usize, window: []f64, reverse: []u32, tw_re: []f64, tw_im: []f64, re: []mut f64, im: []mut f64) -> bool {
+    let n = ring.len
+    if head >= n || window.len != n || re.len != n || im.len != n || reverse.len != n {
+        return false
+    }
+    if !sci_fft_plan_valid(reverse, tw_re.len, tw_im.len) {
+        return false
+    }
+    if n == 1 {
+        re[0] = (ring[0] as f64) * window[0]
+        im[0] = 0.0
+        return true
+    }
+    // Consecutive reversed indices differ by n/2. Fuse the first stage
+    // with the gather, keeping both zero products for signed zeros.
+    let mask = n - 1
+    for i in 0..n / 2 {
+        let j = reverse[i * 2] as usize
+        let k = j + n / 2
+        let ar = (ring[(head + j) & mask] as f64) * window[j]
+        let br = (ring[(head + k) & mask] as f64) * window[k]
+        let tr = br * tw_re[0] - 0.0 * tw_im[0]
+        let ti = br * tw_im[0] + 0.0 * tw_re[0]
+        re[2 * i] = ar + tr
+        im[2 * i] = 0.0 + ti
+        re[2 * i + 1] = ar - tr
+        im[2 * i + 1] = 0.0 - ti
+    }
+    sci_fft_stages(re, im, tw_re, tw_im, 2, false)
+    return true
+}
+
+func sci_fft_stages(re: []mut f64, im: []mut f64, tw_re: []f64, tw_im: []f64, initial: usize, inverse: bool) {
+    let n = re.len
+    var half = initial
+    while half < n {
+        let width = half * 2
+        let stride = n / width
+        var base: usize = 0
+        while base < n {
+            for k in 0..half {
+                let t = k * stride
+                let wr = tw_re[t]
+                var wi = tw_im[t]
+                if inverse {
+                    wi = -wi
+                }
+                let a = base + k
+                let b = a + half
+                let ar = re[a]
+                let ai = im[a]
+                let br = re[b]
+                let bi = im[b]
+                let tr = br * wr - bi * wi
+                let ti = br * wi + bi * wr
+                re[b] = ar - tr
+                im[b] = ai - ti
+                re[a] = ar + tr
+                im[a] = ai + ti
+            }
+            base = base + width
+        }
+        half = width
+    }
+    if inverse {
+        for i in 0..n {
+            re[i] = re[i] / (n as f64)
+            im[i] = im[i] / (n as f64)
+        }
+    }
+}
+
+// ComplexMulAddF64 adds a[i] * b[i] to each dst[i]. Each pair holds the
+// real and imaginary parts in that order. Unequal lengths leave dst unchanged.
+func ComplexMulAddF64(dst: []mut [2]f64, a: [][2]f64, b: [][2]f64) -> bool {
+    if a.len != dst.len || b.len != dst.len { return false }
+    for i in 0..dst.len {
+        let u = a[i]
+        let v = b[i]
+        dst[i][0] = dst[i][0] + (u[0] * v[0] - u[1] * v[1])
+        dst[i][1] = dst[i][1] + (u[0] * v[1] + u[1] * v[0])
+    }
+    return true
+}
+
+// FFTStageF64 applies butterflies [start, end) of one radix-2 stage.
+// Each group spans 2*half complex pairs. Supply n/2 forward roots in
+// [real, imaginary] order, separate from the n elements of dst. Inverse
+// conjugates the roots without scaling. Invalid shapes or ranges leave
+// dst unchanged. Finish all chunks of one stage before starting the next.
+func FFTStageF64(dst: []mut [2]f64, roots: [][2]f64, half: usize,
+                start: usize, end: usize, inverse: bool) -> bool {
+    let n = dst.len
+    if n < 2 || (n & (n - 1)) != 0 || roots.len != n / 2 { return false }
+    if half == 0 || half > roots.len || (half & (half - 1)) != 0 { return false }
+    if start > end || end > roots.len { return false }
+    let stride = roots.len / half
+    for cursor in start..end {
+        let j = cursor & (half - 1)
+        let a = (cursor - j) * 2 + j
+        let b = a + half
+        let u = dst[a]
+        let v = dst[b]
+        let w = roots[j * stride]
+        var wi = w[1]
+        if inverse { wi = -wi }
+        let re = v[0] * w[0] - v[1] * wi
+        let im = v[0] * wi + v[1] * w[0]
+        dst[a][0] = u[0] + re
+        dst[a][1] = u[1] + im
+        dst[b][0] = u[0] - re
+        dst[b][1] = u[1] - im
+    }
+    return true
+}
+
+func sci_fft_interleaved_stages(work: []mut [2]f64, roots: [][2]f64, initial: usize, limit: usize, inverse: bool) {
+    var half = initial
+    while half < limit {
+        let width = half * 2
+        let stride = roots.len / half
+        var base = 0usize
+        while base < work.len {
+            for j in 0..half {
+                let w = roots[j * stride]
+                var wi = w[1]
+                if inverse {
+                    wi = -wi
+                }
+                let a = base + j
+                let b = a + half
+                let u = work[a]
+                let v = work[b]
+                let re = v[0] * w[0] - v[1] * wi
+                let im = v[0] * wi + v[1] * w[0]
+                work[a][0] = u[0] + re
+                work[a][1] = u[1] + im
+                work[b][0] = u[0] - re
+                work[b][1] = u[1] - im
+            }
+            base += width
+        }
+        half = width
+    }
+}
+
+// FFTRealPaddedF32 transforms up to n/2 real samples, padded with zeros,
+// into n complex f64 pairs. Supply a bit-reversal permutation of length n
+// and n/2 forward roots as [real, imaginary] pairs. Use disjoint buffers.
+// Invalid sizes or permutations leave work unchanged. n must be a power
+// of two and at least four. A negative zero can affect the first stage.
+func FFTRealPaddedF32(input: []f32, work: []mut [2]f64, reverse: []u32, roots: [][2]f64) -> bool {
+    let m = roots.len
+    if input.len > m || work.len < 4 || reverse.len != work.len || !sci_fft_plan_valid(reverse, m, m) {
+        return false
+    }
+    // Each even index in bit-reversed order is paired with a padded zero.
+    let re = 0.0 * roots[0][0] - 0.0 * roots[0][1]
+    let im = 0.0 * roots[0][1] + 0.0 * roots[0][0]
+    for i in 0..m {
+        let j = reverse[2 * i] as usize
+        var sample = 0.0
+        if j < input.len {
+            sample = input[j] as f64
+        }
+        work[2 * i][0] = sample + re
+        work[2 * i][1] = 0.0 + im
+        work[2 * i + 1][0] = sample - re
+        work[2 * i + 1][1] = 0.0 - im
+    }
+    sci_fft_interleaved_stages(work, roots, 2, work.len, false)
+    return true
+}
+
+// IFFTOverlapAddF64 consumes bins 0 through n/2 of a real signal in an
+// n-element scratch buffer. Use the same plan as FFTRealPaddedF32. The
+// inverse adds the previous overlap into output and saves its second
+// half as the next overlap. Both slices must have n/2 elements. Keep all
+// buffers disjoint. Invalid shapes or permutations leave them untouched.
+func IFFTOverlapAddF64(
+    work: []mut [2]f64,
+    reverse: []u32,
+    roots: [][2]f64,
+    output: []mut f64,
+    overlap: []mut f64,
+) -> bool {
+    let m = roots.len
+    let n = work.len
+    if output.len != m || overlap.len != m || n < 4 || reverse.len != n || !sci_fft_plan_valid(reverse, m, m) {
+        return false
+    }
+    for j in 1..m {
+        work[n - j][0] = work[j][0]
+        work[n - j][1] = -work[j][1]
+    }
+    for i in 0..n {
+        let j = reverse[i] as usize
+        if i < j {
+            let temp = work[i]
+            work[i] = work[j]
+            work[j] = temp
+        }
+    }
+    sci_fft_interleaved_stages(work, roots, 1, m, true)
+    // Fuse the last stage with scaling. Preserve the real component of
+    // a complex multiply by (gain, +0), including its signed zero.
+    let gain = 1.0 / (n as f64)
+    for i in 0..m {
+        let a = work[i]
+        let b = work[i + m]
+        let w = roots[i]
+        let re = b[0] * w[0] - b[1] * -w[1]
+        let im = b[0] * -w[1] + b[1] * w[0]
+        output[i] = ((a[0] + re) * gain - (a[1] + im) * 0.0) + overlap[i]
+        overlap[i] = (a[0] - re) * gain - (a[1] - im) * 0.0
+    }
+    return true
+}
+
+// A normalized second-order filter. Its denominator is
+// 1 + A1*z^(-1) + A2*z^(-2). Channels can share the coefficients.
+@repr(c)
+struct BiquadCoeffsF64 {
+    B0: f64,
+    B1: f64,
+    B2: f64,
+    A1: f64,
+    A2: f64,
+}
+
+// Each channel needs its own two delays. Zero both to clear the filter.
+@repr(c)
+struct BiquadStateF64 {
+    Z1: f64,
+    Z2: f64,
+}
+
+// Transposed direct form II. Use the single-step form when coefficients
+// change between samples. Both forms preserve the order of operations.
+func BiquadStepF64(x: f64, c: &BiquadCoeffsF64, s: &mut BiquadStateF64) -> f64 {
+    let y = c.B0*x + s.Z1
+    s.Z1 = c.B1*x - c.A1*y + s.Z2
+    s.Z2 = c.B2*x - c.A2*y
+    return y
+}
+
+func BiquadBlockF64(samples: []mut f64, c: &BiquadCoeffsF64, s: &mut BiquadStateF64) {
+    for i in 0..samples.len {
+        samples[i] = BiquadStepF64(samples[i], c, s)
+    }
+}
+
+// Apply the same smoothed gain to two disjoint channels, returning
+// the last gain for the next call. Step before each sample. With a
+// factor in [0, 1], zero holds the gain and one moves to the target.
+// An empty or mismatched pair leaves the samples and gain unchanged.
+func SmoothStereoGainF32(left: []mut f32, right: []mut f32, initial: f32, target: f32, factor: f32) -> f32 {
+    if left.len != right.len { return initial }
+    var gain = initial
+    for i in 0..left.len {
+        if gain != target {
+            gain = gain + (target - gain) * factor
+        }
+        left[i] = left[i] * gain
+        right[i] = right[i] * gain
+    }
+    return gain
+}
+
+// Exchange two disjoint channels with a circular delay line. Each row
+// holds one frame, so the delay is ring.len frames. Start at zero with
+// a silent ring and carry the returned cursor across blocks of any size.
+// Invalid lengths or cursor return ring.len without writing any samples.
+func DelayStereoF32(left: []mut f32, right: []mut f32, ring: []mut [2]f32, cursor: usize) -> usize {
+    if left.len != right.len || cursor >= ring.len {
+        return ring.len
+    }
+    var pos = cursor
+    for i in 0..left.len {
+        let l = left[i]
+        let r = right[i]
+        left[i] = ring[pos][0]
+        right[i] = ring[pos][1]
+        ring[pos][0] = l
+        ring[pos][1] = r
+        pos = pos + 1
+        if pos == ring.len { pos = 0 }
+    }
+    return pos
 }
 
 // Full linear convolution into a separate destination. Empty inputs or
@@ -604,4 +1023,52 @@ func QuantileF64(xs: []f64, q: f64, mut scratch: []mut f64) -> f64 {
 
 func MedianF64(xs: []f64, mut scratch: []mut f64) -> f64 {
     return QuantileF64(xs, 0.5, scratch)
+}
+
+// KaiserHalfbandF64 designs a unit-gain low-pass FIR for conversion by a
+// factor of two. Use an odd number of taps and a Kaiser beta in [0, 12].
+// Even offsets from the center tap are exactly zero. Reject invalid
+// dimensions and nonfinite beta before touching the destination.
+func KaiserHalfbandF64(coeff: []mut f64, beta: f64) -> bool {
+    if coeff.len < 3 || coeff.len % 2 == 0 || !(beta >= 0.0 && beta <= 12.0) {
+        return false
+    }
+    let center = coeff.len / 2
+    let scale = sci_i0(beta)
+    var sum = 0.0
+    for i in 0..coeff.len {
+        var distance = 0usize
+        if i < center {
+            distance = center - i
+        } else {
+            distance = i - center
+        }
+        var tap = 0.0
+        if distance == 0 {
+            tap = 1.0
+        } else if distance % 2 != 0 {
+            var sign = 1.0
+            if distance % 4 == 3 { sign = -1.0 }
+            let x = distance as f64
+            let sinc = sign / (3.141592653589793 * x / 2.0)
+            let ratio = x / (center as f64)
+            let window = sci_i0(beta * math.sqrt(1.0 - ratio * ratio)) / scale
+            tap = sinc * window
+        }
+        coeff[i] = tap
+        sum += tap
+    }
+    for i in 0..coeff.len { coeff[i] = coeff[i] / sum }
+    return true
+}
+
+// Zero-order modified Bessel series for the bounded Kaiser window above.
+func sci_i0(x: f64) -> f64 {
+    var term = 1.0
+    var sum = 1.0
+    for k in 1..25 {
+        term = term * (x * x / (4.0 * ((k * k) as f64)))
+        sum += term
+    }
+    return sum
 }
