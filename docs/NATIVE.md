@@ -166,7 +166,10 @@ zero-based 32-bit position for both launches, including during graph replay.
    cache capacity, float32 attention scale and window length. Output
    has Q's shape. Zero window means full history. A positive window
    counts the current token. Eight warps accumulate partial softmax
-   results and combine them without allocating a score buffer.
+   results and combine them without allocating a score buffer. Each warp
+   loads eight visible key and value rows together, then consumes them
+   in order. The warp reads any remaining rows one at a time. This uses
+   the same cache layout and needs no extra device allocation.
 
 Use disjoint buffers. Each cache holds `capacity × nk × D` floats, with
 all earlier visible positions initialized. Require positive `nq` and
@@ -181,6 +184,40 @@ Check intermediate magnitudes as well as the final result. For example,
 two values of `2e38` with equal scores overflow their sum before division.
 The parallel reductions, approximate reciprocal square root and
 exponential can produce small differences from a serial reference.
+
+### Generate CUDA prefill attention
+
+For a prompt or a chunk of an existing sequence, generate both head
+widths in one module. On Linux AMD64, use the Kuda-written compiler to
+build the generator. The test compares its output with `kuda run`.
+Omit the last argument to skip the assembler check.
+
+```sh
+./bin/kudac build --target=native --platform=linux/amd64 scripts/ptx_prefill.kd ./emit-prefill
+./emit-prefill > prefill.ptx
+kuda run scripts/test_ptx_prefill.kd -- "$(command -v kuda)" ./emit-prefill "$(command -v ptxas)"
+```
+
+Launch `kd_prefill_64` or `kd_prefill_128` on SM 7.5 or later with
+128 threads and `ceil(T / 4) × nq` blocks. Use one-dimensional grids
+and blocks. Each block shares key and value loads across four adjacent
+queries of one head, applying the causal mask and window for each query.
+
+1. Prepare rotated queries in `[T, nq, D]` order. Append the rotated keys
+   and the values to the dense caches before launching attention on the
+   same stream. Both caches use `[capacity, nk, D]` order.
+2. Pass the four 64-bit device addresses for queries, key cache, value
+   cache and output, then `start`, `T`, `nq`, `nk`, `capacity`, the float32
+   scale and the window length. All counts and positions are unsigned
+   32-bit integers. The output is a separate buffer with the query shape.
+3. Set `start` to the number of cached tokens before this chunk. A zero
+   window includes all visible history. A positive window includes the
+   current token. If the chunk exceeds capacity, no output is written.
+
+Use the same contiguous, disjoint float32 buffers, head grouping and
+finite arithmetic limits as for decode. Both `nq × D × 4` and `nk × D × 4`
+must fit in 32 bits. Keep the block count and cache capacity at or below
+2³¹−1. Initialize every visible cache row.
 
 ## Use the Kuda-written compiler
 
@@ -257,6 +294,78 @@ Assigning one record to another copies its fields, including fixed arrays.
 They cannot contain a slice into a function's storage. The Kuda-written
 compiler reserves up to 1 MiB for globals in these targets, rounding each
 variable's size up to a multiple of eight bytes.
+
+### Use wide integers, tuples and iterators on Linux
+
+With `kudac build --target=native` on `linux/amd64` or `linux/arm64`, you
+can combine two arrays in a single loop. This program prints `43`. The
+shorter array ends the zip, and the filter keeps only `2 * 20 + 3`.
+
+```kuda
+pkg pairs
+func main() {
+    let xs: [3]i32 = [1,2,3]
+    let ys: [2]i32 = [10,20]
+    let k: i32 = 3
+    let n = xs.iter().zip(ys).map(|pair| {
+        let (x,y) = pair;
+        x * y + k
+    }).filter(|x| x > 20).sum()
+    println(n)
+}
+```
+
+The compiler inlines local closures and keeps captured variables on the
+stack. Closures cannot escape their scope. The iterator chain uses no heap
+storage. Use `enumerate()` after a filter to number only the items that
+pass. Functions can return tuples of up to 16 fields. Destructure a tuple
+with `let (x,y) = pair` or read individual fields with `pair.f0` and `pair.f1`.
+
+For typed failures, declare a return type such as `u8 ! Bad`. Use `fail`
+with a unit, tuple or record variant. The `?` operator preserves the
+payload when propagating into a wider error set such as `i64 ! (Bad | Other)`.
+Use `match` to handle `Result.Ok(v)` and individual error variants.
+
+`i128` and `u128` use two 64-bit words, including in arguments and return
+values. Use the `i128` or `u128` suffix on large literals. Ordinary addition,
+subtraction and multiplication wrap. The `saturating_*` methods clamp the
+result. Overflow in `checked_*`, division by zero and out-of-range
+floating-point conversions to wide integers exit with status 70.
+
+Portable vectors such as `Vec<f32,4>` and `Vec<i32,4>` use scalar operations.
+Choose a power of two from 2 to 64 lanes, with at most 64 bytes per vector.
+Reductions such as `simd.reduce_add(v)` visit lanes in increasing index
+order, preserving the rounding order for floating-point sums. Stores
+require writable storage. Use constant lane indices for `simd.shuffle`.
+An active lane outside a slice exits with status 70.
+
+### Use typed stream grants on Linux
+
+Bind a capability interface to a schema entry with `@entry`. The opener
+checks the caller's `uses` permissions during lowering. For example,
+`Streams_open_stdout_as_Writer()?` requires write access to `/io/stdout`.
+Use `let child: Grant<Streams, Writer> = delegate(&parent)?` to delegate
+access. The child cannot expand the path, mode or set of verbs.
+
+A grant for `/io/stdin` can read into a mutable byte slice. Grants for
+`/io/stdout` and `/io/stderr` can write byte slices. Each call returns the
+number of bytes transferred. Invoking an authorized operation without a
+stream adapter returns error 13. Delegation beyond eight levels also
+returns 13.
+
+Revoking or closing a parent invalidates descendants, even if another
+grant reuses its slot. Using a stale handle returns error 9. Call `clunk`
+on each handle, including revoked handles, to release its slot. Lowering
+rejects named handles that are neither moved nor closed. The table holds
+256 handles. Opening or delegating when full returns error 28.
+
+The Linux native build supplies the built-in types for these features.
+The standalone `kudac check` command does not supply them. Run
+`kuda run scripts/test_kudac_native_v011.kd` and
+`kuda run scripts/test_kudac_native_io.kd` from the repository root.
+Both suites passed on Linux AMD64 with an empty `PATH` for the native
+compiler and its programs. The feature suite also verified ARM64 ELF64
+output. ARM64 execution was skipped because QEMU was unavailable.
 
 ### Inspect a model directory
 
