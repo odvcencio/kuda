@@ -1,5 +1,5 @@
-// Build a PTX module for single-token grouped-query attention. The two
-// launches share a device position, so graph replay needs no pointer updates.
+// Build a PTX module for single-token grouped-query attention. Decode
+// uses a device position for graph replay. Prompt chunks pass their start and size.
 // kuda run scripts/ptx_decode.kd -- both > decode.ptx
 pkg decode
 
@@ -17,14 +17,24 @@ func warp_sum() uses /io/stdout:wo {
 
 // One warp reads a whole head before overwriting Q. K and V are never
 // modified. Each warp in the second group owns one cache head at pos.
-func emit_cache(dim: u32) uses /io/stdout:wo {
+func emit_cache(dim: u32, prompt: bool) uses /io/stdout:wo {
     let parts = dim / 32
-    println(".visible .entry kd_rope_cache_{}(", dim)
+    if prompt {
+        println(".visible .entry kd_append_{}(", dim)
+    } else {
+        println(".visible .entry kd_rope_cache_{}(", dim)
+    }
     line("""
         .param .u64 Q, .param .u64 K, .param .u64 V,
         .param .u64 KC, .param .u64 VC,
         .param .u64 QW, .param .u64 KW,
-        .param .u64 COS, .param .u64 SIN, .param .u64 POS,
+    """)
+    if prompt {
+        line("    .param .u64 COS, .param .u64 SIN, .param .u32 START, .param .u32 T,")
+    } else {
+        line("    .param .u64 COS, .param .u64 SIN, .param .u64 POS,")
+    }
+    line("""
         .param .u32 NQ, .param .u32 NK, .param .u32 CAP, .param .f32 EPS
     )
     .reqntid 128, 1, 1
@@ -40,15 +50,42 @@ func emit_cache(dim: u32) uses /io/stdout:wo {
         mov.u32 %index, %tid.x;
         shr.u32 %h, %index, 5;
         mov.u32 %index, %ctaid.x;
-        mad.lo.u32 %h, %index, 4, %h;
         ld.param.u32 %nq, [NQ];
         ld.param.u32 %nk, [NK];
         add.u32 %count, %nq, %nk;
+    """)
+    if prompt {
+        // Each token starts a new block, including when the number
+        // of heads is not a multiple of four.
+        line("""
+            .reg .u32 %token, %blocks, %tokens;
+            add.u32 %blocks, %count, 3;
+            shr.u32 %blocks, %blocks, 2;
+            div.u32 %token, %index, %blocks;
+            rem.u32 %index, %index, %blocks;
+            ld.param.u32 %tokens, [T];
+            ld.param.u32 %pos, [START];
+            ld.param.u32 %cap, [CAP];
+            setp.ge.u32 %invalid, %token, %tokens;
+            @%invalid ret;
+            setp.gt.u32 %invalid, %pos, %cap;
+            @%invalid ret;
+            sub.u32 %blocks, %cap, %pos;
+            setp.gt.u32 %invalid, %tokens, %blocks;
+            @%invalid ret;
+            add.u32 %pos, %pos, %token;
+        """)
+    } else {
+        line("""
+            ld.param.u64 %ptr, [POS];
+            ld.global.u32 %pos, [%ptr];
+            ld.param.u32 %cap, [CAP];
+        """)
+    }
+    line("""
+        mad.lo.u32 %h, %index, 4, %h;
         setp.ge.u32 %invalid, %h, %count;
         @%invalid ret;
-        ld.param.u64 %ptr, [POS];
-        ld.global.u32 %pos, [%ptr];
-        ld.param.u32 %cap, [CAP];
         setp.ge.u32 %invalid, %pos, %cap;
         @%invalid ret;
         setp.ge.u32 %kv, %h, %nq;
@@ -60,6 +97,12 @@ func emit_cache(dim: u32) uses /io/stdout:wo {
         @%kv bra CACHE;
         ld.param.u64 %src, [Q];
         ld.param.u64 %norm, [QW];
+    """)
+    if prompt {
+        println("    mul.lo.u32 %stride, %nq, {};", dim * 4)
+        line("    mad.wide.u32 %off, %token, %stride, %off;")
+    }
+    line("""
         add.u64 %dst, %src, %off;
         bra LOAD;
     CACHE:
@@ -74,6 +117,9 @@ func emit_cache(dim: u32) uses /io/stdout:wo {
         mad.wide.u32 %row, %pos, %stride, %off;
         add.u64 %dst, %dst, %row;
         add.u64 %vc, %vc, %row;
+    """)
+    if prompt { line("    mad.wide.u32 %off, %token, %stride, %off;") }
+    line("""
         add.u64 %val, %val, %off;
     """)
     var i: u32 = 0
@@ -111,10 +157,27 @@ func emit_cache(dim: u32) uses /io/stdout:wo {
     i = 0
     while i < parts {
         println("    ld.global.f32 %w{}, [%norm+{}];", i, i*128)
-        println("    fma.rn.f32 %sum, %x{}, %x{}, %sum;", i, i)
+        if !prompt { println("    fma.rn.f32 %sum, %x{}, %x{}, %sum;", i, i) }
         i = i+1
     }
-    warp_sum()
+    if prompt {
+        // Match the batched RMS reduction: reduce each 32-element
+        // segment first, then combine segments with descending XOR.
+        i = 0
+        while i < parts {
+            println("    mul.rn.f32 %sum, %x{}, %x{};", i, i)
+            warp_sum()
+            println("    mov.f32 %v{}, %sum;", i)
+            i = i+1
+        }
+        if dim == 128 {
+            line("    add.rn.f32 %v0, %v0, %v2;")
+            line("    add.rn.f32 %v1, %v1, %v3;")
+        }
+        line("    add.rn.f32 %sum, %v0, %v1;")
+    } else {
+        warp_sum()
+    }
     line("    ld.param.f32 %eps, [EPS];")
     if dim == 64 {
         line("    fma.rn.f32 %sum, %sum, 0f3c800000, %eps;")
@@ -124,7 +187,11 @@ func emit_cache(dim: u32) uses /io/stdout:wo {
     line("    rsqrt.approx.f32 %inv, %sum;")
     i = 0
     while i < parts {
-        println("    mul.rn.f32 %w{}, %w{}, %inv;", i, i)
+        if prompt {
+            println("    mul.rn.f32 %x{}, %x{}, %inv;", i, i)
+        } else {
+            println("    mul.rn.f32 %w{}, %w{}, %inv;", i, i)
+        }
         println("    mul.rn.f32 %x{}, %x{}, %w{};", i, i, i)
         i = i+1
     }
@@ -358,7 +425,7 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
     line(".version 6.4")
     line(".target sm_75")
     line(".address_size 64")
-    if width != "128" { emit_cache(64); emit_attention(64) }
-    if width != "64" { emit_cache(128); emit_attention(128) }
+    if width != "128" { emit_cache(64, false); emit_attention(64); emit_cache(64, true) }
+    if width != "64" { emit_cache(128, false); emit_attention(128); emit_cache(128, true) }
     return 0
 }

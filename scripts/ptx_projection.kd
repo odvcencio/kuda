@@ -1,0 +1,254 @@
+// Emit standalone SM 8.0 Tensor Core projections for dense row-major
+// inputs and transposed (one row per output) F32, Q8 and packed Q4 weights.
+pkg projection
+
+func line(s: str) uses /io/stdout:wo { println("{}", s) }
+
+// Each thread converts eight adjacent values. The first argument of
+// cvt.f16x2 supplies the high half. Keep the scale multiplication in FP32.
+func convert_weights(bits: u32) uses /io/stdout:wo {
+    if bits == 32 {
+        line("""
+            ld.global.v4.f32 {%w0,%w1,%w2,%w3}, [%wp];
+            ld.global.v4.f32 {%w4,%w5,%w6,%w7}, [%wp+16];
+        """)
+        return
+    }
+    line("""
+        shr.u32 %i, %k, 6;
+        mul.wide.u32 %off, %i, 4;
+        add.u64 %p, %sp, %off;
+        ld.global.f32 %scale, [%p];
+    """)
+    if bits == 4 {
+        line("    ld.global.u32 %pack0, [%wp];")
+    } else {
+        line("    ld.global.v2.u32 {%pack0,%pack1}, [%wp];")
+    }
+    var i: u32 = 0
+    while i < 8 {
+        if bits == 4 {
+            println("    bfe.u32 %q, %pack0, {}, 4;", i*4)
+            line("    sub.s32 %q, %q, 8;")
+        } else {
+            println("    bfe.s32 %q, %pack{}, {}, 8;", i/4, (i%4)*8)
+        }
+        line("    cvt.rn.f32.s32 %f, %q;")
+        println("    mul.rn.f32 %w{}, %f, %scale;", i)
+        i = i+1
+    }
+}
+
+func mma(acc: u32, a: u32, b: u32) uses /io/stdout:wo {
+    line("    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32")
+    println("        {%c{},%c{},%c{},%c{}},", acc, acc+1, acc+2, acc+3)
+    println("        {%a{},%a{},%a{},%a{}}, {%b{},%b{}},", a, a+1, a+2, a+3, b, b+2)
+    println("        {%c{},%c{},%c{},%c{}};", acc, acc+1, acc+2, acc+3)
+}
+
+// Four lanes share a row. Each lane stores two consecutive columns.
+// Out-of-range rows and columns only participate in the collective work.
+func store_tile(rows: u32) uses /io/stdout:wo {
+    line("""
+        shr.u32 %i, %lane, 2;
+        add.u32 %m, %m, %i;
+        and.b32 %i, %lane, 3;
+        mad.lo.u32 %n, %i, 2, %n;
+        setp.ne.u64 %hasbias, %bias, 0;
+    """)
+    var j: u32 = 0
+    while j < 2 {
+        println("    add.u32 %col, %n, {};", j*8)
+        line("""
+            setp.lt.u32 %valid, %col, %N;
+            and.pred %use, %valid, %hasbias;
+            mad.wide.u32 %p, %col, 4, %bias;
+            mov.f32 %u, 0f00000000;
+            mov.f32 %v, 0f00000000;
+            @%use ld.global.v2.f32 {%u,%v}, [%p];
+        """)
+        var i: u32 = 0
+        while i < rows*2 {
+            let c = (i/2)*8+j*4+(i%2)*2
+            println("    add.u32 %row, %m, {};", i*8)
+            line("""
+                setp.lt.and.u32 %use, %row, %M, %valid;
+                mul.wide.u32 %off, %row, %N;
+                mad.wide.u32 %p, %col, 1, %off;
+                shl.b64 %p, %p, 2;
+                add.u64 %p, %out, %p;
+            """)
+            println("    add.rn.f32 %lo, %c{}, %u;", c)
+            println("    add.rn.f32 %hi, %c{}, %v;", c+1)
+            line("    @%use st.global.v2.f32 [%p], {%lo,%hi};")
+            i = i+1
+        }
+        j = j+1
+    }
+}
+
+func project(kind: str, bits: u32, tile: u32) uses /io/stdout:wo {
+    let rows = tile / 32
+    let slab = tile * 80
+    println(".visible .entry kd_tc_{}_{}(", kind, tile)
+    line("""
+        .param .u64 X, .param .u64 W, .param .u64 S, .param .u64 B, .param .u64 Y,
+        .param .u32 T, .param .u32 COLS, .param .u32 INNER
+        )
+    """)
+    println(".reqntid {}, 1, 1", tile*4)
+    line("""
+        {
+        .reg .pred %valid, %hasbias, %use;
+        .reg .u32 %M,%N,%K,%k,%i,%j,%cta,%thread,%warp,%lane,%row,%col,%m,%n,%q;
+        .reg .u32 %sa,%sb,%wa,%wb,%index,%part,%base;
+        .reg .u64 %xp,%wp,%sp,%bias,%out,%off,%p;
+        .reg .b32 %pack<2>,%halfA<4>,%halfB<4>,%b<4>,%a<8>;
+        .reg .f32 %x<8>,%w<8>,%f,%scale,%u,%v,%lo,%hi;
+    """)
+    println("    .reg .f32 %c<{}>;", rows*8)
+    println("    .shared .align 16 .b8 data[{}];", slab*2)
+    line("""
+        ld.param.u64 %xp, [X];
+        ld.param.u64 %wp, [W];
+        ld.param.u64 %sp, [S];
+        ld.param.u64 %bias, [B];
+        ld.param.u64 %out, [Y];
+        ld.param.u32 %M, [T];
+        ld.param.u32 %N, [COLS];
+        ld.param.u32 %K, [INNER];
+        setp.eq.u32 %valid, %M, 0;
+        @%valid ret;
+        setp.eq.u32 %valid, %N, 0;
+        @%valid ret;
+        setp.eq.u32 %valid, %K, 0;
+        @%valid ret;
+        and.b32 %i, %K, 63;
+        setp.ne.u32 %valid, %i, 0;
+        @%valid ret;
+        and.b32 %i, %N, 15;
+        setp.ne.u32 %valid, %i, 0;
+        @%valid ret;
+        mov.u32 %cta, %ctaid.x;
+        mov.u32 %thread, %tid.x;
+        mov.u32 %lane, %laneid;
+        shr.u32 %warp, %thread, 5;
+    """)
+    println("    add.u32 %i, %N, {};", tile-1)
+    println("    div.u32 %i, %i, {};", tile)
+    line("""
+        div.u32 %m, %cta, %i;
+        rem.u32 %n, %cta, %i;
+    """)
+    println("    mul.lo.u32 %m, %m, {};", tile)
+    println("    mul.lo.u32 %n, %n, {};", tile)
+    // Clamp partial tiles before taking any addresses. The clamped
+    // values feed only masked outputs. No padded input is needed.
+    line("""
+        shr.u32 %i, %thread, 2;
+        and.b32 %part, %thread, 3;
+        add.u32 %row, %m, %i;
+        add.u32 %col, %n, %i;
+        sub.u32 %j, %M, 1;
+        min.u32 %row, %row, %j;
+        sub.u32 %j, %N, 1;
+        min.u32 %col, %col, %j;
+        mul.wide.u32 %off, %row, %K;
+        mad.wide.u32 %off, %part, 8, %off;
+        shl.b64 %off, %off, 2;
+        add.u64 %xp, %xp, %off;
+        mul.wide.u32 %off, %col, %K;
+        shr.b64 %p, %off, 4;
+        add.u64 %sp, %sp, %p;
+        mad.wide.u32 %off, %part, 8, %off;
+    """)
+    if bits == 4 { line("    shr.b64 %off, %off, 1;") }
+    if bits == 32 { line("    shl.b64 %off, %off, 2;") }
+    line("""
+        add.u64 %wp, %wp, %off;
+        mov.u32 %base, data;
+        mad.lo.u32 %sa, %i, 80, %base;
+        mad.lo.u32 %sa, %part, 16, %sa;
+    """)
+    println("    add.u32 %sb, %sa, {};", slab)
+    // Each warp computes a 16x16 or 32x16 output tile. The four
+    // constituent 8x8 matrices occupy alternating groups of eight lanes.
+    println("    div.u32 %i, %warp, {};", tile/16)
+    println("    rem.u32 %j, %warp, {};", tile/16)
+    println("    mul.lo.u32 %i, %i, {};", rows*16)
+    line("""
+        mul.lo.u32 %j, %j, 16;
+        add.u32 %m, %m, %i;
+        add.u32 %n, %n, %j;
+        and.b32 %index, %lane, 15;
+        and.b32 %part, %lane, 16;
+        add.u32 %i, %i, %index;
+        add.u32 %j, %j, %index;
+        add.u32 %part, %part, %base;
+        mad.lo.u32 %wa, %i, 80, %part;
+        mad.lo.u32 %wb, %j, 80, %part;
+    """)
+    println("    add.u32 %wb, %wb, {};", slab)
+    var i: u32 = 0
+    while i < rows*8 {
+        println("    mov.f32 %c{}, 0f00000000;", i)
+        i = i+1
+    }
+    line("""
+        mov.u32 %k, 0;
+        TILE:
+        ld.global.v4.f32 {%x0,%x1,%x2,%x3}, [%xp];
+        ld.global.v4.f32 {%x4,%x5,%x6,%x7}, [%xp+16];
+    """)
+    convert_weights(bits)
+    i = 0
+    while i < 4 {
+        println("    cvt.rn.f16x2.f32 %halfA{}, %x{}, %x{};", i, i*2+1, i*2)
+        println("    cvt.rn.f16x2.f32 %halfB{}, %w{}, %w{};", i, i*2+1, i*2)
+        i = i+1
+    }
+    line("""
+        st.shared.v4.b32 [%sa], {%halfA0,%halfA1,%halfA2,%halfA3};
+        st.shared.v4.b32 [%sb], {%halfB0,%halfB1,%halfB2,%halfB3};
+        bar.sync 0;
+    """)
+    i = 0
+    while i < 2 {
+        println("    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0,%b1,%b2,%b3}, [%wb+{}];", i*32)
+        println("    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%wa+{}];", i*32)
+        if rows == 2 {
+            println("    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a4,%a5,%a6,%a7}, [%wa+{}];", i*32+1280)
+        }
+        mma(0, 0, 0)
+        mma(4, 0, 1)
+        if rows == 2 {
+            mma(8, 4, 0)
+            mma(12, 4, 1)
+        }
+        i = i+1
+    }
+    println("    add.u64 %wp, %wp, {};", bits*4)
+    line("""
+        add.u64 %xp, %xp, 128;
+        add.u32 %k, %k, 32;
+        setp.lt.u32 %valid, %k, %K;
+        bar.sync 0;
+        @%valid bra TILE;
+    """)
+    store_tile(rows)
+    line("    ret;")
+    line("}")
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    line(".version 7.0")
+    line(".target sm_80")
+    line(".address_size 64")
+    project("q4", 4, 32)
+    project("q8", 8, 32)
+    project("f32", 32, 32)
+    project("q4", 4, 64)
+    project("q8", 8, 64)
+    project("f32", 32, 64)
+    return 0
+}
