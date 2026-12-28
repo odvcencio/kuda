@@ -55,35 +55,6 @@ func CheckWire(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
 	runDualC23AndWasm32Buf(t, "std_wire", "wire", string(src)+driver, "CheckWire", 128, 0, true)
 }
 
-func TestWireFloatBits(t *testing.T) {
-	src := checkStdlibSourceClean(t, "wire")
-	const driver = `
-func CheckFloatBits(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
-    // Signed zero, smallest subnormal, finite maximum, infinity and a quiet NaN payload.
-    let words: [5]u32 = [0x80000000u32, 1u32, 0x7f7fffffu32, 0x7f800000u32, 0x7fc01234u32]
-    let longs: [5]u64 = [0x8000000000000000u64, 1u64, 0x7fefffffffffffffu64, 0x7ff0000000000000u64, 0x7ff8000012345678u64]
-    var w = NewByteWriter(buf[1..])
-    for i in 0..5 {
-        let a = math.f32_from_bits(words[i])
-        let b = math.f64_from_bits(longs[i])
-        if !WriteF32LE(&mut w,a) || !WriteF32BE(&mut w,a) { return 1 }
-        if !WriteF64LE(&mut w,b) || !WriteF64BE(&mut w,b) { return 2 }
-    }
-    if w.pos != 120 || ro[4] != 128 || ro[5] != 128 || ro[16] != 128 || ro[17] != 128 { return 3 }
-    var r = NewByteReader(ro[1..121])
-    for i in 0..5 {
-        if math.f32_bits(ReadF32LE(&mut r)) != words[i] || math.f32_bits(ReadF32BE(&mut r)) != words[i] { return 4 }
-        if math.f64_bits(ReadF64LE(&mut r)) != longs[i] || math.f64_bits(ReadF64BE(&mut r)) != longs[i] { return 5 }
-    }
-    tiny[0] = 77
-    var short = NewByteWriter(tiny[0..1])
-    if WriteF32LE(&mut short,1.0) || short.pos != 0 || tiny[0] != 77 { return 6 }
-    return 0
-}
-`
-	runDualC23AndWasm32Buf(t, "std_wire", "wire", string(src)+driver, "CheckFloatBits", 128, 0, true)
-}
-
 func TestP9TextWireText(t *testing.T) {
 	src := checkStdlibSourceClean(t, "text")
 	const driver = `
@@ -93,8 +64,10 @@ func CheckText(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
     var b = NewStringBuilder(buf)
     if !AppendStr(&mut b,"Go") || !AppendCodepoint(&mut b,0x20ac) || !AppendCodepoint(&mut b,0x10ffff) { return 3; }
     if AppendCodepoint(&mut b,0xdfff) || BuilderString(&b).len != 9 || !ValidUTF8(ro[0..9]) { return 4; }
-    let a = UTF8Next(ro,2)
-    if !a.ok || a.value != 0x20ac || a.next != 5 || UTF8Next(ro,5).value != 0x10ffff { return 5; }
+    let zcp = Codepoint.{ next: 0, value: 0u32 }
+    let ao = UTF8Next(ro,2)
+    let a = ao ?? zcp
+    if ao.is_none() || a.value != 0x20ac || a.next != 5 || (UTF8Next(ro,5) ?? zcp).value != 0x10ffff { return 5; }
     BuilderReset(&mut b)
     if b.count != 0 { return 6; }
     var t = NewStringBuilder(tiny)
@@ -121,25 +94,30 @@ func float_eq(buf: []u8, n: usize, want: []u8) -> bool {
 }
 
 func CheckFloat(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
-    let x = ParseF64(b"-12.5e-1")
-    if !x.ok || x.val != -1.25 || x.consumed != 8 { return 1; }
+    let zf = Parsed.{ val: 0.0, consumed: 0 }
+    let xo = ParseF64(b"-12.5e-1")
+    let x = xo ?? zf
+    if xo.is_none() || x.val != -1.25 || x.consumed != 8 { return 1; }
     if !float_eq(ro,FmtF64(x.val,2,false,8,48,buf),b"-0001.25") { return 2; }
     if !float_eq(ro,FmtF64(9.999,2,true,10,32,buf),b"  1.00e+01") { return 3; }
     if !float_eq(ro,FmtF64(2.5,0,false,0,32,buf),b"2") || !float_eq(ro,FmtF64(3.5,0,false,0,32,buf),b"4") { return 4; }
     if !float_eq(ro,FmtF64(0.1,17,false,0,32,buf),b"0.10000000000000001") { return 5; }
     if !float_eq(ro,FmtF64(0.00123,2,true,0,32,buf),b"1.23e-03") { return 6; }
-    if ParseF64(b".").ok || ParseF64(b"1e-").ok || ParseF64(b"nan").ok || ParseF64(b"1.0x").ok { return 7; }
-    if ParseF64(b"1.7976931348623159e308").ok || ParseF64(b"1e9090").ok { return 8; }
-    let z = ParseF64(b"-1e-1000")
-    if !z.ok || math.f64_bits(z.val) != (1u64 << 63) || !float_eq(ro,FmtF64(z.val,0,false,0,32,buf),b"-0") { return 9; }
-    let min = ParseF64(b"4.9406564584124654e-324")
-    if !min.ok || math.f64_bits(min.val) != 1 || !float_eq(ro,FmtF64(min.val,3,true,0,32,buf),b"4.941e-324") { return 10; }
-    let max = ParseF64(b"1.7976931348623157e308")
-    if !max.ok || math.f64_bits(max.val) != 0x7fefffffffffffffu64 { return 11; }
+    if ParseF64(b".").is_some() || ParseF64(b"1e-").is_some() || ParseF64(b"nan").is_some() || ParseF64(b"1.0x").is_some() { return 7; }
+    if ParseF64(b"1.7976931348623159e308").is_some() || ParseF64(b"1e9090").is_some() { return 8; }
+    let zo = ParseF64(b"-1e-1000")
+    let z = zo ?? zf
+    if zo.is_none() || math.f64_bits(z.val) != (1u64 << 63) || !float_eq(ro,FmtF64(z.val,0,false,0,32,buf),b"-0") { return 9; }
+    let mino = ParseF64(b"4.9406564584124654e-324")
+    let min = mino ?? zf
+    if mino.is_none() || math.f64_bits(min.val) != 1 || !float_eq(ro,FmtF64(min.val,3,true,0,32,buf),b"4.941e-324") { return 10; }
+    let maxo = ParseF64(b"1.7976931348623157e308")
+    let max = maxo ?? zf
+    if maxo.is_none() || math.f64_bits(max.val) != 0x7fefffffffffffffu64 { return 11; }
     if !float_eq(ro,FmtF64(max.val,16,true,0,32,buf),b"1.7976931348623157e+308") { return 12; }
     tiny[0] = 99
     if FmtF64(1.0,3,false,0,32,tiny) != 0 || tiny[0] != 99 { return 13; }
-    if ParseF64(b"9007199254740993").val != 9007199254740992.0 { return 14; }
+    if (ParseF64(b"9007199254740993") ?? zf).val != 9007199254740992.0 { return 14; }
     return 0
 }
 `

@@ -3,9 +3,14 @@ pkg kudac
 // The native command driver is linked separately from the bootstrap driver.
 func cli_usage() -> i32 uses /io/stderr:wo {
     eprintln("usage: kudac (check|lint|verify|doc) [--json] <file.kd> [blob.gtsv3raw]")
+    eprintln("       kudac mll-dir < model.mll")
     eprintln("       kudac fmt [--check] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac test [--emit-harness] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac build [--target=bin|wasm32|gopkg|native] [--platform=os/arch] <in.kd> <output> [blob.gtsv3raw]")
+    eprintln("       kudac entity list [--json] <file.kd> [blob.gtsv3raw]")
+    eprintln("       kudac entity diff [--json] <old.kd> <new.kd> [blob.gtsv3raw]")
+    eprintln("       kudac merge [--base <base.kd>] [--allow-cap-widening] [--check] [--json] [-o <out.kd>] <ours.kd> <theirs.kd> [blob.gtsv3raw]")
+    eprintln("       kudac merge-driver <base.kd> <ours.kd> <theirs.kd> [path] [blob.gtsv3raw]")
     eprintln("       kudac pkg <kuda.toml|dir> | version | targets")
     return 2
 }
@@ -199,12 +204,17 @@ func cli_fmt(blob: []u8, root: u32, src: []u8, raw: []u8, check: bool) -> i32 us
 
 // Backends with no host runtime cannot implement file, arena, or process
 // operations. Reject them before emission so an existing output is safe.
-func cli_kernel_supported() -> bool {
+func cli_kernel_supported(backend: str) -> bool {
+    if backend == "wasm32" && g_ir_loc_count > 4096 { return false }
+    for i in 0..g_ir_glob_count {
+        if !mir_owned_global(ir_glob_ty[i], 0u32) { return false }
+    }
+    if backend == "native" && kn_os == KN_LINUX { return true }
     for i in 0..g_ir_ty_count {
         if ir_ty_kind[i] == IR_TY_STR { return false }
     }
-    for i in 0..g_ir_glob_count {
-        if !mir_owned_global(ir_glob_ty[i], 0u32) { return false }
+    for i in 0..g_ir_fn_count {
+        if ir_fn_fallible[i] != 0 { return false }
     }
     for i in 0..g_ir_st_count {
         if ir_st_kind[i] == IR_STMT_TRY || ir_st_kind[i] == IR_STMT_ARENA { return false }
@@ -217,8 +227,13 @@ func cli_kernel_supported() -> bool {
 }
 
 func cli_build(backend: str, blob: []u8, src: []u8, path: str) -> !i32 uses /fs:rw, /io/stderr:wo {
-    let lr: LowerSummary = lower_module(blob, src)
+    lw_native = backend == "native" && kn_os == KN_LINUX
+    let lr: LowerSummary = lower_single(blob, src, backend != "bin")
     if !lr.ok {
+        if lw_string_overflow {
+            eprintln("kudac: string literals exceed {} decoded bytes", ir_str_pool.len)
+            return 1
+        }
         eprintln("kudac: lowering failed ({} errors)", lr.err_count)
         return 1
     }
@@ -227,7 +242,7 @@ func cli_build(backend: str, blob: []u8, src: []u8, path: str) -> !i32 uses /fs:
     if backend == "bin" {
         n = c23_emit_named_module()
         if kc23_overflow { n = 0 }
-    } else if !cli_kernel_supported() {
+    } else if !cli_kernel_supported(backend) {
         eprintln("kudac: {} requires a numeric kernel without host operations", backend)
         return 1
     } else if backend == "native" {
@@ -257,7 +272,9 @@ func cli_build(backend: str, blob: []u8, src: []u8, path: str) -> !i32 uses /fs:
 
 func cli_source(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, out: str) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let json: bool = flag && cmd != "fmt"
-    let src: []u8 = asi_normalize(raw)
+    var src: []u8 = asi_normalize(raw)
+    let direct = cmd == "build" && backend == "native" && kn_os == KN_LINUX
+    if direct && !asi_overflow() { src = cli_native_source(raw, src) }
     if asi_overflow() { return cli_report(json, "asi", 1, 0) }
     let pr: ParseResult = gtsv3_parse(blob, src)
     if !pr.ok || pr.error_count > 0 {
@@ -273,7 +290,18 @@ func cli_source(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, out: 
         return cli_report(json, "ast", 1, ar.decl_count)
     }
     if cmd == "lint" { return cli_lint(blob, src, raw, json) }
+    var keep = g_ast_decl_count
+    if direct {
+        keep = cli_native_decls(blob, src, pr.root)
+        if walk_overflow || g_ast_decl_count >= AST_MAX_DECLS { return cli_report(json, "ast", 1, keep) }
+    }
     let sr: SemaSummary = sema_check(blob, src)
+    g_ast_decl_count = keep
+    if direct {
+        for i in 0..keep {
+            if ast_start[i] >= cli_builtin_start { ast_kind[i] = AST_DECL_TRAIT }
+        }
+    }
     if g_sema_overflow || sr.sym_count >= SEMA_MAX_SYMS || sr.cap_entries >= SEMA_MAX_CAPS || sr.call_edges >= SEMA_MAX_CALLS {
         return cli_report(json, "sema capacity", 1, ar.decl_count)
     }
@@ -688,10 +716,81 @@ func cli_ends_with_toml(path: str) -> bool {
     return tail == ".toml"
 }
 
+// MLL v1 has a 24-byte header and 64-byte directory entries. Only
+// inspect the prefix. Model bytes and digest verification stay with
+// the loader, even when a small file fits in the inspection arena.
+func mll_u64(data: []u8, at: u32) -> u64 {
+    let low: u64 = rd_u32_le(data, at) as u64
+    let high: u64 = rd_u32_le(data, at + 4) as u64
+    return low | (high << 32u64)
+}
+
+func mll_directory_error(data: []u8) -> str {
+    if data.len < 24usize || rd_u32_le(data, 0) != 0x004c4c4du32 { return "expected MLL header" }
+    if data[5] != 1u8 || data[20] != 0u8 { return "requires MLL v1.0 reader compatibility" }
+    if data[6] < 1u8 || data[6] > 3u8 { return "unknown MLL profile" }
+    let size = mll_u64(data, 8)
+    let count = rd_u32_le(data, 16)
+    if count == 0 || count > 1024 { return "expected 1 to 1024 MLL sections" }
+    let end: u32 = 24 + 64 * count
+    if (end as usize) > data.len || (end as u64) > size { return "truncated MLL directory" }
+    var p: u32 = 24
+    while p < end {
+        // A tag is emitted as four literal characters in the JSON.
+        var k: u32 = 0
+        while k < 4 {
+            let ch = data[(p+k) as usize]
+            if ch < 32u8 || ch > 126u8 || ch == 34u8 || ch == 92u8 { return "unsupported MLL tag" }
+            k = k + 1
+        }
+        let start = mll_u64(data, p + 4)
+        let n = mll_u64(data, p + 12)
+        if start < (end as u64) || start > size { return "MLL offset outside payload" }
+        if n > size - start { return "MLL section exceeds declared size" }
+        if (rd_u16_le(data, p + 52) & 12u32) != 0 { return "external or compressed MLL section" }
+        // File order and directory order may differ. The section cap
+        // bounds this pairwise check without allocating a second table.
+        var prev: u32 = 24
+        while prev < p {
+            if rd_u32_le(data, p) == rd_u32_le(data, prev) { return "duplicate MLL section" }
+            let a = mll_u64(data, prev + 4)
+            let b = mll_u64(data, prev + 12)
+            // Match the MLL reader's stable order for equal offsets,
+            // including empty entries at a section boundary.
+            if (a <= start && start < a + b) || (start < a && a < start + n) { return "overlapping MLL sections" }
+            prev = prev + 64
+        }
+        p = p + 64
+    }
+    return ""
+}
+
 func cli_run() -> !i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let argc: usize = os.argc()
     if argc < 2 { return cli_usage() }
     let cmd: str = os.argv(1)
+    if cmd == "mll-dir" && argc == 2 {
+        arena prefix(65560) {
+            let data: []u8 = io.read_stdin(prefix)
+            let problem = mll_directory_error(data)
+            if problem != "" {
+                eprintln("kudac: {}", problem)
+                return 1
+            }
+            let count = rd_u32_le(data, 16)
+            print("{\"profile\":{},\"declared_bytes\":{},\"payload_verified\":false,\"sections\":[",data[6] as u32,mll_u64(data,8))
+            var i: u32 = 0
+            while i < count {
+                if i > 0 { print(",") }
+                let p: u32 = 24 + 64 * i
+                let tag = str.from_bytes(data[(p as usize)..((p+4) as usize)])
+                print("{\"tag\":\"{}\",\"offset\":{},\"size\":{},\"flags\":{},\"schema\":{}}",tag,mll_u64(data,p+4),mll_u64(data,p+12),rd_u16_le(data,p+52),rd_u16_le(data,p+54))
+                i = i + 1
+            }
+            println("]}")
+            return 0
+        }
+    }
     if cmd == "version" && argc == 2 {
         println("kudac 0.10.0 (pure-Kuda native toolchain)")
         return 0
@@ -704,6 +803,93 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return 0
     }
     if argc < 3 { return cli_usage() }
+    if cmd == "entity" || cmd == "merge" || cmd == "merge-driver" {
+        let driver = cmd == "merge-driver"
+        let merge = driver || cmd == "merge"
+        var diff = false
+        var json = false
+        var check = false
+        var allow = false
+        var base: usize = 0
+        var dest: usize = 0
+        var pos: usize = 2
+        if cmd == "entity" {
+            diff = os.argv(pos) == "diff"
+            if !diff && os.argv(pos) != "list" { return cli_usage() }
+            pos = pos + 1
+        }
+        if driver {
+            base = pos
+            pos = pos + 1
+            dest = pos
+        }
+        while !driver && pos < argc {
+            let option = os.argv(pos)
+            if option == "--json" { json = true }
+            else if merge && option == "--check" { check = true }
+            else if merge && option == "--allow-cap-widening" { allow = true }
+            else if merge && (option == "--base" || option == "-o") {
+                pos = pos + 1
+                if pos >= argc || os.argv(pos).len == 0 || os.argv(pos).starts_with("-") { return cli_usage() }
+                if option == "--base" { base = pos }
+                else { dest = pos }
+            } else { break }
+            pos = pos + 1
+        }
+        var last = pos + 1
+        if merge || diff { last = last + 1 }
+        if driver && argc > last {
+            // Git's optional %P is informational. A lone grammar is
+            // distinguished by its extension.
+            let path = os.argv(last)
+            if argc > last + 1 || path.len < 9 || str.slice(path, path.len - 9, path.len) != ".gtsv3raw" {
+                last = last + 1
+            }
+        }
+        if argc < last || argc > last + 1 { return cli_usage() }
+        var table: str = "kuda.gtsv3raw"
+        if argc > last { table = os.argv(last) }
+        arena grammar(524288) {
+            var blob = cli_builtin_grammar()
+            if argc > last || blob.len == 0 {
+                if !fs.exists(table) { eprintln("kudac: missing grammar {}", table); return 2 }
+                blob = fs.read_file(grammar, table)?
+            }
+            if gtsv3_load(blob) != 0 { eprintln("kudac: invalid grammar {}", table); return 2 }
+            ent_reset()
+            var count: u32 = 1
+            if merge || diff { count = 2 }
+            if base != 0 { count = 3 }
+            for side in 0u32..count {
+                var index = pos + (side as usize)
+                if side == ENT_BASE { index = base }
+                let path = os.argv(index)
+                if path.len == 0 || path.starts_with("-") { return cli_usage() }
+                if !fs.exists(path) { eprintln("kudac: missing input {}", path); return 2 }
+                arena file(262144) {
+                    let raw = fs.read_file(file, path)?
+                    if !ent_load(blob, raw, side) {
+                        eprintln("kudac: {} in {}", ent_error(), path)
+                        return 2
+                    }
+                }
+            }
+            var status: i32 = 0
+            if merge {
+                status = ent_merge(blob, base != 0, allow, check, json)
+            } else { ent_report(diff, json) }
+            if g_ent_error != 0 { eprintln("kudac: {}", ent_error()); return 2 }
+            if dest != 0 {
+                if !driver && (os.argv(dest) == os.argv(pos) || os.argv(dest) == os.argv(pos + 1) ||
+                    (base != 0 && os.argv(dest) == os.argv(base)) || os.argv(dest) == table) { return cli_usage() }
+                let source = ent_merged()
+                let wrote = fs.write_file(os.argv(dest), source)?
+                if wrote != source.len { eprintln("kudac: incomplete merge write"); return 2 }
+            }
+            if dest == 0 || json { print(str.from_bytes(ent_output())) }
+            return status
+        }
+    }
     let diagnostic: bool = cmd == "check" || cmd == "lint" || cmd == "verify" || cmd == "doc"
     if !diagnostic && cmd != "fmt" && cmd != "test" && cmd != "pkg" && cmd != "build" { return cli_usage() }
     let arg: str = os.argv(2)
@@ -792,4 +978,64 @@ func main() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return 2
     }
     return status
+}
+
+// The shared ASI pass treats a top-level let (...) as a declaration
+// group. A tuple pattern ends in ") =", and has no statement terminator
+// inside its parentheses. Only remove a separator inserted by ASI.
+func cli_native_source(raw: []u8, normalized: []u8) -> []u8 {
+    var p: u32 = 0
+    for i in 0..normalized.len {
+        if p < (raw.len as u32) && normalized[i] == raw[p] { p += 1; continue }
+        if normalized[i] != 59u8 { continue }
+        let end = asi_skip_ws_comments(raw, p)
+        if end < (raw.len as u32) && raw[end] == 41u8 {
+            let eq = asi_skip_ws_comments(raw, end + 1)
+            if eq < (raw.len as u32) && raw[eq] == 61u8 { g_asi_buf[i] = 32u8 }
+        }
+    }
+    // Declare native builtins to the ordinary arity and type checker.
+    // Keep source offsets stable and discard these type-only declarations
+    // before MIR layout. ErrorTrace has a real, addressable record layout.
+    let text = raw.as_str()
+    if str.contains(text, "ErrorTrace") {
+        for c in "\nstruct ErrorTrace { bytes: []mut u8, used: u32, truncated: bool }\n" { asi_put(c) }
+    }
+    cli_builtin_start = g_asi_len
+    if str.contains(text, "Vec") {
+        for c in "\nstruct Vec<T,N> {}\n" { asi_put(c) }
+    }
+    if str.contains(text, "Mask") {
+        for c in "\nstruct Mask<N> {}\n" { asi_put(c) }
+    }
+    if str.contains(text, "Grant") {
+        for c in "\nstruct Grant<S,I> {}\n" { asi_put(c) }
+    }
+    return g_asi_buf[0..g_asi_len]
+}
+
+var cli_builtin_start: u32
+
+// Schema names inhabit the capability namespace. Grant arguments also
+// need the schema and its declared interface in the type namespace.
+func cli_native_decls(blob: []u8, src: []u8, root: u32) -> u32 {
+    let total = g_ast_decl_count
+    var count = total
+    while count > 0 && ast_start[count - 1] >= cli_builtin_start { count -= 1 }
+    let iface = ast_find_sym(blob, "capability_decl")
+    walk_begin(root, 0)
+    while walk_next() {
+        if walk_leaving || (cst_sym[walk_node()] as u32) != iface { continue }
+        let name = walk_child(1)
+        let node = walk_node() as u32
+        let start = walk_start()
+        ast_push_decl(src, AST_DECL_TRAIT, 0, start, start + cst_size[node], name.st, name.en, 0, 0, node)
+    }
+    let keep = g_ast_decl_count
+    for i in 0..count {
+        if ast_kind[i] == AST_DECL_CAP {
+            ast_push_decl(src, AST_DECL_TRAIT, 0, ast_start[i], ast_end[i], ast_name_start[i], ast_name_end[i], 0, 0, 0)
+        }
+    }
+    return keep
 }

@@ -9,14 +9,7 @@ import (
 
 func (g *compiler) invoke(x *ir.Call, out int) {
 	args := x.Args
-	fn := g.functions[x.FuncName]
-	if fn == nil && !x.IsExtern && g.target.OS == "linux" && linuxCalls[x.FuncName] != "" {
-		if !strings.HasPrefix(x.FuncName, "cancel::") {
-			g.service = x.FuncName
-		}
-		fn = g.linux().functions[linuxCalls[x.FuncName]]
-	}
-	if fn != nil && !x.IsExtern {
+	if fn := g.functions[x.FuncName]; fn != nil && !x.IsExtern {
 		if len(args) != len(fn.fn.Params) || !x.Ty.Equal(fn.fn.Ret) {
 			g.fail("inconsistent call to %s", x.FuncName)
 		}
@@ -26,17 +19,7 @@ func (g *compiler) invoke(x *ir.Call, out int) {
 		}
 		g.lea(a, fp, p)
 		g.call(&fn.entry)
-		if fn.block.regResult {
-			if out != 0 {
-				g.store(a, fp, out, g.width(x.Ty))
-			}
-		} else {
-			g.transfer(out, p, g.size(x.Ty))
-		}
-		return
-	}
-	if x.IsExtern && g.private {
-		g.linuxIntrinsic(x, out)
+		g.transfer(out, p, g.size(x.Ty))
 		return
 	}
 	if x.IsExtern {
@@ -52,8 +35,6 @@ func (g *compiler) invoke(x *ir.Call, out int) {
 		g.print(1, strings.HasSuffix(x.FuncName, "ln"), args)
 	case "eprint", "fmt::eprint", "eprintln", "fmt::eprintln", "io::eprintln":
 		g.print(2, strings.HasSuffix(x.FuncName, "ln"), args)
-	case "atomic::fence", "atomic::load_i64", "atomic::store_i64", "atomic::add_i64", "atomic::sub_i64", "atomic::cas_i64", "atomic::xchg_i64":
-		g.atomicCall(x, out)
 	case "assert":
 		require(1)
 		g.value(args[0])
@@ -93,24 +74,6 @@ func (g *compiler) invoke(x *ir.Call, out int) {
 		g.load(a, a, 16, 8, false)
 		g.sub(a, b)
 		g.store(a, fp, out, g.width(x.Ty))
-	case "os::env":
-		if g.target.OS != "linux" {
-			g.fail("unsupported call %q", x.FuncName)
-		}
-		require(1)
-		g.environment(x, out)
-	case "clock::mono_ns", "clock::wall_ns":
-		if g.target.OS != "linux" {
-			g.fail("unsupported call %q", x.FuncName)
-		}
-		require(0)
-		g.service = x.FuncName
-		if x.FuncName == "clock::mono_ns" {
-			g.clockNS(1)
-		} else {
-			g.clockNS(0)
-		}
-		g.store(a, fp, out, 8)
 	case "os::argc":
 		require(0)
 		g.argument(nil, out)
@@ -121,10 +84,7 @@ func (g *compiler) invoke(x *ir.Call, out int) {
 		require(1)
 		g.value(args[0])
 		g.exit()
-	case "fs::open_rw", "fs::open_append", "fs::open_ro":
-		if x.FuncName != "fs::open_ro" && g.target.OS != "linux" {
-			g.fail("unsupported call %q", x.FuncName)
-		}
+	case "fs::open_ro":
 		require(1)
 		g.fileCall = x.FuncName
 		g.openDescriptor(x, out)
@@ -136,25 +96,6 @@ func (g *compiler) invoke(x *ir.Call, out int) {
 		}
 		g.fileCall = x.FuncName
 		g.descriptor(x, out)
-	case "fs::pwrite", "fs::append", "fs::truncate", "fs::fsync", "fs::mkdir_all", "fs::sync_dir", "fs::rename":
-		if g.target.OS != "linux" {
-			g.fail("unsupported call %q", x.FuncName)
-		}
-		g.fileCall = x.FuncName
-		switch x.FuncName {
-		case "fs::pwrite":
-			require(3)
-			g.writeDescriptor(x, out)
-		case "fs::append":
-			require(2)
-			g.writeDescriptor(x, out)
-		case "fs::truncate", "fs::rename":
-			require(2)
-			g.durableOp(x, out)
-		default:
-			require(1)
-			g.durableOp(x, out)
-		}
 	case "fs::exists":
 		require(1)
 		g.fileCall = x.FuncName
@@ -165,19 +106,14 @@ func (g *compiler) invoke(x *ir.Call, out int) {
 		g.wholeFile(x, out)
 	case "disk::set_write_budget":
 		require(1)
-		value := g.tempValue(args[0])
-		g.writeLock(true)
-		g.scalar(fp, value, args[0].Type())
+		g.value(args[0])
 		g.address(b, g.diskState())
 		g.store(a, b, 0, 8)
-		g.writeLock(false)
 	case "disk::bytes_written":
 		require(0)
-		g.writeLock(true)
 		g.address(b, g.diskState())
 		g.load(a, b, 8, 8, false)
 		g.store(a, fp, out, 8)
-		g.writeLock(false)
 	case "io::write_stdout":
 		g.didIO = true
 		switch len(args) {

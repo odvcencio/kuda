@@ -33,9 +33,6 @@ func (m *assembler) reverse(n int) {
 // makes a call or mutates an alias of a global.
 func (g *compiler) operands(left, right ir.Expr) {
 	g.value(left)
-	if g.simpleOperand(right, b) {
-		return
-	}
 	p := g.save(a)
 	g.value(right)
 	g.mov(b, a)
@@ -96,21 +93,6 @@ func (g *compiler) binary(x *ir.Binary) {
 		if x.Op == "!=" {
 			g.test(a)
 			g.flag(equal)
-		}
-		return
-	}
-	// ceil(2^67 / 10) * n >> 67 is exact for all unsigned 64-bit n.
-	// The rounding error is less than 1/40, below one decimal step.
-	if k, ok := r.(*ir.ConstInt); ok && k.Val == 10 && x.Op == "/" && t.IsInteger() && !t.IsSigned() && g.width(t) == 8 {
-		g.value(l)
-		g.imm(b, 0xcccccccccccccccd)
-		if g.arm {
-			g.word(0x9bc17c00) // umulh x0,x0,x1
-			g.word(0xd343fc00) // lsr x0,x0,#3
-		} else {
-			g.bytes(0x48, 0xf7, 0xe1) // mul rcx
-			g.mov(a, c)
-			g.bytes(0x48, 0xc1, 0xe8, 3)
 		}
 		return
 	}

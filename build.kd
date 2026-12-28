@@ -1,0 +1,174 @@
+#!/usr/bin/env -S kuda run
+
+// Pure KudaScript replacement for Makefile (zero-alloc, zero-shell).
+// Usage: kuda run build.kd -- <target>
+
+func j2(dst: []mut u8, a: str, b: str) -> str {
+    var n: usize = 0
+    var i: usize = 0
+    while i < a.len && n < dst.len { dst[n] = a[i]; n = n + 1; i = i + 1 }
+    i = 0
+    while i < b.len && n < dst.len { dst[n] = b[i]; n = n + 1; i = i + 1 }
+    return str.from_bytes(dst[0..n])
+}
+
+func runCmd(label: str, bin: str, args: []str, timeoutMs: i32) -> i32 uses /proc:exec, /io/stdout:wo {
+    println("==> {}", label)
+    var out: [65536]u8
+    var outLen: usize = 0
+    let res = proc.run(bin, args, b"", out[..], &mut outLen, timeoutMs)
+    if res.err != 0 {
+        println("error launching {} (errno={})", bin, res.err)
+        return res.err
+    }
+    if outLen > 0 {
+        print("{}", str.from_bytes(out[0..outLen]))
+    }
+    return res.val
+}
+
+func kudaPath() -> str uses /env:ro {
+    let envBin = os.env("KUDA_BIN") ?? ""
+    if envBin.len > 0 { return envBin }
+    return "dist/kuda"
+}
+
+func taskBuild() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo {
+    var cgoBuf: [128]u8
+    let cgo = os.env("CGO_ENABLED") ?? "0"
+    let cgoEnv = j2(cgoBuf[..], "CGO_ENABLED=", cgo)
+    var mk: [2]str = ["-p", "dist"]
+    if runCmd("mkdir dist", "/bin/mkdir", mk[..], 30000) != 0 { return 1 }
+    var args: [7]str = ["GOWORK=off", cgoEnv, "go", "build", "-o", "dist/kuda", "./cmd/kuda"]
+    return runCmd("go build dist/kuda", "/usr/bin/env", args[..], 300000)
+}
+
+func taskInstall() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo {
+    if taskBuild() != 0 { return 1 }
+    let home = os.env("HOME") ?? ""
+    var pBuf: [512]u8
+    let defPrefix = j2(pBuf[..], home, "/.local")
+    var prefix = os.env("PREFIX") ?? ""
+    if prefix.len == 0 { prefix = defPrefix }
+    var dBuf: [512]u8
+    let defDest = j2(dBuf[..], prefix, "/bin/kuda")
+    var dest = os.env("INSTALL_BIN") ?? ""
+    if dest.len == 0 { dest = defDest }
+    var dirEnd: usize = 0
+    var i: usize = 0
+    while i < dest.len {
+        if dest[i] == 47u8 { dirEnd = i }
+        i = i + 1
+    }
+    if dirEnd > 0 {
+        var mk: [2]str = ["-p", str.slice(dest, 0, dirEnd)]
+        if runCmd("mkdir install dir", "/bin/mkdir", mk[..], 30000) != 0 { return 1 }
+    }
+    var args: [5]str = ["install", "-m", "0755", "dist/kuda", dest]
+    return runCmd("install kuda", "/usr/bin/env", args[..], 30000)
+}
+
+func taskRelease() -> i32 uses /proc:exec, /fs:stat, /env:ro, /io/stdout:wo {
+    let bin = kudaPath()
+    if !fs.exists(bin) {
+        var full: [6]str = ["GOWORK=off", "go", "run", "./cmd/kuda", "run", "scripts/release_native.kd"]
+        return runCmd("release_native.kd", "/usr/bin/env", full[..], 600000)
+    }
+    var args: [3]str = [bin, "run", "scripts/release_native.kd"]
+    return runCmd("release_native.kd", "/usr/bin/env", args[..], 600000)
+}
+
+func taskCheckPolicy() -> i32 uses /proc:exec, /fs:stat, /env:ro, /io/stdout:wo {
+    let base = os.env("POLICY_BASE") ?? "origin/main"
+    let bin = kudaPath()
+    if fs.exists(bin) {
+        var args: [5]str = [bin, "run", "scripts/check_policy.kd", "--", base]
+        return runCmd("check_policy.kd", "/usr/bin/env", args[..], 120000)
+    }
+    var full: [8]str = ["GOWORK=off", "go", "run", "./cmd/kuda", "run", "scripts/check_policy.kd", "--", base]
+    return runCmd("check_policy.kd", "/usr/bin/env", full[..], 120000)
+}
+
+func taskVet() -> i32 uses /proc:exec, /io/stdout:wo {
+    var a0: [5]str = ["GOWORK=off", "CGO_ENABLED=0", "go", "vet", "./..."]
+    if runCmd("go vet (CGO=0)", "/usr/bin/env", a0[..], 300000) != 0 { return 1 }
+    var a1: [5]str = ["GOWORK=off", "CGO_ENABLED=1", "go", "vet", "./..."]
+    return runCmd("go vet (CGO=1)", "/usr/bin/env", a1[..], 300000)
+}
+
+func taskTest() -> i32 uses /proc:exec, /env:ro, /io/stdout:wo {
+    var cgoBuf: [128]u8
+    let cgo = os.env("CGO_ENABLED") ?? "0"
+    let cgoEnv = j2(cgoBuf[..], "CGO_ENABLED=", cgo)
+    var args: [6]str = ["GOWORK=off", cgoEnv, "go", "test", "-count=1", "./..."]
+    return runCmd("go test ./...", "/usr/bin/env", args[..], 600000)
+}
+
+func taskTestRace() -> i32 uses /proc:exec, /io/stdout:wo {
+    var args: [6]str = ["GOWORK=off", "go", "test", "-race", "-count=1", "./..."]
+    return runCmd("go test -race ./...", "/usr/bin/env", args[..], 900000)
+}
+
+func taskDoctor() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo {
+    if taskBuild() != 0 { return 1 }
+    var args: [1]str = ["doctor"]
+    return runCmd("kuda doctor", "dist/kuda", args[..], 60000)
+}
+
+func taskBootstrap() -> i32 uses /proc:exec, /fs:stat, /env:ro, /io/stdout:wo {
+    let bin = kudaPath()
+    if fs.exists(bin) {
+        var args: [3]str = [bin, "run", "selfhost/run_bootstrap.kd"]
+        return runCmd("selfhost/run_bootstrap.kd", "/usr/bin/env", args[..], 240000)
+    }
+    var full: [6]str = ["GOWORK=off", "go", "run", "./cmd/kuda", "run", "selfhost/run_bootstrap.kd"]
+    return runCmd("selfhost/run_bootstrap.kd", "/usr/bin/env", full[..], 240000)
+}
+
+func taskFuzzSmoke() -> i32 uses /proc:exec, /io/stdout:wo {
+    var a0: [7]str = ["GOWORK=off", "go", "test", "./frontend", "-run=^$", "-fuzz=FuzzParseCheckLowerFormat", "-fuzztime=3s"]
+    if runCmd("fuzz frontend", "/usr/bin/env", a0[..], 120000) != 0 { return 1 }
+    var a1: [7]str = ["GOWORK=off", "go", "test", "./pkg", "-run=^$", "-fuzz=FuzzParseManifest", "-fuzztime=3s"]
+    return runCmd("fuzz pkg", "/usr/bin/env", a1[..], 120000)
+}
+
+func taskCellRun() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo {
+    if taskBuild() != 0 { return 1 }
+    var args: [2]str = ["cell-run", "examples/hello_cell.kd"]
+    return runCmd("kuda cell-run", "dist/kuda", args[..], 60000)
+}
+
+func taskClean() -> i32 uses /proc:exec, /io/stdout:wo {
+    var args: [3]str = ["-rf", "dist", ".kuda"]
+    return runCmd("clean dist", "/bin/rm", args[..], 30000)
+}
+
+func printHelp() -> void uses /io/stdout:wo {
+    println("usage: kuda run build.kd -- <target>")
+    println("targets: build, install, release, check-policy, no-new-go, vet, test,")
+    println("         test-race, doctor, bootstrap, fuzz-smoke, cell-run, clean, help")
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo {
+    var target: str = "build"
+    if os.argc() >= 2 { target = os.argv(1) }
+    if target == "build" { return taskBuild() }
+    if target == "install" { return taskInstall() }
+    if target == "release" { return taskRelease() }
+    if target == "check-policy" || target == "no-new-go" { return taskCheckPolicy() }
+    if target == "vet" { return taskVet() }
+    if target == "test" { return taskTest() }
+    if target == "test-race" { return taskTestRace() }
+    if target == "doctor" { return taskDoctor() }
+    if target == "bootstrap" { return taskBootstrap() }
+    if target == "fuzz-smoke" { return taskFuzzSmoke() }
+    if target == "cell-run" { return taskCellRun() }
+    if target == "clean" { return taskClean() }
+    if target == "help" || target == "--help" || target == "-h" {
+        printHelp()
+        return 0
+    }
+    println("unknown target: {}", target)
+    printHelp()
+    return 2
+}

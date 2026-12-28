@@ -33,10 +33,15 @@ func TestZeroGoTarballDistributionAndThreeWayDDC(t *testing.T) {
 	}()
 
 	src := filepath.Join(root, "kudac")
+	relBin := filepath.Join(tmp, "release_zero_go_tarball")
+	if err := CompileKDScript(t.Context(), filepath.Join(root, "scripts", "release_zero_go_tarball.kd"), relBin); err != nil {
+		t.Fatal(err)
+	}
 	release := func(out string) *exec.Cmd {
-		return exec.CommandContext(t.Context(), filepath.Join(root, "scripts", "release_zero_go_tarball.sh"),
+		return exec.CommandContext(t.Context(), relBin,
 			"--seed", seed.SeedDir, "--blob", seed.BlobPath, "--src", src, "--out", out,
-			"--pkg", filepath.Join(src, "pkg.kd"), "--version", "v0.10.0")
+			"--pkg", filepath.Join(src, "pkg.kd"), "--version", "v0.10.0",
+			"--bootstrap", filepath.Join(root, "scripts", "bootstrap_zero_go.kd"))
 	}
 	run := func(cmd *exec.Cmd) string {
 		t.Helper()
@@ -127,7 +132,7 @@ func TestZeroGoTarballDistributionAndThreeWayDDC(t *testing.T) {
 			flags = ""
 		}
 		out := filepath.Join(tmp, "build-"+filepath.Base(cc))
-		result, err := RunZeroGoBootstrap(t.Context(), "scripts/bootstrap_zero_go.sh", "stage0", blobName,
+		result, err := RunZeroGoBootstrap(t.Context(), "scripts/bootstrap_zero_go.kd", "stage0", blobName,
 			"kudac", out, path, "kudac/pkg.kd", flags, false)
 		if err != nil {
 			t.Fatal(err)
@@ -182,7 +187,7 @@ int main(void) {
 
 func checkDistribution(t *testing.T) {
 	t.Helper()
-	const script = "scripts/bootstrap_zero_go.sh"
+	const script = "scripts/bootstrap_zero_go.kd"
 	want := map[string]bool{"BUILD.txt": true, blobName: true, script: true, "stage0/seed_sha256.txt": true, "kudac/pkg.kd": true}
 	for _, name := range coreFiles {
 		want["kudac/"+name] = true

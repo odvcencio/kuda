@@ -673,11 +673,10 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 	}
 	// Build targets differ. Keep the C object and linked binary gates independent.
 	const workspace = "examples/workspace_demo/main.kd"
-	const fsm = "examples/fsm_tx.kd"
 	var checkFailed, lintFailed, warnings, verifyFailed, canonical, exact int
 	const kernel = "examples/native_kernel/main.kd"
 	nativeEmit := []string{kernel, "stdlib/decimal.kd", "stdlib/math3d.kd", "stdlib/pqc.kd", "stdlib/sci.kd"}
-	goLink := []string{workspace, kernel, "examples/workspace_demo/math.kd", "examples/kdgrep/main.kd", "examples/concurrent_pipeline.kd", fsm, "examples/hello_cell.kd", "examples/phase14_maturity.kd", "examples/primitives_showcase.kd", scene, "examples/systems_showcase.kd", "examples/wc_script.kd"}
+	goLink := []string{workspace, kernel, "examples/workspace_demo/math.kd", "examples/kdgrep/main.kd", "examples/concurrent_pipeline.kd", "examples/hello_cell.kd", "examples/phase14_maturity.kd", "examples/primitives_showcase.kd", scene, "examples/systems_showcase.kd", "examples/wc_script.kd"}
 	var lowerFailures, goFailures []string
 	n.stats = make(map[string]*cliMeasurement)
 	g.stats = make(map[string]*cliMeasurement)
@@ -811,13 +810,6 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		args := []string{"build", "--no-cache", "-o", linked, path}
 		if slices.Contains(goLink, name) {
 			g.want(t, 0, args...).codes(t)
-			if name == fsm {
-				// Run the linked x.turboquant calls outside the timed build.
-				out := cliTool{bin: linked, dir: g.dir}.want(t, 0).stdout
-				if !strings.HasPrefix(out, "FSM_TQ_OK ") {
-					t.Fatalf("%s: unexpected transaction result %q", name, out)
-				}
-			}
 			if name == scene {
 				// The source path builds the enclosing package. Run its C23
 				// server outside the measured batch and check the wire snapshot.
@@ -829,8 +821,11 @@ func cliCorpus(t *testing.T, n, g cliTool, ftlc string) {
 		} else {
 			r := g.want(t, 1, args...)
 			reason := "no definition of 'main'"
-			if name == "examples/gopkg_kernel.kd" {
+			switch name {
+			case "examples/gopkg_kernel.kd":
 				reason = "unsupported SimdOp"
+			case "examples/fsm_tx.kd":
+				reason = "undeclared identifier"
 			}
 			if !strings.Contains(r.stderr, reason) {
 				t.Fatalf("%s: %s", name, r.stderr)

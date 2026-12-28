@@ -2774,23 +2774,6 @@ func (c *fnCompiler) emitFieldGet(v *ir.FieldGet) error {
 			}
 		}
 	}
-	// A direct scalar projection such as scan(buf).ok leaves no address
-	// into the returned record on the stack. Reclaim the private call's
-	// temporaries immediately, just as we do after a by-value copy.
-	// References, slices and nested records can still borrow that storage.
-	_, call := v.Base.(*ir.Call)
-	scalar := v.Ty.Kind == ir.TypeBool || (v.Ty.IsNumeric() && !v.Ty.Is128Bit())
-	if call && bt.Kind == ir.TypeStruct && scalar && c.mctx.privateFrames[c.fn.Name] {
-		saved := c.allocTemp(valI32)
-		c.emitGlobalGet(c.mctx.arenaGlobalIdx)
-		c.emitLocalSet(saved)
-		if err := c.emitTypedLoad(kind, v.Base, off, v.Ty); err != nil {
-			return err
-		}
-		c.emitLocalGet(saved)
-		c.emitGlobalSet(c.mctx.arenaGlobalIdx)
-		return nil
-	}
 	return c.emitTypedLoad(kind, v.Base, off, v.Ty)
 }
 

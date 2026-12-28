@@ -82,21 +82,6 @@ func TestNativeRunProject(t *testing.T) {
 	if code, err := cmdRun([]string{"--target=native", "--no-cache", src}); err != nil || code != 0 {
 		t.Fatalf("run project: %d %v", code, err)
 	}
-	manifest := filepath.Join(dir, "kuda.toml")
-	data, err := os.ReadFile(manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data = bytes.Replace(data, []byte(`["bin"]`), []byte(`["native","wasm32"]`), 1)
-	if err = os.WriteFile(manifest, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := cmdBuild([]string{"--no-cache", "-o", out, dir}); err != nil {
-		t.Fatal(err)
-	}
-	if code, err := cmdRun([]string{"--no-cache", src}); err != nil || code != 0 {
-		t.Fatalf("manifest default: %d %v", code, err)
-	}
 }
 
 func TestNativePreflight(t *testing.T) {

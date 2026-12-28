@@ -30,7 +30,7 @@ fn upload_batch(fd: &mut Fid, cmd_stream: []u8) -> !usize uses /gpu:wo {
 }
 ```
 
-In `std/gfx3d/`, `scene3d/`, and `std/sci/gpu_ml.go`, all per-frame work packs into aligned `UniformSlab` buffers and a single `FrameGraph` binary command stream before one `/gpu` submit.
+In `x/scene3d.kd` (and the app-layer 3D/web framework in [`odvcencio/shimu`](https://github.com/odvcencio/shimu)), all per-frame work packs into aligned `UniformSlab` buffers and a single `FrameGraph` binary command stream before one `/gpu` submit.
 
 ---
 
@@ -93,7 +93,7 @@ fn pure_pass(xs: []mut i64) -> i64 {
 }
 ```
 
-Kuda's own `ir/`, `frontend/`, `std/sci/`, `std/turboquant/`, and `selfhost/compiler.kd` contain zero `memfs` usage.
+Kuda's own `ir/`, `frontend/`, `stdlib/sci.kd`, `x/turboquant.kd`, and `selfhost/compiler.kd` contain zero `memfs` usage.
 
 ---
 

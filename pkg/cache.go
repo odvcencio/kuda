@@ -15,7 +15,7 @@ import (
 )
 
 // CompilerVersion is folded into every build cache key so upgrades invalidate stale entries.
-const CompilerVersion = "kuda-0.11.0"
+const CompilerVersion = "kuda-0.13.0"
 
 func init() {
 	// Register all concrete ir.Stmt implementations for lossless gob round-tripping.

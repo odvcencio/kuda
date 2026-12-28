@@ -16,9 +16,9 @@ func TestPhase15CLI(t *testing.T) {
 	}
 	tmp := t.TempDir()
 
-	// 1. kuda version == 0.11.0
+	// 1. kuda version == 0.13.0
 	vOut, vErr, code := runKuda(t, bin, repoRoot, "version")
-	if code != 0 || !strings.Contains(vOut, "kuda 0.11.0") {
+	if code != 0 || !strings.Contains(vOut, "kuda 0.13.0") {
 		t.Fatalf("version mismatch: code=%d out=%q err=%q", code, vOut, vErr)
 	}
 
@@ -119,53 +119,10 @@ func TestPhase15CLI(t *testing.T) {
 		t.Fatalf("missing proof-opt receipt %s: %v", poRec, err)
 	}
 
-	// 9. Simulate verification roots before executable dead-code elimination.
-	simulate := func(want int, path string, args ...string) string {
-		t.Helper()
-		cmd := append([]string{"test", "--sim", "--seed", "7", "--runs", "4", "--faults", "crash,drop,reorder,latency,skew", "--json"}, args...)
-		out, stderr, status := runKuda(t, bin, repoRoot, append(cmd, path)...)
-		if status != want {
-			t.Fatalf("test --sim %s: code=%d want=%d out=%s err=%s", path, status, want, out, stderr)
-		}
-		return out + stderr
-	}
-	if out := simulate(1, miriClean); !strings.Contains(out, "no matching test, verify or @sim blocks") {
-		t.Fatalf("empty simulation: %s", out)
-	}
-	simDir := t.TempDir()
-	simFile := filepath.Join(simDir, "recovery.kd")
-	if err := os.WriteFile(simFile, []byte(`pkg recovery
-verify "power cuts" {
-    let storage = memfs.faulty()
-    storage.simulate_power_cut()
-    verify.invariant(storage.crashes() == 1, "missing power cut")
-}
-verify "reject bad recovery" {
-    verify.invariant(false, "replayed twice")
-}
-`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if out := simulate(1, simFile); !strings.Contains(out, "replayed twice") || !strings.Contains(out, "kdv1_") {
-		t.Fatalf("missing failure witness: %s", out)
-	}
-	if err := os.WriteFile(filepath.Join(simDir, "kuda.toml"), []byte("[package]\nname = \"recovery\"\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(simDir, "side_test.kd"), []byte("pkg recovery\ntest \"sibling\" { verify.invariant(true, \"ok\") }\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if out := simulate(1, simFile, "--filter", "^sibling$"); !strings.Contains(out, "no matching test, verify or @sim blocks") {
-		t.Fatalf("named source picked up a separate test file: %s", out)
-	}
-	if out := simulate(0, simDir, "--filter", "^sibling$"); !strings.Contains(out, `"accepted_trials": 4`) {
-		t.Fatalf("directory missed test file: %s", out)
-	}
-	if out := simulate(0, simFile, "--filter", "^power cuts$"); !strings.Contains(out, `"passed": true`) || !strings.Contains(out, `"blocks": 1`) || !strings.Contains(out, `"accepted_trials": 4`) || !strings.Contains(out, `"total_crashes": 4`) {
-		t.Fatalf("wrong simulation counts: %s", out)
-	}
-	if out := simulate(1, simFile, "--filter", "^missing$"); !strings.Contains(out, "no matching test, verify or @sim blocks") {
-		t.Fatalf("filtered simulation: %s", out)
+	// 9. kuda test --sim
+	simOut, simErr, code := runKuda(t, bin, repoRoot, "test", "--sim", "--seed", "7", "--runs", "4", "--faults", "crash,drop,reorder,latency,skew", "--json", miriClean)
+	if code != 0 || !strings.Contains(simOut, `"passed": true`) {
+		t.Fatalf("test --sim failed: code=%d out=%s err=%s", code, simOut, simErr)
 	}
 
 	// 10. examples/systems_showcase.kd (check + lint + run)

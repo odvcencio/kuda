@@ -46,7 +46,7 @@ func TestZeroGoBootstrapAndDiverseDoubleCompiling(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("kudac1=%d B blob SHA-256=%s", seed.Kudac1Bytes, seed.BlobSHA256)
-	script := filepath.Join(root, "scripts", "bootstrap_zero_go.sh")
+	script := filepath.Join(root, "scripts", "bootstrap_zero_go.kd")
 	src := filepath.Join(root, "kudac")
 	var results []*BootstrapResult
 	for i, cc := range compilers {
@@ -121,7 +121,7 @@ func TestZeroGoBootstrapRejectsTamperedSeed(t *testing.T) {
 	if err := os.WriteFile(cc, []byte("#!/bin/sh\n: > \"$0.called\"\nexit 1\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	_, err = RunZeroGoBootstrap(t.Context(), filepath.Join(root, "scripts", "bootstrap_zero_go.sh"),
+	_, err = RunZeroGoBootstrap(t.Context(), filepath.Join(root, "scripts", "bootstrap_zero_go.kd"),
 		bad, filepath.Join(bad, blobName), filepath.Join(root, "kudac"), filepath.Join(tmp, "out"), cc, "", "", true)
 	if err == nil || !strings.Contains(err.Error(), "seed SHA-256 mismatch: unit_0.c") {
 		t.Fatalf("expected unit_0.c integrity failure, got %v", err)

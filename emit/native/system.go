@@ -18,11 +18,7 @@ func (m *assembler) exit() {
 		}
 		m.winCall("ExitProcess")
 	default:
-		if m.poolWorkers != nil {
-			m.sys(0, 231, 94)
-		} else {
-			m.sys(1, 60, 93)
-		}
+		m.sys(1, 60, 93)
 	}
 	if m.arm {
 		m.word(0xd4200000)

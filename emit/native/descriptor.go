@@ -71,17 +71,9 @@ func (g *compiler) openDescriptor(x *ir.Call, out int) {
 	invalid, failed, report, done, retry := new(label), new(label), new(label), new(label), new(label)
 	name := g.filePath(path, invalid)
 	g.mark(retry)
-	if x.FuncName == "fs::open_ro" {
-		fd := g.openFile(name, false, false, failed)
-		if g.target.OS == "windows" {
-			g.registerFile(fd, report)
-		}
-	} else {
-		flags := uint64(0x42) // O_RDWR | O_CREAT, never truncate.
-		if x.FuncName == "fs::open_append" {
-			flags |= 0x400
-		}
-		g.linuxOpenAt(name, flags, 0600, failed)
+	fd := g.openFile(name, false, false, failed)
+	if g.target.OS == "windows" {
+		g.registerFile(fd, report)
 	}
 	g.store(a, fp, value, 4)
 	g.jump(done)

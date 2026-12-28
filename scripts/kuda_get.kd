@@ -1,0 +1,476 @@
+#!/usr/bin/env -S kuda run
+
+// Pure KudaScript Go-style & smart private module fetcher.
+//
+// Usage:
+//   kuda run scripts/kuda_get.kd -- <module>@<version> [--private] [--repo <git-url>]
+//   kuda run scripts/kuda_get.kd                         # fetches all [dependencies] in ./kuda.toml
+//
+// Cache layout:
+//   $KUDA_MOD_CACHE (default $XDG_CACHE_HOME/kuda/mod or $HOME/.cache/kuda/mod)
+//     <module>@<version>/            (public modules)
+//     private/<module>@<version>/    (private modules, chmod 0700)
+//
+// Smart private handling:
+//   Matches per-dep `private = true`, kuda.toml [modules].private, $KUDA_PRIVATE,
+//   or $GOPRIVATE. Private modules never hit public proxies or unauthenticated
+//   ?go-get=1 vanity endpoints; they auto-select SSH when $SSH_AUTH_SOCK or
+//   ~/.ssh/id_ed25519 exists, otherwise HTTPS with ephemeral Authorization header
+//   from $KUDA_GIT_TOKEN / $GITHUB_TOKEN / $GH_TOKEN (GIT_TERMINAL_PROMPT=0).
+
+import std.text
+
+func bufPut(mut out: []mut u8, pos: usize, s: []u8) -> usize {
+    return text.Put(out, pos, s)
+}
+
+func bufByte(mut out: []mut u8, pos: usize, b: u8) -> usize {
+    return text.Byte(out, pos, b)
+}
+
+func bufPutS(mut out: []mut u8, pos: usize, s: str) -> usize {
+    return text.Put(out, pos, str.as_bytes(s))
+}
+
+func trimBytes(s: []u8) -> []u8 {
+    return text.TrimAscii(s)
+}
+
+func startsWith(s: []u8, pfx: []u8) -> bool {
+    if s.len < pfx.len { return false }
+    for i in 0..pfx.len {
+        if s[i] != pfx[i] { return false }
+    }
+    return true
+}
+
+func endsWith(s: []u8, sfx: []u8) -> bool {
+    if s.len < sfx.len { return false }
+    let off = s.len - sfx.len
+    for i in 0..sfx.len {
+        if s[off + i] != sfx[i] { return false }
+    }
+    return true
+}
+
+func findByte(s: []u8, target: u8) -> usize {
+    for i in 0..s.len {
+        if s[i] == target { return i }
+    }
+    return s.len
+}
+
+func findLastByte(s: []u8, target: u8) -> usize {
+    var i = s.len
+    while i > 0 {
+        i = i - 1
+        if s[i] == target { return i }
+    }
+    return s.len
+}
+
+func findSub(hay: []u8, needle: []u8) -> usize {
+    if needle.len == 0 || hay.len < needle.len { return hay.len }
+    let lim = hay.len - needle.len + 1
+    for i in 0..lim {
+        var ok = true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return i }
+    }
+    return hay.len
+}
+
+func globMatchPrefix(pat: []u8, mod: []u8) -> bool {
+    let p = trimBytes(pat)
+    if p.len == 0 { return false }
+    if p[p.len - 1] == 42u8 {
+        return startsWith(mod, p[0..p.len - 1])
+    }
+    return text.Equal(mod, p) || (startsWith(mod, p) && mod.len > p.len && mod[p.len] == 47u8)
+}
+
+func csvMatches(csv: []u8, mod: []u8) -> bool {
+    var pos: usize = 0
+    while pos < csv.len {
+        var end = pos
+        while end < csv.len && csv[end] != 44u8 { end = end + 1 }
+        if globMatchPrefix(csv[pos..end], mod) { return true }
+        pos = end + 1
+    }
+    return false
+}
+
+func cacheRoot(mut out: []mut u8) -> usize uses /env:ro {
+    let c = os.env("KUDA_MOD_CACHE") ?? ""
+    if c.len > 0 { return bufPutS(out, 0, c) }
+    let xdg = os.env("XDG_CACHE_HOME") ?? ""
+    if xdg.len > 0 {
+        var n = bufPutS(out, 0, xdg)
+        return bufPut(out, n, b"/kuda/mod")
+    }
+    let home = os.env("HOME") ?? ""
+    if home.len > 0 {
+        var n = bufPutS(out, 0, home)
+        return bufPut(out, n, b"/.cache/kuda/mod")
+    }
+    return bufPut(out, 0, b".kuda/mod")
+}
+
+func hasSSHKey() -> bool uses /env:ro, /fs:ro {
+    let sock = os.env("SSH_AUTH_SOCK") ?? ""
+    if sock.len > 0 { return true }
+    let home = os.env("HOME") ?? ""
+    if home.len == 0 { return false }
+    var p1: [256]u8
+    var n1 = bufPutS(p1[..], 0, home)
+    n1 = bufPut(p1[..], n1, b"/.ssh/id_ed25519")
+    if n1 <= 256 && fs.exists(str.from_bytes(p1[0..n1])) { return true }
+    var p2: [256]u8
+    var n2 = bufPutS(p2[..], 0, home)
+    n2 = bufPut(p2[..], n2, b"/.ssh/id_rsa")
+    if n2 <= 256 && fs.exists(str.from_bytes(p2[0..n2])) { return true }
+    return false
+}
+
+func gitToken(mut out: []mut u8) -> usize uses /env:ro {
+    let t1 = os.env("KUDA_GIT_TOKEN") ?? ""
+    if t1.len > 0 { return bufPutS(out, 0, t1) }
+    let t2 = os.env("GITHUB_TOKEN") ?? ""
+    if t2.len > 0 { return bufPutS(out, 0, t2) }
+    let t3 = os.env("GH_TOKEN") ?? ""
+    if t3.len > 0 { return bufPutS(out, 0, t3) }
+    return 0
+}
+
+func runCmd(bin: str, args: []str, mut out: []mut u8, mut outLen: &mut usize) -> i32 uses /proc:exec {
+    let res = proc.run(bin, args, b"", out, outLen, 120000)
+    if res.err != 0 { return res.err }
+    return res.val
+}
+
+func parseGoImportMeta(html: []u8, mod: []u8, mut urlOut: []mut u8) -> usize {
+    let key = b"name=\"go-import\""
+    var pos: usize = 0
+    while pos < html.len {
+        let hit = findSub(html[pos..html.len], key)
+        if hit >= html.len - pos { break }
+        let at = pos + hit
+        let ckey = b"content=\""
+        let chi = findSub(html[at..html.len], ckey)
+        if chi >= html.len - at { break }
+        let vs = at + chi + ckey.len
+        let ve = findByte(html[vs..html.len], 34u8)
+        if ve < html.len - vs {
+            let content = html[vs..vs + ve]
+            // content = "<root> git <repo-url>"
+            let s1 = findByte(content, 32u8)
+            if s1 < content.len {
+                let root = content[0..s1]
+                let rest = trimBytes(content[s1 + 1..content.len])
+                if startsWith(rest, b"git ") && (text.Equal(mod, root) || startsWith(mod, root)) {
+                    let repo = trimBytes(rest[4..rest.len])
+                    return bufPut(urlOut, 0, repo)
+                }
+            }
+        }
+        pos = vs + 1
+    }
+    return 0
+}
+
+func buildRepoURL(mod: []u8, isPriv: bool, overrideURL: []u8, mut urlOut: []mut u8) -> usize uses /proc:exec, /env:ro, /fs:ro {
+    if overrideURL.len > 0 { return bufPut(urlOut, 0, overrideURL) }
+    let slash = findByte(mod, 47u8)
+    if slash >= mod.len { return 0 }
+    let host = mod[0..slash]
+    let repoPath = mod[slash + 1..mod.len]
+
+    if isPriv {
+        // Smart private handling: NEVER hit unauthenticated ?go-get=1 endpoints.
+        var tokBuf: [256]u8
+        let tn = gitToken(tokBuf[..])
+        if hasSSHKey() && tn == 0 {
+            var n = bufPut(urlOut, 0, b"git@")
+            n = bufPut(urlOut, n, host)
+            n = bufByte(urlOut, n, 58u8)
+            n = bufPut(urlOut, n, repoPath)
+            if !endsWith(repoPath, b".git") { n = bufPut(urlOut, n, b".git") }
+            return n
+        }
+        var n = bufPut(urlOut, 0, b"https://")
+        n = bufPut(urlOut, n, mod)
+        if !endsWith(mod, b".git") { n = bufPut(urlOut, n, b".git") }
+        return n
+    }
+
+    // Direct known git hosts (no vanity roundtrip needed).
+    if text.Equal(host, b"github.com") || text.Equal(host, b"gitlab.com") || text.Equal(host, b"codeberg.org") {
+        var n = bufPut(urlOut, 0, b"https://")
+        n = bufPut(urlOut, n, mod)
+        if !endsWith(mod, b".git") { n = bufPut(urlOut, n, b".git") }
+        return n
+    }
+
+    // Vanity domain discovery via ?go-get=1 (public modules only).
+    var vurl: [512]u8
+    var vn = bufPut(vurl[..], 0, b"https://")
+    vn = bufPut(vurl[..], vn, mod)
+    vn = bufPut(vurl[..], vn, b"?go-get=1")
+    if vn <= 512 {
+        var body: [16384]u8
+        var blen: usize = 0
+        var cargs: [5]str = ["curl", "-fsSL", "--max-time", "10", str.from_bytes(vurl[0..vn])]
+        if runCmd("/usr/bin/env", cargs[..], body[..], &mut blen) == 0 && blen > 0 {
+            let un = parseGoImportMeta(body[0..blen], mod, urlOut)
+            if un > 0 && un <= urlOut.len { return un }
+        }
+    }
+
+    // Fallback to direct https://<module>.git
+    var n = bufPut(urlOut, 0, b"https://")
+    n = bufPut(urlOut, n, mod)
+    if !endsWith(mod, b".git") { n = bufPut(urlOut, n, b".git") }
+    return n
+}
+
+func fetchOne(mod: []u8, ver: []u8, forcePriv: bool, overrideURL: []u8, manifestPriv: []u8) -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo {
+    let envPriv = os.env("KUDA_PRIVATE") ?? ""
+    let goPriv = os.env("GOPRIVATE") ?? ""
+    let isPriv = forcePriv || csvMatches(manifestPriv, mod) || csvMatches(str.as_bytes(envPriv), mod) || csvMatches(str.as_bytes(goPriv), mod)
+
+    var rootBuf: [512]u8
+    let rn = cacheRoot(rootBuf[..])
+    if rn == 0 || rn > 512 {
+        println("error: invalid cache root")
+        return 1
+    }
+
+    var destBuf: [1024]u8
+    var dn = bufPut(destBuf[..], 0, rootBuf[0..rn])
+    if isPriv { dn = bufPut(destBuf[..], dn, b"/private") }
+    dn = bufByte(destBuf[..], dn, 47u8)
+    dn = bufPut(destBuf[..], dn, mod)
+    dn = bufByte(destBuf[..], dn, 64u8)
+    dn = bufPut(destBuf[..], dn, ver)
+    if dn > 1024 {
+        println("error: cache path too long")
+        return 1
+    }
+    let destStr = str.from_bytes(destBuf[0..dn])
+    if fs.exists(destStr) {
+        println("cached: {} ({})", str.from_bytes(mod), destStr)
+        return 0
+    }
+
+    var parentLen = findLastByte(destBuf[0..dn], 47u8)
+    if parentLen == dn { return 1 }
+    var privRootBuf: [512]u8
+    var prn = bufPut(privRootBuf[..], 0, rootBuf[0..rn])
+    prn = bufPut(privRootBuf[..], prn, b"/private")
+
+    var tmpBuf: [1056]u8
+    var tn = bufPut(tmpBuf[..], 0, destBuf[0..dn])
+    tn = bufPut(tmpBuf[..], tn, b".tmp")
+    if tn > 1056 { return 1 }
+
+    var out: [16384]u8
+    var outLen: usize = 0
+
+    var mk3: [3]str = ["mkdir", "-p", str.from_bytes(destBuf[0..parentLen])]
+    if runCmd("/usr/bin/env", mk3[..], out[..], &mut outLen) != 0 {
+        println("error: mkdir failed for {}", str.from_bytes(destBuf[0..parentLen]))
+        return 2
+    }
+    if isPriv && prn <= 512 {
+        var chArgs: [3]str = ["chmod", "0700", str.from_bytes(privRootBuf[0..prn])]
+        let _ = runCmd("/usr/bin/env", chArgs[..], out[..], &mut outLen)
+    }
+
+    var rmArgs: [3]str = ["rm", "-rf", str.from_bytes(tmpBuf[0..tn])]
+    let _ = runCmd("/usr/bin/env", rmArgs[..], out[..], &mut outLen)
+
+    var repoBuf: [1024]u8
+    let rln = buildRepoURL(mod, isPriv, overrideURL, repoBuf[..])
+    if rln == 0 || rln > 1024 {
+        println("error: cannot resolve repository URL for {}", str.from_bytes(mod))
+        return 3
+    }
+    let repoStr = str.from_bytes(repoBuf[0..rln])
+
+    var tokBuf: [256]u8
+    let tokLen = gitToken(tokBuf[..])
+    var rc: i32 = 0
+    if isPriv && tokLen > 0 && startsWith(repoBuf[0..rln], b"https://") {
+        // Ephemeral Authorization header passed on argv only; never persisted to disk.
+        var hdrBuf: [512]u8
+        var hn = bufPut(hdrBuf[..], 0, b"http.extraheader=AUTHORIZATION: Bearer ")
+        hn = bufPut(hdrBuf[..], hn, tokBuf[0..tokLen])
+        if hn > 512 { return 3 }
+        var gArgs12: [12]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-c", str.from_bytes(hdrBuf[0..hn]), "clone", "--depth", "1", "--branch", str.from_bytes(ver), repoStr, str.from_bytes(tmpBuf[0..tn])]
+        rc = runCmd("/usr/bin/env", gArgs12[..], out[..], &mut outLen)
+    } else {
+        var gArgs10: [10]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "clone", "--depth", "1", "--branch", str.from_bytes(ver), repoStr, str.from_bytes(tmpBuf[0..tn])]
+        rc = runCmd("/usr/bin/env", gArgs10[..], out[..], &mut outLen)
+    }
+    if rc != 0 {
+        let _ = runCmd("/usr/bin/env", rmArgs[..], out[..], &mut outLen)
+        println("error: git clone failed (rc={}) for {}@{}", rc, str.from_bytes(mod), str.from_bytes(ver))
+        if outLen > 0 { print("{}", str.from_bytes(out[0..outLen])) }
+        return 4
+    }
+
+    // Drop .git metadata so cached module tree is immutable and compact.
+    var gdBuf: [1088]u8
+    var gdn = bufPut(gdBuf[..], 0, tmpBuf[0..tn])
+    gdn = bufPut(gdBuf[..], gdn, b"/.git")
+    if gdn <= 1088 {
+        var rmGit: [3]str = ["rm", "-rf", str.from_bytes(gdBuf[0..gdn])]
+        let _ = runCmd("/usr/bin/env", rmGit[..], out[..], &mut outLen)
+    }
+
+    if isPriv {
+        var chD: [3]str = ["chmod", "0700", str.from_bytes(tmpBuf[0..tn])]
+        let _ = runCmd("/usr/bin/env", chD[..], out[..], &mut outLen)
+    }
+
+    var mvArgs: [3]str = ["mv", str.from_bytes(tmpBuf[0..tn]), destStr]
+    if runCmd("/usr/bin/env", mvArgs[..], out[..], &mut outLen) != 0 {
+        let _ = runCmd("/usr/bin/env", rmArgs[..], out[..], &mut outLen)
+        println("error: move into cache failed")
+        return 5
+    }
+    if isPriv {
+        println("fetched (private, 0700): {}@{} -> {}", str.from_bytes(mod), str.from_bytes(ver), destStr)
+    } else {
+        println("fetched: {}@{} -> {}", str.from_bytes(mod), str.from_bytes(ver), destStr)
+    }
+    return 0
+}
+
+func extractPrivList(manifest: []u8, mut out: []mut u8) -> usize {
+    var sec: u32 = 0
+    var pos: usize = 0
+    var wp: usize = 0
+    while pos < manifest.len {
+        let ls = pos
+        while pos < manifest.len && manifest[pos] != 10u8 { pos = pos + 1 }
+        let line = trimBytes(manifest[ls..pos])
+        if pos < manifest.len { pos = pos + 1 }
+        if line.len == 0 || line[0] == 35u8 { continue }
+        if line[0] == 91u8 {
+            if text.Equal(line, b"[modules]") { sec = 1 } else { sec = 0 }
+            continue
+        }
+        if sec == 1 && startsWith(line, b"private") {
+            let lb = findByte(line, 91u8)
+            let rb = findByte(line, 93u8)
+            if lb < rb && rb < line.len {
+                var i = lb + 1
+                while i < rb {
+                    if line[i] == 34u8 {
+                        let s = i + 1
+                        var e = s
+                        while e < rb && line[e] != 34u8 { e = e + 1 }
+                        if wp > 0 { wp = bufByte(out, wp, 44u8) }
+                        wp = bufPut(out, wp, line[s..e])
+                        i = e + 1
+                    } else {
+                        i = i + 1
+                    }
+                }
+            }
+        }
+    }
+    return wp
+}
+
+func fetchAllFromManifest(manifest: []u8, privList: []u8) -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo {
+    var sec: u32 = 0
+    var pos: usize = 0
+    var count: u32 = 0
+    while pos < manifest.len {
+        let ls = pos
+        while pos < manifest.len && manifest[pos] != 10u8 { pos = pos + 1 }
+        let line = trimBytes(manifest[ls..pos])
+        if pos < manifest.len { pos = pos + 1 }
+        if line.len == 0 || line[0] == 35u8 { continue }
+        if line[0] == 91u8 {
+            if text.Equal(line, b"[dependencies]") { sec = 1 } else { sec = 0 }
+            continue
+        }
+        if sec != 1 { continue }
+        let eq = findByte(line, 61u8)
+        if eq >= line.len { continue }
+        let val = trimBytes(line[eq + 1..line.len])
+        if val.len >= 3 && val[0] == 34u8 {
+            let s = 1
+            let e = findByte(val[1..val.len], 34u8) + 1
+            if e < val.len {
+                let inner = val[s..e]
+                let at = findByte(inner, 64u8)
+                if at > 0 && at + 1 < inner.len {
+                    let rc = fetchOne(inner[0..at], inner[at + 1..inner.len], false, b"", privList)
+                    if rc != 0 { return rc }
+                    count = count + 1
+                }
+            }
+        }
+    }
+    println("kuda_get: checked {} module dep(s)", count)
+    return 0
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo {
+    var spec: str = ""
+    var repoOvr: str = ""
+    var forcePriv = false
+    var i: usize = 1
+    while i < os.argc() {
+        let a = os.argv(i)
+        if a == "--private" {
+            forcePriv = true
+        } else if a == "--repo" && i + 1 < os.argc() {
+            i = i + 1
+            repoOvr = os.argv(i)
+        } else if spec.len == 0 {
+            spec = a
+        }
+        i = i + 1
+    }
+
+    var privBuf: [512]u8
+    var privLen: usize = 0
+    var manBuf: [16384]u8
+    var manLen: usize = 0
+    if fs.exists("kuda.toml") {
+        let f = fs.open_ro("kuda.toml")
+        if f.err == 0 {
+            let r = fs.pread(f.val, 0, manBuf[..])
+            fs.close(f.val)
+            if r.err == 0 && r.val > 0 {
+                manLen = r.val
+                privLen = extractPrivList(manBuf[0..manLen], privBuf[..])
+            }
+        }
+    }
+    var privSlice: []u8 = b""
+    if privLen <= 512 { privSlice = privBuf[0..privLen] }
+
+    if spec.len == 0 {
+        if manLen == 0 {
+            println("usage: kuda run scripts/kuda_get.kd -- <module>@<version> [--private] [--repo <url>]")
+            return 2
+        }
+        return fetchAllFromManifest(manBuf[0..manLen], privSlice)
+    }
+
+    let sb = str.as_bytes(spec)
+    let at = findByte(sb, 64u8)
+    if at == 0 || at + 1 >= sb.len {
+        println("error: expected <module>@<version>, got {}", spec)
+        return 2
+    }
+    return fetchOne(sb[0..at], sb[at + 1..sb.len], forcePriv, str.as_bytes(repoOvr), privSlice)
+}

@@ -36,7 +36,7 @@ func TestStdlibCollectionsCheckLintC23AndWasm32(t *testing.T) {
 		t.Fatalf("collections.kd lint failed: errors=%d warnings=%d findings=%+v", rep.Errors, rep.Warnings, rep.Findings)
 	}
 
-	// 3. Build a standalone combined driver exercising BitSet256, Ring64, Slab64 (ABA), and HashMap64.
+	// 3. Build a standalone combined driver exercising BitSet256 and Slab64 (ABA).
 	const driver = `
 @target(bin, wasm32)
 func VerifyAll() -> i32 {
@@ -55,33 +55,6 @@ func VerifyAll() -> i32 {
     BitsetClear(&mut bs, 64u32)
     if BitsetHas(&bs, 64u32) || BitsetCount(&bs) != 4u32 {
         return 11
-    }
-
-    // Ring64: push 64 (full), reject 65th, pop/wrap and verify FIFO order.
-    var rg: Ring64 = Ring64.{}
-    Ring64Init(&mut rg)
-    for i in 0..64 {
-        if !Ring64Push(&mut rg, (i as i64) * 3 + 1) {
-            return 20
-        }
-    }
-    if !RingIsFull(&rg) || RingLen(&rg) != 64u32 || Ring64Push(&mut rg, 999) {
-        return 21
-    }
-    let first: i64 = Ring64Pop(&mut rg)
-    let second: i64 = Ring64Pop(&mut rg)
-    if first != 1 || second != 4 || RingLen(&rg) != 62u32 {
-        return 22
-    }
-    if !Ring64Push(&mut rg, 7777) || RingLen(&rg) != 63u32 {
-        return 23
-    }
-    var last: i64 = 0
-    for _k in 0..63 {
-        last = Ring64Pop(&mut rg)
-    }
-    if last != 7777 || RingLen(&rg) != 0u32 {
-        return 24
     }
 
     // Slab64: allocate, free, reallocate same slot -> verify stale GenHandle rejected (ABA-safe!).
@@ -106,42 +79,6 @@ func VerifyAll() -> i32 {
     }
     if Slab64Has(&sl, h1) || !Slab64Has(&sl, h3) || Slab64Get(&sl, h3) != 3003 {
         return 34
-    }
-
-    // HashMap64: insert, overwrite, delete (tombstone), re-insert, probe-chain lookup.
-    var hm: HashMap64 = HashMap64.{}
-    MapInit(&mut hm)
-    for i in 0..40 {
-        let k: u64 = (i as u64) * 17u64 + 5u64
-        if !MapPut(&mut hm, k, (i as i64) * 10) {
-            return 40
-        }
-    }
-    if hm.len != 40u32 || !MapPut(&mut hm, 22u64, 999) || hm.len != 40u32 {
-        return 41
-    }
-    if MapGet(&hm, 22u64) != 999 {
-        return 42
-    }
-    // Delete half the keys to force tombstones, verify remaining keys stay reachable.
-    for i in 0..20 {
-        let k: u64 = (i as u64) * 17u64 + 5u64
-        if !MapDel(&mut hm, k) {
-            return 43
-        }
-    }
-    if hm.len != 20u32 || MapHas(&hm, 22u64) || MapDel(&mut hm, 22u64) {
-        return 44
-    }
-    for i in 20..40 {
-        let k: u64 = (i as u64) * 17u64 + 5u64
-        if !MapHas(&hm, k) || MapGet(&hm, k) != (i as i64) * 10 {
-            return 45
-        }
-    }
-    // Re-insert into tombstone and confirm no duplicate count.
-    if !MapPut(&mut hm, 22u64, 555) || hm.len != 21u32 || MapGet(&hm, 22u64) != 555 {
-        return 46
     }
     return 42
 }

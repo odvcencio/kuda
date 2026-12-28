@@ -106,21 +106,6 @@ func (m *assembler) moveBytes() {
 // equalBytes compares c bytes. A zero count never dereferences either pointer.
 func (m *assembler) equalBytes() {
 	loop, end, no := new(label), new(label), new(label)
-	// Only issue a word load when both slices still contain a full
-	// word. Also valid for unaligned substrings and trailing NULs.
-	wide := new(label)
-	m.mark(wide)
-	m.imm(b, 8)
-	m.cmp(c, b)
-	m.branch(below, loop)
-	m.load(a, src, 0, 8, false)
-	m.load(b, dst, 0, 8, false)
-	m.cmp(a, b)
-	m.branch(notEqual, no)
-	m.lea(src, src, 8)
-	m.lea(dst, dst, 8)
-	m.lea(c, c, -8)
-	m.jump(wide)
 	m.mark(loop)
 	m.test(c)
 	m.branch(equal, end)

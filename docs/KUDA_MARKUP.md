@@ -351,24 +351,12 @@ Verified in `kdm/routes_test.go` (`routes=4 actions=1 assets=1 checkout_states=2
 
 ---
 
-## 6. Live Server (`kuda dev` / `kuda serve`, `devserver/`)
+## 6. Live Serving (Moved to `odvcencio/shimu` in `v0.12.0`)
 
-`devserver/` (`New`, `Handler`, `ListenAndServe`, `Addr`, `Snapshot`, `Rebuild`, zero external dependencies) serves `.kdm` entries or `kuda.toml` web projects directly with pure-Go polling hot reload (zero OS watcher dependencies, zero goroutine leaks under `-race`):
+The pre-`v0.12.0` Go development server package and the `kuda dev` / `kuda serve` CLI subcommands were retired in the `v0.12.0` Spartan Go cut (`#140`).
 
-```sh
-kuda dev examples/verified_checkout.kdm --addr 127.0.0.1:8080    # Live SSE hot reload + fail-closed dev overlay
-kuda serve examples/verified_checkout.kdm --addr 127.0.0.1:8080  # Production server (fails closed on broken proofs)
-```
-
-| Endpoint | Behavior |
-|---|---|
-| `GET /` | SSR HTML with **per-request 128-bit cryptographic Nonce CSP Level 3**, `nosniff`, `Referrer-Policy`, `COOP: same-origin`, `COEP: require-corp`, `Permissions-Policy`, `<script integrity="sha384-..." nonce="...">`, and `X-Kuda-Verify` |
-| `GET /assets/<Island>.wasm`, `scoped.css`, `bridge.js`, `nav.js` | `ETag` (`304 Not Modified`), `X-Kuda-SRI: sha384-...`, `CORP: same-origin`; returns **`409 Conflict`** on failed verification (never serves unverified `.wasm`) |
-| `GET /_kuda/proof.json` | Live `[]kdm.ProofReceipt` array (`verified`, `states_explored`, hashes, `wasm_sri`) |
-| `GET /_kuda/events` (`DevMode=true` only; `404` in prod) | SSE stream pushing `event: reload` and `event: diag` on file changes |
-| `GET /webmcp.json` | Auto-generated `webmcp/1.0` manifest of verified routes, islands, `uses`, actions, and `sha384-` SRI digests |
-
-In dev mode, saving a `.kdm` file with a broken `@invariant` or `KD6001`–`KD6008` diagnostic serves an auto-escaped zero-XSS diagnostic overlay (`HTTP 500`, `X-Kuda-Verify: failed`) displaying the exact counterexample trace and broadcasts `event: diag`. Verified in `devserver/server_test.go`: **`3/3` `-race` PASS (`1.244s`)**.
+- For **pure-Kuda HTTP/WS/SSE serving, `.kdm` page serving, CSRF/sessions, OAuth, CMS, and KDB (Kuda DOM Binary)**, use [`https://github.com/odvcencio/shimu`](https://github.com/odvcencio/shimu) (with `x.web`).
+- In this repository, build and verify `.kdm` bundles with `kuda check <file.kdm>`, `kuda verify <file.kdm>`, and `kuda web-build [--verify] -o <dir> <file.kdm>`.
 
 ---
 
@@ -395,4 +383,4 @@ formatted, err := kdm.FormatKDM(src)
 
 Additional exported helpers: `kdm.AnalyzeReactiveDAG`, `kdm.VerifyFile`, `kdm.VerifyComponent`, `kdm.HasErrors`, `kdm.RenderDiagnostics`, `kdm.SanitizeAndScopeCSS`, `kdm.SafeURL`, `kdm.RenderSSR`, `kdm.IsComponentTag`, `kdm.FormatExpr`, and value constructors (`NullVal`, `BoolVal`, `IntVal`, `FloatVal`, `StrVal`, `ListVal`, `StructVal`, `VariantVal`, `Props`).
 
-Editor, LSP (`kuda lsp` live `KD6007`/`KD6008` squiggles & proof hover), MCP (`kuda_kdm_check`, `kuda_kdm_build`, `kuda_kdm_verify`, `kuda_fmt`, prompt `build-kdm-page`), and `diag_catalog.go` (`48/48` incl. `KD6000`–`KD6008`) integration is documented in [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md). Standalone showcase `examples/app.kdm` compiles with `diags=0`, `client_js=0 B`, and **`Counter.wasm` = `866 B`** (alongside `examples/primitives_showcase.kd`). See [`WEB_AND_GFX3D.md`](WEB_AND_GFX3D.md) for the hardened `std/web` and `emit/js` browser runtime underneath `.kdm`.
+Editor, LSP (`kuda lsp` live `KD6007`/`KD6008` squiggles & proof hover), MCP (`kuda_kdm_check`, `kuda_kdm_build`, `kuda_kdm_verify`, `kuda_fmt`, prompt `build-kdm-page`), and `diag_catalog.go` (`155` diagnostics incl. `KD6000`–`KD6008`) integration is documented in [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md). Standalone showcase `examples/app.kdm` compiles with `diags=0`, `client_js=0 B`, and **`Counter.wasm` = `866 B`** (alongside `examples/primitives_showcase.kd`). See [`WEB_AND_GFX3D.md`](WEB_AND_GFX3D.md) for the `x.web` module, `emit/js` browser runtime, and [`odvcencio/shimu`](https://github.com/odvcencio/shimu) app-layer framework.

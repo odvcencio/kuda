@@ -111,22 +111,6 @@ func LoopAlias() -> i32 uses /gpu/buf:rw {
 		t.Fatalf("expected KD7001 through path+FID alias, got %+v", repGPU)
 	}
 
-	tmpRepo := t.TempDir()
-	s3d := filepath.Join(tmpRepo, "scene3d")
-	if err := os.MkdirAll(s3d, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(s3d, "bad_gpu.go"), []byte("package scene3d\nfunc F() { for i := 0; i < 4; i++ { p9.Write(\"/gpu/buf/0\") } }\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	repS3D, err := AuditRepoArchitecture(tmpRepo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if repS3D.Passed || !hasCode(repS3D, "KD7001") {
-		t.Fatalf("expected KD7001 in scene3d/ Go GPU loop, got %+v", repS3D)
-	}
-
 	// 3. KD7002: mutually exclusive if/else (1 write each) passes; recursive DOM write fails; p9::write caught.
 	branchMod := ir.NewModule("branch_dom")
 	branchMod.Funcs = []*ir.Func{

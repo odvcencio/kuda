@@ -30,13 +30,9 @@ type PackageMeta struct {
 // Dependency (aliased as DepSpec) describes an entry under `[dependencies]` in `kuda.toml`,
 // including optional default-deny capability and budget ceilings.
 type Dependency struct {
-	Path     string   `json:"path,omitempty"`
-	Version  string   `json:"version,omitempty"`
-	Caps     []string `json:"caps,omitempty"`
-	HasCaps  bool     `json:"has_caps,omitempty"`
-	Pure     bool     `json:"pure,omitempty"`
-	Unsafe   bool     `json:"unsafe,omitempty"`
-	MaxArena string   `json:"max_arena,omitempty"`
+	Path, Module, Version, MaxArena string
+	Caps                            []string
+	HasCaps, Pure, Unsafe, Private  bool
 }
 
 // DepSpec is an alias for Dependency exposing per-dependency policy ceilings.
@@ -52,6 +48,8 @@ type Manifest struct {
 	Package      PackageMeta           `json:"package"`
 	Workspace    WorkspaceMeta         `json:"workspace,omitempty"`
 	Dependencies map[string]Dependency `json:"dependencies,omitempty"`
+	Replace      map[string]string     `json:"replace,omitempty"`
+	Private      []string              `json:"private,omitempty"`
 	Capabilities []string              `json:"capabilities,omitempty"`
 	Targets      []string              `json:"targets,omitempty"`
 }
@@ -63,11 +61,7 @@ func DefaultManifest(dir string) *Manifest {
 		name = "main"
 	}
 	return &Manifest{
-		Package: PackageMeta{
-			Name:    sanitizePkgName(name),
-			Version: "0.1.0",
-			Edition: "2026",
-		},
+		Package:      PackageMeta{Name: sanitizePkgName(name), Version: "0.1.0", Edition: "2026"},
 		Dependencies: make(map[string]Dependency),
 		Targets:      []string{"bin"},
 	}
@@ -90,20 +84,13 @@ func LoadManifest(path string) (*Manifest, error) {
 // `[package]`, `[dependencies]`, `[capabilities]`, `[targets]`, comments (`#`),
 // quoted strings, inline tables `{ path = "...", version = "..." }`, and string arrays.
 func ParseManifest(data []byte) (*Manifest, error) {
-	m := &Manifest{
-		Package: PackageMeta{
-			Version: "0.1.0",
-			Edition: "2026",
-		},
-		Dependencies: make(map[string]Dependency),
-	}
+	m := &Manifest{Package: PackageMeta{Version: "0.1.0", Edition: "2026"}, Dependencies: make(map[string]Dependency), Replace: make(map[string]string)}
 
 	section := ""
 	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 
 	for i := 0; i < len(lines); i++ {
-		line := stripTOMLComment(lines[i])
-		line = strings.TrimSpace(line)
+		line := strings.TrimSpace(stripTOMLComment(lines[i]))
 		if line == "" {
 			continue
 		}
@@ -151,32 +138,44 @@ func ParseManifest(data []byte) (*Manifest, error) {
 				m.Package.SrcDir = s
 			}
 		case "dependencies":
-			dep, err := parseTOMLDep(val)
+			dep, err := parseTOMLDep(key, val)
 			if err != nil {
 				return nil, fmt.Errorf("line %d: [dependencies].%s: %w", i+1, key, err)
 			}
+			if dep.Module != "" && strings.Contains(key, "/") {
+				key = dep.Module[strings.LastIndexByte(dep.Module, '/')+1:]
+			}
 			m.Dependencies[key] = dep
+		case "replace":
+			s, err := parseTOMLString(val)
+			if err != nil {
+				return nil, fmt.Errorf("line %d: [replace].%s: %w", i+1, key, err)
+			}
+			m.Replace[key] = s
+		case "modules":
+			if key == "private" {
+				arr, err := parseTOMLStringArray(val)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: [modules].%s: %w", i+1, key, err)
+				}
+				m.Private = append(m.Private, arr...)
+			}
 		case "capabilities":
-			switch key {
-			case "paths", "allow", "default", "uses":
+			if key == "paths" || key == "allow" || key == "default" || key == "uses" {
 				arr, err := parseTOMLStringArray(val)
 				if err != nil {
 					return nil, fmt.Errorf("line %d: [capabilities].%s: %w", i+1, key, err)
 				}
 				m.Capabilities = append(m.Capabilities, arr...)
-			default:
-				// Also allow `/fs/workspace = "rw"` entry form.
-				if strings.HasPrefix(key, "/") {
-					mode, err := parseTOMLString(val)
-					if err != nil {
-						return nil, fmt.Errorf("line %d: [capabilities].%s: %w", i+1, key, err)
-					}
-					m.Capabilities = append(m.Capabilities, key+":"+mode)
+			} else if strings.HasPrefix(key, "/") {
+				mode, err := parseTOMLString(val)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: [capabilities].%s: %w", i+1, key, err)
 				}
+				m.Capabilities = append(m.Capabilities, key+":"+mode)
 			}
 		case "targets":
-			switch key {
-			case "enabled", "targets", "default":
+			if key == "enabled" || key == "targets" || key == "default" {
 				arr, err := parseTOMLStringArray(val)
 				if err != nil {
 					return nil, fmt.Errorf("line %d: [targets].%s: %w", i+1, key, err)
@@ -184,8 +183,7 @@ func ParseManifest(data []byte) (*Manifest, error) {
 				m.Targets = arr
 			}
 		case "workspace":
-			switch key {
-			case "members":
+			if key == "members" {
 				arr, err := parseTOMLStringArray(val)
 				if err != nil {
 					return nil, fmt.Errorf("line %d: [workspace].%s: %w", i+1, key, err)
@@ -201,62 +199,61 @@ func ParseManifest(data []byte) (*Manifest, error) {
 	return m, nil
 }
 
+func fmtQuotedList(items []string) string {
+	out := make([]string, len(items))
+	for i, s := range items {
+		out[i] = fmt.Sprintf("%q", s)
+	}
+	return "[" + strings.Join(out, ", ") + "]"
+}
+
+func sortedMapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 // Format serializes m deterministically as canonical `kuda.toml`.
 func (m *Manifest) Format() []byte {
 	var b strings.Builder
 	if m.Package.Name != "" {
 		b.WriteString("[package]\n")
-		fmt.Fprintf(&b, "name = %q\n", m.Package.Name)
-		if m.Package.Version != "" {
-			fmt.Fprintf(&b, "version = %q\n", m.Package.Version)
-		}
-		if m.Package.Edition != "" {
-			fmt.Fprintf(&b, "edition = %q\n", m.Package.Edition)
-		}
-		if m.Package.SrcDir != "" {
-			fmt.Fprintf(&b, "src_dir = %q\n", m.Package.SrcDir)
-		}
-	}
-
-	if len(m.Workspace.Members) > 0 {
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString("[workspace]\n")
-		b.WriteString("members = [")
-		for i, mem := range m.Workspace.Members {
-			if i > 0 {
-				b.WriteString(", ")
+		for _, kv := range [][2]string{{"name", m.Package.Name}, {"version", m.Package.Version}, {"edition", m.Package.Edition}, {"src_dir", m.Package.SrcDir}} {
+			if kv[1] != "" {
+				fmt.Fprintf(&b, "%s = %q\n", kv[0], kv[1])
 			}
-			fmt.Fprintf(&b, "%q", mem)
 		}
-		b.WriteString("]\n")
 	}
-
+	if len(m.Workspace.Members) > 0 {
+		fmt.Fprintf(&b, "\n[workspace]\nmembers = %s\n", fmtQuotedList(m.Workspace.Members))
+	}
+	if len(m.Private) > 0 {
+		fmt.Fprintf(&b, "\n[modules]\nprivate = %s\n", fmtQuotedList(m.Private))
+	}
 	if len(m.Dependencies) > 0 {
 		b.WriteString("\n[dependencies]\n")
-		keys := make([]string, 0, len(m.Dependencies))
-		for k := range m.Dependencies {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
+		for _, k := range sortedMapKeys(m.Dependencies) {
 			d := m.Dependencies[k]
-			hasPolicy := d.HasCaps || d.Pure || d.Unsafe || d.MaxArena != ""
-			if d.Path != "" || hasPolicy {
+			hasPolicy := d.HasCaps || d.Pure || d.Unsafe || d.Private || d.MaxArena != ""
+			if d.Path == "" && d.Module != "" && !hasPolicy {
+				fmt.Fprintf(&b, "%s = %q\n", k, d.Module+"@"+d.Version)
+			} else if d.Path == "" && d.Module == "" && !hasPolicy {
+				fmt.Fprintf(&b, "%s = %q\n", k, d.Version)
+			} else {
 				var fields []string
-				if d.Path != "" {
-					fields = append(fields, fmt.Sprintf("path = %q", d.Path))
+				for _, kv := range [][2]string{{"path", d.Path}, {"module", d.Module}, {"version", d.Version}, {"max_arena", d.MaxArena}} {
+					if kv[1] != "" {
+						fields = append(fields, fmt.Sprintf("%s = %q", kv[0], kv[1]))
+					}
 				}
-				if d.Version != "" {
-					fields = append(fields, fmt.Sprintf("version = %q", d.Version))
+				if d.Private {
+					fields = append(fields, "private = true")
 				}
 				if d.HasCaps {
-					var capItems []string
-					for _, c := range sortedCopy(d.Caps) {
-						capItems = append(capItems, fmt.Sprintf("%q", c))
-					}
-					fields = append(fields, fmt.Sprintf("caps = [%s]", strings.Join(capItems, ", ")))
+					fields = append(fields, "caps = "+fmtQuotedList(sortedCopy(d.Caps)))
 				}
 				if d.Pure {
 					fields = append(fields, "pure = true")
@@ -264,38 +261,21 @@ func (m *Manifest) Format() []byte {
 				if d.Unsafe {
 					fields = append(fields, "unsafe = true")
 				}
-				if d.MaxArena != "" {
-					fields = append(fields, fmt.Sprintf("max_arena = %q", d.MaxArena))
-				}
 				fmt.Fprintf(&b, "%s = { %s }\n", k, strings.Join(fields, ", "))
-			} else {
-				fmt.Fprintf(&b, "%s = %q\n", k, d.Version)
 			}
 		}
 	}
-
+	if len(m.Replace) > 0 {
+		b.WriteString("\n[replace]\n")
+		for _, k := range sortedMapKeys(m.Replace) {
+			fmt.Fprintf(&b, "%s = %q\n", k, m.Replace[k])
+		}
+	}
 	if len(m.Capabilities) > 0 {
-		b.WriteString("\n[capabilities]\n")
-		b.WriteString("allow = [")
-		for i, c := range m.Capabilities {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			fmt.Fprintf(&b, "%q", c)
-		}
-		b.WriteString("]\n")
+		fmt.Fprintf(&b, "\n[capabilities]\nallow = %s\n", fmtQuotedList(m.Capabilities))
 	}
-
 	if len(m.Targets) > 0 {
-		b.WriteString("\n[targets]\n")
-		b.WriteString("enabled = [")
-		for i, t := range m.Targets {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			fmt.Fprintf(&b, "%q", t)
-		}
-		b.WriteString("]\n")
+		fmt.Fprintf(&b, "\n[targets]\nenabled = %s\n", fmtQuotedList(m.Targets))
 	}
 	return []byte(b.String())
 }
@@ -354,24 +334,20 @@ func ValidateCapabilities(mod *ir.Module, m *Manifest) []error {
 }
 
 func stripTOMLComment(s string) string {
-	inQuote := byte(0)
-	escaped := false
+	var q byte
+	esc := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if inQuote != 0 {
-			if c == '\\' && inQuote == '"' {
-				escaped = true
-			} else if c == inQuote {
-				inQuote = 0
+		if esc {
+			esc = false
+		} else if q != 0 {
+			if c == '\\' && q == '"' {
+				esc = true
+			} else if c == q {
+				q = 0
 			}
-			continue
-		}
-		if c == '"' || c == '\'' {
-			inQuote = c
+		} else if c == '"' || c == '\'' {
+			q = c
 		} else if c == '#' {
 			return s[:i]
 		}
@@ -395,139 +371,157 @@ func parseTOMLStringArray(val string) ([]string, error) {
 	if !strings.HasPrefix(v, "[") || !strings.HasSuffix(v, "]") {
 		return nil, fmt.Errorf("expected array [...], got %q", val)
 	}
-	inner := strings.TrimSpace(v[1 : len(v)-1])
-	if inner == "" {
-		return nil, nil
-	}
-	parts := splitTOMLComma(inner)
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
+	var out []string
+	for _, p := range splitTOMLComma(strings.TrimSpace(v[1 : len(v)-1])) {
+		if p = strings.TrimSpace(p); p != "" {
+			s, err := parseTOMLString(p)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, s)
 		}
-		s, err := parseTOMLString(p)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, s)
 	}
 	return out, nil
 }
 
-func parseTOMLDep(val string) (Dependency, error) {
+func parseTOMLDep(key, val string) (Dependency, error) {
 	v := strings.TrimSpace(val)
+	var dep Dependency
 	if strings.HasPrefix(v, "{") && strings.HasSuffix(v, "}") {
-		var dep Dependency
-		inner := strings.TrimSpace(v[1 : len(v)-1])
-		for _, part := range splitTOMLComma(inner) {
-			part = strings.TrimSpace(part)
-			if part == "" {
+		for _, part := range splitTOMLComma(strings.TrimSpace(v[1 : len(v)-1])) {
+			k, rv, ok := strings.Cut(strings.TrimSpace(part), "=")
+			if strings.TrimSpace(part) == "" {
 				continue
 			}
-			eq := strings.IndexByte(part, '=')
-			if eq <= 0 {
+			if !ok || strings.TrimSpace(k) == "" {
 				return dep, fmt.Errorf("invalid inline dependency entry %q", part)
 			}
-			k := strings.TrimSpace(part[:eq])
-			rawVal := part[eq+1:]
-			switch k {
+			var err error
+			switch k = strings.TrimSpace(k); k {
 			case "path":
-				s, err := parseTOMLString(rawVal)
-				if err != nil {
-					return dep, err
-				}
-				dep.Path = s
+				dep.Path, err = parseTOMLString(rv)
+			case "module":
+				dep.Module, err = parseTOMLString(rv)
 			case "version":
-				s, err := parseTOMLString(rawVal)
-				if err != nil {
-					return dep, err
-				}
-				dep.Version = s
+				dep.Version, err = parseTOMLString(rv)
+			case "max_arena":
+				dep.MaxArena, err = parseTOMLString(rv)
 			case "caps":
-				arr, err := parseTOMLStringArray(rawVal)
-				if err != nil {
-					return dep, err
-				}
-				dep.Caps = arr
+				dep.Caps, err = parseTOMLStringArray(rv)
 				dep.HasCaps = true
 			case "pure":
-				bv, err := strconv.ParseBool(strings.TrimSpace(rawVal))
-				if err != nil {
-					return dep, fmt.Errorf("invalid pure flag %q: %w", rawVal, err)
-				}
-				dep.Pure = bv
+				dep.Pure, err = strconv.ParseBool(strings.TrimSpace(rv))
 			case "unsafe":
-				bv, err := strconv.ParseBool(strings.TrimSpace(rawVal))
-				if err != nil {
-					return dep, fmt.Errorf("invalid unsafe flag %q: %w", rawVal, err)
-				}
-				dep.Unsafe = bv
-			case "max_arena":
-				s, err := parseTOMLString(rawVal)
-				if err != nil {
-					return dep, err
-				}
-				dep.MaxArena = s
+				dep.Unsafe, err = strconv.ParseBool(strings.TrimSpace(rv))
+			case "private":
+				dep.Private, err = strconv.ParseBool(strings.TrimSpace(rv))
+			}
+			if err != nil {
+				return dep, err
 			}
 		}
 		return dep, nil
 	}
 	s, err := parseTOMLString(v)
 	if err != nil {
-		return Dependency{}, err
+		return dep, err
 	}
-	// Heuristic: relative or slash-prefixed strings are local paths.
-	if strings.HasPrefix(s, ".") || strings.HasPrefix(s, "/") || strings.Contains(s, "/") {
+	if strings.HasPrefix(s, ".") || strings.HasPrefix(s, "/") {
+		return Dependency{Path: s}, nil
+	}
+	if mod, ver, ok := strings.Cut(s, "@"); ok && mod != "" && ver != "" {
+		return Dependency{Module: mod, Version: ver}, nil
+	}
+	if strings.Contains(key, "/") {
+		return Dependency{Module: key, Version: s}, nil
+	}
+	if strings.Contains(s, "/") {
 		return Dependency{Path: s}, nil
 	}
 	return Dependency{Version: s}, nil
 }
 
+func kudaModCacheDir() string {
+	if d := strings.TrimSpace(os.Getenv("KUDA_MOD_CACHE")); d != "" {
+		return d
+	}
+	if d := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); d != "" {
+		return filepath.Join(d, "kuda", "mod")
+	}
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		return filepath.Join(h, ".cache", "kuda", "mod")
+	}
+	return filepath.Join(".kuda", "mod")
+}
+
+func lookupModReplace(cur, root *Manifest, alias, mod string) string {
+	for _, pair := range strings.Split(os.Getenv("KUDA_REPLACE"), ",") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(pair), "="); ok && strings.TrimSpace(v) != "" && (strings.TrimSpace(k) == alias || (mod != "" && strings.TrimSpace(k) == mod)) {
+			return strings.TrimSpace(v)
+		}
+	}
+	for _, m := range []*Manifest{cur, root} {
+		if m != nil {
+			if v := m.Replace[alias]; v != "" {
+				return v
+			}
+			if mod != "" && m.Replace[mod] != "" {
+				return m.Replace[mod]
+			}
+		}
+	}
+	return ""
+}
+
+func isPrivateMod(mod string, cur, root *Manifest) bool {
+	var pats []string
+	for _, m := range []*Manifest{cur, root} {
+		if m != nil {
+			pats = append(pats, m.Private...)
+		}
+	}
+	for _, env := range []string{os.Getenv("KUDA_PRIVATE"), os.Getenv("GOPRIVATE")} {
+		for _, p := range strings.Split(env, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				pats = append(pats, p)
+			}
+		}
+	}
+	for _, p := range pats {
+		if ok, _ := filepath.Match(p, mod); ok || strings.HasPrefix(mod, strings.TrimSuffix(p, "*")) {
+			return true
+		}
+	}
+	return false
+}
+
 func splitTOMLComma(s string) []string {
 	var parts []string
 	var cur strings.Builder
-	inQuote := byte(0)
-	escaped := false
-	bracketDepth := 0
+	var q byte
+	esc, depth := false, 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if escaped {
-			cur.WriteByte(c)
-			escaped = false
+		if esc {
+			esc = false
+		} else if q != 0 {
+			if c == '\\' && q == '"' {
+				esc = true
+			} else if c == q {
+				q = 0
+			}
+		} else if c == '"' || c == '\'' {
+			q = c
+		} else if c == '[' {
+			depth++
+		} else if c == ']' && depth > 0 {
+			depth--
+		} else if c == ',' && depth == 0 {
+			parts = append(parts, cur.String())
+			cur.Reset()
 			continue
 		}
-		if inQuote != 0 {
-			if c == '\\' && inQuote == '"' {
-				escaped = true
-			} else if c == inQuote {
-				inQuote = 0
-			}
-			cur.WriteByte(c)
-			continue
-		}
-		switch c {
-		case '"', '\'':
-			inQuote = c
-			cur.WriteByte(c)
-		case '[':
-			bracketDepth++
-			cur.WriteByte(c)
-		case ']':
-			if bracketDepth > 0 {
-				bracketDepth--
-			}
-			cur.WriteByte(c)
-		case ',':
-			if bracketDepth == 0 {
-				parts = append(parts, cur.String())
-				cur.Reset()
-			} else {
-				cur.WriteByte(c)
-			}
-		default:
-			cur.WriteByte(c)
-		}
+		cur.WriteByte(c)
 	}
 	if cur.Len() > 0 {
 		parts = append(parts, cur.String())

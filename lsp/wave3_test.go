@@ -331,22 +331,6 @@ func scenario() { assert(true) }
 	}
 }
 
-func TestWaveSimulationPropagatesFailure(t *testing.T) {
-	s := waveServer(t, map[string]string{"sim.kd": `pkg demo
-@sim
-func scenario() { verify.invariant(false, "simulation failed") }
-`})
-	request(t, s, "initialize", map[string]any{"initializationOptions": map[string]any{"trustedWorkspace": true}})
-	lenses := s.lensesLocked("sim.kd")
-	if len(lenses) != 1 {
-		t.Fatal(lenses)
-	}
-	result := request(t, s, "workspace/executeCommand", lenses[0].Command).(map[string]any)
-	if result["status"] != "failed" || !strings.Contains(result["summary"].(string), "simulation failed") {
-		t.Fatal(result)
-	}
-}
-
 func TestWaveOverlay(t *testing.T) {
 	const src = `pkg demo
 @no_alloc

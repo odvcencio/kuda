@@ -5,6 +5,70 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-27
+
+Pure-Kuda everywhere milestone: zero Makefiles and zero shell scripts across the repository, entity-native CRDT source merging in `kudac`, Go-style versioned and smart private module dependencies, direct native Linux ELF64 host I/O and v0.11 language feature coverage in `kudac`, CUDA PTX attention/projection kernels, and a complete README and `docs/` accuracy sweep.
+
+### Added
+
+- **Pure-Kuda Tooling & Entity-Native Merge**:
+  - Replaced all Makefiles and shell scripts with pure KudaScript (`build.kd`, `scripts/check_policy.kd`, `scripts/bootstrap_zero_go.kd`, `scripts/release_native.kd`, `scripts/release_zero_go_tarball.kd`) (`#145`).
+  - Entity-native CRDT declaration-level `entity list`, `entity diff`, and `merge` / `merge-driver` in `kudac/entity.kd` (`#146`).
+  - `kudac mll-dir` section directory inspector with overlap validation (`#147`).
+- **Pure-Kuda Direct Native Compiler (`kudac`)**:
+  - Host I/O for native Linux ELF64 output (`scripts/test_kudac_native_io.kd`) (`#148`).
+  - Triple-quoted multiline strings in native lowering (`#151`).
+  - All five v0.11 language feature groups on Linux native: `i128`/`u128`, tuples and typed errors, scalar SIMD, closures and iterators, and typed `Grant` handles (`scripts/test_kudac_native_v011.kd`) (`#152`).
+  - Zero-length fixed arrays and full array slices (`#153`).
+- **Go-Style & Smart Private Module Dependencies (`pkg/`, `kudac/pkg.kd`, `scripts/kuda_get.kd`)**:
+  - Versioned module dependencies (`shimu = "github.com/odvcencio/shimu@v0.1.0"`), `[replace]` / `$KUDA_REPLACE`, and `$KUDA_MOD_CACHE` resolution (`#157`).
+  - Private module isolation via `private = true`, `[modules].private`, `$KUDA_PRIVATE` / `$GOPRIVATE`, `0700` `private/` cache, and actionable `KD5014` on cache miss (`#157`).
+- **GPU / PTX & Scientific Stdlib**:
+  - PTX generators for single-token decode attention (`#149`), prefill attention for head widths 64/128 (`#154`), batched 8-row KV warp decode (`#155`), and projection/Q8 cache kernels (`#156`).
+  - Deterministic floating-point remainder operations in `stdlib/sci.kd` (`#150`).
+
+### Changed
+
+- Rewrote `README.md`, updated root governance docs (`CONTRIBUTING.md`, `ROADMAP.md`, `AGENTS.md`, `CLAUDE.md`), and swept 13 files under `docs/` to remove dead references, fix broken relative links, and align grammar/MCP/diagnostic counts (`#158`).
+- Bumped `kudaVersion` to `"0.13.0"` and `pkg.CompilerVersion` to `"kuda-0.13.0"`.
+
+### Fixed
+
+- Preserved exact integer bits in float conversions in `kudac` (`#150`).
+- Renamed reserved keyword `at` to `at_pos` in `kudac/pkg.kd`, restoring `TestSelfCompilePkgKDByPureKudac` (`#157`).
+- Hardened `exp` weights in generated PTX prefill kernel (`#154`) and overflowing reciprocal handling in Q8 quantization (`#156`).
+
+## [0.12.0] - 2026-12-27
+
+Spartan pure-Kuda milestone release cutting ~74k net Go lines, enforcing a hard No-New-Go policy going forward, absorbing `doc`/`test`/directory `pkg` into native `kudac`, adding native `.kdm` streaming SSR, Markdown++ (`@mdpp`, `@mdpp_file`, `kuda md`), offline `kuda api` + cross-file GoDoc, Shimu web bridge conventions, and static `linux/amd64` + `linux/arm64` release tarballs.
+
+### Added
+
+- **Pure-Kuda Policy & Enforcement**:
+  - Added hard No-New-Go rule across `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `Makefile` (`make no-new-go`), and `scripts/check_no_new_go.sh` (zero new `.go` files and zero net Go line growth).
+- **Language, Compiler & Web Tooling**:
+  - Subprocess execution via `proc.run` gated behind Plan 9 `/proc:exec` capability (`#125`).
+  - Synced `grammar/` editor highlights and tags with v0.11 syntax (`#126`) and added HTML/JSON syntax highlighting via `kuda highlight` (`#127`).
+  - First-class Markdown++ rendering via `@mdpp`, `@mdpp_file`, and `kuda md` backed by `internal/mdppdoc` (`#128`).
+  - Built-in `log.debug`/`info`/`warn`/`error` with compile-time level gating (`#131`).
+  - Offline embedded `kuda api` reference (`internal/apidoc/`), cross-file GoDoc `kuda doc` (`--short`, `[Symbol]` links), LSP hover links, and MCP `kuda_api` / `kuda_doc` tools (`#135`).
+  - Native `.kdm` compilation inside `pkg`/`check`, opt-in `@stream component` zero-alloc 2 KiB coalescing chunked SSR, and compile-time `@embed_bytes` / `@embed_str` intrinsics (`#138`).
+  - Pure-Kuda `kudac` host absorption of `doc.kd`, `test_runner.kd`, and directory `pkg` resolution (`#139`).
+
+### Changed
+
+- **Spartan ~75k-Line Go Cut (`#140`)**: Retired `dsl/`, `legacy/`, `devserver/`, `scene3d/`, `examples/browser-scene/`, and Go `std/` mirrors (moving the minimal durable task journal codec to `internal/taskwire/`), reducing Go by 74,019 net lines (`+249 / -80,873`).
+- Renamed `--target=c23` to `--target=bin` across `cmd/kuda` (`#134`).
+- Switched browser data attributes and headers to the `shimu` prefix (`#132`).
+- Elided undeclared debug prints in release builds (`#130`) and granted explicit `/io/stdout:wo` on release examples and scaffolds (`#137`).
+- Bumped `kudaVersion` to `"0.12.0"` and `pkg.CompilerVersion` to `"kuda-0.12.0"`.
+
+### Fixed
+
+- Reported build-only frontend diagnostics, unit checks, and const checks accurately in `kuda check` and LSP (`#129`).
+- Accepted tuples, grants, iterators, and SIMD vectors in `check` and updated `.kdm` highlighting (`#133`).
+- Rejected malformed module declarations before emitting PTX kernels (`#136`).
+
 ## [0.11.0] - 2026-12-27
 
 Major feature release delivering Waves 1–4 across the language, type system, optimizer, formal verifier, zero-GC web/browser runtime, PTX GPU compute, 3D/WebGPU stack, and self-hosted `kudac` compiler (144 first-parent commits, 300 total commits since `v0.10.2`).

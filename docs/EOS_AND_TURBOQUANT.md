@@ -1,25 +1,24 @@
-# Eos-over-Kuda (`dsl/eos/`) & TurboQuant (`std/turboquant`, `x/turboquant.kd`)
+# Eos-over-Kuda (Retired) & TurboQuant (`x/turboquant.kd`)
 
-Kuda (`δ&`) unifies **Eos** (`.eos` inference-first GPU tensor/MoE/quantization DSL) and **TurboQuant** (`arXiv 2504.19874` optimal vector/KV-cache quantization) directly on one zero-GC IR — compiling across CUDA PTX, Apple Silicon Metal 4, Vulkan 1.3 SPIR-V, WebGPU WGSL, Elio WebGL2 Gather, `ftlc -O3` native CPU, `CGO_ENABLED=0` GoPkg Plan 9 `.s` AVX2, and freestanding browser WASM32.
+> **Status (`v0.12.0`)**: The Go `dsl/eos` package, `kuda eos` CLI, and the Go `std/turboquant` and `std/gfx3d` mirror packages were retired in the `v0.12.0` Spartan Go cut (`#140`). In Kuda, import **`x.turboquant`** (`x/turboquant.kd`). For the current MLL directory command, see the [native compiler guide](NATIVE.md#inspect-a-model-directory).
+
+Kuda (`δ&`) provides TurboQuant (`arXiv 2504.19874` optimal vector/KV-cache quantization) primitives in the embedded pure-Kuda module [`x/turboquant.kd`](../x/turboquant.kd). The Eos-over-Kuda sections below are retained as historical reference from the pre-`v0.12.0` Go prototype.
 
 ---
 
-## 1. Eos-over-Kuda (`dsl/eos/`)
+## 1. Eos-over-Kuda (Retired in `v0.12.0`)
 
-`dsl/eos/` (`4,769` Go LOC, zero external dependencies, zero aggregate `gotreesitter/grammars` imports) parses and lowers real `.eos` inference pipelines directly into pure, zero-alloc Kuda `ir.Module` graphs:
+The retired Go `dsl/eos/` package (`4,769` Go LOC, zero external dependencies, zero aggregate `gotreesitter/grammars` imports) parsed and lowered `.eos` inference pipelines directly into pure, zero-alloc Kuda `ir.Module` graphs. Its CLI (`kuda eos`) and Go package were removed in `v0.12.0`; for CUDA decode/prefill/Q8 PTX generation in pure Kuda, see [`scripts/ptx_*.kd`](../scripts/) and [NATIVE.md](NATIVE.md#generate-cuda-decode-kernels).
 
-```sh
-kuda eos verify examples/score.eos --vram-budget 1048576 --lean-out score.lean
-kuda eos compile examples/score.eos --out-dir dist/score
-```
+Historical notes from that prototype:
 
 - **Real Eos Corpus**: **`19 / 19` (`100%`)** parsed and lowered (`16/16` `examples/*.eos` + `models/{dense_gqa,gated_recurrent,nemotron_h}.eos`; `BenchmarkEOSParseAndLower`: `91,149 ns/op`, `161,016 B/op`, `1,121 allocs/op`).
-- **Exact Quantization Block Layouts**: `@wire`-backed `Q4Block` (`Q4GroupSize`/`Q4BlockBytes`), `Q8_0Block` (`Q8GroupSize`/`Q8BlockBytes`), and `TQ3G128Block` (`TQ3GroupSize`/`TQ3G128BlkBytes`), plus `std/gfx3d.FrameGraph` transient-buffer aliasing.
+- **Exact Quantization Block Layouts**: `@wire`-backed `Q4Block` (`Q4GroupSize`/`Q4BlockBytes`), `Q8_0Block` (`Q8GroupSize`/`Q8BlockBytes`), and `TQ3G128Block` (`TQ3GroupSize`/`TQ3G128BlkBytes`), plus `FrameGraph` transient-buffer aliasing.
 - **Static Shape, Quantization, MoE & VRAM Proofs (`VerifyGraph`, `EstimateMemory`, `EmitEOSLean`)**:
   - Enforces matmul inner-dimension match, quantization group alignment (`D % 32 == 0` / `D % 128 == 0` — rejects `D=30`), MoE `top_k <= num_experts` (rejects `top_k=16 > E=8`), KV-cache bounds, and `@budget(vram=...)` oversubscription **before** loading weights (`weights=385,824 B`, `kv=0 B`, `transient=16,384 B`, `saved=1,024 B`, `total=402,208 B`).
   - **`13` Lean 4 theorems** CST-validated live via standalone leaf `github.com/odvcencio/gotreesitter/grammars/lean` (`0` CST errors).
 
-The CUDA artifact provides a Q8 matrix-vector kernel. It takes separate row-major signed byte weights, float32 scales (one per 32 columns), a float32 input vector, a float32 output vector and two unsigned 32-bit dimensions (rows, columns). Columns must be a positive multiple of 32. Launch `eos_q8_matvec` with one block per row and exactly 32 threads per block. The compiler selects a PTX version for `--cuda-target` and rejects unknown targets. To check assembly for every architecture supported by your local `ptxas`, put it on `PATH` and run `go test -count=1 -run TestPTXTargets ./dsl/eos`.
+The historical CUDA artifact provided a Q8 matrix-vector kernel taking separate row-major signed byte weights, float32 scales (one per 32 columns), a float32 input vector, a float32 output vector and two unsigned 32-bit dimensions (rows, columns). Columns had to be a positive multiple of 32.
 
 ### 1.1 Six Unified Targets From One `.eos` Pipeline (`CompileAll`, `95.033 ms`)
 
@@ -37,15 +36,15 @@ The CUDA artifact provides a Q8 matrix-vector kernel. It takes separate row-majo
 - **`CGO_ENABLED=0` GoPkg AVX2 Latency (`GOMAXPROCS=1`)**: `Q8Matvec16x64` **`613.0 ns/op`**, `Q4Matvec16x64` **`575.2 ns/op`**, `RMSNorm256` **`150.8 ns/op`**, `SiLU256` **`100.7 ns/op`** (all **`0 B/op | 0 allocs/op`**).
 - **Sealed Receipts**: emits deterministic `.mll.receipt.json` (`kuda.eos.mll.v1`) + SLSA v1.0 provenance (1-byte tamper rejected).
 
-Exported Go API (`github.com/odvcencio/kuda/dsl/eos`): `Parse`, `ParseString`, `ParseByteSize`, `FormatExpr`, `HasAttr`, `Lower`, `LowerPipeline`, `VerifyGraph`, `EstimateMemory`, `BytesForElements`, `EmitEOSLean`, `CompileAll`, `FindNode`, `FindNaga`.
+*(Note: The `github.com/odvcencio/kuda/dsl/eos` Go package was removed in `v0.12.0`.)*
 
 ---
 
-## 2. TurboQuant (`std/turboquant` & `x/turboquant.kd`)
+## 2. TurboQuant (`x/turboquant.kd`)
 
-In Kuda, use `import x.turboquant`. The Go library remains at `github.com/odvcencio/kuda/std/turboquant`.
+In Kuda, use `import x.turboquant`. The pre-`v0.12.0` Go mirror package `std/turboquant` was retired in `v0.12.0`; the subsections below record its historical design and benchmarks alongside the live embedded Kuda module.
 
-### 2.1 Library Architecture (`std/turboquant/`)
+### 2.1 Historical Go Library Architecture (Retired in `v0.12.0`)
 
 - **Gaussian Lloyd-Max Codebooks (`codebook.go`)**: Closed-form 1–8 bit optimal scalar centroids and boundaries with LSB-first `PackIndices`/`UnpackIndices` (round-trip verified on odd `dim=131`).
 - **Orthogonal Rotation & MSE `Quantizer` (`quantizer.go`)**: Seeded deterministic `srhtRotation` (`splitmix64` + multi-round sign-flip/perm + in-place `FWHT`, `O(d log d)`), `Quantize`/`Dequantize`, and zero-alloc Asymmetric Distance Computation (`PrepareQuery`, `ScorePrepared`, `BatchScorePrepared`).

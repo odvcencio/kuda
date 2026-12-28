@@ -21,7 +21,7 @@ Self-hosted compiler source: [`selfhost/compiler.kd`](./compiler.kd) — a stand
 Command:
 
 ```bash
-bash ./selfhost/run_bootstrap.sh
+kuda run selfhost/run_bootstrap.kd
 ```
 
 | Stage | Input → Output | Emit Time (ms) | `ftlc` Compile Time (ms) | Emitted `.c` Size | Binary Size | Zero-Alloc Functions |

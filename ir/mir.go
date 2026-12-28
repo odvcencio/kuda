@@ -1321,32 +1321,15 @@ func (m *Module) DCE(target Target, onlyExports ...string) *Module {
 // DirectCallees returns the sorted list of direct function names invoked by f.
 func (f *Func) DirectCallees() []string {
 	seen := make(map[string]bool)
-	f.WalkExpressions(func(e Expr) {
-		if call, ok := e.(*Call); ok {
-			seen[call.FuncName] = true
-		}
-	})
-	out := make([]string, 0, len(seen))
-	for k := range seen {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-// WalkExpressions visits each expression in statement order, parent
-// before children. Repeated references count as separate uses.
-func (f *Func) WalkExpressions(visit func(Expr)) {
 	var walkE func(Expr)
 	var walkS func([]Stmt)
 	walkE = func(e Expr) {
 		if e == nil {
 			return
 		}
-		visit(e)
 		switch ex := e.(type) {
 		case *Call:
-
+			seen[ex.FuncName] = true
 			for _, a := range ex.Args {
 				walkE(a)
 			}
@@ -1365,12 +1348,6 @@ func (f *Func) WalkExpressions(visit func(Expr)) {
 		case *StructLit:
 			for _, fld := range ex.Fields {
 				walkE(fld.Val)
-			}
-		case *TupleGet:
-			walkE(ex.Base)
-		case *TupleLit:
-			for _, el := range ex.Elems {
-				walkE(el)
 			}
 		case *ArrayLit:
 			for _, el := range ex.Elems {
@@ -1538,6 +1515,12 @@ func (f *Func) WalkExpressions(visit func(Expr)) {
 		}
 	}
 	walkS(f.Body)
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Format dumps a concise human-readable summary of the MIR module.

@@ -20,12 +20,6 @@ func (g *compiler) put(x ir.Expr, out int) {
 	t := x.Type()
 	n := g.size(t)
 	switch v := x.(type) {
-	case *ir.ChanMake:
-		g.makeChannel(v, out)
-		return
-	case *ir.RecvExpr:
-		g.communicate(v.Channel, nil, out)
-		return
 	case *ir.Call:
 		g.invoke(v, out)
 		return
@@ -196,7 +190,7 @@ func (g *compiler) value(x ir.Expr) {
 	case *ir.ConstNull:
 		g.imm(a, 0)
 	case *ir.LocalGet:
-		g.getLocal(a, v.LocalID, t)
+		g.scalar(fp, g.local(v.LocalID), t)
 	case *ir.GlobalGet:
 		g.globalAddr(v.GlobalID)
 		g.scalar(a, 0, t)
@@ -239,9 +233,6 @@ func (g *compiler) value(x ir.Expr) {
 		g.reload(dst, q)
 		g.equalBytes()
 	case *ir.SliceLen:
-		if g.simpleOperand(v, a) {
-			return
-		}
 		if v.Slice.Type().Kind == ir.TypeArray {
 			g.addr(v.Slice)
 			g.imm(a, uint64(v.Slice.Type().ArrayLen))
@@ -250,21 +241,11 @@ func (g *compiler) value(x ir.Expr) {
 		g.addr(v.Slice)
 		g.load(a, a, 8, 8, false)
 	case *ir.SlicePtr:
-		if l, ok := v.Slice.(*ir.LocalGet); ok && isSlice(l.Ty) {
-			g.localWord(a, l.LocalID, 0)
-			return
-		}
 		g.addr(v.Slice)
 		if v.Slice.Type().Kind != ir.TypeArray {
 			g.load(a, a, 0, 8, false)
 		}
-	case *ir.Call, *ir.TryExpr, *ir.RecvExpr, *ir.ChanMake:
-		if call, ok := x.(*ir.Call); ok && !call.IsExtern {
-			if fn := g.functions[call.FuncName]; fn != nil && fn.block.regResult {
-				g.invoke(call, 0)
-				return
-			}
-		}
+	case *ir.Call, *ir.TryExpr:
 		off := g.tempValue(x)
 		g.scalar(fp, off, t)
 	case *ir.Cast:
@@ -329,7 +310,7 @@ func (g *compiler) value(x ir.Expr) {
 func (g *compiler) addr(x ir.Expr) {
 	switch v := x.(type) {
 	case *ir.LocalGet:
-		g.localAddress(a, v.LocalID)
+		g.lea(a, fp, g.local(v.LocalID))
 	case *ir.GlobalGet:
 		g.globalAddr(v.GlobalID)
 	case *ir.FieldGet:
@@ -449,24 +430,6 @@ func (g *compiler) bounds(base ir.Expr) (ptr, length int, elem ir.Type) {
 	return
 }
 func (g *compiler) indexAddr(base, index ir.Expr, elided bool) ir.Type {
-	if l, ok := base.(*ir.LocalGet); ok && isSlice(l.Ty) && g.simpleOperand(index, a) {
-		if !elided {
-			g.localWord(b, l.LocalID, 8)
-			g.cmp(a, b)
-			g.branch(aboveEq, &g.trap)
-		}
-		elem := ir.TyU8
-		if l.Ty.Elem != nil {
-			elem = *l.Ty.Elem
-		}
-		if stride := g.size(elem); stride != 1 {
-			g.imm(b, uint64(stride))
-			g.mul(a, b)
-		}
-		g.localWord(b, l.LocalID, 0)
-		g.add(a, b)
-		return elem
-	}
 	ptr, n, el := g.bounds(base)
 	g.value(index)
 	if !elided || base.Type().Kind == ir.TypePtr {
@@ -607,16 +570,8 @@ type objectExtent struct {
 func (g *compiler) extent(x ir.Expr) (objectExtent, bool) {
 	switch v := x.(type) {
 	case *ir.LocalGet:
-		if n, ok := g.fn.extents[v.LocalID]; ok {
-			return n, true
-		}
-		// A reference parameter guarantees one object of its declared
-		// type. Casts may narrow permissions or change the stride, but
-		// raw pointer parameters still have no proven length.
-		param := g.fn.fn.LocalByID(v.LocalID)
-		if param.IsParam && param.Type.Kind == ir.TypeRef && param.Type.Elem != nil {
-			return objectExtent{bytes: g.size(*param.Type.Elem), mutable: param.Type.Mutable}, true
-		}
+		n, ok := g.fn.extents[v.LocalID]
+		return n, ok
 	case *ir.Unary:
 		if v.Op == "&" || v.Op == "&mut" {
 			n := objectExtent{bytes: g.size(v.Operand.Type()), mutable: v.Op == "&mut"}

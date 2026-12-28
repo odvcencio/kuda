@@ -2,7 +2,7 @@
 
 > **Identity**: **Kuda** (`δ&` — *Delta Andromedae* in the M31 constellation), built with the `kuda` CLI over `.kd` source files — honoring Bell Labs / Lucent Technologies' Plan 9, Phil Winterbottom's **Alef** & **`acid`**, Inferno's **Limbo**, and Ken Thompson's **`8c`/`8a`** (see [`WHY_KUDA.md`](WHY_KUDA.md)).
 
-This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `30,880 B` GTSV3 blob, `1,295` states, `350` symbols, `GLR=0`, `0` external scanner tokens; clean-break Swift/Go `v0.10.0` surface with Go-style capitalization visibility, Swift `"""..."""` multi-line strings, Go grouped `import/const/var/let (...)`, and Go-style ASI), static type and Plan 9 capability system (`frontend/`, `ir/types.go`, `ir/mir.go`), build receipts (`ir/receipt.go`), scientific & legacy libraries (`std/sci/`, `std/decimal/`, `legacy/`), `.kdm` markup ([`KUDA_MARKUP.md`](KUDA_MARKUP.md)), permanent boundary invariants ([`ARCHITECTURE_INVARIANTS.md`](ARCHITECTURE_INVARIANTS.md), `KD7001`–`KD7004`), and four compilation targets (`c23`, `gopkg`, `wasm32`, `js`). External module dependencies resolve directly from published releases (`github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0`).
+This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `32,572 B` GTSV3 blob, `1,343` states, `359` symbols, `GLR=0`, `0` external scanner tokens; clean-break Swift/Go surface introduced in `v0.10.0`, current toolchain **`v0.12.0`**, with Go-style capitalization visibility, Swift `"""..."""` multi-line strings, Go grouped `import/const/var/let (...)`, and Go-style ASI), static type and Plan 9 capability system (`frontend/`, `ir/types.go`, `ir/mir.go`), build receipts (`ir/receipt.go`), embedded pure-Kuda modules (`stdlib/`, `x/`), `.kdm` markup ([`KUDA_MARKUP.md`](KUDA_MARKUP.md)), permanent boundary invariants ([`ARCHITECTURE_INVARIANTS.md`](ARCHITECTURE_INVARIANTS.md), `KD7001`–`KD7004`), and six compilation targets (`bin`, `native`, `gopkg`, `wasm32`, `js`, `ptx`). External module dependencies resolve directly from published releases (`github.com/odvcencio/gotreesitter v1.0.0-rc.4`, `github.com/odvcencio/cells v0.5.0`, and `m31labs.dev/mdpp v0.6.3`).
 
 ---
 
@@ -173,12 +173,12 @@ ranges keep their built-in iteration rules.
 
 ### 3.1 Built-in Types & Sizes
 
-| Category | Surface Syntax | 64-bit (`c23`/`gopkg`) | 32-bit (`wasm32`) | Notes |
+| Category | Surface Syntax | 64-bit (`bin`/`native`/`gopkg`) | 32-bit (`wasm32`) | Notes |
 |---|---|---:|---:|---|
 | Unit & Bool | `void`, `bool` | `0 B`, `1 B` | `0 B`, `1 B` | `bool` is strictly `0` or `1` |
 | Native Integers | `u8..u64`, `i8..i64`, `usize`, `isize` | `1..8 B` (`usize=8`) | `1..8 B` (`usize=4`) | Checked/explicit casts via `as` |
 | Endian Wire Integers | `u16le`, `u32le`, `u64le`, `i16le..i64le`, `u16be..i64be` | `2..8 B` | `2..8 B` | Authoritative wire byte order in `@wire` structs |
-| Floating-Point & Decimal | `f32`, `f64`, `Dec128` (`std/decimal`) | `4 B`, `8 B`, `16 B` | `4 B`, `8 B`, `16 B` | `Dec128` = exact scaled 128-bit fixed-point (`COMP-3` compatible) |
+| Floating-Point & Decimal | `f32`, `f64`, `Dec128` (`std.decimal`) | `4 B`, `8 B`, `16 B` | `4 B`, `8 B`, `16 B` | `Dec128` = exact scaled 128-bit fixed-point (`COMP-3` compatible) |
 | Physical Units | `Duration`, `Bytes`, `Money` | `8 B` | `8 B` | Nominal types preventing raw-scalar unit mixups |
 | `simd128` Values | `vec4f`, `vec4i`, `vec16u8`, `mat4f` | `16 B` (`mat4f=64 B`) | `16 B` (`mat4f=64 B`) | 16-byte aligned; lowers to WASM `v128` & C23 GNU vectors / AVX2 |
 | Slices & Strings | `str`, `[]T`, `[]mut T` | `16 B` (`{ptr, len}`) | `8 B` (`{ptr, len}`) | Never reallocate implicitly; `[]mut T` lowers to `T * restrict` |
@@ -336,6 +336,11 @@ index safe, including when the parent is itself a slice.
 
 For a fixed array `a: [N]T`, `a.len` is `N` as a `usize`. An expression
 such as `rows[next()].len` calls `next()` once and checks the row index.
+
+The self-hosted compiler `kudac` accepts `[]` as the initializer for a
+zero-length fixed array `a: [0]T`. The full view `a[..]` is an empty slice.
+Both lengths are zero, so neither has a valid index. The legacy stage-0
+C emitter still produces an excess initializer for `let a: [0]u8 = []`.
 
 Strings use UTF-8 byte offsets. For example, `"Aλ🎹".len` is 7 and
 `str.index_of("Aλ🎹", "🎹")` returns 3. A missing match returns `-1` as
@@ -1168,24 +1173,20 @@ enum TxState : u8 {
 - **Zero-Alloc Synthesized Helpers (`frontend/`, `check/`)**: `<E>_initial() -> <E>`, `<E>_state_count() -> u32`, `<E>_is_terminal(s: <E>) -> bool`, `<E>_can_transition(from, to) -> bool`, and `<E>_transition(from, to) -> !<E>` (`Fail(1)` / `EPERM` on illegal edge). Live C23 `TxState` + `ConnState` test: **`896 B` static ELF**, **`allocates: null`**.
 - **Canonical Metadata & Formal Verification (`verify/fsm.go`)**: Encodes `fsm(initial=...;terminal=...;edges=...)` on `ir.EnumDef.Derives`. `VerifyFSM`/`VerifyFSMs` checks BFS reachability, dead-end freedom, non-absorbing terminals, Tarjan-SCC livelock trap detection (`TrapSCCs`), and `ExploreModel` + `CheckLiveness` (`FairnessStrong`), exporting TLC-ready `.tla`/`.cfg` (`EmitFSMTLA`), CST-validated Lean 4 `.lean` (`EmitFSMLean`, `0` errors), and Mermaid `stateDiagram-v2` (`EmitFSMMermaid`).
 
-For Eos-over-Kuda (`dsl/eos/`, `19/19` real `.eos` corpus, 6 unified targets) and TurboQuant (`std/turboquant` + `x/turboquant.kd`), see [`EOS_AND_TURBOQUANT.md`](EOS_AND_TURBOQUANT.md) and `examples/{fsm_tx.kd,score.eos}`.
+For MLL directory inspection, see the [native compiler guide](NATIVE.md#inspect-a-model-directory).
 
 ---
 
-## 6. Scientific Computing, Autodiff, Legacy Porting & Self-Hosting (`std/sci`, `std/decimal`, `legacy`, `dsl/arbiter`, `selfhost`)
+## 6. Scientific Computing, Embedded Modules & Self-Hosting (`stdlib/`, `x/`, `selfhost/`)
 
-Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, legacy migration, and self-hosting as first-class systems workloads:
+Kuda (`δ&`) keeps its runtime libraries as pure-Kuda embedded modules under `stdlib/*.kd` (`16` `std.*` modules) and `x/*.kd` (`7` `x.*` modules) — see [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md).
 
-- **`std/sci/` (Zero-GC Strided Tensors, BLAS/Quantized Kernels, `@grad` MIR Autodiff & `/gpu` ML)**:
-  - `ViewND`: Unified N-dimensional strided views supporting both **Row-Major (C/ML, 0-based)** and **Column-Major (Fortran/LAPACK, 1-based)** layouts with `O(1)` zero-copy `Transpose`, `Slice`, and `Broadcast`.
-  - Native `ftlc -O3` AVX2 FMA + `CGO_ENABLED=0` Plan 9 `.s` kernels: cache-blocked `SGEMM`/`DGEMM`, `Q8_0` block-32 quantized LLM matrix-vector multiply, iterative Radix-2 `FFT`, Cholesky `LL^T` positive-definite solver, and splittable deterministic `Philox4x32-10` / `PCG64` RNGs.
-  - **Dual-Mode Autodiff & `@grad` MIR Transform (`std/sci/grad_mir.go`, `frontend/grad_lower.go`)**: Library `Dual<f64>` + Arena Reverse `Tape`, plus built-in `@grad` synthesis emitting zero-alloc `<name>_grad` `ir.Func`s out of the box (`allocates: null` in `ftlc --facts`, **`5,965 B`** freestanding `wasm32`, `0` imports, `12` exports, `max_fd_err = 7.754e-09`, `max_native_vs_wasm_err = 2.842e-14`).
-  - **Unified `/gpu` ML Compute (`std/sci/gpu_ml.go`)**: `Q8_0` MatVec & tiled `SGEMM` over `std/gfx3d`'s `FrameGraph` + `MockGPU` (WGSL `naga`, SPIR-V `spirv-val`, MSL, and Elio WebGL2 Gather).
-- **`std/decimal/` & `legacy/` (`kuda port cobol` / `kuda port fortran`)**:
-  - `Dec128`: Exact scaled 128-bit decimal arithmetic with `RoundTrunc`, `RoundHalfUp`, and `RoundHalfEven`, explicit `OnSizeError` overflow checks, and IBM BCD `COMP-3` packed-decimal & zoned `DISPLAY`/EBCDIC `@wire` codecs.
-  - Enterprise COBOL (`EVALUATE`, `PERFORM THRU`/`VARYING`/`TIMES`, `OCCURS` 1-based bounds, `ROUNDED ON SIZE ERROR`) & Fortran 90/95 (`MODULE`/`CONTAINS`, assumed-shape `DIMENSION(:)`, 1-based slices, strided `DO`, `WHERE`/`ELSEWHERE`) via standalone `gotreesitter/grammars/{cobol,fortran}`, emitting `.port-receipt.json` with `gotreesitter/grammars/lean`-validated Lean 4 conservation/bounds theorems and `1,050–1,200/1,200` differential oracle PASS.
-- **`dsl/arbiter/`**: Real `.arb` governed-outcomes DSL lowering to pure Kuda `ir.Module` (`2,688 B` native `7.68 ns/eval`, `3.368 ns/op` GoPkg `.s`, `1,212–2,261 B` `wasm32`, TLA+ quiescence & Lean 4 contradiction-freedom; see [`ARBITER_DSL.md`](ARBITER_DSL.md)).
-- **`selfhost/`**: `5,005`-LOC Kuda compiler written in Kuda (`compiler.kd`) reaching Stage 2 == Stage 3 cryptographic fixed point (see [`SELF_HOSTING.md`](SELF_HOSTING.md)).
+> **Retired Go packages (`v0.12.0`)**: The pre-`v0.12.0` Go packages (`std/sci`, `std/decimal`, `std/gfx3d`, `std/web`, `std/turboquant`, `std/netplay`, `std/task`, `legacy/`, `dsl/arbiter/`, `dsl/eos/`, `devserver/`, `scene3d/`) were removed in the `v0.12.0` Spartan Go cut (`#140`). Full-stack web/HTTP/WS/SSE, `.kdm` serving, KDB, and application-layer Scene3D live in [`https://github.com/odvcencio/shimu`](https://github.com/odvcencio/shimu); DeltaDB lives in [`https://github.com/odvcencio/deltadb`](https://github.com/odvcencio/deltadb).
+
+- **`stdlib/sci.kd` & `x/turboquant.kd`**: Pure-Kuda scientific math, float remainder helpers, and TurboQuant quantization primitives (`L2NormSqF32`, `FwhtInplaceF32`, 2/3/4-bit packing, QJL dot product, ADC scoring), paired with pure-Kuda CUDA PTX generators in `scripts/ptx_*.kd` ([`NATIVE.md`](NATIVE.md#generate-cuda-decode-kernels)).
+- **`stdlib/decimal.kd`**: Exact scaled 128-bit fixed-point decimal arithmetic (`Dec128`) with explicit overflow handling.
+- **`x/web.kd` & `x/scene3d.kd`**: Pure-Kuda HTTP/1.1, WebSocket, SSE, signed-token, GSXM mailbox, and 3D scene pass/KSCN wire descriptors consumed directly by standalone apps and [`odvcencio/shimu`](https://github.com/odvcencio/shimu).
+- **`selfhost/`**: `4,997`-LOC Kuda compiler written in Kuda (`selfhost/compiler.kd`, `170,417 B`) reaching Stage 2 == Stage 3 cryptographic fixed point (see [`SELF_HOSTING.md`](SELF_HOSTING.md)).
 
 ---
 
@@ -1194,7 +1195,7 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 [Testing and profiling](PROFILING.md) covers named benchmarks, `@bench`, `@performance`, `@realtime`, coverage, CPU profiles, allocation counters and regression checks. A named benchmark is a private entry. Its optional `&mut Bench` handle supplies the calibrated iteration count `N` and the methods `ResetTimer()`, `StopTimer()` and `Consume(value)`.
 
 ```text
-.kd Source ──► grammar/kuda.bin (24.5 KiB, GLR=0, taproot/walk + overlay)
+.kd Source ──► grammar/kuda.bin (32,572 B, 1,343 states, 359 symbols, GLR=0)
                  │
                  ▼
             frontend/ (sema + uses + @wire layout + 2-tier Sig/Body Merkle)
@@ -1202,9 +1203,11 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
                  ▼
             ir.Module (Frozen Typed MIR + Target DCE)
                  ├──► emit/c23       ──► #line C23 ──► ftlc -std=gnu23 -O3 --facts ──► Static ELF / cellrun
+                 ├──► emit/native    ──► Direct machine code (8 OS/CPU pairs, zero C/Go SDK)
                  ├──► emit/gopkg     ──► CGO_ENABLED=0 Go pkg (NOSPLIT Plan 9 .s + -race purego twin)
                  ├──► emit/wasm32    ──► Direct freestanding .wasm (+ simd128, 0 WASI/libc/TinyGo)
                  ├──► emit/js        ──► Micro-ES2022 (<1.5 KB nav loader + Plan 9 Fid /dom & /gpu slab)
+                 ├──► emit/ptx       ──► CUDA PTX kernels
                  └──► emit/c23parser ──► Stage-2 zero-alloc C23 batch CST parser (100% ccore parity)
 ```
 
@@ -1213,24 +1216,22 @@ Kuda (`δ&`) treats scientific computing, ML kernels, governed decision DSLs, le
 | `kuda new <name> [--template=cli\|cell\|web\|sci\|scene3d]` / `kuda init` | Scaffolds flat Go-style `kuda.toml`, `main.kd` (`app.kdm` for `web`), and `.gitignore` (see [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md)) |
 | `kuda doctor [--json]` | Probes `go`, `ftlc`, `zig`, `clang`, `gcc`, `cells` (Landlock/Seccomp), Vulkan, `glslangValidator`, `spirv-val`, `naga`, `node`, `hypha`, embedded `stdlib` and `x`, and available native cross-targets |
 | `kuda doc <file-or-dir> [--format=md\|json]` | Emits structured API documentation (doc comments, exported capitalized `func`s, `uses`, `@wire`, `@derive`, `cap`, `verify`) |
-| `kuda build [--target=bin\|gopkg\|wasm32\|js] [--platform=os/arch\|all] [--cc=auto\|ftlc\|zig\|clang\|gcc\|portable] [--runtime=fibers] [--attest] [-o out] <path>` | Compiles a `.kd` file or `kuda.toml` package (6 C23 platforms or 9 zero-C portable targets, emitting `SHA256SUMS`), verifies `@assert_fact`, writes artifact + `.kdreceipt.json`; `--runtime=fibers` links the cooperative 10k-fiber scheduler; `--attest` adds deterministic SLSA v1.0 `.slsa.json` + CycloneDX 1.5 `.cdx.json` (see [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md), [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda build [--target=bin\|native\|gopkg\|wasm32\|js\|ptx] [--platform=os/arch\|all] [--cc=auto\|native\|ftlc\|zig\|clang\|gcc\|portable] [--attest] [-o out] <path>` | Compiles a `.kd` file, `kuda.toml` package, or `[workspace]` (6 C23 platforms, 8 direct native platforms, or 9 zero-C portable targets, emitting `SHA256SUMS`), verifies `@assert_fact`, writes artifact + `.kdreceipt.json`; `--attest` adds deterministic SLSA v1.0 `.slsa.json` + CycloneDX 1.5 `.cdx.json` (see [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md), [`NATIVE.md`](NATIVE.md), [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda verify-receipt <artifact> <file.slsa.json> [--sbom <file.cdx.json>] [--json]` | Offline SHA-256 SLSA v1.0 provenance verification, optional CycloneDX 1.5 SBOM check, and auto-detected hardening audit (`AuditBinaryAuto`: `ELF64`, `Mach-O 64`, `PE32+`, `WASM32`, or `JS`) |
 | `kuda run <path>` | Compiles native static ELF via `ftlc -O3` and executes immediately |
 | `kuda cell-run <file.kd>` | Compiles static ELF and executes inside hardened Tier-1 `cells` namespace/Landlock/Seccomp sandbox |
 | `kuda check <dir>` / `kuda test <dir>` | Sub-millisecond `gotreesitter/overlay` Merkle incremental check & reverse-DAG affected-test runner |
-| `kuda web-build <file.kd\|file.kdm> [--verify] [-o distDir]` | Emits zero-`node_modules`, zero-TinyGo hybrid web+3D bundle (`.kd`) or zero-VDOM `.kdm` bundle (`0 B` client JS on static pages, `< 2 KiB` `@island` `.wasm`, Nonce CSP, `sha384-` SRI; `--verify` seals `.kdmproof.json`; see [`WEB_AND_GFX3D.md`](WEB_AND_GFX3D.md), [`KUDA_MARKUP.md`](KUDA_MARKUP.md)) |
-| `kuda dev\|serve <file.kdm\|dir> [--addr host:port] [--no-verify]` | Live `.kdm` HTTP/SSE server (`devserver/`) with per-request Nonce CSP L3, `/_kuda/proof.json`, `/webmcp.json`, hot reload (`dev`), and fail-closed `409 Conflict` / `KD6008` overlay (see [`KUDA_MARKUP.md`](KUDA_MARKUP.md)) |
-| `kuda scene-render [--backend=auto\|vulkan\|browser\|mock] [-o frame.ppm]` | Renders standalone `scene3d` (`0` `std/web` dependency) directly on native GPU (Vulkan 1.3 SPIR-V / Metal MSL, `CGO_ENABLED=0`, zero WebView) or emits its browser WebGPU/WebGL2 bundle |
+| `kuda web-build [--scene3d] [--verify] [-o distDir] <project\|file.kd\|file.kdm>` | Emits freestanding `scene_frame` WASM + ES module bundle (`--scene3d`) or zero-VDOM `.kdm` bundle (`0 B` client JS on static pages, `< 2 KiB` `@island` `.wasm`, Nonce CSP, `sha384-` SRI; `--verify` seals `.kdmproof.json`; for live HTTP/SSE serving see [`odvcencio/shimu`](https://github.com/odvcencio/shimu); see [`WEB_AND_GFX3D.md`](WEB_AND_GFX3D.md), [`KUDA_MARKUP.md`](KUDA_MARKUP.md)) |
 | `kuda verify [--emit-tla <dir>] [--emit-lean <dir>] <file.kd\|file.kdm>` | Runs Tier 1 static contracts + `rfork` attenuation + `VerifyConcurrency` deadlock + `VerifyResourceBudgets` + `VerifyFSMs` + Tier 2 `memfs`/`simclock` model checker (`.kd`), or `.kdm` reactive DAG (`KD6007`) + BFS safety + Tarjan-SCC `FairnessWeak` liveness (`KD6008`) + TLA+/Lean 4 export + `.kdmproof.json` (see [`VERIFICATION.md`](VERIFICATION.md), [`KUDA_MARKUP.md`](KUDA_MARKUP.md), [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md)) |
-| `kuda eos <verify\|compile> <file.eos> [--vram-budget N] [--out-dir dir] [--json]` | Verifies shapes/quant/MoE/VRAM + Lean 4 theorems, or compiles `.eos` across PTX `sm_120`, Metal 4 MSL, Vulkan 1.3 SPIR-V, WGSL, Elio Gather, native ELF/GoPkg, WASM32, and `.mll.receipt.json` (see [`EOS_AND_TURBOQUANT.md`](EOS_AND_TURBOQUANT.md)) |
-| `kuda arb <compile\|verify\|eval> <file.arb>` | Compiles `.arb` policies to native/gopkg/wasm32 or proves TLA+ quiescence & Lean 4 contradiction-freedom (see [`ARBITER_DSL.md`](ARBITER_DSL.md)) |
+| `kudac mll-dir < model.mll` | Lists the MLL section directory as JSON from a bounded prefix on standard input. The payload is unverified. |
 | `kuda bootstrap [--json] [--keep-dir <dir>]` | Runs Stage 0->1->2->3 self-hosting cryptographic fixed-point check + novel `.kd` compile (see [`SELF_HOSTING.md`](SELF_HOSTING.md)) |
-| `kuda port cobol\|fortran <src>` | Generates idiomatic `.kd`, `.port-receipt.json` hazard map + Lean 4 conservation proofs, and differential oracle |
 | `kuda fmt <file.kd\|file.kdm>` / `kuda explain <file.kd>` | Zero-knob canonical formatter; transparent `@derive`, `@wire` byte-offset, and sandbox-policy expansion |
-| `kuda explain-error <KDxxxx>` (`--all`, `--json`) | Prints machine-readable `KDxxxx` diagnostic docs, valid good/bad examples, and remediation (**`100`** emitted codes incl. `KD2050` unused import, `KD2701`–`KD2703`, `KD3006`–`KD3007`, `KD4401`, `KD5010`–`KD5011`, `KD6000`–`KD6008`, `KD7001`–`KD7004`, and `KD7010`–`KD7014`; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda explain-error <KDxxxx>` (`--all`, `--json`) | Prints machine-readable `KDxxxx` diagnostic docs, valid good/bad examples, and remediation (**`155`** catalog entries; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda lsp` / `kuda acid <file.kd:line>` | Blob-driven LSP 3.17 server (`.kd` + `.kdm` live `KD6007`/`KD6008` proof squiggles & hover, `editors/{vscode,neovim,zed}`) + `< 50 µs` Plan 9 `/acid` structural & capability query |
-| `kuda mcp [--workspace <dir>]` | Zero-dep MCP `2025-03-26` JSON-RPC 2.0 stdio server (newline & `Content-Length`, **22 tools** incl. `kuda_audit`, `kuda_miri`, `kuda_abi`, `kuda_fix`, `kuda_lint`, `kuda_kdm_verify`, `kuda_k8s_emit`, and `kuda_eos_verify`, **25 resources** including `16` `kuda://stdlib/*` and `7` `kuda://x/*`, **4 prompts**; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
+| `kuda mcp [--workspace <dir>]` | Zero-dep MCP `2025-03-26` JSON-RPC 2.0 stdio server (newline & `Content-Length`, **21 tools** incl. `kuda_api`, `kuda_doc`, `kuda_audit`, `kuda_miri`, `kuda_abi`, `kuda_fix`, `kuda_lint`, `kuda_kdm_verify`, `kuda_k8s_emit`, and `kuda_benchmark`, **26 resources** including `16` `kuda://stdlib/*`, `7` `kuda://x/*`, `kuda://api`, `kuda://diagnostics`, and `kuda://spec`, **3 prompts**; see [`TOOLING_AND_ENTERPRISE.md`](TOOLING_AND_ENTERPRISE.md)) |
 | `kuda emit-c23-parser [-o dir]` | Emits standalone zero-alloc C23 batch CST parser from `kuda.bin` tables + runs parity check |
+
+*(Note: `kuda dev`, `kuda serve`, `kuda scene-render`, `kuda arb`, `kuda eos`, and `kuda port` were removed in `v0.12.0` `#140`.)*
 
 ---
 

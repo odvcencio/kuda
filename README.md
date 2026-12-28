@@ -8,142 +8,138 @@
 
 # Kuda (`δ&` — *Delta Andromedae*)
 
-Kuda is a Plan 9-flavoured, zero-GC systems, web, 3D, scientific, and formal-verification language. Source files use the `.kd` extension, multi-file projects use `kuda.toml` (with content-addressed `.kuda/cache/`), and **one Typed MIR (`ir/`)** feeds five execution backends (plus CUDA PTX) and a **Stage-3 self-hosted compiler written in Kuda itself (`selfhost/compiler.kd`)**:
+Kuda is a Plan 9-flavoured, zero-GC systems language with explicit capabilities, deterministic memory, formal verification, and direct native compilation. Source files use `.kd` (and `.kdm` for zero-VDOM markup), projects use `kuda.toml`, and **one Typed MIR (`ir/`)** drives every execution backend alongside a **pure-Kuda compiler and native toolchain in `kudac/`**.
+
+> Companion stack: for full-stack web apps, HTTP/WebSocket/SSE servers, KDB, DeltaDB integration, and WebGPU Scene3D, see **[Shimu](https://github.com/odvcencio/shimu)**. For ACID SQL, RESP3, and vector storage, see **[DeltaDB](https://github.com/odvcencio/deltadb)**.
+
+## One Typed MIR, Six Backends
 
 | Target | Package | Output |
 | --- | --- | --- |
-| `c23` | `emit/c23` | Portable GNU23 C across **`ftlc`, `zig cc`, `clang`, `gcc`** (`6` native targets: `linux`/`darwin`/`windows` × `amd64`/`arm64`), tiny static ELFs (`1,280 B` `hello_cell.kd`), opt-in zero-alloc Alef concurrency + lock-free atomics/cancel/deadline `alt`/`mmap_ro`/disk budget, and Tier-1 `cells` sandboxing (`cellrun/`). |
-| `portable` | `emit/portable` | Zero-C `CGO_ENABLED=0` cross-platform builder (**`9/9` targets**: Linux, macOS, Windows, `freebsd/amd64`, `plan9/amd64`, `wasip1/wasm`, `~100 ms` each, byte-for-byte reproducible). |
-| `gopkg` | `emit/gopkg` | `CGO_ENABLED=0` dual-mode Go package: `NOSPLIT` Plan 9 `.s` wrapping `ftlc -O3` AVX2 code for pure leaves + pure-Go MIR twin (including native goroutine/`sync.WaitGroup`/`select` Alef concurrency) for `-race` and universal cross-builds. |
-| `wasm32` | `emit/wasm32` | Freestanding `wasm32` + `simd128` module with no WASI, TinyGo, or libc (`1,089 B` island, `1,212 B`–`2,261 B` Arbiter policies). |
-| `js` | `emit/js` | Zero hand-written `.js` files — minified `@target(js)` MIR ES2022 split runtime: core `boot.js` (`8,161 B` raw / `3,787 B` gz-9) + lazy-loaded KGPU v2 `gpu.js` (`10,989 B` raw / `4,607 B` gz-9), Plan 9 `Fid` capability bridge (`/nav`, `/dom`, `/gpu`) with runtime sink guards and attenuation. |
-| `ptx` | `emit/ptx` | CUDA PTX compute kernel emitter (`sm_90`/`sm_120`) for parallel loops, reductions, `bfloat16`, `argmax`, fast `exp2`/`exp`, and warp `top-k`. |
+| `bin` | `emit/c23` | Portable GNU23 C across **`ftlc`, `zig cc`, `clang`, `gcc`** (Linux, macOS, Windows × `amd64`/`arm64`). Tiny static ELFs (`1,280 B` `hello_cell.kd`), `--profile freestanding` zero-libc ELFs (`704 B` `ftlc`), default zero-alloc M:N work-stealing fibers (`--runtime=fibers`, Linux `epoll` + `eventfd` netpoller), and Tier-1 `cells` sandboxing (`cellrun/`). |
+| `native` | `emit/native` | Direct in-memory machine code emitter — **zero Go, C, assembler, linker, or SDK required**. Emits ELF64 (Linux, FreeBSD), Mach-O 64 (macOS, ad-hoc signed), and PE32+ console (Windows) for `amd64` and `arm64`, audited before saving or running. |
+| `gopkg` | `emit/gopkg` | `CGO_ENABLED=0` dual-mode Go package: `NOSPLIT` Plan 9 `.s` wrapping AVX2 native leaves plus a pure-Go MIR twin (including goroutine/`sync.WaitGroup`/`select` concurrency) for `-race` and universal cross-builds. |
+| `wasm32` | `emit/wasm32` | Freestanding `wasm32` + `simd128` module with no WASI, TinyGo, or libc required. |
+| `js` | `emit/js` | Zero hand-written `.js` files — minified `@target(js)` MIR ES2022 runtime (`boot.js` + lazy-loaded KGPU v2 `gpu.js`) with Plan 9 `Fid` capability bridges (`/nav`, `/dom`, `/gpu`), sink guards, and attenuation. |
+| `ptx` | `emit/ptx` | CUDA PTX compute kernel emitter (`--march=sm_80` / `sm_90` / `sm_120`) for parallel loops, reductions, `bfloat16`, `argmax`, fast `exp2`/`exp`, and warp `top-k`. |
 
-## Core Pillars
+For zero-C Go-only cross-builds, `kuda build --cc=portable` (`emit/portable`) also targets 9 OS/arch pairs including `freebsd/amd64`, `plan9/amd64`, and `wasip1/wasm`.
 
-- **Language Primitives, Types Without Lifetimes & Packages (`grammar/`, `frontend/`, `ir/`, `verify/`, `emit/c23`, `pkg/`, `stdlib/`, `x/`)**: Strictly `GLR=0` grammar (`30,880 B`, `1,295` states, `350` symbols, `0` conflicts) with **clean-break Swift/Go syntax** (`func`, unified `.` paths & enums, pure Go capitalization visibility with uppercase exports & zero visibility keyword, Swift `"""..."""` multi-line dedented strings, Go grouped `import/const/var/let (...)`, `let`/`var` auto-zero-init with Go-style ASI newlines, `guard ... else`, `??`, `.Variant`, `@soa struct`, `for i, b in data`, `par for`, zero-alloc `"{expr}"` string interpolation, `str`/`[]u8` dot methods, `func main() !`, `#!/usr/bin/env -S kuda run` scripting, and `KD2050` unused-import hygiene), static **`trait`s + bounded generics + coherent `@specialize` + `@law` Lean 4 trait obligations + `@equiv_to` kernel equivalence verifier (`frontend/laws.go`)**, **`linear` resource handles with deterministic LIFO `drop`** (zero `'a` lifetimes), **unboxed `T ! (A | B)` error unions with `?` widening**, **`const` generics**, **`@unit` SI dimensional algebra**, **`@wire @bits(N)` bitfields** + `validate_view`, **`@step(hz, rollback)`**, **`[CONST]T` arrays**, **receiver methods** (`&T` / `&mut T` / `T`), **native `alt timeout(dur)`**, `@fsm`/`@transition` (`KD2701`–`KD2703`), `@grad` autodiff, `@requires`/`@ensures`, `cap` schemas, `vec4f`/`vec4i` SIMD, OS/FS/IO/clock/rand/str-slice, **default-on safe Typed MIR optimization (`--no-mir-opt` opt-out, `--opt-dce`, `--proof-opt`) with live `CheckElided` bounds/div-zero elision in C23 & WASM32**, **`--profile freestanding` zero-libc ELFs (`704 B` `ftlc`) + `--runtime=fibers` uncolored 10k-fiber scheduler (`8,704 B` zero-alloc)**, **polyglot ABI headers (`--emit-abi=c,ts,py,lean`)**, **`kuda.lock` v2 capability firewall (`kuda audit`, `KD4305`/`KD4306`) + Ed25519 and hybrid `ed25519+wots-sha256` `.kdmod` archives (`kuda mod pack|verify`, `pkg/hybrid_sig.go`)**, proof-aware function-level CAS (`pkg/cas.go`), `[workspace]` builds, flat Go-style packages (`internal/` `KD5004`, `KD5005`), and [16 core `std.*` modules and 7 application `x.*` modules](docs/PACKAGES_AND_STDLIB.md).
-- **Eos-over-Kuda & TurboQuant (`dsl/eos/`, `std/turboquant/`, `x/turboquant.kd`)**: `19/19` real `.eos` corpus compiled from ONE `ir.Module` to **6 targets** (CUDA PTX `sm_90`/`sm_120`, Metal 4 MSL, Vulkan 1.3 SPIR-V `spirv-val`, WebGPU WGSL `naga` + Elio Gather, `ftlc -O3` `4,416 B` `zero_alloc`, `CGO_ENABLED=0` GoPkg AVX2 `613 ns` Q8 / `575 ns` Q4, `2,364 B` WASM32) with explicit `PlacementStrictDevice` vs `PlacementAllowHostFallback`, analytic `8/16/24 GiB` consumer-GPU KV budgets, VRAM proofs, `@grad` LoRA (`1.74e-11`), `13` CST-valid Lean 4 theorems, and `.mll.receipt.json`; first-class TurboQuant (`arXiv 2504.19874`) `1..8`-bit Lloyd-Max + FWHT + 1-bit QJL (`2.5-bit` `1.88x` lower RMSE, `KVCachePage` `7.31x` compression / `0.9959` cosine, `94.6 ns/op` `0` allocs) with zero-alloc **`22 B` `TQ\x00\x01` wire header** (`std/turboquant/wire_tq.go`).
-- **Kuda Markup (`.kdm`, `kdm/`, `devserver/`)**: Sleek, zero-VDOM, compile-time-safe successor to JSX/TSX with file-based multi-route sites (`layout.kdm`, `index.kdm`, `products/[id].kdm`, `404.kdm`), progressive CSRF `@action` + `<Form>`, `<Slot />`, `<Link prefetch transition>`, `<CanvasBoard />`, `@if`/`@for key`/`@match`, typed `@click`/`@input`/`@submit`, hash-scoped `@layer` `<style>`, compile-time OWASP/A11y checks (`KD6000`–`KD6008`), `0 B` client JS/WASM on static pages (`4.839 ns/op`), and `866–1,297 B` freestanding WASM32 `@island` components hydrated by `kdm_hydrate.min.js` (`1,391 B` raw / `897 B` gz, zero `innerHTML`, `AuditJS` `0` findings) — **mathematically verifiable** via `@invariant`, `@eventually`, `@fair`, and `@requires`/`@ensures(old(...))` (reactive DAG `KD6007`, exhaustive BFS safety `KD6008`, Tarjan-SCC liveness, TLC-ready TLA+, CST-validated Lean 4, and `.kdmproof.json` bound to `sha384-` WASM SRI).
-- **Concurrency, Atomics & Host Resource Budgets (`frontend/`, `verify/`, `emit/{c23,portable,gopkg}`)**: Compile-time `par` data-race freedom (`KD3007`), `@budget(arena, threads, disk_write)` (`KD3006` + fail-closed `err=28` `ENOSPC` disk-write cap), hardware lock-free `atomic.*`, `cancel.token()`, `alt` `timeout(dur)` (`15.09 ms`), zero-copy `fs.mmap_ro`/`munmap`, `os.cpu_count()`, `mem.rss_bytes()`, and static deadlock-freedom + call-graph peak arena/thread/leak verification (`verify/concurrency.go`).
-- **Multi-Platform Builds & Multi-Arch Auditing (`emit/c23/cross.go`, `emit/portable/`, `attest/`)**: Two-tier builds — native C23 (`--platform=all`, 6 targets via `ftlc`/`zig cc`/`clang`/`gcc`) and zero-C `portable-go` (`--cc=portable`, 9 targets incl. `freebsd/amd64`, `plan9/amd64`, `wasip1/wasm`) — emitting `SHA256SUMS` + SLSA v1.0 / CycloneDX 1.5 verified by `AuditBinaryAuto` (ELF64, Mach-O 64, PE32+ DEP/ASLR, WASM32).
-- **Self-Hosting (`selfhost/`, `kudac/`)**: `4,974`-LOC Kuda compiler written in Kuda (`selfhost/compiler.kd`) natively compiling `@fsm` enums, OS/FS/string CLI apps, `defer`, `arena`, units/`const` folding, and `@requires` guards — Stage-2 == Stage-3 cryptographic fixed point (`stage2.c == stage3.c` `308,458 B`, `stage2 == stage3` `140,096 B` static ELF, `82/82` zero-alloc), compiling a real `@fsm` + grep CLI to a `5,952 B` zero-alloc static ELF! Plus the modular **Stage-1 pure-Kuda compiler CLI in `kudac/`** (`gtsv3`, `ast`, `sema`, `ir`, `lower`, `pkg`, `emit_c23`, `emit_wasm32`, `emit_abi`, `emit_gopkg`, `main` — `213,440 B` CLI ELF with mandatory `kd_trap` safety guards, `152/152` zero-alloc, `133/133` pure passes zero ambient syscalls, `126/126` CST parity, O(F+L) local indexing, `-2.23 MB` `.bss` compaction, **5-way parity** `kudac->{c23,wasm32,gopkg} == go_kuda` plus `_Static_assert` C23 `.h`).
-- **Standalone 3D Engine (`scene3d/`)**: Retained 3D scene engine with **zero `std/web` dependency** — renders directly on **native GPU** (`CGO_ENABLED=0` Vulkan 1.3 SPIR-V on Linux with zero browser/WebView, Apple Metal MSL on macOS) **and in the browser** (WebGPU WGSL / WebGL2 GLSL 300 es + Elio gather over freestanding `wasm32+simd128` Plan 9 `/gpu` streams).
-- **Web, GPU HAL & Scientific/ML (`std/web`, `std/gfx3d`, `std/sci`)**: Zero-`node_modules` XSS-safe SSR + Signals + `@island` + `/webmcp.json`; Selena/Elio `std140`/`std430`/Metal shaders, 6-rule WebGL2 Gather, and `FrameGraph` buffer aliasing; zero-GC `ViewND` tensors, AVX2 `SGEMM`/`DGEMM`/`Q8_0`/FFT/Cholesky/`Philox4x32`, compile-time **`@grad` MIR reverse-mode autodiff** (`0` allocs, `< 1e-7` vs FD across `ftlc` and `wasm32`), and unified `/gpu` ML compute.
-- **Arbiter-over-Kuda DSL (`dsl/arbiter/`)**: Compiles real `.arb` governance policies directly to Kuda `ir.Module` (`3.37 ns/op` `gopkg` AVX2, `7.68 ns/eval` native `2,688 B`, `1.2–2.3 KiB` `wasm32`, `256/256` bit-identical parity) with TLA+ quiescence & Lean 4 contradiction-freedom proofs — zero bespoke bytecode VM.
-- **Enterprise Tooling, Verification, `kuda lint`, LSP 3.17 & MCP (`lint/`, `lsp/`, `editors/`, `mcp/`, `attest/`, `verify/`, `frontend/diag_catalog.go`)**: Deterministic simulation testing (`kuda test --sim`, `kdv1_` replay, `KD8004`), Typed MIR UB interpreter (`kuda miri`, `KD8001`/`KD8002`, fail-closed `MemStore`), static constant-time verifier (auto-gated in `build`/`run` and `kuda verify --constant-time`, interprocedural/global/memory `KD4401`), structured `kuda fix` AutoFix guidance, code-quality linter (`KD7010`–`KD7014`) + **4 mechanical Watch-Out guards (`KD7001`–`KD7004`, `kuda lint --arch`, `130+` files clean)**; LSP 3.17 server with Swift/Go `func`/`.`/`guard`/`??`/`.Variant`/`trait`/`impl`/`linear`/`T ! E`/`[CONST]T`/methods/`alt timeout`/`.kdm` proof hover + VS Code/Neovim/Zed configs; zero-dep MCP `2025-03-26` stdio server (**`22` tools** incl. `kuda_audit`, `kuda_miri`, `kuda_abi`, `kuda_fix`, `kuda_lint`, `kuda_kdm_verify`, `kuda_k8s_emit`, `kuda_eos_verify`, **`25` resources** including `16` `kuda://stdlib/*` and `7` `kuda://x/*`, `4` prompts); SLSA v1.0 + CycloneDX 1.5 + reproducible builds; **`155` `KDxxxx` diagnostic catalog** (incl. `KD2050` unused import) + `473k+` zero-crash native Go fuzz execs.
-- **Enterprise Legacy Porting & Formal Verification (`std/decimal`, `legacy/`, `verify/`)**: Exact `Dec128`/IBM `COMP-3`/EBCDIC records, COBOL (`EVALUATE`, `PERFORM THRU/VARYING`, `OCCURS`, `ROUNDED ON SIZE ERROR`) & Fortran 90/95 (`MODULE`, assumed-shape slices, strided `DO`, `WHERE`) porting with `1,000+` differential oracle verification and Lean 4 monetary/bounds theorems sealed into `.port-receipt.json`; static interval/diff-logic discharger + TLA+ BFS/Tarjan-SCC + Lean 4 `.lean` export.
+## Architecture & Highlights
 
-## Quickstart (Multi-Platform CLI + Concurrency + Full-Stack Live Web)
+- **Clean-Break Swift/Go Syntax & Types Without Lifetimes (`grammar/`, `frontend/`, `ir/`)**: Strictly `GLR=0` grammar (`grammar/kuda.bin`: `32,572 B`, `1,343` states, `359` symbols, `0` external tokens, `glr_conflicts=0`). Features `func`, Go capitalization exports (no visibility keyword), Swift `"""..."""` dedented multiline strings, grouped `import`/`const`/`var`/`let (...)`, Go-style ASI, `guard ... else`, `errdefer`, `??`, `.Variant`, `@soa struct`, `for i, b in data`, `par for`, zero-alloc `"{expr}"` interpolation, `i128`/`u128` + `mul_hi`/`mul_wide`, `const` generics with arithmetic array dimensions, portable SIMD `Vec<T, N>`/`Mask<N>`, zero-alloc closures, fused iterators, tuple destructuring, static `trait`s + `@law` / `@equiv_to`, `linear` handles with LIFO `drop`, typed `T ! E` error unions, `@unit` dimensional algebra, `@wire @bits(N)` bitfields, `@fsm`/`@transition`, `@grad` autodiff, `@realtime` call-graph verification, and typed Plan 9 `capability` interfaces with linear generational `Grant` handles.
+- **Pure-Kuda Compiler, Direct Native & Entity-Native CRDT Merge (`kudac/`, `selfhost/`)**: `24` pure-Kuda units (`24,401` LOC) in `kudac/` provide a self-hosting compiler and native CLI (`doc`, `fmt`, `lint`, `verify`, `test_runner`, `lsp`, `mcp`, `pkg`, `mll-dir`), direct machine-code emission (`emit_native.kd`, `native_{image,machine,number}.kd` supporting Linux ELF64 host I/O and v0.11 native features including wide integers, tuples, typed errors, SIMD, closures, iterators, and grants), and **entity-native CRDT merge** (`kudac/entity.kd`: `entity list`, `entity diff`, `merge`, `merge-driver` with `--allow-cap-widening`). Alongside it, `selfhost/compiler.kd` (`4,997` LOC) demonstrates Stage-2 == Stage-3 cryptographic fixed-point self-hosting.
+- **Pure-Kuda Repo Tooling (`build.kd`, `scripts/*.kd`)**: Zero Makefiles and zero shell scripts anywhere in the repository. Task running (`build.kd`), policy gating (`scripts/check_policy.kd`), zero-Go DDC bootstrapping (`scripts/bootstrap_zero_go.kd`), release packaging (`scripts/release_native.kd`, `scripts/release_zero_go_tarball.kd`), PTX generators, and native verification suites are all written in pure KudaScript. New Go code is frozen (zero new `.go` files, `go_added <= go_deleted`; see [`AGENTS.md`](AGENTS.md)).
+- **Packages, Embedded Libraries & Go-Style / Smart Private Dependencies (`pkg/`, `stdlib/`, `x/`)**: Flat Go-style packages with symlink-proof `internal/` enforcement (`KD5004`/`KD5005`), content-addressed `.kuda/cache/`, capability allowlists (`KD4202`), and `[workspace]` builds. Includes **`16` embedded `std.*` modules** (`collections`, `core`, `crypto`, `decimal`, `json`, `math`, `math3d`, `path`, `plan9`, `pqc`, `sci`, `sort`, `task`, `text`, `time`, `wire`) and **`7` embedded `x.*` modules** (`media`, `netplay`, `scene3d`, `slides`, `textlayout`, `turboquant`, `web`). For external packages, Kuda adopts Go-style versioned dependencies in `kuda.toml` (e.g. `shimu = "github.com/odvcencio/shimu@v0.1.0"`), `[replace]` / `$KUDA_REPLACE` local overrides, and smart private module handling (`private = true`, `[modules].private`, `$KUDA_PRIVATE` / `$GOPRIVATE`, SSH or ephemeral HTTPS bearer tokens, `0700` isolated `private/` storage under `$KUDA_MOD_CACHE`, fail-closed `KD5014`), fetched with [`scripts/kuda_get.kd`](scripts/kuda_get.kd) (see [`docs/PACKAGES_AND_STDLIB.md`](docs/PACKAGES_AND_STDLIB.md)).
+- **Kuda Markup (`.kdm`, `kdm/`)**: Zero-VDOM, compile-time-safe UI markup with composable `.kdm`/`.kd` imports, typed prop checks (`KD6010`), scoped CSS, opt-in `@stream component` zero-alloc 2 KiB coalescing chunked SSR, `@embed_bytes` / `@embed_str`, OWASP/A11y checks (`KD6000`–`KD6010`), `0 B` client JS on static pages, freestanding WASM32 `@island` components, and formal verification (`@invariant`, `@eventually`, `@fair`, Tarjan-SCC liveness, TLA+/Lean 4 export, `.kdmproof.json`).
+- **Concurrency, Safety, Verification & Supply Chain (`verify/`, `lint/`, `attest/`, `cellrun/`, `k8s/`)**: Default M:N work-stealing fibers (`--runtime=fibers`) with opt-in Linux `epoll` + `eventfd` netpoller, `par for` data-race freedom (`KD3007`), `@budget` resource caps (`KD3006`), deterministic simulation (`kuda test --sim`), Typed MIR UB interpreter (`kuda miri`), static constant-time verification (`KD4401`), loop-fusion verification (`verify/fusion.go`), `kuda.lock` capability-diff firewall (`kuda audit`), Ed25519/hybrid `.kdmod` archives (`kuda mod pack|verify`), `kuda k8s emit`, Tier-1 `cells v0.5.0` sandboxing (`kuda cell-run`), SLSA v1.0 / CycloneDX 1.5 attestation (`kuda verify-receipt`), and `155` documented `KDxxxx` diagnostics.
+- **API Docs, Markdown++, Profiling, LSP & MCP (`internal/apidoc`, `internal/mdppdoc`, `lsp/`, `mcp/`, `editors/`)**: Offline embedded `kuda api` reference, GoDoc-style cross-file `kuda doc` (`--short`, `[Symbol]` links), `kuda highlight` tree-sitter HTML/JSON spans, first-class Markdown++ (`@mdpp`, `@mdpp_file`, `kuda md`), `kuda test --bench` + `kuda pprof`, `kuda lint` (`KD7001`–`KD7014`), `kuda fix`, LSP 3.17 (`editors/{vscode,neovim,zed}`), and zero-dependency MCP `2025-03-26` stdio server (`21` tools, `26` resources, `3` prompts).
 
-The [Linux distribution](docs/NATIVE.md) ships two static executables for
-amd64 or arm64. Use `kuda` for full builds and `kudac` for the smaller
-Kuda-written compiler. Rebuild `kudac` with the included CLI and no external
-toolchain.
+## Ecosystem
+
+- **[Shimu](https://github.com/odvcencio/shimu)** — Full-stack web framework built on Kuda: HTTP/1.1, WebSocket, SSE, KDB, DeltaDB integration, and WebGPU Scene3D.
+- **[DeltaDB](https://github.com/odvcencio/deltadb)** — ACID SQL, RESP3, and vector storage engine.
+
+## Quickstart
+
+From a Linux release archive ([`docs/NATIVE.md`](docs/NATIVE.md)), run directly with no Go or C toolchain installed:
 
 ```sh
+sha256sum -c SHA256SUMS
 ./bin/kuda run --target=native examples/hello_cell.kd
 ./bin/kuda build --target=native --platform=all --attest -o apps/ examples/hello_cell.kd
 ./bin/kuda bootstrap --emit-kudac | ./bin/kuda build --target=native -o ./rebuilt-kudac -
 cmp bin/kudac ./rebuilt-kudac
 ```
 
-Use the following commands for a source installation and the hosted targets.
+From source (requires Go `1.26.11+`; optional `ftlc`, `zig`, `clang`, `gcc`, `node`, `naga`, `libvulkan.so.1`):
 
-```bash
+```sh
 go install github.com/odvcencio/kuda/cmd/kuda@latest
 
-# Build & run a real zero-alloc grep CLI or shebang script written in pure Kuda
-kuda build --no-cache examples/kdgrep -o kdgrep
-./kdgrep "Checkout" examples/verified_checkout.kdm
-kuda run examples/wc_script.kd examples/wc_script.kd    # #!/usr/bin/env -S kuda run + func main() !
-kuda run --runtime=fibers examples/concurrent_pipeline.kd
+# Or build from this checkout using pure KudaScript
+kuda run build.kd -- build
+./dist/kuda doctor
 
-# Cross-compile to 6 native platforms (ftlc + zig cc) with SHA256SUMS, SLSA v1.0 & CycloneDX SBOM
-kuda build examples/kdgrep --platform=all --attest -o dist/kdgrep
-# Or zero-C portable builds to 9 targets (incl. freebsd/amd64, plan9/amd64, wasip1/wasm)
-kuda build examples/kdgrep --cc=portable --platform=darwin/arm64,plan9/amd64,wasip1/wasm -o dist/p
+# Run native Kuda programs, scripts, and workspaces
+./dist/kuda run --target=native examples/hello_cell.kd
+./dist/kuda run --target=native examples/workspace_demo
+./dist/kuda run --target=native examples/wc_script.kd -- README.md
+./dist/kuda run examples/systems_showcase.kd
 
-# Check, formally verify (deadlock-freedom + budgets + @fsm), and run lock-free concurrent Kuda
-kuda verify examples/concurrent_pipeline.kd && kuda run examples/concurrent_pipeline.kd
-kuda verify examples/fsm_tx.kd --mermaid-out dist/mmd && kuda run examples/fsm_tx.kd
-kuda run examples/phase14_maturity.kd                  # [CONST]T, &T/&mut T methods, alt timeout(15ms)
-kuda run examples/systems_showcase.kd                  # traits, linear LIFO drop, T!E, const generics, @bits, @step
-kuda lint --arch . && kuda audit examples/kdgrep       # Watch-Out guards + capability-diff firewall
+# Offline API docs, cross-file GoDoc, verification, and Watch-Out lints
+./dist/kuda api std.collections
+./dist/kuda doc examples/workspace_demo
+./dist/kuda verify examples/concurrent_pipeline.kd
+./dist/kuda lint --arch . && ./dist/kuda audit examples/kdgrep
 
-# Verify VRAM/Lean 4 proofs & 6-target compile an Eos inference pipeline (PTX/MSL/SPIR-V/WGSL/C23/GoPkg/WASM32)
-kuda eos verify examples/score.eos --lean-out dist/score.lean
-kuda eos compile examples/score.eos --out-dir dist/score_out
-
-# Launch the zero-node_modules multi-route full-stack .kdm dev server (CSRF @action, SSE, Nonce CSP L3)
-kuda dev examples/fullstack_kdm
+# Pure-Kuda native compiler tools (MLL inspection & entity-native CRDT merge)
+./bin/kudac mll-dir < model.mll
+./bin/kudac entity list examples/hello_cell.kd
+./bin/kudac merge --base base.kd ours.kd theirs.kd -o merged.kd
 ```
 
 ## CLI Subcommands
 
-[Run a benchmark and inspect a Kuda source profile](docs/PROFILING.md) with `kuda test --bench` and `kuda pprof`.
+Run `kuda help` for all flags. Flags are accepted before or after positional paths; guest arguments follow `--`.
 
-```bash
-make build                                                   # builds dist/kuda (CGO_ENABLED=0)
-./dist/kuda doctor                                           # probe go, ftlc, cells, Vulkan, naga, node, hypha, stdlib
-./dist/kuda new my_app --template=web                        # scaffold verified .kdm web app (or cli|cell|sci|scene3d)
-./dist/kuda init --template=cli                              # initialize kuda.toml in current directory
-./dist/kuda check examples/kdgrep                            # check multi-file project (uses .kuda/cache/)
-./dist/kuda run examples/workspace_demo                      # compile & execute multi-file project natively
-./dist/kuda doc examples/workspace_demo/math.kd              # render Markdown or --format=json API docs
-./dist/kuda cell-run examples/hello_cell.kd --cap9p --diff-opt
-./dist/kuda scene-render --backend=vulkan -o dist/out.ppm    # direct CGO_ENABLED=0 native Vulkan 1.3 render
-./dist/kuda run examples/primitives_showcase.kd             # @grad, contracts, rfork/p9, SIMD, units, ?T, arena
-./dist/kuda check examples/app.kdm                           # .kdm zero-XSS, A11y & capability check (diags=0)
-./dist/kuda fmt --check examples/app.kdm                     # canonical .kdm formatter check
-./dist/kuda web-build examples/app.kdm -o dist/kdm_web       # 0 B client JS + 866 B Counter.wasm + CSP/SRI
-./dist/kuda verify examples/verified_checkout.kdm            # DAG + BFS + Tarjan liveness + TLA+/Lean 4 + .kdmproof.json
-./dist/kuda web-build examples/verified_checkout.kdm --verify -o dist/checkout_web
-./dist/kuda dev examples/verified_checkout.kdm               # live SSE hot-reload dev server + KD6008 overlay
-./dist/kuda serve examples/verified_checkout.kdm             # fail-closed production HTTP server
-./dist/kuda web-build examples/web_3d_app.kd -o dist/web3d   # HTML + nav_loader + bridge + wasm + WGSL/GLSL/MSL
-./dist/kuda build --target=gopkg -o dist/gopkg_kernel examples/gopkg_kernel.kd
-./dist/kuda verify --emit-tla dist/tla --emit-lean dist/lean examples/verify_wal.kd
-./dist/kuda arb verify policy.arb --emit-tla dist/tla --emit-lean dist/lean
-./dist/kuda arb compile policy.arb --out-dir dist/arb
-./dist/kuda bootstrap                                        # Stage-1->2->3 self-hosting fixed-point verification
-./dist/kuda port cobol --verify ledger.cob -o dist/ledger
-./dist/kuda build --target=bin --attest -o dist/hello examples/hello_cell.kd
-./dist/kuda verify-receipt dist/hello dist/hello.slsa.json --sbom dist/hello.cdx.json
-./dist/kuda explain-error KD3001                             # or --all / --json
-./dist/kuda lsp --root .                                     # LSP 3.17 server (editors/{vscode,neovim,zed})
-./dist/kuda mcp --workspace .                                # zero-dep MCP 2025-03-26 stdio server
-./dist/kuda emit-c23-parser -o dist/c23parser
-./dist/kuda help
+```sh
+kuda new my_app --template=cli                 # cli | cell | web | sci | scene3d (or --script)
+kuda init --template=cli                       # initialize kuda.toml in current directory
+kuda doctor [--json]                           # probe toolchains, cells, Vulkan, naga, node, stdlib, x
+kuda api [topic|std.mod|x.mod|search <q>]      # offline embedded API & language reference
+kuda doc [--format=md|mdpp|html|json] <path>   # GoDoc-style cross-file API docs
+kuda build [--target=bin|native|gopkg|wasm32|js|ptx] [--platform=all] [--attest] -o out <path>
+kuda run [--target=bin|native] [--durable] [--no-cache] <file.kd|-|dir> [-- args...]
+kuda eval -e [--uses /io/stdout:wo] '<expr>'   # cached capability-safe one-liner
+kuda resume [--journal dir] [--inspect] <id>   # replay or inspect a durable run journal
+kuda cell-run <file.kd>                        # run inside Tier-1 cells sandbox
+kuda check [--locked] [--opt] <file|dir>       # incremental check for .kd, .kdm, or [workspace]
+kuda lint [--strict] [--arch] [path...]        # KD7010-KD7014 + Watch-Out guards KD7001-KD7004
+kuda lock [dir|kuda.toml]                      # generate deterministic kuda.lock
+kuda audit [--strict] [dir]                    # capability-diff supply-chain firewall (KD4305/KD4306)
+kuda mod <pack|verify> <dir|file.kdmod>        # Ed25519-signed build-script-free .kdmod archives
+kuda k8s emit <file.kd|dir>                    # least-privilege Kubernetes/CellPool YAML manifests
+kuda miri [--fn name] <file.kd>                # Typed MIR UB interpreter (KD8001/KD8002)
+kuda fix [--json] <file.kd>                    # structured AutoFix suggestions
+kuda test [--sim|--bench RE|--cover|--race]    # reverse-DAG tests, DST (KD8004), benchmarks
+kuda pprof [--top|--web|--list RE] FILE        # inspect CPU/memory Kuda source profiles
+kuda verify [--emit-tla dir] [--emit-lean dir] <file.kd|file.kdm>
+kuda web-build [--verify|--scene3d] -o dir <file.kdm|file.kd>
+kuda fmt [-w] [--check] <file.kd|file.kdm>     # canonical formatter
+kuda highlight [--html|--json] [file.kd|-]     # tree-sitter syntax highlighting
+kuda md <render|fmt|lint|parse|check-examples> [file.md|-]
+kuda explain [--line N] <file.kd>              # expand @derive, @wire, uses, sandbox policy
+kuda explain-error [--all] <KDxxxx>            # diagnostic catalog docs & examples
+kuda verify-receipt <artifact> <file.slsa.json> [--sbom file.cdx.json]
+kuda bootstrap [--emit-kudac|--json]           # Stage-1->2->3 fixed-point bootstrap / emit kudac
+kuda emit-c23-parser -o dir                    # Stage-2 C23 batch parser & CST parity
+kuda lsp --root .                              # LSP 3.17 server (editors/{vscode,neovim,zed})
+kuda mcp --workspace .                         # MCP 2025-03-26 stdio server
+kuda acid <file.kd:line>                       # inferred signature, uses, digest, callers
 ```
 
-Flags are accepted before or after positional paths. Guest program arguments follow `--`.
+## Repository Layout
 
-## Layout
+- `kudac/` — Pure-Kuda self-hosted compiler, direct native backend (`emit_native.kd`, `native_*.kd`), entity-native CRDT merge (`entity.kd`), and native CLI (`doc`, `fmt`, `lint`, `verify`, `test_runner`, `lsp`, `mcp`, `pkg`).
+- `build.kd`, `scripts/` — Pure-KudaScript task runner, policy check (`check_policy.kd`), zero-Go bootstrap/DDC, release packagers, PTX generators, and native verification suites.
+- `grammar/` — Canonical `GLR=0` `grammargen` grammar, embedded `kuda.bin` (`32,572 B`, `1,343` states, `359` symbols), and tree-sitter queries.
+- `ir/`, `frontend/`, `pkg/`, `stdlib/`, `x/` — Frozen Stage-0 Typed MIR, parser/checker/lowering, `kuda.toml` + `.kuda/cache/` + `kuda.lock`, `16` embedded `std.*` modules, and `7` embedded `x.*` modules.
+- `emit/` — Backends: `c23/`, `native/`, `portable/`, `gopkg/`, `wasm32/`, `js/`, `ptx/`, `abi/`, `c23parser/`.
+- `kdm/`, `verify/`, `lint/`, `check/`, `attest/`, `cellrun/`, `k8s/`, `lsp/`, `mcp/`, `editors/`, `slides/` — Markup compiler & verifier, formal verification, architectural guards, attestation, sandboxing, K8s manifests, editor/agent tooling.
+- `internal/` — Internal runtime/doc support (`apidoc/`, `embedded/`, `mathcall/`, `mdppdoc/`, `measure/`, `taskwire/`).
+- `selfhost/`, `bootstrap/`, `corpus/`, `parity/`, `bench/`, `examples/`, `cmd/kuda/` — Stage-3 self-host compiler, DDC helpers, multi-language CST corpus, cross-target parity tests, benchmarks, examples, and Stage-0 CLI.
+- `docs/`: [SPEC](docs/SPEC.md), [NATIVE](docs/NATIVE.md), [PACKAGES_AND_STDLIB](docs/PACKAGES_AND_STDLIB.md), [ARCHITECTURE_INVARIANTS](docs/ARCHITECTURE_INVARIANTS.md), [MULTIPLATFORM_AND_CONCURRENCY](docs/MULTIPLATFORM_AND_CONCURRENCY.md), [KUDA_MARKUP](docs/KUDA_MARKUP.md), [TOOLING_AND_ENTERPRISE](docs/TOOLING_AND_ENTERPRISE.md), [PROFILING](docs/PROFILING.md), [VERIFICATION](docs/VERIFICATION.md), [SELF_HOSTING](docs/SELF_HOSTING.md), [GO_INTEROP](docs/GO_INTEROP.md), [CELLS_RUNTIME](docs/CELLS_RUNTIME.md), [WHY_KUDA](docs/WHY_KUDA.md).
+- Governance: [AGENTS.md](AGENTS.md), [CLAUDE.md](CLAUDE.md), [CONTRIBUTING.md](CONTRIBUTING.md), [ROADMAP.md](ROADMAP.md), [BENCHMARKS.md](BENCHMARKS.md), [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), [LICENSE](LICENSE).
 
-- `grammar/`: GLR=0 `grammargen` grammar, embedded `kuda.bin` (`24,885 B`, `1,084` states, `292` symbols), and queries.
-- `ir/`, `frontend/`, `pkg/`, `stdlib/`, `x/`: frozen Typed MIR, parser/checker/generics/`@derive`/lowering, flat Go-style packages + `kuda.toml` + `.kuda/cache/` + hybrid `ed25519+wots-sha256` signatures, and 16 embedded `std.*` modules plus 7 `x.*` modules.
-- `emit/{c23,gopkg,wasm32,js,portable,c23parser}`, `cellrun/`, `selfhost/`, `kudac/`: 4 primary backends + zero-C 9-target portable builder, Stage-2 C23 batch parser, Tier-1 `cells` runner, Stage-3 self-hosted compiler, and Stage-1 pure-Kuda compiler CLI (`emit_{c23,wasm32,abi,gopkg}.kd`, `main.kd`).
-- `scene3d/`, `kdm/`, `devserver/`, `std/{web,gfx3d,decimal,sci}/`, `dsl/arbiter/`, `legacy/`, `verify/`, `check/`, `lsp/`, `mcp/`, `attest/`, `editors/`, `bench/scene3d/`, `cmd/kuda/`.
-- `docs/`: [SPEC](docs/SPEC.md), [ARCHITECTURE_INVARIANTS](docs/ARCHITECTURE_INVARIANTS.md), [MULTIPLATFORM_AND_CONCURRENCY](docs/MULTIPLATFORM_AND_CONCURRENCY.md), [EOS_AND_TURBOQUANT](docs/EOS_AND_TURBOQUANT.md), [KUDA_MARKUP](docs/KUDA_MARKUP.md), [TOOLING_AND_ENTERPRISE](docs/TOOLING_AND_ENTERPRISE.md), [WHY_KUDA](docs/WHY_KUDA.md), [WEB_AND_GFX3D](docs/WEB_AND_GFX3D.md), [GO_INTEROP](docs/GO_INTEROP.md), [GOSX_MIGRATION](docs/GOSX_MIGRATION.md), [CELLS_RUNTIME](docs/CELLS_RUNTIME.md), [VERIFICATION](docs/VERIFICATION.md), [SELF_HOSTING](docs/SELF_HOSTING.md), [ARBITER_DSL](docs/ARBITER_DSL.md), [PACKAGES_AND_STDLIB](docs/PACKAGES_AND_STDLIB.md).
-- Governance: [AGENTS.md](AGENTS.md), [ROADMAP.md](ROADMAP.md), [LICENSE](LICENSE), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md).
+## Standalone Install & Checks
 
-## Standalone Install
+Run `kuda run build.kd -- release` (or `scripts/release_native.kd`) from a clean Linux checkout to produce reproducible static `linux/amd64` and `linux/arm64` archives with `kuda`, `kudac`, embedded libraries, and runnable examples. See [`docs/NATIVE.md`](docs/NATIVE.md) for platform support and verification.
 
-Run `make release` from a clean Linux checkout to package the compiler,
-Kuda libraries and runnable examples. See [direct native builds](docs/NATIVE.md)
-for platform support, verification and current language coverage.
+Zero `replace` directives in `go.mod` — dependencies (`github.com/odvcencio/gotreesitter v1.0.0-rc.4`, `github.com/odvcencio/cells v0.5.0`, `m31labs.dev/mdpp v0.6.3`) resolve directly from their published versions.
 
-Zero `replace` directives — both `github.com/odvcencio/gotreesitter v1.0.0-rc.4` and `github.com/odvcencio/cells v0.5.0` resolve directly from GitHub:
-
-```bash
-go install github.com/odvcencio/kuda/cmd/kuda@latest
-```
-
-Optional corpus tests in `dsl/arbiter` look for `ARBITER_DIR` or `../arbiter`.
-
-## Checks
-
-```bash
-GOWORK=off go vet ./...
-GOWORK=off go test -race ./... -count=1
+```sh
+kuda run scripts/check_policy.kd -- origin/main
+kuda run build.kd -- vet
+kuda run build.kd -- test-race
 ```

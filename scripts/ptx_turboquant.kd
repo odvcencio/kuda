@@ -1,0 +1,623 @@
+// Device counterpart to x.turboquant for Eos's device-resident KV layout.
+// A block owns one vector (64 or 128 lanes). K uses 3/7 bits and a QJL
+// sign bit. V uses 4/8 bits. The immutable projection matrix is [head,d,j]
+// so adjacent lanes can read adjacent coefficients without reordering FMAs.
+pkg tq
+
+func line(s: str) uses /io/stdout:wo { println("{}", s) }
+
+func setup(query: bool) uses /io/stdout:wo {
+    if query {
+        line("""
+            .visible .entry kd_tq_prepare_q(
+                .param .u64 Q, .param .u64 ROT, .param .u64 QJL,
+                .param .u64 KP, .param .u64 KG, .param .u64 KS, .param .u64 MATRIX,
+                .param .u32 T, .param .u32 NQ, .param .u32 NK, .param .u32 D, .param .f32 SCALE)
+        """)
+    } else {
+        line("""
+            .visible .entry kd_tq_kv_append(
+                .param .u64 KMSE, .param .u64 SIGNS, .param .u64 KN, .param .u64 RN,
+                .param .u64 VP, .param .u64 VN, .param .u64 KEY, .param .u64 VAL,
+                .param .u64 KP, .param .u64 KG, .param .u64 KS, .param .u64 MATRIX,
+                .param .u64 VPERM, .param .u64 VG, .param .u64 VS, .param .u64 CK, .param .u64 CV,
+                .param .u32 POS, .param .u32 T, .param .u32 NK, .param .u32 D,
+                .param .u32 BITS, .param .u32 KSTR, .param .u32 SSTR, .param .u32 VSTR)
+        """)
+    }
+    line("""
+        .maxntid 128, 1, 1
+        {
+            .shared .align 16 .b32 a[128], b[128], codes[132], sums[4];
+            .reg .u32 %d, %n, %h, %nk, %t, %i, %lane, %warp, %w, %slot, %base, %stride;
+            .reg .u32 %idx, %mid, %step, %bits, %shift, %tmp, %word, %mask, %off;
+            .reg .u64 %src, %dst, %mat, %addr, %vec, %perm, %gather, %scatter;
+            .reg .u32 %a, %b, %c, %s, %ap, %bp, %cp, %sp, %p, %other, %iter, %r;
+            .reg .f32 %x, %y, %z, %scale, %sum, %norm, %inv, %lo, %hi, %dot;
+            .reg .f32 %m<8>, %u<8>;
+            .reg .pred %test, %first, %lead, %large;
+            mov.u32 %d, %tid.x;
+            mov.u32 %i, %ctaid.x;
+            ld.param.u32 %n, [D];
+            ld.param.u32 %t, [T];
+            ld.param.u32 %nk, [NK];
+            and.b32 %lane, %d, 31;
+            shr.u32 %warp, %d, 5;
+            setp.eq.u32 %lead, %lane, 0;
+            setp.eq.u32 %first, %d, 0;
+            setp.eq.u32 %large, %n, 128;
+            shl.b32 %off, %d, 2;
+            mov.u32 %a, a;
+            mov.u32 %b, b;
+            mov.u32 %c, codes;
+            mov.u32 %s, sums;
+            add.u32 %ap, %off, %a;
+            add.u32 %bp, %off, %b;
+            add.u32 %cp, %off, %c;
+            mad.lo.u32 %sp, %warp, 4, %s;
+            mad.lo.u32 %tmp, %i, %n, %d;
+            mul.wide.u32 %vec, %tmp, 4;
+            cvt.rn.f32.u32 %x, %n;
+            rsqrt.approx.f32 %scale, %x;
+    """)
+    if query {
+        line("""
+                ld.param.u32 %w, [NQ];
+                mul.lo.u32 %t, %t, %w;
+                rem.u32 %h, %i, %w;
+                div.u32 %w, %w, %nk;
+                div.u32 %h, %h, %w;
+        """)
+    } else {
+        line("""
+                mul.lo.u32 %t, %t, %nk;
+                rem.u32 %h, %i, %nk;
+                ld.param.u32 %slot, [POS];
+                mad.lo.u32 %slot, %slot, %nk, %i;
+        """)
+    }
+    line("""
+            setp.ge.u32 %test, %i, %t;
+            @%test ret;
+            mul.lo.u32 %base, %h, %n;
+            mad.lo.u32 %tmp, %base, %n, %d;
+            ld.param.u64 %mat, [MATRIX];
+            mad.wide.u32 %mat, %tmp, 4, %mat;
+            mad.lo.u32 %base, %base, 3, %d;
+    """)
+}
+
+func norm(out: str) uses /io/stdout:wo {
+    line("    mul.rn.f32 %sum, %x, %x;")
+    var lane: u32 = 16
+    while lane > 0 {
+        println("    shfl.sync.bfly.b32 %y, %sum, {}, 31, 0xffffffff;", lane)
+        line("    add.rn.f32 %sum, %sum, %y;")
+        lane = lane >> 1u32
+    }
+    line("""
+            @%lead st.shared.f32 [%sp], %sum;
+            bar.sync 0;
+            ld.shared.f32 %sum, [sums];
+            ld.shared.f32 %y, [sums+4];
+            add.rn.f32 %sum, %sum, %y;
+            @%large ld.shared.f32 %y, [sums+8];
+            @%large ld.shared.f32 %z, [sums+12];
+            @%large add.rn.f32 %sum, %sum, %y;
+            @%large add.rn.f32 %sum, %sum, %z;
+            sqrt.rn.f32 %norm, %sum;
+    """)
+    println("    ld.param.u64 %dst, [{}];", out)
+    line("""
+            mad.wide.u32 %dst, %slot, 4, %dst;
+            @%first st.global.f32 [%dst], %norm;
+    """)
+}
+
+// A permutation maps both the gather and scatter. The first five
+// butterfly stages stay in registers. Only the last one or two cross warps.
+func rotate(tag: str, perm: str, gather: str, scatter: str) uses /io/stdout:wo {
+    println("    ld.param.u64 %perm, [{}];", perm)
+    println("    ld.param.u64 %gather, [{}];", gather)
+    println("    ld.param.u64 %scatter, [{}];", scatter)
+    line("""
+            st.shared.f32 [%ap], %x;
+            mov.u32 %iter, %base;
+            mov.u32 %r, 3;
+    """)
+    println("ROUND_{}:", tag)
+    line("""
+            mad.wide.u32 %addr, %iter, 2, %perm;
+            ld.global.u16 %p, [%addr];
+            mad.wide.u32 %addr, %iter, 4, %gather;
+            ld.global.f32 %lo, [%addr];
+            mad.wide.u32 %addr, %iter, 4, %scatter;
+            ld.global.f32 %hi, [%addr];
+            mad.lo.u32 %p, %p, 4, %a;
+            bar.sync 0;
+            ld.shared.f32 %x, [%p];
+            mul.rn.f32 %x, %x, %lo;
+    """)
+    var step: u32 = 1
+    while step <= 64 {
+        if step == 64 { println("    @!%large bra SCALE_{};", tag) }
+        if step < 32 {
+            println("    shfl.sync.bfly.b32 %y, %x, {}, 31, 0xffffffff;", step)
+        } else {
+            println("    xor.b32 %other, %off, {};", step * 4)
+            line("""
+                    add.u32 %other, %other, %b;
+                    st.shared.f32 [%bp], %x;
+                    bar.sync 0;
+                    ld.shared.f32 %y, [%other];
+                    bar.sync 0;
+            """)
+        }
+        println("    and.b32 %tmp, %d, {};", step)
+        line("""
+                setp.eq.u32 %test, %tmp, 0;
+                @!%test neg.f32 %x, %x;
+                add.rn.f32 %x, %y, %x;
+        """)
+        step = step * 2
+    }
+    println("SCALE_{}:", tag)
+    line("""
+            mul.rn.f32 %x, %x, %scale;
+            mul.rn.f32 %x, %x, %hi;
+            st.shared.f32 [%p], %x;
+    """)
+    if tag == "INV" { line("    sub.u32 %iter, %iter, %n;") }
+    else { line("    add.u32 %iter, %iter, %n;") }
+    line("""
+            sub.u32 %r, %r, 1;
+            setp.ne.u32 %test, %r, 0;
+    """)
+    println("    @%test bra ROUND_{};", tag)
+    line("    bar.sync 0;")
+    line("    ld.shared.f32 %x, [%ap];")
+}
+
+func project() uses /io/stdout:wo {
+    line("""
+            mov.f32 %dot, 0f00000000;
+            mov.u32 %iter, 0;
+            mov.u32 %p, %a;
+            shl.b32 %stride, %n, 2;
+        QJL_LOOP:
+    """)
+    for j in 0..8 {
+        println("    ld.global.f32 %m{}, [%mat];", j)
+        line("    mad.wide.u32 %mat, %stride, 1, %mat;")
+        println("    ld.shared.f32 %u{}, [%p+{}];", j, j * 4)
+    }
+    for j in 0..8 {
+        println("    fma.rn.f32 %dot, %m{}, %u{}, %dot;", j, j)
+    }
+    line("""
+            add.u32 %p, %p, 32;
+            add.u32 %iter, %iter, 8;
+            setp.lt.u32 %test, %iter, %n;
+            @%test bra QJL_LOOP;
+    """)
+}
+
+func encode(key: bool, tag: str) uses /io/stdout:wo {
+    if key { line("    ld.param.u64 %src, [KEY];") }
+    else { line("    ld.param.u64 %src, [VAL];") }
+    line("    add.u64 %src, %src, %vec;")
+    line("    ld.global.f32 %x, [%src];")
+    if key { norm("KN") } else { norm("VN") }
+    line("""
+            mov.f32 %inv, 0f3f800000;
+            setp.gt.f32 %test, %norm, 0f2b8cbccc;
+            @%test rcp.rn.f32 %inv, %norm;
+            mul.rn.f32 %x, %x, %inv;
+    """)
+    if key { rotate("K", "KP", "KG", "KS") }
+    else { rotate("V", "VPERM", "VG", "VS") }
+    line("    ld.param.u32 %bits, [BITS];")
+    if key {
+        line("    sub.u32 %bits, %bits, 1;")
+        line("    ld.param.u64 %src, [CK];")
+        line("    ld.param.u32 %stride, [KSTR];")
+    } else {
+        line("    ld.param.u64 %src, [CV];")
+        line("    ld.param.u64 %dst, [VP];")
+        line("    ld.param.u32 %stride, [VSTR];")
+    }
+    line("""
+            mov.u32 %idx, 0;
+            mov.u32 %step, 1;
+            shl.b32 %step, %step, %bits;
+    """)
+    println("SEARCH_{}:", tag)
+    line("""
+            shr.u32 %step, %step, 1;
+            add.u32 %mid, %idx, %step;
+            mad.wide.u32 %addr, %mid, 4, %src;
+            ld.global.f32 %hi, [%addr];
+            sub.u64 %addr, %addr, 4;
+            ld.global.f32 %lo, [%addr];
+            add.rn.f32 %y, %lo, %hi;
+            mul.rn.f32 %y, %y, 0f3f000000;
+            setp.gt.f32 %test, %y, %x;
+            @!%test mov.u32 %idx, %mid;
+            setp.gt.u32 %test, %step, 1;
+    """)
+    println("    @%test bra SEARCH_{};", tag)
+    line("    st.shared.u32 [%cp], %idx;")
+    if key {
+        line("""
+                mad.wide.u32 %addr, %idx, 4, %src;
+                ld.global.f32 %y, [%addr];
+                sub.rn.f32 %x, %x, %y;
+                st.shared.f32 [%ap], %x;
+        """)
+        norm("RN")
+        line("    ld.param.u64 %dst, [KMSE];")
+    }
+    // Zero three extra indices so even the last byte can read four codes.
+    line("""
+            add.u32 %tmp, %n, %d;
+            mad.lo.u32 %tmp, %tmp, 4, %c;
+            setp.lt.u32 %test, %d, 3;
+            @%test st.shared.u32 [%tmp], 0;
+            bar.sync 0;
+            setp.ge.u32 %test, %d, %stride;
+    """)
+    println("    @%test bra DONE_{};", tag)
+    line("""
+            mad.wide.u32 %dst, %slot, %stride, %dst;
+            mad.wide.u32 %dst, %d, 1, %dst;
+            shl.b32 %tmp, %d, 3;
+            div.u32 %idx, %tmp, %bits;
+            mov.u32 %word, 0;
+            setp.ge.u32 %test, %idx, %n;
+    """)
+    println("    @%test bra STORE_{};", tag)
+    line("""
+            rem.u32 %shift, %tmp, %bits;
+            mad.lo.u32 %p, %idx, 4, %c;
+            ld.shared.u32 %word, [%p];
+            ld.shared.u32 %w, [%p+4];
+            shl.b32 %w, %w, %bits;
+            or.b32 %word, %word, %w;
+    """)
+    if key {
+        line("""
+                ld.shared.u32 %w, [%p+8];
+                add.u32 %tmp, %bits, %bits;
+                shl.b32 %w, %w, %tmp;
+                or.b32 %word, %word, %w;
+                ld.shared.u32 %w, [%p+12];
+                add.u32 %tmp, %tmp, %bits;
+                shl.b32 %w, %w, %tmp;
+                or.b32 %word, %word, %w;
+        """)
+    }
+    line("    shr.u32 %word, %word, %shift;")
+    println("STORE_{}:", tag)
+    line("    st.global.u8 [%dst], %word;")
+    println("DONE_{}:", tag)
+    if key {
+        project()
+        line("""
+                setp.ge.f32 %test, %dot, 0f00000000;
+                vote.sync.ballot.b32 %mask, %test, 0xffffffff;
+                ld.param.u64 %dst, [SIGNS];
+                ld.param.u32 %stride, [SSTR];
+                mad.wide.u32 %dst, %slot, %stride, %dst;
+                mad.wide.u32 %dst, %warp, 4, %dst;
+                @%lead st.global.u32 [%dst], %mask;
+                bar.sync 0;
+        """)
+    }
+}
+
+// Reduce exp(x), x <= 0, to a small base-two exponent. Keep the low
+// part of log2(e) in a second FMA for long contexts and large logit gaps.
+func exponential(dest: str) uses /io/stdout:wo {
+    line("""
+            mul.rn.f32 %z, %y, 0f3fb8aa3b;
+            cvt.rmi.f32.f32 %z, %z;
+            max.f32 %z, %z, 0fc2fc0000;
+            cvt.rzi.s32.f32 %tmp, %z;
+            add.s32 %tmp, %tmp, 127;
+            shl.b32 %tmp, %tmp, 23;
+            neg.f32 %z, %z;
+            fma.rn.f32 %z, %y, 0f3fb8aa3b, %z;
+            fma.rn.f32 %z, %y, 0f32a57060, %z;
+            ex2.approx.ftz.f32 %z, %z;
+            mov.b32 %y, %tmp;
+    """)
+    println("    mul.rn.f32 %{}, %y, %z;", dest)
+}
+
+// One query head per block. Four warps stripe a prompt, eight stripe a
+// single decode. Mix values in the rotated basis and invert only once.
+func attention() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_tq_attention(
+            .param .u64 ROT, .param .u64 QJL, .param .u64 KMSE, .param .u64 SIGNS,
+            .param .u64 KN, .param .u64 RN, .param .u64 VP, .param .u64 VN,
+            .param .u64 VPERM, .param .u64 VG, .param .u64 VS, .param .u64 CK, .param .u64 CV,
+            .param .u64 OUT, .param .u32 POS, .param .u32 T, .param .u32 NQ, .param .u32 NK,
+            .param .u32 D, .param .u32 BITS, .param .u32 KSTR, .param .u32 SSTR,
+            .param .u32 VSTR, .param .u32 WINDOW)
+        .maxntid 256, 1, 1
+        {
+            .shared .align 16 .f32 a[128], b[128], partial[1024], mx[8], den[8];
+            .reg .u32 %d, %n, %h, %nk, %nq, %t, %i, %lane, %warp, %warps, %end;
+            .reg .u32 %ks, %ss, %vs, %bits, %kb, %koff, %kshift, %voff, %vshift;
+            .reg .u32 %tmp, %off, %slot, %j, %word, %code, %sign, %base;
+            .reg .u64 %addr, %vec, %perm, %gather, %scatter, %qr, %qj, %keys, %signs;
+            .reg .u64 %kn, %rn, %vn, %vals, %ck, %cv, %kp, %sp, %vp;
+            .reg .u32 %a, %b, %ap, %bp, %p, %other, %iter, %r, %pp, %mp, %lp;
+            .reg .f32 %x, %y, %z, %scale, %lo, %hi, %q<4>, %s<4>, %o<4>;
+            .reg .f32 %mse, %qjl, %score, %m, %l, %alpha, %prob, %u, %v, %acc;
+            .reg .pred %test, %large, %lead;
+            mov.u32 %d, %tid.x;
+            mov.u32 %i, %ctaid.x;
+            mov.u32 %warps, %ntid.x;
+            shr.u32 %warps, %warps, 5;
+            shr.u32 %warp, %d, 5;
+            and.b32 %lane, %d, 31;
+            setp.eq.u32 %lead, %lane, 0;
+            ld.param.u32 %n, [D];
+            ld.param.u32 %nq, [NQ];
+            ld.param.u32 %nk, [NK];
+            ld.param.u32 %tmp, [T];
+            div.u32 %end, %i, %nq;
+            setp.ge.u32 %test, %end, %tmp;
+            @%test ret;
+            rem.u32 %h, %i, %nq;
+            div.u32 %tmp, %nq, %nk;
+            div.u32 %h, %h, %tmp;
+            ld.param.u32 %tmp, [POS];
+            add.u32 %end, %end, %tmp;
+            add.u32 %end, %end, 1;
+            ld.param.u32 %tmp, [WINDOW];
+            setp.gt.s32 %test, %tmp, 0;
+            selp.u32 %tmp, %tmp, %end, %test;
+            min.u32 %tmp, %tmp, %end;
+            sub.u32 %t, %end, %tmp;
+            add.u32 %t, %t, %warp;
+            ld.param.u64 %qr, [ROT];
+            ld.param.u64 %qj, [QJL];
+            ld.param.u64 %keys, [KMSE];
+            ld.param.u64 %signs, [SIGNS];
+            ld.param.u64 %kn, [KN];
+            ld.param.u64 %rn, [RN];
+            ld.param.u64 %vals, [VP];
+            ld.param.u64 %vn, [VN];
+            ld.param.u64 %ck, [CK];
+            ld.param.u64 %cv, [CV];
+            ld.param.u32 %ks, [KSTR];
+            ld.param.u32 %ss, [SSTR];
+            ld.param.u32 %vs, [VSTR];
+            ld.param.u32 %bits, [BITS];
+            sub.u32 %kb, %bits, 1;
+            mul.lo.u32 %tmp, %lane, %kb;
+            shr.u32 %koff, %tmp, 3;
+            and.b32 %kshift, %tmp, 7;
+            mul.lo.u32 %tmp, %lane, %bits;
+            shr.u32 %voff, %tmp, 3;
+            and.b32 %vshift, %tmp, 7;
+            setp.eq.u32 %large, %n, 128;
+            mul.wide.u32 %vec, %i, %n;
+            shl.b64 %vec, %vec, 2;
+            add.u64 %qr, %qr, %vec;
+            add.u64 %qj, %qj, %vec;
+            mad.wide.u32 %qr, %lane, 4, %qr;
+            mad.wide.u32 %qj, %lane, 4, %qj;
+            mov.f32 %m, 0ff149f2ca;
+            mov.f32 %l, 0f00000000;
+    """)
+    for j in 0..4 {
+        if j == 2 { line("    @!%large bra ATTEND;") }
+        println("    ld.global.f32 %q{}, [%qr+{}];", j, j * 128)
+        println("    ld.global.f32 %s{}, [%qj+{}];", j, j * 128)
+        println("    mov.f32 %o{}, 0f00000000;", j)
+    }
+    line("""
+        ATTEND:
+            setp.ge.u32 %test, %t, %end;
+            @%test bra MERGE;
+            mad.lo.u32 %slot, %t, %nk, %h;
+            mad.wide.u32 %kp, %slot, %ks, %keys;
+            mad.wide.u32 %kp, %koff, 1, %kp;
+            mad.wide.u32 %sp, %slot, %ss, %signs;
+            mad.wide.u32 %vp, %slot, %vs, %vals;
+            mad.wide.u32 %vp, %voff, 1, %vp;
+            mov.f32 %mse, 0f00000000;
+            mov.f32 %qjl, 0f00000000;
+    """)
+    for j in 0..4 {
+        if j == 2 { line("    @!%large bra SCORE;") }
+        // K slots have at least one zero pad byte for the upper bits.
+        line("""
+                ld.global.u8 %word, [%kp];
+                ld.global.u8 %tmp, [%kp+1];
+                mad.lo.u32 %word, %tmp, 256, %word;
+                bfe.u32 %code, %word, %kshift, %kb;
+                mad.wide.u32 %addr, %code, 4, %ck;
+                ld.global.f32 %x, [%addr];
+                mad.wide.u32 %kp, %kb, 4, %kp;
+        """)
+        println("    ld.global.u32 %word, [%sp+{}];", j * 4)
+        line("""
+                bfe.u32 %sign, %word, %lane, 1;
+                setp.ne.u32 %test, %sign, 0;
+                selp.f32 %y, 0f3f800000, 0fbf800000, %test;
+        """)
+        println("    fma.rn.f32 %mse, %q{}, %x, %mse;", j)
+        println("    fma.rn.f32 %qjl, %s{}, %y, %qjl;", j)
+    }
+    line("SCORE:")
+    var step: u32 = 16
+    while step != 0 {
+        println("    shfl.sync.bfly.b32 %x, %mse, {}, 31, 0xffffffff;", step)
+        println("    shfl.sync.bfly.b32 %y, %qjl, {}, 31, 0xffffffff;", step)
+        line("    add.rn.f32 %mse, %mse, %x;")
+        line("    add.rn.f32 %qjl, %qjl, %y;")
+        step = step >> 1u32
+    }
+    line("""
+            mad.wide.u32 %addr, %slot, 4, %rn;
+            ld.global.f32 %u, [%addr];
+            mad.wide.u32 %addr, %slot, 4, %kn;
+            ld.global.f32 %v, [%addr];
+            fma.rn.f32 %score, %u, %qjl, %mse;
+            mul.rn.f32 %score, %score, %v;
+            max.f32 %x, %m, %score;
+            sub.rn.f32 %y, %m, %x;
+            mov.f32 %m, %x;
+    """)
+    exponential("alpha")
+    line("""
+            setp.eq.f32 %test, %l, 0f00000000;
+            @%test mov.f32 %alpha, 0f00000000;
+            sub.rn.f32 %y, %score, %m;
+    """)
+    exponential("prob")
+    line("""
+            fma.rn.f32 %l, %l, %alpha, %prob;
+            mad.wide.u32 %addr, %slot, 4, %vn;
+            ld.global.f32 %x, [%addr];
+            mul.rn.f32 %prob, %prob, %x;
+    """)
+    for j in 0..4 {
+        if j == 2 { line("    @!%large bra ADVANCE;") }
+        line("""
+                ld.global.u8 %word, [%vp];
+                bfe.u32 %code, %word, %vshift, %bits;
+                mad.wide.u32 %addr, %code, 4, %cv;
+                ld.global.f32 %x, [%addr];
+                mad.wide.u32 %vp, %bits, 4, %vp;
+        """)
+        println("    mul.rn.f32 %y, %o{}, %alpha;", j)
+        println("    fma.rn.f32 %o{}, %prob, %x, %y;", j)
+    }
+    line("""
+        ADVANCE:
+            add.u32 %t, %t, %warps;
+            bra ATTEND;
+        MERGE:
+            mov.u32 %mp, mx;
+            mov.u32 %lp, den;
+            mov.u32 %pp, partial;
+            shl.b32 %j, %warp, 2;
+            add.u32 %p, %mp, %j;
+            @%lead st.shared.f32 [%p], %m;
+            add.u32 %p, %lp, %j;
+            @%lead st.shared.f32 [%p], %l;
+            mad.lo.u32 %j, %warp, 128, %lane;
+            mad.lo.u32 %p, %j, 4, %pp;
+    """)
+    for j in 0..4 {
+        if j == 2 { line("    @!%large bra SYNC;") }
+        println("    st.shared.f32 [%p+{}], %o{};", j * 128, j)
+    }
+    line("""
+        SYNC:
+            bar.sync 0;
+            setp.ge.u32 %test, %d, %n;
+            @%test ret;
+            mov.f32 %m, 0ff149f2ca;
+            mov.u32 %j, 0;
+        MAX:
+            mad.lo.u32 %p, %j, 4, %mp;
+            ld.shared.f32 %x, [%p];
+            max.f32 %m, %m, %x;
+            add.u32 %j, %j, 1;
+            setp.lt.u32 %test, %j, %warps;
+            @%test bra MAX;
+            shl.b32 %off, %d, 2;
+            add.u32 %pp, %pp, %off;
+            mov.f32 %l, 0f00000000;
+            mov.f32 %acc, 0f00000000;
+            mov.u32 %j, 0;
+        MIX:
+            mad.lo.u32 %p, %j, 4, %mp;
+            ld.shared.f32 %x, [%p];
+            mad.lo.u32 %p, %j, 4, %lp;
+            ld.shared.f32 %u, [%p];
+            mad.lo.u32 %p, %j, 512, %pp;
+            ld.shared.f32 %v, [%p];
+            sub.rn.f32 %y, %x, %m;
+    """)
+    exponential("prob")
+    line("""
+            fma.rn.f32 %l, %u, %prob, %l;
+            fma.rn.f32 %acc, %v, %prob, %acc;
+            add.u32 %j, %j, 1;
+            setp.lt.u32 %test, %j, %warps;
+            @%test bra MIX;
+            // A finite logit can still be far below the initial maximum.
+            // Match Eos's zero-output rule if every weight underflows.
+            ld.param.u64 %addr, [OUT];
+            add.u64 %addr, %addr, %vec;
+            mad.wide.u32 %addr, %d, 4, %addr;
+            setp.le.f32 %test, %l, 0f00000000;
+            @%test st.global.u32 [%addr], 0;
+            @%test ret;
+            rcp.rn.f32 %x, %l;
+            mul.rn.f32 %x, %acc, %x;
+            mov.u32 %a, a;
+            mov.u32 %b, b;
+            add.u32 %ap, %a, %off;
+            add.u32 %bp, %b, %off;
+            cvt.rn.f32.u32 %scale, %n;
+            rsqrt.approx.f32 %scale, %scale;
+            mad.lo.u32 %base, %h, 3, 2;
+            mad.lo.u32 %base, %base, %n, %d;
+    """)
+    rotate("INV", "VPERM", "VS", "VG")
+    line("""
+            ld.param.u64 %addr, [OUT];
+            add.u64 %addr, %addr, %vec;
+            mad.wide.u32 %addr, %d, 4, %addr;
+            st.global.f32 [%addr], %x;
+            ret;
+        }
+    """)
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    line(".version 6.4")
+    line(".target sm_75")
+    line(".address_size 64")
+    setup(false)
+    encode(true, "K")
+    encode(false, "V")
+    line("    ret;")
+    line("}")
+    setup(true)
+    line("""
+            ld.param.u64 %src, [Q];
+            ld.param.f32 %inv, [SCALE];
+            add.u64 %src, %src, %vec;
+            ld.global.f32 %x, [%src];
+            mul.rn.f32 %x, %x, %inv;
+    """)
+    rotate("Q", "KP", "KG", "KS")
+    line("""
+            ld.param.u64 %dst, [ROT];
+            add.u64 %dst, %dst, %vec;
+            st.global.f32 [%dst], %x;
+    """)
+    project()
+    line("""
+            cvt.rn.f32.u32 %x, %n;
+            div.rn.f32 %x, 0f3fa06c99, %x;
+            mul.rn.f32 %dot, %dot, %x;
+            ld.param.u64 %dst, [QJL];
+            add.u64 %dst, %dst, %vec;
+            st.global.f32 [%dst], %dot;
+            ret;
+        }
+    """)
+    attention()
+    return 0
+}

@@ -2553,14 +2553,13 @@ func hashExpr(b *strings.Builder, e ir.Expr) {
 }
 
 func (l *lowerer) computeTagMap(srcTy, dstTy ir.Type) []uint32 {
-	if !ir.IsTypedErrorResult(dstTy) {
+	if !ir.IsTypedErrorResult(dstTy) || srcTy.Equal(dstTy) {
 		return nil
 	}
 	dstES := l.cf.ErrorSets[dstTy.ErrType.Name]
 	if dstES == nil {
 		return nil
 	}
-	// Legacy !T errno -> typed error set with Errno member.
 	if srcTy.Kind == ir.TypeResult && !ir.IsTypedErrorResult(srcTy) {
 		if errnoTag, ok := dstES.MemberTag("Errno"); ok {
 			return []uint32{0, errnoTag}
@@ -2570,15 +2569,11 @@ func (l *lowerer) computeTagMap(srcTy, dstTy ir.Type) []uint32 {
 	if !ir.IsTypedErrorResult(srcTy) {
 		return nil
 	}
-	if srcTy.ErrType.Name == dstTy.ErrType.Name {
-		return nil
-	}
 	srcES := l.cf.ErrorSets[srcTy.ErrType.Name]
 	if srcES == nil {
 		return nil
 	}
 	tagMap := make([]uint32, len(srcES.Members)+1)
-	isIdentity := true
 	for i, m := range srcES.Members {
 		srcTag := srcES.Tags[i]
 		dstTag, ok := dstES.MemberTag(m.String())
@@ -2591,12 +2586,6 @@ func (l *lowerer) computeTagMap(srcTy, dstTy ir.Type) []uint32 {
 		if int(srcTag) < len(tagMap) {
 			tagMap[srcTag] = dstTag
 		}
-		if dstTag != srcTag {
-			isIdentity = false
-		}
-	}
-	if isIdentity {
-		return nil
 	}
 	return tagMap
 }

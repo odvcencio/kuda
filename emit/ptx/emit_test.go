@@ -144,6 +144,35 @@ func TestRejectInvalidModule(t *testing.T) {
 	}
 }
 
+func TestRejectMalformedKernelHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*ir.Module) *ir.Module
+	}{
+		{"nil module", func(*ir.Module) *ir.Module { return nil }},
+		{"nil function", func(m *ir.Module) *ir.Module { m.Funcs = append(m.Funcs, nil); return m }},
+		{"nil struct", func(m *ir.Module) *ir.Module { m.Structs[0] = nil; return m }},
+		{"nil return", func(m *ir.Module) *ir.Module { m.Funcs[0].Body = append(m.Funcs[0].Body, (*ir.Return)(nil)); return m }},
+		{"nil loop", func(m *ir.Module) *ir.Module { m.Funcs[0].Body[0] = (*ir.ForRange)(nil); return m }},
+		{"nil start", func(m *ir.Module) *ir.Module { m.Funcs[0].Body[0].(*ir.ForRange).Start = (*ir.ConstInt)(nil); return m }},
+		{"nil length", func(m *ir.Module) *ir.Module { m.Funcs[0].Body[0].(*ir.ForRange).End = (*ir.SliceLen)(nil); return m }},
+		{"nil bound", func(m *ir.Module) *ir.Module {
+			m.Funcs[0].Body[0].(*ir.ForRange).End.(*ir.SliceLen).Slice = (*ir.LocalGet)(nil)
+			return m
+		}},
+		{"wrong bound type", func(m *ir.Module) *ir.Module {
+			m.Funcs[0].Body[0].(*ir.ForRange).End.(*ir.SliceLen).Slice.(*ir.LocalGet).Ty = ir.TyU32
+			return m
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if code, err := ptx.EmitWithGroups(tc.change(compile(t, sample)), "sm_75", 3); err == nil || code != "" {
+				t.Fatal("accepted invalid input or emitted partial PTX")
+			}
+		})
+	}
+}
+
 func assemble(t *testing.T, target, text string) {
 	t.Helper()
 	if assembler, err := exec.LookPath("ptxas"); err == nil {

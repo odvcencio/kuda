@@ -93,7 +93,7 @@ func TestDoctorJSONAndTextReportsRuntimeAndDDC(t *testing.T) {
 	if ddcCheck.OK != wantOK {
 		t.Fatalf("ddc ok = %v, want %v (check=%+v)", ddcCheck.OK, wantOK, ddcCheck)
 	}
-	if wantScript != "" && !strings.Contains(ddcCheck.Detail, "scripts/bootstrap_zero_go.sh") {
+	if wantScript != "" && !strings.Contains(ddcCheck.Detail, "scripts/bootstrap_zero_go.kd") {
 		t.Fatalf("ddc detail missing bootstrap script marker: %q", ddcCheck.Detail)
 	}
 	for _, pair := range []struct {

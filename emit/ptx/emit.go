@@ -3,6 +3,7 @@ package ptx
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/odvcencio/kuda/emit/internal/parfor"
@@ -41,6 +42,11 @@ type Options struct {
 // EmitWithOptions preserves the ordinary entry points and checks all
 // generated names and parameter sizes before returning any code.
 func EmitWithOptions(mod *ir.Module, target string, opt Options) (string, error) {
+	// A helper or record can be looked up before its own turn in the
+	// module, so check the entire declaration list before emitting.
+	if mod == nil || slices.Contains(mod.Funcs, nil) || slices.Contains(mod.Structs, nil) {
+		return "", fmt.Errorf("ptx: missing module or declaration")
+	}
 	groups := opt.Groups
 	if groups < 0 || groups > 32 {
 		return "", fmt.Errorf("ptx: --ptx-groups must be between 0 and 32")
@@ -233,7 +239,7 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 	}
 	body := fn.Body
 	if len(body) > 1 {
-		if ret, ok := body[len(body)-1].(*ir.Return); ok && ret.Val == nil {
+		if ret, ok := body[len(body)-1].(*ir.Return); ok && ret != nil && ret.Val == nil {
 			body = body[:len(body)-1]
 		}
 	}
@@ -246,13 +252,20 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 		return fmt.Errorf("expected one par for loop")
 	}
 	loop, ok := body[len(body)-1].(*ir.ForRange)
-	if !ok || !loop.Parallel || loop.Inclusive || parfor.Analyze(fn, loop).Serial {
+	if !ok || loop == nil || !loop.Parallel || loop.Inclusive {
 		return fmt.Errorf("expected an independent half-open par for loop")
 	}
 	start, ok1 := loop.Start.(*ir.ConstInt)
 	end, ok2 := loop.End.(*ir.SliceLen)
-	if !ok1 || start.Val != 0 || !ok2 || start.Ty.Kind != ir.TypeUsize || fn.LocalByID(loop.ItemID).Type.Kind != ir.TypeUsize {
+	if !ok1 || start == nil || start.Val != 0 || !ok2 || end == nil || start.Ty.Kind != ir.TypeUsize || fn.LocalByID(loop.ItemID).Type.Kind != ir.TypeUsize {
 		return fmt.Errorf("expected usize range 0..slice.len")
+	}
+	param, ok := end.Slice.(*ir.LocalGet)
+	if !ok || param == nil || param.LocalID < 0 || param.LocalID >= len(fn.Params) || param.Ty.Kind != ir.TypeSlice || !param.Ty.Equal(fn.Params[param.LocalID].Type) {
+		return fmt.Errorf("loop bound must be a slice parameter length")
+	}
+	if parfor.Analyze(fn, loop).Serial {
+		return fmt.Errorf("expected an independent half-open par for loop")
 	}
 	k.index = loop.ItemID
 	fmt.Fprintf(out, "\n.visible .entry %s(\n", fn.ExportName)
@@ -286,8 +299,7 @@ func (k *kernel) emit(mod *ir.Module, out *strings.Builder) error {
 			k.line("mad.wide.u32 %%base%d, %%i, %d, %%base%d;", p.ID, b.stride, p.ID)
 		}
 	}
-	param, ok := end.Slice.(*ir.LocalGet)
-	if !ok || k.slices[param.LocalID].stride == 0 {
+	if k.slices[param.LocalID].stride == 0 {
 		return fmt.Errorf("loop bound must be a slice parameter length")
 	}
 	if err := k.stmts(loop.Body); err != nil {

@@ -4,7 +4,7 @@ GoSX (`m31labs.dev/gosx`) pioneered writing reactive full-stack web and 3D appli
 1. Go SSR server (`617k` prod Go LOC)
 2. Custom bytecode Island VM (`client/vm/`)
 3. TinyGo / standard Go WASM runtime (`674.6 KiB – 1.79 MiB` `.wasm`) + `wasm_exec.js` (`16.7 KiB`)
-4. **341,684 lines of TypeScript** (`239,678` non-test lines) + **`258 MiB` of `node_modules`** (`client/runtime/host/`, `client/runtime/wasm/`, `client/runtime/scene3d/`) manually mirroring GoSX's 24-byte `GSXM` (`0x4d585347`, `ABIVersion = 5`, `MailboxVersion = 1`) wire protocol.
+4. **341,684 lines of TypeScript** (`239,678` non-test lines) + **`258 MiB` of `node_modules`** (`client/runtime/host/`, `client/runtime/wasm/`, `client/runtime/scene3d/`) manually mirroring GoSX's 24-byte `GSXM` (`0x4d585347`, `ABIVersion = 5`, `MailboxVersion = 1`) wire protocol. *(In `v0.12.0+`, Kuda's browser data attributes/headers use the `shimu` prefix and [`odvcencio/shimu`](https://github.com/odvcencio/shimu) supersedes legacy `GSXM` framing with KDB.)*
 
 Kuda collapses those four browser/3D layers into **one `< 10 ms` single-source compilation** (`emit/wasm32` + `emit/js` + `emit/gopkg`) driven by Plan 9 capability mounts (`/nav`, `/dom`, `/gpu`).
 
@@ -78,6 +78,6 @@ From this single declaration:
 | `client/runtime/host/navigation-loader.ts` + `host-compat.js` | `emit/js` (`@target(js)` `/nav` micro-loader) | `kuda build --target=js` -> verify `.gz <= 800 B`, hover prefetch dedup, `<form data-gosx-action>`, `startViewTransition` |
 | `client/runtime/wasm/{abi,mailbox}.{go,ts}` + `patch.ts` | Shared `@wire` `GsxmHeader` + `emit/wasm32` + `emit/js` `/dom` slab | `kuda build --target=wasm32` + `--target=js` -> `0`-byte wire diff on `HANDSHAKE`, `PING`, and `PATCH` frames |
 | `client/vm/` + TinyGo island compilation | Direct `.kd` island -> `emit/wasm32` (`< 4 KiB` `.wasm`) | Replace `tinygo build` + `wasm_exec.js` with direct `WebAssembly.instantiate(bytes, { p9 })` |
-| `client/runtime/scene3d/*.ts` (`137.4k` LOC) | **`scene3d`** (standalone Native GPU Vulkan 1.3/Metal + Browser engine, `0` `std/web` deps) over **`std/gfx3d`** HAL | Build once for **Native Vulkan/Metal (`CGO_ENABLED=0`, zero WebView)**, **`wasm32+simd128`** (browser WebGPU/WebGL2), **`c23 -> ftlc -O3`**, and **`--target=gopkg`**, gated by `max_abs_err <= 1e-5` |
+| `client/runtime/scene3d/*.ts` (`137.4k` LOC) | **`x.scene3d`** (`x/scene3d.kd`) + [`odvcencio/shimu`](https://github.com/odvcencio/shimu) (`scene3d/`) | Build once for freestanding **`wasm32+simd128`** (`kuda web-build --scene3d`), **`--target=bin`** (`ftlc -O3`), **`--target=native`**, and **`--target=gopkg`** |
 
-See [`WEB_AND_GFX3D.md`](WEB_AND_GFX3D.md) for the crisp 3-package separation: `std/gfx3d` (low-level GPU/SIMD/shader/FrameGraph/Plan-9 `/gpu` HAL absorbing Selena + Elio), standalone **`scene3d`** (Native Vulkan 1.3 SPIR-V / Metal MSL + Browser WebGPU/WebGL2, zero `std/web` imports), and `std/web` (SSR, signals, Server Actions, WebMCP, optionally hosting a `scene3d` canvas).
+> **Note (`v0.12.0`)**: The pre-`v0.12.0` Go mirror packages (`std/web`, `std/gfx3d`, `scene3d/`, `devserver/`) were retired from this repository in `v0.12.0` (`#140`). Full-stack web/HTTP/WS/SSE, `.kdm` serving, **KDB (Kuda DOM Binary)**, and application-layer Scene3D live in [`https://github.com/odvcencio/shimu`](https://github.com/odvcencio/shimu) built over Kuda's embedded `x.web` and `x.scene3d` modules. DeltaDB lives in [`https://github.com/odvcencio/deltadb`](https://github.com/odvcencio/deltadb). See [`WEB_AND_GFX3D.md`](WEB_AND_GFX3D.md).

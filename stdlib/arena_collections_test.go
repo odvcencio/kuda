@@ -29,15 +29,15 @@ func check_SUFFIX(mut buf: []mut u8, mut tiny: []mut u8) -> u32 {
     if PREFIXCap(&v) != 64 { return CODE06u32 }
     for i in 0..16 {
         let item = PREFIXGet(&v, &a, i)
-        if item.err != ArenaErr.Ok || item.value != (i as ELEM) { return CODE07u32 }
+        if item.is_none() || (item ?? (0 as ELEM)) != (i as ELEM) { return CODE07u32 }
     }
     let last = PREFIXPop(&mut v, &a)
-    if last.err != ArenaErr.Ok || last.value != VALUE || PREFIXLen(&v) != 16 { return CODE08u32 }
+    if last.is_none() || (last ?? (0 as ELEM)) != VALUE || PREFIXLen(&v) != 16 { return CODE08u32 }
     if PREFIXReserve(&mut v, &mut a, 99999) != ArenaErr.OutOfMemory { return CODE09u32 }
-    if PREFIXCap(&v) != 64 || PREFIXGet(&v, &a, 15).value != (15 as ELEM) { return CODE10u32 }
+    if PREFIXCap(&v) != 64 || (PREFIXGet(&v, &a, 15) ?? (0 as ELEM)) != (15 as ELEM) { return CODE10u32 }
     PREFIXClear(&mut v)
     if PREFIXLen(&v) != 0 || PREFIXCap(&v) != 64 { return CODE11u32 }
-    if PREFIXPop(&mut v, &a).err != ArenaErr.InvalidArg { return CODE12u32 }
+    if PREFIXPop(&mut v, &a).is_some() { return CODE12u32 }
     if PREFIXSet(&v, &mut a, 0, VALUE) != ArenaErr.InvalidArg { return CODE13u32 }
     var small = ArenaInit(tiny)
     PREFIXInit(&mut v)
@@ -84,9 +84,9 @@ func CheckArena() -> u32 {
     if DequePushFront(&mut d, 1u32) != ArenaErr.Ok { return 2u32 }
     if DequePushBack(&mut d, 2u32) != ArenaErr.Ok { return 3u32 }
     if DequePushBack(&mut d, 3u32) != ArenaErr.Full { return 4u32 }
-    if DequePopBack(&mut d).value != 2u32 { return 5u32 }
-    if DequePopFront(&mut d).value != 1u32 { return 6u32 }
-    if DequePopFront(&mut d).err != ArenaErr.NotFound { return 7u32 }
+    if (DequePopBack(&mut d) ?? 0u32) != 2u32 { return 5u32 }
+    if (DequePopFront(&mut d) ?? 0u32) != 1u32 { return 6u32 }
+    if DequePopFront(&mut d).is_some() { return 7u32 }
     var slots: [1]SlabSlot<u32>
     var s: Slab<u32>
     if SlabInit(&mut s, slots[0..1]) != ArenaErr.Ok { return 8u32 }
@@ -95,8 +95,8 @@ func CheckArena() -> u32 {
     if SlabRemove(&mut s, old) != ArenaErr.Ok { return 10u32 }
     let fresh = SlabInsert(&mut s, 5u32)
     if fresh.index != old.index || SlabHas(&s, old) { return 11u32 }
-    if SlabRemove(&mut s, old) != ArenaErr.NotFound || SlabGet(&s, old).err != ArenaErr.NotFound { return 12u32 }
-    if SlabGet(&s, fresh).value != 5u32 { return 13u32 }
+    if SlabRemove(&mut s, old) != ArenaErr.NotFound || SlabGet(&s, old).is_some() { return 12u32 }
+    if (SlabGet(&s, fresh) ?? 0u32) != 5u32 { return 13u32 }
     if SlabRemove(&mut s, fresh) != ArenaErr.Ok { return 22u32 }
     slots[0].generation = 4294967295u32
     let finalID = SlabInsert(&mut s, 7u32)
@@ -111,7 +111,7 @@ func CheckArena() -> u32 {
     }
     if ArenaUsed(&arena) != 0 || SmallVecPush(&mut v, &mut arena, 9u32) != ArenaErr.Ok { return 15u32 }
     if SmallVecPush(&mut v, &mut arena, 10u32) != ArenaErr.OutOfMemory || v.count != 5 { return 16u32 }
-    if SmallVecGet(&v, &arena, 3).value != 3u32 || SmallVecGet(&v, &arena, 4).value != 9u32 { return 17u32 }
+    if (SmallVecGet(&v, &arena, 3) ?? 0u32) != 3u32 || (SmallVecGet(&v, &arena, 4) ?? 0u32) != 9u32 { return 17u32 }
     var data: [9]i64
     var h: Heap<i64>
     HeapInit(&mut h, data[0..9])
@@ -120,9 +120,9 @@ func CheckArena() -> u32 {
     }
     if HeapPush(&mut h, 9i64) != ArenaErr.Full { return 19u32 }
     for i in 0..9 {
-        if HeapPop(&mut h).value != ((8 - i) as i64) { return 20u32 }
+        if (HeapPop(&mut h) ?? -1i64) != ((8 - i) as i64) { return 20u32 }
     }
-    if HeapPop(&mut h).err != ArenaErr.NotFound { return 21u32 }
+    if HeapPop(&mut h).is_some() { return 21u32 }
     return 1u32
 }
 
@@ -146,20 +146,20 @@ func VerifyArena(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
     if ArenaMapPut(&mut m, &mut a, 0u64, 999u64) != ArenaErr.Ok { return 704u32 }
     if ArenaMapDelete(&mut m, &mut a, 8u64) != ArenaErr.Ok { return 705u32 }
     if ArenaMapTombstones(&m) != 1 || !ArenaMapHas(&m, &a, 40u64) { return 706u32 }
-    if ArenaMapGet(&m, &a, 8u64).err != ArenaErr.NotFound { return 707u32 }
+    if ArenaMapGet(&m, &a, 8u64).is_some() { return 707u32 }
     let used = ArenaUsed(&a)
     ArenaMapReclaim(&mut m, &mut a)
     if ArenaMapTombstones(&m) != 0 || ArenaMapLen(&m) != 5 { return 708u32 }
     for i in 0..300 {
         let key = (100 + i) as u64
         if ArenaMapPut(&mut m, &mut a, key, key) != ArenaErr.Ok { return 709u32 }
-        if ArenaMapTombstones(&m) != 0 || ArenaMapGet(&m, &a, key).value != key { return 710u32 }
+        if ArenaMapTombstones(&m) != 0 || (ArenaMapGet(&m, &a, key) ?? 0u64) != key { return 710u32 }
         if ArenaMapDelete(&mut m, &mut a, key) != ArenaErr.Ok { return 711u32 }
         if ArenaMapHas(&m, &a, key) || ArenaMapTombstones(&m) != 1 { return 712u32 }
     }
-    if ArenaUsed(&a) != used || ArenaMapGet(&m, &a, 0u64).value != 999u64 { return 713u32 }
+    if ArenaUsed(&a) != used || (ArenaMapGet(&m, &a, 0u64) ?? 0u64) != 999u64 { return 713u32 }
     for i in 2..6 {
-        if ArenaMapGet(&m, &a, (i * 8) as u64).value != (i as u64) { return 714u32 }
+        if (ArenaMapGet(&m, &a, (i * 8) as u64) ?? 0u64) != (i as u64) { return 714u32 }
     }
 
     // Leave no space for growth. An update still fits, and a failed
@@ -170,7 +170,7 @@ func VerifyArena(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
     if ArenaMapPut(&mut pair, &mut tight, 1u64, 7u64) != ArenaErr.Ok { return 716u32 }
     if ArenaMapPut(&mut pair, &mut tight, 1u64, 9u64) != ArenaErr.Ok { return 717u32 }
     if ArenaMapPut(&mut pair, &mut tight, 2u64, 1u64) != ArenaErr.OutOfMemory { return 718u32 }
-    if ArenaMapGet(&pair, &tight, 1u64).value != 9u64 || ArenaMapCap(&pair) != 2 { return 719u32 }
+    if (ArenaMapGet(&pair, &tight, 1u64) ?? 0u64) != 9u64 || ArenaMapCap(&pair) != 2 { return 719u32 }
 
     var b: StringBuf
     StringBufInit(&mut b)

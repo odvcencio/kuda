@@ -50,7 +50,7 @@ During compilation and `kuda verify`, `verify/proof.go` runs a zero-dependency *
 - **Automatic Structural Obligations**:
   1. **Slice Bounds Safety**: Proves `0 <= idx < len(slice)` on `IndexGet`/`IndexSet`/`SliceSub`, feeding bounds-check elimination so `ftlc -O3` vectorizes single-block loops (`"how": "float lanes"`).
   2. **`@wire(size=N, align=A)` Layout Exactness**: Proves field offsets partition `[0, N)` without overlap, uninitialized padding, or endian width mismatch.
-  3. **`std/decimal` `Dec128` Arithmetic Safety**: Tracks fixed-point precision/scale envelopes across `Add`/`Sub`/`Mul`/`Rescale` to prove absence of silent `PIC S9(n)V99` truncation or enforce explicit `ON SIZE ERROR` handling.
+  3. **`std.decimal` `Dec128` Arithmetic Safety**: Tracks fixed-point precision/scale envelopes across `Add`/`Sub`/`Mul`/`Rescale` to prove absence of silent `PIC S9(n)V99` truncation or enforce explicit `ON SIZE ERROR` handling.
 
 Every obligation is recorded in `verify.VerificationLedger`:
 - **`ProvenStatic`**: Discharged statically at compile time.
@@ -176,7 +176,7 @@ PROPERTY LivenessDirEventuallySynced
 
 ## 5. Tier 3 — Lean 4 Theorem Export (`kuda verify --emit-lean <dir>`, `verify/lean_export.go`)
 
-When bounded model checking (`MaxStates`) is not enough — such as proving universal conservation of `Dec128` currency splits across all $2^{128}$ inputs in a `kuda port cobol` migration, or proving `@wire` header non-overflow for all 64-bit offsets — `kuda verify --emit-lean ./proofs` (`verify/lean_export.go`) emits standalone **Lean 4 (`.lean`)** definitions and proof obligations.
+When bounded model checking (`MaxStates`) is not enough — such as proving universal conservation of `Dec128` currency splits across all $2^{128}$ inputs, or proving `@wire` header non-overflow for all 64-bit offsets — `kuda verify --emit-lean ./proofs` (`verify/lean_export.go`) emits standalone **Lean 4 (`.lean`)** definitions and proof obligations.
 
 Every emitted `.lean` module is **mechanically parse-validated in-process** using `gotreesitter`'s standalone `github.com/odvcencio/gotreesitter/grammars/lean` parser (`0` CST syntax errors guaranteed on emission):
 
@@ -211,7 +211,7 @@ end Kuda.Generated.Ledger
 
 ## 6. Sealed Proof Receipts & CI Governance
 
-All three tiers converge into the module's `.kdreceipt.json` (and `legacy/`'s `.port-receipt.json`) under `"verification"`:
+All three tiers converge into the module's `.kdreceipt.json` under `"verification"`:
 
 ```json
 {

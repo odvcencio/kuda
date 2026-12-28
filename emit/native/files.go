@@ -2,8 +2,8 @@ package native
 
 import "github.com/odvcencio/kuda/ir"
 
-// The explicit budget and charged bytes are process-wide. The scoped
-// ceiling travels with a fiber and lives in its worker while running.
+// The direct runtime schedules one worker. Track the explicit limit, actual
+// bytes written and the innermost effective attribute in separate words.
 func (g *compiler) diskState() *label {
 	if g.disk == nil {
 		g.disk = g.data(24, 8)
@@ -14,7 +14,7 @@ func (g *compiler) diskState() *label {
 // Store the scoped limit plus one. Zero-initialized storage decodes to
 // MaxUint64 and a zero-byte budget is distinct from an absent budget.
 func (g *compiler) pushDiskLimit(limit uint64) int {
-	g.scopedAddress(d)
+	g.address(d, g.diskState())
 	g.load(a, d, 16, 8, false)
 	previous := g.save(a)
 	g.lea(a, a, -1)
@@ -205,11 +205,7 @@ func (g *compiler) translateFileError() {
 func (g *compiler) checkDiskLimit(n int, full *label) {
 	g.address(d, g.diskState())
 	g.load(a, d, 0, 8, false)
-	if g.poolWorkers != nil {
-		g.load(b, worker, diskCeiling, 8, false)
-	} else {
-		g.load(b, d, 16, 8, false)
-	}
+	g.load(b, d, 16, 8, false)
 	g.lea(b, b, -1)
 	// disk.set_write_budget(0B) disables only the explicit limit.
 	g.test(a)
@@ -233,7 +229,7 @@ func (g *compiler) checkDiskLimit(n int, full *label) {
 // writes all bytes unless the platform reports an error.
 type ioBuffer struct{ ptr, limit int }
 
-func (g *compiler) fileIO(fd int, buf ioBuffer, done int, write bool, offset *int, fail, stalled *label) {
+func (g *compiler) fileIO(fd int, buf ioBuffer, done int, write bool, fail, stalled *label) {
 	retry, finish := new(label), new(label)
 	g.mark(retry)
 	g.reload(a, done)
@@ -261,24 +257,8 @@ func (g *compiler) fileIO(fd int, buf ioBuffer, done int, write bool, offset *in
 		g.checkedFileCall(fail)
 		g.load(a, fp, count, 4, false)
 	} else {
-		if offset != nil {
-			// A short positional write advances the buffer and file offset
-			// together. The descriptor's current position stays unchanged.
-			pos := g.linuxFourth()
-			g.reload(pos, *offset)
-			g.reload(a, done)
-			g.add(pos, a)
-			valid := new(label)
-			g.test(pos)
-			g.branch(greaterEq, valid)
-			g.imm(a, 22)
-			g.jump(fail)
-			g.mark(valid)
-		}
 		g.reload(a, fd)
-		if offset != nil {
-			g.sys(0, 18, 68) // pwrite64
-		} else if write {
+		if write {
 			g.sys(4, 1, 64)
 		} else {
 			g.sys(3, 0, 63)
@@ -407,9 +387,6 @@ func (g *compiler) wholeFile(x *ir.Call, out int) {
 	value := out + g.valueOffset(x.Ty)
 	invalid, full, openFailed, done := new(label), new(label), new(label), new(label)
 	badSize, failed, noMem, stalled, saveErr, closeFD := new(label), new(label), new(label), new(label), new(label), new(label)
-	if write {
-		g.writeLock(true)
-	}
 	name := g.filePath(path, invalid)
 	if write {
 		g.checkDiskLimit(buf.limit, full)
@@ -423,7 +400,7 @@ func (g *compiler) wholeFile(x *ir.Call, out int) {
 	if !write {
 		count += 8
 	}
-	g.fileIO(fd, buf, count, write, nil, failed, stalled)
+	g.fileIO(fd, buf, count, write, failed, stalled)
 	if !write {
 		g.reload(a, buf.ptr)
 		g.store(a, fp, value, 8)
@@ -458,7 +435,11 @@ func (g *compiler) wholeFile(x *ir.Call, out int) {
 	}
 	g.mark(closeFD)
 	if write {
-		g.chargeDiskWrite(count)
+		g.address(d, g.diskState())
+		g.load(a, d, 8, 8, false)
+		g.reload(b, count)
+		g.add(a, b)
+		g.store(a, d, 8, 8)
 	}
 	g.closeFile(fd)
 	if write {
@@ -487,7 +468,4 @@ func (g *compiler) wholeFile(x *ir.Call, out int) {
 	g.imm(a, 22)
 	g.store(a, fp, out, 4)
 	g.mark(done)
-	if write {
-		g.writeLock(false)
-	}
 }

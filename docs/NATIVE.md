@@ -97,121 +97,8 @@ nested calls and deferred cleanup. The strictest active ceiling applies.
 `0B` clears that limit and leaves function ceilings in effect.
 `disk.bytes_written()` counts actual bytes written across calls, including
 partial writes. Entering a function or changing a limit keeps the count.
-A write that exceeds the remaining budget returns error 28. Whole-file
-writes check this limit before opening the file. Descriptor writes check
-before transferring any bytes.
-
-### Publish a file on Linux
-
-The direct Linux backend supports `fs.open_rw`, `fs.open_append`, `fs.pwrite`,
-`fs.append`, `fs.truncate`, `fs.fsync`, `fs.rename`, `fs.mkdir_all` and
-`fs.sync_dir`. Both writable opens create missing files with mode `0600`
-and keep existing contents. Use `open_rw` for positional writes and
-`open_append` for appends. New directories use mode `0700`.
-
-Use a private working directory. The example creates or replaces
-`data/state` using a temporary file on the same filesystem. It syncs the
-file before renaming it, then syncs the containing directory.
-
-```kuda
-pkg publish
-
-func main() ! uses /fs:rw {
-    fs.mkdir_all("data")?
-    let fd = fs.open_rw("data/pending")?
-    defer fs.close(fd)
-    fs.truncate(fd, 0)?
-    let n = fs.pwrite(fd, 0, b"ready")?
-    if n != 5 { fail 5 }
-    fs.fsync(fd)?
-    fs.rename("data/pending", "data/state")?
-    fs.sync_dir("data")?
-}
-```
-
-For a log, open the descriptor with `fs.open_append`, call `fs.append`
-and check `fs.fsync` before acknowledging the write. A failed transfer
-reports the completed byte count in `val`. A budget rejection transfers
-zero bytes. Other direct targets report an unsupported operation when
-a program uses these Linux file operations.
-
-## Run a network service on Linux
-
-Use the full `kuda` executable. Start a listener on an ephemeral loopback
-port and wait for a client. The example exits successfully after 100 ms
-without a connection.
-
-```kuda
-pkg listener
-
-func main() ! uses /net/tcp:rw, /io/stdout:wo {
-    let listener = net.listen("127.0.0.1:0")?
-    defer net.close(listener)
-    let port = net.local_port(listener)?
-    println("listening on {port}")
-    let client = net.accept_timeout(listener, 100)
-    if client.err == 110 { return }
-    if client.err != 0 { fail client.err }
-    defer net.close(client.val)
-    let sent = net.write_timeout(client.val, b"hello\n", 1000)?
-    assert(sent == 6)
-}
-```
-
-Put `enabled = ["native", "wasm32"]` under `[targets]` in `kuda.toml` to
-select native by default for both `kuda build` and `kuda run`. An explicit
-`--target` still takes precedence. A native run lasts until the process
-exits or you interrupt it. For deployment, build once and start the
-resulting ELF directly.
-
-Linux amd64 and arm64 use direct system calls for TCP, UDP, `net.poll`,
-`clock.mono_ns` and `clock.wall_ns`. Use numeric IPv4 or bracketed IPv6
-addresses. Socket timeouts are in milliseconds. A timed-out operation
-returns error 110. A poll timeout returns zero ready descriptors. A write
-can time out after sending part of its buffer. Keep a descriptor open
-until every fiber using it has finished. `os.env` borrows a value from
-the environment at program startup, including a present empty string.
-
-### Schedule concurrent work
-
-Linux runs each `par` branch on a cooperative fiber. The parent waits
-for all branches. Programs with parallel work use four OS threads by
-default, including the initial thread. Put `@budget(threads = 1)` on
-`main` for one worker or choose up to 64. Programs without parallel
-work start no additional threads. `os.cpu_count()` reports the CPUs
-in the Linux affinity mask, up to 1,024, with a fallback of one.
-
-Idle workers can steal branches before they start. A running fiber
-stays on the same worker, even after a socket or channel wait. Each
-worker sleeps in `ppoll` until a socket, deadline or `eventfd` wakes
-it. CPU-bound loops and synchronous file operations can delay other
-fibers on the same worker.
-
-A checked `par for` evaluates both bounds once and splits the range into
-contiguous chunks. A lower thread budget on the enclosing function limits
-the chunk count. A range nested directly inside a parallel branch runs on
-that branch. Look for `multicore` or `single-worker` in the build receipt.
-
-The native backend supports `atomic.load_i64`, `atomic.store_i64`,
-`atomic.add_i64`, `atomic.sub_i64`, `atomic.xchg_i64`, `atomic.cas_i64`
-and `atomic.fence`. Add, subtract and exchange return the previous value.
-Compare-and-swap returns a Boolean. Use `cancel.token()` to create a
-cancellation token, `cancel.trigger(token)` to signal it and
-`cancel.is_cancelled(token)` to check it. Linux retains the latest
-4,096 tokens. Older tokens report cancellation and cannot cancel a newer
-token that reused their slot.
-
-- Up to 128 fibers can be live, including the original thread and parents
-  waiting for children. Each child has a 1 MiB stack with a 16 KiB safety
-  margin. The loader reserves virtual address space for the stack pool
-  only for parallel work. Pages become resident on use.
-- Declare channels as locals with constant capacities. Zero capacity
-  requires a rendezvous. Buffered channels keep values in FIFO order.
-  Keep channels within the lifetime of their declaring function.
-- If no fiber can run and no timer or descriptor can wake one, the process
-  exits with code 35. Exhausting the fiber pool or a child stack traps
-  with code 70. Handle fallible calls inside a branch or in a function it
-  calls. Returning out of a `par` branch is unsupported.
+A write that exceeds the remaining budget returns error 28 before opening
+the file, preserving its contents.
 
 ## Index typed storage
 
@@ -222,46 +109,259 @@ typed object, including an immutable copy of that pointer. For example,
 number of complete elements that fit in the original object. An
 out-of-range index traps with exit code 70.
 
-A reference parameter such as `&mut u8` guarantees one byte. Casting it
-to `*mut u8` permits index zero. Index one traps, even if the caller
-passed the first byte of a larger array.
-
 For buffers passed into a function, use a slice. A raw pointer parameter
 carries no byte length, so the direct backend rejects indexing it.
 
 ## Choose a backend
 
-The direct backend is experimental. It supports programs
+The direct backend is experimental. It supports single-threaded programs
 with integer and floating-point arithmetic, function calls, branches,
 loops, arrays, slices, records, enum matches, borrowing, bounded arenas,
-error propagation, cleanup and standard stream I/O. The compiler reports
-unsupported operations. For example,
-programs using durable tasks, arbitrary external calls or the full
-Plan 9 service runtime currently need a different target. Direct builds never retry
-with a different compiler. Test executables on the target operating system before
+error propagation, cleanup and standard stream I/O. A checked `par for`
+runs as one contiguous chunk on one worker. The receipt records this
+schedule. The compiler reports unsupported operations. For example,
+programs using channels, durable tasks, arbitrary external calls or the full Plan 9 service
+runtime currently need a different target. Direct builds never retry with
+a different compiler. Test executables on the target operating system before
 deploying them.
 
-Without a project target, `--target=bin` remains the default. Older commands
-that used `native` as an
-alias for C23 should specify `c23` to keep the previous behavior.
+`--target=bin` remains the default (renamed from `--target=c23` in `v0.12.0`).
 `--cc=portable` uses the Go toolchain. The `gopkg`, `wasm32`, `js` and
 `ptx` emitters remain individually selectable. Their execution environments
 and dependency requirements differ.
 
-## Rebuild the standalone Linux compiler
+### Generate CUDA decode kernels
 
-The separate [Linux/amd64 preview](../kudac/standalone/README.md) includes
-a Kuda-written `bin/kuda` that can rebuild itself and compile the DeltaDB
-server directly. It supports `build` and `version`. Its language coverage
-and checks are narrower than those in the standard distribution.
-
-From a clean Kuda checkout, use a trusted standalone ELF to verify and
-package the preview. Choose a fresh destination. The script records the
-Git revision and compares a rebuild from the packaged sources.
+Generate PTX for a single query token with a dense float32 KV cache.
+This standalone KudaScript program specializes register use and unrolls
+the head dimensions. It accepts `64`, `128` or `both`.
 
 ```sh
-scripts/package_selfhost_native.sh ../standalone/bin/kuda dist
+kuda run scripts/ptx_decode.kd -- both > decode.ptx
+kuda build --target=native -o ./emit-decode scripts/ptx_decode.kd
+kuda run scripts/test_ptx_decode.kd -- ./emit-decode "$(command -v ptxas)"
 ```
+
+Omit the final argument to test the generator without the CUDA toolkit.
+The PTX targets SM 7.5 and later. Launch the following two entries in
+order on the same stream. Use one-dimensional grids and blocks, with
+`grid.y = grid.z = block.y = block.z = 1` for both launches. Substitute
+the head width for `D`. Pointers
+are 64-bit device addresses. All arrays use contiguous row-major storage.
+Pass counts as unsigned 32-bit values. Use the same device pointer to a
+zero-based 32-bit position for both launches, including during graph replay.
+
+1. Launch `kd_rope_cache_D` with 128 threads and `ceil((nq + nk) / 4)`
+   blocks. Pass Q, K, V, key cache, value cache, Q weights, K weights,
+   cosine table, sine table, position, `nq`, `nk`, cache capacity and
+   a positive float32 RMS epsilon in that order. Q has `nq` heads and
+   K and V have `nk` heads. Each head spans D floats. A null weight
+   pointer skips that normalization. Otherwise provide D weights shared
+   across heads. Both rotary tables have D/2 floats per position and
+   use split-half rotation. The kernel rotates Q in place and stores
+   rotated K and original V at the current position.
+2. Launch `kd_attention_D` with 256 threads and exactly `nq` blocks.
+   Pass Q, key cache, value cache, output, position, `nq / nk`, `nk`,
+   cache capacity, float32 attention scale and window length. Output
+   has Q's shape. Zero window means full history. A positive window
+   counts the current token. Eight warps accumulate partial softmax
+   results and combine them without allocating a score buffer. Each warp
+   loads eight visible key and value rows together, then consumes them
+   in order. The warp reads any remaining rows one at a time. This uses
+   the same cache layout and needs no extra device allocation.
+
+Use disjoint buffers. Each cache holds `capacity × nk × D` floats, with
+all earlier visible positions initialized. Require positive `nq` and
+`nk`, `nq` divisible by `nk`, `nq + nk` and capacity at most 2³¹−1,
+and `nk × D × 4` bytes fitting in 32 bits. Both entries skip positions
+outside the capacity. The caller advances the position. Follow the same
+stream ordering when updating it.
+
+Keep inputs, dot products, scaled scores, RMS sums of squares and
+unnormalized weighted value sums within the finite float32 range.
+Check intermediate magnitudes as well as the final result. For example,
+two values of `2e38` with equal scores overflow their sum before division.
+The parallel reductions, approximate reciprocal square root and
+exponential can produce small differences from a serial reference.
+
+For chunked prefill the same module provides `kd_append_D`. Use the
+arguments for `kd_rope_cache_D`, replacing the position pointer with
+two unsigned 32-bit values, the starting position and token count `T`.
+Use `T × ceil((nq + nk) / 4)` blocks of 128 threads. Q, K and V have
+a leading token dimension. Q is updated in place. The kernel fuses
+optional per-head RMS normalization, rotary embedding and dense cache
+writes. It rejects chunks beyond capacity. Both head strides in bytes
+must fit in 32 bits. Launch it before prefill attention on the same stream.
+
+### Generate CUDA prefill attention
+
+For a prompt or a chunk of an existing sequence, generate both head
+widths in one module. On Linux AMD64, use the Kuda-written compiler to
+build the generator. The test compares its output with `kuda run`.
+Omit the last argument to skip the assembler check.
+
+```sh
+./bin/kudac build --target=native --platform=linux/amd64 scripts/ptx_prefill.kd ./emit-prefill
+./emit-prefill > prefill.ptx
+kuda run scripts/test_ptx_prefill.kd -- "$(command -v kuda)" ./emit-prefill "$(command -v ptxas)"
+```
+
+Launch `kd_prefill_64` or `kd_prefill_128` on SM 7.5 or later with
+128 threads and `ceil(T / 4) × nq` blocks. Use one-dimensional grids
+and blocks. Each block shares key and value loads across four adjacent
+queries of one head, applying the causal mask and window for each query.
+
+1. Prepare rotated queries in `[T, nq, D]` order. Append the rotated keys
+   and the values to the dense caches before launching attention on the
+   same stream. Both caches use `[capacity, nk, D]` order.
+2. Pass the four 64-bit device addresses for queries, key cache, value
+   cache and output, then `start`, `T`, `nq`, `nk`, `capacity`, the float32
+   scale and the window length. All counts and positions are unsigned
+   32-bit integers. The output is a separate buffer with the query shape.
+3. Set `start` to the number of cached tokens before this chunk. A zero
+   window includes all visible history. A positive window includes the
+   current token. If the chunk exceeds capacity, no output is written.
+
+Use the same contiguous, disjoint float32 buffers, head grouping and
+finite arithmetic limits as for decode. Both `nq × D × 4` and `nk × D × 4`
+must fit in 32 bits. Keep the block count and cache capacity at or below
+2³¹−1. Initialize every visible cache row.
+
+### Generate Tensor Core and Q8 projections
+
+Build these two standalone generators with the Kuda-written compiler on
+Linux AMD64. Run the test from the repository root. You can omit the
+last argument if the CUDA assembler is unavailable.
+
+```sh
+./bin/kudac build --target=native --platform=linux/amd64 scripts/ptx_projection.kd ./emit-projection
+./bin/kudac build --target=native --platform=linux/amd64 scripts/ptx_q8.kd ./emit-q8
+./emit-projection > projection.ptx
+./emit-q8 > q8.ptx
+kuda run scripts/test_ptx_projection.kd -- "$(command -v kuda)" ./emit-projection ./emit-q8 "$(command -v ptxas)"
+```
+
+Use one-dimensional launches, disjoint contiguous row-major buffers
+and 64-bit device pointers. Counts are positive 32-bit integers at most
+2³¹−1. Keep the grid and total output row count within that limit too.
+Use 16-byte aligned buffers and an input width `K` divisible by 64.
+Keep inputs and FP32 intermediates finite, including the RMS sum of
+squares and dot products. Weights have one row per output. Each Q4 byte holds the low code
+first, with zero at code 8. Q8 uses signed bytes. Both have one float32
+scale per group of 64 consecutive weights in each row.
+
+**Tensor Core prefill** requires SM 8.0 or later. Pick `kd_tc_FORMAT_TILE`
+where `FORMAT` is `q4`, `q8` or `f32` and `TILE` is 32 or 64. Pass the input,
+weights, scales (null for F32), optional bias, output, token count `T`,
+output width `N` and `K`. Require `N` divisible by 16. The kernel computes
+`X[T,K] × W[N,K]ᵀ + bias[N]`. Inputs, bias and outputs are float32.
+Dequantization multiplies in float32 before conversion to float16 for
+matrix multiplication with float32 accumulation. Keep the converted
+operands in float16 range. Launch `4 × TILE` threads per block and
+`ceil(T / TILE) × ceil(N / TILE)` blocks. The last tile only writes
+valid rows and columns.
+
+**Q8 decode** requires SM 7.5 or later. Launch 128 threads and one
+warp per output row unless specified below. Use float32 for activations
+and results except where indicated. Bias pointers may be null.
+
+- `kd_q8_quant` takes input, signed byte output, scale output and `K`.
+  Launch one warp per group of 64 values. The scale is max absolute
+  value divided by 127. Groups whose scale rounds to zero produce zeros.
+  For a positive scale whose reciprocal overflows, the kernel divides
+  directly by the scale.
+- `kd_q8_add_norm` takes residual, delta, RMS weights, normalized output,
+  signed byte output, scale output, `K` and positive float32 epsilon.
+  Launch one block of 256 threads. It updates the residual in place.
+- `kd_q8_mv` and `kd_q8_mv4` take weights, scales, input, bias, output,
+  output rows, `K` and group size 64. The second variant sums four
+  groups of four products per lane for compatibility with large GEMVs.
+- `kd_q8_qkv` takes three (weight, scale, bias) triples in Q, K, V order,
+  input, three output pointers in the same order, Q rows, KV rows, `K`
+  and group size 64. Launch for Q rows plus twice KV rows.
+- `kd_q8_gate` takes gate weights, gate scales, up weights, up scales,
+  input, output, output rows, `K` and group size 64. It computes SwiGLU.
+- For quantized activations use `kd_q8_dp4a`, `kd_q8_qkv_dp4a` or
+  `kd_q8_gate_dp4a`. Replace the input argument with the signed byte
+  input and its scales, then omit the trailing group size.
+
+### Packed projections, TurboQuant and NeDO
+
+Build the standalone emitters with the Kuda compiler. The test compares
+their bytes to `kuda run` and checks every entry name. Pass `ptxas` as the
+last argument to assemble the SM 7.5 modules.
+
+```sh
+for name in q8 rows turboquant nedo; do
+  ./bin/kudac build --target=native --platform=linux/amd64 "scripts/ptx_$name.kd" "./emit-$name"
+done
+./emit-q8 q4 > q4.ptx
+./emit-rows > rows.ptx
+./emit-turboquant > turboquant.ptx
+./emit-nedo > nedo.ptx
+kuda run scripts/test_ptx_packed.kd -- "$(command -v kuda)" ./emit-q8 ./emit-rows ./emit-turboquant ./emit-nedo "$(command -v ptxas)"
+```
+
+**Q4 DP4A** uses the Q8 launch rules above. Pass `q4` to the Q8 emitter.
+Replace each quantized activation and scale pair with four buffers in
+order. The even and odd signed bytes each take `K/2` bytes. The scales
+take `K/64` floats. Corrections take `K/32` floats, each eight times the
+sum of the original 32 activations. Use `kd_q4_quant` or `kd_q4_add_norm`
+to populate them before the Q4 projection, QKV or SwiGLU call.
+
+**Short prompts and batches** use `kd_rows_FORMAT_BATCH` with the same
+parameters as Tensor Core prefill plus a trailing positive group size.
+Use a null scale pointer and group size one for FP32. Launch 128 threads
+and `ceil(N × ceil(T / BATCH) / 4)` blocks. Limit `N × ceil(T / BATCH)`
+to 2³¹−1 warps. Batch one supports any positive
+width and group size, including a partial final group. Each Q4 row starts
+on a new byte. Batches two and four reuse weights across tokens. They
+require `K` and the quantized group size divisible by eight for Q4 or
+four for Q8. FP32 only requires `K` divisible by four. Align all vector
+buffers to 16 bytes. The last batch can have fewer tokens.
+
+**TurboQuant** implements the power-of-two Walsh-Hadamard transform and
+low-bit packing from `x.turboquant` on the GPU. Use 64 or 128 channels per
+head, three signed permutation rounds, and 4 or 8 bits. Limit `POS + T`
+to 2³¹−1 tokens. Each token has
+one slot per KV head. Keep element and slot indices within 32 bits.
+Key codes take one fewer bit per channel, followed in a separate buffer
+by one sign bit per channel. Codes and signs start with the low bits.
+Round the key code stride up to four bytes after adding one padding byte.
+Use the exact packed lengths for sign and value strides.
+
+1. Launch `kd_tq_kv_append` per token and KV head with one thread per
+   channel. Supply sorted key and value centroids and a float32 QJL
+   matrix in `[KV head, input channel, output channel]` order.
+2. Launch `kd_tq_prepare_q` per token and query head with the same thread
+   count and matrix. Query heads must divide evenly into KV groups.
+3. Launch `kd_tq_attention` per token and query head. Use 128 threads for
+   prefill and 256 for decode. Pass the first zero-based position and token
+   count for either launch. Window zero includes the entire causal prefix.
+
+**NeDO** uses `nedo_pack` and `nedo_history` with 128 threads per block,
+one thread per feature or vertex respectively. For `N` vertices and `K`
+history slots, use `F = 3 × (1 + 2K)` and `N × F + 2` floats. Store the
+current gradient, K gradient frames and K displacement frames in xyz order.
+Append the RMS and scale divisors. Packing writes `N × F` features.
+History takes a 16-float control header followed by `3N` anchor and `3N`
+actual displacement floats. The position array starts six floats into
+the data buffer. Allocate at least `16 + 6N` floats for control,
+`6 + 3N` for data and `3N × (1 + 2K)` for the history input.
+Keep all flattened counts, including `N × F + 2`, `N × H` and `N × K`,
+within 2³¹−1 elements. Launch `nedo_global_mean_infer`
+with one block of 256 threads per channel. For unactivated linear heads,
+`kd_nedo_linear` takes input, transposed weights, bias, output, optional
+residual, vertex count, positive inner width and output width. Launch
+`ceil(vertices / 128)` by output width blocks of 128 threads. The dot
+product rounds each multiplication and addition separately.
+
+## Rebuild the standalone Linux compiler
+
+The [Linux/amd64 preview](../kudac/standalone/README.md) includes a
+Kuda-written compiler that rebuilds itself and compiles DeltaDB. It uses
+the Kuda scheduler in `emit/native/linux.kd`. Use this standalone compiler
+for the native Linux server. The release CLI has different target support.
 
 ## Use the Kuda-written compiler
 
@@ -285,11 +385,49 @@ exclusively. Choose a fresh path for each build. The compiler emits
 instructions, links calls and writes ELF, Mach-O or PE directly. The
 macOS output includes an ad-hoc signature.
 
-This path supports single-file numeric programs with a parameterless
+All eight platforms support single-file numeric programs with a parameterless
 `func main()` or `func main() -> i32`. They can use calls, recursion,
-loops, arrays, slices and records. Use the full `kuda` CLI for
-projects, standard streams, files, fallible functions and attestations.
-An unsupported target or operation returns an error.
+loops, arrays, slices and records. Use the full `kuda` CLI for projects
+and attestations.
+
+On Linux AMD64 and ARM64, the generated ELF executable can also read
+arguments with `os.argc()` and `os.argv(i)`, print to standard output or
+standard error, and read and write files. It calls the kernel directly
+and needs no C library. Try the line counter on Linux AMD64.
+
+```sh
+./bin/kudac build --target=native --platform=linux/amd64 examples/wc_script.kd ./wc
+./wc examples/wc_script.kd
+```
+
+`print`, `println` and `eprintln` accept `{}` placeholders for strings,
+booleans and integers. String lengths and indices count bytes. An argument
+past the end of the argument list yields an empty string. An invalid
+index or slice exits with status 70.
+
+Triple-quoted strings take their indentation from the closing line.
+Each nonblank line must begin with the same spaces and tabs. The compiler
+removes that prefix, preserves extra indentation and converts CRLF to LF.
+The Kuda-written compiler has room for 65,536 bytes of decoded string
+and byte literals per build. This includes format strings and the
+newlines between lines of a multiline string.
+
+The decode generator uses multiline strings for PTX blocks.
+Build it with the Kuda-written compiler on Linux AMD64.
+
+```sh
+./bin/kudac build --target=native --platform=linux/amd64 scripts/ptx_decode.kd ./emit-decode
+./emit-decode both > decode.ptx
+```
+
+Use `fs.exists(path)` to check a path. `fs.read_file(arena, path)` consumes
+space in a stack arena until the scope ends. `fs.write_file(path, data)`
+truncates the destination. `fs.create_executable(path, data)` requests mode
+`0700` and fails if the path exists. Paths must contain fewer than 1024
+bytes and no embedded NUL. Inspect `.val` and `.err` or propagate errors
+with `?` from a fallible function. An error that reaches `main` becomes
+the exit status. The other native platforms, WebAssembly and Go package
+targets reject programs that require these host operations.
 
 Use `math.round(x)` for ties away from zero and `math.round_even(x)` for
 ties to an even integer. For example, `math.round(-2.5)` returns `-3.0`
@@ -304,6 +442,103 @@ Assigning one record to another copies its fields, including fixed arrays.
 They cannot contain a slice into a function's storage. The Kuda-written
 compiler reserves up to 1 MiB for globals in these targets, rounding each
 variable's size up to a multiple of eight bytes.
+
+### Use wide integers, tuples and iterators on Linux
+
+With `kudac build --target=native` on `linux/amd64` or `linux/arm64`, you
+can combine two arrays in a single loop. This program prints `43`. The
+shorter array ends the zip, and the filter keeps only `2 * 20 + 3`.
+
+```kuda
+pkg pairs
+func main() {
+    let xs: [3]i32 = [1,2,3]
+    let ys: [2]i32 = [10,20]
+    let k: i32 = 3
+    let n = xs.iter().zip(ys).map(|pair| {
+        let (x,y) = pair;
+        x * y + k
+    }).filter(|x| x > 20).sum()
+    println(n)
+}
+```
+
+The compiler inlines local closures and keeps captured variables on the
+stack. Closures cannot escape their scope. The iterator chain uses no heap
+storage. Use `enumerate()` after a filter to number only the items that
+pass. Functions can return tuples of up to 16 fields. Destructure a tuple
+with `let (x,y) = pair` or read individual fields with `pair.f0` and `pair.f1`.
+
+For typed failures, declare a return type such as `u8 ! Bad`. Use `fail`
+with a unit, tuple or record variant. The `?` operator preserves the
+payload when propagating into a wider error set such as `i64 ! (Bad | Other)`.
+Use `match` to handle `Result.Ok(v)` and individual error variants.
+
+`i128` and `u128` use two 64-bit words, including in arguments and return
+values. Use the `i128` or `u128` suffix on large literals. Ordinary addition,
+subtraction and multiplication wrap. The `saturating_*` methods clamp the
+result. Overflow in `checked_*`, division by zero and out-of-range
+floating-point conversions to wide integers exit with status 70.
+
+Portable vectors such as `Vec<f32,4>` and `Vec<i32,4>` use scalar operations.
+Choose a power of two from 2 to 64 lanes, with at most 64 bytes per vector.
+Reductions such as `simd.reduce_add(v)` visit lanes in increasing index
+order, preserving the rounding order for floating-point sums. Stores
+require writable storage. Use constant lane indices for `simd.shuffle`.
+An active lane outside a slice exits with status 70.
+
+### Use typed stream grants on Linux
+
+Bind a capability interface to a schema entry with `@entry`. The opener
+checks the caller's `uses` permissions during lowering. For example,
+`Streams_open_stdout_as_Writer()?` requires write access to `/io/stdout`.
+Use `let child: Grant<Streams, Writer> = delegate(&parent)?` to delegate
+access. The child cannot expand the path, mode or set of verbs.
+
+A grant for `/io/stdin` can read into a mutable byte slice. Grants for
+`/io/stdout` and `/io/stderr` can write byte slices. Each call returns the
+number of bytes transferred. Invoking an authorized operation without a
+stream adapter returns error 13. Delegation beyond eight levels also
+returns 13.
+
+Revoking or closing a parent invalidates descendants, even if another
+grant reuses its slot. Using a stale handle returns error 9. Call `clunk`
+on each handle, including revoked handles, to release its slot. Lowering
+rejects named handles that are neither moved nor closed. The table holds
+256 handles. Opening or delegating when full returns error 28.
+
+The Linux native build supplies the built-in types for these features.
+The standalone `kudac check` command does not supply them. Run
+`kuda run scripts/test_kudac_native_v011.kd` and
+`kuda run scripts/test_kudac_native_io.kd` from the repository root.
+Both suites passed on Linux AMD64 with an empty `PATH` for the native
+compiler and its programs. The feature suite also verified ARM64 ELF64
+output. ARM64 execution was skipped because QEMU was unavailable.
+
+### Inspect a model directory
+
+Use the native compiler to list sections before loading a model.
+
+```sh
+./bin/kudac mll-dir < model.mll
+```
+
+The JSON lists the profile, declared file size and each section's tag,
+byte offset, size, flags and schema version. For example, an Eos language
+model can store its decoder in `XPLM`. A BERT package can have `XPBT`
+and `XPBW` sections. Use the Eos loader to validate and run the model.
+
+The native command reads up to 65,560 bytes from standard input, enough
+for a 24-byte header and 1,024 entries. It accepts a directory prefix
+without the model body. `payload_verified` is always false. The command
+checks directory bounds against the declared size, so it cannot detect
+missing model bytes, bad digests or invalid tensor data.
+
+The reader accepts MLL v1 files compatible with reader 1.0 and profiles
+1 through 3. It checks for 1 to 1,024 unique tags, non-overlapping ranges
+and inline, uncompressed sections. Tags must contain printable ASCII
+without double quotes or backslashes. An invalid directory produces an
+error on standard error and exits with status 1.
 
 ### Rebuild the Kuda-written compiler
 
@@ -344,7 +579,7 @@ for the byte offset and element count. This backend rejects slice returns.
 
 ## Reproduce a Linux release
 
-Run `make release` in a clean Git checkout on Linux with the Go version in
+Run `kuda run build.kd -- release` (or `kuda run scripts/release_native.kd`) in a clean Git checkout on Linux with the Go version in
 `go.mod`, Git, Bash, GNU tar, gzip, coreutils and readelf installed. The
 builder packages both `linux-amd64` and `linux-arm64` under `dist/`. Check
 the downloaded archive against its matching `.tar.gz.sha256` file with
@@ -355,4 +590,4 @@ Each archive includes both compiler executables, a native receipt and
 provenance for `kudac`, library and compiler sources in `share/kuda`,
 examples, the license, build information and a manifest of file hashes.
 The revision-stamped static CLI uses the software renderer.
-For native Vulkan on Linux amd64, build the regular CLI with `make build`.
+For native Vulkan on Linux amd64, build the regular CLI with `kuda run build.kd -- build`.

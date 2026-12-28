@@ -2,17 +2,6 @@
 
 Use `import std.math` for core scalar math and `import x.slides` for presentation timing. Kuda embeds both libraries in the compiler, so you can use them offline without adding dependencies to `kuda.toml`.
 
-Outside a project, `kuda build file.kd` and `kuda run file.kd` link the
-`std.*` and `x.*` functions the file uses. A standalone build ignores sibling
-files. To include local packages and their dependencies, build a directory
-or a file inside a project with a `kuda.toml` manifest.
-
-Project builds normally skip `*_test.kd`. Give `kuda check`, `kuda build` or
-`kuda run` an explicit test filename to include that file and the ordinary
-package sources. Other test files stay out. For an explicit test program
-with `func main()`, `kuda build --target=wasm32` exposes `main` and includes
-only its reachable code after checking the package permissions.
-
 ---
 
 ## 1. Project Layout & `kuda.toml` Manifest (`pkg/manifest.go`)
@@ -34,7 +23,22 @@ version = "0.1.0"
 edition = "2026"
 
 [dependencies]
+# Go-style versioned module dependency (resolved from $KUDA_MOD_CACHE):
+# shimu = "github.com/odvcencio/shimu@v0.1.0"
+#
+# Full form with explicit module/version, private flag, and capability ceiling:
+# internal_auth = { module = "github.com/myorg/auth", version = "v0.3.0", private = true, caps = ["/net:ro"] }
+#
+# Monorepo local path dependency:
 # helper = { path = "../helper" }
+
+[modules]
+# Private module globs (also honored via $KUDA_PRIVATE and $GOPRIVATE):
+# private = ["github.com/myorg/*", "corp.internal/*"]
+
+[replace]
+# Local development overrides (also honored via $KUDA_REPLACE="shimu=../shimu"):
+# shimu = "../shimu"
 
 [capabilities]
 # Default Plan 9 namespace allowlist enforced with KD4202
@@ -43,6 +47,12 @@ allow = ["/fs/workspace:ro", "/clock:ro"]
 [targets]
 enabled = ["bin", "gopkg", "wasm32", "js"]
 ```
+
+- **Go-Style & Private Module Resolution**:
+  - Resolution order: (1) `$KUDA_REPLACE` / `[replace]` override (matching alias or module path), (2) explicit `{ path = ... }`, (3) module cache `$KUDA_MOD_CACHE` (default `$XDG_CACHE_HOME/kuda/mod` or `$HOME/.cache/kuda/mod`), checking `private/<module>@<version>` before `<module>@<version>`.
+  - Fetch modules with `kuda run scripts/kuda_get.kd -- <module>@<version>` (or no args to fetch all `[dependencies]` from `kuda.toml`). Public modules resolve GitHub/GitLab/Codeberg directly or vanity domains via `?go-get=1`.
+  - **Private modules** (`private = true`, `[modules].private`, `$KUDA_PRIVATE`, or `$GOPRIVATE`) never hit public proxies or unauthenticated `?go-get=1` endpoints, auto-select SSH when `$SSH_AUTH_SOCK` or `~/.ssh/id_ed25519` is present, otherwise pass ephemeral HTTPS `Authorization: Bearer` headers from `$KUDA_GIT_TOKEN` / `$GITHUB_TOKEN` / `$GH_TOKEN` (`GIT_TERMINAL_PROMPT=0`, never written to disk), and store cached trees under `private/` with mode `0700`.
+  - Missing cached modules fail closed with actionable `KD5014`.
 
 - **Capability Allowlist Enforcement (`KD4202`)**: When `EnforceCapabilities` is enabled, `pkg.ValidateCapabilities` verifies every function's `uses` row is subsumed by `[capabilities]` in `kuda.toml`.
 - The [package resolver](../pkg/resolver.go) loads the `.kd` files in each package directory. It resolves embedded modules, local path dependencies, and subpackages, checks for import cycles (`KD5001`), and merges exported symbols into one checked `ir.Module`.
@@ -56,9 +66,10 @@ enabled = ["bin", "gopkg", "wasm32", "js"]
 |---|---|---|
 | `stdlib/*.kd` | 16 core modules imported as `std.*` | `collections`, `core`, `crypto`, `decimal`, `json`, `math`, `math3d`, `path`, `plan9`, `pqc`, `sci`, `sort`, `task`, `text`, `time`, `wire` |
 | `x/*.kd` | 7 application and incubator modules imported as `x.*` | `media`, `netplay`, `scene3d`, `slides`, `textlayout`, `turboquant`, `web` |
-| `std/*` | Go libraries for the host, GPU, and compiler runtime | `std/decimal`, `std/gfx3d`, `std/netplay`, `std/sci`, `std/task`, `std/turboquant`, `std/web` |
 
-Kuda imports use the final segment as the local name. For example, [`examples/fsm_tx.kd`](../examples/fsm_tx.kd) imports `x.turboquant` and calls `turboquant.FwhtInplaceF32`. Go code can still import `github.com/odvcencio/kuda/std/turboquant`. Kuda has retired the Go package `std/media`. Kuda media helpers live in `x.media`.
+Kuda imports use the final segment as the local name. For example, [`examples/fsm_tx.kd`](../examples/fsm_tx.kd) imports `x.turboquant` and calls `turboquant.FwhtInplaceF32`.
+
+> **Retired Go mirrors (`v0.12.0`)**: All pre-`v0.12.0` Go packages under `std/` (including `std/decimal`, `std/gfx3d`, `std/media`, `std/netplay`, `std/sci`, `std/task`, `std/turboquant`, and `std/web`) were retired in the `v0.12.0` Spartan Go cut (`#140`). Pure-Kuda modules live in `stdlib/*.kd` and `x/*.kd`. The full-stack web/HTTP/WS/SSE/Scene3D/KDB framework lives at [`https://github.com/odvcencio/shimu`](https://github.com/odvcencio/shimu), and DeltaDB lives at [`https://github.com/odvcencio/deltadb`](https://github.com/odvcencio/deltadb).
 
 Run `kuda doctor` to list both embedded libraries. The Go packages [`stdlib`](../stdlib/stdlib.go) and [`x`](../x/x.go) each expose `Modules()`, `Source(name)`, and `FS()`. For example, `x.Source` accepts `"slides"`, `"x.slides"`, and `"slides.kd"`.
 
@@ -173,12 +184,29 @@ func main() -> i32 {
 }
 ```
 
-### Replaying simulations on Go hosts
+### Wrap a phase or take the shortest turn
 
-Use [`std/sci/detmath`](../std/sci/detmath) when a recorded simulation
-depends on the exact binary64 results of `Atan2`, `Acos`, `Sin`, `Cos` and `Exp`. For
-example, this function computes the same directional weight on amd64,
-arm64 and Go's `js/wasm` target.
+Import `std.sci` to work with periodic coordinates. For a period of one turn,
+`sci.ModF64(1.75, 1.0)` gives the phase `0.75`. To turn from `0.125` to
+`0.875`, use `sci.RemainderF64(0.875 - 0.125, 1.0)`. The result is
+`-0.25`, a quarter turn backwards.
+
+| Functions | Integer quotient used for the remainder |
+| --- | --- |
+| `ModF32`, `ModF64` | Truncated toward zero. A negative dividend gives a negative or zero result. |
+| `RemainderF32`, `RemainderF64` | Nearest integer, with ties going to the even integer. |
+
+Both operations preserve the dividend's sign on zero. A finite dividend
+passes through unchanged for an infinite divisor. A zero divisor, an
+infinite dividend or either argument being NaN gives NaN.
+
+### Historical Go host helper notes (retired in `v0.12.0`)
+
+The pre-`v0.12.0` Go helper packages documented below (`std/sci/detmath`, `std/sci/rigid`, `std/gfx3d`, and `std/netplay/replay`) were removed from this repository in the `v0.12.0` Spartan Go cut (`#140`). For current pure-Kuda modules, use `std.sci`, `std.math3d`, `x.scene3d`, and `x.netplay`.
+
+### Replaying simulations on Go hosts (retired `std/sci/detmath`)
+
+The retired `github.com/odvcencio/kuda/std/sci/detmath` package computed reproducible binary64 results of `Atan2`, `Acos`, `Sin`, `Cos` and `Exp` across amd64, arm64 and Go's `js/wasm` target.
 
 ```go
 import "github.com/odvcencio/kuda/std/sci/detmath"
@@ -189,17 +217,15 @@ func directionalWeight(y, x float64) float64 {
 }
 ```
 
-Angles are in radians. The functions round intermediate products before
+Angles are in radians. The functions rounded intermediate products before
 addition to keep results stable on CPUs with fused multiply-add. Apply
 the same rule to surrounding calculations, for example
-`float64(a*b) + c`. The [bit-pattern tests](../std/sci/detmath/detmath_test.go)
-pin the replay results, including signed zeros and exceptional inputs.
-This Go package uses only the standard library. Kuda source keeps the
-existing `std.math` functions and their own numerical guarantees.
+`float64(a*b) + c`. The package used only the standard library. Kuda source
+keeps the existing `std.math` functions and their own numerical guarantees.
 
-### Apply an impulse away from the center of mass
+### Apply an impulse away from the center of mass (retired `std/sci/rigid`)
 
-Use [`rigid.PointImpulse`](../std/sci/rigid/impulse.go) to compute the
+The retired `rigid.PointImpulse` computed the
 velocity changes from one impact. Here a 2 N·s push along +X, one meter
 above the center of a 2 kg body, adds 1 m/s along +X and −0.5 rad/s about Z.
 
@@ -220,9 +246,9 @@ current velocities once. Zero inverse mass fixes translation, and a zero
 tensor fixes rotation. The function applies no minimum offset. It returns
 zero deltas and `false` for negative inverse mass, nonfinite data or overflow.
 
-### Rotate a model and sample its joints in Go
+### Rotate a model and sample its joints in Go (retired `std/gfx3d`)
 
-Use [`gfx3d.Quat64`](../std/gfx3d/rotation.go) for replay calculations.
+The retired `gfx3d.Quat64` provided replay quaternion calculations.
 The components are X, Y, Z, W, with W the scalar. Keep the local keys and
 the rotation about a joint axis in binary64 until the transform is ready.
 
@@ -432,13 +458,13 @@ at least 1e-6, drag in [0, 1] and nonnegative stiffness, time and radii.
 ### Updating existing projects
 
 1. Change imports for the seven application modules to `x.<name>`. Calls using the short name stay the same.
-2. Import `std.collections` for both fixed-capacity and arena-backed collections. The generic `Ring` and `Slab` helpers keep their names. For `Ring64` use `Ring64Init`, `Ring64Push`, and `Ring64Pop`. For `Slab64` use `Slab64Init`, `Slab64Get`, and `Slab64Has`.
+2. Import `std.collections` for both fixed-capacity and arena-backed collections. Use the generic `Ring<T, N>`, `Ring<T>`, `Map<K, V>`, `Set<T>`, `OrderedMap<K, V>`, `ArrayVec<T, N>`, `SmallVec<T, N>`, and `Slab<T>` APIs with receiver methods returning `?T` / `?V`. For `Slab64` use `Slab64Init`, `Slab64Get`, and `Slab64Has`. (Legacy non-generic `Ring64`, `HashMap64`, and `MapU64` have been retired.)
 3. Use `std.math` for the `F32` and `F64` forms of `Clamp`, `Fract`, `Lerp`, `Remap`, `Saturate`, and `Sign`. Keep using `std.sci` for geometry, signal processing, and statistics.
 4. Run `kuda lock` to refresh an existing lockfile. Kuda records embedded modules with paths such as `std://math` and `x://slides` and includes both libraries' imported sources in `stdlib_digest`.
 
-### Save and replay a fixed-step simulation in Go
+### Save and replay a fixed-step simulation in Go (retired `std/netplay/replay`)
 
-Import `github.com/odvcencio/kuda/std/netplay/replay`. Implement
+The retired `github.com/odvcencio/kuda/std/netplay/replay` package was removed in `v0.12.0` (`#140`). It implemented
 `Tick(map[string]replay.Input)`, `Snapshot() []byte` and `Restore([]byte)`.
 Take the recording from the live game and play it on a separate instance.
 

@@ -5,8 +5,8 @@ import "math"
 // Encoding helpers keep all register allocation and MIR traversal independent
 // of the host running the compiler. Reserved scratch registers never hold
 // values across an operation or a call.
-func xr(r reg) byte   { return [...]byte{0, 1, 2, 8, 9, 10, 11, 6, 7, 5, 4, 15, 3, 12, 13, 14}[r] }
-func ar(r reg) uint32 { return [...]uint32{0, 1, 2, 3, 4, 5, 15, 6, 7, 29, 31, 28, 19, 20, 21, 22}[r] }
+func xr(r reg) byte   { return [...]byte{0, 1, 2, 8, 9, 10, 11, 6, 7, 5, 4}[r] }
+func ar(r reg) uint32 { return [...]uint32{0, 1, 2, 3, 4, 5, 15, 6, 7, 29, 31}[r] }
 
 func (m *assembler) rex(w bool, r, rm byte) {
 	prefix := byte(0x40) | (r>>3)<<2 | rm>>3

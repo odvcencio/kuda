@@ -38,12 +38,13 @@ toolchain, external assembler, linker, shared libraries or source cache.
 
 ## Verify the bootstrap in isolation
 
-The optional verification script needs Bash, standard Linux command-line
+The optional Kuda verifier needs standard Linux command-line
 utilities, `readelf` and Bubblewrap with unprivileged namespaces enabled.
 These tools run outside the compiler. Choose a new output directory.
 
 ```sh
-scripts/selfhost_native.sh ./bin/kuda ./proof "$db"
+./bin/kuda build -o ./verify scripts/selfhost_native.kd
+./verify ./bin/kuda ./proof "$db"
 ```
 
 Omit the final argument to check just the compiler. Each compiler invocation
@@ -55,8 +56,23 @@ also compares the two server executables. Run the live protocol suite
 separately with Python.
 
 ```sh
-python3 "$db/tests/e2e_live_test.py" --binary ./proof/four/server/deltadbd
+python3 "$db/tests/e2e_live_test.py" --binary ./proof/serverB/program
 ```
+
+## Package a verified compiler
+
+Run the following from a clean Kuda checkout with the preview compiler
+on your path. The destination must be new. The packager runs the verifier,
+includes the Git revision, and rebuilds from just the packaged sources.
+
+```sh
+kuda build -o "$TMPDIR/package-native" scripts/package_selfhost_native.kd
+"$TMPDIR/package-native" "$(command -v kuda)" ./dist/standalone
+```
+
+If an older seed lacks script support, first use it to build
+`kudac/standalone` with its embedded library. Use that output to rebuild
+once with `--bundle kudac/standalone/native.libs` from the repository root.
 
 ## Scope and trust
 

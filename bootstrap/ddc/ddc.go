@@ -106,21 +106,13 @@ func GenerateSeed(ctx context.Context, repoRoot, seedDir string) (*SeedManifest,
 		}
 		cli.Write(body)
 	}
-	mod, diags, err := frontend.Compile("kudac1_cli.kd", cli.Bytes())
-	if err != nil {
-		return nil, fmt.Errorf("compile kudac1: %w\n%s", err, frontend.RenderDiagnostics(cli.Bytes(), diags))
-	}
 	tmp, err := os.MkdirTemp("", "ddc-build-")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(tmp)
 	bin := filepath.Join(tmp, "kudac1")
-	werror := true
-	build, err := c23.Build(ctx, mod, c23.BuildOptions{
-		OutputPath: bin, OptLevel: "-O3", WarningsAsErrors: &werror,
-		NoCache: true, SourceBytes: cli.Bytes(),
-	})
+	build, err := compileKD(ctx, "kudac1_cli.kd", cli.Bytes(), bin, "-O3")
 	if err != nil {
 		return nil, fmt.Errorf("build kudac1: %w", err)
 	}
@@ -203,17 +195,48 @@ func validDigest(sum string) bool {
 	return err == nil && len(sum) == 2*sha256.Size && sum == strings.ToLower(sum)
 }
 
+func compileKD(ctx context.Context, name string, src []byte, outPath, opt string) (*c23.BuildResult, error) {
+	mod, diags, err := frontend.Compile(name, src)
+	if err != nil || len(diags) > 0 {
+		return nil, fmt.Errorf("compile %s: %v\n%s", name, err, frontend.RenderDiagnostics(src, diags))
+	}
+	werror := true
+	return c23.Build(ctx, mod, c23.BuildOptions{OutputPath: outPath, OptLevel: opt, WarningsAsErrors: &werror, NoCache: true, SourceBytes: src})
+}
+
+// CompileKDScript compiles a KudaScript (.kd) file to a native binary.
+func CompileKDScript(ctx context.Context, scriptPath, outPath string) error {
+	src, err := os.ReadFile(scriptPath)
+	if err != nil {
+		return err
+	}
+	_, err = compileKD(ctx, scriptPath, src, outPath, "-O2")
+	return err
+}
+
 // RunZeroGoBootstrap runs the standalone script in a fresh output directory.
 // With blockGo, even an ignored attempt to execute go via PATH fails the run.
 func RunZeroGoBootstrap(ctx context.Context, scriptPath, seedDir, blobPath, srcDir, outDir, ccPath, pkgPath string, extraCFlags string, blockGo bool) (*BootstrapResult, error) {
-	args := []string{scriptPath, "--seed", seedDir, "--blob", blobPath, "--src", srcDir, "--out", outDir, "--cc", ccPath}
+	args := []string{"--seed", seedDir, "--blob", blobPath, "--src", srcDir, "--out", outDir, "--cc", ccPath}
 	if pkgPath != "" {
 		args = append(args, "--pkg", pkgPath)
 	}
 	if extraCFlags != "" {
 		args = append(args, "--cflags", extraCFlags)
 	}
-	cmd := exec.CommandContext(ctx, "sh", args...)
+	runBin := scriptPath
+	if strings.HasSuffix(scriptPath, ".kd") {
+		sb, err := os.MkdirTemp("", "ddc-script-")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(sb)
+		runBin = filepath.Join(sb, "bootstrap_zero_go")
+		if err := CompileKDScript(ctx, scriptPath, runBin); err != nil {
+			return nil, err
+		}
+	}
+	cmd := exec.CommandContext(ctx, runBin, args...)
 	var marker string
 	if blockGo {
 		bin, err := os.MkdirTemp("", "ddc-bin-")

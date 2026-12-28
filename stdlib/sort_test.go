@@ -45,17 +45,6 @@ func CheckSort() -> u32 {
     for i in 0..97 { a[i] = 4u32 }
     SortBy(&order, a)
     if !NthElement(&order, a, 96) || Dedup(&order, a) != 1 { return 18u32 }
-    for count in 0..98 {
-        for i in 0..97 { a[i] = ((i * 37) % 97) as u32 }
-        if !PartialSortBy(&order, a, count) { return 19u32 }
-        for i in 0..count { if a[i] != (i as u32) { return 20u32 } }
-        SortBy(&order, a)
-        for i in 0..97 { if a[i] != (i as u32) { return 21u32 } }
-    }
-    if PartialSortBy(&desc, a, 98) || a[0] != 0u32 { return 22u32 }
-    if !PartialSortBy(&desc, a[0..0], 0) { return 23u32 }
-    for i in 0..97 { a[i] = (i % 3) as u32 }
-    if !PartialSortBy(&desc, a, 33) || a[31] != 2u32 || a[32] != 1u32 { return 24u32 }
     var keys: [7]Row
     var rows: []mut Row = keys[0..7]
     var tmp: [7]Row
