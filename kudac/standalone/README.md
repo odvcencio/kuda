@@ -1,6 +1,6 @@
 # Rebuild Kuda with the standalone Linux compiler
 
-Run these commands from the extracted Linux/amd64 bundle. Choose new
+Run these commands from the extracted Linux/amd64 or Linux/arm64 bundle. Choose new
 output names. Native builds create executables exclusively. Use a fresh
 output path for each build.
 
@@ -20,6 +20,25 @@ the parser tables from `grammar/kuda.rules`. Use it after editing the
 grammar, runtime or standard library. Manifest paths are relative to the
 working directory. Only use a trusted library manifest. It defines the private
 Linux runtime and its system call interface.
+
+## Run a program or rebuild from a checkout
+
+```sh
+./bin/kuda run examples/hello_cell.kd
+./bin/kuda run examples/wc_script.kd -- README.md
+```
+
+The driver accepts a source file or a package directory. The first
+`--` separates the input from program arguments. The standalone driver
+does not consult `KUDA_STAGE0` or execute a neighboring `kuda-stage0`.
+Run a separate legacy CLI explicitly for unsupported tools and targets.
+
+In a source checkout, set `KUDA_BIN` to the absolute path of the current
+compiler and run `"$KUDA_BIN" run build.kd -- build`. The build task compiles
+twice from the source bundle, compares every byte and renames the second
+executable to `dist/kuda` only on success. The bootstrap task runs the
+isolation checks described below on Linux/amd64. The Go test, race, vet
+and fuzz tasks still use the legacy toolchain.
 
 ## Generate a parser table
 
@@ -42,6 +61,10 @@ can have an empty production. The generator builds lexical states, LR
 kernels, LALR lookaheads and compressed action rows. Unresolved conflicts
 stop generation. The lexical classes for numbers, comments, strings and
 paths live in `kudac/standalone/generate_lex.kd`.
+
+Every source-bundle build parses all bundled Kuda files using the newly
+generated table. This catches syntax errors in unused modules. It does
+not type-check the compiler library as a single package.
 
 The source bundle treats `--tables FILE` as an optional byte comparison.
 A mismatching file stops the build. The standalone generator targets
@@ -76,7 +99,16 @@ Use `build -o OUTPUT INPUT` for the package compiler. The single-file
 driver takes positional paths, for example
 `build --target=native --platform=linux/arm64 input.kd output`. It
 has different runtime and language coverage. The package compiler
-builds the compiler itself and DeltaDB on Linux/amd64.
+builds the compiler itself and DeltaDB on Linux/amd64 and Linux/arm64.
+It defaults to the host platform. Either compiler can emit both targets.
+
+```sh
+./bin/kuda build --platform=linux/arm64 -o ./hello-arm examples/hello_cell.kd
+./bin/kuda build --platform=linux/amd64 -o ./hello-x86 examples/hello_cell.kd
+```
+
+Use `run` for the host platform. To execute a cross-compiled file, move it
+to a matching host or use a compatible emulator.
 
 Native package builds run the checker on the loaded files for each
 local package before code generation. The same 256 KiB normalized source
@@ -87,12 +119,73 @@ transition names, reachability and nonterminal states with no outgoing
 edges. Call targets in other packages, type inference, aliases and
 indirect calls still need deeper analysis.
 
-The checker, verifier and package build share two safety checks. KD3006
+The checker follows direct moves and borrows of linear locals, checks
+each branch at scope exit and verifies calls against declared typestate
+transitions. It also diagnoses unsafe cleanup and cancellation, unhandled
+typed results, invalid error propagation, incomplete error matches and
+invalid trace contexts. Tuple destructuring, closure capture and iterator
+checks cover directly visible bindings. These checks do not establish that
+every runtime will invoke a destructor.
+
+For `@no_panic`, the checker follows direct calls within the package.
+It accepts a division by a nonzero literal or a simple return immediately
+after a guard that exits for a zero divisor. More complex proofs and
+indirect calls remain incomplete. The verifier reports a concrete
+division counterexample once when it identifies the same operation.
+The checker and build still reject that operation with `KD3204`.
+
+Use `check` to test a declaration or an expression and `verify` to test
+the same program for concrete counterexamples. For instance, a velocity
+computed from metres divided by seconds can have the correct unit and
+still fail verification for a zero time interval.
+
+The checker compares named trait implementations and method signatures,
+checks direct type bounds at calls and rejects recursive value layouts.
+It checks fixed-width wire sizes and packed bit counts when the field
+sizes are known. For generic arrays it substitutes literal lengths and
+checks simple numeric preconditions on the declared structure.
+
+For `@prove_fused` and `@assert_fact(fused = true)`, the driver checks
+the native intermediate representation before and after optimization.
+It looks for a reachable iterator loop with one cursor advance, no
+nested loop and no bulk copy in the loop body. This check covers the
+native iterator lowering and does not issue a formal proof receipt.
+
+The constant evaluator checks integer arithmetic through 64 bits for
+literal expressions and previously defined constants. The unit checker
+tracks products, ratios and integer exponents of named units on type
+aliases and constants. It checks square roots for even exponents. This
+analysis is incomplete for inferred types and indirect calls.
+
+Checks for raw pointers, volatile memory, foreign calls and assembly use
+separate permission rows. A read grant for `/unsafe/mmio` permits a
+volatile load. It cannot authorize a raw pointer dereference.
+
+The checker, verifier and package build share safety checks. KD3006
 compares literal arena capacities and nested parallel groups with the
 declared limits. KD3007 detects conflicting direct access to a captured
 name across branches, including mixed atomic and ordinary access. These
 checks do not establish race freedom through aliases or function calls.
 An arena with an unevaluated capacity fails a declared arena budget.
+
+## Count calls and loop iterations
+
+Run this example from the extracted archive.
+
+```sh
+./bin/kuda build --instrument=counts -o ./counted kudac/standalone/testdata/counts.kd
+./counted
+```
+
+After `main` returns, the program writes counts to standard error.
+`call` counts function entries, `loop_entry` counts visits to a loop
+and `source_elem` counts iterations that entered the body. The numbers
+saturate at the largest unsigned 64-bit value. Counts cover reachable
+application code. Runtime helpers are excluded. A trap or explicit
+process exit skips the report. The compiler rejects instrumentation of
+`@realtime` code with KD3402. The default `--instrument=none` emits no
+counters. Native package builds accept `--simd=auto` and `--simd=scalar`.
+A forced SIMD feature that this backend cannot emit produces KD2414.
 
 ## Check a manifest
 
@@ -104,10 +197,19 @@ inputs, including local imports, before writing the executable. An
 explicit empty `allow` list denies every capability. Unknown requests
 cannot use a process-execution grant.
 
-When `kuda.lock` is present the driver checks the manifest and the recorded
-source digests. An unlisted compiler input fails with KD5010. The current
-lock format supports package-local basenames. Dependency enumeration,
-custom capability paths and full workspace policy still have limits.
+Use `check --json path/to/kuda.toml` for a machine-readable manifest
+result. Checking or verifying a directory with a manifest checks the
+manifest before the source. `/proc:exec` permits process execution.
+`/proc:rw` does not grant that permission.
+
+When `kuda.lock` is present the driver checks manifest and source digests.
+An unlisted compiler input or changed content fails with KD5010. Version 2
+also checks declared permission paths and modes, the four package budget
+maxima, exported `@no_panic` functions and exported `@shareable` types.
+KD4305 reports broader permissions or lost contracts. KD4306 reports
+unapproved unsafe permissions. The driver reads canonical version 1 and
+2 locks with package-local source basenames. It does not infer every
+implicit permission, regenerate locks, or enforce all workspace policies.
 
 ## Build DeltaDB
 
@@ -122,7 +224,7 @@ db=../deltadb
 ```
 
 The standalone compiler reads Kuda files, resolves imports, checks and
-lowers reachable functions, and writes an x86-64 ELF directly. It uses
+lowers reachable functions, and writes an AMD64 or ARM64 ELF directly. It uses
 Linux system calls. The compiler and server need no Go installation, C
 toolchain, external assembler, linker, shared libraries or source cache.
 
@@ -151,7 +253,7 @@ python3 "$db/tests/e2e_live_test.py" --binary ./proof/serverB/program
 
 ## Package a verified compiler
 
-Run the following from a clean Kuda checkout with the preview compiler
+Run the following from a clean Linux/amd64 Kuda checkout with the preview compiler
 on your path. The destination must be new. The packager runs the verifier,
 includes the Git revision, and rebuilds from the packaged sources. It
 runs the native I/O and language tests from the bundle before creating
@@ -163,13 +265,19 @@ kuda build -o "$TMPDIR/package-native" scripts/package_selfhost_native.kd
 "$TMPDIR/package-native" "$(command -v kuda)" ./dist/standalone
 ```
 
-Use a seed with the standalone command driver. The first compiler
-build uses its embedded parser. The next two generate their own tables
-from the supplied grammar and compare the resulting executables.
+Add `--both` after the output directory to require the ARM64 compiler
+archive as well. This requires `qemu-aarch64` on the packaging host. The
+ARM64 compiler must reproduce itself and the original AMD64 compiler.
+The release task runs this mode by default.
+
+Use a seed with the standalone command driver and native grammar
+generator. The first three builds use the supplied grammar and runtime
+sources. The fourth uses the rebuilt compiler's embedded copy. Stages
+two through four must match byte for byte.
 
 ## Scope and trust
 
-This preview runs on Linux/amd64. The initial
+This preview runs on Linux/amd64 and Linux/arm64. The initial
 seed was bootstrapped with the earlier Go-based Kuda native compiler.
 The compiler in this archive generates its parser tables in Kuda.
 Rebuilding from the packaged sources requires only the supplied ELF. A fixed

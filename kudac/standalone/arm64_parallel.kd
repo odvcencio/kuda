@@ -1,0 +1,151 @@
+pkg main
+
+// ARM64 uses x19 for the same worker record as r15 on amd64. Each
+// suspended frame starts with the saved frame pointer and link register.
+// The epilogue restores either a parked frame or a fresh branch frame.
+func armStart(workers: usize) {
+    armImm(19,workers)
+    scheduler("Start")
+    for i in 1..threads {
+        armImm(0,0x50f00)
+        armImm(1,workers+(i+1)*WorkerSize)
+        for reg in 2..5 { armImm(reg,0) }
+        armImm(8,220) // clone
+        arm(0xd4000001)
+        test()
+        branch(12,trapPC)
+        let parentPath = jump(5)
+        armImm(19,workers+i*WorkerSize)
+        armImm(9,i)
+        arm(0xf9000269)
+        arm(0x910003fd)
+        scheduler("Start")
+        branch(0,trapPC)
+        here(parentPath)
+    }
+}
+
+func armFutex(op: usize,value: usize) {
+    arm(0xaa0703e0)
+    armImm(1,op)
+    armImm(2,value)
+    armImm(3,0)
+    armImm(8,98)
+    arm(0xd4000001)
+}
+func armMutex(enter: bool) {
+    // The lock occupies an aligned eight-byte cell. Futex waits use
+    // the low 32 bits and the same 0/1/2 protocol as the amd64 runtime.
+    armImm(7,lockAddr)
+    if enter {
+        armImm(0,1)
+        armAtomic("xchg_i64")
+        test()
+        let fast = jump(4)
+        let retry = pc
+        armImm(0,2)
+        armAtomic("xchg_i64")
+        test()
+        let locked = jump(4)
+        armFutex(128,2)
+        branch(0,retry)
+        here(locked)
+        here(fast)
+    } else {
+        armImm(0,0)
+        armAtomic("xchg_i64")
+        arm(0xf100081f)
+        let fast = jump(5)
+        armFutex(129,1)
+        here(fast)
+    }
+}
+
+func armKernelNumber(name: str) -> usize {
+    if name == "affinity" { return 123 }
+    if name == "eventFD" { return 19 }
+    if name == "notifyFD" { return 64 }
+    if name == "drainFD" { return 63 }
+    if name == "peerFD" { return 205 }
+    if name == "socket" { return 198 }
+    if name == "connectFD" { return 203 }
+    if name == "acceptFD" { return 242 }
+    if name == "sendFD" || name == "datagramOut" { return 206 }
+    if name == "recvFD" || name == "datagramIn" { return 207 }
+    if name == "shutdownFD" { return 210 }
+    if name == "bindFD" { return 200 }
+    if name == "listenFD" { return 201 }
+    if name == "localFD" { return 204 }
+    if name == "setOpt" { return 208 }
+    if name == "getOpt" { return 209 }
+    if name == "closeFD" { return 57 }
+    problem("unsupported ARM64 Linux operation")
+    return 0
+}
+
+func armWait() {
+    // ppoll takes a timespec pointer, or NULL for an infinite wait.
+    let ts = slot(16)
+    arm(0xf9400ce9)
+    armImm(2,0)
+    arm(0xf100013f)
+    let forever = jump(12)
+    armImm(10,1000000000)
+    arm(0x9aca092b) // udiv x11, x9, x10
+    arm(0x9b0aa569) // msub x9, x11, x10, x9
+    armAddress(2,ts)
+    arm(0xa900244b)
+    here(forever)
+    armImm(3,0)
+    armImm(4,0)
+    armImm(8,73)
+}
+func armNetwork(f: usize,name: str) {
+    if namespace != netNS || !parallel { problem("invalid ARM64 scheduler operation") }
+    if name == "workerIndex" { arm(0xf9400260) }
+    else if name == "workerCount" { armImm(0,threads) }
+    else if name == "acquire" || name == "release" {
+        armMutex(name == "acquire")
+        return
+    } else if name == "ticks" {
+        callFunction(routine(systemNS,"clock_mono_ns"))
+        return
+    } else if name == "newFrame" {
+        arm(0xf94004e0)
+        armImm(9,FiberSize)
+        arm(0x9b097c00)
+        armAdd(0,fiberBase-16)
+        arm(0xa94128e9) // ldp x9, x10, [x7, #16]
+        arm(0xa9002809)
+    } else if name == "park" {
+        armImm(9,WorkerSize-32)
+        arm(0x8b090269)
+        arm(0x9100013f) // mov sp, x9
+        arm(0xf90007fd)
+        arm(0xf9400a69)
+        arm(0xf9000be9)
+        scheduler("Pick")
+        arm(0xf94003fd)
+        return
+    } else if name == "restore" {
+        arm(0xf94004e9)
+        arm(0xf9000a69)
+        arm(0xf94000e0)
+        test()
+        let mainStack = jump(4)
+        armImm(9,FiberSize)
+        arm(0x9b097c00)
+        armAdd(0,fiberBase-FiberSize+16384)
+        here(mainStack)
+        arm(0xf9000660)
+        return
+    } else {
+        for i in 0..6 {
+            if funcs[f].size >= 16+i*8 { arm(0xf94000e0 | ((i+1)<<10) | i) }
+        }
+        if name == "waitEvents" { armWait() }
+        else { armImm(8,armKernelNumber(name)) }
+        arm(0xd4000001)
+    }
+    arm(0xf90000e0)
+}

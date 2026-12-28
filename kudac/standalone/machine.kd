@@ -1,6 +1,6 @@
 pkg main
 
-// Linux x86-64. Read-only code and literals occupy one load segment.
+// Linux amd64 and arm64. Read-only code and literals occupy one load segment.
 // Globals and the process entry stack pointer live in loader-zeroed memory.
 const (
     Base: usize = 0x400000
@@ -34,6 +34,7 @@ func slot(n: usize) -> usize {
 }
 
 func patch(at: usize, value: usize, width: usize) {
+    if at > image.len || width > image.len-at { problem("native patch overflow") }
     var x = value
     for i in 0..width {
         image[at+i] = x as u8
@@ -53,40 +54,55 @@ func raw(s: []u8) {
 func int32(n: usize) { patch(pc,n,4); pc = pc+4 }
 func int64(n: usize) { patch(pc,n,8); pc = pc+8 }
 func imm(n: usize) {
+    if arm64 { armImm(0,n); place = false; return }
     if n <= 0xffffffff { byte(0xb8); int32(n) }
     else { raw(b"\x48\xb8"); int64(n) }
     place = false
 }
-func addr(off: usize) { raw(b"\x48\x8d\x85"); int32(0-off); place = true }
-func save(off: usize) { raw(b"\x48\x89\x85"); int32(0-off) }
-func reload(off: usize) { raw(b"\x48\x8b\x85"); int32(0-off); place = false }
-func rcx(off: usize) { raw(b"\x48\x8b\x8d"); int32(0-off) }
-func rdi(off: usize) { raw(b"\x48\x8b\xbd"); int32(0-off) }
-func target(off: usize) { raw(b"\x48\x8d\xbd"); int32(0-off) }
-func addOff(n: usize) { if n != 0 { raw(b"\x48\x05"); int32(n) } }
+func addr(off: usize) {
+    if arm64 { armAddress(0,off) } else { raw(b"\x48\x8d\x85"); int32(0-off) }
+    place = true
+}
+func save(off: usize) { if arm64 { armSave(off) } else { raw(b"\x48\x89\x85"); int32(0-off) } }
+func reload(off: usize) {
+    if arm64 { armReload(0,off) } else { raw(b"\x48\x8b\x85"); int32(0-off) }
+    place = false
+}
+func rcx(off: usize) { if arm64 { armReload(1,off) } else { raw(b"\x48\x8b\x8d"); int32(0-off) } }
+func rdi(off: usize) { if arm64 { armReload(7,off) } else { raw(b"\x48\x8b\xbd"); int32(0-off) } }
+func target(off: usize) { if arm64 { armAddress(7,off) } else { raw(b"\x48\x8d\xbd"); int32(0-off) } }
+func addOff(n: usize) { if n != 0 { if arm64 { armAdd(0,n) } else { raw(b"\x48\x05"); int32(n) } } }
 func spill() -> usize { let p = slot(8); save(p); return p }
 func jump(cond: usize) -> usize {
+    if arm64 {
+        if cond != 0 { arm(0x54000040 | (armCond(cond)^1)) }
+        let mark = pc
+        arm(0x14000000)
+        return mark
+    }
     if cond == 0 { byte(0xe9) }
     else { byte(0x0f); byte(128+cond) }
     let at = pc
     int32(0)
     return at
 }
-func fix(at: usize, dest: usize) { patch(at,dest-at-4,4) }
+func fix(at: usize, dest: usize) { if arm64 { armReloc(at,dest) } else { patch(at,dest-at-4,4) } }
 func here(at: usize) { fix(at,pc) }
 func branch(cond: usize, dest: usize) { fix(jump(cond),dest) }
-func test() { raw(b"\x48\x85\xc0") }
-func flag(cond: usize) { byte(15); byte(144+cond); byte(192); raw(b"\x0f\xb6\xc0") }
+func test() { if arm64 { arm(0xf100001f) } else { raw(b"\x48\x85\xc0") } }
+func flag(cond: usize) { if arm64 { armFlag(cond) } else { byte(15); byte(144+cond); byte(192); raw(b"\x0f\xb6\xc0") } }
 func clear(off: usize, n: usize) {
     if n == 0 { return }
     target(off)
-    raw(b"\x31\xc0\xb9"); int32(n); raw(b"\xf3\xaa")
+    if arm64 { armBlock(n,true) } else { raw(b"\x31\xc0\xb9"); int32(n); raw(b"\xf3\xaa") }
 }
 func copy(n: usize) {
+    if arm64 { armBlock(n,false); return }
     raw(b"\x48\x89\xc6\xb9"); int32(n); raw(b"\xf3\xa4")
 }
 
 func narrow(t: usize) {
+    if arm64 { armNarrow(t); return }
     let n = types[t].size
     if n == 1 {
         if signed(t) { raw(b"\x48\x0f\xbe\xc0") }
@@ -103,6 +119,7 @@ func narrow(t: usize) {
 func loadValue(t: usize) {
     readOnlyPlace = false
     if place && !block(t) {
+        if arm64 { armLoad(t); place = false; return }
         let n = types[t].size
         if n == 1 {
             if signed(t) { raw(b"\x48\x0f\xbe\x00") }
@@ -120,6 +137,7 @@ func loadValue(t: usize) {
 func storeValue(t: usize) {
     let n = types[t].size
     if block(t) { copy(n) }
+    else if arm64 { armStore(n) }
     else if n == 8 { raw(b"\x48\x89\x07") }
     else if n == 4 { raw(b"\x89\x07") }
     else if n == 2 { raw(b"\x66\x89\x07") }
@@ -133,16 +151,18 @@ func literal(data: []u8) {
     int64(data.len)
     raw(data)
     byte(0)
+    if arm64 { while pc%4 != 0 { byte(0) } }
     here(end)
     imm(Base+at)
 }
 func terminate(code: usize) {
+    if arm64 { armImm(0,code); armExit(); return }
     byte(0xbf); int32(code)
     raw(b"\xb8\xe7\x00\x00\x00\x0f\x05\x0f\x0b")
 }
 func finishELF() {
     patch(0,0x00010102464c457f,8)
-    patch(16,0x00000001003e0002,8)
+    if arm64 { patch(16,0x0000000100b70002,8) } else { patch(16,0x00000001003e0002,8) }
     patch(24,Base+192,8)
     patch(32,64,8)
     patch(52,64,2)

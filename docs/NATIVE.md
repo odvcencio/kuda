@@ -287,7 +287,7 @@ and results except where indicated. Bias pointers may be null.
 
 ### Expert sums, speech, embeddings and Selena textures
 
-Run `kuda run scripts/ptx_readout.kd` to emit three FP32 kernels for
+Run `kuda run scripts/ptx_readout.kd` to emit five kernels for
 SM 7.5 or later. Pass device pointers before the 32-bit dimensions.
 Keep element counts within signed 32-bit range.
 
@@ -296,6 +296,23 @@ Keep element counts within signed 32-bit range.
   and one thread per four columns. The width must be divisible by four.
   Align the rows, output and optional bias to 16 bytes. Experts contribute
   in input order. A count of zero returns the bias or zeros.
+- `kd_expert_tq3` computes paired rows from routed three-bit expert banks.
+  Supply the bank, rotated input, output, route IDs, centroid table, norm
+  format, rows, columns, expert pitch in bytes, input stride in floats and
+  expert count. Use zero input stride to broadcast, or one row of input per
+  route. Each matrix has 48 code bytes per 128 columns followed by the
+  matrix's row-major norms. Format 1 stores FP32 norms. Format 2 uses byte
+  indices into 256 floats after the eight centroids. Use 256–2048 columns
+  in steps of 256, rows divisible by eight, and a grid of `(rows/8, routes)`
+  blocks of 128 threads. Align the bank to four bytes, input to 16 and
+  output to eight. Use valid route IDs and keep element offsets within
+  32 bits. The warp uses the same FMA and XOR reduction order as Eos decode.
+- For mapped host banks, use `kd_expert_tq3_staged` with the same arguments
+  and launch dimensions. It stages four complete groups per row in shared
+  memory. Columns must be divisible by 512. Align the bank and expert
+  pitch to 16 bytes. For both kernels, the pitch must cover a complete
+  matrix and preserve the bank alignment for each expert. A nonzero input
+  stride must be divisible by four floats.
 - `kd_neucodec_fsq` takes unsigned 16-bit speech codes, 16-byte aligned
   row-major weights with eight columns, optional bias, output and output
   width. Launch 128 threads per block across the width, with one frame
@@ -420,6 +437,17 @@ Multi-token chunks read packed codes outside the prefix. The original
 packed records and norms stay intact. Eight-bit launches ignore the
 extra buffers and can pass zero.
 
+Use `kuda run scripts/ptx_turboquant.kd -- recent4` for a four-token
+prefix plus a rolling window of 32 FP16 entries. Each of the two buffers
+needs `min(capacity, 36) × NK × D` half values per layer. Use the same
+layout for all launches on that cache. Append at the current length and
+run attention on the same chunk after the write completes. Imports start
+at position zero. Only the last 32 positions of a long chunk write the
+ring, so writers never collide. Each query uses the prefix and the tail
+retained at the end of the chunk within its causal attention window.
+Older positions still use their packed codes. The eight-bit path ignores
+the two buffers. Keep `POS + T` within signed 32-bit range.
+
 For long contexts, the mixed4 attention kernel can use 512 or 1024
 threads per decode block. This spreads the history over 16 or 32 warps.
 The kernel reserves 128 floats per warp for the partial value vectors.
@@ -460,14 +488,14 @@ product rounds each multiplication and addition separately.
 
 ## Rebuild the standalone Linux compiler
 
-The [Linux/amd64 preview](../kudac/standalone/README.md) includes a
+The [Linux amd64 and arm64 preview](../kudac/standalone/README.md) includes a
 Kuda-written compiler that rebuilds itself and compiles DeltaDB. It uses
 the Kuda scheduler in `emit/native/linux.kd`. Use this standalone compiler
 for the native Linux server. The release CLI has different target support.
 
 ## Use the Kuda-written compiler
 
-The distribution includes two static Linux executables. Use `bin/kuda`
+The legacy Stage-0 distribution includes two static Linux executables. Use `bin/kuda`
 for full builds. It contains the Go implementation, including the direct
 machine code backend. The smaller `bin/kudac` is written in Kuda and
 compiled by that backend. It contains its grammar and can run by itself.
@@ -688,15 +716,29 @@ for the byte offset and element count. This backend rejects slice returns.
 
 ## Reproduce a Linux release
 
-Run `kuda run build.kd -- release` (or `kuda run scripts/release_native.kd`) in a clean Git checkout on Linux with the Go version in
-`go.mod`, Git, Bash, GNU tar, gzip, coreutils and readelf installed. The
-builder packages both `linux-amd64` and `linux-arm64` under `dist/`. Check
-the downloaded archive against its matching `.tar.gz.sha256` file with
-`sha256sum -c` before extraction. Compare the digest with a trusted release
-source. A checksum alone does not authenticate the publisher.
+Start from a clean Linux/amd64 checkout. Set `KUDA_BIN` to the absolute
+path of a trusted standalone Kuda compiler with the `run` command. Install
+Git, Bubblewrap, GNU coreutils, GNU tar, gzip, readelf, which, and
+`qemu-aarch64`. The release uses these tools to isolate, audit, test and
+package the compiler. All compilation runs through Kuda.
 
-Each archive includes both compiler executables, a native receipt and
-provenance for `kudac`, library and compiler sources in `share/kuda`,
-examples, the license, build information and a manifest of file hashes.
-The revision-stamped static CLI uses the software renderer.
-For native Vulkan on Linux amd64, build the regular CLI with `kuda run build.kd -- build`.
+```sh
+"$KUDA_BIN" run build.kd -- release
+cd dist/standalone
+sha256sum -c kuda-selfhost-linux-amd64.tar.gz.sha256
+sha256sum -c kuda-selfhost-linux-arm64.tar.gz.sha256
+```
+
+For a different, new destination, run
+`"$KUDA_BIN" run scripts/release_native.kd -- ./output`. The release
+checks the AMD64 bootstrap in an isolated filesystem, executes the
+ARM64 compiler under QEMU, and compares the rebuilt compilers and runtime
+probes across both targets. It fails if QEMU is missing or any comparison
+differs. Use a fresh output directory on each run.
+
+Both archives include the standalone `bin/kuda`, sources, examples,
+license, `REVISION` and `SHA256SUMS`. Verify the archive digest against
+a trusted release source before extraction. Run `sha256sum -c SHA256SUMS`
+inside the extracted directory. Checksums alone cannot authenticate a
+publisher. The separate `scripts/release_stage0.kd` script packages the
+legacy Go CLI and its `kudac` companion.

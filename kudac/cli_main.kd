@@ -131,7 +131,24 @@ func cli_contract(kind: str, sites: []u32, n: u32, raw: []u8, src: []u8, json: b
 }
 
 func cli_verify(blob: []u8, src: []u8, raw: []u8, json: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
-    let ok: bool = vf_run(blob, src, true)
+    var ok: bool = vf_run(blob, src, true)
+    for i in 0..sema_diag_count() {
+        let code = sema_diag_code_at(i)
+        let off = sema_diag_byte_at(i)
+        if code != 3204 && code != 4301 { continue }
+        ok = false
+        // One failing operation gets one finding. Prefer a concrete
+        // counterexample when it identifies the very same divisor.
+        if code == 3204 {
+            let node = fl_risk[sema_diag_decl[i]]
+            if fl_sym(node) == fl_binary && vf_div_reported(lw_start[lw_next[lw_first[node]]]) { continue }
+        }
+        var seen = false
+        for j in 0..verify_count() {
+            if verify_code(j) == code && verify_offset(j) == off { seen = true; break }
+        }
+        if !seen { vf_push(code,off) }
+    }
     if json {
         print("{\"ok\":{},\"count\":{},\"overflow\":{},\"ct_checked\":{},\"np_checked\":{},", ok, verify_count(), verify_overflow(), verify_ct_checked(), verify_np_checked())
         print("\"assertion_exits\":{},",vf_assertion_exits)
@@ -345,6 +362,52 @@ func cli_build(backend: str, blob: []u8, src: []u8, path: str) -> !i32 uses /fs:
     return 0
 }
 
+// Classify the failed token from the LR state, without accepting extra
+// productions or inferring a capability from a colon in arbitrary source.
+func cli_mode_offset(blob: []u8,src: []u8) -> u32 {
+    if stk_top == 0 || g_error_offset >= (src.len as u32) { return AST_SYM_NONE }
+    let at = asi_skip_ws_comments(src,g_error_offset)
+    if at >= (src.len as u32) || !asi_is_id_start(src[at]) { return AST_SYM_NONE }
+    let ro = ast_find_sym(blob,"ro")
+    let wo = ast_find_sym(blob,"wo")
+    let ctl = ast_find_sym(blob,"ctl")
+    if ro >= g_sym_count || wo >= g_sym_count || ctl >= g_sym_count { return AST_SYM_NONE }
+    // A schema may omit its mode. An unknown mode then parses as a
+    // type name until the following type token reveals the error.
+    var depth = stk_top
+    while depth > 0 {
+        depth = depth-1
+        let state = stk_state[depth]
+        if state >= g_state_count { break }
+        let end = stk_pos[depth]
+        if end > 0 && end <= at && src[end-1] == 58 &&
+           has_actions(blob,state,ro) && has_actions(blob,state,wo) && has_actions(blob,state,ctl) {
+            let start = asi_skip_ws_comments(src,end)
+            if start == at && !has_actions(blob,state,g_kw_capture_tok) { return at }
+            if start < at && asi_is_id_start(src[start]) {
+                var j = start+1
+                while j < at && asi_is_id_cont(src[j]) { j = j+1 }
+                if asi_skip_ws_comments(src,j) == at && sema_mode_bits(src,start,j) == 0 && !ast_src_eq(src,start,j,"none") { return start }
+            }
+        }
+        if depth+2 <= stk_top { break }
+    }
+    return AST_SYM_NONE
+}
+func cli_syntax(blob: []u8,raw: []u8,src: []u8,json: bool,errors: u32) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    var code = 1001u32
+    var at = g_error_offset
+    let mode = cli_mode_offset(blob,src)
+    if mode != AST_SYM_NONE { code = 4200; at = mode }
+    let off = cli_offset(raw,src,at)
+    if json {
+        println("{\"ok\":false,\"stage\":\"parse\",\"errors\":{},\"decls\":0,\"codes\":[\"KD{}\"],\"offset\":{}}",errors,code,off)
+    } else if code == 4200 {
+        eprintln("KD4200 invalid capability mode at byte {} (expected ro, wo, rw, stat, ctl, exec or none)",off)
+    } else { eprintln("KD1001 syntax error at byte {}",off) }
+    return 1
+}
+
 func cli_source(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, out: str) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let normalized = asi_normalize(raw)
     return cli_normalized(cmd,backend,flag,blob,raw,out,normalized)
@@ -360,13 +423,7 @@ func cli_normalized(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, o
     if !pr.ok || pr.error_count > 0 {
         var errors: u32 = pr.error_count
         if errors == 0 { errors = 1 }
-        let off = cli_offset(raw, src, g_error_offset)
-        if json {
-            println("{\"ok\":false,\"stage\":\"parse\",\"errors\":{},\"decls\":0,\"codes\":[\"KD1001\"],\"offset\":{}}", errors, off)
-            return 1
-        }
-        eprintln("KD1001 syntax error at byte {}", off)
-        return 1
+        return cli_syntax(blob,raw,src,json,errors)
     }
     if cmd == "fmt" { return cli_fmt(blob, pr.root, src, raw, flag) }
     if cmd == "doc" { return cli_doc(blob, pr.root, src, json) }
@@ -376,7 +433,11 @@ func cli_normalized(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, o
         return cli_report(json, "ast", 1, ar.decl_count)
     }
     if cmd == "lint" { return cli_lint(blob, src, raw, json) }
-    let sr: SemaSummary = sema_check(blob, src)
+    var sr: SemaSummary = sema_check(blob, src)
+    if sr.ok && !g_sema_overflow {
+        let failed = vf_check_fusion(blob,src,cmd != "build" || direct)
+        if failed != 0 { sr.error_count = sr.error_count+failed; sr.ok = false }
+    }
     if direct {
         for i in 0..g_ast_decl_count {
             if ast_start[i] >= cli_builtin_start { ast_kind[i] = AST_DECL_TRAIT }
@@ -399,6 +460,14 @@ func cli_normalized(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, o
             }
         }
         return 1
+    }
+    // Raw accesses and panic paths also have verifier-specific evidence.
+    if !sr.ok && cmd == "verify" {
+        var verifiable = sr.error_count > 0
+        for i in 0..sema_diag_count() {
+            if sema_diag_code_at(i) != 3204 && sema_diag_code_at(i) != 4301 { verifiable = false }
+        }
+        if verifiable { return cli_verify(blob,src,raw,json) }
     }
     if !sr.ok || cmd == "check" {
         return cli_report(json, "sema", sr.error_count, ar.decl_count)
@@ -459,6 +528,7 @@ var cli_scope: [128]u32
 var cli_root_allow: u64
 var cli_root_limited: bool
 var cli_silent: bool
+var cli_package_error: u32
 var cli_track_lock: bool
 var cli_locked_paths: [256]CliSpan
 var cli_locked_hash: [2048]u32
@@ -712,7 +782,198 @@ func cli_match_source(path: str) -> bool {
     return true
 }
 
-func cli_read_source(id: u32, dir: str, file: str, hash: str) -> !u32 uses /fs:ro {
+// A v2 package pins separate ordinary and unsafe rows plus public
+// contracts. Spans refer to the live lock arena. No source view survives
+// a call to cli_audit_unit. Version 1 still verifies every file digest.
+struct CliLockRow {
+    st: u32,
+    en: u32,
+    mode: u32,
+    field: u32,
+    present: bool,
+}
+var cli_policy_rows: [4096]CliLockRow
+var cli_policy_count: usize
+var cli_policy_fields: u32
+var cli_policy_max: [4]u64
+var cli_policy_actual: [4]u64
+var cli_policy_no_panic: bool
+var cli_policy_public: bool
+var cli_policy_drift: bool
+var cli_policy_widened: bool
+var cli_policy_version: u32
+
+func cli_policy_reset() {
+    cli_policy_count = 0
+    cli_policy_fields = 0
+    cli_policy_version = 0
+    cli_policy_no_panic = false
+    cli_policy_public = false
+    cli_policy_drift = false
+    cli_policy_widened = false
+    for i in 0..4 {
+        cli_policy_max[i] = 0
+        cli_policy_actual[i] = 0
+    }
+}
+
+func cli_policy_list(lock: []u8,first: u32,end: u32,field: u32) -> bool {
+    if first >= end || lock[first] != 91 || lock[end-1] != 93 { return false }
+    var i = pkg_skip_ws(lock,first+1,end)
+    while i < end-1 {
+        if cli_policy_count == cli_policy_rows.len { return false }
+        let next = pkg_read_quoted(lock,i,end-1)
+        if next == 0 || g_pkg_qs == g_pkg_qe { return false }
+        let a = g_pkg_qs
+        var b = g_pkg_qe
+        var mode = 0u32
+        if field != 2 {
+            if lock[a] != 47 { return false }
+            var sep = a
+            while sep < b && lock[sep] != 58 { sep = sep+1 }
+            if sep == b { return false }
+            mode = sema_mode_bits(lock,sep+1,b)
+            if mode == 0 && !ast_src_eq(lock,sep+1,b,"none") { return false }
+            b = sep
+            if b > a+1 && lock[b-1] == 47 { b = b-1 }
+        }
+        cli_policy_rows[cli_policy_count] = CliLockRow.{st:a,en:b,mode:mode,field:field,present:false}
+        cli_policy_count = cli_policy_count+1
+        i = pkg_skip_ws(lock,next,end)
+        if i == end-1 { break }
+        if i >= end-1 || lock[i] != 44 { return false }
+        i = pkg_skip_ws(lock,i+1,end)
+    }
+    return i == end-1
+}
+
+func cli_policy_field(lock: []u8,key: str,first: u32,end: u32) -> bool {
+    var field = 0u32
+    if key == "uses" { field = 0 }
+    else if key == "unsafe_rows" { field = 1 }
+    else if key == "shareable_types" { field = 2 }
+    else if key == "has_no_panic" { field = 3 }
+    else if key == "max_arena_bytes" { field = 4 }
+    else if key == "max_threads" { field = 5 }
+    else if key == "max_disk_write" { field = 6 }
+    else if key == "max_stack_bytes" { field = 7 }
+    else { return key == "path" || key == "version" || key == "deps" }
+    let bit = 1u32 << field
+    if first >= end || (cli_policy_fields & bit) != 0 { return false }
+    cli_policy_fields = cli_policy_fields | bit
+    if field < 3 { return cli_policy_list(lock,first,end,field) }
+    if field == 3 {
+        cli_policy_no_panic = pkg_span_eq(lock,first,end,"true")
+        return cli_policy_no_panic || pkg_span_eq(lock,first,end,"false")
+    }
+    for i in first..end { if lock[i] < 48 || lock[i] > 57 { return false } }
+    let n = safety_amount(lock,ChildSpan.{sym:0,st:first,en:end})
+    if !safety_amount_valid || n > 9223372036854775807u64 { return false }
+    cli_policy_max[field-4] = n
+    return true
+}
+
+func cli_policy_allows(lock: []u8,path: str,mode: u32,field: u32) -> bool {
+    for i in 0..cli_policy_count {
+        let row = cli_policy_rows[i]
+        if row.field != field || !sema_mode_covers(row.mode,mode) { continue }
+        let parent = lock[row.st..row.en].as_str()
+        if path == parent || parent == "/" { return true }
+        if path.len > parent.len && path[parent.len] == 47 && path.starts_with(parent) { return true }
+    }
+    return false
+}
+
+func cli_policy_budget(src: []u8,ai: u32) -> bool {
+    walk_begin(attr_node[ai],attr_origin[ai])
+    while walk_next() {
+        if walk_leaving || (cst_sym[walk_node()] as u32) != g_ssym_attr_arg { continue }
+        let k = walk_child(0)
+        let name = src[k.st..k.en].as_str()
+        var field: usize = 0
+        if name == "arena" { field = 0 }
+        else if name == "threads" { field = 1 }
+        else if name == "disk_write" { field = 2 }
+        else if name == "stack" { field = 3 }
+        else { continue }
+        let val = walk_child(2)
+        if val.sym == AST_SYM_NONE { return false }
+        let amount = safety_amount(src,val)
+        if !safety_amount_valid { return false }
+        if amount > cli_policy_actual[field] { cli_policy_actual[field] = amount }
+    }
+    return !walk_overflow
+}
+
+func cli_audit_unit(lock: []u8,raw: []u8) -> u32 {
+    let blob = cli_builtin_grammar()
+    if blob.len == 0 || gtsv3_load(blob) != 0 { return PKG_ERR_TAMPER }
+    let src = asi_normalize(raw)
+    if asi_overflow() { return PKG_ERR_OVERFLOW }
+    let pr = gtsv3_parse(blob,src)
+    if !pr.ok || pr.error_count != 0 { return PKG_ERR_TAMPER }
+    let ar = ast_build(blob,pr.root,src)
+    if !ar.ok || ar.decl_count >= AST_MAX_DECLS || ar.attr_count >= AST_MAX_ATTRS { return PKG_ERR_OVERFLOW }
+    sema_init_syms(blob)
+    // Inspect parsed rows so comments, strings and whitespace cannot
+    // change the set of authorities being checked.
+    walk_begin(pr.root,0)
+    while walk_next() {
+        if walk_leaving || (cst_sym[walk_node()] as u32) != g_ssym_uses_entry { continue }
+        let part = walk_child(0)
+        if part.sym != g_ssym_cap_path { return PKG_ERR_TAMPER }
+        let path = src[part.st..part.en].as_str()
+        let access = walk_child(2)
+        var mode = SEMA_MODE_RO
+        if access.sym == g_ssym_cap_mode { mode = sema_mode_bits(src,access.st,access.en) }
+        if path == "/unsafe" || path.starts_with("/unsafe/") {
+            if !cli_policy_allows(lock,path,mode,1) { return PKG_ERR_UNSAFE }
+        }
+        if !cli_policy_allows(lock,path,mode,0) { cli_policy_widened = true }
+    }
+    if walk_overflow { return PKG_ERR_OVERFLOW }
+    for di in 0..ar.decl_count {
+        let kind = ast_kind[di]
+        let exported = (ast_flags[di] & AST_FLAG_PUB) != 0
+        var noPanic = false
+        for ai in ast_attr_start[di]..ast_attr_start[di]+ast_attr_count[di] {
+            let name = src[attr_name_start[ai]..attr_name_end[ai]].as_str()
+            if name == "budget" && kind == AST_DECL_FN {
+                if !cli_policy_budget(src,ai) { return PKG_ERR_TAMPER }
+            }
+            if name == "no_panic" { noPanic = true }
+            if name == "shareable" && exported && (kind == AST_DECL_STRUCT || kind == AST_DECL_ENUM) {
+                let symbol = src[ast_name_start[di]..ast_name_end[di]].as_str()
+                for i in 0..cli_policy_count {
+                    let row = cli_policy_rows[i]
+                    if row.field == 2 && lock[row.st..row.en].as_str() == symbol {
+                        cli_policy_rows[i].present = true
+                    }
+                }
+            }
+        }
+        if exported && kind == AST_DECL_FN {
+            cli_policy_public = true
+            if cli_policy_no_panic && !noPanic { cli_policy_widened = true }
+        }
+    }
+    return PKG_OK
+}
+
+func cli_policy_result() -> u32 {
+    if cli_policy_widened || (cli_policy_no_panic && !cli_policy_public) { return PKG_ERR_CAP_ESC }
+    for i in 0..4 {
+        let limit = cli_policy_max[i]
+        if limit > 0 && (cli_policy_actual[i] == 0 || cli_policy_actual[i] > limit) { return PKG_ERR_CAP_ESC }
+    }
+    for i in 0..cli_policy_count {
+        if cli_policy_rows[i].field == 2 && !cli_policy_rows[i].present { return PKG_ERR_CAP_ESC }
+    }
+    if cli_policy_drift { return PKG_ERR_TAMPER }
+    return PKG_OK
+}
+
+func cli_read_source(id: u32, dir: str, file: str, hash: str,lock: []u8) -> !u32 uses /fs:ro {
     let mark: usize = cli_used
     let path: str = cli_join(dir, file, "")
     cli_used = mark
@@ -724,8 +985,14 @@ func cli_read_source(id: u32, dir: str, file: str, hash: str) -> !u32 uses /fs:r
     arena source(262144) {
         let data: []u8 = fs.read_file(source, path)?
         if hash.len > 0 {
-            if cli_digest(data, hash) != PKG_OK { return PKG_ERR_TAMPER }
-            if cli_native_graph {
+            if cli_policy_version == 2 {
+                let audit = cli_audit_unit(lock,data)
+                if audit != PKG_OK { return audit }
+            }
+            // Keep digest drift fatal, but report a change in authority
+            // or a lost contract before a generic content mismatch.
+            if cli_digest(data,hash) != PKG_OK { cli_policy_drift = true }
+            else if cli_native_graph {
                 // Record the validated bytes before loading imports. A changed
                 // or unlisted source must not enter the native compilation.
                 cli_used = mark+path.len
@@ -742,9 +1009,13 @@ func cli_read_source(id: u32, dir: str, file: str, hash: str) -> !u32 uses /fs:r
     return PKG_OK
 }
 
-// The Go lock writer emits one [[package]] with a manifest digest followed
-// by [package.sources] containing the digest of each source basename.
+// Canonical locks start each [[package]] with its name and keep the
+// manifest digest and policy fields before [package.sources].
+// Each source entry pins the digest of a package-local basename.
 func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:ro {
+    cli_policy_reset()
+    var header = true
+    var named = false
     var active: bool = false
     var checked: bool = false
     var sources: bool = false
@@ -759,11 +1030,15 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
         let key: u32 = pkg_skip_ws(lock, start, end)
         if key >= end || lock[key] == 35u8 { continue }
         if pkg_span_eq(lock, key, end, "[[package]]") {
+            if cli_policy_version == 0 { return PKG_ERR_TAMPER }
+            header = false
+            named = false
             active = false
             sources = false
             continue
         }
         if pkg_span_eq(lock, key, end, "[package.sources]") {
+            if !named || sources { return PKG_ERR_TAMPER }
             sources = true
             continue
         }
@@ -773,25 +1048,46 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
         let ke: u32 = pkg_trim_end(lock, key, eq)
         let is_name: bool = pkg_span_eq(lock, key, ke, "name")
         let is_manifest: bool = pkg_span_eq(lock, key, ke, "manifest_sha256")
-        if !is_name && !(active && (is_manifest || sources)) { continue }
+        if header {
+            if pkg_span_eq(lock,key,ke,"version") {
+                let v = pkg_skip_ws(lock,eq+1,end)
+                if cli_policy_version != 0 { return PKG_ERR_TAMPER }
+                if pkg_span_eq(lock,v,end,"2") { cli_policy_version = 2 }
+                else if pkg_span_eq(lock,v,end,"1") { cli_policy_version = 1 }
+                else { return PKG_ERR_TAMPER }
+            }
+            continue
+        }
+        if is_name {
+            if named || sources { return PKG_ERR_TAMPER }
+            named = true
+        } else if !named { return PKG_ERR_TAMPER }
+        if !is_name && !(active && (is_manifest || sources)) {
+            if active && cli_policy_version == 2 {
+                if !cli_policy_field(lock,lock[key..ke].as_str(),pkg_skip_ws(lock,eq+1,end),end) { return PKG_ERR_TAMPER }
+            }
+            continue
+        }
         if pkg_read_quoted(lock, eq + 1, end) != end { return PKG_ERR_TAMPER }
         let value: str = str.from_bytes(lock[g_pkg_qs..g_pkg_qe])
         if is_name {
             active = value == cli_string(cli_names[id])
             if active && checked { return PKG_ERR_TAMPER }
         } else if is_manifest {
-            if checked || cli_digest(manifest, value) != PKG_OK { return PKG_ERR_TAMPER }
+            if sources || checked || cli_digest(manifest, value) != PKG_OK { return PKG_ERR_TAMPER }
             checked = true
         } else {
             if !checked || value.len != 64 || pkg_read_quoted(lock, key, ke) != ke { return PKG_ERR_TAMPER }
             let file: str = str.from_bytes(lock[g_pkg_qs..g_pkg_qe])
             if file.len < 4 || str.contains(file, "/") || str.slice(file, file.len - 3, file.len) != ".kd" { return PKG_ERR_TAMPER }
-            let rc: u32 = cli_read_source(id, dir, file, value)?
+            let rc: u32 = cli_read_source(id,dir,file,value,lock)?
             if rc != PKG_OK { return rc }
             files = files + 1
         }
     }
     if !checked || files == 0 { return PKG_ERR_TAMPER }
+    let audit = cli_policy_result()
+    if audit != PKG_OK { return audit }
     if id == 0 && cli_track_lock && !cli_native_graph {
         for i in 0..cli_locked_count {
             if !cli_locked_seen[i] { return PKG_ERR_TAMPER }
@@ -813,11 +1109,11 @@ func cli_files(id: u32, manifest: []u8, lock: []u8) -> !u32 uses /fs:ro {
     // Drivers without directory enumeration use conventional entry points.
     let named: str = cli_join(cli_string(cli_names[id]), ".kd", "")
     if named.len == 0 { return PKG_ERR_OVERFLOW }
-    let a: u32 = cli_read_source(id, dir, named, "")?
+    let a: u32 = cli_read_source(id,dir,named,"",lock)?
     if a != PKG_OK { return a }
-    let b: u32 = cli_read_source(id, dir, "main.kd", "")?
+    let b: u32 = cli_read_source(id,dir,"main.kd","",lock)?
     if b != PKG_OK { return b }
-    let c: u32 = cli_read_source(id, dir, "lib.kd", "")?
+    let c: u32 = cli_read_source(id,dir,"lib.kd","",lock)?
     return c
 }
 
@@ -877,6 +1173,7 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
 }
 
 func cli_graph_error(rc: u32) uses /io/stderr:wo {
+    cli_package_error = rc
     let denied = cli_denied[0]
     if rc == 4202 && denied.path.size > 0 {
         eprintln("{} at byte {}: KD4202 {} is outside the root capability allowlist",cli_string(denied.path),denied.offset,cli_string(denied.capability))
