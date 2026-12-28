@@ -285,6 +285,77 @@ and results except where indicated. Bias pointers may be null.
   `kd_q8_gate_dp4a`. Replace the input argument with the signed byte
   input and its scales, then omit the trailing group size.
 
+### Packed projections, TurboQuant and NeDO
+
+Build the standalone emitters with the Kuda compiler. The test compares
+their bytes to `kuda run` and checks every entry name. Pass `ptxas` as the
+last argument to assemble the SM 7.5 modules.
+
+```sh
+for name in q8 rows turboquant nedo; do
+  ./bin/kudac build --target=native --platform=linux/amd64 "scripts/ptx_$name.kd" "./emit-$name"
+done
+./emit-q8 q4 > q4.ptx
+./emit-rows > rows.ptx
+./emit-turboquant > turboquant.ptx
+./emit-nedo > nedo.ptx
+kuda run scripts/test_ptx_packed.kd -- "$(command -v kuda)" ./emit-q8 ./emit-rows ./emit-turboquant ./emit-nedo "$(command -v ptxas)"
+```
+
+**Q4 DP4A** uses the Q8 launch rules above. Pass `q4` to the Q8 emitter.
+Replace each quantized activation and scale pair with four buffers in
+order. The even and odd signed bytes each take `K/2` bytes. The scales
+take `K/64` floats. Corrections take `K/32` floats, each eight times the
+sum of the original 32 activations. Use `kd_q4_quant` or `kd_q4_add_norm`
+to populate them before the Q4 projection, QKV or SwiGLU call.
+
+**Short prompts and batches** use `kd_rows_FORMAT_BATCH` with the same
+parameters as Tensor Core prefill plus a trailing positive group size.
+Use a null scale pointer and group size one for FP32. Launch 128 threads
+and `ceil(N × ceil(T / BATCH) / 4)` blocks. Limit `N × ceil(T / BATCH)`
+to 2³¹−1 warps. Batch one supports any positive
+width and group size, including a partial final group. Each Q4 row starts
+on a new byte. Batches two and four reuse weights across tokens. They
+require `K` and the quantized group size divisible by eight for Q4 or
+four for Q8. FP32 only requires `K` divisible by four. Align all vector
+buffers to 16 bytes. The last batch can have fewer tokens.
+
+**TurboQuant** implements the power-of-two Walsh-Hadamard transform and
+low-bit packing from `x.turboquant` on the GPU. Use 64 or 128 channels per
+head, three signed permutation rounds, and 4 or 8 bits. Limit `POS + T`
+to 2³¹−1 tokens. Each token has
+one slot per KV head. Keep element and slot indices within 32 bits.
+Key codes take one fewer bit per channel, followed in a separate buffer
+by one sign bit per channel. Codes and signs start with the low bits.
+Round the key code stride up to four bytes after adding one padding byte.
+Use the exact packed lengths for sign and value strides.
+
+1. Launch `kd_tq_kv_append` per token and KV head with one thread per
+   channel. Supply sorted key and value centroids and a float32 QJL
+   matrix in `[KV head, input channel, output channel]` order.
+2. Launch `kd_tq_prepare_q` per token and query head with the same thread
+   count and matrix. Query heads must divide evenly into KV groups.
+3. Launch `kd_tq_attention` per token and query head. Use 128 threads for
+   prefill and 256 for decode. Pass the first zero-based position and token
+   count for either launch. Window zero includes the entire causal prefix.
+
+**NeDO** uses `nedo_pack` and `nedo_history` with 128 threads per block,
+one thread per feature or vertex respectively. For `N` vertices and `K`
+history slots, use `F = 3 × (1 + 2K)` and `N × F + 2` floats. Store the
+current gradient, K gradient frames and K displacement frames in xyz order.
+Append the RMS and scale divisors. Packing writes `N × F` features.
+History takes a 16-float control header followed by `3N` anchor and `3N`
+actual displacement floats. The position array starts six floats into
+the data buffer. Allocate at least `16 + 6N` floats for control,
+`6 + 3N` for data and `3N × (1 + 2K)` for the history input.
+Keep all flattened counts, including `N × F + 2`, `N × H` and `N × K`,
+within 2³¹−1 elements. Launch `nedo_global_mean_infer`
+with one block of 256 threads per channel. For unactivated linear heads,
+`kd_nedo_linear` takes input, transposed weights, bias, output, optional
+residual, vertex count, positive inner width and output width. Launch
+`ceil(vertices / 128)` by output width blocks of 128 threads. The dot
+product rounds each multiplication and addition separately.
+
 ## Use the Kuda-written compiler
 
 The distribution includes two static Linux executables. Use `bin/kuda`

@@ -1,0 +1,200 @@
+// Row projections for short prompts, independent decode slots and odd shapes.
+// A warp shares each decoded weight across a tile of up to four tokens.
+// Ragged rows use one column per lane, so no scale group or row is overread.
+pkg rows
+
+func line(s: str) uses /io/stdout:wo { println("{}", s) }
+
+func weights(bits: usize, width: usize) uses /io/stdout:wo {
+    if bits == 32 {
+        line("    mad.wide.u32 %p, %col, 4, %w;")
+        if width == 4 {
+            line("    ld.global.v4.f32 {%v0,%v1,%v2,%v3}, [%p];")
+        } else {
+            line("    ld.global.f32 %v0, [%p];")
+        }
+        return
+    }
+    line("""
+            div.u32 %j, %col, %g;
+            mad.wide.u32 %p, %j, 4, %s;
+            ld.global.f32 %scale, [%p];
+    """)
+    if bits == 4 {
+        line("    shr.u32 %j, %col, 1;")
+        line("    mad.wide.u32 %p, %j, 1, %w;")
+    } else {
+        line("    mad.wide.u32 %p, %col, 1, %w;")
+    }
+    if width > 1 {
+        line("    ld.global.u32 %word, [%p];")
+    } else if bits == 4 {
+        line("""
+                ld.global.u8 %word, [%p];
+                and.b32 %j, %col, 1;
+                shl.b32 %j, %j, 2;
+                shr.u32 %word, %word, %j;
+        """)
+    } else {
+        line("    ld.global.u8 %word, [%p];")
+    }
+    for j in 0..width {
+        if bits == 4 {
+            println("    bfe.u32 %j, %word, {}, 4;", j * 4)
+            line("    sub.s32 %j, %j, 8;")
+        } else {
+            println("    bfe.s32 %j, %word, {}, 8;", j * 8)
+        }
+        println("    cvt.rn.f32.s32 %v{}, %j;", j)
+    }
+    if width == 1 { line("    mul.rn.f32 %v0, %v0, %scale;") }
+}
+
+func dot(bits: usize, width: usize, b: usize) uses /io/stdout:wo {
+    if width > 1 {
+        line("    ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%p];")
+        if width == 8 { line("    ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%p+16];") }
+    } else { line("    ld.global.f32 %f0, [%p];") }
+    if bits == 32 || width == 1 {
+        for j in 0..width {
+            println("    fma.rn.f32 %acc{}, %v{}, %f{}, %acc{};", b, j, j, b)
+        }
+    } else {
+        var j = width - 1
+        println("    mul.rn.f32 %dot, %v{}, %f{};", j, j)
+        while j > 0 {
+            j = j - 1
+            println("    fma.rn.f32 %dot, %v{}, %f{}, %dot;", j, j)
+        }
+        println("    fma.rn.f32 %acc{}, %scale, %dot, %acc{};", b, b)
+    }
+}
+
+func emit(name: str, bits: usize, width: usize, batch: usize) uses /io/stdout:wo {
+    println(".visible .entry kd_rows_{}_{}(", name, batch)
+    line("""
+            .param .u64 X, .param .u64 W, .param .u64 S, .param .u64 BIAS, .param .u64 OUT,
+            .param .u32 T, .param .u32 N, .param .u32 K, .param .u32 G)
+        .reqntid 128, 1, 1
+        {
+            .reg .pred %test, %leader;
+            .reg .u32 %n, %k, %g, %t, %tok, %lane, %warp, %row, %col, %j, %word;
+            .reg .u64 %x, %w, %s, %bias, %out, %p, %off, %xs, %ys;
+            .reg .f32 %v<8>, %f<8>, %dot, %scale, %add, %acc<4>;
+            ld.param.u64 %x, [X];
+            ld.param.u64 %w, [W];
+            ld.param.u64 %s, [S];
+            ld.param.u64 %bias, [BIAS];
+            ld.param.u64 %out, [OUT];
+            ld.param.u32 %t, [T];
+            ld.param.u32 %n, [N];
+            ld.param.u32 %k, [K];
+            ld.param.u32 %g, [G];
+            mov.u32 %lane, %tid.x;
+            shr.u32 %warp, %lane, 5;
+            and.b32 %lane, %lane, 31;
+            mov.u32 %j, %ctaid.x;
+            mad.lo.u32 %warp, %j, 4, %warp;
+            div.u32 %tok, %warp, %n;
+            rem.u32 %row, %warp, %n;
+    """)
+    println("    mul.lo.u32 %tok, %tok, {};", batch)
+    line("""
+            setp.ge.u32 %test, %tok, %t;
+            @%test ret;
+            mul.wide.u32 %xs, %k, 4;
+            mul.wide.u32 %ys, %n, 4;
+            mul.wide.u32 %off, %tok, %k;
+            shl.b64 %off, %off, 2;
+            add.u64 %x, %x, %off;
+            mul.wide.u32 %off, %tok, %n;
+            mad.wide.u32 %off, %row, 1, %off;
+            shl.b64 %off, %off, 2;
+            add.u64 %out, %out, %off;
+    """)
+    if bits == 32 {
+        line("""
+                mul.wide.u32 %off, %row, %k;
+                shl.b64 %off, %off, 2;
+                add.u64 %w, %w, %off;
+        """)
+    } else {
+        if bits == 4 {
+            line("    add.u32 %j, %k, 1;")
+            line("    shr.u32 %j, %j, 1;")
+            line("    mad.wide.u32 %w, %row, %j, %w;")
+        } else { line("    mad.wide.u32 %w, %row, %k, %w;") }
+        line("""
+                sub.u32 %j, %k, 1;
+                div.u32 %j, %j, %g;
+                add.u32 %j, %j, 1;
+                mul.wide.u32 %off, %row, %j;
+                shl.b64 %off, %off, 2;
+                add.u64 %s, %s, %off;
+        """)
+    }
+    for b in 0..batch { println("    mov.f32 %acc{}, 0f00000000;", b) }
+    println("    mul.lo.u32 %col, %lane, {};", width)
+    line("LOOP:")
+    line("    setp.ge.u32 %test, %col, %k;")
+    line("    @%test bra SUM;")
+    weights(bits, width)
+    line("    mad.wide.u32 %p, %col, 4, %x;")
+    for b in 0..batch {
+        if b != 0 {
+            println("    add.u32 %j, %tok, {};", b)
+            line("    setp.ge.u32 %test, %j, %t;")
+            line("    @%test bra NEXT;")
+            line("    add.u64 %p, %p, %xs;")
+        }
+        dot(bits, width, b)
+    }
+    line("NEXT:")
+    println("    add.u32 %col, %col, {};", width * 32)
+    line("""
+            bra LOOP;
+        SUM:
+            mov.f32 %add, 0f00000000;
+            setp.ne.u64 %test, %bias, 0;
+            mad.wide.u32 %bias, %row, 4, %bias;
+            @%test ld.global.f32 %add, [%bias];
+            setp.eq.u32 %leader, %lane, 0;
+    """)
+    var off: u32 = 16
+    while off != 0 {
+        for b in 0..batch {
+            println("    shfl.sync.bfly.b32 %f{}, %acc{}, {}, 31, 0xffffffff;", b, b, off)
+            println("    add.rn.f32 %acc{}, %acc{}, %f{};", b, b, b)
+        }
+        off = off >> 1u32
+    }
+    line("    @!%leader ret;")
+    for b in 0..batch {
+        if b != 0 {
+            line("    add.u32 %tok, %tok, 1;")
+            line("    setp.ge.u32 %test, %tok, %t;")
+            line("    @%test ret;")
+            line("    add.u64 %out, %out, %ys;")
+        }
+        println("    add.rn.f32 %acc{}, %acc{}, %add;", b, b)
+        println("    st.global.f32 [%out], %acc{};", b)
+    }
+    line("    ret;")
+    line("}")
+}
+
+func variants(name: str, bits: usize, width: usize) uses /io/stdout:wo {
+    emit(name, bits, 1, 1)
+    emit(name, bits, width, 2)
+    emit(name, bits, width, 4)
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    line(".version 6.4")
+    line(".target sm_75")
+    line(".address_size 64")
+    variants("q4", 4, 8)
+    variants("q8", 8, 4)
+    variants("f32", 32, 4)
+    return 0
+}

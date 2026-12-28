@@ -1,4 +1,4 @@
-// Signed Q8 group-64 decoder projections. One warp owns one output row.
+// Q4 and signed Q8 group-64 decoder projections. One warp owns one output row.
 // Match the FP32 and quantized-activation reduction orders independently.
 pkg q8
 
@@ -13,8 +13,25 @@ func reduce(reg: str, op: str) uses /io/stdout:wo {
     }
 }
 
-func quantize(fused: bool) uses /io/stdout:wo {
-    if fused {
+func quantize(fused: bool, q4: bool) uses /io/stdout:wo {
+    if fused && q4 {
+        line("""
+            .visible .entry kd_q4_add_norm(
+                .param .u64 RES, .param .u64 DELTA, .param .u64 W, .param .u64 X,
+                .param .u64 Q, .param .u64 ODD, .param .u64 S, .param .u64 CORR,
+                .param .u32 K, .param .f32 EPS
+            )
+            .reqntid 256, 1, 1
+        """)
+    } else if q4 {
+        line("""
+            .visible .entry kd_q4_quant(
+                .param .u64 X, .param .u64 Q, .param .u64 ODD, .param .u64 S, .param .u64 CORR,
+                .param .u32 K
+            )
+            .reqntid 128, 1, 1
+        """)
+    } else if fused {
         line("""
             .visible .entry kd_q8_add_norm(
                 .param .u64 RES, .param .u64 DELTA, .param .u64 W, .param .u64 X,
@@ -51,6 +68,14 @@ func quantize(fused: bool) uses /io/stdout:wo {
             @%done ret;
             shr.u32 %groups, %k, 6;
     """)
+    if q4 {
+        line("""
+            .reg .u64 %odd,%corr;
+            .reg .f32 %half;
+            ld.param.u64 %odd, [ODD];
+            ld.param.u64 %corr, [CORR];
+        """)
+    }
     if fused {
         // One block adds the residual, computes RMS, normalizes, and
         // quantizes its own output. All warps participate in both barriers.
@@ -146,6 +171,25 @@ func quantize(fused: bool) uses /io/stdout:wo {
         max.f32 %amax, %amax, %tmp;
     """)
     reduce("amax", "max")
+    if q4 {
+        // Correct the unsigned nibble offset using the original activation
+        // sum over each half-group, before integer rounding.
+        line("    add.rn.f32 %half, %v0, %v1;")
+        var mask: u32 = 8
+        while mask != 0 {
+            println("    shfl.sync.bfly.b32 %tmp, %half, {}, 31, 0xffffffff;", mask)
+            line("    add.rn.f32 %half, %half, %tmp;")
+            mask = mask >> 1u32
+        }
+        line("""
+            mul.rn.f32 %half, %half, 0f41000000;
+            and.b32 %i, %lane, 15;
+            setp.eq.u32 %done, %i, 0;
+            shr.u32 %i, %idx, 4;
+            mad.wide.u32 %ptr, %i, 4, %corr;
+            @%done st.global.f32 [%ptr], %half;
+        """)
+    }
     // Divide directly if a positive scale has an infinite reciprocal.
     line("""
         mul.rn.f32 %scale, %amax, 0f3c010204;
@@ -165,13 +209,24 @@ func quantize(fused: bool) uses /io/stdout:wo {
         min.s32 %q1, %q1, 127;
         max.s32 %q0, %q0, -127;
         max.s32 %q1, %q1, -127;
-        and.b32 %q0, %q0, 255;
-        shl.b32 %q1, %q1, 8;
-        or.b32 %q0, %q0, %q1;
-        cvt.u16.u32 %bits, %q0;
-        mad.wide.u32 %ptr, %idx, 2, %q;
-        st.global.u16 [%ptr], %bits;
     """)
+    if q4 {
+        line("""
+            mad.wide.u32 %ptr, %idx, 1, %q;
+            st.global.u8 [%ptr], %q0;
+            mad.wide.u32 %ptr, %idx, 1, %odd;
+            st.global.u8 [%ptr], %q1;
+        """)
+    } else {
+        line("""
+            and.b32 %q0, %q0, 255;
+            shl.b32 %q1, %q1, 8;
+            or.b32 %q0, %q0, %q1;
+            cvt.u16.u32 %bits, %q0;
+            mad.wide.u32 %ptr, %idx, 2, %q;
+            st.global.u16 [%ptr], %bits;
+        """)
+    }
     if fused {
         line("    add.u32 %group, %group, 8;")
         line("    setp.lt.u32 %done, %group, %groups;")
@@ -183,8 +238,21 @@ func quantize(fused: bool) uses /io/stdout:wo {
 
 // A lane consumes 16 signed weights per step. FP32 GEMV uses sums
 // of four for large projections and a sequential dot for small rows.
-func dot(quant: bool, four: bool, dst: str) uses /io/stdout:wo {
-    if quant {
+func dot(quant: bool, four: bool, dst: str, q4: bool) uses /io/stdout:wo {
+    if q4 {
+        line("    mov.s32 %q, 0;")
+        for j in 0..4 {
+            println("    and.b32 %lo, %p{}, 0x0f0f0f0f;", j)
+            println("    shr.u32 %hi, %p{}, 4;", j)
+            line("    and.b32 %hi, %hi, 0x0f0f0f0f;")
+            println("    dp4a.s32.s32 %q, %lo, %u{}, %q;", j)
+            println("    dp4a.s32.s32 %q, %hi, %o{}, %q;", j)
+        }
+        line("""
+            cvt.rn.f32.s32 %acc, %q;
+            fma.rn.f32 %acc, %acc, %sx, %neg;
+        """)
+    } else if quant {
         line("""
             dp4a.s32.s32 %q, %p0, %u0, 0;
             dp4a.s32.s32 %q, %p1, %u1, %q;
@@ -235,8 +303,9 @@ func swiglu() uses /io/stdout:wo {
 
 // Match the Eos parameter order for both activation formats. Keep
 // the group-size argument for FP32 callers and reject other layouts.
-func matvec(name: str, quant: bool, qkv: bool, gate: bool, four: bool) uses /io/stdout:wo {
-    println(".visible .entry kd_q8_{}(", name)
+func matvec(name: str, quant: bool, qkv: bool, gate: bool, four: bool, q4: bool) uses /io/stdout:wo {
+    if q4 { println(".visible .entry kd_q4_{}(", name) }
+    else { println(".visible .entry kd_q8_{}(", name) }
     line("    .param .u64 W, .param .u64 S,")
     if qkv {
         line("""
@@ -246,7 +315,9 @@ func matvec(name: str, quant: bool, qkv: bool, gate: bool, four: bool) uses /io/
     }
     if gate { line("    .param .u64 U, .param .u64 US,") }
     line("    .param .u64 X,")
+    if q4 { line("    .param .u64 ODD,") }
     if quant { line("    .param .u64 XS,") }
+    if q4 { line("    .param .u64 CORR,") }
     if !qkv && !gate { line("    .param .u64 B,") }
     line("    .param .u64 OUT,")
     if qkv { line("    .param .u64 OK, .param .u64 OV, .param .u32 NQ,") }
@@ -272,6 +343,15 @@ func matvec(name: str, quant: bool, qkv: bool, gate: bool, four: bool) uses /io/
             ld.param.u32 %n, [ROWS];
             ld.param.u64 %x, [X];
     """)
+    if q4 {
+        line("""
+            .reg .u32 %lo,%hi,%o<4>;
+            .reg .u64 %odd,%corr;
+            .reg .f32 %neg;
+            ld.param.u64 %odd, [ODD];
+            ld.param.u64 %corr, [CORR];
+        """)
+    }
     if quant {
         line("    ld.param.u64 %xs, [XS];")
     } else {
@@ -323,8 +403,16 @@ func matvec(name: str, quant: bool, qkv: bool, gate: bool, four: bool) uses /io/
     line("""
     DOT:
         mul.wide.u32 %off, %row, %k;
-        add.u64 %w, %w, %off;
-        shr.b64 %ptr, %off, 4;
+    """)
+    if q4 {
+        // Iterate over packed byte offsets. A lane consumes 32 nibbles.
+        line("    shr.b64 %off, %off, 1;")
+        line("    shr.u32 %k, %k, 1;")
+    }
+    line("    add.u64 %w, %w, %off;")
+    if q4 { line("    shr.b64 %ptr, %off, 3;") }
+    else { line("    shr.b64 %ptr, %off, 4;") }
+    line("""
         add.u64 %s, %s, %ptr;
         mov.f32 %sum, 0f00000000;
         mov.f32 %up, 0f00000000;
@@ -338,7 +426,21 @@ func matvec(name: str, quant: bool, qkv: bool, gate: bool, four: bool) uses /io/
         setp.ge.u32 %done, %i, %k;
         @%done bra REDUCE;
     LOOP:
-        shr.u32 %idx, %i, 6;
+    """)
+    if q4 {
+        line("""
+            mad.wide.u32 %ptr, %i, 1, %odd;
+            ld.global.v4.u32 {%o0,%o1,%o2,%o3}, [%ptr];
+            shr.u32 %idx, %i, 4;
+            mad.wide.u32 %ptr, %idx, 4, %corr;
+            ld.global.f32 %neg, [%ptr];
+            neg.f32 %neg, %neg;
+            shr.u32 %idx, %i, 5;
+        """)
+    } else {
+        line("    shr.u32 %idx, %i, 6;")
+    }
+    line("""
         mad.wide.u32 %ptr, %i, 1, %w;
         ld.global.v4.u32 {%p0,%p1,%p2,%p3}, [%ptr];
         mad.wide.u32 %ptr, %idx, 4, %s;
@@ -360,7 +462,7 @@ func matvec(name: str, quant: bool, qkv: bool, gate: bool, four: bool) uses /io/
             ld.global.v4.f32 {%v12,%v13,%v14,%v15}, [%ptr+48];
         """)
     }
-    dot(quant, four, "sum")
+    dot(quant, four, "sum", q4)
     if gate {
         line("""
             mad.wide.u32 %ptr, %i, 1, %uw;
@@ -368,7 +470,7 @@ func matvec(name: str, quant: bool, qkv: bool, gate: bool, four: bool) uses /io/
             mad.wide.u32 %ptr, %idx, 4, %us;
             ld.global.f32 %scale, [%ptr];
         """)
-        dot(quant, false, "up")
+        dot(quant, false, "up", q4)
     }
     line("""
         add.u32 %i, %i, 512;
@@ -402,14 +504,23 @@ func main() -> i32 uses /io/stdout:wo {
     line(".version 6.4")
     line(".target sm_75")
     line(".address_size 64")
-    quantize(false)
-    quantize(true)
-    matvec("dp4a", true, false, false, false)
-    matvec("qkv_dp4a", true, true, false, false)
-    matvec("gate_dp4a", true, false, true, false)
-    matvec("mv", false, false, false, false)
-    matvec("mv4", false, false, false, true)
-    matvec("qkv", false, true, false, false)
-    matvec("gate", false, false, true, false)
+    if os.argc() == 2 && os.argv(1) == "q4" {
+        quantize(false, true)
+        quantize(true, true)
+        matvec("dp4a", true, false, false, false, true)
+        matvec("qkv_dp4a", true, true, false, false, true)
+        matvec("gate_dp4a", true, false, true, false, true)
+        return 0
+    }
+    if os.argc() != 1 { return 2 }
+    quantize(false, false)
+    quantize(true, false)
+    matvec("dp4a", true, false, false, false, false)
+    matvec("qkv_dp4a", true, true, false, false, false)
+    matvec("gate_dp4a", true, false, true, false, false)
+    matvec("mv", false, false, false, false, false)
+    matvec("mv4", false, false, false, true, false)
+    matvec("qkv", false, true, false, false, false)
+    matvec("gate", false, false, true, false, false)
     return 0
 }
