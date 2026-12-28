@@ -178,10 +178,19 @@ inputs, including local imports, before writing the executable. An
 explicit empty `allow` list denies every capability. Unknown requests
 cannot use a process-execution grant.
 
-When `kuda.lock` is present the driver checks the manifest and the recorded
-source digests. An unlisted compiler input fails with KD5010. The current
-lock format supports package-local basenames. Dependency enumeration,
-custom capability paths and full workspace policy still have limits.
+Use `check --json path/to/kuda.toml` for a machine-readable manifest
+result. Checking or verifying a directory with a manifest checks the
+manifest before the source. `/proc:exec` permits process execution.
+`/proc:rw` does not grant that permission.
+
+When `kuda.lock` is present the driver checks manifest and source digests.
+An unlisted compiler input or changed content fails with KD5010. Version 2
+also checks declared permission paths and modes, the four package budget
+maxima, exported `@no_panic` functions and exported `@shareable` types.
+KD4305 reports broader permissions or lost contracts. KD4306 reports
+unapproved unsafe permissions. The driver reads canonical version 1 and
+2 locks with package-local source basenames. It does not infer every
+implicit permission, regenerate locks, or enforce all workspace policies.
 
 ## Build DeltaDB
 
@@ -196,7 +205,7 @@ db=../deltadb
 ```
 
 The standalone compiler reads Kuda files, resolves imports, checks and
-lowers reachable functions, and writes an x86-64 ELF directly. It uses
+lowers reachable functions, and writes an AMD64 or ARM64 ELF directly. It uses
 Linux system calls. The compiler and server need no Go installation, C
 toolchain, external assembler, linker, shared libraries or source cache.
 

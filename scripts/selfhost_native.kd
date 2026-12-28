@@ -153,6 +153,83 @@ func diagnostic(seed: str, command: str, file: str, source: str, want: i32, mark
     }
 }
 
+// A lock records both a digest and the permissions and contracts it
+// approved. Exercise those two checks separately and in combination.
+func lockedCase(seed: str,name: str,source: str,policy: str,drift: bool,marker: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let dir = cat(output,name)
+    mkdir(dir)
+    let config = cat(dir,"/kuda.toml")
+    let file = cat(dir,"/main.kd")
+    save(config,b"[package]\nname = \"app\"\nversion = \"0.1.0\"\n")?
+    save(file,source.bytes())?
+    var digest: [2]str = ["sha256sum",config]
+    run(digest)
+    let manifestHash = cat(str.from_bytes(captured[0..64]),"")
+    digest[1] = file
+    run(digest)
+    var fileHash = cat(str.from_bytes(captured[0..64]),"")
+    if drift { fileHash = manifestHash }
+    let head = "version = 2\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\nmanifest_sha256 = \""
+    let meta = cat(cat(head,manifestHash),cat("\"\n",policy))
+    let lock = cat(meta,cat("\n[package.sources]\n\"main.kd\" = \"",cat(fileHash,"\"\n")))
+    save(cat(dir,"/kuda.lock"),lock.bytes())?
+    let exe = cat(dir,"/program")
+    var cmd: [4]str = ["pkg",dir,"",""]
+    for i in 0..4 {
+        var argc: usize = 2
+        if i == 1 || i == 2 {
+            cmd[0] = "check"
+            cmd[1] = "--json"
+            cmd[2] = config
+            if i == 2 { cmd[0] = "verify"; cmd[2] = dir }
+            argc = 3
+        }
+        if i == 3 {
+            cmd[0] = "build"
+            cmd[1] = "-o"
+            cmd[2] = exe
+            cmd[3] = dir
+            argc = 4
+        }
+        var n: usize
+        let rc = proc.run(seed,cmd[0..argc],b"",captured,&mut n,10000)?
+        let response = str.from_bytes(captured[0..n])
+        if (rc == 0) != (marker == "") || (marker != "" && !str.contains(response,marker)) {
+            eprintln("{} {} returned {}, expected {}. {}",name,cmd[0],rc,marker,response)
+            fail 22
+        }
+        if i == 1 || i == 2 {
+            if rc == 0 { assert(str.contains(response,"\"ok\":true")) }
+            else { assert(str.contains(response,cat("\"codes\":[\"",cat(marker,"\"]")))) }
+        }
+    }
+    assert(fs.exists(exe) == (marker == ""))
+}
+
+func checkLocked(seed: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let plain = "pkg app\nfunc main() {}\n"
+    let rawUse = "pkg app\nfunc main() uses /unsafe/raw:rw {}\n"
+    let fsRW = "uses = [\"/fs:rw\"]"
+    let noPanic = "has_no_panic = true"
+    let share = "shareable_types = [\"Cell\"]"
+    lockedCase(seed,"/pin-child","pkg app\nfunc main() uses /fs/data:ro {}",fsRW,false,"")?
+    lockedCase(seed,"/pin-prefix","pkg app\nfunc main() uses /fs2:ro {}",fsRW,false,"KD4305")?
+    lockedCase(seed,"/pin-content",plain,"",true,"KD5010")?
+    lockedCase(seed,"/pin-wider","pkg app\nfunc main() uses /fs:rw {}","uses = [\"/fs:ro\"]",true,"KD4305")?
+    lockedCase(seed,"/pin-exec","pkg app\nfunc main() uses /proc:exec {}","uses = [\"/proc:rw\"]",false,"KD4305")?
+    lockedCase(seed,"/pin-unsafe",rawUse,"uses = [\"/unsafe:ctl\"]",true,"KD4306")?
+    lockedCase(seed,"/pin-approved",rawUse,"uses = [\"/unsafe:ctl\"]\nunsafe_rows = [\"/unsafe/raw:rw\"]",false,"")?
+    lockedCase(seed,"/pin-dup",plain,"uses = []\nuses = []",false,"KD5010")?
+    lockedCase(seed,"/pin-budget","pkg app\n@budget(threads = 5)\nfunc main() {}","max_threads = 4",false,"KD4305")?
+    lockedCase(seed,"/pin-removed",plain,"max_arena_bytes = 2048",false,"KD4305")?
+    lockedCase(seed,"/pin-units","pkg app\n@budget(arena = 2KiB, threads = 4, disk_write = 1MiB, stack = 4KiB)\nfunc main() {}","max_arena_bytes = 2048\nmax_threads = 4\nmax_disk_write = 1048576\nmax_stack_bytes = 4096",false,"")?
+    lockedCase(seed,"/pin-panic",cat(plain,"func Work() {}"),noPanic,false,"KD4305")?
+    lockedCase(seed,"/pin-no-panic",cat(plain,"@no_panic\nfunc Work() {}"),noPanic,false,"")?
+    lockedCase(seed,"/pin-share",cat(plain,"struct Cell { x:i32 }"),share,false,"KD4305")?
+    lockedCase(seed,"/pin-shared",cat(plain,"@shareable\nstruct Cell { x:i32 }"),share,false,"")?
+    lockedCase(seed,"/pin-comment",cat(plain,"// uses /unsafe/raw:rw\n"),"",false,"")?
+}
+
 func manifestCase(seed: str, name: str, allow: str, source: str, want: i32, marker: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
     let dir = cat(output,name)
     mkdir(dir)
@@ -644,6 +721,17 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var probe: [2]str = [test,cat(output,"/data")]
     run(probe)
     assert(line() == "native runtime ok")
+    diagnostic(four,"check","/bad-mode.kd","pkg p\nfunc F() uses /fs:admin {}",1,"KD4200")?
+    diagnostic(four,"verify","/mode-cap.kd","pkg p\ncap Device at \"/dev\" { file \"x\": invalid u8, }",1,"KD4200")?
+    diagnostic(four,"check","/ordinary-parse.kd","pkg p\nfunc bad(x: ) {}",1,"KD1001")?
+    diagnostic(four,"check","/proc-exec.kd","pkg p\nfunc work() uses /proc:exec {}\nfunc main() uses /proc:rw { work() }",1,"KD4201")?
+    diagnostic(four,"check","/proc-ctl.kd","pkg p\nfunc work() uses /proc:exec {}\nfunc main() uses /proc:ctl { work() }",0,"\"ok\":true")?
+    diagnostic(four,"verify","/proc-stat.kd","pkg p\nfunc work() uses /proc:stat {}\nfunc main() uses /proc:exec { work() }",1,"KD4201")?
+    diagnostic(four,"verify","/proc-nested.kd","pkg p\nfunc work(){ var a: [1]str; let r = proc.spawn(\"none\",a) }\nfunc main() uses /proc:rw { work() }",1,"KD4201")?
+    diagnostic(four,"verify","/proc-file.kd","pkg p\nfunc main() uses /fs:ctl { var a: [1]str; let r = proc.exec(\"none\",a) }",1,"KD4201")?
+    diagnostic(four,"verify","/exec-readable.kd","pkg p\nfunc main() uses /fs:exec { let ok = fs.exists(\"x\") }",1,"KD4201")?
+    reject(four,"/proc-build.kd","pkg p\nfunc main() uses /proc:rw { var argv: [1]str; let result = proc.spawn(\"none\",argv) }","KD4201")?
+    checkLocked(four)?
     reject(four,"/private.kd","pkg test\nimport system\nfunc main() {}","private runtime module")?
     reject(four,"/extern.kd","pkg test\nextern \"linux\" func sys();\nfunc main() {}","foreign call outside Linux runtime")?
     reject(four,"/denied.kd","pkg test\nfunc main() { fs.exists(\"x\") }","KD4201")?
