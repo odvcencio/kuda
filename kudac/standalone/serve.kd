@@ -25,7 +25,7 @@ func serveOptions(name: str) -> bool uses /io/stderr:wo {
 
 // Exit status 0 needs `shutdown` and then `exit`. Input that ends without
 // `exit` gives 1, as the protocol specifies.
-func serveLsp() -> i32 uses /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+func serveLsp() -> i32 uses /proc:exec, /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     if !serveOptions("lsp") { return 2 }
     if !kudac.ServerReady() { problem("invalid embedded grammar") }
     while !kudac.LspExit() {
@@ -36,6 +36,7 @@ func serveLsp() -> i32 uses /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:
             let data = io.read_stdin(buffer)
             if data.len == 0 { return 1 }
             print("{}",kudac.LspFeed(data).as_str())
+            if kudac.CheckWaiting() { print("{}",kudac.CheckReply(packageRest(kudac.CheckDocument(),kudac.CheckSource())).as_str()) }
             if kudac.LensWaiting() {
                 if !kudac.LensFresh() { kudac.LensStore(measureDocument(kudac.LensDocument())) }
                 print("{}",kudac.LensReply().as_str())
@@ -43,6 +44,105 @@ func serveLsp() -> i32 uses /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:
         }
     }
     return kudac.LspStatus()
+}
+
+// The other files of the package of a document, each followed by a newline.
+// The rule is that of the lenses: the folder is one package if all its files
+// name the same package and at most one has a main. Anything else gives
+// nothing: the document is checked alone. So does a package with a file
+// that cannot be read, with more than 1 MiB of other files, or in a folder
+// whose list of entries does not fit. The server then leaves out the
+// problems that the missing files could resolve.
+// The text of the document is the one in the editor. The other files are
+// read from disk, also when the editor holds a newer text of them.
+var restText: [1048576]u8
+func packageRest(uri: str, own: []u8) -> []u8 uses /fs:rw {
+    let alone = restText[0..0]
+    let path = documentPath(uri)
+    if path == "" || suffix(path,"_test.kd") { return alone }
+    let dir = parent(path)
+    var list: [65536]u8
+    let got = fs.list(dir,list)
+    if got.err != 0 { return alone }
+    // One entry takes at most 280 bytes. A fuller list can be cut short.
+    if got.val+280 > list.len { kudac.CheckPartial(); return alone }
+    // join writes to a pool that a compiler run never empties. A server
+    // must give the space back.
+    let mark = written
+    // The sizes decide first, so that the answer does not depend on the
+    // order of the entries.
+    var total: usize = 0
+    var p: usize = 0
+    var entry = nextSource(list[0..got.val],&mut p)
+    while entry != "" {
+        if !names(path,entry) {
+            let f = fs.open_ro(join(dir,"/",entry))
+            written = mark
+            if f.err != 0 { kudac.CheckPartial(); return alone }
+            let bytes = fs.fsize(f.val)
+            fs.close(f.val)
+            if bytes.err != 0 { kudac.CheckPartial(); return alone }
+            total = total+(bytes.val as usize)+1
+            if total > restText.len { kudac.CheckPartial(); return alone }
+        }
+        entry = nextSource(list[0..got.val],&mut p)
+    }
+    let name = kudac.package_name(own,"main")
+    var mains: usize = 0
+    if str.contains(own.as_str(),"\nfunc main(") { mains = 1 }
+    var size: usize = 0
+    p = 0
+    entry = nextSource(list[0..got.val],&mut p)
+    while entry != "" {
+        if !names(path,entry) {
+            let n = readInto(join(dir,"/",entry),restText[size..restText.len-1])
+            written = mark
+            // The file grew since its size was read, or it is gone.
+            if n == restText.len { kudac.CheckPartial(); return alone }
+            let source = restText[size..size+n]
+            if kudac.package_name(source,"main") != name { return alone }
+            if str.contains(source.as_str(),"\nfunc main(") { mains = mains+1 }
+            if mains > 1 { return alone }
+            size = size+n
+            restText[size] = 10
+            size = size+1
+        }
+        entry = nextSource(list[0..got.val],&mut p)
+    }
+    return restText[0..size]
+}
+// The name of the next plain Kuda file in a folder list, from position p,
+// or "" at the end. Test files and hidden files are not plain.
+func nextSource(list: []u8, p: &mut usize) -> str {
+    while *p < list.len {
+        let at = *p
+        let width = (list[at+16] as usize)+(list[at+17] as usize)*256
+        var end = at+19
+        while end < at+width && list[end] != 0 { end = end+1 }
+        *p = at+width
+        let entry = list[at+19..end].as_str()
+        if list[at+18] == 8 && list[at+19] != 46 && suffix(entry,".kd") && !suffix(entry,"_test.kd") { return entry }
+    }
+    return ""
+}
+// True if the last part of path is entry.
+func names(path: str, entry: str) -> bool {
+    return suffix(path,entry) && path.len > entry.len && path[path.len-entry.len-1] == 47
+}
+// The number of bytes read, or restText.len if the file cannot be read or
+// does not fit.
+func readInto(path: str, into: []mut u8) -> usize uses /fs:rw {
+    let f = fs.open_ro(path)
+    if f.err != 0 { return restText.len }
+    defer fs.close(f.val)
+    var n: usize = 0
+    while n < into.len {
+        let read = fs.pread(f.val,n,into[n..into.len])
+        if read.err != 0 { return restText.len }
+        if read.val == 0 { return n }
+        n = n+read.val
+    }
+    return restText.len
 }
 
 // Compile in another process: an error ends the compiler, and it keeps its

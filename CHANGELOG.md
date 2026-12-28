@@ -44,6 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A program built with `--tape` keeps a frame pointer and a slot for every parameter and expands nothing, because a stop in a replay reads them. `@budget(stack = ...)` is checked on the frames of the normal build, so a budget that holds there holds with `--tape`.
 - The self-hosted compiler keeps two instances of a generic type apart. A program that mixed them, for example by passing a `&Pos<World>` where a `&Pos<View>` is expected, used to build. It now stops, and the message names both types.
 - The self-hosted compiler rejects an operator on a struct, such as `pos + 8`, `-pos` or `ready && pos`. Some of these programs used to build and compute wrong values.
+- The self-hosted compiler requires a reference for a `&T` or `&mut T` parameter. A number, a reference to another type, and `&x` for a `&mut` parameter now stop with `KD2015`, and the message names both types. Such a program used to build. With a number it stopped with a memory fault or read other bytes, and with `&x` the function changed a value that its caller lent for reading. `&mut x` is still accepted for a `&T` parameter. See "Arguments for reference parameters" in `kudac/standalone/README.md`.
+- Parentheses around the target of a store no longer hide it from the self-hosted checker. `(n) = 1` now gets `KD3306`, `KD3007` and `KD2402` where `n = 1` gets them. These programs used to build.
+- `kuda lsp` in the self-hosted compiler checks a document together with the other `.kd` files of its package, read from disk. A name or a type that another file of the package defines no longer gets `KD2002` or `KD2005`. A check now takes time in proportion to the size of the package: about 90 ms for a 459 KB package on one x86-64 host.
+  - A folder is a package under the rule of the lenses. In a folder of scripts, each document is still checked alone.
+  - If another file does not parse or cannot be read, or the other files are larger than 1,048,576 bytes, the document is checked alone without `KD2002` and `KD2005`.
 
 ### Added
 

@@ -541,7 +541,43 @@ variable directly is still checked.
 var sessions: [64]Session
 ~~~
 
+Parentheses around the target of a store change nothing. The checker
+reads `(n) = 1`, `((n)) += 1` and `(p.a) = 1` as it reads the same
+store without them. This holds for KD2402, for KD3007, and for the rule
+that a loop body cannot store to the collection of its `for` loop
+(KD3306). A store to a tested name also ends the test for KD2017.
+
 The frozen Go compiler does not apply the rules in this section.
+
+### Arguments for reference parameters
+
+A parameter of type `&T` or `&mut T` takes a reference to a `T`. `check`
+and `build` refuse any other argument with KD2015 and name both types:
+
+| Argument | Parameter | Result |
+|---|---|---|
+| `n`, a `usize` | `&mut usize` | `KD2015 type mismatch: expected &mut u64, found u64` |
+| `n`, a `usize` | `&usize` | `KD2015 type mismatch: expected &u64, found u64` |
+| `&b`, where `b` is a `u8` | `&usize` | `KD2015 type mismatch: expected &u64, found &u8` |
+| `&n` | `&mut usize` | `KD2015 type mismatch: expected &mut u64, found &u64` |
+| `&mut n` | `&usize` | Accepted |
+
+The messages name `usize` as `u64`. A function can pass a `&mut T`
+parameter on to a `&T` or a `&mut T` parameter. It cannot pass a `&T`
+parameter on as `&mut T`. A method call still takes the reference to its
+receiver for you, and the name of an arena is a `&mut` reference.
+
+Before this rule, the compiler used a number as the address, and the
+program stopped with a memory fault or read other bytes. It also took
+`&n` for a `&mut` parameter, so that a function could change a value that
+its caller lent for reading.
+
+The rule covers arguments only. The native compiler does not yet refuse
+these three programs, which the Go-based compiler rejects:
+
+- a store through a `&T` parameter, such as `*p = n` or `b.n = 1`,
+- a store to an element of a `[]T` parameter,
+- `&mut x` where `x` is a `let`.
 
 ### Messages from a failed check at runtime
 
@@ -1291,8 +1327,10 @@ the recorder in a tape build.
 `kuda lsp` answers language server requests and `kuda mcp` answers Model
 Context Protocol requests. Both read standard input and write standard
 output. They take no options and make no network calls. `kuda mcp` opens no
-files. `kuda lsp` opens files only to answer `textDocument/codeLens`: it then
-starts `kuda facts` as a child process, which reads the saved package.
+files. `kuda lsp` opens files for two purposes. To check a document, it reads
+the other `.kd` files in the folder of that document. To answer
+`textDocument/codeLens`, it starts `kuda facts` as a child process, which
+reads the saved package.
 
 ```sh
 request='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
@@ -1344,19 +1382,40 @@ checks the document once. A change without a `range` replaces the whole text.
 If any range is outside the document, the server answers with `-32602` and
 applies none of the changes in that notification.
 
-Each change checks the whole document again. On one x86-64 host that took about
-25 ms for 17 KB of source, 120 ms for 100 KB and 320 ms for 220 KB.
+Each change checks the whole document again, together with the other files of
+its package. The time grows with the size of the package. On one x86-64 host
+a check took about 5 ms for a 6 KB document in a 23 KB package, 34 ms for a
+103 KB document in a 113 KB package and 90 ms for a 9 KB document in a 459 KB
+package. A document that is checked alone took 5 ms for 21 KB.
 
 The extension in `editors/vscode` works with this server. Set
 `kuda.lsp.command` to the path of the binary. See "Use the self-hosted server"
 in `editors/vscode/README.md`.
 
-The server checks each document alone. A file that uses a name or a type
-from a sibling file therefore gets `KD2002` or `KD2005`. The server runs only
-the checker and does not compile. It does not report a misuse of an imported
-package, an undefined variable or a form that the native compiler does not
-support (`KD2415`). The `kuda_check` and `kuda_verify` tools of `kuda mcp` have
-the same limits. Run `check` on the directory for the package result.
+The server checks a document together with the other files of its package,
+so a name or a type that another file defines is not a problem. It shows only
+the problems in the document itself.
+
+- A folder is one package if all its `.kd` files name the same package and at
+  most one has a `main`. This is also the rule of the lenses. Files that end
+  in `_test.kd` and hidden files do not count. In any other folder, for
+  example a folder of scripts, each document is checked alone.
+- The text of the document is the one in the editor. The other files are read
+  from disk at each check, also when the editor holds a newer text of them.
+  Save a file to make its new names known to the other documents.
+- The server cannot use the other files in four cases: one of them does not
+  parse, one cannot be read, together they are larger than 1,048,576 bytes,
+  or the folder has more entries than fit into a 65,536-byte list. It then
+  checks the document alone and leaves out `KD2002` and `KD2005`, because
+  another file could define the name or the type. A name that nothing
+  defines is then not reported either.
+- A document that is not a file on this machine is checked alone.
+
+The server runs only the checker and does not compile. It does not report a
+misuse of an imported package, an undefined variable or a form that the
+native compiler does not support (`KD2415`). The `kuda_check` and
+`kuda_verify` tools of `kuda mcp` have the same limits, and they check the
+given text alone. Run `check` on the directory for the package result.
 Diagnostics give the code, the range and the same message text that `check`
 prints. The server
 reads every document as Kuda source, so a `.kdm` file gets `KD1001`.

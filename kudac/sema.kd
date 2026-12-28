@@ -1361,6 +1361,13 @@ func safety_record(src: []u8, di: u32, group: usize, name: ChildSpan, mode: u32)
     safety_used = safety_used+1
 }
 
+// The first byte of an assignment target, past opening parentheses:
+// `(x) = v` stores to x.
+func safety_target_start(src: []u8, from: u32) -> u32 {
+    var at = from as usize
+    while at < src.len && (src[at] == 40 || src[at] == 32 || src[at] == 9 || src[at] == 10 || src[at] == 13) { at = at+1 }
+    return at as u32
+}
 // Attribute a store through a projection to its captured base, never to
 // the field spelling or an index used to select an element.
 func safety_mode(src: []u8, st: u32, stop: usize) -> u32 {
@@ -1372,7 +1379,7 @@ func safety_mode(src: []u8, st: u32, stop: usize) -> u32 {
         let sym = cst_sym[g_ast_stk_nd[d]] as u32
         if sym == safety_var_sym && walk_child_at(d,0).st == st { return 0 }
         if sym == g_ssym_field_expr && walk_child_at(d,2).st == st { return 0 }
-        if sym == safety_assign_sym && walk_child_at(d,0).st == st { return SAFETY_WRITE }
+        if sym == safety_assign_sym && safety_target_start(src,walk_child_at(d,0).st) == st { return SAFETY_WRITE }
         if sym == safety_unary_sym {
             let op = walk_child_at(d,0)
             let next = walk_child_at(d,1)
@@ -4119,34 +4126,43 @@ func fl_node(src: []u8,n: u32,take: bool) -> FlowValue {
         return out
     }
     if sym == safety_assign_sym {
-        var base = first
-        while fl_sym(base) == g_ssym_field_expr || fl_sym(base) == fl_index { base = lw_first[base] }
+        // `(x) = v` assigns to x. Every rule below reads the target without
+        // its parentheses, so that they cannot hide an assignment.
+        let op = lw_next[first]
+        var to = first
+        while fl_sym(to) == fl_paren { to = lw_next[lw_first[to]] }
+        var base = to
+        while true {
+            if fl_sym(base) == fl_paren { base = lw_next[lw_first[base]] }
+            else if fl_sym(base) == g_ssym_field_expr || fl_sym(base) == fl_index { base = lw_first[base] }
+            else { break }
+        }
         let i = fl_find(src,base)
         if i < fl_racing { fl_diag(3105,n) }
         if i < fl_count && fl_iteration[i] { fl_diag(3306,n) }
-        let value = lw_next[lw_next[first]]
-        let want = ty_target(src,first,base)
+        let value = lw_next[op]
+        let want = ty_target(src,to,base)
         ty_expect(value,want)
         let v = fl_visit(src,value,true)
-        let shift = fl_text(src,lw_next[first]) == "<<=" || fl_text(src,lw_next[first]) == ">>="
-        if first == base && i < fl_count && !shift { fl_type_check(src,fl_vars[i].value.shape,v.shape,n) }
-        let plain = fl_text(src,lw_next[first]) == "="
+        let shift = fl_text(src,op) == "<<=" || fl_text(src,op) == ">>="
+        if to == base && i < fl_count && !shift { fl_type_check(src,fl_vars[i].value.shape,v.shape,n) }
+        let plain = fl_text(src,op) == "="
         if plain { ty_check(want,ty_value(src,v),value) }
-        if first != base || fl_text(src,lw_next[first]) != "=" {
+        if to != base || fl_text(src,op) != "=" {
             let savedStore = fl_store
             let target = fl_lhs
             fl_store = base
-            if fl_text(src,lw_next[first]) == "=" { fl_lhs = first }
-            let read = fl_visit(src,first,false)
+            if fl_text(src,op) == "=" { fl_lhs = to }
+            let read = fl_visit(src,to,false)
             if plain { ty_check(read.named,ty_value(src,v),value) }
-            else if ty_operand(src,read.named) || ty_operand(src,v.named) { ty_arithmetic(fl_text(src,lw_next[first]),read,v,n) }
+            else if ty_operand(src,read.named) || ty_operand(src,v.named) { ty_arithmetic(fl_text(src,op),read,v,n) }
             fl_lhs = target
             fl_store = savedStore
         } else if i < fl_count && fl_vars[i].value.owner != 0 {
-            if !fl_vars[i].value.moved { fl_diag(3101,first) }
+            if !fl_vars[i].value.moved { fl_diag(3101,to) }
             if v.owner != 0 { fl_vars[i].value = v }
         }
-        fl_stored(src,first,lw_next[lw_next[first]])
+        fl_stored(src,to,value)
         return out
     }
     if sym == fl_paren { ty_expect(lw_next[first],ty_take(n)); return fl_visit(src,lw_next[first],take) }

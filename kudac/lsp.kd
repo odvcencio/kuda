@@ -501,6 +501,22 @@ var lsp_lens_slot: u32
 // The host has measured the document since it was opened or a file was saved.
 var lsp_lens_fresh: [128]bool
 
+// A document is checked with the other files of its package, or names from
+// those files would look undefined. Only the host can read them. A host that
+// does sets lsp_packages. A document that needs a check then stores its slot
+// plus one in lsp_check_slot, and the host answers with the text of the other
+// files. lsp_own is the end of the document in the joined text: a problem
+// beyond it belongs to another file and is not reported here.
+var lsp_packages: bool
+var lsp_check_slot: u32
+var lsp_joined: [1310720]u8
+var lsp_own: u32
+var lsp_listed: u32
+var lsp_beyond: bool
+var lsp_alone: bool
+// The host found other files of the package and could not hand them over.
+var lsp_partial: bool
+
 func lsp_clear_out() {
     lsp_size = 0u32
     lsp_full = false
@@ -519,6 +535,9 @@ func lsp_reset() {
     lsp_exit = false
     lsp_lenses = false
     lsp_lens_slot = 0u32
+    lsp_packages = false
+    lsp_check_slot = 0u32
+    lsp_own = 0u32
     var i: u32 = 0u32
     while i < LSP_SLOTS {
         lsp_uri_lengths[i] = 0u32
@@ -960,6 +979,13 @@ func lsp_message(code: u32) {
 }
 
 func lsp_diag(raw: []u8, code: u32, severity: u32, off: u32) {
+    if lsp_own != 0u32 && off >= lsp_own {
+        if code == 1001u32 { lsp_beyond = true; }
+        return
+    }
+    if lsp_alone && (code == 2002u32 || code == 2005u32) { return; }
+    if lsp_listed > 0u32 { lsp_put(44u8); }
+    lsp_listed = lsp_listed + 1u32
     var end: u32 = off
     if end < (raw.len as u32) && raw[end] != 10u8 && raw[end] != 13u8 {
         end = end + 1u32
@@ -1014,7 +1040,6 @@ func lsp_diagnostics(blob: []u8, raw: []u8, src: []u8) {
     }
     var i: u32 = 0u32
     while i < sema_diag_count() && !lsp_full {
-        if i > 0u32 { lsp_put(44u8); }
         lsp_note = sema_diag_note(i)
         lsp_diag(raw, sema_diag_code_at(i), sema_diag_sev[i], lsp_offset(sema_diag_byte_at(i)))
         lsp_note = ""
@@ -1022,7 +1047,6 @@ func lsp_diagnostics(blob: []u8, raw: []u8, src: []u8) {
     }
     i = 0u32
     while i < lint_count() && !lsp_full {
-        if i > 0u32 || sema_diag_count() > 0u32 { lsp_put(44u8); }
         let code: u32 = lint_code(i)
         var severity: u32 = 1u32
         if code == 7011u32 { severity = 2u32; }
@@ -1032,24 +1056,59 @@ func lsp_diagnostics(blob: []u8, raw: []u8, src: []u8) {
 }
 
 func lsp_publish(blob: []u8, uri: []u8, slot: u32) {
+    lsp_publish_rest(blob, uri, slot, uri[0usize..0usize])
+}
+
+// rest holds the other files of the package, each followed by a newline.
+// If one of them does not parse, or the host could not read them all, the
+// package cannot be checked. The document is then checked alone, without the
+// two problems that another file could resolve: an undefined name (KD2002)
+// and an unknown type (KD2005).
+func lsp_publish_rest(blob: []u8, uri: []u8, slot: u32, rest: []u8) {
     lsp_write("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
     lsp_text(uri)
     lsp_write("\",\"diagnostics\":[")
     lsp_last = 0u32
+    lsp_listed = 0u32
+    lsp_own = 0u32
+    lsp_beyond = false
     if slot >= LSP_SLOTS || lsp_lost[slot] {
         lsp_capacity(uri[0usize..0usize])
     } else {
         let raw: []u8 = lsp_source(slot)
-        let src: []u8 = asi_normalize(raw)
-        if asi_overflow() {
-            lsp_capacity(raw)
+        if rest.len != 0usize && raw.len + 1usize + rest.len <= lsp_joined.len {
+            let own: usize = raw.len
+            for i, c in raw { lsp_joined[i] = c; }
+            lsp_joined[own] = 10u8
+            for i, c in rest { lsp_joined[own + 1usize + i] = c; }
+            // The end of the document is a position in it. The next byte is not.
+            lsp_own = (own as u32) + 1u32
+            lsp_run(blob, lsp_joined[0usize..own + 1usize + rest.len])
+            lsp_own = 0u32
+            if lsp_beyond {
+                lsp_alone = true
+                lsp_run(blob, raw)
+                lsp_alone = false
+            }
         } else {
-            lsp_lines(raw)
-            lsp_index(raw, src)
-            lsp_diagnostics(blob, raw, src)
+            lsp_alone = lsp_partial
+            lsp_run(blob, raw)
+            lsp_alone = false
         }
     }
+    lsp_partial = false
     lsp_write("]}}")
+}
+
+func lsp_run(blob: []u8, raw: []u8) {
+    let src: []u8 = asi_normalize(raw)
+    if asi_overflow() {
+        lsp_capacity(raw)
+    } else {
+        lsp_lines(raw)
+        lsp_index(raw, src)
+        lsp_diagnostics(blob, raw, src)
+    }
 }
 
 func lsp_kind(i: u32) -> u32 {
@@ -1237,6 +1296,15 @@ func lsp_saved() {
     }
 }
 
+// Publish now, or leave it to a host that reads the rest of the package.
+func lsp_check(blob: []u8, uri: []u8, slot: u32) {
+    if lsp_packages && slot < LSP_SLOTS && !lsp_lost[slot] {
+        lsp_check_slot = slot + 1u32
+        return
+    }
+    lsp_publish(blob, uri, slot)
+}
+
 func lsp_document(blob: []u8, body: []u8) {
     if lsp_lenses && lsp_is(LSP_METHOD, "textDocument/didSave") {
         lsp_saved()
@@ -1265,13 +1333,13 @@ func lsp_document(blob: []u8, body: []u8) {
         }
         if uri.len > 1024usize { slot = LSP_SLOTS; }
         if slot < LSP_SLOTS { lsp_open(slot, uri, lsp_get(LSP_TEXT)); }
-        lsp_publish(blob, uri, slot)
+        lsp_check(blob, uri, slot)
     } else if closing {
         if slot < LSP_SLOTS { lsp_uri_lengths[slot] = 0u32; }
     } else if slot >= LSP_SLOTS || (change && (lsp_type[LSP_CHANGES] != 91u32 || !lsp_edit(body, slot))) {
         lsp_error(32602u32)
     } else if change {
-        lsp_publish(blob, uri, slot)
+        lsp_check(blob, uri, slot)
     } else if lsp_lost[slot] {
         lsp_error(32602u32)
     } else if lens {
