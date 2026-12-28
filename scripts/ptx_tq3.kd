@@ -1,0 +1,652 @@
+// Device-resident TQ3 transforms and grouped projections for Eos.
+// The host chooses either the SM75 module or the SM80 Tensor Core module.
+pkg tq3
+
+func line(s: str) uses /io/stdout:wo { println("{}", s) }
+
+// Each CTA handles a permuted 128-channel group. Keep the first five
+// butterfly stages within the warp. The last two share one barrier.
+// The gate and up values never cross the device boundary or need an
+// unrotated activation buffer.
+func rotate(fused: bool, packed: bool) uses /io/stdout:wo {
+    if packed && fused { line(".visible .entry kd_tq3_swiglu_pack(") }
+    else if packed { line(".visible .entry kd_tq3_pack(") }
+    else if fused { line(".visible .entry kd_tq3_swiglu_rotate(") }
+    else { line(".visible .entry kd_tq3_rotate(") }
+    line("""
+            .param .u64 X, .param .u64 Y, .param .u64 PERM,
+            .param .u64 SIGN1, .param .u64 SIGN2, .param .u32 WIDTH, .param .u32 ROUNDS)
+        .reqntid 128, 1, 1
+        {
+            .shared .align 16 .f32 work[128];
+            .shared .align 16 .f32 tmp[128];
+            .reg .u64 %x, %y, %perm, %s1, %s2, %p;
+            .reg .u32 %i, %lane, %base, %width, %n, %j, %source, %addr, %row, %t, %mask;
+            .reg .f32 %v, %u, %h, %a, %b, %c, %d, %before, %after;
+            .reg .pred %more;
+            ld.param.u64 %x, [X];
+            ld.param.u64 %y, [Y];
+            ld.param.u64 %perm, [PERM];
+            ld.param.u64 %s1, [SIGN1];
+            ld.param.u64 %s2, [SIGN2];
+            ld.param.u32 %width, [WIDTH];
+            ld.param.u32 %n, [ROUNDS];
+            mov.u32 %i, %tid.x;
+            mov.u32 %j, %ctaid.x;
+            mov.u32 %row, %ctaid.y;
+            shl.b32 %base, %j, 7;
+            mad.lo.u32 %base, %row, %width, %base;
+            mad.wide.u32 %y, %base, 4, %y;
+    """)
+    if fused { line("    mad.lo.u32 %base, %row, %width, %base;") }
+    line("""
+            mad.wide.u32 %x, %base, 4, %x;
+            and.b32 %lane, %i, 31;
+            mov.u32 %addr, work;
+            mad.lo.u32 %j, %lane, 4, %addr;
+            mad.lo.u32 %addr, %i, 4, %addr;
+            mad.wide.u32 %perm, %i, 4, %perm;
+            mad.wide.u32 %s1, %i, 4, %s1;
+            mad.wide.u32 %s2, %i, 4, %s2;
+            ld.global.nc.u32 %source, [%perm];
+            ld.global.nc.f32 %before, [%s1];
+            ld.global.nc.f32 %after, [%s2];
+            mad.wide.u32 %p, %source, 4, %x;
+            ld.global.nc.f32 %v, [%p];
+    """)
+    if fused {
+        line("""
+                mad.wide.u32 %p, %width, 4, %p;
+                ld.global.nc.f32 %u, [%p];
+                mul.rn.f32 %h, %v, 0fBFB8AA3B;
+                ex2.approx.f32 %h, %h;
+                add.rn.f32 %h, %h, 0f3F800000;
+                div.rn.f32 %v, %v, %h;
+                mul.rn.f32 %v, %v, %u;
+        """)
+    }
+    line("""
+        BUTTERFLY:
+            mul.rn.f32 %v, %v, %before;
+            mul.rn.f32 %after, %after, 0f3DB504F3;
+            sub.u32 %n, %n, 1;
+            setp.ne.u32 %more, %n, 0;
+            mov.u32 %t, tmp;
+            mad.lo.u32 %t, %source, 4, %t;
+            add.u64 %perm, %perm, 512;
+            add.u64 %s1, %s1, 512;
+            add.u64 %s2, %s2, 512;
+    """)
+    var step: u32 = 1
+    for k in 0..5 {
+        println("    shfl.sync.bfly.b32 %h, %v, {}, 31, 0xffffffff;", step)
+        println("    shl.b32 %mask, %i, {};", 31-k)
+        line("    and.b32 %mask, %mask, 0x80000000;")
+        line("    xor.b32 %v, %v, %mask;")
+        line("    add.rn.f32 %v, %v, %h;")
+        step = step * 2
+    }
+    line("""
+            st.shared.f32 [%addr], %v;
+            bar.sync 0;
+            ld.shared.f32 %a, [%j];
+            ld.shared.f32 %b, [%j+128];
+            ld.shared.f32 %c, [%j+256];
+            ld.shared.f32 %d, [%j+384];
+            shl.b32 %mask, %i, 26;
+            and.b32 %mask, %mask, 0x80000000;
+            xor.b32 %b, %b, %mask;
+            xor.b32 %d, %d, %mask;
+            add.rn.f32 %a, %a, %b;
+            add.rn.f32 %c, %c, %d;
+            shl.b32 %mask, %i, 25;
+            and.b32 %mask, %mask, 0x80000000;
+            xor.b32 %c, %c, %mask;
+            add.rn.f32 %v, %a, %c;
+            mul.rn.f32 %v, %v, %after;
+            @!%more bra STORE;
+            ld.global.nc.u32 %source, [%perm];
+            ld.global.nc.f32 %before, [%s1];
+            ld.global.nc.f32 %after, [%s2];
+            st.shared.f32 [%t], %v;
+            bar.sync 0;
+            mov.u32 %t, tmp;
+            mad.lo.u32 %t, %source, 4, %t;
+            ld.shared.f32 %v, [%t];
+            bra BUTTERFLY;
+        STORE:
+    """)
+    if packed { store_packed() }
+    else {
+        line("    mad.wide.u32 %p, %source, 4, %y;")
+        line("    st.global.f32 [%p], %v;")
+    }
+    line("""
+            ret;
+        }
+    """)
+}
+
+// Sorted routes map back to their original weights. Decode uses FMA,
+// while long prefill rounds the multiply before the add.
+func reduce(decode: bool) uses /io/stdout:wo {
+    if decode { line(".visible .entry kd_tq3_batch_reduce(") }
+    else { line(".visible .entry kd_tq3_prefill_reduce(") }
+    line("""
+            .param .u64 X, .param .u64 ORDER, .param .u64 WEIGHTS,
+            .param .u64 Y, .param .u64 BIAS, .param .u32 WIDTH, .param .u32 K)
+        .reqntid 32, 1, 1
+        {
+            .reg .u64 %x, %y, %bias, %order, %weights, %p;
+            .reg .u32 %token, %col, %width, %k, %i, %slot, %row;
+            .reg .f32 %a<4>, %v<4>, %w;
+            .reg .pred %test;
+            ld.param.u64 %x, [X];
+            ld.param.u64 %y, [Y];
+            ld.param.u64 %bias, [BIAS];
+            ld.param.u64 %order, [ORDER];
+            ld.param.u64 %weights, [WEIGHTS];
+            ld.param.u32 %width, [WIDTH];
+            ld.param.u32 %k, [K];
+            mov.u32 %token, %ctaid.y;
+            mov.u32 %col, %ctaid.x;
+            mov.u32 %i, %tid.x;
+            mad.lo.u32 %col, %col, 32, %i;
+            shl.b32 %col, %col, 2;
+            setp.ge.u32 %test, %col, %width;
+            @%test ret;
+            mad.lo.u32 %row, %token, %width, %col;
+            mad.wide.u32 %y, %row, 4, %y;
+            mad.wide.u32 %x, %col, 4, %x;
+            mul.lo.u32 %i, %token, %k;
+            mad.wide.u32 %order, %i, 4, %order;
+            mad.wide.u32 %weights, %i, 4, %weights;
+            mov.f32 %a0, 0f00000000;
+            mov.f32 %a1, 0f00000000;
+            mov.f32 %a2, 0f00000000;
+            mov.f32 %a3, 0f00000000;
+        NEXT:
+            ld.global.u32 %slot, [%order];
+            ld.global.f32 %w, [%weights];
+            mul.lo.u32 %i, %slot, %width;
+            mad.wide.u32 %p, %i, 4, %x;
+            ld.global.v4.f32 {%v0,%v1,%v2,%v3}, [%p];
+    """)
+    for i in 0..4 {
+        if decode { println("    fma.rn.f32 %a{}, %v{}, %w, %a{};", i, i, i) }
+        else {
+            println("    mul.rn.f32 %v{}, %v{}, %w;", i, i)
+            println("    add.rn.f32 %a{}, %a{}, %v{};", i, i, i)
+        }
+    }
+    line("""
+            add.u64 %order, %order, 4;
+            add.u64 %weights, %weights, 4;
+            sub.u32 %k, %k, 1;
+            setp.ne.u32 %test, %k, 0;
+            @%test bra NEXT;
+            setp.eq.u64 %test, %bias, 0;
+            @%test bra DONE;
+            mad.wide.u32 %p, %row, 4, %bias;
+            ld.global.v4.f32 {%v0,%v1,%v2,%v3}, [%p];
+    """)
+    for i in 0..4 { println("    add.rn.f32 %a{}, %a{}, %v{};", i, i, i) }
+    line("""
+        DONE:
+            st.global.v4.f32 [%y], {%a0,%a1,%a2,%a3};
+            ret;
+        }
+    """)
+}
+
+// The last permutation can write the Tensor Core B operands directly.
+// Store hi and residual half2 pairs for k..k+1 and k+8..k+9 in a uint4.
+// This layout has the same byte size as the FP32 vector it replaces.
+func store_packed() uses /io/stdout:wo {
+    line("""
+            .reg .b16 %hi<4>, %lo<4>;
+            .reg .b32 %bvec<4>;
+            .reg .f32 %value<4>;
+            st.shared.f32 [%t], %v;
+            bar.sync 0;
+            setp.ge.u32 %more, %i, 32;
+            @%more ret;
+            shr.u32 %j, %i, 2;
+            shl.b32 %j, %j, 4;
+            and.b32 %t, %i, 3;
+            mad.lo.u32 %j, %t, 2, %j;
+            mov.u32 %t, tmp;
+            mad.lo.u32 %t, %j, 4, %t;
+            ld.shared.v2.f32 {%value0,%value1}, [%t];
+            ld.shared.v2.f32 {%value2,%value3}, [%t+32];
+    """)
+    for i in 0..4 {
+        println("    cvt.rn.f16.f32 %hi{}, %value{};", i,i)
+        println("    cvt.f32.f16 %h, %hi{};", i)
+        println("    sub.rn.f32 %h, %value{}, %h;", i)
+        println("    cvt.rn.f16.f32 %lo{}, %h;", i)
+    }
+    line("""
+            mov.b32 %bvec0, {%hi0,%hi1};
+            mov.b32 %bvec1, {%hi2,%hi3};
+            mov.b32 %bvec2, {%lo0,%lo1};
+            mov.b32 %bvec3, {%lo2,%lo3};
+            mad.wide.u32 %p, %i, 16, %y;
+            st.global.v4.b32 [%p], {%bvec0,%bvec1,%bvec2,%bvec3};
+    """)
+}
+
+// Same input layout for short FP32 and long Tensor Core tiles. The token
+// index is optional on down projections. GPU routing can leave an inactive
+// tail of the launch grid, where even the group metadata is undefined.
+func group() uses /io/stdout:wo {
+    line("""
+            .param .u64 BANK, .param .u64 X, .param .u64 Y,
+            .param .u64 GROUPS, .param .u64 IDS, .param .u64 TABLE,
+            .param .u32 ROWS, .param .u32 COLS, .param .u32 PITCH,
+            .param .u32 COMPACT, .param .u64 ACTIVE)
+        .reqntid 128, 1, 1
+        {
+            .reg .u64 %bank, %x, %y, %groups, %ids, %table, %p, %active, %norms;
+            .reg .u32 %tile, %first, %count, %expert, %rows, %cols, %pitch, %n, %bytes;
+            .reg .u32 %thread, %lane, %warp, %block, %i, %j, %k, %t, %r, %s, %g;
+            .reg .pred %test, %indexed, %compact;
+            ld.param.u64 %active, [ACTIVE];
+            mov.u32 %tile, %ctaid.y;
+            setp.eq.u64 %test, %active, 0;
+            @%test bra LIVE;
+            ld.global.u32 %n, [%active];
+            setp.ge.u32 %test, %tile, %n;
+            @%test ret;
+        LIVE:
+            ld.param.u64 %bank, [BANK];
+            ld.param.u64 %x, [X];
+            ld.param.u64 %y, [Y];
+            ld.param.u64 %groups, [GROUPS];
+            ld.param.u64 %ids, [IDS];
+            ld.param.u64 %table, [TABLE];
+            ld.param.u32 %rows, [ROWS];
+            ld.param.u32 %cols, [COLS];
+            ld.param.u32 %pitch, [PITCH];
+            ld.param.u32 %i, [COMPACT];
+            setp.ne.u32 %compact, %i, 0;
+            setp.ne.u64 %indexed, %ids, 0;
+            mad.wide.u32 %groups, %tile, 12, %groups;
+            ld.global.u32 %expert, [%groups];
+            ld.global.u32 %first, [%groups+4];
+            ld.global.u32 %count, [%groups+8];
+            setp.eq.u32 %test, %count, 0;
+            @%test ret;
+            mad.wide.u32 %bank, %expert, %pitch, %bank;
+            shr.u32 %n, %cols, 7;
+            mul.lo.u32 %bytes, %n, 48;
+            mad.wide.u32 %norms, %rows, %bytes, %bank;
+            mov.u32 %block, %ctaid.x;
+            mov.u32 %thread, %tid.x;
+            and.b32 %lane, %thread, 31;
+            shr.u32 %warp, %thread, 5;
+    """)
+}
+
+// Each warp owns two adjacent rows and stages both in aligned 16-byte
+// transactions. All routes in the group reuse the same codes and norms.
+// Only the warp that filled a row reads it. No CTA barrier is needed.
+func short_tile() uses /io/stdout:wo {
+    line(".visible .entry kd_tq3_grouped(")
+    group()
+    line("""
+            .shared .align 16 .b8 codes[6144];
+            .reg .u64 %input, %out;
+            .reg .u32 %sh, %q, %lo, %hi, %bits, %shift, %ng, %v<4>, %row;
+            .reg .pred %cross;
+            .reg .f32 %centroid, %scale, %norm, %a, %b, %u<4>, %c<4>, %dot;
+            mad.lo.u32 %row, %block, 4, %warp;
+            shl.b32 %row, %row, 1;
+            mov.u32 %sh, codes;
+            mad.lo.u32 %sh, %warp, 1536, %sh;
+            mad.wide.u32 %p, %row, %bytes, %bank;
+            shl.b32 %i, %lane, 4;
+            mul.lo.u32 %j, %bytes, 2;
+        LOAD:
+            setp.ge.u32 %test, %i, %j;
+            @%test bra SCALES;
+            mad.wide.u32 %input, %i, 1, %p;
+            ld.global.nc.v4.u32 {%v0,%v1,%v2,%v3}, [%input];
+            add.u32 %k, %sh, %i;
+            st.shared.v4.u32 [%k], {%v0,%v1,%v2,%v3};
+            add.u32 %i, %i, 512;
+            bra LOAD;
+        SCALES:
+            bar.warp.sync 0xffffffff;
+            mov.f32 %norm, 0f00000000;
+            add.u32 %i, %n, %n;
+            setp.ge.u32 %test, %lane, %i;
+            @%test bra READY;
+            mad.lo.u32 %i, %row, %n, %lane;
+            @%compact bra LUT;
+            mad.wide.u32 %p, %i, 4, %norms;
+            ld.global.nc.f32 %norm, [%p];
+            bra READY;
+        LUT:
+            mad.wide.u32 %p, %i, 1, %norms;
+            ld.global.nc.u8 %i, [%p];
+            mad.wide.u32 %p, %i, 4, %table;
+            ld.global.nc.f32 %norm, [%p+32];
+        READY:
+            and.b32 %i, %lane, 7;
+            mad.wide.u32 %p, %i, 4, %table;
+            ld.global.nc.f32 %centroid, [%p];
+            mul.lo.u32 %i, %lane, 12;
+            and.b32 %shift, %i, 31;
+            setp.gt.u32 %cross, %shift, 20;
+            shr.u32 %j, %i, 5;
+            mad.lo.u32 %sh, %j, 4, %sh;
+            mad.wide.u32 %x, %lane, 16, %x;
+        ROUTE:
+            mov.u32 %i, %first;
+            mad.wide.u32 %p, %first, 4, %ids;
+            @%indexed ld.global.u32 %i, [%p];
+            mul.lo.u32 %i, %i, %cols;
+            mad.wide.u32 %input, %i, 4, %x;
+            mad.lo.u32 %i, %first, %rows, %row;
+            mad.wide.u32 %out, %i, 4, %y;
+            mov.f32 %a, 0f00000000;
+            mov.f32 %b, 0f00000000;
+            mov.u32 %g, 0;
+            mov.u32 %q, %sh;
+        GROUP:
+            ld.global.nc.v4.f32 {%u0,%u1,%u2,%u3}, [%input];
+            mov.u32 %ng, %g;
+            mov.u32 %k, %q;
+    """)
+    for row in 0..2 {
+        line("""
+                ld.shared.u32 %lo, [%k];
+                mov.u32 %hi, 0;
+                @%cross ld.shared.u32 %hi, [%k+4];
+                shf.r.wrap.b32 %bits, %lo, %hi, %shift;
+                shfl.sync.idx.b32 %scale, %norm, %ng, 31, 0xffffffff;
+        """)
+        for j in 0..4 {
+            println("    shr.u32 %i, %bits, {};", j*3)
+            println("    shfl.sync.idx.b32 %c{}, %centroid, %i, 31, 0xffffffff;", j)
+        }
+        line("""
+                mul.rn.f32 %dot, %c1, %u1;
+                fma.rn.f32 %dot, %c0, %u0, %dot;
+                fma.rn.f32 %dot, %c2, %u2, %dot;
+                fma.rn.f32 %dot, %c3, %u3, %dot;
+        """)
+        if row == 0 {
+            line("    fma.rn.f32 %a, %scale, %dot, %a;")
+            line("    add.u32 %k, %q, %bytes;")
+            line("    add.u32 %ng, %g, %n;")
+        } else { line("    fma.rn.f32 %b, %scale, %dot, %b;") }
+    }
+    line("""
+            add.u32 %q, %q, 48;
+            add.u64 %input, %input, 512;
+            add.u32 %g, %g, 1;
+            setp.lt.u32 %test, %g, %n;
+            @%test bra GROUP;
+    """)
+    var offset: u32 = 16
+    while offset > 0 {
+        println("    shfl.sync.bfly.b32 %u0, %a, {}, 31, 0xffffffff;", offset)
+        println("    shfl.sync.bfly.b32 %u1, %b, {}, 31, 0xffffffff;", offset)
+        line("    add.rn.f32 %a, %a, %u0;")
+        line("    add.rn.f32 %b, %b, %u1;")
+        offset = offset / 2
+    }
+    line("""
+            setp.eq.u32 %test, %lane, 0;
+            @%test st.global.v2.f32 [%out], {%a,%b};
+            add.u32 %first, %first, 1;
+            sub.u32 %count, %count, 1;
+            setp.ne.u32 %test, %count, 0;
+            @%test bra ROUTE;
+            ret;
+        }
+    """)
+}
+
+// One lane owns two 3-bit codes in each eight-element slice. Shuffling
+// a packed centroid returns both FP16 slices without a second lookup.
+func coefficients(pair: i32) uses /io/stdout:wo {
+    for row in 0..2 {
+        if pair == 0 {
+            println("    shr.u32 %bits0, %w{}, %shift;", row*3)
+            println("    selp.b32 %u, %w{}, %w{}, %first2;", row*3,row*3+1)
+            println("    shf.r.wrap.b32 %bits1, %u, %w{}, %shift1;", row*3+1)
+        } else {
+            println("    selp.b32 %u, %w{}, %w{}, %first3;", row*3+1,row*3+2)
+            println("    shf.r.wrap.b32 %bits0, %u, %w{}, %shift2;",row*3+2)
+            println("    shr.u32 %bits1, %w{}, %shift3;", row*3+2)
+        }
+        for half in 0..2 {
+            println("    shfl.sync.idx.b32 %u, %book, %bits{}, 31, 0xffffffff;",half)
+            println("    shr.u32 %v, %bits{}, 3;",half)
+            line("    shfl.sync.idx.b32 %v, %book, %v, 31, 0xffffffff;")
+            println("    prmt.b32 %ah{}, %u, %v, 0x5410;", half*2+row)
+            println("    prmt.b32 %al{}, %u, %v, 0x7632;", half*2+row)
+        }
+    }
+    println("    ld.shared.v4.b32 {}%bh0,%bh1,%bl0,%bl1{}, [%bp+{}];","{","}",pair*64)
+    // Per K16 fragment, retain high × high, high × low, low × high in
+    // this order. The final per-group scaling is an FP32 FMA.
+    line("""
+            mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+                {%d0,%d1,%d2,%d3}, {%ah0,%ah1,%ah2,%ah3}, {%bh0,%bh1}, {%d0,%d1,%d2,%d3};
+            mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+                {%d0,%d1,%d2,%d3}, {%ah0,%ah1,%ah2,%ah3}, {%bl0,%bl1}, {%d0,%d1,%d2,%d3};
+            mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+                {%d0,%d1,%d2,%d3}, {%al0,%al1,%al2,%al3}, {%bh0,%bh1}, {%d0,%d1,%d2,%d3};
+    """)
+}
+
+// Four warps compute 64 rows by eight routes. Stage B once per CTA.
+// Each four-lane group owns two rows and fetches one 96-bit chunk per
+// lane, enough for an entire 128-column group in each row.
+func tensor_tile(staged: bool) uses /io/stdout:wo {
+    if staged { line(".visible .entry kd_tq3_tensor_staged(") }
+    else { line(".visible .entry kd_tq3_tensor(") }
+    group()
+    line("""
+            .shared .align 16 .b8 inputs[4608];
+            .reg .b16 %hi, %lo;
+            .reg .f32 %value, %res, %a<4>, %d<4>, %scale<2>;
+            .reg .b32 %ah<4>, %al<4>, %bh<2>, %bl<2>, %book;
+            .reg .u32 %bits<2>, %shift, %shift1, %shift2, %shift3, %u, %v, %w<6>, %raw<6>;
+            .reg .u32 %sub, %quad, %row, %sh, %bp, %chunk, %src, %index, %bvec<4>;
+            .reg .u64 %weight, %other, %out, %in<2>;
+            .reg .pred %first2, %first3, %live<2>;
+            and.b32 %sub, %lane, 3;
+            shr.u32 %quad, %lane, 2;
+            and.b32 %i, %lane, 7;
+            mad.wide.u32 %p, %i, 4, %table;
+            ld.global.nc.f32 %value, [%p];
+            cvt.rn.f16.f32 %hi, %value;
+            cvt.f32.f16 %res, %hi;
+            sub.rn.f32 %res, %value, %res;
+            cvt.rn.f16.f32 %lo, %res;
+            mov.b32 %book, {%hi,%lo};
+            mul.lo.u32 %shift, %sub, 6;
+            add.u32 %shift1, %shift, 24;
+            add.u32 %shift2, %shift, 16;
+            add.u32 %shift3, %shift, 8;
+            setp.lt.u32 %first2, %sub, 2;
+            setp.lt.u32 %first3, %sub, 3;
+            mad.lo.u32 %row, %block, 4, %warp;
+            mad.lo.u32 %row, %row, 16, %quad;
+            mov.u32 %sh, inputs;
+            mad.lo.u32 %sh, %warp, 576, %sh;
+            mad.lo.u32 %sh, %lane, 16, %sh;
+    """)
+    if staged {
+        // A compact down matrix has 192 code bytes plus four norm bytes
+        // per row. Stage all four groups once, including the second tile
+        // of routes. Spread consecutive rows across the shared banks.
+        line("""
+                .shared .align 16 .b8 packed[13312];
+                .shared .align 16 .b8 factors[256];
+                .reg .u32 %offset, %cache, %scales, %vec<4>, %base;
+                mov.u32 %cache, packed;
+                mov.u32 %scales, factors;
+                mad.wide.u32 %p, %block, 12288, %bank;
+                mad.wide.u32 %p, %thread, 16, %p;
+                shl.b32 %base, %thread, 4;
+        """)
+        for j in 0..6 {
+            println("    ld.global.nc.v4.u32 {}%vec0,%vec1,%vec2,%vec3{}, [%p+{}];","{","}",j*2048)
+            println("    add.u32 %i, %base, {};",j*2048)
+            line("    div.u32 %j, %i, 192;")
+            line("    mad.lo.u32 %i, %j, 16, %i;")
+            line("    add.u32 %i, %cache, %i;")
+            line("    st.shared.v4.u32 [%i], {%vec0,%vec1,%vec2,%vec3};")
+        }
+        line("""
+                setp.lt.u32 %test, %thread, 16;
+                mad.wide.u32 %p, %block, 256, %norms;
+                mad.wide.u32 %p, %thread, 16, %p;
+                @%test ld.global.nc.v4.u32 {%vec0,%vec1,%vec2,%vec3}, [%p];
+                add.u32 %i, %scales, %base;
+                @%test st.shared.v4.u32 [%i], {%vec0,%vec1,%vec2,%vec3};
+                and.b32 %i, %row, 63;
+                mad.lo.u32 %cache, %i, 208, %cache;
+                mad.lo.u32 %cache, %sub, 12, %cache;
+                mad.lo.u32 %scales, %i, 4, %scales;
+                bar.sync 0;
+        """)
+    }
+    line("ROUTES:")
+    for i in 0..2 {
+        println("    add.u32 %i, %warp, {};", i*4)
+        println("    setp.lt.u32 %live{}, %i, %count;",i)
+        line("    add.u32 %j, %first, %i;")
+        line("    mad.wide.u32 %p, %j, 4, %ids;")
+        println("    and.pred %test, %indexed, %live{};",i)
+        line("    @%test ld.global.u32 %j, [%p];")
+        line("    mul.lo.u32 %j, %j, %cols;")
+        line("    mad.lo.u32 %j, %lane, 4, %j;")
+        println("    mad.wide.u32 %in{}, %j, 4, %x;",i)
+    }
+    line("""
+            mad.wide.u32 %weight, %row, %bytes, %bank;
+            mad.wide.u32 %weight, %sub, 12, %weight;
+            mad.wide.u32 %other, %bytes, 8, %weight;
+            mul.lo.u32 %index, %row, %n;
+            mov.u32 %g, 0;
+            mov.f32 %a0, 0f00000000;
+            mov.f32 %a1, 0f00000000;
+            mov.f32 %a2, 0f00000000;
+            mov.f32 %a3, 0f00000000;
+        K128:
+    """)
+    for i in 0..2 {
+        for j in 0..4 { println("    mov.u32 %bvec{}, 0;",j) }
+        println("    @%live{} ld.global.nc.v4.u32 {}%bvec0,%bvec1,%bvec2,%bvec3{}, [%in{}];", i,"{","}",i)
+        println("    st.shared.v4.u32 [%sh+{}], {}%bvec0,%bvec1,%bvec2,%bvec3{};",i*2304,"{","}")
+        println("    add.u64 %in{}, %in{}, 512;",i,i)
+    }
+    if staged {
+        line("    mad.lo.u32 %offset, %g, 48, %cache;")
+        for j in 0..3 {
+            println("    ld.shared.u32 %raw{}, [%offset+{}];",j,j*4)
+            println("    ld.shared.u32 %raw{}, [%offset+{}];",j+3,1664+j*4)
+        }
+        line("    add.u32 %offset, %g, %scales;")
+        for row in 0..2 {
+            println("    ld.shared.u8 %i, [%offset+{}];",row*32)
+            line("    mad.wide.u32 %p, %i, 4, %table;")
+            println("    ld.global.nc.f32 %scale{}, [%p+32];",row)
+        }
+    } else {
+        for j in 0..3 {
+            println("    ld.global.nc.u32 %raw{}, [%weight+{}];",j,j*4)
+            println("    ld.global.nc.u32 %raw{}, [%other+{}];",j+3,j*4)
+        }
+        for row in 0..2 {
+            println("    mad.lo.u32 %i, %n, {}, %index;",row*8)
+            line("    mad.wide.u32 %p, %i, 4, %norms;")
+            println("    @!%compact ld.global.nc.f32 %scale{}, [%p];",row)
+            line("    mad.wide.u32 %p, %i, 1, %norms;")
+            line("    @%compact ld.global.nc.u8 %i, [%p];")
+            line("    mad.wide.u32 %p, %i, 4, %table;")
+            println("    @%compact ld.global.nc.f32 %scale{}, [%p+32];",row)
+        }
+    }
+    line("""
+            mov.u32 %bp, inputs;
+            mad.lo.u32 %bp, %quad, 576, %bp;
+            mad.lo.u32 %bp, %sub, 16, %bp;
+            mov.f32 %d0, 0f00000000;
+            mov.f32 %d1, 0f00000000;
+            mov.f32 %d2, 0f00000000;
+            mov.f32 %d3, 0f00000000;
+            mov.u32 %chunk, 0;
+            bar.sync 0;
+        K32:
+            mad.lo.u32 %src, %quad, 4, %chunk;
+    """)
+    for j in 0..6 { println("    shfl.sync.idx.b32 %w{}, %raw{}, %src, 31, 0xffffffff;",j,j) }
+    coefficients(0)
+    coefficients(1)
+    line("""
+            add.u32 %bp, %bp, 128;
+            add.u32 %chunk, %chunk, 1;
+            setp.lt.u32 %test, %chunk, 4;
+            @%test bra K32;
+            fma.rn.f32 %a0, %d0, %scale0, %a0;
+            fma.rn.f32 %a1, %d1, %scale0, %a1;
+            fma.rn.f32 %a2, %d2, %scale1, %a2;
+            fma.rn.f32 %a3, %d3, %scale1, %a3;
+            add.u64 %weight, %weight, 48;
+            add.u64 %other, %other, 48;
+            add.u32 %index, %index, 1;
+            add.u32 %g, %g, 1;
+            setp.lt.u32 %test, %g, %n;
+            bar.sync 0;
+            @%test bra K128;
+            shl.b32 %i, %sub, 1;
+            add.u32 %j, %first, %i;
+            mad.lo.u32 %j, %j, %rows, %row;
+            mad.wide.u32 %out, %j, 4, %y;
+            setp.lt.u32 %test, %i, %count;
+            @%test st.global.f32 [%out], %a0;
+            @%test st.global.f32 [%out+32], %a2;
+            add.u32 %i, %i, 1;
+            mad.wide.u32 %out, %rows, 4, %out;
+            setp.lt.u32 %test, %i, %count;
+            @%test st.global.f32 [%out], %a1;
+            @%test st.global.f32 [%out+32], %a3;
+            setp.gt.u32 %test, %count, 8;
+            add.u32 %first, %first, 8;
+            sub.u32 %count, %count, 8;
+            @%test bra ROUTES;
+            ret;
+        }
+    """)
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    if os.argc() == 2 && os.argv(1) == "tensor" {
+        line(".version 7.0")
+        line(".target sm_80")
+        line(".address_size 64")
+        rotate(false, true)
+        rotate(true, true)
+        tensor_tile(false)
+        tensor_tile(true)
+        return 0
+    }
+    if os.argc() != 1 { return 2 }
+    line(".version 6.4")
+    line(".target sm_75")
+    line(".address_size 64")
+    rotate(false, false)
+    rotate(true, false)
+    short_tile()
+    reduce(false)
+    reduce(true)
+    return 0
+}
