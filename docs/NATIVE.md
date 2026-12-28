@@ -312,7 +312,8 @@ to populate them before the Q4 projection, QKV or SwiGLU call.
 **Short prompts and batches** use `kd_rows_FORMAT_BATCH` with the same
 parameters as Tensor Core prefill plus a trailing positive group size.
 Use a null scale pointer and group size one for FP32. Launch 128 threads
-and `ceil(N × ceil(T / BATCH) / 4)` blocks. Batch one supports any positive
+and `ceil(N × ceil(T / BATCH) / 4)` blocks. Limit `N × ceil(T / BATCH)`
+to 2³¹−1 warps. Batch one supports any positive
 width and group size, including a partial final group. Each Q4 row starts
 on a new byte. Batches two and four reuse weights across tokens. They
 require `K` and the quantized group size divisible by eight for Q4 or
@@ -321,7 +322,8 @@ buffers to 16 bytes. The last batch can have fewer tokens.
 
 **TurboQuant** implements the power-of-two Walsh-Hadamard transform and
 low-bit packing from `x.turboquant` on the GPU. Use 64 or 128 channels per
-head, three signed permutation rounds, and 4 or 8 bits. Each token has
+head, three signed permutation rounds, and 4 or 8 bits. Limit `POS + T`
+to 2³¹−1 tokens. Each token has
 one slot per KV head. Keep element and slot indices within 32 bits.
 Key codes take one fewer bit per channel, followed in a separate buffer
 by one sign bit per channel. Codes and signs start with the low bits.
@@ -338,7 +340,16 @@ Use the exact packed lengths for sign and value strides.
    count for either launch. Window zero includes the entire causal prefix.
 
 **NeDO** uses `nedo_pack` and `nedo_history` with 128 threads per block,
-one thread per feature or vertex respectively. Launch `nedo_global_mean_infer`
+one thread per feature or vertex respectively. For `N` vertices and `K`
+history slots, use `F = 3 × (1 + 2K)` and `N × F + 2` floats. Store the
+current gradient, K gradient frames and K displacement frames in xyz order.
+Append the RMS and scale divisors. Packing writes `N × F` features.
+History takes a 16-float control header followed by `3N` anchor and `3N`
+actual displacement floats. The position array starts six floats into
+the data buffer. Allocate at least `16 + 6N` floats for control,
+`6 + 3N` for data and `3N × (1 + 2K)` for the history input.
+Keep all flattened counts, including `N × F + 2`, `N × H` and `N × K`,
+within 2³¹−1 elements. Launch `nedo_global_mean_infer`
 with one block of 256 threads per channel. For unactivated linear heads,
 `kd_nedo_linear` takes input, transposed weights, bias, output, optional
 residual, vertex count, positive inner width and output width. Launch
