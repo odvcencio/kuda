@@ -285,6 +285,35 @@ and results except where indicated. Bias pointers may be null.
   `kd_q8_gate_dp4a`. Replace the input argument with the signed byte
   input and its scales, then omit the trailing group size.
 
+### Expert sums, speech, embeddings and Selena textures
+
+Run `kuda run scripts/ptx_readout.kd` to emit three FP32 kernels for
+SM 7.5 or later. Pass device pointers before the 32-bit dimensions.
+Keep element counts within signed 32-bit range.
+
+- `kd_expert_sum4` takes expert rows, coefficients, output, optional
+  shared-expert bias, width and row count. Use 32 threads per block
+  and one thread per four columns. The width must be divisible by four.
+  Align the rows, output and optional bias to 16 bytes. Experts contribute
+  in input order. A count of zero returns the bias or zeros.
+- `kd_neucodec_fsq` takes unsigned 16-bit speech codes, 16-byte aligned
+  row-major weights with eight columns, optional bias, output and output
+  width. Launch 128 threads per block across the width, with one frame
+  per block in Y. Each thread unpacks all eight levels for one dot product.
+- `kd_masked_mean_l2` takes hidden states, a 32-bit token mask, output,
+  batch size, tokens and hidden width. Use one 128-thread block per sequence.
+  Every nonzero mask entry selects a token. Empty selections and zero-length
+  vectors yield zeros.
+
+Run `kuda run scripts/ptx_selena.kd` for the Microcosm texture export.
+Use one block of 256 threads for `kd_depth_bounds` with FP64 depth,
+a 16-byte aligned pair of FP64 bounds and a 32-bit pixel count.
+Only finite positive depths contribute. On the same stream launch
+`kd_selena_rgba` with interleaved FP64 RGB, depth, bounds, two separate
+4-byte aligned RGBA8 outputs and pixel count. Use one thread per pixel
+and 128 threads per block. Keep counts below 2³¹. Nearer values are
+brighter. Invalid and constant depths map to opaque black.
+
 ### Packed projections, TurboQuant and NeDO
 
 Build the standalone emitters with the Kuda compiler. The test compares
@@ -369,12 +398,29 @@ No key padding is required. Set `SIGNS`, `RN`, `MATRIX`, `QJL` and
 the unbiased inner-product estimate. Keep the same mode for the entire
 cache because the two packed formats differ.
 
+To reduce the effect of large key channels, optionally pass a device
+pointer to `D` positive finite FP32 gains in the MSE `MATRIX` slot.
+Append multiplies keys by the gains before computing the norm. Query
+preparation applies their reciprocals before rotation. This preserves
+the unquantized dot product in exact arithmetic. Use the same gains
+for all appends, prefix imports and queries in that layer. Zero keeps
+the original transform. The sign-corrected kernels still require their
+full projection matrix.
+
 To combine the first two launches, call `kd_tq_mse_prepare` with the
 append arguments followed by `Q`, `ROT`, `NQ` and `SCALE`. Launch
 `T × (NK + NQ)` blocks of `D` threads. The first `T × NK` blocks
 pack the new KV entries. Each remaining block rotates one query head.
 Use disjoint input and output buffers and keep the block count below
 2³¹. Launch attention on the same stream after preparation completes.
+
+For NeDO v4, launch `nedo_v4_pack_precond` with 128 threads per block
+and one thread per vertex. Pass the input, optional diagonal, current
+direction, log diagonal, three statistics, output, vertex count, history
+length, feature width and RMS epsilon. Use at least `7 + 6 × K` features.
+Allocate `N × F + 2` input floats for `N` vertices and feature width `F`.
+Store the previous scale at `X[N × F + 1]` even for zero history slots.
+The packed history follows the same slot order as `nedo_history`.
 
 **NeDO** uses `nedo_pack` and `nedo_history` with 128 threads per block,
 one thread per feature or vertex respectively. For `N` vertices and `K`

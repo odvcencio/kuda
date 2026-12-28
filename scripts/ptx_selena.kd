@@ -1,0 +1,129 @@
+// Convert an orbit frame's RGB and positive depth to Selena RGBA8.
+// The export inputs are doubles. Preserve exact half-up byte rounding.
+pkg selena
+
+func line(s: str) uses /io/stdout:wo { println("{}", s) }
+
+func channel(shift: u32) uses /io/stdout:wo {
+    line("""
+            max.f64 %v, %v, 0d0000000000000000;
+            min.f64 %v, %v, 0d3ff0000000000000;
+            mul.rn.f64 %v, %v, 0d406fe00000000000;
+            cvt.rzi.u32.f64 %code, %v;
+            cvt.rn.f64.u32 %whole, %code;
+            sub.rn.f64 %v, %v, %whole;
+            setp.ge.f64 %test, %v, 0d3fe0000000000000;
+            @%test add.u32 %code, %code, 1;
+    """)
+    if shift == 24 {
+        line("    mad.lo.u32 %rgba, %code, 65793, 0xff000000;")
+    } else {
+        println("    shl.b32 %code, %code, {};", shift)
+        line("    or.b32 %rgba, %rgba, %code;")
+    }
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    line("""
+        .version 6.4
+        .target sm_75
+        .address_size 64
+
+        .visible .entry kd_depth_bounds(.param .u64 DEPTH, .param .u64 BOUNDS, .param .u32 N)
+        .maxntid 256, 1, 1
+        {
+            .shared .align 16 .f64 ranges[512];
+            .reg .u32 %i, %n, %j, %a, %off;
+            .reg .u64 %src, %dst, %ptr;
+            .reg .f64 %lo, %hi, %v, %w;
+            .reg .pred %test, %valid;
+            ld.param.u64 %src, [DEPTH];
+            ld.param.u64 %dst, [BOUNDS];
+            ld.param.u32 %n, [N];
+            mov.u32 %i, %tid.x;
+            mov.u32 %j, %i;
+            mov.f64 %lo, 0d7ff0000000000000;
+            mov.f64 %hi, 0d0000000000000000;
+        PIXEL:
+            setp.ge.u32 %test, %j, %n;
+            @%test bra COMBINE;
+            mad.wide.u32 %ptr, %j, 8, %src;
+            ld.global.f64 %v, [%ptr];
+            setp.gt.f64 %valid, %v, 0d0000000000000000;
+            setp.lt.and.f64 %valid, %v, 0d7ff0000000000000, %valid;
+            @%valid min.f64 %lo, %lo, %v;
+            @%valid max.f64 %hi, %hi, %v;
+            add.u32 %j, %j, 256;
+            bra PIXEL;
+        COMBINE:
+            mov.u32 %a, ranges;
+            mad.lo.u32 %a, %i, 16, %a;
+            st.shared.v2.f64 [%a], {%lo, %hi};
+            bar.sync 0;
+            mov.u32 %j, 128;
+        HALF:
+            setp.lt.u32 %test, %i, %j;
+            mad.lo.u32 %off, %j, 16, %a;
+            @%test ld.shared.v2.f64 {%v, %w}, [%off];
+            @%test min.f64 %lo, %lo, %v;
+            @%test max.f64 %hi, %hi, %w;
+            @%test st.shared.v2.f64 [%a], {%lo, %hi};
+            bar.sync 0;
+            shr.u32 %j, %j, 1;
+            setp.ne.u32 %test, %j, 0;
+            @%test bra HALF;
+            setp.eq.u32 %test, %i, 0;
+            @%test st.global.v2.f64 [%dst], {%lo, %hi};
+            ret;
+        }
+
+        .visible .entry kd_selena_rgba(
+            .param .u64 RGB, .param .u64 DEPTH, .param .u64 BOUNDS,
+            .param .u64 COLOR, .param .u64 GREY, .param .u32 N)
+        .maxntid 128, 1, 1
+        {
+            .reg .u32 %i, %n, %j, %code, %rgba;
+            .reg .u64 %rgb, %dep, %bounds, %out, %grey;
+            .reg .f64 %lo, %hi, %v, %whole, %d;
+            .reg .pred %test, %valid;
+            ld.param.u32 %n, [N];
+            mov.u32 %i, %ctaid.x;
+            mov.u32 %j, %tid.x;
+            mad.lo.u32 %i, %i, 128, %j;
+            setp.ge.u32 %test, %i, %n;
+            @%test ret;
+            ld.param.u64 %rgb, [RGB];
+            ld.param.u64 %dep, [DEPTH];
+            ld.param.u64 %bounds, [BOUNDS];
+            ld.param.u64 %out, [COLOR];
+            ld.param.u64 %grey, [GREY];
+            mad.wide.u32 %rgb, %i, 24, %rgb;
+            mad.wide.u32 %dep, %i, 8, %dep;
+            mad.wide.u32 %out, %i, 4, %out;
+            mad.wide.u32 %grey, %i, 4, %grey;
+            ld.global.v2.f64 {%lo, %hi}, [%bounds];
+            ld.global.f64 %d, [%dep];
+            mov.u32 %rgba, 0xff000000;
+    """)
+    for i in 0..3 {
+        println("    ld.global.f64 %v, [%rgb+{}];", i*8)
+        channel(i*8)
+    }
+    line("""
+            st.global.u32 [%out], %rgba;
+            setp.gt.f64 %valid, %hi, %lo;
+            setp.gt.and.f64 %valid, %d, 0d0000000000000000, %valid;
+            mov.f64 %v, 0d0000000000000000;
+            @%valid sub.rn.f64 %d, %d, %lo;
+            @%valid sub.rn.f64 %hi, %hi, %lo;
+            @%valid div.rn.f64 %d, %d, %hi;
+            @%valid sub.rn.f64 %v, 0d3ff0000000000000, %d;
+    """)
+    channel(24)
+    line("""
+            st.global.u32 [%grey], %rgba;
+            ret;
+        }
+    """)
+    return 0
+}
