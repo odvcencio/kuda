@@ -8,9 +8,10 @@ import (
 
 var le = binary.LittleEndian
 
-// Internal calls take one pointer to a caller-owned block with the result
-// followed by the arguments. All working registers are caller-saved. The
-// platform ABI applies only at process entry and OS service calls.
+// Internal calls take a pointer to a caller-owned block of arguments,
+// prefixed by the result when it does not travel in a register. Four
+// saved registers survive calls and parks. The platform ABI applies
+// only at process entry and OS service calls.
 type reg uint8
 
 const (
@@ -25,7 +26,11 @@ const (
 	dst
 	fp
 	sp
+	worker
+	saved0
 )
+
+const savedRegs = 4
 
 // Condition numbers are the x86 encodings. The low bit reverses a branch.
 type cond uint8
@@ -79,14 +84,15 @@ type literal struct {
 	pos *label
 }
 type assembler struct {
-	target    Target
-	arm       bool
-	code      []byte
-	links     []link
-	constants []literal
-	pool      map[string]*label
-	bss       int
-	imports   map[string]*label
+	poolWorkers *workerPool
+	target      Target
+	arm         bool
+	code        []byte
+	links       []link
+	constants   []literal
+	pool        map[string]*label
+	bss         int
+	imports     map[string]*label
 	// Functions and branches target offsets within code. Constants follow
 	// the final instruction and share the read-only text mapping.
 }

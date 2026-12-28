@@ -37,8 +37,13 @@ func (g *compiler) cleanup(depth int, onError bool) {
 }
 func (g *compiler) statement(s ir.Stmt) {
 	switch v := s.(type) {
+	case *ir.ParBlock:
+		g.parallel(v)
+	case *ir.AltBlock:
+		g.alternate(v)
+	case *ir.SendStmt:
+		g.communicate(v.Channel, v.Val, 0)
 	case *ir.LocalSet:
-		off := g.local(v.LocalID)
 		local := g.fn.fn.LocalByID(v.LocalID)
 		t := local.Type
 		if pointer(t) && !local.Mutable && !local.IsParam {
@@ -49,11 +54,22 @@ func (g *compiler) statement(s ir.Stmt) {
 				g.fn.extents[v.LocalID] = extent
 			}
 		}
+		if r, ok := g.registers[v.LocalID]; ok {
+			if v.Val == nil {
+				g.imm(r, 0)
+				return
+			}
+			g.value(v.Val)
+			g.convert(v.Val.Type(), t)
+			g.mov(r, a)
+			return
+		}
+		off := g.local(v.LocalID)
 		if v.Val == nil {
 			g.zero(off, t)
 			return
 		}
-		if aggregate(t) {
+		if aggregate(t) && !g.directAssignment(v.Val) {
 			p := g.slot(t)
 			g.assign(v.Val, p, t)
 			g.transfer(off, p, g.size(t))
@@ -101,9 +117,7 @@ func (g *compiler) statement(s ir.Stmt) {
 		g.forward(true)
 	case *ir.If:
 		other, end := new(label), new(label)
-		g.value(v.Cond)
-		g.test(a)
-		g.branch(equal, other)
+		g.condition(v.Cond, false, other)
 		g.block(v.Then)
 		if len(v.Else) != 0 {
 			g.jump(end)
@@ -114,13 +128,19 @@ func (g *compiler) statement(s ir.Stmt) {
 	case *ir.While:
 		top, end := new(label), new(label)
 		g.mark(top)
-		g.value(v.Cond)
-		g.test(a)
-		g.branch(equal, end)
+		g.condition(v.Cond, false, end)
 		g.loopBody(v.Body, top, end)
 		g.jump(top)
 		g.mark(end)
 	case *ir.ForRange:
+		if g.byteRange(v) {
+			return
+		}
+		if v.Parallel && g.poolWorkers != nil && !g.inBranch && workerCount(g.fn.fn) > 1 {
+			g.loopFacts = append(g.loopFacts, ir.LoopFact{At: v.Pos.String(), Line: v.Pos.Line, How: "multicore", Why: "disjoint checked range split across native workers"})
+			g.parallelRange(v)
+			return
+		}
 		if v.Parallel {
 			// A single worker executes the entire checked range. Both
 			// bounds are evaluated once and the join is synchronous.
@@ -170,6 +190,10 @@ func (g *compiler) statement(s ir.Stmt) {
 	}
 }
 func (g *compiler) storePlace(x ir.Expr, t ir.Type) {
+	if t.Equal(x.Type()) && !aggregate(t) && !t.IsBigEndian() && g.simpleOperand(x, b) {
+		g.store(b, a, 0, g.width(t))
+		return
+	}
 	p := g.save(a)
 	if aggregate(t) {
 		q := g.slot(t)
@@ -194,14 +218,23 @@ func (g *compiler) loopBody(body []ir.Stmt, next, end *label) {
 	g.loops = g.loops[:len(g.loops)-1]
 }
 func (g *compiler) forRange(v *ir.ForRange) {
-	off := g.local(v.ItemID)
+	off := g.locals[v.ItemID]
 	t := g.fn.fn.LocalByID(v.ItemID).Type
-	g.assign(v.Start, off, t)
+	if r, ok := g.registers[v.ItemID]; ok {
+		g.value(v.Start)
+		g.convert(v.Start.Type(), t)
+		g.mov(r, a)
+	} else {
+		g.assign(v.Start, off, t)
+	}
 	g.value(v.End)
 	bound := g.save(a)
+	g.rangeBody(v, off, t, bound)
+}
+func (g *compiler) rangeBody(v *ir.ForRange, off int, t ir.Type, bound int) {
 	top, next, end := new(label), new(label), new(label)
 	g.mark(top)
-	g.scalar(fp, off, t)
+	g.getLocal(a, v.ItemID, t)
 	g.reload(b, bound)
 	g.cmp(a, b)
 	op := ">="
@@ -212,7 +245,7 @@ func (g *compiler) forRange(v *ir.ForRange) {
 	g.branch(cc, end)
 	g.loopBody(v.Body, next, end)
 	g.mark(next)
-	g.scalar(fp, off, t)
+	g.getLocal(a, v.ItemID, t)
 	if v.Inclusive {
 		// Avoid wrapping to the first value at the maximum inclusive bound.
 		g.reload(b, bound)
@@ -220,7 +253,12 @@ func (g *compiler) forRange(v *ir.ForRange) {
 		g.branch(equal, end)
 	}
 	g.lea(a, a, 1)
-	g.store(a, fp, off, g.width(t))
+	if r, ok := g.registers[v.ItemID]; ok {
+		g.extend(g.width(t), t.IsSigned())
+		g.mov(r, a)
+	} else {
+		g.store(a, fp, off, g.width(t))
+	}
 	g.jump(top)
 	g.mark(end)
 }
@@ -260,10 +298,24 @@ func (g *compiler) valueOffset(t ir.Type) int {
 	return round(g.size(g.errorType(t)), align)
 }
 func (g *compiler) returnValue(x ir.Expr, failed bool) {
+	if g.inBranch {
+		g.fail("return out of a par branch")
+	}
 	if g.cleaning {
 		g.fail("return in deferred block")
 	}
 	ret := g.fn.fn.Ret
+	if g.fn.block.regResult && !failed && x != nil {
+		g.value(x)
+		g.convert(x.Type(), ret)
+		if len(g.deferred) != 0 {
+			saved := g.save(a)
+			g.cleanup(0, false)
+			g.reload(a, saved)
+		}
+		g.jump(g.end)
+		return
+	}
 	switch {
 	case failed:
 		if ret.Kind != ir.TypeResult || x == nil {
@@ -297,6 +349,9 @@ func (g *compiler) returnValue(x ir.Expr, failed bool) {
 func (g *compiler) propagate(v *ir.TryExpr, out int) {
 	operand, ret := v.Operand.Type(), g.fn.fn.Ret
 	fallible := ret.Kind == ir.TypeResult
+	if g.inBranch && fallible {
+		g.fail("propagation out of a par branch")
+	}
 	if g.cleaning || operand.Kind != ir.TypeResult || (fallible && !g.errorType(operand).Equal(g.errorType(ret))) {
 		g.fail("unsupported propagation from %s to %s", operand, ret)
 	}

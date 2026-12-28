@@ -68,3 +68,31 @@ func main() -> i32 {
 		}
 	}
 }
+
+func TestNativeReferenceParameterExtent(t *testing.T) {
+	run(t, `pkg reference
+func put(mut out: &mut u8) {
+    let p = out as *mut u8
+    p[0] = 42
+}
+func read(src: &u8) -> i32 {
+    let p = src as *u8
+    return p[0] as i32
+}
+func main() -> i32 {
+    var kind: u8
+    put(&mut kind)
+    return read(&kind)
+}
+`, "", "", 42)
+	run(t, `pkg reference
+func write(mut out: &mut u8, i: usize) {
+    let p = out as *mut u8
+    p[i] = 1
+}
+func main() {
+    var data: [2]u8
+    write(&mut data[0],1)
+}
+`, "", "", 70)
+}

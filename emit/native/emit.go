@@ -21,8 +21,9 @@ type Result struct {
 type emissionError struct{ error }
 
 type layout struct {
-	size   int
-	params []int
+	regResult bool
+	size      int
+	params    []int
 }
 type routine struct {
 	fn      *ir.Func
@@ -47,6 +48,8 @@ type compiler struct {
 	pos               ir.Pos
 	stack, peak, base int
 	locals            map[int]int
+	registers         map[int]reg
+	homes             map[int]int
 	incoming, result  int
 	end               *label
 	loops             []loop
@@ -55,6 +58,13 @@ type compiler struct {
 	cleaning          bool
 	didIO             bool
 	fileCall          string
+	service           string
+	rt                *compiler
+	private, inBranch bool
+	stacks, guard     *label
+	switcher          label
+	tls               map[int]int
+	channels          map[*ir.ChanMake]int
 }
 
 // Emit compiles a checked module containing a main function. Unsupported
@@ -81,6 +91,9 @@ func Emit(mod *ir.Module, target Target) (result *Result, err error) {
 		functions: map[string]*routine{}, globals: map[int]*label{}}
 	for _, fn := range g.mod.Funcs {
 		g.pos = fn.Pos
+		if fn.Ret.Kind == ir.TypeChan {
+			g.fail("cannot return a stack-backed channel from %s", fn.Name)
+		}
 		if fn.Task != nil {
 			g.fail("durable task %s needs a task runtime", fn.Name)
 		}
@@ -102,10 +115,24 @@ func Emit(mod *ir.Module, target Target) (result *Result, err error) {
 	default:
 		g.fail("unsupported main return type %s", main.fn.Ret)
 	}
+	if target.OS == "linux" {
+		for _, fn := range g.mod.Funcs {
+			visitStatements(fn.Body, func(s ir.Stmt) {
+				_, block := s.(*ir.ParBlock)
+				loop, isRange := s.(*ir.ForRange)
+				if g.guard == nil && (block || isRange && loop.Parallel && workerCount(main.fn) > 1) {
+					g.guard = g.data(8, 8)
+				}
+			})
+		}
+	}
 	g.start()
 	g.arguments()
 	for _, v := range g.mod.Globals {
 		g.global(v)
+	}
+	if g.guard != nil {
+		g.startWorkers(workerCount(main.fn))
 	}
 	g.lea(sp, sp, -round(main.block.size, 16))
 	g.mov(a, sp)
@@ -133,7 +160,10 @@ func Emit(mod *ir.Module, target Target) (result *Result, err error) {
 		codeSize := len(g.code) - start
 		info := &receipt.Functions[i]
 		info.Codegen = &ir.CodegenReceipt{FrameBytes: round(g.peak, 16) + 16, CodeBytes: codeSize, SpillSlots: (g.peak - g.base + 7) / 8, Loops: g.loopFacts}
-		if g.fileCall != "" {
+		if g.service != "" {
+			info.Effects.MayBlock = true
+			info.Effects.Syscall = &ir.FactSite{Callee: g.service, Reason: "native Linux runtime"}
+		} else if g.fileCall != "" {
 			info.Effects.MayBlock = true
 			info.Effects.Syscall = &ir.FactSite{Callee: g.fileCall, Reason: "native filesystem access"}
 		} else if g.didIO {
@@ -159,6 +189,11 @@ func Emit(mod *ir.Module, target Target) (result *Result, err error) {
 	}
 	if es := receipt.VerifyAssertFacts(g.mod); len(es) != 0 {
 		return nil, errors.Join(es...)
+	}
+	g.linkLinux()
+	if w := g.poolWorkers; w != nil {
+		g.emitMutex(&w.scheduler)
+		g.emitMutex(&w.writes)
 	}
 	g.runtime()
 	image, err := g.image()
@@ -260,6 +295,12 @@ func (g *compiler) global(v *ir.Global) {
 
 func (g *compiler) blockLayout(fn *ir.Func) layout {
 	l := layout{size: g.size(fn.Ret)}
+	// Keep the private runtime and process entry ABI stable. User scalar
+	// calls need no result copy through the caller-owned argument block.
+	if g.target.OS == "linux" && !g.private && fn.Name != "main" && l.size <= 8 && (fn.Ret.IsInteger() || fn.Ret.Kind == ir.TypeBool || pointer(fn.Ret)) {
+		l.regResult = true
+		l.size = 0
+	}
 	for _, p := range fn.Params {
 		n, align := g.alignSize(p.Type)
 		l.size = round(l.size, align)
@@ -296,6 +337,10 @@ func (g *compiler) local(id int) int {
 	return off
 }
 func (g *compiler) globalAddr(id int) {
+	if off, ok := g.tls[id]; ok {
+		g.lea(a, worker, off)
+		return
+	}
 	l := g.globals[id]
 	if l == nil {
 		g.fail("missing global %d", id)
@@ -312,6 +357,17 @@ func (g *compiler) transfer(out, in, n int) {
 	if n == 0 || out == in {
 		return
 	}
+	if n <= 32 {
+		i := 0
+		for _, width := range []int{8, 4, 2, 1} {
+			for i+width <= n {
+				g.load(a, fp, in+i, width, false)
+				g.store(a, fp, out+i, width)
+				i += width
+			}
+		}
+		return
+	}
 	g.lea(dst, fp, out)
 	g.lea(src, fp, in)
 	g.copyN(n)
@@ -319,25 +375,58 @@ func (g *compiler) transfer(out, in, n int) {
 func (g *compiler) function(fn *routine) {
 	g.fn, g.pos = fn, fn.fn.Pos
 	g.stack, g.peak, g.didIO = 0, 0, false
-	g.fileCall = ""
+	g.fileCall, g.service = "", ""
 	g.loopFacts = nil
 	g.end = new(label)
 	g.locals = make(map[int]int)
 	g.mark(&fn.entry)
 	at := g.begin()
+	if g.guard != nil {
+		if g.poolWorkers != nil {
+			g.load(b, worker, stackFloor, 8, false)
+		} else {
+			g.address(b, g.guard)
+			g.load(b, b, 0, 8, false)
+		}
+		g.mov(c, sp)
+		g.cmp(c, b)
+		g.branch(below, &g.trap)
+	}
+	bindings := g.allocateLocals(fn.fn)
 	g.incoming = g.save(a)
-	g.result = g.slot(fn.fn.Ret)
-	g.clear(g.result, g.size(fn.fn.Ret))
+	g.result = 0
+	if !fn.block.regResult {
+		g.result = g.slot(fn.fn.Ret)
+		g.clear(g.result, g.size(fn.fn.Ret))
+	}
+	g.homes = g.parameterHomes(fn)
 	for i, p := range fn.fn.Params {
+		if _, borrowed := g.homes[p.ID]; borrowed {
+			continue
+		}
+		g.reload(src, g.incoming)
+		if r, ok := g.registers[p.ID]; ok {
+			g.load(r, src, fn.block.params[i], g.width(p.Type), p.Type.IsSigned())
+			continue
+		}
 		off := g.slot(p.Type)
 		g.locals[p.ID] = off
-		g.reload(src, g.incoming)
+		if !aggregate(p.Type) && !p.Type.Is128Bit() {
+			n := g.width(p.Type)
+			g.load(b, src, fn.block.params[i], n, false)
+			g.store(b, fp, off, n)
+			continue
+		}
 		g.lea(src, src, fn.block.params[i])
 		g.lea(dst, fp, off)
 		g.copyN(g.size(p.Type))
 	}
 	start := g.stack
 	for _, p := range fn.fn.Locals {
+		if r, ok := g.registers[p.ID]; ok {
+			g.imm(r, 0)
+			continue
+		}
 		g.locals[p.ID] = g.slot(p.Type)
 	}
 	g.clear(-g.stack, g.stack-start)
@@ -346,19 +435,26 @@ func (g *compiler) function(fn *routine) {
 	if scoped {
 		previous = g.pushDiskLimit(limit)
 	}
+	g.reserveChannels()
 	g.base = g.stack
 	g.block(fn.fn.Body)
+	if fn.block.regResult {
+		g.imm(a, 0)
+	}
 	g.mark(g.end)
 	if scoped {
 		// All exits, including fail and ?, reach this point after user defers.
-		g.address(d, g.diskState())
-		g.reload(a, previous)
-		g.store(a, d, 16, 8)
+		g.scopedAddress(d)
+		g.reload(b, previous)
+		g.store(b, d, 16, 8)
 	}
-	if n := g.size(fn.fn.Ret); n > 0 {
+	if n := g.size(fn.fn.Ret); n > 0 && !fn.block.regResult {
 		g.reload(dst, g.incoming)
 		g.lea(src, fp, g.result)
 		g.copyN(n)
+	}
+	for _, v := range bindings {
+		g.reload(v.r, v.saved)
 	}
 	g.frame(at, g.peak)
 	g.ret()

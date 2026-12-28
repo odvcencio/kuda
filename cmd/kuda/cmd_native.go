@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
-	"time"
+	"syscall"
 
 	"github.com/odvcencio/kuda/attest"
 	"github.com/odvcencio/kuda/emit/native"
@@ -267,7 +268,9 @@ func runNative(input string, args []string, opts nativeOptions) (int, error) {
 	if err := os.WriteFile(bin, result.Image, 0700); err != nil {
 		return 1, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	// A native program may be a long-running service. Keep control of the
+	// child so cancellation also releases the temporary executable.
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	return execCachedScriptBinary(ctx, bin, args)
 }

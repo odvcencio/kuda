@@ -1,0 +1,642 @@
+pkg linuxrt
+
+// These private operations are lowered only while emitting this module.
+// They are never linked by name into an application's symbol table.
+extern "linux" func ticks() -> u64;
+extern "linux" func park();
+extern "linux" func newFrame(index: usize, frame: u64, pc: u64) -> u64;
+extern "linux" func restore(index: usize, limit: u64);
+extern "linux" func waitEvents(entries: &mut [32897]u64, count: usize, ns: i64) -> i64;
+
+// Slot zero runs on the initial stack. A slot stays live until all children
+// have returned. 0 = free, 1 = runnable, 2 = joining, 3 = I/O, 4 = channel, 5 = net.poll.
+var current: usize
+var highest: usize
+var state: [128]u8
+var parent: [128]usize
+var children: [128]usize
+var stack: [128]u64
+var disk: [128]u64
+// One primary slot and up to 256 net.poll entries per fiber. Only
+// registrations in active use are passed to the kernel.
+var pollfds: [32897]u64
+var batches: [32768]u64
+var lengths: [128]usize
+var offsets: [128]usize
+var deadline: [128]u64
+var waiting: [128]u64
+var expired: [128]bool
+
+extern "linux" func acquire();
+extern "linux" func release();
+extern "linux" func workerIndex() -> usize;
+extern "linux" func workerCount() -> usize;
+extern "linux" func eventFD(initial: u32, flags: i32) -> i64;
+extern "linux" func notifyFD(fd: i32, value: &u64, n: usize) -> i64;
+extern "linux" func drainFD(fd: i32, value: &mut u64, n: usize) -> i64;
+
+// State 6 means executing on its owner. Only current, quantum and
+// pollfds are worker-local. Shared transitions run under acquire/release.
+// A worker parked in the kernel can be woken through its eventfd.
+// A worker may steal a branch before its first instruction. Once it
+// starts, the stack and all of its poll registrations stay on one worker.
+var unstarted: [128]bool
+var owner: [128]usize
+var bells: [64]i32
+var asleep: [64]bool
+var cursor: usize
+var requests: [128]u64
+
+func Start() {
+    if workerIndex() == 0 {
+        state[0] = 6
+        for i in 0..workerCount() {
+            let fd = eventFD(0,526336)
+            assert(fd >= 0)
+            bells[i] = fd as i32
+        }
+        return
+    }
+    current = 128
+    acquire()
+    park()
+    assert(false)
+}
+
+func runnable(i: usize) {
+    state[i] = 1
+    let w = owner[i]
+    if w != workerIndex() && asleep[w] {
+        let one: u64 = 1
+        var n = notifyFD(bells[w],&one,8)
+        while n == -4 { n = notifyFD(bells[w],&one,8) }
+        assert(n == 8 || n == -11)
+        asleep[w] = false
+    }
+}
+
+func Spawn(frame: u64, pc: u64, limit: u64) {
+    var id: usize = 1
+    while id < state.len && state[id] != 0 { id = id + 1 }
+    assert(id < state.len)
+    if id > highest { highest = id }
+    parent[id] = current
+    children[current] = children[current] + 1
+    disk[id] = limit
+    stack[id] = newFrame(id, frame, pc)
+    cursor = cursor+1
+    if cursor >= workerCount() { cursor = 0 }
+    // Prefer an idle worker if the next worker is already busy.
+    var target = cursor
+    if !asleep[target] && target != workerIndex() {
+        for i in 0..workerCount() {
+            if asleep[i] { target = i; break }
+        }
+    }
+    unstarted[id] = true
+    owner[id] = target
+    runnable(id)
+}
+
+func Join() {
+    if children[current] > 0 {
+        state[current] = 2
+        park()
+    } else { release() }
+}
+
+func Done() {
+    acquire()
+    let p = parent[current]
+    children[p] = children[p] - 1
+    if children[p] == 0 { runnable(p) }
+    state[current] = 0
+    park()
+    assert(false)
+}
+
+var channelWaiters: usize
+func Wake(key: u64) {
+    if channelWaiters == 0 { return }
+    for i in 0..highest+1 {
+        if state[i] == 4 && (waiting[i] == key || waiting[i] == 0) { runnable(i) }
+    }
+}
+
+func Block(key: u64, until: u64) {
+    state[current] = 4
+    if key != 1 { channelWaiters = channelWaiters+1 }
+    waiting[current] = key
+    deadline[current] = until
+    park()
+    acquire()
+    if key != 1 { channelWaiters = channelWaiters-1 }
+}
+
+// Enter on the scheduler stack with the lock held. Only this worker
+// dispatches its fibers. Poll results can never refer to a reused slot.
+func Pick(sp: u64, limit: u64) -> u64 {
+    let w = workerIndex()
+    let multi = workerCount() > 1
+    if current < 128 && state[current] != 0 {
+        stack[current] = sp
+        disk[current] = limit
+    }
+    while highest > 0 && state[highest] == 0 { highest = highest - 1 }
+    while true {
+        var progress = false
+        var ready = false
+        var end: u64 = 0
+        var nfds: usize = 0
+        if multi {
+            pollfds[0] = (bells[w] as u64) | 4294967296u64
+            nfds = 1
+        }
+        for i in 0..highest+1 {
+            let s = state[i]
+            if s == 1 || s == 3 || s == 5 || s == 6 || (s == 4 && deadline[i] != 0) { progress = true }
+            if s == 1 && (owner[i] == w || unstarted[i]) { ready = true }
+            if owner[i] != w { continue }
+            if s == 3 {
+                offsets[i] = nfds
+                pollfds[nfds] = requests[i]
+                nfds = nfds+1
+            }
+            if s == 5 {
+                offsets[i] = nfds
+                for j in 0..lengths[i] {
+                    pollfds[nfds] = batches[i*256+j]
+                    nfds = nfds+1
+                }
+            }
+            if s >= 3 && s <= 5 && deadline[i] != 0 && (end == 0 || deadline[i] < end) {
+                end = deadline[i]
+            }
+        }
+        if !progress { os.exit(35) }
+        if !ready || nfds > 1 || (!multi && nfds > 0) {
+            var ns: i64 = -1
+            if ready { ns = 0 }
+            else if end != 0 {
+                let now = ticks()
+                ns = 0
+                if end > now { ns = (end-now) as i64 }
+            }
+            asleep[w] = ns != 0
+            release()
+            let rc = waitEvents(&mut pollfds,nfds,ns)
+            acquire()
+            asleep[w] = false
+            if rc == -4 { continue }
+            assert(rc >= 0)
+            if multi && (pollfds[0] >> 48) != 0 {
+                var value: u64
+                let drained = drainFD(bells[w],&mut value,8)
+                assert(drained == 8 || drained == -4 || drained == -11)
+            }
+        }
+        var now: u64 = 0
+        if end != 0 { now = ticks() }
+        for i in 0..highest+1 {
+            if owner[i] != w { continue }
+            if state[i] == 5 {
+                for j in 0..lengths[i] {
+                    let entry = pollfds[offsets[i]+j]
+                    if (entry >> 48) != 0 {
+                        batches[i*256+j] = entry
+                        state[i] = 1
+                    }
+                }
+            }
+            if state[i] == 3 && (pollfds[offsets[i]] >> 48) != 0 { state[i] = 1 }
+            if state[i] >= 3 && state[i] <= 5 && deadline[i] != 0 && deadline[i] <= now {
+                expired[i] = true
+                state[i] = 1
+            }
+        }
+        // Recheck after ppoll. Another worker can claim new work while
+        // the lock is released. Prefer this worker's own ready fibers.
+        var next = current
+        var chosen: usize = 128
+        for step in 0..highest+1 {
+            next = next+1
+            if next > highest { next = 0 }
+            if state[next] != 1 { continue }
+            if owner[next] == w {
+                chosen = next
+                break
+            }
+            if chosen == 128 && unstarted[next] { chosen = next }
+        }
+        if chosen < 128 {
+            unstarted[chosen] = false
+            owner[chosen] = w
+            state[chosen] = 6
+            current = chosen
+            restore(chosen,disk[chosen])
+            let saved = stack[chosen]
+            release()
+            return saved
+        }
+    }
+    return 0
+}
+
+func waitIO(fd: i32, events: u64, until: u64) -> !void {
+    if until != 0 && ticks() >= until { fail 110 }
+    acquire()
+    requests[current] = (fd as u32 as u64) | (events << 32)
+    deadline[current] = until
+    expired[current] = false
+    state[current] = 3
+    park()
+    if expired[current] { fail 110 }
+}
+
+// Linux SOCK_NONBLOCK | SOCK_CLOEXEC. Sends use MSG_NOSIGNAL
+// and MSG_DONTWAIT so a disconnected peer cannot terminate the server.
+const (
+    FLAGS: i32 = 526336
+    STREAM: i32 = 526337
+    DATAGRAM: i32 = 526338
+    SEND_FLAGS: i32 = 16448
+)
+
+extern "linux" func socket(family: i32, kind: i32, protocol: i32) -> i64;
+extern "linux" func closeFD(fd: i32) -> i64;
+extern "linux" func setOpt(fd: i32, level: i32, option: i32, value: &i32, size: u32) -> i64;
+extern "linux" func getOpt(fd: i32, level: i32, option: i32, value: &mut i32, size: &mut u32) -> i64;
+extern "linux" func bindFD(fd: i32, addr: &[28]u8, size: u32) -> i64;
+extern "linux" func connectFD(fd: i32, addr: &[28]u8, size: u32) -> i64;
+extern "linux" func localFD(fd: i32, addr: &mut [28]u8, size: &mut u32) -> i64;
+extern "linux" func listenFD(fd: i32, backlog: i32) -> i64;
+extern "linux" func acceptFD(fd: i32, addr: u64, size: u64, flags: i32) -> i64;
+extern "linux" func recvFD(fd: i32, mut data: []mut u8, flags: i32, addr: u64, size: u64) -> i64;
+extern "linux" func sendFD(fd: i32, data: []u8, flags: i32, addr: u64, size: u64) -> i64;
+extern "linux" func shutdownFD(fd: i32, how: i32) -> i64;
+
+// Numeric IPv4 or bracketed IPv6. Only the family is host byte order.
+func address(endpoint: str, mut addr: []mut u8) -> !u32 {
+    let s = endpoint.bytes()
+    if s.len < 2 { fail 22 }
+    var i: usize = 0
+    var size: u32 = 16
+    if s[0] == 91 {
+        addr[0] = 10
+        size = 28
+        i = 1
+        var pos: usize = 8
+        var gap: usize = 0
+        while i < s.len && s[i] != 93 {
+            if s[i] == 58 {
+                if gap != 0 || i+1 >= s.len || s[i+1] != 58 { fail 22 }
+                gap = pos
+                i = i+2
+                continue
+            }
+            let start = i
+            var word: u32 = 0
+            while i < s.len && s[i] != 58 && s[i] != 93 {
+                let ch = s[i] as u32
+                word = word*16
+                if ch >= 48 && ch <= 57 { word = word+ch-48 }
+                else if ch >= 65 && ch <= 70 { word = word+ch-55 }
+                else if ch >= 97 && ch <= 102 { word = word+ch-87 }
+                else { fail 22 }
+                i = i+1
+                if i-start > 4 { fail 22 }
+            }
+            if pos >= 24 { fail 22 }
+            addr[pos] = (word >> 8) as u8
+            addr[pos+1] = word as u8
+            pos = pos+2
+            if i+1 < s.len && s[i] == 58 && s[i+1] != 58 {
+                if s[i+1] == 93 { fail 22 }
+                i = i+1
+            }
+        }
+        if i >= s.len || (gap == 0 && pos != 24) || (gap != 0 && pos == 24) { fail 22 }
+        if gap != 0 {
+            var to: usize = 24
+            while pos > gap {
+                pos = pos-1
+                to = to-1
+                addr[to] = addr[pos]
+                addr[pos] = 0
+            }
+        }
+        i = i+1
+    } else {
+        addr[0] = 2
+        if s[0] != 58 {
+            for part in 0..4 {
+                let start = i
+                var value: u32 = 0
+                while i < s.len && s[i] >= 48 && s[i] <= 57 {
+                    value = value*10 + (s[i] as u32)-48
+                    i = i+1
+                    if value > 255 || i-start > 3 { fail 22 }
+                }
+                if start == i { fail 22 }
+                addr[4+part] = value as u8
+                if part < 3 {
+                    if i >= s.len || s[i] != 46 { fail 22 }
+                    i = i+1
+                }
+            }
+        }
+    }
+    if i+1 >= s.len || s[i] != 58 { fail 22 }
+    i = i+1
+    var port: u32 = 0
+    while i < s.len {
+        if s[i] < 48 || s[i] > 57 { fail 22 }
+        port = port*10 + (s[i] as u32)-48
+        if port > 65535 { fail 22 }
+        i = i+1
+    }
+    addr[2] = (port >> 8) as u8
+    addr[3] = port as u8
+    return size
+}
+
+func Close(fd: i32) {
+    let ignored = closeFD(fd)
+}
+
+func checked(rc: i64) -> !i32 {
+    if rc < 0 { fail (0-rc) as i32 }
+    return rc as i32
+}
+
+func noDelay(fd: i32) {
+    let one: i32 = 1
+    let ignored = setOpt(fd,6,1,&one,4)
+}
+
+func bindSocket(endpoint: str, kind: i32) -> !i32 {
+    var addr: [28]u8
+    let size = address(endpoint,addr)?
+    let fd = checked(socket(addr[0] as i32,kind,0))?
+    errdefer Close(fd)
+    if kind == STREAM {
+        let one: i32 = 1
+        let reuse = checked(setOpt(fd,1,2,&one,4))?
+    }
+    let bound = checked(bindFD(fd,&addr,size))?
+    return fd
+}
+
+func Listen(endpoint: str) -> !i32 {
+    let fd = bindSocket(endpoint,STREAM)?
+    errdefer Close(fd)
+    let listening = checked(listenFD(fd,128))?
+    return fd
+}
+
+func LocalPort(fd: i32) -> !u16 {
+    var addr: [28]u8
+    var size: u32 = 28
+    let rc = checked(localFD(fd,&mut addr,&mut size))?
+    return ((addr[2] as u16) << 8) | (addr[3] as u16)
+}
+
+func DialTimeout(endpoint: str, ms: u32) -> !i32 {
+    var addr: [28]u8
+    let size = address(endpoint,addr)?
+    let fd = checked(socket(addr[0] as i32,STREAM,0))?
+    errdefer Close(fd)
+    let rc = connectFD(fd,&addr,size)
+    if rc == -115 || rc == -4 {
+        waitIO(fd,4,ticks()+(ms as u64)*1000000)?
+        var code: i32
+        var len: u32 = 4
+        let status = checked(getOpt(fd,1,4,&mut code,&mut len))?
+        if code != 0 { fail code }
+    } else if rc < 0 { fail (0-rc) as i32 }
+    noDelay(fd)
+    return fd
+}
+
+func Dial(endpoint: str) -> !i32 { return DialTimeout(endpoint,5000)? }
+
+func acceptUntil(fd: i32, until: u64) -> !i32 {
+    while true {
+        let n = acceptFD(fd,0,0,FLAGS)
+        if n >= 0 {
+            noDelay(n as i32)
+            return n as i32
+        }
+        if n == -11 { waitIO(fd,1,until)? }
+        else if n != -4 && n != -103 { fail (0-n) as i32 }
+    }
+    fail 5
+}
+
+func Accept(fd: i32) -> !i32 { return acceptUntil(fd,0)? }
+func AcceptTimeout(fd: i32, ms: u32) -> !i32 {
+    return acceptUntil(fd,ticks()+(ms as u64)*1000000)?
+}
+
+// Bound the number of consecutive successful operations before polling
+// other descriptors. Busy peers must not starve timers or new connections.
+var quantum: u32
+func cooperate() {
+    if current == 0 { return }
+    quantum = quantum+1
+    if quantum >= 32 {
+        quantum = 0
+        acquire()
+        state[current] = 1
+        park()
+    }
+}
+
+func readUntil(fd: i32, mut data: []mut u8, until: u64) -> !usize {
+    if data.len == 0 { return 0 }
+    while true {
+        cooperate()
+        let n = recvFD(fd,data,64,0,0)
+        if n >= 0 { return n as usize }
+        if n == -11 { waitIO(fd,1,until)? }
+        else if n != -4 { fail (0-n) as i32 }
+    }
+    fail 5
+}
+
+func Read(fd: i32, mut data: []mut u8) -> !usize { return readUntil(fd,data,0)? }
+func ReadTimeout(fd: i32, mut data: []mut u8, ms: u32) -> !usize {
+    return readUntil(fd,data,ticks()+(ms as u64)*1000000)?
+}
+
+func writeUntil(fd: i32, data: []u8, until: u64) -> !usize {
+    var pos: usize = 0
+    var attempted = false
+    while pos < data.len {
+        cooperate()
+        if attempted && until != 0 && ticks() >= until { fail 110 }
+        attempted = true
+        let n = sendFD(fd,data[pos..data.len],SEND_FLAGS,0,0)
+        if n > 0 { pos = pos+(n as usize) }
+        else if n == -11 { waitIO(fd,4,until)? }
+        else if n != -4 {
+            if n == 0 { fail 32 }
+            fail (0-n) as i32
+        }
+    }
+    return pos
+}
+
+func Write(fd: i32, data: []u8) -> !usize { return writeUntil(fd,data,0)? }
+func WriteTimeout(fd: i32, data: []u8, ms: u32) -> !usize {
+    return writeUntil(fd,data,ticks()+(ms as u64)*1000000)?
+}
+func Shutdown(fd: i32, how: i32) -> !i32 { return checked(shutdownFD(fd,how))? }
+
+extern "linux" func peerFD(fd: i32, addr: &mut [28]u8, size: &mut u32) -> i64;
+extern "linux" func datagramOut(fd: i32, data: []u8, flags: i32, addr: &[28]u8, size: u32) -> i64;
+extern "linux" func datagramIn(fd: i32, mut data: []mut u8, flags: i32, addr: &mut [28]u8, size: &mut u32) -> i64;
+
+func digits(mut buf: []mut u8, start: usize, value: u32, base: u32) -> usize {
+    var pow: u32 = 1
+    while pow <= value/base { pow = pow*base }
+    var at = start
+    while pow > 0 {
+        let d = (value/pow)%base
+        if d < 10 { buf[at] = (48+d) as u8 }
+        else { buf[at] = (87+d) as u8 }
+        at = at+1
+        pow = pow/base
+    }
+    return at
+}
+
+func endpointBytes(addr: []u8, mut out: []mut u8, terminate: bool) -> !usize {
+    var text: [64]u8
+    var p: usize = 0
+    if addr[0] == 2 {
+        for i in 4..8 {
+            if i > 4 { text[p] = 46; p = p+1 }
+            p = digits(text,p,addr[i] as u32,10)
+        }
+    } else if addr[0] == 10 {
+        text[0] = 91
+        p = 1
+        for i in 0..8 {
+            if i > 0 { text[p] = 58; p = p+1 }
+            let word = (addr[8+i*2] as u32)*256+(addr[9+i*2] as u32)
+            p = digits(text,p,word,16)
+        }
+        text[p] = 93
+        p = p+1
+    } else { fail 97 }
+    text[p] = 58
+    p = digits(text,p+1,(addr[2] as u32)*256+(addr[3] as u32),10)
+    if out.len < p || (terminate && out.len == p) { fail 28 }
+    for i in 0..p { out[i] = text[i] }
+    if out.len > p { out[p] = 0 }
+    return p
+}
+
+func PeerAddr(fd: i32, mut out: []mut u8) -> !usize {
+    var addr: [28]u8
+    var size: u32 = 28
+    let rc = checked(peerFD(fd,&mut addr,&mut size))?
+    return endpointBytes(addr,out,false)?
+}
+
+func UDPBind(endpoint: str) -> !i32 {
+    return bindSocket(endpoint,DATAGRAM)?
+}
+
+func UDPSendTo(fd: i32, endpoint: str, data: []u8) -> !usize {
+    var addr: [28]u8
+    let size = address(endpoint,addr)?
+    while true {
+        cooperate()
+        let n = datagramOut(fd,data,SEND_FLAGS,&addr,size)
+        if n >= 0 { return n as usize }
+        if n == -11 { waitIO(fd,4,0)? }
+        else if n != -4 { fail (0-n) as i32 }
+    }
+    fail 5
+}
+
+func UDPRecvFrom(fd: i32, mut data: []mut u8, mut peer: []mut u8, ms: u32) -> !usize {
+    var addr: [28]u8
+    let until = ticks()+(ms as u64)*1000000
+    while true {
+        cooperate()
+        var size: u32 = 28
+        let n = datagramIn(fd,data,64,&mut addr,&mut size)
+        if n >= 0 {
+            let used = endpointBytes(addr,peer,true)?
+            return n as usize
+        }
+        if n == -11 { waitIO(fd,1,until)? }
+        else if n != -4 { fail (0-n) as i32 }
+    }
+    fail 5
+}
+
+func Poll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
+    if fds.len > 256 || events.len != fds.len || out.len < fds.len { fail 22 }
+    let start = current*256
+    for i in 0..fds.len {
+        batches[start+i] = (fds[i] as u32 as u64) | ((events[i] as u64) << 32)
+    }
+    acquire()
+    lengths[current] = fds.len
+    deadline[current] = ticks()+(ms as u64)*1000000
+    state[current] = 5
+    park()
+    var ready: usize = 0
+    for i in 0..fds.len {
+        out[i] = (batches[start+i] >> 48) as u16
+        if out[i] != 0 { ready = ready+1 }
+    }
+    return ready
+}
+
+// The affinity mask accounts for cpuset restrictions on a Linux server.
+extern "linux" func affinity(pid: i32, bytes: usize, mask: &mut [128]u8) -> i64;
+func CPUCount() -> usize {
+    var mask: [128]u8
+    let n = affinity(0,mask.len,&mut mask)
+    if n <= 0 { return 1 }
+    var count: usize = 0
+    for i in 0..(n as usize) {
+        var bits = mask[i]
+        while bits != 0 {
+            bits = bits & (bits-1)
+            count = count+1
+        }
+    }
+    if count == 0 { return 1 }
+    return count
+}
+
+// A token owns a generation of one slot. Reusing a slot retires its old
+// token. A late trigger cannot cancel the new owner.
+var generation: i64
+var tokens: [4096]i64
+func Token() -> u64 {
+    let id = atomic.add_i64(&mut generation,1)+1
+    assert(id > 0)
+    let slot = (id as usize) & 4095
+    var old = atomic.load_i64(&tokens[slot])
+    while old < id && old > -id {
+        if atomic.cas_i64(&mut tokens[slot],old,id) { break }
+        old = atomic.load_i64(&tokens[slot])
+    }
+    return id as u64
+}
+func Trigger(tok: u64) {
+    if tok == 0 || tok > 0x7fffffffffffffffu64 { return }
+    let id = tok as i64
+    let _changed = atomic.cas_i64(&mut tokens[(tok as usize) & 4095],id,-id)
+}
+func Cancelled(tok: u64) -> bool {
+    if tok == 0 { return false }
+    return atomic.load_i64(&tokens[(tok as usize) & 4095]) != (tok as i64)
+}

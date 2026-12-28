@@ -203,7 +203,10 @@ func TestNativeReject(t *testing.T) {
 	for _, tc := range []struct{ src, want string }{
 		{"pkg missing\nfunc ghost() {}\n", "missing main"},
 		{"pkg cost\n@assert_fact(code_bytes <= 1)\nfunc main() -> i32 { return 4 }\n", "code_bytes"},
-		{"pkg unsupported\nfunc main() { let ch: chan<i64> = chan<i64>(1); ch <- 5; }\n", "unsupported"},
+		{`pkg untrusted
+extern "linux" func ticks() -> u64;
+func main() -> i32 { return ticks() as i32 }
+`, "requires a foreign ABI"},
 	} {
 		res, err := native.Emit(module(t, tc.src), native.Target{"linux", "amd64"})
 		if res != nil || err == nil || !strings.Contains(err.Error(), tc.want) {

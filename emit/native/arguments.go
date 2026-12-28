@@ -8,7 +8,7 @@ import "github.com/odvcencio/kuda/ir"
 func (g *compiler) arguments() {
 	for _, fn := range g.mod.Funcs {
 		for _, callee := range fn.DirectCallees() {
-			if callee == "os::argc" || callee == "os::argv" {
+			if callee == "os::argc" || callee == "os::argv" || callee == "os::env" {
 				g.args = g.data(16, 8)
 				g.captureArgs()
 				return
