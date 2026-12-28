@@ -573,6 +573,12 @@ struct ParseF64Result {
     ok: bool,
 }
 
+struct ParseF32Result {
+    consumed: usize,
+    val: f32,
+    ok: bool,
+}
+
 func trim_decimal(d: &mut DecimalDigits) {
     while d.n > 0 && d.digit[d.n-1] == 0 { d.n = d.n-1; }
 }
@@ -652,8 +658,10 @@ func decimal_scale(d: &mut DecimalDigits, exponent: i64) {
         power = power-shift
     }
     while power < 0 {
-        var shift = -power
-        if shift > 26 { shift = 26; }
+        // Bound the step before negating. The magnitude of the
+        // smallest signed exponent does not fit in an i64.
+        var shift: i64 = 26
+        if power > -26 { shift = -power; }
         decimal_div(d,1u64 << (shift as u64))
         power = power+shift
     }
@@ -687,6 +695,41 @@ func decimal_round(d: &mut DecimalDigits, keep: i64) {
 // Decimal finite numbers only. As with ParseI64 the entire input must
 // match. Report the first unexpected byte, or the end on range errors.
 func ParseF64(data: []u8) -> ParseF64Result {
+    return parse_decimal(data, 0, true, false)
+}
+
+// Read the initial decimal and report the byte offset of the suffix.
+// A sign or exponent marker must be followed by a valid number.
+func ParseF64Prefix(data: []u8) -> ParseF64Result {
+    return parse_decimal(data, 0, false, false)
+}
+
+// Scale a complete decimal token by 10^power before rounding to f64.
+// For example ParseF64Scaled(b"2.75", 3) returns 2750 exactly.
+func ParseF64Scaled(data: []u8, power: i32) -> ParseF64Result {
+    return parse_decimal(data, power, true, false)
+}
+
+// Round the decimal directly to binary32. Rounding to binary64 first
+// can lose the digit that decides which side of a midpoint to take.
+func ParseF32(data: []u8) -> ParseF32Result {
+    return parse_single(data, 0, true)
+}
+
+func ParseF32Prefix(data: []u8) -> ParseF32Result {
+    return parse_single(data, 0, false)
+}
+
+func ParseF32Scaled(data: []u8, power: i32) -> ParseF32Result {
+    return parse_single(data, power, true)
+}
+
+func parse_single(data: []u8, power: i32, whole: bool) -> ParseF32Result {
+    let result = parse_decimal(data, power, whole, true)
+    return ParseF32Result.{ val: result.val as f32, consumed: result.consumed, ok: result.ok }
+}
+
+func parse_decimal(data: []u8, power: i32, whole: bool, single: bool) -> ParseF64Result {
     var i: usize = 0
     var sign: u64 = 0
     if i < data.len && (data[i] == 43 || data[i] == 45) {
@@ -728,12 +771,13 @@ func ParseF64(data: []u8) -> ParseF64Result {
         d.point = d.point+exp
     }
     let bad = ParseF64Result.{ consumed: i }
-    if i != data.len { return bad; }
+    if whole && i != data.len { return bad; }
+    d.point += power as i64
     let zero = ParseF64Result.{ val: math.f64_from_bits(sign), ok: true, consumed: i }
     if d.n == 0 || d.point < -323 { return zero; }
     if d.point > 309 { return bad; }
     trim_decimal(&mut d)
-    // Normalize to [0.5, 1), then round once at the binary64 unit.
+    // Normalize to [0.5, 1), then round once at the destination precision.
     var e: i64 = 0
     while d.point > 0 {
         var k: i64 = 1
@@ -747,12 +791,19 @@ func ParseF64(data: []u8) -> ParseF64Result {
         decimal_mul(&mut d,1u64 << (k as u64))
         e = e-k
     }
-    if e > 1024 { return bad; }
-    if e < -1074 { return zero; }
-    var scale: i64 = 53
-    if e < -1021 {
-        scale = e+1074
-        e = -1021
+    var precision: i64 = 53
+    var max_exp: i64 = 1024
+    if single {
+        precision = 24
+        max_exp = 128
+    }
+    let min_exp: i64 = 3 - max_exp
+    if e > max_exp { return bad; }
+    if e < min_exp - precision { return zero; }
+    var scale = precision
+    if e < min_exp {
+        scale = e + precision - min_exp
+        e = min_exp
     }
     decimal_scale(&mut d,scale)
     decimal_round(&mut d,d.point)
@@ -763,7 +814,12 @@ func ParseF64(data: []u8) -> ParseF64Result {
             if j < d.n { m = m+(d.digit[j] as u64); }
         }
     }
-    if e == 1024 && m == (1u64 << 53) { return bad; }
+    if e == max_exp && m == (1u64 << (precision as u64)) { return bad; }
+    if single {
+        let bits = (((e + 125) as u32) << 23) + (m as u32)
+        let val = math.f32_from_bits(((sign >> 32) as u32) | bits)
+        return ParseF64Result.{ val: val as f64, ok: true, consumed: i }
+    }
     let raw = (((e+1021) as u64) << 52)+m
     return ParseF64Result.{ val: math.f64_from_bits(sign | raw), ok: true, consumed: i }
 }
