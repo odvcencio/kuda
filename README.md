@@ -54,7 +54,7 @@ sha256sum -c SHA256SUMS
 cmp bin/kudac ./rebuilt-kudac
 ```
 
-For the [standalone Linux/amd64 compiler](kudac/standalone/README.md), start
+For the [standalone Linux compiler for amd64 and arm64](kudac/standalone/README.md), start
 with a trusted Kuda ELF in `KUDA_BIN` and a fresh output name. Run these
 commands from a source checkout. The first build supplies the current
 runtime and grammar to the seed.
@@ -139,7 +139,7 @@ kuda acid <file.kd:line>                       # inferred signature, uses, diges
 
 ## Standalone Install & Checks
 
-Run `kuda run build.kd -- release` (or `scripts/release_native.kd`) from a clean Linux checkout to produce reproducible static `linux/amd64` and `linux/arm64` archives with `kuda`, `kudac`, embedded libraries, and runnable examples. See [`docs/NATIVE.md`](docs/NATIVE.md) for platform support and verification.
+Set `KUDA_BIN` to an absolute path to a trusted standalone compiler. From a clean Linux/amd64 checkout, run `"$KUDA_BIN" run build.kd -- release`. The two archives in `dist/standalone` contain the standalone `bin/kuda`, library sources, grammar, and runnable examples. [Release prerequisites and checks](docs/NATIVE.md#reproduce-a-linux-release) include running the ARM64 compiler under QEMU.
 
 Zero `replace` directives in `go.mod` — dependencies (`github.com/odvcencio/gotreesitter v1.0.0-rc.4`, `github.com/odvcencio/cells v0.5.0`, `m31labs.dev/mdpp v0.6.3`) resolve directly from their published versions.
 

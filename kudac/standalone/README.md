@@ -1,6 +1,6 @@
 # Rebuild Kuda with the standalone Linux compiler
 
-Run these commands from the extracted Linux/amd64 bundle. Choose new
+Run these commands from the extracted Linux/amd64 or Linux/arm64 bundle. Choose new
 output names. Native builds create executables exclusively. Use a fresh
 output path for each build.
 
@@ -37,8 +37,8 @@ In a source checkout, set `KUDA_BIN` to the absolute path of the current
 compiler and run `"$KUDA_BIN" run build.kd -- build`. The build task compiles
 twice from the source bundle, compares every byte and renames the second
 executable to `dist/kuda` only on success. The bootstrap task runs the
-isolation checks described below. The Go test, race, vet and fuzz tasks
-and the full multi-platform release still use the legacy toolchain.
+isolation checks described below on Linux/amd64. The Go test, race, vet
+and fuzz tasks still use the legacy toolchain.
 
 ## Generate a parser table
 
@@ -99,7 +99,16 @@ Use `build -o OUTPUT INPUT` for the package compiler. The single-file
 driver takes positional paths, for example
 `build --target=native --platform=linux/arm64 input.kd output`. It
 has different runtime and language coverage. The package compiler
-builds the compiler itself and DeltaDB on Linux/amd64.
+builds the compiler itself and DeltaDB on Linux/amd64 and Linux/arm64.
+It defaults to the host platform. Either compiler can emit both targets.
+
+```sh
+./bin/kuda build --platform=linux/arm64 -o ./hello-arm examples/hello_cell.kd
+./bin/kuda build --platform=linux/amd64 -o ./hello-x86 examples/hello_cell.kd
+```
+
+Use `run` for the host platform. To execute a cross-compiled file, move it
+to a matching host or use a compatible emulator.
 
 Native package builds run the checker on the loaded files for each
 local package before code generation. The same 256 KiB normalized source
@@ -216,7 +225,7 @@ python3 "$db/tests/e2e_live_test.py" --binary ./proof/serverB/program
 
 ## Package a verified compiler
 
-Run the following from a clean Kuda checkout with the preview compiler
+Run the following from a clean Linux/amd64 Kuda checkout with the preview compiler
 on your path. The destination must be new. The packager runs the verifier,
 includes the Git revision, and rebuilds from the packaged sources. It
 runs the native I/O and language tests from the bundle before creating
@@ -228,6 +237,11 @@ kuda build -o "$TMPDIR/package-native" scripts/package_selfhost_native.kd
 "$TMPDIR/package-native" "$(command -v kuda)" ./dist/standalone
 ```
 
+Add `--both` after the output directory to require the ARM64 compiler
+archive as well. This requires `qemu-aarch64` on the packaging host. The
+ARM64 compiler must reproduce itself and the original AMD64 compiler.
+The release task runs this mode by default.
+
 Use a seed with the standalone command driver and native grammar
 generator. The first three builds use the supplied grammar and runtime
 sources. The fourth uses the rebuilt compiler's embedded copy. Stages
@@ -235,7 +249,7 @@ two through four must match byte for byte.
 
 ## Scope and trust
 
-This preview runs on Linux/amd64. The initial
+This preview runs on Linux/amd64 and Linux/arm64. The initial
 seed was bootstrapped with the earlier Go-based Kuda native compiler.
 The compiler in this archive generates its parser tables in Kuda.
 Rebuilding from the packaged sources requires only the supplied ELF. A fixed

@@ -488,14 +488,14 @@ product rounds each multiplication and addition separately.
 
 ## Rebuild the standalone Linux compiler
 
-The [Linux/amd64 preview](../kudac/standalone/README.md) includes a
+The [Linux amd64 and arm64 preview](../kudac/standalone/README.md) includes a
 Kuda-written compiler that rebuilds itself and compiles DeltaDB. It uses
 the Kuda scheduler in `emit/native/linux.kd`. Use this standalone compiler
 for the native Linux server. The release CLI has different target support.
 
 ## Use the Kuda-written compiler
 
-The distribution includes two static Linux executables. Use `bin/kuda`
+The legacy Stage-0 distribution includes two static Linux executables. Use `bin/kuda`
 for full builds. It contains the Go implementation, including the direct
 machine code backend. The smaller `bin/kudac` is written in Kuda and
 compiled by that backend. It contains its grammar and can run by itself.
@@ -716,15 +716,29 @@ for the byte offset and element count. This backend rejects slice returns.
 
 ## Reproduce a Linux release
 
-Run `kuda run build.kd -- release` (or `kuda run scripts/release_native.kd`) in a clean Git checkout on Linux with the Go version in
-`go.mod`, Git, Bash, GNU tar, gzip, coreutils and readelf installed. The
-builder packages both `linux-amd64` and `linux-arm64` under `dist/`. Check
-the downloaded archive against its matching `.tar.gz.sha256` file with
-`sha256sum -c` before extraction. Compare the digest with a trusted release
-source. A checksum alone does not authenticate the publisher.
+Start from a clean Linux/amd64 checkout. Set `KUDA_BIN` to the absolute
+path of a trusted standalone Kuda compiler with the `run` command. Install
+Git, Bubblewrap, GNU coreutils, GNU tar, gzip, readelf, which, and
+`qemu-aarch64`. The release uses these tools to isolate, audit, test and
+package the compiler. All compilation runs through Kuda.
 
-Each archive includes both compiler executables, a native receipt and
-provenance for `kudac`, library and compiler sources in `share/kuda`,
-examples, the license, build information and a manifest of file hashes.
-The revision-stamped static CLI uses the software renderer.
-For native Vulkan on Linux amd64, build the regular CLI with `kuda run build.kd -- build`.
+```sh
+"$KUDA_BIN" run build.kd -- release
+cd dist/standalone
+sha256sum -c kuda-selfhost-linux-amd64.tar.gz.sha256
+sha256sum -c kuda-selfhost-linux-arm64.tar.gz.sha256
+```
+
+For a different, new destination, run
+`"$KUDA_BIN" run scripts/release_native.kd -- ./output`. The release
+checks the AMD64 bootstrap in an isolated filesystem, executes the
+ARM64 compiler under QEMU, and compares the rebuilt compilers and runtime
+probes across both targets. It fails if QEMU is missing or any comparison
+differs. Use a fresh output directory on each run.
+
+Both archives include the standalone `bin/kuda`, sources, examples,
+license, `REVISION` and `SHA256SUMS`. Verify the archive digest against
+a trusted release source before extraction. Run `sha256sum -c SHA256SUMS`
+inside the extracted directory. Checksums alone cannot authenticate a
+publisher. The separate `scripts/release_stage0.kd` script packages the
+legacy Go CLI and its `kudac` companion.

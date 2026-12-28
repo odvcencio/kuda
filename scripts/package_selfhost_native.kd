@@ -30,9 +30,45 @@ func save(path: str) ! uses /fs:rw {
     let n = fs.pwrite(fd,0,buffer[0..size])?
     if n != size { fail 5 }
 }
+func compare(a: str,b: str) uses /proc:exec, /io/stderr:wo {
+    var cmd: [4]str = ["cmp","--",a,b]
+    run(cmd)
+}
+
+// Rebuild inside the packaged tree. Prevent the compiler from finding
+// external tools and require the round trip to reproduce the host compiler.
+func armCheck(dir: str,root: str,host: str) uses /proc:exec, /io/stderr:wo {
+    var audit: [4]str = ["LC_ALL=C","readelf","-hlWd",append(root,"/bin/kuda")]
+    let headers = run(audit)
+    assert(str.contains(headers,"AArch64"))
+    assert(!str.contains(headers,"INTERP") && !str.contains(headers,"NEEDED") && !str.contains(headers,"RWE"))
+    var rebuild: [12]str = ["-C",root,"qemu-aarch64","-E","PATH=","./bin/kuda","build","--bundle","kudac/standalone/native.libs","-o","../rebuilt-arm64","kudac/standalone"]
+    run(rebuild)
+    compare(append(root,"/bin/kuda"),append(dir,"/rebuilt-arm64"))
+    var back: [11]str = ["-C",root,"qemu-aarch64","-E","PATH=","./bin/kuda","build","--platform=linux/amd64","-o","../back-amd64","kudac/standalone"]
+    run(back)
+    compare(host,append(dir,"/back-amd64"))
+    var check: [9]str = ["-C",root,"qemu-aarch64","-E","PATH=","./bin/kuda","check","--json","examples/hello_cell.kd"]
+    assert(str.contains(run(check),"\"ok\":true"))
+    var probes: [2]str = ["target","runtime"]
+    for name in probes {
+        let program = append("../arm64-",name)
+        let reference = append(dir,append("/cross-",name))
+        let source = append("kudac/standalone/testdata/",append(name,".kd"))
+        var direct: [10]str = ["-C",root,"qemu-aarch64","-E","PATH=","./bin/kuda","build","-o",program,source]
+        run(direct)
+        var cross: [7]str = ["PATH=",host,"build","--platform=linux/arm64","-o",reference,source]
+        run(cross)
+        compare(reference,append(dir,append("/arm64-",name)))
+        var execute: [7]str = ["-C",root,"qemu-aarch64","-E","PATH=",program,"../data-arm64"]
+        assert(run(execute) == append("native ",append(name," ok")))
+    }
+}
+
 func main() ! uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
-    if os.argc() != 3 {
-        eprintln("usage: package_selfhost_native compiler-elf new-output-directory")
+    let both = os.argc() == 4 && os.argv(3) == "--both"
+    if os.argc() != 3 && !both {
+        eprintln("usage: package_selfhost_native compiler-elf new-output-directory [--both]")
         fail 2
     }
     var status: [3]str = ["git","status","--porcelain"]
@@ -41,16 +77,30 @@ func main() ! uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     let dir = os.argv(2)
     var mkdir: [3]str = ["mkdir","--",dir]
     run(mkdir)
-    let name = "kuda-selfhost-linux-amd64"
-    let root = append(dir,append("/",name))
     let proof = append(dir,"/verify")
     var build: [5]str = [seed,"build","-o",proof,"scripts/selfhost_native.kd"]
     run(build)
     let check = append(dir,"/check")
     var verify: [3]str = [proof,seed,check]
     println("{}",run(verify))
+    let host = append(check,"/four/program")
+    var version: [2]str = [host,"version"]
+    assert(str.contains(run(version),"linux/amd64"))
+    packageCompiler(dir,host,host,false)?
+    if both {
+        let arm = append(dir,"/compiler-arm64")
+        var buildArm: [8]str = [host,"build","--platform=linux/arm64","--bundle","kudac/standalone/native.libs","-o",arm,"kudac/standalone"]
+        run(buildArm)
+        packageCompiler(dir,arm,host,true)?
+    }
+}
+
+func packageCompiler(dir: str,source: str,host: str,arm: bool) ! uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var name = "kuda-selfhost-linux-amd64"
+    if arm { name = "kuda-selfhost-linux-arm64" }
+    let root = append(dir,append("/",name))
     let compiler = append(root,"/bin/kuda")
-    var install: [4]str = ["install","-Dm755",append(check,"/four/program"),compiler]
+    var install: [4]str = ["install","-Dm755",source,compiler]
     run(install)
     var list: [18]str = ["git","ls-files","--","LICENSE","examples/hello_cell.kd","examples/wc_script.kd","grammar/kuda.rules",":(glob)kudac/*.kd","scripts/test_kudac_native_io.kd","scripts/test_kudac_native_v011.kd","kudac/standalone","scripts/selfhost_native.kd","emit/native/linux.kd","stdlib/text.kd","stdlib/sort.kd","stdlib/crypto.kd","x/turboquant.kd","scripts/package_selfhost_native.kd"]
     let files = run(list)
@@ -67,6 +117,7 @@ func main() ! uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     for i in 0..files.len+1 {
         if i == files.len || files[i] == 10 {
             if i > start {
+                if count+3 >= sums.len { eprintln("too many release inputs"); fail 1 }
                 let file = str.slice(files,start,i)
                 copy[count] = file
                 sums[count] = file
@@ -87,19 +138,26 @@ func main() ! uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     sums[count+2] = "bin/kuda"
     run(sums[0..count+3])
     save(append(root,"/SHA256SUMS"))?
-    var rebuild: [9]str = ["-C",root,"./bin/kuda","build","--bundle","kudac/standalone/native.libs","-o","../rebuilt","kudac/standalone"]
-    run(rebuild)
-    var cmp: [3]str = ["cmp",compiler,append(dir,"/rebuilt")]
-    run(cmp)
-    // Run in the bundle so a missing fixture cannot be supplied by the checkout.
-    let suites: [2]str = ["test_kudac_native_io","test_kudac_native_v011"]
-    for suite in suites {
-        let test = append("../",suite)
-        let src = append("scripts/",append(suite,".kd"))
-        var compileTest: [7]str = ["-C",root,"./bin/kuda","build","-o",test,src]
-        run(compileTest)
-        var runTest: [4]str = ["-C",root,test,"./bin/kuda"]
-        println("{}",run(runTest))
+    if arm { armCheck(dir,root,host) }
+    else {
+        var compileProbe: [8]str = ["-C",root,"PATH=","./bin/kuda","build","-o","../amd64-target","kudac/standalone/testdata/target.kd"]
+        run(compileProbe)
+        var probe: [3]str = ["-C",root,"../amd64-target"]
+        assert(run(probe) == "native target ok")
+        var rebuild: [10]str = ["-C",root,"PATH=","./bin/kuda","build","--bundle","kudac/standalone/native.libs","-o","../rebuilt","kudac/standalone"]
+        run(rebuild)
+        var cmp: [3]str = ["cmp",compiler,append(dir,"/rebuilt")]
+        run(cmp)
+        // Run in the bundle so a missing fixture cannot be supplied by the checkout.
+        let suites: [2]str = ["test_kudac_native_io","test_kudac_native_v011"]
+        for suite in suites {
+            let test = append("../",suite)
+            let src = append("scripts/",append(suite,".kd"))
+            var compileTest: [7]str = ["-C",root,"./bin/kuda","build","-o",test,src]
+            run(compileTest)
+            var runTest: [4]str = ["-C",root,test,"./bin/kuda"]
+            println("{}",run(runTest))
+        }
     }
     var date: [4]str = ["git","log","-1","--format=%ct"]
     let stamp = append("--mtime=@",run(date))
