@@ -1,6 +1,6 @@
 # GoSX `scene3d` 3-Kernel Suite on Kuda (`bench/scene3d`)
 
-**Reproducible Benchmark & Parity Script**: `kuda run bench/scene3d/run_scene_bench.kd`
+**Reproducible Benchmark & Parity Script**: `kuda run bench/scene3d/run_scene_bench.kd` (native C23, freestanding `wasm32+simd128`, and Kuda checks/facts; the historical Node V8 baseline scripts under `bench/scene3d/js/` were removed to shrink repository JS payload)
 **Go Test & Race Suite**: `GOWORK=off CGO_ENABLED=0 go test ./bench/scene3d -count=1` and `GOWORK=off go test -race ./bench/scene3d -count=1`
 **Host**: Intel Core Ultra 9 285 (x86-64 Linux, AVX2 + FMA), Go `1.25.1`, Node `v26.12.1` (V8 `14.6.202.34-node.40`), `ftlc 0.4.23 (x64-linux)`, `zig cc 0.15.2` (`wasm32-freestanding + simd128`).
 
@@ -36,8 +36,8 @@
 
 1. **`GLR=0` Kuda Grammar Gate (`TestKudaGrammarParsesScene3DSource`)**:
    - Embedded `scene3d.kd` parses with **0 CST errors/missing nodes** through `taproot/walk.ParseFromBlob` against `kuda/grammar.Blob()` (`kuda.bin`: `21,119 B`, `GLR=0`).
-2. **4-Way Bit-Exact IEEE-754 Numerical Parity (`TestZeroAllocAndDualModeParity`, `TestCrossTargetNativeAndWasmParity`, `js/bench_node.mjs`)**:
-   - Verified across **all 2,276,907 float32 & uint32 output elements per pair** on Frame `0` (`1,134,550` elements, `11,166` visible draws) and Frame `499` (`1,142,357` elements, `11,377` visible draws) across **Idiomatic JS <-> Flat JS <-> Freestanding `wasm32+simd128` <-> `ftlc -O3` Native C23 <-> `--target=gopkg` Go AVX2 Plan 9 `.s` <-> `-race` PureGo**: **`max_abs_err = 0.00e+00` (`<= 1e-5` gate)**.
+2. **4-Way Bit-Exact IEEE-754 Numerical Parity (`TestZeroAllocAndDualModeParity`, `TestCrossTargetNativeAndWasmParity`)**:
+   - Historical snapshot verified across **all 2,276,907 float32 & uint32 output elements per pair** on Frame `0` (`1,134,550` elements, `11,166` visible draws) and Frame `499` (`1,142,357` elements, `11,377` visible draws) across **Idiomatic JS <-> Flat JS (removed) <-> Freestanding `wasm32+simd128` <-> `ftlc -O3` Native C23 <-> `--target=gopkg` Go AVX2 Plan 9 `.s` <-> `-race` PureGo**: **`max_abs_err = 0.00e+00` (`<= 1e-5` gate)**.
 3. **Compile-Time `@wire` & `ftlc --facts` `@assert_fact` Receipt Gate (`TestGenerateOrVerifyGoPkgAsmAndReceipt`)**:
    - Bidirectional Go `const _ = uint(unsafe.Offsetof(...) - expected)` assertions match `ir.StructDef.ComputeLayout` and C23 `_Static_assert` across `SceneFrameStats` (`48 B`), `BVHNode` (`32 B`), `DrawCmd` (`16 B`), and `UniformSlab` (`128 B`).
    - `ir.BuildReceipt(mod, "c23")` merged with `ftlc --facts` passes `receipt.VerifyAssertFacts(mod)` with **`0` errors**: **`11 / 11` C23 kernel functions have `"allocates": null`, `"may_throw": null`, `"syscall": null`** and **9 loops auto-vectorize** (`"how": "float lanes"`, `"integer lanes"`, `"search"`).
