@@ -1056,6 +1056,29 @@ func paged_cache() uses /io/stdout:wo {
     """)
 }
 
+// One lane consumes eight BF16 weights per chunk. Keep the FP32 FMA
+// and butterfly reduction order fixed for both router projections.
+func router_lane_dot(chunks: i32, step: i32) uses /io/stdout:wo {
+    for chunk in 0..chunks {
+        println("    ld.global.nc.v4.u32 {}%a0,%a1,%a2,%a3{}, [%w+{}];", "{", "}", chunk*step)
+        println("    ld.global.v4.f32 {}%b0,%b1,%b2,%b3{}, [%x+{}];", "{", "}", chunk*step*2)
+        println("    ld.global.v4.f32 {}%b4,%b5,%b6,%b7{}, [%x+{}];", "{", "}", chunk*step*2+16)
+        for pair in 0..4 {
+            println("    shl.b32 %v, %a{}, 16;", pair)
+            line("    mov.b32 %f, %v;")
+            println("    fma.rn.f32 %sum, %f, %b{}, %sum;", pair*2)
+            println("    and.b32 %v, %a{}, 0xffff0000;", pair)
+            line("    mov.b32 %f, %v;")
+            println("    fma.rn.f32 %sum, %f, %b{}, %sum;", pair*2+1)
+        }
+    }
+    let offsets: [5]i32 = [16, 8, 4, 2, 1]
+    for s in 0..5 {
+        println("    shfl.sync.bfly.b32 %f, %sum, {}, 31, 0xffffffff;", offsets[s])
+        line("    add.rn.f32 %sum, %sum, %f;")
+    }
+}
+
 // The 2048-column BF16 router splits the dot product across four warps.
 // Preserve the lane-local FMA order and the two pairwise warp sums.
 func router2048() uses /io/stdout:wo {
@@ -1088,24 +1111,7 @@ func router2048() uses /io/stdout:wo {
             mad.wide.u32 %x, %t, 32, %x;
             mov.f32 %sum, 0f00000000;
     """)
-    for chunk in 0..2 {
-        println("    ld.global.nc.v4.u32 {}%a0,%a1,%a2,%a3{}, [%w+{}];", "{", "}", chunk*2048)
-        println("    ld.global.v4.f32 {}%b0,%b1,%b2,%b3{}, [%x+{}];", "{", "}", chunk*4096)
-        println("    ld.global.v4.f32 {}%b4,%b5,%b6,%b7{}, [%x+{}];", "{", "}", chunk*4096+16)
-        for pair in 0..4 {
-            println("    shl.b32 %v, %a{}, 16;", pair)
-            line("    mov.b32 %f, %v;")
-            println("    fma.rn.f32 %sum, %f, %b{}, %sum;", pair*2)
-            println("    and.b32 %v, %a{}, 0xffff0000;", pair)
-            line("    mov.b32 %f, %v;")
-            println("    fma.rn.f32 %sum, %f, %b{}, %sum;", pair*2+1)
-        }
-    }
-    let offsets: [5]i32 = [16, 8, 4, 2, 1]
-    for s in 0..5 {
-        println("    shfl.sync.bfly.b32 %f, %sum, {}, 31, 0xffffffff;", offsets[s])
-        line("    add.rn.f32 %sum, %sum, %f;")
-    }
+    router_lane_dot(2, 2048)
     line("""
             and.b32 %v, %t, 31;
             setp.eq.u32 %skip, %v, 0;
@@ -1120,6 +1126,53 @@ func router2048() uses /io/stdout:wo {
             add.rn.f32 %part0, %part0, %part1;
             add.rn.f32 %part2, %part2, %part3;
             add.rn.f32 %sum, %part0, %part2;
+            mad.lo.u32 %i, %j, %n, %i;
+            mad.wide.u32 %y, %i, 4, %y;
+            st.global.f32 [%y], %sum;
+            ret;
+        }
+    """)
+}
+
+// The 17 to 31 token router uses one warp per dot product instead of
+// split K. Four warps use one weight row for four consecutive tokens.
+// Excess warps return together, before any shuffle in that warp.
+func router2048_warp() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_router_bf16_2048_warp(
+            .param .u64 W, .param .u64 X, .param .u64 Y,
+            .param .u32 EXPERTS, .param .u32 TOKENS)
+        .reqntid 128, 1, 1
+        {
+            .reg .u64 %w, %x, %y;
+            .reg .u32 %i, %j, %thread, %t, %n, %k, %v, %a<4>;
+            .reg .pred %skip;
+            .reg .f32 %b<8>, %f, %sum;
+            mov.u32 %i, %ctaid.x;
+            mov.u32 %j, %ctaid.y;
+            mov.u32 %thread, %tid.x;
+            and.b32 %t, %thread, 31;
+            shr.u32 %k, %thread, 5;
+            mad.lo.u32 %j, %j, 4, %k;
+            ld.param.u32 %n, [EXPERTS];
+            ld.param.u32 %k, [TOKENS];
+            setp.ge.u32 %skip, %i, %n;
+            @%skip ret;
+            setp.ge.u32 %skip, %j, %k;
+            @%skip ret;
+            ld.param.u64 %w, [W];
+            ld.param.u64 %x, [X];
+            ld.param.u64 %y, [Y];
+            mad.wide.u32 %w, %i, 4096, %w;
+            mad.wide.u32 %w, %t, 16, %w;
+            mad.wide.u32 %x, %j, 8192, %x;
+            mad.wide.u32 %x, %t, 32, %x;
+            mov.f32 %sum, 0f00000000;
+    """)
+    router_lane_dot(8, 512)
+    line("""
+            setp.ne.u32 %skip, %t, 0;
+            @%skip ret;
             mad.lo.u32 %i, %j, %n, %i;
             mad.wide.u32 %y, %i, 4, %y;
             st.global.f32 [%y], %sum;
@@ -1145,5 +1198,6 @@ func main() -> i32 uses /io/stdout:wo {
     q4_expert(false, true)
     experts(true)
     router2048()
+    router2048_warp()
     return 0
 }
