@@ -598,6 +598,10 @@ rounds to zero: `1.0e-400` for `f64` and `1.0e-46` for `f32`. A literal
 that rounds to a value below the smallest normal number is accepted,
 for example `4.9e-324`.
 
+Use `item == none` or `item != none` to test an optional without comparing
+its payload. For example, after `if item == none { return 0 }` you can read
+`item.val`.
+
 For KD2017, a presence test is in force in these places:
 
 - the body of an `if` or a `while` that tests it,
@@ -2654,6 +2658,7 @@ func Same<const N: usize>(a: &[N]i32, b: &[N]i32) -> bool {
 
 var small: Grid<u8, 3>
 var large: Grid<u8, Rows>
+var extra: Grid<u8, {Rows + 1}>
 ~~~
 
 The argument is a number, a constant or a const parameter. Each number gives a
@@ -2746,8 +2751,7 @@ Each of these stops the build with `KD2415` and its own text:
   are one type in this compiler, and so are `i64` and `isize`. Two `impl` blocks
   with the same methods, as in `std.collections`, are accepted.
 
-`Grid<u8, {Rows + 1}>` gets `KD1001` in a declaration of a variable. Give the
-sum a name with a `const` that holds the number. `dyn` gets `KD1001` as well.
+`dyn` gets `KD1001`.
 
 ## Print values in a text
 
