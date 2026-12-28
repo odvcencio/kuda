@@ -1,0 +1,162 @@
+pkg main
+
+// kuda build --pgo=<file>. The file holds the report that a program built
+// with --instrument=counts writes. The counts replace the loop-depth weights
+// when registers.kd chooses which locals get registers. They select nothing
+// else, so a wrong profile can cost speed but cannot change behaviour.
+struct Measure {
+    name: str,       // package.function
+    kind: usize,     // 0 call, 1 loop entry, 2 loop iteration
+    ordinal: usize,
+    line: usize,
+    count: usize,
+}
+const CountLimit: usize = 0x10000000000
+var profilePath: str = ""
+var profileText: [4194304]u8
+var measures: [65536]Measure
+var measureCount: usize
+var profiled: bool
+var profileHits: usize
+
+func profileFault(line: usize, reason: str) -> bool uses /io/stderr:wo {
+    if line == 0 { eprintln("KD3402 --pgo={}: {}",profilePath,reason) }
+    else { eprintln("KD3402 --pgo={}:{}: {}",profilePath,line,reason) }
+    return false
+}
+func startsAt(text: []u8, at: usize, s: str) -> bool {
+    return at <= text.len && s.len <= text.len-at && text[at..at+s.len].as_str() == s
+}
+func readDigits(text: []u8, from: usize, value: &mut usize) -> usize {
+    var p = from
+    var n: usize = 0
+    while p < text.len && text[p] >= 48 && text[p] <= 57 {
+        let digit = (text[p]-48) as usize
+        if n > (18446744073709551615-digit)/10 { return from }
+        n = n*10+digit
+        p = p+1
+    }
+    *value = n
+    return p
+}
+func measureSlot(group: str, name: str, kind: usize, ordinal: usize, line: usize) -> usize {
+    var h: usize = 14695981039346656037
+    for _, c in group { h = (h^(c as usize))*1099511628211 }
+    h = (h^46)*1099511628211
+    for _, c in name { h = (h^(c as usize))*1099511628211 }
+    h = (h^(line*1024+ordinal*4+kind))*1099511628211
+    var i = (h^(h>>32))&(measures.len-1)
+    while measures[i].name.len != 0 {
+        let m = measures[i]
+        let n = m.name
+        if m.kind == kind && m.ordinal == ordinal && m.line == line &&
+           n.len == group.len+1+name.len && n.starts_with(group) && n[group.len] == 46 &&
+           str.slice(n,group.len+1,n.len) == name { return i }
+        i = (i+1)&(measures.len-1)
+    }
+    return i
+}
+// kuda-count main.work:source_elem#0 line=4 count=8000
+func readMeasure(text: []u8) -> bool {
+    let kinds: [3]str = [":call#",":loop_entry#",":source_elem#"]
+    var p = "kuda-count ".len
+    let start = p
+    var dot: usize = 0
+    while p < text.len && text[p] != 58 {
+        if text[p] == 46 { dot = p }
+        p = p+1
+    }
+    if dot <= start || dot+1 >= p { return false }
+    let end = p
+    var kind: usize = 3
+    for i, k in kinds { if startsAt(text,p,k) { kind = i } }
+    if kind == 3 { return false }
+    p = p+kinds[kind].len
+    var ordinal: usize = 0
+    var line: usize = 0
+    var n: usize = 0
+    var next = readDigits(text,p,&mut ordinal)
+    if next == p || !startsAt(text,next," line=") { return false }
+    p = next+6
+    next = readDigits(text,p,&mut line)
+    if next == p || !startsAt(text,next," count=") { return false }
+    p = next+7
+    next = readDigits(text,p,&mut n)
+    if next == p || next != text.len { return false }
+    let i = measureSlot(text[start..dot].as_str(),text[dot+1..end].as_str(),kind,ordinal,line)
+    if measures[i].name.len == 0 {
+        measures[i] = Measure.{ name: text[start..end].as_str(), kind: kind, ordinal: ordinal, line: line }
+        measureCount = measureCount+1
+    }
+    // Instances of a generic function and appended reports add up.
+    if n > CountLimit { n = CountLimit }
+    measures[i].count = measures[i].count+n
+    if measures[i].count > CountLimit { measures[i].count = CountLimit }
+    return true
+}
+// Lines that the program itself wrote to standard error are skipped.
+func readProfile(path: str) -> bool uses /fs:rw, /io/stderr:wo {
+    profilePath = path
+    let f = fs.open_ro(path)
+    if f.err != 0 { return profileFault(0,"cannot read the profile") }
+    defer fs.close(f.val)
+    let size = fs.fsize(f.val)
+    if size.err != 0 { return profileFault(0,"cannot read the profile") }
+    if size.val > profileText.len { return profileFault(0,"profile exceeds 4 MiB") }
+    var have: usize = 0
+    while have < size.val {
+        let part = fs.pread(f.val,have,profileText[have..size.val])
+        if part.err != 0 || part.val == 0 { return profileFault(0,"cannot read the profile") }
+        have = have+part.val
+    }
+    var line: usize = 1
+    var from: usize = 0
+    for i in 0..have+1 {
+        if i < have && profileText[i] != 10 { continue }
+        if startsAt(profileText[from..i],0,"kuda-count ") {
+            if measureCount+1 >= measures.len/2 { return profileFault(line,"too many counts") }
+            if !readMeasure(profileText[from..i]) { return profileFault(line,"malformed count") }
+        }
+        from = i+1
+        line = line+1
+    }
+    if measureCount == 0 { return profileFault(0,"not a counts report (build with --instrument=counts, run the program, save its standard error)") }
+    return true
+}
+
+// One more than the count, or zero without an entry for this place.
+func measured(kind: usize, ordinal: usize, at: usize) -> usize {
+    let d = funcs[currentFn].decl
+    let i = measureSlot(tokens[packages[decls[d].ns]].word,tokens[decls[d].name].word,kind,ordinal,tokens[at].line)
+    if measures[i].name.len == 0 { return 0 }
+    return measures[i].count+1
+}
+// Weight of one use outside all loops. A function that the profile does not
+// list, or that never ran, keeps the static weights.
+func functionHeat() -> usize {
+    profiled = false
+    if measureCount == 0 { return 1 }
+    let calls = measured(0,0,decls[funcs[currentFn].decl].name)
+    if calls < 2 { return 1 }
+    profiled = true
+    profileHits = profileHits+1
+    return calls
+}
+// Weight of one use in a loop body, or in the condition of a while loop.
+func loopHeat(ordinal: usize, keyword: usize, outer: usize, condition: bool) -> usize {
+    if profiled {
+        let turns = measured(2,ordinal,keyword)
+        let entries = measured(1,ordinal,keyword)
+        if turns != 0 && entries != 0 {
+            if condition { return turns+entries-1 }
+            return turns
+        }
+    }
+    if outer > CountLimit { return outer }
+    return outer*8
+}
+func profileNote() {
+    if measureCount == 0 { return }
+    if arm64 { eprintln("note: --pgo has no effect on linux/arm64") }
+    else if profileHits == 0 { eprintln("note: --pgo={} has no counts for this program, weights follow loop depth",profilePath) }
+}

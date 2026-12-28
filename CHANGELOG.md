@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `KD3007` now follows calls from `par` branches to package variables. `@guarded` marks a variable that the program serializes itself.
 - A diagnostic line from the self-hosted `check`, `build`, `run`, `lint` and `verify` now ends with a message, for example `m.kd:4:5: KD2402 at byte 77: implicit conversion can lose values: add a cast`. `--json` output is unchanged.
 - A program built by the self-hosted compiler writes the cause to standard error when an `assert`, a bounds check or an integer division by zero fails, for example `calc.kd:4: assertion failed: Add(2, 2) == 5`. Exit statuses are unchanged. Linux/arm64 package builds still stop without a message. See "Messages from a failed check at runtime" in `kudac/standalone/README.md`.
+- Linux/amd64 programs built by the self-hosted package compiler run faster, because hot scalar locals now live in registers. Four small benchmarks take 28% to 58% of their previous time, and the compiler compiles itself in 581 ms instead of 2,968 ms. Linux/arm64 output is unchanged. See "Speed of Linux/amd64 programs" in `kudac/standalone/README.md`.
 
 ### Added
 
@@ -36,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Programs that use `par`, `chan`, `alt`, `net` or `proc.exec` are refused at build time, and so are `--seal` with `--tape` and Linux/arm64.
   - A build without `--tape` produces the same bytes as before. See "Record and replay a program" in `kudac/standalone/README.md`.
 - `kuda test --fn Name` runs only the tests that reach the function `Name`. `kuda test --changed` runs only the tests whose code changed since they last passed, using digests in `.kuda/test-digests`.
+- `kuda build --pgo=<file>` in the self-hosted package compiler reads a report from `--instrument=counts` and uses the measured loop counts to choose which locals get registers on Linux/amd64. It rejects a file that is not a counts report with `KD3402`.
 - `kuda lint --strict` in the self-hosted toolchain reports three one-spelling rules: `KD7015` (`x = x + y`), `KD7016` (`module` as the package clause) and `KD7017` (`{name}` in a string outside a print call). Plain `kuda lint` is unchanged.
 - The self-hosted `kuda` binary now serves `kuda lsp` and `kuda mcp` itself. Both use standard input and output, take no options and accept messages up to 65,536 bytes. See "Serve an editor or an agent" in `kudac/standalone/README.md`.
   - `kuda lsp` publishes diagnostics and answers hover, document symbol and formatting requests. It holds 4 documents of up to 32,768 bytes each and needs full-text changes, so the VS Code extension still needs the Go-based server.

@@ -26,7 +26,10 @@ func reserve(n: usize) -> usize {
     bss = bss+n
     return base
 }
+// Counts every request for a slot, also one that is given back later.
+var requests: usize
 func slot(n: usize) -> usize {
+    requests = requests+1
     if n > 0x1000000-frame { problem("stack frame limit") }
     frame = frame+align(n+1,8)
     if frame > peak { peak = frame }
@@ -42,11 +45,13 @@ func patch(at: usize, value: usize, width: usize) {
     }
 }
 func byte(n: usize) {
+    if pend.kind != 0 { settle() }
     if pc >= image.len { problem("native image limit") }
     image[pc] = n as u8
     pc = pc+1
 }
 func raw(s: []u8) {
+    if pend.kind != 0 { settle() }
     if s.len > image.len-pc { problem("native image limit") }
     for i in 0..s.len { image[pc+i] = s[i] }
     pc = pc+s.len
@@ -54,24 +59,27 @@ func raw(s: []u8) {
 func int32(n: usize) { patch(pc,n,4); pc = pc+4 }
 func int64(n: usize) { patch(pc,n,8); pc = pc+8 }
 func imm(n: usize) {
-    if arm64 { armImm(0,n); place = false; return }
-    if n <= 0xffffffff { byte(0xb8); int32(n) }
-    else { raw(b"\x48\xb8"); int64(n) }
+    if arm64 { armImm(0,n) } else { drop(); pend = constant(n) }
     place = false
 }
 func addr(off: usize) {
-    if arm64 { armAddress(0,off) } else { raw(b"\x48\x8d\x85"); int32(0-off) }
+    if arm64 { armAddress(0,off) } else { drop(); pend = inFrame(off) }
     place = true
 }
-func save(off: usize) { if arm64 { armSave(off) } else { raw(b"\x48\x89\x85"); int32(0-off) } }
+func save(off: usize) { if arm64 { armSave(off) } else { settle(); memory(0x89,0,true,inFrame(off)) } }
 func reload(off: usize) {
-    if arm64 { armReload(0,off) } else { raw(b"\x48\x8b\x85"); int32(0-off) }
+    if arm64 { armReload(0,off) } else { drop(); pend = loaded(inFrame(off),U64) }
     place = false
 }
-func rcx(off: usize) { if arm64 { armReload(1,off) } else { raw(b"\x48\x8b\x8d"); int32(0-off) } }
-func rdi(off: usize) { if arm64 { armReload(7,off) } else { raw(b"\x48\x8b\xbd"); int32(0-off) } }
-func target(off: usize) { if arm64 { armAddress(7,off) } else { raw(b"\x48\x8d\xbd"); int32(0-off) } }
-func addOff(n: usize) { if n != 0 { if arm64 { armAdd(0,n) } else { raw(b"\x48\x05"); int32(n) } } }
+func rcx(off: usize) { if arm64 { armReload(1,off) } else { settle(); memory(0x8b,1,true,inFrame(off)) } }
+func rdi(off: usize) { if arm64 { armReload(7,off) } else { settle(); memory(0x8b,7,true,inFrame(off)) } }
+func target(off: usize) { if arm64 { armAddress(7,off) } else { settle(); memory(0x8d,7,true,inFrame(off)) } }
+func addOff(n: usize) {
+    if n == 0 { return }
+    if arm64 { armAdd(0,n) }
+    else if (pend.kind == Memory || pend.kind == Passed) && pend.ty == 0 { pend.disp = pend.disp+n }
+    else { settle(); pend = inMemory(0,n) }
+}
 func spill() -> usize { let p = slot(8); save(p); return p }
 func jump(cond: usize) -> usize {
     if arm64 {
@@ -80,77 +88,115 @@ func jump(cond: usize) -> usize {
         arm(0x14000000)
         return mark
     }
+    if pend.kind == Truth && (cond == 4 || cond == 5) { return conditionalJump(cond) }
     if cond == 0 { byte(0xe9) }
     else { byte(0x0f); byte(128+cond) }
     let at = pc
     int32(0)
     return at
 }
-func fix(at: usize, dest: usize) { if arm64 { armReloc(at,dest) } else { patch(at,dest-at-4,4) } }
-func here(at: usize) { fix(at,pc) }
-func branch(cond: usize, dest: usize) { fix(jump(cond),dest) }
-func test() { if arm64 { arm(0xf100001f) } else { raw(b"\x48\x85\xc0") } }
-func flag(cond: usize) { if arm64 { armFlag(cond) } else { byte(15); byte(144+cond); byte(192); raw(b"\x0f\xb6\xc0") } }
+func fix(at: usize, dest: usize) {
+    if arm64 { armReloc(at,dest); return }
+    // Jumps to one target are linked through their displacements.
+    var p = at
+    while p != 0 {
+        let next = image32(p)
+        patch(p,dest-p-4,4)
+        p = next
+    }
+}
+func here(at: usize) {
+    if !arm64 {
+        if at == 0 { return }
+        label()
+    }
+    fix(at,pc)
+}
+// The current position, as a target for jumps.
+func label() -> usize {
+    if !arm64 { settle(); labelPC = pc }
+    return pc
+}
+func branch(cond: usize, dest: usize) {
+    if !arm64 && cond == 0 {
+        settle()
+        if dest <= pc && pc-dest <= 126 { byte(0xeb); byte((dest-pc-1) & 255); return }
+    }
+    fix(jump(cond),dest)
+}
+func test() { if arm64 { arm(0xf100001f) } else { testValue() } }
+func flag(cond: usize) {
+    if arm64 { armFlag(cond); return }
+    if pend.kind != Truth { settle(); pend = Operand.{ kind: Truth, base: cond }; return }
+    if cond == 4 {
+        let taken = pend.index
+        pend.base = pend.base^1
+        pend.index = pend.scale
+        pend.scale = taken
+    }
+}
 func clear(off: usize, n: usize) {
     if n == 0 { return }
-    target(off)
-    if arm64 { armBlock(n,true) } else { raw(b"\x31\xc0\xb9"); int32(n); raw(b"\xf3\xaa") }
+    if arm64 { target(off); armBlock(n,true) } else { drop(); zero(inFrame(off),n) }
 }
 func copy(n: usize) {
     if arm64 { armBlock(n,false); return }
-    raw(b"\x48\x89\xc6\xb9"); int32(n); raw(b"\xf3\xa4")
+    settle()
+    blockCopy(inMemory(7,0),inMemory(0,0),n)
 }
 
 func narrow(t: usize) {
     if arm64 { armNarrow(t); return }
     let n = types[t].size
-    if n == 1 {
-        if signed(t) { raw(b"\x48\x0f\xbe\xc0") }
-        else { raw(b"\x0f\xb6\xc0") }
-    } else if n == 2 {
-        if signed(t) { raw(b"\x48\x0f\xbf\xc0") }
-        else { raw(b"\x0f\xb7\xc0") }
-    } else if n == 4 {
-        if signed(t) { raw(b"\x48\x63\xc0") }
-        else { raw(b"\x89\xc0") }
+    if pend.kind == Number { pend.disp = narrowed(pend.disp,t); return }
+    if n == 0 || n > 4 { return }
+    if (pend.kind == Memory || pend.kind == Passed || pend.kind == Held) && pend.ty != 0 {
+        // The low bytes are the narrower value.
+        if types[pend.ty].size >= n { pend.ty = t; return }
+        if fits(pend.ty,t) { return }
     }
+    settle()
+    move(0,0,t)
+}
+// The value in the current operand is a pointer. Make it the place.
+func follow() {
+    if !arm64 && pend.kind != 0 {
+        if direct(pend) { pend = inMemory(pend.base,0) }
+        else if pend.ty != 0 || pend.kind == Number || pend.kind == Truth { settle() }
+    }
+    place = true
 }
 
 func loadValue(t: usize) {
     if place && !block(t) {
         if arm64 { armLoad(t); place = false; return }
-        let n = types[t].size
-        if n == 1 {
-            if signed(t) { raw(b"\x48\x0f\xbe\x00") }
-            else { raw(b"\x0f\xb6\x00") }
-        } else if n == 2 {
-            if signed(t) { raw(b"\x48\x0f\xbf\x00") }
-            else { raw(b"\x0f\xb7\x00") }
-        } else if n == 4 {
-            if signed(t) { raw(b"\x48\x63\x00") }
-            else { raw(b"\x8b\x00") }
-        } else if n == 8 { raw(b"\x48\x8b\x00") }
+        if pend.kind == Settled { pend = inMemory(0,0) }
+        else if pend.ty != 0 || pend.kind == Number || pend.kind == Truth { settle(); pend = inMemory(0,0) }
+        if types[t].size == 0 { drop() } else { pend.ty = t }
     }
     place = false
 }
 func storeValue(t: usize) {
     let n = types[t].size
-    if block(t) { copy(n) }
-    else if arm64 { armStore(n) }
-    else if n == 8 { raw(b"\x48\x89\x07") }
-    else if n == 4 { raw(b"\x89\x07") }
-    else if n == 2 { raw(b"\x66\x89\x07") }
-    else if n == 1 { raw(b"\x88\x07") }
-    else { problem("invalid store") }
+    if !arm64 { settle(); store(inMemory(7,0),t) }
+    else if block(t) { copy(n) }
+    else { armStore(n) }
 }
 func literal(data: []u8) {
+    if !arm64 {
+        let id = intern(data)
+        drop()
+        pend = Operand.{ kind: Memory, text: id+1 }
+        place = false
+        return
+    }
     let end = jump(0)
     let at = pc
     int64(Base+pc+16)
     int64(data.len)
     raw(data)
     byte(0)
-    if arm64 { while pc%4 != 0 { byte(0) } }
+    while pc%4 != 0 { byte(0) }
     here(end)
     imm(Base+at)
 }

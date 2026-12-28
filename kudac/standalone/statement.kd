@@ -13,13 +13,15 @@ var assetsLink: usize
 func cleanup(depth: usize) {
     let saved = pos
     let old = ndef
+    let outer = deferring
+    if outer == 0 { deferring = pos }
     while ndef > depth {
         ndef = ndef-1
         pos = defers[ndef]
         var skip: usize = 0
         if tokens[pos-1].word == "errdefer" {
             reload(8)
-            if arm64 { arm(0xb9400009); arm(0x7100013f) } else { raw(b"\x83\x38\x00") }
+            if arm64 { arm(0xb9400009); arm(0x7100013f) } else { settle(); compareNumber(inMemory(0,0),0,4) }
             skip = jump(4)
         }
         if is("{") { body() }
@@ -28,23 +30,29 @@ func cleanup(depth: usize) {
     }
     ndef = old
     pos = saved
+    deferring = outer
 }
 func leave() {
     if savedLimit != 0 { reload(savedLimit); storeLimit() }
-    if arm64 { armLeave() } else { raw(b"\xc9\xc3") }
+    if arm64 { armLeave(); return }
+    drop()
+    eachSaved(true)
+    raw(b"\xc9\xc3")
+    leavePC = pc
 }
 func propagate(t: usize) -> usize {
     let ret = funcs[currentFn].result
     if types[t].kind != Result { problem("expected fallible expression") }
     if types[ret].kind != Result || insideBranch { problem("cannot propagate from this function") }
-    if arm64 { arm(0xb9400009); arm(0x7100013f) } else { raw(b"\x83\x38\x00") }
+    var whole: Operand
+    if arm64 { arm(0xb9400009); arm(0x7100013f) } else { whole = addressed(0); compareNumber(whole,0,4) }
     let ok = jump(4)
-    if arm64 { arm(0xb9400000) } else { raw(b"\x8b\x00") }
-    rdi(8)
-    if arm64 { arm(0xb90000e0) } else { raw(b"\x89\x07") }
+    if arm64 { arm(0xb9400000); rdi(8); arm(0xb90000e0) }
+    else { pend = loaded(whole,I32); store(passed(0),I32) }
     cleanup(0)
     leave()
     here(ok)
+    pend = whole
     addOff(8)
     place = true
     return types[t].elem
@@ -56,19 +64,21 @@ func returnValue(failed: bool) {
     if failed {
         if !fallible { problem("fail outside fallible function") }
         value(I32)
-        rdi(8)
-        if arm64 { arm(0xb90000e0) } else { raw(b"\x89\x07") }
+        if arm64 { rdi(8); arm(0xb90000e0) } else { store(passed(0),I32) }
     } else if !is("}") && !is(";") && tokens[pos].line == tokens[pos-1].line {
         var desired = ret
         if fallible { desired = types[ret].elem }
         let actual = value(desired)
-        rdi(8)
-        if actual == ret && fallible { storeValue(ret) }
+        if arm64 { rdi(8) }
+        if actual == ret && fallible { if arm64 { storeValue(ret) } else { store(passed(0),ret) } }
         else if desired != Void {
             coerce(actual,desired)
-            rdi(8)
-            if fallible { if arm64 { armAdd(7,8) } else { raw(b"\x48\x83\xc7\x08") } }
-            storeValue(desired)
+            if arm64 {
+                rdi(8)
+                if fallible { armAdd(7,8) }
+                storeValue(desired)
+            } else if fallible { store(passed(8),desired) }
+            else { store(passed(0),desired) }
         }
     } else if ret != Void && (!fallible || types[ret].elem != Void) { problem("missing return value") }
     cleanup(0)
@@ -84,15 +94,16 @@ func localDecl() {
         let actual = value(t)
         if t == 0 { t = actual }
         coerce(actual,t)
-        off = slot(types[t].size)
-        target(off)
-        storeValue(t)
+        off = home(name,t)
+        if arm64 { target(off); storeValue(t) }
+        else { store(placeOf(off,t,0),t) }
     } else {
         if t == 0 { problem("declaration requires a type or value") }
-        off = slot(types[t].size)
-        clear(off,types[t].size)
+        off = home(name,t)
+        if off < RegTag { clear(off,types[t].size) }
+        else { immediate(off-RegTag,0) }
     }
-    bindLocal(name,t,off)
+    bindHome(name,t,off,lastHome)
 }
 func body() {
     need("{")
@@ -107,10 +118,12 @@ func body() {
             statement()
             frame = mark
         }
+        drop()
+        scratchUsed = 0
     }
     cleanup(depth)
     ndef = depth
-    locals = scope
+    forget(scope)
     frame = base
 }
 func conditional() {
@@ -119,7 +132,8 @@ func conditional() {
     let no = jump(4)
     body()
     if take("else") {
-        let done = jump(0)
+        var done: usize = 0
+        if reached() { done = jump(0) }
         here(no)
         if take("if") { conditional() }
         else { body() }
@@ -127,6 +141,7 @@ func conditional() {
     } else { here(no) }
 }
 func loop(range: bool) {
+    if !arm64 { loopFast(range); return }
     let ordinal = loopOrdinal
     loopOrdinal = loopOrdinal+1
     let keyword = pos-1
@@ -162,10 +177,10 @@ func loop(range: bool) {
             elem = types[t].elem
             start = spill()
             if view(t) {
-                if arm64 { arm(0xf9400400) } else { raw(b"\x48\x8b\x40\x08") }
+                arm(0xf9400400)
                 limit = spill()
                 reload(start)
-                if arm64 { arm(0xf9400000) } else { raw(b"\x48\x8b\x00") }
+                arm(0xf9400000)
                 save(start)
             } else {
                 imm(types[t].length)
@@ -184,13 +199,13 @@ func loop(range: bool) {
     if range {
         reload(index)
         rcx(limit)
-        if arm64 { arm(0xeb01001f) } else { raw(b"\x48\x39\xc8") }
+        arm(0xeb01001f)
         if inclusive { done = jump(condition(">",signed(t))) }
         else { done = jump(condition(">=",signed(t))) }
         if item != 0 {
-            if types[elem].size != 1 { if arm64 { armImm(9,types[elem].size); arm(0x9b097c00) } else { raw(b"\x48\x69\xc0"); int32(types[elem].size) } }
+            if types[elem].size != 1 { armImm(9,types[elem].size); arm(0x9b097c00) }
             rcx(start)
-            if arm64 { arm(0x8b010000) } else { raw(b"\x48\x01\xc8") }
+            arm(0x8b010000)
             place = true
             loadValue(elem)
             target(item)
@@ -209,7 +224,7 @@ func loop(range: bool) {
         reload(index)
         if inclusive {
             rcx(limit)
-            if arm64 { arm(0xeb01001f) } else { raw(b"\x48\x39\xc8") }
+            arm(0xeb01001f)
             final = jump(4)
         }
         addOff(1)
@@ -248,6 +263,7 @@ func statement() {
         cleanup(loopClean[loopDepth-1])
         continueAt[exitCount] = is("continue")
         exits[exitCount] = jump(0)
+        leavePC = pc
         exitCount = exitCount+1
         pos = pos+1
         return
@@ -295,20 +311,29 @@ func statement() {
         let op = text[0..text.len-1].as_str()
         let at = pos
         pos = pos+1
+        if !arm64 { update(t,op,at); return }
         let dest = spill()
         loadValue(t)
         let lhs = spill()
         let rhs = value(t)
         coerce(rhs,t)
-        if arm64 { arm(0xaa0003e1) } else { raw(b"\x48\x89\xc1") }
+        arm(0xaa0003e1)
         reload(lhs)
-        binary(t,op,at)
+        binary(t,op)
         rdi(dest)
         storeValue(t)
         return
     }
     if take("=") {
         if !place { problem("not an assignable place") }
+        if !arm64 {
+            assigned(pend.owner)
+            let dest = stash()
+            let actual = value(t)
+            coerce(actual,t)
+            deposit(dest,t)
+            return
+        }
         let ptr = spill()
         let actual = value(t)
         coerce(actual,t)
@@ -316,7 +341,22 @@ func statement() {
         storeValue(t)
     }
 }
-func function(f: usize) {
+// x op= y reads x before it evaluates y.
+func update(t: usize, op: str, at: usize) {
+    assigned(pend.owner)
+    let dest = stash()
+    if dest.kept { pend = dest.op }
+    else if dest.op.kind == Settled { pend = inMemory(0,0) }
+    else { settle(); pend = inMemory(0,0) }
+    place = true
+    loadValue(t)
+    let left = stash()
+    let rhs = value(t)
+    coerce(rhs,t)
+    combine(t,op,at,left,t)
+    deposit(dest,t)
+}
+func emitFunction(f: usize) {
     currentFn = f
     stackStart[f] = links
     funcs[f].offset = pc
@@ -328,6 +368,8 @@ func function(f: usize) {
     peak = 8
     locals = 0
     ndef = 0
+    heat = functionHeat()
+    entryHeat = heat
     var patchAt: usize = 0
     if arm64 { patchAt = armEnter() }
     else {
@@ -335,6 +377,9 @@ func function(f: usize) {
         patchAt = pc
         int32(0)
         raw(b"\x48\x89\x7d\xf8")
+        savedAt = frame
+        for r in 3..16 { if ((savedRegs>>r) & 1) != 0 { frame = frame+8 } }
+        peak = frame
     }
     if parallel {
         if arm64 {
@@ -346,26 +391,27 @@ func function(f: usize) {
             branch(2,overflowPC)
         }
     }
+    if !arm64 { eachSaved(false) }
     savedLimit = 0
     if decls[d].diskLimit != 0 { pushLimit(decls[d].diskLimit) }
     if types[funcs[f].result].kind == Result {
-        if arm64 { armBlock(types[funcs[f].result].size,true) }
+        let size = types[funcs[f].result].size
+        if arm64 { armBlock(size,true) }
         else {
-            raw(b"\x31\xc0\xb9")
-            int32(types[funcs[f].result].size)
-            raw(b"\xf3\xaa")
+            zero(inMemory(7,0),size)
+            if size > 128 { rdi(8) }
         }
     }
     loopOrdinal = 0
     countEvent(0,0,decls[d].name)
     for i in 0..funcs[f].args {
         let p = formal[f*16+i]
-        bindLocal(p.name,p.ty,0x40000000+p.offset)
+        bindParameter(p.name,p.ty,0x40000000+p.offset)
     }
+    if !arm64 { enterRegisters(f) }
     if pos == 0 { runtimeFunction(f) }
     else { body() }
-    leave()
-    faults()
+    if reached() { leave() }
     stackEnd[f] = links
     stackFrame[f] = align(peak,16)+16
     if arm64 { armPatch(patchAt,9,align(peak,16)) } else { patch(patchAt,align(peak,16),4) }
@@ -417,9 +463,11 @@ func compile() {
     var i: usize = 1
     while i <= nfunc { function(i); i = i+1 }
     checkStacks()
+    profileNote()
     for j in 0..links { fix(linkAt[j],funcs[linkTo[j]].offset) }
     if counting { countTable() }
     if taping { tapeTable() }
+    writeTexts()
     if sealing { sealFilter() }
     if assetsLink != 0 {
         if arm64 { armPatch(assetsLink,0,Base+pc) } else { patch(assetsLink,Base+pc,4) }

@@ -155,7 +155,7 @@ keyword literal to expose it as an identifier. Only the start symbol
 can have an empty production. The generator builds lexical states, LR
 kernels, LALR lookaheads and compressed action rows. Unresolved conflicts
 stop generation. The lexical classes for numbers, comments, strings and
-paths live in `kudac/standalone/generate_lex.kd`.
+paths live in `kudac/standalone/generator/generate_lex.kd`.
 
 Every source-bundle build parses all bundled Kuda files using the newly
 generated table. This catches syntax errors in unused modules. It does
@@ -787,6 +787,71 @@ To test both servers, run the fixture suite against a compiler:
 ```sh
 ./bin/kuda run scripts/test_kudac_native_serve.kd -- ./bin/kuda
 ```
+
+## Speed of Linux/amd64 programs
+
+The package compiler keeps the most used locals of each function in
+registers and works on memory operands directly when it can. There is no
+flag for this. Linux/arm64 output still keeps every local on the stack.
+
+The table shows the best of five runs on one Intel Core Ultra 9 285 host.
+
+| Program | Before | Now | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| Prime sieve | 490 ms | 161 ms | 534 ms | 110 ms |
+| Recursive Fibonacci | 226 ms | 131 ms | 173 ms | 22 ms |
+| FNV hash over 1 MiB, 200 rounds | 307 ms | 160 ms | 347 ms | 154 ms |
+| Matrix multiplication | 75 ms | 21 ms | 51 ms | 17 ms |
+| The compiler compiling itself | 2,968 ms | 581 ms | | |
+
+A local can live in a register when it holds one value of 8 bytes or less:
+an integer, bool, float, enum, pointer or reference. These stay on the
+stack:
+
+- A local whose address the function takes, for example with `&mut x`.
+- A local that a `par` branch or a `defer` body uses.
+- Structs, slices, strings, optionals and arrays.
+- Whatever is left when the registers run out. A local that is live across
+  a call has five registers to compete for, or four in a program with `par`
+  or channels. A local with no call in its scope has three more.
+
+The compiler counts how often each local appears and multiplies by eight
+for each enclosing loop. It emits every function twice: once to count, once
+with the chosen registers. The registers that a function saves are part of
+its stack frame, so `@budget(stack = ...)` includes them.
+
+Run-time checks, messages, exit statuses and integer wrapping are the same
+as before. The same input still produces the same bytes.
+
+### Choose registers from measured counts
+
+Loop depth is a guess. A shallow loop can run far more often than a deep
+one. Give the compiler a counts report to use measured numbers instead.
+
+```sh
+F=kudac/standalone/testdata/pgo.kd
+./bin/kuda build --instrument=counts -o ./counted $F
+./counted 2> counts.txt
+./bin/kuda build --pgo=counts.txt -o ./tuned $F
+./tuned
+```
+
+This example is built to show the largest effect: about 490 ms without the
+profile and 160 ms with it. Expect less from ordinary programs. The four
+programs in the table above compile to the same bytes with and without a
+profile, and the compiler itself runs at the same speed.
+
+A profile changes only which locals get registers. An entry counts when the
+package, function, line and loop number all match, so make a new report
+after you edit the source. Functions without a matching entry, and
+functions that never ran, use loop depth. When nothing matches, the
+compiler prints a note and continues. The program's own lines in the report
+file are skipped. You can append reports from several runs.
+
+The build stops with KD3402 and writes no output when the file is missing,
+has no `kuda-count` line, or has a damaged one. `--pgo` has no effect on
+Linux/arm64 output. The form without `-o` (`kuda build SOURCE OUTPUT`) and
+`kuda run` do not accept it.
 
 ## Resolve dependencies offline
 

@@ -16,12 +16,13 @@ func globalExpr(d: usize) -> usize {
             if name == "current" { offset = 24 }
             else if name == "quantum" { offset = 32 }
             if arm64 { arm(0x91000260 | (offset<<10)) }
-            else { raw(b"\x49\x8d\x87"); int32(offset) }
+            else { drop(); pend = inMemory(15,offset) }
             place = true
             return t
         }
     }
-    imm(decls[d].address)
+    if arm64 { imm(decls[d].address) }
+    else { drop(); pend = Operand.{ kind: Memory, disp: decls[d].address } }
     place = true
     return t
 }
@@ -43,8 +44,7 @@ func construct(t: usize) -> usize {
             loadValue(actual)
             coerce(actual,wanted)
         }
-        target(p-members[m].offset)
-        storeValue(wanted)
+        storeAt(p-members[m].offset,wanted)
     }
     pos = saved
     need("{")
@@ -54,8 +54,7 @@ func construct(t: usize) -> usize {
         let wanted = members[m].ty
         let actual = value(wanted)
         coerce(actual,wanted)
-        target(p-members[m].offset)
-        storeValue(wanted)
+        storeAt(p-members[m].offset,wanted)
         if !take(",") && !is("}") { problem("expected field separator") }
     }
     addr(p)
@@ -172,8 +171,7 @@ func atom(want: usize) -> usize {
             if i > 0 { need(",") }
             let t = value(element)
             coerce(t,element)
-            target(out-i*types[element].size)
-            storeValue(element)
+            storeAt(out-i*types[element].size,element)
         }
         take(",")
         need("]")
@@ -203,8 +201,7 @@ func atom(want: usize) -> usize {
         if types[t].kind != Optional { t = compound(Optional,inner,0) }
         coerce(inner,types[t].elem)
         let p = slot(types[t].size)
-        target(p-8)
-        storeValue(types[t].elem)
+        storeAt(p-8,types[t].elem)
         imm(1)
         save(p)
         addr(p)
@@ -223,7 +220,7 @@ func atom(want: usize) -> usize {
         let t = expr(0,13)
         if types[t].kind != Ref { problem("expected pointer") }
         loadValue(t)
-        place = true
+        follow()
         return types[t].elem
     }
     if take("<-") { return channelRead() }
@@ -234,6 +231,12 @@ func atom(want: usize) -> usize {
         let t = expr(want,13)
         loadValue(t)
         if op == "!" { test(); flag(4); return Bool }
+        if pend.kind == Number && !floating(t) && op != "+" {
+            if op == "-" { pend.disp = 0-pend.disp }
+            else { pend.disp = ~pend.disp }
+            narrow(t)
+            return t
+        }
         if op == "-" {
             if t == F32 { if arm64 { armImm(9,0x80000000); arm(0xca090000) } else { byte(53); int32(0x80000000) } }
             else if t == F64 { if arm64 { armImm(9,0x8000000000000000); arm(0xca090000) } else { raw(b"\x48\x0f\xba\xf8\x3f") } }
@@ -284,17 +287,18 @@ func atom(want: usize) -> usize {
     return globalExpr(d)
 }
 func subscript(t: usize) -> usize {
+    if !view(t) && types[t].kind != Array { problem("cannot index this type") }
+    if !arm64 { return subscriptFast(t) }
     let at = pos-1
     let element = types[t].elem
-    if !view(t) && types[t].kind != Array { problem("cannot index this type") }
     let stride = types[element].size
     var limit: usize = 0
     let start = spill()
     if view(t) {
-        if arm64 { arm(0xf9400400) } else { raw(b"\x48\x8b\x40\x08") }
+        arm(0xf9400400)
         limit = spill()
         reload(start)
-        if arm64 { arm(0xf9400000) } else { raw(b"\x48\x8b\x00") }
+        arm(0xf9400000)
         save(start)
     } else {
         imm(types[t].length)
@@ -309,17 +313,17 @@ func subscript(t: usize) -> usize {
         else { value(U64) }
         need("]")
         rcx(limit)
-        if arm64 { arm(0xeb01001f) } else { raw(b"\x48\x39\xc8") }
+        arm(0xeb01001f)
         trapIf(7,SliceFault,at)
         rcx(lo)
-        if arm64 { arm(0xeb010000) } else { raw(b"\x48\x29\xc8") }
+        arm(0xeb010000)
         trapIf(2,SliceFault,at)
         let out = slot(16)
         save(out-8)
         reload(lo)
-        if stride != 1 { if arm64 { armImm(9,stride); arm(0x9b097c00) } else { raw(b"\x48\x69\xc0"); int32(stride) } }
+        if stride != 1 { armImm(9,stride); arm(0x9b097c00) }
         rcx(start)
-        if arm64 { arm(0x8b010000) } else { raw(b"\x48\x01\xc8") }
+        arm(0x8b010000)
         save(out)
         addr(out)
         place = false
@@ -327,18 +331,18 @@ func subscript(t: usize) -> usize {
     }
     need("]")
     rcx(limit)
-    if arm64 { arm(0xeb01001f) } else { raw(b"\x48\x39\xc8") }
+    arm(0xeb01001f)
     trapIf(3,IndexFault,at)
-    if stride != 1 { if arm64 { armImm(9,stride); arm(0x9b097c00) } else { raw(b"\x48\x69\xc0"); int32(stride) } }
+    if stride != 1 { armImm(9,stride); arm(0x9b097c00) }
     rcx(start)
-    if arm64 { arm(0x8b010000) } else { raw(b"\x48\x01\xc8") }
+    arm(0x8b010000)
     place = true
     return element
 }
 func indirect(t: usize) -> usize {
     if types[t].kind == Ref {
         loadValue(t)
-        place = true
+        follow()
         return types[t].elem
     }
     return t
@@ -355,7 +359,7 @@ func memberAccess(initial: usize) -> usize {
         if types[initial].kind == Optional && (name == "is_some" || name == "is_none") {
             need("(")
             need(")")
-            if arm64 { arm(0xf9400009); arm(0xf100013f) } else { raw(b"\x48\x83\x38\x00") }
+            if arm64 { arm(0xf9400009); arm(0xf100013f) } else { compareNumber(addressed(0),0,8) }
             if name == "is_some" { flag(5) }
             else { flag(4) }
             place = false
@@ -379,7 +383,7 @@ func property(initial: usize,name: str) -> usize {
     let t = indirect(initial)
     if name == "len" {
         if view(t) {
-            if arm64 { arm(0xf9400400) } else { raw(b"\x48\x8b\x40\x08") }
+            if arm64 { arm(0xf9400400) } else { addOff(8); pend.ty = U64 }
             place = false
             return U64
         }
@@ -426,10 +430,12 @@ func expr(want: usize, minPrec: usize) -> usize {
             let result = types[t].kind == Result
             if !result && types[t].kind != Optional { problem("expected optional value or result") }
             let element = types[t].elem
-            if arm64 { arm(0xb9400009); arm(0x7100013f) } else { raw(b"\x83\x38\x00") }
+            var whole: Operand
+            if arm64 { arm(0xb9400009); arm(0x7100013f) } else { whole = addressed(0); compareNumber(whole,0,4) }
             var cc: usize = 4
             if result { cc = 5 }
             let absent = jump(cc)
+            pend = whole
             addOff(8)
             place = true
             loadValue(element)
@@ -448,6 +454,16 @@ func expr(want: usize, minPrec: usize) -> usize {
         let at = pos
         pos = pos+1
         loadValue(t)
+        if !arm64 {
+            if op == "&&" || op == "||" { shortCircuit(op,prec); t = Bool; continue }
+            let saved = stash()
+            let right = expr(t,prec+1)
+            loadValue(right)
+            if floating(t) && t != right { convert(right,t) }
+            if block(right) && !view(t) { errorAt(pos-1,"incompatible operation") }
+            t = combine(t,op,at,saved,right)
+            continue
+        }
         if op == "&&" || op == "||" {
             test()
             var cc: usize = 4
@@ -463,10 +479,10 @@ func expr(want: usize, minPrec: usize) -> usize {
         let other = expr(t,prec+1)
         loadValue(other)
         if floating(t) && t != other { convert(other,t) }
-        if arm64 { arm(0xaa0003e1) } else { raw(b"\x48\x89\xc1") }
+        arm(0xaa0003e1)
         reload(left)
         if block(other) && !view(t) { errorAt(pos-1,"incompatible operation") }
-        t = binary(t,op,at)
+        t = binary(t,op)
     }
     return t
 }
