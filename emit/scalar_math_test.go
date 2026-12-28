@@ -96,9 +96,9 @@ func check(x: f32) -> i32 {
     if z == z { return 7 }
     if math.f32_exp_approx(0) != 1.0f32 { return 12 }
     let pos = math.f32_exp_approx(x)
-    if pos < 20.08553f32 || pos > 20.08554f32 { return 13 }
+    if pos != pos || pos < 20.08553f32 || pos > 20.08554f32 { return 13 }
     let neg = math.f32_exp_approx(-x)
-    if neg < 0.049787f32 || neg > 0.049788f32 { return 14 }
+    if neg != neg || neg < 0.049787f32 || neg > 0.049788f32 { return 14 }
     if math.f32_bits(math.f32_exp_approx(-103.0f32)) != 1u32 { return 15 }
     if math.f32_bits(math.f32_exp_approx(-104.0f32)) != 0u32 { return 16 }
     if math.f32_bits(math.f32_exp_approx(89.0f32)) != 2139095040u32 { return 17 }

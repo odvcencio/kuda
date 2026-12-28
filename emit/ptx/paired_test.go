@@ -31,6 +31,7 @@ func TestPairedRowSum(t *testing.T) {
 	for _, expr := range []string{
 		"left * right",
 		"right * (left / (1.0f32 + math.f32_exp2_approx(-left)))",
+		"left",
 		"right",
 	} {
 		mod := compile(t, strings.Replace(pairedRow, "left * right", expr, 1))
@@ -53,7 +54,8 @@ func TestPairedRowSum(t *testing.T) {
 					t.Fatalf("missing %s", name)
 				}
 				part, _, _ := strings.Cut(tail, "\n}")
-				if strings.Count(part, "kd_col:") != 1 || strings.Count(part, "shfl.sync.down.b32") != 10 ||
+				if strings.Count(part, "kd_col:") != 1 || strings.Count(part, "shfl.sync.down.b32 %other, %sum,") != 5 ||
+					strings.Count(part, "shfl.sync.down.b32 %other, %sum2,") != 5 ||
 					strings.Count(part, "st.global.f32") != 1 || !strings.Contains(part, ".reqntid 128") ||
 					!strings.Contains(part, "mov.f32 %sum2, 0f00000000;") ||
 					strings.LastIndex(part, "shfl.sync.down.b32") > strings.Index(part, "setp.ne.u32 %p, %lane, 0;") {
