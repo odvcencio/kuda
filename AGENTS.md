@@ -2,23 +2,24 @@
 
 This guide is for human contributors and coding agents modifying `github.com/odvcencio/kuda`. Keep changes minimal, deterministic, dependency-free, and grounded in measured verification.
 
-## 0. Hard Rule: No New Go Code
+## 0. Hard Rule: No New Go Code, No Makefiles, No `.sh` Scripts
 
-**Do not add new Go code to `odvcencio/kuda`.** The Stage-0 Go compiler is frozen in maintenance and retirement mode while pure-Kuda `kudac/` absorbs every compiler and CLI capability.
+**All Kuda, everywhere.** Do not add new Go code, `Makefile`s, or shell scripts (`.sh`) to `odvcencio/kuda`. The Stage-0 Go compiler is frozen in maintenance and retirement mode while pure-Kuda `kudac/` absorbs every compiler and CLI capability.
 
 - **Zero new `.go` files** anywhere in the repository: no new Go packages, CLI subcommands, MCP tools, or `*_test.go` files.
 - **Zero net Go line growth**: `go_added <= go_deleted` across every PR.
+- **Zero `Makefile`s (`Makefile`, `makefile`, `GNUmakefile`) and zero `*.sh` scripts** anywhere in the repository. Every task runner, policy check, bootstrap driver, release packager, and verification script is written in KudaScript (`.kd`).
 - **All new features MUST be written in pure Kuda**:
   - Compiler, CLI, formatter, doc, test, merge, and analysis tooling → `kudac/*.kd`
   - Core standard library → `stdlib/*.kd`
   - Application modules → `x/*.kd`
-  - Tests for new pure-Kuda tooling → pure `.kd` programs and shell verification scripts (`scripts/*.sh`) driving native `kudac`
+  - Task runners, scripts, and verification harnesses → `build.kd`, `scripts/*.kd`, `selfhost/*.kd`, `bench/**/*.kd`
 - **Strictly bounded edits to existing `.go` files** (only these four exceptions are allowed):
   1. Deleting Go code as `kudac` absorbs subsystems.
   2. Zero-net-line release version metadata (`kudaVersion`, `CompilerVersion`, existing version assertions).
   3. Adding a new `.kd` unit name to the existing unit slice in `kudac/driver.go` (0 net Go lines) so `kudac` bundles a new `kudac/*.kd` file.
   4. Security or bootstrap-blocking Stage-0 bugfixes explicitly approved by the repository owner.
-- **Mechanical gate**: run `bash scripts/check_no_new_go.sh origin/main` before every PR (`make no-new-go`).
+- **Mechanical gate**: run `kuda run scripts/check_policy.kd -- origin/main` before every PR (`kuda run build.kd -- check-policy`).
 
 ## 1. Repository Map
 
@@ -65,7 +66,7 @@ Every change must uphold these four boundary invariants (full rationale and Do/D
 Always run with `GOWORK=off`:
 
 ```sh
-bash scripts/check_no_new_go.sh origin/main
+kuda run scripts/check_policy.kd -- origin/main
 GOWORK=off CGO_ENABLED=0 go vet ./...
 GOWORK=off CGO_ENABLED=1 go vet ./...
 GOWORK=off go test -race -count=1 ./...

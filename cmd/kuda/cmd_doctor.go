@@ -136,7 +136,7 @@ func collectDoctorReport(ctx context.Context) doctorReport {
 	checks = append(checks, probeOptionalBin(ctx, "hypha", "--version",
 		filepath.Join(userHomeDir(), ".local", "bin", "hypha")))
 
-	// 8. Default execution runtime & 3-way DDC readiness (ftlc, gcc, clang + scripts/bootstrap_zero_go.sh)
+	// 8. Default execution runtime & 3-way DDC readiness (ftlc, gcc, clang + scripts/bootstrap_zero_go.kd)
 	defaultRuntime := "pthread"
 	runtimeDetail := "default_runtime=pthread (--runtime=fibers opt-in)"
 	if c23.DefaultOptions().UseFibers {
@@ -329,7 +329,7 @@ func probeDDCDoctor(tc c23.ToolchainInfo) doctorCheck {
 		details = append(details, "missing="+strings.Join(missing, ","))
 	}
 	if scriptPath != "" {
-		details = append(details, "script=scripts/bootstrap_zero_go.sh")
+		details = append(details, "script=scripts/bootstrap_zero_go.kd")
 	} else {
 		details = append(details, "script=not-found-in-tree")
 	}
@@ -348,7 +348,7 @@ func findBootstrapScript() string {
 		return ""
 	}
 	for {
-		cand := filepath.Join(dir, "scripts", "bootstrap_zero_go.sh")
+		cand := filepath.Join(dir, "scripts", "bootstrap_zero_go.kd")
 		if st, serr := os.Stat(cand); serr == nil && !st.IsDir() {
 			return cand
 		}

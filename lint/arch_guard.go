@@ -718,14 +718,7 @@ func AuditRepoArchitecture(repoRoot string) (*Report, error) {
 	}
 	rep.merge(goRep, true)
 
-	// 3. Watch-Out #1: std/gfx3d/ & std/sci/gpu_ml.go must keep /gpu streams coarse.
-	gpuRep, err := auditGoGPUBoundary(repoRoot)
-	if err != nil {
-		return nil, err
-	}
-	rep.merge(gpuRep, true)
-
-	// 4. Supply-chain invariant: flag any stray build.rs or postinstall.sh hook scripts.
+	// 3. Supply-chain invariant: flag any stray build.rs or postinstall.sh hook scripts.
 	hookRep, err := auditNoBuildHookScripts(repoRoot)
 	if err != nil {
 		return nil, err
@@ -920,100 +913,6 @@ func auditGoAndSelfhostNoMemfs(repoRoot string) (*Report, error) {
 		}
 	}
 	return rep, nil
-}
-
-func auditGoGPUBoundary(repoRoot string) (*Report, error) {
-	rep := newReport()
-	fset := token.NewFileSet()
-	targets := []string{
-		filepath.Join(repoRoot, "std/gfx3d"),
-		filepath.Join(repoRoot, "std/sci/gpu_ml.go"),
-		filepath.Join(repoRoot, "scene3d"),
-	}
-	var files []string
-	for _, t := range targets {
-		info, err := os.Stat(t)
-		if err != nil {
-			continue
-		}
-		if !info.IsDir() {
-			files = append(files, t)
-			continue
-		}
-		entries, err := os.ReadDir(t)
-		if err != nil {
-			return nil, err
-		}
-		for _, ent := range entries {
-			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".go") && !strings.HasSuffix(ent.Name(), "_test.go") {
-				files = append(files, filepath.Join(t, ent.Name()))
-			}
-		}
-	}
-	for _, p := range files {
-		af, err := parser.ParseFile(fset, p, nil, 0)
-		if err != nil {
-			return nil, err
-		}
-		rep.FilesChecked++
-		var walk func(ast.Node, int)
-		walk = func(n ast.Node, loopDepth int) {
-			if n == nil {
-				return
-			}
-			switch x := n.(type) {
-			case *ast.ForStmt:
-				walk(x.Init, loopDepth)
-				walk(x.Cond, loopDepth+1)
-				walk(x.Post, loopDepth+1)
-				walk(x.Body, loopDepth+1)
-				return
-			case *ast.RangeStmt:
-				walk(x.X, loopDepth)
-				walk(x.Body, loopDepth+1)
-				return
-			case *ast.CallExpr:
-				if loopDepth > 0 && isGoP9GPUCall(x) {
-					pos := fset.Position(x.Pos())
-					rep.add(Finding{
-						Code:     "KD7001",
-						Rule:     "coarse-gpu-boundary",
-						Severity: SeverityError,
-						File:     p,
-						Line:     pos.Line,
-						Col:      pos.Column,
-						Message:  "Go GPU library performs 9P I/O targeting /gpu inside a loop",
-						Hint:     "Batch commands into GPUCommandEncoder/FrameGraph and submit once outside the loop.",
-					}, true)
-				}
-			}
-			ast.Inspect(n, func(child ast.Node) bool {
-				if child == n || child == nil {
-					return true
-				}
-				walk(child, loopDepth)
-				return false
-			})
-		}
-		walk(af, 0)
-	}
-	return rep, nil
-}
-
-func isGoP9GPUCall(call *ast.CallExpr) bool {
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok {
-		return false
-	}
-	id, ok := sel.X.(*ast.Ident)
-	if !ok || (id.Name != "p9" && id.Name != "plan9") {
-		return false
-	}
-	if len(call.Args) == 0 {
-		return false
-	}
-	lit, ok := call.Args[0].(*ast.BasicLit)
-	return ok && lit.Kind == token.STRING && strings.HasPrefix(strings.Trim(lit.Value, `"`), "/gpu")
 }
 
 // ── Shared AST / IR Traversal Helpers ─────────────────────────────────────────

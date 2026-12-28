@@ -232,4 +232,4 @@ Root repository standards complement the automated toolchain:
 - `SECURITY.md` — private disclosure policy, Plan 9 capability threat model, Tier-1 vs Tier-2 cell isolation boundary, `ftlc --facts` invariants, SLSA/SBOM and Stage-2 == Stage-3 verification, and zero-CGo/zero-npm supply-chain stance.
 - `CONTRIBUTING.md` — Go toolchain setup, `kuda doctor`, repository hygiene invariants (`KDxxxx`/`kd_` naming, zero root `gotreesitter/grammars` imports, zero host-specific paths), required vet/`-race`/fuzz gates, and PR checklist.
 - `CHANGELOG.md` — Keep-a-Changelog `v0.1.0` summary.
-- `Makefile` — `GOWORK := off` targets (`build`, `install`, `vet`, `test`, `test-race`, `doctor`, `bootstrap`, `fuzz-smoke`, `cell-run`, `clean`).
+- `build.kd` — pure KudaScript task runner (`kuda run build.kd -- <target>`: `build`, `install`, `release`, `check-policy`, `vet`, `test`, `test-race`, `doctor`, `bootstrap`, `fuzz-smoke`, `cell-run`, `clean`).

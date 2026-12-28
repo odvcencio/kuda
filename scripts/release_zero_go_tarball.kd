@@ -1,0 +1,443 @@
+#!/usr/bin/env -S kuda run
+
+// Pure KudaScript reproducible zero-Go stage-0 source tarball packager (zero-alloc).
+// Usage: kuda run scripts/release_zero_go_tarball.kd -- --seed DIR --blob FILE --src DIR --out FILE [--pkg FILE] [--version VER] [--bootstrap FILE]
+
+func j2(dst: []mut u8, a: str, b: str) -> str {
+    var n: usize = 0
+    var i: usize = 0
+    while i < a.len && n < dst.len { dst[n] = a[i]; n = n + 1; i = i + 1 }
+    i = 0
+    while i < b.len && n < dst.len { dst[n] = b[i]; n = n + 1; i = i + 1 }
+    return str.from_bytes(dst[0..n])
+}
+
+func j3(dst: []mut u8, a: str, b: str, c: str) -> str {
+    var n: usize = 0
+    var i: usize = 0
+    while i < a.len && n < dst.len { dst[n] = a[i]; n = n + 1; i = i + 1 }
+    i = 0
+    while i < b.len && n < dst.len { dst[n] = b[i]; n = n + 1; i = i + 1 }
+    i = 0
+    while i < c.len && n < dst.len { dst[n] = c[i]; n = n + 1; i = i + 1 }
+    return str.from_bytes(dst[0..n])
+}
+
+func bufPut(dst: []mut u8, pos: &mut usize, s: str) -> void {
+    var i: usize = 0
+    while i < s.len && *pos < dst.len {
+        dst[*pos] = s[i]
+        *pos = *pos + 1
+        i = i + 1
+    }
+}
+
+func fail(msg: str) -> i32 uses /io/stderr:wo {
+    eprintln("{}", msg)
+    return 1
+}
+
+func runCapture(bin: str, args: []str, out: []mut u8, outLen: &mut usize, timeoutMs: i32) -> i32 uses /proc:exec {
+    let res = proc.run(bin, args, b"", out, outLen, timeoutMs)
+    if res.err != 0 { return res.err }
+    return res.val
+}
+
+func runWithStdin(bin: str, args: []str, input: []u8, out: []mut u8, outLen: &mut usize, timeoutMs: i32) -> i32 uses /proc:exec {
+    let res = proc.run(bin, args, input, out, outLen, timeoutMs)
+    if res.err != 0 { return res.err }
+    return res.val
+}
+
+func validVersion(v: str) -> bool {
+    var i: usize = 0
+    while i < v.len {
+        let c = v[i]
+        let ok = (c >= 48u8 && c <= 57u8) ||
+            (c >= 65u8 && c <= 90u8) ||
+            (c >= 97u8 && c <= 122u8) ||
+            c == 46u8 || c == 95u8 || c == 43u8 || c == 45u8
+        if !ok { return false }
+        i = i + 1
+    }
+    return true
+}
+
+func trimWS(s: str) -> str {
+    var st: usize = 0
+    var en: usize = s.len
+    while st < en && (s[st] == 32u8 || s[st] == 9u8 || s[st] == 10u8 || s[st] == 13u8) { st = st + 1 }
+    while en > st && (s[en - 1] == 32u8 || s[en - 1] == 9u8 || s[en - 1] == 10u8 || s[en - 1] == 13u8) { en = en - 1 }
+    return str.slice(s, st, en)
+}
+
+func expectedSeedEntry(name: str) -> bool {
+    return name == "kuda.gtsv3raw" || name == "kudac_common.h" ||
+        name == "unit_0.c" || name == "unit_1.c" || name == "unit_2.c" ||
+        name == "unit_3.c" || name == "unit_4.c" || name == "unit_5.c" ||
+        name == "unit_6.c" || name == "seed_sha256.txt"
+}
+
+func hashIndex(name: str) -> i32 {
+    if name == "kuda.gtsv3raw" { return 0 }
+    if name == "kudac_common.h" { return 1 }
+    if name == "unit_0.c" { return 2 }
+    if name == "unit_1.c" { return 3 }
+    if name == "unit_2.c" { return 4 }
+    if name == "unit_3.c" { return 5 }
+    if name == "unit_4.c" { return 6 }
+    if name == "unit_5.c" { return 7 }
+    if name == "unit_6.c" { return 8 }
+    return -1
+}
+
+func dirName(path: str) -> str {
+    var end: usize = 0
+    var i: usize = 0
+    while i < path.len {
+        if path[i] == 47u8 { end = i }
+        i = i + 1
+    }
+    if end == 0 { return "." }
+    return str.slice(path, 0, end)
+}
+
+func sha256File(path: str, out: []mut u8) -> str uses /proc:exec {
+    var outLen: usize = 0
+    var args: [2]str = ["sha256sum", path]
+    if runCapture("/usr/bin/env", args[..], out, &mut outLen, 60000) != 0 || outLen < 64 {
+        return ""
+    }
+    return str.from_bytes(out[0..64])
+}
+
+func copyFile(src: str, dst: str) -> bool uses /proc:exec {
+    var out: [4096]u8
+    var outLen: usize = 0
+    var args: [2]str = [src, dst]
+    return runCapture("/bin/cp", args[..], out[..], &mut outLen, 60000) == 0
+}
+
+func isELF(path: str) -> bool uses /fs:ro {
+    arena a(4096) {
+        let data = fs.read_file(a, path) ?? b""
+        if data.len >= 4 && data[0] == 127u8 && data[1] == 69u8 && data[2] == 76u8 && data[3] == 70u8 {
+            return true
+        }
+    }
+    return false
+}
+
+func cleanup(tmp: str) -> void uses /proc:exec {
+    var out: [1024]u8
+    var outLen: usize = 0
+    var rmArgs: [3]str = ["-rf", "--", tmp]
+    let _ = runCapture("/bin/rm", rmArgs[..], out[..], &mut outLen, 30000)
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var seed = ""
+    var blob = ""
+    var src = ""
+    var outFile = ""
+    var pkgFile = ""
+    var version = ""
+    var bootstrapOpt = ""
+
+    let argc = os.argc()
+    var i: usize = 1
+    while i < argc {
+        if i + 1 >= argc {
+            return fail("usage: release_zero_go_tarball.kd --seed DIR --blob FILE --src DIR --out FILE [--pkg FILE] [--version VER] [--bootstrap FILE]")
+        }
+        let flag = os.argv(i)
+        let val = os.argv(i + 1)
+        if val.len == 0 { eprintln("empty value for {}", flag); return 1 }
+        if flag == "--seed" { seed = val }
+        else if flag == "--blob" { blob = val }
+        else if flag == "--src" { src = val }
+        else if flag == "--out" { outFile = val }
+        else if flag == "--pkg" { pkgFile = val }
+        else if flag == "--version" { version = val }
+        else if flag == "--bootstrap" { bootstrapOpt = val }
+        else { return fail("usage: release_zero_go_tarball.kd --seed DIR --blob FILE --src DIR --out FILE [--pkg FILE] [--version VER] [--bootstrap FILE]") }
+        i = i + 2
+    }
+
+    if seed.len == 0 || blob.len == 0 || src.len == 0 || outFile.len == 0 {
+        return fail("usage: release_zero_go_tarball.kd --seed DIR --blob FILE --src DIR --out FILE [--pkg FILE] [--version VER] [--bootstrap FILE]")
+    }
+    if !validVersion(version) { return fail("invalid version") }
+
+    var bsBuf: [512]u8
+    var bootstrap = bootstrapOpt
+    if bootstrap.len == 0 { bootstrap = j2(bsBuf[..], dirName(os.argv(0)), "/bootstrap_zero_go.kd") }
+    if !fs.exists(bootstrap) { bootstrap = "scripts/bootstrap_zero_go.kd" }
+    if !fs.exists(bootstrap) { return fail("missing bootstrap_zero_go.kd") }
+    if !fs.exists(seed) { eprintln("missing seed: {}", seed); return 1 }
+
+    var buf: [65536]u8
+    var blen: usize = 0
+    var fullFind: [8]str = ["find", seed, "-mindepth", "1", "-maxdepth", "1", "-printf", "%y\t%f\n"]
+    if runCapture("/usr/bin/env", fullFind[..], buf[..], &mut blen, 30000) != 0 {
+        eprintln("cannot inspect seed: {}", seed)
+        return 1
+    }
+    var st: usize = 0
+    var pos: usize = 0
+    while pos <= blen {
+        if pos == blen || buf[pos] == 10u8 {
+            if pos > st {
+                let line = str.from_bytes(buf[st..pos])
+                if line.len < 3 || line[1] != 9u8 { eprintln("unexpected seed file: {}", line); return 1 }
+                let name = str.slice(line, 2, line.len)
+                if line[0] != 102u8 { eprintln("invalid seed file: {}", name); return 1 }
+                if !expectedSeedEntry(name) { eprintln("unexpected seed file: {}", name); return 1 }
+            }
+            st = pos + 1
+        }
+        pos = pos + 1
+    }
+
+    var tmpNameBuf: [256]u8
+    var tmpNameLen: usize = 0
+    var mkArgs: [3]str = ["mktemp", "-d", "/tmp/kuda-dist.XXXXXXXX"]
+    if runCapture("/usr/bin/env", mkArgs[..], tmpNameBuf[..], &mut tmpNameLen, 30000) != 0 {
+        return fail("cannot create temp dir")
+    }
+    let tmp = trimWS(str.from_bytes(tmpNameBuf[0..tmpNameLen]))
+    let top = "kuda-stage0-src"
+    var rootBuf: [512]u8
+    let root = j3(rootBuf[..], tmp, "/", top)
+
+    var d0: [512]u8; var d1: [512]u8; var d2: [512]u8
+    let stage0 = j2(d0[..], root, "/stage0")
+    let kudacDir = j2(d1[..], root, "/kudac")
+    let scriptsDir = j2(d2[..], root, "/scripts")
+    var mkDirs: [5]str = ["-p", stage0, kudacDir, scriptsDir, root]
+    if runCapture("/bin/mkdir", mkDirs[..], buf[..], &mut blen, 30000) != 0 {
+        cleanup(tmp)
+        return fail("cannot create staging directories")
+    }
+
+    var rbBuf: [512]u8; var rmBuf: [512]u8; var smBuf: [512]u8
+    let rootBlob = j2(rbBuf[..], root, "/kuda.gtsv3raw")
+    let rootManifest = j2(rmBuf[..], stage0, "/seed_sha256.txt")
+    let seedManifest = j2(smBuf[..], seed, "/seed_sha256.txt")
+    if !fs.exists(blob) { cleanup(tmp); eprintln("missing source: {}", blob); return 1 }
+    if !copyFile(blob, rootBlob) { cleanup(tmp); eprintln("copy failed: {}", blob); return 1 }
+    if !copyFile(seedManifest, rootManifest) { cleanup(tmp); eprintln("missing source: {}", seedManifest); return 1 }
+
+    var unitNames: [8]str = [
+        "/kudac_common.h", "/unit_0.c", "/unit_1.c", "/unit_2.c",
+        "/unit_3.c", "/unit_4.c", "/unit_5.c", "/unit_6.c",
+    ]
+    var ui: usize = 0
+    while ui < 8 {
+        var sBuf: [512]u8; var tBuf: [512]u8
+        if !copyFile(j2(sBuf[..], seed, unitNames[ui]), j2(tBuf[..], stage0, unitNames[ui])) {
+            cleanup(tmp)
+            eprintln("missing source: {}", unitNames[ui])
+            return 1
+        }
+        ui = ui + 1
+    }
+
+    var seen: [9]bool = [false, false, false, false, false, false, false, false, false]
+    var manifestOK = true
+    var errMsg = ""
+    arena ma(65536) {
+        let mbytes = fs.read_file(ma, rootManifest) ?? b""
+        if mbytes.len == 0 {
+            manifestOK = false
+            errMsg = "invalid manifest"
+        } else {
+            var ms: usize = 0
+            var mp: usize = 0
+            while mp <= mbytes.len {
+                if mp == mbytes.len || mbytes[mp] == 10u8 {
+                    if mp > ms {
+                        let line = str.from_bytes(mbytes[ms..mp])
+                        var sp: usize = 0
+                        while sp < line.len && line[sp] != 32u8 { sp = sp + 1 }
+                        if sp != 64 || sp + 2 >= line.len || line[sp + 1] != 32u8 {
+                            manifestOK = false
+                            errMsg = "invalid manifest"
+                            break
+                        }
+                        let exp = str.slice(line, 0, sp)
+                        let name = str.slice(line, sp + 2, line.len)
+                        let idx = hashIndex(name)
+                        if idx < 0 || seen[idx] {
+                            manifestOK = false
+                            errMsg = "invalid manifest"
+                            break
+                        }
+                        seen[idx] = true
+                        var fBuf: [512]u8; var hbuf: [4096]u8
+                        var fpath = j3(fBuf[..], stage0, "/", name)
+                        if idx == 0 { fpath = rootBlob }
+                        let act = sha256File(fpath, hbuf[..])
+                        if act != exp {
+                            manifestOK = false
+                            errMsg = "seed SHA-256 mismatch"
+                            break
+                        }
+                    }
+                    ms = mp + 1
+                }
+                mp = mp + 1
+            }
+        }
+    }
+    if !manifestOK { cleanup(tmp); return fail(errMsg) }
+    var si: usize = 0
+    while si < 9 {
+        if !seen[si] { cleanup(tmp); return fail("invalid manifest") }
+        si = si + 1
+    }
+
+    var sbPathBuf: [512]u8
+    let seedBlobPath = j2(sbPathBuf[..], seed, "/kuda.gtsv3raw")
+    if fs.exists(seedBlobPath) {
+        var sb: [4096]u8; var rb: [4096]u8
+        if sha256File(seedBlobPath, sb[..]) != sha256File(rootBlob, rb[..]) {
+            cleanup(tmp)
+            return fail("seed blob mismatch")
+        }
+    }
+
+    var mods: [7]str = ["/gtsv3.kd", "/ast.kd", "/sema.kd", "/ir.kd", "/lower.kd", "/emit_c23.kd", "/main.kd"]
+    var mi: usize = 0
+    while mi < 7 {
+        var sBuf: [512]u8; var tBuf: [512]u8
+        if !copyFile(j2(sBuf[..], src, mods[mi]), j2(tBuf[..], kudacDir, mods[mi])) {
+            cleanup(tmp)
+            eprintln("missing source: {}", mods[mi])
+            return 1
+        }
+        mi = mi + 1
+    }
+    var pkgArg = ""
+    if pkgFile.len > 0 {
+        var pb: [512]u8
+        if !copyFile(pkgFile, j2(pb[..], kudacDir, "/pkg.kd")) {
+            cleanup(tmp)
+            eprintln("missing source: {}", pkgFile)
+            return 1
+        }
+        pkgArg = " --pkg kudac/pkg.kd"
+    }
+    var bsDstBuf: [512]u8
+    let bsDst = j2(bsDstBuf[..], scriptsDir, "/bootstrap_zero_go.kd")
+    if !copyFile(bootstrap, bsDst) {
+        cleanup(tmp)
+        eprintln("copy failed: {}", bootstrap)
+        return 1
+    }
+    var chmodExec: [2]str = ["0755", bsDst]
+    if runCapture("/bin/chmod", chmodExec[..], buf[..], &mut blen, 30000) != 0 {
+        cleanup(tmp)
+        return fail("chmod failed")
+    }
+
+    var btBuf: [2048]u8
+    var btPos: usize = 0
+    bufPut(btBuf[..], &mut btPos, "Kuda stage 0")
+    if version.len > 0 { bufPut(btBuf[..], &mut btPos, " "); bufPut(btBuf[..], &mut btPos, version) }
+    bufPut(btBuf[..], &mut btPos, "\n\nUse Kuda, sha256sum and one C23 compiler. No Go toolchain is needed.\n")
+    bufPut(btBuf[..], &mut btPos, "Run these commands from the extracted directory. Set cc to ftlc, gcc or clang.\n\n")
+    bufPut(btBuf[..], &mut btPos, "    sha256sum -c SHA256SUMS\n    cc=ftlc\n")
+    bufPut(btBuf[..], &mut btPos, "    kuda run scripts/bootstrap_zero_go.kd -- --seed stage0 --blob kuda.gtsv3raw --src kudac --out build --cc $cc")
+    bufPut(btBuf[..], &mut btPos, pkgArg)
+    bufPut(btBuf[..], &mut btPos, "\n\nFor older GCC or Clang, append --cflags '-std=gnu2x -include stdalign.h'.\n")
+    bufPut(btBuf[..], &mut btPos, "Use a fresh output directory for each build. The script compares stages 2\n")
+    bufPut(btBuf[..], &mut btPos, "and 3 and writes build/kudac_s3 and build/stage3_sha256.txt.\n")
+    var buildTxtPathBuf: [512]u8
+    let _wb = fs.write_file(j2(buildTxtPathBuf[..], root, "/BUILD.txt"), btBuf[0..btPos])
+
+    var flen: usize = 0
+    var fullList: [6]str = ["find", root, "-type", "f", "-printf", "%P\n"]
+    if runCapture("/usr/bin/env", fullList[..], buf[..], &mut flen, 30000) != 0 {
+        cleanup(tmp)
+        return fail("find failed")
+    }
+    var sortedBuf: [65536]u8
+    var slen: usize = 0
+    var sortArgs: [2]str = ["LC_ALL=C", "sort"]
+    if runWithStdin("/usr/bin/env", sortArgs[..], buf[0..flen], sortedBuf[..], &mut slen, 30000) != 0 {
+        cleanup(tmp)
+        return fail("sort failed")
+    }
+
+    var sumsBuf: [16384]u8
+    var sumsPos: usize = 0
+    var ls: usize = 0
+    var lp: usize = 0
+    while lp <= slen {
+        if lp == slen || sortedBuf[lp] == 10u8 {
+            if lp > ls {
+                let rel = str.from_bytes(sortedBuf[ls..lp])
+                var fpBuf: [512]u8
+                let fullPath = j3(fpBuf[..], root, "/", rel)
+                if rel != "scripts/bootstrap_zero_go.kd" {
+                    var cmArgs: [2]str = ["0644", fullPath]
+                    let _ = runCapture("/bin/chmod", cmArgs[..], buf[..], &mut blen, 30000)
+                }
+                if (rel.len >= 2 && str.slice(rel, rel.len - 2, rel.len) == ".o") ||
+                   (rel.len >= 2 && str.slice(rel, rel.len - 2, rel.len) == ".a") ||
+                   (rel.len >= 3 && str.slice(rel, rel.len - 3, rel.len) == ".so") ||
+                   (rel.len >= 4 && str.slice(rel, rel.len - 4, rel.len) == ".gch") ||
+                   (rel.len >= 4 && str.slice(rel, rel.len - 4, rel.len) == ".pch") {
+                    cleanup(tmp)
+                    eprintln("unexpected build product: {}", rel)
+                    return 1
+                }
+                if isELF(fullPath) {
+                    cleanup(tmp)
+                    eprintln("ELF file: {}", rel)
+                    return 1
+                }
+                var hb: [4096]u8
+                let h = sha256File(fullPath, hb[..])
+                if h.len != 64 { cleanup(tmp); eprintln("cannot hash {}", rel); return 1 }
+                bufPut(sumsBuf[..], &mut sumsPos, h)
+                bufPut(sumsBuf[..], &mut sumsPos, "  ")
+                bufPut(sumsBuf[..], &mut sumsPos, rel)
+                bufPut(sumsBuf[..], &mut sumsPos, "\n")
+            }
+            ls = lp + 1
+        }
+        lp = lp + 1
+    }
+    var spBuf: [512]u8
+    let sumsPath = j2(spBuf[..], root, "/SHA256SUMS")
+    let _ws = fs.write_file(sumsPath, sumsBuf[0..sumsPos])
+    var cmSums: [2]str = ["0644", sumsPath]
+    let _ = runCapture("/bin/chmod", cmSums[..], buf[..], &mut blen, 30000)
+
+    var tarPathBuf: [512]u8
+    let tarPath = j2(tarPathBuf[..], tmp, "/release.tar")
+    var fullTar: [12]str = [
+        "tar", "--format=gnu", "--sort=name", "--mtime=UTC 2026-01-01",
+        "--owner=0", "--group=0", "--numeric-owner",
+        "-C", tmp, "-cf", tarPath, top,
+    ]
+    if runCapture("/usr/bin/env", fullTar[..], buf[..], &mut blen, 60000) != 0 {
+        cleanup(tmp)
+        return fail("tar failed")
+    }
+    var gzArgs: [3]str = ["gzip", "-n", tarPath]
+    if runCapture("/usr/bin/env", gzArgs[..], buf[..], &mut blen, 60000) != 0 {
+        cleanup(tmp)
+        return fail("gzip failed")
+    }
+    var gzPathBuf: [512]u8
+    if !copyFile(j2(gzPathBuf[..], tarPath, ".gz"), outFile) {
+        cleanup(tmp)
+        eprintln("cannot write {}", outFile)
+        return 1
+    }
+    cleanup(tmp)
+    return 0
+}
